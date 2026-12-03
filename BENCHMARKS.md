@@ -3670,11 +3670,12 @@ stdout SHA-256 `e2c4f488962288ba67041c075c1befc355efe0e27f24b879722b5cdb2dac9b7d
 
 ## `netstack` v0.1.0
 
-Two raw IPv4 TCP endpoints transfer the repository README 256 times (53,339,648 bytes) over a loss-free virtual link with MTU 1,500 and 65,536-byte send and receive buffers. Both implementations verify checksums and use Reno-family congestion control. Linux x86_64 (Xeon Platinum 8581C), Pion `56d114a3`, and Rust 1.96.0 with smoltcp 0.12.0 `--release` and LTO. One warmup and five interleaved rounds via `scripts/bench_compare.py`. Peak RSS comes from five additional interleaved runs measured with Linux `wait4`.
+Two raw IPv4 TCP endpoints transfer the repository README 256 times (53,454,080 bytes) over a loss-free virtual link with MTU 1,500 and 65,536-byte send and receive buffer limits. Linux x86_64 (Xeon Platinum 8581C), Pion `56d114a3`, and Rust 1.96.0 with smoltcp 0.12.0 `--release` and LTO. One warmup and five interleaved rounds via `scripts/bench_compare.py`. Peak RSS comes from five additional interleaved runs measured with Linux `wait4`.
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Pion netstack | 527.085 | 425.536 | 656.001 | 101.20 | 2.58 MB | 0.30× |
-| smoltcp | 156.534 | 131.335 | 356.734 | 340.75 | 2.60 MB | 1.00× |
+| Pion netstack | 284.274 | 235.985 | 326.638 | 188.04 | 2.45 MB | 0.34× |
+| Pion netstack before transport review changes (`d1daf0f`) | 274.000 | 232.725 | 343.399 | 195.09 | 2.70 MB | 0.35× |
+| smoltcp | 95.515 | 94.721 | 124.959 | 559.64 | 2.59 MB | 1.00× |
 
-The stdout output (byte count and rolling hash of delivered payload) was identical in every timed run. SHA-256 `cfd9c951c46295cf0830dc54982a67d9ff2b1eb49b51f5fdec17be16dbcd35f3`. Reproduce with `sh packages/netstack/bench/run_bench.sh`.
+The stdout output (byte count and rolling hash of delivered payload) was identical in every timed run. SHA-256 `a8a39cc5b392b1cac7d7fd78c3d4aa66a6124a1d0e911ba9271d06f2339b2434`. Reproduce the current implementation and reference comparison with `sh packages/netstack/bench/run_bench.sh`.
