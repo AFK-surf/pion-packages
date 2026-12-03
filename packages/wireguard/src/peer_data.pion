@@ -1,0 +1,207 @@
+import "netaddr"
+
+struct InnerPacket {
+  source : netaddr::IpAddr
+  destination : netaddr::IpAddr
+  length : Int
+}
+
+fn ip_u16(bytes : Bytes, at : Int) -> Int {
+  (bytes[at].to_int() << 8) | bytes[at + 1].to_int()
+}
+
+fn ip_v4(bytes : Bytes, at : Int) -> netaddr::IpAddr {
+  let bits = (ip_u16(bytes, at).to_uint() << 16) | ip_u16(bytes, at + 2).to_uint()
+  netaddr::IpAddr::V4(netaddr::Ipv4Addr::{ bits: bits })
+}
+
+fn ip_v6(bytes : Bytes, at : Int) -> netaddr::IpAddr {
+  let mut high = 0UL
+  let mut low = 0UL
+  for i in 0..<8 {
+    high = (high << 8) | bytes[at + i].to_int().to_int64().to_uint64()
+    low = (low << 8) | bytes[at + i + 8].to_int().to_int64().to_uint64()
+  }
+  netaddr::IpAddr::V6(netaddr::Ipv6Addr::{ high: high, low: low })
+}
+
+fn inner_packet(bytes : Bytes, at : Int, available : Int) -> Result[InnerPacket, WireGuardError] {
+  if available < 20 {
+    return Err(WireGuardError::Packet)
+  }
+  let version = bytes[at].to_int() >> 4
+  if version == 4 {
+    let header = (bytes[at].to_int() & 15) * 4
+    let size = ip_u16(bytes, at + 2)
+    if header < 20 || size < header || size > available {
+      return Err(WireGuardError::Packet)
+    }
+    Ok(InnerPacket::{ source: ip_v4(bytes, at + 12), destination: ip_v4(bytes, at + 16), length: size })
+  } else if version == 6 && available >= 40 {
+    let size = 40 + ip_u16(bytes, at + 4)
+    if size > available {
+      return Err(WireGuardError::Packet)
+    }
+    Ok(InnerPacket::{ source: ip_v6(bytes, at + 8), destination: ip_v6(bytes, at + 24), length: size })
+  } else {
+    Err(WireGuardError::Packet)
+  }
+}
+
+fn Peer::allowed(self : Peer, addr : netaddr::IpAddr) -> Bool {
+  match self.allowed_ips.lookup(addr) {
+    Some(owner) => owner == self.route_owner
+    None => false
+  }
+}
+
+pub val struct PacketRange {
+  pub offset : Int
+  pub length : Int
+}
+
+pub struct SealedDatagram {
+  pub endpoint : netaddr::SocketAddr
+  pub range : PacketRange
+}
+
+fn padded_body(size : Int) -> Int {
+  let padded = (size + 15) & -16
+  if padded <= 65503 { padded } else { size }
+}
+
+/// Seal plaintext in the caller's buffer. Reserve 16 bytes before offset
+/// and room for padding plus the 16-byte tag after the plaintext. Ok(None)
+/// means no sending key is live and the latest nonempty packet was queued.
+pub fn Peer::seal_in_place(mut self : Peer, mut buffer : Bytes, offset : Int, size : Int, now_ms : Int64, mut effects : Array[Effect]) -> Result[Option[SealedDatagram], WireGuardError] {
+  self.advance_clock(now_ms)?
+  let cap = buffer.length()
+  if offset < 16 || offset > cap || size < 0 || size > 65503 || cap - offset < 16 {
+    return Err(WireGuardError::Bounds)
+  }
+  let body = padded_body(size)
+  if body > cap - offset - 16 { return Err(WireGuardError::Bounds) }
+  if size > 0 {
+    let inner = inner_packet(buffer, offset, size)?
+    if inner.length != size { return Err(WireGuardError::Packet) }
+    if !self.allowed(inner.destination) { return Err(WireGuardError::SourceDenied) }
+  }
+  let session = match self.slots.current {
+    Some(session) if session_alive(session.created, now_ms) && session.counter < reject_after_messages() => session
+    _ => {
+      if size > 0 { self.queued = Some(buffer.slice(offset, offset + size)) }
+      self.request(now_ms, mut effects)
+      return Ok(None)
+    }
+  }
+  let endpoint = match self.endpoint {
+    Some(endpoint) => endpoint
+    None => return Err(WireGuardError::WrongState)
+  }
+  let counter = session.counter
+  let next = match next_send_counter(counter) {
+    Some(next) => next
+    None => return Err(WireGuardError::CounterExhausted)
+  }
+  for at in (offset + size)..<(offset + body) {
+    buffer[at] = 0.to_byte()
+  }
+  match self.scratch.seal_in_place(mut buffer, offset - 16, body, session.remote_index, counter, session.send_key) {
+    Some(error) => return Err(error)
+    None => ()
+  }
+  session.counter = next
+  self.authenticated_send(size > 0, now_ms)
+  if counter >= 0x1000000000000000UL ||
+  (session.initiator && elapsed(now_ms, session.created, 120000L)) {
+    self.request(now_ms, mut effects)
+  }
+  Ok(Some(SealedDatagram::{ endpoint: endpoint, range: PacketRange::{ offset: offset - 16, length: body + 32 } }))
+}
+
+/// Authenticate and open a datagram in the caller's buffer. The returned
+/// range omits the header, tag and padding, or has length zero for keepalive.
+/// Authentication failure leaves the buffer untouched.
+pub fn Peer::open_in_place(mut self : Peer, mut buffer : Bytes, offset : Int, size : Int, from : netaddr::SocketAddr, now_ms : Int64, mut effects : Array[Effect]) -> Result[PacketRange, WireGuardError] {
+  self.advance_clock(now_ms)?
+  let cap = buffer.length()
+  if offset < 0 || offset > cap || size < 32 || size > 65535 || size > cap - offset {
+    return Err(WireGuardError::Bounds)
+  }
+  if read_u32(buffer, offset) != 4U { return Err(WireGuardError::Packet) }
+  let receiver = read_u32(buffer, offset + 4)
+  let counter = read_data_counter(buffer, offset)
+  let (session, confirm) = match find_session(self.slots.current, receiver) {
+    Some(session) => (session, false)
+    None => match find_session(self.slots.previous, receiver) {
+      Some(session) => (session, false)
+      None => match find_session(self.slots.next, receiver) {
+        Some(session) => (session, true)
+        None => return Err(WireGuardError::WrongState)
+      }
+    }
+  }
+  let mut session = session
+  if !session_alive(session.created, now_ms) { return Err(WireGuardError::Expired) }
+  if !session.replay.can_accept(counter) { return Err(WireGuardError::Replay) }
+  match self.scratch.open_in_place(mut buffer, offset, size, session.receive_key) {
+    Some(error) => return Err(error)
+    None => ()
+  }
+  if !session.replay.accept(counter) { return Err(WireGuardError::Replay) }
+  self.authenticated_receive(from, now_ms)
+  if confirm {
+    match self.slots.confirm_responder() {
+      Some(slots) => { self.slots = slots }
+      None => return Err(WireGuardError::WrongState)
+    }
+    self.complete_handshake(now_ms)
+  }
+  // Start before hard expiry, allowing one keepalive and one retry interval.
+  match self.slots.current {
+    Some(current) if current.initiator && elapsed(now_ms, current.created, 165000L) => {
+      self.request(now_ms, mut effects)
+    }
+    _ => ()
+  }
+  let at = offset + 16
+  let size = size - 32
+  let length = if size == 0 {
+    0
+  } else {
+    let inner = inner_packet(buffer, at, size)?
+    if !self.allowed(inner.source) { return Err(WireGuardError::SourceDenied) }
+    if self.passive_since < 0L { self.passive_since = now_ms }
+    inner.length
+  }
+  if confirm {
+    let _ = self.flush_queue(now_ms, mut effects)
+  }
+  Ok(PacketRange::{ offset: at, length: length })
+}
+
+fn Peer::send_packet(mut self : Peer, plaintext : Bytes, now_ms : Int64, mut effects : Array[Effect]) -> Result[Unit, WireGuardError] {
+  let size = plaintext.length()
+  if size > 65503 { return Err(WireGuardError::Bounds) }
+  let mut buffer = Bytes::new(padded_body(size) + 32)
+  copy_into(mut buffer, 16, plaintext)
+  match self.seal_in_place(mut buffer, 16, size, now_ms, mut effects)? {
+    Some(datagram) => effects.push(Effect::Transmit(datagram.endpoint, buffer))
+    None => ()
+  }
+  Ok(())
+}
+
+fn Peer::flush_queue(mut self : Peer, now_ms : Int64, mut effects : Array[Effect]) -> Bool {
+  match self.queued {
+    None => false
+    Some(packet) => {
+      self.queued = None
+      // Routes may have changed while this packet was waiting for a key.
+      match self.send_packet(packet, now_ms, mut effects) {
+        Ok(_) => true
+        Err(_) => false
+      }
+    }
+  }
+}

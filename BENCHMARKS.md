@@ -3679,3 +3679,22 @@ Two raw IPv4 TCP endpoints transfer the repository README 256 times (53,454,080 
 | smoltcp | 95.515 | 94.721 | 124.959 | 559.64 | 2.59 MB | 1.00× |
 
 The stdout output (byte count and rolling hash of delivered payload) was identical in every timed run. SHA-256 `a8a39cc5b392b1cac7d7fd78c3d4aa66a6124a1d0e911ba9271d06f2339b2434`. Reproduce the current implementation and reference comparison with `sh packages/netstack/bench/run_bench.sh`.
+
+## Network protocol packages `netaddr`, `noise`, `wireguard` 0.1.0
+
+Same Linux x86_64 host (Ryzen 7 PRO 8845HS), Pion `22eabaa7` release builds and Go 1.24.4. Each comparison used one warmup, five interleaved rounds, matching inputs and SHA-256-identical stdout. Reproduce with `sh scripts/bench_network.sh`.
+
+| Workload | Implementation | Median (ms) | Min (ms) | p95 (ms) | ns/op | Peak RSS (MiB) | Speedup vs Go |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 400,000 dual-stack CIDR parses, masks and formats | Pion | 71.653 | 67.399 | 108.031 | 179.13 | 1.87 | 0.92× |
+| Same CIDR workload | Go `net/netip` | 65.658 | 55.306 | 82.749 | 164.14 | 6.91 | 1.00× |
+| 1,000 alternating Noise IK and IKpsk2 handshake round trips | Pion | 2939.388 | 2409.823 | 3033.262 | 2939387.70 | 2.00 | 0.15× |
+| Same Noise workload | Go `flynn/noise` v1.1.0 | 438.671 | 425.516 | 476.515 | 438671.15 | 7.73 | 1.00× |
+| 60,000 in-place WireGuard seal/open pairs, 1,200-byte payload | Pion | 842.946 | 803.817 | 893.731 | 14049.10 | 1.86 | 0.08× |
+| Same WireGuard workload | Go `x/crypto/chacha20poly1305` v0.37.0 | 71.301 | 61.262 | 97.688 | 1188.35 | 2.14 | 1.00× |
+
+The Pion runs used less peak RSS and took longer in all three workloads. The WireGuard comparison covers the data record and AEAD only. The Noise comparison includes both handshake messages, payload authentication and the transcript hash. Pion allocation profiling at sample rate 1 recorded zero heap allocations in transport and AEAD across 60,000 successful seal/open pairs. The process made 95 allocations (6,648 bytes) outside that loop for setup and output.
+
+- `netaddr` SHA-256: `947e62a7281f106b4e3eab46f58fbfa7b581da12b9a40e731d7bb6cefea5c465`
+- `noise` SHA-256: `e0f3e92197f6c73f17cb5380d49b8c9f103f99ffcca29617d5ee68f11da2446f`
+- `wireguard` SHA-256: `12f1eafb7069abe2cc24622246669f95cf06a447b33b569d2b53f000755f56c8`

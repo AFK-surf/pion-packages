@@ -1,0 +1,418 @@
+import "crypto"
+import "netaddr"
+import "noise"
+
+pub struct PeerConfig {
+  pub private_key : Bytes
+  pub remote_static : Bytes
+  pub psk : Bytes
+  pub endpoint : Option[netaddr::SocketAddr]
+  pub persistent_keepalive_ms : Int64
+  pub allowed_ips : netaddr::LpmTrie[Int]
+  pub route_owner : Int
+}
+
+pub struct Ephemeral {
+  pub private_key : Bytes
+  pub local_index : UInt
+}
+
+pub struct InitiationInput {
+  pub ephemeral : Ephemeral
+  pub timestamp : Tai64n
+}
+
+pub struct Inbound {
+  pub datagram : Bytes
+  pub from : netaddr::SocketAddr
+  pub response_entropy : Option[Ephemeral]
+  pub under_load : Option[CookieChallenge]
+}
+
+pub enum Event {
+  Tick
+  Start(InitiationInput)
+  Send(Bytes)
+  Receive(Inbound)
+}
+
+pub enum Effect {
+  NeedHandshake
+  Transmit(netaddr::SocketAddr, Bytes)
+  Deliver(Bytes)
+}
+
+struct Session {
+  local_index : UInt
+  remote_index : UInt
+  send_key : crypto::ChaCha20Poly1305Key
+  receive_key : crypto::ChaCha20Poly1305Key
+  created : Int64
+  initiator : Bool
+  mut counter : UInt64
+  mut replay : ReplayWindow
+}
+
+struct HandshakeFlight {
+  index : UInt
+  packet : Bytes
+  endpoint : netaddr::SocketAddr
+  sent_at : Int64
+  mut retried_cookie : Bool
+}
+
+struct Pending {
+  flight : HandshakeFlight
+  mut state : noise::HandshakeState
+}
+
+struct PeerCookie {
+  bytes : Bytes
+  endpoint : netaddr::SocketAddr
+  received : Int64
+}
+
+/// Holds one peer's secrets, key slots and timers. The caller owns UDP/TUN,
+/// monotonic time, random private keys, and the device-wide receiver index map.
+pub struct Peer {
+  private_key : Bytes
+  remote_static : Bytes
+  psk : Bytes
+  persistent_keepalive_ms : Int64
+  route_owner : Int
+  public_key : Bytes
+  scratch : TransportScratch
+  mut endpoint : Option[netaddr::SocketAddr]
+  mut slots : SessionSlots[Session]
+  mut pending : Option[Pending]
+  mut response_flight : Option[HandshakeFlight]
+  mut cookie : Option[PeerCookie]
+  mut latest_timestamp : Option[Tai64n]
+  mut last_initiation_rx : Int64
+  mut last_start : Int64
+  mut retry_since : Int64
+  mut last_activity : Int64
+  mut last_rx : Int64
+  mut last_handshake : Int64
+  mut passive_since : Int64
+  mut unanswered_since : Int64
+  mut queued : Option[Bytes]
+  mut allowed_ips : netaddr::LpmTrie[Int]
+  mut clock : Int64
+  mut requested : Bool
+}
+
+pub fn Peer::new(config : PeerConfig) -> Result[Peer, WireGuardError] {
+  if config.remote_static.length() != 32 || config.psk.length() != 32 ||
+  config.persistent_keepalive_ms < 0L || config.persistent_keepalive_ms > 65535000L {
+    return Err(WireGuardError::InvalidKey)
+  }
+  let public_key = match crypto::x25519_public_key(config.private_key) {
+    Ok(key) => key
+    Err(_) => return Err(WireGuardError::InvalidKey)
+  }
+  match crypto::x25519(config.private_key, config.remote_static) {
+    Ok(_) => ()
+    Err(_) => return Err(WireGuardError::InvalidKey)
+  }
+  Ok(Peer::{
+    private_key: config.private_key, remote_static: config.remote_static, psk: config.psk,
+    persistent_keepalive_ms: config.persistent_keepalive_ms, route_owner: config.route_owner,
+    public_key: public_key, scratch: TransportScratch::new(),
+    endpoint: config.endpoint, slots: SessionSlots::new(), pending: None,
+    response_flight: None, cookie: None, latest_timestamp: None, last_initiation_rx: -1L,
+    last_start: -1L, retry_since: -1L, last_activity: -1L, clock: -1L, requested: false,
+    last_rx: -1L, last_handshake: -1L, passive_since: -1L, unanswered_since: -1L,
+    queued: None, allowed_ips: config.allowed_ips,
+  })
+}
+
+fn elapsed(now_ms : Int64, since : Int64, delay : Int64) -> Bool {
+  since >= 0L && now_ms >= since && now_ms - since >= delay
+}
+
+fn same_endpoint(a : netaddr::SocketAddr, b : netaddr::SocketAddr) -> Bool {
+  a.port() == b.port() && a.ip().eq(b.ip())
+}
+
+fn Peer::cookie_for(self : Peer, endpoint : netaddr::SocketAddr, now_ms : Int64) -> Option[Bytes] {
+  match self.cookie {
+    Some(cookie) => {
+      if !elapsed(now_ms, cookie.received, 120000L) && same_endpoint(cookie.endpoint, endpoint) {
+        Some(cookie.bytes)
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+fn find_session(slot : Option[Session], idx : UInt) -> Option[Session] {
+  match slot {
+    Some(session) if session.local_index == idx => Some(session)
+    _ => None
+  }
+}
+
+fn already_used(peer : Peer, index : UInt) -> Bool {
+  match peer.pending {
+    Some(p) if p.flight.index == index => return true
+    _ => ()
+  }
+  match (find_session(peer.slots.current, index), find_session(peer.slots.previous, index), find_session(peer.slots.next, index)) {
+    (None, None, None) => false
+    _ => true
+  }
+}
+
+fn live_session(session : Option[Session], now_ms : Int64) -> Option[Session] {
+  match session {
+    Some(s) if session_alive(s.created, now_ms) => Some(s)
+    _ => None
+  }
+}
+
+fn Peer::expire(mut self : Peer, now_ms : Int64) -> Unit {
+  self.slots = SessionSlots::{
+    current: live_session(self.slots.current, now_ms),
+    previous: live_session(self.slots.previous, now_ms),
+    next: live_session(self.slots.next, now_ms),
+  }
+  match self.response_flight {
+    Some(flight) if elapsed(now_ms, flight.sent_at, 180000L) => { self.response_flight = None }
+    _ => ()
+  }
+  match self.cookie {
+    Some(cookie) if elapsed(now_ms, cookie.received, 120000L) => { self.cookie = None }
+    _ => ()
+  }
+}
+
+fn Peer::request(mut self : Peer, now_ms : Int64, mut effects : Array[Effect]) -> Unit {
+  if self.requested || (self.last_start >= 0L && !elapsed(now_ms, self.last_start, 5000L)) {
+    return
+  }
+  match self.endpoint {
+    Some(_) => {
+      self.requested = true
+      if self.retry_since < 0L { self.retry_since = now_ms }
+      effects.push(Effect::NeedHandshake)
+    }
+    None => ()
+  }
+}
+
+fn Peer::start(mut self : Peer, input : InitiationInput, now_ms : Int64, mut effects : Array[Effect]) -> Result[Unit, WireGuardError] {
+  let endpoint = match self.endpoint {
+    Some(endpoint) => endpoint
+    None => return Err(WireGuardError::WrongState)
+  }
+  let local = input.ephemeral.local_index
+  if already_used(self, local) || (self.last_start >= 0L && !elapsed(now_ms, self.last_start, 5000L)) {
+    return Err(WireGuardError::WrongState)
+  }
+  let mut state = match noise::HandshakeState::initiator(
+    self.private_key, input.ephemeral.private_key,
+    self.remote_static, wireguard_prologue(), Some(self.psk),
+  ) {
+    Ok(value) => value
+    Err(_) => return Err(WireGuardError::InvalidKey)
+  }
+  let body = match state.write(input.timestamp.encode()) {
+    Ok(body) => body
+    Err(_) => return Err(WireGuardError::Authentication)
+  }
+  let unsigned = encode_initiation(Initiation::{ sender: local, noise_body: body, mac1: Bytes::new(16), mac2: Bytes::new(16) })?
+  let packet = add_handshake_macs(unsigned, self.remote_static, self.cookie_for(endpoint, now_ms))?
+  self.pending = Some(Pending::{
+    state: state, flight: HandshakeFlight::{ index: local, packet: packet, endpoint: endpoint, sent_at: now_ms, retried_cookie: false },
+  })
+  if self.retry_since < 0L {
+    self.retry_since = now_ms
+  }
+  self.last_start = now_ms
+  self.requested = false
+  effects.push(Effect::Transmit(endpoint, packet))
+  Ok(())
+}
+
+fn session_from_keys(local : UInt, remote : UInt, now_ms : Int64, initiator : Bool, send : Bytes, receive : Bytes) -> Result[Session, WireGuardError] {
+  Ok(Session::{
+    local_index: local, remote_index: remote, send_key: transport_key(send)?, receive_key: transport_key(receive)?,
+    created: now_ms, initiator: initiator, counter: 0UL, replay: ReplayWindow::new(),
+  })
+}
+
+/// Continue a device-admitted initiation with the identified peer's PSK and
+/// caller-supplied ephemeral key. Routing alone never changes peer state.
+pub fn Peer::accept_decoded_initiation(mut self : Peer, packet : DecodedInitiation, fresh : Ephemeral, now_ms : Int64, mut effects : Array[Effect]) -> Result[Unit, WireGuardError] {
+  self.advance_clock(now_ms)?
+  self.expire(now_ms)
+  if !crypto::constant_time_eq(packet.device_public, self.public_key) ||
+  !crypto::constant_time_eq(packet.peer_static(), self.remote_static) {
+    return Err(WireGuardError::Authentication)
+  }
+  if already_used(self, fresh.local_index) ||
+  (self.last_initiation_rx >= 0L && !elapsed(now_ms, self.last_initiation_rx, 20L)) {
+    return Err(WireGuardError::WrongState)
+  }
+  let (state, payload) = match packet.probe.finish(fresh.private_key, Some(self.psk)) {
+    Ok(value) => value
+    Err(_) => return Err(WireGuardError::Authentication)
+  }
+  let mut state = state
+  let from = packet.from
+  let stamp = match Tai64n::decode(payload) {
+    Some(stamp) => stamp
+    None => return Err(WireGuardError::Packet)
+  }
+  match self.latest_timestamp {
+    Some(last) if !stamp.newer_than(last) => return Err(WireGuardError::Replay)
+    _ => ()
+  }
+  let body = match state.write(self.scratch.empty) {
+    Ok(value) => value
+    Err(_) => return Err(WireGuardError::Authentication)
+  }
+  let (send, receive) = match state.split_keys() {
+    Ok(keys) => keys
+    Err(_) => return Err(WireGuardError::WrongState)
+  }
+  let unsigned = encode_response(Response::{
+    sender: fresh.local_index, receiver: packet.sender, noise_body: body, mac1: Bytes::new(16), mac2: Bytes::new(16),
+  })?
+  let response = add_handshake_macs(unsigned, self.remote_static, self.cookie_for(from, now_ms))?
+  let session = session_from_keys(fresh.local_index, packet.sender, now_ms, false, send, receive)?
+  self.slots = self.slots.stage_responder(session)
+  self.response_flight = Some(HandshakeFlight::{
+    index: fresh.local_index, packet: response, endpoint: from, sent_at: now_ms, retried_cookie: false,
+  })
+  self.latest_timestamp = Some(stamp)
+  self.last_initiation_rx = now_ms
+  self.authenticated_receive(from, now_ms)
+  self.authenticated_send(false, now_ms)
+  effects.push(Effect::Transmit(from, response))
+  Ok(())
+}
+
+fn Peer::receive_response(mut self : Peer, packet : Response, from : netaddr::SocketAddr, now_ms : Int64, mut effects : Array[Effect]) -> Result[Unit, WireGuardError] {
+  let mut pending = match self.pending {
+    Some(pending) if pending.flight.index == packet.receiver => pending
+    _ => return Err(WireGuardError::WrongState)
+  }
+  if elapsed(now_ms, self.retry_since, 90000L) {
+    return Err(WireGuardError::Expired)
+  }
+  let payload = match pending.state.read(packet.noise_body) {
+    Ok(payload) => payload
+    Err(_) => return Err(WireGuardError::Authentication)
+  }
+  if payload.length() != 0 {
+    return Err(WireGuardError::Packet)
+  }
+  let (send, receive) = match pending.state.split_keys() {
+    Ok(keys) => keys
+    Err(_) => return Err(WireGuardError::WrongState)
+  }
+  let session = session_from_keys(packet.receiver, packet.sender, now_ms, true, send, receive)?
+  self.slots = self.slots.install_initiator(session)
+  self.authenticated_receive(from, now_ms)
+  self.complete_handshake(now_ms)
+  if self.flush_queue(now_ms, mut effects) { return Ok(()) }
+  let empty = self.scratch.empty
+  self.send_packet(empty, now_ms, mut effects)
+}
+
+fn Peer::receive_cookie(mut self : Peer, packet : CookieReply, from : netaddr::SocketAddr, now_ms : Int64, mut effects : Array[Effect]) -> Result[Unit, WireGuardError] {
+  let flight = match self.pending {
+    Some(pending) if pending.flight.index == packet.receiver => Some(pending.flight)
+    _ => self.response_flight
+  }
+  let mut active = match flight {
+    Some(flight) if flight.index == packet.receiver => flight
+    _ => return Err(WireGuardError::WrongState)
+  }
+  if active.retried_cookie || !same_endpoint(active.endpoint, from) || elapsed(now_ms, active.sent_at, 5000L) {
+    return Err(WireGuardError::WrongState)
+  }
+  let at = handshake_mac1_offset(active.packet)
+  let cookie = open_cookie_reply(packet, self.remote_static, active.packet.slice(at, at + 16))?
+  let retry = add_handshake_macs(active.packet, self.remote_static, Some(cookie))?
+  active.retried_cookie = true
+  self.cookie = Some(PeerCookie::{ bytes: cookie, endpoint: from, received: now_ms })
+  effects.push(Effect::Transmit(from, retry))
+  Ok(())
+}
+
+/// Process one monotonic event. On NeedHandshake, the caller obtains a fresh
+/// ephemeral key and unique local receiver index, and submits Start.
+pub fn step(mut peer : Peer, ev : Event, now_ms : Int64, mut effects : Array[Effect]) -> Result[Unit, WireGuardError] {
+  peer.advance_clock(now_ms)?
+  match ev {
+    Event::Tick => peer.tick(now_ms, mut effects)
+    Event::Start(input) => {
+      peer.expire(now_ms)
+      peer.start(input, now_ms, mut effects)
+    }
+    Event::Send(bytes) => peer.send_packet(bytes, now_ms, mut effects)
+    Event::Receive(inbound) => {
+      let bytes = inbound.datagram
+      let from = inbound.from
+      if bytes.length() == 148 && read_u32(bytes, 0) == 1U {
+        return match inspect_initiation(peer.private_key, peer.public_key, bytes, from, inbound.under_load)? {
+          InitiationInspection::Reply(reply) => {
+            effects.push(Effect::Transmit(from, reply))
+            Ok(())
+          }
+          InitiationInspection::Identified(initiation) => match inbound.response_entropy {
+            Some(entropy) => peer.accept_decoded_initiation(initiation, entropy, now_ms, mut effects)
+            None => Err(WireGuardError::WrongState)
+          }
+        }
+      }
+      if handshake_mac1_offset(bytes) >= 0 {
+        match admit_handshake(bytes, peer.public_key, from, inbound.under_load)? {
+          Admission::Accept => ()
+          Admission::Reply(reply) => {
+            effects.push(Effect::Transmit(from, reply))
+            return Ok(())
+          }
+        }
+      }
+      match decode(bytes)? {
+        Packet::Initiation(_) => Err(WireGuardError::Packet)
+        Packet::Response(packet) => {
+          peer.expire(now_ms)
+          peer.receive_response(packet, from, now_ms, mut effects)
+        }
+        Packet::Cookie(packet) => peer.receive_cookie(packet, from, now_ms, mut effects)
+        Packet::Data(_) => {
+          let mut plaintext = bytes.slice(0, bytes.length())
+          let range = peer.open_in_place(mut plaintext, 0, plaintext.length(), from, now_ms, mut effects)?
+          if range.length > 0 {
+            effects.push(Effect::Deliver(plaintext.slice(range.offset, range.offset + range.length)))
+          }
+          Ok(())
+        }
+      }
+    }
+  }
+}
+
+/// Live receiver indices for the host's UDP demultiplexer, including the current
+/// outgoing handshake. Read after step when reconciling the device index map.
+pub fn Peer::receiver_indices(self : Peer) -> Array[UInt] {
+  let mut result = []
+  match self.pending {
+    Some(pending) => { result.push(pending.flight.index) }
+    None => ()
+  }
+  for slot in [self.slots.current, self.slots.previous, self.slots.next] {
+    match slot {
+      Some(session) if session_alive(session.created, self.clock) => { result.push(session.local_index) }
+      _ => ()
+    }
+  }
+  result
+}

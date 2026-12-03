@@ -255,3 +255,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - **Files**: `LineBreak.txt`, `EastAsianWidth.txt`, `UnicodeData.txt`, `emoji-data.txt`; the embedded lookup tables in `packages/unicode_linebreak/src/tables.pion` are generated from them by `packages/unicode_linebreak/tools/gen_tables.py`. The red-team audit keeps unmodified gzip copies of these 4 files plus `DerivedLineBreak.txt`, `DerivedEastAsianWidth.txt`, `DerivedGeneralCategory.txt` and the official test file `LineBreakTest.txt` (all Unicode 16.0.0), and `LineBreak-15.1.0.txt` (Unicode 15.1.0 `LineBreak.txt`, <https://www.unicode.org/Public/15.1.0/ucd/>, used only to attribute `icu_segmenter` data differences) in `packages/unicode_linebreak/audit/ucd/` (test data only; nothing from these audit copies is compiled into the package)
 - **Copyright**: Copyright © 1991-2026 Unicode, Inc.
 - **License**: Unicode License v3 (SPDX: `Unicode-3.0`), full text in [`packages/unicode_linebreak/audit/ucd/LICENSE`](packages/unicode_linebreak/audit/ucd/LICENSE)
+
+### Network package test vectors
+
+- `packages/netaddr/go_vectors_test.pion` adapts Go 1.25.5 `src/net/netip/netip_test.go`, Copyright 2009 The Go Authors, [BSD-3-Clause](LICENSES/Go-BSD-3-Clause.txt).
+- `packages/noise/vectors_test.pion` includes the IK and IKpsk2 BLAKE2s ChaChaPoly vectors from [Cacophony](https://github.com/haskell-cryptography/cacophony), dedicated to the public domain under the Unlicense.
+- `packages/wireguard/protocol_test.pion` and `peer_test.pion` adapt WireGuard test scenarios and include records generated with [wireguard-go](https://github.com/WireGuard/wireguard-go/tree/b3bc704ef0ee21a36298601a9e1e5ff90377ac52), Copyright (C) 2017–2025 WireGuard LLC, MIT.
