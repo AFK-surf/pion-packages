@@ -4,8 +4,15 @@
 ///| run the cipher. `seal_in_place` encrypts `buf[off..off+pt_len]` in place and writes the 16-byte
 ///| tag to `buf[off+pt_len..off+pt_len+16]`; `open_in_place` authenticates `buf[off..off+len]`
 ///| (ciphertext || tag) in constant time and only then decrypts in place. On authentication failure
-///| no plaintext byte is ever written: the buffer is left exactly as it was. Neither direction
-///| allocates a payload-sized buffer (only O(1) fixed-size scratch).
+///| no plaintext byte is ever written: the buffer is left exactly as it was.
+///|
+///| Allocation and sharing: `ChaCha20Poly1305Key` / `XChaCha20Poly1305Key` own a fixed working area
+///| (one-time Poly1305 key block, keystream block, Poly1305 state, tag and XChaCha subkey), so their
+///| `seal_in_place` / `open_in_place` make zero heap allocations per packet and erase every
+///| key-dependent scratch byte before returning. That working area makes these keys single-owner
+///| values: use one instance per session / direction (a WireGuard peer or a TLS traffic state) and do
+///| not share it between threads. The AES-GCM keys keep only immutable precomputed tables and
+///| allocate O(1) fixed-size scratch per packet; neither family allocates a payload-sized buffer.
 
 ///| `[off, off + len)` is a valid in-bounds range of a `buf_len`-byte buffer (no overflow).
 #verify
@@ -17,6 +24,13 @@ pub fn aead_in_place_range_ok(buf_len : Int, off : Int, len : Int) -> Bool {
 #verify
 pub fn aead_seal_range_ok(buf_len : Int, off : Int, pt_len : Int) -> Bool {
   pt_len >= 0 && pt_len <= 0x7FFFFFFF - 16 && aead_in_place_range_ok(buf_len, off, pt_len + 16)
+}
+
+///| An output of `n + overhead` bytes is representable as a non-negative `Int` (checked before any
+///| allocation, so huge inputs fail with `InvalidLength` instead of overflowing the length).
+#verify
+pub fn aead_alloc_len_ok(n : Int, overhead : Int) -> Bool {
+  n >= 0 && overhead >= 0 && n <= 0x7FFFFFFF - overhead
 }
 
 ///| Range check for `open_in_place`: at least the 16-byte tag, fully in bounds.
@@ -36,9 +50,55 @@ fn aead_copy(b : Bytes) -> Bytes {
   out
 }
 
-///| One-time Poly1305 key `ChaCha20(key, nonce, counter 0)[0..32]` per RFC 8439 §2.6.
-fn cc_poly_otk(key : Bytes, nonce : Bytes) -> FixedArray[Byte] {
-  let otk = FixedArray::make(64, (0).to_byte())
+///| Per-key working area for the zero-allocation ChaCha20-Poly1305 / XChaCha20-Poly1305 paths.
+struct CcScratch {
+  otk : FixedArray[Byte]
+  block : FixedArray[Byte]
+  poly : Poly1305State
+  tag : Bytes
+  sub : Bytes
+  n12 : Bytes
+}
+
+///|
+fn cc_scratch_new() -> CcScratch {
+  CcScratch::{
+    otk: FixedArray::make(64, (0).to_byte()),
+    block: FixedArray::make(64, (0).to_byte()),
+    poly: poly1305_init_arr(FixedArray::make(64, (0).to_byte())),
+    tag: Bytes::new(16),
+    sub: Bytes::new(32),
+    n12: Bytes::new(12),
+  }
+}
+
+///| Erase every key-dependent byte of the working area.
+fn cc_scratch_wipe(sc : CcScratch) -> Unit {
+  let mut i = 0
+  while i < 64 {
+    sc.otk[i] = (0).to_byte()
+    sc.block[i] = (0).to_byte()
+    i = i + 1
+  }
+  let mut tag = sc.tag
+  let mut sub = sc.sub
+  let mut n12 = sc.n12
+  i = 0
+  while i < 32 {
+    sub[i] = (0).to_byte()
+    if i < 16 {
+      tag[i] = (0).to_byte()
+    }
+    if i < 12 {
+      n12[i] = (0).to_byte()
+    }
+    i = i + 1
+  }
+  poly1305_wipe(sc.poly)
+}
+
+///| RFC 8439 §2.8 AEAD tag over `aad` and `ct[off..off+len]` into `sc.tag` (zero allocations).
+fn cc_aead_tag_sc(sc : CcScratch, key : Bytes, nonce : Bytes, aad : Bytes, ct : Bytes, off : Int, len : Int) -> Unit {
   chacha20_block_into(
     cc_load32_le(key, 0),
     cc_load32_le(key, 4),
@@ -52,43 +112,68 @@ fn cc_poly_otk(key : Bytes, nonce : Bytes) -> FixedArray[Byte] {
     cc_load32_le(nonce, 0),
     cc_load32_le(nonce, 4),
     cc_load32_le(nonce, 8),
-    otk,
+    sc.otk,
   )
-  otk
-}
-
-///| RFC 8439 §2.8 AEAD tag over `aad` and `ct[off..off+len]`, written to `out[out_off..+16]`.
-fn cc_aead_tag_into(key : Bytes, nonce : Bytes, aad : Bytes, ct : Bytes, off : Int, len : Int, out : Bytes, out_off : Int) -> Unit {
-  let st = poly1305_init_arr(cc_poly_otk(key, nonce))
+  let st = sc.poly
+  poly1305_reinit_arr(st, sc.otk)
   poly1305_update_slice(st, aad, 0, aad.length())
   poly1305_pad16(st)
   poly1305_update_slice(st, ct, off, len)
   poly1305_pad16(st)
   poly1305_update_lengths(st, aad.length(), len)
-  poly1305_finalize_into(st, out, out_off)
+  poly1305_finalize_into(st, sc.tag, 0)
 }
 
 ///| In-place ChaCha20-Poly1305 seal over validated arguments (32-byte key, 12-byte nonce).
-fn cc_seal_in_place(key : Bytes, nonce : Bytes, aad : Bytes, buf : Bytes, off : Int, pt_len : Int) -> Result[Int, CryptoError] {
-  match chacha20_xor_slice_into(key, nonce, 1U, buf, off, pt_len, buf, off) {
+fn cc_seal_in_place(sc : CcScratch, key : Bytes, nonce : Bytes, aad : Bytes, buf : Bytes, off : Int, pt_len : Int) -> Result[Int, CryptoError] {
+  match chacha20_xor_core(key, nonce, 1U, buf, off, pt_len, buf, off, sc.block) {
     Ok(_) => ()
-    Err(e) => return Err(e)
+    Err(e) => {
+      cc_scratch_wipe(sc)
+      return Err(e)
+    }
   }
-  cc_aead_tag_into(key, nonce, aad, buf, off, pt_len, buf, off + pt_len)
+  cc_aead_tag_sc(sc, key, nonce, aad, buf, off, pt_len)
+  let mut out = buf
+  let mut i = 0
+  while i < 16 {
+    out[off + pt_len + i] = sc.tag[i]
+    i = i + 1
+  }
+  cc_scratch_wipe(sc)
   Ok(pt_len + 16)
 }
 
 ///| In-place ChaCha20-Poly1305 open over validated arguments: verify first, then decrypt.
-fn cc_open_in_place(key : Bytes, nonce : Bytes, aad : Bytes, buf : Bytes, off : Int, len : Int) -> Result[Int, CryptoError] {
+fn cc_open_in_place(sc : CcScratch, key : Bytes, nonce : Bytes, aad : Bytes, buf : Bytes, off : Int, len : Int) -> Result[Int, CryptoError] {
   let ct_len = len - 16
-  let tag = Bytes::new(16)
-  cc_aead_tag_into(key, nonce, aad, buf, off, ct_len, tag, 0)
-  if !ct_eq_slices(tag, 0, buf, off + ct_len, 16) {
+  cc_aead_tag_sc(sc, key, nonce, aad, buf, off, ct_len)
+  if !ct_eq_slices(sc.tag, 0, buf, off + ct_len, 16) {
+    cc_scratch_wipe(sc)
     return Err(CryptoError::AuthenticationFailed)
   }
-  match chacha20_xor_slice_into(key, nonce, 1U, buf, off, ct_len, buf, off) {
+  let r = chacha20_xor_core(key, nonce, 1U, buf, off, ct_len, buf, off, sc.block)
+  cc_scratch_wipe(sc)
+  match r {
     Ok(_) => Ok(ct_len)
     Err(e) => Err(e)
+  }
+}
+
+///| XChaCha20: derive the subkey into `sc.sub` and the 12-byte nonce `0^4 || nonce[16..24]` into
+///| `sc.n12` (caller validated lengths; zero allocations).
+fn xc_derive_sc(sc : CcScratch, key : Bytes, nonce : Bytes) -> Unit {
+  hchacha20_into(key, nonce, 0, sc.sub)
+  let mut n12 = sc.n12
+  let mut i = 0
+  while i < 4 {
+    n12[i] = (0).to_byte()
+    i = i + 1
+  }
+  i = 0
+  while i < 8 {
+    n12[4 + i] = nonce[16 + i]
+    i = i + 1
   }
 }
 
@@ -116,9 +201,11 @@ fn aead_prefix(src : Bytes, n : Int) -> Bytes {
 
 // ── ChaCha20-Poly1305 ──
 
-///| RFC 8439 ChaCha20-Poly1305 with a validated, privately-owned 32-byte key.
+///| RFC 8439 ChaCha20-Poly1305 with a validated, privately-owned 32-byte key and a reusable
+///| working area: zero heap allocations per in-place packet. Single owner, not for concurrent use.
 pub struct ChaCha20Poly1305Key {
   key : Bytes
+  sc : CcScratch
 }
 
 ///| Validate (32 bytes) and keep a private copy of `key`.
@@ -126,7 +213,7 @@ pub fn ChaCha20Poly1305Key::new(key : Bytes) -> Result[ChaCha20Poly1305Key, Cryp
   if !chacha20_is_valid_key_len(key.length()) {
     return Err(CryptoError::InvalidKeyLength(key.length()))
   }
-  Ok(ChaCha20Poly1305Key::{ key: aead_copy(key) })
+  Ok(ChaCha20Poly1305Key::{ key: aead_copy(key), sc: cc_scratch_new() })
 }
 
 ///| Encrypt `buf[off..off+pt_len]` in place and write the tag after it; returns `pt_len + 16`.
@@ -144,7 +231,7 @@ pub fn ChaCha20Poly1305Key::seal_in_place(
   if !chacha20_is_valid_nonce_len(nonce.length()) {
     return Err(CryptoError::InvalidNonceLength(nonce.length()))
   }
-  cc_seal_in_place(self.key, nonce, aad, buf, off, pt_len)
+  cc_seal_in_place(self.sc, self.key, nonce, aad, buf, off, pt_len)
 }
 
 ///| Authenticate and decrypt `buf[off..off+ct_and_tag_len]` in place; returns the plaintext length.
@@ -163,11 +250,14 @@ pub fn ChaCha20Poly1305Key::open_in_place(
   if !chacha20_is_valid_nonce_len(nonce.length()) {
     return Err(CryptoError::InvalidNonceLength(nonce.length()))
   }
-  cc_open_in_place(self.key, nonce, aad, buf, off, ct_and_tag_len)
+  cc_open_in_place(self.sc, self.key, nonce, aad, buf, off, ct_and_tag_len)
 }
 
 ///| Allocating seal: returns `ciphertext || tag`.
 pub fn ChaCha20Poly1305Key::seal(self : ChaCha20Poly1305Key, nonce : Bytes, aad : Bytes, plaintext : Bytes) -> Result[Bytes, CryptoError] {
+  if !aead_alloc_len_ok(plaintext.length(), 16) {
+    return Err(CryptoError::InvalidLength(plaintext.length()))
+  }
   let mut out = aead_seal_alloc(plaintext)
   match self.seal_in_place(mut out, 0, plaintext.length(), nonce, aad) {
     Ok(_) => Ok(out)
@@ -191,9 +281,11 @@ pub fn ChaCha20Poly1305Key::open(
 
 // ── XChaCha20-Poly1305 ──
 
-///| AEAD_XCHACHA20_POLY1305 (24-byte nonces) with a validated, privately-owned 32-byte key.
+///| AEAD_XCHACHA20_POLY1305 (24-byte nonces) with a validated, privately-owned 32-byte key and a
+///| reusable working area: zero heap allocations per in-place packet. Single owner, not for concurrent use.
 pub struct XChaCha20Poly1305Key {
   key : Bytes
+  sc : CcScratch
 }
 
 ///| Validate (32 bytes) and keep a private copy of `key`.
@@ -201,7 +293,7 @@ pub fn XChaCha20Poly1305Key::new(key : Bytes) -> Result[XChaCha20Poly1305Key, Cr
   if !chacha20_is_valid_key_len(key.length()) {
     return Err(CryptoError::InvalidKeyLength(key.length()))
   }
-  Ok(XChaCha20Poly1305Key::{ key: aead_copy(key) })
+  Ok(XChaCha20Poly1305Key::{ key: aead_copy(key), sc: cc_scratch_new() })
 }
 
 ///| Encrypt `buf[off..off+pt_len]` in place and write the tag after it; returns `pt_len + 16`.
@@ -219,8 +311,8 @@ pub fn XChaCha20Poly1305Key::seal_in_place(
   if !xchacha20_is_valid_nonce_len(nonce.length()) {
     return Err(CryptoError::InvalidNonceLength(nonce.length()))
   }
-  let (sub, n12) = xchacha20_derive(self.key, nonce)
-  cc_seal_in_place(sub, n12, aad, buf, off, pt_len)
+  xc_derive_sc(self.sc, self.key, nonce)
+  cc_seal_in_place(self.sc, self.sc.sub, self.sc.n12, aad, buf, off, pt_len)
 }
 
 ///| Authenticate and decrypt `buf[off..off+ct_and_tag_len]` in place; returns the plaintext length.
@@ -239,12 +331,15 @@ pub fn XChaCha20Poly1305Key::open_in_place(
   if !xchacha20_is_valid_nonce_len(nonce.length()) {
     return Err(CryptoError::InvalidNonceLength(nonce.length()))
   }
-  let (sub, n12) = xchacha20_derive(self.key, nonce)
-  cc_open_in_place(sub, n12, aad, buf, off, ct_and_tag_len)
+  xc_derive_sc(self.sc, self.key, nonce)
+  cc_open_in_place(self.sc, self.sc.sub, self.sc.n12, aad, buf, off, ct_and_tag_len)
 }
 
 ///| Allocating seal: returns `ciphertext || tag`.
 pub fn XChaCha20Poly1305Key::seal(self : XChaCha20Poly1305Key, nonce : Bytes, aad : Bytes, plaintext : Bytes) -> Result[Bytes, CryptoError] {
+  if !aead_alloc_len_ok(plaintext.length(), 16) {
+    return Err(CryptoError::InvalidLength(plaintext.length()))
+  }
   let mut out = aead_seal_alloc(plaintext)
   match self.seal_in_place(mut out, 0, plaintext.length(), nonce, aad) {
     Ok(_) => Ok(out)
@@ -361,6 +456,9 @@ pub fn Aes128GcmKey::open_in_place(
 
 ///| Allocating seal: returns `ciphertext || tag`.
 pub fn Aes128GcmKey::seal(self : Aes128GcmKey, nonce : Bytes, aad : Bytes, plaintext : Bytes) -> Result[Bytes, CryptoError] {
+  if !aead_alloc_len_ok(plaintext.length(), 16) {
+    return Err(CryptoError::InvalidLength(plaintext.length()))
+  }
   let mut out = aead_seal_alloc(plaintext)
   match self.seal_in_place(mut out, 0, plaintext.length(), nonce, aad) {
     Ok(_) => Ok(out)
@@ -417,6 +515,9 @@ pub fn Aes256GcmKey::open_in_place(
 
 ///| Allocating seal: returns `ciphertext || tag`.
 pub fn Aes256GcmKey::seal(self : Aes256GcmKey, nonce : Bytes, aad : Bytes, plaintext : Bytes) -> Result[Bytes, CryptoError] {
+  if !aead_alloc_len_ok(plaintext.length(), 16) {
+    return Err(CryptoError::InvalidLength(plaintext.length()))
+  }
   let mut out = aead_seal_alloc(plaintext)
   match self.seal_in_place(mut out, 0, plaintext.length(), nonce, aad) {
     Ok(_) => Ok(out)
