@@ -3666,6 +3666,8 @@ stdout SHA-256 `e2c4f488962288ba67041c075c1befc355efe0e27f24b879722b5cdb2dac9b7d
 
 如实说明：本次在共享高负载机器上实测，绝对耗时存在一定抖动；`pidigits N=2500` 中加入 O(1) `rem_est >= q` 短路后，`pion_buf` 与 `pion_imm` 均显著快于 Go `math/big`（2.21×–2.58×），与 MoonBit `core/bigint` 处于同一梯队（MoonBit 单轮 min 最低为 `227.4 ms`），`pion_buf` 与 `pion_imm` 之间在噪声范围内互有胜负；512×384 位乘除循环（`40.45 ms`，min `21.63 ms`）落后 Go（`23.91 ms`，0.59×）与 MoonBit（`23.98 ms`，min `13.76 ms`），主要来自纯 schoolbook + QBE 32-bit limb 除法循环未展开。
 
+<a name="netstack"></a>
+
 ## `netstack` v0.1.0
 
 Two raw IPv4 TCP endpoints transfer the repository README 256 times (53,339,648 bytes) over a loss-free virtual link with MTU 1,500 and 65,536-byte send and receive buffers. Both implementations verify checksums and use Reno-family congestion control. Linux x86_64 (Xeon Platinum 8581C), Pion `56d114a3`, and Rust 1.96.0 with smoltcp 0.12.0 `--release` and LTO. One warmup and five interleaved rounds via `scripts/bench_compare.py`. Peak RSS comes from five additional interleaved runs measured with Linux `wait4`.
