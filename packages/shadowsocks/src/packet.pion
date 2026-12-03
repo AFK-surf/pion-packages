@@ -1,0 +1,170 @@
+///| SIP004 AEAD native UDP datagram codec with master-key-scoped bounded `SaltFilter`.
+
+import "crypto"
+import "proxy"
+
+///| Encode and seal a single SIP004 AEAD UDP datagram:
+///| `[salt][AEAD(nonce=0, [ATYP][ADDR][PORT][payload])]`.
+pub fn seal_udp_packet(
+  method : CipherMethod,
+  master_key : Bytes,
+  salt : Bytes,
+  addr : proxy::SocksAddr,
+  port : Int,
+  payload : Bytes,
+) -> Result[Bytes, SsError] {
+  let subkey = derive_method_subkey(method, master_key, salt)?
+  let key = session_aead_new(method, subkey)?
+  let addr_bytes = encode_socks_addr(addr, port)?
+  let salt_len = salt.length()
+  let addr_len = addr_bytes.length()
+  let plen = payload.length()
+  if plen < 0 || plen > 0x7FFFFFFF - 16 - salt_len - addr_len - 16 {
+    return Err(SsError::InvalidPayloadLength(plen))
+  }
+  let pt_len = addr_len + plen
+  let mut out = Bytes::new(salt_len + pt_len + 16)
+  salt.blit_to(out, 0, 0, salt_len)
+  addr_bytes.blit_to(out, 0, salt_len, addr_len)
+  if plen > 0 {
+    payload.blit_to(out, 0, salt_len + addr_len, plen)
+  }
+  let zero_nonce = Bytes::new(12)
+  let empty_aad = Bytes::new(0)
+  let _ = session_aead_seal_in_place(key, mut out, salt_len, pt_len, zero_nonce, empty_aad)?
+  Ok(out)
+}
+
+///| Stateless SIP004 AEAD UDP datagram decoder (no salt replay tracking).
+pub fn open_udp_packet_stateless(
+  method : CipherMethod,
+  master_key : Bytes,
+  packet : Bytes,
+) -> Result[(proxy::SocksAddr, Int, Bytes), SsError] {
+  if master_key.length() != method.key_len() {
+    return Err(SsError::InvalidKeyLength(master_key.length()))
+  }
+  let salt_len = method.salt_len()
+  // Minimum SIP004 UDP packet: salt + min_addr(5 bytes: ATYP=3,len=1,1B,2B port) + tag(16)
+  if packet.length() < salt_len + 21 {
+    return Err(SsError::InvalidPacket("UDP packet shorter than minimum SIP004 size"))
+  }
+  let salt = packet.slice(0, salt_len)
+  let subkey = derive_subkey(master_key, salt)?
+  let key = session_aead_new(method, subkey)?
+  let ct_len = packet.length() - salt_len
+  let mut pt_buf = Bytes::new(ct_len)
+  packet.blit_to(pt_buf, salt_len, 0, ct_len)
+  let zero_nonce = Bytes::new(12)
+  let empty_aad = Bytes::new(0)
+  let pt_len = session_aead_open_in_place(key, mut pt_buf, 0, ct_len, zero_nonce, empty_aad)?
+  match decode_socks_addr_at(pt_buf, 0, pt_len)? {
+    proxy::DecodeStatus::NeedMore(_) => Err(SsError::InvalidAddress("truncated SOCKS5 address in UDP payload"))
+    proxy::DecodeStatus::Complete((addr, port), consumed) => {
+      let payload = pt_buf.slice(consumed, pt_len)
+      Ok((addr, port, payload))
+    }
+  }
+}
+
+///| Stateful SIP004 AEAD UDP datagram codec backed by a bounded `SaltFilter`.
+///| Records outbound salts on `seal` (blocking self-reflection and reuse) and records inbound
+///| salts on `open` strictly after AEAD authentication succeeds.
+pub struct UdpCodec {
+  method : CipherMethod
+  master_key : Bytes
+  filter : SaltFilter
+  zero_nonce : Bytes
+  empty_aad : Bytes
+}
+
+///| Construct a `UdpCodec` with a default 256-slot `SaltFilter`.
+pub fn UdpCodec::new(method : CipherMethod, master_key : Bytes) -> Result[UdpCodec, SsError] {
+  UdpCodec::with_salt_filter(method, master_key, SaltFilter::new())
+}
+
+///| Construct a `UdpCodec` with an explicit `SaltFilter` capacity.
+pub fn UdpCodec::with_replay_capacity(
+  method : CipherMethod,
+  master_key : Bytes,
+  cap : Int,
+) -> Result[UdpCodec, SsError] {
+  UdpCodec::with_salt_filter(method, master_key, SaltFilter::with_capacity(cap))
+}
+
+///| Construct a `UdpCodec` sharing a caller-supplied master-key-scoped `SaltFilter`.
+pub fn UdpCodec::with_salt_filter(
+  method : CipherMethod,
+  master_key : Bytes,
+  filter : SaltFilter,
+) -> Result[UdpCodec, SsError] {
+  if master_key.length() != method.key_len() {
+    return Err(SsError::InvalidKeyLength(master_key.length()))
+  }
+  Ok(UdpCodec::{
+    method: method,
+    master_key: copy_bytes(master_key),
+    filter: filter,
+    zero_nonce: Bytes::new(12),
+    empty_aad: Bytes::new(0),
+  })
+}
+
+///| Access the backing `SaltFilter`.
+pub fn UdpCodec::salt_filter(self : UdpCodec) -> SaltFilter {
+  self.filter
+}
+
+///| Seal a SIP004 AEAD UDP datagram and admit the outbound `salt` into `filter`
+///| so reflected copies of locally sent packets and accidental salt reuse are rejected.
+pub fn UdpCodec::seal(
+  self : UdpCodec,
+  salt : Bytes,
+  addr : proxy::SocksAddr,
+  port : Int,
+  payload : Bytes,
+) -> Result[Bytes, SsError] {
+  if salt.length() != self.method.salt_len() {
+    return Err(SsError::InvalidSaltLength(salt.length()))
+  }
+  if self.filter.contains(salt) {
+    return Err(SsError::SaltReplayed)
+  }
+  let pkt = seal_udp_packet(self.method, self.master_key, salt, addr, port, payload)?
+  self.filter.record(salt)
+  Ok(pkt)
+}
+
+///| Open a SIP004 AEAD UDP datagram:
+///| checks minimum length, rejects filtered salts BEFORE AEAD, decrypts in place, admits salt
+///| only after AEAD authentication succeeds, and delivers `(SocksAddr, port, payload)`.
+pub fn UdpCodec::open(
+  self : UdpCodec,
+  packet : Bytes,
+) -> Result[(proxy::SocksAddr, Int, Bytes), SsError] {
+  let salt_len = self.method.salt_len()
+  if packet.length() < salt_len + 21 {
+    return Err(SsError::InvalidPacket("UDP packet shorter than minimum SIP004 size"))
+  }
+  let salt = packet.slice(0, salt_len)
+  if self.filter.contains(salt) {
+    return Err(SsError::SaltReplayed)
+  }
+  let subkey = derive_subkey(self.master_key, salt)?
+  let key = session_aead_new(self.method, subkey)?
+  let ct_len = packet.length() - salt_len
+  let mut pt_buf = Bytes::new(ct_len)
+  packet.blit_to(pt_buf, salt_len, 0, ct_len)
+  let pt_len = session_aead_open_in_place(key, mut pt_buf, 0, ct_len, self.zero_nonce, self.empty_aad)?
+  match decode_socks_addr_at(pt_buf, 0, pt_len)? {
+    proxy::DecodeStatus::NeedMore(_) => Err(SsError::InvalidAddress("truncated SOCKS5 address in UDP payload"))
+    proxy::DecodeStatus::Complete((addr, port), consumed) => {
+      if self.filter.contains(salt) {
+        return Err(SsError::SaltReplayed)
+      }
+      self.filter.record(salt)
+      let payload = pt_buf.slice(consumed, pt_len)
+      Ok((addr, port, payload))
+    }
+  }
+}

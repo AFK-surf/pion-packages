@@ -198,6 +198,8 @@ PACKAGE_META = {
             ["sdp", "webrtc", "jsep", "ice", "simulcast", "offer-answer", "音视频"]),
     "semver": ("core-utils", "SemVer 2.0.0 parsing, precedence comparison and Cargo-style version requirements",
                ["semver", "version", "versionreq", "cargo", "compare", "版本号"]),
+    "shadowsocks": ("web-net", "Sans-IO Shadowsocks SIP004 AEAD stream/UDP codecs, EVP/HKDF-SHA1 KDF and sing UoT v2 framing",
+                    ["shadowsocks", "sip004", "aead", "uot", "proxy", "sans-io", "udp-over-tcp", "代理"]),
     "sql": ("query-lang", "SQLite/PostgreSQL SQL lexer, AST parser, canonical formatter and static analyzer",
             ["sql", "sqlite", "postgresql", "parser", "ast", "formatter", "数据库"]),
     "sse": ("web-net", "WHATWG Server-Sent Events (EventSource) streaming parser and encoder",
