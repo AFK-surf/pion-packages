@@ -409,10 +409,9 @@ def build_catalog():
             if not keywords or len(set(keywords)) != len(keywords):
                 fail("PACKAGE_META[%s]: keywords must be non-empty and unique" % name)
 
-        packages.append({
+        pkg_entry = {
             "name": name,
             "version": entry["version"],
-            "tag": entry.get("tag") or None,
             "subdir": subdir,
             "category": category,
             "summary": summary,
@@ -420,7 +419,13 @@ def build_catalog():
             "deps": deps,
             "wasm32": os.path.isfile(os.path.join(ROOT, subdir, "wasm_smoke", "pion.toml")),
             "world_free": is_world_free(subdir),
-        })
+        }
+        # pion SPEC §6: an explicit `null` is a catalog type error, so a `rev` / `branch` pinned
+        # entry (no tag) omits `tag` instead of emitting `"tag": null`.
+        if entry.get("tag"):
+            pkg_entry = {"name": name, "version": entry["version"], "tag": entry["tag"],
+                         **{k: v for k, v in pkg_entry.items() if k not in ("name", "version")}}
+        packages.append(pkg_entry)
 
     names = {p["name"] for p in packages}
     for p in packages:
