@@ -178,6 +178,8 @@ PACKAGE_META = {
                ["promql", "prometheus", "metrics", "query", "timeseries", "监控"]),
     "protobuf": ("data-formats", "Protocol Buffers wire codec, .proto schema parser and dynamic messages with JSON mapping",
                  ["protobuf", "proto", "grpc", "varint", "schema", "serialization", "序列化"]),
+    "netstack": ("web-net", "Sans-IO IPv4/IPv6 TCP and UDP stack for transparent capture and virtual endpoints",
+                 ["tcp", "udp", "icmp", "ipv4", "ipv6", "tun", "sans-io"]),
     "proxy": ("web-net", "Sans-IO SOCKS5 and HTTP CONNECT/forward proxy codecs with proxy URL parsing",
               ["proxy", "socks5", "connect", "http-proxy", "tunnel", "no_proxy", "代理"]),
     "qrcode": ("media-graphics", "ISO/IEC 18004 QR code encoder, Reed-Solomon decoder and SVG/RGBA/PGM/ASCII renderers",

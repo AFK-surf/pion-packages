@@ -1,0 +1,191 @@
+///|
+struct UdpSession {
+  flow : Flow
+  handle : DatagramHandle
+  mut last_active : Int64
+}
+
+///|
+fn NetStack::get_udp(self : NetStack, handle : DatagramHandle) -> Option[UdpSession] {
+  if handle.slot < 0 || handle.slot >= self.udp.length() {
+    return None
+  }
+  match self.udp[handle.slot] {
+    Some(session) => if session.handle.generation == handle.generation { Some(session) } else { None }
+    None => None
+  }
+}
+
+///|
+fn NetStack::find_udp(self : NetStack, flow : Flow) -> Option[UdpSession] {
+  for entry in self.udp {
+    match entry {
+      Some(session) => if same_flow(session.flow, flow) { return Some(session) }
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+fn NetStack::expire_udp(self : NetStack, now : Int64) -> Unit {
+  for i in 0..<self.udp.length() {
+    match self.udp[i] {
+      Some(session) => if now - session.last_active >= self.config.udp_idle_ms { self.udp[i] = None }
+      None => ()
+    }
+  }
+}
+
+///| Open or retrieve an active UDP flow. The supplied source address and port are used on the wire.
+pub fn NetStack::open_udp(self : NetStack, flow : Flow, now_ms : Int64) -> Result[DatagramHandle, StackError] {
+  let now = self.advance_clock(now_ms)
+  if !valid_flow(flow) {
+    return Err(StackError::InvalidEndpoint)
+  }
+  self.expire_udp(now)
+  match self.find_udp(flow) {
+    Some(session) => {
+      session.last_active = now
+      return Ok(session.handle)
+    }
+    None => ()
+  }
+  for i in 0..<self.udp.length() {
+    match self.udp[i] {
+      None => {
+        let handle = DatagramHandle::{ slot: i, generation: self.next_generation() }
+        self.udp[i] = Some(UdpSession::{ flow: flow, handle: handle, last_active: now })
+        return Ok(handle)
+      }
+      Some(_) => ()
+    }
+  }
+  Err(StackError::Capacity)
+}
+
+///| Enqueue a UDP datagram, preserving message boundaries. Queue pressure is reported to the caller.
+pub fn NetStack::send_udp(self : NetStack, handle : DatagramHandle, payload : Bytes, now_ms : Int64) -> Result[Unit, StackError] {
+  let now = self.advance_clock(now_ms)
+  let session = match self.get_udp(handle) {
+    Some(session) => session
+    None => return Err(StackError::UnknownHandle)
+  }
+  if now - session.last_active >= self.config.udp_idle_ms {
+    self.udp[handle.slot] = None
+    return Err(StackError::UnknownHandle)
+  }
+  let flow = session.flow
+  let ip_len = ip_header_size(flow.local.address, flow.remote.address)
+  if payload.length() > self.config.mtu - ip_len - 8 {
+    return Err(StackError::MessageTooLarge)
+  }
+  if self.send_paused {
+    self.send_backpressure += 1L
+    return Err(StackError::Backpressure)
+  }
+  let length = 8 + payload.length()
+  let mut packet = Bytes::new(ip_len + length)
+  let _ = write_ip_header_into(mut packet, flow.local.address, flow.remote.address, 17, length, 64)
+  put_u16(mut packet, ip_len, flow.local.port)
+  put_u16(mut packet, ip_len + 2, flow.remote.port)
+  put_u16(mut packet, ip_len + 4, length)
+  payload.blit_to(packet, 0, ip_len + 8, payload.length())
+  let ip = IpHeader::{ source: flow.local.address, destination: flow.remote.address, protocol: 17, hop_limit: 64, payload_start: ip_len, packet_end: packet.length() }
+  let checksum = transport_checksum(packet, ip).unwrap_or(0)
+  put_u16(mut packet, ip_len + 6, if checksum == 0 { 0xffff } else { checksum })
+  let _ = self.udp_out.offer(packet)
+  self.send_paused = self.udp_out.count >= self.config.udp_high_water
+  session.last_active = now
+  Ok(())
+}
+
+///|
+fn NetStack::input_udp(self : NetStack, packet : Bytes, ip : IpHeader, now : Int64) -> Unit {
+  let start = ip.payload_start
+  let offered = ip.packet_end - start
+  if offered < 8 || offered + ip_header_size(ip.source, ip.destination) > self.config.mtu {
+    return
+  }
+  let wire_length = wire_u16(packet, start + 4)
+  if wire_length != offered {
+    return
+  }
+  let checksum = wire_u16(packet, start + 6)
+  match ip.source {
+    IpAddress::V4(_) => if checksum != 0 && transport_checksum(packet, ip) != Some(0) { return }
+    IpAddress::V6(_, _, _, _) => if checksum == 0 || transport_checksum(packet, ip) != Some(0) { return }
+  }
+  let flow = inbound_flow(packet, ip)
+  if !valid_flow(flow) {
+    return
+  }
+  if self.receive_paused {
+    self.receive_drops += 1L
+    return
+  }
+  let handle = match self.find_udp(flow) {
+    Some(session) => {
+      if now - session.last_active >= self.config.udp_idle_ms {
+        self.udp[session.handle.slot] = None
+        if !self.config.transparent_udp {
+          return
+        }
+        match self.open_udp(flow, now) {
+          Ok(h) => h
+          Err(_) => { self.receive_drops += 1L; return }
+        }
+      } else {
+        session.last_active = now
+        session.handle
+      }
+    }
+    None => {
+      if !self.config.transparent_udp {
+        return
+      }
+      match self.open_udp(flow, now) {
+        Ok(h) => h
+        Err(_) => { self.receive_drops += 1L; return }
+      }
+    }
+  }
+  let _ = self.udp_in.offer(Datagram::{ flow: flow, handle: handle, payload: packet.slice(start + 8, ip.packet_end) })
+  self.receive_paused = self.udp_in.count >= self.config.udp_high_water
+}
+
+///| Take the next datagram in arrival order. Datagrams for expired sessions are discarded.
+pub fn NetStack::receive_udp(self : NetStack) -> Option[Datagram] {
+  while true {
+    let next = self.udp_in.take()
+    if self.udp_in.count <= self.config.udp_low_water {
+      self.receive_paused = false
+    }
+    match next {
+      Some(datagram) => match self.get_udp(datagram.handle) {
+        Some(session) => if self.now - session.last_active < self.config.udp_idle_ms { return Some(datagram) }
+        None => ()
+      }
+      None => return None
+    }
+  }
+  None
+}
+
+///|
+pub fn NetStack::udp_stats(self : NetStack) -> UdpStats {
+  let mut sessions = 0
+  for entry in self.udp {
+    match entry {
+      Some(session) => if self.now - session.last_active < self.config.udp_idle_ms { sessions += 1 }
+      None => ()
+    }
+  }
+  UdpStats::{
+    sessions: sessions,
+    receive_drops: self.receive_drops,
+    send_backpressure: self.send_backpressure,
+    receive_paused: self.receive_paused,
+    send_paused: self.send_paused,
+  }
+}
