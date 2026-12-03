@@ -36,7 +36,14 @@ if [[ -z ${LEAN_PACKAGES:-} || ${LEAN_FETCH_CACHE:-false} == true ]]; then
   lake exe cache get "${modules[@]}"
 fi
 
-time lake build WireguardNoiseProofs
+lake_args=()
+if [[ ${LEAN_USE_PINNED_ARCHIVE:-false} == true ]]; then
+  # The CI workflow verifies the upstream archive and pins its source and Lean version.
+  # Select Lake's source-mtime check for those dependencies. This project is always fresh.
+  find "$aeneas_source/backends/lean/.lake/build" -type f -exec touch {} +
+  lake_args+=(--old)
+fi
+time lake "${lake_args[@]}" build WireguardNoiseProofs
 python3 - <<'PYEOF'
 from pathlib import Path
 import re
