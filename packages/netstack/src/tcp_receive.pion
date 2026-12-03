@@ -1,0 +1,370 @@
+///|
+fn NetStack::input_tcp(self : NetStack, packet : Bytes, ip : IpHeader, now : Int64) -> Unit {
+  let seg = match parse_tcp(packet, ip) {
+    Some(segment) => segment
+    None => return
+  }
+  // SYN with either FIN or RST does not identify a valid open.
+  if (seg.flags & tcp_syn) != 0 && (seg.flags & (tcp_fin | tcp_rst)) != 0 {
+    return
+  }
+  match self.find_tcp(seg.flow) {
+    Some(c) => self.receive_segment(c, seg, packet, now)
+    None => {
+      if (seg.flags & tcp_rst) != 0 {
+        return
+      }
+      if self.config.transparent_tcp && (seg.flags & (tcp_syn | tcp_ack | tcp_fin)) == tcp_syn {
+        let slot = self.free_tcp_slot()
+        if slot >= 0 {
+          let c = self.new_tcp(seg.flow, slot, true, now)
+          c.learn_syn(seg)
+          self.tcp[slot] = Some(c)
+        }
+      } else {
+        self.reply_reset(seg)
+      }
+    }
+  }
+}
+
+///|
+fn NetStack::reply_reset(self : NetStack, seg : TcpSegment) -> Unit {
+  if self.control.count == self.control.entries.length() {
+    return
+  }
+  let has_ack = (seg.flags & tcp_ack) != 0
+  let seq = if has_ack { seg.ack } else { 0U }
+  let ack = if has_ack { 0U } else { seg.seq + segment_length(seg).to_uint() }
+  let flags = if has_ack { tcp_rst } else { tcp_rst | tcp_ack }
+  let _ = self.control.offer(tcp_packet(seg.flow, seq, ack, flags, 0, empty_payload, empty_payload))
+}
+
+///|
+fn TcpConnection::learn_syn(self : TcpConnection, seg : TcpSegment) -> Unit {
+  self.irs = seg.seq
+  self.recv_next = seg.seq + 1U
+  self.peer_scale = seg.scale
+  self.peer_sack = seg.sack_ok
+  if seg.mss > 0 {
+    self.peer_mss = seg.mss
+  }
+  self.snd_wnd = seg.window
+  self.snd_wl1 = seg.seq
+  self.snd_wl2 = seg.ack
+}
+
+///|
+fn NetStack::establish_tcp(self : NetStack, c : TcpConnection, now : Int64) -> Unit {
+  c.state = TcpState::Established
+  c.ready = c.passive
+  c.last_active = now
+  c.snd_una = c.iss + 1U
+  c.snd_nxt = c.snd_una
+  c.repair_at = c.snd_nxt
+  c.repair_end = c.snd_nxt
+  c.outbound = Bytes::new(self.config.tcp_send_bytes)
+  c.incoming = Bytes::new(self.config.tcp_receive_bytes)
+  c.occupied = Bytes::new(self.config.tcp_receive_bytes)
+  c.rto_at = 0L
+  c.retries = 0
+  let mss = c.mss()
+  c.cwnd = min_int(10 * mss, max_int(2 * mss, 14600))
+  if c.rto > 1000L {
+    // RFC 6298 §5.7 restores a three-second RTO after a SYN timeout.
+    c.rto = 3000L
+  }
+  c.sample_ack(c.snd_una, now)
+}
+
+///|
+fn NetStack::receive_syn_sent(self : NetStack, c : TcpConnection, seg : TcpSegment, now : Int64) -> Unit {
+  let has_ack = (seg.flags & tcp_ack) != 0
+  if has_ack && (seg.ack != c.iss + 1U || c.syn_attempts == 0) {
+    if (seg.flags & tcp_rst) == 0 {
+      self.reply_reset(seg)
+    }
+    return
+  }
+  if (seg.flags & tcp_rst) != 0 {
+    if has_ack {
+      self.reset_tcp(c, now)
+    }
+    return
+  }
+  if (seg.flags & tcp_syn) == 0 {
+    return
+  }
+  c.learn_syn(seg)
+  if has_ack {
+    self.establish_tcp(c, now)
+    c.ack_pending = true
+  } else {
+    // Simultaneous open: retain our ISS and answer with SYN+ACK.
+    c.state = TcpState::SynReceived
+    c.syn_force = true
+  }
+}
+
+///|
+fn TcpConnection::receive_space(self : TcpConnection) -> Int {
+  if self.peer_fin { 0 } else { self.incoming.length() - self.recv_len }
+}
+
+///|
+fn TcpConnection::acceptable(self : TcpConnection, seg : TcpSegment) -> Bool {
+  let rel = sequence_distance(seg.seq, self.recv_next)
+  let len = segment_length(seg)
+  let wnd = self.receive_space()
+  if wnd == 0 {
+    return len == 0 && rel == 0
+  }
+  if len == 0 {
+    return rel >= 0 && rel < wnd
+  }
+  // Permit an overlap even when the segment straddles both sides of the window.
+  rel < wnd && rel > -len
+}
+
+///|
+fn NetStack::receive_segment(self : NetStack, c : TcpConnection, seg : TcpSegment, packet : Bytes, now : Int64) -> Unit {
+  if c.state == TcpState::SynSent {
+    self.receive_syn_sent(c, seg, now)
+    return
+  }
+  if c.state == TcpState::SynReceived {
+    if (seg.flags & tcp_rst) != 0 {
+      if seg.seq == c.recv_next {
+        self.reset_tcp(c, now)
+      }
+      return
+    }
+    if (seg.flags & tcp_syn) != 0 {
+      if seg.seq == c.irs {
+        if !c.passive && (seg.flags & tcp_ack) != 0 && seg.ack == c.iss + 1U && c.syn_attempts > 0 {
+          self.establish_tcp(c, now)
+          c.ack_pending = true
+        } else {
+          c.syn_force = true
+        }
+      }
+      return
+    }
+    if (seg.flags & tcp_ack) == 0 || c.syn_attempts == 0 {
+      return
+    }
+    if seg.ack != c.iss + 1U {
+      self.reply_reset(seg)
+      return
+    }
+    let rel = sequence_distance(seg.seq, c.recv_next)
+    if rel < 0 || rel >= min_int(65535, self.config.tcp_receive_bytes) {
+      c.syn_force = true
+      return
+    }
+    self.establish_tcp(c, now)
+  }
+  if c.state == TcpState::TimeWait {
+    let right = seg.seq + segment_length(seg).to_uint()
+    if (seg.flags & tcp_rst) == 0 && (seg.flags & tcp_fin) != 0 && right == c.recv_next {
+      c.last_active = now
+      c.ack_pending = true
+    }
+    return
+  }
+  if (seg.flags & tcp_rst) != 0 {
+    if seg.seq == c.recv_next {
+      self.reset_tcp(c, now)
+    } else if c.acceptable(seg) {
+      c.ack_pending = true
+    }
+    return
+  }
+  if !c.acceptable(seg) || (seg.flags & tcp_syn) != 0 {
+    c.ack_pending = true
+    return
+  }
+  if (seg.flags & tcp_ack) == 0 {
+    return
+  }
+  if sequence_distance(seg.ack, c.snd_nxt) > 0 {
+    c.ack_pending = true
+    return
+  }
+  let ack_advance = sequence_distance(seg.ack, c.snd_una)
+  if ack_advance >= 0 {
+    c.receive_ack(seg, ack_advance, now)
+  }
+  if c.state == TcpState::Closed || c.state == TcpState::TimeWait {
+    return
+  }
+  c.receive_data(packet, seg, self.config.tcp_reorder_bytes, now)
+}
+
+///|
+fn TcpConnection::receive_data(self : TcpConnection, packet : Bytes, seg : TcpSegment, reorder_limit : Int, now : Int64) -> Unit {
+  let bytes = seg.end - seg.start
+  let has_fin = (seg.flags & tcp_fin) != 0
+  if bytes == 0 && !has_fin {
+    return
+  }
+  self.ack_pending = true
+  if self.peer_fin {
+    return
+  }
+  let rel = sequence_distance(seg.seq, self.recv_next)
+  let space = self.receive_space()
+  let mut right = min_int(bytes, space - rel)
+  let left = max_int(0, -rel)
+  let fin = seg.seq + bytes.to_uint()
+  if has_fin && rel + bytes >= 0 && rel + bytes < space {
+    match self.pending_fin {
+      None => self.pending_fin = Some(fin)
+      Some(existing) => if sequence_distance(fin, existing) < 0 { self.pending_fin = Some(fin) }
+    }
+  }
+  match self.pending_fin {
+    Some(pending) => right = min_int(right, sequence_distance(pending, seg.seq))
+    None => ()
+  }
+  if self.reordered == 0 && rel <= 0 {
+    let len = max_int(0, right - left)
+    if len > 0 {
+      let offset = (self.recv_head + self.recv_len) % self.incoming.length()
+      blit_into_ring(packet, seg.start + left, self.incoming, offset, len)
+      self.recv_len += len
+      self.recv_next += len.to_uint()
+      self.last_active = now
+    }
+    match self.pending_fin {
+      Some(pending) => if pending == self.recv_next { self.finish_read(now) }
+      None => ()
+    }
+    return
+  }
+  let ring = self.incoming
+  let occupied = self.occupied
+  let capacity = ring.length()
+  let mut first_out_of_order : Option[UInt] = None
+  let mut last_out_of_order = 0U
+  for i in left..<max_int(left, right) {
+    let seq = seg.seq + i.to_uint()
+    let delta = sequence_distance(seq, self.recv_next)
+    if delta < 0 {
+      continue
+    }
+    match self.pending_fin {
+      Some(pending) => if sequence_distance(seq, pending) >= 0 { break }
+      None => ()
+    }
+    let index = (self.recv_head + self.recv_len + delta) % capacity
+    if delta == 0 {
+      ring[index] = packet[seg.start + i]
+      self.recv_len += 1
+      self.recv_next += 1U
+      self.last_active = now
+      self.drain_reassembly()
+    } else {
+      if occupied[index].to_int() == 0 {
+        if self.reordered >= reorder_limit {
+          break
+        }
+        occupied[index] = 1.to_byte()
+        ring[index] = packet[seg.start + i]
+        self.reordered += 1
+      }
+      match first_out_of_order {
+        None => first_out_of_order = Some(seq)
+        Some(_) => ()
+      }
+      last_out_of_order = seq
+    }
+  }
+  if self.recv_ranges.length() > 0 {
+    prune_ranges(self.recv_ranges, self.recv_next)
+  }
+  match first_out_of_order {
+    Some(first) => {
+      self.most_recent = last_out_of_order
+      record_range(self.recv_ranges, first, last_out_of_order + 1U)
+    }
+    None => ()
+  }
+  match self.pending_fin {
+    Some(pending) => if pending == self.recv_next { self.finish_read(now) }
+    None => ()
+  }
+}
+
+///|
+fn TcpConnection::drain_reassembly(self : TcpConnection) -> Unit {
+  let flags = self.occupied
+  let capacity = flags.length()
+  while self.reordered > 0 && self.recv_len < capacity {
+    match self.pending_fin {
+      Some(fin) => if fin == self.recv_next { return }
+      None => ()
+    }
+    let offset = (self.recv_head + self.recv_len) % capacity
+    if flags[offset].to_int() == 0 {
+      return
+    }
+    flags[offset] = 0.to_byte()
+    self.recv_len += 1
+    self.recv_next += 1U
+    self.reordered -= 1
+  }
+}
+
+///|
+fn TcpConnection::finish_read(self : TcpConnection, now : Int64) -> Unit {
+  self.recv_next += 1U
+  self.peer_fin = true
+  self.reordered = 0
+  self.pending_fin = None
+  self.last_active = now
+  self.state = match self.state {
+    TcpState::Established => TcpState::CloseWait
+    TcpState::FinWait1 => TcpState::Closing
+    TcpState::FinWait2 => TcpState::TimeWait
+    state => state
+  }
+}
+
+///|
+fn TcpConnection::sack_options(self : TcpConnection) -> Bytes {
+  let ranges = self.recv_ranges
+  if !self.peer_sack || self.reordered == 0 || ranges.length() == 0 {
+    return empty_payload
+  }
+  let mut recent = -1
+  for i in 0..<ranges.length() {
+    let (left, right) = ranges[i]
+    if sequence_distance(self.most_recent, left) >= 0 && sequence_distance(self.most_recent, right) < 0 {
+      recent = i
+      break
+    }
+  }
+  let count = min_int(4, ranges.length())
+  let mut options = Bytes::new(4 + 8 * count)
+  options[0] = 5.to_byte()
+  options[1] = (2 + 8 * count).to_byte()
+  let mut emitted = 0
+  if recent >= 0 {
+    let (left, right) = ranges[recent]
+    put_u32(mut options, 2, left)
+    put_u32(mut options, 6, right)
+    emitted += 1
+  }
+  let mut i = ranges.length()
+  while emitted < count {
+    i -= 1
+    if i != recent {
+      let (left, right) = ranges[i]
+      put_u32(mut options, 2 + emitted * 8, left)
+      put_u32(mut options, 6 + emitted * 8, right)
+      emitted += 1
+    }
+  }
+  options
+}
