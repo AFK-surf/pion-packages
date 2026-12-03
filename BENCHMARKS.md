@@ -3723,3 +3723,37 @@ stdout SHA-256 `a2312e61a71c3b9755362a242f629e65db93d89d20de822434d4fa0742903a34
 
 如实说明：两项均落后 Go。握手 0.28×（2.13 ms vs 0.59 ms / 次）主要来自 `crypto` 的纯 Pion X25519 / Ed25519 对比 Go 手写汇编；记录收发 0.10×（21.4 vs 206.2 MB/s）主要来自 `crypto` 的可移植软件 AES-GCM 对比 Go 的 AES-NI + CLMUL，以及记录层每条记录的拷贝。主机无 `/usr/bin/time`，峰值 RSS 未采集。
 
+## AEAD and record data-plane update
+
+Baseline `6176f91`, Linux x86_64 on an AMD Ryzen 7 PRO 8845HS, Pion `22eabaa7` native release, and Go 1.26.0. Each comparison pins all implementations to the same logical CPU and runs one warmup and five rotating rounds with `scripts/bench_compare.py`. GNU Time 1.9 records peak RSS. The host was shared.
+
+The crypto cases use the inputs from `packages/crypto/bench/run_bench.sh`. The AES small-packet rate counts one operation per seal or open. Both bulk rates count processed bytes in both operations.
+
+| Workload | Implementation | Median / min / p95 (ms) | ns/op | MB/s | Peak RSS (MiB) | Speed vs baseline |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| ChaCha20-Poly1305, 4 MiB pair | before | 98.3 / 93.9 / 101.2 | — | 85.31 | 2.29 | 1.00× |
+| ChaCha20-Poly1305, 4 MiB pair | after | 94.4 / 89.5 / 98.1 | — | 88.86 | 2.32 | 1.04× |
+| ChaCha20-Poly1305, 4 MiB pair | go | 14.4 / 13.9 / 15.2 | — | 581.75 | 7.22 | 6.82× |
+| AES-256-GCM, 256 B packets | before | 4666.1 / 3735.8 / 6062.0 | 15,554 | 16.46 | 2.18 | 1.00× |
+| AES-256-GCM, 256 B packets | after | 3968.2 / 3549.5 / 4329.4 | 13,227 | 19.35 | 2.18 | 1.18× |
+| AES-256-GCM, 256 B packets | go | 136.9 / 118.7 / 245.3 | 456 | 560.98 | 9.05 | 34.08× |
+| AES-256-GCM, 64 KiB pairs | before | 3514.7 / 3242.2 / 3838.1 | 3,514,665 | 37.29 | 2.27 | 1.00× |
+| AES-256-GCM, 64 KiB pairs | after | 3340.3 / 3135.5 / 3483.7 | 3,340,250 | 39.24 | 2.31 | 1.05× |
+| AES-256-GCM, 64 KiB pairs | go | 94.2 / 89.3 / 104.0 | 94,229 | 1390.99 | 8.22 | 37.30× |
+
+All timed outputs matched byte for byte.
+
+- ChaCha20-Poly1305, 4 MiB pair `9db22190a99f30db58021231553e710a5d8565def80c3f5ca966f892fb4aca06`
+- AES-256-GCM, 256 B packets `1ba141137b446d4f7a6ee007e38d45e91d7d6ac880359fde80e2e1c4309af10b`
+- AES-256-GCM, 64 KiB pairs `2ff467f7562587b6c048b0e0d40609def2bb56297f58fdab050a0bc86e46a4c0`
+
+Pion allocation profiling at sample rate 1 gives the following total managed and backing heap bytes. The AES numbers divide the full process totals by 150,000 small pairs or 1,000 large pairs, so they include setup. The ChaCha20 benchmark performs one bulk pair.
+
+| Metric | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| ChaCha20-Poly1305, allocated bytes per 4 MiB pair | 8,541,478 | 8,541,478 | 0 |
+| AES-256-GCM, allocated bytes per 256 B pair | 6,400 | 6,112 | −288 (−4.50%) |
+| AES-256-GCM, allocated bytes per 64 KiB pair | 137,039 | 136,751 | −288 (−0.21%) |
+| Crypto release Wasm smoke build | 224,614 B | 223,816 B | −798 B (−0.36%) |
+
+TLS bulk ran at 24.63 → 24.08 MB/s and 20.34 → 22.50 MB/s. Allocated bytes per application record fell by 50.5%. WireGuard TransportScratch improved from 17,809 to 16,122 ns per pair. Peer event processing improved from 18,445 to 17,211 ns per pair. Full timings, allocation methodology and Wasm sizes are in the [TLS benchmarks](packages/tls13/BENCHMARKS.md) and [WireGuard benchmarks](packages/wireguard/BENCHMARKS.md).
