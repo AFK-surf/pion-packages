@@ -3781,3 +3781,19 @@ stdout SHA-256 `9eafc2d8da70c89bc67d1783a2b02dddd9f8db4f27e7cc6033ef833b2a2c2ad6
 stdout SHA-256 `6d6bb23b7ecb38dffb60707cb8d7f88ad2253e56795a5f9cba9e89b643c2d91a` (all implementations and rounds identical).
 
 如实说明：两项均落后 Go stdlib（Stream 0.06×、UDP 0.20×），主因是 `crypto` 的可移植恒定时间标量 AES-GCM 对比 Go 标准库在 x86_64 上的 AES-NI + PCLMULQDQ 硬件指令加速。
+
+## Post-quantum packages `sha3`, `mlkem768` 0.1.0
+
+Same Linux x86_64 sandbox (2 paravirtual vCPUs), Pion `22eabaa7` release builds and Go 1.24.4 standard library. Each comparison used one warmup, five interleaved rounds, matching inputs and SHA-256-identical stdout. Peak RSS was not available on this host. Reproduce with `sh scripts/bench_pqc.sh`.
+
+| Workload | Implementation | Median (ms) | Min (ms) | p95 (ms) | Throughput | ns/op | Speedup vs Go |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 SHA3-256 digests of 1 MiB plus a 1 MiB SHAKE256 squeeze | Pion | 492.194 | 491.847 | 492.337 | 70.30 MB/s | 14914962.58 | 0.40× |
+| Same SHA3 workload | Go `crypto/sha3` | 194.966 | 194.656 | 195.255 | 177.48 MB/s | 5908071.45 | 1.00× |
+| 1,000 ML-KEM-768 `KeyGen(d ‖ z)` + `Decaps` rounds | Pion | 484.057 | 483.870 | 485.108 | — | 484056.66 | 0.62× |
+| Same ML-KEM workload | Go `crypto/mlkem` | 300.611 | 299.459 | 301.357 | — | 300610.89 | 1.00× |
+
+Pion was slower in both workloads. Go's amd64 Keccak permutation is hand-written assembly, while the Pion permutation is portable straight-line `UInt64` code that is also the `#verify` kernel. The ML-KEM workload decapsulates a fixed-pattern ciphertext, so every round takes the implicit-rejection path: full decryption, re-encryption, constant-time comparison and selection. Pion keeps every coefficient in canonical form and reduces after each multiplication, without lazy reduction. Go's public API has no deterministic encapsulation, so encapsulation is measured only inside decapsulation.
+
+- `sha3` SHA-256: `56628e148a5e33247dbb803f87ed9a04f66a43d229f23d9f9d7d73146a38eee9`
+- `mlkem768` SHA-256: `98e889f791c90f072f490905f2fb762aecdd2733072611978d5459704c4927a2`

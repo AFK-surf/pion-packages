@@ -261,3 +261,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - `packages/netaddr/go_vectors_test.pion` adapts Go 1.25.5 `src/net/netip/netip_test.go`, Copyright 2009 The Go Authors, [BSD-3-Clause](LICENSES/Go-BSD-3-Clause.txt).
 - `packages/noise/vectors_test.pion` includes the IK and IKpsk2 BLAKE2s ChaChaPoly vectors from [Cacophony](https://github.com/haskell-cryptography/cacophony), dedicated to the public domain under the Unlicense.
 - `packages/wireguard/protocol_test.pion` and `peer_test.pion` adapt WireGuard test scenarios and include records generated with [wireguard-go](https://github.com/WireGuard/wireguard-go/tree/b3bc704ef0ee21a36298601a9e1e5ff90377ac52), Copyright (C) 2017–2025 WireGuard LLC, MIT.
+
+### Post-quantum package test vectors
+
+- `packages/mlkem768/acvp_test.pion` includes ML-KEM-768 test cases from the NIST [ACVP-Server](https://github.com/usnistgov/ACVP-Server) `gen-val/json-files/ML-KEM-keyGen-FIPS203` and `ML-KEM-encapDecap-FIPS203` sets. These are works of the U.S. Government and are not subject to copyright protection in the United States.
+- `packages/sha3/vectors_test.pion` uses the example messages from NIST FIPS 202 and its example value files (U.S. Government works).
