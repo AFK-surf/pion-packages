@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
@@ -10,6 +11,7 @@ import (
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
@@ -17,7 +19,10 @@ import (
 	"math/big"
 	"os"
 
+	"golang.org/x/crypto/blake2s"
 	"golang.org/x/crypto/chacha20poly1305"
+	"golang.org/x/crypto/nacl/box"
+	"golang.org/x/crypto/nacl/secretbox"
 	"golang.org/x/crypto/pbkdf2"
 	"golang.org/x/crypto/scrypt"
 )
@@ -362,6 +367,148 @@ func benchScrypt() int {
 	return 0
 }
 
+// ── v0.5.0 primitives ──
+
+func benchBlake2s() int {
+	chunk := makeBuf(65536)
+	h, err := blake2s.New256(nil)
+	if err != nil {
+		return 1
+	}
+	for i := 0; i < 256; i++ {
+		h.Write(chunk)
+	}
+	fmt.Printf("blake2s=%s\n", hex.EncodeToString(h.Sum(nil)))
+	return 0
+}
+
+func benchSecretbox() int {
+	var key [32]byte
+	var nonce [24]byte
+	for i := 0; i < 32; i++ {
+		key[i] = byte(0x80 + i)
+	}
+	for i := 0; i < 24; i++ {
+		nonce[i] = byte(0x40 + i)
+	}
+	pt := makeBuf(256)
+	h := sha256.New()
+	for i := 0; i < 150000; i++ {
+		nonce[0] = byte(i & 0xFF)
+		nonce[1] = byte((i >> 8) & 0xFF)
+		nonce[2] = byte((i >> 16) & 0xFF)
+		sealed := secretbox.Seal(nil, pt, &nonce, &key)
+		opened, ok := secretbox.Open(nil, sealed, &nonce, &key)
+		if !ok || len(opened) != len(pt) {
+			return 2
+		}
+		h.Write(sealed)
+	}
+	fmt.Printf("secretbox_sha256=%s\n", hex.EncodeToString(h.Sum(nil)))
+	return 0
+}
+
+func benchNaclBox() int {
+	var aliceSk, bobPk, bobSk, alicePk [32]byte
+	var nonce [24]byte
+	a, _ := hex.DecodeString("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+	b, _ := hex.DecodeString("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+	c, _ := hex.DecodeString("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+	d, _ := hex.DecodeString("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+	copy(aliceSk[:], a)
+	copy(bobPk[:], b)
+	copy(bobSk[:], c)
+	copy(alicePk[:], d)
+	pt := makeBuf(256)
+	h := sha256.New()
+	for i := 0; i < 500; i++ {
+		nonce[0] = byte(i & 0xFF)
+		nonce[1] = byte((i >> 8) & 0xFF)
+		sealed := box.Seal(nil, pt, &nonce, &bobPk, &aliceSk)
+		opened, ok := box.Open(nil, sealed, &nonce, &alicePk, &bobSk)
+		if !ok || len(opened) != len(pt) {
+			return 2
+		}
+		h.Write(sealed)
+	}
+	fmt.Printf("nacl_box_sha256=%s\n", hex.EncodeToString(h.Sum(nil)))
+	return 0
+}
+
+func benchXChaCha20() int {
+	key, _ := hex.DecodeString("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+	nonce, _ := hex.DecodeString("404142434445464748494a4b4c4d4e4f5051525354555657")
+	aad := []byte("pion-crypto-bench-small-aad")
+	pt := makeBuf(256)
+	aead, err := chacha20poly1305.NewX(key)
+	if err != nil {
+		return 1
+	}
+	h := sha256.New()
+	for i := 0; i < 150000; i++ {
+		nonce[0] = byte(i & 0xFF)
+		nonce[1] = byte((i >> 8) & 0xFF)
+		nonce[2] = byte((i >> 16) & 0xFF)
+		sealed := aead.Seal(nil, nonce, pt, aad)
+		opened, err := aead.Open(nil, nonce, sealed, aad)
+		if err != nil || len(opened) != len(pt) {
+			return 2
+		}
+		h.Write(sealed)
+	}
+	fmt.Printf("xchacha20poly1305_sha256=%s\n", hex.EncodeToString(h.Sum(nil)))
+	return 0
+}
+
+// Same workload and output as aes256gcm_small, but through one cached AEAD sealing and opening
+// in place in a reused buffer (the counterpart of crypto::Aes256GcmKey::{seal,open}_in_place).
+func benchAes256GcmKeyInPlace() int {
+	key, _ := hex.DecodeString("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+	nonce, _ := hex.DecodeString("070000004041424344454647")
+	aad := []byte("pion-crypto-bench-small-aad")
+	pt := makeBuf(256)
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		return 1
+	}
+	aead, err := cipher.NewGCM(blk)
+	if err != nil {
+		return 1
+	}
+	buf := make([]byte, 256+16)
+	h := sha256.New()
+	for i := 0; i < 150000; i++ {
+		nonce[0] = byte(i & 0xFF)
+		nonce[1] = byte((i >> 8) & 0xFF)
+		nonce[2] = byte((i >> 16) & 0xFF)
+		copy(buf, pt)
+		sealed := aead.Seal(buf[:0], nonce, buf[:256], aad)
+		h.Write(sealed)
+		opened, err := aead.Open(buf[:0], nonce, buf[:272], aad)
+		if err != nil || len(opened) != len(pt) {
+			return 2
+		}
+	}
+	fmt.Printf("aes256gcm_small_sha256=%s\n", hex.EncodeToString(h.Sum(nil)))
+	return 0
+}
+
+func benchRsaPss() int {
+	nb, _ := hex.DecodeString("00a2b451a07d0aa5f96e455671513550514a8a5b462ebef717094fa1fee82224e637f9746d3f7cafd31878d80325b6ef5a1700f65903b469429e89d6eac8845097b5ab393189db92512ed8a7711a1253facd20f79c15e8247f3d3e42e46e48c98e254a2fe9765313a03eff8f17e1a029397a1fa26a8dce26f490ed81299615d9814c22da610428e09c7d9658594266f5c021d0fceca08d945a12be82de4d1ece6b4c03145b5d3495d4ed5411eb878daf05fd7afc3e09ada0f1126422f590975a1969816f48698bcbba1b4d9cae79d460d8f9f85e7975005d9bc22c4e5ac0f7c1a45d12569a62807d3b9a02e5a530e773066f453d1f5b4c2e9cf7820283f742b9d5")
+	sig, _ := hex.DecodeString("0658c68fe0895646056d9bca422a64fe48813b4e14f0c8c4122e56d345b6813dc6286ffde014617e351c7af0a0d2c0f285def79cb734e1e055a25fa6fddc1c07da17b4b235c637413b1849c24311fa72331f4c0458c364a4916de8619b884d7e37288fad12926fc091f4851686a04fd0a504dbce3db370663a6ea6128fea86c2ca94c63e0d34d7f2c845b5d71d9a5e544451f524a451acb85c49bba7864e0a34a48613a819caf3dfd0d510c940f1df21c3373915be1f3509a557fa4d5a4e9f273e85467961133e2482c0907386454228fb0246638616fc31bbb6fa7c2361b8035994eec69a923f4c0bb0ba8696dfe8b1400c2398d7b343fdf498b1116c8de602")
+	msg, _ := hex.DecodeString("0000000000000000000000000000000000000000")
+	pub := &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: 65537}
+	ok := 0
+	for i := 0; i < 2000; i++ {
+		digest := sha256.Sum256(msg)
+		if rsa.VerifyPSS(pub, crypto.SHA256, digest[:], sig, &rsa.PSSOptions{SaltLength: 32, Hash: crypto.SHA256}) == nil {
+			ok++
+		}
+	}
+	fmt.Printf("rsa_pss_sha256_ok=%d\n", ok)
+	return 0
+}
+
 func main() {
 	mode := "sha256"
 	if len(os.Args) > 1 {
@@ -396,8 +543,20 @@ func main() {
 		os.Exit(benchPbkdf2Sha256())
 	case "scrypt":
 		os.Exit(benchScrypt())
+	case "blake2s":
+		os.Exit(benchBlake2s())
+	case "secretbox":
+		os.Exit(benchSecretbox())
+	case "nacl_box":
+		os.Exit(benchNaclBox())
+	case "xchacha20":
+		os.Exit(benchXChaCha20())
+	case "aes256gcm_key_inplace":
+		os.Exit(benchAes256GcmKeyInPlace())
+	case "rsa_pss":
+		os.Exit(benchRsaPss())
 	default:
-		fmt.Println("usage: crypto_bench_go [sha256|sha512|hmac256|ed25519|x25519|hkdf256|chacha20|p256|aes256gcm|aes256gcm_small|p256_ecdh|p256_validate|pbkdf2_sha256|scrypt]")
+		fmt.Println("usage: crypto_bench_go [sha256|sha512|hmac256|ed25519|x25519|hkdf256|chacha20|p256|aes256gcm|aes256gcm_small|p256_ecdh|p256_validate|pbkdf2_sha256|scrypt|blake2s|secretbox|nacl_box|xchacha20|aes256gcm_key_inplace|rsa_pss]")
 		os.Exit(1)
 	}
 }

@@ -1917,6 +1917,20 @@ _SHA-256 verified identical across all implementations and rounds: `8e7d2450047c
 | PBKDF2-HMAC-SHA256（500,000 次迭代，32 B，v0.4.1） | 175.074 ms / 1.81 MiB | 55.964 ms / 4.97 MiB | 350.15 ns/op | 0.32x（Go `-tags purego` 纯标量的 0.95x） |
 | scrypt（`N=16384, r=8, p=1`，32 B × 4，v0.4.1） | 101.280 ms / **17.80 MiB** | 83.341 ms / 39.38 MiB | 25.32 ms/op | 0.82x |
 
+v0.5.0 新原语（`Linux x86_64`，2 vCPU 沙箱 `l4h paravirtual vCPU`，`AFK-surf/pion@56d114a`（CI `PION_REV`）`--release` vs Go `go1.26.0` + `golang.org/x/crypto v0.58.0`；`scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替，7 个负载双方 stdout SHA-256 逐字节一致；该环境无 RSS 采样，峰值 RSS 记为 N/A）：
+
+| Workload | Pion Median | Go Median | Pion 吞吐 / 单次 | Pion vs Go |
+| --- | ---: | ---: | ---: | ---: |
+| BLAKE2s-256（16 MiB 流式，vs `x/crypto/blake2s`） | 385.158 ms | 53.929 ms | 43.56 MB/s | 0.14x |
+| XSalsa20-Poly1305 secretbox（150,000 × 256 B 加密 + 解密，vs `nacl/secretbox`） | 2,661.524 ms | 677.150 ms | 8.87 µs/op | 0.25x |
+| NaCl `crypto_box`（500 加密 + 500 解密，每次一次 X25519，vs `nacl/box`） | 509.270 ms | 208.862 ms | 509.27 µs/op | 0.41x |
+| XChaCha20-Poly1305（150,000 × 256 B 加密 + 解密，vs `chacha20poly1305.NewX`） | 2,865.135 ms | 449.293 ms | 9.55 µs/op | 0.16x |
+| AES-256-GCM 缓存密钥原地（150,000 × 256 B，`Aes256GcmKey::seal_in_place` / `open_in_place`） | 5,876.639 ms | 289.415 ms | 19.59 µs/op | 0.05x |
+| AES-256-GCM 一次性（同负载，`aes256_gcm_seal` / `open`，同机对照） | 7,971.676 ms | 337.161 ms | 26.57 µs/op | 0.04x |
+| RSASSA-PSS SHA-256 验签（2,000 × 2048 位） | 2,430.381 ms | 162.012 ms | 1.22 ms/op | 0.07x |
+
+全部落后，如实记录：Go 在 x86_64 上用 AES-NI / PCLMULQDQ、AVX2 / SSSE3 汇编（ChaCha20、Poly1305、BLAKE2s、Salsa20）与汇编大数乘法，本包是 Native / `wasm32` 共用的纯标量常量时间 Pion 代码。同一负载下，缓存密钥的原地 AES-256-GCM 比一次性 API 快 **1.36×**（26.57 → 19.59 µs/op；省掉每包的 AES 密钥扩展、`H` 计算和输出缓冲分配）。BLAKE2s 吞吐低于同包 SHA-256，是后续优化候选。
+
 v0.4.1（性能补丁，API 与输出不变，`wasm_smoke` SHA-256 同 v0.4.0）：scrypt 改用打包 `FixedArray[UInt64]` 的 `V` / `xy`、Phase 1 直接写 `V`、Phase 2 融合 `BlockMix(X ^ V[j])`，0.62x → **0.82x**、峰值 RSS 33.78 → **17.80 MiB**（余下约 18–19 ms 差距对应 QBE 把每次循环移位生成 `lsl`/`lsr`/`orr` 三条指令而非 ARM64 单条 `ror`）；PBKDF2-HMAC-SHA256 内循环改用全展开的 32 字节单块 SHA-256 压缩，0.20x → **0.32x**，对 Go `-tags purego` 纯标量 SHA-256 为 **0.95x**（320 ns/op），余下差距即 ARMv8 `SHA256H` 约 3.1× 的硬件指令优势。
 
 v0.4.0：83 / 83 单测；`wasm_smoke` 4 模式 stdout 均为 `4605 B`、SHA-256 `3f3456531e2f127a430ddf46647ed4d68a38c93f00c57e0b730476ffc6f97108`（新增 PBKDF2 / scrypt 向量）。新增 2 行数据取自包 v0.4.0 README，迭代数按 Go 侧 ≥ 50 ms 实际工作量设定；发布验证中 `audit_v040/run_audit.sh` 的 `bench` 门禁复测 Go 固定进程开销占 6 % / 4 %，进程内放大复测 PBKDF2 0.185x、scrypt 0.587x，与仓库比值（0.208x / 0.633x）相差在 1.1 倍以内。PBKDF2 落后来自 Go 在 `darwin/arm64` 上用 ARMv8 `SHA256H` 指令（与 SHA-256 行同一差距）；scrypt 主要受 Salsa20/8 与内存带宽限制，达 Go 的 0.62x，峰值 RSS 33.78 MiB 低于 Go 的 39.81 MiB。v0.4.0 红队审计（[`packages/crypto/audit_v040/REPORT.md`](packages/crypto/audit_v040/REPORT.md)）：0 P0 + 1 P1 + 3 P2 全部修复，1,103 个 Go / Node.js 交叉核对向量 4 模逐字节一致，17 / 17 变异体被检出。

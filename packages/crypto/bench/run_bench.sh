@@ -191,3 +191,63 @@ python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --baseline go_xcrypto \
   --warmup 1 --rounds 5 --ops 4 \
   --md-out "$OUT_DIR/bench_scrypt.md" --json-out "$OUT_DIR/bench_scrypt.json"
+
+echo ""
+echo "=== BENCH 15: BLAKE2s-256 (16 MiB streaming) ==="
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "Crypto Bench 15: BLAKE2s-256 (16 MiB streaming)" \
+  --impl "pion=$BIN_DIR/pion_crypto_bench blake2s" \
+  --impl "go_xcrypto=$BIN_DIR/go_crypto_bench blake2s" \
+  --baseline go_xcrypto \
+  --warmup 1 --rounds 5 --bytes 16777216 \
+  --md-out "$OUT_DIR/bench_blake2s.md" --json-out "$OUT_DIR/bench_blake2s.json"
+
+echo ""
+echo "=== BENCH 16: XSalsa20-Poly1305 secretbox (150,000 x 256 B seal + open) ==="
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "Crypto Bench 16: XSalsa20-Poly1305 secretbox (150,000 x 256 B seal + open)" \
+  --impl "pion=$BIN_DIR/pion_crypto_bench secretbox" \
+  --impl "go_xcrypto=$BIN_DIR/go_crypto_bench secretbox" \
+  --baseline go_xcrypto \
+  --warmup 1 --rounds 5 --ops 300000 \
+  --md-out "$OUT_DIR/bench_secretbox.md" --json-out "$OUT_DIR/bench_secretbox.json"
+
+echo ""
+echo "=== BENCH 17: NaCl crypto_box (500 seal + 500 open) ==="
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "Crypto Bench 17: NaCl crypto_box (500 seal + 500 open)" \
+  --impl "pion=$BIN_DIR/pion_crypto_bench nacl_box" \
+  --impl "go_xcrypto=$BIN_DIR/go_crypto_bench nacl_box" \
+  --baseline go_xcrypto \
+  --warmup 1 --rounds 5 --ops 1000 \
+  --md-out "$OUT_DIR/bench_nacl_box.md" --json-out "$OUT_DIR/bench_nacl_box.json"
+
+echo ""
+echo "=== BENCH 18: XChaCha20-Poly1305 (150,000 x 256 B seal + open) ==="
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "Crypto Bench 18: XChaCha20-Poly1305 (150,000 x 256 B seal + open)" \
+  --impl "pion=$BIN_DIR/pion_crypto_bench xchacha20" \
+  --impl "go_xcrypto=$BIN_DIR/go_crypto_bench xchacha20" \
+  --baseline go_xcrypto \
+  --warmup 1 --rounds 5 --ops 300000 \
+  --md-out "$OUT_DIR/bench_xchacha20.md" --json-out "$OUT_DIR/bench_xchacha20.json"
+
+echo ""
+echo "=== BENCH 19: AES-256-GCM cached key in place (150,000 x 256 B seal + open) ==="
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "Crypto Bench 19: AES-256-GCM cached key in place (150,000 x 256 B seal + open)" \
+  --impl "pion=$BIN_DIR/pion_crypto_bench aes256gcm_key_inplace" \
+  --impl "go_stdlib=$BIN_DIR/go_crypto_bench aes256gcm_key_inplace" \
+  --baseline go_stdlib \
+  --warmup 1 --rounds 5 --ops 300000 \
+  --md-out "$OUT_DIR/bench_aes256gcm_key_inplace.md" --json-out "$OUT_DIR/bench_aes256gcm_key_inplace.json"
+
+echo ""
+echo "=== BENCH 20: RSASSA-PSS SHA-256 verify (2,000 x 2048-bit) ==="
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "Crypto Bench 20: RSASSA-PSS SHA-256 verify (2,000 x 2048-bit)" \
+  --impl "pion=$BIN_DIR/pion_crypto_bench rsa_pss" \
+  --impl "go_stdlib=$BIN_DIR/go_crypto_bench rsa_pss" \
+  --baseline go_stdlib \
+  --warmup 1 --rounds 5 --ops 2000 \
+  --md-out "$OUT_DIR/bench_rsa_pss.md" --json-out "$OUT_DIR/bench_rsa_pss.json"

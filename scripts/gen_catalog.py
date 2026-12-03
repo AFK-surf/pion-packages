@@ -71,9 +71,9 @@ PACKAGE_META = {
              ["crdt", "yjs", "yata", "collaboration", "sync", "ytext", "ymap", "协同编辑"]),
     "cron": ("core-utils", "Cron expression parser and calendar scheduler with Quartz L/W/# extensions and macros",
              ["cron", "crontab", "schedule", "quartz", "timer", "next-run", "定时任务"]),
-    "crypto": ("crypto-auth", "SHA-1/2, HMAC, HKDF, PBKDF2, scrypt, AES-GCM, ChaCha20-Poly1305, Ed25519, X25519, P-256 and RSA",
-               ["sha256", "sha512", "aes", "gcm", "chacha20", "ed25519", "x25519", "p256", "rsa", "pbkdf2", "scrypt",
-                "hmac", "hkdf", "密码学"]),
+    "crypto": ("crypto-auth", "SHA-1/2, BLAKE2s, HMAC/HKDF, PBKDF2, scrypt, AES-GCM, XChaCha20-Poly1305, NaCl box, Ed/X25519, P-256, RSA",
+               ["sha256", "sha512", "blake2s", "aes", "gcm", "chacha20", "xchacha20", "xsalsa20", "nacl", "ed25519",
+                "x25519", "p256", "rsa", "rsa-pss", "pbkdf2", "scrypt", "hmac", "hkdf", "drbg", "密码学"]),
     "csp": ("web-net", "W3C CSP Level 3 policy parsing/enforcement and WHATWG Fetch CORS checks",
             ["csp", "content-security-policy", "cors", "origin", "nonce", "preflight", "安全策略"]),
     "css": ("markup-docs", "CSS Syntax 3 tokenizer/parser, Selectors 4 specificity, Media Queries 4 and CSS Color 4",
@@ -409,10 +409,9 @@ def build_catalog():
             if not keywords or len(set(keywords)) != len(keywords):
                 fail("PACKAGE_META[%s]: keywords must be non-empty and unique" % name)
 
-        packages.append({
+        pkg_entry = {
             "name": name,
             "version": entry["version"],
-            "tag": entry.get("tag") or None,
             "subdir": subdir,
             "category": category,
             "summary": summary,
@@ -420,7 +419,13 @@ def build_catalog():
             "deps": deps,
             "wasm32": os.path.isfile(os.path.join(ROOT, subdir, "wasm_smoke", "pion.toml")),
             "world_free": is_world_free(subdir),
-        })
+        }
+        # pion SPEC §6: an explicit `null` is a catalog type error, so a `rev` / `branch` pinned
+        # entry (no tag) omits `tag` instead of emitting `"tag": null`.
+        if entry.get("tag"):
+            pkg_entry = {"name": name, "version": entry["version"], "tag": entry["tag"],
+                         **{k: v for k, v in pkg_entry.items() if k not in ("name", "version")}}
+        packages.append(pkg_entry)
 
     names = {p["name"] for p in packages}
     for p in packages:
