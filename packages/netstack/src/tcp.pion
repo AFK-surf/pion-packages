@@ -9,6 +9,8 @@ struct TcpConnection {
   mut irs : UInt
   mut state : TcpState
   mut ready : Bool
+  mut owned : Bool
+  mut eof_seen : Bool
   mut reset : Bool
   mut last_active : Int64
   mut path_mtu : Int
@@ -25,7 +27,7 @@ struct TcpConnection {
   mut snd_wl1 : UInt
   mut snd_wl2 : UInt
   mut incoming : Bytes
-  mut occupied : Bytes
+  recv_limit : Int
   mut recv_head : Int
   mut recv_len : Int
   mut recv_next : UInt
@@ -38,7 +40,8 @@ struct TcpConnection {
   mut sent_fin : Bool
   mut ack_pending : Bool
   mut syn_force : Bool
-  mut syn_attempts : Int
+  mut syn_sent : Bool
+  mut syn_timeouts : Int
   mut rtt_at : Int64
   mut rtt_seq : UInt
   mut srtt : Int64
@@ -102,6 +105,8 @@ fn NetStack::new_tcp(self : NetStack, flow : Flow, slot : Int, passive : Bool, n
     irs: 0U,
     state: if passive { TcpState::SynReceived } else { TcpState::SynSent },
     ready: false,
+    owned: !passive,
+    eof_seen: false,
     reset: false,
     last_active: now,
     path_mtu: self.config.mtu,
@@ -118,7 +123,7 @@ fn NetStack::new_tcp(self : NetStack, flow : Flow, slot : Int, passive : Bool, n
     snd_wl1: 0U,
     snd_wl2: 0U,
     incoming: empty_payload,
-    occupied: empty_payload,
+    recv_limit: self.config.tcp_receive_bytes,
     recv_head: 0,
     recv_len: 0,
     recv_next: 0U,
@@ -131,7 +136,8 @@ fn NetStack::new_tcp(self : NetStack, flow : Flow, slot : Int, passive : Bool, n
     sent_fin: false,
     ack_pending: false,
     syn_force: true,
-    syn_attempts: 0,
+    syn_sent: false,
+    syn_timeouts: 0,
     rtt_at: -1L,
     rtt_seq: 0U,
     srtt: 0L,
@@ -168,7 +174,7 @@ fn NetStack::get_tcp(self : NetStack, handle : StreamHandle) -> Option[TcpConnec
     return None
   }
   match self.tcp[handle.slot] {
-    Some(connection) => if connection.handle.generation == handle.generation { Some(connection) } else { None }
+    Some(connection) => if connection.owned && connection.handle.generation == handle.generation { Some(connection) } else { None }
     None => None
   }
 }
@@ -227,6 +233,7 @@ pub fn NetStack::accept(self : NetStack) -> Option[AcceptedStream] {
       Some(connection) => {
         if connection.ready {
           connection.ready = false
+          connection.owned = true
           return Some(AcceptedStream::{ flow: connection.flow, handle: connection.handle })
         }
       }
@@ -247,6 +254,13 @@ pub fn NetStack::tcp_info(self : NetStack, handle : StreamHandle) -> Option[TcpI
       retransmitted_segments: c.retransmitted,
       selective_retransmissions: c.selective_retransmitted,
       window_probes: c.probes,
+      srtt_ms: c.srtt,
+      rttvar_ms: c.rttvar,
+      rto_ms: c.rto,
+      cwnd: c.cwnd,
+      peer_fin: c.peer_fin,
+      local_fin: c.sent_fin,
+      reset: c.reset,
     })
     None => None
   }
@@ -266,9 +280,17 @@ pub fn NetStack::write(self : NetStack, handle : StreamHandle, payload : Bytes) 
   if !c.can_write() {
     return Err(StackError::WrongState)
   }
+  let limit = self.config.tcp_send_bytes
+  let size = min_int(payload.length(), limit - c.send_len)
+  if size == 0 {
+    return Ok(0)
+  }
+  if c.send_len + size > c.outbound.length() {
+    c.outbound = grow_ring(c.outbound, c.send_head, c.send_len, c.send_len + size, limit)
+    c.send_head = 0
+  }
   let buffer = c.outbound
   let capacity = buffer.length()
-  let size = min_int(payload.length(), capacity - c.send_len)
   let offset = (c.send_head + c.send_len) % capacity
   blit_into_ring(payload, 0, buffer, offset, size)
   c.send_len += size
@@ -305,6 +327,7 @@ pub fn NetStack::read(self : NetStack, handle : StreamHandle, maximum : Int) -> 
   let size = min_int(maximum, c.recv_len)
   if size <= 0 {
     if c.recv_len == 0 && c.peer_fin {
+      c.eof_seen = true
       if c.state == TcpState::Closed {
         self.tcp[handle.slot] = None
       }
@@ -314,8 +337,7 @@ pub fn NetStack::read(self : NetStack, handle : StreamHandle, maximum : Int) -> 
   }
   let bytes = Bytes::new(size)
   blit_from_ring(c.incoming, c.recv_head, bytes, 0, size)
-  c.recv_head = (c.recv_head + size) % c.incoming.length()
-  c.recv_len -= size
+  c.consume_recv(size)
   c.ack_pending = c.state != TcpState::Closed
   ReadResult::Data(bytes)
 }
@@ -338,19 +360,64 @@ pub fn NetStack::abort(self : NetStack, handle : StreamHandle, now_ms : Int64) -
   }
 }
 
+///| Release the application's stream handle and close the write direction gracefully.
+///| The stack acknowledges and discards any remaining receive data during close.
+pub fn NetStack::close(self : NetStack, handle : StreamHandle, now_ms : Int64) -> Result[Unit, StackError] {
+  let now = self.advance_clock(now_ms)
+  let c = match self.get_tcp(handle) {
+    Some(connection) => connection
+    None => return Err(StackError::UnknownHandle)
+  }
+  match c.state {
+    TcpState::SynSent | TcpState::SynReceived => return self.abort(handle, now)
+    TcpState::Closed => self.tcp[handle.slot] = None
+    TcpState::TimeWait => c.consume_recv(c.recv_len)
+    _ => {
+      c.consume_recv(c.recv_len)
+      c.want_fin = true
+      c.ack_pending = true
+      c.last_active = now
+    }
+  }
+  c.owned = false
+  Ok(())
+}
+
+///|
+fn TcpConnection::consume_recv(self : TcpConnection, size : Int) -> Unit {
+  if size > 0 {
+    self.recv_head = (self.recv_head + size) % self.incoming.length()
+    self.recv_len -= size
+  }
+  if self.recv_len == 0 && self.peer_fin {
+    self.incoming = empty_payload
+    self.recv_head = 0
+  }
+}
+
 ///|
 fn NetStack::expire_tcp(self : NetStack, now : Int64) -> Unit {
   for slot in 0..<self.tcp.length() {
     match self.tcp[slot] {
       Some(c) => {
-        match c.state {
-          TcpState::TimeWait | TcpState::Closed | TcpState::FinWait1 | TcpState::FinWait2 |
-          TcpState::CloseWait | TcpState::Closing | TcpState::LastAck => {
-            if now - c.last_active >= self.config.tcp_close_timeout_ms {
-              self.tcp[slot] = None
-            }
+        if c.state == TcpState::Closed && !c.owned {
+          self.tcp[slot] = None
+          continue
+        }
+        if now - c.last_active < self.config.tcp_close_timeout_ms {
+          continue
+        }
+        if c.state == TcpState::TimeWait {
+          if c.owned && !c.eof_seen {
+            // Release the tuple while retaining unread data and EOF for the old handle.
+            c.state = TcpState::Closed
+          } else {
+            self.tcp[slot] = None
           }
-          _ => ()
+        } else if !c.owned && c.want_fin {
+          self.tcp[slot] = None
+        } else if c.state == TcpState::FinWait1 || c.state == TcpState::Closing || c.state == TcpState::LastAck {
+          self.reset_tcp(c, now)
         }
       }
       None => ()
@@ -360,7 +427,7 @@ fn NetStack::expire_tcp(self : NetStack, now : Int64) -> Unit {
 
 ///|
 fn NetStack::reset_tcp(self : NetStack, c : TcpConnection, now : Int64) -> Unit {
-  if c.passive && c.state == TcpState::SynReceived {
+  if !c.owned {
     self.tcp[c.handle.slot] = None
     return
   }
@@ -370,7 +437,22 @@ fn NetStack::reset_tcp(self : NetStack, c : TcpConnection, now : Int64) -> Unit 
   c.last_active = now
   c.outbound = empty_payload
   c.incoming = empty_payload
-  c.occupied = empty_payload
+  c.send_len = 0
+  c.recv_len = 0
+  c.reordered = 0
+}
+
+///| Double gradually and linearize the live span at offset zero.
+fn grow_ring(old : Bytes, head : Int, live : Int, needed : Int, limit : Int) -> Bytes {
+  let mut capacity = max_int(4096, old.length())
+  while capacity < needed {
+    capacity *= 2
+  }
+  let ring = Bytes::new(min_int(capacity, limit))
+  if live > 0 {
+    blit_from_ring(old, head, ring, 0, live)
+  }
+  ring
 }
 
 ///|
