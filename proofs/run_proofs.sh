@@ -31,8 +31,8 @@ fi
 if [[ -z ${LEAN_PACKAGES:-} || ${LEAN_FETCH_CACHE:-false} == true ]]; then
   # Pull the Mathlib imports of Aeneas and their transitive dependencies.
   modules=()
-  while IFS= read -r module; do modules+=("$module"); done < <(grep -RhE --include='*.lean' '^(public |private )?import Mathlib($|\.)' \
-    "$aeneas_source/backends/lean/Aeneas" | sed -E 's/^(public |private )?import ([A-Za-z0-9_.]+).*/\2/' | sort -u)
+  while IFS= read -r module; do modules+=("$module"); done < <(grep -RhE --include='*.lean' --exclude-dir=.lake '^((public |private )?import )(all )?Mathlib($|\.)' \
+    "$aeneas_source/backends/lean" | sed -E 's/^(public |private )?import (all )?([A-Za-z0-9_.]+).*/\3/' | sort -u)
   lake exe cache get "${modules[@]}"
 fi
 
