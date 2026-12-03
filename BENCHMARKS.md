@@ -3698,3 +3698,28 @@ The Pion runs used less peak RSS and took longer in all three workloads. The Wir
 - `netaddr` SHA-256: `947e62a7281f106b4e3eab46f58fbfa7b581da12b9a40e731d7bb6cefea5c465`
 - `noise` SHA-256: `e0f3e92197f6c73f17cb5380d49b8c9f103f99ffcca29617d5ee68f11da2446f`
 - `wireguard` SHA-256: `12f1eafb7069abe2cc24622246669f95cf06a447b33b569d2b53f000755f56c8`
+
+### `tls13` (`v0.1.0`)
+
+Measured on `Linux x86_64` (shared 8-core `INTEL(R) XEON(R) PLATINUM 8581C` build host, under load) with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.24, self-hosted)` (`AFK-surf/pion@56d114a3`, `--release`) and `go1.24.4` via `sh packages/tls13/bench/run_bench.sh` (`scripts/bench_compare.py`, `--warmup 1 --rounds 5`, strictly interleaved, mandatory stdout SHA-256 byte-for-byte verification). Both implementations run client and server in one process: TLS 1.3, X25519, `TLS_AES_128_GCM_SHA256`, Ed25519 leaf pinned by SHA-256 (no chain verification). Go: `crypto/tls` client + server over `net.Pipe`. Pion: `tls13::TlsClient` against a minimal in-process responder (`bench/pion_bench`) doing the same per-handshake public-key work (ephemeral X25519 key + ECDH on both sides, Ed25519 sign + verify).
+
+#### 1. 2,000 full handshakes + 4-byte ping (32 B stdout)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `go_crypto_tls`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 4253.475 | 4062.703 | 5861.398 | 2126737.27 | N/A | 0.28x |
+| `go_crypto_tls` | 1188.776 | 1156.277 | 1246.115 | 594388.24 | N/A | 1.00x (baseline) |
+
+stdout SHA-256 `a08ad42c5e9d8b34ba39e73b1917714fc71e7b50fc0bdc6771cd35b6df1451ed` (all implementations and rounds identical).
+
+#### 2. 1 handshake + 64 MiB client → server application records (16 KiB writes, 30 B stdout)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs `go_crypto_tls`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 3137.806 | 2793.049 | 3517.447 | 21.39 | N/A | 0.10x |
+| `go_crypto_tls` | 325.477 | 291.084 | 330.788 | 206.19 | N/A | 1.00x (baseline) |
+
+stdout SHA-256 `a2312e61a71c3b9755362a242f629e65db93d89d20de822434d4fa0742903a34` (all implementations and rounds identical).
+
+如实说明：两项均落后 Go。握手 0.28×（2.13 ms vs 0.59 ms / 次）主要来自 `crypto` 的纯 Pion X25519 / Ed25519 对比 Go 手写汇编；记录收发 0.10×（21.4 vs 206.2 MB/s）主要来自 `crypto` 的可移植软件 AES-GCM 对比 Go 的 AES-NI + CLMUL，以及记录层每条记录的拷贝。主机无 `/usr/bin/time`，峰值 RSS 未采集。
+

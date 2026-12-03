@@ -1,0 +1,84 @@
+# `tls13` — Pure Pion Sans-IO TLS 1.3 client
+
+A pure Pion, zero-C-dependency, Native + Wasm32 compatible **TLS 1.3 client core (RFC 8446)** with no `World` dependency. The host owns the socket, the clock and the randomness; the core turns bytes in into bytes out and asks the host exactly one question: *is this certificate chain trusted?*
+
+Built on the in-repo `crypto` (X25519, P-256 ECDH/ECDSA, Ed25519, RSA-PSS and PKCS#1 v1.5 verification, SHA-2, HMAC, AES-GCM, ChaCha20-Poly1305) and `asn1` (X.509, hostname matching) packages.
+
+## Features
+
+- **Cipher suites**: `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`.
+- **Key exchange**: `x25519` and `secp256r1`, including **HelloRetryRequest** (group switch, cookie echo, `message_hash` transcript folding, one retry at most, suite/group consistency checks).
+- **Full handshake**: ClientHello (SNI, ALPN, `supported_versions`, `signature_algorithms`, `key_share`, …) → ServerHello → handshake secrets → EncryptedExtensions (ALPN, `record_size_limit`, unsolicited-extension rejection) → Certificate → **certificate verification effect** → CertificateVerify → server Finished → application secrets → client Finished.
+- **CertificateVerify**: `ed25519`, `ecdsa_secp256r1_sha256`, `rsa_pss_rsae_sha256/384/512` (the signature proves possession of the leaf key; scheme/key mismatches are `illegal_parameter`).
+- **Configurable ClientHello layout**: `ClientConfig.extension_order` is a list of `ClientExt` slots emitted in order (`Padding`, `Raw` for GREASE, …), so a profile can reproduce a ClientHello byte for byte — the RFC 8448 traces are reproduced exactly.
+- **Records**: TLSInnerPlaintext padding, per-direction 64-bit sequence numbers with overflow guard, fragment/coalesce tolerant reassembly, RFC 8449 `record_size_limit` enforced on send (peer's limit) and on receive (our advertised limit, counting the content type and padding), middlebox compatibility mode (32-byte `legacy_session_id` + dummy `change_cipher_spec`).
+- **Post-handshake**: NewSessionTicket consumed and dropped, KeyUpdate in both directions (answering `update_requested`), `close_notify`, fatal alert classification (`TlsError::PeerAlert(code)` + `alert_name`). 0-RTT and PSK resumption are not offered.
+- **Client authentication**: a CertificateRequest is declined with an empty Certificate (servers that insist answer `certificate_required`).
+
+## Certificate verification
+
+`VerifyPolicy { anchor : TrustAnchor, pin_sha256 : Array[Bytes] }` with `TrustAnchor = System | SingleCaDer(Bytes)`. Exactly one authority decides, reported as `HandshakeInfo.verify_mode`:
+
+| Policy | Authority | `verify_mode` |
+| --- | --- | --- |
+| pins, leaf pinned | CertificateVerify by the pinned leaf key | `LeafPin` |
+| pins, a pinned CA in the chain | pure Pion `verify_chain_with_anchor` | `CaPin` |
+| pins, no usable match | rejected (`bad_certificate`) | — |
+| no pins, `SingleCaDer(ca)` | pure Pion `verify_chain_with_anchor` | `PrivateCa` |
+| no pins, `System` | the host, via `VerifyChainEffect` | `HostSystem` |
+
+Only the last row suspends: the client emits `Output::VerifyChain(VerifyChainEffect { der_certs, server_name, anchor: System })` and processes no further input until the host calls `resume_verify(Ok(()))` or `resume_verify(Err(reason))` (→ `bad_certificate`). Private CAs and CA pins therefore need no host callback (headless Linux included), and configured pins never fall back to the platform store.
+
+`pin_sha256` follows XTLS/Xray-core `verifyChain` (`check_pins`):
+
+1. SHA-256 of the full leaf DER is pinned → identity is established by the following CertificateVerify alone.
+2. Otherwise every later certificate whose DER SHA-256 is pinned **and** whose BasicConstraints say `cA = TRUE` joins the root pool (Xray's `matchedCAs`); `server_name` must be non-empty and the chain must verify against one pooled CA (tried in chain order, so `[old_ca, new_ca]` pins survive CA rotation). `HandshakeInfo.anchor_der` names the CA that verified it.
+3. Otherwise the connection fails with `bad_certificate` — attaching a real CA certificate to an unsigned or foreign leaf never helps.
+
+`verify_chain_with_anchor` checks: every link signature (RSA PKCS#1 v1.5 SHA-256/384/512, ECDSA P-256 SHA-256, Ed25519; P-384/P-521 and RSA-PSS-signed certificates are not supported yet), every validity period at `ClientConfig.now_unix` (anchor included), `cA` / `keyCertSign` / `pathLenConstraint`, the leaf's `serverAuth` EKU when an EKU is present, the `server_name` identity against SAN dNSName / iPAddress (`[v6]` brackets accepted), rejection of unknown critical extensions, and CA `NameConstraints` for dNSName and iPAddress (IPv4 / IPv6) permitted / excluded subtrees. `TlsClient::peer_certificates` returns the presented chain, also after a rejection, for diagnostics.
+
+## Truncation and end of stream
+
+Once the server's traffic is protected (from ServerHello on), only AEAD-authenticated alerts are accepted: a plaintext alert record is `unexpected_message`. When the transport reports end of stream, call `TlsClient::transport_closed()`: it returns `Ok(())` only after an authenticated `close_notify` (`Output::PeerClosed`) and `Err(TlsError::UnexpectedEof)` otherwise.
+
+## Quick start
+
+```pion
+import "tls13"
+
+let cfg = tls13::ClientConfig::{ ..tls13::ClientConfig::new("example.com"), alpn: ["h2", "http/1.1"] }
+let ent = tls13::ClientEntropy::{ random: r32, session_id: sid32, x25519_secret: k32, p256_secret: d32 }
+let c = match tls13::TlsClient::new(cfg, ent) { Ok(c) => c; Err(e) => return Err(tls13::tls_error_message(e)) }
+// c.start() -> [Send(ClientHello)]; c.feed(bytes) -> outputs; c.resume_verify(verdict) after VerifyChain;
+// c.write(data) -> records; c.key_update(request_peer); c.close() -> close_notify record;
+// c.transport_closed() at end of stream (Ok only after an authenticated close_notify).
+```
+
+Every call returns `Result[Array[Output], TlsFailure]`; a `TlsFailure` carries the `TlsError` and the (possibly empty) alert record to write before closing the transport.
+
+## Formal-verification surface
+
+The framing kernels are `#verify` and extract with `pionc extract-lean --pkg tls13` (zero errors): `record_header_alert`, `record_total_len`, `u24_value`, `handshake_frame_len`, `seq_next`, `inner_type_index`, `send_fragment_limit`.
+
+## Verification
+
+- `pionc test --only-pkg --json packages/tls13`: RFC 8448 §3 (simple 1-RTT: ClientHello, client Finished, application data and `close_notify` records byte-identical; NewSessionTicket consumed) and §5 (HelloRetryRequest to P-256 with cookie and padding: ClientHello1, ClientHello2 and client Finished byte-identical); tampered CertificateVerify / Finished (`decrypt_error`), corrupted tags (`bad_record_mac`), one-octet-at-a-time feeding, single-chunk delivery of flight + ticket + data + close; a scripted server covering leaf / CA / forged / non-CA / missed pins, expired leaves, wrong and empty hostnames, P-256 chains, AES-256-GCM-SHA384 and ChaCha20-Poly1305, ALPN, unsolicited extensions, 7-byte handshake records, `101 Switching Protocols` plus the first WebSocket frame coalesced with the server flight, KeyUpdate both ways, compatibility mode, peer alerts, TLS 1.2 downgrade answers and declined client authentication.
+- `packages/tls13/wasm_smoke`: rebuilds the RFC 8448 §3 ClientHello, checks the key schedule and round-trips records on all three suites (Native + `wasm32`).
+- Host names may be DNS names or IP literals (`192.0.2.7`, `2001:db8::1`, `[2001:db8::1]`); IP literals send no SNI and match IP SANs.
+
+## Head-to-head benchmark
+
+Measured on `Linux x86_64` (shared 8-core Xeon Platinum 8581C build host, under load) with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.24)` `--release` and `go1.24.4` via `sh packages/tls13/bench/run_bench.sh` (`scripts/bench_compare.py`, `--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 identical). Both sides run client **and** server in one process: TLS 1.3, X25519, `TLS_AES_128_GCM_SHA256`, Ed25519 leaf pinned by SHA-256 (no chain verification). Go uses `crypto/tls` over `net.Pipe`; Pion drives `TlsClient` against a minimal in-process responder (`bench/pion_bench`) doing the same public-key work per handshake (ephemeral X25519 key + ECDH on each side, Ed25519 sign + verify).
+
+| Workload | Pion median | Go `crypto/tls` median | Pion vs Go |
+| --- | ---: | ---: | ---: |
+| 2,000 full handshakes + 4-byte ping | 4,253.5 ms (2.13 ms/handshake) | 1,188.8 ms (0.59 ms/handshake) | 0.28x |
+| 1 handshake + 64 MiB client → server, 16 KiB writes | 3,137.8 ms (21.4 MB/s) | 325.5 ms (206.2 MB/s) | 0.10x |
+
+Pion is slower on both: Go's X25519/Ed25519 are hand-tuned assembly and its AES-GCM uses AES-NI + CLMUL, while the bulk path here is the portable software AES-GCM of `crypto` plus per-record copies in the record layer. Peak RSS was not recorded (no `/usr/bin/time` on the host).
+
+## Limits
+
+- No P-384/P-521 or RSA-PSS-only (`id-RSASSA-PSS`) certificate keys in CertificateVerify yet (no such curves in `crypto`); such servers fail with `unsupported_certificate`.
+- RSA keys below `min_rsa_bits` (default 2048, never below 1024) are refused; the RFC 8448 tests opt into 1024 for the trace key.
+- No session resumption, 0-RTT, client certificates or TLS 1.2 fallback.

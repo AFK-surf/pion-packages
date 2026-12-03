@@ -218,6 +218,8 @@ PACKAGE_META = {
                 ["tex", "latex", "math", "katex", "mathml", "formula", "数学公式"]),
     "time": ("core-utils", "Civil date/time/timestamp/duration types with RFC 3339, RFC 2822, HTTP-date and ISO 8601",
              ["time", "date", "datetime", "timestamp", "rfc3339", "duration", "iso8601", "时间"]),
+    "tls13": ("web-net", "Sans-IO TLS 1.3 client (RFC 8446) with HRR, KeyUpdate, cert-verify effect and Xray-style pin_sha256",
+              ["tls", "tls13", "rfc8446", "handshake", "x25519", "aes-gcm", "chacha20", "pinning", "sans-io", "加密传输"]),
     "toml": ("data-formats", "TOML v1.0.0 parser and order-preserving serializer with toml-test JSON encoding",
              ["toml", "config", "parser", "serializer", "cargo", "配置"]),
     "unicode_bidi": ("markup-docs", "Unicode 16 UAX #9 bidirectional algorithm: levels, reordering and mirroring",
