@@ -1,8 +1,8 @@
-# `tls13` — Pure Pion Sans-IO TLS 1.3 client
+# `tls13` — Sans-IO TLS 1.3 client
 
-A pure Pion, zero-C-dependency, Native + Wasm32 compatible **TLS 1.3 client core (RFC 8446)** with no `World` dependency. The host owns the socket, the clock and the randomness; the core turns bytes in into bytes out and asks the host exactly one question: *is this certificate chain trusted?*
+A native and Wasm32 compatible **TLS 1.3 client core (RFC 8446)** with no `World` dependency. The host owns the socket, the clock and the randomness; the core turns bytes in into bytes out and asks the host exactly one question: *is this certificate chain trusted?*
 
-Built on the in-repo `crypto` (X25519, P-256 ECDH/ECDSA, Ed25519, RSA-PSS and PKCS#1 v1.5 verification, SHA-2, HMAC, AES-GCM, ChaCha20-Poly1305) and `asn1` (X.509, hostname matching) packages.
+Built on the in-repo `crypto` (X25519, P-256 ECDH/ECDSA, Ed25519, RSA-PSS and PKCS#1 v1.5 verification, SHA-2, HMAC), `asn1` (X.509 and hostname matching) and `crypto_accel` (AES-GCM and ChaCha20-Poly1305 record protection) packages. Supported native targets accelerate AES-GCM with CPU instructions. Wasm32 uses the pure Pion path.
 
 ## Features
 

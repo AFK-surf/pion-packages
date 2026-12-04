@@ -48,6 +48,9 @@
 - 遵循 Pion 全局内容寻址缓存（`$PION_CACHE_DIR`，默认 `~/.cache/pion/cas`），严禁在仓库树内生成或提交 `target/`、`_build/`、临时二进制或基准缓存文件。
 - 所有验证步骤结束后，`git status --ignored` 与 `git status --porcelain` 必须保持完全干净。
 
+### 1.6 原生代码边界
+- `packages/crypto_accel` 是唯一允许链接 C 源码的包。无状态 SIMD 内核只能列在具体受支持的原生 `[link.<target>]` 节中。通用链接节和 Wasm32 使用纯 Pion 路径。
+
 ## 2. 仓库结构
 
 ```text
