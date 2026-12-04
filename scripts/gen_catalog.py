@@ -90,6 +90,8 @@ PACKAGE_META = {
                 ["decimal", "money", "fixed-point", "rounding", "arithmetic", "rust_decimal", "金额"]),
     "diff": ("core-utils", "Myers/Histogram line diff, unified patch create/parse/apply and three-way merge",
              ["diff", "patch", "myers", "histogram", "unified", "merge", "三路合并"]),
+    "disco": ("web-net", "Sans-IO Tailscale Disco envelope/message codec and verified NAT-traversal path selection",
+              ["disco", "tailscale", "nat-traversal", "hole-punching", "derp", "magicsock", "wireguard", "打洞"]),
     "dns": ("web-net", "Sans-IO DNS wire codec with name compression and 18 structured record types",
             ["dns", "resolver", "rr", "rfc1035", "domain", "srv", "txt", "域名"]),
     "effect": ("core-utils", "Deterministic structured-concurrency runtime: fibers, scopes, queues, semaphores, virtual clock",
