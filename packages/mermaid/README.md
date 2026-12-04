@@ -72,7 +72,7 @@ Class relations map to `start_arrow` / `end_arrow` `triangle` (`<|--`, `..|>`), 
 
 ## Verification (v0.3.0)
 
-- 151/151 unit tests (`pionc test --json packages/mermaid`), incl. 14 for themes, measurement, markers, escaping and limits.
+- 155/155 unit tests (`pionc test --json packages/mermaid`), incl. 18 for themes, measurement, markers, escaping and limits.
 - Red-team audit (`sh packages/mermaid/audit/run_audit.sh`): 56/63 red-team tests pass with all 5 implemented diagram families green; geometry audit against `@dagrejs/dagre` 3.1.3 on identical boxes: **0/17** layouts with geometry defects (v0.1.0: 14/17 worse than dagre); 12 DoS probes with 0 SIGSEGV.
 - Wasm32: `pionc build --target wasm32 packages/mermaid/wasm_smoke`.
 
