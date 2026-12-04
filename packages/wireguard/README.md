@@ -2,6 +2,12 @@
 
 Pure Pion Sans-IO WireGuard for native and Wasm32. It supports the four WireGuard message types, the IKpsk2 handshake, overload cookies, directional keys, an RFC 6479 replay ring with a maximum age of 8,128 counters, and IPv4/IPv6 AllowedIPs.
 
+## Hybrid post-quantum handshake (v0.2.0)
+
+Setting `PeerConfig.hybrid` selects the hybrid `Noise_IKhfs+psk2` handshake of wireguard-go (the engine pinned by `tailscale.com` v1.106.3): X25519 plus an ephemeral ML-KEM-768 key exchange, with 1,348-byte initiations and 1,196-byte responses. Both peers must agree. A message of the other handshake type is dropped, as wireguard-go does. Classic peers keep the 148-byte and 92-byte IKpsk2 messages. `Ephemeral.kem_seed` supplies 64 fresh random bytes per hybrid handshake: the ML-KEM key generation seed for an initiation, or 32 bytes of encapsulation randomness for a response. Ephemeral keys and KEM material are wiped when the handshake completes, is replaced or reaches its retry deadline. Handshake messages whose type field carries wireguard-go's retry bit are accepted. `interop/run.sh` runs both handshake types against the real wireguard-go engine in both directions, with transport data each way, tampered ML-KEM and X25519 fields in every message, and mismatched settings. `wireguard_go_vectors_test.pion` freezes two recorded hybrid exchanges.
+
+`PeerConfig.reserved` holds three bytes written over header bytes 1..4 of every outgoing message, for endpoints that carry a client identifier there. Incoming messages have those bytes cleared before processing, and MACs are computed with them zero. Use `[0, 0, 0]` for standard WireGuard. Device-level hosts can call `clear_reserved` before `inspect_initiation`.
+
 ## Host integration
 
 - A device should share one `LpmTrie[Int]` across its peers. Each prefix's value identifies its owner. The peer accepts an inner source IP only when the longest-prefix match belongs to that peer.

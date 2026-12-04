@@ -10,11 +10,25 @@ pub struct PeerConfig {
   pub persistent_keepalive_ms : Int64
   pub allowed_ips : netaddr::LpmTrie[Int]
   pub route_owner : Int
+  /// Use the hybrid IKhfs+psk2 (X25519 + ML-KEM-768) handshake with this peer.
+  /// Both sides must agree; a mismatched handshake type is dropped.
+  pub hybrid : Bool
+  /// Three bytes written over header bytes 1..4 of every outgoing message and
+  /// cleared from incoming ones (all zero for standard WireGuard).
+  pub reserved : Bytes
 }
 
+/// Fresh per-handshake entropy. The peer takes ownership of these buffers:
+/// `private_key` (a fresh random X25519 key) and `kem_seed` are zeroed in place
+/// once the handshake completes, fails, is replaced or expires, so supply new
+/// buffers for every handshake and never reuse them.
 pub struct Ephemeral {
   pub private_key : Bytes
   pub local_index : UInt
+  /// Hybrid peers only: 64 fresh random bytes, the ML-KEM-768 key generation
+  /// seed of an initiation or (first 32 bytes) the encapsulation randomness of
+  /// a response. May be empty for classic peers. Wiped after use.
+  pub kem_seed : Bytes
 }
 
 pub struct InitiationInput {
@@ -78,6 +92,9 @@ pub struct Peer {
   private_key : Bytes
   remote_static : Bytes
   psk : Bytes
+  hybrid : Bool
+  reserved : Bytes
+  stamped : Bool
   persistent_keepalive_ms : Int64
   route_owner : Int
   public_key : Bytes
@@ -103,7 +120,7 @@ pub struct Peer {
 }
 
 pub fn Peer::new(config : PeerConfig) -> Result[Peer, WireGuardError] {
-  if config.remote_static.length() != 32 || config.psk.length() != 32 ||
+  if config.remote_static.length() != 32 || config.psk.length() != 32 || config.reserved.length() != 3 ||
   config.persistent_keepalive_ms < 0L || config.persistent_keepalive_ms > 65535000L {
     return Err(WireGuardError::InvalidKey)
   }
@@ -115,8 +132,10 @@ pub fn Peer::new(config : PeerConfig) -> Result[Peer, WireGuardError] {
     Ok(_) => ()
     Err(_) => return Err(WireGuardError::InvalidKey)
   }
+  let stamped = config.reserved[0] != 0.to_byte() || config.reserved[1] != 0.to_byte() || config.reserved[2] != 0.to_byte()
   Ok(Peer::{
     private_key: config.private_key, remote_static: config.remote_static, psk: config.psk,
+    hybrid: config.hybrid, reserved: config.reserved.slice(0, 3), stamped: stamped,
     persistent_keepalive_ms: config.persistent_keepalive_ms, route_owner: config.route_owner,
     public_key: public_key, scratch: TransportScratch::new(),
     endpoint: config.endpoint, slots: SessionSlots::new(), pending: None,
@@ -125,6 +144,46 @@ pub fn Peer::new(config : PeerConfig) -> Result[Peer, WireGuardError] {
     last_rx: -1L, last_handshake: -1L, passive_since: -1L, unanswered_since: -1L,
     queued: None, allowed_ips: config.allowed_ips,
   })
+}
+
+fn wipe(value : Bytes) -> Unit {
+  let mut bytes = value
+  for i in 0..<bytes.length() {
+    bytes[i] = 0.to_byte()
+  }
+}
+
+/// Write the reserved field over header bytes 1..4 at `offset`.
+fn Peer::stamp_at(self : Peer, mut packet : Bytes, offset : Int) -> Unit {
+  if self.stamped {
+    for i in 0..<3 {
+      packet[offset + 1 + i] = self.reserved[i]
+    }
+  }
+}
+
+/// Queue a message for transmission; flights keep the unstamped bytes so
+/// MACs are always computed with a zero reserved field.
+fn Peer::emit(self : Peer, endpoint : netaddr::SocketAddr, packet : Bytes, mut effects : Array[Effect]) -> Unit {
+  if self.stamped {
+    let mut copy = packet.slice(0, packet.length())
+    self.stamp_at(mut copy, 0)
+    effects.push(Effect::Transmit(endpoint, copy))
+  } else {
+    effects.push(Effect::Transmit(endpoint, packet))
+  }
+}
+
+/// Abandon the outstanding handshake, wiping its ephemeral secrets.
+fn Peer::drop_pending(mut self : Peer) -> Unit {
+  match self.pending {
+    Some(pending) => {
+      let mut state = pending.state
+      state.wipe()
+    }
+    None => ()
+  }
+  self.pending = None
 }
 
 fn elapsed(now_ms : Int64, since : Int64, delay : Int64) -> Bool {
@@ -212,19 +271,31 @@ fn Peer::start(mut self : Peer, input : InitiationInput, now_ms : Int64, mut eff
   if already_used(self, local) || (self.last_start >= 0L && !elapsed(now_ms, self.last_start, 5000L)) {
     return Err(WireGuardError::WrongState)
   }
-  let mut state = match noise::HandshakeState::initiator(
-    self.private_key, input.ephemeral.private_key,
-    self.remote_static, wireguard_prologue(), Some(self.psk),
-  ) {
+  let created = if self.hybrid {
+    noise::HandshakeState::initiator_hfs(
+      self.private_key, input.ephemeral.private_key, input.ephemeral.kem_seed,
+      self.remote_static, wireguard_prologue(), self.psk,
+    )
+  } else {
+    noise::HandshakeState::initiator(
+      self.private_key, input.ephemeral.private_key,
+      self.remote_static, wireguard_prologue(), Some(self.psk),
+    )
+  }
+  let mut state = match created {
     Ok(value) => value
     Err(_) => return Err(WireGuardError::InvalidKey)
   }
   let body = match state.write(input.timestamp.encode()) {
     Ok(body) => body
-    Err(_) => return Err(WireGuardError::Authentication)
+    Err(_) => {
+      state.wipe()
+      return Err(WireGuardError::Authentication)
+    }
   }
   let unsigned = encode_initiation(Initiation::{ sender: local, noise_body: body, mac1: Bytes::new(16), mac2: Bytes::new(16) })?
   let packet = add_handshake_macs(unsigned, self.remote_static, self.cookie_for(endpoint, now_ms))?
+  self.drop_pending()
   self.pending = Some(Pending::{
     state: state, flight: HandshakeFlight::{ index: local, packet: packet, endpoint: endpoint, sent_at: now_ms, retried_cookie: false },
   })
@@ -233,7 +304,7 @@ fn Peer::start(mut self : Peer, input : InitiationInput, now_ms : Int64, mut eff
   }
   self.last_start = now_ms
   self.requested = false
-  effects.push(Effect::Transmit(endpoint, packet))
+  self.emit(endpoint, packet, mut effects)
   Ok(())
 }
 
@@ -253,15 +324,40 @@ pub fn Peer::accept_decoded_initiation(mut self : Peer, packet : DecodedInitiati
   !crypto::constant_time_eq(packet.peer_static(), self.remote_static) {
     return Err(WireGuardError::Authentication)
   }
+  // From here the initiation belongs to this peer, so every exit wipes the
+  // probe's handshake keys. (A static-key mismatch above leaves it intact for
+  // the peer the host should have selected.)
+  if packet.probe.is_hybrid() != self.hybrid {
+    packet.probe.wipe()
+    return Err(WireGuardError::Authentication)
+  }
   if already_used(self, fresh.local_index) ||
   (self.last_initiation_rx >= 0L && !elapsed(now_ms, self.last_initiation_rx, 20L)) {
+    packet.probe.wipe()
     return Err(WireGuardError::WrongState)
   }
-  let (state, payload) = match packet.probe.finish(fresh.private_key, Some(self.psk)) {
+  let finished = if self.hybrid {
+    if fresh.kem_seed.length() < 32 {
+      packet.probe.wipe()
+      return Err(WireGuardError::InvalidKey)
+    }
+    packet.probe.finish_hfs(fresh.private_key, fresh.kem_seed.slice(0, 32), self.psk)
+  } else {
+    packet.probe.finish(fresh.private_key, Some(self.psk))
+  }
+  packet.probe.wipe()
+  let (state, payload) = match finished {
     Ok(value) => value
     Err(_) => return Err(WireGuardError::Authentication)
   }
   let mut state = state
+  let result = self.respond(packet, mut state, payload, fresh, now_ms, mut effects)
+  if result is Err(_) { state.wipe() }
+  wipe(fresh.kem_seed)
+  result
+}
+
+fn Peer::respond(mut self : Peer, packet : DecodedInitiation, mut state : noise::HandshakeState, payload : Bytes, fresh : Ephemeral, now_ms : Int64, mut effects : Array[Effect]) -> Result[Unit, WireGuardError] {
   let from = packet.from
   let stamp = match Tai64n::decode(payload) {
     Some(stamp) => stamp
@@ -292,7 +388,7 @@ pub fn Peer::accept_decoded_initiation(mut self : Peer, packet : DecodedInitiati
   self.last_initiation_rx = now_ms
   self.authenticated_receive(from, now_ms)
   self.authenticated_send(false, now_ms)
-  effects.push(Effect::Transmit(from, response))
+  self.emit(from, response, mut effects)
   Ok(())
 }
 
@@ -341,7 +437,7 @@ fn Peer::receive_cookie(mut self : Peer, packet : CookieReply, from : netaddr::S
   let retry = add_handshake_macs(active.packet, self.remote_static, Some(cookie))?
   active.retried_cookie = true
   self.cookie = Some(PeerCookie::{ bytes: cookie, endpoint: from, received: now_ms })
-  effects.push(Effect::Transmit(from, retry))
+  self.emit(from, retry, mut effects)
   Ok(())
 }
 
@@ -357,13 +453,19 @@ pub fn step(mut peer : Peer, ev : Event, now_ms : Int64, mut effects : Array[Eff
     }
     Event::Send(bytes) => peer.send_packet(bytes, now_ms, mut effects)
     Event::Receive(inbound) => {
-      let bytes = inbound.datagram
+      let bytes = if peer.stamped && inbound.datagram.length() >= 4 {
+        let mut copy = inbound.datagram.slice(0, inbound.datagram.length())
+        clear_reserved(mut copy, 0)
+        copy
+      } else {
+        inbound.datagram
+      }
       let from = inbound.from
       let size = bytes.length()
       if size < 4 {
         return Err(WireGuardError::Packet)
       }
-      let kind = read_u32(bytes, 0)
+      let kind = message_type(bytes)
       if kind == 4U {
         if size < 32 || size > 65535 {
           return Err(WireGuardError::Packet)
@@ -375,10 +477,10 @@ pub fn step(mut peer : Peer, ev : Event, now_ms : Int64, mut effects : Array[Eff
         }
         return Ok(())
       }
-      if size == 148 && kind == 1U {
+      if is_initiation(bytes) {
         return match inspect_initiation(peer.private_key, peer.public_key, bytes, from, inbound.under_load)? {
           InitiationInspection::Reply(reply) => {
-            effects.push(Effect::Transmit(from, reply))
+            peer.emit(from, reply, mut effects)
             Ok(())
           }
           InitiationInspection::Identified(initiation) => match inbound.response_entropy {
@@ -391,7 +493,7 @@ pub fn step(mut peer : Peer, ev : Event, now_ms : Int64, mut effects : Array[Eff
         match admit_handshake(bytes, peer.public_key, from, inbound.under_load)? {
           Admission::Accept => ()
           Admission::Reply(reply) => {
-            effects.push(Effect::Transmit(from, reply))
+            peer.emit(from, reply, mut effects)
             return Ok(())
           }
         }

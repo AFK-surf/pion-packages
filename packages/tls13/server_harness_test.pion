@@ -3,6 +3,7 @@
 ///| key schedule primitives with the client; the RFC 8448 replays pin those down.
 
 import "crypto"
+import "mlkem768"
 
 ///| Unix time used for validity checks in tests (2027-01-15).
 let test_now : Int64 = 1800000000L
@@ -28,6 +29,16 @@ struct TestServer {
   ee_record_limit : Int
   /// Send a CertificateRequest after EncryptedExtensions.
   request_cert : Bool
+  /// Supported key exchange groups in preference order (X25519MLKEM768 and/or X25519).
+  groups : Array[Int]
+  /// Flip one byte of the server key share at this index (`< 0` = none).
+  tamper_share : Int
+  /// Send a key share one byte short.
+  truncate_share : Bool
+  /// Answer the first ClientHello with a cookie-only HelloRetryRequest.
+  cookie_hrr : Bool
+  /// A HelloRetryRequest was sent.
+  mut hrr_done : Bool
   tr : StringBuilder
   send : TrafficState
   recv : TrafficState
@@ -51,6 +62,11 @@ fn TestServer::new(chain : Array[Bytes], sign_kind : Int, sign_key : Bytes) -> T
     ee_extra_type: -1,
     ee_record_limit: 0,
     request_cert: false,
+    groups: [0x11EC, 0x001D],
+    tamper_share: -1,
+    truncate_share: false,
+    cookie_hrr: false,
+    hrr_done: false,
     tr: StringBuilder::new(),
     send: TrafficState::new(),
     recv: TrafficState::new(),
@@ -112,28 +128,141 @@ fn ext(t : Int, data : Bytes) -> Bytes {
   sb.to_bytes()
 }
 
-///| Answer a ClientHello record (X25519 share expected) with ServerHello + flight.
+///|
+fn wire_u16(b : Bytes, at : Int) -> Int {
+  b[at].to_int() * 256 + b[at + 1].to_int()
+}
+
+///| The extension bodies of a ClientHello handshake message, as `(type, body)`.
+fn ch_extensions(ch : Bytes) -> Array[(Int, Bytes)] {
+  let mut p = 4 + 2 + 32
+  p = p + 1 + ch[p].to_int()
+  p = p + 2 + wire_u16(ch, p)
+  p = p + 1 + ch[p].to_int()
+  let end = p + 2 + wire_u16(ch, p)
+  p = p + 2
+  let mut out : Array[(Int, Bytes)] = []
+  while p + 4 <= end {
+    let len = wire_u16(ch, p + 2)
+    out.push((wire_u16(ch, p), ch.slice(p + 4, p + 4 + len)))
+    p = p + 4 + len
+  }
+  out
+}
+
+///| The `key_share` entries `(group, key_exchange)` of a ClientHello handshake message.
+fn ch_key_shares(ch : Bytes) -> Array[(Int, Bytes)] {
+  let mut out : Array[(Int, Bytes)] = []
+  for e in ch_extensions(ch) {
+    if e.0 == 51 {
+      let b = e.1
+      let mut q = 2
+      while q + 4 <= b.length() {
+        let len = wire_u16(b, q + 2)
+        out.push((wire_u16(b, q), b.slice(q + 4, q + 4 + len)))
+        q = q + 4 + len
+      }
+    }
+  }
+  out
+}
+
+///| The `supported_groups` of a ClientHello handshake message.
+fn ch_supported_groups(ch : Bytes) -> Array[Int] {
+  let mut out : Array[Int] = []
+  for e in ch_extensions(ch) {
+    if e.0 == 10 {
+      let b = e.1
+      let mut q = 2
+      while q + 2 <= b.length() {
+        out.push(wire_u16(b, q))
+        q = q + 2
+      }
+    }
+  }
+  out
+}
+
+///| Answer with a HelloRetryRequest selecting `group`, or carrying only a cookie
+///| when `group < 0`.
+fn TestServer::hello_retry(self : TestServer, ch : Bytes, session_id : Bytes, group : Int) -> Bytes {
+  let shb = StringBuilder::new()
+  push_u16(shb, 0x0303)
+  shb.write_bytes(hx(hello_retry_random_hex))
+  push_vec8(shb, session_id)
+  push_u16(shb, self.suite.code)
+  push_u8(shb, 0)
+  let ks = StringBuilder::new()
+  push_u16(ks, group)
+  let sv = StringBuilder::new()
+  push_u16(sv, 0x0304)
+  let cookie = StringBuilder::new()
+  push_vec16(cookie, filled(16, 0x77))
+  let selected = if group < 0 { ext(44, cookie.to_bytes()) } else { ext(51, ks.to_bytes()) }
+  push_vec16(shb, concat_all([ext(43, sv.to_bytes()), selected]))
+  let hrr = handshake_message(2, shb.to_bytes())
+  self.tr.write_bytes(handshake_message(254, hash_bytes(self.suite.hash, ch)))
+  self.tr.write_bytes(hrr)
+  self.hrr_done = true
+  plaintext_record(22, 0x0303, hrr)
+}
+
+///| Answer a ClientHello record with ServerHello + flight, or with a HelloRetryRequest
+///| when the client sent no share for a group the server supports.
 fn TestServer::respond(self : TestServer, ch_record : Bytes) -> Bytes {
-  let ch = ch_record.slice(5, ch_record.length())
+  let start = if ch_record[0].to_int() == 20 { 6 } else { 0 }
+  let ch = ch_record.slice(start + 5, ch_record.length())
   let sid_len = ch[38].to_int()
   let session_id = ch.slice(39, 39 + sid_len)
-  // Locate the client's X25519 share in the key_share extension.
-  let mut client_pub = Bytes::new(0)
-  let mut i = 0
-  while i + 6 < ch.length() {
-    if ch[i].to_int() == 0 && ch[i + 1].to_int() == 0x1D && ch[i + 2].to_int() == 0 && ch[i + 3].to_int() == 32 {
-      client_pub = ch.slice(i + 4, i + 36)
+  if self.cookie_hrr && !self.hrr_done {
+    return self.hello_retry(ch, session_id, -1)
+  }
+  let shares = ch_key_shares(ch)
+  let mut group = -1
+  let mut client_share = Bytes::new(0)
+  for g in self.groups {
+    for s in shares {
+      if group == -1 && s.0 == g {
+        group = g
+        client_share = s.1
+      }
     }
-    i = i + 1
+  }
+  if group == -1 {
+    let offered = ch_supported_groups(ch)
+    let mut pick = -1
+    for g in self.groups {
+      for o in offered {
+        if pick == -1 && o == g {
+          pick = g
+        }
+      }
+    }
+    return self.hello_retry(ch, session_id, pick)
   }
   let secret = hx(test_server_x25519)
-  let spub = match crypto::x25519_public_key(secret) {
-    Ok(v) => v
-    Err(_) => panic("x25519 pub")
+  let (server_share, shared) = if group == 0x11EC {
+    match mlkem768::x25519_mlkem768_server_encapsulate(client_share, filled(32, 0x5A), secret) {
+      Ok(r) => (r.share, r.shared_secret)
+      Err(_) => panic("hybrid encapsulate")
+    }
+  } else {
+    let spub = match crypto::x25519_public_key(secret) {
+      Ok(v) => v
+      Err(_) => panic("x25519 pub")
+    }
+    match crypto::x25519(secret, client_share) {
+      Ok(v) => (spub, v)
+      Err(_) => panic("x25519")
+    }
   }
-  let shared = match crypto::x25519(secret, client_pub) {
-    Ok(v) => v
-    Err(_) => panic("x25519")
+  if self.tamper_share >= 0 {
+    server_share[self.tamper_share] = (server_share[self.tamper_share].to_int() ^ 1).to_byte()
+  }
+  let spub = if self.truncate_share {
+    server_share.slice(0, server_share.length() - 1)
+  } else {
+    server_share
   }
   let shb = StringBuilder::new()
   push_u16(shb, 0x0303)
@@ -142,7 +271,7 @@ fn TestServer::respond(self : TestServer, ch_record : Bytes) -> Bytes {
   push_u16(shb, self.suite.code)
   push_u8(shb, 0)
   let ks = StringBuilder::new()
-  push_u16(ks, 0x001D)
+  push_u16(ks, group)
   push_vec16(ks, spub)
   let sv = StringBuilder::new()
   push_u16(sv, 0x0304)
@@ -312,6 +441,7 @@ fn test_entropy(session_id : Bytes) -> ClientEntropy {
     session_id: session_id,
     x25519_secret: hx("0ed02f8e8117efc75ca7ac32aa7e34eda64cdc0ddad154a5e85289f959f63204"),
     p256_secret: hx("ab5473467e19346ceb0a0414e41da21d4d2445bc3025afe97c4e8dc8d513da39"),
+    mlkem_seed: filled(64, 0x33),
   }
 }
 

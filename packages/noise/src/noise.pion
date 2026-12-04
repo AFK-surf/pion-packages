@@ -1,5 +1,17 @@
-// Noise revision 34, restricted to IK and IKpsk2 with 25519/ChaChaPoly/BLAKE2s.
+// Noise revision 34, restricted to IK and IKpsk2 with 25519/ChaChaPoly/BLAKE2s,
+// plus the hybrid IKhfs+psk2 pattern (X25519 + ML-KEM-768) of the hybrid
+// WireGuard handshake. The KEM fields follow wireguard-go: the initiator sends
+// an ephemeral ML-KEM-768 encapsulation key encrypted under the es key before
+// its static key, and the responder answers with the encrypted ciphertext
+// after ee, mixing the KEM shared secret into the chaining key.
 import "crypto"
+import "mlkem768"
+
+/// Encrypted ML-KEM-768 encapsulation key in a hybrid initiation (1184 + 16).
+pub let hybrid_initiation_extra : Int = 1200
+
+/// Encrypted ML-KEM-768 ciphertext in a hybrid response (1088 + 16).
+pub let hybrid_response_extra : Int = 1104
 
 pub enum NoiseError {
   BadLength
@@ -55,6 +67,7 @@ fn advance_handshake(step : HandshakeStep, action : HandshakeAction) -> Option[H
 pub struct HandshakeState {
   mut step : HandshakeStep
   initiator : Bool
+  hybrid : Bool
   mut secret : Bytes
   mut ephemeral : Bytes
   public_key : Bytes
@@ -62,6 +75,13 @@ pub struct HandshakeState {
   mut psk : Option[Bytes]
   mut peer_static : Option[Bytes]
   mut peer_ephemeral : Bytes
+  /// Initiator: 64-byte ML-KEM key generation seed; responder: 32-byte
+  /// encapsulation randomness. Empty for classic handshakes.
+  mut kem_seed : Bytes
+  /// Initiator's ephemeral ML-KEM decapsulation key, once written.
+  mut kem_secret : Bytes
+  /// Responder's copy of the initiator's ephemeral encapsulation key.
+  mut peer_kem : Bytes
   mut symmetric : SymmetricState
 }
 
@@ -128,12 +148,18 @@ fn append2(a : Bytes, b : Bytes) -> Bytes {
   output
 }
 
-fn SymmetricState::initialize(psk : Bool, prologue : Bytes, responder : Bytes) -> SymmetricState {
-  let protocol = if psk {
+fn protocol_name(psk : Bool, hybrid : Bool) -> Bytes {
+  if hybrid {
+    "Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s".to_bytes()
+  } else if psk {
     "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".to_bytes()
   } else {
     "Noise_IK_25519_ChaChaPoly_BLAKE2s".to_bytes()
   }
+}
+
+fn SymmetricState::initialize(psk : Bool, hybrid : Bool, prologue : Bytes, responder : Bytes) -> SymmetricState {
+  let protocol = protocol_name(psk, hybrid)
   let mut initial = Bytes::new(32)
   if protocol.length() <= 32 {
     for i in 0..<protocol.length() {
@@ -209,6 +235,13 @@ fn dh(private_key : Bytes, public_key : Bytes) -> Result[Bytes, NoiseError] {
   }
 }
 
+fn wipe_bytes(value : Bytes) -> Unit {
+  let mut bytes = value
+  for i in 0..<bytes.length() {
+    bytes[i] = 0.to_byte()
+  }
+}
+
 fn has_psk(psk : Option[Bytes]) -> Bool {
   match psk { Some(_) => true; None => false }
 }
@@ -217,6 +250,20 @@ fn read_initiator_static(mut state : SymmetricState, secret : Bytes, ephemeral :
   state.mix_ephemeral(ephemeral, psk_enabled)
   state.mix_key(dh(secret, ephemeral)?)
   state.decrypt_hash(encrypted)
+}
+
+/// es, then the encrypted ML-KEM encapsulation key (nonce 0) and the
+/// encrypted static key (nonce 1) under the same key, as wireguard-go does.
+fn read_initiator_static_hfs(mut state : SymmetricState, secret : Bytes, ephemeral : Bytes, encrypted_kem : Bytes, encrypted_static : Bytes) -> Result[(Bytes, Bytes), NoiseError] {
+  state.mix_ephemeral(ephemeral, true)
+  state.mix_key(dh(secret, ephemeral)?)
+  let kem = state.decrypt_hash(encrypted_kem)?
+  match mlkem768::check_encapsulation_key(kem) {
+    Ok(_) => ()
+    Err(_) => return Err(NoiseError::InvalidKey)
+  }
+  let remote = state.decrypt_hash(encrypted_static)?
+  Ok((kem, remote))
 }
 
 fn read_initiator_payload(mut state : SymmetricState, secret : Bytes, remote : Bytes, encrypted : Bytes) -> Result[Bytes, NoiseError] {
@@ -231,6 +278,8 @@ pub struct InitiatorProbe {
   secret : Bytes
   public_key : Bytes
   psk_enabled : Bool
+  hybrid : Bool
+  remote_kem : Bytes
   remote_static : Bytes
   remote_ephemeral : Bytes
   payload : Bytes
@@ -245,10 +294,10 @@ pub fn inspect_initiator(secret : Bytes, public_key : Bytes, prologue : Bytes, p
     return Err(NoiseError::BadLength)
   }
   let e = message.slice(0, 32)
-  let mut state = SymmetricState::initialize(psk_enabled, prologue, public_key)
+  let mut state = SymmetricState::initialize(psk_enabled, false, prologue, public_key)
   let remote = read_initiator_static(mut state, secret, e, message.slice(32, 80), psk_enabled)?
   Ok(InitiatorProbe::{
-    secret: secret, public_key: public_key, psk_enabled: psk_enabled,
+    secret: secret, public_key: public_key, psk_enabled: psk_enabled, hybrid: false, remote_kem: Bytes::new(0),
     remote_static: remote, remote_ephemeral: e, payload: message.slice(80, length), symmetric: state,
   })
 }
@@ -257,30 +306,94 @@ pub fn InitiatorProbe::peer_static(self : InitiatorProbe) -> Bytes {
   self.remote_static.slice(0, 32)
 }
 
+/// Open the first IKhfs+psk2 message through token s. The message is
+/// `e || enc(ekem) || enc(s) || enc(payload)`, 1296 bytes plus the payload.
+pub fn inspect_initiator_hfs(secret : Bytes, public_key : Bytes, prologue : Bytes, message : Bytes) -> Result[InitiatorProbe, NoiseError] {
+  let length = message.length()
+  let static_at = 32 + hybrid_initiation_extra
+  if length < static_at + 64 || length > 65535 || secret.length() != 32 || public_key.length() != 32 {
+    return Err(NoiseError::BadLength)
+  }
+  let e = message.slice(0, 32)
+  let mut state = SymmetricState::initialize(true, true, prologue, public_key)
+  let (kem, remote) = read_initiator_static_hfs(mut state, secret, e, message.slice(32, static_at), message.slice(static_at, static_at + 48))?
+  Ok(InitiatorProbe::{
+    secret: secret, public_key: public_key, psk_enabled: true, hybrid: true, remote_kem: kem,
+    remote_static: remote, remote_ephemeral: e, payload: message.slice(static_at + 48, length), symmetric: state,
+  })
+}
+
+/// Zero the probe's chaining key and `es` handshake key in place. Call it
+/// once the initiation is finished with or rejected; `finish` and
+/// `finish_hfs` do so themselves when the payload fails to authenticate.
+/// Handshake states already returned by `finish` hold their own keys.
+pub fn InitiatorProbe::wipe(self : InitiatorProbe) -> Unit {
+  wipe_bytes(self.symmetric.chained)
+  wipe_bytes(self.symmetric.cipher.key)
+}
+
+/// Whether the inspected initiation used the hybrid IKhfs+psk2 pattern.
+pub fn InitiatorProbe::is_hybrid(self : InitiatorProbe) -> Bool {
+  self.hybrid
+}
+
 /// Authenticate the timestamp or early payload and prepare the response.
 pub fn InitiatorProbe::finish(self : InitiatorProbe, ephemeral : Bytes, psk : Option[Bytes]) -> Result[(HandshakeState, Bytes), NoiseError] {
-  if has_psk(psk) != self.psk_enabled { return Err(NoiseError::WrongState) }
+  if self.hybrid || has_psk(psk) != self.psk_enabled { return Err(NoiseError::WrongState) }
   match psk {
     Some(key) if key.length() != 32 => return Err(NoiseError::BadLength)
     _ => ()
   }
   let mut state = self.symmetric.fork()
-  let payload = read_initiator_payload(mut state, self.secret, self.remote_static, self.payload)?
+  let payload = match read_initiator_payload(mut state, self.secret, self.remote_static, self.payload) {
+    Ok(value) => value
+    Err(e) => {
+      self.wipe()
+      return Err(e)
+    }
+  }
   let ephemeral_public = get_public(ephemeral)?
   Ok((HandshakeState::{
-    step: HandshakeStep::WriteResponse, initiator: false, secret: self.secret, ephemeral: ephemeral,
+    step: HandshakeStep::WriteResponse, initiator: false, hybrid: false, secret: self.secret, ephemeral: ephemeral,
     public_key: self.public_key, ephemeral_public: ephemeral_public, psk: psk,
-    peer_static: Some(self.remote_static), peer_ephemeral: self.remote_ephemeral, symmetric: state,
+    peer_static: Some(self.remote_static), peer_ephemeral: self.remote_ephemeral,
+    kem_seed: Bytes::new(0), kem_secret: Bytes::new(0), peer_kem: Bytes::new(0), symmetric: state,
   }, payload))
 }
 
-fn handshake(secret : Bytes, ephemeral : Bytes, remote : Option[Bytes], prologue : Bytes, psk : Option[Bytes]) -> Result[HandshakeState, NoiseError] {
+/// Hybrid counterpart of `finish`: `kem_randomness` is the fresh 32-byte
+/// ML-KEM encapsulation randomness used for the response.
+pub fn InitiatorProbe::finish_hfs(self : InitiatorProbe, ephemeral : Bytes, kem_randomness : Bytes, psk : Bytes) -> Result[(HandshakeState, Bytes), NoiseError] {
+  if !self.hybrid { return Err(NoiseError::WrongState) }
+  if psk.length() != 32 || kem_randomness.length() != 32 { return Err(NoiseError::BadLength) }
+  let mut state = self.symmetric.fork()
+  let payload = match read_initiator_payload(mut state, self.secret, self.remote_static, self.payload) {
+    Ok(value) => value
+    Err(e) => {
+      self.wipe()
+      return Err(e)
+    }
+  }
+  let ephemeral_public = get_public(ephemeral)?
+  Ok((HandshakeState::{
+    step: HandshakeStep::WriteResponse, initiator: false, hybrid: true, secret: self.secret, ephemeral: ephemeral,
+    public_key: self.public_key, ephemeral_public: ephemeral_public, psk: Some(psk),
+    peer_static: Some(self.remote_static), peer_ephemeral: self.remote_ephemeral,
+    kem_seed: kem_randomness, kem_secret: Bytes::new(0), peer_kem: self.remote_kem, symmetric: state,
+  }, payload))
+}
+
+fn handshake(secret : Bytes, ephemeral : Bytes, remote : Option[Bytes], prologue : Bytes, psk : Option[Bytes], hybrid : Bool, kem_seed : Bytes) -> Result[HandshakeState, NoiseError] {
   let psk_enabled = match psk {
     Some(key) => {
       if key.length() != 32 { return Err(NoiseError::BadLength) }
       true
     }
     None => false
+  }
+  if hybrid {
+    let seed_length = match remote { Some(_) => 64; None => 32 }
+    if !psk_enabled || kem_seed.length() != seed_length { return Err(NoiseError::BadLength) }
   }
   let public_key = get_public(secret)?
   let ephemeral_public = get_public(ephemeral)?
@@ -292,20 +405,63 @@ fn handshake(secret : Bytes, ephemeral : Bytes, remote : Option[Bytes], prologue
     None => (false, HandshakeStep::ReadInitiation, public_key)
   }
   Ok(HandshakeState::{
-    step: step, initiator: initiator, secret: secret, ephemeral: ephemeral,
+    step: step, initiator: initiator, hybrid: hybrid, secret: secret, ephemeral: ephemeral,
     public_key: public_key, ephemeral_public: ephemeral_public, psk: psk,
     peer_static: remote, peer_ephemeral: Bytes::new(0),
-    symmetric: SymmetricState::initialize(psk_enabled, prologue, responder),
+    kem_seed: kem_seed, kem_secret: Bytes::new(0), peer_kem: Bytes::new(0),
+    symmetric: SymmetricState::initialize(psk_enabled, hybrid, prologue, responder),
   })
 }
 
 /// Supply fresh, independently generated ephemeral private keys on every handshake.
+/// The handshake owns the `ephemeral` buffer: `split_keys` and `wipe` zero it in
+/// place, so never reuse it. `secret` and the PSK are only read.
 pub fn HandshakeState::initiator(secret : Bytes, ephemeral : Bytes, remote_static : Bytes, prologue : Bytes, psk : Option[Bytes]) -> Result[HandshakeState, NoiseError] {
-  handshake(secret, ephemeral, Some(remote_static), prologue, psk)
+  handshake(secret, ephemeral, Some(remote_static), prologue, psk, false, Bytes::new(0))
 }
 
 pub fn HandshakeState::responder(secret : Bytes, ephemeral : Bytes, prologue : Bytes, psk : Option[Bytes]) -> Result[HandshakeState, NoiseError] {
-  handshake(secret, ephemeral, None, prologue, psk)
+  handshake(secret, ephemeral, None, prologue, psk, false, Bytes::new(0))
+}
+
+/// Hybrid IKhfs+psk2 initiator. `kem_seed` is a fresh 64-byte ML-KEM-768
+/// key generation seed (`d || z`) for the ephemeral KEM key pair. Like
+/// `ephemeral`, it is zeroed in place by `split_keys` and `wipe`.
+pub fn HandshakeState::initiator_hfs(secret : Bytes, ephemeral : Bytes, kem_seed : Bytes, remote_static : Bytes, prologue : Bytes, psk : Bytes) -> Result[HandshakeState, NoiseError] {
+  handshake(secret, ephemeral, Some(remote_static), prologue, Some(psk), true, kem_seed)
+}
+
+/// Hybrid IKhfs+psk2 responder. `kem_randomness` is the fresh 32-byte
+/// ML-KEM encapsulation randomness for the response; it and `ephemeral` are
+/// zeroed in place by `split_keys` and `wipe`.
+pub fn HandshakeState::responder_hfs(secret : Bytes, ephemeral : Bytes, kem_randomness : Bytes, prologue : Bytes, psk : Bytes) -> Result[HandshakeState, NoiseError] {
+  handshake(secret, ephemeral, None, prologue, Some(psk), true, kem_randomness)
+}
+
+pub fn HandshakeState::is_hybrid(self : HandshakeState) -> Bool {
+  self.hybrid
+}
+
+/// Abort: zero the ephemeral X25519 key, the ML-KEM seed or randomness, the
+/// ML-KEM decapsulation key, the chaining key and the last handshake AEAD key
+/// in place. Transport keys already returned by `split_keys` are separate
+/// buffers and stay intact. The long-term
+/// static key and PSK belong to the caller and are left intact.
+pub fn HandshakeState::wipe(mut self : HandshakeState) -> Unit {
+  wipe_bytes(self.ephemeral)
+  wipe_bytes(self.kem_seed)
+  wipe_bytes(self.kem_secret)
+  wipe_bytes(self.symmetric.chained)
+  wipe_bytes(self.symmetric.cipher.key)
+  let empty = Bytes::new(0)
+  self.step = HandshakeStep::Split
+  self.ephemeral = empty
+  self.kem_seed = empty
+  self.kem_secret = empty
+  self.peer_kem = empty
+  self.psk = None
+  self.symmetric.chained = empty
+  self.symmetric.cipher = CipherState::new(empty)
 }
 
 pub fn HandshakeState::write(mut self : HandshakeState, payload : Bytes) -> Result[Bytes, NoiseError] {
@@ -317,30 +473,56 @@ pub fn HandshakeState::write(mut self : HandshakeState, payload : Bytes) -> Resu
   let e = self.ephemeral_public
   let output = match self.step {
     HandshakeStep::WriteInitiation => {
-      if payload.length() > 65439 { return Err(NoiseError::BadLength) }
+      let extra = if self.hybrid { hybrid_initiation_extra } else { 0 }
+      if payload.length() > 65439 - extra { return Err(NoiseError::BadLength) }
       let rs = match self.peer_static {
         Some(key) => key
         None => return Err(NoiseError::WrongState)
       }
       state.mix_ephemeral(e, has_psk(self.psk))
       state.mix_key(dh(self.ephemeral, rs)?)
+      let head = if self.hybrid {
+        let pair = match mlkem768::keygen(self.kem_seed) {
+          Ok(pair) => pair
+          Err(_) => return Err(NoiseError::InvalidKey)
+        }
+        let encrypted_kem = state.encrypt_hash(pair.encapsulation_key)?
+        wipe_bytes(self.kem_secret)
+        self.kem_secret = pair.decapsulation_key
+        append2(e, encrypted_kem)
+      } else {
+        e
+      }
       let encrypted_static = state.encrypt_hash(self.public_key)?
       state.mix_key(dh(self.secret, rs)?)
       let body = state.encrypt_hash(payload)?
-      append2(append2(e, encrypted_static), body)
+      append2(append2(head, encrypted_static), body)
     }
     HandshakeStep::WriteResponse => {
-      if payload.length() > 65487 { return Err(NoiseError::BadLength) }
+      let extra = if self.hybrid { hybrid_response_extra } else { 0 }
+      if payload.length() > 65487 - extra { return Err(NoiseError::BadLength) }
       let rs = match self.peer_static {
         Some(key) => key
         None => return Err(NoiseError::WrongState)
       }
       state.mix_ephemeral(e, has_psk(self.psk))
       state.mix_key(dh(self.ephemeral, self.peer_ephemeral)?)
+      let head = if self.hybrid {
+        let sealed = match mlkem768::encapsulate(self.peer_kem, self.kem_seed) {
+          Ok(value) => value
+          Err(_) => return Err(NoiseError::InvalidKey)
+        }
+        let encrypted_ciphertext = state.encrypt_hash(sealed.ciphertext)?
+        state.mix_key(sealed.shared_secret)
+        wipe_bytes(sealed.shared_secret)
+        append2(e, encrypted_ciphertext)
+      } else {
+        e
+      }
       state.mix_key(dh(self.ephemeral, rs)?)
       state.mix_psk(self.psk)
       let body = state.encrypt_hash(payload)?
-      append2(e, body)
+      append2(head, body)
     }
     _ => return Err(NoiseError::WrongState)
   }
@@ -363,19 +545,41 @@ pub fn HandshakeState::read(mut self : HandshakeState, message : Bytes) -> Resul
   let e = message.slice(0, 32)
   let output = match self.step {
     HandshakeStep::ReadInitiation => {
-      if length < 96 { return Err(NoiseError::BadLength) }
-      let peer_static = read_initiator_static(mut state, self.secret, e, message.slice(32, 80), has_psk(self.psk))?
-      let plaintext = read_initiator_payload(mut state, self.secret, peer_static, message.slice(80, length))?
-      self.peer_static = Some(peer_static)
-      self.peer_ephemeral = e
-      plaintext
+      if self.hybrid {
+        let static_at = 32 + hybrid_initiation_extra
+        if length < static_at + 64 { return Err(NoiseError::BadLength) }
+        let (kem, peer_static) = read_initiator_static_hfs(mut state, self.secret, e, message.slice(32, static_at), message.slice(static_at, static_at + 48))?
+        let plaintext = read_initiator_payload(mut state, self.secret, peer_static, message.slice(static_at + 48, length))?
+        self.peer_kem = kem
+        self.peer_static = Some(peer_static)
+        self.peer_ephemeral = e
+        plaintext
+      } else {
+        if length < 96 { return Err(NoiseError::BadLength) }
+        let peer_static = read_initiator_static(mut state, self.secret, e, message.slice(32, 80), has_psk(self.psk))?
+        let plaintext = read_initiator_payload(mut state, self.secret, peer_static, message.slice(80, length))?
+        self.peer_static = Some(peer_static)
+        self.peer_ephemeral = e
+        plaintext
+      }
     }
     HandshakeStep::ReadResponse => {
+      let body_at = if self.hybrid { 32 + hybrid_response_extra } else { 32 }
+      if length < body_at + 16 { return Err(NoiseError::BadLength) }
       state.mix_ephemeral(e, has_psk(self.psk))
       state.mix_key(dh(self.ephemeral, e)?)
+      if self.hybrid {
+        let ciphertext = state.decrypt_hash(message.slice(32, body_at))?
+        let shared = match mlkem768::decapsulate(self.kem_secret, ciphertext) {
+          Ok(value) => value
+          Err(_) => return Err(NoiseError::InvalidKey)
+        }
+        state.mix_key(shared)
+        wipe_bytes(shared)
+      }
       state.mix_key(dh(self.secret, e)?)
       state.mix_psk(self.psk)
-      let plaintext = state.decrypt_hash(message.slice(32, length))?
+      let plaintext = state.decrypt_hash(message.slice(body_at, length))?
       plaintext
     }
     _ => return Err(NoiseError::WrongState)
@@ -405,12 +609,9 @@ pub fn HandshakeState::split_keys(mut self : HandshakeState) -> Result[(Bytes, B
   }
   let empty = Bytes::new(0)
   let (first, second) = crypto::hkdf_blake2s_2(self.symmetric.chained, empty)
+  self.wipe()
   self.step = next
   self.secret = empty
-  self.ephemeral = empty
-  self.psk = None
-  self.symmetric.chained = empty
-  self.symmetric.cipher = CipherState::new(empty)
   if self.initiator { Ok((first, second)) } else { Ok((second, first)) }
 }
 
