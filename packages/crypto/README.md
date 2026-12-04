@@ -7,7 +7,7 @@ Zero-dependency, pure-Pion cryptographic primitives package (`World`-free, porta
 - **Key Derivation (RFC 5869)**: `hkdf_sha256_extract`, `hkdf_sha256_expand`, `hkdf_sha256`, `hkdf_sha512_extract`, `hkdf_sha512_expand`, `hkdf_sha512`.
 - **Password-Based Key Derivation (RFC 8018 & RFC 7914)**: `pbkdf2_hmac_sha256`, `pbkdf2_hmac_sha512`, `scrypt`, `scrypt_with_max_mem`.
 - **Authenticated Encryption (RFC 8439 & NIST SP 800-38D)**: `chacha20_xor`, `poly1305_mac`, `chacha20_poly1305_seal`, `chacha20_poly1305_open`, `aes128_gcm_seal`, `aes128_gcm_open`, `aes256_gcm_seal`, `aes256_gcm_open`.
-- **Constant-Time Equality & Hex Codec**: `constant_time_eq(a, b)`, `bytes_to_hex(data)`, `hex_to_bytes(hex)`.
+- **Constant-Time Equality & Hex Codec**: `constant_time_eq(a, b)`, `ct_eq_slices(a, a_off, b, b_off, n)`, `bytes_to_hex(data)`, `hex_to_bytes(hex)`.
 - **Strict RFC 8032 Ed25519**: `Ed25519KeyPair` (`from_seed`, `public_key`, `sign`), `ed25519_public_key`, `ed25519_sign`, `ed25519_verify`, `ed25519_verify_strict`.
 - **RFC 7748 X25519**: `x25519_public_key`, `x25519`, `x25519_raw`.
 - **NIST P-256 (secp256r1 / ES256 / ECDH / WebCrypto / WebAuthn)**: `p256_public_key`, `p256_validate_pubkey`, `p256_validate_pubkey_strict`, `p256_decompress_pubkey`, `p256_ecdh`, `p256_sign_es256` (RFC 6979 deterministic), `p256_verify_es256`, `p256_verify_der`, `p256_secret_from_pkcs8_der`, `p256_secret_from_pkcs8_pem`.

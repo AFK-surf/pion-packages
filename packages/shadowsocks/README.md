@@ -1,8 +1,8 @@
-# `shadowsocks` — Pure Pion Sans-IO Shadowsocks SIP004 & UoT v2 Codec
+# `shadowsocks` — Sans-IO Shadowsocks SIP004 & UoT v2 Codec
 
-A pure Pion, zero-C-dependency, Native + Wasm32 compatible **Shadowsocks SIP004 AEAD stream & UDP datagram codec** plus **sing `udp-over-tcp` (UoT v2) Connect-mode framing**, with zero `World` dependencies.
+A native and Wasm32 compatible **Shadowsocks SIP004 AEAD stream & UDP datagram codec** plus **sing `udp-over-tcp` (UoT v2) Connect-mode framing**, with zero `World` dependencies.
 
-Built on the in-repo `crypto` (legacy RFC 1321 MD5, RFC 2104 HMAC-SHA1, RFC 5869 HKDF-SHA1, cached-key AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305) and `proxy` (`SocksAddr`, `DecodeStatus`) packages.
+Built on the in-repo `crypto` (legacy RFC 1321 MD5, RFC 2104 HMAC-SHA1, RFC 5869 HKDF-SHA1), `crypto_accel` (cached AEAD keys) and `proxy` (`SocksAddr`, `DecodeStatus`) packages. Supported native targets accelerate AES-GCM with CPU instructions. Wasm32 uses the pure Pion path.
 
 ## Features
 
