@@ -7,7 +7,8 @@ Built on the in-repo `crypto` (X25519, P-256 ECDH/ECDSA, Ed25519, RSA-PSS and PK
 ## Features
 
 - **Cipher suites**: `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`.
-- **Key exchange**: `x25519` and `secp256r1`, including **HelloRetryRequest** (group switch, cookie echo, `message_hash` transcript folding, one retry at most, suite/group consistency checks).
+- **Key exchange**: hybrid `X25519MLKEM768` (`0x11EC`, RFC 10024, from `mlkem768`), `x25519` and `secp256r1`, including **HelloRetryRequest** (group switch, cookie echo, `message_hash` transcript folding, one retry at most, suite/group consistency checks).
+- **Post-quantum by default**: `ClientConfig::new` advertises `supported_groups` `[0x11EC, 0x001D, 0x0017]` and sends one 1,216-byte `X25519MLKEM768` key share built from `ClientEntropy.mlkem_seed` (64 bytes) and `x25519_secret`. A server that selects `0x11EC` answers with a 1,120-byte share and the 64-byte combined secret feeds the key schedule. A classic server answers with a HelloRetryRequest for `x25519` and the client retries with an X25519 share. The hybrid private key is zeroized once the ServerHello or HelloRetryRequest has been processed and on any failure. Set `supported_groups` and `key_share_groups` to `[group_x25519]` for a classic-only client, which needs no `mlkem_seed`. `interop/run.sh` checks the default, HelloRetryRequest and classic-only paths against a Go 1.24+ `crypto/tls` server.
 - **Full handshake**: ClientHello (SNI, ALPN, `supported_versions`, `signature_algorithms`, `key_share`, …) → ServerHello → handshake secrets → EncryptedExtensions (ALPN, `record_size_limit`, unsolicited-extension rejection) → Certificate → **certificate verification effect** → CertificateVerify → server Finished → application secrets → client Finished.
 - **CertificateVerify**: `ed25519`, `ecdsa_secp256r1_sha256`, `rsa_pss_rsae_sha256/384/512` (the signature proves possession of the leaf key; scheme/key mismatches are `illegal_parameter`).
 - **Configurable ClientHello layout**: `ClientConfig.extension_order` is a list of `ClientExt` slots emitted in order (`Padding`, `Raw` for GREASE, …), so a profile can reproduce a ClientHello byte for byte — the RFC 8448 traces are reproduced exactly.
@@ -47,7 +48,7 @@ Once the server's traffic is protected (from ServerHello on), only AEAD-authenti
 import "tls13"
 
 let cfg = tls13::ClientConfig::{ ..tls13::ClientConfig::new("example.com"), alpn: ["h2", "http/1.1"] }
-let ent = tls13::ClientEntropy::{ random: r32, session_id: sid32, x25519_secret: k32, p256_secret: d32 }
+let ent = tls13::ClientEntropy::{ random: r32, session_id: sid32, x25519_secret: k32, p256_secret: d32, mlkem_seed: s64 }
 let c = match tls13::TlsClient::new(cfg, ent) { Ok(c) => c; Err(e) => return Err(tls13::tls_error_message(e)) }
 // c.start() -> [Send(ClientHello)]; c.feed(bytes) -> outputs; c.resume_verify(verdict) after VerifyChain;
 // c.write(data) -> records; c.key_update(request_peer); c.close() -> close_notify record;

@@ -4,6 +4,7 @@
 
 import "asn1"
 import "crypto"
+import "mlkem768"
 
 ///| The `RecordSizeLimit` value the ClientHello advertises, `0` when none.
 fn offered_record_size_limit(cfg : ClientConfig) -> Int {
@@ -64,6 +65,13 @@ pub struct TlsClient {
   mut retried : Bool
   mut hrr_suite : Int
   mut key_shares : Array[(Int, Bytes)]
+  /// Private half of the X25519MLKEM768 key share until the ServerHello consumed it.
+  mut hybrid_key : Option[mlkem768::X25519MlKem768ClientKey]
+  /// The client's own copies of the `ClientEntropy` secrets, zeroized and dropped as
+  /// soon as no remaining key share needs them (the caller's buffers are not touched).
+  mut x25519_secret : Bytes
+  mut p256_secret : Bytes
+  mut mlkem_seed : Bytes
   mut group : Int
   mut handshake_secret : Bytes
   mut client_hs_secret : Bytes
@@ -100,12 +108,15 @@ pub fn TlsClient::new(cfg : ClientConfig, ent : ClientEntropy) -> Result[TlsClie
     return Err(TlsError::InvalidState("at least one key share group is required"))
   }
   for g in cfg.key_share_groups {
-    if g != group_x25519 && g != group_secp256r1 {
+    if !key_share_group_supported(g) {
       return Err(TlsError::InvalidState("unsupported key share group " + g.to_string()))
     }
     if !int_array_contains(cfg.supported_groups, g) {
       return Err(TlsError::InvalidState("key share group missing from supported_groups"))
     }
+  }
+  if int_array_contains(cfg.supported_groups, group_x25519_mlkem768) && ent.mlkem_seed.length() != 64 {
+    return Err(TlsError::InvalidState("X25519MLKEM768 requires a 64-byte mlkem_seed"))
   }
   let mut has_suite = false
   for s in cfg.cipher_suites {
@@ -128,7 +139,11 @@ pub fn TlsClient::new(cfg : ClientConfig, ent : ClientEntropy) -> Result[TlsClie
   let empty = Bytes::new(0)
   Ok(TlsClient::{
     cfg: cfg,
-    ent: ent,
+    // Only the public fields stay in `ent`; the secrets are owned copies below.
+    ent: ClientEntropy::{ ..ent, x25519_secret: empty, p256_secret: empty, mlkem_seed: empty },
+    x25519_secret: owned_copy(ent.x25519_secret),
+    p256_secret: owned_copy(ent.p256_secret),
+    mlkem_seed: owned_copy(ent.mlkem_seed),
     offered_exts: offered_extension_types(cfg),
     state: st_start,
     inbuf: empty,
@@ -140,6 +155,7 @@ pub fn TlsClient::new(cfg : ClientConfig, ent : ClientEntropy) -> Result[TlsClie
     retried: false,
     hrr_suite: 0,
     key_shares: [],
+    hybrid_key: None,
     group: 0,
     handshake_secret: empty,
     client_hs_secret: empty,
@@ -195,12 +211,66 @@ pub fn TlsClient::pending_verify(self : TlsClient) -> Option[VerifyChainEffect] 
   self.pending
 }
 
+///| Groups the client can compute a key share for.
+fn key_share_group_supported(group : Int) -> Bool {
+  group == group_x25519 || group == group_secp256r1 || group == group_x25519_mlkem768
+}
+
 ///|
-fn key_share_public(ent : ClientEntropy, group : Int) -> Result[Bytes, TlsError] {
+fn owned_copy(b : Bytes) -> Bytes {
+  let out = Bytes::new(b.length())
+  b.blit_to(out, 0, 0, b.length())
+  out
+}
+
+///| Zeroize and drop every ephemeral secret that no key share in `groups` needs any
+///| more. The ML-KEM seed is only needed to build an X25519MLKEM768 share, so it always
+///| goes; that share's private half lives in `hybrid_key` (which holds its own X25519 copy).
+fn TlsClient::retire_secrets_except(self : TlsClient, groups : Array[Int]) -> Unit {
+  let empty = Bytes::new(0)
+  wipe_tls_bytes(self.mlkem_seed)
+  self.mlkem_seed = empty
+  if !int_array_contains(groups, group_x25519) {
+    wipe_tls_bytes(self.x25519_secret)
+    self.x25519_secret = empty
+  }
+  if !int_array_contains(groups, group_secp256r1) {
+    wipe_tls_bytes(self.p256_secret)
+    self.p256_secret = empty
+  }
+}
+
+///| Zeroize and drop the private half of the X25519MLKEM768 key share, if any.
+fn TlsClient::retire_hybrid_key(self : TlsClient) -> Unit {
+  match self.hybrid_key {
+    Some(key) => key.zeroize()
+    None => ()
+  }
+  self.hybrid_key = None
+}
+
+///| The key share for `group`; an X25519MLKEM768 share keeps its private half in
+///| `hybrid_key` (its X25519 component reuses `x25519_secret`, like Go's `crypto/tls`).
+fn TlsClient::key_share(self : TlsClient, group : Int) -> Result[Bytes, TlsError] {
+  if group != group_x25519_mlkem768 {
+    return key_share_public(self.x25519_secret, self.p256_secret, group)
+  }
+  match mlkem768::x25519_mlkem768_client_keygen(self.mlkem_seed, self.x25519_secret) {
+    Ok(key) => {
+      self.retire_hybrid_key()
+      self.hybrid_key = Some(key)
+      Ok(key.share)
+    }
+    Err(_) => Err(TlsError::InvalidState("X25519MLKEM768 key share: invalid ML-KEM seed or X25519 secret"))
+  }
+}
+
+///|
+fn key_share_public(x25519_secret : Bytes, p256_secret : Bytes, group : Int) -> Result[Bytes, TlsError] {
   let r = if group == group_x25519 {
-    crypto::x25519_public_key(ent.x25519_secret)
+    crypto::x25519_public_key(x25519_secret)
   } else {
-    crypto::p256_public_key(ent.p256_secret)
+    crypto::p256_public_key(p256_secret)
   }
   match r {
     Ok(v) => Ok(v)
@@ -225,7 +295,7 @@ pub fn TlsClient::start(self : TlsClient) -> Result[Array[Output], TlsFailure] {
   }
   let mut shares : Array[(Int, Bytes)] = []
   for g in self.cfg.key_share_groups {
-    match key_share_public(self.ent, g) {
+    match self.key_share(g) {
       Ok(pk) => shares.push((g, pk))
       Err(e) => return Err(self.fail(e))
     }
@@ -377,6 +447,8 @@ fn TlsClient::retire_handshake_secrets(self : TlsClient) -> Unit {
 
 ///|
 fn TlsClient::retire_connection(self : TlsClient) -> Unit {
+  self.retire_hybrid_key()
+  self.retire_secrets_except([])
   self.send.retire()
   self.recv.retire()
   self.retire_handshake_secrets()
@@ -636,21 +708,38 @@ fn TlsClient::on_server_hello(self : TlsClient, raw : Bytes, body : Bytes, out :
   if !peer_ok {
     return Err(TlsError::IllegalParameter("server key share group was not offered"))
   }
-  let shared_r = if sh.group == group_x25519 {
+  let shared_r = if sh.group == group_x25519_mlkem768 {
+    if sh.key_exchange.length() != mlkem768::x25519_mlkem768_server_share_len {
+      return Err(TlsError::IllegalParameter("bad X25519MLKEM768 key share length"))
+    }
+    let key = match self.hybrid_key {
+      Some(key) => key
+      None => return Err(TlsError::IllegalParameter("server key share group was not offered"))
+    }
+    let r = mlkem768::x25519_mlkem768_client_decapsulate(key, sh.key_exchange)
+    self.retire_hybrid_key()
+    match r {
+      Ok(v) => Ok(v)
+      Err(_) => Err(crypto::CryptoError::SmallOrderPoint)
+    }
+  } else if sh.group == group_x25519 {
     if sh.key_exchange.length() != 32 {
       return Err(TlsError::IllegalParameter("bad X25519 key share length"))
     }
-    crypto::x25519(self.ent.x25519_secret, sh.key_exchange)
+    crypto::x25519(self.x25519_secret, sh.key_exchange)
   } else {
     if sh.key_exchange.length() != 65 || sh.key_exchange[0].to_int() != 4 {
       return Err(TlsError::IllegalParameter("bad P-256 key share"))
     }
-    crypto::p256_ecdh(self.ent.p256_secret, sh.key_exchange)
+    crypto::p256_ecdh(self.p256_secret, sh.key_exchange)
   }
   let shared = match shared_r {
     Ok(v) => v
     Err(_) => return Err(TlsError::IllegalParameter("invalid server key share"))
   }
+  // The final ServerHello consumed the key exchange: no ephemeral secret is needed again.
+  self.retire_hybrid_key()
+  self.retire_secrets_except([])
   self.require_record_boundary("ServerHello")?
   self.suite = suite
   self.group = sh.group
@@ -689,7 +778,7 @@ fn TlsClient::on_hello_retry(
   }
   let mut new_group = -1
   if g != -1 {
-    if !int_array_contains(self.cfg.supported_groups, g) || (g != group_x25519 && g != group_secp256r1) {
+    if !int_array_contains(self.cfg.supported_groups, g) || !key_share_group_supported(g) {
       return Err(TlsError::IllegalParameter("HelloRetryRequest selected an unsupported group"))
     }
     for ks in self.key_shares {
@@ -710,11 +799,20 @@ fn TlsClient::on_hello_retry(
   tr.write_bytes(raw)
   self.transcript = tr
   if new_group != -1 {
-    match key_share_public(self.ent, new_group) {
+    // The abandoned shares are never used again: zeroize the hybrid private half.
+    self.retire_hybrid_key()
+    match self.key_share(new_group) {
       Ok(pk) => self.key_shares = [(new_group, pk)]
       Err(e) => return Err(e)
     }
   }
+  // A second HelloRetryRequest is not allowed, so only the secrets of the shares in
+  // ClientHello2 can still be used. A cookie-only retry keeps the original shares.
+  let mut kept : Array[Int] = []
+  for ks in self.key_shares {
+    kept.push(ks.0)
+  }
+  self.retire_secrets_except(kept)
   let ch2 = build_client_hello(self.cfg, self.ent, self.key_shares, sh.cookie)
   self.record_handshake(ch2)
   if self.ent.session_id.length() > 0 && !self.ccs_sent {
