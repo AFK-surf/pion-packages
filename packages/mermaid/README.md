@@ -24,6 +24,38 @@ Currently implemented (5 core diagram families):
 - `render(src : String) -> Result[String, ParseError]`
 - `canonical_graph_json(d : Diagram) -> String`
 
+### Themed rendering (v0.3.0)
+
+All of the above keep their exact v0.2.0 output (bench SHA-256s unchanged), except that class and ER
+edges now carry real UML / crow's-foot markers. The options API adds:
+
+- `RenderTheme` (`dark`, `background`, `card`, `border`, `text`, `line`, `accent`, `muted`, `brand`,
+  `font_family`, `font_size`) with `RenderTheme::default_light()` / `default_dark()`. Every colour is
+  checked against a plain-CSS-colour whitelist (`is_safe_paint`): `url(...)`, quotes or markup fall
+  back to the default theme's value.
+- `RenderOptions` (`theme`, `fill_background`, `width_hint`, `measure_text`, `limits`) with
+  `RenderOptions::default()`; `ParseLimits` (`max_text_size` 50 000 B, `max_edges` 500,
+  `max_nodes` 2 000, `max_depth` 64 by default, `ParseLimits::unlimited()`).
+- `render_with_options(src, opts) -> Result[RenderedChart, ParseError]`: `RenderedChart { svg, width, height }`,
+  `width`/`height` > 0 and equal to the `viewBox`; with `fill_background` the first child of `<svg>` is
+  `<rect x="0" y="0" width=".." height=".." fill="<background>"/>`. Never emits `<foreignObject>`.
+- `layout_with_options(diagram, opts) -> Scene`: text measured per line with
+  `opts.measure_text(line, font_size_px, bold)` or the built-in `measure_text_width` (UTF-8
+  codepoints: CJK / Hangul / fullwidth / emoji 1 em, combining and zero-width marks 0, proportional
+  Latin), for all five diagram families; sequence diagrams also get dashed lifelines.
+- `render_svg_with_options(scene, node_styles, opts)`, `render_scene(scene, opts)`,
+  `diagram_node_styles(d)`, `parse_with_limits(src, limits)`, `check_limits(d, limits)`.
+
+Theme roles: nodes and actors `card` / `border` / `text`; edges, signals and markers `line`
+(hollow markers filled `card`); edge labels and titles `text`, on a `background` box; subgraphs,
+namespaces and composite states `muted`; notes `accent` with a `brand` border; activations `accent`;
+sequence blocks are outlines. Font sizes: nodes `font_size`, edge labels 11/13 of it, group titles 12/13.
+
+Class relations map to `start_arrow` / `end_arrow` `triangle` (`<|--`, `..|>`), `diamond_filled`
+(`*--`), `diamond_open` (`o--`), `arrow` (`-->`, `..>`) and `lollipop` (`()--`); ER cardinalities to
+`er_one`, `er_zero_or_one`, `er_one_or_more`, `er_zero_or_more`. `ClassRelation` gains
+`start_marker` / `end_marker : ClassMarker`.
+
 ## Architecture
 
 - `src/ast.pion` — Immutable AST & `ParseError` definitions
@@ -34,12 +66,13 @@ Currently implemented (5 core diagram families):
 - `src/scene.pion` — Unified `Scene` IR + `measure_layout` quality metrics
 - `src/svg.pion` — Deterministic, XML/UTF-8-safe SVG emitter with multi-shape geometry, inline styles, multi-line `<tspan>` labels, and class/ER member rendering
 - `src/canon.pion` — Deterministic canonical topology JSON serializer
+- `src/theme.pion` — `RenderTheme` / `RenderOptions` / `ParseLimits`, UTF-8 text measurement, colour whitelist
 - `wasm_smoke/` — Wasm32 compilation verification target
 - `bench/` — Head-to-head benchmarks vs official Node.js `mermaid` + `@dagrejs/dagre`
 
-## Verification (v0.2.0)
+## Verification (v0.3.0)
 
-- 137/137 unit tests (`pionc test --json packages/mermaid`).
+- 151/151 unit tests (`pionc test --json packages/mermaid`), incl. 14 for themes, measurement, markers, escaping and limits.
 - Red-team audit (`sh packages/mermaid/audit/run_audit.sh`): 56/63 red-team tests pass with all 5 implemented diagram families green; geometry audit against `@dagrejs/dagre` 3.1.3 on identical boxes: **0/17** layouts with geometry defects (v0.1.0: 14/17 worse than dagre); 12 DoS probes with 0 SIGSEGV.
 - Wasm32: `pionc build --target wasm32 packages/mermaid/wasm_smoke`.
 
