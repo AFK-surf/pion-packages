@@ -9,5 +9,8 @@ package «pionlean» where
 lean_lib PionLean
 lean_lib Wireguard
 lean_lib Noise
+lean_lib Netaddr
+lean_lib Disco
+lean_lib DiscoProofs
 
 @[default_target] lean_lib WireguardNoiseProofs

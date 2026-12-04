@@ -205,7 +205,7 @@ private theorem clear_blocks (cap i : I32) (prev : U64) (w : ReplayWindow)
 
 private def slotOf (c : U64) : Nat := c.val / 64 % 128
 
-private def Marked (w : ReplayWindow) (c : U64) : Prop :=
+def Marked (w : ReplayWindow) (c : U64) : Prop :=
   ∃ word, w.blocks.val[slotOf c]? = some word ∧ word.bv.getLsbD (c.val % 64) = true
 
 private theorem sub_val (x y : U64) (order : y.val ≤ x.val) :
@@ -345,6 +345,46 @@ theorem fresh_accept (w : ReplayWindow) (c : U64) (size : w.blocks.val.length = 
     congr
     exact BitVec.eq_of_toNat_eq h
   exact valInjective w'.high c high
+
+/-- A counter within the receive window with a clear bit is accepted and recorded. -/
+theorem unmarked_accept (w : ReplayWindow) (c : U64)
+    (size : w.blocks.val.length = 128)
+    (bound : c < 18446744073709543423#u64)
+    (low : c.val ≤ w.high.val) (age : w.high.val - c.val ≤ 8128)
+    (unmarked : ¬ Marked w c) :
+    ∃ w', w.accept c = ok (true, w') ∧ w'.high.val = w.high.val ∧ Marked w' c := by
+  obtain ⟨b, bEq, bVal⟩ := shr_block c
+  obtain ⟨i, idxEq, idxVal⟩ := slot_index b
+  have idxNat : i.val.toNat = slotOf c := by
+    unfold slotOf
+    rw [bVal] at idxVal
+    omega
+  obtain ⟨word, getEq, entry⟩ := block_get w.blocks i (by omega) (by omega)
+  have wordBit : word.bv.getLsbD (c.val % 64) = false := by
+    cases h : word.bv.getLsbD (c.val % 64)
+    · rfl
+    · exact (unmarked ⟨word, idxNat ▸ entry, h⟩).elim
+  obtain ⟨mask, maskEq, maskBits⟩ := bit_mask c
+  have bits : word.bv &&& mask.bv = (0#64 : BitVec 64) := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro bit _
+    by_cases same : bit = c.val % 64
+    · simp [same, wordBit]
+    · simp [maskBits, same]
+  have bandZero : Pion.U64.band word mask = 0#u64 := by
+    change (⟨word.bv &&& mask.bv⟩ : U64) = _
+    rw [bits]
+    rfl
+  have inAge : Pion.U64.sub w.high c ≤ 8128#u64 := by
+    change (Pion.U64.sub w.high c).val ≤ 8128
+    rw [sub_val _ _ low]
+    exact age
+  have can : w.can_accept c = ok true := by
+    simp only [ReplayWindow.can_accept, reject_after_messages, bind_ok_result,
+      ite_eq_right (not_le_of_gt bound), ite_eq_right (show ¬ w.high < c from Nat.not_lt.mpr low),
+      ite_eq_left inAge, bEq, idxEq, getEq, maskEq, bandZero, beq_self_eq_true]
+  obtain ⟨w', acceptEq, highEq, _, marked, _⟩ := accept_success_spec w c size can
+  exact ⟨w', acceptEq, highEq.trans (max_eq_left low), marked⟩
 
 private theorem marked_rejected (w : ReplayWindow) (c : U64) (len : w.blocks.val.length = 128)
     (tracked : c.val ≤ w.high.val)

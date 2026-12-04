@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+if [ -z "${BASH_VERSION:-}" ]; then
+  exec bash "$0" "$@"
+fi
 set -euo pipefail
 
 proofs=$(cd "$(dirname "$0")" && pwd)
@@ -13,14 +16,19 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/.deps" "$work/.lake"
 ln -s "$aeneas_source/backends/lean" "$work/.deps/aeneas"
 cp -R "$pion_source/lean/PionLean" "$pion_source/lean/PionLean.lean" "$pion_source/lean/lake-manifest.json" "$work/"
-cp -R "$proofs/lean-toolchain" "$proofs/lakefile.lean" "$proofs/WireguardNoiseProofs.lean" "$proofs/WireguardNoiseProofs" "$work/"
+cp -R "$proofs/lean-toolchain" "$proofs/lakefile.lean" \
+  "$proofs/WireguardNoiseProofs.lean" "$proofs/WireguardNoiseProofs" \
+  "$proofs/DiscoProofs.lean" "$proofs/DiscoProofs" "$work/"
 
 "$pionc" extract-lean --pkg wireguard --out "$work" "$repo"
 "$pionc" extract-lean --pkg noise --out "$work" "$repo"
+# Disco extraction visits Netaddr transitively, using the same package graph as the source build.
+"$pionc" extract-lean --pkg disco --out "$work" "$repo"
 cd "$work"
 
-if grep -En '(^|[^[:alnum:]_])(sorry|admit|axiom|native_decide|bv_decide)([^[:alnum:]_]|$)' \
-    WireguardNoiseProofs.lean WireguardNoiseProofs/*.lean Wireguard/FunsExternal.lean Noise/FunsExternal.lean; then
+if grep -En '(^|[^[:alnum:]_])(sorry|admit|axiom|partial|partial_fixpoint|unsafe|native_decide|bv_decide)([^[:alnum:]_]|$)' \
+    WireguardNoiseProofs.lean WireguardNoiseProofs/*.lean DiscoProofs.lean DiscoProofs/*.lean \
+    Wireguard/FunsExternal.lean Noise/FunsExternal.lean Disco/FunsExternal.lean Netaddr/FunsExternal.lean; then
   exit 1
 fi
 
@@ -43,29 +51,36 @@ if [[ ${LEAN_USE_PINNED_ARCHIVE:-false} == true ]]; then
   find "$aeneas_source/backends/lean/.lake/build" -type f -exec touch {} +
   lake_args+=(--old)
 fi
-time lake "${lake_args[@]}" build WireguardNoiseProofs
+time lake "${lake_args[@]}" build WireguardNoiseProofs DiscoProofs
 python3 - <<'PYEOF'
 from pathlib import Path
 import re
 
-namespace = "WireguardNoiseProofs"
-required = set("""
-    no_double_accept fresh_accept replay_cap replay_age tai64n_transitive nonce_strict nonce_stops counter_strict counter_stops handshake_split_iff handshake_split_terminal responder_stage responder_confirm
-""".split())
+required = {
+    "WireguardNoiseProofs": set("""
+        no_double_accept fresh_accept unmarked_accept replay_cap replay_age tai64n_transitive
+        nonce_strict nonce_stops counter_strict counter_stops handshake_split_iff
+        handshake_split_terminal responder_stage responder_confirm
+    """.split()),
+    "DiscoProofs": set("""
+        pong_best_target pong_unprobed_source pong_payload_independent pong_missing_tx
+        pong_consumes_tx pong_replay pong_derp_no_promotion cmm_requires_derp cmm_no_promotion
+        ping_endpoint_accounting new_bounded step_bounded step_best_safety
+    """.split()),
+}
 declaration = re.compile(
-    r"^[ \t]*(?:@\[[^\]]*\]\s*)*(?:protected\s+)?(?:theorem|lemma)\s+([\w']+)",
+    r"^[ \t]*(?:@\[[^\]]*\]\s*)*(?:protected\s+)?(?:theorem|lemma)\s+([\w.']+)",
     re.MULTILINE,
 )
-names = {
-    name for path in Path(namespace).rglob("*.lean")
-    for name in declaration.findall(path.read_text())
-}
-missing = required - names
-if missing:
-    raise SystemExit(f"Missing required theorems: {sorted(missing)}")
-commands = [f"import {namespace}", *(
-    f"#print axioms {namespace}.{name}" for name in sorted(names)
-)]
+commands = [f"import {namespace}" for namespace in required]
+for namespace, expected in required.items():
+    files = [Path(f"{namespace}.lean"), *Path(namespace).rglob("*.lean")]
+    names = {name for path in files for name in declaration.findall(path.read_text())}
+    missing = expected - names
+    if missing:
+        raise SystemExit(f"Missing required theorems in {namespace}: {sorted(missing)}")
+    commands.extend(f"#print axioms {namespace}.{name}" for name in sorted(names))
+
 Path("CheckAxioms.lean").write_text("\n".join(commands) + "\n")
 PYEOF
 lake env lean CheckAxioms.lean | tee axioms.log
@@ -74,7 +89,8 @@ from pathlib import Path
 import re
 
 names = {line.removeprefix("#print axioms ")
-         for line in Path("CheckAxioms.lean").read_text().splitlines()[1:]}
+         for line in Path("CheckAxioms.lean").read_text().splitlines()
+         if line.startswith("#print axioms ")}
 seen = set()
 allowed = {"propext", "Classical.choice", "Quot.sound"}
 for line in Path("axioms.log").read_text().splitlines():
