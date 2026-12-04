@@ -3834,3 +3834,28 @@ AES-128/256-GCM 同机对照，Linux x86_64（Intel 虚拟机，4 vCPU，固定 
 | AES-256-GCM | 64 B | `3e4ebdf64d71e6d8acb46a6b9e8c4362e5f5bd164961ab4c9eecfa339b3e26dc` |
 | AES-256-GCM | 1,350 B | `8989b12777be92dc05d58a2521f1afce0457b29f0c4daa65eb42b40da2e553c2` |
 | AES-256-GCM | 16,384 B | `f49df2b3dd70def55909af7a486be102353ad578d389563db558cb484f1e490a` |
+
+## `disco` 0.1.0
+
+Same Linux x86_64 sandbox (2 paravirtual vCPUs), Pion `22eabaa7` release builds and Go 1.27.4 with `tailscale.com` at `ec75c026e412` and `golang.org/x/crypto` v0.59.0. Each comparison used one warmup, five interleaved rounds, matching inputs and SHA-256-identical stdout. Peak RSS was not available on this host and is listed below from a separate run. Reproduce with `sh scripts/bench_disco.sh`.
+
+Both workloads are also the differential test against upstream. The codec workload runs one deterministic corpus through upstream `disco.Parse` and `AppendMarshal` and through a verbatim copy of magicsock `betterAddr` (without the Geneve and MTU terms). It prints the first 4,096 cases line by line and an FNV-1a digest of all 200,000. The envelope workload seals Ping, Pong and CallMeMaybe messages, checks `LooksLikeDiscoWrapper` / `Source`, opens them with NaCl box and re-encodes the result.
+
+| Workload | Implementation | Median (ms) | Min (ms) | p95 (ms) | ns/op | Speedup vs Go |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 200,000-case codec corpus: parse, re-encode, format and `betterAddr` | Pion | 344.392 | 341.986 | 344.870 | 1721.96 | 0.69× |
+| Same codec corpus | Go `tailscale.com/disco` | 236.555 | 232.794 | 242.191 | 1182.78 | 1.00× |
+| 100,000 envelope seal + open pairs (NaCl box) | Pion | 367.684 | 367.080 | 368.392 | 3676.84 | 0.33× |
+| Same envelope workload | Go `x/crypto/nacl/box` | 121.096 | 118.263 | 128.030 | 1210.96 | 1.00× |
+
+Pion was slower in both workloads. The envelope time is almost all XSalsa20-Poly1305 in `crypto`; Go's Poly1305 uses amd64 assembly. The codec workload includes per-case hex and address formatting on both sides. The path-selection state machine has no standalone upstream counterpart and is not timed here.
+
+Peak RSS was measured separately on an 8-core Xeon Platinum 8581C Linux x86_64 host with `wait4` `ru_maxrss`. Three runs per implementation, median shown. The host was shared, so wall times from that run are not reported.
+
+| Workload | Pion peak RSS | Go peak RSS |
+| --- | ---: | ---: |
+| Codec corpus | 18.96 MiB (19,416 KiB) | 19.07 MiB (19,528 KiB) |
+| Envelope seal + open | 18.86 MiB (19,316 KiB) | 19.02 MiB (19,476 KiB) |
+
+- codec SHA-256: `7e1d9aa0b92513b567ca789c9f76e2d8f69c8dac590eec0b8cf22def7db6ae62`
+- envelope SHA-256: `a19baa831c76210b44441297e18ea4c2da75e5dff64bcf87025215c15ae26114`

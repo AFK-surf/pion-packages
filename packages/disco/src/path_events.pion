@@ -1,0 +1,268 @@
+///| Event handlers and `step` of `PeerPathCore` (see `path_state.pion`).
+import "netaddr"
+
+#verify
+fn PeerPathCore::upsert(mut self : PeerPathCore, addr : netaddr::SocketAddr, in_netmap : Bool, cmm : Bool, rx_ping_ms : Int64) -> Unit {
+  let idx = find_endpoint(self.endpoints, addr)
+  if idx >= 0 {
+    let e = self.endpoints[idx]
+    self.endpoints[idx] = EpState::{
+      ..e,
+      in_netmap: e.in_netmap || in_netmap,
+      cmm: e.cmm || cmm,
+      rx_ping_ms: if rx_ping_ms >= 0L { rx_ping_ms } else { e.rx_ping_ms },
+    }
+  } else if self.endpoints.length() < max_endpoints() {
+    self.endpoints.push(EpState::{ addr: addr, last_ping_ms: -1L, in_netmap: in_netmap, cmm: cmm, cmm_need_ping: cmm, rx_ping_ms: rx_ping_ms })
+  }
+}
+
+/// Replaces the network-map endpoint set. Stale entries are pruned before the
+/// new ones are inserted, so a full table never drops a new address; if the
+/// direct endpoint is no longer vouched for, the direct path is cleared.
+#verify
+fn PeerPathCore::on_netmap(mut self : PeerPathCore, now : Int64, eps : Array[netaddr::SocketAddr]) -> Unit {
+  for i in 0..<self.endpoints.length() {
+    let e = self.endpoints[i]
+    self.endpoints[i] = EpState::{ ..e, in_netmap: contains_addr(eps, e.addr) }
+  }
+  self.prune(now)
+  for ep in eps {
+    self.upsert(ep, true, false, -1L)
+  }
+}
+
+#verify
+fn is_link_local_v6(addr : netaddr::SocketAddr) -> Bool {
+  is6(addr.ip()) && is_link_local_unicast(addr.ip())
+}
+
+/// Invariant 9: one pong per valid ping, on the channel it arrived on, echoing
+/// its transaction ID and observed source.
+#verify
+fn PeerPathCore::on_rx_ping(mut self : PeerPathCore, now : Int64, via : RxVia, src : netaddr::SocketAddr, tx : Bytes, mut actions : Array[PathAction]) -> Unit {
+  match tx_from_bytes(tx) {
+    None => ()
+    Some(t) => match via {
+      RxVia::Udp => {
+        self.upsert(src, false, false, now)
+        actions.push(PathAction::SendPong(SendTarget::Udp(src), tx_to_bytes(t), src))
+      }
+      RxVia::Derp(region) => if region > 0 {
+        actions.push(PathAction::SendPong(SendTarget::Derp(region), tx_to_bytes(t), src))
+      }
+    }
+  }
+}
+
+/// Upstream `handlePongConnLocked` promotion (invariant 6).
+#verify
+fn PeerPathCore::promote(mut self : PeerPathCore, now : Int64, to : netaddr::SocketAddr, rtt : Int) -> Unit {
+  let this = AddrQuality::{ addr: Some(to), rtt_ms: rtt }
+  let cur = AddrQuality::{ addr: self.best, rtt_ms: self.best_rtt_ms }
+  let untrusted = match self.best {
+    None => true
+    Some(_) => now > self.trust_until_ms
+  }
+  if untrusted || better_addr(this, cur) {
+    self.best = Some(to)
+  }
+  if is_best(self.best, to) {
+    self.best_rtt_ms = rtt
+    self.trust_until_ms = now + self.timings.trust_udp_for_ms
+    self.last_pong_ms = now
+  }
+}
+
+/// Invariants 3 and 4: a pong counts once, only for a live in-flight ping of
+/// this generation, and only a UDP pong promotes, and then only the address
+/// that ping was sent to (never `pong_src` or the UDP source).
+#verify
+fn PeerPathCore::on_rx_pong(mut self : PeerPathCore, now : Int64, via : RxVia, from_udp : Option[netaddr::SocketAddr], tx : Bytes) -> Unit {
+  match tx_from_bytes(tx) {
+    None => ()
+    Some(t) => {
+      let idx = find_tx(self.in_flight, t)
+      if idx < 0 {
+        return
+      }
+      let sp = self.in_flight[idx]
+      let last = self.in_flight.length() - 1
+      if idx != last {
+        self.in_flight.swap(idx, last)
+      }
+      let _ = self.in_flight.pop()
+      let direct = match via {
+        RxVia::Udp => match from_udp {
+          Some(_) => true
+          None => false
+        }
+        RxVia::Derp(_) => false
+      }
+      if direct && find_endpoint(self.endpoints, sp.to) >= 0 {
+        let elapsed = now - sp.at_ms
+        let rtt = if elapsed > 3600000L { 3600000 } else { elapsed.to_int() }
+        self.promote(now, sp.to, rtt)
+      }
+    }
+  }
+}
+
+/// Whether some CallMeMaybe-advertised endpoint still awaits its first ping.
+#verify
+pub fn PeerPathCore::has_pending_cmm(self : PeerPathCore) -> Bool {
+  for e in self.endpoints {
+    if e.cmm_need_ping {
+      return true
+    }
+  }
+  false
+}
+
+/// Pings CallMeMaybe endpoints still awaiting a ping, from `probe_cursor`,
+/// until the in-flight table is full. The rest stay pending.
+#verify
+fn PeerPathCore::probe_pending_cmm(mut self : PeerPathCore, now : Int64, mut actions : Array[PathAction]) -> Unit {
+  let n = self.endpoints.length()
+  if n == 0 {
+    return
+  }
+  if self.probe_cursor < 0 || self.probe_cursor >= n {
+    self.probe_cursor = 0
+  }
+  let start = self.probe_cursor
+  for k in 0..<n {
+    let idx = (start + k) % n
+    if self.in_flight.length() >= max_in_flight() {
+      self.probe_cursor = idx
+      break
+    }
+    if self.endpoints[idx].cmm_need_ping {
+      let _ = self.ping_endpoint(now, idx, mut actions)
+    }
+  }
+}
+
+#verify
+fn PeerPathCore::cmm_window_open(self : PeerPathCore, now : Int64) -> Bool {
+  self.last_cmm_ms < 0L || now - self.last_cmm_ms >= self.timings.call_me_maybe_min_interval_ms
+}
+
+/// Invariant 5: only a DERP CallMeMaybe counts. It replaces the CallMeMaybe
+/// endpoint set (link-local IPv6 skipped); every newly advertised endpoint is
+/// marked to be pinged. At most once per `call_me_maybe_min_interval_ms` it
+/// also re-arms every endpoint and runs one probe round. Marked endpoints that
+/// did not fit in the in-flight table are pinged by later `Tick`s, even on an
+/// idle session, until none is left. It never promotes a path; withdrawing the
+/// only source of the direct endpoint clears it, as upstream does.
+#verify
+fn PeerPathCore::on_call_me_maybe(mut self : PeerPathCore, now : Int64, via_derp : Bool, eps : Array[netaddr::SocketAddr], mut actions : Array[PathAction]) -> Unit {
+  if !via_derp {
+    return
+  }
+  for i in 0..<self.endpoints.length() {
+    let e = self.endpoints[i]
+    let listed = contains_addr(eps, e.addr) && !is_link_local_v6(e.addr)
+    self.endpoints[i] = if listed && !e.cmm {
+      EpState::{ ..e, cmm: true, cmm_need_ping: true, last_ping_ms: -1L }
+    } else {
+      EpState::{ ..e, cmm: listed, cmm_need_ping: e.cmm_need_ping && listed }
+    }
+  }
+  self.prune(now)
+  for ep in eps {
+    if !is_link_local_v6(ep) {
+      self.upsert(ep, false, true, -1L)
+    }
+  }
+  if self.cmm_window_open(now) {
+    self.last_cmm_ms = now
+    self.last_full_ping_ms = now
+    for i in 0..<self.endpoints.length() {
+      let e = self.endpoints[i]
+      self.endpoints[i] = EpState::{ ..e, last_ping_ms: -1L, cmm_need_ping: e.cmm }
+    }
+    let _ = self.probe_round(now, mut actions)
+  }
+}
+
+#verify
+fn PeerPathCore::on_network_generation(mut self : PeerPathCore, generation : Int) -> Unit {
+  if generation == self.net_gen {
+    return
+  }
+  self.net_gen = generation
+  self.in_flight = []
+  self.best = None
+  self.best_rtt_ms = -1
+  self.trust_until_ms = -1L
+  self.last_pong_ms = -1L
+  self.last_full_ping_ms = -1L
+  self.need_probe = true
+  for i in 0..<self.endpoints.length() {
+    let e = self.endpoints[i]
+    self.endpoints[i] = EpState::{ ..e, last_ping_ms: -1L, cmm_need_ping: false }
+  }
+}
+
+#verify
+fn PeerPathCore::on_tick(mut self : PeerPathCore, now : Int64, mut actions : Array[PathAction]) -> Unit {
+  if self.has_pending_cmm() && self.cmm_window_open(now) {
+    self.probe_pending_cmm(now, mut actions)
+  }
+  if !self.session_active(now) {
+    return
+  }
+  let cur = self.best
+  match cur {
+    Some(b) => self.ping_addr(now, b, mut actions)
+    None => ()
+  }
+  if self.want_full_ping(now) {
+    self.full_ping(now, true, mut actions)
+  }
+}
+
+/// Feeds one event at `now_ms` (clamped to be non-decreasing), with fresh
+/// random 12-byte transaction IDs to buffer for pings, and returns the
+/// actions to perform, at most `max_actions_per_step()` of them. A
+/// `SetBestPath` is emitted only when the path kind, direct endpoint or DERP
+/// region changes; poll `status()` for RTT and probing telemetry.
+#verify
+pub fn PeerPathCore::step(mut self : PeerPathCore, now_ms : Int64, event : PathEvent, tx_ids : Array[Bytes]) -> Array[PathAction] {
+  self.add_tx_ids(tx_ids)
+  let now = if now_ms < self.clock_ms { self.clock_ms } else { now_ms }
+  self.clock_ms = now
+  let mut actions = []
+  self.expire(now)
+  match event {
+    PathEvent::Tick => self.on_tick(now, mut actions)
+    PathEvent::NetworkGeneration(g) => self.on_network_generation(g)
+    PathEvent::SetDerpRegion(r) => self.derp_region = if r < 0 { 0 } else { r }
+    PathEvent::EndpointsFromNetmap(eps) => self.on_netmap(now, eps)
+    PathEvent::RxPing(via, src, tx) => self.on_rx_ping(now, via, src, tx, mut actions)
+    PathEvent::RxPong(via, from_udp, tx, _) => self.on_rx_pong(now, via, from_udp, tx)
+    PathEvent::RxCallMeMaybe(via_derp, eps) => self.on_call_me_maybe(now, via_derp, eps, mut actions)
+    PathEvent::RxWireGuardData(src) => {
+      let cur = self.best
+      match cur {
+        Some(_) => ()
+        None => self.ping_addr(now, src, mut actions)
+      }
+    }
+    PathEvent::TxActivity => {
+      self.last_tx_ms = now
+      let cur = self.best
+      match cur {
+        Some(_) => ()
+        None => self.full_ping(now, true, mut actions)
+      }
+    }
+  }
+  let st = self.status()
+  if !same_route(st, self.announced) {
+    actions.push(PathAction::SetBestPath(st))
+    self.announced = st
+  }
+  actions
+}

@@ -1,0 +1,422 @@
+///| Per-peer direct-path discovery and selection, modelled on
+///| tailscale/tailscale `wgengine/magicsock/endpoint.go` as a pure state
+///| machine: no sockets, clocks or randomness. The caller feeds events with
+///| its monotonic millisecond clock and fresh random transaction IDs, and
+///| performs the returned actions. `PeerPathState` (`path_peer.pion`) wraps it
+///| with a CSPRNG that supplies the IDs. Every function here is `#verify`.
+import "netaddr"
+
+/// A 96-bit ping transaction ID.
+val struct TxId {
+  hi : UInt64
+  lo : UInt
+}
+
+/// A known endpoint of the peer.
+struct EpState {
+  addr : netaddr::SocketAddr
+  /// Last ping we sent to it, `-1L` if none.
+  last_ping_ms : Int64
+  /// Listed in the current network map.
+  in_netmap : Bool
+  /// Listed in the latest DERP CallMeMaybe.
+  cmm : Bool
+  /// Advertised by a CallMeMaybe and not pinged since.
+  cmm_need_ping : Bool
+  /// Last ping we received from it over UDP, `-1L` if none.
+  rx_ping_ms : Int64
+}
+
+/// An in-flight ping awaiting its pong.
+struct SentPing {
+  tx : TxId
+  to : netaddr::SocketAddr
+  at_ms : Int64
+}
+
+/// Verified path state of one peer. Most callers use `PeerPathState`.
+pub struct PeerPathCore {
+  timings : Timings
+  mut clock_ms : Int64
+  mut net_gen : Int
+  mut derp_region : Int
+  mut endpoints : Array[EpState]
+  mut tx_queue : Array[TxId]
+  mut probe_cursor : Int
+  mut last_cmm_ms : Int64
+  mut in_flight : Array[SentPing]
+  mut best : Option[netaddr::SocketAddr]
+  mut best_rtt_ms : Int
+  mut trust_until_ms : Int64
+  mut last_pong_ms : Int64
+  mut last_full_ping_ms : Int64
+  mut last_tx_ms : Int64
+  mut need_probe : Bool
+  mut announced : PeerPathStatus
+}
+
+/// Hard cap on in-flight pings (and so on pings sent by one `step`).
+#verify
+pub fn max_in_flight() -> Int {
+  32
+}
+
+/// Hard cap on tracked endpoints.
+#verify
+pub fn max_endpoints() -> Int {
+  64
+}
+
+/// Upper bound on the actions one `step` returns: the pings, plus at most
+/// one pong, one CallMeMaybe and one path change.
+#verify
+pub fn max_actions_per_step() -> Int {
+  max_in_flight() + 3
+}
+
+/// Upstream defaults (tailscale/tailscale `ec75c026e412`:
+/// `tsconst/ping.go` DefaultPingTimeout / DefaultPingInterval and
+/// `wgengine/magicsock/magicsock.go` trustUDPAddrDuration,
+/// sessionActiveTimeout, upgradeUDPDirectInterval, goodEnoughLatency).
+/// `call_me_maybe_min_interval_ms` is this package's DERP flood guard; upstream
+/// re-arms on every CallMeMaybe.
+#verify
+pub fn Timings::tailscale_default() -> Timings {
+  Timings::{
+    ping_timeout_ms: 5000L,
+    min_ping_interval_ms: 5000L,
+    trust_udp_for_ms: 6500L,
+    session_active_timeout_ms: 45000L,
+    upgrade_interval_ms: 60000L,
+    good_enough_rtt_ms: 5,
+    stale_endpoint_ms: 45000L,
+    call_me_maybe_min_interval_ms: 1000L,
+  }
+}
+
+#verify
+fn no_path_status() -> PeerPathStatus {
+  PeerPathStatus::{ path_kind: PathKind::None, direct_endpoint: None, derp_region_id: 0, rtt_ms: -1, last_pong_ms: -1L, probing: false }
+}
+
+#verify
+pub fn PeerPathCore::new(timings : Timings) -> PeerPathCore {
+  PeerPathCore::{
+    timings: timings,
+    clock_ms: 0L,
+    net_gen: 0,
+    derp_region: 0,
+    endpoints: [],
+    tx_queue: [],
+    probe_cursor: 0,
+    last_cmm_ms: -1L,
+    in_flight: [],
+    best: None,
+    best_rtt_ms: -1,
+    trust_until_ms: -1L,
+    last_pong_ms: -1L,
+    last_full_ping_ms: -1L,
+    last_tx_ms: -1L,
+    need_probe: false,
+    announced: no_path_status(),
+  }
+}
+
+#verify
+fn tx_from_bytes(b : Bytes) -> Option[TxId] {
+  if b.length() != 12 {
+    return None
+  }
+  let mut hi = 0UL
+  for i in 0..<8 {
+    hi = (hi << 8) | b[i].to_int().to_int64().to_uint64()
+  }
+  let mut lo = 0U
+  for i in 8..<12 {
+    lo = (lo << 8) | b[i].to_int().to_uint()
+  }
+  Some(TxId::{ hi: hi, lo: lo })
+}
+
+#verify
+fn tx_to_bytes(t : TxId) -> Bytes {
+  let mut b = Bytes::new(12)
+  for i in 0..<8 {
+    b[i] = ((t.hi >> (56 - 8 * i)) & 255UL).to_int().to_byte()
+  }
+  for i in 0..<4 {
+    b[8 + i] = ((t.lo >> (24 - 8 * i)) & 255U).to_int().to_byte()
+  }
+  b
+}
+
+#verify
+fn tx_eq(a : TxId, b : TxId) -> Bool {
+  a.hi == b.hi && a.lo == b.lo
+}
+
+#verify
+fn find_endpoint(eps : Array[EpState], addr : netaddr::SocketAddr) -> Int {
+  for i, e in eps {
+    if socket_addr_eq(e.addr, addr) {
+      return i
+    }
+  }
+  -1
+}
+
+#verify
+fn find_tx(sent : Array[SentPing], tx : TxId) -> Int {
+  for i, s in sent {
+    if tx_eq(s.tx, tx) {
+      return i
+    }
+  }
+  -1
+}
+
+#verify
+fn is_best(best : Option[netaddr::SocketAddr], addr : netaddr::SocketAddr) -> Bool {
+  match best {
+    Some(b) => socket_addr_eq(b, addr)
+    None => false
+  }
+}
+
+#verify
+fn contains_addr(addrs : Array[netaddr::SocketAddr], addr : netaddr::SocketAddr) -> Bool {
+  for a in addrs {
+    if socket_addr_eq(a, addr) {
+      return true
+    }
+  }
+  false
+}
+
+#verify
+fn opt_addr_eq(a : Option[netaddr::SocketAddr], b : Option[netaddr::SocketAddr]) -> Bool {
+  match a {
+    Some(x) => is_best(b, x)
+    None => match b {
+      Some(_) => false
+      None => true
+    }
+  }
+}
+
+#verify
+fn kind_code(k : PathKind) -> Int {
+  match k {
+    PathKind::Direct => 2
+    PathKind::Derp => 1
+    PathKind::None => 0
+  }
+}
+
+/// Same path: kind, direct endpoint and DERP region.
+#verify
+fn same_route(a : PeerPathStatus, b : PeerPathStatus) -> Bool {
+  kind_code(a.path_kind) == kind_code(b.path_kind) && opt_addr_eq(a.direct_endpoint, b.direct_endpoint) && a.derp_region_id == b.derp_region_id
+}
+
+/// Field-by-field equality.
+#verify
+pub fn PeerPathStatus::eq(self : PeerPathStatus, other : PeerPathStatus) -> Bool {
+  same_route(self, other) && self.rtt_ms == other.rtt_ms && self.last_pong_ms == other.last_pong_ms && self.probing == other.probing
+}
+
+/// Telemetry snapshot as of the last `step`.
+#verify
+pub fn PeerPathCore::status(self : PeerPathCore) -> PeerPathStatus {
+  let probing = self.in_flight.length() > 0 || self.need_probe || self.has_pending_cmm()
+  match self.best {
+    Some(b) => PeerPathStatus::{ path_kind: PathKind::Direct, direct_endpoint: Some(b), derp_region_id: self.derp_region, rtt_ms: self.best_rtt_ms, last_pong_ms: self.last_pong_ms, probing: probing }
+    None => {
+      let kind = if self.derp_region > 0 { PathKind::Derp } else { PathKind::None }
+      PeerPathStatus::{ path_kind: kind, direct_endpoint: None, derp_region_id: self.derp_region, rtt_ms: -1, last_pong_ms: self.last_pong_ms, probing: probing }
+    }
+  }
+}
+
+/// Number of pings awaiting a pong.
+#verify
+pub fn PeerPathCore::in_flight_count(self : PeerPathCore) -> Int {
+  self.in_flight.length()
+}
+
+/// Number of buffered transaction IDs (at most `max_in_flight()`).
+#verify
+pub fn PeerPathCore::queued_tx_count(self : PeerPathCore) -> Int {
+  self.tx_queue.length()
+}
+
+#verify
+fn queue_has(queue : Array[TxId], tx : TxId) -> Bool {
+  for t in queue {
+    if tx_eq(t, tx) {
+      return true
+    }
+  }
+  false
+}
+
+/// Buffers caller-supplied 12-byte transaction IDs, up to `max_in_flight()`;
+/// malformed or duplicate IDs are skipped.
+#verify
+fn PeerPathCore::add_tx_ids(mut self : PeerPathCore, ids : Array[Bytes]) -> Unit {
+  for b in ids {
+    if self.tx_queue.length() >= max_in_flight() {
+      return
+    }
+    match tx_from_bytes(b) {
+      Some(t) => if !queue_has(self.tx_queue, t) && find_tx(self.in_flight, t) < 0 {
+        self.tx_queue.push(t)
+      }
+      None => ()
+    }
+  }
+}
+
+/// Drops timed-out pings and an untrusted direct path (invariant 7).
+#verify
+fn PeerPathCore::expire(mut self : PeerPathCore, now : Int64) -> Unit {
+  let mut kept = []
+  for sp in self.in_flight {
+    if now - sp.at_ms < self.timings.ping_timeout_ms {
+      kept.push(sp)
+    }
+  }
+  self.in_flight = kept
+  let cur = self.best
+  match cur {
+    Some(_) => if now > self.trust_until_ms {
+      self.best = None
+      self.best_rtt_ms = -1
+      self.need_probe = true
+    }
+    None => ()
+  }
+}
+
+#verify
+fn PeerPathCore::session_active(self : PeerPathCore, now : Int64) -> Bool {
+  self.last_tx_ms >= 0L && now - self.last_tx_ms <= self.timings.session_active_timeout_ms
+}
+
+/// Upstream `wantFullPingLocked`.
+#verify
+fn PeerPathCore::want_full_ping(self : PeerPathCore, now : Int64) -> Bool {
+  match self.best {
+    None => true
+    Some(_) => self.last_full_ping_ms < 0L ||
+    now > self.trust_until_ms ||
+    (self.best_rtt_ms > self.timings.good_enough_rtt_ms && now - self.last_full_ping_ms >= self.timings.upgrade_interval_ms)
+  }
+}
+
+/// Pings endpoint `idx` unless it was pinged within `min_ping_interval_ms`,
+/// the in-flight table is full or no transaction ID is buffered (invariant 8).
+#verify
+fn PeerPathCore::ping_endpoint(mut self : PeerPathCore, now : Int64, idx : Int, mut actions : Array[PathAction]) -> Bool {
+  let ep = self.endpoints[idx]
+  if ep.last_ping_ms >= 0L && now - ep.last_ping_ms < self.timings.min_ping_interval_ms {
+    return false
+  }
+  if self.in_flight.length() >= max_in_flight() {
+    return false
+  }
+  let tx = match self.tx_queue.pop() {
+    Some(t) => t
+    None => return false
+  }
+  self.in_flight.push(SentPing::{ tx: tx, to: ep.addr, at_ms: now })
+  self.endpoints[idx] = EpState::{ ..ep, last_ping_ms: now, cmm_need_ping: false }
+  actions.push(PathAction::SendPing(SendTarget::Udp(ep.addr), tx_to_bytes(tx)))
+  true
+}
+
+#verify
+fn PeerPathCore::ping_addr(mut self : PeerPathCore, now : Int64, addr : netaddr::SocketAddr, mut actions : Array[PathAction]) -> Unit {
+  let idx = find_endpoint(self.endpoints, addr)
+  if idx >= 0 {
+    let _ = self.ping_endpoint(now, idx, mut actions)
+  }
+}
+
+/// Upstream `shouldDeleteLocked`: keep an endpoint only while a source still
+/// vouches for it (network map, latest CallMeMaybe, or a recent inbound ping).
+#verify
+fn PeerPathCore::should_delete(self : PeerPathCore, e : EpState, now : Int64) -> Bool {
+  !(e.in_netmap || e.cmm || (e.rx_ping_ms >= 0L && now - e.rx_ping_ms <= self.timings.stale_endpoint_ms))
+}
+
+/// Drops endpoints no source vouches for, and their in-flight pings (a pong
+/// for them could not promote anything). If that removes the direct path, it
+/// is cleared too (upstream `deleteEndpointLocked`).
+#verify
+fn PeerPathCore::prune(mut self : PeerPathCore, now : Int64) -> Unit {
+  let mut kept = []
+  for e in self.endpoints {
+    if !self.should_delete(e, now) {
+      kept.push(e)
+    }
+  }
+  self.endpoints = kept
+  let mut live = []
+  for sp in self.in_flight {
+    if find_endpoint(self.endpoints, sp.to) >= 0 {
+      live.push(sp)
+    }
+  }
+  self.in_flight = live
+  let cur = self.best
+  match cur {
+    Some(b) => if find_endpoint(self.endpoints, b) < 0 {
+      self.best = None
+      self.best_rtt_ms = -1
+      self.need_probe = true
+    }
+    None => ()
+  }
+}
+
+/// One probe round over all endpoints, starting at `probe_cursor` so that
+/// with more endpoints than `max_in_flight()` every endpoint is reached in
+/// turn. Returns whether any ping was sent.
+#verify
+fn PeerPathCore::probe_round(mut self : PeerPathCore, now : Int64, mut actions : Array[PathAction]) -> Bool {
+  let n = self.endpoints.length()
+  let mut sent_any = false
+  if n == 0 {
+    return false
+  }
+  if self.probe_cursor < 0 || self.probe_cursor >= n {
+    self.probe_cursor = 0
+  }
+  let start = self.probe_cursor
+  for k in 0..<n {
+    let idx = (start + k) % n
+    if self.in_flight.length() >= max_in_flight() {
+      self.probe_cursor = idx
+      break
+    }
+    if self.ping_endpoint(now, idx, mut actions) {
+      sent_any = true
+    }
+  }
+  sent_any
+}
+
+/// Upstream `sendDiscoPingsLocked`.
+#verify
+fn PeerPathCore::full_ping(mut self : PeerPathCore, now : Int64, send_cmm : Bool, mut actions : Array[PathAction]) -> Unit {
+  self.last_full_ping_ms = now
+  self.prune(now)
+  let sent_any = self.probe_round(now, mut actions)
+  if sent_any || self.endpoints.length() == 0 {
+    self.need_probe = false
+  }
+  if sent_any && send_cmm && self.derp_region > 0 {
+    actions.push(PathAction::SendCallMeMaybe(self.derp_region))
+  }
+}
