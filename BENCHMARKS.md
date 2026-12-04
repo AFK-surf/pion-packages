@@ -3859,3 +3859,34 @@ Peak RSS was measured separately on an 8-core Xeon Platinum 8581C Linux x86_64 h
 
 - codec SHA-256: `7e1d9aa0b92513b567ca789c9f76e2d8f69c8dac590eec0b8cf22def7db6ae62`
 - envelope SHA-256: `a19baa831c76210b44441297e18ea4c2da75e5dff64bcf87025215c15ae26114`
+
+
+## VLESS and MASQUE v0.1.0
+
+Linux x86_64 (AMD Ryzen 7 PRO 8845HS), Pion `22eabaa7` and Go 1.24.4. Each round decodes and re-encodes its wire corpus 40,000 times. Both implementations also consume the other encoder's full corpus and reproduce it byte for byte. The runner uses GNU time 1.9 for peak RSS.
+
+### vless wire roundtrips
+
+The Go baseline uses Xray-core v25.3.6 for request and response headers and Go's binary package for UDP lengths. The eight-record corpus includes a 253-octet domain. The runner also checks eight accepted and thirteen rejected domain forms against Xray-core before timing. Cross-decode corpus SHA-256 `f2973072f9ed7e3c9cd2b3e4904711df705598ff41f5fce56816cefa679cf24f`.
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `19 B` (`sha256:5b0aeecb21cfded3...`) | Input: `22520000 B` | Ops: `320000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs go) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 138.899 | 134.653 | 142.836 | 162.13 | 434.06 | 1.86 MiB | 1.94x |
+| `go` | 269.507 | 251.156 | 281.002 | 83.56 | 842.21 | 14.65 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `5b0aeecb21cfded3e7a53df58429a82e0c81f1d90698f2331f7b8cc8429b2186`._
+
+### masque wire roundtrips
+
+The Go baseline uses quic-go v0.54.1 for QUIC varints and Capsule framing and Go's netip package for CONNECT-IP address bodies. Cross-decode corpus SHA-256 `3f1d412fb528e9bcb7327cf1c090b7a32bed34af80b873e26c8852354c12f27b`.
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `20 B` (`sha256:14bb9355c7df209e...`) | Input: `7520000 B` | Ops: `280000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs go) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 107.246 | 102.305 | 124.971 | 70.12 | 383.02 | 1.90 MiB | 2.06x |
+| `go` | 220.562 | 177.974 | 405.629 | 34.09 | 787.72 | 111.82 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `14bb9355c7df209e7be14e433ddd0369a6780a8afd583c364a56b58ace86030d`._
