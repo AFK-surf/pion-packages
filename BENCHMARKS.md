@@ -3853,3 +3853,28 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | St
 | `go` | 220.562 | 177.974 | 405.629 | 34.09 | 787.72 | 111.82 MiB | 1.00x (baseline) |
 
 _SHA-256 verified identical across all implementations and rounds: `14bb9355c7df209e7be14e433ddd0369a6780a8afd583c364a56b58ace86030d`._
+
+## ML-DSA-87 0.1.0
+
+Apple M5 Max (macOS arm64), Pion `89eaafa8ee` release and Node.js 24.22.2 with `@noble/post-quantum` 0.7.1. Each process runs 256 operations. Key generation uses 256 seeds, signing uses one key and 256 messages, and verification uses one valid signature. The numbers include process startup and workload setup. One warmup and five interleaved rounds per implementation produced identical SHA-256 checksums for each workload.
+
+| Operation | Implementation | Median (ms) | Min (ms) | p95 (ms) | ns/op | Peak RSS (MiB) | Speedup vs Noble |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Keygen | Pion | 47.309 | 46.750 | 48.856 | 184,802 | 1.98 | 10.52× |
+| Keygen | Noble | 497.618 | 496.995 | 516.821 | 1,943,819 | 60.20 | 1.00× |
+| Deterministic sign | Pion | 143.804 | 136.640 | 152.058 | 561,734 | 2.05 | 15.68× |
+| Deterministic sign | Noble | 2,255.477 | 2,205.062 | 2,315.183 | 8,810,459 | 64.12 | 1.00× |
+| Verify | Pion | 48.381 | 47.615 | 53.526 | 188,987 | 2.05 | 11.47× |
+| Verify | Noble | 554.978 | 551.021 | 570.776 | 2,167,882 | 59.34 | 1.00× |
+
+```sh
+work=$(mktemp -d)
+pionc build --release -o "$work/pion" packages/mldsa87/bench/pion
+cp packages/mldsa87/bench/noble.mjs "$work/"
+npm install --prefix "$work" --no-save @noble/post-quantum@0.7.1
+for op in keygen sign verify; do
+  python3 scripts/bench_compare.py --title "ML-DSA-87 $op" \
+    --impl "Pion=$work/pion $op" --impl "Noble=node $work/noble.mjs $op" \
+    --baseline Noble --ops 256 --warmup 1 --rounds 5
+done
+```

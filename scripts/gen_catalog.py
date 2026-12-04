@@ -164,6 +164,8 @@ PACKAGE_META = {
               ["masque", "connect-ip", "capsule", "http-datagram", "quic", "proxy", "sans-io"]),
     "mermaid": ("markup-docs", "Mermaid flowchart/sequence/state/class/ER parser, layout and themed SVG renderer with UML/ER markers",
                 ["mermaid", "diagram", "flowchart", "sequence", "svg", "layout", "dagre", "theme", "uml", "图表"]),
+    "mldsa87": ("crypto-auth", "FIPS 204 ML-DSA-87 key generation, deterministic and hedged signing, and strict verification",
+                ["ml-dsa", "mldsa87", "dilithium", "fips204", "post-quantum", "signature", "pqc", "后量子签名"]),
     "mlkem768": ("crypto-auth", "FIPS 203 ML-KEM-768 key encapsulation and X25519MLKEM768 hybrid key agreement",
                  ["mlkem", "ml-kem", "kyber", "fips203", "post-quantum", "pqc", "x25519mlkem768", "kem", "后量子"]),
     "mime": ("web-net", "MIME types, Content-Disposition, Accept negotiation, multipart and quoted-printable codecs",
