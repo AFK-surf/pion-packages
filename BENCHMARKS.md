@@ -3856,16 +3856,20 @@ _SHA-256 verified identical across all implementations and rounds: `14bb9355c7df
 
 ## ML-DSA-87 0.1.0
 
-Apple M5 Max (macOS arm64), Pion `89eaafa8ee` release and Node.js 24.22.2 with `@noble/post-quantum` 0.7.1. Each process runs 256 operations. Key generation uses 256 seeds, signing uses one key and 256 messages, and verification uses one valid signature. The numbers include process startup and workload setup. One warmup and five interleaved rounds per implementation produced identical SHA-256 checksums for each workload.
+Apple M5 Max (macOS arm64), Pion `89eaafa8ee` release and Node.js 24.22.2 with `@noble/post-quantum` 0.7.1. Each process runs 256 operations. Key generation uses 256 seeds, signing uses one key and 256 messages, and verification uses one valid signature. Each adapter streams all output bytes into SHA-256 in operation order and prints the digest. The inputs to the digest are the full public and secret keys, the full signatures, or one result byte per verification. The timings include startup, workload setup, and hashing. The comparison runner checked the SHA-256 of stdout across one warmup and five interleaved rounds per implementation.
 
 | Operation | Implementation | Median (ms) | Min (ms) | p95 (ms) | ns/op | Peak RSS (MiB) | Speedup vs Noble |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Keygen | Pion | 47.309 | 46.750 | 48.856 | 184,802 | 1.98 | 10.52× |
-| Keygen | Noble | 497.618 | 496.995 | 516.821 | 1,943,819 | 60.20 | 1.00× |
-| Deterministic sign | Pion | 143.804 | 136.640 | 152.058 | 561,734 | 2.05 | 15.68× |
-| Deterministic sign | Noble | 2,255.477 | 2,205.062 | 2,315.183 | 8,810,459 | 64.12 | 1.00× |
-| Verify | Pion | 48.381 | 47.615 | 53.526 | 188,987 | 2.05 | 11.47× |
-| Verify | Noble | 554.978 | 551.021 | 570.776 | 2,167,882 | 59.34 | 1.00× |
+| Keygen | Pion | 55.260 | 54.859 | 55.988 | 215,857 | 1.98 | 9.81× |
+| Keygen | Noble | 541.904 | 518.836 | 552.748 | 2,116,812 | 62.67 | 1.00× |
+| Deterministic sign | Pion | 150.359 | 149.179 | 153.028 | 587,340 | 2.05 | 15.58× |
+| Deterministic sign | Noble | 2,341.993 | 2,324.733 | 2,408.576 | 9,148,409 | 68.56 | 1.00× |
+| Verify | Pion | 53.986 | 52.772 | 92.178 | 210,884 | 2.05 | 11.05× |
+| Verify | Noble | 596.506 | 587.020 | 646.307 | 2,330,102 | 62.48 | 1.00× |
+
+- Keygen. _SHA-256 verified identical across all implementations and rounds: `911bed3cd96d25ec2a06e50f30766e6c7574932f1a0256e4022f52171ffba052`._
+- Deterministic sign. _SHA-256 verified identical across all implementations and rounds: `54aa1631a8623452897b12baa02d9996816ad4636caf97aaf03807a7648db8ff`._
+- Verify. _SHA-256 verified identical across all implementations and rounds: `b4bd4b8d059e1ba02458c5bf9d9c1cbbca4b6c721afbebaf9189bf0716fd60dc`._
 
 ```sh
 work=$(mktemp -d)

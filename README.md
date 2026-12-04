@@ -144,7 +144,7 @@ pionc add <package-name>
 | [`mlkem768`](packages/mlkem768) | `0.1.0` | NIST FIPS 203 正式版 ML-KEM-768（`keygen_internal(d, z)` / `keygen` / `encapsulate` / `decapsulate`，调用方注入随机数，§7.2 `ek` 模数检查与 §7.3 `H(ek)` 校验，常量时间重加密比对 + 隐式拒绝 `J(z ‖ c)`）、`#verify` 纯算术核（Barrett / Montgomery、NTT / NTT⁻¹、basemul、`Compress_d` 乘移代除、`ByteEncode_d` / `ByteDecode_12`、CBD、拒绝采样），以及 RFC 10024 `X25519MLKEM768`（`0x11EC`，ML-KEM 在前）Sans-IO 混合封装 / 解封装，复用 `sha3` + `crypto` X25519，无 `World` | NIST ACVP-Server FIPS 203 ML-KEM-768 向量（keyGen 25 / encap 10 / decap 10 / 两类密钥检查 20）；Go 标准库 `crypto/mlkem`（go1.24.4）头对头 | 20 / 20 | ✅ `wasm_smoke` | [KeyGen + Decaps 0.62×（484 vs 301 µs/轮，vs Go `crypto/mlkem`，Linux x86_64）](BENCHMARKS.md#post-quantum-packages-sha3-mlkem768-010) | `pionc add mlkem768 --registry https://github.com/AFK-surf/pion-packages.git` |
 | [`mldsa87`](packages/mldsa87) | `0.1.0` | NIST FIPS 204 ML-DSA-87，支持种子生成密钥、确定性签名、调用方注入随机熵的签名、上下文及严格验签，零 `World` | NIST ACVP 70 条向量，与 `@noble/post-quantum` 0.7.1 逐字节对照 | 76 / 76 | ✅ `wasm_smoke` | [Pion / Noble](BENCHMARKS.md#ml-dsa-87-010) | `pionc add mldsa87 --registry https://github.com/AFK-surf/pion-packages.git` |
 
-全仓 111 个包合计 **6,184 / 6,184** 单测通过。
+全仓 112 个包合计 **6,281 / 6,281** 单测通过。
 
 ### v0.2.0：红队对抗审计
 
