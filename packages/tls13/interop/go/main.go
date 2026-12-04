@@ -1,8 +1,12 @@
 // Interoperability check between packages/tls13 and a real Go crypto/tls
 // TLS 1.3 server: X25519MLKEM768 (0x11EC) by default, HelloRetryRequest
 // fallback to X25519 (0x001D) when the server only enables X25519, and the
-// classic-only client configuration. Each case exchanges application data
-// both ways after the handshake.
+// classic-only client configuration, plus NIST P-384 certificate chains
+// verified in pure Pion against a single CA anchor ("P-384 root -> P-384
+// intermediate -> P-384 / P-256 leaf" and "RSA root -> P-384 intermediate ->
+// P-384 leaf", with ecdsa_secp384r1_sha384 / ecdsa_secp256r1_sha256
+// CertificateVerify) and their rejections. Each successful case exchanges
+// application data both ways after the handshake.
 //
 // The Pion side is a line-driven program (../pion). It is Sans-IO and
 // deterministic given its inputs, so every step replays the whole command
@@ -14,14 +18,21 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"math/big"
 	"net"
 	"os"
 	"os/exec"
@@ -167,10 +178,34 @@ func collect(chunks chan []byte, wait time.Duration) []byte {
 	}
 }
 
-func handshake(name string, curves []tls.CurveID, pionMode string, wantGroup int, wantRetry bool) error {
+type hcase struct {
+	name   string
+	curves []tls.CurveID
+	mode   string
+	group  int
+	retry  bool
+	// Server certificate chain (nil: the Ed25519 leaf above, pinned by SHA-256).
+	cert *tls.Certificate
+	// CA anchor DER for pure-Pion chain verification (with cert).
+	anchor []byte
+	// Expected CertificateVerify signature scheme (0: Ed25519 0x0807).
+	scheme int
+	// Non-empty: the Pion client must fail with an error containing this text.
+	fail string
+}
+
+func handshake(c hcase) error {
+	curves, pionMode, wantGroup, wantRetry := c.curves, c.mode, c.group, c.retry
 	pair, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
 	if err != nil {
 		return err
+	}
+	if c.cert != nil {
+		pair = *c.cert
+	}
+	wantScheme := c.scheme
+	if wantScheme == 0 {
+		wantScheme = 0x0807
 	}
 	pin := sha256.Sum256(pair.Certificate[0])
 	srv := &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS13, CurvePreferences: curves}
@@ -214,7 +249,11 @@ func handshake(name string, curves []tls.CurveID, pionMode string, wantGroup int
 		}
 	}
 	p := &pion{}
-	if r := p.call("INIT %s %x %x %x %x", pionMode, random(32), random(32), random(64), pin); r.status != "OK" {
+	initArgs := fmt.Sprintf("%x", pin)
+	if c.anchor != nil {
+		initArgs = fmt.Sprintf("- %x %d", c.anchor, time.Now().Unix())
+	}
+	if r := p.call("INIT %s %x %x %x %s", pionMode, random(32), random(32), random(64), initArgs); r.status != "OK" {
 		return errors.New("pion INIT: " + r.status)
 	}
 	r := p.call("START")
@@ -229,9 +268,16 @@ func handshake(name string, curves []tls.CurveID, pionMode string, wantGroup int
 		wire = append(wire, in...)
 		r = p.call("RECV %x", in)
 		if r.status != "OK" {
+			if c.fail != "" && strings.Contains(r.status, c.fail) {
+				fmt.Printf("  pion rejected as expected: %s\n", r.status)
+				return nil
+			}
 			return fmt.Errorf("pion: %s", r.status)
 		}
 		connected = r.connected
+	}
+	if c.fail != "" {
+		return fmt.Errorf("pion connected (%q) but should have failed with %q", connected, c.fail)
 	}
 	if connected == "" {
 		return errors.New("pion did not connect")
@@ -265,11 +311,11 @@ func handshake(name string, curves []tls.CurveID, pionMode string, wantGroup int
 	if wantRetry {
 		retry = "1"
 	}
-	if connected != fmt.Sprintf("%d %s", wantGroup, retry) {
+	if connected != fmt.Sprintf("%d %s %d", wantGroup, retry, wantScheme) {
 		return fmt.Errorf("pion reports %q", connected)
 	}
-	fmt.Printf("  wire ServerHello records (group, hrr): %s; pion CONNECTED group=0x%04x hello_retry=%s; app data both ways (%q)\n",
-		describe(hellos), wantGroup, retry, got)
+	fmt.Printf("  wire ServerHello records (group, hrr): %s; pion CONNECTED group=0x%04x hello_retry=%s signature_scheme=0x%04x; app data both ways (%q)\n",
+		describe(hellos), wantGroup, retry, wantScheme, got)
 	return nil
 }
 
@@ -293,22 +339,27 @@ func main() {
 		os.Exit(2)
 	}
 	fmt.Println(runtime.Version())
-	cases := []struct {
-		name   string
-		curves []tls.CurveID
-		mode   string
-		group  int
-		retry  bool
-	}{
-		{"go default server (X25519MLKEM768 enabled), pion default client", nil, "hybrid", 0x11EC, false},
-		{"go server with explicit [X25519MLKEM768, X25519], pion default client", []tls.CurveID{tls.X25519MLKEM768, tls.X25519}, "hybrid", 0x11EC, false},
-		{"go server with only X25519, pion default client (HelloRetryRequest)", []tls.CurveID{tls.X25519}, "hybrid", 0x001D, true},
-		{"go default server, pion classic-only client", nil, "classic", 0x001D, false},
+	pki := newPKI()
+	cases := []hcase{
+		{name: "go default server (X25519MLKEM768 enabled), pion default client", mode: "hybrid", group: 0x11EC},
+		{name: "go server with explicit [X25519MLKEM768, X25519], pion default client", curves: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}, mode: "hybrid", group: 0x11EC},
+		{name: "go server with only X25519, pion default client (HelloRetryRequest)", curves: []tls.CurveID{tls.X25519}, mode: "hybrid", group: 0x001D, retry: true},
+		{name: "go default server, pion classic-only client", mode: "classic", group: 0x001D},
+		{name: "P-384 root -> P-384 intermediate -> P-384 leaf, ecdsa_secp384r1_sha384, pion SingleCaDer", mode: "hybrid", group: 0x11EC,
+			cert: pki.chain(pki.leaf384, pki.int384), anchor: pki.root384, scheme: 0x0503},
+		{name: "P-384 root -> P-384 intermediate -> P-256 leaf, ecdsa_secp256r1_sha256, pion SingleCaDer", mode: "hybrid", group: 0x11EC,
+			cert: pki.chain(pki.leaf256, pki.int384), anchor: pki.root384, scheme: 0x0403},
+		{name: "RSA root -> P-384 intermediate -> P-384 leaf, ecdsa_secp384r1_sha384, pion SingleCaDer", mode: "classic", group: 0x001D,
+			cert: pki.chain(pki.leaf384, pki.int384ByRSA), anchor: pki.rsaRoot, scheme: 0x0503},
+		{name: "P-384 chain against an unrelated P-384 root is rejected", mode: "hybrid", group: 0x11EC,
+			cert: pki.chain(pki.leaf384, pki.int384), anchor: pki.otherRoot, fail: "bad_certificate"},
+		{name: "P-384 leaf under an impostor intermediate (same name, other key) is rejected", mode: "hybrid", group: 0x11EC,
+			cert: pki.chain(pki.leaf384, pki.impostorInt), anchor: pki.root384, fail: "bad_certificate"},
 	}
 	failures := 0
 	for _, c := range cases {
 		fmt.Println(c.name)
-		if err := handshake(c.name, c.curves, c.mode, c.group, c.retry); err != nil {
+		if err := handshake(c); err != nil {
 			failures++
 			fmt.Println("  FAIL:", err)
 			continue
@@ -320,4 +371,80 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println("all crypto/tls interoperability cases passed")
+}
+
+// pki holds a freshly generated test PKI: a P-384 root and an RSA-2048 root,
+// one P-384 intermediate key certified by both, P-384 and P-256 leaves for
+// example.com, an unrelated P-384 root and an impostor intermediate.
+type pkiSet struct {
+	root384, rsaRoot, otherRoot      []byte
+	int384, int384ByRSA, impostorInt []byte
+	leaf384, leaf256                 []byte
+	leaf384Key, leaf256Key           crypto.Signer
+}
+
+func (p *pkiSet) chain(leaf, inter []byte) *tls.Certificate {
+	key := p.leaf384Key
+	if bytes.Equal(leaf, p.leaf256) {
+		key = p.leaf256Key
+	}
+	return &tls.Certificate{Certificate: [][]byte{leaf, inter}, PrivateKey: key}
+}
+
+func mustKey[T any](k T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return k
+}
+
+func issue(tmpl, parent *x509.Certificate, pub, priv any) ([]byte, *x509.Certificate) {
+	der := mustKey(x509.CreateCertificate(rand.Reader, tmpl, parent, pub, priv))
+	return der, mustKey(x509.ParseCertificate(der))
+}
+
+func caTmpl(cn string, serial int64, pathZero bool, alg x509.SignatureAlgorithm) *x509.Certificate {
+	return &x509.Certificate{
+		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: cn},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: pathZero,
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, SignatureAlgorithm: alg,
+	}
+}
+
+func leafTmpl(serial int64) *x509.Certificate {
+	return &x509.Certificate{
+		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "example.com"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, DNSNames: []string{"example.com"},
+		SignatureAlgorithm: x509.ECDSAWithSHA384,
+	}
+}
+
+func newPKI() *pkiSet {
+	rootKey := mustKey(ecdsa.GenerateKey(elliptic.P384(), rand.Reader))
+	otherKey := mustKey(ecdsa.GenerateKey(elliptic.P384(), rand.Reader))
+	intKey := mustKey(ecdsa.GenerateKey(elliptic.P384(), rand.Reader))
+	impKey := mustKey(ecdsa.GenerateKey(elliptic.P384(), rand.Reader))
+	rsaKey := mustKey(rsa.GenerateKey(rand.Reader, 2048))
+	l384 := mustKey(ecdsa.GenerateKey(elliptic.P384(), rand.Reader))
+	l256 := mustKey(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
+	p := &pkiSet{leaf384Key: l384, leaf256Key: l256}
+	rt := caTmpl("Interop P-384 Root CA", 1, false, x509.ECDSAWithSHA384)
+	var root, inter *x509.Certificate
+	p.root384, root = issue(rt, rt, &rootKey.PublicKey, rootKey)
+	ot := caTmpl("Interop P-384 Root CA", 2, false, x509.ECDSAWithSHA384)
+	p.otherRoot, _ = issue(ot, ot, &otherKey.PublicKey, otherKey)
+	p.int384, inter = issue(caTmpl("Interop P-384 Intermediate CA", 3, true, x509.ECDSAWithSHA384), root, &intKey.PublicKey, rootKey)
+	rr := caTmpl("Interop RSA Root CA", 4, false, x509.SHA256WithRSA)
+	var rsaRoot *x509.Certificate
+	p.rsaRoot, rsaRoot = issue(rr, rr, &rsaKey.PublicKey, rsaKey)
+	p.int384ByRSA, _ = issue(caTmpl("Interop P-384 Intermediate CA", 5, true, x509.SHA256WithRSA), rsaRoot, &intKey.PublicKey, rsaKey)
+	// Same subject as the real intermediate, but a different, self-signed key.
+	impRoot := caTmpl("Interop P-384 Intermediate CA", 6, true, x509.ECDSAWithSHA384)
+	p.impostorInt, _ = issue(impRoot, impRoot, &impKey.PublicKey, impKey)
+	p.leaf384, _ = issue(leafTmpl(7), inter, &l384.PublicKey, intKey)
+	p.leaf256, _ = issue(leafTmpl(8), inter, &l256.PublicKey, intKey)
+	return p
 }
