@@ -3758,30 +3758,6 @@ Pion allocation profiling at sample rate 1 gives the following total managed and
 
 TLS bulk ran at 24.63 → 24.08 MB/s and 20.34 → 22.50 MB/s. Allocated bytes per application record fell by 50.5%. WireGuard TransportScratch improved from 17,809 to 16,122 ns per pair. Peer event processing improved from 18,445 to 17,211 ns per pair. Full timings, allocation methodology and Wasm sizes are in the [TLS benchmarks](packages/tls13/BENCHMARKS.md) and [WireGuard benchmarks](packages/wireguard/BENCHMARKS.md).
 
-## `shadowsocks` (`v0.1.0`)
-
-Measured on `Linux x86_64` (shared 8-core `INTEL(R) XEON(R) PLATINUM 8581C` build host) with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.38, self-hosted)` (`AFK-surf/pion@22eabaa7`, `--release`) and `go1.24.4` via `sh packages/shadowsocks/bench/run_bench.sh` (`scripts/bench_compare.py`, `--warmup 1 --rounds 5`, strictly interleaved, mandatory stdout SHA-256 byte-for-byte verification). Both sides run the exact same SIP004 KDF + AEAD stream/UDP work and emit identical byte count + FNV-1a checksums.
-
-#### 1. SIP004 AES-128-GCM Stream (`16 MiB` `write_connect` + `feed`, 62 B stdout)
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs `go_stdlib`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 856.475 | 810.689 | 895.452 | 19.59 | N/A | 0.06x |
-| `go_stdlib` | 51.525 | 47.295 | 105.937 | 325.62 | N/A | 1.00x (baseline) |
-
-stdout SHA-256 `9eafc2d8da70c89bc67d1783a2b02dddd9f8db4f27e7cc6033ef833b2a2c2ad6` (all implementations and rounds identical).
-
-#### 2. SIP004 AES-256-GCM UDP Datagrams (`5,000` `seal` + `open` with 128-slot replay guard, 39 B stdout)
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `go_stdlib`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 327.950 | 291.636 | 357.631 | 65590.01 | N/A | 0.20x |
-| `go_stdlib` | 66.713 | 60.349 | 83.389 | 13342.60 | N/A | 1.00x (baseline) |
-
-stdout SHA-256 `6d6bb23b7ecb38dffb60707cb8d7f88ad2253e56795a5f9cba9e89b643c2d91a` (all implementations and rounds identical).
-
-如实说明：两项均落后 Go stdlib（Stream 0.06×、UDP 0.20×），主因是 `crypto` 的可移植恒定时间标量 AES-GCM 对比 Go 标准库在 x86_64 上的 AES-NI + PCLMULQDQ 硬件指令加速。
-
 ## Post-quantum packages `sha3`, `mlkem768` 0.1.0
 
 Same Linux x86_64 sandbox (2 paravirtual vCPUs), Pion `22eabaa7` release builds and Go 1.24.4 standard library. Each comparison used one warmup, five interleaved rounds, matching inputs and SHA-256-identical stdout. Peak RSS was not available on this host. Reproduce with `sh scripts/bench_pqc.sh`.
@@ -3861,22 +3837,9 @@ Peak RSS was measured separately on an 8-core Xeon Platinum 8581C Linux x86_64 h
 - envelope SHA-256: `a19baa831c76210b44441297e18ea4c2da75e5dff64bcf87025215c15ae26114`
 
 
-## VLESS and MASQUE v0.1.0
+## MASQUE v0.1.0
 
 Linux x86_64 (AMD Ryzen 7 PRO 8845HS), Pion `22eabaa7` and Go 1.24.4. Each round decodes and re-encodes its wire corpus 40,000 times. Both implementations also consume the other encoder's full corpus and reproduce it byte for byte. The runner uses GNU time 1.9 for peak RSS.
-
-### vless wire roundtrips
-
-The Go baseline uses Xray-core v25.3.6 for request and response headers and Go's binary package for UDP lengths. The eight-record corpus includes a 253-octet domain. The runner also checks eight accepted and thirteen rejected domain forms against Xray-core before timing. Cross-decode corpus SHA-256 `f2973072f9ed7e3c9cd2b3e4904711df705598ff41f5fce56816cefa679cf24f`.
-
-Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `19 B` (`sha256:5b0aeecb21cfded3...`) | Input: `22520000 B` | Ops: `320000`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs go) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 138.899 | 134.653 | 142.836 | 162.13 | 434.06 | 1.86 MiB | 1.94x |
-| `go` | 269.507 | 251.156 | 281.002 | 83.56 | 842.21 | 14.65 MiB | 1.00x (baseline) |
-
-_SHA-256 verified identical across all implementations and rounds: `5b0aeecb21cfded3e7a53df58429a82e0c81f1d90698f2331f7b8cc8429b2186`._
 
 ### masque wire roundtrips
 
