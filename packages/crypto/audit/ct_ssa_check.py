@@ -21,7 +21,7 @@ CT_FUNCS = [
     "big_mod_ct", "mont_ctx_ct", "mont_mul_mod_ct", "mod_add_ct", "mod_sub_ct", "mont_pow_ct",
     "limbs_mul_add_ct", "mont_mul_limbs", "mont_n0_inv", "ct_eq_nibble",
     "fp_add", "fp_sub", "fp_mul", "fp_cmov", "p256_cmov", "p256_add", "p256_dbl",
-    "fe_cswap_pair", "poly1305_block",
+    "fe_cswap_pair", "poly1305_block", "blake3_g", "b3_compress",
 ]
 FORBIDDEN_CALLS = {
     "rsa_crt_private": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "mont_r2"},
