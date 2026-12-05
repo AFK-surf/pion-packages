@@ -1,0 +1,279 @@
+///| QUIC v1 client handshake adapter (RFC 9001).
+
+///| CRYPTO streams are independent at each encryption level.
+pub enum QuicLevel {
+  Initial
+  Handshake
+  OneRtt
+}
+
+///| Actions for the QUIC transport, in order.
+pub enum QuicTlsOutput {
+  SendCrypto(QuicLevel, Bytes)
+  /// The caller owns the receive and transmit traffic secrets, in that order.
+  InstallSecrets(QuicLevel, SuiteInfo, Bytes, Bytes)
+  /// Opaque TLS extension bytes. The transport validates their QUIC semantics.
+  /// They become authenticated when HandshakeComplete is emitted.
+  PeerTransportParams(Bytes)
+  VerifyChain(VerifyChainEffect)
+  HandshakeComplete(HandshakeInfo)
+}
+
+///| TLS errors and QUIC transport connection errors.
+pub enum QuicTlsError {
+  Tls(TlsError)
+  TransportError(Int, String)
+}
+
+///| The QUIC CRYPTO_ERROR code for a TLS alert description (RFC 9001 §4.8).
+#verify
+pub fn quic_crypto_error_code(alert : Int) -> Int {
+  0x0100 | (alert & 0xff)
+}
+
+///| CONNECTION_CLOSE code, when this error calls for one.
+pub fn quic_tls_close_code(error : QuicTlsError) -> Option[Int] {
+  match error {
+    QuicTlsError::TransportError(code, _) => Some(code)
+    QuicTlsError::Tls(e) => {
+      let code = tls_error_alert(e)
+      if code >= 0 { Some(quic_crypto_error_code(code)) } else { None }
+    }
+  }
+}
+
+///| One QUIC v1 client handshake. Callers handle packet protection and feed only
+///| new, contiguous CRYPTO bytes for the current receive level.
+pub struct QuicTlsClient {
+  priv handshake : HandshakeCore
+  priv initial_dcid : Bytes
+  priv mut level : QuicLevel
+  priv buffers : Array[Bytes]
+  priv mut failure : Option[QuicTlsError]
+}
+
+///| Create a QUIC v1 client with its local transport parameter extension body and
+///| the destination connection ID of the client's first Initial packet.
+pub fn QuicTlsClient::new(cfg : ClientConfig, ent : ClientEntropy, params : Bytes, initial_dcid : Bytes) -> Result[QuicTlsClient, QuicTlsError] {
+  let cfg = match quic_client_config(cfg, params) {
+    Ok(v) => v
+    Err(e) => return Err(QuicTlsError::Tls(e))
+  }
+  if initial_dcid.length() < 8 || initial_dcid.length() > 20 {
+    return Err(QuicTlsError::Tls(TlsError::InvalidState("QUIC first Initial DCID must be 8..=20 bytes")))
+  }
+  let entropy = ClientEntropy::{ ..ent, session_id: Bytes::new(0) }
+  let alpn_mismatch = TlsError::LocalAlert(alert_no_application_protocol, "server selected an ALPN protocol that was not offered")
+  let core = match HandshakeCore::new(cfg, entropy, alpn_mismatch) {
+    Ok(v) => v
+    Err(e) => return Err(QuicTlsError::Tls(e))
+  }
+  let empty = Bytes::new(0)
+  Ok(QuicTlsClient::{
+    handshake: core,
+    initial_dcid: owned_copy(initial_dcid),
+    level: QuicLevel::Initial,
+    buffers: [empty, empty, empty],
+    failure: None,
+  })
+}
+
+///| Install client and server Initial secrets before sending the ClientHello.
+pub fn QuicTlsClient::start(self : QuicTlsClient) -> Result[Array[QuicTlsOutput], QuicTlsError] {
+  if self.failure is Some(e) {
+    return Err(e)
+  }
+  let hello = match self.handshake.start() {
+    Ok(v) => v
+    Err(e) => {
+      if self.handshake.state == st_start {
+        return self.fail(QuicTlsError::Tls(e))
+      }
+      return Err(QuicTlsError::Tls(e))
+    }
+  }
+  let (rx, tx) = quic_v1_initial_secrets(self.initial_dcid)
+  let suite = SuiteInfo::{ code: suite_aes_128_gcm_sha256, hash: HashAlg::Sha256, key_len: 16 }
+  Ok([
+    QuicTlsOutput::InstallSecrets(QuicLevel::Initial, suite, rx, tx),
+    QuicTlsOutput::SendCrypto(QuicLevel::Initial, hello),
+  ])
+}
+
+///| Feed contiguous plaintext from this level's CRYPTO stream. The transport
+///| reorders CRYPTO offsets and holds packets for levels whose keys are pending.
+pub fn QuicTlsClient::feed_crypto(self : QuicTlsClient, level : QuicLevel, data : Bytes) -> Result[Array[QuicTlsOutput], QuicTlsError] {
+  if self.failure is Some(e) {
+    return Err(e)
+  }
+  if self.handshake.state == st_start {
+    return Err(QuicTlsError::Tls(TlsError::InvalidState("feed before start")))
+  }
+  if data.length() == 0 {
+    return Ok([])
+  }
+  if self.level != level {
+    return self.fail(QuicTlsError::TransportError(0x0a, "CRYPTO bytes at the wrong encryption level"))
+  }
+  let i = quic_level_index(level)
+  let buffered = self.buffers[i]
+  if self.handshake.state == st_wait_verdict && data.length() > max_suspended_input - buffered.length() {
+    return self.fail(QuicTlsError::TransportError(0x0d, "too much CRYPTO data while awaiting certificate verification"))
+  }
+  self.buffers[i] = if buffered.length() == 0 { owned_copy(data) } else { buffered.concat(data) }
+  self.drain()
+}
+
+///| Answer a verification effect and process any buffered CRYPTO input.
+pub fn QuicTlsClient::resume_verify(self : QuicTlsClient, verdict : Result[Unit, String]) -> Result[Array[QuicTlsOutput], QuicTlsError] {
+  if self.failure is Some(e) {
+    return Err(e)
+  }
+  match self.handshake.resume_verify(verdict) {
+    Ok(_) => self.drain()
+    Err(TlsError::InvalidState(reason)) => Err(QuicTlsError::Tls(TlsError::InvalidState(reason)))
+    Err(e) => self.fail(QuicTlsError::Tls(e))
+  }
+}
+
+///| Application protocol selected in EncryptedExtensions.
+pub fn QuicTlsClient::negotiated_alpn(self : QuicTlsClient) -> Option[String] {
+  self.handshake.alpn
+}
+
+///| The server's presented certificate chain, leaf first.
+pub fn QuicTlsClient::peer_certificates(self : QuicTlsClient) -> Array[Bytes] {
+  self.handshake.certs
+}
+
+///| Whether the TLS handshake has completed and the client is still active.
+pub fn QuicTlsClient::is_connected(self : QuicTlsClient) -> Bool {
+  self.handshake.state == st_connected
+}
+
+///| Stop processing CRYPTO and erase private handshake material. May be called repeatedly.
+pub fn QuicTlsClient::close(self : QuicTlsClient) -> Unit {
+  if self.failure.is_none() {
+    self.terminate(QuicTlsError::Tls(TlsError::InvalidState("QUIC TLS client closed")))
+  }
+}
+
+fn quic_level_index(level : QuicLevel) -> Int {
+  match level {
+    QuicLevel::Initial => 0
+    QuicLevel::Handshake => 1
+    QuicLevel::OneRtt => 2
+  }
+}
+
+fn QuicTlsClient::fail(self : QuicTlsClient, e : QuicTlsError) -> Result[Array[QuicTlsOutput], QuicTlsError] {
+  self.terminate(e)
+  Err(e)
+}
+
+fn QuicTlsClient::terminate(self : QuicTlsClient, e : QuicTlsError) -> Unit {
+  self.handshake.retire()
+  self.handshake.state = st_failed
+  for i in 0..<3 {
+    self.buffers[i] = Bytes::new(0)
+  }
+  self.failure = Some(e)
+}
+
+fn QuicTlsClient::drain(self : QuicTlsClient) -> Result[Array[QuicTlsOutput], QuicTlsError] {
+  let out : Array[QuicTlsOutput] = []
+  match self.process(out) {
+    Ok(_) => Ok(out)
+    Err(e) => {
+      for action in out {
+        if action is QuicTlsOutput::InstallSecrets(_, _, rx, tx) {
+          wipe_tls_bytes(rx)
+          wipe_tls_bytes(tx)
+        }
+      }
+      self.fail(e)
+    }
+  }
+}
+
+fn QuicTlsClient::process(self : QuicTlsClient, out : Array[QuicTlsOutput]) -> Result[Unit, QuicTlsError] {
+  while self.handshake.state != st_wait_verdict {
+    let i = quic_level_index(self.level)
+    let buffer = self.buffers[i]
+    if buffer.length() == 0 {
+      return Ok(())
+    }
+    let msg_type = buffer[0].to_int()
+    if self.level == QuicLevel::Initial && msg_type != hs_server_hello {
+      return Err(QuicTlsError::Tls(TlsError::UnexpectedMessage("expected ServerHello at Initial")))
+    }
+    if self.level == QuicLevel::OneRtt {
+      check_quic_post_handshake_type(msg_type)?
+    }
+    let len = match buffered_handshake_len(buffer, self.handshake.cfg.max_handshake_message) {
+      Ok(v) => v
+      Err(e) => return Err(QuicTlsError::Tls(e))
+    }
+    if len < 0 {
+      return Ok(())
+    }
+    let raw = buffer.slice(0, len)
+    self.buffers[i] = buffer.slice(len, buffer.length())
+    match self.handle_message(msg_type, raw, self.buffers[i].length() == 0, out) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  if self.buffers[quic_level_index(self.level)].length() > max_suspended_input {
+    return Err(QuicTlsError::TransportError(0x0d, "too much CRYPTO data while awaiting certificate verification"))
+  }
+  Ok(())
+}
+
+fn QuicTlsClient::handle_message(
+  self : QuicTlsClient, msg_type : Int, raw : Bytes, at_boundary : Bool, out : Array[QuicTlsOutput],
+) -> Result[Unit, QuicTlsError] {
+  let body = raw.slice(4, raw.length())
+  if self.level == QuicLevel::OneRtt {
+    return check_quic_session_ticket(body)
+  }
+  let action = match self.handshake.handle_handshake(msg_type, raw, body) {
+    Ok(v) => v
+    Err(e) => return Err(QuicTlsError::Tls(e))
+  }
+  match action {
+    HandshakeAction::Continue => ()
+    HandshakeAction::Retry(ch) => out.push(QuicTlsOutput::SendCrypto(QuicLevel::Initial, ch))
+    HandshakeAction::HandshakeKeys(suite, rx, tx) => {
+      self.advance(at_boundary, QuicLevel::Handshake, rx, tx)?
+      out.push(QuicTlsOutput::InstallSecrets(QuicLevel::Handshake, suite, rx, tx))
+    }
+    HandshakeAction::Extensions(ee) => {
+      if ee.alpn.is_none() {
+        return Err(QuicTlsError::Tls(TlsError::LocalAlert(alert_no_application_protocol, "QUIC server did not select ALPN")))
+      }
+      match ee.transport_params {
+        Some(data) => out.push(QuicTlsOutput::PeerTransportParams(data))
+        None => return Err(QuicTlsError::Tls(TlsError::MissingExtension("QUIC transport parameters")))
+      }
+    }
+    HandshakeAction::VerifyChain(eff) => out.push(QuicTlsOutput::VerifyChain(eff))
+    HandshakeAction::Finished(flight, suite, rx, tx, info) => {
+      self.advance(at_boundary, QuicLevel::OneRtt, rx, tx)?
+      out.push(QuicTlsOutput::SendCrypto(QuicLevel::Handshake, flight))
+      out.push(QuicTlsOutput::InstallSecrets(QuicLevel::OneRtt, suite, rx, tx))
+      out.push(QuicTlsOutput::HandshakeComplete(info))
+    }
+  }
+  Ok(())
+}
+
+fn QuicTlsClient::advance(self : QuicTlsClient, at_boundary : Bool, level : QuicLevel, rx : Bytes, tx : Bytes) -> Result[Unit, QuicTlsError] {
+  if !at_boundary {
+    wipe_tls_bytes(rx)
+    wipe_tls_bytes(tx)
+    return Err(QuicTlsError::TransportError(0x0a, "CRYPTO bytes remain at the previous encryption level"))
+  }
+  self.level = level
+  Ok(())
+}

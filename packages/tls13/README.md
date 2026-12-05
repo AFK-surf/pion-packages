@@ -57,9 +57,43 @@ let c = match tls13::TlsClient::new(cfg, ent) { Ok(c) => c; Err(e) => return Err
 
 Every call returns `Result[Array[Output], TlsFailure]`; a `TlsFailure` carries the `TlsError` and the (possibly empty) alert record to write before closing the transport.
 
+## QUIC v1 handshake
+
+Use `QuicTlsClient::new(cfg, entropy, local_transport_params, initial_dcid)` with an ALPN
+offer such as `["h3"]`. The adapter supplies an empty TLS session ID and adds the
+serialized transport parameters to ClientHello. The transport owns packet protection,
+CRYPTO offsets, reassembly, and retransmission. Pass newly contiguous CRYPTO bytes
+to `feed_crypto(level, bytes)` once that level's receive keys are installed, and reply
+to `VerifyChain` with `resume_verify(verdict)`.
+
+Process outputs in order. `InstallSecrets(level, suite, rx, tx)` hands ownership of the
+directional secrets to the transport. Use `quic_hkdf_expand_label` with `"quic key"`,
+`"quic iv"`, `"quic hp"`, or `"quic ku"` and the suite's hash. After a QUIC Retry,
+`quic_v1_initial_secrets(retry_source_cid)` derives the replacement Initial secrets.
+`SendCrypto` gives the bytes and the encryption level to send them at.
+
+`PeerTransportParams` passes the extension body to the transport for parsing and
+validation. Treat it as authenticated after `HandshakeComplete(info)`, which carries the negotiated parameters and signals TLS
+completion. QUIC handshake confirmation arrives separately through `HANDSHAKE_DONE`.
+`quic_tls_close_code(error)` supplies the CONNECTION_CLOSE error code for a protocol
+failure. Use `close()` to erase private handshake material and discard buffered CRYPTO
+when the transport ends or rejects peer transport parameters. The client also exposes
+`is_connected()` and `peer_certificates()` for diagnostics.
+
+## Migrating to 0.3.0
+
+The TCP client's negotiated ALPN is available through both `client.alpn` and
+`client.alpn()`. Handshake state fields are encapsulated. Use `pending_verify()`,
+`peer_certificates()`, `is_connected()`, and the `HandshakeInfo` in `Output::Connected`
+to observe progress and negotiated parameters. Exhaustive `TlsError` matches
+can handle the new `LocalAlert(code, diagnostic)` case.
+
+`build_client_hello` returns `Result[Bytes, TlsError]`. An extension vector that exceeds
+the 16-bit length field fails with `InvalidState`, including during HelloRetryRequest.
+
 ## Formal-verification surface
 
-The framing kernels are `#verify` and extract with `pionc extract-lean --pkg tls13` (zero errors): `record_header_alert`, `record_total_len`, `u24_value`, `handshake_frame_len`, `seq_next`, `inner_type_index`, `send_fragment_limit`.
+The framing kernels are `#verify` and extract with `pionc extract-lean --pkg tls13` (zero errors): `record_header_alert`, `record_total_len`, `u24_value`, `handshake_frame_len`, `seq_next`, `inner_type_index`, `send_fragment_limit`, `quic_crypto_error_code`.
 
 ## Verification
 
