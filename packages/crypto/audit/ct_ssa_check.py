@@ -16,7 +16,7 @@ Usage: python3 packages/crypto/audit/ct_ssa_check.py   (exit status 0 = pass)
 import os, re, subprocess, sys, tempfile
 
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PREFIX = "pion_pkg_crypto_fn_"
+SYM_PREFIX_RE = r"(?:p_crypto__[0-9a-f]+__)?pion_pkg_(?:0L\d+_)?crypto(?:_u_u[0-9a-f]+)?_fn_"
 CT_FUNCS = [
     "big_mod_ct", "mont_ctx_ct", "mont_mul_mod_ct", "mod_add_ct", "mod_sub_ct", "mont_pow_ct",
     "limbs_mul_add_ct", "mont_mul_limbs", "mont_n0_inv", "ct_eq_nibble",
@@ -25,7 +25,10 @@ CT_FUNCS = [
 ]
 FORBIDDEN_CALLS = {
     "rsa_crt_private": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "mont_r2"},
+    "rsa_sign_pkcs1_inner": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "mont_r2", "big_mod_pow"},
     "rsa_sign_rs256": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "mont_r2", "big_mod_pow"},
+    "rsa_sign_rs384": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "mont_r2", "big_mod_pow"},
+    "rsa_sign_rs512": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "mont_r2", "big_mod_pow"},
     "p256_sign_es256": {"big_mul_mod", "big_add_mod", "big_sub_mod", "big_mod_pow", "mont_r2"},
     "p256_affine": {"big_mod_pow", "big_mod", "mont_r2"},
     "p256_scalarmult_base_ct": {"big_mod_pow", "big_mul_mod", "big_add_mod", "big_sub_mod"},
@@ -35,22 +38,32 @@ STRUCTURAL = ("wh_", "amk_", "arr_oob", "bytes_oob", "_rcd_", "_rci_")
 
 def build_ssa():
     env = dict(os.environ)
-    env["PATH"] = os.path.expanduser("~/.pion/bin") + os.pathsep + env.get("PATH", "")
+    if "PIONC" not in env:
+        env["PATH"] = os.path.expanduser("~/.pion/bin") + os.pathsep + env.get("PATH", "")
+    pionc = env.get("PIONC", "pionc")
     with tempfile.TemporaryDirectory(prefix="pion-ct-") as tmp:
         env["PION_CACHE_DIR"] = os.path.join(tmp, "cas")
         subprocess.run(
-            ["pionc", "build", "--release", "-o", os.path.join(tmp, "smoke"), os.path.join(PKG, "wasm_smoke")],
+            [pionc, "build", "--release", "-o", os.path.join(tmp, "smoke"), os.path.join(PKG, "wasm_smoke")],
             check=True, env=env, stdout=subprocess.DEVNULL,
         )
         ssa_dir = os.path.join(tmp, "cas", "ssa")
-        files = [os.path.join(ssa_dir, f) for f in os.listdir(ssa_dir)]
+        files = [os.path.join(ssa_dir, f) for f in sorted(os.listdir(ssa_dir)) if f.endswith(".ssa")] if os.path.isdir(ssa_dir) else []
+        if not files:
+            # Modern pionc emits native .o directly without caching .ssa; wasm32 release emits full package QBE SSA to cas/ssa.
+            subprocess.run(
+                [pionc, "build", "--release", "--target", "wasm32", "-o", os.path.join(tmp, "smoke.wasm"), os.path.join(PKG, "wasm_smoke")],
+                check=True, env=env, stdout=subprocess.DEVNULL,
+            )
+            files = [os.path.join(ssa_dir, f) for f in sorted(os.listdir(ssa_dir)) if f.endswith(".ssa")] if os.path.isdir(ssa_dir) else []
         return "\n".join(open(f).read() for f in files)
 
 
 def functions(src):
     out = {}
+    pat = re.compile(r"function (?:\w+ )?\$" + SYM_PREFIX_RE + r"(\w+)\(")
     for chunk in re.split(r"\n(?=(?:export )?function )", src):
-        m = re.search(r"function (?:\w+ )?\$" + PREFIX + r"(\w+)\(", chunk)
+        m = pat.search(chunk)
         if m:
             out[m.group(1)] = chunk
     return out
@@ -98,7 +111,7 @@ def main():
             print("MISSING  %s" % name)
             ok = False
             continue
-        calls = {c[len(PREFIX):] for c in re.findall(r"call \$(" + PREFIX + r"\w+)", funcs[name])}
+        calls = set(re.findall(r"call \$" + SYM_PREFIX_RE + r"(\w+)", funcs[name]))
         hit = sorted(calls & forbidden)
         print("%-5s %-24s %s" % ("PASS" if not hit else "FAIL", name + " calls", ", ".join(hit) or "no variable-time helper"))
         ok = ok and not hit
