@@ -33,6 +33,13 @@ FORBIDDEN_CALLS = {
     "p256_affine": {"big_mod_pow", "big_mod", "mont_r2"},
     "p256_scalarmult_base_ct": {"big_mod_pow", "big_mul_mod", "big_add_mod", "big_sub_mod"},
 }
+WIPE_FUNCS = {
+    "wipe_bytes": {"storeb"},
+    "wipe_byte_arr": {"storeb"},
+    "wipe_u32_arr": {"storew"},
+    "wipe_u64_arr": {"storel"},
+    "wipe_int_arr": {"storew", "storel"},
+}
 STRUCTURAL = ("wh_", "amk_", "arr_oob", "bytes_oob", "_rcd_", "_rci_")
 
 
@@ -69,12 +76,48 @@ def functions(src):
     return out
 
 
-def data_branches(body):
+def ssa_defs(body):
     defs = {}
     for line in body.split("\n"):
         m = re.match(r"\s*(%\S+)\s*=\w?\s*(.*)", line)
         if m:
-            defs[m.group(1)] = m.group(2)
+            defs[m.group(1)] = m.group(2).strip()
+    return defs
+
+
+def is_zero_ssa(val, defs, depth=0):
+    if depth > 4:
+        return False
+    if val == "0":
+        return True
+    rhs = defs.get(val, "")
+    m = re.match(r"(?:copy|ext(?:s|u)[bhw])\s+(\S+)$", rhs)
+    if m:
+        return is_zero_ssa(m.group(1), defs, depth + 1)
+    return False
+
+
+def wipe_zero_stores(body, expected_ops):
+    """Return buffer-zeroing store instructions (`store[bwl] zero, indexed_addr`)."""
+    defs = ssa_defs(body)
+    hits = []
+    for line in body.split("\n"):
+        m = re.match(r"\s*(store[bwl])\s+(\S+),\s*(%\S+)", line)
+        if not m:
+            continue
+        op, val, dst = m.group(1), m.group(2), m.group(3)
+        if op not in expected_ops:
+            continue
+        if not is_zero_ssa(val, defs):
+            continue
+        # Buffer writes target an indexed element (`add %base, %off`), not stack `alloc` counters.
+        if defs.get(dst, "").startswith("add "):
+            hits.append(op)
+    return hits
+
+
+def data_branches(body):
+    defs = ssa_defs(body)
     bad = []
     for line in body.split("\n"):
         m = re.search(r"jnz (%\S+),\s*@(\S+?),", line)
@@ -115,6 +158,14 @@ def main():
         hit = sorted(calls & forbidden)
         print("%-5s %-24s %s" % ("PASS" if not hit else "FAIL", name + " calls", ", ".join(hit) or "no variable-time helper"))
         ok = ok and not hit
+    for name, expected_ops in WIPE_FUNCS.items():
+        if name not in funcs:
+            print("MISSING  %s (not emitted; dead-code eliminated or renamed?)" % name)
+            ok = False
+            continue
+        stores = wipe_zero_stores(funcs[name], expected_ops)
+        print("%-5s %-24s %s" % ("PASS" if stores else "FAIL", name + " zero-stores", "%d zero store(s) (%s)" % (len(stores), ",".join(sorted(set(stores)))) if stores else "no zero-store to buffer retained"))
+        ok = ok and bool(stores)
     print("RESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
