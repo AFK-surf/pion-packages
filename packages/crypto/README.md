@@ -7,7 +7,7 @@ Zero-dependency, pure-Pion cryptographic primitives package (`World`-free, porta
 - **Key Derivation (RFC 5869)**: `hkdf_sha256_extract`, `hkdf_sha256_expand`, `hkdf_sha256`, `hkdf_sha512_extract`, `hkdf_sha512_expand`, `hkdf_sha512`.
 - **Password-Based Key Derivation (RFC 8018 & RFC 7914)**: `pbkdf2_hmac_sha256`, `pbkdf2_hmac_sha512`, `scrypt`, `scrypt_with_max_mem`.
 - **Authenticated Encryption (RFC 8439 & NIST SP 800-38D)**: `chacha20_xor`, `poly1305_mac`, `chacha20_poly1305_seal`, `chacha20_poly1305_open`, `aes128_gcm_seal`, `aes128_gcm_open`, `aes256_gcm_seal`, `aes256_gcm_open`.
-- **AES-128 block primitive (FIPS 197, v0.6.3)**: `aes128_encrypt_block` and `aes128_decrypt_block` accept exactly 16-byte keys and blocks. Both share the constant-time bitsliced AES core and have no mode of operation or authentication.
+- **AES-128 and AES-256 block primitives (FIPS 197, v0.6.3 / v0.6.7)**: `aes128_encrypt_block` / `aes128_decrypt_block` accept exactly 16-byte keys and `aes256_encrypt_block` / `aes256_decrypt_block` (v0.6.7) exactly 32-byte keys, each on one 16-byte block. Both share the constant-time bitsliced AES core and have no mode of operation or authentication.
 - **Constant-Time Equality & Hex Codec**: `constant_time_eq(a, b)`, `ct_eq_slices(a, a_off, b, b_off, n)`, `bytes_to_hex(data)`, `hex_to_bytes(hex)`.
 - **Strict RFC 8032 Ed25519**: `Ed25519KeyPair` (`from_seed`, `public_key`, `sign`), `ed25519_public_key`, `ed25519_sign`, `ed25519_verify`, `ed25519_verify_strict`.
 - **RFC 7748 X25519**: `x25519_public_key`, `x25519`, `x25519_raw`.
