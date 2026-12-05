@@ -1,0 +1,462 @@
+///| Shared TLS 1.3 client handshake over complete, unprotected handshake messages.
+
+import "crypto"
+import "mlkem768"
+
+///| Handshake / connection states.
+let st_start : Int = 0
+
+///|
+let st_wait_sh : Int = 1
+
+///|
+let st_wait_ee : Int = 3
+
+///|
+let st_wait_cert : Int = 4
+
+///|
+let st_wait_verdict : Int = 5
+
+///|
+let st_wait_cv : Int = 6
+
+///|
+let st_wait_finished : Int = 7
+
+///|
+let st_connected : Int = 8
+
+///| Upper bound of input buffered while suspended on a certificate verdict.
+let max_suspended_input : Int = 1048576
+
+enum HandshakeAction {
+  Continue
+  Retry(Bytes)
+  HandshakeKeys(SuiteInfo, Bytes, Bytes)
+  Extensions(EncryptedExtensions)
+  VerifyChain(VerifyChainEffect)
+  Finished(Bytes, SuiteInfo, Bytes, Bytes, HandshakeInfo)
+}
+
+struct HandshakeCore {
+  cfg : ClientConfig
+  ent : ClientEntropy
+  offered_exts : Array[Int]
+  alpn_mismatch : TlsError
+  mut state : Int
+  mut transcript : StringBuilder
+  mut suite : SuiteInfo
+  mut retried : Bool
+  mut hrr_suite : Int
+  mut key_shares : Array[(Int, Bytes)]
+  /// Private half of the X25519MLKEM768 key share until the ServerHello consumed it.
+  mut hybrid_key : Option[mlkem768::X25519MlKem768ClientKey]
+  /// The client's own copies of the `ClientEntropy` secrets, zeroized and dropped as
+  /// soon as no remaining key share needs them (the caller's buffers are not touched).
+  mut x25519_secret : Bytes
+  mut p256_secret : Bytes
+  mut mlkem_seed : Bytes
+  mut group : Int
+  mut handshake_secret : Bytes
+  mut client_finished_key : Bytes
+  mut server_finished_key : Bytes
+  mut certs : Array[Bytes]
+  mut leaf_key : Option[PeerKey]
+  mut verify_mode : VerifyMode
+  mut anchor_der : Option[Bytes]
+  mut pending : Option[VerifyChainEffect]
+  mut cv_scheme : Int
+  mut alpn : Option[String]
+  /// `certificate_request_context` of a CertificateRequest (`None` when not requested).
+  mut cert_request : Option[Bytes]
+}
+
+///| Validate the common TLS configuration and own a private copy of the entropy.
+fn HandshakeCore::new(cfg : ClientConfig, ent : ClientEntropy, alpn_mismatch : TlsError) -> Result[HandshakeCore, TlsError] {
+  if ent.random.length() != 32 {
+    return Err(TlsError::InvalidState("ClientHello.random must be 32 bytes"))
+  }
+  if ent.session_id.length() != 0 && ent.session_id.length() != 32 {
+    return Err(TlsError::InvalidState("legacy_session_id must be empty or 32 bytes"))
+  }
+  if cfg.key_share_groups.length() == 0 {
+    return Err(TlsError::InvalidState("at least one key share group is required"))
+  }
+  for g in cfg.key_share_groups {
+    if !key_share_group_supported(g) {
+      return Err(TlsError::InvalidState("unsupported key share group " + g.to_string()))
+    }
+    if !int_array_contains(cfg.supported_groups, g) {
+      return Err(TlsError::InvalidState("key share group missing from supported_groups"))
+    }
+  }
+  if int_array_contains(cfg.supported_groups, group_x25519_mlkem768) && ent.mlkem_seed.length() != 64 {
+    return Err(TlsError::InvalidState("X25519MLKEM768 requires a 64-byte mlkem_seed"))
+  }
+  let mut has_suite = false
+  for s in cfg.cipher_suites {
+    if suite_info(s) is Some(_) {
+      has_suite = true
+    }
+  }
+  if !has_suite {
+    return Err(TlsError::InvalidState("no implemented cipher suite offered"))
+  }
+  for p in cfg.verify.pin_sha256 {
+    if p.length() != 32 {
+      return Err(TlsError::InvalidState("pin_sha256 entries must be 32 bytes"))
+    }
+  }
+  let empty = Bytes::new(0)
+  Ok(HandshakeCore::{
+    cfg: cfg,
+    // Only the public fields stay in `ent`; the secrets are owned copies below.
+    ent: ClientEntropy::{ ..ent, x25519_secret: empty, p256_secret: empty, mlkem_seed: empty },
+    x25519_secret: owned_copy(ent.x25519_secret),
+    p256_secret: owned_copy(ent.p256_secret),
+    mlkem_seed: owned_copy(ent.mlkem_seed),
+    offered_exts: offered_extension_types(cfg),
+    alpn_mismatch: alpn_mismatch,
+    state: st_start,
+    transcript: StringBuilder::new(),
+    suite: SuiteInfo::{ code: 0, hash: HashAlg::Sha256, key_len: 0 },
+    retried: false,
+    hrr_suite: 0,
+    key_shares: [],
+    hybrid_key: None,
+    group: 0,
+    handshake_secret: empty,
+    client_finished_key: empty,
+    server_finished_key: empty,
+    certs: [],
+    leaf_key: None,
+    verify_mode: VerifyMode::HostSystem,
+    anchor_der: None,
+    pending: None,
+    cv_scheme: 0,
+    alpn: None,
+    cert_request: None,
+  })
+}
+
+///|
+fn HandshakeCore::transcript_hash(self : HandshakeCore) -> Bytes {
+  hash_bytes(self.suite.hash, self.transcript.to_bytes())
+}
+
+///|
+fn HandshakeCore::append_transcript(self : HandshakeCore, raw : Bytes) -> Unit {
+  self.transcript.write_bytes(raw)
+}
+
+///| Start the handshake: returns the ClientHello handshake message.
+fn HandshakeCore::start(self : HandshakeCore) -> Result[Bytes, TlsError] {
+  if self.state != st_start {
+    return Err(TlsError::InvalidState("start called twice"))
+  }
+  let mut shares : Array[(Int, Bytes)] = []
+  for g in self.cfg.key_share_groups {
+    match self.key_share(g) {
+      Ok(pk) => shares.push((g, pk))
+      Err(e) => return Err(e)
+    }
+  }
+  self.key_shares = shares
+  let ch = build_client_hello(self.cfg, self.ent, shares, Bytes::new(0))?
+  self.append_transcript(ch)
+  self.state = st_wait_sh
+  Ok(ch)
+}
+
+///| Apply the host's chain verification verdict.
+fn HandshakeCore::resume_verify(self : HandshakeCore, verdict : Result[Unit, String]) -> Result[Unit, TlsError] {
+  if self.state != st_wait_verdict {
+    return Err(TlsError::InvalidState("no certificate verification pending"))
+  }
+  self.pending = None
+  match verdict {
+    Ok(_) => ()
+    Err(reason) => return Err(TlsError::BadCertificate(reason))
+  }
+  self.state = st_wait_cv
+  Ok(())
+}
+
+///|
+fn HandshakeCore::handle_handshake(
+  self : HandshakeCore,
+  msg_type : Int,
+  raw : Bytes,
+  body : Bytes,
+) -> Result[HandshakeAction, TlsError] {
+  let st = self.state
+  if st == st_wait_sh {
+    if msg_type != hs_server_hello {
+      return Err(TlsError::UnexpectedMessage("expected ServerHello"))
+    }
+    return self.on_server_hello(raw, body)
+  }
+  if st == st_wait_ee {
+    if msg_type != hs_encrypted_extensions {
+      return Err(TlsError::UnexpectedMessage("expected EncryptedExtensions"))
+    }
+    return self.on_encrypted_extensions(raw, body)
+  }
+  if st == st_wait_cert {
+    if msg_type == hs_certificate_request && self.cert_request.is_none() {
+      self.on_certificate_request(raw, body)?
+      return Ok(HandshakeAction::Continue)
+    }
+    if msg_type != hs_certificate {
+      return Err(TlsError::UnexpectedMessage("expected Certificate"))
+    }
+    return self.on_certificate(raw, body)
+  }
+  if st == st_wait_cv {
+    if msg_type != hs_certificate_verify {
+      return Err(TlsError::UnexpectedMessage("expected CertificateVerify"))
+    }
+    self.on_certificate_verify(raw, body)?
+    return Ok(HandshakeAction::Continue)
+  }
+  if st == st_wait_finished {
+    if msg_type != hs_finished {
+      return Err(TlsError::UnexpectedMessage("expected Finished"))
+    }
+    return self.on_finished(raw, body)
+  }
+  Err(TlsError::UnexpectedMessage("handshake message in state " + st.to_string()))
+}
+
+///|
+fn HandshakeCore::on_server_hello(self : HandshakeCore, raw : Bytes, body : Bytes) -> Result[HandshakeAction, TlsError] {
+  let sh = parse_server_hello(body)?
+  if sh.version != 0x0304 {
+    return Err(TlsError::ProtocolVersion)
+  }
+  if !bytes_equal(sh.session_id, self.ent.session_id) {
+    return Err(TlsError::IllegalParameter("legacy_session_id_echo mismatch"))
+  }
+  if !int_array_contains(self.cfg.cipher_suites, sh.cipher_suite) {
+    return Err(TlsError::IllegalParameter("cipher suite was not offered"))
+  }
+  let suite = match suite_info(sh.cipher_suite) {
+    Some(s) => s
+    None => return Err(TlsError::IllegalParameter("unsupported cipher suite"))
+  }
+  if sh.is_retry {
+    return self.on_hello_retry(raw, sh, suite)
+  }
+  if self.retried && sh.cipher_suite != self.hrr_suite {
+    return Err(TlsError::IllegalParameter("cipher suite changed after HelloRetryRequest"))
+  }
+  let mut peer_ok = false
+  for ks in self.key_shares {
+    if ks.0 == sh.group {
+      peer_ok = true
+    }
+  }
+  if !peer_ok {
+    return Err(TlsError::IllegalParameter("server key share group was not offered"))
+  }
+  let shared = self.shared_secret(sh)?
+  self.retire_hybrid_key()
+  self.retire_secrets_except([])
+  self.suite = suite
+  self.group = sh.group
+  self.append_transcript(raw)
+  let (rx, tx) = self.derive_handshake_keys(shared)
+  wipe_tls_bytes(shared)
+  self.state = st_wait_ee
+  Ok(HandshakeAction::HandshakeKeys(suite, rx, tx))
+}
+
+///|
+fn HandshakeCore::on_hello_retry(
+  self : HandshakeCore,
+  raw : Bytes,
+  sh : ServerHello,
+  suite : SuiteInfo,
+) -> Result[HandshakeAction, TlsError] {
+  if self.retried {
+    return Err(TlsError::UnexpectedMessage("second HelloRetryRequest"))
+  }
+  let g = sh.group
+  if g == -1 && sh.cookie.length() == 0 {
+    return Err(TlsError::IllegalParameter("HelloRetryRequest would not change the ClientHello"))
+  }
+  let mut new_group = -1
+  if g != -1 {
+    if !int_array_contains(self.cfg.supported_groups, g) || !key_share_group_supported(g) {
+      return Err(TlsError::IllegalParameter("HelloRetryRequest selected an unsupported group"))
+    }
+    for ks in self.key_shares {
+      if ks.0 == g {
+        return Err(TlsError::IllegalParameter("HelloRetryRequest selected a group already shared"))
+      }
+    }
+    new_group = g
+  }
+  self.retried = true
+  self.hrr_suite = sh.cipher_suite
+  self.suite = suite
+  // RFC 8446 §4.4.1: replace ClientHello1 with message_hash(Hash(ClientHello1)).
+  let ch1_hash = hash_bytes(suite.hash, self.transcript.to_bytes())
+  let tr = StringBuilder::new()
+  tr.write_bytes(handshake_message(hs_message_hash, ch1_hash))
+  tr.write_bytes(raw)
+  self.transcript = tr
+  if new_group != -1 {
+    // The abandoned shares are never used again: zeroize the hybrid private half.
+    self.retire_hybrid_key()
+    match self.key_share(new_group) {
+      Ok(pk) => self.key_shares = [(new_group, pk)]
+      Err(e) => return Err(e)
+    }
+  }
+  // A second HelloRetryRequest is not allowed, so only the secrets of the shares in
+  // ClientHello2 can still be used. A cookie-only retry keeps the original shares.
+  let mut kept : Array[Int] = []
+  for ks in self.key_shares {
+    kept.push(ks.0)
+  }
+  self.retire_secrets_except(kept)
+  let ch2 = build_client_hello(self.cfg, self.ent, self.key_shares, sh.cookie)?
+  self.append_transcript(ch2)
+  Ok(HandshakeAction::Retry(ch2))
+}
+
+///| Process extensions common to both TLS transports and return negotiated values.
+fn HandshakeCore::on_encrypted_extensions(self : HandshakeCore, raw : Bytes, body : Bytes) -> Result[HandshakeAction, TlsError] {
+  let extensions = parse_encrypted_extensions(self.cfg, self.offered_exts, body, self.alpn_mismatch)?
+  self.alpn = extensions.alpn
+  self.append_transcript(raw)
+  self.state = st_wait_cert
+  Ok(HandshakeAction::Extensions(extensions))
+}
+
+///| Release the private handshake material after cancellation or failure.
+fn HandshakeCore::retire(self : HandshakeCore) -> Unit {
+  self.retire_hybrid_key()
+  self.retire_secrets_except([])
+  self.retire_handshake_secrets()
+  self.pending = None
+}
+
+///| Size of the next buffered handshake message, or a negative value when incomplete.
+fn buffered_handshake_len(buffer : Bytes, max_body : Int) -> Result[Int, TlsError] {
+  let avail = buffer.length()
+  if avail < 4 {
+    return Ok(-1)
+  }
+  let blen = u24_value(buffer[1].to_int(), buffer[2].to_int(), buffer[3].to_int())
+  let total = handshake_frame_len(avail, blen, max_body)
+  if total == -2 {
+    return Err(TlsError::Decode("handshake message too large"))
+  }
+  Ok(total)
+}
+
+///| Compute the negotiated shared secret using the ephemeral ClientHello key.
+fn HandshakeCore::shared_secret(self : HandshakeCore, sh : ServerHello) -> Result[Bytes, TlsError] {
+  let shared_r = if sh.group == group_x25519_mlkem768 {
+    if sh.key_exchange.length() != mlkem768::x25519_mlkem768_server_share_len {
+      return Err(TlsError::IllegalParameter("bad X25519MLKEM768 key share length"))
+    }
+    let key = match self.hybrid_key {
+      Some(key) => key
+      None => return Err(TlsError::IllegalParameter("server key share group was not offered"))
+    }
+    let r = mlkem768::x25519_mlkem768_client_decapsulate(key, sh.key_exchange)
+    self.retire_hybrid_key()
+    match r {
+      Ok(v) => Ok(v)
+      Err(_) => Err(crypto::CryptoError::SmallOrderPoint)
+    }
+  } else if sh.group == group_x25519 {
+    if sh.key_exchange.length() != 32 {
+      return Err(TlsError::IllegalParameter("bad X25519 key share length"))
+    }
+    crypto::x25519(self.x25519_secret, sh.key_exchange)
+  } else {
+    if sh.key_exchange.length() != 65 || sh.key_exchange[0].to_int() != 4 {
+      return Err(TlsError::IllegalParameter("bad P-256 key share"))
+    }
+    crypto::p256_ecdh(self.p256_secret, sh.key_exchange)
+  }
+  let shared = match shared_r {
+    Ok(v) => v
+    Err(_) => return Err(TlsError::IllegalParameter("invalid server key share"))
+  }
+  Ok(shared)
+}
+
+///| Groups the client can compute a key share for.
+fn key_share_group_supported(group : Int) -> Bool {
+  group == group_x25519 || group == group_secp256r1 || group == group_x25519_mlkem768
+}
+
+///|
+fn owned_copy(b : Bytes) -> Bytes {
+  let out = Bytes::new(b.length())
+  b.blit_to(out, 0, 0, b.length())
+  out
+}
+
+///| Zeroize and drop every ephemeral secret that no key share in `groups` needs any
+///| more. The ML-KEM seed is only needed to build an X25519MLKEM768 share, so it always
+///| goes; that share's private half lives in `hybrid_key` (which holds its own X25519 copy).
+fn HandshakeCore::retire_secrets_except(self : HandshakeCore, groups : Array[Int]) -> Unit {
+  let empty = Bytes::new(0)
+  wipe_tls_bytes(self.mlkem_seed)
+  self.mlkem_seed = empty
+  if !int_array_contains(groups, group_x25519) {
+    wipe_tls_bytes(self.x25519_secret)
+    self.x25519_secret = empty
+  }
+  if !int_array_contains(groups, group_secp256r1) {
+    wipe_tls_bytes(self.p256_secret)
+    self.p256_secret = empty
+  }
+}
+
+///| Zeroize and drop the private half of the X25519MLKEM768 key share, if any.
+fn HandshakeCore::retire_hybrid_key(self : HandshakeCore) -> Unit {
+  match self.hybrid_key {
+    Some(key) => key.zeroize()
+    None => ()
+  }
+  self.hybrid_key = None
+}
+
+///| The key share for `group`; an X25519MLKEM768 share keeps its private half in
+///| `hybrid_key` (its X25519 component reuses `x25519_secret`, like Go's `crypto/tls`).
+fn HandshakeCore::key_share(self : HandshakeCore, group : Int) -> Result[Bytes, TlsError] {
+  if group != group_x25519_mlkem768 {
+    return key_share_public(self.x25519_secret, self.p256_secret, group)
+  }
+  match mlkem768::x25519_mlkem768_client_keygen(self.mlkem_seed, self.x25519_secret) {
+    Ok(key) => {
+      self.retire_hybrid_key()
+      self.hybrid_key = Some(key)
+      Ok(key.share)
+    }
+    Err(_) => Err(TlsError::InvalidState("X25519MLKEM768 key share: invalid ML-KEM seed or X25519 secret"))
+  }
+}
+
+///|
+fn key_share_public(x25519_secret : Bytes, p256_secret : Bytes, group : Int) -> Result[Bytes, TlsError] {
+  let r = if group == group_x25519 {
+    crypto::x25519_public_key(x25519_secret)
+  } else {
+    crypto::p256_public_key(p256_secret)
+  }
+  match r {
+    Ok(v) => Ok(v)
+    Err(e) => Err(TlsError::InvalidState("key share secret: " + crypto::crypto_error_message(e)))
+  }
+}
+
+///|
