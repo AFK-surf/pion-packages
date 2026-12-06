@@ -13,12 +13,13 @@ The stdout of both sides must be byte-identical in every run or the script
 stops (an A/B comparison of different output is not a benchmark).
 
 Output rows (TSV): round phase px id bucket side position kind page ns maxrss_kb
-  kind = open | render (one row per page) | wall (whole process, ns)
+  kind = open | render (one row per page) | wall (whole process) | cpu (whole process, user+sys)
 Zero dependencies (Python 3.8+, Linux for taskset and wait4).
 """
 import argparse
 import json
 import os
+import resource
 import subprocess
 import sys
 import time
@@ -31,16 +32,20 @@ from oracle_run import DEFAULT_CACHE, DEFAULT_MANIFEST, engine_command, entry_pa
 def run_once(command, cpu, px, entry, path):
     argv = ["taskset", "-c", str(cpu), *command, "--timing", "--px", str(px),
             "--pages", f"{entry['pages']['first']}-{entry['pages']['last']}", path]
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
     started = time.monotonic_ns()
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out, err = proc.communicate()
     wall = time.monotonic_ns() - started
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = int(((after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)) * 1e9)
     rows = []
     for line in err.decode("utf-8", "replace").split("\n"):
         parts = line.split("\t")
         if len(parts) == 6 and parts[0] == "timing":
             rows.append((parts[2], parts[3], int(parts[5])))
     rows.append(("wall", "-", wall))
+    rows.append(("cpu", "-", cpu))
     return out, rows, proc.returncode
 
 

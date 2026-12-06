@@ -100,10 +100,8 @@ def crate_from_path(path, obj):
     match = re.search(r"/rustc/[0-9a-f]+/library/([a-z_]+)/(.*)$", path)
     if match:
         crate = match.group(1)
-        if crate == "core" and re.search(r"intrinsics|ptr/|mem/|slice/(raw|cmp|memchr)", match.group(2)):
-            return "core", match.group(2)
-        return crate, match.group(2)
-    if "monoid-pdf-wasm" in path or "rust-oracle" in path:
+        return match.group(1), match.group(2)
+    if "monoid-pdf-wasm" in path or "rust-oracle" in path or path.startswith("src/"):
         return "(host)", path
     base = os.path.basename(obj)
     if base.startswith(("libc.", "libc-", "ld-linux", "libm.")):

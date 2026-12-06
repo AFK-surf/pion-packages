@@ -10,7 +10,8 @@ For each cell (bucket x size, plus ALL per size) over the measured rounds:
   UB95 / LB95       one-sided 95% bounds of that mean (Student t on the log ratios)
   eps               max(UB95 - 1, 1 - LB95): the smallest tolerance this run could have resolved
   pair sd           standard deviation of the per-round log ratio, in percent
-The same is printed for the document open time. `--pages` writes per-page
+The same is printed for the document open time and for the whole-process CPU time
+(user + system, which does not count time spent descheduled). `--pages` writes per-page
 p50/p95 (side A). Zero dependencies (Python 3.8+).
 """
 import collections
@@ -82,7 +83,7 @@ def main():
         sys.stderr.write(__doc__)
         return 2
     new = lambda: {"A": collections.Counter(), "B": collections.Counter()}  # noqa: E731
-    render, opening = collections.defaultdict(new), collections.defaultdict(new)
+    render, opening, cpu = collections.defaultdict(new), collections.defaultdict(new), collections.defaultdict(new)
     per_page = collections.defaultdict(list)
     buckets, sizes, loads = [], [], []
     with open(args[0], encoding="utf-8") as handle:
@@ -92,14 +93,14 @@ def main():
             if kind == "load1_x100":
                 loads.append(int(ns) / 100)
                 continue
-            if phase != "measure" or kind not in ("open", "render"):
+            if phase != "measure" or kind not in ("open", "render", "cpu"):
                 continue
             px, rnd, ns = int(px), int(rnd), int(ns)
             if bucket not in buckets:
                 buckets.append(bucket)
             if px not in sizes:
                 sizes.append(px)
-            target = render if kind == "render" else opening
+            target = {"render": render, "open": opening, "cpu": cpu}[kind]
             for key in ((bucket, px), ("ALL", px), ("ALL", "all")):
                 target[key][side][rnd] += ns
             if kind == "render" and side == "A":
@@ -110,6 +111,7 @@ def main():
               f"max {max(loads):.2f} over {len(loads)} rounds")
     table("Render time (sum over the bucket's pages, per round)", render, order)
     table("Open time (sum over the bucket's documents, per round)", opening, order)
+    table("Process CPU time, user + system, whole process including start-up (per round)", cpu, order)
     if pages_out:
         with open(pages_out, "w", encoding="utf-8") as out:
             out.write("px\tid\tpage\tn\tp50_ms\tp95_ms\tmin_ms\tmax_ms\n")

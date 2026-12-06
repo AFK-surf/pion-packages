@@ -7,8 +7,9 @@
 Prints, in this order:
   1. the file header and every section (id byte + size field, payload), summing to the file size;
   2. code bytes grouped by crate, from the demangled function names;
-  3. data bytes grouped by origin: asset files found verbatim (searched under --assets),
-     named statics (from the linker map), anonymous constants, padding and segment headers.
+  3. data bytes grouped by origin: asset files found verbatim (searched under --assets), then
+     named statics and anonymous constants per linker input object (from the map), the linker's
+     merged constant pool, padding and segment headers.
 
 Attribution rules (they decide a priority order for optimization work, nothing more;
 inlining, generics and LTO move code between crates):
@@ -224,10 +225,8 @@ def object_name(text):
     return base or text
 
 
-def map_chunks(path, lo, hi, with_object=False):
-    """Input chunks of the linker map lying in file range [lo, hi): (offset, size, section, symbol).
-
-    With `with_object`, the third field is the input object's short name instead of the section."""
+def map_chunks(path, lo, hi):
+    """Input chunks of the linker map lying in file range [lo, hi): (offset, size, section, symbol, object)."""
     chunks = []
     row = re.compile(r"^\s*([0-9a-f]+|-)\s+([0-9a-f]+)\s+([0-9a-f]+) (\s*)(\S.*)$")
     with open(path, encoding="utf-8", errors="replace") as handle:
@@ -239,12 +238,11 @@ def map_chunks(path, lo, hi, with_object=False):
             if not lo <= offset < hi:
                 continue
             if indent >= 16 and chunks and chunks[-1][3] is None and offset == chunks[-1][0]:
-                chunks[-1] = (*chunks[-1][:3], text)
+                chunks[-1] = (*chunks[-1][:3], text, chunks[-1][4])
             elif 8 <= indent < 16:
                 section = re.search(r":\((.*)\)\s*$", text)
                 if size:
-                    third = object_name(text) if with_object else (section.group(1) if section else text)
-                    chunks.append((offset, size, third, None))
+                    chunks.append((offset, size, section.group(1) if section else text, None, object_name(text)))
     return chunks
 
 
@@ -335,8 +333,8 @@ def main():
     if args.map:
         objects = collections.Counter()
         lo_code, hi_code = code["payload"], code["payload"] + code["size"]
-        for _offset, size, section, _symbol in map_chunks(args.map, lo_code, hi_code, with_object=True):
-            objects[section] += size
+        for _offset, size, _section, _symbol, obj in map_chunks(args.map, lo_code, hi_code):
+            objects[obj] += size
         rest = code["size"] - sum(objects.values())
         print("\n### Code bytes by linker input object (which compilation unit emitted the machine code)\n")
         print("| input object | bytes | % of code |\n|---|---:|---:|")
@@ -375,17 +373,18 @@ def main():
         asset_rows.append((size, fresh, name))
     anonymous = []
     if args.map:
-        for offset, size, section, symbol in map_chunks(args.map, lo, hi):
-            mangled = re.search(r"(_ZN[A-Za-z0-9_$.]+E)", (symbol or "") + " " + section)
-            if mangled:
-                label = "static: " + crate_of(mangled.group(1), known)
-            elif section == ".rodata" or section.startswith(".rodata.str") or section.startswith(".rodata.cst"):
+        for offset, size, section, symbol, obj in map_chunks(args.map, lo, hi):
+            owner = obj.split(" (")[0]
+            named = re.search(r"(_ZN[A-Za-z0-9_$.]+E|_R[A-Za-z0-9_]+)", (symbol or "") + " " + section)
+            if obj == "<internal>":
                 label = "merged string and constant pool (linker)"
+            elif named:
+                label = f"named statics: {owner}"
             else:
-                label = "anonymous constants (no symbol)"
+                label = f"anonymous constants: {owner}"
             fresh = claim(offset, size, label)
-            if not mangled and fresh:
-                anonymous.append((fresh, offset, section))
+            if not named and fresh:
+                anonymous.append((fresh, offset, owner + " " + section))
     rest = covered.count(0)
     origin["segment headers, padding and bytes outside every map chunk"] = rest
     print("\n### Data bytes by origin (closed: rows sum to the data payload)\n")
