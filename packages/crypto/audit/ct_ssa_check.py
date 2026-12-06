@@ -64,7 +64,12 @@ REQUIRED_WIPE_CHECKS = {
         ("wipe_u64_arr", {"wipe_u64_arr": 1}, 3),
     ],
 }
-STRUCTURAL = ("wh_", "amk_", "arr_oob", "bytes_oob", "bytes_ro", "_rcd_", "_rci_")
+# Legacy `qbe.pion` labels, then their PIR (`pir_qbe.pion`, the default backend since AFK-surf/pion #419) forms:
+# loop headers, array-construction fill loops, bounds checks and read-only byte views.
+STRUCTURAL = (
+    "wh_", "amk_", "arr_oob", "bytes_oob", "bytes_ro", "_rcd_", "_rci_",
+    "pir_wh_", "pir_amk_", "pir_oob_", "pir_ro_",
+)
 
 
 def build_ssa(target):
@@ -134,8 +139,10 @@ def wipe_zero_stores(body, expected_ops):
             continue
         if not is_zero_ssa(val, defs):
             continue
-        # Buffer writes target an indexed element (`add %base, %off`), not stack `alloc` counters.
-        if defs.get(dst, "").startswith("add "):
+        # Buffer writes target an indexed element (`add %base, %off`, or on wasm32 the compact element-address
+        # helper `call $..._w_arr_ep{1,4,8,n}(...)` of AFK-surf/pion #285), not stack `alloc` counters.
+        addr = defs.get(dst, "")
+        if addr.startswith("add ") or re.match(r"call \$\S+_w_arr_ep[148n]\(", addr):
             hits.append(op)
     return hits
 
@@ -152,7 +159,7 @@ def data_branches(body):
             continue
         cond = defs.get(m.group(1), "")
         # Inlined `to_fixed_limbs`: `if a.len < k` compares the BigUint `len` field (offset 8).
-        if label.startswith("if_t") and re.match(r"cs\w+w %\S+, %\S+", cond):
+        if label.startswith(("if_t", "pir_if_t")) and re.match(r"cs\w+w %\S+, %\S+", cond):
             lhs = cond.split()[1].rstrip(",")
             if re.match(r"loadsw %\S+", defs.get(lhs, "")):
                 addr = defs.get(lhs).split()[1]
