@@ -14,5 +14,7 @@ lean_lib Disco
 lean_lib DiscoProofs
 lean_lib Quic
 lean_lib QuicProofs
+lean_lib Netstack
+lean_lib NetstackProofs
 
 @[default_target] lean_lib WireguardNoiseProofs

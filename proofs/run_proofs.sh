@@ -13,39 +13,47 @@ aeneas_source=$(cd "${AENEAS_SOURCE:?set AENEAS_SOURCE to the pinned Aeneas chec
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+packages=(wireguard noise disco quic netstack)
+proof_libs=(WireguardNoiseProofs DiscoProofs QuicProofs NetstackProofs)
+extracted=(Wireguard Noise Disco Netaddr Quic Netstack)
+
 mkdir -p "$work/.deps" "$work/.lake"
 ln -s "$aeneas_source/backends/lean" "$work/.deps/aeneas"
 cp -R "$pion_source/lean/PionLean" "$pion_source/lean/PionLean.lean" "$pion_source/lean/lake-manifest.json" "$work/"
-cp -R "$proofs/lean-toolchain" "$proofs/lakefile.lean" \
-  "$proofs/WireguardNoiseProofs.lean" "$proofs/WireguardNoiseProofs" \
-  "$proofs/DiscoProofs.lean" "$proofs/DiscoProofs" \
-  "$proofs/QuicProofs.lean" "$proofs/QuicProofs" "$work/"
+cp "$proofs/lean-toolchain" "$proofs/lakefile.lean" "$work/"
+proof_sources=()
+for lib in "${proof_libs[@]}"; do
+  cp -R "$proofs/$lib.lean" "$proofs/$lib" "$work/"
+  proof_sources+=("$work/$lib.lean" "$work/$lib"/*.lean)
+done
 
-"$pionc" extract-lean --pkg wireguard --out "$work" "$repo"
-"$pionc" extract-lean --pkg noise --out "$work" "$repo"
-# Disco extraction visits Netaddr transitively, using the same package graph as the source build.
-"$pionc" extract-lean --pkg disco --out "$work" "$repo"
-"$pionc" extract-lean --pkg quic --out "$work" "$repo"
+started=$SECONDS
+# Disco also extracts the Netaddr definitions it uses.
+for pkg in "${packages[@]}"; do
+  "$pionc" extract-lean --pkg "$pkg" --out "$work" "$repo"
+done
+echo "Pion extraction took $((SECONDS - started))s"
 cd "$work"
 
-if grep -En '(^|[^[:alnum:]_])(sorry|admit|axiom|partial|partial_fixpoint|unsafe|native_decide|bv_decide)([^[:alnum:]_]|$)' \
-    WireguardNoiseProofs.lean WireguardNoiseProofs/*.lean DiscoProofs.lean DiscoProofs/*.lean \
-    QuicProofs.lean QuicProofs/*.lean \
-    Wireguard/FunsExternal.lean Noise/FunsExternal.lean Disco/FunsExternal.lean Netaddr/FunsExternal.lean \
-    Quic/FunsExternal.lean; then
-  exit 1
-fi
+externals=()
+for mod in "${extracted[@]}"; do externals+=("$mod/FunsExternal.lean"); done
+scan_status=0
+grep -En '(^|[^[:alnum:]_])(sorry|admit|axiom|partial|partial_fixpoint|unsafe|native_decide|bv_decide)([^[:alnum:]_]|$)' \
+    "${proof_sources[@]}" "${externals[@]}" || scan_status=$?
+[[ $scan_status == 1 ]] || exit 1
 
 if [[ -n ${LEAN_PACKAGES:-} ]]; then
   mkdir -p "$LEAN_PACKAGES"
   ln -s "$LEAN_PACKAGES" .lake/packages
 fi
+fetched=false
 if [[ -z ${LEAN_PACKAGES:-} || ${LEAN_FETCH_CACHE:-false} == true ]]; then
   # Pull the Mathlib imports of Aeneas and their transitive dependencies.
   modules=()
   while IFS= read -r module; do modules+=("$module"); done < <(grep -RhE --include='*.lean' --exclude-dir=.lake '^((public |private )?import )(all )?Mathlib($|\.)' \
     "$aeneas_source/backends/lean" | sed -E 's/^(public |private )?import (all )?([A-Za-z0-9_.]+).*/\3/' | sort -u)
   lake exe cache get "${modules[@]}"
+  fetched=true
 fi
 
 lake_args=()
@@ -55,7 +63,18 @@ if [[ ${LEAN_USE_PINNED_ARCHIVE:-false} == true ]]; then
   find "$aeneas_source/backends/lean/.lake/build" -type f -exec touch {} +
   lake_args+=(--old)
 fi
-time lake "${lake_args[@]}" build WireguardNoiseProofs DiscoProofs QuicProofs
+started=$SECONDS
+lake "${lake_args[@]}" build "${proof_libs[@]}"
+echo "Lake build took $((SECONDS - started))s"
+
+if [[ $fetched == true && ${LEAN_TRIM_PACKAGES:-false} == true ]]; then
+  # The cache executable and Mathlib's own tests are outside the proof build.
+  for pkg in .lake/packages/*/; do
+    rm -rf "$pkg.lake/build/bin" "${pkg}MathlibTest"
+  done
+fi
+
+started=$SECONDS
 python3 - <<'PYEOF'
 from pathlib import Path
 import re
@@ -71,6 +90,7 @@ required = {
         pong_consumes_tx pong_replay pong_derp_no_promotion cmm_requires_derp cmm_no_promotion
         ping_endpoint_accounting new_bounded step_bounded step_best_safety
     """.split()),
+    "NetstackProofs": {"udp_source_exact", "udp_length_bounded", "udp_checksum_encoding"},
     "QuicProofs": set("""
         varint_len_minimal varint_len_overflow varint_roundtrip encode_varint_injective
         decode_packet_number_window encode_packet_number_spec packet_number_roundtrip
@@ -119,3 +139,4 @@ if names != seen:
     raise SystemExit(f"Axiom audit coverage mismatch: {sorted(names ^ seen)}")
 print(f"Axiom audit passed for {len(seen)} theorems.")
 PYEOF
+echo "Axiom audit took $((SECONDS - started))s"
