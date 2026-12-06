@@ -1,0 +1,332 @@
+///| Fine rasterization in the `u8`/`u16` pipeline (`vello_cpu 0.3.0` `fine/mod.rs`,
+///| `fine/lowp/mod.rs`, `region.rs`, `coarse/depth.rs` `DepthBuffer`) for solid paints with the
+///| default blend mode.
+///|
+///| Vello's row scratch buffers are column-major (pixel `(x, y)` of a strip row at byte
+///| `(x * 4 + y) * 4`). All compositing arithmetic is per pixel and per byte, so the layout does not
+///| change any result; this port keeps the four rows of a strip row row-major (pixel `(x, y)` at
+///| byte `(y * width + x) * 4`), which turns `pack` into four `memcpy`s, and transposes the
+///| column-major coverage masks (`alpha_idx + (x - x0) * 4 + y`) into a per-row mask before calling
+///| the masked kernels. The arithmetic maps onto the W1-B kernels:
+///| - opaque fill without coverage (`copy_solid`): `simd_fill_rgba8`;
+///| - `fill::alpha_composite_solid` (`narrow(D(bg * (255 - a))) + src`): `simd_over_solid_rgba8`;
+///| - `alpha_fill::alpha_composite_solid` (`D(bg * (255 - D(a * m)) + src * m)`):
+///|   `simd_over_solid_mask_rgba8`;
+///| - `fill::alpha_composite` / `alpha_fill::alpha_composite` for layer buffers: `simd_over_rgba8`
+///|   / `simd_over_mask_rgba8`.
+
+///| Coarse per-row depth buffer (`DepthBuffer`), one entry per 128 pixels.
+struct DepthBuffer {
+  mut data : FixedArray[Int]
+  mut idx : Int
+  mut rx : Int
+  mut rw : Int
+  mut rs : Int
+  mut re : Int
+}
+
+///|
+fn DepthBuffer::new(width : Int) -> DepthBuffer {
+  DepthBuffer::{ data: FixedArray::make(div_ceil(width, 128), 0), idx: 0, rx: 0, rw: 0, rs: 0, re: 0 }
+}
+
+///| Intersects the bucket run `[start, end)` with the span `(bx, bw)` into `rx`/`rw`.
+fn DepthBuffer::set_run(self : DepthBuffer, start : Int, end : Int, bx : Int, bw : Int) -> Bool {
+  let sx = start * 128
+  let se = u16_sat_add(sx, (end - start) * 128)
+  let x = imax(sx, bx)
+  let e = imin(se, u16_sat_add(bx, bw))
+  if x < e {
+    self.rx = x
+    self.rw = e - x
+    self.rs = start
+    self.re = end
+    true
+  } else {
+    false
+  }
+}
+
+///| `next_unset_run`.
+fn DepthBuffer::next_unset(self : DepthBuffer, end : Int, bx : Int, bw : Int) -> Bool {
+  let d = self.data
+  let mut i = self.idx
+  while i < end && d[i] != 0 {
+    i += 1
+  }
+  let start = i
+  while i < end && d[i] == 0 {
+    i += 1
+  }
+  self.idx = i
+  if start == i {
+    return false
+  }
+  self.set_run(start, i, bx, bw)
+}
+
+///| `next_visible_run`.
+fn DepthBuffer::next_visible(self : DepthBuffer, end : Int, draw_id : Int, bx : Int, bw : Int) -> Bool {
+  let d = self.data
+  let mut i = self.idx
+  while i < end && d[i] > draw_id {
+    i += 1
+  }
+  let start = i
+  while i < end && d[i] <= draw_id {
+    i += 1
+  }
+  self.idx = i
+  if start == i {
+    return false
+  }
+  self.set_run(start, i, bx, bw)
+}
+
+///| `range`: sets `idx` and returns the end bucket.
+fn DepthBuffer::begin(self : DepthBuffer, x : Int, w : Int) -> Int {
+  self.idx = x / 128
+  imin(div_ceil(u16_sat_add(x, w), 128), self.data.length())
+}
+
+///| Row rasterizer (`Fine`) plus its depth buffer.
+struct Fine {
+  ///| Buffer width in pixels (a multiple of 4).
+  width : Int
+  scratch_len : Int
+  bufs : Array[FixedArray[Byte]]
+  mut depth : Int
+  pool : Array[FixedArray[Byte]]
+  mut pool_len : Int
+  db : DepthBuffer
+  ///| Per-row transposed coverage mask.
+  mask : FixedArray[Byte]
+}
+
+///|
+fn Fine::new(width : Int) -> Fine {
+  let scratch_len = width * 16
+  Fine::{
+    width,
+    scratch_len,
+    bufs: [FixedArray::make(scratch_len, b'\x00')],
+    depth: 1,
+    pool: [],
+    pool_len: 0,
+    db: DepthBuffer::new(width),
+    mask: FixedArray::make(width, b'\x00'),
+  }
+}
+
+///| Byte offset of pixel `(x, y)` of the strip row.
+fn Fine::off(self : Fine, x : Int, y : Int) -> Int {
+  (y * self.width + x) * 4
+}
+
+///| Writes row `y` of the column-major coverage at `alpha_off` for `w` pixels into `mask`.
+fn Fine::row_mask(self : Fine, alphas : FixedArray[Byte], alpha_off : Int, w : Int, y : Int) -> Unit {
+  let m = self.mask
+  let mut a = alpha_off + y
+  for i in 0..<w {
+    m[i] = alphas[a]
+    a += 4
+  }
+}
+
+///| Zeroes or fills the span `(x, w)` of all four rows of `buf`.
+fn Fine::fill_span(self : Fine, buf : FixedArray[Byte], x : Int, w : Int, rgba : UInt) -> Unit {
+  for y in 0..<4 {
+    simd_fill_rgba8(buf, self.off(x, y), w, rgba)
+  }
+}
+
+///|
+fn Fine::top(self : Fine) -> FixedArray[Byte] {
+  self.bufs[self.depth - 1]
+}
+
+///| `push_buf`: buffers taken from the pool keep their old contents (vello's pool does not
+///| clear), only the span is zeroed.
+fn Fine::push_buf(self : Fine, has_span : Bool, x : Int, w : Int) -> Unit {
+  let buf = if self.pool_len > 0 {
+    self.pool_len -= 1
+    self.pool[self.pool_len]
+  } else {
+    FixedArray::make(self.scratch_len, b'\x00')
+  }
+  if has_span {
+    let sx = imax(x, 0)
+    let se = imin(u16_sat_add(x, w), self.width)
+    if sx < se {
+      self.fill_span(buf, sx, se - sx, 0U)
+    }
+  }
+  if self.depth < self.bufs.length() {
+    self.bufs[self.depth] = buf
+  } else {
+    self.bufs.push(buf)
+  }
+  self.depth += 1
+}
+
+///|
+fn Fine::pop_buf(self : Fine) -> Unit {
+  self.depth -= 1
+  let buf = self.bufs[self.depth]
+  if self.pool_len < self.pool.length() {
+    self.pool[self.pool_len] = buf
+  } else {
+    self.pool.push(buf)
+  }
+  self.pool_len += 1
+}
+
+///| `solid_fill` / `fill_solid` on the span `(x, w)` of the top buffer.
+fn Fine::paint_fill(self : Fine, x : Int, w : Int, color : UInt, alphas : FixedArray[Byte], alpha_off : Int) -> Unit {
+  let buf = self.top()
+  if alpha_off < 0 {
+    if (color >> 24) == 255U {
+      self.fill_span(buf, x, w, color)
+    } else {
+      for y in 0..<4 {
+        simd_over_solid_rgba8(buf, self.off(x, y), w, color)
+      }
+    }
+  } else {
+    for y in 0..<4 {
+      self.row_mask(alphas, alpha_off, w, y)
+      simd_over_solid_mask_rgba8(buf, self.off(x, y), self.mask, 0, w, color)
+    }
+  }
+}
+
+///| `layer_fill` with the default blend mode and no mask.
+fn Fine::layer_fill(self : Fine, x : Int, w : Int, opacity : Float, alphas : FixedArray[Byte], alpha_off : Int) -> Unit {
+  let src = self.bufs[self.depth - 1]
+  let dst = self.bufs[self.depth - 2]
+  if opacity != f_one {
+    let m = f32_trunc_low_byte(opacity * f_255 + f_half)
+    for y in 0..<4 {
+      let off = self.off(x, y)
+      for i in off..<(off + w * 4) {
+        src[i] = (((src[i].to_int() * m + 255) >> 8) & 0xFF).to_byte()
+      }
+    }
+  }
+  for y in 0..<4 {
+    let off = self.off(x, y)
+    if alpha_off < 0 {
+      simd_over_rgba8(dst, off, src, off, w)
+    } else {
+      self.row_mask(alphas, alpha_off, w, y)
+      simd_over_mask_rgba8(dst, off, src, off, self.mask, 0, w)
+    }
+  }
+}
+
+///| `init_uncovered_range` with `TargetInit::Clear(bg)`.
+fn Fine::init_uncovered(self : Fine, x : Int, w : Int, bg : UInt) -> Unit {
+  let db = self.db
+  let end = db.begin(x, w)
+  let buf = self.top()
+  while db.next_unset(end, x, w) {
+    self.fill_span(buf, db.rx, db.rw, bg)
+  }
+}
+
+///| `rasterize_region` for every strip row, then `pack` into `target` (`width * height * 4`
+///| bytes, row-major premultiplied RGBA8).
+fn fine_rasterize(
+  fine : Fine,
+  bucketer : Bucketer,
+  alphas : FixedArray[Byte],
+  target : FixedArray[Byte],
+  width : Int,
+  height : Int,
+  bg : UInt,
+) -> Unit {
+  let row_count = imin(bucketer.num_rows, div_ceil(height, 4))
+  let span_w = div_ceil(width, 4) * 4
+  let db = fine.db
+  for row_idx in 0..<row_count {
+    let row = bucketer.rows[row_idx]
+    db.data.fill(0)
+    // Depth commands, front to back, with depth write.
+    let mut ci = row.depth_cmds.length() - 1
+    while ci >= 0 {
+      let dc = row.depth_cmds[ci]
+      let attrs = bucketer.paint_attrs[dc.attrs]
+      let bx = dc.start * 128
+      let bw = (dc.end - dc.start) * 128
+      db.idx = dc.start
+      while db.next_unset(dc.end, bx, bw) {
+        let rs = db.rs
+        let re = db.re
+        fine.paint_fill(rs * 128, (re - rs) * 128, attrs.color, alphas, -1)
+        for k in rs..<re {
+          db.data[k] = attrs.draw_id
+        }
+      }
+      ci -= 1
+    }
+    fine.init_uncovered(0, span_w, bg)
+    for cmd in row.cmds {
+      fine.run_cmd(cmd, bucketer, row, alphas)
+    }
+    fine_pack(fine.top(), fine.width, target, width, height, row_idx)
+  }
+}
+
+///| `run_cmd`.
+fn Fine::run_cmd(self : Fine, cmd : Cmd, bucketer : Bucketer, row : RowState, alphas : FixedArray[Byte]) -> Unit {
+  if cmd.kind == cmd_push_buf {
+    self.push_buf(cmd.alpha == 1, cmd.x, cmd.w)
+    return
+  }
+  if cmd.kind == cmd_pop_buf {
+    self.pop_buf()
+    return
+  }
+  // Intersect with the buffer span.
+  let sx = cmd.x
+  let se = imin(u16_sat_add(cmd.x, cmd.w), self.width)
+  if sx >= se {
+    return
+  }
+  let sw = se - sx
+  let is_paint = cmd.kind == cmd_paint_fill
+  let draw_id = if is_paint {
+    bucketer.paint_attrs[cmd.attrs].draw_id
+  } else {
+    bucketer.layer_attrs[cmd.attrs].draw_id
+  }
+  if row.can_skip_depth(sx, sw, draw_id) {
+    self.fill_cmd(cmd, is_paint, sx, sw, bucketer, alphas)
+  } else {
+    let db = self.db
+    let end = db.begin(sx, sw)
+    while db.next_visible(end, draw_id, sx, sw) {
+      // `fill_cmd` does not touch the depth iteration state.
+      self.fill_cmd(cmd, is_paint, db.rx, db.rw, bucketer, alphas)
+    }
+  }
+}
+
+///|
+fn Fine::fill_cmd(self : Fine, cmd : Cmd, is_paint : Bool, x : Int, w : Int, bucketer : Bucketer, alphas : FixedArray[Byte]) -> Unit {
+  let alpha_off = if cmd.alpha < 0 { -1 } else { cmd.alpha + (x - cmd.x) * 4 }
+  if is_paint {
+    self.paint_fill(x, w, bucketer.paint_attrs[cmd.attrs].color, alphas, alpha_off)
+  } else {
+    self.layer_fill(x, w, bucketer.layer_attrs[cmd.attrs].opacity, alphas, alpha_off)
+  }
+}
+
+///| `pack`: copies the strip row into the row-major target.
+fn fine_pack(scratch : FixedArray[Byte], buf_width : Int, target : FixedArray[Byte], width : Int, height : Int, row_idx : Int) -> Unit {
+  let y0 = row_idx * 4
+  let rows = imin(4, height - y0)
+  for y in 0..<rows {
+    scratch.blit_to(target, len=width * 4, src_offset=y * buf_width * 4, dst_offset=(y0 + y) * width * 4)
+  }
+}

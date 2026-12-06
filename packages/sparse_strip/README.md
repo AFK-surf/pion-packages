@@ -1,5 +1,51 @@
 # sparse_strip
 
-Pure Pion CPU rasterizer for 2D vector paths that uses the sparse-strip method: paths are flattened, cut into tiles, merged into strips of anti-aliased coverage and composited into premultiplied RGBA8 with the origin at the top-left corner and rows stored top to bottom. It does not depend on Folio or on any other package. It will be ported from the Rust crates `vello_cpu 0.3.0` and `vello_common 0.3.0`.
+Pure Pion CPU rasterizer for 2D vector paths: a bit-exact port of the single-threaded
+`vello_cpu 0.3.0` / `vello_common 0.3.0` pipeline in `RenderMode::OptimizeSpeed` (u8/u16 fine
+rasterization), reproducing what the Rust crates compute when built for `wasm32-unknown-unknown`
+with `+simd128` (fearless_simd `Level::WasmSimd128` lane semantics: non-fused `mul_add`,
+NaN-propagating `f32x4.min/max`, `max_precise`, saturating float-to-int conversions, wrapping
+`u16` arithmetic). Native and Wasm32 builds produce the same bytes.
 
-**Status: W0 stub.** The package holds the API shape only: nothing is implemented, every entry point returns its `Unimplemented` error, and the package is not registered in `index/`. The implementing wave will revise the API. The tests that the implementation must turn green are in [`red/`](red); they fail today and are not part of the workspace test run.
+Paths are flattened (with viewport culling and NaN rejection), tiled, turned into sparse strips of
+anti-aliased coverage, bucketed into strip-row commands (with vello's coarse depth buffer) and
+composited into premultiplied RGBA8 with the origin at the top-left corner, rows top to bottom.
+Compositing uses the W1-B `simd_*_rgba8` kernels (v128 on Wasm32).
+
+Supported: solid paints (`AlphaColor::<Srgb>::from_rgba8` semantics), the default blend mode,
+non-zero and even-odd fills, strokes (kurbo `stroke_with`, including dashes), transforms, the
+pixel-aligned rectangle fast path, clip paths and clip rectangles (non-isolated clipping), layers
+with an optional clip path and opacity, the aliasing threshold and `TargetInit::Clear(bg)`.
+Not ported: gradients, images, blend modes other than `Normal`/`SrcOver`, masks, filters, glyph
+atlases and multi-threading.
+
+The kurbo geometry (`KPoint`, `KVec2`, `KAffine`, `KRect`, `KPathEl`, `KBezPath`, `KStroke`, ...)
+and the `libm` ports live in `src/kurbo_*.pion` and `src/libm_*.pion`.
+
+## API
+
+- `RasterError` (`Unimplemented`, `InvalidSize`, `LimitExceeded`, `LayersNotPopped`), `Limits`
+  (`Limits::default()`: 64 Mi pixels), `FillRule` (`NonZero`, `EvenOdd`).
+- `RenderContext::new(width, height, limits)`: sides `1..=65532` (larger sides overflow vello's
+  tile snapping) and `width * height <= limits.max_pixels`.
+- State: `width`, `height`, `set_paint_rgba8(UInt)` / `paint_rgba8` (non-premultiplied
+  `R | G << 8 | B << 16 | A << 24`), `set_transform(KAffine)` / `transform` / `reset_transform`,
+  `set_fill_rule` / `fill_rule`, `set_stroke(KStroke)` / `stroke`,
+  `set_aliasing_threshold(Option[Int])`, `reset`.
+- Drawing: `fill_path(KBezPath)`, `stroke_path(KBezPath)`, `fill_krect(KRect)`,
+  `fill_rect(x0, y0, x1, y1)`.
+- Clipping and layers: `push_clip_path(KBezPath)`, `push_clip_rect(KRect)`, `pop_clip`,
+  `push_layer(clip : Option[KBezPath], opacity : Option[Float])`, `push_clip_layer`,
+  `push_opacity_layer(Float)`, `pop_layer`.
+- Output: `render_to_rgba8()` (transparent background) and
+  `render_to_rgba8_with_background(bg : UInt)` (non-premultiplied background colour), both
+  returning `width * height * 4` bytes of premultiplied RGBA8.
+
+## Exactness
+
+Random scene programs (polygons and curves incl. self-intersecting ones, both fill rules,
+hairlines, huge and off-canvas coordinates, NaN paths, fractional rectangles, nested clips,
+opacity and clip layers, strokes with dashes, translucent colours, canvases such as 1x1, 255x7 and
+1024x1325) are rendered by `vello_cpu 0.3.0` compiled for wasm32 `+simd128` under Node and by this
+package on native and on Wasm32; the RGBA hashes are compared scene by scene. `golden_test.pion`
+holds a few of those scenes with the Rust hashes.
