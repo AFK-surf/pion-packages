@@ -24,10 +24,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut context = DecoderContext::default();
     let decoded = image.decode(&mut context)?;
     println!(
-        "{} {} {}",
+        "{} {} {} {}",
         image.width(),
         image.height(),
-        decoded.components().len()
+        decoded.components().len(),
+        u8::from(image.has_alpha())
     );
     fs::write(&args[2], decoded.data_u8())?;
     Ok(())

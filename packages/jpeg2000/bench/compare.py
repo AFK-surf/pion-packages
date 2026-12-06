@@ -24,6 +24,9 @@ OPTION_CASES = (
     ("codestream_levels_per_component.j2k", "pdf", (64, 48)),
     ("codestream_tile_cod_fewer_levels.j2k", "pdf", (32, 24)),
     ("palette_basic.jp2", "raw", ()),
+    ("jp2_gray_alpha.jp2", "raw", ()),
+    ("jp2_alpha_whole_image.jp2", "raw", ()),
+    ("integration_cmyk.jp2", "raw", ()),
 )
 
 
@@ -36,6 +39,11 @@ def main():
     args = cli.parse_args()
     fixtures = sorted(p for p in args.fixtures.iterdir()
                       if p.suffix in (".j2k", ".jp2") and args.filter in p.name)
+    if not args.filter:
+        expected_names = set(Path(__file__).with_name("upstream-streams.txt").read_text().splitlines())
+        actual_names = {path.name for path in fixtures}
+        if actual_names != expected_names:
+            cli.error(f"upstream fixture set changed: missing {sorted(expected_names - actual_names)}, extra {sorted(actual_names - expected_names)}")
     pion = shlex.split(args.pion)
     if len(pion) == 1:
         pion[0] = str(Path(pion[0]).resolve())
@@ -71,7 +79,7 @@ def main():
             else:
                 details = (f"Rust {expected.returncode} {expected.stdout.strip()!r}, "
                            f"Pion {actual.returncode} {actual.stdout.strip()!r}")
-                errors["status or geometry"] += 1
+                errors["status, geometry or alpha"] += 1
             print(f"{case}: {details}", flush=True)
             failed += 1
     print(f"{passed}/{passed + failed} cases, {tested_bytes} matching bytes, failures {dict(errors)}")
