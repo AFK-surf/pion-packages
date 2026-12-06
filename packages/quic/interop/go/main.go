@@ -34,12 +34,14 @@ import (
 const alpn = "pion-quic-test"
 
 type scenario struct {
-	name   string
-	group  tls.CurveID
-	length int
-	loss   int
-	retry  bool
-	key    bool
+	name          string
+	group         tls.CurveID
+	length        int
+	loss          int
+	retry         bool
+	key           bool
+	initialPacket uint16
+	sendUDP       int
 }
 
 type counts struct{ attempted, dropped int }
@@ -67,10 +69,14 @@ type driver struct {
 	accepted   int
 	keyUpdated bool
 	closing    bool
-	datagram   string
-	exported   *string
-	exportErr  bool
-	streams    map[int]*streamState
+	datagram      string
+	exported      *string
+	exportErr     bool
+	streams       map[int]*streamState
+	maxTXBytes    int
+	configStatus  string
+	maxDgramSize  int
+	dgramTooLarge bool
 }
 
 func must[T any](v T, err error) T {
@@ -199,8 +205,12 @@ func (d *driver) call(command string, args ...any) {
 func (d *driver) effect(effect []string) {
 	switch effect[0] {
 	case "TX":
+		raw := must(hex.DecodeString(effect[1]))
+		if len(raw) > d.maxTXBytes {
+			d.maxTXBytes = len(raw)
+		}
 		if !d.drop(&d.sent) {
-			_, err := d.udp.Write(must(hex.DecodeString(effect[1])))
+			_, err := d.udp.Write(raw)
 			check(err)
 		}
 	case "TIMER":
@@ -218,6 +228,16 @@ func (d *driver) effect(effect []string) {
 		d.accepted = must(strconv.Atoi(effect[1]))
 	case "DATAGRAM":
 		d.datagram = effect[1]
+	case "DATAGRAM_TOO_LARGE":
+		d.dgramTooLarge = true
+	case "CONFIG_OK", "CONFIG_ERR":
+		d.configStatus = effect[0]
+	case "MAX_DATAGRAM":
+		if effect[1] == "none" {
+			d.maxDgramSize = -1
+		} else {
+			d.maxDgramSize = must(strconv.Atoi(effect[1]))
+		}
 	case "KEY":
 		d.keyUpdated = true
 	case "KEY_WAIT":
@@ -368,6 +388,82 @@ func (d *driver) transferUni() {
 	}
 }
 
+func (d *driver) queryMaxDatagramSize() int {
+	d.maxDgramSize = -2
+	d.call("MAX_DATAGRAM_SIZE")
+	if d.maxDgramSize < 0 {
+		panic("unexpected missing max_datagram_size")
+	}
+	return d.maxDgramSize
+}
+
+func (d *driver) expectDatagramTooLarge(size int) {
+	d.dgramTooLarge = false
+	d.call("DATAGRAM", hex.EncodeToString(make([]byte, size)))
+	if !d.dgramTooLarge {
+		panic(fmt.Sprintf("expected DatagramTooLarge for %d bytes", size))
+	}
+}
+
+func (d *driver) echoSizedDatagram(size, maxWire int) int {
+	raw := make([]byte, size)
+	for i := range raw {
+		raw[i] = byte(i*31 + i/251 + 5)
+	}
+	want := hex.EncodeToString(raw)
+	d.datagram = ""
+	d.dgramTooLarge = false
+	d.maxTXBytes = 0
+	d.call("DATAGRAM", want)
+	if d.dgramTooLarge {
+		panic(fmt.Sprintf("unexpected DatagramTooLarge for %d bytes", size))
+	}
+	for d.datagram == "" {
+		d.step()
+	}
+	if d.datagram != want {
+		panic(fmt.Sprintf("sized DATAGRAM echo mismatch for %d bytes", size))
+	}
+	txBytes := d.maxTXBytes
+	if txBytes <= 0 || txBytes > maxWire {
+		panic(fmt.Sprintf("wire UDP length %d out of (0, %d] for %d-byte payload", txBytes, maxWire, size))
+	}
+	return txBytes
+}
+
+func (d *driver) verifyDatagramMTU(s scenario) {
+	// Post-start mutation must be rejected as InvalidState.
+	d.configStatus = ""
+	d.call("SET_MAX_SEND_UDP", 1400)
+	if d.configStatus != "CONFIG_ERR" {
+		panic(fmt.Sprintf("%s expected CONFIG_ERR after start, got %q", s.name, d.configStatus))
+	}
+
+	budget := d.queryMaxDatagramSize()
+	d.expectDatagramTooLarge(budget + 1)
+	if s.sendUDP == 0 {
+		// Default 1200 mode: 1158B fits (20B CID reserve), 1296B (1280+16) is rejected.
+		if budget != 1158 {
+			panic(fmt.Sprintf("%s expected default max_datagram_size=1158, got %d", s.name, budget))
+		}
+		d.expectDatagramTooLarge(1296)
+		wire := d.echoSizedDatagram(budget, 1200)
+		fmt.Printf("%s DATAGRAM MTU verified against quic-go: default=%d (1296 rejected, max wire=%dB)\n",
+			s.name, budget, wire)
+		return
+	}
+
+	expectedOuter := min(s.sendUDP, 1452)
+	expectedBudget := expectedOuter - 42
+	if budget != expectedBudget || budget < 1296 {
+		panic(fmt.Sprintf("%s expected max_datagram_size=%d (outer=%d), got %d", s.name, expectedBudget, expectedOuter, budget))
+	}
+	wire1296 := d.echoSizedDatagram(1296, expectedOuter)
+	wireMax := d.echoSizedDatagram(budget, expectedOuter)
+	fmt.Printf("%s DATAGRAM MTU verified against quic-go: configured=%d effective=%d budget=%d (1296 wire=%dB, max wire=%dB)\n",
+		s.name, s.sendUDP, expectedOuter, budget, wire1296, wireMax)
+}
+
 func run(pion string, s scenario) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -388,6 +484,7 @@ func run(pion string, s scenario) {
 		Versions:                       []quic.Version{quic.Version1},
 		EnableDatagrams:                true,
 		DisablePathMTUDiscovery:        true,
+		InitialPacketSize:              s.initialPacket,
 		InitialStreamReceiveWindow:     32 * 1024,
 		MaxStreamReceiveWindow:         32 * 1024,
 		InitialConnectionReceiveWindow: 64 * 1024,
@@ -434,11 +531,20 @@ func run(pion string, s scenario) {
 	if hostVerify {
 		pinArg = "-"
 	}
-	d.call("START", group, pinArg,
+	startArgs := []any{
+		group, pinArg,
 		hex.EncodeToString(randomBytes(32)), hex.EncodeToString(randomBytes(32)),
 		hex.EncodeToString(randomBytes(64)), hex.EncodeToString(randomBytes(8)),
-		hex.EncodeToString(randomBytes(8)))
+		hex.EncodeToString(randomBytes(8)),
+	}
+	if s.sendUDP > 0 {
+		startArgs = append(startArgs, s.sendUDP)
+	}
+	d.call("START", startArgs...)
 	d.expectExportError()
+	if s.initialPacket > 0 && d.maxTXBytes != 1200 {
+		panic(fmt.Sprintf("expected Initial packet size 1200, got %d", d.maxTXBytes))
+	}
 	verified := false
 	for !d.confirmed {
 		d.step()
@@ -492,6 +598,9 @@ func run(pion string, s scenario) {
 		panic("DATAGRAM echo mismatch")
 	}
 	fmt.Printf("%s DATAGRAM byte-exact echo\n", s.name)
+	if s.initialPacket > 0 {
+		d.verifyDatagramMTU(s)
+	}
 	if s.key {
 		d.transferUni()
 		fmt.Printf("%s uni streams byte-exact: 8192 bytes in each direction\n", s.name)
@@ -536,10 +645,13 @@ func main() {
 		{name: "hybrid", group: tls.X25519MLKEM768, length: 16384},
 		{name: "loss", group: tls.X25519, length: 1024 * 1024, loss: 10},
 		{name: "retry", group: tls.X25519MLKEM768, length: 16384, retry: true},
+		{name: "datagram_mtu_default", group: tls.X25519, length: 16384, initialPacket: 1452},
+		{name: "datagram_mtu_clamped", group: tls.X25519, length: 16384, initialPacket: 1452, sendUDP: 1500},
+		{name: "datagram_mtu_1360", group: tls.X25519, length: 16384, initialPacket: 1452, sendUDP: 1360},
 	}
 	ran := false
 	for _, s := range scenarios {
-		if *only == "" || *only == s.name {
+		if *only == "" || *only == s.name || (*only == "datagram_mtu" && strings.HasPrefix(s.name, "datagram_mtu")) {
 			run(*pion, s)
 			ran = true
 		}

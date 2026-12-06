@@ -1,5 +1,29 @@
 ///| QUIC long and short packet construction, scheduling, and datagram coalescing.
-let send_mtu : Int = 1200
+let min_send_udp_payload_size : Int = 1200
+let max_send_udp_payload_limit : Int = 1500
+let max_cid_length : Int = 20
+let max_pn_length : Int = 4
+let aead_tag_length : Int = 16
+let datagram_type_length : Int = 1
+
+fn QuicClient::effective_send_udp_payload_size(self : QuicClient) -> Int {
+  let peer_limit = match self.peer {
+    Some(p) => {
+      let clamped = min_u64(p.max_udp_payload_size, max_send_udp_payload_limit.to_int64().to_uint64())
+      max_i64(min_send_udp_payload_size.to_int64(), clamped.to_int64()).to_int()
+    }
+    None => self.max_send_udp_payload_size
+  }
+  if self.max_send_udp_payload_size < peer_limit {
+    self.max_send_udp_payload_size
+  } else {
+    peer_limit
+  }
+}
+
+fn QuicClient::space_send_mtu(self : QuicClient, index : Int) -> Int {
+  if index < 2 { min_send_udp_payload_size } else { self.effective_send_udp_payload_size() }
+}
 
 fn QuicClient::header_prefix_size(self : QuicClient, index : Int) -> Int {
   let dst = self.ids.destination.length()
@@ -25,8 +49,9 @@ fn QuicClient::seal(self : QuicClient, index : Int, frames : Bytes, pad_to_mtu :
   let (truncated, pn_len) = encode_packet_number(pn, space.largest_acked)?
   let prefix = self.header_prefix_size(index)
   let overhead = prefix + pn_len + 16
-  if overhead + frames.length() > send_mtu { return Err(QuicError::BufferTooSmall) }
-  let min_payload = if index == 0 || pad_to_mtu { send_mtu - overhead } else { 4 - pn_len }
+  let mtu = self.space_send_mtu(index)
+  if overhead + frames.length() > mtu { return Err(QuicError::BufferTooSmall) }
+  let min_payload = if index == 0 || pad_to_mtu { min_send_udp_payload_size - overhead } else { 4 - pn_len }
   let payload = if frames.length() >= min_payload {
     frames
   } else {
@@ -71,16 +96,49 @@ pub fn QuicClient::ping(self : QuicClient) -> Result[Unit, QuicClientError] {
   Ok(())
 }
 
+///| Configure the caller's maximum outgoing UDP payload size (`1200..=1500`, default `1200`).
+///| Must be called before `start`. Bounded within default minimum congestion window without DPLPMTUD;
+///| effective 1-RTT packet size is `min(configured, peer.max_udp_payload_size)`.
+pub fn QuicClient::set_max_send_udp_payload_size(self : QuicClient, size : Int) -> Result[Unit, QuicClientError] {
+  if size < min_send_udp_payload_size || size > max_send_udp_payload_limit {
+    return Err(QuicClientError::InvalidConfig)
+  }
+  if self.started || self.closed { return Err(QuicClientError::InvalidState) }
+  self.max_send_udp_payload_size = size
+  Ok(())
+}
+
+///| Conservative maximum DATAGRAM application payload size in bytes for the configured send limit
+///| and peer limits (reserving worst-case 20B DCID, 4B PN, 16B AEAD tag, and 1B 0x30 type),
+///| or `None` before handshake completion, after close, or without peer DATAGRAM support.
+pub fn QuicClient::max_datagram_size(self : QuicClient) -> Option[Int] {
+  if !self.connected || self.closed { return None }
+  let peer = match self.peer {
+    Some(p) => p
+    None => return None
+  }
+  let frame_limit = match peer.max_datagram_frame_size {
+    Some(n) => n
+    None => return None
+  }
+  if frame_limit == 0UL { return None }
+  let by_frame_u64 = frame_limit - 1UL
+  let overhead = 1 + max_cid_length + max_pn_length + aead_tag_length + datagram_type_length
+  let by_packet = self.space_send_mtu(2) - overhead
+  if by_packet < 0 { return None }
+  let by_packet_u64 = by_packet.to_int64().to_uint64()
+  Some((if by_frame_u64 < by_packet_u64 { by_frame_u64 } else { by_packet_u64 }).to_int())
+}
+
 ///| Queue one unreliable DATAGRAM. Limits apply to the complete encoded frame.
 pub fn QuicClient::send_datagram(self : QuicClient, data : Bytes) -> Result[Unit, QuicClientError] {
   if !self.connected || self.closed { return Err(QuicClientError::InvalidState) }
-  let limit = match self.peer {
-    Some(p) => match p.max_datagram_frame_size { Some(n) => n; None => 0UL }
-    None => 0UL
+  let max_payload = match self.max_datagram_size() {
+    Some(n) => n
+    None => return Err(QuicClientError::DatagramTooLarge)
   }
   let length = data.length()
-  // A lengthless DATAGRAM goes last in its packet. Reserve the full PN width.
-  if length >= send_mtu - 21 - 20 || (length.to_int64().to_uint64() + 1UL) > limit {
+  if length > max_payload {
     return Err(QuicClientError::DatagramTooLarge)
   }
   if self.streams.datagrams_queued >= 64 { return Err(QuicClientError::WouldBlock) }
@@ -96,13 +154,50 @@ fn frame_eliciting(frame : Frame) -> Bool {
   }
 }
 
+fn QuicClient::packet_wire_size_for_len(
+  self : QuicClient,
+  index : Int,
+  pad_to_mtu : Bool,
+  frame_len : Int,
+) -> Result[Int, QuicError] {
+  let space = self.spaces[index]
+  let (_, pn_len) = encode_packet_number(space.next_pn, space.largest_acked)?
+  let overhead = self.header_prefix_size(index) + pn_len + aead_tag_length
+  let min_payload = if index == 0 || pad_to_mtu {
+    min_send_udp_payload_size - overhead
+  } else {
+    4 - pn_len
+  }
+  let payload_len = if frame_len >= min_payload { frame_len } else { min_payload }
+  Ok(overhead + payload_len)
+}
+
+fn QuicClient::packet_wire_size(self : QuicClient, index : Int, frame : Frame) -> Result[Int, QuicError] {
+  let frame_len = frame_encoded_len(frame, false)?
+  self.packet_wire_size_for_len(index, frame is Frame::PathResponse(_), frame_len)
+}
+
 fn QuicClient::make_packet(self : QuicClient, index : Int) -> Result[Option[Bytes], QuicError] {
   let space = self.spaces[index]
   let tx = self.keys[index].tx
   if space.retired || tx.current is None { return Ok(None) }
   let probing = self.probes > 0 && self.probe_space == index
-  let can_send = probing || (self.cc.can_send(send_mtu.to_int64()) && (index < 2 || self.now >= self.pace_at))
-  let mut queued = if can_send { space.peek() } else { None }
+  let peeked = space.peek()
+  let mut cost = 0
+  let can_send = if probing {
+    true
+  } else if index == 2 && self.now < self.pace_at {
+    false
+  } else {
+    match peeked {
+      Some(item) => {
+        cost = self.packet_wire_size(index, item.frame)?
+        self.cc.can_send(cost.to_int64())
+      }
+      None => false
+    }
+  }
+  let mut queued = if can_send { peeked } else { None }
   let mut probe_ping = probing && queued is None
   let ack_due = match space.history.deadline { Some(due) => self.now >= due; None => false }
   if queued is None && !probe_ping && !ack_due { return Ok(None) }
@@ -111,13 +206,22 @@ fn QuicClient::make_packet(self : QuicClient, index : Int) -> Result[Option[Byte
   if queued is Some(item) { data = encode_frame(item.frame)? }
   else if probe_ping { data = encode_frame(Frame::Ping)? }
 
+  let mut padded_response = queued is Some(item) && item.frame is Frame::PathResponse(_)
   let mut send_ack = false
   let (_, pn_len) = encode_packet_number(space.next_pn, space.largest_acked)?
-  let max_frame_bytes = send_mtu - self.header_prefix_size(index) - pn_len - 16
+  let mtu = self.space_send_mtu(index)
+  let max_frame_bytes = mtu - self.header_prefix_size(index) - pn_len - aead_tag_length
   if space.history.pending > 0 {
     let exponent = self.local.ack_delay_exponent.to_int64().to_int()
     let ack = encode_frame(space.history.frame(self.now, exponent, index == 2))?
-    if ack.length() + data.length() <= max_frame_bytes {
+    let ack_fits_mtu = ack.length() + data.length() <= max_frame_bytes
+    let ack_fits_cwnd = if probing || queued is None {
+      true
+    } else {
+      let combined_cost = self.packet_wire_size_for_len(index, padded_response, ack.length() + data.length())?
+      self.cc.can_send(combined_cost.to_int64())
+    }
+    if ack_fits_mtu && ack_fits_cwnd {
       data = ack.concat(data)
       send_ack = true
     } else if ack_due && ack.length() <= max_frame_bytes {
@@ -125,11 +229,11 @@ fn QuicClient::make_packet(self : QuicClient, index : Int) -> Result[Option[Byte
       send_ack = true
       queued = None
       probe_ping = false
+      padded_response = false
     }
   }
   if data.length() == 0 { return Ok(None) }
   let pn = space.next_pn
-  let padded_response = queued is Some(item) && item.frame is Frame::PathResponse(_)
   let packet = self.seal(index, data, padded_response)?
   if send_ack {
     space.history.pending = 0
@@ -176,7 +280,8 @@ fn QuicClient::flush(self : QuicClient, out : Array[QuicEvent]) -> Unit {
     while !self.closed {
       match self.make_packet(i) {
         Ok(Some(packet)) => {
-          if datagram.length() > 0 && (last_level >= i || datagram.length() + packet.length() > send_mtu) {
+          let mtu = self.space_send_mtu(i)
+          if datagram.length() > 0 && (last_level >= i || datagram.length() + packet.length() > mtu) {
             out.push(QuicEvent::SendDatagram(datagram))
             datagram = Bytes::new(0)
           }

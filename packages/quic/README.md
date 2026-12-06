@@ -33,16 +33,20 @@ state (RFC 9000), loss recovery and NewReno (RFC 9002), and unreliable datagrams
   delivered byte, also those discarded after a reset). Set nonzero initial receive windows and stream counts in the
   local transport parameters to accept application data and peer streams.
 - `send_datagram` queues one message within the negotiated frame limit and the
-  packet budget. DATAGRAM delivery is independent of stream flow control.
+  current `max_datagram_size()` packet budget (`None` until the handshake
+  completes or when the peer does not enable DATAGRAM). DATAGRAM delivery is
+  independent of stream flow control.
   `HandshakeConfirmed` marks the end of Handshake key use. `update_keys` is
   available after a packet from the current 1-RTT transmit phase is acknowledged.
 - Process the output of `close` to send an application CONNECTION_CLOSE.
   `abort` disposes of TLS and packet keys immediately.
 
 Applications supply socket I/O, path selection and certificate policy. The
-client uses QUIC v1 with Initial, Handshake and 1-RTT keys and a 1200-byte send
-budget. 0-RTT, active path migration, ECN processing, and MTU discovery are outside
-this client API. Packet AEAD uses `crypto_accel` for AES-GCM acceleration on
+client uses QUIC v1 with Initial, Handshake and 1-RTT keys, 1200-byte Initial
+packets, and a configurable 1-RTT send UDP payload budget via
+`set_max_send_udp_payload_size` (called before `start`; default `1200`, allowed
+`1200..=1500`, clamped to the peer's `max_udp_payload_size`). 0-RTT, active path migration, ECN
+processing, and MTU discovery are outside this client API. Packet AEAD uses `crypto_accel` for AES-GCM acceleration on
 supported x86-64 and AArch64 CPUs, with a pure Pion fallback on Wasm32 and CPUs
 without the required instructions. Header protection and the connection engine
 use Pion.
@@ -74,9 +78,9 @@ localhost UDP on Linux, with `pionc` on PATH:
 Both harnesses drive the same Pion client and check X25519 and X25519MLKEM768 with
 ALPN, concurrent byte-exact echoes of 1 MiB per stream, flow control,
 unidirectional streams, DATAGRAM, seeded UDP loss in both directions, Retry, a
-peer-observed Key Update followed by more data, and graceful close. Pass
-`-scenario` (quic-go) or `--scenario` (aioquic) with `classic`, `hybrid`, `loss` or
-`retry` for a single run. CI runs the quic-go `classic` scenario on every change.
+peer-observed Key Update followed by more data, and graceful close. Pass `-scenario` (quic-go) or `--scenario` (aioquic) with
+`classic`, `hybrid`, `loss` or `retry` for a single run (plus `datagram_mtu` on
+quic-go). CI runs the quic-go `classic` scenario on every change.
 
 ## Benchmarks
 
