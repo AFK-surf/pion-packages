@@ -51,6 +51,13 @@
 ### 1.6 原生代码边界
 - `packages/crypto_accel` 是唯一允许链接 C 源码的包。无状态 SIMD 内核只能列在具体受支持的原生 `[link.<target>]` 节中。通用链接节和 Wasm32 使用纯 Pion 路径。
 
+### 1.7 Folio 包组（`packages/folio*` 及 `jpeg` / `jpeg2000` / `ccitt` / `jbig2` / `sparse_strip`）
+- **`red/` 目录**：`packages/<name>/red/` 是不属于根 workspace 的独立包（依赖 `..`），存放实现前必须 **FAIL** 的 Red 测试；根目录 `pionc test` 不运行它，`pionc fmt --check .` 仍覆盖它。
+- **门禁**：`sh scripts/check_folio_red.sh` 要求每个 red 包可编译、每条 red 测试 `ok` 为 `false`，且实际运行的测试 ID 与 `scripts/folio_red_expected.txt` 完全一致（改名、增删都会被拦下）。
+- **毕业**：实现让某条 red 测试通过后，同一提交内把它移入包内 `*_test.pion`、删除 `scripts/folio_red_expected.txt` 中对应行；`red/` 清空后删除该目录。严禁为了保持 Red 而弱化断言，也严禁让已通过的测试留在 `red/`。
+- **浮点常量写位模式**：Folio 包组中的浮点常量一律写成 IEEE 754 位模式（`Double::from_bits(0x3FF0000000000000L)`，注释写出数值），不写十进制字面量；测试比较用 `to_bits()`。
+- **依赖只向外流**：Folio 包组及其 `red/`、`wasm_smoke/` 只允许依赖本仓 `packages/` 内的包，严禁依赖 `AFK-surf/invar` 或任何仓外来源；包间方向以 `scripts/check_folio_deps.py` 的白名单为准（如 `folio_syntax` 仅依赖 `flate` + `crypto`，`folio_text` 的依赖闭包不含图像解码、光栅与 ICC 包）。改依赖方向须同步改该脚本。
+
 ## 2. 仓库结构
 
 ```text
@@ -65,6 +72,9 @@ packages/<name>/        # 独立 Pion 包（含 pion.toml, src/, *_test.pion, be
 scripts/verify.sh       # 统一快检脚本（fmt / check / test / git status）
 scripts/bench_compare.py# 零依赖 Python 3 头对头基准与 SHA-256 校验框架
 scripts/gen_catalog.py  # 零依赖 Python 3 catalog.json 生成 / 校验与 skill 速查表输出
+scripts/check_fixture_budget.py # 包内测试夹具体积预算门禁
+scripts/check_folio_deps.py     # Folio 包组依赖方向与零 invar / 零仓外依赖门禁
+scripts/check_folio_red.sh      # Folio red 测试门禁（判定逻辑 scripts/folio_red_verdict.py，ID 清单 scripts/folio_red_expected.txt）
 ```
 
 ## 3. 常用验证命令
@@ -74,4 +84,7 @@ sh scripts/verify.sh                     # 全仓快检（fmt / check / test / c
 sh scripts/verify.sh packages/<name>     # 单包快检
 python3 scripts/bench_compare.py --help  # 查看头对头基准框架参数
 python3 scripts/gen_catalog.py           # 重新生成 catalog.json（--check 校验一致，--skill-md 输出分组速查表）
+python3 scripts/check_folio_deps.py      # Folio 包组依赖方向检查
+sh scripts/check_folio_red.sh            # Folio red 测试门禁（需 PIONC 或 PATH 中的 pionc）
+python3 scripts/test_folio_checks.py     # 上述两个门禁判定逻辑的回归测试
 ```
