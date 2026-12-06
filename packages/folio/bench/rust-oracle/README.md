@@ -62,7 +62,13 @@ ABI call only (request copy, parse or render, response frame), not file reading
 or hashing. `--repeat N` renders the page range N times in one process, still
 with a fresh `RenderCache` per render; only the first iteration prints page lines.
 
-Goldens are per target: the native x86-64 build and the wasm32 `+simd128`
+The pinned product crate predates the fix that makes fat LTO effective for
+the wasm (see `monoid-pdf-wasm/PROVENANCE.md`): the wasm built from it is the
+product artifact of that commit, without LTO, while the native CLI (a `bin`)
+does get fat LTO. Hashes are unaffected; re-pin before freezing size or
+timing baselines.
+
+Goldens (in `../goldens/`) are per target: the native x86-64 build and the wasm32 `+simd128`
 build are separate references and are not expected to agree on every page
 (different SIMD code paths in the dependencies).
 

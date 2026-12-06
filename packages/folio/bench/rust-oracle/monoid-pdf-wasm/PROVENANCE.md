@@ -16,6 +16,19 @@ They are the product reference for Folio: do not edit them. To move the
 reference to a newer product commit, replace all four files together, update
 this table and `../Cargo.lock`, and regenerate every golden.
 
+## Known difference from the fixed product build
+
+This copy predates a product fix. At the pinned commit the crate declares
+`crate-type = ["cdylib", "rlib"]`, and cargo then does not apply the profile's
+`lto = "fat"` (the rustc command has no `-C lto`; the wasm is linked from
+per-crate objects). The product is changing to `crate-type = ["cdylib"]`,
+which enables fat LTO and gives a smaller wasm. Page hashes do not depend on
+it: a fat-LTO build of these sources produced the same 156 page hashes as the
+build from this copy. Size and timing do. Once the fix is merged, re-pin this
+directory to the fixed commit (all four files, this table, `../Cargo.lock`)
+and re-measure sizes and timings against the new wasm; do not edit the copied
+files by hand.
+
 The only dependency is `hayro 0.9.0` (MIT OR Apache-2.0) with its default
 features; upstream release source:
 <https://github.com/LaurenzV/hayro/tree/3f3825c3e50bb41ed6ec6c3f4b6007978bd13def>.
