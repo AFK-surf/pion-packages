@@ -4064,3 +4064,42 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | St
 | `go` | 313.977 | 271.500 | 326.293 | 313976.87 | 8.12 MiB | 1.00x (baseline) |
 
 _SHA-256 verified identical across all implementations and rounds: `035ac5287f2b29a4f2adc7ab8f0e6dd23f84bc288cf5d6f04266d65707114437`._
+
+## Folio W1 (pure-vector pages) vs hayro 0.9.0
+
+First measurements, not yet a gate result: one run of 1 warm-up + 5 rounds on a shared Linux x86-64 host
+(AMD Ryzen 7 PRO 8845HS, load average 11–15 during the run), each sample one process pinned with `taskset` to one
+core, engines rotated every round, no A/A noise floor yet. Driver: `packages/folio/cli/bench/bench_w1.py`.
+Rust: the product worker (`packages/folio/bench/rust-oracle`, Rust 1.95.0, wasm `+simd128` + `wasm-opt -Oz`,
+native `opt-level = "z"` and `opt-level = 3`). Folio: `packages/folio/cli` built with pionc 2a516be `--release`.
+Node 24.22.1. Correctness: every sample's RGBA SHA-256 equals its engine's golden (Folio native and wasm32 both
+equal the wasm32 golden), 0 mismatches. Pages: `vector_paths`, `path_rendering_16`, `integration_coat_of_arms`,
+`page_rotation_90`, `cropbox_rotate_2page` page 1, each at long edge 256 / 1024 / 4096 px (15 scenarios).
+
+Sum over the 15 scenarios of the median render time (ms; cold = first render in a fresh process, steady =
+median of renders 2–10 in the same process):
+
+| Engine | Cold | Steady |
+| --- | ---: | ---: |
+| Rust wasm32 (product) | 1801.5 | 402.1 |
+| Folio wasm32 | 1551.2 (0.86x) | 613.9 (1.53x) |
+| Rust native `opt-level = "z"` | 629.1 | 509.4 |
+| Rust native `opt-level = 3` | 467.0 | 320.1 |
+| Folio native | 1005.9 (1.60x oz, 2.15x o3) | 790.8 (1.55x oz, 2.47x o3) |
+
+Per scenario, Folio wasm32 steady state ranges from 0.38x to 2.80x of Rust (worst: `integration_coat_of_arms`
+at 256 px); Folio native steady state ranges from 1.00x to 10.1x of Rust `opt-level = 3`.
+
+Wasm32 size (bytes; Rust includes fonts, CMaps and image codecs that Folio W1 does not have yet, so this is not a
+same-capability comparison):
+
+| Artifact | Raw | gzip -9 | Brotli q11 |
+| --- | ---: | ---: | ---: |
+| Rust `pdf-worker.wasm` | 3,115,887 | 1,505,078 | 1,247,334 |
+| Folio `folio-cli.wasm` | 264,223 | 100,212 | 81,427 |
+| `pion_wasm_rt_web.mjs` (needed by Folio) | 56,694 | 14,310 | 12,818 |
+
+Wasm32 start-up (median): compile 13.6 ms (Rust) vs 2.1 ms (Folio), instantiate 1.2 ms vs 1.6 ms. Linear memory
+high-water mark over the 15 scenarios: 1,902 vs 2,468 pages; Folio uses more pages than Rust in 6 scenarios
+(the 4096 px renders of `vector_paths`, `path_rendering_16`, `integration_coat_of_arms` and `page_rotation_90`,
+and `integration_coat_of_arms` at 256 and 1024 px) and fewer in the other 9.
