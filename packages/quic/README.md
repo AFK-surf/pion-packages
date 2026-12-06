@@ -27,7 +27,10 @@ state (RFC 9000), loss recovery and NewReno (RFC 9002), and unreliable datagrams
   for argument limits and context semantics. `write_stream` returns the accepted prefix length and queues FIN only if it
   accepted all supplied bytes. Retry an unaccepted suffix after `Writable`.
   Receiving `StreamData` releases receive credit as the bytes are handed to the
-  application. Set nonzero initial receive windows and stream counts in the
+  application, unless `defer_receive_credit` was called before `start`: then the
+  stream and connection windows reopen only as `release_stream_credit` returns
+  delivered bytes, so a slow reader bounds what the peer may send (release every
+  delivered byte, also those discarded after a reset). Set nonzero initial receive windows and stream counts in the
   local transport parameters to accept application data and peer streams.
 - `send_datagram` queues one message within the negotiated frame limit and the
   packet budget. DATAGRAM delivery is independent of stream flow control.
