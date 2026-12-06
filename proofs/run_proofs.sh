@@ -13,9 +13,10 @@ aeneas_source=$(cd "${AENEAS_SOURCE:?set AENEAS_SOURCE to the pinned Aeneas chec
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-packages=(wireguard noise disco quic netstack)
-proof_libs=(WireguardNoiseProofs DiscoProofs QuicProofs NetstackProofs)
-extracted=(Wireguard Noise Disco Netaddr Quic Netstack)
+# Extract http3 (and its Quic varint subset) before full quic so full Quic is kept.
+packages=(wireguard noise disco huffman http3 quic netstack)
+proof_libs=(WireguardNoiseProofs DiscoProofs QuicProofs NetstackProofs Http3Proofs)
+extracted=(Wireguard Noise Disco Netaddr Quic Netstack Huffman Http3)
 
 mkdir -p "$work/.deps" "$work/.lake"
 ln -s "$aeneas_source/backends/lean" "$work/.deps/aeneas"
@@ -91,6 +92,15 @@ required = {
         ping_endpoint_accounting new_bounded step_bounded step_best_safety
     """.split()),
     "NetstackProofs": {"udp_source_exact", "udp_length_bounded", "udp_checksum_encoding"},
+    "Http3Proofs": {
+        "field_section_bounds",
+        "qpack_static_table_length",
+        "static_index_valid",
+        "settings_unique",
+        "request_quarter_id_roundtrip",
+        "quarter_id_stream_roundtrip",
+        "request_quarter_id_invalid",
+    },
     "QuicProofs": set("""
         varint_len_minimal varint_len_overflow varint_roundtrip encode_varint_injective
         decode_packet_number_window encode_packet_number_spec packet_number_roundtrip

@@ -1,0 +1,358 @@
+///| RFC 9204 Static QPACK Encoder/Decoder (zero dynamic table, zero blocked streams)
+///| and RFC 9114 §4.2/§4.3 & RFC 9220 Header Semantics Validation.
+
+import "huffman"
+
+///| Checked RFC 9114 / RFC 9204 field section accounting (`name_len + value_len + 32`).
+#verify
+pub fn field_section_add_size(
+  cur_size : Int,
+  name_len : Int,
+  val_len : Int,
+  max_size : Int,
+  cur_count : Int,
+  max_count : Int,
+) -> Result[(Int, Int), H3Error] {
+  if cur_size < 0 || name_len < 0 || val_len < 0 || max_size < 0 || cur_count < 0 || max_count < 0 {
+    return Err(H3Error::LimitExceeded("negative header accounting bound"))
+  }
+  if cur_count >= max_count {
+    return Err(H3Error::LimitExceeded("max header field count exceeded"))
+  }
+  if name_len > 2147483647 - 32 || val_len > 2147483647 - 32 - name_len {
+    return Err(H3Error::LimitExceeded("header field size overflow"))
+  }
+  let entry_size = name_len + val_len + 32
+  if cur_size > max_size - entry_size {
+    return Err(H3Error::LimitExceeded("max field section size exceeded"))
+  }
+  Ok((cur_size + entry_size, cur_count + 1))
+}
+
+///| Encode an RFC 9204 §4.1.1 / RFC 7541 §5.1 prefixed integer into `out`.
+fn write_prefixed_int(out : Array[Byte], prefix_bits : Int, prefix_mask : Int, value : Int) -> Unit {
+  let max_p = (1 << prefix_bits) - 1
+  if value < max_p {
+    out.push((prefix_mask | value).to_byte())
+    return
+  }
+  out.push((prefix_mask | max_p).to_byte())
+  let mut rem = value - max_p
+  while rem >= 128 {
+    out.push(((rem & 0x7F) | 0x80).to_byte())
+    rem = rem >> 7
+  }
+  out.push(rem.to_byte())
+}
+
+///| Decode an RFC 9204 §4.1.1 prefixed integer from `data[offset..end]`; returns `(value, next_offset)`.
+fn read_prefixed_int(data : Bytes, offset : Int, end : Int, prefix_bits : Int) -> Result[(UInt64, Int), H3Error] {
+  if offset >= end {
+    return Err(H3Error::QpackError(qpack_decompression_failed, "truncated QPACK integer"))
+  }
+  let max_p = (1 << prefix_bits) - 1
+  let first = data[offset].to_int() & 0xFF
+  let low = first & max_p
+  let mut pos = offset + 1
+  if low < max_p {
+    return Ok((low.to_int64().to_uint64(), pos))
+  }
+  let mut acc = max_p.to_int64().to_uint64()
+  let mut shift = 0
+  let mut cont = 0
+  while true {
+    if pos >= end {
+      return Err(H3Error::QpackError(qpack_decompression_failed, "truncated QPACK integer continuation"))
+    }
+    if cont >= 9 || shift >= 63 {
+      return Err(H3Error::QpackError(qpack_decompression_failed, "QPACK integer overflow"))
+    }
+    let b = data[pos].to_int() & 0xFF
+    pos = pos + 1
+    let chunk = (b & 0x7F).to_int64().to_uint64()
+    if shift >= 56 && chunk > (0xFFFFFFFFFFFFFFFFUL >> shift) {
+      return Err(H3Error::QpackError(qpack_decompression_failed, "QPACK integer 64-bit overflow"))
+    }
+    let add = chunk << shift
+    if acc > 0xFFFFFFFFFFFFFFFFUL - add {
+      return Err(H3Error::QpackError(qpack_decompression_failed, "QPACK integer sum overflow"))
+    }
+    acc = acc + add
+    shift = shift + 7
+    cont = cont + 1
+    if (b & 0x80) == 0 {
+      return Ok((acc, pos))
+    }
+  }
+  Err(H3Error::QpackError(qpack_decompression_failed, "QPACK integer unreachable"))
+}
+
+///| Write a QPACK string literal (with optional Huffman compression when strictly shorter).
+fn write_qpack_string(
+  out : Array[Byte],
+  prefix_bits : Int,
+  prefix_mask : Int,
+  s : String,
+  use_huffman : Bool,
+  huff_tbl : ImmArray[UInt64],
+) -> Unit {
+  let raw = s.to_bytes()
+  let rlen = raw.length()
+  let hbit = 1 << prefix_bits
+  if use_huffman && rlen > 1 {
+    let mut scratch = Bytes::new(rlen)
+    let hlen = huffman::huffman_encode_if_shorter(raw, mut scratch, 0, huff_tbl)
+    if hlen > 0 && hlen < rlen {
+      write_prefixed_int(out, prefix_bits, prefix_mask | hbit, hlen)
+      let mut i = 0
+      while i < hlen {
+        out.push(scratch[i])
+        i = i + 1
+      }
+      return
+    }
+  }
+  write_prefixed_int(out, prefix_bits, prefix_mask, rlen)
+  let mut i = 0
+  while i < rlen {
+    out.push(raw[i])
+    i = i + 1
+  }
+}
+
+///| Static-only QPACK encoder (RFC 9204).
+pub struct QpackEncoder {
+  pub use_huffman : Bool
+  huff_tbl : ImmArray[UInt64]
+  static_tbl : ImmArray[StaticEntry]
+}
+
+///|
+pub fn QpackEncoder::new(use_huffman : Bool) -> QpackEncoder {
+  QpackEncoder::{
+    use_huffman: use_huffman,
+    huff_tbl: huffman::huffman_table(),
+    static_tbl: qpack_static_table(),
+  }
+}
+
+///| Encode a header list using RFC 9204 static table + literal strings (Required Insert Count = 0).
+pub fn QpackEncoder::encode(self : QpackEncoder, headers : Array[HeaderField]) -> Bytes {
+  let out : Array[Byte] = []
+  // Encoded Field Section Prefix: Required Insert Count = 0, Delta Base = 0.
+  out.push(0.to_byte())
+  out.push(0.to_byte())
+  for h in headers {
+    let sens = if h.sensitive { 0x20 } else { 0x00 }
+    if !h.sensitive {
+      let exact = qpack_static_find_exact(self.static_tbl, h.name, h.value)
+      if exact >= 0 {
+        // 6.1 Indexed Field Line: 1 | T=1 | Index(6+)
+        write_prefixed_int(out, 6, 0xC0, exact)
+        continue
+      }
+    }
+    let name_idx = qpack_static_find_name(self.static_tbl, h.name)
+    if name_idx >= 0 {
+      // 6.2 Literal Field Line With Name Reference: 01 | N | T=1 | Name Index(4+)
+      write_prefixed_int(out, 4, 0x50 | sens, name_idx)
+      write_qpack_string(out, 7, 0x00, h.value, self.use_huffman, self.huff_tbl)
+    } else {
+      // 6.4 Literal Field Line With Literal Name: 001 | N | H | Name Length(3+)
+      let nsens = if h.sensitive { 0x10 } else { 0x00 }
+      write_qpack_string(out, 3, 0x20 | nsens, h.name, self.use_huffman, self.huff_tbl)
+      write_qpack_string(out, 7, 0x00, h.value, self.use_huffman, self.huff_tbl)
+    }
+  }
+  let mut res = Bytes::new(out.length())
+  let mut i = 0
+  while i < out.length() {
+    res[i] = out[i]
+    i = i + 1
+  }
+  res
+}
+
+///| Static-only QPACK decoder with shared Huffman LUT and strict RFC 9204 bounds.
+pub struct QpackDecoder {
+  pub max_field_section_size : Int
+  pub max_header_fields : Int
+  pub max_compressed_bytes : Int
+  huff : huffman::HuffDecodeTables
+  static_tbl : ImmArray[StaticEntry]
+}
+
+///|
+pub fn QpackDecoder::new(
+  max_field_section_size : Int,
+  max_header_fields : Int,
+  max_compressed_bytes : Int,
+) -> QpackDecoder {
+  QpackDecoder::{
+    max_field_section_size: max_field_section_size,
+    max_header_fields: max_header_fields,
+    max_compressed_bytes: max_compressed_bytes,
+    huff: huffman::HuffDecodeTables::new(),
+    static_tbl: qpack_static_table(),
+  }
+}
+
+fn QpackDecoder::read_string(
+  self : QpackDecoder,
+  data : Bytes,
+  offset : Int,
+  end : Int,
+  prefix_bits : Int,
+  max_decoded : Int,
+) -> Result[(String, Int), H3Error] {
+  if offset >= end {
+    return Err(H3Error::QpackError(qpack_decompression_failed, "truncated QPACK string"))
+  }
+  let huff = (data[offset].to_int() & (1 << prefix_bits)) != 0
+  let (slen64, start) = read_prefixed_int(data, offset, end, prefix_bits)?
+  let rem = (end - start).to_int64().to_uint64()
+  if slen64 > rem || slen64 > 2147483647UL {
+    return Err(H3Error::QpackError(qpack_decompression_failed, "QPACK string extends past block"))
+  }
+  let slen = slen64.to_int()
+  if !huff {
+    if slen > max_decoded {
+      return Err(H3Error::LimitExceeded("QPACK string exceeds field section limit"))
+    }
+    return Ok((copy_slice(data, start, slen).to_string(), start + slen))
+  }
+  if slen == 0 {
+    return Ok(("", start))
+  }
+  match huffman::huffman_decode_slice_with(data, start, slen, self.huff) {
+    Ok(dec) => {
+      if dec.length() > max_decoded {
+        return Err(H3Error::LimitExceeded("QPACK decoded string exceeds field section limit"))
+      }
+      Ok((dec.to_string(), start + slen))
+    }
+    Err(huffman::HuffmanError::InvalidCode) =>
+    Err(H3Error::QpackError(qpack_decompression_failed, "invalid Huffman code or EOS"))
+    Err(_) =>
+    Err(H3Error::QpackError(qpack_decompression_failed, "invalid Huffman padding"))
+  }
+}
+
+///| Decode an RFC 9204 field section (rejects dynamic table references when capacity=0).
+pub fn QpackDecoder::decode(self : QpackDecoder, block : Bytes) -> Result[Array[HeaderField], H3Error] {
+  let n = block.length()
+  if n > self.max_compressed_bytes {
+    return Err(H3Error::LimitExceeded("compressed field section exceeds limit"))
+  }
+  let (ric, p1) = read_prefixed_int(block, 0, n, 8)?
+  if ric != 0UL {
+    return Err(H3Error::QpackError(qpack_decompression_failed, "non-zero Required Insert Count with capacity 0"))
+  }
+  if p1 >= n {
+    return Err(H3Error::QpackError(qpack_decompression_failed, "truncated QPACK Delta Base"))
+  }
+  let base_sign = (block[p1].to_int() & 0x80) != 0
+  let (_delta_base, p2) = read_prefixed_int(block, p1, n, 7)?
+  if base_sign {
+    return Err(H3Error::QpackError(qpack_decompression_failed, "invalid negative QPACK Base (RFC 9204 §4.5.1.2)"))
+  }
+  let mut pos = p2
+  let mut cur_size = 0
+  let mut cur_count = 0
+  let out : Array[HeaderField] = []
+
+  while pos < n {
+    let b = block[pos].to_int() & 0xFF
+    if (b & 0x80) != 0 {
+      // Indexed Field Line: 1 | T | Index(6+)
+      let is_static = (b & 0x40) != 0
+      if !is_static {
+        return Err(H3Error::QpackError(qpack_decompression_failed, "dynamic indexed reference rejected"))
+      }
+      let (idx64, next) = read_prefixed_int(block, pos, n, 6)?
+      pos = next
+      if idx64 > 2147483647UL {
+        return Err(H3Error::QpackError(qpack_decompression_failed, "static index overflow"))
+      }
+      let entry = match qpack_static_lookup(self.static_tbl, idx64.to_int()) {
+        Some(e) => e
+        None => return Err(H3Error::QpackError(qpack_decompression_failed, "static index out of range"))
+      }
+      let name = entry.name
+      let value = entry.value
+      let (ns, nc) = field_section_add_size(
+        cur_size,
+        name.length(),
+        value.length(),
+        self.max_field_section_size,
+        cur_count,
+        self.max_header_fields,
+      )?
+      cur_size = ns
+      cur_count = nc
+      out.push(HeaderField::new(name, value))
+    } else if (b & 0x40) != 0 {
+      // Literal Field Line With Name Reference: 01 | N | T | Name Index(4+)
+      let sens = (b & 0x20) != 0
+      let is_static = (b & 0x10) != 0
+      if !is_static {
+        return Err(H3Error::QpackError(qpack_decompression_failed, "dynamic name reference rejected"))
+      }
+      let (idx64, p_val) = read_prefixed_int(block, pos, n, 4)?
+      if idx64 > 2147483647UL {
+        return Err(H3Error::QpackError(qpack_decompression_failed, "static name index overflow"))
+      }
+      let entry = match qpack_static_lookup(self.static_tbl, idx64.to_int()) {
+        Some(e) => e
+        None => return Err(H3Error::QpackError(qpack_decompression_failed, "static name index out of range"))
+      }
+      let name = entry.name
+      let rem_budget = self.max_field_section_size - cur_size - name.length() - 32
+      if rem_budget < 0 {
+        return Err(H3Error::LimitExceeded("max field section size exceeded"))
+      }
+      let (value, next) = self.read_string(block, p_val, n, 7, rem_budget)?
+      pos = next
+      let (ns, nc) = field_section_add_size(
+        cur_size,
+        name.length(),
+        value.length(),
+        self.max_field_section_size,
+        cur_count,
+        self.max_header_fields,
+      )?
+      cur_size = ns
+      cur_count = nc
+      out.push(HeaderField::{ name: name, value: value, sensitive: sens })
+    } else if (b & 0x20) != 0 {
+      // Literal Field Line With Literal Name: 001 | N | H | Name Length(3+)
+      let sens = (b & 0x10) != 0
+      let rem_budget = self.max_field_section_size - cur_size - 32
+      if rem_budget < 0 {
+        return Err(H3Error::LimitExceeded("max field section size exceeded"))
+      }
+      let (name, p_val) = self.read_string(block, pos, n, 3, rem_budget)?
+      let val_budget = rem_budget - name.length()
+      if val_budget < 0 {
+        return Err(H3Error::LimitExceeded("max field section size exceeded"))
+      }
+      let (value, next) = self.read_string(block, p_val, n, 7, val_budget)?
+      pos = next
+      let (ns, nc) = field_section_add_size(
+        cur_size,
+        name.length(),
+        value.length(),
+        self.max_field_section_size,
+        cur_count,
+        self.max_header_fields,
+      )?
+      cur_size = ns
+      cur_count = nc
+      out.push(HeaderField::{ name: name, value: value, sensitive: sens })
+    } else {
+      // 0001xxxx (Post-Base Indexed) or 0000xxxx (Post-Base Name Reference): dynamic table disabled
+      return Err(H3Error::QpackError(qpack_decompression_failed, "post-base dynamic reference rejected"))
+    }
+  }
+  Ok(out)
+}

@@ -1,0 +1,377 @@
+///| 100% Pure Sans-IO RFC 9114 HTTP/3 Client State Machine, RFC 9220 Extended CONNECT,
+///| and RFC 9297 Datagram/Capsule Multiplexing (zero QuicClient or World dependency).
+
+import "quic"
+
+///| Verify control-stream frame ordering and uniqueness of SETTINGS (RFC 9114 §6.2.1 & §7.2.4).
+#verify
+pub fn accept_control_frame(settings_received : Bool, ftype : UInt64) -> Result[Bool, H3Error] {
+  if !settings_received {
+    if ftype == frame_settings {
+      Ok(true)
+    } else {
+      Err(H3Error::ProtocolError(h3_missing_settings, "first frame on control stream must be SETTINGS"))
+    }
+  } else if ftype == frame_settings {
+    Err(H3Error::ProtocolError(h3_frame_unexpected, "duplicate SETTINGS frame"))
+  } else if ftype == frame_data || ftype == frame_headers || ftype == frame_push_promise || ftype == frame_max_push_id {
+    Err(H3Error::ProtocolError(h3_frame_unexpected, "unexpected frame on control stream"))
+  } else {
+    Ok(true)
+  }
+}
+
+struct PeerUniStream {
+  id : UInt64
+  mut hdr_buf : Bytes
+  mut hdr_used : Int
+  mut kind : Option[UInt64]
+}
+
+enum RequestPhase {
+  AwaitingFinalResponse
+  ReceivingBody
+  TunnelActive
+  TrailersReceived
+  RecvClosed
+}
+
+struct RequestStream {
+  id : UInt64
+  is_head : Bool
+  is_connect : Bool
+  is_extended_connect : Bool
+  use_capsules : Bool
+  mut phase : RequestPhase
+  mut send_closed : Bool
+  mut bodyless : Bool
+  mut trailers_forbidden : Bool
+  mut expected_content_length : Option[Int64]
+  mut received_data_bytes : Int64
+  decoder : FrameDecoder
+  mut capsule_decoder : Option[CapsuleDecoder]
+}
+
+///| Pure Sans-IO HTTP/3 client state machine.
+pub struct Http3Client {
+  pub config : Http3Config
+  local_settings : H3Settings
+  qpack_encoder : QpackEncoder
+  qpack_decoder : QpackDecoder
+  mut started : Bool
+  mut closed : Bool
+  mut local_control_id : Option[UInt64]
+  mut peer_control_id : Option[UInt64]
+  mut peer_qpack_enc_id : Option[UInt64]
+  mut peer_qpack_dec_id : Option[UInt64]
+  mut peer_settings_received : Bool
+  mut peer_settings : H3Settings
+  mut peer_goaway_id : UInt64
+  control_decoder : FrameDecoder
+  uni_streams : Map[UInt64, PeerUniStream]
+  requests : Map[UInt64, RequestStream]
+  mut next_request_id : UInt64
+  pending_actions : Array[Http3Action]
+  pending_events : Array[Http3Event]
+}
+
+///| Construct a new Sans-IO HTTP/3 client with default settings.
+pub fn Http3Client::new(config : Http3Config) -> Http3Client {
+  let local_settings = H3Settings::{
+    qpack_max_table_capacity: 0UL,
+    max_field_section_size: Some(config.max_field_section_size.to_int64().to_uint64()),
+    qpack_blocked_streams: 0UL,
+    enable_connect_protocol: config.enable_connect_protocol,
+    h3_datagram: config.enable_datagrams,
+    unknown: [],
+  }
+  Http3Client::{
+    config: config,
+    local_settings: local_settings,
+    qpack_encoder: QpackEncoder::new(config.use_huffman),
+    qpack_decoder: QpackDecoder::new(
+      config.max_field_section_size,
+      config.max_header_fields,
+      config.max_compressed_header_bytes,
+    ),
+    started: false,
+    closed: false,
+    local_control_id: None,
+    peer_control_id: None,
+    peer_qpack_enc_id: None,
+    peer_qpack_dec_id: None,
+    peer_settings_received: false,
+    peer_settings: H3Settings::default(),
+    peer_goaway_id: quic::varint_max + 1UL,
+    control_decoder: FrameDecoder::with_limits(config.max_frame_payload_bytes, config.max_compressed_header_bytes),
+    uni_streams: Map::new(),
+    requests: Map::new(),
+    next_request_id: 0UL,
+    pending_actions: [],
+    pending_events: [],
+  }
+}
+
+///| Drain all queued `Http3Action`s and `Http3Event`s.
+pub fn Http3Client::drain(self : Http3Client) -> (Array[Http3Action], Array[Http3Event]) {
+  let actions : Array[Http3Action] = []
+  for a in self.pending_actions { actions.push(a) }
+  self.pending_actions.clear()
+  let events : Array[Http3Event] = []
+  for e in self.pending_events { events.push(e) }
+  self.pending_events.clear()
+  (actions, events)
+}
+
+///| Initiate HTTP/3 client connection: requests opening local control stream (`0x00`).
+pub fn Http3Client::start(self : Http3Client) -> Array[Http3Action] {
+  if !self.started && !self.closed {
+    self.started = true
+    self.pending_actions.push(Http3Action::OpenUniStream(stream_type_control))
+  }
+  let (actions, _) = self.drain()
+  actions
+}
+
+///| Bind the opened local control unidirectional stream ID and queue initial `SETTINGS`.
+pub fn Http3Client::bind_local_control_stream(self : Http3Client, stream_id : UInt64) -> Result[Array[Http3Action], H3Error] {
+  if self.closed { return Err(H3Error::InvalidState("connection closed")) }
+  if self.local_control_id is Some(_) { return Err(H3Error::InvalidState("local control stream already bound")) }
+  if (stream_id & 3UL) != 2UL { return Err(H3Error::InvalidStreamId) }
+  self.started = true
+  self.local_control_id = Some(stream_id)
+  let prefix = match quic::encode_varint(stream_type_control) {
+    Ok(b) => b
+    Err(_) => return Err(H3Error::InvalidState("varint encode failed"))
+  }
+  let settings_frame = encode_settings_frame(self.local_settings)?
+  let out = Bytes::new(prefix.length() + settings_frame.length())
+  let mut i = 0
+  while i < prefix.length() { out[i] = prefix[i]; i = i + 1 }
+  let mut j = 0
+  while j < settings_frame.length() { out[prefix.length() + j] = settings_frame[j]; j = j + 1 }
+  self.pending_actions.push(Http3Action::WriteStream(stream_id, out, false))
+  let (actions, _) = self.drain()
+  Ok(actions)
+}
+
+///| Whether peer `SETTINGS` has been received.
+pub fn Http3Client::has_peer_settings(self : Http3Client) -> Bool {
+  self.peer_settings_received
+}
+
+///| Whether Extended CONNECT (RFC 9220) is mutually enabled by local config and peer SETTINGS.
+pub fn Http3Client::extended_connect_enabled(self : Http3Client) -> Bool {
+  self.config.enable_connect_protocol && self.peer_settings_received && self.peer_settings.enable_connect_protocol
+}
+
+///| Whether HTTP/3 Datagrams (RFC 9297) are mutually enabled by local config and peer SETTINGS_H3_DATAGRAM.
+///| Cross-check boundary: because `Http3Client` is pure Sans-IO, the host QUIC transport must also verify
+///| QUIC `max_datagram_frame_size > 0` on both local and peer transport parameters per RFC 9297 §2.1.1.
+pub fn Http3Client::datagrams_enabled(self : Http3Client) -> Bool {
+  self.config.enable_datagrams && self.peer_settings_received && self.peer_settings.h3_datagram
+}
+
+fn Http3Client::fail_connection(self : Http3Client, err : H3Error) -> Unit {
+  if self.closed { return }
+  self.closed = true
+  let code = h3_error_code(err)
+  let msg = h3_error_message(err)
+  self.pending_actions.push(Http3Action::CloseConnection(code, msg))
+  self.pending_events.push(Http3Event::ConnectionError(err))
+}
+
+fn Http3Client::fail_request(self : Http3Client, req : RequestStream, err : H3Error) -> Unit {
+  let code = h3_error_code(err)
+  if !req.send_closed {
+    self.pending_actions.push(Http3Action::ResetStream(req.id, code))
+  }
+  if !(req.phase is RequestPhase::RecvClosed) {
+    self.pending_actions.push(Http3Action::StopSending(req.id, code))
+  }
+  req.capsule_decoder = None
+  req.phase = RequestPhase::RecvClosed
+  let _ = self.requests.remove(req.id)
+  self.pending_events.push(Http3Event::RequestError(req.id, err))
+}
+
+///| Open an HTTP/3 request on client-initiated bidirectional `stream_id` (`id % 4 == 0`).
+///| Generic HTTP and non-Capsule Extended CONNECT requests receive `Http3Event::Data`.
+pub fn Http3Client::open_request(
+  self : Http3Client,
+  stream_id : UInt64,
+  headers : Array[HeaderField],
+  fin : Bool,
+) -> Result[Array[Http3Action], H3Error] {
+  self.open_request_with_capsules(stream_id, headers, fin, false)
+}
+
+///| Open an HTTP/3 request with explicit per-request Capsule framing contract (`RFC 9297 §3.2`).
+pub fn Http3Client::open_request_with_capsules(
+  self : Http3Client,
+  stream_id : UInt64,
+  headers : Array[HeaderField],
+  fin : Bool,
+  use_capsules : Bool,
+) -> Result[Array[Http3Action], H3Error] {
+  if self.closed { return Err(H3Error::InvalidState("connection closed")) }
+  if self.local_control_id is None { return Err(H3Error::InvalidState("local control stream not bound")) }
+  if (stream_id & 3UL) != 0UL || stream_id > quic::varint_max { return Err(H3Error::InvalidStreamId) }
+  if stream_id >= self.peer_goaway_id { return Err(H3Error::ProtocolError(h3_id_error, "stream rejected by peer GOAWAY")) }
+  if stream_id < self.next_request_id || self.requests.contains(stream_id) {
+    return Err(H3Error::InvalidState("stream id already used"))
+  }
+  let is_ext = validate_request_headers(headers)?
+  if use_capsules && !is_ext {
+    return Err(H3Error::InvalidState("capsules require extended CONNECT"))
+  }
+  if is_ext && !self.extended_connect_enabled() {
+    return Err(H3Error::ConnectNotEnabled)
+  }
+  let mut is_head = false
+  let mut is_connect = false
+  for h in headers {
+    if h.name == ":method" {
+      is_head = h.value == "HEAD"
+      is_connect = h.value == "CONNECT"
+      break
+    }
+  }
+  let qblock = self.qpack_encoder.encode(headers)
+  let frame = encode_frame_raw(frame_headers, qblock)?
+  self.next_request_id = stream_id + 4UL
+  self.requests.set(stream_id, RequestStream::{
+    id: stream_id,
+    is_head: is_head,
+    is_connect: is_connect,
+    is_extended_connect: is_ext,
+    use_capsules: use_capsules,
+    phase: RequestPhase::AwaitingFinalResponse,
+    send_closed: fin,
+    bodyless: false,
+    trailers_forbidden: false,
+    expected_content_length: None,
+    received_data_bytes: 0L,
+    decoder: FrameDecoder::with_limits(self.config.max_frame_payload_bytes, self.config.max_compressed_header_bytes),
+    capsule_decoder: None,
+  })
+  self.pending_actions.push(Http3Action::WriteStream(stream_id, frame, fin))
+  let (actions, _) = self.drain()
+  Ok(actions)
+}
+
+///| Open an RFC 9220 Extended CONNECT stream (`:method=CONNECT`, `:protocol`, `:scheme`, `:authority`, `:path`).
+///| Defaults to raw `Http3Event::Data`; callers expecting RFC 9297 Capsules must opt in via `open_extended_connect_with_capsules(..., true)`.
+pub fn Http3Client::open_extended_connect(
+  self : Http3Client,
+  stream_id : UInt64,
+  protocol : String,
+  scheme : String,
+  authority : String,
+  path : String,
+  extra_headers : Array[HeaderField],
+) -> Result[Array[Http3Action], H3Error] {
+  self.open_extended_connect_with_capsules(stream_id, protocol, scheme, authority, path, extra_headers, false)
+}
+
+///| Open an RFC 9220 Extended CONNECT stream with explicit `use_capsules` opt-in.
+pub fn Http3Client::open_extended_connect_with_capsules(
+  self : Http3Client,
+  stream_id : UInt64,
+  protocol : String,
+  scheme : String,
+  authority : String,
+  path : String,
+  extra_headers : Array[HeaderField],
+  use_capsules : Bool,
+) -> Result[Array[Http3Action], H3Error] {
+  let headers : Array[HeaderField] = [
+    HeaderField::new(":method", "CONNECT"),
+    HeaderField::new(":protocol", protocol),
+    HeaderField::new(":scheme", scheme),
+    HeaderField::new(":authority", authority),
+    HeaderField::new(":path", path),
+  ]
+  for h in extra_headers { headers.push(h) }
+  self.open_request_with_capsules(stream_id, headers, false, use_capsules)
+}
+
+///| Send an HTTP/3 `DATA` frame on an active request stream.
+pub fn Http3Client::send_data(self : Http3Client, stream_id : UInt64, data : Bytes, fin : Bool) -> Result[Array[Http3Action], H3Error] {
+  if self.closed { return Err(H3Error::InvalidState("connection closed")) }
+  let req = match self.requests.get(stream_id) {
+    Some(r) => r
+    None => return Err(H3Error::InvalidState("unknown or closed request stream"))
+  }
+  if req.send_closed { return Err(H3Error::InvalidState("request send side closed")) }
+  let frame = encode_frame_raw(frame_data, data)?
+  if fin {
+    req.send_closed = true
+    if req.phase is RequestPhase::RecvClosed {
+      let _ = self.requests.remove(stream_id)
+    }
+  }
+  self.pending_actions.push(Http3Action::WriteStream(stream_id, frame, fin))
+  let (actions, _) = self.drain()
+  Ok(actions)
+}
+
+///| Send an RFC 9297 Capsule TLV inside an HTTP/3 `DATA` frame on an active 2xx Extended CONNECT stream.
+pub fn Http3Client::send_capsule(
+  self : Http3Client,
+  stream_id : UInt64,
+  kind : UInt64,
+  payload : Bytes,
+  fin : Bool,
+) -> Result[Array[Http3Action], H3Error] {
+  if self.closed { return Err(H3Error::InvalidState("connection closed")) }
+  let req = match self.requests.get(stream_id) {
+    Some(r) => r
+    None => return Err(H3Error::InvalidState("unknown or closed request stream"))
+  }
+  if req.send_closed {
+    return Err(H3Error::InvalidState("request send side closed"))
+  }
+  if !req.use_capsules || !(req.phase is RequestPhase::TunnelActive) {
+    return Err(H3Error::InvalidState("capsule requires established 2xx extended CONNECT tunnel"))
+  }
+  let wire = encode_capsule(kind, payload)?
+  self.send_data(stream_id, wire, fin)
+}
+
+///| Encode and queue an RFC 9297 HTTP Datagram associated with an established 2xx Extended CONNECT stream.
+///| Cross-check boundary: host QUIC transport must also enforce QUIC `max_datagram_frame_size > 0`.
+pub fn Http3Client::send_datagram(self : Http3Client, stream_id : UInt64, payload : Bytes) -> Result[Array[Http3Action], H3Error] {
+  if self.closed { return Err(H3Error::InvalidState("connection closed")) }
+  if !self.datagrams_enabled() { return Err(H3Error::InvalidState("H3_DATAGRAM not mutually enabled")) }
+  let req = match self.requests.get(stream_id) {
+    Some(r) => r
+    None => return Err(H3Error::InvalidState("unknown or closed request stream"))
+  }
+  if req.send_closed {
+    return Err(H3Error::InvalidState("request send side closed"))
+  }
+  if !req.use_capsules || !(req.phase is RequestPhase::TunnelActive) {
+    return Err(H3Error::InvalidState("HTTP datagram requires active 2xx extended CONNECT tunnel"))
+  }
+  let dg = encode_http3_datagram(stream_id, payload)?
+  self.pending_actions.push(Http3Action::SendDatagram(dg))
+  let (actions, _) = self.drain()
+  Ok(actions)
+}
+
+///| Cancel a single active request stream without affecting sibling requests.
+pub fn Http3Client::cancel_request(self : Http3Client, stream_id : UInt64, error_code : UInt64) -> Array[Http3Action] {
+  match self.requests.get(stream_id) {
+    Some(req) => {
+      if !req.send_closed { self.pending_actions.push(Http3Action::ResetStream(stream_id, error_code)) }
+      if !(req.phase is RequestPhase::RecvClosed) { self.pending_actions.push(Http3Action::StopSending(stream_id, error_code)) }
+      req.capsule_decoder = None
+      req.phase = RequestPhase::RecvClosed
+      let _ = self.requests.remove(stream_id)
+    }
+    None => ()
+  }
+  let (actions, _) = self.drain()
+  actions
+}

@@ -16,5 +16,8 @@ lean_lib Quic
 lean_lib QuicProofs
 lean_lib Netstack
 lean_lib NetstackProofs
+lean_lib Huffman
+lean_lib Http3
+lean_lib Http3Proofs
 
 @[default_target] lean_lib WireguardNoiseProofs

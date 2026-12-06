@@ -1,0 +1,485 @@
+///| HTTP/3 Incoming Stream, Control Stream, Request Stream, and Datagram Dispatch.
+
+import "quic"
+
+fn Http3Client::handle_control_bytes(self : Http3Client, chunk : Bytes, fin : Bool) -> Unit {
+  if chunk.length() > 0 {
+    match self.control_decoder.feed(chunk) {
+      Ok((frames, _)) => {
+        for fc in frames {
+          let ftype = match fc {
+            FrameChunk::Data(_, _) => frame_data
+            FrameChunk::Headers(_) => frame_headers
+            FrameChunk::Settings(_) => frame_settings
+            FrameChunk::CancelPush(_) => frame_cancel_push
+            FrameChunk::PushPromise(_, _) => frame_push_promise
+            FrameChunk::GoAway(_) => frame_goaway
+            FrameChunk::MaxPushId(_) => frame_max_push_id
+            FrameChunk::Unknown(k, _) => k
+          }
+          match accept_control_frame(self.peer_settings_received, ftype) {
+            Err(err) => { self.fail_connection(err); return }
+            Ok(_) => ()
+          }
+          match fc {
+            FrameChunk::Settings(s) => {
+              self.peer_settings_received = true
+              self.peer_settings = s
+              self.pending_events.push(Http3Event::PeerSettings(s))
+            }
+            FrameChunk::GoAway(gid) => {
+              if (gid & 3UL) != 0UL || gid > self.peer_goaway_id {
+                self.fail_connection(H3Error::ProtocolError(h3_id_error, "invalid GOAWAY stream id"))
+                return
+              }
+              self.peer_goaway_id = gid
+              self.pending_events.push(Http3Event::GoAway(gid))
+            }
+            FrameChunk::CancelPush(_) => {
+              self.fail_connection(H3Error::ProtocolError(h3_id_error, "unexpected CANCEL_PUSH"))
+              return
+            }
+            FrameChunk::Unknown(_, _) => ()
+            _ => {
+              self.fail_connection(H3Error::ProtocolError(h3_frame_unexpected, "unexpected control frame"))
+              return
+            }
+          }
+        }
+      }
+      Err(err) => { self.fail_connection(err); return }
+    }
+  }
+  if fin {
+    self.fail_connection(H3Error::ProtocolError(h3_closed_critical_stream, "peer closed critical control stream"))
+  }
+}
+
+fn Http3Client::handle_uni_stream(self : Http3Client, stream_id : UInt64, data : Bytes, fin : Bool) -> Unit {
+  let uni = match self.uni_streams.get(stream_id) {
+    Some(u) => u
+    None => {
+      if data.length() == 0 && fin { return }
+      let u = PeerUniStream::{ id: stream_id, hdr_buf: Bytes::new(8), hdr_used: 0, kind: None }
+      self.uni_streams.set(stream_id, u)
+      u
+    }
+  }
+  let mut pos = 0
+  if uni.kind is None {
+    while pos < data.length() {
+      uni.hdr_buf[uni.hdr_used] = data[pos]
+      uni.hdr_used = uni.hdr_used + 1
+      pos = pos + 1
+      let width = 1 << (uni.hdr_buf[0].to_int() >> 6)
+      if uni.hdr_used == width {
+        let (stype, _) = match quic::read_varint(uni.hdr_buf, 0, width) {
+          Ok(v) => v
+          Err(_) => { self.fail_connection(H3Error::ProtocolError(h3_general_protocol_error, "invalid uni stream type")); return }
+        }
+        if stype == stream_type_control {
+          if self.peer_control_id is Some(_) {
+            self.fail_connection(H3Error::ProtocolError(h3_stream_creation_error, "duplicate peer control stream"))
+            return
+          }
+          self.peer_control_id = Some(stream_id)
+        } else if stype == stream_type_push {
+          self.fail_connection(H3Error::ProtocolError(h3_id_error, "unexpected server push stream"))
+          return
+        } else if stype == stream_type_qpack_encoder {
+          if self.peer_qpack_enc_id is Some(_) {
+            self.fail_connection(H3Error::ProtocolError(h3_stream_creation_error, "duplicate peer QPACK encoder stream"))
+            return
+          }
+          self.peer_qpack_enc_id = Some(stream_id)
+        } else if stype == stream_type_qpack_decoder {
+          if self.peer_qpack_dec_id is Some(_) {
+            self.fail_connection(H3Error::ProtocolError(h3_stream_creation_error, "duplicate peer QPACK decoder stream"))
+            return
+          }
+          self.peer_qpack_dec_id = Some(stream_id)
+        }
+        uni.kind = Some(stype)
+        break
+      }
+    }
+    if uni.kind is None {
+      if fin {
+        let _ = self.uni_streams.remove(stream_id)
+      }
+      return
+    }
+  }
+  let rest = if pos < data.length() { copy_slice(data, pos, data.length() - pos) } else { Bytes::new(0) }
+  match uni.kind {
+    Some(k) => {
+      if k == stream_type_control {
+        self.handle_control_bytes(rest, fin)
+      } else if k == stream_type_qpack_encoder || k == stream_type_qpack_decoder {
+        if k == stream_type_qpack_encoder && rest.length() > 0 {
+          for i in 0..<rest.length() {
+            if rest[i] != (0x20).to_byte() {
+              self.fail_connection(H3Error::QpackError(qpack_encoder_stream_error, "unexpected QPACK encoder instruction"))
+              return
+            }
+          }
+        }
+        if fin {
+          self.fail_connection(H3Error::ProtocolError(h3_closed_critical_stream, "peer closed critical QPACK stream"))
+        }
+      } else if fin {
+        let _ = self.uni_streams.remove(stream_id)
+      }
+    }
+    None => ()
+  }
+}
+
+fn parse_content_length_value(v : String) -> Result[Int64, H3Error] {
+  if v.length() == 0 {
+    return Err(H3Error::MessageError("empty content-length"))
+  }
+  let mut acc = 0L
+  for i in 0..<v.length() {
+    let ch = v.code_unit_at(i)
+    if ch < 48 || ch > 57 {
+      return Err(H3Error::MessageError("invalid content-length"))
+    }
+    let d = (ch - 48).to_int64()
+    if acc > (9223372036854775807L - d) / 10L {
+      return Err(H3Error::MessageError("content-length overflow"))
+    }
+    acc = acc * 10L + d
+  }
+  Ok(acc)
+}
+
+fn parse_response_content_length(hs : Array[HeaderField]) -> Result[Option[Int64], H3Error] {
+  let mut parsed : Option[Int64] = None
+  for h in hs {
+    if h.name == "content-length" {
+      let v = parse_content_length_value(h.value)?
+      match parsed {
+        Some(prev) => if prev != v {
+          return Err(H3Error::MessageError("conflicting content-length headers"))
+        }
+        None => parsed = Some(v)
+      }
+    }
+  }
+  Ok(parsed)
+}
+
+fn Http3Client::check_req_content_length(self : Http3Client, req : RequestStream) -> Bool {
+  match req.expected_content_length {
+    Some(exp) => if req.received_data_bytes != exp {
+      self.fail_request(req, H3Error::MessageError("DATA length does not match Content-Length"))
+      return false
+    }
+    None => ()
+  }
+  true
+}
+
+fn capsule_response_allowed(status : Int, hs : Array[HeaderField]) -> Bool {
+  if status < 200 || status >= 300 || status == 204 || status == 205 || status == 206 {
+    return false
+  }
+  for h in hs {
+    if h.name == "content-length" || h.name == "content-type" || h.name == "transfer-encoding" {
+      return false
+    }
+  }
+  true
+}
+
+fn Http3Client::handle_request_stream(self : Http3Client, stream_id : UInt64, data : Bytes, fin : Bool) -> Unit {
+  let req = match self.requests.get(stream_id) {
+    Some(r) => r
+    None => return
+  }
+  if data.length() > 0 {
+    match req.decoder.feed(data) {
+      Ok((chunks, _)) => {
+        for ci in 0..<chunks.length() {
+          let is_last = fin && ci + 1 == chunks.length() && req.decoder.is_idle()
+          match chunks[ci] {
+            FrameChunk::Settings(_) | FrameChunk::GoAway(_) | FrameChunk::CancelPush(_) | FrameChunk::MaxPushId(_) => {
+              self.fail_connection(H3Error::ProtocolError(h3_frame_unexpected, "control frame on request stream"))
+              return
+            }
+            FrameChunk::PushPromise(_, _) => {
+              self.fail_connection(H3Error::ProtocolError(h3_id_error, "unexpected PUSH_PROMISE"))
+              return
+            }
+            FrameChunk::Headers(block) => {
+              let hs = match self.qpack_decoder.decode(block) {
+                Ok(v) => v
+                Err(err) => { self.fail_connection(err); return }
+              }
+              match req.phase {
+                RequestPhase::TunnelActive | RequestPhase::TrailersReceived | RequestPhase::RecvClosed => {
+                  self.fail_connection(H3Error::ProtocolError(h3_frame_unexpected, "HEADERS unexpected in current stream phase"))
+                  return
+                }
+                RequestPhase::AwaitingFinalResponse => {
+                  match validate_response_headers(hs) {
+                    Ok(status) => {
+                      if status < 200 {
+                        if is_last {
+                          self.fail_request(req, H3Error::ProtocolError(h3_request_incomplete, "stream ended on 1xx response"))
+                          return
+                        }
+                        self.pending_events.push(Http3Event::Headers(stream_id, hs, false))
+                      } else if req.use_capsules && status < 300 {
+                        req.expected_content_length = None
+                        if !capsule_response_allowed(status, hs) {
+                          self.fail_request(req, H3Error::MessageError("capsule protocol excluded by RFC 9297 response"))
+                          return
+                        }
+                        if is_last {
+                          req.phase = RequestPhase::RecvClosed
+                        } else {
+                          match CapsuleDecoder::new(self.config.max_capsule_bytes) {
+                            Ok(cd) => {
+                              req.capsule_decoder = Some(cd)
+                              req.phase = RequestPhase::TunnelActive
+                            }
+                            Err(err) => { self.fail_request(req, err); return }
+                          }
+                        }
+                        self.pending_events.push(Http3Event::Headers(stream_id, hs, is_last))
+                      } else if req.is_connect && status < 300 {
+                        req.expected_content_length = None
+                        req.capsule_decoder = None
+                        req.phase = if is_last { RequestPhase::RecvClosed } else { RequestPhase::TunnelActive }
+                        self.pending_events.push(Http3Event::Headers(stream_id, hs, is_last))
+                      } else {
+                        let parsed_cl = match parse_response_content_length(hs) {
+                          Ok(v) => v
+                          Err(err) => { self.fail_request(req, err); return }
+                        }
+                        if status == 204 && !(parsed_cl is None) {
+                          self.fail_request(req, H3Error::MessageError("Content-Length forbidden in 204 response"))
+                          return
+                        }
+                        if status == 205 && parsed_cl is Some(cl) && cl != 0L {
+                          self.fail_request(req, H3Error::MessageError("non-zero Content-Length forbidden in 205 response"))
+                          return
+                        }
+                        let is_bodyless = req.is_head || status == 204 || status == 205 || status == 304
+                        req.bodyless = is_bodyless
+                        req.trailers_forbidden = status == 204 || status == 304
+                        req.expected_content_length = if is_bodyless { Some(0L) } else { parsed_cl }
+                        if is_last && !self.check_req_content_length(req) { return }
+                        req.capsule_decoder = None
+                        req.phase = if is_last { RequestPhase::RecvClosed } else { RequestPhase::ReceivingBody }
+                        self.pending_events.push(Http3Event::Headers(stream_id, hs, is_last))
+                      }
+                    }
+                    Err(err) => { self.fail_request(req, err); return }
+                  }
+                }
+                RequestPhase::ReceivingBody => {
+                  if req.trailers_forbidden {
+                    self.fail_request(req, H3Error::MessageError("trailers forbidden on 204/304 response"))
+                    return
+                  }
+                  match validate_trailers(hs) {
+                    Ok(_) => {
+                      if !self.check_req_content_length(req) { return }
+                      req.phase = if is_last { RequestPhase::RecvClosed } else { RequestPhase::TrailersReceived }
+                      self.pending_events.push(Http3Event::Headers(stream_id, hs, is_last))
+                    }
+                    Err(err) => { self.fail_request(req, err); return }
+                  }
+                }
+              }
+            }
+            FrameChunk::Data(payload, _) => {
+              match req.phase {
+                RequestPhase::AwaitingFinalResponse | RequestPhase::TrailersReceived | RequestPhase::RecvClosed => {
+                  self.fail_connection(H3Error::ProtocolError(h3_frame_unexpected, "DATA frame out of order"))
+                  return
+                }
+                RequestPhase::ReceivingBody => {
+                  let plen = payload.length().to_int64()
+                  if req.bodyless {
+                    if plen > 0L {
+                      self.fail_request(req, H3Error::MessageError("DATA forbidden on bodyless response"))
+                      return
+                    }
+                  } else {
+                    if req.received_data_bytes > 9223372036854775807L - plen {
+                      self.fail_request(req, H3Error::MessageError("DATA length overflow"))
+                      return
+                    }
+                    req.received_data_bytes = req.received_data_bytes + plen
+                    match req.expected_content_length {
+                      Some(exp) => if req.received_data_bytes > exp || (is_last && req.received_data_bytes != exp) {
+                        self.fail_request(req, H3Error::MessageError("DATA length does not match Content-Length"))
+                        return
+                      }
+                      None => ()
+                    }
+                    self.pending_events.push(Http3Event::Data(stream_id, payload, is_last))
+                  }
+                }
+                RequestPhase::TunnelActive => {
+                  match req.capsule_decoder {
+                    Some(cd) => {
+                      let mut mcd = cd
+                      match mcd.feed(payload) {
+                        Ok(caps) => {
+                          req.capsule_decoder = Some(mcd)
+                          for c in caps { self.pending_events.push(Http3Event::Capsule(stream_id, c)) }
+                        }
+                        Err(err) => {
+                          req.capsule_decoder = None
+                          self.fail_request(req, err)
+                          return
+                        }
+                      }
+                    }
+                    None => self.pending_events.push(Http3Event::Data(stream_id, payload, is_last))
+                  }
+                }
+              }
+            }
+            FrameChunk::Unknown(_, _) => ()
+          }
+        }
+      }
+      Err(err) => {
+        self.fail_connection(err)
+        return
+      }
+    }
+  }
+  if fin {
+    match req.decoder.finish() {
+      Ok(_) => ()
+      Err(err) => { self.fail_connection(err); return }
+    }
+    match req.phase {
+      RequestPhase::AwaitingFinalResponse => {
+        self.fail_request(req, H3Error::ProtocolError(h3_request_incomplete, "request stream ended without final response"))
+        return
+      }
+      RequestPhase::TunnelActive => {
+        match req.capsule_decoder {
+          Some(cd) => {
+            let mut mcd = cd
+            match mcd.finish() {
+              Ok(_) => { req.capsule_decoder = None }
+              Err(err) => { req.capsule_decoder = None; self.fail_request(req, err); return }
+            }
+          }
+          None => ()
+        }
+      }
+      RequestPhase::ReceivingBody => {
+        if !self.check_req_content_length(req) { return }
+      }
+      RequestPhase::TrailersReceived | RequestPhase::RecvClosed => ()
+    }
+    req.phase = RequestPhase::RecvClosed
+    self.pending_events.push(Http3Event::StreamFinished(stream_id))
+    if req.send_closed {
+      let _ = self.requests.remove(stream_id)
+    }
+  }
+}
+
+///| Feed QUIC `StreamData(stream_id, data, fin)` into the Sans-IO HTTP/3 engine.
+///| Always releases consumed flow-control credit via `Http3Action::ReleaseStreamCredit`.
+pub fn Http3Client::on_stream_data(
+  self : Http3Client,
+  stream_id : UInt64,
+  data : Bytes,
+  fin : Bool,
+) -> (Array[Http3Action], Array[Http3Event]) {
+  if !self.closed {
+    let stype = stream_id & 3UL
+    if stype == 1UL {
+      self.fail_connection(H3Error::ProtocolError(h3_stream_creation_error, "unexpected server-initiated bidirectional stream"))
+      return self.drain()
+    }
+    if data.length() > 0 && (stype == 3UL || stype == 0UL) {
+      self.pending_actions.push(Http3Action::ReleaseStreamCredit(stream_id, data.length()))
+    }
+    if stype == 3UL {
+      self.handle_uni_stream(stream_id, data, fin)
+    } else if stype == 0UL {
+      self.handle_request_stream(stream_id, data, fin)
+    }
+  }
+  self.drain()
+}
+
+///| Handle peer `RESET_STREAM(stream_id, code)`: critical uni reset is a connection error; request reset is isolated.
+pub fn Http3Client::on_stream_reset(
+  self : Http3Client,
+  stream_id : UInt64,
+  error_code : UInt64,
+) -> (Array[Http3Action], Array[Http3Event]) {
+  if !self.closed {
+    let stype = stream_id & 3UL
+    if stype == 3UL {
+      if self.uni_streams.get(stream_id) is Some(u) {
+        let crit = u.kind is Some(k) &&
+        (k == stream_type_control || k == stream_type_qpack_encoder || k == stream_type_qpack_decoder)
+        if crit { self.fail_connection(H3Error::ProtocolError(h3_closed_critical_stream, "critical uni stream reset")) }
+        else { let _ = self.uni_streams.remove(stream_id) }
+      }
+    } else if stype == 0UL {
+      match self.requests.get(stream_id) {
+        Some(req) => self.fail_request(req, H3Error::ProtocolError(error_code, "request stream reset by peer"))
+        None => ()
+      }
+    } else if stype == 1UL {
+      self.fail_connection(H3Error::ProtocolError(h3_stream_creation_error, "unexpected server-initiated bidirectional stream reset"))
+    }
+  }
+  self.drain()
+}
+
+///| Feed an incoming QUIC DATAGRAM frame payload (RFC 9297 Quarter Stream ID + payload).
+///| Enforces RFC 9297 §2/§2.1: invalid/unreadable Quarter Stream ID fails the connection (`0x33`);
+///| datagrams targeting active requests without DATAGRAM semantics fail the stream (`0x33`);
+///| unopened, already-closed (`RecvClosed`), or pre-2xx Capsule requests discard.
+pub fn Http3Client::on_datagram(self : Http3Client, wire : Bytes) -> (Array[Http3Action], Array[Http3Event]) {
+  if !self.closed && self.datagrams_enabled() {
+    match decode_http3_datagram(wire) {
+      Ok((stream_id, payload)) => {
+        match self.requests.get(stream_id) {
+          Some(req) => {
+            match req.phase {
+              RequestPhase::TunnelActive => {
+                if req.use_capsules {
+                  self.pending_events.push(Http3Event::Datagram(stream_id, payload))
+                } else {
+                  self.fail_request(req, H3Error::ProtocolError(h3_datagram_error, "HTTP datagram received on raw CONNECT tunnel"))
+                }
+              }
+              RequestPhase::AwaitingFinalResponse => {
+                if !req.use_capsules {
+                  self.fail_request(req, H3Error::ProtocolError(h3_datagram_error, "HTTP datagram not allowed before active tunnel"))
+                }
+              }
+              RequestPhase::ReceivingBody | RequestPhase::TrailersReceived => {
+                self.fail_request(req, H3Error::ProtocolError(h3_datagram_error, "HTTP datagram received on request without active tunnel"))
+              }
+              RequestPhase::RecvClosed => ()
+            }
+          }
+          None => ()
+        }
+      }
+      Err(_) => {
+        self.fail_connection(H3Error::ProtocolError(h3_datagram_error, "invalid HTTP datagram quarter stream id"))
+      }
+    }
+  }
+  self.drain()
+}

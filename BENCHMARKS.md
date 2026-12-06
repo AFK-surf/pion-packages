@@ -3967,3 +3967,48 @@ Peak RSS rose by 0.09 MiB (+4.4%) in the same-host rerun. Pion now reaches
 0.18× Go's packet throughput with 2.15 MiB peak RSS against Go's 14.94 MiB.
 The packet workload includes AES header protection in addition to the
 accelerated AES-GCM seal and open.
+
+## Huffman v0.1.0
+
+`packages/huffman` 将 RFC 7541 静态 Huffman 编解码提取为 `< 250` 行纯函数 `#verify` 共用核（零 `externals`），由 `http2` 与 `http3` 共用。以下在 `Linux x86_64` 上以共享 `huffman` 重测 `packages/http2` HPACK 100k blocks 基准（`--warmup 1 --rounds 5`，strictly interleaved，stdout SHA-256 逐字节一致）：
+
+### HPACK Header Stream Decode (100k blocks)
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `66 B` (`sha256:1612b3b496634b49...`) | Input: `3445400 B` | Ops: `100000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_h2_0.4.20) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 79.173 | 77.778 | 82.101 | 43.52 | 791.73 | 2.03 MiB | 1.55x |
+| `go_x_net_v0.62` | 205.806 | 183.367 | 256.507 | 16.74 | 2058.06 | 16.31 MiB | 0.60x |
+| `rust_h2_0.4.20` | 122.941 | 117.638 | 172.328 | 28.02 | 1229.41 | 2.15 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `1612b3b496634b49335a3f0368965080d2bd520bc4b686084ac5736acfaf2294`._
+
+### HPACK Batch Header Encode (100k blocks)
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `73 B` (`sha256:d966eddf243ed850...`) | Input: `28562500 B` | Ops: `100000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_h2_0.4.20) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 48.560 | 43.885 | 54.464 | 588.20 | 485.60 | 3.22 MiB | 1.22x |
+| `go_x_net_v0.62` | 90.300 | 72.282 | 93.742 | 316.31 | 903.00 | 13.42 MiB | 0.65x |
+| `rust_h2_0.4.20` | 59.053 | 52.846 | 62.290 | 483.67 | 590.54 | 5.22 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `d966eddf243ed850ad2685fd406e46937173b02817e5dd9293ddbced9d986693`._
+
+## HTTP/3 v0.1.0
+
+在 `Linux x86_64` 上执行 `sh packages/http3/bench/run_bench.sh`（`ROUNDS=40000`，`--warmup 1 --rounds 5`，与 Go `quic-go/http3` + `qpack` 双向交叉编码校验 `cmp` 一致，语料 SHA-256 `660b174696a9535be9721355af85af397b0963e64855c54dbd0366be0ba321dd`）：
+
+### http3 QPACK, Frame, Capsule & Datagram roundtrips
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `20 B` (`sha256:ff690b5453c579ab...`) | Input: `25640000 B` | Ops: `280000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs go) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 261.793 | 245.070 | 322.024 | 97.94 | 934.97 | 2.01 MiB | 0.62x |
+| `go` | 161.237 | 147.427 | 197.732 | 159.02 | 575.85 | 69.12 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `ff690b5453c579ab7dde093116dee9032456c862786a0edeec0e358abc66ade1`._
+
+`pion` 吞吐约为 Go 参考实现的 `0.62×`（97.94 vs 159.02 MB/s，中位耗时 261.793 vs 161.237 ms），但峰值内存仅 `2.01 MiB`（vs Go `69.12 MiB`）。

@@ -49,6 +49,18 @@ credit and bound RTT, loss-delay and PTO values for arbitrary host clock input;
 These are total-correctness results (`Spec`): the extracted function returns
 normally, without overflow or bounds failures, and satisfies the postcondition.
 
+`Http3Proofs` covers the `http3` pure Sans-IO protocol core. `field_section_bounds`
+proves checked `Int` accounting (`cur_size + name_len + val_len + 32` and field-count
+limits) without signed 32-bit overflow. `qpack_static_table_length` and
+`static_index_valid` tie the 99-entry immutable QPACK static table in
+`qpack_static_table` to `qpack_static_lookup`. `settings_unique` proves the
+control stream state machine (`H3_MISSING_SETTINGS` before initial `SETTINGS`,
+`H3_FRAME_UNEXPECTED` on duplicate `SETTINGS` or stream/forbidden frames).
+`request_quarter_id_roundtrip`, `quarter_id_stream_roundtrip` and
+`request_quarter_id_invalid` prove the lossless RFC 9297 bidirectional stream-to-Quarter-Stream-ID
+bijection for valid client-initiated bidirectional streams (`id % 4 == 0` and
+within QUIC varint bounds) and rejection of all other stream IDs.
+
 The `Ensures` theorems establish partial correctness for successful returns,
 and `pong_consumes_tx` and `pong_replay` assume distinct in-flight transaction
 IDs (`Nodup`).
