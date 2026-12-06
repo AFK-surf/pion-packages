@@ -68,6 +68,8 @@ type driver struct {
 	keyUpdated bool
 	closing    bool
 	datagram   string
+	exported   *string
+	exportErr  bool
 	streams    map[int]*streamState
 }
 
@@ -108,12 +110,13 @@ func newCertificate() (tls.Certificate, [32]byte) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, sha256.Sum256(der)
 }
 
-func serve(ctx context.Context, listener *quic.Listener, done chan<- error) {
+func serve(ctx context.Context, listener *quic.Listener, done chan<- error, states chan<- tls.ConnectionState) {
 	conn, err := listener.Accept(ctx)
 	if err != nil {
 		done <- err
 		return
 	}
+	states <- conn.ConnectionState().TLS
 	go func() {
 		for {
 			stream, err := conn.AcceptStream(ctx)
@@ -221,12 +224,42 @@ func (d *driver) effect(effect []string) {
 	case "STREAM":
 		parts := strings.SplitN(effect[1], " ", 3)
 		d.receiveStream(must(strconv.Atoi(parts[0])), must(hex.DecodeString(parts[2])), parts[1] == "1")
+	case "EXPORT":
+		d.exported = &effect[1]
+	case "EXPORT_ERR":
+		d.exportErr = true
 	case "CLOSED":
 		if !d.closing || effect[1] != "42 0" {
 			panic("unexpected QUIC close " + effect[1])
 		}
 	default:
 		panic("unexpected Pion effect: " + strings.Join(effect, " "))
+	}
+}
+
+func (d *driver) expectExportError() {
+	d.exported, d.exportErr = nil, false
+	d.call("EXPORT", hex.EncodeToString([]byte("EXPORTER-quic-interop")), "none", 0)
+	if d.exported != nil || !d.exportErr {
+		panic("expected the exporter to reject an inactive connection")
+	}
+}
+
+func (d *driver) compareExporter(state tls.ConnectionState) {
+	const label = "EXPORTER-quic-interop"
+	contexts := []struct {
+		token string
+		bytes []byte
+	}{{"none", nil}, {"empty", []byte{}}, {"0001ff", []byte{0, 1, 255}}}
+	for _, ctx := range contexts {
+		for _, length := range []int{0, 32, 64} {
+			want := must(state.ExportKeyingMaterial(label, ctx.bytes, length))
+			d.exported, d.exportErr = nil, false
+			d.call("EXPORT", hex.EncodeToString([]byte(label)), ctx.token, length)
+			if d.exportErr || d.exported == nil || *d.exported != hex.EncodeToString(want) {
+				panic(fmt.Sprintf("QUIC exporter mismatch for context %s, length %d", ctx.token, length))
+			}
+		}
 	}
 }
 
@@ -371,7 +404,8 @@ func run(pion string, s scenario) {
 	}))
 	defer listener.Close()
 	serverDone := make(chan error, 1)
-	go serve(ctx, listener, serverDone)
+	states := make(chan tls.ConnectionState, 1)
+	go serve(ctx, listener, serverDone, states)
 	client := must(net.DialUDP("udp4", nil, udp.LocalAddr().(*net.UDPAddr)))
 	defer client.Close()
 	check(client.SetReadBuffer(1024 * 1024))
@@ -404,6 +438,7 @@ func run(pion string, s scenario) {
 		hex.EncodeToString(randomBytes(32)), hex.EncodeToString(randomBytes(32)),
 		hex.EncodeToString(randomBytes(64)), hex.EncodeToString(randomBytes(8)),
 		hex.EncodeToString(randomBytes(8)))
+	d.expectExportError()
 	verified := false
 	for !d.confirmed {
 		d.step()
@@ -429,6 +464,15 @@ func run(pion string, s scenario) {
 		panic(fmt.Sprintf("handshake mismatch: TLS=%q Retry=%d", d.tls, d.retries))
 	}
 	fmt.Printf("%s TLS 1.3 group=%s (0x%04x) ALPN=%s Retry=%d\n", s.name, group, uint16(s.group), alpn, d.retries)
+	select {
+	case state := <-states:
+		d.compareExporter(state)
+		fmt.Printf("%s TLS exporter matched quic-go (9 context/length pairs)\n", s.name)
+	case err := <-serverDone:
+		panic(fmt.Sprintf("server exited before exporting: %v", err))
+	case <-ctx.Done():
+		panic("server handshake did not complete")
+	}
 	d.transfer(3, s.length)
 	fmt.Printf("%s 3 concurrent bidi streams byte-exact: %d bytes in each direction\n", s.name, 3*s.length)
 	if s.loss > 0 {
@@ -466,6 +510,7 @@ func run(pion string, s scenario) {
 	}
 	d.closing = true
 	d.call("CLOSE")
+	d.expectExportError()
 	select {
 	case err := <-serverDone:
 		var close *quic.ApplicationError

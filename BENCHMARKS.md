@@ -3921,3 +3921,49 @@ Cross-check on a GitHub-hosted `ubuntu-latest` runner (`AMD EPYC 7763`, GNU time
 - Packet protection: 0.02× (18.0 vs 1,032.5 MB/s), peak RSS 2.1 vs 8.3 MiB.
 
 Pion's RSS matches across the two hosts. Go's packet-protection RSS does not: 103.3 MiB on the 16-thread host against 8.3 MiB on the runner.
+
+## QUIC v0.1.1
+
+Both versions were rebuilt and measured on the same Linux x86-64 host (AMD
+Ryzen 7 PRO 8845HS, 16 logical CPUs, AES-NI and PCLMULQDQ) with Pion
+`89eaafa8` in release mode and Go 1.24.4. Each run of
+`sh packages/quic/bench/run_bench.sh` used one warmup and five interleaved
+rounds per implementation, with peak RSS measured by the runner’s private
+`wait4` helper.
+The host's one-minute load average ranged from 4.59 to 8.02. The Go reference
+uses quic-go v0.54.1 for varints and the standard library for packet protection.
+
+### QUIC varint encode + decode (4,000,000 values)
+
+| Run | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speed vs Go |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.1.0 | Pion | 129.549 | 128.875 | 132.607 | 32.39 | 32.51 MiB | 0.61× |
+| v0.1.0 | Go | 78.810 | 70.768 | 88.431 | 19.70 | 16.79 MiB | 1.00× |
+| v0.1.1 | Pion | 135.726 | 132.054 | 144.451 | 33.93 | 32.53 MiB | 0.53× |
+| v0.1.1 | Go | 71.390 | 69.134 | 75.106 | 17.85 | 16.67 MiB | 1.00× |
+
+Identical stdout SHA-256 across both versions, both implementations and every
+round: `1e6a535c2e932bd88b4628b6b5dcd4be535b3a191a1f83f2a1f931662514127b`.
+
+Pion median time increased by 6.177 ms (+4.8%) and peak RSS by 0.02 MiB
+(+0.06%). The varint implementation is unchanged. The Go reference's median
+also differed between the two runs (−7.420 ms, −9.4%).
+
+### QUIC packet protection (200,000 packets, 1,191 bytes each)
+
+| Run | Implementation | Median (ms) | Min (ms) | P95 (ms) | MB/s | ns/op | Peak RSS | Speed vs Go |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.1.0 | Pion | 8050.432 | 7864.021 | 8464.682 | 29.59 | 40252.16 | 2.06 MiB | 0.03× |
+| v0.1.0 | Go | 235.332 | 199.744 | 279.395 | 1012.19 | 1176.66 | 18.05 MiB | 1.00× |
+| v0.1.1 | Pion | 1301.034 | 1258.299 | 1382.890 | 183.09 | 6505.17 | 2.15 MiB | 0.18× |
+| v0.1.1 | Go | 233.740 | 213.057 | 255.869 | 1019.08 | 1168.70 | 14.94 MiB | 1.00× |
+
+Identical stdout SHA-256 across both versions, both implementations and every
+round: `0b1d9d2dbc9ec07acd832a85191acf4ead914a5d56e321d9f4cc9198d1179b61`.
+
+Packet throughput increased by 153.50 MB/s (+519%, 6.19×) from the same-host
+v0.1.0 rerun. The original v0.1.0 report measured 27.84 MB/s (0.03× Go).
+Peak RSS rose by 0.09 MiB (+4.4%) in the same-host rerun. Pion now reaches
+0.18× Go's packet throughput with 2.15 MiB peak RSS against Go's 14.94 MiB.
+The packet workload includes AES header protection in addition to the
+accelerated AES-GCM seal and open.

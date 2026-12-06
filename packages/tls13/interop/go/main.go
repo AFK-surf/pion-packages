@@ -66,6 +66,8 @@ type result struct {
 	tx, app   [][]byte
 	connected string
 	status    string
+	exported  string
+	hasExport bool
 }
 
 func (p *pion) call(format string, args ...any) result {
@@ -100,6 +102,8 @@ func (p *pion) call(format string, args ...any) result {
 			r.app = append(r.app, mustHex(line[4:]))
 		case strings.HasPrefix(line, "CONNECTED "):
 			r.connected = line[10:]
+		case strings.HasPrefix(line, "EXPORT "):
+			r.exported, r.hasExport = line[7:], true
 		case strings.HasPrefix(line, "END "):
 			r.status = line[4:]
 		}
@@ -192,6 +196,8 @@ type hcase struct {
 	scheme int
 	// Non-empty: the Pion client must fail with an error containing this text.
 	fail string
+	// Nonzero: offer only this cipher suite and check the exporter against Go.
+	suite uint16
 }
 
 func handshake(c hcase) error {
@@ -212,12 +218,14 @@ func handshake(c hcase) error {
 	client, server := net.Pipe()
 	defer client.Close()
 	served := make(chan error, 1)
+	states := make(chan tls.ConnectionState, 1)
 	go func() {
 		s := tls.Server(server, srv)
 		if err := s.Handshake(); err != nil {
 			served <- err
 			return
 		}
+		states <- s.ConnectionState()
 		buf := make([]byte, 256)
 		n, err := s.Read(buf)
 		if err != nil {
@@ -253,8 +261,16 @@ func handshake(c hcase) error {
 	if c.anchor != nil {
 		initArgs = fmt.Sprintf("- %x %d", c.anchor, time.Now().Unix())
 	}
+	if c.suite != 0 {
+		initArgs += fmt.Sprintf(" - 0 %d", c.suite)
+	}
 	if r := p.call("INIT %s %x %x %x %s", pionMode, random(32), random(32), random(64), initArgs); r.status != "OK" {
 		return errors.New("pion INIT: " + r.status)
+	}
+	if c.suite != 0 {
+		if r := p.call("EXPORT %x none 0", "EXPORTER-interop"); r.status == "OK" {
+			return errors.New("export succeeded before TLS handshake")
+		}
 	}
 	r := p.call("START")
 	var wire []byte
@@ -299,6 +315,15 @@ func handshake(c hcase) error {
 	if r.status != "OK" || !bytes.Equal(got, want) {
 		return fmt.Errorf("pion application data %q (status %s)", got, r.status)
 	}
+	if c.suite != 0 {
+		state := <-states
+		if state.CipherSuite != c.suite {
+			return fmt.Errorf("negotiated cipher suite 0x%04x, want 0x%04x", state.CipherSuite, c.suite)
+		}
+		if err := compareExporter(p, state); err != nil {
+			return err
+		}
+	}
 	hellos := serverHellos(wire)
 	if wantRetry && (len(hellos) != 2 || hellos[0][1] != 1 || hellos[0][0] != wantGroup) {
 		return fmt.Errorf("expected a HelloRetryRequest for 0x%04x on the wire, saw %v", wantGroup, hellos)
@@ -316,6 +341,40 @@ func handshake(c hcase) error {
 	}
 	fmt.Printf("  wire ServerHello records (group, hrr): %s; pion CONNECTED group=0x%04x hello_retry=%s signature_scheme=0x%04x; app data both ways (%q)\n",
 		describe(hellos), wantGroup, retry, wantScheme, got)
+	return nil
+}
+
+func compareExporter(p *pion, state tls.ConnectionState) error {
+	// A binary label also verifies that the Pion API preserves bytes verbatim.
+	const label = "EXPORTER-interop\x00\xfe"
+	contexts := []struct {
+		token string
+		bytes []byte
+	}{{"none", nil}, {"empty", []byte{}}, {"0001ff", []byte{0, 1, 255}}}
+	limit := 255 * 32
+	if state.CipherSuite == tls.TLS_AES_256_GCM_SHA384 {
+		limit = 255 * 48
+	}
+	for _, context := range contexts {
+		for _, length := range []int{0, 32, 64, limit} {
+			want, err := state.ExportKeyingMaterial(label, context.bytes, length)
+			if err != nil {
+				return err
+			}
+			r := p.call("EXPORT %x %s %d", label, context.token, length)
+			if r.status != "OK" || !r.hasExport || r.exported != hex.EncodeToString(want) {
+				return fmt.Errorf("exporter mismatch for suite 0x%04x, context %s, length %d", state.CipherSuite, context.token, length)
+			}
+		}
+	}
+	if r := p.call("EXPORT %x none %d", label, limit+1); r.status == "OK" {
+		return errors.New("export succeeded past the HKDF length limit")
+	}
+	p.call("CLOSE")
+	if r := p.call("EXPORT %x none 0", label); r.status == "OK" {
+		return errors.New("export succeeded after TLS close")
+	}
+	fmt.Printf("  exporter matched Go for suite 0x%04x (12 context/length pairs)\n", state.CipherSuite)
 	return nil
 }
 
@@ -343,7 +402,7 @@ func main() {
 	cases := []hcase{
 		{name: "go default server (X25519MLKEM768 enabled), pion default client", mode: "hybrid", group: 0x11EC},
 		{name: "go server with explicit [X25519MLKEM768, X25519], pion default client", curves: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}, mode: "hybrid", group: 0x11EC},
-		{name: "go server with only X25519, pion default client (HelloRetryRequest)", curves: []tls.CurveID{tls.X25519}, mode: "hybrid", group: 0x001D, retry: true},
+		{name: "go server with only X25519, pion default client (HelloRetryRequest)", curves: []tls.CurveID{tls.X25519}, mode: "hybrid", group: 0x001D, retry: true, suite: tls.TLS_AES_128_GCM_SHA256},
 		{name: "go default server, pion classic-only client", mode: "classic", group: 0x001D},
 		{name: "P-384 root -> P-384 intermediate -> P-384 leaf, ecdsa_secp384r1_sha384, pion SingleCaDer", mode: "hybrid", group: 0x11EC,
 			cert: pki.chain(pki.leaf384, pki.int384), anchor: pki.root384, scheme: 0x0503},
@@ -355,6 +414,9 @@ func main() {
 			cert: pki.chain(pki.leaf384, pki.int384), anchor: pki.otherRoot, fail: "bad_certificate"},
 		{name: "P-384 leaf under an impostor intermediate (same name, other key) is rejected", mode: "hybrid", group: 0x11EC,
 			cert: pki.chain(pki.leaf384, pki.impostorInt), anchor: pki.root384, fail: "bad_certificate"},
+	}
+	for _, suite := range []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_CHACHA20_POLY1305_SHA256, tls.TLS_AES_256_GCM_SHA384} {
+		cases = append(cases, hcase{name: tls.CipherSuiteName(suite) + " exporter", mode: "classic", group: 0x001D, suite: suite})
 	}
 	failures := 0
 	for _, c := range cases {

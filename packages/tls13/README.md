@@ -80,6 +80,16 @@ failure. Use `close()` to erase private handshake material and discard buffered 
 when the transport ends or rejects peer transport parameters. The client also exposes
 `is_connected()` and `peer_certificates()` for diagnostics.
 
+## Exporting keying material
+
+Call `export_keying_material(label, context, length)` on `TlsClient` after
+`Connected` or on `QuicTlsClient` after `HandshakeComplete`. The RFC 8446
+§7.5 exporter uses the transcript through the authenticated server Finished.
+Use an application-specific label of 1–249 bytes. Both `None` and an empty
+context hash the empty string. The output length can be 0–8160 bytes for
+SHA-256 or 0–12240 bytes for SHA-384. Calls fail before handshake completion
+and after `close()`, which erases the exporter master secret.
+
 ## Migrating to 0.3.0
 
 The TCP client's negotiated ALPN is available through both `client.alpn` and
@@ -98,6 +108,10 @@ The framing kernels are `#verify` and extract with `pionc extract-lean --pkg tls
 ## Verification
 
 - `pionc test --only-pkg --json packages/tls13`: RFC 8448 §3 (simple 1-RTT: ClientHello, client Finished, application data and `close_notify` records byte-identical; NewSessionTicket consumed) and §5 (HelloRetryRequest to P-256 with cookie and padding: ClientHello1, ClientHello2 and client Finished byte-identical); tampered CertificateVerify / Finished (`decrypt_error`), corrupted tags (`bad_record_mac`), one-octet-at-a-time feeding, single-chunk delivery of flight + ticket + data + close; a scripted server covering leaf / CA / forged / non-CA / missed pins, expired leaves, wrong and empty hostnames, P-256 chains, AES-256-GCM-SHA384 and ChaCha20-Poly1305, ALPN, unsolicited extensions, 7-byte handshake records, `101 Switching Protocols` plus the first WebSocket frame coalesced with the server flight, KeyUpdate both ways, compatibility mode, peer alerts, TLS 1.2 downgrade answers and declined client authentication.
+- `sh packages/tls13/interop/run.sh`: checks RFC 8446 exporter bytes against Go
+  `crypto/tls` for all three suites, including HelloRetryRequest with AES-128-GCM.
+  Tests cover absent, empty and nonempty contexts and lengths of 0, 32, 64 and
+  the negotiated hash's HKDF limit.
 - `packages/tls13/wasm_smoke`: rebuilds the RFC 8448 §3 ClientHello, checks the key schedule and round-trips records on all three suites (Native + `wasm32`).
 - Host names may be DNS names or IP literals (`192.0.2.7`, `2001:db8::1`, `[2001:db8::1]`); IP literals send no SNI and match IP SANs.
 

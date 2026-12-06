@@ -21,7 +21,10 @@ state (RFC 9000), loss recovery and NewReno (RFC 9002), and unreliable datagrams
   expires and after queuing application work. Recompute the deadline after each
   call. The core owns packet pacing, delayed ACKs, loss timers, and PTO probes.
 - After `HandshakeComplete`, open streams or send on a stream the peer opened.
-  `write_stream` returns the accepted prefix length and queues FIN only if it
+  Call `export_keying_material(label, context, length)` after that event and
+  before closing to derive application keying material from the TLS handshake
+  (RFC 8446 §7.5). See the [TLS exporter API](../tls13/README.md#exporting-keying-material)
+  for argument limits and context semantics. `write_stream` returns the accepted prefix length and queues FIN only if it
   accepted all supplied bytes. Retry an unaccepted suffix after `Writable`.
   Receiving `StreamData` releases receive credit as the bytes are handed to the
   application. Set nonzero initial receive windows and stream counts in the
@@ -36,8 +39,10 @@ state (RFC 9000), loss recovery and NewReno (RFC 9002), and unreliable datagrams
 Applications supply socket I/O, path selection and certificate policy. The
 client uses QUIC v1 with Initial, Handshake and 1-RTT keys and a 1200-byte send
 budget. 0-RTT, active path migration, ECN processing, and MTU discovery are outside
-this client API. Packet protection and the connection engine use Pion. The
-existing TLS dependency selects the pure-Pion crypto path on Wasm32.
+this client API. Packet AEAD uses `crypto_accel` for AES-GCM acceleration on
+supported x86-64 and AArch64 CPUs, with a pure Pion fallback on Wasm32 and CPUs
+without the required instructions. Header protection and the connection engine
+use Pion.
 
 ## Verification
 
@@ -56,7 +61,9 @@ Two independent QUIC implementations serve as interoperability peers over real
 localhost UDP on Linux, with `pionc` on PATH:
 
 - `sh packages/quic/interop/run.sh` runs against quic-go v0.54.1, built with the Go
-  1.24.4 toolchain (selected through `GOTOOLCHAIN`; quic-go v0.54.1 predates Go 1.26).
+  1.24.4 toolchain (selected through `GOTOOLCHAIN`). It also compares exporter
+  output byte for byte with `ConnectionState().TLS.ExportKeyingMaterial`
+  for absent, empty and nonempty contexts at lengths 0, 32 and 64 bytes.
 - `sh packages/quic/interop/run_aioquic.sh` (Python 3.10+) runs against aioquic
   1.9.2. Set `PYTHON` to an interpreter that already has `aioquic` installed to
   skip the temporary virtual environment.
@@ -73,4 +80,4 @@ peer-observed Key Update followed by more data, and graceful close. Pass
 `sh packages/quic/bench/run_bench.sh` compares the Pion package with quic-go's
 `quicvarint` and with the Go standard library AES-GCM and AES header-protection
 primitives that quic-go's packet sealer uses. Results are in
-[`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v010).
+[`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v011).
