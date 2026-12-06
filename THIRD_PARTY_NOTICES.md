@@ -266,3 +266,24 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 - `packages/mlkem768/acvp_test.pion` includes ML-KEM-768 test cases from the NIST [ACVP-Server](https://github.com/usnistgov/ACVP-Server) `gen-val/json-files/ML-KEM-keyGen-FIPS203` and `ML-KEM-encapDecap-FIPS203` sets. These are works of the U.S. Government and are not subject to copyright protection in the United States.
 - `packages/sha3/vectors_test.pion` uses the example messages from NIST FIPS 202 and its example value files (U.S. Government works).
+
+### Folio W1 vector path: hayro, Vello, kurbo, libm (`packages/folio_syntax/`, `packages/folio_interpret/`, `packages/folio_render/`, `packages/sparse_strip/`)
+Ported algorithms, used under the MIT option of their dual licences (full MIT text in `LICENSE`, Apache-2.0 in
+`LICENSES/Apache-2.0.txt`):
+- **hayro-syntax 0.9.0, hayro-interpret 0.9.0, hayro 0.9.0** (`LaurenzV/hayro`): Copyright (c) The Hayro Authors,
+  Apache-2.0 OR MIT. Ported to `folio_syntax`, `folio_interpret` and `folio_render/src/renderer.pion`.
+- **vello_common 0.3.0, vello_cpu 0.3.0** (`linebender/vello`): Copyright 2020 the Vello Authors, Apache-2.0 OR MIT.
+  Ported to `packages/sparse_strip/src/` (all files except `kurbo_*` and `libm_*`).
+- **kurbo 0.13.1** (`linebender/kurbo`): Copyright (c) 2018 Raph Levien, Copyright 2023 the Kurbo Authors,
+  Apache-2.0 OR MIT. Ported to `packages/sparse_strip/src/kurbo_*.pion`.
+- **libm 0.2.16** (`rust-lang/compiler-builtins`, `libm/`): MIT; Copyright (c) 2018 Jorge Aparicio; derived from
+  musl libc, Copyright (c) 2005-2020 Rich Felker, et al. (MIT); `cbrt` from core-math, Copyright (c) 2021-2022
+  Alexei Sibidanov (MIT). Ported to `packages/sparse_strip/src/libm_*.pion` and `packages/folio_interpret/src/libm.pion`.
+  Several functions originate in FreeBSD msun and carry this notice, reproduced in the files that port them:
+
+  > Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+  > Developed at SunPro (SunSoft), a Sun Microsystems, Inc. business.
+  > Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice
+  > is preserved.
+
+  `pow` carries the same permission notice with "Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved."

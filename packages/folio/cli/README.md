@@ -22,4 +22,4 @@ python3 packages/folio/bench/oracle_run.py --engine cmd:out/folio-cli-wasm --onl
 `bench/bench_w1.py` is the W1 vector-bucket timing driver (Rust product wasm, Rust native `opt-level="z"` and
 `3`, Folio wasm32 and native; one pinned process per sample, engines rotated each round, every run checked
 against its engine's golden). `bench/folio_run.mjs` runs the wasm build like `pion_wasm_rt.mjs` and records
-compile and instantiate times and the final linear memory size.
+compile and instantiate times and the final linear memory size. `test_bench_w1.py` holds the regression tests of the driver's validation (run in CI).

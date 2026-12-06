@@ -1,39 +1,59 @@
 #!/usr/bin/env python3
-"""Folio W1 vector-bucket head-to-head (run on Linux; needs taskset, node, the Rust oracle and PION_WASM_RT): Rust (product worker) vs Folio (Pion), wasm32 and native.
+"""Folio W1 vector-bucket head-to-head: Rust (product worker) vs Folio (Pion), wasm32 and native.
+
+Runs on Linux (taskset, wait4) with node, the Rust oracle (`packages/folio/bench/rust-oracle/build.sh`) and
+PION_WASM_RT. Environment: FOLIO_OUT (directory with folio-cli and folio-cli.wasm), FOLIO_ORACLE (oracle build
+output), FOLIO_CORPUS_DIR (corpus cache of `corpus/fetch.py`), optional FOLIO_TREE, FOLIO_SCRATCH, CPU, ROUNDS,
+WARMUP, REPEAT, PXS, ENGINES.
 
 Each sample is one fresh process pinned to one core, running one (entry, page, px) scenario with
-`--timing --repeat R`: iteration 0 is the cold render, iterations 1..R-1 steady state. The order of the
-engines is rotated every round. Every run's page line is checked against the engine's own expected hash
-(wasm32 golden for Rust wasm and both Folio builds, native golden for Rust native).
-Output: JSON with every sample, plus a markdown summary on stdout.
+`--timing --repeat R`: iteration 0 is the cold render, iterations 1..R-1 steady state. The engine order is
+rotated every round. Every run goes through the W0 validation path (`packages/folio/bench/expected.py`
+`check_run`: exact page lines, statuses and the exact set of timing keys, no duplicates, exit status 0), and its
+page line must equal the engine's golden line field by field (wasm32 golden for the Rust product wasm and both
+Folio builds, native golden for the Rust native builds). The wasm runner of Folio must also report its compile /
+instantiate / memory statistics for exactly this run. Any problem stops the script with status 1; the summary is
+only written for a complete, valid sample set.
+
+Phases have the same boundaries on both sides: `render` is the worker call that renders and builds the response
+frame (17-byte header + pixels), `copy` the host copying the frame out, `open` parsing, `copy_in` handing the
+document to the worker. Cold end-to-end = compile + instantiate (wasm) + copy_in + open + render + copy of
+iteration 0, i.e. start of the engine to the first consumable frame (process start-up is not counted on either
+side). Known remaining asymmetry: the Rust wasm host copies the frame out of linear memory in JavaScript, the
+Folio wasm program copies it inside wasm.
 """
-import json, os, statistics, subprocess, sys, time, resource
+import json
+import os
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# The repository root, the directory holding folio-cli / folio-cli.wasm, the Rust oracle build output
-# (packages/folio/bench/rust-oracle/build.sh) and the corpus cache (packages/folio/bench/corpus/fetch.py).
+GNU_TIME = os.environ.get("GNU_TIME", "/usr/bin/time")
 TREE = os.environ.get("FOLIO_TREE", os.path.normpath(os.path.join(HERE, "../../../..")))
-O = os.environ["FOLIO_OUT"]
-ORA = os.environ["FOLIO_ORACLE"]
-CORPUS = os.path.join(os.environ.get("FOLIO_CORPUS_DIR", os.path.expanduser("~/.cache/folio-corpus")), "sha256")
-W = os.environ.get("FOLIO_SCRATCH", "/tmp")
-CPU = int(os.environ.get("CPU", "3"))
-ROUNDS = int(os.environ.get("ROUNDS", "7"))
-WARMUP = int(os.environ.get("WARMUP", "1"))
-REPEAT = int(os.environ.get("REPEAT", "10"))
-RT = os.environ["PION_WASM_RT"]
+sys.path.insert(0, os.path.join(TREE, "packages/folio/bench"))
+import expected  # noqa: E402
 
 SCEN = [("vector_paths", 0), ("path_rendering_16", 0), ("integration_coat_of_arms", 0),
         ("page_rotation_90", 0), ("cropbox_rotate_2page", 1)]
-PXS = [int(x) for x in os.environ.get("PXS", "256,1024,4096").split(",")]
 
-ENGINES = {
-    "rust_wasm": (["node", TREE + "/packages/folio/bench/rust-oracle/run_wasm.mjs", ORA + "/wasm/pdf-worker.wasm"], "wasm"),
-    "folio_wasm": (["node", HERE + "/folio_run.mjs", O + "/folio-cli.wasm"], "wasm"),
-    "rust_native_oz": ([ORA + "/bin/folio-rust-oracle"], "native"),
-    "rust_native_o3": ([ORA + "/bin/folio-rust-oracle-o3"], "native"),
-    "folio_native": ([O + "/folio-cli"], "wasm"),
-}
+
+class BenchError(Exception):
+    pass
+
+
+def engines(out, oracle):
+    """name -> (argv prefix, timing kind of expected.py, golden kind)."""
+    return {
+        "rust_wasm": (["node", TREE + "/packages/folio/bench/rust-oracle/run_wasm.mjs",
+                       oracle + "/wasm/pdf-worker.wasm"], "wasm", "wasm"),
+        "folio_wasm": (["node", HERE + "/folio_run.mjs", out + "/folio-cli.wasm"], "native", "wasm"),
+        "rust_native_oz": ([oracle + "/bin/folio-rust-oracle"], "native", "native"),
+        "rust_native_o3": ([oracle + "/bin/folio-rust-oracle-o3"], "native", "native"),
+        "folio_native": ([out + "/folio-cli"], "native", "wasm"),
+    }
 
 
 def manifest():
@@ -42,135 +62,210 @@ def manifest():
 
 
 def gold(name):
+    """(px, id, page) -> the engine line fields of the golden listing (file_sha .. status)."""
     d = {}
-    for l in open(TREE + "/packages/folio/bench/goldens/" + name):
-        f = l.rstrip("\n").split("\t")
-        d[(int(f[0]), f[1], f[3])] = f[8]
+    for line in open(TREE + "/packages/folio/bench/goldens/" + name):
+        f = line.rstrip("\n").split("\t")
+        if not f[3].isdigit():
+            continue  # a document-level line (page "-"): no page was rendered
+        key = (int(f[0]), f[1], int(f[3]))
+        if key in d:
+            raise BenchError("duplicate golden line %r" % (key,))
+        d[key] = f[2:]
     return d
 
 
-GOLD = {"wasm": gold("wasm32-simd128.tsv"), "native": gold("native-x86_64.tsv")}
+def page_entry(entry, page):
+    """The manifest entry restricted to one page, for expected.py's exact key set."""
+    e = dict(entry)
+    e["pages"] = {"first": page, "last": page}
+    return e
 
 
-def path_of(e):
-    if e["source"]["kind"] == "selfmade":
-        return TREE + "/packages/folio/bench/corpus/" + e["source"]["path"]
-    return CORPUS + "/" + e["sha256"]
+def validate(kind, gkind, entry, page, px, stdout, stderr, returncode, repeat, golds, stats=None, path=None):
+    """Problems of one run (an empty list when it is exactly the expected run) and its timings."""
+    e = page_entry(entry, page)
+    lines, timings, problems = expected.check_run(kind, e, stdout, stderr, returncode, repeat)
+    if page in lines:
+        want = golds[gkind].get((px, entry["id"], page))
+        got = lines[page].split("\t")
+        if want is None:
+            problems.append("no golden line for %s page %d @%d" % (entry["id"], page, px))
+        elif got != want:
+            problems.append("page %d @%d differs from the %s golden: %s" % (page, px, gkind, "\t".join(got)))
+    if stats is not None:
+        f = stats.split()
+        names = ["compile_ns", "instantiate_ns", "run_ns", "memory_pages"]
+        if len(f) < 9 or [f[i] for i in (0, 2, 4, 6)] != names or f[8] != "args":
+            problems.append("malformed wasm statistics line %r" % stats)
+        else:
+            args = f[9:]
+            if args[-1:] != [path] or "--px" not in args or args[args.index("--px") + 1] != str(px):
+                problems.append("wasm statistics are for another run: %r" % " ".join(args))
+            for i in (1, 3, 5, 7):
+                try:
+                    if float(f[i]) <= 0:
+                        problems.append("wasm statistic %s is not positive" % f[i - 1])
+                except ValueError:
+                    problems.append("wasm statistic %s is not a number" % f[i - 1])
+    return problems, timings
 
 
-def run(engine, eid, page, px, path):
-    cmd, gkind = ENGINES[engine]
-    stats = W + "/bench-stats.txt"
+def run(name, eng, entry, page, px, path, cpu, repeat, golds, scratch):
+    cmd, kind, gkind = eng
+    stats_path = os.path.join(scratch, "bench-stats.txt")
     env = dict(os.environ)
-    env["FOLIO_WASM_STATS"] = stats
-    if os.path.exists(stats):
-        os.remove(stats)
-    argv = ["taskset", "-c", str(CPU)] + cmd + ["--timing", "--repeat", str(REPEAT), "--px", str(px),
+    env["FOLIO_WASM_STATS"] = stats_path
+    if os.path.exists(stats_path):
+        os.remove(stats_path)
+    argv = ["taskset", "-c", str(cpu)] + cmd + ["--timing", "--repeat", str(repeat), "--px", str(px),
                                                  "--pages", "%d-%d" % (page, page), path]
-    t0 = time.perf_counter()
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     out, err = p.communicate()
-    wall = time.perf_counter() - t0
-    if p.returncode != 0:
-        raise SystemExit("%s %s failed: %s" % (engine, eid, err.decode()[-500:]))
-    line = out.decode().strip().split("\n")[0].split("\t")
-    want = GOLD[gkind].get((px, eid, str(page)))
-    ok = line[6] == want
-    t = {}
-    for l in err.decode().split("\n"):
-        f = l.split("\t")
-        if len(f) == 6 and f[0] == "timing":
-            t.setdefault(f[2], []).append(int(f[5]))
-    rec = {"engine": engine, "id": eid, "page": page, "px": px, "w": int(line[2]), "h": int(line[3]),
-           "hash_ok": ok, "wall_s": wall, "timing": t}
-    if os.path.exists(stats):
-        s = open(stats).read().split()
-        rec["wasm_stats"] = {s[i]: s[i + 1] for i in range(0, 8, 2)}
+    stats = None
+    if name == "folio_wasm":
+        stats = open(stats_path).read().strip() if os.path.exists(stats_path) else ""
+        if "\n" in stats:
+            stats = "duplicate statistics lines"
+    problems, timings = validate(kind, gkind, entry, page, px, out.decode(), err.decode(), p.returncode, repeat,
+                                 golds, stats, path)
+    if problems:
+        raise BenchError("%s %s p%d @%d: %s" % (name, entry["id"], page, px, "; ".join(problems)))
+    rec = {"engine": name, "id": entry["id"], "page": page, "px": px, "timing": {}}
+    for (phase, pg, it), v in timings.items():
+        rec["timing"].setdefault(phase, {})[str(it)] = v
+    if stats is not None:
+        f = stats.split()
+        rec["wasm_stats"] = {f[i]: float(f[i + 1]) for i in range(0, 8, 2)}
     return rec
 
 
-def peak_rss(engine, eid, page, px, path):
-    cmd, _ = ENGINES[engine]
-    argv = ["taskset", "-c", str(CPU)] + cmd + ["--px", str(px), "--pages", "%d-%d" % (page, page), path]
-    p = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    _, status, ru = os.wait4(p.pid, 0)
-    return ru.ru_maxrss
+def peak_rss(name, eng, entry, page, px, path, cpu, golds):
+    """Peak RSS (kB) of one complete, valid run without timing, read by GNU time.
+
+    Not `wait4` from here: the kernel carries the forking process's high-water RSS over `exec`, so every child
+    of this Python process would report at least this process's own RSS (about 16 MB)."""
+    cmd, kind, gkind = eng
+    with tempfile.NamedTemporaryFile("r", suffix=".rss") as f:
+        argv = [GNU_TIME, "-f", "%M", "-o", f.name, "taskset", "-c", str(cpu)] + cmd + [
+            "--px", str(px), "--pages", "%d-%d" % (page, page), path]
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        lines = f.read().split()
+    problems, _ = validate(kind, gkind, entry, page, px, p.stdout.decode(), None, p.returncode, 1, golds)
+    if not problems and (not lines or not lines[-1].isdigit()):
+        problems = ["no peak RSS from %s" % GNU_TIME]
+    if problems:
+        raise BenchError("RSS run %s %s p%d @%d: %s" % (name, entry["id"], page, px, "; ".join(problems)))
+    return int(lines[-1])
 
 
-def main():
-    man = manifest()
-    engines = os.environ.get("ENGINES", ",".join(ENGINES)).split(",")
-    samples = []
-    for rnd in range(WARMUP + ROUNDS):
-        order = engines[rnd % len(engines):] + engines[:rnd % len(engines)]
-        for eid, page in SCEN:
-            path = path_of(man[eid])
-            for px in PXS:
-                for eng in order:
-                    r = run(eng, eid, page, px, path)
-                    r["round"] = rnd
-                    r["warmup"] = rnd < WARMUP
-                    samples.append(r)
-        print("round", rnd, "done", file=sys.stderr, flush=True)
-    rss = {}
-    for eid, page in SCEN:
-        for px in PXS:
-            for eng in engines:
-                rss["%s|%s|%d" % (eng, eid, px)] = peak_rss(eng, eid, page, px, path_of(man[eid]))
-    json.dump({"samples": samples, "rss_kb": rss, "cpu": CPU, "repeat": REPEAT}, open(W + "/bench-w1.json", "w"))
-    summarize(samples, rss, engines)
+def check_complete(samples, names, pxs, rounds):
+    """Exactly one sample per (round, engine, scenario, px)."""
+    seen = {}
+    for s in samples:
+        key = (s["round"], s["engine"], s["id"], s["page"], s["px"])
+        if key in seen:
+            raise BenchError("duplicate sample %r" % (key,))
+        seen[key] = s
+    want = {(r, e, i, p, px) for r in range(rounds) for e in names for i, p in SCEN for px in pxs}
+    if set(seen) != want:
+        raise BenchError("sample set incomplete: missing %d, unexpected %d" % (len(want - set(seen)),
+                                                                             len(set(seen) - want)))
 
 
 def med(v):
-    return statistics.median(v) if v else float("nan")
+    return statistics.median(v)
 
 
-def summarize(samples, rss, engines):
-    S = [s for s in samples if not s["warmup"]]
-    bad = [s for s in S if not s["hash_ok"]]
-    print("hash mismatches:", len(bad), [(b["engine"], b["id"], b["px"]) for b in bad[:10]])
-    print()
-    print("| scenario | px | " + " | ".join(engines) + " |")
-    print("|---|---|" + "---|" * len(engines))
-    agg = {e: {"cold": 0.0, "steady": 0.0} for e in engines}
+def cold_e2e(s):
+    t = s["timing"]
+    total = t["copy_in"]["0"] + t["open"]["0"] + t["render"]["0"] + t["copy"]["0"]
+    if "compile" in t:
+        total += t["compile"]["0"] + t["instantiate"]["0"]
+    elif "wasm_stats" in s:
+        total += s["wasm_stats"]["compile_ns"] + s["wasm_stats"]["instantiate_ns"]
+    return total
+
+
+def summarize(samples, rss, names, pxs, warmup, out):
+    S = [s for s in samples if s["round"] >= warmup]
+    w = out.write
+    w("| scenario | px | " + " | ".join(names) + " |\n|---|---|" + "---|" * len(names) + "\n")
+    agg = {e: [0.0, 0.0, 0.0] for e in names}
     for eid, page in SCEN:
-        for px in PXS:
+        for px in pxs:
             row = []
-            for e in engines:
+            for e in names:
                 xs = [s for s in S if s["engine"] == e and s["id"] == eid and s["px"] == px]
-                cold = med([s["timing"]["render"][0] for s in xs]) / 1e6
-                steady = med([med(s["timing"]["render"][1:]) for s in xs]) / 1e6
-                agg[e]["cold"] += cold
-                agg[e]["steady"] += steady
-                row.append("%.2f / %.2f" % (cold, steady))
-            print("| %s p%d | %d | %s |" % (eid, page, px, " | ".join(row)))
-    print("| **sum** | | " + " | ".join("%.1f / %.1f" % (agg[e]["cold"], agg[e]["steady"]) for e in engines) + " |")
-    print()
-    print("open ms (median over all samples):", {e: round(med([s["timing"]["open"][0] for s in S if s["engine"] == e]) / 1e6, 3) for e in engines})
-    comp = {}
-    for e in engines:
-        xs = [s for s in S if s["engine"] == e]
-        if e == "rust_wasm":
-            comp[e] = {"compile_ms": med([s["timing"]["compile"][0] for s in xs]) / 1e6,
-                       "instantiate_ms": med([s["timing"]["instantiate"][0] for s in xs]) / 1e6,
-                       "max_memory_pages": max(max(s["timing"].get("memory_pages", [0])) for s in xs)}
-        elif "wasm_stats" in (xs[0] if xs else {}):
-            comp[e] = {"compile_ms": med([int(s["wasm_stats"]["compile_ns"]) for s in xs]) / 1e6,
-                       "instantiate_ms": med([int(s["wasm_stats"]["instantiate_ns"]) for s in xs]) / 1e6,
-                       "max_memory_pages": max(float(s["wasm_stats"]["memory_pages"]) for s in xs)}
-    print("wasm startup:", json.dumps(comp))
+                first = med([s["timing"]["render"]["0"] + s["timing"]["copy"]["0"] for s in xs]) / 1e6
+                e2e = med([cold_e2e(s) for s in xs]) / 1e6
+                steady = med([med([s["timing"]["render"][k] + s["timing"]["copy"][k]
+                                   for k in s["timing"]["render"] if k != "0"]) for s in xs]) / 1e6
+                for i, v in enumerate((e2e, first, steady)):
+                    agg[e][i] += v
+                row.append("%.2f / %.2f / %.2f" % (e2e, first, steady))
+            w("| %s p%d | %d | %s |\n" % (eid, page, px, " | ".join(row)))
+    w("| **sum** | | " + " | ".join("%.1f / %.1f / %.1f" % tuple(agg[e]) for e in names) + " |\n\n")
+    w("Cells: cold end-to-end / first frame (render + copy, iteration 0) / steady frame (median of iterations "
+      "1..R-1), ms, medians over rounds.\n\n")
     mem = {}
-    for e in comp:
+    for e in names:
         for eid, page in SCEN:
-            for px in PXS:
+            for px in pxs:
                 xs = [s for s in S if s["engine"] == e and s["id"] == eid and s["px"] == px]
-                if e == "rust_wasm":
-                    v = max(max(s["timing"].get("memory_pages", [0])) for s in xs)
+                if "memory_pages" in xs[0]["timing"]:
+                    v = max(max(s["timing"]["memory_pages"].values()) for s in xs)
+                elif "wasm_stats" in xs[0]:
+                    v = max(s["wasm_stats"]["memory_pages"] for s in xs)
                 else:
-                    v = max(float(s["wasm_stats"]["memory_pages"]) for s in xs)
+                    continue
                 mem.setdefault("%s p%d @%d" % (eid, page, px), {})[e] = v
-    print("wasm memory pages per scenario:", json.dumps(mem))
-    print("peak RSS kB:", json.dumps(rss))
+    w("wasm memory pages: " + json.dumps(mem) + "\n\npeak RSS kB: " + json.dumps(rss) + "\n")
+    return agg
+
+
+def main():
+    out_dir, oracle = os.environ["FOLIO_OUT"], os.environ["FOLIO_ORACLE"]
+    corpus = os.path.join(os.environ.get("FOLIO_CORPUS_DIR", os.path.expanduser("~/.cache/folio-corpus")), "sha256")
+    scratch = os.environ.get("FOLIO_SCRATCH", "/tmp")
+    cpu = int(os.environ.get("CPU", "3"))
+    rounds, warmup = int(os.environ.get("ROUNDS", "7")), int(os.environ.get("WARMUP", "1"))
+    repeat = int(os.environ.get("REPEAT", "10"))
+    pxs = [int(x) for x in os.environ.get("PXS", "256,1024,4096").split(",")]
+    all_eng = engines(out_dir, oracle)
+    names = os.environ.get("ENGINES", ",".join(all_eng)).split(",")
+    golds = {"wasm": gold("wasm32-simd128.tsv"), "native": gold("native-x86_64.tsv")}
+    man = manifest()
+
+    def path_of(e):
+        if e["source"]["kind"] == "selfmade":
+            return TREE + "/packages/folio/bench/corpus/" + e["source"]["path"]
+        return os.path.join(corpus, e["sha256"])
+
+    samples = []
+    try:
+        for rnd in range(warmup + rounds):
+            order = names[rnd % len(names):] + names[:rnd % len(names)]
+            for eid, page in SCEN:
+                for px in pxs:
+                    for name in order:
+                        r = run(name, all_eng[name], man[eid], page, px, path_of(man[eid]), cpu, repeat, golds, scratch)
+                        r["round"] = rnd
+                        samples.append(r)
+            print("round", rnd, "done", file=sys.stderr, flush=True)
+        check_complete(samples, names, pxs, warmup + rounds)
+        rss = {}
+        for eid, page in SCEN:
+            for px in pxs:
+                for name in names:
+                    rss["%s|%s|%d" % (name, eid, px)] = peak_rss(name, all_eng[name], man[eid], page, px,
+                                                                path_of(man[eid]), cpu, golds)
+    except BenchError as e:
+        print("bench_w1: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    json.dump({"samples": samples, "rss_kb": rss, "cpu": cpu, "repeat": repeat, "warmup": warmup},
+              open(os.path.join(scratch, "bench-w1.json"), "w"))
+    summarize(samples, rss, names, pxs, warmup, sys.stdout)
 
 
 if __name__ == "__main__":
