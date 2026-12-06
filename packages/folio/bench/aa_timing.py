@@ -21,14 +21,19 @@ and `copy` (frame out of the worker) per page and iteration, `memory_pages`
 (wasm linear memory in 64 KiB pages after each render; wasm only), plus `wall`
 and `cpu` (user + system) of the whole process.
 
-A run is only a sample if it is a valid one: both sides must exit 0, print
-byte-identical stdout, cover exactly the manifest's pages with the expected
-statuses (the checks of oracle_run.py) and report the same set of timed
-phases. Otherwise the script stops with status 1. `--rss-only` measures the
-peak resident set (kB, from wait4) of one run per scenario for both sides under
-the same checks.
+A run is only a sample if it is exactly the expected one (expected.py, the
+validation path shared by all drivers): the engine exits 0; its page lines are
+the manifest's key set with the expected statuses; its timing lines are exactly
+the phases of its engine kind for every document, page and iteration
+0..repeat-1, each once, each a positive integer; and both sides print
+byte-identical stdout. Anything else stops the script with status 1, also when
+both sides are wrong in the same way. `--rss-only` measures the peak resident
+set (kB, from wait4) of one run per scenario for both sides under the same
+checks.
 
-Output rows (TSV): round phase px id bucket side position kind page iter value status
+The output file starts with a `#plan` line (the expected work as JSON), from
+which aa_stats.py rebuilds the exact expected rows, then a header and the rows:
+round phase px id bucket side position kind page iter value status
 Zero dependencies (Python 3.8+, Linux for taskset and wait4).
 """
 import argparse
@@ -41,9 +46,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from oracle_run import DEFAULT_CACHE, DEFAULT_MANIFEST, FIELDS, engine_command, entry_path, validate  # noqa: E402
-
-HEADER = "round\tphase\tpx\tid\tbucket\tside\tposition\tkind\tpage\titer\tvalue\tstatus\n"
+import expected  # noqa: E402
+from oracle_run import DEFAULT_CACHE, DEFAULT_MANIFEST, engine_command, entry_path  # noqa: E402
 
 
 def engine_argv(command, cpu, px, entry, path, extra):
@@ -52,15 +56,15 @@ def engine_argv(command, cpu, px, entry, path, extra):
             "--pages", f"{entry['pages']['first']}-{entry['pages']['last']}", path]
 
 
-def check_output(entry, stdout, code, what):
-    """Returns {page or '-': status} for a valid run, or raises ValueError saying what is wrong."""
-    if code != 0:
-        raise ValueError(f"{what}: engine exited with status {code}")
-    lines = [line for line in stdout.decode("utf-8", "replace").split("\n") if line.count("\t") == FIELDS - 1]
-    _, problems = validate(entry, lines)
+def checked(kind, entry, stdout, stderr, code, repeat, what):
+    """The run's (page lines, timings) if it is exactly the expected run; raises ValueError otherwise."""
+    lines, timings, problems = expected.check_run(
+        kind, entry, stdout.decode("utf-8", "replace"),
+        None if stderr is None else stderr.decode("utf-8", "replace"), code, repeat)
     if problems:
-        raise ValueError(f"{what}: " + "; ".join(problems))
-    return {line.split("\t")[1]: line.split("\t")[7] for line in lines}
+        raise ValueError(f"{what}: " + "; ".join(problems[:6])
+                         + (f"; and {len(problems) - 6} more" if len(problems) > 6 else ""))
+    return lines, timings
 
 
 def run_once(command, cpu, px, entry, path, repeat):
@@ -73,14 +77,7 @@ def run_once(command, cpu, px, entry, path, repeat):
     wall = time.monotonic_ns() - started
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     cpu_ns = int(((after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)) * 1e9)
-    rows = []
-    for line in err.decode("utf-8", "replace").split("\n"):
-        parts = line.split("\t")
-        if len(parts) == 6 and parts[0] == "timing":
-            rows.append((parts[2], parts[3], int(parts[4]), int(parts[5])))
-    rows.append(("wall", "-", 0, wall))
-    rows.append(("cpu", "-", 0, cpu_ns))
-    return out, rows, proc.returncode
+    return out, err, proc.returncode, wall, cpu_ns
 
 
 def peak_rss(command, cpu, px, entry, path):
@@ -114,56 +111,77 @@ def main():
     with open(args.manifest, encoding="utf-8") as handle:
         manifest = json.load(handle)
     manifest_dir = os.path.dirname(os.path.abspath(args.manifest))
-    sides = {"A": engine_command(args.a), "B": engine_command(args.b)}
-    sizes = [int(value) for value in args.px.split(",")]
+    if args.repeat < 1 or args.rounds < 0 or args.warmup < 0:
+        parser.error("--repeat must be at least 1; --rounds and --warmup cannot be negative")
+    try:
+        sides = {"A": engine_command(args.a), "B": engine_command(args.b)}
+        kinds = {"A": expected.engine_kind(args.a), "B": expected.engine_kind(args.b)}
+        sizes = expected.plan_sizes(args.px)
+        expected.check_manifest(manifest)
+    except ValueError as error:
+        parser.error(str(error))
+    plan = expected.sample_plan(manifest, kinds, sizes, args.warmup, args.rounds, args.repeat,
+                                "rss" if args.rss_only else "timing")
+    wanted = expected.expected_rows(plan)
+    written = {}
+
+    def write(out, key, position, value):
+        problems = []
+        if key not in wanted or not expected.insert(written, key, value, problems, "row"):
+            raise ValueError(f"internal error: row {expected.key_text(key)} is not an expected new row")
+        round_index, px, ident, side, kind, page, iteration = key
+        phase, bucket, status = wanted[key]
+        out.write(f"{round_index}\t{phase}\t{px}\t{ident}\t{bucket}\t{side}\t{position}\t{kind}\t{page}\t"
+                  f"{iteration}\t{value}\t{status}\n")
+
     try:
         with open(args.out, "w", encoding="utf-8") as out:
-            out.write(HEADER)
+            out.write("#plan " + json.dumps(plan, sort_keys=True) + "\n")
+            out.write("\t".join(expected.SAMPLE_COLUMNS) + "\n")
             if args.rss_only:
                 for px in sizes:
                     for entry in manifest["entries"]:
                         path = entry_path(entry, manifest_dir, args.cache)
                         outputs = {}
-                        for position, side in enumerate(("A", "B")):
+                        for position, side in enumerate(expected.SIDES):
                             stdout, code, rss = peak_rss(sides[side], args.cpu, px, entry, path)
-                            check_output(entry, stdout, code, f"{entry['id']} px {px} side {side}")
+                            checked(kinds[side], entry, stdout, None, code, 1, f"{entry['id']} px {px} side {side}")
                             outputs[side] = stdout
-                            out.write(f"0\trss\t{px}\t{entry['id']}\t{entry['bucket']}\t{side}\t{position}\t"
-                                      f"rss_kb\t-\t0\t{rss}\t-\n")
+                            write(out, (0, px, entry["id"], side, "rss_kb", expected.DOCUMENT, 0), position, rss)
                         if outputs["A"] != outputs["B"]:
                             raise ValueError(f"{entry['id']} px {px}: stdout differs between A and B")
-                return 0
-            for round_index in range(args.warmup + args.rounds):
-                phase = "warmup" if round_index < args.warmup else "measure"
-                order = ("A", "B") if round_index % 2 == 0 else ("B", "A")
-                load = "0"
-                if os.path.exists("/proc/loadavg"):
-                    with open("/proc/loadavg", encoding="ascii") as handle:
-                        load = handle.read().split()[0]
-                sys.stderr.write(f"round {round_index} ({phase}) order {''.join(order)} load1 {load}\n")
-                out.write(f"{round_index}\t{phase}\t0\t-\t-\t-\t0\tload1_x100\t-\t0\t{int(float(load) * 100)}\t-\n")
-                for px in sizes:
-                    for entry in manifest["entries"]:
-                        path = entry_path(entry, manifest_dir, args.cache)
-                        outputs, keys = {}, {}
-                        for position, side in enumerate(order):
-                            stdout, rows, code = run_once(sides[side], args.cpu, px, entry, path, args.repeat)
-                            statuses = check_output(entry, stdout, code, f"{entry['id']} px {px} side {side}")
-                            document = statuses.get("-", "ok")
-                            outputs[side] = stdout
-                            keys[side] = set()
-                            for kind, page, iteration, value in rows:
-                                status = statuses.get(page, document)
-                                if kind not in ("wall", "cpu"):
-                                    keys[side].add((kind, page, iteration, status))
-                                out.write(f"{round_index}\t{phase}\t{px}\t{entry['id']}\t{entry['bucket']}\t{side}\t"
-                                          f"{position}\t{kind}\t{page}\t{iteration}\t{value}\t{status}\n")
-                        if outputs["A"] != outputs["B"]:
-                            raise ValueError(f"{entry['id']} px {px}: stdout differs between A and B")
-                        if keys["A"] != keys["B"]:
-                            raise ValueError(f"{entry['id']} px {px}: A and B timed different phases: "
-                                             f"{sorted(keys['A'] ^ keys['B'])[:4]}")
-                out.flush()
+            else:
+                for round_index in range(args.warmup + args.rounds):
+                    phase = "warmup" if round_index < args.warmup else "measure"
+                    order = ("A", "B") if round_index % 2 == 0 else ("B", "A")
+                    load = "0"
+                    if os.path.exists("/proc/loadavg"):
+                        with open("/proc/loadavg", encoding="ascii") as handle:
+                            load = handle.read().split()[0]
+                    sys.stderr.write(f"round {round_index} ({phase}) order {''.join(order)} load1 {load}\n")
+                    write(out, (round_index, 0, expected.DOCUMENT, expected.DOCUMENT, "load1_x100",
+                                expected.DOCUMENT, 0), 0, int(float(load) * 100))
+                    for px in sizes:
+                        for entry in manifest["entries"]:
+                            path = entry_path(entry, manifest_dir, args.cache)
+                            outputs = {}
+                            for position, side in enumerate(order):
+                                stdout, stderr, code, wall, cpu_ns = run_once(
+                                    sides[side], args.cpu, px, entry, path, args.repeat)
+                                _, timings = checked(kinds[side], entry, stdout, stderr, code, args.repeat,
+                                                     f"{entry['id']} px {px} side {side}")
+                                outputs[side] = stdout
+                                timings[("wall", expected.DOCUMENT, 0)] = wall
+                                timings[("cpu", expected.DOCUMENT, 0)] = cpu_ns
+                                for (kind, page, iteration), value in sorted(timings.items(), key=str):
+                                    write(out, (round_index, px, entry["id"], side, kind, page, iteration),
+                                          position, value)
+                            if outputs["A"] != outputs["B"]:
+                                raise ValueError(f"{entry['id']} px {px}: stdout differs between A and B")
+                    out.flush()
+            missing = [key for key in wanted if key not in written]
+            if missing:
+                raise ValueError(f"internal error: {len(missing)} expected rows were not written")
     except ValueError as error:
         sys.stderr.write(f"aa_timing: invalid run, stopping: {error}\n")
         return 1

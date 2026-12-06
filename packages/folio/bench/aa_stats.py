@@ -3,11 +3,14 @@
 
     aa_stats.py samples.tsv [--pages pages.tsv] > summary.md
 
-Before anything is paired, sides A and B must have exactly the same membership
-in every measured round and size: the same set of (document, phase, page,
-iteration, status). A file where A measured one document and B another, or
-where one side lost a page or got another status, is an error (exit status 1),
-never a ratio.
+Before anything is aggregated the file is checked exactly (expected.py, the
+validation path shared by all drivers): its `#plan` line says what was to be
+measured; every expected row (round, size, document, side, phase, page,
+iteration) must be there once, with its status, bucket and a valid value, and
+no other row may be there. A file where one side has a row twice, lacks one,
+measured another document, another size or another iteration count, or carries
+a zero, negative or non-numeric value is an error (exit status 1), never a
+ratio.
 
 For each cell (bucket x size, plus ALL per size) over the measured rounds:
   total p50 / p95   bucket total per round, side A, in ms
@@ -24,8 +27,13 @@ writes per-page p50/p95 (side A), cold and steady separately.
 Zero dependencies (Python 3.8+).
 """
 import collections
+import json
 import math
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import expected  # noqa: E402
 
 METRICS = [
     ("render_cold", "Render, cold (iteration 0; sum over the bucket's pages, per round)"),
@@ -37,9 +45,6 @@ METRICS = [
     ("instantiate", "Wasm instantiate (per round; not applicable natively)"),
     ("cpu", "Process CPU time, user + system, whole process including start-up (per round)"),
 ]
-TIMED = {"render", "open", "copy_in", "copy", "compile", "instantiate", "memory_pages"}
-
-
 def quantile(values, q):
     ordered = sorted(values)
     if not ordered:
@@ -60,11 +65,15 @@ def t_quantile_95(dof):
 
 
 def paired(total_a, total_b):
-    rounds = sorted(set(total_a) & set(total_b))
-    logs = [math.log(total_a[r] / total_b[r]) for r in rounds if total_a[r] > 0 and total_b[r] > 0]
-    n = len(logs)
-    if n < 2:
+    if set(total_a) != set(total_b):
+        raise ValueError("sides A and B have totals for different rounds")
+    rounds = sorted(total_a)
+    if len(rounds) < 2:
         return None
+    if any(total_a[r] <= 0 or total_b[r] <= 0 for r in rounds):
+        return {"n": len(rounds), "zero": sum(1 for r in rounds if total_a[r] <= 0 or total_b[r] <= 0)}
+    logs = [math.log(total_a[r] / total_b[r]) for r in rounds]
+    n = len(logs)
     mean = sum(logs) / n
     sd = math.sqrt(sum((value - mean) ** 2 for value in logs) / (n - 1))
     half = t_quantile_95(n - 1) * sd / math.sqrt(n)
@@ -89,6 +98,10 @@ def table(title, cells, order):
     print("| bucket | px | n | total p50 ms | total p95 ms | CV % | ratio A/B | LB95 | UB95 | eps % | pair sd % | worst pair % |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for key, stats in rows:
+        if "zero" in stats:  # never dropped silently: a zero total has no ratio
+            print(f"| {key[0]} | {key[1]} | {stats['n']} | no ratio: the total is zero in {stats['zero']} round(s) "
+                  "| | | | | | | | |")
+            continue
         print(f"| {key[0]} | {key[1]} | {stats['n']} | {stats['p50']:.3f} | {stats['p95']:.3f} | {stats['cv']:.2f} | "
               f"{stats['ratio']:.4f} | {stats['lb']:.4f} | {stats['ub']:.4f} | {stats['eps'] * 100:.2f} | "
               f"{stats['sd']:.2f} | {stats['worst']:.2f} |")
@@ -104,59 +117,54 @@ def main():
     if len(args) != 1:
         sys.stderr.write(__doc__)
         return 2
+    with open(args[0], encoding="utf-8") as handle:
+        first = handle.readline()
+        header = handle.readline().rstrip("\n").split("\t")
+        body = handle.readlines()
+    if not first.startswith("#plan ") or header != expected.SAMPLE_COLUMNS:
+        sys.stderr.write("aa_stats: not an aa_timing.py file of this version (no #plan line or other columns)\n")
+        return 1
+    try:
+        plan = json.loads(first[len("#plan "):])
+        wanted = expected.expected_rows(plan)
+        accepted, problems = expected.parse_rows(body, plan)
+    except (ValueError, KeyError, TypeError) as error:
+        sys.stderr.write(f"aa_stats: unusable #plan line: {error}\n")
+        return 1
+    if problems:
+        for problem in problems[:10]:
+            sys.stderr.write(f"aa_stats: {problem}\n")
+        sys.stderr.write(f"aa_stats: {len(problems)} problem(s): the file is not the planned measurement; "
+                         "no statistics computed\n")
+        return 1
+
     new = lambda: {"A": collections.Counter(), "B": collections.Counter()}  # noqa: E731
     metrics = {name: collections.defaultdict(new) for name, _title in METRICS}
-    membership = collections.defaultdict(lambda: {"A": set(), "B": set()})
     per_page = collections.defaultdict(list)
     memory = collections.Counter()
     rss = {}
-    buckets, sizes, loads = [], [], []
-    with open(args[0], encoding="utf-8") as handle:
-        header = next(handle).rstrip("\n").split("\t")
-        if header[-3:] != ["iter", "value", "status"]:
-            sys.stderr.write("aa_stats: not an aa_timing.py file of this version (iter/value/status columns missing)\n")
-            return 1
-        for line in handle:
-            rnd, phase, px, ident, bucket, side, _pos, kind, page, iteration, value, status = \
-                line.rstrip("\n").split("\t")
-            value = int(value)
-            if kind == "load1_x100":
-                loads.append(value / 100)
-                continue
-            px = int(px)
-            if bucket not in buckets:
-                buckets.append(bucket)
-            if px not in sizes:
-                sizes.append(px)
-            if kind == "rss_kb":
-                rss[(bucket, px, side)] = max(rss.get((bucket, px, side), 0), value)
-                continue
-            if phase != "measure":
-                continue
-            rnd, iteration = int(rnd), int(iteration)
-            if kind in TIMED:
-                membership[(rnd, px)][side].add((ident, kind, page, iteration, status))
-            if kind == "memory_pages":
-                memory[(bucket, px, side)] = max(memory[(bucket, px, side)], value)
-                continue
+    loads = []
+    sizes = list(plan["px"])
+    buckets = list(dict.fromkeys(entry["bucket"] for entry in plan["entries"]))
+    for (rnd, px, ident, side, kind, page, iteration), value in accepted.items():
+        phase, bucket, _status = wanted[(rnd, px, ident, side, kind, page, iteration)]
+        if kind == "load1_x100":
+            loads.append(value / 100)
+        elif kind == "rss_kb":
+            rss[(bucket, px, side)] = max(rss.get((bucket, px, side), 0), value)
+        elif phase != "measure":
+            continue
+        elif kind == "memory_pages":
+            memory[(bucket, px, side)] = max(memory[(bucket, px, side)], value)
+        else:
             name = kind
             if kind == "render":
                 name = "render_cold" if iteration == 0 else "render_steady"
                 if side == "A":
-                    per_page[(px, ident, int(page), "cold" if iteration == 0 else "steady")].append(value)
-            if name not in metrics:
-                continue
-            for key in ((bucket, px), ("ALL", px), ("ALL", "all")):
-                metrics[name][key][side][rnd] += value
-    bad = [(key, sides) for key, sides in sorted(membership.items()) if sides["A"] != sides["B"]]
-    if bad:
-        for (rnd, px), sides in bad[:5]:
-            only_a = sorted(sides["A"] - sides["B"])[:3]
-            only_b = sorted(sides["B"] - sides["A"])[:3]
-            sys.stderr.write(f"aa_stats: round {rnd} px {px}: A and B did not measure the same work; "
-                             f"only in A: {only_a}; only in B: {only_b}\n")
-        sys.stderr.write(f"aa_stats: {len(bad)} round/size cell(s) with different membership; no statistics computed\n")
-        return 1
+                    per_page[(px, ident, page, "cold" if iteration == 0 else "steady")].append(value)
+            if name in metrics:
+                for key in ((bucket, px), ("ALL", px), ("ALL", "all")):
+                    metrics[name][key][side][rnd] += value
     order = [(bucket, px) for px in sizes for bucket in buckets] + [("ALL", px) for px in sizes] + [("ALL", "all")]
     if loads:
         print(f"load average (1 min) at round starts: min {min(loads):.2f}, median {quantile(loads, 0.5):.2f}, "

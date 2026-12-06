@@ -67,13 +67,13 @@ class OracleRun(unittest.TestCase):
     def test_unexpected_password_error_fails(self):
         code, _, err = self.listing(support.fake_engine(self.tmp, "password"))
         self.assertEqual(code, 1)
-        self.assertIn("status error:open_failed:Decryption, expected ok", err)
+        self.assertIn("unexpected extra document line", err)
 
     def test_expected_error_that_does_not_happen_fails(self):
         entries = [("locked", "vector_paths.pdf", 0, 0, "error:open_failed:Decryption")]
         code, _, err = self.listing(support.fake_engine(self.tmp, "ok"), entries)
         self.assertEqual(code, 1)
-        self.assertIn("status ok, expected error:open_failed:Decryption", err)
+        self.assertIn("missing document line", err)
 
     def test_abort_during_second_page_keeps_first_and_fails(self):
         code, lines, err = self.listing(support.fake_engine(self.tmp, "abort_second"))
@@ -84,8 +84,77 @@ class OracleRun(unittest.TestCase):
     def test_non_zero_exit_with_all_pages_fails_without_inventing_a_line(self):
         code, lines, err = self.listing(support.fake_engine(self.tmp, "exit3"))
         self.assertEqual(code, 1)
-        self.assertIn("engine failed (crash:exit3) although every page has a line", err)
+        self.assertIn("engine failed (crash:exit3) although it reported every page", err)
         self.assertEqual([(line[3], line[9]) for line in lines], [("0", "ok"), ("1", "ok")])
+
+    # --- the manifest is an exact key set: no line may stand in for another -----------------------
+
+    def test_document_ok_line_cannot_stand_for_pages(self):  # Astra P0-1a
+        code, lines, err = self.listing(support.fake_engine(self.tmp, "doc_ok"))
+        self.assertEqual(code, 1)
+        self.assertIn("missing page 0", err)
+        self.assertIn("missing page 1", err)
+        self.assertEqual([line[9] for line in lines], ["error:missing_page"] * 2)
+
+    def test_document_error_line_is_accepted_only_when_declared(self):
+        code, lines, err = self.listing(support.fake_engine(self.tmp, "password"))
+        self.assertEqual(code, 1)
+        self.assertIn("unexpected extra document line (status error:open_failed:Decryption)", err)
+        self.assertEqual([line[3] for line in lines], ["0", "1"])
+
+    def test_engine_printed_missing_page_fails(self):  # Astra P0-1b
+        code, lines, err = self.listing(support.fake_engine(self.tmp, "engine_missing_page"))
+        self.assertEqual(code, 1)
+        self.assertIn("page 1: status error:missing_page, expected ok", err)
+
+    def test_document_line_mixed_with_page_lines_fails(self):
+        code, _, err = self.listing(support.fake_engine(self.tmp, "mixed"))
+        self.assertEqual(code, 1)
+        self.assertIn("unexpected extra document line", err)
+
+    def test_declared_document_error_with_page_lines_fails(self):
+        entries = [("locked", "cropbox_rotate_2page.pdf", 0, 1, "error:open_failed:Decryption")]
+        code, lines, err = self.listing(support.fake_engine(self.tmp, "mixed"), entries)
+        self.assertEqual(code, 1)
+        self.assertIn("unexpected extra line for page 0", err)
+        self.assertEqual([(line[3], line[9]) for line in lines], [("-", "error:open_failed:Decryption")])
+
+    def test_malformed_output_line_fails(self):
+        code, _, err = self.listing(support.fake_engine(self.tmp, "garbage"))
+        self.assertEqual(code, 1)
+        self.assertIn("malformed output line 1", err)
+
+    def test_ok_line_without_pixel_hash_fails(self):
+        code, _, err = self.listing(support.fake_engine(self.tmp, "bad_ok"))
+        self.assertEqual(code, 1)
+        self.assertIn("malformed ok line for page 0", err)
+
+    def test_driver_statuses_cannot_be_declared_as_expected(self):
+        entries = [("x", "vector_paths.pdf", 0, 0, "error:missing_page")]
+        manifest = support.make_manifest(self.tmp, entries)
+        code, _, err = support.run("oracle_run.py", "--engine", support.fake_engine(self.tmp, "ok"),
+                                   "--manifest", manifest, "--px", "64")
+        self.assertNotEqual(code, 0)
+        self.assertIn("expected_status must be a whole-document engine error", err)
+
+    def test_a_size_named_twice_is_refused(self):
+        manifest = support.make_manifest(self.tmp, TWO)
+        code, out, err = support.run("oracle_run.py", "--engine", support.fake_engine(self.tmp, "ok"),
+                                     "--manifest", manifest, "--px", "64,64")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("sizes must be distinct", err)
+
+    def test_manifest_with_a_repeated_id_or_unknown_only_is_refused(self):
+        manifest = support.make_manifest(self.tmp, TWO + TWO)
+        engine = support.fake_engine(self.tmp, "ok")
+        code, out, err = support.run("oracle_run.py", "--engine", engine, "--manifest", manifest, "--px", "64")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("manifest ids are not unique", err)
+        manifest = support.make_manifest(self.tmp, TWO)
+        code, out, err = support.run("oracle_run.py", "--engine", engine, "--manifest", manifest, "--px", "64",
+                                     "--only", "tow")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("no such manifest entry", err)
 
     def test_engine_that_prints_nothing_fails(self):
         code, lines, err = self.listing("native:/usr/bin/true")
@@ -122,13 +191,15 @@ class CommittedGoldens(unittest.TestCase):
             self.assertEqual(set(groups), {(px, entry["id"]) for px in ("256", "1024", "4096") for entry in entries})
             for px in ("256", "1024", "4096"):
                 for entry in entries:
-                    lines, problems = oracle_run.validate(entry, groups[(px, entry["id"])])
+                    text = "".join(line + "\n" for line in groups[(px, entry["id"])])
+                    lines, problems = oracle_run.listing(entry, text)
                     self.assertEqual(problems, [], f"{name} px {px} {entry['id']}")
                     self.assertEqual(lines, groups[(px, entry["id"])])
 
 
-def tiny_worker_wasm():
-    """A 2-page ABI v1 worker whose render of page 1 traps (hand-assembled, no toolchain needed)."""
+def tiny_worker_wasm(error_on_repeat=False):
+    """A 2-page ABI v1 worker (hand-assembled, no toolchain needed). By default its render of page 1
+    traps; with `error_on_repeat` every render after the first returns an ordinary worker error."""
     def uleb(value):
         out = bytearray()
         while True:
@@ -168,6 +239,10 @@ def tiny_worker_wasm():
               + const(1025) + load32 + b"\x04\x40\x00\x0b"
               + const(4097) + const(1) + store32 + const(4101) + const(1) + store32
               + b"\x0b" + const(21) + b"\x0b")
+    if error_on_repeat:  # frame[0] = (mem[5000] == 0); mem[5000] = 1: only the first render succeeds
+        invoke = invoke.replace(const(1025) + load32 + b"\x04\x40\x00\x0b",
+                                const(4096) + const(5000) + load32 + b"\x45" + store8
+                                + const(5000) + const(1) + store32)
     bodies = [const(1) + b"\x0b", const(1024) + b"\x0b", invoke, const(4096) + b"\x0b"]
     exports = [name("abi_version") + b"\x00\x00", name("prepare") + b"\x00\x01", name("invoke") + b"\x00\x02",
                name("output_ptr") + b"\x00\x03", name("memory") + b"\x02\x00"]
@@ -208,6 +283,30 @@ class WasmRunner(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("status error:trap, expected ok", err)
         self.assertEqual(out.count("\n"), 2)
+
+    def test_ordinary_error_on_a_later_iteration_fails_with_page_and_iteration(self):  # Astra P1-4
+        wasm = os.path.join(self.tmp, "error-on-repeat.wasm")
+        with open(wasm, "wb") as handle:
+            handle.write(tiny_worker_wasm(error_on_repeat=True))
+        pdf = os.path.join(support.SELFMADE, "vector_paths.pdf")
+        proc = subprocess.run([os.environ.get("NODE", "node"), os.path.join(support.BENCH, "rust-oracle", "run_wasm.mjs"),
+                               wasm, "--px", "64", "--pages", "0-0", "--timing", "--repeat", "2", pdf],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        sys.stderr.write(f"\n    [{self._testMethodName}] exit {proc.returncode}: {proc.stderr.strip().splitlines()[-1]}\n")
+        self.assertEqual(proc.returncode, 4)
+        self.assertIn("page 0 iteration 1: error:other, but iteration 0 was ok", proc.stderr)
+        self.assertEqual(proc.stdout.count("\tok\n"), 1)
+        manifest = support.make_manifest(self.tmp, [("one", "vector_paths.pdf", 0, 0, None)])
+        out = os.path.join(self.tmp, "samples.tsv")
+        code, _, err = support.run("aa_timing.py", "--a", "wasm:" + wasm, "--b", "wasm:" + wasm, "--cpu", "-1",
+                                   "--manifest", manifest, "--px", "64", "--warmup", "0", "--rounds", "2",
+                                   "--repeat", "2", "--out", out)
+        self.assertEqual(code, 1)
+        self.assertIn("engine exited with status 4", err)
+        self.assertIn("missing timing render 0 1", err)
+        code, text, _ = support.run("aa_stats.py", out)
+        self.assertEqual(code, 1)
+        self.assertNotIn("ratio", text)
 
     def test_unreadable_input_exits_non_zero(self):
         proc = subprocess.run([os.environ.get("NODE", "node"), os.path.join(support.BENCH, "rust-oracle", "run_wasm.mjs"),

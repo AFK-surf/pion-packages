@@ -84,6 +84,10 @@ File reading and hashing are never timed. `--repeat N` renders the page range
 N times in the one process / wasm instance, still with a fresh `RenderCache`
 per render: iteration 0 is the cold render, later iterations are steady state.
 Only the first iteration prints page lines.
+Every iteration is checked: a render whose outcome (status and size) differs
+from iteration 0 ends the run with a message naming the page and the iteration
+and exit status 4. Page phases are reported for successful renders only, and a
+reported duration is at least 1 ns.
 
 Goldens (in `../goldens/`) are per target: the native x86-64 build and the wasm32 `+simd128`
 build are separate references and are not expected to agree on every page
@@ -91,6 +95,11 @@ build are separate references and are not expected to agree on every page
 
 ## Drivers (in `..`)
 
+- `expected.py` is the one validation path of all drivers: it builds the exact
+  expected key set from manifest x sizes x repeat x phases (and expected
+  statuses), parses output into a table keyed by the full key (a repeated key
+  is rejected at insertion) and compares exactly. Missing, extra, duplicate,
+  malformed or wrongly valued items make every driver exit non-zero.
 - `oracle_run.py` runs an engine over `corpus/manifest.json` and prints
   `px id <line>`. The manifest is the expected key set: the exit status is 0
   only for a complete listing with the expected statuses (see its header).
