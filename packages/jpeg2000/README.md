@@ -1,5 +1,36 @@
 # jpeg2000
 
-Pure Pion decoder for JPEG 2000 images (ITU-T T.800), as raw codestreams or JP2 files, the codec behind the PDF `JPXDecode` filter. It takes the encoded bytes, parameters and limits, and returns interleaved samples with an optional alpha component. It does not depend on Folio or on any other package. It will be ported from the Rust crate `hayro-jpeg2000 0.5.0`.
+Pure Pion JPEG 2000 decoder for raw J2K codestreams and JP2 files. It implements
+MQ and raw coding passes, EBCOT packet assembly, reversible 5/3 and irreversible
+9/7 synthesis, RCT and ICT, and JP2 component, palette and color mappings. It has
+no library dependencies.
 
-**Status: W0 stub.** The package holds the API shape only: nothing is implemented, every entry point returns its `Unimplemented` error, and the package is not registered in `index/`. The implementing wave will revise the API. The tests that the implementation must turn green are in [`red/`](red); they fail today and are not part of the workspace test run.
+`read_info` reads SIZ geometry and component precision. `decode` returns
+interleaved unsigned 8-bit samples in row order. `decode_at_resolution` can
+select a smaller wavelet resolution. Set `Params.resolve_color` to false to
+return stored color components or palette indices. The codestream's MCT is
+always part of reconstruction.
+
+The decoder follows [hayro-jpeg2000 0.5.0](https://crates.io/crates/hayro-jpeg2000)
+and its lenient decode behavior. The 9/7 lifting and ICT operations use separate
+f32 multiplication and addition, matching the canonical Wasm32 behavior of
+`fearless_simd 1.3.0`. JP2 color conversions follow Hayro's sample conversion
+rules. ICC transforms are left to the caller.
+
+## Upstream comparison
+
+The regression fixtures come from
+[Hayro's `hayro-v0.9.0` test suite](https://github.com/LaurenzV/hayro/tree/hayro-v0.9.0/hayro-jpeg2000/tests).
+`bench/compare.py` compares the upstream streams and non-default palette and
+resolution cases against the pinned Rust oracle. It checks return status,
+output dimensions, component count and every decoded byte.
+
+```sh
+pionc build --release -o /tmp/jpeg2000-pion packages/jpeg2000/bench/pion
+RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_DIR=/tmp/jpeg2000-rust \
+  cargo build --locked --release --target wasm32-wasip1 \
+  --manifest-path packages/jpeg2000/bench/rust/Cargo.toml
+python3 packages/jpeg2000/bench/compare.py /path/to/hayro-jpeg2000/tests/streams \
+  /tmp/jpeg2000-pion \
+  "node --no-warnings packages/jpeg2000/bench/wasm-oracle.mjs /tmp/jpeg2000-rust/wasm32-wasip1/release/jpeg2000-bench.wasm"
+```
