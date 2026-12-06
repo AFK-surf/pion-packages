@@ -18,6 +18,8 @@ mkdir -p "$work/.deps" "$work/.lake"
 ln -s "$aeneas_source/backends/lean" "$work/.deps/aeneas"
 cp -R "$pion_source/lean/PionLean" "$pion_source/lean/PionLean.lean" "$pion_source/lean/lake-manifest.json" "$work/"
 cp "$repo/proofs/lean-toolchain" "$repo/proofs/MasqueProofs.lean" "$pkg_proofs/CheckAxioms.lean" "$pkg_proofs/EvalDiff.lean" "$work/"
+mkdir -p "$work/Http3Proofs"
+cp "$repo/proofs/Http3Proofs/Common.lean" "$repo/proofs/Http3Proofs/Capsule.lean" "$work/Http3Proofs/"
 cp -R "$repo/proofs/MasqueProofs" "$work/"
 cat > "$work/lakefile.lean" <<'EOF'
 import Lake
@@ -31,6 +33,7 @@ package «pionlean» where
 lean_lib PionLean
 lean_lib Quic
 lean_lib Http3
+lean_lib Http3Proofs
 lean_lib Masque
 @[default_target] lean_lib MasqueProofs
 EOF
@@ -40,7 +43,7 @@ cd "$work"
 
 scan_status=0
 grep -En '(^|[^[:alnum:]_])(sorry|admit|axiom|partial|partial_fixpoint|unsafe|native_decide|bv_decide)([^[:alnum:]_]|$)' \
-    MasqueProofs.lean MasqueProofs/*.lean Quic/FunsExternal.lean Http3/FunsExternal.lean Masque/FunsExternal.lean || scan_status=$?
+    MasqueProofs.lean MasqueProofs/*.lean Http3Proofs/*.lean Quic/FunsExternal.lean Http3/FunsExternal.lean Masque/FunsExternal.lean || scan_status=$?
 [[ $scan_status == 1 ]] || exit 1
 
 if [[ -n ${LEAN_PACKAGES:-} ]]; then

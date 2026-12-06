@@ -92,18 +92,22 @@ required = {
         ping_endpoint_accounting new_bounded step_bounded step_best_safety
     """.split()),
     "NetstackProofs": {"udp_source_exact", "udp_length_bounded", "udp_checksum_encoding"},
-    "Http3Proofs": {
-        "field_section_bounds",
-        "qpack_static_table_length",
-        "static_index_valid",
-        "settings_unique",
-        "request_quarter_id_roundtrip",
-        "quarter_id_stream_roundtrip",
-        "request_quarter_id_invalid",
-    },
+    "Http3Proofs": set("""
+        field_section_bounds qpack_static_table_length static_index_valid settings_unique
+        request_quarter_id_roundtrip quarter_id_stream_roundtrip request_quarter_id_invalid
+        capsule_decoder_with_policy_inv capsule_decoder_new_inv
+        capsule_take_step_spec capsule_take_capsules_spec
+        capsule_feed_error_latching capsule_feed_finished_spec
+        capsule_feed_bounds capsule_feed_split_equiv capsule_finish_spec
+        capsule_feed_one_contract capsule_feed_one_matches_feed
+    """.split()),
     "MasqueProofs": set("""
         udp_datagram_roundtrip udp_context0_roundtrip udp_context0_payload_overflow
         udp_datagram_context_overflow http3_datagram_quarter_id_overflow
+        masque_decoder_inv_bounded masque_capsule_decoder_new_inv
+        masque_capsule_feed_error_latching masque_capsule_feed_finished_spec
+        masque_capsule_finish_spec masque_capsule_feed_bounds
+        masque_capsule_causal_first_error_sticky masque_capsule_feed_split_equiv
     """.split()),
     "QuicProofs": set("""
         varint_len_minimal varint_len_overflow varint_roundtrip encode_varint_injective

@@ -60,14 +60,34 @@ control stream state machine (`H3_MISSING_SETTINGS` before initial `SETTINGS`,
 `request_quarter_id_invalid` prove the lossless RFC 9297 bidirectional stream-to-Quarter-Stream-ID
 bijection for valid client-initiated bidirectional streams (`id % 4 == 0` and
 within QUIC varint bounds) and rejection of all other stream IDs.
+`Capsule.lean` proves bounded buffering, error latching, finished-stream handling,
+and chunk-splitting equivalence for the shared incremental `http3.CapsuleDecoder`
+(`capsule_decoder_with_policy_inv`, `capsule_decoder_new_inv`, `capsule_take_step_spec`,
+`capsule_take_capsules_spec`, `capsule_feed_error_latching`, `capsule_feed_finished_spec`,
+`capsule_feed_bounds`, `capsule_feed_split_equiv`, `capsule_finish_spec`), together
+with single-capsule advancement without batch-array collection (`capsule_feed_one_contract`,
+covering offset progression, framing buffer bounds, decoder state, and `run_bytes` semantics)
+and chunk-level equivalence against `feed` (`capsule_feed_one_matches_feed`).
 
-`MasqueProofs` covers the `masque` RFC 9297/9298 UDP datagram wire codecs.
-`udp_datagram_roundtrip` and `udp_context0_roundtrip` prove RFC 9298 UDP datagram
-roundtrips (`0x00 || payload` for Context ID 0 payloads up to `65,527 B` (`65535 - 8`),
-and opaque extension contexts up to `2^62 - 1`), while `udp_context0_payload_overflow`,
-`udp_datagram_context_overflow`, and `http3_datagram_quarter_id_overflow` prove Context 0
-`> 65,527 B` rejection, context ID `>= 2^62` overflow rejection, and RFC 9297 Quarter
-Stream ID `>= 2^60` overflow rejection via the shared `quic` varint and `http3` helpers.
+`MasqueProofs` covers the `masque` RFC 9297/9298 UDP datagram wire codecs and
+capsule-decoder delegation. `udp_datagram_roundtrip` and `udp_context0_roundtrip`
+prove RFC 9298 UDP datagram roundtrips (`0x00 || payload` for Context ID 0 payloads up
+to `65,527 B` (`65535 - 8`), and opaque extension contexts up to `2^62 - 1`), while
+`udp_context0_payload_overflow`, `udp_datagram_context_overflow`, and
+`http3_datagram_quarter_id_overflow` prove Context 0 `> 65,527 B` rejection, context
+ID `>= 2^62` overflow rejection, and RFC 9297 Quarter Stream ID `>= 2^60` overflow
+rejection via the shared `quic` varint and `http3` helpers. `Capsule.lean` adds
+wrapper contracts for `masque.CapsuleDecoder` (`masque_decoder_inv_bounded`,
+`masque_capsule_decoder_new_inv`, `masque_capsule_feed_error_latching`,
+`masque_capsule_feed_finished_spec`, `masque_capsule_finish_spec`,
+`masque_capsule_feed_bounds`, `masque_capsule_causal_first_error_sticky`, and
+`masque_capsule_feed_split_equiv`), taking semantic body decoding
+(`masque.decode_body raw.kind raw.payload = ok res`) as an explicit `DecodeRawSeq`
+premise over arrived complete `http3.RawCapsule`s up to and including the first error
+without modeling termination of the inner body parser loops. Note that
+`masque_capsule_causal_first_error_sticky` assumes shared HTTP/3 framing succeeds across
+the whole chunk to yield `raw1 ++ raw2`; prefix invariance across an arbitrary malformed or
+oversized HTTP/3 framing suffix is outside this slice and deferred.
 
 The `Ensures` theorems establish partial correctness for successful returns,
 and `pong_consumes_tx` and `pong_replay` assume distinct in-flight transaction
