@@ -14,9 +14,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # Extract masque (and its http3/quic subsets) before http3, and http3 before full quic so full libs are kept.
-packages=(wireguard noise disco huffman masque http3 quic netstack)
-proof_libs=(WireguardNoiseProofs DiscoProofs QuicProofs NetstackProofs Http3Proofs MasqueProofs)
-extracted=(Wireguard Noise Disco Netaddr Quic Netstack Huffman Http3 Masque)
+packages=(wireguard noise disco huffman masque http3 quic netstack mlkem_core)
+proof_libs=(WireguardNoiseProofs DiscoProofs QuicProofs NetstackProofs Http3Proofs MasqueProofs MlkemProofs)
+extracted=(Wireguard Noise Disco Netaddr Quic Netstack Huffman Http3 Masque MlkemCore)
 
 mkdir -p "$work/.deps" "$work/.lake"
 ln -s "$aeneas_source/backends/lean" "$work/.deps/aeneas"
@@ -81,6 +81,7 @@ from pathlib import Path
 import re
 
 required = {
+    "MlkemProofs": {"layout_768", "layout_1024", "layout_bounds", "select_candidate", "select_rejection"},
     "WireguardNoiseProofs": set("""
         no_double_accept fresh_accept unmarked_accept replay_cap replay_age tai64n_transitive
         nonce_strict nonce_stops counter_strict counter_stops handshake_split_iff

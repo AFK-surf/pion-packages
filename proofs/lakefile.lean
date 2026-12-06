@@ -21,5 +21,7 @@ lean_lib Http3
 lean_lib Http3Proofs
 lean_lib Masque
 lean_lib MasqueProofs
+lean_lib MlkemCore
+lean_lib MlkemProofs
 
 @[default_target] lean_lib WireguardNoiseProofs

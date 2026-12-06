@@ -92,3 +92,7 @@ oversized HTTP/3 framing suffix is outside this slice and deferred.
 The `Ensures` theorems establish partial correctness for successful returns,
 and `pong_consumes_tx` and `pong_replay` assume distinct in-flight transaction
 IDs (`Nodup`).
+
+`MlkemProofs` checks the extracted ML-KEM-768 and ML-KEM-1024 parameter sets,
+the bounds and coverage of the key and ciphertext slices, and both outcomes of
+the arithmetic word selection used for implicit rejection.

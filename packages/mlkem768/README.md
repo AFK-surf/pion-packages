@@ -1,6 +1,6 @@
 # mlkem768
 
-Pure Pion [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) ML-KEM-768 and the `X25519MLKEM768` hybrid key agreement from [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024) (formerly draft-ietf-tls-ecdhe-mlkem; TLS 1.3 `NamedGroup` `0x11EC`). No `World`, no C, Wasm32 compatible. Hashing comes from the `sha3` package and X25519 from `crypto`.
+Pure Pion [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) ML-KEM-768 and the `X25519MLKEM768` hybrid key agreement from [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024) (formerly draft-ietf-tls-ecdhe-mlkem; TLS 1.3 `NamedGroup` `0x11EC`). No `World`, no C, Wasm32 compatible. The shared [mlkem_core](../mlkem_core) uses `sha3` for hashing. The hybrid API uses `crypto` for X25519.
 
 | Parameter | Value |
 | --- | --- |
@@ -23,7 +23,7 @@ The API follows the final FIPS 203 text, not the Kyber round-3 drafts: `K-PKE.Ke
 
 `X25519MLKEM768` puts the ML-KEM component first on the wire: the client share is `ek || x25519_public` (1216 bytes), the server share is `ciphertext || x25519_public` (1120 bytes) and the shared secret is `mlkem_ss || x25519_ss` (64 bytes). `x25519_mlkem768_client_keygen`, `x25519_mlkem768_server_encapsulate` and `x25519_mlkem768_client_decapsulate` are Sans-IO: they take caller randomness and byte strings and return byte strings. The server refuses unreduced keys and all-zero X25519 results.
 
-`src/arith.pion` is the `#verify` arithmetic kernel extracted by `pionc extract-lean`: Barrett and Montgomery reduction, field add / sub / mul, the 128-point NTT and its inverse, NTT-domain base multiplication, `Compress_d` / `Decompress_d` (division by `q` replaced by an exact multiply-and-shift), `ByteEncode_d` / `ByteDecode_d` / `ByteEncode_12`, the encapsulation-key modulus check, centered binomial sampling, rejection sampling and the constant-time compare / select helpers.
+The public `#verify` arithmetic functions delegate to `mlkem_core` and remain available to `pionc extract-lean`: Barrett and Montgomery reduction, field add / sub / mul, the 128-point NTT and its inverse, NTT-domain base multiplication, `Compress_d` / `Decompress_d` (division by `q` replaced by an exact multiply-and-shift), `ByteEncode_d` / `ByteDecode_d` / `ByteEncode_12`, the encapsulation-key modulus check, centered binomial sampling, rejection sampling and the constant-time compare / select helpers.
 
 Tests:
 

@@ -4029,3 +4029,32 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | St
 _SHA-256 verified identical across all implementations and rounds: `ff690b5453c579ab7dde093116dee9032456c862786a0edeec0e358abc66ade1`._
 
 `pion` 吞吐约为 Go 参考实现的 `0.62×`（97.94 vs 159.02 MB/s，中位耗时 261.793 vs 161.237 ms），但峰值内存仅 `2.01 MiB`（vs Go `69.12 MiB`）。
+
+## ML-KEM shared core and 1024
+
+Native Linux x86_64, Go 1.24.4. The 768 build before and after sharing the core
+uses the same inputs and benchmark loop. Each round generates an encapsulation key
+and decapsulates a fixed-pattern ciphertext through the implicit-rejection path.
+
+### ML-KEM-768 KeyGen and Decaps
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `10 B` (`sha256:98e889f791c90f07...`) | Ops: `1000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs go) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion-before` | 274.885 | 220.529 | 330.238 | 274884.61 | 1.94 MiB | 0.65x |
+| `pion` | 221.189 | 204.401 | 297.771 | 221189.32 | 1.89 MiB | 0.81x |
+| `go` | 179.115 | 153.861 | 209.892 | 179114.73 | 8.03 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `98e889f791c90f072f490905f2fb762aecdd2733072611978d5459704c4927a2`._
+
+### ML-KEM-1024 KeyGen and Decaps
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `11 B` (`sha256:035ac5287f2b29a4...`) | Ops: `1000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs go) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 429.018 | 357.028 | 491.588 | 429018.42 | 2.00 MiB | 0.73x |
+| `go` | 313.977 | 271.500 | 326.293 | 313976.87 | 8.12 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `035ac5287f2b29a4f2adc7ab8f0e6dd23f84bc288cf5d6f04266d65707114437`._
