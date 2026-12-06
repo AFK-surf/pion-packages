@@ -3882,3 +3882,42 @@ for op in keygen sign verify; do
     --baseline Noble --ops 256 --warmup 1 --rounds 5
 done
 ```
+
+## QUIC v0.1.0
+
+Measured on `Linux x86_64` (shared 16-thread `AMD Ryzen 7 PRO 8845HS` host, load average about 10–16 during the run) with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.40, self-hosted)` (`AFK-surf/pion@89eaafa8`, `--release`) and `go1.24.4` via `sh packages/quic/bench/run_bench.sh` (`scripts/bench_compare.py`, `--warmup 1 --rounds 5`, strictly interleaved, mandatory stdout SHA-256 byte-for-byte verification). The Go reference uses quic-go v0.54.1 `quicvarint` and the Go standard library AES-128-GCM and AES-ECB header-protection primitives that quic-go's internal packet sealer uses; quic-go's sealer itself is not importable. This host has no `/usr/bin/time`, so `bench_compare.py` reports peak RSS (`ru_maxrss`, in MiB) through its small C `fork`/`exec`/`wait4` helper. The helper keeps the Python runner's own RSS out of the measurement: with 96 MiB extra allocated in the runner, a 5 MiB test program still reported 1.56–1.61 MiB, against 1.57–1.58 MiB without it.
+
+### quic varint encode + decode
+
+4,000,000 values drawn from a shared 64-bit LCG, spread across the 1-, 2-, 4- and 8-byte encodings, written into one buffer and read back. Both sides print the encoded byte count, sum and an FNV-style fold.
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `83 B` (`sha256:1e6a535c2e932bd8...`) | Ops: `4000000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs quic_go) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 137.929 | 130.540 | 151.479 | 34.48 | 32.47 MiB | 0.59x |
+| `quic_go` | 80.734 | 73.925 | 87.779 | 20.18 | 16.84 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `1e6a535c2e932bd88b4628b6b5dcd4be535b3a191a1f83f2a1f931662514127b`._
+
+### quic packet protection
+
+200,000 short-header packets (8-byte DCID, 4-byte packet number, 1,162-byte payload, 1,191 bytes on the wire) protected and then unprotected with the RFC 9001 client Initial keys for DCID `8394c8f03e515708`. Both sides fold the first and last 16 bytes of every protected packet and check every opened payload.
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `59 B` (`sha256:0b1d9d2dbc9ec07a...`) | Input: `238200000 B` | Ops: `200000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs quic_go) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 8556.549 | 8025.350 | 8672.734 | 27.84 | 42782.74 | 2.00 MiB | 0.03x |
+| `quic_go` | 243.910 | 212.490 | 320.522 | 976.59 | 1219.55 | 103.30 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `0b1d9d2dbc9ec07acd832a85191acf4ead914a5d56e321d9f4cc9198d1179b61`._
+
+Both workloads trail Go on speed. Varint coding runs at 0.59× (34.5 vs 20.2 ns per value). Pion also has the higher peak RSS there (32.5 vs 16.8 MiB) because it preallocates 8 bytes per value. The Pion path goes through `Result`-returning `write_varint` / `read_varint` with per-byte bounds checks, while `quicvarint` appends to a slice. Packet protection runs at 0.03× (27.8 vs 976.6 MB/s) because `quic` seals with the portable pure-Pion AES-GCM from `crypto`, and Go uses AES-NI and CLMUL. There Pion has the lower peak RSS (2.0 vs 103.3 MiB).
+
+Cross-check on a GitHub-hosted `ubuntu-latest` runner (`AMD EPYC 7763`, GNU time for RSS, Go 1.26.11), with the same stdout hashes:
+
+- Varint: 0.54× (45.5 vs 24.7 ns per value), peak RSS 32.5 vs 16.9 MiB.
+- Packet protection: 0.02× (18.0 vs 1,032.5 MB/s), peak RSS 2.1 vs 8.3 MiB.
+
+Pion's RSS matches across the two hosts. Go's packet-protection RSS does not: 103.3 MiB on the 16-thread host against 8.3 MiB on the runner.

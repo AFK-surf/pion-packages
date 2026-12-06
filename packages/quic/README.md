@@ -41,14 +41,36 @@ existing TLS dependency selects the pure-Pion crypto path on Wasm32.
 
 ## Verification
 
-The wire and recovery arithmetic marked `#verify` can be extracted with
-`pionc extract-lean --pkg quic`. The Wasm smoke package builds and exercises
-client Initial construction and key disposal.
+The wire and recovery arithmetic marked `#verify` is extracted with
+`pionc extract-lean --pkg quic`, and `proofs/QuicProofs` proves properties of the
+extracted definitions without extra axioms (`sh proofs/run_proofs.sh`): varint
+round trip, minimal width and injectivity; packet-number reconstruction inside the
+RFC 9000 Appendix A window and the encode/decode round trip; the RFC 9000 Table 3
+frame allowlist for each packet level and its enforcement by
+`decode_frames_for_level`; in-bounds header-protection removal and the reserved-bit
+checks; and exact flow-control credit with bounded RTT, loss-delay and PTO
+arithmetic. The Wasm smoke package builds and exercises client Initial construction
+and key disposal.
 
-On Linux with Go 1.24+ and `pionc` on PATH, run
-`sh packages/quic/interop/run.sh`. The harness uses real localhost UDP and
-quic-go v0.54.1. It checks X25519 and X25519MLKEM768 with ALPN, concurrent
-byte-exact echoes, flow control, unidirectional streams, DATAGRAM, seeded UDP
-loss in both directions, Retry, a peer-observed Key Update followed by more
-data, and graceful close. Use `-scenario classic|hybrid|loss|retry` for a
-single run.
+Two independent QUIC implementations serve as interoperability peers over real
+localhost UDP on Linux, with `pionc` on PATH:
+
+- `sh packages/quic/interop/run.sh` runs against quic-go v0.54.1, built with the Go
+  1.24.4 toolchain (selected through `GOTOOLCHAIN`; quic-go v0.54.1 predates Go 1.26).
+- `sh packages/quic/interop/run_aioquic.sh` (Python 3.10+) runs against aioquic
+  1.9.2. Set `PYTHON` to an interpreter that already has `aioquic` installed to
+  skip the temporary virtual environment.
+
+Both harnesses drive the same Pion client and check X25519 and X25519MLKEM768 with
+ALPN, concurrent byte-exact echoes of 1 MiB per stream, flow control,
+unidirectional streams, DATAGRAM, seeded UDP loss in both directions, Retry, a
+peer-observed Key Update followed by more data, and graceful close. Pass
+`-scenario` (quic-go) or `--scenario` (aioquic) with `classic`, `hybrid`, `loss` or
+`retry` for a single run. CI runs the quic-go `classic` scenario on every change.
+
+## Benchmarks
+
+`sh packages/quic/bench/run_bench.sh` compares the Pion package with quic-go's
+`quicvarint` and with the Go standard library AES-GCM and AES header-protection
+primitives that quic-go's packet sealer uses. Results are in
+[`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v010).

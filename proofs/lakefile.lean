@@ -12,5 +12,7 @@ lean_lib Noise
 lean_lib Netaddr
 lean_lib Disco
 lean_lib DiscoProofs
+lean_lib Quic
+lean_lib QuicProofs
 
 @[default_target] lean_lib WireguardNoiseProofs

@@ -11,6 +11,7 @@ Usage example:
 """
 
 import argparse
+import atexit
 import difflib
 import hashlib
 import json
@@ -18,9 +19,11 @@ import math
 import os
 import platform
 import re
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -68,14 +71,104 @@ def build_timed_argv(cmd: str, system: str) -> Tuple[List[str], bool]:
     return ["/bin/sh", "-c", cmd], False
 
 
+# Tiny fork/exec/wait4 helper. Measuring from the Python process itself would be wrong on
+# Linux: a forked child inherits the parent's RSS high-water mark, and exec keeps it, so every
+# benchmark would report at least the size of this Python process.
+WAIT4_HELPER_C = r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 125;
+    int fd = atoi(argv[1]);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid < 0) return 125;
+    if (pid == 0) {
+        execvp(argv[2], argv + 2);
+        _exit(127);
+    }
+    int status;
+    struct rusage usage;
+    if (wait4(pid, &status, 0, &usage) < 0) return 125;
+    dprintf(fd, "%ld\n", (long)usage.ru_maxrss);
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 125;
+}
+"""
+
+_wait4_helper: Optional[str] = None
+_wait4_helper_checked = False
+
+
+def wait4_helper() -> Optional[str]:
+    """Build the wait4 helper once per run in a private temporary directory, or None without `cc`."""
+    global _wait4_helper, _wait4_helper_checked
+    if _wait4_helper_checked:
+        return _wait4_helper
+    _wait4_helper_checked = True
+    cc = shutil.which("cc")
+    if cc is None:
+        return None
+    directory = tempfile.TemporaryDirectory(prefix="bench_compare_wait4_")  # mode 0700
+    source = os.path.join(directory.name, "wait4.c")
+    path = os.path.join(directory.name, "wait4")
+    with open(source, "w") as f:
+        f.write(WAIT4_HELPER_C)
+    built = subprocess.run([cc, "-O2", "-o", path, source],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if built.returncode != 0:
+        directory.cleanup()
+        return None
+    atexit.register(directory.cleanup)
+    _wait4_helper = path
+    return path
+
+
+def run_with_wait4(argv: List[str], system: str) -> Tuple[bytes, bytes, int, Optional[int]]:
+    """Run argv under the wait4 helper; peak RSS is None when the helper is unavailable."""
+    helper = wait4_helper()
+    if helper is None:
+        proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return proc.stdout, proc.stderr, proc.returncode, None
+    read_fd, write_fd = os.pipe()
+    try:
+        proc = subprocess.run([helper, str(write_fd)] + argv, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, pass_fds=(write_fd,))
+    finally:
+        os.close(write_fd)
+    with os.fdopen(read_fd, "rb") as report:
+        text = report.read().strip()
+    if not text:
+        return proc.stdout, proc.stderr, proc.returncode, None
+    # ru_maxrss is in KiB on Linux and in bytes on macOS.
+    maxrss = int(text)
+    rss = maxrss if system == "Darwin" else maxrss * 1024
+    return proc.stdout, proc.stderr, proc.returncode, rss
+
+
 def run_once(cmd: str, system: str) -> Tuple[float, bytes, Optional[int], int, str]:
     argv, has_time = build_timed_argv(cmd, system)
+    if not has_time:
+        wait4_helper()  # build the helper outside the timed region
     t0 = time.perf_counter()
-    proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if has_time:
+        proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
+        rss_bytes = None
+    else:
+        stdout, stderr, returncode, rss_bytes = run_with_wait4(argv, system)
     elapsed_s = time.perf_counter() - t0
-    stderr_text = proc.stderr.decode("utf-8", errors="replace")
-    rss_bytes = parse_rss_bytes(stderr_text, system) if has_time else None
-    return elapsed_s, proc.stdout, rss_bytes, proc.returncode, stderr_text
+    stderr_text = stderr.decode("utf-8", errors="replace")
+    if has_time:
+        rss_bytes = parse_rss_bytes(stderr_text, system)
+    return elapsed_s, stdout, rss_bytes, returncode, stderr_text
 
 
 def summarize_diff(

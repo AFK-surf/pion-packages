@@ -32,6 +32,23 @@ accounting contract ties clearing the pending bit to recording the transaction
 and emitting its UDP action. `new_bounded` and `step_bounded` establish the
 32-ping and 64-endpoint limits at initialization and across every event.
 
+`QuicProofs` covers the `quic` wire and recovery arithmetic. `varint_roundtrip`
+shows that every value below `2^62` encodes to its minimal RFC 9000 §16 width and
+decodes back to the same value and length, and `encode_varint_injective` follows
+from it. `decode_packet_number_window` proves RFC 9000 Appendix A.3 reconstruction
+for 8-, 16-, 24- and 32-bit truncations inside the half-window around the expected
+number, and `packet_number_roundtrip` composes it with the sender's encoding.
+`handshake_level_frames` and `decode_frames_for_level_sound` show that Initial and
+Handshake packets admit only PADDING, PING, ACK, CRYPTO and transport
+CONNECTION_CLOSE frames. `remove_hp_mask_safe` shows that header-protection removal
+stays in bounds for any packet bytes and offset, and the reserved-bit theorems
+characterize the first-byte check. The recovery theorems give the exact flow-control
+credit and bound RTT, loss-delay and PTO values for arbitrary host clock input;
+`pto_closed_form` gives the PTO as `min(base · 2^backoff, recovery_time_max)`, and
+`pto_backoff_monotone` shows that a larger backoff never shortens it.
+These are total-correctness results (`Spec`): the extracted function returns
+normally, without overflow or bounds failures, and satisfies the postcondition.
+
 The `Ensures` theorems establish partial correctness for successful returns,
 and `pong_consumes_tx` and `pong_replay` assume distinct in-flight transaction
 IDs (`Nodup`).

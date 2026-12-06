@@ -200,6 +200,8 @@ PACKAGE_META = {
                ["qrcode", "qr", "barcode", "reed-solomon", "svg", "encoder", "二维码"]),
     "regex": ("query-lang", "Linear-time regex engine (RE2/Rust syntax) with Unicode, captures and RegexSet",
               ["regex", "regexp", "re2", "pattern", "match", "unicode", "正则"]),
+    "quic": ("web-net", "Sans-IO QUIC v1 client: packet protection, streams, DATAGRAM, loss recovery, NewReno (RFC 9000/9001/9002/9221)",
+             ["quic", "rfc9000", "rfc9001", "rfc9002", "rfc9221", "udp", "datagram", "transport", "key-update", "retry", "sans-io", "传输协议"]),
     "resp": ("web-net", "Sans-IO Redis RESP2/RESP3 codec, streaming decoder, pipelines and cluster slot hashing",
              ["resp", "redis", "resp3", "pipeline", "cluster", "protocol", "缓存"]),
     "rtp": ("web-net", "RTP/RTCP, header extensions, feedback and SRTP/SRTCP (AES-CM, AES-GCM) for WebRTC",

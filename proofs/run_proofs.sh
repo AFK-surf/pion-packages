@@ -18,17 +18,21 @@ ln -s "$aeneas_source/backends/lean" "$work/.deps/aeneas"
 cp -R "$pion_source/lean/PionLean" "$pion_source/lean/PionLean.lean" "$pion_source/lean/lake-manifest.json" "$work/"
 cp -R "$proofs/lean-toolchain" "$proofs/lakefile.lean" \
   "$proofs/WireguardNoiseProofs.lean" "$proofs/WireguardNoiseProofs" \
-  "$proofs/DiscoProofs.lean" "$proofs/DiscoProofs" "$work/"
+  "$proofs/DiscoProofs.lean" "$proofs/DiscoProofs" \
+  "$proofs/QuicProofs.lean" "$proofs/QuicProofs" "$work/"
 
 "$pionc" extract-lean --pkg wireguard --out "$work" "$repo"
 "$pionc" extract-lean --pkg noise --out "$work" "$repo"
 # Disco extraction visits Netaddr transitively, using the same package graph as the source build.
 "$pionc" extract-lean --pkg disco --out "$work" "$repo"
+"$pionc" extract-lean --pkg quic --out "$work" "$repo"
 cd "$work"
 
 if grep -En '(^|[^[:alnum:]_])(sorry|admit|axiom|partial|partial_fixpoint|unsafe|native_decide|bv_decide)([^[:alnum:]_]|$)' \
     WireguardNoiseProofs.lean WireguardNoiseProofs/*.lean DiscoProofs.lean DiscoProofs/*.lean \
-    Wireguard/FunsExternal.lean Noise/FunsExternal.lean Disco/FunsExternal.lean Netaddr/FunsExternal.lean; then
+    QuicProofs.lean QuicProofs/*.lean \
+    Wireguard/FunsExternal.lean Noise/FunsExternal.lean Disco/FunsExternal.lean Netaddr/FunsExternal.lean \
+    Quic/FunsExternal.lean; then
   exit 1
 fi
 
@@ -51,7 +55,7 @@ if [[ ${LEAN_USE_PINNED_ARCHIVE:-false} == true ]]; then
   find "$aeneas_source/backends/lean/.lake/build" -type f -exec touch {} +
   lake_args+=(--old)
 fi
-time lake "${lake_args[@]}" build WireguardNoiseProofs DiscoProofs
+time lake "${lake_args[@]}" build WireguardNoiseProofs DiscoProofs QuicProofs
 python3 - <<'PYEOF'
 from pathlib import Path
 import re
@@ -66,6 +70,15 @@ required = {
         pong_best_target pong_unprobed_source pong_payload_independent pong_missing_tx
         pong_consumes_tx pong_replay pong_derp_no_promotion cmm_requires_derp cmm_no_promotion
         ping_endpoint_accounting new_bounded step_bounded step_best_safety
+    """.split()),
+    "QuicProofs": set("""
+        varint_len_minimal varint_len_overflow varint_roundtrip encode_varint_injective
+        decode_packet_number_window encode_packet_number_spec packet_number_roundtrip
+        handshake_level_types one_rtt_types handshake_level_frames decode_frames_for_level_sound
+        reserved_bits_long reserved_bits_short remove_hp_mask_safe
+        flow_credit_exact flow_credit_within flow_credit_antitone packet_lost_sound packet_threshold_lost
+        rtt_initial_bounded rtt_sample_bounded loss_delay_bounded pto_bounded
+        pto_closed_form pto_backoff_monotone
     """.split()),
 }
 declaration = re.compile(
