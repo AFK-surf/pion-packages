@@ -1,26 +1,33 @@
 """Constant-time gate for the secret-key paths of packages/crypto (release QBE SSA).
 
-Builds `packages/crypto/wasm_smoke` in release mode with a throw-away PION_CACHE_DIR, reads the
-generated QBE SSA and checks two properties:
+Builds `packages/crypto/wasm_smoke` in `--release` mode for both Native (`PION_KEEP_NATIVE_SSA=1`)
+and `wasm32` targets in separate throw-away PION_CACHE_DIRs, reads the generated QBE SSA, and checks:
 
 1. Every helper that handles secret operands contains no `jnz` on data: the only conditional jumps
    allowed are the ones the compiler emits for loops (`wh_*`), array allocation (`amk_*`), bounds
-   checks (`arr_oob*`, `bytes_oob*`), reference counting (`_rcd_*`, `_rci_*`), and the inlined
-   `to_fixed_limbs` clamp on a BigUint's public limb count (`if_t*` on a `len` field load).
-2. The signing entry points never call the variable-time BigUint routines on secret values
-   (`big_mod`, `big_mul_mod`, `big_add_mod`, `big_sub_mod`, `mont_r2`; `big_mod_pow` is only allowed
-   for the Bellcore check `s^e mod n`, which works on the public signature and exponent).
+   checks (`arr_oob*`, `bytes_oob*`, `bytes_ro*`), reference counting (`_rcd_*`, `_rci_*`), and the
+   inlined `to_fixed_limbs` clamp on a BigUint's public limb count (`if_t*` on a `len` field load).
+2. The signing and key-exchange entry points never call variable-time BigUint routines on secret values.
+3. All wipe primitives (`wipe_bytes`, `wipe_byte_arr`, `wipe_u32_arr`, `wipe_u64_arr`, `wipe_int_arr`
+   or its Native identical-code-folded `wipe_u32_arr` target) retain buffer-zeroing `store[bwl] 0`,
+   and secret-clearing call sites (`p384_ecdh`, `p384_scalarmult_ct`, `p384_wipe_point`) preserve
+   every field/limb wipe (accounting for Native inlining of `p384_wipe_point` -> 3x `wipe_u64_arr`).
 
 Usage: python3 packages/crypto/audit/ct_ssa_check.py   (exit status 0 = pass)
 """
 import os, re, subprocess, sys, tempfile
 
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SYM_PREFIX_RE = r"(?:p_crypto__[0-9a-f]+__)?pion_pkg_(?:0L\d+_)?crypto(?:_u_u[0-9a-f]+)?_fn_"
+SYM_PREFIX_RE = r"(?:p_crypto__[0-9a-f]+__)?pion_pkg_(?:0L\d+_)?crypto(?:_u_u[0-9a-f]+)?_"
+FN_PREFIX_RE = SYM_PREFIX_RE + r"fn_"
+METHOD_PREFIX_RE = SYM_PREFIX_RE + r"m_"
+TARGETS = ("native", "wasm32")
 CT_FUNCS = [
     "big_mod_ct", "mont_ctx_ct", "mont_mul_mod_ct", "mod_add_ct", "mod_sub_ct", "mont_pow_ct",
     "limbs_mul_add_ct", "mont_mul_limbs", "mont_n0_inv", "ct_eq_nibble",
     "fp_add", "fp_sub", "fp_mul", "fp_cmov", "p256_cmov", "p256_add", "p256_dbl",
+    "p384_scalar_valid_ct", "p384_be48_to_limbs_ct", "p384_limbs_to_be48_ct",
+    "p384_limbs_is_zero_ct", "p384_add", "p384_scalarmult_ct", "p384_from_m", "p384_fmul",
     "fe_cswap_pair", "poly1305_block", "blake3_g", "b3_compress",
 ]
 FORBIDDEN_CALLS = {
@@ -32,6 +39,10 @@ FORBIDDEN_CALLS = {
     "p256_sign_es256": {"big_mul_mod", "big_add_mod", "big_sub_mod", "big_mod_pow", "mont_r2"},
     "p256_affine": {"big_mod_pow", "big_mod", "mont_r2"},
     "p256_scalarmult_base_ct": {"big_mod_pow", "big_mul_mod", "big_add_mod", "big_sub_mod"},
+    "p384_ecdh": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "big_mod_pow", "mont_r2", "big_cmp", "big_from_be", "big_from_be_slice", "big_to_be", "big_trim"},
+    "p384_scalarmult_ct": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "big_mod_pow", "mont_r2", "big_cmp", "to_fixed_limbs"},
+    "p384_public_key": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "big_mod_pow", "mont_r2", "big_cmp"},
+    "p384_sign_es384": {"big_mul_mod", "big_add_mod", "big_sub_mod", "big_mod_pow", "mont_r2", "big_cmp"},
 }
 WIPE_FUNCS = {
     "wipe_bytes": {"storeb"},
@@ -40,35 +51,48 @@ WIPE_FUNCS = {
     "wipe_u64_arr": {"storel"},
     "wipe_int_arr": {"storew", "storel"},
 }
-STRUCTURAL = ("wh_", "amk_", "arr_oob", "bytes_oob", "_rcd_", "_rci_")
+# Weighted call checks: inlining `p384_wipe_point` expands to 3 `wipe_u64_arr` calls.
+REQUIRED_WIPE_CHECKS = {
+    "p384_ecdh": [
+        ("wipe_u64_arr", {"wipe_u64_arr": 1}, 5),
+        ("p384_wipe_point|inlined", {"p384_wipe_point": 3, "wipe_u64_arr": 1}, 11),
+    ],
+    "p384_scalarmult_ct": [
+        ("p384_wipe_point|inlined", {"p384_wipe_point": 3, "wipe_u64_arr": 1}, 9),
+    ],
+    "p384_wipe_point": [
+        ("wipe_u64_arr", {"wipe_u64_arr": 1}, 3),
+    ],
+}
+STRUCTURAL = ("wh_", "amk_", "arr_oob", "bytes_oob", "bytes_ro", "_rcd_", "_rci_")
 
 
-def build_ssa():
+def build_ssa(target):
     env = dict(os.environ)
     if "PIONC" not in env:
         env["PATH"] = os.path.expanduser("~/.pion/bin") + os.pathsep + env.get("PATH", "")
     pionc = env.get("PIONC", "pionc")
-    with tempfile.TemporaryDirectory(prefix="pion-ct-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="pion-ct-%s-" % target) as tmp:
         env["PION_CACHE_DIR"] = os.path.join(tmp, "cas")
-        subprocess.run(
-            [pionc, "build", "--release", "-o", os.path.join(tmp, "smoke"), os.path.join(PKG, "wasm_smoke")],
-            check=True, env=env, stdout=subprocess.DEVNULL,
-        )
+        if target == "native":
+            env["PION_KEEP_NATIVE_SSA"] = "1"
+            cmd = [pionc, "build", "--release", "-o", os.path.join(tmp, "smoke"), os.path.join(PKG, "wasm_smoke")]
+        elif target == "wasm32":
+            env.pop("PION_KEEP_NATIVE_SSA", None)
+            cmd = [pionc, "build", "--release", "--target", "wasm32", "-o", os.path.join(tmp, "smoke.wasm"), os.path.join(PKG, "wasm_smoke")]
+        else:
+            raise ValueError("unknown target: %s" % target)
+        subprocess.run(cmd, check=True, env=env, stdout=subprocess.DEVNULL)
         ssa_dir = os.path.join(tmp, "cas", "ssa")
         files = [os.path.join(ssa_dir, f) for f in sorted(os.listdir(ssa_dir)) if f.endswith(".ssa")] if os.path.isdir(ssa_dir) else []
         if not files:
-            # Modern pionc emits native .o directly without caching .ssa; wasm32 release emits full package QBE SSA to cas/ssa.
-            subprocess.run(
-                [pionc, "build", "--release", "--target", "wasm32", "-o", os.path.join(tmp, "smoke.wasm"), os.path.join(PKG, "wasm_smoke")],
-                check=True, env=env, stdout=subprocess.DEVNULL,
-            )
-            files = [os.path.join(ssa_dir, f) for f in sorted(os.listdir(ssa_dir)) if f.endswith(".ssa")] if os.path.isdir(ssa_dir) else []
+            raise RuntimeError("[%s] no .ssa files emitted under %s" % (target, ssa_dir))
         return "\n".join(open(f).read() for f in files)
 
 
-def functions(src):
+def extract_symbols(src, prefix_re):
     out = {}
-    pat = re.compile(r"function (?:\w+ )?\$" + SYM_PREFIX_RE + r"(\w+)\(")
+    pat = re.compile(r"function (?:\w+ )?\$" + prefix_re + r"(\w+)\(")
     for chunk in re.split(r"\n(?=(?:export )?function )", src):
         m = pat.search(chunk)
         if m:
@@ -138,34 +162,79 @@ def data_branches(body):
     return bad
 
 
-def main():
-    funcs = functions(build_ssa())
+def check_target(target):
+    print("=== target: %s ===" % target)
+    try:
+        src = build_ssa(target)
+    except Exception as exc:
+        print("FAIL     [%s] %-24s %s" % (target, "ssa build", exc))
+        return False
+    funcs = extract_symbols(src, FN_PREFIX_RE)
+    methods = extract_symbols(src, METHOD_PREFIX_RE)
     ok = True
     for name in CT_FUNCS:
         if name not in funcs:
-            print("MISSING  %s (not emitted; inlined or renamed?)" % name)
+            print("MISSING  [%s] %s (not emitted; inlined or renamed?)" % (target, name))
             ok = False
             continue
         bad = data_branches(funcs[name])
-        print("%-5s %-24s %s" % ("PASS" if not bad else "FAIL", name, "; ".join(bad[:4])))
+        print("%-8s [%s] %-24s %s" % ("PASS" if not bad else "FAIL", target, name, "; ".join(bad[:4])))
         ok = ok and not bad
     for name, forbidden in FORBIDDEN_CALLS.items():
         if name not in funcs:
-            print("MISSING  %s" % name)
+            print("MISSING  [%s] %s" % (target, name))
             ok = False
             continue
-        calls = set(re.findall(r"call \$" + SYM_PREFIX_RE + r"(\w+)", funcs[name]))
+        calls = set(re.findall(r"call \$" + FN_PREFIX_RE + r"(\w+)", funcs[name]))
         hit = sorted(calls & forbidden)
-        print("%-5s %-24s %s" % ("PASS" if not hit else "FAIL", name + " calls", ", ".join(hit) or "no variable-time helper"))
+        print("%-8s [%s] %-24s %s" % ("PASS" if not hit else "FAIL", target, name + " calls", ", ".join(hit) or "no variable-time helper"))
         ok = ok and not hit
     for name, expected_ops in WIPE_FUNCS.items():
+        if name in funcs:
+            stores = wipe_zero_stores(funcs[name], expected_ops)
+            print("%-8s [%s] %-24s %s" % ("PASS" if stores else "FAIL", target, name + " zero-stores", "%d zero store(s) (%s)" % (len(stores), ",".join(sorted(set(stores)))) if stores else "no zero-store to buffer retained"))
+            ok = ok and bool(stores)
+            continue
+        if target == "native" and name == "wipe_int_arr":
+            # Native codegen folds identical-signature 32-bit wipe helpers (`wipe_int_arr` -> `wipe_u32_arr`).
+            dangling = re.findall(r"call \$" + FN_PREFIX_RE + r"wipe_int_arr\b", src)
+            u32_ok = "wipe_u32_arr" in funcs and bool(wipe_zero_stores(funcs["wipe_u32_arr"], {"storew"}))
+            caller_body = methods.get("Ed25519KeyPair__wipe", "")
+            caller_calls_u32 = bool(re.search(r"call \$" + FN_PREFIX_RE + r"wipe_u32_arr\b", caller_body))
+            folded_ok = (not dangling) and u32_ok and caller_calls_u32
+            detail = (
+                "folded into wipe_u32_arr (Ed25519KeyPair__wipe -> wipe_u32_arr)"
+                if folded_ok else
+                "unexpected omission (dangling=%d u32_ok=%s caller_ok=%s)" % (len(dangling), u32_ok, caller_calls_u32)
+            )
+            print("%-8s [%s] %-24s %s" % ("PASS" if folded_ok else "FAIL", target, name + " zero-stores", detail))
+            ok = ok and folded_ok
+            continue
+        print("MISSING  [%s] %s (not emitted; dead-code eliminated or renamed?)" % (target, name))
+        ok = False
+    for name, rules in REQUIRED_WIPE_CHECKS.items():
         if name not in funcs:
-            print("MISSING  %s (not emitted; dead-code eliminated or renamed?)" % name)
+            print("MISSING  [%s] %s" % (target, name))
             ok = False
             continue
-        stores = wipe_zero_stores(funcs[name], expected_ops)
-        print("%-5s %-24s %s" % ("PASS" if stores else "FAIL", name + " zero-stores", "%d zero store(s) (%s)" % (len(stores), ",".join(sorted(set(stores)))) if stores else "no zero-store to buffer retained"))
-        ok = ok and bool(stores)
+        calls = re.findall(r"call \$" + FN_PREFIX_RE + r"(\w+)", funcs[name])
+        rule_ok = True
+        parts = []
+        for label, weights, minimum in rules:
+            score = sum(calls.count(callee) * w for callee, w in weights.items())
+            if score < minimum:
+                rule_ok = False
+            parts.append("%s=%d (min %d)" % (label, score, minimum))
+        print("%-8s [%s] %-24s %s" % ("PASS" if rule_ok else "FAIL", target, name + " wipes", ", ".join(parts)))
+        ok = ok and rule_ok
+    return ok
+
+
+def main():
+    ok = True
+    for target in TARGETS:
+        if not check_target(target):
+            ok = False
     print("RESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

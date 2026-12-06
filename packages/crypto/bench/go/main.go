@@ -509,6 +509,36 @@ func benchRsaPss() int {
 	return 0
 }
 
+func benchP384Ecdh() int {
+	sk, err := hex.DecodeString("6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5")
+	if err != nil {
+		return 1
+	}
+	peerBytes, err := hex.DecodeString("04c76f2283dda95cd49b0ed9e733d2904474e37216f124e13d2c9ab4cf01021c49ad9cabb3d0b97499aef2f0ab313fa02826bc1f83451b5c8962a75caff73588d4400a6296436154fb343c393e91048a6c7bcbadc83cd8a5f26feae883156f92a1")
+	if err != nil {
+		return 1
+	}
+	curve := ecdh.P384()
+	h := sha256.New()
+	for i := 0; i < 200; i++ {
+		priv, err := curve.NewPrivateKey(sk)
+		if err != nil {
+			return 2
+		}
+		pub, err := curve.NewPublicKey(peerBytes)
+		if err != nil {
+			return 2
+		}
+		shared, err := priv.ECDH(pub)
+		if err != nil {
+			return 2
+		}
+		h.Write(shared)
+	}
+	fmt.Printf("%s\n", hex.EncodeToString(h.Sum(nil)))
+	return 0
+}
+
 func main() {
 	mode := "sha256"
 	if len(os.Args) > 1 {
@@ -555,8 +585,10 @@ func main() {
 		os.Exit(benchAes256GcmKeyInPlace())
 	case "rsa_pss":
 		os.Exit(benchRsaPss())
+	case "p384_ecdh":
+		os.Exit(benchP384Ecdh())
 	default:
-		fmt.Println("usage: crypto_bench_go [sha256|sha512|hmac256|ed25519|x25519|hkdf256|chacha20|p256|aes256gcm|aes256gcm_small|p256_ecdh|p256_validate|pbkdf2_sha256|scrypt|blake2s|secretbox|nacl_box|xchacha20|aes256gcm_key_inplace|rsa_pss]")
+		fmt.Println("usage: crypto_bench_go [sha256|sha512|hmac256|ed25519|x25519|hkdf256|chacha20|p256|aes256gcm|aes256gcm_small|p256_ecdh|p256_validate|pbkdf2_sha256|scrypt|blake2s|secretbox|nacl_box|xchacha20|aes256gcm_key_inplace|rsa_pss|p384_ecdh]")
 		os.Exit(1)
 	}
 }

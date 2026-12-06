@@ -251,3 +251,13 @@ python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --baseline go_stdlib \
   --warmup 1 --rounds 5 --ops 2000 \
   --md-out "$OUT_DIR/bench_rsa_pss.md" --json-out "$OUT_DIR/bench_rsa_pss.json"
+
+echo ""
+echo "=== BENCH 21: NIST P-384 ECDH (200 key exchanges) ==="
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "Crypto Bench 21: NIST P-384 ECDH (200 key exchanges)" \
+  --impl "pion=$BIN_DIR/pion_crypto_bench p384_ecdh" \
+  --impl "go_stdlib=$BIN_DIR/go_crypto_bench p384_ecdh" \
+  --baseline go_stdlib \
+  --warmup 1 --rounds 5 --ops 200 \
+  --md-out "$OUT_DIR/bench_p384_ecdh.md" --json-out "$OUT_DIR/bench_p384_ecdh.json"

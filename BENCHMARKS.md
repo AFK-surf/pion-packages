@@ -1929,6 +1929,12 @@ v0.5.0 新原语（`Linux x86_64`，2 vCPU 沙箱 `l4h paravirtual vCPU`，`AFK-
 | AES-256-GCM 一次性（同负载，`aes256_gcm_seal` / `open`，同机对照） | 7,971.676 ms | 337.161 ms | 26.57 µs/op | 0.04x |
 | RSASSA-PSS SHA-256 验签（2,000 × 2048 位） | 2,430.381 ms | 162.012 ms | 1.22 ms/op | 0.07x |
 
+v0.6.9 定向基准（`Linux x86_64`，`AFK-surf/pion@89eaafa` `--release` vs Go `go1.24.4` `crypto/ecdh.P384()`；`scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替，stdout SHA-256 `48843e4cb6176ad3e4eb9e3aca907b2fce0de47386851b79dc7f6456adfd5c30` 逐字节一致）：
+
+| Workload | Pion Median / Peak RSS | Go Median / Peak RSS | Pion 吞吐 / 单次 | Pion vs Go |
+| --- | ---: | ---: | ---: | ---: |
+| NIST P-384 ECDH（200 次密钥交换，v0.6.9） | 3,068.959 ms / 2.00 MiB | 458.561 ms / 3.82 MiB | 15.34 ms/op | 0.15x |
+
 全部落后，如实记录：Go 在 x86_64 上用 AES-NI / PCLMULQDQ、AVX2 / SSSE3 汇编（ChaCha20、Poly1305、BLAKE2s、Salsa20）与汇编大数乘法，本包是 Native / `wasm32` 共用的纯标量常量时间 Pion 代码。同一负载下，缓存密钥的原地 AES-256-GCM 比一次性 API 快 **1.36×**（26.57 → 19.59 µs/op；省掉每包的 AES 密钥扩展、`H` 计算和输出缓冲分配）。BLAKE2s 吞吐低于同包 SHA-256，是后续优化候选。
 
 v0.4.1（性能补丁，API 与输出不变，`wasm_smoke` SHA-256 同 v0.4.0）：scrypt 改用打包 `FixedArray[UInt64]` 的 `V` / `xy`、Phase 1 直接写 `V`、Phase 2 融合 `BlockMix(X ^ V[j])`，0.62x → **0.82x**、峰值 RSS 33.78 → **17.80 MiB**（余下约 18–19 ms 差距对应 QBE 把每次循环移位生成 `lsl`/`lsr`/`orr` 三条指令而非 ARM64 单条 `ror`）；PBKDF2-HMAC-SHA256 内循环改用全展开的 32 字节单块 SHA-256 压缩，0.20x → **0.32x**，对 Go `-tags purego` 纯标量 SHA-256 为 **0.95x**（320 ns/op），余下差距即 ARMv8 `SHA256H` 约 3.1× 的硬件指令优势。
