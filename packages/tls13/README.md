@@ -1,6 +1,6 @@
 # `tls13` — Sans-IO TLS 1.3 client
 
-A native and Wasm32 compatible **TLS 1.3 client core (RFC 8446)** with no `World` dependency. The host owns the socket, the clock and the randomness; the core turns bytes in into bytes out and asks the host exactly one question: *is this certificate chain trusted?*
+A native and Wasm32 compatible **TLS 1.3 client core (RFC 8446)** with no `World` dependency. The host owns the socket, the clock and the randomness; the core turns bytes in into bytes out. It can suspend for system trust verification or a client signature.
 
 Built on the in-repo `crypto` (X25519, P-256 ECDH/ECDSA, Ed25519, RSA-PSS and PKCS#1 v1.5 verification, SHA-2, HMAC), `asn1` (X.509 and hostname matching) and `crypto_accel` (AES-GCM and ChaCha20-Poly1305 record protection) packages. Supported native targets accelerate AES-GCM with CPU instructions. Wasm32 uses the pure Pion path.
 
@@ -14,29 +14,79 @@ Built on the in-repo `crypto` (X25519, P-256 ECDH/ECDSA, Ed25519, RSA-PSS and PK
 - **Configurable ClientHello layout**: `ClientConfig.extension_order` is a list of `ClientExt` slots emitted in order (`Padding`, `Raw` for GREASE, …), so a profile can reproduce a ClientHello byte for byte — the RFC 8448 traces are reproduced exactly.
 - **Records**: TLSInnerPlaintext padding, per-direction 64-bit sequence numbers with overflow guard, fragment/coalesce tolerant reassembly, RFC 8449 `record_size_limit` enforced on send (peer's limit) and on receive (our advertised limit, counting the content type and padding; records decrypted before EncryptedExtensions are checked retroactively), middlebox compatibility mode (32-byte `legacy_session_id` + dummy `change_cipher_spec`).
 - **Post-handshake**: NewSessionTicket consumed and dropped, KeyUpdate in both directions (answering `update_requested`), `close_notify`, fatal alert classification (`TlsError::PeerAlert(code)` + `alert_name`). 0-RTT and PSK resumption are not offered.
-- **Client authentication**: a CertificateRequest is declined with an empty Certificate (servers that insist answer `certificate_required`).
+- **Client authentication**: optional host-owned ML-DSA-87 or ECDSA P-256 credentials. Without an identity, CertificateRequest is answered with an empty Certificate.
 
 ## Certificate verification
 
-`VerifyPolicy { anchor : TrustAnchor, pin_sha256 : Array[Bytes] }` with `TrustAnchor = System | SingleCaDer(Bytes)`. Exactly one authority decides, reported as `HandshakeInfo.verify_mode`:
+Keep the existing `VerifyPolicy { anchor, pin_sha256 }` literal. Pass
+`HandshakeOptions` as the final constructor argument to configure new
+pins, a post-quantum algorithm policy, or a client identity.
 
-| Policy | Authority | `verify_mode` |
+| Trust anchor | Required checks | Reported mode |
 | --- | --- | --- |
-| pins, leaf pinned | CertificateVerify by the pinned leaf key | `LeafPin` |
-| pins, a pinned CA in the chain | pure Pion `verify_chain_with_anchor` | `CaPin` |
-| pins, no usable match | rejected (`bad_certificate`) | — |
-| no pins, `SingleCaDer(ca)` | pure Pion `verify_chain_with_anchor` | `PrivateCa` |
-| no pins, `System` | the host, via `VerifyChainEffect` | `HostSystem` |
+| `System` | Platform path, server identity and dates, plus every configured pin list | `HostSystem` |
+| `SingleCaDer(ca)` | Path to that configured CA, server identity and dates, plus every configured pin list | `PrivateCa` |
+| `PinnedLeaf` | Matching leaf pin, SAN, dates, server KeyUsage and EKU where present | `LeafPin` |
 
-Only the last row suspends: the client emits `Output::VerifyChain(VerifyChainEffect { der_certs, server_name, anchor: System })` and processes no further input until the host calls `resume_verify(Ok(()))` or `resume_verify(Err(reason))` (→ `bad_certificate`). Private CAs and CA pins therefore need no host callback (headless Linux included), and configured pins never fall back to the platform store.
+All three modes require CertificateVerify and Finished. Set `now_unix` whenever
+using pins or a private CA. `System` emits `VerifyChain` and waits for
+`resume_verify`. The host must verify the selected path, including the
+algorithm restriction if the effect carries `required_cert_algorithm`.
 
-`pin_sha256` rules (`check_pins`):
+`pin_sha3_384([...])` hashes the complete leaf certificate DER.
+`pin_spki_sha3_384([...])` hashes the full, original SPKI DER TLV preserved by
+`asn1`. Each supplied list accepts any entry for rotation. When both lists
+are set, both must match. These SHA3-384 values are application pins. TLS
+transcript and key schedule hashing use the negotiated suite.
 
-1. SHA-256 of the full leaf DER is pinned → identity is established by the following CertificateVerify alone.
-2. Otherwise every later certificate whose DER SHA-256 is pinned **and** whose BasicConstraints say `cA = TRUE` joins the root pool; `server_name` must be non-empty and the chain must verify against one pooled CA (tried in chain order, so `[old_ca, new_ca]` pins survive CA rotation). `HandshakeInfo.anchor_der` names the CA that verified it.
-3. Otherwise the connection fails with `bad_certificate` — attaching a real CA certificate to an unsigned or foreign leaf never helps.
+The legacy 32-byte `pin_sha256` field matches leaf DER or the DER of an explicit
+`SingleCaDer`. To migrate a previously pinned private CA, supply its trusted
+DER as `SingleCaDer`. For a previously pinned leaf that intentionally uses direct
+trust, select `PinnedLeaf` and supply its name and time. The peer's certificate
+list is available as path material only.
 
-`verify_chain_with_anchor` checks: every link signature (RSA PKCS#1 v1.5 SHA-256/384/512, ECDSA P-256 / P-384 with SHA-256 / SHA-384 / SHA-512 (RFC 5758 §3.2: the signature OID selects the hash and the issuer key the curve; `secp384r1` SPKI validated on the curve), Ed25519; P-521 and RSA-PSS-signed certificates are not supported yet), so WebPKI-shaped chains "RSA or P-384 root -> P-384 intermediate -> P-384 or P-256 leaf" verify in pure Pion, every validity period at `ClientConfig.now_unix` (anchor included), `cA` / `keyCertSign` / `pathLenConstraint`, the leaf's `serverAuth` EKU when an EKU is present, the leaf's KeyUsage allowing `digitalSignature` when present (also enforced for leaf pins and the host path), CA EKUs allowing `serverAuth` or `anyExtendedKeyUsage` when present, including on the trust anchor, the `server_name` identity against SAN dNSName / iPAddress only (`[v6]` brackets accepted; a leaf without subjectAltName is rejected, no CN fallback), rejection of unknown critical extensions, and every CA's `NameConstraints` (dNSName, IPv4 / IPv6 permitted / excluded subtrees) applied to every certificate below it in the path; critical constraints on other name forms are rejected. `TlsClient::peer_certificates` returns the presented chain, also after a rejection, for diagnostics.
+`verify_chain_with_anchor` checks: every link signature (RSA PKCS#1 v1.5 SHA-256/384/512, ECDSA P-256 / P-384 with SHA-256 / SHA-384 / SHA-512 (RFC 5758 §3.2: the signature OID selects the hash and the issuer key the curve; `secp384r1` SPKI validated on the curve), Ed25519 and ML-DSA-87; P-521 and RSA-PSS-signed certificates are not supported yet), so WebPKI-shaped chains "RSA or P-384 root -> P-384 intermediate -> P-384 or P-256 leaf" verify in pure Pion, every validity period at `ClientConfig.now_unix` (anchor included), `cA` / `keyCertSign` / `pathLenConstraint`, the leaf's `serverAuth` EKU when an EKU is present, the leaf's KeyUsage allowing `digitalSignature` when present (also enforced for leaf pins and the host path), CA EKUs allowing `serverAuth` or `anyExtendedKeyUsage` when present, including on the trust anchor, the `server_name` identity against SAN dNSName / iPAddress only (`[v6]` brackets accepted; a leaf without subjectAltName is rejected, no CN fallback), rejection of unknown critical extensions, and every CA's `NameConstraints` (dNSName, IPv4 / IPv6 permitted / excluded subtrees) applied to every certificate below it in the path; critical constraints on other name forms are rejected. `TlsClient::peer_certificates` returns the presented chain, also after a rejection, for diagnostics.
+
+## Post-quantum policies and client identity
+
+Set `HandshakeOptions.algorithms` to `AlgorithmPolicy::Cnsa2` to require
+standalone ML-KEM-1024 (`0x0202`), AES-256-GCM/SHA-384 (`0x1302`), and ML-DSA-87
+(`0x0906`) for the handshake and certificate path. Set `HybridPq` for explicit
+RFC 10024 P-384/ML-KEM-1024 interop (`0x11ED`, P-384 first). Both profiles use
+full handshakes without early data. For P-384 alone, select `group_secp384r1`
+in the configured group lists.
+
+```pion
+let options = tls13::HandshakeOptions::{
+  ..tls13::HandshakeOptions::default(),
+  algorithms: tls13::AlgorithmPolicy::Cnsa2,
+  pins: tls13::pin_spki_sha3_384([server_spki_digest]),
+  key_share_entropy: tls13::KeyShareEntropy::{
+    p384_secret: Bytes::new(0), mlkem1024_seed: fresh_seed_64,
+  },
+}
+```
+
+Use independent entropy for every connection and every KEM and a separate
+48-byte P-384 scalar when offering P-384. The client wipes its private copies.
+
+For mTLS, configure `client_identity: Some(ClientIdentity { ... })` with its
+certificate chain, allowed signature schemes, host credential ID and fresh
+nonzero connection generation. Use `required: true` to fail when the server
+does not request a compatible identity. ECDSA P-256 is available with explicit
+interop configuration. The host owns the private key. Certificate selection
+requires the leaf to match recognized KeyUsage and ExtendedKeyUsage filters in
+the server's request. For an RSA-PSS-signed leaf sent alone, the server must
+offer both RSA-PSS signature scheme families for the leaf's digest. Including
+its issuer lets selection use the scheme that matches the issuer's key.
+
+After the server chain, pins, CertificateVerify and Finished succeed, the core
+emits `SignClientVerifyEffect`. Sign its `content` and resume with
+`ClientVerifySignature`, echoing the generation, credential, scheme and token.
+The core verifies the signature before sending the client Certificate,
+CertificateVerify and Finished. Stale results have no transport effect. Close
+cancels a pending signature. The application traffic keys and exporter are
+derived at the server Finished transcript boundary.
 
 ## Truncation and end of stream
 
@@ -115,6 +165,12 @@ The framing kernels are `#verify` and extract with `pionc extract-lean --pkg tls
 - `packages/tls13/wasm_smoke`: rebuilds the RFC 8448 §3 ClientHello, checks the key schedule and round-trips records on all three suites (Native + `wasm32`).
 - Host names may be DNS names or IP literals (`192.0.2.7`, `2001:db8::1`, `[2001:db8::1]`); IP literals send no SNI and match IP SANs.
 
+Run the post-quantum TCP and UDP reference matrix on Linux with OpenSSL
+3.5.10, Go 1.27.3, quic-go 0.63.0 and Node.js using
+`sh packages/tls13/interop/pq/check.sh /path/to/openssl /path/to/pion_wasm_rt.mjs`.
+It builds one executable containing both clients and replays their live
+commands through the same combined Wasm32 entry point.
+
 ## Head-to-head benchmark
 
 Measured on `Linux x86_64` (shared 8-core Xeon Platinum 8581C build host, under load) with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.24)` `--release` and `go1.24.4` via `sh packages/tls13/bench/run_bench.sh` (`scripts/bench_compare.py`, `--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 identical). Both sides run client **and** server in one process: TLS 1.3, X25519, `TLS_AES_128_GCM_SHA256`, Ed25519 leaf pinned by SHA-256 (no chain verification). Go uses `crypto/tls` over `net.Pipe`; Pion drives `TlsClient` against a minimal in-process responder (`bench/pion_bench`) doing the same public-key work per handshake (ephemeral X25519 key + ECDH on each side, Ed25519 sign + verify).
@@ -130,4 +186,4 @@ Pion is slower on both: Go's X25519/Ed25519 are hand-tuned assembly and its AES-
 
 - No P-521 or RSA-PSS-only (`id-RSASSA-PSS`) certificate keys in CertificateVerify yet; such servers fail with `unsupported_certificate`. A P-384 key must sign with `ecdsa_secp384r1_sha384` and a P-256 key with `ecdsa_secp256r1_sha256` (RFC 8446 §4.2.3); any other pairing is `illegal_parameter`.
 - RSA keys below `min_rsa_bits` (default 2048, never below 1024) are refused; the RFC 8448 tests opt into 1024 for the trace key.
-- No session resumption, 0-RTT, client certificates or TLS 1.2 fallback.
+- No session resumption, 0-RTT, post-handshake client authentication or TLS 1.2 fallback.

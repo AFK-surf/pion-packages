@@ -257,12 +257,12 @@ func handshake(c hcase) error {
 		}
 	}
 	p := &pion{}
-	initArgs := fmt.Sprintf("%x", pin)
+	initArgs := fmt.Sprintf("%x - %d", pin, time.Now().Unix())
 	if c.anchor != nil {
 		initArgs = fmt.Sprintf("- %x %d", c.anchor, time.Now().Unix())
 	}
 	if c.suite != 0 {
-		initArgs += fmt.Sprintf(" - 0 %d", c.suite)
+		initArgs += fmt.Sprintf(" %d", c.suite)
 	}
 	if r := p.call("INIT %s %x %x %x %s", pionMode, random(32), random(32), random(64), initArgs); r.status != "OK" {
 		return errors.New("pion INIT: " + r.status)

@@ -2,6 +2,11 @@
 
 A pure Pion, zero-C-dependency, Native + Wasm32 compatible implementation of **ITU-T X.690 strict DER**, **RFC 7468 PEM** (built directly on `packages/base64`), **RFC 5280 X.509 v1/v3 certificates**, **RFC 6125 / RFC 9525 hostname & IP verification**, and **SPKI / RFC 5958 PKCS#8** public/private key envelopes, modeled on **Go `encoding/asn1` + `encoding/pem` + `crypto/x509`** and **Rust `der` + `x509-parser`**.
 
+RFC 9881 ML-DSA-87 algorithm identifiers require absent parameters. The parser
+checks the 2,592-byte SPKI public key and 4,627-byte certificate signature.
+`SubjectPublicKeyInfo.raw` preserves the original full DER TLV for pinning.
+
+
 Designed with a **Sans-IO** architecture: no `World` dependency, zero-copy `DerReader` cursor views over `Bytes` (returned `Bytes` fields such as `tbs_bytes`, `raw`, keys, signatures, and extension values are owned slices produced by `Bytes::slice`), 100% iterative `DerElement` tree parsing & O(N) encoding capped at `max_safe_depth = 2048` (safe from stack overflow in recursive RC teardown on both Native and Wasm32), fast zero-allocation well-known OID matching, O(1) duplicate-extension detection, and hardened defenses against depth bombs, length OOM bombs, DER malleability, algorithm substitution, `[3]` extension smuggling, and SAN/hostname confusion.
 
 ## Features

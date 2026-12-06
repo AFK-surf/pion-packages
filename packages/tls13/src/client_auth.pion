@@ -1,0 +1,336 @@
+///| Client authentication after the server handshake has been authenticated.
+
+import "asn1"
+import "crypto"
+
+///| A host-owned identity. Use a fresh generation for each new connection.
+///| Certificate DER is snapshotted by the client. The host retains the private key.
+pub struct ClientIdentity {
+  generation : UInt64
+  credential_id : UInt64
+  certificate_chain : Array[Bytes]
+  signature_schemes : Array[Int]
+  required : Bool
+}
+
+///| Sign `content` as TLS CertificateVerify with the named host credential.
+pub struct SignClientVerifyEffect {
+  generation : UInt64
+  credential_id : UInt64
+  scheme : Int
+  token : Bytes
+  content : Bytes
+}
+
+///| Echo the effect's binding and return the signature or the signer's error.
+pub struct ClientVerifySignature {
+  generation : UInt64
+  credential_id : UInt64
+  scheme : Int
+  token : Bytes
+  signature : Result[Bytes, String]
+}
+
+struct ClientCredential {
+  identity : ClientIdentity
+  key : PeerKey
+  leaf : asn1::X509Certificate
+  issuers : Array[asn1::DistinguishedName]
+  certificate_schemes : Array[Int]
+}
+
+struct CertificateRequest {
+  context : Bytes
+  signature_schemes : Array[Int]
+  certificate_schemes : Array[Int]
+  authorities : Array[asn1::DistinguishedName]
+  oid_filters : Array[ClientOidFilter]
+}
+
+struct PendingClientSign {
+  effect : SignClientVerifyEffect
+  certificate : Bytes
+}
+
+fn configured_client_credential(config : Option[ClientIdentity], now : Int64, policy : AlgorithmPolicy) -> Result[Option[ClientCredential], TlsError] {
+  let identity = match config {
+    Some(value) => value
+    None => return Ok(None)
+  }
+  let chain = identity.certificate_chain
+  if identity.generation == 0UL || chain.length() == 0 || chain.length() > 32 || identity.signature_schemes.length() == 0 {
+    return Err(TlsError::InvalidState("incomplete client identity"))
+  }
+  let issuers : Array[asn1::DistinguishedName] = []
+  let certificate_schemes : Array[Int] = []
+  let snapped : Array[Bytes] = []
+  let certs : Array[asn1::X509Certificate] = []
+  let mut leaf_key : Option[PeerKey] = None
+  let mut length = 4
+  for der in chain {
+    if der.length() > 0xFFFFFF - length - 5 {
+      return Err(TlsError::InvalidState("client certificate chain is too large"))
+    }
+    length = length + der.length() + 5
+    let der = owned_copy(der)
+    let cert = match asn1::parse_x509_der(der) {
+      Ok(cert) => cert
+      Err(_) => return Err(TlsError::InvalidState("invalid client certificate DER"))
+    }
+    if policy is AlgorithmPolicy::Cnsa2 &&
+    (cert.signature_algorithm.oid != asn1::oid_ml_dsa_87 ||
+      cert.subject_public_key_info.algorithm.oid != asn1::oid_ml_dsa_87) {
+      return Err(TlsError::InvalidState("strict policy requires an ML-DSA-87 client certificate chain"))
+    }
+    if snapped.length() == 0 {
+      if now <= 0L || check_validity(cert, now, "client leaf").is_err() ||
+      check_leaf_key_usage(cert).is_err() || check_critical_extensions(cert, "client leaf").is_err() ||
+      !permits_client_auth(cert.ext_key_usage) {
+        return Err(TlsError::InvalidState("client certificate is invalid for client authentication"))
+      }
+      leaf_key = match peer_key_from_cert(cert, 2048) {
+        Ok(key) => Some(key)
+        Err(reason) => return Err(TlsError::InvalidState(reason))
+      }
+    }
+    issuers.push(cert.issuer)
+    certs.push(cert)
+    snapped.push(der)
+  }
+  let key = match leaf_key {
+    Some(value) => value
+    None => return Err(TlsError::InvalidState("missing client leaf key"))
+  }
+  let allowed : Array[Int] = []
+  for scheme in identity.signature_schemes {
+    let compatible = match key {
+      PeerKey::MlDsa87(_) => scheme == sig_ml_dsa_87
+      PeerKey::EcP256(_) => scheme == sig_ecdsa_secp256r1_sha256 && !(policy is AlgorithmPolicy::Cnsa2)
+      _ => false
+    }
+    if compatible {
+      allowed.push(scheme)
+    }
+  }
+  if allowed.length() == 0 {
+    return Err(TlsError::InvalidState("no supported client signature scheme for the configured key"))
+  }
+  for index in 0..<certs.length() {
+    let cert = certs[index]
+    // The peer's list does not constrain the self-signature of a supplied trust anchor.
+    if index > 0 && index == certs.length() - 1 && dn_equal(cert.issuer, cert.subject) {
+      continue
+    }
+    // With only the leaf, either RSA issuer key type must be acceptable for this digest.
+    if certs.length() == 1 && cert.signature_algorithm.oid == oid_rsassa_pss &&
+    cert.signature_algorithm.params is Some(params) && pss_certificate_scheme(params) is Ok(rsae) {
+      certificate_schemes.push(rsae)
+      certificate_schemes.push(rsae + rsa_pss_family_offset)
+      continue
+    }
+    let issuer = if index + 1 < certs.length() {
+      let next = certs[index + 1]
+      if dn_equal(cert.issuer, next.subject) { Some(next.subject_public_key_info.algorithm) } else { None }
+    } else {
+      None
+    }
+    certificate_schemes.push(client_certificate_signature_scheme(cert.signature_algorithm, issuer))
+  }
+  Ok(Some(ClientCredential::{
+    identity: ClientIdentity::{ ..identity, certificate_chain: snapped, signature_schemes: allowed },
+    key: key, leaf: certs[0], issuers: issuers, certificate_schemes: certificate_schemes,
+  }))
+}
+
+fn permits_client_auth(eku : Array[String]) -> Bool {
+  if eku.length() == 0 {
+    return true
+  }
+  for oid in eku {
+    if oid == asn1::oid_eku_client_auth || oid == "2.5.29.37.0" {
+      return true
+    }
+  }
+  false
+}
+
+fn request_schemes(data : Bytes) -> Result[Array[Int], TlsError] {
+  let reader = Reader::new(data)
+  let list = Reader::new(reader.vec16()?)
+  reader.expect_end("signature algorithms")?
+  if list.is_empty() {
+    return Err(TlsError::Decode("empty signature algorithm list"))
+  }
+  let schemes : Array[Int] = []
+  while !list.is_empty() {
+    schemes.push(list.u16()?)
+  }
+  Ok(schemes)
+}
+
+fn request_authorities(data : Bytes) -> Result[Array[asn1::DistinguishedName], TlsError] {
+  let reader = Reader::new(data)
+  let names = Reader::new(reader.vec16()?)
+  reader.expect_end("certificate authorities")?
+  let result : Array[asn1::DistinguishedName] = []
+  if names.is_empty() {
+    return Err(TlsError::Decode("empty certificate authorities list"))
+  }
+  while !names.is_empty() {
+    let der = names.vec16()?
+    match asn1::parse_distinguished_name_der(der) {
+      Ok(name) => result.push(name)
+      Err(_) => return Err(TlsError::Decode("invalid certificate authority name"))
+    }
+  }
+  Ok(result)
+}
+
+fn parse_client_certificate_request(body : Bytes) -> Result[CertificateRequest, TlsError] {
+  let reader = Reader::new(body)
+  let context = reader.vec8()?
+  if context.length() != 0 {
+    return Err(TlsError::IllegalParameter("non-empty certificate_request_context in the handshake"))
+  }
+  let exts = Reader::new(reader.vec16()?)
+  reader.expect_end("CertificateRequest")?
+  let mut schemes : Array[Int] = []
+  let mut cert_schemes : Option[Array[Int]] = None
+  let mut authorities : Array[asn1::DistinguishedName] = []
+  let mut oid_filters : Array[ClientOidFilter] = []
+  let seen : Array[Int] = []
+  while !exts.is_empty() {
+    let code = exts.u16()?
+    let data = exts.vec16()?
+    if int_array_contains(seen, code) {
+      return Err(TlsError::IllegalParameter("duplicate CertificateRequest extension"))
+    }
+    seen.push(code)
+    if code == ext_signature_algorithms {
+      schemes = request_schemes(data)?
+    } else if code == 50 {
+      cert_schemes = Some(request_schemes(data)?)
+    } else if code == 47 {
+      authorities = request_authorities(data)?
+    } else if code == 48 {
+      oid_filters = request_oid_filters(data)?
+    }
+  }
+  if schemes.length() == 0 {
+    return Err(TlsError::MissingExtension("CertificateRequest without signature_algorithms"))
+  }
+  Ok(CertificateRequest::{
+    context: context, signature_schemes: schemes, certificate_schemes: cert_schemes.unwrap_or(schemes),
+    authorities: authorities, oid_filters: oid_filters,
+  })
+}
+
+fn requested_client_scheme(credential : ClientCredential, request : CertificateRequest) -> Option[Int] {
+  for scheme in credential.certificate_schemes {
+    if !int_array_contains(request.certificate_schemes, scheme) {
+      return None
+    }
+  }
+  let mut authority_matches = request.authorities.length() == 0
+  for allowed in request.authorities {
+    for issuer in credential.issuers {
+      if dn_equal(issuer, allowed) {
+        authority_matches = true
+      }
+    }
+  }
+  if authority_matches && client_oid_filters_match(credential.leaf, request.oid_filters) {
+    for scheme in credential.identity.signature_schemes {
+      if int_array_contains(request.signature_schemes, scheme) {
+        return Some(scheme)
+      }
+    }
+  }
+  None
+}
+
+fn client_certificate_message(context : Bytes, chain : Array[Bytes]) -> Bytes {
+  let entries = StringBuilder::new()
+  for der in chain {
+    push_u24(entries, der.length())
+    entries.write_bytes(der)
+    push_u16(entries, 0)
+  }
+  let list = entries.to_bytes()
+  let body = StringBuilder::new()
+  push_vec8(body, context)
+  push_u24(body, list.length())
+  body.write_bytes(list)
+  handshake_message(hs_certificate, body.to_bytes())
+}
+
+///| The signer may be called only after certificate authentication,
+///| CertificateVerify, and Finished have all succeeded.
+#verify
+fn allow_client_sign(chain_and_pin_ok : Bool, server_cv_ok : Bool, server_finished_ok : Bool) -> Bool {
+  chain_and_pin_ok && server_cv_ok && server_finished_ok
+}
+
+///| Freshness and credential check for a pending signature.
+#verify
+fn allow_signature_result(waiting : Bool, generation_matches : Bool, credential_matches : Bool, scheme_matches : Bool, token_matches : Bool) -> Bool {
+  waiting && generation_matches && credential_matches && scheme_matches && token_matches
+}
+
+fn copy_sign_effect(effect : SignClientVerifyEffect) -> SignClientVerifyEffect {
+  SignClientVerifyEffect::{ ..effect, token: owned_copy(effect.token), content: owned_copy(effect.content) }
+}
+
+fn HandshakeCore::request_client_signature(self : HandshakeCore, credential : ClientCredential, request : CertificateRequest, scheme : Int) -> Result[HandshakeAction, TlsError] {
+  if !allow_client_sign(self.pins_verified, self.state == st_wait_finished, self.th_server_fin.length() != 0) {
+    return Err(TlsError::InternalError("client authentication requires an authenticated server Finished"))
+  }
+  let certificate = client_certificate_message(request.context, credential.identity.certificate_chain)
+  self.append_transcript(certificate)
+  let content = client_certificate_verify_content(self.transcript_hash())
+  let binding = StringBuilder::new()
+  binding.write_bytes("TLS 1.3 client signature request".to_bytes())
+  for value in [credential.identity.generation, credential.identity.credential_id, scheme.to_int64().to_uint64()] {
+    for byte in 0..<8 {
+      binding.write_byte(((value >> (byte * 8)) & 255UL).to_int().to_byte())
+    }
+  }
+  binding.write_bytes(content)
+  let effect = SignClientVerifyEffect::{
+    generation: credential.identity.generation, credential_id: credential.identity.credential_id,
+    scheme: scheme, token: crypto::sha256(binding.to_bytes()), content: content,
+  }
+  self.pending_client_sign = Some(PendingClientSign::{ effect: effect, certificate: certificate })
+  self.state = st_wait_client_sign
+  Ok(HandshakeAction::SignClientVerify(copy_sign_effect(effect)))
+}
+
+fn HandshakeCore::resume_client_signature(self : HandshakeCore, result : ClientVerifySignature) -> Result[HandshakeAction, TlsError] {
+  let pending = match self.pending_client_sign {
+    Some(value) => value
+    None => return Err(TlsError::InvalidState("no client signature pending"))
+  }
+  let effect = pending.effect
+  if !allow_signature_result(
+    self.state == st_wait_client_sign, result.generation == effect.generation,
+    result.credential_id == effect.credential_id, result.scheme == effect.scheme,
+    crypto::constant_time_eq(result.token, effect.token),
+  ) {
+    return Err(TlsError::InvalidState("client signature does not belong to the pending request"))
+  }
+  let credential = match self.client_credential {
+    Some(value) => value
+    None => return Err(TlsError::InternalError("missing client signing credential"))
+  }
+  let signature = match result.signature {
+    Ok(value) => value
+    Err(_) => return Err(TlsError::HandshakeFailure("client signer rejected the signature request"))
+  }
+  verify_scheme_signature(effect.scheme, credential.key, effect.content, signature)?
+  let body = StringBuilder::new()
+  push_u16(body, effect.scheme)
+  push_vec16(body, signature)
+  let cv = handshake_message(hs_certificate_verify, body.to_bytes())
+  self.append_transcript(cv)
+  Ok(self.finish_client_flight(pending.certificate.concat(cv)))
+}

@@ -273,6 +273,7 @@ func startClient(ctx context.Context, pion string, udpAddr *net.UDPAddr, pin [32
 		hex.EncodeToString(randomBytes(8)),
 		hex.EncodeToString(randomBytes(8)),
 		maxField,
+		time.Now().Unix(),
 	)
 	for !d.confirmed || !d.gotSettings {
 		d.step()

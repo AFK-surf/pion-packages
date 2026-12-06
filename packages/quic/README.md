@@ -13,7 +13,11 @@ state (RFC 9000), loss recovery and NewReno (RFC 9002), and unreliable datagrams
 - Call `start(now_ms)` and send each `SendDatagram` over the existing UDP path.
   Pass each received UDP payload to `receive(data, now_ms)`. Answer
   `VerifyChain` via `resume_verify` when the TLS configuration delegates
-  certificate verification to the host. A Version Negotiation packet with
+  certificate verification to the host. Pass the same optional TLS
+  `HandshakeOptions` used by `TlsClient`. Answer `SignClientVerify` through
+  `resume_client_signature` after the configured host signer responds.
+  The transport sends the client authentication flight at the Handshake level.
+  A Version Negotiation packet with
   matching connection IDs and no supported version can end the attempt with
   `VersionNegotiationFailed` before the server handshake starts.
 - Use one timer. `next_timeout_ms(now_ms)` gives an **absolute** deadline on the

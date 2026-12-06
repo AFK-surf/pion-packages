@@ -23,5 +23,7 @@ lean_lib Masque
 lean_lib MasqueProofs
 lean_lib MlkemCore
 lean_lib MlkemProofs
+lean_lib Tls13
+lean_lib TlsProofs
 
 @[default_target] lean_lib WireguardNoiseProofs

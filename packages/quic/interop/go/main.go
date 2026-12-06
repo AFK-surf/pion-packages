@@ -537,9 +537,7 @@ func run(pion string, s scenario) {
 		hex.EncodeToString(randomBytes(64)), hex.EncodeToString(randomBytes(8)),
 		hex.EncodeToString(randomBytes(8)),
 	}
-	if s.sendUDP > 0 {
-		startArgs = append(startArgs, s.sendUDP)
-	}
+	startArgs = append(startArgs, s.sendUDP, time.Now().Unix())
 	d.call("START", startArgs...)
 	d.expectExportError()
 	if s.initialPacket > 0 && d.maxTXBytes != 1200 {

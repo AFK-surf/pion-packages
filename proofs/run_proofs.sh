@@ -13,10 +13,10 @@ aeneas_source=$(cd "${AENEAS_SOURCE:?set AENEAS_SOURCE to the pinned Aeneas chec
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# Extract masque (and its http3/quic subsets) before http3, and http3 before full quic so full libs are kept.
-packages=(wireguard noise disco huffman masque http3 quic netstack mlkem_core)
-proof_libs=(WireguardNoiseProofs DiscoProofs QuicProofs NetstackProofs Http3Proofs MasqueProofs MlkemProofs)
-extracted=(Wireguard Noise Disco Netaddr Quic Netstack Huffman Http3 Masque MlkemCore)
+# Extract dependents before dependencies so that full libraries replace partial extracts.
+packages=(wireguard noise disco huffman masque http3 quic tls13 netstack mlkem_core)
+proof_libs=(WireguardNoiseProofs DiscoProofs QuicProofs NetstackProofs Http3Proofs MasqueProofs MlkemProofs TlsProofs)
+extracted=(Wireguard Noise Disco Netaddr Quic Netstack Huffman Http3 Masque MlkemCore Tls13)
 
 mkdir -p "$work/.deps" "$work/.lake"
 ln -s "$aeneas_source/backends/lean" "$work/.deps/aeneas"
@@ -36,6 +36,10 @@ done
 echo "Pion extraction took $((SECONDS - started))s"
 cd "$work"
 
+# Dependency modules are emitted only when reachable from a verified function.
+for mod in Base64 Asn1 Crypto Sha3 Mlkem768; do
+  if [[ -d $mod ]]; then extracted+=("$mod"); fi
+done
 externals=()
 for mod in "${extracted[@]}"; do externals+=("$mod/FunsExternal.lean"); done
 scan_status=0
@@ -81,6 +85,11 @@ from pathlib import Path
 import re
 
 required = {
+    "TlsProofs": {
+        "verify_policy_conjunction", "signer_follows_server_authentication",
+        "signer_rejects_stale_generation", "signer_requires_pending_request",
+        "signer_requires_binding",
+    },
     "MlkemProofs": {"layout_768", "layout_1024", "layout_bounds", "select_candidate", "select_rejection"},
     "WireguardNoiseProofs": set("""
         no_double_accept fresh_accept unmarked_accept replay_cap replay_age tai64n_transitive

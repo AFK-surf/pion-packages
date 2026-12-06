@@ -3,7 +3,7 @@
 The proof runner extracts the Lean definitions directly from this checkout. It stages the Lake project in a temporary directory.
 
 The runner uses Bash, Python 3 and elan. Build `pionc` from Pion commit
-`22eabaa7debfd75c4d2342ea1e99343df854702b` (the revision pinned by this repository's CI) and
+`89eaafa8ee542011b61beef55a8df55652ace7f8` (the revision pinned by this repository's CI) and
 check out Aeneas at `1dc8ad31b1b062a77c50e29144a6c7bba955fa09`.
 
 ```sh
@@ -96,3 +96,9 @@ IDs (`Nodup`).
 `MlkemProofs` checks the extracted ML-KEM-768 and ML-KEM-1024 parameter sets,
 the bounds and coverage of the key and ciphertext slices, and both outcomes of
 the arithmetic word selection used for implicit rejection.
+
+`TlsProofs` extracts the predicates used by the shared TLS handshake. It proves
+the conjunction of the applicable pin checks and trust-anchor verdict, that
+signing requires all three server-authentication checks, and that a signature
+result requires a pending request with the same generation, credential,
+scheme and transcript token.
