@@ -1,0 +1,182 @@
+fn QuicClient::receive_packet(self : QuicClient, packet : Bytes, may_hold : Bool, out : Array[QuicEvent]) -> Bool {
+  let parsed = match parse_packet_header(packet, 0, packet.length(), self.ids.local_length) {
+    Ok(p) => p
+    Err(_) => return true
+  }
+  let (index, dst, src) = match parsed {
+    ParsedHeader::Retry(r) => {
+      self.receive_retry(packet, r, out)
+      return true
+    }
+    ParsedHeader::Long(header) => {
+      let i = match header.packet_type {
+        LongPacketType::Initial => 0
+        LongPacketType::Handshake => 1
+        _ => return true
+      }
+      if !bytes_equal(self.ids.source, header.dcid) { return true }
+      if self.peer_initial_id is Some(known) && !bytes_equal(header.scid, known) { return true }
+      (i, header.dcid, header.scid)
+    }
+    ParsedHeader::Short(header) => {
+      if !self.ids.accepts(header.dcid) {
+        self.check_stateless_reset(packet, out)
+        return true
+      }
+      (2, header.dcid, Bytes::new(0))
+    }
+    ParsedHeader::VersionNegotiation(vn) => {
+      self.receive_version_negotiation(vn, out)
+      return true
+    }
+  }
+  let space = self.spaces[index]
+  if space.retired { return true }
+  let keys = self.keys[index]
+  let readable = if index == 2 && !self.connected { None } else { keys.rx.current }
+  let rx = match readable {
+    Some(v) => v
+    None => {
+      if may_hold && index > 0 && self.held.length() < 32 && packet.length() <= 65527 {
+        self.held.push(packet)
+      }
+      return false
+    }
+  }
+  let opened = if index == 2 {
+    match self.open_application(packet) {
+      Ok(value) => value
+      Err(code) => {
+        if code != 0UL {
+          self.transport_close(code, 0UL, out)
+        } else if !self.check_stateless_reset(packet, out) {
+          keys.failures = keys.failures + 1UL
+          if keys.failures >= integrity_limit(rx) { self.transport_close(0x0fUL, 0UL, out) }
+        }
+        return true
+      }
+    }
+  } else {
+    match unprotect_packet(rx, packet, self.ids.local_length, space.history.largest) {
+      Ok(value) => value
+      Err(QuicError::InvalidReservedBits) => {
+        self.transport_close(0x0aUL, 0UL, out)
+        return true
+      }
+      Err(_) => return true
+    }
+  }
+  if space.history.has(opened.packet_number) { return true }
+  if index == 0 && self.peer_initial_id is None {
+    self.peer_initial_id = Some(src)
+    self.ids.destination = src
+  }
+  self.reset_idle_on_send = true
+  self.handle_payload(index, dst, opened, out)
+  if !self.closed { self.restart_idle() }
+  true
+}
+
+fn QuicClient::receive_version_negotiation(self : QuicClient, vn : VersionNegotiationPacket, out : Array[QuicEvent]) -> Unit {
+  if self.connected || self.peer_initial_id is Some(_) || self.retry_id is Some(_) {
+    return
+  }
+  if !bytes_equal(vn.dcid, self.ids.source) || !bytes_equal(vn.scid, self.ids.original) { return }
+  for version in vn.versions {
+    if version == quic_v1_version { return }
+  }
+  self.erase()
+  out.push(QuicEvent::VersionNegotiationFailed)
+}
+
+fn QuicClient::drain_held(self : QuicClient, out : Array[QuicEvent]) -> Unit {
+  let mut progress = true
+  while progress && !self.closed && self.held.length() > 0 {
+    let pending = self.held
+    self.held = []
+    progress = false
+    for packet in pending {
+      if self.closed { break }
+      if self.receive_packet(packet, false, out) { progress = true }
+      else { self.held.push(packet) }
+    }
+  }
+}
+
+fn QuicClient::handle_payload(self : QuicClient, index : Int, dst : Bytes, packet : UnprotectedPacket, out : Array[QuicEvent]) -> Unit {
+  let payload = packet.payload
+  if payload.length() == 0 {
+    self.transport_close(0x0aUL, 0UL, out)
+    return
+  }
+  let mut pos = 0
+  let mut eliciting = false
+  while !self.closed && pos < payload.length() {
+    let (frame, next) = match decode_frame(payload, pos, payload.length()) {
+      Ok(value) => value
+      Err(_) => {
+        let code = match read_varint(payload, pos, payload.length()) { Ok((kind, _)) => kind; Err(_) => 0UL }
+        self.transport_close(0x07UL, code, out)
+        return
+      }
+    }
+    let code = frame_type_code(frame)
+    if !frame_allowed_in_level(code, packet_level(index)) {
+      self.transport_close(0x0aUL, code, out)
+      return
+    }
+    if frame_eliciting(frame) { eliciting = true }
+    match self.handle_frame(index, dst, frame, next - pos, out) {
+      Ok(_) => ()
+      Err(error) => {
+        self.transport_close(error, code, out)
+        return
+      }
+    }
+    pos = next
+  }
+  let space = self.spaces[index]
+  if !self.closed && !space.retired {
+    let delay = if index == 2 { self.local.max_ack_delay.to_int64() * 1000L } else { 0L }
+    space.history.record(packet.packet_number, self.now, eliciting, delay)
+  }
+}
+
+fn QuicClient::handle_frame(self : QuicClient, index : Int, dst : Bytes, frame : Frame, wire_size : Int, out : Array[QuicEvent]) -> Result[Unit, UInt64] {
+  match frame {
+    Frame::Padding(_) | Frame::Ping | Frame::NewToken(_) | Frame::PathResponse(_) => Ok(())
+    Frame::Ack(ack) => self.acknowledge(index, ack, out)
+    Frame::Crypto(offset, data) => self.receive_crypto(index, offset, data, out)
+    Frame::ConnectionClose(close) => {
+      self.finish_close(close, out)
+      Ok(())
+    }
+    Frame::HandshakeDone => {
+      if !self.connected { return Err(0x0aUL) }
+      if !self.confirmed {
+        self.confirmed = true
+        self.peer_validated = true
+        self.retire_space(1)
+        out.push(QuicEvent::HandshakeConfirmed)
+      }
+      Ok(())
+    }
+    Frame::NewConnectionId(id) => self.new_peer_id(id)
+    Frame::RetireConnectionId(seq) => self.retire_local_id(seq, dst)
+    Frame::PathChallenge(data) => {
+      self.spaces[2].enqueue(Frame::PathResponse(data), false, 0)
+      Ok(())
+    }
+    Frame::Datagram(_, data) => {
+      match self.local.max_datagram_frame_size {
+        Some(limit) => {
+          if wire_size.to_int64().to_uint64() > limit { return Err(0x0aUL) }
+          out.push(QuicEvent::Datagram(data))
+          Ok(())
+        }
+        None => Err(0x0aUL)
+      }
+    }
+    _ => self.handle_stream_control(frame, out)
+  }
+}

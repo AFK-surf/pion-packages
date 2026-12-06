@@ -1,0 +1,204 @@
+import "tls13"
+
+let crypto_chunk_size : Int = 1000
+let crypto_reassembly_window : UInt64 = 262144UL
+
+fn tls_index(level : tls13::QuicLevel) -> Int {
+  match level {
+    tls13::QuicLevel::Initial => 0
+    tls13::QuicLevel::Handshake => 1
+    tls13::QuicLevel::OneRtt => 2
+  }
+}
+
+fn tls_level(space : Int) -> tls13::QuicLevel {
+  if space == 0 { tls13::QuicLevel::Initial }
+  else if space == 1 { tls13::QuicLevel::Handshake }
+  else { tls13::QuicLevel::OneRtt }
+}
+
+fn packet_level(space : Int) -> PacketLevel {
+  if space == 0 { PacketLevel::Initial }
+  else if space == 1 { PacketLevel::Handshake }
+  else { PacketLevel::OneRtt }
+}
+
+fn tls_suite(code : Int) -> Option[CipherSuite] {
+  if code == 0x1301 { Some(CipherSuite::Aes128GcmSha256) }
+  else if code == 0x1302 { Some(CipherSuite::Aes256GcmSha384) }
+  else if code == 0x1303 { Some(CipherSuite::ChaCha20Poly1305Sha256) }
+  else { None }
+}
+
+fn QuicClient::crypto_send_chunk(self : QuicClient, index : Int) -> Int {
+  let budget = send_mtu - self.header_prefix_size(index) - 16 - 4 - 17
+  if budget < crypto_chunk_size { budget } else { crypto_chunk_size }
+}
+
+fn PacketSpace::queue_crypto(self : PacketSpace, bytes : Bytes, chunk_size : Int) -> Unit {
+  let mut pos = 0
+  while pos < bytes.length() {
+    let left = bytes.length() - pos
+    let take = if left < chunk_size { left } else { chunk_size }
+    let chunk = copy_slice(bytes, pos, take)
+    self.enqueue(Frame::Crypto(self.crypto_offset, chunk), true, 0)
+    self.crypto_offset = self.crypto_offset + take.to_int64().to_uint64()
+    pos = pos + take
+  }
+}
+
+fn QuicClient::validate_peer_transport_params(self : QuicClient, data : Bytes) -> Result[TransportParams, QuicError] {
+  let peer = decode_transport_params(data, SenderRole::Server)?
+  let initial_id = match self.peer_initial_id {
+    Some(cid) => cid
+    None => return Err(QuicError::TransportParamMismatch)
+  }
+  validate_server_cid_params(peer, self.ids.original, initial_id, self.retry_id)?
+  if initial_id.length() == 0 && peer.preferred_address is Some(_) {
+    return Err(QuicError::InvalidTransportParam)
+  }
+  Ok(peer)
+}
+
+fn QuicClient::apply_tls(self : QuicClient, result : Result[Array[tls13::QuicTlsOutput], tls13::QuicTlsError], out : Array[QuicEvent]) -> Unit {
+  let actions = match result {
+    Ok(v) => v
+    Err(e) => {
+      let code = match tls13::quic_tls_close_code(e) { Some(n) => n.to_int64().to_uint64(); None => 0x01UL }
+      self.transport_close(code, 0x06UL, out)
+      return
+    }
+  }
+  for action in actions {
+    match action {
+      tls13::QuicTlsOutput::SendCrypto(level, bytes) => {
+        let at = tls_index(level)
+        if !self.closed {
+          if at == 0 && self.spaces[0].crypto_offset == 0UL { self.first_hello = bytes }
+          self.spaces[at].queue_crypto(bytes, self.crypto_send_chunk(at))
+        }
+      }
+      tls13::QuicTlsOutput::InstallSecrets(level, spec, rx, tx) => {
+        let mut receive = rx
+        let mut transmit = tx
+        let installed = if self.closed {
+          true
+        } else {
+          match tls_suite(spec.code) {
+            Some(suite) => self.keys[tls_index(level)].install(suite, receive, transmit, tls_index(level) == 2)
+            None => false
+          }
+        }
+        wipe_bytes(mut receive)
+        wipe_bytes(mut transmit)
+        if !installed { self.transport_close(0x01UL, 0x06UL, out) }
+      }
+      tls13::QuicTlsOutput::PeerTransportParams(bytes) => {
+        if !self.closed {
+          match self.validate_peer_transport_params(bytes) {
+            Ok(params) => {
+              self.ids.set_reset_token(params.stateless_reset_token)
+              let registered = match params.preferred_address {
+                Some(preferred) => {
+                  // The preferred address issues CID 1 without changing the current path.
+                  self.new_peer_id(NewConnectionIdFrame::{
+                    sequence_number: 1UL, retire_prior_to: 0UL,
+                    connection_id: preferred.connection_id, stateless_reset_token: preferred.stateless_reset_token,
+                  })
+                }
+                None => Ok(())
+              }
+              match registered {
+                Ok(()) => {
+                  self.peer = Some(params)
+                  self.streams.set_peer(params)
+                }
+                Err(code) => self.transport_close(code, 0x06UL, out)
+              }
+            }
+            Err(_) => self.transport_close(0x08UL, 0x06UL, out)
+          }
+        }
+      }
+      tls13::QuicTlsOutput::VerifyChain(request) => {
+        if !self.closed {
+          self.verify_pending = true
+          out.push(QuicEvent::VerifyChain(request))
+        }
+      }
+      tls13::QuicTlsOutput::HandshakeComplete(info) => {
+        if !self.closed {
+          if self.peer is None {
+            self.transport_close(0x08UL, 0x06UL, out)
+          } else {
+            self.connected = true
+            out.push(QuicEvent::HandshakeComplete(info))
+          }
+        }
+      }
+    }
+  }
+}
+
+fn QuicClient::receive_crypto(self : QuicClient, index : Int, offset : UInt64, data : Bytes, out : Array[QuicEvent]) -> Result[Unit, UInt64] {
+  let reassembly = self.spaces[index].crypto_rx
+  let end = offset + data.length().to_int64().to_uint64()
+  if end > varint_max || end > reassembly.read_offset + crypto_reassembly_window {
+    return Err(0x0dUL)
+  }
+  reassembly.insert(offset, data)
+  for chunk in reassembly.drain() {
+    if self.closed { break }
+    self.apply_tls(self.tls.feed_crypto(tls_level(index), chunk), out)
+  }
+  Ok(())
+}
+
+fn QuicClient::retire_space(self : QuicClient, index : Int) -> Unit {
+  let space = self.spaces[index]
+  self.keys[index].wipe()
+  space.discard(self.cc)
+  space.crypto_rx.clear()
+  space.retired = true
+  space.history = AckHistory::new()
+  self.pto_count = 0
+  if self.probe_space == index { self.probes = 0 }
+  if index == 0 {
+    self.first_hello = Bytes::new(0)
+    self.retry_token = Bytes::new(0)
+  }
+}
+
+fn QuicClient::receive_retry(self : QuicClient, packet : Bytes, retry : RetryPacket, out : Array[QuicEvent]) -> Unit {
+  if self.peer_initial_id is Some(_) || self.retry_id is Some(_) || self.spaces[0].retired ||
+  !bytes_equal(retry.dcid, self.ids.source) || bytes_equal(retry.scid, self.ids.original) ||
+  retry.scid.length() == 0 || retry.token.length() == 0 || retry.token.length() > send_mtu - 7 - retry.scid.length() - self.ids.source.length() - 2 - 2 - 16 - 4 - 17 - 1 {
+    return
+  }
+  match verify_retry_integrity_tag(self.ids.original, packet) {
+    Ok(true) => ()
+    _ => return
+  }
+  let (tx, rx) = match derive_initial_secrets(retry.scid) {
+    Ok(pair) => pair
+    Err(_) => return
+  }
+  let mut tx_secret = tx
+  let mut rx_secret = rx
+  let installed = self.keys[0].install(CipherSuite::Aes128GcmSha256, rx_secret, tx_secret, false)
+  wipe_bytes(mut tx_secret)
+  wipe_bytes(mut rx_secret)
+  if !installed {
+    self.transport_close(0x01UL, 0UL, out)
+    return
+  }
+  self.retry_token = retry.token
+  self.retry_id = Some(retry.scid)
+  self.ids.destination = retry.scid
+  self.spaces[0].discard(self.cc)
+  self.spaces[0].crypto_offset = 0UL
+  self.spaces[0].queue_crypto(self.first_hello, self.crypto_send_chunk(0))
+  self.pto_count = 0
+  self.probes = 0
+  self.pace_at = self.now
+}

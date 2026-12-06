@@ -1,0 +1,158 @@
+fn QuicClient::receive_limit(self : QuicClient, stream : Stream, end : UInt64, final_size : Bool) -> Result[Unit, UInt64] {
+  if stream.recv_final is Some(known) && (end > known || (final_size && end != known)) {
+    return Err(0x06UL)
+  }
+  if final_size && end < stream.recv_highest { return Err(0x06UL) }
+  if end > stream.recv_limit { return Err(0x03UL) }
+  if end > stream.recv_highest {
+    let extra = end - stream.recv_highest
+    let table = self.streams
+    if extra > table.recv_limit - table.received { return Err(0x03UL) }
+    table.received = table.received + extra
+    stream.recv_highest = end
+  }
+  if final_size { stream.recv_final = Some(end) }
+  Ok(())
+}
+
+fn QuicClient::receive_stream(self : QuicClient, frame : StreamFrame, out : Array[QuicEvent]) -> Result[Unit, UInt64] {
+  let stream = match self.streams.peer_reference(frame.stream_id, true)? {
+    Some(active) => active
+    None => return Ok(())
+  }
+  let end = frame.offset + frame.data.length().to_int64().to_uint64()
+  self.receive_limit(stream, end, frame.fin)?
+  if stream.recv_done { return Ok(()) }
+  if !stream.stop_requested {
+    stream.recv.insert(frame.offset, frame.data)
+    let data = stream.recv.drain()
+    let fin = stream.recv_final == Some(stream.recv.read_offset)
+    for i in 0..<data.length() {
+      out.push(QuicEvent::StreamData(stream.id, data[i], fin && i + 1 == data.length()))
+      self.streams.consumed = self.streams.consumed + data[i].length().to_int64().to_uint64()
+    }
+    if fin {
+      if data.length() == 0 { out.push(QuicEvent::StreamData(stream.id, Bytes::new(0), true)) }
+      stream.recv_done = true
+      self.release_stream(stream)
+    } else {
+      self.extend_stream_window(stream, false)
+    }
+  } else if frame.fin {
+    stream.recv_done = true
+    self.streams.consumed = self.streams.consumed + (end - stream.recv.read_offset)
+    self.release_stream(stream)
+  }
+  self.extend_connection_window(false)
+  Ok(())
+}
+
+fn QuicClient::receive_reset(self : QuicClient, id : UInt64, code : UInt64, final_size : UInt64, out : Array[QuicEvent]) -> Result[Unit, UInt64] {
+  let stream = match self.streams.peer_reference(id, true)? {
+    Some(active) => active
+    None => return Ok(())
+  }
+  self.receive_limit(stream, final_size, true)?
+  if !stream.recv_done {
+    stream.recv_done = true
+    stream.recv.clear()
+    self.streams.consumed = self.streams.consumed + (final_size - stream.recv.read_offset)
+    out.push(QuicEvent::StreamReset(id, code))
+    self.release_stream(stream)
+    self.extend_connection_window(false)
+  }
+  Ok(())
+}
+
+fn QuicClient::extend_connection_window(self : QuicClient, blocked : Bool) -> Unit {
+  let table = self.streams
+  let window = self.local.initial_max_data
+  let target = min_u64(varint_max, table.consumed + window)
+  if target > table.recv_limit && (blocked || target - table.recv_limit >= window / 2UL) {
+    table.recv_limit = target
+    self.spaces[2].enqueue(Frame::MaxData(target), true, 0)
+  }
+}
+
+fn QuicClient::extend_stream_window(self : QuicClient, stream : Stream, blocked : Bool) -> Unit {
+  if stream.recv_done || stream.stop_requested { return }
+  let window = stream.recv_window
+  let target = min_u64(varint_max, stream.recv.read_offset + window)
+  if target > stream.recv_limit && (blocked || target - stream.recv_limit >= window / 2UL) {
+    stream.recv_limit = target
+    self.spaces[2].enqueue(Frame::MaxStreamData(stream.id, target), true, 0)
+  }
+}
+
+fn QuicClient::handle_stream_control(self : QuicClient, frame : Frame, out : Array[QuicEvent]) -> Result[Unit, UInt64] {
+  let table = self.streams
+  match frame {
+    Frame::Stream(data) => self.receive_stream(data, out)
+    Frame::ResetStream(id, code, final_size) => self.receive_reset(id, code, final_size, out)
+    Frame::StopSending(id, code) => {
+      let stream = match table.peer_reference(id, false)? {
+        Some(active) => active
+        None => return Ok(())
+      }
+      if !stream.send_reset && !stream.send_terminal_acked {
+        out.push(QuicEvent::StopSending(id, code))
+        self.abort_send(stream, code)
+      }
+      Ok(())
+    }
+    Frame::MaxData(limit) => {
+      if limit > table.send_limit {
+        table.send_limit = limit
+        out.push(QuicEvent::Writable)
+      }
+      Ok(())
+    }
+    Frame::MaxStreamData(id, limit) => {
+      let stream = match table.peer_reference(id, false)? {
+        Some(active) => active
+        None => return Ok(())
+      }
+      if limit > stream.send_limit {
+        stream.send_limit = limit
+        out.push(QuicEvent::Writable)
+      }
+      Ok(())
+    }
+    Frame::MaxStreams(bidi, limit) => {
+      let at = if bidi { 0 } else { 1 }
+      if limit > table.peer_limit[at] {
+        table.peer_limit[at] = limit
+        out.push(QuicEvent::Writable)
+      }
+      Ok(())
+    }
+    Frame::DataBlocked(limit) => {
+      if limit <= table.recv_limit {
+        let before = table.recv_limit
+        self.extend_connection_window(true)
+        if before == table.recv_limit && limit < table.recv_limit { self.spaces[2].enqueue(Frame::MaxData(table.recv_limit), true, 0) }
+      }
+      Ok(())
+    }
+    Frame::StreamDataBlocked(id, limit) => {
+      let stream = match table.peer_reference(id, true)? {
+        Some(active) => active
+        None => return Ok(())
+      }
+      if limit <= stream.recv_limit && !stream.recv_done && !stream.stop_requested {
+        let before = stream.recv_limit
+        self.extend_stream_window(stream, true)
+        if before == stream.recv_limit && limit < stream.recv_limit { self.spaces[2].enqueue(Frame::MaxStreamData(id, stream.recv_limit), true, 0) }
+      }
+      Ok(())
+    }
+    Frame::StreamsBlocked(bidi, limit) => {
+      let at = if bidi { 0 } else { 1 }
+      if limit < table.local_limit[at] {
+        self.spaces[2].enqueue(Frame::MaxStreams(bidi, table.local_limit[at]), true, 0)
+      }
+      Ok(())
+    }
+    _ => Ok(())
+  }
+}

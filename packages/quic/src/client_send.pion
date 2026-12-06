@@ -1,0 +1,197 @@
+///| QUIC long and short packet construction, scheduling, and datagram coalescing.
+let send_mtu : Int = 1200
+
+fn QuicClient::header_prefix_size(self : QuicClient, index : Int) -> Int {
+  let dst = self.ids.destination.length()
+  if index == 2 { return 1 + dst }
+  let prefix = 7 + dst + self.ids.source.length() + 2 // Long-header Length uses a two-byte varint.
+  if index != 0 { return prefix }
+  let token = self.retry_token.length()
+  prefix + (if token < 64 { 1 } else { 2 }) + token
+}
+
+fn QuicClient::seal(self : QuicClient, index : Int, frames : Bytes, pad_to_mtu : Bool) -> Result[Bytes, QuicError] {
+  let space = self.spaces[index]
+  let direction = self.keys[index].tx
+  let mut keys = match direction.current {
+    Some(k) => k
+    None => return Err(QuicError::CryptoFailed)
+  }
+  if direction.packets >= encryption_limit(keys) - 1UL && index == 2 {
+    if self.update_keys() is Ok(_) && direction.current is Some(updated) { keys = updated }
+  }
+  if direction.packets >= encryption_limit(keys) { return Err(QuicError::CryptoFailed) }
+  let pn = space.next_pn
+  let (truncated, pn_len) = encode_packet_number(pn, space.largest_acked)?
+  let prefix = self.header_prefix_size(index)
+  let overhead = prefix + pn_len + 16
+  if overhead + frames.length() > send_mtu { return Err(QuicError::BufferTooSmall) }
+  let min_payload = if index == 0 || pad_to_mtu { send_mtu - overhead } else { 4 - pn_len }
+  let payload = if frames.length() >= min_payload {
+    frames
+  } else {
+    let mut padded = Bytes::new(min_payload)
+    write_slice(mut padded, min_payload - frames.length(), frames)
+    padded
+  }
+  let mut header = Bytes::new(prefix + pn_len)
+  let dst = self.ids.destination
+  if index == 2 {
+    let phase = if direction.phase() { 4 } else { 0 }
+    header[0] = (0x40 | phase | (pn_len - 1)).to_byte()
+    write_slice(mut header, 1, dst)
+  } else {
+    let first = if index == 0 { 0xc0 } else { 0xe0 }
+    header[0] = (first | (pn_len - 1)).to_byte()
+    write_u32_be(mut header, 1, quic_v1_version)
+    header[5] = dst.length().to_byte()
+    write_slice(mut header, 6, dst)
+    let after_dst = 6 + dst.length()
+    let src = self.ids.source
+    header[after_dst] = src.length().to_byte()
+    write_slice(mut header, after_dst + 1, src)
+    if index == 0 {
+      let len = write_varint(mut header, after_dst + 1 + src.length(), self.retry_token.length().to_int64().to_uint64())?
+      write_slice(mut header, len, self.retry_token)
+    }
+    let length = pn_len + payload.length() + 16
+    write_u16_be(mut header, prefix - 2, 0x4000 | length)
+  }
+  let _ = write_packet_number(mut header, prefix, truncated, pn_len)?
+  let packet = protect_packet(keys, header, prefix, pn_len, pn, payload)?
+  space.next_pn = pn + 1UL
+  direction.packets = direction.packets + 1UL
+  Ok(packet)
+}
+
+///| A PING is ack-eliciting and can be used to confirm a transmit key phase.
+pub fn QuicClient::ping(self : QuicClient) -> Result[Unit, QuicClientError] {
+  if !self.connected || self.closed { return Err(QuicClientError::InvalidState) }
+  self.spaces[2].enqueue(Frame::Ping, false, 0)
+  Ok(())
+}
+
+///| Queue one unreliable DATAGRAM. Limits apply to the complete encoded frame.
+pub fn QuicClient::send_datagram(self : QuicClient, data : Bytes) -> Result[Unit, QuicClientError] {
+  if !self.connected || self.closed { return Err(QuicClientError::InvalidState) }
+  let limit = match self.peer {
+    Some(p) => match p.max_datagram_frame_size { Some(n) => n; None => 0UL }
+    None => 0UL
+  }
+  let length = data.length()
+  // A lengthless DATAGRAM goes last in its packet. Reserve the full PN width.
+  if length >= send_mtu - 21 - 20 || (length.to_int64().to_uint64() + 1UL) > limit {
+    return Err(QuicClientError::DatagramTooLarge)
+  }
+  if self.streams.datagrams_queued >= 64 { return Err(QuicClientError::WouldBlock) }
+  self.streams.datagrams_queued = self.streams.datagrams_queued + 1
+  self.spaces[2].enqueue(Frame::Datagram(false, copy_slice(data, 0, length)), false, 0)
+  Ok(())
+}
+
+fn frame_eliciting(frame : Frame) -> Bool {
+  match frame {
+    Frame::Ack(_) | Frame::Padding(_) | Frame::ConnectionClose(_) => false
+    _ => true
+  }
+}
+
+fn QuicClient::make_packet(self : QuicClient, index : Int) -> Result[Option[Bytes], QuicError] {
+  let space = self.spaces[index]
+  let tx = self.keys[index].tx
+  if space.retired || tx.current is None { return Ok(None) }
+  let probing = self.probes > 0 && self.probe_space == index
+  let can_send = probing || (self.cc.can_send(send_mtu.to_int64()) && (index < 2 || self.now >= self.pace_at))
+  let mut queued = if can_send { space.peek() } else { None }
+  let mut probe_ping = probing && queued is None
+  let ack_due = match space.history.deadline { Some(due) => self.now >= due; None => false }
+  if queued is None && !probe_ping && !ack_due { return Ok(None) }
+
+  let mut data = Bytes::new(0)
+  if queued is Some(item) { data = encode_frame(item.frame)? }
+  else if probe_ping { data = encode_frame(Frame::Ping)? }
+
+  let mut send_ack = false
+  let (_, pn_len) = encode_packet_number(space.next_pn, space.largest_acked)?
+  let max_frame_bytes = send_mtu - self.header_prefix_size(index) - pn_len - 16
+  if space.history.pending > 0 {
+    let exponent = self.local.ack_delay_exponent.to_int64().to_int()
+    let ack = encode_frame(space.history.frame(self.now, exponent, index == 2))?
+    if ack.length() + data.length() <= max_frame_bytes {
+      data = ack.concat(data)
+      send_ack = true
+    } else if ack_due && ack.length() <= max_frame_bytes {
+      data = ack
+      send_ack = true
+      queued = None
+      probe_ping = false
+    }
+  }
+  if data.length() == 0 { return Ok(None) }
+  let pn = space.next_pn
+  let padded_response = queued is Some(item) && item.frame is Frame::PathResponse(_)
+  let packet = self.seal(index, data, padded_response)?
+  if send_ack {
+    space.history.pending = 0
+    space.history.deadline = None
+  }
+  if queued is Some(item) {
+    if item.frame is Frame::Datagram(_, _) {
+      self.streams.datagrams_queued = self.streams.datagrams_queued - 1
+    }
+    space.take()
+  }
+  let eliciting = queued is Some(_) || probe_ping
+  let in_flight = eliciting || index == 0 || pn_len + data.length() < 4
+  if in_flight {
+    let size = packet.length().to_int64()
+    space.sent.push(SentPacket::{
+      number: pn, sent_at: self.now, size: size, eliciting: eliciting,
+      generation: tx.generation, item: queued,
+    })
+    self.cc.on_packet_sent(size, self.now, space.peek() is Some(_))
+    if probing && eliciting { self.probes = self.probes - 1 }
+    if eliciting {
+      space.last_eliciting = Some(self.now)
+      if self.reset_idle_on_send {
+        self.restart_idle()
+        self.reset_idle_on_send = false
+      }
+      if index == 2 {
+        let delay = self.cc.pacing_delay_us(size, self.rtt.smoothed_rtt_us)
+        self.pace_at = max_i64(self.pace_at, self.now - 1000L) + min_i64(max_i64(0L, delay), recovery_time_max)
+      }
+    }
+  } else {
+    space.remember_ack_only(pn, self.now, tx.generation)
+  }
+  Ok(Some(packet))
+}
+
+fn QuicClient::flush(self : QuicClient, out : Array[QuicEvent]) -> Unit {
+  if !self.started || self.closed { return }
+  let mut datagram = Bytes::new(0)
+  let mut last_level = -1
+  for i in 0..<3 {
+    while !self.closed {
+      match self.make_packet(i) {
+        Ok(Some(packet)) => {
+          if datagram.length() > 0 && (last_level >= i || datagram.length() + packet.length() > send_mtu) {
+            out.push(QuicEvent::SendDatagram(datagram))
+            datagram = Bytes::new(0)
+          }
+          datagram = if datagram.length() == 0 { packet } else { datagram.concat(packet) }
+          last_level = i
+          if i == 1 && !self.spaces[0].retired { self.retire_space(0) }
+        }
+        Ok(None) => break
+        Err(e) => {
+          if datagram.length() > 0 { out.push(QuicEvent::SendDatagram(datagram)) }
+          self.transport_close(if quic_error_eq(e, QuicError::CryptoFailed) { 0x0fUL } else { 0x01UL }, 0UL, out)
+          return
+        }
+      }
+    }
+  }
+  if datagram.length() > 0 { out.push(QuicEvent::SendDatagram(datagram)) }
+}

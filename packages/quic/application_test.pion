@@ -1,0 +1,285 @@
+import "tls13"
+
+fn fixture_app(local : TransportParams, peer : TransportParams) -> QuicClient {
+  let c = connect_with_params(local)
+  let _ = c.start(0L)
+  c.retire_space(0)
+  c.retire_space(1)
+  c.connected = true
+  c.confirmed = true
+  c.peer_validated = true
+  c.peer = Some(peer)
+  c.streams.set_peer(peer)
+  let ok = c.keys[2].install(CipherSuite::Aes128GcmSha256, Bytes::new(32), Bytes::new(32), true)
+  debug_assert(ok, "application fixture keys")
+  c
+}
+
+fn peer_packet(c : QuicClient, keys : PacketKeys, pn : UInt64, phase : Bool, frames : Array[Frame]) -> Bytes {
+  let dst = c.ids.source
+  let mut header = Bytes::new(1 + dst.length() + 4)
+  header[0] = (if phase { 0x47 } else { 0x43 }).to_byte()
+  write_slice(mut header, 1, dst)
+  let _ = require_ok(write_packet_number(mut header, 1 + dst.length(), pn, 4))
+  require_ok(protect_packet(keys, header, 1 + dst.length(), 4, pn, require_ok(encode_frames(frames))))
+}
+
+fn test_stream(id : UInt64, offset : UInt64, fin : Bool, bytes : Array[Int]) -> Frame {
+  let data = Bytes::new(bytes.length())
+  for i in 0..<bytes.length() { data[i] = bytes[i].to_byte() }
+  Frame::Stream(StreamFrame::{ stream_id: id, offset: offset, fin: fin, has_length: true, data: data })
+}
+
+test "client stream backpressure, overlapping receive ranges and FIN" {
+  let tp = TransportParams::{
+    ..TransportParams::default(), initial_max_data: 6UL,
+    initial_max_streams_bidi: 1UL, initial_max_stream_data_bidi_local: 4UL,
+    initial_max_stream_data_bidi_remote: 6UL,
+  }
+  let c = fixture_app(tp, tp)
+  let key = require_some(c.keys[2].rx.current)
+  let id = require_ok(c.open_stream(true))
+  debug_assert(id == 0UL && c.open_stream(true) is Err(QuicClientError::StreamLimit), "stream count")
+  debug_assert(require_ok(c.write_stream(id, Bytes::new(6), true)) == 6, "remote receive window")
+  let another = peer_packet(c, key, 0UL, false, [Frame::MaxStreams(true, 2UL)])
+  let _ = c.receive(another, 1L)
+  let id2 = require_ok(c.open_stream(true))
+  debug_assert(id2 == 4UL, "next client bidi ID")
+  debug_assert(require_ok(c.write_stream(id2, Bytes::new(3), false)) == 0, "connection credit exhausted")
+  let window = peer_packet(c, key, 1UL, false, [Frame::MaxData(9UL)])
+  let _ = c.receive(window, 2L)
+  debug_assert(require_ok(c.write_stream(id2, Bytes::new(3), true)) == 3, "window reopens")
+
+  let high = peer_packet(c, key, 3UL, false, [test_stream(id, 2UL, true, [3, 4])])
+  let pending = c.receive(high, 3L)
+  for e in pending { debug_assert(!(e is QuicEvent::StreamData(_, _, _)), "no data before the gap") }
+  let low = peer_packet(c, key, 2UL, false, [test_stream(id, 0UL, false, [1, 2, 3])])
+  let delivered = c.receive(low, 4L)
+  let mut bytes = Bytes::new(0)
+  let mut fins = 0
+  for e in delivered {
+    if e is QuicEvent::StreamData(_, data, fin) {
+      bytes = bytes.concat(data)
+      if fin { fins = fins + 1 }
+    }
+  }
+  debug_assert(bytes.length() == 4 && bytes[0].to_int() == 1 && bytes[3].to_int() == 4 && fins == 1, "reassembled bytes and one FIN")
+  let dup = c.receive(high, 5L)
+  for e in dup { debug_assert(!(e is QuicEvent::StreamData(_, _, _)), "duplicate packet suppressed") }
+  let wrong = peer_packet(c, key, 4UL, false, [test_stream(id, 4UL, false, [5])])
+  let events = c.receive(wrong, 6L)
+  let mut did_close = false
+  for e in events {
+    if e is QuicEvent::Closed(close) && close.error_code == 0x06UL { did_close = true }
+  }
+  debug_assert(did_close, "inconsistent final size closes the connection")
+}
+
+test "client responds to peer Key Update and accepts reordered old packets before erasure" {
+  let tp = TransportParams::{ ..TransportParams::default(), max_datagram_frame_size: Some(16UL) }
+  let c = fixture_app(tp, tp)
+  let previous = require_some(c.keys[2].rx.current)
+  let next = require_some(c.keys[2].rx.next)
+  let first_packet = peer_packet(c, previous, 0UL, false, [Frame::Ping])
+  let _ = c.receive(first_packet, 1L)
+  let new_packet = peer_packet(c, next, 2UL, true, [Frame::Ping])
+  let _ = c.receive(new_packet, 2L)
+  debug_assert(c.keys[2].tx.phase() && c.keys[2].rx.phase(), "both directions update")
+  debug_assert(bytes_equal(previous.hp_bytes(), next.hp_bytes()), "header protection stays constant")
+  let reordered = peer_packet(c, previous, 1UL, false, [Frame::Datagram(true, Bytes::new(2))])
+  let events = c.receive(reordered, 3L)
+  let mut readable = false
+  for e in events {
+    if e is QuicEvent::Datagram(bytes) && bytes.length() == 2 { readable = true }
+  }
+  debug_assert(readable, "reordered packet from previous receive phase")
+  let future = require_some(c.keys[2].rx.next)
+  let tx = require_some(c.keys[2].tx.current)
+  c.abort()
+  debug_assert(!previous.is_valid() && !next.is_valid() && !future.is_valid() && !tx.is_valid(), "all key generations wiped")
+}
+
+test "client DATAGRAM negotiation enforces wire size and permits empty datagrams" {
+  let tp = TransportParams::{ ..TransportParams::default(), max_datagram_frame_size: Some(1UL) }
+  let c = fixture_app(tp, tp)
+  debug_assert(c.send_datagram(Bytes::new(1)) is Err(QuicClientError::DatagramTooLarge), "frame overhead counts against peer limit")
+  let _ = require_ok(c.send_datagram(Bytes::new(0)))
+  let tx = require_some(c.keys[2].tx.current)
+  let sent = first_udp(c.poll(0L))
+  let packet = require_ok(unprotect_packet(tx, sent, c.ids.destination.length(), None))
+  let frames = require_ok(decode_frames(packet.payload))
+  debug_assert(frames[1] is Frame::Datagram(false, data) && data.length() == 0, "padding precedes lengthless DATAGRAM")
+  let rx = require_some(c.keys[2].rx.current)
+  let oversized = peer_packet(c, rx, 0UL, false, [Frame::Datagram(true, Bytes::new(0))])
+  let closed = c.receive(oversized, 1L)
+  debug_assert(closed[closed.length() - 1] is QuicEvent::Closed(e) && e.error_code == 0x0aUL, "peer wire size checked")
+}
+
+test "client RESET_STREAM and STOP_SENDING preserve final size and direction" {
+  let tp = TransportParams::{
+    ..TransportParams::default(), initial_max_data: 16UL,
+    initial_max_streams_bidi: 2UL, initial_max_streams_uni: 2UL,
+    initial_max_stream_data_bidi_remote: 8UL, initial_max_stream_data_uni: 8UL,
+  }
+  let c = fixture_app(tp, tp)
+  let id = require_ok(c.open_stream(true))
+  let key = require_some(c.keys[2].rx.current)
+  let reset = peer_packet(c, key, 0UL, false, [Frame::ResetStream(3UL, 9UL, 8UL)])
+  let events = c.receive(reset, 1L)
+  debug_assert(events[0] is QuicEvent::StreamReset(reset_id, reset_code) && reset_id == 3UL && reset_code == 9UL, "peer uni reset reported")
+  debug_assert(c.streams.received == 8UL && c.streams.consumed == 8UL, "reset consumes receive credit")
+  let _ = require_ok(c.write_stream(id, Bytes::new(4), false))
+  let stop = peer_packet(c, key, 1UL, false, [Frame::StopSending(id, 11UL)])
+  let reply = c.receive(stop, 2L)
+  debug_assert(reply[0] is QuicEvent::StopSending(stop_id, stop_code) && stop_id == 0UL && stop_code == 11UL, "stop reported")
+  debug_assert(c.streams.buffered == 0, "stop releases queued data")
+  debug_assert(c.write_stream(id, Bytes::new(1), false) is Err(QuicClientError::StreamState), "reset halts sending")
+  let wrong = peer_packet(c, key, 2UL, false, [Frame::StopSending(3UL, 0UL)])
+  let closed = c.receive(wrong, 3L)
+  debug_assert(closed[closed.length() - 1] is QuicEvent::Closed(e) && e.error_code == 0x05UL, "peer receive-only side cannot be stopped")
+}
+
+test "time threshold retransmits reliable STREAM data but discards a lost DATAGRAM" {
+  let tp = TransportParams::{
+    ..TransportParams::default(), initial_max_data: 64UL,
+    initial_max_streams_bidi: 1UL, initial_max_stream_data_bidi_remote: 64UL,
+    max_datagram_frame_size: Some(64UL),
+  }
+  let c = fixture_app(tp, tp)
+  c.rtt = RttEstimate::initial().sample(10000L, 0L)
+  let id = require_ok(c.open_stream(true))
+  require_ok(c.send_datagram(Bytes::new(8)))
+  let _ = first_udp(c.poll(0L))
+  let _ = require_ok(c.write_stream(id, Bytes::new(5), true))
+  let _ = first_udp(c.poll(1L))
+  require_ok(c.ping())
+  let _ = first_udp(c.poll(2L))
+  let rx = require_some(c.keys[2].rx.current)
+  let tx = require_some(c.keys[2].tx.current)
+  let ack = Frame::Ack(AckFrame::{
+    largest_acked: 2UL, ack_delay: 0UL, first_ack_range: 0UL, ranges: [], ecn: None,
+  })
+  let received = peer_packet(c, rx, 0UL, false, [ack])
+  let events = c.receive(received, 3L)
+  debug_assert(events.length() == 0, "do not retransmit sooner than the time threshold")
+  debug_assert(c.next_timeout_ms(3L) == Some(10L), "time threshold sets precise loss deadline")
+  let repeat = first_udp(c.poll(11L))
+  let opened = require_ok(unprotect_packet(tx, repeat, c.ids.destination.length(), Some(2UL)))
+  let frames = require_ok(decode_frames(opened.payload))
+  debug_assert(opened.packet_number == 3UL, "retransmission uses a new packet number")
+  debug_assert(frames.length() == 1 && frames[0] is Frame::Stream(sf) && sf.fin && sf.data.length() == 5,
+    "only reliable STREAM is retransmitted")
+  c.abort()
+}
+
+test "receive histories acknowledge gaps and merge a late arrival once" {
+  let history = AckHistory::new()
+  history.record(0UL, 0L, true, 25000L)
+  debug_assert(history.deadline == Some(25000L), "in-order packet uses delayed ACK")
+  history.record(2UL, 5000L, true, 25000L)
+  debug_assert(history.deadline == Some(5000L), "gap requests immediate ACK")
+  let with_gap = history.frame(5000L, 3, true)
+  debug_assert(with_gap is Frame::Ack(a) && ack_covers(a, 0UL) && ack_covers(a, 2UL) && !ack_covers(a, 1UL),
+    "gap is represented on wire")
+  history.record(1UL, 6000L, true, 25000L)
+  let joined = history.frame(7000L, 3, true)
+  debug_assert(joined is Frame::Ack(a) && a.first_ack_range == 2UL && a.ack_delay == 250UL && history.has(1UL),
+    "ranges merge while ACK delay follows the largest packet")
+}
+
+fn sized_cid(prefix : Int, length : Int) -> Bytes {
+  let cid = Bytes::new(length)
+  cid[0] = prefix.to_byte()
+  cid
+}
+
+fn reset_packet(token : Bytes) -> Bytes {
+  let data = Bytes::new(21)
+  data[0] = 0x40.to_byte()
+  for i in 0..<16 { data[5 + i] = token[i] }
+  data
+}
+
+test "client switches retired peer CIDs and limits stateless reset to the CID in use" {
+  let params = TransportParams::default()
+  let c = fixture_app(params, params)
+  c.ids.set_reset_token(None)
+  let peer1 = sized_cid(8, 8)
+  let peer2 = sized_cid(9, 8)
+  let token1 = sized_cid(8, 16)
+  let token2 = sized_cid(9, 16)
+  let rx = require_some(c.keys[2].rx.current)
+  let first = Frame::NewConnectionId(NewConnectionIdFrame::{
+    sequence_number: 1UL, retire_prior_to: 0UL, connection_id: peer1, stateless_reset_token: token1,
+  })
+  let _ = c.receive(peer_packet(c, rx, 0UL, false, [first]), 1L)
+  debug_assert(c.ids.selected == 0UL, "issued CID can be held in reserve")
+  debug_assert(c.receive(reset_packet(token1), 2L).length() == 0 && !c.closed, "unused CID cannot reset")
+  let second = Frame::NewConnectionId(NewConnectionIdFrame::{
+    sequence_number: 2UL, retire_prior_to: 2UL, connection_id: peer2, stateless_reset_token: token2,
+  })
+  let events = c.receive(peer_packet(c, rx, 1UL, false, [second]), 3L)
+  let outgoing = first_udp(events)
+  let tx = require_some(c.keys[2].tx.current)
+  let decoded = require_ok(unprotect_packet(tx, outgoing, 8, None))
+  let frames = require_ok(decode_frames(decoded.payload))
+  let mut retired_previous = false
+  for f in frames {
+    if f is Frame::RetireConnectionId(seq) && seq == 0UL { retired_previous = true }
+  }
+  debug_assert(retired_previous && c.ids.selected == 2UL && bytes_equal(c.ids.destination, peer2), "retirement moves outbound traffic to the new CID")
+  let reset = c.receive(reset_packet(token2), 4L)
+  debug_assert(reset.length() == 1 && reset[0] is QuicEvent::Closed(_) && !rx.is_valid(), "active reset drains and wipes")
+}
+
+test "preferred address CID counts toward the active limit and retires as sequence 1" {
+  let params = TransportParams::{ ..TransportParams::default(), active_connection_id_limit: 2UL }
+  let preferred = PreferredAddress::{
+    ipv4_addr: sized_cid(127, 4), ipv4_port: 443,
+    ipv6_addr: Bytes::new(16), ipv6_port: 0,
+    connection_id: sized_cid(8, 8), stateless_reset_token: sized_cid(8, 16),
+  }
+  let peer2 = sized_cid(9, 8)
+  for retire in [2UL, 0UL] {
+    let c = fixture_app(params, params)
+    c.rtt = RttEstimate::initial().sample(10000L, 0L)
+    let initial = c.ids.destination
+    c.peer_initial_id = Some(initial)
+    let peer = TransportParams::{
+      ..params, original_destination_connection_id: Some(c.ids.original),
+      initial_source_connection_id: Some(initial), preferred_address: Some(preferred),
+    }
+    let encoded = require_ok(encode_transport_params(peer, SenderRole::Server))
+    let out : Array[QuicEvent] = []
+    c.apply_tls(Ok([tls13::QuicTlsOutput::PeerTransportParams(encoded)]), out)
+    debug_assert(out.length() == 0 && c.ids.selected == 0UL && bytes_equal(c.ids.destination, initial), "preferred address leaves the initial path in use")
+
+    let next = Frame::NewConnectionId(NewConnectionIdFrame::{
+      sequence_number: 2UL, retire_prior_to: retire,
+      connection_id: peer2, stateless_reset_token: sized_cid(9, 16),
+    })
+    let rx = require_some(c.keys[2].rx.current)
+    let tx = require_some(c.keys[2].tx.current)
+    let events = c.receive(peer_packet(c, rx, 0UL, false, [next]), 1L)
+    if retire == 0UL {
+      let mut limit_error = false
+      for event in events {
+        if event is QuicEvent::Closed(close) && close.error_code == 0x09UL { limit_error = true }
+      }
+      debug_assert(limit_error, "two active IDs leave no room for a third")
+    } else {
+      let retired : Array[UInt64] = []
+      for event in events {
+        if event is QuicEvent::SendDatagram(data) {
+          let packet = require_ok(unprotect_packet(tx, data, peer2.length(), None))
+          for frame in require_ok(decode_frames(packet.payload)) {
+            if frame is Frame::RetireConnectionId(seq) { retired.push(seq) }
+          }
+        }
+      }
+      debug_assert(retired.length() == 2 && retired[0] == 0UL && retired[1] == 1UL, "both handed-out CIDs are retired")
+      debug_assert(c.ids.selected == 2UL && bytes_equal(c.ids.destination, peer2), "retirement switches to sequence 2")
+    }
+    c.abort()
+  }
+}

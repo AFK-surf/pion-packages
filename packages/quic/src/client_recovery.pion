@@ -1,0 +1,241 @@
+///| ACK handling, loss detection, probe timeout, and the shared session alarm.
+
+fn QuicClient::peer_ack_delay(self : QuicClient) -> Int64 {
+  match self.peer {
+    Some(params) => params.max_ack_delay.to_int64() * 1000L
+    None => 0L
+  }
+}
+
+fn QuicClient::ack_delay(self : QuicClient, encoded : UInt64) -> Int64 {
+  if !self.confirmed { return 0L }
+  match self.peer {
+    Some(params) => {
+      let exponent = params.ack_delay_exponent.to_int64().to_int()
+      let maximum = self.peer_ack_delay()
+      if encoded > (maximum.to_uint64() >> exponent) { maximum }
+      else { (encoded << exponent).to_int64() }
+    }
+    None => 0L
+  }
+}
+
+fn QuicClient::acknowledge(self : QuicClient, index : Int, ack : AckFrame, out : Array[QuicEvent]) -> Result[Unit, UInt64] {
+  let space = self.spaces[index]
+  if ack.largest_acked >= space.next_pn { return Err(0x0aUL) }
+  if space.largest_acked is None || (space.largest_acked is Some(known) && ack.largest_acked > known) {
+    space.largest_acked = Some(ack.largest_acked)
+  }
+  let mut eliciting = false
+  let mut sample : Option[Int64] = None
+  for packet in space.take_acked_ack_only(ack) {
+    if packet.number == ack.largest_acked { sample = Some(self.now - packet.sent_at) }
+    if index == 2 { self.keys[2].tx.acknowledge_generation(packet.generation, self.now) }
+  }
+  for packet in space.sent {
+    if ack_covers(ack, packet.number) {
+      if ack.largest_acked == packet.number { sample = Some(self.now - packet.sent_at) }
+      if packet.eliciting { eliciting = true }
+      if index == 1 { self.peer_validated = true }
+      if index == 2 { self.keys[2].tx.acknowledge_generation(packet.generation, self.now) }
+    }
+  }
+  if eliciting {
+    if sample is Some(measured) {
+      if self.first_rtt_at is None { self.first_rtt_at = Some(self.now) }
+      self.rtt = self.rtt.sample(measured, if index == 2 { self.ack_delay(ack.ack_delay) } else { 0L })
+    }
+    if self.peer_validated { self.pto_count = 0 }
+  }
+  self.detect_loss(index, Some(ack), out)
+  Ok(())
+}
+
+fn QuicClient::deliver(self : QuicClient, item : Transmission, out : Array[QuicEvent]) -> Unit {
+  item.delivered = true
+  if item.stream_bytes > 0 {
+    self.streams.buffered = self.streams.buffered - item.stream_bytes
+    out.push(QuicEvent::Writable)
+  }
+  match item.frame {
+    Frame::Stream(frame) => self.stream_data_acked(frame)
+    Frame::ResetStream(id, _, _) => self.stream_reset_acked(id)
+    _ => ()
+  }
+}
+
+fn QuicClient::should_retry(self : QuicClient, item : Transmission) -> Bool {
+  if !item.reliable || item.delivered || item.queued { return false }
+  let table = self.streams
+  match item.frame {
+    Frame::MaxData(limit) => limit == table.recv_limit
+    Frame::MaxStreamData(id, limit) => table.entries.get(id) is Some(s) && limit == s.recv_limit && !s.recv_done
+    Frame::MaxStreams(bidi, limit) => limit == table.local_limit[if bidi { 0 } else { 1 }]
+    Frame::DataBlocked(limit) => limit == table.send_limit
+    Frame::StreamDataBlocked(id, limit) => table.entries.get(id) is Some(s) && limit == s.send_limit && !s.send_done
+    Frame::StreamsBlocked(bidi, limit) => limit == table.peer_limit[if bidi { 0 } else { 1 }]
+    _ => true
+  }
+}
+
+fn packet_in_flight(space : PacketSpace) -> Bool {
+  for p in space.sent {
+    if p.eliciting { return true }
+  }
+  false
+}
+
+fn QuicClient::detect_loss(self : QuicClient, index : Int, ack : Option[AckFrame], out : Array[QuicEvent]) -> Unit {
+  let space = self.spaces[index]
+  space.loss_time = None
+  let largest = match space.largest_acked {
+    Some(v) => v
+    None => return
+  }
+  let threshold = self.rtt.loss_delay_us()
+  let persistent = 3L * self.rtt.pto_us(self.peer_ack_delay(), 0)
+  let remaining : Array[SentPacket] = []
+  let acked : Array[SentPacket] = []
+  for packet in space.sent {
+    let acknowledged = ack is Some(f) && ack_covers(f, packet.number)
+    if acknowledged {
+      acked.push(packet)
+      space.persistent_start = None
+    } else if recovery_packet_lost(packet.number, largest, self.now - packet.sent_at, threshold) {
+      self.cc.on_packet_lost(packet.size, packet.sent_at, self.now)
+      if packet.eliciting && self.first_rtt_at is Some(first) && packet.sent_at >= first {
+        if space.persistent_start is None { space.persistent_start = Some(packet.sent_at) }
+        if space.persistent_start is Some(start) && packet.sent_at - start > persistent {
+          self.cc.on_persistent_congestion()
+          space.persistent_start = None
+        }
+      }
+      if packet.item is Some(item) && self.should_retry(item) {
+        item.queued = true
+        space.pending.push(item)
+      }
+    } else {
+      remaining.push(packet)
+      if packet.number <= largest {
+        space.persistent_start = None
+        space.loss_time = earlier(space.loss_time, packet.sent_at + threshold)
+      }
+    }
+  }
+  space.sent = remaining
+  for packet in acked {
+    self.cc.on_packet_acked(packet.size, packet.sent_at)
+    if packet.item is Some(item) && !item.delivered { self.deliver(item, out) }
+  }
+}
+
+fn QuicClient::loss_alarm(self : QuicClient) -> Option[Int64] {
+  let mut due : Option[Int64] = None
+  for space in self.spaces {
+    if space.loss_time is Some(time) { due = earlier(due, time) }
+  }
+  due
+}
+
+fn QuicClient::probe_alarm(self : QuicClient) -> Option[(Int64, Int)] {
+  if !self.started || self.closed || self.probes > 0 { return None }
+  let mut pick : Option[(Int64, Int)] = None
+  for i in 0..<3 {
+    let space = self.spaces[i]
+    if !space.retired && (i < 2 || self.confirmed) && packet_in_flight(space) {
+      if space.last_eliciting is Some(last) {
+        let delay = if i == 2 { self.peer_ack_delay() } else { 0L }
+        let due = last + self.rtt.pto_us(delay, self.pto_count)
+        match pick {
+          Some((old, _)) => if due < old { pick = Some((due, i)) }
+          None => pick = Some((due, i))
+        }
+      }
+    }
+  }
+  if pick is None && !self.peer_validated {
+    let index = if self.keys[1].tx.current is Some(_) { 1 } else { 0 }
+    if !self.spaces[index].retired && self.keys[index].tx.current is Some(_) {
+      let last = match self.spaces[index].last_eliciting {
+        Some(t) => max_i64(t, self.last_activity)
+        None => self.last_activity
+      }
+      pick = Some((last + self.rtt.pto_us(0L, self.pto_count), index))
+    }
+  }
+  pick
+}
+
+fn QuicClient::restart_idle(self : QuicClient) -> Unit {
+  self.last_activity = self.now
+  let local_ms = self.local.max_idle_timeout
+  let peer_ms = match self.peer { Some(p) => p.max_idle_timeout; None => 0UL }
+  let timeout_ms = if local_ms == 0UL { peer_ms }
+  else if peer_ms == 0UL { local_ms }
+  else { min_u64(local_ms, peer_ms) }
+  self.idle_at = if timeout_ms == 0UL {
+    None
+  } else {
+    let requested = min_u64(timeout_ms, clock_ms_max.to_uint64()).to_int64() * 1000L
+    Some(self.now + max_i64(requested, 3L * self.rtt.pto_us(self.peer_ack_delay(), self.pto_count)))
+  }
+}
+
+fn QuicClient::deadline(self : QuicClient) -> Option[Int64] {
+  if self.closed { return self.close_until }
+  let mut deadline = self.idle_at
+  if self.loss_alarm() is Some(loss) {
+    deadline = earlier(deadline, loss)
+  } else if self.probe_alarm() is Some((probe, _)) {
+    deadline = earlier(deadline, probe)
+  }
+  for i in 0..<3 {
+    let space = self.spaces[i]
+    if !space.retired && self.keys[i].tx.current is Some(_) {
+      if space.history.deadline is Some(ack) { deadline = earlier(deadline, ack) }
+      if space.peek() is Some(_) && self.cc.can_send(1200L) {
+        deadline = earlier(deadline, if i == 2 { self.pace_at } else { self.now })
+      }
+    }
+  }
+  if self.keys[2].rx.previous_until is Some(until) { deadline = earlier(deadline, until) }
+  deadline
+}
+
+fn QuicClient::tick(self : QuicClient, out : Array[QuicEvent]) -> Unit {
+  if !self.started { return }
+  if self.closed {
+    if self.close_until is Some(until) && self.now >= until {
+      self.close_until = None
+      self.close_packets.clear()
+    }
+    return
+  }
+  if self.idle_at is Some(idle) && self.now >= idle {
+    self.expire_idle(out)
+    return
+  }
+  if self.keys[2].rx.previous_until is Some(until) && self.now >= until {
+    self.keys[2].rx.forget_previous()
+  }
+  if self.loss_alarm() is Some(loss) {
+    if self.now >= loss {
+      for i in 0..<3 { self.detect_loss(i, None, out) }
+    }
+  } else if self.probe_alarm() is Some((probe, index)) && self.now >= probe {
+    self.pto_count = self.pto_count + 1
+    self.probe_space = index
+    self.probes = 2
+    let space = self.spaces[index]
+    // Probe with up to two outstanding, reliable frames. Never retransmit DATAGRAM.
+    let mut queued = 0
+    for packet in space.sent {
+      if queued >= 2 { break }
+      if packet.item is Some(item) && self.should_retry(item) {
+        item.queued = true
+        space.pending.push(item)
+        queued = queued + 1
+      }
+    }
+  }
+}

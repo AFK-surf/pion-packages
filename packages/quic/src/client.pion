@@ -1,0 +1,204 @@
+import "tls13"
+
+///| Effects produced by a QUIC client on a single UDP path.
+pub enum QuicEvent {
+  SendDatagram(Bytes)
+  VerifyChain(tls13::VerifyChainEffect)
+  HandshakeComplete(tls13::HandshakeInfo)
+  HandshakeConfirmed
+  /// No common QUIC version. This failure ends the attempt without sending a packet.
+  VersionNegotiationFailed
+  StreamData(UInt64, Bytes, Bool)
+  StreamReset(UInt64, UInt64)
+  StopSending(UInt64, UInt64)
+  Writable
+  Datagram(Bytes)
+  Closed(ConnectionCloseFrame)
+}
+
+pub enum QuicClientError {
+  InvalidConfig
+  Tls(tls13::QuicTlsError)
+  InvalidState
+  StreamLimit
+  StreamState
+  DatagramTooLarge
+  WouldBlock
+}
+
+///| One RFC 9000 client connection. The caller owns UDP, time, and entropy.
+///| All timestamps are monotonic milliseconds, from the same clock.
+pub struct QuicClient {
+  priv tls : tls13::QuicTlsClient
+  priv local : TransportParams
+  priv mut peer : Option[TransportParams]
+  priv cc : dyn CongestionControl
+  priv spaces : Array[PacketSpace]
+  priv keys : Array[LevelKeys]
+  priv ids : ConnectionIds
+  priv streams : StreamTable
+  priv mut retry_id : Option[Bytes]
+  priv mut retry_token : Bytes
+  priv mut first_hello : Bytes
+  priv mut peer_initial_id : Option[Bytes]
+  priv mut held : Array[Bytes]
+  priv mut rtt : RttEstimate
+  priv mut pto_count : Int
+  priv mut probes : Int
+  priv mut probe_space : Int
+  priv mut now : Int64
+  priv mut last_activity : Int64
+  priv mut idle_at : Option[Int64]
+  priv mut first_rtt_at : Option[Int64]
+  priv mut reset_idle_on_send : Bool
+  priv mut pace_at : Int64
+  priv mut started : Bool
+  priv mut connected : Bool
+  priv mut confirmed : Bool
+  priv mut peer_validated : Bool
+
+  priv mut verify_pending : Bool
+  priv mut closed : Bool
+  priv mut close_until : Option[Int64]
+  priv close_packets : Array[Bytes]
+  priv mut close_resend_at : Int64
+}
+
+pub fn QuicClient::new(
+  tls_config : tls13::ClientConfig,
+  entropy : tls13::ClientEntropy,
+  local : TransportParams,
+  source_id : Bytes,
+  destination_id : Bytes,
+) -> Result[QuicClient, QuicClientError] {
+  QuicClient::with_congestion_control(tls_config, entropy, local, source_id, destination_id, NewReno::new(1200L))
+}
+
+///| Build a client with a fresh, caller-provided congestion controller for this path.
+///| Source and original destination CIDs must be chosen independently of other connections.
+pub fn QuicClient::with_congestion_control(
+  tls_config : tls13::ClientConfig,
+  entropy : tls13::ClientEntropy,
+  local : TransportParams,
+  source_id : Bytes,
+  destination_id : Bytes,
+  cc : dyn CongestionControl,
+) -> Result[QuicClient, QuicClientError] {
+  if source_id.length() < 1 || source_id.length() > 20 ||
+  destination_id.length() < 8 || destination_id.length() > 20 {
+    return Err(QuicClientError::InvalidConfig)
+  }
+  let local = TransportParams::{
+    ..local,
+    initial_source_connection_id: Some(copy_slice(source_id, 0, source_id.length())),
+  }
+  let params = match encode_transport_params(local, SenderRole::Client) {
+    Ok(p) => p
+    Err(_) => return Err(QuicClientError::InvalidConfig)
+  }
+  let tls = match tls13::QuicTlsClient::new(tls_config, entropy, params, destination_id) {
+    Ok(v) => v
+    Err(e) => return Err(QuicClientError::Tls(e))
+  }
+  Ok(QuicClient::{
+    tls: tls, local: local, peer: None, cc: cc,
+    spaces: [PacketSpace::new(), PacketSpace::new(), PacketSpace::new()],
+    keys: [LevelKeys::new(), LevelKeys::new(), LevelKeys::new()],
+    ids: ConnectionIds::new(source_id, destination_id),
+    streams: StreamTable::new(local),
+    retry_id: None, retry_token: Bytes::new(0), first_hello: Bytes::new(0),
+    peer_initial_id: None, held: [], rtt: RttEstimate::initial(), pto_count: 0,
+    probes: 0, probe_space: 0, now: 0L, last_activity: 0L, idle_at: None, first_rtt_at: None,
+    reset_idle_on_send: true, pace_at: 0L, started: false, connected: false,
+    confirmed: false, peer_validated: false, verify_pending: false, closed: false, close_until: None,
+    close_packets: [], close_resend_at: 0L,
+  })
+}
+
+fn QuicClient::set_now(self : QuicClient, now_ms : Int64) -> Unit {
+  self.now = max_i64(self.now, clock_us(now_ms))
+}
+
+let clock_ms_max : Int64 = 2305843009213693L
+
+fn clock_us(now_ms : Int64) -> Int64 {
+  min_i64(max_i64(0L, now_ms), clock_ms_max) * 1000L
+}
+
+pub fn QuicClient::start(self : QuicClient, now_ms : Int64) -> Array[QuicEvent] {
+  let out : Array[QuicEvent] = []
+  if self.started || self.closed { return out }
+  self.set_now(now_ms)
+  self.started = true
+  self.restart_idle()
+  self.apply_tls(self.tls.start(), out)
+  self.flush(out)
+  out
+}
+
+///| Answer the outstanding certificate verification effect from the TLS core.
+pub fn QuicClient::resume_verify(self : QuicClient, verdict : Result[Unit, String], now_ms : Int64) -> Array[QuicEvent] {
+  let out : Array[QuicEvent] = []
+  if self.closed || !self.verify_pending { return out }
+  self.set_now(now_ms)
+  self.verify_pending = false
+  self.apply_tls(self.tls.resume_verify(verdict), out)
+  self.drain_held(out)
+  self.flush(out)
+  out
+}
+
+///| True after an authenticated HANDSHAKE_DONE from the peer.
+pub fn QuicClient::is_confirmed(self : QuicClient) -> Bool {
+  self.confirmed && !self.closed
+}
+
+///| Run expired recovery/ACK/idle timers and emit any newly sendable packets.
+pub fn QuicClient::poll(self : QuicClient, now_ms : Int64) -> Array[QuicEvent] {
+  let out : Array[QuicEvent] = []
+  self.set_now(now_ms)
+  self.tick(out)
+  self.flush(out)
+  out
+}
+
+pub fn QuicClient::receive(self : QuicClient, datagram : Bytes, now_ms : Int64) -> Array[QuicEvent] {
+  let out : Array[QuicEvent] = []
+  if !self.started { return out }
+  self.set_now(now_ms)
+  if self.closed {
+    self.repeat_close(datagram, out)
+    return out
+  }
+  if self.idle_at is Some(due) && self.now >= due {
+    self.expire_idle(out)
+    return out
+  }
+  let max_rx = min_u64(self.local.max_udp_payload_size, 65527UL)
+  if datagram.length().to_int64().to_uint64() > max_rx { return out }
+  let mut from = 0
+  while !self.closed && from < datagram.length() {
+    match next_coalesced_packet(datagram, from, self.ids.local_length) {
+      Ok(((start, end), next)) => {
+        self.receive_packet(copy_slice(datagram, start, end - start), true, out)
+        from = next
+      }
+      Err(_) => {
+        if from == 0 { self.check_stateless_reset(datagram, out) }
+        break
+      }
+    }
+  }
+  self.drain_held(out)
+  self.flush(out)
+  out
+}
+
+///| Absolute deadline on the host's millisecond clock. A due deadline returns now_ms.
+pub fn QuicClient::next_timeout_ms(self : QuicClient, now_ms : Int64) -> Option[Int64] {
+  if !self.started { return None }
+  match self.deadline() {
+    Some(due) => Some(max_i64(now_ms, (due + 999L) / 1000L))
+    None => None
+  }
+}

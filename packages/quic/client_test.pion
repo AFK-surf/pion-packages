@@ -1,0 +1,192 @@
+import "tls13"
+
+fn connect_with_params(local : TransportParams) -> QuicClient {
+  let tls_config = tls13::ClientConfig::{
+    ..tls13::ClientConfig::new("example.com"),
+    alpn: ["test"],
+    supported_groups: [0x001d],
+    key_share_groups: [0x001d],
+  }
+  let entropy = tls13::ClientEntropy::{
+    random: Bytes::new(32),
+    session_id: Bytes::new(0),
+    x25519_secret: Bytes::new(32),
+    p256_secret: Bytes::new(0),
+    mlkem_seed: Bytes::new(0),
+  }
+  let dcid = Bytes::new(8)
+  let scid = Bytes::new(8)
+  scid[0] = 1.to_byte()
+  match QuicClient::new(tls_config, entropy, local, scid, dcid) {
+    Ok(c) => c
+    Err(_) => panic("fixture did not initialize")
+  }
+}
+
+fn connect_fixture() -> QuicClient {
+  connect_with_params(TransportParams::default())
+}
+
+fn require_ok[T, E](result : Result[T, E]) -> T {
+  match result { Ok(v) => v; Err(_) => panic("unexpected error") }
+}
+
+fn require_some[T](value : Option[T]) -> T {
+  match value { Some(v) => v; None => panic("unexpected missing value") }
+}
+
+fn first_udp(events : Array[QuicEvent]) -> Bytes {
+  for e in events {
+    if e is QuicEvent::SendDatagram(data) {
+      return data
+    }
+  }
+  panic("missing UDP output")
+}
+
+test "client Initial reaches 1200 bytes and starts the RFC 9002 PTO" {
+  let client = connect_fixture()
+  let data = first_udp(client.start(100L))
+  debug_assert(data.length() == 1200, "Initial datagrams have a minimum size")
+  let (_, tx) = match derive_initial_secrets(Bytes::new(8)) {
+    Ok((tx, rx)) => (rx, tx)
+    Err(_) => panic("Initial secret derivation")
+  }
+  let mut keys = match PacketKeys::derive(CipherSuite::Aes128GcmSha256, tx) {
+    Ok(k) => k
+    Err(_) => panic("Initial key derivation")
+  }
+  match unprotect_packet(keys, data, 8, None) {
+    Ok(packet) => debug_assert(packet.packet_number == 0UL, "first Initial packet number")
+    Err(_) => panic("could not decrypt client Initial")
+  }
+  let deadline = client.next_timeout_ms(100L)
+  debug_assert(deadline == Some(1099L), "initial PTO uses 333 ms RTT and 166.5 ms variation")
+  debug_assert(client.poll(1098L).length() == 0, "no wake before PTO")
+  let probe = first_udp(client.poll(1099L))
+  match unprotect_packet(keys, probe, 8, None) {
+    Ok(packet) => debug_assert(packet.packet_number > 0UL, "probe uses a fresh packet number")
+    Err(_) => panic("could not decrypt Initial probe")
+  }
+  keys.wipe()
+}
+
+fn test_retry(client : QuicClient, id : Bytes, token : Bytes) -> Bytes {
+  let source = client.ids.source
+  let mut raw = Bytes::new(7 + source.length() + id.length() + token.length())
+  raw[0] = 0xf0.to_byte()
+  write_u32_be(mut raw, 1, quic_v1_version)
+  raw[5] = source.length().to_byte()
+  write_slice(mut raw, 6, source)
+  raw[6 + source.length()] = id.length().to_byte()
+  write_slice(mut raw, 7 + source.length(), id)
+  write_slice(mut raw, 7 + source.length() + id.length(), token)
+  raw.concat(require_ok(compute_retry_integrity_tag(client.ids.original, raw)))
+}
+
+test "client ignores invalid Retry and retransmits the original CRYPTO with validated token" {
+  let client = connect_fixture()
+  let initial = first_udp(client.start(0L))
+  let (first_secret, _) = require_ok(derive_initial_secrets(client.ids.original))
+  let mut first_keys = require_ok(PacketKeys::derive(CipherSuite::Aes128GcmSha256, first_secret))
+  let before = require_ok(unprotect_packet(first_keys, initial, 8, None))
+  let id = Bytes::new(8)
+  id[0] = 3.to_byte()
+  let token = Bytes::new(1010)
+  token[0] = 7.to_byte()
+  let retry = test_retry(client, id, token)
+  let forged = copy_slice(retry, 0, retry.length())
+  let end = forged.length() - 1
+  forged[end] = (forged[end].to_int() ^ 1).to_byte()
+  debug_assert(client.receive(forged, 10L).length() == 0 && client.retry_id is None, "bad Retry integrity")
+  let retx = first_udp(client.receive(retry, 20L))
+  let outer = require_ok(parse_packet_header(retx, 0, retx.length(), 8))
+  debug_assert(outer is ParsedHeader::Long(h) && bytes_equal(h.dcid, id) && bytes_equal(h.token, token), "Retry CIDs and token")
+  let (retry_secret, _) = require_ok(derive_initial_secrets(id))
+  let mut retry_keys = require_ok(PacketKeys::derive(CipherSuite::Aes128GcmSha256, retry_secret))
+  let after = require_ok(unprotect_packet(retry_keys, retx, 8, None))
+  debug_assert(after.packet_number > before.packet_number, "Retry must not reuse an Initial packet number")
+  let first_frames = require_ok(decode_frames(before.payload))
+  let after_frames = require_ok(decode_frames(after.payload))
+  let mut original = Bytes::new(0)
+  let mut repeated = Bytes::new(0)
+  for f in first_frames {
+    if f is Frame::Crypto(offset, data) && offset == 0UL { original = data }
+  }
+  for f in after_frames {
+    if f is Frame::Crypto(offset, data) && offset == 0UL { repeated = data }
+  }
+  debug_assert(repeated.length() > 0 && bytes_equal(repeated, copy_slice(original, 0, repeated.length())), "original ClientHello prefix")
+  debug_assert(client.receive(retry, 21L).length() == 0, "duplicate Retry ignored")
+  first_keys.wipe()
+  retry_keys.wipe()
+  client.abort()
+}
+
+test "invalid peer transport parameters cause transport close and wipe TLS and packet keys" {
+  let c = connect_fixture()
+  let _ = c.start(0L)
+  let rx = require_some(c.keys[0].rx.current)
+  let tx = require_some(c.keys[0].tx.current)
+  c.peer_initial_id = Some(c.ids.original)
+  let out : Array[QuicEvent] = []
+  c.apply_tls(Ok([tls13::QuicTlsOutput::PeerTransportParams(Bytes::new(0))]), out)
+  debug_assert(out.length() == 2, "close datagram and terminal event")
+  debug_assert(out[1] is QuicEvent::Closed(close) && !close.is_app && close.error_code == 0x08UL, "TRANSPORT_PARAMETER_ERROR")
+  debug_assert(!rx.is_valid() && !tx.is_valid(), "both packet keys were wiped")
+  debug_assert(c.tls.start() is Err(_), "TLS released the handshake")
+}
+
+test "loss probes without peer traffic do not postpone idle close" {
+  let c = connect_with_params(TransportParams::{ ..TransportParams::default(), max_idle_timeout: 4000UL })
+  let _ = c.start(0L)
+  let _ = c.poll(999L)
+  let _ = c.poll(2997L)
+  debug_assert(c.next_timeout_ms(2997L) == Some(4000L), "idle stays anchored to the first send")
+  let close = c.poll(4000L)
+  debug_assert(close.length() == 1 && close[0] is QuicEvent::Closed(_), "idle expiration")
+  debug_assert(c.next_timeout_ms(4000L) is None, "idle closes without draining alarm")
+}
+
+fn test_version_negotiation(dst : Bytes, src : Bytes, versions : Array[UInt]) -> Bytes {
+  let mut packet = Bytes::new(7 + dst.length() + src.length() + 4 * versions.length())
+  packet[0] = 0x80.to_byte()
+  packet[5] = dst.length().to_byte()
+  write_slice(mut packet, 6, dst)
+  packet[6 + dst.length()] = src.length().to_byte()
+  write_slice(mut packet, 7 + dst.length(), src)
+  for i in 0..<versions.length() {
+    write_u32_be(mut packet, 7 + dst.length() + src.length() + 4 * i, versions[i])
+  }
+  packet
+}
+
+test "client abandons version negotiation without a supported version" {
+  let c = connect_fixture()
+  let _ = c.start(0L)
+  let rx = require_some(c.keys[0].rx.current)
+  let tx = require_some(c.keys[0].tx.current)
+  let unsupported = test_version_negotiation(c.ids.source, c.ids.original, [0x6b3343cfU])
+  let events = c.receive(unsupported, 1L)
+  debug_assert(events.length() == 1 && events[0] is QuicEvent::VersionNegotiationFailed && c.closed, "matching unsupported version ends the attempt locally")
+  debug_assert(!rx.is_valid() && !tx.is_valid() && c.tls.start() is Err(_), "all handshake keys wiped")
+  debug_assert(c.next_timeout_ms(1L) is None && c.poll(10000L).length() == 0, "PTO stops immediately")
+}
+
+test "client ignores VN with unrelated CIDs, support for v1, or an earlier valid Retry" {
+  let c = connect_fixture()
+  let _ = c.start(0L)
+  let bad_destination = test_version_negotiation(c.ids.original, c.ids.original, [2U])
+  let bad_source = test_version_negotiation(c.ids.source, c.ids.source, [2U])
+  let supports_v1 = test_version_negotiation(c.ids.source, c.ids.original, [2U, 1U])
+  for packet in [bad_destination, bad_source, supports_v1] {
+    debug_assert(c.receive(packet, 1L).length() == 0 && !c.closed, "VN must be discarded")
+  }
+  let retry_id = Bytes::new(8)
+  retry_id[0] = 2.to_byte()
+  let retry = test_retry(c, retry_id, Bytes::new(1))
+  let _ = first_udp(c.receive(retry, 2L))
+  let unsupported = test_version_negotiation(c.ids.source, retry_id, [2U])
+  debug_assert(c.receive(unsupported, 3L).length() == 0 && !c.closed, "previous valid Retry forbids version negotiation")
+  c.abort()
+}
