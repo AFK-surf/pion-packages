@@ -104,8 +104,9 @@ def main():
                         for kind, page, ns in rows:
                             out.write(f"{round_index}\t{phase}\t{px}\t{entry['id']}\t{entry['bucket']}\t"
                                       f"{side}\t{position}\t{kind}\t{page}\t{ns}\t0\n")
-                    if outputs["A"] != outputs["B"]:
-                        sys.stderr.write(f"stdout differs between A and B: {entry['id']} px {px}\n")
+                    if outputs["A"] != outputs["B"] or outputs["A"][1] != 0:
+                        sys.stderr.write(f"engine failed or stdout differs between A and B: {entry['id']} px {px} "
+                                         f"(exit codes {outputs['A'][1]} / {outputs['B'][1]})\n")
                         return 1
             out.flush()
     return 0

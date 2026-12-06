@@ -4,12 +4,15 @@
     profile_buckets.py callgrind.out.file      # valgrind --tool=callgrind, native oracle (self Ir)
     profile_buckets.py file.cpuprofile         # node --cpu-prof, wasm oracle (self time samples)
 
-callgrind: self cost is attributed per source file (inlined code keeps the
-file it was written in), so crates and stages are derived from the path; code
-without line tables (libc) is attributed by object. V8: self time per wasm
-function, attributed by the function name from the name section; inlined code
-counts for the function it was inlined into. Both are estimates used to rank
-what to optimize, not exact accounting.
+Both kinds attribute self cost to the function that contains it, by the
+function's name: inlined code (iterators, slice helpers, SIMD wrappers) counts
+for the function it was inlined into, so a crate's share includes the generic
+std code its hot loops are made of. The driver's own work (hashing the output,
+start-up, the Node runner) is reported as host and excluded from the
+percentages. In callgrind profiles, the cost of fearless_simd closures (the
+vectorized bodies of vello's kernels) is charged to their callers in
+proportion to the inclusive call costs. These are estimates used to rank what to optimize, not exact
+accounting.
 """
 import collections
 import json
@@ -71,12 +74,16 @@ def stage_of(crate, sub):
             return "vello: flatten"
         if "strip" in sub or "tile" in sub:
             return "vello: tile / strip generation"
-        if "coarse" in sub:
+        if "coarse" in sub or "bucket_commands" in sub:
             return "vello: coarse"
         if "pack" in sub:
             return "vello: pack / unpack"
         if "fine" in sub:
             return "vello: fine (compositing kernels)"
+        if "rasterize" in sub:
+            return "vello: rasterize dispatch (fine and pack kernels inlined)"
+        if "clip" in sub:
+            return "vello: clip"
         return "vello: other (render, layers, pixmap, encode)"
     if crate == "fearless_simd":
         return "SIMD wrappers (fearless_simd)"
@@ -93,24 +100,27 @@ def stage_of(crate, sub):
     return f"other: {crate}"
 
 
-def crate_from_path(path, obj):
-    match = re.search(r"/registry/src/[^/]+/([A-Za-z0-9_-]+?)-\d+\.\d+\.\d+[^/]*/(.*)$", path)
-    if match:
-        return match.group(1).replace("-", "_"), match.group(2)
-    match = re.search(r"/rustc/[0-9a-f]+/library/([a-z_]+)/(.*)$", path)
-    if match:
-        crate = match.group(1)
-        return match.group(1), match.group(2)
-    if "monoid-pdf-wasm" in path or "rust-oracle" in path or path.startswith("src/"):
-        return "(host)", path
+HOST_PREFIXES = ("folio_rust_oracle::", "stillfail_pdf_wasm::", "std::rt::", "main", "_start", "__libc_start")
+LIBC_HOT = ("mem", "__mem", "malloc", "free", "realloc", "calloc", "_int_", "__libc_", "brk", "sbrk", "mmap", "munmap",
+            "sysmalloc", "unlink_chunk", "alloc_perturb", "madvise", "mprotect", "tcache", "systrim")
+
+
+def classify_native(function, obj):
+    """(crate, module path) of a native function, from its (demangled) name and object."""
+    name = re.sub(r"::h[0-9a-f]{16}$", "", demangle_legacy(function))
     base = os.path.basename(obj)
-    if base.startswith(("libc.", "libc-", "ld-linux", "libm.")):
-        return "libc", base
-    return "(host)" if path in ("???", "") else "other", path
+    if base.startswith(("libc.", "libc-", "ld-linux", "libm.", "libgcc")) or (
+            "::" not in name and name.lstrip("_").startswith(LIBC_HOT)):
+        return "libc", name
+    if "::worker::" in name or name.startswith("stillfail_pdf_wasm::"):
+        return "hayro", "worker glue (frame copy, render call)"
+    if name.startswith(HOST_PREFIXES):
+        return "(host)", name
+    return crate_of(function, set()), name.replace("::", "/")
 
 
-def read_callgrind(path):
-    """Yields (file, object, function, self_cost) from a callgrind output file."""
+def read_callgrind(path, edges=None):
+    """Yields (file, object, function, self_cost); fills `edges[(caller, callee)]` with inclusive call costs."""
     names = {"fl": {}, "fn": {}, "ob": {}}
 
     def resolve(kind, text):
@@ -124,6 +134,7 @@ def read_callgrind(path):
     current = {"fl": "???", "ob": "", "fn": "?"}
     inline_file = None
     skip_next = False
+    callee = "?"
     with open(path, encoding="utf-8", errors="replace") as handle:
         for line in handle:
             line = line.rstrip("\n")
@@ -145,13 +156,15 @@ def read_callgrind(path):
             elif head in ("cob", "cfi", "cfl"):
                 resolve("ob" if head == "cob" else "fl", rest)
             elif head == "cfn":
-                resolve("fn", rest)
+                callee = resolve("fn", rest)
             elif head == "calls":
                 skip_next = True
             elif line[0].isdigit() or line[0] in "+-*":
                 parts = line.split()
                 if skip_next:
                     skip_next = False
+                    if edges is not None and len(parts) >= 2:
+                        edges[(current["fn"], callee)] += int(parts[1])
                     continue
                 if len(parts) >= 2:
                     yield inline_file or current["fl"], current["ob"], current["fn"], int(parts[1])
@@ -179,9 +192,27 @@ def load(path):
             else:
                 rows.append(("(host)", "", name or "(anonymous JS)", micros))
         return "us self time", rows
-    for file, obj, function, cost in read_callgrind(path):
-        crate, sub = crate_from_path(file, obj)
-        rows.append((crate, sub, function, cost))
+    edges = collections.Counter()
+    selfcost = collections.Counter()
+    for _file, obj, function, cost in read_callgrind(path, edges):
+        selfcost[(function, obj)] += cost
+    callers = collections.defaultdict(list)
+    for (caller, callee), cost in edges.items():
+        if classify_native(caller, "")[0] != "fearless_simd":
+            callers[callee].append((caller, cost))
+    for (function, obj), cost in selfcost.items():
+        crate, sub = classify_native(function, obj)
+        label = re.sub(r"::h[0-9a-f]{16}$", "", demangle_legacy(function))
+        if crate == "fearless_simd" and callers.get(function):
+            # SIMD closures run a caller's kernel: charge them to the callers, by inclusive call cost.
+            weight = sum(share for _caller, share in callers[function])
+            for caller, share in callers[function]:
+                caller_crate, caller_sub = classify_native(caller, "")
+                rows.append((caller_crate, caller_sub, label + " [SIMD kernel of " +
+                             re.sub(r"::h[0-9a-f]{16}$", "", demangle_legacy(caller))[:60] + "]",
+                             cost * share // weight))
+        else:
+            rows.append((crate, sub, label, cost))
     return "Ir (instructions, self)", rows
 
 
@@ -192,14 +223,17 @@ def main():
     top = 25
     for path in sys.argv[1:]:
         unit, rows = load(path)
-        rows = [row for row in rows if row[0] != "(idle)"]
+        everything = sum(row[3] for row in rows if row[0] != "(idle)") or 1
+        host = sum(row[3] for row in rows if row[0] == "(host)")
+        rows = [row for row in rows if row[0] not in ("(idle)", "(host)")]
         total = sum(row[3] for row in rows) or 1
         crates, stages, functions = collections.Counter(), collections.Counter(), collections.Counter()
         for crate, sub, label, cost in rows:
             crates[crate] += cost
             stages[stage_of(crate, sub)] += cost
             functions[(crate, label)] += cost
-        print(f"\n## {os.path.basename(path)} ({total} {unit})\n")
+        print(f"\n## {os.path.basename(path)} ({total} {unit}; host code excluded: {host}, "
+              f"{host * 100 / everything:.1f} % of the run)\n")
         print("| stage | cost | % |\n|---|---:|---:|")
         for stage, cost in stages.most_common():
             print(f"| {stage} | {cost} | {cost * 100 / total:.2f} |")
