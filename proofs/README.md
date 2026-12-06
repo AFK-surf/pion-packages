@@ -61,6 +61,14 @@ control stream state machine (`H3_MISSING_SETTINGS` before initial `SETTINGS`,
 bijection for valid client-initiated bidirectional streams (`id % 4 == 0` and
 within QUIC varint bounds) and rejection of all other stream IDs.
 
+`MasqueProofs` covers the `masque` RFC 9297/9298 UDP datagram wire codecs.
+`udp_datagram_roundtrip` and `udp_context0_roundtrip` prove RFC 9298 UDP datagram
+roundtrips (`0x00 || payload` for Context ID 0 payloads up to `65,527 B` (`65535 - 8`),
+and opaque extension contexts up to `2^62 - 1`), while `udp_context0_payload_overflow`,
+`udp_datagram_context_overflow`, and `http3_datagram_quarter_id_overflow` prove Context 0
+`> 65,527 B` rejection, context ID `>= 2^62` overflow rejection, and RFC 9297 Quarter
+Stream ID `>= 2^60` overflow rejection via the shared `quic` varint and `http3` helpers.
+
 The `Ensures` theorems establish partial correctness for successful returns,
 and `pong_consumes_tx` and `pong_replay` assume distinct in-flight transaction
 IDs (`Nodup`).

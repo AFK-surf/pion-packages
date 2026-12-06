@@ -1,0 +1,7 @@
+import MasqueProofs
+
+#print axioms MasqueProofs.udp_datagram_roundtrip
+#print axioms MasqueProofs.udp_context0_roundtrip
+#print axioms MasqueProofs.udp_context0_payload_overflow
+#print axioms MasqueProofs.udp_datagram_context_overflow
+#print axioms MasqueProofs.http3_datagram_quarter_id_overflow

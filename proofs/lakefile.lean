@@ -19,5 +19,7 @@ lean_lib NetstackProofs
 lean_lib Huffman
 lean_lib Http3
 lean_lib Http3Proofs
+lean_lib Masque
+lean_lib MasqueProofs
 
 @[default_target] lean_lib WireguardNoiseProofs

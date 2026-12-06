@@ -3837,6 +3837,23 @@ Peak RSS was measured separately on an 8-core Xeon Platinum 8581C Linux x86_64 h
 - envelope SHA-256: `a19baa831c76210b44441297e18ea4c2da75e5dff64bcf87025215c15ae26114`
 
 
+## MASQUE v0.2.0
+
+Linux x86_64 (AMD Ryzen 7 PRO 8845HS), `pionc 0.1.0 (amd64_sysv, abi pionc-v0.40, self-hosted)` (`AFK-surf/pion@89eaafa8ee`, `--release`) and `go1.24.4`. Measured via `sh packages/masque/bench/run_bench.sh` (`ROUNDS=40000`, `scripts/bench_compare.py --warmup 1 --rounds 5`, strictly interleaved). In v0.2.0, `masque` delegates QUIC varints to `quic` and Capsule TLV framing / Quarter Stream ID helpers to `http3` (`http3::CapsuleDecoder::with_policy` + zero-allocation `feed_one` per-capsule decoding). Peak RSS stays at `1.87 MiB` (`1,961,984 B`) vs Go's `29.90 MiB` (`31,354,880 B`), while delegating through `quic`/`http3` yields `61.52 MB/s` vs Go `71.39 MB/s` (`0.86x`) on this host. Both implementations cross-decode each other's corpus identically.
+
+### masque wire roundtrips (v0.2.0)
+
+The Go baseline uses quic-go v0.54.1 for QUIC varints and Capsule framing and Go's netip package for CONNECT-IP address bodies. Cross-decode corpus SHA-256 `3f1d412fb528e9bcb7327cf1c090b7a32bed34af80b873e26c8852354c12f27b`.
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `20 B` (`sha256:14bb9355c7df209e...`) | Input: `7520000 B` | Ops: `280000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs go) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 122.238 | 118.292 | 131.267 | 61.52 | 436.56 | 1.87 MiB | 0.86x |
+| `go` | 105.341 | 99.491 | 121.677 | 71.39 | 376.22 | 29.90 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `14bb9355c7df209e7be14e433ddd0369a6780a8afd583c364a56b58ace86030d`._
+
 ## MASQUE v0.1.0
 
 Linux x86_64 (AMD Ryzen 7 PRO 8845HS), Pion `22eabaa7` and Go 1.24.4. Each round decodes and re-encodes its wire corpus 40,000 times. Both implementations also consume the other encoder's full corpus and reproduce it byte for byte. The runner uses GNU time 1.9 for peak RSS.
