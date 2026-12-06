@@ -8,8 +8,12 @@
 //! stdout: one tab-separated line per page, byte-stable across runs:
 //!   file_sha256  page  width  height  logical_w_bits  logical_h_bits  rgba_sha256  status
 //! stderr (only with `--timing`): monotonic wall times in nanoseconds:
-//!   timing  file_sha256  open    -     0     ns
-//!   timing  file_sha256  render  page  iter  ns
+//!   timing  file_sha256  copy_in  -     0     ns   request copy into the worker (the document)
+//!   timing  file_sha256  open     -     0     ns   `invoke` of the open request (parse, page tree)
+//!   timing  file_sha256  render   page  iter  ns   `invoke` of a render request (includes building the frame)
+//!   timing  file_sha256  copy     page  iter  ns   copying the frame out of the worker
+//! There is no compile or instantiate phase natively (see `run_wasm.mjs` for those).
+//! `--repeat N` renders the page range N times in this one process (iter 0 is the cold one).
 
 use std::io::Write;
 use std::time::Instant;
@@ -24,28 +28,46 @@ use worker::{abi_version, invoke, output_ptr, prepare};
 const OPCODE_OPEN: u8 = 1;
 const OPCODE_RENDER: u8 = 2;
 
-fn call(opcode: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
+/// Wall time of the phases of one ABI call, in nanoseconds.
+struct Phases {
+    /// `prepare` plus copying the request into the worker (the document bytes for an open).
+    copy_in: u128,
+    /// `invoke`: parse for an open; interpret, rasterize and build the response frame for a render.
+    invoke: u128,
+    /// Copying the response frame out of the worker's output buffer.
+    copy_out: u128,
+}
+
+fn call(opcode: u8, payload: &[u8]) -> (Result<Vec<u8>, String>, Phases) {
+    let mut phases = Phases { copy_in: 0, invoke: 0, copy_out: 0 };
     let total = 1 + payload.len();
     let Ok(total_u32) = u32::try_from(total) else {
-        return Err("request too large".to_string());
+        return (Err("request too large".to_string()), phases);
     };
+    let started = Instant::now();
     let ptr = prepare(total_u32);
     if ptr.is_null() {
-        return Err("request too large".to_string());
+        return (Err("request too large".to_string()), phases);
     }
     // SAFETY: `prepare` returned a buffer of exactly `total` writable bytes.
     unsafe {
         *ptr = opcode;
         std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.add(1), payload.len());
     }
+    phases.copy_in = started.elapsed().as_nanos();
+    let started = Instant::now();
     let len = invoke() as usize;
+    phases.invoke = started.elapsed().as_nanos();
+    let started = Instant::now();
     // SAFETY: `output_ptr` points at the `len` bytes written by `invoke`.
-    let frame = unsafe { std::slice::from_raw_parts(output_ptr(), len) };
-    match frame.first() {
-        Some(1) => Ok(frame.to_vec()),
+    let frame = unsafe { std::slice::from_raw_parts(output_ptr(), len) }.to_vec();
+    phases.copy_out = started.elapsed().as_nanos();
+    let result = match frame.first() {
+        Some(1) => Ok(frame),
         Some(_) => Err(String::from_utf8_lossy(&frame[1..]).into_owned()),
         None => Err("empty pdf worker response".to_string()),
-    }
+    };
+    (result, phases)
 }
 
 /// Maps a product error message to a stable category.
@@ -129,12 +151,11 @@ fn main() {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
 
-    let started = Instant::now();
-    let opened = call(OPCODE_OPEN, &bytes);
-    let open_ns = started.elapsed().as_nanos();
+    let (opened, phases) = call(OPCODE_OPEN, &bytes);
     drop(bytes);
     if timing {
-        eprintln!("timing\t{file_sha}\topen\t-\t0\t{open_ns}");
+        eprintln!("timing\t{file_sha}\tcopy_in\t-\t0\t{}", phases.copy_in);
+        eprintln!("timing\t{file_sha}\topen\t-\t0\t{}", phases.invoke);
     }
     let count = match opened {
         Ok(frame) => u32_at(&frame, 1) as usize,
@@ -151,11 +172,10 @@ fn main() {
             let mut req = [0u8; 8];
             req[..4].copy_from_slice(&(page as u32).to_le_bytes());
             req[4..].copy_from_slice(&px.to_le_bytes());
-            let started = Instant::now();
-            let rendered = call(OPCODE_RENDER, &req);
-            let render_ns = started.elapsed().as_nanos();
+            let (rendered, phases) = call(OPCODE_RENDER, &req);
             if timing {
-                eprintln!("timing\t{file_sha}\trender\t{page}\t{iter}\t{render_ns}");
+                eprintln!("timing\t{file_sha}\trender\t{page}\t{iter}\t{}", phases.invoke);
+                eprintln!("timing\t{file_sha}\tcopy\t{page}\t{iter}\t{}", phases.copy_out);
             }
             if iter > 0 {
                 continue;

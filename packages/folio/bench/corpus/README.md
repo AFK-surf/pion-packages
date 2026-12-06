@@ -21,6 +21,7 @@ identified by SHA-256 and fetched into a cache outside the repository.
 | `page_count` | Pages the Rust oracle reports (0 when the reference cannot open the file). |
 | `pages.first`, `pages.last` | 0-based inclusive page range to render (the upstream range where upstream sets one). |
 | `password` | Password recorded by upstream, where one is needed. |
+| `expected_status` | The reference outcome when it is not `ok` on every page. Today only the password-protected entry has one: `error:open_failed:Decryption`, reported as a single document line (page column `-`) that stands for all its pages, because the worker ABI has no password field. `oracle_run.py` fails on any other status. |
 | `license`, `redistribution` | What is known about the right to redistribute (see below). |
 
 ## Where upstream keeps its corpus

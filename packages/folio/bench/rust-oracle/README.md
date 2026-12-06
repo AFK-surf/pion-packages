@@ -19,16 +19,22 @@ product profile (`opt-level = "z"`, fat LTO, one codegen unit, `panic = "abort"`
 ## Build
 
 ```sh
-# Rust 1.95.0 (the toolchain the product CI pins) with the wasm32-unknown-unknown target.
+# Rust 1.95.0 (the toolchain the product CI pins) with the wasm32-unknown-unknown target,
+# and binaryen version_125 (the product pin). wasm-opt is mandatory, as in the product script.
 WASM_OPT=/path/to/binaryen-version_125/bin/wasm-opt sh build.sh /tmp/folio-rust-oracle
 ```
 
 Nothing is written into the repository (`CARGO_TARGET_DIR` is under the output
-directory). Outputs: `bin/folio-rust-oracle`, `bin/folio-rust-oracle-prof`
-(symbols, line tables and frame pointers for profilers), `wasm/pdf-worker.raw.wasm`
-(the product build before `wasm-opt`), `wasm/pdf-worker.named.wasm` + `.map`
-(same flags, nothing stripped, for size attribution) and, when `WASM_OPT` is
-set, `wasm/pdf-worker.opt.wasm` (the product's `wasm-opt -Oz` line).
+directory).
+
+| Output | What it is |
+|---|---|
+| `wasm/pdf-worker.wasm` | **The product artifact**: produced by running the pinned `monoid-pdf-wasm/build.sh` itself (cargo with fat LTO and `+simd128`, then `wasm-opt -Oz`). The wasm reference for hashes, size and timing. |
+| `wasm/pdf-worker.cargo.wasm` | The same build before `wasm-opt`. |
+| `wasm/pdf-worker.named.wasm`, `.map` | The cargo build again, not stripped, with a linker map: input of `../wasm_ledger.py`. |
+| `bin/folio-rust-oracle` | Native CLI, **product-equivalent** profile `oracle` (`opt-level = "z"`, fat LTO, one codegen unit, `panic = "abort"`). Native hashes (`../goldens/native-x86_64.tsv`) and product-equivalent native timings come from this one. |
+| `bin/folio-rust-oracle-o3` | Native CLI, **native-throughput reference**, profile `oracle-speed` (the same with `opt-level = 3`): what a native user of the Rust engine would ship. Use it when Folio's native throughput is compared; it is not the product configuration. |
+| `bin/folio-rust-oracle-prof` | The product-equivalent build with symbols, line tables and frame pointers, for profilers. |
 
 ## Output
 
@@ -50,23 +56,34 @@ file_sha256  page  width  height  logical_w_bits  logical_h_bits  rgba_sha256  s
   size and hash columns. Categories from the worker: `open_failed:<LoadPdfError
   variant>`, `page_out_of_range`, `invalid_dimensions`, `empty_input`,
   `request_too_large`, `other`. The Node runner adds `trap`; the driver
-  `../oracle_run.py` adds `crash:signal<N>`, `crash:exit<N>`, `timeout` and
-  `missing_file`. The ABI has no password field, so a document that needs a
+  `../oracle_run.py` adds `crash:signal<N>`, `crash:exit<N>`, `timeout`,
+  `missing_file` and `missing_page`. An open failure is one document line with
+  `-` in the page column; it stands for every page of the document. The ABI has no password field, so a document that needs a
   password is an `open_failed` reference result.
 - `--px 0` (the default) means the worker's default long edge (1024).
 
-stdout is byte-stable. `--timing` writes monotonic wall times in nanoseconds
-to stderr (`timing <file_sha256> open - 0 <ns>` and
-`timing <file_sha256> render <page> <iteration> <ns>`); the times cover the
-ABI call only (request copy, parse or render, response frame), not file reading
-or hashing. `--repeat N` renders the page range N times in one process, still
-with a fresh `RenderCache` per render; only the first iteration prints page lines.
+stdout is byte-stable, and each page line is written as soon as the page is
+done, so a crash on a later page keeps the earlier lines and ends in a non-zero
+exit status. The Node runner exits with status 3 after the last page if any
+page trapped.
 
-The pinned product crate predates the fix that makes fat LTO effective for
-the wasm (see `monoid-pdf-wasm/PROVENANCE.md`): the wasm built from it is the
-product artifact of that commit, without LTO, while the native CLI (a `bin`)
-does get fat LTO. Hashes are unaffected; re-pin before freezing size or
-timing baselines.
+`--timing` writes monotonic times in nanoseconds to stderr as
+`timing <file_sha256> <phase> <page> <iteration> <value>`:
+
+| Phase | Native CLI | Node runner |
+|---|---|---|
+| `compile` | not applicable | `new WebAssembly.Module` (no code cache) |
+| `instantiate` | not applicable | `new WebAssembly.Instance` |
+| `copy_in` | `prepare` + copying the document into the worker | the same, into wasm memory |
+| `open` | `invoke` of the open request | the same |
+| `render` (per page, iteration) | `invoke` of a render request, including building the response frame | the same |
+| `copy` (per page, iteration) | copying the frame out of the worker's buffer | copying the RGBA out of wasm memory, as the browser worker does |
+| `memory_pages` (per page, iteration) | not applicable | wasm linear memory in 64 KiB pages after that render; memory never shrinks, so the last value is the high-water mark |
+
+File reading and hashing are never timed. `--repeat N` renders the page range
+N times in the one process / wasm instance, still with a fresh `RenderCache`
+per render: iteration 0 is the cold render, later iterations are steady state.
+Only the first iteration prints page lines.
 
 Goldens (in `../goldens/`) are per target: the native x86-64 build and the wasm32 `+simd128`
 build are separate references and are not expected to agree on every page
@@ -75,9 +92,14 @@ build are separate references and are not expected to agree on every page
 ## Drivers (in `..`)
 
 - `oracle_run.py` runs an engine over `corpus/manifest.json` and prints
-  `px id <line>`; crashes, timeouts and missing files become error lines.
+  `px id <line>`. The manifest is the expected key set: the exit status is 0
+  only for a complete listing with the expected statuses (see its header).
 - `aa_timing.py` / `aa_stats.py` paired, order-balanced timing of two engines
-  and the summary (A/A noise floor when both are the same build).
+  and the summary (A/A noise floor when both are the same build); cold start
+  and steady state (`--repeat`) are separate; runs that did not do the same
+  work are rejected.
 - `wasm_ledger.py` closed byte ledger of the named wasm (sections, code by
   crate, data by origin).
 - `profile_buckets.py` buckets a callgrind or V8 CPU profile by crate and stage.
+- `tests/` regression tests of the drivers:
+  `python3 -B -m unittest discover -s packages/folio/bench/tests`.
