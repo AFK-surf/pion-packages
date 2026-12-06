@@ -14,6 +14,9 @@
 //!   timing  file_sha256  copy     page  iter  ns   copying the frame out of the worker
 //! There is no compile or instantiate phase natively (see `run_wasm.mjs` for those).
 //! `--repeat N` renders the page range N times in this one process (iter 0 is the cold one).
+//! Every iteration is checked: a render whose outcome (status, size) differs from iteration 0 ends
+//! the run with a message naming the page and the iteration and exit status 4. Page phases are
+//! reported for successful renders only; a reported time is at least 1 ns.
 
 use std::io::Write;
 use std::time::Instant;
@@ -154,8 +157,8 @@ fn main() {
     let (opened, phases) = call(OPCODE_OPEN, &bytes);
     drop(bytes);
     if timing {
-        eprintln!("timing\t{file_sha}\tcopy_in\t-\t0\t{}", phases.copy_in);
-        eprintln!("timing\t{file_sha}\topen\t-\t0\t{}", phases.invoke);
+        eprintln!("timing\t{file_sha}\tcopy_in\t-\t0\t{}", phases.copy_in.max(1));
+        eprintln!("timing\t{file_sha}\topen\t-\t0\t{}", phases.invoke.max(1));
     }
     let count = match opened {
         Ok(frame) => u32_at(&frame, 1) as usize,
@@ -167,19 +170,35 @@ fn main() {
     // A first page past the end is still requested once so it is counted as an error.
     let end = if count == 0 || first >= count { first } else { last.min(count - 1) };
 
+    // What iteration 0 produced for each page: every later iteration must produce the same.
+    let mut cold: Vec<String> = Vec::new();
     for iter in 0..repeat {
         for page in first..=end {
             let mut req = [0u8; 8];
             req[..4].copy_from_slice(&(page as u32).to_le_bytes());
             req[4..].copy_from_slice(&px.to_le_bytes());
             let (rendered, phases) = call(OPCODE_RENDER, &req);
-            if timing {
-                eprintln!("timing\t{file_sha}\trender\t{page}\t{iter}\t{}", phases.invoke);
-                eprintln!("timing\t{file_sha}\tcopy\t{page}\t{iter}\t{}", phases.copy_out);
+            let outcome = match &rendered {
+                Ok(frame) => format!("ok {}x{} {} bytes", u32_at(frame, 1), u32_at(frame, 5), frame.len()),
+                Err(msg) => format!("error:{}", category(msg)),
+            };
+            // Page phases are reported for successful renders only.
+            if timing && rendered.is_ok() {
+                eprintln!("timing\t{file_sha}\trender\t{page}\t{iter}\t{}", phases.invoke.max(1));
+                eprintln!("timing\t{file_sha}\tcopy\t{page}\t{iter}\t{}", phases.copy_out.max(1));
             }
             if iter > 0 {
+                let expected = &cold[page - first];
+                if &outcome != expected {
+                    out.flush().unwrap();
+                    eprintln!(
+                        "folio-rust-oracle: page {page} iteration {iter}: {outcome}, but iteration 0 was {expected}"
+                    );
+                    std::process::exit(4);
+                }
                 continue;
             }
+            cold.push(outcome);
             match rendered {
                 Ok(frame) => {
                     let (w, h) = (u32_at(&frame, 1), u32_at(&frame, 5));
