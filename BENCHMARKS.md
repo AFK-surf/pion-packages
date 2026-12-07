@@ -4162,3 +4162,13 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41)` `--r
 | `vt100`: 24×80 ANSI/SGR/CUP/CJK stream (441.6 KB, x20) | Rust `vt100 =0.15.2` | 56.71 | 13.99 | 7.79 vs 31.56 MB/s | 2.15 vs 2.02 MiB | 0.25x | `afbf829964145f46…` |
 | `cellbuf`: 120×40 double-buffered ANSI diff (500 incremental frames) | Rust `--release` reference double-buffered ANSI diff renderer (same algorithm + `unicode-width 0.2.3`) | 100.25 | 37.59 | 23.99 vs 63.98 M cells/s | 2.37 vs 2.46 MiB | 0.37x | `2524f928107a698c…` |
 
+## ECO-C2: `rtree` / `frac_index` / `rough` / `lww` v0.1.0
+
+Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41)` `--release` vs Node.js `v24.22.1` (`--warmup 1 --rounds 5`, strictly interleaved, identical stdout SHA-256 across all rounds and implementations). `rtree` and `frac_index` are measured against real upstream npm packages (`rbush@4.0.1` and `fractional-indexing@4.0.0`); `rough` and `lww` are measured against same-algorithm JS port baselines (`bench/ref.mjs`, not upstream `rough.js`).
+
+| Package | Workload | Pion Median (Min / P95) | Reference Median | Pion ns/op | Peak RSS (Pion / Ref) | Speedup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `rtree` | STR `bulk_load(10k)` + 2,000 sorted `query_rect` | **26.563 ms** (24.534 / 35.139) | 77.160 ms (npm `rbush@4.0.1`) | 2,213.60 | **6.54 MiB** / 64.29 MiB | **2.90x** |
+| `frac_index` | 50,000 Base-62 keys (after / before / bisection) | **10.886 ms** (7.711 / 37.496) | 85.526 ms (npm `fractional-indexing@4.0.0`) | 217.72 | **2.28 MiB** / 69.01 MiB | **7.86x** |
+| `rough` | 3,000 shapes (1k CrossHatch rect + 1k Hachure ellipse + 1k curved arrow) | **10.258 ms** (9.366 / 15.430) | 108.374 ms (`node_ref` 同算法 JS 移植基线) | 3,419.45 | **1.96 MiB** / 65.37 MiB | **10.56x** |
+| `lww` | 10k `LwwMap` merge + 100k authority `merge_bytes` checks | **14.547 ms** (13.945 / 16.811) | 77.204 ms (`node_ref` 同算法 JS 移植基线) | 132.25 | **5.77 MiB** / 67.75 MiB | **5.31x** |
