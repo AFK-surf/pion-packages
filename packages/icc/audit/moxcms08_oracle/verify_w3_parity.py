@@ -16,12 +16,19 @@ Compares `moxcms 0.8.1` (wasm32 +simd128 via `moxcms08_oracle`) against Folio Na
      - Known non-standard PCS quirks in `moxcms 0.8.1` `convert`/`hayro` are pinned strictly by
        exact full SHA-256 + profile PCS + expected verdict (never generic `Lab` allowlisting).
 
-Extracting & running real PDF ICCs (including `pdfjs_freeculture` `b56c21ee` and
-`issue_missing_jpeg_image` `eddaf344`):
-  - From Folio corpus cache (`~/.cache/folio-corpus`, populated by `packages/folio/bench/corpus/fetch.py`):
-      python3 packages/icc/audit/moxcms08_oracle/verify_w3_parity.py --from-folio-corpus
-  - From any pre-extracted ICC directory (e.g. extracted with `--extract-pdf` or Astra's R1 archive):
-      python3 packages/icc/audit/moxcms08_oracle/verify_w3_parity.py --extra-icc-dir /path/to/iccs
+Extracting & running real PDF ICCs:
+  - 2 core PDF ICCs (`pdfjs_freeculture` `b56c21ee` + `issue_missing_jpeg_image` `eddaf344`):
+      # 1) Fetch & extract pdfjs_freeculture (`753441c6...`):
+      python3 packages/folio/bench/corpus/fetch.py
+      # 2) Fetch issue_missing_jpeg_image from pinned upstream hayro commit & extract all /ICCBased streams:
+      curl -fsSL https://raw.githubusercontent.com/LaurenzV/hayro/3f3825c3e50bb41ed6ec6c3f4b6007978bd13def/tests/pdfs/custom/issue_missing_jpeg_image.pdf -o /tmp/issue_missing_jpeg_image.pdf
+      python3 packages/icc/audit/moxcms08_oracle/verify_w3_parity.py --from-folio-corpus --extra-pdf /tmp/issue_missing_jpeg_image.pdf --require-real-pdf-iccs
+  - 4-profile extended real ICC set (adds `color_space_icc_same_dict` `624fa921` + `ProPhoto-v2-micro.icc` `00b0ac58`):
+      curl -fsSL https://raw.githubusercontent.com/LaurenzV/hayro/3f3825c3e50bb41ed6ec6c3f4b6007978bd13def/tests/pdfs/custom/color_space_icc_same_dict.pdf -o /tmp/color_space_icc_same_dict.pdf
+      curl -fsSL https://raw.githubusercontent.com/LaurenzV/hayro/3f3825c3e50bb41ed6ec6c3f4b6007978bd13def/tests/assets/ProPhoto-v2-micro.icc -o /tmp/ProPhoto-v2-micro.icc
+      python3 packages/icc/audit/moxcms08_oracle/verify_w3_parity.py --from-folio-corpus --extra-pdf /tmp/issue_missing_jpeg_image.pdf --extra-pdf /tmp/color_space_icc_same_dict.pdf --extra-icc-file /tmp/ProPhoto-v2-micro.icc --require-extended-iccs
+  - Or from any pre-extracted ICC directory:
+      python3 packages/icc/audit/moxcms08_oracle/verify_w3_parity.py --extra-icc-dir /path/to/iccs [--require-real-pdf-iccs | --require-extended-iccs]
 
 Environment variables:
   - `PION_WASM_RT`: override path to `pion_wasm_rt.mjs` (default: `~/.pion/share/pion/pion_wasm_rt.mjs`).
@@ -45,7 +52,12 @@ PKG_DIR = os.path.dirname(AUDIT_DIR)
 sys.path.insert(0, os.path.join(AUDIT_DIR, "diff"))
 import gen  # noqa: E402
 
-VALID_ORACLE_ERRORS = {"err:parse", "err:layout", "err:transform", "err:run"}
+VALID_ORACLE_ERRORS = {
+    "err:parse": "parse",
+    "err:layout": "layout",
+    "err:transform": "transform",
+    "err:run": "run",
+}
 
 # Pinned 55-member deterministic base manifest (name -> sha256).
 PINNED_BASE_MANIFEST = {
@@ -118,10 +130,14 @@ PINNED_1M_RGB_SEEDS = [
     "seed_cicp_bt709.icc",
 ]
 
-# Pinned real PDF ICC SHA-256 references (for `--require-real-pdf-iccs` / `--from-folio-corpus`).
-REAL_PDF_ICC_REFS = {
+# Pinned 2 core real PDF ICC SHA-256 references (`--require-real-pdf-iccs`).
+CORE_PDF_ICC_REFS = {
     "pdfjs_freeculture_obj1478": "b56c21ee323695d940cba8f753411dc5d0499a6d88cef6b215014fb72a23e20b",
     "issue_missing_jpeg_image_obj4": "eddaf344b5edea13269e0d20055f335610e5e0b6e33e6e536f2701bc18c5f7d5",
+}
+
+# Extended 2 real ICC references (`--require-extended-iccs` validates all 4 = CORE + EXTENDED).
+EXTENDED_ICC_REFS = {
     "color_space_icc_same_dict": "624fa92179585ab58c528ba0d166cbd76689589efe7335be71e2dbd060a6f007",
     "ProPhoto-v2-micro.icc": "00b0ac58f99189b071bfca63b5434fd9f48ad08c92b17e6ce525e54b9d1a8319",
 }
@@ -242,13 +258,23 @@ def load_iccs_from_folio_corpus(cache_dir, out_dir):
     if not out_iccs:
         raise RuntimeError(f"no ICC streams extracted from folio corpus at {sha_dir}")
     found_shas = {sha256_bytes(open(p, "rb").read()) for p in out_iccs}
-    want_fc = REAL_PDF_ICC_REFS["pdfjs_freeculture_obj1478"]
+    want_fc = CORE_PDF_ICC_REFS["pdfjs_freeculture_obj1478"]
     if want_fc not in found_shas:
         raise RuntimeError(f"missing pinned pdfjs_freeculture ICC sha256={want_fc} in extracted folio corpus")
     return out_iccs
 
 
-def build_seeds_and_mutants(out_dir, mutant_count, extra_dirs, print_manifests=False, from_folio_corpus=None, require_real_pdf_iccs=False):
+def build_seeds_and_mutants(
+    out_dir,
+    mutant_count,
+    extra_dirs,
+    print_manifests=False,
+    from_folio_corpus=None,
+    require_real_pdf_iccs=False,
+    require_extended_iccs=False,
+    extra_pdfs=None,
+    extra_icc_files=None,
+):
     corpus_dir = os.path.join(out_dir, "corpus")
     subprocess.check_call(
         ["python3", os.path.join(AUDIT_DIR, "diff", "gen.py"), corpus_dir, str(max(mutant_count // 3, 200))],
@@ -392,13 +418,38 @@ def build_seeds_and_mutants(out_dir, mutant_count, extra_dirs, print_manifests=F
         os.makedirs(folio_dir, exist_ok=True)
         extra_profiles.extend(load_iccs_from_folio_corpus(from_folio_corpus, folio_dir))
 
-    if require_real_pdf_iccs:
-        all_shas = {sha256_bytes(open(p, "rb").read()) for p in extra_profiles}
-        for label, want_sha in REAL_PDF_ICC_REFS.items():
+    if extra_pdfs:
+        pdf_dir = os.path.join(out_dir, "extra_pdf_iccs")
+        os.makedirs(pdf_dir, exist_ok=True)
+        for p_idx, pdf_path in enumerate(extra_pdfs):
+            if not os.path.isfile(pdf_path):
+                raise FileNotFoundError(f"--extra-pdf does not exist: {pdf_path!r}")
+            extracted = extract_iccs_from_pdf(read_bytes(pdf_path))
+            if not extracted:
+                raise RuntimeError(f"no ICC streams extracted from --extra-pdf {pdf_path!r}")
+            stem = os.path.splitext(os.path.basename(pdf_path))[0]
+            for s_idx, icc in enumerate(extracted):
+                dst = os.path.join(pdf_dir, f"{stem}_{p_idx}_{s_idx}_{sha256_bytes(icc)[:8]}.icc")
+                with open(dst, "wb") as f:
+                    f.write(icc)
+                extra_profiles.append(dst)
+
+    if extra_icc_files:
+        for icc_fp in extra_icc_files:
+            if not os.path.isfile(icc_fp):
+                raise FileNotFoundError(f"--extra-icc-file does not exist: {icc_fp!r}")
+            extra_profiles.append(icc_fp)
+
+    if require_real_pdf_iccs or require_extended_iccs:
+        all_shas = {sha256_bytes(read_bytes(p)) for p in extra_profiles}
+        required_refs = dict(CORE_PDF_ICC_REFS)
+        if require_extended_iccs:
+            required_refs.update(EXTENDED_ICC_REFS)
+        for label, want_sha in required_refs.items():
             if want_sha not in all_shas:
                 raise AssertionError(
-                    f"Missing required real PDF ICC {label!r} (sha256={want_sha}); "
-                    "pass `--extra-icc-dir DIR` or `--from-folio-corpus`"
+                    f"Missing required real PDF/asset ICC {label!r} (sha256={want_sha}); "
+                    "pass `--extra-icc-dir`, `--extra-pdf`, `--extra-icc-file`, or `--from-folio-corpus`"
                 )
 
     all_well_formed = base_profiles + extra_profiles
@@ -483,7 +534,7 @@ def parse_oracle_status(st_o):
     if st_o.startswith("ok "):
         return "ok"
     if st_o in VALID_ORACLE_ERRORS:
-        return "err"
+        return VALID_ORACLE_ERRORS[st_o]
     raise AssertionError(f"Unknown oracle status: {st_o!r}")
 
 
@@ -495,10 +546,75 @@ def parse_folio_status(line, context):
         parts = st.split()
         if len(parts) < 3 or not parts[1].startswith("fnv="):
             raise AssertionError(f"Malformed Folio OK line ({context}): {line!r}")
-        return st
-    if st.startswith("PERR ") or st.startswith("TERR ") or st.startswith("BERR "):
-        return st
+        return "ok", st
+    if st.startswith("PERR "):
+        return "parse", st
+    if st.startswith("TERR "):
+        return "transform", st
+    if st.startswith("BERR "):
+        return "run", st
     raise AssertionError(f"Unknown Folio verdict ({context}): {line!r}")
+
+
+def evaluate_pair_verdict(
+    kind,
+    label,
+    prof_path,
+    st_o,
+    line_n,
+    line_w,
+    o_out_path,
+    n_out_path=None,
+    w_out_path=None,
+    allowlist=None,
+    collect_quirks=None,
+):
+    o_stage = parse_oracle_status(st_o)
+    f_stage, st_n = parse_folio_status(line_n, f"{kind} native {label}")
+    f_stage_w, st_w = parse_folio_status(line_w, f"{kind} wasm {label}")
+    if st_n != st_w or f_stage != f_stage_w:
+        raise AssertionError(f"[{kind} {label}] Native vs Wasm divergence: {st_n} vs {st_w}")
+    if o_stage == "ok":
+        if f_stage == "ok":
+            with open(o_out_path, "rb") as f:
+                bo = f.read()
+            if n_out_path is not None and w_out_path is not None:
+                with open(n_out_path, "rb") as f:
+                    bn = f.read()
+                with open(w_out_path, "rb") as f:
+                    bw = f.read()
+                if not (bo == bn == bw):
+                    raise AssertionError(f"[{kind} {label}] Byte diff across Oracle/Native/Wasm")
+            else:
+                bo_h = fnv64_hex(bo)
+                bn_h = st_n.split()[1].split("=")[1]
+                if bo_h != bn_h:
+                    raise AssertionError(f"[{kind} {label}] Output FNV64 diff: oracle={bo_h} folio={bn_h}")
+            return "ok"
+        with open(prof_path, "rb") as f:
+            raw = f.read()
+        h = sha256_bytes(raw)
+        pcs = raw[20:24].decode("latin1")
+        if collect_quirks is not None and kind in ("convert", "hayro") and st_n == "TERR UnsupportedProfile":
+            collect_quirks[h] = {"pcs": pcs, "folio": st_n}
+            return "pinned_quirk"
+        pin = allowlist.get(h) if allowlist is not None else None
+        if (
+            allowlist is not None
+            and kind in ("convert", "hayro")
+            and pin is not None
+            and pin["pcs"] == pcs
+            and pin["folio"] == st_n
+        ):
+            return "pinned_quirk"
+        raise AssertionError(
+            f"[{kind} {label}] Verdict mismatch (sha={h[:16]} pcs={pcs!r}): oracle={st_o} vs folio={st_n}"
+        )
+    if o_stage != f_stage:
+        raise AssertionError(
+            f"[{kind} {label}] Failure stage mismatch: oracle={st_o} (stage={o_stage}) vs folio={st_n} (stage={f_stage})"
+        )
+    return "err"
 
 
 def run_oracle(oracle_wasm, icc_list, rgb_path, mode, out_dir, auto_n=False):
@@ -547,8 +663,11 @@ def fnv64_hex(data):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--extra-icc-dir", action="append", default=[])
+    ap.add_argument("--extra-pdf", action="append", default=[])
+    ap.add_argument("--extra-icc-file", action="append", default=[])
     ap.add_argument("--from-folio-corpus", nargs="?", const="~/.cache/folio-corpus", default=None)
     ap.add_argument("--require-real-pdf-iccs", action="store_true")
+    ap.add_argument("--require-extended-iccs", action="store_true")
     ap.add_argument("--mutants", type=int, default=1200)
     ap.add_argument("--rand-pixels", type=int, default=1000000)
     ap.add_argument("--print-manifests", action="store_true")
@@ -559,7 +678,14 @@ def main():
         oracle_wasm, native_bin, wasm_bin = build_binaries(tmp)
         wasm_rt = resolve_wasm_rt(require_exists=os.path.isfile(wasm_bin))
         wasm_cmd = ["node", wasm_rt, wasm_bin]
-        if args.print_manifests or args.from_folio_corpus is not None or args.require_real_pdf_iccs:
+        if (
+            args.print_manifests
+            or args.from_folio_corpus is not None
+            or args.require_real_pdf_iccs
+            or args.require_extended_iccs
+            or args.extra_pdf
+            or args.extra_icc_file
+        ):
             _, well_formed, mutants = build_seeds_and_mutants(
                 tmp,
                 args.mutants,
@@ -567,6 +693,9 @@ def main():
                 print_manifests=args.print_manifests,
                 from_folio_corpus=args.from_folio_corpus,
                 require_real_pdf_iccs=args.require_real_pdf_iccs,
+                require_extended_iccs=args.require_extended_iccs,
+                extra_pdfs=args.extra_pdf,
+                extra_icc_files=args.extra_icc_file,
             )
         else:
             _, well_formed, mutants = build_seeds_and_mutants(
@@ -616,21 +745,22 @@ def main():
             ok_cnt = 0
             err_cnt = 0
             for idx, p in enumerate(well_formed):
-                o_kind = parse_oracle_status(o_res[idx])
-                st_n = parse_folio_status(n_res[idx], f"{kind} native {p}")
-                st_w = parse_folio_status(w_res[idx], f"{kind} wasm {p}")
-                assert st_n == st_w, f"[{kind}] Native vs Wasm divergence on {p}: {st_n} vs {st_w}"
+                verdict = evaluate_pair_verdict(
+                    kind,
+                    os.path.basename(p),
+                    p,
+                    o_res[idx],
+                    n_res[idx],
+                    w_res[idx],
+                    os.path.join(tmp, f"o_{kind}", f"{idx}.out"),
+                    os.path.join(tmp, f"n_{kind}", f"{idx}.out"),
+                    os.path.join(tmp, f"w_{kind}", f"{idx}.out"),
+                )
                 if kind == "inplace":
-                    base_wf_status[p] = o_kind == "ok"
-                if o_kind == "ok":
-                    assert st_n.startswith("OK "), f"[{kind}] Oracle OK ({o_res[idx]}), Folio Err on {p}: {st_n}"
-                    bo = open(os.path.join(tmp, f"o_{kind}", f"{idx}.out"), "rb").read()
-                    bn = open(os.path.join(tmp, f"n_{kind}", f"{idx}.out"), "rb").read()
-                    bw = open(os.path.join(tmp, f"w_{kind}", f"{idx}.out"), "rb").read()
-                    assert bo == bn == bw, f"[{kind}] Byte diff on {os.path.basename(p)}"
+                    base_wf_status[p] = verdict == "ok"
+                if verdict == "ok":
                     ok_cnt += 1
                 else:
-                    assert not st_n.startswith("OK "), f"[{kind}] Oracle {o_res[idx]}, Folio {st_n} on {p}"
                     err_cnt += 1
             print(f"[17^3 well-formed {kind}] total={len(well_formed)} ok={ok_cnt} byte-exact 0-diff, err-matched={err_cnt}, Native==Wasm32 100%")
 
@@ -664,14 +794,18 @@ def main():
                 w_big = run_folio_batch(wasm_cmd, kind, big_list, rand_path, os.path.join(tmp, f"w_big_{kind}"))
                 assert len(o_big) == len(n_big) == len(w_big) == len(rgb_big)
                 for idx, p in enumerate(rgb_big):
-                    assert parse_oracle_status(o_big[idx]) == "ok", f"[1M rand {kind}] Oracle err on {p}: {o_big[idx]}"
-                    st_n = parse_folio_status(n_big[idx], f"1M {kind} native {p}")
-                    st_w = parse_folio_status(w_big[idx], f"1M {kind} wasm {p}")
-                    assert st_n == st_w and st_n.startswith("OK "), f"[1M rand {kind}] Folio divergence on {p}: {st_n} vs {st_w}"
-                    bo = open(os.path.join(tmp, f"o_big_{kind}", f"{idx}.out"), "rb").read()
-                    bn = open(os.path.join(tmp, f"n_big_{kind}", f"{idx}.out"), "rb").read()
-                    bw = open(os.path.join(tmp, f"w_big_{kind}", f"{idx}.out"), "rb").read()
-                    assert bo == bn == bw, f"[1M rand {kind}] Byte diff on {os.path.basename(p)}"
+                    verdict = evaluate_pair_verdict(
+                        f"1M-rand-{kind}",
+                        os.path.basename(p),
+                        p,
+                        o_big[idx],
+                        n_big[idx],
+                        w_big[idx],
+                        os.path.join(tmp, f"o_big_{kind}", f"{idx}.out"),
+                        os.path.join(tmp, f"n_big_{kind}", f"{idx}.out"),
+                        os.path.join(tmp, f"w_big_{kind}", f"{idx}.out"),
+                    )
+                    assert verdict == "ok", f"[1M rand {kind}] expected ok on {p}"
             print(f"[1M random RGB inplace+hayro] {len(rgb_big)}/{len(rgb_big)} profiles x {args.rand_pixels} px: 0 byte diffs, Native==Wasm32 100%")
 
         # 3. Check 1,200+ mutants across inplace, convert, hayro
@@ -690,54 +824,30 @@ def main():
             both_ok = 0
             both_err = 0
             pinned_err = 0
-            parse_mismatches = []
-            mismatches = []
+            quirks_sink = actual_pcs_exceptions if args.print_manifests else None
+            allowlist = None if args.print_manifests else PINNED_MUTANT_PCS_ALLOWLIST
             for idx, p in enumerate(mutants):
-                o_kind = parse_oracle_status(o_res[idx])
-                st_n = parse_folio_status(n_res[idx], f"{kind} mutant {idx}")
-                st_w = parse_folio_status(w_res[idx], f"{kind} mutant {idx}")
-                assert st_n == st_w, f"[{kind} mutant {idx}] Native vs Wasm divergence: {st_n} vs {st_w}"
-                o_parse_ok = (o_res[idx] != "err:parse")
-                n_parse_ok = (not st_n.startswith("PERR "))
-                if o_parse_ok != n_parse_ok:
-                    parse_mismatches.append((idx, o_res[idx], st_n))
-                if o_kind == "ok":
-                    bo_h = fnv64_hex(open(os.path.join(tmp, f"om_{kind}", f"{idx}.out"), "rb").read())
-                    if not st_n.startswith("OK "):
-                        raw = open(p, "rb").read()
-                        h = sha256_bytes(raw)
-                        pcs = raw[20:24].decode("latin1")
-                        if args.print_manifests and kind in ("convert", "hayro") and st_n == "TERR UnsupportedProfile":
-                            actual_pcs_exceptions[h] = {"pcs": pcs, "folio": st_n}
-                            pinned_err += 1
-                        else:
-                            pin = PINNED_MUTANT_PCS_ALLOWLIST.get(h)
-                            if (
-                                kind in ("convert", "hayro")
-                                and pin is not None
-                                and pin["pcs"] == pcs
-                                and pin["folio"] == st_n
-                            ):
-                                pinned_err += 1
-                            else:
-                                mismatches.append((idx, h[:16], pcs, o_res[idx], st_n))
-                    else:
-                        bn_h = st_n.split()[1].split("=")[1]
-                        if bo_h != bn_h:
-                            mismatches.append((idx, f"hash:{bo_h}", f"hash:{bn_h}"))
-                        both_ok += 1
+                verdict = evaluate_pair_verdict(
+                    kind,
+                    f"mutant-{idx}",
+                    p,
+                    o_res[idx],
+                    n_res[idx],
+                    w_res[idx],
+                    os.path.join(tmp, f"om_{kind}", f"{idx}.out"),
+                    allowlist=allowlist,
+                    collect_quirks=quirks_sink,
+                )
+                if verdict == "ok":
+                    both_ok += 1
+                elif verdict == "pinned_quirk":
+                    pinned_err += 1
                 else:
-                    if st_n.startswith("OK "):
-                        mismatches.append((idx, o_res[idx], st_n))
-                    else:
-                        both_err += 1
-            assert not parse_mismatches, f"[{kind}] Parse divergences ({len(parse_mismatches)}): {parse_mismatches[:5]}"
-            if mismatches:
-                print(f"FAIL [{kind} mutants]: {len(mismatches)}/{len(mutants)} mismatches, sample={mismatches[:5]}")
-                sys.exit(1)
+                    both_err += 1
             print(
-                f"[mutants {kind}] {len(mutants)} mutants: 0 parse diffs, {both_ok} ok byte-exact, "
-                f"{both_err} rejected ({pinned_err} pinned non-standard PCS quirks), 0 mismatches, 0 traps, Native==Wasm32 100%"
+                f"[mutants {kind}] {len(mutants)} mutants: {both_ok} ok byte-exact, "
+                f"{both_err} stage-matched err (parse/transform/run), {pinned_err} pinned non-standard PCS quirks, "
+                "0 mismatches, 0 traps, Native==Wasm32 100%"
             )
 
         if args.print_manifests:
