@@ -1,8 +1,8 @@
 # Folio corpus (first batch)
 
 `manifest.json` is the first, frozen batch of PDFs the Rust oracle and Folio
-are compared on: 41 documents, 52 pages, 13,607,685 bytes in total, in 16
-buckets (pure vector paths; Type1, TrueType, CFF and Type3 text; CJK, vertical
+are compared on: 56 documents, 67 pages, 13,643,826 bytes in total, in 16
+buckets (18 pure vector pages; Type1, TrueType, CFF and Type3 text; CJK, vertical
 and RTL; DCT, JPX, CCITT and JBIG2 images; soft masks, transparency and ICC;
 gradients and patterns; long documents; encrypted; broken files that need
 repair; page geometry). Only the three self-made files in `selfmade/`
@@ -91,18 +91,24 @@ for the fixture budget that is enforced on what does).
    counted, never skipped.
 
 ```text
-MIRROR ASSIGNMENT: TO BE ASSIGNED BY THE LEAD
-  storage URI : <to be assigned>
-  owner       : <to be assigned>
-  retention   : <to be assigned>
-  access (ACL): <to be assigned>
+MIRROR ASSIGNMENT (ACTIVE — 2026-12-06)
+  storage URI : https://github.com/AFK-surf/folio-corpus (mirror base: https://raw.githubusercontent.com/AFK-surf/folio-corpus/main)
+  layout      : sha256/<sha256> (all 53 non-selfmade entries: 11 upstream-object-store + 42 upstream-repo, 13,640,614 B)
+  owner       : AFK-surf maintainers / open-agent
+  retention   : retained as long as any published Folio baseline or manifest references the SHA-256; main deletion/force-push restricted
+  access (ACL): private repository in AFK-surf; admin to AFK-surf/open-agent, read via org maintainer/runner token (FOLIO_CORPUS_TOKEN / GITHUB_TOKEN / gh auth token)
 ```
 
-Proposed option, to be confirmed: a private object-storage bucket with
-objects at `sha256/<hash>`, object versioning on and deletion restricted to
-the owner; read access for the controlled benchmark runner and maintainers,
-write access for the owner only; retention for as long as any published
-baseline refers to a hash.
+Replay from an empty cache against the private mirror alone (without falling back to upstream):
+
+```sh
+python3 packages/folio/bench/corpus/fetch.py \
+  --cache /tmp/folio-corpus-replay \
+  --mirror https://raw.githubusercontent.com/AFK-surf/folio-corpus/main \
+  --mirror-only
+```
+
+If an external private object-storage bucket (R2/GCS) is later provisioned, it uses the exact same `sha256/<hash>` key layout and `--mirror` / `$FOLIO_CORPUS_MIRROR` contract.
 
 | Option | For | Against |
 |---|---|---|
