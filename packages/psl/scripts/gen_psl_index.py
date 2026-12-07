@@ -190,13 +190,34 @@ def build_index_source(psl_data_path: str) -> str:
     )
 
 
+SPDX_HEADER = "// SPDX-License-Identifier: MPL-2.0"
+
+USAGE = (
+    "usage: gen_psl_index.py [--check]\n"
+    "  (no arguments)  regenerate packages/psl/src/psl_index.pion\n"
+    "  --check         verify psl_index.pion matches the generator byte-for-byte\n"
+    "                  and psl_data.pion starts with the MPL-2.0 SPDX header\n"
+)
+
+
 def main() -> int:
+    args = sys.argv[1:]
+    if args not in ([], ["--check"]):
+        # --help, unknown flags and extra arguments: print usage and write nothing.
+        sys.stderr.write(USAGE)
+        return 2
+    check = args == ["--check"]
     pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     data_path = os.path.join(pkg_dir, "src", "psl_data.pion")
     index_path = os.path.join(pkg_dir, "src", "psl_index.pion")
     generated = build_index_source(data_path)
 
-    if len(sys.argv) > 1 and sys.argv[1] == "--check":
+    if check:
+        with open(data_path, encoding="utf-8") as f:
+            first = f.readline().rstrip("\n")
+        if first != SPDX_HEADER:
+            sys.stderr.write(f"FAIL: {data_path} must start with `{SPDX_HEADER}` (got `{first}`)\n")
+            return 1
         existing = open(index_path, encoding="utf-8").read()
         if existing != generated:
             sys.stderr.write(f"FAIL: {index_path} is out of date; re-run gen_psl_index.py\n")

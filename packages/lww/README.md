@@ -1,6 +1,6 @@
 # `lww`
 
-Pure-Pion, zero-`World`, Wasm32-compatible Last-Write-Wins CRDT primitives (`v0.1.0`, MIT).
+Pure-Pion, zero-`World`, Wasm32-compatible Last-Write-Wins CRDT primitives (`v0.1.2`, MIT).
 
 ## Features
 
