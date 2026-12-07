@@ -117,8 +117,11 @@ def find_crate(cargo_home, pattern):
 def setup(rust_oracle_dir, workdir, cargo_home):
     p = pathlib.Path(workdir).resolve()
     if p.exists():
-        shutil.rmtree(p)
-    (p / "patched").mkdir(parents=True)
+        if not p.is_dir():
+            raise SystemExit(f"refusing non-directory workdir: {p}")
+        if any(p.iterdir()):
+            raise SystemExit(f"refusing to reuse non-empty workdir: {p}")
+    (p / "patched").mkdir(parents=True, exist_ok=True)
     shutil.copytree(rust_oracle_dir, p / "rust-oracle")
     shutil.copytree(find_crate(cargo_home, "vello_common-0.3.0"), p / "patched/vello_common")
     shutil.copytree(find_crate(cargo_home, "vello_cpu-0.3.0"), p / "patched/vello_cpu")
@@ -362,13 +365,24 @@ def setup(rust_oracle_dir, workdir, cargo_home):
     sg_path.write_text(sg, encoding="utf-8")
 
     # 3. Instrument vello_cpu/src/render.rs (PaintType::Image + push_mask_layer)
+    # and expose Mask::data(&self) -> &[u8] in vello_common/src/mask.rs.
+    mask_path = p / "patched/vello_common/src/mask.rs"
+    mask_src = mask_path.read_text(encoding="utf-8")
+    mask_src = replace_once(
+        mask_src,
+        "    pub fn height(&self) -> u16 {\n        self.0.height\n    }",
+        "    pub fn height(&self) -> u16 {\n        self.0.height\n    }\n\n    /// Return the raw alpha bytes of the mask.\n    #[inline(always)]\n    pub fn data(&self) -> &[u8] {\n        &self.0.data\n    }",
+        "mask.rs height/data",
+    )
+    mask_path.write_text(mask_src, encoding="utf-8")
+
     r_path = p / "patched/vello_cpu/src/render.rs"
     r_src = r_path.read_text(encoding="utf-8")
     r_src = replace_once(
         r_src,
         "            PaintType::Image(i) => {\n                let transform = self",
         """            PaintType::Image(i) => {
-                if let vello_common::paint::ImageSource::Pixmap(ref pm) = i.source {
+                if let vello_common::paint::ImageSource::Pixmap(ref pm) = i.image {
                     use vello_common::probe_hooks::{STATE, mix_bytes, mix_u64};
                     mix_u64(&STATE.image_input, ((pm.width() as u64) << 16) | (pm.height() as u64));
                     mix_bytes(&STATE.image_input, &STATE.image_input_n, pm.data_as_u8_slice());

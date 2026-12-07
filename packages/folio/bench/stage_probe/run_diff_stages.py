@@ -18,22 +18,118 @@ def run(cmd, env=None):
     subprocess.run(cmd, env=env, check=True)
 
 
-def main():
+def parse_golden(path):
+    rows = {}
+    with open(path, encoding="utf-8") as handle:
+        for lineno, raw in enumerate(handle, 1):
+            line = raw.rstrip("\r\n")
+            if not line:
+                continue
+            cols = line.split("\t")
+            if len(cols) != 10:
+                raise SystemExit(f"{path}:{lineno}: expected 10 columns, got {len(cols)}")
+            key = (cols[0], cols[1], cols[3])
+            if key in rows:
+                raise SystemExit(f"{path}:{lineno}: duplicate golden key {key}")
+            rows[key] = cols
+    return rows
+
+
+def derive_golden_diffs(native_golden_path, wasm_golden_path, by_id):
+    nat_rows = parse_golden(native_golden_path)
+    wasm_rows = parse_golden(wasm_golden_path)
+    if set(nat_rows) != set(wasm_rows):
+        only_nat = sorted(set(nat_rows) - set(wasm_rows))[:5]
+        only_wasm = sorted(set(wasm_rows) - set(nat_rows))[:5]
+        raise SystemExit(
+            f"golden key mismatch between {native_golden_path} and {wasm_golden_path}: "
+            f"only_native={only_nat} only_wasm={only_wasm}"
+        )
+
+    diffs = []
+    for key, nat in nat_rows.items():
+        wasm = wasm_rows[key]
+        px, doc_id, page = key
+        if doc_id not in by_id:
+            raise SystemExit(f"golden entry {doc_id!r} missing from manifest")
+        if nat[9] != wasm[9] or nat[4:8] != wasm[4:8]:
+            raise SystemExit(
+                f"metadata/status mismatch on {key}: native={(nat[9], nat[4:8])} wasm={(wasm[9], wasm[4:8])}"
+            )
+        if nat[9] != "ok" or nat[8] == wasm[8]:
+            continue
+        diffs.append(
+            {
+                "px": px,
+                "id": doc_id,
+                "bucket": by_id[doc_id]["bucket"],
+                "page": page,
+                "nat_sha": nat[8],
+                "wasm_sha": wasm[8],
+            }
+        )
+    return diffs
+
+
+def resolve_pdf(entry, corpus_dir, cache_dir):
+    source = entry["source"]
+    if source["kind"] == "selfmade":
+        return str(corpus_dir / source["path"])
+    return os.path.join(cache_dir, "sha256", entry["sha256"])
+
+
+def check_clean_workdir(workdir):
+    p = pathlib.Path(workdir).resolve()
+    if p.exists():
+        if not p.is_dir():
+            raise SystemExit(f"refusing non-directory workdir: {p}")
+        if any(p.iterdir()):
+            raise SystemExit(f"refusing to reuse non-empty workdir: {p}")
+    return p
+
+
+def main(argv=None):
     here = pathlib.Path(__file__).resolve().parent
     bench_dir = here.parent
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--diffs", default=str(bench_dir / "reports/native-vs-wasm-diffs.tsv"))
+    parser.add_argument("--native-golden", default=str(bench_dir / "goldens/native-x86_64.tsv"))
+    parser.add_argument("--wasm-golden", default=str(bench_dir / "goldens/wasm32-simd128.tsv"))
+    parser.add_argument("--diffs", help="optional precomputed diffs TSV override instead of comparing goldens")
     parser.add_argument("--manifest", default=str(bench_dir / "corpus/manifest.json"))
     parser.add_argument("--cache", default=os.environ.get("FOLIO_CORPUS_DIR") or os.path.expanduser("~/.cache/folio-corpus"))
     parser.add_argument("--workdir", default=os.path.expanduser("~/.cache/folio-stage-probe"))
     parser.add_argument("--wasm-opt", default=os.environ.get("PION_WASM_OPT") or shutil.which("wasm-opt") or "")
     parser.add_argument("--out", default=str(bench_dir / "reports/diff-stages-57.tsv"))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
+    # Preflight checks before building anything.
     if not args.wasm_opt or not os.path.exists(args.wasm_opt):
         raise SystemExit("wasm-opt is required (pass --wasm-opt or set PION_WASM_OPT)")
+    workdir = check_clean_workdir(args.workdir)
 
-    workdir = pathlib.Path(args.workdir).resolve()
+    manifest_path = pathlib.Path(args.manifest).resolve()
+    if not manifest_path.is_file():
+        raise SystemExit(f"manifest not found: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    by_id = {entry["id"]: entry for entry in manifest["entries"]}
+    corpus_dir = manifest_path.parent
+
+    if args.diffs:
+        if not os.path.isfile(args.diffs):
+            raise SystemExit(f"diffs file not found: {args.diffs}")
+        with open(args.diffs, encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+    else:
+        for gpath in (args.native_golden, args.wasm_golden):
+            if not os.path.isfile(gpath):
+                raise SystemExit(f"golden file not found: {gpath}")
+        rows = derive_golden_diffs(args.native_golden, args.wasm_golden, by_id)
+
+    for row in rows:
+        pdf = resolve_pdf(by_id[row["id"]], corpus_dir, args.cache)
+        if not os.path.isfile(pdf):
+            raise SystemExit(f"missing corpus file for {row['id']}: {pdf} (run corpus/fetch.py first)")
+
     run([sys.executable, str(here / "setup_probe.py"), "--workdir", str(workdir)])
 
     env_nat = dict(os.environ, CARGO_TARGET_DIR=str(workdir / "target-nat"))
@@ -48,13 +144,6 @@ def main():
     nat_bin = workdir / "target-nat/release/folio-rust-oracle"
     wasm_bin = workdir / "wasm-out/pdf-worker.wasm"
     dump_mjs = here / "dump_probe.mjs"
-    manifest = json.loads(pathlib.Path(args.manifest).read_text(encoding="utf-8"))
-    by_id = {entry["id"]: entry for entry in manifest["entries"]}
-    corpus_dir = pathlib.Path(args.manifest).resolve().parent
-
-    with open(args.diffs, encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle, delimiter="\t"))
-
     frames_dir = workdir / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
     out_path = pathlib.Path(args.out).resolve()
@@ -73,12 +162,7 @@ def main():
             doc_id = row["id"]
             bucket = row["bucket"]
             page = int(row["page"])
-            entry = by_id[doc_id]
-            source = entry["source"]
-            if source["kind"] == "selfmade":
-                pdf = str(corpus_dir / source["path"])
-            else:
-                pdf = os.path.join(args.cache, "sha256", entry["sha256"])
+            pdf = resolve_pdf(by_id[doc_id], corpus_dir, args.cache)
 
             nat_env = dict(os.environ, FOLIO_PROBE_DIR=str(frames_dir))
             nat_proc = subprocess.run(
