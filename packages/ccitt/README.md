@@ -20,4 +20,13 @@ They report decoded rows, bytes consumed and the entire packed bitmap in hex. Fo
 
 Use `decode_with_pdf_recovery` for ISO 32000 `DamagedRowsBeforeError` substitution. For Group 3 with `end_of_line` enabled and `end_of_block` disabled, it copies the previous intact row or emits white if the damaged row is first or follows another damaged row.
 
-For the upstream `codes_g4.bin` fixture (5,200 × 400, 200 decodes on Linux x86-64), Pion and Rust emitted identical stdout across all five timed rounds. Pion measured 152.796 ms median, 129.507 ms minimum, 197.145 ms p95, 3.57 MB/s and 3.85 MiB peak RSS. The hayro-ccitt 0.5.0 release build measured 16.774 ms median, 15.638 ms minimum, 39.231 ms p95, 32.48 MB/s and 2.75 MiB peak RSS.
+Pion and the hayro-ccitt 0.5.0 release build emitted identical stdout across nine alternating rounds on one pinned Linux x86-64 core. The host ran other work at the same time.
+
+| Group 4 stream | Decoder | Median (ms) | Min (ms) | p95 (ms) | Peak RSS | Speed vs Rust |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| upstream `codes_g4.bin`, 5,200 × 400, 200 decodes | Pion | 23.007 | 21.279 | 35.167 | 3.51 MiB | 0.51× |
+| | hayro-ccitt | 11.703 | 10.272 | 17.710 | 2.84 MiB | 1.00× |
+| hayro `image_ccit_3.pdf`, 1,451 × 2,528, 100 decodes | Pion | 127.466 | 119.797 | 143.969 | 4.71 MiB | 0.97× |
+| | hayro-ccitt | 123.738 | 106.856 | 134.314 | 3.76 MiB | 1.00× |
+| hayro `image_ccit_4.pdf`, 2,336 × 2,857, 100 decodes | Pion | 147.452 | 143.334 | 173.711 | 7.07 MiB | 0.80× |
+| | hayro-ccitt | 117.265 | 113.482 | 120.914 | 4.60 MiB | 1.00× |

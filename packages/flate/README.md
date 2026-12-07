@@ -17,7 +17,7 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no C/FFI bindin
     - **Incompressible / high-entropy fast path**: cheap entropy + 3-byte-match probe skips LZ77 & Package-Merge on random/already-compressed chunks and emits Stored blocks directly via native `Bytes::slice` `memcpy`.
     - Exact **Package-Merge** length-limited (`<= 15` bit litlen/dist, `<= 7` bit code-length) Canonical Huffman encoder and per-block minimum-cost selection among Stored, Fixed Huffman, and Dynamic Huffman.
 - **RFC 1950 zlib (`src/zlib.pion`)**:
-  - `zlib_compress`, `zlib_compress_default`, `zlib_decompress`, `zlib_decompress_with_limit`, and `zlib_decompress_with_dict`.
+  - `zlib_compress`, `zlib_compress_default`, `zlib_decompress`, `zlib_decompress_with_limit`, `zlib_decompress_sized` (the limit plus an expected output length), and `zlib_decompress_with_dict`.
   - Validates `CMF`/`FLG` `FCHECK` (`(CMF*256 + FLG) % 31 == 0`), `CM == 8`, `CINFO <= 7`, `FDICT` preset dictionary `DICTID` Adler-32 (including empty preset dictionary `DICTID == adler32("") == 1` via `zlib_decompress_with_dict`), and 4-byte big-endian Adler-32 trailer.
 - **RFC 1952 gzip (`src/gzip.pion`)**:
   - `gzip_compress`, `gzip_compress_default`, `gzip_compress_with_header`, `gzip_decompress`, `gzip_decompress_with_limit`, and `gzip_decompress_full`.
