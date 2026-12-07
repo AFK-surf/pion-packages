@@ -141,6 +141,40 @@ def assert_decryption(result, name):
         raise RuntimeError(f"{name}: expected the Folio Decryption error")
 
 
+def corpus_cases(manifest, hayro, cache):
+    # Hayro's reviewed git tree defines the local custom corpus. The Folio
+    # manifest defines its own corpus independently, including duplicate PDFs.
+    custom_paths = subprocess.check_output(
+        ["git", "-C", hayro, "ls-tree", "-rz", "--name-only", "HEAD", "--", "tests/pdfs/custom"],
+    )
+    custom_paths = [os.fsdecode(p) for p in custom_paths.split(b"\0") if p.endswith(b".pdf")]
+    if not custom_paths:
+        raise RuntimeError("Pinned Hayro tree contains no custom PDF fixtures")
+    subprocess.run(
+        ["git", "-C", hayro, "diff", "--quiet", "HEAD", "--",
+         "tests/pdfs/custom", "tests/manifest_custom.json"],
+        check=True,
+    )
+    passwords = {
+        "tests/" + entry["file"]: entry["password"]
+        for entry in read_json(hayro / "tests/manifest_custom.json")
+        if "password" in entry
+    }
+    cases = [("hayro:" + path, hayro / path, passwords.get(path), None, False) for path in custom_paths]
+    seen_ids = set()
+    for entry in manifest["entries"]:
+        case_id = entry["id"]
+        if case_id in seen_ids:
+            raise RuntimeError(f"Duplicate Folio corpus member: {case_id}")
+        seen_ids.add(case_id)
+        source = entry["source"]
+        digest = entry["sha256"]
+        path = (CORPUS / source["path"] if source["kind"] == "selfmade" else cache / "sha256" / digest)
+        password = entry.get("password", passwords.get(source.get("upstream_path")))
+        cases.append(("folio:" + case_id, path, password, digest, entry["bucket"] == "encrypted"))
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="scratch directory outside this worktree")
@@ -161,33 +195,23 @@ def main():
     if head != pinned["commit"]:
         raise RuntimeError(f"Expected Hayro at {pinned['commit']}, got {head}")
     subprocess.run([sys.executable, CORPUS / "fetch.py", "--cache", cache], check=True)
-    custom_dir = hayro / "tests"
-    passwords = {
-        (custom_dir / entry["file"]).name: entry["password"]
-        for entry in read_json(custom_dir / "manifest_custom.json")
-        if "password" in entry
-    }
-    cases = [(p.name, p, passwords.get(p.name), False)
-             for p in sorted(CORPUS.glob("selfmade/*.pdf"))]
-    cases.extend((p.name, p, passwords.get(p.name), False)
-                 for p in sorted(custom_dir.glob("pdfs/custom/*.pdf")))
-    for entry in manifest["entries"]:
-        if entry["source"]["kind"] != "selfmade":
-            cases.append((entry["id"] + ".pdf", cache / "sha256" / entry["sha256"],
-                          entry.get("password"), entry["bucket"] == "encrypted"))
-    if len(cases) != 360:
-        raise RuntimeError(f"Expected 360 corpus cases, have {len(cases)}")
+    cases = corpus_cases(manifest, hayro, cache)
 
     folio, oracle = build_dumps(out)
     expected = load_expected(TEXT / "parity_expected.txt")
     counts = Counter()
     bucket = {}
     files = []
-    for name, path, password, encrypted_bucket in cases:
+    seen_exemptions = set()
+    for member, path, password, expected_digest, encrypted_bucket in cases:
+        name = path.name if expected_digest is None else member[len("folio:"):] + ".pdf"
         digest = sha256(path.read_bytes()).hexdigest()
+        if expected_digest is not None and digest != expected_digest:
+            raise RuntimeError(f"{member}: SHA-256 differs from the corpus manifest")
         default_folio = dump(folio, path)
         default_hayro = dump(oracle, path)
         if expected.get(digest[:16]) == "both_open_failed" and password is not None:
+            seen_exemptions.add(digest[:16])
             assert_decryption(default_folio, name)
             if default_hayro.stdout != b"open_failed\n":
                 raise RuntimeError(f"{name}: Hayro unexpectedly opened with no password")
@@ -207,11 +231,11 @@ def main():
             if password is not None:
                 assert_decryption(dump(folio, path, "wrong-password"), name)
             bucket[name] = "explicit password" if password is not None else "empty password"
-        files.append({"file": name, "pdf_sha256": digest, "text_sha256": sha256(got).hexdigest(),
+        files.append({"member": member, "file": name, "pdf_sha256": digest, "text_sha256": sha256(got).hexdigest(),
                       "password_required": password is not None})
 
-    if counts["password_required"] != 7 or len(bucket) != 3:
-        raise RuntimeError(f"Unexpected encryption coverage: {counts}, {bucket}")
+    if set(expected) != seen_exemptions:
+        raise RuntimeError(f"Missing password fixtures: {sorted(set(expected) - seen_exemptions)}")
     result = {"files": len(files), "byte_diff": 0, **counts, "encrypted_bucket": bucket}
     (out / "decryption-parity.json").write_text(
         json.dumps({"summary": result, "files": files}, indent=2) + "\n",
