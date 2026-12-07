@@ -291,7 +291,7 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `wasm` | v0.1.1 二进制全解码 + 指令遍历（20 × 401,175 B，Linux x86_64） | 8,023,500 B | 91.758 ms (87.44 MB/s) | **60.182 ms** (`rust_wasmparser 0.221.3`) | 0.66x | — | — |
 | `wasm` | v0.1.1 WebAssembly 规范全量校验（20 × 401,175 B，Linux x86_64） | 8,023,500 B | **54.803 ms** (146.41 MB/s) | 59.629 ms (`rust_wasmparser 0.221.3`) | **1.09x** | — | — |
 | `wasm` | v0.1.1 解码 → 重编码 + WAT 反汇编（5 × 401,175 B，Linux x86_64） | 2,005,875 B | **139.996 ms** (14.33 MB/s) | 333.410 ms (`rust_wasmtools 0.221.3`) | **2.38x** | — | — |
-| `wasm_vm` | v0.1.0 6-workload 沙箱套件（fuel on，Linux x86_64，见 `pionc 7a164387` `ld`/`st` 未内联说明） | `bench.wasm` (25,064 B) | 4438.740 ms | 2251.958 ms (`rust_wasmi 0.45.0`) | 0.51x（分项 geomean 0.45x；`cold_instantiate` **1.09x**） | **4.88 MiB** | 8.84 MiB |
+| `wasm_vm` | v0.1.0 6-workload 沙箱套件（fuel on，Linux x86_64，`pionc ce0d4edd` #483 修复后；原 `7a164387` 为 0.51x / geomean 0.45x） | `bench.wasm` (25,064 B) | 852.966 ms | 700.557 ms (`rust_wasmi 0.45.0`) | 0.82x（分项 geomean 0.91x；`fib_rec` **1.31x**、`sha256_64kb` **1.02x**、`warm_instantiate` **1.08x**） | **4.86 MiB** | 9.06 MiB |
 | `ical` | v0.1.1 4,000 `VEVENT` `.ics` 解析 + 序列化往返（Linux x86_64） | 1.93 MB | **85.06 ms** (22.65 MB/s) | 278.14 ms (`rust_icalendar 0.16.17`) | **3.27x** | **15.84 MiB** | 37.21 MiB |
 | `ical` | v0.1.1 复杂 `RRULE` 展开（80 规则，58,000 次，Linux x86_64） | 58,000 occs | **48.32 ms** (`833.06 ns/op`) | 125.03 ms (`rust_rrule 0.14.0`) | **2.59x** | **2.57 MiB** | 5.11 MiB |
 | `ical` | v0.1.1 `RRuleSet` 窗口查询批量（200 集，72,200 次，Linux x86_64） | 72,200 occs | **26.28 ms** (`131.38 µs/set`) | 65.88 ms (`rust_rrule 0.14.0`) | **2.51x** | **2.61 MiB** | 5.05 MiB |
@@ -4187,22 +4187,22 @@ Note: both programs run the full open + lookup + extract sequence end-to-end wit
 
 ## `wasm_vm` v0.1.0
 
-Measured on Linux `x86_64` (`Intel Xeon Platinum 8581C`, shared host under concurrent load) with `pionc 0.1.0` (`AFK-surf/pion@7a164387`, `--release`) vs Rust `wasmi 0.45.0` (`--release`, `lto = "fat"`, `codegen-units = 1`, `rustc 1.96.0`) via `scripts/bench_compare.py` (`--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 `043eebc0e985834fbda29b41fe2f315b8731028e5f9f42372f69aa3c6553311d` byte-for-byte identical) and `packages/wasm_vm/bench/compare.py` (5 interleaved rounds, all 7 FNV-1a checksums identical).
+Measured on Linux `x86_64` (`Intel Xeon Platinum 8581C`, shared host) with `pionc 0.1.0` (`AFK-surf/pion@ce0d4edd`, `#483` PIR leaf-inlining fix, `--release`) vs Rust `wasmi 0.45.0` (`--release`, `lto = "fat"`, `codegen-units = 1`, `rustc 1.96.0`) via `scripts/bench_compare.py` (`--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 `043eebc0e985834fbda29b41fe2f315b8731028e5f9f42372f69aa3c6553311d` byte-for-byte identical) and `packages/wasm_vm/bench/compare.py` (5 interleaved rounds, all 7 FNV-1a checksums identical).
 
-> Note: On `pionc 7a164387`, `ld`/`st` in `packages/wasm_vm/src/exec.pion` are not inlined into `run` (382 calls to `ld` + 140 calls to `st` inside the hot dispatch loop, costing ~1.8×–3× vs `ce7ca6a`; tracked with the Pion compiler team).
+> Baseline comparison (`pionc 7a164387` -> `ce0d4edd`, `AFK-surf/pion#483`): Before `#483`, `ld`/`st` in `packages/wasm_vm/src/exec.pion` were not inlined into `run`, yielding whole-suite `0.51x` (fuel on, 4438.740 vs 2251.958 ms) / `0.42x` (fuel off, 3518.402 vs 1461.006 ms) and 6-workload geomean `0.45x` / `0.46x` vs `wasmi`. With `ce0d4edd`, relative 6-workload geomean jumps ~2.0× to `0.91x` (fuel on) / `0.85x` (fuel off): `fib_rec` (**1.31x** / **1.01x**), `sha256_64kb` (**1.02x** / 0.95x), and `warm_instantiate` (**1.08x** / **1.01x**) match or beat `wasmi`, `cold_instantiate` is near parity (0.98x / 0.98x), while `sieve_100k` (0.72x / 0.73x), `json_filter_1k` (0.75x / 0.68x), and `sched_score_100` (0.79x / 0.82x) still trail `wasmi`.
 
-| Mode / Workload | `wasm_vm` (Pion) | `wasmi 0.45` (Rust) | Speedup (vs `wasmi`) | Pion Peak RSS | `wasmi` Peak RSS |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Whole suite (`bench_compare.py`, fuel on) | 4438.740 ms | 2251.958 ms | 0.51x | **4.88 MiB** | 8.84 MiB |
-| Whole suite (`bench_compare.py`, fuel off) | 3518.402 ms | 1461.006 ms | 0.42x | **4.83 MiB** | 8.60 MiB |
-| `fib_rec` (fuel on / off) | 123.236 / 120.084 ms | 75.279 / 75.489 ms | 0.61x / 0.63x | — | — |
-| `sieve_100k` (fuel on / off) | 19.258 / 17.078 ms | 5.611 / 5.413 ms | 0.29x / 0.32x | — | — |
-| `sha256_64kb` (fuel on / off) | 51.727 / 58.866 ms | 18.588 / 18.721 ms | 0.36x / 0.32x | — | — |
-| `json_filter_1k` (fuel on / off) | 55.430 / 54.560 ms | 21.668 / 22.134 ms | 0.39x / 0.41x | — | — |
-| `sched_score_100` (fuel on / off) | 4.100 / 3.745 ms | 1.291 / 1.364 ms | 0.31x / 0.36x | — | — |
-| `cold_instantiate` (fuel on / off) | 1.152 / 0.997 ms | 1.250 / 0.950 ms | **1.09x** / 0.95x | — | — |
-| `warm_instantiate` (fuel on / off) | 0.045 / 0.044 ms | 0.044 / 0.043 ms | 0.98x / 0.96x | — | — |
-| **6-workload geomean (fuel on / off)** | — | — | **0.45x / 0.46x** | — | — |
+| Mode / Workload | `wasm_vm` (Pion `ce0d4edd`) | `wasmi 0.45` (Rust) | Speedup (vs `wasmi`) | Prev `7a164387` (vs `wasmi`) | Pion Peak RSS | `wasmi` Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Whole suite (`bench_compare.py`, fuel on) | 852.966 ms | 700.557 ms | 0.82x | 0.51x | **4.86 MiB** | 9.06 MiB |
+| Whole suite (`bench_compare.py`, fuel off) | 822.622 ms | 658.827 ms | 0.80x | 0.42x | **4.94 MiB** | 8.66 MiB |
+| `fib_rec` (fuel on / off) | **43.600 / 45.431 ms** | 57.236 / 45.693 ms | **1.31x / 1.01x** | 0.61x / 0.63x | — | — |
+| `sieve_100k` (fuel on / off) | 6.456 / 6.089 ms | 4.659 / 4.428 ms | 0.72x / 0.73x | 0.29x / 0.32x | — | — |
+| `sha256_64kb` (fuel on / off) | **14.979** / 15.629 ms | 15.253 / 14.913 ms | **1.02x** / 0.95x | 0.36x / 0.32x | — | — |
+| `json_filter_1k` (fuel on / off) | 18.920 / 20.557 ms | 14.241 / 14.062 ms | 0.75x / 0.68x | 0.39x / 0.41x | — | — |
+| `sched_score_100` (fuel on / off) | 1.351 / 1.365 ms | 1.061 / 1.123 ms | 0.79x / 0.82x | 0.31x / 0.36x | — | — |
+| `cold_instantiate` (fuel on / off) | 0.762 / 0.767 ms | 0.750 / 0.749 ms | 0.98x / 0.98x | 1.09x / 0.95x | — | — |
+| `warm_instantiate` (fuel on / off) | **0.032 / 0.033 ms** | 0.035 / 0.034 ms | **1.08x / 1.01x** | 0.98x / 0.96x | — | — |
+| **6-workload geomean (fuel on / off)** | — | — | **0.91x / 0.85x** | 0.45x / 0.46x | — | — |
 ## `argon2` / `totp` / `psl` v0.1.0 + `crypto` AES-CBC v0.7.0（Linux x86_64，同机头对头基准）
 
 测试环境：`Linux x86_64`、`pionc`（`AFK-surf/pion@7a164387`、`--release`）、`go1.24.4 linux/amd64`（`golang.org/x/crypto v0.26.0`、`golang.org/x/net v0.28.0`），均经 `scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替采样且 stdout SHA-256 逐字节一致。
