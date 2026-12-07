@@ -93,10 +93,10 @@ for the fixture budget that is enforced on what does).
 ```text
 MIRROR ASSIGNMENT (ACTIVE — 2026-12-06)
   storage URI : https://github.com/AFK-surf/folio-corpus (mirror base: https://raw.githubusercontent.com/AFK-surf/folio-corpus/main)
-  layout      : sha256/<sha256> (all 53 non-selfmade entries: 11 upstream-object-store + 42 upstream-repo, 13,640,614 B)
-  owner       : AFK-surf maintainers / open-agent
-  retention   : retained as long as any published Folio baseline or manifest references the SHA-256; main deletion/force-push restricted
-  access (ACL): private repository in AFK-surf; admin to AFK-surf/open-agent, read via org maintainer/runner token (FOLIO_CORPUS_TOKEN / GITHUB_TOKEN / gh auth token)
+  layout      : sha256/<sha256> (all 53 non-selfmade corpus PDFs: 11 upstream-object-store + 42 upstream-repo, 13,640,614 B; plus archived raw A/A & RSS .tsv.gz evidence referenced by reports/aa-baseline.md)
+  owner       : darkskygit (DarkSky) / AFK-surf/open-agent
+  retention   : retained as long as any published Folio baseline or manifest references the SHA-256; `main` branch deletion and force-push blocked by GitHub repository ruleset
+  access (ACL): private repository in AFK-surf; admin to AFK-surf/open-agent, read via HTTPS token only (`FOLIO_CORPUS_TOKEN` / `GITHUB_TOKEN` / `gh auth token`, same-origin restricted)
 ```
 
 Replay from an empty cache against the private mirror alone (without falling back to upstream):

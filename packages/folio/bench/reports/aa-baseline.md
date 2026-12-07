@@ -1,13 +1,43 @@
 # Folio W0 Serial A/A Timing & RSS Baseline (`monoid@428e35b8d211`)
 
-All A/A timing and RSS baselines below were measured strictly serially (never running 256, 1024, and 4096 px concurrently) with `--cpu` core pinning on the full W0-expanded corpus (**56 documents / 67 entries / 201 size×page scenarios**). Raw compressed `.tsv.gz` sample archives exceed the 64 KiB per-file / 1 MiB package limit enforced by `scripts/check_fixture_budget.py` (`105–488 KiB` each) and are delivered alongside the PR handover rather than committed as fixtures; every `aa_stats.py` table generated directly from those TSVs is archived verbatim below.
+All A/A timing and RSS baselines below were measured strictly serially (never running 256, 1024, and 4096 px concurrently) with `--cpu` core pinning on the full W0-expanded corpus (**56 documents / 67 entries / 201 size×page scenarios**). Raw compressed `.tsv.gz` sample archives exceed the 64 KiB per-file / 1 MiB package limit enforced by `scripts/check_fixture_budget.py` (`105–476 KiB` / `107,099–487,935 B`) and are archived in the private content-addressed mirror [`AFK-surf/folio-corpus`](https://github.com/AFK-surf/folio-corpus) under `sha256/<sha256>` (listed in §1.1 below with exact SHA-256 checksums and `aa_stats.py` verification commands). Every `aa_stats.py` summary table generated from those TSVs is included below.
 
 ## 1. Environments & Binaries
 
 - **Wasm32 artifact**: `pdf-worker.wasm` extracted from `AFK-surf/monoid` main CI (`monoid@428e35b8d211`, artifact `pdf-wasm-wasm32-f180a8c53d01190fef3ef59e`), `3,101,793 B`, SHA-256 `2a1daba9167998e79edbedc02dc53acd63093d1f48f012d578f2de1e0c004e80`, executed on Node `v24.22.1`.
 - **Native `-Oz` / `-O3` binaries**: Built on Linux x86_64 (AMD Ryzen 7 PRO 8845HS) from identical `rustc 1.95.0` / `Cargo.lock` (`folio-rust-oracle` with `opt-level = "z"`, `16,803,504 B`; `folio-rust-oracle-o3` with `opt-level = 3`). Both produce 0 pixel differences against the `native-x86_64` golden table (`201/201` exact hash matches).
-- **Host A (`xeon-2.20ghz`, Native `-Oz`, `-O3`, and `--rss-only`)**: `Linux 7.0.0-1021-gcp x86_64`, 4× Intel Xeon @ 2.20 GHz, 31.3 GiB RAM, pinned `--cpu 3`, 0 competing tasks at start (brief background `apt-get` / agent spikes hit `load1` 6.30 at round 27 of `-Oz@1024`, 6.82 at round 11 of `-Oz@4096`, and 5.69–6.33 during `-O3@256`).
+- **Host A (`xeon-2.20ghz`, Native `-Oz`, `-O3`, and `--rss-only`)**: `Linux 7.0.0-1021-gcp x86_64`, 4× Intel Xeon @ 2.20 GHz, 31.3 GiB RAM, pinned `--cpu 3`, 0 competing tasks at start (brief background spikes hit `load1` 6.30 at round 27 of `-Oz@1024`, 6.82 at round 11 of `-Oz@4096`, and 5.69–6.33 during `-O3@256`).
 - **Host B (`ryzen-8845hs`, Wasm32 `256/1024/4096` and same-host `--rss-only`)**: `Linux 6.12.118+deb13-amd64 x86_64`, 16× AMD Ryzen 7 PRO 8845HS w/ Radeon 780M Graphics (8C/16T, 16 MiB L3), 21 GiB RAM, pinned `--cpu 15`, `0` competing remote tasks at launch (`load1` rose mid-run on `-4096` to max `34.22`).
+- **`arm64` / macOS Apple Silicon**: **NOT MEASURED / UNFROZEN** (`0` A/A rounds executed on `arm64`). Any W1 `arm64` regression check requires an isolated `arm64` A/A baseline first.
+
+### 1.1 Archived Raw Sample TSVs (`AFK-surf/folio-corpus`)
+
+All 14 raw gzip archives are stored in `AFK-surf/folio-corpus` under `sha256/<sha256>` (indexed in `bench-artifacts.tsv`):
+
+| Archive | Bytes | SHA-256 | URI |
+|---|---:|---|---|
+| `aa-wasm-256.tsv.gz` | 414,599 | `e79cb9fed641bd03cceb1dddd890e64d514f0ee7cfae136edd85b380414cf048` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/e79cb9fed641bd03cceb1dddd890e64d514f0ee7cfae136edd85b380414cf048` |
+| `aa-wasm-1024.tsv.gz` | 292,291 | `6475d6ce52d4395c1c393242a2d9398ca6cfcb6f6e90c62d2bc0d9afad33e827` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/6475d6ce52d4395c1c393242a2d9398ca6cfcb6f6e90c62d2bc0d9afad33e827` |
+| `aa-wasm-4096.tsv.gz` | 278,532 | `1f3b0538288b7e3e1590ef96dece4a51e29149d215c07676517778c4f57ae343` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/1f3b0538288b7e3e1590ef96dece4a51e29149d215c07676517778c4f57ae343` |
+| `aa-nat-oz-256.tsv.gz` | 487,935 | `b6b28e0b4d32e96daa69e4d2fb2c2ddd86f2fa91efec95e8b565a08030b03791` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/b6b28e0b4d32e96daa69e4d2fb2c2ddd86f2fa91efec95e8b565a08030b03791` |
+| `aa-nat-oz-1024.tsv.gz` | 377,965 | `72f4700c3f913b5dece60952e20e5ff044e52b60debbf7988a5160fc0e0eb8b8` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/72f4700c3f913b5dece60952e20e5ff044e52b60debbf7988a5160fc0e0eb8b8` |
+| `aa-nat-oz-4096.tsv.gz` | 208,964 | `cfb6ab309e43f19d5148a5b1f9ac1ecb71f9fb40885e8aca98e35c7af97e6f6d` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/cfb6ab309e43f19d5148a5b1f9ac1ecb71f9fb40885e8aca98e35c7af97e6f6d` |
+| `aa-nat-o3-256.tsv.gz` | 485,323 | `89fc794ede09138f946f92908cc38f81d224d4e0f613998fed79915e5236ba67` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/89fc794ede09138f946f92908cc38f81d224d4e0f613998fed79915e5236ba67` |
+| `aa-nat-o3-1024.tsv.gz` | 198,350 | `adfaba5d1158ea83f97dd35948c53d2a0d19bfd10850558f9ab1f1354609f6aa` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/adfaba5d1158ea83f97dd35948c53d2a0d19bfd10850558f9ab1f1354609f6aa` |
+| `aa-nat-o3-4096.tsv.gz` | 207,379 | `d9d3e3ddbe643aa286d8517c867c7ec9a9c4dfa3f00a42444453511716a655ea` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/d9d3e3ddbe643aa286d8517c867c7ec9a9c4dfa3f00a42444453511716a655ea` |
+| `cmp-nat-oz-vs-o3-1024.tsv.gz` | 107,099 | `492ea40ad8f56ad094a22e7ad1c6d4b500d8b5b131f6c9bf631bced432caffcf` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/492ea40ad8f56ad094a22e7ad1c6d4b500d8b5b131f6c9bf631bced432caffcf` |
+| `rss-xeon-wasm.tsv.gz` | 5,984 | `05555fe9debfadfa5c4506c4e3f7ec3e2482cab1837ee5e8498ea196ee0bba9d` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/05555fe9debfadfa5c4506c4e3f7ec3e2482cab1837ee5e8498ea196ee0bba9d` |
+| `rss-xeon-nat-oz-o3.tsv.gz` | 5,323 | `cf1fece313dc8336b2a64216680798ca2db0d899fad355d7c337fa898ca23cee` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/cf1fece313dc8336b2a64216680798ca2db0d899fad355d7c337fa898ca23cee` |
+| `rss-ryzen-wasm.tsv.gz` | 5,930 | `007b5214cb11a91ac88a58e499056c00e3c28aac9183574be1038e2565e8d6bc` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/007b5214cb11a91ac88a58e499056c00e3c28aac9183574be1038e2565e8d6bc` |
+| `rss-ryzen-nat-oz-o3.tsv.gz` | 5,315 | `d06ccf7b97eb3a59b13ebca7b3f434daadca2a37eead47fbc5749abab72a47b3` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/d06ccf7b97eb3a59b13ebca7b3f434daadca2a37eead47fbc5749abab72a47b3` |
+
+Verification command (after downloading via `gh api` or HTTPS Bearer token into `/tmp/<hash>.gz`):
+
+```sh
+sha256sum /tmp/<hash>.gz
+gzip -dc /tmp/<hash>.gz > /tmp/sample.tsv
+python3 packages/folio/bench/aa_stats.py /tmp/sample.tsv
+```
 
 ## 2. Aggregate `ALL` A/A Summary & Frozen `ε` Guidance
 
@@ -74,15 +104,42 @@ All A/A timing and RSS baselines below were measured strictly serially (never ru
 | Native `-O3` (`folio-rust-oracle-o3`) | 4096 | 20 (warmup 3, repeat 2) | xeon-2.20ghz (`--cpu 3`) | 1.24 / 1.89 / 5.40 | `copy` | 3604.115 | 14.27 | 0.9998 | **0.90** | 2.30 |
 | Native `-O3` (`folio-rust-oracle-o3`) | 4096 | 20 (warmup 3, repeat 2) | xeon-2.20ghz (`--cpu 3`) | 1.24 / 1.89 / 5.40 | `cpu` | 35371.797 | 15.53 | 0.9979 | **0.69** | 1.24 |
 
-### Frozen `ε` Conclusions for W1+ Comparisons
+### Strict `≤ 3%` Qualifying vs Unfrozen Cell Matrix
 
-1. **`ALL` corpus aggregate (`Process CPU`, `Wasm compile`, `Wasm instantiate`, `Render cold`) reliably satisfies `ε ≤ 3%`** at `n = 20–30`:
-   - Wasm32 `Process CPU ALL`: `1.08%` (`256`), `1.00%` (`1024`), `1.27%` (`4096`); `Render cold ALL`: `2.13%`, `1.48%`, `2.01%`; `Wasm compile ALL`: `0.72%`, `1.93%`, `0.97%`; `Wasm instantiate ALL`: `1.76%`, `1.59%`, `2.98%`.
-   - Native `-O3` `Process CPU ALL`: `0.98%` (`256`), `2.79%` (`1024`), `0.69%` (`4096`). Native `-Oz` `Process CPU ALL`: `0.34%` (`256`), `3.10%` (`1024`, inflated solely by `gradient-pattern` `5.09%` during a round-27 `load1=6.30` spike; all other 15 buckets `0.43%–2.47%`), `1.11%` (`4096`).
-2. **Steady-state render (`render_steady ALL`)**: `ε ≤ 3%` holds on uncontended runs up to `1024 px` (`0.69%` `-Oz@256`, `1.88%` `-O3@256`, `2.36%` `wasm@256`, `2.73%` `wasm@1024`, `2.48%` `-O3@4096`), while 20-round `4096 px` runs under mid-run background load reach `4.50%` (`wasm`) and `5.11%` (`-Oz`). Recommend **`rounds >= 30`** on an isolated host (`load1 < 2`) when gating `render_steady` at `4096 px`.
-3. **Per-bucket and IPC sub-phases**:
-   - At `256 px` cleanly (`-Oz`, `n=30`), **16/16 buckets** pass `Process CPU` `ε ≤ 3%` (`0.68%–2.57%`).
-   - Do **not** apply a hard `3%` gate to sub-millisecond `open` / `copy_in` / `copy` phases (totaling `0.02–16 ms`, `ε = 5%–53%+`) or tiny buckets (`page-geometry`, `encrypted`, `text-truetype`, `broken-repair` at `2–16 ms`), nor single-page heavy outliers (`gradient-pattern`, ~64% of 1024 px CPU time) without bumping `--rounds` / `--repeat` or using `max(3%, bucket_baseline_eps)`.
+DarkSky's W1 baseline policy sets a strict **`ε ≤ 3%`** repeatability ceiling with **zero threshold relaxation**. Every cell below is audited directly against `ε ≤ 3%` from the 9 archived A/A TSVs (`aa_stats.py`):
+
+#### A. Qualifying (`FROZEN`, `ε ≤ 3%`) vs Unfrozen (`> 3%`) `ALL`-Corpus Cells
+
+| Target / Host | px | `Process CPU` (`ALL`) | `Render cold` (`ALL`) | `Render steady` (`ALL`) | `Wasm compile` (`ALL`) | `Wasm instantiate` (`ALL`) | `Open` / `Copy in` / `Copy` (`ALL`) |
+|---|---:|---|---|---|---|---|---|
+| Wasm32 (`ryzen-8845hs`) | 256 | **FROZEN (`1.08%`)** | **FROZEN (`2.13%`)** | **FROZEN (`2.36%`)** | **FROZEN (`0.72%`)** | **FROZEN (`1.76%`)** | `Open` `2.69%`, `Copy in` `2.73%` (**FROZEN**); `Copy` `27.60%` (**UNFROZEN**) |
+| Wasm32 (`ryzen-8845hs`) | 1024 | **FROZEN (`1.00%`)** | **FROZEN (`1.48%`)** | **FROZEN (`2.73%`)** | **FROZEN (`1.93%`)** | **FROZEN (`1.59%`)** | `Copy in` `1.52%` (**FROZEN**); `Open` `4.10%`, `Copy` `14.90%` (**UNFROZEN**) |
+| Wasm32 (`ryzen-8845hs`) | 4096 | **FROZEN (`1.27%`)** | **FROZEN (`2.01%`)** | **UNFROZEN (`4.50%`)** | **FROZEN (`0.97%`)** | **FROZEN (`2.98%`)** | `Open` `3.33%`, `Copy in` `3.42%`, `Copy` `3.25%` (**UNFROZEN**) |
+| Native `-Oz` (`xeon-2.20ghz`) | 256 | **FROZEN (`0.34%`)** | **FROZEN (`1.48%`)** | **FROZEN (`0.69%`)** | — | — | `Copy in` `2.53%`, `Copy` `1.01%` (**FROZEN**); `Open` `7.12%` (**UNFROZEN**) |
+| Native `-Oz` (`xeon-2.20ghz`) | 1024 | **UNFROZEN (`3.10%`)** (`load1=6.30` spike) | **UNFROZEN (`4.05%`)** | **UNFROZEN (`3.46%`)** | — | — | `Copy` `0.47%` (**FROZEN**); `Open` `6.26%`, `Copy in` `4.21%` (**UNFROZEN**) |
+| Native `-Oz` (`xeon-2.20ghz`) | 4096 | **FROZEN (`1.11%`)** | **UNFROZEN (`4.49%`)** | **UNFROZEN (`5.11%`)** | — | — | `Open` `2.75%`, `Copy` `2.38%` (**FROZEN**); `Copy in` `5.12%` (**UNFROZEN**) |
+| Native `-O3` (`xeon-2.20ghz`) | 256 | **FROZEN (`0.98%`)** | **UNFROZEN (`8.95%`)** | **FROZEN (`1.88%`)** | — | — | `Open` `13.47%`, `Copy in` `4.62%`, `Copy` `6.05%` (**UNFROZEN**) |
+| Native `-O3` (`xeon-2.20ghz`) | 1024 | **FROZEN (`2.79%`)** | **UNFROZEN (`3.38%`)** | **UNFROZEN (`4.28%`)** | — | — | `Copy` `1.59%` (**FROZEN**); `Open` `4.32%`, `Copy in` `4.00%` (**UNFROZEN**) |
+| Native `-O3` (`xeon-2.20ghz`) | 4096 | **FROZEN (`0.69%`)** | **FROZEN (`2.08%`)** | **FROZEN (`2.48%`)** | — | — | `Copy` `0.90%` (**FROZEN**); `Open` `3.93%`, `Copy in` `4.94%` (**UNFROZEN**) |
+| `arm64` / macOS | all | **UNFROZEN (`NOT MEASURED`)** | **UNFROZEN** | **UNFROZEN** | — | — | **UNFROZEN** |
+
+> Caveat: `Process CPU ALL` is an aggregate whole-corpus floor; sub-millisecond phases (`open`/`copy_in`/`copy` at small sizes) and individual buckets below often exceed `3%`. Any cell marked **UNFROZEN** above or below **must not** be used as a `3%` W1 regression gate until re-run cleanly (`rounds >= 30`, isolated `load1 < 2`) with observed `ε ≤ 3%`.
+
+#### B. Per-Bucket `ε > 3%` Exceedance Audit (16 Buckets per Cell)
+
+| Suite | `Process CPU` buckets `> 3%` | `Render cold` buckets `> 3%` | `Render steady` buckets `> 3%` |
+|---|---|---|---|
+| Wasm32 `256` (`n=25`) | **6 / 16** (`text-type3` 4.32%, `cjk` 8.15%, `image-dct` 9.63%, `transp` 14.76%, `long-doc` 3.71%, `page-geom` 3.12%) | **13 / 16** (`3.15%–10.36%`) | **15 / 16** (`3.87%–37.92%`) |
+| Wasm32 `1024` (`n=22`) | **6 / 16** (`text-tt` 5.79%, `image-dct` 4.21%, `grad` 3.34%, `long-doc` 4.71%, `enc` 3.47%, `page-geom` 3.10%) | **13 / 16** (`3.61%–7.94%`) | **16 / 16** (`3.98%–28.08%`) |
+| Wasm32 `4096` (`n=20`) | **8 / 16** (`text-t1` 3.60%, `text-tt` 5.39%, `text-cff` 4.35%, `text-t3` 3.07%, `img-ccitt` 4.68%, `grad` 5.36%, `long-doc` 5.11%, `enc` 3.08%) | **12 / 16** (`3.29%–8.80%`) | **15 / 16** (`3.95%–18.15%`) |
+| Native `-Oz 256` (`n=30`) | **0 / 16 (ALL 16/16 FROZEN `≤ 3%`, max `2.57%`)** | **9 / 16** (`3.20%–4.50%`) | **2 / 16** (`text-type3` 3.22%, `page-geom` 3.47%) |
+| Native `-Oz 1024` (`n=30`) | **1 / 16** (`gradient-pattern` `5.09%`, `load1=6.30` spike) | **7 / 16** (`3.08%–6.06%`) | **5 / 16** (`3.16%–7.84%`) |
+| Native `-Oz 4096` (`n=20`) | **2 / 16** (`gradient-pattern` 3.62%, `page-geom` 5.23%) | **6 / 16** (`3.25%–11.08%`) | **10 / 16** (`3.41%–12.65%`) |
+| Native `-O3 256` (`n=30`) | **1 / 16** (`text-truetype` 4.59%) | **16 / 16** (`3.01%–32.62%`) | **14 / 16** (`3.14%–20.11%`) |
+| Native `-O3 1024` (`n=20`) | **4 / 16** (`text-tt` 4.12%, `jbig2` 3.26%, `grad` 4.39%, `page-geom` 3.82%) | **14 / 16** (`3.01%–7.91%`) | **13 / 16** (`3.38%–8.88%`) |
+| Native `-O3 4096` (`n=20`) | **6 / 16** (`text-tt` 8.65%, `img-dct` 3.20%, `transp` 7.44%, `long-doc` 4.88%, `broken` 3.47%, `page-geom` 3.08%) | **12 / 16** (`3.06%–12.81%`) | **13 / 16** (`3.14%–9.92%`) |
+
+Policy rule: do **not** relax the `3%` threshold for any unfrozen cell above. Sub-millisecond phases (`open`, `copy_in`, tiny `2–16 ms` buckets) and high-variance `render_cold`/`render_steady` cells marked `UNFROZEN` require clean re-measurement with higher `--rounds` / `--repeat` on an isolated host (`load1 < 2`) before they can act as `3%` gates.
 
 ## 3. Native `-Oz` vs `-O3` Paired Comparison (`xeon-2.20ghz`, 1024 px, `n=10`, `repeat=2`)
 

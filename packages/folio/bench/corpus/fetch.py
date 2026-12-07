@@ -10,9 +10,12 @@ not match is discarded and reported, never kept. Self-made entries live in the
 repository and are only verified. Missing or mismatching items are failures
 (exit status 1). `--mirror BASE` (or `$FOLIO_CORPUS_MIRROR`) is tried first as
 `BASE/sha256/<hash>`; a mirror is only trusted through the same hash check.
-When fetching from a private GitHub mirror (`github.com` /
-`raw.githubusercontent.com`), `FOLIO_CORPUS_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`,
-or `gh auth token` is sent as a Bearer token to the mirror request only.
+When fetching from a private HTTPS mirror (`https://...`; GitHub hosts
+`github.com` / `raw.githubusercontent.com` / `api.github.com` may also fall
+back to `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`), `Authorization: Bearer`
+is sent only over `https://` to `--mirror`'s `(scheme, host, port)` origin.
+Credentials are never sent over plain HTTP and never forwarded across
+cross-origin or HTTP-downgrade redirects.
 Zero dependencies (Python 3.8+).
 """
 import argparse
@@ -22,12 +25,60 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 USER_AGENT = "folio-corpus-fetch/0.1"
 GITHUB_MIRROR_HOSTS = {"github.com", "raw.githubusercontent.com", "api.github.com"}
+
+
+def origin_of(url):
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+    return (scheme, host, port)
+
+
+class _AuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization on cross-origin HTTPS redirects; block HTTPS->HTTP downgrade."""
+
+    def __init__(self, allowed_origin, has_auth):
+        self.allowed_origin = allowed_origin
+        self.has_auth = has_auth
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None or not self.has_auth:
+            return new_req
+        target_origin = origin_of(new_req.full_url)
+        if not target_origin or target_origin[0] != "https":
+            if fp is not None:
+                fp.close()
+            raise urllib.error.HTTPError(
+                new_req.full_url,
+                code,
+                "refusing non-HTTPS redirect for authenticated mirror request",
+                headers,
+                None,
+            )
+        if target_origin != self.allowed_origin:
+            for hdrs in (new_req.headers, new_req.unredirected_hdrs):
+                for key in [k for k in hdrs if k.lower() == "authorization"]:
+                    hdrs.pop(key, None)
+        return new_req
 
 
 def sha256_file(path):
@@ -44,11 +95,13 @@ def matches(path, entry):
 
 
 def mirror_token(mirror_url):
+    origin = origin_of(mirror_url)
+    if not origin or origin[0] != "https":
+        return ""
     token = os.environ.get("FOLIO_CORPUS_TOKEN", "").strip()
     if token:
         return token
-    host = urllib.parse.urlparse(mirror_url).hostname or ""
-    if host not in GITHUB_MIRROR_HOSTS:
+    if origin[1] not in GITHUB_MIRROR_HOSTS:
         return ""
     for name in ("GITHUB_TOKEN", "GH_TOKEN"):
         value = os.environ.get(name, "").strip()
@@ -65,14 +118,22 @@ def mirror_token(mirror_url):
     return ""
 
 
-def download(url, dest, entry, headers=None):
+def download(url, dest, entry, headers=None, extra_handlers=()):
     partial = dest + ".part"
     req_headers = {"User-Agent": USER_AGENT}
     if headers:
         req_headers.update(headers)
+    has_auth = any(k.lower() == "authorization" for k in req_headers)
+    request_origin = origin_of(url)
+    if has_auth and (not request_origin or request_origin[0] != "https"):
+        return f"{url}: refusing to send Authorization header over non-HTTPS URL"
     request = urllib.request.Request(url, headers=req_headers)
+    opener = urllib.request.build_opener(
+        _AuthRedirectHandler(request_origin, has_auth),
+        *extra_handlers,
+    )
     try:
-        with urllib.request.urlopen(request, timeout=120) as response, open(partial, "wb") as out:
+        with opener.open(request, timeout=120) as response, open(partial, "wb") as out:
             while True:
                 chunk = response.read(1 << 16)
                 if not chunk:

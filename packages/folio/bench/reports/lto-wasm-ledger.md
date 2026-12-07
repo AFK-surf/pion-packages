@@ -4,17 +4,117 @@
 
 | Artifact | Raw Bytes | GNU `gzip -9` | `brotli -11` | SHA-256 | Notes |
 |---|---:|---:|---:|---|---|
-| CI `pdf-worker.wasm` (`pdf-wasm-wasm32-f180a8c53d01190fef3ef59e`) | 3,101,793 | 1,489,246 | 1,243,890 | `2a1daba9167998e79edbedc02dc53acd63093d1f48f012d578f2de1e0c004e80` | Stripped (`wasm-opt -Oz`), Rust `1.95.0` |
-| Local `pdf-worker.wasm` (local Linux build host, `binaryen v125`) | 3,103,342 | - | - | - | 0 pixel diffs vs CI across 201 golden lines |
-| Local `pdf-worker.opt-named.wasm` (`wasm-opt -Oz -g`) | 3,500,807 | - | - | - | Preserves `name` section (`Code` 1,916,695 vs 1,916,951 B) |
-| Local `pdf-worker.cargo.wasm` (pre-`wasm-opt`) | 3,781,045 | - | - | - | Identical `code`/`data` payloads to `pdf-worker.named.wasm` |
-| Local `pdf-worker.named.wasm` (unstripped debug + names) | 4,207,993 | - | - | - | Closed section + crate ledger below (`wasm_ledger.py`) |
+| **CI `pdf-worker.wasm` (`pdf-wasm-wasm32-f180a8c53d01190fef3ef59e`)** | **3,101,793** | **1,489,246** | **1,243,890** | `2a1daba9167998e79edbedc02dc53acd63093d1f48f012d578f2de1e0c004e80` | Authoritative stripped release (`wasm-opt -Oz`), Rust `1.95.0` |
+| Local `pdf-worker.wasm` (Linux `binaryen v125`, stripped) | 3,103,342 | - | - | `2aec7848fb0e2198382beee299b552d346ec8e62ee9c3369d4ba00099aa07872` | 0 pixel diffs vs CI across 201 golden lines (`Code` `1,916,951 B`) |
+| Local `pdf-worker.opt-named.wasm` (DWARF stripped, `wasm-opt -Oz -g --strip-producers`) | 3,500,728 | - | - | `07ec741617f19ce541d48e0118d310b698a48fe651fe1f54acd4fd68d034c0ce` | Preserves `name` (`3,994` / `4,084` funcs); **exact `Code` byte count `1,916,695 B` & 4,084/4,084 function length match vs CI** |
+| Local `pdf-worker.cargo.wasm` (pre-`wasm-opt`) | 3,781,045 | - | - | - | Identical `code`/`data` payloads to `pdf-worker.named.wasm` after stripping `.debug_*` |
+| Local `pdf-worker.named.wasm` (pre-`wasm-opt` unstripped ELF/DWARF + names) | 4,207,993 | - | - | - | Pre-`wasm-opt` reference (`Code` `2,151,294 B`, `4,607` funcs, `Data` `1,190,407 B`) |
 
 ---
 
-# pdf-worker.named.wasm: 4207993 bytes
+## 1. Authoritative CI Release Closure (`ci-pdf-worker.wasm`, `3,101,793` bytes)
 
-## 1. Sections (closed: rows sum to the file size)
+### 1.1 Closed Section Breakdown & Section SHA-256 vs Named/Stripped Local Siblings
+
+| part | header bytes | payload bytes | total | % of file | SHA-256 (section payload) | vs `pdf-worker.opt-named.wasm` | vs Local stripped `pdf-worker.wasm` |
+|---|---:|---:|---:|---:|---|---|---|
+| file header (magic + version) | 8 | 0 | 8 | 0.00% | - | identical | identical |
+| `type` | 3 | 1,126 | 1,129 | 0.04% | `2de445085a4fe6e4be102c6987a3f9d182563d2a4a815c28f0c74c3c2ed47a25` | **EXACT** (`1,126 B`) | `1,126 B` (diff SHA) |
+| `function` | 3 | 4,091 | 4,094 | 0.13% | `dc3b7283d4ef270346c53312d946ab99d63a8835386e2ed599907d88a079830d` | **EXACT** (`4,084` funcs) | `4,097 B` (diff SHA) |
+| `table` | 2 | 7 | 9 | 0.00% | `e59f7dff47ea89e2d5c61797177428a1afe4ab39534eb9b463f0a23e15a82244` | **EXACT** | **EXACT** |
+| `memory` | 2 | 3 | 5 | 0.00% | `86398ce5e8e8dda4ccbba23b654766b01ce29d26131cf639bb248348e4d57f5f` | **EXACT** | **EXACT** |
+| `global` | 2 | 25 | 27 | 0.00% | `f5cc36818c43bb08f4c0546d29be450e1e1e4b052b4e0396cfb88932aec8a86d` | `25 B` (diff init) | `25 B` (diff init) |
+| `export` | 2 | 83 | 85 | 0.00% | `de39b528400aae4a221b4c5134bac846faabd7445c6bb9c37af4a2a83a43ef0f` | **EXACT** | **EXACT** |
+| `elem` | 3 | 1,533 | 1,536 | 0.05% | `7af0f51536075a28ccfe6ece65d8295fb9a1557c159a98f7335fc8aba9da2a0d` | **EXACT** | `1,533 B` (diff SHA) |
+| `datacount` | 2 | 2 | 4 | 0.00% | `15f07157f2adab5540b809d19f160783b1ae2c2777ae8da9205765925b13c611` | **EXACT** | **EXACT** |
+| `code` | 4 | 1,916,695 | 1,916,699 | 61.79% | `eaa597d5ba17f7ef2704272a838bb4a97fe8f84e54a1dfa7dc4f89b5f44b2ac8` | **`1,916,695 B`** (`4,084/4,084` exact func lengths; `2,793` exact func bodies) | `1,916,951 B` (+256 B diff) |
+| `data` | 4 | 1,178,033 | 1,178,037 | 37.98% | `60e561665156c39cfe5c7dc8a88cf59988f3974c99890c221103abdb02a999d6` | `1,179,344 B` (-1,311 B path-string shift) | `1,179,344 B` |
+| `custom:target_features` | 3 | 157 | 160 | 0.01% | `26d0d4873506ba74a18d1d097537ae2381619ddca0641a8826d7d86830889320` | **EXACT** | `133 B` |
+| **sum** | | | **3,101,793** | **100.00%** | — | `3,500,728 B` (incl. `custom:name`) | `3,103,342 B` |
+
+### 1.2 CI `Code` Section Exact Body-Match Attribution vs `pdf-worker.opt-named.wasm` (`1,916,695` B, `4,084` functions)
+
+Comparing each of CI's `4,084` function bodies byte-for-byte against the local `wasm-opt -Oz -g --strip-producers` named sibling (`pdf-worker.opt-named.wasm`):
+- **`2,793 / 4,084` functions (`465,377 B`)** match **byte-for-byte in instruction sequence and index**, naming their crates directly without guessing.
+- **`1,291 / 4,084` functions (`1,451,316 B`)** match **every function's exact encoded length** (`4,084 / 4,084` function lengths identical at the same index `[0..4083]`) and sum to exact **`1,916,695 B`**, differing in-body solely because CI's `Data` section is `1,311 B` smaller (`1,178,033` vs `1,179,344 B`, shifted workspace/cargo path constants in `.rodata` changing `i32.const` literal addresses).
+
+Closed table attribution for CI `pdf-worker.wasm` (`Code` payload = **`1,916,695 B`**):
+
+| Crate (exact byte-identical CI functions) / Unmatched Remainder | Functions | Bytes | % of Code | % of File |
+|---|---:|---:|---:|---:|
+| `(unattributed: post-wasm-opt .rodata offset / codegen diff)` | 1,291 | 1,451,316 | 75.72% | 46.79% |
+| `std (core/alloc/std)` | 867 | 96,039 | 5.01% | 3.10% |
+| `read_fonts` | 408 | 84,257 | 4.40% | 2.72% |
+| `skrifa` | 91 | 36,174 | 1.89% | 1.17% |
+| `hayro_syntax` | 120 | 25,225 | 1.32% | 0.81% |
+| `vello_cpu` | 38 | 25,038 | 1.31% | 0.81% |
+| `(runtime / exports / compiler-builtins)` | 122 | 23,372 | 1.22% | 0.75% |
+| `hayro_interpret` | 108 | 22,906 | 1.20% | 0.74% |
+| `hayro_jbig2` | 41 | 16,540 | 0.86% | 0.53% |
+| `kurbo` | 55 | 14,217 | 0.74% | 0.46% |
+| `pic_scale` | 101 | 11,450 | 0.60% | 0.37% |
+| `hayro_cmap` | 28 | 10,637 | 0.55% | 0.34% |
+| `hashbrown` | 63 | 10,474 | 0.55% | 0.34% |
+| `moxcms` | 50 | 10,337 | 0.54% | 0.33% |
+| `vello_common` | 38 | 8,407 | 0.44% | 0.27% |
+| `smallvec` | 84 | 7,692 | 0.40% | 0.25% |
+| `hayro_jpeg2000` | 39 | 6,623 | 0.35% | 0.21% |
+| `(unnamed post-opt helper)` | 68 | 6,605 | 0.34% | 0.21% |
+| `peniko` | 2 | 5,211 | 0.27% | 0.17% |
+| `hayro` | 17 | 4,337 | 0.23% | 0.14% |
+| `pxfm` | 25 | 4,074 | 0.21% | 0.13% |
+| `hayro_font` | 22 | 3,510 | 0.18% | 0.11% |
+| `std generics for hayro_interpret` | 57 | 3,320 | 0.17% | 0.11% |
+| Remaining matched crates (`zune_jpeg`, `color`, `hayro_ccitt`, `brotli_decompressor`, `hayro_postscript`, `ab_glyph_rasterizer`, `memchr`, `siphasher`, `zlib_rs`, `fearless_simd`, `font_types`, `alloc_stdlib`, `phf_shared`, `bytemuck`, `zune_core`, `foldhash`, `arrayvec`, std generics for dep crates) | 389 | 28,932 | 1.51% | 0.93% |
+| `(function count field)` | - | 2 | 0.00% | 0.00% |
+| **sum** | **4,084** | **1,916,695** | **100.00%** | **61.79%** |
+
+### 1.3 Post-`wasm-opt -Oz` Crate Totals via Indexed Named Sibling (`pdf-worker.opt-named.wasm`, `4,084` funcs, `1,916,695` B `Code`)
+
+Because all `4,084 / 4,084` function indices in `pdf-worker.opt-named.wasm` match CI `pdf-worker.wasm` in exact per-function byte length (and share `type`, `function`, `table`, `memory`, `export`, `elem`, `datacount`, `target_features` SHA-256), assigning names by matching function index (`3,994` preserved names + `90` unnamed `wasm-opt` helpers) gives the complete post-`wasm-opt -Oz` crate distribution summing to **`1,916,695 B`** (subject to the `1,291`-function `.rodata` pointer-offset caveat above):
+
+| Crate (`pdf-worker.opt-named.wasm` post-`wasm-opt -Oz`) | Functions | Bytes | % of Code |
+|---|---:|---:|---:|
+| `hayro_syntax` | 275 | 248,797 | 12.98% |
+| `std (core/alloc/std)` | 1,151 | 204,168 | 10.65% |
+| `hayro_jbig2` | 61 | 188,032 | 9.81% |
+| `read_fonts` | 496 | 185,323 | 9.67% |
+| `hayro_interpret` | 185 | 149,359 | 7.79% |
+| `vello_cpu` | 89 | 122,127 | 6.37% |
+| `skrifa` | 127 | 121,435 | 6.34% |
+| `moxcms` | 101 | 97,809 | 5.10% |
+| `(runtime / exports / compiler-builtins)` | 242 | 89,813 | 4.69% |
+| `zune_jpeg` | 45 | 77,667 | 4.05% |
+| `hayro_jpeg2000` | 81 | 58,976 | 3.08% |
+| `hayro` | 35 | 52,853 | 2.76% |
+| `pic_scale` | 154 | 46,456 | 2.42% |
+| `vello_common` | 90 | 39,913 | 2.08% |
+| `hayro_cmap` | 37 | 37,408 | 1.95% |
+| `kurbo` | 72 | 25,067 | 1.31% |
+| `brotli_decompressor` | 31 | 19,772 | 1.03% |
+| `pxfm` | 31 | 19,348 | 1.01% |
+| `hayro_font` | 43 | 18,536 | 0.97% |
+| `smallvec` | 121 | 18,000 | 0.94% |
+| `flate2` | 2 | 14,926 | 0.78% |
+| `(unnamed post-opt helper)` | 90 | 11,735 | 0.61% |
+| `hashbrown` | 63 | 10,474 | 0.55% |
+| `hayro_postscript` | 19 | 8,228 | 0.43% |
+| `zlib_rs` | 18 | 7,391 | 0.39% |
+| `color` | 29 | 6,376 | 0.33% |
+| `peniko` | 10 | 5,625 | 0.29% |
+| Other crates (`hayro_ccitt`, `zune_core`, `fearless_simd`, `memchr`, `foldhash`, `ab_glyph_rasterizer`, `siphasher`, `font_types`, `alloc_stdlib`, `phf`, `bytemuck`, `phf_shared`, `arrayvec`) + std generics | 366 | 30,529 | 1.59% |
+| `(function count field)` | - | 2 | 0.00% |
+| **sum** | **4,084** | **1,916,695** | **100.00%** |
+
+- **CI Data Section (`1,178,033 B`, `37.98%` of CI file)**: Closed pre-`wasm-opt` ELF linker attribution (`Data 1,190,407 B` in §2 below) shows `75.53%` anonymous constants (`.rodata` CFF/encoding/ICC/JBIG2/decode tables from `stillfail_pdf_wasm`), `21.34%` named statics, and `3.01%` linker merged constant pool; `wasm-opt -Oz` trims `12,374 B` (`1,190,407` -> `1,178,033 B`, including `1,311 B` path-string reduction vs local `1,179,344 B`).
+
+---
+
+## 2. Pre-`wasm-opt` Reference Ledger (`pdf-worker.named.wasm`, `4,207,993` bytes)
+
+> Note: This pre-`wasm-opt` section preserves full `custom:name` + `.debug_*` + ELF linker `.map` (`wasm_ledger.py`) output prior to `wasm-opt -Oz` (`2,151,294 B` Code / `4,607` functions, `1,190,407 B` Data) and is retained solely as the unoptimized compiler/linker baseline against the closed CI `3,101,793 B` artifact in §1.
+
+### 2.1 Sections (closed: rows sum to the pre-opt file size)
 
 | part | header bytes | payload bytes | total | % of file |
 |---|---:|---:|---:|---:|
@@ -38,19 +138,19 @@
 | custom:target_features | 3 | 157 | 160 | 0.00% |
 | **sum** | | | **4207993** | 100.00% |
 
-Compared with pdf-worker.cargo.wasm (3781045 bytes):
-- type: identical (1129 vs 1129 bytes)
-- function: identical (4621 vs 4621 bytes)
-- table: identical (7 vs 7 bytes)
-- memory: identical (3 vs 3 bytes)
-- global: identical (25 vs 25 bytes)
-- export: identical (83 vs 83 bytes)
-- elem: identical (1536 vs 1536 bytes)
-- code: identical (2151294 vs 2151294 bytes)
-- data: identical (1190407 vs 1190407 bytes)
-- sections present in only one of the two: ['custom:.debug_abbrev', 'custom:.debug_info', 'custom:.debug_line', 'custom:.debug_ranges', 'custom:.debug_str']
+Compared with `pdf-worker.cargo.wasm` (`3,781,045` bytes):
+- `type`: identical (`1,129` vs `1,129` bytes)
+- `function`: identical (`4,621` vs `4,621` bytes)
+- `table`: identical (`7` vs `7` bytes)
+- `memory`: identical (`3` vs `3` bytes)
+- `global`: identical (`25` vs `25` bytes)
+- `export`: identical (`83` vs `83` bytes)
+- `elem`: identical (`1,536` vs `1,536` bytes)
+- `code`: identical (`2,151,294` vs `2,151,294` bytes)
+- `data`: identical (`1,190,407` vs `1,190,407` bytes)
+- sections present in only one of the two: `['custom:.debug_abbrev', 'custom:.debug_info', 'custom:.debug_line', 'custom:.debug_ranges', 'custom:.debug_str']`
 
-## 2. Code section by crate (2151294 payload bytes, 4607 functions, 4607 names in the name section)
+### 2.2 Pre-`wasm-opt` Code section by crate (`2,151,294` payload bytes, `4,607` functions)
 
 | crate | functions | bytes | % of code | % of file |
 |---|---:|---:|---:|---:|
@@ -130,7 +230,7 @@ Compared with pdf-worker.cargo.wasm (3781045 bytes):
 | compiler_builtins (rlib object, compiled without LTO) | 27638 | 1.28% |
 | (function size fields, count field, bytes outside every chunk) | 44 | 0.00% |
 
-### Largest 40 functions
+### Largest 40 functions (pre-`wasm-opt` `pdf-worker.named.wasm`)
 
 | bytes | crate | function |
 |---:|---|---|
@@ -175,14 +275,14 @@ Compared with pdf-worker.cargo.wasm (3781045 bytes):
 | 7258 | vello_common | `vello_common::clip::ClipContext::push_clip_path::h148eac187b658672` |
 | 7241 | read_fonts | `read_fonts::model::font::Font::new::h7c208b68d3715495` |
 
-## 3. Data section (1190407 payload bytes, 2 segments, 1190388 bytes of segment contents)
+### 2.3 Pre-`wasm-opt` Data section (`1,190,407` payload bytes, 2 segments, `1,190,388` bytes of segment contents)
 
 | segment | memory address | file offset | bytes |
 |---:|---:|---:|---:|
 | 0 | 1048576 | 2158743 | 1190288 |
 | 1 | 2238864 | 3349039 | 100 |
 
-### Data bytes by origin (closed: rows sum to the data payload)
+#### Data bytes by origin (closed: rows sum to the data payload)
 
 | origin | bytes | % of data | % of file |
 |---|---:|---:|---:|
@@ -194,7 +294,7 @@ Compared with pdf-worker.cargo.wasm (3781045 bytes):
 | named statics: compiler_builtins | 224 | 0.02% | 0.01% |
 | **sum** | **1190407** | | |
 
-### Largest 40 unidentified constants
+#### Largest 40 unidentified constants (pre-`wasm-opt`)
 
 | bytes | file offset | section | first bytes |
 |---:|---:|---|---|

@@ -1,4 +1,4 @@
-> Note: Stripped `ci-pdf-worker.wasm` (`2a1daba9...`) omits the wasm `name` custom section, causing V8 `--cpu-prof` to emit opaque `wasm-function[N]` symbols. To obtain demangled crate/stage/function attributions on the `-Oz` codegen, profiling below was executed against `pdf-worker.opt-named.wasm` (`wasm-opt -Oz -g`, `3,500,807 B`, `Code` section `1,916,695 B` vs `1,916,951 B` stripped) on Linux x86_64 (AMD Ryzen 7 PRO 8845HS, Node `v24.22.1`).
+> Note: Stripped `ci-pdf-worker.wasm` (`2a1daba9...`, `3,101,793 B`, `Code` `1,916,695 B`) omits the wasm `name` custom section, causing V8 `--cpu-prof` to emit opaque `wasm-function[N]` symbols. To obtain demangled crate/stage/function attributions on `-Oz` codegen, profiling below was executed against the local `wasm-opt -Oz -g` named sibling (`pdf-worker.opt-named.wasm`, `3,500,807 B`, `Code` `1,916,695 B`, matching CI's `4,084` functions and `1,916,695 B` `Code` payload; local stripped `pdf-worker.wasm` is `3,103,342 B` / `Code` `1,916,951 B`) on Linux x86_64 (AMD Ryzen 7 PRO 8845HS, Node `v24.22.1`).
 
 # Named V8 CPU Profile (pdf-worker.opt-named.wasm, wasm-opt -Oz -g, --px 1024, interval=200us)
 
