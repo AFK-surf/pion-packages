@@ -4078,8 +4078,11 @@ product worker (`packages/folio/bench/rust-oracle`, Rust 1.95.0, wasm `+simd128`
 `vector_paths`, `path_rendering_16`, `integration_coat_of_arms`, `page_rotation_90`, `cropbox_rotate_2page` page 1,
 each at long edge 256 / 1024 / 4096 px (15 scenarios).
 
-Both engines time the same steps: the frame step is building the worker's frame (header + RGBA pixels) and copying
-it out of the engine, as the worker does. Sum over the 15 scenarios of the medians (ms):
+The frame step is building the worker's frame (header + RGBA pixels) and copying it. For Rust the copy is the host
+copying the frame out of the worker, as the product does (in JavaScript, out of linear memory, for wasm). Folio has
+no worker ABI yet, so its copy is a proxy: a copy of the frame inside the program (inside wasm for the wasm
+build), and Folio's times are sums of its own phases with that proxy. A real host-side copy of the first frame is
+left to the worker ABI slice. Sum over the 15 scenarios of the medians (ms):
 
 - **cold end-to-end**: wasm compile + instantiate (wasm only) + copy the file in + open + first frame;
 - **first frame**: the first frame step in the process;

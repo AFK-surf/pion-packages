@@ -31,9 +31,9 @@ def timing(repeat=2, page="1", extra=""):
     return out + extra
 
 
-def stats(px=256, path=PATH):
-    return ("compile_ns 2000 instantiate_ns 1500 run_ns 90000 memory_pages 19 args --timing --repeat 2 --px %d "
-            "--pages 1-1 %s" % (px, path))
+def stats(px=256, path=PATH, pages="1-1", repeat=2, compile_ns="2000", memory_pages="19"):
+    return ("compile_ns %s instantiate_ns 1500 run_ns 90000 memory_pages %s args --timing --repeat %d --px %d "
+            "--pages %s %s" % (compile_ns, memory_pages, repeat, px, pages, path))
 
 
 def check(stdout, stderr, returncode=0, repeat=2, st=None, path=PATH):
@@ -86,6 +86,16 @@ class Validate(unittest.TestCase):
         self.assertTrue(check(line(), timing(), st=stats(path="/other.pdf")))
         self.assertTrue(check(line(), timing(), st=""))
         self.assertTrue(check(line(), timing(), st="duplicate statistics lines"))
+
+    def test_wasm_statistics_of_another_page_or_repeat_are_rejected(self):
+        self.assertTrue(check(line(), timing(), st=stats(pages="2-2")))
+        self.assertTrue(check(line(), timing(), st=stats(repeat=3)))
+
+    def test_wasm_statistics_must_be_positive_integers(self):
+        self.assertTrue(check(line(), timing(), st=stats(compile_ns="nan")))
+        self.assertTrue(check(line(), timing(), st=stats(memory_pages="0.5")))
+        self.assertTrue(check(line(), timing(), st=stats(compile_ns="0")))
+        self.assertTrue(check(line(), timing(), st=stats(memory_pages="-3")))
 
 
 class Complete(unittest.TestCase):

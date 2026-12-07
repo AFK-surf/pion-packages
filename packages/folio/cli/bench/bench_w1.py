@@ -15,14 +15,16 @@ Folio builds, native golden for the Rust native builds). The wasm runner of Foli
 instantiate / memory statistics for exactly this run. Any problem stops the script with status 1; the summary is
 only written for a complete, valid sample set.
 
-Phases have the same boundaries on both sides: `render` is the worker call that renders and builds the response
-frame (17-byte header + pixels), `copy` the host copying the frame out, `open` parsing, `copy_in` handing the
-document to the worker. Cold end-to-end = compile + instantiate (wasm) + copy_in + open + render + copy of
-iteration 0, i.e. start of the engine to the first consumable frame (process start-up is not counted on either
-side). Known remaining asymmetry: the Rust wasm host copies the frame out of linear memory in JavaScript, the
-Folio wasm program copies it inside wasm.
+Phases: `render` is the worker call that renders and builds the response frame (17-byte header + pixels), `open`
+parsing, `copy_in` handing the document to the worker. `copy` differs: for Rust it is the host copying the frame
+out of the worker (out of linear memory in JavaScript for wasm), for Folio it is a proxy, a copy of the frame
+inside the program (inside wasm for the wasm build), because folio-cli has no worker ABI yet. Folio's cold
+end-to-end and frame times are therefore sums of its own phases with that proxy; a real host-side copy of the
+first frame waits for the worker ABI slice. Cold end-to-end = compile + instantiate (wasm) + copy_in + open +
+render + copy of iteration 0 (process start-up is not counted on either side).
 """
 import json
+import re
 import os
 import statistics
 import subprocess
@@ -31,6 +33,7 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+POSITIVE_INT = re.compile(r"[1-9][0-9]*\Z")
 GNU_TIME = os.environ.get("GNU_TIME", "/usr/bin/time")
 TREE = os.environ.get("FOLIO_TREE", os.path.normpath(os.path.join(HERE, "../../../..")))
 sys.path.insert(0, os.path.join(TREE, "packages/folio/bench"))
@@ -99,34 +102,33 @@ def validate(kind, gkind, entry, page, px, stdout, stderr, returncode, repeat, g
         if len(f) < 9 or [f[i] for i in (0, 2, 4, 6)] != names or f[8] != "args":
             problems.append("malformed wasm statistics line %r" % stats)
         else:
-            args = f[9:]
-            if args[-1:] != [path] or "--px" not in args or args[args.index("--px") + 1] != str(px):
-                problems.append("wasm statistics are for another run: %r" % " ".join(args))
+            want = ["--timing", "--repeat", str(repeat), "--px", str(px), "--pages", "%d-%d" % (page, page), path]
+            if f[9:] != want:
+                problems.append("wasm statistics are for another run: %r" % " ".join(f[9:]))
             for i in (1, 3, 5, 7):
-                try:
-                    if float(f[i]) <= 0:
-                        problems.append("wasm statistic %s is not positive" % f[i - 1])
-                except ValueError:
-                    problems.append("wasm statistic %s is not a number" % f[i - 1])
+                if not POSITIVE_INT.match(f[i]):
+                    problems.append("wasm statistic %s is not a positive integer: %r" % (f[i - 1], f[i]))
     return problems, timings
 
 
 def run(name, eng, entry, page, px, path, cpu, repeat, golds, scratch):
     cmd, kind, gkind = eng
-    stats_path = os.path.join(scratch, "bench-stats.txt")
+    # A new, empty statistics file for this call only.
+    fd, stats_path = tempfile.mkstemp(prefix="bench-stats-", suffix=".txt", dir=scratch)
+    os.close(fd)
     env = dict(os.environ)
     env["FOLIO_WASM_STATS"] = stats_path
-    if os.path.exists(stats_path):
-        os.remove(stats_path)
     argv = ["taskset", "-c", str(cpu)] + cmd + ["--timing", "--repeat", str(repeat), "--px", str(px),
                                                  "--pages", "%d-%d" % (page, page), path]
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     out, err = p.communicate()
     stats = None
     if name == "folio_wasm":
-        stats = open(stats_path).read().strip() if os.path.exists(stats_path) else ""
+        with open(stats_path) as f:
+            stats = f.read().strip()
         if "\n" in stats:
             stats = "duplicate statistics lines"
+    os.remove(stats_path)
     problems, timings = validate(kind, gkind, entry, page, px, out.decode(), err.decode(), p.returncode, repeat,
                                  golds, stats, path)
     if problems:
@@ -136,7 +138,7 @@ def run(name, eng, entry, page, px, path, cpu, repeat, golds, scratch):
         rec["timing"].setdefault(phase, {})[str(it)] = v
     if stats is not None:
         f = stats.split()
-        rec["wasm_stats"] = {f[i]: float(f[i + 1]) for i in range(0, 8, 2)}
+        rec["wasm_stats"] = {f[i]: int(f[i + 1]) for i in range(0, 8, 2)}
     return rec
 
 
@@ -207,7 +209,8 @@ def summarize(samples, rss, names, pxs, warmup, out):
             w("| %s p%d | %d | %s |\n" % (eid, page, px, " | ".join(row)))
     w("| **sum** | | " + " | ".join("%.1f / %.1f / %.1f" % tuple(agg[e]) for e in names) + " |\n\n")
     w("Cells: cold end-to-end / first frame (render + copy, iteration 0) / steady frame (median of iterations "
-      "1..R-1), ms, medians over rounds.\n\n")
+      "1..R-1), ms, medians over rounds. Rust `copy` is the host copying the frame out of the worker; Folio `copy` "
+      "is a proxy, a copy inside the program (inside wasm for folio_wasm), until Folio has a worker ABI.\n\n")
     mem = {}
     for e in names:
         for eid, page in SCEN:
