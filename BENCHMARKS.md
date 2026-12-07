@@ -4203,3 +4203,17 @@ Measured on Linux `x86_64` (`Intel Xeon Platinum 8581C`, shared host under concu
 | `cold_instantiate` (fuel on / off) | 1.152 / 0.997 ms | 1.250 / 0.950 ms | **1.09x** / 0.95x | — | — |
 | `warm_instantiate` (fuel on / off) | 0.045 / 0.044 ms | 0.044 / 0.043 ms | 0.98x / 0.96x | — | — |
 | **6-workload geomean (fuel on / off)** | — | — | **0.45x / 0.46x** | — | — |
+## `argon2` / `totp` / `psl` v0.1.0 + `crypto` AES-CBC v0.7.0（Linux x86_64，同机头对头基准）
+
+测试环境：`Linux x86_64`、`pionc`（`AFK-surf/pion@7a164387`、`--release`）、`go1.24.4 linux/amd64`（`golang.org/x/crypto v0.26.0`、`golang.org/x/net v0.28.0`），均经 `scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替采样且 stdout SHA-256 逐字节一致。
+
+注：`argon2` Pion 路径单线程顺序填满各 lane，Go `x/crypto/argon2` 按 lane 派发 goroutine 并使用 amd64 汇编——在多核空闲主机（如 macOS arm64 18 核）上 `p=4` 落后于 Go 并行实现（约 ~0.26×），下表 `p=4` 的 1.33× 仅限高并发受限共享核 Linux 容器场景；`crypto` AES-256-CBC Pion 路径为纯标量位切片常量时间实现（加密串行 1 块、解密并行 4 块），Go `crypto/aes` 使用 AES-NI 硬件指令。
+
+| Package | Workload | Pion Median | Reference Median | Speedup (vs Ref) | Pion Peak RSS | Ref Peak RSS | Stdout SHA-256 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `argon2` | Argon2id 4×（`m=16384 KiB, t=2, p=1, out=32B`） | **310.446 ms** | 342.533 ms (`go_xcrypto` `v0.26.0` amd64 ASM) | **1.10x** | **17.83 MiB** | 34.82 MiB | `2b811454b1471533...` |
+| `argon2` | Argon2id 4×（`m=16384 KiB, t=2, p=4, out=32B`） | **405.034 ms** | 540.489 ms (`go_xcrypto` `v0.26.0` amd64 ASM + goroutines) | **1.33x** | **17.84 MiB** | 50.86 MiB | `b106f9931abca643...` |
+| `totp` | RFC 6238 TOTP-SHA256 8-digit × 20,000 | 398.042 ms | **195.326 ms** (`go_stdlib` `crypto/hmac` + SHA-256) | 0.49x | **2.00 MiB** | 7.08 MiB | `e8724a6168cc7f37...` |
+| `psl` | `registrable_domain` × 20,000（O(log N) 只读表） | **18.192 ms** | 35.093 ms (`go_xnet` `publicsuffix` `v0.28.0`) | **1.93x** | **1.96 MiB** | 4.69 MiB | `276310b4bac4c53e...` |
+| `crypto` | AES-256-CBC + PKCS#7 加密（200 × 4 KiB = 800 KiB） | 112.858 ms (7.26 MB/s) | **27.155 ms** (30.17 MB/s, `go_stdlib` AES-NI) | 0.24x | **2.10 MiB** | 4.96 MiB | `8193e513c15c6a14...` |
+| `crypto` | AES-256-CBC + PKCS#7 解密（200 × 4 KiB = 800 KiB） | 54.961 ms (14.91 MB/s) | **20.018 ms** (40.92 MB/s, `go_stdlib` AES-NI) | 0.36x | **2.10 MiB** | 4.09 MiB | `751820286608791a...` |

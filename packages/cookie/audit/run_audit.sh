@@ -20,6 +20,7 @@ export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
 AUDIT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PKG_DIR=$(CDPATH= cd -- "$AUDIT_DIR/.." && pwd)
 ROOT_DIR=$(CDPATH= cd -- "$AUDIT_DIR/../../.." && pwd)
+PSL_DIR="$ROOT_DIR/packages/psl"
 AUDIT_OUT=${AUDIT_OUT:-/private/tmp/pion-cookie-audit}
 if [ ! -d /private/tmp ] && [ "$AUDIT_OUT" = /private/tmp/pion-cookie-audit ]; then AUDIT_OUT=/tmp/pion-cookie-audit; fi
 BIN="$AUDIT_OUT/bin"
@@ -63,7 +64,7 @@ runner() {
   esac
 }
 spec_env() {  # the model uses the pinned official PSL unless the package embeds a different snapshot
-  if [ -f "$AUDIT_OUT/psl_snapshot_differs" ]; then echo "SPEC_PSL=$PKG_DIR/src/psl_data.pion"; else echo "SPEC_PSL="; fi
+  if [ -f "$AUDIT_OUT/psl_snapshot_differs" ]; then echo "SPEC_PSL=$PSL_DIR/src/psl_data.pion"; else echo "SPEC_PSL="; fi
 }
 
 build() {
@@ -84,20 +85,25 @@ build() {
 }
 
 portability() {
-  echo "==> portability: packages/cookie/src: 0 extern \"C\", 0 World, 0 imports, 0 deps, 0 module-level mutable state"
-  SRC=$(cat "$PKG_DIR"/src/*.pion | grep -v '^ *//')
+  echo "==> portability: packages/cookie/src + packages/psl/src: 0 extern \"C\", 0 World, workspace-only deps, 0 module-level mutable state"
+  SRC=$(cat "$PKG_DIR"/src/*.pion "$PSL_DIR"/src/*.pion | grep -v '^ *//')
   n=$(printf '%s\n' "$SRC" | grep -c 'extern "C"')
-  echo "  extern \"C\": $n"; [ "$n" = 0 ] || fail "extern \"C\" in packages/cookie/src"
+  echo "  extern \"C\": $n"; [ "$n" = 0 ] || fail "extern \"C\" in cookie/psl src"
   n=$(printf '%s\n' "$SRC" | grep -cw 'World')
-  echo "  World: $n"; [ "$n" = 0 ] || fail "World in packages/cookie/src"
-  n=$(printf '%s\n' "$SRC" | grep -c '^import ')
-  echo "  imports: $n"; [ "$n" = 0 ] || fail "imports in packages/cookie/src"
-  deps=$(sed -n '/^\[dependencies\]/,/^\[/p' "$PKG_DIR/pion.toml" | grep -vc '^\[\|^ *$\|^#')
-  echo "  pion.toml [dependencies] entries: $deps"; [ "$deps" = 0 ] || fail "external dependencies"
+  echo "  World: $n"; [ "$n" = 0 ] || fail "World in cookie/psl src"
+  PSL_SRC=$(cat "$PSL_DIR"/src/*.pion | grep -v '^ *//')
+  n=$(printf '%s\n' "$PSL_SRC" | grep -c '^import ')
+  echo "  psl imports: $n"; [ "$n" = 0 ] || fail "imports in packages/psl/src"
+  n=$(cat "$PKG_DIR"/src/*.pion | grep -v '^ *//' | grep '^import ' | grep -vc '^import "psl"$')
+  echo "  cookie non-psl imports: $n"; [ "$n" = 0 ] || fail "unexpected imports in packages/cookie/src"
+  psl_deps=$(sed -n '/^\[dependencies\]/,/^\[/p' "$PSL_DIR/pion.toml" | grep -vc '^\[\|^ *$\|^#')
+  echo "  psl pion.toml [dependencies] entries: $psl_deps"; [ "$psl_deps" = 0 ] || fail "external dependencies in psl"
+  cookie_ext_deps=$(sed -n '/^\[dependencies\]/,/^\[/p' "$PKG_DIR/pion.toml" | grep -v '^\[\|^ *$\|^#' | grep -vc '^psl *= *{ *path *= *"\.\./psl" *}$')
+  echo "  cookie non-psl [dependencies] entries: $cookie_ext_deps"; [ "$cookie_ext_deps" = 0 ] || fail "external dependencies in cookie"
   n=$(printf '%s\n' "$SRC" | grep -cE '^(pub )?let mut ')
-  echo "  module-level let mut: $n"; [ "$n" = 0 ] || fail "module-level let mut"
-  m=$(grep -nE '^(pub )?let [a-zA-Z_0-9]+ *: *(Array|Bytes|Map|FixedArray|StringBuilder|Ref)' "$PKG_DIR"/src/*.pion | sed "s|$PKG_DIR/||")
-  echo "  module-level lets: $(printf '%s\n' "$SRC" | grep -cE '^(pub )?let ')"
+  echo "  module-level let mut (cookie + psl): $n"; [ "$n" = 0 ] || fail "module-level let mut"
+  m=$(grep -nE '^(pub )?let [a-zA-Z_0-9]+ *: *(Array|Bytes|Map|FixedArray|StringBuilder|Ref)' "$PKG_DIR"/src/*.pion "$PSL_DIR"/src/*.pion | sed "s|$ROOT_DIR/||")
+  echo "  module-level lets (cookie + psl): $(printf '%s\n' "$SRC" | grep -cE '^(pub )?let ')"
   [ -z "$m" ] || { printf '%s\n' "$m"; fail "module-level mutable container"; }
   n=$(grep -c 'struct CookieJar' "$PKG_DIR/src/jar.pion")
   echo "  CookieJar is the only mutable public type (pub struct with mut field / Array): $n"
@@ -244,20 +250,30 @@ $(grep -E '^[0-9a-f]{64}  ' "$AUDIT_DIR/psl/PINNED")
 EOF
   [ $ok = 1 ] && echo "  pinned files: sha256 ok ($(head -1 "$AUDIT_DIR/psl/PINNED" | awk '{print $2}' | sed 's|.*/blob/||'))"
   rm -f "$AUDIT_OUT/psl_snapshot_differs"
-  $CMP pslfile "$PKG_DIR/src/psl_data.pion" "$AUDIT_DIR/psl/public_suffix_list.dat" > "$AUDIT_OUT/psl_check.txt" 2>&1
+  if [ ! -f "$PSL_DIR/src/psl_data.pion" ]; then
+    fail "missing embedded PSL rule table: $PSL_DIR/src/psl_data.pion"
+    return
+  fi
+  if [ ! -f "$PSL_DIR/src/psl_index.pion" ]; then
+    fail "missing embedded PSL node index: $PSL_DIR/src/psl_index.pion"
+    return
+  fi
+  $CMP pslfile "$PSL_DIR/src/psl_data.pion" "$AUDIT_DIR/psl/public_suffix_list.dat" > "$AUDIT_OUT/psl_check.txt" 2>&1
   r=$?
   cat "$AUDIT_OUT/psl_check.txt"
   grep -q 'not strictly byte-sorted' "$AUDIT_OUT/psl_check.txt" && fail "embedded PSL table is not sorted / unique (binary search precondition)"
   if [ $r = 3 ]; then
     touch "$AUDIT_OUT/psl_snapshot_differs"
     echo "  (information) the package embeds another PSL snapshot: the model uses the embedded table from here on"
+  elif [ $r != 0 ]; then
+    fail "pslfile check failed (exit $r)"
   fi
-  $CMP pslindex "$PKG_DIR/src/psl_index.pion" "$PKG_DIR/src/psl_data.pion"
+  $CMP pslindex "$PSL_DIR/src/psl_index.pion" "$PSL_DIR/src/psl_data.pion"
   r=$?
   [ $r = 1 ] && fail "generated PSL node index disagrees with the rule table"
-  if [ -f "$PKG_DIR/src/psl_index.pion" ]; then
+  if [ -f "$PSL_DIR/src/psl_index.pion" ]; then
     # P2-11: a generated index needs its generator in the repository, or a PSL refresh cannot regenerate it
-    gen=$(grep -rl 'psl_node_data' "$PKG_DIR" "$ROOT_DIR/scripts" 2> /dev/null | grep -v "^$AUDIT_DIR/" | grep -v "^$PKG_DIR/src/" |
+    gen=$(grep -rl 'psl_node_data' "$PSL_DIR" "$PKG_DIR" "$ROOT_DIR/scripts" 2> /dev/null | grep -v "^$AUDIT_DIR/" | grep -v "^$PSL_DIR/src/" | grep -v "^$PKG_DIR/src/" |
       grep -vE '\.(md|txt|json)$' | head -1)
     if [ -n "$gen" ]; then echo "  index generator: ${gen#$ROOT_DIR/}"; else
       open_finding "P2-11: src/psl_index.pion is generated but no generator is in the repository (PSL refresh cannot rebuild it)"
@@ -388,7 +404,7 @@ docs() {
   echo "==> docs: README.md claims vs measurements (parsed from README.md)"
   issues=""
   rules_claim=$($RD rules)
-  rules_got=$($PY - "$PKG_DIR/src/psl_data.pion" <<'PY'
+  rules_got=$($PY - "$PSL_DIR/src/psl_data.pion" <<'PY'
 import re, sys
 lit = re.search(r'"(.*)"', open(sys.argv[1], encoding="utf-8").read(), re.S).group(1).encode().decode("unicode_escape")
 rows = [l.rsplit("\t", 1) for l in lit.split("\n") if l]

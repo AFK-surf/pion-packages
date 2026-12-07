@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate `packages/cookie/src/unicode_noncanon.pion` from Python's `unicodedata`.
+"""Generate `packages/psl/src/unicode_noncanon.pion` from Python's `unicodedata`.
 
 Produces a compact sorted table of inclusive Unicode codepoint ranges `[lo, hi]`
 (for `cp >= 0x80`) that are NOT stable under UTS #46 (NFKC + lowercase), or are
@@ -7,8 +7,8 @@ canonical composition trailing code points / Hangul V/T Jamo that could form
 non-NFC decomposed spellings bypassing PSL matching.
 
 Usage:
-    python3 packages/cookie/scripts/gen_unicode_noncanon.py          # regenerate src/unicode_noncanon.pion
-    python3 packages/cookie/scripts/gen_unicode_noncanon.py --check  # verify byte-for-byte match
+    python3 packages/psl/scripts/gen_unicode_noncanon.py          # regenerate src/unicode_noncanon.pion
+    python3 packages/psl/scripts/gen_unicode_noncanon.py --check  # verify byte-for-byte match
 """
 
 import os
