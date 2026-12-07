@@ -27,15 +27,33 @@ def main():
     cli.add_argument("rust", type=Path)
     cli.add_argument("--filter", default="")
     args = cli.parse_args()
-    files = sorted(p.name for p in args.fixture_directory.iterdir()
-                   if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg"))
-    manifest = json.loads(Path(__file__).with_name("zune-test-vectors.json").read_text())
+    manifests = Path(__file__).parent
+    files = (manifests / "zune-directory-fixtures.txt").read_text().splitlines()
+    manifest = json.loads((manifests / "zune-test-vectors.json").read_text())
     cases = list(dict.fromkeys(
         [(name, mode) for name in files for mode in ("pdf", "raw")]
         + [(entry["name"], entry.get("colorspace", "rgb")) for entry in manifest]
     ))
+    if len(files) != 30 or len(set(files)) != 30 or len(cases) != 87 or not VERTICAL_LAYOUT.keys() <= set(cases):
+        print("pinned corpus must contain 30 distinct files and 87 expected cases")
+        return 1
     cases = [(name, mode) for name, mode in cases if args.filter in name]
-    failing = exact = known = rejected = tested_bytes = 0
+    if not cases:
+        print("no pinned fixture matches the filter")
+        return 1
+    selected = {name for name, _ in cases}
+    missing = sorted(name for name in selected if not (args.fixture_directory / name).is_file())
+    if missing:
+        print("missing pinned fixtures: " + ", ".join(missing))
+        return 1
+    if not args.filter:
+        unexpected = sorted(p.name for p in args.fixture_directory.iterdir()
+                            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg")
+                            and p.name not in selected)
+        if unexpected:
+            print("unexpected JPEG fixtures: " + ", ".join(unexpected))
+            return 1
+    failing = exact = known = tested_bytes = 0
     with tempfile.TemporaryDirectory(prefix="jpeg-oracle-") as tmp:
         ref, new = Path(tmp) / "rust", Path(tmp) / "pion"
         for name, color in cases:
@@ -46,31 +64,32 @@ def main():
                                       capture_output=True, timeout=30)
             actual = subprocess.run([args.pion.resolve(), source, new, color],
                                     capture_output=True, timeout=30)
-            if expected.returncode == 1 and actual.returncode == 1:
-                rejected += 1
-                continue
-            if expected.returncode == 0 and actual.returncode == 0 and ref.is_file() and new.is_file():
-                reference, decoded = ref.read_bytes(), new.read_bytes()
-                if decoded == reference:
-                    exact += 1
-                    tested_bytes += len(decoded)
-                    continue
-                alternate = VERTICAL_LAYOUT.get((name, color))
-                if alternate and hashlib.sha256(decoded).hexdigest() == alternate:
+            reference = ref.read_bytes() if expected.returncode == 0 and ref.is_file() else b""
+            decoded = new.read_bytes() if actual.returncode == 0 and new.is_file() else b""
+            alternate = VERTICAL_LAYOUT.get((name, color))
+            if not reference or not decoded:
+                details = (f"expected both decoders to produce samples; Rust {expected.returncode} "
+                           f"({len(reference)} bytes), Pion {actual.returncode} ({len(decoded)} bytes)")
+            elif alternate is not None:
+                digest = hashlib.sha256(decoded).hexdigest()
+                if digest == alternate:
                     print(f"{name} [{color}]: matches independently checked vertical layout", flush=True)
                     known += 1
                     continue
+                details = f"independent layout SHA-256 mismatch: {digest}"
+            elif decoded == reference:
+                exact += 1
+                tested_bytes += len(decoded)
+                continue
+            else:
                 first = next((i for i, (a, b) in enumerate(zip(decoded, reference)) if a != b),
                              min(len(decoded), len(reference)))
                 details = f"differs at byte {first}, lengths {len(decoded)}/{len(reference)}"
-            else:
-                details = (f"Rust {expected.returncode} {expected.stderr.decode(errors='replace').strip()}, "
-                           f"Pion {actual.returncode}")
             print(f"{name} [{color}]: {details}", flush=True)
             failing += 1
-    print(f"{len(files)} files, {exact} byte-exact, {known} independent layout checks, "
-          f"{rejected} matching rejections, {failing} failures / {len(cases)} cases, {tested_bytes} matching bytes")
-    return int(failing != 0 or not cases)
+    print(f"{len(selected)} files, {exact} byte-exact, {known} independent layout checks, "
+          f"{failing} failures / {len(cases)} cases, {tested_bytes} matching bytes")
+    return int(failing != 0)
 
 
 if __name__ == "__main__":
