@@ -190,7 +190,7 @@ class DepsCheck(unittest.TestCase):
         root = tempfile.mkdtemp(prefix="folio-deps-")
         self.addCleanup(lambda: __import__("shutil").rmtree(root))
         files = {}
-        for name in ("flate", "crypto", "opentype", "icc"):
+        for name in ("flate", "crypto", "opentype", "icc", "base64", "brotli"):
             files["packages/%s/pion.toml" % name] = manifest(name)
         for name, deps in check_folio_deps.ALLOWED.items():
             files["packages/%s/pion.toml" % name] = manifest(name, {d: path(d) for d in sorted(deps)})
@@ -210,7 +210,7 @@ class DepsCheck(unittest.TestCase):
     def test_allowed_graph_passes(self):
         scope, closures, errors = check_folio_deps.check(self.tree())
         self.assertEqual(errors, [])
-        self.assertEqual(len(scope), 11)
+        self.assertEqual(len(scope), 13)
         self.assertEqual(closures["folio_syntax"], ["crypto", "flate"])
         self.assertEqual(
             closures["folio_text"], ["crypto", "flate", "folio_font", "folio_interpret", "folio_syntax", "opentype"]

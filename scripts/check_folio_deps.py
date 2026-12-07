@@ -32,8 +32,11 @@ ALLOWED = {
     "jbig2": {"ccitt"},
     "folio_syntax": {"flate", "crypto"},
     "folio_font": {"folio_syntax", "opentype"},
+    # Data packages: what is not in the PDF (predefined CMaps, standard font programs), injected through `folio_font::FontOptions`.
+    "folio_cmaps": {"folio_font", "base64", "brotli"},
+    "folio_std14": {"folio_font", "base64"},
     "folio_interpret": {"folio_syntax", "folio_font"},
-    "folio_text": {"folio_syntax", "folio_interpret"},
+    "folio_text": {"folio_syntax", "folio_interpret", "folio_font"},
     "folio_render": {"folio_syntax", "folio_interpret", "sparse_strip", "jpeg", "jpeg2000", "ccitt", "jbig2", "icc"},
     "folio": {"folio_syntax", "folio_text", "folio_render"},
 }
@@ -42,9 +45,11 @@ ALLOWED = {
 IMAGE_STACK = {"jpeg", "jpeg2000", "ccitt", "jbig2", "sparse_strip", "icc", "folio_render"}
 CLOSURE_FORBIDDEN = {
     "folio_syntax": IMAGE_STACK | {"opentype", "folio_font", "folio_interpret", "folio_text", "folio"},
-    "folio_font": IMAGE_STACK | {"folio_interpret", "folio_text", "folio"},
+    "folio_font": IMAGE_STACK | {"folio_interpret", "folio_text", "folio", "folio_cmaps", "folio_std14", "brotli"},
+    "folio_std14": IMAGE_STACK | {"folio_interpret", "folio_text", "folio"},
+    "folio_cmaps": IMAGE_STACK | {"folio_interpret", "folio_text", "folio"},
     "folio_interpret": IMAGE_STACK | {"folio_text", "folio"},
-    "folio_text": IMAGE_STACK | {"folio"},
+    "folio_text": IMAGE_STACK | {"folio", "folio_cmaps", "folio_std14", "brotli"},
     "folio_render": {"folio_text", "folio"},
 }
 
