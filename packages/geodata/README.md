@@ -1,0 +1,32 @@
+# geodata
+
+Pure-Pion, zero-`World`, Wasm32-compatible GeoIP/GeoSite binary pack (`.tgeo` v2), Mihomo MRS v1 rule-set decoder, and Clash rule/proxy provider parser.
+
+## Features
+
+- **Zero-expansion GeoPack (`.tgeo` v2)**:
+  - `GeoPack::open(input)` copies `input` into an owned immutable `Bytes` snapshot before validating bounds, UTF-8 (deduplicated per `(off, len)` span under a `data_end + 1 MiB` cumulative UTF-8 scan budget), interval sortedness, and whole-pack SHA3-384 digest — safe even if the caller mutates `input` afterward.
+  - `GeoPack::open_borrowed(data)` runs the identical validation zero-copy without copying `data`, for memory-constrained environments (such as read-only `mmap` buffers in iOS `NEPacketTunnelProvider`). Callers using `open_borrowed` must guarantee `data` remains immutable for the lifetime of the `GeoPack`.
+  - Binary-search `lookup_v4` / `lookup_v6`, lossless CIDR export, exact literal `@attr` GeoSite extraction (`extract_geosite`, `extract_geosite_spec`) that filters attributes zero-copy before applying the `16 MiB` matched output byte cap, pack construction (`build_geopack`), and minimal subset slicing (`slice_geopack`).
+- **Mihomo MRS v1 decoder**: `decode_mrs` decodes Zstandard-compressed MRS v1 domain and IP-CIDR rule-sets with bounded expansion limits.
+- **Clash providers**: `parse_rule_provider` (delegating IPv4/IPv6/CIDR validation including RFC 4291 §2.2 mixed IPv6 notation to `netaddr`), `parse_proxy_provider`, and `scan_external_providers` for `yaml`, `text`, and `mrs` rule/proxy providers.
+- **Zero-`World` & Wasm32**: Pure Sans-IO core, compatible with native targets and `wasm32`.
+
+## Installation
+
+```sh
+pionc add geodata --registry https://github.com/AFK-surf/pion-packages.git
+```
+
+## Benchmark
+
+Measured on `Linux x86_64` via `sh packages/geodata/bench/run_bench.sh` (`--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 `8fa960ac74472825...` verified identical across all rounds) on a 244,856 B (239.1 KiB) `.tgeo` v2 pack (4,096 IPv4 intervals + 4,096 GeoSite entries; 25× `GeoPack::open` + 400,000 `lookup_v4` + 40× `extract_geosite_spec`):
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs Go) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` (`--release`) | 129.639 | 117.490 | 164.168 | 324.04 | 3.25 MiB | 0.60× |
+| `go` (`go1.24.4`, `crypto/sha3`) | 77.543 | 68.430 | 86.812 | 193.83 | 6.91 MiB | 1.00× |
+
+## License
+
+MIT

@@ -110,6 +110,8 @@ PACKAGE_META = {
                    ["frac-index", "fractional-indexing", "base62", "ordering", "z-index", "crdt", "分数索引"]),
     "fts": ("query-lang", "Multilingual code-aware full-text search with CJK bigrams and FTS5-compatible BM25 ranking",
             ["fts", "full-text", "search", "bm25", "inverted-index", "cjk", "tokenizer", "全文检索"]),
+    "geodata": ("web-net", "Zero-expansion GeoIP/GeoSite binary pack, Mihomo MRS v1 rule-set decoder and Clash provider parser",
+                ["geodata", "geoip", "geosite", "mrs", "cidr", "ruleset", "clash", "mihomo", "routing", "分流"]),
     "gif": ("media-graphics", "GIF87a/GIF89a animated image decoder with LZW, disposal, transparency and loop count",
             ["gif", "image", "animation", "lzw", "decoder", "frames", "动图"]),
     "git": ("core-utils", "Git plumbing: SHA-1/SHA-256 objects, trees, commits, packfiles, index and ref handling",
