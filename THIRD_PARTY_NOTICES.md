@@ -131,7 +131,7 @@ The following packages incorporate or adapt test vectors and/or algorithms from 
   - `packages/hyphenation/src/unicode.pion` (UCD 16.0.0)
 - **Upstream**: Unicode Consortium — Unicode Character Database (<https://www.unicode.org/Public/>)
 - **Copyright**: Copyright © Unicode, Inc.
-- **License**: Unicode-3.0 (full text in `packages/url/audit/data/LICENSE.unicode`)
+- **License**: Unicode-3.0 (full text in [`LICENSES/Unicode-3.0.txt`](LICENSES/Unicode-3.0.txt) and `packages/url/audit/data/LICENSE.unicode`); `packages/json5`, `packages/regex`, `packages/unicode_bidi` and `packages/url` are licensed `MIT AND Unicode-3.0`, `packages/hyphenation` `MIT AND Unicode-3.0 AND FSFAP`
 
 ### WHATWG Specifications & Embedded Tables (`packages/encoding/src/tables.pion`, `packages/html/src/entities_table.pion`, `packages/webvtt/src/entities_table.pion`)
 - **Upstream**:
@@ -166,6 +166,8 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+`packages/encoding`, `packages/html` and `packages/webvtt` embed these tables and are licensed `MIT AND BSD-3-Clause`.
 
 ### Web Platform Tests — WebVTT (`packages/webvtt/`)
 - **Upstream**: `web-platform-tests/wpt` (`webvtt/`)
@@ -219,7 +221,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### `hyph-en-us` Hyphenation Patterns (`packages/hyphenation/src/en_us_data.pion`)
 - **Upstream**: `hyph-utf8` / `ushyphmax.tex`
 - **Copyright**: Copyright (C) 1990, 2004, 2005 Gerard D.C. Kuiken
-- **License**: Permissive license with attribution preserved in file header (`packages/hyphenation/src/en_us_data.pion`).
+- **License**: All-permissive notice (SPDX: `FSFAP`: copying and distribution permitted provided the copyright notice and this notice are preserved), kept verbatim in the file header of `packages/hyphenation/src/en_us_data.pion`; `packages/hyphenation` is licensed `MIT AND Unicode-3.0 AND FSFAP`.
 
 ### Mozilla Public Suffix List (`packages/psl/src/psl_data.pion`, `packages/psl/src/psl_index.pion`, `packages/cookie/audit/psl/`)
 - **Upstream**: `publicsuffix/list` @ `763a4c200052` (`public_suffix_list.dat`; audit vectors `tests/test_psl.txt` @ `6ca11f5`, pinned with sha256 in `packages/cookie/audit/psl/PINNED`)
