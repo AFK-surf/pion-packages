@@ -286,6 +286,14 @@ Ported algorithms, used under the MIT option of their dual licences (full MIT te
   CC0 `LAB.icc` profile shipped with hayro-interpret 0.9.0.
 - **vello_common 0.3.0, vello_cpu 0.3.0** (`linebender/vello`): Copyright 2020 the Vello Authors, Apache-2.0 OR MIT.
   Ported to `packages/sparse_strip/src/` (all files except `kurbo_*` and `libm_*`).
+- **ab_glyph_rasterizer 0.1.10** (`alexheretic/ab-glyph`): Copyright Alex Butler, derived from font-rs (Copyright
+  2015 Google Inc.), Apache-2.0 (`LICENSES/Apache-2.0.txt`). Ported to `packages/folio_render/src/glyph_raster.pion`
+  together with hayro 0.9.0's `glyph_cache.rs`. `packages/folio_render/glyph_raster_test.pion` holds glyph outline
+  coordinates taken from KaTeX_Main-Regular (KaTeX, SIL Open Font License 1.1) and LibertinusSerif-Regular
+  (Libertinus, SIL Open Font License 1.1).
+- **Rust core library 1.95.0** (`rust-lang/rust`, `library/core/src/slice/sort`): Copyright The Rust Project
+  Developers, MIT OR Apache-2.0. `slice::sort_unstable_by` (ipnsort) is ported to
+  `packages/folio_render/src/rust_sort.pion`, so that pic-scale's kernel quantization breaks ties as the Rust build does.
 - **kurbo 0.13.1** (`linebender/kurbo`): Copyright (c) 2018 Raph Levien, Copyright 2023 the Kurbo Authors,
   Apache-2.0 OR MIT. Ported to `packages/sparse_strip/src/kurbo_*.pion`.
 - **libm 0.2.16** (`rust-lang/compiler-builtins`, `libm/`): MIT; Copyright (c) 2018 Jorge Aparicio; derived from

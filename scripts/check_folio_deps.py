@@ -37,7 +37,7 @@ ALLOWED = {
     "folio_std14": {"folio_font", "base64"},
     "folio_interpret": {"folio_syntax", "folio_font"},
     "folio_text": {"folio_syntax", "folio_interpret", "folio_font"},
-    "folio_render": {"folio_syntax", "folio_interpret", "sparse_strip", "jpeg", "jpeg2000", "ccitt", "jbig2", "icc"},
+    "folio_render": {"folio_syntax", "folio_interpret", "folio_font", "folio_cmaps", "folio_std14", "sparse_strip", "jpeg", "jpeg2000", "ccitt", "jbig2", "icc"},
     "folio": {"folio_syntax", "folio_text", "folio_render"},
 }
 
