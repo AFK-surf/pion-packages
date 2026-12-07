@@ -272,6 +272,9 @@ Ported algorithms, used under the MIT option of their dual licences (full MIT te
 `LICENSES/Apache-2.0.txt`):
 - **hayro-syntax 0.9.0, hayro-interpret 0.9.0, hayro 0.9.0** (`LaurenzV/hayro`): Copyright (c) The Hayro Authors,
   Apache-2.0 OR MIT. Ported to `folio_syntax`, `folio_interpret` and `folio_render/src/renderer.pion`.
+  The W2 PDF image filters, colour conversion, masks, tint functions and drawing events in
+  `folio_render/src/{image_decode,image_color,image_pixels,pdf_function,pdf_calculator}.pion` and `folio_interpret`
+  follow the same hayro-syntax and hayro-interpret releases.
 - **vello_common 0.3.0, vello_cpu 0.3.0** (`linebender/vello`): Copyright 2020 the Vello Authors, Apache-2.0 OR MIT.
   Ported to `packages/sparse_strip/src/` (all files except `kurbo_*` and `libm_*`).
 - **kurbo 0.13.1** (`linebender/kurbo`): Copyright (c) 2018 Raph Levien, Copyright 2023 the Kurbo Authors,
