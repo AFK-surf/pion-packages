@@ -84,6 +84,15 @@ class CustomReview(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(sorted(self.verdicts()), ["expected_error", "partial"])
 
+    def test_expected_error_must_be_a_document_line(self):
+        sha = self.pdf("x.pdf", b"x", "error:open_failed:Decryption")
+        page_error = "\t".join([sha, "0", "0", "0", "-", "-", "-", "error:open_failed:Decryption"]) + "\n"
+        code, _, err = self.review(engine(page_error), engine(page_error))
+        self.assertEqual((code, self.verdicts()), (1, ["RUN_FAILED"]))
+        self.assertIn("expected a document line", err)
+        code, _, _ = self.review(engine(self.line(sha, status="error:open_failed:Decryption")), engine(page_error))
+        self.assertEqual((code, self.verdicts()), (1, ["RUN_FAILED"]))
+
     def test_input_set_is_pinned(self):
         self.pdf("a.pdf", b"a")
         self.pdf("b.pdf", b"b")

@@ -23,7 +23,7 @@ expected document error). Verdicts:
     match           expected `ok`; the whole page line equals the oracle's (size, logical size, RGBA SHA-256)
     OK_DIFFERS      Folio `ok`, but its line differs from the oracle's: a silent mismatch
     partial         expected `partial:unsupported` and reported; the oracle renders the page
-    expected_error  expected document error, reported identically by both engines
+    expected_error  expected document error, reported identically by both engines as a document line (page `-`)
     STATUS_CHANGED  a valid run whose Folio status differs from custom_expected.tsv
     RUN_FAILED      either engine broke the contract (exit status, crash, timeout, malformed, missing or extra
                     lines, wrong input hash, oracle not `ok` on a page Folio should draw); the reason is on stderr
@@ -132,6 +132,9 @@ def verdict(want, oracle, folio):
         return "RUN_FAILED", problems
     o_status, f_status = expected.status_of(o_line), expected.status_of(f_line)
     if want.startswith("error:"):
+        for who, line in (("oracle", o_line), ("folio", f_line)):
+            if field(line, 1) != expected.DOCUMENT:
+                return "RUN_FAILED", [f"{who}: {expected.status_of(line)} on page {field(line, 1)}, expected a document line"]
         if o_status == f_status == want and o_line == f_line:
             return "expected_error", []
         if o_status != want:
