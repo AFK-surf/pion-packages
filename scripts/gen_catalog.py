@@ -278,6 +278,8 @@ PACKAGE_META = {
               ["vt100", "ansi", "xterm", "terminal", "emulator", "tui", "kitty", "sgr", "终端仿真"]),
     "wasm": ("query-lang", "WebAssembly 1.0/2.0 binary decoder, streaming parser, validator and WAT disassembler",
              ["wasm", "webassembly", "binary", "validator", "wat", "module", "字节码"]),
+    "wasm_vm": ("query-lang", "WebAssembly 1.0 sandbox interpreter VM with register IR, fuel metering, memory/stack caps and host linker",
+                ["wasm", "wasm_vm", "webassembly", "vm", "interpreter", "sandbox", "fuel", "plugin", "虚拟机"]),
     "webm": ("media-graphics", "EBML/Matroska/WebM zero-copy demuxer with lacing, cues and MSE byte stream support",
              ["webm", "matroska", "mkv", "ebml", "demux", "mse", "视频"]),
     "webp": ("media-graphics", "WebP static image codec: VP8L lossless encode/decode, VP8 lossy and VP8X alpha",
