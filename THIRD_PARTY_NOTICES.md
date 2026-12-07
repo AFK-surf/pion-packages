@@ -275,13 +275,17 @@ Ported algorithms, used under the MIT option of their dual licences (full MIT te
   The W2 PDF image filters, colour conversion, masks, tint functions and drawing events in
   `folio_render/src/{image_decode,image_color,image_pixels,pdf_function,pdf_calculator}.pion` and `folio_interpret`
   follow the same hayro-syntax and hayro-interpret releases.
+  `folio_render/image_codec_test.pion` includes the Hayro JPEG 2000 four-bit codestream (same repository,
+  MIT option), the Hayro JBIG2 0.4.0 embedded symbol dictionary fixture (MIT option), and
+  `ProPhoto-v2-micro.icc` from Compact ICC Profiles (CC0 1.0 Universal), as bundled by hayro-jpeg2000.
 - **vello_common 0.3.0, vello_cpu 0.3.0** (`linebender/vello`): Copyright 2020 the Vello Authors, Apache-2.0 OR MIT.
   Ported to `packages/sparse_strip/src/` (all files except `kurbo_*` and `libm_*`).
 - **kurbo 0.13.1** (`linebender/kurbo`): Copyright (c) 2018 Raph Levien, Copyright 2023 the Kurbo Authors,
   Apache-2.0 OR MIT. Ported to `packages/sparse_strip/src/kurbo_*.pion`.
 - **libm 0.2.16** (`rust-lang/compiler-builtins`, `libm/`): MIT; Copyright (c) 2018 Jorge Aparicio; derived from
   musl libc, Copyright (c) 2005-2020 Rich Felker, et al. (MIT); `cbrt` from core-math, Copyright (c) 2021-2022
-  Alexei Sibidanov (MIT). Ported to `packages/sparse_strip/src/libm_*.pion` and `packages/folio_interpret/src/libm.pion`.
+  Alexei Sibidanov (MIT). Ported to `packages/sparse_strip/src/libm_*.pion`, `packages/folio_interpret/src/libm.pion` and
+  `packages/folio_render/src/pdf_log10.pion`.
   Several functions originate in FreeBSD msun and carry this notice, reproduced in the files that port them:
 
   > Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.

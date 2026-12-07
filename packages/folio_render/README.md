@@ -13,4 +13,7 @@ and applies Gray and RGB ICC profiles through [icc](../icc). It also resolves In
 Separation and DeviceN tint functions.
 
 This slice exposes the prepared image data and reports image, shading, and pattern events as partial when
-rendering a page. The raster paint and compositing paths are tracked in the follow-up slice.
+rendering a page. Visible text is also reported while glyph painting is pending. The raster paint and
+compositing paths are tracked in the follow-up slice. The full stage-by-stage sample comparison against
+the Rust Wasm oracle is scheduled before that slice connects the raster painter. Complete RGB ICC
+byte parity depends on the W2-ICC port of moxcms 0.8.1.
