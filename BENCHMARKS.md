@@ -4172,3 +4172,14 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41)` `--r
 | `frac_index` | 50,000 Base-62 keys (after / before / bisection) | **10.886 ms** (7.711 / 37.496) | 85.526 ms (npm `fractional-indexing@4.0.0`) | 217.72 | **2.28 MiB** / 69.01 MiB | **7.86x** |
 | `rough` | 3,000 shapes (1k CrossHatch rect + 1k Hachure ellipse + 1k curved arrow) | **10.258 ms** (9.366 / 15.430) | 108.374 ms (`node_ref` 同算法 JS 移植基线) | 3,419.45 | **1.96 MiB** / 65.37 MiB | **10.56x** |
 | `lww` | 10k `LwwMap` merge + 100k authority `merge_bytes` checks | **14.547 ms** (13.945 / 16.811) | 77.204 ms (`node_ref` 同算法 JS 移植基线) | 132.25 | **5.77 MiB** / 67.75 MiB | **5.31x** |
+## geodata v0.1.0
+
+Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41)` `--release` and `go1.24.4` via `sh packages/geodata/bench/run_bench.sh` (`--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 `8fa960ac7447282588cd6c0e1cc4b3ba2b9e27cde265bc4351dd2cb19f005e4d` verified identical). Both implementations read the same deterministic 244,856-byte (239.1 KiB) `.tgeo` v2 pack (8 GeoIP countries × 512 disjoint IPv4 intervals = 4,096 intervals; 8 GeoSite categories × 512 entries = 4,096 entries) and execute the same combined workload (`400,065` ops): 25× pack open/validation (snapshot copy, bounds, UTF-8, sortedness, and SHA3-384 digest) + 400,000 `lookup_v4` binary-search queries + 40× attribute-filtered GeoSite extractions (`cat3@cn` and `cat7@!cn`).
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs Go) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` (`--release`) | 129.639 | 117.490 | 164.168 | 324.04 | 3.25 MiB | 0.60× |
+| `go` (`go1.24.4`, `crypto/sha3`) | 77.543 | 68.430 | 86.812 | 193.83 | 6.91 MiB | 1.00× (baseline) |
+
+Note: both programs run the full open + lookup + extract sequence end-to-end without per-phase split timing; Pion uses 2.13× less peak RSS (3.25 MiB vs 6.91 MiB) and runs at 0.60× of Go on total wall time.
+
