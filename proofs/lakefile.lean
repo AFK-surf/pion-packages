@@ -23,6 +23,10 @@ lean_lib Masque
 lean_lib MasqueProofs
 lean_lib MlkemCore
 lean_lib MlkemProofs
+lean_lib Dns
+lean_lib DnsProofs
+lean_lib Hpke
+lean_lib HpkeProofs
 lean_lib Tls13
 lean_lib TlsProofs
 

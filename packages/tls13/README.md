@@ -88,6 +88,36 @@ CertificateVerify and Finished. Stale results have no transport effect. Close
 cancels a pending signature. The application traffic keys and exporter are
 derived at the server Finished transcript boundary.
 
+## Encrypted ClientHello
+
+`HandshakeOptions.ech` offers Encrypted ClientHello ([RFC 9849](https://www.rfc-editor.org/rfc/rfc9849)) on `TlsClient`. The server name is encrypted to the server's ECH key, and the visible ClientHello names only the public name of the configuration.
+
+```pion
+let options = tls13::HandshakeOptions::{
+  ..tls13::HandshakeOptions::default(),
+  ech: Some(tls13::EchOptions::{
+    config_list: ech_config_list,       // `ech` of the HTTPS record, see packages/dns
+    ech_inner_random: fresh_random_32,
+    ech_hpke_sk: fresh_x25519_key_32,
+  }),
+}
+```
+
+Both random values must be fresh and independent of everything in `ClientEntropy`. `TlsClient::new` fails with `InvalidState` when they repeat a value from there, and when the list has no configuration the client supports. It never falls back to a plain ClientHello.
+
+- **Hello**: the visible ClientHelloOuter holds the public name and the standard slots that do not depend on the server, such as `key_share`, `supported_groups`, `signature_algorithms`, `supported_versions` and `psk_key_exchange_modes`. The inner hello references them through `ech_outer_extensions`, so the 1.2 KB hybrid key share is sent once. `server_name`, ALPN and every `Raw` extension are only in the encrypted ClientHelloInner. A `Raw` extension type has to be a 16-bit value that no other slot or ECH itself manages. Otherwise `TlsClient::new` fails.
+- **Padding**: the inner hello is padded as §6.1.3 recommends, which hides the length of the server name. The lengths of ALPN and `Raw` extensions are hidden only by rounding the whole message up to 32 bytes.
+- **HelloRetryRequest**: the second hello is sealed in the same HPKE context with an empty `enc`. The ServerHello has to confirm ECH again.
+- **Accepted**: `HandshakeInfo.ech_accepted` is true and the certificate is checked for `server_name`.
+- **Rejected**: the client completes the outer handshake for the *public name*. `VerifyChainEffect.server_name` holds that name, so verify the name in the effect rather than the one you configured. Only after the chain, host name, pins, CertificateVerify and Finished have all been verified does the call fail with `TlsError::EchRejected(configs)`. Write the bytes in `TlsFailure.alert`, which are the client's Finished and an `ech_required` alert, and close the connection.
+  - `Some(list)`: connect again to the same address with this `config_list`, with new entropy, once. A second rejection is an error.
+  - `None`: the server has securely disabled ECH for this name.
+- **Any other failure** discards the retry configurations. Do not retry without ECH, because an attacker can cause such a failure.
+
+A rejected connection sends no application data, answers a CertificateRequest with an empty Certificate without calling the signer, reads no session ticket and has no exporter. Pins of the configured server also apply to the public name, so a pinned client cannot use retry configurations unless the certificate of the public name matches too.
+
+`AlgorithmPolicy::Cnsa2` refuses ECH, because its HPKE suites use X25519 and SHA-256. `QuicTlsClient` refuses it as well. PSK and early data cannot be combined with ECH.
+
 ## Truncation and end of stream
 
 Once the server's traffic is protected (from ServerHello on), only AEAD-authenticated alerts are accepted: a plaintext alert record is `unexpected_message`. When the transport reports end of stream, call `TlsClient::transport_closed()`: it returns `Ok(())` only after the handshake completed and an authenticated `close_notify` arrived (`Output::PeerClosed`), and `Err(TlsError::UnexpectedEof)` otherwise. A `close_notify` before the handshake completes aborts it with `UnexpectedEof`.
@@ -105,7 +135,7 @@ let c = match tls13::TlsClient::new(cfg, ent) { Ok(c) => c; Err(e) => return Err
 // c.transport_closed() at end of stream (Ok only after an authenticated close_notify).
 ```
 
-Every call returns `Result[Array[Output], TlsFailure]`; a `TlsFailure` carries the `TlsError` and the (possibly empty) alert record to write before closing the transport.
+Every call returns `Result[Array[Output], TlsFailure]`; a `TlsFailure` carries the `TlsError` and the (possibly empty) records to write before closing the transport.
 
 ## QUIC v1 handshake
 
@@ -140,6 +170,10 @@ context hash the empty string. The output length can be 0–8160 bytes for
 SHA-256 or 0–12240 bytes for SHA-384. Calls fail before handshake completion
 and after `close()`, which erases the exporter master secret.
 
+## Migrating to 0.5.0
+
+`HandshakeOptions` has the new field `ech`, `HandshakeInfo` has `ech_accepted`, `ServerHello` has `ech_offset`, and `TlsError` has the case `EchRejected`. Code that builds its options from `HandshakeOptions::default()` and its entropy from a `ClientEntropy` literal compiles unchanged.
+
 ## Migrating to 0.3.0
 
 The TCP client's negotiated ALPN is available through both `client.alpn` and
@@ -153,7 +187,7 @@ the 16-bit length field fails with `InvalidState`, including during HelloRetryRe
 
 ## Formal-verification surface
 
-The framing kernels are `#verify` and extract with `pionc extract-lean --pkg tls13` (zero errors): `record_header_alert`, `record_total_len`, `u24_value`, `handshake_frame_len`, `seq_next`, `inner_type_index`, `send_fragment_limit`, `quic_crypto_error_code`.
+The framing kernels are `#verify` and extract with `pionc extract-lean --pkg tls13` (zero errors): `record_header_alert`, `record_total_len`, `u24_value`, `handshake_frame_len`, `seq_next`, `inner_type_index`, `send_fragment_limit`, `quic_crypto_error_code`, the ECHConfigList layout (`ech_config_list_ok`, `ech_layout`), the ECH transitions (`ech_after_hello`, `ech_outcome`) and `ech_padding_len`. `proofs/TlsProofs` proves the parser bounds, that only an authenticated rejection reports retry configurations, that a rejected handshake never reaches application data, and that the padded length does not depend on the server name.
 
 ## Verification
 
@@ -162,6 +196,7 @@ The framing kernels are `#verify` and extract with `pionc extract-lean --pkg tls
   `crypto/tls` for all three suites, including HelloRetryRequest with AES-128-GCM.
   Tests cover absent, empty and nonempty contexts and lengths of 0, 32, 64 and
   the negotiated hash's HKDF limit.
+- `sh packages/tls13/interop/run.sh -ech`: Encrypted ClientHello against a real Go `crypto/tls` server. It covers acceptance with all three HPKE AEADs, acceptance after HelloRetryRequest, an authenticated rejection (with and without a CertificateRequest) followed by a successful retry, and rejections by servers that cannot authenticate as the public name.
 - `packages/tls13/wasm_smoke`: rebuilds the RFC 8448 §3 ClientHello, checks the key schedule and round-trips records on all three suites (Native + `wasm32`).
 - Host names may be DNS names or IP literals (`192.0.2.7`, `2001:db8::1`, `[2001:db8::1]`); IP literals send no SNI and match IP SANs.
 

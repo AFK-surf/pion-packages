@@ -68,6 +68,10 @@ type result struct {
 	status    string
 	exported  string
 	hasExport bool
+	ech       bool
+	alert     []byte
+	// Retry configurations of an ECH rejection: hex, "-" for none, "" without a rejection.
+	retry string
 }
 
 func (p *pion) call(format string, args ...any) result {
@@ -104,6 +108,12 @@ func (p *pion) call(format string, args ...any) result {
 			r.connected = line[10:]
 		case strings.HasPrefix(line, "EXPORT "):
 			r.exported, r.hasExport = line[7:], true
+		case line == "ECH accepted":
+			r.ech = true
+		case strings.HasPrefix(line, "ALERT "):
+			r.alert = mustHex(line[6:])
+		case strings.HasPrefix(line, "RETRY "):
+			r.retry = line[6:]
 		case strings.HasPrefix(line, "END "):
 			r.status = line[4:]
 		}
@@ -392,12 +402,16 @@ func describe(h [][2]int) string {
 
 func main() {
 	flag.StringVar(&pionBin, "pion", "", "path to the built tls13_interop Pion program")
+	ech := flag.Bool("ech", false, "run the Encrypted ClientHello cases instead")
 	flag.Parse()
 	if pionBin == "" {
 		fmt.Fprintln(os.Stderr, "usage: -pion <binary>")
 		os.Exit(2)
 	}
 	fmt.Println(runtime.Version())
+	if *ech {
+		os.Exit(echCases())
+	}
 	pki := newPKI()
 	cases := []hcase{
 		{name: "go default server (X25519MLKEM768 enabled), pion default client", mode: "hybrid", group: 0x11EC},

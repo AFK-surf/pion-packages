@@ -14,9 +14,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # Extract dependents before dependencies so that full libraries replace partial extracts.
-packages=(wireguard noise disco huffman masque http3 quic tls13 netstack mlkem_core)
-proof_libs=(WireguardNoiseProofs DiscoProofs QuicProofs NetstackProofs Http3Proofs MasqueProofs MlkemProofs TlsProofs)
-extracted=(Wireguard Noise Disco Netaddr Quic Netstack Huffman Http3 Masque MlkemCore Tls13)
+packages=(wireguard noise disco huffman masque http3 quic tls13 hpke dns netstack mlkem_core)
+proof_libs=(WireguardNoiseProofs DiscoProofs QuicProofs NetstackProofs Http3Proofs MasqueProofs MlkemProofs HpkeProofs DnsProofs TlsProofs)
+extracted=(Wireguard Noise Disco Netaddr Quic Netstack Huffman Http3 Masque MlkemCore Hpke Dns Tls13)
 
 mkdir -p "$work/.deps" "$work/.lake"
 ln -s "$aeneas_source/backends/lean" "$work/.deps/aeneas"
@@ -89,7 +89,17 @@ required = {
         "verify_policy_conjunction", "signer_follows_server_authentication",
         "signer_rejects_stale_generation", "signer_requires_pending_request",
         "signer_requires_binding",
+        "ech_config_list_bounds", "ech_layout_bounds", "ech_rejection_is_final",
+        "ech_acceptance_is_confirmed", "ech_retry_needs_second_confirmation",
+        "ech_retry_configs_authenticated", "ech_rejected_never_connects",
+        "ech_connect_requires_authentication", "ech_offer_connects_only_confirmed",
+        "ech_padding_block", "ech_padding_hides_name",
     },
+    "HpkeProofs": {
+        "sequence_step", "sequence_stops", "sequence_unique", "nonce_injective",
+        "labeled_input_exact", "labeled_input_bounded",
+    },
+    "DnsProofs": {"svc_params_bounds", "min_ttl_bounds", "recognized_keys"},
     "MlkemProofs": {"layout_768", "layout_1024", "layout_bounds", "select_candidate", "select_rejection"},
     "WireguardNoiseProofs": set("""
         no_double_accept fresh_accept unmarked_accept replay_cap replay_age tai64n_transitive

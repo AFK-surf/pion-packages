@@ -113,6 +113,39 @@ theorem i32_band_small (x m : I32) (hm : m.bv.toNat < 2147483648) :
   change (Pion.I32.band x m).val = (x.bv &&& m.bv).toNat at hv
   omega
 
+theorem byte_val (b : U8) : (Pion.U8.to_int b).val = b.val ∧ b.val < 256 := by
+  have h : b.bv.toNat < 256 := b.bv.isLt
+  have hn : (Pion.U8.to_int b).bv.toNat = b.bv.toNat := by
+    show (b.bv.setWidth 32).toNat = b.bv.toNat
+    rw [BitVec.toNat_setWidth]
+    exact Nat.mod_eq_of_lt (by simp only [Nat.reducePow]; omega)
+  exact ⟨by rw [i32_val_of_small _ (by omega), hn]; rfl, h⟩
+
+theorem Spec.of_wp {r : Result α} {p : α → Prop} (h : WP.spec r p) : Spec r p := by
+  cases r with
+  | ret a => exact ⟨a, rfl, (WP.spec_ok a).mp h⟩
+  | vis e k => exact ((WP.spec_vis e k).mp h).elim
+  | div => exact (WP.spec_div.mp h).elim
+
+/-- The remainder of a non-negative `Int` by a positive one never fails. -/
+theorem i32_rem (x y : I32) (hx : 0 ≤ x.val) (hy : 0 < y.val) :
+    Spec (Pion.I32.rem x y) (fun z => z.val = x.val % y.val) :=
+  (Spec.of_wp (Pion.I32.rem_spec (x := x) (y := y) (by omega) (by omega))).weaken
+    (fun z hz => by rw [hz, Int.tmod_eq_emod_of_nonneg hx])
+
+/-- The big-endian 16-bit value at offset `p`. -/
+def Word (l : List U8) (p v : Nat) : Prop :=
+  ∃ a b, l[p]? = some a ∧ l[p + 1]? = some b ∧ v = a.val * 256 + b.val
+
+theorem word_unique {l : List U8} {p v w : Nat} (hv : Word l p v) (hw : Word l p w) : v = w := by
+  obtain ⟨a, b, ha, hb, rfl⟩ := hv
+  obtain ⟨c, d, hc, hd, rfl⟩ := hw
+  rw [ha] at hc
+  rw [hb] at hd
+  cases hc
+  cases hd
+  rfl
+
 theorem bytes_length_spec (b : Pion.Bytes) (h : b.val.length ≤ 2147483647) :
     Spec b.length (fun n => n.val = b.val.length) := by
   unfold Pion.Bytes.length Pion.lengthOf

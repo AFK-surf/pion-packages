@@ -1,4 +1,4 @@
-# `dns` (`v0.1.0`)
+# `dns` (`v0.2.0`)
 
 Pure Pion, zero-dependency, Sans-IO DNS wire protocol codec and domain name engine (`Native` + `Wasm32`, no `World` dependency).
 
@@ -55,6 +55,41 @@ resp.answers.push(dns::ResourceRecord::{
 })
 resp.additionals.push(dns::ResourceRecord::opt(4096, 0, 0, true, []))
 ```
+
+## HTTPS service lookup and ECH keys
+
+`Message::https_lookup(name, protocols)` applies the client rules of RFC 9460 to a decoded response. It follows the `CNAME` records of the answer section and returns the owner name, the smallest TTL involved and one of:
+
+- `Services(list)`: the compatible `ServiceMode` records by priority, each with its target, `port` and raw `ech` parameter. A record is left out when `mandatory` names a parameter this package does not decode, or when its ALPN set has nothing in common with `protocols`. `http/1.1` belongs to the set unless `no-default-alpn` is present. An empty `protocols` accepts every ALPN set.
+- `Alias(target)`: an `AliasMode` record. Query the HTTPS records of `target` next.
+- `Unavailable`: an alias to `.`.
+- `NoRecords`.
+
+`Message::https_ech(name, protocols)` reduces this to the next step of a client that wants ECH: `Alias(target, ttl)`, `Service(service, ttl)` for the best compatible record, `NoService(ttl)` or `Unavailable(ttl)`. An alias says nothing about ECH yet, so follow it before connecting. Limit the number of aliases, keep the smallest TTL, and take target, port and `ech` from the same record:
+
+```pion
+fn find_https_endpoint(world : World, host : dns::Name) -> Result[(dns::HttpsEch, dns::Name, Int64), dns::DnsError] {
+  let mut name = host
+  let mut ttl = 0x7FFFFFFFL
+  for _ in 0..<8 {
+    let response = query_https(world, name)? // your resolver, returning a decoded message
+    let step = response.https_ech(name, ["h2", "http/1.1"])?
+    let step_ttl = match step {
+      dns::HttpsEch::Alias(_, t) | dns::HttpsEch::Service(_, t) | dns::HttpsEch::NoService(t) | dns::HttpsEch::Unavailable(t) => t
+    }
+    ttl = if step_ttl < ttl { step_ttl } else { ttl }
+    match step {
+      dns::HttpsEch::Alias(target, _) => name = target
+      _ => return Ok((step, name, ttl))
+    }
+  }
+  Err(dns::DnsError::InvalidRData("too many HTTPS aliases"))
+}
+```
+
+For `Service`, connect to `service.target` and `service.port`. When `service.ech` is present, pass it to `tls13::EchOptions.config_list`. If every service of the final `https_lookup` has `ech`, a failed connection must not fall back to one without ECH (RFC 9848 §5.1). Connect without HTTPS parameters only for `NoService`, at the last name of the alias chain.
+
+An `Err` means that the response is unusable: truncated, failed, malformed, or with a broken `CNAME` chain. A client that expects ECH should not connect without it in that case.
 
 ## Verification
 

@@ -4117,3 +4117,14 @@ of 15 scenarios (all 1024 and 4096 px renders, and `integration_coat_of_arms` at
 Peak RSS (GNU `time`, one run without timing): wasm32 under Node at most 266.2 MB (Rust) vs 255.8 MB (Folio), Folio
 lower in all 15 scenarios; native at most 118.1 MB (Rust `opt-level = 3`) vs 180.9 MB (Folio), Folio higher in 9
 of 15 (the 1024 and 4096 px renders except `cropbox_rotate_2page` at 1024 px).
+
+## HPKE v0.1.0
+
+Measured on macOS arm64 (Apple M4, shared host) with `pionc 0.1.0 (arm64_apple, abi pionc-v0.41)` `--release` and `go1.27.4` via `sh packages/hpke/bench/run_bench.sh` (`--warmup 1 --rounds 5`, strictly interleaved, identical stdout SHA-256). Both programs run sender and recipient in one process with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and AES-128-GCM.
+
+| Workload | Pion median / min / p95 | Go `crypto/hpke` median / min / p95 | Per operation, Pion and Go | Peak RSS, Pion and Go | Pion vs Go |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 300 sender and recipient setups, one 512-byte message and two exports each | 104.3 / 102.5 / 105.6 ms | 29.8 / 29.2 / 30.2 ms | 347.7 µs and 99.3 µs | 2.00 and 9.58 MiB | 0.29x |
+| 2,048 messages of 16 KiB sealed and opened | 639.0 / 627.6 / 661.9 ms (52.5 MB/s) | 29.7 / 26.7 / 34.1 ms (1,129.8 MB/s) | 312.0 µs and 14.5 µs | 2.09 and 11.86 MiB | 0.05x |
+
+Pion is slower on both. The setup time is X25519 in portable Pion, and the message path is the software AES-GCM of `crypto`, while Go uses assembly and the CPU's AES instructions. ECH seals one or two short messages per connection, so the setup row is the relevant one there.

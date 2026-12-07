@@ -102,3 +102,24 @@ the conjunction of the applicable pin checks and trust-anchor verdict, that
 signing requires all three server-authentication checks, and that a signature
 result requires a pending request with the same generation, credential,
 scheme and transcript token.
+
+For Encrypted ClientHello (RFC 9849), `ech_config_list_bounds` and `ech_layout_bounds` show that the
+ECHConfigList parser returns for every input without a bounds failure, and that the entries and
+fields it accepts are complete, ordered and inside the buffer. The state theorems cover the two
+functions that decide the handshake. `ech_retry_configs_authenticated` shows that a rejection is
+reported exactly when the chain, CertificateVerify and Finished checks for the public name have all
+succeeded. `ech_rejected_never_connects` and `ech_offer_connects_only_confirmed` show that a client
+that offered ECH reaches application data only if every ServerHello and HelloRetryRequest confirmed
+it. `ech_padding_hides_name` shows that names up to `maximum_name_length` give the same padded length.
+The theorems take the results of the cryptographic checks as Boolean inputs. The tests and the Go
+interoperability cases cover how the handshake computes them.
+
+`HpkeProofs` covers the framing of RFC 9180. Each message advances the sequence number by one, the
+last number is refused, and `sequence_unique` with `nonce_injective` shows that one context never
+uses a nonce twice. `labeled_input_exact` and `labeled_input_bounded` show that the labeled HKDF
+inputs are the exact concatenation of their parts, or refused when they cannot be allocated.
+
+`DnsProofs` covers the SvcParams layout of RFC 9460. `svc_params_bounds` shows that the check returns
+for every input, and accepts only complete parameters with strictly increasing keys that fill the
+RDATA exactly. `min_ttl_bounds` bounds the TTL of a combined answer, and `recognized_keys` lists the
+parameters that can satisfy `mandatory`.

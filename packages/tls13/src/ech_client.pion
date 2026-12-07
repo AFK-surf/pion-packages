@@ -1,0 +1,375 @@
+///| RFC 9849 §6.1 client behavior: building the ClientHelloInner and ClientHelloOuter, and
+///| recognizing the server's confirmation.
+
+import "crypto"
+import "hpke"
+
+///| Encrypted ClientHello inputs. Both random values must be fresh, and independent of each other
+///| and of every value in `ClientEntropy`.
+pub struct EchOptions {
+  /// The ECHConfigList from the server's HTTPS record or from `TlsError::EchRejected`. The first
+  /// supported configuration is used. Without one, `TlsClient::new` fails.
+  config_list : Bytes
+  /// 32-byte `ClientHelloInner.random`.
+  ech_inner_random : Bytes
+  /// 32-byte X25519 private key of the HPKE encapsulation.
+  ech_hpke_sk : Bytes
+}
+
+///| The ECH offer of one connection.
+struct EchOffer {
+  public_name : String
+  config_id : Int
+  aead_id : Int
+  max_name : Int
+  enc : Bytes
+  context : hpke::SenderContext
+  inner_random : Bytes
+  mut status : EchStatus
+  /// Transcript of the inner handshake until the server chose.
+  mut transcript : StringBuilder
+  /// The outer extension of the first ClientHello, repeated after a rejecting HelloRetryRequest.
+  mut first_extension : Bytes
+  /// Retry configurations of the server. Not reported before it authenticated.
+  mut retry_configs : Option[Bytes]
+}
+
+///| The slots that also appear in the ClientHelloOuter. Their values come from the client's general
+///| TLS profile or from the server's plaintext HelloRetryRequest, not from the server it wants to
+///| reach. ALPN and raw extensions can identify the service, so they stay in the encrypted
+///| ClientHelloInner (RFC 9849 §10.5).
+fn ech_public_slot(ext : ClientExt) -> Bool {
+  match ext {
+    ClientExt::ServerName | ClientExt::Alpn | ClientExt::Padding(_) | ClientExt::Raw(_, _) => false
+    ClientExt::SupportedGroups | ClientExt::SignatureAlgorithms | ClientExt::KeyShare | ClientExt::SupportedVersions |
+    ClientExt::PskKeyExchangeModes | ClientExt::Cookie | ClientExt::RenegotiationInfo | ClientExt::SessionTicket |
+    ClientExt::EcPointFormats | ClientExt::ExtendedMasterSecret | ClientExt::StatusRequest |
+    ClientExt::SignedCertificateTimestamp | ClientExt::RecordSizeLimit(_) => true
+  }
+}
+
+///| Extension types the client builds itself or that have no place in an ECH offer. A raw extension
+///| must not stand in for one of them.
+fn ech_managed_extension(code : Int) -> Bool {
+  int_array_contains([
+    ext_server_name, ext_status_request, ext_supported_groups, ext_ec_point_formats, ext_signature_algorithms, ext_alpn,
+    ext_sct, ext_padding, ext_extended_master_secret, ext_record_size_limit, ext_session_ticket, ext_pre_shared_key,
+    ext_early_data, ext_supported_versions, ext_cookie, ext_psk_key_exchange_modes, ext_key_share, ext_renegotiation_info,
+    ext_encrypted_client_hello, ext_ech_outer_extensions,
+  ], code)
+}
+
+///| The inner hello may offer only TLS 1.3 without resumption or early data, and an extension that
+///| occurs twice could not be referenced from it.
+fn check_ech_extensions(cfg : ClientConfig) -> Result[Unit, TlsError] {
+  for ext in cfg.extension_order {
+    if ext is ClientExt::Raw(code, _) {
+      if code < 0 || code > 65535 {
+        return Err(TlsError::InvalidState("extension type " + code.to_string() + " is not a 16-bit value"))
+      }
+      if ech_managed_extension(code) {
+        return Err(TlsError::InvalidState("extension " + code.to_string() + " cannot be set as Raw together with ECH"))
+      }
+    }
+  }
+  let types = offered_extension_types(cfg)
+  for i in 0..<types.length() {
+    for j in 0..<i {
+      if types[i] == types[j] {
+        return Err(TlsError::InvalidState("ECH requires distinct extensions"))
+      }
+    }
+  }
+  if !int_array_contains(types, ext_server_name) || !int_array_contains(types, ext_supported_versions) {
+    return Err(TlsError::InvalidState("ECH requires the server_name and supported_versions extensions"))
+  }
+  Ok(())
+}
+
+///| Extension types a server that rejected ECH may answer: those of the ClientHelloOuter.
+fn ech_outer_extension_types(cfg : ClientConfig) -> Array[Int] {
+  let order = [ClientExt::ServerName]
+  for ext in cfg.extension_order {
+    if ech_public_slot(ext) {
+      order.push(ext)
+    }
+  }
+  offered_extension_types(ClientConfig::{ ..cfg, extension_order: order })
+}
+
+///| RFC 9849 §10.12.1 depends on fresh values, so a value reused from elsewhere in the handshake is
+///| a caller error.
+fn check_ech_entropy(ech : EchOptions, ent : ClientEntropy, keys : KeyShareEntropy) -> Result[Unit, TlsError] {
+  if ech.ech_inner_random.length() != 32 || ech.ech_hpke_sk.length() != 32 {
+    return Err(TlsError::InvalidState("ECH requires a 32-byte inner random and a 32-byte HPKE private key"))
+  }
+  let others = [ent.random, ent.session_id, ent.x25519_secret, ent.p256_secret]
+  for seed in [ent.mlkem_seed, keys.mlkem1024_seed] {
+    if seed.length() == 64 {
+      others.push(seed.slice(0, 32))
+      others.push(seed.slice(32, 64))
+    }
+  }
+  let mut reused = crypto::constant_time_eq(ech.ech_inner_random, ech.ech_hpke_sk)
+  for other in others {
+    if crypto::constant_time_eq(other, ech.ech_inner_random) || crypto::constant_time_eq(other, ech.ech_hpke_sk) {
+      reused = true
+    }
+  }
+  for i in 4..<others.length() {
+    wipe_tls_bytes(others[i])
+  }
+  if reused {
+    return Err(TlsError::InvalidState("ECH random values must be independent"))
+  }
+  Ok(())
+}
+
+///| Select a configuration and encapsulate to its key.
+fn EchOffer::new(cfg : ClientConfig, ent : ClientEntropy, options : HandshakeOptions, ech : EchOptions) -> Result[EchOffer, TlsError] {
+  if options.algorithms is AlgorithmPolicy::Cnsa2 {
+    return Err(TlsError::InvalidState("ECH uses X25519 and SHA-256, which the CNSA 2.0 policy excludes"))
+  }
+  check_ech_extensions(cfg)?
+  check_ech_entropy(ech, ent, options.key_share_entropy)?
+  for config in parse_ech_config_list(ech.config_list)? {
+    let suite = match config.suite() {
+      Some(v) => v
+      None => continue
+    }
+    let info = "tls ech".to_bytes().concat(Bytes::new(1)).concat(config.raw)
+    // A key that cannot be used is the server's mistake. Try its next configuration.
+    if hpke::setup_sender(suite, config.public_key, info, ech.ech_hpke_sk) is Ok((enc, context)) {
+      return Ok(EchOffer::{
+        public_name: config.public_name,
+        config_id: config.config_id,
+        aead_id: suite.aead_id(),
+        max_name: config.maximum_name_length,
+        enc: enc,
+        context: context,
+        inner_random: owned_copy(ech.ech_inner_random),
+        status: EchStatus::Offered,
+        transcript: StringBuilder::new(),
+        first_extension: Bytes::new(0),
+        retry_configs: None,
+      })
+    }
+  }
+  Err(TlsError::InvalidState("no supported ECHConfig"))
+}
+
+///| Outer `encrypted_client_hello` body.
+fn EchOffer::extension(self : EchOffer, enc : Bytes, payload : Bytes) -> Bytes {
+  let sb = StringBuilder::with_capacity(10 + enc.length() + payload.length())
+  push_u8(sb, 0)
+  push_u16(sb, hpke::kdf_hkdf_sha256)
+  push_u16(sb, self.aead_id)
+  push_u8(sb, self.config_id)
+  push_vec16(sb, enc)
+  push_vec16(sb, payload)
+  sb.to_bytes()
+}
+
+///| The ClientHelloOuter around `extension`, which comes last.
+fn EchOffer::outer_hello(self : EchOffer, cfg : ClientConfig, ent : ClientEntropy, shares : Array[(Int, Bytes)], cookie : Bytes, extension : Bytes) -> Result[Bytes, TlsError] {
+  let order : Array[ClientExt] = []
+  for ext in cfg.extension_order {
+    if ext is ClientExt::ServerName || ech_public_slot(ext) {
+      order.push(ext)
+    }
+  }
+  order.push(ClientExt::Raw(ext_encrypted_client_hello, extension))
+  build_client_hello(ClientConfig::{ ..cfg, server_name: self.public_name, extension_order: order }, ent, shares, cookie)
+}
+
+///| Build both hellos, record the inner one and return the ClientHelloOuter. The public slots are
+///| sent once, in the outer hello, and referenced from the inner one. The rest is only in the inner.
+fn EchOffer::seal_hello(self : EchOffer, cfg : ClientConfig, ent : ClientEntropy, shares : Array[(Int, Bytes)], cookie : Bytes) -> Result[Bytes, TlsError] {
+  let inner_marker = Bytes::new(1)
+  inner_marker[0] = 1.to_byte()
+  let inner_order = [ClientExt::ServerName, ClientExt::Raw(ext_encrypted_client_hello, inner_marker)]
+  let encoded_order = [ClientExt::ServerName, ClientExt::Raw(ext_encrypted_client_hello, inner_marker)]
+  let copied = StringBuilder::new()
+  for ext in cfg.extension_order {
+    if ext is ClientExt::Alpn || ext is ClientExt::Raw(_, _) {
+      inner_order.push(ext)
+      encoded_order.push(ext)
+    }
+  }
+  for ext in cfg.extension_order {
+    if ech_public_slot(ext) && client_ext_body(ext, cfg, shares, cookie) is Some((code, _)) {
+      inner_order.push(ext)
+      push_u16(copied, code)
+    }
+  }
+  let references = StringBuilder::new()
+  push_vec8(references, copied.to_bytes())
+  encoded_order.push(ClientExt::Raw(ext_ech_outer_extensions, references.to_bytes()))
+  let inner_ent = ClientEntropy::{ ..ent, random: self.inner_random }
+  let inner = build_client_hello(ClientConfig::{ ..cfg, extension_order: inner_order }, inner_ent, shares, cookie)?
+  let compressed = build_client_hello(
+    ClientConfig::{ ..cfg, extension_order: encoded_order }, ClientEntropy::{ ..inner_ent, session_id: Bytes::new(0) }, shares, cookie,
+  )?
+  let body_len = compressed.length() - 4
+  let name_len = if cfg.server_name.length() == 0 || is_ip_literal(cfg.server_name) { -1 } else { cfg.server_name.length() }
+  let encoded = Bytes::new(body_len + ech_padding_len(body_len, name_len, self.max_name))
+  compressed.blit_to(encoded, 4, 0, body_len)
+
+  // The associated data is the outer hello with a zero payload of the final length.
+  let first = self.status is EchStatus::Offered
+  let enc = if first { self.enc } else { Bytes::new(0) }
+  let payload_len = encoded.length() + hpke::tag_len
+  let outer = self.outer_hello(cfg, ent, shares, cookie, self.extension(enc, Bytes::new(payload_len)))?
+  let sealed = self.context.seal(outer.slice(4, outer.length()), encoded)
+  wipe_tls_bytes(compressed)
+  wipe_tls_bytes(encoded)
+  let payload = match sealed {
+    Ok(v) => v
+    Err(e) => return Err(TlsError::InternalError(hpke::hpke_error_message(e)))
+  }
+  payload.blit_to(outer, 0, outer.length() - payload_len, payload_len)
+  if first {
+    self.first_extension = self.extension(enc, payload)
+  }
+  self.transcript.write_bytes(inner)
+  Ok(outer)
+}
+
+///| `HKDF-Expand-Label(HKDF-Extract(0, ClientHelloInner.random), label, Hash(transcript), 8)`.
+fn ech_confirmation(h : HashAlg, inner_random : Bytes, label : String, transcript : Bytes) -> Bytes {
+  let prk = hkdf_extract(h, Bytes::new(0), inner_random)
+  let out = hkdf_expand_label(h, prk, label, hash_bytes(h, transcript), 8)
+  wipe_tls_bytes(prk)
+  out
+}
+
+///| Whether the 8 bytes at `offset` of the hello `raw` confirm ECH. The transcript so far is
+///| followed by the hello with those bytes set to zero.
+fn EchOffer::confirmed(self : EchOffer, h : HashAlg, label : String, raw : Bytes, offset : Int) -> Bool {
+  let blank = owned_copy(raw)
+  for i in 0..<8 {
+    blank[offset + i] = 0.to_byte()
+  }
+  let expected = ech_confirmation(h, self.inner_random, label, self.transcript.to_bytes().concat(blank))
+  crypto::constant_time_eq(expected, raw.slice(offset, offset + 8))
+}
+
+///| Erase the HPKE context and forget everything that could reach the caller.
+fn EchOffer::retire(self : EchOffer) -> Unit {
+  self.context.wipe()
+  wipe_tls_bytes(self.inner_random)
+  self.transcript = StringBuilder::new()
+  self.first_extension = Bytes::new(0)
+  self.retry_configs = None
+}
+
+///| Status of the ECH offer, `Disabled` without one.
+fn HandshakeCore::ech_status(self : HandshakeCore) -> EchStatus {
+  match self.ech {
+    Some(ech) => ech.status
+    None => EchStatus::Disabled
+  }
+}
+
+///| The name the server must authenticate: the public name once it rejected ECH.
+fn HandshakeCore::peer_name(self : HandshakeCore) -> String {
+  match self.ech {
+    Some(ech) => if ech.status is EchStatus::Rejected { ech.public_name } else { self.cfg.server_name }
+    None => self.cfg.server_name
+  }
+}
+
+///|
+fn EchOffer::advance(self : EchOffer, retry : Bool, confirmed : Bool) -> Result[Unit, TlsError] {
+  match ech_after_hello(self.status, retry, confirmed) {
+    Some(status) => {
+      self.status = status
+      Ok(())
+    }
+    None => Err(TlsError::IllegalParameter("ServerHello does not confirm ECH after HelloRetryRequest did"))
+  }
+}
+
+///| Choose between the two handshakes at the ServerHello, before any key is derived.
+fn HandshakeCore::ech_server_hello(self : HandshakeCore, raw : Bytes) -> Result[Unit, TlsError] {
+  let ech = match self.ech {
+    Some(v) => v
+    None => return Ok(())
+  }
+  if !(ech.status is EchStatus::Rejected) {
+    // `ServerHello.random[24..32]`, after the message header and legacy_version.
+    ech.advance(false, ech.confirmed(self.suite.hash, "ech accept confirmation", raw, 30))?
+  }
+  if ech.status is EchStatus::Accepted {
+    self.transcript = ech.transcript
+  }
+  ech.retire()
+  Ok(())
+}
+
+///| Update the inner handshake for a HelloRetryRequest.
+fn HandshakeCore::ech_hello_retry(self : HandshakeCore, raw : Bytes, sh : ServerHello) -> Result[Unit, TlsError] {
+  let ech = match self.ech {
+    Some(v) => v
+    None => {
+      if sh.ech_offset >= 0 {
+        return Err(TlsError::UnsupportedExtension("ECH confirmation without an ECH offer"))
+      }
+      return Ok(())
+    }
+  }
+  let h = self.suite.hash
+  let transcript = StringBuilder::new()
+  transcript.write_bytes(handshake_message(hs_message_hash, hash_bytes(h, ech.transcript.to_bytes())))
+  ech.transcript = transcript
+  let confirmed = sh.ech_offset >= 0 && ech.confirmed(h, "hrr ech accept confirmation", raw, sh.ech_offset + 4)
+  ech.advance(true, confirmed)?
+  ech.transcript.write_bytes(raw)
+  if ech.status is EchStatus::Rejected {
+    // The outer extension is repeated unchanged, so nothing is sealed again.
+    ech.context.wipe()
+  }
+  Ok(())
+}
+
+///| The next ClientHello to send. The caller appends it to the outer transcript.
+fn HandshakeCore::client_hello(self : HandshakeCore, cookie : Bytes) -> Result[Bytes, TlsError] {
+  match self.ech {
+    None => build_client_hello(self.cfg, self.ent, self.key_shares, cookie)
+    Some(ech) => if ech.status is EchStatus::Rejected {
+      ech.outer_hello(self.cfg, self.ent, self.key_shares, cookie, ech.first_extension)
+    } else {
+      ech.seal_hello(self.cfg, self.ent, self.key_shares, cookie)
+    }
+  }
+}
+
+///| Keep the retry configurations of a server that rejected ECH until it has authenticated.
+fn HandshakeCore::hold_retry_configs(self : HandshakeCore, configs : Option[Bytes]) -> Unit {
+  if self.ech is Some(ech) {
+    ech.retry_configs = configs
+  }
+}
+
+///| The client's last flight after a rejection: an empty Certificate when one was requested, and
+///| Finished. The application traffic secret only protects the alert that follows.
+fn HandshakeCore::finish_rejected(self : HandshakeCore) -> HandshakeAction {
+  let h = self.suite.hash
+  let th = self.th_server_fin
+  let mut flight = Bytes::new(0)
+  if self.cert_request is Some(request) {
+    flight = client_certificate_message(request.context, [])
+    self.append_transcript(flight)
+  }
+  let finished = handshake_message(hs_finished, hmac(h, self.client_finished_key, self.transcript_hash()))
+  let master = self.master_secret()
+  let tx = derive_secret(h, master, "c ap traffic", th)
+  wipe_tls_bytes(master)
+  let configs = match self.ech {
+    Some(ech) => ech.retry_configs
+    None => None
+  }
+  self.state = st_failed
+  self.retire_handshake_secrets()
+  HandshakeAction::EchRejected(flight.concat(finished), self.suite, tx, configs)
+}
