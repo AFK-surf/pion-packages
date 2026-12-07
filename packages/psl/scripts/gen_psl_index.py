@@ -175,6 +175,12 @@ def build_index_source(psl_data_path: str) -> str:
     blob_lit = escape_pion_bytes(blob)
 
     return (
+        "// SPDX-License-Identifier: MPL-2.0\n"
+        "// This Source Code Form is subject to the terms of the Mozilla Public\n"
+        "// License, v. 2.0. If a copy of the MPL was not distributed with this\n"
+        "// file, You can obtain one at https://mozilla.org/MPL/2.0/.\n"
+        "// Derived from Mozilla Public Suffix List (publicsuffix/list @ 763a4c200052) via src/psl_data.pion: compact reversed-label hash-trie index.\n"
+        "\n"
         "///| Compact read-only PSL reversed-label hash-trie index generated from `src/psl_data.pion`.\n"
         "///| Single flat blob: zero startup allocation, zero mutable globals, O(1) expected lookup.\n"
         "\n"

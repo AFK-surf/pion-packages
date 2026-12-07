@@ -224,7 +224,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### Mozilla Public Suffix List (`packages/psl/src/psl_data.pion`, `packages/psl/src/psl_index.pion`, `packages/cookie/audit/psl/`)
 - **Upstream**: `publicsuffix/list` @ `763a4c200052` (`public_suffix_list.dat`; audit vectors `tests/test_psl.txt` @ `6ca11f5`, pinned with sha256 in `packages/cookie/audit/psl/PINNED`)
 - **Copyright**: Mozilla Foundation and Public Suffix List contributors
-- **License**: Mozilla Public License 2.0 (MPL-2.0), https://mozilla.org/MPL/2.0/; MPL-2.0 headers are kept in each file, and the embedded rule table holds the same 10,472 rules re-sorted for O(log N) lookup (`packages/psl` is dual-licensed `MIT AND MPL-2.0`; `packages/cookie` depends on `packages/psl`)
+- **License**: Mozilla Public License 2.0 (MPL-2.0, full text in [`LICENSES/MPL-2.0.txt`](LICENSES/MPL-2.0.txt) and https://mozilla.org/MPL/2.0/); MPL-2.0 SPDX headers are kept in `packages/psl/src/psl_data.pion` and `packages/psl/src/psl_index.pion`, and the embedded rule table holds the same 10,472 rules re-sorted for O(log N) lookup (`packages/psl` is licensed `MIT AND MPL-2.0 AND Unicode-3.0`; `packages/cookie` depends on `packages/psl` and is licensed `MIT AND MPL-2.0 AND Unicode-3.0 AND BSD-3-Clause AND CC0-1.0`)
 
 ### bzip2 / libbzip2-rs (`packages/bzip2/`)
 - **Upstream**: `bzip2`/`libbzip2` by Julian R Seward; `libbzip2-rs` (`libbz2-rs-sys` 0.2.3) by Trifecta Tech Foundation (<https://github.com/trifectatechfoundation/libbzip2-rs>)
