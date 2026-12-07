@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
-const rustReference = args.includes("--rust-reference");
 const [wasm, pdf = new URL("../bench/corpus/selfmade/cropbox_rotate_2page.pdf", import.meta.url)] =
   args.filter((arg) => arg !== "--rust-reference");
 const module = new WebAssembly.Module(readFileSync(wasm));
@@ -77,12 +76,10 @@ assert.deepEqual([vector.getFloat32(9, true), vector.getFloat32(13, true)], size
 assert.equal(vector.byteLength, 17 + 160 * 360 * 4);
 assert(new Uint8Array(vector.buffer, 17).some((byte) => byte !== 255));
 
-const textRequest = renderRequest(0, 400);
-if (rustReference) {
-  assert.equal(worker.call(textRequest).getUint8(0), 1);
-} else {
-  checkError(worker, textRequest, /^partial:unsupported:.*\btext\b/);
-}
+// Text renders in both engines since W3-Text-Render.
+const text = worker.call(renderRequest(0, 400));
+assert.equal(text.getUint8(0), 1);
+assert(new Uint8Array(text.buffer, 17).some((byte) => byte !== 255));
 assert.deepEqual(worker.call(vectorRequest).buffer, vector.buffer);
 for (const [page, w, h] of [[0, 1, 0], [1, 0, 1]]) {
   const emptyRaster = worker.call(renderRequest(page, 1));
