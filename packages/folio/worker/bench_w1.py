@@ -23,7 +23,7 @@ def take_sample(engine, command, entry, page, edge, pdf, golds, args, stats_path
     run = subprocess.run(
         ["taskset", "-c", str(args.cpu), *command, "--timing", "--repeat", "3",
          "--px", str(edge), "--pages", f"{page}-{page}", str(pdf)],
-        env={**os.environ, "PION_WASM_RT": str(args.runtime), "FOLIO_WASM_STATS": str(stats_path)},
+        env={**os.environ, "PION_WASM_RT": str(args.runtime.resolve()), "FOLIO_WASM_STATS": str(stats_path)},
         capture_output=True, text=True, timeout=90,
     )
     is_cli = engine.startswith("cli_")
@@ -93,7 +93,8 @@ def main():
                         sample = take_sample(engine, engines[engine], entry, page, edge, pdf.resolve(), golds, args, stats_path)
                         if round_index > 0:
                             samples[engine].append(sample)
-                assert len({sample["stdout"] for run in samples.values() for sample in run}) == 1
+                if len({sample["stdout"] for run in samples.values() for sample in run}) != 1:
+                    raise RuntimeError(f"{name} p{page} @ {edge}, stdout differs across engines")
                 pages = [max(max(s["memory_pages"].values()) for s in samples[e]) for e in order]
                 cold = ("compile", "instantiate", "copy_in", "open", "render", "copy")
                 latency = [median_ms(samples[e], cold, 0) for e in ("rust", "worker")]
