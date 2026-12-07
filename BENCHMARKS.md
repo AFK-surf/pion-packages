@@ -4230,3 +4230,14 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41, self-
 | `path` | Mixed POSIX + Windows path ops (`join`/`normalize`/`resolve`/`relative`/`dirname`/`basename`/`extname`/`parse`/`format`) | 960,000 ops | **1592.227 ms** (1658.57 ns/op) | 2688.426 ms (`node:path`, 2800.44 ns/op) | **1.69x** | **1.64 MiB** | 64.03 MiB | `cc3aa20cd291114b` |
 
 Notes: `dmath::parse_double` (`0.04x`) trails glibc `strtod` due to its pure-Pion big-integer fallback path, and `dmath` transcendental math (`0.37x` vs C `libm -O2`) trades throughput for cross-platform bit-exact Native/Wasm32 determinism.
+
+## Updater v0.1.0
+
+Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41)` `--release` and `Node.js v24.22.1` (`node:crypto` OpenSSL + `node:zlib`) via `sh packages/updater/bench/run_bench.sh` (`--warmup 1 --rounds 5`, strictly interleaved, 1× SHA-256 per iteration on both implementations, byte-identical stdout SHA-256 verified across all implementations and rounds).
+
+| Workload | Pion median / min / p95 | Node.js median / min / p95 | Throughput / Latency (Pion vs Node) | Peak RSS (Pion vs Node) | Pion vs Node |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 Ed25519 signed manifest verifications (`sha256:8e697dce…`) | 1224.5 / 798.2 / 2315.5 ms | 736.2 / 448.0 / 1297.5 ms | 1224.5 µs/op vs 736.2 µs/op | 2.29 vs 53.60 MiB | 0.60x |
+| 50 `SFDELTA1` 256 KiB delta applies + 1× SHA-256 (`sha256:6c3f4156…`) | 1036.3 / 719.5 / 1892.5 ms | 336.0 / 212.3 / 532.8 ms | 12.65 MB/s vs 39.01 MB/s | 4.59 vs 91.61 MiB | 0.32x |
+
+Pion is slower than Node.js on both workloads because `updater` runs 100% portable pure-Pion Ed25519 (`crypto`), `flate`, and software SHA-256 without native OpenSSL/zlib/SHA-NI assembly, while using 20x–23x less peak RSS (2.29–4.59 MiB vs 53.60–91.61 MiB) and compiling identically to Wasm32.
