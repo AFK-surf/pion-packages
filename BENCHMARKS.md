@@ -4217,3 +4217,16 @@ Measured on Linux `x86_64` (`Intel Xeon Platinum 8581C`, shared host under concu
 | `psl` | `registrable_domain` × 20,000（O(log N) 只读表） | **18.192 ms** | 35.093 ms (`go_xnet` `publicsuffix` `v0.28.0`) | **1.93x** | **1.96 MiB** | 4.69 MiB | `276310b4bac4c53e...` |
 | `crypto` | AES-256-CBC + PKCS#7 加密（200 × 4 KiB = 800 KiB） | 112.858 ms (7.26 MB/s) | **27.155 ms** (30.17 MB/s, `go_stdlib` AES-NI) | 0.24x | **2.10 MiB** | 4.96 MiB | `8193e513c15c6a14...` |
 | `crypto` | AES-256-CBC + PKCS#7 解密（200 × 4 KiB = 800 KiB） | 54.961 ms (14.91 MB/s) | **20.018 ms** (40.92 MB/s, `go_stdlib` AES-NI) | 0.36x | **2.10 MiB** | 4.09 MiB | `751820286608791a...` |
+## ECO-C1: `dmath` + `ordered_collections` + `utf16` + `path` (`v0.1.0`)
+
+Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41, self-hosted)` (`--release`, `AFK-surf/pion@7a164387`), `cc -O2` (`glibc libm`), Node.js `v24.22.1`, and Python 3 via `scripts/bench_compare.py` (`--warmup 1 --rounds 5`, strictly interleaved, lightweight 32-bit unsigned checksums with zero JS `BigInt`, mandatory stdout SHA-256 verification).
+
+| Package | Workload | Input / Ops | Pion Median | Reference Median | Speedup (vs Ref) | Pion Peak RSS | Ref Peak RSS | Verified SHA-256 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `dmath` | `parse_double` (exact IEEE-754) | 50,000 ops | 1065.913 ms | 44.357 ms (`c_strtod` `-O2`) | 0.04x | 1.74 MiB | 1.64 MiB | `fcc45fbf40a1e295` |
+| `dmath` | Transcendental `sin`/`cos`/`exp`/`ln`/`pow` | 5,000,000 ops | 507.030 ms (101.41 ns/op) | 189.944 ms (`c_libm` `-O2 -lm`, 37.99 ns/op) | 0.37x | 1.70 MiB | 1.98 MiB | `13eae843a7f6543c` |
+| `ordered_collections` | `OrderedMap` 100k ins/get + 25k upd/del + 10k ins + iter | 260,000 ops | **320.557 ms** | 1220.883 ms (`node_map`) / 673.992 ms (`python_dict`) | **3.81x** vs Node / **2.10x** vs Python | **12.66 MiB** | 81.95 MiB / 23.87 MiB | `7672f8f6c80e2db4` |
+| `utf16` | UTF-16 code-unit decode + UTF-8/UTF-16 offset map | 5,824,000 B | **664.831 ms** (8.76 MB/s) | 2178.259 ms (`node_utf16`, 2.67 MB/s) | **3.28x** | **1.74 MiB** | 58.12 MiB | `05b2a7e27557b81a` |
+| `path` | Mixed POSIX + Windows path ops (`join`/`normalize`/`resolve`/`relative`/`dirname`/`basename`/`extname`/`parse`/`format`) | 960,000 ops | **1592.227 ms** (1658.57 ns/op) | 2688.426 ms (`node:path`, 2800.44 ns/op) | **1.69x** | **1.64 MiB** | 64.03 MiB | `cc3aa20cd291114b` |
+
+Notes: `dmath::parse_double` (`0.04x`) trails glibc `strtod` due to its pure-Pion big-integer fallback path, and `dmath` transcendental math (`0.37x` vs C `libm -O2`) trades throughput for cross-platform bit-exact Native/Wasm32 determinism.
