@@ -278,6 +278,8 @@ Ported algorithms, used under the MIT option of their dual licences (full MIT te
   `folio_render/image_codec_test.pion` includes the Hayro JPEG 2000 four-bit codestream (same repository,
   MIT option), the Hayro JBIG2 0.4.0 embedded symbol dictionary fixture (MIT option), and
   `ProPhoto-v2-micro.icc` from Compact ICC Profiles (CC0 1.0 Universal), as bundled by hayro-jpeg2000.
+  The W2 shading and compositing code in `folio_render/src/shading*.pion` and
+  `folio_interpret/src/compositing.pion` follows the same hayro-interpret release.
 - **vello_common 0.3.0, vello_cpu 0.3.0** (`linebender/vello`): Copyright 2020 the Vello Authors, Apache-2.0 OR MIT.
   Ported to `packages/sparse_strip/src/` (all files except `kurbo_*` and `libm_*`).
 - **kurbo 0.13.1** (`linebender/kurbo`): Copyright (c) 2018 Raph Levien, Copyright 2023 the Kurbo Authors,
@@ -325,3 +327,36 @@ Ported algorithms and data, used under the MIT option of their dual licences whe
   `FoxitSans.pfb` (the Foxit/PDFium licence below). The fonts are unmodified and used only as test data.
 - **pdftext** (`AFK-surf/invar` `packages/pdftext`, MIT): the selection model (reading order, words, rects) ported to
   `packages/folio_text/src/selection.pion`.
+
+### pic-scale 0.7.14 (`packages/folio_render/src/image_resample.pion`)
+
+The Hermite resampling port follows [pic-scale](https://github.com/awxkee/pic-scale), BSD-3-Clause.
+
+```text
+Copyright (c) Radzivon Bartoshyk. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1.  Redistributions of source code must retain the above copyright notice, this
+    list of conditions and the following disclaimer.
+
+2.  Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+
+3.  Neither the name of the copyright holder nor the names of its
+    contributors may be used to endorse or promote products derived from
+    this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
