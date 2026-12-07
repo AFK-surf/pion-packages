@@ -10,7 +10,8 @@ pub extern "C" fn alloc(n: usize) -> *mut u8 {
 
 /// Mirrors hayro-interpret 0.9.0 `color/icc.rs`: sRGB destination, default options, 8-bit transforms.
 /// mode 0: `convert` (create_transform_8bit to Layout::Rgb); 1: `convert_in_place` (RGB only);
-/// 2: mode 0 after overriding `white_point` the way `color/lab.rs` does; 3: gray `to_luma`.
+/// 2: mode 0 after overriding `white_point` the way `color/lab.rs` does; 3: gray `to_luma`;
+/// 4: `hayro` (for n == 3, try `create_in_place_transform_8bit`, fall back to `create_transform_8bit`).
 #[no_mangle]
 pub unsafe extern "C" fn run(pp: *const u8, pl: usize, n: u32, mode: u32, ip: *const u8, il: usize, op: *mut u8) -> i32 {
     let profile = std::slice::from_raw_parts(pp, pl);
@@ -61,6 +62,27 @@ pub unsafe extern "C" fn run(pp: *const u8, pl: usize, n: u32, mode: u32, ip: *c
             return -4;
         }
         return px as i32;
+    }
+    if mode == 4 {
+        if n == 3 {
+            if let Ok(t) = src.create_in_place_transform_8bit(layout, &dest, TransformOptions::default()) {
+                let out = std::slice::from_raw_parts_mut(op, px * 3);
+                out.copy_from_slice(&input[..px * 3]);
+                if t.transform(out).is_err() {
+                    return -4;
+                }
+                return (px * 3) as i32;
+            }
+        }
+        let t = match src.create_transform_8bit(layout, &dest, Layout::Rgb, TransformOptions::default()) {
+            Ok(t) => t,
+            Err(_) => return -3,
+        };
+        let out = std::slice::from_raw_parts_mut(op, px * 3);
+        if t.transform(input, out).is_err() {
+            return -4;
+        }
+        return (px * 3) as i32;
     }
     let t = match src.create_transform_8bit(layout, &dest, Layout::Rgb, TransformOptions::default()) {
         Ok(t) => t,
