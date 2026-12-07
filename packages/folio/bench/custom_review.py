@@ -9,23 +9,30 @@ Builds into --out (outside the repository): `folio-cli.wasm` with PIONC, and the
 the PDFs are fetched by a sparse, blob-filtered clone of https://github.com/LaurenzV/hayro at the commit pinned in
 corpus/README.md into --out/hayro.
 
+`custom_expected.tsv` pins the input: the exact file set, every file's SHA-256 and Folio's expected status
+(`ok`, `partial:unsupported` or a document-level `error:` such as the password files). Any other file set or content
+fails before anything is built.
+
 Writes --out/custom.tsv, one row per PDF and size:
 
     file  px  oracle_status  folio_status  oracle_sha256  folio_sha256  verdict
 
-and prints the counts per verdict. Verdicts:
-    match         Folio `ok`, same size and RGBA SHA-256 as the oracle
-    OK_DIFFERS    Folio `ok`, different size or pixels: a silent mismatch
-    partial_same  Folio `partial:unsupported`, pixels nevertheless equal
-    partial       Folio `partial:unsupported`, pixels differ (the page reports what it could not draw)
-    both_error    neither engine renders the page
-    folio_error   only Folio fails (an error status, a crash or a timeout)
-    oracle_error  only the oracle fails
-Exit status 1 when any row is OK_DIFFERS. Zero dependencies (Python 3.8+).
+and prints the counts per verdict. Each engine's run is checked like the corpus drivers' (expected.py): exit status
+0, only well-formed eight-field page lines of the input's SHA-256, exactly page 0 (or exactly one document line for an
+expected document error). Verdicts:
+    match           expected `ok`; the whole page line equals the oracle's (size, logical size, RGBA SHA-256)
+    OK_DIFFERS      Folio `ok`, but its line differs from the oracle's: a silent mismatch
+    partial         expected `partial:unsupported` and reported; the oracle renders the page
+    expected_error  expected document error, reported identically by both engines
+    STATUS_CHANGED  a valid run whose Folio status differs from custom_expected.tsv
+    RUN_FAILED      either engine broke the contract (exit status, crash, timeout, malformed, missing or extra
+                    lines, wrong input hash, oracle not `ok` on a page Folio should draw); the reason is on stderr
+Exit status 1 unless every row is match, partial or expected_error. Zero dependencies (Python 3.8+).
 """
 import argparse
 import collections
 import concurrent.futures
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -33,9 +40,13 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE))
+import expected  # noqa: E402
+
+EXPECTED = HERE / "custom_expected.tsv"
 HAYRO_URL = "https://github.com/LaurenzV/hayro"
 HAYRO_COMMIT = "3f3825c3e50bb41ed6ec6c3f4b6007978bd13def"
-FIELDS = 8
+GOOD = ("match", "partial", "expected_error")
 
 
 def fetch_hayro(dest):
@@ -67,33 +78,78 @@ def build(args):
     return [node, args.pion_wasm_rt, str(folio)], [node, str(HERE / "rust-oracle" / "run_wasm.mjs"), str(oracle)]
 
 
-def first_page(command, path, px, timeout):
-    """(status, width, height, sha) of page 0; a crash or a timeout is an error status."""
+def load_expected(path=None):
+    """{file name: (sha256, expected Folio status)}; a repeated name or a bad status is an error."""
+    path = path or EXPECTED
+    table = {}
+    for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), start=1):
+        if not line or line.startswith("#"):
+            continue
+        name, sha, status = line.split("\t")
+        if name in table or not expected.HEX64.match(sha) or not expected.STATUS.match(status):
+            raise ValueError(f"{path.name}:{number}: bad or repeated row")
+        table[name] = (sha, status)
+    return table
+
+
+def check_inputs(directory, table):
+    """Problems of the PDF set under `directory` against the pinned table: missing, extra or changed files."""
+    found = {path.name: path for path in directory.glob("*.pdf")}
+    problems = [f"missing {name}" for name in sorted(set(table) - set(found))]
+    problems += [f"unexpected {name}" for name in sorted(set(found) - set(table))]
+    for name in sorted(set(table) & set(found)):
+        if hashlib.sha256(found[name].read_bytes()).hexdigest() != table[name][0]:
+            problems.append(f"{name}: SHA-256 differs from {EXPECTED.name}")
+    return problems
+
+
+def first_page(command, path, sha, px, timeout):
+    """(page line or None, problems) of one engine run on page 0, checked like the corpus drivers'."""
     try:
         proc = subprocess.run([*command, "--px", str(px), "--pages", "0", str(path)], capture_output=True,
                               timeout=timeout)
     except subprocess.TimeoutExpired:
-        return ("error:timeout", "-", "-", "-")
-    lines = [line for line in proc.stdout.decode("utf-8", "replace").split("\n") if line]
-    if not lines:
-        return (f"error:crash:exit{proc.returncode}", "-", "-", "-")
-    fields = lines[0].split("\t")
-    if len(fields) != FIELDS:
-        return ("error:malformed", "-", "-", "-")
-    return (fields[7], fields[2], fields[3], fields[6])
+        return None, ["timeout"]
+    except OSError as error:
+        return None, [f"cannot start: {type(error).__name__}"]
+    problems = [] if proc.returncode == 0 else [f"exit status {proc.returncode}"]
+    lines, found = expected.parse_page_lines(proc.stdout.decode("utf-8", "replace"), sha)
+    problems += found
+    if len(lines) != 1 or not (set(lines) <= {0, expected.DOCUMENT}):
+        problems.append(f"expected one line for page 0, got pages {sorted(map(str, lines))}")
+        return None, problems
+    (key, line), = lines.items()
+    if key == expected.DOCUMENT and not expected.status_of(line).startswith("error:"):
+        problems.append(f"document line with status {expected.status_of(line)}")
+    return line, problems
 
 
-def verdict(oracle, folio):
-    o_ok = oracle[0] == "ok"
-    if folio[0] == "ok":
-        if not o_ok:
-            return "OK_DIFFERS"
-        return "match" if folio[1:] == oracle[1:] else "OK_DIFFERS"
-    if folio[0].startswith("partial"):
-        if not o_ok:
-            return "oracle_error"
-        return "partial_same" if folio[1:] == oracle[1:] else "partial"
-    return "both_error" if not o_ok else "folio_error"
+def verdict(want, oracle, folio):
+    """(verdict, problems) of one PDF and size from the two checked runs."""
+    (o_line, o_problems), (f_line, f_problems) = oracle, folio
+    problems = [f"oracle: {p}" for p in o_problems] + [f"folio: {p}" for p in f_problems]
+    if problems:
+        return "RUN_FAILED", problems
+    o_status, f_status = expected.status_of(o_line), expected.status_of(f_line)
+    if want.startswith("error:"):
+        if o_status == f_status == want and o_line == f_line:
+            return "expected_error", []
+        if o_status != want:
+            return "RUN_FAILED", [f"oracle: status {o_status}, expected {want}"]
+        return "STATUS_CHANGED", [f"folio: status {f_status}, expected {want}"]
+    if o_status != "ok":
+        return "RUN_FAILED", [f"oracle: status {o_status}, expected ok"]
+    if f_status == "ok":
+        if f_line != o_line:
+            return "OK_DIFFERS", ["folio: ok but its page line differs from the oracle's"]
+        return ("match", []) if want == "ok" else ("STATUS_CHANGED", [f"folio: ok, expected {want}"])
+    if f_status == want:
+        return "partial", []
+    return "STATUS_CHANGED", [f"folio: status {f_status}, expected {want}"]
+
+
+def field(line, index):
+    return line.split("\t")[index] if line else "-"
 
 
 def main():
@@ -122,35 +178,40 @@ def main():
     hayro = args.hayro.resolve() if args.hayro else args.out / "hayro"
     if not args.hayro:
         fetch_hayro(hayro)
-    pdfs = sorted((hayro / "tests" / "pdfs" / "custom").glob("*.pdf"))
-    if not pdfs:
-        parser.exit(1, f"no PDFs under {hayro}/tests/pdfs/custom\n")
+    table = load_expected()
+    directory = hayro / "tests" / "pdfs" / "custom"
+    problems = check_inputs(directory, table)
+    if problems:
+        parser.exit(1, f"{directory}: not the pinned input set ({len(problems)} problems):\n  "
+                    + "\n  ".join(problems[:20]) + "\n")
     folio, oracle = build(args)
 
-    jobs = [(pdf, px) for pdf in pdfs for px in sizes]
+    jobs = [(name, px) for name in sorted(table) for px in sizes]
 
     def run(job):
-        pdf, px = job
-        return pdf, px, first_page(oracle, pdf, px, args.timeout), first_page(folio, pdf, px, args.timeout)
+        name, px = job
+        path, sha = directory / name, table[name][0]
+        return name, px, first_page(oracle, path, sha, px, args.timeout), first_page(folio, path, sha, px, args.timeout)
 
     counts = collections.defaultdict(collections.Counter)
-    rows = []
+    rows, failures = [], []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        for pdf, px, o, f in pool.map(run, jobs):
-            v = verdict(o, f)
+        for name, px, o, f in pool.map(run, jobs):
+            v, why = verdict(table[name][1], o, f)
             counts[px][v] += 1
-            rows.append((pdf.name, px, o[0], f[0], o[3], f[3], v))
+            failures += [f"{name} at {px}: {p}" for p in why]
+            rows.append((name, px, field(o[0], 7), field(f[0], 7), field(o[0], 6), field(f[0], 6), v))
     with (args.out / "custom.tsv").open("w", encoding="utf-8") as out:
         print("file\tpx\toracle_status\tfolio_status\toracle_sha256\tfolio_sha256\tverdict", file=out)
         for row in rows:
             print(*row, sep="\t", file=out)
-    print(f"{len(pdfs)} PDFs, first page")
+    print(f"{len(table)} PDFs, first page")
     for px in sizes:
         print(px, " ".join(f"{k}={v}" for k, v in sorted(counts[px].items())))
     print(args.out / "custom.tsv")
-    bad = sum(c["OK_DIFFERS"] for c in counts.values())
+    bad = sum(n for c in counts.values() for k, n in c.items() if k not in GOOD)
     if bad:
-        parser.exit(1, f"{bad} rows are ok but differ from the oracle\n")
+        parser.exit(1, "\n".join(failures) + f"\n{bad} rows are not match, partial or expected_error\n")
 
 
 if __name__ == "__main__":
