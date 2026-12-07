@@ -58,6 +58,12 @@ assert.equal(page0.getUint8(0), 1);
 assert.deepEqual([page0.getUint32(1, true), page0.getUint32(5, true)], [400, 200]);
 assert.deepEqual([page0.getFloat32(9, true), page0.getFloat32(13, true)], sizes.slice(0, 2));
 assert.equal(page0.byteLength, 17 + 400 * 200 * 4);
+for (const [page, w, h] of [[0, 1, 0], [1, 0, 1]]) {
+  const emptyRaster = worker.call(renderRequest(page, 1));
+  assert.equal(emptyRaster.getUint8(0), 1);
+  assert.deepEqual([emptyRaster.getUint32(1, true), emptyRaster.getUint32(5, true)], [w, h]);
+  assert.equal(emptyRaster.byteLength, 17);
+}
 assert(new Uint8Array(page0.buffer, 17).some((byte) => byte !== 255));
 
 checkError(worker, [1, 110, 111], /^pdf open failed: /);
