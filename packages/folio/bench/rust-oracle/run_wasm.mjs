@@ -179,6 +179,9 @@ if (opened) {
       } catch (err) {
         const cat = category(err);
         outcome = `error:${cat}`;
+        if (iter === 0 || cold.get(page) === outcome) {
+          note("memory_pages", page, iter, exp.memory.buffer.byteLength / 65536);
+        }
         if (iter === 0) line = `${fileSha}\t${page}\t0\t0\t-\t-\t-\terror:${cat}`;
         if (cat === "trap") {
           trapped = true;
