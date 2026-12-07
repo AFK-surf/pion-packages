@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate `packages/cookie/src/psl_index.pion` from `packages/cookie/src/psl_data.pion`.
+"""Generate `packages/psl/src/psl_index.pion` from `packages/psl/src/psl_data.pion`.
 
 Builds a zero-allocation, read-only reversed-label hash trie:
   - `psl_node_data`: deduplicated single-label string pool (~43 KiB)
@@ -9,8 +9,8 @@ Builds a zero-allocation, read-only reversed-label hash trie:
   - `psl_edge_hash`: 32768-slot open-addressing hash table for (parent_id, label) -> child_id
 
 Usage:
-    python3 packages/cookie/scripts/gen_psl_index.py          # regenerate src/psl_index.pion
-    python3 packages/cookie/scripts/gen_psl_index.py --check  # verify byte-for-byte match
+    python3 packages/psl/scripts/gen_psl_index.py          # regenerate src/psl_index.pion
+    python3 packages/psl/scripts/gen_psl_index.py --check  # verify byte-for-byte match
 """
 
 import os

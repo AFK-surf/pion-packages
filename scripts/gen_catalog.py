@@ -45,6 +45,8 @@ OTHER = "other"
 
 # name -> (category, summary, keywords). Keep sorted by name.
 PACKAGE_META = {
+    "argon2": ("crypto-auth", "RFC 9106 Argon2id/Argon2i/Argon2d password hashing, PHC string codec and DoS limits",
+               ["argon2", "argon2id", "argon2i", "argon2d", "kdf", "phc", "password", "rfc9106", "密码哈希"]),
     "asn1": ("data-formats", "Strict X.690 DER, PEM, X.509 v1/v3 certificates, hostname checks and PKCS#8 key encoding",
              ["asn1", "der", "pem", "x509", "certificate", "pkcs8", "oid", "证书"]),
     "avro": ("data-formats", "Apache Avro 1.11 schemas, canonical form + Rabin fingerprint, binary/JSON codec and object container files",
@@ -73,8 +75,8 @@ PACKAGE_META = {
              ["crdt", "yjs", "yata", "collaboration", "sync", "ytext", "ymap", "协同编辑"]),
     "cron": ("core-utils", "Cron expression parser and calendar scheduler with Quartz L/W/# extensions and macros",
              ["cron", "crontab", "schedule", "quartz", "timer", "next-run", "定时任务"]),
-    "crypto": ("crypto-auth", "SHA-1/2, BLAKE2s/2b/3, HMAC/HKDF, PBKDF2, scrypt, AES-GCM, XChaCha20-Poly1305, NaCl, Ed/X25519, P-256/384, RSA",
-               ["sha256", "sha512", "blake2s", "blake2b", "blake3", "aes", "aes-128", "gcm", "chacha20", "xchacha20", "xsalsa20", "nacl", "ed25519",
+    "crypto": ("crypto-auth", "SHA-1/2, BLAKE2s/2b/3, HMAC/HKDF, PBKDF2, scrypt, AES-GCM/CBC, XChaCha20-Poly1305, Ed/X25519, P-256/384, RSA",
+               ["sha256", "sha512", "blake2s", "blake2b", "blake3", "aes", "aes-128", "aes-cbc", "gcm", "chacha20", "xchacha20", "xsalsa20", "nacl", "ed25519",
                 "x25519", "p256", "p384", "ecdsa", "rsa", "rsa-pss", "pbkdf2", "scrypt", "hmac", "hkdf", "drbg", "密码学"]),
     "crypto_accel": ("crypto-auth", "AES-NI/PCLMUL and ARM AES/PMULL AES-GCM with a portable Pion fallback",
                      ["aes-gcm", "aes-ni", "pclmul", "pmull", "aead", "chacha20", "加密"]),
@@ -216,6 +218,8 @@ PACKAGE_META = {
                  ["tcp", "udp", "icmp", "ipv4", "ipv6", "tun", "sans-io"]),
     "proxy": ("web-net", "Sans-IO SOCKS5 and HTTP CONNECT/forward proxy codecs with proxy URL parsing",
               ["proxy", "socks5", "connect", "http-proxy", "tunnel", "no_proxy", "代理"]),
+    "psl": ("web-net", "Mozilla Public Suffix List (ICANN/Private, wildcards, exceptions, UTS #46, same-site) with O(log N) lookup",
+            ["psl", "public-suffix", "etld", "domain", "registrable-domain", "same-site", "uts46", "punycode", "域名"]),
     "qrcode": ("media-graphics", "ISO/IEC 18004 QR code encoder, Reed-Solomon decoder and SVG/RGBA/PGM/ASCII renderers",
                ["qrcode", "qr", "barcode", "reed-solomon", "svg", "encoder", "二维码"]),
     "regex": ("query-lang", "Linear-time regex engine (RE2/Rust syntax) with Unicode, captures and RegexSet",
@@ -262,6 +266,8 @@ PACKAGE_META = {
               ["tls", "tls13", "rfc8446", "quic", "rfc9001", "handshake", "x25519", "x25519mlkem768", "post-quantum", "ech", "rfc9849", "aes-gcm", "chacha20", "p384", "pinning", "sans-io", "加密传输"]),
     "toml": ("data-formats", "TOML v1.0.0 parser and order-preserving serializer with toml-test JSON encoding",
              ["toml", "config", "parser", "serializer", "cargo", "配置"]),
+    "totp": ("crypto-auth", "RFC 4226 HOTP, RFC 6238 TOTP (SHA-1/256/512, replay window) and otpauth:// URI codec",
+             ["totp", "hotp", "otp", "otpauth", "2fa", "mfa", "rfc4226", "rfc6238", "动态口令"]),
     "unicode_bidi": ("markup-docs", "Unicode 16 UAX #9 bidirectional algorithm: levels, reordering and mirroring",
                      ["bidi", "uax9", "rtl", "arabic", "hebrew", "unicode", "双向文本"]),
     "unicode_linebreak": ("markup-docs", "Unicode 16.0 UAX #14 line breaking with O(n) LineBreakIter and backward-anchored cursor",

@@ -261,3 +261,23 @@ python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --baseline go_stdlib \
   --warmup 1 --rounds 5 --ops 200 \
   --md-out "$OUT_DIR/bench_p384_ecdh.md" --json-out "$OUT_DIR/bench_p384_ecdh.json"
+
+echo ""
+echo "=== BENCH 22: AES-256-CBC encrypt + PKCS#7 (200 x 4 KiB = 800 KiB) ==="
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "Crypto Bench 22: AES-256-CBC encrypt (800 KiB)" \
+  --impl "pion=$BIN_DIR/pion_crypto_bench aes256_cbc_enc" \
+  --impl "go_stdlib=$BIN_DIR/go_crypto_bench aes256_cbc_enc" \
+  --baseline go_stdlib \
+  --warmup 1 --rounds 5 --bytes 819200 \
+  --md-out "$OUT_DIR/bench_aes256_cbc_enc.md" --json-out "$OUT_DIR/bench_aes256_cbc_enc.json"
+
+echo ""
+echo "=== BENCH 23: AES-256-CBC decrypt + PKCS#7 (200 x 4 KiB = 800 KiB) ==="
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "Crypto Bench 23: AES-256-CBC decrypt (800 KiB)" \
+  --impl "pion=$BIN_DIR/pion_crypto_bench aes256_cbc_dec" \
+  --impl "go_stdlib=$BIN_DIR/go_crypto_bench aes256_cbc_dec" \
+  --baseline go_stdlib \
+  --warmup 1 --rounds 5 --bytes 819200 \
+  --md-out "$OUT_DIR/bench_aes256_cbc_dec.md" --json-out "$OUT_DIR/bench_aes256_cbc_dec.json"

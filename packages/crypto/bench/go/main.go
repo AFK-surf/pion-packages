@@ -539,6 +539,76 @@ func benchP384Ecdh() int {
 	return 0
 }
 
+func benchAes256CbcEnc() int {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte((i*7 + 1) & 0xFF)
+	}
+	iv := make([]byte, 16)
+	for i := range iv {
+		iv[i] = byte((i*3 + 5) & 0xFF)
+	}
+	pt := make([]byte, 4096)
+	for i := range pt {
+		pt[i] = byte((i*13 + 2) & 0xFF)
+	}
+	var last []byte
+	for r := 0; r < 200; r++ {
+		blk, err := aes.NewCipher(key)
+		if err != nil {
+			return 1
+		}
+		padded := make([]byte, len(pt)+16)
+		copy(padded, pt)
+		for i := len(pt); i < len(padded); i++ {
+			padded[i] = 16
+		}
+		out := make([]byte, len(padded))
+		cipher.NewCBCEncrypter(blk, iv).CryptBlocks(out, padded)
+		last = out
+	}
+	h := sha256.Sum256(last)
+	fmt.Printf("aes256_cbc_enc=%x\n", h)
+	return 0
+}
+
+func benchAes256CbcDec() int {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte((i*7 + 1) & 0xFF)
+	}
+	iv := make([]byte, 16)
+	for i := range iv {
+		iv[i] = byte((i*3 + 5) & 0xFF)
+	}
+	pt := make([]byte, 4096)
+	for i := range pt {
+		pt[i] = byte((i*13 + 2) & 0xFF)
+	}
+	blk0, _ := aes.NewCipher(key)
+	padded := make([]byte, len(pt)+16)
+	copy(padded, pt)
+	for i := len(pt); i < len(padded); i++ {
+		padded[i] = 16
+	}
+	ct := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(blk0, iv).CryptBlocks(ct, padded)
+	var last []byte
+	for r := 0; r < 200; r++ {
+		blk, err := aes.NewCipher(key)
+		if err != nil {
+			return 1
+		}
+		out := make([]byte, len(ct))
+		cipher.NewCBCDecrypter(blk, iv).CryptBlocks(out, ct)
+		pad := int(out[len(out)-1])
+		last = out[:len(out)-pad]
+	}
+	h := sha256.Sum256(last)
+	fmt.Printf("aes256_cbc_dec=%x\n", h)
+	return 0
+}
+
 func main() {
 	mode := "sha256"
 	if len(os.Args) > 1 {
@@ -587,6 +657,10 @@ func main() {
 		os.Exit(benchRsaPss())
 	case "p384_ecdh":
 		os.Exit(benchP384Ecdh())
+	case "aes256_cbc_enc":
+		os.Exit(benchAes256CbcEnc())
+	case "aes256_cbc_dec":
+		os.Exit(benchAes256CbcDec())
 	default:
 		fmt.Println("usage: crypto_bench_go [sha256|sha512|hmac256|ed25519|x25519|hkdf256|chacha20|p256|aes256gcm|aes256gcm_small|p256_ecdh|p256_validate|pbkdf2_sha256|scrypt|blake2s|secretbox|nacl_box|xchacha20|aes256gcm_key_inplace|rsa_pss|p384_ecdh]")
 		os.Exit(1)
