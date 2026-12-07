@@ -25,7 +25,7 @@ Extracting & running real PDF ICCs:
       python3 packages/icc/audit/moxcms08_oracle/verify_w3_parity.py --from-folio-corpus --extra-pdf /tmp/issue_missing_jpeg_image.pdf --require-real-pdf-iccs
   - 4-profile extended real ICC set (adds `color_space_icc_same_dict` `624fa921` + `ProPhoto-v2-micro.icc` `00b0ac58`):
       curl -fsSL https://raw.githubusercontent.com/LaurenzV/hayro/3f3825c3e50bb41ed6ec6c3f4b6007978bd13def/tests/pdfs/custom/color_space_icc_same_dict.pdf -o /tmp/color_space_icc_same_dict.pdf
-      curl -fsSL https://raw.githubusercontent.com/LaurenzV/hayro/3f3825c3e50bb41ed6ec6c3f4b6007978bd13def/tests/assets/ProPhoto-v2-micro.icc -o /tmp/ProPhoto-v2-micro.icc
+      curl -fsSL https://raw.githubusercontent.com/LaurenzV/hayro/3f3825c3e50bb41ed6ec6c3f4b6007978bd13def/hayro-jpeg2000/assets/ProPhoto-v2-micro.icc -o /tmp/ProPhoto-v2-micro.icc
       python3 packages/icc/audit/moxcms08_oracle/verify_w3_parity.py --from-folio-corpus --extra-pdf /tmp/issue_missing_jpeg_image.pdf --extra-pdf /tmp/color_space_icc_same_dict.pdf --extra-icc-file /tmp/ProPhoto-v2-micro.icc --require-extended-iccs
   - Or from any pre-extracted ICC directory:
       python3 packages/icc/audit/moxcms08_oracle/verify_w3_parity.py --extra-icc-dir /path/to/iccs [--require-real-pdf-iccs | --require-extended-iccs]
