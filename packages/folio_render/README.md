@@ -9,11 +9,13 @@ pixels from supported drawing events. The list identifies what the renderer skip
 separate opacity plane where the PDF supplies one. It receives image dictionaries and resources for both `Do`
 and inline images. [folio_syntax](../folio_syntax) applies byte filters such as Flate. The adapter delegates
 terminal image filters to [jpeg](../jpeg), [jpeg2000](../jpeg2000), [ccitt](../ccitt), and [jbig2](../jbig2),
-and applies Gray and RGB ICC profiles through [icc](../icc). It also resolves Indexed palettes and evaluates
-Separation and DeviceN tint functions.
+and applies Gray, RGB, CMYK and Lab ICC profiles through the moxcms-compatible transform in [icc](../icc).
+It also resolves Indexed palettes and evaluates Separation and DeviceN tint functions.
 
-This slice exposes the prepared image data and reports image, shading, and pattern events as partial when
-rendering a page. Visible text is also reported while glyph painting is pending. The raster paint and
-compositing paths are tracked in the follow-up slice. The full stage-by-stage sample comparison against
-the Rust Wasm oracle is scheduled before that slice connects the raster painter. Complete RGB ICC
-byte parity depends on the W2-ICC port of moxcms 0.8.1.
+The page renderer draws image XObjects and inline images, image masks, transparency groups, and graphics soft
+masks. It supports the sixteen PDF blend modes, shading types 1–7, and tiling patterns. Downscaled JPEG 2000
+images use the wavelet resolution appropriate for the device transform.
+
+Pages with visible text report it as unsupported while glyph painting is pending. The frozen-corpus page and
+intermediate image comparisons against Hayro can be reproduced with
+[`w2_review.py`](../folio/bench/w2_review.py).
