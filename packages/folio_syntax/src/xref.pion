@@ -1,0 +1,904 @@
+///| Cross-reference data: classic tables, xref streams, hybrid files, `/Prev` chains, object streams and the
+///| repair scan. Port of `hayro-syntax 0.9.0` `src/xref.rs` and `src/data.rs`. Entries are resolved lazily on
+///| access; a failed lookup triggers the one-time repair scan exactly where hayro triggers it.
+///|
+///| Derived from hayro 0.9.0 (hayro-syntax, hayro-interpret), Copyright The Hayro Authors, Apache-2.0 OR MIT (see `THIRD_PARTY_NOTICES.md`).
+
+///| hayro `EntryType`.
+enum XEntry {
+  ///| An object at a byte offset of the file.
+  Normal(Int64)
+  ///| An object inside an object stream: (object number of the stream, index in it).
+  InStream(Int, Int)
+}
+
+///| A decoded object stream (hayro `ObjectStream`): member object numbers and start offsets (`-1` = unusable).
+struct ObjStm {
+  data : Bytes
+  nums : Array[Int64]
+  offs : Array[Int]
+}
+
+///| The xref table of a document (hayro `XRef` + `Data`).
+struct XRef {
+  data : Bytes
+  limits : Limits
+  mut map : Map[Int64, XEntry]
+  mut repaired : Bool
+  objstms : Map[Int64, ObjStm]
+  mut root_ref : ObjRef
+  mut pages_ref : ObjRef
+  mut limit_hit : Bool
+}
+
+///| Map key of an object identifier (object number as `u32`, generation as `i32`).
+fn ref_key(id : ObjRef) -> Int64 {
+  ((id.num.to_int64() & 0xFFFFFFFFL) << 32) | (id.gen.to_int64() & 0xFFFFFFFFL)
+}
+
+///|
+fn same_ref(a : ObjRef, b : ObjRef) -> Bool {
+  a.num == b.num && a.gen == b.gen
+}
+
+///| The object number as the `u32` hayro stores.
+fn ref_num_u32(id : ObjRef) -> Int64 {
+  id.num.to_int64() & 0xFFFFFFFFL
+}
+
+///|
+fn XRef::make(data : Bytes, map : Map[Int64, XEntry], repaired : Bool, limits : Limits) -> XRef {
+  XRef::{
+    data,
+    limits,
+    map,
+    repaired,
+    objstms: Map::new(),
+    root_ref: ObjRef::{ num: 0, gen: 0 },
+    pages_ref: ObjRef::{ num: 0, gen: 0 },
+    limit_hit: false,
+  }
+}
+
+///| hayro `XRef::get` (a fresh reader context).
+fn XRef::get(self : XRef, id : ObjRef, want : Int) -> Option[Object] {
+  self.get_with(id, Ctx::new(self), want)
+}
+
+///| hayro `XRef::get_with`.
+fn XRef::get_with(self : XRef, id : ObjRef, ctx : Ctx, want : Int) -> Option[Object] {
+  // References to undefined objects are treated as null.
+  let entry = self.map.get(ref_key(id))?
+  let was_repaired = self.repaired
+  let c = Ctx::{ xref: Some(self), in_content: false, in_objstm: ctx.in_objstm, obj: Some(id), chain: ctx.chain }
+  match entry {
+    Normal(offset) => {
+      let c2 = c.with_objstm(false)
+      let off = if offset > 2147483647L { 2147483647 } else { offset.to_int() }
+      let r = Reader::new(self.data, off)
+      match read_indirect(r, c2, want) {
+        Some((oid, obj)) =>
+        if same_ref(oid, id) {
+          return Some(obj)
+        }
+        None =>
+        // A valid object of another type is fine; only an unreadable one means the table is broken.
+        if skip_indirect(r) {
+          return None
+        }
+      }
+      self.repair_and_get(id, ctx, was_repaired, want)
+    }
+    InStream(stm_num, index) => {
+      let stm_id = ObjRef::{ num: stm_num, gen: 0 }
+      if same_ref(stm_id, id) || c.contains(id) {
+        return None
+      }
+      // An object stream cannot itself live in an object stream (ISO 32000-2, 7.5.7).
+      match self.map.get(ref_key(stm_id)) {
+        Some(Normal(_)) => ()
+        _ => return None
+      }
+      let c2 = c.push(id)
+      let os = self.object_stream(stm_id, c2)?
+      if index >= 0 && index < os.nums.length() && os.nums[index] == ref_num_u32(id) {
+        return os.get(index, c2, want)
+      }
+      self.repair_and_get(id, ctx, was_repaired, want)
+    }
+  }
+}
+
+///| hayro `repair_and_get`.
+fn XRef::repair_and_get(self : XRef, id : ObjRef, ctx : Ctx, was_repaired : Bool, want : Int) -> Option[Object] {
+  if was_repaired {
+    None
+  } else {
+    self.repair()
+    self.get_with(id, ctx, want)
+  }
+}
+
+///| hayro `XRef::repair`: replace the map by the result of the repair scan, once.
+fn XRef::repair(self : XRef) -> Unit {
+  if self.repaired {
+    return
+  }
+  let (map, _) = fallback_xref_map(self.data, self.limits)
+  self.map = map
+  self.repaired = true
+}
+
+///| hayro `Data::object_stream`: decoded once and cached by object id.
+fn XRef::object_stream(self : XRef, id : ObjRef, ctx : Ctx) -> Option[ObjStm] {
+  let key = ref_key(id)
+  if self.objstms.get(key) is Some(os) {
+    return Some(os)
+  }
+  let stream = match self.get_with(id, ctx, w_stream) {
+    Some(Stream(s)) => s
+    _ => return None
+  }
+  let os = ObjStm::new(stream, self.limits)?
+  if self.objstms.get(key) is Some(cached) {
+    return Some(cached)
+  }
+  self.objstms.set(key, os)
+  Some(os)
+}
+
+///| hayro `ObjectStream::new`.
+fn ObjStm::new(stream : Stream, limits : Limits) -> Option[ObjStm] {
+  let data = match decode_stream_data(stream, limits) {
+    Ok(d) => d
+    Err(_) => return None
+  }
+  let nums : Array[Int64] = []
+  let offs : Array[Int] = []
+  if !objstm_read_offsets(stream, data, nums, offs) {
+    nums.clear()
+    offs.clear()
+  }
+  Some(ObjStm::{ data, nums, offs })
+}
+
+///| hayro `ObjectStream::read_offsets`; `false` when it yields `None` (the offsets are then empty).
+fn objstm_read_offsets(stream : Stream, data : Bytes, nums : Array[Int64], offs : Array[Int]) -> Bool {
+  let n = match stream.dict.get_u32("N") {
+    Some(v) => v
+    None => return false
+  }
+  let first = match stream.dict.get_u32("First") {
+    Some(v) => v
+    None => return false
+  }
+  let r = Reader::new(data, 0)
+  let mut last = -1L
+  let mut i = 0L
+  let len = data.length().to_int64()
+  while i < n {
+    r.skip_ws_comments()
+    let num = match read_int_in(r, 0L, u32_max) {
+      Some(v) => v
+      None => return false
+    }
+    r.skip_ws_comments()
+    let rel = match read_int_in(r, 0L, u32_max) {
+      Some(v) => v
+      None => return false
+    }
+    // `usize` addition on the 32-bit product wraps.
+    let offset = (first + rel) & 0xFFFFFFFFL
+    if offset >= len || (last >= 0L && offset <= last) {
+      nums.push(num)
+      offs.push(-1)
+    } else {
+      let m = Reader::new(data, offset.to_int())
+      m.skip_ws_comments()
+      last = m.pos.to_int64()
+      nums.push(num)
+      offs.push(m.pos)
+    }
+    i = i + 1L
+  }
+  true
+}
+
+///| hayro `ObjectStream::get`: the member at `index`, read directly (no `N G obj` wrapper).
+fn ObjStm::get(self : ObjStm, index : Int, ctx : Ctx, want : Int) -> Option[Object] {
+  if index < 0 || index >= self.offs.length() {
+    return None
+  }
+  let off = self.offs[index]
+  if off < 0 {
+    return None
+  }
+  read_typed(Reader::new(self.data, off), ctx.with_objstm(true), want)
+}
+
+///| Errors of `root_xref` (hayro `XRefError`).
+enum XRefError {
+  Unknown
+  Encryption
+  Limit
+}
+
+///| hayro `XRefInput`: the trailer dictionary range, or the root object found by the scan.
+enum XRefInput {
+  TrailerAt(Bytes, Int, Int)
+  RootRef(ObjRef)
+}
+
+///| hayro `XRef::new`: read the trailer (twice, as hayro does), reject encryption, find `/Root` and `/Pages`.
+fn XRef::build(
+  data : Bytes,
+  map : Map[Int64, XEntry],
+  input : XRefInput,
+  repaired : Bool,
+  limits : Limits,
+) -> Result[XRef, XRefError] {
+  let xref = XRef::make(data, map, repaired, limits)
+  match input {
+    TrailerAt(buf, s, e) => {
+      let trailer = match read_dict(Reader::range(buf, s, e), Ctx::new(xref)) {
+        Some(d) => d
+        None => return Err(XRefError::Unknown)
+      }
+      // TODO(W2): decryption (hayro `crypto`). Until then an encrypted document is refused instead of
+      // producing garbage.
+      if trailer.get_dict("Encrypt") is Some(_) {
+        return Err(XRefError::Encryption)
+      }
+      let trailer2 = match read_dict(Reader::range(buf, s, e), Ctx::new(xref)) {
+        Some(d) => d
+        None => return Err(XRefError::Unknown)
+      }
+      let root_ref = match trailer2.get_ref("Root") {
+        Some(r) => r
+        None => return Err(XRefError::Unknown)
+      }
+      let root = match trailer2.get_dict("Root") {
+        Some(d) => d
+        None => return Err(XRefError::Unknown)
+      }
+      // `parse_metadata` resolves these entries; the lookups can trigger the repair scan, so they are kept.
+      if trailer2.get_dict("Info") is Some(info) {
+        for k in [
+          "CreationDate", "ModDate", "Title", "Author", "Subject", "Keywords", "Creator", "Producer",
+        ] {
+          let _ = info.get_string(k)
+        }
+      }
+      let pages_ref = match root.get_ref("Pages") {
+        Some(r) => r
+        None => return Err(XRefError::Unknown)
+      }
+      let _ = root.get_dict("OCProperties")
+      let _ = root.get_name("Version")
+      xref.root_ref = root_ref
+      xref.pages_ref = pages_ref
+    }
+    RootRef(root_id) => {
+      let root = match xref.get(root_id, w_dict) {
+        Some(Dict(d)) => d
+        _ => return Err(XRefError::Unknown)
+      }
+      let pages_ref = match root.get_ref("Pages") {
+        Some(r) => r
+        None => return Err(XRefError::Unknown)
+      }
+      xref.root_ref = root_id
+      xref.pages_ref = pages_ref
+    }
+  }
+  if xref.limit_hit {
+    return Err(XRefError::Limit)
+  }
+  Ok(xref)
+}
+
+///| hayro `find_last_xref_pos`.
+fn find_last_xref_pos(data : Bytes) -> Option[Int] {
+  let pos = findr_needle(data, data.length(), "startxref")
+  if pos < 0 {
+    return None
+  }
+  let r = Reader::new(data, pos + 9)
+  r.skip_ws_comments()
+  let v = read_int_in(r, i32_min, i32_max)?
+  if v < 0L {
+    return None
+  }
+  Some(v.to_int())
+}
+
+///| hayro `root_xref`.
+fn root_xref(data : Bytes, limits : Limits) -> Result[XRef, XRefError] {
+  let pos = match find_last_xref_pos(data) {
+    Some(p) => p
+    None => return Err(XRefError::Unknown)
+  }
+  let map : Map[Int64, XEntry] = Map::new()
+  let visited : Map[Int, Bool] = Map::new()
+  let st = XrefScan::{ data, map, visited, limits, limit_hit: false }
+  match st.populate(pos) {
+    Some((s, e)) => {
+      if st.limit_hit {
+        return Err(XRefError::Limit)
+      }
+      XRef::build(data, map, XRefInput::TrailerAt(data, s, e), false, limits)
+    }
+    None => if st.limit_hit { Err(XRefError::Limit) } else { Err(XRefError::Unknown) }
+  }
+}
+
+///| State of `populate_xref_impl`.
+struct XrefScan {
+  data : Bytes
+  map : Map[Int64, XEntry]
+  visited : Map[Int, Bool]
+  limits : Limits
+  mut limit_hit : Bool
+}
+
+///| hayro `MAX_XREF_CHAIN_DEPTH`.
+let max_xref_chain_depth : Int = 256
+
+///|
+fn XrefScan::insert(self : XrefScan, key : Int64, e : XEntry) -> Bool {
+  self.map.set(key, e)
+  if self.map.length() > self.limits.max_objects {
+    self.limit_hit = true
+    return false
+  }
+  true
+}
+
+///| hayro `populate_xref_impl_inner`: returns the trailer dictionary range.
+fn XrefScan::populate(self : XrefScan, pos : Int) -> Option[(Int, Int)] {
+  if self.visited.contains(pos) {
+    return None
+  }
+  self.visited.set(pos, true)
+  if self.visited.length() > max_xref_chain_depth {
+    return None
+  }
+  let reader = Reader::new(self.data, pos)
+  reader.skip_ws_comments()
+  let probe = Reader::new(self.data, reader.pos)
+  if read_obj_ident(probe) is Some(_) {
+    self.from_stream(reader)
+  } else {
+    self.from_table(reader)
+  }
+}
+
+///| An `i32` `/Prev` or `/XRefStm` value used as a `usize` position (`None` when it cannot be a position).
+fn pos_from_i32(v : Int) -> Option[Int] {
+  if v < 0 {
+    None
+  } else {
+    Some(v)
+  }
+}
+
+///| hayro `populate_from_xref_table`.
+fn XrefScan::from_table(self : XrefScan, reader : Reader) -> Option[(Int, Int)] {
+  let trailer = read_xref_table_trailer(Reader::new(self.data, reader.pos))?
+  reader.skip_ws()
+  if !reader.forward_tag("xref") {
+    return None
+  }
+  reader.skip_ws()
+  if trailer.get_i32("Prev") is Some(prev) {
+    let p = pos_from_i32(prev)?
+    let _ = self.populate(p)?
+  }
+  if trailer.get_i32("XRefStm") is Some(xs) {
+    let p = pos_from_i32(xs)?
+    let _ = self.populate(p)?
+  }
+  while read_subsection_header(reader) is Some((start, count)) {
+    reader.skip_ws()
+    let end = start + count
+    if end > u32_max {
+      return None
+    }
+    let mut obj = start
+    while obj < end {
+      if !reader.has(20) {
+        return None
+      }
+      let p = reader.pos
+      reader.pos = p + 20
+      let offset = parse_entry_u32(self.data, p, 10)?
+      let gen = parse_entry_u32(self.data, p + 11, 5)?
+      if gen > i32_max {
+        return None
+      }
+      if self.data[p + 17].to_int() == 110 {
+        let id = ObjRef::{ num: obj.to_int(), gen: gen.to_int() }
+        if !self.insert(ref_key(id), XEntry::Normal(offset)) {
+          return None
+        }
+      }
+      obj = obj + 1L
+    }
+  }
+  Some((trailer.start, trailer.end))
+}
+
+///| `XRefEntry::read`'s `parse_u32` over `data[p..p + n]`.
+fn parse_entry_u32(data : Bytes, p : Int, n : Int) -> Option[Int64] {
+  let mut acc = 0L
+  let mut i = 0
+  while i < n {
+    acc = acc * 10L
+    if acc > u32_max {
+      return None
+    }
+    let b = data[p + i].to_int()
+    if b < 48 || b > 57 {
+      return None
+    }
+    acc = acc + (b - 48).to_int64()
+    if acc > u32_max {
+      return None
+    }
+    i = i + 1
+  }
+  Some(acc)
+}
+
+///| hayro `SubsectionHeader::read`. Rewinds on failure.
+fn read_subsection_header(r : Reader) -> Option[(Int64, Int64)] {
+  let old = r.pos
+  r.skip_ws()
+  match read_int_in(r, 0L, u32_max) {
+    Some(start) => {
+      r.skip_ws()
+      match read_int_in(r, 0L, u32_max) {
+        Some(n) => {
+          r.skip_ws()
+          Some((start, n))
+        }
+        None => {
+          r.pos = old
+          None
+        }
+      }
+    }
+    None => {
+      r.pos = old
+      None
+    }
+  }
+}
+
+///| hayro `read_xref_table_trailer` (dummy context: references in the trailer are not resolved here).
+fn read_xref_table_trailer(reader : Reader) -> Option[Dict] {
+  reader.skip_ws()
+  if !reader.forward_tag("xref") {
+    return None
+  }
+  reader.skip_ws()
+  while read_subsection_header(reader) is Some((_, n)) {
+    let len = 20L * n
+    let np = reader.pos.to_int64() + len
+    if np > u32_max {
+      return None
+    }
+    reader.pos = if np > 2147483647L { 2147483647 } else { np.to_int() }
+  }
+  reader.skip_ws()
+  if !reader.forward_tag("trailer") {
+    return None
+  }
+  reader.skip_ws()
+  read_dict(reader, dummy_ctx)
+}
+
+///| hayro `populate_from_xref_stream`.
+fn XrefScan::from_stream(self : XrefScan, reader : Reader) -> Option[(Int, Int)] {
+  let stream = match read_indirect(reader, dummy_ctx, w_stream) {
+    Some((_, Stream(s))) => s
+    _ => return None
+  }
+  let dict = stream.dict
+  if dict.get_i32("Prev") is Some(prev) {
+    let p = pos_from_i32(prev)?
+    let _ = self.populate(p)?
+  }
+  let size = dict.get_u32("Size")?
+  let w = dict.get_array("W")?
+  let wi = w.iter()
+  let f1 = wi.next_int_want(w_u8)?.to_int()
+  let f2 = wi.next_int_want(w_u8)?.to_int()
+  let f3 = wi.next_int_want(w_u8)?.to_int()
+  if wi.next_int_want(w_u8) is Some(_) {
+    return None
+  }
+  if f2 == 0 || f2 > 8 {
+    return None
+  }
+  let xdata = match decode_stream_data(stream, self.limits) {
+    Ok(d) => d
+    Err(_) => return None
+  }
+  let xr = Reader::new(xdata, 0)
+  match dict.get_array("Index") {
+    Some(arr) => {
+      let it = arr.iter()
+      while next_u32_pair(it) is Some((start, n)) {
+        if !self.subsection(xr, start, n, f1, f2, f3) {
+          return None
+        }
+      }
+    }
+    None =>
+    if !self.subsection(xr, 0L, size, f1, f2, f3) {
+      return None
+    }
+  }
+  Some((dict.start, dict.end))
+}
+
+///| `FlexArrayIter::next::<(u32, u32)>`: a pair of (resolved) `u32` items. A reference standing for the whole
+///| pair is not supported and ends the iteration.
+fn next_u32_pair(it : ArrayIter) -> Option[(Int64, Int64)] {
+  let r = it.r
+  r.skip_ws_comments()
+  if r.at_end() {
+    return None
+  }
+  if read_objref(r) is Some(_) {
+    return None
+  }
+  let old = r.pos
+  r.skip_ws_comments()
+  let a = match read_maybe_ref(r, it.ctx, w_u32) {
+    Some(m) => resolve(m, it.ctx, w_u32)
+    None => None
+  }
+  let a = match a {
+    Some(Number(n)) => n.as_i64()
+    _ => {
+      r.pos = old
+      return None
+    }
+  }
+  r.skip_ws_comments()
+  let b = match read_maybe_ref(r, it.ctx, w_u32) {
+    Some(m) => resolve(m, it.ctx, w_u32)
+    None => None
+  }
+  match b {
+    Some(Number(n)) => Some((a, n.as_i64()))
+    _ => {
+      r.pos = old
+      None
+    }
+  }
+}
+
+///| hayro `xref_stream_num`.
+fn xref_stream_num(r : Reader, len : Int) -> Option[Int64] {
+  if !r.has(len) {
+    return None
+  }
+  let p = r.pos
+  r.pos = p + len
+  if len == 0 || len == 5 || len == 6 || len == 7 || len > 8 {
+    return None
+  }
+  let mut v = 0L
+  let mut i = 0
+  while i < len {
+    v = (v << 8) | r.data[p + i].to_int().to_int64()
+    i = i + 1
+  }
+  if len == 8 && (v < 0L || v > u32_max) {
+    return None
+  }
+  Some(v)
+}
+
+///| hayro `xref_stream_subsection`.
+fn XrefScan::subsection(self : XrefScan, xr : Reader, start : Int64, n : Int64, f1 : Int, f2 : Int, f3 : Int) -> Bool {
+  let mut i = 0L
+  while i < n {
+    let f_type = if f1 == 0 {
+      1
+    } else {
+      // hayro assumes a length of one byte.
+      let b = xr.read_byte()
+      if b < 0 {
+        return false
+      }
+      b
+    }
+    let obj = start + i
+    if obj > u32_max {
+      return false
+    }
+    if f_type == 0 {
+      if !xr.skip_bytes(f2 + f3) {
+        return false
+      }
+    } else if f_type == 1 {
+      let offset = match xref_stream_num(xr, f2) {
+        Some(v) => v
+        None => return false
+      }
+      let gen = if f3 > 0 {
+        match xref_stream_num(xr, f3) {
+          Some(v) => v
+          None => return false
+        }
+      } else {
+        0L
+      }
+      let id = ObjRef::{ num: obj.to_int(), gen: gen.to_int() }
+      if !self.insert(ref_key(id), XEntry::Normal(offset)) {
+        return false
+      }
+    } else if f_type == 2 {
+      let stm = match xref_stream_num(xr, f2) {
+        Some(v) => v
+        None => return false
+      }
+      let index = if f3 > 0 {
+        match xref_stream_num(xr, f3) {
+          Some(v) => v
+          None => return false
+        }
+      } else {
+        0L
+      }
+      let id = ObjRef::{ num: obj.to_int(), gen: 0 }
+      if !self.insert(ref_key(id), XEntry::InStream(stm.to_int(), index.to_int())) {
+        return false
+      }
+    } else {
+      return false
+    }
+    i = i + 1L
+  }
+  true
+}
+
+///| hayro `fallback`: build the xref from the repair scan.
+fn fallback_xref(data : Bytes, limits : Limits) -> Result[XRef, XRefError] {
+  let (map, input) = fallback_xref_map(data, limits)
+  if map.length() > limits.max_objects {
+    return Err(XRefError::Limit)
+  }
+  match input {
+    Some(i) => XRef::build(data, map, i, true, limits)
+    None => Err(XRefError::Unknown)
+  }
+}
+
+///| hayro `fallback_xref_map_inner` (with the dummy context; encrypted files are refused before they need the
+///| second, decrypting pass).
+fn fallback_xref_map(data : Bytes, limits : Limits) -> (Map[Int64, XEntry], Option[XRefInput]) {
+  let map : Map[Int64, XEntry] = Map::new()
+  let trailer_dicts : Array[Dict] = []
+  let mut root_ref : Option[ObjRef] = None
+  let mut last_obj : Option[ObjRef] = None
+  let r = Reader::new(data, 0)
+  let n = data.length()
+  while n > 0 {
+    let cur_pos = r.pos
+    let b = r.peek()
+    if b >= 48 && b <= 57 {
+      match read_obj_ident(r) {
+        Some(id) => {
+          let cl = Reader::new(data, r.pos)
+          cl.skip_ws_comments()
+          if skip_object(cl, false, 0) {
+            map.set(ref_key(id), XEntry::Normal(cur_pos.to_int64()))
+            last_obj = Some(id)
+          }
+        }
+        None => {
+          while r.pos < n && !is_white_space(r.data[r.pos].to_int()) {
+            r.pos = r.pos + 1
+          }
+        }
+      }
+    } else {
+      let probe = Reader::new(data, r.pos)
+      let probed = if r.peek_tag("<<") { read_dict(probe, dummy_ctx) } else { None }
+      match probed {
+        Some(dict) => {
+          r.pos = probe.pos
+          let has_root = dict.contains_key("Root")
+          let type_name = dict.get_name("Type")
+          if has_root || dict.contains_key("Type") {
+            if has_root {
+              trailer_dicts.push(dict)
+            }
+            match type_name {
+              Some(t) => {
+                if t.eq_str("Catalog") {
+                  root_ref = last_obj
+                }
+                if t.eq_str("ObjStm") {
+                  let after = Reader::new(data, r.pos)
+                  after.skip_ws_comments()
+                  if after.forward_tag("stream") && last_obj is Some(lo) {
+                    match read_stream(Reader::new(data, cur_pos), dummy_ctx) {
+                      Some(stream) =>
+                      match ObjStm::new(stream, limits) {
+                        Some(os) => {
+                          let mut idx = 0
+                          while idx < os.nums.length() {
+                            if os.offs[idx] >= 0 {
+                              let id = ObjRef::{ num: os.nums[idx].to_int(), gen: 0 }
+                              let k = ref_key(id)
+                              let normal = match map.get(k) {
+                                Some(Normal(_)) => true
+                                _ => false
+                              }
+                              if !normal {
+                                map.set(k, XEntry::InStream(lo.num, idx))
+                              }
+                            }
+                            idx = idx + 1
+                          }
+                        }
+                        None => ()
+                      }
+                      None => ()
+                    }
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+        }
+        None => {
+          let old_pos = r.pos
+          while r.pos < n && !is_white_space(r.data[r.pos].to_int()) {
+            r.pos = r.pos + 1
+          }
+          if r.pos == old_pos {
+            r.pos = r.pos + 1
+          }
+        }
+      }
+    }
+    if r.at_end() || map.length() > limits.max_objects {
+      break
+    }
+  }
+  // Choose the trailer by basic validation: its /Root must lead to a dictionary with /Pages.
+  let mut trailer : Option[Dict] = None
+  for dict in trailer_dicts {
+    let off = dict.find("Root")
+    if off < 0 {
+      continue
+    }
+    match read_maybe_ref(Reader::range(dict.data, off, dict.end), dict.ctx, w_dict) {
+      Some(Ref(rid)) =>
+      match map.get(ref_key(rid)) {
+        Some(Normal(o)) =>
+        if o.to_int() <= n {
+          match read_indirect(Reader::new(data, o.to_int()), dummy_ctx, w_dict) {
+            Some((_, Dict(d))) => if d.contains_key("Pages") { trailer = Some(dict) }
+            _ => ()
+          }
+        }
+        Some(InStream(stm, idx)) =>
+        match map.get(ref_key(ObjRef::{ num: stm, gen: 0 })) {
+          Some(Normal(o)) =>
+          match read_indirect(Reader::new(data, o.to_int()), dummy_ctx, w_stream) {
+            Some((_, Stream(s))) =>
+            match ObjStm::new(s, limits) {
+              Some(os) =>
+              match os.get(idx, dummy_ctx, w_dict) {
+                Some(Dict(d)) => if d.contains_key("Pages") { trailer = Some(dict) }
+                _ => ()
+              }
+              None => ()
+            }
+            _ => ()
+          }
+          _ => ()
+        }
+        None => ()
+      }
+      Some(NotRef(Dict(d))) => if d.contains_key("Pages") { trailer = Some(dict) }
+      _ => ()
+    }
+  }
+  match trailer {
+    Some(t) => (map, Some(XRefInput::TrailerAt(t.data, t.start, t.end)))
+    None =>
+    match root_ref {
+      Some(rr) => (map, Some(XRefInput::RootRef(rr)))
+      None => (map, None)
+    }
+  }
+}
+
+///| hayro `XRef::objects`: every object, in the order they appear in the file (object stream members by stream
+///| position and index); unreadable entries are skipped.
+fn XRef::objects(self : XRef) -> Array[Object] {
+  let snapshot = self.map
+  let ids : Array[Int64] = snapshot.keys()
+  let sort_keys : Array[(Int64, Int, Int)] = []
+  let mut i = 0
+  while i < ids.length() {
+    let k = ids[i]
+    let (off, idx) = match snapshot.get(k) {
+      Some(Normal(o)) => (o, 0)
+      Some(InStream(stm, index)) =>
+      match snapshot.get(ref_key(ObjRef::{ num: stm, gen: 0 })) {
+        Some(Normal(o)) => (o, index)
+        _ => (9223372036854775807L, 0)
+      }
+      None => (9223372036854775807L, 0)
+    }
+    sort_keys.push((off, idx, i))
+    i = i + 1
+  }
+  // Stable sort by (offset, index): insertion sort on a copy keeps it simple and stable.
+  let order = stable_sort_keys(sort_keys)
+  let out : Array[Object] = []
+  for e in order {
+    let k = ids[e.2]
+    let id = ObjRef::{ num: (k >> 32).to_int(), gen: (k & 0xFFFFFFFFL).to_int() }
+    if self.get_with(id, Ctx::new(self), w_any) is Some(o) {
+      out.push(o)
+    }
+  }
+  out
+}
+
+///| Stable merge sort of `(offset, index, position)` by `(offset, index)`.
+fn stable_sort_keys(a : Array[(Int64, Int, Int)]) -> Array[(Int64, Int, Int)] {
+  let n = a.length()
+  if n <= 1 {
+    return a
+  }
+  let mid = n / 2
+  let left : Array[(Int64, Int, Int)] = []
+  let right : Array[(Int64, Int, Int)] = []
+  let mut i = 0
+  while i < n {
+    if i < mid {
+      left.push(a[i])
+    } else {
+      right.push(a[i])
+    }
+    i = i + 1
+  }
+  let l = stable_sort_keys(left)
+  let rr = stable_sort_keys(right)
+  let out : Array[(Int64, Int, Int)] = []
+  let mut x = 0
+  let mut y = 0
+  while x < l.length() || y < rr.length() {
+    if y >= rr.length() {
+      out.push(l[x])
+      x = x + 1
+    } else if x >= l.length() {
+      out.push(rr[y])
+      y = y + 1
+    } else {
+      let a1 = l[x]
+      let b1 = rr[y]
+      if b1.0 < a1.0 || (b1.0 == a1.0 && b1.1 < a1.1) {
+        out.push(b1)
+        y = y + 1
+      } else {
+        out.push(a1)
+        x = x + 1
+      }
+    }
+  }
+  out
+}

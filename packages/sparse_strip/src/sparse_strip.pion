@@ -1,14 +1,21 @@
-///| A CPU sparse-strip rasterizer for 2D vector paths.
-///| W0 stub: the API shape only. `RenderContext::new` and `render_to_rgba8` are not implemented yet.
+///| A CPU sparse-strip rasterizer for 2D vector paths: a bit-exact port of the single-threaded
+///| `vello_cpu 0.3.0` / `vello_common 0.3.0` pipeline in `RenderMode::OptimizeSpeed` (u8/u16 fine
+///| rasterization) as the wasm32 `simd128` build computes it, for solid paints with the default
+///| blend mode (`Normal` + `SrcOver`), clip paths, clip rectangles and opacity layers.
+///|
+///| Derived from vello_common / vello_cpu 0.3.0, Copyright 2020 the Vello Authors, Apache-2.0 OR MIT (see `THIRD_PARTY_NOTICES.md`).
 
 ///| Error categories of the rasterizer.
 pub enum RasterError {
-  ///| The function is a W0 stub.
+  ///| Kept for API compatibility; no entry point returns it any more.
   Unimplemented
   ///| A dimension is not positive.
   InvalidSize
-  ///| The canvas would exceed `Limits`.
+  ///| The canvas would exceed `Limits` or vello's `u16` canvas size (at most 65532 pixels per side,
+  ///| larger sizes overflow vello's tile snapping).
   LimitExceeded
+  ///| `render_*` was called while layers were still pushed (vello panics).
+  LayersNotPopped
 }
 
 ///| Resource limits checked before any allocation.
@@ -22,17 +29,89 @@ pub fn Limits::default() -> Limits {
   Limits::{ max_pixels: 67108864 }
 }
 
-///| Records fills for one canvas and renders them. The canvas starts transparent.
+///| Fill rule (`peniko::Fill`).
+pub enum FillRule {
+  NonZero
+  EvenOdd
+}
+
+///| vello's default stroke: width 1, bevel join, butt caps, miter limit 4, no dashes.
+fn vello_default_stroke() -> KStroke {
+  KStroke::new(d_one).with_join(KJoin::Bevel).with_caps(KCap::Butt)
+}
+
+///| Largest canvas side vello can snap to tile coordinates.
+let max_side : Int = 65532
+
+///| Premultiplies a non-premultiplied `R | G << 8 | B << 16 | A << 24` colour exactly like
+///| `AlphaColor::<Srgb>::from_rgba8(..).premultiply().to_rgba8()` (color 0.3.3, `f32`).
+fn premul_rgba8(rgba : UInt) -> UInt {
+  let k = Float::from_bits(0x3B808081) // 1.0 / 255.0
+  let a = ((rgba >> 24) & 0xFFU).to_int().to_float() * k
+  let mut out = 0U
+  for ch in 0..<3 {
+    let c = ((rgba >> (ch * 8)) & 0xFFU).to_int().to_float() * k
+    let v = f32_as_u8(c * a * f_255 + f_half)
+    out = out | (v.to_uint() << (ch * 8))
+  }
+  let av = f32_as_u8(a * f_255 + f_half)
+  out | (av.to_uint() << 24)
+}
+
+///| Records drawing commands for one canvas and renders them (vello_cpu `RenderContext`).
 pub struct RenderContext {
   width : Int
   height : Int
   mut paint : UInt
+  mut paint_premul : UInt
+  mut transform : KAffine
+  mut fill_rule : FillRule
+  ///| `-1` for anti-aliasing, else the threshold `0..=255`.
+  mut aliasing : Int
+  mut stroke : KStroke
+  stroke_ctx : KStrokeCtx
+  gen : StripGenerator
+  storage : StripStorage
+  clip : ClipContext
+  clip_ref : PathRef
+  rect_out : FixedArray[Double]
+  recorder : Recorder
+  bucketer : Bucketer
+  temp_path : KBezPath
+  ///| Reused render target (every byte is rewritten by each render).
+  mut target : FixedArray[Byte]
 }
 
-///| Creates a context for a `width` x `height` canvas in pixels.
+///| Creates a context for a `width` x `height` canvas in pixels. The default paint is opaque
+///| black, the transform is the identity, the fill rule is non-zero and the stroke is vello's
+///| default (width 1, bevel join, butt caps).
 pub fn RenderContext::new(width : Int, height : Int, limits : Limits) -> Result[RenderContext, RasterError] {
-  let _ = (width, height, limits)
-  Err(RasterError::Unimplemented)
+  if width <= 0 || height <= 0 {
+    return Err(RasterError::InvalidSize)
+  }
+  if width.to_int64() * height.to_int64() > limits.max_pixels.to_int64() || width > max_side || height > max_side {
+    return Err(RasterError::LimitExceeded)
+  }
+  Ok(RenderContext::{
+    width,
+    height,
+    paint: 0xFF000000U,
+    paint_premul: 0xFF000000U,
+    transform: KAffine::identity(),
+    fill_rule: FillRule::NonZero,
+    aliasing: -1,
+    stroke: vello_default_stroke(),
+    stroke_ctx: KStrokeCtx::new(),
+    gen: StripGenerator::new(width, height),
+    storage: StripStorage::new(),
+    clip: ClipContext::new(),
+    clip_ref: PathRef::new(),
+    rect_out: FixedArray::make(4, d_zero),
+    recorder: Recorder::new(),
+    bucketer: Bucketer::new(),
+    temp_path: KBezPath::new(),
+    target: FixedArray::make(0, b'\x00'),
+  })
 }
 
 ///|
@@ -45,20 +124,312 @@ pub fn RenderContext::height(self : RenderContext) -> Int {
   self.height
 }
 
-///| Sets the solid paint for later fills: non-premultiplied `R | G << 8 | B << 16 | A << 24`.
+///| Sets the solid paint for later draws: non-premultiplied `R | G << 8 | B << 16 | A << 24`
+///| (`AlphaColor::<Srgb>::from_rgba8`).
 pub fn RenderContext::set_paint_rgba8(self : RenderContext, rgba : UInt) -> Unit {
   self.paint = rgba
+  self.paint_premul = premul_rgba8(rgba)
 }
 
-///| Fills the axis-aligned rectangle from `(x0, y0)` to `(x1, y1)` with the current paint, source-over.
-///| Coordinates are in pixels, the origin is the top-left corner and y grows downwards.
+///| The current paint as set by `set_paint_rgba8`.
+pub fn RenderContext::paint_rgba8(self : RenderContext) -> UInt {
+  self.paint
+}
+
+///| Sets the current transform.
+pub fn RenderContext::set_transform(self : RenderContext, t : KAffine) -> Unit {
+  self.transform = t
+}
+
+///| Resets the current transform to the identity.
+pub fn RenderContext::reset_transform(self : RenderContext) -> Unit {
+  self.transform = KAffine::identity()
+}
+
+///| The current transform.
+pub fn RenderContext::transform(self : RenderContext) -> KAffine {
+  self.transform
+}
+
+///| Sets the fill rule for fills and clips.
+pub fn RenderContext::set_fill_rule(self : RenderContext, rule : FillRule) -> Unit {
+  self.fill_rule = rule
+}
+
+///| The current fill rule.
+pub fn RenderContext::fill_rule(self : RenderContext) -> FillRule {
+  self.fill_rule
+}
+
+///| Sets the current stroke style.
+pub fn RenderContext::set_stroke(self : RenderContext, stroke : KStroke) -> Unit {
+  self.stroke = stroke
+}
+
+///| The current stroke style.
+pub fn RenderContext::stroke(self : RenderContext) -> KStroke {
+  self.stroke
+}
+
+///| Sets the aliasing threshold: `None` anti-aliases (recommended); `Some(t)` paints a pixel fully
+///| when its coverage is at least `t` (clamped to `0..=255`) and not at all otherwise.
+pub fn RenderContext::set_aliasing_threshold(self : RenderContext, threshold : Option[Int]) -> Unit {
+  self.aliasing = match threshold {
+    None => -1
+    Some(t) => imax(0, imin(255, t))
+  }
+}
+
+///|
+fn RenderContext::non_zero(self : RenderContext) -> Bool {
+  match self.fill_rule {
+    FillRule::NonZero => true
+    FillRule::EvenOdd => false
+  }
+}
+
+///| The current clip as a `PathRef`, or `None`.
+fn RenderContext::current_clip(self : RenderContext) -> Option[PathRef] {
+  if self.clip.has_clip() {
+    self.clip.path_ref(self.clip_ref)
+    Some(self.clip_ref)
+  } else {
+    None
+  }
+}
+
+///| `effective_path_transform` (the root transform is always the identity here).
+fn RenderContext::path_transform(self : RenderContext) -> KAffine {
+  KAffine::identity().mul(self.transform)
+}
+
+///|
+fn RenderContext::record_fill(self : RenderContext, strip_start : Int) -> Unit {
+  let color = self.paint_premul
+  self.recorder.push_draw(Draw::{
+    strip_start,
+    strip_end: self.storage.strips.len,
+    color,
+    opaque: (self.paint >> 24) == 255U,
+  })
+}
+
+///| Fills a path with the current paint, transform and fill rule.
+pub fn RenderContext::fill_path(self : RenderContext, path : KBezPath) -> Unit {
+  let t = self.path_transform()
+  let start = self.storage.strips.len
+  self.gen.generate_filled_path(path, self.non_zero(), t, self.aliasing, self.storage, true, self.current_clip())
+  self.record_fill(start)
+}
+
+///| Strokes a path with the current stroke, paint and transform.
+pub fn RenderContext::stroke_path(self : RenderContext, path : KBezPath) -> Unit {
+  let t = self.path_transform()
+  let start = self.storage.strips.len
+  self.gen.generate_stroked_path(
+    path,
+    self.stroke,
+    self.stroke_ctx,
+    t,
+    self.aliasing,
+    self.storage,
+    true,
+    self.current_clip(),
+  )
+  self.record_fill(start)
+}
+
+///| `into_fast_path_rect`: whether the transform keeps rectangles axis aligned and anti-aliasing
+///| is on.
+fn RenderContext::fast_rect(self : RenderContext, t : KAffine) -> Bool {
+  let tol = Double::from_bits(0x3F30000000000000L) // 1 / 4096
+  t.b.abs() <= tol && t.c.abs() <= tol && self.aliasing < 0
+}
+
+///| `rect_to_temp_path`.
+fn RenderContext::rect_to_temp_path(self : RenderContext, r : KRect) -> Unit {
+  let p = self.temp_path
+  p.clear()
+  p.move_to_xy(r.x0, r.y0)
+  p.line_to_xy(r.x1, r.y0)
+  p.line_to_xy(r.x1, r.y1)
+  p.line_to_xy(r.x0, r.y1)
+  p.close_path()
+}
+
+///| Fills a rectangle (vello `fill_rect`), using the pixel-aligned fast path when the transform
+///| has no skew and anti-aliasing is on.
+pub fn RenderContext::fill_krect(self : RenderContext, rect : KRect) -> Unit {
+  let t = self.path_transform()
+  if self.fast_rect(t) {
+    let r = t.transform_rect_bbox(rect)
+    let start = self.storage.strips.len
+    let (has, shape, cr) = self.clip_shape()
+    let _ = has
+    let _ = self.gen.generate_filled_rect_fast(r, self.storage, true, self.current_clip(), shape, cr, self.rect_out)
+    self.record_fill(start)
+  } else {
+    self.rect_to_temp_path(rect)
+    let start = self.storage.strips.len
+    self.gen.generate_filled_path(
+      self.temp_path,
+      self.non_zero(),
+      t,
+      self.aliasing,
+      self.storage,
+      true,
+      self.current_clip(),
+    )
+    self.record_fill(start)
+  }
+}
+
+///| Fills the rectangle from `(x0, y0)` to `(x1, y1)` (user space) with the current paint.
 pub fn RenderContext::fill_rect(self : RenderContext, x0 : Double, y0 : Double, x1 : Double, y1 : Double) -> Unit {
-  let _ = (self, x0, y0, x1, y1)
+  self.fill_krect(KRect::new(x0, y0, x1, y1))
 }
 
-///| Renders the recorded fills. The result holds `width * height * 4` bytes of premultiplied RGBA8, rows top to
-///| bottom, pixels left to right.
+///| The shape of the current clip: `(has_clip, shape, rect)`.
+fn RenderContext::clip_shape(self : RenderContext) -> (Bool, Int, KRect) {
+  if self.clip.has_clip() {
+    let c = self.clip.top()
+    (true, c.shape, KRect::new(c.rx0, c.ry0, c.rx1, c.ry1))
+  } else {
+    (false, shape_path, KRect::zero())
+  }
+}
+
+///| Pushes a clip path (non-isolated clipping: later draws are intersected with it).
+pub fn RenderContext::push_clip_path(self : RenderContext, path : KBezPath) -> Unit {
+  let t = KAffine::identity().mul(self.transform)
+  let tmp = self.clip.temp
+  tmp.clear()
+  self.gen.generate_filled_path(path, self.non_zero(), t, self.aliasing, tmp, false, self.current_clip())
+  self.clip.finish_push(shape_path, d_zero, d_zero, d_zero, d_zero)
+}
+
+///| Pushes a rectangular clip.
+pub fn RenderContext::push_clip_rect(self : RenderContext, rect : KRect) -> Unit {
+  let t = self.transform
+  if self.fast_rect(t) {
+    let r = t.transform_rect_bbox(rect)
+    let tr = KAffine::identity().transform_rect_bbox(r)
+    let tmp = self.clip.temp
+    tmp.clear()
+    let (_, cshape, cr) = self.clip_shape()
+    let shape = self.gen.generate_filled_rect_fast(tr, tmp, false, self.current_clip(), cshape, cr, self.rect_out)
+    let o = self.rect_out
+    self.clip.finish_push(shape, o[0], o[1], o[2], o[3])
+  } else {
+    self.rect_to_temp_path(rect)
+    let path = self.temp_path
+    let tt = KAffine::identity().mul(t)
+    let tmp = self.clip.temp
+    tmp.clear()
+    self.gen.generate_filled_path(path, self.non_zero(), tt, self.aliasing, tmp, false, self.current_clip())
+    self.clip.finish_push(shape_path, d_zero, d_zero, d_zero, d_zero)
+  }
+}
+
+///| Pops the most recent clip path or clip rectangle. Does nothing without a clip (vello panics).
+pub fn RenderContext::pop_clip(self : RenderContext) -> Unit {
+  if self.clip.has_clip() {
+    self.clip.pop()
+  }
+}
+
+///| Pushes a layer with an optional clip path and opacity (clamped to `[0, 1]`).
+pub fn RenderContext::push_layer(self : RenderContext, clip : Option[KBezPath], opacity : Option[Float]) -> Unit {
+  let o = match opacity {
+    None => f_one
+    Some(v) => if v < f_zero { f_zero } else if v > f_one { f_one } else { v }
+  }
+  let t = self.path_transform()
+  match clip {
+    None =>
+    self.recorder.push_layer(Layer::{
+      opacity: o,
+      has_clip: false,
+      clip_start: 0,
+      clip_end: 0,
+      clip_bbox: RectU16::zero(),
+      nodes: [],
+    })
+    Some(path) => {
+      let start = self.storage.strips.len
+      self.gen.generate_filled_path(path, self.non_zero(), t, self.aliasing, self.storage, true, self.current_clip())
+      let end = self.storage.strips.len
+      let bbox = strip_bbox(self.storage.strips.data, start, end)
+      self.recorder.push_layer(Layer::{
+        opacity: o,
+        has_clip: true,
+        clip_start: start,
+        clip_end: end,
+        clip_bbox: bbox,
+        nodes: [],
+      })
+    }
+  }
+}
+
+///| Pushes a clip layer (`push_clip_layer`).
+pub fn RenderContext::push_clip_layer(self : RenderContext, path : KBezPath) -> Unit {
+  self.push_layer(Some(path), None)
+}
+
+///| Pushes an opacity layer.
+pub fn RenderContext::push_opacity_layer(self : RenderContext, opacity : Float) -> Unit {
+  self.push_layer(None, Some(opacity))
+}
+
+///| Pops the most recent layer. Does nothing without a layer (vello panics).
+pub fn RenderContext::pop_layer(self : RenderContext) -> Unit {
+  if self.recorder.has_layers() {
+    self.recorder.pop_layer()
+  }
+}
+
+///| Clears all recorded content and state (vello `reset`).
+pub fn RenderContext::reset(self : RenderContext) -> Unit {
+  self.recorder.reset()
+  self.storage.clear()
+  self.clip.reset()
+  self.paint = 0xFF000000U
+  self.paint_premul = 0xFF000000U
+  self.transform = KAffine::identity()
+  self.fill_rule = FillRule::NonZero
+  self.aliasing = -1
+  self.stroke = vello_default_stroke()
+}
+
+///| Renders the recorded content over a transparent background. The result holds
+///| `width * height * 4` bytes of premultiplied RGBA8, rows top to bottom, pixels left to right.
 pub fn RenderContext::render_to_rgba8(self : RenderContext) -> Result[Bytes, RasterError] {
-  let _ = self
-  Err(RasterError::Unimplemented)
+  self.render_to_rgba8_with_background(0U)
+}
+
+///| Renders the recorded content with `TargetInit::Clear(bg)`, where `bg` is a non-premultiplied
+///| `R | G << 8 | B << 16 | A << 24` colour.
+pub fn RenderContext::render_to_rgba8_with_background(self : RenderContext, bg : UInt) -> Result[Bytes, RasterError] {
+  if self.recorder.has_layers() {
+    return Err(RasterError::LayersNotPopped)
+  }
+  let target = self.render_target(bg)
+  Ok(bytes_from_ptr(fixed_array_data_ptr(target), target.length()))
+}
+
+///| Renders into a fresh `FixedArray[Byte]`.
+fn RenderContext::render_target(self : RenderContext, bg : UInt) -> FixedArray[Byte] {
+  let w = self.width
+  let h = self.height
+  let b = self.bucketer
+  b.reset(w, h)
+  b.bucket_commands(self.recorder.nodes, self.recorder, self.storage.strips.data)
+  let fine = Fine::new(b.width)
+  if self.target.length() != w * h * 4 {
+    self.target = FixedArray::make(w * h * 4, b'\x00')
+  }
+  let target = self.target
+  fine_rasterize(fine, b, self.storage.alphas.data, target, w, h, premul_rgba8(bg))
+  target
 }
