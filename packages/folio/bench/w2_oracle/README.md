@@ -14,7 +14,7 @@ and `--offline` uses the existing Cargo cache. All build products go in
 the output directory. The Rust probe uses the existing worker's pinned
 Cargo lock and build profile with `+simd128`.
 
-- `corpus.tsv` checks the vector, page geometry and six W2 buckets at
+- `corpus.tsv` checks every bucket in the corpus manifest at
   256, 1024 and 4096 pixels against the frozen page golden. It includes
   a per-bucket summary. A partial render has an output hash and counts
   toward `partial:unsupported`, with zero golden matches for that row.
@@ -25,5 +25,6 @@ Cargo lock and build profile with `+simd128`.
   Hayro expand to RGB. Pages with no image events and pages with
   unequal event counts appear in the report.
 
-Successful execution means both reports were produced. Inspect the
-per-bucket summaries for differences.
+The command writes both reports and exits nonzero if any page reported
+as `ok` differs from the frozen golden. The summaries retain partial
+renders and document-open errors.

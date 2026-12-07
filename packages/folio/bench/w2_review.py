@@ -20,15 +20,12 @@ MANIFEST = HERE / "corpus" / "manifest.json"
 SIZES = (256, 1024, 4096)
 IMAGE_BUCKETS = {"image-ccitt", "image-dct", "image-jbig2", "image-jpx",
                  "transparency-softmask-icc", "gradient-pattern"}
-PAGE_BUCKETS = IMAGE_BUCKETS | {"vector", "page-geometry"}
 
 
 def w2_entries(cache):
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     expected.check_manifest(manifest)
     for entry in manifest["entries"]:
-        if entry["bucket"] not in PAGE_BUCKETS:
-            continue
         path = Path(oracle_run.entry_path(entry, MANIFEST.parent, cache))
         if not path.is_file():
             raise ValueError(f"{entry['id']}: missing fixture {path}. Populate the cache with corpus/fetch.py.")
@@ -88,6 +85,7 @@ def compare_pages(out, entries, folio, timeout):
 
     write_row(out, "bucket", "id", "px", "page", "status", "golden_sha256", "current_sha256", "full_match")
     counts = collections.defaultdict(collections.Counter)
+    mismatches = []
     for px in SIZES:
         for entry, path in entries:
             name, bucket, sha = entry["id"], entry["bucket"], entry["sha256"]
@@ -98,6 +96,11 @@ def compare_pages(out, entries, folio, timeout):
             first, last = entry["pages"]["first"], entry["pages"]["last"]
             text, _ = capture(folio, ["--px", px, "--pages", f"{first}-{last}", path], timeout)
             actual, problems = expected.parse_page_lines(text, sha)
+            # An engine that cannot open the PDF has one document-level error.
+            # Preserve that status for the expected page rows instead of inventing missing pages.
+            if actual.keys() == {expected.DOCUMENT} and expected.DOCUMENT not in golden:
+                document_error = actual[expected.DOCUMENT]
+                actual = dict.fromkeys(golden, document_error)
             if problems or actual.keys() != golden.keys():
                 raise ValueError(f"{name} at {px}: invalid Folio output: {problems or 'page keys differ'}")
             for page, reference in golden.items():
@@ -105,6 +108,8 @@ def compare_pages(out, entries, folio, timeout):
                 status = expected.status_of(line)
                 reference_hash, current_hash = reference.split("\t")[6], line.split("\t")[6]
                 full_match = expected.matches_golden(line, reference)
+                if status == "ok" and not full_match:
+                    mismatches.append(f"{name} at {px}, page {page}: ok differs from golden")
                 count = counts[bucket]
                 count["total"] += 1
                 count["pixel_matches"] += status == "ok" and current_hash == reference_hash
@@ -112,6 +117,7 @@ def compare_pages(out, entries, folio, timeout):
                 count[status] += 1
                 write_row(out, bucket, name, px, page, status, reference_hash, current_hash, int(full_match))
     write_counts(out, counts)
+    return mismatches
 
 
 def image_events(command, path, page, timeout):
@@ -186,7 +192,7 @@ def main():
         args.out.mkdir(parents=True, exist_ok=True)
         folio, folio_images, hayro_images = build(args)
         with (args.out / "corpus.tsv").open("w", encoding="utf-8") as out:
-            compare_pages(out, entries, folio, args.timeout)
+            mismatches = compare_pages(out, entries, folio, args.timeout)
         with (args.out / "folio-stage.tsv").open("w", encoding="utf-8") as out:
             compare_images(out, entries, folio_images, hayro_images, args.timeout)
     except subprocess.CalledProcessError as error:
@@ -197,6 +203,8 @@ def main():
         parser.exit(1, f"{error}\n")
     print(args.out / "corpus.tsv")
     print(args.out / "folio-stage.tsv")
+    if mismatches:
+        parser.exit(1, "\n".join(mismatches) + "\n")
 
 
 if __name__ == "__main__":
