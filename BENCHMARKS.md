@@ -4128,3 +4128,27 @@ Measured on macOS arm64 (Apple M4, shared host) with `pionc 0.1.0 (arm64_apple, 
 | 2,048 messages of 16 KiB sealed and opened | 639.0 / 627.6 / 661.9 ms (52.5 MB/s) | 29.7 / 26.7 / 34.1 ms (1,129.8 MB/s) | 312.0 µs and 14.5 µs | 2.09 and 11.86 MiB | 0.05x |
 
 Pion is slower on both. The setup time is X25519 in portable Pion, and the message path is the software AES-GCM of `crypto`, while Go uses assembly and the CPU's AES instructions. ECH seals one or two short messages per connection, so the setup row is the relevant one there.
+
+## PNG v0.1.0
+
+Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41)` `--release` and Go stdlib `image/png` via `sh packages/png/bench/run_bench.sh` (`--warmup 1 --rounds 5`, strictly interleaved, identical stdout SHA-256).
+
+| Workload | Pion median / min / p95 | Go `image/png` median / min / p95 | Throughput, Pion and Go | Peak RSS, Pion and Go | Pion vs Go |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decode 512×512 RGBA8888 × 50 (52.43 MB) | 349.7 / 302.0 / 467.2 ms | 643.2 / 519.2 / 687.1 ms | 149.91 and 81.51 MB/s | 4.86 and 9.91 MiB | **1.84x** |
+| Decode 512×512 Indexed 8-bit × 50 (52.43 MB) | 169.9 / 156.7 / 235.2 ms | 241.2 / 117.6 / 291.7 ms | 308.62 and 217.36 MB/s | 4.21 and 8.34 MiB | **1.42x** |
+| Decode 512×512 16-bit RGBA64 × 30 (31.46 MB) | 582.0 / 472.5 / 612.1 ms | 1449.9 / 1328.8 / 1595.9 ms | 54.05 and 21.70 MB/s | 5.30 and 14.67 MiB | **2.49x** |
+| Decode 512×512 Adam7 Interlaced × 30 (31.46 MB) | 426.5 / 372.7 / 513.0 ms | 746.8 / 703.8 / 986.5 ms | 73.75 and 42.12 MB/s | 5.93 and 11.42 MiB | **1.75x** |
+| Decode 512×512 Grayscale 8-bit × 50 (52.43 MB) | 352.8 / 249.3 / 785.2 ms | 553.7 / 474.7 / 925.9 ms | 148.61 and 94.69 MB/s | 4.18 and 11.19 MiB | **1.57x** |
+| Encode 512×512 RGBA8888 × 10 (10.49 MB) | 685.0 / 339.2 / 712.5 ms | 482.8 / 412.5 / 659.2 ms | 15.31 and 21.72 MB/s | 5.67 and 8.22 MiB | 0.70x |
+
+Encoded PNG size (`512×512` RGBA8888): Pion `19,963 B` (`19.5 KiB`) vs Go `image/png` `15,463 B` (`15.1 KiB`, `+29.1%`). Pion leads all 5 decode workloads (`1.42x–2.49x`) with ~2× lower RSS, and trails Go on RGBA8 encode speed (`0.70x`) and compressed size.
+
+## ThumbHash v0.1.0
+
+Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41)` `--release` and Node.js `evanw/thumbhash` reference via `sh packages/thumbhash/bench/run_bench.sh` (`--warmup 1 --rounds 5`, strictly interleaved, non-canceling streaming FNV-1a digest and identical stdout SHA-256).
+
+| Workload | Pion median / min / p95 | Node.js `evanw/thumbhash` median / min / p95 | Per operation, Pion and Node | Peak RSS, Pion and Node | Pion vs Node |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Encode 32×24 RGBA × 500 | 36.8 / 32.3 / 37.9 ms | 242.7 / 217.2 / 273.4 ms | 73.6 µs and 485.3 µs | 1.76 and 65.96 MiB | **6.60x** |
+| Decode → 32×24 RGBA × 1,000 | 85.2 / 69.1 / 93.1 ms | 654.7 / 546.2 / 729.6 ms | 85.2 µs and 654.7 µs | 1.64 and 59.26 MiB | **7.69x** |
