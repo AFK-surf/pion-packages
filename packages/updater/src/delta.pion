@@ -1,0 +1,848 @@
+///| Pure-Pion `SFDELTA1` binary delta container codec (encoder, header parser, and
+///| bounded streaming chunked bspatch applier).
+///|
+///| Wire-compatible bit-for-bit with the `SFDELTA1` container format:
+///|   - 8-byte magic `"SFDELTA1"`
+///|   - `n_files: u32_le`, followed by `n_files` length-prefixed (`u16_le`) safe relative paths
+///|   - `n_inflate: u32_le`, followed by ascending `(at: u64_le, len: u64_le)` ranges
+///|   - `old_size: u64_le`, `old_sha256: 32 raw bytes`
+///|   - `n_deflate: u32_le`, followed by ascending `(at: u64_le, len: u64_le)` ranges
+///|   - `made_size: u64_le`
+///|   - DEFLATE-compressed chunks `[raw_len: u32_le][packed_len: u32_le][deflate_bytes]`
+///|     terminated by `[0u32_le][0u32_le]` at exact EOF.
+
+import "crypto"
+import "flate"
+
+pub let DELTA_MAGIC : String = "SFDELTA1"
+pub let DELTA_CHUNK : Int = 1048576
+pub let DEFAULT_DELTA_CHUNK : Int = 65536
+pub let MAX_DELTA_OUTPUT : Int64 = 536870912L
+pub let MAX_DELTA_FILES : Int = 65536
+pub let MAX_DELTA_RANGES : Int = 65536
+
+///| Byte range `(at, len)` inside an archive inflate/deflate table.
+#derive(Eq)
+pub struct DeltaRange {
+  pub at : Int64
+  pub len : Int64
+}
+
+///| Parsed header of an `SFDELTA1` binary delta container.
+#derive(Eq)
+pub struct DeltaHeader {
+  pub files : Array[String]
+  pub inflate : Array[DeltaRange]
+  pub old_size : Int64
+  pub old_sha256 : String
+  pub deflate : Array[DeltaRange]
+  pub made_size : Int64
+  pub payload : Int
+}
+
+///| Validate a relative path inside a delta file table.
+///| Forbids empty paths, leading `/`, Windows drive prefixes (`C:`), `\`, NUL, `.`, and `..`.
+pub fn check_delta_path(path : String) -> Result[Unit, UpdaterError] {
+  if path.length() == 0 || path.starts_with("/") {
+    return Err(UpdaterError::UnsafePath("unsafe delta path: " + path))
+  }
+  if path.length() >= 2 {
+    let c0 = path.code_unit_at(0) & 0xFF
+    let c1 = path.code_unit_at(1) & 0xFF
+    let is_alpha = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+    if is_alpha && c1 == 58 {
+      return Err(UpdaterError::UnsafePath("unsafe delta path (drive): " + path))
+    }
+  }
+  let mut seg_start = 0
+  let mut i = 0
+  while i <= path.length() {
+    let at_end = i == path.length()
+    let c = if at_end { 47 } else { path.code_unit_at(i) & 0xFF }
+    if c == 0 || c == 92 || c == 58 {
+      return Err(UpdaterError::UnsafePath("unsafe delta path: " + path))
+    }
+    if c == 47 {
+      let seg = path.slice(seg_start, i)
+      if seg.length() == 0 || seg == "." || seg == ".." {
+        return Err(UpdaterError::UnsafePath("unsafe delta path segment: " + path))
+      }
+      seg_start = i + 1
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn read_u16_le(d : Bytes, p : Int) -> Int {
+  let b0 = d[p].to_int() & 0xFF
+  let b1 = d[p + 1].to_int() & 0xFF
+  b0 | (b1 << 8)
+}
+
+fn read_u32_le(d : Bytes, p : Int) -> Int64 {
+  let b0 = (d[p].to_int() & 0xFF).to_int64()
+  let b1 = (d[p + 1].to_int() & 0xFF).to_int64()
+  let b2 = (d[p + 2].to_int() & 0xFF).to_int64()
+  let b3 = (d[p + 3].to_int() & 0xFF).to_int64()
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn read_u64_le(d : Bytes, p : Int) -> Result[Int64, UpdaterError] {
+  let lo = read_u32_le(d, p)
+  let hi = read_u32_le(d, p + 4)
+  if hi > 0x1FFFFFL {
+    return Err(UpdaterError::DeltaLimitExceeded("delta header u64 exceeds safe 53-bit range"))
+  }
+  Ok((hi << 32) | lo)
+}
+
+fn read_i64_le(d : Bytes, p : Int) -> Result[Int64, UpdaterError] {
+  let lo = read_u32_le(d, p)
+  let hi_u = read_u32_le(d, p + 4)
+  let hi = if hi_u >= 2147483648L { hi_u - 4294967296L } else { hi_u }
+  if hi > 0x1FFFFFL || hi < -0x200000L {
+    return Err(UpdaterError::DeltaLimitExceeded("delta record i64 exceeds safe range"))
+  }
+  Ok(hi * 4294967296L + lo)
+}
+
+fn push_u16_le(out : Array[Byte], v : Int) -> Unit {
+  out.push((v & 0xFF).to_byte())
+  out.push(((v >> 8) & 0xFF).to_byte())
+}
+
+fn push_u32_le(out : Array[Byte], v : Int64) -> Unit {
+  out.push((v & 0xFFL).to_int().to_byte())
+  out.push(((v >> 8) & 0xFFL).to_int().to_byte())
+  out.push(((v >> 16) & 0xFFL).to_int().to_byte())
+  out.push(((v >> 24) & 0xFFL).to_int().to_byte())
+}
+
+fn push_u64_le(out : Array[Byte], v : Int64) -> Unit {
+  push_u32_le(out, v & 0xFFFFFFFFL)
+  push_u32_le(out, (v >> 32) & 0xFFFFFFFFL)
+}
+
+fn push_bytes(out : Array[Byte], src : Bytes) -> Unit {
+  let mut i = 0
+  while i < src.length() {
+    out.push(src[i])
+    i = i + 1
+  }
+}
+
+fn array_to_bytes(arr : Array[Byte]) -> Bytes {
+  let n = arr.length()
+  let b = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    b[i] = arr[i]
+    i = i + 1
+  }
+  b
+}
+
+///| Parse and validate an `SFDELTA1` binary delta header.
+pub fn parse_delta_header(d : Bytes) -> Result[DeltaHeader, UpdaterError] {
+  let magic = DELTA_MAGIC.to_bytes()
+  if d.length() < 8 {
+    return Err(UpdaterError::DeltaFormat("not a delta (bad magic)"))
+  }
+  let mut i = 0
+  while i < 8 {
+    if d[i] != magic[i] {
+      return Err(UpdaterError::DeltaFormat("not a delta (bad magic)"))
+    }
+    i = i + 1
+  }
+  let mut p = 8
+  if p + 4 > d.length() {
+    return Err(UpdaterError::DeltaFormat("delta header is cut short"))
+  }
+  let n_files_u = read_u32_le(d, p)
+  p = p + 4
+  if n_files_u > MAX_DELTA_FILES.to_int64() {
+    return Err(UpdaterError::DeltaLimitExceeded("delta file table exceeds cap"))
+  }
+  let n_files = n_files_u.to_int()
+  let files : Array[String] = []
+  let mut fi = 0
+  while fi < n_files {
+    if p + 2 > d.length() {
+      return Err(UpdaterError::DeltaFormat("delta header is cut short"))
+    }
+    let len = read_u16_le(d, p)
+    p = p + 2
+    if p + len > d.length() {
+      return Err(UpdaterError::DeltaFormat("delta header is cut short"))
+    }
+    let path = d.slice(p, p + len).to_string()
+    let _ = check_delta_path(path)?
+    files.push(path)
+    p = p + len
+    fi = fi + 1
+  }
+
+  // Inflate ranges
+  if p + 4 > d.length() {
+    return Err(UpdaterError::DeltaFormat("delta header is cut short"))
+  }
+  let n_inflate_u = read_u32_le(d, p)
+  p = p + 4
+  if n_inflate_u > MAX_DELTA_RANGES.to_int64() {
+    return Err(UpdaterError::DeltaLimitExceeded("delta inflate range table exceeds cap"))
+  }
+  let n_inflate = n_inflate_u.to_int()
+  let inflate : Array[DeltaRange] = []
+  let mut inf_end = 0L
+  let mut ii = 0
+  while ii < n_inflate {
+    if p + 16 > d.length() {
+      return Err(UpdaterError::DeltaFormat("delta header is cut short"))
+    }
+    let at = read_u64_le(d, p)?
+    p = p + 8
+    let len = read_u64_le(d, p)?
+    p = p + 8
+    if at < inf_end {
+      return Err(UpdaterError::DeltaFormat("delta inflate ranges are not ascending"))
+    }
+    inf_end = at + len
+    inflate.push(DeltaRange::{ at: at, len: len })
+    ii = ii + 1
+  }
+
+  if p + 8 + 32 > d.length() {
+    return Err(UpdaterError::DeltaFormat("delta header is cut short"))
+  }
+  let old_size = read_u64_le(d, p)?
+  p = p + 8
+  let old_sha256 = crypto::bytes_to_hex(d.slice(p, p + 32))
+  p = p + 32
+
+  // Deflate ranges
+  if p + 4 > d.length() {
+    return Err(UpdaterError::DeltaFormat("delta header is cut short"))
+  }
+  let n_deflate_u = read_u32_le(d, p)
+  p = p + 4
+  if n_deflate_u > MAX_DELTA_RANGES.to_int64() {
+    return Err(UpdaterError::DeltaLimitExceeded("delta deflate range table exceeds cap"))
+  }
+  let n_deflate = n_deflate_u.to_int()
+  let deflate : Array[DeltaRange] = []
+  let mut def_end = 0L
+  let mut di = 0
+  while di < n_deflate {
+    if p + 16 > d.length() {
+      return Err(UpdaterError::DeltaFormat("delta header is cut short"))
+    }
+    let at = read_u64_le(d, p)?
+    p = p + 8
+    let len = read_u64_le(d, p)?
+    p = p + 8
+    if at < def_end {
+      return Err(UpdaterError::DeltaFormat("delta deflate ranges are not ascending"))
+    }
+    def_end = at + len
+    deflate.push(DeltaRange::{ at: at, len: len })
+    di = di + 1
+  }
+
+  if p + 8 > d.length() {
+    return Err(UpdaterError::DeltaFormat("delta header is cut short"))
+  }
+  let made_size = read_u64_le(d, p)?
+  p = p + 8
+
+  if files.length() > 0 && inflate.length() > 0 {
+    return Err(UpdaterError::DeltaFormat("delta names both files and inflate ranges"))
+  }
+  if deflate.length() > 0 {
+    let last = deflate[deflate.length() - 1]
+    if last.at + last.len > made_size {
+      return Err(UpdaterError::DeltaOutOfBounds("delta deflate ranges go past made_size"))
+    }
+  }
+  Ok(DeltaHeader::{
+    files: files,
+    inflate: inflate,
+    old_size: old_size,
+    old_sha256: old_sha256,
+    deflate: deflate,
+    made_size: made_size,
+    payload: p,
+  })
+}
+
+fn hash4(b : Bytes, pos : Int) -> Int {
+  let v = (b[pos].to_int() & 0xFF) |
+  ((b[pos + 1].to_int() & 0xFF) << 8) |
+  ((b[pos + 2].to_int() & 0xFF) << 16) |
+  ((b[pos + 3].to_int() & 0xFF) << 24)
+  ((v * 0x1E35A7BD) >> 18) & 0x3FFF
+}
+
+///| Build a single literal bspatch stream `(0, new_len, 0) + new_data`.
+fn build_literal_stream(new_data : Bytes) -> Bytes {
+  let new_len = new_data.length()
+  if new_len == 0 {
+    return Bytes::new(0)
+  }
+  let out : Array[Byte] = Array::with_capacity(24 + new_len)
+  push_u64_le(out, 0L)
+  push_u64_le(out, new_len.to_int64())
+  push_u64_le(out, 0L)
+  push_bytes(out, new_data)
+  array_to_bytes(out)
+}
+
+///| Encode an `SFDELTA1` binary delta patch transforming `old` into `new_data`.
+///| Automatically falls back to a single literal stream whenever bspatch control overhead
+///| would exceed `new_data.length() + 65536`, guaranteeing that every encoded patch stays
+///| strictly within the applier's DoS stream budget.
+pub fn encode_delta_bytes(
+  old : Bytes,
+  new_data : Bytes,
+  files~ : Array[String] = [],
+  chunk_size~ : Int = DEFAULT_DELTA_CHUNK,
+  level~ : Int = 6,
+) -> Result[Bytes, UpdaterError] {
+  if chunk_size <= 0 || chunk_size > DELTA_CHUNK {
+    return Err(UpdaterError::DeltaLimitExceeded("chunk_size out of allowed range 1..DELTA_CHUNK"))
+  }
+  if level < 0 || level > 9 {
+    return Err(UpdaterError::DeltaFormat("compression level must be 0..9"))
+  }
+  if files.length() > MAX_DELTA_FILES {
+    return Err(UpdaterError::DeltaLimitExceeded("too many files in delta header"))
+  }
+  let mut fi = 0
+  while fi < files.length() {
+    let _ = check_delta_path(files[fi])?
+    if files[fi].to_bytes().length() > 65535 {
+      return Err(UpdaterError::DeltaLimitExceeded("delta file path exceeds u16 length"))
+    }
+    fi = fi + 1
+  }
+
+  let old_len = old.length()
+  let new_len = new_data.length()
+  let old_hash = crypto::sha256(old)
+
+  // Build 16K-entry 4-byte hash table over `old` for fast match discovery.
+  let table_size = 16384
+  let head : FixedArray[Int] = FixedArray::make(table_size, -1)
+  if old_len >= 4 {
+    let mut i = 0
+    while i <= old_len - 4 {
+      head[hash4(old, i)] = i
+      i = i + 1
+    }
+  }
+
+  // Cap uncompressed instruction stream at `new_len + 65536`; fall back to literal if exceeded.
+  let stream_cap = new_len + 65536
+  let stream : Array[Byte] = []
+  let mut fallback_literal = false
+  let mut new_pos = 0
+  let mut old_cursor = 0
+  let mut pending_extra_start = 0
+
+  while new_pos < new_len {
+    if stream.length() > stream_cap {
+      fallback_literal = true
+      break
+    }
+    let mut best_old = -1
+    let mut best_len = 0
+    if old_len >= 4 && new_pos <= new_len - 4 {
+      let cand = head[hash4(new_data, new_pos)]
+      if cand >= 0 {
+        let mut m = 0
+        while new_pos + m < new_len &&
+        cand + m < old_len &&
+        new_data[new_pos + m] == old[cand + m] {
+          m = m + 1
+        }
+        // Require match >= 32 bytes (or >= 16 if already aligned) so control headers never bloat stream.
+        let min_match = if cand == old_cursor && new_pos == pending_extra_start { 16 } else { 32 }
+        if m >= min_match {
+          best_old = cand
+          best_len = m
+        }
+      }
+    }
+    if best_old >= 0 {
+      let mut back = 0
+      while new_pos - back > pending_extra_start &&
+      best_old - back > 0 &&
+      new_data[new_pos - back - 1] == old[best_old - back - 1] {
+        back = back + 1
+      }
+      let match_new = new_pos - back
+      let match_old = best_old - back
+      let match_len = best_len + back
+
+      let extra_len = match_new - pending_extra_start
+      if extra_len > 0 || old_cursor != match_old {
+        let seek_delta = (match_old - old_cursor).to_int64()
+        if extra_len > 0 {
+          push_u64_le(stream, 0L)
+          push_u64_le(stream, extra_len.to_int64())
+          push_u64_le(stream, seek_delta)
+          let mut e = pending_extra_start
+          while e < match_new {
+            stream.push(new_data[e])
+            e = e + 1
+          }
+          old_cursor = match_old
+        } else {
+          // Pure seek without extra bytes is not emitted as a zero-progress (0, 0, z) triple;
+          // instead emit 1 literal extra byte with seek_delta = match_old - old_cursor + 1?
+          // Better: only seek by adjusting the previous triple's z, or emit 1 literal byte!
+          let seek_after = (match_old + 1 - old_cursor).to_int64()
+          push_u64_le(stream, 0L)
+          push_u64_le(stream, 1L)
+          push_u64_le(stream, seek_after)
+          stream.push(new_data[match_new])
+          old_cursor = match_old + 1
+          let rem_len = match_len - 1
+          if rem_len > 0 {
+            push_u64_le(stream, rem_len.to_int64())
+            push_u64_le(stream, 0L)
+            push_u64_le(stream, 0L)
+            let mut d = 0
+            while d < rem_len {
+              let nb = new_data[match_new + 1 + d].to_int() & 0xFF
+              let ob = old[match_old + 1 + d].to_int() & 0xFF
+              stream.push(((nb - ob) & 0xFF).to_byte())
+              d = d + 1
+            }
+            old_cursor = match_old + 1 + rem_len
+          }
+          new_pos = match_new + match_len
+          pending_extra_start = new_pos
+          continue
+        }
+      }
+
+      push_u64_le(stream, match_len.to_int64())
+      push_u64_le(stream, 0L)
+      push_u64_le(stream, 0L)
+      let mut d = 0
+      while d < match_len {
+        let nb = new_data[match_new + d].to_int() & 0xFF
+        let ob = old[match_old + d].to_int() & 0xFF
+        stream.push(((nb - ob) & 0xFF).to_byte())
+        d = d + 1
+      }
+      old_cursor = match_old + match_len
+      new_pos = match_new + match_len
+      pending_extra_start = new_pos
+    } else {
+      new_pos = new_pos + 1
+    }
+  }
+
+  let raw_stream = if fallback_literal {
+    build_literal_stream(new_data)
+  } else {
+    let tail_extra = new_len - pending_extra_start
+    if tail_extra > 0 {
+      push_u64_le(stream, 0L)
+      push_u64_le(stream, tail_extra.to_int64())
+      push_u64_le(stream, 0L)
+      let mut e = pending_extra_start
+      while e < new_len {
+        stream.push(new_data[e])
+        e = e + 1
+      }
+    }
+    if stream.length() > stream_cap {
+      build_literal_stream(new_data)
+    } else {
+      array_to_bytes(stream)
+    }
+  }
+
+  // Assemble SFDELTA1 container header + chunked DEFLATE stream + end chunk (0, 0).
+  let out : Array[Byte] = []
+  push_bytes(out, DELTA_MAGIC.to_bytes())
+  push_u32_le(out, files.length().to_int64())
+  let mut k = 0
+  while k < files.length() {
+    let fb = files[k].to_bytes()
+    push_u16_le(out, fb.length())
+    push_bytes(out, fb)
+    k = k + 1
+  }
+  push_u32_le(out, 0L) // n_inflate = 0
+  push_u64_le(out, old_len.to_int64())
+  push_bytes(out, old_hash)
+  push_u32_le(out, 0L) // n_deflate = 0
+  push_u64_le(out, new_len.to_int64())
+
+  let mut off = 0
+  while off < raw_stream.length() {
+    let rem = raw_stream.length() - off
+    let take = if rem > chunk_size { chunk_size } else { rem }
+    let slice = raw_stream.slice(off, off + take)
+    let packed = match flate::deflate_compress(slice, level) {
+      Ok(b) => b
+      Err(_) => return Err(UpdaterError::DeltaFormat("failed to compress delta chunk"))
+    }
+    push_u32_le(out, take.to_int64())
+    push_u32_le(out, packed.length().to_int64())
+    push_bytes(out, packed)
+    off = off + take
+  }
+  push_u32_le(out, 0L)
+  push_u32_le(out, 0L)
+  Ok(array_to_bytes(out))
+}
+
+struct ChunkReader {
+  d : Bytes
+  mut at : Int
+  mut buf : Bytes
+  mut pos : Int
+  mut total_inflated : Int64
+  max_inflated : Int64
+}
+
+fn ChunkReader::new(d : Bytes, start : Int, max_inflated : Int64) -> ChunkReader {
+  ChunkReader::{
+    d: d,
+    at: start,
+    buf: Bytes::new(0),
+    pos: 0,
+    total_inflated: 0L,
+    max_inflated: max_inflated,
+  }
+}
+
+fn ChunkReader::next_chunk(self : ChunkReader) -> Result[Bool, UpdaterError] {
+  if self.at + 8 > self.d.length() {
+    return Err(UpdaterError::DeltaFormat("delta has no end chunk"))
+  }
+  let raw_u = read_u32_le(self.d, self.at)
+  let packed_u = read_u32_le(self.d, self.at + 4)
+  self.at = self.at + 8
+  if raw_u == 0L {
+    if packed_u != 0L || self.at != self.d.length() {
+      return Err(UpdaterError::DeltaFormat("delta goes on after its end chunk"))
+    }
+    return Ok(false)
+  }
+  if raw_u > DELTA_CHUNK.to_int64() {
+    return Err(UpdaterError::DeltaLimitExceeded("delta chunk exceeds max size"))
+  }
+  if self.total_inflated + raw_u > self.max_inflated {
+    return Err(UpdaterError::DeltaLimitExceeded("delta decompressed stream exceeds budget"))
+  }
+  let remaining = (self.d.length() - self.at).to_int64()
+  if packed_u <= 0L || packed_u > remaining {
+    return Err(UpdaterError::DeltaFormat("delta chunk is truncated"))
+  }
+  let raw_len = raw_u.to_int()
+  let packed_len = packed_u.to_int()
+  let packed = self.d.slice(self.at, self.at + packed_len)
+  let inflated = match flate::deflate_decompress_with_limit(packed, raw_len) {
+    Ok(b) => b
+    Err(_) => return Err(UpdaterError::DeltaFormat("delta chunk failed to inflate"))
+  }
+  if inflated.length() != raw_len {
+    return Err(UpdaterError::DeltaFormat("delta chunk inflated size mismatch"))
+  }
+  self.buf = inflated
+  self.pos = 0
+  self.at = self.at + packed_len
+  self.total_inflated = self.total_inflated + raw_u
+  Ok(true)
+}
+
+fn ChunkReader::take(self : ChunkReader, max_n : Int) -> Result[Int, UpdaterError] {
+  while self.pos == self.buf.length() {
+    match self.next_chunk() {
+      Ok(true) => ()
+      Ok(false) => return Err(UpdaterError::DeltaFormat("delta stream ends early"))
+      Err(e) => return Err(e)
+    }
+  }
+  let avail = self.buf.length() - self.pos
+  Ok(if max_n < avail { max_n } else { avail })
+}
+
+fn ChunkReader::finish(self : ChunkReader) -> Result[Unit, UpdaterError] {
+  if self.pos != self.buf.length() {
+    return Err(UpdaterError::DeltaFormat("delta stream goes on past made_size"))
+  }
+  match self.next_chunk() {
+    Ok(false) => Ok(())
+    Ok(true) => Err(UpdaterError::DeltaFormat("delta stream goes on past made_size"))
+    Err(e) => Err(e)
+  }
+}
+
+///| Apply `h.inflate` ranges to `raw_old` using bounded `flate::deflate_decompress_with_limit`.
+///| Checks remaining budget before every literal, inflated, and trailing append.
+fn expand_old_with_inflate_ranges(
+  raw_old : Bytes,
+  ranges : Array[DeltaRange],
+  expected_old_size : Int64,
+  max_output_size : Int64,
+) -> Result[Bytes, UpdaterError] {
+  if ranges.length() == 0 {
+    return Ok(raw_old)
+  }
+  if expected_old_size < 0L || expected_old_size > max_output_size {
+    return Err(UpdaterError::DeltaLimitExceeded("delta old_size exceeds allowed cap"))
+  }
+  let raw_len = raw_old.length().to_int64()
+  let out : Array[Byte] = []
+  let mut p = 0L
+  let mut i = 0
+  while i < ranges.length() {
+    let r = ranges[i]
+    if r.at < p || r.at + r.len > raw_len {
+      return Err(UpdaterError::DeltaOutOfBounds("delta inflate range exceeds old buffer"))
+    }
+    let lit_len = r.at - p
+    if out.length().to_int64() + lit_len > expected_old_size {
+      return Err(UpdaterError::DeltaLimitExceeded("inflated old buffer exceeds old_size"))
+    }
+    let mut k = p.to_int()
+    let end_lit = r.at.to_int()
+    while k < end_lit {
+      out.push(raw_old[k])
+      k = k + 1
+    }
+    let rem_budget = expected_old_size - out.length().to_int64()
+    if rem_budget < 0L {
+      return Err(UpdaterError::DeltaLimitExceeded("inflated old buffer exceeds old_size"))
+    }
+    let limit = if rem_budget == 0L { 1 } else { rem_budget.to_int() }
+    let packed = raw_old.slice(r.at.to_int(), (r.at + r.len).to_int())
+    let inf = match flate::deflate_decompress_with_limit(packed, limit) {
+      Ok(b) => b
+      Err(flate::FlateError::OutputLimitExceeded(_)) =>
+      return Err(UpdaterError::DeltaLimitExceeded("inflated old archive range exceeds budget"))
+      Err(_) => return Err(UpdaterError::DeltaFormat("failed to inflate old archive range"))
+    }
+    if inf.length().to_int64() > rem_budget {
+      return Err(UpdaterError::DeltaLimitExceeded("inflated old buffer exceeds old_size"))
+    }
+    push_bytes(out, inf)
+    p = r.at + r.len
+    i = i + 1
+  }
+  let tail_len = raw_len - p
+  if out.length().to_int64() + tail_len > expected_old_size {
+    return Err(UpdaterError::DeltaLimitExceeded("inflated old buffer tail exceeds old_size"))
+  }
+  let mut tail = p.to_int()
+  while tail < raw_old.length() {
+    out.push(raw_old[tail])
+    tail = tail + 1
+  }
+  Ok(array_to_bytes(out))
+}
+
+///| Re-deflate `h.deflate` ranges of the reconstructed `made` bytes using `flate::deflate_compress`.
+///| Enforces `max_output_size` before every literal, compressed, and trailing append.
+fn apply_deflate_ranges(
+  made : Bytes,
+  ranges : Array[DeltaRange],
+  max_output_size : Int64,
+) -> Result[Bytes, UpdaterError] {
+  if ranges.length() == 0 {
+    return Ok(made)
+  }
+  let made_len = made.length().to_int64()
+  let out : Array[Byte] = []
+  let mut p = 0L
+  let mut i = 0
+  while i < ranges.length() {
+    let r = ranges[i]
+    if r.at < p || r.at + r.len > made_len {
+      return Err(UpdaterError::DeltaOutOfBounds("delta deflate range exceeds made_size"))
+    }
+    let lit_len = r.at - p
+    if out.length().to_int64() + lit_len > max_output_size {
+      return Err(UpdaterError::DeltaLimitExceeded("deflated output exceeds max_output_size"))
+    }
+    let mut k = p.to_int()
+    let end_lit = r.at.to_int()
+    while k < end_lit {
+      out.push(made[k])
+      k = k + 1
+    }
+    let slice = made.slice(r.at.to_int(), (r.at + r.len).to_int())
+    let packed = match flate::deflate_compress(slice, 6) {
+      Ok(b) => b
+      Err(_) => return Err(UpdaterError::DeltaFormat("failed to deflate output archive range"))
+    }
+    if out.length().to_int64() + packed.length().to_int64() > max_output_size {
+      return Err(UpdaterError::DeltaLimitExceeded("deflated output range exceeds max_output_size"))
+    }
+    push_bytes(out, packed)
+    p = r.at + r.len
+    i = i + 1
+  }
+  let tail_len = made_len - p
+  if out.length().to_int64() + tail_len > max_output_size {
+    return Err(UpdaterError::DeltaLimitExceeded("deflated output tail exceeds max_output_size"))
+  }
+  let mut tail = p.to_int()
+  while tail < made.length() {
+    out.push(made[tail])
+    tail = tail + 1
+  }
+  Ok(array_to_bytes(out))
+}
+
+///| Apply an `SFDELTA1` patch to `old` bytes, supporting optional `inflate`/`deflate` archive ranges,
+///| standard bspatch `(0, 0, z)` seeks & out-of-bounds zero-fill, pre-allocation caps,
+///| `old_size`/`old_sha256` verification, and optional `expected_made_size`/`expected_made_sha256`.
+pub fn apply_delta_bytes(
+  old : Bytes,
+  delta : Bytes,
+  expected_made_size~ : Int64 = -1L,
+  expected_made_sha256~ : String = "",
+  max_output_size~ : Int64 = MAX_DELTA_OUTPUT,
+) -> Result[Bytes, UpdaterError] {
+  if max_output_size < 0L || max_output_size > MAX_DELTA_OUTPUT {
+    return Err(UpdaterError::DeltaLimitExceeded("invalid max_output_size cap"))
+  }
+  let want_sha = if expected_made_sha256.length() > 0 {
+    let low = ascii_lower(expected_made_sha256)
+    if !is_sha256_hex(low) {
+      return Err(UpdaterError::InvalidHash("expected_made_sha256 must be 64 hex chars"))
+    }
+    low
+  } else {
+    ""
+  }
+
+  let h = parse_delta_header(delta)?
+  if h.made_size < 0L || h.made_size > max_output_size {
+    return Err(UpdaterError::DeltaLimitExceeded("delta made_size exceeds allowed cap"))
+  }
+  if h.deflate.length() == 0 && expected_made_size >= 0L && h.made_size != expected_made_size {
+    return Err(UpdaterError::SizeMismatch("delta made_size does not match expected size"))
+  }
+  let old_blob = expand_old_with_inflate_ranges(old, h.inflate, h.old_size, max_output_size)?
+  if old_blob.length().to_int64() != h.old_size {
+    return Err(UpdaterError::SizeMismatch("old blob size mismatch"))
+  }
+  if crypto::sha256_hex(old_blob) != h.old_sha256 {
+    return Err(UpdaterError::HashMismatch("old blob sha256 mismatch"))
+  }
+
+  let made64 = h.made_size
+  let made = made64.to_int()
+  let max_stream = made64 * 2L + 1048576L
+  let reader = ChunkReader::new(delta, h.payload, max_stream)
+  let out = Bytes::new(made)
+  let ctrl = Bytes::new(24)
+  let old_size = old_blob.length().to_int64()
+  let mut o = 0L
+  let mut p_old = 0L
+
+  while o < made64 {
+    let mut got = 0
+    while got < 24 {
+      let k = reader.take(24 - got)?
+      let mut i = 0
+      while i < k {
+        ctrl[got + i] = reader.buf[reader.pos + i]
+        i = i + 1
+      }
+      reader.pos = reader.pos + k
+      got = got + k
+    }
+    let x = read_i64_le(ctrl, 0)?
+    let y = read_i64_le(ctrl, 8)?
+    let z = read_i64_le(ctrl, 16)?
+    if x < 0L || y < 0L {
+      return Err(UpdaterError::DeltaOutOfBounds("delta record has negative length"))
+    }
+    if x > made64 - o || y > made64 - o - x {
+      return Err(UpdaterError::DeltaOutOfBounds("delta record exceeds made_size"))
+    }
+    let mut left_x = x
+    while left_x > 0L {
+      let want = if left_x > DELTA_CHUNK.to_int64() { DELTA_CHUNK } else { left_x.to_int() }
+      let k = reader.take(want)?
+      let oi = o.to_int()
+      let mut i = 0
+      while i < k {
+        let p_at = p_old + i.to_int64()
+        let old_b = if p_at >= 0L && p_at < old_size {
+          old_blob[p_at.to_int()].to_int() & 0xFF
+        } else {
+          0
+        }
+        let diff_b = reader.buf[reader.pos + i].to_int() & 0xFF
+        out[oi + i] = ((diff_b + old_b) & 0xFF).to_byte()
+        i = i + 1
+      }
+      reader.pos = reader.pos + k
+      o = o + k.to_int64()
+      p_old = p_old + k.to_int64()
+      left_x = left_x - k.to_int64()
+    }
+    let mut left_y = y
+    while left_y > 0L {
+      let want = if left_y > DELTA_CHUNK.to_int64() { DELTA_CHUNK } else { left_y.to_int() }
+      let k = reader.take(want)?
+      let oi = o.to_int()
+      let mut j = 0
+      while j < k {
+        out[oi + j] = reader.buf[reader.pos + j]
+        j = j + 1
+      }
+      reader.pos = reader.pos + k
+      o = o + k.to_int64()
+      left_y = left_y - k.to_int64()
+    }
+    p_old = p_old + z
+  }
+
+  let _ = reader.finish()?
+  let final_out = apply_deflate_ranges(out, h.deflate, max_output_size)?
+  if final_out.length().to_int64() > max_output_size {
+    return Err(UpdaterError::DeltaLimitExceeded("final output size exceeds max_output_size"))
+  }
+  if expected_made_size >= 0L && final_out.length().to_int64() != expected_made_size {
+    return Err(UpdaterError::SizeMismatch("final output size does not match expected size"))
+  }
+  if want_sha.length() > 0 {
+    let got_sha = crypto::sha256_hex(final_out)
+    if got_sha != want_sha {
+      return Err(UpdaterError::HashMismatch("reconstructed output sha256 mismatch"))
+    }
+  }
+  Ok(final_out)
+}
+
+///| Verify an artifact's exact SHA-256 hex digest (normalized lowercase) and optional byte length.
+pub fn verify_artifact_sha256(
+  data : Bytes,
+  expected_sha256 : String,
+  expected_size~ : Int64 = -1L,
+) -> Result[Unit, UpdaterError] {
+  let low = ascii_lower(expected_sha256)
+  if !is_sha256_hex(low) {
+    return Err(UpdaterError::InvalidHash("expected_sha256 must be 64 hex chars"))
+  }
+  if expected_size >= 0L && data.length().to_int64() != expected_size {
+    return Err(UpdaterError::SizeMismatch("artifact byte length mismatch"))
+  }
+  if crypto::sha256_hex(data) != low {
+    return Err(UpdaterError::HashMismatch("artifact sha256 mismatch"))
+  }
+  Ok(())
+}

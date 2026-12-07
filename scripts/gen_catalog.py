@@ -282,6 +282,8 @@ PACKAGE_META = {
                         ["unicode", "uax29", "grapheme", "word-break", "sentence-break", "emoji", "cursor", "segmentation", "分词"]),
     "unicode_width": ("markup-docs", "Unicode 16.0 East Asian Width and terminal display width for scalar values, graphemes and strings",
                       ["unicode", "east-asian-width", "uax11", "terminal", "width", "cjk", "emoji", "字符宽度"]),
+    "updater": ("core-utils", "Sans-IO signed release manifest verification, SemVer rollback guard, binary delta & state machine",
+                ["updater", "auto-update", "ed25519", "manifest", "delta", "bspatch", "semver", "rollback", "state-machine", "自更新"]),
     "url": ("web-net", "WHATWG URL parser with IDNA/Punycode, IPv4/IPv6, percent-encoding, query params and data: URIs",
             ["url", "uri", "whatwg", "idna", "punycode", "querystring", "percent-encoding", "网址"]),
     "utf16": ("core-utils", "UTF-8/UTF-16 code-unit indexing, surrogate pairs, offset mapping, slicing and string utilities",

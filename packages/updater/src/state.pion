@@ -1,0 +1,1965 @@
+///| Pure, deterministic, crash-safe WAL + sans-IO update lifecycle state machine.
+///| Zero IO, zero closures — hosts execute emitted `UpdateEffect` commands and feed
+///| results back as `UpdateEvent` values or direct WAL transitions (`begin_swap`,
+///| `enter_trial`, `confirm_health`, `next_trial_attempt`, `begin_rollback`,
+///| `finish_rollback`, `abort_swap_rollback`, `decide_recovery`, `gc_deletable_builds`).
+
+import "json"
+import "semver"
+
+pub let STATE_SCHEMA_VERSION : Int = 2
+pub let LEGACY_STATE_SCHEMA_VERSION : Int = 1
+pub let DEFAULT_MAX_RETRIES : Int = 3
+pub let DEFAULT_MAX_TRIAL_ATTEMPTS : Int = 2
+pub let MAX_BAD_BUILDS : Int = 32
+pub let MAX_QUARANTINED : Int = 64
+
+///| Complete lifecycle phases of the crash-safe update state machine.
+#derive(Eq)
+pub enum UpdatePhase {
+  Idle
+  Checking
+  Available
+  Downloading
+  Verifying
+  Staged
+  Swapping
+  Trial
+  Committed
+  RollingBack
+  Failed
+}
+
+///| Convert `UpdatePhase` to its canonical lowercase wire string.
+pub fn UpdatePhase::to_string(self : UpdatePhase) -> String {
+  match self {
+    UpdatePhase::Idle => "idle"
+    UpdatePhase::Checking => "checking"
+    UpdatePhase::Available => "available"
+    UpdatePhase::Downloading => "downloading"
+    UpdatePhase::Verifying => "verifying"
+    UpdatePhase::Staged => "staged"
+    UpdatePhase::Swapping => "swapping"
+    UpdatePhase::Trial => "trial"
+    UpdatePhase::Committed => "committed"
+    UpdatePhase::RollingBack => "rolling_back"
+    UpdatePhase::Failed => "failed"
+  }
+}
+
+///| Parse `UpdatePhase` from its canonical lowercase wire string.
+pub fn phase_from_string(s : String) -> Option[UpdatePhase] {
+  if s == "idle" {
+    Some(UpdatePhase::Idle)
+  } else if s == "checking" {
+    Some(UpdatePhase::Checking)
+  } else if s == "available" {
+    Some(UpdatePhase::Available)
+  } else if s == "downloading" {
+    Some(UpdatePhase::Downloading)
+  } else if s == "verifying" {
+    Some(UpdatePhase::Verifying)
+  } else if s == "staged" {
+    Some(UpdatePhase::Staged)
+  } else if s == "swapping" {
+    Some(UpdatePhase::Swapping)
+  } else if s == "trial" {
+    Some(UpdatePhase::Trial)
+  } else if s == "committed" {
+    Some(UpdatePhase::Committed)
+  } else if s == "rolling_back" {
+    Some(UpdatePhase::RollingBack)
+  } else if s == "failed" {
+    Some(UpdatePhase::Failed)
+  } else {
+    None
+  }
+}
+
+///| Return true when an atomic swap / trial / rollback transaction is in flight.
+///| Hard invariant: garbage collection MUST NOT delete any installed build while in flight.
+pub fn is_in_flight(p : UpdatePhase) -> Bool {
+  match p {
+    UpdatePhase::Swapping | UpdatePhase::Trial | UpdatePhase::RollingBack => true
+    _ => false
+  }
+}
+
+///| Health confirmation receipt written by a newly launched trial binary.
+#derive(Eq)
+pub struct HealthReceipt {
+  pub build : Int64
+  pub pid : Int64
+  pub nonce : String
+  pub recorded_at : Int64
+}
+
+///| Last-Known-Good (LKG) build record persisted alongside the WAL.
+#derive(Eq)
+pub struct LkgRecord {
+  pub build : Int64
+  pub updated_at : Int64
+}
+
+///| Deterministic crash-recovery action derived from persisted WAL + filesystem probes.
+#derive(Eq)
+pub enum RecoveryAction {
+  NoOp
+  ClearStaleStage
+  RestoreFromBackup
+  CommitOrRollbackTrial
+  FinishRollback
+}
+
+///| Complete, serializable state snapshot of the crash-safe application updater.
+#derive(Eq)
+pub struct UpdateMachine {
+  pub schema_version : Int
+  pub phase : UpdatePhase
+  pub kind : String
+  pub channel : String
+  pub target : String
+  pub current_version : String
+  pub current_build : Int64
+  pub previous_version : String
+  pub previous_build : Int64
+  pub pending_build : Int64
+  pub trial_build : Int64
+  pub trial_nonce : String
+  pub trial_pid : Int64
+  pub trial_attempts : Int
+  pub max_trial_attempts : Int
+  pub candidate : Option[SelectedArtifact]
+  pub downloaded_bytes : Int64
+  pub total_bytes : Int64
+  pub staged_version : String
+  pub staged_build : Int64
+  pub staged_sha256 : String
+  pub staged_path : String
+  pub backup_path : String
+  pub target_path : String
+  pub highest_seen_published_at : Int64
+  pub highest_seen_build : Int64
+  pub quarantined_versions : Array[String]
+  pub bad_builds : Array[Int64]
+  pub retry_count : Int
+  pub max_retries : Int
+  pub last_error : String
+  pub updated_at : Int64
+}
+
+///| Decision returned when a previous trial launch failed without committing health.
+#derive(Eq)
+pub enum TrialDecision {
+  Retry(UpdateMachine)
+  Rollback(UpdateMachine)
+}
+
+///| Input events driving `UpdateMachine::step` transitions.
+#derive(Eq)
+pub enum UpdateEvent {
+  StartCheck(Int64)
+  CheckUpToDate(Int64)
+  CheckFound(SelectedArtifact, Int64)
+  StartDownload(Int64)
+  DownloadProgress(Int64, Int64, Int64)
+  DownloadCompleted(Int64)
+  VerifySucceeded(String, String, String, Int64, Int64)
+  DeltaFallbackToFull(String, Int64)
+  BeginSwap(String, String, Int64)
+  EnterTrial(String, Int64)
+  ConfirmHealth(HealthReceipt, Int64)
+  FinishRollback(String, Int64)
+  Fail(String, Bool, Int64)
+  Reset(Int64)
+}
+
+///| Declarative IO effects returned to the host after a state transition.
+#derive(Eq)
+pub enum UpdateEffect {
+  NoEffect
+  FetchManifest(String, String, String)
+  DownloadArtifact(SelectedArtifact)
+  VerifyArtifact(SelectedArtifact)
+  SwapStaged(String, String, String, String)
+  LaunchTrial(String, String)
+  RestoreFromBackup(String, String)
+  CleanupStaged(String)
+}
+
+fn is_safe_host_path(path : String) -> Bool {
+  if path.length() == 0 || path.length() > 1024 {
+    return false
+  }
+  let mut seg_start = 0
+  let mut i = 0
+  while i <= path.length() {
+    let at_end = i == path.length()
+    let c = if at_end { 47 } else { path.code_unit_at(i) & 0xFF }
+    if c == 0 || c < 32 {
+      return false
+    }
+    if c == 47 || c == 92 {
+      let seg = path.slice(seg_start, i)
+      if seg == ".." {
+        return false
+      }
+      seg_start = i + 1
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| Return true if `build` is quarantined in `m.bad_builds`.
+pub fn is_bad_build(m : UpdateMachine, build : Int64) -> Bool {
+  if build <= 0L {
+    return false
+  }
+  let mut i = 0
+  while i < m.bad_builds.length() {
+    if m.bad_builds[i] == build {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| Return true if `version` is quarantined in `m.quarantined_versions` (SemVer precedence equality).
+pub fn is_quarantined_version(m : UpdateMachine, version : String) -> Bool {
+  match semver::parse_version(version) {
+    Ok(v) => contains_semver_precedence(m.quarantined_versions, v)
+    Err(_) => false
+  }
+}
+
+///| Append `build` to a deduplicated FIFO-capped `bad_builds` ring (`MAX_BAD_BUILDS = 32`).
+pub fn add_bad_build(existing : Array[Int64], build : Int64) -> Array[Int64] {
+  let out : Array[Int64] = []
+  let mut already = false
+  let mut i = 0
+  while i < existing.length() {
+    let v = existing[i]
+    if v == build {
+      already = true
+    }
+    out.push(v)
+    i = i + 1
+  }
+  if build > 0L && !already {
+    out.push(build)
+  }
+  if out.length() > MAX_BAD_BUILDS {
+    let trimmed : Array[Int64] = []
+    let mut j = out.length() - MAX_BAD_BUILDS
+    while j < out.length() {
+      trimmed.push(out[j])
+      j = j + 1
+    }
+    trimmed
+  } else {
+    out
+  }
+}
+
+fn add_quarantined_version(existing : Array[String], version : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut already = false
+  let mut i = 0
+  while i < existing.length() {
+    let v = existing[i]
+    if v == version {
+      already = true
+    }
+    out.push(v)
+    i = i + 1
+  }
+  if version.length() > 0 && !already {
+    out.push(version)
+  }
+  if out.length() > MAX_QUARANTINED {
+    let trimmed : Array[String] = []
+    let mut j = out.length() - MAX_QUARANTINED
+    while j < out.length() {
+      trimmed.push(out[j])
+      j = j + 1
+    }
+    trimmed
+  } else {
+    out
+  }
+}
+
+///| Create a fresh `UpdateMachine` in `Idle` state.
+pub fn UpdateMachine::new(
+  kind : String,
+  current_version : String,
+  channel~ : String = "",
+  target~ : String = "",
+  current_build~ : Int64 = 0L,
+  max_retries~ : Int = DEFAULT_MAX_RETRIES,
+  max_trial_attempts~ : Int = DEFAULT_MAX_TRIAL_ATTEMPTS,
+  now_unix~ : Int64 = 0L,
+) -> Result[UpdateMachine, UpdaterError] {
+  if trim_ascii(kind).length() == 0 {
+    return Err(UpdaterError::InvalidState("kind must be non-empty"))
+  }
+  match semver::parse_version(current_version) {
+    Ok(_) => ()
+    Err(_) => return Err(UpdaterError::InvalidState("current_version must be valid semver"))
+  }
+  if current_build < 0L {
+    return Err(UpdaterError::InvalidState("current_build must be non-negative"))
+  }
+  let retries = if max_retries >= 0 { max_retries } else { DEFAULT_MAX_RETRIES }
+  let trials = if max_trial_attempts > 0 { max_trial_attempts } else { DEFAULT_MAX_TRIAL_ATTEMPTS }
+  Ok(UpdateMachine::{
+    schema_version: STATE_SCHEMA_VERSION,
+    phase: UpdatePhase::Idle,
+    kind: kind,
+    channel: channel,
+    target: target,
+    current_version: current_version,
+    current_build: current_build,
+    previous_version: "",
+    previous_build: 0L,
+    pending_build: 0L,
+    trial_build: 0L,
+    trial_nonce: "",
+    trial_pid: 0L,
+    trial_attempts: 0,
+    max_trial_attempts: trials,
+    candidate: None,
+    downloaded_bytes: 0L,
+    total_bytes: 0L,
+    staged_version: "",
+    staged_build: 0L,
+    staged_sha256: "",
+    staged_path: "",
+    backup_path: "",
+    target_path: "",
+    highest_seen_published_at: 0L,
+    highest_seen_build: current_build,
+    quarantined_versions: [],
+    bad_builds: [],
+    retry_count: 0,
+    max_retries: retries,
+    last_error: "",
+    updated_at: now_unix,
+  })
+}
+
+fn clone_with(
+  m : UpdateMachine,
+  phase~ : UpdatePhase = m.phase,
+  current_version~ : String = m.current_version,
+  current_build~ : Int64 = m.current_build,
+  previous_version~ : String = m.previous_version,
+  previous_build~ : Int64 = m.previous_build,
+  pending_build~ : Int64 = m.pending_build,
+  trial_build~ : Int64 = m.trial_build,
+  trial_nonce~ : String = m.trial_nonce,
+  trial_pid~ : Int64 = m.trial_pid,
+  trial_attempts~ : Int = m.trial_attempts,
+  candidate~ : Option[SelectedArtifact] = m.candidate,
+  downloaded_bytes~ : Int64 = m.downloaded_bytes,
+  total_bytes~ : Int64 = m.total_bytes,
+  staged_version~ : String = m.staged_version,
+  staged_build~ : Int64 = m.staged_build,
+  staged_sha256~ : String = m.staged_sha256,
+  staged_path~ : String = m.staged_path,
+  backup_path~ : String = m.backup_path,
+  target_path~ : String = m.target_path,
+  highest_seen_published_at~ : Int64 = m.highest_seen_published_at,
+  highest_seen_build~ : Int64 = m.highest_seen_build,
+  quarantined_versions~ : Array[String] = m.quarantined_versions,
+  bad_builds~ : Array[Int64] = m.bad_builds,
+  retry_count~ : Int = m.retry_count,
+  last_error~ : String = m.last_error,
+  updated_at~ : Int64 = m.updated_at,
+) -> UpdateMachine {
+  UpdateMachine::{
+    schema_version: m.schema_version,
+    phase: phase,
+    kind: m.kind,
+    channel: m.channel,
+    target: m.target,
+    current_version: current_version,
+    current_build: current_build,
+    previous_version: previous_version,
+    previous_build: previous_build,
+    pending_build: pending_build,
+    trial_build: trial_build,
+    trial_nonce: trial_nonce,
+    trial_pid: trial_pid,
+    trial_attempts: trial_attempts,
+    max_trial_attempts: m.max_trial_attempts,
+    candidate: candidate,
+    downloaded_bytes: downloaded_bytes,
+    total_bytes: total_bytes,
+    staged_version: staged_version,
+    staged_build: staged_build,
+    staged_sha256: staged_sha256,
+    staged_path: staged_path,
+    backup_path: backup_path,
+    target_path: target_path,
+    highest_seen_published_at: highest_seen_published_at,
+    highest_seen_build: highest_seen_build,
+    quarantined_versions: quarantined_versions,
+    bad_builds: bad_builds,
+    retry_count: retry_count,
+    max_retries: m.max_retries,
+    last_error: last_error,
+    updated_at: updated_at,
+  }
+}
+
+// ── Direct Crash-Safe WAL Operations (1:1 parity with production WAL invariants) ──
+
+///| Record a fully verified staged release. Refuses quarantined builds or in-flight transactions.
+pub fn mark_staged(
+  s : UpdateMachine,
+  build : Int64,
+  staged_path : String,
+  now_unix : Int64,
+  staged_version~ : String = "",
+  allow_downgrade~ : Bool = false,
+  staged_sha256~ : String = "",
+) -> Result[UpdateMachine, UpdaterError] {
+  if is_in_flight(s.phase) {
+    return Err(UpdaterError::InvalidTransition("cannot stage while transaction is in flight (" + s.phase.to_string() + ")"))
+  }
+  if build <= 0L {
+    return Err(UpdaterError::InvalidState("staged build must be positive"))
+  }
+  if !is_safe_host_path(staged_path) {
+    return Err(UpdaterError::UnsafePath("staged_path is invalid or unsafe"))
+  }
+  let low_sha = ascii_lower(staged_sha256)
+  if !is_sha256_hex(low_sha) {
+    return Err(UpdaterError::InvalidHash("mark_staged requires valid 64-hex staged_sha256"))
+  }
+  if is_bad_build(s, build) {
+    return Err(UpdaterError::VersionQuarantined("build " + build.to_string() + " is quarantined in bad_builds"))
+  }
+  if !allow_downgrade && s.current_build > 0L && build <= s.current_build {
+    return Err(UpdaterError::DowngradeRejected("staged build is not newer than current build"))
+  }
+  let ver = if staged_version.length() > 0 { staged_version } else { s.current_version }
+  match semver::parse_version(ver) {
+    Ok(_) => ()
+    Err(_) => return Err(UpdaterError::InvalidState("staged_version invalid semver"))
+  }
+  if is_quarantined_version(s, ver) {
+    return Err(UpdaterError::VersionQuarantined("version " + ver + " is quarantined"))
+  }
+  let hi_b = if build > s.highest_seen_build { build } else { s.highest_seen_build }
+  let bound_cand : Option[SelectedArtifact] = match s.candidate {
+    Some(existing) =>
+    if existing.build == build && existing.version == ver {
+      if existing.target_sha256 != low_sha {
+        return Err(UpdaterError::HashMismatch("staged_sha256 does not match selected candidate target"))
+      }
+      Some(existing)
+    } else if s.phase == UpdatePhase::Staged &&
+    existing.build != build &&
+    (allow_downgrade || build > existing.build) {
+      Some(
+        SelectedArtifact::{
+          kind: s.kind,
+          channel: s.channel,
+          target: s.target,
+          version: ver,
+          build: build,
+          published_at: s.highest_seen_published_at,
+          download_file: "staged-" + build.to_string(),
+          download_sha256: low_sha,
+          download_size: 1L,
+          target_sha256: low_sha,
+          target_size: 1L,
+          is_delta: false,
+          from_version: s.current_version,
+          from_build: s.current_build,
+          full_file: "staged-" + build.to_string(),
+          full_sha256: low_sha,
+          full_size: 1L,
+          raw: None,
+        },
+      )
+    } else {
+      return Err(UpdaterError::InvalidState("staged build/version conflicts with active candidate"))
+    }
+    None =>
+    Some(
+      SelectedArtifact::{
+        kind: s.kind,
+        channel: s.channel,
+        target: s.target,
+        version: ver,
+        build: build,
+        published_at: s.highest_seen_published_at,
+        download_file: "staged-" + build.to_string(),
+        download_sha256: low_sha,
+        download_size: 1L,
+        target_sha256: low_sha,
+        target_size: 1L,
+        is_delta: false,
+        from_version: s.current_version,
+        from_build: s.current_build,
+        full_file: "staged-" + build.to_string(),
+        full_sha256: low_sha,
+        full_size: 1L,
+        raw: None,
+      },
+    )
+  }
+  Ok(
+    clone_with(
+      s,
+      phase=UpdatePhase::Staged,
+      pending_build=build,
+      trial_build=0L,
+      trial_nonce="",
+      trial_pid=0L,
+      trial_attempts=0,
+      candidate=bound_cand,
+      staged_version=ver,
+      staged_build=build,
+      staged_path=staged_path,
+      staged_sha256=low_sha,
+      highest_seen_build=hi_b,
+      last_error="",
+      updated_at=now_unix,
+    ),
+  )
+}
+
+///| Begin the atomic swap phase (WAL written & fsynced BEFORE touching target).
+pub fn begin_swap(
+  s : UpdateMachine,
+  target_path : String,
+  backup_path : String,
+  now_unix : Int64,
+) -> Result[UpdateMachine, UpdaterError] {
+  if s.phase != UpdatePhase::Staged {
+    return Err(UpdaterError::InvalidTransition("begin_swap requires staged phase, got " + s.phase.to_string()))
+  }
+  if s.pending_build <= 0L && s.staged_version.length() == 0 {
+    return Err(UpdaterError::InvalidState("begin_swap requires pending_build or staged_version"))
+  }
+  if !is_safe_host_path(target_path) || !is_safe_host_path(backup_path) {
+    return Err(UpdaterError::UnsafePath("begin_swap requires safe target_path and backup_path"))
+  }
+  match s.candidate {
+    Some(art) => {
+      if s.staged_sha256.length() == 0 || s.staged_sha256 != art.target_sha256 {
+        return Err(UpdaterError::HashMismatch("staged_sha256 does not match verified candidate target"))
+      }
+      if s.pending_build != art.build || s.staged_version != art.version || s.staged_build != art.build {
+        return Err(UpdaterError::InvalidState("staged version/build/pending_build does not match verified candidate"))
+      }
+    }
+    None => return Err(UpdaterError::InvalidState("begin_swap requires verified candidate artifact"))
+  }
+  Ok(
+    clone_with(
+      s,
+      phase=UpdatePhase::Swapping,
+      previous_version=s.current_version,
+      previous_build=s.current_build,
+      trial_build=s.pending_build,
+      trial_nonce="",
+      trial_pid=0L,
+      trial_attempts=0,
+      backup_path=backup_path,
+      target_path=target_path,
+      last_error="",
+      updated_at=now_unix,
+    ),
+  )
+}
+
+///| Transition from `Swapping` (or `Staged` for immutable-slot launch) into `Trial`.
+pub fn enter_trial(
+  s : UpdateMachine,
+  nonce : String,
+  now_unix : Int64,
+) -> Result[UpdateMachine, UpdaterError] {
+  if s.phase != UpdatePhase::Swapping && s.phase != UpdatePhase::Staged {
+    return Err(UpdaterError::InvalidTransition("enter_trial requires swapping or staged phase, got " + s.phase.to_string()))
+  }
+  if nonce.length() == 0 {
+    return Err(UpdaterError::InvalidState("enter_trial requires non-empty nonce"))
+  }
+  let next_build = if s.trial_build > 0L { s.trial_build } else { s.pending_build }
+  if next_build <= 0L && s.staged_version.length() == 0 {
+    return Err(UpdaterError::InvalidState("enter_trial requires positive trial build or staged_version"))
+  }
+  let prev_b = if s.previous_build > 0L && s.phase == UpdatePhase::Swapping {
+    s.previous_build
+  } else {
+    s.current_build
+  }
+  let prev_v = if s.previous_version.length() > 0 && s.phase == UpdatePhase::Swapping {
+    s.previous_version
+  } else {
+    s.current_version
+  }
+  // Direct Staged -> Trial (immutable-slot mode, skipping Swapping) ALWAYS launches `staged_path`
+  // and clears `backup_path` so slot mode is unambiguously distinguished from in-place swap mode.
+  let (slot_target, slot_backup) = if s.phase == UpdatePhase::Staged {
+    (s.staged_path, "")
+  } else {
+    (s.target_path, s.backup_path)
+  }
+  Ok(
+    clone_with(
+      s,
+      phase=UpdatePhase::Trial,
+      previous_version=prev_v,
+      previous_build=prev_b,
+      pending_build=0L,
+      trial_build=next_build,
+      trial_nonce=nonce,
+      trial_pid=0L,
+      trial_attempts=1,
+      backup_path=slot_backup,
+      target_path=slot_target,
+      last_error="",
+      updated_at=now_unix,
+    ),
+  )
+}
+
+///| Record the OS PID of the currently running trial process (`-1` marks unverified).
+pub fn set_trial_pid(s : UpdateMachine, pid : Int64) -> UpdateMachine {
+  clone_with(s, trial_pid=pid)
+}
+
+///| Called on startup when a previous launch entered `Trial` without committing health.
+///| Either allows one more retry (up to `max_trial_attempts`) or triggers rollback & quarantine.
+pub fn next_trial_attempt(
+  s : UpdateMachine,
+  new_nonce : String,
+  reason : String,
+  now_unix : Int64,
+) -> TrialDecision {
+  let limit = if s.max_trial_attempts > 0 { s.max_trial_attempts } else { DEFAULT_MAX_TRIAL_ATTEMPTS }
+  if s.trial_attempts < limit && new_nonce.length() > 0 {
+    TrialDecision::Retry(
+      clone_with(
+        s,
+        phase=UpdatePhase::Trial,
+        pending_build=0L,
+        trial_nonce=new_nonce,
+        trial_pid=0L,
+        trial_attempts=s.trial_attempts + 1,
+        last_error=reason,
+        updated_at=now_unix,
+      ),
+    )
+  } else {
+    TrialDecision::Rollback(begin_rollback(s, reason, now_unix))
+  }
+}
+
+///| Commit a healthy trial launch. Strictly verifies phase, build, non-empty matching nonce, and PID.
+pub fn confirm_health(
+  s : UpdateMachine,
+  receipt : HealthReceipt,
+  now_unix : Int64,
+) -> Result[UpdateMachine, UpdaterError] {
+  if s.phase != UpdatePhase::Trial {
+    return Err(UpdaterError::InvalidTransition("confirm_health requires trial phase, got " + s.phase.to_string()))
+  }
+  if s.trial_build > 0L && (receipt.build != s.trial_build || receipt.build <= 0L) {
+    return Err(UpdaterError::InvalidState("health receipt build mismatch"))
+  }
+  if s.trial_nonce.length() == 0 || receipt.nonce != s.trial_nonce {
+    return Err(UpdaterError::InvalidState("health receipt nonce mismatch"))
+  }
+  if receipt.pid <= 0L {
+    return Err(UpdaterError::InvalidState("health receipt pid must be positive"))
+  }
+  if s.trial_pid < 0L {
+    return Err(UpdaterError::InvalidState("trial pid not verified against target bundle"))
+  }
+  if s.trial_pid > 0L && receipt.pid != s.trial_pid {
+    return Err(UpdaterError::InvalidState("health receipt pid mismatch"))
+  }
+  let next_ver = if s.staged_version.length() > 0 { s.staged_version } else { s.current_version }
+  let next_build = if s.trial_build > 0L { s.trial_build } else { s.current_build }
+  Ok(
+    clone_with(
+      s,
+      phase=UpdatePhase::Committed,
+      current_version=next_ver,
+      current_build=next_build,
+      pending_build=0L,
+      trial_build=0L,
+      trial_nonce="",
+      trial_pid=0L,
+      trial_attempts=0,
+      candidate=None,
+      downloaded_bytes=0L,
+      total_bytes=0L,
+      staged_version="",
+      staged_build=0L,
+      staged_path="",
+      staged_sha256="",
+      backup_path="",
+      retry_count=0,
+      last_error="",
+      updated_at=now_unix,
+    ),
+  )
+}
+
+///| Transition to `RollingBack` and quarantine the failing trial build/version.
+pub fn begin_rollback(
+  s : UpdateMachine,
+  reason : String,
+  now_unix : Int64,
+) -> UpdateMachine {
+  let bad_b = if s.trial_build > 0L {
+    add_bad_build(s.bad_builds, s.trial_build)
+  } else if s.pending_build > 0L {
+    add_bad_build(s.bad_builds, s.pending_build)
+  } else {
+    s.bad_builds
+  }
+  let bad_v = if s.staged_version.length() > 0 && s.staged_version != s.current_version {
+    add_quarantined_version(s.quarantined_versions, s.staged_version)
+  } else {
+    s.quarantined_versions
+  }
+  clone_with(
+    s,
+    phase=UpdatePhase::RollingBack,
+    pending_build=0L,
+    trial_nonce="",
+    trial_pid=0L,
+    quarantined_versions=bad_v,
+    bad_builds=bad_b,
+    last_error=reason,
+    updated_at=now_unix,
+  )
+}
+
+///| Finalize rollback after the previous known-good version is restored in place.
+pub fn finish_rollback(
+  s : UpdateMachine,
+  reason : String,
+  now_unix : Int64,
+) -> UpdateMachine {
+  let bad_b = if s.trial_build > 0L {
+    add_bad_build(s.bad_builds, s.trial_build)
+  } else {
+    s.bad_builds
+  }
+  let restored_b = if s.previous_build > 0L { s.previous_build } else { s.current_build }
+  let restored_v = if s.previous_version.length() > 0 { s.previous_version } else { s.current_version }
+  clone_with(
+    s,
+    phase=UpdatePhase::Idle,
+    current_version=restored_v,
+    current_build=restored_b,
+    pending_build=0L,
+    trial_build=0L,
+    trial_nonce="",
+    trial_pid=0L,
+    trial_attempts=0,
+    candidate=None,
+    downloaded_bytes=0L,
+    total_bytes=0L,
+    staged_version="",
+    staged_build=0L,
+    staged_path="",
+    staged_sha256="",
+    backup_path="",
+    bad_builds=bad_b,
+    last_error=reason,
+    updated_at=now_unix,
+  )
+}
+
+///| Finalize recovery from an interrupted `Swapping` phase after restoring the previous build
+///| in place WITHOUT quarantining `trial_build` (interruption happened before candidate ran).
+pub fn abort_swap_rollback(
+  s : UpdateMachine,
+  reason : String,
+  now_unix : Int64,
+) -> UpdateMachine {
+  let restored_b = if s.previous_build > 0L { s.previous_build } else { s.current_build }
+  let restored_v = if s.previous_version.length() > 0 { s.previous_version } else { s.current_version }
+  clone_with(
+    s,
+    phase=UpdatePhase::Idle,
+    current_version=restored_v,
+    current_build=restored_b,
+    pending_build=0L,
+    trial_build=0L,
+    trial_nonce="",
+    trial_pid=0L,
+    trial_attempts=0,
+    candidate=None,
+    downloaded_bytes=0L,
+    total_bytes=0L,
+    staged_version="",
+    staged_build=0L,
+    staged_path="",
+    staged_sha256="",
+    backup_path="",
+    last_error=reason,
+    updated_at=now_unix,
+  )
+}
+
+///| Clear a stale staged entry (e.g. staging directory disappeared before swap).
+pub fn clear_stage(s : UpdateMachine, reason : String, now_unix : Int64) -> UpdateMachine {
+  clone_with(
+    s,
+    phase=UpdatePhase::Idle,
+    pending_build=0L,
+    trial_build=0L,
+    trial_nonce="",
+    trial_pid=0L,
+    trial_attempts=0,
+    candidate=None,
+    downloaded_bytes=0L,
+    total_bytes=0L,
+    staged_version="",
+    staged_build=0L,
+    staged_path="",
+    staged_sha256="",
+    backup_path="",
+    last_error=reason,
+    updated_at=now_unix,
+  )
+}
+
+///| Active build that a slot launcher should run right now (`trial_build` during `Trial`, else `current_build`).
+pub fn active_build(s : UpdateMachine) -> Int64 {
+  match s.phase {
+    UpdatePhase::Trial => if s.trial_build > 0L { s.trial_build } else { s.current_build }
+    UpdatePhase::RollingBack => if s.previous_build > 0L { s.previous_build } else { s.current_build }
+    _ => s.current_build
+  }
+}
+
+///| Hard invariant: NEVER GC any build while a transaction is in flight (`Swapping`/`Trial`/`RollingBack`),
+///| and NEVER GC `current_build`, `previous_build`, `pending_build`, or `trial_build`.
+pub fn gc_deletable_builds(s : UpdateMachine, installed_builds : Array[Int64]) -> Array[Int64] {
+  if is_in_flight(s.phase) {
+    return []
+  }
+  let deletable : Array[Int64] = []
+  let mut i = 0
+  while i < installed_builds.length() {
+    let b = installed_builds[i]
+    let protected = b == s.current_build ||
+    b == s.previous_build ||
+    b == s.pending_build ||
+    b == s.trial_build
+    if !protected {
+      deletable.push(b)
+    }
+    i = i + 1
+  }
+  deletable
+}
+
+///| Determine deterministic crash-recovery action from persisted journal + filesystem probes.
+pub fn decide_recovery(
+  s : UpdateMachine,
+  target_exists : Bool,
+  staged_exists : Bool,
+  backup_exists : Bool,
+) -> RecoveryAction {
+  match s.phase {
+    UpdatePhase::Idle | UpdatePhase::Committed | UpdatePhase::Checking | UpdatePhase::Available | UpdatePhase::Downloading | UpdatePhase::Verifying | UpdatePhase::Failed =>
+    RecoveryAction::NoOp
+    UpdatePhase::Staged =>
+    if staged_exists {
+      RecoveryAction::NoOp
+    } else {
+      RecoveryAction::ClearStaleStage
+    }
+    UpdatePhase::Swapping =>
+    if backup_exists || staged_exists || !target_exists {
+      RecoveryAction::RestoreFromBackup
+    } else {
+      RecoveryAction::ClearStaleStage
+    }
+    UpdatePhase::Trial => RecoveryAction::CommitOrRollbackTrial
+    UpdatePhase::RollingBack =>
+    if backup_exists || s.previous_build > 0L {
+      RecoveryAction::FinishRollback
+    } else {
+      RecoveryAction::NoOp
+    }
+  }
+}
+
+// ── Sans-IO Event-Driven Step Engine ──
+
+///| Advance `UpdateMachine` deterministically by one `UpdateEvent`, returning `(next_state, effect)`.
+pub fn UpdateMachine::step(
+  self : UpdateMachine,
+  event : UpdateEvent,
+) -> Result[(UpdateMachine, UpdateEffect), UpdaterError] {
+  match event {
+    UpdateEvent::StartCheck(now) =>
+    match self.phase {
+      UpdatePhase::Idle | UpdatePhase::Committed =>
+      Ok(
+        (
+          clone_with(
+            self,
+            phase=UpdatePhase::Checking,
+            candidate=None,
+            downloaded_bytes=0L,
+            total_bytes=0L,
+            last_error="",
+            updated_at=now,
+          ),
+          UpdateEffect::FetchManifest(self.kind, self.channel, self.target),
+        ),
+      )
+      UpdatePhase::Failed => {
+        if self.retry_count >= self.max_retries {
+          return Err(UpdaterError::InvalidTransition("retry budget exhausted; reset required"))
+        }
+        Ok(
+          (
+            clone_with(
+              self,
+              phase=UpdatePhase::Checking,
+              candidate=None,
+              downloaded_bytes=0L,
+              total_bytes=0L,
+              retry_count=self.retry_count + 1,
+              last_error="",
+              updated_at=now,
+            ),
+            UpdateEffect::FetchManifest(self.kind, self.channel, self.target),
+          ),
+        )
+      }
+      _ => Err(UpdaterError::InvalidTransition("StartCheck not allowed from " + self.phase.to_string()))
+    }
+
+    UpdateEvent::CheckUpToDate(now) =>
+    if self.phase != UpdatePhase::Checking {
+      Err(UpdaterError::InvalidTransition("CheckUpToDate only valid from Checking"))
+    } else {
+      Ok(
+        (
+          clone_with(
+            self,
+            phase=UpdatePhase::Idle,
+            candidate=None,
+            retry_count=0,
+            last_error="",
+            updated_at=now,
+          ),
+          UpdateEffect::NoEffect,
+        ),
+      )
+    }
+
+    UpdateEvent::CheckFound(art, now) => {
+      if self.phase != UpdatePhase::Checking {
+        return Err(UpdaterError::InvalidTransition("CheckFound only valid from Checking"))
+      }
+      if art.kind != self.kind {
+        return Err(UpdaterError::KindMismatch("candidate kind does not match machine kind"))
+      }
+      if self.channel.length() > 0 && art.channel != self.channel {
+        return Err(UpdaterError::ChannelMismatch("candidate channel does not match machine channel"))
+      }
+      if self.target.length() > 0 && art.target != self.target {
+        return Err(UpdaterError::TargetNotFound("candidate target does not match machine target"))
+      }
+      if !is_safe_rel_path(art.download_file) || !is_safe_rel_path(art.full_file) {
+        return Err(UpdaterError::UnsafePath("candidate artifact has unsafe relative path"))
+      }
+      if !is_sha256_hex(art.download_sha256) || !is_sha256_hex(art.target_sha256) || !is_sha256_hex(art.full_sha256) {
+        return Err(UpdaterError::InvalidHash("candidate artifact has invalid sha256"))
+      }
+      if art.download_size <= 0L || art.target_size <= 0L || art.full_size <= 0L {
+        return Err(UpdaterError::InvalidState("candidate artifact sizes must be positive"))
+      }
+      if art.is_delta {
+        match art.raw {
+          Some(r) =>
+          if r.sha256 != art.target_sha256 || r.size != art.target_size {
+            return Err(UpdaterError::InvalidState("delta candidate target hash/size must match signed raw"))
+          }
+          None => return Err(UpdaterError::InvalidState("delta candidate requires signed raw metadata"))
+        }
+      }
+      if is_bad_build(self, art.build) || is_quarantined_version(self, art.version) {
+        return Err(UpdaterError::VersionQuarantined("candidate version/build is quarantined"))
+      }
+      let hi_pub = if art.published_at > self.highest_seen_published_at {
+        art.published_at
+      } else {
+        self.highest_seen_published_at
+      }
+      let hi_bld = if art.build > self.highest_seen_build {
+        art.build
+      } else {
+        self.highest_seen_build
+      }
+      Ok(
+        (
+          clone_with(
+            self,
+            phase=UpdatePhase::Available,
+            candidate=Some(art),
+            downloaded_bytes=0L,
+            total_bytes=art.download_size,
+            highest_seen_published_at=hi_pub,
+            highest_seen_build=hi_bld,
+            last_error="",
+            updated_at=now,
+          ),
+          UpdateEffect::NoEffect,
+        ),
+      )
+    }
+
+    UpdateEvent::StartDownload(now) =>
+    if self.phase != UpdatePhase::Available {
+      Err(UpdaterError::InvalidTransition("StartDownload only valid from Available"))
+    } else {
+      match self.candidate {
+        Some(art) =>
+        Ok(
+          (
+            clone_with(
+              self,
+              phase=UpdatePhase::Downloading,
+              downloaded_bytes=0L,
+              total_bytes=art.download_size,
+              last_error="",
+              updated_at=now,
+            ),
+            UpdateEffect::DownloadArtifact(art),
+          ),
+        )
+        None => Err(UpdaterError::InvalidState("Available phase missing candidate"))
+      }
+    }
+
+    UpdateEvent::DownloadProgress(downloaded, total, now) => {
+      if self.phase != UpdatePhase::Downloading {
+        return Err(UpdaterError::InvalidTransition("DownloadProgress only valid from Downloading"))
+      }
+      if downloaded < 0L || total < 0L {
+        return Err(UpdaterError::InvalidState("download progress bytes cannot be negative"))
+      }
+      if total > 0L && downloaded > total {
+        return Err(UpdaterError::InvalidState("downloaded_bytes exceeds total_bytes"))
+      }
+      let eff_total = if total > 0L { total } else { self.total_bytes }
+      Ok(
+        (
+          clone_with(
+            self,
+            downloaded_bytes=downloaded,
+            total_bytes=eff_total,
+            updated_at=now,
+          ),
+          UpdateEffect::NoEffect,
+        ),
+      )
+    }
+
+    UpdateEvent::DownloadCompleted(now) =>
+    if self.phase != UpdatePhase::Downloading {
+      Err(UpdaterError::InvalidTransition("DownloadCompleted only valid from Downloading"))
+    } else {
+      match self.candidate {
+        Some(art) =>
+        Ok(
+          (
+            clone_with(
+              self,
+              phase=UpdatePhase::Verifying,
+              downloaded_bytes=art.download_size,
+              total_bytes=art.download_size,
+              updated_at=now,
+            ),
+            UpdateEffect::VerifyArtifact(art),
+          ),
+        )
+        None => Err(UpdaterError::InvalidState("Downloading phase missing candidate"))
+      }
+    }
+
+    UpdateEvent::VerifySucceeded(staged_path, dl_sha, tgt_sha, tgt_size, now) => {
+      if self.phase != UpdatePhase::Verifying {
+        return Err(UpdaterError::InvalidTransition("VerifySucceeded only valid from Verifying"))
+      }
+      let art = match self.candidate {
+        Some(a) => a
+        None => return Err(UpdaterError::InvalidState("Verifying phase missing candidate"))
+      }
+      if !is_safe_host_path(staged_path) {
+        return Err(UpdaterError::UnsafePath("staged_path is invalid or unsafe"))
+      }
+      let dl_low = ascii_lower(dl_sha)
+      let tgt_low = ascii_lower(tgt_sha)
+      if !is_sha256_hex(dl_low) || !is_sha256_hex(tgt_low) {
+        return Err(UpdaterError::InvalidHash("verification sha256 must be 64 hex chars"))
+      }
+      if dl_low != art.download_sha256 {
+        return Err(UpdaterError::HashMismatch("downloaded artifact sha256 mismatch"))
+      }
+      if tgt_low != art.target_sha256 {
+        return Err(UpdaterError::HashMismatch("reconstructed target sha256 mismatch"))
+      }
+      if tgt_size != art.target_size {
+        return Err(UpdaterError::SizeMismatch("reconstructed target size mismatch"))
+      }
+      if art.is_delta && dl_low == tgt_low {
+        return Err(UpdaterError::InvalidState("raw delta patch cannot be staged as final target"))
+      }
+      Ok(
+        (
+          clone_with(
+            self,
+            phase=UpdatePhase::Staged,
+            pending_build=art.build,
+            staged_version=art.version,
+            staged_build=art.build,
+            staged_sha256=tgt_low,
+            staged_path=staged_path,
+            last_error="",
+            updated_at=now,
+          ),
+          UpdateEffect::NoEffect,
+        ),
+      )
+    }
+
+    UpdateEvent::DeltaFallbackToFull(reason, now) => {
+      if self.phase != UpdatePhase::Verifying && self.phase != UpdatePhase::Downloading {
+        return Err(UpdaterError::InvalidTransition("DeltaFallbackToFull only valid from Downloading or Verifying"))
+      }
+      let art = match self.candidate {
+        Some(a) => a
+        None => return Err(UpdaterError::InvalidState("Verifying phase missing candidate"))
+      }
+      if !art.is_delta {
+        return Err(UpdaterError::InvalidTransition("DeltaFallbackToFull requires an active delta candidate"))
+      }
+      let full_art = SelectedArtifact::{
+        kind: art.kind,
+        channel: art.channel,
+        target: art.target,
+        version: art.version,
+        build: art.build,
+        published_at: art.published_at,
+        download_file: art.full_file,
+        download_sha256: art.full_sha256,
+        download_size: art.full_size,
+        target_sha256: art.target_sha256,
+        target_size: art.target_size,
+        is_delta: false,
+        from_version: art.from_version,
+        from_build: art.from_build,
+        full_file: art.full_file,
+        full_sha256: art.full_sha256,
+        full_size: art.full_size,
+        raw: art.raw,
+      }
+      Ok(
+        (
+          clone_with(
+            self,
+            phase=UpdatePhase::Downloading,
+            candidate=Some(full_art),
+            downloaded_bytes=0L,
+            total_bytes=full_art.download_size,
+            last_error=reason,
+            updated_at=now,
+          ),
+          UpdateEffect::DownloadArtifact(full_art),
+        ),
+      )
+    }
+
+    UpdateEvent::BeginSwap(target_path, backup_path, now) => {
+      let next = begin_swap(self, target_path, backup_path, now)?
+      Ok(
+        (
+          next,
+          UpdateEffect::SwapStaged(self.staged_path, target_path, backup_path, self.staged_sha256),
+        ),
+      )
+    }
+
+    UpdateEvent::EnterTrial(nonce, now) => {
+      let next = enter_trial(self, nonce, now)?
+      Ok((next, UpdateEffect::LaunchTrial(next.target_path, nonce)))
+    }
+
+    UpdateEvent::ConfirmHealth(receipt, now) => {
+      let next = confirm_health(self, receipt, now)?
+      Ok((next, UpdateEffect::NoEffect))
+    }
+
+    UpdateEvent::FinishRollback(reason, now) =>
+    if self.phase != UpdatePhase::RollingBack {
+      Err(UpdaterError::InvalidTransition("FinishRollback only valid from RollingBack"))
+    } else {
+      Ok((finish_rollback(self, reason, now), UpdateEffect::NoEffect))
+    }
+
+    UpdateEvent::Fail(reason, quarantine, now) =>
+    match self.phase {
+      UpdatePhase::Idle | UpdatePhase::Committed =>
+      Err(UpdaterError::InvalidTransition("cannot Fail from " + self.phase.to_string()))
+      UpdatePhase::Swapping | UpdatePhase::Trial => {
+        let rb = begin_rollback(self, reason, now)
+        let eff = if rb.backup_path.length() > 0 {
+          UpdateEffect::RestoreFromBackup(rb.backup_path, rb.target_path)
+        } else {
+          let slot = if rb.staged_path.length() > 0 { rb.staged_path } else { rb.target_path }
+          if slot.length() > 0 { UpdateEffect::CleanupStaged(slot) } else { UpdateEffect::NoEffect }
+        }
+        Ok((rb, eff))
+      }
+      UpdatePhase::RollingBack => {
+        // Keep RollingBack phase and preserve backup_path/target_path so host can retry recovery.
+        let next = clone_with(self, last_error=reason, updated_at=now)
+        let eff = if self.backup_path.length() > 0 {
+          UpdateEffect::RestoreFromBackup(self.backup_path, self.target_path)
+        } else {
+          let slot = if self.staged_path.length() > 0 { self.staged_path } else { self.target_path }
+          if slot.length() > 0 { UpdateEffect::CleanupStaged(slot) } else { UpdateEffect::NoEffect }
+        }
+        Ok((next, eff))
+      }
+      _ => {
+        let mut bad_b = self.bad_builds
+        let mut bad_v = self.quarantined_versions
+        if quarantine {
+          let b = if self.staged_build > 0L {
+            self.staged_build
+          } else {
+            match self.candidate {
+              Some(a) => a.build
+              None => 0L
+            }
+          }
+          let v = if self.staged_version.length() > 0 {
+            self.staged_version
+          } else {
+            match self.candidate {
+              Some(a) => a.version
+              None => ""
+            }
+          }
+          if b > 0L {
+            bad_b = add_bad_build(bad_b, b)
+          }
+          if v.length() > 0 {
+            bad_v = add_quarantined_version(bad_v, v)
+          }
+        }
+        let eff = if self.staged_path.length() > 0 {
+          UpdateEffect::CleanupStaged(self.staged_path)
+        } else {
+          UpdateEffect::NoEffect
+        }
+        Ok(
+          (
+            clone_with(
+              self,
+              phase=UpdatePhase::Failed,
+              candidate=None,
+              downloaded_bytes=0L,
+              total_bytes=0L,
+              staged_version="",
+              staged_build=0L,
+              staged_sha256="",
+              staged_path="",
+              backup_path="",
+              quarantined_versions=bad_v,
+              bad_builds=bad_b,
+              last_error=reason,
+              updated_at=now,
+            ),
+            eff,
+          ),
+        )
+      }
+    }
+
+    UpdateEvent::Reset(now) =>
+    match self.phase {
+      UpdatePhase::Failed | UpdatePhase::Available | UpdatePhase::Idle | UpdatePhase::Committed =>
+      Ok(
+        (
+          clone_with(
+            self,
+            phase=UpdatePhase::Idle,
+            candidate=None,
+            downloaded_bytes=0L,
+            total_bytes=0L,
+            staged_version="",
+            staged_build=0L,
+            staged_sha256="",
+            staged_path="",
+            backup_path="",
+            retry_count=0,
+            last_error="",
+            updated_at=now,
+          ),
+          UpdateEffect::NoEffect,
+        ),
+      )
+      _ => Err(UpdaterError::InvalidTransition("Reset not allowed from " + self.phase.to_string()))
+    }
+  }
+}
+
+///| Build a secure-by-default `VerifyPolicy` from the machine's identity, watermarks, and quarantine lists.
+pub fn UpdateMachine::verify_policy(
+  self : UpdateMachine,
+  now_unix : Int64,
+  current_os~ : String = "",
+  require_expiry~ : Bool = true,
+  allow_downgrade~ : Bool = false,
+) -> VerifyPolicy {
+  VerifyPolicy::{
+    expected_kind: self.kind,
+    expected_channel: self.channel,
+    target: self.target,
+    current_version: self.current_version,
+    current_build: self.current_build,
+    current_os: current_os,
+    now_unix: now_unix,
+    min_published_at: self.highest_seen_published_at,
+    min_build: self.highest_seen_build,
+    require_expiry: require_expiry,
+    allow_downgrade: allow_downgrade,
+    quarantined_versions: self.quarantined_versions,
+    quarantined_builds: self.bad_builds,
+  }
+}
+
+///| Compute deterministic progress percentage (`-1` if indeterminate, `0..100` otherwise).
+pub fn UpdateMachine::progress_percent(self : UpdateMachine) -> Int {
+  match self.phase {
+    UpdatePhase::Downloading =>
+    if self.total_bytes > 0L {
+      let pct = (self.downloaded_bytes * 100L) / self.total_bytes
+      if pct < 0L {
+        0
+      } else if pct > 100L {
+        100
+      } else {
+        pct.to_int()
+      }
+    } else {
+      -1
+    }
+    UpdatePhase::Verifying | UpdatePhase::Staged | UpdatePhase::Swapping | UpdatePhase::Trial | UpdatePhase::Committed => 100
+    _ => -1
+  }
+}
+
+// ── Strict JSON Serialization & Persistence ──
+
+fn selected_artifact_to_json(a : SelectedArtifact) -> json::Json {
+  let raw_j = match a.raw {
+    Some(r) =>
+    json::Json::obj([
+      ("sha256", json::Json::str(r.sha256)),
+      ("size", json::Json::int(r.size)),
+    ])
+    None => json::Json::null()
+  }
+  json::Json::obj([
+    ("kind", json::Json::str(a.kind)),
+    ("channel", json::Json::str(a.channel)),
+    ("target", json::Json::str(a.target)),
+    ("version", json::Json::str(a.version)),
+    ("build", json::Json::int(a.build)),
+    ("published_at", json::Json::int(a.published_at)),
+    ("download_file", json::Json::str(a.download_file)),
+    ("download_sha256", json::Json::str(a.download_sha256)),
+    ("download_size", json::Json::int(a.download_size)),
+    ("target_sha256", json::Json::str(a.target_sha256)),
+    ("target_size", json::Json::int(a.target_size)),
+    ("is_delta", json::Json::bool(a.is_delta)),
+    ("from_version", json::Json::str(a.from_version)),
+    ("from_build", json::Json::int(a.from_build)),
+    ("full_file", json::Json::str(a.full_file)),
+    ("full_sha256", json::Json::str(a.full_sha256)),
+    ("full_size", json::Json::int(a.full_size)),
+    ("raw", raw_j),
+  ])
+}
+
+fn selected_artifact_from_json(j : json::Json) -> Result[SelectedArtifact, UpdaterError] {
+  let kind = j.get_str("kind").unwrap_or("")
+  let channel = j.get_str("channel").unwrap_or("")
+  let target = j.get_str("target").unwrap_or("")
+  let version = match j.get_str("version") {
+    Some(v) => v
+    None => return Err(UpdaterError::InvalidState("candidate missing version"))
+  }
+  match semver::parse_version(version) {
+    Ok(_) => ()
+    Err(_) => return Err(UpdaterError::InvalidState("candidate version invalid semver"))
+  }
+  let build = match j.get("build") {
+    Some(v) => json_safe_nonneg_i64(v, "candidate.build")?
+    None => 0L
+  }
+  let published_at = match j.get("published_at") {
+    Some(v) => json_safe_nonneg_i64(v, "candidate.published_at")?
+    None => 0L
+  }
+  let download_file = match j.get_str("download_file") {
+    Some(f) => if is_safe_rel_path(f) { f } else { return Err(UpdaterError::UnsafePath("candidate download_file unsafe")) }
+    None => return Err(UpdaterError::InvalidState("candidate missing download_file"))
+  }
+  let download_sha256 = match j.get_str("download_sha256") {
+    Some(s) => {
+      let low = ascii_lower(s)
+      if is_sha256_hex(low) { low } else { return Err(UpdaterError::InvalidHash("candidate download_sha256 invalid")) }
+    }
+    None => return Err(UpdaterError::InvalidState("candidate missing download_sha256"))
+  }
+  let download_size = match j.get("download_size") {
+    Some(v) => json_safe_pos_i64(v, "candidate.download_size")?
+    None => return Err(UpdaterError::InvalidState("candidate missing download_size"))
+  }
+  let target_sha256 = match j.get_str("target_sha256") {
+    Some(s) => {
+      let low = ascii_lower(s)
+      if is_sha256_hex(low) { low } else { return Err(UpdaterError::InvalidHash("candidate target_sha256 invalid")) }
+    }
+    None => return Err(UpdaterError::InvalidState("candidate missing target_sha256"))
+  }
+  let target_size = match j.get("target_size") {
+    Some(v) => json_safe_pos_i64(v, "candidate.target_size")?
+    None => return Err(UpdaterError::InvalidState("candidate missing target_size"))
+  }
+  let is_delta = match j.get("is_delta") {
+    Some(v) =>
+    match v.as_bool() {
+      Some(b) => b
+      None => return Err(UpdaterError::InvalidState("candidate is_delta must be bool"))
+    }
+    None => false
+  }
+  let from_version = j.get_str("from_version").unwrap_or("")
+  let from_build = match j.get("from_build") {
+    Some(v) => json_safe_nonneg_i64(v, "candidate.from_build")?
+    None => 0L
+  }
+  let full_file = match j.get_str("full_file") {
+    Some(f) => if is_safe_rel_path(f) { f } else { return Err(UpdaterError::UnsafePath("candidate full_file unsafe")) }
+    None => return Err(UpdaterError::InvalidState("candidate missing full_file"))
+  }
+  let full_sha256 = match j.get_str("full_sha256") {
+    Some(s) => {
+      let low = ascii_lower(s)
+      if is_sha256_hex(low) { low } else { return Err(UpdaterError::InvalidHash("candidate full_sha256 invalid")) }
+    }
+    None => return Err(UpdaterError::InvalidState("candidate missing full_sha256"))
+  }
+  let full_size = match j.get("full_size") {
+    Some(v) => json_safe_pos_i64(v, "candidate.full_size")?
+    None => return Err(UpdaterError::InvalidState("candidate missing full_size"))
+  }
+  let raw : Option[RawArtifact] = match j.get("raw") {
+    None => None
+    Some(json::Json::Null) => None
+    Some(rv) => Some(parse_raw_artifact_json(rv)?)
+  }
+  Ok(SelectedArtifact::{
+    kind: kind,
+    channel: channel,
+    target: target,
+    version: version,
+    build: build,
+    published_at: published_at,
+    download_file: download_file,
+    download_sha256: download_sha256,
+    download_size: download_size,
+    target_sha256: target_sha256,
+    target_size: target_size,
+    is_delta: is_delta,
+    from_version: from_version,
+    from_build: from_build,
+    full_file: full_file,
+    full_sha256: full_sha256,
+    full_size: full_size,
+    raw: raw,
+  })
+}
+
+///| Serialize `UpdateMachine` to a compact JSON string for host persistence.
+pub fn machine_to_json_string(m : UpdateMachine) -> Result[String, UpdaterError] {
+  let qv : Array[json::Json] = []
+  let mut i = 0
+  while i < m.quarantined_versions.length() {
+    qv.push(json::Json::str(m.quarantined_versions[i]))
+    i = i + 1
+  }
+  let bb : Array[json::Json] = []
+  let mut j = 0
+  while j < m.bad_builds.length() {
+    bb.push(json::Json::int(m.bad_builds[j]))
+    j = j + 1
+  }
+  let cand_j = match m.candidate {
+    Some(a) => selected_artifact_to_json(a)
+    None => json::Json::null()
+  }
+  let obj = json::Json::obj([
+    ("schemaVersion", json::Json::int(m.schema_version.to_int64())),
+    ("phase", json::Json::str(m.phase.to_string())),
+    ("kind", json::Json::str(m.kind)),
+    ("channel", json::Json::str(m.channel)),
+    ("target", json::Json::str(m.target)),
+    ("currentVersion", json::Json::str(m.current_version)),
+    ("currentBuild", json::Json::int(m.current_build)),
+    ("previousVersion", json::Json::str(m.previous_version)),
+    ("previousBuild", json::Json::int(m.previous_build)),
+    ("pendingBuild", json::Json::int(m.pending_build)),
+    ("trialBuild", json::Json::int(m.trial_build)),
+    ("trialNonce", json::Json::str(m.trial_nonce)),
+    ("trialPid", json::Json::int(m.trial_pid)),
+    ("trialAttempts", json::Json::int(m.trial_attempts.to_int64())),
+    ("maxTrialAttempts", json::Json::int(m.max_trial_attempts.to_int64())),
+    ("candidate", cand_j),
+    ("downloadedBytes", json::Json::int(m.downloaded_bytes)),
+    ("totalBytes", json::Json::int(m.total_bytes)),
+    ("stagedVersion", json::Json::str(m.staged_version)),
+    ("stagedBuild", json::Json::int(m.staged_build)),
+    ("stagedSha256", json::Json::str(m.staged_sha256)),
+    ("stagedPath", json::Json::str(m.staged_path)),
+    ("backupPath", json::Json::str(m.backup_path)),
+    ("targetPath", json::Json::str(m.target_path)),
+    ("highestSeenPublishedAt", json::Json::int(m.highest_seen_published_at)),
+    ("highestSeenBuild", json::Json::int(m.highest_seen_build)),
+    ("quarantinedVersions", json::Json::arr(qv)),
+    ("badBuilds", json::Json::arr(bb)),
+    ("retryCount", json::Json::int(m.retry_count.to_int64())),
+    ("maxRetries", json::Json::int(m.max_retries.to_int64())),
+    ("lastError", json::Json::str(m.last_error)),
+    ("updatedAt", json::Json::int(m.updated_at)),
+  ])
+  match json::stringify(obj) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(UpdaterError::InvalidJson(e.message))
+  }
+}
+
+///| Strictly deserialize `UpdateMachine` from `schemaVersion: 2` JSON.
+pub fn machine_from_json_string(text : String) -> Result[UpdateMachine, UpdaterError] {
+  machine_from_json_impl(text, "", "", "", false)
+}
+
+///| Deserialize `UpdateMachine` from JSON, supporting both `schemaVersion: 2` and legacy
+///| `schemaVersion: 1` WAL records (filling `default_kind`, `default_current_version`, and
+///| optional `staged_version` when absent in v1 records).
+pub fn machine_from_json_with_defaults(
+  text : String,
+  default_kind : String,
+  default_current_version : String,
+  staged_version~ : String = "",
+) -> Result[UpdateMachine, UpdaterError] {
+  if trim_ascii(default_kind).length() == 0 {
+    return Err(UpdaterError::InvalidState("default_kind must be non-empty"))
+  }
+  match semver::parse_version(default_current_version) {
+    Ok(_) => ()
+    Err(_) => return Err(UpdaterError::InvalidState("default_current_version invalid semver"))
+  }
+  if staged_version.length() > 0 {
+    match semver::parse_version(staged_version) {
+      Ok(_) => ()
+      Err(_) => return Err(UpdaterError::InvalidState("staged_version default invalid semver"))
+    }
+  }
+  machine_from_json_impl(text, default_kind, default_current_version, staged_version, true)
+}
+
+fn machine_from_json_impl(
+  text : String,
+  default_kind : String,
+  default_current_version : String,
+  default_staged_version : String,
+  allow_v1 : Bool,
+) -> Result[UpdateMachine, UpdaterError] {
+  let j = match json::parse_with_limits(text, strict_json_limits()) {
+    Ok(v) => v
+    Err(e) => return Err(UpdaterError::InvalidJson("state JSON error: " + e.message))
+  }
+  let schema_v = match j.get("schemaVersion") {
+    Some(v) => json_safe_pos_i64(v, "schemaVersion")?.to_int()
+    None => return Err(UpdaterError::InvalidState("state missing schemaVersion"))
+  }
+  let is_v1 = schema_v == LEGACY_STATE_SCHEMA_VERSION
+  if schema_v != STATE_SCHEMA_VERSION && !(allow_v1 && is_v1) {
+    return Err(UpdaterError::InvalidState("unsupported state schemaVersion"))
+  }
+  let phase_s = match j.get_str("phase") {
+    Some(s) => s
+    None => return Err(UpdaterError::InvalidState("state missing phase"))
+  }
+  let phase = match phase_from_string(phase_s) {
+    Some(p) => p
+    None => return Err(UpdaterError::InvalidState("unknown phase: " + phase_s))
+  }
+  let kind = match j.get_str("kind") {
+    Some(k) => if trim_ascii(k).length() > 0 { k } else { return Err(UpdaterError::InvalidState("empty kind")) }
+    None =>
+    if allow_v1 && is_v1 {
+      default_kind
+    } else {
+      return Err(UpdaterError::InvalidState("state missing kind"))
+    }
+  }
+  let channel = match j.get("channel") {
+    None => ""
+    Some(json::Json::Null) => ""
+    Some(v) =>
+    match v.as_str() {
+      Some(s) => s
+      None => return Err(UpdaterError::InvalidState("channel must be string"))
+    }
+  }
+  let target = match j.get("target") {
+    None => ""
+    Some(json::Json::Null) => ""
+    Some(v) =>
+    match v.as_str() {
+      Some(s) => s
+      None => return Err(UpdaterError::InvalidState("target must be string"))
+    }
+  }
+  let current_version = match j.get_str("currentVersion") {
+    Some(v) => v
+    None =>
+    if allow_v1 && is_v1 {
+      default_current_version
+    } else {
+      return Err(UpdaterError::InvalidState("state missing currentVersion"))
+    }
+  }
+  match semver::parse_version(current_version) {
+    Ok(_) => ()
+    Err(_) => return Err(UpdaterError::InvalidState("currentVersion invalid semver"))
+  }
+  let current_build = match j.get("currentBuild") {
+    None => 0L
+    Some(v) => json_safe_nonneg_i64(v, "currentBuild")?
+  }
+  let previous_version = j.get_str("previousVersion").unwrap_or("")
+  let previous_build = match j.get("previousBuild") {
+    None => 0L
+    Some(v) => json_safe_nonneg_i64(v, "previousBuild")?
+  }
+  let pending_build = match j.get("pendingBuild") {
+    None => 0L
+    Some(v) => json_safe_nonneg_i64(v, "pendingBuild")?
+  }
+  let trial_build = match j.get("trialBuild") {
+    None => 0L
+    Some(v) => json_safe_nonneg_i64(v, "trialBuild")?
+  }
+  let trial_nonce = j.get_str("trialNonce").unwrap_or("")
+  let trial_pid = match j.get("trialPid") {
+    None => 0L
+    Some(v) =>
+    match v.as_i64() {
+      Some(p) => p
+      None => return Err(UpdaterError::InvalidState("trialPid must be integer"))
+    }
+  }
+  let trial_attempts = match j.get("trialAttempts") {
+    None => 0
+    Some(v) => json_safe_nonneg_i64(v, "trialAttempts")?.to_int()
+  }
+  let max_trial_attempts = match j.get("maxTrialAttempts") {
+    None => DEFAULT_MAX_TRIAL_ATTEMPTS
+    Some(v) => json_safe_pos_i64(v, "maxTrialAttempts")?.to_int()
+  }
+  let candidate : Option[SelectedArtifact] = match j.get("candidate") {
+    None => None
+    Some(json::Json::Null) => None
+    Some(cv) => Some(selected_artifact_from_json(cv)?)
+  }
+  let downloaded_bytes = match j.get("downloadedBytes") {
+    None => 0L
+    Some(v) => json_safe_nonneg_i64(v, "downloadedBytes")?
+  }
+  let total_bytes = match j.get("totalBytes") {
+    None => 0L
+    Some(v) => json_safe_nonneg_i64(v, "totalBytes")?
+  }
+  let raw_staged_ver = j.get_str("stagedVersion").unwrap_or("")
+  let staged_version = if raw_staged_ver.length() > 0 {
+    raw_staged_ver
+  } else if allow_v1 && is_v1 && default_staged_version.length() > 0 {
+    default_staged_version
+  } else {
+    ""
+  }
+  let staged_build = match j.get("stagedBuild") {
+    None => 0L
+    Some(v) => json_safe_nonneg_i64(v, "stagedBuild")?
+  }
+  let staged_sha256 = j.get_str("stagedSha256").unwrap_or("")
+  if staged_sha256.length() > 0 && !is_sha256_hex(ascii_lower(staged_sha256)) {
+    return Err(UpdaterError::InvalidHash("state stagedSha256 invalid"))
+  }
+  let staged_path = j.get_str("stagedPath").unwrap_or("")
+  if staged_path.length() > 0 && !is_safe_host_path(staged_path) {
+    return Err(UpdaterError::UnsafePath("state stagedPath unsafe"))
+  }
+  let backup_path = j.get_str("backupPath").unwrap_or("")
+  if backup_path.length() > 0 && !is_safe_host_path(backup_path) {
+    return Err(UpdaterError::UnsafePath("state backupPath unsafe"))
+  }
+  let target_path = j.get_str("targetPath").unwrap_or("")
+  if target_path.length() > 0 && !is_safe_host_path(target_path) {
+    return Err(UpdaterError::UnsafePath("state targetPath unsafe"))
+  }
+  let highest_seen_published_at = match j.get("highestSeenPublishedAt") {
+    None => 0L
+    Some(v) => json_safe_nonneg_i64(v, "highestSeenPublishedAt")?
+  }
+  let highest_seen_build = match j.get("highestSeenBuild") {
+    None => current_build
+    Some(v) => json_safe_nonneg_i64(v, "highestSeenBuild")?
+  }
+  let quarantined_versions : Array[String] = []
+  match j.get("quarantinedVersions") {
+    None => ()
+    Some(json::Json::Null) => ()
+    Some(v) =>
+    match v.as_array() {
+      Some(items) => {
+        if items.length() > MAX_QUARANTINED {
+          return Err(UpdaterError::InvalidState("quarantinedVersions exceeds MAX_QUARANTINED"))
+        }
+        let mut i = 0
+        while i < items.length() {
+          match items[i].as_str() {
+            Some(s) => {
+              match semver::parse_version(s) {
+                Ok(_) => quarantined_versions.push(s)
+                Err(_) => return Err(UpdaterError::InvalidState("quarantinedVersions entry invalid semver"))
+              }
+            }
+            None => return Err(UpdaterError::InvalidState("quarantinedVersions entry must be string"))
+          }
+          i = i + 1
+        }
+      }
+      None => return Err(UpdaterError::InvalidState("quarantinedVersions must be array"))
+    }
+  }
+  let bad_builds : Array[Int64] = []
+  match j.get("badBuilds") {
+    None => ()
+    Some(json::Json::Null) => ()
+    Some(v) =>
+    match v.as_array() {
+      Some(items) => {
+        if items.length() > MAX_BAD_BUILDS {
+          return Err(UpdaterError::InvalidState("badBuilds exceeds MAX_BAD_BUILDS"))
+        }
+        let mut i = 0
+        while i < items.length() {
+          bad_builds.push(json_safe_pos_i64(items[i], "badBuilds[]")?)
+          i = i + 1
+        }
+      }
+      None => return Err(UpdaterError::InvalidState("badBuilds must be array"))
+    }
+  }
+  let retry_count = match j.get("retryCount") {
+    None => 0
+    Some(v) => json_safe_nonneg_i64(v, "retryCount")?.to_int()
+  }
+  let max_retries = match j.get("maxRetries") {
+    None => DEFAULT_MAX_RETRIES
+    Some(v) => json_safe_nonneg_i64(v, "maxRetries")?.to_int()
+  }
+  let last_error = j.get_str("lastError").unwrap_or("")
+  let updated_at = match j.get("updatedAt") {
+    None => 0L
+    Some(v) => json_safe_nonneg_i64(v, "updatedAt")?
+  }
+
+  // Phase-specific structural invariants (with clean v1 Staged -> Idle migration).
+  let mut final_phase = phase
+  let mut final_pending_build = pending_build
+  let mut final_staged_version = staged_version
+  let mut final_staged_build = staged_build
+  let mut final_staged_sha256 = ascii_lower(staged_sha256)
+  let mut final_staged_path = staged_path
+  let mut final_candidate = candidate
+  match phase {
+    UpdatePhase::Staged => {
+      if staged_path.length() == 0 {
+        return Err(UpdaterError::InvalidState("Staged phase requires non-empty stagedPath"))
+      }
+      match candidate {
+        Some(art) => {
+          if final_staged_sha256.length() == 0 || final_staged_sha256 != art.target_sha256 {
+            return Err(UpdaterError::HashMismatch("Staged phase stagedSha256 must match candidate target_sha256"))
+          }
+          if pending_build != art.build || staged_version != art.version || staged_build != art.build {
+            return Err(UpdaterError::InvalidState("Staged phase version/build/pendingBuild must match candidate"))
+          }
+        }
+        None =>
+        if is_v1 {
+          // Legacy v1 Staged lacks signed candidate metadata: safely downgrade to Idle
+          // while preserving current/previous/bad_builds/watermarks so client re-verifies cleanly.
+          final_phase = UpdatePhase::Idle
+          final_pending_build = 0L
+          final_staged_version = ""
+          final_staged_build = 0L
+          final_staged_sha256 = ""
+          final_staged_path = ""
+          final_candidate = None
+        } else {
+          return Err(UpdaterError::InvalidState("v2 Staged phase requires verified candidate artifact"))
+        }
+      }
+    }
+    UpdatePhase::Swapping =>
+    if target_path.length() == 0 || backup_path.length() == 0 {
+      return Err(UpdaterError::InvalidState("Swapping phase requires targetPath and backupPath"))
+    }
+    UpdatePhase::Trial =>
+    if trial_nonce.length() == 0 {
+      return Err(UpdaterError::InvalidState("Trial phase requires non-empty trialNonce"))
+    }
+    UpdatePhase::Available | UpdatePhase::Downloading | UpdatePhase::Verifying =>
+    match candidate {
+      None => return Err(UpdaterError::InvalidState(phase.to_string() + " phase requires candidate"))
+      Some(_) => ()
+    }
+    _ => ()
+  }
+
+  Ok(UpdateMachine::{
+    schema_version: STATE_SCHEMA_VERSION,
+    phase: final_phase,
+    kind: kind,
+    channel: channel,
+    target: target,
+    current_version: current_version,
+    current_build: current_build,
+    previous_version: previous_version,
+    previous_build: previous_build,
+    pending_build: final_pending_build,
+    trial_build: trial_build,
+    trial_nonce: trial_nonce,
+    trial_pid: trial_pid,
+    trial_attempts: trial_attempts,
+    max_trial_attempts: max_trial_attempts,
+    candidate: final_candidate,
+    downloaded_bytes: downloaded_bytes,
+    total_bytes: total_bytes,
+    staged_version: final_staged_version,
+    staged_build: final_staged_build,
+    staged_sha256: final_staged_sha256,
+    staged_path: final_staged_path,
+    backup_path: backup_path,
+    target_path: target_path,
+    highest_seen_published_at: highest_seen_published_at,
+    highest_seen_build: highest_seen_build,
+    quarantined_versions: quarantined_versions,
+    bad_builds: bad_builds,
+    retry_count: retry_count,
+    max_retries: max_retries,
+    last_error: last_error,
+    updated_at: updated_at,
+  })
+}
+
+///| Serialize `HealthReceipt` to JSON.
+pub fn health_to_json_string(h : HealthReceipt) -> Result[String, UpdaterError] {
+  match json::stringify(
+    json::Json::obj([
+      ("build", json::Json::int(h.build)),
+      ("pid", json::Json::int(h.pid)),
+      ("nonce", json::Json::str(h.nonce)),
+      ("recordedAt", json::Json::int(h.recorded_at)),
+    ]),
+  ) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(UpdaterError::InvalidJson(e.message))
+  }
+}
+
+///| Parse `HealthReceipt` from JSON.
+pub fn health_from_json_string(text : String) -> Result[HealthReceipt, UpdaterError] {
+  let j = match json::parse_with_limits(text, strict_json_limits()) {
+    Ok(v) => v
+    Err(e) => return Err(UpdaterError::InvalidJson("health.json error: " + e.message))
+  }
+  let build = match j.get("build") {
+    Some(v) => json_safe_pos_i64(v, "health.build")?
+    None => return Err(UpdaterError::InvalidState("health.json missing build"))
+  }
+  let pid = match j.get("pid") {
+    Some(v) => json_safe_pos_i64(v, "health.pid")?
+    None => return Err(UpdaterError::InvalidState("health.json missing pid"))
+  }
+  let nonce = j.get_str("nonce").unwrap_or("")
+  let recorded_at = match j.get("recordedAt") {
+    None => 0L
+    Some(v) => json_safe_nonneg_i64(v, "health.recordedAt")?
+  }
+  Ok(HealthReceipt::{ build: build, pid: pid, nonce: nonce, recorded_at: recorded_at })
+}
+
+///| Serialize `LkgRecord` to JSON.
+pub fn lkg_to_json_string(r : LkgRecord) -> Result[String, UpdaterError] {
+  match json::stringify(
+    json::Json::obj([
+      ("build", json::Json::int(r.build)),
+      ("updatedAt", json::Json::int(r.updated_at)),
+    ]),
+  ) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(UpdaterError::InvalidJson(e.message))
+  }
+}
+
+///| Parse `LkgRecord` from JSON.
+pub fn lkg_from_json_string(text : String) -> Result[LkgRecord, UpdaterError] {
+  let j = match json::parse_with_limits(text, strict_json_limits()) {
+    Ok(v) => v
+    Err(e) => return Err(UpdaterError::InvalidJson("lkg.json error: " + e.message))
+  }
+  let build = match j.get("build") {
+    Some(v) => json_safe_pos_i64(v, "lkg.build")?
+    None => return Err(UpdaterError::InvalidState("lkg.json missing build"))
+  }
+  let updated_at = match j.get("updatedAt") {
+    None => 0L
+    Some(v) => json_safe_nonneg_i64(v, "lkg.updatedAt")?
+  }
+  Ok(LkgRecord::{ build: build, updated_at: updated_at })
+}
