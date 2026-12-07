@@ -57,13 +57,14 @@ sh packages/icc/bench/run_bench.sh
 
 - Output: `icc_wasm_smoke: OK pixels=216 fnv64=10137988538645260462`
 
-### `moxcms 0.8.1` (`hayro 0.9.0` Wasm32 Canonical) Byte-Exact Parity
-- Verified `0` byte differences (`max_err = 0`) against Rust `moxcms 0.8.1` (`features = ["in_place"]`, `wasm32-unknown-unknown`) on:
+### `moxcms 0.8.1` (`create_transform_8bit` Wasm32 Canonical) Byte-Exact Parity
+- Verified `0` byte differences (`max_err = 0`) against Rust `moxcms 0.8.1` `create_transform_8bit` (`wasm32-unknown-unknown`, see in-repo oracle `packages/icc/audit/moxcms08_oracle/`) on:
   - `srgb_gamma_4096`: 4,096 / 4,096 entries (`fnv64 = 0xa302a1efea740887`)
-  - `CGATS001Compat-v2-micro.icc` (`CMYK`, `mft2`, `Lab ` v2.1): full `9⁴` (6,561 px, `fnv64 = 0xc44584ef938c7de5`) and `17⁴` (83,521 px / 250,563 bytes, `fnv64 = 0x80c14aa2d387d868`) grids + corners/gray ramp (`Transform::to_srgb`)
-  - `LAB.icc` (`Lab `, `mAB `, `Lab ` v4.4): full `17³` (4,913 px / 14,739 bytes, `fnv64 = 0xaf18954a4998ef2b`) grid + edges/neutral axis (`Transform::to_srgb`)
+  - `CGATS001Compat-v2-micro.icc` (`CMYK`, `mft2`, `Lab ` v2.1): full `9⁴` (6,561 px, `fnv64 = 0xc44584ef938c7de5`) and `17⁴` (83,521 px / 250,563 bytes, `fnv64 = 0x80c14aa2d387d868`) grids + corners/gray ramp + 16,384 random samples under both `Linear` (`Transform::to_srgb` / `TransformOptions::moxcms()`) and `Tetrahedral` (`InterpolationMethod::Tetrahedral`)
+  - `LAB.icc` (`Lab `, `mAB `, `Lab ` v4.4): full `17³` (4,913 px / 14,739 bytes, `fnv64 = 0xaf18954a4998ef2b`) grid + edges/neutral axis + 16,384 random samples under both `Linear` and `Tetrahedral`
   - `CMYK-to-XYZ.icc` (`CMYK`, `XYZ ` PCS, `5⁴` = 625 px): `0 / 1,875` diffs (`Transform::to_srgb`)
-  - `TransformOptions::moxcms()` for Matrix-Shaper RGB/Gray profiles (`Q2.13` + 4096-entry sRGB gamma LUT + exact `moxcms` D50→sRGB inverse matrix): `0 / 2,187` byte diffs on `ProPhoto-v2-micro.icc`, `Display P3`, `AdobeRGB`, `sRGB-v4.icc`, and `0 / 256` diffs on `sGrey-v4.icc` & Gray gamma 1.8 (`TransformOptions::default()` retains the fast `Q14` SWAR matrix-shaper).
+  - `TransformOptions::moxcms()` for Matrix-Shaper RGB/Gray profiles (`Q2.13` + 4096-entry sRGB gamma LUT + exact `moxcms` D50→sRGB inverse matrix): `0 / 2,187` byte diffs on `Display P3` (`0x3bf83b00bbfc1221`), `AdobeRGB` (`0x99e6e1d9644d1def`), `Hetero RGB` (`0x9965a1f4f645b601`), `ProPhoto-v2-micro.icc`, `sRGB-v4.icc`, and `0 / 256` diffs on `sGrey-v4.icc` & Gray gamma 1.8 (`0x4941cdabf91adc8e`, while `TransformOptions::default()` retains the fast `Q14` SWAR matrix-shaper).
+  - **Known follow-up scope**: `hayro 0.9.0` routes CMYK, Lab, RGB LUT, and Gray profiles through `create_transform_8bit` (0-diff matched by `TransformOptions::moxcms()`), whereas for 8-bit RGB ICC images it calls `moxcms::ColorProfile::create_in_place_transform_8bit` (`TransformMatrixShaperOptimized`), which differs by 1–2 LSB from `create_transform_8bit` on matrix-shaper RGB profiles; matching the in-place RGB variant is left as a tracked future follow-up.
 
 ### Differential Accuracy vs Exact ICC Reference, Rust `qcms 0.3.0` & `moxcms 0.9.2`
 
