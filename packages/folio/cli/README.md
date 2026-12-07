@@ -7,6 +7,9 @@ maximum 4096, the worker's `f32` scale formula) and prints the Rust oracle's per
 file_sha256  page  width  height  logical_w_bits  logical_h_bits  rgba_sha256  status
 ```
 
+Pages with skipped features have status `partial:unsupported`. Standard error lists each feature and its count
+in a tab-delimited line with the marker `unsupported`, file SHA-256, page index, feature, and count.
+
 The same program builds for native and wasm32, so both are compared with the wasm32 goldens in
 `../bench/goldens/` by the W0 driver:
 

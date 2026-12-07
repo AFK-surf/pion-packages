@@ -1,5 +1,19 @@
 # folio_render
 
-Page rendering for Folio, a pure Pion PDF engine: it interprets a page, rasterizes it with [sparse_strip](../sparse_strip) into premultiplied RGBA8 (top-left origin, rows top to bottom), and decodes images only when their pixels are needed, with [jpeg](../jpeg), [jpeg2000](../jpeg2000), [ccitt](../ccitt) and [jbig2](../jbig2), converting colours with [icc](../icc). It also depends on [folio_syntax](../folio_syntax) and [folio_interpret](../folio_interpret). It will be ported from the Rust crate `hayro 0.9.0`.
+Page rendering for Folio uses [sparse_strip](../sparse_strip) to produce premultiplied RGBA8 with a top-left origin.
 
-**Status: W0 stub.** The package holds the API shape only: nothing is implemented, every entry point returns its `Unimplemented` error, and the package is not registered in `index/`. The implementing wave will revise the API. The tests that the implementation must turn green are in [`red/`](red); they fail today and are not part of the workspace test run.
+`render_page` returns a pixmap and an ordered list of unsupported features with counts. A partial render retains
+pixels from supported drawing events. The list identifies what the renderer skipped.
+
+`prepare_image` takes an image event from [folio_interpret](../folio_interpret) and produces straight RGB with a
+separate opacity plane where the PDF supplies one. It receives image dictionaries and resources for both `Do`
+and inline images. [folio_syntax](../folio_syntax) applies byte filters such as Flate. The adapter delegates
+terminal image filters to [jpeg](../jpeg), [jpeg2000](../jpeg2000), [ccitt](../ccitt), and [jbig2](../jbig2),
+and applies Gray and RGB ICC profiles through [icc](../icc). It also resolves Indexed palettes and evaluates
+Separation and DeviceN tint functions.
+
+This slice exposes the prepared image data and reports image, shading, and pattern events as partial when
+rendering a page. Visible text is also reported while glyph painting is pending. The raster paint and
+compositing paths are tracked in the follow-up slice. The full stage-by-stage sample comparison against
+the Rust Wasm oracle is scheduled before that slice connects the raster painter. Complete RGB ICC
+byte parity depends on the W2-ICC port of moxcms 0.8.1.

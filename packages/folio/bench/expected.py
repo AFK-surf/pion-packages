@@ -19,7 +19,9 @@ Keys
 Expected statuses of an entry: `ok` for every page of `pages.first..last`, or,
 when the manifest declares `expected_status` (always an `error:` status), exactly
 one document line with page "-" and that status, standing for all pages. A
-document line is accepted in no other case, whatever its status. Statuses the
+document line is accepted in no other case, whatever its status. A page with
+`partial:unsupported` retains dimensions and a pixel hash and fails the expected
+`ok` status check. Statuses the
 drivers synthesize themselves (`error:missing_page`, `error:missing_file`,
 `error:crash:*`, `error:timeout`) are never accepted from an engine.
 
@@ -40,7 +42,8 @@ FIELDS = 8
 DOCUMENT = "-"
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 HEX8 = re.compile(r"[0-9a-f]{8}\Z")
-STATUS = re.compile(r"(ok|error:[A-Za-z0-9_:.-]+)\Z")
+PARTIAL = "partial:unsupported"
+STATUS = re.compile(r"(ok|partial:unsupported|error:[A-Za-z0-9_:.-]+)\Z")
 DRIVER_STATUSES = ("error:missing_page", "error:missing_file", "error:crash", "error:timeout")
 PHASES = {
     "native": {"document": ("copy_in", "open"), "page": ("render", "copy")},
@@ -143,7 +146,7 @@ def parse_page_lines(text, sha):
         if not STATUS.match(status):
             problems.append(f"malformed status {status!r} on page {page}")
             continue
-        if status == "ok":
+        if status in ("ok", PARTIAL):
             well_formed = (page != DOCUMENT and width.isdigit() and height.isdigit() and int(width) > 0
                            and int(height) > 0 and HEX8.match(lw) and HEX8.match(lh) and HEX64.match(pixels))
         else:
@@ -157,6 +160,11 @@ def parse_page_lines(text, sha):
 
 def status_of(line):
     return line.rsplit("\t", 1)[1]
+
+
+def matches_golden(actual, golden):
+    """An exact listing match, excluding partial renders even if both lines are identical."""
+    return status_of(actual) != PARTIAL and actual == golden
 
 
 def check_statuses(entry, actual):
