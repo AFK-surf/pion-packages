@@ -4152,3 +4152,13 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41)` `--r
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Encode 32×24 RGBA × 500 | 36.8 / 32.3 / 37.9 ms | 242.7 / 217.2 / 273.4 ms | 73.6 µs and 485.3 µs | 1.76 and 65.96 MiB | **6.60x** |
 | Decode → 32×24 RGBA × 1,000 | 85.2 / 69.1 / 93.1 ms | 654.7 / 546.2 / 729.6 ms | 85.2 µs and 654.7 µs | 1.64 and 59.26 MiB | **7.69x** |
+## TUI / Terminal Core (`unicode_width`, `vt100`, `cellbuf` v0.1.0)
+
+Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41)` `--release` and `rustc` `--release` (`opt-level = 3`, `lto = true`) via `scripts/bench_compare.py` (`--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 verified byte-for-byte identical across all implementations and rounds).
+
+| Package / Workload | Baseline | Pion median (ms) | Baseline median (ms) | Throughput (Pion vs Baseline) | Peak RSS (Pion vs Baseline) | Speedup | Stdout SHA-256 |
+| --- | --- | ---: | ---: | --- | --- | ---: | --- |
+| `unicode_width`: `str_width` + `str_width_cjk` (75.8 MB ASCII + CJK + Emoji/ZWJ/VS16/VS15/Keycap) | Rust `unicode-width =0.2.3` | 336.17 | 146.74 | 225.60 vs 516.84 MB/s | 2.46 vs 2.23 MiB | 0.44x | `52de1db3b83b11fa…` |
+| `vt100`: 24×80 ANSI/SGR/CUP/CJK stream (441.6 KB, x20) | Rust `vt100 =0.15.2` | 56.71 | 13.99 | 7.79 vs 31.56 MB/s | 2.15 vs 2.02 MiB | 0.25x | `afbf829964145f46…` |
+| `cellbuf`: 120×40 double-buffered ANSI diff (500 incremental frames) | Rust `--release` reference double-buffered ANSI diff renderer (same algorithm + `unicode-width 0.2.3`) | 100.25 | 37.59 | 23.99 vs 63.98 M cells/s | 2.37 vs 2.46 MiB | 0.37x | `2524f928107a698c…` |
+
