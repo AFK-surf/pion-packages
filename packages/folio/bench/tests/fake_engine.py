@@ -10,6 +10,7 @@ The behaviour is chosen with the environment variable FAKE_MODE:
   password      prints one document line `error:open_failed:Decryption`
   abort_second  prints the first page, then aborts (SIGABRT) while "rendering" page 1
   bad_status    page 1 is `error:other`
+  partial       page 1 has pixels and reports `partial:unsupported`
   exit3         prints every page, then exits with status 3
   doc_ok        prints one document line with status `ok` instead of the pages
   engine_missing_page   prints `error:missing_page` (a driver status) for page 1
@@ -54,10 +55,10 @@ def main():
         sha = hashlib.sha256(b"some other document").hexdigest()
 
     def line(page, status="ok"):
-        if status != "ok":
+        if status not in ("ok", "partial:unsupported"):
             return f"{sha}\t{page}\t0\t0\t-\t-\t-\t{status}\n"
         pixels = hashlib.sha256(f"{sha}:{page}:{px}".encode()).hexdigest()
-        return f"{sha}\t{page}\t{px}\t{px}\t43480000\t42c80000\t{pixels}\tok\n"
+        return f"{sha}\t{page}\t{px}\t{px}\t43480000\t42c80000\t{pixels}\t{status}\n"
 
     status_line = line
 
@@ -104,7 +105,8 @@ def main():
                     sys.stderr.write(f"timing\t{sha}\trender\t{page}\t{iteration}\t{value}\n")
                 sys.stderr.write(f"timing\t{sha}\tcopy\t{page}\t{iteration}\t{40000 + page}\n")
                 sys.stderr.write(f"timing\t{sha}\trender\t{page}\t{iteration}\t{value}\n")
-        emit(line(page, "error:other" if mode == "bad_status" and page == 1 else "ok"))
+        status = {"bad_status": "error:other", "partial": "partial:unsupported"}.get(mode, "ok") if page == 1 else "ok"
+        emit(line(page, status))
         if mode == "duplicate" and page == first:
             emit(line(page))
     if mode == "extra":

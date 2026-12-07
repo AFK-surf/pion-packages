@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import support  # noqa: E402
 
 sys.path.insert(0, support.BENCH)
+import expected  # noqa: E402
 import oracle_run  # noqa: E402
 
 TWO = [("two", "cropbox_rotate_2page.pdf", 0, 1, None)]
@@ -34,6 +35,21 @@ class OracleRun(unittest.TestCase):
         code, lines, _ = self.listing(support.fake_engine(self.tmp, "ok"))
         self.assertEqual(code, 0)
         self.assertEqual([(line[3], line[9]) for line in lines], [("0", "ok"), ("1", "ok")])
+
+    def test_partial_page_retains_pixels_and_fails_complete_listing(self):
+        code, lines, err = self.listing(support.fake_engine(self.tmp, "partial"))
+        self.assertEqual(code, 1)
+        self.assertIn("page 1: status partial:unsupported, expected ok", err)
+        self.assertIn("  partial:unsupported: 1", err)
+        self.assertNotIn("malformed", err)
+        self.assertNotIn("error:missing_page", err)
+        self.assertEqual([(line[3], line[9]) for line in lines], [("0", "ok"), ("1", "partial:unsupported")])
+        self.assertEqual(len(lines[1][8]), 64)
+        partial = "\t".join(lines[1][2:])
+        complete = partial.rsplit("\t", 1)[0] + "\tok"
+        self.assertFalse(expected.matches_golden(partial, complete))
+        self.assertFalse(expected.matches_golden(partial, partial))
+        self.assertTrue(expected.matches_golden(complete, complete))
 
     def test_missing_last_page_fails(self):
         code, lines, err = self.listing(support.fake_engine(self.tmp, "missing_last"))
