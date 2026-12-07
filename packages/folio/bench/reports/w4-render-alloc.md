@@ -1,7 +1,7 @@
 # Folio W4 #2: render pipeline without per-pixel heap allocation
 
 - **Base**: `AFK-surf/pion-packages` `main` @ `4f449c8627c041b30cf8a576857db244821144e2` (`#75` + `#76`), toolchain `AFK-surf/pion` @ `f6e58b89b9b37f135fb1562fc6134193d285dbaa` (the CI `PION_REV`).
-- **Host**: `pvg-office-1` (AMD Ryzen 7 PRO 8845HS, Linux x86_64, Node `v24.22.1`), shared: load average 13–30 on 16 threads during the runs, every sample pinned to one core (`taskset -c 7`). Timings are medians of 3 interleaved rounds × 4 renders (iteration 0 is the cold render, the steady value is the median of iterations 1–3), engines rotated every round; treat differences under ~20 % as noise on this host.
+- **Host**: `ryzen-8845hs` (AMD Ryzen 7 PRO 8845HS, Linux x86_64, Node `v24.22.1`), shared: load average 13–30 on 16 threads during the runs, every sample pinned to one core (`taskset -c 7`). Timings are medians of 3 interleaved rounds × 4 renders (iteration 0 is the cold render, the steady value is the median of iterations 1–3), engines rotated every round; treat differences under ~20 % as noise on this host.
 - **Rust oracle** (built with `rust-oracle/build.sh`, Rust 1.95.0, binaryen `version_125`): `pdf-worker.wasm` SHA-256 `7861f0678305764bb672b3f4488540de33241f7ceaedb4af6604af63f65e4404`, `folio-rust-oracle-o3` SHA-256 `da1b47328f113ef12a417217aa5a2912fd67d3a3e123cfb65fb664089f86c979`.
 - **Folio workers**: base `pdf-worker.wasm` `1,996,559 B` → new `2,002,093 B` (`+5,534 B`, `+0.28 %`).
 - **Managed / backing**: `--profile=cpu,alloc` (`PION_PROF_SAMPLE_RATE=16`), 3 renders, divided by 3. **Wasm pages**: `memory.buffer.byteLength / 65536` after the last render (`run_wasm.mjs`).
