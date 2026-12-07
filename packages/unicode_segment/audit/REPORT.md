@@ -39,7 +39,7 @@ Re-audit reviewed `4c66c00..d67d755d` (6 files: `src/grapheme.pion`, `src/segmen
   reference, and `n_wb_mid_zwj_ep_rust_defect` pins it. (Against 1.13.3 the same rule also absorbs W/U differences
   caused by Unicode 17 drift, e.g. WordBreakTest 1733/1734, where Pion is again the 16.0.0-correct side.)
 
-`STRICT=1 FUZZ_N=20000 sh packages/unicode_segment/audit/run_audit.sh` on `d67d755d` + audit commit, pvg-office-2
+`STRICT=1 FUZZ_N=20000 sh packages/unicode_segment/audit/run_audit.sh` on `d67d755d` + audit commit, ryzen-8845hs
 (x86_64 Linux, load ~13): **EXIT=0, 0 OPEN, 0 P0**; default mode (`FUZZ_N=4000`) **EXIT=0**;
 `sh scripts/verify.sh packages/unicode_segment` (strict, in a clean git checkout) **PASS**, worktree clean after
 all runs.
@@ -82,7 +82,7 @@ cursor walks, inherent, same in Rust), INFO-5 (load-dependent speedups), INFO-7 
   the run. Every README number is parsed from `README.md` at run time (`diff/readme.py`); the checks accept any
   reasonable fix, so the gate can be run unmodified on a fix branch.
 
-## Result on `aa2d0a1` (pvg-office-2, x86_64 Linux, load ~9)
+## Result on `aa2d0a1` (ryzen-8845hs, x86_64 Linux, load ~9)
 
 `STRICT=1 sh packages/unicode_segment/audit/run_audit.sh` → **EXIT=1**, OPEN = **P1-1, P2-1**, 0 P0.
 Without `STRICT` the same run exits 0.

@@ -27,7 +27,7 @@ that remain are below.
   page(0) + first word` in a fresh process (cold) and the median over 6 further rounds (warm).
 - Size: [`gate/wasm/src/main.pion`](gate/wasm/src/main.pion) (all product calls on one embedded page), same import
   swap, `pionc build --release --target wasm32` with Binaryen `wasm-opt` version_125 (`-Oz`), gzip -9 -n, brotli -q 11.
-- Hosts: size on Office-Host-2 (arm64 macOS, same `pionc` `2a516be` as CI); latency on vietnam-1 (x86-64 Linux, 4
+- Hosts: size on apple-m4 (arm64 macOS, same `pionc` `2a516be` as CI); latency on x86_64-linux (x86-64 Linux, 4
   cores, load average 0.3 at the start of the run), native and wasm32 in Node 24.22.1 (`pion_wasm_rt.mjs`), with
   `FontOptions::text_only()` on both builds (the product's light entry).
 - Checks: `run_gate.py` fails on any missing, duplicate or malformed press or timing, on a crash or timeout, and on a

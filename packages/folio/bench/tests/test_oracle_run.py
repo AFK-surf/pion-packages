@@ -213,9 +213,10 @@ class CommittedGoldens(unittest.TestCase):
                     self.assertEqual(lines, groups[(px, entry["id"])])
 
 
-def tiny_worker_wasm(error_on_repeat=False):
+def tiny_worker_wasm(error_on_repeat=False, error_on_page1=False):
     """A 2-page ABI v1 worker (hand-assembled, no toolchain needed). By default its render of page 1
-    traps; with `error_on_repeat` every render after the first returns an ordinary worker error."""
+    traps; with `error_on_repeat` every render after the first returns an ordinary worker error; with
+    `error_on_page1` page 1 returns an ordinary worker error instead of trapping."""
     def uleb(value):
         out = bytearray()
         while True:
@@ -259,6 +260,9 @@ def tiny_worker_wasm(error_on_repeat=False):
         invoke = invoke.replace(const(1025) + load32 + b"\x04\x40\x00\x0b",
                                 const(4096) + const(5000) + load32 + b"\x45" + store8
                                 + const(5000) + const(1) + store32)
+    elif error_on_page1:  # if page != 0: frame[0] = 0
+        invoke = invoke.replace(const(1025) + load32 + b"\x04\x40\x00\x0b",
+                                const(1025) + load32 + b"\x04\x40" + const(4096) + const(0) + store8 + b"\x0b")
     bodies = [const(1) + b"\x0b", const(1024) + b"\x0b", invoke, const(4096) + b"\x0b"]
     exports = [name("abi_version") + b"\x00\x00", name("prepare") + b"\x00\x01", name("invoke") + b"\x00\x02",
                name("output_ptr") + b"\x00\x03", name("memory") + b"\x02\x00"]
@@ -291,6 +295,20 @@ class WasmRunner(unittest.TestCase):
         self.assertEqual([(line[1], line[7]) for line in lines], [("0", "ok"), ("1", "error:trap")])
         kinds = {line.split("\t")[2] for line in proc.stderr.split("\n") if line.startswith("timing")}
         self.assertLessEqual({"compile", "instantiate", "copy_in", "open", "render", "copy", "memory_pages"}, kinds)
+
+    def test_non_ok_page_still_reports_memory_pages(self):
+        wasm = os.path.join(self.tmp, "error-on-page-1.wasm")
+        with open(wasm, "wb") as handle:
+            handle.write(tiny_worker_wasm(error_on_page1=True))
+        proc = subprocess.run([os.environ.get("NODE", "node"), os.path.join(support.BENCH, "rust-oracle", "run_wasm.mjs"),
+                               wasm, "--px", "64", "--timing", self.pdf],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(proc.returncode, 0)
+        lines = [line.split("\t") for line in proc.stdout.split("\n") if line]
+        self.assertEqual([(line[1], line[7]) for line in lines], [("0", "ok"), ("1", "error:other")])
+        mem_pages = [(line.split("\t")[3], line.split("\t")[5])
+                     for line in proc.stderr.split("\n") if line.startswith("timing\t") and "\tmemory_pages\t" in line]
+        self.assertEqual(mem_pages, [("0", "1"), ("1", "1")])
 
     def test_driver_reports_the_trap(self):
         manifest = support.make_manifest(self.tmp, TWO)
