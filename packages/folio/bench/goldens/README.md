@@ -1,30 +1,31 @@
-# Rust oracle goldens (first corpus batch)
+# Rust oracle goldens (first corpus batch + pure-vector expansion)
 
 Per-page hash listings of the Rust oracle over `../corpus/manifest.json` at
-long edge 256, 1024 and 4096 px (52 pages x 3 sizes = 156 lines each), as
+long edge 256, 1024 and 4096 px (67 manifest entries x 3 sizes = 201 lines
+each: 198 `ok` across 66 rendered pages + 3 `error:open_failed:Decryption`), as
 printed by `../oracle_run.py`: `px id file_sha256 page width height
 logical_w_bits logical_h_bits rgba_sha256 status`.
 
 | File | Engine | SHA-256 of the listing |
 |---|---|---|
-| `native-x86_64.tsv` | `folio-rust-oracle`, x86_64-unknown-linux-gnu (runtime-detected SIMD in dependencies), Rust 1.95.0 | `385011b91bcf58e17b27f724bf270ac049f70454e7e8eac9254f218bbb2fc1ad` |
-| `wasm32-simd128.tsv` | product worker wasm (`wasm32-unknown-unknown`, `+simd128`), Node 24.22.1 | `a44d102b31bb50437f37d0e1d77b171da00f92c83f95175d0a4b743c4fad810f` |
+| `native-x86_64.tsv` | `folio-rust-oracle`, x86_64-unknown-linux-gnu (runtime-detected SIMD in dependencies), Rust 1.95.0 | `b180099ba7d79630e469270f3ceba952da282db5f341a5b55073c2143c6a864a` |
+| `wasm32-simd128.tsv` | product worker wasm (`wasm32-unknown-unknown`, `+simd128`), Node 24.22.1 | `18124106915600f608914249fdf9cd91f5c4d2e5915c64b35adc6f1d40e62b57` |
 
-Each listing was reproduced byte for byte by a second run in new processes.
-They were first produced from the product commit `7674540fa23a` and
-reproduced unchanged (0 of 156 lines differ) after the re-pin to
-`428e35b8d211`, from `bin/folio-rust-oracle` and from the product artifact
-`wasm/pdf-worker.wasm` (fat LTO + `wasm-opt -Oz`, 3,126,244 bytes, sha256
-`577c79c0c9489b872364b82ebf00fa7305e69b6f1c07a752cd9e30c9291ee78b` on the
-build host; the size depends on the length of the cargo home path). The same
-lines also come out of the wasm before `wasm-opt` and of the native
-`opt-level = 3` build (`bin/folio-rust-oracle-o3`). 153 lines are `ok`; 3 are
-the document line `error:open_failed:Decryption` of the password-protected
+Each listing was reproduced byte for byte by a second run across build
+variants at `monoid@428e35b8d211`: `native-x86_64.tsv` matches `bin/folio-rust-oracle`
+(`opt-level = "z"`) and `bin/folio-rust-oracle-o3` (`opt-level = 3`) with 0/201
+differences; `wasm32-simd128.tsv` matches both the CI release artifact
+`pdf-worker.wasm` (`3,101,793` bytes, sha256
+`2a1daba9167998e79edbedc02dc53acd63093d1f48f012d578f2de1e0c004e80`, GNU
+`gzip -9` `1,489,246` bytes, `brotli -11` `1,243,890` bytes) and the local
+`wasm-opt -Oz` build (`3,103,342` bytes) with 0/201 differences. Three lines
+are the document line `error:open_failed:Decryption` of the password-protected
 entry (`expected_status` in the manifest: ABI v1 has no password field).
 
-The two targets are separate references: 28 of the 156 lines differ between
-them (4 at 256 px, 11 at 1024 px, 13 at 4096 px; dimensions never differ). A
-Folio build is compared with the listing of its own target.
+The two targets are separate references: 57 of the 201 lines differ between
+them (11 at 256 px, 21 at 1024 px, 25 at 4096 px; dimensions never differ),
+including 33 lines in the expanded 18-page `vector` bucket. A Folio build is
+compared with the listing of its own target.
 
 Regenerate with (the driver exits non-zero unless the listing is complete):
 
