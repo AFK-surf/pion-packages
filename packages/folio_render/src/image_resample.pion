@@ -2,9 +2,12 @@
 ///| `math/{weights,bc_spline}.rs` and `filter_weights.rs`. BSD-3-Clause.
 ///| See THIRD_PARTY_NOTICES.md.
 
-struct ImageFilter {
-  first : Int
-  weights : Array[Int]
+///| The Q15 filters of one axis, at `base` in the buffer `table` of a `HermitePlan`: filter `i` reads
+///| `table[base + 3 * i + 1]` source samples from index `table[base + 3 * i]`, with the weights at
+///| `table[table[base + 3 * i + 2]..]`. A filter that pic-scale replays shares the weights of the one before it.
+struct FilterBank {
+  table : FixedArray[Int]
+  base : Int
 }
 
 fn hermite_weight(x : Float) -> Float {
@@ -18,31 +21,55 @@ fn hermite_weight(x : Float) -> Float {
   (twelve * cube - eighteen * square + six) * sixth
 }
 
-///| `raw` and `order` are scratch arrays reused across the filters of one axis; the result is a new array.
-fn normalize_hermite(raw : Array[Float], sum : Double, order : Array[Int]) -> Array[Int] {
-  let out : Array[Int] = Array::with_capacity(raw.length())
+///| Rust's `sort_unstable_by` for at most 20 elements (`insertion_sort_shift_left`, as `rust_sort_unstable` runs it)
+///| ordering the tap indices in `order[0..n]` by descending magnitude of `w[off + i]`, without a comparison closure.
+fn sort_taps_small(order : Array[Int], w : FixedArray[Int], off : Int, n : Int) -> Unit {
+  for tail in 1..<n {
+    let tmp = order[tail]
+    let key = w[off + tmp].abs()
+    let mut sift = tail - 1
+    if !(w[off + order[sift]].abs() < key) { continue }
+    let mut dst = tail
+    while true {
+      order[dst] = order[sift]
+      dst = sift
+      if sift == 0 { break }
+      sift = sift - 1
+      if !(w[off + order[sift]].abs() < key) { break }
+    }
+    order[dst] = tmp
+  }
+}
+
+///| pic-scale's normalisation and `quantize_kernel` of the `n` raw taps in `raw`, written to `w[off..off + n]`.
+///| `order` is scratch.
+fn normalize_hermite_into(raw : FixedArray[Float], n : Int, sum : Double, w : FixedArray[Int], off : Int, order : Array[Int]) -> Unit {
   let factor = Double::from_bits(0x40E0000000000000L) // Q15 scale, 32768
   let recip = if sum == d_zero { d_zero } else { d_one / sum }
   let mut total = 0
-  for weight in raw {
-    let normalized = (weight.to_double() * recip).to_float()
+  for i in 0..<n {
+    let normalized = (raw[i].to_double() * recip).to_float()
     let fixed = (normalized.to_double() * factor).round().to_int()
     let value = if fixed > 32767 { 32767 } else if fixed < -32768 { -32768 } else { fixed }
-    out.push(value)
+    w[off + i] = value
     total = total + value
   }
   // `quantize_kernel`: spread the Q15 residual over the taps in the order of
   // Rust's `sort_unstable_by` on descending magnitude, which breaks the ties of
   // symmetric kernels in its own way.
   let mut residual = 32768 - total
-  if residual == 0 || out.is_empty() { return out }
+  if residual == 0 || n == 0 { return }
   order.clear()
-  for i in 0..<out.length() {
+  for i in 0..<n {
     order.push(i)
   }
-  rust_sort_unstable(order, fn(a : Int, b : Int) -> Bool { out[b].abs() < out[a].abs() })
+  if n <= 20 {
+    sort_taps_small(order, w, off, n)
+  } else {
+    rust_sort_unstable(order, fn(a : Int, b : Int) -> Bool { w[off + b].abs() < w[off + a].abs() })
+  }
   for i in order {
-    let q = out[i]
+    let q = w[off + i]
     let delta = if residual > 0 {
       if residual < 32767 - q { residual } else { 32767 - q }
     } else if residual > -32768 - q {
@@ -50,15 +77,16 @@ fn normalize_hermite(raw : Array[Float], sum : Double, order : Array[Int]) -> Ar
     } else {
       -32768 - q
     }
-    out[i] = q + delta
+    w[off + i] = q + delta
     residual = residual - delta
     if residual == 0 { break }
   }
-  out
 }
 
-fn hermite_filters(source : Int, target : Int) -> Array[ImageFilter] {
-  let out : Array[ImageFilter] = Array::with_capacity(target)
+///| The Hermite filters resizing `source` samples to `target`, laid out from `table[base]`: returns the number of
+///| entries they take. Without `fill` nothing is written, so the size of a plan's buffer is known before it is
+///| allocated.
+fn hermite_bank_into(source : Int, target : Int, table : FixedArray[Int], base : Int, fill : Bool) -> Int {
   let scale = source.to_float() / target.to_float()
   let cutoff = if scale > sample_one { scale } else { sample_one }
   let kernel_size = (Float::from_bits(0x40800000) * cutoff).round().to_int() // 4 * cutoff
@@ -69,9 +97,12 @@ fn hermite_filters(source : Int, target : Int) -> Array[ImageFilter] {
   // pic-scale replays a filter whose phase (`start - center`, tap count) repeats the previous one at integral
   // scales instead of recomputing it; the recomputed taps can differ in the last bit.
   let replay = kernel_size >= 8 && source <= 4194304 && source % target == 0
-  let mut previous : Option[(Float, Int)] = None
-  let raw : Array[Float] = []
+  // A filter has at most `kernel_size` taps.
+  let raw : FixedArray[Float] = FixedArray::make(if fill { kernel_size } else { 0 }, sample_zero)
   let order : Array[Int] = []
+  let mut previous_offset = sample_zero
+  let mut previous_taps = -1
+  let mut next = base + 3 * target
   for i in 0..<target {
     let center_x = (i.to_float() + half) * scale
     let center_x = if center_x < source_float { center_x } else { source_float }
@@ -79,38 +110,41 @@ fn hermite_filters(source : Int, target : Int) -> Array[ImageFilter] {
     let max_end = first.to_int64() + kernel_size.to_int64()
     let end = clamp_sample((center_x + radius).ceil(), sample_zero, source_float).to_int()
     let stop = if end.to_int64() > max_end { max_end.to_int() } else { end }
+    let taps = stop - first
     let center = center_x - half
+    let mut replayed = false
     if replay {
       let offset = first.to_float() - center
-      let taps = stop - first
-      match previous {
-        Some((p, n)) if p == offset && n == taps && !out.is_empty() => {
-          out.push(ImageFilter::{ first, weights: out[out.length() - 1].weights })
-          continue
-        }
-        _ => ()
-      }
-      previous = Some((offset, taps))
+      replayed = i > 0 && previous_taps == taps && previous_offset == offset
+      previous_offset = offset
+      previous_taps = taps
     }
-    raw.clear()
+    if !fill {
+      if !replayed { next = next + taps }
+      continue
+    }
+    let e = base + 3 * i
+    table[e] = first
+    table[e + 1] = taps
+    if replayed {
+      table[e + 2] = table[e - 1]
+      continue
+    }
+    table[e + 2] = next
     let mut sum = d_zero
-    for j in first..<stop {
-      let x = (j.to_float() - center).abs() * filter_scale
+    for k in 0..<taps {
+      let x = ((first + k).to_float() - center).abs() * filter_scale
       let weight = hermite_weight(x)
-      raw.push(weight)
+      raw[k] = weight
       sum = sum + weight.to_double()
     }
-    out.push(ImageFilter::{ first, weights: normalize_hermite(raw, sum, order) })
+    normalize_hermite_into(raw, taps, sum, table, next, order)
+    next = next + taps
   }
-  out
+  next - base
 }
 
-fn sample_filter(data : Bytes, offset : Int, stride : Int, filter : ImageFilter) -> Byte {
-  let mut v = 16384
-  let first = offset + filter.first * stride
-  for i in 0..<filter.weights.length() {
-    v = v + data[first + i * stride].to_int() * filter.weights[i]
-  }
+fn q15_byte(v : Int) -> Byte {
   let q = v >> 15
   (if q < 0 { 0 } else if q > 255 { 255 } else { q }).to_byte()
 }
@@ -141,10 +175,6 @@ fn check_hermite(
   Ok(())
 }
 
-///| pic-scale's vertical pass followed by its horizontal pass, one output row at a time: the vertical pass fills a
-///| one-row buffer from which the horizontal pass writes the row, so no `width * new_height` intermediate plane is
-///| alive (the arithmetic is the two passes'). Channel `c` of output pixel `i` goes to `out[i * step + first + c]`;
-///| with `gray`, the single channel goes to `out[i * step + first..+3]`.
 ///| The filters of a `width` by `height` to `new_width` by `new_height` resize, shared by the colour and the
 ///| opacity plane of one image.
 struct HermitePlan {
@@ -152,18 +182,139 @@ struct HermitePlan {
   height : Int
   new_width : Int
   new_height : Int
-  vfilters : Array[ImageFilter]
-  hfilters : Array[ImageFilter]
+  vertical : FilterBank
+  horizontal : FilterBank
 }
 
 fn HermitePlan::new(width : Int, height : Int, new_width : Int, new_height : Int) -> HermitePlan {
+  // Both axes share one buffer: one allocation per image.
+  let none : FixedArray[Int] = FixedArray::make(0, 0)
+  let vsize = if height != new_height { hermite_bank_into(height, new_height, none, 0, false) } else { 0 }
+  let hsize = if width != new_width { hermite_bank_into(width, new_width, none, vsize, false) } else { 0 }
+  let table : FixedArray[Int] = FixedArray::make(vsize + hsize, 0)
+  if vsize > 0 { let _ = hermite_bank_into(height, new_height, table, 0, true) }
+  if hsize > 0 { let _ = hermite_bank_into(width, new_width, table, vsize, true) }
   HermitePlan::{
     width, height, new_width, new_height,
-    vfilters: if height != new_height { hermite_filters(height, new_height) } else { [] },
-    hfilters: if width != new_width { hermite_filters(width, new_width) } else { [] },
+    vertical: FilterBank::{ table, base: 0 },
+    horizontal: FilterBank::{ table, base: vsize },
   }
 }
 
+///| pic-scale's vertical pass for output row `y`: every sample of the `stride`-byte rows of `data`, filtered down
+///| the column, into `row`.
+fn vertical_row(bank : FilterBank, y : Int, data : Bytes, stride : Int, row : Bytes) -> Unit {
+  let w = bank.table
+  let e = bank.base + 3 * y
+  let n = w[e + 1]
+  let off = w[e + 2]
+  let top = w[e] * stride
+  for x in 0..<stride {
+    let mut v = 16384
+    let mut i = top + x
+    for k in 0..<n {
+      v = v + data[i].to_int() * w[off + k]
+      i = i + stride
+    }
+    row[x] = q15_byte(v)
+  }
+}
+
+///| pic-scale's horizontal pass over the source row at `src[base..]` (or a copy of it without a horizontal resize),
+///| writing channel `c` of output pixel `i` to `out[o + i * step + c]`; with `gray`, the single channel goes to
+///| `out[o + i * step..+3]`.
+fn horizontal_row(
+  bank : FilterBank,
+  resize : Bool,
+  src : Bytes,
+  base : Int,
+  channels : Int,
+  new_width : Int,
+  out : Bytes,
+  o : Int,
+  step : Int,
+  gray : Bool,
+) -> Unit {
+  let mut p = o
+  if !resize {
+    if gray {
+      for x in 0..<new_width {
+        let v = src[base + x]
+        out[p] = v
+        out[p + 1] = v
+        out[p + 2] = v
+        p = p + step
+      }
+    } else {
+      let mut s = base
+      for _ in 0..<new_width {
+        for c in 0..<channels {
+          out[p + c] = src[s + c]
+        }
+        s = s + channels
+        p = p + step
+      }
+    }
+    return
+  }
+  let w = bank.table
+  let f = bank.base
+  if channels == 1 {
+    for x in 0..<new_width {
+      let s = base + w[f + 3 * x]
+      let off = w[f + 3 * x + 2]
+      let mut v = 16384
+      for k in 0..<w[f + 3 * x + 1] {
+        v = v + src[s + k].to_int() * w[off + k]
+      }
+      let b = q15_byte(v)
+      out[p] = b
+      if gray {
+        out[p + 1] = b
+        out[p + 2] = b
+      }
+      p = p + step
+    }
+  } else if channels == 3 {
+    for x in 0..<new_width {
+      let mut s = base + w[f + 3 * x] * 3
+      let off = w[f + 3 * x + 2]
+      let mut v0 = 16384
+      let mut v1 = 16384
+      let mut v2 = 16384
+      for k in 0..<w[f + 3 * x + 1] {
+        let weight = w[off + k]
+        v0 = v0 + src[s].to_int() * weight
+        v1 = v1 + src[s + 1].to_int() * weight
+        v2 = v2 + src[s + 2].to_int() * weight
+        s = s + 3
+      }
+      out[p] = q15_byte(v0)
+      out[p + 1] = q15_byte(v1)
+      out[p + 2] = q15_byte(v2)
+      p = p + step
+    }
+  } else {
+    for x in 0..<new_width {
+      let s = base + w[f + 3 * x] * channels
+      let off = w[f + 3 * x + 2]
+      let n = w[f + 3 * x + 1]
+      for c in 0..<channels {
+        let mut v = 16384
+        for k in 0..<n {
+          v = v + src[s + k * channels + c].to_int() * w[off + k]
+        }
+        out[p + c] = q15_byte(v)
+      }
+      p = p + step
+    }
+  }
+}
+
+///| pic-scale's vertical pass followed by its horizontal pass, one output row at a time: the vertical pass fills a
+///| one-row buffer from which the horizontal pass writes the row, so no `width * new_height` intermediate plane is
+///| alive (the arithmetic is the two passes'). Channel `c` of output pixel `i` goes to `out[i * step + first + c]`;
+///| with `gray`, the single channel goes to `out[i * step + first..+3]`.
 fn resample_rows_into(
   plan : HermitePlan,
   data : Bytes,
@@ -174,46 +325,17 @@ fn resample_rows_into(
   first : Int,
   gray : Bool,
 ) -> Unit {
-  let width = plan.width
   let new_width = plan.new_width
-  let new_height = plan.new_height
-  let stride = width * channels
-  let vertical = plan.height != new_height
-  let horizontal = width != new_width
-  let vfilters = plan.vfilters
-  let hfilters = plan.hfilters
-  for y in 0..<new_height {
-    let mut src = data
-    let mut base = y * stride
+  let stride = plan.width * channels
+  let vertical = plan.height != plan.new_height
+  let resize = plan.width != new_width
+  for y in 0..<plan.new_height {
+    let o = y * new_width * step + first
     if vertical {
-      let f = vfilters[y]
-      for x in 0..<stride {
-        row[x] = sample_filter(data, x, stride, f)
-      }
-      src = row
-      base = 0
-    }
-    let mut o = y * new_width * step + first
-    for x in 0..<new_width {
-      if horizontal {
-        let f = hfilters[x]
-        if gray {
-          let v = sample_filter(src, base, 1, f)
-          out[o] = v
-          out[o + 1] = v
-          out[o + 2] = v
-        } else {
-          for c in 0..<channels { out[o + c] = sample_filter(src, base + c, channels, f) }
-        }
-      } else if gray {
-        let v = src[base + x]
-        out[o] = v
-        out[o + 1] = v
-        out[o + 2] = v
-      } else {
-        for c in 0..<channels { out[o + c] = src[base + x * channels + c] }
-      }
-      o = o + step
+      vertical_row(plan.vertical, y, data, stride, row)
+      horizontal_row(plan.horizontal, resize, row, 0, channels, new_width, out, o, step, gray)
+    } else {
+      horizontal_row(plan.horizontal, resize, data, y * stride, channels, new_width, out, o, step, gray)
     }
   }
 }
