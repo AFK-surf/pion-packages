@@ -285,7 +285,7 @@ Ported algorithms, used under the MIT option of their dual licences (full MIT te
 - **libm 0.2.16** (`rust-lang/compiler-builtins`, `libm/`): MIT; Copyright (c) 2018 Jorge Aparicio; derived from
   musl libc, Copyright (c) 2005-2020 Rich Felker, et al. (MIT); `cbrt` from core-math, Copyright (c) 2021-2022
   Alexei Sibidanov (MIT). Ported to `packages/sparse_strip/src/libm_*.pion`, `packages/folio_interpret/src/libm.pion` and
-  `packages/folio_render/src/pdf_log10.pion`.
+  `packages/folio_render/src/{pdf_log10,pdf_pow}.pion`.
   Several functions originate in FreeBSD msun and carry this notice, reproduced in the files that port them:
 
   > Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
