@@ -11,3 +11,7 @@ This directory archives the reproducible W0 baseline closure artifacts generated
 
 - [`w4-pion-rev-f6e58b89-gate.md`](./w4-pion-rev-f6e58b89-gate.md): W4 `PION_REV` upgrade (`AFK-surf/pion@f6e58b89b9b37f135fb1562fc6134193d285dbaa`, Track 2A Wasm32 4 KiB coalescing huge-block allocator + Track 2B Native `libpionrt_simd.a` / 0-FMA) gate report — CI gates (`132` packages / `7,518` tests), `pdf-worker.wasm` binary size (`1,977,996 B` raw / `-36.23%`), `201/201` manifest + `638/638` custom PDF parity, Wasm32 linear memory (W1 + `313` custom PDFs), paired `aa_stats.paired` Wasm32 latency, Native `-O3` throughput (`34` same-output gate + `12` Rust FMA diagnostics), and `--profile=cpu,alloc` hotspot attribution.
   - Raw reproducible archives: [`w4-f6e58b89-samples.tsv.gz`](./w4-f6e58b89-samples.tsv.gz), [`w4-f6e58b89-native46.tsv`](./w4-f6e58b89-native46.tsv), [`w4-f6e58b89-custom-mem.tsv.gz`](./w4-f6e58b89-custom-mem.tsv.gz).
+
+## Folio W4 #2: render pipeline without per-pixel allocation
+
+- [`w4-render-alloc.md`](./w4-render-alloc.md): Type 4 bytecode, allocation-free function/shading/colour/image conversion, gray image planes and hayro's soft mask cache — per-render managed/backing allocation, Wasm32 pages and Wasm32/Native steady time for base `4f449c86`, the change and the Rust oracle on `fireworks`, `pdftc_900k_0907`, `image_jbig2_2`, `image_jbig2_crash`, `pdfjs_cmykjpeg`, `font_type3_filled_glyphs`, `corpus_0004641`, `font_type1_10` and `pattern_shading_type1_transform`, plus the Type 4 unknown-operator and ICC-Lab `/Matte` fixes.
