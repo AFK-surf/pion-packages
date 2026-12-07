@@ -16,7 +16,7 @@
 - **CI upgrade (`.github/workflows/ci.yml`)**:
   - Updated `PION_REV` to `f6e58b89b9b37f135fb1562fc6134193d285dbaa` and compiler cache key to `pionc-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v2` in `ci` and `pq-interop`.
   - Updated `Bootstrap pionc (seed -> Stage 1)` to build runtime archives via `sh "$P/scripts/build-runtime.sh" --out-dir "$O" --cli`, link `pionc0` against `$O/libpionrt_cli.a`, export `$O/libpionrt_simd.a` into `$PION_OUT/`, and enforce `test -f "$PION_OUT/libpionrt_simd.a"` in `Set up pionc`.
-- **Full CI gate verification (Linux x86_64, `pvg-office-1`)**:
+- **Full CI gate verification (Linux x86_64, `ryzen-8845hs`)**:
   - `check_native_sources.py`, `gen_catalog.py --check`, `check_fixture_budget.py`, `check_folio_deps.py`, `test_folio_checks.py` (`84` bench tests + `15` cli/bench tests), `fmt --check .`, `check --json .` (`ok=true, diagnostics=0`): **PASS**.
   - `pionc test --only-pkg --jobs 4 --json .`: **`132` packages, `7,518/7,518` tests passed (`0` failed, `0` deps skipped)**.
   - `wasm32` smoke builds: **`131` modules built (`0` failures)**.
@@ -126,7 +126,7 @@
 
 ## 4. Wasm32 Single-Core Latency (Frozen Rust CI Worker vs Folio Worker)
 
-- **Host & harness**: `pvg-office-2` (AMD Ryzen 7 PRO 8845HS, Linux x86_64, Node `v24.22.1`), pinned to `taskset -c 6`, `5` cold+steady rounds via `packages/folio/worker/bench_w1.py` (raw sample fixture: [`w4-f6e58b89-samples.tsv.gz`](./w4-f6e58b89-samples.tsv.gz)).
+- **Host & harness**: `ryzen-8845hs` (AMD Ryzen 7 PRO 8845HS, Linux x86_64, Node `v24.22.1`), pinned to `taskset -c 6`, `5` cold+steady rounds via `packages/folio/worker/bench_w1.py` (raw sample fixture: [`w4-f6e58b89-samples.tsv.gz`](./w4-f6e58b89-samples.tsv.gz)).
 - **Gate distinction (`descriptive median < 1.00x` vs `aa_stats.paired UB95 <= 1.03x`)**: While two `4096 px` cells show descriptive medians below `1.00x` (`integration_coat_of_arms@4096` cold `0.97x`, `path_rendering_16@4096` steady `0.97x`), recomputing paired `t`-intervals via `aa_stats.paired` across the 5 rounds gives one-sided `UB95 = 1.176x` and `UB95 = 1.104x` respectively (both `> 1.03x`). **Neither Wasm32 `0.97x` cell passes the strict `UB95 <= 1.03x` paired CI gate.**
 
 | Case | Page | Edge | Rust Cold ms | Folio Cold ms | Cold Med Ratio | Cold Paired Geo | Cold `UB95` | Rust Steady ms | Folio Steady ms | Steady Med Ratio | Steady Paired Geo | Steady `UB95` | Gate (`UB95<=1.03x`) |
@@ -156,7 +156,7 @@
 
 ## 5. Native Linux x86_64 Single-Core Throughput vs Rust `-O3`
 
-- **Host & harness**: `pvg-office-2` (AMD Ryzen 7 PRO 8845HS, `taskset -c 6`), interleaved `rust_o3` / `folio` (`libpionrt_simd.a` enabled, 0 FMA), `1` warmup + `5` timed rounds × `5` repeats across `46` scenarios (`15` W1 + `31` representative bucket scenarios; raw fixture [`w4-f6e58b89-samples.tsv.gz`](./w4-f6e58b89-samples.tsv.gz), RGBA check [`w4-f6e58b89-native46.tsv`](./w4-f6e58b89-native46.tsv)).
+- **Host & harness**: `ryzen-8845hs` (AMD Ryzen 7 PRO 8845HS, `taskset -c 6`), interleaved `rust_o3` / `folio` (`libpionrt_simd.a` enabled, 0 FMA), `1` warmup + `5` timed rounds × `5` repeats across `46` scenarios (`15` W1 + `31` representative bucket scenarios; raw fixture [`w4-f6e58b89-samples.tsv.gz`](./w4-f6e58b89-samples.tsv.gz), RGBA check [`w4-f6e58b89-native46.tsv`](./w4-f6e58b89-native46.tsv)).
 - **Output equivalence classification (`34` same-output gate vs `12` Rust `-O3` FMA diagnostic-only)**:
   - While Folio `folio-cli` (Native + `libpionrt_simd.a`, 0 FMA) matches Folio Wasm32 (`wasm32-simd128.tsv`) on **`46/46` (`201/201` overall)**, `folio-rust-oracle-o3` compiles with default x86_64 FMA contraction enabled and emits different RGBA digests on **`12/46`** scenarios (`vector_paths@1024/4096`, `integration_coat_of_arms@1024/4096`, `page_rotation_90@1024`, `font_type3_filled_glyphs@1024`, `font_vertical@1024`, `image_cmyk_icc_jpg@1024`, `pdfjs_cmykjpeg@1024`, `stream_jpx_5@1024`, `pattern_shading_type6_2@1024`, `corpus_0004641 p43@1024`).
   - Those `12` cells are retained below **strictly as hotspot diagnostics (`FMA diff — diagnostic only`)** and **excluded from same-output win counts**.
@@ -222,7 +222,7 @@
 
 ## 6. Built-in `--profile=cpu,alloc` Hotspot Attribution & Next-Step Targets
 
-Built-in profiler (`pionc build --release --profile=cpu,alloc`, `PION_PROF_MODES=3`, `997 Hz` CPU sampling, sample rate `16`) run on `pvg-office-1` across slow Native buckets and Wasm memory outliers:
+Built-in profiler (`pionc build --release --profile=cpu,alloc`, `PION_PROF_MODES=3`, `997 Hz` CPU sampling, sample rate `16`) run on `ryzen-8845hs` across slow Native buckets and Wasm memory outliers:
 
 | Scenario (`1024 px` unless noted) | Repeat | Native Steady Ratio / Wasm Mem Excess | Managed / Render | Backing / Render | Top Sampled Hotspots (CPU & Managed Alloc Counts) | Owner |
 |---|---:|---|---:|---:|---|---|
