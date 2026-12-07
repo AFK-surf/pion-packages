@@ -1,5 +1,10 @@
 # folio_text
 
-Text extraction for Folio, a pure Pion PDF engine: it interprets a page with a text device and returns its glyphs in content order, each with its optional Unicode text, its source position in the content stream, a quadrilateral in page coordinates and its advance. It depends on [folio_syntax](../folio_syntax) and [folio_interpret](../folio_interpret) only, and its text device ignores image events, so a text-only program links no image codec, no rasterizer and no colour management. It follows the text events of the Rust crate `hayro-interpret 0.9.0`.
+Text extraction for Folio, a pure Pion PDF engine. `page_text` interprets a page with a `TextDevice` and returns its glyphs in content order, each with its optional Unicode text, its source offset in the decoded page content, its em quad and selection box in default user space, its advance and whether it is invisible (text rendering modes 3 and 7, e.g. an OCR layer). The glyphs are exactly the glyph runs hayro 0.9.0 hands to `Device::draw_glyph_run` (checked glyph by glyph against hayro with [`bench/`](bench)).
 
-**Status: W0 stub.** The package holds the API shape only: nothing is implemented, every entry point returns its `Unimplemented` error, and the package is not registered in `index/`. The implementing wave will revise the API. The tests that the implementation must turn green are in [`red/`](red); they fail today and are not part of the workspace test run.
+`Doc` / `PageView` keep the API of `pdftext` (AFK-surf/invar), which this package replaces as the product's text entry: glyph boxes as fractions of the page as shown, lines, reading order, `nearest`, `near`, `word_at`, `words`, `rects`, `readable`.
+
+It depends on [folio_syntax](../folio_syntax) and [folio_interpret](../folio_interpret) only; its closure has no image codec, rasterizer, colour management, embedded CMaps or standard font programs (`scripts/check_folio_deps.py`).
+
+- [`bench/hayro-text-oracle`](bench/hayro-text-oracle), [`bench/dump`](bench/dump), [`bench/compare_text.py`](bench/compare_text.py), [`bench/run_parity.sh`](bench/run_parity.sh): text-event parity with hayro.
+- [`bench/gate`](bench/gate): the `pdftext` replacement gate (size, first-press latency, selection comparison); results in [`bench/GATE.md`](bench/GATE.md).

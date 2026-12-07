@@ -294,3 +294,34 @@ Ported algorithms, used under the MIT option of their dual licences (full MIT te
   > is preserved.
 
   `pow` carries the same permission notice with "Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved."
+
+### Folio W2 fonts and text: hayro-font, hayro-cmap, hayro-postscript, skrifa, AGL, AFM, cmap-resources, pdftext (`packages/folio_font/`, `packages/folio_cmaps/`, `packages/folio_std14/`, `packages/folio_interpret/src/text.pion`, `packages/folio_text/`)
+Ported algorithms and data, used under the MIT option of their dual licences where they have one:
+- **hayro-font 0.5.0, hayro-cmap 0.1.1, hayro-postscript 0.2.0** (`LaurenzV/hayro`): Copyright (c) The Hayro Authors,
+  Apache-2.0 OR MIT. Ported to `packages/folio_font/src/` (font dictionaries, CMaps, the PostScript scanner) and the text
+  operators of `packages/folio_interpret/src/text.pion`.
+- **skrifa 0.49.0, read-fonts 0.46.0** (`googlefonts/fontations`): Copyright the fontations authors, MIT OR Apache-2.0.
+  Ported to the font program files of `packages/folio_font/src/` (`program*`, `t1_*`, `cff_*`, `charstring*`).
+- **Glyph and metric tables** of hayro-font 0.5.0 `src/generated/`, generated into
+  `packages/folio_font/src/tables_gen.pion` by `packages/folio_font/tools/gen_tables.py`. Their sources, with the full
+  licence texts kept in `packages/folio_font/licenses/`: the Adobe Glyph List `glyphlist.txt` and `zapfdingbats.txt`
+  (Copyright 1997-2010 Adobe Systems Incorporated, BSD-3-Clause: `AGL-glyphlist.txt`, `AGL-zapfdingbats.txt`); the
+  TeX and extra glyph names of Apache PDFBox `additional.txt` (Apache-2.0: `PDFBox-additional-glyphs.txt`, licence in
+  `LICENSES/Apache-2.0.txt`); the widths of the Adobe Core 14 AFM files (Copyright 1985-1997 Adobe Systems
+  Incorporated; use, copy and distribution permitted with the notices retained: `Adobe-Core14-AFM-MustRead.html`, the
+  widths are a modified extract of the AFM files); the simple-font encodings of Apache PDFBox (Apache-2.0).
+- **Adobe cmap-resources** (`adobe-type-tools/cmap-resources`, as packed by hayro-cmap 0.1.1 `assets/cmaps.brotli`):
+  Copyright 1990-2023 Adobe, BSD-3-Clause. Embedded in `packages/folio_cmaps/src/data.pion` (full licence:
+  `packages/folio_cmaps/LICENSE-cmap-resources.txt`) and, trimmed, in
+  `packages/folio_font/src/cmap_bcmap_fixture_test.pion` (`packages/folio_font/licenses/Adobe-cmap-resources.txt`).
+- **Foxit fonts of PDFium** (`hayro-font 0.5.0` `assets/Foxit*.pfb`, bare CFF): Copyright 2014 PDFium Authors,
+  original code Copyright 2014 Foxit Software Inc., BSD-3-Clause. Embedded in `packages/folio_std14/src/data.pion` and
+  (`FoxitSans.pfb`) in `packages/folio_font/program_test.pion`; full licence and notice in
+  `packages/folio_std14/LICENSE-foxit.txt`.
+- **Test fonts** embedded (base64) in `packages/folio_font/program_test.pion`: `NotoSerifYezidi-Regular.otf`
+  (Copyright 2020 Google Inc., SIL Open Font License 1.1: `packages/folio_font/licenses/OFL-1.1-NotoSerifYezidi.txt`),
+  `KaTeX_Size3-Regular.ttf` (Copyright 2009-2010 Design Science, Inc., 2014-2018 Khan Academy, SIL Open Font
+  License 1.1 with Reserved Font Name KaTeX_Size3: `packages/folio_font/licenses/OFL-1.1-KaTeX.txt`), and
+  `FoxitSans.pfb` (the Foxit/PDFium licence below). The fonts are unmodified and used only as test data.
+- **pdftext** (`AFK-surf/invar` `packages/pdftext`, MIT): the selection model (reading order, words, rects) ported to
+  `packages/folio_text/src/selection.pion`.
