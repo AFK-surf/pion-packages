@@ -58,9 +58,13 @@ def main():
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--corpus", type=Path, required=True, help="Corpus cache containing sha256/")
     parser.add_argument("--samples", type=int, default=5)
-    parser.add_argument("--cpu", type=int, default=min(os.sched_getaffinity(0)))
+    parser.add_argument("--cpu", type=int, help="CPU affinity (default: first allowed CPU)")
     parser.add_argument("--json", type=Path, required=True)
     args = parser.parse_args()
+    if not hasattr(os, "sched_getaffinity"):
+        parser.error("this benchmark requires Linux with taskset")
+    if args.cpu is None:
+        args.cpu = min(os.sched_getaffinity(0))
     if args.samples < 1:
         parser.error("--samples must be positive")
     host = FOLIO / "bench/rust-oracle/run_wasm.mjs"
