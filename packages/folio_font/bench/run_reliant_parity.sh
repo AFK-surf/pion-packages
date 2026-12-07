@@ -3,10 +3,10 @@
 #
 #   PIONC=... sh run_reliant_parity.sh <out-dir> <mutants> <generated> <seed> <font|directory>...
 #
-# make_reliant.py turns the instructed fonts among the given ones (a directory counts with its files, such as `fonts` of
-# run_hint_parity.sh) into such fonts, with several units per em, <mutants> mutants and <generated> sets of new programs
-# each. The reference is the oracle built for wasm32 +simd128; its native build, the native build of folio_font and, with PION_WASM_RT, the wasm32 build of
-# folio_font must agree with it. Prints how many outlines the instructions change, too, against the same fonts under
+# <out-dir> must be new or empty. make_reliant.py turns the instructed fonts among the given ones (a directory counts
+# with its files, such as `fonts` of run_hint_parity.sh) into such fonts, with several units per em, <mutants> mutants
+# and <generated> sets of new programs each. The reference is the oracle built for wasm32 +simd128; its native build,
+# the native build of folio_font and, with PION_WASM_RT, the wasm32 build of folio_font must agree with it. Prints how many outlines the instructions change, too, against the same fonts under
 # an ordinary name. HINT_MAX_GLYPHS limits the glyphs per font (default 300, 0: all), HINT_JOBS the processes,
 # RELIANT_MAX_SIZE the fonts that get mutants (bytes). Exits non-zero on any difference.
 set -eu
@@ -14,9 +14,15 @@ OUT=$1; MUTANTS=$2; GENERATED=$3; SEED=$4; shift 4
 HERE=$(cd "$(dirname "$0")" && pwd)
 MAX=${HINT_MAX_GLYPHS:-300}
 JOBS=${HINT_JOBS:-$(getconf _NPROCESSORS_ONLN)}
-rm -rf "$OUT"
+# Nothing of the caller's is ever deleted or mixed with the results: only a new or empty directory will do.
+if [ -e "$OUT" ] || [ -L "$OUT" ]; then
+  [ -d "$OUT" ] || { echo "$0: not a directory: $OUT" >&2; exit 2; }
+  entries=$(ls -A "$OUT")
+  [ -z "$entries" ] || { echo "$0: not empty: $OUT" >&2; exit 2; }
+fi
 mkdir -p "$OUT/rust-wasm32" "$OUT/rust-native" "$OUT/folio-native" "$OUT/plain-native"
 OUT=$(cd "$OUT" && pwd)
+export PYTHONDONTWRITEBYTECODE=1 LC_ALL=C
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$OUT/target}"
 
 cargo build -q --locked --release -j "$JOBS" --manifest-path "$HERE/hint-oracle/Cargo.toml"
@@ -27,7 +33,7 @@ ORACLE_WASM=$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/folio_hint_oracle.w
 "$PIONC" build --release -o "$OUT/folio-hint-dump" "$HERE/hint_dump"
 
 find -L "$@" -type f | sort > "$OUT/inputs"
-tr '\n' '\0' < "$OUT/inputs" | xargs -0 -n 100000 python3 "$HERE/make_reliant.py" "$OUT/fonts" --plain "$OUT/plain" \
+python3 "$HERE/make_reliant.py" "$OUT/fonts" "$OUT/inputs" --plain "$OUT/plain" \
   --mutants "$MUTANTS" --generated "$GENERATED" --seed "$SEED" --max-size "${RELIANT_MAX_SIZE:-1048576}"
 
 each() { dir=$1; shift; find "$OUT/$dir" -type f -print0 | sort -z | xargs -0 -n 16 -P "$JOBS" "$@"; }
@@ -52,6 +58,8 @@ for name in sorted(os.listdir(out + "/rust-wasm32")):
     stats = totals.setdefault(kind, dict.fromkeys(["fonts", "glyphs", "changed", "emptied"], 0))
     stats["fonts"] += 1
     hinted, plain = (open("%s/%s/%s" % (out, d, name)).read().splitlines()[1:] for d in ("rust-wasm32", "plain-native"))
+    if len(hinted) != len(plain):
+        sys.exit("%s: %d glyphs, %d under an ordinary name" % (name, len(hinted), len(plain)))
     for a, b in zip(hinted, plain):
         a, b = a.split("\t")[-1], b.split("\t")[-1]
         stats["glyphs"] += 1
@@ -61,4 +69,4 @@ print("outlines changed by instructions, and emptied by a failed setup")
 for kind, stats in totals.items():
     print("  %-5s %s" % (kind, " ".join("%s=%d" % item for item in stats.items())))
 PY
-python3 "$HERE/compare_hints.py" "$OUT" rust-wasm32 "$@"
+python3 "$HERE/compare_hints.py" --max "$MAX" "$OUT" rust-wasm32 "$@"

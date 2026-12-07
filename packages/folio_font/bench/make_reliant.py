@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Turns TrueType fonts into fonts that need their instructions (zero dependencies).
 
-    make_reliant.py <out-dir> [--mutants N] [--generated N] [--seed S] [--max-size BYTES] [--plain DIR] <font>...
+    make_reliant.py <out-dir> [--mutants N] [--generated N] [--seed S] [--max-size BYTES] [--plain DIR] <list>
 
-Real fonts of that kind are old and rare, but skrifa recognizes them by name. For every input with a `glyf` table and
-some instructions this writes copies whose `name` table states the family MingLiU, so that both sides of
-run_hint_parity.sh run the instructions for the unhinted outline (the last column of the dumps):
+`<list>` is a file with one font path per line. Real fonts of that kind are old and rare, but skrifa recognizes them
+by name. For every input with a `glyf` table and some instructions this writes copies whose `name` table states the
+family MingLiU, so that both sides of run_hint_parity.sh run the instructions for the unhinted outline (the last
+column of the dumps):
 
   <name>.keep.ttf        the font as it is
   <name>.upem-<n>.ttf    with another unitsPerEm, and so another scale
@@ -465,7 +466,7 @@ def with_upem(tables, upem):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("out")
-    parser.add_argument("fonts", nargs="+")
+    parser.add_argument("list", help="a file with one font path per line")
     parser.add_argument("--mutants", type=int, default=0)
     parser.add_argument("--generated", type=int, default=0)
     parser.add_argument("--plain")
@@ -481,11 +482,13 @@ def main():
     def write(name, kind, tables):
         for directory, family in ((args.out, "MingLiU"), (args.plain, "Plain")):
             if directory:
-                with open(os.path.join(directory, "%s.%s.ttf" % (name, kind)), "wb") as handle:
+                with open(os.path.join(directory, "%s.%s.ttf" % (name, kind)), "xb") as handle:
                     handle.write(write_font({**tables, b"name": name_table(family)}))
         written[kind.split("-")[0]] += 1
 
-    for path in args.fonts:
+    with open(args.list, encoding="utf-8") as handle:
+        fonts = handle.read().splitlines()
+    for path in fonts:
         with open(path, "rb") as handle:
             tables = read_tables(handle.read())
         if not tables or not all(tables.get(tag) for tag in (b"glyf", b"loca", b"maxp")) or len(tables.get(b"head", b"")) < 54:

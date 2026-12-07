@@ -32,7 +32,7 @@ PIONC=... PION_WASM_RT=.../pion/runtime/pion_wasm_rt.mjs HINT_MAX_GLYPHS=0 HINT_
 PIONC=... sh packages/folio_font/bench/run_reliant_parity.sh /tmp/reliant 8 8 7 /tmp/hints/fonts
 ```
 
-Both need Rust with the `wasm32-unknown-unknown` target, Node.js and network access on the first run. `hint_test.pion` holds the same comparison for a few small fonts as golden hashes, which CI runs.
+Both write only into the given directory, which must be new or empty, and need Rust with the `wasm32-unknown-unknown` target, Node.js and network access. Of a font collection (`.ttc`) they compare the first font, face 0, only. [`bench/tests/`](bench/tests/) has unit tests for what they refuse. `hint_test.pion` holds the same comparison for a few small fonts as golden hashes, which CI runs.
 
 Speed, native, against the oracle built with `-O3` on one shared x86-64 machine (medians of 5 interleaved rounds of `scripts/bench_compare.py`, same output, hashing and printing included; every glyph at 13 sizes and unhinted): the 14 standard CFF fonts take 184 ms against 79 ms (2.3 times as long), 21 TrueType fonts from PDFs 158 ms against 102 ms (1.5 times).
 

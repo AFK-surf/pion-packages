@@ -5,6 +5,8 @@
 //! `FontProgram::hinted_outline`, `-` when it returns `None` or the size is outside the range in which hayro's
 //! renderer hints (4 to 128 ppem); then the same for the unhinted `FontProgram::outline`.
 //!
+//! The binaries draw face 0 only: the other fonts of a collection (`.ttc`) are not compared.
+//!
 //! `Program` is `FontProgram` of hayro-font 0.5.0 `src/program/mod.rs` (Copyright The Hayro Authors, Apache-2.0
 //! OR MIT), reduced to what draws outlines, because that type is private to its crate. The `pdf` mode of the
 //! native binary prints the outlines hayro's public API gives, so that this copy is checked as well.
