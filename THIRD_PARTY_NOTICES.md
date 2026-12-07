@@ -280,6 +280,8 @@ Ported algorithms, used under the MIT option of their dual licences (full MIT te
   `ProPhoto-v2-micro.icc` from Compact ICC Profiles (CC0 1.0 Universal), as bundled by hayro-jpeg2000.
   The W2 shading and compositing code in `folio_render/src/shading*.pion` and
   `folio_interpret/src/compositing.pion` follows the same hayro-interpret release.
+  `folio_render/src/device_cmyk.pion` embeds `CGATS001Compat-v2-micro.icc` by Compact ICC Profiles,
+  available under CC0 1.0 Universal and distributed with hayro-interpret 0.9.0.
 - **vello_common 0.3.0, vello_cpu 0.3.0** (`linebender/vello`): Copyright 2020 the Vello Authors, Apache-2.0 OR MIT.
   Ported to `packages/sparse_strip/src/` (all files except `kurbo_*` and `libm_*`).
 - **kurbo 0.13.1** (`linebender/kurbo`): Copyright (c) 2018 Raph Levien, Copyright 2023 the Kurbo Authors,
