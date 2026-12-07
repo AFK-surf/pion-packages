@@ -13,6 +13,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 FOLIO = HERE.parent
+FROZEN_RUST_SHA256 = "2a1daba9167998e79edbedc02dc53acd63093d1f48f012d578f2de1e0c004e80"
 spec = importlib.util.spec_from_file_location("cli_bench_w1", FOLIO / "cli/bench/bench_w1.py")
 w1 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(w1)
@@ -52,6 +53,8 @@ def median_ms(samples, phases, iteration):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rust", type=Path, required=True)
+    parser.add_argument("--rust-origin", choices=("frozen", "rebuild"), required=True,
+                        help="Whether --rust is the frozen CI artifact or a build from its locked source")
     parser.add_argument("--worker", type=Path, required=True)
     parser.add_argument("--cli-before", type=Path, required=True)
     parser.add_argument("--cli-after", type=Path, required=True)
@@ -75,6 +78,13 @@ def main():
         "cli_after": ["node", str(cli_host), str(args.cli_after.resolve())],
         "worker": ["node", str(host), str(args.worker.resolve())],
     }
+    artifacts = {
+        engine: {"sha256": hashlib.sha256(Path(command[-1]).read_bytes()).hexdigest()}
+        for engine, command in engines.items()
+    }
+    artifacts["rust"]["origin"] = args.rust_origin
+    if args.rust_origin == "frozen" and artifacts["rust"]["sha256"] != FROZEN_RUST_SHA256:
+        parser.error("--rust differs from the frozen CI artifact")
     entries = w1.manifest()
     golds = {"wasm": w1.gold("wasm32-simd128.tsv")}
     records = []
@@ -107,7 +117,7 @@ def main():
                 print(f"| {name} p{page} | {edge} | " + " | ".join(map(str, pages)) +
                       " | " + " | ".join(f"{v:.2f}" for v in latency + steady) + " |", flush=True)
                 records.append({"id": name, "page": page, "edge": edge, "samples": samples})
-    args.json.write_text(json.dumps(records, indent=2) + "\n")
+    args.json.write_text(json.dumps({"artifacts": artifacts, "records": records}, indent=2) + "\n")
 
 
 if __name__ == "__main__":

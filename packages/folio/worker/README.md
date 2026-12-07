@@ -7,7 +7,10 @@ sh packages/folio/worker/build.sh /tmp/folio-worker
 node packages/folio/worker/test_abi.mjs /tmp/folio-worker/pdf-worker.wasm
 ```
 
-`PIONC` and `PION_WASM_OPT` can select the toolchain binaries. The artifact has zero imports. The same Node host runs the locked Rust reference and Folio.
+`PIONC` and `PION_WASM_OPT` can select the toolchain binaries. The artifact has zero imports.
+The same Node host runs the locked Rust reference and Folio. Pion also exports its plugin allocator
+helpers (`pion_plugin_alloc`, `pion_plugin_free`) and runtime metadata. The PDF host uses only
+`memory`, `abi_version`, `prepare`, `invoke`, and `output_ptr`.
 
 ```sh
 node packages/folio/bench/rust-oracle/run_wasm.mjs /tmp/folio-worker/pdf-worker.wasm \
@@ -25,11 +28,15 @@ before preparing the next request.
 | Render, opcode `2` | Zero-based page index and requested maximum edge (`u32` each) | Width and height in pixels (`u32` each), width and height in points (`f32` each), then row-major premultiplied RGBA8 |
 
 Numeric fields are little-endian. Error responses start with byte `0`, followed by UTF-8 text. A rejected oversized
-request returns 0 from `prepare`. Rejected opens leave the prior document available. The Folio renderer
-writes RGBA directly after the 17-byte render header in a single allocation. The host's transfer copy
-lives in JavaScript memory.
+request returns 0 from `prepare`. Rejected opens leave the prior document available. If rendering skips a
+feature, the worker returns an error with the prefix `partial:unsupported:` followed by the feature names.
+The Folio renderer writes RGBA directly after the 17-byte render header in a single allocation.
+The host's transfer copy lives in JavaScript memory.
 
 `bench_w1.py` runs the 15 frozen W1 cases against the Rust worker, the Folio worker, and both CLI builds.
 It checks all samples against the existing Wasm32 goldens, rotates engine order, and records the timing and
-linear-memory page counts. Use `--help` for the four Wasm paths, Pion runtime, and fixture cache.
+linear-memory page counts. The JSON includes the four input Wasm SHA-256 hashes and records whether
+the Rust artifact is frozen or rebuilt. The PR runtime comparison used an offline rebuild from the
+locked source and Cargo.lock with `rustc 1.98.1` (`--rust-origin rebuild`). The frozen CI artifact
+remains the size reference. Use `python3 -B packages/folio/worker/bench_w1.py --help` for inputs.
 The CLI's `--timing` phase still takes an in-Wasm proxy copy for the timing driver. Regular CLI calls hash the raster directly.
