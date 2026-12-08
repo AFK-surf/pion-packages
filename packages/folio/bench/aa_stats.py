@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Summarizes aa_timing.py samples: per bucket and size, absolute times and the paired A/B ratio.
 
-    aa_stats.py samples.tsv [--pages pages.tsv] > summary.md
+    aa_stats.py samples.tsv [--pages pages.tsv] [--steady-start N] > summary.md
 
 Before anything is aggregated the file is checked exactly (expected.py, the
 validation path shared by all drivers): its `#plan` line says what was to be
@@ -20,12 +20,14 @@ For each cell (bucket x size, plus ALL per size) over the measured rounds:
   eps               max(UB95 - 1, 1 - LB95): the smallest tolerance this run could have resolved
   pair sd           standard deviation of the per-round log ratio, in percent
 One table per metric that has data: cold render (iteration 0), steady-state
-render (iterations 1.., only with `aa_timing.py --repeat`), open, copy in,
-frame copy, compile, instantiate (wasm only) and whole-process CPU time. Wasm
+render (iterations 1.. for native, or iterations 2.. for wasm with repeat >= 8
+to skip V8 Liftoff->TurboFan tier-up, overridable via `--steady-start`), open,
+copy in, frame copy, compile, instantiate (wasm only) and whole-process CPU time. Wasm
 linear-memory high-water marks and peak RSS are listed when present. `--pages`
 writes per-page p50/p95 (side A), cold and steady separately.
 Zero dependencies (Python 3.8+).
 """
+import argparse
 import collections
 import json
 import math
@@ -107,17 +109,26 @@ def table(title, cells, order):
               f"{stats['sd']:.2f} | {stats['worst']:.2f} |")
 
 
-def main():
-    args = sys.argv[1:]
-    pages_out = None
-    if "--pages" in args:
-        index = args.index("--pages")
-        pages_out = args[index + 1]
-        del args[index:index + 2]
-    if len(args) != 1:
-        sys.stderr.write(__doc__)
+def steady_start_iter(plan, override=None):
+    """First iteration included in steady-state render statistics."""
+    if override is not None:
+        return override
+    if "wasm" in plan.get("kinds", {}).values() and plan.get("repeat", 1) >= 8:
         return 2
-    with open(args[0], encoding="utf-8") as handle:
+    return 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("samples", help="sample TSV produced by aa_timing.py")
+    parser.add_argument("--pages", default=None, help="optional per-page summary TSV output path")
+    parser.add_argument("--steady-start", type=int, default=None,
+                        help="first iteration included in render_steady (default: 2 for wasm with repeat >= 8, else 1)")
+    args = parser.parse_args()
+    if args.steady_start is not None and args.steady_start < 1:
+        parser.error("--steady-start must be at least 1")
+    pages_out = args.pages
+    with open(args.samples, encoding="utf-8") as handle:
         first = handle.readline()
         header = handle.readline().rstrip("\n").split("\t")
         body = handle.readlines()
@@ -146,6 +157,7 @@ def main():
     loads = []
     sizes = list(plan["px"])
     buckets = list(dict.fromkeys(entry["bucket"] for entry in plan["entries"]))
+    steady_start = steady_start_iter(plan, args.steady_start)
     for (rnd, px, ident, side, kind, page, iteration), value in accepted.items():
         phase, bucket, _status = wanted[(rnd, px, ident, side, kind, page, iteration)]
         if kind == "load1_x100":
@@ -159,9 +171,16 @@ def main():
         else:
             name = kind
             if kind == "render":
-                name = "render_cold" if iteration == 0 else "render_steady"
-                if side == "A":
-                    per_page[(px, ident, page, "cold" if iteration == 0 else "steady")].append(value)
+                if iteration == 0:
+                    name = "render_cold"
+                    if side == "A":
+                        per_page[(px, ident, page, "cold")].append(value)
+                elif iteration >= steady_start:
+                    name = "render_steady"
+                    if side == "A":
+                        per_page[(px, ident, page, "steady")].append(value)
+                else:
+                    name = None
             if name in metrics:
                 for key in ((bucket, px), ("ALL", px), ("ALL", "all")):
                     metrics[name][key][side][rnd] += value
@@ -170,6 +189,8 @@ def main():
         print(f"load average (1 min) at round starts: min {min(loads):.2f}, median {quantile(loads, 0.5):.2f}, "
               f"max {max(loads):.2f} over {len(loads)} rounds")
     for name, title in METRICS:
+        if name == "render_steady":
+            title = f"Render, steady state (iterations {steady_start}..; sum over the bucket's pages and iterations, per round)"
         table(title, metrics[name], order)
     for title, data, scale in (("Wasm linear memory high-water mark, MiB (64 KiB pages x 64 / 1024)", memory, 1 / 16),
                                ("Peak RSS, MiB (process maximum of one run)", rss, 1 / 1024)):

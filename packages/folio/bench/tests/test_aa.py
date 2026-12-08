@@ -11,6 +11,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import support  # noqa: E402
 
 sys.path.insert(0, support.BENCH)
+import aa_stats  # noqa: E402
+import aa_timing  # noqa: E402
 import expected  # noqa: E402
 
 TWO = [("two", "cropbox_rotate_2page.pdf", 0, 1, None)]
@@ -178,6 +180,35 @@ class AaStats(unittest.TestCase):
         self.assertEqual(self.stats(list(table.values()), the_plan)[0], 0)
         self.rejected([line for key, line in table.items() if key[3] == "A"], "missing row 0 256 doc1 B rss_kb", the_plan)
 
+    def test_wasm_repeat_8_discards_first_two_renders_for_steady(self):
+        the_plan = plan(repeat=8, rounds=3, kinds={"A": "wasm", "B": "wasm"})
+        self.assertEqual(aa_stats.steady_start_iter(the_plan), 2)
+        self.assertEqual(aa_stats.steady_start_iter(plan(repeat=3, rounds=3, kinds={"A": "wasm", "B": "wasm"})), 1)
+        self.assertEqual(aa_stats.steady_start_iter(plan(repeat=8, rounds=3, kinds={"A": "native", "B": "native"})), 1)
+
+        def value(key):
+            _, _, _, side, kind, _, iteration = key
+            if kind == "render" and iteration == 1:
+                return 900_000_000 if side == "A" else 1_000_000  # huge iter-1 tier-up spike must be ignored
+            return 2_000_000
+
+        table = rows(the_plan, value)
+        pages_path = os.path.join(self.tmp, "pages-wasm.tsv")
+        write(self.path, the_plan, list(table.values()))
+        code, out, _ = support.run("aa_stats.py", self.path, "--pages", pages_path)
+        self.assertEqual(code, 0)
+        self.assertIn("iterations 2..", out)
+        # 2 pages x 6 steady iterations (2..7) x 2ms = 24.000 ms, ratio 1.0000 (iter 1 ignored)
+        self.assertIn("| vector | 256 | 3 | 24.000 | 24.000 | 0.00 | 1.0000 |", out)
+        with open(pages_path, encoding="utf-8") as handle:
+            steady_rows = [line.split("\t") for line in handle if "\tsteady\t" in line]
+        self.assertEqual({row[4] for row in steady_rows}, {"18"})  # 3 rounds x 6 iters = 18
+
+        code, out_override, _ = support.run("aa_stats.py", self.path, "--steady-start", "1")
+        self.assertEqual(code, 0)
+        self.assertIn("iterations 1..", out_override)
+        self.assertIn("| vector | 256 | 3 | 1824.000 | 1824.000 | 0.00 | 70.1538 |", out_override)
+
 
 class AaTiming(unittest.TestCase):
     def setUp(self):
@@ -274,6 +305,18 @@ class AaTiming(unittest.TestCase):
         self.stopped("ok", "missing_last", "missing page 1", "--rss-only")
         self.stopped("doc_ok", "doc_ok", "missing page 0", "--rss-only")
         self.stopped("ok", "engine_missing_page", "status error:missing_page, expected ok", "--rss-only")
+
+    def test_wasm_tier_flags(self):
+        self.assertEqual(aa_timing.side_command("native:/tmp/folio", "steady"), ["/tmp/folio"])
+        self.assertEqual(aa_timing.side_command("cmd:/tmp/folio", "liftoff"), ["/tmp/folio"])
+        wasm_default = aa_timing.side_command("wasm:/tmp/worker.wasm", "default")
+        wasm_steady = aa_timing.side_command("wasm:/tmp/worker.wasm", "steady")
+        wasm_liftoff = aa_timing.side_command("wasm:/tmp/worker.wasm", "liftoff")
+        self.assertEqual(wasm_default[1:], [os.path.join(support.BENCH, "rust-oracle", "run_wasm.mjs"), "/tmp/worker.wasm"])
+        self.assertEqual(wasm_steady[1], "--no-liftoff")
+        self.assertEqual(wasm_steady[2:], wasm_default[1:])
+        self.assertEqual(wasm_liftoff[1], "--liftoff-only")
+        self.assertEqual(wasm_liftoff[2:], wasm_default[1:])
 
 
 class ExpectedKeys(unittest.TestCase):
