@@ -1,10 +1,11 @@
-# `hyphenation` (`packages/hyphenation` v0.1.0)
+# `hyphenation` (`packages/hyphenation` v0.1.1)
 
 Pure-Pion Knuth-Liang automatic hyphenation engine backed by a compact Double-Array Trie (DAT).
 
 - **Zero dependencies / zero `World` / zero `extern "C"`** — runs identically on **Native** and **`wasm32`** (4-mode SHA-256 verified).
 - **Pluggable TeX dictionaries** via `Dictionary::from_tex` / `Dictionary::from_tex_with_limits` with explicit overflow-safe `Limits` DoS protection (`max_input_bytes`, `max_patterns`, `max_exceptions`, `max_pattern_len`, `max_exception_len`, `max_trie_nodes`).
-- **Built-in US English (`Dictionary::en_us()`)** embedding the complete `hyph-utf8` `hyph-en-us` table (**4,938** Knuth-Liang patterns + **1,441** exceptions, `left_min = 2`, `right_min = 3`), matching Rust `hyphenation =0.8.4` (`Language::EnglishUS`).
+- **Built-in US English (`Dictionary::en_us()`)** embedding the complete `hyph-utf8` `hyph-en-us` table (**4,938** Knuth-Liang patterns + **1,441** exceptions, `left_min = 2`, `right_min = 3`), matching Rust `hyphenation =0.8.4` (`Language::EnglishUS`). The first call builds it (about 2 ms) under a lock; every later call, from any thread, returns the same dictionary.
+- **Safe to share between native threads** — a `Dictionary` holds only `ImmArray`s, so it is `Send`: one dictionary can be handed to many threads (`packages/hyphenation/thread_smoke` runs 8 threads in CI, racing for the first `en_us()` and then sharing one dictionary). Until v0.1.0 `en_us()` cached its dictionary in an unsynchronized global.
 - **Compact Double-Array Trie hot path** (`opportunities_into`) with reusable output buffer (allocates one compact per-word scratch `FixedArray` of length `2 * word_bytes + 5`), zero `String` allocations on ASCII words, inline single-value bit-packing, and full Unicode simple lowercase folding (including Turkish `İ -> i`, Greek final `Σ -> ς`, Cyrillic, Greek, Armenian, Georgian, and Latin extensions) + UTF-8 scalar boundary safety.
 - **TeX & Unicode text fidelity**: honours existing soft hyphens (`U+00AD`), supports dictionaries whose patterns include `-` (e.g. `hyph-ru`/`uk`/`be`/`pt`/`tk`/`af`), keeps first pattern on duplicate keys (matching Rust `hyphenation =0.8.4`), and classifies Unicode punctuation/whitespace boundaries cleanly in `hyphenate_text`.
 

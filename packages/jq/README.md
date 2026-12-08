@@ -4,6 +4,8 @@ Pure Pion, zero-C-dependency, `World`-free, Native + Wasm32 dual-target **`jq` 1
 
 Reuses in-repo packages [`packages/json5`](../json5), [`packages/regex`](../regex), [`packages/base64`](../base64), and [`packages/url`](../url).
 
+Safe to use from several native threads: the only state shared between calls is an atomic hash-seed counter (`packages/jq/thread_smoke` runs 8 threads in CI). Compiled regexes are cached in the `Query` that compiled them; a `Query` is not `Send` and cannot be shared, so every concurrent worker owns its own query and cache. Until v0.1.1 one unsynchronized process-wide regex cache served every query and thread; concurrent regex queries could crash (double free, out-of-bounds index). A query string passed to `eval_json` again now compiles its regexes again (about 13 µs per regex): compile the query once with `compile` and run it with `run` to keep them.
+
 ## Features
 
 - **Full `jq` Lexer, Parser & Compile-Time Validator** (`src/lexer.pion`, `src/parser.pion`, `src/ast.pion`):
@@ -23,7 +25,7 @@ Reuses in-repo packages [`packages/json5`](../json5), [`packages/regex`](../rege
   - Streaming `limit`/`first`/`nth`/`skip` preserving emitted prefixes before `break`/`error`
   - Types & meta: `type`, `length`, `utf8bytelength`, `keys`, `keys_unsorted`, `values`, `has`, `in`, `contains`, `inside`, `empty`, `error`, `halt`, `halt_error`, `nan`, `infinite`, `isnan`, `isinfinite`, `isfinite`, `isnormal`, `normals`, `finites`, `not`, `floor`, `ceil`, `trunc`, `round`, `fabs`/`abs`, `sqrt`, `pow`, `ldexp`, `env`/`$ENV`, `builtins`, `debug`, `stderr`
   - Collections & streams: `map`, `map_values`, `select`, `add`/`add(f)`, `any`/`all` (arrays & objects), `first`, `last`, `nth`, `limit`, `skip`, `isempty`, `range`, `while`, `until`, `repeat`, `walk`, `IN`, `tostream`, `fromstream`, `pick`, `bsearch`, `reverse`, `sort`, `sort_by`, `group_by`, `unique`, `unique_by`, `min`/`max`/`min_by`/`max_by`, `flatten`, `indices`/`index`/`rindex` (O(n+m) KMP), `transpose`, `combinations`, `to_entries`/`from_entries`/`with_entries`, `arrays`/`objects`/`iterables`/`booleans`/`numbers`/`strings`/`nulls`/`scalars`/`leaf_paths`/`paths`/`paths(f)`/`recurse`
-  - Strings & regex: `tostring`, `tonumber`, `toboolean`, `tojson`, `fromjson`, `ascii_downcase`, `ascii_upcase`, `ltrim`/`rtrim`/`trim`, `ltrimstr`/`rtrimstr`/`trimstr`, `startswith`, `endswith`, `split`/`split(re; flags)`, `join`, `explode`, `implode` (U+FFFD surrogate sanitization), `test`, `match`, `capture`, `scan`, `splits`, `sub`, `gsub` (multi-output replacement streams, string-anchored `^`/`$` by default, cross-call regex compile cache)
+  - Strings & regex: `tostring`, `tonumber`, `toboolean`, `tojson`, `fromjson`, `ascii_downcase`, `ascii_upcase`, `ltrim`/`rtrim`/`trim`, `ltrimstr`/`rtrimstr`/`trimstr`, `startswith`, `endswith`, `split`/`split(re; flags)`, `join`, `explode`, `implode` (U+FFFD surrogate sanitization), `test`, `match`, `capture`, `scan`, `splits`, `sub`, `gsub` (multi-output replacement streams, string-anchored `^`/`$` by default, regex compile cache held by the compiled `Query` and reused by all its runs)
   - All 9 formatters: `@text`, `@json`, `@html`, `@uri`, `@csv`, `@tsv`, `@sh`, `@base64`, `@base64d` (strict RFC 3629 U+FFFD lossy UTF-8 decoding)
 - **DoS & Resource Safety (`JqLimits`)**:
   - Enforces `max_depth`, `max_steps`, per-query `max_outputs`, and `max_output_bytes` across Native and Wasm32
@@ -87,7 +89,7 @@ Production `#verify` kernels (1 type, 14 functions, 0 externals) across `src/typ
 
 ### Strengths & Weaknesses Analysis
 - **Strengths**:
-  - **All 11 / 11 workloads (W1–W3 `1.19x–3.04x`, B0–B7 `1.14x–610.75x`)**: Zero-allocation `eval_one` / `Identity` fast paths, direct `parse_json_to_json5` + scalar-inlined `from_json5`/`to_json5`, single-probe seeded `ObjHashIndex`, O(N) hash-bucket `group_by`, single-buffer iterative mergesort, zero-alloc scalar `jq_cmp`/`jq_eq`, structural single-pass `|=` / `=` updates, KMP `indices`, and the cross-call regex compile cache outperform `gojq` across every standard and red-team workload.
+  - **All 11 / 11 workloads (W1–W3 `1.19x–3.04x`, B0–B7 `1.14x–610.75x`)**: Zero-allocation `eval_one` / `Identity` fast paths, direct `parse_json_to_json5` + scalar-inlined `from_json5`/`to_json5`, single-probe seeded `ObjHashIndex`, O(N) hash-bucket `group_by`, single-buffer iterative mergesort, zero-alloc scalar `jq_cmp`/`jq_eq`, structural single-pass `|=` / `=` updates, KMP `indices`, and the per-`Query` regex compile cache outperform `gojq` across every standard and red-team workload.
   - **DoS resilience**: Bounds shared-structure doubling, string/array bombs, sparse `setpath`, and deep recursion cleanly under `JqLimits` on both Native and Wasm32 (where `gojq` OOMs or hangs on 9/69 probes).
 - **Remaining Trade-offs**:
   - Public `run` / `run_with_limits` API crosses the `json5::Json5Value` <-> `JqVal` boundary; `eval_json` avoids this conversion entirely when operating directly on JSON strings.
