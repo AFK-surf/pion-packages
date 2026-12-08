@@ -416,7 +416,8 @@ func main() {
 	cases := []hcase{
 		{name: "go default server (X25519MLKEM768 enabled), pion default client", mode: "hybrid", group: 0x11EC},
 		{name: "go server with explicit [X25519MLKEM768, X25519], pion default client", curves: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}, mode: "hybrid", group: 0x11EC},
-		{name: "go server with only X25519, pion default client (HelloRetryRequest)", curves: []tls.CurveID{tls.X25519}, mode: "hybrid", group: 0x001D, retry: true, suite: tls.TLS_AES_128_GCM_SHA256},
+		{name: "go server with only X25519, pion default client (0 HRR)", curves: []tls.CurveID{tls.X25519}, mode: "hybrid", group: 0x001D, retry: false, suite: tls.TLS_AES_128_GCM_SHA256},
+		{name: "go server with only X25519, pion single-share hybrid client (HelloRetryRequest)", curves: []tls.CurveID{tls.X25519}, mode: "hybrid-hrr", group: 0x001D, retry: true, suite: tls.TLS_AES_128_GCM_SHA256},
 		{name: "go default server, pion classic-only client", mode: "classic", group: 0x001D},
 		{name: "P-384 root -> P-384 intermediate -> P-384 leaf, ecdsa_secp384r1_sha384, pion SingleCaDer", mode: "hybrid", group: 0x11EC,
 			cert: pki.chain(pki.leaf384, pki.int384), anchor: pki.root384, scheme: 0x0503},
