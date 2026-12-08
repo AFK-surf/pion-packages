@@ -92,6 +92,382 @@ fn merge_image_samples(
   rgba
 }
 
+fn check_packed_hermite(
+  width : Int, height : Int, new_width : Int, new_height : Int, channels : Int, limits : Limits,
+) -> Result[Unit, RenderError] {
+  if width <= 0 || height <= 0 || new_width <= 0 || new_height <= 0 || channels <= 0 || channels > 4 {
+    return Err(RenderError::InvalidSize)
+  }
+  let pixel_limit = limits.max_pixels.to_int64()
+  let byte_limit = 2147483647L / channels.to_int64()
+  let limit = if byte_limit < pixel_limit { byte_limit } else { pixel_limit }
+  let input = width.to_int64() * height.to_int64()
+  let scratch = width.to_int64() * new_height.to_int64()
+  let output = new_width.to_int64() * new_height.to_int64()
+  if input > limit || scratch > limit || output > limit { return Err(RenderError::LimitExceeded) }
+  Ok(())
+}
+
+fn max_vertical_taps(bank : FilterBank, th : Int) -> Int {
+  let w = bank.table
+  let base = bank.base
+  let mut best = 1
+  for y in 0..<th {
+    let n = w[base + 3 * y + 1]
+    if n > best { best = n }
+  }
+  best
+}
+
+fn copy_bytes_within(buf : Bytes, src : Int, dst : Int, len : Int) -> Unit {
+  if len <= 0 || src == dst { return }
+  if dst >= 0 && dst < src && src + len <= buf.length() {
+    let p = bytes_data_ptr(buf)
+    let mut i = 0L
+    let total = len.to_int64()
+    let s = src.to_int64()
+    let d = dst.to_int64()
+    while i + 8L <= total {
+      ptr_write_i64(p, d + i, ptr_read_i64(p, s + i))
+      i = i + 8L
+    }
+    while i < total {
+      ptr_write_u8(p, d + i, ptr_read_u8(p, s + i))
+      i = i + 1L
+    }
+    let _ = buf
+  } else {
+    for i in 0..<len {
+      buf[dst + i] = buf[src + i]
+    }
+  }
+}
+
+///| Vertical Hermite pass over a contiguous sliding window starting at source row `win_start`.
+fn vertical_window_row(
+  bank : FilterBank, y : Int, window : Bytes, win_start : Int, stride : Int, row : Bytes,
+) -> Unit {
+  let w = bank.table
+  let e = bank.base + 3 * y
+  let first = w[e] - win_start
+  let n = w[e + 1]
+  let off = w[e + 2]
+  let st = stride.to_int64()
+  let top = first.to_int64() * st
+  if first < 0 || n <= 0 || stride <= 0 || off < 0 || off.to_int64() + n.to_int64() > w.length().to_int64() ||
+  top + n.to_int64() * st > window.length().to_int64() || stride > row.length() {
+    vertical_row_checked(w, first, n, off, window, stride, row)
+    return
+  }
+  let dp = bytes_data_ptr(window)
+  let rp = bytes_data_ptr(row)
+  let wp = fixed_array_data_ptr(w)
+  let wq = off.to_int64() * 4L
+  let total = if bank.exact_sum {
+    32768
+  } else if bank.sums.length() > y {
+    bank.sums[y]
+  } else {
+    weight_sum(wp, wq, n)
+  }
+  let identity_sum = total >= 32704 && total <= 32832
+  let swar_safe = bank.nonneg && total == 32768
+  let mut x = 0
+  while x + 8 <= stride {
+    let at = top + x.to_int64()
+    let word = ptr_read_i64(dp, at)
+    let mut k = 1
+    let mut p = at + st
+    while k < n && ptr_read_i64(dp, p) == word {
+      k += 1
+      p = p + st
+    }
+    if k == n {
+      if identity_sum {
+        // `(16384 + d * total) >> 15 == d` for all `d in 0..255` when `32704 <= total <= 32832`.
+        ptr_write_i64(rp, x.to_int64(), word)
+      } else {
+        let d0 = word & 0xFFL
+        if word == d0 * 0x0101010101010101L {
+          let b = q15_byte(16384 + d0.to_int() * total).to_int().to_int64()
+          ptr_write_i64(rp, x.to_int64(), b * 0x0101010101010101L)
+        } else {
+          for j in 0..<8 {
+            let d = ((word >> (8 * j).to_int64()) & 0xFFL).to_int()
+            ptr_write_u8(rp, (x + j).to_int64(), q15_byte(16384 + d * total).to_int())
+          }
+        }
+      }
+    } else if swar_safe {
+      vertical_col8_swar(dp, at, st, wp, wq, n, rp, x)
+    } else {
+      vertical_columns(dp, at, st, wp, wq, n, rp, x, 8)
+    }
+    x += 8
+  }
+  if x < stride { vertical_columns(dp, top + x.to_int64(), st, wp, wq, n, rp, x, stride - x) }
+  let _ = (window, row, w)
+}
+
+fn build_1bit_pack8_table(lut0 : Byte, lut1 : Byte) -> Bytes {
+  let pack8 = Bytes::new(2048)
+  let v0 = lut0.to_int().to_int64()
+  let v1 = lut1.to_int().to_int64()
+  let tp = bytes_data_ptr(pack8)
+  for b in 0..<256 {
+    let mut word = 0L
+    for k in 0..<8 {
+      let lane_val = if ((b >> (7 - k)) & 1) != 0 { v1 } else { v0 }
+      word = word | (lane_val << (k * 8).to_int64())
+    }
+    ptr_write_i64(tp, (b * 8).to_int64(), word)
+  }
+  let _ = pack8
+  pack8
+}
+
+fn expand_1bit_gray_row(
+  image : DecodedImage, y : Int, lut : Bytes, pack8 : Bytes, out : Bytes, o : Int,
+) -> Unit {
+  let data = image.data
+  let row = y * image.stride
+  let width = image.width
+  let whole = width >> 3
+  if image.components == 1 && o >= 0 && row >= 0 && o.to_int64() + width.to_int64() <= out.length().to_int64() &&
+  row.to_int64() + ((width + 7) >> 3).to_int64() <= data.length().to_int64() && pack8.length() >= 2048 {
+    let dp = bytes_data_ptr(data)
+    let op = bytes_data_ptr(out)
+    let tp = bytes_data_ptr(pack8)
+    let mut src = row.to_int64()
+    let mut dst = o.to_int64()
+    for _ in 0..<whole {
+      ptr_write_i64(op, dst, ptr_read_i64(tp, ptr_read_u8(dp, src).to_int64() * 8L))
+      src = src + 1L
+      dst = dst + 8L
+    }
+    let _ = (data, out, pack8)
+    for x in (whole * 8)..<width {
+      out[o + x] = lut[(data[row + (x >> 3)].to_int() >> (7 - (x & 7))) & 1]
+    }
+    return
+  }
+  row_samples_into(image, y, 0, lut, out, o)
+}
+
+fn build_1bit_rgb24_table(c0 : Int, c1 : Int) -> Bytes {
+  let pack24 = Bytes::new(6144)
+  for b in 0..<256 {
+    for k in 0..<8 {
+      let packed = if ((b >> (7 - k)) & 1) != 0 { c1 } else { c0 }
+      let p = b * 24 + k * 3
+      pack24[p] = (packed & 255).to_byte()
+      pack24[p + 1] = ((packed >> 8) & 255).to_byte()
+      pack24[p + 2] = ((packed >> 16) & 255).to_byte()
+    }
+  }
+  pack24
+}
+
+fn expand_1bit_rgb_row(
+  image : DecodedImage, y : Int, c0 : Int, c1 : Int, pack24 : Bytes, out : Bytes, o : Int,
+) -> Unit {
+  let data = image.data
+  let row = y * image.stride
+  let width = image.width
+  let whole = width >> 3
+  if image.components == 1 && o >= 0 && row >= 0 && o.to_int64() + width.to_int64() * 3L <= out.length().to_int64() &&
+  row.to_int64() + ((width + 7) >> 3).to_int64() <= data.length().to_int64() && pack24.length() >= 6144 {
+    let dp = bytes_data_ptr(data)
+    let op = bytes_data_ptr(out)
+    let tp = bytes_data_ptr(pack24)
+    let mut src = row.to_int64()
+    let mut dst = o.to_int64()
+    for _ in 0..<whole {
+      let off = ptr_read_u8(dp, src).to_int64() * 24L
+      ptr_write_i64(op, dst, ptr_read_i64(tp, off))
+      ptr_write_i64(op, dst + 8L, ptr_read_i64(tp, off + 8L))
+      ptr_write_i64(op, dst + 16L, ptr_read_i64(tp, off + 16L))
+      src = src + 1L
+      dst = dst + 24L
+    }
+    let _ = (data, out, pack24)
+    let mut dst_tail = o + whole * 24
+    for x in (whole * 8)..<width {
+      let packed = if ((data[row + (x >> 3)].to_int() >> (7 - (x & 7))) & 1) != 0 { c1 } else { c0 }
+      out[dst_tail] = (packed & 255).to_byte()
+      out[dst_tail + 1] = ((packed >> 8) & 255).to_byte()
+      out[dst_tail + 2] = ((packed >> 16) & 255).to_byte()
+      dst_tail = dst_tail + 3
+    }
+    return
+  }
+  for x in 0..<width {
+    let packed = if ((data[row + (x >> 3)].to_int() >> (7 - (x & 7))) & 1) != 0 { c1 } else { c0 }
+    let dst = o + x * 3
+    out[dst] = (packed & 255).to_byte()
+    out[dst + 1] = ((packed >> 8) & 255).to_byte()
+    out[dst + 2] = ((packed >> 16) & 255).to_byte()
+  }
+}
+
+fn stream_1bit_rows_into(
+  plan : HermitePlan,
+  image : DecodedImage,
+  channels : Int,
+  lut : Bytes,
+  table : FixedArray[Int],
+  out : Bytes,
+  first_ch : Int,
+  mode : Int,
+  out_lut_arr : FixedArray[UInt],
+) -> Unit {
+  let w = plan.width
+  let h = plan.height
+  let tw = plan.new_width
+  let th = plan.new_height
+  let stride = w * channels
+  let vertical = h != th
+  let resize = w != tw
+  let row = Bytes::new(stride)
+  let pack8 = if channels == 1 { build_1bit_pack8_table(lut[0], lut[1]) } else { Bytes::new(0) }
+  let c0 = if channels == 3 { table[lut[0].to_int()] } else { 0 }
+  let c1 = if channels == 3 { table[lut[1].to_int()] } else { 0 }
+  let pack24 = if channels == 3 { build_1bit_rgb24_table(c0, c1) } else { Bytes::new(0) }
+  if !vertical {
+    for y in 0..<th {
+      if channels == 1 {
+        expand_1bit_gray_row(image, y, lut, pack8, row, 0)
+      } else {
+        expand_1bit_rgb_row(image, y, c0, c1, pack24, row, 0)
+      }
+      horizontal_row(plan.horizontal, resize, row, 0, channels, tw, out, y * tw * 4 + first_ch, 4, mode, out_lut_arr)
+    }
+    return
+  }
+  let max_taps = max_vertical_taps(plan.vertical, th)
+  let budget_extra = 131072 / (if stride > 0 { stride } else { 1 })
+  let floor_extra = if max_taps < 16 { max_taps } else { 16 }
+  let clamped_budget = if budget_extra > 64 { 64 } else { budget_extra }
+  let extra = if clamped_budget > floor_extra { clamped_budget } else { floor_extra }
+  let cap = if max_taps + extra < h { max_taps + extra } else { h }
+  let window = Bytes::new(cap * stride)
+  let mut win_start = 0
+  let mut win_end = 0
+  let vt = plan.vertical.table
+  let vb = plan.vertical.base
+  for y in 0..<th {
+    let e = vb + 3 * y
+    let first = vt[e]
+    let n = vt[e + 1]
+    if first < win_start {
+      win_start = first
+      win_end = first
+    } else if first + n > win_start + cap {
+      if first < win_end {
+        let keep = win_end - first
+        copy_bytes_within(window, (first - win_start) * stride, 0, keep * stride)
+        win_start = first
+        win_end = first + keep
+      } else {
+        win_start = first
+        win_end = first
+      }
+    }
+    while win_end < first + n {
+      let dst_off = (win_end - win_start) * stride
+      if channels == 1 {
+        expand_1bit_gray_row(image, win_end, lut, pack8, window, dst_off)
+      } else {
+        expand_1bit_rgb_row(image, win_end, c0, c1, pack24, window, dst_off)
+      }
+      win_end += 1
+    }
+    vertical_window_row(plan.vertical, y, window, win_start, stride, row)
+    horizontal_row(plan.horizontal, resize, row, 0, channels, tw, out, y * tw * 4 + first_ch, 4, mode, out_lut_arr)
+  }
+}
+
+fn merge_packed_stencil_samples(rgb : Bytes, pa : Packed1BitAlpha, w : Int, h : Int) -> Bytes {
+  let scaled = stencil_scale_table(rgb)
+  let rgba = Bytes::new(w * h * 4)
+  let row = Bytes::new(w)
+  for y in 0..<h {
+    row_samples_into(pa.image, y, 0, pa.lut, row, 0)
+    let base = y * w * 4
+    for x in 0..<w {
+      write_rgba(rgba, base + x * 4, scaled[row[x].to_int()])
+    }
+  }
+  rgba
+}
+
+fn merge_packed_color_samples(pc : Packed1BitColor, w : Int, h : Int) -> Bytes {
+  let rgba = Bytes::new(w * h * 4)
+  let row = Bytes::new(w)
+  for y in 0..<h {
+    row_samples_into(pc.image, y, 0, pc.lut, row, 0)
+    let base = y * w * 4
+    if pc.luma {
+      for x in 0..<w {
+        let g = row[x]
+        let p = base + x * 4
+        rgba[p] = g
+        rgba[p + 1] = g
+        rgba[p + 2] = g
+        rgba[p + 3] = 255.to_byte()
+      }
+    } else {
+      for x in 0..<w {
+        let packed = pc.table[row[x].to_int()]
+        let p = base + x * 4
+        rgba[p] = (packed & 255).to_byte()
+        rgba[p + 1] = ((packed >> 8) & 255).to_byte()
+        rgba[p + 2] = ((packed >> 16) & 255).to_byte()
+        rgba[p + 3] = 255.to_byte()
+      }
+    }
+  }
+  rgba
+}
+
+fn materialize_packed_alpha_bytes(pa : Packed1BitAlpha) -> Bytes {
+  let w = pa.image.width
+  let h = pa.image.height
+  let out = Bytes::new(w * h)
+  for y in 0..<h {
+    row_samples_into(pa.image, y, 0, pa.lut, out, y * w)
+  }
+  out
+}
+
+fn resize_packed_stencil_samples(
+  rgb : Bytes, pa : Packed1BitAlpha, w : Int, h : Int, tw : Int, th : Int, limits : Limits,
+) -> Result[Bytes, RenderError] {
+  check_packed_hermite(w, h, tw, th, 1, limits)?
+  let plan = HermitePlan::new(w, h, tw, th)
+  let scaled = stencil_scale_table(rgb)
+  let rgba = Bytes::new(tw * th * 4)
+  stream_1bit_rows_into(plan, pa.image, 1, pa.lut, [], rgba, 0, out_lut, scaled)
+  Ok(rgba)
+}
+
+fn resize_packed_color_samples(
+  pc : Packed1BitColor, tw : Int, th : Int, limits : Limits,
+) -> Result[Bytes, RenderError] {
+  let w = pc.image.width
+  let h = pc.image.height
+  let channels = if pc.luma { 1 } else { 3 }
+  check_packed_hermite(w, h, tw, th, channels, limits)?
+  let plan = HermitePlan::new(w, h, tw, th)
+  let rgba = Bytes::new(tw * th * 4)
+  let mode = if pc.luma { out_gray_opaque } else { out_plain }
+  stream_1bit_rows_into(plan, pc.image, channels, pc.lut, pc.table, rgba, 0, mode, no_lut)
+  if !pc.luma {
+    for i in 0..<(tw * th) { rgba[i * 4 + 3] = 255.to_byte() }
+  }
+  Ok(rgba)
+}
+
 ///| A stencil's opacity plane resized straight into the RGBA paint, then coloured: the same bytes as
 ///| `merge_image_samples` of the resized plane, without the plane.
 fn resize_stencil_samples(
@@ -162,6 +538,11 @@ fn prepare_raster(
   type3 : Bool,
   owned : Bool,
 ) -> Result[ImageRaster, RenderError] {
+  let packed_color = if !image.stencil && image.rgb.length() == 0 { take_packed_color(image) } else { None }
+  let packed_alpha = match alpha {
+    Some(a) if a.data.length() == 0 => take_packed_alpha(a)
+    _ => None
+  }
   let w = image.width
   let h = image.height
   let d = to_affine(transform).mul(sparse_strip::KAffine::new(
@@ -177,15 +558,42 @@ fn prepare_raster(
   if area > limits.max_pixels.to_int64() || area > 536870911L ||
   resized_area > limits.max_pixels.to_int64() || resized_area > 536870911L { return Err(RenderError::LimitExceeded) }
   let data = if tw == w && th == h {
-    let alpha_bytes = match alpha { Some(a) => Some(a.data); None => None }
-    merge_image_samples(image.rgb, image.stencil, luma, alpha_bytes, area.to_int())
+    if image.stencil {
+      match packed_alpha {
+        Some(pa) => merge_packed_stencil_samples(image.rgb, pa, w, h)
+        None => {
+          let alpha_bytes = match alpha { Some(a) => Some(a.data); None => None }
+          merge_image_samples(image.rgb, true, luma, alpha_bytes, area.to_int())
+        }
+      }
+    } else {
+      match (packed_color, alpha, packed_alpha) {
+        (Some(pc), None, _) => merge_packed_color_samples(pc, w, h)
+        _ => {
+          let alpha_bytes = match (alpha, packed_alpha) {
+            (_, Some(pa)) => Some(materialize_packed_alpha_bytes(pa))
+            (Some(a), None) => Some(a.data)
+            (None, None) => None
+          }
+          merge_image_samples(image.rgb, false, luma, alpha_bytes, area.to_int())
+        }
+      }
+    }
   } else if image.stencil {
-    match alpha {
-      Some(a) => resize_stencil_samples(image.rgb, a.data, w, h, tw, th, limits)?
-      None => merge_image_samples(image.rgb, true, false, None, resized_area.to_int())
+    match (alpha, packed_alpha) {
+      (_, Some(pa)) => resize_packed_stencil_samples(image.rgb, pa, w, h, tw, th, limits)?
+      (Some(a), None) => resize_stencil_samples(image.rgb, a.data, w, h, tw, th, limits)?
+      (None, None) => merge_image_samples(image.rgb, true, false, None, resized_area.to_int())
     }
   } else {
-    resize_raster_samples(image, alpha, luma, tw, th, limits, owned)?
+    match (packed_color, alpha, packed_alpha) {
+      (Some(pc), None, _) => resize_packed_color_samples(pc, tw, th, limits)?
+      (_, Some(a), Some(pa)) => {
+        let materialized = ImageAlpha::{ width: a.width, height: a.height, data: materialize_packed_alpha_bytes(pa), interpolate: a.interpolate }
+        resize_raster_samples(image, Some(materialized), luma, tw, th, limits, owned)?
+      }
+      _ => resize_raster_samples(image, alpha, luma, tw, th, limits, owned)?
+    }
   }
   let mut additional = sparse_strip::KAffine::scale_non_uniform(w.to_double() / tw.to_double(), h.to_double() / th.to_double())
   let mut quality = if image.interpolate { sparse_strip::ImageFilter::Bilinear } else { sparse_strip::ImageFilter::Nearest }
