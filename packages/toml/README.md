@@ -3,10 +3,11 @@
 Pure Pion TOML v1.0.0 parser, serializer, and `toml-test` tagged JSON encoder.
 
 - **Zero C glue / zero `World` dependency** — works identically on Native and `wasm32`.
-- **100% TOML v1.0.0 compliant** — passes all official `toml-lang/toml-test` v2.2.0 TOML 1.0.0 test cases (**205/205** valid, **474/474** invalid, **205/205** encoder) plus in-repo compliance, roundtrip, accessor, and red-team regression tests (**729 / 729** total).
+- **100% TOML v1.0.0 compliant** — passes all official `toml-lang/toml-test` v2.2.0 TOML 1.0.0 test cases (**205/205** valid, **474/474** invalid, **205/205** encoder) plus in-repo compliance, roundtrip, accessor, and red-team regression tests (**732 / 732** total).
 - **Bit-exact IEEE-754 shortest roundtrip float formatting (Ryu)** — pure Pion 128-bit integer arithmetic guarantees `strtod(fmt(x)) == x` for 100% of finite binary64 doubles (including `DBL_MAX`, `DBL_MIN`, subnormals, `-0.0`, `inf`, `nan`).
 - **Hardened against adversarial inputs** — explicit recursion depth guard (`128` levels for arrays, inline tables, dotted headers/keys), O(1)-amortized inline table sealing, seeded open-addressing hash index (HashDoS-resistant), strict `stringify` validation (duplicate keys & datetime injection rejection), float overflow rejection (`1e400`), UTF-8 BOM support, and character-accurate error locations.
-- **Fast O(1) `toml::get` & direct `TomlValue` construction** — preserves insertion order for deterministic serialization while caching a seeded hash index for wide tables and avoiding intermediate tree copies.
+- **Direct `TomlValue` construction** — preserves insertion order for deterministic serialization and avoids intermediate tree copies.
+- **Safe to use from several native threads** — no call shares a buffer or cache with another (the only shared state is an atomic seed counter). `toml::get` scans the table; `TableIndex` gives O(1) lookups when you read many keys of one large table. Until v0.2.1 `get` kept one hidden index for all tables, which raced between threads and could answer `None` for a key that exists.
 
 ## API
 
@@ -39,6 +40,8 @@ pub fn to_toml_test_json(value : TomlValue) -> String
 // Convenience accessors
 pub fn get(value : TomlValue, key : String) -> Option[TomlValue]
 pub fn get_index(value : TomlValue, index : Int) -> Option[TomlValue]
+pub fn TableIndex::new(value : TomlValue) -> TableIndex
+pub fn TableIndex::get(self : TableIndex, key : String) -> Option[TomlValue]
 pub fn as_str(value : TomlValue) -> Option[String]
 pub fn as_int(value : TomlValue) -> Option[Int64]
 pub fn as_float(value : TomlValue) -> Option[Double]
