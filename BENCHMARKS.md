@@ -393,6 +393,9 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `lepton` | v0.1.1 Baseline 512×512 RGB JPEG (`SOF0`, 50,288 B) 往返 ×10（Linux x86_64） | 502,880 B | **102.258 ms** (4.92 MB/s) | 133.606 ms (`rust_lepton_jpeg`) | **1.31x** | — | — |
 | `lepton` | v0.1.1 Progressive 512×512 Luma JPEG (`SOF2`, 44,142 B) 往返 ×10（Linux x86_64） | 441,420 B | **134.440 ms** (3.28 MB/s) | 135.046 ms (`rust_lepton_jpeg`) | **1.00x** | — | — |
 | `lepton` | v0.1.1 Baseline 512×512 RGB JPEG (`SOF0`, 50,288 B) 解码 ×10（Linux x86_64） | 502,880 B | **63.461 ms** (7.92 MB/s) | 72.043 ms (`rust_lepton_jpeg`) | **1.14x** | — | — |
+| `jpeg` | v0.1.0 `encode_rgba` q90 4:4:4：`2029.jpg` 388×477 RGBA × 20（共享 Linux x86_64，绑核） | 14,806,080 B | 322.817 ms (45.87 MB/s) | **96.281 ms** (`rust_jpeg_encoder` 0.7.1) | 0.30x | 3.12 MiB | 2.93 MiB |
+| `jpeg` | v0.1.0 `encode_rgba` q90 4:4:4：2500×1786 照片 RGBA × 2（共享 Linux x86_64，绑核） | 35,720,000 B | 760.303 ms (46.98 MB/s) | **229.660 ms** (`rust_jpeg_encoder` 0.7.1) | 0.30x | 35.74 MiB | 20.99 MiB |
+| `jpeg` | v0.1.0 `encode_rgba` q75 4:4:4：2500×1786 照片 RGBA × 2（共享 Linux x86_64，绑核） | 35,720,000 B | 895.523 ms (39.89 MB/s) | **246.433 ms** (`rust_jpeg_encoder` 0.7.1) | 0.28x | 35.74 MiB | 19.80 MiB |
 | `bzip2` | v0.1.1 L6 压缩：结构化 JSON 日志语料（768 KiB × 3，Linux x86_64） | 2,359,296 B | 836.282 ms (2.82 MB/s) | **592.553 ms** (`rust_bzip2` `0.6.1`) | 0.71x | 8.14 MiB | **7.70 MiB** |
 | `bzip2` | v0.1.1 L6 解压：结构化 JSON 日志语料（768 KiB × 10，Linux x86_64） | 7,864,320 B | 554.498 ms (14.18 MB/s) | **496.719 ms** (`rust_bzip2` `0.6.1`) | 0.90x | 7.68 MiB | **6.45 MiB** |
 | `preflate` | v0.1.1 RFC 1951 `analyze` + `reencode` 往返（zlib L1，Linux x86_64，× 3） | 2,892,498 B 明文（186,902 B DEFLATE） | **49.839 ms** (58.04 MB/s) | 60.545 ms (`rust_preflate_rs`) | **1.21x** | — | — |
@@ -4252,3 +4255,15 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41)` `--r
 | 50 `SFDELTA1` 256 KiB delta applies + 1× SHA-256 (`sha256:6c3f4156…`) | 1036.3 / 719.5 / 1892.5 ms | 336.0 / 212.3 / 532.8 ms | 12.65 MB/s vs 39.01 MB/s | 4.59 vs 91.61 MiB | 0.32x |
 
 Pion is slower than Node.js on both workloads because `updater` runs 100% portable pure-Pion Ed25519 (`crypto`), `flate`, and software SHA-256 without native OpenSSL/zlib/SHA-NI assembly, while using 20x–23x less peak RSS (2.29–4.59 MiB vs 53.60–91.61 MiB) and compiling identically to Wasm32.
+
+## JPEG v0.1.0 encoder
+
+Measured on Linux x86-64 (AMD Ryzen 7 PRO 8845HS) with `pionc` a2532568 `--release`, Rust `jpeg-encoder =0.7.1` (`--release`, LTO, no `simd` feature, 4:4:4) and Go 1.24.4 `image/jpeg`. The run used `PIN_CPU=11 sh packages/jpeg/bench/encode/run_bench.sh`: `scripts/bench_compare.py`, one warmup, nine strictly interleaved rounds, identical stdout SHA-256. Go always writes 4:2:0, so it is listed for reference only. The host was shared (load average near 30 on 16 threads), so absolute times are noisy. The ratio to Rust held at 0.28× to 0.30× across the three workloads.
+
+| Workload | Pion median / min / p95 | Rust `jpeg-encoder` median / min / p95 | Go `image/jpeg` 4:2:0 median | Peak RSS Pion / Rust / Go | Size Pion / Rust / Go | PSNR Pion / Rust / Go | Pion vs Rust |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2029.jpg` 388×477 q90 × 20 | 322.817 / 257.193 / 524.409 ms | **96.281** / 67.454 / 148.640 ms | 160.226 ms | 3.12 / 2.93 / 7.57 MiB | 76,959 / 77,838 / 65,289 B | 39.35 / 39.33 / 37.60 dB | 0.30x |
+| 2500×1786 photo q90 × 2 | 760.303 / 611.207 / 1075.744 ms | **229.660** / 162.244 / 370.006 ms | 269.479 ms | 35.74 / 20.99 / 29.88 MiB | 962,353 / 962,549 / 856,473 B | 52.61 / 53.90 / 51.63 dB | 0.30x |
+| 2500×1786 photo q75 × 2 | 895.523 / 633.396 / 2004.089 ms | **246.433** / 182.784 / 601.708 ms | 329.287 ms | 35.74 / 19.80 / 29.87 MiB | 391,978 / 390,833 / 312,847 B | 38.47 / 38.45 / 38.06 dB | 0.28x |
+
+Pion trails Rust by about 3.3 to 3.6 times on every workload. About 70% of its time is the DCT. Pion uses a direct floating-point transform (1,024 multiply-adds per block, plus one division per coefficient), while Rust uses an integer AAN-style transform. The direct transform is kept so that the bytes match the Invar encoder on every target: 344 / 344 parity cases agree in native debug and release and in wasm32 debug and release. At equal quality, file sizes are within 0.3% of Rust's and PSNR is within 1.3 dB. Pion's peak RSS on the large photo is set by the harness, not the encoder: `fs_read_bytes` holds the 17.9 MB input twice, and with zero iterations the harness already peaks at 35.7 MiB.
