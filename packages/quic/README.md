@@ -2,8 +2,11 @@
 
 A pure-Pion, Sans-IO QUIC v1 client for a single UDP path. The package implements
 packet protection and TLS 1.3 integration (RFC 9001), client connection and stream
-state (RFC 9000), loss recovery and NewReno (RFC 9002), and unreliable datagrams
-(RFC 9221).
+state (RFC 9000), loss recovery (RFC 9002), CUBIC congestion control (RFC 9438,
+the default; RFC 9002 NewReno remains available), and unreliable datagrams
+(RFC 9221). Both controllers grow the window only while it limits sending
+(RFC 9002 §7.8), and the sender paces 1-RTT packets with at most ten sent back to
+back after idle.
 
 ## Driving the connection
 
