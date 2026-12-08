@@ -37,10 +37,17 @@ let C_FUNC : Int = 4
 ///| until the next push at that depth, so popping allocates nothing; -1 stands for
 ///| the polymorphic operand of unreachable code.
 struct FnState {
-  ///| Scratch IR buffer for the function currently being lowered, and `m.fuel`.
+  ///| Scratch 32-bit IR buffer for the function currently being lowered, and `m.fuel`.
   ///| Holds no reference to `WasmModule` so `WasmModule.lazy_state` never forms an RC cycle.
-  code : Array[Int64]
+  mut code_buf : Bytes
+  mut code_ptr : Int64
+  mut code_len : Int
+  mut code_cap : Int
   fuel : Bool
+  mut wide : Bool
+  mut const_reserve : Int
+  const_vals : Array[Int64]
+  mut loop_depth : Int
   mut ir_budget_left : Int
   mut has_mem : Bool
   mut func_idx : Int
@@ -73,22 +80,24 @@ struct FnState {
   fx_val : Array[Int]
   fx_base : Array[Int]
   fx_next : Array[Int]
-  // fuel charge point saved by a loop frame (position, hi32 flag, cost so far)
+  // fuel charge point saved by a loop frame (word index of cost32, cost so far)
   cfp : Array[Int]
-  cfh : Array[Bool]
   cfc : Array[Int64]
   // last emitted instruction whose A field is a pure destination (word index), or -1
   mut last_pos : Int
   mut last_end : Int
-  // fuel segment: word index of the cost field being accumulated, or -1
+  // fuel segment: word index of the cost32 word being accumulated, or -1
   mut fuel_pos : Int
-  mut fuel_hi : Bool
   mut fuel_cost : Int64
   mut entry_pos : Int
   ///| Word positions of forward (non-fuel) `OP_BR` emitted in the current function.
   fwd_brs : Array[Int]
   ///| Fuel backedges to patch with final header cost once `close_fuel()` finishes.
-  ///| `back_brs[i]` = `(instr_pos << 1) | kind` (kind 0 = OP_BR -> OP_BR_F, kind 1 = 2-word compare-branch).
+  ///| `back_brs[i]` = `(instr_pos << 2) | kind`:
+  ///|   kind 0 = OP_BR -> OP_BR_F (cost16 in byte 2..3 of word 0, delta32 in word 1)
+  ///|   kind 1 = OP_BR_IF_{N,}Z_F (cost16 in byte 2..3 of word 0, delta32 in word 1)
+  ///|   kind 2 = fused compare-branch reg-reg (cost8 in byte 3 of word 0, delta32 in word 1)
+  ///|   kind 3 = fused compare-branch reg-imm (cost8 in byte 2 of word 0, delta32 in word 1)
   back_brs : Array[Int]
   back_targets : Array[Int]
   ///| Reusable body reader for lazy per-function compilation.
@@ -102,6 +111,7 @@ fn FnState::fail(self : FnState, msg : String) -> Unit {
   if !self.failed {
     self.failed = true
     self.err = msg
+    self.code_cap = 0
   }
 }
 
@@ -286,7 +296,6 @@ fn FnState::push_ctrl(self : FnState, kind : Int, res : Int) -> Unit {
     self.cstart[i] = -1
     self.cfix[i] = -1
     self.cfp[i] = -1
-    self.cfh[i] = false
     self.cfc[i] = 0L
     self.celse[i] = -1
   } else {
@@ -297,7 +306,6 @@ fn FnState::push_ctrl(self : FnState, kind : Int, res : Int) -> Unit {
     self.cstart.push(-1)
     self.cfix.push(-1)
     self.cfp.push(-1)
-    self.cfh.push(false)
     self.cfc.push(0L)
     self.celse.push(-1)
   }
@@ -351,6 +359,7 @@ struct ValState {
   vt : Array[Int]
   mut sp : Int
   mut max_depth : Int
+  mut has_loop : Bool
   mut cn : Int
   ck : Array[Int]
   ch : Array[Int]
@@ -372,6 +381,7 @@ fn ValState::new(m : WasmModule) -> ValState {
     vt: Array::make(64, 0),
     sp: 0,
     max_depth: 0,
+    has_loop: false,
     cn: 0,
     ck: Array::make(32, 0),
     ch: Array::make(32, 0),
@@ -633,33 +643,64 @@ fn validate_function(v : ValState, func_idx : Int, r : Reader) -> Result[Unit, S
     local_types.push(p)
   }
   let ngroups = r.fu32()
-  let mut total = ft.params.length().to_int64()
-  let gstart = r.pos
-  for _ in 0..<ngroups {
+  if ngroups == 1 {
     let n = r.fuleb(32)
     if r.err.length() > 0 {
       return Err(r.err)
     }
-    total = total + n
+    let t = read_valtype(r)?
+    let total = ft.params.length().to_int64() + n
     if total > 0xffffffffL {
       return Err("malformed: too many locals")
     }
-    let _ = read_valtype(r)?
-  }
-  if total > MAX_LOCALS.to_int64() {
-    return Err(skip_rest(r, 1, "invalid: too many locals (sandbox limit \{MAX_LOCALS})"))
-  }
-  if total > MAX_MODULE_LOCALS - v.total_locals {
-    return Err(skip_rest(r, 1, "invalid: module locals exceed compile budget (\{MAX_MODULE_LOCALS})"))
-  }
-  v.total_locals = v.total_locals + total
-  r.pos = gstart
-  for _ in 0..<ngroups {
-    let n = r.fuleb(32)
-    let t = read_valtype(r)?
+    if total > MAX_LOCALS.to_int64() {
+      return Err(skip_rest(r, 1, "invalid: too many locals (sandbox limit \{MAX_LOCALS})"))
+    }
+    if total > MAX_MODULE_LOCALS - v.total_locals {
+      return Err(skip_rest(r, 1, "invalid: module locals exceed compile budget (\{MAX_MODULE_LOCALS})"))
+    }
+    v.total_locals = v.total_locals + total
     for _ in 0..<n.to_int() {
       local_types.push(t)
     }
+  } else if ngroups > 1 {
+    let mut total = ft.params.length().to_int64()
+    let gstart = r.pos
+    for _ in 0..<ngroups {
+      let n = r.fuleb(32)
+      if r.err.length() > 0 {
+        return Err(r.err)
+      }
+      total = total + n
+      if total > 0xffffffffL {
+        return Err("malformed: too many locals")
+      }
+      let _ = read_valtype(r)?
+    }
+    if total > MAX_LOCALS.to_int64() {
+      return Err(skip_rest(r, 1, "invalid: too many locals (sandbox limit \{MAX_LOCALS})"))
+    }
+    if total > MAX_MODULE_LOCALS - v.total_locals {
+      return Err(skip_rest(r, 1, "invalid: module locals exceed compile budget (\{MAX_MODULE_LOCALS})"))
+    }
+    v.total_locals = v.total_locals + total
+    r.pos = gstart
+    for _ in 0..<ngroups {
+      let n = r.fuleb(32)
+      let t = read_valtype(r)?
+      for _ in 0..<n.to_int() {
+        local_types.push(t)
+      }
+    }
+  } else {
+    let total = ft.params.length().to_int64()
+    if total > MAX_LOCALS.to_int64() {
+      return Err(skip_rest(r, 1, "invalid: too many locals (sandbox limit \{MAX_LOCALS})"))
+    }
+    if total > MAX_MODULE_LOCALS - v.total_locals {
+      return Err(skip_rest(r, 1, "invalid: module locals exceed compile budget (\{MAX_MODULE_LOCALS})"))
+    }
+    v.total_locals = v.total_locals + total
   }
   if r.err.length() > 0 {
     return Err(r.err)
@@ -669,6 +710,7 @@ fn validate_function(v : ValState, func_idx : Int, r : Reader) -> Result[Unit, S
   v.results = ft.results
   v.sp = 0
   v.max_depth = 0
+  v.has_loop = false
   v.cn = 0
   v.failed = false
   v.err = ""
@@ -688,6 +730,9 @@ fn validate_function(v : ValState, func_idx : Int, r : Reader) -> Result[Unit, S
   if frame > 65535 {
     return Err("invalid: function frame too large for this sandbox (\{frame} registers)")
   }
+  let df = func_idx - m.num_imported_funcs
+  m.func_base_frame[df] = frame
+  m.func_has_loop[df] = v.has_loop
   Ok(())
 }
 
@@ -695,36 +740,647 @@ fn validate_body(v : ValState, r : Reader) -> Result[Unit, String] {
   let m = v.m
   let bp = r.bp
   let end = r.end
+  let has_mem = m.mems.length() > 0
+  let vt = v.vt
+  let mut vt_cap = vt.length()
+  let lt_arr = v.local_types
+  let nlocals = v.nlocals
+  let mut p = r.pos
+  let mut sp = v.sp
+  let mut ch = v.ch[v.cn - 1]
+  let mut max_d = v.max_depth
   while true {
-    if r.failed {
-      return Err(r.err)
-    }
-    if v.failed {
-      return Err(skip_rest(r, v.cn, v.err))
-    }
-    let p = r.pos
     if p >= end {
+      r.pos = p
+      v.sp = sp
+      if max_d > v.max_depth {
+        v.max_depth = max_d
+      }
       return Err("malformed: unexpected end of section or function")
     }
     let op = ptr_read_u8(bp, p.to_int64())
-    r.pos = p + 1
+    p = p + 1
     match op {
-      0x00 => v.set_dead()
-      0x01 => ()
+      0x01 => continue
+      0x20 => {
+        if p < end {
+          let x = ptr_read_u8(bp, p.to_int64())
+          if x < 0x80 && x < nlocals && sp < vt_cap {
+            p = p + 1
+            vt[sp] = lt_arr[x]
+            sp = sp + 1
+            if sp > max_d {
+              max_d = sp
+            }
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        let x = r.fu32()
+        let t = if x >= 0 && x < nlocals { lt_arr[x] } else { v_local_type(v, x) }
+        v.push(t)
+      }
+      0x21 => {
+        if p < end {
+          let x = ptr_read_u8(bp, p.to_int64())
+          if x < 0x80 && x < nlocals && sp > ch {
+            let t = lt_arr[x]
+            let top_t = vt[sp - 1]
+            if top_t == t || top_t == T_ANY {
+              p = p + 1
+              sp = sp - 1
+              continue
+            }
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        let x = r.fu32()
+        let t = if x >= 0 && x < nlocals { lt_arr[x] } else { v_local_type(v, x) }
+        v.pop(t)
+      }
+      0x22 => {
+        if p < end {
+          let x = ptr_read_u8(bp, p.to_int64())
+          if x < 0x80 && x < nlocals && sp > ch {
+            let t = lt_arr[x]
+            let top_t = vt[sp - 1]
+            if top_t == t || top_t == T_ANY {
+              p = p + 1
+              vt[sp - 1] = t
+              continue
+            }
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        let x = r.fu32()
+        let t = if x >= 0 && x < nlocals { lt_arr[x] } else { v_local_type(v, x) }
+        v_unop(v, t, t)
+      }
+      0x41 => {
+        if sp < vt_cap && p < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          if b0 < 0x80 {
+            p = p + 1
+            vt[sp] = T_I32
+            sp = sp + 1
+            if sp > max_d {
+              max_d = sp
+            }
+            continue
+          } else if p + 1 < end && ptr_read_u8(bp, (p + 1).to_int64()) < 0x80 {
+            p = p + 2
+            vt[sp] = T_I32
+            sp = sp + 1
+            if sp > max_d {
+              max_d = sp
+            }
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        let _ = r.fsleb(32)
+        v.push(T_I32)
+      }
+      0x42 => {
+        if sp < vt_cap && p < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          if b0 < 0x80 {
+            p = p + 1
+            vt[sp] = T_I64
+            sp = sp + 1
+            if sp > max_d {
+              max_d = sp
+            }
+            continue
+          } else if p + 1 < end && ptr_read_u8(bp, (p + 1).to_int64()) < 0x80 {
+            p = p + 2
+            vt[sp] = T_I64
+            sp = sp + 1
+            if sp > max_d {
+              max_d = sp
+            }
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        let _ = r.fsleb(64)
+        v.push(T_I64)
+      }
+      0x1a => {
+        if sp > ch {
+          sp = sp - 1
+          continue
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v.pop(T_ANY)
+      }
+      0x28 => {
+        if has_mem && sp > ch && p + 1 < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          let b1 = ptr_read_u8(bp, (p + 1).to_int64())
+          let t0 = vt[sp - 1]
+          if b0 <= 2 && b1 < 0x80 && (t0 == T_I32 || t0 == T_ANY) {
+            p = p + 2
+            vt[sp - 1] = T_I32
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_load(v, r, 2, T_I32)
+      }
+      0x29 => {
+        if has_mem && sp > ch && p + 1 < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          let b1 = ptr_read_u8(bp, (p + 1).to_int64())
+          let t0 = vt[sp - 1]
+          if b0 <= 3 && b1 < 0x80 && (t0 == T_I32 || t0 == T_ANY) {
+            p = p + 2
+            vt[sp - 1] = T_I64
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_load(v, r, 3, T_I64)
+      }
+      0x2a => {
+        if has_mem && sp > ch && p + 1 < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          let b1 = ptr_read_u8(bp, (p + 1).to_int64())
+          let t0 = vt[sp - 1]
+          if b0 <= 2 && b1 < 0x80 && (t0 == T_I32 || t0 == T_ANY) {
+            p = p + 2
+            vt[sp - 1] = T_F32
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_load(v, r, 2, T_F32)
+      }
+      0x2b => {
+        if has_mem && sp > ch && p + 1 < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          let b1 = ptr_read_u8(bp, (p + 1).to_int64())
+          let t0 = vt[sp - 1]
+          if b0 <= 3 && b1 < 0x80 && (t0 == T_I32 || t0 == T_ANY) {
+            p = p + 2
+            vt[sp - 1] = T_F64
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_load(v, r, 3, T_F64)
+      }
+      0x2c | 0x2d => {
+        if has_mem && sp > ch && p + 1 < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          let b1 = ptr_read_u8(bp, (p + 1).to_int64())
+          let t0 = vt[sp - 1]
+          if b0 == 0 && b1 < 0x80 && (t0 == T_I32 || t0 == T_ANY) {
+            p = p + 2
+            vt[sp - 1] = T_I32
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_load(v, r, 0, T_I32)
+      }
+      0x2e | 0x2f => {
+        if has_mem && sp > ch && p + 1 < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          let b1 = ptr_read_u8(bp, (p + 1).to_int64())
+          let t0 = vt[sp - 1]
+          if b0 <= 1 && b1 < 0x80 && (t0 == T_I32 || t0 == T_ANY) {
+            p = p + 2
+            vt[sp - 1] = T_I32
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_load(v, r, 1, T_I32)
+      }
+      0x30 | 0x31 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_load(v, r, 0, T_I64)
+      }
+      0x32 | 0x33 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_load(v, r, 1, T_I64)
+      }
+      0x34 | 0x35 => {
+        if has_mem && sp > ch && p + 1 < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          let b1 = ptr_read_u8(bp, (p + 1).to_int64())
+          let t0 = vt[sp - 1]
+          if b0 <= 2 && b1 < 0x80 && (t0 == T_I32 || t0 == T_ANY) {
+            p = p + 2
+            vt[sp - 1] = T_I64
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_load(v, r, 2, T_I64)
+      }
+      0x36 => {
+        if has_mem && sp - 2 >= ch && p + 1 < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          let b1 = ptr_read_u8(bp, (p + 1).to_int64())
+          let t1 = vt[sp - 1]
+          let t0 = vt[sp - 2]
+          if b0 <= 2 && b1 < 0x80 && (t1 == T_I32 || t1 == T_ANY) && (t0 == T_I32 || t0 == T_ANY) {
+            p = p + 2
+            sp = sp - 2
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_store(v, r, 2, T_I32)
+      }
+      0x37 => {
+        if has_mem && sp - 2 >= ch && p + 1 < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          let b1 = ptr_read_u8(bp, (p + 1).to_int64())
+          let t1 = vt[sp - 1]
+          let t0 = vt[sp - 2]
+          if b0 <= 3 && b1 < 0x80 && (t1 == T_I64 || t1 == T_ANY) && (t0 == T_I32 || t0 == T_ANY) {
+            p = p + 2
+            sp = sp - 2
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_store(v, r, 3, T_I64)
+      }
+      0x38 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_store(v, r, 2, T_F32)
+      }
+      0x39 => {
+        if has_mem && sp - 2 >= ch && p + 1 < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          let b1 = ptr_read_u8(bp, (p + 1).to_int64())
+          let t1 = vt[sp - 1]
+          let t0 = vt[sp - 2]
+          if b0 <= 3 && b1 < 0x80 && (t1 == T_F64 || t1 == T_ANY) && (t0 == T_I32 || t0 == T_ANY) {
+            p = p + 2
+            sp = sp - 2
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_store(v, r, 3, T_F64)
+      }
+      0x3a => {
+        if has_mem && sp - 2 >= ch && p + 1 < end {
+          let b0 = ptr_read_u8(bp, p.to_int64())
+          let b1 = ptr_read_u8(bp, (p + 1).to_int64())
+          let t1 = vt[sp - 1]
+          let t0 = vt[sp - 2]
+          if b0 == 0 && b1 < 0x80 && (t1 == T_I32 || t1 == T_ANY) && (t0 == T_I32 || t0 == T_ANY) {
+            p = p + 2
+            sp = sp - 2
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_store(v, r, 0, T_I32)
+      }
+      0x3b => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_store(v, r, 1, T_I32)
+      }
+      0x3c => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_store(v, r, 0, T_I64)
+      }
+      0x3d => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_store(v, r, 1, T_I64)
+      }
+      0x3e => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_store(v, r, 2, T_I64)
+      }
+      0x45 | 0x67 | 0x68 | 0x69 | 0xc0 | 0xc1 => {
+        if sp > ch {
+          let t0 = vt[sp - 1]
+          if t0 == T_I32 || t0 == T_ANY {
+            vt[sp - 1] = T_I32
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_I32, T_I32)
+      }
+      0x46 | 0x47 | 0x48 | 0x49 | 0x4a | 0x4b | 0x4c | 0x4d | 0x4e | 0x4f
+      | 0x6a | 0x6b | 0x6c | 0x6d | 0x6e | 0x6f | 0x70 | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76 | 0x77 | 0x78 => {
+        if sp - 2 >= ch {
+          let t1 = vt[sp - 1]
+          let t0 = vt[sp - 2]
+          if (t1 == T_I32 || t1 == T_ANY) && (t0 == T_I32 || t0 == T_ANY) {
+            vt[sp - 2] = T_I32
+            sp = sp - 1
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_binop(v, T_I32, T_I32)
+      }
+      0x50 | 0xa7 => {
+        if sp > ch {
+          let t0 = vt[sp - 1]
+          if t0 == T_I64 || t0 == T_ANY {
+            vt[sp - 1] = T_I32
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_I64, T_I32)
+      }
+      0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x56 | 0x57 | 0x58 | 0x59 | 0x5a => {
+        if sp - 2 >= ch {
+          let t1 = vt[sp - 1]
+          let t0 = vt[sp - 2]
+          if (t1 == T_I64 || t1 == T_ANY) && (t0 == T_I64 || t0 == T_ANY) {
+            vt[sp - 2] = T_I32
+            sp = sp - 1
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_binop(v, T_I64, T_I32)
+      }
+      0x79 | 0x7a | 0x7b | 0xc2 | 0xc3 | 0xc4 => {
+        if sp > ch {
+          let t0 = vt[sp - 1]
+          if t0 == T_I64 || t0 == T_ANY {
+            vt[sp - 1] = T_I64
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_I64, T_I64)
+      }
+      0x7c | 0x7d | 0x7e | 0x7f | 0x80 | 0x81 | 0x82 | 0x83 | 0x84 | 0x85 | 0x86 | 0x87 | 0x88 | 0x89 | 0x8a => {
+        if sp - 2 >= ch {
+          let t1 = vt[sp - 1]
+          let t0 = vt[sp - 2]
+          if (t1 == T_I64 || t1 == T_ANY) && (t0 == T_I64 || t0 == T_ANY) {
+            vt[sp - 2] = T_I64
+            sp = sp - 1
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_binop(v, T_I64, T_I64)
+      }
+      0xac | 0xad => {
+        if sp > ch {
+          let t0 = vt[sp - 1]
+          if t0 == T_I32 || t0 == T_ANY {
+            vt[sp - 1] = T_I64
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_I32, T_I64)
+      }
+      0x0d => {
+        if p < end && sp > ch {
+          let d = ptr_read_u8(bp, p.to_int64())
+          if d < 0x80 && d < v.cn {
+            let fi = v.cn - 1 - d
+            if v.ck[fi] == C_LOOP || v.cres[fi] == 0 {
+              let t0 = vt[sp - 1]
+              if t0 == T_I32 || t0 == T_ANY {
+                p = p + 1
+                sp = sp - 1
+                continue
+              }
+            }
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        let d = r.fu32()
+        let fi = v.label_fi(d)
+        if fi < 0 {
+          return Err(skip_rest(r, v.cn, v.err))
+        }
+        v.pop(T_I32)
+        let lt = v.label_type(d)
+        if lt != 0 {
+          v.pop(lt)
+          v.push(lt)
+        }
+      }
+      0x00 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v.set_dead()
+      }
       0x02 => {
+        if p < end && ptr_read_u8(bp, p.to_int64()) == 0x40 && v.cn < v.ck.length() {
+          p = p + 1
+          let cn = v.cn
+          v.ck[cn] = C_BLOCK
+          v.ch[cn] = sp
+          v.cres[cn] = 0
+          v.cdead[cn] = false
+          v.cn = cn + 1
+          ch = sp
+          continue
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let bt = v_block_type(v, r)
         v.push_ctrl(C_BLOCK, bt)
       }
       0x03 => {
+        if p < end && ptr_read_u8(bp, p.to_int64()) == 0x40 && v.cn < v.ck.length() {
+          p = p + 1
+          v.has_loop = true
+          let cn = v.cn
+          v.ck[cn] = C_LOOP
+          v.ch[cn] = sp
+          v.cres[cn] = 0
+          v.cdead[cn] = false
+          v.cn = cn + 1
+          ch = sp
+          continue
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let bt = v_block_type(v, r)
+        v.has_loop = true
         v.push_ctrl(C_LOOP, bt)
       }
       0x04 => {
+        if p < end && ptr_read_u8(bp, p.to_int64()) == 0x40 && sp > ch && v.cn < v.ck.length() {
+          let t0 = vt[sp - 1]
+          if t0 == T_I32 || t0 == T_ANY {
+            p = p + 1
+            sp = sp - 1
+            let cn = v.cn
+            v.ck[cn] = C_IF
+            v.ch[cn] = sp
+            v.cres[cn] = 0
+            v.cdead[cn] = false
+            v.cn = cn + 1
+            ch = sp
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let bt = v_block_type(v, r)
         v.pop(T_I32)
         v.push_ctrl(C_IF, bt)
       }
       0x05 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let top = v.cn - 1
         if v.ck[top] != C_IF {
           return Err(skip_rest(r, v.cn, "invalid: else without if"))
@@ -741,6 +1397,16 @@ fn validate_body(v : ValState, r : Reader) -> Result[Unit, String] {
       }
       0x0b => {
         let top = v.cn - 1
+        if top > 0 && v.cres[top] == 0 && sp == ch {
+          v.cn = top
+          ch = v.ch[top - 1]
+          continue
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let kind = v.ck[top]
         let res = v.cres[top]
         if kind == C_IF && res != 0 {
@@ -772,18 +1438,25 @@ fn validate_body(v : ValState, r : Reader) -> Result[Unit, String] {
         }
       }
       0x0c => {
-        let p2 = p + 1
-        let d = if p2 < end {
-          let b0 = ptr_read_u8(bp, p2.to_int64())
-          if b0 < 0x80 {
-            r.pos = p2 + 1
-            b0
-          } else {
-            r.fu32()
+        if p < end {
+          let d = ptr_read_u8(bp, p.to_int64())
+          if d < 0x80 && d < v.cn {
+            let fi = v.cn - 1 - d
+            if v.ck[fi] == C_LOOP || v.cres[fi] == 0 {
+              p = p + 1
+              let top = v.cn - 1
+              sp = ch
+              v.cdead[top] = true
+              continue
+            }
           }
-        } else {
-          r.fu32()
         }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        let d = r.fu32()
         let fi = v.label_fi(d)
         if fi < 0 {
           return Err(skip_rest(r, v.cn, v.err))
@@ -794,31 +1467,12 @@ fn validate_body(v : ValState, r : Reader) -> Result[Unit, String] {
         }
         v.set_dead()
       }
-      0x0d => {
-        let p2 = p + 1
-        let d = if p2 < end {
-          let b0 = ptr_read_u8(bp, p2.to_int64())
-          if b0 < 0x80 {
-            r.pos = p2 + 1
-            b0
-          } else {
-            r.fu32()
-          }
-        } else {
-          r.fu32()
-        }
-        let fi = v.label_fi(d)
-        if fi < 0 {
-          return Err(skip_rest(r, v.cn, v.err))
-        }
-        v.pop(T_I32)
-        let lt = v.label_type(d)
-        if lt != 0 {
-          v.pop(lt)
-          v.push(lt)
-        }
-      }
       0x0e => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let n = r.fu32()
         if n > r.end - r.pos {
           return Err("malformed: unexpected end (br_table)")
@@ -864,30 +1518,67 @@ fn validate_body(v : ValState, r : Reader) -> Result[Unit, String] {
         v.set_dead()
       }
       0x0f => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         if v.results.length() == 1 {
           v.pop(v.results[0])
         }
         v.set_dead()
       }
       0x10 => {
-        let p2 = p + 1
-        let f = if p2 < end {
-          let b0 = ptr_read_u8(bp, p2.to_int64())
-          if b0 < 0x80 {
-            r.pos = p2 + 1
-            b0
-          } else {
-            r.fu32()
+        if p < end && !v.cdead[v.cn - 1] {
+          let f = ptr_read_u8(bp, p.to_int64())
+          if f < 0x80 && f < m.func_types.length() {
+            let ft = m.func_type_ref(f)
+            let np = ft.params.length()
+            let nr = ft.results.length()
+            if sp - ch >= np && sp - np + nr <= vt_cap {
+              let base = sp - np
+              let mut ok = true
+              for k in 0..<np {
+                let tk = vt[base + k]
+                if tk != ft.params[k] && tk != T_ANY {
+                  ok = false
+                  break
+                }
+              }
+              if ok {
+                p = p + 1
+                let need = base + (if np > nr { np } else { nr }) + 3
+                if need > max_d {
+                  max_d = need
+                }
+                if nr == 1 {
+                  vt[base] = ft.results[0]
+                  sp = base + 1
+                } else {
+                  sp = base
+                }
+                continue
+              }
+            }
           }
-        } else {
-          r.fu32()
         }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        let f = r.fu32()
         if f >= m.func_types.length() {
           return Err(skip_rest(r, v.cn, "invalid: unknown function \{f}"))
         }
         v_call(v, m.func_type_ref(f), false)
       }
       0x11 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let ti = r.fu32()
         let tbl = r.fu8()
         if tbl != 0 {
@@ -901,8 +1592,12 @@ fn validate_body(v : ValState, r : Reader) -> Result[Unit, String] {
         }
         v_call(v, m.types[ti], true)
       }
-      0x1a => v.pop(T_ANY)
       0x1b => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         v.pop(T_I32)
         let tb = v.pop_t()
         let ta = v.pop_t()
@@ -912,55 +1607,12 @@ fn validate_body(v : ValState, r : Reader) -> Result[Unit, String] {
         }
         v.push(t)
       }
-      0x20 => {
-        let p2 = p + 1
-        let x = if p2 < end {
-          let b0 = ptr_read_u8(bp, p2.to_int64())
-          if b0 < 0x80 {
-            r.pos = p2 + 1
-            b0
-          } else {
-            r.fu32()
-          }
-        } else {
-          r.fu32()
-        }
-        let t = if x < v.nlocals { v.local_types[x] } else { v_local_type(v, x) }
-        v.push(t)
-      }
-      0x21 => {
-        let p2 = p + 1
-        let x = if p2 < end {
-          let b0 = ptr_read_u8(bp, p2.to_int64())
-          if b0 < 0x80 {
-            r.pos = p2 + 1
-            b0
-          } else {
-            r.fu32()
-          }
-        } else {
-          r.fu32()
-        }
-        let t = if x < v.nlocals { v.local_types[x] } else { v_local_type(v, x) }
-        v.pop(t)
-      }
-      0x22 => {
-        let p2 = p + 1
-        let x = if p2 < end {
-          let b0 = ptr_read_u8(bp, p2.to_int64())
-          if b0 < 0x80 {
-            r.pos = p2 + 1
-            b0
-          } else {
-            r.fu32()
-          }
-        } else {
-          r.fu32()
-        }
-        let t = if x < v.nlocals { v.local_types[x] } else { v_local_type(v, x) }
-        v_unop(v, t, t)
-      }
       0x23 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let g = r.fu32()
         if g >= m.globals.length() {
           return Err(skip_rest(r, v.cn, "invalid: unknown global \{g}"))
@@ -968,6 +1620,11 @@ fn validate_body(v : ValState, r : Reader) -> Result[Unit, String] {
         v.push(m.globals[g].ty)
       }
       0x24 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let g = r.fu32()
         if g >= m.globals.length() {
           return Err(skip_rest(r, v.cn, "invalid: unknown global \{g}"))
@@ -979,6 +1636,11 @@ fn validate_body(v : ValState, r : Reader) -> Result[Unit, String] {
         v.pop(gd.ty)
       }
       0x3f => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let z = r.fu8()
         if z != 0 {
           return Err("malformed: zero byte expected")
@@ -987,6 +1649,11 @@ fn validate_body(v : ValState, r : Reader) -> Result[Unit, String] {
         v.push(T_I32)
       }
       0x40 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let z = r.fu8()
         if z != 0 {
           return Err("malformed: zero byte expected")
@@ -994,133 +1661,200 @@ fn validate_body(v : ValState, r : Reader) -> Result[Unit, String] {
         v.need_mem()
         v_unop(v, T_I32, T_I32)
       }
-      0x41 => {
-        let p2 = p + 1
-        if p2 < end && ptr_read_u8(bp, p2.to_int64()) < 0x80 {
-          r.pos = p2 + 1
-        } else {
-          let _ = r.fsleb(32)
-        }
-        v.push(T_I32)
-      }
-      0x42 => {
-        let p2 = p + 1
-        if p2 < end && ptr_read_u8(bp, p2.to_int64()) < 0x80 {
-          r.pos = p2 + 1
-        } else {
-          let _ = r.fsleb(64)
-        }
-        v.push(T_I64)
-      }
       0x43 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let _ = r.ffixed32()
         v.push(T_F32)
       }
       0x44 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         let _ = r.ffixed64()
         v.push(T_F64)
       }
-      0xfc => validate_fc(v, r)
-      _ =>
-      if op >= 0x45 && op <= 0xc4 {
-        validate_num_op(v, op)
-      } else if op >= 0x28 && op <= 0x35 {
-        let max_align = if op == 0x29 || op == 0x2b {
-          3
-        } else if op == 0x28 || op == 0x2a || op >= 0x34 {
-          2
-        } else if op == 0x2e || op == 0x2f || op == 0x32 || op == 0x33 {
-          1
-        } else {
-          0
+      0x5b | 0x5c | 0x5d | 0x5e | 0x5f | 0x60 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
         }
-        let ty = if op == 0x29 || op >= 0x30 {
-          T_I64
-        } else if op == 0x2a {
-          T_F32
-        } else if op == 0x2b {
-          T_F64
-        } else {
-          T_I32
+        v_binop(v, T_F32, T_I32)
+      }
+      0x61 | 0x62 | 0x63 | 0x64 | 0x65 | 0x66 => {
+        if sp - 2 >= ch {
+          let t1 = vt[sp - 1]
+          let t0 = vt[sp - 2]
+          if (t1 == T_F64 || t1 == T_ANY) && (t0 == T_F64 || t0 == T_ANY) {
+            vt[sp - 2] = T_I32
+            sp = sp - 1
+            continue
+          }
         }
-        v_load(v, r, max_align, ty)
-      } else if op >= 0x36 && op <= 0x3e {
-        let max_align = if op == 0x37 || op == 0x39 {
-          3
-        } else if op == 0x36 || op == 0x38 || op == 0x3e {
-          2
-        } else if op == 0x3b || op == 0x3d {
-          1
-        } else {
-          0
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
         }
-        let ty = if op == 0x37 || op >= 0x3c {
-          T_I64
-        } else if op == 0x38 {
-          T_F32
-        } else if op == 0x39 {
-          T_F64
-        } else {
-          T_I32
+        v_binop(v, T_F64, T_I32)
+      }
+      0x8b | 0x8c | 0x8d | 0x8e | 0x8f | 0x90 | 0x91 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
         }
-        v_store(v, r, max_align, ty)
-      } else {
+        v_unop(v, T_F32, T_F32)
+      }
+      0x92 | 0x93 | 0x94 | 0x95 | 0x96 | 0x97 | 0x98 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_binop(v, T_F32, T_F32)
+      }
+      0x99 | 0x9a | 0x9b | 0x9c | 0x9d | 0x9e | 0x9f => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_F64, T_F64)
+      }
+      0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 | 0xa5 | 0xa6 => {
+        if sp - 2 >= ch {
+          let t1 = vt[sp - 1]
+          let t0 = vt[sp - 2]
+          if (t1 == T_F64 || t1 == T_ANY) && (t0 == T_F64 || t0 == T_ANY) {
+            vt[sp - 2] = T_F64
+            sp = sp - 1
+            continue
+          }
+        }
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_binop(v, T_F64, T_F64)
+      }
+      0xa8 | 0xa9 | 0xbc => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_F32, T_I32)
+      }
+      0xaa | 0xab => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_F64, T_I32)
+      }
+      0xae | 0xaf => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_F32, T_I64)
+      }
+      0xb0 | 0xb1 | 0xbd => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_F64, T_I64)
+      }
+      0xb2 | 0xb3 | 0xbe => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_I32, T_F32)
+      }
+      0xb4 | 0xb5 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_I64, T_F32)
+      }
+      0xb6 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_F64, T_F32)
+      }
+      0xb7 | 0xb8 => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_I32, T_F64)
+      }
+      0xb9 | 0xba | 0xbf => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_I64, T_F64)
+      }
+      0xbb => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        v_unop(v, T_F32, T_F64)
+      }
+      0xfc => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
+        validate_fc(v, r)
+      }
+      _ => {
+        r.pos = p
+        v.sp = sp
+        if max_d > v.max_depth {
+          v.max_depth = max_d
+        }
         return Err("malformed: illegal opcode 0x\{op.to_string(radix=16)}")
       }
     }
+    if r.failed {
+      return Err(r.err)
+    }
+    if v.failed {
+      return Err(skip_rest(r, v.cn, v.err))
+    }
+    p = r.pos
+    sp = v.sp
+    ch = v.ch[v.cn - 1]
+    max_d = v.max_depth
+    vt_cap = vt.length()
   }
   Ok(())
-}
-
-fn validate_num_op(v : ValState, op : Int) -> Unit {
-  if (op >= 0x46 && op <= 0x4f) || (op >= 0x6a && op <= 0x78) {
-    v_binop(v, T_I32, T_I32)
-  } else if op >= 0x7c && op <= 0x8a {
-    v_binop(v, T_I64, T_I64)
-  } else if op >= 0x51 && op <= 0x5a {
-    v_binop(v, T_I64, T_I32)
-  } else if op >= 0x5b && op <= 0x60 {
-    v_binop(v, T_F32, T_I32)
-  } else if op >= 0x61 && op <= 0x66 {
-    v_binop(v, T_F64, T_I32)
-  } else if op >= 0x92 && op <= 0x98 {
-    v_binop(v, T_F32, T_F32)
-  } else if op >= 0xa0 && op <= 0xa6 {
-    v_binop(v, T_F64, T_F64)
-  } else if op == 0x45 || (op >= 0x67 && op <= 0x69) || op == 0xc0 || op == 0xc1 {
-    v_unop(v, T_I32, T_I32)
-  } else if (op >= 0x79 && op <= 0x7b) || op >= 0xc2 {
-    v_unop(v, T_I64, T_I64)
-  } else if op >= 0x8b && op <= 0x91 {
-    v_unop(v, T_F32, T_F32)
-  } else if op >= 0x99 && op <= 0x9f {
-    v_unop(v, T_F64, T_F64)
-  } else if op == 0x50 || op == 0xa7 {
-    v_unop(v, T_I64, T_I32)
-  } else if op == 0xa8 || op == 0xa9 || op == 0xbc {
-    v_unop(v, T_F32, T_I32)
-  } else if op == 0xaa || op == 0xab {
-    v_unop(v, T_F64, T_I32)
-  } else if op == 0xac || op == 0xad {
-    v_unop(v, T_I32, T_I64)
-  } else if op == 0xae || op == 0xaf {
-    v_unop(v, T_F32, T_I64)
-  } else if op == 0xb0 || op == 0xb1 || op == 0xbd {
-    v_unop(v, T_F64, T_I64)
-  } else if op == 0xb2 || op == 0xb3 || op == 0xbe {
-    v_unop(v, T_I32, T_F32)
-  } else if op == 0xb4 || op == 0xb5 {
-    v_unop(v, T_I64, T_F32)
-  } else if op == 0xb6 {
-    v_unop(v, T_F64, T_F32)
-  } else if op == 0xb7 || op == 0xb8 {
-    v_unop(v, T_I32, T_F64)
-  } else if op == 0xb9 || op == 0xba || op == 0xbf {
-    v_unop(v, T_I64, T_F64)
-  } else {
-    // 0xbb: f64.promote_f32
-    v_unop(v, T_F32, T_F64)
-  }
 }
 
 fn validate_fc(v : ValState, r : Reader) -> Unit {
