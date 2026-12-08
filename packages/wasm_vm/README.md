@@ -84,10 +84,10 @@ match inst.call("run", [15L]) {
 
 ## Verification
 
-- **139 tests** (`pionc test --only-pkg packages/wasm_vm`):
+- **140 tests** (`pionc test --only-pkg packages/wasm_vm`):
   - 79 official WebAssembly 1.0 spec test suites (`tests/spec/*.bin.gz`, covering arithmetic, control flow, memory, tables, bulk memory, conversions, floats/NaN, linking, traps, UTF-8, and invalid/malformed modules, with every validated function force-lowered to check validator/lowering parity)
   - 25 unit & sandbox DoS tests (`src/units_test.pion`)
-  - 17 host API, lazy-lowering, dynamic-stack, raw-host (including nested re-entry & memory-grow cache refresh), v0.1.4/v0.1.5 fusion (`OP_BR_F` >65535 fallback, `OP_BR_I64_*_I`, `i64.add`+wrap indexed loads/stores, fused `OP_CALL_INDIRECT`, dirty upper-32), f64/f32 & fuel/memory-cap tests (`src/api_test.pion`)
+  - 18 host API, lazy-lowering, dynamic-stack, raw-host (including nested re-entry & memory-grow cache refresh), v0.1.4/v0.1.5 fusion (`OP_BR_F` short + >65535 fallback, `OP_BR_I64_*_I`, `i64.add`+wrap indexed loads/stores, fused `OP_CALL_INDIRECT`, dirty upper-32), `decode_module` buffer isolation, f64/f32 & fuel/memory-cap tests (`src/api_test.pion`)
   - 9 adversarial security regression tests (`src/security_test.pion`: public API encapsulation & negative/overflow guards including `stack_slots` cap, whole-module local bomb budget, 32-bit `table.init` production codec & segment indexing, shared-table owner cleanup on overwrite, re-exported host ABI validation, mutable host signature array aliasing isolation, `br_table` IR compile-budget exhaustion, preserved `Table` declared max limits, and multi-function `malformed` precedence over earlier `invalid`)
   - End-to-end `--wasm-plugin` transcript parity test against `wasmi` 0.45 (`src/e2e_test.pion`)
   - Deterministic mutation fuzz test (`src/fuzz_test.pion`)
@@ -111,9 +111,11 @@ Same-machine, strictly interleaved comparison (`bench/compare.py`, 5 rounds, byt
 | `warm_instantiate` | 0.020 | 0.019 | 0.019 | 0.022 | 0.97x | **1.12x** | `07ee7e07b4b19223` same ×4 |
 | **Geomean (6 workloads)** | | | | | **0.99x** | **0.97x** | all equal |
 
+- Linux `x86_64` real-world cold start, host calls & memory: 4 MB `spidermonkey.wasm` compile **18.5 ms** (216 MB/s); `hostcall_noop_raw` **19.4 ns/call**; 20-instance incremental RSS **18.0 KB/instance**.
+
 ### macOS `arm64` (Apple M5 Pro, idle load ~1.2)
 
-- `bench.wasm` (5 interleaved rounds vs `wasmi 2.0.5`): `fib_rec` **1.61x** fuel / **1.15x** no-fuel, `sieve_100k` 0.50x / 0.53x, `sha256_64kb` 0.75x / 0.75x, `json_filter_1k` 0.68x / 0.61x, `sched_score_100` 0.68x / 0.60x, `cold_instantiate` **1.29x** / **1.30x** (`warm_instantiate` 6.3 µs).
-- Real-world cold start & host calls: 4 MB `spidermonkey.wasm` compile+instantiate **11.2 ms** (x64: **18.5 ms**, 216 MB/s); `hostcall_noop_raw` **8.8 ns/call** (x64: **19.4 ns/call**); 20-instance incremental RSS **18.0 KB/instance**.
+- `bench.wasm` (5 interleaved rounds vs `wasmi 2.0.5` lazy-translation): `fib_rec` **1.61x** fuel / **1.15x** no-fuel, `sieve_100k` 0.50x / 0.53x, `sha256_64kb` 0.75x / 0.75x, `json_filter_1k` 0.68x / 0.61x, `sched_score_100` 0.68x / 0.60x, `cold_instantiate` **1.29x** / **1.30x** (`warm_instantiate` 6.3 µs).
+- macOS `arm64` real-world cold start & host calls: 4 MB `spidermonkey.wasm` compile+instantiate **11.2 ms**; `hostcall_noop_raw` **8.8 ns/call**.
 
-See [`bench/README.md`](bench/README.md) for reproduction commands.
+See [`bench/README.md`](bench/README.md) for reproduction commands (`wasmi 2.0.5` lazy-translation, `--release`, `lto = "fat"`, `codegen-units = 1`).

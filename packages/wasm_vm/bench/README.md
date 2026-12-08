@@ -6,7 +6,7 @@ two runners on the same machine with the same inner repeats and FNV-1a checksums
 | runner | what |
 |---|---|
 | `runner` (`wasm_vm_bench`) | `packages/wasm_vm`, fuel on or off |
-| `wasmi_ref` | Rust `wasmi` 0.45 (`--release`), fuel on or off |
+| `wasmi_ref` | Rust `wasmi` 2.0.5 (`lazy-translation`, `lto = "fat"`, `codegen-units = 1`) (`--release`), fuel on or off |
 
 Workloads: `fib_rec` (`fib(30)`), `sieve_100k`, `sha256_64kb`, `json_filter_1k`
 (parse 1000 records, filter, aggregate, buffers through `pion_plugin_alloc/free`),
@@ -26,7 +26,7 @@ python3 packages/wasm_vm/bench/compare.py packages/wasm_vm/bench/bench.wasm /tmp
 
 # Whole-suite SHA-256-verified comparison via scripts/bench_compare.py
 python3 scripts/bench_compare.py \
-  --title "wasm_vm vs wasmi 0.45 (6-workload suite, fuel on)" \
+  --title "wasm_vm vs wasmi 2.0.5 (6-workload suite, fuel on)" \
   --impl pion="/tmp/wasm_vm_bench packages/wasm_vm/bench/bench.wasm suite-fuel 1" \
   --impl wasmi="/tmp/wasmi_ref_target/release/wasm_vm_wasmi_ref packages/wasm_vm/bench/bench.wasm suite-fuel 1" \
   --warmup 1 --rounds 5
