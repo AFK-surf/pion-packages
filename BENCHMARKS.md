@@ -213,6 +213,7 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `crypto` | NIST P-256 公钥校验（v0.3.0，非压缩 + 压缩） | 20,000 + 20,000 | 828.830 ms (20.72 µs/op) | 81.086 ms (Go) | 0.10x | **1.81 MiB** | 11.11 MiB |
 | `crypto` | PBKDF2-HMAC-SHA256（v0.4.0，500,000 次迭代，32 B） | 500,000 iters | 251.241 ms (502.48 ns/op) | 51.484 ms (Go `x/crypto`) | 0.20x | **1.78 MiB** | 4.95 MiB |
 | `crypto` | scrypt `N=16384, r=8, p=1`（v0.4.0，32 B × 4） | 4 次 | 130.075 ms (32.52 ms/op) | 80.441 ms (Go `x/crypto`) | 0.62x | **33.78 MiB** | 39.81 MiB |
+| `crypto` | ristretto255 CPace 形一轮（v0.8.0，Linux x86_64） | 200 次 | 91.789 ms (458.94 µs/op) | 21.300 ms (Go `gtank/ristretto255`) | 0.23x | **2.31 MiB** | 6.96 MiB |
 | `brotli` | v0.1.1 Web HTML/CSS/JS/JSON 解压（2 MiB q6 × 10，Linux x86_64） | 20 MiB | 43.789 ms | 37.679 ms (`rust_brotli`) / **27.192 ms** (`c_brotlidec`) | 0.86x (vs Rust) · 0.62x (vs C) | — | — |
 | `brotli` | v0.1.1 WOFF2 字体载荷解压（1 MiB q11 × 10，Linux x86_64） | 10 MiB | 45.033 ms | 27.724 ms (`rust_brotli`) / **20.157 ms** (`c_brotlidec`) | 0.62x (vs Rust) · 0.45x (vs C) | — | — |
 | `brotli` | v0.1.1 小包批量解压（512 pkts q5 × 10，Linux x86_64） | 5,120 pkts | 53.128 ms | 60.263 ms (`rust_brotli`) / **22.670 ms** (`c_brotlidec`) | **1.13x** (vs Rust) · 0.43x (vs C) | — | — |
@@ -1935,6 +1936,14 @@ v0.6.9 定向基准（`Linux x86_64`，`AFK-surf/pion@89eaafa` `--release` vs Go
 | Workload | Pion Median / Peak RSS | Go Median / Peak RSS | Pion 吞吐 / 单次 | Pion vs Go |
 | --- | ---: | ---: | ---: | ---: |
 | NIST P-384 ECDH（200 次密钥交换，v0.6.9） | 3,068.959 ms / 2.00 MiB | 458.561 ms / 3.82 MiB | 15.34 ms/op | 0.15x |
+
+v0.8.0 ristretto255（`Linux x86_64`，AMD Ryzen 7 PRO 8845HS 共享负载机，`AFK-surf/pion@ce0d4ed`（CI `PION_REV`）`--release` vs Go `go1.26.0` + [`github.com/gtank/ristretto255`](https://github.com/gtank/ristretto255) `v0.2.0`（`filippo.io/edwards25519` `v1.1.0`，RFC 9380 `expand_message_xmd` 为手写等价实现）；`scripts/bench_compare.py --warmup 2 --rounds 10` 严格交替，stdout SHA-256 `91f5186b779fcb69d1f998fd87be291a8db4bcc7d8cceb80ea01ada327c38bc1` 全轮一致）。一次操作为一轮 CPace 形计算：`hash_to_ristretto255` + `scalar_reduce_64` + 常量时间 `[k]P` + `[k]B` + `encode` + `decode` + `add` + 两次 `encode`：
+
+| Workload | Pion Median / Peak RSS | Go Median / Peak RSS | Pion 吞吐 / 单次 | Pion vs Go |
+| --- | ---: | ---: | ---: | ---: |
+| ristretto255 一轮（200 次，v0.8.0） | 91.789 ms / 2.31 MiB | 21.300 ms / 6.96 MiB | 458.94 µs/op | 0.23x |
+
+落后，如实记录：`filippo.io/edwards25519` 用 5 × 51 位分肢与 128 位乘积（`bits.Mul64`）、`[k]P` 有符号 4 位窗口、`[k]B` 预计算仿射表；本包沿用与 `wasm32` 共用的 10 × 25.5 位 Ref10 域与 256 步阶梯。峰值 RSS 低 3.0x。既有原语零回退（同机同参数 `--warmup 2 --rounds 10`，`crypto` `0.7.1`（`origin/main` `2cacda63`）对比本版，stdout 一致）：Ed25519 1.03x、X25519 0.99x、P-256 ES256 1.01x、P-256 ECDH 0.97x、P-384 ECDH 1.14x、SHA-512 1.00x，均在负载机噪声内；只用旧 API 的 `wasm_smoke`（v0.7.1 源码）release `wasm32` 体积 242,737 → 242,770 B（+33 B），Native 减 688 B。
 
 全部落后，如实记录：Go 在 x86_64 上用 AES-NI / PCLMULQDQ、AVX2 / SSSE3 汇编（ChaCha20、Poly1305、BLAKE2s、Salsa20）与汇编大数乘法，本包是 Native / `wasm32` 共用的纯标量常量时间 Pion 代码。同一负载下，缓存密钥的原地 AES-256-GCM 比一次性 API 快 **1.36×**（26.57 → 19.59 µs/op；省掉每包的 AES 密钥扩展、`H` 计算和输出缓冲分配）。BLAKE2s 吞吐低于同包 SHA-256，是后续优化候选。
 

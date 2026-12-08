@@ -30,6 +30,10 @@ CT_FUNCS = [
     "p384_limbs_is_zero_ct", "p384_add", "p384_scalarmult_ct", "p384_from_m", "p384_fmul",
     "ge_select_base", "p256_select_base",
     "fe_cswap_pair", "poly1305_block", "blake3_g", "b3_compress",
+    # ristretto255 (RFC 9496): secret scalars, secret-derived points and hashed (possibly password) input
+    "r255_fe_is_zero_ct", "r255_fe_is_negative_ct", "r255_sqrt_ratio_m1", "r255_ge_cmov",
+    "r255_scalarmult_ct", "r255_encode_ct", "r255_elligator_ct", "r255_sc_lt_l_ct", "r255_sc_mul_ct",
+    "r255_sc_reduce_limbs", "sc_mod_l", "ge_scalarmult_base",
 ]
 FORBIDDEN_CALLS = {
     "rsa_crt_private": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "mont_r2"},
@@ -71,6 +75,11 @@ REQUIRED_WIPE_CHECKS = {
     "sha512": [("wipe_u64_arr", {"wipe_u64_arr": 1}, 2)],
     "sha256_finalize_into": [("wipe_u32_arr", {"wipe_u32_arr": 1}, 1)],
     "sha512_core_finalize_into": [("wipe_u64_arr", {"wipe_u64_arr": 1}, 1)],
+    # expand_message_xmd: every b_i, the xor block and b_0 (the message may be a password, as in CPace).
+    "expand_message_xmd_sha512": [("wipe_bytes", {"wipe_bytes": 1}, 4)],
+    # hash_to_ristretto255 zeroes its 64 uniform bytes; scalar reduction zeroes its 32-limb result scratch.
+    "ristretto255_hash_to_group": [("wipe_bytes", {"wipe_bytes": 1}, 1)],
+    "r255_sc_reduce_limbs": [("wipe_int_arr", {"wipe_int_arr": 1, "wipe_u32_arr": 1}, 1)],
 }
 # Legacy `qbe.pion` labels, then their PIR (`pir_qbe.pion`, the default backend since AFK-surf/pion #419) forms:
 # loop headers, array-construction fill loops, bounds checks and read-only byte views.
