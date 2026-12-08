@@ -2,7 +2,7 @@
 
 A pure Pion, zero-`World`, zero-`extern "C"` PDF 1.4 document builder and structural validator, backed by `packages/flate` for RFC 1950 `/FlateDecode`.
 
-Safe to use from several native threads: the only state shared between documents is the atomic counter their `ImageId` ownership tags (`1..=32766`, cycling) come from (`packages/pdf/thread_smoke` runs 8 threads in CI).
+Safe to use from several native threads: the only state shared between documents is the mutex-protected counter their `ImageId` ownership tags (`1..=32766`, cycling) come from (`packages/pdf/thread_smoke` runs 8 threads in CI).
 
 ## Features
 
