@@ -20,6 +20,11 @@ Because it executes purely in safe register-IR interpretation without `PROT_EXEC
   - **Import allow-list**: `HostLinker` refuses instantiation unless every import matches an explicitly registered function, memory, table, or global with a compatible type.
   - **Trap recovery & reuse**: `WasmInstance::release_memory()` frees guest memory buffers; `WasmInstance::reset()` / `reset_with_fuel()` resets an instance cleanly for reuse.
 
+## Toolchain Requirements
+
+- **Minimum recommended Pion toolchain (`wasm_vm >= 0.1.4`)**: `AFK-surf/pion >= 0102195` (`#447`, which lowers `ptr_read/write_{u8,i32,i64}` directly to QBE SSA). Older toolchains (such as pre-`#447` `0f842dc133`) still compile and pass all spec/unit tests with identical semantics, but fall back to C runtime calls on every register/memory access and regress 1.7–5.7×; downstream consumers upgrading to `0.1.4` should bump their pinned Pion toolchain to `>= 0102195` in the same change.
+- **Peak dispatch throughput**: `AFK-surf/pion >= bec1de0f` (`#502`, shared-table threaded `Jjtbl` dispatch across all 4 QBE emitters) is recommended.
+
 ## Quick Start
 
 ```pion
@@ -79,10 +84,10 @@ match inst.call("run", [15L]) {
 
 ## Verification
 
-- **136 tests** (`pionc test --only-pkg packages/wasm_vm`):
+- **138 tests** (`pionc test --only-pkg packages/wasm_vm`):
   - 79 official WebAssembly 1.0 spec test suites (`tests/spec/*.bin.gz`, covering arithmetic, control flow, memory, tables, bulk memory, conversions, floats/NaN, linking, traps, UTF-8, and invalid/malformed modules, with every validated function force-lowered to check validator/lowering parity)
   - 25 unit & sandbox DoS tests (`src/units_test.pion`)
-  - 14 host API, lazy-lowering, dynamic-stack, raw-host, f64/f32 & fuel/memory-cap tests (`src/api_test.pion`)
+  - 16 host API, lazy-lowering, dynamic-stack, raw-host, Wave 2 fusion/dirty-upper-32/fuel, f64/f32 & fuel/memory-cap tests (`src/api_test.pion`)
   - 9 adversarial security regression tests (`src/security_test.pion`: public API encapsulation & negative/overflow guards including `stack_slots` cap, whole-module local bomb budget, 32-bit `table.init` production codec & segment indexing, shared-table owner cleanup on overwrite, re-exported host ABI validation, mutable host signature array aliasing isolation, `br_table` IR compile-budget exhaustion, preserved `Table` declared max limits, and multi-function `malformed` precedence over earlier `invalid`)
   - End-to-end `--wasm-plugin` transcript parity test against `wasmi` 0.45 (`src/e2e_test.pion`)
   - Deterministic mutation fuzz test (`src/fuzz_test.pion`)
