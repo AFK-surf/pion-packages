@@ -207,14 +207,9 @@ test "256 KiB across loss, delay, reordering, and duplication matches SHA-256" {
 fn config_with_limits(receive : Int, reorder : Int) -> Config {
   let base = Config::default()
   Config::{
-    mtu: base.mtu,
-    transparent_tcp: base.transparent_tcp,
-    transparent_udp: base.transparent_udp,
-    tcp_connections: base.tcp_connections,
-    tcp_send_bytes: base.tcp_send_bytes,
+    ..base,
     tcp_receive_bytes: receive,
     tcp_reorder_bytes: reorder,
-    tcp_close_timeout_ms: base.tcp_close_timeout_ms,
     udp_sessions: 2,
     udp_idle_ms: 50L,
     udp_low_water: 1,
@@ -906,7 +901,7 @@ test "next_timeout_ms reports None on idle stack and exact TCP/UDP deadlines" {
   debug_assert(server.next_timeout_ms(1030L) == None, "server idle after ACK")
   debug_assert(client.next_timeout_ms(1030L) == None, "client idle once unacked data acknowledged")
 
-  // Active close enters TIME_WAIT (tcp_close_timeout_ms = 120000L) and returns None after expiry poll.
+  // Active close enters TIME_WAIT (tcp_time_wait_ms = 60000L) and returns None after expiry poll.
   debug_assert(client.shutdown_write(c) == Ok(()), "client half-close")
   let _ = move_packets(client, server, 1040L)
   let _ = move_packets(server, client, 1050L)
@@ -918,11 +913,11 @@ test "next_timeout_ms reports None on idle stack and exact TCP/UDP deadlines" {
     Some(info) => debug_assert(info.state == TcpState::TimeWait, "client in TIME_WAIT")
     None => panic("missing client info")
   }
-  debug_assert(client.next_timeout_ms(1070L) == Some(119990L), "exact TIME_WAIT remaining from last_active=1060")
-  debug_assert(client.next_timeout_ms(121060L) == Some(0L), "TIME_WAIT expired at 1060+120000")
-  let _ = client.poll(121060L)
+  debug_assert(client.next_timeout_ms(1070L) == Some(59990L), "exact TIME_WAIT remaining from last_active=1060")
+  debug_assert(client.next_timeout_ms(61060L) == Some(0L), "TIME_WAIT expired at 1060+60000")
+  let _ = client.poll(61060L)
   debug_assert(client.tcp_info(c) == None, "TIME_WAIT reclaimed")
-  debug_assert(client.next_timeout_ms(121060L) == None, "returns None after TIME_WAIT expiry poll")
+  debug_assert(client.next_timeout_ms(61060L) == None, "returns None after TIME_WAIT expiry poll")
 
   // 2. Active UDP session idle timeout (udp_idle_ms = 50L).
   let udp_stack = make_stack(config_with_limits(4096, 4096))
@@ -966,20 +961,7 @@ fn min_opt64(a : Option[Int64], b : Option[Int64]) -> Option[Int64] {
 ///|
 fn run_scheduled_trace(sparse : Bool) -> (String, Int) {
   let base = config_with_limits(1024, 512)
-  let cfg = Config::{
-    mtu: base.mtu,
-    transparent_tcp: base.transparent_tcp,
-    transparent_udp: base.transparent_udp,
-    tcp_connections: base.tcp_connections,
-    tcp_send_bytes: base.tcp_send_bytes,
-    tcp_receive_bytes: base.tcp_receive_bytes,
-    tcp_reorder_bytes: base.tcp_reorder_bytes,
-    tcp_close_timeout_ms: 1000L,
-    udp_sessions: base.udp_sessions,
-    udp_idle_ms: base.udp_idle_ms,
-    udp_low_water: base.udp_low_water,
-    udp_high_water: base.udp_high_water,
-  }
+  let cfg = Config::{ ..base, tcp_close_timeout_ms: 1000L, tcp_time_wait_ms: 1000L }
   let client = make_stack(cfg)
   let server = make_stack(cfg)
   let flow = test_v4_flow()
@@ -1185,4 +1167,436 @@ test "UDP source override rejects expired, reused, and invalid endpoints without
     debug_assert(stack.send_udp_from(current, invalid, payload, 50L) == Err(StackError::InvalidEndpoint), "invalid source port rejected")
   }
   debug_assert(stack.poll(50L).length() == 0 && stack.udp_alive(current), "errors produce no packet and preserve live session")
+}
+
+///|
+fn nth_flow(i : Int) -> Flow {
+  let base = test_v4_flow()
+  Flow::{ local: Endpoint::{ address: base.local.address, port: 20000 + i }, remote: base.remote }
+}
+
+///|
+fn patterned(size : Int, salt : Int) -> Bytes {
+  let mut bytes = Bytes::new(size)
+  for i in 0..<size {
+    bytes[i] = ((i * 31 + salt * 7) ^ (i >> 9)).to_byte()
+  }
+  bytes
+}
+
+///| Move packets in both directions with per-poll packet limits and assert the limits hold.
+fn exchange_limited(a : NetStack, b : NetStack, now : Int64, limit_a : Int, limit_b : Int) -> Int {
+  let from_a = a.poll_limited(now, limit_a)
+  debug_assert(from_a.length() <= limit_a, "poll_limited bound")
+  for effect in from_a {
+    b.input_packet(transmitted(effect), now)
+  }
+  let from_b = b.poll_limited(now, limit_b)
+  debug_assert(from_b.length() <= limit_b, "poll_limited bound")
+  for effect in from_b {
+    a.input_packet(transmitted(effect), now)
+  }
+  from_a.length() + from_b.length()
+}
+
+///| Append available stream bytes to `target` at `received`; returns the new count.
+fn drain_into(stack : NetStack, handle : StreamHandle, target : Bytes, received : Int, maximum : Int) -> Int {
+  match stack.read(handle, maximum) {
+    ReadResult::Data(bytes) => {
+      debug_assert(received + bytes.length() <= target.length(), "no extra bytes")
+      bytes.blit_to(target, 0, received, bytes.length())
+      received + bytes.length()
+    }
+    ReadResult::Pending | ReadResult::Eof => received
+    _ => panic("stream failed")
+  }
+}
+
+///|
+test "write_slice accepts a prefix of the window, copies it verbatim, and writable_bytes predicts it" {
+  let client = make_stack(Config::default())
+  let server = make_stack(Config::default())
+  let (c, s) = establish(client, server, test_v4_flow())
+  let source = patterned(100000, 3)
+  let start = 1000
+  let total = 99000
+  // (start, length) windows outside the buffer.
+  let invalid : Array[(Int, Int)] = [(-1, 1), (0, -1), (99999, 2), (100001, 0)]
+  for case in invalid {
+    let (from, length) = case
+    debug_assert(client.write_slice(c, source, from, length) == Err(StackError::InvalidConfig), "invalid window")
+  }
+  debug_assert(client.writable_bytes(c) == 65536, "empty ring admits the configured send bytes")
+  debug_assert(client.write_slice(c, source, start, total) == Ok(65536), "partial acceptance")
+  debug_assert(client.writable_bytes(c) == 0 && client.write_slice(c, source, start, total) == Ok(0), "full ring")
+  let unknown = StreamHandle::{ slot: c.slot, generation: c.generation + 99UL }
+  debug_assert(client.writable_bytes(unknown) == 0, "unknown handle cannot write")
+  let mut sent = 65536
+  let target = Bytes::new(total)
+  let mut received = 0
+  let mut now = 30L
+  while received < total && now < 60000L {
+    let room = client.writable_bytes(c)
+    if sent < total && room > 0 {
+      match client.write_slice(c, source, start + sent, total - sent) {
+        Ok(n) => {
+          debug_assert(n == min_int(room, total - sent), "writable_bytes matches acceptance")
+          sent += n
+        }
+        Err(_) => panic("write_slice failed")
+      }
+    }
+    let _ = move_packets(client, server, now)
+    let _ = move_packets(server, client, now)
+    received = drain_into(server, s, target, received, 7000)
+    now += 5L
+  }
+  debug_assert(received == total, "every accepted byte delivered")
+  debug_assert(crypto::sha256_hex(target) == crypto::sha256_hex(source.slice(start, start + total)), "slice data equality")
+  debug_assert(client.shutdown_write(c) == Ok(()) && client.writable_bytes(c) == 0, "no writes after FIN")
+}
+
+///|
+test "poll_limited defers TCP segments and queued packets without dropping or reordering" {
+  let client = make_stack(Config::default())
+  let server = make_stack(Config::default())
+  let (c, s) = establish(client, server, test_v6_flow())
+  debug_assert(client.poll_limited(30L, 0).length() == 0, "zero limit emits nothing")
+  let size = 200000
+  let source = patterned(size, 11)
+  let target = Bytes::new(size)
+  let mut sent = 0
+  let mut received = 0
+  let mut now = 30L
+  // (client limit, server limit) cycled to vary which side starves.
+  let limits : Array[(Int, Int)] = [(1, 1), (3, 2), (2, 5), (7, 1)]
+  let mut round = 0
+  while received < size && now < 600000L {
+    if sent < size {
+      match client.write_slice(c, source, sent, size - sent) {
+        Ok(n) => sent += n
+        Err(_) => panic("write failed")
+      }
+    }
+    let (la, lb) = limits[round % limits.length()]
+    let _ = exchange_limited(client, server, now, la, lb)
+    received = drain_into(server, s, target, received, 3000)
+    round += 1
+    now += 2L
+  }
+  debug_assert(received == size, "all bytes delivered through limited polls")
+  debug_assert(crypto::sha256_hex(target) == crypto::sha256_hex(source), "in-order integrity")
+  match client.tcp_info(c) {
+    Some(info) => debug_assert(info.retransmitted_segments == 0, "deferred segments are not counted as sent")
+    None => panic("stream vanished")
+  }
+  // UDP and control queues keep what a limited poll leaves behind.
+  let flow = test_v4_flow()
+  let udp = match client.open_udp(flow, now) { Ok(h) => h, Err(_) => panic("udp") }
+  for i in 0..<5 {
+    debug_assert(client.send_udp(udp, patterned(8 + i, i), now) == Ok(()), "udp queued")
+  }
+  let mut delivered = 0
+  for limit in [2, 2, 1, 4] {
+    let out = client.poll_limited(now, limit)
+    debug_assert(out.length() <= limit, "udp bound")
+    for effect in out {
+      server.input_packet(transmitted(effect), now)
+    }
+    delivered += out.length()
+  }
+  debug_assert(delivered == 5, "every datagram emitted once")
+  for i in 0..<5 {
+    match server.receive_udp() {
+      Some(d) => debug_assert(d.payload == patterned(8 + i, i), "datagram order preserved")
+      None => panic("datagram lost")
+    }
+  }
+  for _settle in 0..<20 {
+    let _ = move_packets(client, server, now)
+    let _ = move_packets(server, client, now)
+  }
+  let mut handles : Array[StreamHandle] = []
+  let mut actives : Array[StreamHandle] = []
+  for i in 0..<3 {
+    let (cc, ss) = establish(client, server, nth_flow(i))
+    actives.push(cc)
+    handles.push(ss)
+  }
+  for cc in actives {
+    debug_assert(client.abort(cc, now) == Ok(()), "abort queues RST")
+  }
+  for _round in 0..<3 {
+    let out = client.poll_limited(now, 1)
+    debug_assert(out.length() == 1, "one RST per limited poll")
+    server.input_packet(transmitted(out[0]), now)
+  }
+  for h in handles {
+    debug_assert(server.read(h, 1) == ReadResult::Reset, "deferred RST still delivered")
+  }
+}
+
+///|
+fn close_pair(client : NetStack, server : NetStack, c : StreamHandle, s : StreamHandle, now : Int64) -> Unit {
+  debug_assert(client.shutdown_write(c) == Ok(()), "client FIN")
+  let _ = move_packets(client, server, now)
+  let _ = move_packets(server, client, now)
+  debug_assert(server.shutdown_write(s) == Ok(()), "server FIN")
+  let _ = move_packets(server, client, now)
+  let _ = move_packets(client, server, now)
+  expect_state(client, c, TcpState::TimeWait)
+  debug_assert(server.read(s, 1) == ReadResult::Eof, "server sees EOF and frees its slot")
+}
+
+///|
+test "connect reclaims the oldest unneeded TIME-WAIT slot and never a live connection" {
+  let config = Config::{ ..Config::default(), tcp_connections: 128 }
+  // (release mode): 0 = read EOF on every handle, 1 = close every handle, 2 = keep handles unread.
+  for mode in [0, 1, 2] {
+    let client = make_stack(config)
+    let server = make_stack(config)
+    let mut handles : Array[StreamHandle] = []
+    for i in 0..<128 {
+      let (c, s) = establish(client, server, nth_flow(i))
+      handles.push(c)
+      close_pair(client, server, c, s, 30L + i.to_int64())
+      if mode == 0 {
+        debug_assert(client.read(c, 1) == ReadResult::Eof, "client EOF")
+      } else if mode == 1 {
+        debug_assert(client.close(c, 30L + i.to_int64()) == Ok(()), "release handle")
+      }
+    }
+    let extra = client.connect(nth_flow(500), 1000L)
+    if mode == 2 {
+      debug_assert(extra == Err(StackError::Capacity), "owned TIME-WAIT with unread EOF is never reclaimed")
+      debug_assert(client.read(handles[7], 1) == ReadResult::Eof, "EOF read")
+      match client.connect(nth_flow(501), 1000L) {
+        Ok(_) => expect_state(client, handles[8], TcpState::TimeWait)
+        Err(_) => panic("EOF-read slot is reclaimable")
+      }
+      debug_assert(client.tcp_info(handles[7]) == None, "only the released connection was reclaimed")
+    } else {
+      match extra {
+        Ok(h) => debug_assert(h != handles[0], "new generation")
+        Err(_) => panic("129th connect must reclaim TIME-WAIT")
+      }
+      if mode == 0 {
+        debug_assert(client.tcp_info(handles[0]) == None, "oldest TIME-WAIT reclaimed")
+        expect_state(client, handles[1], TcpState::TimeWait)
+      }
+    }
+  }
+  // Established connections are never reclaimed.
+  let client = make_stack(config)
+  let server = make_stack(config)
+  let mut live : Array[StreamHandle] = []
+  for i in 0..<128 {
+    let (c, _) = establish(client, server, nth_flow(i))
+    live.push(c)
+  }
+  debug_assert(client.connect(nth_flow(600), 100L) == Err(StackError::Capacity), "all slots live")
+  for c in live {
+    expect_state(client, c, TcpState::Established)
+  }
+}
+
+///|
+test "TIME-WAIT expires after tcp_time_wait_ms rather than the close timeout" {
+  let config = Config::{ ..Config::default(), tcp_time_wait_ms: 2000L }
+  let client = make_stack(config)
+  let server = make_stack(config)
+  let (c, s) = establish(client, server, test_v4_flow())
+  close_pair(client, server, c, s, 30L)
+  debug_assert(client.read(c, 1) == ReadResult::Eof, "client EOF")
+  debug_assert(client.next_timeout_ms(30L) == Some(2000L), "TIME-WAIT deadline")
+  let _ = client.poll(2030L)
+  debug_assert(client.tcp_info(c) == None, "TIME-WAIT released")
+}
+
+///|
+test "config validation accepts 4096 slots and a shared buffer budget" {
+  let base = Config::default()
+  // (config, valid)
+  let cases : Array[(Config, Bool)] = [
+    (Config::{ ..base, tcp_connections: 4096, udp_sessions: 4096 }, true),
+    (Config::{ ..base, tcp_connections: 4097 }, false),
+    (Config::{ ..base, udp_sessions: 4097 }, false),
+    (Config::{ ..base, tcp_connections: 4096, tcp_send_bytes: 1048576, tcp_receive_bytes: 1048576 }, true),
+    (Config::{ ..base, buffer_bytes: 65535 }, false),
+    (Config::{ ..base, buffer_bytes: 1073741824 }, true),
+    (Config::{ ..base, buffer_bytes: 1073741825 }, false),
+    (Config::{ ..base, buffer_bytes: 65536, tcp_send_bytes: 65537 }, false),
+    (Config::{ ..base, buffer_bytes: 65536, tcp_receive_bytes: 65537 }, false),
+    (Config::{ ..base, tcp_time_wait_ms: 0L }, true),
+    (Config::{ ..base, tcp_time_wait_ms: -1L }, false),
+    (Config::{ ..base, tcp_time_wait_ms: 120001L }, false),
+  ]
+  for case in cases {
+    let (config, valid) = case
+    match NetStack::new(config, "deterministic-test-key".to_bytes()) {
+      Ok(_) => debug_assert(valid, "config accepted")
+      Err(error) => debug_assert(!valid && error == StackError::InvalidConfig, "config rejected")
+    }
+  }
+  let wide = make_stack(Config::{ ..base, tcp_connections: 4096, udp_sessions: 4096 })
+  for i in 0..<4096 {
+    debug_assert(wide.connect(nth_flow(i), 0L) is Ok(_), "4096 active opens")
+    debug_assert(wide.open_udp(nth_flow(i), 0L) is Ok(_), "4096 UDP sessions")
+  }
+  debug_assert(wide.connect(nth_flow(5000), 0L) == Err(StackError::Capacity), "TCP table full")
+  debug_assert(wide.open_udp(nth_flow(5000), 0L) == Err(StackError::Capacity), "UDP table full")
+  debug_assert(wide.poll(0L).length() == 64, "poll stays bounded")
+  debug_assert(wide.buffer_bytes_used() == 0, "SYNs allocate no rings")
+}
+
+///|
+fn assert_window_storable(stack : NetStack, handle : StreamHandle) -> Unit {
+  let c = require_tcp(stack, handle)
+  let shift = if c.peer_scale < 0 { 0 } else { c.local_scale }
+  let promised = c.advertised_window() << shift
+  let storable = min_int(c.recv_limit, c.incoming.length() + stack.budget.available()) - c.recv_len
+  debug_assert(promised <= max_int(0, storable), "advertised window fits storable bytes")
+  debug_assert(stack.buffer_bytes_used() <= stack.config.buffer_bytes, "budget respected")
+}
+
+///|
+test "shared buffer budget backpressures writes and bounds the receive window" {
+  let tight = Config::{ ..Config::default(), buffer_bytes: 65536 }
+  // Sender side: one full ring exhausts the budget for the second stream.
+  let client = make_stack(tight)
+  let server = make_stack(Config::default())
+  let (a, sa) = establish(client, server, nth_flow(1))
+  let (b, _) = establish(client, server, nth_flow(2))
+  debug_assert(client.write(a, Bytes::new(65536)) == Ok(65536), "first stream takes the budget")
+  debug_assert(client.writable_bytes(b) == 0 && client.write(b, Bytes::new(10)) == Ok(0), "budget backpressure")
+  let mut now = 30L
+  let sink = Bytes::new(65536)
+  let mut got = 0
+  while got < 65536 && now < 10000L {
+    let _ = move_packets(client, server, now)
+    let _ = move_packets(server, client, now)
+    got = drain_into(server, sa, sink, got, 65536)
+    now += 5L
+  }
+  let _ = move_packets(client, server, now)
+  let _ = move_packets(server, client, now)
+  debug_assert(got == 65536 && client.buffer_bytes_used() == 0, "acknowledged idle ring returned under pressure")
+  debug_assert(client.writable_bytes(b) == 65536, "budget available again")
+  // Receiver side: unread data in one stream closes the other stream's window.
+  let sender = make_stack(Config::default())
+  let receiver = make_stack(tight)
+  let (x, rx_x) = establish(sender, receiver, nth_flow(3))
+  let (y, rx_y) = establish(sender, receiver, nth_flow(4))
+  debug_assert(sender.write(x, patterned(65536, 1)) == Ok(65536), "fill x")
+  now = 30L
+  while now < 5000L {
+    let _ = move_packets(sender, receiver, now)
+    let _ = move_packets(receiver, sender, now)
+    assert_window_storable(receiver, rx_x)
+    assert_window_storable(receiver, rx_y)
+    now += 5L
+  }
+  debug_assert(receiver.buffer_bytes_used() == 65536, "x holds the whole budget")
+  let y_data = patterned(3000, 2)
+  debug_assert(sender.write(y, y_data) == Ok(3000), "y queued at the sender")
+  for _i in 0..<50 {
+    let _ = move_packets(sender, receiver, now)
+    let _ = move_packets(receiver, sender, now)
+    assert_window_storable(receiver, rx_y)
+    now += 5L
+  }
+  debug_assert(receiver.read(rx_y, 10) == ReadResult::Pending, "no storage, nothing accepted")
+  let x_sink = Bytes::new(65536)
+  debug_assert(drain_into(receiver, rx_x, x_sink, 0, 65536) == 65536 && x_sink == patterned(65536, 1), "x intact")
+  let y_sink = Bytes::new(3000)
+  let mut y_got = 0
+  while y_got < 3000 && now < 200000L {
+    let _ = move_packets(sender, receiver, now)
+    let _ = move_packets(receiver, sender, now)
+    assert_window_storable(receiver, rx_y)
+    y_got = drain_into(receiver, rx_y, y_sink, y_got, 3000)
+    now += 10L
+  }
+  debug_assert(y_got == 3000 && y_sink == y_data, "y resumes once budget frees")
+}
+
+///|
+test "four streams keep data integrity under a tight budget on both ends" {
+  let tight = Config::{ ..Config::default(), buffer_bytes: 65536 }
+  let client = make_stack(tight)
+  let server = make_stack(tight)
+  let size = 40000
+  let mut senders : Array[StreamHandle] = []
+  let mut receivers : Array[StreamHandle] = []
+  let mut sources : Array[Bytes] = []
+  let mut targets : Array[Bytes] = []
+  let mut sent : Array[Int] = []
+  let mut got : Array[Int] = []
+  for i in 0..<4 {
+    let (c, s) = establish(client, server, nth_flow(i))
+    senders.push(c)
+    receivers.push(s)
+    sources.push(patterned(size, 20 + i))
+    targets.push(Bytes::new(size))
+    sent.push(0)
+    got.push(0)
+  }
+  let mut now = 30L
+  let mut done = false
+  let mut tick = 0
+  while !done && now < 600000L {
+    for i in 0..<4 {
+      if sent[i] < size {
+        match client.write_slice(senders[i], sources[i], sent[i], size - sent[i]) {
+          Ok(n) => sent[i] = sent[i] + n
+          Err(_) => panic("write failed")
+        }
+      }
+    }
+    let _ = exchange_limited(client, server, now, 8, 8)
+    debug_assert(client.buffer_bytes_used() <= 65536 && server.buffer_bytes_used() <= 65536, "budgets hold")
+    if tick % 3 == 0 {
+      done = true
+      for i in 0..<4 {
+        got[i] = drain_into(server, receivers[i], targets[i], got[i], 5000)
+        if got[i] < size {
+          done = false
+        }
+      }
+    }
+    tick += 1
+    now += 10L
+  }
+  debug_assert(done, "all streams completed")
+  for i in 0..<4 {
+    debug_assert(crypto::sha256_hex(targets[i]) == crypto::sha256_hex(sources[i]), "per-stream integrity")
+  }
+}
+
+///|
+test "transparent accept reclaims a released TIME-WAIT slot on a full table" {
+  let client = make_stack(Config::default())
+  let server = make_stack(Config::{ ..Config::default(), tcp_connections: 1 })
+  let (c, s) = establish(client, server, nth_flow(1))
+  // The server closes first, so its side ends in TIME-WAIT.
+  close_pair(server, client, s, c, 30L)
+  let blocked = client.connect(nth_flow(2), 40L)
+  debug_assert(blocked is Ok(_), "client has free slots")
+  let _ = move_packets(client, server, 40L)
+  debug_assert(server.poll(40L).length() == 0, "owned unread TIME-WAIT keeps the only slot")
+  debug_assert(server.read(s, 1) == ReadResult::Eof, "server reads EOF")
+  let _ = client.poll(1040L)
+  let _ = client.poll(3040L)
+  let mut accepted = false
+  let mut now = 3040L
+  while !accepted && now < 40000L {
+    let _ = move_packets(client, server, now)
+    let _ = move_packets(server, client, now)
+    match server.accept() {
+      Some(stream) => accepted = stream.handle != s
+      None => ()
+    }
+    now += 100L
+  }
+  debug_assert(accepted && server.tcp_info(s) == None, "SYN retry reused the reclaimed slot")
 }
