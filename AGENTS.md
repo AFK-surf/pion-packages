@@ -73,6 +73,7 @@ scripts/verify.sh       # 统一快检脚本（fmt / check / test / git status�
 scripts/bench_compare.py# 零依赖 Python 3 头对头基准与 SHA-256 校验框架
 scripts/gen_catalog.py  # 零依赖 Python 3 catalog.json 生成 / 校验与 skill 速查表输出
 scripts/check_fixture_budget.py # 包内测试夹具体积预算门禁
+scripts/check_path_deps.py      # 包清单同仓依赖一律 `{ path = "../<pkg>" }`，禁 `workspace = true`（否则下游根 pin 统一失效）
 scripts/check_folio_deps.py     # Folio 包组依赖方向与零 invar / 零仓外依赖门禁
 scripts/check_folio_red.sh      # Folio red 测试门禁（判定逻辑 scripts/folio_red_verdict.py，ID 清单 scripts/folio_red_expected.txt）
 ```
