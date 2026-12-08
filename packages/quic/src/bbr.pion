@@ -1,0 +1,442 @@
+///| BBRv1 congestion controller in integer arithmetic: bandwidth in bytes/s, windows in bytes, time in microseconds.
+
+///| Maximum bottleneck bandwidth tracked (1 TB/s), keeping bandwidth-delay and gain products in Int64 range.
+let bbr_max_bw_bps : Int64 = 1000000000000L
+
+///| Largest congestion window BBR targets (1 GiB).
+let bbr_max_window : Int64 = 1073741824L
+
+///| Maximum RTT used in BDP and pre-sample pacing arithmetic (60 s).
+let bbr_max_rtt_us : Int64 = 60000000L
+
+///| Startup and Drain pacing gain factor (2 / ln(2) ~= 2.885).
+let bbr_high_gain_num : Int64 = 2885L
+let bbr_high_gain_den : Int64 = 1000L
+
+///| Length of the windowed max-bandwidth filter in packet-timed round trips.
+let bbr_bw_window_rounds : Int64 = 10L
+
+///| Expiration window for the minimum-RTT (RTprop) filter (10 s).
+let bbr_min_rtt_win_us : Int64 = 10000000L
+
+///| Minimum time spent with in-flight at 4 * MTU during ProbeRTT (200 ms).
+let bbr_probe_rtt_duration_us : Int64 = 200000L
+
+///| BBRv1 operating mode.
+pub enum BbrMode {
+  Startup
+  Drain
+  ProbeBw
+  ProbeRtt
+}
+
+///| Integer delivery rate in bytes/s from a batch sample, clamping interval to at least 1 ms (clock granularity).
+#verify
+fn bbr_bandwidth_bps(delivered_delta : Int64, interval_us : Int64) -> Int64 {
+  if delivered_delta <= 0L { return 0L }
+  let dt = max_i64(interval_us, 1000L)
+  let d = min_i64(delivered_delta, 9000000000000L)
+  min_i64(d * 1000000L / dt, bbr_max_bw_bps)
+}
+
+///| Validate a batch delivery-rate sample: after the first valid bandwidth sample, filter sub-min-RTT
+///| bursts and ACK-compression intervals under the 1 ms host clock.
+#verify
+fn bbr_sample_valid(btl_bw : Int64, min_rtt_us : Int64, delivered_delta : Int64, interval_us : Int64) -> Bool {
+  if delivered_delta <= 0L || interval_us <= 0L { return false }
+  if btl_bw > 0L && min_rtt_us > 0L && interval_us < min_rtt_us { return false }
+  true
+}
+
+///| Exact integer bandwidth-delay product in bytes without intermediate Int64 overflow.
+#verify
+fn bbr_bdp_bytes(btl_bw_bps : Int64, min_rtt_us : Int64) -> Int64 {
+  if btl_bw_bps <= 0L || min_rtt_us <= 0L { return 0L }
+  let bw = min_i64(btl_bw_bps, bbr_max_bw_bps)
+  let rtt = min_i64(min_rtt_us, bbr_max_rtt_us)
+  let bdp = (bw / 1000000L) * rtt + (bw % 1000000L) * rtt / 1000000L
+  min_i64(bdp, bbr_max_window)
+}
+
+///| Target bytes in flight for a given gain ratio, floored at 4 * MTU.
+#verify
+fn bbr_inflight_bytes(btl_bw_bps : Int64, min_rtt_us : Int64, gain_num : Int64, gain_den : Int64, mtu : Int64) -> Int64 {
+  let floor = 4L * mtu
+  let bdp = bbr_bdp_bytes(btl_bw_bps, min_rtt_us)
+  if bdp <= 0L || gain_num <= 0L || gain_den <= 0L { return floor }
+  let g_num = min_i64(gain_num, 10000L)
+  let g_den = min_i64(gain_den, 10000L)
+  min_i64(max_i64(floor, bdp * g_num / g_den), bbr_max_window)
+}
+
+///| BBRv1 target congestion window: max(4 * mtu, bdp * cwnd_gain + 3 * mtu).
+#verify
+fn bbr_target_cwnd(bdp : Int64, cwnd_gain_num : Int64, cwnd_gain_den : Int64, mtu : Int64) -> Int64 {
+  let floor = 4L * mtu
+  if bdp <= 0L || cwnd_gain_num <= 0L || cwnd_gain_den <= 0L { return floor }
+  let clamped = min_i64(bdp, bbr_max_window)
+  let g_num = min_i64(cwnd_gain_num, 10000L)
+  let g_den = min_i64(cwnd_gain_den, 10000L)
+  min_i64(max_i64(floor, clamped * g_num / g_den + 3L * mtu), bbr_max_window)
+}
+
+///| Pacing gain rational (num, den) for the current BBRv1 mode and 8-phase ProbeBW cycle.
+#verify
+fn bbr_pacing_gain(mode : BbrMode, cycle_index : Int) -> (Int64, Int64) {
+  match mode {
+    BbrMode::Startup => (bbr_high_gain_num, bbr_high_gain_den)
+    BbrMode::Drain => (bbr_high_gain_den, bbr_high_gain_num)
+    BbrMode::ProbeBw =>
+    if cycle_index == 0 { (5L, 4L) }
+    else if cycle_index == 1 { (3L, 4L) }
+    else { (1L, 1L) }
+    BbrMode::ProbeRtt => (1L, 1L)
+  }
+}
+
+///| BBRv1 pacing delay decoupled from cwnd: uses btl_bw * pacing_gain when available,
+///| falling back to (initial_window / smoothed_rtt) * pacing_gain before the first sample.
+#verify
+fn bbr_pacing_delay_us(
+  bytes : Int64,
+  btl_bw_bps : Int64,
+  gain_num : Int64,
+  gain_den : Int64,
+  init_window : Int64,
+  smoothed_rtt_us : Int64,
+) -> Int64 {
+  if bytes <= 0L { return 0L }
+  let b = min_i64(bytes, 1000000L)
+  let g_num = min_i64(max_i64(gain_num, 1L), 10000L)
+  let g_den = min_i64(max_i64(gain_den, 1L), 10000L)
+  let delay = if btl_bw_bps > 0L {
+    let bw = min_i64(btl_bw_bps, bbr_max_bw_bps)
+    b * 1000000L * g_den / max_i64(1L, bw * g_num)
+  } else {
+    let rtt = min_i64(max_i64(smoothed_rtt_us, 1000L), bbr_max_rtt_us)
+    let iw = min_i64(max_i64(init_window, 1200L), bbr_max_window)
+    b * rtt * g_den / max_i64(1L, iw * g_num)
+  }
+  min_i64(max_i64(1L, delay), recovery_time_max)
+}
+
+///| True when bottleneck bandwidth grew by at least 25% (>= 5/4) over the Startup baseline.
+#verify
+fn bbr_full_bw_grown(btl_bw : Int64, full_bw : Int64) -> Bool {
+  let bw = min_i64(max_i64(btl_bw, 0L), bbr_max_bw_bps)
+  let base = min_i64(max_i64(full_bw, 0L), bbr_max_bw_bps)
+  if base <= 0L { return bw > 0L }
+  bw * 4L >= base * 5L
+}
+
+val struct BwSlot {
+  round : Int64
+  bw_bps : Int64
+}
+
+///| BBRv1 congestion controller, constructed directly or via `QuicClient::with_bbr`.
+pub struct Bbr {
+  priv mtu : Int64
+  priv mut mode : BbrMode
+  priv mut window : Int64
+  priv mut prior_cwnd : Int64
+  priv mut in_flight : Int64
+  priv mut btl_bw : Int64
+  priv bw_slots : Array[BwSlot]
+  priv mut min_rtt_us : Int64
+  priv mut min_rtt_stamp_us : Int64
+  priv mut round_count : Int64
+  priv mut next_round_delivered : Int64
+  priv mut filled_pipe : Bool
+  priv mut full_bw : Int64
+  priv mut full_bw_cnt : Int
+  priv mut cycle_index : Int
+  priv mut cycle_stamp_us : Int64
+  priv mut probe_rtt_done_stamp_us : Int64
+  priv mut probe_rtt_round_done : Bool
+}
+
+fn empty_bw_slots() -> Array[BwSlot] {
+  let empty = BwSlot::{ round: -1L, bw_bps: 0L }
+  [empty, empty, empty, empty, empty, empty, empty, empty, empty, empty]
+}
+
+pub fn Bbr::new(max_datagram_size : Int64) -> Bbr {
+  let mtu = min_i64(max_i64(1200L, max_datagram_size), 65527L)
+  Bbr::{
+    mtu: mtu,
+    mode: BbrMode::Startup,
+    window: initial_window(mtu),
+    prior_cwnd: 0L,
+    in_flight: 0L,
+    btl_bw: 0L,
+    bw_slots: empty_bw_slots(),
+    min_rtt_us: 0L,
+    min_rtt_stamp_us: -1L,
+    round_count: 0L,
+    next_round_delivered: 0L,
+    filled_pipe: false,
+    full_bw: 0L,
+    full_bw_cnt: 0,
+    cycle_index: 0,
+    cycle_stamp_us: -1L,
+    probe_rtt_done_stamp_us: -1L,
+    probe_rtt_round_done: false,
+  }
+}
+
+pub fn Bbr::mode(self : Bbr) -> BbrMode {
+  self.mode
+}
+
+pub fn Bbr::btl_bw_bps(self : Bbr) -> Int64 {
+  self.btl_bw
+}
+
+pub fn Bbr::min_rtt_us(self : Bbr) -> Int64 {
+  self.min_rtt_us
+}
+
+pub fn Bbr::in_flight_bytes(self : Bbr) -> Int64 {
+  self.in_flight
+}
+
+fn Bbr::is_probe_rtt(self : Bbr) -> Bool {
+  self.mode is BbrMode::ProbeRtt
+}
+
+fn Bbr::reset_bw_filter(self : Bbr) -> Unit {
+  let empty = BwSlot::{ round: -1L, bw_bps: 0L }
+  for i in 0..<self.bw_slots.length() {
+    self.bw_slots[i] = empty
+  }
+  self.btl_bw = 0L
+}
+
+fn Bbr::update_bw_filter(self : Bbr, bw_bps : Int64) -> Unit {
+  let idx = (self.round_count % bbr_bw_window_rounds).to_int()
+  let cur = self.bw_slots[idx]
+  if cur.round == self.round_count {
+    if bw_bps > cur.bw_bps {
+      self.bw_slots[idx] = BwSlot::{ round: self.round_count, bw_bps: bw_bps }
+    }
+  } else {
+    self.bw_slots[idx] = BwSlot::{ round: self.round_count, bw_bps: bw_bps }
+  }
+  let mut best = 0L
+  for i in 0..<self.bw_slots.length() {
+    let slot = self.bw_slots[i]
+    if slot.round >= 0L && self.round_count - slot.round < bbr_bw_window_rounds && slot.bw_bps > best {
+      best = slot.bw_bps
+    }
+  }
+  self.btl_bw = best
+}
+
+fn Bbr::enter_probe_bw(self : Bbr, now_us : Int64) -> Unit {
+  self.mode = BbrMode::ProbeBw
+  self.cycle_index = 0
+  self.cycle_stamp_us = now_us
+}
+
+fn Bbr::advance_probe_bw_cycle(self : Bbr, now_us : Int64, prior_in_flight : Int64, had_loss : Bool) -> Unit {
+  if self.min_rtt_us <= 0L { return }
+  if self.cycle_stamp_us < 0L {
+    self.cycle_stamp_us = now_us
+    return
+  }
+  let full_length = now_us - self.cycle_stamp_us >= self.min_rtt_us
+  let advance = if self.cycle_index == 0 {
+    let target_up = bbr_inflight_bytes(self.btl_bw, self.min_rtt_us, 5L, 4L, self.mtu)
+    full_length && (had_loss || prior_in_flight >= target_up)
+  } else if self.cycle_index == 1 {
+    let target_cruise = bbr_inflight_bytes(self.btl_bw, self.min_rtt_us, 1L, 1L, self.mtu)
+    full_length || self.in_flight <= target_cruise
+  } else {
+    full_length
+  }
+  if advance {
+    self.cycle_index = (self.cycle_index + 1) % 8
+    self.cycle_stamp_us = now_us
+  }
+}
+
+fn Bbr::set_cwnd(self : Bbr, delivered : Int64, acked_bytes : Int64) -> Unit {
+  let min_cwnd = 4L * self.mtu
+  if self.mode is BbrMode::ProbeRtt {
+    self.window = min_cwnd
+    return
+  }
+  if self.btl_bw <= 0L || self.min_rtt_us <= 0L {
+    return
+  }
+  let bdp = bbr_bdp_bytes(self.btl_bw, self.min_rtt_us)
+  let target = bbr_target_cwnd(bdp, 2L, 1L, self.mtu)
+  let acked = max_i64(0L, min_i64(acked_bytes, bbr_max_window))
+  if self.filled_pipe {
+    self.window = min_i64(self.window + acked, target)
+  } else if self.window < target || delivered < initial_window(self.mtu) {
+    self.window = min_i64(self.window + acked, bbr_max_window)
+  }
+  self.window = max_i64(self.window, min_cwnd)
+}
+
+///| Seed or lower min_rtt from non-1-RTT spaces without generating a bandwidth sample.
+fn Bbr::on_rtt_sample(self : Bbr, rtt_us : Int64, now_us : Int64) -> Unit {
+  if rtt_us <= 0L { return }
+  if self.min_rtt_us == 0L || rtt_us <= self.min_rtt_us {
+    self.min_rtt_us = rtt_us
+    self.min_rtt_stamp_us = now_us
+  }
+}
+
+///| Process one batch delivery-rate sample from a 1-RTT ACK.
+fn Bbr::on_delivery_sample(
+  self : Bbr,
+  delivered : Int64,
+  prior_delivered : Int64,
+  delivered_delta : Int64,
+  acked_bytes : Int64,
+  interval_us : Int64,
+  rtt_us : Int64,
+  now_us : Int64,
+  is_app_limited : Bool,
+  had_loss : Bool,
+) -> Unit {
+  let prior_in_flight = self.in_flight + acked_bytes
+
+  let mut round_start = false
+  if prior_delivered >= self.next_round_delivered {
+    self.next_round_delivered = delivered
+    self.round_count = self.round_count + 1L
+    round_start = true
+  }
+
+  let min_rtt_expired = self.min_rtt_stamp_us >= 0L && now_us - self.min_rtt_stamp_us > bbr_min_rtt_win_us
+  if rtt_us > 0L && (self.min_rtt_us == 0L || rtt_us <= self.min_rtt_us || min_rtt_expired) {
+    self.min_rtt_us = rtt_us
+    self.min_rtt_stamp_us = now_us
+  }
+
+  let valid = bbr_sample_valid(self.btl_bw, self.min_rtt_us, delivered_delta, interval_us)
+  let sample_app_limited = is_app_limited || self.mode is BbrMode::ProbeRtt
+  if valid {
+    let bw = bbr_bandwidth_bps(delivered_delta, interval_us)
+    if bw > 0L && (!sample_app_limited || bw >= self.btl_bw) {
+      self.update_bw_filter(bw)
+    }
+  }
+
+  if self.mode is BbrMode::ProbeBw {
+    self.advance_probe_bw_cycle(now_us, prior_in_flight, had_loss)
+  }
+
+  if !self.filled_pipe && round_start && !sample_app_limited && valid {
+    if bbr_full_bw_grown(self.btl_bw, self.full_bw) {
+      self.full_bw = self.btl_bw
+      self.full_bw_cnt = 0
+    } else {
+      self.full_bw_cnt = self.full_bw_cnt + 1
+      if self.full_bw_cnt >= 3 {
+        self.filled_pipe = true
+        if self.mode is BbrMode::Startup {
+          self.mode = BbrMode::Drain
+        }
+      }
+    }
+  }
+
+  if self.mode is BbrMode::Drain {
+    let target_inflight = bbr_inflight_bytes(self.btl_bw, self.min_rtt_us, 1L, 1L, self.mtu)
+    if self.in_flight <= target_inflight {
+      self.enter_probe_bw(now_us)
+    }
+  }
+
+  if min_rtt_expired && !(self.mode is BbrMode::ProbeRtt) {
+    self.prior_cwnd = max_i64(self.prior_cwnd, self.window)
+    self.mode = BbrMode::ProbeRtt
+    self.probe_rtt_done_stamp_us = -1L
+    self.probe_rtt_round_done = false
+  }
+
+  if self.mode is BbrMode::ProbeRtt {
+    let min_cwnd = 4L * self.mtu
+    if self.probe_rtt_done_stamp_us < 0L {
+      if self.in_flight <= min_cwnd {
+        self.probe_rtt_done_stamp_us = now_us + bbr_probe_rtt_duration_us
+        self.probe_rtt_round_done = false
+        self.next_round_delivered = delivered
+      }
+    } else {
+      if round_start { self.probe_rtt_round_done = true }
+      if self.probe_rtt_round_done && now_us >= self.probe_rtt_done_stamp_us {
+        self.min_rtt_stamp_us = now_us
+        self.window = max_i64(self.window, self.prior_cwnd)
+        self.prior_cwnd = 0L
+        self.probe_rtt_done_stamp_us = -1L
+        self.probe_rtt_round_done = false
+        if self.filled_pipe {
+          self.enter_probe_bw(now_us)
+        } else {
+          self.mode = BbrMode::Startup
+        }
+      }
+    }
+  }
+
+  self.set_cwnd(delivered, acked_bytes)
+}
+
+impl CongestionControl for Bbr {
+  fn on_packet_sent(self : Bbr, bytes : Int64, sent_us : Int64, has_more_data : Bool) -> Unit {
+    let _ = sent_us
+    let _ = has_more_data
+    self.in_flight = self.in_flight + bytes
+  }
+
+  fn on_packet_acked(self : Bbr, bytes : Int64, sent_us : Int64) -> Unit {
+    let _ = sent_us
+    self.in_flight = self.in_flight - bytes
+  }
+
+  fn on_packet_lost(self : Bbr, bytes : Int64, sent_us : Int64, now_us : Int64) -> Unit {
+    let _ = sent_us
+    let _ = now_us
+    self.in_flight = self.in_flight - bytes
+  }
+
+  fn on_packet_discarded(self : Bbr, bytes : Int64) -> Unit {
+    self.in_flight = self.in_flight - bytes
+  }
+
+  fn on_persistent_congestion(self : Bbr) -> Unit {
+    self.mode = BbrMode::Startup
+    self.window = 4L * self.mtu
+    self.prior_cwnd = 0L
+    self.reset_bw_filter()
+    self.min_rtt_us = 0L
+    self.min_rtt_stamp_us = -1L
+    self.next_round_delivered = 0L
+    self.filled_pipe = false
+    self.full_bw = 0L
+    self.full_bw_cnt = 0
+    self.cycle_index = 0
+    self.cycle_stamp_us = -1L
+    self.probe_rtt_done_stamp_us = -1L
+    self.probe_rtt_round_done = false
+  }
+
+  fn can_send(self : Bbr, bytes : Int64) -> Bool {
+    bytes <= self.window - self.in_flight
+  }
+
+  fn cwnd_bytes(self : Bbr) -> Int64 {
+    self.window
+  }
+
+  fn pacing_delay_us(self : Bbr, bytes : Int64, smoothed_rtt_us : Int64) -> Int64 {
+    let (gain_num, gain_den) = bbr_pacing_gain(self.mode, self.cycle_index)
+    bbr_pacing_delay_us(bytes, self.btl_bw, gain_num, gain_den, initial_window(self.mtu), smoothed_rtt_us)
+  }
+}
