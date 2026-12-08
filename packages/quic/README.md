@@ -3,16 +3,19 @@
 A pure-Pion, Sans-IO QUIC v1 client for a single UDP path. The package implements
 packet protection and TLS 1.3 integration (RFC 9001), client connection and stream
 state (RFC 9000), loss recovery (RFC 9002), CUBIC congestion control (RFC 9438,
-the default; RFC 9002 NewReno remains available), and unreliable datagrams
-(RFC 9221). Both controllers grow the window only while it limits sending
-(RFC 9002 §7.8), and the sender paces 1-RTT packets with at most ten sent back to
-back after idle.
+the default; RFC 9002 NewReno and integer BBRv1 with batch delivery-rate sampling
+are also available), and unreliable datagrams
+(RFC 9221). Loss-based controllers grow the window only while it limits sending
+(RFC 9002 §7.8), BBRv1 paces directly from its bottleneck-bandwidth estimate,
+and the sender paces 1-RTT packets with at most ten sent back to back after idle.
 
 ## Driving the connection
 
 - Construct `QuicClient` with a TLS configuration, fresh entropy, local transport
-  parameters, and independently generated connection IDs. For custom congestion
-  control, pass a fresh `dyn CongestionControl` to `with_congestion_control`.
+  parameters, and independently generated connection IDs. Use `with_bbr` to enable
+  the BBRv1 controller with batch delivery-rate sampling (defaulting the stream
+  send buffer to 2 MiB; `set_send_buffer_limit` adjusts it for any controller),
+  or pass a fresh `dyn CongestionControl` to `with_congestion_control`.
 - Call `start(now_ms)` and send each `SendDatagram` over the existing UDP path.
   Pass each received UDP payload to `receive(data, now_ms)`. Answer
   `VerifyChain` via `resume_verify` when the TLS configuration delegates
