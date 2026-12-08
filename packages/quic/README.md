@@ -30,6 +30,8 @@ state (RFC 9000), loss recovery and NewReno (RFC 9002), and unreliable datagrams
   (RFC 8446 §7.5). See the [TLS exporter API](../tls13/README.md#exporting-keying-material)
   for argument limits and context semantics. `write_stream` returns the accepted prefix length and queues FIN only if it
   accepted all supplied bytes. Retry an unaccepted suffix after `Writable`.
+  `write_stream_slice(id, data, start, length, fin)` does the same for
+  `data[start, start + length)` and copies only the accepted bytes.
   Receiving `StreamData` releases receive credit as the bytes are handed to the
   application, unless `defer_receive_credit` was called before `start`: then the
   stream and connection windows reopen only as `release_stream_credit` returns
@@ -39,7 +41,10 @@ state (RFC 9000), loss recovery and NewReno (RFC 9002), and unreliable datagrams
 - `send_datagram` queues one message within the negotiated frame limit and the
   current `max_datagram_size()` packet budget (`None` until the handshake
   completes or when the peer does not enable DATAGRAM). DATAGRAM delivery is
-  independent of stream flow control.
+  independent of stream flow control. At most 64 datagrams wait in the send
+  queue; `datagram_room()` reports how many more `send_datagram` calls would be
+  accepted now (0 when DATAGRAM is unavailable), so a tunnel can apply
+  backpressure before taking packets from its source.
   `HandshakeConfirmed` marks the end of Handshake key use. `update_keys` is
   available after a packet from the current 1-RTT transmit phase is acknowledged.
 - Process the output of `close` to send an application CONNECTION_CLOSE.
