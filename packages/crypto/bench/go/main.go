@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"os"
 
+	"github.com/gtank/ristretto255"
 	"golang.org/x/crypto/blake2s"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/nacl/box"
@@ -661,8 +662,79 @@ func main() {
 		os.Exit(benchAes256CbcEnc())
 	case "aes256_cbc_dec":
 		os.Exit(benchAes256CbcDec())
+	case "ristretto255":
+		os.Exit(benchRistretto255())
 	default:
-		fmt.Println("usage: crypto_bench_go [sha256|sha512|hmac256|ed25519|x25519|hkdf256|chacha20|p256|aes256gcm|aes256gcm_small|p256_ecdh|p256_validate|pbkdf2_sha256|scrypt|blake2s|secretbox|nacl_box|xchacha20|aes256gcm_key_inplace|rsa_pss|p384_ecdh]")
+		fmt.Println("usage: crypto_bench_go [sha256|sha512|hmac256|ed25519|x25519|hkdf256|chacha20|p256|aes256gcm|aes256gcm_small|p256_ecdh|p256_validate|pbkdf2_sha256|scrypt|blake2s|secretbox|nacl_box|xchacha20|aes256gcm_key_inplace|rsa_pss|p384_ecdh|aes256_cbc_enc|aes256_cbc_dec|ristretto255]")
 		os.Exit(1)
 	}
+}
+
+// expandMessageXmdSha512 is RFC 9380 §5.3.1 expand_message_xmd with SHA-512 (the Go standard library has none).
+func expandMessageXmdSha512(msg, dst []byte, n int) []byte {
+	if len(dst) > 255 {
+		h := sha512.Sum512(append([]byte("H2C-OVERSIZE-DST-"), dst...))
+		dst = h[:]
+	}
+	dstPrime := append(append([]byte{}, dst...), byte(len(dst)))
+	ell := (n + 63) / 64
+	h := sha512.New()
+	h.Write(make([]byte, 128))
+	h.Write(msg)
+	h.Write([]byte{byte(n >> 8), byte(n), 0})
+	h.Write(dstPrime)
+	b0 := h.Sum(nil)
+	out := make([]byte, 0, ell*64)
+	prev := make([]byte, 64)
+	mixed := make([]byte, 64)
+	for i := 1; i <= ell; i++ {
+		for j := range mixed {
+			mixed[j] = b0[j] ^ prev[j]
+		}
+		h.Reset()
+		h.Write(mixed)
+		h.Write([]byte{byte(i)})
+		h.Write(dstPrime)
+		prev = h.Sum(nil)
+		out = append(out, prev...)
+	}
+	return out[:n]
+}
+
+// benchRistretto255 mirrors the Pion `ristretto255` mode with github.com/gtank/ristretto255 (filippo.io/edwards25519):
+// hash_to_ristretto255, a wide scalar reduction, constant-time [k]P and [k]B, encode, decode, add.
+func benchRistretto255() int {
+	dst := []byte("crypto-bench-ristretto255")
+	msg := makeBuf(64)
+	h := sha256.New()
+	okCount := 0
+	for i := 0; i < 200; i++ {
+		msg[0] = byte(i & 0xFF)
+		msg[1] = byte((i >> 8) & 0xFF)
+		p, err := ristretto255.NewIdentityElement().SetUniformBytes(expandMessageXmdSha512(msg, dst, 64))
+		if err != nil {
+			return 1
+		}
+		wide := sha512.Sum512(msg)
+		k, err := ristretto255.NewScalar().SetUniformBytes(wide[:])
+		if err != nil {
+			return 2
+		}
+		q := ristretto255.NewIdentityElement().ScalarMult(k, p)
+		r := ristretto255.NewIdentityElement().ScalarBaseMult(k)
+		enc := q.Bytes()
+		d, err := ristretto255.NewIdentityElement().SetCanonicalBytes(enc)
+		if err == nil {
+			okCount++
+			h.Write(enc)
+			h.Write(r.Bytes())
+			h.Write(ristretto255.NewIdentityElement().Add(d, r).Bytes())
+		}
+	}
+	fmt.Printf("ristretto255_ok=%d\n", okCount)
+	fmt.Printf("ristretto255_sha256=%s\n", hex.EncodeToString(h.Sum(nil)))
+	if okCount == 200 {
+		return 0
+	}
+	return 5
 }

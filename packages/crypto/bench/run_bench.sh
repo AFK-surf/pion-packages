@@ -1,6 +1,6 @@
 #!/bin/sh
 # 4-mode wasm_smoke parity check and head-to-head benchmark runner for packages/crypto:
-# Pure Pion (Native --release) vs Go stdlib (+ golang.org/x/crypto/chacha20poly1305).
+# Pure Pion (Native --release) vs Go stdlib (+ golang.org/x/crypto, and github.com/gtank/ristretto255 for ristretto255).
 # All build artifacts are isolated in /tmp/pion-crypto-bench (zero worktree pollution).
 set -eu
 
@@ -281,3 +281,13 @@ python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --baseline go_stdlib \
   --warmup 1 --rounds 5 --bytes 819200 \
   --md-out "$OUT_DIR/bench_aes256_cbc_dec.md" --json-out "$OUT_DIR/bench_aes256_cbc_dec.json"
+
+echo ""
+echo "=== BENCH 24: ristretto255 CPace-shaped round (200 x hash_to_group + reduce_64 + [k]P + [k]B + encode/decode/add) ==="
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "Crypto Bench 24: ristretto255 round (200 ops)" \
+  --impl "pion=$BIN_DIR/pion_crypto_bench ristretto255" \
+  --impl "go_gtank=$BIN_DIR/go_crypto_bench ristretto255" \
+  --baseline go_gtank \
+  --warmup 1 --rounds 5 --ops 200 \
+  --md-out "$OUT_DIR/bench_ristretto255.md" --json-out "$OUT_DIR/bench_ristretto255.json"
