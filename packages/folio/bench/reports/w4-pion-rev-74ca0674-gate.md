@@ -33,9 +33,11 @@ Reference baselines:
 
 Replaced startup Base64 dictionary decoding, top-level eager LUT initialization, and runtime LUT generators (`build_rev8`, `make_fixed_int`, `build_cmd_insert_lut`, `build_cmd_copy_lut`, `build_dict_offsets`, `build_init_mtf_words`; note `Mutex` had already been dropped on parent `150b768d` in `#115`) with compile-time static `.rodata` `ImmBytes` / `ImmArray` tables generated and checked by `packages/brotli/scripts/gen_tables.py --check` (`tables.pion` `1,142,813 B`; `static_dict` `122,784 B` SHA-256 `20e42eb1b511c21806d4d227d07e5dd06877d8ce7b3a817f378f313653f35c70`; `static_context_lut` `2,048 B` SHA-256 `0e4abc034ef46244934d117f15876cd477d0fb2ac94a023093338e72e37f7ad9`).
 - `wasm_smoke` SSA verification: `57` `$__pion_imm_` line matches (`38` distinct immortal symbols), `0` `call $pion_arr_copy`, zero brotli/`Imm` runtime init inside `pion_init_consts`.
-- **Decode benchmarks & true-parent compiler trade-off disclosure (`linux-x86_64`, pinned core)**:
-  - Within the same new toolchain (`74ca0674` / `b712be1f`), the static tables themselves are neutral-to-faster on 512 small packets (`0.9899× / 1.0026×`, zero table regression), speed up cold single-packet, Web 2 MiB, and WOFF2 1 MiB across the board, and cut `pdf-worker.wasm` by `-35.2 KB` raw / `-30.5 KB` `brotli -11`.
-  - Against the true parent baseline (`150b768d + a2532568`) on an isolated single core, the compiler upgrade alone shows a `+1.86% / +2.83%` regression on the 512-packet batch (`1.0186× [1.0138, 1.0228]` @ 10 batches / `1.0283× [1.0258, 1.0306]` @ 90 batches). **Project decision**: accepted as a quantified trade-off in exchange for `-89%` Wasm `Instance+ABI` startup (`8.6305× -> 0.8546×`), `-23.75%` M5 Max native total time, `-11.2%` Linux native geomean, and `-29 KB` `brotli -11` worker size; recorded and fed back upstream.
+- **Decode benchmarks & true-parent 512 small-packet attribution (`linux-x86_64`, isolated core)**:
+  - Three-way attribution on the 512 small-packet workload (`10 batches` / `90 batches`):
+    - Parent code + swapped compiler/runtime only (`control/base`): **`1.0279×`** (`10` batches) / **`1.0256×`** (`90` batches).
+    - New toolchain + swapped static tables only (`head/control`): **`0.9899×`** / **`1.0026×`** (zero table regression, plus `-35.2 KB` raw and **`-30,454 B`** `brotli -11` on `pdf-worker.wasm`, and speedups across cold single-packet, Web 2 MiB, and WOFF2 1 MiB).
+    - Final combined vs true parent (`head/base`, `150b768d + a2532568`): **`1.0186× [1.0138, 1.0228]`** (`10` batches) / **`1.0283× [1.0258, 1.0306]`** (`90` batches). **Project decision**: accepted as a quantified trade-off in exchange for W1 `Instance+ABI` `8.6305× -> 0.8546×` (`-90.10%` vs Rust; Folio `114.596 -> 13.305 ms`, `-88.39%`), `-23.75%` M5 Max native total time, `-11.2%` Linux native geomean, and **`-26,614 B`** `brotli -11` (`a253` `915,162 B` -> `74ca` `Binaryen 123` `888,548 B`; same-toolchain static table swap **`-30,454 B`**); recorded and fed back upstream.
 - **Same-toolchain decode benchmarks on `linux-x86_64`** (pinned core, `pion @ 74ca0674` staticized vs `150b768d` base, identical decoded SHA-256 across `pion_static`, `pion_base`, `rust_brotli`, `c_brotlidec`):
 
 | Workload | `pion_static` | `pion_base` | vs `pion_base` | `rust_brotli` | `c_brotlidec` |
@@ -50,20 +52,20 @@ Replaced startup Base64 dictionary decoding, top-level eager LUT initialization,
 
 ## 3. Wasm32 Binary Size, Startup Breakdown & W1 18-Cell (`pdf-worker.wasm`)
 
-### 3.1 Binary Size & Section Ledger (`wasm-opt -Oz`, Binaryen `123`)
+### 3.1 Binary Size & Section Ledger (`wasm-opt -Oz`)
 
 | Artifact | Raw bytes | `gzip -9n` (GNU) | `brotli -11` | Code bytes / fns | Data bytes / segs |
 |---|---:|---:|---:|---:|---:|
 | **Frozen Rust** (`ci-pdf-worker.wasm`) | `3,101,793 B` | `1,489,246 B` | `1,243,890 B` | `1,916,695 B` / `4,084` | `1,178,033 B` / `1,451` active |
 | `pion@a2532568` (Track L) | `2,028,597 B` (`-34.60%`) | `1,032,359 B` (`-30.68%`) | `915,162 B` (`-26.43%`) | — | — |
-| `pion@74ca0674` (`a6cebd44` bench snapshot) | `2,022,448 B` (`-34.80%`) | `1,024,170 B` (`-31.23%`) | `888,548 B` (`-28.57%`) | `955,495 B` / `1,386` | `1,062,843 B` / `90` active |
-| **`pion@b712be1f` (`500bda19` final CI)** | **`2,022,201 B` (`-34.81%`)** | **`1,023,450 B` (`-31.28%`)** | **`888,716 B` (`-28.55%`)** | `1,385` fns | **`90` active** |
+| `pion@74ca0674` (`Binaryen 123`, SHA `a6cebd44…`) | `2,022,448 B` (`-34.80%`) | `1,024,170 B` (`-31.23%`) | `888,548 B` (`-28.57%`) | `955,495 B` / `1,386` | `1,062,843 B` / `90` active |
+| **`pion@b712be1f` (`Binaryen 125`, SHA `49224295…`)** | **`2,022,201 B` (`-34.81%`)** | **`1,023,450 B` (`-31.28%`)** | **`888,716 B` (`-28.55%`)** | `1,385` fns | **`90` active** |
 
-*(Both `74ca0674` snapshot and `b712be1f` final CI (`500bda19`) retain `90` active data segments. On the `74ca0674` snapshot, Python `gzip.compress(..., compresslevel=9, mtime=0)` yields `1,022,315 B` vs Rust `1,488,844 B`, `-31.33%`.)*
+*(Both snapshots retain `90` active data segments. Under fixed `Binaryen 125`, `pion@74ca0674` and `pion@b712be1f` produce byte-identical `pdf-worker.wasm` (`SHA 49224295…`). Compared against `pion@a2532568`, the `74ca0674` `Binaryen 123` snapshot cuts `brotli -11` by **`-26,614 B`** (`915,162 -> 888,548 B`); same-toolchain static table swap cuts **`-30,454 B`** (`919,002 -> 888,548 B`). On `a6cebd44…`, Python `gzip.compress(..., compresslevel=9, mtime=0)` yields `1,022,315 B` vs Rust `1,488,844 B`, `-31.33%`.)*
 
 ### 3.2 Fresh-Process Startup Breakdown (`vector_paths p0@256`, pinned core, 2 warmup + 20 rounds)
 
-Eliminating `init_consts` table reconstruction (`#513`) reduced `aa_timing.py`'s combined **`instantiate + first abi_version`** from **`8.6305×`** (`a253`) to **`0.8546×`** (`-89%`). In the isolated 20-round fresh-process breakdown splitting those calls, pure `new WebAssembly.Instance` (`instantiate`) is **`0.9313×`** and `abi_version` alone is **`0.2283×`** vs Rust:
+Eliminating `init_consts` table reconstruction (`#513`) brings isolated pure `new WebAssembly.Instance` (`instantiate`) down to **`0.9313×`** (`1.230 vs 1.320 ms`) and `abi_version` alone down to **`0.2283×`** (`0.022 vs 0.095 ms`) vs Rust (see §3.3 for W1 paired `instantiate + first abi_version`: `8.6305× -> 0.8546×`, `-90.10%` relative to Rust / Folio `114.596 -> 13.305 ms`, `-88.39%`):
 
 | Phase (20-round median) | Folio `74ca0674` | Frozen Rust | Ratio (`Folio / Rust`) |
 |---|---:|---:|---:|
@@ -82,7 +84,7 @@ Eliminating `init_consts` table reconstruction (`#513`) reduced `aa_timing.py`'s
 - **`default` tier** ([`w4-74ca0674-w1-wasm-default.tsv.gz`](./w4-74ca0674-w1-wasm-default.tsv.gz)):
   - **Bucket sum (`ALL all`)**: **`0.9236x [0.9039, 0.9438]`** (`p50 = 1,589.0 ms`, `p95 = 1,607.4 ms`, improved from `a253` `0.9304x`).
   - **Cold render0 (`ALL all`, `render` iter 0 only)**: **`0.8100x [0.7887, 0.8319]`**; **full cold-start phase sum** (`compile + Instance+ABI + copy_in + open + copy0 + render0`): **`0.8275×`**.
-  - **Wasm compile (`ALL all`)**: `0.5642x [0.5397, 0.5898]`; **Wasm `instantiate + first abi_version` (`ALL all`)**: **`0.8546x [0.7887, 0.9261]`** (`13.305 ms` / round ≈ `0.89 ms/run`, down from **`8.6305x`** on `a253`).
+  - **Wasm compile (`ALL all`)**: `0.5642x [0.5397, 0.5898]`; **Wasm `instantiate + first abi_version` (`ALL all`)**: **`0.8546x [0.7887, 0.9261]`** (`13.305 ms` / round ≈ `0.89 ms/run`, down from **`8.6305x`** / `114.596 ms` on `a253`: **`-90.10%`** vs Rust, Folio **`-88.39%`**).
   - **Open (`ALL all`)**: `1.5620x [1.4820, 1.6462]`; **Copy in (`ALL all`)**: `3.8003x [3.6620, 3.9439]`; **Copy out (`ALL all`)**: `1.1533x [1.1187, 1.1890]`; **Process CPU (`ALL all`)**: **`0.9356x [0.9243, 0.9471]`**.
   - **18-cell per-page geomean**: **`0.7810x`**, **`5/18`** cells `> 1.00x` (`integration_coat_of_arms@256/1024/4096`, `path_rendering_16@256/1024`; down from `7/18` on `a253`).
 - **`--no-liftoff` (`steady` tier)** ([`w4-74ca0674-w1-wasm-steady.tsv.gz`](./w4-74ca0674-w1-wasm-steady.tsv.gz)):
