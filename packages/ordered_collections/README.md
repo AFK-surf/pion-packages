@@ -8,7 +8,7 @@ Zero-dependency, 100% pure-Pion, `World`-free collection and iterator package pr
 
 ## Public API
 
-- **`OrderedMap[K, V]`**: Insertion-order preserving hash map with `MapKey` trait, `new`, `new_by(hash, eq)`, `set`, `get`, `remove`, `contains`, `each`, `keys`, `values`, `length`, and lazy iterators (`ordered_map_iter2`, `ordered_map_iter_lazy`, `ordered_map_keys_iter`, `ordered_map_values_iter`).
+- **`OrderedMap[K, V]`**: Insertion-order preserving hash map with `MapKey` trait, `new`, `new_by(hash, eq)`, `set`, `get`, `remove`, `contains`, `each`, `keys`, `values`, `length`, cursor accessors (`slot_len`, `slot_live`, `slot_key`, `slot_val` — callers must verify `slot_live(i)` before reading key/value, as `remove` clears dead slots immediately to release RC references), and lazy iterators (`ordered_map_iter2`, `ordered_map_iter_lazy`, `ordered_map_keys_iter`, `ordered_map_values_iter`). Internal storage fields (`keys_tbl`, `evals`) are implementation details and not part of the stability contract; use `values()` / `slot_live(i)` instead.
 - **`OrderedSet[T]`**: Insertion-order preserving hash set (`add`, `remove`, `contains`, `each`, `length`, set operations).
 - **`Iter[T]` / `Iter2[A, B]`**: Lazy pull iterators (`map`, `filter`, `filter_map`, `flat_map`, `take`, `drop`, `zip`, `fold`, `any`, `all`, `find_first`, `collect`, `join`).
 - **Sequence & Utility Helpers**: `arr_map`, `arr_mapi`, `arr_filter`, `arr_retain`, `arr_fold`, `arr_sort_by`, `arr_sort_by_key`, `arr_concat`, `bytes_*`, `Cell[T]`, `Hasher`, `xxh_string`.
@@ -19,7 +19,7 @@ By default, `OrderedMap::new()` uses deterministic 32-bit FNV-1a (with finalizer
 
 ## Verification
 
-- **Unit tests**: 11 / 11 test groups pass (`pionc test --only-pkg packages/ordered_collections`).
+- **Unit tests**: 13 / 13 test groups pass (`pionc test --only-pkg packages/ordered_collections`).
 - **4-Mode `wasm_smoke`**: Native debug, Native release, Wasm32 debug (Node + `pion_wasm_rt.mjs`), and Wasm32 release produce byte-identical stdout (`78 B`, `sha256: 4e47d545b233eb9cec462ab23ff0b7eee4766642f015798f3239d3fc781ae158`).
 
 ## Benchmarks
