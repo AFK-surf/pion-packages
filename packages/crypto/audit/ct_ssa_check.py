@@ -28,6 +28,7 @@ CT_FUNCS = [
     "fp_add", "fp_sub", "fp_mul", "fp_cmov", "p256_cmov", "p256_add", "p256_dbl",
     "p384_scalar_valid_ct", "p384_be48_to_limbs_ct", "p384_limbs_to_be48_ct",
     "p384_limbs_is_zero_ct", "p384_add", "p384_scalarmult_ct", "p384_from_m", "p384_fmul",
+    "ge_select_base", "p256_select_base",
     "fe_cswap_pair", "poly1305_block", "blake3_g", "b3_compress",
 ]
 FORBIDDEN_CALLS = {
@@ -63,6 +64,13 @@ REQUIRED_WIPE_CHECKS = {
     "p384_wipe_point": [
         ("wipe_u64_arr", {"wipe_u64_arr": 1}, 3),
     ],
+    # One-shot hashes pre-hash long HMAC / PBKDF2 keys: digest state and schedule are erased on return.
+    "sha1": [("wipe_u32_arr", {"wipe_u32_arr": 1}, 2)],
+    "sha256": [("wipe_u32_arr", {"wipe_u32_arr": 1}, 2)],
+    "sha384": [("wipe_u64_arr", {"wipe_u64_arr": 1}, 2)],
+    "sha512": [("wipe_u64_arr", {"wipe_u64_arr": 1}, 2)],
+    "sha256_finalize_into": [("wipe_u32_arr", {"wipe_u32_arr": 1}, 1)],
+    "sha512_core_finalize_into": [("wipe_u64_arr", {"wipe_u64_arr": 1}, 1)],
 }
 # Legacy `qbe.pion` labels, then their PIR (`pir_qbe.pion`, the default backend since AFK-surf/pion #419) forms:
 # loop headers, array-construction fill loops, bounds checks and read-only byte views.
