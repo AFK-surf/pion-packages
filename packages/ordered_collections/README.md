@@ -19,7 +19,7 @@ By default, `OrderedMap::new()` uses deterministic 32-bit FNV-1a (with finalizer
 
 ## Verification
 
-- **Unit tests**: 13 / 13 test groups pass (`pionc test --only-pkg packages/ordered_collections`).
+- **Unit tests**: 14 / 14 test groups pass (`pionc test --only-pkg packages/ordered_collections`).
 - **4-Mode `wasm_smoke`**: Native debug, Native release, Wasm32 debug (Node + `pion_wasm_rt.mjs`), and Wasm32 release produce byte-identical stdout (`78 B`, `sha256: 4e47d545b233eb9cec462ab23ff0b7eee4766642f015798f3239d3fc781ae158`).
 
 ## Benchmarks
