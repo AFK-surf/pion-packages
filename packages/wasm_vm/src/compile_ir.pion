@@ -49,6 +49,7 @@ fn FnState::new(m : WasmModule) -> FnState {
     fuel_hi: false,
     fuel_cost: 0L,
     entry_pos: 0,
+    fwd_brs: [],
     err: "",
   }
 }
@@ -458,6 +459,108 @@ fn block_type(s : FnState, r : Reader) -> Int {
   0
 }
 
+///| Inverts an integer compare opcode in-place (returns -1 if `op` is not one).
+///| Float compares are intentionally excluded because `!(a < b)` != `a >= b` on NaN.
+fn invert_int_cmp(op : Int) -> Int {
+  let fam = if op >= OP_I32_EQ && op <= OP_I32_GE_U {
+    OP_I32_EQ
+  } else if op >= OP_I32_EQ_I && op <= OP_I32_GE_U_I {
+    OP_I32_EQ_I
+  } else if op >= OP_I64_EQ && op <= OP_I64_GE_U {
+    OP_I64_EQ
+  } else if op >= OP_I64_EQ_I && op <= OP_I64_GE_U_I {
+    OP_I64_EQ_I
+  } else if op == OP_I32_EQ_W {
+    return OP_I32_NE_W
+  } else if op == OP_I32_NE_W {
+    return OP_I32_EQ_W
+  } else if op == OP_I64_EQ_W {
+    return OP_I64_NE_W
+  } else if op == OP_I64_NE_W {
+    return OP_I64_EQ_W
+  } else {
+    return -1
+  }
+  let inv = match op - fam {
+    0 => 1
+    1 => 0
+    2 => 8
+    3 => 9
+    4 => 6
+    5 => 7
+    6 => 4
+    7 => 5
+    8 => 2
+    _ => 3
+  }
+  fam + inv
+}
+
+///| `i32.eqz`: folds constants and inverts a just-emitted integer compare in-place
+///| so patterns like `i32.eq; i32.eqz; if` fuse straight into `OP_BR_I32_EQ`.
+fn FnState::i32_eqz(self : FnState) -> Unit {
+  let a = self.pop(T_I32)
+  if !self.dead() && a >= 0 {
+    if self.kind(a) == K_CONST {
+      self.push(K_CONST, T_I32, if self.cv(a).to_int() == 0 { 1L } else { 0L })
+      return
+    }
+    let dst = self.temp_reg(a)
+    if self.kind(a) == K_TEMP && self.retargetable(dst) {
+      let w = self.code[self.last_pos]
+      let inv = invert_int_cmp((w & 0xffffL).to_int())
+      if inv >= 0 {
+        self.code[self.last_pos] = (w & -65536L) | inv.to_int64()
+        self.push_temp(T_I32)
+        return
+      }
+    }
+    let ra = self.reg(a)
+    self.emit_dst(word(OP_I32_EQZ, dst, ra, 0))
+  }
+  self.push_temp(T_I32)
+}
+
+///| `f64.add` / `f64.sub`, fusing a just-emitted `OP_F64_MUL` operand into
+///| `OP_F64_MUL_ADD` / `OP_F64_MUL_SUB` / `OP_F64_SUB_MUL` (still two separate
+///| IEEE 754 operations — no FMA rounding change).
+fn FnState::f64_add_sub(self : FnState, is_sub : Bool) -> Unit {
+  let b = self.pop(T_F64)
+  let a = self.pop(T_F64)
+  if !self.dead() && a >= 0 && b >= 0 {
+    let dst = self.temp_reg(a)
+    let ka = self.kind(a)
+    let kb = self.kind(b)
+    if kb == K_TEMP && self.retargetable(self.temp_reg(b)) && (ka == K_LOCAL || ka == K_TEMP) {
+      let lw = self.code[self.last_pos]
+      if (lw & 0xffffL).to_int() == OP_F64_MUL {
+        let ma = ((lw >> 32) & 0xffffL).to_int()
+        let mb = ((lw >> 48) & 0xffffL).to_int()
+        let ra = self.reg(a)
+        self.code.truncate(self.code.length() - 1)
+        let fop = if is_sub { OP_F64_SUB_MUL } else { OP_F64_MUL_ADD }
+        self.emit_dst2(word(fop, dst, ma, mb), (ra * 8).to_int64())
+        self.push_temp(T_F64)
+        return
+      }
+    }
+    if ka == K_TEMP && self.retargetable(self.temp_reg(a)) && (kb == K_LOCAL || kb == K_TEMP) {
+      let lw = self.code[self.last_pos]
+      if (lw & 0xffffL).to_int() == OP_F64_MUL {
+        let ma = ((lw >> 32) & 0xffffL).to_int()
+        let mb = ((lw >> 48) & 0xffffL).to_int()
+        let rb = self.reg(b)
+        self.code.truncate(self.code.length() - 1)
+        let fop = if is_sub { OP_F64_MUL_SUB } else { OP_F64_MUL_ADD }
+        self.emit_dst2(word(fop, dst, ma, mb), (rb * 8).to_int64())
+        self.push_temp(T_F64)
+        return
+      }
+    }
+  }
+  self.binop_popped(a, b, if is_sub { OP_F64_SUB } else { OP_F64_ADD }, -1, false, T_F64)
+}
+
 ///| Unary op: pops `in_ty`, pushes `out_ty`, emits `op dst, src`.
 fn FnState::unop(self : FnState, op : Int, in_ty : Int, out_ty : Int) -> Unit {
   let a = self.pop(in_ty)
@@ -556,8 +659,20 @@ fn FnState::load(self : FnState, r : Reader, op : Int, max_align : Int, ty : Int
   let off = read_memarg(self, r, max_align)
   let a = self.pop(T_I32)
   if !self.dead() {
-    let ra = self.reg(a)
     let dst = self.temp_reg(a)
+    if off == 0L && (op == OP_LD_U8 || op == OP_LD_I32 || op == OP_LD_I64) && self.kind(a) == K_TEMP && self.retargetable(dst) {
+      let lw = self.code[self.last_pos]
+      if (lw & 0xffffL).to_int() == OP_I32_ADD {
+        let r1 = ((lw >> 32) & 0xffffL).to_int()
+        let r2 = ((lw >> 48) & 0xffffL).to_int()
+        self.code.truncate(self.code.length() - 1)
+        let fop = if op == OP_LD_U8 { OP_LD_U8_ADD } else if op == OP_LD_I32 { OP_LD_I32_ADD } else { OP_LD_I64_ADD }
+        self.emit_dst(word(fop, dst, r1, r2))
+        self.push_temp(ty)
+        return
+      }
+    }
+    let ra = self.reg(a)
     if off < 65536L {
       self.emit_dst(word(op, dst, ra, off.to_int()))
     } else {
@@ -594,6 +709,9 @@ fn FnState::store(self : FnState, r : Reader, op : Int, max_align : Int, ty : In
 ///| Is `op` a compare that can fuse into a branch; returns the branch op taken
 ///| when the compare is true (`neg` = false: taken when false), or -1.
 fn fused_branch(op : Int, neg : Bool) -> Int {
+  if op >= OP_F64_LT && op <= OP_F64_GE {
+    return (if neg { OP_BR_F64_NLT } else { OP_BR_F64_LT }) + (op - OP_F64_LT)
+  }
   let base = if op >= OP_I32_EQ && op <= OP_I32_GE_U {
     OP_BR_I32_EQ + (op - OP_I32_EQ)
   } else if op >= OP_I32_EQ_I && op <= OP_I32_GE_U_I {
@@ -726,8 +844,53 @@ fn FnState::needs_move(self : FnState, fi : Int, o : Int) -> Bool {
 }
 
 fn FnState::emit_br(self : FnState, fi : Int, target : Int) -> Unit {
+  let pos = self.pc()
   self.emit(word(OP_BR, if target >= 0 && self.fuel { 1 } else { 0 }, 0, 0))
   self.patch_or_fix_hi(fi, target)
+  if target < 0 && pos < self.code.length() {
+    self.fwd_brs.push(pos)
+  }
+}
+
+///| Threads forward non-fuel `OP_BR` chains and replaces tail `OP_BR -> OP_RET[_V]`
+///| in-place (zero extra opcodes, preserves fuel metering since neither charges fuel).
+fn FnState::peephole_fwd_brs(self : FnState) -> Unit {
+  let code = self.code
+  let n = code.length()
+  for pos in self.fwd_brs {
+    if pos < 0 || pos >= n {
+      continue
+    }
+    let w = code[pos]
+    if (w & 0xffffL).to_int() != OP_BR || ((w >> 16) & 1L) != 0L {
+      continue
+    }
+    let orig_t = pos + ((w >> 32) / 8L).to_int()
+    let mut t = orig_t
+    for _ in 0..<8 {
+      if t < 0 || t >= n {
+        break
+      }
+      let tw = code[t]
+      if (tw & 0xffffL).to_int() != OP_BR || ((tw >> 16) & 1L) != 0L {
+        break
+      }
+      let nt = t + ((tw >> 32) / 8L).to_int()
+      if nt == t {
+        break
+      }
+      t = nt
+    }
+    if t >= 0 && t < n {
+      let tw = code[t]
+      let top = (tw & 0xffffL).to_int()
+      if top == OP_RET || top == OP_RET_V {
+        code[pos] = tw
+      } else if t != orig_t {
+        set_hi32(code, pos, ((t - pos) * 8).to_int64())
+      }
+    }
+  }
 }
 
 fn FnState::emit_return(self : FnState) -> Unit {
@@ -790,6 +953,7 @@ fn compile_function(s : FnState, func_idx : Int, r : Reader) -> Result[Unit, Str
   s.fuel_hi = false
   s.fuel_cost = 0L
   s.entry_pos = 0
+  s.fwd_brs.clear()
   s.emit(word(OP_ENTER, 0, 0, 0))
   s.emit(0L)
   if s.err.length() > 0 {
@@ -818,6 +982,7 @@ fn compile_function(s : FnState, func_idx : Int, r : Reader) -> Result[Unit, Str
     s.code[1] = s.code[1] + zero_n.to_int64()
   }
   s.code[0] = word(OP_ENTER, s.nparams + 2, zero_n, frame)
+  s.peephole_fwd_brs()
   Ok(())
 }
 
@@ -1264,7 +1429,7 @@ fn compile_body(s : FnState, r : Reader) -> Result[Unit, String] {
         let k = if s.dead() { K_ANY } else { K_CONST }
         s.push(k, T_F64, v)
       }
-      0x45 => s.unop(OP_I32_EQZ, T_I32, T_I32)
+      0x45 => s.i32_eqz()
       0x46 => s.binop(OP_I32_EQ, OP_I32_EQ_I, true, T_I32, T_I32)
       0x47 => s.binop(OP_I32_NE, OP_I32_NE_I, true, T_I32, T_I32)
       0x48 => s.binop(OP_I32_LT_S, OP_I32_LT_S_I, false, T_I32, T_I32)
@@ -1355,8 +1520,8 @@ fn compile_body(s : FnState, r : Reader) -> Result[Unit, String] {
       0x9d => s.unop(OP_F64_TRUNC, T_F64, T_F64)
       0x9e => s.unop(OP_F64_NEAREST, T_F64, T_F64)
       0x9f => s.unop(OP_F64_SQRT, T_F64, T_F64)
-      0xa0 => s.binop(OP_F64_ADD, -1, false, T_F64, T_F64)
-      0xa1 => s.binop(OP_F64_SUB, -1, false, T_F64, T_F64)
+      0xa0 => s.f64_add_sub(false)
+      0xa1 => s.f64_add_sub(true)
       0xa2 => s.binop(OP_F64_MUL, -1, false, T_F64, T_F64)
       0xa3 => s.binop(OP_F64_DIV, -1, false, T_F64, T_F64)
       0xa4 => s.binop(OP_F64_MIN, -1, false, T_F64, T_F64)
