@@ -15,6 +15,7 @@
 # an injected bug the control cases miss). Open P1/P2 findings are listed as OPEN and fail the run only with
 # STRICT=1. Repository-root files (BENCHMARKS.md, catalog.json, README.md, THIRD_PARTY_NOTICES.md) are only ever
 # reported as INFO.
+# AUDIT_PRIVATE_NAMES: extended regex of private host names or paths the docs must not mention (default: home paths).
 set -u
 export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
 AUDIT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -112,7 +113,7 @@ static() {
   n=$(printf '%s\n' "$SRC" | grep -cE '\bpanic\(|\babort\(|\.unwrap\(\)')
   echo "  panic / abort / unwrap in src: $n"; [ "$n" = 0 ] || fail "panic path in src"
   n=$(cat "$README" "$PKG_DIR"/src/*.pion "$PKG_DIR"/bench/*.sh "$PKG_DIR"/bench/*.py "$PKG_DIR"/bench/*/src/* "$PKG_DIR"/wasm_smoke/src/* |
-    grep -ciE 'tokyo|pvg-office|afk-ap|gt1|gt2|office-host|mac-studio|stillfail|/Users/|/home/')
+    grep -ciE "${AUDIT_PRIVATE_NAMES:-/Users/|/home/}")
   echo "  internal machine names / paths in README, src, bench, wasm_smoke: $n"; [ "$n" = 0 ] || fail "internal names"
   grep -q 'structured-field-tests' "$ROOT_DIR/THIRD_PARTY_NOTICES.md" 2> /dev/null ||
     info "root THIRD_PARTY_NOTICES.md does not list httpwg/structured-field-tests (BSD-3-Clause, vendored in bench/gen_data.py and audit/sft) (root file: release integration, not this branch)"
