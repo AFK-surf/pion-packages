@@ -2,7 +2,7 @@
 """Paired A/B timing of two oracle engines over the corpus manifest (A/A when both are the same build).
 
     aa_timing.py --a native:/path/A --b native:/path/B --cpu 5 --px 256,1024,4096 \
-                 --warmup 5 --rounds 30 [--repeat 20] --out samples.tsv
+                 --warmup 5 --rounds 30 [--repeat 20] [--wasm-tier steady] --out samples.tsv
     aa_timing.py --a ... --b ... --cpu 5 --rss-only --out rss.tsv
 
 Protocol: every (entry, size) scenario is run once per side in each round, each
@@ -14,7 +14,10 @@ monotonic clock (`--timing`), so process start-up is not part of the samples.
 Cold start and steady state are separate measurements. Without `--repeat` a
 sample is a cold process: one render per page. With `--repeat N` each process
 renders its page range N times in the one instance (native process / wasm
-instance): iteration 0 is the cold render, iterations 1..N-1 are steady state.
+instance): iteration 0 is the cold render, later iterations are steady state
+(for Wasm32, use `--repeat >= 8` so `aa_stats.py` discards iterations 0..1 to
+skip V8's Liftoff->TurboFan tier-up jitter, and `--wasm-tier steady` to pass
+`--no-liftoff` for pure TurboFan steady state).
 Phases recorded per run (`kind`): `compile` and `instantiate` (wasm only; not
 applicable natively), `copy_in` (document into the worker), `open`, `render`
 and `copy` (frame out of the worker) per page and iteration, `memory_pages`
@@ -48,6 +51,23 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import expected  # noqa: E402
 from oracle_run import DEFAULT_CACHE, DEFAULT_MANIFEST, engine_command, entry_path  # noqa: E402
+
+
+WASM_TIER_FLAGS = {
+    "default": (),
+    "steady": ("--no-liftoff",),
+    "liftoff": ("--liftoff-only",),
+}
+
+
+def side_command(spec, wasm_tier="default"):
+    """Builds the engine command for `spec`, injecting V8 tier flags for `wasm:` engines."""
+    command = engine_command(spec)
+    if expected.engine_kind(spec) == "wasm":
+        flags = WASM_TIER_FLAGS[wasm_tier]
+        if flags:
+            return [command[0], *flags, *command[1:]]
+    return command
 
 
 def engine_argv(command, cpu, px, entry, path, extra):
@@ -104,6 +124,8 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--rounds", type=int, default=30)
     parser.add_argument("--repeat", type=int, default=1, help="renders of the page range per process")
+    parser.add_argument("--wasm-tier", choices=tuple(WASM_TIER_FLAGS), default="default",
+                        help="V8 Wasm compiler tier for wasm: engines (steady=--no-liftoff, liftoff=--liftoff-only)")
     parser.add_argument("--out", required=True)
     parser.add_argument("--rss-only", action="store_true", help="one run per scenario and side, peak RSS rows only")
     args = parser.parse_args()
@@ -114,7 +136,7 @@ def main():
     if args.repeat < 1 or args.rounds < 0 or args.warmup < 0:
         parser.error("--repeat must be at least 1; --rounds and --warmup cannot be negative")
     try:
-        sides = {"A": engine_command(args.a), "B": engine_command(args.b)}
+        sides = {"A": side_command(args.a, args.wasm_tier), "B": side_command(args.b, args.wasm_tier)}
         kinds = {"A": expected.engine_kind(args.a), "B": expected.engine_kind(args.b)}
         sizes = expected.plan_sizes(args.px)
         expected.check_manifest(manifest)
@@ -122,6 +144,8 @@ def main():
         parser.error(str(error))
     plan = expected.sample_plan(manifest, kinds, sizes, args.warmup, args.rounds, args.repeat,
                                 "rss" if args.rss_only else "timing")
+    if "wasm" in kinds.values() and args.wasm_tier != "default":
+        plan["wasm_tier"] = args.wasm_tier
     wanted = expected.expected_rows(plan)
     written = {}
 
