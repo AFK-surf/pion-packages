@@ -3,6 +3,7 @@
 Pure-Pion implementation of the **Google Common Expression Language (CEL)** specification (`cel-spec`), featuring a hand-written lexer, depth-bounded recursive-descent parser with standard macro expansion, static type checker, arena-indexed AST evaluator with pre-compiled regex caching, and Day-1 safety budgets (`max_depth`, `max_cost`, `max_output_bytes`).
 
 - **Zero C dependencies / No `World`**: Pure Pion (`packages/time` + `packages/regex`), runs identically on Native and `wasm32`.
+- **Safe to use from several native threads**: the only state shared between calls is the atomic counter the hash-index seeds come from (`packages/cel/thread_smoke` runs 8 threads in CI).
 - **Reusable Compiled `Program`**: Parse and statically type-check once against an `Env`, then evaluate repeatedly across `Activation`s with constant `matches(...)` regexes pre-compiled in the program cache.
 - **CEL Semantics**:
   - Full literal & escape support (decimal/hex `int64`/`uint64`, IEEE 754 `double`, single/double/triple-quoted & raw strings, byte literals, `\xHH`/`\uHHHH`/`\UHHHHHHHH`/`\OOO` escapes, line comments).
