@@ -179,6 +179,11 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - **Copyright**: Copyright © web-platform-tests contributors
 - **License**: BSD-3-Clause (see `packages/url/audit/data/LICENSE.wpt`)
 
+### Web Platform Tests — CSS Color (`packages/css_color/src/wpt_test.pion`, `packages/css_color/audit/diff/wpt/vectors.tsv`)
+- **Upstream**: `web-platform-tests/wpt` (`css/css-color/parsing/`, commit `6a5adcd6`)
+- **Copyright**: Copyright © web-platform-tests contributors
+- **License**: BSD-3-Clause (full text in [`LICENSES/WPT-BSD-3-Clause.txt`](LICENSES/WPT-BSD-3-Clause.txt)); `packages/css_color` is licensed `MIT AND BSD-3-Clause`
+
 ### Go `archive/tar/testdata` (`packages/tar/src/testdata_test.pion`)
 - **Upstream**: The Go Programming Language (`src/archive/tar/testdata`, `go1.27.3`)
 - **Copyright**: Copyright 2009 The Go Authors.
