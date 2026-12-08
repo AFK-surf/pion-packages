@@ -183,7 +183,7 @@ func (s echServer) connect(list []byte) (*echRun, error) {
 	if r := p.call("ECH %x %x %x %s", list, random(32), random(32), echInner); r.status != "OK" {
 		return nil, errors.New("ECH: " + r.status)
 	}
-	if r := p.call("INIT hybrid %x %x %x - %x %d", random(32), random(32), random(64), s.pki.ca, time.Now().Unix()); r.status != "OK" {
+	if r := p.call("INIT hybrid-hrr %x %x %x - %x %d", random(32), random(32), random(64), s.pki.ca, time.Now().Unix()); r.status != "OK" {
 		return nil, errors.New("INIT: " + r.status)
 	}
 	r := p.call("START")
