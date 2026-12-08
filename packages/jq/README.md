@@ -4,7 +4,7 @@ Pure Pion, zero-C-dependency, `World`-free, Native + Wasm32 dual-target **`jq` 1
 
 Reuses in-repo packages [`packages/json5`](../json5), [`packages/regex`](../regex), [`packages/base64`](../base64), and [`packages/url`](../url).
 
-Safe to use from several native threads: the only state shared between calls is an atomic hash-seed counter (`packages/jq/thread_smoke` runs 8 threads in CI). Compiled regexes are cached in the `Query` that compiled them, which is not `Send`. Until v0.1.1 one unsynchronized process-wide regex cache served every query and thread; concurrent regex queries could crash (double free, out-of-bounds index). A query string passed to `eval_json` again now compiles its regexes again (about 13 µs per regex): compile the query once with `compile` and run it with `run` to keep them.
+Safe to use from several native threads: the only state shared between calls is an atomic hash-seed counter (`packages/jq/thread_smoke` runs 8 threads in CI). Compiled regexes are cached in the `Query` that compiled them; a `Query` is not `Send` and cannot be shared, so every concurrent worker owns its own query and cache. Until v0.1.1 one unsynchronized process-wide regex cache served every query and thread; concurrent regex queries could crash (double free, out-of-bounds index). A query string passed to `eval_json` again now compiles its regexes again (about 13 µs per regex): compile the query once with `compile` and run it with `run` to keep them.
 
 ## Features
 
