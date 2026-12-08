@@ -1,4 +1,5 @@
 """Regression tests: A/B timing must only pair runs that are exactly the planned measurement."""
+import gzip
 import json
 import os
 import shutil
@@ -208,6 +209,18 @@ class AaStats(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("iterations 1..", out_override)
         self.assertIn("| vector | 256 | 3 | 1824.000 | 1824.000 | 0.00 | 70.1538 |", out_override)
+
+    def test_gzipped_samples_are_read_directly(self):
+        gz_path = os.path.join(self.tmp, "samples.tsv.gz")
+        with gzip.open(gz_path, "wt", encoding="utf-8") as out:
+            out.write("#plan " + json.dumps(self.plan) + "\n" + "\t".join(expected.SAMPLE_COLUMNS) + "\n")
+            out.writelines(self.rows.values())
+        code, out, _ = support.run("aa_stats.py", gz_path)
+        self.assertEqual(code, 0)
+        self.assertIn("Render, cold", out)
+        self.assertIn("Render, steady state", out)
+        self.assertIn("| vector | 256 | 4 |", out)
+        self.assertIn("| 1.0000 |", out)
 
 
 class AaTiming(unittest.TestCase):

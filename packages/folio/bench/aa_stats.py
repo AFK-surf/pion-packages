@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Summarizes aa_timing.py samples: per bucket and size, absolute times and the paired A/B ratio.
 
-    aa_stats.py samples.tsv [--pages pages.tsv] [--steady-start N] > summary.md
+    aa_stats.py samples.tsv[.gz] [--pages pages.tsv] [--steady-start N] > summary.md
 
 Before anything is aggregated the file is checked exactly (expected.py, the
 validation path shared by all drivers): its `#plan` line says what was to be
@@ -29,6 +29,7 @@ Zero dependencies (Python 3.8+).
 """
 import argparse
 import collections
+import gzip
 import json
 import math
 import os
@@ -128,7 +129,8 @@ def main():
     if args.steady_start is not None and args.steady_start < 1:
         parser.error("--steady-start must be at least 1")
     pages_out = args.pages
-    with open(args.samples, encoding="utf-8") as handle:
+    opener = gzip.open if args.samples.endswith(".gz") else open
+    with opener(args.samples, "rt", encoding="utf-8") as handle:
         first = handle.readline()
         header = handle.readline().rstrip("\n").split("\t")
         body = handle.readlines()
