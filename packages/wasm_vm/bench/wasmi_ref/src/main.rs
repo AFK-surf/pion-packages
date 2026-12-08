@@ -1,12 +1,11 @@
-//! Same-machine `wasmi` 0.45 reference runner for `packages/wasm_vm/bench`.
-//! Usage: wasm_vm_wasmi_ref <bench.wasm> [fuel|nofuel|suite-fuel|suite-nofuel] [samples]
-//!        wasm_vm_wasmi_ref e2e <tests/e2e/plugin.wasm>   (prints the parity transcript)
-//! Prints `name<TAB>median_ms<TAB>min_ms<TAB>checksum` per workload (or `name<TAB>checksum`
-//! in `suite-*` mode); the workloads, inner repeat counts and checksums match `bench/runner`.
+//! Same-machine `wasmi` 2.0.5 reference runner for `pion/wasm_vm/bench`.
+//! Usage: wasm_vm_wasmi_ref <bench.wasm> [fuel|nofuel] [samples] [lazy-translation|eager]
+//!        wasm_vm_wasmi_ref e2e <plugin.wasm>   (prints the parity transcript)
+//! Prints `name<TAB>median_ms<TAB>min_ms<TAB>checksum` per workload; the workloads,
+//! inner repeat counts and checksums match `bench/runner` (pion/wasm_vm).
 
 use std::time::Instant;
-use wasmi::core::TrapCode;
-use wasmi::{Caller, Config, Engine, Error, Extern, Instance, Linker, Module, Store, TypedFunc};
+use wasmi::{Caller, CompilationMode, Config, Engine, Error, Extern, Instance, Linker, Module, Store, TrapCode, TypedFunc};
 
 const FUEL: u64 = u64::MAX / 4;
 
@@ -19,15 +18,27 @@ fn fnv(bytes: &[u8]) -> u64 {
     h
 }
 
+/// `lazy-translation` (default for both `wasmi` 2.0.5 and `pion/wasm_vm` 0.1.3+:
+/// bodies validated eagerly at compile time, translated/lowered on first call) or
+/// `eager` (every body translated at compile time).
+fn compilation_mode(arg: Option<&String>) -> CompilationMode {
+    match arg.map(String::as_str) {
+        None | Some("lazy-translation") => CompilationMode::LazyTranslation,
+        Some("eager") => CompilationMode::Eager,
+        Some(m) => panic!("unknown compilation mode {m} (lazy-translation|eager)"),
+    }
+}
+
 struct Host {
     engine: Engine,
     fuel: bool,
 }
 
 impl Host {
-    fn new(fuel: bool) -> Self {
+    fn new(fuel: bool, mode: CompilationMode) -> Self {
         let mut config = Config::default();
         config.consume_fuel(fuel);
+        config.compilation_mode(mode);
         Host { engine: Engine::new(&config), fuel }
     }
 
@@ -39,10 +50,8 @@ impl Host {
         }
         let linker = Linker::<()>::new(&self.engine);
         let inst = linker
-            .instantiate(&mut store, &module)
-            .expect("instantiate")
-            .start(&mut store)
-            .expect("start");
+            .instantiate_and_start(&mut store, &module)
+            .expect("instantiate");
         (store, inst)
     }
 }
@@ -69,13 +78,14 @@ fn time<F: FnMut() -> u64>(samples: usize, inner: usize, mut f: F) -> (f64, f64,
     (times[times.len() / 2], times[0], sum)
 }
 
-/// The `tests/e2e` transcript: the same calls `wasm_vm`'s `e2e_test.pion` makes.
+/// The `tests/e2e` transcript of pion-packages' `packages/wasm_vm`: the same calls its `e2e_test.pion` makes.
 fn e2e(path: &str) {
     struct St {
         logs: Vec<String>,
     }
     let mut config = Config::default();
     config.consume_fuel(true);
+    config.compilation_mode(CompilationMode::LazyTranslation);
     let engine = Engine::new(&config);
     let module = Module::new(&engine, std::fs::read(path).unwrap()).unwrap();
     let mut store = Store::new(&engine, St { logs: Vec::new() });
@@ -113,7 +123,7 @@ fn e2e(path: &str) {
         .unwrap();
     linker.func_wrap("host", "add64", |a: i64, b: i64| -> i64 { a.wrapping_add(b) }).unwrap();
     store.set_fuel(50_000_000).unwrap();
-    let inst = linker.instantiate(&mut store, &module).unwrap().start(&mut store).unwrap();
+    let inst = linker.instantiate_and_start(&mut store, &module).unwrap();
     let m = inst.get_memory(&store, "memory").unwrap();
     let alloc: TypedFunc<i32, i32> = inst.get_typed_func(&store, "pion_plugin_alloc").unwrap();
     let free: TypedFunc<i32, ()> = inst.get_typed_func(&store, "pion_plugin_free").unwrap();
@@ -207,13 +217,18 @@ fn main() {
     }
     let bytes = std::fs::read(&args[1]).expect("read wasm");
     let mode = args.get(2).map(|s| s.as_str()).unwrap_or("fuel");
-    let quiet = mode == "suite-fuel" || mode == "suite-nofuel";
-    let fuel = mode == "fuel" || mode == "suite-fuel";
+    let (quiet, fuel) = match mode {
+        "fuel" => (false, true),
+        "nofuel" => (false, false),
+        "suite-fuel" => (true, true),
+        "suite-nofuel" => (true, false),
+        _ => panic!("unknown mode {mode} (expected fuel|nofuel|suite-fuel|suite-nofuel)"),
+    };
     let samples: usize = args
         .get(3)
         .map(|s| s.parse().unwrap())
         .unwrap_or(if quiet { 1 } else { 7 });
-    let host = Host::new(fuel);
+    let host = Host::new(fuel, compilation_mode(args.get(4)));
     let (mut store, inst) = host.instantiate(&bytes);
     let alloc: TypedFunc<i32, i32> = inst.get_typed_func(&store, "pion_plugin_alloc").unwrap();
     let free: TypedFunc<i32, ()> = inst.get_typed_func(&store, "pion_plugin_free").unwrap();
@@ -275,7 +290,7 @@ fn main() {
             s.set_fuel(FUEL).unwrap();
         }
         let linker = Linker::<()>::new(&host.engine);
-        let i = linker.instantiate(&mut s, &module).unwrap().start(&mut s).unwrap();
+        let i = linker.instantiate_and_start(&mut s, &module).unwrap();
         let ping: TypedFunc<(), i32> = i.get_typed_func(&s, "ping").unwrap();
         fnv(ping.call(&mut s, ()).unwrap().to_string().as_bytes())
     }));
