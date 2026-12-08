@@ -16,7 +16,7 @@ tmp=$(mktemp -d "$out/.pdf-worker.XXXXXX")
 trap 'rm -f "$tmp/unoptimized.wasm" "$tmp/pdf-worker.wasm"; rmdir "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 PION_NO_WASM_OPT=1 "${PIONC:-pionc}" build --release --target wasm32 --wasm-plugin -o "$tmp/unoptimized.wasm" "$root"
-"${PION_WASM_OPT:-wasm-opt}" -Oz --strip-debug --strip-producers \
+"${PION_WASM_OPT:-wasm-opt}" -Oz --skip-pass=memory-packing --strip-debug --strip-producers \
   --enable-bulk-memory --enable-nontrapping-float-to-int \
   --enable-sign-ext --enable-mutable-globals --enable-simd \
   "$tmp/unoptimized.wasm" -o "$tmp/pdf-worker.wasm"
