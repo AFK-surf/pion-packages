@@ -1,0 +1,334 @@
+///| Byte budget for the TCP send and receive rings of one stack, or of every stack given the same budget.
+pub struct Budget {
+  limit : Int
+  mut used : Int
+}
+
+///| A budget of `limit` bytes (65536..=1073741824) that several stacks may share (`NetStack::with_budget`).
+pub fn Budget::new(limit : Int) -> Result[Budget, StackError] {
+  if limit < 65536 || limit > 1073741824 {
+    return Err(StackError::InvalidConfig)
+  }
+  Ok(Budget::{ limit: limit, used: 0 })
+}
+
+///| Ring bytes the stacks sharing this budget hold now.
+pub fn Budget::used(self : Budget) -> Int {
+  self.used
+}
+
+///| Bytes that rings may still grow by without exceeding the budget.
+fn Budget::available(self : Budget) -> Int {
+  max_int(0, self.limit - self.used)
+}
+
+///| Idle rings are released once less than a quarter of the budget remains.
+fn Budget::pressured(self : Budget) -> Bool {
+  self.limit - self.used < self.limit / 4
+}
+
+///| Dense set of occupied slot indices with O(1) insertion, removal and free-slot lookup.
+struct SlotSet {
+  live : Array[Int]
+  position : Array[Int]
+  free : Array[Int]
+}
+
+///|
+fn SlotSet::new(capacity : Int) -> SlotSet {
+  let free : Array[Int] = []
+  let mut i = capacity
+  while i > 0 {
+    i -= 1
+    free.push(i)
+  }
+  SlotSet::{ live: [], position: Array::make(capacity, -1), free: free }
+}
+
+///| Pop the lowest-numbered never-used or most recently released slot, or -1 when full.
+fn SlotSet::claim(self : SlotSet) -> Int {
+  match self.free.pop() {
+    Some(slot) => {
+      self.position[slot] = self.live.length()
+      self.live.push(slot)
+      slot
+    }
+    None => -1
+  }
+}
+
+///|
+fn SlotSet::release(self : SlotSet, slot : Int) -> Unit {
+  let index = self.position[slot]
+  if index < 0 {
+    return
+  }
+  let last = self.live.length() - 1
+  let moved = self.live[last]
+  self.live[index] = moved
+  self.position[moved] = index
+  let _ = self.live.pop()
+  self.position[slot] = -1
+  self.free.push(slot)
+}
+
+///|
+let no_slots : Array[Int] = []
+
+///| Keyed flow hash to candidate slot lists. Collisions are resolved by comparing flows.
+struct FlowIndex {
+  salt : UInt64
+  buckets : Map[UInt64, Array[Int]]
+}
+
+///|
+fn FlowIndex::new(key : Bytes) -> FlowIndex {
+  let mut salt = 0x9e3779b97f4a7c15UL
+  for i in 0..<key.length() {
+    salt = mix64(salt, key[i].to_int().to_int64().to_uint64())
+  }
+  FlowIndex::{ salt: salt, buckets: Map::new() }
+}
+
+///|
+fn mix64(state : UInt64, value : UInt64) -> UInt64 {
+  let x = (state ^ value) * 0xbf58476d1ce4e5b9UL
+  let y = (x ^ (x >> 31)) * 0x94d049bb133111ebUL
+  y ^ (y >> 29)
+}
+
+///|
+fn mix_address(state : UInt64, address : IpAddress) -> UInt64 {
+  match address {
+    IpAddress::V4(word) => mix64(state, word.to_uint64())
+    IpAddress::V6(a, b, c, d) =>
+    mix64(mix64(state, (a.to_uint64() << 32) | b.to_uint64()), (c.to_uint64() << 32) | d.to_uint64())
+  }
+}
+
+///|
+fn FlowIndex::key(self : FlowIndex, flow : Flow) -> UInt64 {
+  let ports = (flow.local.port.to_int64().to_uint64() << 16) | flow.remote.port.to_int64().to_uint64()
+  mix_address(mix_address(mix64(self.salt, ports), flow.local.address), flow.remote.address)
+}
+
+///|
+fn FlowIndex::candidates(self : FlowIndex, flow : Flow) -> Array[Int] {
+  match self.buckets.get(self.key(flow)) {
+    Some(slots) => slots
+    None => no_slots
+  }
+}
+
+///|
+fn FlowIndex::add(self : FlowIndex, flow : Flow, slot : Int) -> Unit {
+  let key = self.key(flow)
+  match self.buckets.get(key) {
+    Some(slots) => slots.push(slot)
+    None => self.buckets.set(key, [slot])
+  }
+}
+
+///|
+fn FlowIndex::remove(self : FlowIndex, flow : Flow, slot : Int) -> Unit {
+  let key = self.key(flow)
+  match self.buckets.get(key) {
+    Some(slots) => {
+      let mut kept = 0
+      for i in 0..<slots.length() {
+        if slots[i] != slot {
+          slots[kept] = slots[i]
+          kept += 1
+        }
+      }
+      while slots.length() > kept {
+        let _ = slots.pop()
+      }
+      if kept == 0 {
+        self.buckets.remove(key)
+      }
+    }
+    None => ()
+  }
+}
+
+///| Install a connection in a slot already claimed from `tcp_slots`.
+fn NetStack::place_tcp(self : NetStack, c : TcpConnection) -> Unit {
+  self.tcp[c.handle.slot] = Some(c)
+  self.tcp_index.add(c.flow, c.handle.slot)
+}
+
+///| Free a TCP slot and return its ring bytes to the shared budget.
+fn NetStack::drop_tcp(self : NetStack, slot : Int) -> Unit {
+  match self.tcp[slot] {
+    Some(c) => {
+      c.set_outbound(empty_payload)
+      c.set_incoming(empty_payload)
+      self.tcp_index.remove(c.flow, slot)
+    }
+    None => ()
+  }
+  self.tcp[slot] = None
+  self.tcp_slots.release(slot)
+}
+
+///| Retire the whole stack: forget every TCP connection and UDP session and return every ring byte to the budget,
+///| which other stacks may still share. Idempotent; nothing is sent.
+pub fn NetStack::release(self : NetStack) -> Unit {
+  while self.tcp_slots.live.length() > 0 {
+    self.drop_tcp(self.tcp_slots.live[self.tcp_slots.live.length() - 1])
+  }
+  while self.udp_slots.live.length() > 0 {
+    self.drop_udp(self.udp_slots.live[self.udp_slots.live.length() - 1])
+  }
+  while self.udp_in.take() is Some(_) { () }
+  while self.udp_out.take() is Some(_) { () }
+  while self.control.take() is Some(_) { () }
+}
+
+///| Free a UDP slot.
+fn NetStack::drop_udp(self : NetStack, slot : Int) -> Unit {
+  match self.udp[slot] {
+    Some(session) => self.udp_index.remove(session.flow, slot)
+    None => ()
+  }
+  self.udp[slot] = None
+  self.udp_slots.release(slot)
+}
+
+///| TIME-WAIT state the application no longer needs: the handle was released, or it already read EOF.
+fn TcpConnection::reclaimable_time_wait(self : TcpConnection) -> Bool {
+  self.state == TcpState::TimeWait && !self.ready && (!self.owned || (self.eof_seen && self.recv_len == 0))
+}
+
+///| Claim a free TCP slot, or under pressure reuse the oldest reclaimable TIME-WAIT
+///| connection, then the oldest closed unowned one. Live connections are never reclaimed.
+fn NetStack::claim_tcp_slot(self : NetStack) -> Int {
+  let slot = self.tcp_slots.claim()
+  if slot >= 0 {
+    return slot
+  }
+  let mut victim = -1
+  let mut victim_age = 0L
+  let mut victim_rank = 2
+  for candidate in self.tcp_slots.live {
+    match self.tcp[candidate] {
+      Some(c) => {
+        let rank = if c.reclaimable_time_wait() {
+          0
+        } else if c.state == TcpState::Closed && !c.owned {
+          1
+        } else {
+          2
+        }
+        if rank < victim_rank || (rank == victim_rank && rank < 2 && c.last_active < victim_age) {
+          victim = candidate
+          victim_age = c.last_active
+          victim_rank = rank
+        }
+      }
+      None => ()
+    }
+  }
+  if victim < 0 {
+    return -1
+  }
+  self.drop_tcp(victim)
+  self.tcp_slots.claim()
+}
+
+///| Release TCP state whose timers expired. Cost is proportional to occupied slots.
+fn NetStack::expire_tcp(self : NetStack, now : Int64) -> Unit {
+  let live = self.tcp_slots.live
+  let mut i = live.length()
+  while i > 0 {
+    i -= 1
+    if i >= live.length() {
+      continue
+    }
+    let slot = live[i]
+    match self.tcp[slot] {
+      Some(c) => self.expire_connection(c, slot, now)
+      None => ()
+    }
+  }
+}
+
+///|
+fn NetStack::expire_connection(self : NetStack, c : TcpConnection, slot : Int, now : Int64) -> Unit {
+  if c.state == TcpState::Closed && !c.owned {
+    self.drop_tcp(slot)
+    return
+  }
+  let idle = now - c.last_active
+  if c.state == TcpState::TimeWait {
+    if idle < self.config.tcp_time_wait_ms {
+      return
+    }
+    if c.owned && !c.eof_seen {
+      // Release the tuple while retaining unread data and EOF for the old handle.
+      c.state = TcpState::Closed
+    } else {
+      self.drop_tcp(slot)
+    }
+    return
+  }
+  if idle < self.config.tcp_close_timeout_ms {
+    return
+  }
+  if !c.owned && c.want_fin {
+    self.drop_tcp(slot)
+  } else if c.state == TcpState::FinWait1 || c.state == TcpState::Closing || c.state == TcpState::LastAck {
+    self.reset_tcp(c, now)
+  }
+}
+
+///| Lowest free TCP slot, or -1 when full. Diagnostic scan; allocation uses `claim_tcp_slot`.
+fn NetStack::free_tcp_slot(self : NetStack) -> Int {
+  for i in 0..<self.tcp.length() {
+    if self.tcp_slots.position[i] < 0 {
+      return i
+    }
+  }
+  -1
+}
+
+///| Total capacity of all TCP rings currently allocated, bounded by `Config::buffer_bytes`.
+pub fn NetStack::buffer_bytes_used(self : NetStack) -> Int {
+  self.budget.used
+}
+
+///|
+struct Queue[T] {
+  entries : Array[Option[T]]
+  mut head : Int
+  mut count : Int
+}
+
+///|
+fn Queue::new[T](capacity : Int) -> Queue[T] {
+  Queue::{ entries: Array::make(capacity, None), head: 0, count: 0 }
+}
+
+///|
+fn Queue::offer[T](self : Queue[T], value : T) -> Bool {
+  let capacity = self.entries.length()
+  if self.count == capacity {
+    return false
+  }
+  self.entries[(self.head + self.count) % capacity] = Some(value)
+  self.count += 1
+  true
+}
+
+///|
+fn Queue::take[T](self : Queue[T]) -> Option[T] {
+  if self.count == 0 {
+    return None
+  }
+  let entry = self.entries[self.head]
+  self.entries[self.head] = None
+  self.head = (self.head + 1) % self.entries.length()
+  self.count -= 1
+  entry
+}

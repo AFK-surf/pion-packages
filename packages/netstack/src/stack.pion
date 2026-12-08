@@ -119,6 +119,10 @@ pub val struct Config {
   pub tcp_receive_bytes : Int
   pub tcp_reorder_bytes : Int
   pub tcp_close_timeout_ms : Int64
+  ///| TIME-WAIT lifetime, at most `tcp_close_timeout_ms`.
+  pub tcp_time_wait_ms : Int64
+  ///| Shared budget for the capacity of all TCP send and receive rings.
+  pub buffer_bytes : Int
   pub udp_sessions : Int
   pub udp_idle_ms : Int64
   pub udp_low_water : Int
@@ -136,6 +140,8 @@ pub fn Config::default() -> Config {
     tcp_receive_bytes: 65536,
     tcp_reorder_bytes: 32768,
     tcp_close_timeout_ms: 120000L,
+    tcp_time_wait_ms: 60000L,
+    buffer_bytes: 25165824,
     udp_sessions: 128,
     udp_idle_ms: 30000L,
     udp_low_water: 32,
@@ -153,6 +159,11 @@ pub struct NetStack {
   udp_in : Queue[Datagram]
   udp_out : Queue[Bytes]
   control : Queue[Bytes]
+  tcp_slots : SlotSet
+  udp_slots : SlotSet
+  tcp_index : FlowIndex
+  udp_index : FlowIndex
+  budget : Budget
   mut generation : UInt64
   mut now : Int64
   mut next_tcp : Int
@@ -165,20 +176,28 @@ pub struct NetStack {
 ///|
 fn valid_config(c : Config) -> Bool {
   c.mtu >= 1280 && c.mtu <= 9000 &&
-  c.tcp_connections >= 1 && c.tcp_connections <= 512 &&
-  c.tcp_send_bytes >= 1 && c.tcp_send_bytes <= 1048576 &&
-  c.tcp_receive_bytes >= 1 && c.tcp_receive_bytes <= 1048576 &&
+  c.tcp_connections >= 1 && c.tcp_connections <= 4096 &&
+  c.buffer_bytes >= 65536 && c.buffer_bytes <= 1073741824 &&
+  c.tcp_send_bytes >= 1 && c.tcp_send_bytes <= 1048576 && c.tcp_send_bytes <= c.buffer_bytes &&
+  c.tcp_receive_bytes >= 1 && c.tcp_receive_bytes <= 1048576 && c.tcp_receive_bytes <= c.buffer_bytes &&
   c.tcp_reorder_bytes >= 0 && c.tcp_reorder_bytes <= c.tcp_receive_bytes &&
   c.tcp_close_timeout_ms >= 1000L && c.tcp_close_timeout_ms <= 600000L &&
-  c.udp_sessions >= 1 && c.udp_sessions <= 1024 &&
+  c.tcp_time_wait_ms >= 0L && c.tcp_time_wait_ms <= c.tcp_close_timeout_ms &&
+  c.udp_sessions >= 1 && c.udp_sessions <= 4096 &&
   c.udp_idle_ms >= 1L && c.udp_idle_ms <= 86400000L &&
-  c.udp_low_water >= 0 && c.udp_high_water > c.udp_low_water && c.udp_high_water <= 256 &&
-  c.tcp_connections.to_int64() * (c.tcp_send_bytes + c.tcp_receive_bytes + 8192).to_int64() <= 25165824L
+  c.udp_low_water >= 0 && c.udp_high_water > c.udp_low_water && c.udp_high_water <= 256
 }
 
 ///| The caller supplies an unpredictable per-instance key of 16–64 bytes and a monotonic millisecond clock.
 pub fn NetStack::new(config : Config, isn_key : Bytes) -> Result[NetStack, StackError] {
-  if !valid_config(config) || isn_key.length() < 16 || isn_key.length() > 64 {
+  NetStack::with_budget(config, isn_key, Budget::{ limit: config.buffer_bytes, used: 0 })
+}
+
+///| A stack whose TCP rings draw on `budget`, which other stacks may share: their rings together never exceed it
+///| (`config.buffer_bytes` is not used). Rings are returned to it as connections drain and close.
+pub fn NetStack::with_budget(config : Config, isn_key : Bytes, budget : Budget) -> Result[NetStack, StackError] {
+  if !valid_config(config) || isn_key.length() < 16 || isn_key.length() > 64 ||
+  config.tcp_send_bytes > budget.limit || config.tcp_receive_bytes > budget.limit {
     return Err(StackError::InvalidConfig)
   }
   Ok(NetStack::{
@@ -189,7 +208,12 @@ pub fn NetStack::new(config : Config, isn_key : Bytes) -> Result[NetStack, Stack
     udp: Array::make(config.udp_sessions, None),
     udp_in: Queue::new(config.udp_high_water),
     udp_out: Queue::new(config.udp_high_water),
-    control: Queue::new(32),
+    control: Queue::new(128),
+    tcp_slots: SlotSet::new(config.tcp_connections),
+    udp_slots: SlotSet::new(config.udp_sessions),
+    tcp_index: FlowIndex::new(isn_key),
+    udp_index: FlowIndex::new(isn_key),
+    budget: budget,
     generation: 0UL,
     now: 0L,
     next_tcp: 0,
@@ -308,7 +332,9 @@ fn NetStack::tcp_next_deadline(self : NetStack, c : TcpConnection, now : Int64) 
     _ => ()
   }
   let mut best : Option[Int64] = None
-  if c.state == TcpState::TimeWait || (!c.owned && c.want_fin) ||
+  if c.state == TcpState::TimeWait {
+    best = Some(c.last_active + self.config.tcp_time_wait_ms)
+  } else if (!c.owned && c.want_fin) ||
   c.state == TcpState::FinWait1 || c.state == TcpState::Closing || c.state == TcpState::LastAck {
     best = earlier_deadline(best, c.last_active + self.config.tcp_close_timeout_ms)
   }
@@ -365,8 +391,8 @@ pub fn NetStack::next_timeout_ms(self : NetStack, now_ms : Int64) -> Option[Int6
     return Some(0L)
   }
   let mut best : Option[Int64] = None
-  for entry in self.udp {
-    match entry {
+  for slot in self.udp_slots.live {
+    match self.udp[slot] {
       Some(session) => {
         let deadline = session.last_active + self.config.udp_idle_ms
         if deadline <= now {
@@ -377,8 +403,8 @@ pub fn NetStack::next_timeout_ms(self : NetStack, now_ms : Int64) -> Option[Int6
       None => ()
     }
   }
-  for entry in self.tcp {
-    match entry {
+  for slot in self.tcp_slots.live {
+    match self.tcp[slot] {
       Some(connection) => match self.tcp_next_deadline(connection, now) {
         Some(deadline) => {
           if deadline <= now {
@@ -397,24 +423,41 @@ pub fn NetStack::next_timeout_ms(self : NetStack, now_ms : Int64) -> Option[Int6
   }
 }
 
-///| Advance timers and return a bounded batch of packets to inject into the link.
+///| Advance timers and return a bounded batch of at most 64 packets to inject into the link.
 pub fn NetStack::poll(self : NetStack, now_ms : Int64) -> Array[NetEffect] {
+  self.poll_limited(now_ms, 64)
+}
+
+///| Advance timers and return at most `max_packets` packets. Work beyond the limit stays
+///| pending: queued control and UDP packets remain queued and TCP data stays in its send ring.
+pub fn NetStack::poll_limited(self : NetStack, now_ms : Int64, max_packets : Int) -> Array[NetEffect] {
   let now = self.advance_clock(now_ms)
   self.expire_udp(now)
   self.expire_tcp(now)
   let output : Array[NetEffect] = []
-  drain_packets(self.control, output, 8)
-  drain_packets(self.udp_out, output, 16)
+  if max_packets <= 0 {
+    return output
+  }
+  drain_packets(self.control, output, min_int(max_packets, max_int(8, max_packets / 8)))
+  drain_packets(self.udp_out, output, min_int(max_packets - output.length(), max_int(16, max_packets / 4)))
   if self.udp_out.count <= self.config.udp_low_water {
     self.send_paused = false
   }
+  // Round-robin over occupied slots only, resuming after the last connection served.
+  let live = self.tcp_slots.live
+  let total = live.length()
   let mut visited = 0
-  while visited < self.tcp.length() && output.length() < 64 {
-    let slot = self.next_tcp
-    self.next_tcp = (slot + 1) % self.tcp.length()
+  while visited < total && output.length() < max_packets && live.length() > 0 {
+    if self.next_tcp >= live.length() {
+      self.next_tcp = 0
+    }
+    let slot = live[self.next_tcp]
     match self.tcp[slot] {
-      Some(connection) => self.poll_tcp(connection, output, now, min_int(16, 64 - output.length()))
+      Some(connection) => self.poll_tcp(connection, output, now, min_int(16, max_packets - output.length()))
       None => ()
+    }
+    if self.next_tcp < live.length() && live[self.next_tcp] == slot {
+      self.next_tcp += 1
     }
     visited += 1
   }
@@ -431,39 +474,4 @@ fn drain_packets(queue : Queue[Bytes], output : Array[NetEffect], maximum : Int)
     }
     sent += 1
   }
-}
-
-///|
-struct Queue[T] {
-  entries : Array[Option[T]]
-  mut head : Int
-  mut count : Int
-}
-
-///|
-fn Queue::new[T](capacity : Int) -> Queue[T] {
-  Queue::{ entries: Array::make(capacity, None), head: 0, count: 0 }
-}
-
-///|
-fn Queue::offer[T](self : Queue[T], value : T) -> Bool {
-  let capacity = self.entries.length()
-  if self.count == capacity {
-    return false
-  }
-  self.entries[(self.head + self.count) % capacity] = Some(value)
-  self.count += 1
-  true
-}
-
-///|
-fn Queue::take[T](self : Queue[T]) -> Option[T] {
-  if self.count == 0 {
-    return None
-  }
-  let entry = self.entries[self.head]
-  self.entries[self.head] = None
-  self.head = (self.head + 1) % self.entries.length()
-  self.count -= 1
-  entry
 }
