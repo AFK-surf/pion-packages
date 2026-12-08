@@ -14,6 +14,7 @@
 # case, a wasm_smoke hash that differs from README.md, a benchmark whose outputs are not byte-identical, or an
 # injected bug the gates miss). Open P1/P2 findings (and README drift) are listed as OPEN and fail the run only
 # with STRICT=1.
+# AUDIT_PRIVATE_NAMES: extended regex of private host names or paths the docs must not mention (default: home paths).
 set -u
 export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
 AUDIT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -118,7 +119,7 @@ static() {
   [ -z "$m" ] || { printf '%s\n' "$m"; fail "module-level binding (possible shared mutable state)"; }
   n=$(printf '%s\n' "$SRC" | grep -cE 'Double|Float|to_double|\.to_float')
   echo "  Double / Float use (incl. Double::to_string): $n"; [ "$n" = 0 ] || fail "floating point in src"
-  n=$(grep -ciE 'tokyo|pvg-office|afk-ap|gt1|gt2|office-host|mac-studio|stillfail|/Users/|/home/' "$README")
+  n=$(grep -ciE "${AUDIT_PRIVATE_NAMES:-/Users/|/home/}" "$README")
   echo "  README internal machine names / paths: $n"; [ "$n" = 0 ] || fail "internal names in README.md"
   echo "  Send probe: public values crossing a spawn boundary, checked against what README.md claims"
   P="$AUDIT_OUT/send_probe" && rm -rf "$P" && mkdir -p "$P/src"

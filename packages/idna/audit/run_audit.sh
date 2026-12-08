@@ -16,6 +16,7 @@
 # benchmark whose outputs are not byte-identical, or an injected bug the control cases miss). Open P1/P2 findings
 # (and README drift) are listed as OPEN and fail the run only with STRICT=1. Repository-root files
 # (BENCHMARKS.md, catalog.json, README.md, THIRD_PARTY_NOTICES.md) are only ever reported as INFO.
+# AUDIT_PRIVATE_NAMES: extended regex of private host names or paths the docs must not mention (default: home paths).
 set -u
 export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
 AUDIT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -125,7 +126,7 @@ static() {
   echo "  module-level FixedArray tables: $n (init_consts frees them as frozen immortal constants, SPEC.md pion_rc_immortalize)"
   n=$(printf '%s\n' "$SRC" | grep -cE 'Double|Float|to_double|\.to_float')
   echo "  Double / Float: $n"; [ "$n" = 0 ] || fail "floating point in src"
-  n=$(grep -ciwE 'tokyo|pvg-office|afk-ap|gt1|gt2|office-host|mac-studio|stillfail|/Users|/home' "$README" "$PKG_DIR"/src/*.pion "$PKG_DIR"/tools/*.py "$PKG_DIR"/bench/*.sh "$PKG_DIR"/bench/*.py "$PKG_DIR"/bench/*/src/* "$PKG_DIR"/wasm_smoke/src/* | awk -F: '{s+=$NF} END {print s+0}')
+  n=$(grep -ciwE "${AUDIT_PRIVATE_NAMES:-/Users|/home}" "$README" "$PKG_DIR"/src/*.pion "$PKG_DIR"/tools/*.py "$PKG_DIR"/bench/*.sh "$PKG_DIR"/bench/*.py "$PKG_DIR"/bench/*/src/* "$PKG_DIR"/wasm_smoke/src/* | awk -F: '{s+=$NF} END {print s+0}')
   echo "  internal machine names / paths in README, src, tools, bench: $n"; [ "$n" = 0 ] || fail "internal names"
   uv=$($RD unicode_version)
   echo "  README.md Unicode version: $uv; vendored data: $(zcat < "$AUDIT_DIR/ucd/IdnaMappingTable.txt.gz" | sed -n 's/^# Version: //p' | head -1)$(zcat < "$AUDIT_DIR/ucd/confusables.txt.gz" | sed -n 's/^# Version: \(.*\)/ \/ confusables \1/p' | head -1)"

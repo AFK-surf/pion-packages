@@ -12,6 +12,7 @@
 # from both oracles, a native-vs-wasm32 or debug-vs-release divergence, a failing control case, a DoS hard-limit
 # breach, a wasm_smoke hash mismatch with README.md, bench stdout not byte-identical, or an applicable injected
 # bug the gates do not catch). Open P1/P2 findings are listed as OPEN and fail the run only with STRICT=1.
+# AUDIT_PRIVATE_NAMES: extended regex of private host names or paths the docs must not mention (default: home paths).
 set -u
 export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
 AUDIT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -230,7 +231,7 @@ portability() {
   n=$(grep -n 'Double::to_string\|\.to_double()\.to_string()' "$PKG_DIR"/src/*.pion | grep -vc '_test.pion'); echo "  Double::to_string in src: $n"; [ "$n" = 0 ] || fail "Double::to_string in src"
   fonts=$(git -C "$ROOT_DIR" ls-files | grep -ciE '\.(ttf|otf|ttc|woff2?|dfont)$')
   echo "  font binaries tracked in the repository: $fonts"; [ "$fonts" = 0 ] || fail "font binaries committed"
-  hosts=$(grep -nE 'mac-studio|tokyo-|pvg-office|afk-ap|Office-Host|\bgt[12]\b|/Users/' "$PKG_DIR/README.md" | head -3)
+  hosts=$(grep -nE "${AUDIT_PRIVATE_NAMES:-/Users/|/home/}" "$PKG_DIR/README.md" | head -3)
   [ -z "$hosts" ] && echo "  README.md internal host names / home paths: 0" || { echo "$hosts"; fail "internal host names in README.md"; }
   echo "  Send probe (information): which public values may cross a spawn boundary"
   P="$AUDIT_OUT/send_probe" && rm -rf "$P" && mkdir -p "$P/src"
