@@ -22,7 +22,7 @@ Because it executes purely in safe register-IR interpretation without `PROT_EXEC
 
 ## Toolchain Requirements
 
-- **Minimum recommended Pion toolchain (`wasm_vm >= 0.1.4`)**: `AFK-surf/pion >= 0102195` (`#447`, which lowers `ptr_read/write_{u8,i32,i64}` directly to QBE SSA). Older toolchains (such as pre-`#447` `0f842dc133`) still compile and pass all spec/unit tests with identical semantics, but fall back to C runtime calls on every register/memory access and regress 1.7–5.7×; downstream consumers upgrading to `0.1.4` should bump their pinned Pion toolchain to `>= 0102195` in the same change.
+- **Minimum recommended Pion toolchain (`wasm_vm >= 0.1.4`)**: `AFK-surf/pion >= ce0d4edd` (`#483`, which marks zero-call `Pion.Ptr.*` and `math_sqrt` builtins as call-free leaves so `ld`/`st` inline into the interpreter loop). Older toolchains (such as pre-`#483` `0f842dc133`) still compile and pass all spec/unit tests with identical semantics, but emit out-of-line/runtime calls on register/memory accesses and regress 1.7–5.7×; downstream consumers upgrading to `0.1.4+` should bump their pinned Pion toolchain to `>= ce0d4edd` in the same change.
 - **Peak dispatch throughput**: `AFK-surf/pion >= bec1de0f` (`#502`, shared-table threaded `Jjtbl` dispatch across all 4 QBE emitters) is recommended.
 
 ## Quick Start
@@ -84,10 +84,10 @@ match inst.call("run", [15L]) {
 
 ## Verification
 
-- **138 tests** (`pionc test --only-pkg packages/wasm_vm`):
+- **139 tests** (`pionc test --only-pkg packages/wasm_vm`):
   - 79 official WebAssembly 1.0 spec test suites (`tests/spec/*.bin.gz`, covering arithmetic, control flow, memory, tables, bulk memory, conversions, floats/NaN, linking, traps, UTF-8, and invalid/malformed modules, with every validated function force-lowered to check validator/lowering parity)
   - 25 unit & sandbox DoS tests (`src/units_test.pion`)
-  - 16 host API, lazy-lowering, dynamic-stack, raw-host, Wave 2 fusion/dirty-upper-32/fuel, f64/f32 & fuel/memory-cap tests (`src/api_test.pion`)
+  - 17 host API, lazy-lowering, dynamic-stack, raw-host (including nested re-entry & memory-grow cache refresh), v0.1.4/v0.1.5 fusion (`OP_BR_F` >65535 fallback, `OP_BR_I64_*_I`, `i64.add`+wrap indexed loads/stores, fused `OP_CALL_INDIRECT`, dirty upper-32), f64/f32 & fuel/memory-cap tests (`src/api_test.pion`)
   - 9 adversarial security regression tests (`src/security_test.pion`: public API encapsulation & negative/overflow guards including `stack_slots` cap, whole-module local bomb budget, 32-bit `table.init` production codec & segment indexing, shared-table owner cleanup on overwrite, re-exported host ABI validation, mutable host signature array aliasing isolation, `br_table` IR compile-budget exhaustion, preserved `Table` declared max limits, and multi-function `malformed` precedence over earlier `invalid`)
   - End-to-end `--wasm-plugin` transcript parity test against `wasmi` 0.45 (`src/e2e_test.pion`)
   - Deterministic mutation fuzz test (`src/fuzz_test.pion`)
@@ -96,36 +96,24 @@ match inst.call("run", [15L]) {
 
 ## Benchmarks
 
-Same-machine comparison against Rust `wasmi 0.45.0` (`--release`, `lto = "fat"`, `codegen-units = 1`, `rustc 1.96.0`) on Linux `x86_64` (`Intel Xeon Platinum 8581C`, `pionc` `7a164387`, shared host under concurrent load; strictly interleaved rounds, byte-for-byte identical stdout SHA-256).
+Same-machine, strictly interleaved comparison (`bench/compare.py`, 5 rounds, byte-for-byte identical checksums across all 4 modes) of `wasm_vm 0.1.5` (`pionc` `bec1de0f`) against Rust `wasmi 2.0.5` (`--release`, `lto = "fat"`, `codegen-units = 1`, lazy-translation):
 
-> **Note on `pionc 7a164387` inlining regression**: Disassembly shows that `pionc 7a164387` does not inline `ld`/`st` (`src/exec.pion`) into `run` (emitting 382 calls to `ld` and 140 calls to `st` inside the interpreter dispatch loop, costing roughly 1.8×–3× compared to earlier compiler revisions such as `ce7ca6a`). The `0.45x` geomean below reflects this known `pionc 7a164387` inlining regression (tracked with the Pion compiler team), not merely QBE vs LLVM fat LTO.
+### Linux `x86_64` (AMD Ryzen 7 PRO 8845HS, pinned physical cores)
 
-### Whole-Suite (`scripts/bench_compare.py`, `--warmup 1 --rounds 5`)
-
-Stdout SHA-256 verified identical across all implementations and rounds:
-`043eebc0e985834fbda29b41fe2f315b8731028e5f9f42372f69aa3c6553311d`
-
-| Mode | Implementation | Median (ms) | Min (ms) | P95 (ms) | Peak RSS | Speedup (vs `wasmi`) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Fuel on | `wasm_vm` (Pion) | 4438.740 | 2775.764 | 4935.800 | **4.88 MiB** | 0.51x |
-| Fuel on | `wasmi 0.45` (Rust) | 2251.958 | 2031.131 | 2379.110 | 8.84 MiB | 1.00x (baseline) |
-| Fuel off | `wasm_vm` (Pion) | 3518.402 | 3177.378 | 4057.952 | **4.83 MiB** | 0.42x |
-| Fuel off | `wasmi 0.45` (Rust) | 1461.006 | 1160.933 | 2000.281 | 8.60 MiB | 1.00x (baseline) |
-
-### Per-Workload (`bench/compare.py`, 5 interleaved rounds)
-
-| Workload | `wasm_vm` fuel (ms) | `wasm_vm` no-fuel (ms) | `wasmi` fuel (ms) | `wasmi` no-fuel (ms) | vs `wasmi` (fuel) | vs `wasmi` (no fuel) | Checksum |
+| Workload | `wasm_vm` fuel (ms) | `wasm_vm` no-fuel (ms) | `wasmi 2.0.5` fuel (ms) | `wasmi 2.0.5` no-fuel (ms) | vs `wasmi` (fuel) | vs `wasmi` (no fuel) | Checksum |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `fib_rec` | 123.236 | 120.084 | 75.279 | 75.489 | 0.61x | 0.63x | `e2b42a7082126ffa` same ×4 |
-| `sieve_100k` | 19.258 | 17.078 | 5.611 | 5.413 | 0.29x | 0.32x | `1e3ee134d5f4e204` same ×4 |
-| `sha256_64kb` | 51.727 | 58.866 | 18.588 | 18.721 | 0.36x | 0.32x | `01b147d6bbac01a1` same ×4 |
-| `json_filter_1k` | 55.430 | 54.560 | 21.668 | 22.134 | 0.39x | 0.41x | `6e7bf0f0115a7569` same ×4 |
-| `sched_score_100` | 4.100 | 3.745 | 1.291 | 1.364 | 0.31x | 0.36x | `a2a5d6393c8468c7` same ×4 |
-| `cold_instantiate` | 1.152 | 0.997 | 1.250 | 0.950 | **1.09x** | 0.95x | `07ee7e07b4b19223` same ×4 |
-| `warm_instantiate` | 0.045 | 0.044 | 0.044 | 0.043 | 0.98x | 0.96x | `07ee7e07b4b19223` same ×4 |
-| **Geomean (6 workloads)** | | | | | **0.45x** | **0.46x** | all equal |
+| `fib_rec` | 15.266 | 13.411 | 20.310 | 18.446 | **1.33x** | **1.38x** | `e2b42a7082126ffa` same ×4 |
+| `sieve_100k` | 3.851 | 3.760 | 3.474 | 3.306 | 0.90x | 0.88x | `1e3ee134d5f4e204` same ×4 |
+| `sha256_64kb` | 10.434 | 10.678 | 9.844 | 9.479 | 0.94x | 0.89x | `01b147d6bbac01a1` same ×4 |
+| `json_filter_1k` | 7.414 | 7.138 | 6.253 | 5.965 | 0.84x | 0.84x | `6e7bf0f0115a7569` same ×4 |
+| `sched_score_100` | 0.667 | 0.637 | 0.483 | 0.450 | 0.72x | 0.71x | `a2a5d6393c8468c7` same ×4 |
+| `cold_instantiate` | 0.158 | 0.184 | 0.217 | 0.239 | **1.37x** | **1.30x** | `07ee7e07b4b19223` same ×4 |
+| `warm_instantiate` | 0.020 | 0.019 | 0.019 | 0.022 | 0.97x | **1.12x** | `07ee7e07b4b19223` same ×4 |
+| **Geomean (6 workloads)** | | | | | **0.99x** | **0.97x** | all equal |
 
-- **Strengths**: ~45% lower peak RSS (`4.88 MiB` vs `8.84 MiB`), faster `cold_instantiate` with fuel on (`1.09x`), parity on `warm_instantiate` (`0.98x`), zero dependencies, and full Wasm32 host portability.
-- **Weaknesses**: tight integer/memory compute loops (`sieve_100k`, `sched_score_100`, `sha256_64kb`) currently run at `0.29x–0.39x` of Rust `wasmi 0.45`, primarily due to the `pionc 7a164387` `ld`/`st` non-inlining regression noted above.
+### macOS `arm64` (Apple M5 Pro, idle load ~1.2)
+
+- `bench.wasm` (5 interleaved rounds vs `wasmi 2.0.5`): `fib_rec` **1.61x** fuel / **1.15x** no-fuel, `sieve_100k` 0.50x / 0.53x, `sha256_64kb` 0.75x / 0.75x, `json_filter_1k` 0.68x / 0.61x, `sched_score_100` 0.68x / 0.60x, `cold_instantiate` **1.29x** / **1.30x** (`warm_instantiate` 6.3 µs).
+- Real-world cold start & host calls: 4 MB `spidermonkey.wasm` compile+instantiate **11.2 ms** (x64: **18.5 ms**, 216 MB/s); `hostcall_noop_raw` **8.8 ns/call** (x64: **19.4 ns/call**); 20-instance incremental RSS **18.0 KB/instance**.
 
 See [`bench/README.md`](bench/README.md) for reproduction commands.
