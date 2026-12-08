@@ -20,7 +20,7 @@ Reference baselines:
   - `scripts/check_folio_red.sh`: `0` red packages left (`PASS`).
   - `thread_smoke` (`9` programs), `wasm32` smoke (`150` packages), `packages/crypto/audit/ct_ssa_check.py` (`RESULT: PASS`), `packages/folio/worker/test_abi.mjs` (`Binaryen 123` and `Binaryen 125`): `PASS`.
 - **SIMD & 0-FMA disassembly gates**:
-  - `linux-x86_64`: `7` `pion_simd_*` symbols in `folio-cli` (`pion_simd_fill_rgba8_bytes`, `pion_simd_over_mask_rgba8`, `pion_simd_over_rgba8`, `pion_simd_over_solid_mask_rgba8`, `pion_simd_over_solid_rgba8`, `pion_simd_i8_dot`, `pion_simd_i8_mv`), `235` AVX2 `ymm` instructions, **`0` FMA instructions** (`libpionrt.a` + `libpionrt_simd.a` + `folio-cli`).
+  - `linux-x86_64`: `9` global text `pion_simd_*` symbols in `folio-cli` (`pion_simd_fill_rgba8_bytes`, `pion_simd_over_mask_rgba8`, `pion_simd_over_rgba8`, `pion_simd_over_solid_mask_rgba8`, `pion_simd_over_solid_rgba8`, `pion_simd_i8_dot`, `pion_simd_i8_mv`, plus `pion_simd_fill_rgba8` and `pion_simd_f32`), `235` AVX2 `ymm` instructions, **`0` FMA instructions** (`libpionrt.a` + `libpionrt_simd.a` + `folio-cli`).
   - `macos-arm64`: `6` `_pion_simd_*` symbols present (`_pion_simd_fill_rgba8`, `_pion_simd_fill_rgba8_bytes`, `_pion_simd_over_mask_rgba8`, `_pion_simd_over_rgba8`, `_pion_simd_over_solid_mask_rgba8`, `_pion_simd_over_solid_rgba8`), `645` NEON vector instructions (`3,056,168 B` `folio-cli`), **`0` arm64 FMA instructions**.
   - `wasm32` (`pdf-worker.wasm` `-Oz`, `Binaryen 123` & `Binaryen 125`): **`0` FMA instructions** in code sections (excluding multi-line `(data ...)` segments).
 - **Pixel Parity Gates**:
@@ -46,7 +46,7 @@ Reference baselines:
 | `pion@6057c1ee` (`Binaryen 123`, SHA `6ab357eb…`) | `2,037,445 B` (`-34.31%`) | `1,029,753 B` (`-30.85%`) | `893,440 B` (`-28.17%`) | `970,416 B` / `1,393` | `1,062,839 B` / `90` active |
 | **`pion@6057c1ee` (`Binaryen 125`, SHA `107aacc5…`)** | **`2,037,202 B` (`-34.32%`)** | **`1,029,810 B` (`-30.85%`)** | **`893,421 B` (`-28.18%`)** | **`970,175 B` / `1,392`** | **`1,062,839 B` / `90` active** |
 
-*(Section ledger reflects PR `#119`/`#120`/`#121` W4 pipeline changes on `pion-packages@262cc9ea` plus `pion#522` bulk helpers; retains `90` active data segments vs `1,451` in frozen Rust, `-34.32%` raw and `-28.18%` `brotli -11` vs Rust.)*
+*(Section ledger reflects PR `#119`/`#120` W4 pipeline changes on `pion-packages@262cc9ea` plus `pion#522` bulk helpers; retains `90` active data segments vs `1,451` in frozen Rust, `-34.32%` raw and `-28.18%` `brotli -11` vs Rust.)*
 
 ### 3.2 Fresh-Process Startup Breakdown (`vector_paths p0@256`, pinned core, 2 warmup + 20 rounds)
 
@@ -62,12 +62,12 @@ Reference baselines:
 
 ### 3.3 W1 18-Cell Paired Wasm32 (`aa_timing.py`, `--warmup 2 --rounds 5 --repeat 8`, `iters 2..7`)
 
-*(Note: during W1 Wasm32 collection on `linux-x86_64`, shared host 1-minute load average was `11.49–16.30` on `default` and `16.37–42.31` on `steady`; runs remained strictly paired A/B on pinned quietest CPU core `13`. Per-cell 95% CIs use exact 5-round Student-t `t_0.025,4 = 2.776`; `aa_stats.py` bucket aggregates use normal `z = 1.96`.)*
+*(Note: during W1 Wasm32 collection on `linux-x86_64`, shared host 1-minute load average was `11.49–16.30` on `default` and `16.37–42.31` on `steady`; runs remained strictly paired A/B on pinned quietest CPU core `13`. Per-cell 95% CIs use exact 5-round Student-t `t_0.025,4 = 2.776`; `aa_stats.py` bucket aggregates use the one-sided 95% Student-t approximation (factor `2.129918` at `n=5`).)*
 
 - **`default` tier** ([`w4-6057c1ee-w1-wasm-default.tsv.gz`](./w4-6057c1ee-w1-wasm-default.tsv.gz)):
   - **Bucket sum (`ALL all`)**: **`0.8833x [0.8678, 0.8991]`** (`p50 = 1,573.082 ms`, `p95 = 1,815.711 ms`, improved from `74ca0674` `0.9236x` and `a253` `0.9304x`).
   - **Cold render0 (`ALL all`, `render` iter 0 only)**: **`0.7906x [0.7553, 0.8276]`**; **full cold-start phase sum** (`compile + Instance+ABI + copy_in + open + copy0 + render0`): **`0.8122x`**.
-  - **Wasm compile (`ALL all`)**: `0.5643x [0.5257, 0.6057]`; **Wasm `instantiate` (`ALL all`)**: **`0.8921x [0.8278, 0.9613]`**.
+  - **Wasm compile (`ALL all`)**: `0.5643x [0.5257, 0.6057]`; **Wasm `Instance + ABI` (`instantiate` + first `abi_version`, `ALL all`)**: **`0.8921x [0.8278, 0.9613]`** (vs isolated `Instance` alone `0.9187x` in §3.2).
   - **Open (`ALL all`)**: `1.5222x [1.2904, 1.7957]`; **Copy in (`ALL all`)**: `4.4334x [4.0871, 4.8090]`; **Copy out (`ALL all`)**: `1.1048x [1.0588, 1.1527]`; **Process CPU (`ALL all`)**: **`0.9130x [0.8961, 0.9302]`**.
   - **18-cell per-page geomean**: **`0.6235x`** (improved from `0.6805x` on `74ca0674` / `0.7810x` legacy sum), **`6/18`** cells `> 1.00x` (`vector_paths@256`, `path_rendering_16@256/1024`, `integration_coat_of_arms@256/1024/4096`).
 - **`--no-liftoff` (`steady` tier)** ([`w4-6057c1ee-w1-wasm-steady.tsv.gz`](./w4-6057c1ee-w1-wasm-steady.tsv.gz)):
@@ -189,7 +189,7 @@ Fresh `--release --profile=cpu,alloc` (`PION_PROF_MODES=3`, `PION_PROF_SAMPLE_RA
 | `integration_coat_of_arms@4096` | `210.404 ms` (`rep=16`) | `2,062.7` | `1,086/1,292` | `103.08 MiB` (`2,153,651`) | `1,133.49 MiB` (`186,622`) | `5,386,343 / 7,539,807 / 2,153,468` | `[external]` `37.9%`; `strip_render` `30.6%`; `Tiles::sort_tiles` `4.2%`; `pion_simd_fill_rgba8_bytes` `3.0%` | `ContentParser::num_at` (`rc:other` `8.7%` @ `folio_syntax/src/content.pion:544`); `ContentParser::read_instruction` (`rc:scope_drop` `8.7%` @ `:253`); `ContentParser::dispatch` (`rc:other` `8.5%` @ `:623`) |
 | `path_rendering_16@4096` | `41.985 ms` (`rep=21`) | `765.7` | `303/557` | `23.25 MiB` (`506,016`) | `1,175.03 MiB` (`93,457`) | `1,212,970 / 1,718,799 / 505,833` | `pion_simd_fill_rgba8_bytes` `44.9%`; `[external]` `40.6%`; `rect_render` `4.6%`; `pion_prof_on_rc_dec` `1.7%` | `Ctx::interpret` (`rc:other` `8.3%` + `rc:scope_drop` `7.4%` @ `folio_interpret/src/ops.pion:400`); `ContentParser::dispatch` (`rc:other` `7.0%` @ `folio_syntax/src/content.pion:623`) |
 
-*(Note: during `tokyo-prof-only`, background host CPU load inflated the clean baseline timing for the slow cells (`rep=16..378`), whereas the clean idle M5 Max paired gate latencies in §5 record the true uncontended render times.)*
+*(Note: during the `folio_prof` profiling batch, background host CPU load inflated the clean baseline timing for the slow cells (`rep=16..378`), whereas the clean idle M5 Max paired gate latencies in §5 record the true uncontended render times.)*
 
 **Top 15 Aggregate CPU Hotspots across the 9 `folio_prof` cells** (mean ex-`sha_block` share across all 9 cells):
 
