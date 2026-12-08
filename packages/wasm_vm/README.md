@@ -9,10 +9,10 @@ Because it executes purely in safe register-IR interpretation without `PROT_EXEC
 - **Pure Pion, Zero Dependencies, `World`-Free**:
   - Zero `[dependencies]`, zero `extern "C"`, zero `World` references in `src/`.
   - Compiles and executes identically on Native (Debug / Release) and Wasm32 (Debug / Release).
-- **Single-Pass Decode, Validate & Register-IR Lowering (`decode.pion`, `validate.pion`, `compile_ir.pion`, `ir.pion`)**:
-  - Full WebAssembly 1.0 binary decoding and validation (preserving spec error stages: `malformed:`, `invalid:`, `unlinkable:`, `uninstantiable:`).
+- **Eager Validation + Lazy Per-Function IR Lowering (`decode.pion`, `validate.pion`, `compile_ir.pion`, `ir.pion`)**:
+  - Full WebAssembly 1.0 binary decoding and eager validation at `compile()` time (preserving exact spec error stages `malformed:`, `invalid:`, `unlinkable:`, `uninstantiable:` and compile-time local/frame/IR budgets), followed by lazy per-function register-IR lowering on first call with PC-relative branches and self-patching direct `OP_CALL` pointers.
   - Zero per-instruction heap allocation on compile paths; malformed or invalid modules always return `Err`, never panic.
-  - Compact register IR with jump-table dispatch (`exec.pion`) and cold-path split (`exec_cold.pion`).
+  - Compact register IR with jump-table dispatch (`exec.pion`, including hot `f64`/`f32` ops with canonical NaN) and cold-path split (`exec_cold.pion`), plus a geometrically growing 512-slot (4 KiB initial) register stack.
 - **Production Sandbox & DoS Defenses (`WasmConfig`, `HostLinker`)**:
   - **Fuel metering**: charges instructions, local zeroing at function entry (`ENTER`), `memory.grow`, and bulk memory/table operations *before* acting. Cross-instance calls share the caller's fuel budget and metered code can never call unmetered code.
   - **Memory & table caps**: `WasmConfig::sandbox_4mib()` (4 MiB memory, 4096 table elements, 10M fuel), `WasmConfig::sandbox_16mib()` (16 MiB memory, 16384 table elements, 50M fuel), and `WasmConfig::default()`. `memory.grow` past `max_pages` returns `-1` cleanly.
@@ -61,9 +61,9 @@ match inst.call("run", [15L]) {
 ## Public API Overview
 
 - **Configuration & Compilation**: `WasmConfig::{default, sandbox_4mib, sandbox_16mib}`, `compile(bytes, cfg) -> Result[WasmModule, String]`
-- **Module Introspection (read-only; `imports` shares each signature's `FuncType` instead of copying it per import)**: `WasmModule::{imports, func_type, num_funcs, num_globals, num_tables, num_mems, export_idx}`, `WasmImport::{module, name, ty, kind}`, `ImportType::{FuncImport(FuncType), TableImport(Limits), MemoryImport(Limits), GlobalImport(type, mutable)}`, `WasmInstance::module`
-- **Linking & Instantiation**: `HostLinker::{new, define_func, define, get, define_instance}`, `Extern`, `HostFunc`, `Memory::{try_new, new, pages, byte_len, max_pages, grow}`, `Table::{try_new, new, size, max_size, clear}` (`clear` nulls every entry and drops the instances a table holds, breaking table <-> instance cycles; calls through cleared entries trap with `TRAP_UNINIT_ELEM`), `GlobalRef::{new, val_type, is_mutable, get, set, try_set}`, `instantiate(module, linker, cfg) -> Result[WasmInstance, String]` (prefer `Memory::try_new` and `Table::try_new` over the clamping `new` constructors for untrusted limits)
-- **Execution & Fuel**: `WasmInstance::{call, invoke_index, fuel_remaining, set_fuel, last_trap, has_export, export_extern, global}`
+- **Module Introspection (read-only; `imports` shares each signature's `FuncType` instead of copying it per import)**: `WasmModule::{imports, func_type, num_funcs, num_globals, num_tables, num_mems, export_idx, compiled_ir_bytes}`, `WasmImport::{module, name, ty, kind}`, `ImportType::{FuncImport(FuncType), TableImport(Limits), MemoryImport(Limits), GlobalImport(type, mutable)}`, `WasmInstance::module`
+- **Linking & Instantiation**: `HostLinker::{new, define_func, define_func_raw, define, get, define_instance}`, `Extern`, `HostFunc::{new, new_raw, params, results, param_count, result_count}`, `Memory::{try_new, new, pages, byte_len, max_pages, grow}`, `Table::{try_new, new, size, max_size, clear}` (`clear` nulls every entry and drops the instances a table holds, breaking table <-> instance cycles; calls through cleared entries trap with `TRAP_UNINIT_ELEM`), `GlobalRef::{new, val_type, is_mutable, get, set, try_set}`, `instantiate(module, linker, cfg) -> Result[WasmInstance, String]` (prefer `Memory::try_new` and `Table::try_new` over the clamping `new` constructors for untrusted limits)
+- **Execution, Raw Host Callbacks & Fuel**: `WasmInstance::{call, invoke_index, host_arg, host_set_result, set_host_trap, fuel_remaining, set_fuel, last_trap, has_export, export_extern, global}`
 - **Linear Memory & Plugin ABI Helpers**: `WasmInstance::{memory_size, read_mem, write_mem, alloc_bytes, free_ptr, put_bytes, read_len_prefixed}`
 - **Lifecycle**: `WasmInstance::{release_memory, reset, reset_with_fuel}`
 - **Traps**: `WasmTrap`, `trap_name(code)`, `TRAP_NONE`, `TRAP_UNREACHABLE`, `TRAP_MEM_OOB`, `TRAP_DIV_ZERO`, `TRAP_INT_OVERFLOW`, `TRAP_INVALID_CONV`, `TRAP_TABLE_OOB`, `TRAP_UNINIT_ELEM`, `TRAP_SIG_MISMATCH`, `TRAP_STACK_OVERFLOW`, `TRAP_OUT_OF_FUEL`, `TRAP_HOST`, `TRAP_TABLE_ACCESS_OOB`
@@ -75,14 +75,14 @@ match inst.call("run", [15L]) {
 - **Register & i32/f32 representation**: Registers are 8-byte slots; `i32`/`f32` values live in the low 32 bits with upper 32 bits unspecified. Every `i32` reader inspects the low 32 bits only, `i64.extend_i32_s` emits `EXT32_S`, and host boundaries (`call`, `invoke_index`, `GlobalRef::get`) zero-extend `i32`/`f32` to the low 32 bits.
 - **Lazy operands**: `local.get` and constant operands never cross control-flow boundaries; entering any `block`, `loop`, or `if` materializes pending lazy local reads.
 - **Fuel accounting**: Basic-block fuel is charged at `ENTER` (including local zeroing) and `FUEL`; `memory.grow` and bulk memory/table ops charge *before* allocating or writing; cross-instance calls run on the caller's fuel and depth budget, and metered code never enters unmetered code.
-- **Safety boundaries**: All internal buffer/pointer/index/signature fields of `Memory`, `GlobalRef`, `Table`, `FuncType`, `HostFunc`, `HostLinker`, `WasmInstance`, and `WasmModule` are `priv` (with defensive-copy accessors and runtime arity/type checks against the module's validated `FuncType` table); `compile` enforces per-function (`50,000`) and whole-module (`1,000,000`) local budgets plus an IR word budget (`8,388,608` words = 64 MiB) with pre-emit reservation and 64-bit overflow checks.
+- **Safety boundaries**: All internal buffer/pointer/index/signature fields of `Memory`, `GlobalRef`, `Table`, `FuncType`, `HostFunc`, `HostLinker`, `WasmInstance`, and `WasmModule` are `priv` (with defensive-copy accessors and runtime arity/type checks against the module's validated `FuncType` table); `compile` makes an owned copy of the input `Bytes`, eagerly validates every function (enforcing per-function `50,000` and whole-module `1,000,000` local budgets plus compile-time `br_table` IR budget checks), and lowers each defined function lazily on first invocation while caching per-function IR and a reusable lowering scratch state on `WasmModule` under the `8,388,608`-word (64 MiB) module IR budget (trapping with `TRAP_HOST` if exceeded during lazy lowering).
 
 ## Verification
 
-- **123 tests** (`pionc test --only-pkg packages/wasm_vm`):
-  - 79 official WebAssembly 1.0 spec test suites (`tests/spec/*.bin.gz`, covering arithmetic, control flow, memory, tables, bulk memory, conversions, floats/NaN, linking, traps, UTF-8, and invalid/malformed modules)
+- **136 tests** (`pionc test --only-pkg packages/wasm_vm`):
+  - 79 official WebAssembly 1.0 spec test suites (`tests/spec/*.bin.gz`, covering arithmetic, control flow, memory, tables, bulk memory, conversions, floats/NaN, linking, traps, UTF-8, and invalid/malformed modules, with every validated function force-lowered to check validator/lowering parity)
   - 25 unit & sandbox DoS tests (`src/units_test.pion`)
-  - 6 host API & fuel/memory-cap tests (`src/api_test.pion`)
+  - 14 host API, lazy-lowering, dynamic-stack, raw-host, f64/f32 & fuel/memory-cap tests (`src/api_test.pion`)
   - 9 adversarial security regression tests (`src/security_test.pion`: public API encapsulation & negative/overflow guards including `stack_slots` cap, whole-module local bomb budget, 32-bit `table.init` production codec & segment indexing, shared-table owner cleanup on overwrite, re-exported host ABI validation, mutable host signature array aliasing isolation, `br_table` IR compile-budget exhaustion, preserved `Table` declared max limits, and multi-function `malformed` precedence over earlier `invalid`)
   - End-to-end `--wasm-plugin` transcript parity test against `wasmi` 0.45 (`src/e2e_test.pion`)
   - Deterministic mutation fuzz test (`src/fuzz_test.pion`)
