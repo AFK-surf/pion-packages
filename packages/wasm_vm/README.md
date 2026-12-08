@@ -12,7 +12,9 @@ Because it executes purely in safe register-IR interpretation without `PROT_EXEC
 - **Eager Validation + Lazy Per-Function IR Lowering (`decode.pion`, `validate.pion`, `compile_ir.pion`, `ir.pion`)**:
   - Full WebAssembly 1.0 binary decoding and eager validation at `compile()` time (preserving exact spec error stages `malformed:`, `invalid:`, `unlinkable:`, `uninstantiable:` and compile-time local/frame/IR budgets), followed by lazy per-function register-IR lowering on first call with PC-relative branches and self-patching direct `OP_CALL` pointers.
   - Zero per-instruction heap allocation on compile paths; malformed or invalid modules always return `Err`, never panic.
-  - Compact register IR with jump-table dispatch (`exec.pion`, including hot `f64`/`f32` ops with canonical NaN) and cold-path split (`exec_cold.pion`), plus a geometrically growing 512-slot (4 KiB initial) register stack.
+- **Compact 32-Bit Register IR & Threaded Dispatch (`exec.pion`, `exec_cold.pion`)**:
+  - Single-word 32-bit compact instructions (`[op8, a8, b8, c8]`, with 2-word 32-bit immediate / branch forms) cut post-lowering IR footprint to ~1.0–1.25× input `.wasm` size (`bench.wasm` 1.225×, `sched_vn_affinity` 0.898×, `view_counter_demo` 1.053×).
+  - Exhaustive 0..255 `u8` jump-table dispatch (`exec.pion`) with hot `f64`/`f32` ops (canonical NaN), cold-path split (`OP_COLD`), dedicated threaded `OP_WIDE` (`exec_wide`) for rare `frame > 255` functions, and a geometrically growing 512-slot (4 KiB initial) register stack.
 - **Production Sandbox & DoS Defenses (`WasmConfig`, `HostLinker`)**:
   - **Fuel metering**: charges instructions, local zeroing at function entry (`ENTER`), `memory.grow`, and bulk memory/table operations *before* acting. Cross-instance calls share the caller's fuel budget and metered code can never call unmetered code.
   - **Memory & table caps**: `WasmConfig::sandbox_4mib()` (4 MiB memory, 4096 table elements, 10M fuel), `WasmConfig::sandbox_16mib()` (16 MiB memory, 16384 table elements, 50M fuel), and `WasmConfig::default()`. `memory.grow` past `max_pages` returns `-1` cleanly.
@@ -23,7 +25,7 @@ Because it executes purely in safe register-IR interpretation without `PROT_EXEC
 ## Toolchain Requirements
 
 - **Minimum recommended Pion toolchain (`wasm_vm >= 0.1.4`)**: `AFK-surf/pion >= ce0d4edd` (`#483`, which marks zero-call `Pion.Ptr.*` and `math_sqrt` builtins as call-free leaves so `ld`/`st` inline into the interpreter loop). Older toolchains (such as pre-`#483` `0f842dc133`) still compile and pass all spec/unit tests with identical semantics, but emit out-of-line/runtime calls on register/memory accesses and regress 1.7–5.7×; downstream consumers upgrading to `0.1.4+` should bump their pinned Pion toolchain to `>= ce0d4edd` in the same change.
-- **Peak dispatch throughput**: `AFK-surf/pion >= bec1de0f` (`#502`, shared-table threaded `Jjtbl` dispatch across all 4 QBE emitters) is recommended.
+- **Peak dispatch throughput (`wasm_vm >= 0.1.6`)**: `AFK-surf/pion >= bec1de0f` (`#502`, shared-table threaded `Jjtbl` dispatch across all 4 QBE emitters) is recommended; `AFK-surf/pion >= efbb3783` (`#529`, proven `u8` `Jjtbl` bounds-check elimination + redundant `Oextuw` removal) further eliminates per-arm `cmp`/`jae`/`bhs` bounds checks across the exhaustive 0..255 dispatch tables.
 
 ## Quick Start
 
@@ -80,14 +82,14 @@ match inst.call("run", [15L]) {
 - **Register & i32/f32 representation**: Registers are 8-byte slots; `i32`/`f32` values live in the low 32 bits with upper 32 bits unspecified. Every `i32` reader inspects the low 32 bits only, `i64.extend_i32_s` emits `EXT32_S`, and host boundaries (`call`, `invoke_index`, `GlobalRef::get`) zero-extend `i32`/`f32` to the low 32 bits.
 - **Lazy operands**: `local.get` and constant operands never cross control-flow boundaries; entering any `block`, `loop`, or `if` materializes pending lazy local reads.
 - **Fuel accounting**: Basic-block fuel is charged at `ENTER` (including local zeroing) and `FUEL`; `memory.grow` and bulk memory/table ops charge *before* allocating or writing; cross-instance calls run on the caller's fuel and depth budget, and metered code never enters unmetered code.
-- **Safety boundaries**: All internal buffer/pointer/index/signature fields of `Memory`, `GlobalRef`, `Table`, `FuncType`, `HostFunc`, `HostLinker`, `WasmInstance`, and `WasmModule` are `priv` (with defensive-copy accessors and runtime arity/type checks against the module's validated `FuncType` table); `compile` makes an owned copy of the input `Bytes`, eagerly validates every function (enforcing per-function `50,000` and whole-module `1,000,000` local budgets plus compile-time `br_table` IR budget checks), and lowers each defined function lazily on first invocation while caching per-function IR and a reusable lowering scratch state on `WasmModule` under the `8,388,608`-word (64 MiB) module IR budget (trapping with `TRAP_HOST` if exceeded during lazy lowering).
+- **Safety boundaries**: All internal buffer/pointer/index/signature fields of `Memory`, `GlobalRef`, `Table`, `FuncType`, `HostFunc`, `HostLinker`, `WasmInstance`, and `WasmModule` are `priv` (with defensive-copy accessors and runtime arity/type checks against the module's validated `FuncType` table); `compile` makes an owned copy of the input `Bytes`, eagerly validates every function (enforcing per-function `50,000` and whole-module `1,000,000` local budgets plus compile-time `br_table` IR budget checks), and lowers each defined function lazily on first invocation while caching per-function IR and a reusable lowering scratch state on `WasmModule` under the `8,388,608`-word (32 MiB of 32-bit IR words) module IR budget (trapping with `TRAP_HOST` if exceeded during lazy lowering).
 
 ## Verification
 
-- **140 tests** (`pionc test --only-pkg packages/wasm_vm`):
-  - 79 official WebAssembly 1.0 spec test suites (`tests/spec/*.bin.gz`, covering arithmetic, control flow, memory, tables, bulk memory, conversions, floats/NaN, linking, traps, UTF-8, and invalid/malformed modules, with every validated function force-lowered to check validator/lowering parity)
+- **143 tests** (`pionc test --only-pkg packages/wasm_vm`, native and `--target wasm32`):
+  - 79 official WebAssembly 1.0 spec test suites (`tests/spec/*.bin.gz`, 25,508 assertions covering arithmetic, control flow, memory, tables, bulk memory, conversions, floats/NaN, linking, traps, UTF-8, and invalid/malformed modules, with every validated function force-lowered to check validator/lowering parity)
   - 25 unit & sandbox DoS tests (`src/units_test.pion`)
-  - 18 host API, lazy-lowering, dynamic-stack, raw-host (including nested re-entry & memory-grow cache refresh), v0.1.4/v0.1.5 fusion (`OP_BR_F` short + >65535 fallback, `OP_BR_I64_*_I`, `i64.add`+wrap indexed loads/stores, fused `OP_CALL_INDIRECT`, dirty upper-32), `decode_module` buffer isolation, f64/f32 & fuel/memory-cap tests (`src/api_test.pion`)
+  - 21 host API, lazy-lowering, dynamic-stack, raw-host (including nested re-entry & memory-grow cache refresh), v0.1.4/v0.1.5/v0.1.6 compact 32-bit IR, threaded `OP_WIDE` (`frame > 255`) immediate/retarget/lazy-shadowing/cold-op, fusion (`OP_BR_F`, `OP_I32_ADD_SHL1..3`, `OP_I64_ANDNOT`, `OP_MEMCPY_64`, `OP_BR_LD_U8_ADD_Z`, `OP_CALL_C1`, `OP_ENTER_CONST`, `OP_LD_I32_ABS`/`OP_ST_32_ABS` non-wrapping OOB), `decode_module` buffer isolation, f64/f32 & fuel/memory-cap tests (`src/api_test.pion`)
   - 9 adversarial security regression tests (`src/security_test.pion`: public API encapsulation & negative/overflow guards including `stack_slots` cap, whole-module local bomb budget, 32-bit `table.init` production codec & segment indexing, shared-table owner cleanup on overwrite, re-exported host ABI validation, mutable host signature array aliasing isolation, `br_table` IR compile-budget exhaustion, preserved `Table` declared max limits, and multi-function `malformed` precedence over earlier `invalid`)
   - End-to-end `--wasm-plugin` transcript parity test against `wasmi` 0.45 (`src/e2e_test.pion`)
   - Deterministic mutation fuzz test (`src/fuzz_test.pion`)
@@ -96,26 +98,28 @@ match inst.call("run", [15L]) {
 
 ## Benchmarks
 
-Same-machine, strictly interleaved comparison (`bench/compare.py`, 5 rounds, byte-for-byte identical checksums across all 4 modes) of `wasm_vm 0.1.5` (`pionc` `bec1de0f`) against Rust `wasmi 2.0.5` (`--release`, `lto = "fat"`, `codegen-units = 1`, lazy-translation):
+Same-machine, strictly interleaved comparison (byte-for-byte identical checksums across all modes) of `wasm_vm 0.1.6` (with `AFK-surf/pion#529` QBE `efbb3783`) against Rust `wasmi 2.0.5` (`--release`, `lto = "fat"`, `codegen-units = 1`, lazy-translation, fuel metering enabled):
 
-### Linux `x86_64` (AMD Ryzen 7 PRO 8845HS, pinned physical cores)
+### Linux `x86_64` (AMD Ryzen 7 PRO 8845HS)
 
-| Workload | `wasm_vm` fuel (ms) | `wasm_vm` no-fuel (ms) | `wasmi 2.0.5` fuel (ms) | `wasmi 2.0.5` no-fuel (ms) | vs `wasmi` (fuel) | vs `wasmi` (no fuel) | Checksum |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `fib_rec` | 15.266 | 13.411 | 20.310 | 18.446 | **1.33x** | **1.38x** | `e2b42a7082126ffa` same ×4 |
-| `sieve_100k` | 3.851 | 3.760 | 3.474 | 3.306 | 0.90x | 0.88x | `1e3ee134d5f4e204` same ×4 |
-| `sha256_64kb` | 10.434 | 10.678 | 9.844 | 9.479 | 0.94x | 0.89x | `01b147d6bbac01a1` same ×4 |
-| `json_filter_1k` | 7.414 | 7.138 | 6.253 | 5.965 | 0.84x | 0.84x | `6e7bf0f0115a7569` same ×4 |
-| `sched_score_100` | 0.667 | 0.637 | 0.483 | 0.450 | 0.72x | 0.71x | `a2a5d6393c8468c7` same ×4 |
-| `cold_instantiate` | 0.158 | 0.184 | 0.217 | 0.239 | **1.37x** | **1.30x** | `07ee7e07b4b19223` same ×4 |
-| `warm_instantiate` | 0.020 | 0.019 | 0.019 | 0.022 | 0.97x | **1.12x** | `07ee7e07b4b19223` same ×4 |
-| **Geomean (6 workloads)** | | | | | **0.99x** | **0.97x** | all equal |
+| Workload | `wasm_vm 0.1.6` fuel (ms) | `wasmi 2.0.5` fuel (ms) | vs `wasmi 2.0.5` | Checksum |
+| --- | ---: | ---: | ---: | --- |
+| `fib_rec` | 12.045 | 20.855 | **1.73x** | `e2b42a7082126ffa` |
+| `sieve_100k` | 2.956 | 3.025 | **1.02x** | `1e3ee134d5f4e204` |
+| `sha256_64kb` | 7.394 | 9.139 | **1.24x** | `01b147d6bbac01a1` |
+| `json_filter_1k` | 4.699 | 5.990 | **1.27x** | `6e7bf0f0115a7569` |
+| `sched_score_100` | 0.421 | 0.449 | **1.07x** | `a2a5d6393c8468c7` |
+| `cold_instantiate` | 0.116 | 0.174 | **1.50x** | `07ee7e07b4b19223` |
+| `warm_instantiate` | 0.0131 | 0.0147 | **1.13x** | `07ee7e07b4b19223` |
+| **Geomean (6 workloads)** | | | **1.28x** | all equal |
+| `coremark_1_0` | 27.359 | 25.928 | 0.95x | `0000000040a00000` |
 
-- Linux `x86_64` real-world cold start, host calls & memory: 4 MB `spidermonkey.wasm` compile **18.5 ms** (216 MB/s); `hostcall_noop_raw` **19.4 ns/call**; 20-instance incremental RSS **18.0 KB/instance**.
+- Linux `x86_64` real-world cold start, host calls & memory: 4 MB `spidermonkey.wasm` compile **13.14 ms**; `hostcall_noop_raw` **13.7 ns/call**; 20-instance incremental RSS **23.4 KiB/instance**; `bench.wasm` post-lowering IR **26,836 B / 21,913 B (1.225×)**; extended 14-case suite (`execute` fuel): 9-Int geomean **0.95x**, 4-FP geomean **0.88x** (`matrix_mul_200` **1.32x**, `argon2_3000` **1.15x**, `rev_complement` **1.39x**, `regex_redux` **1.35x**, `mandelbrot_150` 0.67x).
 
-### macOS `arm64` (Apple M5 Pro, idle load ~1.2)
+### macOS `arm64` (Apple M5 Pro, idle load ~1.4)
 
-- `bench.wasm` (5 interleaved rounds vs `wasmi 2.0.5` lazy-translation): `fib_rec` **1.61x** fuel / **1.15x** no-fuel, `sieve_100k` 0.50x / 0.53x, `sha256_64kb` 0.75x / 0.75x, `json_filter_1k` 0.68x / 0.61x, `sched_score_100` 0.68x / 0.60x, `cold_instantiate` **1.29x** / **1.30x** (`warm_instantiate` 6.3 µs).
-- macOS `arm64` real-world cold start & host calls: 4 MB `spidermonkey.wasm` compile+instantiate **11.2 ms**; `hostcall_noop_raw` **8.8 ns/call**.
+- `bench.wasm` (interleaved fuel vs `wasmi 2.0.5` lazy-translation): `fib_rec` **1.44–1.72x**, `sieve_100k` 0.86–0.95x, `sha256_64kb` **1.04x**, `json_filter_1k` **1.11x**, `sched_score_100` 0.98x, `cold_instantiate` **1.44x** (`warm_instantiate` 6.4–7.5 µs).
+- `coremark_1_0`: **15.84 ms** vs `12.23 ms` (**0.77x**); extended 14-case suite (`execute` fuel): 9-Int geomean **0.79x** (10-Int incl. `regex_redux` **0.81x**), 4-FP geomean **0.72x**.
+- macOS `arm64` real-world cold start & host calls: 4 MB `spidermonkey.wasm` compile **8.50 ms**; `hostcall_noop_raw` **6.3 ns/call** (beats `wasmi 2.0.5`'s `6.8 ns/call`).
 
 See [`bench/README.md`](bench/README.md) for reproduction commands (`wasmi 2.0.5` lazy-translation, `--release`, `lto = "fat"`, `codegen-units = 1`).
