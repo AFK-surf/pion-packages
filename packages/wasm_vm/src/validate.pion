@@ -3,9 +3,11 @@
 ///| This follows the validation algorithm of the WebAssembly spec (appendix): an
 ///| operand stack of value types and a control stack of frames, with a frame turning
 ///| "unreachable" (stack-polymorphic) after `br`, `br_table`, `return` and
-///| `unreachable`. Each operand also records where its value lives for the register
-///| compiler (`compile_ir.pion`): a temporary register at its stack depth, a local
-///| read lazily, or a constant not yet materialized.
+///| `unreachable`.
+///|
+///| `ValState` / `validate_function` validates every function body eagerly during
+///| `compile()` without emitting IR (keeping 100% spec error stages and budgets).
+///| `FnState` holds the lowering stacks used lazily on first call (`compile_ir.pion`).
 
 ///| Operand kinds.
 let K_TEMP : Int = 0
@@ -30,21 +32,18 @@ let C_ELSE : Int = 3
 
 let C_FUNC : Int = 4
 
-///| Per-function compile state (validator stacks + register allocation state).
+///| Per-function lowering state (validator stacks + register allocation state).
 ///| Operands are stack indices: a popped operand keeps its data in `vk`/`vt`/`vv`
 ///| until the next push at that depth, so popping allocates nothing; -1 stands for
 ///| the polymorphic operand of unreachable code.
 struct FnState {
   m : WasmModule
-  ///| `m.code` and `m.fuel`, kept here to save a hop on every emit.
+  ///| Scratch IR buffer for the function currently being lowered, and `m.fuel`.
   code : Array[Int64]
   fuel : Bool
-  ///| (word position, function index) pairs of `CALL` words awaiting entry pcs.
-  call_fixups : Array[Int]
   mut func_idx : Int
   mut nparams : Int
   mut nlocals : Int
-  mut total_locals : Int64
   local_types : Array[Int]
   mut results : Array[Int]
   // operand stack (capacity arrays; `sp` is the height)
@@ -58,16 +57,19 @@ struct FnState {
   ///| when an entry is popped, dropped or materialized).
   lazy_cnt : Array[Int]
   mut max_depth : Int
-  // control stack
+  // control stack (capacity arrays; `cn` is the height)
+  mut cn : Int
   ck : Array[Int]
   ch : Array[Int]
   cres : Array[Int]
   cdead : Array[Bool]
+  ///| Loop header word index (relative to current function's `code[0]`), or -1.
   cstart : Array[Int]
-  ///| Head of each frame's branch-fixup chain in `fx_val`/`fx_next` (-1 empty).
+  ///| Head of each frame's branch-fixup chain in `fx_val`/`fx_base`/`fx_next` (-1 empty).
   cfix : Array[Int]
   celse : Array[Int]
   fx_val : Array[Int]
+  fx_base : Array[Int]
   fx_next : Array[Int]
   // fuel charge point saved by a loop frame (position, hi32 flag, cost so far)
   cfp : Array[Int]
@@ -81,7 +83,7 @@ struct FnState {
   mut fuel_hi : Bool
   mut fuel_cost : Int64
   mut entry_pos : Int
-  // first validation error ("" while valid)
+  // first error ("" while valid)
   mut err : String
 }
 
@@ -96,7 +98,7 @@ fn FnState::height(self : FnState) -> Int {
 }
 
 fn FnState::dead(self : FnState) -> Bool {
-  self.cdead[self.cdead.length() - 1]
+  self.cdead[self.cn - 1]
 }
 
 fn FnState::kind(self : FnState, i : Int) -> Int {
@@ -123,7 +125,35 @@ fn FnState::cv(self : FnState, i : Int) -> Int64 {
   }
 }
 
+///| `push` and `pop` make no call on their common path (so QBE saves few registers
+///| around them): growing the stacks, a lazy sign-extension and the error paths go
+///| through `push_slow`, `pop_underflow` and `pop_mismatch`, called last.
 fn FnState::push(self : FnState, kind : Int, ty : Int, v : Int64) -> Unit {
+  let i = self.sp
+  if i >= self.vk.length() || kind == K_SEXT {
+    self.push_slow(kind, ty, v)
+    return
+  }
+  self.vk[i] = kind
+  self.vt[i] = ty
+  self.vv[i] = v
+  let n = i + 1
+  self.sp = n
+  if kind == K_LOCAL {
+    if n > self.lazy_hi {
+      self.lazy_hi = n
+    }
+    let x = v.to_int()
+    if x >= 0 && x < self.lazy_cnt.length() {
+      self.lazy_cnt[x] = self.lazy_cnt[x] + 1
+    }
+  }
+  if n > self.max_depth {
+    self.max_depth = n
+  }
+}
+
+fn FnState::push_slow(self : FnState, kind : Int, ty : Int, v : Int64) -> Unit {
   let i = self.sp
   if i < self.vk.length() {
     self.vk[i] = kind
@@ -140,7 +170,6 @@ fn FnState::push(self : FnState, kind : Int, ty : Int, v : Int64) -> Unit {
       self.lazy_hi = self.sp
     }
     let x = if kind == K_LOCAL { v.to_int() } else { self.local_of_reg(v.to_int()) }
-    // (An out-of-range local is already an error: it is not counted.)
     if x >= 0 && x < self.lazy_cnt.length() {
       self.lazy_cnt[x] = self.lazy_cnt[x] + 1
     }
@@ -151,30 +180,37 @@ fn FnState::push(self : FnState, kind : Int, ty : Int, v : Int64) -> Unit {
 }
 
 fn FnState::push_temp(self : FnState, ty : Int) -> Unit {
-  self.push(if self.dead() { K_ANY } else { K_TEMP }, ty, 0L)
+  let k = if self.dead() { K_ANY } else { K_TEMP }
+  self.push(k, ty, 0L)
 }
 
 ///| Pops one operand of any type (spec `pop_val`): its index, or -1 when
 ///| unreachable code underflows its frame.
 fn FnState::pop_any(self : FnState) -> Int {
-  let top = self.ch.length() - 1
-  let n = self.sp
-  if n == self.ch[top] {
-    if !self.cdead[top] {
-      self.fail("invalid: type mismatch (operand stack underflow)")
-    }
-    return -1
+  self.pop(T_ANY)
+}
+
+fn FnState::pop_underflow(self : FnState, top : Int) -> Int {
+  if !self.cdead[top] {
+    self.fail("invalid: type mismatch (operand stack underflow)")
   }
-  self.uncount(n - 1)
-  self.sp = n - 1
-  n - 1
+  -1
 }
 
 ///| Stack entry `i` stops being a lazy read (popped, dropped or materialized).
 fn FnState::uncount(self : FnState, i : Int) -> Unit {
   let k = self.vk[i]
   if k == K_LOCAL || k == K_SEXT {
-    let x = if k == K_LOCAL { self.vv[i].to_int() } else { self.local_of_reg(self.vv[i].to_int()) }
+    let r = self.vv[i].to_int()
+    let x = if k == K_LOCAL {
+      r
+    } else if r < self.nparams {
+      r
+    } else if r >= self.nparams + 2 && r < self.nlocals + 2 {
+      r - 2
+    } else {
+      -1
+    }
     if x >= 0 && x < self.lazy_cnt.length() && self.lazy_cnt[x] > 0 {
       self.lazy_cnt[x] = self.lazy_cnt[x] - 1
     }
@@ -183,17 +219,44 @@ fn FnState::uncount(self : FnState, i : Int) -> Unit {
 
 ///| Pops one operand that must have type `ty` (spec `pop_val(expect)`).
 fn FnState::pop(self : FnState, ty : Int) -> Int {
-  let o = self.pop_any()
-  let t = self.ty(o)
-  if t != ty && t != T_ANY && ty != T_ANY {
-    self.fail("invalid: type mismatch")
+  let top = self.cn - 1
+  let n = self.sp
+  if n == self.ch[top] {
+    return self.pop_underflow(top)
   }
+  let o = n - 1
+  let k = self.vk[o]
+  if k == K_LOCAL || k == K_SEXT {
+    let r = self.vv[o].to_int()
+    let x = if k == K_LOCAL {
+      r
+    } else if r < self.nparams {
+      r
+    } else if r >= self.nparams + 2 && r < self.nlocals + 2 {
+      r - 2
+    } else {
+      -1
+    }
+    if x >= 0 && x < self.lazy_cnt.length() && self.lazy_cnt[x] > 0 {
+      self.lazy_cnt[x] = self.lazy_cnt[x] - 1
+    }
+  }
+  self.sp = o
+  let t = self.vt[o]
+  if t != ty && t != T_ANY && ty != T_ANY {
+    return self.pop_mismatch(o)
+  }
+  o
+}
+
+fn FnState::pop_mismatch(self : FnState, o : Int) -> Int {
+  self.fail("invalid: type mismatch")
   o
 }
 
 ///| Marks the rest of the current frame unreachable (stack-polymorphic).
 fn FnState::set_dead(self : FnState) -> Unit {
-  let top = self.ch.length() - 1
+  let top = self.cn - 1
   for i in self.ch[top]..<self.sp {
     self.uncount(i)
   }
@@ -202,21 +265,36 @@ fn FnState::set_dead(self : FnState) -> Unit {
 }
 
 fn FnState::push_ctrl(self : FnState, kind : Int, res : Int) -> Unit {
-  self.ck.push(kind)
-  self.ch.push(self.sp)
-  self.cres.push(res)
-  self.cdead.push(false)
-  self.cstart.push(-1)
-  self.cfix.push(-1)
-  self.cfp.push(-1)
-  self.cfh.push(false)
-  self.cfc.push(0L)
-  self.celse.push(-1)
+  let i = self.cn
+  if i < self.ck.length() {
+    self.ck[i] = kind
+    self.ch[i] = self.sp
+    self.cres[i] = res
+    self.cdead[i] = false
+    self.cstart[i] = -1
+    self.cfix[i] = -1
+    self.cfp[i] = -1
+    self.cfh[i] = false
+    self.cfc[i] = 0L
+    self.celse[i] = -1
+  } else {
+    self.ck.push(kind)
+    self.ch.push(self.sp)
+    self.cres.push(res)
+    self.cdead.push(false)
+    self.cstart.push(-1)
+    self.cfix.push(-1)
+    self.cfp.push(-1)
+    self.cfh.push(false)
+    self.cfc.push(0L)
+    self.celse.push(-1)
+  }
+  self.cn = i + 1
 }
 
 ///| Number of values a branch to label `depth` carries (0 for loops in this MVP).
 fn FnState::label_arity(self : FnState, depth : Int) -> Int {
-  let i = self.ck.length() - 1 - depth
+  let i = self.cn - 1 - depth
   if self.ck[i] == C_LOOP {
     0
   } else if self.cres[i] != 0 {
@@ -227,7 +305,7 @@ fn FnState::label_arity(self : FnState, depth : Int) -> Int {
 }
 
 fn FnState::label_type(self : FnState, depth : Int) -> Int {
-  let i = self.ck.length() - 1 - depth
+  let i = self.cn - 1 - depth
   if self.ck[i] == C_LOOP {
     0
   } else {
@@ -235,21 +313,778 @@ fn FnState::label_type(self : FnState, depth : Int) -> Int {
   }
 }
 
-fn FnState::add_fix(self : FnState, fi : Int, f : Int) -> Unit {
+fn FnState::add_fix(self : FnState, fi : Int, f : Int, base_pos : Int) -> Unit {
   self.fx_val.push(f)
+  self.fx_base.push(base_pos)
   self.fx_next.push(self.cfix[fi])
   self.cfix[fi] = self.fx_val.length() - 1
 }
 
 fn FnState::pop_ctrl(self : FnState) -> Unit {
-  let _ = self.ck.pop()
-  let _ = self.ch.pop()
-  let _ = self.cres.pop()
-  let _ = self.cdead.pop()
-  let _ = self.cstart.pop()
-  let _ = self.cfix.pop()
-  let _ = self.celse.pop()
-  let _ = self.cfp.pop()
-  let _ = self.cfh.pop()
-  let _ = self.cfc.pop()
+  self.cn -= 1
+}
+
+// ---------------------------------------------------------------------------
+// Fast eager validation pass (zero IR emission during `compile()`)
+// ---------------------------------------------------------------------------
+
+struct ValState {
+  m : WasmModule
+  mut nparams : Int
+  mut nlocals : Int
+  mut total_locals : Int64
+  mut est_ir_words : Int64
+  local_types : Array[Int]
+  mut results : Array[Int]
+  vt : Array[Int]
+  mut sp : Int
+  mut max_depth : Int
+  mut cn : Int
+  ck : Array[Int]
+  ch : Array[Int]
+  cres : Array[Int]
+  cdead : Array[Bool]
+  mut err : String
+}
+
+fn ValState::new(m : WasmModule) -> ValState {
+  ValState::{
+    m,
+    nparams: 0,
+    nlocals: 0,
+    total_locals: 0L,
+    est_ir_words: 0L,
+    local_types: [],
+    results: [],
+    vt: [],
+    sp: 0,
+    max_depth: 0,
+    cn: 0,
+    ck: [],
+    ch: [],
+    cres: [],
+    cdead: [],
+    err: "",
+  }
+}
+
+fn ValState::fail(self : ValState, msg : String) -> Unit {
+  if self.err.length() == 0 {
+    self.err = msg
+  }
+}
+
+fn ValState::dead(self : ValState) -> Bool {
+  self.cdead[self.cn - 1]
+}
+
+fn ValState::push(self : ValState, ty : Int) -> Unit {
+  let i = self.sp
+  if i < self.vt.length() {
+    self.vt[i] = ty
+  } else {
+    self.vt.push(ty)
+  }
+  let n = i + 1
+  self.sp = n
+  if n > self.max_depth {
+    self.max_depth = n
+  }
+}
+
+fn ValState::pop(self : ValState, ty : Int) -> Unit {
+  let top = self.cn - 1
+  let n = self.sp
+  if n == self.ch[top] {
+    if !self.cdead[top] {
+      self.fail("invalid: type mismatch (operand stack underflow)")
+    }
+    return
+  }
+  let o = n - 1
+  self.sp = o
+  let t = self.vt[o]
+  if t != ty && t != T_ANY && ty != T_ANY {
+    self.fail("invalid: type mismatch")
+  }
+}
+
+fn ValState::pop_t(self : ValState) -> Int {
+  let top = self.cn - 1
+  let n = self.sp
+  if n == self.ch[top] {
+    if !self.cdead[top] {
+      self.fail("invalid: type mismatch (operand stack underflow)")
+    }
+    return T_ANY
+  }
+  let o = n - 1
+  self.sp = o
+  self.vt[o]
+}
+
+fn ValState::set_dead(self : ValState) -> Unit {
+  let top = self.cn - 1
+  self.sp = self.ch[top]
+  self.cdead[top] = true
+}
+
+fn ValState::push_ctrl(self : ValState, kind : Int, res : Int) -> Unit {
+  let i = self.cn
+  if i < self.ck.length() {
+    self.ck[i] = kind
+    self.ch[i] = self.sp
+    self.cres[i] = res
+    self.cdead[i] = false
+  } else {
+    self.ck.push(kind)
+    self.ch.push(self.sp)
+    self.cres.push(res)
+    self.cdead.push(false)
+  }
+  self.cn = i + 1
+}
+
+fn ValState::label_fi(self : ValState, depth : Int) -> Int {
+  if depth < 0 || depth >= self.cn {
+    self.fail("invalid: unknown label \{depth}")
+    return -1
+  }
+  self.cn - 1 - depth
+}
+
+fn ValState::label_arity(self : ValState, depth : Int) -> Int {
+  let i = self.cn - 1 - depth
+  if self.ck[i] == C_LOOP {
+    0
+  } else if self.cres[i] != 0 {
+    1
+  } else {
+    0
+  }
+}
+
+fn ValState::label_type(self : ValState, depth : Int) -> Int {
+  let i = self.cn - 1 - depth
+  if self.ck[i] == C_LOOP {
+    0
+  } else {
+    self.cres[i]
+  }
+}
+
+fn ValState::need_mem(self : ValState) -> Unit {
+  if self.m.mems.length() == 0 {
+    self.fail("invalid: unknown memory 0")
+  }
+}
+
+fn v_local_type(v : ValState, x : Int) -> Int {
+  if x < 0 || x >= v.nlocals {
+    v.fail("invalid: unknown local \{x}")
+    return T_I32
+  }
+  v.local_types[x]
+}
+
+fn v_block_type(v : ValState, r : Reader) -> Int {
+  if r.pos >= r.end {
+    v.fail("malformed: unexpected end")
+    return 0
+  }
+  let b = r.b[r.pos].to_int()
+  if b == 0x40 {
+    r.pos += 1
+    return 0
+  }
+  if b == T_I32 || b == T_I64 || b == T_F32 || b == T_F64 {
+    r.pos += 1
+    return b
+  }
+  let sv = r.fsleb(33)
+  if sv >= 0L {
+    v.fail("invalid: multi-value block types are not supported")
+  } else {
+    v.fail("malformed: invalid block type")
+  }
+  0
+}
+
+fn v_memarg(v : ValState, r : Reader, max_align : Int) -> Unit {
+  let align = r.fu32_full()
+  let _ = r.fu32_full()
+  if align > max_align.to_int64() {
+    v.fail("invalid: alignment must not be larger than natural")
+  }
+}
+
+fn v_load(v : ValState, r : Reader, max_align : Int, ty : Int) -> Unit {
+  v.need_mem()
+  v_memarg(v, r, max_align)
+  v.pop(T_I32)
+  v.push(ty)
+}
+
+fn v_store(v : ValState, r : Reader, max_align : Int, ty : Int) -> Unit {
+  v.need_mem()
+  v_memarg(v, r, max_align)
+  v.pop(ty)
+  v.pop(T_I32)
+}
+
+fn v_unop(v : ValState, in_ty : Int, out_ty : Int) -> Unit {
+  v.pop(in_ty)
+  v.push(out_ty)
+}
+
+fn v_binop(v : ValState, ty : Int, out_ty : Int) -> Unit {
+  v.pop(ty)
+  v.pop(ty)
+  v.push(out_ty)
+}
+
+fn v_call(v : ValState, ft : FuncType, indirect : Bool) -> Unit {
+  if indirect {
+    v.pop(T_I32)
+  }
+  let np = ft.params.length()
+  for k in 0..<np {
+    v.pop(ft.params[np - 1 - k])
+  }
+  if v.err.length() > 0 {
+    return
+  }
+  if !v.dead() {
+    let nr = ft.results.length()
+    let need = v.sp + (if np > nr { np } else { nr }) + 3
+    if need > v.max_depth {
+      v.max_depth = need
+    }
+  }
+  for t in ft.results {
+    v.push(t)
+  }
+}
+
+fn validate_function(v : ValState, func_idx : Int, r : Reader) -> Result[Unit, String] {
+  let m = v.m
+  let ft = m.func_type_ref(func_idx)
+  let local_types = v.local_types
+  local_types.clear()
+  for p in ft.params {
+    local_types.push(p)
+  }
+  let ngroups = r.fu32()
+  let mut total = ft.params.length().to_int64()
+  let gstart = r.pos
+  for _ in 0..<ngroups {
+    let n = r.fuleb(32)
+    if r.err.length() > 0 {
+      return Err(r.err)
+    }
+    total = total + n
+    if total > 0xffffffffL {
+      return Err("malformed: too many locals")
+    }
+    let _ = read_valtype(r)?
+  }
+  if total > MAX_LOCALS.to_int64() {
+    return Err(skip_rest(r, 1, "invalid: too many locals (sandbox limit \{MAX_LOCALS})"))
+  }
+  if total > MAX_MODULE_LOCALS - v.total_locals {
+    return Err(skip_rest(r, 1, "invalid: module locals exceed compile budget (\{MAX_MODULE_LOCALS})"))
+  }
+  v.total_locals = v.total_locals + total
+  r.pos = gstart
+  for _ in 0..<ngroups {
+    let n = r.fuleb(32)
+    let t = read_valtype(r)?
+    for _ in 0..<n.to_int() {
+      local_types.push(t)
+    }
+  }
+  if r.err.length() > 0 {
+    return Err(r.err)
+  }
+  v.nparams = ft.params.length()
+  v.nlocals = local_types.length()
+  v.results = ft.results
+  v.sp = 0
+  v.max_depth = 0
+  v.cn = 0
+  v.err = ""
+  v.est_ir_words += 2L
+  if v.est_ir_words > MAX_MODULE_IR_WORDS.to_int64() {
+    return Err(skip_rest(r, 1, "invalid: module IR exceeds compile budget"))
+  }
+  v.push_ctrl(C_FUNC, if ft.results.length() == 1 { ft.results[0] } else { 0 })
+  validate_body(v, r)?
+  if v.err.length() > 0 {
+    return Err(v.err)
+  }
+  if r.pos != r.end {
+    return Err("malformed: section size mismatch (function body)")
+  }
+  let frame = v.nlocals + 2 + v.max_depth + 1
+  if frame > 65535 {
+    return Err("invalid: function frame too large for this sandbox (\{frame} registers)")
+  }
+  Ok(())
+}
+
+fn validate_body(v : ValState, r : Reader) -> Result[Unit, String] {
+  let m = v.m
+  while true {
+    if r.err.length() > 0 {
+      return Err(r.err)
+    }
+    if v.err.length() > 0 {
+      return Err(skip_rest(r, v.cn, v.err))
+    }
+    if r.pos >= r.end {
+      return Err("malformed: unexpected end of section or function")
+    }
+    let op = r.b[r.pos].to_int()
+    r.pos += 1
+    match op {
+      0x00 => v.set_dead()
+      0x01 => ()
+      0x02 => {
+        let bt = v_block_type(v, r)
+        v.push_ctrl(C_BLOCK, bt)
+      }
+      0x03 => {
+        let bt = v_block_type(v, r)
+        v.push_ctrl(C_LOOP, bt)
+      }
+      0x04 => {
+        let bt = v_block_type(v, r)
+        v.pop(T_I32)
+        v.push_ctrl(C_IF, bt)
+      }
+      0x05 => {
+        let top = v.cn - 1
+        if v.ck[top] != C_IF {
+          return Err(skip_rest(r, v.cn, "invalid: else without if"))
+        }
+        let res = v.cres[top]
+        if res != 0 {
+          v.pop(res)
+        }
+        if v.sp != v.ch[top] {
+          return Err(skip_rest(r, v.cn, "invalid: type mismatch (values remaining on stack at else)"))
+        }
+        v.ck[top] = C_ELSE
+        v.cdead[top] = false
+      }
+      0x0b => {
+        let top = v.cn - 1
+        let kind = v.ck[top]
+        let res = v.cres[top]
+        if kind == C_IF && res != 0 {
+          return Err(skip_rest(r, v.cn - 1, "invalid: type mismatch (if without else must not produce a value)"))
+        }
+        if res != 0 {
+          v.pop(res)
+        }
+        if v.sp != v.ch[top] {
+          let msg = if kind == C_FUNC {
+            "invalid: type mismatch (values remaining at function end)"
+          } else {
+            "invalid: type mismatch (values remaining on stack at end of block)"
+          }
+          return Err(skip_rest(r, v.cn - 1, msg))
+        }
+        v.cn -= 1
+        if kind == C_FUNC {
+          if r.err.length() > 0 {
+            return Err(r.err)
+          }
+          if v.err.length() > 0 {
+            return Err(v.err)
+          }
+          return Ok(())
+        }
+        if res != 0 {
+          v.push(res)
+        }
+      }
+      0x0c => {
+        let d = r.fu32()
+        let fi = v.label_fi(d)
+        if fi < 0 {
+          return Err(skip_rest(r, v.cn, v.err))
+        }
+        let lt = v.label_type(d)
+        if lt != 0 {
+          v.pop(lt)
+        }
+        v.set_dead()
+      }
+      0x0d => {
+        let d = r.fu32()
+        let fi = v.label_fi(d)
+        if fi < 0 {
+          return Err(skip_rest(r, v.cn, v.err))
+        }
+        v.pop(T_I32)
+        let lt = v.label_type(d)
+        if lt != 0 {
+          v.pop(lt)
+          v.push(lt)
+        }
+      }
+      0x0e => {
+        let n = r.fu32()
+        if n > r.end - r.pos {
+          return Err("malformed: unexpected end (br_table)")
+        }
+        if !v.dead() && v.est_ir_words + n.to_int64() + 2L > MAX_MODULE_IR_WORDS.to_int64() {
+          for _ in 0..<(n + 1) {
+            let _ = r.fu32()
+            if r.err.length() > 0 {
+              return Err(r.err)
+            }
+          }
+          v.fail("invalid: module IR exceeds compile budget")
+          return Err(skip_rest(r, v.cn, v.err))
+        }
+        let labels : Array[Int] = []
+        for _ in 0..<n {
+          labels.push(r.fu32())
+        }
+        let dflt = r.fu32()
+        v.pop(T_I32)
+        if v.label_fi(dflt) < 0 {
+          return Err(skip_rest(r, v.cn, v.err))
+        }
+        let arity = v.label_arity(dflt)
+        let lt = v.label_type(dflt)
+        for l in labels {
+          if v.label_fi(l) < 0 {
+            return Err(skip_rest(r, v.cn, v.err))
+          }
+          if v.label_arity(l) != arity {
+            return Err(skip_rest(r, v.cn, "invalid: type mismatch (br_table arity)"))
+          }
+          if v.label_type(l) != lt {
+            return Err(skip_rest(r, v.cn, "invalid: type mismatch (br_table label types)"))
+          }
+        }
+        if lt != 0 {
+          v.pop(lt)
+        }
+        if !v.dead() {
+          v.est_ir_words += n.to_int64() + 2L
+        }
+        v.set_dead()
+      }
+      0x0f => {
+        if v.results.length() == 1 {
+          v.pop(v.results[0])
+        }
+        v.set_dead()
+      }
+      0x10 => {
+        let f = r.fu32()
+        if f >= m.func_types.length() {
+          return Err(skip_rest(r, v.cn, "invalid: unknown function \{f}"))
+        }
+        v_call(v, m.func_type_ref(f), false)
+      }
+      0x11 => {
+        let ti = r.fu32()
+        let tbl = r.fu8()
+        if tbl != 0 {
+          return Err("malformed: zero byte expected (call_indirect table)")
+        }
+        if m.tables.length() == 0 {
+          return Err(skip_rest(r, v.cn, "invalid: unknown table 0"))
+        }
+        if ti >= m.types.length() {
+          return Err(skip_rest(r, v.cn, "invalid: unknown type \{ti}"))
+        }
+        v_call(v, m.types[ti], true)
+      }
+      0x1a => v.pop(T_ANY)
+      0x1b => {
+        v.pop(T_I32)
+        let tb = v.pop_t()
+        let ta = v.pop_t()
+        let t = if ta == T_ANY { tb } else { ta }
+        if ta != T_ANY && tb != T_ANY && ta != tb {
+          return Err(skip_rest(r, v.cn, "invalid: type mismatch (select)"))
+        }
+        v.push(t)
+      }
+      0x20 => {
+        let x = r.fu32()
+        let t = v_local_type(v, x)
+        v.push(t)
+      }
+      0x21 => {
+        let x = r.fu32()
+        let t = v_local_type(v, x)
+        v.pop(t)
+      }
+      0x22 => {
+        let x = r.fu32()
+        let t = v_local_type(v, x)
+        v.pop(t)
+        v.push(t)
+      }
+      0x23 => {
+        let g = r.fu32()
+        if g >= m.globals.length() {
+          return Err(skip_rest(r, v.cn, "invalid: unknown global \{g}"))
+        }
+        v.push(m.globals[g].ty)
+      }
+      0x24 => {
+        let g = r.fu32()
+        if g >= m.globals.length() {
+          return Err(skip_rest(r, v.cn, "invalid: unknown global \{g}"))
+        }
+        let gd = m.globals[g]
+        if !gd.mutable {
+          return Err(skip_rest(r, v.cn, "invalid: global is immutable"))
+        }
+        v.pop(gd.ty)
+      }
+      0x3f => {
+        let z = r.fu8()
+        if z != 0 {
+          return Err("malformed: zero byte expected")
+        }
+        v.need_mem()
+        v.push(T_I32)
+      }
+      0x40 => {
+        let z = r.fu8()
+        if z != 0 {
+          return Err("malformed: zero byte expected")
+        }
+        v.need_mem()
+        v_unop(v, T_I32, T_I32)
+      }
+      0x41 => {
+        let _ = r.fsleb(32)
+        v.push(T_I32)
+      }
+      0x42 => {
+        let _ = r.fsleb(64)
+        v.push(T_I64)
+      }
+      0x43 => {
+        let _ = r.ffixed32()
+        v.push(T_F32)
+      }
+      0x44 => {
+        let _ = r.ffixed64()
+        v.push(T_F64)
+      }
+      0xfc => validate_fc(v, r)
+      _ =>
+      if op >= 0x45 && op <= 0xc4 {
+        validate_num_op(v, op)
+      } else if op >= 0x28 && op <= 0x35 {
+        let max_align = if op == 0x29 || op == 0x2b {
+          3
+        } else if op == 0x28 || op == 0x2a || op >= 0x34 {
+          2
+        } else if op == 0x2e || op == 0x2f || op == 0x32 || op == 0x33 {
+          1
+        } else {
+          0
+        }
+        let ty = if op == 0x29 || op >= 0x30 {
+          T_I64
+        } else if op == 0x2a {
+          T_F32
+        } else if op == 0x2b {
+          T_F64
+        } else {
+          T_I32
+        }
+        v_load(v, r, max_align, ty)
+      } else if op >= 0x36 && op <= 0x3e {
+        let max_align = if op == 0x37 || op == 0x39 {
+          3
+        } else if op == 0x36 || op == 0x38 || op == 0x3e {
+          2
+        } else if op == 0x3b || op == 0x3d {
+          1
+        } else {
+          0
+        }
+        let ty = if op == 0x37 || op >= 0x3c {
+          T_I64
+        } else if op == 0x38 {
+          T_F32
+        } else if op == 0x39 {
+          T_F64
+        } else {
+          T_I32
+        }
+        v_store(v, r, max_align, ty)
+      } else {
+        return Err("malformed: illegal opcode 0x\{op.to_string(radix=16)}")
+      }
+    }
+  }
+  Ok(())
+}
+
+fn validate_num_op(v : ValState, op : Int) -> Unit {
+  if (op >= 0x46 && op <= 0x4f) || (op >= 0x6a && op <= 0x78) {
+    v_binop(v, T_I32, T_I32)
+  } else if op >= 0x7c && op <= 0x8a {
+    v_binop(v, T_I64, T_I64)
+  } else if op >= 0x51 && op <= 0x5a {
+    v_binop(v, T_I64, T_I32)
+  } else if op >= 0x5b && op <= 0x60 {
+    v_binop(v, T_F32, T_I32)
+  } else if op >= 0x61 && op <= 0x66 {
+    v_binop(v, T_F64, T_I32)
+  } else if op >= 0x92 && op <= 0x98 {
+    v_binop(v, T_F32, T_F32)
+  } else if op >= 0xa0 && op <= 0xa6 {
+    v_binop(v, T_F64, T_F64)
+  } else if op == 0x45 || (op >= 0x67 && op <= 0x69) || op == 0xc0 || op == 0xc1 {
+    v_unop(v, T_I32, T_I32)
+  } else if (op >= 0x79 && op <= 0x7b) || op >= 0xc2 {
+    v_unop(v, T_I64, T_I64)
+  } else if op >= 0x8b && op <= 0x91 {
+    v_unop(v, T_F32, T_F32)
+  } else if op >= 0x99 && op <= 0x9f {
+    v_unop(v, T_F64, T_F64)
+  } else if op == 0x50 || op == 0xa7 {
+    v_unop(v, T_I64, T_I32)
+  } else if op == 0xa8 || op == 0xa9 || op == 0xbc {
+    v_unop(v, T_F32, T_I32)
+  } else if op == 0xaa || op == 0xab {
+    v_unop(v, T_F64, T_I32)
+  } else if op == 0xac || op == 0xad {
+    v_unop(v, T_I32, T_I64)
+  } else if op == 0xae || op == 0xaf {
+    v_unop(v, T_F32, T_I64)
+  } else if op == 0xb0 || op == 0xb1 || op == 0xbd {
+    v_unop(v, T_F64, T_I64)
+  } else if op == 0xb2 || op == 0xb3 || op == 0xbe {
+    v_unop(v, T_I32, T_F32)
+  } else if op == 0xb4 || op == 0xb5 {
+    v_unop(v, T_I64, T_F32)
+  } else if op == 0xb6 {
+    v_unop(v, T_F64, T_F32)
+  } else if op == 0xb7 || op == 0xb8 {
+    v_unop(v, T_I32, T_F64)
+  } else if op == 0xb9 || op == 0xba || op == 0xbf {
+    v_unop(v, T_I64, T_F64)
+  } else {
+    // 0xbb: f64.promote_f32
+    v_unop(v, T_F32, T_F64)
+  }
+}
+
+fn validate_fc(v : ValState, r : Reader) -> Unit {
+  let m = v.m
+  let sub = r.fu32()
+  match sub {
+    0 => v_unop(v, T_F32, T_I32)
+    1 => v_unop(v, T_F32, T_I32)
+    2 => v_unop(v, T_F64, T_I32)
+    3 => v_unop(v, T_F64, T_I32)
+    4 => v_unop(v, T_F32, T_I64)
+    5 => v_unop(v, T_F32, T_I64)
+    6 => v_unop(v, T_F64, T_I64)
+    7 => v_unop(v, T_F64, T_I64)
+    8 => {
+      let seg = r.fu32()
+      let z = r.fu8()
+      if z != 0 {
+        v.fail("malformed: zero byte expected")
+        return
+      }
+      v.need_mem()
+      if m.data_count < 0 {
+        v.fail("malformed: data count section required")
+        return
+      }
+      if seg >= m.data_count {
+        v.fail("invalid: unknown data segment \{seg}")
+        return
+      }
+      v.pop(T_I32)
+      v.pop(T_I32)
+      v.pop(T_I32)
+    }
+    9 => {
+      let seg = r.fu32()
+      if m.data_count < 0 {
+        v.fail("malformed: data count section required")
+        return
+      }
+      if seg >= m.data_count {
+        v.fail("invalid: unknown data segment \{seg}")
+        return
+      }
+    }
+    10 => {
+      let z1 = r.fu8()
+      let z2 = r.fu8()
+      if z1 != 0 || z2 != 0 {
+        v.fail("malformed: zero byte expected")
+        return
+      }
+      v.need_mem()
+      v.pop(T_I32)
+      v.pop(T_I32)
+      v.pop(T_I32)
+    }
+    11 => {
+      let z = r.fu8()
+      if z != 0 {
+        v.fail("malformed: zero byte expected")
+        return
+      }
+      v.need_mem()
+      v.pop(T_I32)
+      v.pop(T_I32)
+      v.pop(T_I32)
+    }
+    12 => {
+      let seg = r.fu32()
+      let tbl = r.fu32()
+      if tbl >= m.tables.length() {
+        v.fail("invalid: unknown table \{tbl}")
+        return
+      }
+      if seg >= m.elems.length() {
+        v.fail("invalid: unknown elem segment \{seg}")
+        return
+      }
+      v.pop(T_I32)
+      v.pop(T_I32)
+      v.pop(T_I32)
+    }
+    13 => {
+      let seg = r.fu32()
+      if seg >= m.elems.length() {
+        v.fail("invalid: unknown elem segment \{seg}")
+        return
+      }
+    }
+    14 => {
+      let t1 = r.fu32()
+      let t2 = r.fu32()
+      if t1 >= m.tables.length() || t2 >= m.tables.length() {
+        v.fail("invalid: unknown table")
+        return
+      }
+      v.pop(T_I32)
+      v.pop(T_I32)
+      v.pop(T_I32)
+    }
+    _ => v.fail("malformed: illegal opcode 0xfc \{sub}")
+  }
 }

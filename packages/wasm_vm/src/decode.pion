@@ -144,11 +144,13 @@ pub struct WasmModule {
   priv elems : Array[ElemSeg]
   priv datas : Array[DataSeg]
   priv mut data_count : Int
-  ///| Lowered IR (`ir.pion` words) of every defined function, one buffer.
-  priv code : Array[Int64]
-  priv mut code_bytes : Bytes
-  priv func_entry : Array[Int]
-  priv func_frame : Array[Int]
+  ///| Function body byte ranges in `bin`, lazily lowered to per-function IR `Bytes`.
+  priv func_body_start : Array[Int]
+  priv func_body_end : Array[Int]
+  priv func_code : Array[Bytes]
+  priv func_ptr : Array[Int64]
+  priv mut lazy_state : Option[FnState]
+  priv mut compiled_ir_words : Int
   ///| Functions referenced outside function bodies (exports, elements, globals): `ref.func` targets.
   priv declared_funcs : Map[Int, Bool]
   priv fuel : Bool
@@ -177,6 +179,11 @@ pub fn WasmModule::num_tables(self : WasmModule) -> Int {
 
 pub fn WasmModule::num_mems(self : WasmModule) -> Int {
   self.mems.length()
+}
+
+///| Total bytes of lowered IR currently cached across all functions of this module.
+pub fn WasmModule::compiled_ir_bytes(self : WasmModule) -> Int {
+  self.compiled_ir_words * 8
 }
 
 pub fn WasmModule::export_idx(self : WasmModule, name : String, kind : Int) -> Int {
@@ -272,7 +279,22 @@ fn Reader::fu8(self : Reader) -> Int {
   v
 }
 
+///| Fast path: one byte without continuation (most indices and counts) is a whole
+///| LEB128 of any width of 7 bits or more; anything else takes `fuleb_slow`, kept
+///| apart so this small function saves few registers.
 fn Reader::fuleb(self : Reader, bits : Int) -> Int64 {
+  let p = self.pos
+  if p < self.end && bits >= 7 {
+    let b0 = self.b[p].to_int()
+    if b0 < 0x80 {
+      self.pos = p + 1
+      return b0.to_int64()
+    }
+  }
+  self.fuleb_slow(bits)
+}
+
+fn Reader::fuleb_slow(self : Reader, bits : Int) -> Int64 {
   let mut res = 0L
   let mut shift = 0
   let max_bytes = (bits + 6) / 7
@@ -304,7 +326,29 @@ fn Reader::fuleb(self : Reader, bits : Int) -> Int64 {
   0L
 }
 
+///| Fast paths: one byte without continuation (sign in bit 6) is a whole signed
+///| LEB128 of any width of 8 bits or more, two of 15 or more; anything else takes `fsleb_slow`.
 fn Reader::fsleb(self : Reader, bits : Int) -> Int64 {
+  let p = self.pos
+  if p < self.end && bits >= 8 {
+    let b0 = self.b[p].to_int()
+    if b0 < 0x80 {
+      self.pos = p + 1
+      return if (b0 & 0x40) != 0 { (b0 - 0x80).to_int64() } else { b0.to_int64() }
+    }
+    if p + 1 < self.end && bits >= 15 {
+      let b1 = self.b[p + 1].to_int()
+      if b1 < 0x80 {
+        self.pos = p + 2
+        let v = (b0 & 0x7f) | (b1 << 7)
+        return if (b1 & 0x40) != 0 { (v - 0x4000).to_int64() } else { v.to_int64() }
+      }
+    }
+  }
+  self.fsleb_slow(bits)
+}
+
+fn Reader::fsleb_slow(self : Reader, bits : Int) -> Int64 {
   let mut res = 0L
   let mut shift = 0
   let max_bytes = (bits + 6) / 7
@@ -342,7 +386,19 @@ fn Reader::fsleb(self : Reader, bits : Int) -> Int64 {
 }
 
 fn Reader::fu32(self : Reader) -> Int {
-  let v = self.fuleb(32)
+  let p = self.pos
+  if p < self.end {
+    let b0 = self.b[p].to_int()
+    if b0 < 0x80 {
+      self.pos = p + 1
+      return b0
+    }
+  }
+  self.fu32_slow()
+}
+
+fn Reader::fu32_slow(self : Reader) -> Int {
+  let v = self.fuleb_slow(32)
   if v > 0x7fffffffL {
     self.bad("malformed: u32 out of range (\{v})")
     return 0
@@ -351,7 +407,15 @@ fn Reader::fu32(self : Reader) -> Int {
 }
 
 fn Reader::fu32_full(self : Reader) -> Int64 {
-  self.fuleb(32)
+  let p = self.pos
+  if p < self.end {
+    let b0 = self.b[p].to_int()
+    if b0 < 0x80 {
+      self.pos = p + 1
+      return b0.to_int64()
+    }
+  }
+  self.fuleb_slow(32)
 }
 
 fn Reader::ffixed32(self : Reader) -> Int64 {
@@ -692,10 +756,12 @@ pub fn decode_module(bin : Bytes, fuel : Bool) -> Result[WasmModule, String] {
     elems: [],
     datas: [],
     data_count: -1,
-    code: [],
-    code_bytes: Bytes::new(0),
-    func_entry: [],
-    func_frame: [],
+    func_body_start: [],
+    func_body_end: [],
+    func_code: [],
+    func_ptr: [],
+    lazy_state: None,
+    compiled_ir_words: 0,
     declared_funcs: Map([]),
     fuel,
   }
@@ -704,7 +770,6 @@ pub fn decode_module(bin : Bytes, fuel : Bool) -> Result[WasmModule, String] {
   let mut last_rank = 0
   let mut func_count_decl = -1
   let mut code_seen = false
-  let mut fstate : Option[FnState] = None
   let mut pending_invalid = ""
   let type_ids : Map[String, Int] = Map([])
   while !r.eof() {
@@ -926,15 +991,21 @@ pub fn decode_module(bin : Bytes, fuel : Bool) -> Result[WasmModule, String] {
           return Err("malformed: function and code section have inconsistent lengths")
         }
         code_seen = true
-        let c = FnState::new(m)
-        fstate = Some(c)
+        let v = ValState::new(m)
+        let empty = Bytes::new(0)
         for i in 0..<n {
           let body_size = sr.u32()?
           if body_size > sr.end - sr.pos {
             return Err("malformed: unexpected end (function body)")
           }
-          let br = Reader::new(bin, sr.pos, sr.pos + body_size)
-          match compile_function(c, m.num_imported_funcs + i, br) {
+          let bstart = sr.pos
+          let bend = sr.pos + body_size
+          m.func_body_start.push(bstart)
+          m.func_body_end.push(bend)
+          m.func_code.push(empty)
+          m.func_ptr.push(0L)
+          let br = Reader::new(bin, bstart, bend)
+          match validate_function(v, m.num_imported_funcs + i, br) {
             Ok(_) => ()
             Err(e) =>
             // Keep decoding after a validation error: a malformed byte later
@@ -947,7 +1018,7 @@ pub fn decode_module(bin : Bytes, fuel : Bool) -> Result[WasmModule, String] {
               return Err(e)
             }
           }
-          sr.pos += body_size
+          sr.pos = bend
         }
       }
       11 => {
@@ -976,27 +1047,16 @@ pub fn decode_module(bin : Bytes, fuel : Bool) -> Result[WasmModule, String] {
   if pending_invalid.length() > 0 {
     return Err(pending_invalid)
   }
-  match fstate {
-    Some(c) => c.finish()
-    None => ()
-  }
-  m.code_bytes = freeze_code(m.code)?
   Ok(m)
 }
 
-fn freeze_code(code : Array[Int64]) -> Result[Bytes, String] {
-  let n = code.length().to_int64()
-  if n > MAX_MODULE_IR_WORDS.to_int64() || n + 1L > 0x7fffffffL / 8L {
-    return Err("invalid: module IR size exceeds compile budget")
-  }
-  // One spare zero word so an 8-byte read past the last instruction stays in bounds.
-  let byte_len = (n + 1L) * 8L
-  let b = Bytes::new(byte_len.to_int())
-  let p = bytes_data_ptr(b)
-  for i in 0..<code.length() {
-    ptr_write_f64(p, (i * 8).to_int64(), Double::from_bits(code[i]))
-  }
-  Ok(b)
+fn freeze_code(code : Array[Int64]) -> Bytes {
+  // One spare zero word so an 8-byte read past the last instruction stays in bounds:
+  // pushed for the copy (the words' 8-byte slots copied at once) and taken off again.
+  code.push(0L)
+  let b = bytes_from_ptr(array_data_ptr(code), code.length() * 8)
+  code.truncate(code.length() - 1)
+  b
 }
 
 fn read_elem(r : Reader, m : WasmModule) -> Result[ElemSeg, String] {

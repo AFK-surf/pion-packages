@@ -113,6 +113,9 @@ let MAX_PAGES_HOST : Int64 = 32767L
 ///| Maximum register-stack slots (16M slots = 128 MiB), avoiding 32-bit byte-length overflow.
 let MAX_STACK_SLOTS : Int = 16777216
 
+///| Initial register-stack allocation (512 slots = 4 KiB); grows geometrically up to `config.stack_slots`.
+let INITIAL_STACK_SLOTS : Int = 512
+
 ///| Linear memory: `len` bytes in use; `buf` holds at least `len + 16` (slack for
 ///| 8-byte reads) and grows geometrically. Bytes past `len` are always zero.
 pub struct Memory {
@@ -320,14 +323,23 @@ fn Table::set_elem(self : Table, idx : Int, entry : Int64) -> Unit {
 
 ///| Host function: receives the calling instance (for memory access) and arguments
 ///| as raw 64-bit values (i32/f32 in the low 32 bits).
+///| Raw host callbacks (`HostFunc::new_raw` / `HostLinker::define_func_raw`) read
+///| parameters via `inst.host_arg(i)`, write a result via `inst.host_set_result(0, v)`
+///| and return 0 on success or a `TRAP_*` code (with optional `inst.set_host_trap(msg)`),
+///| avoiding per-call `Array` and `Result` allocations.
 pub struct HostFunc {
   priv params : Array[Int]
   priv results : Array[Int]
-  priv call : (WasmInstance, Array[Int64]) -> Result[Array[Int64], WasmTrap]
+  priv call : Option[(WasmInstance, Array[Int64]) -> Result[Array[Int64], WasmTrap]]
+  priv call_raw : Option[(WasmInstance) -> Int]
 }
 
 pub fn HostFunc::new(params : Array[Int], results : Array[Int], call : (WasmInstance, Array[Int64]) -> Result[Array[Int64], WasmTrap]) -> HostFunc {
-  HostFunc::{ params: params.copy(), results: results.copy(), call }
+  HostFunc::{ params: params.copy(), results: results.copy(), call: Some(call), call_raw: None }
+}
+
+pub fn HostFunc::new_raw(params : Array[Int], results : Array[Int], call_raw : (WasmInstance) -> Int) -> HostFunc {
+  HostFunc::{ params: params.copy(), results: results.copy(), call: None, call_raw: Some(call_raw) }
 }
 
 pub fn HostFunc::params(self : HostFunc) -> Array[Int] {
@@ -372,6 +384,10 @@ pub fn HostLinker::define_func(self : HostLinker, module : String, name : String
   self.items.set(link_key(module, name), Extern::Func(HostFunc::new(params, results, f)))
 }
 
+pub fn HostLinker::define_func_raw(self : HostLinker, module : String, name : String, params : Array[Int], results : Array[Int], f : (WasmInstance) -> Int) -> Unit {
+  self.items.set(link_key(module, name), Extern::Func(HostFunc::new_raw(params, results, f)))
+}
+
 pub fn HostLinker::define(self : HostLinker, module : String, name : String, item : Extern) -> Unit {
   self.items.set(link_key(module, name), item)
 }
@@ -407,11 +423,21 @@ pub struct WasmInstance {
   priv imports : Array[HostFunc]
   priv data_dropped : Array[Bool]
   priv elem_dropped : Array[Bool]
-  ///| Register stack: uninitialized capacity (frames zero their own locals), so a
-  ///| large stack costs no up-front writes.
-  priv mut regs : Array[Int64]
+  ///| Register stack: starts small (`INITIAL_STACK_SLOTS`) and grows geometrically up to `config.stack_slots`.
+  priv mut regs : Bytes
+  priv mut regs_cap : Int
+  priv mut regs_base_addr : Int64
   priv mut reg_top : Int64
   priv mut regs_end : Int64
+  ///| Reusable argument scratch for `define_func` calls (avoids per-call heap allocation when non-reentrant).
+  priv host_args : Array[Int64]
+  priv mut host_args_busy : Bool
+  ///| Active raw host-call frame state (`define_func_raw`).
+  priv mut host_frame_off : Int64
+  priv mut host_nparams : Int
+  priv mut host_nresults : Int
+  priv mut host_res0 : Int64
+  priv mut host_active : Bool
   priv mut fuel : Int64
   ///| Wasm frames (and host re-entries) left before `call stack exhausted`.
   priv mut depth_left : Int
@@ -476,9 +502,18 @@ pub fn instantiate(module : WasmModule, linker : HostLinker, cfg : WasmConfig) -
     imports: [],
     data_dropped: Array::make(module.datas.length(), false),
     elem_dropped: Array::make(module.elems.length(), false),
-    regs: [],
+    regs: Bytes::new(0),
+    regs_cap: 0,
+    regs_base_addr: 0L,
     reg_top: 0L,
     regs_end: 0L,
+    host_args: [],
+    host_args_busy: false,
+    host_frame_off: 0L,
+    host_nparams: 0,
+    host_nresults: 0,
+    host_res0: 0L,
+    host_active: false,
     fuel: cfg.initial_fuel,
     depth_left: cfg.max_call_depth,
     reentry_left: MAX_REENTRY,
@@ -757,15 +792,75 @@ pub fn WasmInstance::global(self : WasmInstance, name : String) -> Option[Int64]
 
 fn WasmInstance::ensure_stacks(self : WasmInstance) -> Unit {
   if self.regs_end == 0L {
-    self.regs = Array::with_capacity(self.config.stack_slots + 8)
-    self.regs_end = self.regs_base() + self.config.stack_slots.to_int64() * 8L
+    let cap = if self.config.stack_slots < INITIAL_STACK_SLOTS { self.config.stack_slots } else { INITIAL_STACK_SLOTS }
+    let buf = Bytes::new((cap + 8) * 8)
+    let base = ptr_addr(bytes_data_ptr(buf))
+    self.regs = buf
+    self.regs_cap = cap
+    self.regs_base_addr = base
+    self.regs_end = base + cap.to_int64() * 8L
   }
+}
+
+///| Grows the register stack geometrically so `fp_off + need_bytes` fits within
+///| `config.stack_slots`. Returns false when the sandbox cap is exceeded.
+fn WasmInstance::grow_regs(self : WasmInstance, fp_off : Int64, need_bytes : Int64) -> Bool {
+  let want_bytes = fp_off + need_bytes
+  let max_bytes = self.config.stack_slots.to_int64() * 8L
+  if want_bytes > max_bytes {
+    return false
+  }
+  if self.regs_end == 0L {
+    self.ensure_stacks()
+    if want_bytes <= self.regs_cap.to_int64() * 8L {
+      return true
+    }
+  }
+  let want_slots = ((want_bytes + 7L) / 8L).to_int()
+  let mut ncap = if self.regs_cap > 0 { self.regs_cap } else { INITIAL_STACK_SLOTS }
+  while ncap < want_slots {
+    ncap = ncap * 2
+  }
+  if ncap > self.config.stack_slots {
+    ncap = self.config.stack_slots
+  }
+  let nb = Bytes::new((ncap + 8) * 8)
+  let copy_len = self.regs.length()
+  if copy_len > 0 {
+    self.regs.blit_to(nb, 0, 0, copy_len)
+  }
+  let base = ptr_addr(bytes_data_ptr(nb))
+  self.regs = nb
+  self.regs_cap = ncap
+  self.regs_base_addr = base
+  self.regs_end = base + ncap.to_int64() * 8L
+  true
+}
+
+///| Reads normalized 64-bit argument `idx` inside a `define_func_raw` callback.
+pub fn WasmInstance::host_arg(self : WasmInstance, idx : Int) -> Int64 {
+  if !self.host_active || idx < 0 || idx >= self.host_nparams {
+    return 0L
+  }
+  ld(self.regs_base_addr + self.host_frame_off + (idx * 8).to_int64())
+}
+
+///| Writes result `idx` inside a `define_func_raw` callback.
+pub fn WasmInstance::host_set_result(self : WasmInstance, idx : Int, v : Int64) -> Unit {
+  if !self.host_active || idx != 0 || self.host_nresults <= 0 {
+    return
+  }
+  self.host_res0 = v
+}
+
+///| Records a trap message before returning a non-zero `TRAP_*` code from a `define_func_raw` callback.
+pub fn WasmInstance::set_host_trap(self : WasmInstance, msg : String) -> Unit {
+  self.trap_msg = msg
 }
 
 ///| Absolute address of the register stack.
 fn WasmInstance::regs_base(self : WasmInstance) -> Int64 {
-  let r = self.regs
-  ptr_addr(array_data_ptr(r))
+  self.regs_base_addr
 }
 
 ///| Calls export `name` with raw 64-bit arguments.
@@ -777,30 +872,112 @@ pub fn WasmInstance::call(self : WasmInstance, name : String, args : Array[Int64
   self.invoke_index(f, args)
 }
 
-///| Shared host-function ABI wrapper used by both `invoke_index` (direct / re-exported
-///| host imports) and `call_import` (Wasm -> host calls): normalizes i32/f32 inputs and
-///| outputs and validates return arity against the module's validated `FuncType`.
-fn invoke_host_func(inst : WasmInstance, h : HostFunc, ft : FuncType, args : Array[Int64]) -> Result[Array[Int64], WasmTrap] {
-  let norm_args : Array[Int64] = []
-  for i in 0..<ft.params.length() {
-    let t = ft.params[i]
-    let v = args[i]
-    norm_args.push(if t == T_I32 || t == T_F32 { v & 0xffffffffL } else { v })
-  }
-  match (h.call)(inst, norm_args) {
-    Ok(out) => {
-      if out.length() != ft.results.length() {
-        return Err(WasmTrap::host("host function returned \{out.length()} values, expected \{ft.results.length()}"))
+///| Runs raw host callback `raw_fn` against frame `frame_off` (normalized params already in `regs`).
+///| Returns 0 on success (normalized result stored at `frame_off` if `nr > 0`) or non-zero `TRAP_*`.
+fn run_raw_host(inst : WasmInstance, raw_fn : (WasmInstance) -> Int, ft : FuncType, frame_off : Int64) -> Int {
+  let np = ft.params.length()
+  let nr = ft.results.length()
+  if np > 0 {
+    let base = inst.regs_base_addr + frame_off
+    for i in 0..<np {
+      let t = ft.params[i]
+      if t == T_I32 || t == T_F32 {
+        let p = base + (i * 8).to_int64()
+        st(p, ld(p) & 0xffffffffL)
       }
-      let norm_out : Array[Int64] = []
-      for i in 0..<ft.results.length() {
-        let t = ft.results[i]
-        let v = out[i]
-        norm_out.push(if t == T_I32 || t == T_F32 { v & 0xffffffffL } else { v })
-      }
-      Ok(norm_out)
     }
-    Err(e) => Err(WasmTrap::{ code: if e.code == 0 { TRAP_HOST } else { e.code }, msg: e.msg })
+  }
+  let saved_rt = inst.reg_top
+  let saved_fo = inst.host_frame_off
+  let saved_np = inst.host_nparams
+  let saved_nr = inst.host_nresults
+  let saved_r0 = inst.host_res0
+  let saved_act = inst.host_active
+  inst.reg_top = frame_off + ((if np > nr { np } else { nr }) * 8).to_int64()
+  inst.host_frame_off = frame_off
+  inst.host_nparams = np
+  inst.host_nresults = nr
+  inst.host_res0 = 0L
+  inst.host_active = true
+  let rc = raw_fn(inst)
+  let res0 = inst.host_res0
+  inst.reg_top = saved_rt
+  inst.host_frame_off = saved_fo
+  inst.host_nparams = saved_np
+  inst.host_nresults = saved_nr
+  inst.host_res0 = saved_r0
+  inst.host_active = saved_act
+  if rc != 0 {
+    return rc
+  }
+  if nr > 0 {
+    let t = ft.results[0]
+    let v = if t == T_I32 || t == T_F32 { res0.to_int().to_int64() } else { res0 }
+    st(inst.regs_base_addr + frame_off, v)
+  }
+  0
+}
+
+///| Shared host-function ABI wrapper used by `invoke_index` (direct / re-exported
+///| host imports): normalizes i32/f32 inputs and outputs and validates return arity
+///| against the module's validated `FuncType`.
+fn invoke_host_func(inst : WasmInstance, h : HostFunc, ft : FuncType, args : Array[Int64]) -> Result[Array[Int64], WasmTrap] {
+  match h.call_raw {
+    Some(raw_fn) => {
+      inst.ensure_stacks()
+      let np = ft.params.length()
+      let nr = ft.results.length()
+      let base_fp = inst.reg_top
+      let need_bytes = ((if np > nr { np } else { nr }) * 8).to_int64()
+      if inst.regs_base_addr + base_fp + need_bytes > inst.regs_end {
+        if !inst.grow_regs(base_fp, need_bytes) {
+          return Err(WasmTrap::{ code: TRAP_STACK_OVERFLOW, msg: "" })
+        }
+      }
+      let base = inst.regs_base_addr + base_fp
+      for i in 0..<np {
+        st(base + (i * 8).to_int64(), args[i])
+      }
+      let rc = run_raw_host(inst, raw_fn, ft, base_fp)
+      if rc != 0 {
+        let msg = inst.trap_msg
+        inst.trap_msg = ""
+        return Err(WasmTrap::{ code: rc, msg })
+      }
+      if nr == 0 {
+        return Ok([])
+      }
+      let v = ld(inst.regs_base_addr + base_fp)
+      let t = ft.results[0]
+      Ok([if t == T_I32 || t == T_F32 { v & 0xffffffffL } else { v }])
+    }
+    None =>
+    match h.call {
+      Some(cb) => {
+        let norm_args : Array[Int64] = []
+        for i in 0..<ft.params.length() {
+          let t = ft.params[i]
+          let v = args[i]
+          norm_args.push(if t == T_I32 || t == T_F32 { v & 0xffffffffL } else { v })
+        }
+        match cb(inst, norm_args) {
+          Ok(out) => {
+            if out.length() != ft.results.length() {
+              return Err(WasmTrap::host("host function returned \{out.length()} values, expected \{ft.results.length()}"))
+            }
+            let norm_out : Array[Int64] = []
+            for i in 0..<ft.results.length() {
+              let t = ft.results[i]
+              let v = out[i]
+              norm_out.push(if t == T_I32 || t == T_F32 { v & 0xffffffffL } else { v })
+            }
+            Ok(norm_out)
+          }
+          Err(e) => Err(WasmTrap::{ code: if e.code == 0 { TRAP_HOST } else { e.code }, msg: e.msg })
+        }
+      }
+      None => Err(WasmTrap::host("empty host function"))
+    }
   }
 }
 
@@ -834,6 +1011,11 @@ pub fn WasmInstance::invoke_index(self : WasmInstance, f : Int, args : Array[Int
     self.depth -= 1
     return r
   }
+  let df = f - m.num_imported_funcs
+  let entry_pc = ensure_compiled(m, df)
+  if entry_pc == 0L {
+    return Err(WasmTrap::host("module IR exceeds compile budget"))
+  }
   self.ensure_stacks()
   // A host re-entry counts as a frame of the call depth.
   if self.depth_left <= 0 {
@@ -841,24 +1023,26 @@ pub fn WasmInstance::invoke_index(self : WasmInstance, f : Int, args : Array[Int
   }
   let base_fp = self.reg_top
   let need = (if args.length() > t.results.length() { args.length() } else { t.results.length() }) + 3
-  if self.regs_base() + base_fp + (need * 8).to_int64() > self.regs_end {
-    return Err(WasmTrap::{ code: TRAP_STACK_OVERFLOW, msg: "" })
+  let need_bytes = (need * 8).to_int64()
+  if self.regs_base_addr + base_fp + need_bytes > self.regs_end {
+    if !self.grow_regs(base_fp, need_bytes) {
+      return Err(WasmTrap::{ code: TRAP_STACK_OVERFLOW, msg: "" })
+    }
   }
-  let regs = self.regs
-  let rp = array_data_ptr(regs)
+  let rp = bytes_data_ptr(self.regs)
   for i in 0..<args.length() {
     let a = if t.params[i] == T_I32 || t.params[i] == T_F32 { args[i].to_int().to_int64() } else { args[i] }
     wr(rp, base_fp + (i * 8).to_int64(), a)
   }
   let link = base_fp + (args.length() * 8).to_int64()
   wr(rp, link, -1L)
-  wr(rp, link + 8L, base_fp)
+  wr(rp, link + 8L, 0L)
   self.depth += 1
   let saved_left = self.depth_left
   let saved_re = self.reentry_left
   self.depth_left = saved_left - 1
   self.reentry_left = saved_re - 1
-  let code = run(self, (m.func_entry[f - m.num_imported_funcs] * 8).to_int64(), self.regs_base() + base_fp)
+  let code = run(self, entry_pc, self.regs_base_addr + base_fp)
   self.depth_left = saved_left
   self.reentry_left = saved_re
   self.depth -= 1
@@ -869,9 +1053,11 @@ pub fn WasmInstance::invoke_index(self : WasmInstance, f : Int, args : Array[Int
     self.trap_msg = ""
     return Err(WasmTrap::{ code, msg })
   }
+  // Re-fetch `self.regs` data pointer in case `run` grew the register stack.
+  let rp2 = bytes_data_ptr(self.regs)
   let out : Array[Int64] = []
   for i in 0..<t.results.length() {
-    let v = rd(rp, base_fp + (i * 8).to_int64())
+    let v = rd(rp2, base_fp + (i * 8).to_int64())
     out.push(if t.results[i] == T_I32 || t.results[i] == T_F32 { v & 0xffffffffL } else { v })
   }
   Ok(out)
@@ -977,7 +1163,9 @@ pub fn WasmInstance::release_memory(self : WasmInstance) -> Result[Unit, String]
   if self.depth > 0 {
     return Err("instance is active")
   }
-  self.regs = []
+  self.regs = Bytes::new(0)
+  self.regs_cap = 0
+  self.regs_base_addr = 0L
   self.regs_end = 0L
   if self.module.num_imported_mems == 0 {
     self.mem = Memory::new(0L, 0L)
