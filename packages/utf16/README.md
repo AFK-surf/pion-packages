@@ -14,7 +14,8 @@ Zero-dependency, 100% pure-Pion, `World`-free package for UTF-16 code-unit index
 
 ## Verification
 
-- **Unit tests**: 3 / 3 test groups pass (`pionc test --only-pkg packages/utf16`), covering ASCII, CJK, astral emoji surrogate pairs, offset caching, and strict/lossy UTF-8 roundtrips.
+- **Unit tests**: 4 / 4 test groups pass (`pionc test --only-pkg packages/utf16`), covering ASCII, CJK, astral emoji surrogate pairs, `Send` `ImmArray`-backed `U16Index` cache roundtrips via `U16_CACHE.with_lock`, offset caching, and strict/lossy UTF-8 roundtrips.
+- **Native thread safety**: `packages/utf16/thread_smoke` runs 8 native threads concurrently across ASCII, direct-table (`<= 4 KiB`), checkpoint (`> 4 KiB`), ring-eviction (`> 16` strings), and `> 1 MiB` single-slot MRU cache paths in CI (`wrong=0`).
 - **4-Mode `wasm_smoke`**: Native debug, Native release, Wasm32 debug (Node + `pion_wasm_rt.mjs`), and Wasm32 release produce byte-identical stdout (`89 B`, `sha256: de7fe5f104d8486f68cccec34aa1bc0918e9ea209e0421c9369a10162ea2941b`).
 
 ## Benchmarks
