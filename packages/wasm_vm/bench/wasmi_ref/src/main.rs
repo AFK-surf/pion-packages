@@ -216,15 +216,29 @@ fn main() {
         return;
     }
     let bytes = std::fs::read(&args[1]).expect("read wasm");
-    let fuel = args.get(2).map(|s| s == "fuel").unwrap_or(true);
-    let samples: usize = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(7);
+    let mode = args.get(2).map(|s| s.as_str()).unwrap_or("fuel");
+    let (quiet, fuel) = match mode {
+        "fuel" => (false, true),
+        "nofuel" => (false, false),
+        "suite-fuel" => (true, true),
+        "suite-nofuel" => (true, false),
+        _ => panic!("unknown mode {mode} (expected fuel|nofuel|suite-fuel|suite-nofuel)"),
+    };
+    let samples: usize = args
+        .get(3)
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(if quiet { 1 } else { 7 });
     let host = Host::new(fuel, compilation_mode(args.get(4)));
     let (mut store, inst) = host.instantiate(&bytes);
     let alloc: TypedFunc<i32, i32> = inst.get_typed_func(&store, "pion_plugin_alloc").unwrap();
     let free: TypedFunc<i32, ()> = inst.get_typed_func(&store, "pion_plugin_free").unwrap();
     let mem = inst.get_memory(&store, "memory").unwrap();
     let report = |name: &str, r: (f64, f64, u64)| {
-        println!("{name}\t{:.4}\t{:.4}\t{:016x}", r.0, r.1, r.2);
+        if quiet {
+            println!("{name}\t{:016x}", r.2);
+        } else {
+            println!("{name}\t{:.4}\t{:.4}\t{:016x}", r.0, r.1, r.2);
+        }
     };
 
     let fib: TypedFunc<i32, i32> = inst.get_typed_func(&store, "bench_fib").unwrap();
