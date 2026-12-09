@@ -42,6 +42,11 @@ fn spec(name: &str) -> Command {
         "last" => Command::new("app")
             .arg(Arg::new("v").short('v').action(ArgAction::SetTrue))
             .arg(Arg::new("rest").num_args(1..).last(true)),
+        "short" => Command::new("app")
+            .arg(Arg::new("p").short('p').num_args(2))
+            .arg(Arg::new("q").short('q').num_args(0..=1).default_missing_value("dq"))
+            .arg(Arg::new("f").short('f').action(ArgAction::SetTrue))
+            .arg(Arg::new("pos")),
         _ => panic!("unknown spec {name}"),
     }
 }
@@ -54,6 +59,7 @@ fn ids(name: &str) -> &'static [&'static str] {
         "groups" => &["mode", "cert", "token", "file"],
         "ext" => &["v:F"],
         "last" => &["v:F", "rest"],
+        "short" => &["p", "q", "f:F", "pos"],
         _ => &[],
     }
 }

@@ -1,6 +1,6 @@
 # `cli` — Pure Pion Declarative CLI Parser, Help Formatter, Shell Completion & Doc Generator
 
-Pure Pion, zero-`World`, zero-dependency, `Send`-safe command-line argument and subcommand parser modeled after Rust [`clap`](https://github.com/clap-rs/clap) (builder API) and Go [`spf13/pflag`](https://github.com/spf13/pflag).
+Pure Pion, zero-`World`, `Send`-safe (one in-repo dependency, `unicode_width`, for display-width help layout) command-line argument and subcommand parser modeled after Rust [`clap`](https://github.com/clap-rs/clap) (builder API) and Go [`spf13/pflag`](https://github.com/spf13/pflag).
 
 Accepts `args : Array[String]` and optional `env : Map[String, String]` as pure data inputs so CLI behavior is 100% deterministic and testable on both Native and `wasm32`.
 
@@ -28,7 +28,7 @@ Accepts `args : Array[String]` and optional `env : Map[String, String]` as pure 
   - Column-aligned compact (`-h`) and detailed (`--help`, showing `long_about`, `long_help`, `[env: ...]`, `[default: ...]`, `[possible values: ...]`) help text; `hide(true)` omits flags/subcommands from help, suggestions, and completions
   - Unknown flags and subcommands compute **Damerau-Levenshtein (OSA)** edit distance (with O(1) length-difference pruning against overlong inputs) and suggest `"did you mean '--output'?"`
 - **Shell Completion Scripts**:
-  - `generate_completions(cmd, Shell::Bash | Shell::Zsh | Shell::Fish)` emits completion scripts with subcommands, long/short/negative flags, `possible_values`, and injection-safe escaping of quotes, newlines, colons, brackets, and shell metacharacters
+  - `generate_completions(cmd, Shell::Bash | Shell::Zsh | Shell::Fish | Shell::PowerShell | Shell::Elvish)` emits completion scripts with subcommands, long/short/negative flags, `possible_values`, and injection-safe escaping of quotes, newlines, colons, brackets, and shell metacharacters
 - **Precompiled Hot Path & Safety**:
   - `Command::compile()` pre-validates definitions (duplicate flags/IDs/aliases, `MAX_SUBCOMMAND_DEPTH`, 3-color DFS cycle detection for `requires`) and builds O(1) lookup tables (128-entry ASCII `FixedArray[Int]` for short flags + flat parse-state arrays) for linear O(N) parsing across 50k–100k+ argument batches
 - **Dual Target**: Native + `wasm32` (`packages/cli/wasm_smoke`, which also exercises every 0.2 generator and prints byte-identical output in all four build modes).
@@ -37,9 +37,10 @@ Accepts `args : Array[String]` and optional `env : Map[String, String]` as pure 
 
 - **Typed keys** (`Flag`, `Counter`, `Opt[T]`, `Multi[T]`): one value defines the argument *and* reads it back, so a misspelled key is an undefined identifier and a key of the wrong kind is a type error — both at compile time (`audit/check_typed_misuse.sh`). `Opt[T]` carries its parser (`Opt::int/int64/uint64/double/bool/string`, `Opt::custom(id, fn)`); the same function validates CLI, env **and default** values at parse time, so reading (`m.one(k)`, `m.all(k)`, `m.flag(k)`, `m.count(k)`) never fails.
 - **Definition/access checks**: reading an id the command never defined is now a definition error, as in clap ("Mismatch between definition and access"). `try_get_string` / `try_get_many` return `Err(CliError::UndefinedId(id))`; `is_defined(id)` tests it. See *Migrating from 0.1*.
-- **Completion**: PowerShell and Elvish join Bash / Zsh / Fish (`Shell::PowerShell`, `Shell::Elvish`, clap_complete layout). Dynamic completion follows cobra's `__complete` protocol: `complete(cmd, words, cursor)` is a pure function, `complete_command()` is the hidden subcommand, `complete_argv(cmd, argv)` answers a request from `main`, and `generate_dynamic_completions(name, shell)` emits the callback script for all five shells. Every generated script is loaded into the real shell by `audit/run_shells.sh`.
-- **Docs**: `generate_man` / `generate_man_tree` (roff, clap_mangen layout) and `generate_markdown` / `generate_markdown_tree` (cobra doc layout).
+- **Completion**: PowerShell and Elvish join Bash / Zsh / Fish (`Shell::PowerShell`, `Shell::Elvish`, clap_complete layout). Dynamic completion follows cobra's `__complete` protocol: `complete(cmd, words, cursor)` is a pure function, `complete_command()` is the hidden subcommand, `complete_argv(cmd, argv)` answers a request from `main`, and `generate_dynamic_completions(name, shell)` emits the callback script for all five shells. Every generated script is loaded into the real shell by `audit/run_shells.sh`, including scripts generated from definitions whose help, about and values carry each shell's quote and substitution characters (PowerShell's typographic quotes U+2018..U+201B included).
+- **Docs**: `generate_man` / `generate_man_tree` (roff, clap_mangen layout) and `generate_markdown` / `generate_markdown_tree` (cobra doc layout). Every interpolated string is escaped for its context: roff text, one-line roff fields and `.TH` arguments (no text can start a request); Markdown treats help text as plain text (`<`, `>`, `&` escaped; headings, links and list items kept on one line; code fences longer than any backtick run inside).
 - **Help and errors**: `HelpStyle::plain(width)` / `HelpStyle::colored(width)` render the clap 4.5 layout (Commands, Arguments, Options), wrapped by display width (`unicode_width`, CJK-safe) and optionally ANSI-styled; `Command::help_style(s)` applies it to built-in `-h` / `--help`. `Command::try_parse_argv` returns `CliFailure` (error + failing subcommand) whose `render(style)` prints clap's `error:` / `tip:` / `Usage:` / `For more information, try '--help'.` format; `exit_code(err)` is 2 for usage errors and 0 for help / version.
+- **clap parity is measured, not assumed**: `audit/run_diff02.sh` runs 110 option-combination cases (`num_args`, optional values, `allow_hyphen_values`, `--`, `last`, trailing var args, clusters, prefix inference, groups, external subcommands) through this package and through Rust clap 4.5.32; the only differences are the 6 documented divergences in `audit/diff02_expected.txt`.
 - **clap / cobra gaps closed**: `ArgGroup` (exclusive, `required`, `together`), `conflicts_with` / `requires` on group ids, `requires_if`, `required_if_eq`, `required_unless_present`, `value_parser`, `range_int64`, `num_args(min, max)`, `default_missing_value`, `last(true)`, `trailing_var_arg`, positional `allow_hyphen_values`, `allow_external_subcommands`, `env_prefix`, hidden `alias` / `short_alias`, `deprecated_alias` / `deprecated` (warnings via `ArgMatches::warnings()`), `infer_subcommands`, `infer_long_args`, and `@file` response files (`response_file_refs` + `expand_response_files`).
 
 ### Capability matrix (clap 4.5 / cobra)
@@ -169,6 +170,7 @@ pionc check --json packages/cli
 pionc test --json packages/cli
 sh packages/cli/audit/run_shells.sh          # load generated scripts into bash, zsh, fish, pwsh, elvish
 sh packages/cli/audit/check_typed_misuse.sh  # typed-key misuse is a compile error; undefined ids abort
+sh packages/cli/audit/run_diff02.sh          # 0.2 option combinations vs Rust clap 4.5.32 (needs cargo)
 pionc build -o /private/tmp/cli-smoke/smoke_debug packages/cli/wasm_smoke
 pionc build --release -o /private/tmp/cli-smoke/smoke_release packages/cli/wasm_smoke
 pionc build --target wasm32 -o /private/tmp/cli-smoke/smoke_debug.wasm packages/cli/wasm_smoke
@@ -243,7 +245,7 @@ Stdout SHA-256 is identical between versions on every workload. The W1 instructi
 | Behaviour | `clap 4.5.32` | `pflag 1.0.6` | Pion `cli` | Rationale |
 | --- | --- | --- | --- | --- |
 | Negative numeric literals (`-3`, `-3.14`, `-1e5`, `-.5`) as positionals | Error (requires `allow_negative_numbers`) | Error | Accepted by default when first char is not a defined short flag | Intentional ergonomics & backwards compatibility with existing `cli` suite |
-| Repeated single-value option (`-o a -o b`) or `SetTrue` (`-ff`) | Error (`cannot be used multiple times`) | Last wins | Last wins | Intentional `pflag`/GNU convention & backwards compatibility |
+| Repeated single-value option (`-o a -o b`, also `num_args` options: `--pair a b --pair c d` keeps `c d`) or `SetTrue` (`-ff`) | Error (`cannot be used multiple times`) | Last wins | Last wins | Intentional `pflag`/GNU convention & backwards compatibility |
 | Global `ArgAction::Count` across levels (`-v run -v`) | Overwritten to `1` per level | n/a | Accumulates across levels (`2`) | Strictly more consistent for nested global verbosity flags |
 | Subcommand nesting depth | Unbounded (1,000+ levels) | n/a | Bounded by `MAX_SUBCOMMAND_DEPTH = 64` (`InvalidDefinition`) | Explicit stack-safety guard against deeply nested DoS trees |
 | `SetTrue` inline `=VALUE` & env bools | Error on `=VALUE`; env accepts `true`/`false` only | `=true/1` ok | Aligned with `clap`: rejects `=VALUE`, env accepts `true`/`false` only | Prevents silent/ambiguous flag values |
