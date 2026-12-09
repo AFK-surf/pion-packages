@@ -9,7 +9,7 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no socket or ru
 - **Incremental HTTP/1.1 Request & Response Parser** (`src/parser.pion`):
   - `parse_request` / `parse_request_with_limits` / `parse_request_at` and `parse_response` / `parse_response_with_limits` / `parse_response_at` returning `Result[ParseStatus[T], HttpError]` (`Complete(val, consumed)` or `Partial`) for arbitrary TCP fragmentation.
   - Strict RFC 9110 `tchar` token validation, HTTP/1.0 & HTTP/1.x (`>= 1.1` treated as HTTP/1.1 per RFC 9110 §2.5) version checks, bounded leading CRLF tolerance before request-line (RFC 9112 §2.2), 3-digit status codes, optional reason phrases, header OWS trimming, RFC 9110 `obs-text` preservation, and ASCII case-insensitive header lookup (`header(name)` / `headers_named(name)`).
-  - Global 256-byte `FixedArray[Int]` lookup tables (`src/lut.pion`, `P53-C` BCE) + 4-byte unrolled window scanning (`while pos <= end - 4`).
+  - Global 256-byte `ImmArray[Int]` lookup tables (`src/lut.pion`, `P53-C` BCE, `Send`-safe across `spawn`) + 4-byte unrolled window scanning (`while pos <= end - 4`).
 - **Day-1 HTTP Request Smuggling & CRLF Injection Defenses**:
   - **Mandatory `Host` validation (RFC 9112 §3.2)**: HTTP/1.1 requests missing `Host`, containing duplicate `Host` headers (case-insensitive), or carrying malformed `Host` authority values return `Err(HttpError::InvalidHost)`.
   - **1xx / 204 / 304 zero-body framing (RFC 9112 §6.3 rule 1)**: Responses with `1xx`, `204`, or `304` status codes always report `Framing::None` regardless of `Content-Length` or `Transfer-Encoding` headers (preventing keep-alive response desync). Note: callers parsing responses to `HEAD` requests should similarly treat the response as having no body.
