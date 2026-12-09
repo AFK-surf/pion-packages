@@ -337,6 +337,16 @@ fn VectorSpace::trapped(self : VectorSpace) -> Bool {
   }
 }
 
+///| Cached tint programs accumulate evaluation flags. A later draw must
+///| re-evaluate a previously trapped space in its own context.
+fn VectorSpace::has_recorded_trap(self : VectorSpace) -> Bool {
+  match self {
+    VectorSpace::Indexed(indexed) => indexed.base.has_recorded_trap()
+    VectorSpace::Tint(tint) => tint.function.trapped() || tint.alternate.has_recorded_trap()
+    _ => false
+  }
+}
+
 ///| `vector_to_rgba8(Some(space), c[0..count], opacity)` packed as `r | g << 8 | b << 16 | a << 24`.
 fn VectorSpace::rgba8_packed(self : VectorSpace, c : FixedArray[Float], count : Int, opacity : Float, cs : ColorScratch) -> Int {
   let alpha = vector_f32_to_u8(opacity)
@@ -442,25 +452,98 @@ fn vector_icc_fallback(
   }
 }
 
-///| The decoded profile and declared component count determine the ICC transform. Encrypted string and
-///| stream data depend on the owning object, so raw PDF colour-space arrays are unsuitable cache keys.
-fn vector_icc_key(data : Bytes, n : Int) -> String {
-  let key = StringBuilder::new()
-  key.write_byte((48 + n).to_byte())
-  for i in 0..<data.length() {
-    let v = data[i].to_int()
-    let high = v >> 4
-    let low = v & 15
-    key.write_byte((if high < 10 { 48 + high } else { 87 + high }).to_byte())
-    key.write_byte((if low < 10 { 48 + low } else { 87 + low }).to_byte())
+struct CachedVectorSpace {
+  object : folio_syntax::PdfArray
+  repaired : Bool
+  space : Option[VectorSpace]
+}
+
+struct CachedVectorLab {
+  white_point : (Int, Int, Int)
+  transform : icc::Transform
+}
+
+struct CachedVectorIcc {
+  hash : UInt64
+  data : Bytes
+  components : Int
+  space : VectorSpace
+}
+
+///| One page's parsed spaces, including those used by its child renderers. Admit
+///| shading arrays only on reuse, since a page may contain many one-shot shadings.
+struct VectorColorCache {
+  spaces : Array[CachedVectorSpace]
+  shading_seen : Array[folio_syntax::PdfArray]
+  icc : Array[CachedVectorIcc]
+  lab : Array[CachedVectorLab]
+  mut next_space : Int
+  mut next_shading : Int
+  mut icc_bytes : Int
+}
+
+let vector_space_capacity : Int = 64
+let vector_icc_bytes : Int = 2097152 // 2 MiB of decoded profile keys
+
+fn VectorColorCache::new() -> VectorColorCache {
+  VectorColorCache::{ spaces: [], shading_seen: [], icc: [], lab: [], next_space: 0, next_shading: 0, icc_bytes: 0 }
+}
+
+///| An array's byte range and resolution context identify its exact occurrence.
+///| Equal bytes in different objects can decrypt to different colour palettes.
+fn same_vector_array(a : folio_syntax::PdfArray, b : folio_syntax::PdfArray) -> Bool {
+  if a.start != b.start || a.end != b.end || !physical_equal(a.data, b.data) { return false }
+  if a.ctx.in_content != b.ctx.in_content || a.ctx.in_objstm != b.ctx.in_objstm { return false }
+  match (a.ctx.obj, b.ctx.obj) {
+    (Some(x), Some(y)) if x.num == y.num && x.gen == y.gen => ()
+    (None, None) => ()
+    _ => return false
   }
-  key.to_string()
+  // Resolving an indirect child uses this chain to detect PDF object cycles.
+  let mut left = a.ctx.chain
+  let mut right = b.ctx.chain
+  while true {
+    match (left, right) {
+      (None, None) => return true
+      (Some(x), Some(y)) if x.id.num == y.id.num && x.id.gen == y.id.gen => {
+        left = x.next
+        right = y.next
+      }
+      _ => return false
+    }
+  }
+  false
+}
+
+fn VectorColorCache::admit_shading(self : VectorColorCache, object : folio_syntax::PdfArray) -> Bool {
+  for prior in self.shading_seen {
+    if same_vector_array(prior, object) { return true }
+  }
+  if self.shading_seen.length() < vector_space_capacity {
+    self.shading_seen.push(object)
+  } else {
+    self.shading_seen[self.next_shading] = object
+    self.next_shading = (self.next_shading + 1) % vector_space_capacity
+  }
+  false
+}
+
+fn VectorColorCache::put_space(
+  self : VectorColorCache, object : folio_syntax::PdfArray, repaired : Bool, space : Option[VectorSpace],
+) -> Unit {
+  let entry = CachedVectorSpace::{ object, repaired, space }
+  if self.spaces.length() < vector_space_capacity {
+    self.spaces.push(entry)
+  } else {
+    self.spaces[self.next_space] = entry
+    self.next_space = (self.next_space + 1) % vector_space_capacity
+  }
 }
 
 ///| `ICCProfile::new` plus the `/Alternate` and `/N` fallbacks of `ColorSpaceType::new_inner`.
 fn vector_icc_space(
   doc : folio_syntax::Document, cmyk : DeviceCmyk, stream : folio_syntax::Stream, depth : Int,
-  cache : Option[Map[String, Result[Option[VectorSpace], RenderError]]],
+  cache : Option[VectorColorCache],
 ) -> Result[Option[VectorSpace], RenderError] {
   let dict = stream.dict()
   let n = match dict.get_number("N") {
@@ -470,11 +553,13 @@ fn vector_icc_space(
   let data = vector_stream_data(doc, stream)?
   if n == 1L || n == 3L || n == 4L {
     let n = n.to_int()
-    let key = match cache {
-      Some(cache) if data.length() <= 16384 => {
-        let key = vector_icc_key(data, n)
-        if let Some(parsed) = cache.get(key) { return parsed }
-        Some(key)
+    let hash = match cache {
+      Some(cache) if data.length() <= vector_icc_bytes => {
+        let hash = hash_icc_bytes(data, n)
+        for entry in cache.icc {
+          if entry.hash == hash && entry.components == n && entry.data == data { return Ok(Some(entry.space)) }
+        }
+        Some(hash)
       }
       _ => None
     }
@@ -503,9 +588,13 @@ fn vector_icc_space(
     } else {
       VectorSpace::Icc(transform, n, is_lab)
     }
-    // Reuse only the profile's own conversion. Resolving an /Alternate remains contextual.
-    if let (Some(cache), Some(key)) = (cache, key) {
-      if cache.length() < 32 { cache.set(key, Ok(Some(space))) }
+    // Deduplicate by decoded contents only after a valid conversion. The outer
+    // cache retains repeatedly used arrays even for profiles beyond this budget.
+    if let (Some(cache), Some(hash)) = (cache, hash) {
+      if cache.icc.length() < 16 && data.length() <= vector_icc_bytes - cache.icc_bytes {
+        cache.icc.push(CachedVectorIcc::{ hash, data, components: n, space })
+        cache.icc_bytes = cache.icc_bytes + data.length()
+      }
     }
     return Ok(Some(space))
   }
@@ -516,15 +605,26 @@ fn vector_icc_space(
   }
 }
 
-fn vector_lab_space(dict : folio_syntax::Dict) -> Result[Option[VectorSpace], RenderError] {
+fn vector_lab_space(dict : folio_syntax::Dict, cache : Option[VectorColorCache]) -> Result[Option[VectorSpace], RenderError] {
   let wp = vector_numbers(dict, "WhitePoint", [sample_one, sample_one, sample_one])
   if !finite_values(wp) { return Err(RenderError::Unsupported(vector_unsupported)) }
+  // Folio builds this transform from a fixed profile and the resolved white point.
+  let key = (wp[0].to_bits(), wp[1].to_bits(), wp[2].to_bits())
+  if let Some(cache) = cache {
+    for entry in cache.lab {
+      if entry.white_point == key { return Ok(Some(VectorSpace::Lab(entry.transform))) }
+    }
+  }
   let profile = match parse_bundled_profile(lab_profile_hex) {
     Ok(p) => p
     Err(_) => return Err(RenderError::Unsupported(vector_unsupported))
   }
   let profile = icc::Profile::{ ..profile, white_point: Some(icc::Xyz::new(wp[0].to_double(), wp[1].to_double(), wp[2].to_double())) }
-  Ok(Some(VectorSpace::Lab(vector_transform(profile)?)))
+  let transform = vector_transform(profile)?
+  if let Some(cache) = cache {
+    if cache.lab.length() < 8 { cache.lab.push(CachedVectorLab::{ white_point: key, transform }) }
+  }
+  Ok(Some(VectorSpace::Lab(transform)))
 }
 
 ///| Checks of hayro's `Function::new` that reject a function outright (the colour space then fails too): no
@@ -571,7 +671,7 @@ fn parse_vector_space(doc : folio_syntax::Document, cmyk : DeviceCmyk, object : 
 
 fn parse_cached_vector_space(
   doc : folio_syntax::Document, cmyk : DeviceCmyk, object : folio_syntax::Object, depth : Int,
-  cache : Option[Map[String, Result[Option[VectorSpace], RenderError]]],
+  cache : Option[VectorColorCache],
 ) -> Result[Option[VectorSpace], RenderError] {
   if depth >= 16 { return Err(RenderError::Unsupported(vector_unsupported)) }
   let a = match object {
@@ -598,7 +698,7 @@ fn parse_cached_vector_space(
       Some(d) => d
       None => return Ok(None)
     }
-    if kind == "Lab" { return vector_lab_space(dict) }
+    if kind == "Lab" { return vector_lab_space(dict, cache) }
     if kind == "CalRGB" { return Ok(Some(VectorSpace::CalRgb(CalRgbSpace::new(dict)))) }
     let white = vector_numbers(dict, "WhitePoint", [sample_one, sample_one, sample_one])
     let gamma = dict.get_f32("Gamma").unwrap_or(sample_one)
@@ -674,24 +774,35 @@ fn parse_cached_vector_space(
   Ok(None)
 }
 
-///| Read a vector paint space with the renderer's cache for successful ICC transforms.
+///| Resolve one vector paint or shading space using its page's parsed arrays.
 fn vector_space(
   doc : folio_syntax::Document,
   cmyk : DeviceCmyk,
-  cache : Map[String, Result[Option[VectorSpace], RenderError]],
+  cache : VectorColorCache,
   space : folio_interpret::PaintSpace,
+  shading : Bool,
 ) -> Result[Option[VectorSpace], RenderError] {
   match space {
-    folio_interpret::PaintSpace::DeviceCmyk => {
-      if let Some(parsed) = cache.get("DeviceCMYK") { return parsed }
-      let parsed = match vector_device_cmyk(cmyk) {
-        Ok(value) => Ok(Some(value))
-        Err(e) => Err(e)
+    folio_interpret::PaintSpace::DeviceCmyk => Ok(Some(vector_device_cmyk(cmyk)?))
+    folio_interpret::PaintSpace::Object(folio_syntax::Object::Array(a)) => {
+      let object = folio_syntax::Object::Array(a)
+      // Lazy xref repair can change what an array's indirect references resolve to.
+      let repaired = doc.repaired()
+      for entry in cache.spaces {
+        if entry.repaired == repaired && same_vector_array(entry.object, a) {
+          if let Some(space) = entry.space {
+            if space.has_recorded_trap() {
+              return parse_cached_vector_space(doc, cmyk, object, 0, Some(cache))
+            }
+          }
+          return Ok(entry.space)
+        }
       }
-      cache.set("DeviceCMYK", parsed)
-      parsed
+      let parsed = parse_cached_vector_space(doc, cmyk, object, 0, Some(cache))?
+      if !shading || cache.admit_shading(a) { cache.put_space(a, repaired, parsed) }
+      Ok(parsed)
     }
-    folio_interpret::PaintSpace::Object(object) => parse_cached_vector_space(doc, cmyk, object, 0, Some(cache))
+    folio_interpret::PaintSpace::Object(object) => parse_vector_space(doc, cmyk, object, 0)
   }
 }
 
@@ -699,10 +810,16 @@ fn vector_space(
 fn vector_color_rgba8(
   doc : folio_syntax::Document,
   cmyk : DeviceCmyk,
-  cache : Map[String, Result[Option[VectorSpace], RenderError]],
+  cache : Option[VectorColorCache],
   c : folio_interpret::ColorPaint,
 ) -> Result[(Int, Int, Int, Int), RenderError] {
-  let space = vector_space(doc, cmyk, cache, c.space)?
+  let space = match cache {
+    Some(cache) => vector_space(doc, cmyk, cache, c.space, false)
+    None => match c.space {
+      folio_interpret::PaintSpace::DeviceCmyk => Ok(Some(vector_device_cmyk(cmyk)?))
+      folio_interpret::PaintSpace::Object(object) => parse_vector_space(doc, cmyk, object, 0)
+    }
+  }?
   let rgba = vector_to_rgba8(space, c.components, c.opacity)
   match space {
     Some(s) if s.trapped() => Err(RenderError::Unsupported(function_trap))
@@ -716,7 +833,7 @@ fn Renderer::resolve_paint(self : Renderer, paint : folio_interpret::Paint) -> f
   match paint {
     folio_interpret::Paint::Solid(_, _, _, _) => paint
     folio_interpret::Paint::Color(c) => {
-      let (r, g, b, a) = match vector_color_rgba8(self.document, self.cmyk, self.colors, c) {
+      let (r, g, b, a) = match vector_color_rgba8(self.document, self.cmyk, Some(self.colors), c) {
         Ok(rgba) => rgba
         Err(e) => {
           self.record_result(Err(e), vector_unsupported)
@@ -734,6 +851,6 @@ pub fn paint_rgba8(doc : folio_syntax::Document, paint : folio_interpret::Paint)
   match paint {
     folio_interpret::Paint::Solid(r, g, b, a) =>
     Ok((comp_u8(r).to_int(), comp_u8(g).to_int(), comp_u8(b).to_int(), comp_u8(a).to_int()))
-    folio_interpret::Paint::Color(c) => vector_color_rgba8(doc, DeviceCmyk::new(), Map::new(), c)
+    folio_interpret::Paint::Color(c) => vector_color_rgba8(doc, DeviceCmyk::new(), None, c)
   }
 }
