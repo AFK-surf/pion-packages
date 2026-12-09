@@ -36,23 +36,31 @@ pub fn box_metrics(b : LayoutBox) -> Metrics
 
 ## Verification & Benchmark
 
-- **Tests**: 236 tests across `parser_test.pion` (66), `errors_test.pion` (35), `mathml_test.pion` (55), `katex_parity_test.pion` (40), `layout_test.pion` (34), and `security_test.pion` (6).
+- **Tests**: 239 tests across `parser_test.pion` (66), `errors_test.pion` (38), `mathml_test.pion` (55), `katex_parity_test.pion` (40), `layout_test.pion` (34), and `security_test.pion` (6).
 - **Red-Team Audit (`packages/texmath/audit`)**. All 168 audit tests pass, including all 60 reference layouts within 0.005 em. The screenshotter MathML differential has 126/127 byte-identical cases (99.2%). Reproduce with `KATEX_VERSION=0.19.1 sh packages/texmath/audit/run_audit.sh`.
 - **Wasm32**: `pionc build --target wasm32 packages/texmath/wasm_smoke -o /tmp/texmath_smoke.wasm`
 
 ### Rust MathML comparison
 
-`bench/run_rust_bench.py` compares Native and Wasm32 release builds to [math-core 0.9.0](https://docs.rs/math-core/0.9.0/math_core/) compiled with `cargo build --release --locked`. Each run renders 61 shared formulas from the original corpus 1,000 times. The subset includes fractions, roots, Greek symbols, scripts and inline and display math. Both libraries render all 500 original rows, but other rows can differ in operator spacing, accents, matrix attributes or how function application is represented.
+`bench/run_rust_bench.py` compares Pion and [math-core 0.9.0](https://docs.rs/math-core/0.9.0/math_core/) on Native and Wasm32. The Rust Native and `wasm32-wasip1` builds use the same source and `cargo build --release --locked`. Both Wasm32 binaries run under Node.js, using the host interface provided by each toolchain. Each run renders 61 shared formulas from the original corpus 1,000 times. The subset contains 52 distinct formulas, and 54 of the 61 rows use variants of the same fraction-and-square-root template. Both libraries render all 500 original rows, but other rows can differ in operator spacing, accents, matrix attributes or how function application is represented.
 
 The timed commands emit each first-pass MathML document and the total number of renders and bytes. The runner validates each implementation's raw SHA-256 across all rounds. Outside the timing window, a shared XML normalizer checks the output counts and canonicalizes the documents, removing the KaTeX outer HTML span and a redundant single-child root `mrow`. It preserves the presentation tree's remaining structure and attributes, display mode and LaTeX annotation. The resulting stdout must pass the same SHA-256 comparison across all implementations. The 500-formula KaTeX benchmark in `bench/run_bench.sh` compares original stdout byte for byte.
 
+The Wasm32 comparison requires the Rust `wasm32-wasip1` target.
+
 ```sh
+rustup target add wasm32-wasip1
 python3 packages/texmath/bench/run_rust_bench.py \
   --wasm-runtime /path/to/pion/runtime/pion_wasm_rt.mjs \
   --base /path/to/baseline/pion-packages
 ```
 
-See the [benchmark results](../../BENCHMARKS.md#texmath) for the Native/Wasm32 timings and the remaining difference to Rust.
+The `--full-corpus` option measures Native throughput on all 500 rows. Each renderer must reproduce its own raw SHA-256 across all rounds, since the renderers produce different MathML bytes for some inputs. The [benchmark results](../../BENCHMARKS.md#texmath) include both the matching-target comparison and the full-corpus throughput reference.
+
+```sh
+python3 packages/texmath/bench/run_rust_bench.py \
+  --full-corpus --base /path/to/baseline/pion-packages
+```
 
 ### v0.2.1 Head-to-Head (after Wasm32 + Native performance & size optimization)
 
