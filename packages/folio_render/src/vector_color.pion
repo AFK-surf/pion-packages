@@ -452,10 +452,17 @@ fn vector_icc_fallback(
   }
 }
 
+enum VectorArrayReuse {
+  Unchecked
+  Local
+  Stream(folio_syntax::ObjRef)
+}
+
 struct CachedVectorSpace {
   object : folio_syntax::PdfArray
   repaired : Bool
-  space : Option[VectorSpace]
+  mut space : Result[Option[VectorSpace], RenderError]
+  mut reuse : VectorArrayReuse
 }
 
 struct CachedVectorLab {
@@ -470,47 +477,178 @@ struct CachedVectorIcc {
   space : VectorSpace
 }
 
+struct CachedVectorStream {
+  stream : folio_syntax::Stream
+  repaired : Bool
+}
+
+struct CachedVectorIccRef {
+  source : CachedVectorStream
+  components : Int
+  space : VectorSpace
+}
+
 ///| One page's parsed spaces, including those used by its child renderers. Admit
 ///| shading arrays only on reuse, since a page may contain many one-shot shadings.
 struct VectorColorCache {
   spaces : Array[CachedVectorSpace]
   shading_seen : Array[folio_syntax::PdfArray]
   icc : Array[CachedVectorIcc]
+  icc_by_ref : Array[CachedVectorIccRef]
   lab : Array[CachedVectorLab]
+  mut last_space : Int
   mut next_space : Int
   mut next_shading : Int
+  mut next_icc_ref : Int
   mut icc_bytes : Int
 }
 
-let vector_space_capacity : Int = 64
+let vector_space_capacity : Int = 128
+let vector_shading_seen_capacity : Int = 64
+let vector_stream_capacity : Int = 16
 let vector_icc_bytes : Int = 2097152 // 2 MiB of decoded profile keys
 
 fn VectorColorCache::new() -> VectorColorCache {
-  VectorColorCache::{ spaces: [], shading_seen: [], icc: [], lab: [], next_space: 0, next_shading: 0, icc_bytes: 0 }
+  VectorColorCache::{
+    spaces: [], shading_seen: [], icc: [], icc_by_ref: [], lab: [],
+    last_space: -1, next_space: 0, next_shading: 0, next_icc_ref: 0, icc_bytes: 0,
+  }
 }
 
-///| An array's byte range and resolution context identify its exact occurrence.
+///| An array's byte range and owning object identify its exact occurrence.
 ///| Equal bytes in different objects can decrypt to different colour palettes.
 fn same_vector_array(a : folio_syntax::PdfArray, b : folio_syntax::PdfArray) -> Bool {
   if a.start != b.start || a.end != b.end || !physical_equal(a.data, b.data) { return false }
   if a.ctx.in_content != b.ctx.in_content || a.ctx.in_objstm != b.ctx.in_objstm { return false }
   match (a.ctx.obj, b.ctx.obj) {
-    (Some(x), Some(y)) if x.num == y.num && x.gen == y.gen => ()
-    (None, None) => ()
-    _ => return false
+    (Some(x), Some(y)) => x.num == y.num && x.gen == y.gen
+    (None, None) => true
+    _ => false
   }
-  // Resolving an indirect child uses this chain to detect PDF object cycles.
+}
+
+///| A conservative byte check for the PDF reference operator. A slash-prefixed
+///| `/R...` name cannot end an indirect reference. Other `R` bytes may occur
+///| in a string or comment, in which case we keep the normal context checks.
+fn may_resolve_vector_refs(data : Bytes, start : Int, end : Int) -> Bool {
+  for i in start..<end {
+    if data[i].to_int() == 82 && (i == start || data[i - 1].to_int() != 47) { return true }
+  }
+  false
+}
+
+fn same_vector_resolution(a : folio_syntax::PdfArray, b : folio_syntax::PdfArray) -> Bool {
   let mut left = a.ctx.chain
   let mut right = b.ctx.chain
   while true {
     match (left, right) {
       (None, None) => return true
       (Some(x), Some(y)) if x.id.num == y.id.num && x.id.gen == y.id.gen => {
+        if physical_equal(x, y) { return true }
         left = x.next
         right = y.next
       }
-      _ => return false
+      _ => return !may_resolve_vector_refs(a.data, a.start, a.end)
     }
+  }
+  false
+}
+
+///| The caller has already resolved the stream through the current cycle
+///| guard. A stream with a self-contained dictionary can then be shared across
+///| parent paths: its length, filters, decode parameters and decryption context
+///| depend only on its own bytes and object identity.
+fn CachedVectorStream::matches(self : CachedVectorStream, stream : folio_syntax::Stream, repaired : Bool) -> Bool {
+  let stored = self.stream
+  if self.repaired != repaired || stored.start != stream.start || stored.end != stream.end ||
+  !physical_equal(stored.data, stream.data) { return false }
+  let a = stored.dict()
+  let b = stream.dict()
+  if a.start != b.start || a.end != b.end || a.ctx.in_content != b.ctx.in_content || a.ctx.in_objstm != b.ctx.in_objstm {
+    return false
+  }
+  match (stored.obj_ref(), stream.obj_ref()) {
+    (Some(x), Some(y)) => x.num == y.num && x.gen == y.gen
+    _ => false
+  }
+}
+
+fn shareable_vector_stream(stream : folio_syntax::Stream) -> Bool {
+  let dict = stream.dict()
+  stream.obj_ref() is Some(_) && !may_resolve_vector_refs(dict.data, dict.start, dict.end)
+}
+
+fn VectorColorCache::put_icc_ref(
+  self : VectorColorCache, stream : folio_syntax::Stream, repaired : Bool, components : Int, space : VectorSpace,
+) -> Unit {
+  if !shareable_vector_stream(stream) { return }
+  let entry = CachedVectorIccRef::{ source: CachedVectorStream::{ stream, repaired }, components, space }
+  if self.icc_by_ref.length() < vector_stream_capacity {
+    self.icc_by_ref.push(entry)
+  } else {
+    self.icc_by_ref[self.next_icc_ref] = entry
+    self.next_icc_ref = (self.next_icc_ref + 1) % vector_stream_capacity
+  }
+}
+
+///| These array shapes have one indirect dependency and no object-keyed strings.
+fn vector_leaf_ref(object : folio_syntax::PdfArray) -> Option[folio_syntax::ObjRef] {
+  let entries = object.iter()
+  match entries.next_raw() {
+    Some(folio_syntax::MaybeRef::NotRef(folio_syntax::Object::Name(n))) if n.eq_str("ICCBased") => ()
+    Some(folio_syntax::MaybeRef::NotRef(folio_syntax::Object::Name(n))) if n.eq_str("Separation") => {
+      if !(entries.next_raw() is Some(folio_syntax::MaybeRef::NotRef(folio_syntax::Object::Name(_)))) ||
+      !(entries.next_raw() is Some(folio_syntax::MaybeRef::NotRef(folio_syntax::Object::Name(_)))) { return None }
+    }
+    _ => return None
+  }
+  match entries.next_raw() {
+    Some(folio_syntax::MaybeRef::Ref(id)) => Some(id)
+    _ => None
+  }
+}
+
+fn same_vector_spelling(a : folio_syntax::PdfArray, b : folio_syntax::PdfArray) -> Bool {
+  let length = a.end - a.start
+  if length > 128 || length != b.end - b.start { return false }
+  for i in 0..<length {
+    if a.data[a.start + i] != b.data[b.start + i] { return false }
+  }
+  true
+}
+
+///| Identical ICC and Separation aliases can share the most recent parsed space.
+///| Resolve the one stream once to check its dictionary, then preserve the
+///| current array's cycle guard before sharing the result.
+fn CachedVectorSpace::matches_alias(
+  self : CachedVectorSpace, doc : folio_syntax::Document, object : folio_syntax::PdfArray,
+) -> Bool {
+  if self.reuse is VectorArrayReuse::Local || object.ctx.in_content || !same_vector_spelling(self.object, object) {
+    return false
+  }
+  if let Some(xref) = object.ctx.xref {
+    if !physical_equal(xref, doc.xref) { return false }
+  } else {
+    return false
+  }
+  if self.reuse is VectorArrayReuse::Unchecked {
+    self.reuse = VectorArrayReuse::Local
+    if !(self.space is Ok(Some(_))) { return false }
+    if let Some(id) = vector_leaf_ref(self.object) {
+      if let Some(stream) = doc.object_stream(id) {
+        if !stream.dict().ctx.in_objstm && shareable_vector_stream(stream) && doc.repaired() == self.repaired {
+          self.reuse = VectorArrayReuse::Stream(id)
+        }
+      }
+    }
+  }
+  if let VectorArrayReuse::Stream(id) = self.reuse {
+    let mut chain = object.ctx.chain
+    while let Some(node) = chain {
+      if id.num == node.id.num && id.gen == node.id.gen { return false }
+      chain = node.next
+    }
+    return true
   }
   false
 }
@@ -519,22 +657,24 @@ fn VectorColorCache::admit_shading(self : VectorColorCache, object : folio_synta
   for prior in self.shading_seen {
     if same_vector_array(prior, object) { return true }
   }
-  if self.shading_seen.length() < vector_space_capacity {
+  if self.shading_seen.length() < vector_shading_seen_capacity {
     self.shading_seen.push(object)
   } else {
     self.shading_seen[self.next_shading] = object
-    self.next_shading = (self.next_shading + 1) % vector_space_capacity
+    self.next_shading = (self.next_shading + 1) % vector_shading_seen_capacity
   }
   false
 }
 
 fn VectorColorCache::put_space(
-  self : VectorColorCache, object : folio_syntax::PdfArray, repaired : Bool, space : Option[VectorSpace],
+  self : VectorColorCache, object : folio_syntax::PdfArray, repaired : Bool, space : Result[Option[VectorSpace], RenderError],
 ) -> Unit {
-  let entry = CachedVectorSpace::{ object, repaired, space }
+  let entry = CachedVectorSpace::{ object, repaired, space, reuse: VectorArrayReuse::Unchecked }
   if self.spaces.length() < vector_space_capacity {
+    self.last_space = self.spaces.length()
     self.spaces.push(entry)
   } else {
+    self.last_space = self.next_space
     self.spaces[self.next_space] = entry
     self.next_space = (self.next_space + 1) % vector_space_capacity
   }
@@ -543,12 +683,20 @@ fn VectorColorCache::put_space(
 ///| `ICCProfile::new` plus the `/Alternate` and `/N` fallbacks of `ColorSpaceType::new_inner`.
 fn vector_icc_space(
   doc : folio_syntax::Document, cmyk : DeviceCmyk, stream : folio_syntax::Stream, depth : Int,
-  cache : Option[VectorColorCache],
+  cache : Option[VectorColorCache], reuse_streams : Bool,
 ) -> Result[Option[VectorSpace], RenderError] {
   let dict = stream.dict()
   let n = match dict.get_number("N") {
     Some(v) if v.as_i64() >= 0L => v.as_i64()
     _ => return Ok(None)
+  }
+  let repaired = doc.repaired()
+  if reuse_streams {
+    if let Some(cache) = cache {
+      for entry in cache.icc_by_ref {
+        if entry.components.to_int64() == n && entry.source.matches(stream, repaired) { return Ok(Some(entry.space)) }
+      }
+    }
   }
   let data = vector_stream_data(doc, stream)?
   if n == 1L || n == 3L || n == 4L {
@@ -557,7 +705,10 @@ fn vector_icc_space(
       Some(cache) if data.length() <= vector_icc_bytes => {
         let hash = hash_icc_bytes(data, n)
         for entry in cache.icc {
-          if entry.hash == hash && entry.components == n && entry.data == data { return Ok(Some(entry.space)) }
+          if entry.hash == hash && entry.components == n && entry.data == data {
+            if reuse_streams && doc.repaired() == repaired { cache.put_icc_ref(stream, repaired, n, entry.space) }
+            return Ok(Some(entry.space))
+          }
         }
         Some(hash)
       }
@@ -595,6 +746,9 @@ fn vector_icc_space(
         cache.icc.push(CachedVectorIcc::{ hash, data, components: n, space })
         cache.icc_bytes = cache.icc_bytes + data.length()
       }
+    }
+    if reuse_streams && doc.repaired() == repaired {
+      if let Some(cache) = cache { cache.put_icc_ref(stream, repaired, n, space) }
     }
     return Ok(Some(space))
   }
@@ -666,12 +820,12 @@ fn vector_function(doc : folio_syntax::Document, object : Option[folio_syntax::O
 ///| `ColorSpaceType::new_inner`: `Ok(None)` is a space hayro rejects (painted as DeviceGray then). Names nested in
 ///| arrays are not looked up in the resources, as in hayro.
 fn parse_vector_space(doc : folio_syntax::Document, cmyk : DeviceCmyk, object : folio_syntax::Object, depth : Int) -> Result[Option[VectorSpace], RenderError] {
-  parse_cached_vector_space(doc, cmyk, object, depth, None)
+  parse_cached_vector_space(doc, cmyk, object, depth, None, false)
 }
 
 fn parse_cached_vector_space(
   doc : folio_syntax::Document, cmyk : DeviceCmyk, object : folio_syntax::Object, depth : Int,
-  cache : Option[VectorColorCache],
+  cache : Option[VectorColorCache], reuse_streams : Bool,
 ) -> Result[Option[VectorSpace], RenderError] {
   if depth >= 16 { return Err(RenderError::Unsupported(vector_unsupported)) }
   let a = match object {
@@ -686,7 +840,7 @@ fn parse_cached_vector_space(
   }
   if kind == "ICCBased" {
     return match entries.next_stream() {
-      Some(stream) => vector_icc_space(doc, cmyk, stream, depth, cache)
+      Some(stream) => vector_icc_space(doc, cmyk, stream, depth, cache, reuse_streams)
       None => Ok(None)
     }
   }
@@ -774,6 +928,33 @@ fn parse_cached_vector_space(
   Ok(None)
 }
 
+fn CachedVectorSpace::resolve(
+  self : CachedVectorSpace, doc : folio_syntax::Document, cmyk : DeviceCmyk,
+  cache : VectorColorCache, object : folio_syntax::Object, shading : Bool,
+) -> Result[Option[VectorSpace], RenderError] {
+  if let Ok(Some(space)) = self.space {
+    if space.has_recorded_trap() {
+      // A trapped calculator needs clean evaluation state. Retain its compiled
+      // instructions when it is the only trapped function in this space.
+      let parsed = match space {
+        VectorSpace::Tint(tint) if !tint.alternate.has_recorded_trap() =>
+        match tint.function.body {
+          FunctionBody::Calculator(code) => {
+            let body = FunctionBody::Calculator(CalcProgram::{ ..code, trapped: false })
+            let function = PdfFunction::{ ..tint.function, body, probed: false }
+            Ok(Some(VectorSpace::Tint(VectorTint::{ ..tint, function })))
+          }
+          _ => parse_cached_vector_space(doc, cmyk, object, 0, Some(cache), !shading)
+        }
+        _ => parse_cached_vector_space(doc, cmyk, object, 0, Some(cache), !shading)
+      }
+      if doc.repaired() == self.repaired { self.space = parsed }
+      return parsed
+    }
+  }
+  self.space
+}
+
 ///| Resolve one vector paint or shading space using its page's parsed arrays.
 fn vector_space(
   doc : folio_syntax::Document,
@@ -788,19 +969,22 @@ fn vector_space(
       let object = folio_syntax::Object::Array(a)
       // Lazy xref repair can change what an array's indirect references resolve to.
       let repaired = doc.repaired()
-      for entry in cache.spaces {
-        if entry.repaired == repaired && same_vector_array(entry.object, a) {
-          if let Some(space) = entry.space {
-            if space.has_recorded_trap() {
-              return parse_cached_vector_space(doc, cmyk, object, 0, Some(cache))
-            }
-          }
-          return Ok(entry.space)
+      if !shading && cache.last_space >= 0 {
+        let last = cache.spaces[cache.last_space]
+        if last.repaired == repaired && ((same_vector_array(last.object, a) && same_vector_resolution(last.object, a)) ||
+          last.matches_alias(doc, a)) {
+          return last.resolve(doc, cmyk, cache, object, shading)
         }
       }
-      let parsed = parse_cached_vector_space(doc, cmyk, object, 0, Some(cache))?
-      if !shading || cache.admit_shading(a) { cache.put_space(a, repaired, parsed) }
-      Ok(parsed)
+      let repaired = doc.repaired()
+      for entry in cache.spaces {
+        if entry.repaired == repaired && same_vector_array(entry.object, a) && same_vector_resolution(entry.object, a) {
+          return entry.resolve(doc, cmyk, cache, object, shading)
+        }
+      }
+      let parsed = parse_cached_vector_space(doc, cmyk, object, 0, Some(cache), !shading)
+      if doc.repaired() == repaired && (!shading || cache.admit_shading(a)) { cache.put_space(a, repaired, parsed) }
+      parsed
     }
     folio_interpret::PaintSpace::Object(object) => parse_vector_space(doc, cmyk, object, 0)
   }
