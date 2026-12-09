@@ -214,6 +214,18 @@ _SHA-256 verified identical across all implementations and rounds: `b83a9179ea60
 
 _SHA-256 verified identical across all implementations and rounds: `27bb597df1373cec45fce02623cc473dd3417a75b082e219db750b1b25dd96e4`._
 
+### 0.1.0 → 0.2.0 on the same machine (Pion only)
+
+`bench_compare.py --warmup 2 --rounds 21`, both binaries built with `pionc build --release` from `AFK-surf/pion@6d396f1`, Darwin arm64. The host was shared and loaded during the run (load average 14–17 on 18 cores), so wall-clock medians move by several percent between runs; retired-instruction counts (`/usr/bin/time -l`, one run each, stable to ±0.3% across repeats) are reported next to them.
+
+| Workload | 0.1.0 median (ms) | 0.2.0 median (ms) | Change | 0.1.0 instructions | 0.2.0 instructions | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W1 complex CLI × 50k | 222.470 | 216.700 | −2.6% (faster) | 3,907,342,147 | 4,062,452,519 | **+4.0%** |
+| W2 100k-arg batch | 12.588 | 12.412 | −1.4% (faster) | 76,934,979 | 78,197,821 | +1.6% |
+| W3 typo + help × 20k | 65.566 | 63.793 | −2.7% (faster) | 1,220,433,586 | 1,222,656,102 | +0.2% |
+
+Stdout SHA-256 is identical between versions on every workload. The W1 instruction growth comes from (a) the larger `Arg` / `ArgMatches` / `CompiledCommand` values (the stub-only Red commit, with no new logic, already added +1.8%), (b) the clap-style definition check on accessor misses (+0.3%), and (c) branch checks for the new settings in the token loop. 0.2 keeps rarely used settings in optional extension blocks and runs the new per-argument checks in a separate loop only when a command uses them; an earlier draft that called them inside the validation loop cost +11.9% instructions on W1.
+
 ### Cold-Start & Adversarial Complexity Benchmarks (`run_audit.sh bench`, `--warmup 1 --rounds 5`, SHA-256 gated)
 
 | Workload | Pion (Before Fix) | Pion (After Fix) | Rust `clap` (fair) | Speedup (vs `rust_clap`) |
