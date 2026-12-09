@@ -33,7 +33,7 @@ Syntax follows mermaid v12 (the ported v12 parser/DB specs are the unit tests); 
 - **Mindmap (`mindmap`)**: indentation tree (explicit stack, no recursion), all 7 node shapes, ids vs
   labels, markdown / quoted strings, `::icon()` and `:::class` (kept as data), one root only (v12's
   message); two-sided tidy tree with curved branches coloured per top-level branch.
-- **GitGraph (`gitGraph [LR|TB|BT]:`)**: `commit` (id, msg, type, tag), `branch` (order),
+- **GitGraph (`gitGraph [LR|TB|BT]:`)**: `mainBranchName` from front matter / `%%{init}%%`, `commit` (id, msg, type, tag), `branch` (order),
   `checkout` / `switch`, `merge` (id, type, tag), `cherry-pick` (id, parent, tag) with v12's error rules
   and messages; lanes per branch, commit symbols per type, rounded connectors. Generated commit ids are
   deterministic (`<seq>-<7 hex>`).
@@ -52,7 +52,8 @@ Syntax follows mermaid v12 (the ported v12 parser/DB specs are the unit tests); 
 - **Sankey (`sankey-beta` / `sankey`)**: CSV `source,target,value` (quoted fields, `""`), cycles
   rejected; d3-sankey 0.12.3 layout (justify, 6 relaxation passes), bezier bands coloured by source.
 
-Deliberate differences from v12 are listed at the top of each `src/chart_<kind>.pion`.
+In chart bodies a `%%` glued to text (`100%% done`, `axisFormat %d%%`) stays text; `%%` at the start
+of a line or after a blank starts a comment. Deliberate differences from v12 are listed at the top of each `src/chart_<kind>.pion`.
 
 ### Chart scene primitives
 
@@ -128,7 +129,7 @@ Class relations map to `start_arrow` / `end_arrow` `triangle` (`<|--`, `..|>`), 
 
 ## Verification (v0.4.0)
 
-- 379/379 unit tests (`pionc test --json packages/mermaid`): 155 from v0.3.0 plus 224 for the chart kinds (pie 15, gantt 29, timeline 16, mindmap 24, gitGraph 29, quadrant 21, journey 15, xychart 27, sankey 16, block 32), each written first and failing against a stub.
+- 383/383 unit tests (`pionc test --json packages/mermaid`): 155 from v0.3.0 plus 228 for the chart kinds (pie 17, gantt 30, timeline 16, mindmap 24, gitGraph 30, quadrant 21, journey 15, xychart 27, sankey 16, block 32), each written first and failing against a stub.
 - Red-team audit (`sh packages/mermaid/audit/run_audit.sh`): 63/63 red-team tests pass; geometry audit against `@dagrejs/dagre` 3.1.3 on identical boxes: **0/17** layouts with geometry defects (v0.1.0: 14/17 worse than dagre); 12 DoS probes with 0 SIGSEGV.
 - Wasm32: `pionc build --target wasm32 packages/mermaid/wasm_smoke`.
 
