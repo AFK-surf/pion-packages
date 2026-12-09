@@ -61,6 +61,8 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `texmath` | v0.2.1 同上（Wasm32 `--release`，Linux x86_64；`.wasm` 411.1 KB） | 10,000 ops | **521.01 ms** | 872.20 ms (`node-katex`) | **1.67x** | 88.84 MiB | 76.91 MiB |
 | `mermaid` | 对抗布局 `subgraphs 300` / `dense 40` / `wide 2000` / `scc 200` | — | — | `mermaid` 12.3.0 + `dagre` | **217.2x / 110.1x / 87.3x / 82.3x** | — | — |
 | `mermaid` | 稳态 Parse + canonical JSON（`--iters 50`，v0.1.0 记录） | 1.12 MB | 45.997 ms | 13,376.880 ms (`node-mermaid`) | **290.82x** | 2.72 MiB | 252.36 MiB |
+| `mermaid` | v0.4.0 性能波：52 条 merman 官方 fixture（15 类图）端到端 parse + layout + SVG，稳态 20 × 语料（Linux x86_64，单核绑定） | 1.19 MB | **90.744 ms** | 713.411 ms (`merman-rs` 0.12.3) | **7.86x** | 4.16 MiB | 28.21 MiB |
+| `mermaid` | v0.4.0 同上，冷启动 1 × 语料（含进程启动） | 59,324 B | **15.491 ms** | 45.092 ms (`merman-rs` 0.12.3) | **2.91x** | 4.22 MiB | 27.50 MiB |
 | `time` | W1 RFC 3339 parse + 偏移 + format（typed `parse_rfc3339_slice`） | 200,000 timestamps | 53.546 ms | 43.817 ms (`rust_jiff`) | 0.82x | 13.70 MiB | 7.83 MiB |
 | `time` | W1 同上（raw `parse_rfc3339_slice_raw`） | 200,000 timestamps | 42.316 ms | 43.817 ms (`rust_jiff`) | **1.04x** | 13.70 MiB | 7.83 MiB |
 | `time` | W2 Civil 日历（typed `Date`） | 2,000,000 ops | 90.471 ms | 45.257 ms (`rust_jiff`) | 0.50x | 1.69 MiB | 1.75 MiB |
@@ -775,6 +777,21 @@ v0.2.0 对照：CommonMark 23.001 ms（0.79x，15.73 MiB）、Mixed GFM 29.847 m
 SHA-256：稳态 parse `2f819d7bc0dd394d…`，layout `477f544c81534122…`；冷启动 parse `12ff4e02e48548c4…`，layout `a61c633038f51153…`
 
 说明：`node --cpu-prof` 显示该 parse 基准中 `node-mermaid` 约 78–84% 的时间花在 `assignWithDepth`（mermaid 对每个顶点 / 类 / 状态的配置深拷贝），jison 解析本身仅约 2–3%；290x 反映的是「Pion vs 官方 `mermaid` 发行版」端到端，而非纯解析器对比。`dagre` 默认 `ranker: "network-simplex"`（约占其 55% 耗时），Pion 用 longest-path + source tightening。
+
+**v0.4.0 对 Rust `merman` 头对头（`bench/run_merman_bench.sh`，Linux x86_64 AMD Ryzen 7 PRO 8845HS 整机静默、单核 `taskset` 绑定）**
+
+参考实现：[`merman`](https://github.com/Latias94/merman) 0.12.3（`e215ec6e6b1f`，`--release`，thin LTO）。语料为 merman 自带 `benches/fixtures` 中两库都支持的 52 条（15 类图）；`class_nested_namespaces{,_large}`（嵌套 `namespace`，本包尚不支持，属功能缺口）与故意非法的 `error_basic` 不计。两边 SVG 不是同一文档（merman 复刻 mermaid DOM / CSS / 字体度量，工作量更大），stdout 为每条 `<case>\t<kind>\tok`，SHA-256 `28a21d672b170403…` 三方逐轮一致。
+
+| Workload | Implementation | Median (ms) | Peak RSS | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| 稳态 20 × 语料 | `merman-rs` | 713.411 | 28.21 MiB | 1.00x (baseline) |
+| | Pion 优化前（v0.4.0，`2c34ac4`） | 129.044 | 4.20 MiB | 5.53x |
+| | Pion 优化后 | 90.744 | 4.16 MiB | **7.86x** |
+| 冷启动 1 × 语料 | `merman-rs` | 45.092 | 27.50 MiB | 1.00x (baseline) |
+| | Pion 优化前 | 18.782 | 5.41 MiB | 2.40x |
+| | Pion 优化后 | 15.491 | 4.22 MiB | **2.91x** |
+
+分阶段（进程内，52 条求和，µs）：parse merman 2811.2 / 优化前 1535.5 / 优化后 1139.5（2.47x）；layout 17642.6 / 1839.4 / 1342.1（13.15x）；render 10729.1 / 1580.8 / 763.4（14.05x）；端到端 33059.7 / 5122.7 / 3355.3（9.85x，优化 −34.5%）。52 条逐条均快于 merman，最接近的是小图表：`quadrant` 1.52x、`gantt` 1.54x、`journey` 1.81x；唯一阶段级持平项为 `gantt_medium` parse（8.3 vs 8.4 µs，0.99x，dayjs 严格日期解析的读-格式化-比对与多轮 `after` 调度，属逐语句字符串/分配开销而非算法差异）。逐条表见包 README。
 
 ### time
 
