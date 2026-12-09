@@ -36,7 +36,7 @@ pub fn box_metrics(b : LayoutBox) -> Metrics
 
 ## Verification & Benchmark
 
-- **Tests**: 221 tests across `parser_test.pion` (65), `errors_test.pion` (35), `mathml_test.pion` (55), `katex_parity_test.pion` (30), `layout_test.pion` (31), and `security_test.pion` (5).
+- **Tests**: 235 tests across `parser_test.pion` (65), `errors_test.pion` (35), `mathml_test.pion` (55), `katex_parity_test.pion` (40), `layout_test.pion` (34), and `security_test.pion` (6).
 - **Red-Team Audit (`packages/texmath/audit`)**. All 168 audit tests pass, including all 60 reference layouts within 0.005 em. The screenshotter MathML differential has 126/127 byte-identical cases (99.2%). Reproduce with `KATEX_VERSION=0.19.1 sh packages/texmath/audit/run_audit.sh`.
 - **Wasm32**: `pionc build --target wasm32 packages/texmath/wasm_smoke -o /tmp/texmath_smoke.wasm`
 
