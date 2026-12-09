@@ -21,10 +21,15 @@ Deterministic, single-threaded cooperative structured-concurrency runtime, virtu
   - `SimFiles` (`Files`) in-memory virtual-clock filesystem with fault injection.
   - `host_call_k` callback bridge with cancellation hook and `for_seeds` / `for_seeds_with` deterministic replay runner.
 
+## Threads
+
+A `Runtime` and everything on it (tasks, scopes, queues, deferreds) belong to the OS thread that runs it. Runtimes on different threads are independent: the running-task stack behind `runtime()` is a `#thread_local let` (needs `pionc` from `AFK-surf/pion` `a20749c6` or later), so concurrent runtimes share no mutable state, and in a multi-threaded program running a task never freezes it (or its runtime). `thread_smoke/` runs 8 runtimes on 8 threads at once.
+
 ## Quick Verification
 
 ```sh
 sh scripts/verify.sh packages/effect
+pionc run --release packages/effect/thread_smoke
 sh packages/effect/bench/run_bench.sh
 ```
 
