@@ -175,6 +175,9 @@ def data_branches(body):
         if label.startswith(STRUCTURAL):
             continue
         cond = defs.get(m.group(1), "")
+        # RC multithread ownership check (`AFK-surf/pion#533`): branches solely on public `$pion_mt_flag`.
+        if label.startswith("_rct_mt") and cond == "loaduw $pion_mt_flag":
+            continue
         # Inlined `to_fixed_limbs`: `if a.len < k` compares the BigUint `len` field (offset 8).
         if label.startswith(("if_t", "pir_if_t")) and re.match(r"cs\w+w %\S+, %\S+", cond):
             lhs = cond.split()[1].rstrip(",")
