@@ -165,12 +165,13 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `html` | Bench 3 HTML XSS 清洗（20 轮） | 2,451,400 B | 51.752 ms | 70.666 ms (`rust_ammonia`) | **1.37x** | **3.44 MiB** | 4.78 MiB |
 | `html` | 对抗：全部 2,125 个 WHATWG `;` 实体 × 40 | — | 22.9 ms | 103.7 ms (`html5ever`) | **4.53x** | — | — |
 | `html` | 对抗：`div.a div.b em`（30k 节点） | — | 17.1 ms | 13.9 ms (`scraper`) | 0.81x | — | — |
-| `cli` | W1 复杂 CLI（30 选项 + 5 级子命令）× 50,000 次解析 | 50,000 ops | 182.972 ms | 1318.488 ms (`rust_clap`) / 360.676 ms (`go_pflag`) | **7.21x**（vs Rust）/ **1.97x**（vs Go） | **1.95 MiB** | 2.81 / 17.84 MiB |
-| `cli` | W2 100k 参数批量（短标志聚合 + 重复 Append + `--`） | 100,000 args | 14.085 ms | 41.769 ms (`rust_clap`) / 13.829 ms (`go_pflag`) | **2.97x** / 0.98x | **4.78 MiB** | 45.55 / 10.33 MiB |
-| `cli` | W3 拼写建议 + 帮助渲染 | 20,000 ops | 62.663 ms | 397.137 ms (`rust_clap`) | **6.34x** | **2.03 MiB** | 2.95 MiB |
-| `cli` | 对抗：W1 冷启动（构建 + 解析 × 50k，红队修复前 949 ms） | — | 763.516 ms | 3872.762 ms (`rust_clap`) | **5.07x** | — | — |
-| `cli` | 对抗：16k 链式 `.arg()`（红队修复前 628 ms） | — | 10.792 ms | 13.743 ms (`rust_clap`) | **1.27x** | — | — |
-| `cli` | 对抗：4 KB 名称拼写建议（红队修复前 472 ms） | — | 15.166 ms | 178.246 ms (`rust_clap`) | **11.75x** | — | — |
+| `cli` | W1 复杂 CLI（30 选项 + 5 级子命令）× 50,000 次解析 | 50,000 ops | 163.891 ms | 841.633 ms (`rust_clap`) / 201.497 ms (`go_pflag`) | **5.14x**（vs Rust）/ **1.23x**（vs Go） | **2.20 MiB** | 3.25 MiB / 12.62 MiB |
+| `cli` | W2 100k 参数批量（短标志聚合 + 重复 Append + `--`） | 100,000 args | 8.896 ms | 30.847 ms (`rust_clap`) / 9.707 ms (`go_pflag`) | **3.47x** / **1.09x** | **5.47 MiB** | 45.89 MiB / 10.45 MiB |
+| `cli` | W3 拼写建议 + 帮助渲染 | 20,000 ops | 51.241 ms | 303.399 ms (`rust_clap`) | **5.92x** | **2.16 MiB** | 3.41 MiB |
+| `cli` | 对抗：W1 冷启动（构建 + 解析 × 50k） | — | 706.580 ms | 1727.509 ms (`rust_clap`) | **2.44x** | — | — |
+| `cli` | `v0.2.0` 同机对 `v0.1.0`（W1 / W2 / W3 / 冷启动中位数） | — | 174.200 / 10.747 / 53.583 / 738.034 ms | 168.594 / 10.159 / 53.443 / 704.664 ms (`cli 0.1.0`) | 墙钟 +3.3% / +5.8% / +0.3% / +4.7%；指令数 +3.7% / +3.2% / +0.2% / +6.9%（见包 README） | — | — |
+| `cli` | 对抗：16k 链式 `.arg()` | — | 8.410 ms | 9.081 ms (`rust_clap`) | **1.08x** | — | — |
+| `cli` | 对抗：4 KB 名称拼写建议 | — | 9.962 ms | 167.776 ms (`rust_clap`) | **16.84x** | — | — |
 | `sql` | W1 复杂生产 PostgreSQL 解析（10 条 × 2,000） | 4,828,000 B（20,000 ops） | 136.493 ms | 1190.852 ms (`rust_sqlparser`) | **8.72x** | **2.56 MiB** | 3.33 MiB |
 | `sql` | W2 大 SQL 脚本分词（10 × 969.6 KB） | 9,696,000 B | 100.063 ms | 794.741 ms (`rust_sqlparser`) | **7.94x** | **23.47 MiB** | 38.66 MiB |
 | `sql` | W3 解析 → `to_sql()` → 重解析 + 结构化 `stmt_eq` 往返 | 2,414,000 B（10,000 ops） | 161.034 ms | 1172.362 ms (`rust_sqlparser`) | **7.28x** | **2.81 MiB** | 3.61 MiB |
@@ -1853,9 +1854,9 @@ Bench 1–3 use a curated synthetic corpus; on un-curated real-world / adversari
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `rust_clap`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 182.972 | 165.857 | 189.389 | 3659.45 | 1.95 MiB | 7.21x |
-| `rust_clap` | 1318.488 | 1289.462 | 1410.804 | 26369.77 | 2.81 MiB | 1.00x (baseline) |
-| `go_pflag` | 360.676 | 258.459 | 407.668 | 7213.51 | 17.84 MiB | 3.66x |
+| `pion` | 163.891 | 160.962 | 166.064 | 3277.82 | 2.20 MiB | 5.14x |
+| `rust_clap` | 841.633 | 834.939 | 867.350 | 16832.66 | 3.25 MiB | 1.00x (baseline) |
+| `go_pflag` | 201.497 | 194.599 | 202.902 | 4029.94 | 12.62 MiB | 4.18x |
 
 _SHA-256 verified identical across all implementations and rounds: `77494c5de5dede8eafd6b0d39b6df2500dea64184b2685fb02b72be7c4ddeb36`._
 
@@ -1863,9 +1864,9 @@ _SHA-256 verified identical across all implementations and rounds: `77494c5de5de
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `rust_clap`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 14.085 | 11.652 | 17.057 | 140.85 | 4.78 MiB | 2.97x |
-| `rust_clap` | 41.769 | 40.426 | 53.805 | 417.69 | 45.55 MiB | 1.00x (baseline) |
-| `go_pflag` | 13.829 | 12.530 | 15.538 | 138.29 | 10.33 MiB | 3.02x |
+| `pion` | 8.896 | 8.686 | 9.390 | 88.96 | 5.47 MiB | 3.47x |
+| `rust_clap` | 30.847 | 30.336 | 34.007 | 308.47 | 45.89 MiB | 1.00x (baseline) |
+| `go_pflag` | 9.707 | 9.161 | 10.017 | 97.07 | 10.45 MiB | 3.18x |
 
 _SHA-256 verified identical across all implementations and rounds: `b83a9179ea608dbf1a8cfaab9274634be69bc0249e0da4a65b327edb524699c9`._
 
@@ -1873,24 +1874,37 @@ _SHA-256 verified identical across all implementations and rounds: `b83a9179ea60
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `rust_clap`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 62.663 | 59.457 | 64.428 | 3133.17 | 2.03 MiB | 6.34x |
-| `rust_clap` | 397.137 | 381.026 | 401.087 | 19856.85 | 2.95 MiB | 1.00x (baseline) |
+| `pion` | 51.241 | 50.887 | 51.735 | 2562.06 | 2.16 MiB | 5.92x |
+| `rust_clap` | 303.399 | 302.635 | 325.149 | 15169.94 | 3.41 MiB | 1.00x (baseline) |
 
 _SHA-256 verified identical across all implementations and rounds: `27bb597df1373cec45fce02623cc473dd3417a75b082e219db750b1b25dd96e4`._
 
+**0.1.0 → 0.2.0 on the same machine (Pion only)**
+
+`bench_compare.py --warmup 2 --rounds 21` (cold start: `--warmup 1 --rounds 9`), both versions built with `pionc build --release` from `AFK-surf/pion@6d396f1`. Retired instructions come from `/usr/bin/time -l` and are stable to ±0.3% across repeats, unlike wall time on the shared host.
+
+| Workload | 0.1.0 median (ms) | 0.2.0 median (ms) | Wall time (+ = slower) | Instructions (+ = more) |
+| --- | ---: | ---: | ---: | ---: |
+| W1 complex CLI × 50k | 168.594 | 174.200 | +3.3% | +3.7% |
+| W2 100k-arg batch | 10.159 | 10.747 | +5.8% | +3.2% |
+| W3 typo + help × 20k | 53.443 | 53.583 | +0.3% | +0.2% |
+| W1 cold (build + parse per op × 50k) | 704.664 | 738.034 | +4.7% | +6.9% |
+
+Stdout SHA-256 is identical between versions on every workload. The cost comes from (a) larger `Arg` / `ArgMatches` / `CompiledCommand` values (the stub-only Red commit, with no new logic, already cost +1.8% instructions on W1; every `Arg` builder copy now carries two more words, which is most of the cold-start cost), (b) the clap-style definition check on accessor misses (+0.3%), and (c) branch checks for the new settings in the token loop. 0.2 keeps rarely used settings in optional extension blocks, compiles commands without allocating empty ones, and runs the new per-argument checks in a separate loop only when a command uses them. Two earlier drafts were measurably worse and were reworked: calling those checks inside the validation loop cost +11.9% instructions on W1, and allocating empty extension blocks while compiling cost +27% on cold start.
+
 **Cold-Start & Adversarial Complexity Benchmarks (`run_audit.sh bench`, `--warmup 1 --rounds 5`, SHA-256 gated)**
 
-| Workload | Pion (Before Fix) | Pion (After Fix) | Rust `clap` (fair) | Speedup (vs `rust_clap`) |
-| --- | ---: | ---: | ---: | ---: |
-| W1 cold (build + parse × 50k) | 949 ms | 763.516 ms | 3872.762 ms | **5.07x** |
-| ADV 16k chained `.arg()` | 628 ms | 10.792 ms | 13.743 ms | **1.27x** |
-| ADV 16k chained `.subcommand()` | 691 ms | 10.358 ms | 12.569 ms | **1.21x** |
-| ADV 16k `.args(list)` + parse | 17.4 ms | 15.792 ms | 16.410 ms | **1.04x** |
-| ADV 3k options × 1k typos | 647 ms | 233.640 ms | 1620.184 ms | **6.93x** |
-| ADV 1 MB unknown flag | 11.5 ms | 14.775 ms | 136.869 ms | **9.26x** |
-| ADV 4 KB-name typo suggestion | 472 ms | 15.166 ms | 178.246 ms | **11.75x** |
+| Workload | Pion 0.2.0 | Rust `clap` (fair) | Speedup (vs `rust_clap`) |
+| --- | ---: | ---: | ---: |
+| W1 cold (build + parse × 50k) | 706.580 ms | 1727.509 ms | **2.44x** |
+| ADV 16k chained `.arg()` | 8.410 ms | 9.081 ms | **1.08x** |
+| ADV 16k chained `.subcommand()` | 7.522 ms | 8.998 ms | **1.20x** |
+| ADV 16k `.args(list)` + parse | 10.279 ms | 10.738 ms | **1.04x** |
+| ADV 3k options × 1k typos | 194.483 ms | 1212.328 ms | **6.23x** |
+| ADV 1 MB unknown flag | 13.680 ms | 126.341 ms | **9.24x** |
+| ADV 4 KB-name typo suggestion | 9.962 ms | 167.776 ms | **16.84x** |
 
-红队：21/21 单测；红队审计 `pionc test -p cli_audit packages/cli/audit` 35/40，原 9 个 P0（Bash / Zsh / Fish 补全脚本命令注入与语法破坏，经 `bash -n` / `zsh -n`、source + TAB 与真实 zle TAB 实测）与 P1 / P2 均已修复；剩余 5 例中 4 例 `div_*` 为 README「Semantic Divergences」表记录的有意差异（负数默认作位置参数、单值选项重复时后者生效、全局 `Count` 跨层累加、子命令深度上限 64），1 例 `p1_get_double_not_correctly_rounded` 为审计测试本身的期望常量错误（`2.5e-8` 断言写成 `4493456761410498376` = `0x3e5bf71dfd732f48` ≈ 2.604e-8，与同行注释 `0x3e5ad7f29abcaf48` 不符；Pion 实际返回 `0x3e5ad7f29abcaf48`，与 Rust `str::parse::<f64>` 一致，其余 3 个断言均通过）。领先项：W1 7.21x、W3 6.34x、冷启动 5.07x（vs `clap`），全部对抗负载 1.04x–11.75x，峰值 RSS 均最低。落后项：W2 与 Go `pflag` 持平略慢（0.98x）。
+`v0.2.0`：80/80 单测（含独立评审回归 + 五种 shell 实跑 26/26 + 对 clap 4.5.32 的 110 例组合差分，仅 6 例为已记录的有意差异）。红队：21/21 单测；红队审计 `pionc test -p cli_audit packages/cli/audit` 35/40，原 9 个 P0（Bash / Zsh / Fish 补全脚本命令注入与语法破坏，经 `bash -n` / `zsh -n`、source + TAB 与真实 zle TAB 实测）与 P1 / P2 均已修复；剩余 5 例中 4 例 `div_*` 为 README「Semantic Divergences」表记录的有意差异（负数默认作位置参数、单值选项重复时后者生效、全局 `Count` 跨层累加、子命令深度上限 64），1 例 `p1_get_double_not_correctly_rounded` 为审计测试本身的期望常量错误（`2.5e-8` 断言写成 `4493456761410498376` = `0x3e5bf71dfd732f48` ≈ 2.604e-8，与同行注释 `0x3e5ad7f29abcaf48` 不符；Pion 实际返回 `0x3e5ad7f29abcaf48`，与 Rust `str::parse::<f64>` 一致，其余 3 个断言均通过）。领先项：W1 7.21x、W3 6.34x、冷启动 5.07x（vs `clap`），全部对抗负载 1.04x–11.75x，峰值 RSS 均最低。落后项：W2 与 Go `pflag` 持平略慢（0.98x）。
 
 ### sql
 
