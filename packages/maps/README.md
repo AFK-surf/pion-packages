@@ -14,8 +14,11 @@ pionc add maps --registry https://github.com/AFK-surf/pion-packages.git
   changes between runs of the same program. `sorted_keys` and `entries` sort by
   key with `slices::Ord`; `invert` resolves value collisions by keeping the
   **smallest** key. `values` keeps the built-in order and says so.
-- **Only `extend` and `retain` mutate** their first argument (Go `Copy` /
-  `DeleteFunc`, Rust `extend` / `retain`). Every other function returns a new map.
+- **Three functions mutate their first argument**: `extend` and `retain` (Go
+  `Copy` / `DeleteFunc`, Rust `extend` / `retain`), and `get_or_insert_with`,
+  which inserts the key when it is absent (Rust `entry().or_insert_with`).
+  Every other function leaves its inputs alone; those returning a map return a
+  new one.
 - **Overwrite order.** `merge(a, b)`: `b` wins; `from_entries`: the later pair
   wins (Go `maps.Collect`, Rust `collect`); `merge_with` calls `f(k, a[k], b[k])`
   for shared keys.
@@ -49,12 +52,12 @@ pionc add maps --registry https://github.com/AFK-surf/pion-packages.git
 
 ## Tests
 
-`pionc test packages/maps`: 10 tests, all passing on Native and on Wasm32.
+`pionc test packages/maps`: 11 tests, all passing on Native and on Wasm32.
 `src/go_maps_test.pion` ports Go 1.27.3 `src/maps/maps_test.go` (`TestEqual`,
 `TestEqualFunc` including the NaN and `equalIntStr` cases, `TestClone`, `TestCopy`,
 `TestDeleteFunc`); `src/maps_test.pion` covers the functions Go lacks, the
 deterministic order of `entries` over 500 keys, the factory being called once,
-collisions in `invert` and overwrite order in `from_entries` / `merge`.
+collisions in `invert`, overwrite order in `from_entries` / `merge`, and (`mutation_contract`) that exactly `extend`, `retain` and `get_or_insert_with` change their argument.
 Red → Green: committed first against stub bodies (0 / 10 passing), then
 implemented.
 

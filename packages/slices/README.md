@@ -30,7 +30,9 @@ pionc add slices --registry https://github.com/AFK-surf/pion-packages.git
   stable (merge sort with an insertion-sort base, O(n log n), O(n) scratch).
 - **Sizes that could overflow `Int`** are checked: `sum(Array[Int])` returns
   `Int64` and cannot overflow; `sum_int64` wraps (Go); `repeat` panics with a
-  message when the result would exceed 2^31 - 1 elements (Go panics too).
+  message when the result would exceed 2^31 - 1 elements (Go panics too), and
+  so do `concat` and `flat_map`; sort and search index arithmetic is written so
+  it cannot wrap even for arrays near 2^31 elements.
 
 ## Ordering: `slices::Ord`
 
@@ -94,13 +96,13 @@ for a CLI rewritten with `strs`, `slices` and `maps`.
 
 ## Tests
 
-`pionc test packages/slices`: 27 tests, all passing on Native and on Wasm32.
+`pionc test packages/slices`: 28 tests, all passing on Native and on Wasm32.
 
 | File | Source | What |
 | --- | --- | --- |
 | `src/go_slices_test.pion` | Go 1.27.3 `src/slices/slices_test.go` (`equalIntTests`, `TestEqualFunc`, `equalFloatTests`, `indexTests` via `IndexFunc`, `TestContainsFunc`, `compactTests`, `TestConcat`, `TestRepeat`), `sort_test.go` (`ints` / `float64s` / `strs`, `TestSortLarge_Random`, `TestStability` with n = 100,000, `TestMinMax`, `TestMinMaxNaNs`, `TestMinMaxPanics`, `TestBinarySearch`, `TestBinarySearchInts`) and `iter_test.go` (`TestChunk`, `TestChunkPanics`) | Go's panics become `None` / `[]`; NaN `Min`/`Max` follow the total order (noted in the test) |
 | `src/rust_doc_test.pion` | Rust standard library documentation for `chunks`, `windows`, `dedup`, `dedup_by`, `partition`, `chunk_by`, `binary_search`, `binary_search_by`, `sort_by_key`, `sort_by`, `sort`, `is_sorted`, `map`, `filter`, `filter_map`, `flat_map`, `fold`, `any`, `all`, `position`, `rposition`, `find`, `zip`, `unzip`, `concat`, `sum`, `repeat`, `take`, `skip`, `first`, `last`, `get`, `max_by_key`, `min_by_key`, `max_by`, `min_by` | |
-| `src/edge_test.pion` | — | `Int` minimum/maximum for every range and size argument, `sum` across the `Int` limit, `sum_int64` wrap-around, total order including both NaN signs and `-0.0`, unsigned `cmp`, inputs left unchanged, stability of `sort_by_key`, and an exhaustive `binary_search` check of every sorted array of length 0–7 over three values against a linear lower bound |
+| `src/edge_test.pion` | — | `Int` minimum/maximum for every range and size argument, `sum` across the `Int` limit, `sum_int64` wrap-around, total order including both NaN signs and `-0.0`, unsigned `cmp`, inputs left unchanged, stability of `sort_by_key`, an exhaustive `binary_search` check of all 120 sorted arrays of length 0–7 over three values against a linear lower bound, and every `Int` parameter fed `Int` minimum, maximum and -1 |
 
 Red → Green: the tests were committed first against stub bodies, where all 26
 then-existing tests failed; the implementation then made them pass.
@@ -111,18 +113,18 @@ debug / release (`309 B`, `sha256 27f3bc60067cbbec3d99702331eda4e724a9c0fbc7ec65
 ## Benchmarks
 
 `sh packages/slices/bench/run_bench.sh` (Apple M5 Max `Darwin arm64`, Go 1.27.3,
-Rust 1.100.0 `--release` LTO, `pionc` from `AFK-surf/pion@c741962` `--release`;
+Rust 1.100.0 `--release` LTO, `pionc` from `AFK-surf/pion@c741962` `--release`, re-run after the review fixes with a 1-minute load average of 9–13 on 18 cores;
 inputs from the same LCG in every language, 1 warm-up, 5 interleaved rounds,
 stdout SHA-256 identical across all three):
 
 | Workload | Go (ms) | Rust (ms) | Pion (ms) | Pion vs Go | Pion vs Rust | Peak RSS Go / Rust / Pion |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `sort_by` 200k `(key, idx)` records with a closure, ×5 | 148.4 | **18.8** | 70.1 | **2.12×** | 0.27× | 18.42 / 5.12 / 7.09 MiB |
-| `map` then `filter` over 1M `Int`, ×10 | 38.4 | **12.7** | 72.2 | 0.53× | 0.18× | 66.14 / 9.59 / 13.69 MiB |
-| `dedup` 1M sorted `Int` with runs, ×10 | 57.1 | **40.9** | 54.0 | **1.06×** | 0.76× | 34.69 / 10.00 / 9.88 MiB |
-| `binary_search` 1M lookups in 250k `Int`, ×10 | 741.8 | **129.7** | 485.6 | **1.53×** | 0.27× | 14.31 / 2.89 / 4.00 MiB |
+| `sort_by` 200k `(key, idx)` records with a closure, ×5 | 183.3 | **22.8** | 89.3 | **2.05×** | 0.26× | 16.80 / 5.12 / 7.09 MiB |
+| `map` then `filter` over 1M `Int`, ×10 | 42.5 | **14.3** | 93.9 | 0.45× | 0.15× | 66.20 / 9.59 / 13.69 MiB |
+| `dedup` 1M sorted `Int` with runs, ×10 | 70.3 | **53.0** | 71.0 | 0.99× | 0.75× | 32.73 / 7.95 / 9.88 MiB |
+| `binary_search` 1M lookups in 250k `Int`, ×10 | 951.9 | **174.9** | 616.0 | **1.55×** | 0.28× | 15.52 / 2.89 / 4.00 MiB |
 
-Pion is behind Rust on every workload and behind Go on `map` + `filter`. The
-profile of `map` + `filter` puts a quarter of the time in the closure itself:
-Pion calls closures passed to generic functions indirectly, where Go and Rust
-inline them (see the compiler proposals in the pull request).
+Pion is behind Rust on every workload and behind Go on `map` + `filter` (and on
+`dedup` by 0.99×). The `map` + `filter` profile shows two allocations per round
+and the time in the per-element loop (`map` 31.5 % of samples) and in the
+closures (23 %), which Pion calls indirectly where Go and Rust inline them.
