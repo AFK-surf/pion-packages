@@ -245,7 +245,7 @@ Stdout SHA-256 is identical between versions on every workload. The cost comes f
 
 | Behaviour | `clap 4.5.32` | `pflag 1.0.6` | Pion `cli` | Rationale |
 | --- | --- | --- | --- | --- |
-| Negative numeric literals (`-3`, `-3.14`, `-1e5`, `-.5`) as positionals | Error (requires `allow_negative_numbers`) | Error | Accepted by default when first char is not a defined short flag | Intentional ergonomics & backwards compatibility with existing `cli` suite |
+| Negative numeric literals (`-3`, `-3.14`, `-1e5`, `-.5`) as positionals or option values | Error (requires `allow_negative_numbers`) | Error | Accepted by default when first char is not a defined short flag | Intentional ergonomics & backwards compatibility with existing `cli` suite |
 | Repeated single-value option (`-o a -o b`, also `num_args` options: `--pair a b --pair c d` keeps `c d`) or `SetTrue` (`-ff`) | Error (`cannot be used multiple times`) | Last wins | Last wins | Intentional `pflag`/GNU convention & backwards compatibility |
 | Global `ArgAction::Count` across levels (`-v run -v`) | Overwritten to `1` per level | n/a | Accumulates across levels (`2`) | Strictly more consistent for nested global verbosity flags |
 | Subcommand nesting depth | Unbounded (1,000+ levels) | n/a | Bounded by `MAX_SUBCOMMAND_DEPTH = 64` (`InvalidDefinition`) | Explicit stack-safety guard against deeply nested DoS trees |
@@ -254,7 +254,7 @@ Stdout SHA-256 is identical between versions on every workload. The cost comes f
 
 ### Honest Benchmark Notes & Scope Boundaries
 
-- **Why Pion is faster on W1–W3**: `CompiledCommand` precompiles the command tree once into O(1) ASCII short-flag `FixedArray[Int]` lookup tables and `Map` indices, and parses into flat per-argument state arrays. Even after removing `Command::clone()` from `clap` (`try_get_matches_from_mut`) and using structured `ContextKind::SuggestedArg`, Pion 0.2.0 remains 5.13x faster on W1, 2.44x faster on W1 cold start, and 5.87x faster on W3.
+- **Why Pion is faster on W1–W3**: `CompiledCommand` precompiles the command tree once into O(1) ASCII short-flag `FixedArray[Int]` lookup tables and `Map` indices, and parses into flat per-argument state arrays. Even after removing `Command::clone()` from `clap` (`try_get_matches_from_mut`) and using structured `ContextKind::SuggestedArg`, Pion 0.2.0 remains 5.14x faster on W1 and 5.92x faster on W3 (`run_bench.sh` tables above), and 2.44x faster on W1 cold start (`run_audit.sh bench`).
 - **Builder & Typo Complexity**: Builders (`Command::arg`, `subcommand`, `alias`, `Arg::conflicts_with`, `requires`) append in amortized O(1) (16k chained `.arg()` calls take 8.4 ms), and typo suggestions use banded Damerau-Levenshtein DP (`O(n * max_dist)`) with length-difference pruning.
 - **Methodology parity notes**:
   - **W1 (`go_pflag`)**: `spf13/pflag` is a flag parser without a built-in subcommand router, so the Go harness uses a thin 5-level subcommand dispatch paired with two `pflag.FlagSet` instances (root + leaf).
