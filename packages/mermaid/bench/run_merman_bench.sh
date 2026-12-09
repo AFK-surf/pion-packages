@@ -2,6 +2,12 @@
 # Head-to-head benchmark: packages/mermaid (Pion Native --release) vs Rust `merman` (--release).
 #
 #   sh packages/mermaid/bench/run_merman_bench.sh
+#   BASE_REF=<git ref> sh packages/mermaid/bench/run_merman_bench.sh   # also time packages/mermaid at <ref>
+#   CORE=<n> ...                                                          # pin every timed process to core n
+#
+# Prints: (1) steady state, whole corpus x E2E_ITERS per process, and (2) cold start, 1 x corpus
+# (process start included), both through scripts/bench_compare.py with the SHA-256 check; then
+# (3) per case and stage (parse / layout / render / e2e, in-process, best of STAGE_RUNS runs).
 #
 # Corpus: merman's own benchmark fixtures (crates/merman/benches/fixtures) at the pinned revision,
 # one case per diagram kind both implementations support (see CASES below). Every case is
@@ -20,9 +26,14 @@ MERMAN_REV=e215ec6e6b1f846d507e62449f16a46a6395c9c6
 MERMAN_DIR=${MERMAN_DIR:-$OUT/merman}
 E2E_ITERS=${E2E_ITERS:-20}
 STAGE_ITERS=${STAGE_ITERS:-200}
+STAGE_RUNS=${STAGE_RUNS:-3}
+BASE_REF=${BASE_REF:-}
+PIN=""
+if [ -n "${CORE:-}" ]; then PIN="taskset -c $CORE"; fi
 PIONC=${PIONC:-pionc}
 export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
 mkdir -p "$OUT"
+OUT=$(CDPATH= cd -- "$OUT" && pwd)
 
 if [ ! -d "$MERMAN_DIR/.git" ]; then
   git clone --filter=blob:none https://github.com/Latias94/merman.git "$MERMAN_DIR"
@@ -42,10 +53,23 @@ RS="$OUT/cargo-target/release/merman_bench"
 echo "==> Building Pion Native (--release) harness"
 "$PIONC" build --release "$BENCH_DIR/bench_merman" -o "$OUT/bench_merman"
 PI="$OUT/bench_merman"
+BA=""
+if [ -n "$BASE_REF" ]; then
+  echo "==> Building the same harness against packages/mermaid at $BASE_REF"
+  rm -rf "$OUT/base-src" "$OUT/base-harness"
+  mkdir -p "$OUT/base-src" "$OUT/base-harness"
+  git -C "$ROOT_DIR" archive "$BASE_REF" packages/mermaid | tar -x -C "$OUT/base-src"
+  cp -R "$BENCH_DIR/bench_merman/src" "$OUT/base-harness/"
+  sed "s#path = \"../..\"#path = \"$OUT/base-src/packages/mermaid\"#" "$BENCH_DIR/bench_merman/pion.toml" > "$OUT/base-harness/pion.toml"
+  "$PIONC" build --release "$OUT/base-harness" -o "$OUT/bench_merman_base"
+  BA="$OUT/bench_merman_base"
+fi
 
-# merman fixtures both implementations accept. Left out: class_nested_namespaces{,_large}
-# (nested `namespace` blocks are not supported by packages/mermaid yet), error_basic (an
-# intentionally invalid input) and the diagram kinds packages/mermaid does not implement.
+# merman fixtures both implementations render, as the same kind. Left out:
+# class_nested_namespaces{,_large} (nested `namespace` blocks: packages/mermaid reports a parse
+# error), frontmatter_indented (indented `---` front matter: merman's strict parse rejects it,
+# packages/mermaid accepts it), error_basic (invalid on purpose) and the diagram kinds
+# packages/mermaid does not implement.
 CASES="flowchart_tiny flowchart_small flowchart_medium flowchart_large flowchart_asymmetric_components
 flowchart_backedges_subgraphs flowchart_component_packing flowchart_direction_conflict
 flowchart_fanout_returns flowchart_fanout_returns_dagre_classic flowchart_grid_feedback
@@ -58,7 +82,8 @@ class_tiny class_medium class_large state_tiny state_medium sequence_tiny sequen
 sequence_actor_only_control sequence_block_repeat_low sequence_block_repeat_medium
 sequence_block_repeat_high sequence_block_unique_high er_medium er_large pie_medium mindmap_medium
 journey_medium timeline_medium gantt_medium gitgraph_medium sankey_medium quadrant_medium
-block_medium xychart_medium xychart_large"
+block_medium xychart_medium xychart_large frontmatter_basic frontmatter_deep_config frontmatter_large_body
+stress_balanced_tree_009 stress_class_dense_namespaces_generics_001"
 CORPUS="$OUT/corpus.mmd"
 : > "$CORPUS"
 for c in $CASES; do
@@ -69,41 +94,76 @@ done
 BYTES=$(wc -c < "$CORPUS" | tr -d ' ')
 echo "corpus: $(echo $CASES | wc -w | tr -d ' ') cases, $BYTES bytes"
 
-echo ""
-echo "==> End to end (parse + layout + SVG), whole corpus x $E2E_ITERS per process"
-python3 "$ROOT_DIR/scripts/bench_compare.py" \
-  --title "Mermaid end to end vs merman ($E2E_ITERS x corpus)" \
-  --impl "merman-rs=$RS $CORPUS --iters $E2E_ITERS" \
-  --impl "pion-mermaid=$PI $CORPUS --iters $E2E_ITERS" \
-  --baseline merman-rs --warmup 1 --rounds 5 --bytes $((BYTES * E2E_ITERS)) \
-  --md-out "$OUT/e2e.md" --json-out "$OUT/e2e.json"
+IMPLS_E2E="--impl merman-rs=$PIN $RS $CORPUS --iters $E2E_ITERS"
+IMPLS_COLD="--impl merman-rs=$PIN $RS $CORPUS --iters 1"
+if [ -n "$BA" ]; then
+  IMPLS_E2E="$IMPLS_E2E|--impl pion-base=$PIN $BA $CORPUS --iters $E2E_ITERS"
+  IMPLS_COLD="$IMPLS_COLD|--impl pion-base=$PIN $BA $CORPUS --iters 1"
+fi
+IMPLS_E2E="$IMPLS_E2E|--impl pion-mermaid=$PIN $PI $CORPUS --iters $E2E_ITERS"
+IMPLS_COLD="$IMPLS_COLD|--impl pion-mermaid=$PIN $PI $CORPUS --iters 1"
+
+run_compare() { # run_compare <title> <bytes> <md-out> <"--impl name=cmd|--impl name=cmd|...">
+  python3 - "$ROOT_DIR/scripts/bench_compare.py" "$1" "$2" "$3" "$4" <<'PY'
+import subprocess, sys
+script, title, nbytes, md, impls = sys.argv[1:6]
+cmd = [sys.executable, script, "--title", title, "--baseline", "merman-rs", "--warmup", "1",
+       "--rounds", "5", "--bytes", nbytes, "--md-out", md, "--json-out", md[:-3] + ".json"]
+for spec in impls.split("|"):
+    cmd += ["--impl", spec[len("--impl "):]]
+sys.exit(subprocess.call(cmd))
+PY
+}
 
 echo ""
-echo "==> Per case and stage (in-process, median of 5 batches, $STAGE_ITERS iterations)"
-"$RS" "$CORPUS" --iters "$STAGE_ITERS" --timings > "$OUT/rs.out" 2> "$OUT/rs.tsv"
-"$PI" "$CORPUS" --iters "$STAGE_ITERS" --timings > "$OUT/pion.out" 2> "$OUT/pion.tsv"
-cmp "$OUT/rs.out" "$OUT/pion.out"
-python3 - "$OUT/rs.tsv" "$OUT/pion.tsv" <<'PY'
+echo "==> (1) Steady state: parse + layout + SVG of the whole corpus x $E2E_ITERS per process"
+run_compare "Mermaid end to end vs merman ($E2E_ITERS x corpus)" $((BYTES * E2E_ITERS)) "$OUT/e2e.md" "$IMPLS_E2E"
+
+echo ""
+echo "==> (2) Cold start: 1 x corpus per process (process start included)"
+run_compare "Mermaid cold start vs merman (1 x corpus)" "$BYTES" "$OUT/cold.md" "$IMPLS_COLD"
+
+echo ""
+echo "==> (3) Per case and stage (in-process, median of 5 batches of $STAGE_ITERS/5, best of $STAGE_RUNS runs)"
+r=1
+while [ "$r" -le "$STAGE_RUNS" ]; do
+  $PIN "$RS" "$CORPUS" --iters "$STAGE_ITERS" --timings > "$OUT/rs.out" 2> "$OUT/rs_$r.tsv"
+  $PIN "$PI" "$CORPUS" --iters "$STAGE_ITERS" --timings > "$OUT/pion.out" 2> "$OUT/pion_$r.tsv"
+  cmp "$OUT/rs.out" "$OUT/pion.out"
+  if [ -n "$BA" ]; then
+    $PIN "$BA" "$CORPUS" --iters "$STAGE_ITERS" --timings > "$OUT/base.out" 2> "$OUT/base_$r.tsv"
+    cmp "$OUT/rs.out" "$OUT/base.out"
+  fi
+  r=$((r + 1))
+done
+python3 - "$OUT" "$STAGE_RUNS" "$BA" <<'PY'
 import sys
-def load(p):
+out, runs, has_base = sys.argv[1], int(sys.argv[2]), sys.argv[3] != ""
+def load(prefix):
     d, order = {}, []
-    for line in open(p):
-        f = line.rstrip("\n").split("\t")
-        if f[0] == "T":
-            d[(f[1], f[2])] = float(f[3])
-            if f[1] not in order:
-                order.append(f[1])
+    for r in range(1, runs + 1):
+        for line in open(f"{out}/{prefix}_{r}.tsv"):
+            f = line.rstrip("\n").split("\t")
+            if f[0] == "T":
+                k = (f[1], f[2])
+                d[k] = min(d.get(k, float("inf")), float(f[3]))
+                if f[1] not in order:
+                    order.append(f[1])
     return d, order
-rs, order = load(sys.argv[1])
-pi, _ = load(sys.argv[2])
-stages = ["parse", "layout", "render", "e2e"]
-def us(v): return "%.1f" % (v / 1e3)
-print("| case | " + " | ".join("%s merman / pion (us)" % s for s in stages) + " | e2e merman / pion |")
-print("| --- |" + " ---: |" * (len(stages) + 1))
+rs, order = load("rs")
+pi, _ = load("pion")
+ba = load("base")[0] if has_base else None
+u = lambda v: "%.1f" % (v / 1e3)
+head = "| case | merman | " + ("Pion base | " if ba else "") + "Pion | merman / Pion | parse merman / Pion | layout merman / Pion | render merman / Pion |"
+print(head)
+print("|" + " --- |" + " ---: |" * (head.count("|") - 2))
 for c in order:
-    cells = ["%s / %s" % (us(rs[(c, s)]), us(pi[(c, s)])) for s in stages]
-    print("| `%s` | %s | %.2fx |" % (c, " | ".join(cells), rs[(c, "e2e")] / pi[(c, "e2e")]))
-tot = {s: (sum(rs[(c, s)] for c in order), sum(pi[(c, s)] for c in order)) for s in stages}
-print("| **total** | " + " | ".join("%s / %s" % (us(a), us(b)) for a, b in tot.values()) +
-      " | %.2fx |" % (tot["e2e"][0] / tot["e2e"][1]))
+    e = lambda d: d[(c, "e2e")]
+    cells = [u(e(rs))] + ([u(e(ba))] if ba else []) + [u(e(pi)), "%.2fx" % (e(rs) / e(pi))]
+    cells += ["%s / %s" % (u(rs[(c, s)]), u(pi[(c, s)])) for s in ("parse", "layout", "render")]
+    print("| `%s` | %s |" % (c, " | ".join(cells)))
+for s in ("parse", "layout", "render", "e2e"):
+    t = lambda d: sum(v for k, v in d.items() if k[1] == s)
+    cells = [u(t(rs))] + ([u(t(ba))] if ba else []) + [u(t(pi)), "%.2fx" % (t(rs) / t(pi))]
+    print("| **sum of %s** | %s | | | |" % (s, " | ".join(cells)))
 PY

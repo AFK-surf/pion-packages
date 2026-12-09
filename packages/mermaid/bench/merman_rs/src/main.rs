@@ -64,12 +64,14 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn e2e(&self, name: &str, src: &str) -> usize {
+    /// Parse + layout + SVG; returns the diagram kind and the SVG length.
+    fn e2e(&self, name: &str, src: &str) -> (&'static str, usize) {
         let parsed = self
             .engine
             .parse_diagram_for_render_model_sync(src, self.parse_opts)
             .unwrap_or_else(|e| panic!("{name}: parse: {e}"))
             .unwrap_or_else(|| panic!("{name}: no render model"));
+        let kind = kind_of(&parsed.metadata().diagram_type);
         let artifact = merman_render::family::prepare(
             parsed.presentation(),
             &self.layout,
@@ -79,7 +81,7 @@ impl Ctx {
         let svg = artifact
             .render_svg(&SvgRenderOptions::default(), &SvgDebugOptions::default())
             .unwrap_or_else(|e| panic!("{name}: render: {e}"));
-        svg.svg().len()
+        (kind, svg.svg().len())
     }
 }
 
@@ -130,6 +132,7 @@ fn main() {
             .with_resource_policy(RenderResourcePolicy::trusted_native()),
     };
 
+    let mut kinds: Vec<&'static str> = Vec::with_capacity(cases.len());
     if timings {
         for (name, src) in &cases {
             let ctx = &ctx;
@@ -187,27 +190,29 @@ fn main() {
             let e2e = median_ns(iters, || {
                 black_box(ctx.e2e(name, black_box(src)));
             });
+            kinds.push(kind_of(&parsed.metadata().diagram_type));
             eprintln!("T\t{name}\tparse\t{parse:.0}");
             eprintln!("T\t{name}\tlayout\t{layout:.0}");
             eprintln!("T\t{name}\trender\t{render:.0}");
             eprintln!("T\t{name}\te2e\t{e2e:.0}");
         }
     } else {
+        // The kinds come from the first iteration's renders: no extra parse.
         let mut total = 0usize;
-        for _ in 0..iters {
+        for it in 0..iters {
             for (name, src) in &cases {
-                total += ctx.e2e(name, src);
+                let (kind, len) = ctx.e2e(name, src);
+                if it == 0 {
+                    kinds.push(kind);
+                }
+                total += len;
             }
         }
         black_box(total);
     }
 
     let mut out = String::new();
-    for (name, src) in &cases {
-        let kind = match ctx.engine.parse_metadata_sync(src) {
-            Ok(m) => kind_of(&m.diagram_type),
-            Err(_) => "error",
-        };
+    for ((name, _), kind) in cases.iter().zip(kinds.iter()) {
         out.push_str(name);
         out.push('\t');
         out.push_str(kind);
