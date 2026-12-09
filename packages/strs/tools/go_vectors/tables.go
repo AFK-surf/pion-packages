@@ -5,6 +5,7 @@ package main
 import "math"
 
 var _ = math.MaxInt
+
 type LinesTest struct {
 	a string
 	b []string
@@ -183,6 +184,7 @@ var lastIndexAnyTests = []IndexTest{
 	{"012\x80bcb\x80210", "\xffb", 7},
 	{"0123456\xcf\x80abc", "\xcfb\x80", 10},
 }
+
 type SplitTest struct {
 	s   string
 	sep string
@@ -213,7 +215,6 @@ var splittests = []SplitTest{
 	{"\xff-\xff", "-", -1, []string{"\xff", "\xff"}},
 }
 
-
 type FieldsTest struct {
 	s string
 	a []string
@@ -240,7 +241,6 @@ var fieldstests = []FieldsTest{
 type StringTest struct {
 	in, out string
 }
-
 
 var upperTests = []StringTest{
 	{"", ""},
@@ -461,7 +461,6 @@ var cutPrefixTests = []struct {
 	{"", "", "", true},
 }
 
-
 var cutSuffixTests = []struct {
 	s, sep string
 	before string
@@ -474,4 +473,3 @@ var cutSuffixTests = []struct {
 	{"", "d", "", false},
 	{"", "", "", true},
 }
-
