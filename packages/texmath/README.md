@@ -36,9 +36,23 @@ pub fn box_metrics(b : LayoutBox) -> Metrics
 
 ## Verification & Benchmark
 
-- **Tests**: 235 tests across `parser_test.pion` (65), `errors_test.pion` (35), `mathml_test.pion` (55), `katex_parity_test.pion` (40), `layout_test.pion` (34), and `security_test.pion` (6).
+- **Tests**: 236 tests across `parser_test.pion` (66), `errors_test.pion` (35), `mathml_test.pion` (55), `katex_parity_test.pion` (40), `layout_test.pion` (34), and `security_test.pion` (6).
 - **Red-Team Audit (`packages/texmath/audit`)**. All 168 audit tests pass, including all 60 reference layouts within 0.005 em. The screenshotter MathML differential has 126/127 byte-identical cases (99.2%). Reproduce with `KATEX_VERSION=0.19.1 sh packages/texmath/audit/run_audit.sh`.
 - **Wasm32**: `pionc build --target wasm32 packages/texmath/wasm_smoke -o /tmp/texmath_smoke.wasm`
+
+### Rust MathML comparison
+
+`bench/run_rust_bench.py` compares Native and Wasm32 release builds to [math-core 0.9.0](https://docs.rs/math-core/0.9.0/math_core/) compiled with `cargo build --release --locked`. Each run renders 61 shared formulas from the original corpus 1,000 times. The subset includes fractions, roots, Greek symbols, scripts and inline and display math. Both libraries render all 500 original rows, but other rows can differ in operator spacing, accents, matrix attributes or how function application is represented.
+
+The timed commands emit each first-pass MathML document and the total number of renders and bytes. The runner validates each implementation's raw SHA-256 across all rounds. Outside the timing window, a shared XML normalizer checks the output counts and canonicalizes the documents, removing the KaTeX outer HTML span and a redundant single-child root `mrow`. It preserves the presentation tree's remaining structure and attributes, display mode and LaTeX annotation. The resulting stdout must pass the same SHA-256 comparison across all implementations. The 500-formula KaTeX benchmark in `bench/run_bench.sh` compares original stdout byte for byte.
+
+```sh
+python3 packages/texmath/bench/run_rust_bench.py \
+  --wasm-runtime /path/to/pion/runtime/pion_wasm_rt.mjs \
+  --base /path/to/baseline/pion-packages
+```
+
+See the [benchmark results](../../BENCHMARKS.md#texmath) for the Native/Wasm32 timings and the remaining difference to Rust.
 
 ### v0.2.1 Head-to-Head (after Wasm32 + Native performance & size optimization)
 

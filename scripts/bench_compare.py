@@ -19,6 +19,7 @@ import math
 import os
 import platform
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -258,7 +259,11 @@ def render_markdown(report: Dict[str, Any]) -> str:
         "Platform: `{} {}`".format(report["platform"]["system"], report["platform"]["machine"]),
         "Warmup: `{}`".format(warmup),
         "Rounds: `{}` (strictly interleaved)".format(rounds),
-        "Stdout: `{} B` (`sha256:{}...`)".format(out_bytes, sha[:16]),
+        "{}: `{} B` (`sha256:{}...`)".format(
+            "Normalized stdout" if report.get("stdout_normalizer") else "Stdout",
+            out_bytes,
+            sha[:16],
+        ),
     ]
     if has_bytes:
         meta_parts.append("Input: `{} B`".format(report["input_bytes"]))
@@ -303,7 +308,9 @@ def render_markdown(report: Dict[str, Any]) -> str:
 
     lines.append("")
     lines.append(
-        "_SHA-256 verified identical across all implementations and rounds: `{}`._".format(sha)
+        "_{}SHA-256 verified identical across all implementations and rounds: `{}`._".format(
+            "Normalized stdout " if report.get("stdout_normalizer") else "", sha
+        )
     )
     return "\n".join(lines) + "\n"
 
@@ -352,6 +359,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Expected lowercase/uppercase hex SHA-256 of stdout.",
     )
     parser.add_argument(
+        "--stdout-normalizer",
+        type=shlex.split,
+        metavar="COMMAND",
+        help=(
+            "Run this command outside measurement once per sample, with raw stdout on stdin. "
+            "Its stdout must match across implementations. Raw stdout must stay byte-identical "
+            "across runs of each implementation."
+        ),
+    )
+    parser.add_argument(
         "--baseline",
         type=str,
         default=None,
@@ -390,6 +407,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.ops is not None and args.ops <= 0:
         print("error: --ops must be > 0", file=sys.stderr)
         return 1
+    if args.stdout_normalizer == []:
+        parser.error("--stdout-normalizer needs a command")
 
     impls: List[Tuple[str, str]] = args.impl
     names = [name for name, _ in impls]
@@ -422,6 +441,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     times_ms: Dict[str, List[float]] = {name: [] for name in names}
     rss_all: Dict[str, List[int]] = {name: [] for name in names}
     cmd_map: Dict[str, str] = dict(impls)
+    raw_digests: Dict[str, str] = {}
 
     def verify_and_record(
         phase: str, round_idx: int, name: str, cmd: str, record: bool
@@ -438,6 +458,28 @@ def main(argv: Optional[List[str]] = None) -> int:
             if stderr_text.strip():
                 print("--- stderr ---\n{}".format(stderr_text.strip()), file=sys.stderr)
             return 1
+
+        if args.stdout_normalizer:
+            raw_digest = hashlib.sha256(stdout_bytes).hexdigest()
+            if raw_digest != raw_digests.setdefault(name, raw_digest):
+                print(
+                    f"FAIL: raw stdout SHA-256 changed for {name!r} ({phase} round {round_idx + 1})",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                normalized = subprocess.run(
+                    args.stdout_normalizer, input=stdout_bytes, capture_output=True, check=True
+                )
+            except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                print(f"FAIL: stdout normalizer for {name!r}: {exc}", file=sys.stderr)
+                if isinstance(exc, subprocess.CalledProcessError):
+                    print(exc.stderr.decode(errors="replace").rstrip(), file=sys.stderr)
+                return 2
+            stdout_bytes = normalized.stdout
+            if not stdout_bytes:
+                print(f"FAIL: stdout normalizer for {name!r} produced no output", file=sys.stderr)
+                return 2
 
         digest = hashlib.sha256(stdout_bytes).hexdigest()
 
@@ -552,6 +594,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         "stdout_bytes": len(ref_stdout) if ref_stdout is not None else 0,
         "results": results,
     }
+    if args.stdout_normalizer:
+        report["stdout_normalizer"] = args.stdout_normalizer
+        report["raw_sha256_by_implementation"] = raw_digests
 
     md = render_markdown(report)
     sys.stdout.write(md)
