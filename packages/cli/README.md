@@ -1,4 +1,4 @@
-# `cli` — Pure Pion Declarative CLI Parser, Help Formatter & Shell Completion Generator
+# `cli` — Pure Pion Declarative CLI Parser, Help Formatter, Shell Completion & Doc Generator
 
 Pure Pion, zero-`World`, zero-dependency, `Send`-safe command-line argument and subcommand parser modeled after Rust [`clap`](https://github.com/clap-rs/clap) (builder API) and Go [`spf13/pflag`](https://github.com/spf13/pflag).
 
@@ -31,7 +31,107 @@ Accepts `args : Array[String]` and optional `env : Map[String, String]` as pure 
   - `generate_completions(cmd, Shell::Bash | Shell::Zsh | Shell::Fish)` emits completion scripts with subcommands, long/short/negative flags, `possible_values`, and injection-safe escaping of quotes, newlines, colons, brackets, and shell metacharacters
 - **Precompiled Hot Path & Safety**:
   - `Command::compile()` pre-validates definitions (duplicate flags/IDs/aliases, `MAX_SUBCOMMAND_DEPTH`, 3-color DFS cycle detection for `requires`) and builds O(1) lookup tables (128-entry ASCII `FixedArray[Int]` for short flags + flat parse-state arrays) for linear O(N) parsing across 50k–100k+ argument batches
-- **Dual Target**: Native + `wasm32` (`packages/cli/wasm_smoke`).
+- **Dual Target**: Native + `wasm32` (`packages/cli/wasm_smoke`, which also exercises every 0.2 generator and prints byte-identical output in all four build modes).
+
+## What's new in 0.2
+
+- **Typed keys** (`Flag`, `Counter`, `Opt[T]`, `Multi[T]`): one value defines the argument *and* reads it back, so a misspelled key is an undefined identifier and a key of the wrong kind is a type error — both at compile time (`audit/check_typed_misuse.sh`). `Opt[T]` carries its parser (`Opt::int/int64/uint64/double/bool/string`, `Opt::custom(id, fn)`); the same function validates CLI, env **and default** values at parse time, so reading (`m.one(k)`, `m.all(k)`, `m.flag(k)`, `m.count(k)`) never fails.
+- **Definition/access checks**: reading an id the command never defined is now a definition error, as in clap ("Mismatch between definition and access"). `try_get_string` / `try_get_many` return `Err(CliError::UndefinedId(id))`; `is_defined(id)` tests it. See *Migrating from 0.1*.
+- **Completion**: PowerShell and Elvish join Bash / Zsh / Fish (`Shell::PowerShell`, `Shell::Elvish`, clap_complete layout). Dynamic completion follows cobra's `__complete` protocol: `complete(cmd, words, cursor)` is a pure function, `complete_command()` is the hidden subcommand, `complete_argv(cmd, argv)` answers a request from `main`, and `generate_dynamic_completions(name, shell)` emits the callback script for all five shells. Every generated script is loaded into the real shell by `audit/run_shells.sh`.
+- **Docs**: `generate_man` / `generate_man_tree` (roff, clap_mangen layout) and `generate_markdown` / `generate_markdown_tree` (cobra doc layout).
+- **Help and errors**: `HelpStyle::plain(width)` / `HelpStyle::colored(width)` render the clap 4.5 layout (Commands, Arguments, Options), wrapped by display width (`unicode_width`, CJK-safe) and optionally ANSI-styled; `Command::help_style(s)` applies it to built-in `-h` / `--help`. `Command::try_parse_argv` returns `CliFailure` (error + failing subcommand) whose `render(style)` prints clap's `error:` / `tip:` / `Usage:` / `For more information, try '--help'.` format; `exit_code(err)` is 2 for usage errors and 0 for help / version.
+- **clap / cobra gaps closed**: `ArgGroup` (exclusive, `required`, `together`), `conflicts_with` / `requires` on group ids, `requires_if`, `required_if_eq`, `required_unless_present`, `value_parser`, `range_int64`, `num_args(min, max)`, `default_missing_value`, `last(true)`, `trailing_var_arg`, positional `allow_hyphen_values`, `allow_external_subcommands`, `env_prefix`, hidden `alias` / `short_alias`, `deprecated_alias` / `deprecated` (warnings via `ArgMatches::warnings()`), `infer_subcommands`, `infer_long_args`, and `@file` response files (`response_file_refs` + `expand_response_files`).
+
+### Capability matrix (clap 4.5 / cobra)
+
+| Capability | Status | API |
+| --- | --- | --- |
+| Mutually exclusive set (`ArgGroup`, `MarkFlagsMutuallyExclusive`) | 0.2 | `ArgGroup::new(id).args([...])`, `Command::group` |
+| One required of a set (`ArgGroup::required`, `MarkFlagsOneRequired`) | 0.2 | `ArgGroup::required(true)` |
+| All or none (`MarkFlagsRequiredTogether`) | 0.2 | `ArgGroup::together(true)` |
+| `conflicts_with` / `requires` (args) | 0.1 | `Arg::conflicts_with`, `Arg::requires` |
+| `conflicts_with` / `requires` naming a group | 0.2 | same, with a group id |
+| `requires_if`, `required_if_eq`, `required_unless_present` | 0.2 | `Arg::requires_if`, `Arg::required_if_eq`, `Arg::required_unless_present` |
+| Custom validator / value parser | 0.2 | `Arg::value_parser`, `Opt::custom` |
+| Typed values | 0.2 | `Opt::int` … `Multi::double`, `ArgMatches::one` / `all` |
+| Numeric range | 0.2 | `Arg::range_int64` |
+| Values per occurrence (`num_args`) | 0.2 | `Arg::num_args(min, max)` |
+| Optional value (`default_missing_value`) | 0.2 | `Arg::default_missing_value` |
+| `last(true)` / trailing var arg | 0.2 | `Arg::last`, `Arg::trailing_var_arg` |
+| `allow_hyphen_values` | 0.1 options, 0.2 positionals | `Arg::allow_hyphen_values` |
+| External subcommands (git style) | 0.2 | `Command::allow_external_subcommands`, `ArgMatches::external_subcommand` |
+| Per-arg env fallback | 0.1 | `Arg::env` |
+| Env prefix (viper `SetEnvPrefix` + `AutomaticEnv`) | 0.2 | `Command::env_prefix` |
+| Aliases, deprecated aliases / flags / commands | 0.2 | `Arg::alias`, `Arg::short_alias`, `Arg::deprecated_alias`, `Arg::deprecated`, `Command::deprecated` |
+| `@file` response files | 0.2 | `response_file_refs`, `expand_response_files` |
+| Subcommand / long-flag prefix matching | 0.2 | `Command::infer_subcommands`, `Command::infer_long_args` |
+| Typo suggestions, `help` subcommand, hidden, global args | 0.1 | — |
+| Error on a repeated single-value flag (clap default) | not done (0.1 keeps last-wins) | see *Semantic Divergences* |
+| Negative numbers need `allow_negative_numbers` (clap) | not done (0.1 accepts them) | see *Semantic Divergences* |
+
+## Wiring it into a program
+
+`packages/cli/example` builds exactly this program (Native and Wasm32):
+
+```pion
+import "cli"
+
+///|
+pub fn main(w : World) -> Int {
+  let verbose = cli::Counter::new("verbose").short('v').long("verbose").global(true)
+  let name = cli::Opt::string("name").required(true).help("Who to greet")
+  let times = cli::Opt::int("times").short('n').long("times").default_value("1")
+  let app = cli::Command::new("greet")
+  .version("0.1.0")
+  .help_style(cli::HelpStyle::plain(100))
+  .counter(verbose)
+  .subcommand(cli::Command::new("hello").about("Greet someone").opt(name).opt(times))
+  .subcommand(cli::complete_command())
+  let argv = world_args(w)
+  match cli::complete_argv(app, argv) {
+    Some(out) => {
+      io_print(w, out)
+      return 0
+    }
+    None => ()
+  }
+  match app.try_parse_argv(argv, Map::new()) {
+    Err(f) => {
+      if f.use_stderr() {
+        io_eprintln(w, f.message(cli::HelpStyle::plain(100)))
+      } else {
+        io_println(w, f.message(cli::HelpStyle::plain(100)))
+      }
+      f.exit_code()
+    }
+    Ok(m) =>
+    match m.subcommand() {
+      Some(("hello", sub)) => {
+        let excl = if m.count(verbose) > 0 { "!" } else { "." }
+        let mut i = 0
+        while i < sub.one(times).unwrap_or(1) {
+          io_println(w, "hello, " + sub.one(name).unwrap_or("") + excl)
+          i = i + 1
+        }
+        0
+      }
+      _ => {
+        io_print(w, app.render_help_styled(cli::HelpStyle::plain(100)))
+        2
+      }
+    }
+  }
+}
+```
+
+`greet hello Ann -n 2 -v` prints two greetings and exits 0; `greet -V` / `greet --help` print to stdout and exit 0; `greet hello` prints a clap-style error to stderr and exits 2. For shell completion, print `cli::generate_dynamic_completions("greet", shell)` once (for example from a `completions <shell>` subcommand) and source it; the script calls back into `greet __complete ...`, which `complete_argv` answers.
+
+## Migrating from 0.1
+
+- **Undefined ids now abort.** On matches produced by `parse`, `get_string` / `get_many` / `get_count` / `get_flag` / `contains_id` / `value_source` (and the typed `get_int` etc.) panic with `cli: mismatch between definition and access: argument id '<id>' is not defined` when the id was never defined on that (sub)command. 0.1 silently returned `None` / `0` / `false`, which hid typos. Use the typed keys, or `try_get_string` / `try_get_many` / `is_defined` where an id may legitimately be absent. `ArgMatches::empty()` has no definitions and keeps the 0.1 behavior.
+- **New enum variants.** `Shell` gained `PowerShell` and `Elvish`; `CliError` gained `UndefinedId(String)` and `WrongNumberOfValues(String, Int, Int)`. An exhaustive `match` without a `_` arm needs the new arms.
+- **Positionals with `allow_hyphen_values(true)`** now accept unknown `-x` / `--x` tokens as values (clap semantics); 0.1 ignored the setting on positionals.
+- Everything else is source compatible: the 0.1 builder, `parse*`, `render_help` / `render_long_help` output and `cli_error_to_string` wording are unchanged.
 
 ## Quick Start
 
@@ -67,6 +167,8 @@ match app.parse(["-vv", "run", "job-1"]) {
 pionc fmt --check packages/cli
 pionc check --json packages/cli
 pionc test --json packages/cli
+sh packages/cli/audit/run_shells.sh          # load generated scripts into bash, zsh, fish, pwsh, elvish
+sh packages/cli/audit/check_typed_misuse.sh  # typed-key misuse is a compile error; undefined ids abort
 pionc build -o /private/tmp/cli-smoke/smoke_debug packages/cli/wasm_smoke
 pionc build --release -o /private/tmp/cli-smoke/smoke_release packages/cli/wasm_smoke
 pionc build --target wasm32 -o /private/tmp/cli-smoke/smoke_debug.wasm packages/cli/wasm_smoke
