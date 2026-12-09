@@ -721,6 +721,16 @@ v0.2.0 对照：CommonMark 23.001 ms（0.79x，15.73 MiB）、Mixed GFM 29.847 m
 
 参考实现：[`KaTeX`](https://github.com/KaTeX/KaTeX) `v0.19.1`（Node.js `v24.22.2`，`katex.renderToString(..., { output: "mathml" })`）。详见 [`packages/texmath/README.md`](packages/texmath/README.md)。
 
+**KaTeX 兼容性复测（Linux x86_64，`pion@ef54fc95`，10,000 ops）**
+
+| 实现 | 中位数 (ms) | 最小值 (ms) | P95 (ms) | ns/op | 峰值 RSS | 相对 KaTeX |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| KaTeX v0.19.1 | 449.135 | 399.168 | 452.656 | 44913.47 | 78.09 MiB | 1.00x |
+| Pion Native | 88.149 | 87.272 | 100.061 | 8814.86 | 3.38 MiB | 5.10x |
+| Pion Wasm32 | 252.000 | 208.071 | 256.369 | 25199.95 | 65.95 MiB | 1.78x |
+
+三种实现五轮 stdout 均为 314,336 B，SHA-256 为 `7c3c83901ff427fecac643e702c47cb71e546e8ef1641c429a7b11a57db2e9fa`。
+
 **v0.2.0：`bench/corpus.txt` × 20 → MathML（SHA-256 一致）**
 
 | Target | `pion-texmath` Median | Peak RSS | `node-katex` Median | `node-katex` Peak RSS | Speedup |
