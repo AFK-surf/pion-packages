@@ -4,7 +4,10 @@ Pure Pion, zero-JS, zero-DOM (`linkedom`-free), zero-`World` Mermaid diagram par
 
 ## Supported Diagrams
 
-Currently implemented (5 core diagram families):
+15 diagram kinds: 5 graph families laid out by the Sugiyama / sequence engines, and 10 chart kinds
+laid out by their own engines and drawn with `SceneMark` primitives.
+
+### Graph families
 
 - **Flowchart (`flowchart` / `graph` `TD|TB|BT|LR|RL`)**: YAML frontmatter (`---...---`), Unicode IDs, all 14 node shapes (`[]`, `()`, `([])`, `[[]]`, `[()]`, `(())`, `((()))`, `{}`, `{{}}`, `>]`, `[/ /]`, `[\ \]`, `[/ \]`, `[\ /]`) plus v11 `@{ shape, label }` syntax, all edge styles & arrows (`-->`, `---`, `-.->`, `==>`, `~~~`, `<-->`, `o--o`, `x--x`, `--x`, `--o`), pipe & inline labels (with or without spaces, e.g. `A--text-->B`), edge IDs (`e1@-->`) and edge attributes (`e1@{...}`), chaining, `&` multi-source/multi-target, nested `subgraph ... end` with per-subgraph `direction` and cluster-to-cluster edges, `classDef`/`class`/`:::`/`style`, `accTitle`/`accDescr` (single & multi-line), `%%` comments, entity decoding (`#quot;`, `#amp;`, `#9829;`), markdown strings, and `<br/>` multi-line labels.
 - **Sequence Diagram (`sequenceDiagram`)**: `participant`/`actor` aliases (incl. `create participant`, `@{ type }`, `box ... end`), all arrow kinds (incl. bidirectional `<<->>` / `<<-->>` and central connections `()`), activations (`+`/`-`, `activate`/`deactivate`), `Note left of / right of / over`, nested `loop`/`alt`/`else`/`opt`/`par`/`and`/`critical`/`option`/`break`/`rect` blocks (iterative layout, stack-safe on deep nesting), `autonumber` (`start step` / `off`), `link`/`links`, `accTitle`/`accDescr`, semicolon-separated statements, and full 2D coordinate layout.
@@ -12,9 +15,60 @@ Currently implemented (5 core diagram families):
 - **Class Diagram (`classDiagram`)**: class blocks, bracket labels `class A["Label"]`, fields/methods/visibility (`+`/`-`/`#`/`~`), generics `~T~`, annotations `<<interface>>`/`<<abstract>>`, namespaces (including backtick-quoted names), all single-way and two-way UML relation kinds and cardinalities, `classDef`/`:::`/`callback`.
 - **ER Diagram (`erDiagram`)**: Unicode & quoted entities, aliases, attributes (`type name PK/FK/UK "comment"`), symbolic (`||`, `|o`, `o|`, `}|`, `|{`, `}o`, `o{`) and word cardinalities (`one or more to zero or more`, etc.), identifying (`--`) and non-identifying (`..`) relationships, `style`/`classDef`/`class`.
 
-*Not yet implemented*: `pie`, `gantt`, `mindmap`, `gitGraph`, `timeline`, `quadrantChart`, `journey`, `xychart-beta`, `block-beta`, `sankey-beta`.
+### Chart kinds (v0.4.0)
+
+Syntax follows mermaid v12 (the ported v12 parser/DB specs are the unit tests); every kind accepts
+`title` (where v12 does), `accTitle:`, `accDescr:` / `accDescr { ... }` and `%%` comments, reports
+`ParseError` with line numbers, and is counted by `check_limits` (nodes, edges, depth).
+
+- **Pie (`pie [showData] [title ...]`)**: `"label" : value` slices (negative values rejected with
+  mermaid's message, duplicates ignored), slices clockwise in input order, percentage labels, legend
+  (with values under `showData`).
+- **Gantt (`gantt`)**: `dateFormat` (strict dayjs tokens incl. `HH:mm`, `x`/`X`), `axisFormat` (d3 `%`
+  formats), `tickInterval`, `weekday`, `excludes` / `includes` / `weekend`, `inclusiveEndDates`,
+  `topAxis`, sections, tasks with ids, `after` / `until` (several ids), durations `ms`..`y`, tags
+  `active` / `done` / `crit` / `milestone` / `vert`, compact display mode (front matter / `%%{init}%%`);
+  `click` lines are accepted and ignored. Pure integer civil-date maths: there is no clock, so
+  `todayMarker` draws nothing and an unknown `after` id falls back to the chart's first date.
+- **Mindmap (`mindmap`)**: indentation tree (explicit stack, no recursion), all 7 node shapes, ids vs
+  labels, markdown / quoted strings, `::icon()` and `:::class` (kept as data), one root only (v12's
+  message); two-sided tidy tree with curved branches coloured per top-level branch.
+- **GitGraph (`gitGraph [LR|TB|BT]:`)**: `commit` (id, msg, type, tag), `branch` (order),
+  `checkout` / `switch`, `merge` (id, type, tag), `cherry-pick` (id, parent, tag) with v12's error rules
+  and messages; lanes per branch, commit symbols per type, rounded connectors. Generated commit ids are
+  deterministic (`<seq>-<7 hex>`).
+- **Timeline (`timeline [LR|TD]`)**: sections, periods with `: event` lists and `:` continuation lines;
+  columns (LR) or rows (TD) with an arrowed axis, colours per section (or per period).
+- **Quadrant chart (`quadrantChart`)**: axes with `-->` labels, `quadrant-1..4`, points `Name: [x, y]`
+  (0..1), point styles (`radius`, `color`, `stroke-color`, `stroke-width`) inline and via `classDef` /
+  `:::class`.
+- **User journey (`journey`)**: sections, `Task: score: actors`; actor legend, section bands, faces by
+  score, activity arrow.
+- **XY chart (`xychart-beta` / `xychart`, `horizontal`)**: category or numeric `x-axis`, `y-axis` title
+  and range, several `bar` / `line` series with titles; nice ticks and gridlines, grouped bars, legend.
+- **Block diagram (`block-beta` / `block`)**: `columns N|auto`, all flowchart shapes, spans `id:N`,
+  `space[:N]`, nested `block:id:N ... end` (explicit stack), block arrows `<["label"]>(dir)`, links with
+  labels, `classDef` / `class` / `style` (safe paints only); mermaid's uniform-cell grid.
+- **Sankey (`sankey-beta` / `sankey`)**: CSV `source,target,value` (quoted fields, `""`), cycles
+  rejected; d3-sankey 0.12.3 layout (justify, 6 relaxation passes), bezier bands coloured by source.
+
+Deliberate differences from v12 are listed at the top of each `src/chart_<kind>.pion`.
+
+### Chart scene primitives
+
+Chart kinds put their geometry in `Scene.marks : Array[SceneMark]` (`rect`, `circle`, `path`, `text`;
+layer 0 under nodes/edges, 1 over them). Paints are theme roles resolved at render time (`background`,
+`card`, `border`, `text`, `line`, `accent`, `muted`, `brand`, `series:N` from a 12-colour light / dark
+categorical palette, `series_text:N`) or literal CSS paints that pass `is_safe_paint`; path data is
+built from numbers only (`PathBuilder`), class names and dash arrays are whitelisted, and all text is
+XML-escaped. `marks` is empty for the five graph families, whose output is byte-identical to v0.3.0.
 
 ## Public API
+
+v0.4.0 adds the `Diagram` variants `Pie`, `Gantt`, `Mindmap`, `GitGraph`, `Timeline`, `Quadrant`,
+`Journey`, `XyChart`, `Block`, `Sankey` (with their AST types) and the `Scene.marks` field; code that
+matches `Diagram` exhaustively or builds `Scene` literals needs a `_` arm / `marks: []`. Everything
+else is unchanged.
 
 - `parse(src : String) -> Result[Diagram, ParseError]`
 - `layout(diagram : Diagram) -> Scene`
@@ -60,7 +114,9 @@ Class relations map to `start_arrow` / `end_arrow` `triangle` (`<|--`, `..|>`), 
 
 - `src/ast.pion` — Immutable AST & `ParseError` definitions
 - `src/lex.pion` — Byte-level scanning, quote unescaping, JSON/XML escaping
-- `src/parser.pion` + `src/parser_{flow,seq,state,class,er}.pion` — Five diagram parsers
+- `src/parser.pion` + `src/parser_{flow,seq,state,class,er}.pion` — Five graph-family parsers
+- `src/chart_<kind>.pion` — Parser, layout, canonical JSON and limits of each chart kind; `src/chart_common.pion` shared helpers
+- `src/marks.pion` — `SceneMark` primitives, `PathBuilder`, colour roles and their SVG writer
 - `src/sugiyama.pion` — Pure Pion cluster-aware Sugiyama/Dagre layered graph layout (iterative stack-safe DFS cycle breaking, longest-path + source tightening + rank-doubling for edge labels & parallel edges, O(N+G) post-order group hierarchy, cluster-preserving barycenter multi-sweep crossing minimization with Fenwick-tree crossing counter, O(V+E) constraint-DAG X compaction & vertical cluster-padded Y spacing, band-safe polyline routing, `TB`/`BT`/`LR`/`RL` transforms)
 - `src/layout_seq.pion` — Iterative, stack-safe Sequence Diagram 2D layout engine
 - `src/scene.pion` — Unified `Scene` IR + `measure_layout` quality metrics
@@ -70,10 +126,10 @@ Class relations map to `start_arrow` / `end_arrow` `triangle` (`<|--`, `..|>`), 
 - `wasm_smoke/` — Wasm32 compilation verification target
 - `bench/` — Head-to-head benchmarks vs official Node.js `mermaid` + `@dagrejs/dagre`
 
-## Verification (v0.3.0)
+## Verification (v0.4.0)
 
-- 155/155 unit tests (`pionc test --json packages/mermaid`), incl. 18 for themes, measurement, markers, escaping and limits.
-- Red-team audit (`sh packages/mermaid/audit/run_audit.sh`): 56/63 red-team tests pass with all 5 implemented diagram families green; geometry audit against `@dagrejs/dagre` 3.1.3 on identical boxes: **0/17** layouts with geometry defects (v0.1.0: 14/17 worse than dagre); 12 DoS probes with 0 SIGSEGV.
+- 379/379 unit tests (`pionc test --json packages/mermaid`): 155 from v0.3.0 plus 224 for the chart kinds (pie 15, gantt 29, timeline 16, mindmap 24, gitGraph 29, quadrant 21, journey 15, xychart 27, sankey 16, block 32), each written first and failing against a stub.
+- Red-team audit (`sh packages/mermaid/audit/run_audit.sh`): 63/63 red-team tests pass; geometry audit against `@dagrejs/dagre` 3.1.3 on identical boxes: **0/17** layouts with geometry defects (v0.1.0: 14/17 worse than dagre); 12 DoS probes with 0 SIGSEGV.
 - Wasm32: `pionc build --target wasm32 packages/mermaid/wasm_smoke`.
 
 ## Benchmarks (`Darwin arm64`, `scripts/bench_compare.py --warmup 1 --rounds 5`, SHA-256 verified)

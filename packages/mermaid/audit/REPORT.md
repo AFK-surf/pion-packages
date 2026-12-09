@@ -164,7 +164,7 @@ stable.)
 
 | path | what |
 |---|---|
-| `pion.toml`, `tests/redteam_test.pion` (`src` → `tests` symlink) | red-team suite: `pionc test packages/mermaid/audit`. `pionc` only discovers `*_test.pion` in the package root or `src/`, hence the symlink |
+| `pion.toml`, `src/redteam_test.pion` | red-team suite: `pionc test packages/mermaid/audit` (63/63 pass since v0.4.0; the file used to sit in `tests/` behind a `src` symlink, which newer `pionc` reads twice) |
 | `probe/` | Pion CLI: `parse` (normalised topology), `scene` (geometry JSON), `svg`, `time`, `count`, `gen` (adversarial generators) |
 | `diff/corpus.mmd`, `diff/mermaid_ref.mjs`, `diff/compare.py` | 110-case parse differential against official mermaid |
 | `geom/layout.mmd`, `geom/dagre_ref.mjs`, `geom/geom_check.py`, `geom/compare_geom.py`, `geom/scene_svg.py` | geometry audit and side-by-side exhibits |
