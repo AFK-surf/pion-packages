@@ -5,14 +5,16 @@
 - **`AFK-surf/pion-packages` base**: [`91952178bd7a8aace5875a453bc50287c6dca56f`](https://github.com/AFK-surf/pion-packages/commit/91952178bd7a8aace5875a453bc50287c6dca56f) (includes `#150/#151/#152/#153/#154`)
 - **Locked Rust reference**: `AFK-surf/monoid@2a1daba9167998e79edbedc02dc53acd63093d1f48f012d578f2de1e0c004e80` (`ci-pdf-worker.wasm` `3,101,793 B`; native `-O3` oracle `folio-rust-oracle-o3`)
 - **Prior gate reference**: Track AK (`pion@ef54fc95954638c42afe78b2afb64ce9aa32cca4`), reported in [`w4-pion-rev-ef54fc95-gate.md`](./w4-pion-rev-ef54fc95-gate.md) (plus same-codebase pre-`#554` comparison against `ef54fc95` on `91952178`)
-- **Archives**: All `12` raw `.tsv` / `.tsv.gz` files (`188,697 B` total) are stored in [`AFK-surf/folio-corpus`](https://github.com/AFK-surf/folio-corpus/commit/ce13536b17009ec45f40a60c738e0e2999e79b68) under `sha256/<sha256>` (indexed in `bench-artifacts.tsv`, keeping in-repo `packages/folio` fixtures `+0 B`).
+- **Archives**: All `14` raw `.tsv` / `.tsv.gz` / `.json.gz` files (`395,840 B` total) are stored in [`AFK-surf/folio-corpus`](https://github.com/AFK-surf/folio-corpus/commit/659f5ee11ca85979e08a27982eef8f4176040192) (`ce13536b` + `659f5ee1`) under `sha256/<sha256>` (indexed in `bench-artifacts.tsv`, keeping in-repo `packages/folio` fixtures `+0 B`).
 
 ---
 
 ## 0. Code & Host RT Synchronization Audit
 
 - **`.github/workflows/ci.yml`**: Upgraded `PION_REV` from `ef54fc95954638c42afe78b2afb64ce9aa32cca4` to `cd90f684cfbd4507f3016b6e83ae2e01a9d06b86`.
-- **Host Wasm RT (`pion_wasm_rt*.mjs`)**: Audited the full repository (`git grep` for `pion_wasm_rt`, `PION_WASM_RT`, `__pion_rt_abi`); `AFK-surf/pion-packages` does not vendor checked-in `pion_wasm_rt*.mjs` copies. CI fetches `pion_wasm_rt.mjs` directly from `AFK-surf/pion@$PION_REV`, and `packages/folio/worker/test_abi.mjs` accepts arbitrary runtime paths via `PION_WASM_RT` (`cd90f684`'s `pion_wasm_rt.mjs`, ABI v5 `__pion_rt_abi_v5` / `PION_WASM_RT_ABI = 5`, verified against both raw and `-Oz` `pdf-worker.wasm`). No compiler-adaptation patch was needed in any workspace package.
+- **Host Wasm RT (`pion_wasm_rt*.mjs`) & Two-Layer ABI Checks**: Audited the full repository (`git grep` for `pion_wasm_rt`, `PION_WASM_RT`, `__pion_rt_abi`); `AFK-surf/pion-packages` does not vendor checked-in `pion_wasm_rt*.mjs` copies. CI dynamically fetches `pion_wasm_rt.mjs` from `AFK-surf/pion@$PION_REV`. Note the two distinct ABI checks:
+  1. `packages/folio/worker/test_abi.mjs` verifies the zero-import release worker's (`pdf-worker.wasm`) Folio application protocol contract (`abi_version() == 1`, `WebAssembly.Module.imports(module) == []`) on both raw and Binaryen `-Oz` outputs.
+  2. Pion Wasm runtime **ABI v5** (`export const PION_WASM_RT_ABI = 5`, checking module export `__pion_wasm_rt_abi.value == 5` and world import `__pion_rt_abi_v5`) is exercised by runtime-imported CLI/test binaries (`pionc test --target wasm32` and `wasm_smoke` `150/150`) paired with `cd90f684`'s `pion_wasm_rt.mjs`. No package source adaptation was needed anywhere in the workspace.
 - **P2 Report Typo Fix (`#150` Astra review)**: Corrected line 109 of `packages/folio/bench/reports/w4-pion-rev-ef54fc95-gate.md` from `16/18` to `17/18` for the `default` per-round median `< 1.0x` count.
 
 ---
@@ -29,13 +31,15 @@
 | `extract-lean` | `58 / 58` PASS | — | — |
 | `ct_ssa_check.py` | PASS (`0` bad) | — | PASS (`0` bad) |
 | `check_folio_red.sh` | `0` red | — | — |
-| `packages/folio/worker/test_abi.mjs` | — | — | PASS (raw + `-Oz`, ABI v5) |
+| `packages/folio/worker/test_abi.mjs` + runtime ABI v5 | — | — | `test_abi.mjs` PASS (`abi_version()==1`, `0` imports, raw & `-Oz`); runtime `__pion_wasm_rt_abi.value==5` PASS via `pion_wasm_rt.mjs` (`pionc test --target wasm32` / `wasm_smoke 150/150`) |
 | True No-Slab ASan+LSan (`-DPION_USE_SLAB=0 -fsanitize=address,leak`) | **`827 / 827`** across 9 pkgs (`sparse_strip 173`, `folio_interpret 33`, `folio_render 229`, `folio 9`, `flate 31`, `folio_syntax 64`, `ccitt 68`, `jbig2 204`, `jpeg2000 16`) | — | — |
 | Python `unittest` (`folio`, `cli`, `folio_text`, `folio_font`) | **`154 / 154`** (`88 + 15 + 20 + 31`) | — | — |
 | Required SIMD symbols & FMA check | `11` syms (`7/7` required), `AVX2 ymm=235`, `FMA=0` | `8` syms (`7/7` required), `NEON=823`, `FMA=0` | `FMA=0`, `0` imports, `11` exports |
 | `201`-scenario manifest parity | **`201 / 201`** (`198 ok + 3 expected_error`, `0` diff) | **`201 / 201`** (`0` diff) | **`201 / 201`** (`0` diff vs Linux Native & vs `2a1daba9`) |
-| `638`-case custom parity (vs expected + Rust `-O3` oracle / `2a1daba9`) | `501 match + 115 OK_DIFFERS(FMA) + 10 partial + 12 expected_error`, **`0` hard_bad**, SHA `576def55…` | `501 match + 115 OK_DIFFERS(FMA) + 10 partial + 12 expected_error`, **`0` hard_bad**, SHA `576def55…` | `616 match + 10 partial + 12 expected_error`, **`0` diffs worker vs native (excl. partial)** |
+| `638`-case custom parity (vs expected + Rust `-O3` oracle / `2a1daba9`; ledger `w4-cd90f684-custom-review.tsv.gz`) | **`502` Exact + `114` Diff(O3/FMA)** vs Linux Rust `-O3` (`616 ok`) + `10` `partial:unsupported` + `12` `expected_error`; **`0` hard_bad**, cross-arch SHA diffs `0 / 638` (`576def55…`) | **`501` Exact + `115` Diff(O3/FMA)** vs Mac Rust `-O3` (`616 ok`; sole class change `stream_jpx_6.pdf p0@256`) + `10` `partial:unsupported` + `12` `expected_error`; **`0` hard_bad**, `0 / 638` diffs vs Linux Folio | **`616` match** vs Linux/Mac Folio (`0` diffs) + **`10` `error:other`** (`partial:unsupported` vs Rust `2a1daba9` `ok`) + **`12` `error:open_failed:Decryption`** |
 | `46`-cell + `image_ccit_4` Native SHA parity | `34 / 46 Exact`, `ccit4` Exact `22eb3678…` | `34 / 46 Exact`, `0 / 46` Folio diffs vs Linux, `ccit4` Exact `22eb3678…` | — |
+
+- Custom `638` parity & partial details (see archived [`w4-cd90f684-custom-review.tsv.gz`](https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/6f101595683e4e1892691e0b06fddc4c5ed3f43db582b9067c26fbb486413005)): Folio Linux and Folio Mac are 100% byte-for-byte identical across all `638` cases (`0` cross-arch diffs). On the `616 ok` cases, Linux Rust `-O3` agrees with Folio on `502 / 616` (`114` O3/FMA diffs), while Mac Rust `-O3` agrees on `501 / 616` (`115` O3/FMA diffs) — the sole difference in classification is `stream_jpx_6.pdf p0@256`, where Folio (Linux & Mac) and Linux Rust `-O3` all emit SHA `50a5962d…` while Mac Rust `-O3` emits `3932b979…`. On the `10 partial` cases (`expected = partial:unsupported`), Native `folio-cli` reports `partial:unsupported`, release worker `pdf-worker.wasm` intentionally rejects via `error:other` (per ABI v1 contract), and locked Rust worker `2a1daba9` returns `ok`; all `12 expected_error` cases return `error:open_failed:Decryption` across all 4 engines.
 
 - ASan+LSan runtime object check: `nm pion_rt.o | grep -i slab` shows only the 5 `malloc`-backed `pion_slab_raw_*` wrappers (`-DPION_USE_SLAB=0`).
 - Cross-target Folio Native consistency: both Linux (`3,430,040 B` `folio-cli`) and Mac (`3,093,608 B` `folio-cli`) produced byte-for-byte identical RGBA hashes (`0 / 46` diffs + `576def55b98e7b73a3a90da837a0666195bcf07bb35600bd76903cfb6b2185a5` on custom-638).
@@ -65,7 +69,7 @@ Host: `AMD Ryzen 7 PRO 8845HS w/ Radeon 780M Graphics`, pinned single quiet CPU 
 
 ### 3.1 Fresh-Process Startup Breakdown (`vector_paths p0@256`, `2 warmup + 20 measure rounds`, `repeat=8`, `df=19`)
 
-Note: Under `t_quantile_95(19)` Cornish-Fisher gives `1.730286` (exact `t_{0.95,19} = 1.729133`; `aa_stats.py` values shown below) and 2-sided `t_{0.975,19} = 2.093024`.
+Note: Under `aa_stats.py::t_quantile_95(19)` the Cornish-Fisher 1-sided approximation gives `1.729129` (`aa_stats.py` values shown below) and exact 2-sided `t_{0.975,19} = 2.093024`.
 
 | Phase | `default` Folio / Rust (ms) | `default` Ratio | `default` 1s `UB95` / 2s CI | `--no-liftoff` Folio / Rust (ms) | `--no-liftoff` Ratio | `--no-liftoff` 1s `UB95` / 2s CI |
 |---|---:|---:|---:|---:|---:|---:|
@@ -148,15 +152,15 @@ Statistical contract: `1s UB95` uses Cornish-Fisher `t_quantile_95(4) = 2.129918
 
 ### 4.1 Linear Memory Comparison (`pion@cd90f684` vs Same-Codebase Pre-`#554` `ef54fc95 @ 91952178` vs Rust `2a1daba9`)
 
-- **Coverage**: `319 × 2 = 638` cases (`308 ok + 5 partial + 6 expected_error` decryption PDFs). The `6` decryption PDFs error immediately on both engines (`0` memory pages).
-- **`@256px`**:
+- **Scope & Coverage**: Primary memory tables below measure **first-page cold render (`--pages 0`)** across `319 × 2 = 638` cases (`308 ok + 5 partial + 6 expected_error` decryption PDFs). The `6` decryption PDFs error immediately on both engines (`0` memory pages). All-pages peak at `@1024px` (`cd90_all_pages_peak_1024`, archived in `w4-cd90f684-custom-review.tsv.gz`) is also reported below.
+- **`@256px` (First-Page `--pages 0`)**:
   - `313` valid (`308 ok + 5 partial`): **`309 / 313 <= Rust`** (`4` outliers: `stream_jpx_3.pdf` `135 -> 108` vs `97p`, `issue_missing_jpeg_image.pdf` `73 -> 74` vs `63p`, `fonts_type1_latex.pdf` `101 -> 90` vs `86p`, `pdftc_900k_0974_page_1.pdf` `69 -> 59` vs `58p`).
-  - Total pages: **`14,222p` (`888.9 MiB`)** vs `ef54fc95` `15,616p` (`976.0 MiB`, `-1,394p` / `-8.93%`) vs Rust `18,527p` (`1,157.9 MiB`, `-23.24%`); median **`2.25 MiB` (`36p`)** vs Rust `2.94 MiB` (`47p`); geomean **`0.7770x`** vs Rust (**`0.9299x`** vs pre-`#554` `ef54fc95`). Peak case `flate_predictor_bpc_1.pdf`: `1,083p` (`67.69 MiB`) vs `ef54` `1,084p` (`67.75 MiB`) vs Rust `1,142p` (`71.38 MiB`).
+  - Total pages: **`14,222p` (`888.9 MiB`)** vs `ef54fc95` `15,616p` (`976.0 MiB`, `-1,394p` / `-8.93%`) vs Rust `18,527p` (`1,157.9 MiB`, `-23.24%`); median **`2.25 MiB` (`36p`)** vs Rust `2.94 MiB` (`47p`); geomean **`0.7770x`** vs Rust (**`0.9299x`** vs pre-`#554` `ef54fc95`). Same-file max (`flate_predictor_bpc_1.pdf`): Folio `1,083p` (`67.69 MiB`) vs `ef54` `1,084p` (`67.75 MiB`) vs Rust `1,142p` (`71.38 MiB`).
   - `308 ok` subset: `304 / 308 <= Rust`, `12,966p` (`810.4 MiB`) vs `14,319p` (`894.9 MiB`) vs Rust `17,162p` (`1,072.6 MiB`); geomean `0.7762x` vs Rust (`0.9308x` vs `ef54`).
-- **`@1024px`**:
-  - `313` valid (`308 ok + 5 partial`): **`312 / 313 <= Rust`** (sole outlier: `fireworks.pdf` `264 -> 277p` vs `261p`).
-  - Total pages: **`31,171p` (`1,948.2 MiB`)** vs `ef54fc95` `32,204p` (`2,012.8 MiB`, `-1,033p` / `-3.21%`) vs Rust `55,915p` (`3,494.7 MiB`, `-44.25%`); median **`5.88 MiB` (`94p`)** vs Rust `10.12 MiB` (`162p`); geomean **`0.6101x`** vs Rust (**`0.9770x`** vs pre-`#554` `ef54fc95`). Peak case: Folio `flate_predictor_bpc_1.pdf` `1,084p` (`67.75 MiB`) vs Rust `pattern_shading_type6_2.pdf` `6,591p` (`411.94 MiB`).
-  - `308 ok` subset: `307 / 308 <= Rust`, `29,822p` (`1,863.9 MiB`) vs `30,858p` (`1,928.6 MiB`) vs Rust `54,328p` (`3,395.5 MiB`); median `5.88` vs `10.16 MiB`; geomean `0.6094x` vs Rust (`0.9765x` vs `ef54`).
+- **`@1024px` (First-Page `--pages 0` & All-Pages Peak)**:
+  - `313` valid (`308 ok + 5 partial`, `--pages 0`): **`312 / 313 <= Rust`** (sole outlier: `fireworks.pdf` `264 -> 277p` vs `261p`). Total pages: **`31,171p` (`1,948.2 MiB`)** vs `ef54fc95` `32,204p` (`2,012.8 MiB`, `-1,033p` / `-3.21%`) vs Rust `55,915p` (`3,494.7 MiB`, `-44.25%`); median **`5.88 MiB` (`94p`)** vs Rust `10.12 MiB` (`162p`); geomean **`0.6101x`** vs Rust (**`0.9770x`** vs pre-`#554` `ef54fc95`). Same-file peaks: Folio corpus max `flate_predictor_bpc_1.pdf` `1,084p` (`67.75 MiB`) vs Rust `1,142p` (`71.38 MiB`); Rust corpus max `pattern_shading_type6_2.pdf` `6,591p` (`411.94 MiB`) vs Folio `235p` (`14.69 MiB`, `ef54` `237p`).
+  - `313` valid (`--all-pages` peak at `@1024px`, `w4-cd90f684-custom-review.tsv.gz`): **`312 / 313 <= Rust`** (again only `fireworks.pdf` `277p vs 261p` exceeds Rust); total pages **`31,779p` (`1,986.2 MiB`)** vs `ef54` `32,945p` (`2,059.1 MiB`, `-1,166p`) vs Rust `56,751p` (`3,546.9 MiB`, `-44.00%`).
+  - `308 ok` subset (`--pages 0`): `307 / 308 <= Rust`, `29,822p` (`1,863.9 MiB`) vs `30,858p` (`1,928.6 MiB`) vs Rust `54,328p` (`3,395.5 MiB`); median `5.88` vs `10.16 MiB`; geomean `0.6094x` vs Rust (`0.9765x` vs `ef54`).
 
 **Named Focus Cases (`AFK-surf/pion#554` Verification, Pre-`#554` `ef54` -> `cd90` vs Rust `2a1daba9`):**
 
@@ -256,52 +260,72 @@ Paired comparison of `folio-cli` (`pion@cd90f684`, QBE `-O3`) vs `folio-rust-ora
 
 ## 6. Fresh `macos-arm64` (`Apple M5 Max`) 9-Cell `folio_prof` Hotspot Profile
 
-Profiled with `--profile=cpu,alloc` (`PION_PROF_MODES=3 PION_PROF_HZ=999 PION_PROF_SAMPLE_RATE=1`) at tuned high repeats (`15..400` so every cell reaches `114..439` CPU samples, **`0` `H_LOW_SAMPLES` warnings**), plus separate clean `--profile=rc` (`PION_PROF_MODES=6 PION_PROF_SAMPLE_RATE=1 --repeat 5`) to measure managed/backing allocations & RC counts without high-repeat CPU skew.
+Profiled with `--profile=cpu,alloc` (`PION_PROF_MODES=3 PION_PROF_HZ=999 PION_PROF_SAMPLE_RATE=1`) at tuned high repeats (`15..400` so every cell reaches `458..1,421` CPU samples, **`0` `H_LOW_SAMPLES` warnings**), plus separate clean `--profile=rc` (`PION_PROF_MODES=6 PION_PROF_SAMPLE_RATE=1 --repeat 5`) to measure managed/backing allocations & RC counts without high-repeat CPU skew. Full per-cell, per-function (incl. `category`) profiling JSON is archived in [`w4-cd90f684-mac-prof-9cells.json.gz`](https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/cf74ceb83e0ebd7a8c03aa82bafdd4221f00deeb7017fa0e62268eabe24f932f).
 
-- **9-Cell CPU Sample Totals**: `2,177` samples (`user 1,159`, `external 766` incl. `476 [external]` + `pion_simd_*`, `runtime_std 206` incl. `pion_prof_*`, `runtime_rc 27`, `runtime_mem 19`). CLI output-hash helper `sha_block` accounts for `198` (`9.10%`); excluding `sha_block` leaves `1,979` samples (`961` user non-`sha_block`). `strip_render` fell to `10` samples (`0.46%` overall; `2.27%` in `integration_coat_of_arms p0@4096`), `pion_simd_strip_line4` `10` (`0.46%`), `pion_simd_strip_flush16` `22` (`1.01%`).
+- **Host Load & Methodology Separation**: The instrumented `folio_prof` CPU+RC capture was sampled at macOS host load `{ 31.48 16.01 10.28 }` pre-run -> `{ 44.89 24.81 14.29 }` post-run; the `Clean Med` column retains the uninstrumented clean medians (`1.847..31.925 ms`) measured separately during the quiet Native gate run (`{ 6.44 -> 4.94 }`).
+- **9-Cell CPU Sample Totals (`7,999` samples)**: `user 4,687` (`sha_block 793`, user ex-`sha_block` `3,894`), `external 2,146` (`[external] 1,244` + `pion_simd_*`), `runtime_std 975` (`pion_prof_* 935`), `runtime_rc 150`, `runtime_mem 41`. Under Track AK's **User-Only ex-`sha_block` unweighted 9-cell mean** definition, `strip_render` is **`2.51%`** (`60` raw user samples across `7/9` cells, max `16.07%` in `integration_coat_of_arms p0@4096`), ranking #9 in the User-Only table.
 - **9-Cell RC & Alloc Totals (`--repeat 5`)**: `37.93 MB` managed allocs, `1,246.25 MB` backing allocs, `2,504,520` inc / `3,075,361` dec / `570,886` destroy / `9` atomic (`1` per process).
 
-| Cell | Clean Med (ms) | CPU Rep | CPU Samples (`sha_block`) | Top-1 Overall | Top-1 Excl. `[external]` / `pion_prof_*` | Managed 5r (MB) | Backing 5r (MB) | RC inc / dec / destroy / atomic (5r) |
-|---|---:|---:|---:|---|---|---:|---:|---|
-| `pattern_tiling_nested p0@1024` | 1.847 | 200 | 178 (6) | `ImagePaint::fill_bilinear_skew_repeat_unmasked` (60.7%) | `ImagePaint::fill_bilinear_skew_repeat_unmasked` (60.7%) | 0.61 | 24.11 | `18,007 / 28,956 / 10,954 / 1` |
-| `image_rgb8_jpg p0@1024` | 0.847 | 400 | 134 (3) | `fill_axis_nearest_unmasked_upscale` (11.9%) | `fill_axis_nearest_unmasked_upscale` (11.9%) | 0.20 | 24.02 | `22,557 / 25,957 / 3,405 / 1` |
-| `mask_luminosity p0@1024` | 0.905 | 350 | 114 (2) | `pion_simd_fill_rgba8` (14.0%) | `pion_simd_fill_rgba8` (14.0%) | 0.33 | 50.56 | `39,662 / 45,128 / 5,471 / 1` |
-| `image_ccit_3 p0@1024` | 4.215 | 80 | 143 (5) | `horizontal_gray_exact_lut` (26.6%) | `horizontal_gray_exact_lut` (26.6%) | 0.18 | 28.85 | `59,094 / 62,175 / 3,086 / 1` |
-| `image_cmyk_icc_jpg p0@1024` | 2.233 | 150 | 122 (4) | `eval_lut4_17_tri` (32.8%) | `eval_lut4_17_tri` (32.8%) | 0.24 | 38.39 | `23,347 / 27,437 / 4,095 / 1` |
-| `font_type1_10 p0@1024` | 3.903 | 80 | 312 (2) | `pion_prof_capture_stack` (16.0%) | `fill_axis_tint_nearest_masked` (4.5%) | 18.76 | 40.00 | `890,056 / 1,135,075 / 245,024 / 1` |
-| `corpus_0004641 p43@1024` | 31.925 | 15 | 383 (6) | `store_tile_component` (21.7%) | `store_tile_component` (21.7%) | 12.01 | 374.72 | `295,238 / 500,529 / 205,296 / 1` |
-| `integration_coat_of_arms p0@4096` | 26.699 | 15 | 352 (52) | `[external]` (50.6%) | `pion_simd_strip_flush16` (5.4%) | 4.14 | 372.49 | `1,017,430 / 1,087,051 / 69,626 / 1` |
-| `path_rendering_16 p0@4096` | 4.999 | 60 | 439 (118) | `[external]` (35.3%) | `pion_simd_fill_rgba8_bytes` (34.2%) | 1.45 | 293.11 | `139,129 / 163,053 / 23,929 / 1` |
+| Cell | Clean Med (ms) | CPU Rep | CPU `cpu_ms` | Ex-`sha_block` / User / Total (`sha_block`) | Managed / Backing 5r (MB) | RC inc / dec / destroy / atomic (5r) | Top User CPU Hotspots (ex-`sha_block`) | Top-1 Non-Prof/Ext Overall |
+|---|---:|---:|---:|---|---:|---|---|---|
+| `pattern_tiling_nested p0@1024` | 1.847 | 200 | 1246.8 | `759 / 787 / 955` (`sha=28`) | `0.61 / 24.11` | `18,007 / 28,956 / 10,954 / 1` | `ImagePaint::fill_bilinear_skew_repeat_unmasked` (82.6%), `bilinear_blend_packed` (4.3%), `bilinear_blend_4` (2.6%) | `ImagePaint::fill_bilinear_skew_repeat_unmasked` (65.7%) |
+| `image_rgb8_jpg p0@1024` | 0.847 | 400 | 872.8 | `426 / 442 / 647` (`sha=16`) | `0.20 / 24.02` | `22,557 / 25,957 / 3,405 / 1` | `fill_axis_nearest_unmasked_upscale` (14.3%), `rgb_row` (13.8%), `fill_axis_nearest_same_row_upscale` (9.9%) | `pion_simd_over_rgba8` (11.0%) |
+| `mask_luminosity p0@1024` | 0.905 | 350 | 952.7 | `214 / 240 / 655` (`sha=26`) | `0.33 / 50.56` | `39,662 / 45,128 / 5,471 / 1` | `composite_alpha_normal_impl` (40.2%), `fill_luminance` (30.8%), `Bucketer::row_append_cmd` (2.3%) | `composite_alpha_normal_impl` (13.1%) |
+| `image_ccit_3 p0@1024` | 4.215 | 80 | 775.6 | `396 / 407 / 458` (`sha=11`) | `0.18 / 28.85` | `59,094 / 62,175 / 3,086 / 1` | `horizontal_gray_exact_lut` (31.3%), `vertical_row` (24.2%), `vertical_col8_swar` (11.9%) | `horizontal_gray_exact_lut` (27.1%) |
+| `image_cmyk_icc_jpg p0@1024` | 2.233 | 150 | 862.6 | `438 / 468 / 557` (`sha=30`) | `0.24 / 38.39` | `23,347 / 27,437 / 4,095 / 1` | `eval_lut4_17_tri` (34.0%), `decode_hex_prefix` (15.8%), `prepare_color_plane` (13.7%) | `eval_lut4_17_tri` (26.8%) |
+| `font_type1_10 p0@1024` | 3.903 | 80 | 2130.9 | `480 / 498 / 1421` (`sha=18`) | `18.76 / 40.00` | `890,056 / 1,135,075 / 245,024 / 1` | `fill_axis_tint_nearest_masked` (16.9%), `gr_draw_line` (6.5%), `KBezPath::bounding_box` (3.3%) | `fill_axis_tint_nearest_masked` (5.7%) |
+| `corpus_0004641 p43@1024` | 31.925 | 15 | 1417.0 | `870 / 905 / 1147` (`sha=35`) | `12.01 / 374.72` | `295,238 / 500,529 / 205,296 / 1` | `inverse_v_rows` (16.7%), `horizontal_rgb_row` (16.1%), `store_tile_component` (15.5%) | `inverse_v_rows` (12.6%) |
+| `integration_coat_of_arms p0@4096` | 26.699 | 15 | 1473.4 | `280 / 622 / 1178` (`sha=342`) | `4.14 / 372.49` | `1,017,430 / 1,087,051 / 69,626 / 1` | `Tiles::sort_tiles` (21.1%), `strip_render` (16.1%), `ContentParser::read_instruction` (11.1%) | `pion_simd_strip_line4` (5.9%) |
+| `path_rendering_16 p0@4096` | 4.999 | 60 | 1257.1 | `31 / 318 / 981` (`sha=287`) | `1.45 / 293.11` | `139,129 / 163,053 / 23,929 / 1` | `Fine::row_mask` (22.6%), `rect_render` (12.9%), `ContentParser::read_instruction` (9.7%) | `pion_simd_fill_rgba8_bytes` (31.7%) |
 
-### Top 15 Rendering / SIMD Symbols (Excl. CLI `sha_block` `198`, `[external]` `476`, `pion_prof_*`)
+### 6.1 Top 15 User-Only CPU Hotspots (Track AK Comparable: ex-`sha_block`, ex-`external`/`pion_prof_*`, unweighted mean share across 9 cells)
 
-| Rank | Symbol | Category | Samples | % Total (`2,177`) | % Ex-`sha_block` (`1,979`) | Peak Cell (`samples`) |
+| Rank | Function | Package & Location | Mean Share (9 cells) | Max Cell Share | Cells Present | Raw User Samples |
+|---:|---|---|---:|---:|---:|---:|
+| 1 | `ImagePaint::fill_bilinear_skew_repeat_unmasked` | `sparse_strip` `packages/sparse_strip/src/image_sampler.pion:1328` | 9.18% | 82.61% | 1/9 | 627 |
+| 2 | `composite_alpha_normal_impl` | `sparse_strip` `packages/sparse_strip/src/sampled_paint.pion:337` | 4.47% | 40.19% | 1/9 | 86 |
+| 3 | `eval_lut4_17_tri` | `icc` `packages/icc/src/clut.pion:2380` | 3.85% | 34.02% | 2/9 | 152 |
+| 4 | `horizontal_gray_exact_lut` | `folio_render` `packages/folio_render/src/image_resample.pion:496` | 3.48% | 31.31% | 1/9 | 124 |
+| 5 | `fill_luminance` | `folio_render` `packages/folio_render/src/soft_mask.pion:83` | 3.43% | 30.84% | 1/9 | 66 |
+| 6 | `Fine::row_mask` | `sparse_strip` `packages/sparse_strip/src/fine.pion:141` | 3.04% | 22.58% | 4/9 | 23 |
+| 7 | `vertical_row` | `folio_render` `packages/folio_render/src/image_resample.pion:318` | 2.81% | 24.24% | 2/9 | 105 |
+| 8 | `ContentParser::read_instruction` | `folio_syntax` `packages/folio_syntax/src/content.pion:445` | 2.57% | 11.07% | 6/9 | 42 |
+| 9 | `strip_render` | `sparse_strip` `packages/sparse_strip/src/strip.pion:173` | 2.51% | 16.07% | 7/9 | 60 |
+| 10 | `Tiles::sort_tiles` | `sparse_strip` `packages/sparse_strip/src/tile.pion:188` | 2.44% | 21.07% | 2/9 | 66 |
+| 11 | `fill_axis_nearest_unmasked_upscale` | `sparse_strip` `packages/sparse_strip/src/image_sampler.pion:2246` | 2.12% | 14.32% | 2/9 | 82 |
+| 12 | `fill_axis_tint_nearest_masked` | `sparse_strip` `packages/sparse_strip/src/image_sampler.pion:2621` | 1.88% | 16.88% | 1/9 | 81 |
+| 13 | `inverse_v_rows` | `jpeg2000` `packages/jpeg2000/src/wavelet.pion:238` | 1.85% | 16.67% | 1/9 | 145 |
+| 14 | `decode_hex_prefix` | `folio_syntax` `packages/folio_syntax/src/object.pion:627` | 1.80% | 15.75% | 2/9 | 71 |
+| 15 | `horizontal_rgb_row` | `folio_render` `packages/folio_render/src/image_resample.pion:683` | 1.79% | 16.09% | 1/9 | 140 |
+
+### 6.2 Supplementary: Top 15 Rendering / SIMD Symbols (All-Category Combined View, ex-`sha_block` `793`, `[external]` `1,244`, `pion_prof_*` `935`)
+
+| Rank | Symbol | Category | Samples | % Total (`7,999`) | % Ex-`sha_block` (`7,206`) | Peak Cell (`samples`) |
 |---:|---|---|---:|---:|---:|---|
-| 1 | `pion_simd_fill_rgba8_bytes` | external | 167 | 7.67% | 8.44% | `path_rendering_16 p0@4096` (150) |
-| 2 | `ImagePaint::fill_bilinear_skew_repeat_unmasked` | user | 108 | 4.96% | 5.46% | `pattern_tiling_nested p0@1024` (108) |
-| 3 | `store_tile_component` | user | 83 | 3.81% | 4.19% | `corpus_0004641 p43@1024` (83) |
-| 4 | `horizontal_rgb_row` | user | 64 | 2.94% | 3.23% | `corpus_0004641 p43@1024` (64) |
-| 5 | `eval_lut4_17_tri` | user | 40 | 1.84% | 2.02% | `image_cmyk_icc_jpg p0@1024` (40) |
-| 6 | `horizontal_gray_exact_lut` | user | 38 | 1.75% | 1.92% | `image_ccit_3 p0@1024` (38) |
-| 7 | `pion_simd_fill_rgba8` | external | 35 | 1.61% | 1.77% | `mask_luminosity p0@1024` (16) |
-| 8 | `inverse_v_rows` | user | 34 | 1.56% | 1.72% | `corpus_0004641 p43@1024` (34) |
-| 9 | `vertical_row` | user | 33 | 1.52% | 1.67% | `image_ccit_3 p0@1024` (32) |
-| 10 | `pion_simd_over_rgba8` | external | 31 | 1.42% | 1.57% | `image_rgb8_jpg p0@1024` (15) |
-| 11 | `decode_at_resolution` | user | 27 | 1.24% | 1.36% | `corpus_0004641 p43@1024` (27) |
-| 12 | `inverse_h_rows` | user | 25 | 1.15% | 1.26% | `corpus_0004641 p43@1024` (25) |
-| 13 | `pion_simd_strip_flush16` | external | 22 | 1.01% | 1.11% | `integration_coat_of_arms p0@4096` (19) |
-| 14 | `fill_axis_nearest_unmasked_upscale` | user | 20 | 0.92% | 1.01% | `image_rgb8_jpg p0@1024` (16) |
-| 15 | `fill_axis_nearest_same_row_upscale` | user | 18 | 0.83% | 0.91% | `image_rgb8_jpg p0@1024` (11) |
-
-*(Instrumentation reference for completeness: `pion_prof_capture_stack 70` (`3.22%`), `pion_prof_record_stack 70` (`3.22%`), `pion_prof_on_rc_dec 16` (`0.73%`), `pion_prof_on_rc_inc 14` (`0.64%`).)*
+| 1 | `ImagePaint::fill_bilinear_skew_repeat_unmasked` | user | 627 | 7.84% | 8.70% | `pattern_tiling_nested p0@1024` (627) |
+| 2 | `pion_simd_fill_rgba8_bytes` | external | 340 | 4.25% | 4.72% | `path_rendering_16 p0@4096` (311) |
+| 3 | `pion_simd_over_rgba8` | external | 163 | 2.04% | 2.26% | `image_rgb8_jpg p0@1024` (71) |
+| 4 | `eval_lut4_17_tri` | user | 152 | 1.90% | 2.11% | `image_cmyk_icc_jpg p0@1024` (149) |
+| 5 | `inverse_v_rows` | user | 145 | 1.81% | 2.01% | `corpus_0004641 p43@1024` (145) |
+| 6 | `pion_simd_fill_rgba8` | external | 144 | 1.80% | 2.00% | `mask_luminosity p0@1024` (78) |
+| 7 | `horizontal_rgb_row` | user | 140 | 1.75% | 1.94% | `corpus_0004641 p43@1024` (140) |
+| 8 | `store_tile_component` | user | 135 | 1.69% | 1.87% | `corpus_0004641 p43@1024` (135) |
+| 9 | `inverse_h_rows` | user | 125 | 1.56% | 1.73% | `corpus_0004641 p43@1024` (125) |
+| 10 | `horizontal_gray_exact_lut` | user | 124 | 1.55% | 1.72% | `image_ccit_3 p0@1024` (124) |
+| 11 | `vertical_row` | user | 105 | 1.31% | 1.46% | `image_ccit_3 p0@1024` (96) |
+| 12 | `pion_simd_strip_line4` | external | 101 | 1.26% | 1.40% | `integration_coat_of_arms p0@4096` (70) |
+| 13 | `composite_alpha_normal_impl` | user | 86 | 1.08% | 1.19% | `mask_luminosity p0@1024` (86) |
+| 14 | `fill_axis_nearest_unmasked_upscale` | user | 82 | 1.03% | 1.14% | `image_rgb8_jpg p0@1024` (61) |
+| 15 | `fill_axis_tint_nearest_masked` | user | 81 | 1.01% | 1.12% | `font_type1_10 p0@1024` (81) |
 
 ---
 
-## 7. Archived Raw Artifacts (`AFK-surf/folio-corpus` @ [`ce13536b`](https://github.com/AFK-surf/folio-corpus/commit/ce13536b17009ec45f40a60c738e0e2999e79b68))
+## 7. Archived Raw Artifacts (`AFK-surf/folio-corpus` @ [`ce13536b`](https://github.com/AFK-surf/folio-corpus/commit/ce13536b17009ec45f40a60c738e0e2999e79b68) + [`659f5ee1`](https://github.com/AFK-surf/folio-corpus/commit/659f5ee11ca85979e08a27982eef8f4176040192))
 
 | Artifact Name | SHA-256 | Size (B) | Raw URI |
 |---|---|---:|---|
 | `w4-cd90f684-custom-mem.tsv.gz` | `6450ec49000fd9392c3d6ab6ea851ea023e91538b4274178fcc56bdd6e5e6533` | 5,750 | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/6450ec49000fd9392c3d6ab6ea851ea023e91538b4274178fcc56bdd6e5e6533` |
+| `w4-cd90f684-custom-review.tsv.gz` | `6f101595683e4e1892691e0b06fddc4c5ed3f43db582b9067c26fbb486413005` | 43,316 | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/6f101595683e4e1892691e0b06fddc4c5ed3f43db582b9067c26fbb486413005` |
 | `w4-cd90f684-custom-steady.tsv.gz` | `57108aa4d3c75d28c2a788dba1091d00de1f0353d7c5ab7cf1aad9b73509e736` | 24,325 | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/57108aa4d3c75d28c2a788dba1091d00de1f0353d7c5ab7cf1aad9b73509e736` |
 | `w4-cd90f684-linux-ccit4.tsv.gz` | `61c42c0ee79fe6f6691d3e9cca91f7b579d7c6f2cb00d4a9e9b5e8d6834d5e6e` | 513 | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/61c42c0ee79fe6f6691d3e9cca91f7b579d7c6f2cb00d4a9e9b5e8d6834d5e6e` |
 | `w4-cd90f684-linux-native46.tsv` | `d876ff165e12ca9020e8ded964e3db7e358df5a6d17d78b03dff4baa91273aa7` | 7,304 | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/d876ff165e12ca9020e8ded964e3db7e358df5a6d17d78b03dff4baa91273aa7` |
@@ -312,4 +336,5 @@ Profiled with `--profile=cpu,alloc` (`PION_PROF_MODES=3 PION_PROF_HZ=999 PION_PR
 | `w4-cd90f684-w1-wasm-steady.tsv.gz` | `0eef275f4dc46fd7f7aed90db4cd47725d526c5971eff25deacf7ff48873fc34` | 47,821 | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/0eef275f4dc46fd7f7aed90db4cd47725d526c5971eff25deacf7ff48873fc34` |
 | `w4-cd90f684-mac-ccit4.tsv.gz` | `92544daa8d270d899735af6b1145f5cf1ec814b2a9e0bdccbbc7bdd0b1997f1e` | 486 | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/92544daa8d270d899735af6b1145f5cf1ec814b2a9e0bdccbbc7bdd0b1997f1e` |
 | `w4-cd90f684-mac-native46.tsv` | `cfec6a4dc15622dee40353b0b16ed25da3d0b20fffb29212372099f0817bd373` | 7,304 | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/cfec6a4dc15622dee40353b0b16ed25da3d0b20fffb29212372099f0817bd373` |
+| `w4-cd90f684-mac-prof-9cells.json.gz` | `cf74ceb83e0ebd7a8c03aa82bafdd4221f00deeb7017fa0e62268eabe24f932f` | 163,827 | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/cf74ceb83e0ebd7a8c03aa82bafdd4221f00deeb7017fa0e62268eabe24f932f` |
 | `w4-cd90f684-mac-samples.tsv.gz` | `35ee908736657d027866fb3cf111eb426364fc7aa351082607ae18e4a7419ab2` | 14,143 | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/35ee908736657d027866fb3cf111eb426364fc7aa351082607ae18e4a7419ab2` |
