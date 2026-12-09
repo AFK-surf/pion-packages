@@ -125,13 +125,171 @@ Class relations map to `start_arrow` / `end_arrow` `triangle` (`<|--`, `..|>`), 
 - `src/canon.pion` — Deterministic canonical topology JSON serializer
 - `src/theme.pion` — `RenderTheme` / `RenderOptions` / `ParseLimits`, UTF-8 text measurement, colour whitelist
 - `wasm_smoke/` — Wasm32 compilation verification target
-- `bench/` — Head-to-head benchmarks vs official Node.js `mermaid` + `@dagrejs/dagre`
+- `bench/` — Head-to-head benchmarks vs official Node.js `mermaid` + `@dagrejs/dagre` and vs Rust `merman` (`run_merman_bench.sh`)
 
 ## Verification (v0.4.0)
 
 - 383/383 unit tests (`pionc test --json packages/mermaid`): 155 from v0.3.0 plus 228 for the chart kinds (pie 17, gantt 30, timeline 16, mindmap 24, gitGraph 30, quadrant 21, journey 15, xychart 27, sankey 16, block 32), each written first and failing against a stub.
 - Red-team audit (`sh packages/mermaid/audit/run_audit.sh`): 63/63 red-team tests pass; geometry audit against `@dagrejs/dagre` 3.1.3 on identical boxes: **0/17** layouts with geometry defects (v0.1.0: 14/17 worse than dagre); 12 DoS probes with 0 SIGSEGV.
 - Wasm32: `pionc build --target wasm32 packages/mermaid/wasm_smoke`.
+
+## Head-to-head vs Rust `merman` (v0.4.0 performance pass)
+
+Reference: [`merman`](https://github.com/Latias94/merman) 0.12.3 (commit `e215ec6e6b1f`), built `--release`
+(`lto = "thin"`, `codegen-units = 1`) through `bench/merman_rs`; Pion side `bench/bench_merman`
+(`pionc build --release`, CI toolchain `PION_REV`).
+
+Reproduce (clones merman at the pinned commit, builds everything, writes nothing inside the repository):
+
+```sh
+BASE_REF=2c34ac4 CORE=5 sh packages/mermaid/bench/run_merman_bench.sh
+```
+
+It prints (1) the steady-state table (whole corpus x `E2E_ITERS`=20 per process), (2) the cold-start
+table (1 x corpus, process start included), both through `scripts/bench_compare.py --warmup 1 --rounds 5`
+with the SHA-256 check, and (3) the per-case / per-stage table (best of `STAGE_RUNS`=3). `BASE_REF`
+(optional) builds the same harness against packages/mermaid at that ref for the before column; `CORE`
+(optional) pins every timed process to one core.
+
+- **Corpus**: merman's own `crates/merman/benches/fixtures`, every fixture both libraries render as the
+  same diagram kind: 57 cases over 15 kinds (93,550 B), front matter and stress fixtures included.
+  Left out: `class_nested_namespaces{,_large}` (nested `namespace` blocks: packages/mermaid reports a
+  parse error, a functional gap), `frontmatter_indented` (indented `---` front matter: merman's strict
+  parse rejects it, packages/mermaid accepts it), `error_basic` (invalid on purpose) and the kinds
+  packages/mermaid does not implement.
+- **What is timed**: parse + layout + SVG render of every case, with `RenderTheme::default_light()` and
+  unlimited input limits (the calls `render_with_options` makes); merman with its headless SVG defaults
+  and the deterministic render environment. Each process does exactly that work: the kind printed per
+  case comes from the first iteration's own render. **The two SVGs are not the same document**: merman
+  reproduces mermaid's DOM (CSS, font metrics, mermaid's dagre ports, front-matter config such as themes)
+  and does more work per diagram; packages/mermaid emits its own compact themed SVG and only reads the
+  front-matter keys it uses (`frontmatter_deep_config`'s 60x is mostly that). The numbers compare
+  "Mermaid source to SVG" for each library as shipped, not two implementations of one algorithm.
+- **SHA-256 check**: both CLIs print one `<case>\t<kind>\tok` line per case; the stdout hash
+  (`1133826ebf7a07c8…`, 1,930 B) is identical for merman, Pion before and Pion after in every round.
+- **Host**: Linux x86_64, AMD Ryzen 7 PRO 8845HS, no other workload scheduled, every process pinned to
+  one core (`taskset -c 5`, its SMT sibling idle); 5-run noise self-test (Pion after, 20 x corpus)
+  122–137 ms.
+
+### Whole corpus
+
+| Workload | Implementation | Median (ms) | Min (ms) | P95 (ms) | Peak RSS | vs merman |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Steady state, 20 x corpus per process | `merman-rs` | 1004.426 | 976.147 | 1052.817 | 28.81 MiB | 1.00x |
+| | Pion before (v0.4.0, `2c34ac4`) | 175.016 | 166.501 | 211.599 | 5.23 MiB | 5.74x |
+| | **Pion after** | **118.785** | 117.623 | 145.688 | 5.04 MiB | **8.46x** |
+| Cold start, 1 x corpus (process start included) | `merman-rs` | 58.963 | 57.117 | 65.419 | 28.92 MiB | 1.00x |
+| | Pion before | 13.051 | 12.304 | 14.050 | 5.20 MiB | 4.52x |
+| | **Pion after** | **10.492** | 9.281 | 11.055 | 4.93 MiB | **5.62x** |
+
+### Per case and stage (in-process, µs per render; median of 5 batches of 40, best of 3 runs)
+
+`parse` = source to model, `layout` = model to geometry, `render` = geometry to SVG string, `e2e` = all
+three in one call (merman `render` is timed on a freshly prepared artifact each iteration).
+
+| Case | merman | Pion before | Pion after | after vs before | merman ÷ Pion after | parse merman / Pion | layout merman / Pion | render merman / Pion |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `flowchart_tiny` | 145.4 | 6.3 | 5.1 | -20% | **28.51x** | 5.0 / 1.2 | 41.3 / 2.1 | 58.7 / 1.1 |
+| `flowchart_small` | 253.4 | 30.4 | 23.4 | -23% | **10.83x** | 19.6 / 8.2 | 97.0 / 7.7 | 89.5 / 4.6 |
+| `flowchart_medium` | 1079.4 | 149.6 | 112.3 | -25% | **9.61x** | 114.4 / 45.5 | 574.5 / 31.5 | 298.2 / 21.9 |
+| `flowchart_large` | 3774.5 | 700.5 | 509.3 | -27% | **7.41x** | 613.3 / 216.9 | 2234.1 / 146.0 | 1007.5 / 99.0 |
+| `flowchart_asymmetric_components` | 545.1 | 56.4 | 37.9 | -33% | **14.37x** | 31.1 / 9.9 | 294.0 / 17.1 | 164.3 / 7.0 |
+| `flowchart_backedges_subgraphs` | 1010.0 | 88.4 | 59.2 | -33% | **17.05x** | 42.7 / 13.8 | 521.3 / 35.3 | 241.3 / 9.6 |
+| `flowchart_component_packing` | 781.8 | 74.5 | 52.6 | -29% | **14.87x** | 46.1 / 15.2 | 436.9 / 23.5 | 235.4 / 9.1 |
+| `flowchart_direction_conflict` | 872.1 | 85.3 | 59.0 | -31% | **14.77x** | 41.6 / 15.2 | 460.2 / 28.6 | 259.8 / 10.0 |
+| `flowchart_fanout_returns` | 871.8 | 95.1 | 73.6 | -23% | **11.85x** | 50.0 / 15.8 | 401.6 / 36.7 | 323.3 / 10.8 |
+| `flowchart_fanout_returns_dagre_classic` | 522.9 | 92.2 | 68.3 | -26% | **7.66x** | 65.7 / 16.3 | 195.4 / 35.9 | 144.1 / 10.8 |
+| `flowchart_grid_feedback` | 1267.5 | 155.2 | 108.9 | -30% | **11.64x** | 40.3 / 13.4 | 700.7 / 74.4 | 426.7 / 17.1 |
+| `flowchart_label_collision` | 581.4 | 51.2 | 37.5 | -27% | **15.53x** | 29.1 / 11.6 | 213.8 / 14.3 | 245.7 / 8.5 |
+| `flowchart_lanes_crossfeed` | 951.6 | 71.5 | 56.8 | -21% | **16.75x** | 37.7 / 13.9 | 485.5 / 26.2 | 301.8 / 9.0 |
+| `flowchart_long_edge_labels` | 1463.4 | 80.0 | 55.4 | -31% | **26.41x** | 47.4 / 19.4 | 817.0 / 21.0 | 373.9 / 11.1 |
+| `flowchart_long_edge_labels_dagre_classic` | 819.9 | 77.5 | 56.9 | -27% | **14.40x** | 70.9 / 20.6 | 566.3 / 22.8 | 207.8 / 13.0 |
+| `flowchart_medium_dagre_classic` | 1528.9 | 157.3 | 116.5 | -26% | **13.13x** | 138.3 / 48.1 | 979.2 / 34.0 | 276.5 / 22.2 |
+| `flowchart_nested_clusters` | 913.1 | 97.7 | 59.0 | -40% | **15.48x** | 53.8 / 17.7 | 583.7 / 32.9 | 252.3 / 8.9 |
+| `flowchart_nested_clusters_dagre_classic` | 1010.9 | 95.2 | 62.5 | -34% | **16.18x** | 81.2 / 17.8 | 666.2 / 30.9 | 187.5 / 9.1 |
+| `flowchart_parallel_label_stack` | 620.7 | 51.9 | 36.6 | -30% | **16.97x** | 29.6 / 12.4 | 282.4 / 14.6 | 229.4 / 7.7 |
+| `flowchart_parallel_merges` | 772.1 | 85.1 | 59.8 | -30% | **12.91x** | 40.9 / 14.0 | 349.7 / 31.6 | 237.8 / 10.0 |
+| `flowchart_ports_heavy` | 1176.9 | 140.2 | 95.0 | -32% | **12.38x** | 65.2 / 26.0 | 629.0 / 54.7 | 468.4 / 16.3 |
+| `flowchart_ports_heavy_dagre_classic` | 652.5 | 136.6 | 96.0 | -30% | **6.80x** | 80.3 / 26.1 | 270.8 / 57.4 | 195.6 / 16.4 |
+| `flowchart_selfloop_bidi` | 902.6 | 81.7 | 56.9 | -30% | **15.87x** | 33.2 / 11.8 | 445.5 / 29.5 | 349.4 / 11.2 |
+| `flowchart_sparse_components` | 590.5 | 46.0 | 33.8 | -26% | **17.46x** | 34.3 / 11.2 | 314.2 / 13.1 | 160.7 / 6.8 |
+| `flowchart_svg_label_reuse` | 2054.7 | 394.6 | 278.8 | -29% | **7.37x** | 183.1 / 111.8 | 1262.5 / 117.0 | 581.4 / 35.1 |
+| `flowchart_weave` | 1883.5 | 110.2 | 75.5 | -31% | **24.95x** | 52.2 / 18.8 | 995.1 / 43.2 | 617.0 / 11.4 |
+| `flowchart_weave_dagre_classic` | 940.0 | 110.0 | 76.9 | -30% | **12.22x** | 68.7 / 19.2 | 448.0 / 42.7 | 189.4 / 11.3 |
+| `class_tiny` | 117.9 | 3.7 | 3.4 | -10% | **35.20x** | 4.7 / 0.7 | 30.1 / 1.2 | 42.7 / 0.8 |
+| `class_medium` | 687.6 | 104.7 | 55.6 | -47% | **12.36x** | 74.0 / 16.2 | 229.0 / 18.3 | 341.2 / 12.8 |
+| `class_large` | 3740.0 | 616.3 | 225.1 | -63% | **16.62x** | 256.6 / 68.0 | 1975.1 / 94.2 | 1352.2 / 43.8 |
+| `state_tiny` | 162.9 | 5.4 | 4.5 | -16% | **36.00x** | 6.9 / 0.8 | 40.1 / 2.2 | 60.5 / 1.1 |
+| `state_medium` | 581.2 | 43.1 | 29.8 | -31% | **19.50x** | 46.2 / 5.2 | 147.0 / 15.8 | 292.7 / 7.7 |
+| `sequence_tiny` | 52.0 | 5.0 | 3.7 | -27% | **14.16x** | 3.1 / 0.8 | 17.5 / 0.8 | 26.9 / 1.6 |
+| `sequence_medium` | 142.2 | 37.2 | 25.0 | -33% | **5.69x** | 19.7 / 9.8 | 46.6 / 4.7 | 59.7 / 8.8 |
+| `sequence_actor_only_control` | 44.7 | 4.0 | 3.0 | -25% | **14.66x** | 2.7 / 0.8 | 13.7 / 0.6 | 22.9 / 1.3 |
+| `sequence_block_repeat_low` | 82.6 | 6.9 | 5.0 | -27% | **16.44x** | 4.0 / 1.6 | 25.7 / 0.8 | 41.6 / 1.8 |
+| `sequence_block_repeat_medium` | 194.0 | 51.7 | 34.7 | -33% | **5.59x** | 26.8 / 13.9 | 77.9 / 7.0 | 76.2 / 12.0 |
+| `sequence_block_repeat_high` | 941.3 | 393.0 | 246.7 | -37% | **3.82x** | 196.1 / 102.5 | 434.9 / 52.8 | 261.5 / 87.0 |
+| `sequence_block_unique_high` | 937.7 | 380.5 | 261.4 | -31% | **3.59x** | 198.0 / 111.1 | 429.0 / 53.5 | 257.6 / 87.8 |
+| `er_medium` | 302.0 | 23.1 | 17.6 | -24% | **17.19x** | 13.8 / 5.3 | 121.5 / 6.3 | 146.8 / 4.9 |
+| `er_large` | 2489.0 | 280.1 | 187.1 | -33% | **13.31x** | 104.4 / 46.8 | 1343.7 / 79.7 | 986.0 / 37.7 |
+| `pie_medium` | 24.1 | 20.1 | 11.4 | -43% | **2.11x** | 3.1 / 2.3 | 6.7 / 3.8 | 13.1 / 4.8 |
+| `mindmap_medium` | 206.1 | 27.5 | 16.1 | -42% | **12.84x** | 13.3 / 2.3 | 93.1 / 7.1 | 76.7 / 5.5 |
+| `journey_medium` | 31.8 | 28.1 | 19.0 | -32% | **1.67x** | 3.4 / 2.8 | 10.9 / 5.6 | 14.2 / 7.3 |
+| `timeline_medium` | 35.6 | 22.6 | 12.6 | -44% | **2.82x** | 3.3 / 1.9 | 13.2 / 4.6 | 16.5 / 5.5 |
+| `gantt_medium` | 47.8 | 39.1 | 26.2 | -33% | **1.82x** | 8.6 / 8.6 | 12.2 / 11.0 | 15.8 / 5.0 |
+| `gitgraph_medium` | 41.0 | 23.0 | 14.1 | -39% | **2.91x** | 6.6 / 4.1 | 11.4 / 4.6 | 17.4 / 4.4 |
+| `sankey_medium` | 24.6 | 14.9 | 10.3 | -31% | **2.39x** | 4.2 / 1.9 | 7.8 / 5.0 | 10.5 / 2.2 |
+| `quadrant_medium` | 22.8 | 22.2 | 14.4 | -35% | **1.58x** | 6.2 / 5.4 | 5.8 / 3.8 | 9.0 / 4.1 |
+| `block_medium` | 52.0 | 8.0 | 6.5 | -19% | **8.03x** | 4.5 / 1.6 | 10.9 / 2.5 | 27.2 / 1.6 |
+| `xychart_medium` | 95.0 | 54.4 | 32.2 | -41% | **2.94x** | 11.1 / 5.0 | 29.3 / 11.7 | 44.5 / 13.0 |
+| `xychart_large` | 227.0 | 141.1 | 80.5 | -43% | **2.82x** | 31.7 / 18.0 | 59.3 / 26.2 | 123.9 / 34.1 |
+| `frontmatter_basic` | 166.0 | 6.8 | 5.6 | -18% | **29.52x** | 15.6 / 1.5 | 41.6 / 2.1 | 42.3 / 1.2 |
+| `frontmatter_deep_config` | 571.3 | 11.2 | 9.6 | -15% | **59.82x** | 341.1 / 5.6 | 51.1 / 2.1 | 46.2 / 1.2 |
+| `frontmatter_large_body` | 7463.1 | 1791.2 | 1272.3 | -29% | **5.87x** | 1121.3 / 581.4 | 4705.3 / 464.5 | 1461.7 / 199.1 |
+| `stress_balanced_tree_009` | 224.3 | 33.2 | 20.4 | -39% | **10.98x** | 17.8 / 3.9 | 123.8 / 8.6 | 80.6 / 6.8 |
+| `stress_class_dense_namespaces_generics_001` | 566.1 | 62.7 | 21.8 | -65% | **26.03x** | 30.5 / 7.4 | 282.8 / 7.8 | 207.3 / 5.2 |
+| **sum of parse** | 4695.1 | 2423.9 | 1809.2 | -25% | **2.60x** | | | |
+| **sum of layout** | 25663.0 | 2527.8 | 1933.7 | -24% | **13.27x** | | | |
+| **sum of render** | 14298.4 | 2126.7 | 1019.2 | -52% | **14.03x** | | | |
+| **sum of e2e** | 48260.5 | 7581.3 | 5039.1 | -34% | **9.58x** | | | |
+
+Reading the table:
+
+- Every case is faster than merman end to end, and every stage of every case is too. The closest are
+  the small chart kinds, where a render takes 10–30 µs and fixed per-diagram costs dominate: `quadrant`
+  1.58x, `journey` 1.67x, `gantt` 1.82x, `pie` 2.11x, `sankey` 2.39x.
+- The tightest stage is `gantt_medium` parse, at parity (8.6 µs both): it replays dayjs' strict
+  date parsing (read, re-format, compare) for every date and resolves `after` references in up to 11
+  scheduling passes, as mermaid v12 does; what is left is per-statement string and allocation work, not
+  an algorithmic difference. Before this pass six stages were behind merman (`class_large` parse 0.73x,
+  `stress_class_dense_namespaces_generics_001` parse 0.81x, `gantt_medium` parse 0.87x and layout 0.85x,
+  `journey_medium` render 0.89x, `quadrant_medium` layout 0.99x).
+- No case got slower (smallest gain: `class_tiny` −10%).
+
+### What changed (profile driven, output byte-identical)
+
+`pionc run --profile=cpu,alloc` on the corpus showed allocation and reference counting (`pion_alloc_uninit`,
+`pion_rc_dec`, `pion_destroy`) as the top self time, coming from short-lived strings: one `String` per SVG
+number (`fmt_coord`) and per escaped attribute (`xml_escape`), `slice(i, i + k) == "tok"` token tests in the
+parsers, six `replace` passes per label, per-call constant arrays (series palette, 30 class-relation
+operators, 29 dayjs tokens, d3 tick tables), `"g:r"` string map keys and per-pair scratch arrays in the
+Sugiyama crossing count. The pass writes numbers and escaped text straight into the pre-sized SVG
+builder, compares tokens in place, makes the tables static, skips work that cannot match (no `<` in a
+label, no `--`/`..` in a class line) and reuses scratch buffers: crossing positions of a high out-degree
+node are sorted (O(d log d)) instead of insertion-sorted, and the cluster-aware layer sort shares one
+per-group accumulator across layers, resetting only the groups a layer touched.
+
+| Stage (sum over 57 cases) | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| parse | 2423.9 µs | 1809.2 µs | −25.4% |
+| layout | 2527.8 µs | 1933.7 µs | −23.5% |
+| render | 2126.7 µs | 1019.2 µs | −52.1% |
+| e2e | 7581.3 µs | 5039.1 µs | −33.5% |
+
+Unchanged: 383/383 unit tests, 63/63 red-team tests and, byte for byte, 1,670 regression outputs: `render`,
+`render_with_options` (light and dark themes), canonical JSON and layout metrics of 1,662 input files (the
+audit corpora, the merman fixtures above, the `bench/gen_corpus.py` corpus and 1,600+ chart review and
+mutation inputs) plus the stdout of `bench_parse`, `bench_layout` and the audit `probe`; also a
+high-degree stress file (hubs of out-degree 20–400, 30 clusters fed by one node). Wasm32 output equals
+Native output on the same inputs. `wasm_smoke`: 504,642 B → 503,722 B (−920 B, −0.2%).
 
 ## Benchmarks (`Darwin arm64`, `scripts/bench_compare.py --warmup 1 --rounds 5`, SHA-256 verified)
 
