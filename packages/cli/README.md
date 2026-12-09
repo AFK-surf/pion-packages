@@ -181,9 +181,9 @@ node "$HOME/.pion/share/pion/pion_wasm_rt.mjs" /private/tmp/cli-smoke/smoke_rele
 
 ## Head-to-Head Benchmarks (`Darwin arm64`, `--warmup 1 --rounds 5`)
 
-Measured via `sh packages/cli/bench/run_bench.sh` using `scripts/bench_compare.py` (strictly interleaved rounds, mandatory byte-identical stdout SHA-256 verification across all implementations):
+Measured via `sh packages/cli/bench/run_bench.sh` using `scripts/bench_compare.py` (strictly interleaved rounds, mandatory byte-identical stdout SHA-256 verification across all implementations). Re-run for 0.2.0 on 2026-12-10 with `pionc` from `AFK-surf/pion@6d396f1`, cargo 1.100.1 and Go 1.27.3 on a shared host (load average 7–11 on 18 cores during the runs).
 
-- **Pion**: `packages/cli` (`pionc build --release`, precompiled `CompiledCommand`)
+- **Pion**: `packages/cli` 0.2.0 (`pionc build --release`, precompiled `CompiledCommand`)
 - **Rust**: `clap = "=4.5.32"` (`features = ["suggestions", "usage", "help", "error-context"]`, `cargo build --release`, using `try_get_matches_from_mut(&mut cmd)` with zero per-parse `Command::clone()` and structured `ContextKind::SuggestedArg` matching)
 - **Go**: `github.com/spf13/pflag v1.0.6` (`go build`)
 
@@ -191,9 +191,9 @@ Measured via `sh packages/cli/bench/run_bench.sh` using `scripts/bench_compare.p
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `rust_clap`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 182.972 | 165.857 | 189.389 | 3659.45 | 1.95 MiB | 7.21x |
-| `rust_clap` | 1318.488 | 1289.462 | 1410.804 | 26369.77 | 2.81 MiB | 1.00x (baseline) |
-| `go_pflag` | 360.676 | 258.459 | 407.668 | 7213.51 | 17.84 MiB | 3.66x |
+| `pion` | 163.891 | 160.962 | 166.064 | 3277.82 | 2.20 MiB | 5.14x |
+| `rust_clap` | 841.633 | 834.939 | 867.350 | 16832.66 | 3.25 MiB | 1.00x (baseline) |
+| `go_pflag` | 201.497 | 194.599 | 202.902 | 4029.94 | 12.62 MiB | 4.18x |
 
 _SHA-256 verified identical across all implementations and rounds: `77494c5de5dede8eafd6b0d39b6df2500dea64184b2685fb02b72be7c4ddeb36`._
 
@@ -201,9 +201,9 @@ _SHA-256 verified identical across all implementations and rounds: `77494c5de5de
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `rust_clap`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 14.085 | 11.652 | 17.057 | 140.85 | 4.78 MiB | 2.97x |
-| `rust_clap` | 41.769 | 40.426 | 53.805 | 417.69 | 45.55 MiB | 1.00x (baseline) |
-| `go_pflag` | 13.829 | 12.530 | 15.538 | 138.29 | 10.33 MiB | 3.02x |
+| `pion` | 8.896 | 8.686 | 9.390 | 88.96 | 5.47 MiB | 3.47x |
+| `rust_clap` | 30.847 | 30.336 | 34.007 | 308.47 | 45.89 MiB | 1.00x (baseline) |
+| `go_pflag` | 9.707 | 9.161 | 10.017 | 97.07 | 10.45 MiB | 3.18x |
 
 _SHA-256 verified identical across all implementations and rounds: `b83a9179ea608dbf1a8cfaab9274634be69bc0249e0da4a65b327edb524699c9`._
 
@@ -211,34 +211,35 @@ _SHA-256 verified identical across all implementations and rounds: `b83a9179ea60
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `rust_clap`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 62.663 | 59.457 | 64.428 | 3133.17 | 2.03 MiB | 6.34x |
-| `rust_clap` | 397.137 | 381.026 | 401.087 | 19856.85 | 2.95 MiB | 1.00x (baseline) |
+| `pion` | 51.241 | 50.887 | 51.735 | 2562.06 | 2.16 MiB | 5.92x |
+| `rust_clap` | 303.399 | 302.635 | 325.149 | 15169.94 | 3.41 MiB | 1.00x (baseline) |
 
 _SHA-256 verified identical across all implementations and rounds: `27bb597df1373cec45fce02623cc473dd3417a75b082e219db750b1b25dd96e4`._
 
 ### 0.1.0 → 0.2.0 on the same machine (Pion only)
 
-`bench_compare.py --warmup 2 --rounds 21`, both binaries built with `pionc build --release` from `AFK-surf/pion@6d396f1`, Darwin arm64. The host was shared and loaded during the run (load average 14–17 on 18 cores), so wall-clock medians move by several percent between runs; retired-instruction counts (`/usr/bin/time -l`, one run each, stable to ±0.3% across repeats) are reported next to them.
+`bench_compare.py --warmup 2 --rounds 21` (cold start: `--warmup 1 --rounds 9`), both versions built with `pionc build --release` from `AFK-surf/pion@6d396f1`. Retired instructions come from `/usr/bin/time -l` and are stable to ±0.3% across repeats, unlike wall time on the shared host.
 
-| Workload | 0.1.0 median (ms) | 0.2.0 median (ms) | Change | 0.1.0 instructions | 0.2.0 instructions | Change |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| W1 complex CLI × 50k | 222.470 | 216.700 | −2.6% (faster) | 3,907,342,147 | 4,062,452,519 | **+4.0%** |
-| W2 100k-arg batch | 12.588 | 12.412 | −1.4% (faster) | 76,934,979 | 78,197,821 | +1.6% |
-| W3 typo + help × 20k | 65.566 | 63.793 | −2.7% (faster) | 1,220,433,586 | 1,222,656,102 | +0.2% |
+| Workload | 0.1.0 median (ms) | 0.2.0 median (ms) | Wall time (+ = slower) | Instructions (+ = more) |
+| --- | ---: | ---: | ---: | ---: |
+| W1 complex CLI × 50k | 168.594 | 174.200 | +3.3% | +3.7% |
+| W2 100k-arg batch | 10.159 | 10.747 | +5.8% | +3.2% |
+| W3 typo + help × 20k | 53.443 | 53.583 | +0.3% | +0.2% |
+| W1 cold (build + parse per op × 50k) | 704.664 | 738.034 | +4.7% | +6.9% |
 
-Stdout SHA-256 is identical between versions on every workload. The W1 instruction growth comes from (a) the larger `Arg` / `ArgMatches` / `CompiledCommand` values (the stub-only Red commit, with no new logic, already added +1.8%), (b) the clap-style definition check on accessor misses (+0.3%), and (c) branch checks for the new settings in the token loop. 0.2 keeps rarely used settings in optional extension blocks and runs the new per-argument checks in a separate loop only when a command uses them; an earlier draft that called them inside the validation loop cost +11.9% instructions on W1.
+Stdout SHA-256 is identical between versions on every workload. The cost comes from (a) larger `Arg` / `ArgMatches` / `CompiledCommand` values (the stub-only Red commit, with no new logic, already cost +1.8% instructions on W1; every `Arg` builder copy now carries two more words, which is most of the cold-start cost), (b) the clap-style definition check on accessor misses (+0.3%), and (c) branch checks for the new settings in the token loop. 0.2 keeps rarely used settings in optional extension blocks, compiles commands without allocating empty ones, and runs the new per-argument checks in a separate loop only when a command uses them. Two earlier drafts were measurably worse and were reworked: calling those checks inside the validation loop cost +11.9% instructions on W1, and allocating empty extension blocks while compiling cost +27% on cold start.
 
 ### Cold-Start & Adversarial Complexity Benchmarks (`run_audit.sh bench`, `--warmup 1 --rounds 5`, SHA-256 gated)
 
-| Workload | Pion (Before Fix) | Pion (After Fix) | Rust `clap` (fair) | Speedup (vs `rust_clap`) |
-| --- | ---: | ---: | ---: | ---: |
-| W1 cold (build + parse × 50k) | 949 ms | 763.516 ms | 3872.762 ms | **5.07x** |
-| ADV 16k chained `.arg()` | 628 ms | 10.792 ms | 13.743 ms | **1.27x** |
-| ADV 16k chained `.subcommand()` | 691 ms | 10.358 ms | 12.569 ms | **1.21x** |
-| ADV 16k `.args(list)` + parse | 17.4 ms | 15.792 ms | 16.410 ms | **1.04x** |
-| ADV 3k options × 1k typos | 647 ms | 233.640 ms | 1620.184 ms | **6.93x** |
-| ADV 1 MB unknown flag | 11.5 ms | 14.775 ms | 136.869 ms | **9.26x** |
-| ADV 4 KB-name typo suggestion | 472 ms | 15.166 ms | 178.246 ms | **11.75x** |
+| Workload | Pion 0.2.0 | Rust `clap` (fair) | Speedup (vs `rust_clap`) |
+| --- | ---: | ---: | ---: |
+| W1 cold (build + parse × 50k) | 706.580 ms | 1727.509 ms | **2.44x** |
+| ADV 16k chained `.arg()` | 8.410 ms | 9.081 ms | **1.08x** |
+| ADV 16k chained `.subcommand()` | 7.522 ms | 8.998 ms | **1.20x** |
+| ADV 16k `.args(list)` + parse | 10.279 ms | 10.738 ms | **1.04x** |
+| ADV 3k options × 1k typos | 194.483 ms | 1212.328 ms | **6.23x** |
+| ADV 1 MB unknown flag | 13.680 ms | 126.341 ms | **9.24x** |
+| ADV 4 KB-name typo suggestion | 9.962 ms | 167.776 ms | **16.84x** |
 
 ### Semantic Divergences from `clap 4.5.32`
 
@@ -253,8 +254,8 @@ Stdout SHA-256 is identical between versions on every workload. The W1 instructi
 
 ### Honest Benchmark Notes & Scope Boundaries
 
-- **Why Pion is faster on W1–W3**: `CompiledCommand` precompiles the command tree once into O(1) ASCII short-flag `FixedArray[Int]` lookup tables and `Map` indices, and parses into flat per-argument state arrays. Even after removing `Command::clone()` from `clap` (`try_get_matches_from_mut`) and using structured `ContextKind::SuggestedArg`, Pion remains 7.21x faster on W1, 5.07x faster on W1 cold start, and 6.34x faster on W3.
-- **Builder & Typo Complexity**: Builders (`Command::arg`, `subcommand`, `alias`, `Arg::conflicts_with`, `requires`) append in amortized O(1) (32k chained `.arg()` completes in ~8 ms vs 3,292 ms previously), and typo suggestions use banded Damerau-Levenshtein DP (`O(n * max_dist)`) with length-difference pruning.
+- **Why Pion is faster on W1–W3**: `CompiledCommand` precompiles the command tree once into O(1) ASCII short-flag `FixedArray[Int]` lookup tables and `Map` indices, and parses into flat per-argument state arrays. Even after removing `Command::clone()` from `clap` (`try_get_matches_from_mut`) and using structured `ContextKind::SuggestedArg`, Pion 0.2.0 remains 5.13x faster on W1, 2.44x faster on W1 cold start, and 5.87x faster on W3.
+- **Builder & Typo Complexity**: Builders (`Command::arg`, `subcommand`, `alias`, `Arg::conflicts_with`, `requires`) append in amortized O(1) (16k chained `.arg()` calls take 8.4 ms), and typo suggestions use banded Damerau-Levenshtein DP (`O(n * max_dist)`) with length-difference pruning.
 - **Methodology parity notes**:
   - **W1 (`go_pflag`)**: `spf13/pflag` is a flag parser without a built-in subcommand router, so the Go harness uses a thin 5-level subcommand dispatch paired with two `pflag.FlagSet` instances (root + leaf).
   - **W2 (`rust_clap`)**: `clap::ArgAction::Count` stores a saturating `u8` (capped at 255), so to match the exact `30,000` `-v` count across 10,000 `-vvv` tokens, the Rust harness uses `ArgAction::Append` with `num_args(0).default_missing_value("1")` and `args_override_self(true)`.
