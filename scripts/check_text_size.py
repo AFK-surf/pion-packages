@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Binary size gate for the terminal packages (ansi, table, progress).
+"""Binary size gate for the terminal packages (ansi, table, progress, prompt).
 
 Builds each size probe with `$PIONC build --release` into a temporary
 directory and checks the size of its code section (`.text`, Mach-O
@@ -24,18 +24,38 @@ import tempfile
 # commit links to different sizes on different machines (the GitHub
 # ubuntu-latest runner's binaries are 0.5-1.6 KB larger than those of a
 # Debian 13 x86-64 host with the same compiler).
-#   macOS bounds: measured on Apple M5 Max, macOS 27, Xcode 27 linker: the
-#     approved budgets (table 40,000, bar and spinner 45,000) and, for
-#     paint + detect_level, the measurement (27,280) plus ~3%.
-#   Linux bounds: the Debian 13 host's measurement plus that probe's
-#     measured runner offset (ansi +1,516, table +515, bar +1,516, spinner
-#     +1,580), plus ~3%; the CI log prints the runner's own sizes.
-# All with the compiler pinned in .github/workflows/ci.yml (PION_REV).
+#   macOS bounds: measured on Apple M5 Max, macOS 27, Xcode 27 linker, plus ~2%.
+#   Linux bounds: the Debian 13 host's measurement plus that probe's measured
+#     runner offset (ansi +1,516, table +515, bar +1,516, spinner +1,580;
+#     prompt, not yet sampled on the runner, the largest of those, +1,580),
+#     plus ~2%; the CI log prints the runner's own sizes.
+# All with the compiler pinned in .github/workflows/ci.yml (PION_REV), measured
+# at pion@4dccb291 (macOS / Debian .text):
+#   ansi paint + detect_level 25,088 / 36,996; paint at 16 colors 18,272 / 23,603;
+#   table 32,032 / 38,067; bar 37,736 / 51,268; spinner 41,896 / 54,148;
+#   prompt Confirm 37,748 / 42,227, Input 52,720 / 56,691, Select + MultiSelect
+#   67,004 / 70,707.
 PROBES = [
-    ("packages/ansi/size", "paint + detect_level", 28100, 42200),
-    ("packages/table/size", "plain Table, natural width", 40000, 40200),
-    ("packages/progress/size_bar", "default Bar + Frame", 45000, 55500),
-    ("packages/progress/size_spinner", "default spinner + Frame", 45000, 58400),
+    ("packages/ansi/size", "paint + detect_level", 25590, 39290),
+    ("packages/ansi/size_paint16", "paint, 16 colors, fixed level", 18640, 25630),
+    ("packages/table/size", "plain Table, natural width", 32680, 39360),
+    ("packages/progress/size_bar", "default Bar + Frame", 38500, 53840),
+    ("packages/progress/size_spinner", "default spinner + Frame", 42740, 56850),
+    ("packages/prompt/size_confirm", "Confirm through run", 38510, 44690),
+    ("packages/prompt/size_input", "Input through run", 53780, 59440),
+    ("packages/prompt/size_lists", "Select + MultiSelect through run", 68350, 73740),
+]
+
+# Symbols a probe must not link: (probe, substrings of symbol names, why). Checked with
+# `nm`; a match fails the gate even when .text is under its bound.
+QUANTIZATION = ["fn_rgb_to_256", "fn_rgb_to_16", "fn_index256_to_16", "fn_ansi16_rgb"]
+# vt100's decoding of capability-probe replies (installed by `InputParser::probe` only).
+PROBE_REPLIES = ["fn_probe_replies", "m_InputParser__dcs", "m_InputParser__osc", "m_InputParser__private_report"]
+ABSENT = [
+    ("packages/ansi/size_paint16", QUANTIZATION, "a 16-color style must not link RGB / 256-color quantization"),
+    ("packages/prompt/size_confirm", ["LineEditor", "ListCore"] + QUANTIZATION + PROBE_REPLIES, "a Confirm must not link the line editor, the list widgets, quantization or probe-reply decoding"),
+    ("packages/prompt/size_input", ["ListCore"] + QUANTIZATION + PROBE_REPLIES, "an Input must not link the list widgets, quantization or probe-reply decoding"),
+    ("packages/prompt/size_lists", QUANTIZATION + PROBE_REPLIES, "the default theme must not link quantization; reading keys must not link probe-reply decoding"),
 ]
 
 
@@ -94,6 +114,11 @@ def measure(path):
     return text, ro, len(data)
 
 
+def linked_symbols(path):
+    r = subprocess.run(["nm", path], capture_output=True, text=True)
+    return [line.split()[-1] for line in r.stdout.splitlines() if line.split()]
+
+
 def main():
     report = "--report" in sys.argv[1:]
     pionc = os.environ.get("PIONC", "pionc")
@@ -118,6 +143,16 @@ def main():
             text, ro, size = measure(out)
             bound = mac_bound if sys.platform == "darwin" else linux_bound
             print("| `%s` | %s | %d | %d | %d | %d |" % (probe, what, text, ro, size, bound))
+            for aprobe, names, why in ABSENT:
+                if aprobe != probe:
+                    continue
+                syms = linked_symbols(out)
+                hits = sorted({n for n in names for sym in syms if n in sym})
+                if hits:
+                    print("::error title=unused code linked::%s links %s (%s)" % (probe, ", ".join(hits), why))
+                    fail = True
+                else:
+                    print("absent in `%s`: %s" % (probe, ", ".join(names)))
             if text > bound and not report:
                 where = "macOS arm64" if sys.platform == "darwin" else "Linux x86-64 (bounds measured on GitHub ubuntu-latest)"
                 print("::error title=.text over bound::%s: .text %d bytes > bound %d bytes (+%d, %.1f%%) on %s; "

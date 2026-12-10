@@ -7,10 +7,12 @@
 # - the graphemes-only program links the word / sentence tables (`const_w_blob` / `const_s_blob`) or lacks the
 #   grapheme table (`const_g_blob`), or adds more than SEG_PROBE_RODATA_MAX bytes over hello;
 # - the str_width-only program adds more than WIDTH_PROBE_RODATA_MAX bytes over hello.
+# Limits: the larger of the macOS arm64 (+4,818 / +6,930 B) and Linux x86-64 (+4,576 / +6,688 B) measurements
+# at pion@4dccb291, plus ~2%.
 set -eu
 PIONC="${PIONC:-pionc}"
-SEG_PROBE_RODATA_MAX=${SEG_PROBE_RODATA_MAX:-10240}
-WIDTH_PROBE_RODATA_MAX=${WIDTH_PROBE_RODATA_MAX:-8192}
+SEG_PROBE_RODATA_MAX=${SEG_PROBE_RODATA_MAX:-4915}
+WIDTH_PROBE_RODATA_MAX=${WIDTH_PROBE_RODATA_MAX:-7069}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
