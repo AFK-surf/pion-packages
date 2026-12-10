@@ -431,3 +431,9 @@ Developed at SunPro, a Sun Microsystems, Inc. business.
 Permission to use, copy, modify, and distribute this software is freely
 granted, provided that this notice is preserved.
 ```
+
+### `ansi`, `table` and `progress` test vectors (`packages/ansi/`, `packages/table/`, `packages/progress/`)
+
+- `packages/ansi/src/vectors_*_test.pion` record the calls and results of the test suites of ansi-regex 6.6.0, string-width 9.0.0, slice-ansi 10.0.1, wrap-ansi 10.0.2 and cli-truncate 6.2.0 (Copyright (c) Sindre Sorhus; slice-ansi also Copyright (c) DC), MIT. `packages/ansi/src/style_test.pion` adapts chalk 6.0.1 `test/chalk.js` and `packages/ansi/src/detect_test.pion` adapts supports-color 11.0.0 `test.js` (Copyright (c) Sindre Sorhus, MIT). The escape-sequence grammar in `packages/ansi/src/escape.pion` follows ansi-regex and `packages/ansi/src/wrap.pion` / `truncate.pion` port wrap-ansi and cli-truncate (MIT).
+- `packages/table/src/vectors_comfy_test.pion` holds scenarios transcribed from comfy-table `tests/all/*.rs` with comfy-table's output, and `packages/table/src/render.pion` / `split.pion` port its arrangement and line splitting; Copyright (c) 2019 Arne Beer, MIT. `packages/table/src/vectors_tabwriter_test.pion` records the output of Go's `text/tabwriter` (Copyright 2009 The Go Authors, [BSD-3-Clause](LICENSES/Go-BSD-3-Clause.txt)); `packages/table/src/tabwriter.pion` ports its column-block algorithm.
+- `packages/progress/src/progress_test.pion` adapts the unit tests of indicatif `src/format.rs`, `src/state.rs` and `src/style.rs`, `packages/progress/src/vectors_indicatif_test.pion` records indicatif's rendering, and the estimator, template parser, bar layout and rate limiter port indicatif; Copyright (c) 2017 Armin Ronacher, MIT. Template styles follow console's `Style::from_dotted_str` (Copyright (c) 2017 Armin Ronacher, MIT).
