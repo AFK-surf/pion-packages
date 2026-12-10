@@ -26,13 +26,13 @@ import tempfile
 # Debian 13 x86-64 host with the same compiler).
 #   macOS bounds: measured on Apple M5 Max, macOS 27, Xcode 27 linker: the
 #     approved budgets (table 40,000, bar and spinner 45,000) and, for
-#     paint + detect_level, the measurement (26,660) plus ~3%.
+#     paint + detect_level, the measurement (27,280) plus ~3%.
 #   Linux bounds: the Debian 13 host's measurement plus that probe's
 #     measured runner offset (ansi +1,516, table +515, bar +1,516, spinner
 #     +1,580), plus ~3%; the CI log prints the runner's own sizes.
 # All with the compiler pinned in .github/workflows/ci.yml (PION_REV).
 PROBES = [
-    ("packages/ansi/size", "paint + detect_level", 27500, 41500),
+    ("packages/ansi/size", "paint + detect_level", 28100, 42200),
     ("packages/table/size", "plain Table, natural width", 40000, 40200),
     ("packages/progress/size_bar", "default Bar + Frame", 45000, 55500),
     ("packages/progress/size_spinner", "default spinner + Frame", 45000, 58400),

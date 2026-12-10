@@ -44,7 +44,7 @@ bytes; only `paint_styled` links the escape-sequence state machine.
 | `detect_level(env)` | The color level to use (see *Color detection*) | supports-color `supportsColor`, termenv `EnvColorProfile` |
 | `strip(s)`, `tokens(s)`, `has_escapes(s)`, `sequence_end(s, i)` | Remove / split out escape sequences | strip-ansi, ansi-regex, console `AnsiCodeIterator` |
 | `split_lines(s)` | The lines of styled text: breaks at `\n` / `\r\n` outside escape sequences only; a sequence holding a raw line break is shown as text | — |
-| `map_text(s, f)` | Apply `f` to the text between escape sequences, keeping every sequence byte for byte (a sequence holding a line break goes to `f` as text) | — |
+| `map_text(s, f)` | Apply `f` to the text between style sequences, keeping each SGR / OSC 8 sequence byte for byte; any other sequence, or one holding a line break, goes to `f` as text | — |
 | `width(s, cjk?)` | Display width, escapes ignored | string-width, console `measure_text_width` |
 | `slice(s, start, end?)` | Columns `start..end`, styles reopened and closed | slice-ansi |
 | `truncate(s, max, ellipsis, position?, space?, prefer_space?)` | Cut to `max` columns | cli-truncate, console `truncate_str` |
@@ -88,9 +88,10 @@ border, never inherits or leaks a style. A property test over random styled
 text checks this on a `vt100::Terminal` for all seven functions, and a
 second one that `paint` and `paint_styled` give the same bytes for random
 plain text at every level (`review_test.pion`). At `NoColor`, or with a
-plain style, nothing is emitted (like chalk at level 0): `paint_styled`
-returns the text unchanged, `paint` the text with its controls made
-visible.
+plain style, no style is emitted (like chalk at level 0): `paint_styled`
+returns the text with only `split_lines`' line-safety applied (a sequence
+holding a raw line break shown as text, everything else unchanged), `paint`
+the text with its controls made visible.
 
 ### Color detection
 
@@ -179,17 +180,22 @@ ansi-regex vector.
   `Cell::styled_text` / `message_styled` / `prefix_styled`.
 - Any transformation that changes characters of text that may carry styles
   (Markdown escaping, making controls visible, expanding tabs) goes through
-  `map_text`, which applies it between the escape sequences only. A property
-  test checks that the sequences come out byte for byte. A sequence that
-  holds a raw line break is the exception: in line-oriented output it would
-  be cut in two, so `map_text` hands it to the transformation as text.
+  `map_text`, which applies it between the style sequences only. A property
+  test checks that SGR and OSC 8 sequences come out byte for byte. Any
+  other sequence — a cursor movement or erase, a title or clipboard OSC —
+  and a sequence holding a raw line break (which line-oriented output would
+  cut in two) go to the transformation as text, so the styled entry points
+  of `table` and `progress` show them instead of sending them.
 - Likewise, where styled text breaks into lines is decided in one place,
-  `split_lines`: only at `\n` / `\r\n` outside escape sequences, with a
+  one line iterator inside `ansi` (only it compares bytes with LF / CR), on
+  which `split_lines`, `reopen_lines` / `wrap`, `paint` and `paint_styled`
+  are built: breaks only at `\n` / `\r\n` outside escape sequences, with a
   sequence that holds a raw LF or CR (an OSC string may) shown as text, so
   no line ends inside a sequence and swallows what follows. `wrap`,
   `reopen_lines`, `paint_styled`, `table` cells and `progress` frames go
-  through it; a property test with such sequences checks every resulting
-  line on `vt100`.
+  through it. A property test with such sequences checks every resulting
+  line on `vt100`: it holds no CR / LF, draws exactly its own visible text
+  (nothing overwritten, nothing swallowed) and ends at the default pen.
 
 ### Width, slicing, truncation, wrapping
 
@@ -212,7 +218,7 @@ follows clap's rules and is not escape-aware, and `unicode_linebreak`'s UAX
 
 ## Tests
 
-`pionc test packages/ansi`: 68 tests. Red → Green: the tests were committed
+`pionc test packages/ansi`: 69 tests. Red → Green: the tests were committed
 first against stubs (45 of the first 49 failing), then the implementation;
 each review finding below got its failing test before the fix.
 
@@ -266,8 +272,8 @@ Native release, Wasm32 debug and Wasm32 release (`752 B`, `sha256
 
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
-| `paint` + `detect_level` | macOS arm64 | 26,660 | 4,222 | 90,064 |
-| `paint` + `detect_level` | Linux x86-64 | 38,708 | 4,768 | 70,536 |
+| `paint` + `detect_level` | macOS arm64 | 27,280 | 4,142 | 90,112 |
+| `paint` + `detect_level` | Linux x86-64 | 39,412 | 4,672 | 71,176 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
@@ -282,7 +288,8 @@ the CI log; bounds and where they were measured are in
 is 1,332 bytes of `sanitize` (plus 850 for its UTF-8 and Default_Ignorable
 checks), about 5.6 KB of color detection, 2.0 KB of color quantization,
 3.4 KB of style rendering (`components`, `color_params`, `paint` and its
-line handling), and the runtime and `main`
+line handling), 0.6 KB for the shared line iterator, and the runtime and
+`main`
 (6,076 bytes for `hello`). The 30,000-byte budget is met. `paint_styled`
 brings in the SGR / OSC 8 state machine (about 10 KB) only for programs
 that call it; `wrap`, `slice`, `truncate`, `link` and the full escape

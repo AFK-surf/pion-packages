@@ -79,8 +79,9 @@ use it with `render`, as a wrapped row is no longer one Markdown row.
 - **Styled text, explicitly.** `Cell::styled_text(text)` keeps escape
   sequences (colors, OSC 8 links): they are measured as zero width, lines
   are split and truncated escape-aware, tabs and controls are handled only
-  between the sequences (`ansi::map_text`; a sequence holding a raw line
-  break is shown as text), lines are split with `ansi::split_lines`, and
+  between the sequences (`ansi::map_text`: only SGR and OSC 8 sequences are
+  kept; a cursor movement, a title or a sequence holding a raw line break
+  is shown as text), lines are split with `ansi::split_lines`, and
   every line is made self-contained, so a style opened in a cell is closed before the border
   and reopened on the cell's next line. Text you did not write should not
   go through it (or go through `ansi::sanitize` first).

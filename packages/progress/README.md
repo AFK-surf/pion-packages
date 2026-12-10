@@ -71,8 +71,9 @@ becomes spaces up to the next multiple of 8 columns of the value (as in a
 `table` cell), and every other control character, ESC and line breaks
 included, is shown the way `ansi::sanitize` shows it, so a file name or a
 server message cannot move the cursor or break the frame. `message_styled` /
-`prefix_styled` keep escape sequences (making other controls visible and
-expanding tabs only between them, through `ansi::map_text`) and close
+`prefix_styled` keep SGR and OSC 8 sequences (making other controls and
+other sequences visible and expanding tabs only between them, through
+`ansi::map_text`) and close
 whatever the text leaves open; under a template style such a value is
 painted with `ansi::paint_styled`, which they register.
 
