@@ -219,7 +219,7 @@ follows clap's rules and is not escape-aware, and `unicode_linebreak`'s UAX
 
 ## Tests
 
-`pionc test packages/ansi`: 69 tests. Red → Green: the tests were committed
+`pionc test packages/ansi` runs them. Red → Green: the tests were committed
 first against stubs (45 of the first 49 failing), then the implementation;
 each review finding below got its failing test before the fix.
 
