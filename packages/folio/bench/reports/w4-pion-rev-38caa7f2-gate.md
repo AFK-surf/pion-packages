@@ -16,8 +16,8 @@
 | `thread_smoke` / `wasm_smoke` / `ct_ssa` / `red` | Linux `x86_64` + macOS `arm64` | **PASS** | `thread_smoke 17/17` (Linux & Mac); `wasm_smoke 153/153`; `ct_ssa_check.py` PASS; `check_folio_red.sh` PASS |
 | `pionc test --target wasm32 --only-pkg` | Linux `x86_64` | `8,597 / 8,598` | `154` pkgs: 9 Folio/image pkgs `865/865` PASS; pre-existing single fail in `texmath: security: deep nesting depth guard` (`deps_skipped=0`) |
 | Native SIMD & `0-FMA` audit | `x86_64` + `arm64` + `wasm32` | **PASS (`0-FMA`)** | Linux `folio-cli` (`3,421,256 B`): `11` SIMD syms (`7/7` req), `235` AVX2 `%ymm`, `0` FMA; Mac `folio-cli` (`3.0M`): `8` SIMD syms (`7/7` req), `822` NEON, `0` FMA; Wasm `0` `qfma/qfms` |
-| `pdf-worker.wasm` (Binaryen `125 -Oz`, ABI v1) | `wasm32` (Linux & Mac bit-identical) | **`2,079,490 B`** | Raw SHA `68e31589...` identical Linux/Mac; `-Oz` SHA `ae8ce359...`; GNU `gzip -9nc` `1,052,778 B` (`67.07%` of Rust `3,101,793 B` raw), CLI `brotli -q 11` `913,107 B` (`73.41%` of Rust), Node `brotli-11` `912,901 B`; `0` imports |
-| Manifest `201/201` Parity | Linux Native / Mac Native / Wasm32 | **`201 / 201` 0-diff** | `0` diffs across all 3 targets (`198` `ok` + `3` `error:open_failed:Decryption`), identical to `wasm32-simd128.tsv` |
+| `pdf-worker.wasm` (Binaryen `125 -Oz`, ABI v1) | `wasm32` (Linux & Mac bit-identical) | **`2,079,490 B`** (`67.04%` of Rust raw) | Raw SHA `68e31589...` identical Linux/Mac; `-Oz` SHA `ae8ce359...`; GNU `gzip -9nc` `1,052,778 B` (`70.69%` of Rust `1,489,246 B` gzip-9), CLI `brotli -q 11` `913,107 B` (`73.41%` of Rust), Node `brotli-11` `912,901 B`; `0` imports |
+| Manifest `201/201` Parity | vs `goldens/wasm32-simd128.tsv` (3 targets) | **`201 / 201` 0-diff** | Folio Linux Native / Mac Native / Wasm32 all byte-exact vs `wasm32-simd128.tsv` (`198` `ok` + `3` `Decryption`; pre-existing `57/201` Rust Native vs Wasm diff unchanged) |
 | Custom `638/638` Parity | Linux Native / Mac Native / Wasm32 | **0 Folio diffs (`0/638`)** | Wasm `616/616` match vs Rust `ci-pdf-worker.wasm`; Linux Native `502` Exact / `114` Diff vs Linux Rust; Mac Native `501` Exact / `115` Diff vs Mac Rust (`18/638` Rust cross-arch diffs); `10` partial + `12` encrypted |
 | `313` Custom Wasm32 Linear Memory | `wasm32` | **`313 / 313 <= Rust` @1024p0** | `@256px`: `14,177p` (`886.1 MiB`, `309/313 <= Rust`); `@1024px p0`: **`31,080p` (`1,942.5 MiB`, `313/313 <= Rust`, `fireworks` `277 -> 253p <= 261p`)**; `@1024px --all`: `31,733p` (`1,983.3 MiB`, `312/313`) |
 | Startup Breakdown (`vector_paths p0@256`) | Single-vCPU Wasm (`taskset -c 1`, `n=20`) | **`0.7211x` / `0.5749x` steady** | `default` (`compile 0.6392x`, `open 2.2995x`, `cold0 0.4599x`, `steady 0.7211x`); `--no-liftoff` (`compile 0.6382x`, `cold0 0.8400x`, `steady 0.5749x`) |
@@ -26,7 +26,7 @@
 | `308 ok` Custom `--no-liftoff` steady `@1024px` | Single-vCPU Wasm (`taskset -c 1`, `repeat=8`) | **`0.5486x`** mean (`0.5492x` med) | Folio faster `266/308`, W/T/L(5%) `249/20/39`; steady sum `13557.7` vs `16080.1 ms` (`0.8431x`), cold sum `231736.3` vs `214507.9 ms` |
 | Native `-O3` 46 + `image_ccit_4` (Linux `x86_64`) | vs Linux Rust `-O3` (`warmup=1, 5r×5rep`) | **`0.8386x`** (`27/46` <=1.0) | `#159` `0.9399x -> 0.8386x`; Exact 34: `0.8025x` (`21/34`); `image_ccit_4` `1.6894x -> 1.1922x`; `pattern_shading_type2_many` `2.0076x -> 0.9606x` |
 | Native `-O3` 46 + `image_ccit_4` (macOS `arm64`) | vs Mac Rust `-O3` (`warmup=1, 5r×5rep`) | **`1.0654x`** (`18/46` <=1.0) | `#159` `1.1759x -> 1.0654x`; Exact 34: **`1.0155x`** (near parity); `image_ccit_4` `1.5957x -> 1.0415x`; `image_jbig2_crash` `0.8288x` (beats Rust) |
-| Fresh Apple M5 Max 9-cell `folio_prof` | `--profile=cpu,alloc` + `rc` (`4750` samples) | **`strip_render` `#11` (`2.19%`)** | `user 59.7%`, `external 27.4%`; `ContentParser::read_instruction` replaced by `next_op` (`2.79%`, `#8`); Top 15 refreshed cleanly |
+| Fresh Apple M5 Max 9-cell `folio_prof` | `--profile=cpu,alloc` + `rc` (`4750` samples) | **`strip_render` `#11` (`2.19%`)** | `user 59.7%`, `external 27.4%`; `ContentParser::read_instruction` replaced by bitmask-classified `ContentParser::next_op` (`2.79%`, `#8`); Top 15 refreshed cleanly |
 
 ## 1. Toolchain, Repository Checks & Unit/Sanitizer Gates
 
@@ -39,23 +39,23 @@
 | Metric | `pdf-worker.wasm` (`38caa7f2`) | `#159` (`cd90f684`) | Locked Rust `ci-pdf-worker.wasm` (`2a1daba9`) | Folio / Rust Ratio |
 |---|---:|---:|---:|---:|
 | Raw `.wasm` (`PION_NO_WASM_OPT=1`) | SHA-256 `68e31589...` (Linux & Mac bit-identical) | — | — | `test_abi.mjs` PASS (raw) |
-| Binaryen `125 -Oz` (`pdf-worker.wasm`) | **`2,079,490` B** (`1.98 MiB`) | `2,084,129` B | `3,101,793` B (`2.96 MiB`) | **`0.6704x`** (`-1,022,303 B`, `-4,639 B` vs `#159`) |
+| Binaryen `125 -Oz` (`pdf-worker.wasm`) | **`2,079,490` B** (`1.98 MiB`) | `2,080,320` B | `3,101,793` B (`2.96 MiB`) | **`0.6704x`** (`-1,022,303 B`, `-830 B` vs `#159`) |
 | Final SHA-256 (`-Oz`) | `ae8ce35921b6ea8135adb808aa757af7aa265c198521ee29d7c91ce3e654fcc1` | — | `2a1daba9167998e79edbedc02dc53acd63093d1f48f012d578f2de1e0c004e80` | `test_abi.mjs` PASS (`-Oz`) |
-| GNU `gzip -9nc` | `1,052,778` B | `1,052,193` B | `1,489,246` B | **`0.7069x`** (`-436,468 B`) |
-| Node `zlib` `gzip-9` (host zlib) | `1,050,463` B | — | `1,488,844` B | **`0.7056x`** (`-438,381 B`) |
-| CLI `brotli -q 11` | **`913,107` B** | `915,436` B | `1,243,890` B | **`0.7341x`** (`-330,783 B`, `-2,329 B` vs `#159`) |
-| Node `zlib` `brotli-11` | `912,901` B | `914,686` B | `1,243,890` B | **`0.7339x`** (`-1,785 B` vs `#159`) |
-| Wasm `Code` section (id=10) | `1,012,997` B (`1,496` fns) | `1,004,158` B (`1,477` fns) | `1,916,695` B (`4,084` fns) | **`0.5285x`** code size |
-| Wasm `Data` section (id=11) | `1,061,860` B (`94` segs) | `1,075,375` B (`94` segs) | `1,178,033` B (`1,451` segs) | **`0.9014x`** (`-13,515 B` vs `#159`) |
+| GNU `gzip -9nc` | `1,052,778` B | `1,049,592` B | `1,489,246` B | **`0.7069x`** (`-436,468 B`, `+3,186 B` vs `#159`) |
+| Node `zlib` `gzip-9` (host zlib) | `1,050,463` B | `1,048,737` B | `1,488,844` B | **`0.7056x`** (`-438,381 B`) |
+| CLI `brotli -q 11` | **`913,107` B** | `909,865` B | `1,243,890` B | **`0.7341x`** (`-330,783 B`, `+3,242 B` vs `#159`) |
+| Node `zlib` `brotli-11` | `912,901` B | — | `1,243,890` B | **`0.7339x`** (`-330,989 B`) |
+| Wasm `Code` section (id=10) | `1,012,997` B (`1,496` fns) | `1,014,130` B (`1,485` fns) | `1,916,695` B (`4,084` fns) | **`0.5285x`** code size (`-1,133 B`, `+11` fns vs `#159`) |
+| Wasm `Data` section (id=11) | `1,061,860` B (`94` segs) | `1,061,590` B (`92` segs) | `1,178,033` B (`1,451` segs) | **`0.9014x`** (`+270 B`, `+2` segs vs `#159`) |
 | Imports / Exports / FMA (`qfma|qfms`) | **`0` / `11` / `0` FMA** | `0` / `11` / `0` | `0` / `7` / `0` FMA | Standalone host-free ABI v1 |
 
 > **Cross-host reproducibility check**: `PION_NO_WASM_OPT=1 pionc build --release --target wasm32 --wasm-plugin -o pdf-worker.raw.wasm packages/folio/worker` produced exact SHA-256 `68e31589a2fadf9a967e6ffac407e96b88bf66b59e56297e4855e1825b9732e8` independently on both Linux `x86_64` and macOS `arm64`.
 
 ## 3. Cross-Target Parity (`201` Manifest + `638` Custom)
 
-| Suite | Linux Native `-O3` vs Linux Rust `-O3` | macOS `arm64` Native `-O3` vs Mac Rust `-O3` | `wasm32` (`pdf-worker.wasm`) vs `ci-pdf-worker.wasm` | Folio Cross-Arch Diff |
+| Suite | Linux Native `-O3` (`201`: vs Wasm golden; `638`: vs Linux Rust `-O3`) | macOS `arm64` Native `-O3` (`201`: vs Wasm golden; `638`: vs Mac Rust `-O3`) | `wasm32` (`pdf-worker.wasm` vs Wasm golden / `ci-pdf-worker.wasm`) | Folio Cross-Arch Diff |
 |---|---|---|---|---|
-| Manifest `201` | **`201/201` exact (`0` diffs vs golden)** | **`201/201` exact (`0` diffs vs golden)** | **`201/201` exact (`0` diffs vs golden)** | **`0 / 201`** (`198 ok + 3 expected error:open_failed:Decryption`) |
+| Manifest `201` (vs `goldens/wasm32-simd128.tsv`) | **`201/201` exact (`0` diffs vs Wasm golden)** | **`201/201` exact (`0` diffs vs Wasm golden)** | **`201/201` exact (`0` diffs vs Wasm golden)** | **`0 / 201`** (`198 ok + 3 Decryption`; pre-existing `57/201` Rust Native vs Wasm golden diffs unchanged) |
 | Custom `638` (`ok=616`) | `502` Exact / `114` Diff | `501` Exact / `115` Diff | **`616 / 616` match (`0` diffs)** | **`0 / 638`** Folio Linux Native vs Mac Native (`0` regressions vs `#159`) |
 | Custom `partial:unsupported` (`10`) | `10` best-effort RGBA (`5 × 2`) | `10` best-effort RGBA (identical to Linux) | `10` `error:other` (ABI v1 parity with `#159`) | Native Linux/Mac agree `10/10` |
 | Custom `expected_error` (`12`) | `12 / 12` `Decryption` | `12 / 12` `Decryption` | `12 / 12` `Decryption` | `0 / 12` |
@@ -246,12 +246,12 @@
 | 10 | `stream_jpx_5` p0@1024 | `image-jpx` | `0` | `26.719` | `16.375` | **`1.5818x`** (`[1.4344, 1.7443]`) | `1.5976x` |
 
 - **`pdfjs_cmykjpeg` Mac vs Linux gap note**: Linux `4.665 vs 3.906 ms (1.4581x)`, Mac `1.419 vs 0.534 ms (2.6837x)`. Moving from Linux `x86_64` to Apple M5 Max speeds up Folio `3.29x` while LLVM/Clang-compiled Rust speeds up **`7.32x`** (a `4×` wider M5 Max scalar/SIMD advantage on YCbCr/CMYK decode).
-- **Key `#159` -> Track AY Native `-O3` wins**:
-  - `pattern_shading_type2_many`: Linux `2.0357x -> 0.9606x` (`19.209 -> 11.230 ms`, `-41.5%`, now beating Rust); Mac `2.3923x -> 1.2704x` (`9.571 -> 5.125 ms`, `-46.5%`).
-  - `image_ccit_3` / `image_ccit_4`: Linux `2.0667x -> 1.5116x` / `1.6894x -> 1.1922x`; Mac `1.7605x -> 1.1851x` / `1.5957x -> 1.0415x`.
-  - `image_jbig2_crash` / `image_jbig2_2`: Linux `1.9331x -> 1.3599x` / `1.8296x -> 1.2938x`; Mac `1.4268x -> 0.8288x` (beats Rust!) / `1.4971x -> 1.0313x`.
-  - `pdfjs_alphatrans`: Linux `1.0376x -> 0.7137x` (`4.633 -> 2.877 ms`).
-  - `font_truetype_7`: Linux `1.5175x -> 1.0780x`; `font_type1_10`: Linux `1.4442x -> 1.1830x`.
+- **Key `#159` -> Track AY Native `-O3` wins** (`#159` ratios per Table 5.2 `paired_med`):
+  - `pattern_shading_type2_many`: Linux `2.0076x -> 0.9606x` (`11.230` vs `12.679 ms`, now beating Rust); Mac `2.4159x -> 1.2704x` (`5.125` vs `4.006 ms`).
+  - `image_ccit_3` / `image_ccit_4`: Linux `2.0789x -> 1.5116x` / `1.6894x -> 1.1922x`; Mac `1.7656x -> 1.1851x` / `1.5957x -> 1.0415x`.
+  - `image_jbig2_crash` / `image_jbig2_2`: Linux `1.9701x -> 1.3599x` / `1.8328x -> 1.2938x`; Mac `1.4260x -> 0.8288x` (beats Rust!) / `1.4976x -> 1.0313x`.
+  - `pdfjs_alphatrans`: Linux `0.9575x -> 0.7137x` (`2.877` vs `4.791 ms`).
+  - `font_truetype_7`: Linux `1.5260x -> 1.0780x`; `font_type1_10`: Linux `1.4165x -> 1.1830x`.
 
 <details>
 <summary>Full Dual-Architecture 47-Cell Table (46 Manifest + image_ccit_4)</summary>
@@ -367,8 +367,8 @@
 | `path_rendering_16 p0@4096` | `5.502` | `60` | `451` (`19/121`) | `4.11` | `4,756` | `281.2` | `325,416` (`65,083/run`) | `55.42` | `60.5` |
 
 - **Hotspot Shift vs `#159` (`cd90f684`) & Track AK (`ef54fc95`)**:
-  - `strip_render`: `#9` (`2.51%`, `6/9`) -> **`#11` (`2.19%`, `6/9` cells)**.
-  - `ContentParser::read_instruction` (`#8` in `#159`): eliminated and replaced by LUT-dispatched `ContentParser::next_op` (`#8`, `2.79%`, `4/9`; note `path_rendering_16 p0@4096` has only `19` ex-`sha_block` user samples because CLI `sha_block` dominates `121/140` user samples).
+  - `strip_render`: `#9` (`2.51%`, `7/9`) -> **`#11` (`2.19%`, `6/9` cells)**.
+  - `ContentParser::read_instruction` (`#8` in `#159`): eliminated and replaced by bitmask-classified `ContentParser::next_op` (`#8`, `2.79%`, `4/9`; note `path_rendering_16 p0@4096` has only `19` ex-`sha_block` user samples because CLI `sha_block` dominates `121/140` user samples).
   - `decode_hex_prefix` (`1.25%`, `#22`), `Fine::row_mask` (`1.48%`, `#20`), `Fine::run_cmd_words` (`0.54%`, `#44`), `horizontal_rgb_row` (`1.65%`, `#17`), and `inverse_v_rows` (`1.62%`, `#18`) all dropped out of the Top 15.
   - **Remaining primary targets**: `ImagePaint::fill_bilinear_skew_repeat_unmasked` (`#1`, `9.05%`, `81.41%` of `pattern_tiling_nested`), `composite_alpha_normal_impl` (`#2`, `5.50%`), `eval_lut4_17_tri` (`#3`, `4.61%`), nearest image samplers (`#4`, `#12`, `#14`, `#15`), `Tiles::sort_tiles` (`#6`, `3.54%`), and high RC/alloc counts in `font_type1_10` (`46,054 allocs` & `435,706 rc_ops` per run) and `integration_coat_of_arms` (`434,196 rc_ops` per run).
 
