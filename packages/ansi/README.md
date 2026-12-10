@@ -33,19 +33,20 @@ bytes; only `paint_styled` links the escape-sequence state machine.
 
 | Function | What it does | Counterpart |
 | --- | --- | --- |
-| `Color` = `Default`, `Ansi(0..15)`, `Indexed(0..255)`, `Rgb(r, g, b)` | A color | anstyle `Color`, lipgloss `Color` |
+| `Color` = `Default`, `Ansi(0..15)`, `Color::indexed(0..255)`, `Color::rgb(r, g, b)`; `Indexed(p)` / `Rgb(c)` match with `p.index()`, `c.r()` `c.g()` `c.b()` | A color. `indexed` and `rgb` work out the nearer palette and basic color when the color is made, so only programs that build one link the quantization | anstyle `Color`, lipgloss `Color` |
 | `ColorLevel` = `NoColor`, `Ansi16`, `Ansi256`, `TrueColor`; `.enabled()` | What a stream can show | supports-color levels 0..3, termenv `Profile` |
 | `Style::new()`, `.fg(c)` `.bg(c)` `.underline_color(c)` `.bold()` `.dim()` `.italic()` `.underline()` `.blink()` `.reverse()` `.hidden()` `.strike()`, `.is_plain()` | Build a style | anstyle `Style`, lipgloss `NewStyle()` |
 | `Style::prefix(level)`, `Style::suffix(level)` | The bytes that switch the style on / off | anstyle `render()` / `render_reset()` |
 | `paint(style, text, level)` | Plain `text` in `style`; controls other than `\n` / `\r\n` / `\t` shown as `sanitize` shows them | chalk `chalk.red(text)`, lipgloss `Render` |
 | `paint_styled(style, text, level)` | `text` that may contain SGR / OSC 8 sequences in `style` (see *Nesting*) | chalk `chalk.red(text)` around colored text |
-| `Color::downgrade(level)`, `rgb_to_256`, `rgb_to_16`, `index256_to_16`, `index256_to_rgb` | Color quantization (shared with `cellbuf`) | termenv `Profile.Convert`, anstyle-lossy |
+| `Color::downgrade(level)`, `rgb_to_256`, `rgb_to_16`, `index256_to_16`, `index256_to_rgb` | Color quantization (shared with `cellbuf`); `downgrade` only reads what `indexed` / `rgb` worked out | termenv `Profile.Convert`, anstyle-lossy |
 | `ColorEnv::from_lookup(is_tty, argv, lookup)`, `ColorEnv::new(is_tty)`, `.var(name, value)`, `.args(argv)`, `.windows(build, vt_enabled)`, `.windows_version(os_version, vt_enabled)`; `color_env_vars()` | What color detection reads: `lookup` is called for the variables in `color_env_vars()` (e.g. `fn(k) { env_get(w, k) }`); `windows_version` takes `std/os`'s `os::os_version` string (`"10.0.19045"`) | — |
 | `detect_level(env)` | The color level to use (see *Color detection*) | supports-color `supportsColor`, termenv `EnvColorProfile` |
 | `strip(s)`, `tokens(s)`, `has_escapes(s)`, `sequence_end(s, i)` | Remove / split out escape sequences | strip-ansi, ansi-regex, console `AnsiCodeIterator` |
+| `strip_styles(s)` | Remove only the style sequences — SGR and OSC 8 without a line break inside, exactly what `map_text` / `paint_styled` keep (one shared test) — other sequences stay as text; lighter than `strip`, which links the whole escape grammar | — |
 | `split_lines(s)` | The lines of styled text: breaks at `\n` / `\r\n` outside escape sequences only; a sequence holding a raw line break is shown as text | — |
 | `map_text(s, f)` | Apply `f` to the text between style sequences, keeping each SGR / OSC 8 sequence byte for byte; any other sequence, or one holding a line break, goes to `f` as text | — |
-| `width(s, cjk?)` | Display width, escapes ignored | string-width, console `measure_text_width` |
+| `width(s, cjk?)` | Display width, escapes ignored, per grapheme cluster (what a terminal draws) | string-width, console `measure_text_width` |
 | `slice(s, start, end?)` | Columns `start..end`, styles reopened and closed | slice-ansi |
 | `truncate(s, max, ellipsis, position?, space?, prefer_space?)` | Cut to `max` columns | cli-truncate, console `truncate_str` |
 | `wrap(s, width, hard?, trim?, word_wrap?)` | Wrap to `width` columns | wrap-ansi, reflow `wordwrap` |
@@ -218,7 +219,7 @@ follows clap's rules and is not escape-aware, and `unicode_linebreak`'s UAX
 
 ## Tests
 
-`pionc test packages/ansi`: 69 tests. Red → Green: the tests were committed
+`pionc test packages/ansi` runs them. Red → Green: the tests were committed
 first against stubs (45 of the first 49 failing), then the implementation;
 each review finding below got its failing test before the fix.
 
@@ -246,12 +247,17 @@ differ; our output must also leave the default pen (every line closes what
 it opened). Pinned lists in `src/upstream_test.pion` name the vectors that are
 not compared, so neither list can grow:
 
-- **Width policy** (string-width 73 / 539, slice 46, wrap 1, truncate 0):
-  string-width measures some clusters differently from `unicode_width`
-  (Unicode 17 vs 16 tables — Kirat Rai —, its Hangul syllable-block rule,
-  stray emoji modifiers as swatches, lone regional indicators as 2,
-  prepended concatenation marks). The width policy belongs to
-  `unicode_width`; see the report.
+- **Width policy** (string-width 64 / 539, slice 24 skipped + 12 compared
+  and pinned, wrap 1, truncate 0): `width` counts each extended grapheme
+  cluster at its `unicode_width::grapheme_width` (at most 2), the way a
+  terminal and `vt100` draw it; string-width sums inside some clusters
+  (Devanagari conjuncts, an emoji modifier after a non-emoji base, prepended
+  concatenation marks) and measures others differently (Unicode 17 vs 16
+  tables — Kirat Rai —, lone regional indicators as 2). slice-ansi also cuts
+  a Hangul jamo sequence (`ᄀ가`) between its code points, which UAX #29
+  keeps together. Until 0.2.0 `width` summed per scalar
+  (`unicode_width::str_width`) and could disagree with what it draws, e.g.
+  a flag followed by ZWJ and an emoji measured 2 where 4 columns are drawn.
 - **Escape grammar** (slice 10, wrap 9): slice-ansi swallows malformed
   sequences (an unterminated OSC 8, a CSI without its final byte) that
   ansi-regex leaves as text; wrap-ansi knows only CSI and 7-bit OSC, so for
@@ -268,32 +274,60 @@ Native release, Wasm32 debug and Wasm32 release (`752 B`, `sha256
 
 ## Size
 
-`size/` is the smallest real use: `detect_level` plus one `paint`.
+`size/` is the smallest real use: `detect_level` plus one `paint`; `size_paint16/` is one
+`paint` with a 16-color style at a fixed level (no detection).
 
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
-| `paint` + `detect_level` | macOS arm64 | 27,280 | 4,142 | 90,112 |
-| `paint` + `detect_level` | Linux x86-64 | 39,412 | 4,672 | 71,176 |
+| `paint` + `detect_level` | macOS arm64 | 25,088 (0.1.0: 27,280) | 4,086 | 73,088 |
+| `paint` + `detect_level` | Linux x86-64 | 36,996 (0.1.0: 39,412) | 4,640 | 68,208 |
+| `paint`, 16 colors | macOS arm64 | 18,272 (0.1.0: 20,456) | 1,446 | 71,656 |
+| `paint`, 16 colors | Linux x86-64 | 23,603 (0.1.0: 25,955) | 1,888 | 42,616 |
 
-Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
+Release builds with the pinned compiler (`pion@4dccb291`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
-is the whole executable. An empty `hello` program is 6,076 / 652 / 51,600
+is the whole executable. An empty `hello` program is 6,076 / 652 / 51,784
 bytes on macOS arm64. The Linux numbers are from a Debian 13 x86-64 host;
 the GitHub `ubuntu-latest` runner, where CI builds the probes and fails
 when `.text` exceeds its bound, links 0.5–1.6 KB more (its sizes are in
 the CI log; bounds and where they were measured are in
-`scripts/check_text_size.py`).
+`scripts/check_text_size.py`). The gate also fails if `size_paint16` links
+any of the quantization functions. The 0.1.0 numbers are with `pion@38caa7f`;
+that compiler links 0.2.0 to 24,960 / 36,916 (`paint` + `detect_level`) and
+18,136 / 23,459 (16 colors) bytes of `.text` (macOS / Linux).
 
-`paint` takes plain text, so it links no escape parser: on macOS the probe
-is 1,332 bytes of `sanitize` (plus 850 for its UTF-8 and Default_Ignorable
-checks), about 5.6 KB of color detection, 2.0 KB of color quantization,
-3.4 KB of style rendering (`components`, `color_params`, `paint` and its
-line handling), 0.6 KB for the shared line iterator, and the runtime and
-`main`
-(6,076 bytes for `hello`). The 30,000-byte budget is met. `paint_styled`
-brings in the SGR / OSC 8 state machine (about 10 KB) only for programs
-that call it; `wrap`, `slice`, `truncate`, `link` and the full escape
-grammar are likewise linked only when used.
+`paint` takes plain text, so it links no escape parser: on macOS the
+`paint` + `detect_level` probe is 1,332 bytes of `sanitize` (plus 850 for
+its UTF-8 and Default_Ignorable checks), about 5.6 KB of color detection,
+about 3.0 KB of style rendering (`Style::prefix` / `suffix`, which write the
+escape bytes directly, and `paint`), 0.6 KB for the shared line iterator, and the runtime
+and `main` (6,076 bytes for `hello`). Color quantization (about 1.8 KB) is
+linked only by `Color::indexed` / `Color::rgb`. `paint_styled` brings in the
+SGR / OSC 8 state machine (about 10 KB) only for programs that call it;
+`wrap`, `slice`, `truncate`, `link` and the full escape grammar are likewise
+linked only when used.
+
+## From 0.1.0 to 0.2.0
+
+0.2.0 makes the 256-color / RGB quantization cost nothing in programs that only use the
+16 basic colors: a 256-color or RGB color is now made by a constructor, which works out
+its lower-level forms once.
+
+| 0.1.0 | 0.2.0 |
+| --- | --- |
+| `Color::Indexed(i)` | `Color::indexed(i)` (`i` clamped to `0..255`) |
+| `Color::Rgb(r, g, b)` | `Color::rgb(r, g, b)` (channels clamped to `0..255`) |
+| `match c { Indexed(i) => ... }` | `Indexed(p) => p.index()` |
+| `match c { Rgb(r, g, b) => ... }` | `Rgb(c) => c.r(), c.g(), c.b()` |
+
+`Color::Indexed(...)` / `Color::Rgb(...)` written by hand no longer compile (`Palette` and
+`Rgb24` have private fields), so no color can skip the work and silently show unconverted
+at a lower level. Two colors built from out-of-range channels that clamp to the same value
+are now equal (0.1.0 kept the raw numbers and clamped when rendering). Output is byte for
+byte the same as 0.1.0 at every level (`strip_styles_test.pion` checks every palette index
+and an RGB grid against the 0.1.0 formulas). New: `strip_styles`. `width` now counts per grapheme cluster (it summed per scalar), so it
+gives the columns the text takes on a terminal; text whose clusters join across scalars
+(ZWJ after a flag, conjuncts, an emoji modifier after a letter) measures differently.
 
 ## Benchmarks
 
