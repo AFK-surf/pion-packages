@@ -236,9 +236,9 @@ default `Bar::spinner`.
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
 | default bar + `Frame` | macOS arm64 | 35,724 | 90,246 | 175,416 |
-| default spinner + `Frame` | macOS arm64 | 38,504 | 90,470 | 175,808 |
+| default spinner + `Frame` | macOS arm64 | 38,564 | 90,470 | 175,808 |
 | default bar + `Frame` | Linux x86-64 | 46,964 | 90,880 | 168,824 |
-| default spinner + `Frame` | Linux x86-64 | 49,780 | 91,104 | 172,240 |
+| default spinner + `Frame` | Linux x86-64 | 49,844 | 91,104 | 172,312 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
