@@ -1,5 +1,7 @@
 # `cli_lex` — command-line lexer (lexopt for Pion)
 
+To only split words, use `cli_lex`; for fixed options and one level of subcommands declared once (help, usage errors, env fallbacks), use [`argp`](../argp); for nested subcommands, constraints between arguments, completion or doc generation, use [`cli`](../cli).
+
 Pure Pion, zero dependencies, zero `World`. Returns the options and values of a command line one at a time, the way Rust's [lexopt](https://github.com/blyxxyz/lexopt) does: nothing is declared ahead, the program asks for a value when an option takes one. It also holds the token rules (`--name=value`, `-abc`, `-ovalue`, negative numbers, invalid UTF-8) that the `cli` package builds on, so there is one copy of them.
 
 A small program's whole argument handling costs about 3.6 KB of `cli_lex` code (`size/lex`: `--name`, `-n`, `-v`, a positional, `--help`, errors through `?`); the whole program has 7.0 KB more code and data than the same program without argument parsing on Linux x86-64 (10.4 KB on macOS ARM64) (`size/check_size.py`, run by CI).

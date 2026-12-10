@@ -174,6 +174,7 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `cli` | 对抗：16k 链式 `.arg()` | — | 8.410 ms | 9.081 ms (`rust_clap`) | **1.08x** | — | — |
 | `cli` | 对抗：4 KB 名称拼写建议 | — | 9.962 ms | 167.776 ms (`rust_clap`) | **16.84x** | — | — |
 | `cli_lex` | 逐个切分 20,000 条命令行 × 20（选项取值、短选项簇、`--`、`=`） | 400,000 lines | 202.643 ms | 277.531 ms (`rust_lexopt` 0.3.2) | **1.37x** | 17.02 MiB | 9.75 MiB |
+| `argp` | 解析 20,000 条命令行 × 20（每次迭代都现建声明再解析一行，即一个程序一次运行做的事；Go 每行新建 `FlagSet`、pico-args 每行新建 `Arguments`。声明：`--name`、`--count` Int、`--verbose`、可重复 `--tag`、位置参数；约 1/8 为用法错误） | 400,000 lines | 470.563 ms | **208.899 ms** (`rust_pico_args` 0.5.0) | 0.44x（对 Go `flag` 1,031.938 ms 为 2.19x） | 12.29 MiB | 12.00 MiB |
 | `sql` | W1 复杂生产 PostgreSQL 解析（10 条 × 2,000） | 4,828,000 B（20,000 ops） | 136.493 ms | 1190.852 ms (`rust_sqlparser`) | **8.72x** | **2.56 MiB** | 3.33 MiB |
 | `sql` | W2 大 SQL 脚本分词（10 × 969.6 KB） | 9,696,000 B | 100.063 ms | 794.741 ms (`rust_sqlparser`) | **7.94x** | **23.47 MiB** | 38.66 MiB |
 | `sql` | W3 解析 → `to_sql()` → 重解析 + 结构化 `stmt_eq` 往返 | 2,414,000 B（10,000 ops） | 161.034 ms | 1172.362 ms (`rust_sqlparser`) | **7.28x** | **2.81 MiB** | 3.61 MiB |
