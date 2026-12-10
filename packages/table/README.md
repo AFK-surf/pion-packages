@@ -27,6 +27,11 @@ let t = table::Table::new([
 io_println(w, t.render_fit(level, cols))                           // or t.render(level): natural width
 ```
 
+`render` / `render_fit` return the lines joined by `\n` without a trailing newline, so
+print them with `io_println` (or add the `\n` yourself). `add_row` takes plain text: a
+pre-colored string shows its escape sequences as text (`\x1b[34m`); color a cell with
+`Cell::new(text).style(s)`, or keep its own SGR / OSC 8 with `Cell::styled_text`.
+
 ## API
 
 | Item | What it does | Counterpart |

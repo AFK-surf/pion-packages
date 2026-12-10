@@ -42,10 +42,10 @@ bytes ──InputParser──▶ InputEvent ──prompt.handle──▶ Outcome
 | `Input::new(message, default?, placeholder?, initial?, validate?, history?, completer?, theme?)` → `Outcome[String]` | free text; empty answer takes `default`; `validate` returning `Err(msg)` keeps the prompt open with `msg` under it | dialoguer `Input`, inquire `Text`, huh `Input`, survey `Input` |
 | `Password::new(message, mask?, reveal~=false, confirm?, validate?, theme?)` → `Outcome[String]` | hidden unless a non-empty `mask` (`"*"`) or `reveal`; `confirm` asks again with that message | dialoguer `Password`, inquire `Password` + `PasswordDisplayMode`, survey `Password` |
 | `Confirm::new(message, default?, theme?)` → `Outcome[Bool]` | `[Y/n]`; `y` / `n` answer at once, Enter takes the default | dialoguer `Confirm`, inquire `Confirm`, huh `Confirm` |
-| `Select::new(message, options, default?, height~=7, filter~=true, help?, theme?)` → `Outcome[Int]` · `Select::new_styled(...)` (same parameters) | one option index; `new_styled` options may carry SGR / OSC 8 styles (kept; everything else shown), filtered and summarized without them | dialoguer `Select` / `FuzzySelect`, inquire `Select`, huh `Select` |
-| `MultiSelect::new(message, options, defaults?, cursor~=0, height~=7, filter~=true, keep_filter~=true, min~=0, max?, help?, theme?)` → `Outcome[Array[Int]]` · `MultiSelect::new_styled(...)` | sorted option indices; `new_styled` as for `Select` | dialoguer `MultiSelect`, inquire `MultiSelect`, huh `MultiSelect` |
+| `Select::new(message, options, default?, height~=7, filter~=true, help?, theme?)` → `Outcome[Int]` | one option index | dialoguer `Select` / `FuzzySelect`, inquire `Select`, huh `Select` |
+| `MultiSelect::new(message, options, defaults?, cursor~=0, height~=7, filter~=true, keep_filter~=true, min~=0, max?, help?, theme?)` → `Outcome[Array[Int]]` | sorted option indices | dialoguer `MultiSelect`, inquire `MultiSelect`, huh `MultiSelect` |
 | `X::handle(ev)` · `X::render(width, rows~=0)` · `X::summary()` · `X::parse_line(line)` · `X::run(read, write, size, queue?)` | on every prompt | |
-| `fuzzy_score(query, text) -> Option[Int]` | the filter's scorer: in-order subsequence, ASCII case-insensitive, escape sequences in `text` ignored | inquire default scorer, dialoguer `FuzzySelect` |
+| `fuzzy_score(query, text) -> Option[Int]` | the filter's scorer: in-order subsequence, ASCII case-insensitive; `text` is matched as shown, without its SGR and OSC 8 sequences, the query as typed | inquire default scorer, dialoguer `FuzzySelect` |
 | `parse_confirm(line, default?)` · `parse_select(line, options, default?)` · `parse_multi_select(line, options, defaults?, min~=0, max?)` | non-interactive answers | survey / huh accessible mode |
 | `drive(handle, render : (Int, Int) -> Frame, summary, read, write, size, queue?)` | the generic read–handle–draw loop; `render` gets columns and rows | dialoguer `interact_on`, inquire `prompt_with_backend` |
 | `KeyQueue::new()` · `pending()` | decoded keys not used yet; share one between prompts that run back to back | — |
@@ -90,7 +90,7 @@ bytes ──InputParser──▶ InputEvent ──prompt.handle──▶ Outcome
 - **Every line fits the width.** Messages, options and help are cut at the last grapheme that fits; a wide character never straddles the edge; widths below 1 count as 1, above 65535 as 65535. The `? message ` header takes at most half the line (or all but 20 columns on lines wider than 40), so a long message never leaves the input without room.
 - **Drawing work is bounded by the width.** A line stops at the first grapheme that does not fit; at most 64 bytes of one grapheme cluster are drawn (a base with thousands of combining marks shows as the base with the first marks) and at most 64 zero-width clusters per line. Finding where a cluster ends still reads the whole cluster.
 - **Lists show a window, and fit the screen.** `Select` and `MultiSelect` show at most `height` options (1..10000) and scroll the window with the cursor. `render(width, rows=n)` (which `drive` calls with the terminal's rows) lays the frame out for `n` rows: the header first, then the highlighted option, then a pending `MultiSelect` error, then the help line, then the other options; the window shrinks to what is left. On a 2-row screen a pending error takes the place of the options; `Input` / `Password` drop their error line on a 1-row screen. The renderer still cuts any taller frame to the rows around its cursor.
-- **Tabs in option labels** expand to 8-column stops; in the editor a tab is shown as `^I`.
+- **Tabs in option labels** expand to 8-column stops; in the editor a tab is shown as `\x09`.
 - **Width changes.** `drive` asks `size()` before every frame. Frames are drawn on the assumption that the terminal does not reflow old lines on resize (xterm, `vt100::Terminal`); since no frame line is wider than the old width, a terminal that does reflow only differs when the window gets narrower than a line already on screen.
 
 ## Non-interactive use
@@ -173,17 +173,17 @@ Everything a prompt shows that came from the caller (messages, option labels, de
 
 - C0 controls and DEL, and every byte that is not valid UTF-8, are shown as `\xHH` (`ESC` → `\x1b`, `CR` → `\x0d`, a tab in the line editor → `\x09`); C1 controls, the bidirectional formatting characters (U+061C, U+200E/F, U+202A–U+202E, U+2066–U+2069), U+2028 / U+2029 and the invisible Default_Ignorable code points (U+00AD, U+034F, U+17B4–17B5, U+180E, U+200B, U+2060–U+206F, U+FEFF, U+FFF0–FFF8, U+1BCA0–1BCA3, U+1D173–1D17A, U+E0000–E0FFF) as `\u{h}`, so `admin` and `ad\u{200b}min` look different. Kept, because text needs them: ZWNJ / ZWJ, variation selectors, Hangul fillers, tag characters inside an emoji flag sequence.
 - Option labels expand tabs to 8-column stops (they are made safe once, when the prompt is built, with their tabs kept); everywhere else a tab is shown as `\x09`.
-- `*_styled` options keep their SGR and OSC 8 sequences (`ansi::map_text`), are cut with `ansi::slice` (which closes what the label opened), and are filtered and summarized as their text without those sequences (`ansi::strip_styles`).
+- Option labels are plain text: an escape sequence in one is shown, never sent (to set apart an option, write it in the label, e.g. `v2.0.0 (current)`). The filter matches a label as shown, except that SGR and OSC 8 sequences are left out of the match (inquire's scorer does the same).
 - Widths are measured on the sanitized text, grapheme by grapheme, the way `vt100::Terminal` draws it (`v020_test.pion` checks it on 3000 random texts).
 - Text that becomes data — the line being edited, history, completions, pastes — is first made well-formed UTF-8 (ill-formed sequences become U+FFFD), and the line editor keeps every offset on a grapheme boundary (the seeded property test in `review_test.pion`).
 
-Apart from the renderer's own cursor-movement and erase sequences and the theme's `ansi::Style` sequences, nothing that reaches the terminal is an escape sequence. Bracketed paste is literal: a pasted CR, LF or escape sequence becomes text in the line, never a key.
+Apart from the renderer's own cursor-movement, erase, cursor-visibility and bracketed-paste sequences and the theme's `ansi::Style` sequences, nothing that reaches the terminal is an escape sequence (`v020_test.pion` runs `Select` and `MultiSelect` over random labels full of escape sequences and controls and checks every sequence written). Bracketed paste is literal: a pasted CR, LF or escape sequence becomes text in the line, never a key.
 
 ## Limits
 
 | Limit | Value | Where |
 | --- | --- | --- |
-| Paste | 4 MiB | `vt100::InputParser` drops the bytes of a paste beyond 4 MiB without telling the caller: the editor receives the first 4 MiB and cannot know it was cut |
+| Paste | 4 MiB | `vt100::InputParser` keeps the first 4 MiB of a paste and drops the rest; it counts such pastes in `paste_truncated`, which `drive` does not report, so the editor receives the first 4 MiB without knowing it was cut |
 | Line | 16 MiB (`max_line_bytes`) | every change of the line goes through one place that cuts it at a character boundary (typing, paste, yank and yank-pop, completion, history entries, `set_text`); kill-ring entries are capped the same way |
 | List window | 1..10000 rows | `height` |
 | Width | 1..65535 columns | every `render` |
@@ -200,7 +200,7 @@ Every byte offset the editor keeps between events (cursor, window start, yank sp
 - The buffer is one logical line: `Ctrl+A/E/K/U` act on the whole line even when it contains pasted newlines (rustyline: per logical line).
 - No numeric arguments, vi mode, undo, quoted insert, case changes, word transposition or incremental search (rustyline).
 - `Confirm` answers on one key (dialoguer), not a typed word plus Enter (inquire).
-- A tab in the editor shows as `^I` (inquire expands it).
+- A tab in the editor shows as `\x09` (inquire expands it).
 - Prompts return option indices; formatting the answer is the caller's.
 
 ## Tests
@@ -213,8 +213,8 @@ Every byte offset the editor keeps between events (cursor, window start, yank sp
 - `screen_test.pion` — every prompt driven by bytes into `vt100::Terminal`, asserting screen text, cursor and cell styles after each step: CJK / emoji editing, horizontal scrolling, width changes between frames, `Select` window scrolling and filtering, `MultiSelect` limits, collapse to one line, styles, hostile labels / defaults / pastes, `drive` with split escape sequences, Esc on read timeout, `KeyQueue`, bracketed paste on / off, tall frames.
 - `review_test.pion` — one test per finding of the independent review (scroll offsets after history / completion / edits, ESC before a multi-byte character in a label, line cap on every path, short terminals, empty frames, bounded drawing, Ctrl+J in `Confirm`, empty option lists, empty masks, long messages) and the seeded property test.
 - `golden_test.pion` — ten sessions whose frames must equal 0.1.0 on `vt100` (text, cell styles, cursor).
-- `v020_test.pion` — widths equal what `vt100` draws (3000 random texts), `safe_keep_tabs` = `ansi::sanitize` except tabs, `*_styled` options, `Theme::for_level` at every level.
-- `fallback_test.pion`, `edge_test.pion` — the line parsers; widths 0 / 1, height 0, zero options, a 3 MiB option, 50 000 options, a 3.5 MB paste, the 16 MiB cap, `Int` extremes, every control class and the Default_Ignorable rule through `sanitize` (with drawn width = computed width), ill-formed UTF-8 in every input, the grapheme fast paths and the Prepend table behind them against `unicode_segment` for every scalar (that test fails when a Unicode update changes Prepend).
+- `v020_test.pion` — widths equal what `vt100` draws (3000 random texts), `safe_keep_tabs` = `ansi::sanitize` except tabs, only renderer and theme sequences reach the terminal, the query matched as typed and the filter equal to `fuzzy_score`, `Theme::for_level` at every level.
+- `fallback_test.pion`, `edge_test.pion` — the line parsers; widths 0 / 1, height 0, zero options, a 3 MiB option, 50 000 options, a 3.5 MB paste, the 16 MiB cap, `Int` extremes, every control class and the Default_Ignorable rule through `sanitize` (with drawn width = computed width), ill-formed UTF-8 in every input, the grapheme fast paths against `unicode_segment` for every scalar followed by ASCII (Prepend included; that test fails when a Unicode update changes Prepend).
 
 ## From 0.1.0 to 0.2.0
 
@@ -239,14 +239,14 @@ Screens are otherwise the same: `golden_test.pion` replays ten sessions and comp
 | --- | --- | ---: | ---: | ---: |
 | `Confirm` | macOS arm64 | 37,748 (39,568) | 14,166 | 110,832 |
 | `Input` | macOS arm64 | 52,720 (53,256) | 14,078 | 131,176 |
-| `Select` + `MultiSelect` | macOS arm64 | 67,004 (65,940) | 14,638 | 150,952 |
+| `Select` + `MultiSelect` | macOS arm64 | 66,884 (65,940) | 14,638 | 150,920 |
 | `Confirm` | Linux x86-64 | 42,227 | 14,592 | 79,664 |
 | `Input` | Linux x86-64 | 56,691 | 14,528 | 97,128 |
-| `Select` + `MultiSelect` | Linux x86-64 | 70,707 | 15,072 | 114,592 |
+| `Select` + `MultiSelect` | Linux x86-64 | 70,515 | 15,072 | 114,392 |
 
 Release builds with the pinned compiler (`pion@4dccb291`; the 0.1.0 column is the same programs built with 0.1.0 and the same compiler). `.text` is code, read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file is the whole executable; an empty `hello` program is 6,076 / 652 / 51,784 bytes on macOS arm64. The Linux numbers are from a Debian 13 x86-64 host; the GitHub runner links up to about 1.6 KB more.
 
-Where it goes: the read-only data is almost all `unicode_segment` and `unicode_width` tables (every drawn line is measured and cut by grapheme). `vt100` contributes only its input decoder (`InputParser`): no `Terminal` symbol is linked, and the decoding of capability-probe replies comes in only with `InputParser::probe` (3.3 KB). Styles are `ansi::Style` values turned into escape sequences once per prompt by `Style::prefix` / `suffix` (about 3 KB with the theme). Against 0.1.0, `Confirm` and `Input` are smaller (−1.8 KB, −0.5 KB) and the list program is 1.1 KB larger: the filter now goes through `ansi::strip_styles` and `ansi::sanitize`, so options may carry SGR and OSC 8 styling (about 1.5 KB), and labels keep tabs (`safe_keep_tabs`, 0.8 KB).
+Where it goes: the read-only data is almost all `unicode_segment` and `unicode_width` tables (every drawn line is measured and cut by grapheme). `vt100` contributes only its input decoder (`InputParser`): no `Terminal` symbol is linked, and the decoding of capability-probe replies comes in only with `InputParser::probe` (3.3 KB). Styles are `ansi::Style` values turned into escape sequences once per prompt by `Style::prefix` / `suffix` (about 3 KB with the theme). Against 0.1.0, `Confirm` and `Input` are smaller (−1.8 KB, −0.5 KB) and the list program is 0.9 KB larger: the filter leaves SGR and OSC 8 sequences out of the match with `ansi::strip_styles` (about 1.7 KB with its scanner; 0.1.0 had its own, larger escape skipper), and labels keep their tabs (`safe_keep_tabs`, 0.8 KB).
 
 ## Benchmark
 

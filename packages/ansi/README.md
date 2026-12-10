@@ -43,7 +43,7 @@ bytes; only `paint_styled` links the escape-sequence state machine.
 | `ColorEnv::from_lookup(is_tty, argv, lookup)`, `ColorEnv::new(is_tty)`, `.var(name, value)`, `.args(argv)`, `.windows(build, vt_enabled)`, `.windows_version(os_version, vt_enabled)`; `color_env_vars()` | What color detection reads: `lookup` is called for the variables in `color_env_vars()` (e.g. `fn(k) { env_get(w, k) }`); `windows_version` takes `std/os`'s `os::os_version` string (`"10.0.19045"`) | — |
 | `detect_level(env)` | The color level to use (see *Color detection*) | supports-color `supportsColor`, termenv `EnvColorProfile` |
 | `strip(s)`, `tokens(s)`, `has_escapes(s)`, `sequence_end(s, i)` | Remove / split out escape sequences | strip-ansi, ansi-regex, console `AnsiCodeIterator` |
-| `strip_styles(s)` | Remove only SGR and OSC 8 sequences (what the styled entry points keep), other sequences stay as text; lighter than `strip`, which links the whole escape grammar | — |
+| `strip_styles(s)` | Remove only the style sequences — SGR and OSC 8 without a line break inside, exactly what `map_text` / `paint_styled` keep (one shared test) — other sequences stay as text; lighter than `strip`, which links the whole escape grammar | — |
 | `split_lines(s)` | The lines of styled text: breaks at `\n` / `\r\n` outside escape sequences only; a sequence holding a raw line break is shown as text | — |
 | `map_text(s, f)` | Apply `f` to the text between style sequences, keeping each SGR / OSC 8 sequence byte for byte; any other sequence, or one holding a line break, goes to `f` as text | — |
 | `width(s, cjk?)` | Display width, escapes ignored, per grapheme cluster (what a terminal draws) | string-width, console `measure_text_width` |

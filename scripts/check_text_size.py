@@ -34,7 +34,7 @@ import tempfile
 #   ansi paint + detect_level 25,088 / 36,996; paint at 16 colors 18,272 / 23,603;
 #   table 32,032 / 38,067; bar 37,736 / 51,268; spinner 41,896 / 54,148;
 #   prompt Confirm 37,748 / 42,227, Input 52,720 / 56,691, Select + MultiSelect
-#   67,004 / 70,707.
+#   66,884 / 70,515.
 PROBES = [
     ("packages/ansi/size", "paint + detect_level", 25590, 39290),
     ("packages/ansi/size_paint16", "paint, 16 colors, fixed level", 18640, 25630),
@@ -43,7 +43,7 @@ PROBES = [
     ("packages/progress/size_spinner", "default spinner + Frame", 42740, 56850),
     ("packages/prompt/size_confirm", "Confirm through run", 38510, 44690),
     ("packages/prompt/size_input", "Input through run", 53780, 59440),
-    ("packages/prompt/size_lists", "Select + MultiSelect through run", 68350, 73740),
+    ("packages/prompt/size_lists", "Select + MultiSelect through run", 68230, 73540),
 ]
 
 # Symbols a probe must not link: (probe, substrings of symbol names, why). Checked with
