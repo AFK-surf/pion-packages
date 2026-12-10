@@ -149,7 +149,10 @@ static() {
     case "$c_send" in *" $t "*) [ "$r" = ok ] || { open_finding "P2-2: $(title P2-2)"; extra=" (README.md claims Send)"; } ;; esac
     case "$c_not" in *" $t "*)
       [ "$r" = ok ] && { extra=" (README.md says !Send, but it is Send)"; open_finding "P2-2: $(title P2-2)"; }
-      m=$(probe "$ty" '  scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let q = move v
+      # `move` transfers a lexically unaliased local (SPEC: freshly constructed), not a borrowed parameter.
+      case "$t" in "Array[String]") mk=graphemes ;; *) mk=grapheme_indices ;; esac
+      m=$(probe "$ty" '  let a = unicode_segment::'"$mk"'("ab")
+  scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let q = move a
   let _ = q.length() }) })')
       x=$(probe "$ty" '  let m = Mutex::new(v)
   scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = m.with_lock(fn(a : '"$ty"') -> Int { a.length() }) }) })')

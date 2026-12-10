@@ -50,7 +50,7 @@ match unicode_segment::grapheme_indices_with_limits("hello", lim) {
 Verified directly with `pionc check --json` across `scope`/`spawn` boundaries:
 
 - **`Send` types** (safe to capture directly inside `spawn`): `SegmentSpan`, `SegmentLimits`, `SegmentError`, and `String` inputs/slices.
-- **Non-`Send` types**: `Array[SegmentSpan]` and `Array[String]` returned by `grapheme_indices`, `graphemes`, `word_bounds`, `words`, `unicode_word_bounds`, `unicode_words`, `sentence_bounds`, and `sentences` (confirmed rejected with `E_NOT_SEND` when captured directly in `spawn`). Pass the input `String` and `SegmentLimits` into `spawn` and segment inside the worker task, or wrap returned arrays in `Mutex::new(...)` / transfer ownership explicitly.
+- **Non-`Send` types**: `Array[SegmentSpan]` and `Array[String]` returned by `grapheme_indices`, `graphemes`, `word_bounds`, `words`, `unicode_word_bounds`, `unicode_words`, `sentence_bounds`, and `sentences` (confirmed rejected with `E_NOT_SEND` when captured directly in `spawn`). Pass the input `String` and `SegmentLimits` into `spawn` and segment inside the worker task, or wrap returned arrays in `Mutex::new(...)` / transfer ownership explicitly (`move a` of the local the call returned; a borrowed parameter cannot be moved).
 
 ```pion
 import "unicode_segment"
