@@ -254,10 +254,10 @@ default `Bar::spinner`.
 
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
-| default bar + `Frame` | macOS arm64 | 38,820 | 90,246 | 175,912 |
-| default spinner + `Frame` | macOS arm64 | 42,844 | 90,470 | 192,896 |
-| default bar + `Frame` | Linux x86-64 | 52,276 | 90,880 | 174,776 |
-| default spinner + `Frame` | Linux x86-64 | 55,092 | 91,104 | 178,192 |
+| default bar + `Frame` | macOS arm64 | 38,192 | 14,158 | 109,768 |
+| default spinner + `Frame` | macOS arm64 | 42,216 | 14,382 | 110,256 |
+| default bar + `Frame` | Linux x86-64 | 51,636 | 14,784 | 97,936 |
+| default spinner + `Frame` | Linux x86-64 | 54,452 | 15,040 | 101,360 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
@@ -276,9 +276,9 @@ style painting, `!` cuts and `{wide_msg}` fitting come in with
 they are; `Frame::redraw` / `finish` on arbitrary text add the line
 splitter (`ansi::split_lines`, with `sanitize`: about 3.6 KB). Keeping every
 line within `width` (cutting between grapheme clusters) costs about 3.6 KB
-of the macOS `.text`. About 87 KB of the read-only data are the `unicode_segment` and
-`unicode_width` tables (grapheme clusters and widths for messages and frame
-rows).
+of the macOS `.text`. The read-only data is mostly the `unicode_segment`
+and `unicode_width` tables for grapheme clusters and widths of messages and
+frame rows (multi-level tries since #186; about 87 KB before).
 
 ## Benchmarks
 

@@ -172,8 +172,8 @@ and `align_columns`.
 
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
-| plain `Table`, `render` | macOS arm64 | 32,456 | 31,285 | 123,344 |
-| plain `Table`, `render` | Linux x86-64 | 38,499 | 31,936 | 89,888 |
+| plain `Table`, `render` | macOS arm64 | 32,404 | 8,477 | 90,320 |
+| plain `Table`, `render` | Linux x86-64 | 38,499 | 9,120 | 67,096 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
@@ -188,7 +188,8 @@ What stays out unless used: `render_fit`'s arrangement and line splitting,
 the escape-aware text functions and `ansi::map_text` (only
 `Cell::styled_text` links them), `ansi::paint` (only `style` /
 `header_style` / `Column::style`), and the characters of borders that are
-not used. The read-only data is mostly the `unicode_width` tables.
+not used. The read-only data is mostly the `unicode_width` tables (multi-level
+tries since #186).
 
 ## Benchmarks
 
