@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.1
+
+### Added
+- `Command::try_parse_argv_with(argv, env)` and `Command::parse_from_argv_with(argv, env)`: environment fallbacks through `env : (String) -> Option[String]`, asked only for options absent from the command line.
+- `env_keys(cmd)`: every environment variable the command tree reads, sorted, without duplicates.
+- `#into CliError::to_string` and `#into CliFailure::to_string` (`message(HelpStyle::plain(0))`).
+- `Command::check()` (clap `Command::debug_assert`): reports definitions that parse but not the way they read (index order, positional-only settings on options, `num_args` a positional cannot honor, a repeatable positional that is not the last, a positional after a `last(true)` one, `value_delimiter` on a single value, a global long name hiding a subcommand's negative flag), with their subcommand path; meant for a unit test.
+- `CliError::message()`: the error text without the terminal `error: ` lead-in (the findings alone for `Command::check`).
+- `try_complete_argv(cmd, argv) -> Option[Result[String, String]]`: dynamic completion that reports definition errors (cobra: `:1` on stdout, message on stderr).
+- `size/check_size.py` and `size/{min,medium,full}`: `cli` code-size budget and on-demand feature check (CI).
+
+### Changed
+- Code size: optional features are registered as function values by the builders that enable them; parsing, compiling and error rendering were restructured. `cli` code in a two-option program went from 88,872 to 46,552 bytes on macOS ARM64 and from 101,831 to 49,861 bytes on Linux x86-64. Output is byte-identical to 0.2.0 (`golden020_test.pion`).
+- The last positional of a command, when it is a `Multi` (or an `Arg` positional with `ArgAction::Append` or an unbounded `num_args`), takes every remaining value, like clap, and its help shows `...`; 0.2.0 took one value unless `.positional()` was also called. Earlier ones still take one value.
+- `suggest_closest` / typo suggestions clamp the distance bound (an `Int` maximum overflowed the DP band in 0.2.0); the help layout's wrap decision no longer overflows at very large widths.
+- Definition errors from a subcommand name its path (`relman bg start: ...`); root-level messages are unchanged.
+- `subcommands_list` filled without `Command::subcommand(s)` is an `InvalidDefinition` error (the subcommand code is linked through the builder). Every other definition 0.2.0 accepted is accepted and parses the same.
+- Typo suggestions share one banded optimal-string-alignment DP (same suggestions, same O(n * max_distance) bound).
+- `CommandExt` and `ArgExt` gained private fields (the registered handlers): build them with `CommandExt::empty()` / `ArgExt::empty()` or the builders, not with a struct literal.
+
+Inputs whose result changed from 0.2.0 are listed in the README (*Upgrading from 0.2.0*): besides the fixes below, a parent argument's invalid env value no longer preempts a subcommand's help or error, a global shadowed by a given subcommand argument no longer reads its env variable, the last `Multi` positional's help shows `...` and its dynamic completion keeps completing values, and `requires_ids` filled without `Arg::requires` is no longer checked for cycles.
+
+### Fixed (0.2.0 defects)
+- Env and default fallbacks run once, after the whole subcommand chain, for globals no level got on the command line. 0.2.0 filled them at the parent first, so with a global written after the subcommand name: an invalid env value of a global switch was an error although `--flag` was given (`app sub --dry` with `APP_DRY=invalid`), and a global `Multi` mixed the env value with the command-line values (`app sub -t cli` with `APP_TAG=from_env` gave `from_env|cli`; `app -t cli sub` gave `cli`). Both positions now give the command-line value. The lookup function is never asked for a variable whose option is on the command line.
+- A deprecated argument records its warning when used through its negative flag (`--no-x`) too.
+
 ## 0.2.0
 
 ### Added
