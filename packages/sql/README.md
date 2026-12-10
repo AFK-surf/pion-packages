@@ -109,6 +109,8 @@ All benchmarks run via `scripts/bench_compare.py` (`--warmup 1 --rounds 5`, stri
 - **Rust**: `sqlparser =0.53.0` (`--release`, `opt-level = 3`, `lto = true`, `codegen-units = 1`, `PostgreSqlDialect`, macOS system allocator)
 
 > **Allocator & Corpus Transparency**: On macOS, the default Rust system allocator adds allocation overhead relative to Pion's allocator. Against the identical `sqlparser =0.53.0` baseline linked with **`mimalloc`** (`packages/sql/audit/rust --features mimalloc`), Pion remains **~2.6× faster** on W1/W3 (vs ~4–8× against the macOS system allocator) and faster across all 11 adversarial workloads (`packages/sql/audit/REPORT.md`). All W1–W3 queries belong to the common PostgreSQL subset supported by both parsers.
+>
+> **Independent re-measure (2026-12-10, idle Linux x86_64 host, glibc allocator, runs scaled to 0.3–1.1 s, 9 rounds)**: Pion is **3.52× / 2.98× / 3.35×** faster on W1 / W2 / W3 against the default `sqlparser =0.53.0` release build and **2.53× / 2.40× / 2.42×** against the same build linked with `mimalloc`. The 7.28×–8.72× in the tables below are the macOS figures and include the macOS system allocator; quote the Linux ones (root `BENCHMARKS.md`, 「独立复测」).
 
 ### Workload 1: Complex Production SQL Parse (20,000 ops / 4.83 MB)
 
