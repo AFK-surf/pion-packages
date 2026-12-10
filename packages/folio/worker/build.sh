@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the import-free ABI v1 module using the same Binaryen flags as the Rust oracle.
+# Build the import-free ABI v1 module with Binaryen -Oz.
 set -eu
 if [ "$#" -ne 1 ]; then
   echo "usage: build.sh OUTPUT_DIRECTORY" >&2
@@ -16,7 +16,9 @@ tmp=$(mktemp -d "$out/.pdf-worker.XXXXXX")
 trap 'rm -f "$tmp/unoptimized.wasm" "$tmp/pdf-worker.wasm"; rmdir "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 PION_NO_WASM_OPT=1 "${PIONC:-pionc}" build --release --target wasm32 --wasm-plugin -o "$tmp/unoptimized.wasm" "$root"
-"${PION_WASM_OPT:-wasm-opt}" -Oz --skip-pass=memory-packing --strip-debug --strip-producers \
+# Keep large single-caller functions separate so opening a PDF does not compile
+# render code. Binaryen can still inline small helpers and shared functions.
+"${PION_WASM_OPT:-wasm-opt}" --one-caller-inline-max-function-size=80 -Oz --skip-pass=memory-packing --strip-debug --strip-producers \
   --enable-bulk-memory --enable-nontrapping-float-to-int \
   --enable-sign-ext --enable-mutable-globals --enable-simd \
   "$tmp/unoptimized.wasm" -o "$tmp/pdf-worker.wasm"
