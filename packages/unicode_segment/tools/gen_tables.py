@@ -380,7 +380,7 @@ class Table:
         return out
 
 
-def generate(ucd_dir, g_shape=G_SHAPE, w_shape=W_SHAPE, s_shape=S_SHAPE):
+def generate(ucd_dir, g_shape=G_SHAPE, w_shape=W_SHAPE, s_shape=S_SHAPE, verify=True):
     j = lambda name: os.path.join(ucd_dir, name + ".gz")
     gcb = parse_ucd_ranges(j("GraphemeBreakProperty.txt"))
     wb = parse_ucd_ranges(j("WordBreakProperty.txt"))
@@ -413,7 +413,8 @@ def generate(ucd_dir, g_shape=G_SHAPE, w_shape=W_SHAPE, s_shape=S_SHAPE):
     g = Table("grapheme", g_vals, g_shape, [])
     w = Table("word", w_cid, w_shape, [])
     st = Table("sentence", s_vals, s_shape, [])
-    for t in (g, w, st):
+    # Self-check when writing; --check only compares bytes with what was verified and committed.
+    for t in (g, w, st) if verify else ():
         t.verify()
 
     # w_blob tail: ASCII word cids, cid -> Word_Break, cid -> flags (extpict | alnum << 1); s_blob tail: ASCII sb.
@@ -530,7 +531,7 @@ def main():
         opts[k] = args.pop(0)
     shape = lambda v, d: tuple(int(x) for x in v.split(",")) if v else d
     content, tables = generate(
-        opts["--ucd"], shape(opts["--g-shape"], G_SHAPE), shape(opts["--w-shape"], W_SHAPE), shape(opts["--s-shape"], S_SHAPE)
+        opts["--ucd"], shape(opts["--g-shape"], G_SHAPE), shape(opts["--w-shape"], W_SHAPE), shape(opts["--s-shape"], S_SHAPE), not check_only
     )
     out_path = opts["--out"]
     outputs = [(out_path, content)]

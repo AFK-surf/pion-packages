@@ -217,7 +217,7 @@ def pion_bytes(bs):
     return "".join("\\x%02X" % b for b in bs)
 
 
-def generate():
+def generate(verify=True):
     vals = build_props()
     root, mid_bytes, leaf_bytes, n_mid, n_leaf = build_trie(vals)
     blob = root + mid_bytes + leaf_bytes
@@ -238,8 +238,9 @@ def generate():
         + f" {{\n    {v}"
         for v, rs in groups.items()
     )
-    # Self-check: the emitted encoding reproduces every code point.
-    for cp in range(0x110000):
+    # Self-check (when writing; --check only compares bytes with what was verified and committed):
+    # the emitted encoding reproduces every code point.
+    for cp in range(0x110000 if verify else 0):
         if cp < TABLE_LIMIT:
             got = trie_get(blob, mid_off, leaf_off, cp)
         else:
@@ -278,7 +279,7 @@ fn lookup_props(cp : Int) -> Int {{
 
 
 def main():
-    text = generate()
+    text = generate(verify="--check" not in sys.argv[1:])
     if "--check" in sys.argv[1:]:
         if not OUT_PATH.is_file() or OUT_PATH.read_text(encoding="utf-8") != text:
             raise SystemExit("tables.pion is out of date; run tools/gen_tables.py")
