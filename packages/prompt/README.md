@@ -253,3 +253,11 @@ Where it goes: the read-only data is almost all `unicode_segment` and `unicode_w
 `sh packages/prompt/bench/run_bench.sh`: a deterministic key script (`bench/gen_keys.py`, typing including non-ASCII, cursor motion, kills, transposes, history) is replayed through `prompt::LineEditor` and through golang.org/x/term v0.48.0 `Terminal.ReadLine`. Both print every submitted line; stdout SHA-256 is identical for both (the same 20 000 / 100 000 lines), which doubles as a differential test of the editing rules. The Pion side decodes with `vt100::InputParser` and renders + diffs a full frame after every key (x/term echoes incrementally); `pion_no_render` is the state machine alone. See [`BENCHMARKS.md`](../../BENCHMARKS.md#prompt-v010-line-editor-vs-golangorgxterm) for the numbers.
 
 There is no byte-comparable upstream for the rest: dialoguer / inquire / huh read a real terminal (no public way to replay keys), and their fuzzy scorers produce different rankings.
+
+## Using it together with the other terminal packages
+
+When a project depends on several of `cli`, `ansi`, `table`, `progress`, `prompt` (and `vt100`, `cellbuf`), declare `unicode_width` and `unicode_segment` in its root `pion.toml` as well (`pionc add unicode_width` and `pionc add unicode_segment`): a shared dependency that reaches the project through packages released on different commits is otherwise built and linked once per commit, and the root declaration makes it one copy. These packages are released together on one commit (`scripts/check_index_compat.py` checks it), so taking all of them from the index gives one copy already; the root declaration keeps it so when some of them come from elsewhere.
+
+## Releases
+
+- **0.2.1** (no API change): released on the same commit as the other terminal packages that share `unicode_width` / `unicode_segment` (`ansi`, `vt100`, `prompt`, `table`, `progress`, `cellbuf`, `cli`), so a project that takes them from the index gets one copy of each shared package.

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1
+
+### Changed
+- The token rules come from the new `cli_lex` package (`long_eq` / `long_split`, `short_at`, `short_rest`, `is_negative_number`); the leading-dash classification stays inline in the token loop, pinned to `cli_lex::token_kind` by a test. `size/check_size.py` counts `cli` and `cli_lex` together; `size/app` 48,372 -> 48,308 B (macOS ARM64, `pion@4dccb291`). W1 / W2 / W3 retired instructions −0.05% / +0.09% / +0.01% (noise).
+
+- The compact report of a value given to a switch names the switch as written: `--no-verbose=1` and `--verb=1` (a long alias) give `error: '--no-verbose' does not take a value (got '1')` / `'--verb' ...`; 0.3.0 named the long flag (`'--verbose'`). The clap report (with `help_style`) still names the long flag, as in 0.2.1.
+
+### Fixed
+- An invalid UTF-8 byte in a short cluster is U+FFFD (0.3.0 used the byte value as the code point, so `-\xC3` matched a short option `Ã`).
+- A value given to a switch (`--json=1`, `--help=x`) is recognized from a mark set by the parser instead of the message text: a `value_parser` message reading `unexpected value for flag` / `unexpected value for '--help'` is reported as an invalid value (compact and clap reports).
+
+### Docs
+- `help_style` programs still contain the compact report's code (about 4–5 KB); dropped builder results will be reported by `pionc lint` as `L_UNUSED_RESULT`.
+
 ## 0.3.0
 
 ### Changed (breaking)

@@ -47,3 +47,7 @@ parser.feed("\x1b[A\x1b[<0;10;5M".to_bytes(), events)
 - Grapheme clusters: a zero-width character (U+3164 HANGUL FILLER, a lone ZWJ or variation selector) joins the cluster that follows it when segmentation says so, and a Prepend character joins a following ASCII character, so the cells match `ansi::width` / `unicode_segment` on every input.
 - `InputParser::paste_truncated`: the number of bracketed pastes delivered shorter than sent (each `Paste` keeps its first 4 MiB, as before).
 - Capability-probe replies are decoded only after `probe()`: before it, an `OSC 11` color reply no longer sets `bg_rgb`; after `finish_probe()`, a late one no longer does either (DCS and `CSI ?` replies were already ignored outside a probe). Key-only programs no longer link that decoding.
+
+## Releases
+
+- **0.1.3** (no API change): released on the same commit as the other terminal packages that share `unicode_width` / `unicode_segment` (`ansi`, `vt100`, `prompt`, `table`, `progress`, `cellbuf`, `cli`), so a project that takes them from the index gets one copy of each shared package.
