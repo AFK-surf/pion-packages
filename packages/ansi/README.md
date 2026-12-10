@@ -117,10 +117,19 @@ run in `text_test.pion`).
 - `sanitize(s)` is the only function that makes untrusted text safe. It
   replaces every C0 control (ESC, BEL, BS, CR, LF, TAB ...), DEL, every C1
   control (U+0080..U+009F), the bidirectional formatting characters (U+061C,
-  U+200E, U+200F, U+202A..U+202E, U+2066..U+2069) and every byte that is not
-  valid UTF-8 with a visible escape (`\x1b`, `\x0d`, `\u{9b}`, `\u{202e}`,
-  `\xff`). Without it a file name or a server message can retitle the
-  window, move the cursor to fake output, or write the clipboard (OSC 52).
+  U+200E, U+200F, U+202A..U+202E, U+2066..U+2069), the line and paragraph
+  separators U+2028 / U+2029, the invisible Default_Ignorable code points
+  (U+00AD, U+034F, U+17B4..U+17B5, U+180E, U+200B, U+2060..U+206F, U+FEFF,
+  U+FFF0..U+FFF8, U+1BCA0..U+1BCA3, U+1D173..U+1D17A, U+E0000..U+E0FFF
+  except the variation selectors U+E0100..U+E01EF) and every byte that is
+  not valid UTF-8 with a visible escape (`\x1b`, `\x0d`, `\u{9b}`,
+  `\u{202e}`, `\u{200b}`, `\xff`). Kept, because text needs them to render:
+  ZWNJ / ZWJ, variation selectors, Hangul fillers and tag characters inside
+  an emoji tag sequence (a subdivision flag). Without it a file name or a
+  server message can retitle the window, move the cursor to fake output,
+  write the clipboard (OSC 52), or hide characters (`ad\u{200b}min` looks
+  like `admin`). For every escaped and kept case a test checks that `width`
+  equals the width `vt100::Terminal` draws.
 - `link(url, text)` refuses a URL that is empty, longer than
   `LINK_MAX_URL_BYTES` or contains any control character (C0, DEL, C1): such
   a character could end the sequence early and start another. `text` is
@@ -149,8 +158,8 @@ follows clap's rules and is not escape-aware, and `unicode_linebreak`'s UAX
 
 ## Tests
 
-`pionc test packages/ansi`: 49 tests. Red → Green: the tests were committed
-first against stubs (45 of 49 failing), then the implementation.
+`pionc test packages/ansi`: 50 tests. Red → Green: the tests were committed
+first against stubs (45 of the first 49 failing), then the implementation.
 
 | File | Source | What |
 | --- | --- | --- |
@@ -161,7 +170,7 @@ first against stubs (45 of 49 failing), then the implementation.
 | `src/vectors_wrap_test.pion` | wrap-ansi 10.0.2 `test.js` | 146 calls |
 | `src/style_test.pion` | chalk 6.0.1 `test/chalk.js` | styles, nesting, line breaks, 16 / 256 / true color, underline colors; `cellbuf` quantizer checksums over all 2^24 colors |
 | `src/detect_test.pion` | supports-color 11.0.0 `test.js` | every test (flags, FORCE_COLOR, CI, TERM, iTerm, Windows builds) + `std/term::color_enabled` agreement table |
-| `src/text_test.pion` | ansi-regex `fixtures/redos.js` and hand-written | hostile inputs, malformed sequences, sanitize, link, pad, extremes |
+| `src/text_test.pion` | ansi-regex `fixtures/redos.js`, the `prompt` package's sanitize cases, hand-written | hostile inputs, malformed sequences, sanitize (incl. Default_Ignorable, width = drawn width), link, pad, extremes |
 
 The vector files are produced by `tools/regen.sh`: each upstream suite runs
 with its entry point wrapped by a recorder, and every call the tests make is

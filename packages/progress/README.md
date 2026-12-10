@@ -78,25 +78,29 @@ after that, and once more when the bar is finished.
 
 ## Putting it together
 
-`example/` is the program below: a colored table and a download bar,
-redrawn in place on a terminal and logged as lines into a pipe. It uses
-`std/term` (terminal detection and size, Windows VT, from `AFK-surf/pion`
-`64a3a27` on) and the `World` built-ins for the clock and the environment,
-so it lives outside the package (packages here cannot take `World`) and is
-not part of the workspace or CI, which pins an older `pionc`. It was compiled
-and run with `pionc build packages/progress/example` (pion `64a3a27`), both
-on a terminal and with stdout piped.
+`example/` is the program below: a colored table on stdout and a download
+bar on stderr (data and progress on separate streams, each with its own
+color level and width), redrawn in place on a terminal and logged as lines
+when stderr is a pipe or a file. It uses `std/term` (terminal detection and
+size, Windows VT) and `std/os` (`stderr_write_str`) plus the `World`
+built-ins for the clock and the environment, so it lives outside the package
+(packages here cannot take `World`) and outside the workspace. CI
+type-checks it in the main job (`pionc check --json packages/progress/example`,
+with the pinned toolchain's standard library); it was also built and run on a
+terminal and with stderr redirected.
 
 ```pion
 ///| README example: wire `ansi`, `table` and `progress` to a real terminal
-///| with `std/term` and `std/os` (needs pion >= 64a3a27 for `std/term`).
+///| with `std/term` and `std/os`. Data (the table) goes to stdout, progress
+///| to stderr, each with the color level and width of its own stream.
 
 import "ansi"
+import "os"
 import "progress"
 import "table"
 import "term"
 
-///| Everything `ansi::detect_level` looks at, read from this process.
+///| Everything `ansi::detect_level` looks at for stream `fd`.
 fn color_env(w : World, fd : Int) -> ansi::ColorEnv {
   let mut env = ansi::ColorEnv::new(term::is_terminal(w, fd)).args(world_args(w))
   if term::is_windows() {
@@ -111,22 +115,33 @@ fn color_env(w : World, fd : Int) -> ansi::ColorEnv {
   env
 }
 
-pub fn main(w : World) -> Int {
-  let level = ansi::detect_level(color_env(w, 1))
-  let cols = match term::size(w, 1) {
+fn cols_of(w : World, fd : Int) -> Int {
+  match term::size(w, fd) {
     Some(s) => s.cols
     None => 80
   }
+}
+
+fn err(w : World, s : String) -> Unit {
+  let _ = os::stderr_write_str(w, s)
+}
+
+pub fn main(w : World) -> Int {
+  // stdout: the data.
+  let out_level = ansi::detect_level(color_env(w, 1))
   let ok = ansi::Style::new().fg(ansi::Color::Ansi(2))
   let t = table::Table::new([table::Column::new("NAME"), table::Column::new("SIZE").align(table::Right), table::Column::new("STATUS")])
   .border(table::Rounded)
   .header_style(ansi::Style::new().bold())
-  .add_row(["core", progress::format_bytes(1288490L), ansi::paint(ok, "ok", level)])
-  .add_row(["数据", progress::format_bytes(73400320L), ansi::paint(ok, "ok", level)])
-  io_println(w, t.render(level, width=cols))
+  .add_row(["core", progress::format_bytes(1288490L), ansi::paint(ok, "ok", out_level)])
+  .add_row(["数据", progress::format_bytes(73400320L), ansi::paint(ok, "ok", out_level)])
+  io_println(w, t.render(out_level, width=cols_of(w, 1)))
 
+  // stderr: the progress.
+  let level = ansi::detect_level(color_env(w, 2))
+  let cols = cols_of(w, 2)
   let total = 73400320L
-  let live = progress::draw_mode(term::is_terminal(w, 1), env_get(w, "TERM")) == progress::Live
+  let live = progress::draw_mode(term::is_terminal(w, 2), env_get(w, "TERM")) == progress::Live
   let start = clock_now_ms(w)
   let bar = progress::Bar::bytes(total, start)
   let frame = progress::Frame::new()
@@ -139,10 +154,10 @@ pub fn main(w : World) -> Int {
     let now = clock_now_ms(w)
     bar.set_position(done, now)
     if live && throttle.should_draw(now) {
-      io_print(w, frame.redraw([bar.render(now, cols, level)], cols))
+      err(w, frame.redraw([bar.render(now, cols, level)], cols))
     } else if !live {
       match log.line(bar, now, cols) {
-        Some(line) => io_print(w, line)
+        Some(line) => err(w, line)
         None => ()
       }
     }
@@ -150,10 +165,10 @@ pub fn main(w : World) -> Int {
   let now = clock_now_ms(w)
   bar.finish(now)
   if live {
-    io_print(w, frame.finish([bar.render(now, cols, level)], cols))
+    err(w, frame.finish([bar.render(now, cols, level)], cols))
   } else {
     match log.line(bar, now, cols) {
-      Some(line) => io_print(w, line)
+      Some(line) => err(w, line)
       None => ()
     }
   }
