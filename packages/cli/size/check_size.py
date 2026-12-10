@@ -4,7 +4,7 @@
 Builds the programs in this directory with `pionc build --release`, reads
 `pionc diag native-size --json`, and fails when:
 
-  * the `cli` package's code bytes exceed the budget in `budget.json` for the
+  * the code bytes of `cli` and `cli_lex` (its token rules) exceed the budget in `budget.json` for the
     binary format (`macho64` = macOS ARM64, `elf64` = Linux x86-64), or
   * a function of an optional feature is linked into a program that never turns
     that feature on. Optional features (subcommands, help layout, value checks,
@@ -34,11 +34,12 @@ def measure(pionc, prog, out_dir):
     raw = subprocess.run([pionc, "diag", "native-size", out, "--json", "--top", "100000"], check=True,
                          stdout=subprocess.PIPE).stdout
     d = json.loads(raw)
-    cli = [p for p in d["packages"] if p.get("base_name") == "cli"]
+    # `cli` and the token rules it builds on (`cli_lex`) count together.
+    cli = [p for p in d["packages"] if p.get("base_name") in ("cli", "cli_lex")]
     syms = [s["name"] for s in d["top_symbols"]]
     # Read-only data cannot be attributed to a package: report the program's whole section.
     ro = sum(s["bytes"] for s in d.get("sections", []) if s["name"] in ("__TEXT,__const", ".rodata"))
-    return d["format"], d["total_bytes"], (cli[0]["code_bytes"] if cli else 0), syms, ro
+    return d["format"], d["total_bytes"], sum(p["code_bytes"] for p in cli), syms, ro
 
 
 def main():

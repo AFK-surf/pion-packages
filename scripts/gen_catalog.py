@@ -69,6 +69,8 @@ PACKAGE_META = {
                 ["cellbuf", "tui", "terminal", "ansi", "diff", "grid", "screen", "终端渲染"]),
     "cli": ("core-utils", "clap-style CLI parser: typed keys, arg groups, wrapped help, 5-shell + dynamic completion, man/Markdown docs",
             ["cli", "args", "argv", "flags", "subcommand", "clap", "cobra", "completion", "powershell", "manpage", "命令行"]),
+    "cli_lex": ("core-utils", "lexopt-style command-line lexer: Short / Long / Value one at a time; the token rules `cli` builds on",
+                ["cli", "args", "argv", "lexopt", "getopt", "flags", "lexer", "命令行"]),
     "cookie": ("web-net", "RFC 6265bis HTTP cookie parser/jar, CHIPS partitioned cookies & embedded Mozilla Public Suffix List",
                ["cookie", "http", "rfc6265", "samesite", "chips", "psl", "public-suffix", "cookie-jar", "浏览器"]),
     "crdt": ("core-utils", "Yjs/YATA CRDT engine (YText, YArray, YMap) with Yjs Update v1 wire compatibility",

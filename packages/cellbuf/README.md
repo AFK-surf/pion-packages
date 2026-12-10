@@ -18,3 +18,7 @@ let inner = buf.draw_box(cellbuf::Rect::new(0, 0, 80, 24), "Demo", cellbuf::Styl
 let _ = buf.draw(inner.x, inner.y, inner.right(), "Hello 中文 👩‍💻", style)
 let ansi_frame = buf.diff(true, 3)
 ```
+
+## Releases
+
+- **0.1.2** (no API change): released against ansi 0.2.0, the versions the index serves (the previous release was built against older ones and no longer resolves together with them).

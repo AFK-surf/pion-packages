@@ -211,3 +211,11 @@ rounds; stdout SHA-256 identical):
 `render_fit` builds every cell as plain text (control characters made
 visible, tabs expanded), measures lines with `unicode_width` and rewraps
 cells for each arrangement pass; comfy-table prints cell text as given.
+
+## Using it together with the other terminal packages
+
+When a project depends on several of `cli`, `ansi`, `table`, `progress`, `prompt` (and `vt100`, `cellbuf`), declare `unicode_width` and `unicode_segment` in its root `pion.toml` as well (`pionc add unicode_width` and `pionc add unicode_segment`): a shared dependency that reaches the project through packages released on different commits is otherwise built and linked once per commit, and the root declaration makes it one copy. These packages are released together on one commit (`scripts/check_index_compat.py` checks it), so taking all of them from the index gives one copy already; the root declaration keeps it so when some of them come from elsewhere.
+
+## Releases
+
+- **0.2.0** (exposes the dependency's types in its own API, so a minor release): released against ansi 0.2.0, the versions the index serves (the previous release was built against older ones and no longer resolves together with them).
