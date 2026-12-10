@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate compact O(1) 2-level Unicode 16.0.0 width tables for packages/unicode_width.
+"""Generate compact O(1) 3-level Unicode 16.0.0 width tables for packages/unicode_width.
 
 Reads UCD 16.0.0 data already vendored in this workspace:
   - packages/unicode_linebreak/audit/ucd/DerivedEastAsianWidth.txt.gz (including @missing ranges)
@@ -7,9 +7,12 @@ Reads UCD 16.0.0 data already vendored in this workspace:
   - packages/unicode_segment/audit/ucd/16.0.0/UnicodeData.txt.gz (General_Category)
   - packages/unicode_segment/audit/ucd/16.0.0/emoji-data.txt.gz (Emoji + Emoji_Presentation)
 
-Generates packages/unicode_width/src/tables.pion using a single immutable pure-ASCII
-String `width_table_blob` with zero heap initialization and O(1) lookup for 0x0000..=0x1FFFF
-(Planes 2-16 are handled by compact range checks in lookup_props).
+Generates packages/unicode_width/src/tables.pion: one immutable byte String `width_trie` (a three-level
+trie, `\\xHH` escapes, zero heap initialization) with O(1) lookup for 0x0000..=0x1FFFF; Planes 2-16 are
+generated range checks. The script decodes what it emits for every code point and fails on any mismatch.
+
+    python3 -I -B packages/unicode_width/tools/gen_tables.py            # write src/tables.pion
+    python3 -I -B packages/unicode_width/tools/gen_tables.py --check    # exit 1 if src/tables.pion is stale
 """
 
 import gzip
@@ -24,7 +27,7 @@ UD_PATH = ROOT / "packages/unicode_segment/audit/ucd/16.0.0/UnicodeData.txt.gz"
 EMOJI_PATH = ROOT / "packages/unicode_segment/audit/ucd/16.0.0/emoji-data.txt.gz"
 OUT_PATH = ROOT / "packages/unicode_width/src/tables.pion"
 
-# Packed 4-bit property per codepoint (0..15), stored as ASCII byte (48 + props):
+# Packed 4-bit property per codepoint (0..15), stored as one byte:
 #   bits 0..1: base width class
 #     0 = zero-width (Mn, Me, Cf except visible subset, DICP, Mc+Grapheme_Extend, Hangul Jamo V/T)
 #     1 = narrow / neutral (width 1)
@@ -32,9 +35,7 @@ OUT_PATH = ROOT / "packages/unicode_width/src/tables.pion"
 #     3 = wide / fullwidth (width 2)
 #   bit 2 (4): Emoji
 #   bit 3 (8): Emoji_Presentation
-BLOCK_SIZE = 256
-TABLE_LIMIT = 0x20000  # BMP + SMP (131,072 codepoints -> 512 blocks)
-ASCII_BASE = 48  # '0'..'?' (48..63) avoids '"' (34) and '\\' (92)
+TABLE_LIMIT = 0x20000  # BMP + SMP (131,072 codepoints) in the trie
 
 EAW_LONG_TO_SHORT = {
     "Neutral": "N",
@@ -162,82 +163,118 @@ def build_props():
     return vals
 
 
-def verify_high_planes(vals):
-    """Ensure Planes 2..16 match our exact compact branch logic."""
-    for cp in range(TABLE_LIMIT, 0x110000):
-        if (0x20000 <= cp <= 0x2FFFD) or (0x30000 <= cp <= 0x3FFFD):
-            exp = 3
-        elif 0xE0000 <= cp <= 0xE0FFF:
-            exp = 0
-        elif (0xF0000 <= cp <= 0xFFFFD) or (0x100000 <= cp <= 0x10FFFD):
-            exp = 2
-        else:
-            exp = 1
-        if vals[cp] != exp:
-            raise SystemExit(f"High-plane mismatch at U+{cp:04X}: got {vals[cp]}, expected {exp}")
+LEAF_SHIFT = 2  # 4 code points per leaf (one byte each)
+MID_SHIFT = 4  # 16 leaf ids per middle block
+ROOT_SHIFT = LEAF_SHIFT + MID_SHIFT  # root indexed by cp >> 6 (2,048 entries for 0..0x1FFFF)
+
+
+def max_run(vals, cp):
+    lo = hi = cp
+    while lo > 0 and vals[lo - 1] == vals[cp]:
+        lo -= 1
+    while hi + 1 < len(vals) and vals[hi + 1] == vals[cp]:
+        hi += 1
+    return lo, hi
+
+
+def build_trie(vals):
+    """Three-level trie over 0..TABLE_LIMIT-1: root[cp >> 6] -> mid block, mid[...] -> leaf, leaf[...] -> props."""
+    leaf_size, mid_size = 1 << LEAF_SHIFT, 1 << MID_SHIFT
+    leaves, leaf_ids = {}, []
+    for start in range(0, TABLE_LIMIT, leaf_size):
+        chunk = tuple(vals[start : start + leaf_size])
+        leaf_ids.append(leaves.setdefault(chunk, len(leaves)))
+    mids, root = {}, []
+    for start in range(0, len(leaf_ids), mid_size):
+        chunk = tuple(leaf_ids[start : start + mid_size])
+        root.append(mids.setdefault(chunk, len(mids)))
+    if len(leaves) > 256 or len(mids) > 256:
+        raise SystemExit(f"trie ids no longer fit one byte: {len(leaves)} leaves, {len(mids)} middle blocks")
+    mid_bytes = [i for chunk in mids for i in chunk]
+    leaf_bytes = [v for chunk in leaves for v in chunk]
+    return root, mid_bytes, leaf_bytes, len(mids), len(leaves)
+
+
+def trie_get(blob, mid_off, leaf_off, cp):
+    m = blob[cp >> ROOT_SHIFT]
+    l = blob[mid_off + ((m << MID_SHIFT) | ((cp >> LEAF_SHIFT) & ((1 << MID_SHIFT) - 1)))]
+    return blob[leaf_off + ((l << LEAF_SHIFT) | (cp & ((1 << LEAF_SHIFT) - 1)))]
+
+
+def high_runs(vals):
+    """Maximal runs of equal values over TABLE_LIMIT..0x10FFFF as (last_cp, value)."""
+    runs = []
+    cp = TABLE_LIMIT
+    while cp < 0x110000:
+        _, hi = max_run(vals, cp)
+        hi = min(hi, 0x10FFFF)
+        runs.append((hi, vals[cp]))
+        cp = hi + 1
+    return runs
+
+
+def pion_bytes(bs):
+    return "".join("\\x%02X" % b for b in bs)
 
 
 def generate():
     vals = build_props()
-    verify_high_planes(vals)
+    root, mid_bytes, leaf_bytes, n_mid, n_leaf = build_trie(vals)
+    blob = root + mid_bytes + leaf_bytes
+    mid_off, leaf_off = len(root), len(root) + len(mid_bytes)
+    runs = high_runs(vals)
 
-    blocks = {}
-    index_chars = []
-    block_list = []
-
-    for start in range(0, TABLE_LIMIT, BLOCK_SIZE):
-        chunk = tuple(vals[start : start + BLOCK_SIZE])
-        if chunk not in blocks:
-            blocks[chunk] = len(block_list)
-            block_list.append(chunk)
-        idx = blocks[chunk]
-        if idx >= 1024:
-            raise SystemExit(f"Too many unique blocks ({idx})")
-        index_chars.append(chr(ASCII_BASE + (idx >> 5)))
-        index_chars.append(chr(ASCII_BASE + (idx & 31)))
-
-    data_chars = []
-    for chunk in block_list:
-        for v in chunk:
-            data_chars.append(chr(ASCII_BASE + (v & 15)))
-
-    blob = "".join(index_chars) + "".join(data_chars)
-    data_offset = len(index_chars)
-
-    for ch in blob:
-        o = ord(ch)
-        if o < 48 or o > 90:
-            raise SystemExit(f"Unsafe char in blob: {o}")
+    # Planes 2..16: the most common value is the default; every other value gets one `||` group of ranges.
+    default = max({v for _, v in runs}, key=lambda v: sum(1 for cp in range(TABLE_LIMIT, 0x110000) if vals[cp] == v))
+    groups = {}
+    lo = TABLE_LIMIT
+    for hi, v in runs:
+        if v != default:
+            groups.setdefault(v, []).append((lo, hi))
+        lo = hi + 1
+    high = "\n".join(
+        "  } else if "
+        + " || ".join(f"cp <= 0x{b:X}" if a == TABLE_LIMIT else f"(cp - 0x{a:X}).reinterpret_as_uint() <= 0x{b - a:X}U" for a, b in rs)
+        + f" {{\n    {v}"
+        for v, rs in groups.items()
+    )
+    # Self-check: the emitted encoding reproduces every code point.
+    for cp in range(0x110000):
+        if cp < TABLE_LIMIT:
+            got = trie_get(blob, mid_off, leaf_off, cp)
+        else:
+            got = next((v for v, rs in groups.items() for a, b in rs if a <= cp <= b), default)
+        if got != vals[cp]:
+            raise SystemExit(f"encoding self-check failed at U+{cp:04X}: {got} != {vals[cp]}")
 
     out = f"""///| Auto-generated by `tools/gen_tables.py` from official Unicode 16.0.0 UCD data.
 ///| Sources: DerivedEastAsianWidth.txt, DerivedCoreProperties.txt, UnicodeData.txt, emoji-data.txt.
-///| Single immutable pure-ASCII String `width_table_blob` ({len(blob)} bytes: {data_offset} index + {len(data_chars)} data, {len(block_list)} unique blocks).
+///| Three-level trie over U+0000..U+1FFFF in one immutable byte String `width_trie` ({len(blob)} bytes):
+///| root {len(root)} (cp >> {ROOT_SHIFT}) + {n_mid} middle blocks x {1 << MID_SHIFT} + {n_leaf} leaves x {1 << LEAF_SHIFT} code points.
+///| Planes 2..16 are generated range checks ({sum(len(r) for r in groups.values())} ranges, default {default}).
 
-let width_data_offset : Int = {data_offset}
+let width_mid_offset : Int = {mid_off}
 
-let width_table_blob : String = "{blob}"
+let width_leaf_offset : Int = {leaf_off}
+
+let width_trie : String = "{pion_bytes(blob)}"
 
 ///| O(1) packed property lookup for any Unicode scalar value 0x0000..=0x10FFFF.
 ///| Bits 0..1: 0=zero, 1=narrow, 2=ambiguous, 3=wide.
 ///| Bit 2 (4): Emoji. Bit 3 (8): Emoji_Presentation.
 fn lookup_props(cp : Int) -> Int {{
-  if cp < 0x20000 {{
-    let idx_pos = (cp >> 8) << 1
-    let blk = ((width_table_blob.code_unit_at(idx_pos) - 48) << 5) |
-    (width_table_blob.code_unit_at(idx_pos + 1) - 48)
-    width_table_blob.code_unit_at(width_data_offset + (blk << 8) + (cp & 255)) - 48
-  }} else if (cp >= 0x20000 && cp <= 0x2FFFD) || (cp >= 0x30000 && cp <= 0x3FFFD) {{
-    3
-  }} else if cp >= 0xE0000 && cp <= 0xE0FFF {{
-    0
-  }} else if (cp >= 0xF0000 && cp <= 0xFFFFD) || (cp >= 0x100000 && cp <= 0x10FFFD) {{
-    2
+  if cp < 0x{TABLE_LIMIT:X} {{
+    let m = width_trie.code_unit_at(cp >> {ROOT_SHIFT})
+    let l = width_trie.code_unit_at(width_mid_offset + ((m << {MID_SHIFT}) | ((cp >> {LEAF_SHIFT}) & {(1 << MID_SHIFT) - 1})))
+    width_trie.code_unit_at(width_leaf_offset + ((l << {LEAF_SHIFT}) | (cp & {(1 << LEAF_SHIFT) - 1})))
+{high}
   }} else {{
-    1
+    {default}
   }}
 }}
+
 """
-    return out
+    return out.rstrip("\n") + "\n"
 
 
 def main():

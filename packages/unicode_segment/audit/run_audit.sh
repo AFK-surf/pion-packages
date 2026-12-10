@@ -128,7 +128,7 @@ static() {
   echo "  internal machine names / paths in README, src, tools, bench, wasm_smoke: $n"; [ "$n" = 0 ] || fail "internal names"
   grep -q 'Unicode-3.0' "$README" || fail "README.md lacks the Unicode-3.0 attribution"
   grep -q 'Unicode-3.0' "$PKG_DIR/src/tables.pion" || fail "src/tables.pion lacks the Unicode-3.0 header"
-  out=$($PY "$PKG_DIR/tools/gen_tables.py" "$AUDIT_OUT/ucd16" "$PKG_DIR/src/tables.pion" --check 2>&1) || fail "src/tables.pion differs from tools/gen_tables.py on the official 16.0.0 files"
+  out=$($PY "$PKG_DIR/tools/gen_tables.py" --ucd "$AUDIT_DIR/ucd/16.0.0" --out "$PKG_DIR/src/tables.pion" --check 2>&1) || fail "src/tables.pion (or a generated trie-walk region) differs from tools/gen_tables.py on the official 16.0.0 files"
   echo "  tools/gen_tables.py --check on vendored Unicode 16.0.0: $out" | sed "s#$PKG_DIR/##"
   grep -q 'packages/unicode_segment' "$ROOT_DIR/THIRD_PARTY_NOTICES.md" 2> /dev/null || info "INFO-1: $(title INFO-1)"
 

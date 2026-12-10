@@ -3662,6 +3662,53 @@ stdout 64 B，SHA-256 `3debee67da84f79a28a8d51b9cbe60f1244b60f54b8d4c76aebb64d08
 
 ### unicode_segment
 
+#### `unicode_segment` `v0.1.2` / `unicode_width` `v0.1.1`：查找表换成多级 trie（前后对比，macOS ARM64）
+
+只换表的编码，结果逐码点不变（`src/equiv_test.pion` 对照 0.1.1 / 0.1.0 录制的摘要）。体积（`--release` 最小程序，只读数据 = `__const` + `__cstring`）：只用 `str_width` 30,382 → 7,574 B；只用 `graphemes` 58,742 → 5,462 B；只用 `words` 58,742 → 13,254 B；只用 `sentences` 58,742 → 9,950 B；两包全部公开函数 58,742 + 30,382 → 26,782 + 7,574 B。包代码段（`pionc diag native-size`，调全部公开函数）：`unicode_segment` 31,932 → 30,544 B，`unicode_width` 2,432 → 2,324 B。
+
+速度：同一台空闲 Apple M5 Pro（macOS 27.2，负载约 1.2），旧 / 新两个 `--release` 驱动程序交替运行 15 轮，取 `/usr/bin/time -l` 的 `cycles elapsed` 最小值（墙钟分辨率只有 10 ms，不用），每对输出逐字节一致。语料：纯 ASCII（370 KB）、中日韩混排（322 KB）、emoji 与组合记号密集（367 KB），以及包自带基准的两份语料。
+
+| Function | Corpus | 0.1.x Mcycles (min) | new Mcycles (min) | new / old | instructions new / old |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `grapheme_indices` | ascii | 201.1 | 200.9 | 0.999 | 0.997 |
+| `grapheme_indices` | cjk | 302.6 | 287.5 | 0.950 | 1.065 |
+| `grapheme_indices` | emoji | 526.3 | 380.2 | 0.722 | 0.589 |
+| `grapheme_indices` | multilingual | 223.3 | 197.1 | 0.883 | 0.977 |
+| `grapheme_indices` | technical | 161.9 | 161.9 | 1.000 | 0.998 |
+| `grapheme_count` | ascii | 42.4 | 42.3 | 0.998 | 0.992 |
+| `grapheme_count` | cjk | 227.0 | 229.0 | 1.009 | 1.003 |
+| `grapheme_count` | emoji | 483.0 | 335.1 | 0.694 | 0.528 |
+| `grapheme_count` | multilingual | 158.3 | 143.9 | 0.909 | 0.892 |
+| `graphemes + grapheme_width` | ascii | 938.1 | 938.2 | 1.000 | 1.000 |
+| `graphemes + grapheme_width` | cjk | 852.0 | 838.9 | 0.985 | 1.018 |
+| `graphemes + grapheme_width` | emoji | 938.0 | 791.1 | 0.843 | 0.748 |
+| `word_bounds` | ascii | 265.3 | 262.8 | 0.990 | 1.004 |
+| `word_bounds` | cjk | 334.9 | 351.6 | 1.050 | 1.084 |
+| `word_bounds` | emoji | 574.1 | 434.5 | 0.757 | 0.670 |
+| `word_bounds` | multilingual | 237.8 | 233.8 | 0.983 | 1.000 |
+| `word_bounds` | technical | 206.4 | 209.1 | 1.013 | 1.005 |
+| `unicode_word_bounds` | ascii | 249.5 | 253.1 | 1.015 | 1.004 |
+| `unicode_word_bounds` | cjk | 332.6 | 349.5 | **1.051** | 1.087 |
+| `unicode_word_bounds` | emoji | 567.7 | 426.8 | 0.752 | 0.663 |
+| `sentence_bounds` | ascii | 160.3 | 165.7 | 1.033 | 1.000 |
+| `sentence_bounds` | cjk | 266.8 | 289.7 | **1.086** | 1.048 |
+| `sentence_bounds` | emoji | 451.0 | 287.7 | 0.638 | 0.522 |
+| `sentence_bounds` | multilingual | 197.2 | 195.6 | 0.992 | 0.954 |
+| `sentence_bounds` | technical | 112.0 | 116.8 | 1.042 | 1.000 |
+| `str_width` | ascii | 110.5 | 110.9 | 1.003 | 1.000 |
+| `str_width` | cjk | 204.9 | 204.0 | 0.996 | 0.995 |
+| `str_width` | emoji | 229.8 | 234.1 | 1.019 | 0.996 |
+| `str_width` | multilingual | 150.7 | 147.5 | 0.979 | 0.996 |
+| `str_width_cjk` | ascii | 112.4 | 113.4 | 1.009 | 1.000 |
+| `str_width_cjk` | cjk | 204.4 | 204.4 | 1.000 | 0.995 |
+| `str_width_cjk` | emoji | 234.8 | 231.6 | 0.987 | 0.996 |
+| `unicode_width bench/pion_bench` | width corpus | 450.4 | 440.8 | 0.979 | 0.997 |
+| `unicode_segment bench/pion_bench (G+W+UW+S)` | multilingual | 72.8 | 69.8 | 0.958 | 0.984 |
+| `unicode_segment bench/pion_bench (G+W+UW+S)` | technical | 62.5 | 62.8 | 1.004 | 1.003 |
+
+落后项如实列出：`word_bounds` / `unicode_word_bounds` 中日韩 +5%、`sentence_bounds` 中日韩 +8.6%（单词表每次查询 4 次访存、句子表 3 次，旧表 2 次）；`sentence_bounds` 纯 ASCII +3.3% 与技术文档 +4.2% 的指令数与旧版相同（ASCII 内层循环机器码逐条相同，只是地址对齐不同）。emoji 文本全部快 16%–36%（补充平面码点从约 10 轮二分变成 O(1)）。
+
+
 #### `v0.1.1` 性能优化复测（Linux x86_64）
 
 `scripts/bench_compare.py`（`--warmup 1 --rounds 5` 严格交替，stdout SHA-256 逐字节一致），每轮字素 + 词 + `unicode_words` + 句四遍。Wasm32 `wasm_smoke` 93,774 / 93,749 B（debug / `--release`）。
