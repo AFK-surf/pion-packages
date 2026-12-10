@@ -96,14 +96,29 @@ stubs (0 of 10 passing), then the implementation.
 | `src/vectors_tabwriter_test.pion` | Go `text/tabwriter` | 305 cases (5 hand-picked, 300 random), byte for byte |
 | `src/table_test.pion` | — | `Plain` and `Markdown` output, CJK / emoji / styled cells checked on a `vt100::Terminal` (right border in the same column on every row, no style bleeding into borders), `Truncate`, extremes (0 columns, 0 rows, widths 0 / 1 / 2 / negative / `Int` max, a 2 MB cell, 20,000 columns) |
 
-Not ported: comfy-table's per-row `max_height` truncation (rows here use
-per-column `Overflow::Truncate` instead), hidden columns, custom padding and
-delimiters, cell colors (cells carry styled text instead), and
-`ASCII_NO_BORDERS` / `*_BORDERS_ONLY` / `*_HORIZONTAL_ONLY` presets.
 
 `wasm_smoke/` prints every border preset and is byte-identical in Native
 debug, Native release, Wasm32 debug and Wasm32 release (`3613 B`, `sha256
 df09a3e3ab1c557a2870d06c057b4ccf20a6038c89d158726366ea0c738c4500`).
+
+## Differences from comfy-table
+
+Not in this version (on purpose, can be added later):
+
+- per-row `max_height` truncation — lines are cut per column with
+  `Overflow::Truncate` instead;
+- hidden columns;
+- custom padding and custom word delimiters (padding is always one space,
+  `Plain` none; words split at spaces);
+- cell colors and attributes as cell properties — cells carry styled text
+  (`ansi::paint`) instead, and the header has `header_style`;
+- the `ASCII_NO_BORDERS`, `ASCII_BORDERS_ONLY[_CONDENSED]`,
+  `ASCII_HORIZONTAL_ONLY`, `UTF8_NO_BORDERS`, `UTF8_BORDERS_ONLY` and
+  `UTF8_HORIZONTAL_ONLY` presets.
+
+Additions: the `Plain` (kubectl) preset, `Rounded`, Markdown escaping and
+alignment row, escape-aware splitting of styled cells, and
+`align_columns`.
 
 ## Benchmarks
 
