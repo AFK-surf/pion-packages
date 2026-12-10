@@ -186,7 +186,7 @@ PACKAGE_META = {
              ["map", "maps", "hashmap", "dictionary", "entries", "merge", "invert", "go-maps", "映射"]),
     "progress": ("core-utils", "Sans-IO progress bars and spinners: indicatif templates, rate/ETA, human bytes/durations, redraw and log mode",
                  ["progress", "progress-bar", "bar", "spinner", "indicatif", "eta", "bytes", "duration", "throttle", "terminal", "进度条"]),
-    "markdown": ("markup-docs", "CommonMark + GFM Markdown parser and HTML renderer with AST and plain-text preview",
+    "markdown": ("markup-docs", "CommonMark + GFM Markdown parser and HTML renderer with AST, plain-text preview and custom inline rules",
                  ["markdown", "commonmark", "gfm", "html", "ast", "md", "渲染"]),
     "masque": ("web-net", "Sans-IO RFC 9297/9298/9484 HTTP Datagrams, CONNECT-UDP and CONNECT-IP codecs",
               ["masque", "connect-udp", "connect-ip", "capsule", "http-datagram", "rfc9298", "quic", "proxy", "sans-io"]),
