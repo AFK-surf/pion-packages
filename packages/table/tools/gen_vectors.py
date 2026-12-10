@@ -22,8 +22,8 @@ def lit(s):
         else: o += ch
     return o + '"'
 
-BORDER = {"ASCII_FULL": "Ascii", "ASCII_FULL_CONDENSED": "AsciiCondensed", "UTF8_FULL": "Unicode",
-          "UTF8_FULL_CONDENSED": "UnicodeCondensed", "ASCII_MARKDOWN": "Markdown", "NOTHING": "Nothing"}
+BORDER = {"ASCII_FULL": "Border::ascii()", "ASCII_FULL_CONDENSED": "Border::ascii_condensed()", "UTF8_FULL": "Border::unicode()",
+          "UTF8_FULL_CONDENSED": "Border::unicode_condensed()", "ASCII_MARKDOWN": "Border::markdown()", "NOTHING": "Border::nothing()"}
 ALIGN = {"l": "Left", "r": "Right", "c": "Center"}
 
 def width_call(prefix, w):
@@ -67,7 +67,7 @@ def main():
         for k in range(ncols):
             h = hdr[k] if hdr and k < len(hdr) else ""
             cols.append(column_expr(h, specs[k] if k < len(specs) else {}))
-        border = "Rounded" if s.get("round") else BORDER[s.get("preset", "ASCII_FULL")]
+        border = "Border::rounded()" if s.get("round") else BORDER[s.get("preset", "ASCII_FULL")]
         fn = "comfy_%d" % i
         names.append(fn)
         o.append("fn %s() -> (String, String, String) {" % fn)
@@ -79,7 +79,7 @@ def main():
         for r in rows:
             o.append("  let t = t.add_cells([%s])" % ", ".join(cell_expr(c) for c in r))
         w = s.get("width")
-        call = "t.render(ansi::NoColor, width=%d)" % w if w is not None else "t.render(ansi::NoColor)"
+        call = "t.render_fit(ansi::NoColor, %d)" % w if w is not None else "t.render(ansi::NoColor)"
         o.append("  (%s, %s, %s)" % (lit(s["name"]), call, lit(case["output"])))
         o.append("}")
         o.append("")
