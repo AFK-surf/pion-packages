@@ -37,7 +37,7 @@ bytes ──InputParser──▶ InputEvent ──prompt.handle──▶ Outcome
 | `Renderer::new()` · `draw(frame, width, height~=0)` · `clear()` · `finish(summary)` | frame → escape sequences; `height > 0` cuts a taller frame to the rows around its cursor | dialoguer `TermThemeRenderer::clear_preserve_prompt`, inquire `Backend::frame_setup` / `frame_finish` |
 | `Style::{on, off}` · `Style::plain()` · `Style::sgr("1;32")` | SGR open / close strings | `anstyle::Style`, lipgloss `Style` |
 | `Theme` · `Theme::default()` · `Theme::plain()` | symbols (`? `, `✔ `, `✘ `, `> `, `[x] `, …) and styles; `plain()` has no escape sequences (use it when `term::color_enabled_for` is false) | dialoguer `ColorfulTheme` / `SimpleTheme`, inquire `RenderConfig`, huh `Theme` |
-| `sanitize(s)` · `display_width(s)` | control characters to visible form; display width of the result | — (see [Safety](#safety)) |
+| `sanitize(s)` · `display_width(s)` · `clean_utf8(s)` | control and invisible characters to visible form; display width of the result; ill-formed UTF-8 to U+FFFD | — (see [Safety](#safety)) |
 | `LineEditor::new(history?, completer?, record_history~=true)` | single-line editor, usable alone; reusable line after line like x/term's `Terminal` | x/term `NewTerminal` + `ReadLine`, rustyline `Editor::readline` |
 | `LineEditor::handle(ev) -> Outcome[String]` · `render(prompt, width)` · `text()` · `cursor()` · `set_text(text, cursor?)` · `history()` | | rustyline `LineBuffer::{as_str, pos, update}` |
 | `max_line_bytes` | 16 MiB: longest line the editor keeps | x/term `maxLineLength` (4096 runes) |
@@ -109,31 +109,41 @@ Errors say why (`no option "Kiwi": pick 1..4 or an option name`, `select at leas
 
 ## Wiring
 
-This is the whole terminal side for one `Select` (the same for every prompt type): 11 lines from `make_raw` to `restore`, 22 with the non-interactive branch and the mapping of the answer. It is compiled and run as `ask_select` in [`example/src/main.pion`](example/src/main.pion): `pionc check` passes against `AFK-surf/pion` `std/term` (`PION_SRC` pointing at a pion checkout, `term = { std = true }`), and the example was run in a pseudo-terminal (keys in, screen checked through `vt100::Terminal`) and with piped input. It is not in this repository's CI, whose toolchain cache carries no `std/` tree.
+This is the whole terminal side for one `Select` (the same for every prompt type). Keys come from standard input and the prompt goes to standard error (as dialoguer and inquire do), so `prog | jq` keeps the prompt out of the data; the answer is the caller's to print. It is `ask_select` in [`example/src/main.pion`](example/src/main.pion) (`os` and `term` as `{ std = true }` dependencies, `AFK-surf/pion` `main@8f08b86` or later for `os::stderr_write_str`).
+
+**How it is checked.** [`example/pty_check.sh`](example/pty_check.sh) builds the example and runs [`example/pty_check.py`](example/pty_check.py): standard input and standard error on a 50×12 pseudo-terminal, standard output on a pipe; it types keys (a bracketed paste with CJK, Backspace over it, a fuzzy filter, toggles, an ignored key, `n`), replays the captured terminal output through `vt100::Terminal` and compares the final screen, checks that only the answers reached standard output, that bracketed paste was switched off again, and then answers the same questions from piped input (including an invalid one). It needs a `pionc` with its standard library and POSIX `pty`, and **it is not run by this repository's CI yet**: the pinned toolchain predates `{ std = true }`.
 
 ```pion
 import "prompt"
+import "os"
 import "term"
 
-///| Live prompt on a terminal; one line of standard input otherwise.
+///| Live prompt on a terminal (keys from standard input, prompt on standard error),
+///| one line of standard input otherwise.
 fn ask_select(w : World, p : prompt::Select) -> Result[Int, String] {
-  if !term::is_terminal(w, 0) || !term::is_terminal(w, 1) {
+  if !term::is_terminal(w, 0) || !term::is_terminal(w, 2) {
     return match io_read_line(w) {
       Some(line) => p.parse_line(line)
       None => Err("no answer on standard input")
     }
   }
   term::make_raw(w, 0)?
+  let mut failed : Option[String] = None
   let read = fn() {
     match term::read_input(w, 4096, 50) {
       Ok(Data(b)) => Some(b)
       Ok(Timeout) => Some(Bytes::new(0))
-      _ => None
+      Ok(Eof) => None
+      Err(e) => {
+        failed = Some(e)
+        None
+      }
     }
   }
-  let size = fn() { match term::size(w, 1) { Some(s) => (s.cols, s.rows), None => (80, 24) } }
-  let out = p.run(read, fn(s) { io_print(w, s) }, size)
+  let size = fn() { match term::size(w, 2) { Some(s) => (s.cols, s.rows), None => (80, 24) } }
+  let out = p.run(read, fn(s) { let _ = os::stderr_write_str(w, s) }, size)
   let _ = term::restore(w, 0)
+  if failed is Some(e) { return Err("reading the terminal: " + e) }
   match out {
     Submit(i) => Ok(i)
     Cancel => Err("cancelled")
@@ -146,6 +156,7 @@ The contract of `drive` / `run`:
 
 - `read()` returns the next chunk of input bytes; `Some(empty)` means the read timed out (a lone Esc pending in the decoder is then taken as the Esc key — without a timeout Esc only resolves when the next key arrives); `None` means end of input.
 - `write(s)` must write `s` unchanged (raw mode: no `\n` → `\r\n`).
+- A read error must not look like the end of input to the user: the wiring above keeps the error, ends the prompt, restores the terminal and then reports it.
 - `size()` returns `(columns, rows)`; rows ≤ 0 means unknown.
 - `queue`: pass the same `KeyQueue` to prompts asked one after another, so that keys arriving in the same read as an answer (typed ahead, or sent in one write by a script driving a pseudo-terminal) go to the next prompt instead of being dropped.
 
@@ -155,12 +166,16 @@ The contract of `drive` / `run`:
 
 - In raw mode the terminal does not turn Ctrl+C into SIGINT: it arrives as a key and the prompt answers `Cancel`. The caller restores the terminal, then picks the exit code (130 is the usual one for an interrupted prompt).
 - `drive` switches bracketed paste on (`CSI ?2004h`) when it starts and off again on every return path, and always leaves the cursor visible when it returns. It cannot run if the process is killed: a caller that installs a terminate handler (`os::install_terminate_handler`) can make `read` return `None` when `os::terminated_signal(w) != 0`, which ends the prompt with `Eof` and reaches the caller's `term::restore`.
-- A panic inside a `validate` or `completer` closure aborts the process like any Pion panic, with the terminal still in raw mode; keep those closures total.
-- Prompts write to standard output (`io_print`): the runtime has no unbuffered stderr print without a newline. The wiring above therefore only prompts when standard output is a terminal too.
+- A panic inside a `validate` or `completer` closure aborts the process like any Pion panic, with the terminal still in raw mode. Write them so they cannot panic: no indexing or `slice` with unchecked positions, no `panic`; report a problem by returning `Err("message")` (validator) or `None` (completer).
 
 ## Safety
 
-Everything a prompt draws comes from `LineBuf`, which runs untrusted text through `sanitize`: C0 controls and DEL become caret notation (`ESC` → `^[`, `CR` → `^M`, `BEL` → `^G`), C1 controls, the bidirectional formatting characters (U+061C, U+200E/F, U+202A–U+202E, U+2066–U+2069) and U+2028/U+2029 become `<U+XXXX>`. That covers option labels, messages, defaults, placeholders, help text, validator messages, typed and pasted text, summaries and the echoed input in fallback errors. Apart from the renderer's own cursor-movement and erase sequences, theme strings are the only escape sequences that reach the terminal. Bracketed paste is literal: a pasted CR, LF or escape sequence becomes text in the line, never a key. The filter matches what a label says: escape sequences inside a label are skipped for matching but still shown visibly.
+Text from the caller (messages, option labels, defaults, placeholders, help, history, validator messages, completions) and from the user (typed and pasted text) is untrusted. Two rules apply to all of it:
+
+1. **Well-formed UTF-8 first.** A Pion `String` can hold any bytes (`\xHH` literals, file names, process output). Every entry point runs text through `clean_utf8`, which replaces each ill-formed sequence (truncated, stray continuation byte, overlong form such as `C0 9B` for ESC, surrogate, above U+10FFFF) with U+FFFD. Everything after that may assume well-formed text; nothing reads past the end of a string.
+2. **Nothing invisible or active reaches the terminal.** `sanitize` shows C0 controls and DEL in caret notation (`ESC` → `^[`, `CR` → `^M`, `BEL` → `^G`), and C1 controls, the bidirectional formatting characters (U+061C, U+200E/F, U+202A–U+202E, U+2066–U+2069), U+2028 / U+2029 and the invisible Default_Ignorable code points as `<U+XXXX>`: U+00AD, U+034F, U+17B4–17B5, U+180E, U+200B, U+2060–U+206F, U+FEFF, U+FFF0–FFF8, U+1BCA0–1BCA3, U+1D173–1D17A and U+E0000–E0FFF (so `admin` and `ad<U+200B>min` look different). Kept, because text needs them to render: ZWNJ / ZWJ, variation selectors (U+FE00–FE0F, U+E0100–E01EF, Mongolian U+180B–180D / U+180F), Hangul fillers and tag characters inside an emoji tag sequence (🏴 + tags, the subdivision flags). Widths are measured on the sanitized text, grapheme by grapheme, the way `vt100::Terminal` draws it, so the computed width and the drawn width agree.
+
+Apart from the renderer's own cursor-movement and erase sequences, theme strings are the only escape sequences that reach the terminal. Bracketed paste is literal: a pasted CR, LF or escape sequence becomes text in the line, never a key. The filter matches what a label says: escape sequences inside a label are skipped for matching but still shown visibly.
 
 `sanitize` is a local implementation; once the shared `ansi` package lands, the two will be merged.
 
@@ -168,7 +183,7 @@ Everything a prompt draws comes from `LineBuf`, which runs untrusted text throug
 
 | Limit | Value | Where |
 | --- | --- | --- |
-| Paste | 4 MiB | `vt100::InputParser` (bytes beyond are dropped by the decoder) |
+| Paste | 4 MiB | `vt100::InputParser` drops the bytes of a paste beyond 4 MiB without telling the caller: the editor receives the first 4 MiB and cannot know it was cut |
 | Line | 16 MiB (`max_line_bytes`) | inserts, completions and `set_text` are cut at a character boundary |
 | List window | 1..10000 rows | `height` |
 | Width | 1..65535 columns | every `render` |
@@ -188,13 +203,13 @@ Cost per key is linear in the line length for edits (the line is a `String`) and
 
 ## Tests
 
-`pionc test packages/prompt`: 66 tests.
+`pionc test packages/prompt`: 68 tests.
 
 - `xterm_test.pion` — golang.org/x/term v0.48.0 `terminal_test.go`: all 56 `keyPressTests` at every bytes-per-read split through `InputParser`, `TestClose`, `TestReadLineProcessesDataWithEOF`, `TestCRLF`, `TestPasswordNotSaved`, `TestReadPasswordDisabledAutoCompleteCallback`, the line-ending cases of `TestReadPasswordLineEnd` (its backspace-in-line cases belong to x/term's cooked-mode password reader, which has no counterpart here). `TestRender` checks x/term's own incremental output bytes and is replaced by the screen tests.
 - `rustyline_test.pion` — rustyline 19.0.0 `src/test/common.rs`, `emacs.rs`, `history.rs`, the `line_buffer.rs` unit tests and `layout.rs` `unicode_width`, for every binding this editor has.
 - `inquire_test.pion` — inquire 0.9.5 `text`, `password`, `confirm`, `select` and `multiselect` tests (including the regressions #29, #30, #31, #195, #238, #294, #344).
 - `screen_test.pion` — every prompt driven by bytes into `vt100::Terminal`, asserting screen text, cursor and cell styles after each step: CJK / emoji editing, horizontal scrolling, width changes between frames, `Select` window scrolling and filtering, `MultiSelect` limits, collapse to one line, styles, hostile labels / defaults / pastes, `drive` with split escape sequences, Esc on read timeout, `KeyQueue`, bracketed paste on / off, tall frames.
-- `fallback_test.pion`, `edge_test.pion` — the line parsers; widths 0 / 1, height 0, zero options, a 3 MiB option, 50 000 options, a 3.5 MB paste, the 16 MiB cap, `Int` extremes, every control class through `sanitize`, the grapheme fast paths against `unicode_segment` for every scalar.
+- `fallback_test.pion`, `edge_test.pion` — the line parsers; widths 0 / 1, height 0, zero options, a 3 MiB option, 50 000 options, a 3.5 MB paste, the 16 MiB cap, `Int` extremes, every control class and the Default_Ignorable rule through `sanitize` (with drawn width = computed width), ill-formed UTF-8 in every input, the grapheme fast paths and the Prepend table behind them against `unicode_segment` for every scalar (that test fails when a Unicode update changes Prepend).
 
 ## Benchmark
 
