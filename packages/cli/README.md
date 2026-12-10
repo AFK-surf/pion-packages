@@ -27,11 +27,45 @@ Accepts `args : Array[String]` and an optional environment (`Map[String, String]
   - Built-in `-h`/`--help` and `-V`/`--version` return structured `Err(CliError::DisplayHelp(String))` / `Err(CliError::DisplayVersion(String))` (never calls `exit()`)
   - Column-aligned compact (`-h`) and detailed (`--help`, showing `long_about`, `long_help`, `[env: ...]`, `[default: ...]`, `[possible values: ...]`) help text; `hide(true)` omits flags/subcommands from help, suggestions, and completions
   - Unknown flags and subcommands compute **Damerau-Levenshtein (OSA)** edit distance (with O(1) length-difference pruning against overlong inputs) and suggest `"did you mean '--output'?"`
+  - Parse errors render as a compact `error:` / `tip:` / `Usage:` report by default, or in the clap 4.5 layout with `Command::help_style` (see *What's new in 0.3.0*)
 - **Shell Completion Scripts**:
   - `generate_completions(cmd, Shell::Bash | Shell::Zsh | Shell::Fish | Shell::PowerShell | Shell::Elvish)` emits completion scripts with subcommands, long/short/negative flags, `possible_values`, and injection-safe escaping of quotes, newlines, colons, brackets, and shell metacharacters
 - **Precompiled Hot Path & Safety**:
   - `Command::compile()` pre-validates definitions (duplicate flags/IDs/aliases, `MAX_SUBCOMMAND_DEPTH`, 3-color DFS cycle detection for `requires`) and builds O(1) lookup tables (128-entry ASCII `FixedArray[Int]` for short flags + flat parse-state arrays) for linear O(N) parsing across 50k–100k+ argument batches
 - **Dual Target**: Native + `wasm32` (`packages/cli/wasm_smoke`, which also exercises every 0.2 generator and prints byte-identical output in all four build modes).
+
+## What's new in 0.3.0
+
+- **Compact error reports by default; `help_style` turns on the clap layout for help and errors together.** Without `Command::help_style`, `CliFailure::message(style)` / `render(style)` print one `error:` line, an optional `tip:`, one `Usage:` line in the 0.1 help layout that built-in `-h` uses, and `For more information, try '--help'.` (when the command has a help flag), with no color. Calling `help_style(...)` registers the clap 4.5 layout for built-in help *and* error reports, which are byte-identical to 0.2.1 (`golden_test.pion` replays 109 failing command lines of five commands and 12 definition errors with `help_style` against the 0.2.1 output). Subcommands inherit it, as before. For `relman-min api` (a required positional missing):
+
+  ```text
+  # 0.2.1 (and 0.3.0 with help_style)            # 0.3.0 default
+  error: the following required arguments        error: the following required argument was not provided: '<URL>'
+  were not provided:
+    <url>                                          Usage: relman-min api [OPTIONS] <URL>
+
+  Usage: relman-min api [OPTIONS] <url>          For more information, try '--help'.
+
+  For more information, try '--help'.
+  ```
+
+  The compact report names every argument the way the user writes it — `--long`, else `-s`, else `<NAME>` as in the usage line, through the same function the usage line uses — never by its id. Where the error carries the token the user typed (a missing value, an unknown argument, `--help=x`), it shows that token; otherwise the long name is preferred (`the argument '--out' cannot be used with '-f'`, `the argument '--user' requires '--pass' to be present`, `invalid value 'mid' for '--level': not in possible values` with a `tip:` listing them). A missing subcommand reads `error: a subcommand is required` with a `tip:` listing the visible subcommands (the first eight, then `...`); a value given to a switch reads `error: '--loud' does not take a value (got 'yes')`; an unknown option and an extra positional both read `error: unexpected argument '<as typed>'`, with `  tip: did you mean '--name'?` for a typo and, in a command with a `last(true)` positional, `  tip: to pass '--nope' as a value, use '-- --nope'`. Other errors read as `cli_error_to_string(f.error)`. Help and version text (`DisplayHelp`, `DisplayVersion`) are printed verbatim. `CliFailure::usage` follows the report: the 0.1 layout (`relman-min api [OPTIONS] <URL>`) by default, the clap layout with `help_style`.
+- **The 0.1-layout usage line lists required options and writes `--` before a `last(true)` positional**, in built-in help and in error reports, as clap does: `relman-min download [OPTIONS] -o <OUTPUT> <URL>`, `relman bg start [OPTIONS] <NAME> -- <COMMAND>...`, `ext [OPTIONS] [-- <REST>...] [COMMAND]` (0.2.1: `[OPTIONS] <URL>`, `<NAME> <COMMAND>...`, `[REST]...`). The Arguments and Options sections are unchanged.
+- **Builder-only fields are private.** A builder registers the parse-time handler of its feature, so a field written without the builder would be ignored. Those fields are now `priv` (Pion `E_PRIVATE_FIELD` outside the package): `Arg`'s `conflicts`, `requires_ids` and `allow_hyphen_values_flag`; `ArgExt`'s alias lists and `requires_if` / `required_if_eq` / `required_unless_present` lists; `CommandExt::groups_list`; the registered handlers; and the internals of `CompiledCommand`. A struct with a private field cannot be built or updated with a struct literal outside the package either, so `Arg`, `ArgExt`, `CommandExt` and `CompiledCommand` come only from their builders (`Arg::{ ..a, xflags: ... }`, which silently skipped `num_args` in 0.2.1, no longer compiles). Read them with `Arg::get_conflicts`, `get_requires`, `is_allow_hyphen_values_set`, `get_aliases`, `get_short_aliases`, `get_deprecated_aliases`, `get_requires_if`, `get_required_if`, `get_required_unless` and `Command::get_groups`; these return copies, so changing the returned array does not change the definition. `audit/check_private_fields.py` (CI) checks 18 such writes fail to compile.
+- **Builders have value semantics.** Every builder of `Arg`, `ArgExt`, `ArgGroup`, `Command` and the typed keys returns a new value and changes nothing its receiver holds, and arrays passed to a builder are copied; a key reused in several subcommands can be refined per subcommand (`base.conflicts_with("b")` in one, `base.alias("x")` in another) without touching `base`. In 0.2.x, `conflicts_with`, `requires`, aliases, the conditional requirements, `group`, `arg(s)`, `subcommand(s)` and `alias(es)` appended to arrays the receiver shared, so a variant leaked into its base (`v030_value_test.pion` checks every builder). A builder call whose result is dropped therefore no longer changes anything: write `cmd = cmd.arg(a)`, not `cmd.arg(a)`. Adding arguments one at a time copies the list each time (a 4,000-argument command builds in O(n²) copies, about 8 million element copies); `Command::args([...])` adds a list in one copy. `Command` keeps its public fields: none of them depends on a handler, and `subcommands_list` filled without `Command::subcommand(s)` is still an `InvalidDefinition`.
+- **More features cost nothing until used.** Besides 0.2.1's list, these are now registered by their builders: the clap error report and usage line (`help_style`), subcommand setting inheritance (`help_style`, `env_prefix`), external subcommands, long / short / deprecated aliases, positional `allow_hyphen_values`, `conflicts_with` / `requires` checks, and deprecated subcommands. The variadic last positional is recorded in the compiled command instead of a copied `Arg`.
+- **Size.** `size/app` is the argument handling of a real small CLI (`relman-min`: three subcommands, a global switch, indexed positionals, an env fallback, a `last(true)` tail, `try_parse_argv_with`); `size/check_size.py` pins the `cli` code bytes of all four programs and prints each program's read-only data (whole program: it cannot be attributed to a package):
+
+  | `cli` code bytes, `--release` | 0.2.1 macOS ARM64 | 0.3.0 macOS ARM64 | 0.2.1 Linux x86-64 | 0.3.0 Linux x86-64 |
+  | --- | ---: | ---: | ---: | ---: |
+  | `size/app` (`relman-min` arguments) | 56,412 | 50,684 (−10.2%) | 61,653 | 54,315 (−11.9%) |
+  | `size/min` (two options) | 46,552 | 42,636 (−8.4%) | 49,861 | 44,862 (−10.0%) |
+  | `size/medium` (subcommands, env, typed values, `help_style`) | 75,456 | 78,892 (+4.6%) | 82,224 | 85,463 (+3.9%) |
+  | `size/full` (medium + completion, man, Markdown) | 131,464 | 134,932 (+2.6%) | 143,065 | 146,449 (+2.4%) |
+  | read-only data of `size/app` (whole program) | 7,879 | 8,007 | 8,736 | 8,864 |
+
+  The 0.3.0 goal for `size/app` was 41 KB on macOS and 44 KB on Linux; it is 50.7 KB and 54.3 KB. Two later changes cost about 4.7 KB of that and were taken on purpose: error reports that name arguments as the user writes them, list possible values and subcommands, and put required options and `--` in the usage line (about 3.1 KB of code and 0.8 KB of read-only data, linked by every program, also those with `help_style`), and builders with value semantics (about 1.6 KB: every builder now copies the array it extends instead of appending to the one its receiver shares; see below). Before them it was 46.0 KB and 49.4 KB. What `size/app` still holds is behavior every such program gets by default: subcommands (parsing a subcommand chain, global values passed down and back, the built-in `help` subcommand) about 5.5 KB, built-in `-h` help 4.5 KB, typo suggestions 2.7 KB, the error text 1.5 KB, and builders about 7 KB (each `Arg::{ ..self, x }` copies all fields). Table-driven name registration and lazily computed help / version lookups were tried and saved almost nothing: the compiler inlines the shared helpers back. The rest is on the compiler side (struct updates copy every field; element loads through field chains take reference counts). Programs that enable `help_style` keep the clap report and also link the compact one (it is the default path of `CliFailure::render`, so the linker cannot drop it), so they are 2.4–4.6% larger than with 0.2.1 (`size/medium`, `size/full`).
+- **Speed** is unchanged: retired instructions of the three workloads below (median of 11 runs, run-to-run spread about ±0.2%), 0.2.1 → 0.3.0: W1 4,259.8 M → 4,247.0 M (−0.30%), W2 82.51 M → 82.27 M (−0.30%), W3 1,132.8 M → 1,134.1 M (+0.12%, within the spread). The deterministic counts agree: reference-count operations and allocations are the same on W1 and W2 and 10k fewer on W3. The usage line's required options and `--` cost nothing unless a command has them.
 
 ## What's new in 0.2.1
 
@@ -49,7 +83,7 @@ Accepts `args : Array[String]` and an optional environment (`Map[String, String]
 
   These are lower bounds: a real 9-subcommand program that uses completion, `help_style`, `possible_values`, `range_int64`, custom parsers, env fallbacks, `last` and `global` went from 113.6 to 92.5 KB of `cli` code on macOS ARM64 (−19%) and from 131.0 to 101.4 KB on Linux x86-64 (−23%); the whole binary shrank by 1.8% / 6.0%. The more features a program enables, the closer it gets to the 0.2.0 size, by design: those features now cost only where they are used.
 
-  Built-in help, error reports and parse results are unchanged: `golden020_test.pion` replays 175 command lines and the default help of five commands, including a real multi-subcommand shape (typed keys shared across subcommands with `index`, several positionals, a `last(true)` tail, global and per-subcommand options), against the exact 0.2.0 output.
+  Built-in help, error reports and parse results are unchanged: `golden020_test.pion` (since 0.3.0 `golden_test.pion`) replays 175 command lines and the default help of five commands, including a real multi-subcommand shape (typed keys shared across subcommands with `index`, several positionals, a `last(true)` tail, global and per-subcommand options), against the exact 0.2.0 output.
 - **Environment lookup function.** `Command::try_parse_argv_with(argv, env)` and `Command::parse_from_argv_with(argv, env)` take `env : (String) -> Option[String]` and ask it only for the variables of options that are absent from the command line, so `app.try_parse_argv_with(world_args(w), fn(k) { env_get(w, k) })` replaces a hand-maintained list of variable names. `env_keys(cmd)` lists every variable the command tree reads (explicit `env` names and `env_prefix` names, sorted, without duplicates). The `Map` entry points stay.
 - **The last `Multi` positional is variadic.** When it is the command's last positional, `Multi::string("command").index(1).last(true)` takes every value after `--`, like clap's `ArgAction::Append` positionals; `.positional()` is no longer required (and still accepted). The same holds for an `Arg` positional with `ArgAction::Append` or an unbounded `num_args`. An earlier one keeps taking one value, as in 0.2.0.
 - **`Command::check()`**, the counterpart of clap's `Command::debug_assert`: it reports definitions that parse, but not the way they read (an `index` that differs from the definition order, positional-only settings on an option, a bounded `num_args` on a positional, a repeatable positional that is not the last, `value_delimiter` on a single-value option), each with its subcommand path. Parsing never calls it, so such a definition does not stop a shipped program: call it in a unit test (see *Wiring it into a program*). Definition errors that `compile` does reject now name the subcommand they come from (`relman bg start: duplicate short flag '-a'`).
@@ -62,7 +96,7 @@ Accepts `args : Array[String]` and an optional environment (`Map[String, String]
 - **Definition/access checks**: reading an id the command never defined is now a definition error, as in clap ("Mismatch between definition and access"). `try_get_string` / `try_get_many` return `Err(CliError::UndefinedId(id))`; `is_defined(id)` tests it. See *Migrating from 0.1*.
 - **Completion**: PowerShell and Elvish join Bash / Zsh / Fish (`Shell::PowerShell`, `Shell::Elvish`, clap_complete layout). Dynamic completion follows cobra's `__complete` protocol: `complete(cmd, words, cursor)` is a pure function, `complete_command()` is the hidden subcommand, `complete_argv(cmd, argv)` answers a request from `main`, and `generate_dynamic_completions(name, shell)` emits the callback script for all five shells. Every generated script is loaded into the real shell by `audit/run_shells.sh`, including scripts generated from definitions whose help, about and values carry each shell's quote and substitution characters (PowerShell's typographic quotes U+2018..U+201B included).
 - **Docs**: `generate_man` / `generate_man_tree` (roff, clap_mangen layout) and `generate_markdown` / `generate_markdown_tree` (cobra doc layout). Every interpolated string is escaped for its context: roff text, one-line roff fields and `.TH` arguments (no text can start a request); Markdown treats help text as plain text (`<`, `>`, `&` escaped; headings, links and list items kept on one line; code fences longer than any backtick run inside).
-- **Help and errors**: `HelpStyle::plain(width)` / `HelpStyle::colored(width)` render the clap 4.5 layout (Commands, Arguments, Options), wrapped by display width (`unicode_width`, CJK-safe) and optionally ANSI-styled; `Command::help_style(s)` applies it to built-in `-h` / `--help`. `Command::try_parse_argv` returns `CliFailure` (error + failing subcommand) whose `render(style)` prints clap's `error:` / `tip:` / `Usage:` / `For more information, try '--help'.` format; `exit_code(err)` is 2 for usage errors and 0 for help / version.
+- **Help and errors**: `HelpStyle::plain(width)` / `HelpStyle::colored(width)` render the clap 4.5 layout (Commands, Arguments, Options), wrapped by display width (`unicode_width`, CJK-safe) and optionally ANSI-styled; `Command::help_style(s)` applies it to built-in `-h` / `--help`. `Command::try_parse_argv` returns `CliFailure` (error + failing subcommand) whose `render(style)` prints clap's `error:` / `tip:` / `Usage:` / `For more information, try '--help'.` format (since 0.3.0 for commands with `help_style`; the default is a compact report); `exit_code(err)` is 2 for usage errors and 0 for help / version.
 - **clap parity is measured, not assumed**: `audit/run_diff02.sh` runs 110 option-combination cases (`num_args`, optional values, `allow_hyphen_values`, `--`, `last`, trailing var args, clusters, prefix inference, groups, external subcommands) through this package and through Rust clap 4.5.32; the only differences are the 6 documented divergences in `audit/diff02_expected.txt`.
 - **clap / cobra gaps closed**: `ArgGroup` (exclusive, `required`, `together`), `conflicts_with` / `requires` on group ids, `requires_if`, `required_if_eq`, `required_unless_present`, `value_parser`, `range_int64`, `num_args(min, max)`, `default_missing_value`, `last(true)`, `trailing_var_arg`, positional `allow_hyphen_values`, `allow_external_subcommands`, `env_prefix`, hidden `alias` / `short_alias`, `deprecated_alias` / `deprecated` (warnings via `ArgMatches::warnings()`), `infer_subcommands`, `infer_long_args`, and `@file` response files (`response_file_refs` + `expand_response_files`).
 
@@ -95,7 +129,20 @@ Accepts `args : Array[String]` and an optional environment (`Map[String, String]
 
 ## Wiring it into a program
 
-`packages/cli/example` builds exactly this program (Native and Wasm32):
+**1. Add a `check()` unit test first.** `Command::check` (clap's `debug_assert`) reports definitions that parse, but not the way they read; parsing never runs it, so a questionable definition shows up in `pionc test` instead of silently at run time. Put the command in a function the test can call:
+
+```pion
+test "cli definition" {
+  match app().check() {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, e.message())
+  }
+}
+```
+
+`CliError::message()` is the error without the terminal `error: ` lead-in (for `check()`, one finding per line, each starting with the subcommand path).
+
+**2. Parse in `main`.** `packages/cli/example` builds exactly this program (Native and Wasm32):
 
 ```pion
 import "cli"
@@ -153,24 +200,30 @@ pub fn main(w : World) -> Int {
 }
 ```
 
-Check the definition in a unit test (`Command::check`, clap's `debug_assert`), so a questionable definition shows up in `pionc test` instead of at run time:
-
-```pion
-test "cli definition" {
-  match app().check() {
-    Ok(_) => ()
-    Err(e) => debug_assert(false, e.message())
-  }
-}
-```
-
-`CliError::message()` is the error without the terminal `error: ` lead-in (for `check()`, one finding per line, each starting with the subcommand path).
-
 `greet hello Ann -n 2 -v` prints two greetings and exits 0; `greet -V` / `greet --help` print to stdout and exit 0; `greet hello` prints a clap-style error to stderr and exits 2. For shell completion, print `cli::generate_dynamic_completions("greet", shell)` once (for example from a `completions <shell>` subcommand) and source it; the script calls back into `greet __complete ...`, which `complete_argv` answers.
+
+## Upgrading from 0.2.1
+
+Every definition 0.2.1 accepts through the builders is accepted and parses the same (`golden_test.pion`: 202 command lines of five commands, with and without env values, give byte-identical matches, exit codes and `cli_error_to_string` texts; the only difference is the usage line of help text, below). What changes:
+
+| What | 0.2.1 | 0.3.0 |
+| --- | --- | --- |
+| `CliFailure::message` / `render` of a command without `help_style` | clap 4.5 layout (`error:` with styled argument names, `Usage:` in clap layout, `For more information, try '--help'.`) | compact: one error line naming arguments as the user writes them, optional `tip:`, `Usage:` in the 0.1 help layout, `For more information, try '--help'.`; no color |
+| `CliFailure::usage` of a command without `help_style` | clap layout (`p [OPTIONS] <input> [output]`) | 0.1 layout, as in built-in help (`p [OPTIONS] <INPUT> [OUTPUT]`) |
+| Commands with `help_style` (and their subcommands) | clap layout | unchanged, byte for byte (definition errors included) |
+| A builder call whose result is dropped (`cmd.arg(a)` as a statement, `let v = base.conflicts_with("b")` then using `base`) | changed the receiver for `arg(s)`, `subcommand(s)`, `alias(es)`, `conflicts_with`, `requires`, aliases, conditional requirements, `group` | changes nothing: builders return a new value (defect fix; rebind the result) |
+| `CliFailure` built with a struct literal outside the package | compiled | `E_PRIVATE_FIELD` (it gained a private field for the registered report); it comes from `try_parse_argv*` |
+| Usage line of built-in help (0.1 layout) with a required option or a `last(true)` positional | `Usage: t [OPTIONS] <URL>`, `Usage: t [OPTIONS] <NAME> <COMMAND>...` | `Usage: t [OPTIONS] -o <OUTPUT> <URL>`, `Usage: t [OPTIONS] <NAME> -- <COMMAND>...` (`[-- <REST>...]` when optional) |
+| Reading `Arg::conflicts` / `requires_ids` / `allow_hyphen_values_flag`, `ArgExt` alias and `required_*` / `requires_if` lists, `CommandExt::groups_list` | public fields | `E_PRIVATE_FIELD`: use `get_conflicts`, `get_requires`, `is_allow_hyphen_values_set`, `get_aliases`, `get_short_aliases`, `get_deprecated_aliases`, `get_requires_if`, `get_required_if`, `get_required_unless`, `Command::get_groups` (they return copies) |
+| `Arg::{ ..a, f: v }` or `ArgExt::{ .. }` / `CommandExt::{ .. }` / `CompiledCommand::{ .. }` outside the package | compiled (and could bypass a handler) | `E_PRIVATE_FIELD`: use the builders |
+
+To keep 0.2.1's error output, call `help_style(HelpStyle::plain(0))` (or the style you already pass to `message`) on the root command.
+
+Questionable definitions (an `index` that differs from the definition order, positional-only settings on an option, ...) keep their meaning and are reported by `Command::check()`; they do not become definition errors. Call `check()` in a unit test (see *Wiring it into a program*).
 
 ## Upgrading from 0.2.0
 
-Every definition 0.2.0 accepted is accepted and parses the same, except the undocumented construction forms below; questionable definitions (an `index` that differs from the definition order, positional-only settings on an option, ...) keep their 0.2.0 meaning, are reported by `Command::check()`, and become definition errors in 0.3. These inputs give a different result:
+Every definition 0.2.0 accepted is accepted and parses the same, except the undocumented construction forms below; questionable definitions (an `index` that differs from the definition order, positional-only settings on an option, ...) keep their 0.2.0 meaning and are reported by `Command::check()`. These inputs give a different result:
 
 | Input | 0.2.0 | 0.2.1 |
 | --- | --- | --- |
@@ -190,8 +243,8 @@ Every definition 0.2.0 accepted is accepted and parses the same, except the undo
 The code of optional features is linked through the builders that enable them, so forms that bypassed the builders behave differently:
 
 - `Command::{ ..c, subcommands_list: [...] }` fails with `InvalidDefinition` on every run (the first run or any test shows it): use `c.subcommands([...])` (or `.subcommand(sub)` per subcommand). The error names the command path and this fix.
-- `CommandExt::{ ... }` / `ArgExt::{ ... }` struct literals no longer compile (they gained private fields, the registered handlers): use the builders (`Command::group`, `Command::env_prefix`, `Arg::num_args`, `Arg::alias`, ...). Reading their public fields is unchanged.
-- `requires_ids` filled directly (`a.requires_ids.push(id)` or a struct update) instead of `Arg::requires` / `requires_all` still enforces the requirement at parse time, but `compile` no longer checks those ids for `requires` cycles: use `Arg::requires`.
+- `CommandExt::{ ... }` / `ArgExt::{ ... }` struct literals no longer compile (they gained private fields, the registered handlers): use the builders (`Command::group`, `Command::env_prefix`, `Arg::num_args`, `Arg::alias`, ...). Reading their public fields is unchanged in 0.2.1 (0.3.0 makes some of them private: see *Upgrading from 0.2.1*).
+- `requires_ids` filled directly (`a.requires_ids.push(id)` or a struct update) instead of `Arg::requires` / `requires_all` still enforced the requirement at parse time in 0.2.1, but `compile` no longer checked those ids for `requires` cycles; since 0.3.0 the field is private and such code does not compile: use `Arg::requires`.
 
 ## Migrating from 0.1
 
@@ -236,6 +289,8 @@ pionc check --json packages/cli
 pionc test --json packages/cli
 sh packages/cli/audit/run_shells.sh          # load generated scripts into bash, zsh, fish, pwsh, elvish
 sh packages/cli/audit/check_typed_misuse.sh  # typed-key misuse is a compile error; undefined ids abort
+python3 packages/cli/audit/check_private_fields.py  # builder-only fields cannot be written outside the package
+python3 packages/cli/size/check_size.py  # code-size budget and on-demand features
 sh packages/cli/audit/run_diff02.sh          # 0.2 option combinations vs Rust clap 4.5.32 (needs cargo)
 pionc build -o /private/tmp/cli-smoke/smoke_debug packages/cli/wasm_smoke
 pionc build --release -o /private/tmp/cli-smoke/smoke_release packages/cli/wasm_smoke
@@ -331,11 +386,11 @@ Stdout SHA-256 is identical between versions on every workload. The cost comes f
 | Global `ArgAction::Count` across levels (`-v run -v`) | Overwritten to `1` per level | n/a | Accumulates across levels (`2`) | Strictly more consistent for nested global verbosity flags |
 | Subcommand nesting depth | Unbounded (1,000+ levels) | n/a | Bounded by `MAX_SUBCOMMAND_DEPTH = 64` (`InvalidDefinition`) | Explicit stack-safety guard against deeply nested DoS trees |
 | `SetTrue` inline `=VALUE` & env bools | Error on `=VALUE`; env accepts `true`/`false` only | `=true/1` ok | Aligned with `clap`: rejects `=VALUE`, env accepts `true`/`false` only | Prevents silent/ambiguous flag values |
-| `index` / `last` / `trailing_var_arg` on an option (has a short or long name) | Panics at build time (debug assert) | n/a | Ignored: the option parses as without them (`Command::check` reports it) | Kept in 0.2.1 so working definitions do not break; planned to be a definition error in 0.3 |
-| Positional `index` that differs from the definition order | Orders positionals by index | n/a | Ignored: values go by definition order (`Command::check` reports it) | Planned to be a definition error in 0.3 |
-| `num_args(min, max)` with `max > 1` bounded on a positional | Takes `min..=max` values | n/a | Takes one value (`Command::check` reports it) | Planned to be a definition error in 0.3 |
-| Inherited global long name equal to a subcommand's own negative flag (or the other way round) | Build-time assert (duplicate name) | n/a | The global wins (`Command::check` reports it) | Planned to be a definition error in 0.3 |
-| `value_delimiter` on a single-value `Set` option | Splits the value | n/a | Not split (splitting applies to `Append` / multi-value arguments; `Command::check` reports it) | Planned to follow clap in 0.3 |
+| `index` / `last` / `trailing_var_arg` on an option (has a short or long name) | Panics at build time (debug assert) | n/a | Ignored: the option parses as without them (`Command::check` reports it) | Reported by `Command::check()`; parsing keeps this meaning |
+| Positional `index` that differs from the definition order | Orders positionals by index | n/a | Ignored: values go by definition order (`Command::check` reports it) | Reported by `Command::check()`; parsing keeps this meaning |
+| `num_args(min, max)` with `max > 1` bounded on a positional | Takes `min..=max` values | n/a | Takes one value (`Command::check` reports it) | Reported by `Command::check()`; parsing keeps this meaning |
+| Inherited global long name equal to a subcommand's own negative flag (or the other way round) | Build-time assert (duplicate name) | n/a | The global wins (`Command::check` reports it) | Reported by `Command::check()`; parsing keeps this meaning |
+| `value_delimiter` on a single-value `Set` option | Splits the value | n/a | Not split (splitting applies to `Append` / multi-value arguments; `Command::check` reports it) | Reported by `Command::check()`; parsing keeps this meaning |
 | `get_double` for `inf` / `-inf` / `infinity` / `NaN` | Accepted (IEEE-754) | Accepted | Aligned with Rust `f64::from_str` (exact IEEE-754 rounding + `inf`/`NaN`) | 0/54 differences vs Rust `str::parse` |
 
 ### Honest Benchmark Notes & Scope Boundaries

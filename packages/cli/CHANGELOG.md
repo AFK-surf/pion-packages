@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0
+
+### Changed (breaking)
+- Error reports: without `Command::help_style`, `CliFailure::message` / `render` print a compact report — one error line that names arguments as the user writes them (`--long`, `-s`, `<NAME>`; never the id), an optional `tip:` (typo suggestion, possible values, available subcommands, `-- --x` in a command with a `last(true)` positional), `Usage:` in the 0.1 help layout and `For more information, try '--help'.`, no color — and `CliFailure::usage` holds the 0.1-layout usage.
+- The 0.1-layout usage line (built-in help and error reports) lists required options (`-o <OUTPUT>`) and writes `--` before a `last(true)` positional: `<NAME> -- <COMMAND>...`, `[-- <REST>...]`. `help_style` registers the clap 4.5 layout for built-in help and error reports together; with it, error reports are byte-identical to 0.2.1. Parse results, exit codes and `cli_error_to_string` texts are unchanged (`golden_test.pion`), except the usage line of help text.
+- Builder-only fields are `priv`: `Arg::conflicts`, `requires_ids`, `allow_hyphen_values_flag`; `ArgExt`'s alias lists and `requires_if` / `required_if_eq` / `required_unless_present` lists; `CommandExt::groups_list`; the registered handlers; `CompiledCommand`'s internals. `Arg`, `ArgExt`, `CommandExt` and `CompiledCommand` can no longer be built or updated with a struct literal outside the package (0.2.1 let `Arg::{ ..a, xflags: ... }` skip the `num_args` handler silently). `audit/check_private_fields.py` (CI) pins this.
+
+- Builders have value semantics: every builder returns a new value and changes nothing its receiver holds; arrays passed to builders are copied. A builder call whose result is dropped no longer changes the receiver (rebind: `cmd = cmd.arg(a)`). Adding arguments one by one copies the list each time; `Command::args([...])` adds a list in one copy.
+- `CliFailure` gained a private field (the clap report registered by `help_style`), so it can no longer be built with a struct literal outside the package.
+
+### Fixed
+- Builders appended to arrays shared with their receiver: `let v = base.conflicts_with("b")` (likewise `requires`, `alias`, `short_alias`, `deprecated_alias`, `requires_if`, `required_if_eq`, `required_unless_present`, `ArgGroup::arg(s)`, `Command::group`, `arg(s)`, `subcommand(s)`, `alias(es)`) also changed `base`, so a key reused across subcommands leaked one subcommand's settings into the others. `Command::group` had this defect in 0.2.1 as well.
+- With `help_style`, a definition error (`InvalidDefinition`) is reported in the clap layout like every other error, as in 0.2.1.
+
+### Added
+- Read accessors returning copies: `Arg::get_conflicts`, `get_requires`, `is_allow_hyphen_values_set`, `get_aliases`, `get_short_aliases`, `get_deprecated_aliases`, `get_requires_if`, `get_required_if`, `get_required_unless`, `Command::get_groups`.
+- `size/app` (the argument handling of a real small CLI) in `size/check_size.py`, which now also prints each program's read-only data.
+
+### Changed
+- Code size: the clap error report and usage line, subcommand setting inheritance, external subcommands, aliases, positional `allow_hyphen_values`, `conflicts_with` / `requires` checks and deprecated subcommands are registered by their builders; the variadic last positional is recorded in the compiled command instead of a copied `Arg`. `cli` code of `size/app` went from 56,412 to 50,684 bytes on macOS ARM64 and from 61,653 to 54,315 bytes on Linux x86-64; `size/min` from 46,552 to 42,636 and from 49,861 to 44,862; `size/medium` (with `help_style`) grew from 75,456 to 78,892 and from 82,224 to 85,463 (the compact report is linked although `help_style` replaces it). Parse speed is unchanged: W1 / W2 / W3 retired instructions −0.30% / −0.30% / +0.12% (median of 11; run-to-run spread about ±0.2%), with the same or fewer reference-count operations and allocations.
+- `Command::check()` findings stay findings: the definitions it reports keep parsing as they do (the 0.2.1 plan to make them definition errors in 0.3 is dropped).
+
 ## 0.2.1
 
 ### Added

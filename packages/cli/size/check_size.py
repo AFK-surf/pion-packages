@@ -13,6 +13,9 @@ Builds the programs in this directory with `pionc build --release`, reads
     so a program that never calls those builders must contain none of their
     functions: `absent` in `budget.json` lists them per program.
 
+It also prints each program's read-only data (`__TEXT,__const` / `.rodata`, the whole
+program: it cannot be attributed to a package), which has no budget.
+
     PIONC=/path/to/pionc python3 packages/cli/size/check_size.py [--report]
 """
 import json
@@ -33,7 +36,9 @@ def measure(pionc, prog, out_dir):
     d = json.loads(raw)
     cli = [p for p in d["packages"] if p.get("base_name") == "cli"]
     syms = [s["name"] for s in d["top_symbols"]]
-    return d["format"], d["total_bytes"], (cli[0]["code_bytes"] if cli else 0), syms
+    # Read-only data cannot be attributed to a package: report the program's whole section.
+    ro = sum(s["bytes"] for s in d.get("sections", []) if s["name"] in ("__TEXT,__const", ".rodata"))
+    return d["format"], d["total_bytes"], (cli[0]["code_bytes"] if cli else 0), syms, ro
 
 
 def main():
@@ -43,10 +48,10 @@ def main():
     fails = []
     with tempfile.TemporaryDirectory() as tmp:
         for prog, spec in budget["programs"].items():
-            fmt, total, code, syms = measure(pionc, prog, tmp)
+            fmt, total, code, syms, ro = measure(pionc, prog, tmp)
             cap = spec["cli_code_bytes"].get(fmt)
             status = "no budget" if cap is None else ("ok" if code <= cap else "OVER")
-            print("%-7s %-8s file=%d cli=%d budget=%s %s" % (prog, fmt, total, code, cap, status))
+            print("%-7s %-8s file=%d rodata=%d cli=%d budget=%s %s" % (prog, fmt, total, ro, code, cap, status))
             if cap is not None and code > cap:
                 fails.append("%s: cli code %d B > budget %d B (%s)" % (prog, code, cap, fmt))
             for frag in spec.get("absent", []):
