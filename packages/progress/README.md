@@ -237,15 +237,15 @@ default `Bar::spinner`.
 | --- | --- | ---: | ---: | ---: |
 | default bar + `Frame` | macOS arm64 | 35,724 | 90,246 | 175,416 |
 | default spinner + `Frame` | macOS arm64 | 38,564 | 90,470 | 175,808 |
-| default bar + `Frame` | Linux x86-64 | 46,964 | 90,880 | 168,824 |
-| default spinner + `Frame` | Linux x86-64 | 49,844 | 91,104 | 172,312 |
+| default bar + `Frame` | Linux x86-64 (CI runner) | 48,480 | 90,880 | 181,744 |
+| default spinner + `Frame` | Linux x86-64 (CI runner) | 51,424 | 91,104 | 182,096 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
 is the whole executable. An empty `hello` program is 6,076 / 652 / 51,600
-bytes on macOS arm64 and 16,291 / 1,344 / 33,016 on Linux x86-64. CI builds
-the probes and fails when `.text` exceeds its bound
-(`scripts/check_text_size.py`, bounds listed there).
+bytes on macOS arm64. Linux numbers are from the GitHub `ubuntu-latest`
+runner, where CI builds the probes and fails when `.text` exceeds its
+bound (`scripts/check_text_size.py`, bounds listed there).
 
 A preset template links only its own value functions; the template parser,
 style painting, `!` cuts and `{wide_msg}` fitting come in with

@@ -20,14 +20,15 @@ import sys
 import tempfile
 
 # (probe directory, what it measures, .text upper bound in bytes on
-# macOS arm64, on Linux x86-64). Bounds are the approved budgets where they
-# were met (macOS: table 40,000, bar and spinner 45,000) and the measured
-# size plus about 3% otherwise; a `hello` program is 6,076 / 16,291 bytes.
+# macOS arm64, on Linux x86-64 as built on the GitHub ubuntu-latest runner).
+# macOS bounds are the approved budgets where they were met (table 40,000,
+# bar and spinner 45,000) and the measured size plus about 5% otherwise;
+# Linux bounds are the CI runner's sizes plus about 3%.
 PROBES = [
-    ("packages/ansi/size", "paint + detect_level", 36000, 49300),
-    ("packages/table/size", "plain Table, natural width", 40000, 39600),
-    ("packages/progress/size_bar", "default Bar + Frame", 45000, 48400),
-    ("packages/progress/size_spinner", "default spinner + Frame", 45000, 51300),
+    ("packages/ansi/size", "paint + detect_level", 36000, 50900),
+    ("packages/table/size", "plain Table, natural width", 40000, 40100),
+    ("packages/progress/size_bar", "default Bar + Frame", 45000, 49900),
+    ("packages/progress/size_spinner", "default spinner + Frame", 45000, 53000),
 ]
 
 

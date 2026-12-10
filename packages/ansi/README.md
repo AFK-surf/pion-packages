@@ -238,14 +238,14 @@ Native release, Wasm32 debug and Wasm32 release (`694 B`, `sha256
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
 | `paint` + `detect_level` | macOS arm64 | 34,372 | 4,198 | 91,088 |
-| `paint` + `detect_level` | Linux x86-64 | 47,860 | 4,736 | 80,592 |
+| `paint` + `detect_level` | Linux x86-64 (CI runner) | 49,376 | 4,736 | 88,960 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
 is the whole executable. An empty `hello` program is 6,076 / 652 / 51,600
-bytes on macOS arm64 and 16,291 / 1,344 / 33,016 on Linux x86-64. CI builds
-the probes and fails when `.text` exceeds its bound
-(`scripts/check_text_size.py`, bounds listed there).
+bytes on macOS arm64. Linux numbers are from the GitHub `ubuntu-latest`
+runner, where CI builds the probes and fails when `.text` exceeds its
+bound (`scripts/check_text_size.py`, bounds listed there).
 
 Of the macOS 34,372 bytes about 10.4 KB are the SGR / OSC 8 state machine
 that keeps nested styles and every line self-contained, 2.3 KB `paint`

@@ -165,14 +165,14 @@ and `align_columns`.
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
 | plain `Table`, `render` | macOS arm64 | 32,428 | 31,317 | 122,848 |
-| plain `Table`, `render` | Linux x86-64 | 38,435 | 31,968 | 89,168 |
+| plain `Table`, `render` | Linux x86-64 (CI runner) | 38,950 | 32,064 | 99,880 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
 is the whole executable. An empty `hello` program is 6,076 / 652 / 51,600
-bytes on macOS arm64 and 16,291 / 1,344 / 33,016 on Linux x86-64. CI builds
-the probes and fails when `.text` exceeds its bound
-(`scripts/check_text_size.py`, bounds listed there).
+bytes on macOS arm64. Linux numbers are from the GitHub `ubuntu-latest`
+runner, where CI builds the probes and fails when `.text` exceeds its
+bound (`scripts/check_text_size.py`, bounds listed there).
 
 What stays out unless used: `render_fit`'s arrangement and line splitting,
 the escape-aware text functions (only `Cell::styled_text` links them),
