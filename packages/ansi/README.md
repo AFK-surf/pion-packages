@@ -23,6 +23,12 @@ let ok = ansi::Style::new().fg(ansi::Color::Ansi(2)).bold()
 io_println(w, ansi::paint(ok, "done", level) + " " + ansi::truncate(name, 30, "…"))
 ```
 
+`paint` takes plain text: an escape sequence in it is shown (`\x1b[0m`), not
+executed. To paint text that is already colored — another painted string, a
+tool's colored output — use `paint_styled`, which keeps the inner styles
+and reopens the outer one after them. For plain text both give the same
+bytes; only `paint_styled` links the escape-sequence state machine.
+
 ## API
 
 | Function | What it does | Counterpart |
@@ -31,11 +37,13 @@ io_println(w, ansi::paint(ok, "done", level) + " " + ansi::truncate(name, 30, "�
 | `ColorLevel` = `NoColor`, `Ansi16`, `Ansi256`, `TrueColor`; `.enabled()` | What a stream can show | supports-color levels 0..3, termenv `Profile` |
 | `Style::new()`, `.fg(c)` `.bg(c)` `.underline_color(c)` `.bold()` `.dim()` `.italic()` `.underline()` `.blink()` `.reverse()` `.hidden()` `.strike()`, `.is_plain()` | Build a style | anstyle `Style`, lipgloss `NewStyle()` |
 | `Style::prefix(level)`, `Style::suffix(level)` | The bytes that switch the style on / off | anstyle `render()` / `render_reset()` |
-| `paint(style, text, level)` | `text` in `style` (see *Nesting*) | chalk `chalk.red(text)`, lipgloss `Render` |
+| `paint(style, text, level)` | Plain `text` in `style`; controls other than `\n` / `\r\n` / `\t` shown as `sanitize` shows them | chalk `chalk.red(text)`, lipgloss `Render` |
+| `paint_styled(style, text, level)` | `text` that may contain SGR / OSC 8 sequences in `style` (see *Nesting*) | chalk `chalk.red(text)` around colored text |
 | `Color::downgrade(level)`, `rgb_to_256`, `rgb_to_16`, `index256_to_16`, `index256_to_rgb` | Color quantization (shared with `cellbuf`) | termenv `Profile.Convert`, anstyle-lossy |
 | `ColorEnv::from_lookup(is_tty, argv, lookup)`, `ColorEnv::new(is_tty)`, `.var(name, value)`, `.args(argv)`, `.windows(build, vt_enabled)`, `.windows_version(os_version, vt_enabled)`; `color_env_vars()` | What color detection reads: `lookup` is called for the variables in `color_env_vars()` (e.g. `fn(k) { env_get(w, k) }`); `windows_version` takes `std/os`'s `os::os_version` string (`"10.0.19045"`) | — |
 | `detect_level(env)` | The color level to use (see *Color detection*) | supports-color `supportsColor`, termenv `EnvColorProfile` |
 | `strip(s)`, `tokens(s)`, `has_escapes(s)`, `sequence_end(s, i)` | Remove / split out escape sequences | strip-ansi, ansi-regex, console `AnsiCodeIterator` |
+| `map_text(s, f)` | Apply `f` to the text between escape sequences, keeping every sequence byte for byte (a sequence holding a line break goes to `f` as text) | — |
 | `width(s, cjk?)` | Display width, escapes ignored | string-width, console `measure_text_width` |
 | `slice(s, start, end?)` | Columns `start..end`, styles reopened and closed | slice-ansi |
 | `truncate(s, max, ellipsis, position?, space?, prefer_space?)` | Cut to `max` columns | cli-truncate, console `truncate_str` |
@@ -52,12 +60,17 @@ io_println(w, ansi::paint(ok, "done", level) + " " + ansi::truncate(name, 30, "�
 
 ### Nesting and self-contained lines
 
-`paint` writes one SGR sequence per style component (foreground, background,
-underline color, then attributes) and closes each with its own reset code
-(39, 49, 59, 22, 23, 24, 25, 27, 28, 29), never with a full reset, so painted
-text can sit inside other painted text.
+`paint` and `paint_styled` write one SGR sequence per style component
+(foreground, background, underline color, then attributes) and close each
+with its own reset code (39, 49, 59, 22, 23, 24, 25, 27, 28, 29), never with
+a full reset, so painted text can sit inside other painted text.
 
-Text that already contains SGR or OSC 8 sequences goes through the same
+`paint` treats its text as plain: ESC, a lone CR, C1 controls, bidi
+overrides and invisible format characters are shown the way `sanitize`
+shows them, so nothing in the text can switch a style on or off; line
+breaks close and reopen the style; tabs are kept (a tab cannot change a
+style, and only the terminal knows the column it starts at). `paint_styled`
+runs text that already contains SGR or OSC 8 sequences through the same
 state machine as `slice`, `truncate` and `wrap`: each SGR sequence is applied
 parameter by parameter (`ESC[0;32m` is "everything off, then green"), and
 after it every outer component that is no longer active — switched off by
@@ -65,16 +78,18 @@ its own close code, a shared one (22 ends both bold and dim), a full reset
 (`ESC[0m`, `ESC[m`) or a new color of the same kind — is reopened. chalk does
 this for its own close codes only.
 
-Invariant shared by `paint`, `slice`, `truncate`, `wrap`, `reopen_lines` and
+Invariant shared by `paint`, `paint_styled`, `slice`, `truncate`, `wrap`, `reopen_lines` and
 `split_at_width`: **every line of the result is self-contained**. At each
 line break (`\n`, `\r\n`) and at the end, everything still open — the outer
 style, styles the text opened and did not close, a hyperlink — is closed,
 and after a break reopened. A line printed on its own, or next to a table
 border, never inherits or leaks a style. A property test over random styled
-text checks this on a `vt100::Terminal` for all six functions
-(`review_test.pion`). At `NoColor`, or with a plain style, `paint` returns
-the text unchanged (attributes are not emitted either, like chalk at level
-0).
+text checks this on a `vt100::Terminal` for all seven functions, and a
+second one that `paint` and `paint_styled` give the same bytes for random
+plain text at every level (`review_test.pion`). At `NoColor`, or with a
+plain style, nothing is emitted (like chalk at level 0): `paint_styled`
+returns the text unchanged, `paint` the text with its controls made
+visible.
 
 ### Color detection
 
@@ -126,7 +141,7 @@ stops at CAN, SUB, ESC or any C1 control, so an unterminated sequence is
 left as text and never swallows a later one; a sequence is removed whole or
 not at all. Every attempt scans forward only to the next ESC / C1 byte, so a
 string of any shape is processed in linear time (the ansi-regex ReDoS inputs
-run in `text_test.pion`). `paint` needs only SGR and OSC 8 and finds them
+run in `text_test.pion`). `paint_styled` needs only SGR and OSC 8 and finds them
 with a small scanner instead of the full grammar; a differential test checks
 it finds exactly the SGR / OSC 8 sequences `tokens` finds on every
 ansi-regex vector.
@@ -154,13 +169,19 @@ ansi-regex vector.
   control code point (C0, DEL, or C1 U+0080..U+009F, raw or as the two
   UTF-8 bytes `C2 80`..`C2 9F`): such a character could end the sequence
   early and start another. `text` is printed as given.
-- `paint`, `slice`, `truncate`, `wrap` and `pad_*` print text as given:
-  escape sequences in it are kept (that is how styled text passes through
-  them). Run untrusted text through `sanitize` first. The `table` and
-  `progress` packages are the other way round: cell text, messages and
-  prefixes are plain by default (controls made visible with `sanitize`'s
-  rule), and styled text needs the explicit `Cell::styled_text` /
-  `message_styled` / `prefix_styled`.
+- `paint` makes controls visible like `sanitize` (keeping line breaks and
+  tabs). `paint_styled`, `slice`, `truncate`, `wrap` and `pad_*` print text
+  as given: escape sequences in it are kept (that is how styled text passes
+  through them); run untrusted text through `sanitize` first. The `table`
+  and `progress` packages follow `paint`: cell text, messages and prefixes
+  are plain by default, and styled text needs the explicit
+  `Cell::styled_text` / `message_styled` / `prefix_styled`.
+- Any transformation that changes characters of text that may carry styles
+  (Markdown escaping, making controls visible, expanding tabs) goes through
+  `map_text`, which applies it between the escape sequences only. A property
+  test checks that the sequences come out byte for byte. A sequence that
+  holds a raw line break is the exception: in line-oriented output it would
+  be cut in two, so `map_text` hands it to the transformation as text.
 
 ### Width, slicing, truncation, wrapping
 
@@ -183,7 +204,7 @@ follows clap's rules and is not escape-aware, and `unicode_linebreak`'s UAX
 
 ## Tests
 
-`pionc test packages/ansi`: 60 tests. Red → Green: the tests were committed
+`pionc test packages/ansi`: 66 tests. Red → Green: the tests were committed
 first against stubs (45 of the first 49 failing), then the implementation;
 each review finding below got its failing test before the fix.
 
@@ -197,7 +218,7 @@ each review finding below got its failing test before the fix.
 | `src/style_test.pion` | chalk 6.0.1 `test/chalk.js` | styles, nesting, line breaks, 16 / 256 / true color, underline colors; `cellbuf` quantizer checksums over all 2^24 colors |
 | `src/detect_test.pion` | supports-color 11.0.0 `test.js` | every test (flags, FORCE_COLOR, CI, TERM, iTerm, Windows builds) + `std/term::color_enabled` agreement table |
 | `src/text_test.pion` | ansi-regex `fixtures/redos.js`, the `prompt` package's sanitize cases, hand-written | hostile inputs, malformed sequences, sanitize (incl. Default_Ignorable, width = drawn width), link, pad, extremes |
-| `src/review_test.pion` | review findings of PR #183 | self-contained lines (property test over seeded random styled text for `paint`, `wrap`, `reopen_lines`, `slice`, `truncate`, `split_at_width` on `vt100`), `paint` scanner vs `tokens` on every strip vector, `link` with raw C1 / invalid UTF-8, TEAMCITY minimum, `truncate` width bound, `terminal_rows` vs `vt100`, `from_lookup` / `windows_version` |
+| `src/review_test.pion` | review findings of PR #183 | self-contained lines (property test over seeded random styled text for `paint`, `paint_styled`, `wrap`, `reopen_lines`, `slice`, `truncate`, `split_at_width` on `vt100`), `paint` = `paint_styled` on random plain text at every level, `paint` showing escapes as text, `map_text` keeping every sequence (property), `truncate` / `slice` width bounds (property), `sanitize` width = drawn width over random controls and clusters (property), `paint_styled` scanner vs `tokens` on every strip vector, `link` with raw C1 / invalid UTF-8, TEAMCITY minimum, `truncate` width bound, `terminal_rows` vs `vt100`, `from_lookup` / `windows_version` |
 
 The vector files are produced by `tools/regen.sh`: each upstream suite runs
 with its entry point wrapped by a recorder, and every call the tests make is
@@ -228,8 +249,8 @@ not compared, so neither list can grow:
   `style_test.pion`.
 
 `wasm_smoke/` prints a digest that is byte-identical in Native debug,
-Native release, Wasm32 debug and Wasm32 release (`694 B`, `sha256
-3e646f45db3c2f36237fd833368cff98eb3d6268a653cb7aa3d0f09dc5696b79`).
+Native release, Wasm32 debug and Wasm32 release (`752 B`, `sha256
+615efe72c85c03a1533fc70d4a95d49c7f6fb0f75cbc37e0c803f8b44caba51e`).
 
 ## Size
 
@@ -237,22 +258,27 @@ Native release, Wasm32 debug and Wasm32 release (`694 B`, `sha256
 
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
-| `paint` + `detect_level` | macOS arm64 | 34,372 | 4,198 | 91,088 |
-| `paint` + `detect_level` | Linux x86-64 (CI runner) | 49,376 | 4,736 | 88,960 |
+| `paint` + `detect_level` | macOS arm64 | 26,660 | 4,222 | 90,064 |
+| `paint` + `detect_level` | Linux x86-64 | 38,708 | 4,768 | 70,536 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
 is the whole executable. An empty `hello` program is 6,076 / 652 / 51,600
-bytes on macOS arm64. Linux numbers are from the GitHub `ubuntu-latest`
-runner, where CI builds the probes and fails when `.text` exceeds its
-bound (`scripts/check_text_size.py`, bounds listed there).
+bytes on macOS arm64. The Linux numbers are from a Debian 13 x86-64 host;
+the GitHub `ubuntu-latest` runner, where CI builds the probes and fails
+when `.text` exceeds its bound, links 0.5–1.6 KB more (its sizes are in
+the CI log; bounds and where they were measured are in
+`scripts/check_text_size.py`).
 
-Of the macOS 34,372 bytes about 10.4 KB are the SGR / OSC 8 state machine
-that keeps nested styles and every line self-contained, 2.3 KB `paint`
-itself, 5.6 KB color detection, 2.0 KB color quantization, and the rest
-the style components, the runtime and `main` (6,076 bytes for `hello`). The 30,000-byte budget
-is missed by 4.4 KB. Functions a program does not call (`wrap`, `slice`,
-`truncate`, `sanitize`, `link`, the full escape grammar) are not linked.
+`paint` takes plain text, so it links no escape parser: on macOS the probe
+is 1,332 bytes of `sanitize` (plus 850 for its UTF-8 and Default_Ignorable
+checks), about 5.6 KB of color detection, 2.0 KB of color quantization,
+3.4 KB of style rendering (`components`, `color_params`, `paint` and its
+line handling), and the runtime and `main`
+(6,076 bytes for `hello`). The 30,000-byte budget is met. `paint_styled`
+brings in the SGR / OSC 8 state machine (about 10 KB) only for programs
+that call it; `wrap`, `slice`, `truncate`, `link` and the full escape
+grammar are likewise linked only when used.
 
 ## Benchmarks
 

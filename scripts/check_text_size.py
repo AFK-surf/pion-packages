@@ -19,16 +19,23 @@ import subprocess
 import sys
 import tempfile
 
-# (probe directory, what it measures, .text upper bound in bytes on
-# macOS arm64, on Linux x86-64 as built on the GitHub ubuntu-latest runner).
-# macOS bounds are the approved budgets where they were met (table 40,000,
-# bar and spinner 45,000) and the measured size plus about 5% otherwise;
-# Linux bounds are the CI runner's sizes plus about 3%.
+# (probe directory, what it measures, .text upper bound in bytes on macOS
+# arm64, on Linux x86-64). Where each bound was measured matters: the same
+# commit links to different sizes on different machines (the GitHub
+# ubuntu-latest runner's binaries are 0.5-1.6 KB larger than those of a
+# Debian 13 x86-64 host with the same compiler).
+#   macOS bounds: measured on Apple M5 Max, macOS 27, Xcode 27 linker: the
+#     approved budgets (table 40,000, bar and spinner 45,000) and, for
+#     paint + detect_level, the measurement (26,660) plus ~3%.
+#   Linux bounds: the Debian 13 host's measurement plus that probe's
+#     measured runner offset (ansi +1,516, table +515, bar +1,516, spinner
+#     +1,580), plus ~3%; the CI log prints the runner's own sizes.
+# All with the compiler pinned in .github/workflows/ci.yml (PION_REV).
 PROBES = [
-    ("packages/ansi/size", "paint + detect_level", 36000, 50900),
-    ("packages/table/size", "plain Table, natural width", 40000, 40100),
-    ("packages/progress/size_bar", "default Bar + Frame", 45000, 49900),
-    ("packages/progress/size_spinner", "default spinner + Frame", 45000, 53000),
+    ("packages/ansi/size", "paint + detect_level", 27500, 41500),
+    ("packages/table/size", "plain Table, natural width", 40000, 40200),
+    ("packages/progress/size_bar", "default Bar + Frame", 45000, 55100),
+    ("packages/progress/size_spinner", "default spinner + Frame", 45000, 58200),
 ]
 
 
@@ -112,7 +119,11 @@ def main():
             bound = mac_bound if sys.platform == "darwin" else linux_bound
             print("| `%s` | %s | %d | %d | %d | %d |" % (probe, what, text, ro, size, bound))
             if text > bound and not report:
-                print("::error title=.text over bound::%s: %d > %d bytes" % (probe, text, bound))
+                where = "macOS arm64" if sys.platform == "darwin" else "Linux x86-64 (bounds measured on GitHub ubuntu-latest)"
+                print("::error title=.text over bound::%s: .text %d bytes > bound %d bytes (+%d, %.1f%%) on %s; "
+                      "a probe of unchanged code over its bound means a different toolchain or runner image, "
+                      "a jump with a code change means the code grew"
+                      % (probe, text, bound, text - bound, 100.0 * (text - bound) / bound, where))
                 fail = True
     return 1 if fail else 0
 

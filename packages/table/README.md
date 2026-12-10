@@ -55,7 +55,9 @@ by `gap` spaces, no padding, no trailing whitespace on any line — `grep` and
 `ASCII_FULL`, `ASCII_FULL_CONDENSED`, `UTF8_FULL`, `UTF8_FULL_CONDENSED` and
 `ASCII_MARKDOWN`; `rounded()` is `UTF8_FULL` with rounded corners. Each
 constructor carries only its own characters. `markdown()` doubles every
-backslash, escapes `|` as `\|` and line breaks as `<br>` in every cell, and
+backslash, escapes `|` as `\|` and line breaks as `<br>` in every cell
+(in styled cells only between the escape sequences, so a hyperlink's `ESC \`
+terminator stays intact), and
 marks right and centered columns with `--:` / `:-:` in the separator row;
 use it with `render`, as a wrapped row is no longer one Markdown row.
 
@@ -70,12 +72,15 @@ use it with `render`, as a wrapped row is no longer one Markdown row.
   are. Widths are `unicode_width` widths.
 - **Styles as properties.** `Cell::style`, `Column::style` and
   `header_style` paint each line of the cell's content on its own; padding,
-  borders and gaps stay unstyled. Only programs that call them link
-  `ansi::paint`.
+  borders and gaps stay unstyled. The header row is painted only by
+  `header_style` (a column's `style` applies to its data cells). Plain cells
+  are painted with `ansi::paint`; a styled cell with `ansi::paint_styled`,
+  which only programs using `Cell::styled_text` link.
 - **Styled text, explicitly.** `Cell::styled_text(text)` keeps escape
   sequences (colors, OSC 8 links): they are measured as zero width, lines
-  are split and truncated escape-aware, and every line is made
-  self-contained, so a style opened in a cell is closed before the border
+  are split and truncated escape-aware, tabs and controls are handled only
+  between the sequences (`ansi::map_text`; a sequence holding a raw line
+  break is shown as text), and every line is made self-contained, so a style opened in a cell is closed before the border
   and reopened on the cell's next line. Text you did not write should not
   go through it (or go through `ansi::sanitize` first).
 
@@ -122,7 +127,7 @@ counts runes, so it misaligns CJK and styled text).
 
 ## Tests
 
-`pionc test packages/table`: 17 tests. Red → Green: tests first against
+`pionc test packages/table`: 22 tests. Red → Green: tests first against
 stubs (0 of 10 passing), then the implementation; each review finding got
 its failing test before the fix.
 
@@ -131,6 +136,7 @@ its failing test before the fix.
 | `src/vectors_comfy_test.pion` | comfy-table (rev `e8e1b89`) `tests/all/{simple,alignment,content_arrangement,constraints,utf_8_characters,presets}_test.rs` transcribed in `tools/comfy_scenarios.py`, plus 100 seeded random tables | 202 cases, compared byte for byte with comfy-table's output (rendered by `tools/comfy_harness`; random cases with more than 2,500 bytes of output are dropped to keep the file small) |
 | `src/vectors_tabwriter_test.pion` | Go `text/tabwriter` | 305 cases (5 hand-picked, 300 random), byte for byte |
 | `src/table_test.pion` | — | `plain()` and `markdown()` output (pipes, CR, backslashes), CJK / emoji / styled / linked cells on a `vt100::Terminal` (borders aligned and drawn with the default pen), cluster-safe splitting in 1–4-column columns, CR LF / lone CR / tabs in cells, `Cell::style` / `Column::style` / `header_style` paint content only, `gap`, `Truncate`, extremes (0 columns, 0 rows, widths 0 / 1 / 2 / negative / `Int` max, a 2 MB cell, 20,000 columns, 200,000-column `align_columns`) |
+| `src/table_test.pion` | second review, properties | Markdown over styled cells (link terminators intact), header painted only by `header_style`, column style over styled cells (`paint_styled`), a sequence holding a line break; properties: random tables with plain / styled / linked cells keep borders aligned and unstyled at natural and fitted widths and every grapheme cluster whole, and every text transformation keeps escape sequences byte for byte |
 
 `wasm_smoke/` prints every border preset and is byte-identical in Native
 debug, Native release, Wasm32 debug and Wasm32 release (`3613 B`, `sha256
@@ -164,21 +170,23 @@ and `align_columns`.
 
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
-| plain `Table`, `render` | macOS arm64 | 32,428 | 31,317 | 122,848 |
-| plain `Table`, `render` | Linux x86-64 (CI runner) | 38,950 | 32,064 | 99,880 |
+| plain `Table`, `render` | macOS arm64 | 32,368 | 31,285 | 123,344 |
+| plain `Table`, `render` | Linux x86-64 | 38,435 | 31,936 | 89,824 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
 is the whole executable. An empty `hello` program is 6,076 / 652 / 51,600
-bytes on macOS arm64. Linux numbers are from the GitHub `ubuntu-latest`
-runner, where CI builds the probes and fails when `.text` exceeds its
-bound (`scripts/check_text_size.py`, bounds listed there).
+bytes on macOS arm64. The Linux numbers are from a Debian 13 x86-64 host;
+the GitHub `ubuntu-latest` runner, where CI builds the probes and fails
+when `.text` exceeds its bound, links 0.5–1.6 KB more (its sizes are in
+the CI log; bounds and where they were measured are in
+`scripts/check_text_size.py`).
 
 What stays out unless used: `render_fit`'s arrangement and line splitting,
-the escape-aware text functions (only `Cell::styled_text` links them),
-`ansi::paint` (only `style` / `header_style` / `Column::style`), and the
-characters of borders that are not used. The read-only data is mostly the
-`unicode_width` tables.
+the escape-aware text functions and `ansi::map_text` (only
+`Cell::styled_text` links them), `ansi::paint` (only `style` /
+`header_style` / `Column::style`), and the characters of borders that are
+not used. The read-only data is mostly the `unicode_width` tables.
 
 ## Benchmarks
 

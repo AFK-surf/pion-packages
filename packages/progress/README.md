@@ -57,13 +57,24 @@ template parser, no style painter and no cluster slicer. Values are cut
 (`{msg:10!}`, `{wide_msg}`) only between grapheme clusters, never inside an
 emoji or a wide glyph.
 
-Messages, prefixes and custom key values are plain text by default: a tab
+Each line of a template is at most `width` columns wide. The columns the
+fixed parts leave are split evenly between the line's `{wide_bar}` /
+`{wide_msg}` placeholders, the leftmost getting the remainder; when the
+fixed parts alone are wider than `width`, the line is cut there between
+grapheme clusters, as if the terminal clipped it (indicatif lets such a
+line wrap). A property test renders random templates at random widths,
+including widths below the fixed parts, and checks the bound.
+
+Messages, prefixes, custom key values, template literals and progress
+characters are plain text by default: a tab
 becomes spaces up to the next multiple of 8 columns of the value (as in a
 `table` cell), and every other control character, ESC and line breaks
 included, is shown the way `ansi::sanitize` shows it, so a file name or a
 server message cannot move the cursor or break the frame. `message_styled` /
-`prefix_styled` keep escape sequences (still making other controls visible)
-and close whatever the text leaves open.
+`prefix_styled` keep escape sequences (making other controls visible and
+expanding tabs only between them, through `ansi::map_text`) and close
+whatever the text leaves open; under a template style such a value is
+painted with `ansi::paint_styled`, which they register.
 
 ### Estimate, edges and time
 
@@ -208,7 +219,7 @@ pub fn main(w : World) -> Int {
 
 ## Tests
 
-`pionc test packages/progress`: 48 tests. Red → Green: tests first against
+`pionc test packages/progress`: 52 tests. Red → Green: tests first against
 stubs (36 of 37 failing), then the implementation; each review finding got
 its failing test before the fix.
 
@@ -217,9 +228,9 @@ its failing test before the fix.
 | `src/progress_test.pion` | indicatif (rev `e946637`) `src/format.rs` tests | every `HumanDuration`, `HumanCount`, bytes rounding and `HumanFloatCount` test (u64 maximum replaced by Int64 maximum) |
 | `src/progress_test.pion` | indicatif `src/state.rs` tests | `test_steps_per_second`, `test_double_exponential_ave` (within 1e-12: upstream asserts exact equality with its libm `pow`), `test_estimator_rewind_position`, `test_reset_eta` |
 | `src/progress_test.pion` | indicatif `src/style.rs` tests | `test_expand_template*` (keys, braces, unclosed templates, out-of-range numbers, trailing braces, width / alignment / style flags; colors checked on a `vt100::Terminal`) |
-| `src/vectors_indicatif_test.pion` | indicatif rendering | 400 seeded states (12 templates, 6 bar character sets, totals up to Int64 max, positions past the total, spinners, finished bars, widths 10..120, CJK and emoji messages) drawn by indicatif into its in-memory terminal (`tools/indicatif_harness`) and by `Frame` + `Bar` into `vt100::Terminal`; the screens must match |
+| `src/vectors_indicatif_test.pion` | indicatif rendering | 400 seeded states (12 templates, 6 bar character sets, totals up to Int64 max, positions past the total, spinners, finished bars, widths 10..120, CJK and emoji messages) drawn by indicatif into its in-memory terminal (`tools/indicatif_harness`) and by `Frame` + `Bar` into `vt100::Terminal`; the screens must match for indicatif's layout (lines wider than the terminal wrap), and our width-bounded line must be indicatif's line cut at the width |
 | `src/progress_test.pion` | — | frames on `vt100::Terminal`: growing / shrinking multi-bar frames, wrapped lines, a 1,000-frame animation, the final frame; throttle; log mode; edge cases |
-| `src/progress_test.pion` | review findings of PR #183 | wide glyphs at the right edge (P0-2), Int64-max durations and `-` ETAs (P0-3), a NUL or `{pos}` inside a message (P1-5), frozen elapsed / rate after `finish` (P1-6), cluster-safe `!` cuts with styles closed (P1-7), `TemplateError` with non-ASCII characters, `LogPolicy` with `CR` in a styled message, plain / styled messages and tab stops, `Bar::bytes(None)`, `Template::must`, the weight table against `dmath::pow` |
+| `src/progress_test.pion` | review findings of PR #183 | wide glyphs at the right edge (P0-2), Int64-max durations and `-` ETAs (P0-3), a NUL or `{pos}` inside a message (P1-5), frozen elapsed / rate after `finish` (P1-6), cluster-safe `!` cuts with styles closed (P1-7), `TemplateError` with non-ASCII characters, `LogPolicy` with `CR` in a styled message, plain / styled messages and tab stops, `Bar::bytes(None)`, `Template::must`, the weight table against `dmath::pow` (and `tools/check_weights.py`: every entry correctly rounded); second review: wide placeholders sharing the space, styled values under template styles, plain template literals and progress characters; properties: no line wider than `width` over random templates and widths, styled values keep their escape sequences and every line ends at the default pen |
 
 The formatters are also checked against indicatif on 200,000 pseudo-random
 values by the benchmark (identical output).
@@ -235,23 +246,28 @@ default `Bar::spinner`.
 
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
-| default bar + `Frame` | macOS arm64 | 35,724 | 90,246 | 175,416 |
-| default spinner + `Frame` | macOS arm64 | 38,564 | 90,470 | 175,808 |
-| default bar + `Frame` | Linux x86-64 (CI runner) | 48,480 | 90,880 | 181,744 |
-| default spinner + `Frame` | Linux x86-64 (CI runner) | 51,424 | 91,104 | 182,096 |
+| default bar + `Frame` | macOS arm64 | 39,892 | 90,286 | 192,488 |
+| default spinner + `Frame` | macOS arm64 | 42,732 | 90,510 | 192,880 |
+| default bar + `Frame` | Linux x86-64 | 51,956 | 90,944 | 174,432 |
+| default spinner + `Frame` | Linux x86-64 | 54,836 | 91,136 | 177,848 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
 is the whole executable. An empty `hello` program is 6,076 / 652 / 51,600
-bytes on macOS arm64. Linux numbers are from the GitHub `ubuntu-latest`
-runner, where CI builds the probes and fails when `.text` exceeds its
-bound (`scripts/check_text_size.py`, bounds listed there).
+bytes on macOS arm64. The Linux numbers are from a Debian 13 x86-64 host;
+the GitHub `ubuntu-latest` runner, where CI builds the probes and fails
+when `.text` exceeds its bound, links 0.5–1.6 KB more (its sizes are in
+the CI log; bounds and where they were measured are in
+`scripts/check_text_size.py`).
 
 A preset template links only its own value functions; the template parser,
 style painting, `!` cuts and `{wide_msg}` fitting come in with
-`Template::parse` / `must`. About 87 KB of the read-only data are the
-`unicode_segment` and `unicode_width` tables (grapheme clusters and widths
-for messages and frame rows).
+`Template::parse` / `must`, the escape-aware painter and slicer with
+`message_styled` / `prefix_styled`. Keeping every line within `width`
+(cutting between grapheme clusters) costs about 3.6 KB of the macOS
+`.text`. About 87 KB of the read-only data are the `unicode_segment` and
+`unicode_width` tables (grapheme clusters and widths for messages and frame
+rows).
 
 ## Benchmarks
 
