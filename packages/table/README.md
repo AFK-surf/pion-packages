@@ -80,7 +80,8 @@ use it with `render`, as a wrapped row is no longer one Markdown row.
   sequences (colors, OSC 8 links): they are measured as zero width, lines
   are split and truncated escape-aware, tabs and controls are handled only
   between the sequences (`ansi::map_text`; a sequence holding a raw line
-  break is shown as text), and every line is made self-contained, so a style opened in a cell is closed before the border
+  break is shown as text), lines are split with `ansi::split_lines`, and
+  every line is made self-contained, so a style opened in a cell is closed before the border
   and reopened on the cell's next line. Text you did not write should not
   go through it (or go through `ansi::sanitize` first).
 
@@ -170,8 +171,8 @@ and `align_columns`.
 
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
-| plain `Table`, `render` | macOS arm64 | 32,368 | 31,285 | 123,344 |
-| plain `Table`, `render` | Linux x86-64 | 38,435 | 31,936 | 89,824 |
+| plain `Table`, `render` | macOS arm64 | 32,456 | 31,285 | 123,344 |
+| plain `Table`, `render` | Linux x86-64 | 38,499 | 31,936 | 89,888 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file

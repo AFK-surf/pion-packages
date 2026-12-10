@@ -43,6 +43,7 @@ bytes; only `paint_styled` links the escape-sequence state machine.
 | `ColorEnv::from_lookup(is_tty, argv, lookup)`, `ColorEnv::new(is_tty)`, `.var(name, value)`, `.args(argv)`, `.windows(build, vt_enabled)`, `.windows_version(os_version, vt_enabled)`; `color_env_vars()` | What color detection reads: `lookup` is called for the variables in `color_env_vars()` (e.g. `fn(k) { env_get(w, k) }`); `windows_version` takes `std/os`'s `os::os_version` string (`"10.0.19045"`) | — |
 | `detect_level(env)` | The color level to use (see *Color detection*) | supports-color `supportsColor`, termenv `EnvColorProfile` |
 | `strip(s)`, `tokens(s)`, `has_escapes(s)`, `sequence_end(s, i)` | Remove / split out escape sequences | strip-ansi, ansi-regex, console `AnsiCodeIterator` |
+| `split_lines(s)` | The lines of styled text: breaks at `\n` / `\r\n` outside escape sequences only; a sequence holding a raw line break is shown as text | — |
 | `map_text(s, f)` | Apply `f` to the text between escape sequences, keeping every sequence byte for byte (a sequence holding a line break goes to `f` as text) | — |
 | `width(s, cjk?)` | Display width, escapes ignored | string-width, console `measure_text_width` |
 | `slice(s, start, end?)` | Columns `start..end`, styles reopened and closed | slice-ansi |
@@ -182,6 +183,13 @@ ansi-regex vector.
   test checks that the sequences come out byte for byte. A sequence that
   holds a raw line break is the exception: in line-oriented output it would
   be cut in two, so `map_text` hands it to the transformation as text.
+- Likewise, where styled text breaks into lines is decided in one place,
+  `split_lines`: only at `\n` / `\r\n` outside escape sequences, with a
+  sequence that holds a raw LF or CR (an OSC string may) shown as text, so
+  no line ends inside a sequence and swallows what follows. `wrap`,
+  `reopen_lines`, `paint_styled`, `table` cells and `progress` frames go
+  through it; a property test with such sequences checks every resulting
+  line on `vt100`.
 
 ### Width, slicing, truncation, wrapping
 
@@ -204,7 +212,7 @@ follows clap's rules and is not escape-aware, and `unicode_linebreak`'s UAX
 
 ## Tests
 
-`pionc test packages/ansi`: 66 tests. Red → Green: the tests were committed
+`pionc test packages/ansi`: 67 tests. Red → Green: the tests were committed
 first against stubs (45 of the first 49 failing), then the implementation;
 each review finding below got its failing test before the fix.
 
@@ -218,7 +226,7 @@ each review finding below got its failing test before the fix.
 | `src/style_test.pion` | chalk 6.0.1 `test/chalk.js` | styles, nesting, line breaks, 16 / 256 / true color, underline colors; `cellbuf` quantizer checksums over all 2^24 colors |
 | `src/detect_test.pion` | supports-color 11.0.0 `test.js` | every test (flags, FORCE_COLOR, CI, TERM, iTerm, Windows builds) + `std/term::color_enabled` agreement table |
 | `src/text_test.pion` | ansi-regex `fixtures/redos.js`, the `prompt` package's sanitize cases, hand-written | hostile inputs, malformed sequences, sanitize (incl. Default_Ignorable, width = drawn width), link, pad, extremes |
-| `src/review_test.pion` | review findings of PR #183 | self-contained lines (property test over seeded random styled text for `paint`, `paint_styled`, `wrap`, `reopen_lines`, `slice`, `truncate`, `split_at_width` on `vt100`), `paint` = `paint_styled` on random plain text at every level, `paint` showing escapes as text, `map_text` keeping every sequence (property), `truncate` / `slice` width bounds (property), `sanitize` width = drawn width over random controls and clusters (property), `paint_styled` scanner vs `tokens` on every strip vector, `link` with raw C1 / invalid UTF-8, TEAMCITY minimum, `truncate` width bound, `terminal_rows` vs `vt100`, `from_lookup` / `windows_version` |
+| `src/review_test.pion` | review findings of PR #183 | self-contained lines (property test over seeded random styled text for `paint`, `paint_styled`, `wrap`, `reopen_lines`, `slice`, `truncate`, `split_at_width` on `vt100`), `paint` = `paint_styled` on random plain text at every level, `paint` showing escapes as text, `map_text` keeping every sequence (property), `split_lines` never ending a line inside a sequence and every line of `paint` / `paint_styled` / `wrap` / `reopen_lines` drawing what follows it (property), `truncate` / `slice` width bounds (property), `sanitize` width = drawn width over random controls and clusters (property), `paint_styled` scanner vs `tokens` on every strip vector, `link` with raw C1 / invalid UTF-8, TEAMCITY minimum, `truncate` width bound, `terminal_rows` vs `vt100`, `from_lookup` / `windows_version` |
 
 The vector files are produced by `tools/regen.sh`: each upstream suite runs
 with its entry point wrapped by a recorder, and every call the tests make is

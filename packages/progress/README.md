@@ -96,7 +96,8 @@ any width (also 0) renders.
 
 ### Frames, throttling and logs
 
-`Frame::redraw` returns `CR`, `CSI n A` (up to the first row of the previous
+`Frame::redraw` splits each given string into lines with `ansi::split_lines`
+(no line ends inside an escape sequence) and returns `CR`, `CSI n A` (up to the first row of the previous
 frame), `CSI J` (erase to the end of the screen) and the new lines joined by
 `CR LF`; the cursor stays at the end of the last line. Line heights are
 counted the way the terminal wraps (`ansi::terminal_rows`: a line wider
@@ -246,10 +247,10 @@ default `Bar::spinner`.
 
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
-| default bar + `Frame` | macOS arm64 | 39,892 | 90,286 | 192,488 |
-| default spinner + `Frame` | macOS arm64 | 42,732 | 90,510 | 192,880 |
-| default bar + `Frame` | Linux x86-64 | 51,956 | 90,944 | 174,432 |
-| default spinner + `Frame` | Linux x86-64 | 54,836 | 91,136 | 177,848 |
+| default bar + `Frame` | macOS arm64 | 43,500 | 90,574 | 193,000 |
+| default spinner + `Frame` | macOS arm64 | 43,796 | 90,614 | 193,024 |
+| default bar + `Frame` | Linux x86-64 | 55,412 | 91,232 | 178,592 |
+| default spinner + `Frame` | Linux x86-64 | 55,860 | 91,264 | 179,144 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
@@ -263,9 +264,10 @@ the CI log; bounds and where they were measured are in
 A preset template links only its own value functions; the template parser,
 style painting, `!` cuts and `{wide_msg}` fitting come in with
 `Template::parse` / `must`, the escape-aware painter and slicer with
-`message_styled` / `prefix_styled`. Keeping every line within `width`
-(cutting between grapheme clusters) costs about 3.6 KB of the macOS
-`.text`. About 87 KB of the read-only data are the `unicode_segment` and
+`message_styled` / `prefix_styled`. Of the macOS `.text`, keeping every
+line within `width` (cutting between grapheme clusters) costs about 3.6 KB,
+and `Frame` splitting its input with `ansi::split_lines` (which shows a
+sequence holding a raw line break through `sanitize`) about 3.6 KB. About 87 KB of the read-only data are the `unicode_segment` and
 `unicode_width` tables (grapheme clusters and widths for messages and frame
 rows).
 
