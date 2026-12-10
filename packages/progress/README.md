@@ -25,7 +25,7 @@ whole lines instead when the output is not a terminal.
 | `.lines(now, width, level)`, `.render(now, width, level)` | The bar as text for a `width`-column terminal | `ProgressStyle::format_state` |
 | `Template::parse(s)` → `Result[Template, TemplateError]`; `Template::must(s)`; `TemplateError::message()` | indicatif template syntax; `must` panics on an invalid template and is meant only for string literals in the program (use `parse` for templates from configuration or users) | `ProgressStyle::with_template`, `TemplateError` |
 | `Estimator::new(now)`, `.record(steps, now)`, `.reset(now)`, `.steps_per_second(now)` | The rate estimator on its own | indicatif `Estimator` |
-| `Frame::new()`, `.redraw(lines, cols, max_rows?)`, `.finish(lines, cols, max_rows?)`, `.clear()`, `.rows()` | Replace the previous frame in place | indicatif `MultiProgress` / draw target |
+| `Frame::new()`, `.redraw_bars(bars, now, cols, level, max_rows?)`, `.finish_bars(...)`, `.redraw(lines, cols, max_rows?)`, `.finish(lines, cols, max_rows?)`, `.clear()`, `.rows()` | Replace the previous frame in place: bars as they render, or any text (split with `ansi::split_lines`) | indicatif `MultiProgress` / draw target |
 | `Throttle::new(hz, now, burst?)`, `.should_draw(now)` | Redraw limiter (typically 20 Hz; burst 1 by default) | indicatif `RateLimiter` |
 | `draw_mode(is_tty, term)` → `Live` / `Log` | Redraw in place or print lines | — |
 | `LogPolicy::new(interval_ms)`, `.line(bar, now, width)` | When a non-terminal output gets a line | tqdm `mininterval`, cargo's non-TTY output |
@@ -96,8 +96,14 @@ any width (also 0) renders.
 
 ### Frames, throttling and logs
 
-`Frame::redraw` splits each given string into lines with `ansi::split_lines`
-(no line ends inside an escape sequence) and returns `CR`, `CSI n A` (up to the first row of the previous
+`Frame::redraw_bars` draws the bars' lines as they are: a bar's lines are
+single lines that close what they open, because every value a bar shows
+was made plain or line-safe when it was set (a property test over random
+templates, messages, prefixes and keys — including OSC strings holding line
+breaks and unterminated sequences — pins this, and that `redraw_bars` gives
+the same bytes as `redraw` of the same lines). `Frame::redraw` takes any
+text and splits it with `ansi::split_lines` (no line ends inside an escape
+sequence). Both return `CR`, `CSI n A` (up to the first row of the previous
 frame), `CSI J` (erase to the end of the screen) and the new lines joined by
 `CR LF`; the cursor stays at the end of the last line. Line heights are
 counted the way the terminal wraps (`ansi::terminal_rows`: a line wider
@@ -196,7 +202,7 @@ pub fn main(w : World) -> Int {
     let now = clock_now_ms(w)
     bar.set_position(done, now)
     if live && throttle.should_draw(now) {
-      err(w, frame.redraw([bar.render(now, cols, level)], cols))
+      err(w, frame.redraw_bars([bar], now, cols, level))
     } else if !live {
       match log.line(bar, now, cols) {
         Some(line) => err(w, line)
@@ -207,7 +213,7 @@ pub fn main(w : World) -> Int {
   let now = clock_now_ms(w)
   bar.finish(now)
   if live {
-    err(w, frame.finish([bar.render(now, cols, level)], cols))
+    err(w, frame.finish_bars([bar], now, cols, level))
   } else {
     match log.line(bar, now, cols) {
       Some(line) => err(w, line)
@@ -220,7 +226,7 @@ pub fn main(w : World) -> Int {
 
 ## Tests
 
-`pionc test packages/progress`: 52 tests. Red → Green: tests first against
+`pionc test packages/progress`: 53 tests. Red → Green: tests first against
 stubs (36 of 37 failing), then the implementation; each review finding got
 its failing test before the fix.
 
@@ -247,10 +253,10 @@ default `Bar::spinner`.
 
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
-| default bar + `Frame` | macOS arm64 | 43,500 | 90,574 | 193,000 |
-| default spinner + `Frame` | macOS arm64 | 43,796 | 90,614 | 193,024 |
-| default bar + `Frame` | Linux x86-64 | 55,412 | 91,232 | 178,592 |
-| default spinner + `Frame` | Linux x86-64 | 55,860 | 91,264 | 179,144 |
+| default bar + `Frame` | macOS arm64 | 38,820 | 90,246 | 175,912 |
+| default spinner + `Frame` | macOS arm64 | 42,844 | 90,470 | 192,896 |
+| default bar + `Frame` | Linux x86-64 | 52,276 | 90,880 | 174,776 |
+| default spinner + `Frame` | Linux x86-64 | 55,092 | 91,104 | 178,192 |
 
 Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
@@ -264,10 +270,12 @@ the CI log; bounds and where they were measured are in
 A preset template links only its own value functions; the template parser,
 style painting, `!` cuts and `{wide_msg}` fitting come in with
 `Template::parse` / `must`, the escape-aware painter and slicer with
-`message_styled` / `prefix_styled`. Of the macOS `.text`, keeping every
-line within `width` (cutting between grapheme clusters) costs about 3.6 KB,
-and `Frame` splitting its input with `ansi::split_lines` (which shows a
-sequence holding a raw line break through `sanitize`) about 3.6 KB. About 87 KB of the read-only data are the `unicode_segment` and
+`message_styled` / `prefix_styled`. The probes draw with
+`Frame::redraw_bars` / `finish_bars`, which take the bars' own lines as
+they are; `Frame::redraw` / `finish` on arbitrary text add the line
+splitter (`ansi::split_lines`, with `sanitize`: about 3.6 KB). Keeping every
+line within `width` (cutting between grapheme clusters) costs about 3.6 KB
+of the macOS `.text`. About 87 KB of the read-only data are the `unicode_segment` and
 `unicode_width` tables (grapheme clusters and widths for messages and frame
 rows).
 

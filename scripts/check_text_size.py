@@ -34,8 +34,8 @@ import tempfile
 PROBES = [
     ("packages/ansi/size", "paint + detect_level", 27500, 41500),
     ("packages/table/size", "plain Table, natural width", 40000, 40200),
-    ("packages/progress/size_bar", "default Bar + Frame", 45000, 58700),
-    ("packages/progress/size_spinner", "default spinner + Frame", 45000, 59200),
+    ("packages/progress/size_bar", "default Bar + Frame", 45000, 55500),
+    ("packages/progress/size_spinner", "default spinner + Frame", 45000, 58400),
 ]
 
 
