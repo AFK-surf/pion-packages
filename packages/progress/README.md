@@ -163,7 +163,7 @@ pub fn main(w : World) -> Int {
 
 ## Tests
 
-`pionc test packages/progress`: 37 tests. Red → Green: tests first against
+`pionc test packages/progress`: 38 tests. Red → Green: tests first against
 stubs (36 of 37 failing), then the implementation.
 
 | File | Source | What |

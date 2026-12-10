@@ -87,7 +87,7 @@ counts runes, so it misaligns CJK and styled text).
 
 ## Tests
 
-`pionc test packages/table`: 10 tests. Red → Green: tests first against
+`pionc test packages/table`: 12 tests. Red → Green: tests first against
 stubs (0 of 10 passing), then the implementation.
 
 | File | Source | What |
