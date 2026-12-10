@@ -7,6 +7,10 @@ This directory archives the reproducible W0 baseline closure artifacts generated
 - [`aa-baseline.md`](./aa-baseline.md): Strictly serial A/A repeatability (`Wasm32` on Ryzen 7 PRO 8845HS, `Native -Oz` and `-O3` on Intel Xeon 2.20 GHz), `-Oz` vs `-O3` paired comparison (`1.4426×` CPU ratio at 1024 px), Peak RSS (`--rss-only` on both Xeon and Ryzen hosts), and strict `≤ 3%` qualifying vs unfrozen `ε` cell classification across `256 / 1024 / 4096 px`. Raw compressed `.tsv.gz` archives (`5–476 KiB`, exceeding `scripts/check_fixture_budget.py`'s 64 KiB cap) are stored in `AFK-surf/folio-corpus` (`sha256/<hash>`) with exact hashes and `aa_stats.py` verification commands.
 - [`cross-target-diffs.md`](./cross-target-diffs.md), [`diff-stages-57.tsv`](./diff-stages-57.tsv), and [`../stage_probe/`](../stage_probe/README.md): Reproducible 5-stage FNV-1a pipeline probe localization (0 probe perturbation) and raw RGBA diff quantification for all `57/201` cross-target hash differences (`native-x86_64` vs `wasm32-simd128`), plus source audit of `mul_add` and non-`mul_add` divergence points (`f32_to_u8`, `to_int`, `max_precise`/`min`/`max` NaN/`-0`, and `kurbo 0.13.1` `std`/libm usage) mapped to Folio pipeline stages.
 
+## Folio W4 Track BO Gate Report (`main@ad4975b3`, `pion@5b57c979`)
+
+- [Track BO gate report](./w4-track-bo-ad4975b3-gate.md) covers the optimized Wasm worker, three-target Manifest and Custom parity, isolated Linux Native and Wasm timing, and the M5 Max profile. M5 Max parity remains unconfirmed under the sampled load.
+
 ## Folio W4 Track BI Gate Report (`main@a8e8089a`, `pion@5b57c979`)
 
 - [`w4-pion-rev-5b57c979-gate.md`](./w4-pion-rev-5b57c979-gate.md): W4 Track BI full dual-architecture (`linux-x86_64` + `macos-arm64`) & `wasm32` gate re-verification on `origin/main` @ `a8e8089a` (`#187`+`#188`+`#190`+`#191`+`#193`+`#194`+`#196`, `PION_REV = AFK-surf/pion@5b57c979bbd0374030ba2ed26d90630dcdf38d3a`):
