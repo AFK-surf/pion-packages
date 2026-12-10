@@ -33,7 +33,7 @@ io_println(w, ansi::paint(ok, "done", level) + " " + ansi::truncate(name, 30, "�
 | `Style::prefix(level)`, `Style::suffix(level)` | The bytes that switch the style on / off | anstyle `render()` / `render_reset()` |
 | `paint(style, text, level)` | `text` in `style` (see *Nesting*) | chalk `chalk.red(text)`, lipgloss `Render` |
 | `Color::downgrade(level)`, `rgb_to_256`, `rgb_to_16`, `index256_to_16`, `index256_to_rgb` | Color quantization (shared with `cellbuf`) | termenv `Profile.Convert`, anstyle-lossy |
-| `ColorEnv::new(is_tty)`, `.var(name, value)`, `.args(argv)`, `.windows(build, vt_enabled)`; `color_env_vars()` | What color detection reads | — |
+| `ColorEnv::from_lookup(is_tty, argv, lookup)`, `ColorEnv::new(is_tty)`, `.var(name, value)`, `.args(argv)`, `.windows(build, vt_enabled)`, `.windows_version(os_version, vt_enabled)`; `color_env_vars()` | What color detection reads: `lookup` is called for the variables in `color_env_vars()` (e.g. `fn(k) { env_get(w, k) }`); `windows_version` takes `std/os`'s `os::os_version` string (`"10.0.19045"`) | — |
 | `detect_level(env)` | The color level to use (see *Color detection*) | supports-color `supportsColor`, termenv `EnvColorProfile` |
 | `strip(s)`, `tokens(s)`, `has_escapes(s)`, `sequence_end(s, i)` | Remove / split out escape sequences | strip-ansi, ansi-regex, console `AnsiCodeIterator` |
 | `width(s, cjk?)` | Display width, escapes ignored | string-width, console `measure_text_width` |
@@ -41,6 +41,8 @@ io_println(w, ansi::paint(ok, "done", level) + " " + ansi::truncate(name, 30, "�
 | `truncate(s, max, ellipsis, position?, space?, prefer_space?)` | Cut to `max` columns | cli-truncate, console `truncate_str` |
 | `wrap(s, width, hard?, trim?, word_wrap?)` | Wrap to `width` columns | wrap-ansi, reflow `wordwrap` |
 | `reopen_lines(s)` | Make every line of styled text self-contained | wrap-ansi's row handling |
+| `split_at_width(s, cols, at_least_one?)` | Split at a column, between grapheme clusters; both halves self-contained | comfy-table `split_long_word` (escape-aware) |
+| `terminal_rows(line, cols)` | Rows a line takes on a `cols`-wide terminal (auto-wrap, wide glyphs that do not fit move to the next row) | — |
 | `pad_end(s, w)`, `pad_start(s, w)`, `pad_center(s, w)` | Pad to `w` display columns | console `pad_str`, lipgloss `PlaceHorizontal` |
 | `link(url, text)` | OSC 8 hyperlink, `Err` for an unsafe URL | terminal-link, termenv `Hyperlink` |
 | `sanitize(s)` | Make untrusted text printable | Rust `escape_debug`, git `quote_path` |
@@ -48,19 +50,31 @@ io_println(w, ansi::paint(ok, "done", level) + " " + ansi::truncate(name, 30, "�
 
 `strs::pad_end` pads by scalar values; terminal-column padding lives here.
 
-### Nesting
+### Nesting and self-contained lines
 
 `paint` writes one SGR sequence per style component (foreground, background,
 underline color, then attributes) and closes each with its own reset code
 (39, 49, 59, 22, 23, 24, 25, 27, 28, 29), never with a full reset, so painted
-text can sit inside other painted text. When the text already contains SGR
-sequences, every outer component that such a sequence switches off — its
-own close code, a shared one (22 ends both bold and dim) or a full reset
-(`ESC[0m`, `ESC[m`) — is reopened right after it. chalk does the same for its
-own close codes only; the full and combined resets are the addition. Line
-breaks (`\n`, `\r\n`) close the style before and reopen it after, so each
-line stands alone. At `NoColor`, or with a plain style, the text is returned
-unchanged (attributes are not emitted either, like chalk at level 0).
+text can sit inside other painted text.
+
+Text that already contains SGR or OSC 8 sequences goes through the same
+state machine as `slice`, `truncate` and `wrap`: each SGR sequence is applied
+parameter by parameter (`ESC[0;32m` is "everything off, then green"), and
+after it every outer component that is no longer active — switched off by
+its own close code, a shared one (22 ends both bold and dim), a full reset
+(`ESC[0m`, `ESC[m`) or a new color of the same kind — is reopened. chalk does
+this for its own close codes only.
+
+Invariant shared by `paint`, `slice`, `truncate`, `wrap`, `reopen_lines` and
+`split_at_width`: **every line of the result is self-contained**. At each
+line break (`\n`, `\r\n`) and at the end, everything still open — the outer
+style, styles the text opened and did not close, a hyperlink — is closed,
+and after a break reopened. A line printed on its own, or next to a table
+border, never inherits or leaks a style. A property test over random styled
+text checks this on a `vt100::Terminal` for all six functions
+(`review_test.pion`). At `NoColor`, or with a plain style, `paint` returns
+the text unchanged (attributes are not emitted either, like chalk at level
+0).
 
 ### Color detection
 
@@ -76,12 +90,13 @@ unchanged (attributes are not emitted either, like chalk at level 0).
    numeric `FORCE_COLOR`: exactly that level.
 4. Azure Pipelines (`TF_BUILD` and `AGENT_NAME`): `Ansi16`.
 5. Not forced and not a terminal, or `CLICOLOR=0`: `NoColor`.
-6. From here the forced level is a minimum. `TERM=dumb`: the minimum.
+6. From here the result is at least the forced level (the minimum; 0 when
+   nothing forced). `TERM=dumb`: the minimum.
    Windows: VT not enabled: the minimum; build ≥ 14931 `TrueColor`, ≥ 10586
    `Ansi256`, else `Ansi16`. `CI`: GitHub / Gitea Actions, CircleCI
    `TrueColor`; Travis, AppVeyor, GitLab, Buildkite, Drone, Codeship
    `Ansi16`; other CI the minimum. `TEAMCITY_VERSION` ≥ 9.1: `Ansi16`, else
-   `NoColor`. `COLORTERM=truecolor|24bit`, `TERM` `xterm-kitty`,
+   the minimum. `COLORTERM=truecolor|24bit`, `TERM` `xterm-kitty`,
    `xterm-ghostty`, `wezterm`: `TrueColor`. iTerm ≥ 3: `TrueColor`; older
    iTerm, Apple Terminal: `Ansi256`. `TERM` ending in `-256` / `-256color`:
    `Ansi256`. `TERM` starting with `screen`, `xterm`, `vt100`, `vt220`, `rxvt`
@@ -92,12 +107,13 @@ unchanged (attributes are not emitted either, like chalk at level 0).
 
 This is supports-color 11.0.0 plus NO_COLOR (no-color.org), CLICOLOR and
 CLICOLOR_FORCE (bixense.com/clicolors), `COLORTERM=24bit` (termenv) and the
-Windows VT status. On a terminal, with only `NO_COLOR`, `CLICOLOR_FORCE` and
-`TERM` set, `detect_level(...).enabled()` equals `std/term::color_enabled`
-under its corrected rule (an unset `TERM` means color only on a Windows
-console with VT on); the agreement table is in `src/detect_test.pion`.
-Differences from supports-color: a non-empty `TERM` it does not know gives
-`Ansi16` (supports-color: 0), to agree with `std/term`; NO_COLOR, CLICOLOR,
+Windows VT status. For the three variables `std/term::color_enabled` also
+reads, `detect_level(...).enabled()` follows this rule: `NO_COLOR` non-empty
+off; `CLICOLOR_FORCE` non-empty and not `0` on; not a terminal or
+`TERM=dumb` off; `TERM` unset or empty on only on a Windows console with VT
+output on (POSIX: no `TERM` means no color); any other `TERM` on (table in
+`src/detect_test.pion`). Differences from supports-color: a non-empty `TERM`
+it does not know gives `Ansi16` (supports-color: 0); NO_COLOR, CLICOLOR,
 CLICOLOR_FORCE, `24bit` and the VT check are additions.
 
 ### Escape sequences
@@ -110,7 +126,10 @@ stops at CAN, SUB, ESC or any C1 control, so an unterminated sequence is
 left as text and never swallows a later one; a sequence is removed whole or
 not at all. Every attempt scans forward only to the next ESC / C1 byte, so a
 string of any shape is processed in linear time (the ansi-regex ReDoS inputs
-run in `text_test.pion`).
+run in `text_test.pion`). `paint` needs only SGR and OSC 8 and finds them
+with a small scanner instead of the full grammar; a differential test checks
+it finds exactly the SGR / OSC 8 sequences `tokens` finds on every
+ansi-regex vector.
 
 ### What is escaped where
 
@@ -131,13 +150,17 @@ run in `text_test.pion`).
   like `admin`). For every escaped and kept case a test checks that `width`
   equals the width `vt100::Terminal` draws.
 - `link(url, text)` refuses a URL that is empty, longer than
-  `LINK_MAX_URL_BYTES` or contains any control character (C0, DEL, C1): such
-  a character could end the sequence early and start another. `text` is
-  printed as given.
-- `paint`, `slice`, `truncate`, `wrap`, `pad_*` and the `table` / `progress`
-  packages print text as given: escape sequences in it are kept (that is how
-  styled text passes through them). Run untrusted text through `sanitize`
-  first.
+  `LINK_MAX_URL_BYTES`, not valid UTF-8 (`InvalidUtf8`), or contains a
+  control code point (C0, DEL, or C1 U+0080..U+009F, raw or as the two
+  UTF-8 bytes `C2 80`..`C2 9F`): such a character could end the sequence
+  early and start another. `text` is printed as given.
+- `paint`, `slice`, `truncate`, `wrap` and `pad_*` print text as given:
+  escape sequences in it are kept (that is how styled text passes through
+  them). Run untrusted text through `sanitize` first. The `table` and
+  `progress` packages are the other way round: cell text, messages and
+  prefixes are plain by default (controls made visible with `sanitize`'s
+  rule), and styled text needs the explicit `Cell::styled_text` /
+  `message_styled` / `prefix_styled`.
 
 ### Width, slicing, truncation, wrapping
 
@@ -146,7 +169,9 @@ Widths are `unicode_width`'s (Unicode 16, East Asian Ambiguous narrow unless
 inside a grapheme cluster or a wide glyph: a glyph that would straddle an
 edge is left out. They reopen the styles and hyperlink active where the kept
 part starts and close what is still open where it ends, each style with its
-own reset code. Widths given as `Int` maximum, negative or zero are defined:
+own reset code. `truncate`'s result is never wider than `max`: an ellipsis
+as wide as `max` or wider is itself cut to `max` (and a space is added
+before it only when that still fits). Widths given as `Int` maximum, negative or zero are defined:
 negative counts as 0, anything above `MAX_COLUMNS` as `MAX_COLUMNS`, so no
 call can allocate gigabytes of padding.
 
@@ -158,8 +183,9 @@ follows clap's rules and is not escape-aware, and `unicode_linebreak`'s UAX
 
 ## Tests
 
-`pionc test packages/ansi`: 50 tests. Red → Green: the tests were committed
-first against stubs (45 of the first 49 failing), then the implementation.
+`pionc test packages/ansi`: 60 tests. Red → Green: the tests were committed
+first against stubs (45 of the first 49 failing), then the implementation;
+each review finding below got its failing test before the fix.
 
 | File | Source | What |
 | --- | --- | --- |
@@ -171,6 +197,7 @@ first against stubs (45 of the first 49 failing), then the implementation.
 | `src/style_test.pion` | chalk 6.0.1 `test/chalk.js` | styles, nesting, line breaks, 16 / 256 / true color, underline colors; `cellbuf` quantizer checksums over all 2^24 colors |
 | `src/detect_test.pion` | supports-color 11.0.0 `test.js` | every test (flags, FORCE_COLOR, CI, TERM, iTerm, Windows builds) + `std/term::color_enabled` agreement table |
 | `src/text_test.pion` | ansi-regex `fixtures/redos.js`, the `prompt` package's sanitize cases, hand-written | hostile inputs, malformed sequences, sanitize (incl. Default_Ignorable, width = drawn width), link, pad, extremes |
+| `src/review_test.pion` | review findings of PR #183 | self-contained lines (property test over seeded random styled text for `paint`, `wrap`, `reopen_lines`, `slice`, `truncate`, `split_at_width` on `vt100`), `paint` scanner vs `tokens` on every strip vector, `link` with raw C1 / invalid UTF-8, TEAMCITY minimum, `truncate` width bound, `terminal_rows` vs `vt100`, `from_lookup` / `windows_version` |
 
 The vector files are produced by `tools/regen.sh`: each upstream suite runs
 with its entry point wrapped by a recorder, and every call the tests make is
@@ -180,7 +207,8 @@ out). Byte-for-byte: `strip`. Screen-level: for `slice`, `truncate` and
 `wrap` the output and upstream's must give the same visible text and render
 the same on a `vt100::Terminal` (every cell's text and style, the cursor, the
 pen left afterwards) with the same hyperlink targets; escape bytes may
-differ. Pinned lists in `src/upstream_test.pion` name the vectors that are
+differ; our output must also leave the default pen (every line closes what
+it opened). Pinned lists in `src/upstream_test.pion` name the vectors that are
 not compared, so neither list can grow:
 
 - **Width policy** (string-width 73 / 539, slice 46, wrap 1, truncate 0):
@@ -201,22 +229,48 @@ not compared, so neither list can grow:
 
 `wasm_smoke/` prints a digest that is byte-identical in Native debug,
 Native release, Wasm32 debug and Wasm32 release (`694 B`, `sha256
-82d1cbdcf014ee2615894a35588a98f56fddf4b0bc2e952f053382b9e519e4aa`).
+3e646f45db3c2f36237fd833368cff98eb3d6268a653cb7aa3d0f09dc5696b79`).
+
+## Size
+
+`size/` is the smallest real use: `detect_level` plus one `paint`.
+
+| Probe | Platform | `.text` | read-only data | file |
+| --- | --- | ---: | ---: | ---: |
+| `paint` + `detect_level` | macOS arm64 | 34,372 | 4,198 | 91,088 |
+| `paint` + `detect_level` | Linux x86-64 | 47,860 | 4,736 | 80,592 |
+
+Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
+read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
+is the whole executable. An empty `hello` program is 6,076 / 652 / 51,600
+bytes on macOS arm64 and 16,291 / 1,344 / 33,016 on Linux x86-64. CI builds
+the probes and fails when `.text` exceeds its bound
+(`scripts/check_text_size.py`, bounds listed there).
+
+Of the macOS 34,372 bytes about 10.4 KB are the SGR / OSC 8 state machine
+that keeps nested styles and every line self-contained, 2.3 KB `paint`
+itself, 5.6 KB color detection, 2.0 KB color quantization, and the rest
+the style components, the runtime and `main` (6,076 bytes for `hello`). The 30,000-byte budget
+is missed by 4.4 KB. Functions a program does not call (`wrap`, `slice`,
+`truncate`, `sanitize`, `link`, the full escape grammar) are not linked.
 
 ## Benchmarks
 
 `sh packages/ansi/bench/run_bench.sh` (Apple M5 Max `Darwin arm64`, shared
-machine with a 1-minute load average of about 24–30 during the run; Node
-v24.22.2, Rust `console` 0.16.1 `--release` LTO; 1 MiB colored-log corpus from
-`bench/gen_corpus.py`, SGR only because `console` does not recognize OSC;
-1 warm-up, 5 interleaved rounds; stdout SHA-256 identical):
+machine under heavy load (1-minute load average about 48–65 on 18 cores), so absolute times are noisy; Node v24.22.2, Rust `console` 0.16.1 `--release` LTO; 1 MiB
+colored-log corpus from `bench/gen_corpus.py`, SGR only because `console`
+does not recognize OSC; 1 warm-up, 5 interleaved rounds; stdout SHA-256
+identical):
 
 | Workload | Node (ms) | Rust (ms) | Pion (ms) | Pion vs Node | Pion vs Rust | Peak RSS Node / Rust / Pion |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `strip` ×20 | 220.3 | 103.8 | **52.2** | **4.22×** | **1.99×** | 62.4 / 3.7 / 4.7 MiB |
-| `width` ×20 | 1094.2 | 76.5 | **70.0** | **15.64×** | **1.09×** | 71.2 / 3.3 / 4.7 MiB |
-| `truncate` to 40 ×10 | 2533.0 | **105.8** | 220.9 | **11.47×** | 0.48× | 82.4 / 3.7 / 4.8 MiB |
-| `wrap` hard to 32 ×5 | 1269.9 | — | **156.7** | **8.10×** | — | 78.7 / — / 4.8 MiB |
+| `strip` ×20 | 4160.4 | 693.9 | **328.9** | **12.65×** | **2.11×** | 62.5 / 3.7 / 4.7 MiB |
+| `width` ×20 | 23998.1 | **648.7** | 678.8 | **35.36×** | 0.96× | 72.3 / 3.2 / 4.8 MiB |
+| `truncate` to 40 ×10 | 10889.9 | **290.1** | 692.7 | **15.72×** | 0.42× | 84.1 / 3.7 / 4.8 MiB |
+| `wrap` hard to 32 ×5 | 2504.7 | — | **218.3** | **11.47×** | — | 80.3 / — / 4.8 MiB |
 
-`truncate` builds the grapheme/escape pieces of the whole line before
-cutting it; `console` stops at the cut. `console` has no wrapper.
+An earlier run on the same machine under lighter load (load average about
+24–30) gave `strip` 1.99×, `width` 1.09× and `truncate` 0.48× vs Rust: the
+`width` row is within noise of parity. `truncate` builds the grapheme /
+escape pieces of the whole line before cutting it; `console` stops at the
+cut. `console` has no wrapper.
