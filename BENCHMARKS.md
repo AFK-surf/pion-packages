@@ -30,6 +30,52 @@
    - 峰值 RSS：macOS 通过 `/usr/bin/time -l` 解析 `maximum resident set size`（bytes），Linux 通过 `/usr/bin/time -v` 解析 `Maximum resident set size`（KiB）。
    - 相对倍率：以基线实现中位数为 `1.00x`，`speedup = baseline_median_ms / impl_median_ms`（`> 1.00x` 表示快于基线，`< 1.00x` 表示慢于基线）。
 
+## 独立复测（2026-12-10，空闲主机，每项运行不短于 100 ms）
+
+官网引用本榜的倍率前，由 `AFK-surf/pion` 仓库的 `scripts/bench-packages.sh` 对 11 个包做了一次独立复测：直接构建各包 `bench/` 下的两侧程序，只把迭代次数或语料放大到单次运行不短于 100 ms（本榜有若干项单次只跑 20–40 ms，进程启动与读文件占比过大），仍经 `scripts/bench_compare.py`（`--warmup 1 --rounds 9`，严格交替，stdout SHA-256 逐字节一致）；个别例外见表中「口径」一列（`fts` 的 30 查询负载仍只有 31–71 ms，`css` 规则树与 `webp` 编码两侧 stdout 不可直接比较）。环境：Intel Xeon 2.20 GHz 12 vCPU 云主机，除基准外无其他负载（1 分钟负载 0.5–2.0），Linux 6.6 x86_64，`AFK-surf/pion@558855c`，本仓 `e8df8d0`，Rust 1.100.0，Go 1.27.3，gcc 13.3.0。全部 38 组结果、两侧差异说明与机器可读数据见 `AFK-surf/pion` 的 [`benchmarks/README.md`](https://github.com/AFK-surf/pion/blob/main/benchmarks/README.md) 与 [`benchmarks/results/packages.linux-x86_64.json`](https://github.com/AFK-surf/pion/blob/main/benchmarks/results/packages.linux-x86_64.json)。
+
+| Package | Workload | 参考实现 | Pion Median (ms) | 参考 Median (ms) | Speedup | 口径 |
+| --- | --- | --- | ---: | ---: | --- | --- |
+| `json5` | W1 带注释 JSON5 配置解析成值树（300 × 95.6 KB） | Rust `json5 =1.3.8` + `serde_json` | 343.26 | 500.42 | **1.46x** | 等量 |
+| `json5` | W2 解析后序列化为标准 JSON（200 × 95.6 KB） | 同上 | 320.92 | 398.59 | **1.24x** | 等量 |
+| `json5` | W3 Pointer 查询 + Patch（100,000 ops） | Rust `json-patch =4.2.0` | 273.22 | 315.28 | **1.15x** | 等量 |
+| `sql` | W1 PostgreSQL 语句解析（10 条 × 2,000） | Rust `sqlparser =0.53.0`（glibc 分配器） | 296.85 | 1044.89 | **3.52x**（对手链接 `mimalloc` 时 2.53x） | 等量；校验只比语句种类 |
+| `sql` | W2 大脚本分词（10 × 969.6 KB） | 同上 | 275.46 | 819.91 | **2.98x**（对手链接 `mimalloc` 时 2.40x） | 等量 |
+| `sql` | W3 解析 → `to_sql()` → 重解析（10,000 ops） | 同上 | 331.65 | 1111.95 | **3.35x**（对手链接 `mimalloc` 时 2.42x） | 等量 |
+| `fts` | 10,000 文档建索引 + 30 查询（单次 31–71 ms，偏短） | SQLite 3.45.1 FTS5（C，系统库） | 30.91 | 71.40 | **2.31x** | 等量；内存索引对数据库引擎的索引 |
+| `fts` | 10,000 文档建索引 + 600 查询 | 同上 | 99.42 | 606.75 | **6.10x** | 同上 |
+| `fts` | 10,000 文档建索引 + 3,000 查询 | 同上 | 388.29 | 2848.95 | **7.34x** | 同上 |
+| `fts` | 100,000 文档建索引 + 600 查询 | 同上 | 918.03 | 6072.41 | **6.61x** | 同上；Pion 峰值 RSS 54 MiB 对 35 MiB |
+| `markdown` | 25 MB Mixed GFM → HTML | Rust `pulldown-cmark 0.13` | 505.61 | 468.16 | 0.93x | 等量；49.7 MB HTML 逐字节一致 |
+| `texmath` | 61 条共同公式 × 1,000 → MathML | Rust `math-core =0.9.0` | 545.50 | 303.46 | 0.56x | 等量；规范化后一致 |
+| `texmath` | 500 条公式 × 100 → MathML | Node.js 上的 KaTeX 0.19.1（JavaScript，非原生实现） | 583.33 | 3173.15 | **5.44x** | 输出逐字节一致；不是原生对照 |
+| `wgsl` | 3 份着色器 → MSL + GLSL（2,800 次编译） | Rust `naga =24.0.0` | 878.70 | 1007.90 | **1.15x** | **不等量**：naga 多一层 IR 与 uniformity 校验 |
+| `unicode_segment` | 多语种语料，字素 + 词 + `unicode_words` + 句（× 400） | Rust `unicode-segmentation =1.12.0` | 516.60 | 977.26 | **1.89x** | 等量；逐边界哈希一致 |
+| `unicode_segment` | 技术文档语料，同上四遍（× 400） | 同上 | 378.09 | 1486.86 | **3.93x** | 等量 |
+| `html` | HTML5 文档解析成树并遍历（20 轮，6 倍语料） | Rust `scraper =0.22.0`（`html5ever`） | 394.39 | 395.72 | 1.00x | 等量；Go `x/net/html` 为 236.24 ms |
+| `html` | CSS 选择器查询（250 次） | 同上 | 110.03 | 135.41 | **1.23x** | 等量 |
+| `html` | XSS 清洗（20 轮，6 倍语料） | Rust `ammonia =4.0.0` | 736.64 | 1045.57 | **1.42x** | 等量；清洗结果逐字节一致 |
+| `css` | `design_system` 2.09 MB 解析成规则树（× 10） | 基于 Rust `cssparser =0.35.0` 的同形状树（`audit/rust`） | 266.93 | 395.18 | **1.48x** | 对手的树是审计代码里写的；本次未比两棵树 |
+| `css` | `nesting_heavy` 1.74 MB 解析成规则树（× 10） | 同上 | 535.49 | 716.38 | **1.34x** | 同上（五份语料 1.34x–2.05x） |
+| `gif` | 静态 512×512 GIF → RGBA（× 180） | Go `image/gif` | 754.09 | 549.66 | 0.73x | 等量；像素一致 |
+| `gif` | 256×256 × 24 帧动画解码 + 合成（× 90） | 同上 | 582.01 | 600.05 | **1.03x** | 等量；Go 侧合成写在基准里 |
+| `webp` | VP8L 无损 512×512 → RGBA（× 30） | Go `x/image/webp` | 378.61 | 340.04 | 0.90x | 等量；像素一致。`libwebp 1.3.2`（C）179.24 ms，像素一致 |
+| `webp` | VP8 有损 512×512 → RGBA（× 30） | 同上 | 391.54 | 359.25 | 0.92x | 等量。`libwebp` 94.97 ms（像素不同，仅参考） |
+| `webp` | VP8X + ALPH 512×512 → RGBA（× 30） | 同上 | 452.90 | 475.36 | **1.05x** | 等量。`libwebp` 159.71 ms（像素不同，仅参考） |
+| `webp` | VP8L 无损编码 512×512（× 10） | C `libwebp 1.3.2` `-z 4` | 438.51 | 2438.80 | **5.56x** | **不等量**：Pion 191,658 B，`libwebp` 169,396 B；`-z 0` 为 209.91 ms / 318,536 B |
+
+与下方总榜不一致之处，以本节为准：
+
+- `sql`：总榜的 7.28x–8.72x 测于 macOS，含系统分配器的差距。Linux 上对 `sqlparser` 的正常发布构建为 2.98x–3.52x，对手链接 `mimalloc` 后为 2.40x–2.53x。
+- `fts`：总榜的 6.07x 测于负载较重的主机（参考实现 min / P95 相差一倍），空闲主机复现为 6.10x；拆开看，建索引约快 1.6 倍、单次查询约快 7.8 倍。对手是数据库引擎里可落盘、可增量更新的索引，本包是纯内存索引。
+- `json5`：W1 / W2 / W3 由 1.67x / 1.93x / 0.71x 更正为 1.46x / 1.24x / 1.15x（原测量单次 35–200 ms，主机有负载）。
+- `wgsl`：1.36x 更正为 1.15x；两侧管线不等量（见 [`wgsl`](#wgsl) 的诚实说明），不应作为倍率引用。
+- `gif`：1.07x / 1.18x（Darwin arm64）在本机为 0.73x / 1.03x，静态图解码慢于 Go。
+- `webp`：解码对 Go 为 0.90x / 0.92x / 1.05x；对 C `libwebp` 用时为其 2.1 倍（无损，像素一致）至 2.8–4.1 倍（有损，像素不同）。无损编码的 5.49x 对的是 `libwebp -z 4`，Pion 的输出比它大 11.6%–13.1%（`libwebp` 1.5.0 / 1.3.2），属于时间与体积的取舍，不是等量对比。
+- `markdown`：转 HTML 对 `pulldown-cmark` 为 0.93x（总榜 0.84x–0.91x）；`parse_document` 的 69.82 MB/s 没有同构对手，不能当作对比结论引用。
+- `texmath`：对 KaTeX 的倍率（总榜 4.79x，本次 5.44x）是对 Node.js 上的 JavaScript；对原生 Rust `math-core` 共同语料为 0.56x。
+- `unicode_segment` 1.89x / 3.93x、`html` 1.00x / 1.23x / 1.42x 与总榜方向一致。`css` 对 `cssparser` 的规则树对比中，参考侧的树是审计代码里写的，只宜说「同一档」。
+
 ## 基准总榜（v0.2.0 + Wave 4–15 + Wave 17–34 + `base64` + `effect` + `crypto` + 浏览器与多媒体沉淀波 1–10 + `fts` + `v0.1.1` 九包性能优化清零 + Tier A 优化波次 1（8 基座包） + Tier A 优化波次 2（8 生态包） + Tier A 优化波次 3（8 生态包） + Tier A 优化波次 4（8 生态包） + Tier A 优化波次 5（8 生态包） + Tier A 优化波次 6（8 生态包））
 
 `v0.2.0` 为最初 12 个包经红队对抗审计（`packages/<name>/audit/`）并修复后的版本；Wave 4 新增 `tar` / `semver` / `uuid` / `url` `v0.1.0`（首发即红队修复后版本），并发布 `markdown` `v0.2.1`（P49 性能优化）；Wave 5 新增 `http1` / `jwt` / `xml` / `csv` `v0.1.0`（首发即红队修复后版本）；Wave 6 新增 `regex` / `flate` / `decimal` / `template` `v0.1.0`（首发即红队修复后版本）；Wave 7 新增 `cron` / `msgpack` / `json5` / `html` `v0.1.0`（首发即红队修复后版本）；Wave 8 新增 `cli` / `sql` / `graph` / `css` `v0.1.0`（首发即红队修复后版本；`css` 由各包 `audit/scripts/perf.py` 交替采样，非 `bench_compare.py`，见明细）；随后单独发布 `base64` `v0.1.0` 与 `effect` `v0.1.0`（`effect` 以 Go 为基线，另列 Node.js），以及 `crypto` `v0.1.0`（以 Go 标准库为基线；Go 在 `darwin/arm64` 上使用 ARMv8 加密指令与汇编，本包为纯标量 Pion，见明细；后升至 `v0.2.0`，新增 X25519 / HKDF / ChaCha20-Poly1305 / P-256 / RSA，基准扩至 8 项）；随后发布 浏览器与多媒体沉淀波 1（`brotli` / `unicode_bidi` / `hyphenation` / `pdf`）与 `fts` `v0.1.0`（以 C SQLite FTS5 为基线，另列 Python `sqlite3`）。Wave 9 新增 `zip`（以 Go `archive/zip` 为基线，另列 Rust `zip`）、`dns`（以 Rust `hickory-proto` 为基线，另列 Go `miekg/dns`）、`protobuf`（以 Rust `prost` 为基线，另列 Go `protowire`；`DynamicMessage` 另与 Go `dynamicpb` 对比）与 `graphql`（以 Rust `apollo-parser` 为基线，另列 Node `graphql-js`）`v0.1.0`，首发即红队修复后版本。Wave 10 新增 `http2`（以 Rust `h2 0.4.20` 为基线，另列 Go `golang.org/x/net v0.62.0`）、`jsonschema`（以 Rust `jsonschema 0.29.1` 为基线，另列 Node `ajv 8.17.1`；另列去除固定启动开销后的稳态 `ns/op`）、`mime`（以 Go 1.27 标准库为基线，`Content-Type` 解析另以 Rust `mime 0.3.18`、魔数嗅探以 Rust `infer 0.16.0` 为基线）与 `asn1`（以 Go `crypto/x509` / `encoding/asn1` 为基线，另列 Rust `x509-parser 0.16.0` / `der 0.7.10`）`v0.1.0`，首发即红队修复后版本。Wave 11 新增 `cel`（以 Go `cel-go v0.24.1` 为基线）、`wasm`（以 Rust `wasmparser` / `wasm-encoder` / `wasmprinter 0.221.3` 为基线）、`ical`（以 Rust `rrule 0.14.0` / `icalendar 0.16.17` 为基线）与 `ssh`（以 Go `golang.org/x/crypto/ssh v0.38.0` 为基线；Go 缺失的 `|1|` 哈希主机、RFC 4253 分包与 `SSHSIG` 由等价 Go 实现补齐）`v0.1.0`，首发即红队修复后版本。Wave 12 新增 `git`（以 Rust `gix`（`gix-object 0.46` / `gix-pack 0.56` / `gix-index 0.37` / `gix-packetline 0.18`）为基线）、`jq`（以 Go `gojq v0.12.17` 为基线）、`qrcode`（以 Rust `qrcode 0.14.1` 为基线，另列 `qrcodegen 1.8.0` / `fast_qr 0.14.0`）与 `mqtt`（以 Rust `rumqttc 0.25.1` 为基线，另列 Go `paho.golang/packets v0.23.0`；`TopicTrie` 为同算法跨语言对照）`v0.1.0`，首发即红队修复后版本。Wave 13 新增 `bson`（以 Rust `bson 2.15.0` 为基线；解码另列零拷贝 `RawDocument` 遍历）、`resp`（以 Rust `redis-protocol 6.0.0` 零拷贝 `decode_bytes_mut` 为基线）、`hcl`（以 Go `hashicorp/hcl/v2 v2.23.0` 为基线）与 `email`（MIME 解析以 Rust `mail-parser 0.9.4`、地址 / 日期解析以 Go `net/mail`、DKIM 以 Go `go-msgauth v0.7.0` 为基线）`v0.1.0`，首发即红队修复后版本，数据取自各包红队修复后刷新的 README；Wave 14 新增 `jsonpath`（以 Rust `serde_json_path 0.7.2` + `json-patch 4.2.0` 为基线）、`svg`（以 Rust `svgtypes 0.15.3` / `roxmltree 0.20.0` 同算法实现为基线，另列地道 `kurbo 0.11.3` 与非等价参考 Node `svgo@3.3.2`）、`promql`（以 Go `prometheus/prometheus v0.302.1` 的 `promql/parser` 与 `promql.Engine` 为基线）与 `lua`（以 Go `gopher-lua v1.1.1` 为基线，W3 采用只开同等库子集的公平配置）`v0.1.0`，首发即红队修复后版本，数据取自各包红队修复后刷新的 README；Wave 15 新增 `openapi`（以 Go `kin-openapi v0.131.0` 为基线）、`avro`（以 Go `hamba/avro/v2 v2.28.0` 动态 `map[string]any` 为基线，另列 typed `struct`）、`kdl`（以 Rust `kdl 6.7.1` 无损 CST 解析器为基线，非同构对照）与 `xpath`（以 Rust `sxd-xpath 0.4.2` 为基线，另列 C `libxml2 -O2`）`v0.1.0`，首发即红队修复后版本，数据取自各包红队修复后刷新的 README；Wave 17 新增 `json`（以 Rust `serde_json =1.0.145` 为基线，另列 Go `encoding/json`）与 `sse`（以 Rust `eventsource-stream =0.2.3` 为基线）`v0.1.0`，并发布 `crypto` `v0.3.0`（新增 AES-256-GCM、P-256 ECDH 与 P-256 公钥校验 4 行，迭代数按红队 P2-1 加大到 Go 侧 ≥ 45 ms 实际工作量的稳态口径，原 8 行同步刷新）与 `markdown` `v0.3.0`（新增树状 AST 与纯文本提取吞吐，无上游同构实现，仅列 Pion 自身数据），数据取自各包红队修复后刷新的 README；Wave 18 新增 `proxy` `v0.1.0`（W1 / W2 以同输出的手写 Go 参考实现 `go_ref` 为基线，W3 以 Go `net/http` `ReadRequest` / `ReadResponse` 为基线，见明细）并发布 `crypto` `v0.4.0`（新增 PBKDF2-HMAC-SHA256 与 scrypt 2 行，以 Go `golang.org/x/crypto` `v0.58.0` 为基线，迭代数按 Go 侧 ≥ 50 ms 的稳态口径），数据取自各包红队修复后刷新的 README；Wave 19 新增 `gif`（以 Go `image/gif` 标准库为基线）与 `webvtt`（以同规则手写 Go 镜像 `go_ref` 为基线，按红队 F20 另列零拷贝 `go_tuned`）`v0.1.0`，首发即红队修复后版本；Wave 20 新增 `webp` `v0.1.0`（以 Go `golang.org/x/image/webp` `v0.48.0` 为基线），首发即红队修复后版本，数据为发布时同机复测；Wave 21 新增 `wgsl` `v0.1.0`（以 Rust `naga =24.0.0 --release` 为基线）、Wave 22 新增 `exif` `v0.1.0`（以 Rust `kamadak-exif =0.6.2 --release` 为基线）与 Wave 23 新增 `icc` `v0.1.0`（以预缓存 Rust `qcms =0.3.0`（`precache_output_transform()`）与 `moxcms =0.9.2 --release` 为基线）与 Wave 24 新增 `encoding` `v0.1.0`（以 Mozilla Rust `encoding_rs =0.8.44 --release` 为基线）与 Wave 25 新增 `css_color` `v0.1.0`（以 Rust Linebender `color =0.3.3 --release` 为基线）与 Wave 26 新增 `cookie` `v0.1.0`（以 Rust `cookie =0.18.3` 与 `psl =2.1.261 --release` 为基线）、Wave 27 新增 `opentype` `v0.1.0`（以 Rust `ttf-parser 0.25.1 --release` 为基线）、Wave 28 新增 `hls` `v0.1.0`（以 Rust `m3u8-rs 6.0.1 --release` 为基线）与 Wave 29 新增 `dash` `v0.1.0`（以 Rust `dash-mpd-core =0.1.0 --release` 为基线）、Wave 30 新增 `idna` `v0.1.0`（以 Rust `idna =1.1.0 --release` LTO 为基线）、Wave 31 新增 `structured_fields` `v0.1.0`（以 Rust `sfv =0.16.1 --release` 为基线，`Linux x86_64` 同机复测）、Wave 32 新增 `unicode_segment` `v0.1.0`（以 Rust `unicode-segmentation =1.12.0 --release` LTO 为基线，`Linux x86_64` 同机复测）、Wave 33 新增 `unicode_linebreak` `v0.1.0`（以 Rust `icu_segmenter =2.4.0 --release` LTO 为基线，`Linux x86_64` 同机复测）、Wave 34 新增 `zstd` `v0.1.0`（以 Rust `ruzstd =0.7.3 --release` 与 C `libzstd 1.5.7` 为基线，`Linux x86_64` 同机复测），均首发即红队修复后版本，数据为发布时同机复测。本榜数据如实摘录自各包 `packages/<name>/README.md`，绝大多数包在 Apple M5 Max (`Darwin arm64`) 上经 `scripts/bench_compare.py` 严格交替采样并通过 stdout SHA-256 逐字节一致校验，个别在明细段注明 Linux `x86_64` 节点的包（如 `crdt` 五方同机、`bzip2`、`lepton`、`preflate`）以明细段标注的同机实测为准；对抗基准由各包 `sh packages/<name>/audit/run_audit.sh` 产出。`Speedup > 1.00x` 表示 Pion 快于参考实现，`< 1.00x` 表示落后。`—` 表示来源未记录该项。
@@ -57,7 +103,7 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `markdown` | v0.3.0 `to_plain_text` 全文（`collapse_whitespace`） | 2,503,227 B | 41.174 ms (60.80 MB/s) | — | — | 34.88 MiB | — |
 | `markdown` | v0.3.0 `to_plain_text` 预览（`max_chars: 120` + 占位符） | 2,503,227 B | 34.076 ms (73.46 MB/s) | — | — | 33.86 MiB | — |
 | `markdown` | 对抗：`nested_strong_emph`（v0.1.0 6,019 ms） | 224 KB | 8.4 ms | — | **1.01x**（56 KB 交替基准） | — | — |
-| `texmath` | v0.2.1 `bench/corpus.txt` × 20 → MathML（Native，Linux x86_64） | 10,000 ops | **182.05 ms** | 872.20 ms (`node-katex`) | **4.79x** | **11.25 MiB** | 76.91 MiB |
+| `texmath` | v0.2.1 `bench/corpus.txt` × 20 → MathML（Native，Linux x86_64） | 10,000 ops | **182.05 ms** | 872.20 ms (`node-katex`) | **4.79x**（对手是 Node.js 上的 JavaScript；对原生 Rust `math-core` 为 0.56x，见上文「独立复测」） | **11.25 MiB** | 76.91 MiB |
 | `texmath` | v0.2.1 同上（Wasm32 `--release`，Linux x86_64；`.wasm` 411.1 KB） | 10,000 ops | **521.01 ms** | 872.20 ms (`node-katex`) | **1.67x** | 88.84 MiB | 76.91 MiB |
 | `mermaid` | 对抗布局 `subgraphs 300` / `dense 40` / `wide 2000` / `scc 200` | — | — | `mermaid` 12.3.0 + `dagre` | **217.2x / 110.1x / 87.3x / 82.3x** | — | — |
 | `mermaid` | 稳态 Parse + canonical JSON（`--iters 50`，v0.1.0 记录） | 1.12 MB | 45.997 ms | 13,376.880 ms (`node-mermaid`) | **290.82x** | 2.72 MiB | 252.36 MiB |
@@ -155,9 +201,9 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `msgpack` | 对抗：W1 解码 vs Go 类型化 struct | 80,000 | 69.9 ms | 61.9 ms (Go struct) | 0.89x（Go 1.13×） | — | — |
 | `msgpack` | 对抗：W2 编码 vs Go 类型化 struct | 50,000 | 39.4 ms | 27.8 ms (Go struct) | 0.71x（Go 1.42×） | — | — |
 | `msgpack` | 对抗：HashDoS 262,144 构造 uint64 键（`reject_duplicate_keys`） | — | 30 ms | 57 ms (Rust HashSet) / 55 ms (Go map) | **1.90x** / **1.83x** | — | — |
-| `json5` | v0.1.1 W1 大型带注释 JSON5 配置解析（60 × 95.6 KB，Linux x86_64） | 5,738,040 B | **38.609 ms** | 64.597 ms (`rust_json5`) / 1164.048 ms (`node_json5`) | **1.67x**（vs Rust）/ **30.15x**（vs Node） | — | — |
-| `json5` | v0.1.1 W2 JSON5 → 标准 JSON 序列化往返（40 × 95.6 KB，Linux x86_64） | 3,825,360 B | **35.453 ms** | 68.368 ms (`rust_json5`) / 598.025 ms (`node_json5`) | **1.93x** / **16.87x** | — | — |
-| `json5` | v0.1.1 W3 RFC 6902 Patch + RFC 6901 Pointer（Linux x86_64） | 100,000 ops | 199.447 ms | **141.525 ms** (`rust_json_patch`) / 541.325 ms (`node_fast_json_patch`) | 0.71x / **2.71x** | — | — |
+| `json5` | v0.1.1 W1 大型带注释 JSON5 配置解析（60 × 95.6 KB，Linux x86_64） | 5,738,040 B | **38.609 ms** | 64.597 ms (`rust_json5`) / 1164.048 ms (`node_json5`) | **1.67x**（vs Rust；空闲主机复测 1.46x，见上文「独立复测」）/ **30.15x**（vs Node） | — | — |
+| `json5` | v0.1.1 W2 JSON5 → 标准 JSON 序列化往返（40 × 95.6 KB，Linux x86_64） | 3,825,360 B | **35.453 ms** | 68.368 ms (`rust_json5`) / 598.025 ms (`node_json5`) | **1.93x**（空闲主机复测 1.24x）/ **16.87x** | — | — |
+| `json5` | v0.1.1 W3 RFC 6902 Patch + RFC 6901 Pointer（Linux x86_64） | 100,000 ops | 199.447 ms | **141.525 ms** (`rust_json_patch`) / 541.325 ms (`node_fast_json_patch`) | 0.71x（空闲主机复测 1.15x）/ **2.71x** | — | — |
 | `json5` | v0.1.1 对抗：A4 `diff()` 50k 键对象（Linux x86_64；红队修复前 16,594 ms） | — | 250.5 ms | **123.3 ms** (Rust) / 427.2 ms (Node) | 0.49x | — | — |
 | `json5` | v0.1.1 对抗：A6 50k 键 `Array` 对象上 50k 次 `pointer_get`（O(k) 线性扫描，Linux x86_64） | — | 29,013.7 ms | **95.0 ms** (Rust) / 387.2 ms (Node) | 0.003x（重复查找应改用 `ObjectIndex`） | — | — |
 | `html` | Bench 1 HTML5 文档解析 + 文本 / 链接抽取（20 轮） | 1,377,460 B | 31.347 ms | 35.603 ms (`rust_scraper`) / 24.969 ms (`go_net_html`) | **1.14x**（vs Rust）/ 0.80x（vs Go） | **2.91 MiB** | 3.58 / 11.48 MiB |
@@ -175,9 +221,9 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `cli` | 对抗：4 KB 名称拼写建议 | — | 9.962 ms | 167.776 ms (`rust_clap`) | **16.84x** | — | — |
 | `cli_lex` | 逐个切分 20,000 条命令行 × 20（选项取值、短选项簇、`--`、`=`） | 400,000 lines | 202.643 ms | 277.531 ms (`rust_lexopt` 0.3.2) | **1.37x** | 17.02 MiB | 9.75 MiB |
 | `argp` | 解析 20,000 条命令行 × 20（每次迭代都现建声明再解析一行，即一个程序一次运行做的事；Go 每行新建 `FlagSet`、pico-args 每行新建 `Arguments`。声明：`--name`、`--count` Int、`--verbose`、可重复 `--tag`、位置参数；约 1/8 为用法错误） | 400,000 lines | 470.563 ms | **208.899 ms** (`rust_pico_args` 0.5.0) | 0.44x（对 Go `flag` 1,031.938 ms 为 2.19x） | 12.29 MiB | 12.00 MiB |
-| `sql` | W1 复杂生产 PostgreSQL 解析（10 条 × 2,000） | 4,828,000 B（20,000 ops） | 136.493 ms | 1190.852 ms (`rust_sqlparser`) | **8.72x** | **2.56 MiB** | 3.33 MiB |
-| `sql` | W2 大 SQL 脚本分词（10 × 969.6 KB） | 9,696,000 B | 100.063 ms | 794.741 ms (`rust_sqlparser`) | **7.94x** | **23.47 MiB** | 38.66 MiB |
-| `sql` | W3 解析 → `to_sql()` → 重解析 + 结构化 `stmt_eq` 往返 | 2,414,000 B（10,000 ops） | 161.034 ms | 1172.362 ms (`rust_sqlparser`) | **7.28x** | **2.81 MiB** | 3.61 MiB |
+| `sql` | W1 复杂生产 PostgreSQL 解析（10 条 × 2,000） | 4,828,000 B（20,000 ops） | 136.493 ms | 1190.852 ms (`rust_sqlparser`) | **8.72x**（macOS，含系统分配器；Linux 空闲主机 3.52x，见上文「独立复测」） | **2.56 MiB** | 3.33 MiB |
+| `sql` | W2 大 SQL 脚本分词（10 × 969.6 KB） | 9,696,000 B | 100.063 ms | 794.741 ms (`rust_sqlparser`) | **7.94x**（macOS，含系统分配器；Linux 空闲主机 2.98x） | **23.47 MiB** | 38.66 MiB |
+| `sql` | W3 解析 → `to_sql()` → 重解析 + 结构化 `stmt_eq` 往返 | 2,414,000 B（10,000 ops） | 161.034 ms | 1172.362 ms (`rust_sqlparser`) | **7.28x**（macOS，含系统分配器；Linux 空闲主机 3.35x） | **2.81 MiB** | 3.61 MiB |
 | `sql` | 对照：W1 / W3 对 `mimalloc` 链接的同版本 `sqlparser`（`audit/rust --features mimalloc`） | — | — | — | 约 2.6x | — | — |
 | `graph` | v0.1.1 W1 Dijkstra（50,000 节点 / 250,000 边 × 3，Linux x86_64） | 750k 次松弛 | **49.432 ms** (`pion_csr`) / **64.228 ms** (`pion_digraph`) | 88.427 ms (`rust_petgraph`) | **1.79x** / **1.38x** | 13.03 / 11.28 MiB | 11.28 MiB |
 | `graph` | v0.1.1 W2 Tarjan SCC + 拓扑排序（100,000 节点 / 400,000 边 × 2，Linux x86_64） | 800k 边 | 111.820 ms (`pion_digraph`) / 148.297 ms (`pion_csr`) | **68.248 ms** (`rust_petgraph`) | 0.61x / 0.46x | **33.56** / 38.49 MiB | 33.67 MiB |
@@ -365,14 +411,14 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `proxy` | W1 代理 URL 解析 + 强制脱敏 + `NO_PROXY` 匹配 | 200,000 ops | **59.627 ms** (`298.14 ns/op`) | 71.454 ms (`go_ref`，`net/url` + `net/netip` 手写) | **1.20x** | **1.84 MiB** | 16.00 MiB |
 | `proxy` | W2 SOCKS5 完整双向握手（`UserPass` + `ATYP=0x03`） | 500,000 rounds | 213.555 ms (`427.11 ns/op`) | **39.357 ms** (`go_ref`，内联字节切片) | 0.18x | **1.83 MiB** | 9.20 MiB |
 | `proxy` | W3 HTTP `CONNECT` + 明文正向代理头清洗（Pion 含完整 CL/TE 走私校验） | 100,000 requests | **245.813 ms** (`2458.13 ns/op`) | 382.039 ms (`go_net_http`) | **1.55x** | **1.95 MiB** | 19.59 MiB |
-| `gif` | 静态 512×512 纹理 GIF → RGBA8888（`decode_first_frame` × 60） | 60 MiB RGBA | **84.769 ms**（发布复测） | 90.543 ms (`go_image_gif`) | **1.07x**（包基准 1.10x） | **4.23 MiB** | 11.92 MiB |
+| `gif` | 静态 512×512 纹理 GIF → RGBA8888（`decode_first_frame` × 60） | 60 MiB RGBA | **84.769 ms**（发布复测） | 90.543 ms (`go_image_gif`) | **1.07x**（包基准 1.10x；Linux 空闲主机 0.73x） | **4.23 MiB** | 11.92 MiB |
 | `gif` | 256×256 × 24 帧动画（4 种 Disposal + 透明）全帧合成 × 30 | 180 MiB RGBA | **66.250 ms**（发布复测） | 78.357 ms (`go_image_gif`) | **1.18x**（包基准 1.15x） | **17.53 MiB** | 21.38 MiB |
 | `webvtt` | 解析 + `plain_text` + 2,000 次时间轴查询（20 × 8,000 cues） | 27,534,460 B | 107.692 ms（发布复测） | 110.258 ms (`go_ref`) / **96.302 ms** (`go_tuned`) | **1.02x**（vs `go_ref`；包基准 1.04x）/ 0.89x（vs `go_tuned`；包基准 0.90x） | **6.70 MiB** | 16.28 / 17.12 MiB |
 | `webp` | v0.2.1 VP8L 无损 512×512 → RGBA8888 × 30（Linux x86_64） | 30 MiB RGBA | 556.76 ms（min 489.32 ms） | **514.53 ms** (`go_x_image_webp`，min 491.09 ms) | 0.92x（min 1.00x） | **5.68 MiB** | 8.84 MiB |
-| `webp` | v0.2.1 VP8 有损 512×512 → RGBA8888 × 30（Linux x86_64） | 30 MiB RGBA | **449.74 ms** | 546.81 ms (`go_x_image_webp`) | **1.22x** | **4.55 MiB** | 8.60 MiB |
-| `webp` | v0.2.1 VP8X + ALPH（VP8L alpha + VP8 有损）512×512 → RGBA8888 × 30（Linux x86_64） | 30 MiB RGBA | **673.04 ms** | 778.90 ms (`go_x_image_webp`) | **1.16x** | **5.05 MiB** | 8.87 MiB |
-| `webp` | v0.2.1 VP8L 无损编码 512×512 RGBA（`exact`，进程内，× 10，Linux x86_64） | 10 MiB RGBA | **632.47 ms** | 3470.24 ms (`libwebp_z4` C `-O2 -lwebp`) | **5.49x** | **8.72 MiB** | 26.99 MiB |
-| `wgsl` | WGSL 解析 + 校验 + MSL 2.x / GLSL 生成（PBR + Compute Reduce + Particles，200 × 3 份，1,400 次编译；两端管线工作量不同，见 [`wgsl`](#wgsl)） | 1,014,000 B | **121.677 ms** (`86911.79 ns/op`) | 165.073 ms (`rust_naga`，`naga =24.0.0`) | **1.36x**（审计复测 1.34x） | **3.19 MiB** | 4.47 MiB |
+| `webp` | v0.2.1 VP8 有损 512×512 → RGBA8888 × 30（Linux x86_64） | 30 MiB RGBA | **449.74 ms** | 546.81 ms (`go_x_image_webp`) | **1.22x**（空闲主机复测 0.92x，见上文「独立复测」） | **4.55 MiB** | 8.60 MiB |
+| `webp` | v0.2.1 VP8X + ALPH（VP8L alpha + VP8 有损）512×512 → RGBA8888 × 30（Linux x86_64） | 30 MiB RGBA | **673.04 ms** | 778.90 ms (`go_x_image_webp`) | **1.16x**（空闲主机复测 1.05x） | **5.05 MiB** | 8.87 MiB |
+| `webp` | v0.2.1 VP8L 无损编码 512×512 RGBA（`exact`，进程内，× 10，Linux x86_64） | 10 MiB RGBA | **632.47 ms** | 3470.24 ms (`libwebp_z4` C `-O2 -lwebp`) | **5.49x**（输出比 `libwebp -z 4` 大 11.6%，非等量） | **8.72 MiB** | 26.99 MiB |
+| `wgsl` | WGSL 解析 + 校验 + MSL 2.x / GLSL 生成（PBR + Compute Reduce + Particles，200 × 3 份，1,400 次编译；两端管线工作量不同，见 [`wgsl`](#wgsl)） | 1,014,000 B | **121.677 ms** (`86911.79 ns/op`) | 165.073 ms (`rust_naga`，`naga =24.0.0`) | **1.36x**（审计复测 1.34x；Linux 空闲主机 1.15x；两侧不等量） | **3.19 MiB** | 4.47 MiB |
 | `exif` | EXIF 解析 + `format_canonical`（JPEG + BE TIFF + WebP + PNG 4 容器相机尺寸语料，72 tags / 文件，含 30 KB MakerNote 与 11 KB 缩略图，× 25,000 = 100,000 次解析） | 10,923,100,000 B | **465.537 ms** (`4655.37 ns/op`) | 618.723 ms (`rust_kamadak_exif`，`kamadak-exif =0.6.2`) | **1.33x**（审计复测 1.40x） | **3.45 MiB** | 4.09 MiB |
 | `icc` | v0.1.1 解析 + `Transform::to_srgb` + 饱和探针 `(200, 70, 40)`，Display-P3 v4 `para3`（× 20,000，Linux x86_64） | 8,880,000 B | **32.687 ms** (`1634.34 ns/op`) | 109.750 ms (`rust_qcms_pre`，`qcms =0.3.0` 预缓存) / 6816.122 ms (`rust_moxcms`) | **3.36x**（vs `moxcms` **208.53x**） | — | — |
 | `icc` | v0.1.1 同上，sRGB v2 `curv[1024]`（× 20,000，Linux x86_64） | 49,520,000 B | **62.814 ms** (`3140.68 ns/op`) | 150.376 ms (`rust_qcms_pre`) / 7005.849 ms (`rust_moxcms`) | **2.39x**（vs `moxcms` **111.53x**） | — | — |
