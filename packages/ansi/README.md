@@ -53,7 +53,7 @@ bytes; only `paint_styled` links the escape-sequence state machine.
 | `split_at_width(s, cols, at_least_one?)` | Split at a column, between grapheme clusters; both halves self-contained | comfy-table `split_long_word` (escape-aware) |
 | `terminal_rows(line, cols)` | Rows a line takes on a `cols`-wide terminal (auto-wrap, wide glyphs that do not fit move to the next row) | — |
 | `pad_end(s, w)`, `pad_start(s, w)`, `pad_center(s, w)` | Pad to `w` display columns | console `pad_str`, lipgloss `PlaceHorizontal` |
-| `link(url, text)` | OSC 8 hyperlink, `Err` for an unsafe URL | terminal-link, termenv `Hyperlink` |
+| `link(url, text)` | OSC 8 hyperlink, `Err(LinkError)` for an unsafe URL (`#into` `to_string`, so `?` works in a `Result[_, String]` function) | terminal-link, termenv `Hyperlink` |
 | `sanitize(s)` | Make untrusted text printable | Rust `escape_debug`, git `quote_path` |
 | `MAX_COLUMNS` (65535) | Widths above this count as this | — |
 
@@ -212,7 +212,7 @@ follows clap's rules and is not escape-aware, and `unicode_linebreak`'s UAX
 
 ## Tests
 
-`pionc test packages/ansi`: 67 tests. Red → Green: the tests were committed
+`pionc test packages/ansi`: 68 tests. Red → Green: the tests were committed
 first against stubs (45 of the first 49 failing), then the implementation;
 each review finding below got its failing test before the fix.
 

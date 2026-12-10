@@ -23,7 +23,7 @@ whole lines instead when the output is not a terminal.
 | `.set_position(pos, now)`, `.inc(n, now)`, `.set_total(Option)`, `.tick(now)`, `.finish(now)`, `.abandon(now)`, `.reset(now)` | State changes | same names |
 | `.position()`, `.total()`, `.is_finished()`, `.fraction()`, `.elapsed_ms(now)`, `.per_sec(now)`, `.eta_ms(now)` | Queries | `position`, `length`, `is_finished`, `ProgressState::fraction`, `elapsed`, `per_sec`, `eta` |
 | `.lines(now, width, level)`, `.render(now, width, level)` | The bar as text for a `width`-column terminal | `ProgressStyle::format_state` |
-| `Template::parse(s)` → `Result[Template, TemplateError]`; `Template::must(s)`; `TemplateError::message()` | indicatif template syntax; `must` panics on an invalid template and is meant only for string literals in the program (use `parse` for templates from configuration or users) | `ProgressStyle::with_template`, `TemplateError` |
+| `Template::parse(s)` → `Result[Template, TemplateError]`; `Template::must(s)`; `TemplateError::message()` (also its `#into` `to_string`) | indicatif template syntax; `must` panics on an invalid template and is meant only for string literals in the program (use `parse` for templates from configuration or users) | `ProgressStyle::with_template`, `TemplateError` |
 | `Estimator::new(now)`, `.record(steps, now)`, `.reset(now)`, `.steps_per_second(now)` | The rate estimator on its own | indicatif `Estimator` |
 | `Frame::new()`, `.redraw_bars(bars, now, cols, level, max_rows?)`, `.finish_bars(...)`, `.redraw(lines, cols, max_rows?)`, `.finish(lines, cols, max_rows?)`, `.clear()`, `.rows()` | Replace the previous frame in place: bars as they render, or any text (split with `ansi::split_lines`) | indicatif `MultiProgress` / draw target |
 | `Throttle::new(hz, now, burst?)`, `.should_draw(now)` | Redraw limiter (typically 20 Hz; burst 1 by default) | indicatif `RateLimiter` |
@@ -226,7 +226,7 @@ pub fn main(w : World) -> Int {
 
 ## Tests
 
-`pionc test packages/progress`: 53 tests. Red → Green: tests first against
+`pionc test packages/progress`: 54 tests. Red → Green: tests first against
 stubs (36 of 37 failing), then the implementation; each review finding got
 its failing test before the fix.
 
