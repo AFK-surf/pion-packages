@@ -1,8 +1,8 @@
 # `cli` — Pure Pion Declarative CLI Parser, Help Formatter, Shell Completion & Doc Generator
 
-Pure Pion, zero-`World`, `Send`-safe (one in-repo dependency, `unicode_width`, for display-width help layout) command-line argument and subcommand parser modeled after Rust [`clap`](https://github.com/clap-rs/clap) (builder API) and Go [`spf13/pflag`](https://github.com/spf13/pflag).
+Pure Pion, zero-`World` (one in-repo dependency, `unicode_width`, for display-width help layout) command-line argument and subcommand parser modeled after Rust [`clap`](https://github.com/clap-rs/clap) (builder API) and Go [`spf13/pflag`](https://github.com/spf13/pflag). Command definitions and matches hold arrays and are not `Send`: build and parse a command on the thread that uses it.
 
-Accepts `args : Array[String]` and optional `env : Map[String, String]` as pure data inputs so CLI behavior is 100% deterministic and testable on both Native and `wasm32`.
+Accepts `args : Array[String]` and an optional environment (`Map[String, String]` or a lookup function such as `fn(k) { env_get(w, k) }`) as pure inputs so CLI behavior is 100% deterministic and testable on both Native and `wasm32`.
 
 ## Features
 
@@ -32,6 +32,29 @@ Accepts `args : Array[String]` and optional `env : Map[String, String]` as pure 
 - **Precompiled Hot Path & Safety**:
   - `Command::compile()` pre-validates definitions (duplicate flags/IDs/aliases, `MAX_SUBCOMMAND_DEPTH`, 3-color DFS cycle detection for `requires`) and builds O(1) lookup tables (128-entry ASCII `FixedArray[Int]` for short flags + flat parse-state arrays) for linear O(N) parsing across 50k–100k+ argument batches
 - **Dual Target**: Native + `wasm32` (`packages/cli/wasm_smoke`, which also exercises every 0.2 generator and prints byte-identical output in all four build modes).
+
+## What's new in 0.2.1
+
+- **Smaller binaries; unused features cost nothing.** Optional features are registered as function values by the builder that turns them on, so a program that never calls the builder links none of their code: subcommands (`Command::subcommand(s)`), the clap help layout (`Command::help_style`), value checks (`value_parser`, `range_int64`, `Opt::int` & co.), `requires_if` / `required_if_eq` / `required_unless_present`, `num_args` / `default_missing_value`, groups, `infer_*`, `env_prefix`, deprecations and the `requires` cycle check. Completion, man and Markdown were already linked only when called. `size/check_size.py` (run by CI) pins the `cli` code bytes of three programs and checks that each links none of the features it does not enable:
+
+  | `cli` code bytes, `--release` | 0.2.0 macOS ARM64 | 0.2.1 macOS ARM64 | 0.2.0 Linux x86-64 | 0.2.1 Linux x86-64 |
+  | --- | ---: | ---: | ---: | ---: |
+  | (a) two options, `try_parse_argv` + error report (= `size/min`) | 88,872 | 46,552 (−48%) | 101,831 | 49,861 (−51%) |
+  | (b) two subcommands, env fallback, `Int` / `Double` / possible values, global counter, `help_style` | 96,260 | 75,272 (−22%) | 110,044 | 81,851 (−26%) |
+  | (c) (b) + 5-shell static and dynamic completion, man, Markdown | 148,668 | 130,980 (−12%) | 167,097 | 142,249 (−15%) |
+
+  The whole (a) binary went from 196,768 to 130,536 bytes on macOS (`__const` 38,455 → 7,167: the 29 KB `unicode_width` table now comes only with `help_style`) and from 197,344 to 105,432 bytes on Linux. `size/medium` and `size/full` are (b) and (c) written with top-level key constants, a range check and the lookup-function entry point.
+
+  The 0.2.1 goal was at most 30 KB of `cli` code for (a) and 45 KB for (b); it is 47 KB and 75 KB. What (a) still holds is all published behavior: parsing (tokens, values, env and default fallbacks, validation, matches) 18.2 KB, definition checks and flag tables 9.4 KB, the clap error report and usage line 7.6 KB, the built-in 0.1-layout help 5.1 KB, builders and accessors 3.9 KB (each `Arg::{ ..self, x }` copies 22 fields), typo suggestions (banded DP) 2.4 KB. The rest of the gap is on the compiler side (reference counting on element loads through field chains, struct-update copies).
+
+  These are lower bounds: a real 9-subcommand program that uses completion, `help_style`, `possible_values`, `range_int64`, custom parsers, env fallbacks, `last` and `global` went from 113.6 to 92.5 KB of `cli` code on macOS ARM64 (−19%) and from 131.0 to 101.4 KB on Linux x86-64 (−23%); the whole binary shrank by 1.8% / 6.0%. The more features a program enables, the closer it gets to the 0.2.0 size, by design: those features now cost only where they are used.
+
+  Built-in help, error reports and parse results are unchanged: `golden020_test.pion` replays 175 command lines and the default help of five commands, including a real multi-subcommand shape (typed keys shared across subcommands with `index`, several positionals, a `last(true)` tail, global and per-subcommand options), against the exact 0.2.0 output.
+- **Environment lookup function.** `Command::try_parse_argv_with(argv, env)` and `Command::parse_from_argv_with(argv, env)` take `env : (String) -> Option[String]` and ask it only for the variables of options that are absent from the command line, so `app.try_parse_argv_with(world_args(w), fn(k) { env_get(w, k) })` replaces a hand-maintained list of variable names. `env_keys(cmd)` lists every variable the command tree reads (explicit `env` names and `env_prefix` names, sorted, without duplicates). The `Map` entry points stay.
+- **The last `Multi` positional is variadic.** When it is the command's last positional, `Multi::string("command").index(1).last(true)` takes every value after `--`, like clap's `ArgAction::Append` positionals; `.positional()` is no longer required (and still accepted). The same holds for an `Arg` positional with `ArgAction::Append` or an unbounded `num_args`. An earlier one keeps taking one value, as in 0.2.0.
+- **`Command::check()`**, the counterpart of clap's `Command::debug_assert`: it reports definitions that parse, but not the way they read (an `index` that differs from the definition order, positional-only settings on an option, a bounded `num_args` on a positional, a repeatable positional that is not the last, `value_delimiter` on a single-value option), each with its subcommand path. Parsing never calls it, so such a definition does not stop a shipped program: call it in a unit test (see *Wiring it into a program*). Definition errors that `compile` does reject now name the subcommand they come from (`relman bg start: duplicate short flag '-a'`).
+- **`try_complete_argv`** reports a definition error during dynamic completion (`Some(Err(message))`): answer `:1` (cobra's `ShellCompDirectiveError`, which makes the generated scripts stop completing) on stdout, the message on stderr, and exit 1. `complete_argv` still answers `:1` alone.
+- **`?` on errors.** `CliError` and `CliFailure` have `#into` `to_string` conversions, so `app.try_parse_argv_with(...)?` and `m.get_int("n")?` work in a function returning `Result[_, String]` (as do `toml`, `json`, `yaml`, `semver`, `url` and `time` errors).
 
 ## What's new in 0.2
 
@@ -89,14 +112,19 @@ pub fn main(w : World) -> Int {
   .subcommand(cli::Command::new("hello").about("Greet someone").opt(name).opt(times))
   .subcommand(cli::complete_command())
   let argv = world_args(w)
-  match cli::complete_argv(app, argv) {
-    Some(out) => {
+  match cli::try_complete_argv(app, argv) {
+    Some(Ok(out)) => {
       io_print(w, out)
       return 0
     }
+    Some(Err(msg)) => {
+      io_print(w, ":1\n")
+      io_eprintln(w, msg)
+      return 1
+    }
     None => ()
   }
-  match app.try_parse_argv(argv, Map::new()) {
+  match app.try_parse_argv_with(argv, fn(k) { env_get(w, k) }) {
     Err(f) => {
       if f.use_stderr() {
         io_eprintln(w, f.message(cli::HelpStyle::plain(100)))
@@ -125,7 +153,45 @@ pub fn main(w : World) -> Int {
 }
 ```
 
+Check the definition in a unit test (`Command::check`, clap's `debug_assert`), so a questionable definition shows up in `pionc test` instead of at run time:
+
+```pion
+test "cli definition" {
+  match app().check() {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, e.message())
+  }
+}
+```
+
+`CliError::message()` is the error without the terminal `error: ` lead-in (for `check()`, one finding per line, each starting with the subcommand path).
+
 `greet hello Ann -n 2 -v` prints two greetings and exits 0; `greet -V` / `greet --help` print to stdout and exit 0; `greet hello` prints a clap-style error to stderr and exits 2. For shell completion, print `cli::generate_dynamic_completions("greet", shell)` once (for example from a `completions <shell>` subcommand) and source it; the script calls back into `greet __complete ...`, which `complete_argv` answers.
+
+## Upgrading from 0.2.0
+
+Every definition 0.2.0 accepted is accepted and parses the same, except the undocumented construction forms below; questionable definitions (an `index` that differs from the definition order, positional-only settings on an option, ...) keep their 0.2.0 meaning, are reported by `Command::check()`, and become definition errors in 0.3. These inputs give a different result:
+
+| Input | 0.2.0 | 0.2.1 |
+| --- | --- | --- |
+| Global switch written after the subcommand name, invalid env value (`app sub --dry`, `APP_DRY=invalid`) | error | accepted: `--dry` wins (defect fix) |
+| Global `Multi` written after the subcommand name with an env value (`app sub -t cli`, `APP_TAG=x`) | `x\|cli` | `cli`, the same as `app -t cli sub` (defect fix) |
+| A parent argument's env value is invalid and a subcommand fails or asks for help (`app sub --help`, `app sub --bad`) | the parent's env error | the subcommand's help / error (fallbacks run after the subcommand chain) |
+| A global shadowed by a subcommand argument with the same id, the subcommand argument given | the parent read the global's env variable | not read |
+| Deprecated argument used through its negative flag (`--no-x`) | no warning | deprecation warning |
+| Last positional is a `Multi` (or `ArgAction::Append`, or an unbounded `num_args`) given several values | error from the second value on | takes them all; help shows `...`; dynamic completion keeps completing values |
+| Definition error inside a subcommand | message without the path | prefixed with the subcommand path |
+| Undocumented construction forms (next section) | compiled / parsed | `InvalidDefinition`, a compile error, or no cycle check |
+
+`try_complete_argv` reports definition errors during dynamic completion on stderr (see *Wiring it into a program*); `complete_argv` still answers cobra's error directive `:1` alone.
+
+### Undocumented construction forms that no longer work
+
+The code of optional features is linked through the builders that enable them, so forms that bypassed the builders behave differently:
+
+- `Command::{ ..c, subcommands_list: [...] }` fails with `InvalidDefinition` on every run (the first run or any test shows it): use `c.subcommands([...])` (or `.subcommand(sub)` per subcommand). The error names the command path and this fix.
+- `CommandExt::{ ... }` / `ArgExt::{ ... }` struct literals no longer compile (they gained private fields, the registered handlers): use the builders (`Command::group`, `Command::env_prefix`, `Arg::num_args`, `Arg::alias`, ...). Reading their public fields is unchanged.
+- `requires_ids` filled directly (`a.requires_ids.push(id)` or a struct update) instead of `Arg::requires` / `requires_all` still enforces the requirement at parse time, but `compile` no longer checks those ids for `requires` cycles: use `Arg::requires`.
 
 ## Migrating from 0.1
 
@@ -216,6 +282,21 @@ _SHA-256 verified identical across all implementations and rounds: `b83a9179ea60
 
 _SHA-256 verified identical across all implementations and rounds: `27bb597df1373cec45fce02623cc473dd3417a75b082e219db750b1b25dd96e4`._
 
+### 0.2.0 → 0.2.1 on the same machine (Pion only)
+
+`bench_compare.py --warmup 2 --rounds 21` (cold start: `--warmup 1 --rounds 9`), both versions built with `pionc build --release` from `AFK-surf/pion@d55096a`; retired instructions from `/usr/bin/time -l` (best of 3). Stdout SHA-256 is identical between versions on every workload.
+
+| Workload | 0.2.0 median (ms) | 0.2.1 median (ms) | Wall time (+ = slower) | Instructions (+ = more) |
+| --- | ---: | ---: | ---: | ---: |
+| W1 complex CLI × 50k | 288.610 | 301.254 | +4.4% | +5.8% |
+| W2 100k-arg batch | 15.354 | 15.401 | +0.3% | +0.5% |
+| W3 typo + help × 20k | 69.506 | 66.592 | −4.2% | −11.2% |
+| W1 cold (build + parse per op × 50k) | 1015.631 | 978.381 | −3.7% | −5.8% |
+
+Wall times were taken on a loaded shared host and vary by ±20% between runs; the instruction counts are stable to about ±1%.
+
+0.2.1 trades parse speed for size: the parser is split into small functions so that the optional features can be left out, and at each boundary loading an argument from the parse state costs a reference-count increment and decrement that the single 0.2.0 function did not pay (about 100 per W1 parse of six command levels). Calls through a registered handler return an `Int` and leave the error in the parse state, because a function value returning a `Result` allocates on every call.
+
 ### 0.1.0 → 0.2.0 on the same machine (Pion only)
 
 `bench_compare.py --warmup 2 --rounds 21` (cold start: `--warmup 1 --rounds 9`), both versions built with `pionc build --release` from `AFK-surf/pion@6d396f1`. Retired instructions come from `/usr/bin/time -l` and are stable to ±0.3% across repeats, unlike wall time on the shared host.
@@ -250,6 +331,11 @@ Stdout SHA-256 is identical between versions on every workload. The cost comes f
 | Global `ArgAction::Count` across levels (`-v run -v`) | Overwritten to `1` per level | n/a | Accumulates across levels (`2`) | Strictly more consistent for nested global verbosity flags |
 | Subcommand nesting depth | Unbounded (1,000+ levels) | n/a | Bounded by `MAX_SUBCOMMAND_DEPTH = 64` (`InvalidDefinition`) | Explicit stack-safety guard against deeply nested DoS trees |
 | `SetTrue` inline `=VALUE` & env bools | Error on `=VALUE`; env accepts `true`/`false` only | `=true/1` ok | Aligned with `clap`: rejects `=VALUE`, env accepts `true`/`false` only | Prevents silent/ambiguous flag values |
+| `index` / `last` / `trailing_var_arg` on an option (has a short or long name) | Panics at build time (debug assert) | n/a | Ignored: the option parses as without them (`Command::check` reports it) | Kept in 0.2.1 so working definitions do not break; planned to be a definition error in 0.3 |
+| Positional `index` that differs from the definition order | Orders positionals by index | n/a | Ignored: values go by definition order (`Command::check` reports it) | Planned to be a definition error in 0.3 |
+| `num_args(min, max)` with `max > 1` bounded on a positional | Takes `min..=max` values | n/a | Takes one value (`Command::check` reports it) | Planned to be a definition error in 0.3 |
+| Inherited global long name equal to a subcommand's own negative flag (or the other way round) | Build-time assert (duplicate name) | n/a | The global wins (`Command::check` reports it) | Planned to be a definition error in 0.3 |
+| `value_delimiter` on a single-value `Set` option | Splits the value | n/a | Not split (splitting applies to `Append` / multi-value arguments; `Command::check` reports it) | Planned to follow clap in 0.3 |
 | `get_double` for `inf` / `-inf` / `infinity` / `NaN` | Accepted (IEEE-754) | Accepted | Aligned with Rust `f64::from_str` (exact IEEE-754 rounding + `inf`/`NaN`) | 0/54 differences vs Rust `str::parse` |
 
 ### Honest Benchmark Notes & Scope Boundaries
