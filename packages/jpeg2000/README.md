@@ -15,7 +15,11 @@ The decoder follows [hayro-jpeg2000 0.5.0](https://crates.io/crates/hayro-jpeg20
 and its lenient decode behavior. The 9/7 lifting and ICT operations use separate
 f32 multiplication and addition, matching the canonical Wasm32 behavior of
 `fearless_simd 1.3.0`. JP2 color conversions follow Hayro's sample conversion
-rules. ICC transforms are left to the caller.
+rules. ICC transforms are left to the caller. Vertical lifting runs on whole rows
+through Pion's exact f32 batch built-ins (`simd_add_scaled_sum_f32`,
+`simd_floor_sum_update_f32`: every step rounded on its own, no FMA), so Native
+and Wasm32 give the same samples as the scalar formulas. As in Hayro, palette
+indices returned with `resolve_color = false` never report alpha.
 
 ## Upstream comparison
 
