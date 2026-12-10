@@ -215,6 +215,19 @@ Every byte offset the editor keeps between events (cursor, window start, yank sp
 - `review_test.pion` — one test per finding of the independent review (scroll offsets after history / completion / edits, ESC before a multi-byte character in a label, line cap on every path, short terminals, empty frames, bounded drawing, Ctrl+J in `Confirm`, empty option lists, empty masks, long messages) and the seeded property test.
 - `fallback_test.pion`, `edge_test.pion` — the line parsers; widths 0 / 1, height 0, zero options, a 3 MiB option, 50 000 options, a 3.5 MB paste, the 16 MiB cap, `Int` extremes, every control class and the Default_Ignorable rule through `sanitize` (with drawn width = computed width), ill-formed UTF-8 in every input, the grapheme fast paths and the Prepend table behind them against `unicode_segment` for every scalar (that test fails when a Unicode update changes Prepend).
 
+## Binary size
+
+`pionc build --release` on macOS arm64 (`AFK-surf/pion@38caa7f`), each program running one prompt through `run`; bytes:
+
+| Program | File | `__text` | `__const` (read-only data) | `__cstring` |
+| --- | ---: | ---: | ---: | ---: |
+| hello (`io_println`) | 51 784 | 6 076 | 591 | 61 |
+| `Confirm` only | 192 536 | 40 636 | 89 903 | 311 |
+| `Input` only | 196 088 | 54 552 | 89 775 | 311 |
+| `Select` only | 213 848 | 60 548 | 89 975 | 311 |
+
+Where it goes, from the `Select` program's symbols and from one-package probes: this package about 31 KB of code (13 KB for `Confirm`); `vt100` 10 KB of code, and only the input decoder (`InputParser`): no `Terminal` / screen symbol is linked, the emulator is dropped as dead code; `unicode_segment` 5.6 KB of code plus about 58 KB of tables; `unicode_width` 1.8 KB of code plus about 30 KB of tables. The two Unicode tables are about 88 KB of the roughly 140 KB a prompt adds to hello, even for `Confirm`, because every drawn line is measured and cut by grapheme.
+
 ## Benchmark
 
 `sh packages/prompt/bench/run_bench.sh`: a deterministic key script (`bench/gen_keys.py`, typing including non-ASCII, cursor motion, kills, transposes, history) is replayed through `prompt::LineEditor` and through golang.org/x/term v0.48.0 `Terminal.ReadLine`. Both print every submitted line; stdout SHA-256 is identical for both (the same 20 000 / 100 000 lines), which doubles as a differential test of the editing rules. The Pion side decodes with `vt100::InputParser` and renders + diffs a full frame after every key (x/term echoes incrementally); `pion_no_render` is the state machine alone. See [`BENCHMARKS.md`](../../BENCHMARKS.md#prompt-v010-line-editor-vs-golangorgxterm) for the numbers.
