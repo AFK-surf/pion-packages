@@ -94,38 +94,84 @@ def records(pairs):
     return "".join(k + "\t" + v + "\n" for k, v in pairs)
 
 
+def digits2(v):
+    assert 0 <= v < 4096
+    return chr(48 + ((v >> 6) & 63)) + chr(48 + (v & 63))
+
+
 def digits3(v):
     assert 0 <= v < 1 << 18
     return "".join(chr(48 + ((v >> sh) & 63)) for sh in (12, 6, 0))
 
 
-def index(text):
-    """Start of every record as 3 digits of 6 bits (most significant first), digit v written as chr(48 + v)."""
+def esc_val(u):
     out = []
-    pos = 0
-    for rec in text.splitlines(keepends=True):
-        out.append(digits3(pos))
-        pos += len(rec.encode())
+    for ch in u:
+        o = ord(ch)
+        if o < 0x20:
+            out.append("\x01" + chr(0x40 + o))
+        else:
+            out.append(ch)
     return "".join(out)
 
 
-def emit_records(out, name, doc, pairs):
-    text = records(pairs)
+def front_encode(pairs, is_uni=True, block=16):
+    pairs = sorted(pairs, key=lambda kv: kv[0].encode())
+    keys = [k for k, _ in pairs]
+    assert len(set(keys)) == len(keys)
+    buf = []
+    idx = []
+    pos = 0
+    prev = b""
+    for i, (k, v) in enumerate(pairs):
+        val = esc_val(v) if is_uni else v
+        assert "\t" not in k and "\n" not in k and "\t" not in val and "\n" not in val
+        kb = k.encode("utf-8")
+        if i % block == 0:
+            idx.append(pos)
+            lcp = 0
+        else:
+            lcp = 0
+            m = min(len(prev), len(kb), 90)
+            while lcp < m and prev[lcp] == kb[lcp]:
+                lcp += 1
+        prev = kb
+        suf = kb[lcp:].decode("utf-8")
+        rec = chr(32 + lcp) + suf + "\t" + val + "\n"
+        buf.append(rec)
+        pos += len(rec.encode("utf-8"))
+    return "".join(buf), "".join(digits3(p) for p in idx)
+
+
+def emit_records(out, name, doc, pairs, is_uni=False):
+    text, idx = front_encode(pairs, is_uni=is_uni, block=16)
     out.append("///| " + doc)
     out.append("let " + name + " : String = " + lit(text))
     out.append("")
     out.append("///| Record starts of `" + name + "` (`tbl_num3`).")
-    out.append("let " + name + "_IDX : String = " + lit(index(text)))
+    out.append("let " + name + "_IDX : String = " + lit(idx))
     out.append("")
 
 
 def emit_codes(out, name, doc, codes):
     out.append("///| " + doc)
-    items = [lit(codes.get(i, "")) for i in range(256)]
-    out.append("let " + name + " : Array[String] = [")
-    for i in range(0, 256, 8):
-        out.append("  " + ", ".join(items[i : i + 8]) + ",")
-    out.append("]")
+    buf = ["\n"]
+    pos = 1
+    offs = []
+    seen = {}
+    for i in range(256):
+        item = codes.get(i, "")
+        if item == "":
+            offs.append(digits2(0))
+        else:
+            if item not in seen:
+                seen[item] = pos
+                buf.append(item + "\n")
+                pos += len(item.encode("utf-8")) + 1
+            offs.append(digits2(seen[item]))
+    out.append("let " + name + " : String = " + lit("".join(buf)))
+    out.append("")
+    out.append("let " + name + "_OFF : String = " + lit("".join(offs)))
     out.append("")
 
 
@@ -144,7 +190,7 @@ def main():
     ]
     src = read("glyph_names")
     emit_records(out, "TBL_GLYPH_NAMES", "AGL + AGLFN: glyph name to Unicode (`glyph_names::get`).",
-                 [(k, hexs(v)) for k, v in str_map(section(src, "GLYPH_NAMES"))])
+                 str_map(section(src, "GLYPH_NAMES")), is_uni=True)
     fwd = sorted(str_map(section(src, "GLYPH_NAMES")), key=lambda kv: kv[0].encode())
     rank = {k: i for i, (k, _) in enumerate(fwd)}
     rbody = section(src, "REVERSE_GLYPH_NAMES")
@@ -157,13 +203,13 @@ def main():
     out.append("let TBL_GLYPH_NAMES_BY_SCALAR : String = " + lit("".join(digits3(rank[n]) for _, n in rev)))
     out.append("")
     emit_records(out, "TBL_TEX_GLYPH_NAMES", "TeX glyph names to Unicode (`tex_glyph_names::get`).",
-                 [(k, hexs(v)) for k, v in str_map(section(read("tex_glyph_names"), "TEX_GLYPH_NAMES"))])
+                 str_map(section(read("tex_glyph_names"), "TEX_GLYPH_NAMES")), is_uni=True)
     zsrc = read("zapf_dings")
     zbody = section(zsrc, "GLYPH_NAMES")
     zn = [(unesc(k), unesc(v)) for k, v in
           entries(zbody, re.findall(r"\"((?:[^\"\\]|\\.)*)\" => '((?:[^'\\]|\\.)*)',?\s*$", zbody, re.M))]
     emit_records(out, "TBL_ZAPF_GLYPH_NAMES", "ZapfDingbats glyph name to Unicode (`zapf_dings::glyph_name_to_unicode`).",
-                 [(k, hexs(v)) for k, v in zn])
+                 zn, is_uni=True)
     emit_codes(out, "TBL_ZAPF_DINGBATS", "ZapfDingbats built-in encoding (`zapf_dings::get`); empty is no entry.",
                code_map(section(zsrc, "ZAPF_DING_BATS")))
     emit_codes(out, "TBL_STANDARD", "StandardEncoding (`standard::get`).", code_map(section(read("standard"), "STANDARD")))
