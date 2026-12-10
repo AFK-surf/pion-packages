@@ -1,5 +1,7 @@
 # `cli` — Pure Pion Declarative CLI Parser, Help Formatter, Shell Completion & Doc Generator
 
+Use `cli` for nested subcommands, constraints between arguments, completion or doc generation; for fixed options and one level of subcommands, [`argp`](../argp) parses the same way in about a third of the size; to only split words, [`cli_lex`](../cli_lex).
+
 Pure Pion, zero-`World` (one in-repo dependency, `unicode_width`, for display-width help layout) command-line argument and subcommand parser modeled after Rust [`clap`](https://github.com/clap-rs/clap) (builder API) and Go [`spf13/pflag`](https://github.com/spf13/pflag). Command definitions and matches hold arrays and are not `Send`: build and parse a command on the thread that uses it.
 
 Accepts `args : Array[String]` and an optional environment (`Map[String, String]` or a lookup function such as `fn(k) { env_get(w, k) }`) as pure inputs so CLI behavior is 100% deterministic and testable on both Native and `wasm32`.

@@ -47,6 +47,8 @@ OTHER = "other"
 PACKAGE_META = {
     "argon2": ("crypto-auth", "RFC 9106 Argon2id/Argon2i/Argon2d password hashing, PHC string codec and DoS limits",
                ["argon2", "argon2id", "argon2i", "argon2d", "kdf", "phc", "password", "rfc9106", "密码哈希"]),
+    "argp": ("core-utils", "Split words: cli_lex; fixed options + 1 level of subcommands: argp; nesting/constraints/completion/docs: cli",
+             ["cli", "args", "argv", "flags", "subcommand", "options", "help", "parser", "命令行"]),
     "asn1": ("data-formats", "Strict X.690 DER, PEM, X.509 v1/v3 certificates, hostname checks and PKCS#8 key encoding",
              ["asn1", "der", "pem", "x509", "certificate", "pkcs8", "oid", "证书"]),
     "avro": ("data-formats", "Apache Avro 1.11 schemas, canonical form + Rabin fingerprint, binary/JSON codec and object container files",
