@@ -18,7 +18,7 @@ pionc add prompt --registry https://github.com/AFK-surf/pion-packages.git
 
 ```text
 bytes ──InputParser──▶ InputEvent ──prompt.handle──▶ Outcome[T]   (Continue | Submit(T) | Cancel | Eof)
-                                       prompt.render(width) ──▶ Frame   (lines + cursor)
+                                       prompt.render(width, rows~) ──▶ Frame   (lines + cursor)
                                        Renderer.draw(frame) ──▶ String  (escape sequences to write)
                                        Renderer.finish(prompt.summary()) ──▶ String
 ```
@@ -42,14 +42,14 @@ bytes ──InputParser──▶ InputEvent ──prompt.handle──▶ Outcome
 | `LineEditor::handle(ev) -> Outcome[String]` · `render(prompt, width)` · `text()` · `cursor()` · `set_text(text, cursor?)` · `history()` | | rustyline `LineBuffer::{as_str, pos, update}` |
 | `max_line_bytes` | 16 MiB: longest line the editor keeps | x/term `maxLineLength` (4096 runes) |
 | `Input::new(message, default?, placeholder?, initial?, validate?, history?, completer?, theme?)` → `Outcome[String]` | free text; empty answer takes `default`; `validate` returning `Err(msg)` keeps the prompt open with `msg` under it | dialoguer `Input`, inquire `Text`, huh `Input`, survey `Input` |
-| `Password::new(message, mask?, reveal~=false, confirm?, validate?, theme?)` → `Outcome[String]` | hidden unless `mask` (`"*"`) or `reveal`; `confirm` asks again with that message | dialoguer `Password`, inquire `Password` + `PasswordDisplayMode`, survey `Password` |
+| `Password::new(message, mask?, reveal~=false, confirm?, validate?, theme?)` → `Outcome[String]` | hidden unless a non-empty `mask` (`"*"`) or `reveal`; `confirm` asks again with that message | dialoguer `Password`, inquire `Password` + `PasswordDisplayMode`, survey `Password` |
 | `Confirm::new(message, default?, theme?)` → `Outcome[Bool]` | `[Y/n]`; `y` / `n` answer at once, Enter takes the default | dialoguer `Confirm`, inquire `Confirm`, huh `Confirm` |
 | `Select::new(message, options, default?, height~=7, filter~=true, help?, theme?)` → `Outcome[Int]` | one option index | dialoguer `Select` / `FuzzySelect`, inquire `Select`, huh `Select` |
 | `MultiSelect::new(message, options, defaults?, cursor~=0, height~=7, filter~=true, keep_filter~=true, min~=0, max?, help?, theme?)` → `Outcome[Array[Int]]` | sorted option indices | dialoguer `MultiSelect`, inquire `MultiSelect`, huh `MultiSelect` |
-| `X::handle(ev)` · `X::render(width)` · `X::summary()` · `X::parse_line(line)` · `X::run(read, write, size, queue?)` | on every prompt | |
+| `X::handle(ev)` · `X::render(width, rows~=0)` · `X::summary()` · `X::parse_line(line)` · `X::run(read, write, size, queue?)` | on every prompt | |
 | `fuzzy_score(query, text) -> Option[Int]` | the filter's scorer: in-order subsequence, ASCII case-insensitive, escape sequences in `text` ignored | inquire default scorer, dialoguer `FuzzySelect` |
 | `parse_confirm(line, default?)` · `parse_select(line, options, default?)` · `parse_multi_select(line, options, defaults?, min~=0, max?)` | non-interactive answers | survey / huh accessible mode |
-| `drive(handle, render, summary, read, write, size, queue?)` | the generic read–handle–draw loop | dialoguer `interact_on`, inquire `prompt_with_backend` |
+| `drive(handle, render : (Int, Int) -> Frame, summary, read, write, size, queue?)` | the generic read–handle–draw loop; `render` gets columns and rows | dialoguer `interact_on`, inquire `prompt_with_backend` |
 | `KeyQueue::new()` · `pending()` | decoded keys not used yet; share one between prompts that run back to back | — |
 
 ## Keys
@@ -84,13 +84,14 @@ bytes ──InputParser──▶ InputEvent ──prompt.handle──▶ Outcome
 | → · ← · Ctrl+A · Ctrl+R | `MultiSelect`: check all shown · clear all shown · toggle all shown · invert shown |
 | Esc · Ctrl+C · Ctrl+D (empty filter) | cancel · cancel · EOF |
 
-`Confirm`: `y` / `Y` → yes, `n` / `N` → no, Enter → default (nothing without one), Esc / Ctrl+C → cancel, Ctrl+D → EOF; other keys are ignored.
+`Confirm`: `y` / `Y` → yes, `n` / `N` → no, Enter / Ctrl+J → default (nothing without one), Esc / Ctrl+C → cancel, Ctrl+D → EOF; other keys are ignored.
 
 ## Layout
 
 - **Long lines scroll horizontally.** The editor keeps one row and slides a window over the text so the cursor is always visible (one column stays free for it at the end of the line). The window does not jump while the cursor stays inside it, and moves back to show the whole line again when it fits. Chosen over wrapping because a frame then never wraps, so a terminal width change needs nothing but a redraw at the new width.
-- **Every line fits the width.** Messages, options and help are cut at the last grapheme that fits; a wide character never straddles the edge; widths below 1 count as 1, above 65535 as 65535.
-- **Lists show a window.** `Select` and `MultiSelect` show at most `height` options (1..10000) and scroll the window with the cursor. `drive` also passes the terminal's row count to the renderer, so a frame taller than the screen shows the rows around the cursor instead of scrolling the prompt away.
+- **Every line fits the width.** Messages, options and help are cut at the last grapheme that fits; a wide character never straddles the edge; widths below 1 count as 1, above 65535 as 65535. The `? message ` header takes at most half the line (or all but 20 columns on lines wider than 40), so a long message never leaves the input without room.
+- **Drawing work is bounded by the width.** A line stops at the first grapheme that does not fit; at most 64 bytes of one grapheme cluster are drawn (a base with thousands of combining marks shows as the base with the first marks) and at most 64 zero-width clusters per line. Finding where a cluster ends still reads the whole cluster.
+- **Lists show a window, and fit the screen.** `Select` and `MultiSelect` show at most `height` options (1..10000) and scroll the window with the cursor. `render(width, rows=n)` (which `drive` calls with the terminal's rows) lays the frame out for `n` rows: the header first, then the highlighted option, then a pending `MultiSelect` error, then the help line, then the other options; the window shrinks to what is left. On a 2-row screen a pending error takes the place of the options; `Input` / `Password` drop their error line on a 1-row screen. The renderer still cuts any taller frame to the rows around its cursor.
 - **Tabs in option labels** expand to 8-column stops; in the editor a tab is shown as `^I`.
 - **Width changes.** `drive` asks `size()` before every frame. Frames are drawn on the assumption that the terminal does not reflow old lines on resize (xterm, `vt100::Terminal`); since no frame line is wider than the old width, a terminal that does reflow only differs when the window gets narrower than a line already on screen.
 
@@ -172,7 +173,7 @@ The contract of `drive` / `run`:
 
 Text from the caller (messages, option labels, defaults, placeholders, help, history, validator messages, completions) and from the user (typed and pasted text) is untrusted. Two rules apply to all of it:
 
-1. **Well-formed UTF-8 first.** A Pion `String` can hold any bytes (`\xHH` literals, file names, process output). Every entry point runs text through `clean_utf8`, which replaces each ill-formed sequence (truncated, stray continuation byte, overlong form such as `C0 9B` for ESC, surrogate, above U+10FFFF) with U+FFFD. Everything after that may assume well-formed text; nothing reads past the end of a string.
+1. **Well-formed UTF-8 first.** A Pion `String` can hold any bytes (`\xHH` literals, file names, process output). Every entry point runs text through `clean_utf8`, which replaces each ill-formed sequence (truncated, stray continuation byte, overlong form such as `C0 9B` for ESC, surrogate, above U+10FFFF) with U+FFFD. Text the package builds itself is cut only at character (and grapheme) boundaries: the line editor puts every kept offset back on a grapheme boundary after each change, and the filter's escape-sequence skipping always resumes on a character boundary. The seeded property test in `review_test.pion` (6000 random edits, pastes, history recalls, completions and renders) checks after every step that the offsets sit on grapheme boundaries and every drawn line is well-formed.
 2. **Nothing invisible or active reaches the terminal.** `sanitize` shows C0 controls and DEL in caret notation (`ESC` → `^[`, `CR` → `^M`, `BEL` → `^G`), and C1 controls, the bidirectional formatting characters (U+061C, U+200E/F, U+202A–U+202E, U+2066–U+2069), U+2028 / U+2029 and the invisible Default_Ignorable code points as `<U+XXXX>`: U+00AD, U+034F, U+17B4–17B5, U+180E, U+200B, U+2060–U+206F, U+FEFF, U+FFF0–FFF8, U+1BCA0–1BCA3, U+1D173–1D17A and U+E0000–E0FFF (so `admin` and `ad<U+200B>min` look different). Kept, because text needs them to render: ZWNJ / ZWJ, variation selectors (U+FE00–FE0F, U+E0100–E01EF, Mongolian U+180B–180D / U+180F), Hangul fillers and tag characters inside an emoji tag sequence (🏴 + tags, the subdivision flags). Widths are measured on the sanitized text, grapheme by grapheme, the way `vt100::Terminal` draws it, so the computed width and the drawn width agree.
 
 Apart from the renderer's own cursor-movement and erase sequences, theme strings are the only escape sequences that reach the terminal. Bracketed paste is literal: a pasted CR, LF or escape sequence becomes text in the line, never a key. The filter matches what a label says: escape sequences inside a label are skipped for matching but still shown visibly.
@@ -184,12 +185,14 @@ Apart from the renderer's own cursor-movement and erase sequences, theme strings
 | Limit | Value | Where |
 | --- | --- | --- |
 | Paste | 4 MiB | `vt100::InputParser` drops the bytes of a paste beyond 4 MiB without telling the caller: the editor receives the first 4 MiB and cannot know it was cut |
-| Line | 16 MiB (`max_line_bytes`) | inserts, completions and `set_text` are cut at a character boundary |
+| Line | 16 MiB (`max_line_bytes`) | every change of the line goes through one place that cuts it at a character boundary (typing, paste, yank and yank-pop, completion, history entries, `set_text`); kill-ring entries are capped the same way |
 | List window | 1..10000 rows | `height` |
 | Width | 1..65535 columns | every `render` |
 | Kill ring | 16 entries | line editor |
 
-Cost per key is linear in the line length for edits (the line is a `String`) and in the visible width for drawing; filtering is linear in the total option text.
+Cost per key is linear in the line length for edits (the line is a `String`) and in the visible width for drawing (see Layout for the per-cluster bounds); filtering is linear in the total option text.
+
+Every byte offset the editor keeps between events (cursor, window start, yank span) is put back on a grapheme boundary by one function after each change and before each draw; a seeded property test (`review_test.pion`) runs 6000 random edits, pastes, history recalls, completions and renders at random widths and checks that after every step.
 
 ## Differences from the upstream behaviour
 
@@ -203,12 +206,13 @@ Cost per key is linear in the line length for edits (the line is a `String`) and
 
 ## Tests
 
-`pionc test packages/prompt`: 68 tests.
+`pionc test packages/prompt`: 76 tests.
 
 - `xterm_test.pion` — golang.org/x/term v0.48.0 `terminal_test.go`: all 56 `keyPressTests` at every bytes-per-read split through `InputParser`, `TestClose`, `TestReadLineProcessesDataWithEOF`, `TestCRLF`, `TestPasswordNotSaved`, `TestReadPasswordDisabledAutoCompleteCallback`, the line-ending cases of `TestReadPasswordLineEnd` (its backspace-in-line cases belong to x/term's cooked-mode password reader, which has no counterpart here). `TestRender` checks x/term's own incremental output bytes and is replaced by the screen tests.
 - `rustyline_test.pion` — rustyline 19.0.0 `src/test/common.rs`, `emacs.rs`, `history.rs`, the `line_buffer.rs` unit tests and `layout.rs` `unicode_width`, for every binding this editor has.
 - `inquire_test.pion` — inquire 0.9.5 `text`, `password`, `confirm`, `select` and `multiselect` tests (including the regressions #29, #30, #31, #195, #238, #294, #344).
 - `screen_test.pion` — every prompt driven by bytes into `vt100::Terminal`, asserting screen text, cursor and cell styles after each step: CJK / emoji editing, horizontal scrolling, width changes between frames, `Select` window scrolling and filtering, `MultiSelect` limits, collapse to one line, styles, hostile labels / defaults / pastes, `drive` with split escape sequences, Esc on read timeout, `KeyQueue`, bracketed paste on / off, tall frames.
+- `review_test.pion` — one test per finding of the independent review (scroll offsets after history / completion / edits, ESC before a multi-byte character in a label, line cap on every path, short terminals, empty frames, bounded drawing, Ctrl+J in `Confirm`, empty option lists, empty masks, long messages) and the seeded property test.
 - `fallback_test.pion`, `edge_test.pion` — the line parsers; widths 0 / 1, height 0, zero options, a 3 MiB option, 50 000 options, a 3.5 MB paste, the 16 MiB cap, `Int` extremes, every control class and the Default_Ignorable rule through `sanitize` (with drawn width = computed width), ill-formed UTF-8 in every input, the grapheme fast paths and the Prepend table behind them against `unicode_segment` for every scalar (that test fails when a Unicode update changes Prepend).
 
 ## Benchmark
