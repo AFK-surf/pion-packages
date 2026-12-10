@@ -107,9 +107,10 @@ build() {
 
 static() {
   echo "==> static: license, dependencies, extern \"C\", World, module-level state, FixedArray, floats, internal names, tables, Send"
-  SRC=$(cat "$PKG_DIR"/src/*.pion | grep -v '^ *//')
-  lic=$(grep -cE '^license *= *"MIT"' "$PKG_DIR/pion.toml")
-  echo "  pion.toml license = \"MIT\": $lic"; [ "$lic" = 1 ] || fail "pion.toml license is not MIT"
+  # Production sources only: the *_test.pion files are not linked into programs (their panic( is how a test fails).
+  SRC=$(find "$PKG_DIR/src" -name '*.pion' ! -name '*_test.pion' -exec cat {} + | grep -v '^ *//')
+  lic=$(grep -cE '^license *= *"MIT AND Unicode-3.0"' "$PKG_DIR/pion.toml")
+  echo "  pion.toml license = \"MIT AND Unicode-3.0\": $lic"; [ "$lic" = 1 ] || fail "pion.toml license is not MIT AND Unicode-3.0"
   deps=$(sed -n '/^\[dependencies\]/,/^\[/p' "$PKG_DIR/pion.toml" | grep -vc '^\[\|^ *$\|^#')
   echo "  [dependencies] entries: $deps"; [ "$deps" = 0 ] || fail "external dependencies"
   for pat in 'extern "C"' '^import ' 'FixedArray' 'panic(' 'abort('; do
@@ -214,7 +215,7 @@ tables() { # <pkg dir> [quiet]
 }
 
 tables_section() {
-  echo "==> tables: the package's own lookup (BMP 2-level pages + SMP base-64 binary search) for all 1,114,112 code points"
+  echo "==> tables: the package's own lookup (grapheme / word / sentence multi-level tries + Planes 2..16 ranges) for all 1,114,112 code points"
   tables "$PKG_DIR" || fail "table lookup differs from the Unicode 16.0.0 UCD"
 }
 
@@ -360,13 +361,15 @@ PY
 inject() {
   echo "==> inject: realistic defects injected into copies of packages/unicode_segment/src; the gate must fail on each"
   rm -rf "$AUDIT_OUT/inject" && mkdir -p "$AUDIT_OUT/inject"
-  $PY "$AUDIT_DIR/diff/inject.py" "$PKG_DIR" "$AUDIT_OUT/inject" > "$AUDIT_OUT/inject/list.txt"
+  $PY "$AUDIT_DIR/diff/inject.py" "$PKG_DIR" "$AUDIT_OUT/inject" > "$AUDIT_OUT/inject/list.txt" ||
+    fail "inject.py: a mutant no longer applies to the current source (SKIP below); update MUTANTS"
   caught=0
   total=0
   while read -r n dir desc; do
     total=$((total + 1))
     if [ "$dir" = SKIP ]; then
       echo "  [$n] SKIP (target text not present any more: $desc)"
+      fail "mutant $n no longer applies"
       continue
     fi
     A="$AUDIT_OUT/inject/m$n/aud"
