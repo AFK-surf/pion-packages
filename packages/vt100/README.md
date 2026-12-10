@@ -4,9 +4,9 @@ Pure-Pion VT100/xterm/ANSI streaming terminal emulator (`Terminal`, `Cell`, `Sty
 
 - **100% Pure Pion**, zero `World` dependency, zero C sources, Wasm32 compatible.
 - **Paul Williams VT streaming state machine**: handles CSI, OSC, DCS/APC/PM/SOS, SGR (16-color, 256-color, TrueColor RGB with `;` and `:` subparameters), cursor movement, DECSTBM scroll regions, primary/alternate screens (`?47`/`?1049`), scrollback ring buffer, DEC Special Graphics, UTF-8 streaming across arbitrary byte boundaries, and dirty-row bitset tracking.
-- **Terminal Input Decoder (`InputParser`)**: decodes legacy keys, xterm modifiers, Kitty keyboard protocol (`CSI u`), SGR mouse (`CSI < ... M/m`), focus events, Bracketed Paste (`CSI 200~ ... 201~`), and XTGETTCAP/DA1/OSC 11 capability probes.
+- **Terminal Input Decoder (`InputParser`)**: decodes legacy keys, xterm modifiers, Kitty keyboard protocol (`CSI u`), SGR mouse (`CSI < ... M/m`), focus events, Bracketed Paste (`CSI 200~ ... 201~`, at most 4 MiB per paste; `paste_truncated` counts the pastes cut short), and XTGETTCAP/DA1/OSC 11 capability probes. Replies to a probe are decoded by code that only `probe()` installs, so a program that only reads keys does not link it (about 3.3 KB of `.text`); they count between `probe()` and `finish_probe()` and are consumed without effect before and after.
 - **Query responses (`take_responses`)**: answers DSR `CSI 5 n` (`CSI 0 n`), DSR `CSI 6 n` (1-based `CSI row ; col R`, relative to the scroll region under DECOM), DA1 `CSI c` / `CSI 0 c` (`CSI ? 1 ; 2 c`) and OSC `10;?` / `11;?` color queries (also chained `10;?;?`), queued in order for the host to write back. Private (`CSI ?`), DA2 (`CSI >`), multi-parameter and OSC set forms make no reply.
-- **Unicode 16.0 aware**: uses `unicode_width` and `unicode_segment` for wide CJK/emoji cells, combining marks, and wide-cell overwrite protection.
+- **Unicode 16.0 aware**: uses `unicode_width` and `unicode_segment` for wide CJK/emoji cells, combining marks, and wide-cell overwrite protection. A cell holds one grapheme cluster (UAX #29) and is as wide as `ansi::width` measures that cluster, zero-width clusters (e.g. U+3164 alone) included.
 
 ## Usage
 
@@ -41,3 +41,9 @@ parser.feed("\x1b[A\x1b[<0;10;5M".to_bytes(), events)
 - `set_default_colors(fg, bg)` takes 8-bit `(red, green, blue)` triples (clamped to 0..255) and reports them in xterm's 16-bit form (`0xab` → `abab`). The defaults are black foreground `rgb:0000/0000/0000` and white background `rgb:ffff/ffff/ffff`; they survive `reset()`.
 - Replies queue in the order their queries arrive, across any `feed`/`write` boundaries. At most `max_pending_responses` (256) wait for `take_responses()`; replies to later queries are dropped until the queue is drained, so a stream flooding `CSI 6 n` cannot grow memory.
 - `reset()` drops replies not yet taken. `ESC c` (RIS) inside the stream resets the screen but keeps replies to queries that came before it, as a terminal would already have sent them.
+
+## Changes in 0.1.2
+
+- Grapheme clusters: a zero-width character (U+3164 HANGUL FILLER, a lone ZWJ or variation selector) joins the cluster that follows it when segmentation says so, and a Prepend character joins a following ASCII character, so the cells match `ansi::width` / `unicode_segment` on every input.
+- `InputParser::paste_truncated`: the number of bracketed pastes delivered shorter than sent (each `Paste` keeps its first 4 MiB, as before).
+- Capability-probe replies are decoded only after `probe()`: before it, an `OSC 11` color reply no longer sets `bg_rgb`; after `finish_probe()`, a late one no longer does either (DCS and `CSI ?` replies were already ignored outside a probe). Key-only programs no longer link that decoding.

@@ -172,12 +172,12 @@ and `align_columns`.
 
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
-| plain `Table`, `render` | macOS arm64 | 32,404 | 8,477 | 90,320 |
-| plain `Table`, `render` | Linux x86-64 | 38,499 | 9,120 | 67,096 |
+| plain `Table`, `render` | macOS arm64 | 32,032 | 8,477 | 90,256 |
+| plain `Table`, `render` | Linux x86-64 | 38,067 | 9,120 | 66,592 |
 
-Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
+Release builds with the pinned compiler (`pion@4dccb291`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
-is the whole executable. An empty `hello` program is 6,076 / 652 / 51,600
+is the whole executable. An empty `hello` program is 6,076 / 652 / 51,784
 bytes on macOS arm64. The Linux numbers are from a Debian 13 x86-64 host;
 the GitHub `ubuntu-latest` runner, where CI builds the probes and fails
 when `.text` exceeds its bound, links 0.5–1.6 KB more (its sizes are in

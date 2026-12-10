@@ -254,14 +254,14 @@ default `Bar::spinner`.
 
 | Probe | Platform | `.text` | read-only data | file |
 | --- | --- | ---: | ---: | ---: |
-| default bar + `Frame` | macOS arm64 | 38,192 | 14,158 | 109,768 |
-| default spinner + `Frame` | macOS arm64 | 42,216 | 14,382 | 110,256 |
-| default bar + `Frame` | Linux x86-64 | 51,636 | 14,784 | 97,936 |
-| default spinner + `Frame` | Linux x86-64 | 54,452 | 15,040 | 101,360 |
+| default bar + `Frame` | macOS arm64 | 37,736 | 14,158 | 109,704 |
+| default spinner + `Frame` | macOS arm64 | 41,896 | 14,382 | 110,176 |
+| default bar + `Frame` | Linux x86-64 | 51,268 | 14,784 | 97,496 |
+| default spinner + `Frame` | Linux x86-64 | 54,148 | 15,040 | 100,984 |
 
-Release builds with the pinned compiler (`pion@38caa7f`); `.text` is code,
+Release builds with the pinned compiler (`pion@4dccb291`); `.text` is code,
 read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
-is the whole executable. An empty `hello` program is 6,076 / 652 / 51,600
+is the whole executable. An empty `hello` program is 6,076 / 652 / 51,784
 bytes on macOS arm64. The Linux numbers are from a Debian 13 x86-64 host;
 the GitHub `ubuntu-latest` runner, where CI builds the probes and fails
 when `.text` exceeds its bound, links 0.5–1.6 KB more (its sizes are in
