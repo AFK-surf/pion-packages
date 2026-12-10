@@ -1,0 +1,542 @@
+///| Single-line editor: the state machine behind `Input` and `Password`, usable on its own
+///| (golang.org/x/term `Terminal.ReadLine`, rustyline `Editor::readline`, Emacs bindings).
+///|
+///| Cursor motion, deletion and width are per extended grapheme cluster. A line wider than
+///| the terminal scrolls horizontally (one row, the cursor always visible), so a frame never
+///| wraps and a width change only needs a redraw. Bracketed paste is inserted literally:
+///| pasted CR, LF and other controls become text (shown in caret notation), never keys.
+///| One editor can read many lines: after `Submit` the next event starts a new line, and
+///| submitted lines join the history (unless `record_history` is false).
+import "vt100"
+import "unicode_segment"
+
+pub struct LineEditor {
+  mut text : String
+  mut pos : Int
+  mut scroll : Int
+  history : Array[String]
+  mut hist_index : Int
+  mut stash : String
+  kills : Array[String]
+  mut last : Int
+  mut yank_start : Int
+  mut yank_end : Int
+  mut yank_index : Int
+  completer : Option[(String, Int) -> Option[(String, Int)]]
+  record_history : Bool
+  mut done : Bool
+  mut after_cr : Bool
+}
+
+let last_other : Int = 0
+let last_kill : Int = 1
+let last_yank : Int = 2
+let max_kills : Int = 16
+
+let key_left : Int = 57350
+let key_right : Int = 57351
+let key_up : Int = 57352
+let key_down : Int = 57353
+let key_page_up : Int = 57354
+let key_page_down : Int = 57355
+let key_home : Int = 57356
+let key_end : Int = 57357
+let key_delete : Int = 57349
+let mod_shift : Int = 1
+let mod_alt : Int = 2
+let mod_ctrl : Int = 4
+
+///| `history`: earlier lines, oldest first (copied). `completer`: called on Tab with the
+///| line and the cursor byte offset; `Some((line, cursor))` replaces both, `None` leaves
+///| the line alone (golang.org/x/term `AutoCompleteCallback` without the key argument).
+///| Without a completer Tab inserts a tab character.
+pub fn LineEditor::new(
+  history? : Array[String],
+  completer? : (String, Int) -> Option[(String, Int)],
+  record_history~ : Bool = true,
+) -> LineEditor {
+  let h : Array[String] = []
+  match history {
+    Some(a) => {
+      for x in a { h.push(cap_line(clean_utf8(x))) }
+    }
+    None => ()
+  }
+  LineEditor::{
+    text: "", pos: 0, scroll: 0, history: h, hist_index: h.length(), stash: "", kills: [],
+    last: last_other, yank_start: 0, yank_end: 0, yank_index: 0, completer, record_history,
+    done: false, after_cr: false,
+  }
+}
+
+pub fn LineEditor::text(self : LineEditor) -> String { self.text }
+
+///| Cursor as a byte offset into `text()`, always on a grapheme boundary.
+pub fn LineEditor::cursor(self : LineEditor) -> Int { self.pos }
+
+pub fn LineEditor::history(self : LineEditor) -> Array[String] { self.history.copy() }
+
+///| Replace the line. `cursor` is a byte offset (default: end), moved forward to the next
+///| grapheme boundary when it falls inside a cluster and clamped to the line.
+pub fn LineEditor::set_text(self : LineEditor, text : String, cursor? : Int) -> Unit {
+  let t = cap_line(clean_utf8(text))
+  self.set_line(t, cursor.unwrap_or(t.length()))
+  self.scroll = 0
+  self.done = false
+  self.hist_index = self.history.length()
+  self.last = last_other
+}
+
+fn LineEditor::snap(self : LineEditor, p : Int) -> Int {
+  let n = self.text.length()
+  if p <= 0 { return 0 }
+  if p >= n { return n }
+  let mut q = p
+  while q < n && (self.text.code_unit_at(q) & 0xc0) == 0x80 { q = q + 1 }
+  if q >= n { return n }
+  if is_gb(self.text, q) { q } else { next_gb(self.text, q) }
+}
+
+///| Largest grapheme boundary at or before `p` (clamped to the line).
+fn LineEditor::snap_back(self : LineEditor, p : Int) -> Int {
+  let n = self.text.length()
+  if p <= 0 { return 0 }
+  if p >= n { return n }
+  let mut q = p
+  while q > 0 && (self.text.code_unit_at(q) & 0xc0) == 0x80 { q = q - 1 }
+  if q == 0 || is_gb(self.text, q) { q } else { prev_gb(self.text, q) }
+}
+
+///| The one rule for every byte offset kept across events: after any change of the text
+///| (and before drawing) the cursor, the window start and the yank span are put back on
+///| grapheme boundaries inside the line, with `scroll <= pos` and `yank_start <= yank_end`.
+fn LineEditor::fix_offsets(self : LineEditor) -> Unit {
+  self.pos = self.snap(self.pos)
+  self.scroll = self.snap_back(if self.scroll > self.pos { self.pos } else { self.scroll })
+  self.yank_start = self.snap_back(self.yank_start)
+  self.yank_end = self.snap(self.yank_end)
+  if self.yank_end < self.yank_start { self.yank_end = self.yank_start }
+}
+
+///| The only place the line is replaced: well-formed `t` (callers guarantee it), cut to
+///| `max_line_bytes`, cursor at `cursor`, then `fix_offsets`.
+fn LineEditor::set_line(self : LineEditor, t : String, cursor : Int) -> Unit {
+  self.text = cap_line(t)
+  self.pos = cursor
+  self.fix_offsets()
+}
+
+fn LineEditor::reset_line(self : LineEditor) -> Unit {
+  self.set_line("", 0)
+  self.scroll = 0
+  self.stash = ""
+  self.hist_index = self.history.length()
+  self.last = last_other
+  self.done = false
+}
+
+///| Replace `[start, end)` with `with`, which is cut at a character boundary so the line
+///| never exceeds `max_line_bytes` (every edit goes through here or `set_line`).
+fn LineEditor::replace(self : LineEditor, start : Int, end : Int, with : String) -> Unit {
+  let kept = self.text.length() - (end - start)
+  let room = max_line_bytes - kept
+  let w = if with.length() <= room { with } else { cap_at(with, if room < 0 { 0 } else { room }) }
+  let sb = StringBuilder::with_capacity(kept + w.length())
+  sb.write_substring(self.text, 0, start)
+  sb.write_string(w)
+  sb.write_substring(self.text, end, self.text.length())
+  self.set_line(sb.to_string(), start + w.length())
+}
+
+///| Longest line the editor keeps (bytes); inserts past it are cut at a character boundary.
+pub let max_line_bytes : Int = 16 * 1024 * 1024
+
+///| `s` cut to `max_line_bytes` at a character boundary.
+fn cap_line(s : String) -> String { cap_at(s, max_line_bytes) }
+
+///| `s` cut to at most `limit` bytes at a character boundary.
+fn cap_at(s : String, limit : Int) -> String {
+  if s.length() <= limit { return s }
+  let mut cut = limit
+  while cut > 0 && (s.code_unit_at(cut) & 0xc0) == 0x80 { cut = cut - 1 }
+  s.slice(0, cut)
+}
+
+fn LineEditor::insert(self : LineEditor, s : String) -> Unit {
+  if s.length() == 0 { return }
+  self.replace(self.pos, self.pos, s)
+}
+
+fn LineEditor::left(self : LineEditor) -> Unit {
+  if self.pos > 0 { self.pos = prev_gb(self.text, self.pos) }
+}
+
+fn LineEditor::right(self : LineEditor) -> Unit {
+  if self.pos < self.text.length() { self.pos = next_gb(self.text, self.pos) }
+}
+
+fn LineEditor::word_left_of(self : LineEditor, from : Int) -> Int {
+  let t = self.text
+  let mut i = from
+  while i > 0 {
+    let j = prev_gb(t, i)
+    if is_word_cp(first_cp(t, j)) { break }
+    i = j
+  }
+  while i > 0 {
+    let j = prev_gb(t, i)
+    if !is_word_cp(first_cp(t, j)) { break }
+    i = j
+  }
+  i
+}
+
+fn LineEditor::word_right_of(self : LineEditor, from : Int) -> Int {
+  let t = self.text
+  let n = t.length()
+  let mut i = from
+  while i < n && !is_word_cp(first_cp(t, i)) { i = next_gb(t, i) }
+  while i < n && is_word_cp(first_cp(t, i)) { i = next_gb(t, i) }
+  i
+}
+
+///| Start of the whitespace-delimited word before the cursor (`unix-word-rubout`).
+fn LineEditor::big_word_left(self : LineEditor) -> Int {
+  let t = self.text
+  let mut i = self.pos
+  while i > 0 {
+    let j = prev_gb(t, i)
+    if !is_space_cp(first_cp(t, j)) { break }
+    i = j
+  }
+  while i > 0 {
+    let j = prev_gb(t, i)
+    if is_space_cp(first_cp(t, j)) { break }
+    i = j
+  }
+  i
+}
+
+fn LineEditor::kill(self : LineEditor, start : Int, end : Int, backward : Bool, previous : Int) -> Unit {
+  if start >= end { return }
+  let s = self.text.slice(start, end)
+  if previous == last_kill && self.kills.length() > 0 {
+    self.kills[0] = cap_line(if backward { s + self.kills[0] } else { self.kills[0] + s })
+  } else {
+    self.kills.insert(0, s)
+    if self.kills.length() > max_kills { let _ = self.kills.pop() }
+  }
+  self.replace(start, end, "")
+  self.last = last_kill
+}
+
+fn LineEditor::yank(self : LineEditor) -> Unit {
+  if self.kills.length() == 0 { return }
+  let start = self.pos
+  self.insert(self.kills[0])
+  self.yank_start = start
+  self.fix_offsets()
+  self.yank_end = self.pos
+  self.yank_index = 0
+  self.last = last_yank
+}
+
+fn LineEditor::yank_pop(self : LineEditor, previous : Int) -> Unit {
+  if previous != last_yank || self.kills.length() < 2 { return }
+  self.yank_index = (self.yank_index + 1) % self.kills.length()
+  self.replace(self.yank_start, self.yank_end, self.kills[self.yank_index])
+  self.yank_end = self.pos
+  self.fix_offsets()
+  self.last = last_yank
+}
+
+fn LineEditor::transpose(self : LineEditor) -> Unit {
+  let t = self.text
+  let n = t.length()
+  if self.pos == 0 || n == 0 { return }
+  if self.pos >= n {
+    let b = prev_gb(t, n)
+    if b == 0 { return }
+    let a = prev_gb(t, b)
+    self.replace(a, n, t.slice(b, n) + t.slice(a, b))
+  } else {
+    let a = prev_gb(t, self.pos)
+    let c = next_gb(t, self.pos)
+    self.replace(a, c, t.slice(self.pos, c) + t.slice(a, self.pos))
+  }
+}
+
+fn LineEditor::history_prev(self : LineEditor) -> Unit {
+  if self.hist_index == 0 { return }
+  if self.hist_index >= self.history.length() { self.stash = self.text }
+  self.hist_index = self.hist_index - 1
+  let t = self.history[self.hist_index]
+  self.set_line(t, t.length())
+}
+
+fn LineEditor::history_next(self : LineEditor) -> Unit {
+  if self.hist_index >= self.history.length() { return }
+  self.hist_index = self.hist_index + 1
+  let t = if self.hist_index == self.history.length() { self.stash } else { self.history[self.hist_index] }
+  self.set_line(t, t.length())
+}
+
+fn LineEditor::complete(self : LineEditor) -> Unit {
+  match self.completer {
+    Some(f) =>
+    match f(self.text, self.pos) {
+      Some((t, p)) => self.set_line(clean_utf8(t), p)
+      None => ()
+    }
+    None => self.insert("\t")
+  }
+}
+
+fn LineEditor::finish_line(self : LineEditor, o : Outcome[String], cr : Bool) -> Outcome[String] {
+  self.done = true
+  self.after_cr = cr
+  o
+}
+
+///| Apply one input event. Enter / Ctrl+J submit the line, Alt+Enter inserts a newline,
+///| Ctrl+C cancels, Ctrl+D on an empty line is EOF; everything else edits and returns
+///| `Continue`. Key releases, mouse and focus events are ignored.
+pub fn LineEditor::handle(self : LineEditor, ev : vt100::InputEvent) -> Outcome[String] {
+  if self.done { self.reset_line() }
+  match ev {
+    Paste(bytes) => {
+      self.after_cr = false
+      self.insert(decode_utf8_lossy(bytes))
+      self.last = last_other
+      Continue
+    }
+    Key(code, mods, kind) => {
+      if kind == 3 { return Continue }
+      let after_cr = self.after_cr
+      self.after_cr = false
+      let o = self.key(code, mods, after_cr)
+      self.fix_offsets()
+      o
+    }
+    _ => Continue
+  }
+}
+
+fn LineEditor::key(self : LineEditor, code : Int, mods : Int, after_cr : Bool) -> Outcome[String] {
+  let ctrl = (mods & mod_ctrl) != 0
+  let alt = (mods & mod_alt) != 0
+  let previous = self.last
+  self.last = last_other
+  if code == 13 && alt {
+    self.insert("\n")
+    return Continue
+  }
+  if code == 13 || (ctrl && code == 106) {
+    if code == 106 && after_cr && self.text.length() == 0 {
+      // The LF of a CR LF pair that already ended the previous line.
+      return Continue
+    }
+    let line = self.text
+    if self.record_history && line.length() > 0 {
+      self.history.push(line)
+    }
+    return self.finish_line(Submit(line), code == 13)
+  }
+  if ctrl && !alt {
+    match code {
+      99 => return self.finish_line(Cancel, false)
+      100 =>
+      if self.text.length() == 0 {
+        return self.finish_line(Eof, false)
+      } else if self.pos < self.text.length() {
+        self.replace(self.pos, next_gb(self.text, self.pos), "")
+      }
+      97 => self.pos = 0
+      101 => self.pos = self.text.length()
+      98 => self.left()
+      102 => self.right()
+      119 => self.kill(self.big_word_left(), self.pos, true, previous)
+      117 => self.kill(0, self.pos, true, previous)
+      107 => self.kill(self.pos, self.text.length(), false, previous)
+      121 => self.yank()
+      116 => self.transpose()
+      112 => self.history_prev()
+      110 => self.history_next()
+      127 => self.kill(self.word_left_of(self.pos), self.pos, true, previous)
+      _ =>
+      if code == key_left {
+        self.pos = self.word_left_of(self.pos)
+      } else if code == key_right {
+        self.pos = self.word_right_of(self.pos)
+      } else if code == key_delete {
+        self.kill(self.pos, self.word_right_of(self.pos), false, previous)
+      } else if code == key_home {
+        self.pos = 0
+      } else if code == key_end {
+        self.pos = self.text.length()
+      }
+    }
+    return Continue
+  }
+  if alt {
+    match code {
+      98 | 66 => self.pos = self.word_left_of(self.pos)
+      102 | 70 => self.pos = self.word_right_of(self.pos)
+      100 | 68 => self.kill(self.pos, self.word_right_of(self.pos), false, previous)
+      127 => self.kill(self.word_left_of(self.pos), self.pos, true, previous)
+      121 | 89 => self.yank_pop(previous)
+      _ =>
+      if code == key_left {
+        self.pos = self.word_left_of(self.pos)
+      } else if code == key_right {
+        self.pos = self.word_right_of(self.pos)
+      } else if code == key_delete {
+        self.kill(self.pos, self.word_right_of(self.pos), false, previous)
+      }
+    }
+    return Continue
+  }
+  if code == 127 {
+    if self.pos > 0 { self.replace(prev_gb(self.text, self.pos), self.pos, "") }
+  } else if code == key_delete {
+    if self.pos < self.text.length() { self.replace(self.pos, next_gb(self.text, self.pos), "") }
+  } else if code == key_left {
+    self.left()
+  } else if code == key_right {
+    self.right()
+  } else if code == key_home {
+    self.pos = 0
+  } else if code == key_end {
+    self.pos = self.text.length()
+  } else if code == key_up {
+    self.history_prev()
+  } else if code == key_down {
+    self.history_next()
+  } else if code == 9 {
+    if (mods & mod_shift) == 0 { self.complete() }
+  } else if code >= 32 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) &&
+  !(code >= 57344 && code <= 63743) {
+    let sb = StringBuilder::new()
+    sb.write_char(code.unsafe_to_char())
+    self.insert(sb.to_string())
+  }
+  Continue
+}
+
+///| Width of the grapheme `[i, j)` as drawn: `mask` replaces every grapheme.
+fn LineEditor::gw(self : LineEditor, i : Int, j : Int, mask : Option[String]) -> Int {
+  match mask {
+    Some(m) => visible_width(m)
+    None => {
+      if j == i + 1 {
+        let b = self.text.code_unit_at(i)
+        if b >= 0x20 && b < 0x7f { return 1 }
+      }
+      grapheme_display_width(self.text.slice(i, j))
+    }
+  }
+}
+
+///| Draw the visible part of the line into `lb` (using whatever room is left) and return
+///| the cursor column. `mask`: `Some("")` draws nothing (hidden), `Some(m)` draws `m` per
+///| grapheme, `None` draws the sanitized text.
+fn LineEditor::draw(self : LineEditor, lb : LineBuf, style : Style, mask : Option[String]) -> Int {
+  let room = lb.room()
+  let base = lb.width
+  let hidden = match mask {
+    Some(m) => m.length() == 0
+    None => false
+  }
+  if hidden || room < 1 {
+    return if base >= lb.limit && lb.limit > 0 { lb.limit - 1 } else { base }
+  }
+  self.fix_offsets()
+  let t = self.text
+  let n = t.length()
+  let keep = room - 1
+  let mut acc = 0
+  let mut i = self.scroll
+  let mut fits = true
+  while i < self.pos {
+    let j = next_gb(t, i)
+    acc = acc + self.gw(i, j, mask)
+    if acc > keep { fits = false; break }
+    i = j
+  }
+  if !fits {
+    let mut s = self.pos
+    let mut back = 0
+    while s > 0 {
+      let j = prev_gb(t, s)
+      let g = self.gw(j, s, mask)
+      if back + g > keep { break }
+      back = back + g
+      s = j
+    }
+    self.scroll = s
+  } else if self.scroll > 0 {
+    // Pull the window back when everything from it to the end fits with room to spare.
+    let mut tail = 0
+    let mut k = self.scroll
+    while k < n && tail <= keep {
+      let j = next_gb(t, k)
+      tail = tail + self.gw(k, j, mask)
+      k = j
+    }
+    if k >= n && tail <= keep {
+      while self.scroll > 0 {
+        let j = prev_gb(t, self.scroll)
+        let g = self.gw(j, self.scroll, mask)
+        if tail + g > keep { break }
+        tail = tail + g
+        self.scroll = j
+      }
+    }
+  }
+  let mut col = base
+  let mut opened = false
+  let mut zero = 0
+  let mut k = self.scroll
+  while k < n && lb.width < lb.limit {
+    let j = next_gb(t, k)
+    let g = self.gw(k, j, mask)
+    if lb.width + g > lb.limit { break }
+    if g == 0 {
+      zero = zero + 1
+      if zero > max_zero_width {
+        k = j
+        continue
+      }
+    }
+    if !opened && style.on.length() > 0 {
+      lb.sb.write_string(style.on)
+      opened = true
+    }
+    match mask {
+      Some(m) => lb.sb.write_string(m)
+      None =>
+      if j == k + 1 && t.code_unit_at(k) >= 0x20 && t.code_unit_at(k) < 0x7f {
+        lb.sb.write_byte(t.code_unit_at(k).to_byte())
+      } else {
+        lb.sb.write_string(shown_grapheme(t.slice(k, j)))
+      }
+    }
+    lb.width = lb.width + g
+    if k < self.pos { col = col + g }
+    k = j
+  }
+  if opened { lb.sb.write_string(style.off) }
+  col
+}
+
+///| One-row frame: `prompt` (sanitized) followed by the line, scrolled to keep the cursor
+///| visible within `width` columns (at least 1).
+pub fn LineEditor::render(self : LineEditor, prompt : String, width : Int) -> Frame {
+  let w = clamp_width(width)
+  let lb = LineBuf::new(header_limit(w))
+  lb.text(prompt, plain_style)
+  lb.limit = w
+  lb.full = false
+  let col = self.draw(lb, plain_style, None)
+  Frame::{ lines: [lb.finish()].to_imm(), cursor_row: 0, cursor_col: col, cursor_visible: true }
+}

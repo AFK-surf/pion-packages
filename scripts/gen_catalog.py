@@ -222,6 +222,8 @@ PACKAGE_META = {
                  ["preflate", "deflate", "zlib", "rfc1951", "recompress", "bit-exact", "compression", "重压缩"]),
     "promql": ("query-lang", "Prometheus PromQL parser, formatter and in-memory instant/range evaluator",
                ["promql", "prometheus", "metrics", "query", "timeseries", "监控"]),
+    "prompt": ("core-utils", "Sans-IO terminal prompts: grapheme line editor, input, password, confirm, fuzzy (multi-)select, non-TTY parse",
+               ["prompt", "input", "select", "multiselect", "confirm", "password", "readline", "line-editor", "interactive", "dialoguer", "inquire", "huh", "交互提示"]),
     "protobuf": ("data-formats", "Protocol Buffers wire codec, .proto schema parser and dynamic messages with JSON mapping",
                  ["protobuf", "proto", "grpc", "varint", "schema", "serialization", "序列化"]),
     "netstack": ("web-net", "Sans-IO IPv4/IPv6 TCP and UDP stack for transparent capture and virtual endpoints",
