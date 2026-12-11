@@ -118,9 +118,12 @@ now shares `flate` / `crypto` with Folio). Changes, none of which changes what `
 - The glyph ID lookups (`map_code` of every font kind, the AGL scalar-to-name table), the binary CMap decoder (reached
   only through a `CMapBundle`) and the search of shown strings in the page content (only without a `GlyphSink`) sit
   behind trait objects that the builds that never use them do not link.
-- `Doc` keeps one `folio_interpret::FontCache` for its pages (`interpret_page_cached`): a font used on several pages is
-  loaded once. The cache key of a font dictionary now names the indirect object it belongs to, so places in different
-  buffers cannot collide.
+- `Doc` keeps one `folio_interpret::FontCache` for its pages. The cache key names the indirect object to distinguish
+  dictionaries at the same offset in different object streams. Track BP also includes the document's xref repair state
+  in the font key. Fonts loaded after repair resolve their references through the repaired xref, including when the
+  font dictionary stays in place. Previously extracted page views keep their original text.
+- The text-event `bench/dump` shares one cache across pages. `folio_cmaps::text_options()` supplies the predefined
+  CMaps lazily and omits the glyph ID source for text callers.
 
 Checks: the product-path glyph dump (`page_text` with every field as bit patterns, plus each `Doc` page's selection
 view) and the hayro-parity dump (`bench/dump`, full font data) are byte-identical before and after on 376/376 files
@@ -182,3 +185,129 @@ come from two paired runs, each against the same `after` build):
 `pdftext` reads no text from the encrypted files ("—"). Files with no embedded fonts (the encrypted ones, `cropbox_rotate_2page`,
 `image_cmyk_icc_jpg`) still open 2-5x slower on wasm32 than with `pdftext`, so the cold gap that remains sits in module
 start-up and the syntax layer, not in font programs.
+
+## W4 Track BP: cold selection and font cache repair
+
+This run compares the candidate with Folio at `efc6e3c4` and Invar's `pdftext` at `cf8cbf46`. The three builds
+use Pion `5b57c979`, with the comparison harness pointed at local package copies. The `pdftext` build uses the
+baseline tree's shared `flate`, `crypto`, `ordered_collections` and `utf16` packages.
+
+Each sample uses a fresh process pinned to one Linux CPU. The three engines rotate through the run order after one
+discarded round. The cold-first interval begins after reading the PDF bytes and ends after `Doc::open`, `Doc::page(0)`
+and the first word query at normalized point `(0.5, 0.5)`. The multi-page interval sums the page calls for up to eight
+pages and includes that first word query. It excludes opening the document. Wasm32 uses Node and the Pion Wasm runtime,
+so the timed calls include the lazy compilation they trigger. Process start, eager module initialization and PDF
+file I/O fall outside these intervals.
+
+The three encrypted inputs test different work. `pdftext` rejects all three. Folio extracts the two with an empty
+password and rejects the password-protected PDF. An em dash represents a result with no page timing. The full set
+includes refusal latency, and the unencrypted row excludes all three. Ratios use geometric means of per-file medians.
+Both Folio builds must print byte-identical selection output on every sample.
+
+The workspace passed 9,282 Native tests. The six affected packages passed 397 tests on each of Native and Wasm32.
+Text output matched byte-for-byte on 376/376 PDFs across all eight checks. The checks cover `page_text` with and
+without predefined CMaps, selection views with each of those font configurations, selection views with separate
+`Doc` instances and reverse page traversal, the first-page selection view, and the text-event dump with the
+document-wide font cache. The corpus is the 56 manifest files, the CJK sample and 319 hayro custom PDFs.
+The render gate matched 839/839 rows. It checks 638 Native first-page results at 256 and 1024 px against the base
+(616 rendered, 10 partial, 12 expected decryption failures) and 201 production worker results at 256, 1024 and
+4096 px against both the base and the frozen Wasm32 golden (198 rendered, 3 expected decryption failures).
+
+Both official workers passed the ABI v1 tests. Sizes are from `worker/build.sh` with Binaryen 125 (`-Oz`).
+
+| `pdf-worker.wasm` | Raw | gzip -9 | Brotli -11 |
+|---|---:|---:|---:|
+| Base | 2,067,846 B | 1,052,195 B | 913,135 B |
+| Candidate | 2,067,964 B (+118 B, +0.006%) | 1,052,411 B (+216 B, +0.021%) | 913,384 B (+249 B, +0.027%) |
+
+Worker timing used Node 22.23.5 on Linux x86-64, pinned to one CPU, with 10 manifest pages at 1024 px.
+After one discarded round, each worker ran in eight fresh alternating processes per page. The cold and steady
+measurements include the render call and output copy. Steady is the median of frames two through five.
+
+| Worker phase | Base (ms) | Candidate (ms) | Candidate / base | Per-page range |
+|---|---:|---:|---:|---:|
+| Open | 4.683 | 4.600 | 0.9824x (-1.76%) | 0.9662–1.0009x |
+| Cold frame | 83.818 | 84.698 | 1.0105x (+1.05%) | 0.9792–1.0403x |
+| Steady frame | 26.335 | 26.115 | 0.9916x (-0.84%) | 0.9307–1.0278x |
+
+The table uses geometric means of the per-page medians. The largest observed cold-frame increase is
+`cropbox_rotate_2page` p1 at 1024 px (11.639 to 12.108 ms, +4.03%).
+
+### Text timing on Intel Xeon x86-64
+
+Node 24.22.0 and Binaryen 125 were used for the Wasm32 build. There were 12 measured Native rounds and 6 measured
+Wasm32 rounds. The geometric mean cold-first time was 0.302 to 0.282 ms on Native (-6.5% against the Folio base)
+and 10.459 to 10.015 ms on Wasm32 (-4.2%). The 13-file Native ratio against `pdftext` was **1.057x**, above the
+**1.00x** target. On the ten unencrypted files the Native ratio was **0.820x**. Wasm32 still took **1.830x** across
+all 13 or **1.328x** on the unencrypted files.
+
+| Target | Metric | PDFs | Base / pdftext | Head / pdftext | Head / base |
+|---|---|---:|---:|---:|---:|
+| Native | Cold first, full set | 13 | 1.130x | 1.057x | 0.935x |
+| Native | Cold first, unencrypted | 10 | 0.877x | 0.820x | 0.934x |
+| Native | Up to 8 pages, unencrypted | 10 | 1.369x | 1.253x | 0.915x |
+| Native | Up to 8 pages, Folio opens | 12 | — | — | 0.909x |
+| Wasm32 | Cold first, full set | 13 | 1.911x | 1.830x | 0.958x |
+| Wasm32 | Cold first, unencrypted | 10 | 1.394x | 1.328x | 0.953x |
+| Wasm32 | Up to 8 pages, unencrypted | 10 | 1.928x | 1.774x | 0.920x |
+| Wasm32 | Up to 8 pages, Folio opens | 12 | — | — | 0.927x |
+
+The following cells show the median in ms in the order `pdftext` / Folio base / candidate.
+
+| PDF | Native first | Native up to 8 pages | Wasm32 first | Wasm32 up to 8 pages |
+|---|---:|---:|---:|---:|
+| `cjk_unijis_utf16_h` | 0.069 / 0.046 / 0.047 | 0.026 / 0.022 / 0.023 | 3.369 / 5.649 / 5.481 | 1.764 / 3.603 / 3.514 |
+| `cropbox_rotate_2page` | 0.092 / 0.084 / 0.074 | 0.044 / 0.062 / 0.053 | 3.627 / 8.134 / 7.744 | 2.113 / 6.112 / 5.797 |
+| `encrypted_aes_256` | 0.047 / 0.203 / 0.194 | — / 0.131 / 0.119 | 1.451 / 9.838 / 9.501 | — / 5.027 / 4.856 |
+| `encrypted_rc4_rev2` | 0.035 / 0.107 / 0.097 | — / 0.069 / 0.059 | 1.232 / 8.784 / 8.497 | — / 5.796 / 5.553 |
+| `font_cid_2` | 0.231 / 0.183 / 0.172 | 0.242 / 0.448 / 0.355 | 4.342 / 9.425 / 9.118 | 7.005 / 12.556 / 9.210 |
+| `font_truetype_7` | 3.237 / 3.372 / 3.131 | 16.174 / 15.505 / 14.394 | 30.903 / 32.181 / 31.791 | 63.641 / 75.995 / 74.705 |
+| `font_type1_10` | 2.224 / 2.179 / 2.095 | 11.752 / 11.341 / 10.928 | 21.595 / 17.415 / 17.012 | 52.475 / 57.873 / 55.722 |
+| `font_vertical` | 0.576 / 0.782 / 0.612 | 0.444 / 0.748 / 0.578 | 10.681 / 16.227 / 12.690 | 8.580 / 13.829 / 10.361 |
+| `image_cmyk_icc_jpg` | 0.084 / 0.059 / 0.059 | 0.018 / 0.027 / 0.028 | 2.736 / 5.814 / 5.653 | 0.959 / 3.679 / 3.634 |
+| `password_encrypted_aes_128` | 0.081 / 0.109 / 0.104 | — / — / — | 1.534 / 5.180 / 5.130 | — / — / — |
+| `pdfjs_freeculture` | 11.969 / 2.934 / 2.979 | 4.114 / 6.691 / 6.492 | 48.188 / 19.802 / 19.796 | 24.203 / 50.611 / 49.703 |
+| `text_standard14` | 0.217 / 0.359 / 0.287 | 0.169 / 0.327 / 0.262 | 7.070 / 8.918 / 8.618 | 5.553 / 6.868 / 6.645 |
+| `xref_invalid_offsets` | 0.203 / 0.291 / 0.302 | 0.101 / 0.146 / 0.150 | 4.095 / 9.905 / 9.617 | 2.159 / 6.865 / 6.612 |
+
+### Text timing on the L4ES paravirtual CPU
+
+The repeat used the same Node and Binaryen versions and round counts. It measured Native cold first at 3.639 to
+4.043 ms (+11.1% against the Folio base) and Wasm32 at 51.746 to 51.133 ms (-1.2%). The much longer absolute
+times and the change in direction for Native make the across-host Native speedup inconclusive. The full-set
+Native target remains unmet on both hosts.
+
+| Target | Metric | PDFs | Base / pdftext | Head / pdftext | Head / base |
+|---|---|---:|---:|---:|---:|
+| Native | Cold first, full set | 13 | 1.845x | 2.050x | 1.111x |
+| Native | Cold first, unencrypted | 10 | 1.548x | 1.721x | 1.112x |
+| Native | Up to 8 pages, unencrypted | 10 | 2.048x | 2.195x | 1.072x |
+| Native | Up to 8 pages, Folio opens | 12 | — | — | 1.077x |
+| Wasm32 | Cold first, full set | 13 | 2.275x | 2.248x | 0.988x |
+| Wasm32 | Cold first, unencrypted | 10 | 1.578x | 1.502x | 0.952x |
+| Wasm32 | Up to 8 pages, unencrypted | 10 | 2.230x | 2.124x | 0.953x |
+| Wasm32 | Up to 8 pages, Folio opens | 12 | — | — | 0.981x |
+
+The cells again give median ms in the order `pdftext` / Folio base / candidate.
+
+| PDF | Native first | Native up to 8 pages | Wasm32 first | Wasm32 up to 8 pages |
+|---|---:|---:|---:|---:|
+| `cjk_unijis_utf16_h` | 0.614 / 1.141 / 1.448 | 0.285 / 0.625 / 1.191 | 12.770 / 28.680 / 35.243 | 7.905 / 23.307 / 29.093 |
+| `cropbox_rotate_2page` | 0.913 / 1.958 / 1.936 | 0.423 / 1.214 / 1.101 | 14.279 / 36.154 / 30.276 | 9.357 / 30.732 / 25.486 |
+| `encrypted_aes_256` | 0.424 / 2.147 / 2.613 | — / 1.452 / 1.577 | 5.232 / 38.029 / 54.548 | — / 12.603 / 15.400 |
+| `encrypted_rc4_rev2` | 0.268 / 1.613 / 1.702 | — / 1.188 / 1.337 | 3.796 / 41.538 / 44.437 | — / 12.803 / 13.582 |
+| `font_cid_2` | 1.002 / 1.369 / 3.003 | 1.706 / 2.397 / 3.071 | 30.968 / 43.358 / 39.160 | 27.723 / 42.290 / 37.154 |
+| `font_truetype_7` | 21.192 / 42.038 / 39.688 | 68.109 / 86.429 / 86.430 | 181.388 / 187.630 / 182.764 | 253.428 / 333.886 / 334.808 |
+| `font_type1_10` | 27.577 / 46.327 / 45.169 | 112.837 / 110.617 / 107.195 | 160.875 / 118.936 / 101.617 | 285.024 / 303.897 / 270.704 |
+| `font_vertical` | 2.647 / 6.687 / 4.763 | 1.837 / 5.686 / 4.369 | 40.967 / 51.562 / 49.484 | 35.236 / 44.542 / 43.022 |
+| `image_cmyk_icc_jpg` | 0.633 / 0.859 / 1.187 | 0.141 / 0.258 / 0.265 | 10.558 / 40.383 / 38.702 | 5.321 / 34.870 / 33.309 |
+| `password_encrypted_aes_128` | 0.439 / 0.521 / 0.555 | — / — / — | 4.827 / 27.790 / 25.492 | — / — / — |
+| `pdfjs_freeculture` | 70.775 / 20.577 / 20.037 | 28.058 / 53.408 / 51.486 | 235.332 / 134.901 / 132.391 | 96.781 / 205.240 / 199.084 |
+| `text_standard14` | 2.556 / 5.478 / 5.884 | 2.045 / 5.172 / 5.328 | 17.803 / 36.489 / 39.761 | 13.321 / 31.017 / 33.819 |
+| `xref_invalid_offsets` | 1.379 / 2.817 / 3.108 | 0.462 / 1.995 / 2.381 | 15.198 / 42.254 / 33.795 | 9.205 / 33.001 / 25.602 |
+
+The standalone text modules measured 110,894 B raw and 35,524 B Brotli-11 for `pdftext`, 443,019 B raw and
+130,950 B Brotli-11 for the Folio base, and 442,609 B raw and 131,425 B Brotli-11 for the candidate. The
+candidate is 410 B smaller raw and 475 B larger Brotli-11 than the Folio base. The integrated web bundle
+size in Track BN above comes from the earlier product build. The candidate's integrated size still needs
+measurement against the 100 KB Brotli budget.
