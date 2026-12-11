@@ -104,3 +104,81 @@ completion; a page that stops early, a malformed line or an unlisted difference 
    correctness instead of "no larger than `pdftext`". That is a decision for the reviewers.
 2. Cold latency: make font programs lazy for text (parse an embedded program only when a width or glyph ID needs it),
    speed up `folio_syntax`'s hex decoding and repair scan, and drop the per-glyph graphics-state copies on the text path.
+
+## W4 Track BN: text font options and a document-wide font cache
+
+Re-measured on `main` at `e8df8d0a` (`PION_REV` `5b57c979`) against `pdftext` at AFK-surf/invar `main` (whose `zip`
+now shares `flate` / `crypto` with Folio). Changes, none of which changes what `folio_text` extracts:
+
+- `folio_font::FontOptions::text()` (used by `page_text`, `page_view` and `Doc::open`) carries no glyph ID source
+  (`glyph_ids: None`). Glyph IDs of Type 1, TrueType and composite fonts are `-1`; Type 3 fonts keep theirs. The program
+  of a composite font, and its `CIDToGIDMap`, is read only when the text depends on it: without `ToUnicode` in a
+  collection with a UCS-2 CMap, where an unreadable program makes the font fall back to that CMap. A program or
+  `CIDToGIDMap` over the stream limit therefore no longer fails a page under `text()` when the text does not need it.
+- The glyph ID lookups (`map_code` of every font kind, the AGL scalar-to-name table), the binary CMap decoder (reached
+  only through a `CMapBundle`) and the search of shown strings in the page content (only without a `GlyphSink`) sit
+  behind trait objects that the builds that never use them do not link.
+- `Doc` keeps one `folio_interpret::FontCache` for its pages (`interpret_page_cached`): a font used on several pages is
+  loaded once. The cache key of a font dictionary now names the indirect object it belongs to, so places in different
+  buffers cannot collide.
+
+Checks: the product-path glyph dump (`page_text` with every field as bit patterns, plus each `Doc` page's selection
+view) and the hayro-parity dump (`bench/dump`, full font data) are byte-identical before and after on 376/376 files
+(the 56 files of `packages/folio/bench/corpus/manifest.json`, the CJK sample and hayro's 319 custom files); render output is identical on every manifest page
+at 256/1024/4096 px with the wasm32 worker (201/201) and on manifest and custom first pages at 256/1024 px natively.
+
+| wasm32 `-Oz` (Binaryen 125) | raw | gzip -9 |
+|---|---:|---:|
+| product-call module, `pdftext` | 109,988 B | 43,554 B |
+| product-call module, `folio_text` before | 459,291 B | 179,376 B |
+| product-call module, `folio_text` after | 437,363 B (-21.4 KB, -4.8%) | 166,386 B (-12.7 KB, -7.2%) |
+| `pdf-worker.wasm` before | 2,070,421 B | 1,053,269 B |
+| `pdf-worker.wasm` after | 2,067,846 B (-2.5 KB) | 1,052,195 B (-1.0 KB) |
+
+The render worker's speed is unchanged within noise: `pdf-worker.wasm` before and after, alternating fresh Node
+processes on one core, 7 rounds over 10 manifest pages (open, cold first render, median of later renders in the one
+instance) gives geomean ratios of 0.997x / 1.031x / 0.996x; reruns of the pages that moved (21 rounds; 60 renders per
+instance) give 0.984x / 0.999x / 0.992x and 1.038x / 1.020x / 1.003x, the direction of each page flipping between runs.
+
+In the product's own web bundle (AFK-surf/monoid `main` at `1a9f464e`, its toolchain, `pionc build --release --target
+wasm32 pion/app/packages/stillfail_web` with Binaryen 125, `pdftext` swapped for `folio_text` by path in `sfapp` and
+`sfbase`; Folio brings its own `flate` / `crypto`, so those are counted twice as before):
+
+| `stillfail_web.wasm` | raw | gzip -9 | brotli -q 11 |
+|---|---:|---:|---:|
+| `pdftext` (as shipped) | 15,971,602 B | 5,098,469 B | 3,644,518 B |
+| `folio_text` before | 16,370,057 B (+389.1 KB, +2.49%) | 5,248,144 B (+146.2 KB, +2.94%) | 3,751,538 B (+104.5 KB, +2.94%) |
+| `folio_text` after | 16,347,901 B (+367.5 KB, +2.36%) | 5,234,999 B (+133.3 KB, +2.68%) | 3,740,295 B (+93.5 KB, +2.63%) |
+
+The size rule ("no larger than `pdftext`", whose own share Track BA measured at 50.1 KB raw) still does not pass: what
+remains is the hayro-faithful engine itself (syntax layer with xref repair and every filter, the interpreter, the CMap,
+Type 1, CFF and SFNT readers the text depends on, and the glyph-name tables), not code text extraction never reaches.
+
+Latency of the 13 PDFs of Track BA (fresh process per sample, one core, 7 alternating rounds, medians; "first" is open
+plus the first page's text, "8 pages" is the text of up to the first 8 pages; `pdftext` and `before` / `after` columns
+come from two paired runs, each against the same `after` build):
+
+| geomean `after` / … | native first | native 8 pages | wasm32 first | wasm32 8 pages |
+|---|---:|---:|---:|---:|
+| `folio_text` before | 0.766x (10/13 faster) | 0.717x | 0.948x | 0.878x |
+| `pdftext` | 1.391x | 1.771x | 2.250x | 1.852x |
+
+| PDF | native first ms: pdftext / before / after | native 8 pages ms | wasm32 first ms | wasm32 8 pages ms |
+|---|---|---|---|---|
+| text_standard14 | 0.73 / 1.85 / 1.73 | 0.57 / 1.75 / 1.61 | 14.27 / 24.45 / 23.98 | 8.73 / 13.79 / 13.62 |
+| cropbox_rotate_2page | 0.28 / 0.48 / 0.47 | 0.13 / 0.32 / 0.29 | 10.93 / 21.99 / 21.25 | 5.93 / 11.47 / 11.24 |
+| font_type1_10 | 7.34 / 12.11 / 10.07 | 35.01 / 39.83 / 34.96 | 74.73 / 53.33 / 59.41 | 158.37 / 155.26 / 139.93 |
+| font_truetype_7 | 8.96 / 12.32 / 12.24 | 38.14 / 42.86 / 37.39 | 93.81 / 94.22 / 97.27 | 161.26 / 200.63 / 186.32 |
+| font_vertical | 1.28 / 5.20 / 2.08 | 0.93 / 5.04 / 1.99 | 25.07 / 59.02 / 38.44 | 17.63 / 47.36 / 26.93 |
+| font_cid_2 | 0.55 / 2.82 / 0.66 | 0.66 / 5.07 / 1.32 | 11.93 / 32.26 / 22.84 | 13.78 / 34.65 / 24.55 |
+| encrypted_aes_256 | 0.21 / 0.76 / 0.65 | — / 0.47 / 0.38 | 4.45 / 24.79 / 24.98 | — / 12.03 / 11.96 |
+| encrypted_rc4_rev2 | 0.12 / 0.54 / 0.45 | — / 0.36 / 0.33 | 3.83 / 22.32 / 21.88 | — / 10.46 / 10.43 |
+| password_encrypted_aes_128 | 0.20 / 0.27 / 0.26 | — | 4.33 / 13.57 / 14.00 | — |
+| xref_invalid_offsets | 0.56 / 1.06 / 0.90 | 0.27 / 0.77 / 0.55 | 10.57 / 29.29 / 27.20 | 5.08 / 16.27 / 13.30 |
+| pdfjs_freeculture | 29.73 / 7.67 / 8.04 | 11.08 / 24.45 / 18.95 | 132.63 / 60.52 / 59.92 | 48.39 / 132.52 / 111.08 |
+| image_cmyk_icc_jpg | 0.29 / 0.37 / 0.35 | 0.07 / 0.13 / 0.13 | 6.88 / 17.37 / 18.54 | 2.59 / 6.03 / 5.97 |
+| cjk_unijis_utf16_h | 0.26 / 0.38 / 0.29 | 0.10 / 0.30 / 0.20 | 8.54 / 14.62 / 14.51 | 3.90 / 6.03 / 5.80 |
+
+`pdftext` reads no text from the encrypted files ("—"). Files with no embedded fonts (the encrypted ones, `cropbox_rotate_2page`,
+`image_cmyk_icc_jpg`) still open 2-5x slower on wasm32 than with `pdftext`, so the cold gap that remains sits in module
+start-up and the syntax layer, not in font programs.
