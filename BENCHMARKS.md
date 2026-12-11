@@ -251,19 +251,19 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `effect` | v0.1.1 W1 有界队列乒乓（cap = 16，Linux x86_64） | 50,000 msgs | 6.038 ms | **4.771 ms** (Go) / 56.569 ms (Node) | 0.79x (vs Go) · **9.37x** (vs Node) | 2.05 MiB | **1.86** / 55.86 MiB (Go / Node) |
 | `effect` | v0.1.1 W2 虚拟时钟定时器调度（Pion 为完整结构化纤程，基线为裸最小堆，见明细；Linux x86_64） | 20,000 timers | 35.448 ms | **9.520 ms** (Go) / 63.760 ms (Node) | 0.27x (vs Go) · **1.80x** (vs Node) | 9.91 MiB | **3.36** / 57.27 MiB (Go / Node) |
 | `effect` | v0.1.1 W3 结构化扇出汇合（2,500 × 4，Linux x86_64） | 10,000 fibers | **9.449 ms** | 10.673 ms (Go) / 64.142 ms (Node) | **1.13x** (vs Go) · **6.79x** (vs Node) | **1.84 MiB** | 2.49 / 50.10 MiB (Go / Node) |
-| `crypto` | SHA-256 流式哈希 | 16 MiB | 94.222 ms | 17.716 ms (Go) | 0.19x | **1.84 MiB** | 5.02 MiB |
+| `crypto` | SHA-256 流式哈希（v0.8.2，Linux x86_64） | 16 MiB | 133.407 ms (125.76 MB/s) | 55.297 ms (Go `go1.26.0`) | 0.41x | **1.75 MiB** | 3.50 MiB |
 | `crypto` | SHA-512 流式哈希 | 16 MiB | 63.312 ms | 21.785 ms (Go) | 0.34x | **1.84 MiB** | 5.05 MiB |
-| `crypto` | HMAC-SHA256 | 50,000 × 256 B | 140.606 ms | 32.078 ms (Go) | 0.23x | **1.80 MiB** | 11.41 MiB |
+| `crypto` | HMAC-SHA256（v0.8.2，Linux x86_64） | 50,000 × 256 B | 210.038 ms (4,200.77 ns/op) | 118.446 ms (Go `go1.26.0`) | 0.56x | **1.75 MiB** | 9.00 MiB |
 | `crypto` | Ed25519 签名 + 验签 | 200 + 200 ops | 60.823 ms | 24.094 ms (Go) | 0.40x | **1.89 MiB** | 5.03 MiB |
 | `crypto` | X25519 密钥交换 | 200 次 | 30.242 ms | 28.051 ms (Go) | 0.93x | **1.83 MiB** | 4.95 MiB |
-| `crypto` | HKDF-SHA256 | 20,000 × 64 B | 102.889 ms | 31.297 ms (Go) | 0.30x | **1.83 MiB** | 12.28 MiB |
+| `crypto` | HKDF-SHA256（v0.8.2，Linux x86_64） | 20,000 × 64 B | 152.592 ms (7,629.59 ns/op) | 99.076 ms (Go `go1.26.0`) | 0.65x | **1.75 MiB** | 9.41 MiB |
 | `crypto` | ChaCha20-Poly1305 加密 + 解密 | 4 MiB | 73.418 ms | 20.921 ms (Go) | 0.28x | **2.05 MiB** | 10.80 MiB |
 | `crypto` | AES-256-GCM 加密 + 解密（v0.3.0） | 1,000 × 64 KiB | 2,033.434 ms (64.46 MB/s) | 55.673 ms (Go) | 0.03x | **2.05 MiB** | 14.75 MiB |
 | `crypto` | AES-256-GCM 小包加密 + 解密（v0.3.0） | 150,000 × 256 B | 2,315.511 ms (7.72 µs/op) | 46.906 ms (Go) | 0.02x | **1.88 MiB** | 11.84 MiB |
 | `crypto` | NIST P-256 ES256 签名 + 验签 | 50 + 50 ops | 121.651 ms | 14.271 ms (Go) | 0.12x | **1.97 MiB** | 5.81 MiB |
 | `crypto` | NIST P-256 ECDH（v0.3.0） | 2,000 次 | 1,402.492 ms (701.25 µs/op) | 69.888 ms (Go) | 0.05x | **1.89 MiB** | 7.09 MiB |
 | `crypto` | NIST P-256 公钥校验（v0.3.0，非压缩 + 压缩） | 20,000 + 20,000 | 828.830 ms (20.72 µs/op) | 81.086 ms (Go) | 0.10x | **1.81 MiB** | 11.11 MiB |
-| `crypto` | PBKDF2-HMAC-SHA256（v0.4.0，500,000 次迭代，32 B） | 500,000 iters | 251.241 ms (502.48 ns/op) | 51.484 ms (Go `x/crypto`) | 0.20x | **1.78 MiB** | 4.95 MiB |
+| `crypto` | PBKDF2-HMAC-SHA256（v0.8.2，500,000 次迭代，32 B，Linux x86_64） | 500,000 iters | 313.452 ms (626.90 ns/op) | 290.726 ms (Go `x/crypto`) | 0.93x | **1.88 MiB** | 3.25 MiB |
 | `crypto` | scrypt `N=16384, r=8, p=1`（v0.4.0，32 B × 4） | 4 次 | 130.075 ms (32.52 ms/op) | 80.441 ms (Go `x/crypto`) | 0.62x | **33.78 MiB** | 39.81 MiB |
 | `crypto` | ristretto255 CPace 形一轮（v0.8.0，Linux x86_64） | 200 次 | 91.789 ms (458.94 µs/op) | 21.300 ms (Go `gtank/ristretto255`) | 0.23x | **2.31 MiB** | 6.96 MiB |
 | `brotli` | v0.1.1 Web HTML/CSS/JS/JSON 解压（2 MiB q6 × 10，Linux x86_64） | 20 MiB | 43.789 ms | 37.679 ms (`rust_brotli`) / **27.192 ms** (`c_brotlidec`) | 0.86x (vs Rust) · 0.62x (vs C) | — | — |
@@ -2155,6 +2155,15 @@ v0.6.9 定向基准（`Linux x86_64`，`AFK-surf/pion@89eaafa` `--release` vs Go
 | Workload | Pion Median / Peak RSS | Go Median / Peak RSS | Pion 吞吐 / 单次 | Pion vs Go |
 | --- | ---: | ---: | ---: | ---: |
 | NIST P-384 ECDH（200 次密钥交换，v0.6.9） | 3,068.959 ms / 2.00 MiB | 458.561 ms / 3.82 MiB | 15.34 ms/op | 0.15x |
+
+v0.8.2 SHA-256 压缩核优化（`Linux x86_64`，Intel Xeon 2.20 GHz 12 vCPU，`AFK-surf/pion@74d248d3` `--release` vs Go `go1.26.0` + `golang.org/x/crypto v0.58.0`；`scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替，全部 4 项 stdout SHA-256 逐字节一致，4 模 `wasm_smoke` SHA-256 维持 `5ceb5568add18dc2d9368e2d3a53517d5d154b8481e954c6088fbb67e7833550` 不变）。`sha256_compress_w` 改用 16 字滚动局部窗口 + 16 轮循环体 × 4 + 3 运算 `Ch` / 4 运算 `Maj`（`+2,964 B`；未做 64 轮全展开以避开 +15.4 KB 膨胀），并删除仅在 `U_1` 冷路径调用一次的 `sha256_compress_32b`（`−11,118 B`，`U_1` 就地复用 `inner_st` 零堆分配），`pbkdf2_hmac_sha256` 的 `U_2..U_iterations` 内联热循环保留不动（实测改调共用版会使 PBKDF2 降速至 0.73×，故 PBKDF2 内循环未受益于 v16）。以 `pionc build --release --no-main --emit-obj` 编译 `packages/crypto`，按 `size -A` 累加 `.text` + `.text.*` 为 `420,395 → 412,959 B`（净减 **7,436 B / −1.77%**；GNU `size -B` 的 `text` 列为 `443,338 → 435,902 B`，含 `.rodata` 22,943 B）：
+
+| Workload | Pion v0.8.1 (med / min / p95) | Pion v0.8.2 (med / min / p95, Peak RSS) | Go (med / min / p95, Peak RSS) | v0.8.2 vs v0.8.1 | v0.8.2 vs Go |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SHA-256（16 MiB 流式） | 170.195 / 169.491 / 172.591 ms | 133.407 / 132.836 / 137.454 ms (1.75 MiB) | 55.297 / 54.912 / 56.702 ms (3.50 MiB) | **1.28x** | 0.41x |
+| HMAC-SHA256（50,000 × 256 B） | 268.233 / 267.541 / 271.102 ms | 210.038 / 209.909 / 212.181 ms (1.75 MiB) | 118.446 / 118.186 / 118.778 ms (9.00 MiB) | **1.28x** | 0.56x |
+| HKDF-SHA256（20,000 × 64 B） | 183.601 / 182.789 / 184.632 ms | 152.592 / 151.768 / 155.373 ms (1.75 MiB) | 99.076 / 97.755 / 99.305 ms (9.41 MiB) | **1.20x** | 0.65x |
+| PBKDF2-HMAC-SHA256（500,000 次，32 B） | 325.450 / 325.119 / 326.351 ms | 313.452 / 313.281 / 313.678 ms (1.88 MiB) | 290.726 / 289.927 / 292.592 ms (3.25 MiB) | **1.04x** | 0.93x |
 
 v0.8.0 ristretto255（`Linux x86_64`，AMD Ryzen 7 PRO 8845HS 共享负载机，`AFK-surf/pion@ce0d4ed`（CI `PION_REV`）`--release` vs Go `go1.26.0` + [`github.com/gtank/ristretto255`](https://github.com/gtank/ristretto255) `v0.2.0`（`filippo.io/edwards25519` `v1.1.0`，RFC 9380 `expand_message_xmd` 为手写等价实现）；`scripts/bench_compare.py --warmup 2 --rounds 10` 严格交替，stdout SHA-256 `91f5186b779fcb69d1f998fd87be291a8db4bcc7d8cceb80ea01ada327c38bc1` 全轮一致）。一次操作为一轮 CPace 形计算：`hash_to_ristretto255` + `scalar_reduce_64` + 常量时间 `[k]P` + `[k]B` + `encode` + `decode` + `add` + 两次 `encode`：
 
