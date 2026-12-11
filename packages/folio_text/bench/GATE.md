@@ -314,3 +314,67 @@ The standalone text modules measured 110,894 B raw and 35,524 B Brotli-11 for `p
 candidate is 410 B smaller raw and 475 B larger Brotli-11 than the Folio base. The integrated web bundle
 size in Track BN above comes from the earlier product build. The candidate's integrated size still needs
 measurement against the 100 KB Brotli budget.
+
+## W4 Track BR: `TextSink` direct selection path, `selection.pion` hot path, and `stillfail_web.wasm` size
+
+Measured at R2 commit `dfe6d6fb` against merge base `AFK-surf/pion-packages` `main@92a8a387` (and historical
+`main@37576d44` / `AFK-surf/invar` `pdftext@9616c33d`) with Pion `5b57c979` and Binaryen 125 (`-Oz`) on `l4es`
+(x86-64 Linux, single core `taskset -c 1`, Node v24.22.0).
+
+### Integrated `stillfail_web.wasm` marginal delta (`AFK-surf/monoid@703641becc`)
+
+Built with `monoid`'s pinned Pion toolchain (`267d18c8`) and Binaryen 125 `-Oz`, compressed with `gzip -9 -n` and
+`brotli -q 11` CLI:
+
+| `stillfail_web.wasm` | Raw | `gzip -9 -n` | `brotli -q 11` |
+|---|---:|---:|---:|
+| `invar/pdftext` (as shipped) | 15,941,376 B | 5,090,772 B | 3,641,941 B |
+| `folio_text` (`main@37576d44`) | 16,322,053 B (+371.75 KB, +2.39%) | 5,230,494 B (+136.45 KB, +2.74%) | 3,739,885 B (+95.65 KB, +2.69%) |
+| `folio_text` (Track BR R2 `dfe6d6fb`) | 16,312,520 B (+362.45 KB, +2.33%) | 5,227,808 B (+133.82 KB, +2.69%) | 3,736,472 B (+94,531 B / +92.32 KiB, +2.60%) |
+
+Both `main@37576d44` (`+95.65 KB`) and Track BR R2 `dfe6d6fb` (`+94,531 B` / `+92.32 KiB`, `-3.33 KiB` vs
+`37576d44`) stay within the `+100 KB` Brotli-11 budget.
+
+### Standalone module and worker sizes (`pion@5b57c979` + Binaryen 125 `-Oz`)
+
+Measured at merge base `main@92a8a387` vs Track BR R2 `dfe6d6fb` with `gzip -9 -n` and `brotli -q 11` CLI
+(`pdf-worker.wasm` built via official `packages/folio/worker/build.sh`):
+
+| Artifact | Base (`main@92a8a387`) raw / `gzip -9 -n` / `brotli -q 11` | Track BR R2 (`dfe6d6fb`) raw / `gzip -9 -n` / `brotli -q 11` |
+|---|---|---|
+| `gate/wasm` (`folio_text`) | 444,819 B / 165,207 B / 131,918 B | 435,667 B (-9,152 B) / 162,054 B / 129,503 B (-2,415 B) |
+| `gate/wasm_cmaps` (`text_options()`) | 990,865 B / 510,110 B / 436,483 B | 966,352 B (-24,513 B) / 495,148 B / 427,149 B (-9,334 B) |
+| `pdf-worker.wasm` (`worker/build.sh`) | 2,069,921 B / 1,053,440 B / 913,702 B | 2,070,394 B (+473 B) / 1,053,520 B (+80 B) / 914,643 B (+941 B) |
+
+Note: `pdf-worker.wasm` has a small net increase vs `main@92a8a387` (`+473 B` raw / `+80 B` `gzip -9 -n` /
+`+941 B` `brotli -q 11`, not `-316 B`); historical `main@37576d44` measured `2,070,179 B` / `1,053,477 B` /
+`914,069 B`.
+
+### Changes
+
+- `folio_interpret`: add `TextSink` + `interpret_page_text_sink` and dispatch `Tj`/`TJ` behind an internal
+  `TextDriver` trait object (`DeviceTextDriver` / `GlyphSinkDriver` / `TextSinkDriver`), so builds that use only
+  one mode (`pdf-worker.wasm` or `stillfail_web.wasm`) dead-strip the other modes. Under `interpret_page_text_sink`,
+  no `PageSource` offset scan, `GlyphCode`, `PositionedGlyph`, `GlyphRun`, image/shading/marked-content events, or
+  form clip/group events are created.
+- `folio_text`: route `page_view` / `Doc::page` through `SelSink` implementing `TextSink` (projecting `bounds`
+  directly to `SelGlyph` without `quad` or `advance`/`hypot`), add an ASCII fast path in `plain_text`, merge
+  `placed` into one pass without an intermediate `sorted` array, and replace closure-based merge sorts in
+  `selection.pion` with direct key-array merge sorts.
+- `gate/wasm_cmaps/src/main.pion`: switch from `folio_cmaps::font_options(None)` to `folio_cmaps::text_options()`.
+
+### Verification and timing (`l4es` single core `taskset -c 1`)
+
+- All six affected packages (`folio_syntax`, `folio_font`, `folio_cmaps`, `folio_interpret`, `folio_text`,
+  `folio_text/options_test`) pass `pionc test` on both Native and Wasm32, plus `scripts/test_folio_checks.py` and
+  `packages/folio_text/bench/tests/test_bench_scripts.py`.
+- Selection output is byte-identical on **376/376** PDFs (56 manifest + 1 CJK sample + 319 hayro custom).
+- Render output matches **839/839** rows (**201/201** production worker rows against frozen `wasm32-simd128.tsv`
+  and **638/638** Native custom first-page rows at 256/1024 px); `pdf-worker.wasm` passes ABI v1 checks and 10-page
+  steady-frame timing is `0.9751x` (open `1.1350x`, cold `1.0559x`, within L4ES paravirtual jitter).
+- Warm `Doc::page()` geomean across the 10 unencrypted PDFs: **0.833x (-16.7%) Native** and **0.869x (-13.1%) Wasm32**
+  (e.g. `font_type1_10` 8.78 -> 4.81 ms Native / 16.43 -> 12.89 ms Wasm32; `font_truetype_7` 14.73 -> 9.97 ms Native /
+  31.08 -> 22.03 ms Wasm32; `font_cid_2` 2.50 -> 1.59 ms Wasm32).
+- 3-way fresh-process paired benchmark (`pdftext` / Folio base `37576d44` / Track BR, 9 Native rounds, 5 Wasm32 rounds):
+  - Native cold first (all 13): **0.865x vs `pdftext`**, **0.754x vs Folio base (-24.6%)**; unencrypted 10: **0.713x vs `pdftext`**, **0.717x vs Folio base**; up to 8 pages (unencrypted 10): **1.250x vs `pdftext`**, **0.713x vs Folio base (-28.7%)**.
+  - Wasm32 cold first (all 13): **4.076x vs `pdftext`**, **0.982x vs Folio base** (2-way paired run: **0.804x** all 13, **0.746x** unencrypted 10, **0.693x** 8-page unencrypted; heavy-page speedups consistent at `0.58–0.85x` across both runs).
