@@ -220,8 +220,8 @@ Both official workers passed the ABI v1 tests. Sizes are from `worker/build.sh` 
 |---|---:|---:|---:|
 | Base | 2,067,846 B | 1,052,195 B | 913,135 B |
 | Candidate | 2,067,964 B (+118 B, +0.006%) | 1,052,411 B (+216 B, +0.021%) | 913,384 B (+249 B, +0.027%) |
-| `main@37576d44` (pre-#221) | 2,070,179 B | 1,053,493 B | 914,069 B |
-| `#221` (`d.data()` font key) | 2,069,921 B (-258 B, -0.012%) | 1,053,440 B (-53 B, -0.005%) | 913,702 B (-367 B, -0.040%) |
+| `main@37576d44` (pre-#221) | 2,070,179 B | 1,053,477 B | 914,069 B |
+| `#221` (`d.data()` font key) | 2,069,921 B (-258 B, -0.012%) | 1,053,440 B (-37 B, -0.004%) | 913,702 B (-367 B, -0.040%) |
 
 Worker timing used Node 22.23.5 on Linux x86-64, pinned to one CPU, with 10 manifest pages at 1024 px.
 After one discarded round, each worker ran in eight fresh alternating processes per page. The cold and steady
