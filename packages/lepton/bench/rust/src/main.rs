@@ -61,6 +61,31 @@ fn gen_corpus(out_dir: &Path) -> io::Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{e:?}")))?;
     fs::write(out_dir.join("photo_512_prog.jpg"), &prog_buf)?;
 
+    // 3. Large 1024x1024 baseline + progressive (> 125 KB => triggers multi-thread partitions in lepton_jpeg)
+    let w1024: u16 = 1024;
+    let h1024: u16 = 1024;
+    let rgb1024 = generate_rgb_photo(w1024 as usize, h1024 as usize);
+    let mut base1024 = Vec::new();
+    let enc_b1024 = Encoder::new(&mut base1024, 90);
+    enc_b1024
+        .encode(&rgb1024, w1024, h1024, ColorType::Rgb)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{e:?}")))?;
+    fs::write(out_dir.join("photo_1024_base.jpg"), &base1024)?;
+
+    let mut luma1024 = Vec::with_capacity((w1024 as usize) * (h1024 as usize));
+    for chunk in rgb1024.chunks_exact(3) {
+        let y = ((77u32 * chunk[0] as u32 + 150u32 * chunk[1] as u32 + 29u32 * chunk[2] as u32) >> 8)
+            as u8;
+        luma1024.push(y);
+    }
+    let mut prog1024 = Vec::new();
+    let mut enc_p1024 = Encoder::new(&mut prog1024, 90);
+    enc_p1024.set_progressive(true);
+    enc_p1024
+        .encode(&luma1024, w1024, h1024, ColorType::Luma)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{e:?}")))?;
+    fs::write(out_dir.join("photo_1024_prog.jpg"), &prog1024)?;
+
     Ok(())
 }
 

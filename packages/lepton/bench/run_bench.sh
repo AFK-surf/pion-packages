@@ -102,6 +102,28 @@ verify_cross "Rust->Pion Baseline 512x512 (SOF0)" "$BIN_DIR/pion_lepton_bench de
 verify_cross "Pion->Rust Progressive 512x512 (SOF2)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_prog.lep 1" "$PROG_SHA"
 verify_cross "Rust->Pion Progressive 512x512 (SOF2)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_prog.lep 1" "$PROG_SHA"
 
+# Multi-partition (num_threads >= 2) >125 KB 1024x1024 baseline & progressive interop
+BASE1024_JPG="$DATA_DIR/photo_1024_base.jpg"
+PROG1024_JPG="$DATA_DIR/photo_1024_prog.jpg"
+BASE1024_SHA=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$BASE1024_JPG")
+PROG1024_SHA=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PROG1024_JPG")
+"$BIN_DIR/rust_lepton_bench" roundtrip "$BASE1024_JPG" 1 "$DATA_DIR/rust_1024_base.lep" > /dev/null
+"$BIN_DIR/pion_lepton_bench" roundtrip "$BASE1024_JPG" 1 "$DATA_DIR/pion_1024_base.lep" > /dev/null
+"$BIN_DIR/rust_lepton_bench" roundtrip "$PROG1024_JPG" 1 "$DATA_DIR/rust_1024_prog.lep" > /dev/null
+"$BIN_DIR/pion_lepton_bench" roundtrip "$PROG1024_JPG" 1 "$DATA_DIR/pion_1024_prog.lep" > /dev/null
+python3 - "$DATA_DIR/rust_1024_base.lep" "$DATA_DIR/rust_1024_prog.lep" <<'PY'
+import sys
+b_base = open(sys.argv[1], "rb").read()
+b_prog = open(sys.argv[2], "rb").read()
+print(f"  [INFO] rust_1024_base.lep: size={len(b_base)} B num_threads={b_base[4]}")
+print(f"  [INFO] rust_1024_prog.lep: size={len(b_prog)} B num_threads={b_prog[4]}")
+assert b_base[4] >= 2, f"expected multi-partition num_threads >= 2 for baseline 1024x1024, got {b_base[4]}"
+PY
+verify_cross "Pion->Rust Baseline 1024x1024 (SOF0)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_1024_base.lep 1" "$BASE1024_SHA"
+verify_cross "Rust->Pion Baseline 1024x1024 (SOF0, multi-thread)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_1024_base.lep 1" "$BASE1024_SHA"
+verify_cross "Pion->Rust Progressive 1024x1024 (SOF2)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_1024_prog.lep 1" "$PROG1024_SHA"
+verify_cross "Rust->Pion Progressive 1024x1024 (SOF2, multi-thread)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_1024_prog.lep 1" "$PROG1024_SHA"
+
 echo ""
 echo "=== Compressed Sizes Summary ==="
 PION_BASE_LEN=$(wc -c < "$DATA_DIR/pion_base.lep" | tr -d ' ')
