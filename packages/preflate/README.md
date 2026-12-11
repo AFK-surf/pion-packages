@@ -1,4 +1,4 @@
-# `preflate` (`v0.1.0`)
+# `preflate` (`v0.1.1`)
 
 Pure-Pion bit-exact **RFC 1951 DEFLATE** stream analyzer and reconstructor, **1:1 wire-compatible with Rust [`preflate-rs`](https://crates.io/crates/preflate-rs) `0.7.6`** (`bitcode 0.6` `ReconstructionData` + VP8/CABAC adaptive arithmetic correction stream). Zero `extern "C"`, zero `World` dependency, and full Native + Wasm32 support. Only depends on in-repo [`flate`](../flate).
 
@@ -15,7 +15,7 @@ Given `(corrections, plain)`, `reencode` deterministically reconstructs the **ex
   - Dynamic Huffman edge cases including `HDIST=32`, 15-bit tree depth boundaries, and RLE code-length repeats.
 - **1:1 `preflate-rs 0.7.6` Wire Compatibility**:
   - Exact `bitcode 0.6` encoding/decoding of `ReconstructionData` (`TokenPredictorParameters` + `Vec<u8>` CABAC corrections).
-  - Exact VP8/CABAC adaptive arithmetic coder (`cabac 0.7` `VP8Reader` / `VP8Writer`) and `Model` / `TokenPredictor` / `TreePredictor` / `HashChain` (`Zlib`, `MiniZFast`, `Libdeflate4`, `Libdeflate4Fast`, `ZlibNG`, `RandomVector`, `Crc32cHash`).
+  - Exact VP8/CABAC adaptive arithmetic coder (`cabac 0.15` `VP8Reader` / `VP8Writer`) and `Model` / `TokenPredictor` / `TreePredictor` / `HashChain` (`Zlib`, `MiniZFast`, `Libdeflate4`, `Libdeflate4Fast`, `ZlibNG`, `RandomVector`, `Crc32cHash`).
 - **Security & Decompression-Bomb Limits**:
   - `analyze_limited(deflate, plain_limit)` enforces `plain_limit` incrementally via subtraction checks without preallocating untrusted sizes (`plain_limit < 0` is rejected immediately).
   - Strict validation of decoded `TokenPredictorParameters`, `bitcode` bounds, dynamic Huffman Kraft legality, empty-block bounds, and `BFINAL` / plain-length end-of-stream consistency.
