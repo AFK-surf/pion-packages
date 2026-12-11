@@ -6,8 +6,31 @@ use std::process;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: preflate_bench_rust <deflate_file> <iters> [stats_path]");
+        eprintln!("usage: preflate_bench_rust <deflate_file> <iters> [stats_path] [corr_out] | --reencode <corr_file> <plain_file>");
         process::exit(1);
+    }
+    if args[1] == "--reencode" {
+        if args.len() < 4 {
+            eprintln!("usage: preflate_bench_rust --reencode <corr_file> <plain_file>");
+            process::exit(1);
+        }
+        let corr = fs::read(&args[2]).unwrap_or_else(|e| {
+            eprintln!("failed to read {}: {}", args[2], e);
+            process::exit(1);
+        });
+        let plain = fs::read(&args[3]).unwrap_or_else(|e| {
+            eprintln!("failed to read {}: {}", args[3], e);
+            process::exit(1);
+        });
+        let rebuilt = preflate_rs::recreate_whole_deflate_stream(&plain, &corr).unwrap_or_else(|e| {
+            eprintln!("reencode error: {}", e);
+            process::exit(3);
+        });
+        if let Err(e) = io::stdout().write_all(&rebuilt) {
+            eprintln!("failed to write stdout: {}", e);
+            process::exit(4);
+        }
+        return;
     }
     let path = &args[1];
     let iters: usize = match args[2].parse() {
@@ -32,6 +55,7 @@ fn main() {
     };
 
     let mut last_rebuilt = Vec::new();
+    let mut last_corr = Vec::new();
     let mut last_corr_len = 0usize;
     let mut last_plain_len = 0usize;
 
@@ -56,6 +80,7 @@ fn main() {
         };
         last_corr_len = analysis.corrections.len();
         last_plain_len = plain_text.text().len();
+        last_corr = analysis.corrections;
         last_rebuilt = rebuilt;
     }
 
@@ -67,6 +92,9 @@ fn main() {
             last_corr_len
         );
         let _ = fs::write(stats_path, stats);
+    }
+    if let Some(corr_out) = args.get(4) {
+        let _ = fs::write(corr_out, &last_corr);
     }
     if let Err(e) = io::stdout().write_all(&last_rebuilt) {
         eprintln!("failed to write stdout: {}", e);
