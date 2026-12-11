@@ -85,6 +85,77 @@ python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --md-out "$OUT_DIR/bench_base_dec.md" --json-out "$OUT_DIR/bench_base_dec.json"
 
 echo ""
+echo "=== Cross-Language Wire Interop (Pion <-> Rust lepton_jpeg 0.5.8) ==="
+verify_cross() {
+  label="$1"
+  cmd="$2"
+  expect="$3"
+  got=$(sh -c "$cmd" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  if [ "$got" != "$expect" ]; then
+    echo "FAIL: $label SHA-256 mismatch: got=$got expect=$expect" >&2
+    exit 1
+  fi
+  echo "  [PASS] $label sha256=$got"
+}
+verify_cross "Pion->Rust Baseline 512x512 (SOF0)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_base.lep 1" "$BASE_SHA"
+verify_cross "Rust->Pion Baseline 512x512 (SOF0)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_base.lep 1" "$BASE_SHA"
+verify_cross "Pion->Rust Progressive 512x512 (SOF2)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_prog.lep 1" "$PROG_SHA"
+verify_cross "Rust->Pion Progressive 512x512 (SOF2)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_prog.lep 1" "$PROG_SHA"
+
+# Multi-partition (HH >= 2) >125 KB 1024x1024 baseline & 1536x1536 progressive interop
+BASE1024_JPG="$DATA_DIR/photo_1024_base.jpg"
+PROG1536_JPG="$DATA_DIR/photo_1536_prog.jpg"
+BASE1024_SHA=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$BASE1024_JPG")
+PROG1536_SHA=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PROG1536_JPG")
+"$BIN_DIR/rust_lepton_bench" roundtrip "$BASE1024_JPG" 1 "$DATA_DIR/rust_1024_base.lep" > /dev/null
+"$BIN_DIR/pion_lepton_bench" roundtrip "$BASE1024_JPG" 1 "$DATA_DIR/pion_1024_base.lep" > /dev/null
+"$BIN_DIR/rust_lepton_bench" roundtrip "$PROG1536_JPG" 1 "$DATA_DIR/rust_1536_prog.lep" > /dev/null
+"$BIN_DIR/pion_lepton_bench" roundtrip "$PROG1536_JPG" 1 "$DATA_DIR/pion_1536_prog.lep" > /dev/null
+python3 - "$DATA_DIR/rust_1024_base.lep" "$DATA_DIR/rust_1536_prog.lep" <<'PY'
+import struct, sys, zlib
+
+def parse_hh_count(path):
+    b = open(path, "rb").read()
+    comp_len = struct.unpack_from("<I", b, 24)[0]
+    uhdr = zlib.decompress(b[28:28 + comp_len])
+    assert uhdr[:3] == b"HDR"
+    hdr_len = struct.unpack_from("<I", uhdr, 3)[0]
+    pos = 7 + hdr_len
+    hh_cnt = 0
+    while pos < len(uhdr):
+        m = uhdr[pos:pos + 3]
+        pos += 3
+        if m == b"P0D":
+            pos += 1
+        elif m[:2] == b"HH":
+            hh_cnt = m[2]
+            pos += hh_cnt * 16
+        elif m == b"CRS":
+            cnt = struct.unpack_from("<I", uhdr, pos)[0]
+            pos += 4 + cnt * 4
+        elif m == b"FRS":
+            cnt = struct.unpack_from("<I", uhdr, pos)[0]
+            pos += 4 + cnt
+        elif m == b"GRB":
+            glen = struct.unpack_from("<I", uhdr, pos)[0]
+            pos += 4 + glen
+        elif m == b"EEE":
+            pos += 28
+        else:
+            raise AssertionError(f"unknown marker {m!r}")
+    return len(b), b[4], hh_cnt
+
+for label, p in [("rust_1024_base.lep", sys.argv[1]), ("rust_1536_prog.lep", sys.argv[2])]:
+    sz, nt, hh = parse_hh_count(p)
+    print(f"  [INFO] {label}: size={sz} B hdr_threads={nt} HH_partitions={hh}")
+    assert hh >= 2, f"expected multi-partition HH >= 2 for {label}, got {hh}"
+PY
+verify_cross "Pion->Rust Baseline 1024x1024 (SOF0)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_1024_base.lep 1" "$BASE1024_SHA"
+verify_cross "Rust->Pion Baseline 1024x1024 (SOF0, multi-thread)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_1024_base.lep 1" "$BASE1024_SHA"
+verify_cross "Pion->Rust Progressive 1536x1536 (SOF2)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_1536_prog.lep 1" "$PROG1536_SHA"
+verify_cross "Rust->Pion Progressive 1536x1536 (SOF2, multi-thread)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_1536_prog.lep 1" "$PROG1536_SHA"
+
+echo ""
 echo "=== Compressed Sizes Summary ==="
 PION_BASE_LEN=$(wc -c < "$DATA_DIR/pion_base.lep" | tr -d ' ')
 RUST_BASE_LEN=$(wc -c < "$DATA_DIR/rust_base.lep" | tr -d ' ')
