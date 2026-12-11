@@ -86,22 +86,29 @@ CARGO_TARGET_DIR="$OUT_DIR/rust-target" cargo build --release \
   --manifest-path "$OUT_DIR/rust-proj/Cargo.toml"
 cp "$OUT_DIR/rust-target/release/preflate-bench-rust" "$BIN_DIR/rust_preflate_bench"
 
-echo "==> Checking correction-stream sizes and byte-exact reconstruction against original DEFLATE"
+echo "==> Checking correction-stream sizes and bidirectional Rust <-> Pion cross-reencode against original DEFLATE"
 for LVL in 1 6 9; do
   DEF="$OUT_DIR/corpus_l${LVL}.deflate"
   EXP_SHA=$(cat "$OUT_DIR/corpus_l${LVL}.sha256")
   echo "--- zlib L${LVL} ---"
-  "$BIN_DIR/pion_preflate_bench" "$DEF" 1 "$OUT_DIR/pion_l${LVL}.stats" > "$OUT_DIR/pion_l${LVL}.out"
-  "$BIN_DIR/rust_preflate_bench" "$DEF" 1 "$OUT_DIR/rust_l${LVL}.stats" > "$OUT_DIR/rust_l${LVL}.out"
+  "$BIN_DIR/pion_preflate_bench" "$DEF" 1 "$OUT_DIR/pion_l${LVL}.stats" "$OUT_DIR/pion_l${LVL}.corr" > "$OUT_DIR/pion_l${LVL}.out"
+  "$BIN_DIR/rust_preflate_bench" "$DEF" 1 "$OUT_DIR/rust_l${LVL}.stats" "$OUT_DIR/rust_l${LVL}.corr" > "$OUT_DIR/rust_l${LVL}.out"
+  "$BIN_DIR/pion_preflate_bench" --reencode "$OUT_DIR/rust_l${LVL}.corr" "$OUT_DIR/corpus.txt" > "$OUT_DIR/rust2pion_l${LVL}.out"
+  "$BIN_DIR/rust_preflate_bench" --reencode "$OUT_DIR/pion_l${LVL}.corr" "$OUT_DIR/corpus.txt" > "$OUT_DIR/pion2rust_l${LVL}.out"
   cat "$OUT_DIR/pion_l${LVL}.stats"
   cat "$OUT_DIR/rust_l${LVL}.stats"
-  python3 - "$EXP_SHA" "$OUT_DIR/pion_l${LVL}.out" "$OUT_DIR/rust_l${LVL}.out" <<'PYEOF'
+  python3 - "$EXP_SHA" "$OUT_DIR/pion_l${LVL}.out" "$OUT_DIR/rust_l${LVL}.out" "$OUT_DIR/rust2pion_l${LVL}.out" "$OUT_DIR/pion2rust_l${LVL}.out" <<'PYEOF'
 import hashlib, sys
-exp, p_path, r_path = sys.argv[1], sys.argv[2], sys.argv[3]
-for name, path in [("pion", p_path), ("rust_preflate_rs", r_path)]:
+exp = sys.argv[1]
+for name, path in [
+    ("pion->pion", sys.argv[2]),
+    ("rust->rust", sys.argv[3]),
+    ("rust->pion", sys.argv[4]),
+    ("pion->rust", sys.argv[5]),
+]:
     got = hashlib.sha256(open(path, "rb").read()).hexdigest()
     assert got == exp, f"{name} SHA-256 mismatch: {got} != {exp}"
-print(f"  verified byte-exact match with original DEFLATE: sha256:{exp}")
+print(f"  verified 4-way byte-exact match (pion->pion, rust->rust, rust->pion, pion->rust): sha256:{exp}")
 PYEOF
 done
 
