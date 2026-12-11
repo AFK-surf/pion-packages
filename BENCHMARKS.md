@@ -412,7 +412,7 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `proxy` | W2 SOCKS5 完整双向握手（`UserPass` + `ATYP=0x03`） | 500,000 rounds | 213.555 ms (`427.11 ns/op`) | **39.357 ms** (`go_ref`，内联字节切片) | 0.18x | **1.83 MiB** | 9.20 MiB |
 | `proxy` | W3 HTTP `CONNECT` + 明文正向代理头清洗（Pion 含完整 CL/TE 走私校验） | 100,000 requests | **245.813 ms** (`2458.13 ns/op`) | 382.039 ms (`go_net_http`) | **1.55x** | **1.95 MiB** | 19.59 MiB |
 | `gif` | 静态 512×512 纹理 GIF → RGBA8888（`decode_first_frame` × 60） | 60 MiB RGBA | **84.769 ms**（发布复测） | 90.543 ms (`go_image_gif`) | **1.07x**（包基准 1.10x；Linux 空闲主机 0.73x） | **4.23 MiB** | 11.92 MiB |
-| `gif` | 256×256 × 24 帧动画（4 种 Disposal + 透明）全帧合成 × 30 | 180 MiB RGBA | **66.250 ms**（发布复测） | 78.357 ms (`go_image_gif`) | **1.18x**（包基准 1.15x） | **17.53 MiB** | 21.38 MiB |
+| `gif` | 256×256 × 24 帧动画（4 种 Disposal + 透明）全帧合成 × 30 | 180 MiB RGBA | **66.250 ms**（发布复测） | 78.357 ms (`go_image_gif`) | **1.18x**（包基准 1.15x；Linux 空闲主机 1.03x） | **17.53 MiB** | 21.38 MiB |
 | `webvtt` | 解析 + `plain_text` + 2,000 次时间轴查询（20 × 8,000 cues） | 27,534,460 B | 107.692 ms（发布复测） | 110.258 ms (`go_ref`) / **96.302 ms** (`go_tuned`) | **1.02x**（vs `go_ref`；包基准 1.04x）/ 0.89x（vs `go_tuned`；包基准 0.90x） | **6.70 MiB** | 16.28 / 17.12 MiB |
 | `webp` | v0.2.1 VP8L 无损 512×512 → RGBA8888 × 30（Linux x86_64） | 30 MiB RGBA | 556.76 ms（min 489.32 ms） | **514.53 ms** (`go_x_image_webp`，min 491.09 ms) | 0.92x（min 1.00x） | **5.68 MiB** | 8.84 MiB |
 | `webp` | v0.2.1 VP8 有损 512×512 → RGBA8888 × 30（Linux x86_64） | 30 MiB RGBA | **449.74 ms** | 546.81 ms (`go_x_image_webp`) | **1.22x**（空闲主机复测 0.92x，见上文「独立复测」） | **4.55 MiB** | 8.60 MiB |

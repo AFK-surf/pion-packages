@@ -44,6 +44,8 @@ Measured at release (Wave 21, Apple M5 Max (Darwin arm64), `pionc 0.1.0` self-ho
 
 ## Head-to-Head Benchmark vs Rust `naga` (`=24.0.0`, `--release`)
 
+> **Independent re-measure (2026-12-10)**: **1.15×** against `naga` (878.70 ms vs 1,007.90 ms for 2,800 compiles). The two pipelines are not equal work (naga lowers to an IR and runs its full validator), so neither this figure nor the 1.36× below is a like-for-like speedup. Method: the packages' own `bench/` programs run from `AFK-surf/pion` `scripts/bench-packages.sh` on an idle Linux x86_64 host, 9 interleaved rounds, runs scaled to at least 100 ms; see the root [`BENCHMARKS.md`](../../BENCHMARKS.md), 「独立复测」.
+
 Run via `sh packages/wgsl/bench/run_bench.sh` (`scripts/bench_compare.py --warmup 1 --rounds 5`, strictly interleaved, mandatory SHA-256 stdout match):
 
 Workload: 200 iterations × 3 realistic shaders (PBR Render + Compute Reduction + Particle Simulation = `1,014,000 B` input, `1,400` full parse + validate + MSL/GLSL emit passes).

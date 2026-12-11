@@ -140,6 +140,8 @@ pionc run --target wasm32 --release packages/json5/wasm_smoke
 
 ## Head-to-Head Benchmarks
 
+> **Independent re-measure (2026-12-10)**: against Rust, W1 **1.46×** (343.26 ms vs 500.42 ms), W2 **1.24×**, W3 **1.15×**. The 1.67× / 1.93× / 0.71× below come from runs of 35–200 ms on a loaded host. Method: the packages' own `bench/` programs run from `AFK-surf/pion` `scripts/bench-packages.sh` on an idle Linux x86_64 host, 9 interleaved rounds, runs scaled to at least 100 ms; see the root [`BENCHMARKS.md`](../../BENCHMARKS.md), 「独立复测」.
+
 All benchmarks run via `scripts/bench_compare.py` (`--warmup 1 --rounds 5`, strictly interleaved, **mandatory stdout SHA-256 byte-for-byte verification**) on `Linux x86_64` against:
 - **Rust**: `json5 =1.3.8` + `serde_json =1.0.140` (`preserve_order`) + `json-patch =4.2.0` (`--release`, LTO)
 - **Node.js**: `json5@2.2.3` + `fast-json-patch@3.1.1` (Node v24.22.1)
