@@ -317,31 +317,38 @@ measurement against the 100 KB Brotli budget.
 
 ## W4 Track BR: `TextSink` direct selection path, `selection.pion` hot path, and `stillfail_web.wasm` size
 
-Measured against `AFK-surf/pion-packages` `main@37576d44` and `AFK-surf/invar` `pdftext@9616c33d` with Pion
-`5b57c979` and Binaryen 125 (`-Oz`) on `l4es` (x86-64 Linux, single core `taskset -c 1`, Node v24.22.0).
+Measured at R2 commit `dfe6d6fb` against merge base `AFK-surf/pion-packages` `main@92a8a387` (and historical
+`main@37576d44` / `AFK-surf/invar` `pdftext@9616c33d`) with Pion `5b57c979` and Binaryen 125 (`-Oz`) on `l4es`
+(x86-64 Linux, single core `taskset -c 1`, Node v24.22.0).
 
 ### Integrated `stillfail_web.wasm` marginal delta (`AFK-surf/monoid@703641becc`)
 
-Built with `monoid`'s pinned Pion toolchain (`267d18c8`) and Binaryen 125 `-Oz` (`gzip -9 -n`, `brotli -q 11`):
+Built with `monoid`'s pinned Pion toolchain (`267d18c8`) and Binaryen 125 `-Oz`, compressed with `gzip -9 -n` and
+`brotli -q 11` CLI:
 
-| `stillfail_web.wasm` | Raw | gzip -9 -n | Brotli -11 |
+| `stillfail_web.wasm` | Raw | `gzip -9 -n` | `brotli -q 11` |
 |---|---:|---:|---:|
 | `invar/pdftext` (as shipped) | 15,941,376 B | 5,090,772 B | 3,641,941 B |
 | `folio_text` (`main@37576d44`) | 16,322,053 B (+371.75 KB, +2.39%) | 5,230,494 B (+136.45 KB, +2.74%) | 3,739,885 B (+95.65 KB, +2.69%) |
-| `folio_text` (Track BR) | 16,306,427 B (+356.50 KB, +2.29%) | 5,224,664 B (+130.75 KB, +2.63%) | 3,734,432 B (+90.32 KB, +2.54%) |
+| `folio_text` (Track BR R2 `dfe6d6fb`) | 16,312,520 B (+362.45 KB, +2.33%) | 5,227,808 B (+133.82 KB, +2.69%) | 3,736,472 B (+94,531 B / +92.32 KiB, +2.60%) |
 
-Both `main@37576d44` (`+95.65 KB`) and Track BR (`+90.32 KB`, `-5.33 KB` vs `37576d44`) stay within the `+100 KB`
-Brotli-11 budget.
+Both `main@37576d44` (`+95.65 KB`) and Track BR R2 `dfe6d6fb` (`+94,531 B` / `+92.32 KiB`, `-3.33 KiB` vs
+`37576d44`) stay within the `+100 KB` Brotli-11 budget.
 
-### Standalone module and worker sizes (Binaryen 125 `-Oz`)
+### Standalone module and worker sizes (`pion@5b57c979` + Binaryen 125 `-Oz`)
 
-| Artifact | Base (`main@37576d44`) raw / gzip -9 -n / Brotli -11 | Track BR raw / gzip -9 -n / Brotli -11 |
+Measured at merge base `main@92a8a387` vs Track BR R2 `dfe6d6fb` with `gzip -9 -n` and `brotli -q 11` CLI
+(`pdf-worker.wasm` built via official `packages/folio/worker/build.sh`):
+
+| Artifact | Base (`main@92a8a387`) raw / `gzip -9 -n` / `brotli -q 11` | Track BR R2 (`dfe6d6fb`) raw / `gzip -9 -n` / `brotli -q 11` |
 |---|---|---|
-| `gate/wasm` (`folio_text`) | 442,609 B / — / 131,425 B | 429,867 B (-12.7 KB) / 162,821 B / 130,892 B (-0.5 KB) |
-| `gate/wasm_cmaps` (`text_options()`) | 982,621 B / 509,966 B* / 437,921 B | 958,359 B (-24.3 KB) / 496,263 B / 428,524 B (-9.4 KB) |
-| `pdf-worker.wasm` | 2,070,179 B / 1,053,477 B / 914,069 B | 2,070,652 B (+473 B) / 1,053,620 B / 913,753 B (-316 B) |
+| `gate/wasm` (`folio_text`) | 444,819 B / 165,207 B / 131,918 B | 435,667 B (-9,152 B) / 162,054 B / 129,503 B (-2,415 B) |
+| `gate/wasm_cmaps` (`text_options()`) | 990,865 B / 510,110 B / 436,483 B | 966,352 B (-24,513 B) / 495,148 B / 427,149 B (-9,334 B) |
+| `pdf-worker.wasm` (`worker/build.sh`) | 2,069,921 B / 1,053,440 B / 913,702 B | 2,070,394 B (+473 B) / 1,053,520 B (+80 B) / 914,643 B (+941 B) |
 
-(\*`gzip -9` without `-n` on the marked cells.)
+Note: `pdf-worker.wasm` has a small net increase vs `main@92a8a387` (`+473 B` raw / `+80 B` `gzip -9 -n` /
+`+941 B` `brotli -q 11`, not `-316 B`); historical `main@37576d44` measured `2,070,179 B` / `1,053,477 B` /
+`914,069 B`.
 
 ### Changes
 
