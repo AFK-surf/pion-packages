@@ -9,7 +9,7 @@ This directory archives the reproducible W0 baseline closure artifacts generated
 
 ## Folio W4 Track BS Quiet M5 Max Report (`main@37576d44`, `pion@5b57c979`)
 
-- [Track BS M5 Max report](./w4-track-bs-37576d44-mac-gate.md) re-measures the Native `-O3` 46+1 matrix and the nine-cell profile on a quiet Apple M5 Max (load1 4.15–5.10, CPU÷wall ≥ 0.976). All 46 is 1.0208× [1.0092, 1.0324], with 18/46 cells at UB95 ≤ 1.00×, so M5 Max parity is not reached. Exact 34 is 1.0039× [0.9924, 1.0155], level with Rust. A replicate run gave 1.0081× and 0.9900×. The raw samples are in [`AFK-surf/folio-corpus`](https://github.com/AFK-surf/folio-corpus/pull/2) (+0 B fixtures).
+- [Track BS M5 Max report](./w4-track-bs-37576d44-mac-gate.md) re-measures the Native `-O3` 46+1 matrix and the nine-cell profile on a quiet Apple M5 Max (load1 4.15–5.10, CPU÷wall ≥ 0.976). All 46 is 1.0208× [1.0092, 1.0324], with 18/46 cells at UB95 ≤ 1.00×, so M5 Max parity is not reached. Exact 34 is 1.0039× [0.9924, 1.0155]: no significant difference from Rust (both runs' two-sided 95% intervals contain 1.00×; primary one-sided UB95 1.0128). A replicate run gave 1.0081× and 0.9900×. The raw samples are in [`AFK-surf/folio-corpus`](https://github.com/AFK-surf/folio-corpus/commit/d4443748819c55c7d01d77bdb62b19dc2335b213) ([#2](https://github.com/AFK-surf/folio-corpus/pull/2), +0 B fixtures).
 
 ## Folio W4 Track BO Gate Report (`main@ad4975b3`, `pion@5b57c979`)
 

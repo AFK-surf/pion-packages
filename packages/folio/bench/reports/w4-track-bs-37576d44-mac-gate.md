@@ -4,7 +4,7 @@ Measured `AFK-surf/pion-packages@37576d44f5ff02dc02a08cd4cecbcdd7f2328875`, whic
 
 ## Method
 
-Track BO's replay scripts ran unchanged (`native.py`, `aggregate.py`, `profile.py` from the replay archive `9095cc8c…` in the [private corpus archive](https://github.com/AFK-surf/folio-corpus)). Pion was bootstrapped from its checked-in seed. `folio-cli` was built with `pionc build --release`. Each engine rendered five times per process: one warmup round, then five measured rounds, alternating AB/BA. Per-cell estimate: geometric mean of five paired ratios of the within-round median of iterations 1–4. Slice estimate: per-round geometric means across cells, with a two-sided 95% Student t interval on the five log ratios. UB95 is the one-sided 95% upper bound. Absolute milliseconds are the median of five round medians, as in Track BO's Mac tables. The harness checked every Folio output line against `goldens/wasm32-simd128.tsv`, and each side's output for stability across rounds. All 46 cells passed both checks. Track BI's Exact 34 cells all produced byte-identical output again.
+Track BO's replay scripts ran unchanged (`native.py`, `aggregate.py`, `profile.py` from the replay archive `9095cc8c…` in the [private corpus archive](https://github.com/AFK-surf/folio-corpus)). Pion was bootstrapped from its checked-in seed. `folio-cli` was built with `pionc build --release`. Each engine rendered five times per process: one warmup round, then five measured rounds, alternating AB/BA. Per-cell estimate: geometric mean of five paired ratios of the within-round median of iterations 1–4. Slice estimate: per-round geometric means across cells, with a two-sided 95% Student t interval on the five log ratios. UB95 is the one-sided 95% upper bound. Absolute milliseconds are the median of five round medians, as in Track BO's Mac tables. The harness checked each side's output for stability across all six rounds, and checked every Folio output line of the 46 matrix cells against the frozen `goldens/wasm32-simd128.tsv`. All 46 cells passed both checks. The golden check covers only the 46 matrix cells: the harness explicitly skips it for the extra `image_ccit_4` cell, which is not in the manifest. In both runs that cell's Folio and Rust outputs were identical (RGBA SHA-256 `22eb3678…`) and stable across rounds. Track BI's Exact 34 cells all produced byte-identical output again.
 
 | Item | Value |
 |---|---|
@@ -29,7 +29,7 @@ Track BO's lower-load Mac run recorded load1 13.52–38.40 and CPU÷wall 0.66–
 
 CCIT4 +1 (`image_ccit_4 p0@1024`, outside the 46): primary 1.0222× [0.9916, 1.0538], replicate 1.0141× [0.9700, 1.0602].
 
-**Verdict.** M5 Max parity on All 46 is not reached. In the primary run the whole interval is above 1 (1.0092–1.0324). In the replicate it spans 1 (0.9964–1.0200). Both point estimates are above 1: 1.0208× and 1.0081×. On Exact 34 Folio and Rust are statistically level: 1.0039× and 0.9900×, and both intervals contain 1. The All 46 sum ratio is below 1 in both runs (0.9568× and 0.8971×). One cell, `pattern_shading_type6_2`, accounts for 498 of the 659 ms Folio total in the primary run, so the sum ratio is mostly that cell. The per-cell geometric mean is the gate metric. Only 18 of 46 cells reach UB95 ≤ 1.00×, and the count stays at 18 at a 3% tolerance. The other 28 cells have UB95 above 1.03× and point estimates of 1.025× or more. The result therefore depends on how slow the slow cells are, not on cells near the threshold.
+**Verdict.** M5 Max parity on All 46 is not reached. In the primary run the whole interval is above 1 (1.0092–1.0324). In the replicate it spans 1 (0.9964–1.0200). Both point estimates are above 1: 1.0208× and 1.0081×. On Exact 34 no significant difference was detected: both two-sided 95% intervals contain 1.00× (1.0039× and 0.9900×), and the primary run's one-sided UB95 is 1.0128. The All 46 sum ratio is below 1 in both runs (0.9568× and 0.8971×). One cell, `pattern_shading_type6_2`, accounts for 498 of the 659 ms Folio total in the primary run, so the sum ratio is mostly that cell. The per-cell geometric mean is the gate metric. Only 18 of 46 cells reach UB95 ≤ 1.00×, and the count stays at 18 at a 3% tolerance. The other 28 cells have UB95 above 1.03× and point estimates of 1.025× or more. The result therefore depends on how slow the slow cells are, not on cells near the threshold.
 
 Track BO's Mac numbers came from a loaded host. Its Rust per-cell times were longer than in this run (All 46 Rust sum 2,167.26 ms vs 688.97 ms). Comparing this run's ratios with Track BO's is therefore not a same-conditions before/after comparison of the code changes.
 
@@ -95,11 +95,11 @@ Track BO's rank 6 `ContentParser::next_op` fell to rank 17 (1.74%, 3/9 cells), a
 
 ## Raw evidence
 
-Samples, receipts and the profile are indexed by SHA-256 in the [private corpus archive](https://github.com/AFK-surf/folio-corpus/commit/835a45265fa5ad20db5e76691aa6ab2d766cd7b9) ([folio-corpus#2](https://github.com/AFK-surf/folio-corpus/pull/2)). Public in-repository fixture delta is 0 B. To reproduce the slice intervals, run `python3 bo-harness/aggregate.py native <samples>.tsv.gz mac` using the Track BO replay layout.
+Samples, receipts and the profile are indexed by SHA-256 in the [private corpus archive](https://github.com/AFK-surf/folio-corpus/commit/d4443748819c55c7d01d77bdb62b19dc2335b213) ([folio-corpus#2](https://github.com/AFK-surf/folio-corpus/pull/2)). Public in-repository fixture delta is 0 B. To reproduce the slice intervals, run `python3 bo-harness/aggregate.py native <samples>.tsv.gz mac` using the Track BO replay layout.
 
 | Artifact | SHA-256 | Bytes |
 |---|---|---|
 | `w4-bs-37576d44-mac-native-receipts.json` | `10a2c4a63a839a21341989b7702d6599089b04a06543c50fbba8914c39c89750` | 4,414 |
 | `w4-bs-37576d44-mac-native-replicate.tsv.gz` | `8a730ed0a13fb1c8a6c6904f959bd865696666dc9e7dd9e1e9bbb277d7efaaa5` | 83,547 |
 | `w4-bs-37576d44-mac-native-samples.tsv.gz` | `b584c0b70b8a78df0ab78220e8d8566a8590696b2cb10529fa08deb56cf1f37e` | 83,278 |
-| `w4-bs-37576d44-mac-profile-nine.json.gz` | `78747df470ce2d67650f903c92bfafba8d15a44c93b47be1897a8d8ae227525c` | 127,334 |
+| `w4-bs-37576d44-mac-profile-nine.json.gz` | `1877f97342f8f8b3987a412089b86b48def81d4ad658f7fa4cabd4e7d546bedd` | 128,532 |
