@@ -1,4 +1,5 @@
-// Same ABI v1 host for Folio and the Rust reference. Folio rejects partial renders.
+// Same ABI v1 host for Folio and the Rust reference. Folio rejects partial renders on opcode 2
+// and returns them on opcode 3 (best-effort preview, Folio only).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
@@ -24,9 +25,9 @@ function newWorker() {
   return { exp, call };
 }
 
-function renderRequest(page, maxPx) {
+function renderRequest(page, maxPx, opcode = 2) {
   const req = new Uint8Array(9);
-  req[0] = 2;
+  req[0] = opcode;
   const view = new DataView(req.buffer);
   view.setUint32(1, page, true);
   view.setUint32(5, maxPx, true);
@@ -46,6 +47,10 @@ checkError(worker, [], /^empty pdf worker request$/);
 checkError(worker, [255], /^unknown pdf worker opcode: 255$/);
 checkError(worker, [2], /^pdf render request needs page_index and max_px$/);
 checkError(worker, renderRequest(0, 0), /^no pdf document is open$/);
+if (!rustReference) {
+  checkError(worker, [3], /^pdf render request needs page_index and max_px$/);
+  checkError(worker, renderRequest(0, 0, 3), /^no pdf document is open$/);
+}
 checkError(worker, [1], /^empty pdf input$/);
 const pdfBytes = readFileSync(pdf);
 const openRequest = (bytes) => Buffer.concat([Buffer.from([1]), bytes]);
@@ -102,7 +107,8 @@ const partialPdf = pdfOf([
   "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
   "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 4 0 R " +
     "/Resources << /ExtGState << /GS1 << /SMask << /S /Luminosity /G 5 0 R /BC [0.5] >> >> >> >> >>",
-  stream("", "/GS1 gs 1 0 0 rg 0 0 20 20 re f"),
+  // The blue square is drawn before the soft mask is set: the best-effort preview keeps it.
+  stream("", "0 0 1 rg 0 0 5 5 re f /GS1 gs 1 0 0 rg 0 0 20 20 re f"),
   stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Group << /S /Transparency /CS /DeviceRGB >>",
     "1 1 1 rg 0 0 10 20 re f"),
 ]);
@@ -112,6 +118,21 @@ if (rustReference) {
   assert.equal(partialWorker.call(renderRequest(0, 40)).getUint8(0), 1);
 } else {
   checkError(partialWorker, renderRequest(0, 40), /^partial:unsupported:soft-mask-backdrop$/);
+  // Opcode 3 returns the same page as a normal render frame with the pixels Folio could draw.
+  const preview = partialWorker.call(renderRequest(0, 40, 3));
+  assert.equal(preview.getUint8(0), 1);
+  assert.deepEqual([preview.getUint32(1, true), preview.getUint32(5, true)], [40, 40]);
+  assert.deepEqual([preview.getFloat32(9, true), preview.getFloat32(13, true)], [20, 20]);
+  assert.equal(preview.byteLength, 17 + 40 * 40 * 4);
+  // 40 px for 20 pt: the 5 pt blue square covers the bottom-left 10 x 10 pixels.
+  const at = 17 + (35 * 40 + 5) * 4;
+  assert.deepEqual([...new Uint8Array(preview.buffer, at, 4)], [0, 0, 255, 255]);
+  // The strict render still rejects the page after a preview.
+  checkError(partialWorker, renderRequest(0, 40), /^partial:unsupported:soft-mask-backdrop$/);
+  // A page without skipped features gives the same bytes on both opcodes.
+  assert.deepEqual(worker.call(renderRequest(1, 360, 3)).buffer, vector.buffer);
+  assert.deepEqual(worker.call(renderRequest(0, 400, 3)).buffer, text.buffer);
+  checkError(worker, renderRequest(2, 400, 3), /^pdf page 2 out of range \(2\)$/);
 }
 
 assert.deepEqual(worker.call(vectorRequest).buffer, vector.buffer);

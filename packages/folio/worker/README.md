@@ -26,10 +26,13 @@ before preparing the next request.
 |---|---|---|
 | Open, opcode `1` | PDF bytes | Page count (`u32`), then width and height in points (`f32` each) per page |
 | Render, opcode `2` | Zero-based page index and requested maximum edge (`u32` each) | Width and height in pixels (`u32` each), width and height in points (`f32` each), then row-major premultiplied RGBA8 |
+| Preview, opcode `3` | Same as opcode `2` | Same as opcode `2`, also when rendering skipped a feature |
 
 Numeric fields are little-endian. Error responses start with byte `0`, followed by UTF-8 text. A rejected oversized
 request returns 0 from `prepare`. Rejected opens leave the prior document available. If rendering skips a
-feature, the worker returns an error with the prefix `partial:unsupported:` followed by the feature names.
+feature, opcode `2` returns an error with the prefix `partial:unsupported:` followed by the feature names.
+Opcode `3` is the product preview: it returns the pixels drawn without the skipped features. The Rust
+reference worker has no opcode `3`, so `test_abi.mjs --rust-reference` skips its checks.
 The Folio renderer writes RGBA directly after the 17-byte render header in a single allocation.
 The host's transfer copy lives in JavaScript memory.
 
