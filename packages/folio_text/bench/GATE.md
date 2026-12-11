@@ -337,9 +337,9 @@ Brotli-11 budget.
 
 | Artifact | Base (`main@37576d44`) raw / gzip -9 -n / Brotli -11 | Track BR raw / gzip -9 -n / Brotli -11 |
 |---|---|---|
-| `gate/wasm` (`folio_text`) | 442,609 B / — / 131,425 B | 423,713 B (-18.9 KB) / 160,828 B / 129,267 B (-2.1 KB) |
-| `gate/wasm_cmaps` (`text_options()`) | 982,621 B / 509,966 B* / 437,921 B | 952,204 B (-30.4 KB) / 493,095 B* / 426,910 B (-11.0 KB) |
-| `pdf-worker.wasm` | 2,070,179 B / 1,053,477 B / 914,069 B | 2,070,611 B (+432 B) / 1,053,642 B* / 913,321 B (-748 B) |
+| `gate/wasm` (`folio_text`) | 442,609 B / — / 131,425 B | 429,867 B (-12.7 KB) / 162,821 B / 130,892 B (-0.5 KB) |
+| `gate/wasm_cmaps` (`text_options()`) | 982,621 B / 509,966 B* / 437,921 B | 958,359 B (-24.3 KB) / 496,263 B / 428,524 B (-9.4 KB) |
+| `pdf-worker.wasm` | 2,070,179 B / 1,053,477 B / 914,069 B | 2,070,652 B (+473 B) / 1,053,620 B / 913,753 B (-316 B) |
 
 (\*`gzip -9` without `-n` on the marked cells.)
 
