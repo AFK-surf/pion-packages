@@ -85,6 +85,24 @@ python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --md-out "$OUT_DIR/bench_base_dec.md" --json-out "$OUT_DIR/bench_base_dec.json"
 
 echo ""
+echo "=== Cross-Language Wire Interop (Pion <-> Rust lepton_jpeg 0.5.8) ==="
+verify_cross() {
+  label="$1"
+  cmd="$2"
+  expect="$3"
+  got=$(sh -c "$cmd" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  if [ "$got" != "$expect" ]; then
+    echo "FAIL: $label SHA-256 mismatch: got=$got expect=$expect" >&2
+    exit 1
+  fi
+  echo "  [PASS] $label sha256=$got"
+}
+verify_cross "Pion->Rust Baseline 512x512 (SOF0)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_base.lep 1" "$BASE_SHA"
+verify_cross "Rust->Pion Baseline 512x512 (SOF0)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_base.lep 1" "$BASE_SHA"
+verify_cross "Pion->Rust Progressive 512x512 (SOF2)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_prog.lep 1" "$PROG_SHA"
+verify_cross "Rust->Pion Progressive 512x512 (SOF2)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_prog.lep 1" "$PROG_SHA"
+
+echo ""
 echo "=== Compressed Sizes Summary ==="
 PION_BASE_LEN=$(wc -c < "$DATA_DIR/pion_base.lep" | tr -d ' ')
 RUST_BASE_LEN=$(wc -c < "$DATA_DIR/rust_base.lep" | tr -d ' ')
