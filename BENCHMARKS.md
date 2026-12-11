@@ -638,9 +638,9 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `websocket` | `tiny_1m` | 0.42x | 0.66x | **1.64x** | Rust `tungstenite 0.26.2` |
 | `websocket` | `drip_20k` | **6.25x** | **9.76x** | **1.62x** | Rust `tungstenite 0.26.2` |
 | `websocket` | 50,000 帧混合（vs Rust / Go） | 0.58x / **1.04x**（`v0.1.0`） | 0.58x / **2.77x** | — | `tungstenite` / Go `coder/websocket v1.8.14` |
-| `lepton` | Baseline 往返 | 0.48x | **1.31x** | — | Rust `lepton_jpeg 0.5.8` |
-| `lepton` | Progressive 往返 | 0.68x | **1.00x** | — | Rust `lepton_jpeg 0.5.8` |
-| `lepton` | Baseline 解码 | 0.72x | **1.14x** | — | Rust `lepton_jpeg 0.5.8` |
+| `lepton` | Baseline 往返（Dropbox Lepton v1 `0xCF 0x84` 对齐） | 0.48x（旧 `LP`） | 0.18x | — | Rust `lepton_jpeg 0.5.8` |
+| `lepton` | Progressive 往返（Dropbox Lepton v1 `0xCF 0x84` 对齐） | 0.68x（旧 `LP`） | 0.27x | — | Rust `lepton_jpeg 0.5.8` |
+| `lepton` | Baseline 解码（Dropbox Lepton v1 `0xCF 0x84` 对齐） | 0.72x（旧 `LP`） | 0.32x | — | Rust `lepton_jpeg 0.5.8` |
 | `preflate` | zlib L1 | 0.51x | **1.21x** | **~1.7x–2.0x** | Rust `preflate-rs 0.7.6` |
 | `preflate` | zlib L6 | 0.50x | 0.92x（README 记多轮区间 0.92x–1.10x） | **~1.8x–1.9x** | Rust `preflate-rs 0.7.6` |
 | `preflate` | zlib L9 | 0.24x | 0.39x（README 记多轮区间 0.39x–0.42x） | **~1.5x–1.7x** | Rust `preflate-rs 0.7.6` |
@@ -3565,14 +3565,14 @@ SHA-256 `8491d0142aa2faeb74a3f6c6b6e82a44ef9042b0caf4762d4b367042c3aea3d8`（两
 
 ### lepton
 
-参考实现：Rust [`lepton_jpeg`](https://crates.io/crates/lepton_jpeg) `0.5.8`（`--release`，`DEFAULT_THREAD_POOL` 多线程，记作 `rust_lepton_jpeg`）。环境：Linux `x86_64`（Debian 6.12.118-1，Intel Xeon Platinum 8581C），`pionc 0.1.0`（`--release`），`rustc 1.96.0`。由 `sh packages/lepton/bench/run_bench.sh`（`scripts/bench_compare.py`，`--warmup 1 --rounds 5` 严格交替）生成确定性 512×512 基线 RGB（`SOF0`，50,288 B）与渐进式灰度（`SOF2`，44,142 B）JPEG；每轮向 stdout 输出还原后的完整 JPEG 字节流并与原图 SHA-256 逐字节比对一致。
+参考实现：Rust [`lepton_jpeg`](https://crates.io/crates/lepton_jpeg) `0.5.8`（`--release`，`DEFAULT_THREAD_POOL` 多线程，记作 `rust_lepton_jpeg`）。`v0.1.1` 已全量对齐 Dropbox / Microsoft Lepton v1（`0xCF 0x84`）wire 格式，支持 Rust ↔ Pion 双向（含多线程多分区）逐字节 SHA-256 互读。环境：Linux `x86_64`，`pionc 0.1.0`（`--release`），`rustc 1.100.0`。由 `sh packages/lepton/bench/run_bench.sh`（`scripts/bench_compare.py`，`--warmup 1 --rounds 5` 严格交替）生成确定性 512×512 基线 RGB（`SOF0`，50,288 B）与渐进式灰度（`SOF2`，44,142 B）JPEG；每轮向 stdout 输出还原后的完整 JPEG 字节流并与原图 SHA-256 逐字节比对一致。
 
 #### Baseline 512×512 RGB JPEG (`SOF0`, 50,288 B) 往返 ×10（502,880 B）
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs `rust_lepton_jpeg`) | Compressed Size |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion_lepton`（`--release`，单线程） | 446.070 | 294.785 | 664.138 | 1.13 | **4.89 MiB** | 0.48x | 37,509 B (−25.41%) |
-| `rust_lepton_jpeg`（`0.5.8 --release`，多线程） | **212.924** | 170.263 | 281.221 | **2.36** | 8.71 MiB | 1.00x (baseline) | **36,349 B (−27.72%)** |
+| `pion_lepton`（`--release`，单线程） | 492.906 | 431.986 | 518.083 | 1.02 | 9.15 MiB | 0.18x | **36,325 B (−27.77%)** |
+| `rust_lepton_jpeg`（`0.5.8 --release`，多线程） | **90.721** | 84.685 | 92.255 | **5.54** | **6.70 MiB** | 1.00x (baseline) | 36,349 B (−27.72%) |
 
 stdout 50,288 B，SHA-256 `7e9035d180b1c0be324c85c16b4048a7500c10b2c65d71e11ac903945216689d`（两端全部轮次与原图逐字节一致）。
 
@@ -3580,8 +3580,8 @@ stdout 50,288 B，SHA-256 `7e9035d180b1c0be324c85c16b4048a7500c10b2c65d71e11ac90
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs `rust_lepton_jpeg`) | Compressed Size |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion_lepton`（`--release`，单线程） | 385.331 | 331.269 | 859.268 | 1.15 | **4.58 MiB** | 0.68x | 33,267 B (−24.64%) |
-| `rust_lepton_jpeg`（`0.5.8 --release`，多线程） | **262.010** | 172.908 | 319.787 | **1.68** | 8.26 MiB | 1.00x (baseline) | **32,551 B (−26.26%)** |
+| `pion_lepton`（`--release`，单线程） | 338.301 | 333.371 | 363.444 | 1.30 | 7.94 MiB | 0.27x | **32,523 B (−26.32%)** |
+| `rust_lepton_jpeg`（`0.5.8 --release`，多线程） | **92.803** | 84.010 | 104.691 | **4.76** | **6.00 MiB** | 1.00x (baseline) | 32,551 B (−26.26%) |
 
 stdout 44,142 B，SHA-256 `ae6a32d2b290b90721081c6723ac8e17660aaaf467d279735d59fe5e2b11839d`（两端全部轮次与原图逐字节一致）。
 
@@ -3589,12 +3589,12 @@ stdout 44,142 B，SHA-256 `ae6a32d2b290b90721081c6723ac8e17660aaaf467d279735d59f
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs `rust_lepton_jpeg`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion_lepton`（`--release`，单线程） | 216.703 | 176.899 | 329.129 | 2.32 | **4.30 MiB** | 0.72x |
-| `rust_lepton_jpeg`（`0.5.8 --release`，多线程） | **155.921** | 121.523 | 251.847 | **3.23** | 8.13 MiB | 1.00x (baseline) |
+| `pion_lepton`（`--release`，单线程） | 134.210 | 131.944 | 146.237 | 3.75 | 6.34 MiB | 0.32x |
+| `rust_lepton_jpeg`（`0.5.8 --release`，多线程） | **43.144** | 40.404 | 48.908 | **11.66** | **5.36 MiB** | 1.00x (baseline) |
 
 stdout 50,288 B，SHA-256 `7e9035d180b1c0be324c85c16b4048a7500c10b2c65d71e11ac903945216689d`（两端全部轮次与原图逐字节一致）。
 
-如实说明：单线程纯 Pion `lepton` 在三项吞吐上均落后多线程 Rust `lepton_jpeg`（`0.48x`–`0.72x`），压缩率相差 1.6–2.3 个百分点（基线 −25.41% vs −27.72%，渐进 −24.64% vs −26.26%）；由于 `rust_lepton_jpeg` 使用 `DEFAULT_THREAD_POOL`（多线程），其峰值 RSS 与多核加速比会随线程数与共享 Linux VM 负载波动（Pion 峰值 RSS 约低 1.3–1.9×，本次实测 4.30–4.89 MiB vs 8.13–8.71 MiB）。`wasm_smoke` 4 模（native debug / native `--release` / wasm32 debug / wasm32 `--release`）输出 `lepton_wasm_smoke: OK checks=4 base=151 prog=1201 fnv64=979157046982172007`，SHA-256 `311e4623416b52a481bfadd5dcf1d1e37a4dd03df06ac336fc2fde7e0bbe60c0` 全部一致。
+如实说明：单线程纯 Pion `lepton` 对齐 Dropbox Lepton v1（`0xCF 0x84`）后实现与 Rust `lepton_jpeg 0.5.8` 100% 双向线格式互通（含多线程多分区 `HH >= 2`），压缩率略优于多线程 Rust（基线 −27.77% vs −27.72%，渐进 −26.32% vs −26.26%），吞吐为多线程 SIMD Rust 的 `0.18x`–`0.32x`。`wasm_smoke` 4 模（native debug / native `--release` / wasm32 debug / wasm32 `--release`）输出 `lepton_wasm_smoke: OK checks=4 base=202 prog=1193 fnv64=16628512372661904470` 全部一致。
 
 ### bzip2
 

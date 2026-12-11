@@ -112,12 +112,43 @@ PROG1024_SHA=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.arg
 "$BIN_DIR/rust_lepton_bench" roundtrip "$PROG1024_JPG" 1 "$DATA_DIR/rust_1024_prog.lep" > /dev/null
 "$BIN_DIR/pion_lepton_bench" roundtrip "$PROG1024_JPG" 1 "$DATA_DIR/pion_1024_prog.lep" > /dev/null
 python3 - "$DATA_DIR/rust_1024_base.lep" "$DATA_DIR/rust_1024_prog.lep" <<'PY'
-import sys
-b_base = open(sys.argv[1], "rb").read()
-b_prog = open(sys.argv[2], "rb").read()
-print(f"  [INFO] rust_1024_base.lep: size={len(b_base)} B num_threads={b_base[4]}")
-print(f"  [INFO] rust_1024_prog.lep: size={len(b_prog)} B num_threads={b_prog[4]}")
-assert b_base[4] >= 2, f"expected multi-partition num_threads >= 2 for baseline 1024x1024, got {b_base[4]}"
+import struct, sys, zlib
+
+def parse_hh_count(path):
+    b = open(path, "rb").read()
+    comp_len = struct.unpack_from("<I", b, 24)[0]
+    uhdr = zlib.decompress(b[28:28 + comp_len])
+    assert uhdr[:3] == b"HDR"
+    hdr_len = struct.unpack_from("<I", uhdr, 3)[0]
+    pos = 7 + hdr_len
+    hh_cnt = 0
+    while pos < len(uhdr):
+        m = uhdr[pos:pos + 3]
+        pos += 3
+        if m == b"P0D":
+            pos += 1
+        elif m[:2] == b"HH":
+            hh_cnt = m[2]
+            pos += hh_cnt * 16
+        elif m == b"CRS":
+            cnt = struct.unpack_from("<I", uhdr, pos)[0]
+            pos += 4 + cnt * 4
+        elif m == b"FRS":
+            cnt = struct.unpack_from("<I", uhdr, pos)[0]
+            pos += 4 + cnt
+        elif m == b"GRB":
+            glen = struct.unpack_from("<I", uhdr, pos)[0]
+            pos += 4 + glen
+        elif m == b"EEE":
+            pos += 28
+        else:
+            raise AssertionError(f"unknown marker {m!r}")
+    return len(b), b[4], hh_cnt
+
+for label, p in [("rust_1024_base.lep", sys.argv[1]), ("rust_1024_prog.lep", sys.argv[2])]:
+    sz, nt, hh = parse_hh_count(p)
+    print(f"  [INFO] {label}: size={sz} B hdr_threads={nt} HH_partitions={hh}")
+    assert hh >= 2, f"expected multi-partition HH >= 2 for {label}, got {hh}"
 PY
 verify_cross "Pion->Rust Baseline 1024x1024 (SOF0)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_1024_base.lep 1" "$BASE1024_SHA"
 verify_cross "Rust->Pion Baseline 1024x1024 (SOF0, multi-thread)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_1024_base.lep 1" "$BASE1024_SHA"
