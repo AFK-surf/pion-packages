@@ -1255,6 +1255,17 @@ SHA-256：Bench 1 `02415012c4d54846f0f03929fdd05e9c9dd375c43dd34f59cd469811933bb
 
 红队：35/35 单测；审计 23/23 通过；166,458/166,458 差分用例与上游逐字节一致（0 mismatch）；`small` + `max` + `u64::MAX` 穷举 `matches` 矩阵（2.96 亿次以上）逐字节一致。审计发现的 P0（`u64` 高半值域被拒）、P1（`VersionReq` / `Version` 缓存失效、上游断言被弱化）已修复。落后项：Bench 1 为 0.38x、Bench 2 为 0.27x，包 README 归因于 `pionc 0.1.0`（QBE）对 RC 管理的 `val struct` 字段读取的代码生成上限。
 
+**0.2.0（`Version` / `Comparator` 改为普通不可变 `struct`）同机对照**：上表为改前在另一台机器上的历史测量，保留不动。下表是改前（0.1.1）/ 改后（0.2.0）在同一台安静的 Linux x86_64 VM（AMD EPYC 9B45，运行期间 load ≈ 1）上的四项，`AFK-surf/pion@34b39eb`，Rust 1.100.1 默认 `--release`（无 LTO），参数为 `version versions.txt 40`、`req reqs.txt versions.txt 500 25`、`req32 req32.txt 1.5.5 4`、`dirty dirty.txt 10`，`--warmup 1 --rounds 7` 严格交替，四项 stdout 改前改后逐字节一致。完整报告见 [#215](https://github.com/AFK-surf/pion-packages/pull/215)。
+
+| Workload | 0.1.1 Median | 0.2.0 Median | `rust_semver` Median | 0.2.0 / 0.1.1 提速 | Peak RSS（0.1.1 / 0.2.0 / Rust） | Speedup（0.2.0 对 Rust） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1. 解析 + 全排序 + 输出（800,000 ops） | 324.0 ms | 241.7 ms | 129.8 ms | 1.34x | 4.52 / 4.88 / 4.84 MiB | 0.54x |
+| 2. `matches` 矩阵（25,000,000 matches） | 678.8 ms | 307.7 ms | 130.6 ms | 2.21x | 3.75 / 3.75 / 3.38 MiB | 0.42x |
+| 3. 32-comparator 解析 + 匹配 + 输出 | 193.2 ms | 169.4 ms | 205.7 ms | 1.14x | 16.12 / 16.12 / 16.12 MiB | **1.21x** |
+| 4. 脏输入拒收 | 124.8 ms | 125.5 ms | 152.7 ms | 0.99x（持平） | 9.00 / 9.00 / 8.25 MiB | **1.22x** |
+
+落后项仍是 Bench 1（0.54x）与 Bench 2（0.42x）：剩余差距是每次按值读取数组元素与传参的 RC 增减，以及 `Comparator` 的 `Option[UInt64]` 字段为堆上的盒子，属编译器项。
+
 ### uuid
 
 参考实现：Rust [`uuid`](https://crates.io/crates/uuid) `1.29.3` 与 [`ulid`](https://crates.io/crates/ulid) `1.2.1`（`--release`）。`AFK-surf/pion@69a0189d`，`--warmup 1 --rounds 5`。同时报告地道 typed API 与 raw 批量 API。详见 [`packages/uuid/README.md`](packages/uuid/README.md)。

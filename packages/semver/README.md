@@ -144,5 +144,16 @@ Measured on `Darwin arm64` (`pionc 0.1.0 arm64_apple` @ `AFK-surf/pion@69a0189` 
 
 ### Correctness vs Throughput Trade-off Notes
 
-- Removing the parse-time interval cache on `VersionReq` and `pre_len`/`build_len` caches on `Version` eliminated all P1 cache-coherence bugs (mutating `req.comparators`, `v.pre`, or `v.build` is always live) and doubled complex 32-comparator req parsing throughput (**Bench 3: 1.06x faster than Rust**, **Bench 4: 1.36x faster than Rust**).
-- The remaining gap on Bench 1 (`0.38x`) and Bench 2 (`0.27x`) reflects current `pionc 0.1.0` (QBE) codegen ceilings for RC-managed `val struct` fields (`Array[Comparator]` element loads, `Option[UInt64]`/`Prerelease`/`BuildMetadata` RC traffic on live reads) compared to Rust's stack-borrowed `&Version`/`&Comparator` and pointer-tagged SSO `Identifier`.
+- Removing the parse-time interval cache on `VersionReq` and `pre_len`/`build_len` caches on `Version` eliminated all P1 cache-coherence bugs (a change to the `req.comparators` array is always seen by `matches`; `Version` fields cannot be assigned, so there is nothing to go stale) and doubled complex 32-comparator req parsing throughput (**Bench 3: 1.06x faster than Rust**, **Bench 4: 1.36x faster than Rust**).
+- Since 0.2.0, `Version` and `Comparator` are plain immutable `struct`s (see *0.2.0* below). Bench 2 went from 678.8 ms to 307.7 ms (25,000,000 matches) and Bench 1 from 324.0 ms to 241.7 ms on one quiet Linux x86_64 machine (AMD EPYC 9B45, Rust 1.100.1 at 130.6 ms and 129.8 ms); the tables above predate that change. The remaining gap on Bench 2 is per-element RC traffic (`rc_inc`/`rc_dec` around each array read and call argument) and the boxed `Option[UInt64]` fields, compared to Rust's borrowed `&Version`/`&Comparator`.
+
+## 0.2.0: `Version` and `Comparator` are reference types (breaking)
+
+`Version` and `Comparator` were `val struct`s whose fields include `String`-backed values. Such a value is stored flat inside an `Array`, and every by-value read of an element (passing `vers[i]` to a function, a sort swap, `let cmp = self.comparators[i]`) allocated a boxed copy and retained each RC field: two allocations per `VersionReq::matches` call in the matrix benchmark. They are now plain immutable `struct`s, stored and passed by pointer. This would remain the better representation even if the compiler stopped boxing such reads: both types are records of up to five fields read many times and never modified, which is what a shared immutable object is for.
+
+What a caller can observe:
+
+- `physical_equal(xs[0], xs[0])` for `xs : Array[semver::Version]` (and the same for `req.comparators`) is now `true`; under 0.1.x each read made its own copy and it was `false` (SPEC §4.1, flat `val struct` arrays). `packages/updater/semver_identity_test.pion` pins this.
+- Code that reads an `Array[Version]` / `Array[Comparator]` through `array_data_ptr` now sees one object pointer per element instead of inline field slots.
+
+Unchanged: the five public fields of each type (none is `mut`); both are still `Send`; `equals`, `hash`, `compare`, precedence and matching are field-wise as before; neither type has `derive(Eq)` (plain `==` did not apply before either), and neither can be a built-in `Map` key, as before.
