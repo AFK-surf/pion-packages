@@ -36,6 +36,8 @@ pub fn box_metrics(b : LayoutBox) -> Metrics
 
 ## Verification & Benchmark
 
+> **Independent re-measure (2026-12-10)**: against KaTeX on Node.js, which is JavaScript and not a native implementation, **5.44×** (583.33 ms vs 3,173.15 ms for 50,000 formulas, byte-identical MathML); against native Rust `math-core =0.9.0` on the 61 common formulas **0.56×** (545.50 ms vs 303.46 ms). Method: the packages' own `bench/` programs run from `AFK-surf/pion` `scripts/bench-packages.sh` on an idle Linux x86_64 host, 9 interleaved rounds, runs scaled to at least 100 ms; see the root [`BENCHMARKS.md`](../../BENCHMARKS.md), 「独立复测」.
+
 - **Tests**: 239 tests across `parser_test.pion` (66), `errors_test.pion` (38), `mathml_test.pion` (55), `katex_parity_test.pion` (40), `layout_test.pion` (34), and `security_test.pion` (6).
 - **Red-Team Audit (`packages/texmath/audit`)**. All 168 audit tests pass, including all 60 reference layouts within 0.005 em. The screenshotter MathML differential has 126/127 byte-identical cases (99.2%). Reproduce with `KATEX_VERSION=0.19.1 sh packages/texmath/audit/run_audit.sh`.
 - **Wasm32**: `pionc build --target wasm32 packages/texmath/wasm_smoke -o /tmp/texmath_smoke.wasm`

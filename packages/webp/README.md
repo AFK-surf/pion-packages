@@ -58,6 +58,8 @@ sh packages/webp/bench/run_bench.sh
 
 ## Benchmarks
 
+> **Independent re-measure (2026-12-10)**: decoding against Go `x/image/webp` is **0.90×** (VP8L), **0.92×** (VP8) and **1.05×** (VP8X + ALPH); against C `libwebp 1.3.2` Pion takes 2.1× as long on VP8L (identical pixels) and 4.1× / 2.8× on VP8 / VP8X + ALPH (libwebp's pixels differ there). Lossless encoding is a time-for-size trade, not a like-for-like speedup: Pion 438.51 ms and 191,658 B for 10 images, `libwebp -z 0` 209.91 ms and 318,536 B, `-z 4` 2,438.80 ms and 169,396 B. Method: the packages' own `bench/` programs run from `AFK-surf/pion` `scripts/bench-packages.sh` on an idle Linux x86_64 host, 9 interleaved rounds, runs scaled to at least 100 ms; see the root [`BENCHMARKS.md`](../../BENCHMARKS.md), 「独立复测」.
+
 Head-to-head against Go `golang.org/x/image/webp` (`go1.24.4`) and in-process C `libwebp 1.5.0` (`-O2 -lwebp`), measured on Linux x86_64 with `scripts/bench_compare.py` (`warmup=1`, `rounds=5`, strictly interleaved). Each decode workload decodes a deterministic 512×512 WebP 30 times to RGBA8888 (30 MiB of RGBA; MB/s is RGBA output throughput). All implementations emit identical 1,048,576 B RGBA8888 output verified by SHA-256 on every round.
 
 ### Decode (Linux x86_64, strictly interleaved 3-way vs prior `01ef1b7e` & Go `x/image/webp`)
