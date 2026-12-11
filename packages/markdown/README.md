@@ -82,7 +82,7 @@ let from_ast = doc.plain_text(markdown::PlainTextOptions::default())
   - `to_plain_text(src : String, opts : Options, pt_opts : PlainTextOptions) -> String`
   - `to_plain_text_extended(src : String, opts : ExtendedOptions, pt_opts : PlainTextOptions) -> String`
 - `parse(src : String, opts : Options) -> Array[Event]`
-- `parse_with_offsets(src : String, opts : Options) -> Array[OffsetEvent]` (source byte ranges `[start, end)` per event)
+- `parse_with_offsets(src : String, opts : Options) -> Array[OffsetEvent]` (source byte ranges `[start, end)` per event; a fenced code block's `Start`/`End` span it from its opening fence through its closing fence's line, or through its last line if unclosed, and its `Text` spans the content lines)
 - `parse_extended(src : String, opts : ExtendedOptions) -> Array[Event]`
 - `render_html(events : Array[Event]) -> String` (strict CommonMark 0.31.2 HTML)
 - `render_html_pulldown(events : Array[Event]) -> String` (`pulldown-cmark::html::push_html` byte-for-byte formatting)
