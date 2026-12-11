@@ -190,8 +190,8 @@ fn gen_corpus(out_dir: &Path) -> io::Result<()> {
     fs::write(out_dir.join("photo_1024_base.jpg"), &base1024)?;
 
     // 3b. Large 3-component interleaved-DC progressive JPEG (>125 KB first scan => triggers HH >= 2 partitions in lepton_jpeg)
-    let prog1024 = generate_interleaved_prog_jpeg(1536, 1536);
-    fs::write(out_dir.join("photo_1024_prog.jpg"), &prog1024)?;
+    let prog1536 = generate_interleaved_prog_jpeg(1536, 1536);
+    fs::write(out_dir.join("photo_1536_prog.jpg"), &prog1536)?;
 
     Ok(())
 }

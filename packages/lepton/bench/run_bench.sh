@@ -102,16 +102,16 @@ verify_cross "Rust->Pion Baseline 512x512 (SOF0)" "$BIN_DIR/pion_lepton_bench de
 verify_cross "Pion->Rust Progressive 512x512 (SOF2)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_prog.lep 1" "$PROG_SHA"
 verify_cross "Rust->Pion Progressive 512x512 (SOF2)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_prog.lep 1" "$PROG_SHA"
 
-# Multi-partition (num_threads >= 2) >125 KB 1024x1024 baseline & progressive interop
+# Multi-partition (HH >= 2) >125 KB 1024x1024 baseline & 1536x1536 progressive interop
 BASE1024_JPG="$DATA_DIR/photo_1024_base.jpg"
-PROG1024_JPG="$DATA_DIR/photo_1024_prog.jpg"
+PROG1536_JPG="$DATA_DIR/photo_1536_prog.jpg"
 BASE1024_SHA=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$BASE1024_JPG")
-PROG1024_SHA=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PROG1024_JPG")
+PROG1536_SHA=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PROG1536_JPG")
 "$BIN_DIR/rust_lepton_bench" roundtrip "$BASE1024_JPG" 1 "$DATA_DIR/rust_1024_base.lep" > /dev/null
 "$BIN_DIR/pion_lepton_bench" roundtrip "$BASE1024_JPG" 1 "$DATA_DIR/pion_1024_base.lep" > /dev/null
-"$BIN_DIR/rust_lepton_bench" roundtrip "$PROG1024_JPG" 1 "$DATA_DIR/rust_1024_prog.lep" > /dev/null
-"$BIN_DIR/pion_lepton_bench" roundtrip "$PROG1024_JPG" 1 "$DATA_DIR/pion_1024_prog.lep" > /dev/null
-python3 - "$DATA_DIR/rust_1024_base.lep" "$DATA_DIR/rust_1024_prog.lep" <<'PY'
+"$BIN_DIR/rust_lepton_bench" roundtrip "$PROG1536_JPG" 1 "$DATA_DIR/rust_1536_prog.lep" > /dev/null
+"$BIN_DIR/pion_lepton_bench" roundtrip "$PROG1536_JPG" 1 "$DATA_DIR/pion_1536_prog.lep" > /dev/null
+python3 - "$DATA_DIR/rust_1024_base.lep" "$DATA_DIR/rust_1536_prog.lep" <<'PY'
 import struct, sys, zlib
 
 def parse_hh_count(path):
@@ -145,15 +145,15 @@ def parse_hh_count(path):
             raise AssertionError(f"unknown marker {m!r}")
     return len(b), b[4], hh_cnt
 
-for label, p in [("rust_1024_base.lep", sys.argv[1]), ("rust_1024_prog.lep", sys.argv[2])]:
+for label, p in [("rust_1024_base.lep", sys.argv[1]), ("rust_1536_prog.lep", sys.argv[2])]:
     sz, nt, hh = parse_hh_count(p)
     print(f"  [INFO] {label}: size={sz} B hdr_threads={nt} HH_partitions={hh}")
     assert hh >= 2, f"expected multi-partition HH >= 2 for {label}, got {hh}"
 PY
 verify_cross "Pion->Rust Baseline 1024x1024 (SOF0)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_1024_base.lep 1" "$BASE1024_SHA"
 verify_cross "Rust->Pion Baseline 1024x1024 (SOF0, multi-thread)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_1024_base.lep 1" "$BASE1024_SHA"
-verify_cross "Pion->Rust Progressive 1024x1024 (SOF2)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_1024_prog.lep 1" "$PROG1024_SHA"
-verify_cross "Rust->Pion Progressive 1024x1024 (SOF2, multi-thread)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_1024_prog.lep 1" "$PROG1024_SHA"
+verify_cross "Pion->Rust Progressive 1536x1536 (SOF2)" "$BIN_DIR/rust_lepton_bench decode $DATA_DIR/pion_1536_prog.lep 1" "$PROG1536_SHA"
+verify_cross "Rust->Pion Progressive 1536x1536 (SOF2, multi-thread)" "$BIN_DIR/pion_lepton_bench decode $DATA_DIR/rust_1536_prog.lep 1" "$PROG1536_SHA"
 
 echo ""
 echo "=== Compressed Sizes Summary ==="
