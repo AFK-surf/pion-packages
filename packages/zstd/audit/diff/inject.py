@@ -50,7 +50,7 @@ M = [
     ("I-17 content checksum not verified", D, [("if actual_chk != expected_chk {", "if false {")]),
     ("I-18 non-zero Dictionary_ID accepted", D, [("if dict_id != 0U {", "if false {")]),
     ("I-19 2-byte Frame_Content_Size without +256", D,
-     [("fcs = (read_u16_le(data, pos) + 256).to_int64().to_uint64()", "fcs = read_u16_le(data, pos).to_int64().to_uint64()")]),
+     [("fcs = (data.read_u16_le(pos).to_int() + 256).to_int64().to_uint64()", "fcs = data.read_u16_le(pos).to_int().to_int64().to_uint64()")]),
     ("I-20 Window_Descriptor mantissa ignored", D,
      [("let window_add : Int64 = (window_base >> 3) * mantissa.to_int64()", "let window_add : Int64 = 0L")]),
     ("I-21 Block_Size off by one", D, [("      if block_size > block_max {", "      if block_size > block_max + 1 {")]),

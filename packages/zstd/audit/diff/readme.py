@@ -2,7 +2,7 @@
 """Claims of packages/zstd/README.md, parsed at audit time (nothing is hard-coded in run_audit.sh).
 usage: readme.py <README.md> <key> [args]
 keys: smoke_sha                 the 4-mode wasm_smoke stdout SHA-256
-      send_table                exit 0 iff the Send table lists exactly the 5 rows the static probe checks
+      send_table                exit 0 iff the Send table lists exactly the types the static probe checks
       bench_check <bench.log>   cross-check counts (64 + 1 + 128 = 193) and compressed sizes of the 1 MiB corpora
 """
 import re
@@ -24,7 +24,7 @@ if k == "smoke_sha":
 elif k == "send_table":
     rows = re.findall(r"^\| `([^`]+)`(?: / `([^`]+)`)?(?: \(`[^`]+`\))? \| \*\*`(!?Send)`\*\*", t, re.M)
     got = sorted((a, b, s) for a, b, s in rows)
-    want = sorted([("ZstdLimits", "", "Send"), ("ZstdError", "", "Send"), ("Int64", "", "Send"),
+    want = sorted([("ZstdCompressor", "", "!Send"), ("ZstdLimits", "", "Send"), ("ZstdError", "", "Send"), ("Int64", "", "Send"),
                    ("Bytes", "Result[Bytes, ZstdError]", "!Send")])
     print("  README.md Send table rows: %s" % got)
     sys.exit(0 if got == want else 1)

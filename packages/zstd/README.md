@@ -1,4 +1,4 @@
-# `zstd` (`v0.1.0`)
+# `zstd`
 
 Pure Pion implementation of **Zstandard (RFC 8878)** compression, decompression, and **xxHash64** with zero external dependencies, zero `extern "C"`, zero `World` requirement, zero floating-point arithmetic, and zero module-level mutable state.
 
@@ -12,7 +12,7 @@ Pure Pion implementation of **Zstandard (RFC 8878)** compression, decompression,
   - Complete `Literals_Section`: `Raw`, `RLE`, `Compressed` (both FSE-compressed and Direct 4-bit Huffman weights, 1-stream and 4-stream backward bitstreams), and `Treeless` (per-frame Huffman table reuse with rejection when absent).
   - Complete `Sequences_Section`: 0/1/2/3-byte sequence counts, `Predefined`/`RLE`/`FSE_Compressed`/`Repeat` modes (with strict rejection of non-zero reserved mode bits and missing prior tables), Repeat Offsets 1/2/3 (initial `[1, 4, 8]`, including the `LL == 0` special case), overlapping match copies, exact `Frame_Content_Size` verification, and optional 4-byte `xxHash64` content checksum verification.
 - **Pure Pion RFC 8878 Compressor**:
-  - Levels `0..=9` (`0` = store/RLE, `1..=9` = hash-chain LZ77 with Repeat Offsets 1/2/3, RLE/Predefined FSE sequence encoding, Raw/RLE/Direct-Huffman literal encoding, and automatic fallback to `RLE_Block`/`Raw_Block` when expansion would occur).
+  - Levels `0..=9` (`0` = store/RLE, `1..=3` = single-slot LZ77 with short lookahead, `4..=9` = bounded hash-chain LZ77) with Repeat Offsets 1/2/3, RLE/Predefined FSE sequence encoding, Raw/RLE/Direct-Huffman literal encoding, and automatic fallback to `RLE_Block`/`Raw_Block` when expansion would occur.
   - Optional RFC 8878 4-byte `xxHash64` content checksum via `compress_with_checksum`.
   - Standalone `xxhash64(data : Bytes, seed : Int64) -> Int64` integer implementation.
 - **Strict DoS Protection (`ZstdLimits`)**:
@@ -54,7 +54,17 @@ pub fn decompress_with_limits(data : Bytes, limits : ZstdLimits) -> Result[Bytes
 pub fn compress(data : Bytes) -> Result[Bytes, ZstdError]
 pub fn compress_with_level(data : Bytes, level : Int) -> Result[Bytes, ZstdError]
 pub fn compress_with_checksum(data : Bytes, level : Int) -> Result[Bytes, ZstdError]
+pub fn ZstdCompressor::new() -> ZstdCompressor
+pub fn ZstdCompressor::compress(self : ZstdCompressor, data : Bytes, level : Int, with_checksum : Bool) -> Result[Bytes, ZstdError]
 pub fn zstd_error_to_string(err : ZstdError) -> String
+```
+
+For repeated calls, create a compressor once per worker. It retains about 2 MiB of scratch space. The predefined FSE and length tables are immutable and shared. Each call starts a new frame, resets the match history and repeat offsets, and returns independent bytes. Levels and checksum settings can change between calls. The one-shot functions size their workspace for the input.
+
+```pion
+let ctx = zstd::ZstdCompressor::new()
+let first = ctx.compress(data, 3, true)
+let second = ctx.compress(other_data, 1, false)
 ```
 
 ## Concurrency & `Send` Guarantees
@@ -66,6 +76,7 @@ Verified directly with `pionc check --json` using `scope(world, fn(s : Scope) ->
 | `ZstdLimits` | **`Send`** | `val struct` of `Int` — may be captured directly inside `spawn`. |
 | `ZstdError` | **`Send`** | `enum` carrying `String`/`UInt`/`Int` — may be captured directly inside `spawn`. |
 | `Int64` (`xxhash64`) | **`Send`** | Primitive scalar — may be captured directly inside `spawn`. |
+| `ZstdCompressor` | **`!Send`** | Mutable workspace. Construct it inside the worker. |
 | `Bytes` / `Result[Bytes, ZstdError]` | **`!Send`** | `Bytes` is a mutable byte buffer in Pion (`E_NOT_SEND` on capture). Pass UTF-8 payloads as `String` or transfer ownership explicitly instead of sharing `Bytes` across `spawn`. |
 
 ## Verification
@@ -74,9 +85,11 @@ Verified directly with `pionc check --json` using `scope(world, fn(s : Scope) ->
 sh scripts/verify.sh packages/zstd
 ```
 
+The encoder audit also compares each frame from a reused compressor byte for byte with its one-shot counterpart before checking the resulting frames with `zstd -t` and `zstd -d` (levels 0–9, checksum off and on).
+
 ### 4-Mode `wasm_smoke` Parity
 
-All four modes (`native debug`, `native --release`, `wasm32 debug`, `wasm32 --release`) exit `0` with identical stdout SHA-256 (`f0c876d54108186eaaf54a5145f74b569db0d110e91656ba5d44707b49903acd`):
+All four modes (`native debug`, `native --release`, `wasm32 debug`, `wasm32 --release`) exit `0` with identical stdout SHA-256 (`45532438a1e8c0b9f089403016500d9d15e50bf33ee89ea16f80f9b9ba737b2e`):
 
 ```sh
 pionc run packages/zstd/wasm_smoke
@@ -89,7 +102,7 @@ pionc run --target wasm32 --release packages/zstd/wasm_smoke
 
 ### Bidirectional Byte-Exact Parity (`193` Cross-Checks, `0` Mismatches)
 
-Verified via `sh packages/zstd/bench/run_bench.sh` across 8 deterministic corpora (empty, 1 byte, 64 KiB RLE, 200 KiB multi-block RLE, 32 KiB high-entropy, CJK UTF-8, 1 MiB Web HTML/CSS/JS/JSON, 1 MiB structured binary log):
+Verified via `sh packages/zstd/bench/run_bench.sh` across 8 deterministic corpora (empty, 1 byte, 64 KiB RLE, 200 KiB multi-block RLE, 32 KiB periodic synthetic bytes, CJK UTF-8, 1 MiB Web HTML/CSS/JS/JSON, 1 MiB structured binary log):
 
 - **Official `zstd v1.5.7` (`-1`, `-3`, `-9`, `-19`, with & without `--check`) → Pion `decompress`**: 64/64 byte-exact.
 - **Multi-frame concatenation + Skippable Frame → Pion `decompress`**: 1/1 byte-exact.
@@ -101,12 +114,12 @@ Run via `sh packages/zstd/bench/run_bench.sh` using `scripts/bench_compare.py` (
 
 ### Compression Ratios (1 MiB Corpora)
 
-| Corpus | Raw Size | `zstd -3` | `pion_zstd` L3 | `pion_zstd` L6 |
+| Corpus | Raw Size | `zstd -3 --no-check` | `pion_zstd` L3 | `pion_zstd` L6 |
 | --- | ---: | ---: | ---: | ---: |
-| Web HTML/CSS/JS/JSON | 1,048,576 B | 83,790 B (7.99%) | 107,496 B (10.25%) | 100,949 B (9.63%) |
-| Structured Binary Log | 1,048,576 B | 262,088 B (24.99%) | 352,983 B (33.66%) | 323,238 B (30.83%) |
+| Web HTML/CSS/JS/JSON | 1,048,576 B | 83,786 B (7.99%) | 106,298 B (10.14%) | 97,964 B (9.34%) |
+| Structured Binary Log | 1,048,576 B | 262,084 B (24.99%) | 346,527 B (33.05%) | 316,351 B (30.17%) |
 
-### Throughput & Latency
+### Historical throughput and latency (`v0.1.1`)
 
 | Workload | `pion_zstd` Median (Throughput) | `rust_ruzstd` Median (Throughput) | `rust_zstd` (C libzstd) Median (Throughput) | `pion_zstd` vs Baseline |
 | --- | ---: | ---: | ---: | ---: |
