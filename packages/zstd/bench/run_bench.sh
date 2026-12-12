@@ -61,12 +61,14 @@ for cname in corpora:
     raw_path = os.path.join(corpus_dir, cname)
     raw_sha = sha(raw_path)
     for lvl in [1, 3, 9, 19]:
-        for chk_flag in [[], ["--check"]]:
-            zst_path = os.path.join(out_dir, f"ref_{cname}_l{lvl}_{len(chk_flag)}.zst")
+        for checked, flag in enumerate(["--no-check", "--check"]):
+            zst_path = os.path.join(out_dir, f"ref_{cname}_l{lvl}_{checked}.zst")
             dec_path = os.path.join(out_dir, f"pion_dec_{cname}.bin")
-            subprocess.run(["zstd", "-q", "-f", f"-{lvl}"] + chk_flag + [raw_path, "-o", zst_path], check=True)
+            subprocess.run(["zstd", "-q", "-f", f"-{lvl}", flag, raw_path, "-o", zst_path], check=True)
+            with open(zst_path, "rb") as stream:
+                assert bool(stream.read(5)[4] & 4) == bool(checked), flag
             subprocess.run([pion_bin, "decompress", zst_path, "1", dec_path], check=True, stdout=subprocess.DEVNULL)
-            assert sha(dec_path) == raw_sha, f"FAIL zstd -{lvl} {chk_flag} -> pion on {cname}"
+            assert sha(dec_path) == raw_sha, f"FAIL zstd -{lvl} {flag} -> pion on {cname}"
             pass_count += 1
 
 # Multi-frame concatenation + Skippable Frame -> Pion decompress
