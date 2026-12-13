@@ -107,6 +107,7 @@ Bench 1–3 use a curated synthetic corpus; on un-curated real-world / adversari
 
 - **Bench 2 root cause & optimization**: The original `0.45x` gap was caused by per-node traversal overhead (multiple 80-byte `NodeData` copies per visited node, `Node` handle + `String` attribute materializations, and per-candidate backtrack stack allocations), not missing Bloom filters. Switching full-document queries without reparenting to a flat linear arena scan with inline tag-length/first-byte filtering, zero-copy attribute span matching, and reusable backtrack scratch stacks doubled Bench 2 speed (`0.45x` → `0.91x`) and put Pion ahead of `scraper` on 20k-sibling pseudo-class queries (`1.19–1.43x`).
 - **Sanitizer defaults vs `ammonia`**: Pion is intentionally stricter than `ammonia` in default configuration: it allows 3 URL schemes (`http`, `https`, `mailto`) instead of `ammonia`'s 25 (e.g. `tel:`, `ftp:`, `sms:` require explicit `add_url_schemes`), URL-checks `cite` on `<blockquote>`/`<q>`/`<del>`/`<ins>`, never emits `on*` attributes even if allow-listed, and strips `<textarea>`/`<noembed>`/`<noframes>`/`<plaintext>` subtrees by default.
+- **SIMD Tokenization & Serialization (`v0.1.3`)**: DATA text scanning and quoted attribute scanning use `simd_find_any4_str` + `simd_find_byte_str`, and HTML text/attribute escaping in `serialize.pion` uses `simd_find_any3_str` / `simd_find_any2_str` with zero-copy `write_substring` (1.05x on `mixed_pages.html`, 1.34x on large prose HTML parse + `to_html` on Linux x86_64).
 
 ## Scope & Known Limitations
 

@@ -16,6 +16,7 @@ Zero-dependency, pure-Pion streaming CSV reader and writer modeled after Rust [`
 - **Streaming `Reader`**: `Reader::from_string`, `Reader::from_string_with_config`, `Reader::from_bytes`, `Reader::from_bytes_with_config`, `headers()`, `next_record()`, `read_record(rec)` (reusable zero-copy buffer), `read_all()`, and `position()`.
 - **`Record`**: contiguous backing buffer with byte spans (`len`, `is_empty`, `get`, `field`, `field_span`, `field_start`, `field_end`, `backing_string`, `fields`, `position`, `line`, `byte_offset`).
 - **High-Performance `Writer`**: `Writer::new`, `Writer::with_config`, `Writer::with_capacity`, `write_record`, `write_csv_record`, `write_all`, `finish`, `finish_bytes`.
+- **SIMD Field Scanning (`v0.1.3`)**: Unquoted and quoted field scanners in `Reader` (`from_string` and `from_bytes` fast paths) combine an inline short-field fast path with `simd_find_any3_{str,bytes}` (AVX2/SSE2/NEON on Native, `simd128` on Wasm32), speeding up 200k-row mixed CSV parsing by 1.06x and wide/long-field CSV parsing by 1.69x on Linux x86_64 while preserving strict RFC 3629 UTF-8 validation and line/record accounting.
 - **Opt-In Resource `Limits`**: `Limits::default()` / `Limits::unlimited()` imposes no limits (`0` for all fields, matching Rust `csv` and Go `encoding/csv`); use `Limits::strict()` (`max_record_bytes = 16 MiB`, `max_fields_per_record = 65,536`, `max_records = 10,000,000`) or custom `Limits` for untrusted inputs.
 
 ## Quick Start
