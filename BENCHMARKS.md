@@ -2882,6 +2882,19 @@ Single-certificate extension cliff (`N = 64,000` distinct extensions, `1.2 MB` D
 
 峰值 RSS Pion **2.50–2.62 MiB** / `bjq` 3.75–4.00 MiB；可执行文件 888 KB（GNU ld，`v0.1.3` 驱动 876 KB，`bjq` 2.4 MB）。`.id + 1` 对 `9007199254740993`：Pion 输出 `9007199254740994`，`bjq` 输出 `9007199254740992`。`pionc bench --compare`（每迭代 2,000 行）−55.8% ~ −69.5%，`managed_alloc_bytes` −71% ~ −80%。正确性：50 / 50 单测、`audit` 35 / 35、`wasm_smoke` 4 模一致；`v0.1.3` 与 `v0.1.4` 的 `eval_json_with_limits` 在 147,000 组（查询 × 输入 × `max_depth` × `max_steps`）与红队语料 9,021 例上逐字节一致。仍落后项：四个查询全部落后 `bjq`（0.22–0.82x），剩余开销为每行 `String` 与剪枝对象分配及求值器装箱。
 
+`v0.1.5`（SIMD + 8 字节 SWAR 字符串扫描 + 零拷贝 `run_json_bytes*` / `run_json_bytes_into*` + 编译期 `DirectPlan` 直通计划）：15 万行 NDJSON（24 MB，含嵌套 `user` 对象、转义与非 ASCII 字符串），`Linux x86_64`，`--release`，1 预热 + 7 轮轮转，三路输出 SHA-256 逐字节一致；CPU 中位数（user + sys）：
+
+| Query | `v0.1.4` `run_json` | `v0.1.5` `run_json` | `v0.1.5` `run_json_bytes_into` | `bytes_into` vs `v0.1.4` |
+| --- | ---: | ---: | ---: | ---: |
+| `.user.id` | 122.2 ms | **76.8 ms** (1.59x, −37.2%) | **55.2 ms** | **2.21x** (−54.8%) |
+| `select(.status >= 400) \| {id: .id, path: .path}` | 135.0 ms | **82.8 ms** (1.63x, −38.7%) | **70.4 ms** | **1.92x** (−47.9%) |
+| `select(.status >= 400) \| {id: .user.id, path, ms}` | 158.0 ms | **97.8 ms** (1.62x, −38.1%) | **71.6 ms** | **2.20x** (−54.6%) |
+| `.ms + 1` | 109.3 ms | **70.9 ms** (1.54x, −35.1%) | **46.2 ms** | **2.37x** (−57.7%) |
+| `.rare` | 84.6 ms | **70.1 ms** (1.21x, −17.2%) | **45.7 ms** | **1.85x** (−46.0%) |
+| `select(.status == 503) \| .user.id` | 144.1 ms | **76.6 ms** (1.88x, −46.8%) | **50.1 ms** | **2.87x** (−65.2%) |
+
+`--profile=all`（`.user.id`，15 万行）：托管堆分配由 `v0.1.4` 的 **3,600,082 次（208.97 MB）** 降至 `v0.1.5` `run_json` 的 **900,087 次（74.57 MB，−75.0%）** 与 `run_json_bytes_into` 的 **87 次（1.05 MB，−99.998%，每行 0 堆分配）**；RC `dec` 由 **8,850,130 次** 降至 **142 次（−99.998%）**。大整数精确性：`.id + 1` 对 `9007199254740993` 保持 `9007199254740994`。正确性：58 / 58 单测（Debug / Release / Wasm32）全绿，8,517 例语料三路对拍 0 差异，`wasm_smoke` 4 模一致。
+
 ### qrcode
 
 参考实现：Rust [`qrcode`](https://crates.io/crates/qrcode) `0.14.1`（基线），另列 Nayuki [`qrcodegen`](https://github.com/nayuki/QR-Code-generator) `1.8.0` 与 [`fast_qr`](https://crates.io/crates/fast_qr) `0.14.0`（均 `--release --locked`）。`sh packages/qrcode/audit/run_audit.sh bench` 在 `Darwin arm64` 上经 `scripts/bench_compare.py`（`warmup=1`、`rounds=5`，严格交替，全部实现与轮次 stdout SHA-256 逐字节一致）运行。详见 [`packages/qrcode/README.md`](packages/qrcode/README.md)。
