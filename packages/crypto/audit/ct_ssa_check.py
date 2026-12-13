@@ -178,6 +178,9 @@ def data_branches(body):
         # RC multithread ownership check (`AFK-surf/pion#533`): branches solely on public `$pion_mt_flag`.
         if label.startswith("_rct_mt") and cond == "loaduw $pion_mt_flag":
             continue
+        # Compiler value-struct sret ABI check (`qbe_sret_val.pion`): branches solely on whether caller passed `%__sret == 0`.
+        if label.startswith(("sret_vs_alloc_", "sret_vs_pass_")) and cond == "ceql %__sret, 0":
+            continue
         # Inlined `to_fixed_limbs`: `if a.len < k` compares the BigUint `len` field (offset 8).
         if label.startswith(("if_t", "pir_if_t")) and re.match(r"cs\w+w %\S+, %\S+", cond):
             lhs = cond.split()[1].rstrip(",")
