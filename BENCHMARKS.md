@@ -4672,3 +4672,26 @@ Measured on Apple M5 Max (`Darwin arm64`) with `pionc` built from `AFK-surf/pion
 | `progress` | 7 formatters x 200,000 values (Rust indicatif e946637) | 206.698 / 179.321 / 263.099 | — | 240.029 / 200.929 / 348.477 | 171.45 ns/op (Rust 147.64) | 0.86x | — | 2.14 / — / 1.95 MiB | `ecdfbed96bfba101` |
 
 Weak spots: `ansi::truncate` builds the grapheme / escape pieces of the whole line before cutting while `console` stops at the cut; `table::render_fit` measures every line with `unicode_width` and rewraps cells on every arrangement pass. The `ansi` corpus is SGR-only because Rust `console` does not recognize OSC sequences; OSC handling is checked against Node in the unit tests.
+
+## SIMD Byte-Search Rollout (`regex` v0.2.3, `markdown` v0.4.2, `json` v0.1.3, `csv` v0.1.3, `html` v0.1.3)
+
+Measured on Linux x86_64 (16 cores, AVX2) with `pionc` built from `AFK-surf/pion@835e38ca` (`--release`, on-demand `libpionrt_simd.a` linking `simd_find_any3_*`, `simd_find_any4_*`, and `simd_find_ascii_special2_*`). Each row compares unmodified `main` (`89422c8d`) vs the SIMD-enabled package via `scripts/bench_compare.py --warmup 1 --rounds 5` (strictly interleaved, stdout SHA-256 verified byte-identical across all implementations and rounds). Times are median / min / p95 in ms; speedup > 1.00x means faster.
+
+| Package | Workload | Before (ms) | After (ms) | Speedup | Delta | Peak RSS Before / After | SHA-256 |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| `regex` | `find_iter` (20k log lines x 10) | 60.328 / 57.498 / 64.587 | 18.240 / 17.014 / 20.906 | **3.31x** | -69.8% | 4.78 / 4.77 MiB | `16f877f2f550dcee` |
+| `regex` | 3-branch alt `error\|warn\|fatal` (x 40) | 98.774 / 94.826 / 131.666 | 35.765 / 34.510 / 73.342 | **2.76x** | -63.8% | 3.66 / 3.77 MiB | `a14c5a034ad6e000` |
+| `regex` | 4-branch alt `GET\|POST\|PUT\|HEAD` (x 40) | 88.232 / 85.377 / 105.569 | 7.225 / 6.361 / 15.442 | **12.21x** | -91.8% | 3.79 / 3.79 MiB | `4bebb773e824ef36` |
+| `regex` | 4-byte class `[ \t\r\n]+` (dense spaces, x 5) | 37.795 / 32.161 / 83.928 | 38.783 / 31.719 / 77.427 | 0.97x | +2.6% | 3.72 / 3.75 MiB | `44aef87347af7cf1` |
+| `markdown` | Mixed GFM -> HTML (2.50 MB) | 25.926 / 25.657 / 27.750 | 24.788 / 24.072 / 25.431 | **1.05x** | -4.4% | 18.75 / 18.73 MiB | `eb0ade9169dfd54f` |
+| `json` | W1 Parse (6k events x 5) | 129.376 / 121.874 / 130.022 | 127.890 / 122.389 / 131.074 | **1.01x** | -1.1% | 30.32 / 30.39 MiB | `f6dc207b4a9af2d5` |
+| `json` | W2 Parse+Mutate+Stringify (10k x 8) | 205.315 / 192.660 / 222.254 | 205.034 / 195.581 / 226.545 | 1.00x | -0.1% | 27.48 / 27.48 MiB | `00d7bc9247539a2f` |
+| `json` | W3 Wide 50k Keys + Canonical Stringify (x 5) | 278.035 / 241.777 / 296.949 | 271.146 / 258.338 / 299.130 | **1.03x** | -2.5% | 17.58 / 17.56 MiB | `db0c9e142e81aa1b` |
+| `json` | Medium/long string payloads parse + stringify (x 10) | 89.027 / 41.064 / 110.723 | 48.196 / 36.697 / 83.938 | **1.85x** | -45.9% | 8.82 / 8.82 MiB | `4b6917c003197055` |
+| `csv` | Read 200k mixed rows x 2 | 76.054 / 74.910 / 79.149 | 71.721 / 70.401 / 74.226 | **1.06x** | -5.7% | 16.66 / 16.66 MiB | `1ead353719fe54e5` |
+| `csv` | Read wide/long unquoted + quoted fields (8k x 10) | 19.214 / 18.726 / 24.856 | 11.356 / 10.620 / 14.538 | **1.69x** | -40.9% | 6.71 / 6.80 MiB | `6a2cad937741b594` |
+| `html` | Parse + Extract (`mixed_pages.html` x 20) | 29.910 / 28.227 / 32.606 | 28.583 / 28.347 / 30.250 | **1.05x** | -4.4% | 2.79 / 2.88 MiB | `d288e1dc3c38f778` |
+| `html` | Large prose HTML parse + `to_html` (2.5k sections x 10) | 92.706 / 79.152 / 108.196 | 69.433 / 66.698 / 70.859 | **1.34x** | -25.1% | 9.10 / 7.21 MiB | `8d17c37108a85216` |
+| `html` | XSS Sanitize + Serialize (`ugc_xss.html` x 20) | 56.237 / 51.041 / 66.031 | 57.162 / 52.556 / 74.626 | 0.98x | +1.6% | 3.15 / 4.90 MiB | `07a42875443631f0` |
+
+Notes: `json` and `csv` use inline 8-byte scalar pre-checks before invoking SIMD so short keys/fields avoid FFI call overhead (`W1/W2/W3` stay neutral-to-faster while longer strings/fields accelerate 1.69x–1.85x). Dense-match patterns (`[ \t\r\n]+` hitting every ~10 bytes) and short-tag-heavy `ugc_xss.html` stay near parity (0.97x–0.98x).
