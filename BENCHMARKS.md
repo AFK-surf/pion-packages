@@ -4554,6 +4554,36 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41)` `--r
 
 Note: both programs run the full open + lookup + extract sequence end-to-end without per-phase split timing; Pion uses 2.13× less peak RSS (3.25 MiB vs 6.91 MiB) and runs at 0.60× of Go on total wall time.
 
+## geodata v0.2.0
+
+Measured on `Linux x86_64` (`AMD Ryzen 7 PRO 8845HS`) with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.42, self-hosted)` (`AFK-surf/pion@835e38ca`, `--release`) and `go1.24.4` (`crypto/sha3`) via `sh packages/geodata/bench/run_bench.sh` (`--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 verified byte-for-byte identical across every workload and round).
+
+Inputs generated deterministically by `packages/geodata/bench/gen_pack.py`:
+- **`pack.tgeo` (`316,601 B` / `309.2 KiB`)**: `.tgeo` v2 pack with 10 sorted GeoIP buckets — 8 ISO alpha-2 countries (`AU`, `CN`, `DE`, `GB`, `JP`, `KR`, `SG`, `US`, each 512 disjoint IPv4 intervals + 256 disjoint IPv6 intervals) plus 2 non-alpha-2 buckets (`CLOUDFLARE` overlapping `US`, and `PRIVATE`), and 8 GeoSite categories × 512 entries = 4,096 entries.
+- **`pack.tasn` (`295,012 B` / `288.1 KiB`)**: `.tasn` v1 pack with 16,384 IPv4 transitions (8,192 assigned `/17` blocks alternating with 8,192 unassigned holes across `0x01000000..0x21000000`) and 8,192 IPv6 transitions (4,096 assigned blocks alternating with 4,096 unassigned holes across `hi` in `0x2001000000000000..0x2001000000004000`).
+
+Sampling distributions:
+- `combined`: 25× `GeoPack::open` + 400,000 `lookup_v4` (Knuth hash across 8 alpha-2 `/8` blocks) + 40× `extract_geosite_spec` (`cat3@cn`, `cat7@!cn`).
+- `reverse_lookup_v4(alpha2_only=true)`: 200,000 queries — 80% Knuth-hashed across the 8 alpha-2 `/8` blocks (~20% overall hit rate across all 8 alpha-2 countries, skipping `CLOUDFLARE`/`PRIVATE`) + 20% in `PRIVATE`/unallocated space (guaranteed miss).
+- `reverse_lookup_v6(alpha2_only=true)`: 200,000 queries — 80% Knuth-hashed across the 8 alpha-2 IPv6 prefixes (~40% overall hit rate, skipping `CLOUDFLARE`/`PRIVATE`) + 20% in `fc00::`/`fe80::` (guaranteed miss).
+- `AsnPack::lookup_v4` / `lookup_v6`: 500,000 queries each — uniform Knuth hash across the full assigned+hole address span (50% hit / 50% miss).
+
+| Workload | Pion Median (Min / P95) | Go Median (Min / P95) | Pion ns/op | Go ns/op | Peak RSS (Pion / Go) | Speedup (vs Go) | Stdout SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `combined` (`400,065` ops) | 150.251 ms (135.330 / 183.999) | 108.976 ms (101.553 / 115.706) | 375.57 | 272.40 | **4.74 MiB** / 9.91 MiB | 0.73× | `8fa960ac74472825…` |
+| `GeoPack::open_geoip_borrowed(verify_digest=true)` × 100 | 198.065 ms (182.446 / 234.835) | 137.127 ms (118.212 / 156.024) | 1,980,646.49 | 1,371,274.30 | **2.12 MiB** / 3.85 MiB | 0.69× | `9f231fa535dc1d5e…` |
+| `GeoPack::open_geoip_borrowed(verify_digest=false)` × 500 | 39.962 ms (39.745 / 43.258) | 18.283 ms (18.041 / 26.902) | 79,924.70 | 36,565.42 | **2.03 MiB** / 3.68 MiB | 0.46× | `5ce64b1c31c46f0f…` |
+| `GeoPack::reverse_lookup_v4(alpha2_only=true)` × 200k | 54.116 ms (44.264 / 88.277) | 36.687 ms (32.063 / 39.414) | 270.58 | 183.43 | **2.12 MiB** / 2.46 MiB | 0.68× | `07ea3112bcd6c988…` |
+| `GeoPack::reverse_lookup_v6(alpha2_only=true)` × 200k | 100.073 ms (91.460 / 157.697) | 39.083 ms (37.835 / 44.809) | 500.37 | 195.41 | 3.87 MiB / 3.68 MiB | 0.39× | `e2cbd556d2268871…` |
+| `AsnPack::open_borrowed(verify_digest=true)` × 100 | 211.412 ms (194.659 / 229.967) | 137.233 ms (124.610 / 155.871) | 2,114,119.44 | 1,372,333.09 | **2.04 MiB** / 3.68 MiB | 0.65× | `43b416486bf96110…` |
+| `AsnPack::open_borrowed(verify_digest=false)` × 500 | 62.184 ms (55.202 / 81.137) | 32.925 ms (27.220 / 37.397) | 124,368.50 | 65,850.19 | **2.03 MiB** / 3.68 MiB | 0.53× | `f8e03264ae7b2918…` |
+| `AsnPack::lookup_v4` × 500k | 65.770 ms (64.448 / 78.476) | 52.116 ms (50.887 / 66.057) | 131.54 | 104.23 | **2.04 MiB** / 5.77 MiB | 0.79× | `d5d46d75200ea109…` |
+| `AsnPack::lookup_v6` × 500k | 119.724 ms (112.052 / 128.696) | 66.579 ms (57.386 / 72.049) | 239.45 | 133.16 | **2.03 MiB** / 3.68 MiB | 0.56× | `f079ab5a43c9ef5c…` |
+
+Notes: skipping SHA3-384 (`verify_digest=false`) speeds up `GeoPack::open_geoip_borrowed` by **24.8×** (1.98 ms → 79.9 µs/open) and `AsnPack::open_borrowed` by **17.0×** (2.11 ms → 124.4 µs/open). Pion stays at ~2.0–2.1 MiB peak RSS across single-pack workloads (1.8×–2.8× lower than Go), while IPv6 128-bit comparison loops currently trail Go (`0.39×`–`0.56×`).
+
+Reference production-scale pack measurements (same host): `.tgeo` (16.66 MB) `open_geoip_borrowed` `74.6 ms → 5.1 ms` (`verify_digest=true → false`); `.tasn` (7.29 MiB) `open_borrowed` `31.3 ms → 1.8 ms` (`verify_digest=true → false`), `RssAnon +20–44 KB`.
+
 
 ## `wasm_vm` v0.1.0
 
