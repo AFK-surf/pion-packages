@@ -15,13 +15,14 @@ Pure Pion, zero-C-dependency, zero-`World`, Native + `wasm32` compatible linear-
   - **Unicode 16.0.0 support** (matching `regex-syntax 0.8.12`): compact prefix-shared `Sparse` UTF-8 byte-automaton tries, full UCD 16.0.0 General Categories (`L`/`Lu`/`Ll`/`Lt`/`Lm`/`Lo`/`LC`, `M`/`Mn`/`Mc`/`Me`, `N`/`Nd`/`Nl`/`No`, `P`/`Pc`..`Po`, `S`/`Sm`..`So`, `Z`/`Zs`..`Zp`, `C`/`Cc`..`Cn`), major Scripts (`Latin`, `Greek`, `Cyrillic`, `Han`, `Hiragana`, `Katakana`, `Arabic`, `Hebrew`, `Hangul`, `Common`, `Inherited`, `Devanagari`, `Thai`, `ASCII`), full UCD 16.0.0 Simple Case Folding (`(?i)`), and compile-time rejection of `(?-u)` patterns that can match invalid UTF-8 bytes on `String` haystacks.
   - Strict compile-time limits: `nest_limit` (covering both `(` and `[`, default `250`, returning `NestLimitExceeded`) and `size_limit` (`CompiledTooBig`).
 - **Multi-tier linear-time execution architecture**:
-  - **Prefilter**: exact-literal fast path, required literal-prefix & leading-look-prefix byte scan (`\bword\b`), multi-literal **Packed-Pair** 2-byte bitmap prefilter (8 KB L1-resident bitmap for 2–16 fixed-offset ASCII alternation branches, strictly leftmost-first & linear-time), and 256-entry `FirstBytes` skip table.
+  - **Prefilter**: exact-literal fast path, required literal-prefix (including the required copies of a repeated literal: `fn[ ]+` searches `fn `) & leading-look-prefix search (`\bword\b`), all through the toolchain's SIMD substring search (`simd_find_str` / `simd_find_bytes`: AVX2 / SSE2 / NEON on Native, `simd128` on Wasm32, Two-Way worst case `O(n + m)`); multi-literal **Packed-Pair** 2-byte bitmap prefilter (8 KB L1-resident bitmap for 2–16 fixed-offset ASCII alternation branches, strictly leftmost-first & linear-time; candidates from `simd_find_byte_*` / `simd_find_any2_*` when every literal starts with one of at most two bytes, `foo|bar`); and a 256-entry `FirstBytes` skip table, replaced by `simd_find_byte_*` / `simd_find_any2_*` when only one or two bytes can start a match (`[fF]n\s+`). The literal is stored at compile time both as a `String` and as an `ImmBytes`, so the search allocates nothing.
   - **ByteClassSet**: `O(N + 256)` byte equivalence-class compression (`num_classes <= 256`) with power-of-2 physical `row_stride` (`sid = st >> stride_shift`, zero per-byte `idiv`).
   - **Hybrid Lazy DFA**: on-demand memory-bounded (~16 MiB cap) forward & reverse Lazy DFA with `SPECIAL_BIT` two-tier hot loop (zero calls / zero table reloads on non-special transitions), `cache_gen`-guarded cache flush safety, priority-ordered break-on-match (including conditional `(?m)$` and ASCII `\b`/`\B`, cleanly falling back to PikeVM on non-ASCII bytes under Unicode `\b`/`\B`), plus hybrid `RegexSet` splitting non-`\b` and `\b` rules so non-`\b` rules always stay on the single-pass DFA fast path.
   - **One-Pass DFA**: compiles unambiguous capture-group NFAs into a single-pass table-driven DFA with 64-bit capture slot masks (zero allocations per match).
   - **Thompson / Cox PikeVM**: flat parallel-array `O(N × M)` fallback with reusable generation-stamped `PikeVmCache` (zero per-call state-array allocations) and compact `Sparse` UTF-8 trie states.
   - **Zero-slice replacement**: shared `replacen` loop with no-`$` literal fast path (`find_span_at` + `StringBuilder::write_substring`) and bulk-copy `Captures::expand_into`.
 - **Rich API**: `is_match`, `is_match_at`, `find`, `find_at`, `find_span_at`, `find_spans_into`, `find_iter`, `captures`, `captures_at`, `captures_slots_at`, `captures_iter`, `replace`, `replace_all`, `replacen` (`$0`, `$1`, `${1}`, `$name`, `${name}`, `${}`, `$$`), `split`, `splitn` (all following Rust/Go abutting empty-match skipping), and multi-pattern `RegexSet`.
+- **Zero-copy `Bytes` ranges**: `is_match_bytes(data, start, end)`, `find_bytes_span(data, start, end)` and `find_bytes_spans_into(data, start, end, out)` search `data[start .. end)` without building a `String` (a line of a read buffer, an `fs_mmap_ro` mapping, a network frame). The range is read as if it were its own string: `^` / `\A` / `(?m)^` hold at `start`, `$` / `\z` / `(?m)$` at `end`, and `\b` / `\B` and UTF-8 boundaries see nothing outside it, so each result is exactly that of the `String` API on `data.slice(start, end).to_string()` (spans are absolute offsets of `data`). An invalid range (`start < 0`, `end < start`, `end > data.length()`) gives `false` / `None` / an empty `out`, never a panic.
 - **Dual target**: Native + `wasm32` (`packages/regex/wasm_smoke` and `packages/regex/audit/release_probe` verified across all 4 build modes: Native/Wasm32 × debug/`--release`, 100% byte-identical transcripts across 28,783 differential cases).
 
 ## API Overview
@@ -31,6 +32,14 @@ Pure Pion, zero-C-dependency, zero-`World`, Native + `wasm32` compatible linear-
 let re = regex::compile("(?P<year>\\d{4})-(?P<month>\\d{2})-(?P<day>\\d{2})")?
 re.is_match("date: 2026-11-23")                        // true
 re.replace_all("2026-11-23", "$day/$month/$year")      // "23/11/2026"
+
+// Search a range of a byte buffer, no String built (e.g. one line of a read_into buffer)
+let text = "let x = 1\nfn main() {}\n"
+let buf = Bytes::new(text.length())
+buf.copy_from_string(0, text, 0, text.length())
+let fn_re = regex::compile("^fn\\s+\\w+")?
+fn_re.is_match_bytes(buf, 10, 22)                     // true: `^` is the range start
+fn_re.find_bytes_span(buf, 10, 22)                    // Some((10, 17))
 
 // Multi-pattern RegexSet (single O(N) pass)
 let set = regex::compile_set(["ERROR", "status=50[0-9]", "^2026-"])?
