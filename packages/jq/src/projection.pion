@@ -1,0 +1,1246 @@
+///| Compile-time root path projection and the projected strict RFC 8259 parser.
+///|
+///| `build_projection` walks a compiled query and records which literal key paths
+///| below the root input `.` it can observe. Every value the query can observe as a
+///| whole (output, arithmetic, comparison, iteration, builtins, variable binding,
+///| ...) is marked *full*; a path that is only ever indexed by literal field names
+///| keeps just those fields. Anything the analysis does not model (user `def`s)
+///| gives up and returns `None`, and the caller parses the whole input.
+///|
+///| `parse_json_projected` then parses the input with the plan: objects on a plan
+///| node keep only the planned keys, everything else is still validated byte by
+///| byte (syntax, UTF-8, escapes and nesting depth, with the same error messages as
+///| `parse_json_to_jqval`) but builds no values. Non-objects on a plan node are
+///| parsed whole, so field access on them fails exactly as on the full value.
+
+///| One plan node: `keys[i]` is kept and its value is parsed with plan node
+///| `kids[i]` (`-1` means parse the whole value).
+struct ProjNode {
+  keys : Array[String]
+  kids : Array[Int]
+}
+
+///| Projection plan, node 0 is the root input.
+struct ProjPlan {
+  nodes : Array[ProjNode]
+}
+
+///| Analysis state: one entry per abstract path node below the root.
+struct ProjBuilder {
+  exprs : Array[Expr]
+  node_keys : Array[Array[String]]
+  node_kids : Array[Array[Int]]
+  node_full : Array[Bool]
+  mut bail : Bool
+  mut depth : Int
+}
+
+let PROJ_MAX_DEPTH : Int = 512
+
+let PROJ_MAX_NODES : Int = 256
+
+let PROJ_MAX_SET : Int = 64
+
+fn ProjBuilder::child(self : ProjBuilder, node : Int, key : String) -> Int {
+  if self.bail {
+    return 0
+  }
+  let keys = self.node_keys[node]
+  let mut i = 0
+  while i < keys.length() {
+    if keys[i] == key {
+      return self.node_kids[node][i]
+    }
+    i = i + 1
+  }
+  let id = self.node_keys.length()
+  if id >= PROJ_MAX_NODES {
+    self.bail = true
+    return 0
+  }
+  self.node_keys.push([])
+  self.node_kids.push([])
+  self.node_full.push(false)
+  self.node_keys[node].push(key)
+  self.node_kids[node].push(id)
+  id
+}
+
+fn ProjBuilder::children(self : ProjBuilder, set : Array[Int], key : String) -> Array[Int] {
+  let out : Array[Int] = []
+  let mut i = 0
+  while i < set.length() {
+    if self.bail {
+      return []
+    }
+    let kid = self.child(set[i], key)
+    if self.bail {
+      return []
+    }
+    proj_set_add(out, kid)
+    if out.length() > PROJ_MAX_SET {
+      self.bail = true
+      return []
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn ProjBuilder::demand(self : ProjBuilder, set : Array[Int]) -> Unit {
+  let mut i = 0
+  while i < set.length() {
+    self.node_full[set[i]] = true
+    i = i + 1
+  }
+}
+
+fn proj_set_add(set : Array[Int], v : Int) -> Unit {
+  let mut i = 0
+  while i < set.length() {
+    if set[i] == v {
+      return
+    }
+    i = i + 1
+  }
+  set.push(v)
+}
+
+fn ProjBuilder::union(self : ProjBuilder, a : Array[Int], b : Array[Int]) -> Array[Int] {
+  if self.bail {
+    return []
+  }
+  if a.length() == 0 {
+    if b.length() > PROJ_MAX_SET {
+      self.bail = true
+      return []
+    }
+    return b
+  }
+  if b.length() == 0 {
+    if a.length() > PROJ_MAX_SET {
+      self.bail = true
+      return []
+    }
+    return a
+  }
+  let out : Array[Int] = []
+  let mut i = 0
+  while i < a.length() {
+    proj_set_add(out, a[i])
+    if out.length() > PROJ_MAX_SET {
+      self.bail = true
+      return []
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < b.length() {
+    proj_set_add(out, b[i])
+    if out.length() > PROJ_MAX_SET {
+      self.bail = true
+      return []
+    }
+    i = i + 1
+  }
+  out
+}
+
+///| Analyze `e` evaluated on `input` and demand its whole output.
+fn ProjBuilder::use_all(self : ProjBuilder, e : Int, input : Array[Int]) -> Unit {
+  if e >= 0 {
+    self.demand(self.analyze(e, input))
+  }
+}
+
+///| Analyze the computed keys of a destructuring pattern (evaluated on `input`).
+fn ProjBuilder::use_pattern(self : ProjBuilder, pat : Pattern, input : Array[Int]) -> Unit {
+  match pat {
+    Pattern::Var(_) => ()
+    Pattern::ArrayPat(items) => {
+      let mut i = 0
+      while i < items.length() {
+        self.use_pattern(items[i], input)
+        i = i + 1
+      }
+    }
+    Pattern::ObjPat(entries) => {
+      let mut i = 0
+      while i < entries.length() {
+        let (k, sub) = entries[i]
+        match k {
+          PatKey::ExprKey(ke) => self.use_all(ke, input)
+          PatKey::LitKey(_) => ()
+        }
+        self.use_pattern(sub, input)
+        i = i + 1
+      }
+    }
+    Pattern::AltPat(alts) => {
+      let mut i = 0
+      while i < alts.length() {
+        self.use_pattern(alts[i], input)
+        i = i + 1
+      }
+    }
+  }
+}
+
+///| Abstractly evaluate expression `e` on an input that is one of the root path
+///| nodes in `input` (or a value not sharing pruned data, when `input` is empty).
+///| Returns the root path nodes its outputs may be (values not listed are
+///| complete). Operations that observe a value beyond literal field access or
+///| truthiness demand it whole.
+fn ProjBuilder::analyze(self : ProjBuilder, e : Int, input : Array[Int]) -> Array[Int] {
+  if self.bail || e < 0 {
+    return []
+  }
+  self.depth = self.depth + 1
+  if self.depth > PROJ_MAX_DEPTH {
+    self.bail = true
+    self.depth = self.depth - 1
+    return []
+  }
+  let out = self.analyze_inner(e, input)
+  self.depth = self.depth - 1
+  out
+}
+
+fn ProjBuilder::analyze_inner(self : ProjBuilder, e : Int, input : Array[Int]) -> Array[Int] {
+  let none : Array[Int] = []
+  match self.exprs[e] {
+    Expr::Identity => input
+    Expr::Recurse | Expr::Format(_) => {
+      self.demand(input)
+      none
+    }
+    Expr::NullLit | Expr::BoolLit(_) | Expr::NumLit(_) | Expr::StrLit(_) |
+    Expr::VarRef(_) | Expr::Break(_) => none
+    Expr::StrInterp(_, parts) => {
+      let mut i = 0
+      while i < parts.length() {
+        match parts[i] {
+          StrPart::Interp(pe) => self.use_all(pe, input)
+          StrPart::Lit(_) => ()
+        }
+        i = i + 1
+      }
+      none
+    }
+    Expr::ArrayCons(inner) => {
+      self.use_all(inner, input)
+      none
+    }
+    Expr::ObjCons(entries) => {
+      let mut i = 0
+      while i < entries.length() {
+        match entries[i].key {
+          ObjKey::Expr(ke) => self.use_all(ke, input)
+          _ => ()
+        }
+        self.use_all(entries[i].val_expr, input)
+        i = i + 1
+      }
+      none
+    }
+    Expr::Field(t, k, _) => self.children(self.analyze(t, input), k)
+    Expr::FieldChain(t, fields) => {
+      let mut cur = self.analyze(t, input)
+      let mut i = 0
+      while i < fields.length() {
+        let (k, _) = fields[i]
+        cur = self.children(cur, k)
+        i = i + 1
+      }
+      cur
+    }
+    Expr::Index(t, idx, _) => {
+      let target = self.analyze(t, input)
+      match self.exprs[idx] {
+        Expr::StrLit(k) => self.children(target, k)
+        _ => {
+          self.demand(target)
+          self.use_all(idx, input)
+          none
+        }
+      }
+    }
+    Expr::Slice(t, s, en, _) => {
+      self.use_all(t, input)
+      self.use_all(s, input)
+      self.use_all(en, input)
+      none
+    }
+    Expr::Iter(t, _) | Expr::Neg(t) | Expr::Pos(t) => {
+      self.use_all(t, input)
+      none
+    }
+    Expr::Optional(t) | Expr::Label(_, t) => self.analyze(t, input)
+    Expr::Bin(op, l, r) =>
+    match op {
+      BinOp::Pipe => self.analyze(r, self.analyze(l, input))
+      BinOp::Comma | BinOp::Alt =>
+      self.union(self.analyze(l, input), self.analyze(r, input))
+      BinOp::Or | BinOp::And => {
+        // Only truthiness is observed; a pruned object is truthy like the full one.
+        let _ = self.analyze(l, input)
+        let _ = self.analyze(r, input)
+        none
+      }
+      BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge |
+      BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+        self.use_all(l, input)
+        self.use_all(r, input)
+        none
+      }
+      _ => {
+        // Assignment operators rebuild the whole input.
+        self.demand(input)
+        self.use_all(l, input)
+        self.use_all(r, input)
+        none
+      }
+    }
+    Expr::PipeChain(stages) => {
+      let mut cur = input
+      let mut i = 0
+      while i < stages.length() {
+        cur = self.analyze(stages[i], cur)
+        i = i + 1
+      }
+      cur
+    }
+    Expr::CommaChain(items) => {
+      let mut out = none
+      let mut i = 0
+      while i < items.length() {
+        out = self.union(out, self.analyze(items[i], input))
+        i = i + 1
+      }
+      out
+    }
+    Expr::AddChain(first, rest) => {
+      self.use_all(first, input)
+      let mut i = 0
+      while i < rest.length() {
+        let (_, re) = rest[i]
+        self.use_all(re, input)
+        i = i + 1
+      }
+      none
+    }
+    Expr::If(c, t, elifs, el) => {
+      let _ = self.analyze(c, input)
+      let mut out = self.analyze(t, input)
+      let mut i = 0
+      while i < elifs.length() {
+        let _ = self.analyze(elifs[i].cond, input)
+        out = self.union(out, self.analyze(elifs[i].body, input))
+        i = i + 1
+      }
+      if el < 0 {
+        self.union(out, input)
+      } else {
+        self.union(out, self.analyze(el, input))
+      }
+    }
+    Expr::Try(b, c) => {
+      let out = self.analyze(b, input)
+      self.union(out, self.analyze(c, none))
+    }
+    Expr::As(v, pat, body) => {
+      self.use_all(v, input)
+      self.use_pattern(pat, input)
+      self.analyze(body, input)
+    }
+    Expr::Reduce(s, pat, init_e, upd_e) => {
+      self.use_all(s, input)
+      self.use_pattern(pat, input)
+      self.use_all(init_e, input)
+      self.use_all(upd_e, none)
+      none
+    }
+    Expr::Foreach(s, pat, init_e, upd_e, ext_e) => {
+      self.use_all(s, input)
+      self.use_pattern(pat, input)
+      self.use_all(init_e, input)
+      self.use_all(upd_e, none)
+      self.use_all(ext_e, none)
+      none
+    }
+    Expr::Def(_, _, _, _) => {
+      self.bail = true
+      none
+    }
+    Expr::Call(name, args) => {
+      if name == "select" && args.length() == 1 {
+        let _ = self.analyze(args[0], input)
+        return input
+      }
+      if args.length() == 0 && (name == "empty" || name == "not") {
+        return none
+      }
+      // Any other builtin may observe its whole input and arguments.
+      self.demand(input)
+      let mut i = 0
+      while i < args.length() {
+        self.use_all(args[i], input)
+        i = i + 1
+      }
+      none
+    }
+  }
+}
+
+fn ProjBuilder::emit_node(self : ProjBuilder, node : Int, nodes : Array[ProjNode]) -> Int {
+  if self.node_full[node] || self.node_keys[node].length() == 0 {
+    return -1
+  }
+  let id = nodes.length()
+  nodes.push(ProjNode::{ keys: [], kids: [] })
+  let keys = self.node_keys[node]
+  let out_keys : Array[String] = []
+  let out_kids : Array[Int] = []
+  let mut i = 0
+  while i < keys.length() {
+    out_keys.push(keys[i])
+    out_kids.push(self.emit_node(self.node_kids[node][i], nodes))
+    i = i + 1
+  }
+  nodes[id] = ProjNode::{ keys: out_keys, kids: out_kids }
+  id
+}
+
+///| Conservative root projection for a compiled query, or `None` when the query
+///| may observe the root input beyond a finite set of literal key paths.
+fn build_projection(exprs : Array[Expr], root : Int) -> Option[ProjPlan] {
+  let b = ProjBuilder::{
+    exprs: exprs,
+    node_keys: [[]],
+    node_kids: [[]],
+    node_full: [false],
+    bail: false,
+    depth: 0,
+  }
+  b.demand(b.analyze(root, [0]))
+  if b.bail || b.node_full[0] {
+    return None
+  }
+  let nodes : Array[ProjNode] = [ProjNode::{ keys: [], kids: [] }]
+  let keys = b.node_keys[0]
+  let out_keys : Array[String] = []
+  let out_kids : Array[Int] = []
+  let mut i = 0
+  while i < keys.length() {
+    out_keys.push(keys[i])
+    out_kids.push(b.emit_node(b.node_kids[0][i], nodes))
+    i = i + 1
+  }
+  nodes[0] = ProjNode::{ keys: out_keys, kids: out_kids }
+  Some(ProjPlan::{ nodes: nodes })
+}
+
+///| Whether the query references `$ENV` anywhere.
+fn query_uses_env(exprs : Array[Expr]) -> Bool {
+  let mut i = 0
+  while i < exprs.length() {
+    match exprs[i] {
+      Expr::VarRef(name) => if name == "ENV" { return true }
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------
+// Validating skip (no values built)
+// ---------------------------------------------------------------------------
+// The scanners below return the index after what they scanned, or a negative
+// `SKIP_E_*` code; `skip_error` turns a code into the exact error the full
+// parser reports at the same place. Returning plain `Int`s keeps the skip path
+// free of heap allocation (no `Result` or tuple boxes per member).
+
+let SKIP_E_QUOTE : Int = -1
+let SKIP_E_ESC_END : Int = -2
+let SKIP_E_U_SHORT : Int = -3
+let SKIP_E_U_BAD : Int = -4
+let SKIP_E_U_SURR : Int = -5
+let SKIP_E_ESC_BAD : Int = -6
+let SKIP_E_CTRL : Int = -7
+let SKIP_E_UTF8_SEQ : Int = -8
+let SKIP_E_UTF8_CONT : Int = -9
+let SKIP_E_UTF8_TRUNC : Int = -10
+let SKIP_E_UTF8_OVERLONG : Int = -11
+let SKIP_E_UTF8_4 : Int = -12
+let SKIP_E_UTF8_RANGE : Int = -13
+let SKIP_E_UTF8_LEAD : Int = -14
+let SKIP_E_STR_END : Int = -15
+let SKIP_E_NUM : Int = -16
+let SKIP_E_NUM_ZERO : Int = -17
+let SKIP_E_NUM_FRAC : Int = -18
+let SKIP_E_NUM_EXP : Int = -19
+let SKIP_E_EOF : Int = -20
+let SKIP_E_DEPTH : Int = -21
+let SKIP_E_COLON : Int = -22
+let SKIP_E_TOKEN : Int = -23
+let SKIP_E_CHAR : Int = -24
+let SKIP_E_OBJ_END : Int = -25
+let SKIP_E_ARR_END : Int = -26
+let SKIP_E_OBJ_SEP : Int = -27
+let SKIP_E_ARR_SEP : Int = -28
+
+fn skip_error(code : Int) -> JqError {
+  if code == SKIP_E_DEPTH {
+    return JqError::LimitExceeded("max JSON parse depth exceeded")
+  }
+  let msg = if code == SKIP_E_QUOTE {
+    "expected '\"'"
+  } else if code == SKIP_E_ESC_END {
+    "unterminated escape"
+  } else if code == SKIP_E_U_SHORT {
+    "incomplete \\uXXXX escape"
+  } else if code == SKIP_E_U_BAD {
+    "invalid \\uXXXX escape"
+  } else if code == SKIP_E_U_SURR {
+    "invalid \\uXXXX surrogate"
+  } else if code == SKIP_E_ESC_BAD {
+    "invalid escape sequence"
+  } else if code == SKIP_E_CTRL {
+    "unescaped control character in string"
+  } else if code == SKIP_E_UTF8_SEQ {
+    "invalid UTF-8 sequence"
+  } else if code == SKIP_E_UTF8_CONT {
+    "invalid UTF-8 continuation"
+  } else if code == SKIP_E_UTF8_TRUNC {
+    "truncated UTF-8 sequence"
+  } else if code == SKIP_E_UTF8_OVERLONG {
+    "invalid UTF-8 overlong or surrogate"
+  } else if code == SKIP_E_UTF8_4 {
+    "invalid UTF-8 4-byte sequence"
+  } else if code == SKIP_E_UTF8_RANGE {
+    "invalid UTF-8 range"
+  } else if code == SKIP_E_UTF8_LEAD {
+    "invalid UTF-8 lead byte"
+  } else if code == SKIP_E_STR_END {
+    "unterminated string"
+  } else if code == SKIP_E_NUM {
+    "invalid number"
+  } else if code == SKIP_E_NUM_ZERO {
+    "leading zero in JSON number"
+  } else if code == SKIP_E_NUM_FRAC {
+    "expected digit after decimal point"
+  } else if code == SKIP_E_NUM_EXP {
+    "expected digit in exponent"
+  } else if code == SKIP_E_EOF {
+    "unexpected end of JSON"
+  } else if code == SKIP_E_COLON {
+    "expected ':' after object key"
+  } else if code == SKIP_E_TOKEN {
+    "invalid token"
+  } else if code == SKIP_E_CHAR {
+    "unexpected character in JSON"
+  } else if code == SKIP_E_OBJ_END {
+    "unterminated object"
+  } else if code == SKIP_E_ARR_END {
+    "unterminated array"
+  } else if code == SKIP_E_OBJ_SEP {
+    "expected ',' or '}' in object"
+  } else if code == SKIP_E_ARR_SEP {
+    "expected ',' or ']' in array"
+  } else {
+    "internal parser error"
+  }
+  JqError::InvalidJson(msg)
+}
+
+///| Value of 4 hex digits at `start`, or -1 (bounds checked by the caller).
+fn skip_hex4(src : String, start : Int) -> Int {
+  let mut v = 0
+  let mut k = 0
+  while k < 4 {
+    let h = hex_val(src.code_unit_at(start + k))
+    if h < 0 {
+      return -1
+    }
+    v = v * 16 + h
+    k = k + 1
+  }
+  v
+}
+
+///| Validate a JSON string starting at `start` exactly like `json_parse_string`
+///| (same checks, same first error) without building it.
+fn json_skip_string(src : String, start : Int) -> Int {
+  let n = src.length()
+  if start >= n || src.code_unit_at(start) != 34 {
+    return SKIP_E_QUOTE
+  }
+  let mut i = start + 1
+  while i < n {
+    let b = src.code_unit_at(i)
+    if b == 34 {
+      return i + 1
+    }
+    if b >= 0x20 && b < 0x80 && b != 92 {
+      i = i + 1
+    } else if b == 92 {
+      if i + 1 >= n {
+        return SKIP_E_ESC_END
+      }
+      let esc = src.code_unit_at(i + 1)
+      if esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116 {
+        i = i + 2
+      } else if esc == 117 {
+        if i + 6 > n {
+          return SKIP_E_U_SHORT
+        }
+        let u1 = skip_hex4(src, i + 2)
+        if u1 < 0 {
+          return SKIP_E_U_BAD
+        }
+        i = i + 6
+        if is_high_surrogate(u1) && i + 6 <= n && src.code_unit_at(i) == 92 && src.code_unit_at(i + 1) == 117 {
+          let u2 = skip_hex4(src, i + 2)
+          if u2 < 0 {
+            return SKIP_E_U_SURR
+          }
+          if is_low_surrogate(u2) {
+            i = i + 6
+          }
+        }
+      } else {
+        return SKIP_E_ESC_BAD
+      }
+    } else if b < 0x20 {
+      return SKIP_E_CTRL
+    } else if (b & 0xE0) == 0xC0 {
+      if i + 1 >= n || b < 0xC2 {
+        return SKIP_E_UTF8_SEQ
+      }
+      if (src.code_unit_at(i + 1) & 0xC0) != 0x80 {
+        return SKIP_E_UTF8_CONT
+      }
+      i = i + 2
+    } else if (b & 0xF0) == 0xE0 {
+      if i + 2 >= n {
+        return SKIP_E_UTF8_TRUNC
+      }
+      let b1 = src.code_unit_at(i + 1)
+      let b2 = src.code_unit_at(i + 2)
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+        return SKIP_E_UTF8_CONT
+      }
+      if (b == 0xE0 && b1 < 0xA0) || (b == 0xED && b1 >= 0xA0) {
+        return SKIP_E_UTF8_OVERLONG
+      }
+      i = i + 3
+    } else if (b & 0xF8) == 0xF0 {
+      if i + 3 >= n || b > 0xF4 {
+        return SKIP_E_UTF8_4
+      }
+      let b1 = src.code_unit_at(i + 1)
+      let b2 = src.code_unit_at(i + 2)
+      let b3 = src.code_unit_at(i + 3)
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+        return SKIP_E_UTF8_CONT
+      }
+      if (b == 0xF0 && b1 < 0x90) || (b == 0xF4 && b1 >= 0x90) {
+        return SKIP_E_UTF8_RANGE
+      }
+      i = i + 4
+    } else {
+      return SKIP_E_UTF8_LEAD
+    }
+  }
+  SKIP_E_STR_END
+}
+
+///| Validate a JSON number exactly like `json_parse_number` without building it.
+fn json_skip_number(src : String, start : Int) -> Int {
+  let n = src.length()
+  let mut i = start
+  if i < n && src.code_unit_at(i) == 45 {
+    i = i + 1
+  }
+  if i >= n {
+    return SKIP_E_NUM
+  }
+  let c0 = src.code_unit_at(i)
+  if c0 == 48 {
+    i = i + 1
+    if i < n && is_ascii_digit(src.code_unit_at(i)) {
+      return SKIP_E_NUM_ZERO
+    }
+  } else if c0 >= 49 && c0 <= 57 {
+    i = i + 1
+    while i < n && is_ascii_digit(src.code_unit_at(i)) {
+      i = i + 1
+    }
+  } else {
+    return SKIP_E_NUM
+  }
+  if i < n && src.code_unit_at(i) == 46 {
+    i = i + 1
+    if i >= n || !is_ascii_digit(src.code_unit_at(i)) {
+      return SKIP_E_NUM_FRAC
+    }
+    while i < n && is_ascii_digit(src.code_unit_at(i)) {
+      i = i + 1
+    }
+  }
+  if i < n && (src.code_unit_at(i) == 101 || src.code_unit_at(i) == 69) {
+    i = i + 1
+    if i < n && (src.code_unit_at(i) == 43 || src.code_unit_at(i) == 45) {
+      i = i + 1
+    }
+    if i >= n || !is_ascii_digit(src.code_unit_at(i)) {
+      return SKIP_E_NUM_EXP
+    }
+    while i < n && is_ascii_digit(src.code_unit_at(i)) {
+      i = i + 1
+    }
+  }
+  i
+}
+
+///| Skip an object key and the `:` after it, starting at the key's quote.
+///| Returns the index of the member value (after whitespace) or a code.
+fn skip_key_colon(src : String, start : Int) -> Int {
+  let j = json_skip_string(src, start)
+  if j < 0 {
+    return j
+  }
+  let i = json_skip_ws(src, j)
+  if i >= src.length() || src.code_unit_at(i) != 58 {
+    return SKIP_E_COLON
+  }
+  json_skip_ws(src, i + 1)
+}
+
+///| Validate one JSON value at `start` (after whitespace) exactly like
+///| `parse_json_to_jqval` would while parsing it as a member of `base_depth`
+///| open containers, without building anything. Iterative: O(1) call stack;
+///| container kinds are bits of an `Int64` (an array only past 62 levels).
+///| Returns the index right after the value, or a negative code.
+fn json_skip_value(src : String, start : Int, base_depth : Int, max_depth : Int) -> Int {
+  let n = src.length()
+  let mut low = 0L
+  let mut high : Option[Array[Bool]] = None
+  let mut depth = 0
+  let mut i = start
+  while true {
+    // Expect a value at `i`.
+    if i >= n {
+      return SKIP_E_EOF
+    }
+    let b = src.code_unit_at(i)
+    if b == 34 {
+      i = json_skip_string(src, i)
+    } else if b == 45 || (b >= 48 && b <= 57) {
+      i = json_skip_number(src, i)
+    } else if b == 91 || b == 123 {
+      if base_depth + depth >= max_depth {
+        return SKIP_E_DEPTH
+      }
+      i = json_skip_ws(src, i + 1)
+      let empty = i < n && src.code_unit_at(i) == (if b == 91 { 93 } else { 125 })
+      if empty {
+        i = i + 1
+      } else {
+        let is_obj = b == 123
+        if is_obj {
+          i = skip_key_colon(src, i)
+          if i < 0 {
+            return i
+          }
+        }
+        if depth < 62 {
+          let bit = 1L << depth
+          low = if is_obj { low | bit } else { low & (-1L ^ bit) }
+        } else {
+          let hi = match high {
+            Some(h) => h
+            None => {
+              let h : Array[Bool] = []
+              high = Some(h)
+              h
+            }
+          }
+          while hi.length() <= depth - 62 {
+            hi.push(false)
+          }
+          hi[depth - 62] = is_obj
+        }
+        depth = depth + 1
+        continue
+      }
+    } else if b == 110 {
+      if i + 4 <= n && src.code_unit_at(i + 1) == 117 && src.code_unit_at(i + 2) == 108 && src.code_unit_at(i + 3) == 108 {
+        i = i + 4
+      } else {
+        return SKIP_E_TOKEN
+      }
+    } else if b == 116 {
+      if i + 4 <= n && src.code_unit_at(i + 1) == 114 && src.code_unit_at(i + 2) == 117 && src.code_unit_at(i + 3) == 101 {
+        i = i + 4
+      } else {
+        return SKIP_E_TOKEN
+      }
+    } else if b == 102 {
+      if i + 5 <= n && src.code_unit_at(i + 1) == 97 && src.code_unit_at(i + 2) == 108 && src.code_unit_at(i + 3) == 115 && src.code_unit_at(i + 4) == 101 {
+        i = i + 5
+      } else {
+        return SKIP_E_TOKEN
+      }
+    } else {
+      return SKIP_E_CHAR
+    }
+    if i < 0 {
+      return i
+    }
+    // A value ended at `i`: close finished containers.
+    let mut need_next_val = false
+    while depth > 0 {
+      let d = depth - 1
+      let obj = if d < 62 {
+        ((low >> d) & 1L) == 1L
+      } else {
+        match high {
+          Some(h) => h[d - 62]
+          None => false
+        }
+      }
+      i = json_skip_ws(src, i)
+      if i >= n {
+        return if obj { SKIP_E_OBJ_END } else { SKIP_E_ARR_END }
+      }
+      let sep = src.code_unit_at(i)
+      if sep == 44 {
+        i = json_skip_ws(src, i + 1)
+        if obj {
+          i = skip_key_colon(src, i)
+          if i < 0 {
+            return i
+          }
+        }
+        need_next_val = true
+        break
+      } else if sep == (if obj { 125 } else { 93 }) {
+        i = i + 1
+        depth = d
+      } else {
+        return if obj { SKIP_E_OBJ_SEP } else { SKIP_E_ARR_SEP }
+      }
+    }
+    if !need_next_val {
+      return i
+    }
+  }
+  SKIP_E_EOF
+}
+
+// ---------------------------------------------------------------------------
+// Projected parse
+// ---------------------------------------------------------------------------
+
+///| Index of the plan key equal to `src[start, end)`, or -1.
+fn proj_find_key_slice(src : String, start : Int, end : Int, node : ProjNode) -> Int {
+  let len = end - start
+  let mut c = 0
+  while c < node.keys.length() {
+    let k = node.keys[c]
+    if k.length() == len {
+      let mut j = 0
+      while j < len && k.code_unit_at(j) == src.code_unit_at(start + j) {
+        j = j + 1
+      }
+      if j == len {
+        return c
+      }
+    }
+    c = c + 1
+  }
+  -1
+}
+
+fn proj_find_key(key : String, node : ProjNode) -> Int {
+  let mut c = 0
+  while c < node.keys.length() {
+    if node.keys[c] == key {
+      return c
+    }
+    c = c + 1
+  }
+  -1
+}
+
+///| End (index of the closing quote) of a string at `start` made only of
+///| unescaped printable ASCII, or -1 when it has escapes, other bytes or no end.
+fn fast_string_end(src : String, start : Int) -> Int {
+  let n = src.length()
+  let mut i = start + 1
+  while i < n {
+    let b = src.code_unit_at(i)
+    if b == 34 {
+      return i
+    }
+    if !is_json_str_fast_byte(b) {
+      return -1
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///| A projected object being parsed: kept members so far, the current kept key,
+///| and the scan result handed from `pobj_next`.
+struct PObjState {
+  node : Int
+  entries : Array[(String, JqVal)]
+  mut index : Option[ObjHashIndex]
+  mut key : String
+  mut code : Int
+  mut err : Option[JqError]
+}
+
+let PROJ_OBJ_CLOSED : Int = -2
+
+///| Scan the members of a projected object starting at the key at `start`,
+///| skipping members not in the plan. Returns an index and sets `st.code`:
+///| `PROJ_OBJ_CLOSED` when the object ended (index after `}`), otherwise the plan
+///| node of the kept member whose value starts at index (its key is stored in
+///| `st.key`). Returns -1 on invalid JSON with the error in `st.err`.
+fn pobj_next(
+  src : String,
+  start : Int,
+  plan : ProjPlan,
+  st : PObjState,
+  depth : Int,
+  max_depth : Int,
+) -> Int {
+  let n = src.length()
+  let node = plan.nodes[st.node]
+  let mut i = start
+  while true {
+    // Key: compare plain ASCII keys in place, decode the others first.
+    let mut cand = -1
+    let fast_end = if i < n && src.code_unit_at(i) == 34 { fast_string_end(src, i) } else { -1 }
+    if fast_end >= 0 {
+      cand = proj_find_key_slice(src, i + 1, fast_end, node)
+      i = fast_end + 1
+    } else {
+      match json_parse_string(src, i) {
+        Ok((k, j)) => {
+          cand = proj_find_key(k, node)
+          i = j
+        }
+        Err(e) => {
+          st.err = Some(e)
+          return -1
+        }
+      }
+    }
+    i = json_skip_ws(src, i)
+    if i >= n || src.code_unit_at(i) != 58 {
+      st.err = Some(skip_error(SKIP_E_COLON))
+      return -1
+    }
+    i = json_skip_ws(src, i + 1)
+    if cand >= 0 {
+      st.key = node.keys[cand]
+      st.code = node.kids[cand]
+      return i
+    }
+    let j = json_skip_value(src, i, depth, max_depth)
+    if j < 0 {
+      st.err = Some(skip_error(j))
+      return -1
+    }
+    i = json_skip_ws(src, j)
+    if i >= n {
+      st.err = Some(skip_error(SKIP_E_OBJ_END))
+      return -1
+    }
+    let sep = src.code_unit_at(i)
+    if sep == 44 {
+      i = json_skip_ws(src, i + 1)
+    } else if sep == 125 {
+      st.code = PROJ_OBJ_CLOSED
+      return i + 1
+    } else {
+      st.err = Some(skip_error(SKIP_E_OBJ_SEP))
+      return -1
+    }
+  }
+  -1
+}
+
+///| `st.err` after `pobj_next` returned -1.
+fn pobj_error(st : PObjState) -> JqError {
+  match st.err {
+    Some(e) => e
+    None => JqError::InvalidJson("internal parser error")
+  }
+}
+
+///| End of a plain integer at `start` (optional `-`, 1..18 digits, no leading
+///| zero, not followed by `.`/`e`/`E`/digit), or -1 for anything else.
+fn plain_int_end(src : String, start : Int) -> Int {
+  let n = src.length()
+  let mut i = start
+  if i < n && src.code_unit_at(i) == 45 {
+    i = i + 1
+  }
+  let d0 = i
+  while i < n && is_ascii_digit(src.code_unit_at(i)) {
+    i = i + 1
+  }
+  let digits = i - d0
+  if digits == 0 || digits > 18 || (digits > 1 && src.code_unit_at(d0) == 48) {
+    return -1
+  }
+  if i < n {
+    let c = src.code_unit_at(i)
+    if c == 46 || c == 101 || c == 69 {
+      return -1
+    }
+  }
+  i
+}
+
+///| Parse strict RFC 8259 JSON keeping only the planned key paths (see the file
+///| comment). Accepts and rejects exactly the inputs `parse_json_to_jqval`
+///| accepts and rejects, with the same first error.
+///|
+///| Projected objects only ever nest inside projected objects, so open
+///| containers are the projected objects (`pstack`, outermost first) followed by
+///| the containers of one value parsed whole (`stack`); depth is the sum.
+fn parse_json_projected(src : String, plan : ProjPlan, max_depth : Int) -> Result[JqVal, JqError] {
+  let n = src.length()
+  let pstack : Array[PObjState] = []
+  let stack : Array[JsonFrame] = []
+  let mut i = json_skip_ws(src, 0)
+  if i >= n {
+    return Err(JqError::InvalidJson("empty JSON input"))
+  }
+  // Plan node for the value at `i` (-1: parse whole).
+  let mut want = 0
+  while true {
+    if i >= n {
+      return Err(JqError::InvalidJson("unexpected end of JSON"))
+    }
+    let b = src.code_unit_at(i)
+    let mut parsed_val : Option[JqVal] = None
+    if b == 91 {
+      if pstack.length() + stack.length() >= max_depth {
+        return Err(JqError::LimitExceeded("max JSON parse depth exceeded"))
+      }
+      i = json_skip_ws(src, i + 1)
+      if i < n && src.code_unit_at(i) == 93 {
+        i = i + 1
+        parsed_val = Some(JqVal::Array([]))
+      } else {
+        stack.push(JsonFrame::Arr([]))
+        want = -1
+        continue
+      }
+    } else if b == 123 {
+      if pstack.length() + stack.length() >= max_depth {
+        return Err(JqError::LimitExceeded("max JSON parse depth exceeded"))
+      }
+      i = json_skip_ws(src, i + 1)
+      if i < n && src.code_unit_at(i) == 125 {
+        i = i + 1
+        parsed_val = Some(JqVal::Object(jq_obj_from_entries([])))
+      } else if want >= 0 {
+        let st = PObjState::{ node: want, entries: [], index: None, key: "", code: 0, err: None }
+        pstack.push(st)
+        i = pobj_next(src, i, plan, st, pstack.length(), max_depth)
+        if i < 0 {
+          return Err(pobj_error(st))
+        }
+        if st.code == PROJ_OBJ_CLOSED {
+          let _ = pstack.pop()
+          parsed_val = Some(JqVal::Object(JqObj::{ entries: st.entries, index: st.index }))
+        } else {
+          want = st.code
+          continue
+        }
+      } else {
+        let (key, next_i) = match json_parse_string(src, i) {
+          Ok(r) => r
+          Err(e) => return Err(e)
+        }
+        i = json_skip_ws(src, next_i)
+        if i >= n || src.code_unit_at(i) != 58 {
+          return Err(JqError::InvalidJson("expected ':' after object key"))
+        }
+        i = json_skip_ws(src, i + 1)
+        stack.push(JsonFrame::Obj(JsonObjState::{ entries: [], index: None, key: key }))
+        continue
+      }
+    } else if b == 34 {
+      let end = fast_string_end(src, i)
+      if end >= 0 {
+        parsed_val = Some(JqVal::Str(src.slice(i + 1, end)))
+        i = end + 1
+      } else {
+        let (s, next_i) = match json_parse_string(src, i) {
+          Ok(r) => r
+          Err(e) => return Err(e)
+        }
+        i = next_i
+        parsed_val = Some(JqVal::Str(s))
+      }
+    } else if b == 110 {
+      if i + 4 <= n && src.code_unit_at(i + 1) == 117 && src.code_unit_at(i + 2) == 108 && src.code_unit_at(i + 3) == 108 {
+        i = i + 4
+        parsed_val = Some(JqVal::Null)
+      } else {
+        return Err(JqError::InvalidJson("invalid token"))
+      }
+    } else if b == 116 {
+      if i + 4 <= n && src.code_unit_at(i + 1) == 114 && src.code_unit_at(i + 2) == 117 && src.code_unit_at(i + 3) == 101 {
+        i = i + 4
+        parsed_val = Some(JqVal::Bool(true))
+      } else {
+        return Err(JqError::InvalidJson("invalid token"))
+      }
+    } else if b == 102 {
+      if i + 5 <= n && src.code_unit_at(i + 1) == 97 && src.code_unit_at(i + 2) == 108 && src.code_unit_at(i + 3) == 115 && src.code_unit_at(i + 4) == 101 {
+        i = i + 5
+        parsed_val = Some(JqVal::Bool(false))
+      } else {
+        return Err(JqError::InvalidJson("invalid token"))
+      }
+    } else if b == 45 || (b >= 48 && b <= 57) {
+      let end = plain_int_end(src, i)
+      if end >= 0 {
+        // Same value as `json_parse_number` for plain integers of up to 18 digits.
+        let neg = b == 45
+        let mut k = if neg { i + 1 } else { i }
+        let mut acc = 0L
+        while k < end {
+          acc = acc * 10L + (src.code_unit_at(k) - 48).to_int64()
+          k = k + 1
+        }
+        parsed_val = if neg && acc == 0L {
+          Some(JqVal::Float(-0.0))
+        } else {
+          Some(JqVal::Int(if neg { -acc } else { acc }))
+        }
+        i = end
+      } else {
+        let (nv, next_i) = match json_parse_number(src, i) {
+          Ok(r) => r
+          Err(e) => return Err(e)
+        }
+        i = next_i
+        parsed_val = Some(nv)
+      }
+    } else {
+      return Err(JqError::InvalidJson("unexpected character in JSON"))
+    }
+    let mut cur_val = match parsed_val {
+      Some(v) => v
+      None => return Err(JqError::InvalidJson("internal parser error"))
+    }
+    // Unwind completed values: first the whole-parsed containers, then the
+    // projected objects.
+    let mut need_next_val = false
+    while stack.length() > 0 || pstack.length() > 0 {
+      if stack.length() > 0 {
+        match stack[stack.length() - 1] {
+          JsonFrame::Arr(items) => {
+            items.push(cur_val)
+            i = json_skip_ws(src, i)
+            if i >= n {
+              return Err(JqError::InvalidJson("unterminated array"))
+            }
+            let sep = src.code_unit_at(i)
+            if sep == 44 {
+              i = json_skip_ws(src, i + 1)
+              want = -1
+              need_next_val = true
+              break
+            } else if sep == 93 {
+              i = i + 1
+              let _ = stack.pop()
+              cur_val = JqVal::Array(items)
+            } else {
+              return Err(JqError::InvalidJson("expected ',' or ']' in array"))
+            }
+          }
+          JsonFrame::Obj(st) => {
+            st.index = json_obj_insert_last_wins(st.entries, st.index, st.key, cur_val)
+            i = json_skip_ws(src, i)
+            if i >= n {
+              return Err(JqError::InvalidJson("unterminated object"))
+            }
+            let sep = src.code_unit_at(i)
+            if sep == 44 {
+              i = json_skip_ws(src, i + 1)
+              let (next_key, next_i) = match json_parse_string(src, i) {
+                Ok(r) => r
+                Err(e) => return Err(e)
+              }
+              i = json_skip_ws(src, next_i)
+              if i >= n || src.code_unit_at(i) != 58 {
+                return Err(JqError::InvalidJson("expected ':' after object key"))
+              }
+              i = json_skip_ws(src, i + 1)
+              st.key = next_key
+              want = -1
+              need_next_val = true
+              break
+            } else if sep == 125 {
+              i = i + 1
+              let _ = stack.pop()
+              cur_val = JqVal::Object(JqObj::{ entries: st.entries, index: st.index })
+            } else {
+              return Err(JqError::InvalidJson("expected ',' or '}' in object"))
+            }
+          }
+        }
+      } else {
+        let st = pstack[pstack.length() - 1]
+        st.index = json_obj_insert_last_wins(st.entries, st.index, st.key, cur_val)
+        i = json_skip_ws(src, i)
+        if i >= n {
+          return Err(JqError::InvalidJson("unterminated object"))
+        }
+        let sep = src.code_unit_at(i)
+        if sep == 44 {
+          i = json_skip_ws(src, i + 1)
+          i = pobj_next(src, i, plan, st, pstack.length(), max_depth)
+          if i < 0 {
+            return Err(pobj_error(st))
+          }
+          if st.code == PROJ_OBJ_CLOSED {
+            let _ = pstack.pop()
+            cur_val = JqVal::Object(JqObj::{ entries: st.entries, index: st.index })
+          } else {
+            want = st.code
+            need_next_val = true
+            break
+          }
+        } else if sep == 125 {
+          i = i + 1
+          let _ = pstack.pop()
+          cur_val = JqVal::Object(JqObj::{ entries: st.entries, index: st.index })
+        } else {
+          return Err(JqError::InvalidJson("expected ',' or '}' in object"))
+        }
+      }
+    }
+    if !need_next_val {
+      i = json_skip_ws(src, i)
+      if i != n {
+        return Err(JqError::InvalidJson("trailing data after JSON value"))
+      }
+      return Ok(cur_val)
+    }
+  }
+  Err(JqError::InvalidJson("unexpected end of JSON"))
+}
