@@ -42,27 +42,32 @@ let out = jq::eval_json(q, doc)
 // Ok(["[{\"ns\":\"prod\",\"total\":60}]"])
 ```
 
-### Many JSON inputs: `run_json`
+### Many JSON inputs: `run_json` and zero-copy `run_json_bytes*`
 
-For NDJSON and other streams, compile once and call `run_json(query, line)` (or `run_json_with_limits` / `run_json_with_vars`) per input. It parses the JSON text straight into the evaluator's values and returns compact JSON strings, with none of the `json5::Json5Value` conversions of `parse_json` → `run` → `to_json`; `eval_json` is `compile` + `run_json`.
+For NDJSON and other streams, compile once and call `run_json(query, line)` (or `run_json_with_limits` / `run_json_with_vars`) per input, or pass the raw UTF-8 buffer slice directly with zero per-line `String` allocation via `run_json_bytes(query, buf, start, end)` / `run_json_bytes_with_limits` / `run_json_bytes_with_vars` / `run_json_bytes_into(query, buf, start, end, out)` / `run_json_bytes_into_with_limits` (which writes compact JSON lines terminated by `\n` straight into a caller-reused `StringBuilder`).
 
-When the query reads its input only through a finite set of literal key paths, `compile` records them (`.user.id` keeps `user.id`; `select(.status >= 400) | {id: .user.id, path, ms}` keeps `status`, `user.id`, `path` and `ms`) and `run_json` builds only those members. Every other byte is still validated as strict RFC 8259 (syntax, UTF-8, escapes, nesting depth) with the same errors as a full parse, duplicate keys keep the last value, and integers stay exact (`9007199254740993 + 1` is `9007199254740994`). Any query that may observe more of its input (`.`, `..`, `keys`, `length`, `.[]`, `.[expr]`, `del`/assignments, `tojson`, variables bound to input data, user `def`s, ...) parses the whole input. A query that does not mention `$ENV` binds no `ENV` object.
+When the query reads its input only through a finite set of literal key paths, `compile` records both a root projection (`ProjPlan`) and, for common streaming queries (pure literal paths like `.user.id`, scalar `select(.k <op> <const>) | <rhs>` filters with zero-allocation early prune, and single-path integer arithmetic like `.ms + 1`), a single-pass `DirectPlan` backed by SIMD quote/backslash search and 8-byte SWAR ASCII validation. Every byte is still validated as strict RFC 8259 (syntax, UTF-8, escapes, nesting depth) with the same errors as a full parse, duplicate keys keep the last value, and integers stay exact (`9007199254740993 + 1` is `9007199254740994`). Any unsupported shape or edge case falls back automatically to the general projected evaluator. A query that does not mention `$ENV` binds no `ENV` object.
 
 ```pion
 let q = jq::compile("select(.status >= 400) | {id: .user.id, path, ms}")?
 let out = jq::run_json(q, "{\"user\":{\"id\":7,\"name\":\"x\"},\"path\":\"/a\",\"status\":503,\"ms\":12,\"tags\":[]}")
 // Ok(["{\"id\":7,\"path\":\"/a\",\"ms\":12}"])
+
+// Zero-copy streaming from a raw Bytes buffer into a reused StringBuilder:
+let sb = StringBuilder::new()
+let n = jq::run_json_bytes_into(q, buf, line_start, line_end, sb)?
 ```
 
 ## Verification
 
-- `sh scripts/verify.sh packages/jq`: **51 / 51 tests PASS** (`fmt` / `check` / `test` / clean worktree), including `jq_projection_test.pion`: byte-for-byte differential of `run_json` with and without the projection over 57 queries × 24 valid inputs and 6 queries × 113 invalid ones (bad syntax, escapes and UTF-8 in skipped and kept members, 10,000-deep nesting).
+- `sh scripts/verify.sh packages/jq`: **58 / 58 tests PASS** (`fmt` / `check` / `test` / clean worktree, Native debug, Native `--release`, and `--target wasm32`), including `jq_projection_test.pion` and `jq_direct_test.pion`: 4-way byte-for-byte differential (`run_json_bytes` vs `run_json_bytes_into` vs `run_json` vs unprojected `eval`) over 57 queries × 24 valid inputs, 7 queries × 113 invalid inputs, 8-byte SWAR boundary control/UTF-8 vectors, duplicate-key last-wins, bounds/limits grids, and 10,000-deep nesting.
+- 8,517-case corpus 3-way differential (`run_json` vs `run_json_bytes` vs `run_json_bytes_into`): **0 mismatches**.
 - `pionc test --json --only-pkg packages/jq/audit`: **35 / 35 PASS** (all 28/28 red-team P0/P1/P2 evidence tests + 7/7 control tests, 0 FAIL).
 - `sh packages/jq/audit/run_audit.sh`:
   - **9,021-case 4-mode differential** (`native_rel`, `native_dbg`, `wasm_dbg`, `wasm_rel`): **0 mode mismatches, 0 crashes, 0 traps, 0 invalid UTF-8**; 3-way exact match **8,551 / 9,021 (94.8%)**.
   - **69-case DoS / deep-nesting battery** (Native + 4-mode Wasm32): **0 SIGABRT, 0 `RangeError` traps, 0 OOM, 0 timeouts** (all bombs cleanly hit `LimitExceeded`; 10k-deep recursion and 10k-deep JSON round-trips succeed on Wasm32).
 - **4-Mode `wasm_smoke`** (`native debug`, `native --release`, `wasm32 debug`, `wasm32 --release`, clean `PION_CACHE_DIR`): all 4 exit `0` with identical stdout SHA-256:
-  `2444eccab6c0c8129d9a7ca6d5b15868b7584506764868a6e2cabb9439187294`.
+  `33a50db623a4696f3d93a955bb289b2e768c72d95a77d8d0aecc881234261699`.
 
 ## Formal Verification (Lean 4)
 
@@ -96,6 +101,21 @@ Production `#verify` kernels (1 type, 14 functions, 0 externals) across `src/typ
 | `select(.status == 503) \| .user.id` | 90.0 ms | 945.4 ms | 673.3 ms | **354.0 ms** | 3.93x slower |
 
 Peak RSS 2.50–2.62 MiB (`bjq` 3.75–4.00 MiB); executable 888 KB (GNU ld; `run` driver 876 KB, `bjq` 2.4 MB). On `.id + 1` with `9007199254740993`, `run_json` prints `9007199254740994` and `bjq` prints `9007199254740992`.
+
+### NDJSON: `0.1.5` (`DirectPlan` + SIMD/8B-SWAR + zero-copy `run_json_bytes_into`) vs `0.1.4`
+
+150,000 NDJSON rows (24 MB, nested `user` object, escapes and non-ASCII strings), `Linux x86_64`, `--release`, 1 warm-up + 7 rotated rounds, mandatory SHA-256 byte-for-byte identity across all three modes; CPU time median (user + sys):
+
+| Query | `0.1.4` `run_json` | `0.1.5` `run_json` | `0.1.5` `run_json_bytes_into` | `bytes_into` vs `0.1.4` |
+| --- | ---: | ---: | ---: | ---: |
+| `.user.id` | 122.2 ms | **76.8 ms** (1.59x, -37.2%) | **55.2 ms** | **2.21x** (-54.8%) |
+| `select(.status >= 400) \| {id: .id, path: .path}` | 135.0 ms | **82.8 ms** (1.63x, -38.7%) | **70.4 ms** | **1.92x** (-47.9%) |
+| `select(.status >= 400) \| {id: .user.id, path, ms}` | 158.0 ms | **97.8 ms** (1.62x, -38.1%) | **71.6 ms** | **2.20x** (-54.6%) |
+| `.ms + 1` | 109.3 ms | **70.9 ms** (1.54x, -35.1%) | **46.2 ms** | **2.37x** (-57.7%) |
+| `.rare` | 84.6 ms | **70.1 ms** (1.21x, -17.2%) | **45.7 ms** | **1.85x** (-46.0%) |
+| `select(.status == 503) \| .user.id` | 144.1 ms | **76.6 ms** (1.88x, -46.8%) | **50.1 ms** | **2.87x** (-65.2%) |
+
+`--profile=all` on `.user.id` (150,000 rows): managed allocations drop from **3,600,082** (208.97 MB, `0.1.4`) to **900,087** (74.57 MB, `0.1.5` `run_json`, -75.0%) and **87** (1.05 MB, `0.1.5` `run_json_bytes_into`, -99.998% — 0 heap allocations per row); RC decrements drop from **8,850,130** (`0.1.4`) to **1,200,142** (`0.1.5` `run_json`) and **142** (`0.1.5` `run_json_bytes_into`, -99.998%). Big integer exactness verified: `.id + 1` on `9007199254740993` produces `9007199254740994`.
 
 ### Red-Team Blindspot Slow Paths (`audit/bench/run_blindspots.sh`)
 
