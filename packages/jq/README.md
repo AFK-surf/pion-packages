@@ -4,7 +4,7 @@ Pure Pion, zero-C-dependency, `World`-free, Native + Wasm32 dual-target **`jq` 1
 
 Reuses in-repo packages [`packages/json5`](../json5), [`packages/regex`](../regex), [`packages/base64`](../base64), and [`packages/url`](../url).
 
-Safe to use from several native threads: the only state shared between calls is an atomic hash-seed counter (`packages/jq/thread_smoke` runs 8 threads in CI). Compiled regexes are cached in the `Query` that compiled them; a `Query` is not `Send` and cannot be shared, so every concurrent worker owns its own query and cache. Until v0.1.1 one unsynchronized process-wide regex cache served every query and thread; concurrent regex queries could crash (double free, out-of-bounds index). A query string passed to `eval_json` again now compiles its regexes again (about 13 µs per regex): compile the query once with `compile` and run it with `run` to keep them.
+Safe to use from several native threads: the only state shared between calls is an atomic hash-seed counter (`packages/jq/thread_smoke` runs 8 threads in CI). Compiled regexes are cached in the `Query` that compiled them; a `Query` is not `Send` and cannot be shared, so every concurrent worker owns its own query and cache. Until v0.1.1 one unsynchronized process-wide regex cache served every query and thread; concurrent regex queries could crash (double free, out-of-bounds index). A query string passed to `eval_json` again now compiles its regexes again (about 13 µs per regex): compile the query once with `compile` and run it with `run` or `run_json` to keep them.
 
 ## Features
 
@@ -42,15 +42,27 @@ let out = jq::eval_json(q, doc)
 // Ok(["[{\"ns\":\"prod\",\"total\":60}]"])
 ```
 
+### Many JSON inputs: `run_json`
+
+For NDJSON and other streams, compile once and call `run_json(query, line)` (or `run_json_with_limits` / `run_json_with_vars`) per input. It parses the JSON text straight into the evaluator's values and returns compact JSON strings, with none of the `json5::Json5Value` conversions of `parse_json` → `run` → `to_json`; `eval_json` is `compile` + `run_json`.
+
+When the query reads its input only through a finite set of literal key paths, `compile` records them (`.user.id` keeps `user.id`; `select(.status >= 400) | {id: .user.id, path, ms}` keeps `status`, `user.id`, `path` and `ms`) and `run_json` builds only those members. Every other byte is still validated as strict RFC 8259 (syntax, UTF-8, escapes, nesting depth) with the same errors as a full parse, duplicate keys keep the last value, and integers stay exact (`9007199254740993 + 1` is `9007199254740994`). Any query that may observe more of its input (`.`, `..`, `keys`, `length`, `.[]`, `.[expr]`, `del`/assignments, `tojson`, variables bound to input data, user `def`s, ...) parses the whole input. A query that does not mention `$ENV` binds no `ENV` object.
+
+```pion
+let q = jq::compile("select(.status >= 400) | {id: .user.id, path, ms}")?
+let out = jq::run_json(q, "{\"user\":{\"id\":7,\"name\":\"x\"},\"path\":\"/a\",\"status\":503,\"ms\":12,\"tags\":[]}")
+// Ok(["{\"id\":7,\"path\":\"/a\",\"ms\":12}"])
+```
+
 ## Verification
 
-- `sh scripts/verify.sh packages/jq`: **39 / 39 tests PASS** (`377 / 377` across dependency tree; `fmt` / `check` / `test` / clean worktree).
+- `sh scripts/verify.sh packages/jq`: **51 / 51 tests PASS** (`fmt` / `check` / `test` / clean worktree), including `jq_projection_test.pion`: byte-for-byte differential of `run_json` with and without the projection over 57 queries × 24 valid inputs and 6 queries × 113 invalid ones (bad syntax, escapes and UTF-8 in skipped and kept members, 10,000-deep nesting).
 - `pionc test --json --only-pkg packages/jq/audit`: **35 / 35 PASS** (all 28/28 red-team P0/P1/P2 evidence tests + 7/7 control tests, 0 FAIL).
 - `sh packages/jq/audit/run_audit.sh`:
   - **9,021-case 4-mode differential** (`native_rel`, `native_dbg`, `wasm_dbg`, `wasm_rel`): **0 mode mismatches, 0 crashes, 0 traps, 0 invalid UTF-8**; 3-way exact match **8,551 / 9,021 (94.8%)**.
   - **69-case DoS / deep-nesting battery** (Native + 4-mode Wasm32): **0 SIGABRT, 0 `RangeError` traps, 0 OOM, 0 timeouts** (all bombs cleanly hit `LimitExceeded`; 10k-deep recursion and 10k-deep JSON round-trips succeed on Wasm32).
 - **4-Mode `wasm_smoke`** (`native debug`, `native --release`, `wasm32 debug`, `wasm32 --release`, clean `PION_CACHE_DIR`): all 4 exit `0` with identical stdout SHA-256:
-  `5eaaff3ac9da8e31981e51a9742ea4eb4c8b8998b79b7d062afe3c03fae52a00`.
+  `2444eccab6c0c8129d9a7ca6d5b15868b7584506764868a6e2cabb9439187294`.
 
 ## Formal Verification (Lean 4)
 
@@ -71,6 +83,19 @@ Production `#verify` kernels (1 type, 14 functions, 0 externals) across `src/typ
 | **W1**: 10k K8s/API events aggregation (`select`+`group_by`+`map`+`sort_by`, 5x) | **212.964** | 253.895 | **1.19x** | `a8fb7ca11b5f520f` |
 | **W2**: Deep nested tree extract + `\|=` path rewrite (10x) | **46.185** | 140.291 | **3.04x** | `0e0ecf194f9eb7e3` |
 | **W3**: End-to-end Compile + Eval (1,000 queries: `reduce`, `def`, interp, `@csv`, `test`) | **113.370** | 289.659 | **2.56x** | `0856973c670c20d5` |
+
+### NDJSON: `run_json` vs the previous API and Blood `bjq 0.1.1`
+
+150,000 NDJSON rows (21.2 MB, nested user object, escapes and non-ASCII strings), one process per run that compiles the query once and reads the file line by line with `std/fs`; `run` = `parse_json` → `run` → `to_json` per line on the previous release (`6fe1eb27`), `run_json` = this version. Linux x86_64 dedicated VM (Intel Xeon 2.20 GHz, idle), `--release --strip`, 1 warm-up + 7 rotated rounds, every run's stdout byte-identical to a Python oracle; CPU time median (user + sys):
+
+| Query | `bjq 0.1.1` | `run` (before) | `run_json` without projection | `run_json` | `run_json` vs `bjq` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `.user.id` | 90.0 ms | 901.9 ms | 657.5 ms | **311.0 ms** | 3.46x slower |
+| `select(.status >= 400) \| {id: .user.id, path, ms}` | 102.7 ms | 1035.6 ms | 726.2 ms | **467.7 ms** | 4.56x slower |
+| `.ms + 1` | 247.3 ms | 921.4 ms | 682.7 ms | **300.0 ms** | 1.21x slower |
+| `select(.status == 503) \| .user.id` | 90.0 ms | 945.4 ms | 673.3 ms | **354.0 ms** | 3.93x slower |
+
+Peak RSS 2.50–2.62 MiB (`bjq` 3.75–4.00 MiB); executable 888 KB (GNU ld; `run` driver 876 KB, `bjq` 2.4 MB). On `.id + 1` with `9007199254740993`, `run_json` prints `9007199254740994` and `bjq` prints `9007199254740992`.
 
 ### Red-Team Blindspot Slow Paths (`audit/bench/run_blindspots.sh`)
 

@@ -2871,6 +2871,17 @@ Single-certificate extension cliff (`N = 64,000` distinct extensions, `1.2 MB` D
 
 红队：39 / 39 单测（依赖树合计 377 / 377，复用 `json5` + `regex` + `base64` + `url`），`audit/` 零改动且 `audit` **35 / 35** 全绿（28 / 28 redteam + 7 / 7 control）；9,021 例 4 模差分 0 模式不一致 / 0 崩溃 / 0 trap，三方精确一致 8,551 / 9,021（94.8%）；69 例 DoS / 深嵌套探针在 Native + 4 模 Wasm32 下 0 SIGABRT / 0 OOM / 0 超时。领先项：W2 / W3 与 B0–B5 / B7（单遍结构化 `\|=` / `=`、惰性 `ObjHashIndex`、KMP `indices`、跨调用正则缓存），峰值 RSS 低 1.0–3.1×。落后项：W1 0.57×（5 MB 输入跨 `json5::Json5Value` ↔ `JqVal` 桥接与 `group_by` / `sort_by` 中间物化）、B6 0.92×。
 
+`v0.1.4`（`run_json` + 编译期根路径投影）：15 万行 NDJSON（21.2 MB）每进程编译一次、逐行求值，`Linux x86_64` 独占空闲 VM（Intel Xeon 2.20 GHz），`--release --strip`，1 预热 + 7 轮轮转，每次 stdout 与 Python oracle 逐字节一致；CPU 中位数（user + sys）。`run` = `v0.1.3` 的 `parse_json` → `run` → `to_json`；参考行为 Blood `bjq 0.1.1` 发行二进制（闭源，仅作外部对照，未进 `bench/`）。
+
+| Query | `bjq 0.1.1` | `v0.1.3` `run` | `v0.1.4` `run_json` 无投影 | `v0.1.4` `run_json` | `run_json` vs `run` | vs `bjq` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `.user.id` | **90.0 ms** | 901.9 ms | 657.5 ms | 311.0 ms | −65.5% | 0.29x |
+| `select(.status >= 400) \| {id: .user.id, path, ms}` | **102.7 ms** | 1035.6 ms | 726.2 ms | 467.7 ms | −54.8% | 0.22x |
+| `.ms + 1` | **247.3 ms** | 921.4 ms | 682.7 ms | 300.0 ms | −67.4% | 0.82x |
+| `select(.status == 503) \| .user.id` | **90.0 ms** | 945.4 ms | 673.3 ms | 354.0 ms | −62.6% | 0.25x |
+
+峰值 RSS Pion **2.50–2.62 MiB** / `bjq` 3.75–4.00 MiB；可执行文件 888 KB（GNU ld，`v0.1.3` 驱动 876 KB，`bjq` 2.4 MB）。`.id + 1` 对 `9007199254740993`：Pion 输出 `9007199254740994`，`bjq` 输出 `9007199254740992`。`pionc bench --compare`（每迭代 2,000 行）−55.8% ~ −69.5%，`managed_alloc_bytes` −71% ~ −80%。正确性：50 / 50 单测、`audit` 35 / 35、`wasm_smoke` 4 模一致；`v0.1.3` 与 `v0.1.4` 的 `eval_json_with_limits` 在 147,000 组（查询 × 输入 × `max_depth` × `max_steps`）与红队语料 9,021 例上逐字节一致。仍落后项：四个查询全部落后 `bjq`（0.22–0.82x），剩余开销为每行 `String` 与剪枝对象分配及求值器装箱。
+
 ### qrcode
 
 参考实现：Rust [`qrcode`](https://crates.io/crates/qrcode) `0.14.1`（基线），另列 Nayuki [`qrcodegen`](https://github.com/nayuki/QR-Code-generator) `1.8.0` 与 [`fast_qr`](https://crates.io/crates/fast_qr) `0.14.0`（均 `--release --locked`）。`sh packages/qrcode/audit/run_audit.sh bench` 在 `Darwin arm64` 上经 `scripts/bench_compare.py`（`warmup=1`、`rounds=5`，严格交替，全部实现与轮次 stdout SHA-256 逐字节一致）运行。详见 [`packages/qrcode/README.md`](packages/qrcode/README.md)。
