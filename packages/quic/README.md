@@ -77,19 +77,27 @@ socket. Pass every datagram with the path it arrived on (`PathAddr::new(local, r
 host encoding of the socket addresses) to `receive(datagram, path, ecn, now_ms)` and send each
 `EndpointEvent::Transmit` to its path. The endpoint:
 
-- routes datagrams by destination connection ID and accepts a client Initial (≥ 1200 bytes,
+- routes datagrams by destination connection ID (SipHash-2-4 keyed by `secret`, each hit
+  checked against the connection's full ID; short-header datagrams without the QUIC fixed bit
+  are ignored) and accepts a client Initial (≥ 1200 bytes,
   DCID ≥ 8 bytes) as a new `QuicServer`, reported as `Accepted(handle)`; per-connection events
   arrive as `Connection(handle, event)` and `Drained(handle)` ends a handle;
 - sends Retry when `require_retry` is set and the Initial carries no valid token. Retry and
   NEW_TOKEN tokens are AES-128-GCM sealed under a key derived from `secret`, bound to the
   client's remote address and an issue time (`retry_token_lifetime_ms`,
-  `new_token_lifetime_ms`); a forged, expired or foreign Retry token is dropped (RFC 9000
-  §8.1.2–§8.1.4). A valid token skips the anti-amplification limit;
+  `new_token_lifetime_ms`; NEW_TOKEN tokens bind the IP address only when `remote` is a 6- or
+  18-byte IP address + port). Each token is good for one connection: a replayed Retry token is
+  dropped, a replayed NEW_TOKEN proves nothing; a forged, expired or foreign Retry token gets
+  CONNECTION_CLOSE INVALID_TOKEN (RFC 9000 §8.1.2–§8.1.4). A valid token skips the
+  anti-amplification limit;
 - answers unknown versions with Version Negotiation and unroutable short-header packets with
   a Stateless Reset derived from `secret` and the connection ID, always smaller than the packet
   that triggered it (RFC 9000 §10.3);
 - issues spare connection IDs (up to the client's `active_connection_id_limit`, at most 4) and a
-  NEW_TOKEN after the handshake, and replaces each ID the client retires.
+  NEW_TOKEN after the handshake, and replaces each ID the client retires, within a lifetime
+  budget of 4 × the limit; retired IDs are dropped from the connection's tables, and a peer that
+  forces more unacknowledged RETIRE_CONNECTION_ID frames than that is closed with
+  CONNECTION_ID_LIMIT_ERROR.
 
 Use `connection(handle)` for stream and datagram calls, then `poll_connection(handle,
 now_ms)`; drive timers with `poll` and `next_timeout_ms`. `QuicServer::new` builds a server

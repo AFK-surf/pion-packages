@@ -4363,28 +4363,44 @@ Pion's RSS matches across the two hosts. Go's packet-protection RSS does not: 10
 
 ## QUIC v0.3.0
 
-2026-12-14, AMD Ryzen 7 PRO 8845HS (16 logical CPUs, AES-NI/VAES, shared host, one-minute load
-average 25–35 during the run), Pion `835e38ca` `--release`, Rust 1.100.0 with noq-proto 1.7.0
-(`--release`, fat LTO, `codegen-units = 1`, ring 0.17 via rustls 0.23), Go 1.24.4 with quic-go
-v0.54.1; `sh packages/quic/bench/run_bench.sh` (1 warmup, 5 strictly interleaved rounds, stdout
-SHA-256 identical across implementations and rounds).
+Final run 2026-12-14 on an otherwise idle VM (Intel Xeon @ 2.00 GHz, 2 vCPUs, one-minute load
+average 0.5), Pion `835e38ca` `--release`, Rust 1.100.0 with noq-proto 1.7.0 (`--release`, fat
+LTO, `codegen-units = 1`, ring 0.17.14 via rustls 0.23.49); `bench_compare.py` with 1 warmup and
+9 strictly interleaved rounds, stdout SHA-256 identical across implementations and rounds
+(`4948d6ad…` for both bulk rows, `346feefa…` DATAGRAM, `70a320c5…` handshake).
 
-The noq-proto rows run a Pion `QuicClient` + `QuicEndpoint` and two noq-proto `Endpoint`s over
-the same lossless zero-latency in-memory link on a virtual clock (no sockets or kernel); each
-round both sides ingest every arrived datagram and then send, CUBIC on both sides, X25519 and an
-Ed25519 certificate chain verified against its CA, AES-128-GCM only. Stream bytes are
-checksummed every 64th byte by stream offset in both programs.
+The workloads run a Pion `QuicClient` + `QuicEndpoint` and two noq-proto `Endpoint`s over the
+same lossless zero-latency in-memory link on a virtual clock (no sockets or kernel); each round
+both sides ingest every arrived datagram and then send, CUBIC on both sides, X25519 and an
+Ed25519 certificate chain verified against its CA, AES-128-GCM only, one NEW_TOKEN per
+connection on both servers (noq additionally issues its default number of spare connection IDs,
+the Pion endpoint one to this client). Stream bytes are checksummed every 64th byte by stream
+offset in both programs.
 
-| Workload | Implementation | Median / min / p95 (ms) | ns/op | MB/s | Peak RSS (MiB) | vs noq-proto |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 64 MiB stream, 1200 B payloads | `pion` | 440.2 / 412.0 / 484.8 | — | 152.4 | 18.71 | 0.52× |
-| 64 MiB stream, 1200 B payloads | `noq_proto` | 230.4 / 192.0 / 280.2 | — | 291.3 | 17.27 | 1.00× |
-| 64 MiB stream, 1452 B payloads | `pion` | 264.2 / 251.7 / 371.0 | — | 254.0 | 15.95 | 0.64× |
-| 64 MiB stream, 1452 B payloads | `noq_proto` | 169.5 / 121.4 / 190.7 | — | 395.9 | 16.93 | 1.00× |
-| 50,000 × 1000 B DATAGRAM echo | `pion` | 335.0 / 274.9 / 352.3 | 6,699 | 298.5 | 3.41 | 0.60× |
-| 50,000 × 1000 B DATAGRAM echo | `noq_proto` | 202.3 / 167.6 / 224.2 | 4,045 | 494.4 | 4.03 | 1.00× |
-| 1,000 handshakes + close | `pion` | 534.4 / 517.3 / 630.8 | 534,422 | — | 3.03 | 0.79× |
-| 1,000 handshakes + close | `noq_proto` | 419.6 / 367.3 / 505.2 | 419,650 | — | 4.21 | 1.00× |
+| Workload | Implementation | Median / min / p95 (ms) | Peak RSS (MiB) | vs noq-proto |
+| --- | --- | ---: | ---: | ---: |
+| 64 MiB stream, 1200 B payloads | `pion` | 324.8 / 317.8 / 365.6 | 16.88 | 0.62× |
+| 64 MiB stream, 1200 B payloads | `noq_proto` | 201.8 / 184.4 / 212.6 | 17.34 | 1.00× |
+| 64 MiB stream, 1452 B payloads | `pion` | 293.7 / 290.2 / 309.5 | 15.07 | 0.59× |
+| 64 MiB stream, 1452 B payloads | `noq_proto` | 174.3 / 165.0 / 183.1 | 16.82 | 1.00× |
+| 50,000 × 1000 B DATAGRAM echo | `pion` | 423.1 / 404.8 / 751.9 | 3.12 | 0.65× |
+| 50,000 × 1000 B DATAGRAM echo | `noq_proto` | 276.7 / 254.6 / 493.5 | 4.00 | 1.00× |
+| 1,000 handshakes + close | `pion` | 905.6 / 900.8 / 1302.8 | 3.00 | 0.59× |
+| 1,000 handshakes + close | `noq_proto` | 534.7 / 522.4 / 876.5 | 4.12 | 1.00× |
+
+Pion trails noq-proto on all four workloads (0.59–0.65×) with lower peak RSS. Per-packet
+profiles (`perf`, 256 MiB bulk and 200,000-datagram runs): AES-GCM and header protection take
+about a quarter of the samples (Pion's packet protection alone matches Go's, row below); the rest
+is the per-packet connection path, where `pion_rc_inc`/`pion_rc_dec` take about 15% and
+allocation 5–7%. About 21 heap objects remain per data packet across both ends (STREAM chunk,
+frame and Transmission objects, events, `SentPacket`, one copy per received packet), most of them
+implied by the API (`Bytes` has no shared views) or by the compiler's reference counting of
+object arguments and missing inlining; earlier optimization rounds took the same rows from
+0.52–0.56× to here. The two bulk rows and the DATAGRAM row include SipHash-2-4 routing and the
+CID ownership check added after the security review.
+
+The packet-protection and varint rows below were measured with quic-go on the shared AMD Ryzen 7
+PRO 8845HS host (load average 25–35, 5 interleaved rounds):
 
 | Workload | Implementation | Median / min / p95 (ms) | ns/op | MB/s | Peak RSS (MiB) | vs quic-go |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -4393,17 +4409,10 @@ checksummed every 64th byte by stream offset in both programs.
 | 200,000 packets protect + unprotect | `pion` | 367.8 / 339.3 / 529.4 | 1,839.2 | 647.6 | 2.79 | 0.99× |
 | 200,000 packets protect + unprotect | `quic_go` | 365.9 / 272.0 / 819.2 | 1,829.7 | 650.9 | 37.93 | 1.00× |
 
-Pion trails noq-proto on all four protocol workloads (0.52–0.79×), with peak RSS within
-1.5 MiB of noq's (lower on the DATAGRAM and handshake rows); packet protection now matches Go (0.99×, was 0.18× in v0.1.1) because header
-protection reuses an expanded AES key (`crypto_accel::AesBlockKey`) and packets are assembled
-and sealed in one buffer. The varint code is unchanged since v0.1.1 (0.53× then; this run's
-0.40× reflects the heavier host load). Profiles of the remaining bulk gap (`perf`, 256 MiB):
-about a quarter is AES-GCM and header protection; the rest is spread over the per-packet
-connection path, where Pion allocates about 29 heap objects per data packet across both ends
-(boxed `Result`/`Option` values, the frame and event objects, one copy of each received
-packet and of each STREAM chunk) against noq's reference-counted `BytesMut` views, with
-`pion_alloc`/`pion_rc_*` at 15–25% of samples. The handshake gap is mostly TLS 1.3 work in
-`tls13` (see its row above).
+Packet protection now matches Go (0.99×, was 0.18× in v0.1.1): header protection reuses an
+expanded AES key (`crypto_accel::AesBlockKey`) and packets are assembled and sealed in one
+buffer. The varint code is unchanged since v0.1.1 (0.53× then; this run's 0.40× reflects the
+heavier host load).
 
 ## QUIC v0.1.1
 
