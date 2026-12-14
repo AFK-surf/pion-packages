@@ -239,6 +239,12 @@ not a browser end-to-end test.
 `thread_smoke` shares ids, certificates and route frames with 8 threads that each run their own
 sessions and must reproduce the main thread's transcripts.
 
+## Migrating to 0.3.1
+
+No API change. Built on `quic` 0.3.3 (ACKs visit only the packets they can acknowledge; fewer
+heap objects per packet); an endpoint event no longer goes through a one-element array, and a
+received QUIC packet's connection ID is looked up without an `Option` per packet.
+
 ## Migrating to 0.3.0
 
 - Multipath is on by default; with an endpoint of this package or iroh 1.x the connection keeps
@@ -291,7 +297,11 @@ real `iroh-relay` 1.5.0 server started in-process:
 ## Benchmark
 
 `python3 bench/bench_compare.py`: Pion `--release` against Rust `--release` (fat LTO), 1 warmup and
-9 strictly alternating rounds, identical stdout SHA-256 required. 0.3.0 on an idle Xeon VM
+9 strictly alternating rounds, identical stdout SHA-256 required. `endpoint_single_*` runs the
+Pion endpoints with `multipath: false`, the single-path work of the Rust program; `endpoint_*`
+keeps the default multipath setup. 0.3.1 on an idle Xeon VM, against 0.3.0 in the same rounds:
+`endpoint_single` 0.42× (0.34×), `endpoint` 0.37× (0.31×), `demux` 0.38×, `mesh` 0.81×; see
+[`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v031). 0.3.0 on an idle Xeon VM
 (same run as 0.2.1): `demux` 0.41× (0.2.1: 0.38×), `endpoint` 0.31× (0.35×; the Pion endpoints now
 keep a multipath relay backup path, the Rust baseline migrates one path), `mesh` 0.81× (0.80×); see
 [`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v030). 0.2.1 on an idle AMD EPYC 9B45

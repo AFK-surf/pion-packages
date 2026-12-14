@@ -294,6 +294,14 @@ context hash the empty string. The output length can be 0–8160 bytes for
 SHA-256 or 0–12240 bytes for SHA-384. Calls fail before handshake completion
 and after `close()`, which erases the exporter master secret.
 
+## Migrating to 0.6.4
+
+No API change. Handshake messages, the encrypted flight and the transcript are built in a growing
+byte buffer with block copies (a `StringBuilder` copied `Bytes` one byte at a time with Pion
+`974cc451`), the transcript hash is taken over that buffer in place, and leaf pins and other
+SHA-256 digests use `crypto_accel::sha256`. Fewer instructions per handshake, most with
+X25519MLKEM768, whose 1,184- and 1,088-byte key shares were copied byte by byte several times.
+
 ## Migrating to 0.6.3
 
 No API change. The X25519MLKEM768 key share uses `crypto_accel::mlkem768_*` (same bytes as
@@ -362,7 +370,12 @@ commands through the same combined Wasm32 entry point.
 `sh packages/tls13/bench/run_bench.sh` (`CPU=<n>` pins every run) compares Pion
 (`TlsClient` <-> `TlsServer`, `QuicTlsClient` <-> `QuicTlsServer`) with rustls 0.23.49
 (aws-lc-rs) and Go `crypto/tls`, all `--release`, client and server in one process over
-memory, Ed25519 leaf pinned by SHA-256. Last run (0.6.3), 2026-12-14, one pinned core of an idle
+memory, Ed25519 leaf pinned by SHA-256. 0.6.4 on an idle Xeon VM (pinned core, 1 warmup + 9
+rounds, 0.6.3 in the same rounds, both with the driver that builds its configs once like rustls):
+X25519 handshake 0.63× of rustls (0.62×), X25519MLKEM768 0.53× (0.50×), QUIC handshake 0.75×
+(0.74×), AES-128-GCM records 1.23×, ChaCha20-Poly1305 records 1.64× (this host has no VAES); see
+[BENCHMARKS.md](../../BENCHMARKS.md#tls13-v064-block-copies-for-handshake-encoding-and-the-transcript).
+Previous run (0.6.3), 2026-12-14, one pinned core of an idle
 AMD EPYC 9B45 VM, Rust with fat LTO, 1 warmup + 9 interleaved rounds, identical stdout
 SHA-256, 0.6.2 in the same rounds:
 

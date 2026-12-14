@@ -6,7 +6,10 @@ Workloads (stdout must be byte-identical between the two programs):
   demux_slab the same datagrams in one receive slab (as recvmmsg / UDP GRO fill it), classified
             64 at a time (`classify_batch`) and dispatched in place
   endpoint  connect through the relay (mutual Ed25519 certificates, X25519MLKEM768), move to the
-            direct path, then 32 MiB or 64 MiB on one stream each way and 20,000 x 1000 B DATAGRAMs
+            direct path, then 32 MiB or 64 MiB on one stream each way and 20,000 x 1000 B DATAGRAMs;
+            the Pion endpoints negotiate multipath (relay path kept as a validated backup)
+  endpoint_single  the same with multipath off on the Pion side (one path at a time, Disco
+            migration), the work the Rust program (two single-path noq-proto endpoints) does
   mesh      2,000 rounds of the circuit router on 24 nodes: discovery, traffic, probes, link churn,
             circuit table queries
 
@@ -33,6 +36,12 @@ WORKLOADS = [
      "iroh_endpoint: relay connect (mutual Ed25519, X25519MLKEM768) -> direct, 32 MiB each way + 20k DATAGRAMs"),
     ("endpoint_64m", ["endpoint", "67108864", "20000"], {"bytes": 2 * 67108864 + 20000000},
      "iroh_endpoint: relay connect (mutual Ed25519, X25519MLKEM768) -> direct, 64 MiB each way + 20k DATAGRAMs"),
+    ("endpoint_single_32m", ["endpoint", "33554432", "20000"],
+     {"bytes": 2 * 33554432 + 20000000, "pion_argv": ["endpoint-single", "33554432", "20000"]},
+     "iroh_endpoint single-path: relay connect -> direct, 32 MiB each way + 20k DATAGRAMs (Pion multipath off)"),
+    ("endpoint_single_64m", ["endpoint", "67108864", "20000"],
+     {"bytes": 2 * 67108864 + 20000000, "pion_argv": ["endpoint-single", "67108864", "20000"]},
+     "iroh_endpoint single-path: relay connect -> direct, 64 MiB each way + 20k DATAGRAMs (Pion multipath off)"),
     ("mesh", ["mesh", "2000"], {"ops": 2000},
      "iroh_endpoint mesh: 2,000 rounds, 24-node circuit router (discovery, traffic, probes, churn, circuit table)"),
 ]
@@ -69,7 +78,7 @@ def main():
         cmd = [
             sys.executable, os.path.join(ROOT, "scripts", "bench_compare.py"),
             "--title", title,
-            "--impl", "pion=" + " ".join([pion] + argv),
+            "--impl", "pion=" + " ".join([pion] + extra.get("pion_argv", argv)),
             "--impl", "rust=" + " ".join([rust] + argv),
             "--baseline", "rust",
             "--warmup", "1",

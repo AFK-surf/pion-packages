@@ -4279,6 +4279,49 @@ The Pion runs used less peak RSS and took longer in all three workloads. The Wir
 - `noise` SHA-256: `e0f3e92197f6c73f17cb5380d49b8c9f103f99ffcca29617d5ee68f11da2446f`
 - `wireguard` SHA-256: `12f1eafb7069abe2cc24622246669f95cf06a447b33b569d2b53f000755f56c8`
 
+### `tls13` (`v0.6.4`): block copies for handshake encoding and the transcript
+
+Run 2026-12-14 on an otherwise idle Colab VM (Intel Xeon @ 2.20 GHz, 12 vCPUs; one-minute load
+average 2.09 when the runs started, just after the builds, 1.20–1.92 between workloads and 1.36 at
+the end), every process pinned to core 1 (`taskset -c 1`); Pion `974cc451` bootstrapped
+from the seed on the VM, `--release`; Rust 1.100.1 `--release` with fat LTO and one codegen unit.
+`scripts/bench_compare.py`, 1 warmup and 9 strictly interleaved rounds, stdout SHA-256 identical
+across all implementations and rounds. Old (`61bf8ce5`) and new packages built from the same
+bench drivers in the same rounds. The Pion driver now builds its client and server configurations once, as the rustls
+program builds its `Arc` configs once (before, it re-parsed the certificate and re-hashed the pin
+per session); both versions ran with it. rustls 0.23.49 (aws-lc-rs).
+
+| Workload | Implementation | Median / min / p95 (ms) | Throughput | Peak RSS (MiB) | vs baseline |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2,000 handshakes X25519 + 4 B ping | `pion_0.6.3` | 895.6 / 893.0 / 899.2 | 447,790 ns/op | 2.75 | 0.62× |
+| 2,000 handshakes X25519 + 4 B ping | `pion_0.6.4` | 876.9 / 875.6 / 882.9 | 438,471 ns/op | 2.75 | 0.63× |
+| 2,000 handshakes X25519 + 4 B ping | `rustls` | 556.5 / 554.1 / 560.4 | 278,262 ns/op | 4.25 | 1.00× |
+| 2,000 handshakes X25519MLKEM768 + 4 B ping | `pion_0.6.3` | 1,600.6 / 1,593.2 / 1,613.0 | 800,313 ns/op | 2.88 | 0.50× |
+| 2,000 handshakes X25519MLKEM768 + 4 B ping | `pion_0.6.4` | 1,498.7 / 1,490.7 / 1,504.3 | 749,368 ns/op | 2.75 | 0.53× |
+| 2,000 handshakes X25519MLKEM768 + 4 B ping | `rustls` | 793.7 / 789.1 / 796.5 | 396,856 ns/op | 4.50 | 1.00× |
+| 2,000 QUIC v1 TLS handshakes | `pion_0.6.3` | 833.8 / 828.5 / 838.4 | 416,879 ns/op | 2.75 | 0.74× |
+| 2,000 QUIC v1 TLS handshakes | `pion_0.6.4` | 824.9 / 821.0 / 833.5 | 412,436 ns/op | 2.75 | 0.75× |
+| 2,000 QUIC v1 TLS handshakes | `rustls` | 618.7 / 615.3 / 625.8 | 309,332 ns/op | 4.25 | 1.00× |
+| 64 MiB as 16 KiB records, AES-128-GCM | `pion_0.6.3` | 81.9 / 80.5 / 83.5 | 819.8 MB/s | 2.75 | 1.22× |
+| 64 MiB as 16 KiB records, AES-128-GCM | `pion_0.6.4` | 81.4 / 80.2 / 82.7 | 824.4 MB/s | 2.75 | 1.23× |
+| 64 MiB as 16 KiB records, AES-128-GCM | `rustls` | 100.0 / 99.3 / 100.3 | 671.4 MB/s | 4.12 | 1.00× |
+| 64 MiB as 16 KiB records, ChaCha20-Poly1305 | `pion_0.6.3` | 91.6 / 90.9 / 99.9 | 732.7 MB/s | 2.75 | 1.64× |
+| 64 MiB as 16 KiB records, ChaCha20-Poly1305 | `pion_0.6.4` | 91.4 / 90.7 / 92.4 | 734.5 MB/s | 2.75 | 1.64× |
+| 64 MiB as 16 KiB records, ChaCha20-Poly1305 | `rustls` | 150.0 / 149.4 / 154.8 | 447.3 MB/s | 4.50 | 1.00× |
+
+Hashes: `13a28d48…` (both handshake rows), `f5221864…` (QUIC), `a6ae5787…` (bulk). The bulk rows
+are ahead of rustls on this host (it has no VAES; the earlier EPYC host had). The hybrid handshake
+gains 6.4 % here and 18 % in instructions on Apple M5 Max (`/usr/bin/time -l`: 12.07 → 9.91 G for
+3,000 handshakes; X25519: 7.53 → 6.87 G): `StringBuilder::write_bytes` copies byte by byte with Pion
+`974cc451` (one runtime call per byte), and the 1,184- and 1,088-byte ML-KEM key shares went
+through it several times per handshake; 0.6.4 encodes into a growing byte buffer with block
+copies, hashes the transcript in place and writes `HkdfLabel` into one exactly sized buffer.
+What remains is mostly cryptography (X25519, Ed25519, ML-KEM, SHA-256 are 60–75 % of the samples;
+the `crypto_accel` kernels match `ring` on M5 Max: X25519 key generation + agreement 22.0 vs
+23.2 µs, Ed25519 sign 7.0 vs 6.6 µs, verify 18.5 vs 18.4 µs) against aws-lc-rs's assembly, plus one
+avoidable cost: `ServerKey::Ed25519` holds a seed, so every server handshake re-derives the key pair
+(SHA-512 + one base-point multiplication, 7 µs of a 14 µs signature); caching it needs an API change.
+
 ### `tls13` (`v0.6.3`): ML-KEM-768 and ChaCha20-Poly1305 on `crypto_accel` 0.1.5
 
 Google Colab VM: Linux x86_64 (kernel 6.6), AMD EPYC 9B45 (Zen 5, AVX-512), 48 vCPUs, idle (1-minute load average 1.42 at the start, 1.04 at the end, our own benchmark process included); every process pinned to one core with `taskset -c 1`. Pion `974cc451` (`pionc` bootstrapped from the seed on the same VM) `--release`, C kernels built by GCC 13.3.0; Rust 1.100.1 `--release` with fat LTO and one codegen unit (`CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, also for benches whose `Cargo.toml` asks for thin LTO). `scripts/bench_compare.py`, 1 warmup and 9 strictly interleaved rounds; stdout SHA-256 identical across all implementations and rounds (hashes below). Previous releases were built from `60fd94d6` and measured in the same rounds.
@@ -4747,6 +4790,83 @@ Cross-check on a GitHub-hosted `ubuntu-latest` runner (`AMD EPYC 7763`, GNU time
 - Packet protection: 0.02× (18.0 vs 1,032.5 MB/s), peak RSS 2.1 vs 8.3 MiB.
 
 Pion's RSS matches across the two hosts. Go's packet-protection RSS does not: 103.3 MiB on the 16-thread host against 8.3 MiB on the runner.
+
+## QUIC v0.3.3
+
+Run 2026-12-14 on an otherwise idle Colab VM (Intel Xeon @ 2.20 GHz, 12 vCPUs; one-minute load
+average 2.09 when the runs started, just after the builds, 1.20–1.92 between workloads and 1.36 at
+the end), every process pinned to core 1 (`taskset -c 1`); Pion `974cc451` bootstrapped
+from the seed on the VM, `--release`; Rust 1.100.1 `--release` with fat LTO and one codegen unit.
+`scripts/bench_compare.py`, 1 warmup and 9 strictly interleaved rounds, stdout SHA-256 identical
+across all implementations and rounds. Old (`61bf8ce5`) and new packages built from the same
+bench drivers in the same rounds.
+
+| Workload | Implementation | Median / min / p95 (ms) | Throughput | Peak RSS (MiB) | vs baseline |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 64 MiB stream, 1200 B payloads | `pion_0.3.2` | 300.8 / 296.7 / 304.5 | 223.1 MB/s | 17.00 | 0.59× |
+| 64 MiB stream, 1200 B payloads | `pion_0.3.3` | 294.0 / 286.3 / 302.1 | 228.2 MB/s | 17.00 | 0.61× |
+| 64 MiB stream, 1200 B payloads | `noq_proto` | 177.9 / 175.0 / 180.5 | 377.2 MB/s | 17.27 | 1.00× |
+| 64 MiB stream, 1452 B payloads | `pion_0.3.2` | 272.1 / 264.4 / 281.9 | 246.7 MB/s | 15.20 | 0.59× |
+| 64 MiB stream, 1452 B payloads | `pion_0.3.3` | 261.3 / 258.9 / 268.4 | 256.9 MB/s | 15.21 | 0.61× |
+| 64 MiB stream, 1452 B payloads | `noq_proto` | 160.4 / 156.3 / 162.7 | 418.3 MB/s | 16.95 | 1.00× |
+| 50,000 × 1000 B DATAGRAM echo | `pion_0.3.2` | 378.5 / 375.7 / 380.7 | 7,570 ns/op | 3.25 | 0.64× |
+| 50,000 × 1000 B DATAGRAM echo | `pion_0.3.3` | 366.5 / 365.2 / 370.4 | 7,330 ns/op | 3.38 | 0.66× |
+| 50,000 × 1000 B DATAGRAM echo | `noq_proto` | 241.7 / 240.2 / 246.6 | 4,834 ns/op | 4.00 | 1.00× |
+| 1,000 handshakes + close | `pion_0.3.2` | 785.3 / 783.2 / 789.7 | 785,345 ns/op | 3.12 | 0.81× |
+| 1,000 handshakes + close | `pion_0.3.3` | 771.6 / 770.5 / 779.8 | 771,610 ns/op | 3.12 | 0.82× |
+| 1,000 handshakes + close | `noq_proto` | 634.1 / 632.6 / 637.2 | 634,121 ns/op | 4.00 | 1.00× |
+| 1,000 handshakes + close | `noq_proto_resumed` (session resumption, the old driver) | 480.5 / 476.7 / 501.9 | 480,543 ns/op | 4.12 | 1.32× |
+
+Baseline: `noq_proto` with full handshakes (session resumption disabled).
+
+Hashes: `4948d6ad…` both stream rows, `346feefa…` DATAGRAM, `70a320c5…` handshake.
+
+**The handshake row was not a like-for-like comparison before this run.** The noq driver left
+rustls's client session cache on, so from the second connection on noq-proto resumed with a PSK
+(no certificate, no CertificateVerify signature, no chain verification) while Pion ran full
+handshakes; the 0.58–0.65× handshake ratios of the earlier QUIC sections compare full handshakes
+against resumptions. `bench/noq` now sets `Resumption::disabled()` (same stdout); against full
+handshakes Pion is at 0.82× (0.3.2: 0.81×). The last row keeps the resuming driver for reference.
+
+0.3.3 takes the per-packet heap objects of a DATAGRAM echo from 18.9 to 14.3 and of a stream
+packet from 21.6 to 16.5 (exact counts from `pionc run --profile=alloc,rc`: `Result`s of the
+nonce / AEAD / header-protection steps, `Option`s of the packet, the router and two timestamps,
+the frame tuple), and an ACK now visits only the in-flight packets up to its largest
+acknowledged number instead of copying the whole in-flight list. On this host that is +2–4 % on
+the single-path rows (0.59–0.64× → 0.61–0.66×); the in-flight change matters where windows are
+large (`iroh_endpoint` below: +18–23 %). Every packet still costs about 350 RC operations (353
+per DATAGRAM packet, 415 per stream packet, `--profile=rc`). Share of `pion_rc_inc` + `pion_rc_dec`
+in the top-of-stack (self) samples of the release binaries (`sample`, Apple M5 Max under load,
+3 s per binary; counts from the saved sample files, base → new): DATAGRAM 378 / 2,012 (18.8 %) →
+751 / 2,130 (35.3 %), stream 310 / 1,224 (25.3 %) → 358 / 1,302 (27.5 %). The share rises where
+other work went away and the host was shared, so read these as an order of magnitude: RC is a
+fifth to a third of Pion's own CPU on the packet path. Most of these operations are the
+increments and decrements emitted around borrowed arguments and field loads (an AEAD call forwards
+the same `Bytes` through three layers, 10–11 RC operations per layer); compiler issues with
+minimal reproductions: [AFK-surf/pion#811](https://github.com/AFK-surf/pion/issues/811) (RC on
+borrowed arguments and field loads), [#812](https://github.com/AFK-surf/pion/issues/812)
+(`StringBuilder::write_bytes` copies byte by byte), [#813](https://github.com/AFK-surf/pion/issues/813)
+(scalar `Result` / `Option` are boxed).
+
+Exact counts before and after (`pionc run --release --profile=alloc,rc`, same programs; the
+handshake and endpoint rows include `tls13` 0.6.4 and `iroh_endpoint` 0.3.1):
+
+| Workload (profile run) | Heap objects 0.3.2 → 0.3.3 | RC inc + dec 0.3.2 → 0.3.3 |
+| --- | ---: | ---: |
+| DATAGRAM echo (`datagram 50000 1000`), per packet | 18.9 → 14.3 (−24.5 %) | 364 → 353 (−3.0 %) |
+| 1200 B stream (`bulk 16777216 1200`), per packet | 21.6 → 16.5 (−23.6 %) | 426 → 415 (−2.6 %) |
+| handshake (`handshake 200`), per handshake | 2,738 → 2,718 (−0.7 %) | 14,266 → 14,522 (+1.8 %) |
+| `tls13` X25519 handshake (`hs 200`), per handshake | 1,024 → 994 (−2.9 %) | 2,654 → 2,922 (+10.1 %) |
+| `tls13` X25519MLKEM768 handshake (`hs-hybrid 200`) | 1,041 → 1,016 (−2.4 %) | 2,687 → 2,980 (+10.9 %) |
+| `iroh_endpoint` endpoint multipath (`endpoint 8388608 5000`) | 999,225 → 815,252 (−18.4 %) | 17.32 M → 14.24 M (−17.8 %) |
+| `iroh_endpoint` endpoint single path (`endpoint-single 8388608 5000`) | 887,114 → 694,911 (−21.7 %) | 16.93 M → 13.01 M (−23.1 %) |
+
+The handshake RC count rises because the byte buffer that replaced `StringBuilder` is a Pion
+struct whose methods pay the same argument RC as everything else; the instructions per handshake
+still fall (7–18 %), since the byte-by-byte copies are gone. RC share of the self samples for
+`iroh_endpoint` (same method as above, base → new): multipath 552 / 2,045 (27.0 %) → 450 / 2,075
+(21.7 %), single path 378 / 2,081 (18.2 %) → 670 / 2,088 (32.1 %); in the handshakes the X25519 /
+Ed25519 / SHA-256 kernels take most of the samples and RC 1–8 %.
 
 ## QUIC v0.3.2
 
@@ -5351,6 +5471,54 @@ Linux x86_64 (Intel Xeon @ 2.20 GHz, 12 vCPU, idle VM), `rustc 1.100.0 (0ef1bc38
 | `portmapper`: 100k PCP MAP + 100k NAT-PMP exchanges, 25k SSDP + SOAP build/parse | 335.946 | 602.780 | 337.021 / 608.897 | 3359.46 / 6027.80 | 2.12 / 2.25 MiB | 1.79x (ahead) |
 
 `iroh_relay` stays 7% behind: zeroed frame buffers and per-frame view and event objects cost more than Rust's `BytesMut` and `Bytes` slicing. `portmapper` is ahead on the mixed binary + XML workload (the split per part was not measured).
+
+## `iroh_endpoint` v0.3.1
+
+Run 2026-12-14 on an otherwise idle Colab VM (Intel Xeon @ 2.20 GHz, 12 vCPUs; one-minute load
+average 2.09 when the runs started, just after the builds, 1.20–1.92 between workloads and 1.36 at
+the end), every process pinned to core 1 (`taskset -c 1`); Pion `974cc451` bootstrapped
+from the seed on the VM, `--release`; Rust 1.100.1 `--release` with fat LTO and one codegen unit.
+`scripts/bench_compare.py`, 1 warmup and 9 strictly interleaved rounds, stdout SHA-256 identical
+across all implementations and rounds. Old (`61bf8ce5`) and new packages built from the same
+bench drivers in the same rounds.
+`endpoint_single` runs the Pion endpoints with `multipath: false` (one path at a time, Disco
+migration): the work the Rust program (two single-path noq-proto endpoints) does, so this row is
+the like-for-like one; `endpoint` keeps the default multipath setup (relay path kept open as a
+validated backup next to the direct path). Run `python3 packages/iroh_endpoint/bench/bench_compare.py`.
+
+| Workload | Implementation | Median / min / p95 (ms) | Throughput | Peak RSS (MiB) | vs baseline |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `endpoint` multipath, 32 MiB each way + 20k DATAGRAMs | `pion_0.3.0` | 726.6 / 719.8 / 730.2 | 119.9 MB/s | 6.12 | 0.31× |
+| `endpoint` multipath, 32 MiB each way + 20k DATAGRAMs | `pion_0.3.1` | 615.9 / 611.6 / 624.1 | 141.4 MB/s | 6.20 | 0.37× |
+| `endpoint` multipath, 32 MiB each way + 20k DATAGRAMs | `rust` | 224.9 / 222.5 / 228.3 | 387.3 MB/s | 15.46 | 1.00× |
+| `endpoint` multipath, 64 MiB each way + 20k DATAGRAMs | `pion_0.3.0` | 1,310.0 / 1,303.1 / 1,320.5 | 117.7 MB/s | 6.16 | 0.31× |
+| `endpoint` multipath, 64 MiB each way + 20k DATAGRAMs | `pion_0.3.1` | 1,083.0 / 1,081.2 / 1,090.5 | 142.4 MB/s | 6.21 | 0.37× |
+| `endpoint` multipath, 64 MiB each way + 20k DATAGRAMs | `rust` | 400.9 / 394.2 / 402.6 | 384.7 MB/s | 15.45 | 1.00× |
+| `endpoint_single` single path, 32 MiB each way + 20k DATAGRAMs | `pion_0.3.0` | 661.8 / 659.6 / 666.5 | 131.6 MB/s | 5.65 | 0.34× |
+| `endpoint_single` single path, 32 MiB each way + 20k DATAGRAMs | `pion_0.3.1` | 539.4 / 533.3 / 554.8 | 161.5 MB/s | 5.75 | 0.42× |
+| `endpoint_single` single path, 32 MiB each way + 20k DATAGRAMs | `rust` | 225.6 / 224.2 / 228.6 | 386.1 MB/s | 15.63 | 1.00× |
+| `endpoint_single` single path, 64 MiB each way + 20k DATAGRAMs | `pion_0.3.0` | 1,169.9 / 1,165.7 / 1,179.8 | 131.8 MB/s | 5.65 | 0.34× |
+| `endpoint_single` single path, 64 MiB each way + 20k DATAGRAMs | `pion_0.3.1` | 945.7 / 939.3 / 953.5 | 163.1 MB/s | 5.75 | 0.42× |
+| `endpoint_single` single path, 64 MiB each way + 20k DATAGRAMs | `rust` | 399.6 / 398.4 / 408.5 | 385.9 MB/s | 15.59 | 1.00× |
+| `demux` 20M datagrams | `pion_0.3.0` | 266.9 / 265.3 / 274.6 | 13.3 ns/op | 6.00 | 0.38× |
+| `demux` 20M datagrams | `pion_0.3.1` | 266.8 / 263.6 / 269.8 | 13.3 ns/op | 6.00 | 0.38× |
+| `demux` 20M datagrams | `rust` | 100.7 / 100.1 / 101.9 | 5.0 ns/op | 4.62 | 1.00× |
+| `demux_slab` 20M datagrams | `pion_0.3.0` | 313.6 / 311.3 / 314.3 | 15.7 ns/op | 8.00 | 0.66× |
+| `demux_slab` 20M datagrams | `pion_0.3.1` | 317.5 / 317.1 / 319.8 | 15.9 ns/op | 7.88 | 0.65× |
+| `demux_slab` 20M datagrams | `rust` | 207.2 / 205.6 / 207.9 | 10.4 ns/op | 6.88 | 1.00× |
+| `mesh` 2,000 rounds | `pion_0.3.0` | 756.9 / 753.4 / 760.1 | 378,446 ns/op | 4.12 | 0.81× |
+| `mesh` 2,000 rounds | `pion_0.3.1` | 755.4 / 752.2 / 762.8 | 377,698 ns/op | 4.00 | 0.81× |
+| `mesh` 2,000 rounds | `rust` | 611.0 / 607.9 / 616.6 | 305,481 ns/op | 3.50 | 1.00× |
+
+Hashes as in 0.3.0 (`c363c976…`, `e93724d7…`, `805c399d…`, `a7f03f53…`); peak RSS 5.65–6.21 MiB
+(Rust 15.5 MiB). Multipath against single path on the same version: 0.3.0 +9.8 % (32 MiB) and
++12.0 % (64 MiB), 0.3.1 +14.2 % and +14.5 %, which answers what the 0.35× → 0.31× step of 0.3.0
+was: extra work (a second path kept validated), not a regression of the shared path. 0.3.1 is
+faster than 0.3.0 by 18.0 % / 21.0 % (multipath, 32 / 64 MiB) and 22.7 % / 23.7 % (single path),
+from `quic` 0.3.3 (ACKs no longer copy the in-flight list; fewer objects per packet) and from the
+endpoint itself (no one-element event array per endpoint event, no `Option[UInt64]` per received
+QUIC packet). `demux`, `demux_slab` and `mesh` do not touch this code; their differences are run to
+run variation. The remaining gap of `endpoint` is the QUIC packet path (see QUIC v0.3.3).
 
 ## `iroh_endpoint` v0.3.0
 
