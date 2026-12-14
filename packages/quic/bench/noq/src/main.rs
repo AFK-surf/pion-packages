@@ -78,6 +78,8 @@ fn configs(udp_payload: u16) -> (Arc<ServerConfig>, ClientConfig) {
         .with_no_client_auth();
     client_tls.alpn_protocols = vec![b"bench".to_vec()];
     client_tls.enable_early_data = false;
+    // Full handshakes every time, like the Pion client (no session tickets, no PSK resumption).
+    client_tls.resumption = rustls::client::Resumption::disabled();
     let mut client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls).unwrap()));
     client.transport_config(transport(udp_payload));
     (Arc::new(server), client)

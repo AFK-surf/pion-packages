@@ -76,6 +76,18 @@ identical stdout (`CPU=1 sh packages/crypto_accel/bench/v015/run_bench.sh`; deta
 | Ed25519 sign, 130 B | 15.7 µs (0.1.4) | 12.8 µs | 12.4 µs (dalek) | 0.97× |
 | RSA-2048 key generation | 421 ms (portable) | 110 ms | 51 ms (aws-lc-rs) · 113 ms (RustCrypto) | 0.46× · 1.02× |
 
+## In-place AES-GCM without a `Result` (0.1.6)
+
+`Aes128GcmKey` and `Aes256GcmKey` have `seal_in_place_fast(buf, off, pt_len, nonce, aad)` and
+`open_in_place_fast(buf, off, ct_and_tag_len, nonce, aad)`, the `Int`-returning forms
+`ChaCha20Poly1305Key` already had: the sealed length (`pt_len + 16`) or the plaintext length, -2
+for a forged tag (the buffer is left unchanged) and -1 for invalid inputs. Same bytes as
+`seal_in_place` / `open_in_place` on both backends (`aes_gcm_fast_test.pion`), but no `Result` is
+built per call on the native hardware path with a 12-byte nonce, which calls the fused kernel
+directly: with Pion `974cc451` a `Result[Int, CryptoError]` is a heap object, and a QUIC packet
+path that seals and opens every packet paid two of them. Other nonce lengths and the portable
+backend (Wasm32 and the other targets) go through the `Result` forms, so they still allocate. `quic` 0.3.3 uses them.
+
 ## Single AES blocks
 
 `AesBlockKey::new(key)` expands a 16- or 32-byte AES key once; `encrypt_block_into(src,

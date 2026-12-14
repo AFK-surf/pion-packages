@@ -271,10 +271,39 @@ endpoints, joined by the same lossless zero-latency in-memory link on a virtual 
 ingesting all arrived datagrams before sending: a 64 MiB stream at 1200- and 1452-byte UDP
 payloads, 50,000 echoed 1000-byte DATAGRAMs, and 1,000 full handshakes (X25519, Ed25519
 certificate chain, AES-128-GCM) with close. Against quic-go: `quicvarint` and the AES-GCM and
-header-protection primitives of its packet sealer. Results are in
-[`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same workloads against 0.3.1 and
+header-protection primitives of its packet sealer. The noq driver disables rustls session
+resumption (since 0.3.3; before, noq-proto resumed from the second connection on while Pion ran
+full handshakes). 0.3.3 on an idle Xeon VM, against 0.3.2 in the same rounds: 64 MiB stream
+0.61× of noq-proto (0.59×), DATAGRAM echo 0.66× (0.64×), full handshakes 0.82× (0.81×); see
+[`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v033) for the table and what the remaining gap is made
+of (RC operations are a fifth to a third of the top-of-stack samples of the packet path). Earlier
+results are in [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same workloads against 0.3.1 and
 noq-proto; multipath adds no measurable cost to single-path connections) and
 [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).
+
+## Changes in 0.3.3
+
+No API change (needs `crypto_accel` 0.1.6). Fewer heap objects per packet and less work per ACK:
+
+- Packet protection builds no `Result` or `Option` per packet: the nonce, AEAD and
+  header-protection steps return plain values (`crypto_accel` `seal_in_place_fast` /
+  `open_in_place_fast`), and `make_packet` returns the packet or an empty buffer instead of an
+  `Option`. This is allocation-free on the native AES-GCM path with a 12-byte nonce while the
+  header length stays the same; a new header length re-creates the reused associated-data buffer,
+  and the portable backend (Wasm32 and the other targets) still goes through the `Result` forms.
+- The router returns a handle (0 = none) instead of `Option[UInt64]`; the send time of the last
+  ack-eliciting packet and the ACK deadline are plain instants instead of `Option[Int64]`; frames
+  are decoded without a `(frame, next)` tuple. A DATAGRAM echo went from about 19 to 14 heap
+  objects per packet.
+- In-flight packets are kept in packet-number order behind a head index: an ACK visits only the
+  packets up to the largest acknowledged number (all that it can acknowledge or declare lost,
+  RFC 9002 §6.1) instead of copying the whole in-flight list per ACK. Loss detection uses the
+  largest number ever acknowledged, so a stretch of unacknowledged packets below it is still
+  walked on each ACK until they are acknowledged or lost (linear in that stretch in the worst
+  case). Once at least 32 dead entries lead the array and they are at least half of it, the
+  live part is copied into a fresh array (amortized O(1) per packet).
+
+The `#verify` functions are unchanged (`pionc extract-lean` output identical to 0.3.2).
 
 ## Migrating to 0.3.2
 
