@@ -10,8 +10,13 @@
 //!   pion-noq   a Pion endpoint dials a Rust `noq` 1.7 endpoint (Ed25519 self-signed certificates,
 //!              mutual authentication, X25519MLKEM768), stream and DATAGRAM echoes.
 //!   noq-pion   a Rust `noq` endpoint dials a Pion endpoint, same checks the other way.
+//!   pion-iroh  a Pion endpoint in raw public key mode dials an unmodified Rust `iroh` 1.0.3
+//!              `Endpoint` (RFC 7250 raw public keys both ways), once with X25519MLKEM768 and once
+//!              with X25519 only: 4 MiB stream and DATAGRAM echoes checked by SHA-256.
+//!   iroh-pion  an `iroh` 1.0.3 `Endpoint` dials a Pion endpoint, same checks the other way.
 //!
-//!   iroh_endpoint_interop --pion <node binary> [--scenario pion-pion|pion-noq|noq-pion|all]
+//!   iroh_endpoint_interop --pion <node binary>
+//!       [--scenario pion-pion|pion-noq|noq-pion|pion-iroh|iroh-pion|all]
 
 // ring's provider is deprecated only for lacking post-quantum key exchange; noq's `ring-ml-kem`
 // adds X25519MLKEM768 to it.
@@ -311,6 +316,17 @@ struct Node {
 
 impl Node {
     fn start(name: &'static str, bin: &str, seed: [u8; 32], relay: Option<String>) -> (Node, Option<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>) {
+        Node::start_with(name, bin, seed, relay, "1")
+    }
+
+    /// `init` is the tail of the `INIT` line: `<pq 0|1> [rpk]`.
+    fn start_with(
+        name: &'static str,
+        bin: &str,
+        seed: [u8; 32],
+        relay: Option<String>,
+        init: &'static str,
+    ) -> (Node, Option<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>) {
         let (ctl_tx, ctl_rx) = mpsc::channel::<Ctl>();
         let log = Arc::new(Mutex::new(Vec::new()));
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -355,7 +371,7 @@ impl Node {
                 }
             };
             let seed_hex = hex(&seed);
-            let lines = proc.command(&format!("INIT {} {seed_hex} {relay_arg} 1", now()));
+            let lines = proc.command(&format!("INIT {} {seed_hex} {relay_arg} {init}", now()));
             handle(lines, &mut timer, &sock, blocked);
             let lines = proc.command(&format!("LOCAL {} {}", now(), sock.local_addr().unwrap()));
             handle(lines, &mut timer, &sock, blocked);
@@ -685,6 +701,11 @@ async fn pion_noq(bin: &str) -> Result<(), String> {
     if !ca.starts_with("EV CONNECTED") || !ca.contains(&hex(&rust_id)) {
         return Err(format!("Pion -> noq: {ca}"));
     }
+    // The TLS 1.3 client is connected before the server has read its Certificate: wait for noq.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while seen.lock().unwrap().is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     if *seen.lock().unwrap() != Some(a.id) {
         return Err("noq did not authenticate the Pion client certificate".into());
     }
@@ -763,6 +784,203 @@ async fn noq_pion(bin: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Rust iroh 1.0.3 (raw public keys)
+// ---------------------------------------------------------------------------
+
+/// An unmodified `iroh` 1.0.3 endpoint on 127.0.0.1 only, no relay and no address lookup.
+/// `pq` installs X25519MLKEM768 then X25519; otherwise ring's defaults (X25519 first).
+async fn iroh_endpoint(seed: &[u8; 32], pq: bool) -> Result<iroh::Endpoint, String> {
+    let mut b = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(iroh::SecretKey::from_bytes(seed))
+        .alpns(vec![ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .map_err(|e| e.to_string())?;
+    if pq {
+        b = b.crypto_provider(provider());
+    }
+    b.bind().await.map_err(|e| format!("iroh bind: {e}"))
+}
+
+fn iroh_addr(ep: &iroh::Endpoint) -> SocketAddr {
+    ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).expect("an IPv4 socket")
+}
+
+fn group_name(pq: bool) -> &'static str {
+    if pq { "4588" } else { "29" }
+}
+
+/// Echo every stream and DATAGRAM (first byte set to 0xee) of an iroh connection.
+fn spawn_iroh_echo(conn: iroh::endpoint::Connection) {
+    let c2 = conn.clone();
+    tokio::spawn(async move {
+        while let Ok(d) = c2.read_datagram().await {
+            if d.first() != Some(&0xee) {
+                let mut v = d.to_vec();
+                v[0] = 0xee;
+                let _ = c2.send_datagram(v.into());
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            tokio::spawn(async move {
+                let data = recv.read_to_end(64 << 20).await.unwrap();
+                send.write_all(&data).await.unwrap();
+                send.finish().unwrap();
+                let _ = send.stopped().await;
+            });
+        }
+    });
+}
+
+async fn pion_iroh_once(bin: &str, pq: bool) -> Result<(), String> {
+    let rust_seed = random_seed();
+    let ep = iroh_endpoint(&rust_seed, pq).await?;
+    let rust_id = *ep.id().as_bytes();
+    if rust_id != endpoint_id(&rust_seed) {
+        return Err("iroh endpoint id differs from the Ed25519 public key".into());
+    }
+    let addr = iroh_addr(&ep);
+    let seen = Arc::new(Mutex::new(None));
+    let seen2 = seen.clone();
+    let ep2 = ep.clone();
+    tokio::spawn(async move {
+        while let Some(inc) = ep2.accept().await {
+            match inc.await {
+                Ok(conn) => {
+                    *seen2.lock().unwrap() = Some((*conn.remote_id().as_bytes(), conn.alpn().to_vec()));
+                    spawn_iroh_echo(conn);
+                }
+                Err(e) => eprintln!("iroh accept: {e}"),
+            }
+        }
+    });
+    let (a, _) = Node::start_with("A", bin, random_seed(), None, if pq { "1 rpk" } else { "0 rpk" });
+    a.send(format!("CONNECT {{now}} {} - {addr}", hex(&rust_id)));
+    let ha = a.wait("HANDLE", 10, |l| l.starts_with("HANDLE ")).await?[7..].to_string();
+    let ca = a.wait("connected", 15, |l| l.starts_with("EV CONNECTED") || l.starts_with("EV FAILED")).await?;
+    if !ca.starts_with("EV CONNECTED") || !ca.contains(&hex(&rust_id)) {
+        return Err(format!("Pion -> iroh: {ca}"));
+    }
+    if !ca.contains("identity=rpk") {
+        return Err(format!("iroh did not answer with a raw public key: {ca}"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while seen.lock().unwrap().is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    match seen.lock().unwrap().clone() {
+        Some((id, alpn)) if id == a.id && alpn == ALPN => {}
+        other => return Err(format!("iroh authenticated {other:?}, expected the Pion endpoint id")),
+    }
+    let group = group_of(&ca);
+    println!(
+        "pion-iroh: Pion dialed iroh 1.0.3 at {addr}; RFC 7250 raw public keys verified both ways (iroh remote_id = Pion id); group {group}"
+    );
+    if group != group_name(pq) {
+        return Err(format!("expected group {}", group_name(pq)));
+    }
+    let ms = echo_stream(&a, &ha, 4 << 20, 9, 30).await?;
+    let n = echo_datagrams(&a, &ha, 32, 1000, 28).await?;
+    println!("  4 MiB stream echoed by iroh in {ms:.1} ms (SHA-256 {}), {n}/32 DATAGRAM echoes", &sha_hex(&pattern(4 << 20, 9))[..16]);
+    a.send(format!("CLOSE {{now}} {ha} 0"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a.stop();
+    ep.close().await;
+    Ok(())
+}
+
+async fn pion_iroh(bin: &str) -> Result<(), String> {
+    pion_iroh_once(bin, true).await?;
+    pion_iroh_once(bin, false).await?;
+    println!("pion-iroh: ok");
+    Ok(())
+}
+
+async fn iroh_pion_once(bin: &str, pq: bool) -> Result<(), String> {
+    let (b, _) = Node::start_with("B", bin, random_seed(), None, if pq { "1 rpk" } else { "0 rpk" });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let rust_seed = random_seed();
+    let ep = iroh_endpoint(&rust_seed, pq).await?;
+    let peer = iroh::PublicKey::from_bytes(&b.id).map_err(|e| e.to_string())?;
+    let conn = ep
+        .connect(iroh::EndpointAddr::new(peer).with_ip_addr(b.addr()), ALPN)
+        .await
+        .map_err(|e| format!("iroh -> Pion handshake: {e}"))?;
+    if *conn.remote_id().as_bytes() != b.id || conn.alpn() != ALPN {
+        return Err("iroh authenticated the wrong Pion endpoint".into());
+    }
+    let cb = b.wait("accepted", 15, |l| l.starts_with("EV CONNECTED")).await?;
+    if !cb.contains(&hex(&endpoint_id(&rust_seed))) {
+        return Err(format!("Pion authenticated the wrong client: {cb}"));
+    }
+    if !cb.contains("identity=rpk") {
+        return Err(format!("iroh did not authenticate with a raw public key: {cb}"));
+    }
+    println!(
+        "iroh-pion: iroh 1.0.3 dialed Pion at {}; RFC 7250 raw public keys verified both ways; group {}",
+        b.addr(),
+        group_of(&cb)
+    );
+    if group_of(&cb) != group_name(pq) {
+        return Err(format!("expected group {}", group_name(pq)));
+    }
+    let data = pattern(4 << 20, 10);
+    let want = sha_hex(&data);
+    let t0 = Instant::now();
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+    let writer = tokio::spawn(async move {
+        send.write_all(&data).await.unwrap();
+        send.finish().unwrap();
+    });
+    let back = recv.read_to_end(64 << 20).await.map_err(|e| e.to_string())?;
+    writer.await.unwrap();
+    let got = sha_hex(&back);
+    if got != want || back.len() != 4 << 20 {
+        return Err(format!("stream echo differs: {} bytes, SHA-256 {got}", back.len()));
+    }
+    b.wait("Pion saw the stream", 5, |l| l.starts_with("EV STREAM") && l.ends_with(&format!("{} {want}", 4 << 20))).await?;
+    println!("  4 MiB stream echoed by Pion in {:.1} ms (SHA-256 {} both ways)", t0.elapsed().as_secs_f64() * 1000.0, &want[..16]);
+    // Each echo is the DATAGRAM with its first byte set to 0xee; match them by SHA-256.
+    let mut expected: Vec<String> = Vec::new();
+    for i in 0..32u8 {
+        let mut d = pattern(1000, i as usize);
+        d[0] = i;
+        let _ = conn.send_datagram(d.clone().into());
+        d[0] = 0xee;
+        expected.push(sha_hex(&d));
+    }
+    let mut echoed = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while echoed < 28 && Instant::now() < deadline {
+        if let Ok(Ok(d)) = tokio::time::timeout(Duration::from_millis(200), conn.read_datagram()).await {
+            if let Some(k) = expected.iter().position(|h| *h == sha_hex(&d)) {
+                expected.remove(k);
+                echoed += 1;
+            }
+        }
+    }
+    println!("  {echoed}/32 DATAGRAM echoes from Pion matched by SHA-256");
+    if echoed < 28 {
+        return Err("too few DATAGRAM echoes".into());
+    }
+    conn.close(0u32.into(), b"done");
+    b.wait("close", 10, |l| l.starts_with("EV CLOSED")).await?;
+    b.stop();
+    ep.close().await;
+    Ok(())
+}
+
+async fn iroh_pion(bin: &str) -> Result<(), String> {
+    iroh_pion_once(bin, true).await?;
+    iroh_pion_once(bin, false).await?;
+    println!("iroh-pion: ok");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -784,14 +1002,16 @@ async fn main() {
         i += 1;
     }
     let mut failed = false;
-    for s in ["pion-pion", "pion-noq", "noq-pion"] {
+    for s in ["pion-pion", "pion-noq", "noq-pion", "pion-iroh", "iroh-pion"] {
         if scenario != "all" && scenario != s {
             continue;
         }
         let r = match s {
             "pion-pion" => pion_pion(&bin).await,
             "pion-noq" => pion_noq(&bin).await,
-            _ => noq_pion(&bin).await,
+            "noq-pion" => noq_pion(&bin).await,
+            "pion-iroh" => pion_iroh(&bin).await,
+            _ => iroh_pion(&bin).await,
         };
         if let Err(e) = r {
             eprintln!("{s}: FAILED: {e}");

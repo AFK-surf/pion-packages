@@ -1,8 +1,8 @@
 # `iroh_endpoint` — Sans-IO iroh-style P2P endpoint
 
 A pure Pion, I/O-free peer-to-peer endpoint in the shape of [iroh](https://github.com/n0-computer/iroh)'s
-`Endpoint` and magicsock: an Ed25519 endpoint id, QUIC connections authenticated by self-signed
-Ed25519 certificates in both directions, one UDP socket shared by QUIC, Disco and STUN, any number
+`Endpoint` and magicsock: an Ed25519 endpoint id, QUIC connections authenticated in both
+directions by RFC 7250 raw public keys (iroh 1.x) or self-signed Ed25519 certificates, one UDP socket shared by QUIC, Disco and STUN, any number
 of relays, Disco hole punching with an upgrade from the relay to the best direct UDP path, QUIC
 connection migration, NAT rebinding and network-change recovery, address discovery glue (mDNS, a
 Mainline DHT announcement, port mapping) and a source-routed circuit mesh router. No `World`, no
@@ -16,12 +16,27 @@ events), `netaddr`, `asn1`, `mdns`, `mainline_dht` and `portmapper`.
 
 ## About the TLS identity
 
-iroh 1.x authenticates endpoints with RFC 7250 raw public keys and no longer uses Disco (it moved
-NAT traversal into multipath QUIC). This package follows the earlier iroh design (0.2x / 0.3x
-magicsock): a self-signed X.509 v3 Ed25519 certificate whose key is the endpoint id, verified in
-both directions, and Disco over the shared socket. `tls13` has no raw public key support, so the
-handshake does not interoperate with iroh 1.x; it does with any QUIC stack that accepts the
-certificate (the interop below runs Rust `noq` with a custom verifier).
+Two identity modes, chosen per endpoint with `EndpointConfig.identity_mode` for the connections it
+dials:
+
+- `IdentityMode::RawPublicKey` (iroh 1.x): `tls13` offers `client_certificate_type` and
+  `server_certificate_type` `[RawPublicKey]` (RFC 7250) and both sides send the bare 44-byte
+  Ed25519 `SubjectPublicKeyInfo` as the only `CertificateEntry`. The dialer refuses a server that
+  does not select a raw public key (no fallback to X.509). This interoperates with an unmodified
+  Rust `iroh` 1.0.3 `Endpoint` in both directions (see the interop below).
+- `IdentityMode::X509SelfSigned` (the default, as in 0.1.0): a self-signed X.509 v3 Ed25519
+  certificate whose key is the endpoint id, as the earlier iroh design (0.2x / 0.3x) and any QUIC
+  stack with a matching verifier (Rust `noq` in the interop) use.
+
+Accepting connections takes both: the server offers raw public keys to a client that asks for them
+and its certificate to the others, so a client without the RFC 7250 extensions gets byte for byte
+the 0.1.0 handshake. Either way the peer's key must be the expected endpoint id (`verify_raw_public_key`
+or `verify_certificate`) and CertificateVerify must verify with it (strict Ed25519).
+`peer_identity_mode(handle)` reports which one the peer used.
+
+iroh 1.x moved NAT traversal into multipath QUIC and no longer speaks Disco: with an iroh 1.x peer
+the connection runs on the direct address it was dialed or accepted on (Disco path upgrades and the
+relay path are only available between endpoints of this package).
 
 ## Endpoint
 
@@ -64,6 +79,10 @@ ep.flush(now_us)                                                  // after queui
   (`Empty`, `Intermediates`, `Malformed`, `NotEd25519`, `InvalidKey`, `BadSignature`,
   `WrongEndpoint`, `Expired`). Both sides check: a dialing client verifies the server, and the
   accepting side requires and verifies a client certificate (mutual TLS).
+- **Raw public keys**: `verify_raw_public_key`: exactly one entry, the 44-byte Ed25519
+  `SubjectPublicKeyInfo` (`spki_der`: RFC 8410 prefix, no parameters, no unused bits), a valid
+  point and the dialed endpoint id; `tls13` has already refused non-canonical DER and small-order
+  points.
 - **Key exchange**: `X25519MLKEM768` first, `X25519` available; `post_quantum: false` offers
   X25519 only. `handshake_group(handle)` reports the result.
 - **One socket**: `classify` sorts a datagram without allocating — Disco (the `TS💬` magic and a
@@ -150,10 +169,16 @@ never a panic. No top-level state is mutable: every value is `Send` (`thread_smo
   connection / pending-handshake caps, STUN transaction, source and replay checks, 2,000 garbage
   datagrams on the socket and the relay, the output queue bound.
 
-`wasm_smoke` runs two full sessions and a router chain and prints their transcripts;
+`wasm_smoke` runs two full sessions (one with certificates, one with raw public keys) and a router chain and prints their transcripts;
 `sh wasm_smoke/four_modes.sh` checks native/wasm32 × debug/release print the same bytes.
 `thread_smoke` shares ids, certificates and route frames with 8 threads that each run their own
 sessions and must reproduce the main thread's transcripts.
+
+## Migrating to 0.2.0
+
+`EndpointConfig` has the new field `identity_mode` (default `X509SelfSigned`, the 0.1.0 behavior);
+literals built with `..EndpointConfig::new(..)` are unchanged. Accepting endpoints now also accept
+RFC 7250 raw public key clients.
 
 ## Real-network interop
 
@@ -169,6 +194,11 @@ real `iroh-relay` 1.5.0 server started in-process:
 - `pion-noq` / `noq-pion`: a Pion endpoint dials Rust `noq` 1.7 and `noq` dials a Pion endpoint,
   with rcgen Ed25519 certificates verified by a custom verifier on the Rust side, mutual
   authentication and X25519MLKEM768 (noq's `ring-ml-kem`); 4 MiB stream and DATAGRAM echoes.
+- `pion-iroh` / `iroh-pion`: a Pion endpoint in `RawPublicKey` mode dials an unmodified Rust `iroh`
+  1.0.3 `Endpoint` (crates.io, relay and address lookup disabled, 127.0.0.1 only) and that
+  endpoint dials a Pion endpoint; RFC 7250 raw public keys in both directions (iroh's
+  `remote_id()` and Pion's `Connected` id are the other side's key), once with X25519MLKEM768 and
+  once with X25519 only; 4 MiB stream echoes and DATAGRAM echoes checked by SHA-256.
 
 ## Benchmark
 
