@@ -330,6 +330,8 @@ PACKAGE_META = {
              ["webm", "matroska", "mkv", "ebml", "demux", "mse", "视频"]),
     "webp": ("media-graphics", "WebP static image codec: VP8L lossless encode/decode, VP8 lossy and VP8X alpha",
              ["webp", "image", "vp8", "vp8l", "alpha", "decoder", "encoder", "lossless", "rgba", "图片编解码"]),
+    "adb_proto": ("web-net", "Sans-IO ADB: packet codec, AUTH/STLS handshake, stream mux, shell v2, sync, SPAKE2 wireless pairing",
+                  ["adb", "android", "debug-bridge", "shell", "sync", "pairing", "spake2", "multiplexer", "安卓调试"]),
     "websocket": ("web-net", "Sans-IO RFC 6455 WebSocket handshake, frame codec, fragmentation, close handling and allocation-free receive",
                   ["websocket", "ws", "rfc6455", "frame", "handshake", "realtime", "实时通信"]),
     "webvtt": ("markup-docs", "W3C WebVTT subtitle parser, cue rich-text payloads and timeline queries",

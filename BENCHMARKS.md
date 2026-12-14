@@ -4891,3 +4891,21 @@ _stdout SHA-256 identical across all implementations and rounds: `cfa251a98ea173
 
 如实说明：领先项为 `websocket` `big_1m` / `big_16m` / `text_1m` / `big_1m_c4k` / `frag_storm` / `drip_20k`（对 Rust 1.64x–62x）；仍落后项为 `websocket` `big_64k` 0.89x（`next_into` 0.94x）、`tiny_1m` 0.77x（`next_into` 1.22x）、混合帧 0.96x，以及 `http1` 请求 0.49x（span 0.69x）、响应 + chunked 0.54x（span 0.74x）、SSE 0.80x。`http1` 的剩余差距在每个字段约 200 条指令的解析器开销（帧长 / 走私 / `Host` 校验与记录）和 owned API 每字段两个 `String` 的分配释放；`websocket` 小帧的差距在每条消息的 `Bytes` + `Message` / `Result` 装箱分配与 RC 释放，`next_into` 已消除。
 
+
+
+### adb_proto
+
+`adb_proto` `0.1.0` 对 Rust [`libadb`](https://github.com/tarigo/libadb) `0.7.0`（`--release`，LTO，`codegen-units = 1`）：包解码用 libadb 的 `Packet::decode` 与 `Checksum`，Shell v2 用 libadb 的 `FrameDecoder`，流复用用参考实现的 `HashMap` 路由表（`Routes` 原样移植）。Colab VM（Intel Xeon @ 2.20 GHz，12 vCPU，负载 1.1，刚启动），`scripts/bench_compare.py` 1 次预热 + 9 轮严格交替，两侧 stdout SHA-256 每轮逐字节一致；每次运行把整套负载从头做 3 遍（流复用 20 遍），单次均在 100 ms 以上。脚本：`packages/adb_proto/bench/run_bench.sh`。
+
+| 负载 | Pion 中位 | Rust 中位 | Pion / Rust | 峰值 RSS（Pion / Rust） |
+| --- | ---: | ---: | ---: | ---: |
+| ADB 包：100,000 个（3/4 为 64 B，1/4 为 4 KiB，隔一个带校验和）编码 + 按 16 KiB 读流式解码，×3（329 MB） | 223.4 ms（1,472 MB/s） | 212.9 ms（1,545 MB/s） | **0.95×** | 106.1 / 107.5 MiB |
+| StreamMux：100,000 帧，8 会话 × 64 流，每帧新拷贝 64 B 负载，×20 | 131.2 ms（65.6 ns/帧） | 95.4 ms（47.7 ns/帧） | **0.73×** | 1.75 / 2.00 MiB |
+| StreamMux：同上，负载为共享引用计数缓冲（只计路由），×20 | 82.3 ms（41.1 ns/帧） | 89.2 ms（44.6 ns/帧） | **1.08×** | 1.75 / 2.00 MiB |
+| Shell v2：50,000 帧（16 B – 4 KiB）编码 + 经 64 KiB 接收缓冲解码，×3（311 MB） | 189.9 ms（1,639 MB/s） | 183.0 ms（1,701 MB/s） | **0.96×** | 100.9 / 101.0 MiB |
+
+口径说明：`frames` 一项 Pion 用零拷贝的 `PacketDecoder::next_ref`（负载留在解码缓冲里），libadb 用 `Packet::decode`（`BytesMut::split_to` + `freeze`，同样零拷贝、引用计数）；两侧都只读首尾字节与长度，均在首部声明的校验和非零时全量校验；流复用的设备 ID 按每条流真实 ID 发送（0.1.0 复审后的严格隔离要求如此），两侧路由结果逐字节一致。
+
+stdout SHA-256：frames `7b1f43819035c77f64deae97fe597b24c1021844ccf0b181ff7acd6856864ed2`，mux / mux_shared `eb1ce47b4153189822c6d87419ee236c1323f56631e54d13870d025fe86bddbd`，shell `9e64de0d3b4a8230fa9caa973399f566ce11be485e418e99e89fb67f9686005c`。
+
+如实说明：领先项为流复用路由本身 1.08×（开放寻址 ID 表 + 原地改写，稳态零分配，对 SipHash `HashMap`）；包编解码 0.95×、Shell v2 0.96×；落后项为“每帧新分配 64 B 负载”的流复用 0.73×——差距在运行时：Pion 的 `Bytes` 是对象 + 缓冲两次分配，Rust 的 `Vec` / `Bytes` 拷贝是一次 `malloc`，每帧多约 24 ns。

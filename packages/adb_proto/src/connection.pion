@@ -1,0 +1,981 @@
+///| Sans-IO ADB connection: the CNXN / AUTH / STLS handshake and the stream (channel) table
+///| with classic and delayed-ack flow control (libadb `Connection`, `handshake`, `channel`).
+///|
+///| The caller moves bytes: `feed` what the transport delivered (or `handle` decoded packets),
+///| send what `poll_transmit` / `poll_transmit_bytes` returns, and react to `poll_event`. When
+///| the device asks for a signature (`SignToken`), the public key (`OfferPublicKey`) or TLS
+///| (`StartTls`), the caller answers with `provide_signature`, `provide_public_key` /
+///| `withhold_public_key`, or runs TLS and calls `tls_established`.
+
+///| A channel handle: the slot it lives in and the id this side gave it.
+#derive(Eq)
+pub val struct ChannelId {
+  pub slot : Int
+  pub local_id : UInt
+}
+
+///| An `OPEN` from the device waiting for `accept` or `reject`.
+pub struct IncomingOpen {
+  pub remote_id : UInt
+  pub credit : UInt
+  pub destination : Bytes
+}
+
+///| What the connection asks of the caller, or reports.
+pub enum ConnEvent {
+  ///| Sign this 20-byte token, then call `provide_signature`.
+  SignToken(Bytes)
+  ///| The signature was not enough: `provide_public_key` (raises the device prompt) or
+  ///| `withhold_public_key`.
+  OfferPublicKey
+  ///| The device wants TLS (STLS version given); the STLS answer is queued. Run TLS over the
+  ///| transport, then call `tls_established` and keep feeding the decrypted stream.
+  StartTls(UInt)
+  ///| The device's CNXN arrived: the connection is up.
+  Connected
+  ///| An `open_channel` was accepted by the device.
+  ChannelOpened(ChannelId)
+  ///| An `open_channel` was refused (local id given); its slot is free again.
+  ChannelOpenFailed(UInt)
+  ///| Data is buffered for the channel (`read_channel`).
+  ChannelData(ChannelId)
+  ///| The device returned send credit (`write_channel` may go on).
+  ChannelWritable(ChannelId)
+  ///| The device closed the channel (buffered data can still be read).
+  ChannelClosed(ChannelId)
+  ///| The device opened a stream (remote id given): see `accept_incoming`.
+  IncomingOpen(UInt)
+}
+
+///| Where the connection stands.
+#derive(Eq)
+pub enum ConnState {
+  ///| `start` not called yet.
+  Idle
+  ///| Waiting for the device.
+  Handshaking
+  ///| Waiting for `provide_signature`.
+  Signing
+  ///| Waiting for `provide_public_key` / `withhold_public_key`.
+  OfferingKey
+  ///| Waiting for `tls_established`.
+  AwaitingTls
+  Connected
+  Failed
+}
+
+// Handshake phases.
+let HS_IDLE : Int = 0
+
+let HS_FIRST : Int = 1
+
+let HS_SIGN : Int = 2
+
+let HS_AFTER_SIG : Int = 3
+
+let HS_KEY : Int = 4
+
+let HS_AFTER_KEY : Int = 5
+
+let HS_TLS : Int = 6
+
+let HS_TLS_CNXN : Int = 7
+
+let HS_CONNECTED : Int = 8
+
+let HS_FAILED : Int = 9
+
+// Channel states.
+let CH_OPENING : Int = 0
+
+let CH_OPEN : Int = 1
+
+let CH_CLOSED : Int = 2
+
+///|
+struct ChannelSlot {
+  local_id : UInt
+  mut remote_id : UInt
+  mut state : Int
+  rx : ByteQueue
+  mut wrte_acked : Bool
+  mut send_budget : Int64
+  mut unacked : Int
+}
+
+///|
+fn ChannelSlot::new(local_id : UInt, rx_cap : Int) -> ChannelSlot {
+  ChannelSlot::{
+    local_id: local_id,
+    remote_id: 0U,
+    state: CH_OPENING,
+    rx: ByteQueue::new(0, rx_cap),
+    wrte_acked: true,
+    send_budget: 0L,
+    unacked: 0,
+  }
+}
+
+///|
+fn ChannelSlot::rx_len(self : ChannelSlot) -> Int {
+  self.rx.len()
+}
+
+///| Largest send credit kept (credits past it are saturated, not wrapped).
+let MAX_SEND_BUDGET : Int64 = 0x10000000000L
+
+///| Packets kept while the caller signs or decides on the key, before `BufferLimit`.
+let MAX_HELD : Int = 64
+
+///| The sans-IO connection.
+pub struct AdbConnection {
+  banner : Bytes
+  config : ConnectionConfig
+  tls_allowed : Bool
+  max_properties : Int
+  max_features : Int
+  decoder : PacketDecoder
+  mut hs : Int
+  mut in_tls : Bool
+  mut channels : Array[Option[ChannelSlot]]
+  mut incoming : Array[IncomingOpen]
+  mut out : Array[AdbPacket]
+  mut out_cs : Array[Checksum]
+  mut out_head : Int
+  mut events : Array[ConnEvent]
+  mut ev_head : Int
+  mut held : Array[AdbPacket]
+  mut max_payload : UInt
+  mut protocol_version : UInt
+  mut delayed_ack : Bool
+  mut device_banner : Option[DeviceBanner]
+  mut local_id_counter : UInt
+  mut failure : Option[AdbError]
+}
+
+///| A connection that advertises `banner` (e.g. `build_host_banner(default_host_features())`)
+///| and refuses a device that demands TLS (`TlsRequired`). 32 channel slots.
+pub fn AdbConnection::new(banner : Bytes, config : ConnectionConfig) -> AdbConnection {
+  AdbConnection::with_limits(banner, config, false, 32, DEFAULT_MAX_PROPERTIES, DEFAULT_MAX_FEATURES)
+}
+
+///| Like `new`, but takes up a device's STLS offer (Android 11+ wireless debugging).
+pub fn AdbConnection::new_tls(banner : Bytes, config : ConnectionConfig) -> AdbConnection {
+  AdbConnection::with_limits(banner, config, true, 32, DEFAULT_MAX_PROPERTIES, DEFAULT_MAX_FEATURES)
+}
+
+///| Full control: TLS acceptance, channel slots and banner limits.
+pub fn AdbConnection::with_limits(
+  banner : Bytes,
+  config : ConnectionConfig,
+  tls : Bool,
+  max_channels : Int,
+  max_properties : Int,
+  max_features : Int,
+) -> AdbConnection {
+  let chans : Array[Option[ChannelSlot]] = []
+  let mut i = 0
+  while i < max_channels {
+    chans.push(None)
+    i = i + 1
+  }
+  AdbConnection::{
+    banner: banner,
+    config: config,
+    tls_allowed: tls,
+    max_properties: max_properties,
+    max_features: max_features,
+    decoder: PacketDecoder::new(config.max_payload()),
+    hs: HS_IDLE,
+    in_tls: false,
+    channels: chans,
+    incoming: [],
+    out: [],
+    out_cs: [],
+    out_head: 0,
+    events: [],
+    ev_head: 0,
+    held: [],
+    max_payload: config.max_payload(),
+    protocol_version: 0U,
+    delayed_ack: false,
+    device_banner: None,
+    local_id_counter: 1U,
+    failure: None,
+  }
+}
+
+///| Where the connection stands.
+pub fn AdbConnection::state(self : AdbConnection) -> ConnState {
+  let h = self.hs
+  if h == HS_IDLE {
+    ConnState::Idle
+  } else if h == HS_SIGN {
+    ConnState::Signing
+  } else if h == HS_KEY {
+    ConnState::OfferingKey
+  } else if h == HS_TLS {
+    ConnState::AwaitingTls
+  } else if h == HS_CONNECTED {
+    ConnState::Connected
+  } else if h == HS_FAILED {
+    ConnState::Failed
+  } else {
+    ConnState::Handshaking
+  }
+}
+
+///|
+pub fn AdbConnection::is_connected(self : AdbConnection) -> Bool {
+  self.hs == HS_CONNECTED
+}
+
+///| The error that failed the connection, if any.
+pub fn AdbConnection::failure(self : AdbConnection) -> Option[AdbError] {
+  self.failure
+}
+
+///| Largest payload this side may send (the device's offer, at most 1 MiB).
+pub fn AdbConnection::max_payload(self : AdbConnection) -> UInt {
+  self.max_payload
+}
+
+///| Negotiated protocol version (the lower of both sides').
+pub fn AdbConnection::protocol_version(self : AdbConnection) -> UInt {
+  self.protocol_version
+}
+
+///| Whether both sides advertised `delayed_ack`.
+pub fn AdbConnection::delayed_ack(self : AdbConnection) -> Bool {
+  self.delayed_ack
+}
+
+///| The configuration.
+pub fn AdbConnection::config(self : AdbConnection) -> ConnectionConfig {
+  self.config
+}
+
+///| The device's parsed banner, once connected.
+pub fn AdbConnection::device_banner(self : AdbConnection) -> Option[DeviceBanner] {
+  self.device_banner
+}
+
+///| The outgoing checksum policy: `Compute` until the device's version is known.
+pub fn AdbConnection::checksum(self : AdbConnection) -> Checksum {
+  if self.hs == HS_CONNECTED {
+    checksum_for_version(self.protocol_version)
+  } else {
+    Checksum::Compute
+  }
+}
+
+///| `MissingFeature(f)` unless the device advertises `f` (no banner yet: `Ok`).
+pub fn AdbConnection::require_feature(self : AdbConnection, f : Feature) -> Result[Unit, AdbError] {
+  match self.device_banner {
+    Some(b) => if b.has_feature(f) { Ok(()) } else { Err(AdbError::MissingFeature(f)) }
+    None => Ok(())
+  }
+}
+
+///|
+fn AdbConnection::queue(self : AdbConnection, p : AdbPacket, cs : Checksum) -> Unit {
+  self.out.push(p)
+  self.out_cs.push(cs)
+}
+
+///|
+fn AdbConnection::emit(self : AdbConnection, e : ConnEvent) -> Unit {
+  self.events.push(e)
+}
+
+///| The next packet to send, in order.
+pub fn AdbConnection::poll_transmit(self : AdbConnection) -> Option[AdbPacket] {
+  if self.out_head >= self.out.length() {
+    return None
+  }
+  let p = self.out[self.out_head]
+  self.out_head = self.out_head + 1
+  if self.out_head == self.out.length() {
+    self.out.clear()
+    self.out_cs.clear()
+    self.out_head = 0
+  }
+  Some(p)
+}
+
+///| The next packet to send, encoded with the checksum policy it was queued under.
+pub fn AdbConnection::poll_transmit_bytes(self : AdbConnection) -> Option[Bytes] {
+  if self.out_head >= self.out.length() {
+    return None
+  }
+  let cs = self.out_cs[self.out_head]
+  match self.poll_transmit() {
+    Some(p) => match p.encode(cs) {
+      Ok(b) => Some(b)
+      Err(_) => None
+    }
+    None => None
+  }
+}
+
+///| Packets waiting in the outbox.
+pub fn AdbConnection::pending_transmits(self : AdbConnection) -> Int {
+  self.out.length() - self.out_head
+}
+
+///| The next event.
+pub fn AdbConnection::poll_event(self : AdbConnection) -> Option[ConnEvent] {
+  if self.ev_head >= self.events.length() {
+    return None
+  }
+  let e = self.events[self.ev_head]
+  self.ev_head = self.ev_head + 1
+  if self.ev_head == self.events.length() {
+    self.events.clear()
+    self.ev_head = 0
+  }
+  Some(e)
+}
+
+///|
+fn AdbConnection::fail(self : AdbConnection, e : AdbError) -> Result[Unit, AdbError] {
+  self.hs = HS_FAILED
+  self.failure = Some(e)
+  Err(e)
+}
+
+///| Queue the host's CNXN (always checksummed: the device's version is not known yet).
+pub fn AdbConnection::start(self : AdbConnection) -> Result[Unit, AdbError] {
+  if self.hs != HS_IDLE {
+    return Err(AdbError::InvalidState)
+  }
+  self.queue(
+    AdbPacket::new(Command::Connect, ADB_VERSION, self.config.max_payload(), self.banner),
+    Checksum::Compute,
+  )
+  self.hs = HS_FIRST
+  Ok(())
+}
+
+///| Feed bytes from the transport (plaintext, or decrypted TLS once `tls_established`).
+pub fn AdbConnection::feed(self : AdbConnection, chunk : Bytes) -> Result[Unit, AdbError] {
+  if self.hs == HS_FAILED || self.hs == HS_TLS {
+    return Err(AdbError::InvalidState)
+  }
+  match self.decoder.feed(chunk) {
+    Ok(_) => ()
+    Err(e) => return self.fail(e)
+  }
+  self.drain_decoder()
+}
+
+///|
+fn AdbConnection::drain_decoder(self : AdbConnection) -> Result[Unit, AdbError] {
+  while self.hs != HS_TLS && self.hs != HS_FAILED {
+    match self.decoder.next() {
+      Ok(Some(p)) => self.handle(p)?
+      Ok(None) => break
+      Err(e) => return self.fail(e)
+    }
+  }
+  if self.hs == HS_TLS && self.decoder.buffered_len() > 0 {
+    return self.fail(AdbError::DataAfterStls)
+  }
+  Ok(())
+}
+
+///| Handle one decoded packet from the device.
+pub fn AdbConnection::handle(self : AdbConnection, p : AdbPacket) -> Result[Unit, AdbError] {
+  let h = self.hs
+  if h == HS_CONNECTED {
+    return self.dispatch(p)
+  }
+  if h == HS_FAILED || h == HS_IDLE || h == HS_TLS {
+    return Err(AdbError::InvalidState)
+  }
+  if h == HS_SIGN || h == HS_KEY {
+    // The caller has not answered yet: keep the packet for after.
+    if self.held.length() >= MAX_HELD {
+      return self.fail(AdbError::BufferLimit)
+    }
+    self.held.push(p)
+    return Ok(())
+  }
+  // Leftovers of an earlier session (USB re-attach) are drained until a handshake packet.
+  match p.command {
+    Command::Close | Command::Ready | Command::Write | Command::Open => return Ok(())
+    Command::Sync => return self.fail(AdbError::UnexpectedCommand(Command::Sync))
+    _ => ()
+  }
+  if p.command == Command::Connect {
+    return self.assemble(p)
+  }
+  if p.command == Command::StartTls {
+    if self.in_tls || h == HS_TLS_CNXN {
+      return self.fail(AdbError::UnexpectedCommand(Command::StartTls))
+    }
+    if !self.tls_allowed {
+      return self.fail(AdbError::TlsRequired)
+    }
+    if self.decoder.buffered_len() > 0 {
+      return self.fail(AdbError::DataAfterStls)
+    }
+    self.queue(AdbPacket::new(Command::StartTls, STLS_VERSION, 0U, Bytes::new(0)), Checksum::Compute)
+    self.hs = HS_TLS
+    self.emit(ConnEvent::StartTls(p.arg0))
+    return Ok(())
+  }
+  // AUTH.
+  if h == HS_FIRST || h == HS_TLS_CNXN {
+    if p.arg0 != AUTH_TOKEN {
+      return self.fail(AdbError::UnexpectedCommand(Command::Auth))
+    }
+    if p.data.length() != AUTH_TOKEN_LEN {
+      return self.fail(AdbError::InvalidAuthToken(p.data.length()))
+    }
+    self.hs = HS_SIGN
+    self.emit(ConnEvent::SignToken(p.data))
+    return Ok(())
+  }
+  if h == HS_AFTER_SIG {
+    if p.arg0 != AUTH_TOKEN {
+      return self.fail(AdbError::AuthRejected)
+    }
+    self.hs = HS_KEY
+    self.emit(ConnEvent::OfferPublicKey)
+    return Ok(())
+  }
+  // HS_AFTER_KEY: anything but a verdict is a rejection.
+  self.fail(AdbError::AuthRejected)
+}
+
+///|
+fn AdbConnection::replay_held(self : AdbConnection) -> Result[Unit, AdbError] {
+  while self.held.length() > 0 &&
+  self.hs != HS_SIGN &&
+  self.hs != HS_KEY &&
+  self.hs != HS_FAILED &&
+  self.hs != HS_TLS {
+    let p = self.held.remove(0)
+    self.handle(p)?
+  }
+  if self.hs == HS_TLS && self.held.length() > 0 {
+    // Packets that came in the clear behind an STLS.
+    return self.fail(AdbError::DataAfterStls)
+  }
+  Ok(())
+}
+
+///| Answer `SignToken` with the RSA signature of the token.
+pub fn AdbConnection::provide_signature(self : AdbConnection, signature : Bytes) -> Result[Unit, AdbError] {
+  if self.hs != HS_SIGN {
+    return Err(AdbError::InvalidState)
+  }
+  self.queue(AdbPacket::auth_signature(signature), Checksum::Compute)
+  self.hs = HS_AFTER_SIG
+  self.replay_held()
+}
+
+///| Answer `OfferPublicKey` with the public key (adbd shows its authorization prompt).
+pub fn AdbConnection::provide_public_key(self : AdbConnection, key : Bytes) -> Result[Unit, AdbError] {
+  if self.hs != HS_KEY {
+    return Err(AdbError::InvalidState)
+  }
+  self.queue(AdbPacket::auth_public_key(key), Checksum::Compute)
+  self.hs = HS_AFTER_KEY
+  self.replay_held()
+}
+
+///| Answer `OfferPublicKey` by not offering the key: the handshake ends on `KeyNotTrusted`,
+///| with the signature the last thing sent.
+pub fn AdbConnection::withhold_public_key(self : AdbConnection) -> Result[Unit, AdbError] {
+  if self.hs != HS_KEY {
+    return Err(AdbError::InvalidState)
+  }
+  self.fail(AdbError::KeyNotTrusted)
+}
+
+///| TLS is up: the device's CNXN comes next, from inside the session.
+pub fn AdbConnection::tls_established(self : AdbConnection) -> Result[Unit, AdbError] {
+  if self.hs != HS_TLS {
+    return Err(AdbError::InvalidState)
+  }
+  self.in_tls = true
+  self.hs = HS_TLS_CNXN
+  Ok(())
+}
+
+///|
+fn AdbConnection::assemble(self : AdbConnection, cnxn : AdbPacket) -> Result[Unit, AdbError] {
+  let device = match parse_device_banner(cnxn.data, self.max_properties, self.max_features) {
+    Ok(b) => b
+    Err(e) => return self.fail(e)
+  }
+  let both = has_feature(self.banner, DELAYED_ACK) && device.has_feature(Feature::DelayedAck)
+  self.device_banner = Some(device)
+  self.delayed_ack = both
+  self.max_payload = if cnxn.arg1 < MAX_PAYLOAD { cnxn.arg1 } else { MAX_PAYLOAD }
+  self.protocol_version = if cnxn.arg0 < ADB_VERSION { cnxn.arg0 } else { ADB_VERSION }
+  self.hs = HS_CONNECTED
+  self.held.clear()
+  self.emit(ConnEvent::Connected)
+  Ok(())
+}
+
+///|
+fn AdbConnection::id_in_use(self : AdbConnection, id : UInt) -> Bool {
+  for c in self.channels {
+    match c {
+      Some(s) => if s.local_id == id {
+        return true
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+///| The next local id: never 0, never one a live channel holds (the counter wraps). Callers
+///| check for a free slot first, so a free id exists.
+fn AdbConnection::next_local_id(self : AdbConnection) -> UInt {
+  while true {
+    let id = self.local_id_counter
+    self.local_id_counter = self.local_id_counter + 1U
+    if self.local_id_counter == 0U {
+      self.local_id_counter = 1U
+    }
+    if id != 0U && !self.id_in_use(id) {
+      return id
+    }
+  }
+  0U
+}
+
+///|
+fn AdbConnection::free_slot(self : AdbConnection) -> Int {
+  let mut i = 0
+  while i < self.channels.length() {
+    match self.channels[i] {
+      None => return i
+      Some(_) => ()
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn AdbConnection::slot(self : AdbConnection, ch : ChannelId) -> Option[ChannelSlot] {
+  if ch.slot < 0 || ch.slot >= self.channels.length() {
+    return None
+  }
+  match self.channels[ch.slot] {
+    Some(s) => if s.local_id == ch.local_id { Some(s) } else { None }
+    None => None
+  }
+}
+
+///|
+fn le_u32(v : UInt) -> Bytes {
+  let b = Bytes::new(4)
+  b[0] = (v & 0xFFU).to_int().to_byte()
+  b[1] = ((v >> 8) & 0xFFU).to_int().to_byte()
+  b[2] = ((v >> 16) & 0xFFU).to_int().to_byte()
+  b[3] = ((v >> 24) & 0xFFU).to_int().to_byte()
+  b
+}
+
+///|
+fn parse_credit(payload : Bytes) -> Result[UInt, AdbError] {
+  if payload.length() < 4 {
+    return Err(AdbError::ShortReadyPayload)
+  }
+  Ok(
+    payload[0].to_int().to_uint() |
+    (payload[1].to_int().to_uint() << 8) |
+    (payload[2].to_int().to_uint() << 16) |
+    (payload[3].to_int().to_uint() << 24),
+  )
+}
+
+///|
+fn AdbConnection::send_okay(self : AdbConnection, local_id : UInt, remote_id : UInt, len : Int) -> Unit {
+  let payload = if self.delayed_ack { le_u32(len.to_uint()) } else { Bytes::new(0) }
+  self.queue(AdbPacket::new(Command::Ready, local_id, remote_id, payload), self.checksum())
+}
+
+///| Route one packet after the handshake.
+fn AdbConnection::dispatch(self : AdbConnection, p : AdbPacket) -> Result[Unit, AdbError] {
+  match p.command {
+    // Out of turn after the handshake: dropped like any packet nobody claims.
+    Command::Connect | Command::Auth | Command::StartTls | Command::Sync => return Ok(())
+    Command::Open => {
+      if self.incoming.length() >= self.channels.length() {
+        self.queue(AdbPacket::close(0U, p.arg0), self.checksum())
+      } else {
+        self.incoming.push(IncomingOpen::{ remote_id: p.arg0, credit: p.arg1, destination: p.data })
+        self.emit(ConnEvent::IncomingOpen(p.arg0))
+      }
+      return Ok(())
+    }
+    _ => ()
+  }
+  if p.command == Command::Close && p.arg1 == 0U {
+    // A withdrawn OPEN; it may have crossed our OKAY and be an accepted slot already.
+    if p.arg0 != 0U {
+      let mut i = 0
+      while i < self.channels.length() {
+        match self.channels[i] {
+          Some(s) => if s.remote_id == p.arg0 && s.state == CH_OPEN {
+            s.state = CH_CLOSED
+            self.emit(ConnEvent::ChannelClosed(ChannelId::{ slot: i, local_id: s.local_id }))
+            return Ok(())
+          }
+          None => ()
+        }
+        i = i + 1
+      }
+    }
+    let kept : Array[IncomingOpen] = []
+    for inc in self.incoming {
+      if inc.remote_id != p.arg0 {
+        kept.push(inc)
+      }
+    }
+    self.incoming = kept
+    return Ok(())
+  }
+  let mut i = 0
+  while i < self.channels.length() {
+    match self.channels[i] {
+      Some(s) => if p.arg1 == s.local_id {
+        let id = ChannelId::{ slot: i, local_id: s.local_id }
+        match p.command {
+          Command::Write => return self.apply_write(s, id, p)
+          Command::Ready => return self.apply_ready(s, id, p)
+          Command::Close => {
+            if s.state == CH_OPENING {
+              self.channels[i] = None
+              self.emit(ConnEvent::ChannelOpenFailed(s.local_id))
+            } else if s.state == CH_OPEN {
+              s.state = CH_CLOSED
+              self.emit(ConnEvent::ChannelClosed(id))
+            }
+            // A second CLSE for a closed channel changes nothing.
+            return Ok(())
+          }
+          _ => ()
+        }
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+  if p.command == Command::Ready && p.arg0 != 0U && p.arg1 != 0U {
+    // OKAY for a stream we do not have: close it on the device by its ids.
+    self.queue(AdbPacket::close(p.arg1, p.arg0), self.checksum())
+  }
+  Ok(())
+}
+
+///|
+fn AdbConnection::apply_write(
+  self : AdbConnection,
+  s : ChannelSlot,
+  id : ChannelId,
+  p : AdbPacket,
+) -> Result[Unit, AdbError] {
+  // Nothing is taken before the channel is open, or after the device closed it.
+  if s.state != CH_OPEN {
+    return Ok(())
+  }
+  let n = p.data.length()
+  // With delayed acks the device may not have more unacknowledged bytes in flight than the
+  // credit this side granted.
+  if self.delayed_ack && n > self.config.advertised_ack_bytes().to_int() - s.unacked {
+    return Err(AdbError::ChannelRxOverflow)
+  }
+  if !s.rx.push(p.data, 0, n) {
+    return Err(AdbError::ChannelRxOverflow)
+  }
+  s.unacked = s.unacked + n
+  if !self.delayed_ack && s.rx_len() < self.config.rx_watermark() {
+    s.unacked = 0
+    self.send_okay(s.local_id, s.remote_id, n)
+  }
+  self.emit(ConnEvent::ChannelData(id))
+  Ok(())
+}
+
+///|
+fn AdbConnection::apply_ready(
+  self : AdbConnection,
+  s : ChannelSlot,
+  id : ChannelId,
+  p : AdbPacket,
+) -> Result[Unit, AdbError] {
+  if s.state == CH_OPENING {
+    if self.delayed_ack {
+      match parse_credit(p.data) {
+        Ok(c) => s.send_budget = c.to_int64()
+        Err(e) => {
+          // The device holds an end it takes for open: close it by its id.
+          self.queue(AdbPacket::close(s.local_id, p.arg0), self.checksum())
+          self.channels[id.slot] = None
+          self.emit(ConnEvent::ChannelOpenFailed(s.local_id))
+          return Err(e)
+        }
+      }
+    }
+    s.remote_id = p.arg0
+    s.state = CH_OPEN
+    self.emit(ConnEvent::ChannelOpened(id))
+    return Ok(())
+  }
+  if s.state != CH_OPEN {
+    return Ok(())
+  }
+  if self.delayed_ack {
+    let c = parse_credit(p.data)?
+    let b = s.send_budget + c.to_int64()
+    s.send_budget = if b > MAX_SEND_BUDGET { MAX_SEND_BUDGET } else { b }
+  } else {
+    s.wrte_acked = true
+  }
+  self.emit(ConnEvent::ChannelWritable(id))
+  Ok(())
+}
+
+///| Ask the device to open a stream to `destination` (e.g. `"shell:\u{0}"`); the channel is
+///| usable once `ChannelOpened` reports it.
+pub fn AdbConnection::open_channel(self : AdbConnection, destination : Bytes) -> Result[ChannelId, AdbError] {
+  if self.hs != HS_CONNECTED {
+    return Err(AdbError::InvalidState)
+  }
+  if destination.length() == 0 {
+    return Err(AdbError::InvalidDestination)
+  }
+  if destination.length().to_uint() > self.max_payload {
+    return Err(AdbError::PayloadTooLarge)
+  }
+  let idx = self.free_slot()
+  if idx < 0 {
+    return Err(AdbError::NoFreeChannels)
+  }
+  let local_id = self.next_local_id()
+  let arg1 = if self.delayed_ack { self.config.advertised_ack_bytes() } else { 0U }
+  self.queue(AdbPacket::new(Command::Open, local_id, arg1, destination), self.checksum())
+  self.channels[idx] = Some(ChannelSlot::new(local_id, self.config.rx_cap()))
+  Ok(ChannelId::{ slot: idx, local_id: local_id })
+}
+
+///| Whether `ch` is open (accepted and not closed by the device).
+pub fn AdbConnection::channel_is_open(self : AdbConnection, ch : ChannelId) -> Bool {
+  match self.slot(ch) {
+    Some(s) => s.state == CH_OPEN
+    None => false
+  }
+}
+
+///| The device's id for `ch` (0 while opening).
+pub fn AdbConnection::channel_remote_id(self : AdbConnection, ch : ChannelId) -> UInt {
+  match self.slot(ch) {
+    Some(s) => s.remote_id
+    None => 0U
+  }
+}
+
+///| Bytes buffered for `ch`.
+pub fn AdbConnection::readable(self : AdbConnection, ch : ChannelId) -> Int {
+  match self.slot(ch) {
+    Some(s) => s.rx_len()
+    None => 0
+  }
+}
+
+///| Send credit left on `ch` (delayed-ack bytes, or 1/0 for classic "may send a WRTE").
+pub fn AdbConnection::send_credit(self : AdbConnection, ch : ChannelId) -> Int64 {
+  match self.slot(ch) {
+    Some(s) => if self.delayed_ack {
+      s.send_budget
+    } else if s.wrte_acked {
+      1L
+    } else {
+      0L
+    }
+    None => 0L
+  }
+}
+
+///| Queue `data` as WRTEs as far as flow control allows; returns the bytes taken (the rest
+///| waits for `ChannelWritable`). Classic mode sends one WRTE per OKAY; delayed-ack mode spends
+///| the device's credit. Each WRTE carries at most `max_payload` bytes.
+pub fn AdbConnection::write_channel(self : AdbConnection, ch : ChannelId, data : Bytes) -> Result[Int, AdbError] {
+  let s = match self.slot(ch) {
+    Some(s) => s
+    None => return Err(AdbError::ChannelClosed)
+  }
+  if s.state == CH_CLOSED {
+    return Err(AdbError::ChannelClosed)
+  }
+  if data.length() == 0 || s.state == CH_OPENING {
+    return Ok(0)
+  }
+  let max = if self.max_payload == 0U { 1 } else { self.max_payload.to_int() }
+  let total = data.length()
+  let mut off = 0
+  while off < total {
+    let mut n = total - off
+    if n > max {
+      n = max
+    }
+    if self.delayed_ack {
+      if s.send_budget <= 0L {
+        break
+      }
+      if n.to_int64() > s.send_budget {
+        n = s.send_budget.to_int()
+      }
+    } else if !s.wrte_acked {
+      break
+    }
+    self.queue(AdbPacket::new(Command::Write, s.local_id, s.remote_id, data.slice(off, off + n)), self.checksum())
+    if self.delayed_ack {
+      s.send_budget = s.send_budget - n.to_int64()
+    } else {
+      s.wrte_acked = false
+    }
+    off = off + n
+  }
+  Ok(off)
+}
+
+///| Move up to `len` buffered bytes of `ch` into `out[off..)`; returns the count (0 when nothing
+///| is buffered yet). Acknowledges what was consumed: delayed-ack returns exactly the taken
+///| credit; classic mode releases an OKAY held back by the watermark. `ChannelClosed` once the
+///| device closed it and the buffer is drained.
+pub fn AdbConnection::read_channel(
+  self : AdbConnection,
+  ch : ChannelId,
+  out : Bytes,
+  off : Int,
+  len : Int,
+) -> Result[Int, AdbError] {
+  let s = match self.slot(ch) {
+    Some(s) => s
+    None => return Err(AdbError::ChannelClosed)
+  }
+  if off < 0 || off > out.length() || len < 0 {
+    return Err(AdbError::BufferLimit)
+  }
+  let have = s.rx_len()
+  if have == 0 {
+    if s.state == CH_CLOSED {
+      return Err(AdbError::ChannelClosed)
+    }
+    return Ok(0)
+  }
+  let room = out.length() - off
+  let mut n = if len < have { len } else { have }
+  if n > room {
+    n = room
+  }
+  if n <= 0 {
+    return Ok(0)
+  }
+  s.rx.buf.blit_to(out, s.rx.head, off, n)
+  s.rx.consume(n)
+  // No acknowledgement goes to a device that closed the channel.
+  if s.unacked > 0 && s.state == CH_OPEN {
+    if self.delayed_ack {
+      let a = if n < s.unacked { n } else { s.unacked }
+      s.unacked = s.unacked - a
+      self.send_okay(s.local_id, s.remote_id, a)
+    } else if s.rx_len() < self.config.rx_watermark() {
+      let a = s.unacked
+      s.unacked = 0
+      self.send_okay(s.local_id, s.remote_id, a)
+    }
+  }
+  Ok(n)
+}
+
+///| Close `ch` (CLSE to the device) and free its slot.
+pub fn AdbConnection::close_channel(self : AdbConnection, ch : ChannelId) -> Result[Unit, AdbError] {
+  let s = match self.slot(ch) {
+    Some(s) => s
+    None => return Err(AdbError::ChannelClosed)
+  }
+  // A channel the device closed already needs no CLSE back.
+  if s.state != CH_CLOSED {
+    self.queue(AdbPacket::close(s.local_id, s.remote_id), self.checksum())
+  }
+  self.channels[ch.slot] = None
+  Ok(())
+}
+
+///| The next stream the device opened, waiting for a verdict.
+pub fn AdbConnection::accept_incoming(self : AdbConnection) -> Option[IncomingOpen] {
+  if self.incoming.length() == 0 {
+    return None
+  }
+  Some(self.incoming.remove(0))
+}
+
+///| Put an undecided request back at the front of the queue.
+pub fn AdbConnection::requeue(self : AdbConnection, inc : IncomingOpen) -> Unit {
+  self.incoming.insert(0, inc)
+}
+
+///| Requests waiting for a verdict.
+pub fn AdbConnection::incoming_len(self : AdbConnection) -> Int {
+  self.incoming.length()
+}
+
+///| Accept a device-opened stream: OKAY carrying our id (and our credit with delayed acks).
+///| Without a free slot the request is refused with `CLSE(0, remote)` and `NoFreeChannels`.
+pub fn AdbConnection::accept(self : AdbConnection, inc : IncomingOpen) -> Result[ChannelId, AdbError] {
+  if self.hs != HS_CONNECTED {
+    return Err(AdbError::InvalidState)
+  }
+  let idx = self.free_slot()
+  if idx < 0 {
+    self.queue(AdbPacket::close(0U, inc.remote_id), self.checksum())
+    return Err(AdbError::NoFreeChannels)
+  }
+  let local_id = self.next_local_id()
+  let s = ChannelSlot::new(local_id, self.config.rx_cap())
+  s.remote_id = inc.remote_id
+  s.state = CH_OPEN
+  if self.delayed_ack {
+    s.send_budget = inc.credit.to_int64()
+  }
+  self.channels[idx] = Some(s)
+  let payload = if self.delayed_ack {
+    le_u32(self.config.advertised_ack_bytes())
+  } else {
+    Bytes::new(0)
+  }
+  self.queue(AdbPacket::new(Command::Ready, local_id, inc.remote_id, payload), self.checksum())
+  Ok(ChannelId::{ slot: idx, local_id: local_id })
+}
+
+///| Refuse a device-opened stream: `CLSE(0, remote)`.
+pub fn AdbConnection::reject(self : AdbConnection, inc : IncomingOpen) -> Unit {
+  if self.hs != HS_CONNECTED {
+    return ()
+  }
+  self.queue(AdbPacket::close(0U, inc.remote_id), self.checksum())
+}
+
+///| Channel slots in use.
+pub fn AdbConnection::open_slots(self : AdbConnection) -> Int {
+  let mut n = 0
+  for c in self.channels {
+    match c {
+      Some(_) => n = n + 1
+      None => ()
+    }
+  }
+  n
+}
