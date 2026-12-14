@@ -131,6 +131,9 @@ distance, security, signable, tick, backoff, ordering and token code.
 (`--release`, LTO; its KRPC codec copied into the bench since the crate does
 not export it): `krpc` 100,000 encodes + decodes of 10 message kinds,
 `routing` 10,000 closest-20 lookups over 256 nodes, `bep44` 1,000 signs +
-verifies. Stdout SHA-256 identical; on an idle 2-vCPU Colab VM: KRPC 1.02×,
-routing 1.35×, BEP 44 0.63× of Rust. Results: see
-[`BENCHMARKS.md`](../../BENCHMARKS.md#mainline_dht-010).
+verifies. Stdout SHA-256 identical; on an idle 2-vCPU Colab VM (0.1.1):
+KRPC 1.09×, routing 1.39×, BEP 44 0.79× of Rust (0.1.0: 0.67× on the same
+VM; `SigningKey` now keeps the expanded `crypto_accel::Ed25519KeyPair`, so a
+signature costs one base-point multiplication; 65% of the BEP 44 workload is
+now `ed25519_verify_strict`). Results: see
+[`BENCHMARKS.md`](../../BENCHMARKS.md#mainline_dht-011).

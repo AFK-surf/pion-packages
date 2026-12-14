@@ -4327,6 +4327,29 @@ Workload: 100,000 datagrams from `packages/mdns/bench/gen_packets.py` (35,307,00
 - SHA-256: `9c632c68ce0f3532d9fd5e0214c2d161537e258ca7782e36e2b4c072aaeb7ac0`
 - The first version, which decoded every packet into a full `dns::Message`, ran at 0.81× (shared host) / 0.90× (this VM); the zero-copy scanner (`parse_inbound`, differentially tested against that decoder) gave the lead.
 
+## `mainline_dht` 0.1.1
+
+Google Colab VM (Linux x86_64, 2 vCPUs, Intel Xeon @ 2.00 GHz, idle), Pion `974cc451` release builds, Rust n0-mainline 0.6.0 (`--release`, LTO, `codegen-units = 1`, rustc 1.100.1) built on the same VM; `scripts/bench_compare.py`, one warmup, nine strictly interleaved rounds, SHA-256-identical stdout. 0.1.1 and 0.1.0 were measured in the same rounds. Reproduce with `sh packages/mainline_dht/bench/run_bench.sh`.
+
+0.1.1 changes only signing: `SigningKey` keeps the `crypto_accel::Ed25519KeyPair` expanded from its seed (clamped scalar, nonce prefix, public key) instead of re-deriving the public key on every `ed25519_sign`, so a signature costs one fixed-base multiplication. Signatures are byte-identical (RFC 8032 vectors and the BEP 44 stdout hash below).
+
+| Workload | Implementation | Median (ms) | Min (ms) | p95 (ms) | ns/op | Peak RSS | Speedup vs Rust |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `krpc`: 100,000 KRPC encode + decode (10 kinds) | Pion 0.1.1 | 624.480 | 605.995 | 1165.338 | 6244.80 | 2.00 MiB | **1.09×** |
+| Same | Pion 0.1.0 | 631.041 | 598.979 | 1143.933 | 6310.41 | 2.00 MiB | 1.08× |
+| Same | Rust n0-mainline codec | 678.971 | 647.920 | 841.974 | 6789.71 | 2.50 MiB | 1.00× |
+| `routing`: 10,000 closest-20 lookups over 256 nodes | Pion 0.1.1 | 624.274 | 604.941 | 1022.907 | 62427.37 | 2.00 MiB | **1.39×** |
+| Same | Pion 0.1.0 | 619.685 | 609.948 | 643.533 | 61968.47 | 2.00 MiB | 1.40× |
+| Same | Rust `ClosestNodes` | 865.460 | 841.341 | 1167.823 | 86545.99 | 2.38 MiB | 1.00× |
+| `bep44`: 1,000 mutable items signed + verified (Ed25519, half salted) | Pion 0.1.1 | 102.852 | 99.501 | 109.898 | 102851.98 | 2.00 MiB | 0.79× |
+| Same | Pion 0.1.0 | 122.067 | 119.965 | 138.649 | 122066.48 | 2.00 MiB | 0.67× |
+| Same | Rust n0-mainline + ed25519-dalek | 81.410 | 78.328 | 93.457 | 81410.53 | 2.50 MiB | 1.00× |
+
+- krpc SHA-256: `82fb2565ba129a4c6664b905a2c328021d6f4d679466472a9a904c1ff3ebd67b`
+- routing SHA-256: `163ab9ea2eef7fd6f6741122d0b693e408a56f546bdb29e01956bb862b87bbae`
+- bep44 SHA-256: `9c90ba27c32fb16c3df6ac3c9df2a9c365c6dc2cce698b08dfa0ab4374d2a850`
+- BEP 44 is still behind Rust. Under callgrind, signing is now 32% of the workload (one `ge_scalarmult_base` per signature) and `crypto_accel::ed25519_verify_strict` 65%; the remaining gap is in verification. KRPC and routing do not use the changed code; their 0.1.0 / 0.1.1 rows are the same build within noise.
+
 ## `mainline_dht` 0.1.0
 
 Same Colab VM, toolchains and method as `mdns` above. Reference: n0-mainline 0.6.0 (`--release`, LTO). Its KRPC codec (`common/messages.rs`, `messages/internal.rs` on `serde_bencode` 0.2) is copied into the bench because the crate does not export it; `ClosestNodes`, `Node`, `Id` and `MutableItem` come from the crate, verification from `ed25519-dalek` as the crate does. Reproduce with `sh packages/mainline_dht/bench/run_bench.sh`.
@@ -4817,6 +4840,18 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41, self-
 | `path` | Mixed POSIX + Windows path ops (`join`/`normalize`/`resolve`/`relative`/`dirname`/`basename`/`extname`/`parse`/`format`) | 960,000 ops | **1592.227 ms** (1658.57 ns/op) | 2688.426 ms (`node:path`, 2800.44 ns/op) | **1.69x** | **1.64 MiB** | 64.03 MiB | `cc3aa20cd291114b` |
 
 Notes: `dmath::parse_double` (`0.04x`) trails glibc `strtod` due to its pure-Pion big-integer fallback path, and `dmath` transcendental math (`0.37x` vs C `libm -O2`) trades throughput for cross-platform bit-exact Native/Wasm32 determinism.
+
+## Updater v0.2.0 (`std/json` migration)
+
+0.2.0 moves `updater` from this repository's `json` package to the standard library `std/json` (see `packages/updater/README.md`). Same Google Colab VM and Pion `974cc451` build as `mainline_dht` 0.1.1 above; 0.1.4 and 0.2.0 measured in the same strictly interleaved rounds (`scripts/bench_compare.py`, two warmups, 21 rounds), SHA-256-identical stdout. The JSON path workload is a bench of its own (not in the tree): 20,000 × (`parse_release_feed` of a 640-byte feed + `machine_from_json_string` + `machine_to_json_string` of the 33-key WAL), the same source built against both versions.
+
+| Workload | 0.1.4 median / min / p95 (ms) | 0.2.0 median / min / p95 (ms) | Peak RSS 0.1.4 / 0.2.0 | 0.2.0 vs 0.1.4 |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 Ed25519 signed manifest verifications (`sha256:8e697dce…`) | 331.907 / 315.340 / 600.629 | 334.868 / 318.447 / 644.289 | 2.25 / 2.25 MiB | 0.99× |
+| 50 `SFDELTA1` 256 KiB delta applies + SHA-256 (`sha256:6c3f4156…`) | 277.404 / 265.102 / 469.024 | 275.210 / 264.937 / 492.252 | 4.43 / 4.42 MiB | 1.01× |
+| JSON path: 20,000 × (feed parse + WAL load + WAL save) (`sha256:a380bd76…`) | 479.111 / 458.685 / 949.482 | 500.109 / 485.743 / 898.816 | 2.12 / 1.88 MiB | 0.96× |
+
+- The two shipped workloads are unchanged within noise. The JSON-only path is 4% slower: under callgrind 0.2.0 runs 6% fewer instructions (3.685 G vs 3.925 G) and serializes 25% faster, but parsing costs more (331 vs 303 allocations per iteration; `std/json`'s byte-by-byte string scan and one `JsonField` per object field). The Wasm32 smoke build shrinks from 203,591 B to 170,596 B (release).
 
 ## Updater v0.1.0
 
