@@ -18,9 +18,63 @@ detected once per process. Unsupported CPUs, Windows arm64, RV64 and Wasm32 use
 `crypto`, as do other AES nonce lengths. `new_software_only` is available for
 backend parity tests.
 
-ChaCha20-Poly1305 keys use a native kernel on the same native targets: AVX2
-(eight word-sliced blocks, then two-block rows) when present, portable C
-otherwise, and a two-way interleaved Poly1305 with 64x64->128-bit products.
+ChaCha20-Poly1305 keys use a native kernel on the same native targets. ChaCha20 runs
+AVX-512F (sixteen word-sliced blocks per iteration), AVX2 (eight) or SSSE3 (four) on
+x86-64, NEON (four) on AArch64 and portable C elsewhere; Poly1305 uses four interleaved
+radix-2^26 accumulators on AVX2 for long inputs and 64x64->128-bit products otherwise.
+`chacha20_poly1305_seal` / `chacha20_poly1305_open` are one-shot forms with the results and
+errors of `crypto::chacha20_poly1305_seal` / `_open`; open checks the tag in constant time
+before decrypting and returns no plaintext on `AuthenticationFailed`.
+
+## ML-KEM-768
+
+`mlkem768_keygen(d, z)`, `mlkem768_keygen_seed(seed)`, `mlkem768_encaps(ek, m)` and
+`mlkem768_decaps(dk, ct)` are FIPS 203 `KeyGen_internal`, `Encaps_internal` and
+`Decaps_internal` with caller randomness. Keys, ciphertexts, shared secrets and errors are
+those of the `mlkem768` package (`keygen_internal`, `keygen`, `encapsulate`, `decapsulate`),
+including the §7.2 encapsulation-key modulus check, the §7.3 decapsulation-key hash check and
+implicit rejection. The native C11 kernel (Keccak, NTT over Z_3329, AVX2 on x86-64 when present)
+has no secret-dependent branch or memory index; Wasm32 and the other targets call `mlkem768`.
+`mlkem768_is_native()` says which one runs. The tests check the ACVP keyGen vectors and compare
+every result and error with the package.
+
+## Ed25519 verifying keys
+
+`Ed25519VerifyingKey::from_bytes(public_key)` decodes and checks a key once (canonical, on the
+curve, not of small order; the errors `ed25519_verify_strict` would give) and keeps the 32 odd
+multiples of `-A`, so `verify_strict(msg, signature)` skips the point decompression and table
+build that `ed25519_verify_strict` repeats per call. Results are those of
+`ed25519_verify_strict` for the same key. On the native targets a strict verification is one
+call (SHA-512 included): width-5 NAF of `k` (width-7 with a prepared key) against the multiples
+of `-A`, width-8 NAF of `S` against a static base-point table. The key holds only `Bytes` and can
+be shared between threads.
+
+## RSA-2048 key generation
+
+`rsa_generate_2048(seed)` makes an RSA-2048 key (e = 65537) deterministically from a seed of at
+least 32 bytes from the OS CSPRNG (this package has no `World`), for client identities such as
+an ADB or Android TV TLS key. The seed is expanded with HMAC-SHA-256 into the prime candidates
+(1024 bits, top two bits set) and 64 Miller-Rabin bases per prime; `|p - q| > 2^924`. The native
+C kernel (Montgomery arithmetic on 64-bit limbs, constant-time fixed-window exponentiation) and
+the portable Pion code (`rsa_generate_2048_software`, used on Wasm32) give the same key for the
+same seed. `RsaGeneratedKey` holds the PKCS#8 private key DER (`wipe()` erases it in place), the
+SPKI DER, the modulus and the public exponent; the keys parse, sign and verify with `crypto`, and
+the native kernel's keys pass OpenSSL 3.5 `EVP_PKEY_check`, private and pairwise checks.
+
+## Benchmarks (0.1.5)
+
+Idle Linux x86_64 VM (AMD EPYC 9B45), one pinned core, 1 warmup + 9 interleaved rounds,
+identical stdout (`CPU=1 sh packages/crypto_accel/bench/v015/run_bench.sh`; details in
+[BENCHMARKS.md](../../BENCHMARKS.md#crypto_accel-015-chacha20-poly1305-ml-kem-768-ed25519-verifying-keys-and-rsa-2048-key-generation)):
+
+| Workload | 0.1.4 / portable Pion | 0.1.5 | Rust | 0.1.5 vs Rust |
+| --- | ---: | ---: | ---: | ---: |
+| ML-KEM-768 keygen + encaps + decaps | 272.4 µs (`mlkem768`) | 51.8 µs | 41.5 µs (aws-lc-rs) | 0.80× |
+| ChaCha20-Poly1305, 16 KiB records | 823 MB/s (0.1.4) | 1,354 MB/s | 1,326 MB/s (aws-lc-rs) | 1.02× |
+| Ed25519 strict verify, key per call | 35.8 µs (0.1.4) | 31.9 µs | 32.8 µs (dalek) | 1.03× |
+| Ed25519 strict verify, prepared key | 35.8 µs (0.1.4, one-shot) | 27.0 µs | 29.7 µs (dalek) | 1.10× |
+| Ed25519 sign, 130 B | 15.7 µs (0.1.4) | 12.8 µs | 12.4 µs (dalek) | 0.97× |
+| RSA-2048 key generation | 421 ms (portable) | 110 ms | 51 ms (aws-lc-rs) · 113 ms (RustCrypto) | 0.46× · 1.02× |
 
 ## Single AES blocks
 
@@ -38,8 +92,8 @@ and errors of the `crypto` functions of the same name. On the native targets
 they run radix-2^51 Curve25519 kernels (RFC 7748 ladder; ref10 fixed-base comb
 with signed radix-16 digits for public keys and signatures; variable-time
 sliding-window double-scalar multiplication only for verification) and SHA-256
-with the x86-64 SHA extensions or the ARMv8 SHA-256 instructions (portable C elsewhere). Hashing for Ed25519 stays
-in Pion. Wasm32 and the other targets call `crypto`. Secret paths use no
+with the x86-64 SHA extensions or the ARMv8 SHA-256 instructions (portable C elsewhere); the SHA-512 of
+Ed25519 signing and verification runs in C as well. Wasm32 and the other targets call `crypto`. Secret paths use no
 secret-dependent branches or memory indices, and intermediate secrets are
 erased. `native/ed25519_tables.h` is generated by `native/gen_ed25519_tables.py`.
 

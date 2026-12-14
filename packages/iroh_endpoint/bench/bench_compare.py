@@ -3,6 +3,8 @@
 
 Workloads (stdout must be byte-identical between the two programs):
   demux     20,000,000 datagrams of a mixed Disco / STUN / QUIC corpus classified and dispatched
+  demux_slab the same datagrams in one receive slab (as recvmmsg / UDP GRO fill it), classified
+            64 at a time (`classify_batch`) and dispatched in place
   endpoint  connect through the relay (mutual Ed25519 certificates, X25519MLKEM768), move to the
             direct path, then 32 MiB or 64 MiB on one stream each way and 20,000 x 1000 B DATAGRAMs
   mesh      2,000 rounds of the circuit router on 24 nodes: discovery, traffic, probes, link churn,
@@ -25,6 +27,8 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 WORKLOADS = [
     ("demux", ["demux", "20000000"], {"ops": 20000000},
      "iroh_endpoint demux: 20M mixed Disco / STUN / QUIC datagrams classified and dispatched"),
+    ("demux_slab", ["demux-slab", "20000000"], {"ops": 20000000},
+     "iroh_endpoint demux: the same 20M datagrams in one receive slab, classified 64 at a time"),
     ("endpoint_32m", ["endpoint", "33554432", "20000"], {"bytes": 2 * 33554432 + 20000000},
      "iroh_endpoint: relay connect (mutual Ed25519, X25519MLKEM768) -> direct, 32 MiB each way + 20k DATAGRAMs"),
     ("endpoint_64m", ["endpoint", "67108864", "20000"], {"bytes": 2 * 67108864 + 20000000},

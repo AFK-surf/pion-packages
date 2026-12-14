@@ -1,6 +1,7 @@
 //! Rust counterpart of `../pion` (stdout matches byte for byte):
 //!
 //!   iroh_endpoint_bench_rust demux <packets>
+//!   iroh_endpoint_bench_rust demux-slab <packets>
 //!   iroh_endpoint_bench_rust endpoint <bytes> <datagrams>
 //!   iroh_endpoint_bench_rust mesh <rounds>
 
@@ -73,7 +74,7 @@ fn corpus() -> Vec<Vec<u8>> {
     out
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 enum Kind {
     Disco,
     Stun,
@@ -134,6 +135,52 @@ fn bench_demux(packets: usize) {
                 h = fnv(h, p.len() as u64);
             }
         }
+    }
+    println!("demux packets={packets} quic={quic} disco={disco} stun={stun} invalid={invalid} hash={h:x}");
+}
+
+/// The same corpus and dispatch with the datagrams in one receive slab: classify 64 at a time,
+/// then dispatch reading the keys in place. Prints the same line as `demux`.
+fn bench_demux_slab(packets: usize) {
+    let c = corpus();
+    let mut slab = Vec::new();
+    let mut offs = vec![0usize];
+    for p in &c {
+        slab.extend_from_slice(p);
+        offs.push(slab.len());
+    }
+    let mut kinds = [Kind::Invalid; 64];
+    let (mut quic, mut disco, mut stun, mut invalid) = (0, 0, 0, 0);
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut i = 0;
+    while i < packets {
+        let base = i & 4095;
+        let m = 64.min(packets - i).min(4096 - base);
+        for j in 0..m {
+            kinds[j] = classify(&slab[offs[base + j]..offs[base + j + 1]]);
+        }
+        for j in 0..m {
+            let p = &slab[offs[base + j]..offs[base + j + 1]];
+            match kinds[j] {
+                Kind::Quic => {
+                    quic += 1;
+                    h = fnv(h, if p[0] & 0x80 != 0 { u64_at(p, 6) } else { u64_at(p, 1) });
+                }
+                Kind::Disco => {
+                    disco += 1;
+                    h = fnv(h, u64_at(p, 6));
+                }
+                Kind::Stun => {
+                    stun += 1;
+                    h = fnv(h, u64_at(p, 8));
+                }
+                Kind::Invalid => {
+                    invalid += 1;
+                    h = fnv(h, p.len() as u64);
+                }
+            }
+        }
+        i += m;
     }
     println!("demux packets={packets} quic={quic} disco={disco} stun={stun} invalid={invalid} hash={h:x}");
 }
@@ -693,10 +740,11 @@ fn main() {
     let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
     match args.get(1).map(String::as_str) {
         Some("demux") => bench_demux(n),
+        Some("demux-slab") => bench_demux_slab(n),
         Some("endpoint") => bench_endpoint(n, args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0)),
         Some("mesh") => bench_mesh(n),
         _ => {
-            eprintln!("usage: iroh_endpoint_bench_rust demux <packets> | endpoint <bytes> <datagrams> | mesh <rounds>");
+            eprintln!("usage: iroh_endpoint_bench_rust demux|demux-slab <packets> | endpoint <bytes> <datagrams> | mesh <rounds>");
             std::process::exit(2);
         }
     }

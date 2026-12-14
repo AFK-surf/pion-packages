@@ -39,6 +39,16 @@ Also `find_node`, `get_peers` / `announce_peer`, `get_immutable` /
 `put_immutable`, `get_signed_peers` / `announce_signed_peer`, `put` with extra
 nodes, `to_bootstrap`, `dht_size_estimate`.
 
+## Verifying one key many times
+
+`ItemVerifier::new(key)` decodes a mutable-item public key once
+(`crypto_accel::Ed25519VerifyingKey`) for a node that follows one key: the same
+item answered by many nodes of a `get`, or successive `seq` updates.
+`verify(target, v, seq, signature, salt)` gives exactly the results of
+`MutableItem::from_dht_message` with that key; `new` rejects a key that cannot
+verify anything (`InvalidMutablePublicKey` for a wrong length,
+`InvalidMutableSignature` for a point that fails strict decoding).
+
 ## Layers
 
 - `bencode`: strict BEP 3 decoder (no leading zeros or `-0`, lengths without
@@ -99,7 +109,7 @@ before comparing, so its confirmation ping never goes out).
 
 ## Tests
 
-63 tests (`pionc test packages/mainline_dht`), Native and
+67 tests (`pionc test packages/mainline_dht`), Native and
 `--target wasm32`: upstream `id.rs` (distances, BEP 42 vectors),
 `immutable.rs`, `mutable.rs` plus the BEP 44 specification vectors
 (with and without salt, tampering), `signed_announce.rs`, all
@@ -131,9 +141,9 @@ distance, security, signable, tick, backoff, ordering and token code.
 (`--release`, LTO; its KRPC codec copied into the bench since the crate does
 not export it): `krpc` 100,000 encodes + decodes of 10 message kinds,
 `routing` 10,000 closest-20 lookups over 256 nodes, `bep44` 1,000 signs +
-verifies. Stdout SHA-256 identical; on an idle 2-vCPU Colab VM (0.1.1):
-KRPC 1.09×, routing 1.39×, BEP 44 0.79× of Rust (0.1.0: 0.67× on the same
-VM; `SigningKey` now keeps the expanded `crypto_accel::Ed25519KeyPair`, so a
-signature costs one base-point multiplication; 65% of the BEP 44 workload is
-now `ed25519_verify_strict`). Results: see
+verifies. Stdout SHA-256 identical; on an idle AMD EPYC 9B45 Colab VM (0.1.2,
+one pinned core): KRPC 1.13×, routing 1.63×, BEP 44 0.91× of Rust (0.1.1 in the
+same rounds: 0.80×; the gain is `crypto_accel` 0.1.5's strict verification, the
+bench still decodes the key per item). Results: see
+[`BENCHMARKS.md`](../../BENCHMARKS.md#mainline_dht-012) and, for 0.1.1,
 [`BENCHMARKS.md`](../../BENCHMARKS.md#mainline_dht-011).

@@ -90,6 +90,10 @@ ep.flush(now_us)                                                  // after queui
   STUN by RFC 8489 (zero top bits, magic cookie `0x2112A442`, exact 4-aligned length). QUIC
   datagrams for our dialed connections are routed by their 8-byte destination connection ID, all
   others go to the accepting `quic::QuicEndpoint`. Source address and ECN bits reach QUIC.
+  `classify_at(buf, off, len)` classifies one datagram of a receive slab in place, and
+  `classify_batch(buf, offsets, first, count, kinds)` classifies a run of them (datagram `d` is
+  `buf[offsets[d], offsets[d + 1])`), for hosts that receive many datagrams into one buffer
+  (`recvmmsg`, UDP GRO); both compare the magics as single little-endian loads.
 - **Paths**: QUIC sees real transport paths. A UDP path is the socket generation and the remote IP
   and port (so QUIC address tokens bind to the IP); a relay path is the relay and the peer id.
   A dial starts on the peer's best known path — the Disco-validated direct address, else its
@@ -138,7 +142,7 @@ never a panic. No top-level state is mutable: every value is `Send` (`thread_smo
 
 ## Tests
 
-79 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
+85 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
 
 - `key_test.pion`: public keys, X25519 scalars, Montgomery forms and signatures of three seeds
   produced by `ed25519-dalek` 2.2; the `iroh::tls::name` snapshot and round trip; refused names,
@@ -203,8 +207,11 @@ real `iroh-relay` 1.5.0 server started in-process:
 ## Benchmark
 
 `python3 bench/bench_compare.py`: Pion `--release` against Rust `--release` (fat LTO), 1 warmup and
-9 strictly alternating rounds, identical stdout SHA-256 required. See
-[`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v010) for the numbers. The Rust side runs the
+9 strictly alternating rounds, identical stdout SHA-256 required. 0.2.1 on an idle AMD EPYC 9B45
+VM: `demux` 0.48× of Rust (0.2.0: 0.31×), `demux_slab` (`classify_batch`) 0.61×, `endpoint` 0.35×,
+`mesh` 0.95× (0.2.0: 1.00× in the same rounds; see the note there). See
+[`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v021) and, for 0.1.0,
+[`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v010). The Rust side runs the
 same classification rules (`demux`), two `noq-proto` 1.7 endpoints in memory with rustls, the same
 Ed25519 certificates and X25519MLKEM768 and a server-side migration from the relay-side address
 (`endpoint`), and a Rust implementation of the same router (`mesh`, `bench/rust/src/router.rs`,
@@ -212,8 +219,10 @@ whose output equals the Pion router's bit for bit).
 
 ## Scope
 
-- No RFC 7250 raw public keys (see above), no QUIC multipath, no QUIC address discovery (QAD), no
-  0-RTT.
+- RFC 7250 raw public keys are supported in both directions (`identity_mode: RawPublicKey`), and
+  direct connections interoperate with an unmodified Rust `iroh` 1.0.3 endpoint (see
+  "Real-network interop"). Not yet: QUIC multipath and QUIC address discovery (QAD), which iroh 1.x
+  uses for NAT traversal instead of Disco (planned for the next release), and 0-RTT.
 - Disco only, no Tailscale peer relays (Geneve) or path MTU probing.
 - The relay connection itself (HTTP upgrade, WebSocket, `RelayClient`) is the host's: the endpoint
   consumes `iroh_relay::ClientEvent`s and asks for sends.

@@ -4100,6 +4100,39 @@ The Pion runs used less peak RSS and took longer in all three workloads. The Wir
 - `noise` SHA-256: `e0f3e92197f6c73f17cb5380d49b8c9f103f99ffcca29617d5ee68f11da2446f`
 - `wireguard` SHA-256: `12f1eafb7069abe2cc24622246669f95cf06a447b33b569d2b53f000755f56c8`
 
+### `tls13` (`v0.6.3`): ML-KEM-768 and ChaCha20-Poly1305 on `crypto_accel` 0.1.5
+
+Google Colab VM: Linux x86_64 (kernel 6.6), AMD EPYC 9B45 (Zen 5, AVX-512), 48 vCPUs, idle (1-minute load average 1.42 at the start, 1.04 at the end, our own benchmark process included); every process pinned to one core with `taskset -c 1`. Pion `974cc451` (`pionc` bootstrapped from the seed on the same VM) `--release`, C kernels built by GCC 13.3.0; Rust 1.100.1 `--release` with fat LTO and one codegen unit (`CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, also for benches whose `Cargo.toml` asks for thin LTO). `scripts/bench_compare.py`, 1 warmup and 9 strictly interleaved rounds; stdout SHA-256 identical across all implementations and rounds (hashes below). Previous releases were built from `60fd94d6` and measured in the same rounds.
+
+0.6.3 switches the X25519MLKEM768 key share from the `mlkem768` package to `crypto_accel::mlkem768_*` (identical bytes; the portable package still runs on Wasm32) and gets the faster ChaCha20-Poly1305 and Ed25519 kernels of `crypto_accel` 0.1.5. Same programs as `sh packages/tls13/bench/run_bench.sh` (Go not run here).
+
+| Workload | Implementation | Median / min / p95 (ms) | Throughput | Peak RSS (MiB) | vs baseline |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2,000 handshakes + 4 B ping (X25519) | `pion_0.6.3` | 369.9 / 369.5 / 370.8 | 184,965 ns/op | 2.62 | 0.61× |
+| 2,000 handshakes + 4 B ping (X25519) | `pion_0.6.2` | 387.3 / 385.5 / 388.1 | 193,634 ns/op | 2.25 | 0.58× |
+| 2,000 handshakes + 4 B ping (X25519) | `rustls` | 223.9 / 223.3 / 224.9 | 111,956 ns/op | 4.50 | 1.00× |
+| 2,000 handshakes (X25519MLKEM768) | `pion_0.6.3` | 546.8 / 544.7 / 547.8 | 273,408 ns/op | 2.62 | 0.58× |
+| 2,000 handshakes (X25519MLKEM768) | `pion_0.6.2` | 1038.3 / 1033.3 / 1044.2 | 519,133 ns/op | 2.25 | 0.30× |
+| 2,000 handshakes (X25519MLKEM768) | `rustls` | 315.6 / 314.8 / 316.0 | 157,795 ns/op | 4.50 | 1.00× |
+| 2,000 QUIC v1 TLS handshakes | `pion_0.6.3` | 349.8 / 348.7 / 353.0 | 174,893 ns/op | 2.62 | 0.68× |
+| 2,000 QUIC v1 TLS handshakes | `pion_0.6.2` | 366.3 / 365.8 / 366.7 | 183,173 ns/op | 2.25 | 0.65× |
+| 2,000 QUIC v1 TLS handshakes | `rustls` | 239.0 / 238.8 / 239.5 | 119,519 ns/op | 4.12 | 1.00× |
+| 256 MiB, AES-128-GCM | `pion_0.6.3` | 103.1 / 102.9 / 103.4 | 2,603 MB/s | 2.62 | 0.61× |
+| 256 MiB, AES-128-GCM | `pion_0.6.2` | 103.2 / 103.1 / 103.4 | 2,601 MB/s | 2.25 | 0.61× |
+| 256 MiB, AES-128-GCM | `rustls` | 63.2 / 63.0 / 63.9 | 4,245 MB/s | 4.50 | 1.00× |
+| 256 MiB, ChaCha20-Poly1305 | `pion_0.6.3` | 212.2 / 211.9 / 212.3 | 1,265 MB/s | 2.62 | 1.12× |
+| 256 MiB, ChaCha20-Poly1305 | `pion_0.6.2` | 340.5 / 340.4 / 341.1 | 788 MB/s | 2.25 | 0.70× |
+| 256 MiB, ChaCha20-Poly1305 | `rustls` | 238.5 / 238.1 / 238.9 | 1,126 MB/s | 4.12 | 1.00× |
+
+- 2,000 handshakes + 4 B ping (X25519): `13a28d4889e7bf818f8c336668ce5ea8d977f2391a67ff9e92f69db48d75474c`
+- 2,000 handshakes (X25519MLKEM768): `13a28d4889e7bf818f8c336668ce5ea8d977f2391a67ff9e92f69db48d75474c`
+- 2,000 QUIC v1 TLS handshakes: `f522186410e8cdecd91e5866e400a97316f87f18ba1cf958790b0b0674efa9cd`
+- 256 MiB, AES-128-GCM: `a7f9f622281b1d08acebce509cc65c1ab08e04018af0f466e66754ce6229fd6a`
+- 256 MiB, ChaCha20-Poly1305: `a7f9f622281b1d08acebce509cc65c1ab08e04018af0f466e66754ce6229fd6a`
+
+- The hybrid handshake is 1.90× faster than 0.6.2 (0.30× → 0.58× of rustls); ChaCha20-Poly1305 bulk is 1.60× faster and now ahead of rustls (1.12×).
+- X25519 and QUIC handshakes gain 4–5%. AES-128-GCM bulk is unchanged between the releases (0.61× of rustls).
+
 ### `tls13` (`v0.6.0`): client and server against rustls
 
 2026-12-14, AMD Ryzen 7 PRO 8845HS (one pinned core, shared host), Pion `835e38ca` `--release`, rustls 0.23.49 (aws-lc-rs) and Go 1.24.4, `sh packages/tls13/bench/run_bench.sh` (1 warmup, 9 interleaved rounds, stdout SHA-256 identical). Pion `TlsClient` <-> `TlsServer` and `QuicTlsClient` <-> `QuicTlsServer`; rustls and Go also run both ends in one process. Method, hashes and the profile breakdown: [packages/tls13/BENCHMARKS.md](packages/tls13/BENCHMARKS.md).
@@ -4195,6 +4228,47 @@ Pion was slower in both workloads. Go's amd64 Keccak permutation is hand-written
 
 - `sha3` SHA-256: `56628e148a5e33247dbb803f87ed9a04f66a43d229f23d9f9d7d73146a38eee9`
 - `mlkem768` SHA-256: `98e889f791c90f072f490905f2fb762aecdd2733072611978d5459704c4927a2`
+
+## crypto_accel 0.1.5: ChaCha20-Poly1305, ML-KEM-768, Ed25519 verifying keys and RSA-2048 key generation
+
+Google Colab VM: Linux x86_64 (kernel 6.6), AMD EPYC 9B45 (Zen 5, AVX-512), 48 vCPUs, idle (1-minute load average 1.42 at the start, 1.04 at the end, our own benchmark process included); every process pinned to one core with `taskset -c 1`. Pion `974cc451` (`pionc` bootstrapped from the seed on the same VM) `--release`, C kernels built by GCC 13.3.0; Rust 1.100.1 `--release` with fat LTO and one codegen unit (`CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, also for benches whose `Cargo.toml` asks for thin LTO). `scripts/bench_compare.py`, 1 warmup and 9 strictly interleaved rounds; stdout SHA-256 identical across all implementations and rounds (hashes below). Previous releases were built from `60fd94d6` and measured in the same rounds.
+
+Run `CPU=1 sh packages/crypto_accel/bench/v015/run_bench.sh`. `pion_0.1.5` is the native path, `pion_portable` the portable Pion code on the same binary (`portable` argument: the `mlkem768` package, `ChaCha20Poly1305Key::new_software_only`, `rsa_generate_2048_software`; this is what Wasm32 runs). The `pion_0.1.4` rows are the same program built against `crypto_accel` 0.1.4, which has no ML-KEM kernel (the `mlkem768` package, as `tls13` 0.6.2 used), no `Ed25519VerifyingKey` (the prepared-key row calls the one-shot `ed25519_verify_strict`) and no RSA key generation. Rust: aws-lc-rs 1.20.0 (ML-KEM-768, ChaCha20-Poly1305, RSA), ed25519-dalek 2.2.0, RustCrypto `rsa` 0.9.10.
+
+| Workload | Implementation | Median / min / p95 (ms) | Throughput | Peak RSS (MiB) | vs baseline |
+| --- | --- | ---: | ---: | ---: | ---: |
+| ML-KEM-768, 20,000 × (keygen + encaps + decaps) | `pion_0.1.5` | 1035.8 / 1034.2 / 1037.6 | 51,789 ns/op | 1.88 | 0.80× |
+| ML-KEM-768, 20,000 × (keygen + encaps + decaps) | `pion_0.1.4_mlkem768_pkg` | 5447.0 / 5413.5 / 5511.4 | 272,350 ns/op | 1.88 | 0.15× |
+| ML-KEM-768, 20,000 × (keygen + encaps + decaps) | `rust_aws_lc` | 829.2 / 827.5 / 831.3 | 41,462 ns/op | 3.00 | 1.00× |
+| ChaCha20-Poly1305, 256 MiB of 16 KiB records sealed + opened | `pion_0.1.5` | 198.3 / 197.9 / 198.4 | 1,354 MB/s | 1.88 | 1.02× |
+| ChaCha20-Poly1305, 256 MiB of 16 KiB records sealed + opened | `pion_0.1.4` | 326.1 / 326.0 / 326.5 | 823 MB/s | 1.88 | 0.62× |
+| ChaCha20-Poly1305, 256 MiB of 16 KiB records sealed + opened | `pion_portable` | 1305.5 / 1302.4 / 1377.5 | 206 MB/s | 1.88 | 0.16× |
+| ChaCha20-Poly1305, 256 MiB of 16 KiB records sealed + opened | `rust_aws_lc` | 202.5 / 202.1 / 203.0 | 1,326 MB/s | 2.25 | 1.00× |
+| Ed25519 strict verify, key decoded per call (20,000) | `pion_0.1.5` | 638.6 / 637.4 / 644.5 | 31,931 ns/op | 2.62 | 1.03× |
+| Ed25519 strict verify, key decoded per call (20,000) | `pion_0.1.4` | 716.0 / 714.2 / 718.0 | 35,798 ns/op | 1.88 | 0.92× |
+| Ed25519 strict verify, key decoded per call (20,000) | `rust_dalek` | 655.6 / 653.8 / 672.2 | 32,779 ns/op | 2.62 | 1.00× |
+| Ed25519 strict verify, prepared key (20,000) | `pion_0.1.5` | 540.3 / 539.7 / 543.4 | 27,017 ns/op | 2.62 | 1.10× |
+| Ed25519 strict verify, prepared key (20,000) | `pion_0.1.4_oneshot` | 715.1 / 714.5 / 717.7 | 35,757 ns/op | 1.88 | 0.83× |
+| Ed25519 strict verify, prepared key (20,000) | `rust_dalek` | 594.6 / 592.7 / 622.4 | 29,728 ns/op | 2.25 | 1.00× |
+| Ed25519 sign, 130 B, one key (20,000) | `pion_0.1.5` | 256.2 / 254.4 / 256.5 | 12,808 ns/op | 1.88 | 0.97× |
+| Ed25519 sign, 130 B, one key (20,000) | `pion_0.1.4` | 313.8 / 311.5 / 343.6 | 15,692 ns/op | 1.88 | 0.79× |
+| Ed25519 sign, 130 B, one key (20,000) | `rust_dalek` | 247.6 / 247.5 / 248.3 | 12,382 ns/op | 2.25 | 1.00× |
+| RSA-2048 key generation (30 keys) | `pion_0.1.5` | 3305.5 / 3272.7 / 3311.5 | 110.2 ms/key | 1.88 | 0.46× |
+| RSA-2048 key generation (30 keys) | `pion_portable` | 12643.2 / 12629.3 / 12650.3 | 421.4 ms/key | 1.88 | 0.12× |
+| RSA-2048 key generation (30 keys) | `rust_aws_lc` | 1530.7 / 1432.4 / 1734.0 | 51.0 ms/key | 3.00 | 1.00× |
+| RSA-2048 key generation (30 keys) | `rust_rustcrypto` | 3382.7 / 2952.2 / 3730.7 | 112.8 ms/key | 2.62 | 0.45× |
+
+- ML-KEM-768, 20,000 × (keygen + encaps + decaps): `c7441a242476d2b6abe9e3f26a54ccd87e8537f028aedf044667001a6fb7acb5`
+- ChaCha20-Poly1305, 256 MiB of 16 KiB records sealed + opened: `5425515e6da0ac85f8195c4ce271359e141380d09f65fa22e8662364ed0c5119`
+- Ed25519 strict verify, key decoded per call (20,000): `6447146b24ebefd3e896a66e10e1d7b347ae1023553ad8f7855392f13c9720fe`
+- Ed25519 strict verify, prepared key (20,000): `6447146b24ebefd3e896a66e10e1d7b347ae1023553ad8f7855392f13c9720fe`
+- Ed25519 sign, 130 B, one key (20,000): `208b36a48fcd2728de66935021c0f6683debaa3e9924d26ce54554dd6081344b`
+- RSA-2048 key generation (30 keys): `58ccd0a70fd846c0b75973c3e133cc194e83c75abdc45bffea05405ac61a57c5`
+
+- ML-KEM-768 is 5.26× faster than the `mlkem768` package and reaches 0.80× of aws-lc-rs, which stays ahead.
+- ChaCha20-Poly1305 is 1.65× faster than 0.1.4 and ahead of aws-lc-rs (1.02×) on 16 KiB records, with the AVX-512F ChaCha20 path on this CPU.
+- Ed25519: verification with the key decoded on every call is 1.03× of dalek; a prepared `Ed25519VerifyingKey` is 1.10× of dalek's `VerifyingKey`; signing is 0.97×.
+- RSA-2048 key generation trails aws-lc-rs (0.46×) and ties RustCrypto `rsa` (1.02×). Key generation time depends on how many candidates are rejected: Pion uses 30 fixed seeds (the same keys in every round, so its spread is small), the Rust programs draw fresh randomness (wider spread). Every Pion key also passes OpenSSL 3.5 `EVP_PKEY_check`, `EVP_PKEY_private_check` and `EVP_PKEY_pairwise_check` and an RSA-SHA256 sign/verify round trip.
 
 ## crypto_accel
 
@@ -4326,6 +4400,30 @@ Workload: 100,000 datagrams from `packages/mdns/bench/gen_packets.py` (35,307,00
 
 - SHA-256: `9c632c68ce0f3532d9fd5e0214c2d161537e258ca7782e36e2b4c072aaeb7ac0`
 - The first version, which decoded every packet into a full `dns::Message`, ran at 0.81× (shared host) / 0.90× (this VM); the zero-copy scanner (`parse_inbound`, differentially tested against that decoder) gave the lead.
+
+## `mainline_dht` 0.1.2
+
+Google Colab VM: Linux x86_64 (kernel 6.6), AMD EPYC 9B45 (Zen 5, AVX-512), 48 vCPUs, idle (1-minute load average 1.42 at the start, 1.04 at the end, our own benchmark process included); every process pinned to one core with `taskset -c 1`. Pion `974cc451` (`pionc` bootstrapped from the seed on the same VM) `--release`, C kernels built by GCC 13.3.0; Rust 1.100.1 `--release` with fat LTO and one codegen unit (`CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, also for benches whose `Cargo.toml` asks for thin LTO). `scripts/bench_compare.py`, 1 warmup and 9 strictly interleaved rounds; stdout SHA-256 identical across all implementations and rounds (hashes below). Previous releases were built from `60fd94d6` and measured in the same rounds.
+
+0.1.2 adds `ItemVerifier` (a mutable-item key decoded once) and verifies through `crypto_accel` 0.1.5's single-call strict verification (SHA-512 in C, width-8 NAF base-point table). The `bep44` bench still decodes the key on every item, so the BEP 44 gain below is the kernel alone. Reproduce with `sh packages/mainline_dht/bench/run_bench.sh`.
+
+| Workload | Implementation | Median / min / p95 (ms) | Throughput | Peak RSS (MiB) | vs baseline |
+| --- | --- | ---: | ---: | ---: | ---: |
+| KRPC encode + decode (100,000) | `pion_0.1.2` | 247.3 / 245.7 / 249.6 | 2,473 ns/op | 1.88 | 1.13× |
+| KRPC encode + decode (100,000) | `pion_0.1.1` | 246.0 / 245.0 / 247.5 | 2,460 ns/op | 1.88 | 1.14× |
+| KRPC encode + decode (100,000) | `rust_n0_mainline` | 279.9 / 278.3 / 281.1 | 2,799 ns/op | 2.25 | 1.00× |
+| closest-20 lookups (10,000) | `pion_0.1.2` | 270.4 / 270.1 / 271.3 | 27,038 ns/op | 1.88 | 1.63× |
+| closest-20 lookups (10,000) | `pion_0.1.1` | 272.3 / 271.7 / 274.3 | 27,226 ns/op | 1.88 | 1.62× |
+| closest-20 lookups (10,000) | `rust_n0_mainline` | 441.2 / 436.5 / 448.8 | 44,117 ns/op | 2.25 | 1.00× |
+| BEP 44 sign + verify (1,000) | `pion_0.1.2` | 48.2 / 48.1 / 48.3 | 48,178 ns/op | 1.88 | 0.91× |
+| BEP 44 sign + verify (1,000) | `pion_0.1.1` | 54.6 / 54.4 / 54.7 | 54,576 ns/op | 1.88 | 0.80× |
+| BEP 44 sign + verify (1,000) | `rust_n0_mainline` | 43.8 / 43.8 / 45.0 | 43,830 ns/op | 2.25 | 1.00× |
+
+- KRPC encode + decode (100,000): `82fb2565ba129a4c6664b905a2c328021d6f4d679466472a9a904c1ff3ebd67b`
+- closest-20 lookups (10,000): `163ab9ea2eef7fd6f6741122d0b693e408a56f546bdb29e01956bb862b87bbae`
+- BEP 44 sign + verify (1,000): `9c90ba27c32fb16c3df6ac3c9df2a9c365c6dc2cce698b08dfa0ab4374d2a850`
+
+- BEP 44 sign + verify: 1.13× faster than 0.1.1, 0.91× of n0-mainline + ed25519-dalek (0.1.1: 0.80×). KRPC (1.13×) and routing (1.63×) do not touch the changed code; 0.1.1 and 0.1.2 are within noise.
 
 ## `mainline_dht` 0.1.1
 
@@ -5041,6 +5139,39 @@ Linux x86_64 (Intel Xeon @ 2.20 GHz, 12 vCPU, idle VM), `rustc 1.100.0 (0ef1bc38
 | `portmapper`: 100k PCP MAP + 100k NAT-PMP exchanges, 25k SSDP + SOAP build/parse | 335.946 | 602.780 | 337.021 / 608.897 | 3359.46 / 6027.80 | 2.12 / 2.25 MiB | 1.79x (ahead) |
 
 `iroh_relay` stays 7% behind: zeroed frame buffers and per-frame view and event objects cost more than Rust's `BytesMut` and `Bytes` slicing. `portmapper` is ahead on the mixed binary + XML workload (the split per part was not measured).
+
+## `iroh_endpoint` v0.2.1
+
+Google Colab VM: Linux x86_64 (kernel 6.6), AMD EPYC 9B45 (Zen 5, AVX-512), 48 vCPUs, idle (1-minute load average 1.42 at the start, 1.04 at the end, our own benchmark process included); every process pinned to one core with `taskset -c 1`. Pion `974cc451` (`pionc` bootstrapped from the seed on the same VM) `--release`, C kernels built by GCC 13.3.0; Rust 1.100.1 `--release` with fat LTO and one codegen unit (`CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, also for benches whose `Cargo.toml` asks for thin LTO). `scripts/bench_compare.py`, 1 warmup and 9 strictly interleaved rounds; stdout SHA-256 identical across all implementations and rounds (hashes below). Previous releases were built from `60fd94d6` and measured in the same rounds.
+
+0.2.1 compares the Disco and STUN magics as single little-endian loads and adds `classify_at` / `classify_batch` for receive slabs (`recvmmsg`, UDP GRO). `demux_slab` is a new workload (the same datagrams in one slab, classified 64 at a time, dispatched in place; same stdout as `demux`), so it has no 0.2.0 row. Run `python3 packages/iroh_endpoint/bench/bench_compare.py`.
+
+| Workload | Implementation | Median / min / p95 (ms) | Throughput | Peak RSS (MiB) | vs baseline |
+| --- | --- | ---: | ---: | ---: | ---: |
+| demux, 20M datagrams | `pion_0.2.1` | 90.5 / 89.5 / 92.4 | 5 ns/op | 5.62 | 0.48× |
+| demux, 20M datagrams | `pion_0.2.0` | 142.0 / 141.6 / 143.5 | 7 ns/op | 5.62 | 0.31× |
+| demux, 20M datagrams | `rust` | 43.4 / 43.4 / 43.7 | 2 ns/op | 4.50 | 1.00× |
+| demux, same datagrams in one slab (classify_batch) | `pion_0.2.1` | 108.9 / 108.6 / 111.1 | 5 ns/op | 7.50 | 0.61× |
+| demux, same datagrams in one slab (classify_batch) | `rust` | 66.6 / 66.3 / 66.7 | 3 ns/op | 6.75 | 1.00× |
+| endpoint, 32 MiB each way + 20k DATAGRAMs | `pion_0.2.1` | 274.5 / 272.8 / 275.7 | 317 MB/s | 5.62 | 0.35× |
+| endpoint, 32 MiB each way + 20k DATAGRAMs | `pion_0.2.0` | 278.1 / 276.2 / 280.5 | 313 MB/s | 5.25 | 0.35× |
+| endpoint, 32 MiB each way + 20k DATAGRAMs | `rust` | 96.1 / 95.4 / 97.8 | 906 MB/s | 15.28 | 1.00× |
+| endpoint, 64 MiB each way + 20k DATAGRAMs | `pion_0.2.1` | 483.7 / 482.3 / 486.8 | 319 MB/s | 5.62 | 0.35× |
+| endpoint, 64 MiB each way + 20k DATAGRAMs | `pion_0.2.0` | 489.5 / 487.6 / 491.1 | 315 MB/s | 5.25 | 0.34× |
+| endpoint, 64 MiB each way + 20k DATAGRAMs | `rust` | 168.8 / 168.0 / 169.4 | 914 MB/s | 15.18 | 1.00× |
+| mesh, 2,000 rounds | `pion_0.2.1` | 300.1 / 299.0 / 301.6 | 150,056 ns/op | 3.75 | 0.95× |
+| mesh, 2,000 rounds | `pion_0.2.0` | 286.1 / 284.6 / 287.5 | 143,037 ns/op | 3.75 | 1.00× |
+| mesh, 2,000 rounds | `rust` | 285.5 / 279.3 / 287.2 | 142,755 ns/op | 3.00 | 1.00× |
+
+- demux, 20M datagrams: `805c399d373c82b0b0c6a8b6b099d024df60be8518e40d15e7ef777687cada23`
+- demux, same datagrams in one slab (classify_batch): `805c399d373c82b0b0c6a8b6b099d024df60be8518e40d15e7ef777687cada23`
+- endpoint, 32 MiB each way + 20k DATAGRAMs: `c363c976489e19b660185ecec30c5697a703d7528a23d702e5d0a1f2e3f14e8b`
+- endpoint, 64 MiB each way + 20k DATAGRAMs: `e93724d73284e05220ecd845fa22074f0b02facb0ee8102726f1a13dce6c2a48`
+- mesh, 2,000 rounds: `a7f03f53ed04a7041c12b1f27fefd441cb9ec2e86a18b7881662b31e51963b61`
+
+- `demux` is 1.57× faster than 0.2.0 (0.31× → 0.48× of Rust); `demux_slab` reaches 0.61× of the Rust slab loop. Both stay behind Rust.
+- `endpoint` is unchanged (0.35×): its cost is the QUIC connection path (see the 0.1.0 notes below).
+- `mesh` measured 4.9% slower for 0.2.1 (300.1 vs 286.1 ms, non-overlapping ranges) although the router, `crypto` (BLAKE3) and the mesh bench code are identical between the two builds; the binaries differ only in the code linked for the new workloads and kernels. On Apple M5 Max the same A/B (0.2.0 bench, 0.2.0 bench against 0.2.1 packages, 0.2.1 bench; 15 rounds) shows no difference (245.2 / 237.4 / 245.3 ms median, minima 232.5 / 233.3 / 232.2 ms; that host had a load average of about 8 on 18 cores), so we attribute it, without having confirmed it with hardware counters on the VM, to code layout on this x86-64 host rather than to a change in the router; it is listed as measured.
 
 ## `iroh_endpoint` v0.1.0
 
