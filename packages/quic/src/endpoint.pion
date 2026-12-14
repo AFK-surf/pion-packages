@@ -72,8 +72,14 @@ pub fn EndpointError::to_string(self : EndpointError) -> String {
 pub struct QuicEndpoint {
   priv config : EndpointConfig
   priv entropy : dyn EntropySource
-  ///| Route keys are 64-bit FNV-1a hashes of connection IDs; the connection rechecks the full ID.
+  ///| Route keys are SipHash-2-4 values of connection IDs under a key derived from `secret`;
+  ///| a hit is confirmed against the connection's full CID before delivery.
   priv routes : Map[UInt64, UInt64]
+  priv route_k0 : UInt64
+  priv route_k1 : UInt64
+  ///| Nonces of address tokens already used (one window per token kind).
+  priv retry_seen : ReplayWindow
+  priv new_token_seen : ReplayWindow
   priv conns : Map[UInt64, QuicServer]
   priv mut handles : Array[UInt64]
   priv mut next_handle : UInt64
@@ -105,16 +111,85 @@ pub fn QuicEndpoint::new(config : EndpointConfig, entropy : dyn EntropySource) -
     Ok(k) => k
     Err(_) => return Err(EndpointError::InvalidConfig)
   }
+  let route_raw = match crypto::hkdf_sha256_expand(prk, "route key".to_bytes(), 16) {
+    Ok(v) => v
+    Err(_) => return Err(EndpointError::InvalidConfig)
+  }
   wipe_bytes(mut prk)
   wipe_bytes(mut token_raw)
   Ok(QuicEndpoint::{
     config: config, entropy: entropy, routes: Map::new(), conns: Map::new(), handles: [],
     next_handle: 1UL, token_key: token_key, reset_key: reset_key, now_ms: 0L, now_us: 0L, deferred: false,
+    route_k0: get_u64(route_raw, 0), route_k1: get_u64(route_raw, 8),
+    retry_seen: ReplayWindow::new(config.retry_token_lifetime_ms, 65536),
+    new_token_seen: ReplayWindow::new(config.new_token_lifetime_ms, 65536),
   })
 }
 
-fn cid_key(id : Bytes) -> UInt64 {
-  cid_hash(id, 0, id.length())
+fn QuicEndpoint::cid_key(self : QuicEndpoint, id : Bytes) -> UInt64 {
+  siphash24(self.route_k0, self.route_k1, id, 0, id.length())
+}
+
+fn QuicEndpoint::cid_key_at(self : QuicEndpoint, data : Bytes, at : Int, len : Int) -> UInt64 {
+  siphash24(self.route_k0, self.route_k1, data, at, len)
+}
+
+///| The connection routed for `data[at, at + len)`, only if it really owns that CID.
+fn QuicEndpoint::route(self : QuicEndpoint, data : Bytes, at : Int, len : Int) -> Option[UInt64] {
+  match self.routes.get(self.cid_key_at(data, at, len)) {
+    Some(handle) => match self.conns.get(handle) {
+      Some(server) => {
+        let ids = server.conn.ids
+        if ids.owns_at(data, at, len) || bytes_equal_at(server.conn.client_initial_dcid, data, at, len) { Some(handle) } else { None }
+      }
+      None => None
+    }
+    None => None
+  }
+}
+
+///| Remove the route for `id` only if it points at `handle`.
+fn QuicEndpoint::unroute(self : QuicEndpoint, id : Bytes, handle : UInt64) -> Unit {
+  let key = self.cid_key(id)
+  if self.routes.get(key) == Some(handle) { self.routes.remove(key) }
+}
+
+///| Bounded record of used token nonces over two rotating generations, each as long as the
+///| token lifetime, so every unexpired token is checked (RFC 9000 §8.1.4). A full window
+///| refuses further tokens instead of forgetting nonces early.
+struct ReplayWindow {
+  mut current : Map[UInt64, Bool]
+  mut previous : Map[UInt64, Bool]
+  mut current_size : Int
+  mut rotate_at : Int64
+  period_ms : Int64
+  capacity : Int
+}
+
+fn ReplayWindow::new(period_ms : Int64, capacity : Int) -> ReplayWindow {
+  ReplayWindow::{ current: Map::new(), previous: Map::new(), current_size: 0, rotate_at: -1L, period_ms: period_ms, capacity: capacity }
+}
+
+///| True the first time `key` is seen inside the window.
+fn ReplayWindow::first_use(self : ReplayWindow, key : UInt64, now_ms : Int64) -> Bool {
+  if self.rotate_at < 0L { self.rotate_at = now_ms + self.period_ms }
+  if now_ms >= self.rotate_at {
+    self.previous = self.current
+    self.current = Map::new()
+    self.current_size = 0
+    self.rotate_at = now_ms + self.period_ms
+  }
+  if self.current.get(key) is Some(_) || self.previous.get(key) is Some(_) { return false }
+  if self.current_size >= self.capacity { return false }
+  self.current.set(key, true)
+  self.current_size = self.current_size + 1
+  true
+}
+
+///| NEW_TOKEN tokens bind to the client's IP address only (RFC 9000 §8.1.3): a remote of 6 or
+///| 18 bytes is read as an IPv4 or IPv6 address followed by a 2-byte port.
+fn token_address(remote : Bytes) -> Bytes {
+  if remote.length() == 6 || remote.length() == 18 { remote.slice(0, remote.length() - 2) } else { remote }
 }
 
 ///| The connection with this handle, if it is still open or draining.
@@ -136,7 +211,7 @@ pub fn QuicEndpoint::reset_token(self : QuicEndpoint, id : Bytes) -> Bytes {
 fn QuicEndpoint::new_cid(self : QuicEndpoint) -> Bytes {
   for _ in 0..<8 {
     let id = self.entropy.random_bytes(self.config.cid_length)
-    if id.length() == self.config.cid_length && self.routes.get(cid_key(id)) is None { return id }
+    if id.length() == self.config.cid_length && self.routes.get(self.cid_key(id)) is None { return id }
   }
   self.entropy.random_bytes(self.config.cid_length)
 }
@@ -193,7 +268,7 @@ fn QuicEndpoint::open_token(self : QuicEndpoint, token : Bytes, kind : Int, remo
 
 ///| A NEW_TOKEN token for a client at `remote`.
 pub fn QuicEndpoint::new_token(self : QuicEndpoint, remote : Bytes) -> Bytes {
-  self.seal_token(token_kind_new, remote, Bytes::new(0))
+  self.seal_token(token_kind_new, token_address(remote), Bytes::new(0))
 }
 
 fn QuicEndpoint::advance_us(self : QuicEndpoint, now_us : Int64) -> Unit {
@@ -233,9 +308,11 @@ fn QuicEndpoint::receive_datagram(self : QuicEndpoint, datagram : Bytes, path : 
   if len == 0 { return out }
   let b0 = datagram[0].to_int() & 0xff
   if (b0 & 0x80) == 0 {
+    // Without the fixed bit this is not QUIC (STUN and others share ports): stay silent.
+    if (b0 & 0x40) == 0 { return out }
     let n = self.config.cid_length
     if len < 1 + n { return out }
-    match self.routes.get(cid_hash(datagram, 1, n)) {
+    match self.route(datagram, 1, n) {
       Some(handle) => self.deliver(handle, datagram, path, ecn, out)
       None => self.stateless_reset(datagram, datagram.slice(1, 1 + n), path, out)
     }
@@ -243,18 +320,22 @@ fn QuicEndpoint::receive_datagram(self : QuicEndpoint, datagram : Bytes, path : 
   }
   if len < 7 { return out }
   let version = read_u32_be(datagram, 1)
+  // RFC 8999: other versions may use connection IDs up to 255 bytes.
+  let cid_max = if version == quic_v1_version { 20 } else { 255 }
   let dcid_len = datagram[5].to_int() & 0xff
-  if dcid_len > 20 || 6 + dcid_len >= len { return out }
+  if dcid_len > cid_max || 6 + dcid_len >= len { return out }
   let dcid = datagram.slice(6, 6 + dcid_len)
   let scid_len = datagram[6 + dcid_len].to_int() & 0xff
-  if scid_len > 20 || 7 + dcid_len + scid_len > len { return out }
+  if scid_len > cid_max || 7 + dcid_len + scid_len > len { return out }
   let scid = datagram.slice(7 + dcid_len, 7 + dcid_len + scid_len)
-  match self.routes.get(cid_key(dcid)) {
-    Some(handle) => {
-      self.deliver(handle, datagram, path, ecn, out)
-      return out
+  if version == quic_v1_version {
+    match self.route(datagram, 6, dcid_len) {
+      Some(handle) => {
+        self.deliver(handle, datagram, path, ecn, out)
+        return out
+      }
+      None => ()
     }
-    None => ()
   }
   if version != quic_v1_version {
     // RFC 9000 §6.1: answer only datagrams large enough to be a client's first Initial.
@@ -286,15 +367,22 @@ fn QuicEndpoint::accept(self : QuicEndpoint, datagram : Bytes, header : LongHead
           if olen < 8 || olen > 20 || body.length() < 1 + olen { return }
           let retry_scid = body.slice(1 + olen, body.length())
           if !bytes_equal(retry_scid, header.dcid) { return }
+          // A Retry token is good for one connection: a replayed one is refused (P0-3).
+          if !self.retry_seen.first_use(self.token_nonce_key(header.token), self.now_ms) { return }
           original = body.slice(1, 1 + olen)
           retry_source = Some(retry_scid)
           validated = true
         }
-        // RFC 9000 §8.1.2: a forged or expired Retry token is never accepted.
-        None => return
+        // RFC 9000 §8.1.2: a forged, expired or foreign Retry token closes with INVALID_TOKEN.
+        None => {
+          self.invalid_token(header, path, out)
+          return
+        }
       }
     } else if kind == token_kind_new {
-      if self.open_token(header.token, token_kind_new, path.remote, self.config.new_token_lifetime_ms) is Some(_) {
+      // A replayed NEW_TOKEN proves nothing: the address goes unvalidated.
+      if self.open_token(header.token, token_kind_new, token_address(path.remote), self.config.new_token_lifetime_ms) is Some(_) &&
+      self.new_token_seen.first_use(self.token_nonce_key(header.token), self.now_ms) {
         validated = true
       }
     }
@@ -335,11 +423,55 @@ fn QuicEndpoint::accept(self : QuicEndpoint, datagram : Bytes, header : LongHead
   self.next_handle = handle + 1UL
   self.conns.set(handle, server)
   self.handles.push(handle)
-  self.routes.set(cid_key(source), handle)
+  self.routes.set(self.cid_key(source), handle)
   // A client-chosen ID never displaces an existing route.
-  if self.routes.get(cid_key(header.dcid)) is None { self.routes.set(cid_key(header.dcid), handle) }
+  if self.routes.get(self.cid_key(header.dcid)) is None { self.routes.set(self.cid_key(header.dcid), handle) }
   out.push(EndpointEvent::Accepted(handle))
   self.deliver(handle, datagram, path, ecn, out)
+}
+
+fn QuicEndpoint::token_nonce_key(self : QuicEndpoint, token : Bytes) -> UInt64 {
+  siphash24(self.route_k0 ^ 0x9e3779b97f4a7c15UL, self.route_k1, token, 1, 12)
+}
+
+///| RFC 9000 §8.1.2: answer an Initial with an invalid Retry token with CONNECTION_CLOSE
+///| INVALID_TOKEN in an Initial packet, within the 3x budget of the datagram that carried it.
+fn QuicEndpoint::invalid_token(self : QuicEndpoint, header : LongHeader, path : PathAddr, out : Array[EndpointEvent]) -> Unit {
+  let (_, server_secret) = match derive_initial_secrets(header.dcid) {
+    Ok(pair) => pair
+    Err(_) => return
+  }
+  let mut secret = server_secret
+  let keys = match PacketKeys::derive(CipherSuite::Aes128GcmSha256, secret) {
+    Ok(k) => k
+    Err(_) => return
+  }
+  wipe_bytes(mut secret)
+  let frames = match encode_frame(Frame::ConnectionClose(close_frame(false, 0x0bUL, 0UL, Bytes::new(0)))) {
+    Ok(f) => f
+    Err(_) => return
+  }
+  let payload = if frames.length() >= 3 { frames } else { frames.concat(Bytes::new(3 - frames.length())) }
+  let dcid = header.scid
+  let scid = header.dcid
+  let prefix = 7 + dcid.length() + scid.length() + 1 + 2
+  let mut raw = Bytes::new(prefix + 1)
+  raw[0] = 0xc0.to_byte()
+  write_u32_be(mut raw, 1, quic_v1_version)
+  raw[5] = dcid.length().to_byte()
+  dcid.blit_to(raw, 0, 6, dcid.length())
+  let at = 6 + dcid.length()
+  raw[at] = scid.length().to_byte()
+  scid.blit_to(raw, 0, at + 1, scid.length())
+  raw[at + 1 + scid.length()] = 0.to_byte()
+  write_u16_be(mut raw, prefix - 2, 0x4000 | (1 + payload.length() + 16))
+  raw[prefix] = 0.to_byte()
+  match protect_packet(keys, raw, prefix, 1, 0UL, payload) {
+    Ok(packet) => self.send(out, path, packet)
+    Err(_) => ()
+  }
+  let mut owned = keys
+  owned.wipe()
 }
 
 ///| RFC 9000 §17.2.5 Retry with an address-validation token for this client.
@@ -427,7 +559,7 @@ fn QuicEndpoint::process(self : QuicEndpoint, handle : UInt64, server : QuicServ
         out.push(EndpointEvent::Connection(handle, e))
       }
       QuicEvent::ConnectionIdRetired(_, id) => {
-        self.routes.remove(cid_key(id))
+        self.unroute(id, handle)
         if !server.conn.closed {
           self.issue_id(handle, server)
           more = true
@@ -452,7 +584,7 @@ fn QuicEndpoint::issue_ids(self : QuicEndpoint, handle : UInt64, server : QuicSe
 fn QuicEndpoint::issue_id(self : QuicEndpoint, handle : UInt64, server : QuicServer) -> Unit {
   let id = self.new_cid()
   match server.conn.add_connection_id(id, self.reset_token(id)) {
-    Ok(_) => self.routes.set(cid_key(id), handle)
+    Ok(_) => self.routes.set(self.cid_key(id), handle)
     Err(_) => ()
   }
 }
@@ -522,9 +654,8 @@ pub fn QuicEndpoint::close_connection(self : QuicEndpoint, handle : UInt64, code
 }
 
 fn QuicEndpoint::forget(self : QuicEndpoint, handle : UInt64, server : QuicServer) -> Unit {
-  for id in server.conn.ids.locals { self.routes.remove(cid_key(id.value)) }
-  let initial = cid_key(server.conn.client_initial_dcid)
-  if self.routes.get(initial) == Some(handle) { self.routes.remove(initial) }
+  for id in server.conn.ids.locals { self.unroute(id.value, handle) }
+  self.unroute(server.conn.client_initial_dcid, handle)
   self.conns.remove(handle)
 }
 

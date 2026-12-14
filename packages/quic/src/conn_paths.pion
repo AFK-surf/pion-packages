@@ -102,7 +102,7 @@ fn QuicConnection::adopt_peer_id(self : QuicConnection, sequence : UInt64, value
   ids.peers = kept
   ids.selected = sequence
   ids.destination = value
-  self.spaces[2].enqueue(Frame::RetireConnectionId(old), true, 0)
+  let _ = self.retire_peer_id(old)
 }
 
 ///| Unpredictable PATH_CHALLENGE data derived from the TLS exporter (RFC 8446 §7.5).
@@ -114,14 +114,17 @@ fn QuicConnection::challenge_data(self : QuicConnection) -> Bytes {
   }
   match self.tls.export_keying_material("EXPORTER-QUIC path challenge".to_bytes(), Some(context), 8) {
     Ok(data) => data
-    Err(_) => context
+    // Never fall back to a predictable value: no challenge, the path stays unvalidated.
+    Err(_) => Bytes::new(0)
   }
 }
 
 ///| RFC 9000 §8.2.4: abandon validation after max(3 PTO, 6 kInitialRtt).
 fn QuicConnection::start_challenge(self : QuicConnection, path : PathState) -> Unit {
   let pto = self.rtt.pto_us(self.peer_ack_delay(), 0)
-  path.challenge = self.challenge_data()
+  let data = self.challenge_data()
+  if data.length() != 8 { return }
+  path.challenge = data
   path.challenge_pending = true
   path.challenge_resend_at = self.now + pto
   path.challenge_deadline = self.now + max_i64(3L * pto, 6L * initial_rtt_us)
@@ -178,6 +181,9 @@ fn QuicConnection::tick_paths(self : QuicConnection, out : Array[QuicEvent]) -> 
           self.active = prior
           self.reset_path_congestion()
           self.ecn.restart()
+          // The abandoned path's anti-amplification block does not apply to the validated one (P0-2).
+          self.amplification_blocked = false
+          if self.pmtud.enabled { self.pmtud.reset(self.pmtud_limit(), self.now) }
           out.push(QuicEvent::PathMigrated(prior.addr))
         }
         None => ()
@@ -219,38 +225,59 @@ fn QuicConnection::flush_paths(self : QuicConnection, out : Array[QuicEvent]) ->
         }
       }
       match path {
-        Some(p) => if !self.send_path_frame(p, Frame::PathResponse(data), out) { return false }
+        Some(p) => {
+          let sent = self.send_path_frame(p, Frame::PathResponse(data), out)
+          if sent == path_send_fatal { return false }
+          // Out of anti-amplification budget: answer once the path brings more bytes.
+          if sent == path_send_deferred { self.path_responses.push(entry) }
+        }
         None => ()
       }
     }
   }
   if self.active.challenge_pending {
-    self.active.challenge_pending = false
-    if !self.send_path_frame(self.active, Frame::PathChallenge(self.active.challenge), out) { return false }
+    let sent = self.send_path_frame(self.active, Frame::PathChallenge(self.active.challenge), out)
+    if sent == path_send_fatal { return false }
+    self.active.challenge_pending = sent == path_send_deferred
   }
   match self.candidate {
     Some(c) => if c.challenge_pending {
-      c.challenge_pending = false
-      if !self.send_path_frame(c, Frame::PathChallenge(c.challenge), out) { return false }
+      let sent = self.send_path_frame(c, Frame::PathChallenge(c.challenge), out)
+      if sent == path_send_fatal { return false }
+      c.challenge_pending = sent == path_send_deferred
     }
     None => ()
   }
   true
 }
 
-fn QuicConnection::send_path_frame(self : QuicConnection, path : PathState, frame : Frame, out : Array[QuicEvent]) -> Bool {
+let path_send_done : Int = 0
+let path_send_deferred : Int = 1
+let path_send_fatal : Int = 2
+
+///| Send one PATH_CHALLENGE or PATH_RESPONSE on `path`, padded to 1200 bytes when the path's
+///| budget allows. Checks the anti-amplification budget before protecting the packet, so a
+///| deferred frame consumes no packet number (P1-4).
+fn QuicConnection::send_path_frame(self : QuicConnection, path : PathState, frame : Frame, out : Array[QuicEvent]) -> Int {
   let room = if self.role is Role::Server { path.amplification_room() } else { 1L << 40 }
   let dst = if path.dcid.length() > 0 { path.dcid } else { self.ids.destination }
   let data = match encode_frame(frame) {
     Ok(d) => d
-    Err(_) => return true
+    Err(_) => return path_send_done
   }
   let pad = if room >= min_send_udp_payload_size.to_int64() { min_send_udp_payload_size } else { 0 }
   let space = self.spaces[2]
   let pn = space.next_pn
+  let pn_len = max_i64(1L, pn_len_fast(pn, space.largest_acked).to_int64()).to_int()
+  let overhead = self.prefix_size_for(2, dst.length()) + pn_len + aead_tag_length
+  let payload = if data.length() > 4 - pn_len { data.length() } else { 4 - pn_len }
+  let size = if pad > 0 { pad } else { overhead + payload }
+  if size.to_int64() > room {
+    self.amplification_blocked = true
+    return path_send_deferred
+  }
   match self.seal_to(2, data, pad, dst, min_send_udp_payload_size) {
     Ok(packet) => {
-      if packet.length().to_int64() > room { return true }
       space.remember_ack_only(pn, self.now, self.keys[2].tx.generation)
       if path.addr.equals(self.active.addr) {
         self.emit(out, packet)
@@ -260,11 +287,11 @@ fn QuicConnection::send_path_frame(self : QuicConnection, path : PathState, fram
         self.explicit_paths = true
         self.push_transmit(out, Transmit::{ path: path.addr, ecn: EcnCodepoint::NotEct, data: packet })
       }
-      true
+      path_send_done
     }
     Err(e) => {
       self.transport_close(if quic_error_eq(e, QuicError::CryptoFailed) { 0x0fUL } else { 0x01UL }, 0UL, out)
-      false
+      path_send_fatal
     }
   }
 }
