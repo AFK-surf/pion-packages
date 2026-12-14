@@ -28,7 +28,7 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no OS socket or
 
 ## Scope & Known Limitations
 
-- **Autobahn coverage**: Hand-ported subset of **Autobahn §1–§7** (115 `autobahn_*` cases across framing, masking, RSV/opcodes, fragmentation, strict UTF-8 including §6.4.x fail-fast, and close codes), plus SHA-1/Base64/handshake/streaming/red-team regression tests and kernel/`next_into` differential tests (**195 unit tests**). It does not run the full 517-case `wstest` harness, and does not include §9/§10 performance/misc suites.
+- **Autobahn coverage**: Hand-ported subset of **Autobahn §1–§7** (115 `autobahn_*` cases across framing, masking, RSV/opcodes, fragmentation, strict UTF-8 including §6.4.x fail-fast, and close codes), plus SHA-1/Base64/handshake/streaming/red-team regression tests and kernel/`next_into` differential tests (**196 unit tests**). It does not run the full 517-case `wstest` harness, and does not include §9/§10 performance/misc suites.
 - **Extensions**: **`permessage-deflate` (RFC 7692, Autobahn §12/§13) is not implemented**; there is no extension negotiation API, and unoffered `Sec-WebSocket-Extensions` responses are rejected per RFC 6455 §4.1.
 - **Layer**: Sans-IO framing/handshake library only (no socket I/O, streaming chunked message reader, or fragmenting writer).
 
@@ -77,9 +77,10 @@ while true {
 
 ## Verification
 
-- **Unit & Compliance Tests**: **195 / 195 passing** (`pionc test --json packages/websocket`, and the same 195 under `pionc test --target wasm32`, debug and `--release`), covering RFC 6455 handshake, SHA-1/Base64, hand-ported Autobahn §1–§7 framing/fragmentation/fail-fast UTF-8/close codes, streaming chunk boundaries, red-team regressions, the shift-DFA validator against a byte-by-byte fold of `utf8_dfa_step` (random inputs, every split point, long ranges, corruptions), 64-bit masking against a byte-wise reference for every length, mask phase and chunk split, and `next_into` against `next_message`.
+- **Unit & Compliance Tests**: **196 / 196 passing** (`pionc test --json packages/websocket`, and the same 196 under `pionc test --target wasm32`, debug and `--release`), covering RFC 6455 handshake, SHA-1/Base64, hand-ported Autobahn §1–§7 framing/fragmentation/fail-fast UTF-8/close codes, streaming chunk boundaries, red-team regressions, the shift-DFA validator against a byte-by-byte fold of `utf8_dfa_step` (random inputs, every split point, long ranges, corruptions), 64-bit masking against a byte-wise reference for every length, mask phase and chunk split, and `next_into` against `next_message`.
 - **Red-Team Audit Suite**: **22 / 23 passing** (`pionc test --json -p websocket_redteam_audit packages/websocket/audit`); all 18 P0/P1/P2 findings and 4 negative controls pass, with the single remaining item being the documented RFC 7692 `permessage-deflate` extension gap (`gap_rfc7692_permessage_deflate_hello`).
 - **Differential audit**: frame (154 cases), handshake (23 cases) and 2,000-case mutation fuzz outputs are byte-identical to the previous release (`0` Pion crashes; same 66 / 698 verdict differences vs `tungstenite` / `coder/websocket`, all RFC-strictness cases documented in `audit/REPORT.md`).
+- **Threads**: `thread_smoke` runs `next_message`, `next_into`, `validate_utf8` and `mask_bytes` on 8 threads against main-thread baselines (all lookup tables are immutable `Send` top-level values).
 - **Wasm32 Target**: 4-mode `wasm_smoke` (Native debug/release + Wasm32 debug/release; masked round trips of every length 0..300 at 6 chunk sizes through both `next_message` and `next_into`, 64 KiB / 1 MiB frames, UTF-8 rejection) prints identical stdout, SHA-256 `70d4188acbeef5130d5cb0a115273edc6d428de989c0953091f44499c719315c`.
 
 ## Benchmarks

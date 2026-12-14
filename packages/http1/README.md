@@ -66,9 +66,10 @@ match sse.feed("event: content_block_delta\ndata: {\"text\":\"hi\"}\n\n".to_byte
 
 ## Verification
 
-- **Native Compliance & Red-Team Suite**: **53 / 53 passing** (`pionc test --json packages/http1`, and the same 53 under `pionc test --target wasm32`), covering ported Rust `httparse` request/response/partial/chunk-size tests, RFC 9112 §7.1 chunked + 1-byte drip tests, WHATWG HTML §9.2.6 / WPT EventSource SSE tests, Day-1 HTTP Request Smuggling & CRLF injection tests, the SWAR scanners against the byte-wise RFC predicates (random buffers, every start/end pair), and the span API against the owned API.
+- **Native Compliance & Red-Team Suite**: **54 / 54 passing** (`pionc test --json packages/http1`, and the same 54 under `pionc test --target wasm32`), covering ported Rust `httparse` request/response/partial/chunk-size tests, RFC 9112 §7.1 chunked + 1-byte drip tests, WHATWG HTML §9.2.6 / WPT EventSource SSE tests, Day-1 HTTP Request Smuggling & CRLF injection tests, the SWAR scanners against the byte-wise RFC predicates (random buffers, every start/end pair), and the span API against the owned API.
 - **Red-Team Audit Suite**: **33 / 33 passing** (`pionc test --json -p http1_redteam_audit packages/http1/audit`) + 200,000-case mutation fuzz (`0` divergences); the 101-case differential output (`audit/diff`) is byte-identical to the previous release.
 - **Formatting & Typecheck**: `pionc fmt --check packages/http1` and `pionc check --json packages/http1` pass with 0 diagnostics.
+- **Threads**: `thread_smoke` (8 threads, owned + span parsing, chunked, SSE) matches main-thread baselines.
 - **WebAssembly (`wasm32`)**: 4-mode `wasm_smoke` (Native debug/release + Wasm32 debug/release; span parsing of 200 requests with HTAB / `obs-text` values, owned request / chunked / SSE checks and an SSE digest over 5-byte chunks) prints identical stdout, SHA-256 `7653f8c96d14ed55425652eca35bc0c5cfde590a3d272f6ed3ad88c7e592b01a`.
 
 ## Benchmarks

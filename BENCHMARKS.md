@@ -4775,7 +4775,7 @@ Notes: `json` and `csv` use inline 8-byte scalar pre-checks before invoking SIMD
 
 两包热路径从逐字节标量循环改为纯 Pion 64 位字访问（`bytes_data_ptr` + `ptr_read_i64` / `ptr_write_i64`，无 `extern "C"`）：`websocket` 64 位 XOR 掩码 + 64 位 ASCII 累加、由 `#verify` 字节 DFA `utf8_dfa_step` 生成表的 shift-DFA UTF-8 校验（双依赖链）、文本暂存复用、新增零分配 `Decoder::next_into(Inbound)`；`http1` 64 位 SWAR 扫描（字段值 / request-target / SSE 换行与 ASCII、NUL 检查）、新增零拷贝 span API（`parse_request_spans` / `parse_response_spans` + 可复用 `HeadSpans`，与 owned API 共用同一套解析与防走私校验）、字段字符串一次分配。
 
-同一台主机（12 vCPU Intel Xeon @ 2.20 GHz）上 `scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替，`pion_before` 为上一版（同一 `pionc`，abi `pionc-v0.42`），所有实现所有轮次 stdout SHA-256 逐字节一致；表中为中位数。验证：`websocket` 195/195 单测（另在 `--target wasm32` debug / release 下 195/195）、红队 22/23（同上一版，唯一未过为未实现的 RFC 7692）、帧差分 154 例 / 握手 23 例 / 2,000 例变异 fuzz 输出与上一版逐字节一致；`http1` 53/53 单测（wasm32 下 53/53）、红队 33/33、101 例差分输出与上一版逐字节一致、200,000 例 fuzz 0 分歧；两包 4 模式 `wasm_smoke` stdout 一致（`websocket` `70d4188a…315c`，`http1` `7653f8c9…b01a`），`pionc extract-lean` 输出与上一版逐字节一致。
+同一台主机（12 vCPU Intel Xeon @ 2.20 GHz）上 `scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替，`pion_before` 为上一版（同一 `pionc`，abi `pionc-v0.42`），所有实现所有轮次 stdout SHA-256 逐字节一致；表中为中位数。验证：`websocket` 196/196 单测（另在 `--target wasm32` debug / release 下 196/196）、红队 22/23（同上一版，唯一未过为未实现的 RFC 7692）、帧差分 154 例 / 握手 23 例 / 2,000 例变异 fuzz 输出与上一版逐字节一致；`http1` 54/54 单测（wasm32 下 54/54）、红队 33/33、101 例差分输出与上一版逐字节一致、200,000 例 fuzz 0 分歧；两包 4 模式 `wasm_smoke` stdout 一致（`websocket` `70d4188a…315c`，`http1` `7653f8c9…b01a`），`pionc extract-lean` 输出与上一版逐字节一致。
 
 **`websocket` 流式对抗基准（`audit/run_audit.sh bench`）**
 
