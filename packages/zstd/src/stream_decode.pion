@@ -1,67 +1,672 @@
-///| Streaming RFC 8878 decoder: input cut anywhere, output pulled in bounded pieces,
-///| only the frame's window kept as history.
+///| Streaming RFC 8878 decoder: input cut anywhere, output pulled in bounded pieces, and
+///| only the frame's window kept as history, so long streams decode in constant memory.
+///|
+///| Input is consumed in units (frame magic, frame header, block header, block body,
+///| checksum). A unit split across calls is gathered in an internal buffer; units wholly
+///| inside one call's input are decoded in place. A block is decoded only once the output of
+///| the previous one has been handed out, which is what bounds memory under backpressure.
+
+let st_magic : Int = 0
+let st_skip_size : Int = 1
+let st_skip_body : Int = 2
+let st_fhd : Int = 3
+let st_header : Int = 4
+let st_block_header : Int = 5
+let st_block_body : Int = 6
+let st_checksum : Int = 7
 
 ///|
 pub struct ZstdStreamDecoder {
+  priv max_window : Int
+  priv max_total_out : Int64
+  priv max_frames : Int64
+  priv max_buffered : Int
+  priv core : DecCore
+  priv h : FrameHeader
+  priv xxh : Xxh64
+  priv mut failed : Option[ZstdError]
+  priv mut stage : Int
+  priv mut need : Int
   priv mut whole : Bool
+  // Gathered input: `inbuf[in_head..in_len]` not yet consumed.
+  priv mut inbuf : Bytes
+  priv mut in_head : Int
+  priv mut in_len : Int
+  // The unit taken last: `unit[unit_pos..unit_pos + need]`.
+  priv mut unit : Bytes
+  priv mut unit_pos : Int
+  // History of the current frame: `hist[frame_lo..hist_len]`, `hist[emit..hist_len]` pending.
+  priv mut hist : Bytes
+  priv mut hist_cap : Int
+  priv mut hist_len : Int
+  priv mut emit : Int
+  priv mut frame_lo : Int
+  priv mut window : Int
+  priv mut block_max : Int
+  priv mut fhd : Int
+  priv mut block_type : Int
+  priv mut block_size : Int
+  priv mut last_block : Bool
+  priv mut skip_left : Int64
+  priv mut frame_out : Int64
+  priv mut frame_in_start : Int64
+  // Totals.
+  priv mut consumed : Int64
+  priv mut total_in : Int64
+  priv mut total_out : Int64
+  priv mut frames_started : Int64
+  priv mut frames_done : Int64
+  priv mut infos : Array[ZstdFrameInfo]
 }
 
-///| A decoder with the default limits (8 MiB window, no total input, output or frame limit).
+///|
+fn stream_decoder(
+  max_window : Int,
+  max_total_out : Int64,
+  max_frames : Int64,
+  max_buffered : Int,
+) -> ZstdStreamDecoder {
+  ZstdStreamDecoder::{
+    max_window: max_window,
+    max_total_out: max_total_out,
+    max_frames: max_frames,
+    max_buffered: max_buffered,
+    core: DecCore::new(),
+    h: FrameHeader::new(),
+    xxh: Xxh64::new(0UL),
+    failed: None,
+    stage: st_magic,
+    need: 4,
+    whole: true,
+    inbuf: Bytes::new(0),
+    in_head: 0,
+    in_len: 0,
+    unit: Bytes::new(0),
+    unit_pos: 0,
+    hist: Bytes::new(0),
+    hist_cap: 0,
+    hist_len: 0,
+    emit: 0,
+    frame_lo: 0,
+    window: 0,
+    block_max: 0,
+    fhd: 0,
+    block_type: 0,
+    block_size: 0,
+    last_block: false,
+    skip_left: 0L,
+    frame_out: 0L,
+    frame_in_start: 0L,
+    consumed: 0L,
+    total_in: 0L,
+    total_out: 0L,
+    frames_started: 0L,
+    frames_done: 0L,
+    infos: [],
+  }
+}
+
+///| A decoder with the default window limit (8 MiB) and no limit on total input, output or
+///| frames: each call's `max_output` bounds what one call may produce.
 pub fn ZstdStreamDecoder::new() -> ZstdStreamDecoder {
-  ZstdStreamDecoder::{ whole: true }
+  stream_decoder(default_max_window_bytes, -1L, -1L, -1)
 }
 
-///| A decoder enforcing `limits`.
+///| A decoder enforcing `limits` over the whole stream: `max_window_bytes` per frame (checked
+///| on the frame header, before any allocation), `max_output_bytes` and `max_frames` in total,
+///| and `max_input_bytes` on input held buffered (not yet decoded) at any time.
 pub fn ZstdStreamDecoder::with_limits(
   limits : ZstdLimits,
 ) -> Result[ZstdStreamDecoder, ZstdError] {
-  let _ = limits
-  Err(ZstdError::LimitExceeded("unimplemented"))
+  if limits.max_input_bytes < 0 ||
+  limits.max_output_bytes < 0 ||
+  limits.max_window_bytes < 0 ||
+  limits.max_frames < 0 {
+    return Err(ZstdError::LimitExceeded("negative limit in ZstdLimits"))
+  }
+  Ok(
+    stream_decoder(
+      limits.max_window_bytes,
+      limits.max_output_bytes.to_int64(),
+      limits.max_frames.to_int64(),
+      limits.max_input_bytes,
+    ),
+  )
+}
+
+///| Append `src[at..at + n)` to the gathered input.
+fn ZstdStreamDecoder::gather(
+  self : ZstdStreamDecoder,
+  src : Bytes,
+  at : Int,
+  n : Int,
+) -> Result[Unit, ZstdError] {
+  if n <= 0 {
+    return Ok(())
+  }
+  if self.in_head == self.in_len {
+    self.in_head = 0
+    self.in_len = 0
+  }
+  let held = self.in_len - self.in_head
+  if self.max_buffered >= 0 && held.to_int64() + n.to_int64() > self.max_buffered.to_int64() {
+    return Err(ZstdError::LimitExceeded("buffered input exceeds max_input_bytes"))
+  }
+  if self.in_len + n > self.inbuf.length() {
+    if held + n <= self.inbuf.length() && self.in_head > 0 {
+      self.inbuf.blit_to(self.inbuf, self.in_head, 0, held)
+    } else {
+      let mut cap = if self.inbuf.length() < 1024 { 1024 } else { self.inbuf.length() }
+      while cap < held + n {
+        cap = cap * 2
+      }
+      let nb = Bytes::new(cap)
+      self.inbuf.blit_to(nb, self.in_head, 0, held)
+      self.inbuf = nb
+    }
+    self.in_head = 0
+    self.in_len = held
+  }
+  src.blit_to(self.inbuf, at, self.in_len, n)
+  self.in_len = self.in_len + n
+  Ok(())
+}
+
+///| Take the next `self.need` bytes as one contiguous unit (`self.unit` at `self.unit_pos`),
+///| from gathered input first, then from `input[*pos..]`. Returns the new input position,
+///| or `-1 - new_pos` when the unit is not complete yet (everything available was gathered).
+fn ZstdStreamDecoder::take_unit(
+  self : ZstdStreamDecoder,
+  input : Bytes,
+  pos : Int,
+) -> Result[Int, ZstdError] {
+  let n = self.need
+  let held = self.in_len - self.in_head
+  let rem = input.length() - pos
+  if held == 0 && rem >= n {
+    self.unit = input
+    self.unit_pos = pos
+    self.consumed = self.consumed + n.to_int64()
+    return Ok(pos + n)
+  }
+  let want = if n > held { n - held } else { 0 }
+  let take = if want < rem { want } else { rem }
+  if take > 0 {
+    match self.gather(input, pos, take) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  if take < want {
+    return Ok(-1 - (pos + take))
+  }
+  self.unit = self.inbuf
+  self.unit_pos = self.in_head
+  self.in_head = self.in_head + n
+  self.consumed = self.consumed + n.to_int64()
+  Ok(pos + take)
+}
+
+///| Bytes the unit expected next needs, or 0 when any amount makes progress (skippable body).
+fn ZstdStreamDecoder::unit_ready(self : ZstdStreamDecoder) -> Bool {
+  let held = self.in_len - self.in_head
+  if self.stage == st_skip_body {
+    held > 0 || self.skip_left == 0L
+  } else {
+    held >= self.need
+  }
+}
+
+///| Make room for one more block of output, sliding the window down when the buffer is full.
+fn ZstdStreamDecoder::reserve_block(self : ZstdStreamDecoder) -> Unit {
+  let want = self.hist_len + self.block_max + wild_slack
+  if self.hist.length() < self.hist_cap {
+    // First block of a frame that needs a larger buffer than the one held.
+    let nb = Bytes::new(self.hist_cap)
+    self.hist = nb
+    self.hist_len = 0
+    self.emit = 0
+    self.frame_lo = 0
+  }
+  if want <= self.hist.length() {
+    return
+  }
+  // Keep the last `window` bytes of the frame (all of it if shorter): matches reach no further.
+  let in_frame = self.hist_len - self.frame_lo
+  let keep = if self.window < in_frame { self.window } else { in_frame }
+  let from = self.hist_len - keep
+  if keep > 0 && from > 0 {
+    self.hist.blit_to(self.hist, from, 0, keep)
+  }
+  self.hist_len = keep
+  self.emit = keep
+  self.frame_lo = 0
+}
+
+///| Apply the frame header just parsed: limits checked, buffer size chosen (not allocated).
+fn ZstdStreamDecoder::start_frame(self : ZstdStreamDecoder) -> Result[Unit, ZstdError] {
+  let h = self.h
+  if h.has_fcs && self.max_total_out >= 0L {
+    let rem = self.max_total_out - self.total_out
+    if h.fcs > rem.to_uint64() {
+      return Err(
+        ZstdError::LimitExceeded("Frame_Content_Size exceeds remaining max_output_bytes"),
+      )
+    }
+  }
+  self.window = h.window_size
+  self.block_max = h.block_max
+  // History plus room to slide into: one window more, or two blocks if that is larger.
+  let room = if self.window > 2 * self.block_max { self.window } else { 2 * self.block_max }
+  let mut cap = self.window.to_int64() + room.to_int64() + wild_slack.to_int64()
+  if h.has_fcs && h.fcs.to_int64() + wild_slack.to_int64() < cap {
+    // The whole frame fits: it never slides.
+    cap = h.fcs.to_int64() + wild_slack.to_int64()
+  }
+  if cap < (self.block_max + wild_slack).to_int64() {
+    cap = (self.block_max + wild_slack).to_int64()
+  }
+  if cap > max_container_bytes.to_int64() {
+    cap = max_container_bytes.to_int64()
+  }
+  self.hist_cap = cap.to_int()
+  if self.hist.length() >= self.hist_cap && self.hist.length() <= 2 * self.hist_cap + 65536 {
+    // Reuse the buffer of the previous frame.
+    self.hist_cap = self.hist.length()
+  }
+  self.hist_len = 0
+  self.emit = 0
+  self.frame_lo = 0
+  self.frame_out = 0L
+  self.core.reset_frame()
+  if h.has_checksum {
+    self.xxh.reset()
+  }
+  Ok(())
+}
+
+///| The frame just ended: account for it and expect the next one.
+fn ZstdStreamDecoder::end_frame(self : ZstdStreamDecoder, skippable : Bool) -> Unit {
+  self.infos.push(
+    ZstdFrameInfo::{
+      skippable: skippable,
+      compressed_size: self.consumed - self.frame_in_start,
+      content_size: if skippable { 0L } else { self.frame_out },
+      has_checksum: !skippable && self.h.has_checksum,
+    },
+  )
+  self.frames_done = self.frames_done + 1L
+  self.stage = st_magic
+  self.need = 4
+}
+
+///| Decode the unit just taken.
+fn ZstdStreamDecoder::step(self : ZstdStreamDecoder) -> Result[Unit, ZstdError] {
+  let u = self.unit
+  let p = self.unit_pos
+  if self.stage == st_magic {
+    self.frames_started = self.frames_started + 1L
+    if self.max_frames >= 0L && self.frames_started > self.max_frames {
+      return Err(ZstdError::LimitExceeded("frame count exceeded max_frames"))
+    }
+    self.frame_in_start = self.consumed - 4L
+    let magic = u.read_u32_le(p)
+    if magic >= skippable_magic_low && magic <= skippable_magic_high {
+      self.stage = st_skip_size
+      self.need = 4
+    } else if magic == zstd_magic {
+      self.stage = st_fhd
+      self.need = 1
+    } else {
+      return Err(ZstdError::InvalidMagic(magic))
+    }
+  } else if self.stage == st_skip_size {
+    self.skip_left = u.read_u32_le(p).to_int64()
+    self.stage = st_skip_body
+    self.need = 0
+  } else if self.stage == st_fhd {
+    self.fhd = u[p].to_int()
+    let rest = frame_header_len(self.fhd) - 1
+    if rest == 0 {
+      return self.parse_header(u, p)
+    }
+    self.stage = st_header
+    self.need = rest
+  } else if self.stage == st_header {
+    return self.parse_header(u, p)
+  } else if self.stage == st_block_header {
+    let bh = u[p].to_int() | (u[p + 1].to_int() << 8) | (u[p + 2].to_int() << 16)
+    self.last_block = (bh & 1) == 1
+    let block_type = (bh >> 1) & 3
+    let block_size = bh >> 3
+    if block_type == 3 {
+      return Err(ZstdError::InvalidBlockHeader("reserved block type 3"))
+    }
+    if block_size > self.block_max {
+      return Err(ZstdError::InvalidBlockHeader("block size exceeds block_max"))
+    }
+    self.block_type = block_type
+    self.block_size = block_size
+    self.stage = st_block_body
+    self.need = if block_type == 1 { 1 } else { block_size }
+    if self.need == 0 {
+      return self.step_block(u, p)
+    }
+  } else if self.stage == st_block_body {
+    return self.step_block(u, p)
+  } else if self.stage == st_checksum {
+    let expected = u.read_u32_le(p)
+    let actual = (self.xxh.digest() & 0xFFFFFFFFUL).to_int().to_uint()
+    if actual != expected {
+      return Err(ZstdError::ChecksumMismatch("xxHash64 content checksum mismatch"))
+    }
+    self.end_frame(false)
+  }
+  Ok(())
+}
+
+///| Parse the frame header: the descriptor byte kept in `fhd`, the rest (if any) at `u[p..]`.
+fn ZstdStreamDecoder::parse_header(
+  self : ZstdStreamDecoder,
+  u : Bytes,
+  p : Int,
+) -> Result[Unit, ZstdError] {
+  let rest = frame_header_len(self.fhd) - 1
+  let hb = Bytes::new(rest + 1)
+  hb[0] = self.fhd.to_byte()
+  if rest > 0 {
+    u.blit_to(hb, p, 1, rest)
+  }
+  match parse_frame_header(hb, 0, self.max_window, self.h) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match self.start_frame() {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  self.stage = st_block_header
+  self.need = 3
+  Ok(())
+}
+
+///| Decode a block body unit into the history buffer.
+fn ZstdStreamDecoder::step_block(
+  self : ZstdStreamDecoder,
+  u : Bytes,
+  p : Int,
+) -> Result[Unit, ZstdError] {
+  let block_size = self.block_size
+  self.reserve_block()
+  let start = self.hist_len
+  let mut budget = self.block_max
+  if self.max_total_out >= 0L {
+    let rem = self.max_total_out - self.total_out - (self.hist_len - self.emit).to_int64()
+    if rem < budget.to_int64() {
+      budget = rem.to_int()
+    }
+  }
+  let h = self.h
+  let mut fcs_bound = false
+  if h.has_fcs {
+    let rem = h.fcs.to_int64() - self.frame_out
+    if rem < budget.to_int64() {
+      budget = if rem < 0L { 0 } else { rem.to_int() }
+      fcs_bound = true
+    }
+  }
+  let end = if self.block_type == 0 || self.block_type == 1 {
+    if block_size > budget {
+      return Err(
+        if fcs_bound {
+          ZstdError::ContentSizeMismatch("decoded frame size does not match Frame_Content_Size")
+        } else {
+          ZstdError::LimitExceeded("decompressed output exceeded max_output_bytes")
+        },
+      )
+    }
+    if self.block_type == 0 {
+      u.blit_to(self.hist, p, start, block_size)
+    } else {
+      fill_bytes(self.hist, start, block_size, u[p].to_int())
+    }
+    start + block_size
+  } else {
+    match
+    decode_compressed_block(
+      self.core,
+      u,
+      p,
+      p + self.need,
+      self.block_max,
+      self.window,
+      self.hist,
+      start,
+      start + budget,
+      self.frame_lo,
+    ) {
+      Ok(e) => e
+      Err(LimitExceeded(_)) if fcs_bound =>
+      return Err(
+        ZstdError::ContentSizeMismatch("decoded frame size does not match Frame_Content_Size"),
+      )
+      Err(e) => return Err(e)
+    }
+  }
+  let n = end - start
+  if h.has_checksum && n > 0 {
+    self.xxh.update(self.hist, start, n)
+  }
+  self.hist_len = end
+  self.frame_out = self.frame_out + n.to_int64()
+  if !self.last_block {
+    self.stage = st_block_header
+    self.need = 3
+    return Ok(())
+  }
+  if h.has_fcs && self.frame_out.to_uint64() != h.fcs {
+    return Err(
+      ZstdError::ContentSizeMismatch("decoded frame size does not match Frame_Content_Size"),
+    )
+  }
+  if h.has_checksum {
+    self.stage = st_checksum
+    self.need = 4
+  } else {
+    self.end_frame(false)
+  }
+  Ok(())
 }
 
 ///| Take `input` and return what it decompresses to.
+///|
+///| `max_output` bounds what this call may produce: more is an error (`LimitExceeded`) and
+///| nothing further is decoded. With `chunk_limit > 0` the call returns at most that many bytes
+///| and pauses there: `has_more` says more output is ready, and calls with empty input hand it
+///| out; input not decoded yet is kept. With `chunk_limit <= 0` all the input given is decoded.
+///| After an error the decoder stays failed.
 pub fn ZstdStreamDecoder::decode(
   self : ZstdStreamDecoder,
   input : Bytes,
   max_output : Int,
   chunk_limit : Int,
 ) -> Result[ZstdDecodeOutput, ZstdError] {
-  let _ = (self, input, max_output, chunk_limit)
-  Err(ZstdError::LimitExceeded("unimplemented"))
+  match self.failed {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  match self.run(input, max_output, chunk_limit) {
+    Ok(r) => Ok(r)
+    Err(e) => {
+      self.failed = Some(e)
+      Err(e)
+    }
+  }
 }
 
-///| The stream so far ends exactly at a frame boundary with all output returned.
+///|
+fn ZstdStreamDecoder::run(
+  self : ZstdStreamDecoder,
+  input : Bytes,
+  max_output : Int,
+  chunk_limit : Int,
+) -> Result[ZstdDecodeOutput, ZstdError] {
+  if max_output < 0 {
+    return Err(ZstdError::LimitExceeded("negative max_output"))
+  }
+  self.total_in = self.total_in + input.length().to_int64()
+  let cap = if chunk_limit > 0 { chunk_limit } else { 2147483647 }
+  let mut out = Bytes::new(0)
+  let mut produced = 0
+  let mut pos = 0
+  let frames_before = self.frames_done
+  let mut stalled = false
+  while true {
+    // Hand out pending output first.
+    let pending = self.hist_len - self.emit
+    if pending > 0 {
+      let room = cap - produced
+      if room == 0 {
+        break
+      }
+      let n = if pending < room { pending } else { room }
+      if produced.to_int64() + n.to_int64() > max_output.to_int64() {
+        return Err(
+          ZstdError::LimitExceeded(
+            "more than " + max_output.to_string() + " bytes decompressed in one call",
+          ),
+        )
+      }
+      if produced + n > out.length() {
+        // Exactly what is pending when it all fits, else grow geometrically.
+        let mut want = produced + n
+        if out.length() > 0 && want < out.length() * 2 {
+          want = out.length() * 2
+        }
+        if want > cap {
+          want = cap
+        }
+        if want < produced + n {
+          want = produced + n
+        }
+        let nb = Bytes::new(want)
+        out.blit_to(nb, 0, 0, produced)
+        out = nb
+      }
+      self.hist.blit_to(out, self.emit, produced, n)
+      self.emit = self.emit + n
+      produced = produced + n
+      self.total_out = self.total_out + n.to_int64()
+      continue
+    }
+    // Nothing pending: take the next unit.
+    if self.stage == st_skip_body {
+      let held = self.in_len - self.in_head
+      if held > 0 && self.skip_left > 0L {
+        let k = if held.to_int64() < self.skip_left { held } else { self.skip_left.to_int() }
+        self.in_head = self.in_head + k
+        self.skip_left = self.skip_left - k.to_int64()
+        self.consumed = self.consumed + k.to_int64()
+      }
+      let rem = input.length() - pos
+      if rem > 0 && self.skip_left > 0L {
+        let k = if rem.to_int64() < self.skip_left { rem } else { self.skip_left.to_int() }
+        pos = pos + k
+        self.skip_left = self.skip_left - k.to_int64()
+        self.consumed = self.consumed + k.to_int64()
+      }
+      if self.skip_left > 0L {
+        break
+      }
+      self.end_frame(true)
+      continue
+    }
+    if produced >= cap {
+      break
+    }
+    match self.take_unit(input, pos) {
+      Ok(np) =>
+      if np < 0 {
+        pos = -1 - np
+        stalled = true
+        break
+      } else {
+        pos = np
+      }
+      Err(e) => return Err(e)
+    }
+    match self.step() {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  // Paused with input left over: keep it for the next calls.
+  if !stalled && pos < input.length() {
+    match self.gather(input, pos, input.length() - pos) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  if produced > 0 || input.length() > 0 || self.frames_done != frames_before {
+    self.whole = self.at_frame_boundary()
+  }
+  let has_more = self.hist_len > self.emit || self.unit_ready()
+  let data = if produced == out.length() { out } else { out.slice(0, produced) }
+  Ok(ZstdDecodeOutput::{ data: data, has_more: has_more, whole: self.whole })
+}
+
+///| The stream so far ends exactly at a frame boundary with all output returned (a fresh
+///| decoder is at one).
 pub fn ZstdStreamDecoder::at_frame_boundary(self : ZstdStreamDecoder) -> Bool {
-  let _ = self
-  false
+  self.failed.is_none() &&
+  self.stage == st_magic &&
+  self.in_len == self.in_head &&
+  self.hist_len == self.emit
 }
 
-///| Check that the stream ended cleanly.
+///| Check that the stream ended cleanly: at least one frame, the last one complete and all of
+///| its output returned. Errors with `UnexpectedEof` otherwise (or the error the decoder
+///| failed with).
 pub fn ZstdStreamDecoder::finish(self : ZstdStreamDecoder) -> Result[Unit, ZstdError] {
-  let _ = self
-  Err(ZstdError::LimitExceeded("unimplemented"))
+  match self.failed {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if self.frames_done == 0L && self.frames_started == 0L && self.in_len == self.in_head {
+    return Err(ZstdError::UnexpectedEof("no zstd frame"))
+  }
+  if !self.at_frame_boundary() {
+    return Err(
+      ZstdError::UnexpectedEof(
+        if self.hist_len > self.emit {
+          "decompressed output not drained"
+        } else {
+          "stream ends inside a frame"
+        },
+      ),
+    )
+  }
+  Ok(())
 }
 
 ///| Frames completed since the last call, in stream order.
 pub fn ZstdStreamDecoder::take_frame_infos(self : ZstdStreamDecoder) -> Array[ZstdFrameInfo] {
-  let _ = self
-  []
+  let out = self.infos
+  self.infos = []
+  out
 }
 
-///| Compressed bytes taken so far.
+///| Compressed bytes given to `decode` so far.
 pub fn ZstdStreamDecoder::total_in(self : ZstdStreamDecoder) -> Int64 {
-  let _ = self
-  0L
+  self.total_in
 }
 
 ///| Decompressed bytes returned so far.
 pub fn ZstdStreamDecoder::total_out(self : ZstdStreamDecoder) -> Int64 {
-  let _ = self
-  0L
+  self.total_out
 }
 
-///| Bytes the decoder holds allocated for history and buffered input.
+///| Bytes the decoder holds allocated for history, buffered input and tables.
 pub fn ZstdStreamDecoder::retained_bytes(self : ZstdStreamDecoder) -> Int {
-  let _ = self
-  0
+  self.hist.length() + self.inbuf.length() + self.core.retained_bytes()
 }
