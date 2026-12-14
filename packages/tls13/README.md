@@ -7,7 +7,7 @@ Built on the in-repo `crypto` (P-256/P-384 ECDH/ECDSA, RSA-PSS and PKCS#1 v1.5 v
 ## Features
 
 - **Cipher suites**: `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`.
-- **Key exchange**: hybrid `X25519MLKEM768` (`0x11EC`, RFC 10024, from `mlkem768`), `x25519` and `secp256r1`, including **HelloRetryRequest** (group switch, cookie echo, `message_hash` transcript folding, one retry at most, suite/group consistency checks).
+- **Key exchange**: hybrid `X25519MLKEM768` (`0x11EC`, RFC 10024; ML-KEM-768 through `crypto_accel`'s native kernel, the `mlkem768` package on Wasm32, byte-identical), `x25519` and `secp256r1`, including **HelloRetryRequest** (group switch, cookie echo, `message_hash` transcript folding, one retry at most, suite/group consistency checks).
 - **Post-quantum by default**: `ClientConfig::new` advertises `supported_groups` `[0x11EC, 0x001D, 0x0017]` and sends one 1,216-byte `X25519MLKEM768` key share built from `ClientEntropy.mlkem_seed` (64 bytes) and `x25519_secret`. A server that selects `0x11EC` answers with a 1,120-byte share and the 64-byte combined secret feeds the key schedule. A classic server answers with a HelloRetryRequest for `x25519` and the client retries with an X25519 share. The hybrid private key is zeroized once the ServerHello or HelloRetryRequest has been processed and on any failure. Set `supported_groups` and `key_share_groups` to `[group_x25519]` for a classic-only client, which needs no `mlkem_seed`. `interop/run.sh` checks the default, HelloRetryRequest and classic-only paths against a Go 1.24+ `crypto/tls` server, plus P-384 chains ("P-384 root -> P-384 intermediate -> P-384 or P-256 leaf", "RSA root -> P-384 intermediate -> P-384 leaf") verified in pure Pion against a single CA anchor and their rejections.
 - **Full handshake**: ClientHello (SNI, ALPN, `supported_versions`, `signature_algorithms`, `key_share`, …) → ServerHello → handshake secrets → EncryptedExtensions (ALPN, `record_size_limit`, unsolicited-extension rejection) → Certificate → **certificate verification effect** → CertificateVerify → server Finished → application secrets → client Finished.
 - **CertificateVerify**: `ed25519`, `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384` (v0.2.1, advertised by `ClientConfig::new`), `rsa_pss_rsae_sha256/384/512` (the signature proves possession of the leaf key; scheme/key mismatches are `illegal_parameter`).
@@ -294,6 +294,11 @@ context hash the empty string. The output length can be 0–8160 bytes for
 SHA-256 or 0–12240 bytes for SHA-384. Calls fail before handshake completion
 and after `close()`, which erases the exporter master secret.
 
+## Migrating to 0.6.3
+
+No API change. The X25519MLKEM768 key share uses `crypto_accel::mlkem768_*` (same bytes as
+`mlkem768`), which needs `crypto_accel` 0.1.5.
+
 ## Migrating to 0.6.2
 
 `ClientConfig`, `ServerConfig`, `VerifyChainEffect` and `HandshakeInfo` gained fields
@@ -357,20 +362,21 @@ commands through the same combined Wasm32 entry point.
 `sh packages/tls13/bench/run_bench.sh` (`CPU=<n>` pins every run) compares Pion
 (`TlsClient` <-> `TlsServer`, `QuicTlsClient` <-> `QuicTlsServer`) with rustls 0.23.49
 (aws-lc-rs) and Go `crypto/tls`, all `--release`, client and server in one process over
-memory, Ed25519 leaf pinned by SHA-256. Last run, 2026-12-14, one pinned core of an AMD
-Ryzen 7 PRO 8845HS (shared host, load ~12), 1 warmup + 9 interleaved rounds, identical
-stdout SHA-256:
+memory, Ed25519 leaf pinned by SHA-256. Last run (0.6.3), 2026-12-14, one pinned core of an idle
+AMD EPYC 9B45 VM, Rust with fat LTO, 1 warmup + 9 interleaved rounds, identical stdout
+SHA-256, 0.6.2 in the same rounds:
 
-| Workload | Pion | rustls | Pion vs rustls | Go |
+| Workload | Pion 0.6.3 | Pion 0.6.2 | rustls | 0.6.3 vs rustls |
 | --- | ---: | ---: | ---: | ---: |
-| Full handshake X25519 + Ed25519 + 4 B ping | 234 µs | 154 µs | 0.66× | 324 µs |
-| Full handshake X25519MLKEM768 | 612 µs | 202 µs | 0.33× | — |
-| QUIC v1 TLS handshake | 246 µs | 177 µs | 0.72× | — |
-| 256 MiB as 16 KiB records, AES-128-GCM | 2,262 MB/s | 2,715 MB/s | 0.83× | 2,065 MB/s |
-| 256 MiB as 16 KiB records, ChaCha20-Poly1305 | 771 MB/s | 1,119 MB/s | 0.69× | — |
+| Full handshake X25519 + Ed25519 + 4 B ping | 185 µs | 194 µs | 112 µs | 0.61× |
+| Full handshake X25519MLKEM768 | 273 µs | 519 µs | 158 µs | 0.58× |
+| QUIC v1 TLS handshake | 175 µs | 183 µs | 120 µs | 0.68× |
+| 256 MiB as 16 KiB records, AES-128-GCM | 2,603 MB/s | 2,601 MB/s | 4,245 MB/s | 0.61× |
+| 256 MiB as 16 KiB records, ChaCha20-Poly1305 | 1,265 MB/s | 788 MB/s | 1,126 MB/s | 1.12× |
 
-Pion is behind on every row. The hybrid handshake runs ML-KEM-768 in pure Pion. Details,
-history and the profile breakdown are in [BENCHMARKS.md](BENCHMARKS.md).
+ChaCha20-Poly1305 records are now ahead of rustls; the other rows are behind. Details and
+history: [BENCHMARKS.md](../../BENCHMARKS.md#tls13-v063-ml-kem-768-and-chacha20-poly1305-on-crypto_accel-015)
+and the profile breakdown in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Limits
 

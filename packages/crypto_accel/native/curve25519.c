@@ -1,12 +1,16 @@
 /* Curve25519 / Edwards25519 kernels for crypto_accel: radix-2^51 field arithmetic with
  * 64x64->128-bit multiplies, the RFC 7748 X25519 Montgomery ladder, a constant-time
  * fixed-base comb with signed radix-16 digits (ref10 layout) and a variable-time
- * sliding-window double-scalar multiplication for Ed25519 verification.
+ * double-scalar multiplication for Ed25519 verification (width-5 NAF of k against the
+ * multiples of -A, or width-7 for a prepared key; width-8 NAF of S against a static table).
+ *
+ * Scalars modulo L use signed 21-bit limbs (the ref10 layout) with constant-time folding.
  *
  * Stateless: every function works on caller-provided buffers. Secret-dependent work
  * (ladder, fixed-base comb, scalar reduction) uses no secret-dependent branches or
  * memory indices. Only `pion_crypto_accel_ed25519_verify` is variable time, and it
- * handles public values only. Hashing (SHA-512) stays in Pion. */
+ * handles public values only. SHA-512 comes from sha512.c, so a signature or a
+ * verification is one call. */
 #include <stdint.h>
 #include <string.h>
 
@@ -559,39 +563,90 @@ static const int64_t ed_l[32] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
 };
 
-/* Reduce a 64-limb little-endian integer (8-bit limbs, possibly with larger values) mod L.
- * Same algorithm as the portable Pion `sc_mod_l` (TweetNaCl `modL`), no data-dependent branches. */
-static void sc_mod_l(uint8_t r[32], int64_t x[64]) {
-    int64_t carry;
-    int i, j;
-    for (i = 63; i >= 32; --i) {
-        carry = 0;
-        for (j = i - 32; j < i - 12; ++j) {
-            x[j] += carry - 16 * x[i] * ed_l[j - (i - 32)];
-            carry = (x[j] + 128) >> 8;
-            x[j] -= carry * 256;
-        }
-        x[j] += carry;
-        x[i] = 0;
-    }
-    carry = 0;
-    for (j = 0; j < 32; ++j) {
-        x[j] += carry - (x[31] >> 4) * ed_l[j];
-        carry = x[j] >> 8;
-        x[j] &= 255;
-    }
-    for (j = 0; j < 32; ++j) x[j] -= carry * ed_l[j];
-    for (i = 0; i < 32; ++i) {
-        x[i + 1] += x[i] >> 8;
-        r[i] = (uint8_t)(x[i] & 255);
+/* Scalar arithmetic modulo L = 2^252 + 27742317777372353535851937790883648493 on signed
+ * 21-bit limbs (the ref10 layout): 2^252 = sum sc_fold[k] 2^(21k) mod L. Constant time. */
+static const int64_t sc_fold[6] = {666643, 470296, 654183, -997805, 136657, -683901};
+
+/* bits [start, start + n) of a little-endian string of len bytes, n <= 29 */
+static int64_t sc_bits(const uint8_t *p, size_t len, unsigned start, unsigned n) {
+    uint64_t v = 0;
+    unsigned byte = start / 8;
+    for (unsigned i = 0; i < 5 && byte + i < len; ++i) v |= (uint64_t)p[byte + i] << (8 * i);
+    return (int64_t)((v >> (start % 8)) & ((1ULL << n) - 1));
+}
+
+static void sc_fold_limb(int64_t *s, int i) {
+    for (int k = 0; k < 6; ++k) s[i - 12 + k] += s[i] * sc_fold[k];
+    s[i] = 0;
+}
+
+/* Centered carry from limb i to i + 1: s[i] in [-2^20, 2^20). */
+static void sc_carry_c(int64_t *s, int i) {
+    int64_t c = (s[i] + ((int64_t)1 << 20)) >> 21;
+    s[i + 1] += c;
+    s[i] -= c * ((int64_t)1 << 21);
+}
+
+/* Floor carry: s[i] in [0, 2^21). */
+static void sc_carry_f(int64_t *s, int i) {
+    int64_t c = s[i] >> 21;
+    s[i + 1] += c;
+    s[i] -= c * ((int64_t)1 << 21);
+}
+
+/* 24 limbs (limbs 0..22 below ~2^55 in magnitude) -> canonical 32 bytes. */
+static void sc_reduce_limbs(uint8_t out[32], int64_t s[25]) {
+    for (int i = 0; i < 23; ++i) sc_carry_c(s, i);
+    s[24] = 0;
+    for (int i = 23; i >= 18; --i) sc_fold_limb(s, i);
+    for (int i = 6; i < 17; ++i) sc_carry_c(s, i);
+    for (int i = 17; i >= 12; --i) sc_fold_limb(s, i);
+    for (int i = 0; i < 12; ++i) sc_carry_c(s, i);
+    sc_fold_limb(s, 12);
+    for (int i = 0; i < 12; ++i) sc_carry_f(s, i);
+    sc_fold_limb(s, 12);
+    for (int i = 0; i < 11; ++i) sc_carry_f(s, i);
+    for (int b = 0; b < 32; ++b) {
+        unsigned bit = 8u * (unsigned)b;
+        unsigned i = bit / 21, sh = bit % 21;
+        uint64_t v = (uint64_t)s[i] >> sh;
+        if (i + 1 < 12) v |= (uint64_t)s[i + 1] << (21 - sh);
+        out[b] = (uint8_t)v;
     }
 }
 
+/* out = h mod L for a 64-byte little-endian h. */
+static void sc_reduce64_fast(uint8_t out[32], const uint8_t h[64]) {
+    int64_t s[25];
+    for (int i = 0; i < 23; ++i) s[i] = sc_bits(h, 64, 21u * (unsigned)i, 21);
+    s[23] = sc_bits(h, 64, 483, 29);
+    sc_reduce_limbs(out, s);
+    wipe(s, sizeof s);
+}
+
+/* out = (a b + c) mod L for 32-byte little-endian a, b, c (each below 2^256). */
+static void sc_muladd_fast(uint8_t out[32], const uint8_t a[32], const uint8_t b[32], const uint8_t c[32]) {
+    int64_t A[12], B[12], s[25];
+    for (int i = 0; i < 11; ++i) {
+        A[i] = sc_bits(a, 32, 21u * (unsigned)i, 21);
+        B[i] = sc_bits(b, 32, 21u * (unsigned)i, 21);
+        s[i] = sc_bits(c, 32, 21u * (unsigned)i, 21);
+    }
+    A[11] = sc_bits(a, 32, 231, 25);
+    B[11] = sc_bits(b, 32, 231, 25);
+    s[11] = sc_bits(c, 32, 231, 25);
+    for (int i = 12; i < 25; ++i) s[i] = 0;
+    for (int i = 0; i < 12; ++i) {
+        for (int j = 0; j < 12; ++j) s[i + j] += A[i] * B[j];
+    }
+    sc_reduce_limbs(out, s);
+    wipe(A, sizeof A);
+    wipe(B, sizeof B);
+    wipe(s, sizeof s);
+}
+
 static void sc_reduce64(uint8_t r[32], const uint8_t h[64]) {
-    int64_t x[64];
-    for (int i = 0; i < 64; ++i) x[i] = h[i];
-    sc_mod_l(r, x);
-    wipe(x, sizeof x);
+    sc_reduce64_fast(r, h);
 }
 
 /* RFC 8032 §5.1.6 steps 2–3: r = SHA-512(prefix || M) mod L, R = [r]B. */
@@ -604,16 +659,7 @@ void pion_crypto_accel_ed25519_nonce(uint8_t big_r[32], uint8_t r[32], const uin
 void pion_crypto_accel_ed25519_scalar(uint8_t s[32], const uint8_t k_digest[64], const uint8_t a[32], const uint8_t r[32]) {
     uint8_t k[32];
     sc_reduce64(k, k_digest);
-    int64_t x[64];
-    for (int i = 0; i < 64; ++i) x[i] = 0;
-    for (int i = 0; i < 32; ++i) x[i] = r[i];
-    for (int i = 0; i < 32; ++i) {
-        for (int j = 0; j < 32; ++j) {
-            x[i + j] += (int64_t)k[i] * (int64_t)a[j];
-        }
-    }
-    sc_mod_l(s, x);
-    wipe(x, sizeof x);
+    sc_muladd_fast(s, k, a, r);
     wipe(k, sizeof k);
 }
 
@@ -675,89 +721,107 @@ static int ge_frombytes_strict(ge_p3 *h, const uint8_t s[32]) {
     return 0;
 }
 
-static void slide(int8_t r[256], const uint8_t a[32]) {
-    for (int i = 0; i < 256; ++i) r[i] = (int8_t)(1 & (a[i >> 3] >> (i & 7)));
-    for (int i = 0; i < 256; ++i) {
-        if (!r[i]) continue;
-        for (int b = 1; b <= 6 && i + b < 256; ++b) {
-            if (!r[i + b]) continue;
-            if (r[i] + (r[i + b] << b) <= 15) {
-                r[i] = (int8_t)(r[i] + (r[i + b] << b));
-                r[i + b] = 0;
-            } else if (r[i] - (r[i + b] << b) >= -15) {
-                r[i] = (int8_t)(r[i] - (r[i + b] << b));
-                for (int k = i + b; k < 256; ++k) {
-                    if (!r[k]) {
-                        r[k] = 1;
-                        break;
-                    }
-                    r[k] = 0;
-                }
-            } else {
-                break;
-            }
+/* Width-w non-adjacent form of a scalar below 2^255 (curve25519-dalek's
+ * `non_adjacent_form`): naf[i] is zero or odd with |naf[i]| < 2^(w-1), and nonzero digits
+ * are at least w apart. Variable time: public scalars only. */
+static void wnaf(int8_t naf[256], const uint8_t s[32], int w) {
+    uint64_t x[5];
+    for (int i = 0; i < 4; ++i) x[i] = load64_le(s + 8 * i);
+    x[4] = 0;
+    memset(naf, 0, 256);
+    const uint64_t width = (uint64_t)1 << w, mask = width - 1;
+    uint64_t carry = 0;
+    int pos = 0;
+    while (pos < 256) {
+        int idx = pos / 64, bit = pos % 64;
+        uint64_t buf = bit < 64 - w ? x[idx] >> bit : (x[idx] >> bit) | (x[idx + 1] << (64 - bit));
+        uint64_t window = carry + (buf & mask);
+        if ((window & 1) == 0) {
+            pos += 1;
+            continue;
         }
+        if (window < width / 2) {
+            carry = 0;
+            naf[pos] = (int8_t)window;
+        } else {
+            carry = 1;
+            naf[pos] = (int8_t)((int64_t)window - (int64_t)width);
+        }
+        pos += w;
     }
 }
 
-/* r = a * A + b * B (variable time; public inputs only). */
-static void ge_double_scalarmult_vartime(ge_p2 *r, const uint8_t a[32], const ge_p3 *A, const uint8_t b[32]) {
-    int8_t aslide[256], bslide[256];
-    ge_cached Ai[8];
+/* Width of the NAF of k against the cached multiples of -A: 8 odd multiples per call, 32 for
+ * a prepared verifying key (built once). */
+#define ED_AW_CALL 5
+#define ED_AW_KEY 7
+
+/* Ai[i] = (2i + 1) * P for i < n. */
+static void ge_odd_multiples(ge_cached *Ai, int n, const ge_p3 *P) {
     ge_p1p1 t;
-    ge_p3 u, A2;
-    slide(aslide, a);
-    slide(bslide, b);
-    ge_p3_to_cached(&Ai[0], A);
-    ge_p3_dbl(&t, A);
-    ge_p1p1_to_p3(&A2, &t);
-    for (int i = 0; i < 7; ++i) {
-        ge_add(&t, &A2, &Ai[i]);
+    ge_p3 u, P2;
+    ge_p3_to_cached(&Ai[0], P);
+    ge_p3_dbl(&t, P);
+    ge_p1p1_to_p3(&P2, &t);
+    for (int i = 0; i + 1 < n; ++i) {
+        ge_add(&t, &P2, &Ai[i]);
         ge_p1p1_to_p3(&u, &t);
         ge_p3_to_cached(&Ai[i + 1], &u);
     }
+}
+
+/* r = k * P + s * B with P given by its odd multiples Ai (width aw) and B by ed_bi8
+ * (width 8). Variable time; public inputs only. */
+static void ge_double_scalarmult_vartime(ge_p2 *r, const uint8_t k[32], const ge_cached *Ai, int aw, const uint8_t s[32]) {
+    int8_t knaf[256], snaf[256];
+    ge_p1p1 t;
+    ge_p3 u;
+    wnaf(knaf, k, aw);
+    wnaf(snaf, s, 8);
     fe_0(r->X);
     fe_1(r->Y);
     fe_1(r->Z);
     int i = 255;
-    while (i >= 0 && !aslide[i] && !bslide[i]) --i;
+    while (i >= 0 && !knaf[i] && !snaf[i]) --i;
     for (; i >= 0; --i) {
         ge_p2_dbl(&t, r);
-        if (aslide[i] > 0) {
+        if (knaf[i] > 0) {
             ge_p1p1_to_p3(&u, &t);
-            ge_add(&t, &u, &Ai[aslide[i] / 2]);
-        } else if (aslide[i] < 0) {
+            ge_add(&t, &u, &Ai[knaf[i] / 2]);
+        } else if (knaf[i] < 0) {
             ge_p1p1_to_p3(&u, &t);
-            ge_sub(&t, &u, &Ai[(-aslide[i]) / 2]);
+            ge_sub(&t, &u, &Ai[(-knaf[i]) / 2]);
         }
-        if (bslide[i] > 0) {
+        if (snaf[i] > 0) {
             ge_p1p1_to_p3(&u, &t);
-            ge_madd(&t, &u, &ed_bi[bslide[i] / 2]);
-        } else if (bslide[i] < 0) {
+            ge_madd(&t, &u, &ed_bi8[snaf[i] / 2]);
+        } else if (snaf[i] < 0) {
             ge_p1p1_to_p3(&u, &t);
-            ge_msub(&t, &u, &ed_bi[(-bslide[i]) / 2]);
+            ge_msub(&t, &u, &ed_bi8[(-snaf[i]) / 2]);
         }
         ge_p1p1_to_p2(r, &t);
     }
 }
 
-/* Strict RFC 8032 check of [S]B == R + [k]A with k = SHA-512(R || A || M) mod L.
- * `s` must already be canonical (< L). Returns 0 when the signature verifies,
- * 1 for a non-canonical point, 2 for an off-curve point, 3 for a small-order point
- * and 4 for a mismatch. */
-int32_t pion_crypto_accel_ed25519_verify(const uint8_t public_key[32], const uint8_t sig_r[32], const uint8_t k_digest[64], const uint8_t s[32]) {
-    ge_p3 A, R;
-    int rc = ge_frombytes_strict(&A, public_key);
+/* Whether the little-endian scalar s is below L (public). */
+static int sc_is_canonical(const uint8_t s[32]) {
+    for (int i = 31; i >= 0; --i) {
+        if (s[i] != (uint8_t)ed_l[i]) return s[i] < (uint8_t)ed_l[i];
+    }
+    return 0;
+}
+
+void pion_crypto_accel_sha512_3(uint8_t out[64], const uint8_t *a, size_t alen, const uint8_t *b, size_t blen,
+                                const uint8_t *c, size_t clen);
+
+/* [S]B == R + [k]A with -A given by its odd multiples: 0 or the strict-decoding / mismatch code
+ * of R. `s` canonical, `k` reduced. */
+static int ed_verify_core(const ge_cached *negA, int aw, const uint8_t sig_r[32], const uint8_t k[32], const uint8_t s[32]) {
+    ge_p3 R;
+    int rc = ge_frombytes_strict(&R, sig_r);
     if (rc != 0) return rc;
-    rc = ge_frombytes_strict(&R, sig_r);
-    if (rc != 0) return rc;
-    uint8_t k[32];
-    sc_reduce64(k, k_digest);
-    /* -A */
-    fe_neg(A.X, A.X);
-    fe_neg(A.T, A.T);
     ge_p2 check;
-    ge_double_scalarmult_vartime(&check, k, &A, s);
+    ge_double_scalarmult_vartime(&check, k, negA, aw, s);
     /* Projective comparison with R (Z = 1): X == R.x * Z and Y == R.y * Z. */
     fe51 t, d;
     fe_mul(t, R.X, check.Z);
@@ -767,6 +831,94 @@ int32_t pion_crypto_accel_ed25519_verify(const uint8_t public_key[32], const uin
     fe_sub(d, check.Y, t);
     if (!fe_iszero(d)) return 4;
     return 0;
+}
+
+/* Strict RFC 8032 check of [S]B == R + [k]A with k = SHA-512(R || A || M) mod L.
+ * `s` must already be canonical (< L). Returns 0 when the signature verifies,
+ * 1 for a non-canonical point, 2 for an off-curve point, 3 for a small-order point
+ * and 4 for a mismatch. */
+int32_t pion_crypto_accel_ed25519_verify(const uint8_t public_key[32], const uint8_t sig_r[32], const uint8_t k_digest[64], const uint8_t s[32]) {
+    ge_p3 A;
+    int rc = ge_frombytes_strict(&A, public_key);
+    if (rc != 0) return rc;
+    uint8_t k[32];
+    sc_reduce64(k, k_digest);
+    fe_neg(A.X, A.X);
+    fe_neg(A.T, A.T);
+    ge_cached negA[1 << (ED_AW_CALL - 2)];
+    ge_odd_multiples(negA, 1 << (ED_AW_CALL - 2), &A);
+    return ed_verify_core(negA, ED_AW_CALL, sig_r, k, s);
+}
+
+/* The whole strict verification of a 64-byte signature over msg[0..len): S canonical (code 5
+ * otherwise), A and R strictly decoded, k = SHA-512(R || A || M) mod L, [S]B == R + [k]A. */
+int32_t pion_crypto_accel_ed25519_verify_msg(const uint8_t public_key[32], const uint8_t sig[64], const uint8_t *msg, int32_t len) {
+    if (!public_key || !sig || len < 0 || (len > 0 && !msg)) return 4;
+    if (!sc_is_canonical(sig + 32)) return 5;
+    ge_p3 A;
+    int rc = ge_frombytes_strict(&A, public_key);
+    if (rc != 0) return rc;
+    uint8_t digest[64], k[32];
+    pion_crypto_accel_sha512_3(digest, sig, 32, public_key, 32, msg, len > 0 ? (size_t)len : 0);
+    sc_reduce64(k, digest);
+    fe_neg(A.X, A.X);
+    fe_neg(A.T, A.T);
+    ge_cached negA[1 << (ED_AW_CALL - 2)];
+    ge_odd_multiples(negA, 1 << (ED_AW_CALL - 2), &A);
+    return ed_verify_core(negA, ED_AW_CALL, sig, k, sig + 32);
+}
+
+/* A prepared verifying key: the odd multiples of -A for a width-7 NAF (32 cached points). */
+#define ED_VK_POINTS (1 << (ED_AW_KEY - 2))
+
+int32_t pion_crypto_accel_ed25519_vk_size(void) {
+    return (int32_t)(ED_VK_POINTS * sizeof(ge_cached));
+}
+
+/* Decode the public key strictly (codes 1-3 as verification) and fill `vk`
+ * (pion_crypto_accel_ed25519_vk_size() bytes). */
+int32_t pion_crypto_accel_ed25519_vk_prepare(uint8_t *vk, const uint8_t public_key[32]) {
+    if (!vk || !public_key) return 2;
+    ge_p3 A;
+    int rc = ge_frombytes_strict(&A, public_key);
+    if (rc != 0) return rc;
+    fe_neg(A.X, A.X);
+    fe_neg(A.T, A.T);
+    ge_cached negA[ED_VK_POINTS];
+    ge_odd_multiples(negA, ED_VK_POINTS, &A);
+    memcpy(vk, negA, sizeof negA);
+    return 0;
+}
+
+/* `pion_crypto_accel_ed25519_verify_msg` for a key prepared by `vk_prepare` from `public_key`. */
+int32_t pion_crypto_accel_ed25519_vk_verify(const uint8_t *vk, const uint8_t public_key[32], const uint8_t sig[64], const uint8_t *msg, int32_t len) {
+    if (!vk || !public_key || !sig || len < 0 || (len > 0 && !msg)) return 4;
+    if (!sc_is_canonical(sig + 32)) return 5;
+    uint8_t digest[64], k[32];
+    pion_crypto_accel_sha512_3(digest, sig, 32, public_key, 32, msg, len > 0 ? (size_t)len : 0);
+    sc_reduce64(k, digest);
+    ge_cached negA[ED_VK_POINTS];
+    memcpy(negA, vk, sizeof negA);
+    return ed_verify_core(negA, ED_AW_KEY, sig, k, sig + 32);
+}
+
+/* RFC 8032 §5.1.6 signature with an expanded key (clamped scalar a = expanded[0..32), prefix
+ * = expanded[32..64)) and its public key: r = SHA-512(prefix || M) mod L, R = [r]B,
+ * S = (r + SHA-512(R || A || M) a) mod L. */
+void pion_crypto_accel_ed25519_sign_expanded(uint8_t sig[64], const uint8_t expanded[64], const uint8_t public_key[32], const uint8_t *msg, int32_t len) {
+    if (!sig) return;
+    if (!expanded || !public_key || (len > 0 && !msg)) {
+        wipe(sig, 64);
+        return;
+    }
+    size_t n = len > 0 ? (size_t)len : 0;
+    uint8_t digest[64], r[32];
+    pion_crypto_accel_sha512_3(digest, expanded + 32, 32, msg, n, NULL, 0);
+    pion_crypto_accel_ed25519_nonce(sig, r, digest);
+    pion_crypto_accel_sha512_3(digest, sig, 32, public_key, 32, msg, n);
+    pion_crypto_accel_ed25519_scalar(sig + 32, digest, expanded, r);
+    wipe(digest, sizeof digest);
+    wipe(r, sizeof r);
 }
 
 int32_t pion_crypto_accel_curve25519_available(void) {
@@ -802,6 +954,29 @@ void pion_crypto_accel_ed25519_scalar(uint8_t s[32], const uint8_t k_digest[64],
 int32_t pion_crypto_accel_ed25519_verify(const uint8_t public_key[32], const uint8_t sig_r[32], const uint8_t k_digest[64], const uint8_t s[32]) {
     (void)public_key; (void)sig_r; (void)k_digest; (void)s;
     return 4;
+}
+
+int32_t pion_crypto_accel_ed25519_verify_msg(const uint8_t public_key[32], const uint8_t sig[64], const uint8_t *msg, int32_t len) {
+    (void)public_key; (void)sig; (void)msg; (void)len;
+    return 4;
+}
+
+int32_t pion_crypto_accel_ed25519_vk_size(void) {
+    return 0;
+}
+
+int32_t pion_crypto_accel_ed25519_vk_prepare(uint8_t *vk, const uint8_t public_key[32]) {
+    (void)vk; (void)public_key;
+    return 4;
+}
+
+int32_t pion_crypto_accel_ed25519_vk_verify(const uint8_t *vk, const uint8_t public_key[32], const uint8_t sig[64], const uint8_t *msg, int32_t len) {
+    (void)vk; (void)public_key; (void)sig; (void)msg; (void)len;
+    return 4;
+}
+
+void pion_crypto_accel_ed25519_sign_expanded(uint8_t sig[64], const uint8_t expanded[64], const uint8_t public_key[32], const uint8_t *msg, int32_t len) {
+    (void)sig; (void)expanded; (void)public_key; (void)msg; (void)len;
 }
 
 #endif

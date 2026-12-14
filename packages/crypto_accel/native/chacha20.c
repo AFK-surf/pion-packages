@@ -1,6 +1,9 @@
-/* RFC 8439 ChaCha20-Poly1305 for crypto_accel: ChaCha20 with AVX2 (four blocks per
- * iteration, two per register) when the CPU has it and portable C otherwise; Poly1305 with
- * 64x64->128-bit multiplies. Stateless one-shot seal / open over caller buffers. */
+/* RFC 8439 ChaCha20-Poly1305 for crypto_accel. ChaCha20: AVX-512F (sixteen word-sliced
+ * blocks per iteration), AVX2 (eight word-sliced blocks, then two-block rows), SSSE3 (four
+ * word-sliced blocks) on x86-64, NEON (four word-sliced blocks) on AArch64, portable C
+ * otherwise. Poly1305: four interleaved radix-2^26 accumulators on AVX2 for long inputs,
+ * 64x64->128-bit products otherwise. CPU features are detected once per process.
+ * Stateless one-shot seal / open over caller buffers. */
 #include <stdint.h>
 #include <string.h>
 
@@ -26,6 +29,13 @@
 #include <cpuid.h>
 #define CHACHA_AVX2 1
 #define AVX2_TARGET __attribute__((target("avx2")))
+#define AVX512_TARGET __attribute__((target("avx512f")))
+#define SSSE3_TARGET __attribute__((target("ssse3")))
+#endif
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
+#include <arm_neon.h>
+#define CHACHA_NEON 1
 #endif
 
 typedef unsigned __int128 u128;
@@ -50,6 +60,16 @@ static inline void st64(uint8_t *p, uint64_t v) {
 static void erase(void *p, size_t n) {
     volatile uint8_t *v = (volatile uint8_t *)p;
     while (n--) *v++ = 0;
+}
+
+/* `erase` for the larger SIMD working arrays: memset kept by a compiler barrier. */
+static void erase_block(void *p, size_t n) {
+#if defined(__GNUC__) || defined(__clang__)
+    memset(p, 0, n);
+    __asm__ volatile("" : : "r"(p) : "memory");
+#else
+    erase(p, n);
+#endif
 }
 
 /* ------------------------------------------------------------- ChaCha20 */
@@ -145,6 +165,7 @@ static AVX2_TARGET size_t chacha_xor_avx2(uint32_t st[16], uint8_t *buf, size_t 
     const __m256i inc23 = _mm256_setr_epi32(2, 0, 0, 0, 3, 0, 0, 0);
     const __m256i four = _mm256_setr_epi32(4, 0, 0, 0, 4, 0, 0, 0);
     __m256i dctr = d_base;
+    __m256i out[8];
     size_t done = 0;
     while (n - done >= 256) {
         __m256i d1 = _mm256_add_epi32(dctr, inc01), d2 = _mm256_add_epi32(dctr, inc23);
@@ -162,12 +183,14 @@ static AVX2_TARGET size_t chacha_xor_avx2(uint32_t st[16], uint8_t *buf, size_t 
         }
         a1 = _mm256_add_epi32(a1, a0); b1 = _mm256_add_epi32(b1, b0); c1 = _mm256_add_epi32(c1, c0); e1 = _mm256_add_epi32(e1, d1);
         a2 = _mm256_add_epi32(a2, a0); b2 = _mm256_add_epi32(b2, b0); c2 = _mm256_add_epi32(c2, c0); e2 = _mm256_add_epi32(e2, d2);
-        __m256i out[8] = {
-            _mm256_permute2x128_si256(a1, b1, 0x20), _mm256_permute2x128_si256(c1, e1, 0x20),
-            _mm256_permute2x128_si256(a1, b1, 0x31), _mm256_permute2x128_si256(c1, e1, 0x31),
-            _mm256_permute2x128_si256(a2, b2, 0x20), _mm256_permute2x128_si256(c2, e2, 0x20),
-            _mm256_permute2x128_si256(a2, b2, 0x31), _mm256_permute2x128_si256(c2, e2, 0x31),
-        };
+        out[0] = _mm256_permute2x128_si256(a1, b1, 0x20);
+        out[1] = _mm256_permute2x128_si256(c1, e1, 0x20);
+        out[2] = _mm256_permute2x128_si256(a1, b1, 0x31);
+        out[3] = _mm256_permute2x128_si256(c1, e1, 0x31);
+        out[4] = _mm256_permute2x128_si256(a2, b2, 0x20);
+        out[5] = _mm256_permute2x128_si256(c2, e2, 0x20);
+        out[6] = _mm256_permute2x128_si256(a2, b2, 0x31);
+        out[7] = _mm256_permute2x128_si256(c2, e2, 0x31);
         for (int j = 0; j < 8; ++j) {
             __m256i *q = (__m256i *)(void *)(buf + done + 32 * j);
             _mm256_storeu_si256(q, _mm256_xor_si256(_mm256_loadu_si256(q), out[j]));
@@ -175,6 +198,7 @@ static AVX2_TARGET size_t chacha_xor_avx2(uint32_t st[16], uint8_t *buf, size_t 
         dctr = _mm256_add_epi32(dctr, four);
         done += 256;
     }
+    erase_block(out, sizeof out);
     st[12] += (uint32_t)(done / 64);
     _mm256_zeroupper();
     return done;
@@ -190,8 +214,8 @@ static AVX2_TARGET size_t chacha_xor_avx2_8(uint32_t st[16], uint8_t *buf, size_
     const __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     size_t done = 0;
     uint32_t counter = st[12];
+    __m256i in[16], x[16], u[8];
     while (n - done >= 512) {
-        __m256i in[16], x[16];
         for (int i = 0; i < 16; ++i) in[i] = _mm256_set1_epi32((int)st[i]);
         in[12] = _mm256_add_epi32(_mm256_set1_epi32((int)counter), lanes);
         for (int i = 0; i < 16; ++i) x[i] = in[i];
@@ -212,12 +236,14 @@ static AVX2_TARGET size_t chacha_xor_avx2_8(uint32_t st[16], uint8_t *buf, size_
             __m256i t2 = _mm256_unpacklo_epi32(v[2], v[3]), t3 = _mm256_unpackhi_epi32(v[2], v[3]);
             __m256i t4 = _mm256_unpacklo_epi32(v[4], v[5]), t5 = _mm256_unpackhi_epi32(v[4], v[5]);
             __m256i t6 = _mm256_unpacklo_epi32(v[6], v[7]), t7 = _mm256_unpackhi_epi32(v[6], v[7]);
-            __m256i u[8] = {
-                _mm256_unpacklo_epi64(t0, t2), _mm256_unpackhi_epi64(t0, t2),
-                _mm256_unpacklo_epi64(t1, t3), _mm256_unpackhi_epi64(t1, t3),
-                _mm256_unpacklo_epi64(t4, t6), _mm256_unpackhi_epi64(t4, t6),
-                _mm256_unpacklo_epi64(t5, t7), _mm256_unpackhi_epi64(t5, t7),
-            };
+            u[0] = _mm256_unpacklo_epi64(t0, t2);
+            u[1] = _mm256_unpackhi_epi64(t0, t2);
+            u[2] = _mm256_unpacklo_epi64(t1, t3);
+            u[3] = _mm256_unpackhi_epi64(t1, t3);
+            u[4] = _mm256_unpacklo_epi64(t4, t6);
+            u[5] = _mm256_unpackhi_epi64(t4, t6);
+            u[6] = _mm256_unpacklo_epi64(t5, t7);
+            u[7] = _mm256_unpackhi_epi64(t5, t7);
             for (int k = 0; k < 4; ++k) {
                 __m256i lo = _mm256_permute2x128_si256(u[k], u[k + 4], 0x20); /* block k */
                 __m256i hi = _mm256_permute2x128_si256(u[k], u[k + 4], 0x31); /* block k + 4 */
@@ -230,6 +256,213 @@ static AVX2_TARGET size_t chacha_xor_avx2_8(uint32_t st[16], uint8_t *buf, size_
         counter += 8;
         done += 512;
     }
+    erase_block(in, sizeof in);
+    erase_block(x, sizeof x);
+    erase_block(u, sizeof u);
+    st[12] = counter;
+    return done;
+}
+#endif
+
+#if defined(CHACHA_AVX2)
+FEATURE_VAR(avx512_cached);
+FEATURE_VAR(ssse3_cached);
+
+/* AVX-512F with the OS saving opmask and ZMM state (XCR0 bits 1, 2, 5, 6, 7). */
+static int use_avx512(void) {
+    int32_t v = FEATURE_LOAD(avx512_cached);
+    if (v < 0) {
+        unsigned eax, ebx, ecx, edx;
+        v = 0;
+        if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) && ((ecx >> 27) & 1)) {
+            unsigned lo, hi;
+            __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+            if ((lo & 0xE6) == 0xE6 && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && ((ebx >> 16) & 1)) v = 1;
+        }
+        FEATURE_STORE(avx512_cached, v);
+    }
+    return v;
+}
+
+static int use_ssse3(void) {
+    int32_t v = FEATURE_LOAD(ssse3_cached);
+    if (v < 0) {
+        unsigned eax, ebx, ecx, edx;
+        v = __get_cpuid(1, &eax, &ebx, &ecx, &edx) && ((ecx >> 9) & 1);
+        FEATURE_STORE(ssse3_cached, v);
+    }
+    return v;
+}
+
+#define Z_QR(a, b, c, d)                                                                  \
+    a = _mm512_add_epi32(a, b); d = _mm512_rol_epi32(_mm512_xor_si512(d, a), 16);         \
+    c = _mm512_add_epi32(c, d); b = _mm512_rol_epi32(_mm512_xor_si512(b, c), 12);         \
+    a = _mm512_add_epi32(a, b); d = _mm512_rol_epi32(_mm512_xor_si512(d, a), 8);          \
+    c = _mm512_add_epi32(c, d); b = _mm512_rol_epi32(_mm512_xor_si512(b, c), 7)
+
+/* Sixteen blocks (1 KiB) per iteration, word-sliced in ZMM registers: register i holds word i
+ * of all sixteen blocks. A 4x4 dword transpose inside each 128-bit lane, then a 4x4 transpose
+ * of 128-bit lanes, restores block order. */
+static AVX512_TARGET size_t chacha_xor_avx512(uint32_t st[16], uint8_t *buf, size_t n) {
+    const __m512i lanes = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    size_t done = 0;
+    uint32_t counter = st[12];
+    __m512i in[16], x[16], u[4][4], blk[4];
+    while (n - done >= 1024) {
+        for (int i = 0; i < 16; ++i) in[i] = _mm512_set1_epi32((int)st[i]);
+        in[12] = _mm512_add_epi32(_mm512_set1_epi32((int)counter), lanes);
+        for (int i = 0; i < 16; ++i) x[i] = in[i];
+        for (int r = 0; r < 10; ++r) {
+            Z_QR(x[0], x[4], x[8], x[12]);
+            Z_QR(x[1], x[5], x[9], x[13]);
+            Z_QR(x[2], x[6], x[10], x[14]);
+            Z_QR(x[3], x[7], x[11], x[15]);
+            Z_QR(x[0], x[5], x[10], x[15]);
+            Z_QR(x[1], x[6], x[11], x[12]);
+            Z_QR(x[2], x[7], x[8], x[13]);
+            Z_QR(x[3], x[4], x[9], x[14]);
+        }
+        /* u[g][k]: lane L holds words 4g..4g+3 of block 4L + k */
+        for (int g = 0; g < 4; ++g) {
+            __m512i a = _mm512_add_epi32(x[4 * g], in[4 * g]), b = _mm512_add_epi32(x[4 * g + 1], in[4 * g + 1]);
+            __m512i c = _mm512_add_epi32(x[4 * g + 2], in[4 * g + 2]), d = _mm512_add_epi32(x[4 * g + 3], in[4 * g + 3]);
+            __m512i t0 = _mm512_unpacklo_epi32(a, b), t1 = _mm512_unpackhi_epi32(a, b);
+            __m512i t2 = _mm512_unpacklo_epi32(c, d), t3 = _mm512_unpackhi_epi32(c, d);
+            u[g][0] = _mm512_unpacklo_epi64(t0, t2);
+            u[g][1] = _mm512_unpackhi_epi64(t0, t2);
+            u[g][2] = _mm512_unpacklo_epi64(t1, t3);
+            u[g][3] = _mm512_unpackhi_epi64(t1, t3);
+        }
+        for (int k = 0; k < 4; ++k) {
+            __m512i t0 = _mm512_shuffle_i32x4(u[0][k], u[1][k], 0x44), t1 = _mm512_shuffle_i32x4(u[2][k], u[3][k], 0x44);
+            __m512i t2 = _mm512_shuffle_i32x4(u[0][k], u[1][k], 0xEE), t3 = _mm512_shuffle_i32x4(u[2][k], u[3][k], 0xEE);
+            blk[0] = _mm512_shuffle_i32x4(t0, t1, 0x88); /* block k */
+            blk[1] = _mm512_shuffle_i32x4(t0, t1, 0xDD); /* block 4 + k */
+            blk[2] = _mm512_shuffle_i32x4(t2, t3, 0x88); /* block 8 + k */
+            blk[3] = _mm512_shuffle_i32x4(t2, t3, 0xDD); /* block 12 + k */
+            for (int l = 0; l < 4; ++l) {
+                uint8_t *q = buf + done + 64 * (4 * l + k);
+                _mm512_storeu_si512((void *)q, _mm512_xor_si512(_mm512_loadu_si512((const void *)q), blk[l]));
+            }
+        }
+        counter += 16;
+        done += 1024;
+    }
+    erase_block(in, sizeof in);
+    erase_block(x, sizeof x);
+    erase_block(u, sizeof u);
+    erase_block(blk, sizeof blk);
+    st[12] = counter;
+    return done;
+}
+
+#define X_ROTL16(x) _mm_shuffle_epi8(x, rot16)
+#define X_ROTL8(x) _mm_shuffle_epi8(x, rot8)
+#define X_ROTL(x, n) _mm_or_si128(_mm_slli_epi32(x, n), _mm_srli_epi32(x, 32 - (n)))
+#define X_QR(a, b, c, d)                                                    \
+    a = _mm_add_epi32(a, b); d = X_ROTL16(_mm_xor_si128(d, a));             \
+    c = _mm_add_epi32(c, d); b = X_ROTL(_mm_xor_si128(b, c), 12);           \
+    a = _mm_add_epi32(a, b); d = X_ROTL8(_mm_xor_si128(d, a));              \
+    c = _mm_add_epi32(c, d); b = X_ROTL(_mm_xor_si128(b, c), 7)
+
+/* Four word-sliced blocks (256 bytes) per iteration in XMM registers (pre-AVX2 CPUs). */
+static SSSE3_TARGET size_t chacha_xor_ssse3(uint32_t st[16], uint8_t *buf, size_t n) {
+    const __m128i rot16 = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    const __m128i rot8 = _mm_setr_epi8(3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
+    const __m128i lanes = _mm_setr_epi32(0, 1, 2, 3);
+    size_t done = 0;
+    uint32_t counter = st[12];
+    __m128i in[16], x[16], blk[4];
+    while (n - done >= 256) {
+        for (int i = 0; i < 16; ++i) in[i] = _mm_set1_epi32((int)st[i]);
+        in[12] = _mm_add_epi32(_mm_set1_epi32((int)counter), lanes);
+        for (int i = 0; i < 16; ++i) x[i] = in[i];
+        for (int r = 0; r < 10; ++r) {
+            X_QR(x[0], x[4], x[8], x[12]);
+            X_QR(x[1], x[5], x[9], x[13]);
+            X_QR(x[2], x[6], x[10], x[14]);
+            X_QR(x[3], x[7], x[11], x[15]);
+            X_QR(x[0], x[5], x[10], x[15]);
+            X_QR(x[1], x[6], x[11], x[12]);
+            X_QR(x[2], x[7], x[8], x[13]);
+            X_QR(x[3], x[4], x[9], x[14]);
+        }
+        for (int g = 0; g < 4; ++g) {
+            __m128i a = _mm_add_epi32(x[4 * g], in[4 * g]), b = _mm_add_epi32(x[4 * g + 1], in[4 * g + 1]);
+            __m128i c = _mm_add_epi32(x[4 * g + 2], in[4 * g + 2]), d = _mm_add_epi32(x[4 * g + 3], in[4 * g + 3]);
+            __m128i t0 = _mm_unpacklo_epi32(a, b), t1 = _mm_unpackhi_epi32(a, b);
+            __m128i t2 = _mm_unpacklo_epi32(c, d), t3 = _mm_unpackhi_epi32(c, d);
+            blk[0] = _mm_unpacklo_epi64(t0, t2);
+            blk[1] = _mm_unpackhi_epi64(t0, t2);
+            blk[2] = _mm_unpacklo_epi64(t1, t3);
+            blk[3] = _mm_unpackhi_epi64(t1, t3);
+            for (int k = 0; k < 4; ++k) {
+                __m128i *q = (__m128i *)(void *)(buf + done + 64 * k + 16 * g);
+                _mm_storeu_si128(q, _mm_xor_si128(_mm_loadu_si128(q), blk[k]));
+            }
+        }
+        counter += 4;
+        done += 256;
+    }
+    erase_block(in, sizeof in);
+    erase_block(x, sizeof x);
+    erase_block(blk, sizeof blk);
+    st[12] = counter;
+    return done;
+}
+#endif
+
+#if defined(CHACHA_NEON)
+#define N_ROTL(x, n) vsriq_n_u32(vshlq_n_u32(x, n), x, 32 - (n))
+#define N_ROTL16(x) vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x)))
+#define N_QR(a, b, c, d)                                                     \
+    a = vaddq_u32(a, b); d = N_ROTL16(veorq_u32(d, a));                      \
+    c = vaddq_u32(c, d); b = N_ROTL(veorq_u32(b, c), 12);                    \
+    a = vaddq_u32(a, b); d = N_ROTL(veorq_u32(d, a), 8);                     \
+    c = vaddq_u32(c, d); b = N_ROTL(veorq_u32(b, c), 7)
+
+/* Four word-sliced blocks (256 bytes) per iteration in NEON registers. */
+static size_t chacha_xor_neon(uint32_t st[16], uint8_t *buf, size_t n) {
+    static const uint32_t lane_init[4] = {0, 1, 2, 3};
+    const uint32x4_t lanes = vld1q_u32(lane_init);
+    size_t done = 0;
+    uint32_t counter = st[12];
+    uint32x4_t in[16], x[16], blk[4];
+    while (n - done >= 256) {
+        for (int i = 0; i < 16; ++i) in[i] = vdupq_n_u32(st[i]);
+        in[12] = vaddq_u32(vdupq_n_u32(counter), lanes);
+        for (int i = 0; i < 16; ++i) x[i] = in[i];
+        for (int r = 0; r < 10; ++r) {
+            N_QR(x[0], x[4], x[8], x[12]);
+            N_QR(x[1], x[5], x[9], x[13]);
+            N_QR(x[2], x[6], x[10], x[14]);
+            N_QR(x[3], x[7], x[11], x[15]);
+            N_QR(x[0], x[5], x[10], x[15]);
+            N_QR(x[1], x[6], x[11], x[12]);
+            N_QR(x[2], x[7], x[8], x[13]);
+            N_QR(x[3], x[4], x[9], x[14]);
+        }
+        for (int g = 0; g < 4; ++g) {
+            uint32x4_t a = vaddq_u32(x[4 * g], in[4 * g]), b = vaddq_u32(x[4 * g + 1], in[4 * g + 1]);
+            uint32x4_t c = vaddq_u32(x[4 * g + 2], in[4 * g + 2]), d = vaddq_u32(x[4 * g + 3], in[4 * g + 3]);
+            /* 4x4 transpose: block k gets words 4g..4g+3. */
+            uint32x4_t t0 = vtrn1q_u32(a, b), t1 = vtrn2q_u32(a, b);
+            uint32x4_t t2 = vtrn1q_u32(c, d), t3 = vtrn2q_u32(c, d);
+            blk[0] = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+            blk[1] = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+            blk[2] = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+            blk[3] = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+            for (int k = 0; k < 4; ++k) {
+                uint8_t *q = buf + done + 64 * k + 16 * g;
+                vst1q_u8(q, veorq_u8(vld1q_u8(q), vreinterpretq_u8_u32(blk[k])));
+            }
+        }
+        counter += 4;
+        done += 256;
+    }
+    erase_block(in, sizeof in);
+    erase_block(x, sizeof x);
+    erase_block(blk, sizeof blk);
     st[12] = counter;
     return done;
 }
@@ -237,11 +470,26 @@ static AVX2_TARGET size_t chacha_xor_avx2_8(uint32_t st[16], uint8_t *buf, size_
 
 static void chacha_xor(uint32_t st[16], uint8_t *buf, size_t n) {
 #if defined(CHACHA_AVX2)
+    if (n >= 1024 && use_avx512()) {
+        size_t wide = chacha_xor_avx512(st, buf, n);
+        buf += wide;
+        n -= wide;
+    }
     if (n >= 256 && use_avx2()) {
         size_t wide = chacha_xor_avx2_8(st, buf, n);
         buf += wide;
         n -= wide;
         size_t done = chacha_xor_avx2(st, buf, n);
+        buf += done;
+        n -= done;
+    } else if (n >= 256 && use_ssse3()) {
+        size_t done = chacha_xor_ssse3(st, buf, n);
+        buf += done;
+        n -= done;
+    }
+#elif defined(CHACHA_NEON)
+    if (n >= 256) {
+        size_t done = chacha_xor_neon(st, buf, n);
         buf += done;
         n -= done;
     }
@@ -285,7 +533,145 @@ static void poly_mulmod(uint64_t out[3], const uint64_t a[3], const uint64_t r[3
     out[0] = h0; out[1] = h1; out[2] = h2;
 }
 
+#if defined(CHACHA_AVX2)
+#define M26 0x3ffffffULL
+
+/* 44/44/42-bit limbs (value below 2^131) to five 26-bit limbs of the same value mod 2^130 - 5. */
+static void poly_to26(uint64_t o[5], uint64_t h0, uint64_t h1, uint64_t h2) {
+    for (int i = 0; i < 2; ++i) {
+        uint64_t c = h1 >> 44; h1 &= M44;
+        h2 += c; c = h2 >> 42; h2 &= M42;
+        h0 += c * 5; c = h0 >> 44; h0 &= M44;
+        h1 += c;
+    }
+    o[0] = h0 & M26;
+    o[1] = ((h0 >> 26) | (h1 << 18)) & M26;
+    o[2] = (h1 >> 8) & M26;
+    o[3] = ((h1 >> 34) | (h2 << 10)) & M26;
+    o[4] = h2 >> 16;
+}
+
+/* h = (h + m) * r per lane, then a carry pass leaving every limb below 2^26 + 2^9. */
+#define P4_MUL(h, a, r, s)                                                                                       \
+    do {                                                                                                         \
+        __m256i d0 = _mm256_add_epi64(_mm256_add_epi64(_mm256_mul_epu32(a[0], r[0]), _mm256_mul_epu32(a[1], s[4])), \
+                     _mm256_add_epi64(_mm256_add_epi64(_mm256_mul_epu32(a[2], s[3]), _mm256_mul_epu32(a[3], s[2])), \
+                                      _mm256_mul_epu32(a[4], s[1])));                                            \
+        __m256i d1 = _mm256_add_epi64(_mm256_add_epi64(_mm256_mul_epu32(a[0], r[1]), _mm256_mul_epu32(a[1], r[0])), \
+                     _mm256_add_epi64(_mm256_add_epi64(_mm256_mul_epu32(a[2], s[4]), _mm256_mul_epu32(a[3], s[3])), \
+                                      _mm256_mul_epu32(a[4], s[2])));                                            \
+        __m256i d2 = _mm256_add_epi64(_mm256_add_epi64(_mm256_mul_epu32(a[0], r[2]), _mm256_mul_epu32(a[1], r[1])), \
+                     _mm256_add_epi64(_mm256_add_epi64(_mm256_mul_epu32(a[2], r[0]), _mm256_mul_epu32(a[3], s[4])), \
+                                      _mm256_mul_epu32(a[4], s[3])));                                            \
+        __m256i d3 = _mm256_add_epi64(_mm256_add_epi64(_mm256_mul_epu32(a[0], r[3]), _mm256_mul_epu32(a[1], r[2])), \
+                     _mm256_add_epi64(_mm256_add_epi64(_mm256_mul_epu32(a[2], r[1]), _mm256_mul_epu32(a[3], r[0])), \
+                                      _mm256_mul_epu32(a[4], s[4])));                                            \
+        __m256i d4 = _mm256_add_epi64(_mm256_add_epi64(_mm256_mul_epu32(a[0], r[4]), _mm256_mul_epu32(a[1], r[3])), \
+                     _mm256_add_epi64(_mm256_add_epi64(_mm256_mul_epu32(a[2], r[2]), _mm256_mul_epu32(a[3], r[1])), \
+                                      _mm256_mul_epu32(a[4], r[0])));                                            \
+        __m256i c;                                                                                               \
+        c = _mm256_srli_epi64(d0, 26); d0 = _mm256_and_si256(d0, mask26); d1 = _mm256_add_epi64(d1, c);         \
+        c = _mm256_srli_epi64(d1, 26); d1 = _mm256_and_si256(d1, mask26); d2 = _mm256_add_epi64(d2, c);         \
+        c = _mm256_srli_epi64(d2, 26); d2 = _mm256_and_si256(d2, mask26); d3 = _mm256_add_epi64(d3, c);         \
+        c = _mm256_srli_epi64(d3, 26); d3 = _mm256_and_si256(d3, mask26); d4 = _mm256_add_epi64(d4, c);         \
+        c = _mm256_srli_epi64(d4, 26); d4 = _mm256_and_si256(d4, mask26);                                       \
+        d0 = _mm256_add_epi64(d0, _mm256_add_epi64(c, _mm256_slli_epi64(c, 2)));                                 \
+        c = _mm256_srli_epi64(d0, 26); d0 = _mm256_and_si256(d0, mask26); d1 = _mm256_add_epi64(d1, c);         \
+        h[0] = d0; h[1] = d1; h[2] = d2; h[3] = d3; h[4] = d4;                                                   \
+    } while (0)
+
+/* Absorb n bytes (a multiple of 64, at least 64) of full 16-byte blocks: four accumulators
+ * take every fourth block and multiply by r^4; the last group multiplies the lanes by r^4, r^3,
+ * r^2 and r, and their sum is the Horner result. */
+static AVX2_TARGET void poly_blocks_avx2(Poly *p, const uint8_t *m, size_t n) {
+    uint64_t r1[3] = {p->r0, p->r1, p->r2}, r2[3], r3[3], r4[3];
+    poly_mulmod(r2, r1, r1);
+    poly_mulmod(r3, r2, r1);
+    poly_mulmod(r4, r2, r2);
+    uint64_t R1[5], R2[5], R3[5], R4[5], H[5];
+    poly_to26(R1, r1[0], r1[1], r1[2]);
+    poly_to26(R2, r2[0], r2[1], r2[2]);
+    poly_to26(R3, r3[0], r3[1], r3[2]);
+    poly_to26(R4, r4[0], r4[1], r4[2]);
+    poly_to26(H, p->h0, p->h1, p->h2);
+    const __m256i mask26 = _mm256_set1_epi64x((long long)M26);
+    const __m256i hibit = _mm256_set1_epi64x(1LL << 24);
+    __m256i rq[5], sq[5], rf[5], sf[5], h[5], a[5];
+    for (int k = 0; k < 5; ++k) {
+        rq[k] = _mm256_set1_epi64x((long long)R4[k]);
+        sq[k] = _mm256_set1_epi64x((long long)(R4[k] * 5));
+        rf[k] = _mm256_setr_epi64x((long long)R4[k], (long long)R3[k], (long long)R2[k], (long long)R1[k]);
+        sf[k] = _mm256_setr_epi64x((long long)(R4[k] * 5), (long long)(R3[k] * 5), (long long)(R2[k] * 5), (long long)(R1[k] * 5));
+        h[k] = _mm256_setr_epi64x((long long)H[k], 0, 0, 0);
+    }
+    while (n) {
+        __m256i t0 = _mm256_loadu_si256((const __m256i *)(const void *)m);
+        __m256i t1 = _mm256_loadu_si256((const __m256i *)(const void *)(m + 32));
+        __m256i lo = _mm256_permute4x64_epi64(_mm256_unpacklo_epi64(t0, t1), 0xD8);
+        __m256i hi = _mm256_permute4x64_epi64(_mm256_unpackhi_epi64(t0, t1), 0xD8);
+        a[0] = _mm256_add_epi64(h[0], _mm256_and_si256(lo, mask26));
+        a[1] = _mm256_add_epi64(h[1], _mm256_and_si256(_mm256_srli_epi64(lo, 26), mask26));
+        a[2] = _mm256_add_epi64(h[2], _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi64(lo, 52), _mm256_slli_epi64(hi, 12)), mask26));
+        a[3] = _mm256_add_epi64(h[3], _mm256_and_si256(_mm256_srli_epi64(hi, 14), mask26));
+        a[4] = _mm256_add_epi64(h[4], _mm256_or_si256(_mm256_srli_epi64(hi, 40), hibit));
+        m += 64;
+        n -= 64;
+        if (n) {
+            P4_MUL(h, a, rq, sq);
+        } else {
+            P4_MUL(h, a, rf, sf);
+        }
+    }
+    uint64_t sum[5], lane[4];
+    for (int k = 0; k < 5; ++k) {
+        _mm256_storeu_si256((__m256i *)(void *)lane, h[k]);
+        sum[k] = lane[0] + lane[1] + lane[2] + lane[3];
+    }
+    for (int i = 0; i < 2; ++i) {
+        uint64_t c;
+        c = sum[0] >> 26; sum[0] &= M26; sum[1] += c;
+        c = sum[1] >> 26; sum[1] &= M26; sum[2] += c;
+        c = sum[2] >> 26; sum[2] &= M26; sum[3] += c;
+        c = sum[3] >> 26; sum[3] &= M26; sum[4] += c;
+        c = sum[4] >> 26; sum[4] &= M26; sum[0] += c * 5;
+    }
+    /* Repack with additions: a limb may still exceed 26 bits by a few units. */
+    uint64_t t = sum[0] + (sum[1] << 26);
+    p->h0 = t & M44;
+    t = (t >> 44) + (sum[2] << 8) + (sum[3] << 34);
+    p->h1 = t & M44;
+    p->h2 = (t >> 44) + (sum[4] << 16);
+    erase(r1, sizeof r1);
+    erase(r2, sizeof r2);
+    erase(r3, sizeof r3);
+    erase(r4, sizeof r4);
+    erase(R1, sizeof R1);
+    erase(R2, sizeof R2);
+    erase(R3, sizeof R3);
+    erase(R4, sizeof R4);
+    erase(H, sizeof H);
+    erase(sum, sizeof sum);
+    erase(lane, sizeof lane);
+    erase_block(rq, sizeof rq);
+    erase_block(sq, sizeof sq);
+    erase_block(rf, sizeof rf);
+    erase_block(sf, sizeof sf);
+    erase_block(h, sizeof h);
+    erase_block(a, sizeof a);
+    _mm256_zeroupper();
+}
+#endif
+
 static void poly_blocks(Poly *p, const uint8_t *m, size_t n, uint64_t hibit) {
+#if defined(CHACHA_AVX2)
+    if (n >= 256 && hibit && use_avx2()) {
+        size_t wide = n & ~(size_t)63;
+        poly_blocks_avx2(p, m, wide);
+        m += wide;
+        n -= wide;
+        if (!n) return;
+    }
+#endif
     uint64_t r0 = p->r0, r1 = p->r1, r2 = p->r2;
     uint64_t s1 = r1 * (5 << 2), s2 = r2 * (5 << 2);
     uint64_t h0 = p->h0, h1 = p->h1, h2 = p->h2;
@@ -314,6 +700,8 @@ static void poly_blocks(Poly *p, const uint8_t *m, size_t n, uint64_t hibit) {
             m += 32;
             n -= 32;
         }
+        erase(rr, sizeof rr);
+        erase(rv, sizeof rv);
     }
     while (n >= 16) {
         uint64_t t0 = ld64(m), t1 = ld64(m + 8);
@@ -420,10 +808,11 @@ int32_t pion_crypto_accel_chacha_available(void) {
 }
 
 /* Encrypt buf[0..len) in place and write the tag to buf[len..len+16); returns 1. Returns 0
- * without touching anything when the AAD overlaps the buffer (the caller then uses the
+ * without touching anything for a NULL pointer, a negative or too large length, or when the AAD
+ * overlaps the buffer (the caller then uses the
  * portable path, which defines that order of reads). */
 int32_t pion_crypto_accel_chacha_seal(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad, int32_t aad_len, uint8_t *buf, int32_t len) {
-    if (len < 0 || aad_len < 0) return 0;
+    if (!key || !nonce || !buf || len < 0 || len > INT32_MAX - 16 || aad_len < 0 || (aad_len > 0 && !aad)) return 0;
     uintptr_t a = (uintptr_t)aad, b = (uintptr_t)buf;
     if (aad_len > 0 && a < b + (uintptr_t)len + 16 && b < a + (uintptr_t)aad_len) return 0;
     uint32_t st0[16], st[16];
@@ -440,7 +829,7 @@ int32_t pion_crypto_accel_chacha_seal(const uint8_t key[32], const uint8_t nonce
 /* Authenticate buf[0..len) (ciphertext followed by the tag), then decrypt in place.
  * Returns 1 on success and 0 when the tag does not match (buffer unchanged). */
 int32_t pion_crypto_accel_chacha_open(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad, int32_t aad_len, uint8_t *buf, int32_t len) {
-    if (len < 16 || aad_len < 0) return 0;
+    if (!key || !nonce || !buf || len < 16 || aad_len < 0 || (aad_len > 0 && !aad)) return 0;
     size_t n = (size_t)len - 16;
     uint32_t st0[16], st[16];
     chacha_init(st0, key, nonce, 0);
