@@ -294,6 +294,17 @@ context hash the empty string. The output length can be 0–8160 bytes for
 SHA-256 or 0–12240 bytes for SHA-384. Calls fail before handshake completion
 and after `close()`, which erases the exporter master secret.
 
+## Migrating to 0.6.5
+
+No API change. The handshake transcript is a running hash (`crypto_accel::Sha256Accel` or
+`crypto::Sha384`, needs `crypto_accel` 0.1.7 and `crypto` 0.8.3): each handshake message is hashed
+once, and `Hash(transcript)` for Derive-Secret, CertificateVerify and Finished is the digest of the
+running state instead of a hash of every message so far. Messages written before the suite is
+known (the first ClientHello) are kept until the first digest fixes the hash, then absorbed and
+dropped. A HelloRetryRequest still restarts the transcript with
+`message_hash(Hash(ClientHello1))` on both sides. The ECH acceptance check forks the running inner
+transcript (`clone`) instead of copying it with the ServerHello appended.
+
 ## Migrating to 0.6.4
 
 No API change. Handshake messages, the encrypted flight and the transcript are built in a growing
@@ -345,6 +356,7 @@ The framing kernels are `#verify` and extract with `pionc extract-lean --pkg tls
 ## Verification
 
 - `pionc test --only-pkg --json packages/tls13`: RFC 8448 §3 (simple 1-RTT: ClientHello, client Finished, application data and `close_notify` records byte-identical; NewSessionTicket consumed) and §5 (HelloRetryRequest to P-256 with cookie and padding: ClientHello1, ClientHello2 and client Finished byte-identical); tampered CertificateVerify / Finished (`decrypt_error`), corrupted tags (`bad_record_mac`), one-octet-at-a-time feeding, single-chunk delivery of flight + ticket + data + close; a scripted server covering leaf / CA / forged / non-CA / missed pins, expired leaves, wrong and empty hostnames, P-256 chains, AES-256-GCM-SHA384 and ChaCha20-Poly1305, ALPN, unsolicited extensions, 7-byte handshake records, `101 Switching Protocols` plus the first WebSocket frame coalesced with the server flight, KeyUpdate both ways, compatibility mode, peer alerts, TLS 1.2 downgrade answers and declined client authentication.
+- `transcript_test.pion`: the running transcript hash against `Hash(every byte so far)` after each message for SHA-256 and SHA-384 across the 64- and 128-byte block boundaries, `hash_with` forks, and the HelloRetryRequest `message_hash` restart; client/server handshakes over X25519, X25519MLKEM768, AES-256-GCM-SHA384 and HelloRetryRequest (also with SHA-384 and compatibility mode) with matching exporters.
 - `sh packages/tls13/interop/rustls/run.sh`: Pion against rustls 0.23 (aws-lc-rs) in both
   directions, 22 scenarios: X25519, X25519MLKEM768, HelloRetryRequest to P-256,
   AES-256-GCM, ChaCha20-Poly1305, a P-384 chain, mutual TLS and ALPN over TLS records, and
@@ -370,8 +382,13 @@ commands through the same combined Wasm32 entry point.
 `sh packages/tls13/bench/run_bench.sh` (`CPU=<n>` pins every run) compares Pion
 (`TlsClient` <-> `TlsServer`, `QuicTlsClient` <-> `QuicTlsServer`) with rustls 0.23.49
 (aws-lc-rs) and Go `crypto/tls`, all `--release`, client and server in one process over
-memory, Ed25519 leaf pinned by SHA-256. 0.6.4 on an idle Xeon VM (pinned core, 1 warmup + 9
-rounds, 0.6.3 in the same rounds, both with the driver that builds its configs once like rustls):
+memory, Ed25519 leaf pinned by SHA-256. 0.6.5 on an idle Xeon VM without SHA extensions
+(pinned core, 1 warmup + 9 rounds, 0.6.4 in the same rounds): X25519 handshake 0.67× of rustls
+(0.63×), X25519MLKEM768 0.65× (0.53×), QUIC handshake 0.80× (0.75×), AES-128-GCM records 1.24×
+(1.23×), ChaCha20-Poly1305 records 1.64× (1.64×); the running transcript hash makes handshakes
+5–18 % faster there (1.3–4.1 % fewer instructions on Apple M5 Max, which has SHA-256 instructions); see
+[BENCHMARKS.md](../../BENCHMARKS.md#tls13-v065-running-transcript-hash).
+Previous run (0.6.4), same VM type, 0.6.3 in the same rounds:
 X25519 handshake 0.63× of rustls (0.62×), X25519MLKEM768 0.53× (0.50×), QUIC handshake 0.75×
 (0.74×), AES-128-GCM records 1.23×, ChaCha20-Poly1305 records 1.64× (this host has no VAES); see
 [BENCHMARKS.md](../../BENCHMARKS.md#tls13-v064-block-copies-for-handshake-encoding-and-the-transcript).
