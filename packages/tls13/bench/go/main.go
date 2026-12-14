@@ -70,21 +70,26 @@ func configs() (*tls.Config, *tls.Config) {
 	return cli, srv
 }
 
-// session runs one handshake; then the client writes payload and the server
+// session runs one handshake; then the client writes block count times and the server
 // reads it fully, returning the byte sum of what the server read.
-func session(cli, srv *tls.Config, payload []byte, chunk int) (uint64, error) {
+func session(cli, srv *tls.Config, block []byte, count int) (uint64, error) {
 	a, b := net.Pipe()
 	done := make(chan error, 1)
 	var sum uint64
 	go func() {
 		s := tls.Server(b, srv)
 		buf := make([]byte, 32768)
-		left := len(payload)
+		pos := 0
+		left := len(block) * count
 		for left > 0 {
 			n, err := s.Read(buf)
-			for _, x := range buf[:n] {
-				sum += uint64(x)
+			// Running checksum (as bench/pion_bench): bytes at stream offsets that are
+			// multiples of 1024 plus the length, independent of record boundaries.
+			for j := (1024 - pos%1024) % 1024; j < n; j += 1024 {
+				sum += uint64(buf[j])
 			}
+			pos += n
+			sum += uint64(n)
 			left -= n
 			if err != nil {
 				done <- err
@@ -98,12 +103,8 @@ func session(cli, srv *tls.Config, payload []byte, chunk int) (uint64, error) {
 	if err := c.Handshake(); err != nil {
 		return 0, err
 	}
-	for off := 0; off < len(payload); off += chunk {
-		end := off + chunk
-		if end > len(payload) {
-			end = len(payload)
-		}
-		if _, err := c.Write(payload[off:end]); err != nil {
+	for i := 0; i < count; i++ {
+		if _, err := c.Write(block); err != nil {
 			return 0, err
 		}
 	}
@@ -127,7 +128,7 @@ func main() {
 	case "hs":
 		var total uint64
 		for i := 0; i < n; i++ {
-			s, err := session(cli, srv, []byte("ping"), 4)
+			s, err := session(cli, srv, []byte("ping"), 1)
 			if err != nil {
 				panic(err)
 			}
@@ -135,15 +136,15 @@ func main() {
 		}
 		fmt.Printf("handshakes=%d ping_sum=%d\n", n, total)
 	case "bulk":
-		payload := make([]byte, n<<20)
-		for i := range payload {
-			payload[i] = byte(i*31 + 7)
+		block := make([]byte, 16384)
+		for i := range block {
+			block[i] = byte(i*31 + 7)
 		}
-		s, err := session(cli, srv, payload, 16384)
+		s, err := session(cli, srv, block, n*64)
 		if err != nil {
 			panic(err)
 		}
-		fmt.Printf("bytes=%d sum=%d\n", len(payload), s)
+		fmt.Printf("bytes=%d sum=%d\n", n<<20, s)
 	default:
 		os.Exit(1)
 	}
