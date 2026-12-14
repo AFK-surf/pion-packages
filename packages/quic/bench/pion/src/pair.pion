@@ -1,0 +1,312 @@
+///| A `QuicClient` and a `QuicEndpoint` joined by a lossless, zero-latency in-memory link on a
+///| virtual microsecond clock, mirroring `../noq` (noq-proto endpoints driven the same way).
+import "crypto"
+import "crypto_accel"
+import "quic"
+import "tls13"
+
+fn unhex(s : String) -> Bytes {
+  match crypto::hex_to_bytes(s) {
+    Some(b) => b
+    None => Bytes::new(0)
+  }
+}
+
+///| Benchmark entropy: a SHA-256 counter stream (the workload is deterministic either way).
+struct CounterEntropy {
+  mut counter : UInt64
+}
+
+impl quic::EntropySource for CounterEntropy {
+  fn random_bytes(self : CounterEntropy, length : Int) -> Bytes {
+    let out = Bytes::new(length)
+    let mut at = 0
+    while at < length {
+      self.counter = self.counter + 1UL
+      let block = Bytes::new(8)
+      for i in 0..<8 { block[i] = ((self.counter >> ((7 - i) * 8)) & 0xffUL).to_int64().to_int().to_byte() }
+      let digest = crypto_accel::sha256(block)
+      let take = if length - at < 32 { length - at } else { 32 }
+      digest.blit_to(out, 0, at, take)
+      at = at + take
+    }
+    out
+  }
+}
+
+fn bench_transport() -> quic::TransportParams {
+  quic::TransportParams::{
+    ..quic::TransportParams::default(),
+    max_idle_timeout: 30000UL,
+    initial_max_data: 16777216UL,
+    initial_max_stream_data_bidi_local: 8388608UL,
+    initial_max_stream_data_bidi_remote: 8388608UL,
+    initial_max_stream_data_uni: 8388608UL,
+    initial_max_streams_bidi: 100UL,
+    initial_max_streams_uni: 100UL,
+    max_datagram_frame_size: Some(65535UL),
+  }
+}
+
+fn server_tls() -> tls13::ServerConfig {
+  let credential = tls13::ServerCredential::{ chain: [unhex(leaf_der)], key: tls13::ServerKey::Ed25519(unhex(leaf_seed)), names: [] }
+  tls13::ServerConfig::{
+    ..tls13::ServerConfig::new([credential]),
+    alpn: ["bench"],
+    cipher_suites: [0x1301],
+    supported_groups: [tls13::group_x25519],
+    now_unix: 1800000000L,
+  }
+}
+
+fn client_tls() -> tls13::ClientConfig {
+  tls13::ClientConfig::{
+    ..tls13::ClientConfig::new("example.com"),
+    alpn: ["bench"],
+    supported_groups: [tls13::group_x25519],
+    key_share_groups: [tls13::group_x25519],
+    verify: tls13::VerifyPolicy::{ anchor: tls13::TrustAnchor::SingleCaDer(unhex(ca_der)), pin_sha256: [] },
+    now_unix: 1800000000L,
+  }
+}
+
+struct Pair {
+  ep : quic::QuicEndpoint
+  ent : CounterEntropy
+  mut client : quic::QuicClient
+  mut now : Int64
+  mut handle : UInt64
+  mut to_server : Array[Bytes]
+  mut to_client : Array[Bytes]
+  client_path : quic::PathAddr
+  server_path : quic::PathAddr
+  ///| Client application events not yet consumed.
+  mut client_events : Array[quic::QuicEvent]
+  mut server_events : Array[quic::QuicEvent]
+  udp_payload : Int
+}
+
+fn new_client(ent : CounterEntropy, udp_payload : Int) -> quic::QuicClient {
+  let entropy = tls13::ClientEntropy::{
+    random: ent.random_bytes(32), session_id: Bytes::new(0), x25519_secret: ent.random_bytes(32),
+    p256_secret: Bytes::new(0), mlkem_seed: Bytes::new(0),
+  }
+  match quic::QuicClient::new(client_tls(), entropy, bench_transport(), ent.random_bytes(8), ent.random_bytes(8)) {
+    Ok(c) => {
+      let _ = c.set_max_send_udp_payload_size(udp_payload)
+      let _ = c.set_send_buffer_limit(4194304)
+      c
+    }
+    Err(_) => panic("client")
+  }
+}
+
+fn Pair::new(udp_payload : Int) -> Pair {
+  let ent = CounterEntropy::{ counter: 0UL }
+  let config = quic::EndpointConfig::{
+    ..quic::EndpointConfig::new(server_tls(), bench_transport(), unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")),
+    issue_new_tokens: false,
+  }
+  let ep = match quic::QuicEndpoint::new(config, CounterEntropy::{ counter: 1000000UL }) {
+    Ok(e) => e
+    Err(_) => panic("endpoint")
+  }
+  Pair::{
+    ep: ep, ent: ent, client: new_client(ent, udp_payload), now: 1000000L, handle: 0UL, to_server: [], to_client: [],
+    client_path: quic::PathAddr::new(unhex("0a00000201bb"), unhex("0a00000101bb")),
+    server_path: quic::PathAddr::new(unhex("0a00000101bb"), unhex("0a00000201bb")),
+    client_events: [], server_events: [], udp_payload: udp_payload,
+  }
+}
+
+fn Pair::take_client(self : Pair, events : Array[quic::QuicEvent]) -> Unit {
+  for e in events {
+    match e {
+      quic::QuicEvent::SendDatagram(d) => self.to_server.push(d)
+      quic::QuicEvent::Transmit(t) => self.to_server.push(t.data)
+      _ => self.client_events.push(e)
+    }
+  }
+}
+
+fn Pair::take_server(self : Pair, events : Array[quic::EndpointEvent]) -> Unit {
+  for e in events {
+    match e {
+      quic::EndpointEvent::Transmit(t) => self.to_client.push(t.data)
+      quic::EndpointEvent::Accepted(h) => self.handle = h
+      quic::EndpointEvent::Connection(_, ev) => self.server_events.push(ev)
+      quic::EndpointEvent::Drained(_) => ()
+    }
+  }
+}
+
+///| One round: both sides flush, then datagrams cross the link. Returns whether anything moved.
+fn Pair::step(self : Pair) -> Bool {
+  // Like the noq harness: each side ingests everything that arrived, then sends once.
+  let down = self.to_client
+  self.to_client = []
+  for d in down { self.take_client(self.client.ingest_us(d, self.client_path, quic::EcnCodepoint::NotEct, self.now)) }
+  self.take_client(self.client.poll_us(self.now))
+  let up = self.to_server
+  self.to_server = []
+  for d in up { self.take_server(self.ep.ingest_us(d, self.server_path, quic::EcnCodepoint::NotEct, self.now)) }
+  self.take_server(self.ep.poll_us(self.now))
+  up.length() > 0 || down.length() > 0 || self.to_server.length() > 0 || self.to_client.length() > 0
+}
+
+///| Advance the virtual clock to the earliest timer when the link is quiet.
+fn Pair::advance(self : Pair) -> Unit {
+  let mut next = self.now + 1000000L
+  match self.client.next_timeout_us(self.now) { Some(t) => if t < next { next = t }; None => () }
+  match self.ep.next_timeout_us(self.now) { Some(t) => if t < next { next = t }; None => () }
+  self.now = if next > self.now { next } else { self.now + 1L }
+}
+
+fn Pair::server(self : Pair) -> quic::QuicServer {
+  match self.ep.connection(self.handle) {
+    Some(s) => s
+    None => panic("server")
+  }
+}
+
+fn pattern_block() -> Bytes {
+  let out = Bytes::new(65536)
+  for i in 0..<65536 { out[i] = ((i * 31 + i / 257) & 0xff).to_byte() }
+  out
+}
+
+pub fn bench_bulk(world : World, total : Int, udp_payload : Int) -> Int {
+  let pair = Pair::new(udp_payload)
+  pair.take_client(pair.client.start_us(pair.now))
+  let block = pattern_block()
+  let mut written = 0
+  let mut stream : Option[UInt64] = None
+  let mut received = 0
+  let mut sum = 0UL
+  let mut done = false
+  while !done {
+    for e in pair.client_events {
+      if e is quic::QuicEvent::HandshakeComplete(_) {
+        match pair.client.open_stream(true) {
+          Ok(id) => stream = Some(id)
+          Err(_) => return 3
+        }
+      }
+    }
+    pair.client_events.clear()
+    match stream {
+      Some(id) => {
+        while written < total {
+          let at = written % 65536
+          let len = min(65536 - at, total - written)
+          match pair.client.write_stream_slice(id, block, at, len, written + len == total) {
+            Ok(n) => {
+              written = written + n
+              if n < len { break }
+            }
+            Err(_) => break
+          }
+        }
+      }
+      None => ()
+    }
+    for e in pair.server_events {
+      match e {
+        quic::QuicEvent::StreamData(_, data, fin) => {
+          // Checksum every 64th byte by stream offset (the same sample as the noq benchmark).
+          let mut i = (64 - received % 64) % 64
+          while i < data.length() {
+            sum = sum + (data[i].to_int() & 0xff).to_int64().to_uint64()
+            i = i + 64
+          }
+          received = received + data.length()
+          if fin { done = true }
+        }
+        _ => ()
+      }
+    }
+    pair.server_events.clear()
+    if !pair.step() { pair.advance() }
+  }
+  io_println(world, "bulk bytes=" + received.to_string() + " sum=" + sum.to_string())
+  0
+}
+
+fn min(a : Int, b : Int) -> Int {
+  if a < b { a } else { b }
+}
+
+pub fn bench_datagram(world : World, count : Int, size : Int) -> Int {
+  let pair = Pair::new(1200)
+  pair.take_client(pair.client.start_us(pair.now))
+  let payload = Bytes::new(size)
+  for i in 0..<size { payload[i] = ((i * 7) & 0xff).to_byte() }
+  let mut connected = false
+  let mut sent = 0
+  let mut echoed = 0
+  let mut echoed_bytes = 0
+  while echoed < count {
+    for e in pair.client_events {
+      match e {
+        quic::QuicEvent::HandshakeComplete(_) => connected = true
+        quic::QuicEvent::Datagram(d) => {
+          echoed = echoed + 1
+          echoed_bytes = echoed_bytes + d.length()
+        }
+        _ => ()
+      }
+    }
+    pair.client_events.clear()
+    while connected && sent < count && sent - echoed < 64 {
+      match pair.client.send_datagram(payload) {
+        Ok(_) => sent = sent + 1
+        Err(_) => break
+      }
+    }
+    if pair.handle != 0UL && pair.server_events.length() > 0 {
+      let server = pair.server()
+      for e in pair.server_events {
+        if e is quic::QuicEvent::Datagram(d) { let _ = server.send_datagram(d) }
+      }
+    }
+    pair.server_events.clear()
+    if !pair.step() { pair.advance() }
+  }
+  io_println(world, "datagram sent=" + sent.to_string() + " echoed=" + echoed.to_string() + " bytes=" + echoed_bytes.to_string())
+  0
+}
+
+pub fn bench_handshake(world : World, count : Int) -> Int {
+  let pair = Pair::new(1200)
+  let mut ok = 0
+  for k in 0..<count {
+    if k > 0 { pair.client = new_client(pair.ent, 1200) }
+    pair.client_events.clear()
+    pair.server_events.clear()
+    pair.handle = 0UL
+    pair.take_client(pair.client.start_us(pair.now))
+    let mut client_up = false
+    let mut server_up = false
+    while !(client_up && server_up) {
+      for e in pair.client_events {
+        if e is quic::QuicEvent::HandshakeConfirmed { client_up = true }
+      }
+      pair.client_events.clear()
+      for e in pair.server_events {
+        if e is quic::QuicEvent::HandshakeComplete(_) { server_up = true }
+      }
+      pair.server_events.clear()
+      if !pair.step() { pair.advance() }
+    }
+    ok = ok + 1
+    pair.take_client(pair.client.close_us(0UL, Bytes::new(0), pair.now))
+    // Deliver the close and let both connections drain.
+    while !pair.client.is_drained() || pair.ep.handles().length() > 0 {
+      let _ = pair.step()
+      pair.take_server(pair.ep.poll_us(pair.now))
+      if !pair.step() { pair.advance() }
+    }
+  }
+  io_println(world, "handshake n=" + count.to_string() + " ok=" + ok.to_string())
+  0
+}

@@ -16,6 +16,13 @@ enum AeadEngine {
   ChaCha(crypto_accel::ChaCha20Poly1305Key)
 }
 
+///| Header protection with the key schedule expanded once (RFC 9001 §5.4.3–§5.4.4).
+enum HpEngine {
+  Wiped
+  Aes(crypto_accel::AesBlockKey)
+  ChaCha(Bytes)
+}
+
 ///| Derived packet-protection AEAD key, IV, and header-protection key.
 pub struct PacketKeys {
   pub suite : CipherSuite
@@ -24,6 +31,125 @@ pub struct PacketKeys {
   priv mut iv : Bytes
   priv mut hp : Bytes
   priv mut valid : Bool
+  priv mut hp_engine : HpEngine
+  ///| Per-key scratch: the nonce of the packet being protected and the header-protection mask.
+  priv mut nonce : Bytes
+  priv mut mask : Bytes
+  ///| Reused associated-data buffer: 1-RTT headers of a connection all have one length.
+  priv mut aad : Bytes
+}
+
+fn make_hp_engine(suite : CipherSuite, hp : Bytes) -> Result[HpEngine, QuicError] {
+  match suite {
+    CipherSuite::ChaCha20Poly1305Sha256 => Ok(HpEngine::ChaCha(hp.slice(0, hp.length())))
+    _ => match crypto_accel::AesBlockKey::new(hp) {
+      Ok(k) => Ok(HpEngine::Aes(k))
+      Err(_) => Err(QuicError::CryptoFailed)
+    }
+  }
+}
+
+fn new_packet_keys(suite : CipherSuite, aead : AeadEngine, key_raw : Bytes, iv : Bytes, hp : Bytes) -> Result[PacketKeys, QuicError] {
+  let engine = make_hp_engine(suite, hp)?
+  Ok(PacketKeys::{
+    suite: suite, aead: aead, key_raw: key_raw, iv: iv, hp: hp, valid: true, hp_engine: engine,
+    nonce: Bytes::new(12), mask: Bytes::new(16), aad: Bytes::new(0),
+  })
+}
+
+///| The header-protection mask for the 16-byte sample at `data[sample_offset]`, in `self.mask`.
+fn PacketKeys::compute_mask(self : PacketKeys, data : Bytes, sample_offset : Int) -> Result[Unit, QuicError] {
+  if sample_offset < 0 || sample_offset > data.length() - 16 { return Err(QuicError::Truncated) }
+  match self.hp_engine {
+    HpEngine::Aes(k) => {
+      let mut mask = self.mask
+      match k.encrypt_block_into(data, sample_offset, mut mask, 0) {
+        Ok(_) => Ok(())
+        Err(_) => Err(QuicError::CryptoFailed)
+      }
+    }
+    HpEngine::ChaCha(key) => {
+      let b0 = (data[sample_offset].to_int() & 0xFF).to_uint()
+      let b1 = (data[sample_offset + 1].to_int() & 0xFF).to_uint()
+      let b2 = (data[sample_offset + 2].to_int() & 0xFF).to_uint()
+      let b3 = (data[sample_offset + 3].to_int() & 0xFF).to_uint()
+      let counter = b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U)
+      match crypto::chacha20_xor(key, data.slice(sample_offset + 4, sample_offset + 16), counter, Bytes::new(5)) {
+        Ok(m) => {
+          m.blit_to(self.mask, 0, 0, 5)
+          Ok(())
+        }
+        Err(_) => Err(QuicError::CryptoFailed)
+      }
+    }
+    HpEngine::Wiped => Err(QuicError::CryptoFailed)
+  }
+}
+
+///| `self.nonce` = iv XOR the packet number (RFC 9001 §5.3), without allocating.
+fn PacketKeys::set_nonce(self : PacketKeys, pn : UInt64) -> Result[Unit, QuicError] {
+  if self.iv.length() != 12 || pn > packet_num_max { return Err(QuicError::CryptoFailed) }
+  for i in 0..<4 { self.nonce[i] = self.iv[i] }
+  for i in 0..<8 {
+    let b = ((pn >> ((7 - i) * 8)) & 0xFFUL).to_int64().to_int()
+    self.nonce[4 + i] = ((self.iv[4 + i].to_int() & 0xFF) ^ b).to_byte()
+  }
+  Ok(())
+}
+
+///| `buf[0, len)` as associated data, in a buffer reused across packets of one header length.
+fn PacketKeys::header_aad(self : PacketKeys, buf : Bytes, len : Int) -> Bytes {
+  if self.aad.length() != len { self.aad = Bytes::new(len) }
+  buf.blit_to(self.aad, 0, 0, len)
+  self.aad
+}
+
+///| Protect a packet assembled in place: `buf = header (pn_offset + pn_len) || payload || 16 tag bytes`.
+fn PacketKeys::seal_in_place(self : PacketKeys, mut buf : Bytes, pn_offset : Int, pn_len : Int, pn : UInt64) -> Result[Unit, QuicError] {
+  let header_len = pn_offset + pn_len
+  let payload_len = buf.length() - header_len - 16
+  if !self.valid || pn_len < 1 || pn_len > 4 || pn_offset < 1 || payload_len < 0 || pn_len + payload_len < 4 {
+    return Err(QuicError::CryptoFailed)
+  }
+  self.set_nonce(pn)?
+  let aad = self.header_aad(buf, header_len)
+  let sealed = match self.aead {
+    AeadEngine::Aes128(k) => k.seal_in_place(mut buf, header_len, payload_len, self.nonce, aad)
+    AeadEngine::Aes256(k) => k.seal_in_place(mut buf, header_len, payload_len, self.nonce, aad)
+    AeadEngine::ChaCha(k) => k.seal_in_place(mut buf, header_len, payload_len, self.nonce, aad)
+    AeadEngine::Wiped => return Err(QuicError::CryptoFailed)
+  }
+  if sealed is Err(_) { return Err(QuicError::CryptoFailed) }
+  self.compute_mask(buf, pn_offset + 4)?
+  apply_hp_mask((buf[0].to_int() & 0x80) != 0, pn_len, self.mask, mut buf, pn_offset)
+}
+
+///| Remove header protection in place; returns `(first_byte, pn_len, packet_number)`.
+fn PacketKeys::unmask_in_place(self : PacketKeys, mut buf : Bytes, pn_offset : Int, end : Int, is_long : Bool, largest_pn : Option[UInt64]) -> Result[(Int, Int, UInt64), QuicError] {
+  if !self.valid { return Err(QuicError::CryptoFailed) }
+  if end - pn_offset < 20 { return Err(QuicError::Truncated) }
+  self.compute_mask(buf, pn_offset + 4)?
+  let (first_byte, pn_len) = remove_hp_mask(is_long, self.mask, mut buf, pn_offset)?
+  let (truncated, _) = read_packet_number(buf, pn_offset, pn_offset + pn_len, pn_len)?
+  let number = decode_packet_number(largest_pn, truncated, pn_len * 8)?
+  Ok((first_byte, pn_len, number))
+}
+
+///| Decrypt `buf[payload_offset, end)` in place; returns the plaintext length.
+fn PacketKeys::open_range(self : PacketKeys, mut buf : Bytes, payload_offset : Int, end : Int, number : UInt64) -> Result[Int, QuicError] {
+  self.set_nonce(number)?
+  let aad = self.header_aad(buf, payload_offset)
+  let length = end - payload_offset
+  let opened = match self.aead {
+    AeadEngine::Aes128(k) => k.open_in_place(mut buf, payload_offset, length, self.nonce, aad)
+    AeadEngine::Aes256(k) => k.open_in_place(mut buf, payload_offset, length, self.nonce, aad)
+    AeadEngine::ChaCha(k) => k.open_in_place(mut buf, payload_offset, length, self.nonce, aad)
+    AeadEngine::Wiped => return Err(QuicError::CryptoFailed)
+  }
+  match opened {
+    Ok(n) => Ok(n)
+    Err(_) => Err(QuicError::AuthenticationFailed)
+  }
 }
 
 ///| Decrypted and unmasked QUIC packet output.
@@ -155,7 +281,8 @@ fn hkdf_extract(suite : CipherSuite, salt : Bytes, ikm : Bytes) -> Bytes {
       let s = if salt.length() == 0 { Bytes::new(48) } else { salt }
       crypto::hmac_sha384(s, ikm)
     }
-    _ => crypto::hkdf_sha256_extract(salt, ikm)
+    // HMAC zero-pads its key: an empty salt equals RFC 5869's string of zeros.
+    _ => crypto_accel::hmac_sha256(salt, ikm)
   }
 }
 
@@ -191,6 +318,32 @@ fn hkdf_sha384_expand(prk : Bytes, info : Bytes, len : Int) -> Result[Bytes, Qui
   Ok(okm)
 }
 
+///| RFC 5869 HKDF-Expand with HMAC-SHA-256 on the accelerated backend (SHA-NI where available).
+fn hkdf_sha256_expand_accel(prk : Bytes, info : Bytes, len : Int) -> Result[Bytes, QuicError] {
+  if prk.length() < 32 || len < 0 || len > 255 * 32 { return Err(QuicError::CryptoFailed) }
+  let okm = Bytes::new(len)
+  let mut prev = Bytes::new(0)
+  let mut at = 0
+  let mut block = 1
+  while at < len {
+    let input = Bytes::new(prev.length() + info.length() + 1)
+    prev.blit_to(input, 0, 0, prev.length())
+    info.blit_to(input, 0, prev.length(), info.length())
+    input[input.length() - 1] = block.to_byte()
+    let mut t = crypto_accel::hmac_sha256(prk, input)
+    let take = if len - at < 32 { len - at } else { 32 }
+    t.blit_to(okm, 0, at, take)
+    at = at + take
+    block = block + 1
+    wipe_bytes(mut prev)
+    prev = t
+    let mut scrub = input
+    wipe_bytes(mut scrub)
+  }
+  wipe_bytes(mut prev)
+  Ok(okm)
+}
+
 ///| RFC 9001 §5.1 / RFC 8446 §7.1 `HKDF-Expand-Label` with `"tls13 "` prefix.
 pub fn hkdf_expand_label(
   suite : CipherSuite,
@@ -214,7 +367,7 @@ pub fn hkdf_expand_label(
   context.blit_to(info, 0, 4 + full.length(), context.length())
   match suite {
     CipherSuite::Aes256GcmSha384 => hkdf_sha384_expand(secret, info, len)
-    _ => match crypto::hkdf_sha256_expand(secret, info, len) {
+    _ => match hkdf_sha256_expand_accel(secret, info, len) {
       Ok(b) => Ok(b)
       Err(_) => Err(QuicError::CryptoFailed)
     }
@@ -264,7 +417,7 @@ pub fn PacketKeys::derive(suite : CipherSuite, secret : Bytes) -> Result[PacketK
   let iv = hkdf_expand_label(suite, secret, "quic iv", empty, 12)?
   let hp = hkdf_expand_label(suite, secret, "quic hp", empty, klen)?
   let aead = make_aead_engine(suite, key_raw)?
-  Ok(PacketKeys::{ suite: suite, aead: aead, key_raw: key_raw, iv: iv, hp: hp, valid: true })
+  new_packet_keys(suite, aead, key_raw, iv, hp)
 }
 
 ///| RFC 9001 §6.1 derive updated 1-RTT `PacketKeys` from `next_secret`, keeping `hp` unchanged byte-for-byte.
@@ -281,14 +434,7 @@ pub fn derive_updated_1rtt_keys(
   let key_raw = hkdf_expand_label(suite, next_secret, "quic key", empty, klen)?
   let iv = hkdf_expand_label(suite, next_secret, "quic iv", empty, 12)?
   let aead = make_aead_engine(suite, key_raw)?
-  Ok(PacketKeys::{
-    suite: suite,
-    aead: aead,
-    key_raw: key_raw,
-    iv: iv,
-    hp: hp.slice(0, klen),
-    valid: true,
-  })
+  new_packet_keys(suite, aead, key_raw, iv, hp.slice(0, klen))
 }
 
 ///| RFC 9001 §6.1 derive next-phase `PacketKeys` from `next_secret` while preserving `self.hp` unchanged.
@@ -330,6 +476,18 @@ pub fn PacketKeys::wipe(mut self : PacketKeys) -> Unit {
   wipe_bytes(mut self.key_raw)
   wipe_bytes(mut self.iv)
   wipe_bytes(mut self.hp)
+  match self.hp_engine {
+    HpEngine::Aes(k) => { let mut key = k; key.wipe() }
+    HpEngine::ChaCha(k) => { let mut key = k; wipe_bytes(mut key) }
+    HpEngine::Wiped => ()
+  }
+  self.hp_engine = HpEngine::Wiped
+  let mut nonce = self.nonce
+  wipe_bytes(mut nonce)
+  let mut mask = self.mask
+  wipe_bytes(mut mask)
+  let mut aad = self.aad
+  wipe_bytes(mut aad)
   self.aead = AeadEngine::Wiped
   self.key_raw = Bytes::new(0)
   self.iv = Bytes::new(0)
@@ -381,20 +539,11 @@ pub fn protect_packet(
   if pn_len + payload.length() < 4 {
     return Err(QuicError::InvalidPacket)
   }
-  let nonce = build_nonce(keys.iv, pn)?
-  let ct = match keys.aead {
-    AeadEngine::Aes128(k) => match k.seal(nonce, unprotected_header, payload) { Ok(b) => b; Err(_) => return Err(QuicError::CryptoFailed) }
-    AeadEngine::Aes256(k) => match k.seal(nonce, unprotected_header, payload) { Ok(b) => b; Err(_) => return Err(QuicError::CryptoFailed) }
-    AeadEngine::ChaCha(k) => match k.seal(nonce, unprotected_header, payload) { Ok(b) => b; Err(_) => return Err(QuicError::CryptoFailed) }
-    AeadEngine::Wiped => return Err(QuicError::CryptoFailed)
-  }
-  let mut out = Bytes::new(unprotected_header.length() + ct.length())
-  unprotected_header.blit_to(out, 0, 0, unprotected_header.length())
-  ct.blit_to(out, 0, unprotected_header.length(), ct.length())
-  let sample = out.slice(pn_offset + 4, pn_offset + 20)
-  let mask = header_protection_mask(keys.suite, keys.hp, sample)?
-  let is_long = (out[0].to_int() & 0x80) != 0
-  apply_hp_mask(is_long, pn_len, mask, mut out, pn_offset)?
+  let header_len = unprotected_header.length()
+  let mut out = Bytes::new(header_len + payload.length() + 16)
+  unprotected_header.blit_to(out, 0, 0, header_len)
+  payload.blit_to(out, 0, header_len, payload.length())
+  keys.seal_in_place(mut out, pn_offset, pn_len, pn)?
   Ok(out)
 }
 

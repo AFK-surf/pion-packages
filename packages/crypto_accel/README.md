@@ -22,6 +22,14 @@ ChaCha20-Poly1305 keys use a native kernel on the same native targets: AVX2
 (eight word-sliced blocks, then two-block rows) when present, portable C
 otherwise, and a two-way interleaved Poly1305 with 64x64->128-bit products.
 
+## Single AES blocks
+
+`AesBlockKey::new(key)` expands a 16- or 32-byte AES key once; `encrypt_block_into(src,
+src_off, dst, dst_off)` encrypts one 16-byte block between two buffers without allocating,
+on the same AES instructions as AES-GCM (portable `crypto` elsewhere). QUIC header protection
+(RFC 9001 §5.4.3) uses it with one key per packet-protection key. The tests check the FIPS-197
+Appendix C vectors.
+
 ## X25519, Ed25519 and SHA-256
 
 `x25519`, `x25519_public_key`, `ed25519_public_key`, `ed25519_sign`,

@@ -1,0 +1,248 @@
+///| Network paths, ECN codepoints and per-path validation state (RFC 9000 §8.2, §9, §13.4).
+
+///| A network path as the host sees it: opaque local and remote socket addresses.
+///| The connection only compares paths for equality and binds Retry tokens to `remote`;
+///| the host chooses the encoding (for example, a 16-byte IPv6 address and a 2-byte port).
+pub struct PathAddr {
+  pub local : Bytes
+  pub remote : Bytes
+}
+
+pub fn PathAddr::new(local : Bytes, remote : Bytes) -> PathAddr {
+  PathAddr::{ local: local.slice(0, local.length()), remote: remote.slice(0, remote.length()) }
+}
+
+///| The path of hosts that never name one: `receive` and `SendDatagram` use it.
+pub fn PathAddr::unspecified() -> PathAddr {
+  PathAddr::{ local: Bytes::new(0), remote: Bytes::new(0) }
+}
+
+pub fn PathAddr::equals(self : PathAddr, other : PathAddr) -> Bool {
+  bytes_equal(self.local, other.local) && bytes_equal(self.remote, other.remote)
+}
+
+///| IP ECN field codepoints (RFC 3168 §5).
+pub enum EcnCodepoint {
+  NotEct
+  Ect1
+  Ect0
+  Ce
+}
+
+///| The codepoint of the two low bits of an IP TOS / traffic class byte.
+pub fn EcnCodepoint::from_bits(bits : Int) -> EcnCodepoint {
+  match bits & 3 {
+    1 => EcnCodepoint::Ect1
+    2 => EcnCodepoint::Ect0
+    3 => EcnCodepoint::Ce
+    _ => EcnCodepoint::NotEct
+  }
+}
+
+///| The two-bit IP ECN field value.
+pub fn EcnCodepoint::bits(self : EcnCodepoint) -> Int {
+  match self {
+    EcnCodepoint::NotEct => 0
+    EcnCodepoint::Ect1 => 1
+    EcnCodepoint::Ect0 => 2
+    EcnCodepoint::Ce => 3
+  }
+}
+
+///| One UDP payload to send on `path` with IP ECN field `ecn`.
+pub struct Transmit {
+  pub path : PathAddr
+  pub ecn : EcnCodepoint
+  pub data : Bytes
+}
+
+///| Validation and anti-amplification state of one path.
+struct PathState {
+  addr : PathAddr
+  mut validated : Bool
+  mut received : Int64
+  mut sent : Int64
+  ///| Outstanding PATH_CHALLENGE data (8 bytes) or empty.
+  mut challenge : Bytes
+  mut challenge_pending : Bool
+  mut challenge_resend_at : Int64
+  mut challenge_deadline : Int64
+  ///| Peer connection ID sequence used on this path.
+  mut dcid_seq : UInt64
+  mut dcid : Bytes
+}
+
+fn PathState::new(addr : PathAddr, validated : Bool) -> PathState {
+  PathState::{
+    addr: addr, validated: validated, received: 0L, sent: 0L, challenge: Bytes::new(0),
+    challenge_pending: false, challenge_resend_at: 0L, challenge_deadline: 0L,
+    dcid_seq: 0UL, dcid: Bytes::new(0),
+  }
+}
+
+///| Bytes this endpoint may still send on the path before it is validated (RFC 9000 §8.1).
+fn PathState::amplification_room(self : PathState) -> Int64 {
+  if self.validated { return 1L << 40 }
+  max_i64(0L, 3L * self.received - self.sent)
+}
+
+///| RFC 9000 §13.4.2 ECN validation of the active path.
+enum EcnPhase {
+  Disabled
+  Testing
+  Unknown
+  Capable
+  Failed
+}
+
+let ecn_testing_packets : Int = 10
+
+struct EcnSender {
+  mut phase : EcnPhase
+  mut testing_sent : Int
+  mut testing_lost : Int
+  mut ect0 : UInt64
+  mut ect1 : UInt64
+  mut ce : UInt64
+  ///| Marked 1-RTT packets acknowledged so far (validation needs counts to cover them).
+  mut marked_acked : UInt64
+}
+
+fn EcnSender::new() -> EcnSender {
+  EcnSender::{ phase: EcnPhase::Disabled, testing_sent: 0, testing_lost: 0, ect0: 0UL, ect1: 0UL, ce: 0UL, marked_acked: 0UL }
+}
+
+fn EcnSender::restart(self : EcnSender) -> Unit {
+  if self.phase is EcnPhase::Disabled { return }
+  self.phase = EcnPhase::Testing
+  self.testing_sent = 0
+  self.testing_lost = 0
+  self.ect0 = 0UL
+  self.ect1 = 0UL
+  self.ce = 0UL
+  self.marked_acked = 0UL
+}
+
+fn EcnSender::marking(self : EcnSender) -> Bool {
+  match self.phase {
+    EcnPhase::Testing | EcnPhase::Capable => true
+    _ => false
+  }
+}
+
+fn EcnSender::on_marked_sent(self : EcnSender) -> Unit {
+  if self.phase is EcnPhase::Testing {
+    self.testing_sent = self.testing_sent + 1
+    if self.testing_sent >= ecn_testing_packets { self.phase = EcnPhase::Unknown }
+  }
+}
+
+fn EcnSender::on_marked_lost(self : EcnSender) -> Unit {
+  match self.phase {
+    EcnPhase::Testing | EcnPhase::Unknown => {
+      self.testing_lost = self.testing_lost + 1
+      if self.testing_lost >= ecn_testing_packets { self.phase = EcnPhase::Failed }
+    }
+    _ => ()
+  }
+}
+
+///| Validate counts in an ACK that newly acknowledged `newly_marked` ECT(0) packets.
+///| Returns true when the CE count grew: a congestion signal.
+fn EcnSender::on_ack(self : EcnSender, counts : Option[EcnCounts], newly_marked : UInt64) -> Bool {
+  match self.phase {
+    EcnPhase::Disabled | EcnPhase::Failed => return false
+    _ => ()
+  }
+  let c = match counts {
+    Some(v) => v
+    None => {
+      if newly_marked > 0UL { self.phase = EcnPhase::Failed }
+      return false
+    }
+  }
+  if c.ect0 < self.ect0 || c.ect1 < self.ect1 || c.ecn_ce < self.ce {
+    self.phase = EcnPhase::Failed
+    return false
+  }
+  // We only send ECT(0): ECT(1) reports mean the path remarks packets.
+  if c.ect1 > self.ect1 {
+    self.phase = EcnPhase::Failed
+    return false
+  }
+  self.marked_acked = self.marked_acked + newly_marked
+  if c.ect0 + c.ecn_ce < self.marked_acked {
+    // The path cleared marks on acknowledged packets.
+    self.phase = EcnPhase::Failed
+    return false
+  }
+  let ce_grew = c.ecn_ce > self.ce
+  self.ect0 = c.ect0
+  self.ect1 = c.ect1
+  self.ce = c.ecn_ce
+  if newly_marked > 0UL {
+    match self.phase {
+      EcnPhase::Testing | EcnPhase::Unknown => self.phase = EcnPhase::Capable
+      _ => ()
+    }
+  }
+  ce_grew
+}
+
+///| ECN validation state of the active path, as seen by the sender.
+pub enum EcnState {
+  Disabled
+  Testing
+  Capable
+  Failed
+}
+
+///| DPLPMTUD search (RFC 8899 §5) over the active path.
+struct Pmtud {
+  mut enabled : Bool
+  ///| Largest probed and acknowledged UDP payload size.
+  mut current : Int
+  ///| Largest size the search may still try.
+  mut ceiling : Int
+  mut probe_pn : Option[UInt64]
+  mut probe_size : Int
+  mut probe_sent_at : Int64
+  mut probe_deadline : Int64
+  mut failures : Int
+  mut next_probe_at : Int64
+}
+
+let pmtud_base : Int = 1200
+let pmtud_max_probes : Int = 3
+///| RFC 8899 §5.1.1 PMTU_RAISE_TIMER (600 s).
+let pmtud_raise_interval_us : Int64 = 600000000L
+fn pmtud_candidates() -> Array[Int] {
+  [1280, 1360, 1400, 1452, 1472, 1500]
+}
+
+fn Pmtud::new() -> Pmtud {
+  Pmtud::{
+    enabled: false, current: pmtud_base, ceiling: pmtud_base, probe_pn: None, probe_size: 0,
+    probe_sent_at: 0L, probe_deadline: 0L, failures: 0, next_probe_at: 0L,
+  }
+}
+
+///| The next probe size above `current` and at most `limit`, or 0 when the search is done.
+fn Pmtud::next_size(self : Pmtud, limit : Int) -> Int {
+  let top = if self.ceiling < limit { self.ceiling } else { limit }
+  for size in pmtud_candidates() {
+    if size > self.current && size <= top { return size }
+  }
+  // A peer or local limit between two candidates is itself worth probing, but never a size
+  // below one that failed.
+  if top == limit && top > self.current && top <= max_send_udp_payload_limit { return top }
+  0
+}
+
+fn Pmtud::reset(self : Pmtud, ceiling : Int, now : Int64) -> Unit {
+  self.current = pmtud_base
+  self.ceiling = ceiling
+  self.probe_pn = None
+  self.failures = 0
+  self.next_probe_at = now
+}

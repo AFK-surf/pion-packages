@@ -1,0 +1,254 @@
+fn QuicConnection::receive_packet(self : QuicConnection, packet : Bytes, may_hold : Bool, out : Array[QuicEvent]) -> Bool {
+  if packet.length() == 0 { return true }
+  let server = self.role is Role::Server
+  let on_active = self.rx_path.equals(self.active.addr)
+  if (packet[0].to_int() & 0x80) == 0 {
+    // 1-RTT fast path: match the DCID in place (RFC 9000 §17.3).
+    let n = self.ids.local_length
+    if (packet[0].to_int() & 0x40) == 0 || packet.length() < 1 + n { return true }
+    match self.ids.local_at(packet, 1) {
+      Some(dst) => return self.receive_protected(packet, may_hold, 2, dst, Bytes::new(0), 1 + n, on_active, out)
+      None => {
+        if on_active { let _ = self.check_stateless_reset(packet, out) }
+        return true
+      }
+    }
+  }
+  let parsed = match parse_packet_header(packet, 0, packet.length(), self.ids.local_length) {
+    Ok(p) => p
+    Err(_) => return true
+  }
+  match parsed {
+    ParsedHeader::Retry(r) => {
+      if !server && on_active { self.receive_retry(packet, r, out) }
+      true
+    }
+    ParsedHeader::Long(header) => {
+      let i = match header.packet_type {
+        LongPacketType::Initial => 0
+        LongPacketType::Handshake => 1
+        _ => return true
+      }
+      // Handshake packets travel only on the path the handshake started on.
+      if !on_active { return true }
+      let to_us = bytes_equal(self.ids.source, header.dcid) ||
+      (server && !self.confirmed && bytes_equal(self.client_initial_dcid, header.dcid))
+      if !to_us { return true }
+      if self.peer_initial_id is Some(known) && !bytes_equal(header.scid, known) { return true }
+      self.receive_protected(packet, may_hold, i, header.dcid, header.scid, header.pn_offset, on_active, out)
+    }
+    ParsedHeader::Short(_) => true
+    ParsedHeader::VersionNegotiation(vn) => {
+      if !server && on_active { self.receive_version_negotiation(vn, out) }
+      true
+    }
+  }
+}
+
+fn QuicConnection::receive_protected(
+  self : QuicConnection,
+  packet : Bytes,
+  may_hold : Bool,
+  index : Int,
+  dst : Bytes,
+  src : Bytes,
+  pn_offset : Int,
+  on_active : Bool,
+  out : Array[QuicEvent],
+) -> Bool {
+  let server = self.role is Role::Server
+  let space = self.spaces[index]
+  if space.retired { return true }
+  let keys = self.keys[index]
+  let readable = if index == 2 && !self.connected { None } else { keys.rx.current }
+  let rx = match readable {
+    Some(v) => v
+    None => {
+      if may_hold && index > 0 && on_active && self.held.length() < 32 && packet.length() <= 65527 {
+        self.held.push(packet)
+      }
+      return false
+    }
+  }
+  let opened = if index == 2 {
+    match self.open_application(packet, pn_offset) {
+      Ok(value) => value
+      Err(code) => {
+        if code != 0UL {
+          self.transport_close(code, 0UL, out)
+        } else if !on_active || !self.check_stateless_reset(self.rx_datagram, out) {
+          keys.failures = keys.failures + 1UL
+          if keys.failures >= integrity_limit(rx) { self.transport_close(0x0fUL, 0UL, out) }
+        }
+        return true
+      }
+    }
+  } else {
+    let opened_long = match unmask_in_place(rx, packet, pn_offset, true, space.history.largest) {
+      Ok(header) => open_unmasked_range(rx, header)
+      Err(e) => Err(e)
+    }
+    match opened_long {
+      Ok(value) => value
+      Err(QuicError::InvalidReservedBits) => {
+        self.transport_close(0x0aUL, 0UL, out)
+        return true
+      }
+      Err(_) => return true
+    }
+  }
+  if space.history.has(opened.packet_number) { return true }
+  let largest = match space.history.largest { Some(seen) => opened.packet_number > seen; None => true }
+  if index == 0 && self.peer_initial_id is None {
+    self.peer_initial_id = Some(src)
+    self.ids.destination = src
+  }
+  if !on_active && !self.rx_counted {
+    // Count an authenticated datagram from another path toward its amplification budget.
+    self.rx_counted = true
+    let path = self.path_for(self.rx_path)
+    path.received = path.received + self.rx_datagram_len.to_int64()
+  }
+  self.reset_idle_on_send = true
+  self.rx_non_probing = false
+  self.handle_payload(index, dst, opened, out)
+  if self.closed { return true }
+  if server && index == 1 {
+    // RFC 9000 §8.1: a Handshake packet proves the client owns its address. RFC 9001 §4.9.1:
+    // the server discards Initial keys once it processes one.
+    self.active.validated = true
+    if !self.spaces[0].retired { self.retire_space(0) }
+  }
+  if index == 2 {
+    if on_active {
+      if largest { self.last_rx_dcid = dst }
+    } else {
+      self.packet_on_other_path(dst, largest, out)
+    }
+  }
+  self.restart_idle()
+  true
+}
+
+fn QuicConnection::receive_version_negotiation(self : QuicConnection, vn : VersionNegotiationPacket, out : Array[QuicEvent]) -> Unit {
+  if self.connected || self.peer_initial_id is Some(_) || self.retry_id is Some(_) {
+    return
+  }
+  if !bytes_equal(vn.dcid, self.ids.source) || !bytes_equal(vn.scid, self.ids.original) { return }
+  for version in vn.versions {
+    if version == quic_v1_version { return }
+  }
+  self.erase()
+  out.push(QuicEvent::VersionNegotiationFailed)
+}
+
+fn QuicConnection::drain_held(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  let mut progress = true
+  while progress && !self.closed && self.held.length() > 0 {
+    let pending = self.held
+    self.held = []
+    progress = false
+    for packet in pending {
+      if self.closed { break }
+      if self.receive_packet(packet, false, out) { progress = true }
+      else { self.held.push(packet) }
+    }
+  }
+}
+
+fn QuicConnection::handle_payload(self : QuicConnection, index : Int, dst : Bytes, packet : OpenedPacket, out : Array[QuicEvent]) -> Unit {
+  let payload = packet.buf
+  let end = packet.end
+  if end == packet.start {
+    self.transport_close(0x0aUL, 0UL, out)
+    return
+  }
+  let mut pos = packet.start
+  let mut eliciting = false
+  let cursor = self.cursor
+  while !self.closed && pos < end {
+    let fast = decode_data_frame(cursor, payload, pos, end)
+    let (frame, next) = match fast {
+      Some(f) => (f, cursor.value.to_int64().to_int())
+      None => match decode_frame(payload, pos, end) {
+        Ok(value) => value
+        Err(_) => {
+          let code = match read_varint(payload, pos, end) { Ok((kind, _)) => kind; Err(_) => 0UL }
+          self.transport_close(0x07UL, code, out)
+          return
+        }
+      }
+    }
+    let code = frame_type_code(frame)
+    if !frame_allowed_in_level(code, packet_level(index)) {
+      self.transport_close(0x0aUL, code, out)
+      return
+    }
+    if frame_eliciting(frame) { eliciting = true }
+    if !frame_probing(frame) { self.rx_non_probing = true }
+    match self.handle_frame(index, dst, frame, next - pos, out) {
+      Ok(_) => ()
+      Err(error) => {
+        self.transport_close(error, code, out)
+        return
+      }
+    }
+    pos = next
+  }
+  let space = self.spaces[index]
+  if !self.closed && !space.retired {
+    let delay = if index == 2 { self.local.max_ack_delay.to_int64() * 1000L } else { 0L }
+    space.history.record(packet.packet_number, self.now, eliciting, delay)
+    space.history.count_ecn(self.rx_ecn)
+  }
+}
+
+fn QuicConnection::handle_frame(self : QuicConnection, index : Int, dst : Bytes, frame : Frame, wire_size : Int, out : Array[QuicEvent]) -> Result[Unit, UInt64] {
+  match frame {
+    Frame::Padding(_) | Frame::Ping => Ok(())
+    Frame::NewToken(token) => {
+      // RFC 9000 §19.7: only servers send NEW_TOKEN.
+      if self.role is Role::Server { return Err(0x0aUL) }
+      out.push(QuicEvent::NewToken(token))
+      Ok(())
+    }
+    Frame::PathResponse(data) => {
+      self.path_response(data, out)
+      Ok(())
+    }
+    Frame::Ack(ack) => self.acknowledge(index, ack, out)
+    Frame::Crypto(offset, data) => self.receive_crypto(index, offset, data, out)
+    Frame::ConnectionClose(close) => {
+      self.finish_close(close, out)
+      Ok(())
+    }
+    Frame::HandshakeDone => {
+      if !self.connected || self.role is Role::Server { return Err(0x0aUL) }
+      if !self.confirmed {
+        self.confirmed = true
+        self.peer_validated = true
+        self.retire_space(1)
+        out.push(QuicEvent::HandshakeConfirmed)
+      }
+      Ok(())
+    }
+    Frame::NewConnectionId(id) => self.new_peer_id(id)
+    Frame::RetireConnectionId(seq) => self.retire_local_id(seq, dst, out)
+    Frame::PathChallenge(data) => {
+      // RFC 9000 §8.2.2: answer on the path the challenge arrived on.
+      if self.path_responses.length() < 8 { self.path_responses.push((self.rx_path, data)) }
+      Ok(())
+    }
+    Frame::Datagram(_, data) => {
+      match self.local.max_datagram_frame_size {
+        Some(limit) => {
+          if wire_size.to_int64().to_uint64() > limit { return Err(0x0aUL) }
+          out.push(QuicEvent::Datagram(data))
+          Ok(())
+        }
+        None => Err(0x0aUL)
+      }
+    }
+    _ => self.handle_stream_control(frame, out)
+  }
+}

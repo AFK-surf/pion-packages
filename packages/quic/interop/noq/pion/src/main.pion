@@ -1,0 +1,418 @@
+///| Sans-IO QUIC peer for the noq interoperability harness. The harness owns the UDP socket
+///| and the clock and talks to this process over stdin/stdout, one command per line:
+///|
+///|   CLIENT <now> <pin_sha256> <seed> <mtu> <unix_seconds>   run the client scenario against a server
+///|   SERVER <now> <cert_der> <ed25519_seed> <secret> <retry 0|1> <seed>   run an echo server
+///|   RX <now> <remote> <hex>                    a datagram from `remote` (hex of the address text)
+///|   TICK <now>                                 timers
+///|
+///| Output lines: `TX <remote|-> <hex>`, `TIMER <ms>`, status lines, and `END` after each command.
+import "crypto"
+import "quic"
+import "tls13"
+
+fn hex_nibble(c : Int) -> Int {
+  if c <= 57 { c - 48 } else if c <= 70 { c - 55 } else { c - 87 }
+}
+
+fn unhex(s : String) -> Bytes {
+  let n = s.length() / 2
+  let data = Bytes::new(n)
+  for i in 0..<n {
+    data[i] = (16 * hex_nibble(s.code_unit_at(2 * i)) + hex_nibble(s.code_unit_at(2 * i + 1))).to_byte()
+  }
+  data
+}
+
+fn tohex(data : Bytes) -> String {
+  crypto::bytes_to_hex(data)
+}
+
+fn fields(line : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..=line.length() {
+    if i == line.length() || line.code_unit_at(i) == 32 {
+      if i > start { out.push(line.slice(start, i)) }
+      start = i + 1
+    }
+  }
+  out
+}
+
+fn number(s : String) -> Int64 {
+  let mut n = 0L
+  for i in 0..<s.length() { n = 10L * n + (s.code_unit_at(i) - 48).to_int64() }
+  n
+}
+
+///| Test entropy: SHA-256 over a harness-supplied random seed and a counter.
+struct SeededEntropy {
+  seed : Bytes
+  mut counter : UInt64
+}
+
+impl quic::EntropySource for SeededEntropy {
+  fn random_bytes(self : SeededEntropy, length : Int) -> Bytes {
+    let out = Bytes::new(length)
+    let mut at = 0
+    while at < length {
+      self.counter = self.counter + 1UL
+      let block = Bytes::new(self.seed.length() + 8)
+      self.seed.blit_to(block, 0, 0, self.seed.length())
+      for i in 0..<8 { block[self.seed.length() + i] = ((self.counter >> ((7 - i) * 8)) & 0xffUL).to_int64().to_int().to_byte() }
+      let digest = crypto::sha256(block)
+      let take = if length - at < 32 { length - at } else { 32 }
+      digest.blit_to(out, 0, at, take)
+      at = at + take
+    }
+    out
+  }
+}
+
+///| Stream content both sides agree on.
+fn pattern_byte(stream : UInt64, offset : Int) -> Int {
+  (offset * 31 + offset / 257 + stream.to_int() * 17) % 256
+}
+
+fn pattern(stream : UInt64, offset : Int, length : Int) -> Bytes {
+  let out = Bytes::new(length)
+  for i in 0..<length { out[i] = pattern_byte(stream, offset + i).to_byte() }
+  out
+}
+
+fn transport() -> quic::TransportParams {
+  quic::TransportParams::{
+    ..quic::TransportParams::default(),
+    max_idle_timeout: 30000UL,
+    initial_max_data: 16777216UL,
+    initial_max_stream_data_bidi_local: 4194304UL,
+    initial_max_stream_data_bidi_remote: 4194304UL,
+    initial_max_stream_data_uni: 4194304UL,
+    initial_max_streams_bidi: 64UL,
+    initial_max_streams_uni: 64UL,
+    max_datagram_frame_size: Some(65535UL),
+    active_connection_id_limit: 4UL,
+  }
+}
+
+let alpn : String = "pion-noq"
+let datagram_count : Int = 8
+let first_stream : Int = 1048576
+let second_stream : Int = 262144
+
+///| Client scenario: 1 MiB echo, DATAGRAM echoes, a key update and a second echo, exporter, close.
+struct ClientRun {
+  c : quic::QuicClient
+  mut stage : Int
+  mut stream : UInt64
+  mut size : Int
+  mut written : Int
+  mut echoed : Int
+  mut corrupt : Bool
+  mut datagrams : Int
+}
+
+fn ClientRun::write(self : ClientRun) -> Unit {
+  while self.written < self.size {
+    let n = if self.size - self.written < 65536 { self.size - self.written } else { 65536 }
+    match self.c.write_stream(self.stream, pattern(self.stream, self.written, n), self.written + n == self.size) {
+      Ok(taken) => {
+        self.written = self.written + taken
+        if taken < n { return }
+      }
+      Err(_) => return
+    }
+  }
+}
+
+fn ClientRun::begin_stream(self : ClientRun, world : World, size : Int) -> Unit {
+  match self.c.open_stream(true) {
+    Ok(id) => {
+      self.stream = id
+      self.size = size
+      self.written = 0
+      self.echoed = 0
+      self.write()
+    }
+    Err(_) => io_println(world, "ERROR open_stream")
+  }
+}
+
+fn ClientRun::on_event(self : ClientRun, world : World, e : quic::QuicEvent, now : Int64) -> Unit {
+  match e {
+    quic::QuicEvent::SendDatagram(data) => io_println(world, "TX - " + tohex(data))
+    quic::QuicEvent::Transmit(t) => io_println(world, "TX - " + tohex(t.data))
+    quic::QuicEvent::HandshakeComplete(info) => io_println(world, "TLS " + info.group.to_string() + " " + (match info.alpn { Some(s) => s; None => "-" }))
+    quic::QuicEvent::HandshakeConfirmed => {
+      io_println(world, "CONFIRMED")
+      self.stage = 1
+      self.begin_stream(world, first_stream)
+      for i in 0..<datagram_count {
+        if self.c.send_datagram(pattern(1000UL + i.to_int64().to_uint64(), 0, 1000)) is Err(_) { io_println(world, "ERROR send_datagram") }
+      }
+    }
+    quic::QuicEvent::StreamData(id, data, fin) => {
+      if id == self.stream {
+        if !crypto::constant_time_eq(data, pattern(id, self.echoed, data.length())) { self.corrupt = true }
+        self.echoed = self.echoed + data.length()
+        if fin { self.stream_done(world, now) }
+      }
+    }
+    quic::QuicEvent::Datagram(data) => {
+      let mut known = false
+      for i in 0..<datagram_count {
+        if crypto::constant_time_eq(data, pattern(1000UL + i.to_int64().to_uint64(), 0, 1000)) { known = true }
+      }
+      if known { self.datagrams = self.datagrams + 1 } else { io_println(world, "ERROR unexpected datagram") }
+      if self.datagrams == datagram_count { io_println(world, "DGRAM_OK " + datagram_count.to_string()) }
+    }
+    quic::QuicEvent::Writable => self.write()
+    quic::QuicEvent::Closed(close) => io_println(world, "CLOSED " + close.error_code.to_string() + " " + (if close.is_app { "app" } else { "transport" }))
+    quic::QuicEvent::VersionNegotiationFailed => io_println(world, "ERROR version negotiation")
+    quic::QuicEvent::StreamReset(_, _) | quic::QuicEvent::StopSending(_, _) => io_println(world, "ERROR stream reset")
+    quic::QuicEvent::VerifyChain(_) | quic::QuicEvent::SignClientVerify(_) => io_println(world, "ERROR unexpected effect")
+    quic::QuicEvent::NewToken(_) => io_println(world, "NEW_TOKEN")
+    _ => ()
+  }
+}
+
+fn ClientRun::stream_done(self : ClientRun, world : World, now : Int64) -> Unit {
+  let _ = now
+  if self.corrupt || self.echoed != self.size {
+    io_println(world, "ERROR echo " + self.echoed.to_string() + " corrupt=" + self.corrupt.to_string())
+    return
+  }
+  io_println(world, "ECHO_OK " + self.size.to_string())
+  if self.stage == 1 {
+    // A key update needs an acknowledged packet of the current phase: elicit an ACK first.
+    self.stage = 6
+    let _ = self.c.ping()
+  } else if self.stage == 2 {
+    self.stage = 3
+    match self.c.export_keying_material("EXPORTER-noq-interop".to_bytes(), Some("pion".to_bytes()), 32) {
+      Ok(bytes) => io_println(world, "EXPORT " + tohex(bytes))
+      Err(_) => io_println(world, "ERROR export")
+    }
+    self.stage = 4
+  }
+}
+
+fn client_command(world : World, run : ClientRun, f : Array[String], now : Int64) -> Unit {
+  let events = if f[0] == "RX" { run.c.receive(unhex(f[3]), now) } else { run.c.poll(now) }
+  for e in events { run.on_event(world, e, now) }
+  if run.stage == 6 && run.c.update_keys() is Ok(_) {
+    io_println(world, "KEY_UPDATED")
+    run.stage = 2
+    run.begin_stream(world, second_stream)
+  }
+  if run.stage == 4 {
+    run.stage = 5
+    for e in run.c.close(42UL, "done".to_bytes(), now) { run.on_event(world, e, now) }
+    io_println(world, "DONE")
+  } else {
+    for e in run.c.poll(now) { run.on_event(world, e, now) }
+  }
+  match run.c.next_timeout_ms(now) {
+    Some(t) => io_println(world, "TIMER " + t.to_string())
+    None => ()
+  }
+}
+
+fn start_client(world : World, f : Array[String], now : Int64) -> Option[ClientRun] {
+  let ent = SeededEntropy::{ seed: unhex(f[3]), counter: 0UL }
+  let config = tls13::ClientConfig::{
+    ..tls13::ClientConfig::new("localhost"),
+    alpn: [alpn],
+    supported_groups: [tls13::group_x25519],
+    key_share_groups: [tls13::group_x25519],
+    verify: tls13::VerifyPolicy::{ anchor: tls13::TrustAnchor::PinnedLeaf, pin_sha256: [unhex(f[2])] },
+    now_unix: number(f[5]),
+  }
+  let entropy = tls13::ClientEntropy::{
+    random: ent.random_bytes(32), session_id: Bytes::new(0), x25519_secret: ent.random_bytes(32),
+    p256_secret: Bytes::new(0), mlkem_seed: Bytes::new(0),
+  }
+  match quic::QuicClient::new(config, entropy, transport(), ent.random_bytes(8), ent.random_bytes(8)) {
+    Ok(c) => {
+      let mtu = number(f[4]).to_int()
+      if mtu > 1200 { let _ = c.enable_mtu_discovery(mtu) }
+      let run = ClientRun::{ c: c, stage: 0, stream: 0UL, size: 0, written: 0, echoed: 0, corrupt: false, datagrams: 0 }
+      for e in c.start(now) { run.on_event(world, e, now) }
+      match c.next_timeout_ms(now) {
+        Some(t) => io_println(world, "TIMER " + t.to_string())
+        None => ()
+      }
+      Some(run)
+    }
+    Err(_) => {
+      io_println(world, "ERROR client")
+      None
+    }
+  }
+}
+
+///| Echo server: every bidirectional stream is written back, every DATAGRAM returned.
+struct Echo {
+  ep : quic::QuicEndpoint
+  pending : Map[String, Array[Bytes]]
+  fins : Map[String, Bool]
+  keys : Array[(UInt64, UInt64)]
+  mut migrated : Bool
+}
+
+fn echo_key(handle : UInt64, id : UInt64) -> String {
+  handle.to_string() + "/" + id.to_string()
+}
+
+fn Echo::drain(self : Echo, handle : UInt64) -> Unit {
+  let server = match self.ep.connection(handle) {
+    Some(s) => s
+    None => return
+  }
+  for entry in self.keys {
+    let (h, id) = entry
+    if h != handle { continue }
+    let key = echo_key(h, id)
+    let queue = match self.pending.get(key) { Some(q) => q; None => continue }
+    let fin = match self.fins.get(key) { Some(v) => v; None => false }
+    while queue.length() > 0 {
+      let head = queue[0]
+      let last = queue.length() == 1 && fin
+      match server.write_stream(id, head, last) {
+        Ok(n) => {
+          if n < head.length() {
+            queue[0] = head.slice(n, head.length())
+            break
+          }
+          queue.remove(0)
+          if last { self.fins.set(key, false) }
+        }
+        Err(_) => break
+      }
+    }
+    if queue.length() == 0 && fin {
+      match server.write_stream(id, Bytes::new(0), true) {
+        Ok(_) => self.fins.set(key, false)
+        Err(_) => ()
+      }
+    }
+  }
+}
+
+fn Echo::handle(self : Echo, world : World, events : Array[quic::EndpointEvent], now : Int64) -> Unit {
+  let touched : Array[UInt64] = []
+  for e in events {
+    match e {
+      quic::EndpointEvent::Transmit(t) => io_println(world, "TX " + tohex(t.path.remote) + " " + tohex(t.data))
+      quic::EndpointEvent::Accepted(h) => io_println(world, "ACCEPTED " + h.to_string())
+      quic::EndpointEvent::Drained(h) => io_println(world, "DRAINED " + h.to_string())
+      quic::EndpointEvent::Connection(h, ev) => {
+        match ev {
+          quic::QuicEvent::HandshakeConfirmed => {
+            io_println(world, "CONFIRMED")
+            match self.ep.connection(h) {
+              Some(s) => match s.export_keying_material("EXPORTER-noq-interop".to_bytes(), Some("pion".to_bytes()), 32) {
+                Ok(bytes) => io_println(world, "EXPORT " + tohex(bytes))
+                Err(_) => io_println(world, "ERROR export")
+              }
+              None => ()
+            }
+          }
+          quic::QuicEvent::StreamData(id, data, fin) => {
+            if (id & 2UL) == 0UL {
+              let key = echo_key(h, id)
+              match self.pending.get(key) {
+                Some(q) => q.push(data)
+                None => {
+                  self.pending.set(key, [data])
+                  self.keys.push((h, id))
+                }
+              }
+              if fin {
+                self.fins.set(key, true)
+                io_println(world, "STREAM_FIN " + id.to_string())
+              }
+              touched.push(h)
+            }
+          }
+          quic::QuicEvent::Datagram(data) => match self.ep.connection(h) {
+            Some(s) => {
+              let _ = s.send_datagram(data)
+              touched.push(h)
+            }
+            None => ()
+          }
+          quic::QuicEvent::Writable => touched.push(h)
+          quic::QuicEvent::PathMigrated(p) => io_println(world, "MIGRATED " + tohex(p.remote))
+          quic::QuicEvent::PathValidated(p) => io_println(world, "VALIDATED " + tohex(p.remote))
+          quic::QuicEvent::PathFailed(p) => io_println(world, "PATH_FAILED " + tohex(p.remote))
+          quic::QuicEvent::Closed(close) => io_println(world, "CLOSED " + close.error_code.to_string() + " " + (if close.is_app { "app" } else { "transport" }))
+          quic::QuicEvent::HandshakeComplete(info) => io_println(world, "TLS " + info.group.to_string() + " " + (match info.alpn { Some(s) => s; None => "-" }) + (if info.hello_retry { " hrr" } else { "" }))
+          quic::QuicEvent::StreamReset(_, _) | quic::QuicEvent::StopSending(_, _) => io_println(world, "ERROR stream reset")
+          _ => ()
+        }
+      }
+    }
+  }
+  for h in touched {
+    self.drain(h)
+    self.handle(world, self.ep.poll_connection(h, now), now)
+  }
+}
+
+fn start_server(f : Array[String]) -> Option[Echo] {
+  let credential = tls13::ServerCredential::{ chain: [unhex(f[2])], key: tls13::ServerKey::Ed25519(unhex(f[3])), names: [] }
+  let tls = tls13::ServerConfig::{ ..tls13::ServerConfig::new([credential]), alpn: [alpn] }
+  let config = quic::EndpointConfig::{
+    ..quic::EndpointConfig::new(tls, transport(), unhex(f[4])),
+    require_retry: f[5] == "1",
+  }
+  let ent = SeededEntropy::{ seed: unhex(f[6]), counter: 0UL }
+  match quic::QuicEndpoint::new(config, ent) {
+    Ok(ep) => Some(Echo::{ ep: ep, pending: Map::new(), fins: Map::new(), keys: [], migrated: false })
+    Err(_) => None
+  }
+}
+
+fn server_command(world : World, echo : Echo, f : Array[String], now : Int64) -> Unit {
+  if f[0] == "RX" {
+    let path = quic::PathAddr::new(Bytes::new(0), unhex(f[2]))
+    echo.handle(world, echo.ep.receive(unhex(f[3]), path, quic::EcnCodepoint::NotEct, now), now)
+  }
+  echo.handle(world, echo.ep.poll(now), now)
+  match echo.ep.next_timeout_ms(now) {
+    Some(t) => io_println(world, "TIMER " + t.to_string())
+    None => ()
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let mut client : Option[ClientRun] = None
+  let mut server : Option[Echo] = None
+  while true {
+    let line = match io_read_line(world) {
+      Some(v) => v
+      None => break
+    }
+    let f = fields(line)
+    if f.length() < 2 { continue }
+    let now = number(f[1])
+    if f[0] == "CLIENT" {
+      client = start_client(world, f, now)
+    } else if f[0] == "SERVER" {
+      server = start_server(f)
+      if server is None { io_println(world, "ERROR server") }
+    } else {
+      match client {
+        Some(run) => client_command(world, run, f, now)
+        None => match server {
+          Some(echo) => server_command(world, echo, f, now)
+          None => ()
+        }
+      }
+    }
+    io_println(world, "END")
+  }
+  0
+}

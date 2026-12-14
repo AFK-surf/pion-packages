@@ -1,0 +1,342 @@
+///| Path validation, connection migration and NAT rebinding (RFC 9000 §8.2, §9).
+import "crypto"
+
+///| The state of `addr`: the active path, the candidate, or (for a server) a new candidate.
+fn QuicConnection::path_for(self : QuicConnection, addr : PathAddr) -> PathState {
+  if addr.equals(self.active.addr) { return self.active }
+  match self.candidate {
+    Some(c) => if c.addr.equals(addr) { return c }
+    None => ()
+  }
+  match self.previous {
+    // Returning to the last validated path (a spoofed migration or a NAT flap) needs no validation.
+    Some(p) => if p.addr.equals(addr) {
+      self.candidate = Some(p)
+      return p
+    }
+    None => ()
+  }
+  let fresh = PathState::new(addr, false)
+  self.candidate = Some(fresh)
+  fresh
+}
+
+///| A 1-RTT packet authenticated on a path other than the active one.
+fn QuicConnection::packet_on_other_path(self : QuicConnection, dst : Bytes, largest : Bool, out : Array[QuicEvent]) -> Unit {
+  let path = self.path_for(self.rx_path)
+  // RFC 9000 §9.3: a server follows the client to a new address when the packet with the largest
+  // number so far carries more than probing frames. Clients never follow server addresses.
+  if self.role is Role::Server && self.rx_non_probing && largest && self.confirmed {
+    // A changed destination CID signals deliberate migration: answer with a new CID as well
+    // (RFC 9000 §9.5). A NAT rebinding keeps both CIDs.
+    let switch_cid = self.last_rx_dcid.length() > 0 && !bytes_equal(dst, self.last_rx_dcid)
+    self.last_rx_dcid = dst
+    if switch_cid && path.dcid.length() == 0 {
+      match self.ids.spare(self.ids.selected) {
+        Some(id) => {
+          path.dcid_seq = id.sequence
+          path.dcid = id.value
+        }
+        None => ()
+      }
+    }
+    self.migrate_to(path, out)
+  }
+}
+
+///| Make `path` the active path: new congestion and RTT state (RFC 9000 §9.4), new ECN and PMTU
+///| searches, and validation when the address is new.
+fn QuicConnection::migrate_to(self : QuicConnection, path : PathState, out : Array[QuicEvent]) -> Unit {
+  let old = self.active
+  if path.dcid.length() > 0 && !bytes_equal(path.dcid, self.ids.destination) {
+    self.adopt_peer_id(path.dcid_seq, path.dcid)
+  }
+  self.active = path
+  self.candidate = None
+  if old.validated { self.previous = Some(old) }
+  self.reset_path_congestion()
+  self.ecn.restart()
+  if self.pmtud.enabled { self.pmtud.reset(self.pmtud_limit(), self.now) }
+  if !path.validated && path.challenge.length() == 0 { self.start_challenge(path) }
+  self.explicit_paths = true
+  self.amplification_blocked = false
+  out.push(QuicEvent::PathMigrated(path.addr))
+}
+
+fn QuicConnection::reset_path_congestion(self : QuicConnection) -> Unit {
+  match self.cc_kind {
+    CcKind::Cubic => {
+      self.path_generation = self.path_generation + 1
+      self.cc = Cubic::new(1200L)
+    }
+    CcKind::NewReno => {
+      self.path_generation = self.path_generation + 1
+      self.cc = NewReno::new(1200L)
+    }
+    CcKind::Bbr => {
+      self.path_generation = self.path_generation + 1
+      let bbr = Bbr::new(1200L)
+      self.cc = bbr
+      self.bbr = Some(bbr)
+      self.app_limited_until = 0L
+    }
+    // A caller's controller cannot be recreated: collapse it to its minimum window instead.
+    CcKind::Custom => self.cc.on_persistent_congestion()
+  }
+  self.rtt = RttEstimate::initial()
+  self.first_rtt_at = None
+  self.pto_count = 0
+  self.pace_at = self.now
+  self.burst_at = -1L
+}
+
+///| Switch to the peer connection ID `(sequence, value)` and retire the one in use.
+fn QuicConnection::adopt_peer_id(self : QuicConnection, sequence : UInt64, value : Bytes) -> Unit {
+  let ids = self.ids
+  let old = ids.selected
+  if old == sequence { return }
+  let kept : Array[PeerId] = []
+  for id in ids.peers {
+    if id.sequence != old { kept.push(id) }
+  }
+  ids.peers = kept
+  ids.selected = sequence
+  ids.destination = value
+  self.spaces[2].enqueue(Frame::RetireConnectionId(old), true, 0)
+}
+
+///| Unpredictable PATH_CHALLENGE data derived from the TLS exporter (RFC 8446 §7.5).
+fn QuicConnection::challenge_data(self : QuicConnection) -> Bytes {
+  self.challenge_counter = self.challenge_counter + 1UL
+  let mut context = Bytes::new(8)
+  for i in 0..<8 {
+    context[i] = ((self.challenge_counter >> ((7 - i) * 8)) & 0xffUL).to_int64().to_int().to_byte()
+  }
+  match self.tls.export_keying_material("EXPORTER-QUIC path challenge".to_bytes(), Some(context), 8) {
+    Ok(data) => data
+    Err(_) => context
+  }
+}
+
+///| RFC 9000 §8.2.4: abandon validation after max(3 PTO, 6 kInitialRtt).
+fn QuicConnection::start_challenge(self : QuicConnection, path : PathState) -> Unit {
+  let pto = self.rtt.pto_us(self.peer_ack_delay(), 0)
+  path.challenge = self.challenge_data()
+  path.challenge_pending = true
+  path.challenge_resend_at = self.now + pto
+  path.challenge_deadline = self.now + max_i64(3L * pto, 6L * initial_rtt_us)
+}
+
+fn QuicConnection::path_response(self : QuicConnection, data : Bytes, out : Array[QuicEvent]) -> Unit {
+  let active = self.active
+  if active.challenge.length() == 8 && data.length() == 8 && crypto::constant_time_eq(active.challenge, data) {
+    active.validated = true
+    active.challenge = Bytes::new(0)
+    active.challenge_pending = false
+    self.previous = None
+    self.amplification_blocked = false
+    out.push(QuicEvent::PathValidated(active.addr))
+    return
+  }
+  match self.candidate {
+    Some(c) => {
+      if c.challenge.length() == 8 && data.length() == 8 && crypto::constant_time_eq(c.challenge, data) {
+        c.validated = true
+        c.challenge = Bytes::new(0)
+        c.challenge_pending = false
+        out.push(QuicEvent::PathValidated(c.addr))
+      }
+    }
+    None => ()
+  }
+}
+
+fn QuicConnection::path_deadline(self : QuicConnection) -> Option[Int64] {
+  let mut due : Option[Int64] = None
+  if self.active.challenge.length() > 0 {
+    due = earlier(due, min_i64(self.active.challenge_resend_at, self.active.challenge_deadline))
+  }
+  match self.candidate {
+    Some(c) => if c.challenge.length() > 0 { due = earlier(due, min_i64(c.challenge_resend_at, c.challenge_deadline)) }
+    None => ()
+  }
+  due
+}
+
+fn QuicConnection::tick_paths(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  let pto = self.rtt.pto_us(self.peer_ack_delay(), 0)
+  let active = self.active
+  if active.challenge.length() > 0 {
+    if self.now >= active.challenge_deadline {
+      active.challenge = Bytes::new(0)
+      active.challenge_pending = false
+      out.push(QuicEvent::PathFailed(active.addr))
+      match self.previous {
+        Some(prior) => {
+          // RFC 9000 §9.3.2: return to the last validated path.
+          self.previous = None
+          self.active = prior
+          self.reset_path_congestion()
+          self.ecn.restart()
+          out.push(QuicEvent::PathMigrated(prior.addr))
+        }
+        None => ()
+      }
+    } else if self.now >= active.challenge_resend_at {
+      active.challenge_pending = true
+      active.challenge_resend_at = self.now + pto
+    }
+  }
+  match self.candidate {
+    Some(c) => {
+      if c.challenge.length() > 0 {
+        if self.now >= c.challenge_deadline {
+          self.candidate = None
+          out.push(QuicEvent::PathFailed(c.addr))
+        } else if self.now >= c.challenge_resend_at {
+          c.challenge_pending = true
+          c.challenge_resend_at = self.now + pto
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+///| Send PATH_RESPONSE and PATH_CHALLENGE packets, each on its own path, padded to 1200 bytes
+///| when the path's anti-amplification budget allows (RFC 9000 §8.2.1).
+fn QuicConnection::flush_paths(self : QuicConnection, out : Array[QuicEvent]) -> Bool {
+  if !self.connected || self.keys[2].tx.current is None { return true }
+  if self.path_responses.length() > 0 {
+    let pending = self.path_responses
+    self.path_responses = []
+    for entry in pending {
+      let (addr, data) = entry
+      let path = if addr.equals(self.active.addr) { Some(self.active) } else {
+        match self.candidate {
+          Some(c) => if c.addr.equals(addr) { Some(c) } else { None }
+          None => None
+        }
+      }
+      match path {
+        Some(p) => if !self.send_path_frame(p, Frame::PathResponse(data), out) { return false }
+        None => ()
+      }
+    }
+  }
+  if self.active.challenge_pending {
+    self.active.challenge_pending = false
+    if !self.send_path_frame(self.active, Frame::PathChallenge(self.active.challenge), out) { return false }
+  }
+  match self.candidate {
+    Some(c) => if c.challenge_pending {
+      c.challenge_pending = false
+      if !self.send_path_frame(c, Frame::PathChallenge(c.challenge), out) { return false }
+    }
+    None => ()
+  }
+  true
+}
+
+fn QuicConnection::send_path_frame(self : QuicConnection, path : PathState, frame : Frame, out : Array[QuicEvent]) -> Bool {
+  let room = if self.role is Role::Server { path.amplification_room() } else { 1L << 40 }
+  let dst = if path.dcid.length() > 0 { path.dcid } else { self.ids.destination }
+  let data = match encode_frame(frame) {
+    Ok(d) => d
+    Err(_) => return true
+  }
+  let pad = if room >= min_send_udp_payload_size.to_int64() { min_send_udp_payload_size } else { 0 }
+  let space = self.spaces[2]
+  let pn = space.next_pn
+  match self.seal_to(2, data, pad, dst, min_send_udp_payload_size) {
+    Ok(packet) => {
+      if packet.length().to_int64() > room { return true }
+      space.remember_ack_only(pn, self.now, self.keys[2].tx.generation)
+      if path.addr.equals(self.active.addr) {
+        self.emit(out, packet)
+      } else {
+        path.sent = path.sent + packet.length().to_int64()
+        self.stat_bytes_sent = self.stat_bytes_sent + packet.length().to_int64().to_uint64()
+        self.explicit_paths = true
+        out.push(QuicEvent::Transmit(Transmit::{ path: path.addr, ecn: EcnCodepoint::NotEct, data: packet }))
+      }
+      true
+    }
+    Err(e) => {
+      self.transport_close(if quic_error_eq(e, QuicError::CryptoFailed) { 0x0fUL } else { 0x01UL }, 0UL, out)
+      false
+    }
+  }
+}
+
+fn QuicConnection::check_migration(self : QuicConnection, addr : PathAddr) -> Result[Unit, QuicClientError] {
+  if self.closed || !self.confirmed { return Err(QuicClientError::InvalidState) }
+  if self.role is Role::Server { return Err(QuicClientError::InvalidState) }
+  if self.peer is Some(p) && p.disable_active_migration { return Err(QuicClientError::InvalidState) }
+  if addr.equals(self.active.addr) { return Err(QuicClientError::InvalidConfig) }
+  Ok(())
+}
+
+fn QuicConnection::path_with_spare_id(self : QuicConnection, addr : PathAddr) -> Result[PathState, QuicClientError] {
+  let path = PathState::new(addr, false)
+  if self.ids.destination.length() > 0 {
+    match self.ids.spare(self.ids.selected) {
+      Some(id) => {
+        path.dcid_seq = id.sequence
+        path.dcid = id.value
+      }
+      // RFC 9000 §9.5: never reuse a connection ID on a second path.
+      None => return Err(QuicClientError::WouldBlock)
+    }
+  }
+  Ok(path)
+}
+
+///| Validate a new local path with PATH_CHALLENGE, using an unused peer connection ID
+///| (client only). `PathValidated` or `PathFailed` reports the outcome; the active path
+///| does not change. Fails with `WouldBlock` without a spare peer CID.
+pub fn QuicConnection::probe_path_us(self : QuicConnection, addr : PathAddr, now_us : Int64) -> Result[Array[QuicEvent], QuicClientError] {
+  self.check_migration(addr)?
+  self.set_now_us(now_us)
+  let path = self.path_with_spare_id(addr)?
+  self.candidate = Some(path)
+  self.start_challenge(path)
+  self.explicit_paths = true
+  let out : Array[QuicEvent] = []
+  self.flush(out)
+  Ok(out)
+}
+
+pub fn QuicConnection::probe_path(self : QuicConnection, addr : PathAddr, now_ms : Int64) -> Result[Array[QuicEvent], QuicClientError] {
+  self.probe_path_us(addr, clock_us(now_ms))
+}
+
+///| Move the connection to a new local path (client only, RFC 9000 §9.2): switch to an unused
+///| peer connection ID, restart congestion control, and validate the path unless a probe
+///| already did. Refused when the server sent `disable_active_migration`.
+pub fn QuicConnection::migrate_path_us(self : QuicConnection, addr : PathAddr, now_us : Int64) -> Result[Array[QuicEvent], QuicClientError] {
+  self.check_migration(addr)?
+  self.set_now_us(now_us)
+  let path = match self.candidate {
+    Some(c) => if c.addr.equals(addr) { c } else { self.path_with_spare_id(addr)? }
+    None => self.path_with_spare_id(addr)?
+  }
+  let out : Array[QuicEvent] = []
+  self.migrate_to(path, out)
+  self.flush(out)
+  Ok(out)
+}
+
+pub fn QuicConnection::migrate_path(self : QuicConnection, addr : PathAddr, now_ms : Int64) -> Result[Array[QuicEvent], QuicClientError] {
+  self.migrate_path_us(addr, clock_us(now_ms))
+}
+
+///| The path packets are sent on.
+pub fn QuicConnection::active_path(self : QuicConnection) -> PathAddr {
+  self.active.addr
+}
+
+///| Whether the active path's address has been validated.
+pub fn QuicConnection::is_path_validated(self : QuicConnection) -> Bool {
+  self.active.validated
+}
