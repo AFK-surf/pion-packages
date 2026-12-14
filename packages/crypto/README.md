@@ -2,7 +2,7 @@
 
 Zero-dependency, pure-Pion cryptographic primitives package (`World`-free, portable across Native and WebAssembly `wasm32`):
 
-- **Hash functions (FIPS 180-4)**: `Sha1`, `Sha224`, `Sha256`, `Sha384`, `Sha512` (streaming `new`, `update`, `update_slice`, `finalize`, `finalize_hex`, `reset`, `wipe` + one-shot `sha1`, `sha224`, `sha256`, `sha384`, `sha512`, `*_hex`). SHA-224 (v0.6.2) reuses the SHA-256 compression function with the FIPS 180-4 §5.3.2 initial value and returns the leftmost 28 bytes; it is tested with the FIPS 180-4 / RFC 3874 vectors.
+- **Hash functions (FIPS 180-4)**: `Sha1`, `Sha224`, `Sha256`, `Sha384`, `Sha512` (streaming `new`, `update`, `update_slice`, `finalize`, `finalize_hex`, `reset`, `wipe`, and `clone` on `Sha256` / `Sha384` / `Sha512` + one-shot `sha1`, `sha224`, `sha256`, `sha384`, `sha512`, `*_hex`). SHA-224 (v0.6.2) reuses the SHA-256 compression function with the FIPS 180-4 §5.3.2 initial value and returns the leftmost 28 bytes; it is tested with the FIPS 180-4 / RFC 3874 vectors.
 - **Message Authentication Codes (RFC 2104 / RFC 4231)**: `HmacSha256`, `HmacSha384`, `HmacSha512` (streaming with precomputed inner/outer pad states, `wipe`, `is_wiped`, `try_reset` / `try_update` / `try_update_slice` / `try_finalize` / `try_finalize_hex` returning `Err(InvalidKey)` after `wipe` while non-`try` methods abort on use after `wipe` + one-shot `hmac_sha256`, `hmac_sha384`, `hmac_sha512`, `*_hex`).
 - **Key Derivation (RFC 5869)**: `hkdf_sha256_extract`, `hkdf_sha256_expand`, `hkdf_sha256`, `hkdf_sha512_extract`, `hkdf_sha512_expand`, `hkdf_sha512`.
 - **Password-Based Key Derivation (RFC 8018 & RFC 7914)**: `pbkdf2_hmac_sha256`, `pbkdf2_hmac_sha512`, `scrypt`, `scrypt_with_max_mem`.
@@ -64,6 +64,10 @@ Zero-dependency, pure-Pion cryptographic primitives package (`World`-free, porta
 - Enforces modulus size `2048 <= bits(n) <= 8192`, odd `n`, odd `3 <= e < 2^33` (the BoringSSL bound, which caps verification cost), and full CRT parameter consistency (`p * q == n`, `dp == d mod (p-1)`, `dq == d mod (q-1)`, `e * dp ≡ 1 (mod p-1)`, `e * dq ≡ 1 (mod q-1)`, `q * qinv ≡ 1 (mod p)`).
 - `rsa_sign_rs256`, `rsa_sign_rs384`, and `rsa_sign_rs512` perform constant-time CRT exponentiation (fixed 4-bit window with branch-free table scan over every limb of `dp`/`dq`, branch-free reductions modulo the secret primes) followed by a **Bellcore fault self-check** (`s^e mod n == em`) before returning the signature. `audit/ct_ssa_check.py` checks the release SSA for data-dependent branches on these paths.
 - `rsa_verify_rs256`, `rsa_verify_rs384`, and `rsa_verify_rs512` reject wrong lengths and `sig >= n`, and perform a full-length `constant_time_eq` comparison of `s^e mod n` against the single canonical RFC 8017 PKCS#1 v1.5 `DigestInfo` block (with explicit ASN.1 `NULL`), preventing Bleichenbacher's forgery attacks.
+
+### v0.8.3: independent copies of a running hash
+
+`Sha256::clone`, `Sha384::clone` and `Sha512::clone` return a hasher with its own copy of the chaining value, the buffered partial block and the message length; no array is shared, so updating, finalizing or wiping one never changes the other. `finalize` already leaves a hasher as it was; `clone` is for continuing two ways from one prefix (e.g. a TLS transcript and a tentative message after it) without hashing the prefix twice. Tested across the 64- and 128-byte block boundaries against one-shot digests, including clones of clones and wiping either side.
 
 ### v0.8.0: ristretto255 (RFC 9496) and expand_message_xmd SHA-512 (RFC 9380)
 

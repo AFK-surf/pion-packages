@@ -131,7 +131,9 @@ Linux / Android arm64 with the SHA2 hardware capability, the ARMv8 SHA-256 instr
 portable C otherwise. Wasm32 and the other targets run `crypto::Sha256`. The hasher holds only
 bytes and integers (a 32-byte chaining value, a 64-byte block buffer, the fill and an `Int64`
 message length): there is no native handle to free, and it can be moved to another thread or
-shared in a `Mutex`.
+shared in a `Mutex`. `clone()` (0.1.7) returns an independent copy (its own chaining value, block
+buffer and length, on the native and the portable path), so one prefix can be continued two ways
+without hashing it twice.
 
 `Ed25519KeyPair::from_seed(seed)` expands a seed once (clamped scalar, nonce prefix and public
 key) so `sign` / `try_sign` skip the seed hash and the public-key base-point multiplication that

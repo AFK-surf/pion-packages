@@ -4279,6 +4279,47 @@ The Pion runs used less peak RSS and took longer in all three workloads. The Wir
 - `noise` SHA-256: `e0f3e92197f6c73f17cb5380d49b8c9f103f99ffcca29617d5ee68f11da2446f`
 - `wireguard` SHA-256: `12f1eafb7069abe2cc24622246669f95cf06a447b33b569d2b53f000755f56c8`
 
+### `tls13` (`v0.6.5`): running transcript hash
+
+Run 2026-12-14 on an otherwise idle cloud VM (Intel Xeon @ 2.20 GHz, 12 vCPUs, AVX-512F and
+AES-NI but no SHA extensions, so `crypto_accel` SHA-256 runs its portable C block function; one-minute
+load average 2.77 when the runs started, just after the builds, 1.67 at the end), every process
+pinned to core 1 (`taskset -c 1`); Pion `974cc451` bootstrapped from the seed on the VM,
+`--release`; Rust 1.100.1 `--release` with fat LTO and one codegen unit; rustls 0.23.49
+(aws-lc-rs). `scripts/bench_compare.py`, 1 warmup and 9 strictly interleaved rounds, stdout SHA-256
+identical across all implementations and rounds. 0.6.4 (`964e9a02`) and 0.6.5 built from the same
+bench driver and measured in the same rounds.
+
+| Workload | Implementation | Median / min / p95 (ms) | Throughput | Peak RSS (MiB) | vs baseline |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2,000 handshakes X25519 + 4 B ping | `pion_0.6.4` | 872.0 / 871.3 / 876.8 | 435,989 ns/op | 2.75 | 0.63× |
+| 2,000 handshakes X25519 + 4 B ping | `pion_0.6.5` | 827.9 / 824.9 / 829.9 | 413,941 ns/op | 2.62 | 0.67× |
+| 2,000 handshakes X25519 + 4 B ping | `rustls` | 552.1 / 550.3 / 558.6 | 276,063 ns/op | 4.25 | 1.00× |
+| 2,000 handshakes X25519MLKEM768 + 4 B ping | `pion_0.6.4` | 1,494.0 / 1,490.8 / 1,517.5 | 747,003 ns/op | 2.75 | 0.53× |
+| 2,000 handshakes X25519MLKEM768 + 4 B ping | `pion_0.6.5` | 1,221.1 / 1,217.7 / 1,230.7 | 610,564 ns/op | 2.75 | 0.65× |
+| 2,000 handshakes X25519MLKEM768 + 4 B ping | `rustls` | 791.3 / 786.4 / 794.9 | 395,652 ns/op | 4.50 | 1.00× |
+| 2,000 QUIC v1 TLS handshakes | `pion_0.6.4` | 823.8 / 818.7 / 827.7 | 411,895 ns/op | 2.75 | 0.75× |
+| 2,000 QUIC v1 TLS handshakes | `pion_0.6.5` | 774.6 / 771.0 / 777.8 | 387,295 ns/op | 2.75 | 0.80× |
+| 2,000 QUIC v1 TLS handshakes | `rustls` | 619.0 / 613.8 / 621.3 | 309,508 ns/op | 4.25 | 1.00× |
+| 64 MiB as 16 KiB records, AES-128-GCM | `pion_0.6.4` | 80.6 / 79.8 / 82.3 | 832.7 MB/s | 2.75 | 1.23× |
+| 64 MiB as 16 KiB records, AES-128-GCM | `pion_0.6.5` | 80.4 / 79.7 / 82.1 | 835.2 MB/s | 2.75 | 1.24× |
+| 64 MiB as 16 KiB records, AES-128-GCM | `rustls` | 99.3 / 98.8 / 102.5 | 675.7 MB/s | 4.25 | 1.00× |
+| 64 MiB as 16 KiB records, ChaCha20-Poly1305 | `pion_0.6.4` | 91.1 / 90.5 / 91.7 | 736.7 MB/s | 2.75 | 1.64× |
+| 64 MiB as 16 KiB records, ChaCha20-Poly1305 | `pion_0.6.5` | 90.7 / 90.1 / 91.9 | 740.2 MB/s | 2.75 | 1.64× |
+| 64 MiB as 16 KiB records, ChaCha20-Poly1305 | `rustls` | 149.0 / 148.6 / 149.2 | 450.5 MB/s | 4.38 | 1.00× |
+
+Hashes: `13a28d48…` (both handshake rows), `f5221864…` (QUIC), `a6ae5787…` (bulk). 0.6.4 hashed
+the whole transcript again for every `Hash(transcript)`: about five times per side (handshake
+keys, CertificateVerify, both Finished, the application secrets), each over everything so far.
+0.6.5 keeps a running SHA-256 / SHA-384 and takes a digest of its state, so each message is hashed
+once. Handshakes are 5.1 % (X25519), 18.3 % (X25519MLKEM768: the hellos carry the 1,184- and 1,088-byte
+key shares, so the re-hashed prefix was longest) and 6.0 % (QUIC) faster; the record rows do not touch the
+transcript and are unchanged (within 0.5 %). The gain depends on the SHA-256 speed: on Apple M5 Max
+(ARMv8 SHA-256 instructions; `/usr/bin/time -l`, 3,000 handshakes, two runs each) instructions
+retired drop 1.3 % (X25519, 6.85 → 6.77 G), 4.1 % (X25519MLKEM768, 9.84 → 9.44 G) and 1.4 % (QUIC,
+6.60 → 6.51 G). A second run on a 2-vCPU Xeon @ 2.00 GHz cloud VM (no SHA extensions, noisier: p95
+up to 1.84× the median) gave the same picture: −4.7 %, −16.0 % and −6.2 % for the three handshakes.
+
 ### `tls13` (`v0.6.4`): block copies for handshake encoding and the transcript
 
 Run 2026-12-14 on an otherwise idle Colab VM (Intel Xeon @ 2.20 GHz, 12 vCPUs; one-minute load
