@@ -1,0 +1,951 @@
+///| TLS 1.3 server handshake over complete, unprotected handshake messages (RFC 8446 §4),
+///| shared by `TlsServer` (TCP records) and `QuicTlsServer` (RFC 9001 CRYPTO streams).
+
+import "asn1"
+import "crypto"
+import "crypto_accel"
+import "mldsa87"
+import "mlkem768"
+
+///| Server handshake states.
+let sst_wait_ch : Int = 0
+
+///|
+let sst_wait_ch2 : Int = 1
+
+///|
+let sst_wait_cert : Int = 2
+
+///|
+let sst_wait_verdict : Int = 3
+
+///|
+let sst_wait_cv : Int = 4
+
+///|
+let sst_wait_finished : Int = 5
+
+///|
+let sst_connected : Int = 6
+
+///|
+let sst_failed : Int = 7
+
+///|
+let sst_closed : Int = 8
+
+///| The server's first flight and the secrets of every direction it determines.
+struct ServerFlight {
+  server_hello : Bytes
+  /// EncryptedExtensions, [CertificateRequest], Certificate, CertificateVerify, Finished.
+  messages : Bytes
+  suite : SuiteInfo
+  hs_rx : Bytes
+  hs_tx : Bytes
+  app_rx : Bytes
+  app_tx : Bytes
+  /// The client's `record_size_limit` (0 = none).
+  peer_record_limit : Int
+  /// The `record_size_limit` the server sent (0 = none).
+  own_record_limit : Int
+}
+
+///| Effects of one handshake message on the server's transport.
+enum ServerAction {
+  Continue
+  /// Send this HelloRetryRequest and wait for the second ClientHello.
+  Retry(Bytes)
+  Flight(ServerFlight)
+  VerifyChain(VerifyChainEffect)
+  Connected(HandshakeInfo)
+}
+
+///|
+struct ServerCore {
+  cfg : ServerConfig
+  quic : Bool
+  local_params : Bytes
+  random : Bytes
+  mut signature_rnd : Bytes
+  mut x25519_secret : Bytes
+  mut p256_secret : Bytes
+  mut p384_secret : Bytes
+  mut mlkem_m : Bytes
+  mut state : Int
+  mut transcript : StringBuilder
+  mut suite : SuiteInfo
+  mut group : Int
+  mut retried : Bool
+  mut first_hello : Option[ClientHelloMsg]
+  mut server_name : Option[String]
+  mut alpn : Option[String]
+  mut cv_scheme : Int
+  mut client_finished_key : Bytes
+  mut exporter_master_secret : Bytes
+  mut cert_requested : Bool
+  mut client_certs : Array[Bytes]
+  mut client_key : Option[PeerKey]
+  mut verify_mode : VerifyMode
+  mut anchor_der : Option[Bytes]
+  mut pending : Option[VerifyChainEffect]
+  mut peer_params : Option[Bytes]
+  mut early_data_offered : Bool
+  /// The client sent a non-empty `legacy_session_id` (middlebox compatibility mode).
+  mut compat_mode : Bool
+}
+
+///| Validate the configuration and own private copies of the entropy.
+fn ServerCore::new(cfg : ServerConfig, ent : ServerEntropy, quic : Bool, local_params : Bytes) -> Result[ServerCore, TlsError] {
+  if ent.random.length() != 32 {
+    return Err(TlsError::InvalidState("ServerHello.random must be 32 bytes"))
+  }
+  if cfg.credentials.length() == 0 {
+    return Err(TlsError::InvalidState("at least one server credential is required"))
+  }
+  for c in cfg.credentials {
+    if c.chain.length() == 0 {
+      return Err(TlsError::InvalidState("a server credential needs a certificate chain"))
+    }
+    check_server_key(c.key)?
+  }
+  let mut has_suite = false
+  for s in cfg.cipher_suites {
+    if suite_info(s) is Some(_) {
+      has_suite = true
+    }
+  }
+  if !has_suite {
+    return Err(TlsError::InvalidState("no implemented cipher suite configured"))
+  }
+  if cfg.supported_groups.length() == 0 {
+    return Err(TlsError::InvalidState("at least one key exchange group is required"))
+  }
+  for g in cfg.supported_groups {
+    let ok = if g == group_x25519 {
+      ent.x25519_secret.length() == 32
+    } else if g == group_x25519_mlkem768 {
+      ent.x25519_secret.length() == 32 && ent.mlkem_m.length() == 32
+    } else if g == group_secp256r1 {
+      ent.p256_secret.length() == 32
+    } else if g == group_secp384r1 {
+      ent.p384_secret.length() == 48
+    } else {
+      return Err(TlsError::InvalidState("unsupported server group " + g.to_string()))
+    }
+    if !ok {
+      return Err(TlsError::InvalidState("missing entropy for server group " + g.to_string()))
+    }
+  }
+  if ent.signature_rnd.length() != 0 && ent.signature_rnd.length() != 32 {
+    return Err(TlsError::InvalidState("signature_rnd must be empty or 32 bytes"))
+  }
+  if cfg.record_size_limit != 0 && (cfg.record_size_limit < 64 || cfg.record_size_limit > 16385) {
+    return Err(TlsError::InvalidState("record_size_limit must be within 64..=16385"))
+  }
+  match cfg.client_auth {
+    Some(auth) => {
+      if auth.signature_schemes.length() == 0 {
+        return Err(TlsError::InvalidState("client authentication needs signature schemes"))
+      }
+      if auth.anchor is TrustAnchor::PinnedLeaf && auth.pin_sha256.length() == 0 {
+        return Err(TlsError::InvalidState("a pinned client leaf needs pin_sha256"))
+      }
+      if auth.anchor is TrustAnchor::PinnedSpki {
+        return Err(TlsError::InvalidState("PinnedSpki is not available for client authentication"))
+      }
+    }
+    None => ()
+  }
+  let empty = Bytes::new(0)
+  Ok(ServerCore::{
+    cfg: cfg,
+    quic: quic,
+    local_params: owned_copy(local_params),
+    random: owned_copy(ent.random),
+    signature_rnd: owned_copy(ent.signature_rnd),
+    x25519_secret: owned_copy(ent.x25519_secret),
+    p256_secret: owned_copy(ent.p256_secret),
+    p384_secret: owned_copy(ent.p384_secret),
+    mlkem_m: owned_copy(ent.mlkem_m),
+    state: sst_wait_ch,
+    transcript: StringBuilder::new(),
+    suite: SuiteInfo::{ code: 0, hash: HashAlg::Sha256, key_len: 0 },
+    group: 0,
+    retried: false,
+    first_hello: None,
+    server_name: None,
+    alpn: None,
+    cv_scheme: 0,
+    client_finished_key: empty,
+    exporter_master_secret: empty,
+    cert_requested: false,
+    client_certs: [],
+    client_key: None,
+    verify_mode: VerifyMode::HostSystem,
+    anchor_der: None,
+    pending: None,
+    peer_params: None,
+    early_data_offered: false,
+    compat_mode: false,
+  })
+}
+
+///|
+fn ServerCore::transcript_hash(self : ServerCore) -> Bytes {
+  hash_bytes(self.suite.hash, self.transcript.to_bytes())
+}
+
+///|
+fn ServerCore::is_suspended(self : ServerCore) -> Bool {
+  self.state == sst_wait_verdict
+}
+
+///| Zeroize every ephemeral secret.
+fn ServerCore::retire_ephemeral(self : ServerCore) -> Unit {
+  let empty = Bytes::new(0)
+  wipe_tls_bytes(self.x25519_secret)
+  wipe_tls_bytes(self.p256_secret)
+  wipe_tls_bytes(self.p384_secret)
+  wipe_tls_bytes(self.mlkem_m)
+  self.x25519_secret = empty
+  self.p256_secret = empty
+  self.p384_secret = empty
+  self.mlkem_m = empty
+}
+
+///| Release the private handshake material after completion, cancellation or failure.
+fn ServerCore::retire(self : ServerCore) -> Unit {
+  self.retire_ephemeral()
+  // Normally erased right after signing; this covers failure or close before that.
+  wipe_tls_bytes(self.signature_rnd)
+  self.signature_rnd = Bytes::new(0)
+  wipe_tls_bytes(self.client_finished_key)
+  self.client_finished_key = Bytes::new(0)
+  self.retire_exporter_secret()
+  self.pending = None
+}
+
+///|
+fn ServerCore::retire_exporter_secret(self : ServerCore) -> Unit {
+  wipe_tls_bytes(self.exporter_master_secret)
+  self.exporter_master_secret = Bytes::new(0)
+}
+
+///| Dispatch one complete handshake message.
+fn ServerCore::handle_handshake(self : ServerCore, msg_type : Int, raw : Bytes, body : Bytes) -> Result[ServerAction, TlsError] {
+  let st = self.state
+  if st == sst_wait_ch || st == sst_wait_ch2 {
+    if msg_type != hs_client_hello {
+      return Err(TlsError::UnexpectedMessage("expected ClientHello"))
+    }
+    return self.on_client_hello(raw, body)
+  }
+  if st == sst_wait_cert {
+    if msg_type != hs_certificate {
+      return Err(TlsError::UnexpectedMessage("expected client Certificate"))
+    }
+    return self.on_client_certificate(raw, body)
+  }
+  if st == sst_wait_cv {
+    if msg_type != hs_certificate_verify {
+      return Err(TlsError::UnexpectedMessage("expected client CertificateVerify"))
+    }
+    self.on_client_certificate_verify(raw, body)?
+    return Ok(ServerAction::Continue)
+  }
+  if st == sst_wait_finished {
+    if msg_type != hs_finished {
+      return Err(TlsError::UnexpectedMessage("expected client Finished"))
+    }
+    return self.on_client_finished(raw, body)
+  }
+  Err(TlsError::UnexpectedMessage("handshake message in server state " + st.to_string()))
+}
+
+///| Pick the server's most preferred implemented suite the client offers.
+fn ServerCore::select_suite(self : ServerCore, hello : ClientHelloMsg) -> Option[SuiteInfo] {
+  for s in self.cfg.cipher_suites {
+    if int_array_contains(hello.cipher_suites, s) {
+      match suite_info(s) {
+        Some(info) => return Some(info)
+        None => ()
+      }
+    }
+  }
+  None
+}
+
+///| Case-insensitive host name match with a one-label `*.` wildcard.
+fn server_name_matches(pattern : String, name : String) -> Bool {
+  let p = ascii_lower(pattern).to_bytes()
+  let n = ascii_lower(name).to_bytes()
+  if bytes_equal(p, n) {
+    return true
+  }
+  if p.length() < 3 || p[0].to_int() != 0x2A || p[1].to_int() != 0x2E {
+    return false
+  }
+  // `*.example.com` matches `x.example.com`: a non-empty first label, then the suffix.
+  let suffix_len = p.length() - 1
+  let label_len = n.length() - suffix_len
+  if label_len <= 0 {
+    return false
+  }
+  for i in 0..<label_len {
+    if n[i].to_int() == 0x2E {
+      return false
+    }
+  }
+  bytes_equal(n.slice(label_len, n.length()), p.slice(1, p.length()))
+}
+
+///|
+fn option_string_equal(a : Option[String], b : Option[String]) -> Bool {
+  match a {
+    Some(x) => match b {
+      Some(y) => x == y
+      None => false
+    }
+    None => b is None
+  }
+}
+
+///|
+fn string_arrays_equal(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+///| Credential for the client's name and signature schemes.
+fn ServerCore::select_credential(self : ServerCore, hello : ClientHelloMsg) -> Result[ServerCredential, TlsError] {
+  let mut name_known = false
+  let mut fallback : Option[ServerCredential] = None
+  match hello.server_name {
+    Some(name) => {
+      for c in self.cfg.credentials {
+        for pattern in c.names {
+          if server_name_matches(pattern, name) {
+            name_known = true
+            if int_array_contains(hello.signature_schemes, server_key_scheme(c.key)) {
+              return Ok(c)
+            }
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  for c in self.cfg.credentials {
+    if c.names.length() == 0 {
+      name_known = true
+      if fallback.is_none() && int_array_contains(hello.signature_schemes, server_key_scheme(c.key)) {
+        fallback = Some(c)
+      }
+    }
+  }
+  match fallback {
+    Some(c) => Ok(c)
+    None =>
+    if !name_known {
+      Err(TlsError::LocalAlert(alert_unrecognized_name, "no credential serves the requested server name"))
+    } else {
+      Err(TlsError::HandshakeFailure("no credential matches the client's signature_algorithms"))
+    }
+  }
+}
+
+///| Negotiate ALPN: the server's most preferred protocol the client offers.
+fn ServerCore::select_alpn(self : ServerCore, hello : ClientHelloMsg) -> Result[Option[String], TlsError] {
+  if self.cfg.alpn.length() == 0 || hello.alpn.length() == 0 {
+    if self.quic {
+      return Err(TlsError::LocalAlert(alert_no_application_protocol, "QUIC requires an application protocol"))
+    }
+    return Ok(None)
+  }
+  for p in self.cfg.alpn {
+    for q in hello.alpn {
+      if p == q {
+        return Ok(Some(p))
+      }
+    }
+  }
+  Err(TlsError::LocalAlert(alert_no_application_protocol, "no application protocol in common"))
+}
+
+///|
+fn ServerCore::on_client_hello(self : ServerCore, raw : Bytes, body : Bytes) -> Result[ServerAction, TlsError] {
+  let hello = parse_client_hello(body)?
+  if !int_array_contains(hello.versions, 0x0304) {
+    return Err(TlsError::ProtocolVersion)
+  }
+  if hello.legacy_version != 0x0303 {
+    return Err(TlsError::ProtocolVersion)
+  }
+  if self.quic && hello.transport_params is None {
+    return Err(TlsError::MissingExtension("quic_transport_parameters"))
+  }
+  if !self.quic && hello.transport_params is Some(_) {
+    return Err(TlsError::UnsupportedExtension("quic_transport_parameters over TLS"))
+  }
+  if !hello.has(ext_signature_algorithms) {
+    return Err(TlsError::MissingExtension("signature_algorithms"))
+  }
+  if !hello.has(ext_supported_groups) {
+    return Err(TlsError::MissingExtension("supported_groups"))
+  }
+  let shares = match hello.key_shares {
+    Some(s) => s
+    None => return Err(TlsError::MissingExtension("key_share"))
+  }
+  for s in shares {
+    if !int_array_contains(hello.groups, s.0) {
+      return Err(TlsError::IllegalParameter("key share for a group outside supported_groups"))
+    }
+  }
+  // RFC 8446 §4.2.2: a cookie only echoes one this server sent, and it sends none.
+  if hello.cookie is Some(_) {
+    return Err(TlsError::IllegalParameter("cookie that this server did not send"))
+  }
+  self.compat_mode = hello.session_id.length() > 0
+  let suite = match self.select_suite(hello) {
+    Some(s) => s
+    None => return Err(TlsError::HandshakeFailure("no cipher suite in common"))
+  }
+  if self.retried {
+    self.check_second_hello(hello, shares, suite)?
+  }
+  let alpn = self.select_alpn(hello)?
+  let credential = self.select_credential(hello)?
+  // Prefer a group the client sent a share for; otherwise ask for one.
+  let mut selected = -1
+  let mut client_share = Bytes::new(0)
+  for g in self.cfg.supported_groups {
+    if selected == -1 {
+      for s in shares {
+        if s.0 == g {
+          selected = g
+          client_share = s.1
+        }
+      }
+    }
+  }
+  if selected == -1 {
+    if self.retried {
+      return Err(TlsError::IllegalParameter("second ClientHello lacks the requested key share"))
+    }
+    for g in self.cfg.supported_groups {
+      if selected == -1 && int_array_contains(hello.groups, g) {
+        selected = g
+      }
+    }
+    if selected == -1 {
+      return Err(TlsError::HandshakeFailure("no key exchange group in common"))
+    }
+    return Ok(self.hello_retry(raw, hello, suite, selected))
+  }
+  self.suite = suite
+  self.group = selected
+  self.server_name = hello.server_name
+  self.alpn = alpn
+  self.early_data_offered = hello.early_data
+  self.peer_params = hello.transport_params
+  let (server_share, shared) = self.key_exchange(selected, client_share)?
+  self.retire_ephemeral()
+  let flight = self.build_flight(raw, hello, server_share, shared, credential)
+  wipe_tls_bytes(shared)
+  flight
+}
+
+///| RFC 8446 §4.1.2: the second ClientHello repeats the first except for the requested share.
+fn ServerCore::check_second_hello(self : ServerCore, hello : ClientHelloMsg, shares : Array[(Int, Bytes)], suite : SuiteInfo) -> Result[Unit, TlsError] {
+  let first = match self.first_hello {
+    Some(h) => h
+    None => return Err(TlsError::InternalError("missing first ClientHello"))
+  }
+  if suite.code != self.suite.code {
+    return Err(TlsError::IllegalParameter("cipher suite changed after HelloRetryRequest"))
+  }
+  if shares.length() != 1 || shares[0].0 != self.group {
+    return Err(TlsError::IllegalParameter("second ClientHello does not answer the HelloRetryRequest"))
+  }
+  if !bytes_equal(hello.random, first.random) || !bytes_equal(hello.session_id, first.session_id) {
+    return Err(TlsError::IllegalParameter("second ClientHello changed random or legacy_session_id"))
+  }
+  if !option_string_equal(hello.server_name, first.server_name) || !string_arrays_equal(hello.alpn, first.alpn) {
+    return Err(TlsError::IllegalParameter("second ClientHello changed server_name or ALPN"))
+  }
+  if hello.cookie is Some(_) || hello.early_data {
+    return Err(TlsError::IllegalParameter("second ClientHello carries a cookie or early_data"))
+  }
+  Ok(())
+}
+
+///| HelloRetryRequest selecting `group`; the transcript restarts with `message_hash`.
+fn ServerCore::hello_retry(self : ServerCore, raw : Bytes, hello : ClientHelloMsg, suite : SuiteInfo, group : Int) -> ServerAction {
+  let b = StringBuilder::new()
+  push_u16(b, 0x0303)
+  b.write_bytes(crypto_hex(hello_retry_random_hex))
+  push_vec8(b, hello.session_id)
+  push_u16(b, suite.code)
+  push_u8(b, 0)
+  let exts = StringBuilder::new()
+  push_u16(exts, ext_supported_versions)
+  push_u16(exts, 2)
+  push_u16(exts, 0x0304)
+  push_u16(exts, ext_key_share)
+  push_u16(exts, 2)
+  push_u16(exts, group)
+  push_vec16(b, exts.to_bytes())
+  let hrr = handshake_message(hs_server_hello, b.to_bytes())
+  let tr = StringBuilder::new()
+  tr.write_bytes(handshake_message(hs_message_hash, hash_bytes(suite.hash, raw)))
+  tr.write_bytes(hrr)
+  self.transcript = tr
+  self.suite = suite
+  self.group = group
+  self.retried = true
+  self.first_hello = Some(hello)
+  self.state = sst_wait_ch2
+  ServerAction::Retry(hrr)
+}
+
+///| Server key share and shared secret for `group`.
+fn ServerCore::key_exchange(self : ServerCore, group : Int, client_share : Bytes) -> Result[(Bytes, Bytes), TlsError] {
+  if group == group_x25519_mlkem768 {
+    // RFC 10024: ML-KEM-768 encapsulation to `ek` and X25519 with the trailing 32 bytes.
+    if client_share.length() != mlkem768::x25519_mlkem768_client_share_len {
+      return Err(TlsError::IllegalParameter("bad X25519MLKEM768 key share length"))
+    }
+    let enc = match mlkem768::encapsulate(client_share.slice(0, 1184), self.mlkem_m) {
+      Ok(v) => v
+      Err(_) => return Err(TlsError::IllegalParameter("invalid X25519MLKEM768 key share"))
+    }
+    let ecdh = match crypto_accel::x25519(self.x25519_secret, client_share.slice(1184, 1216)) {
+      Ok(v) => v
+      Err(_) => {
+        wipe_tls_bytes(enc.shared_secret)
+        return Err(TlsError::IllegalParameter("invalid X25519MLKEM768 key share"))
+      }
+    }
+    let pk = match crypto_accel::x25519_public_key(self.x25519_secret) {
+      Ok(v) => v
+      Err(_) => return Err(TlsError::InternalError("X25519 public key"))
+    }
+    let shared = enc.shared_secret.concat(ecdh)
+    wipe_tls_bytes(enc.shared_secret)
+    wipe_tls_bytes(ecdh)
+    return Ok((enc.ciphertext.concat(pk), shared))
+  }
+  if group == group_x25519 {
+    if client_share.length() != 32 {
+      return Err(TlsError::IllegalParameter("bad X25519 key share length"))
+    }
+    let shared = match crypto_accel::x25519(self.x25519_secret, client_share) {
+      Ok(v) => v
+      Err(_) => return Err(TlsError::IllegalParameter("invalid X25519 key share"))
+    }
+    return match crypto_accel::x25519_public_key(self.x25519_secret) {
+      Ok(pk) => Ok((pk, shared))
+      Err(_) => Err(TlsError::InternalError("X25519 public key"))
+    }
+  }
+  if group == group_secp256r1 {
+    if client_share.length() != 65 || client_share[0].to_int() != 4 {
+      return Err(TlsError::IllegalParameter("bad P-256 key share"))
+    }
+    let shared = match crypto::p256_ecdh(self.p256_secret, client_share) {
+      Ok(v) => v
+      Err(_) => return Err(TlsError::IllegalParameter("invalid P-256 key share"))
+    }
+    return match crypto::p256_public_key(self.p256_secret) {
+      Ok(pk) => Ok((pk, shared))
+      Err(_) => Err(TlsError::InternalError("P-256 public key"))
+    }
+  }
+  if client_share.length() != 97 || client_share[0].to_int() != 4 {
+    return Err(TlsError::IllegalParameter("bad P-384 key share"))
+  }
+  let shared = match crypto::p384_ecdh(self.p384_secret, client_share) {
+    Ok(v) => v
+    Err(_) => return Err(TlsError::IllegalParameter("invalid P-384 key share"))
+  }
+  match crypto::p384_public_key(self.p384_secret) {
+    Ok(pk) => Ok((pk, shared))
+    Err(_) => Err(TlsError::InternalError("P-384 public key"))
+  }
+}
+
+///| DER `ECDSA-Sig-Value` from a fixed-width `r || s`.
+fn ecdsa_rs_to_der(rs : Bytes) -> Bytes {
+  let half = rs.length() / 2
+  let body = asn1::DerWriter::new()
+  body.write_integer_bytes(prepend_zero_for_positive_int(rs.slice(0, half)))
+  body.write_integer_bytes(prepend_zero_for_positive_int(rs.slice(half, rs.length())))
+  let seq = asn1::DerWriter::new()
+  seq.write_sequence(body.to_bytes())
+  seq.to_bytes()
+}
+
+///| Sign `content` with a server key.
+fn server_sign(key : ServerKey, content : Bytes, rnd : Bytes) -> Result[Bytes, TlsError] {
+  let r = match key {
+    ServerKey::Ed25519(seed) => crypto_accel::ed25519_sign(seed, content)
+    ServerKey::EcdsaP256(d) => match crypto::p256_sign_es256(d, content) {
+      Ok(rs) => Ok(ecdsa_rs_to_der(rs))
+      Err(e) => Err(e)
+    }
+    ServerKey::EcdsaP384(d) => match crypto::p384_sign_es384(d, content) {
+      Ok(rs) => Ok(ecdsa_rs_to_der(rs))
+      Err(e) => Err(e)
+    }
+    ServerKey::MlDsa87(sk) => {
+      let signed = if rnd.length() == 32 { mldsa87::sign_with_rnd(content, sk, rnd) } else { mldsa87::sign_deterministic(content, sk) }
+      return match signed {
+        Ok(sig) => Ok(sig)
+        Err(_) => Err(TlsError::InternalError("ML-DSA-87 signing failed"))
+      }
+    }
+  }
+  match r {
+    Ok(sig) => Ok(sig)
+    Err(e) => Err(TlsError::InternalError("CertificateVerify signing failed: " + crypto::crypto_error_message(e)))
+  }
+}
+
+///|
+fn ext_block(sb : StringBuilder, t : Int, data : Bytes) -> Unit {
+  push_u16(sb, t)
+  push_vec16(sb, data)
+}
+
+///| ServerHello, the encrypted flight and every traffic secret (RFC 8446 §4.1.3–§4.4.4, §7.1).
+fn ServerCore::build_flight(
+  self : ServerCore,
+  raw : Bytes,
+  hello : ClientHelloMsg,
+  server_share : Bytes,
+  shared : Bytes,
+  credential : ServerCredential,
+) -> Result[ServerAction, TlsError] {
+  let h = self.suite.hash
+  let hl = hash_len(h)
+  let empty = Bytes::new(0)
+  // ServerHello
+  let shb = StringBuilder::new()
+  push_u16(shb, 0x0303)
+  shb.write_bytes(self.random)
+  push_vec8(shb, hello.session_id)
+  push_u16(shb, self.suite.code)
+  push_u8(shb, 0)
+  let she = StringBuilder::new()
+  push_u16(she, ext_supported_versions)
+  push_u16(she, 2)
+  push_u16(she, 0x0304)
+  let ks = StringBuilder::new()
+  push_u16(ks, self.group)
+  push_vec16(ks, server_share)
+  ext_block(she, ext_key_share, ks.to_bytes())
+  push_vec16(shb, she.to_bytes())
+  let sh = handshake_message(hs_server_hello, shb.to_bytes())
+  self.transcript.write_bytes(raw)
+  self.transcript.write_bytes(sh)
+  // Handshake secrets.
+  let early = hkdf_extract(h, empty, Bytes::new(hl))
+  let derived = derive_secret(h, early, "derived", hash_bytes(h, empty))
+  let handshake_secret = hkdf_extract(h, derived, shared)
+  wipe_tls_bytes(early)
+  wipe_tls_bytes(derived)
+  let th = self.transcript_hash()
+  let c_hs = derive_secret(h, handshake_secret, "c hs traffic", th)
+  let s_hs = derive_secret(h, handshake_secret, "s hs traffic", th)
+  self.client_finished_key = hkdf_expand_label(h, c_hs, "finished", empty, hl)
+  let server_finished_key = hkdf_expand_label(h, s_hs, "finished", empty, hl)
+  // EncryptedExtensions
+  let ee = StringBuilder::new()
+  if hello.server_name is Some(_) {
+    ext_block(ee, ext_server_name, empty)
+  }
+  match self.alpn {
+    Some(p) => {
+      let l = StringBuilder::new()
+      push_vec8(l, p.to_bytes())
+      let a = StringBuilder::new()
+      push_vec16(a, l.to_bytes())
+      ext_block(ee, ext_alpn, a.to_bytes())
+    }
+    None => ()
+  }
+  let mut own_record_limit = 0
+  if !self.quic && hello.record_size_limit > 0 && self.cfg.record_size_limit > 0 {
+    own_record_limit = self.cfg.record_size_limit
+    let l = StringBuilder::new()
+    push_u16(l, own_record_limit)
+    ext_block(ee, ext_record_size_limit, l.to_bytes())
+  }
+  if self.quic {
+    ext_block(ee, ext_quic_transport_parameters, self.local_params)
+  }
+  let eeb = StringBuilder::new()
+  push_vec16(eeb, ee.to_bytes())
+  let flight = StringBuilder::new()
+  let ee_msg = handshake_message(hs_encrypted_extensions, eeb.to_bytes())
+  self.transcript.write_bytes(ee_msg)
+  flight.write_bytes(ee_msg)
+  // CertificateRequest
+  match self.cfg.client_auth {
+    Some(auth) => {
+      let crb = StringBuilder::new()
+      push_u8(crb, 0)
+      let ce = StringBuilder::new()
+      let sa = StringBuilder::new()
+      push_vec16(sa, u16_list(auth.signature_schemes))
+      ext_block(ce, ext_signature_algorithms, sa.to_bytes())
+      push_vec16(crb, ce.to_bytes())
+      let cr = handshake_message(hs_certificate_request, crb.to_bytes())
+      self.transcript.write_bytes(cr)
+      flight.write_bytes(cr)
+      self.cert_requested = true
+    }
+    None => ()
+  }
+  // Certificate
+  let list = StringBuilder::new()
+  for der in credential.chain {
+    push_vec24(list, der)
+    push_u16(list, 0)
+  }
+  let cb = StringBuilder::new()
+  push_u8(cb, 0)
+  push_vec24(cb, list.to_bytes())
+  let cert = handshake_message(hs_certificate, cb.to_bytes())
+  self.transcript.write_bytes(cert)
+  flight.write_bytes(cert)
+  // CertificateVerify
+  self.cv_scheme = server_key_scheme(credential.key)
+  let content = certificate_verify_content(self.transcript_hash())
+  let signed = server_sign(credential.key, content, self.signature_rnd)
+  wipe_tls_bytes(self.signature_rnd)
+  self.signature_rnd = empty
+  let sig = match signed {
+    Ok(s) => s
+    Err(e) => {
+      wipe_tls_bytes(handshake_secret)
+      wipe_tls_bytes(c_hs)
+      wipe_tls_bytes(s_hs)
+      wipe_tls_bytes(server_finished_key)
+      return Err(e)
+    }
+  }
+  let cvb = StringBuilder::new()
+  push_u16(cvb, self.cv_scheme)
+  push_vec16(cvb, sig)
+  let cv = handshake_message(hs_certificate_verify, cvb.to_bytes())
+  self.transcript.write_bytes(cv)
+  flight.write_bytes(cv)
+  // Finished
+  let fin = handshake_message(hs_finished, hmac(h, server_finished_key, self.transcript_hash()))
+  wipe_tls_bytes(server_finished_key)
+  self.transcript.write_bytes(fin)
+  flight.write_bytes(fin)
+  // Application secrets at the server Finished boundary.
+  let th_fin = self.transcript_hash()
+  let derived2 = derive_secret(h, handshake_secret, "derived", hash_bytes(h, empty))
+  let master = hkdf_extract(h, derived2, Bytes::new(hl))
+  wipe_tls_bytes(derived2)
+  wipe_tls_bytes(handshake_secret)
+  let c_ap = derive_secret(h, master, "c ap traffic", th_fin)
+  let s_ap = derive_secret(h, master, "s ap traffic", th_fin)
+  self.exporter_master_secret = derive_secret(h, master, "exp master", th_fin)
+  wipe_tls_bytes(master)
+  self.state = if self.cert_requested { sst_wait_cert } else { sst_wait_finished }
+  Ok(
+    ServerAction::Flight(ServerFlight::{
+      server_hello: sh,
+      messages: flight.to_bytes(),
+      suite: self.suite,
+      hs_rx: c_hs,
+      hs_tx: s_hs,
+      app_rx: c_ap,
+      app_tx: s_ap,
+      peer_record_limit: hello.record_size_limit,
+      own_record_limit: own_record_limit,
+    }),
+  )
+}
+
+///| The configured client authentication policy (present whenever a certificate was requested).
+fn ServerCore::client_auth(self : ServerCore) -> ClientAuth {
+  match self.cfg.client_auth {
+    Some(a) => a
+    None => ClientAuth::{ required: false, anchor: TrustAnchor::System, pin_sha256: [], signature_schemes: [] }
+  }
+}
+
+///|
+fn ServerCore::on_client_certificate(self : ServerCore, raw : Bytes, body : Bytes) -> Result[ServerAction, TlsError] {
+  let r = Reader::new(body)
+  let ctx = r.vec8()?
+  if ctx.length() != 0 {
+    return Err(TlsError::IllegalParameter("certificate_request_context does not match"))
+  }
+  let list = Reader::new(r.vec24()?)
+  r.expect_end("Certificate")?
+  let certs : Array[Bytes] = []
+  while !list.is_empty() {
+    let der = list.vec24()?
+    if der.length() == 0 {
+      return Err(TlsError::Decode("empty certificate entry"))
+    }
+    // RFC 8446 §4.4.2: only extensions the server's CertificateRequest asked for may
+    // appear, and it asked for none.
+    if list.vec16()?.length() != 0 {
+      return Err(TlsError::UnsupportedExtension("unsolicited client certificate extension"))
+    }
+    certs.push(der)
+    if certs.length() > 32 {
+      return Err(TlsError::Decode("too many certificates"))
+    }
+  }
+  self.transcript.write_bytes(raw)
+  let auth = self.client_auth()
+  if certs.length() == 0 {
+    if auth.required {
+      return Err(TlsError::LocalAlert(alert_certificate_required, "client certificate required"))
+    }
+    self.state = sst_wait_finished
+    return Ok(ServerAction::Continue)
+  }
+  self.client_certs = certs
+  let leaf = match asn1::parse_x509_der(certs[0]) {
+    Ok(c) => c
+    Err(e) => return Err(TlsError::BadCertificate("client leaf: " + asn1::asn1_error_message(e)))
+  }
+  match check_leaf_key_usage(leaf) {
+    Ok(_) => ()
+    Err(m) => return Err(TlsError::BadCertificate(m))
+  }
+  match peer_key_from_cert(leaf, self.cfg.min_rsa_bits) {
+    Ok(k) => self.client_key = Some(k)
+    Err(m) => return Err(TlsError::UnsupportedCertificate(m))
+  }
+  match auth.anchor {
+    TrustAnchor::PinnedLeaf | TrustAnchor::PinnedSpki => {
+      if !digest_matches(auth.pin_sha256, crypto::sha256(certs[0])) {
+        return Err(TlsError::BadCertificate("client certificate pin mismatch"))
+      }
+      match check_client_leaf(leaf, self.cfg.now_unix) {
+        Ok(_) => ()
+        Err(m) => return Err(TlsError::BadCertificate(m))
+      }
+      self.verify_mode = VerifyMode::LeafPin
+    }
+    TrustAnchor::SingleCaDer(ca) => {
+      let store = match RootStore::single(ca) {
+        Ok(s) => s
+        Err(m) => return Err(TlsError::BadCertificate(m))
+      }
+      match verify_client_chain(certs, store, self.cfg.now_unix, self.cfg.min_rsa_bits) {
+        Ok(der) => self.anchor_der = Some(der)
+        Err(m) => return Err(TlsError::BadCertificate(m))
+      }
+      self.verify_mode = VerifyMode::PrivateCa
+    }
+    TrustAnchor::Roots(store) => {
+      match verify_client_chain(certs, store, self.cfg.now_unix, self.cfg.min_rsa_bits) {
+        Ok(der) => self.anchor_der = Some(der)
+        Err(m) => return Err(TlsError::BadCertificate(m))
+      }
+      self.verify_mode = VerifyMode::RootStore
+    }
+    TrustAnchor::System => {
+      self.verify_mode = VerifyMode::HostSystem
+      let eff = VerifyChainEffect::{ der_certs: certs, server_name: "", anchor: TrustAnchor::System, required_cert_algorithm: None }
+      self.pending = Some(eff)
+      self.state = sst_wait_verdict
+      return Ok(ServerAction::VerifyChain(eff))
+    }
+  }
+  self.state = sst_wait_cv
+  Ok(ServerAction::Continue)
+}
+
+///| Apply the host's verdict on the client chain.
+fn ServerCore::resume_verify(self : ServerCore, verdict : Result[Unit, String]) -> Result[Unit, TlsError] {
+  if self.state != sst_wait_verdict {
+    return Err(TlsError::InvalidState("no certificate verification pending"))
+  }
+  self.pending = None
+  match verdict {
+    Ok(_) => ()
+    Err(reason) => return Err(TlsError::BadCertificate(reason))
+  }
+  self.state = sst_wait_cv
+  Ok(())
+}
+
+///|
+fn ServerCore::on_client_certificate_verify(self : ServerCore, raw : Bytes, body : Bytes) -> Result[Unit, TlsError] {
+  let r = Reader::new(body)
+  let scheme = r.u16()?
+  let sig = r.vec16()?
+  r.expect_end("CertificateVerify")?
+  if !int_array_contains(self.client_auth().signature_schemes, scheme) || !signature_scheme_supported(scheme) {
+    return Err(TlsError::IllegalParameter("client CertificateVerify uses an unrequested signature scheme"))
+  }
+  let key = match self.client_key {
+    Some(k) => k
+    None => return Err(TlsError::InternalError("missing client key"))
+  }
+  let content = client_certificate_verify_content(self.transcript_hash())
+  verify_scheme_signature(scheme, key, content, sig)?
+  self.transcript.write_bytes(raw)
+  self.state = sst_wait_finished
+  Ok(())
+}
+
+///|
+fn ServerCore::on_client_finished(self : ServerCore, raw : Bytes, body : Bytes) -> Result[ServerAction, TlsError] {
+  let h = self.suite.hash
+  if body.length() != hash_len(h) {
+    return Err(TlsError::Decode("Finished has the wrong length"))
+  }
+  let expected = hmac(h, self.client_finished_key, self.transcript_hash())
+  if !crypto::constant_time_eq(expected, body) {
+    return Err(TlsError::DecryptError("client Finished verify_data mismatch"))
+  }
+  self.transcript.write_bytes(raw)
+  wipe_tls_bytes(self.client_finished_key)
+  self.client_finished_key = Bytes::new(0)
+  self.state = sst_connected
+  // The transcript is no longer needed.
+  self.transcript = StringBuilder::new()
+  Ok(
+    ServerAction::Connected(HandshakeInfo::{
+      cipher_suite: self.suite.code,
+      group: self.group,
+      signature_scheme: self.cv_scheme,
+      alpn: self.alpn,
+      hello_retry: self.retried,
+      verify_mode: self.verify_mode,
+      anchor_der: self.anchor_der,
+      client_cert_requested: self.cert_requested,
+      peer_certificates: self.client_certs,
+      ech_accepted: false,
+    }),
+  )
+}
+
+///| RFC 8446 §7.5 exporter on the server side.
+fn ServerCore::export_keying_material(self : ServerCore, label : Bytes, context : Option[Bytes], length : Int) -> Result[Bytes, TlsError] {
+  if self.state != sst_connected || self.exporter_master_secret.length() == 0 {
+    return Err(TlsError::InvalidState("exporter requires a completed, open handshake"))
+  }
+  export_with_secret(self.suite.hash, self.exporter_master_secret, label, context, length)
+}

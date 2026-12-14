@@ -4076,6 +4076,27 @@ The Pion runs used less peak RSS and took longer in all three workloads. The Wir
 - `noise` SHA-256: `e0f3e92197f6c73f17cb5380d49b8c9f103f99ffcca29617d5ee68f11da2446f`
 - `wireguard` SHA-256: `12f1eafb7069abe2cc24622246669f95cf06a447b33b569d2b53f000755f56c8`
 
+### `tls13` (`v0.6.0`): client and server against rustls
+
+2026-12-14, AMD Ryzen 7 PRO 8845HS (one pinned core, shared host), Pion `835e38ca` `--release`, rustls 0.23.49 (aws-lc-rs) and Go 1.24.4, `sh packages/tls13/bench/run_bench.sh` (1 warmup, 9 interleaved rounds, stdout SHA-256 identical). Pion `TlsClient` <-> `TlsServer` and `QuicTlsClient` <-> `QuicTlsServer`; rustls and Go also run both ends in one process. Method, hashes and the profile breakdown: [packages/tls13/BENCHMARKS.md](packages/tls13/BENCHMARKS.md).
+
+| Workload | Implementation | Median / min / p95 (ms) | ns/op | MB/s | Peak RSS (MiB) | vs rustls |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2,000 handshakes + 4 B ping (X25519) | `pion` | 468.9 / 446.7 / 491.5 | 234,455 | — | 2.79 | 0.66× |
+| 2,000 handshakes + 4 B ping (X25519) | `rustls` | 308.3 / 294.2 / 360.8 | 154,163 | — | 4.61 | 1.00× |
+| 2,000 handshakes + 4 B ping (X25519) | `go_crypto_tls` | 648.6 / 613.1 / 697.1 | 324,302 | — | 11.49 | 0.48× |
+| 2,000 handshakes (X25519MLKEM768) | `pion` | 1224.4 / 1177.2 / 1318.2 | 612,218 | — | 2.66 | 0.33× |
+| 2,000 handshakes (X25519MLKEM768) | `rustls` | 403.5 / 382.5 / 424.0 | 201,769 | — | 4.93 | 1.00× |
+| 2,000 QUIC v1 TLS handshakes | `pion` | 491.8 / 427.2 / 649.3 | 245,900 | — | 2.79 | 0.72× |
+| 2,000 QUIC v1 TLS handshakes | `rustls` | 353.3 / 301.5 / 435.8 | 176,671 | — | 4.38 | 1.00× |
+| 256 MiB, AES-128-GCM | `pion` | 118.7 / 109.1 / 131.0 | — | 2,262 | 2.79 | 0.83× |
+| 256 MiB, AES-128-GCM | `rustls` | 98.9 / 95.2 / 106.8 | — | 2,715 | 4.70 | 1.00× |
+| 256 MiB, AES-128-GCM | `go_crypto_tls` | 130.0 / 120.6 / 143.9 | — | 2,065 | 6.95 | 0.76× |
+| 256 MiB, ChaCha20-Poly1305 | `pion` | 348.1 / 329.4 / 375.5 | — | 771 | 2.84 | 0.69× |
+| 256 MiB, ChaCha20-Poly1305 | `rustls` | 239.9 / 224.3 / 246.8 | — | 1,119 | 4.56 | 1.00× |
+
+Pion is behind rustls on every row (0.33–0.83×) and ahead of Go `crypto/tls` on handshakes and AES-GCM bulk. The hybrid handshake runs ML-KEM-768 in pure Pion.
+
 ### `tls13` (`v0.1.0`)
 
 Measured on `Linux x86_64` (shared 8-core `INTEL(R) XEON(R) PLATINUM 8581C` build host, under load) with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.24, self-hosted)` (`AFK-surf/pion@56d114a3`, `--release`) and `go1.24.4` via `sh packages/tls13/bench/run_bench.sh` (`scripts/bench_compare.py`, `--warmup 1 --rounds 5`, strictly interleaved, mandatory stdout SHA-256 byte-for-byte verification). Both implementations run client and server in one process: TLS 1.3, X25519, `TLS_AES_128_GCM_SHA256`, Ed25519 leaf pinned by SHA-256 (no chain verification). Go: `crypto/tls` client + server over `net.Pipe`. Pion: `tls13::TlsClient` against a minimal in-process responder (`bench/pion_bench`) doing the same per-handshake public-key work (ephemeral X25519 key + ECDH on both sides, Ed25519 sign + verify).

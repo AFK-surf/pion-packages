@@ -1,8 +1,8 @@
-# `tls13` — Sans-IO TLS 1.3 client
+# `tls13` — Sans-IO TLS 1.3 client and server
 
-A native and Wasm32 compatible **TLS 1.3 client core (RFC 8446)** with no `World` dependency. The host owns the socket, the clock and the randomness; the core turns bytes in into bytes out. It can suspend for system trust verification or a client signature.
+A native and Wasm32 compatible **TLS 1.3 client and server core (RFC 8446)**, also over QUIC v1 (RFC 9001), with no `World` dependency. The host owns the socket, the clock and the randomness; the core turns bytes in into bytes out. It can suspend for system trust verification or a client signature.
 
-Built on the in-repo `crypto` (X25519, P-256 ECDH/ECDSA, Ed25519, RSA-PSS and PKCS#1 v1.5 verification, SHA-2, HMAC), `asn1` (X.509 and hostname matching) and `crypto_accel` (AES-GCM and ChaCha20-Poly1305 record protection) packages. Supported native targets accelerate AES-GCM with CPU instructions. Wasm32 uses the pure Pion path.
+Built on the in-repo `crypto` (P-256/P-384 ECDH/ECDSA, RSA-PSS and PKCS#1 v1.5 verification, SHA-384), `asn1` (X.509 and hostname matching) and `crypto_accel` (AES-GCM and ChaCha20-Poly1305 record protection, X25519, Ed25519, SHA-256/HMAC) packages. Supported native targets run those on native kernels (AES-NI/VAES, SHA extensions, radix-2^51 Curve25519). Wasm32 uses the pure Pion path with the same results.
 
 ## Features
 
@@ -122,6 +122,78 @@ A rejected connection sends no application data, answers a CertificateRequest wi
 
 Once the server's traffic is protected (from ServerHello on), only AEAD-authenticated alerts are accepted: a plaintext alert record is `unexpected_message`. When the transport reports end of stream, call `TlsClient::transport_closed()`: it returns `Ok(())` only after the handshake completed and an authenticated `close_notify` arrived (`Output::PeerClosed`), and `Err(TlsError::UnexpectedEof)` otherwise. A `close_notify` before the handshake completes aborts it with `UnexpectedEof`.
 
+## Server
+
+`TlsServer::new(cfg, entropy)` is the server side over TLS records; `QuicTlsServer` is the
+same handshake over QUIC CRYPTO streams. Both share one state machine.
+
+```pion
+let cred = tls13::ServerCredential::{ chain: [leaf_der, intermediate_der], key: tls13::ServerKey::Ed25519(seed), names: [] }
+let cfg = tls13::ServerConfig::{ ..tls13::ServerConfig::new([cred]), alpn: ["h2", "http/1.1"], now_unix: now }
+let ent = tls13::ServerEntropy::{
+  random: r32, x25519_secret: k32, p256_secret: d32, p384_secret: d48, mlkem_m: m32, signature_rnd: Bytes::new(0),
+}
+let s = match tls13::TlsServer::new(cfg, ent) { Ok(s) => s; Err(e) => return Err(tls13::tls_error_message(e)) }
+// s.feed(bytes) -> [Send(ServerHello + flight)], later [Connected(info)], [AppData(..)], ...
+// s.write(data), s.key_update(request_peer), s.close(), s.transport_closed(), s.server_name(), s.alpn(),
+// s.peer_certificates(), s.export_keying_material(label, context, length)
+```
+
+- **ClientHello checks**: `legacy_version` 0x0303 and `supported_versions` with 0x0304 (else
+  `protocol_version`), only the null compression method, no duplicate extension,
+  `pre_shared_key` last, key shares only for groups in `supported_groups` and at most one
+  per group (`illegal_parameter`), `signature_algorithms`, `supported_groups` and `key_share`
+  present (`missing_extension`), a valid host name in `server_name`, a session ID of at most
+  32 bytes, and no QUIC transport parameters over TCP (`unsupported_extension`).
+- **Negotiation** follows the server's preference lists: the first configured suite the
+  client offers; the first configured group the client sent a share for, otherwise a
+  **HelloRetryRequest** for the first configured group in the client's `supported_groups`
+  (the second ClientHello must repeat the first, with exactly the requested share); the
+  first configured ALPN protocol the client offers (`no_application_protocol` when there is
+  none in common); and the first credential whose `names` match SNI (exact or one-label
+  `*.` wildcard, without case) and whose scheme the client accepts, falling back to
+  credentials without names (`unrecognized_name` when none serves the name).
+- **Groups**: `x25519_mlkem768`, `x25519`, `secp256r1`, `secp384r1`. **Credentials**:
+  Ed25519, ECDSA P-256 and P-384 (DER signatures) and ML-DSA-87 (hedged with
+  `signature_rnd`, deterministic when it is empty).
+- **Client authentication** (`client_auth: Some(ClientAuth { .. })`): CertificateRequest with
+  the configured schemes; the client chain is verified against a `SingleCaDer` or `Roots`
+  anchor in pure Pion (`clientAuth` EKU when present, KeyUsage, validity, CA rules), against
+  a SHA-256 pin (`PinnedLeaf`), or by the host through `Output::VerifyChain` and
+  `resume_verify` (`System`). `required: true` fails an empty Certificate with
+  `certificate_required`; then CertificateVerify and Finished are checked.
+- **Records**: the flight is fragmented at the client's `record_size_limit`; a configured
+  `record_size_limit` is answered when the client offers one. Middlebox compatibility mode
+  gets a dummy `change_cipher_spec` after the first handshake message, and one from the
+  client is accepted until its Finished. Offered 0-RTT data is skipped by trial decryption
+  (up to 64 KiB) and never accepted. The server sends with application keys right after its
+  Finished, but `write` waits for the client Finished. KeyUpdate both ways, `close_notify`,
+  truncation detection and exporters behave as on the client.
+- Ephemeral secrets are zeroized once the key exchange used them, handshake secrets after
+  the client Finished, and everything on failure or `close`.
+
+### QUIC server
+
+`QuicTlsServer::new(cfg, ent, local_transport_params, client_initial_dcid)` requires
+`cfg.alpn`. `start()` returns the Initial secrets; feed CRYPTO data with
+`feed_crypto(level, bytes)`. After the ClientHello it emits, in order,
+`SendCrypto(Initial, ServerHello)`, `InstallSecrets(Handshake, ..)`,
+`SendCrypto(Handshake, flight)`, `InstallSecrets(OneRtt, ..)` (send 1-RTT data, but process
+received 1-RTT packets only after `HandshakeComplete`) and `PeerTransportParams`;
+`HandshakeComplete(info)` follows the client Finished. A non-empty `legacy_session_id` or
+CRYPTO data at the wrong level is `PROTOCOL_VIOLATION` (0x0a); missing transport parameters
+are `missing_extension` and a missing or unmatched ALPN `no_application_protocol`
+(`quic_tls_close_code`). EndOfEarlyData and any post-handshake message are
+`unexpected_message`.
+
+## WebPKI roots
+
+`TrustAnchor::Roots(store)` verifies the server chain in pure Pion against every anchor of
+a `RootStore`, indexed by subject name. Fill it with the Mozilla set of the
+`webpki_roots` package (`store.add_constrained(r.der, r.permitted_dns)` for each root) or
+with private CAs (`RootStore::from_der`). `verify_server_chain` and `verify_client_chain`
+run the same checks directly. `HandshakeInfo.verify_mode` is then `RootStore`.
+
 ## Quick start
 
 ```pion
@@ -170,6 +242,12 @@ context hash the empty string. The output length can be 0–8160 bytes for
 SHA-256 or 0–12240 bytes for SHA-384. Calls fail before handshake completion
 and after `close()`, which erases the exporter master secret.
 
+## Migrating to 0.6.0
+
+`TrustAnchor` has the new case `Roots` and `VerifyMode` the case `RootStore`; exhaustive
+matches on them need a new arm. Everything else is additive (`TlsServer`, `QuicTlsServer`,
+`RootStore`, `verify_server_chain`, `verify_client_chain`).
+
 ## Migrating to 0.5.0
 
 `HandshakeOptions` has the new field `ech`, `HandshakeInfo` has `ech_accepted`, `ServerHello` has `ech_offset`, and `TlsError` has the case `EchRejected`. Code that builds its options from `HandshakeOptions::default()` and its entropy from a `ClientEntropy` literal compiles unchanged.
@@ -192,6 +270,12 @@ The framing kernels are `#verify` and extract with `pionc extract-lean --pkg tls
 ## Verification
 
 - `pionc test --only-pkg --json packages/tls13`: RFC 8448 §3 (simple 1-RTT: ClientHello, client Finished, application data and `close_notify` records byte-identical; NewSessionTicket consumed) and §5 (HelloRetryRequest to P-256 with cookie and padding: ClientHello1, ClientHello2 and client Finished byte-identical); tampered CertificateVerify / Finished (`decrypt_error`), corrupted tags (`bad_record_mac`), one-octet-at-a-time feeding, single-chunk delivery of flight + ticket + data + close; a scripted server covering leaf / CA / forged / non-CA / missed pins, expired leaves, wrong and empty hostnames, P-256 chains, AES-256-GCM-SHA384 and ChaCha20-Poly1305, ALPN, unsolicited extensions, 7-byte handshake records, `101 Switching Protocols` plus the first WebSocket frame coalesced with the server flight, KeyUpdate both ways, compatibility mode, peer alerts, TLS 1.2 downgrade answers and declined client authentication.
+- `sh packages/tls13/interop/rustls/run.sh`: Pion against rustls 0.23 (aws-lc-rs) in both
+  directions, 22 scenarios: X25519, X25519MLKEM768, HelloRetryRequest to P-256,
+  AES-256-GCM, ChaCha20-Poly1305, a P-384 chain, mutual TLS and ALPN over TLS records, and
+  X25519, X25519MLKEM768 and HelloRetryRequest over QUIC. Each compares the negotiated
+  parameters and exporter values and runs data both ways, a KeyUpdate and `close_notify`
+  (QUIC: transport parameters).
 - `sh packages/tls13/interop/run.sh`: checks RFC 8446 exporter bytes against Go
   `crypto/tls` for all three suites, including HelloRetryRequest with AES-128-GCM.
   Tests cover absent, empty and nonempty contexts and lengths of 0, 32, 64 and
@@ -208,17 +292,28 @@ commands through the same combined Wasm32 entry point.
 
 ## Head-to-head benchmark
 
-Measured on `Linux x86_64` (shared 8-core Xeon Platinum 8581C build host, under load) with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.24)` `--release` and `go1.24.4` via `sh packages/tls13/bench/run_bench.sh` (`scripts/bench_compare.py`, `--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 identical). Both sides run client **and** server in one process: TLS 1.3, X25519, `TLS_AES_128_GCM_SHA256`, Ed25519 leaf pinned by SHA-256 (no chain verification). Go uses `crypto/tls` over `net.Pipe`; Pion drives `TlsClient` against a minimal in-process responder (`bench/pion_bench`) doing the same public-key work per handshake (ephemeral X25519 key + ECDH on each side, Ed25519 sign + verify).
+`sh packages/tls13/bench/run_bench.sh` (`CPU=<n>` pins every run) compares Pion
+(`TlsClient` <-> `TlsServer`, `QuicTlsClient` <-> `QuicTlsServer`) with rustls 0.23.49
+(aws-lc-rs) and Go `crypto/tls`, all `--release`, client and server in one process over
+memory, Ed25519 leaf pinned by SHA-256. Last run, 2026-12-14, one pinned core of an AMD
+Ryzen 7 PRO 8845HS (shared host, load ~12), 1 warmup + 9 interleaved rounds, identical
+stdout SHA-256:
 
-| Workload | Pion median | Go `crypto/tls` median | Pion vs Go |
-| --- | ---: | ---: | ---: |
-| 2,000 full handshakes + 4-byte ping | 4,253.5 ms (2.13 ms/handshake) | 1,188.8 ms (0.59 ms/handshake) | 0.28x |
-| 1 handshake + 64 MiB client → server, 16 KiB writes | 3,137.8 ms (21.4 MB/s) | 325.5 ms (206.2 MB/s) | 0.10x |
+| Workload | Pion | rustls | Pion vs rustls | Go |
+| --- | ---: | ---: | ---: | ---: |
+| Full handshake X25519 + Ed25519 + 4 B ping | 234 µs | 154 µs | 0.66× | 324 µs |
+| Full handshake X25519MLKEM768 | 612 µs | 202 µs | 0.33× | — |
+| QUIC v1 TLS handshake | 246 µs | 177 µs | 0.72× | — |
+| 256 MiB as 16 KiB records, AES-128-GCM | 2,262 MB/s | 2,715 MB/s | 0.83× | 2,065 MB/s |
+| 256 MiB as 16 KiB records, ChaCha20-Poly1305 | 771 MB/s | 1,119 MB/s | 0.69× | — |
 
-Pion is slower on both: Go's X25519/Ed25519 are hand-tuned assembly and its AES-GCM uses AES-NI + CLMUL, while the bulk path here is the portable software AES-GCM of `crypto` plus per-record copies in the record layer. Peak RSS was not recorded (no `/usr/bin/time` on the host).
+Pion is behind on every row. The hybrid handshake runs ML-KEM-768 in pure Pion. Details,
+history and the profile breakdown are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Limits
 
 - No P-521 or RSA-PSS-only (`id-RSASSA-PSS`) certificate keys in CertificateVerify yet; such servers fail with `unsupported_certificate`. A P-384 key must sign with `ecdsa_secp384r1_sha384` and a P-256 key with `ecdsa_secp256r1_sha256` (RFC 8446 §4.2.3); any other pairing is `illegal_parameter`.
 - RSA keys below `min_rsa_bits` (default 2048, never below 1024) are refused; the RFC 8448 tests opt into 1024 for the trace key.
 - No session resumption, 0-RTT, post-handshake client authentication or TLS 1.2 fallback.
+- The server signs with Ed25519, ECDSA P-256/P-384 or ML-DSA-87 keys held in the configuration; there are no RSA server keys and no host-owned server signer yet. It issues no session tickets and accepts neither PSK nor 0-RTT (offered early data is skipped). The ML-KEM-1024 and P-384 + ML-KEM-1024 groups are client-only.
+- `webpki_roots` roots are checked like any configured anchor: no revocation (CRL/OCSP), no CT and no per-root distrust dates beyond the ones applied when the set was generated.

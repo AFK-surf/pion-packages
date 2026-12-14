@@ -1,0 +1,500 @@
+///| TLS 1.3 server over TLS records (RFC 8446).
+
+///| Largest amount of 0-RTT data skipped by trial decryption when a client offered
+///| early data that this server does not accept (RFC 8446 §4.2.10).
+let max_skipped_early_data : Int = 65536
+
+///| KeyUpdate requests answered in a row without application data from the client.
+let max_key_update_requests : Int = 8
+
+///| A TLS 1.3 server connection. The host owns the socket, the clock and the randomness.
+pub struct TlsServer {
+  priv core : ServerCore
+  priv mut inbuf : Bytes
+  priv mut hsbuf : Bytes
+  priv recv : TrafficState
+  priv send : TrafficState
+  /// The client's application traffic secret, installed once its Finished is verified.
+  priv mut pending_app_rx : Bytes
+  /// Largest accepted `TLSInnerPlaintext` (the `record_size_limit` the server sent).
+  priv mut recv_inner_limit : Int
+  priv mut peer_record_limit : Int
+  priv mut ccs_sent : Bool
+  /// A dummy `change_cipher_spec` may still arrive (RFC 8446 §5, until the client Finished).
+  priv mut ccs_allowed : Bool
+  /// KeyUpdate requests answered since the last application data from the client.
+  priv mut key_update_requests : Int
+  /// Remaining 0-RTT bytes this server may still skip.
+  priv mut early_skip : Int
+  priv mut peer_closed : Bool
+  priv mut local_closed : Bool
+  priv mut failure : Option[TlsError]
+}
+
+///| Create a server connection. Validates the configuration, credentials and entropy.
+pub fn TlsServer::new(cfg : ServerConfig, ent : ServerEntropy) -> Result[TlsServer, TlsError] {
+  let core = ServerCore::new(cfg, ent, false, Bytes::new(0))?
+  Ok(TlsServer::{
+    core: core,
+    inbuf: Bytes::new(0),
+    hsbuf: Bytes::new(0),
+    recv: TrafficState::new(),
+    send: TrafficState::new(),
+    pending_app_rx: Bytes::new(0),
+    recv_inner_limit: 16385,
+    peer_record_limit: 0,
+    ccs_sent: false,
+    ccs_allowed: false,
+    key_update_requests: 0,
+    early_skip: 0,
+    peer_closed: false,
+    local_closed: false,
+    failure: None,
+  })
+}
+
+///| Feed transport bytes; returns the resulting outputs in order. Like `TlsClient::feed`,
+///| records are decrypted in place, so `data` belongs to the server afterwards.
+pub fn TlsServer::feed(self : TlsServer, data : Bytes) -> Result[Array[Output], TlsFailure] {
+  match self.failure {
+    Some(e) => return Err(TlsFailure::{ error: e, alert: Bytes::new(0) })
+    None => ()
+  }
+  if self.peer_closed || self.core.state == sst_closed {
+    return Ok([])
+  }
+  if self.inbuf.length() == 0 {
+    self.inbuf = data
+  } else if data.length() > 0 {
+    self.inbuf = self.inbuf.concat(data)
+  }
+  let out : Array[Output] = []
+  match self.process(out) {
+    Ok(_) => ()
+    Err(e) => return Err(self.fail(e))
+  }
+  if self.core.is_suspended() && self.inbuf.length() > max_suspended_input {
+    return Err(self.fail(TlsError::InternalError("too much input while awaiting the client certificate verdict")))
+  }
+  Ok(out)
+}
+
+///| Answer a `VerifyChain` effect for the client chain, then process buffered input.
+pub fn TlsServer::resume_verify(self : TlsServer, verdict : Result[Unit, String]) -> Result[Array[Output], TlsFailure] {
+  match self.core.resume_verify(verdict) {
+    Ok(_) => ()
+    Err(TlsError::InvalidState(reason)) => return Err(TlsFailure::{ error: TlsError::InvalidState(reason), alert: Bytes::new(0) })
+    Err(e) => return Err(self.fail(e))
+  }
+  let out : Array[Output] = []
+  match self.process(out) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(self.fail(e))
+  }
+}
+
+///| Encrypt application data into records (split at the client's fragment limit).
+pub fn TlsServer::write(self : TlsServer, data : Bytes) -> Result[Bytes, TlsFailure] {
+  if self.core.state != sst_connected || self.local_closed {
+    return Err(TlsFailure::{ error: TlsError::InvalidState("not connected"), alert: Bytes::new(0) })
+  }
+  let limit = send_fragment_limit(self.peer_record_limit)
+  let n = data.length()
+  let wire_len = protected_write_len(n, limit)
+  if wire_len < 0 {
+    return Err(self.fail(TlsError::InternalError("encrypted records exceed buffer capacity")))
+  }
+  let mut out = Bytes::new(wire_len)
+  let mut pos = 0
+  let mut offset = 0
+  while offset < wire_len {
+    let length = if n - pos < limit { n - pos } else { limit }
+    match self.send.seal_into(mut out, offset, content_application_data, data, pos, length) {
+      Ok(_) => ()
+      Err(e) => return Err(self.fail(e))
+    }
+    pos = pos + length
+    offset = offset + length + 22
+  }
+  Ok(out)
+}
+
+///| Send a KeyUpdate and switch to the next sending key; with `request_peer` the client
+///| is asked to update its sending key too (RFC 8446 §4.6.3).
+pub fn TlsServer::key_update(self : TlsServer, request_peer : Bool) -> Result[Bytes, TlsFailure] {
+  if self.core.state != sst_connected || self.local_closed {
+    return Err(TlsFailure::{ error: TlsError::InvalidState("not connected"), alert: Bytes::new(0) })
+  }
+  let body = Bytes::new(1)
+  body[0] = (if request_peer { 1 } else { 0 }).to_byte()
+  match self.send.seal(content_handshake, handshake_message(hs_key_update, body)) {
+    Ok(rec) => {
+      self.send.update()
+      Ok(rec)
+    }
+    Err(e) => Err(self.fail(e))
+  }
+}
+
+///| Produce the `close_notify` alert and close the send direction. During the handshake,
+///| closing also ends the receive direction.
+pub fn TlsServer::close(self : TlsServer) -> Bytes {
+  if self.local_closed {
+    return Bytes::new(0)
+  }
+  self.local_closed = true
+  let record = self.alert_record(1, alert_close_notify)
+  if self.core.state == sst_connected {
+    self.core.retire_exporter_secret()
+    self.send.retire()
+  } else {
+    self.retire_connection()
+    self.core.state = sst_closed
+  }
+  record
+}
+
+///| The transport reached end of stream. `Ok` only after an authenticated `close_notify`.
+pub fn TlsServer::transport_closed(self : TlsServer) -> Result[Unit, TlsFailure] {
+  if self.peer_closed {
+    return Ok(())
+  }
+  if self.core.state == sst_closed {
+    return Err(TlsFailure::{ error: TlsError::UnexpectedEof, alert: Bytes::new(0) })
+  }
+  match self.failure {
+    Some(e) => return Err(TlsFailure::{ error: e, alert: Bytes::new(0) })
+    None => ()
+  }
+  Err(self.fail(TlsError::UnexpectedEof))
+}
+
+///| Whether the handshake has completed (the client Finished was verified).
+pub fn TlsServer::is_connected(self : TlsServer) -> Bool {
+  self.core.state == sst_connected
+}
+
+///| The `server_name` (SNI) the client asked for.
+pub fn TlsServer::server_name(self : TlsServer) -> Option[String] {
+  self.core.server_name
+}
+
+///| The negotiated application protocol.
+pub fn TlsServer::alpn(self : TlsServer) -> Option[String] {
+  self.core.alpn
+}
+
+///| The client certificate chain (leaf first), when one was presented.
+pub fn TlsServer::peer_certificates(self : TlsServer) -> Array[Bytes] {
+  self.core.client_certs
+}
+
+///| The outstanding client chain verification request, if suspended.
+pub fn TlsServer::pending_verify(self : TlsServer) -> Option[VerifyChainEffect] {
+  self.core.pending
+}
+
+///| Export RFC 8446 §7.5 keying material after the handshake completed.
+pub fn TlsServer::export_keying_material(self : TlsServer, label : Bytes, context : Option[Bytes], length : Int) -> Result[Bytes, TlsError] {
+  self.core.export_keying_material(label, context, length)
+}
+
+///|
+fn TlsServer::alert_record(self : TlsServer, level : Int, code : Int) -> Bytes {
+  let body = Bytes::new(2)
+  body[0] = level.to_byte()
+  body[1] = code.to_byte()
+  if self.send.active {
+    match self.send.seal(content_alert, body) {
+      Ok(r) => r
+      Err(_) => Bytes::new(0)
+    }
+  } else {
+    plaintext_record(content_alert, 0x0303, body)
+  }
+}
+
+///|
+fn TlsServer::retire_connection(self : TlsServer) -> Unit {
+  self.core.retire()
+  self.send.retire()
+  self.recv.retire()
+  wipe_tls_bytes(self.pending_app_rx)
+  self.pending_app_rx = Bytes::new(0)
+  self.inbuf = Bytes::new(0)
+  self.hsbuf = Bytes::new(0)
+}
+
+///| Enter the failed state and build the matching alert record.
+fn TlsServer::fail(self : TlsServer, e : TlsError) -> TlsFailure {
+  let code = tls_error_alert(e)
+  let alert = if code >= 0 && !self.local_closed && self.failure.is_none() {
+    self.alert_record(2, code)
+  } else {
+    Bytes::new(0)
+  }
+  self.retire_connection()
+  self.core.state = sst_failed
+  self.failure = Some(e)
+  self.local_closed = true
+  TlsFailure::{ error: e, alert: alert }
+}
+
+///| Drain complete handshake messages, then records, until input runs out or the
+///| handshake suspends.
+fn TlsServer::process(self : TlsServer, out : Array[Output]) -> Result[Unit, TlsError] {
+  while true {
+    if self.core.is_suspended() || self.peer_closed || self.core.state == sst_failed {
+      return Ok(())
+    }
+    if self.next_handshake(out)? {
+      continue
+    }
+    let avail = self.inbuf.length()
+    if avail < 5 {
+      return Ok(())
+    }
+    let a = record_header_alert(
+      self.inbuf[0].to_int(),
+      self.inbuf[1].to_int(),
+      self.inbuf[3].to_int() * 256 + self.inbuf[4].to_int(),
+      self.recv.active,
+    )
+    if a != 0 {
+      return Err(header_error(a))
+    }
+    let total = record_total_len(avail, self.inbuf[3].to_int(), self.inbuf[4].to_int())
+    if total < 0 {
+      return Ok(())
+    }
+    let header = self.inbuf.slice(0, 5)
+    let mut record = self.inbuf
+    self.inbuf = if total == avail { Bytes::new(0) } else { record.slice(total, avail) }
+    self.handle_record(header, mut record, total, out)?
+  }
+  Ok(())
+}
+
+///|
+///| One record at `record[0..total)` (header included). Protected records are opened in place.
+fn TlsServer::handle_record(self : TlsServer, header : Bytes, mut record : Bytes, total : Int, out : Array[Output]) -> Result[Unit, TlsError] {
+  let outer = header[0].to_int()
+  let body = if outer == content_application_data { Bytes::new(0) } else { record.slice(5, total) }
+  if outer == content_change_cipher_spec {
+    if body[0].to_int() != 1 || !self.ccs_allowed || self.hsbuf.length() > 0 {
+      return Err(TlsError::UnexpectedMessage("change_cipher_spec"))
+    }
+    // One dummy record per opening (after the HelloRetryRequest and after the ServerHello).
+    self.ccs_allowed = false
+    return Ok(())
+  }
+  let (ctype, content) = if outer == content_application_data {
+    if self.early_skip > 0 {
+      // Trial decryption: 0-RTT records under keys this server never derived are skipped.
+      let len = total - 5
+      match self.recv.open_range(header, mut record, 5, total - 5, self.recv_inner_limit) {
+        Ok(r) => {
+          self.early_skip = 0
+          r
+        }
+        Err(TlsError::BadRecordMac) => {
+          if len > self.early_skip {
+            return Err(TlsError::BadRecordMac)
+          }
+          self.early_skip = self.early_skip - len
+          return Ok(())
+        }
+        Err(e) => return Err(e)
+      }
+    } else {
+      self.recv.open_range(header, mut record, 5, total - 5, self.recv_inner_limit)?
+    }
+  } else {
+    (outer, body)
+  }
+  if self.hsbuf.length() > 0 && ctype != content_handshake {
+    return Err(TlsError::UnexpectedMessage("record interleaved with a fragmented handshake message"))
+  }
+  if ctype == content_handshake {
+    if content.length() == 0 {
+      return Err(TlsError::UnexpectedMessage("empty handshake record"))
+    }
+    self.hsbuf = if self.hsbuf.length() == 0 { content } else { self.hsbuf.concat(content) }
+    return Ok(())
+  }
+  if ctype == content_alert {
+    return self.handle_alert(content, out)
+  }
+  if ctype == content_application_data {
+    if self.core.state != sst_connected {
+      return Err(TlsError::UnexpectedMessage("application data before the handshake completed"))
+    }
+    self.key_update_requests = 0
+    out.push(Output::AppData(content))
+    return Ok(())
+  }
+  Err(TlsError::UnexpectedMessage("unexpected inner content type"))
+}
+
+///|
+fn TlsServer::handle_alert(self : TlsServer, content : Bytes, out : Array[Output]) -> Result[Unit, TlsError] {
+  if content.length() != 2 {
+    return Err(TlsError::Decode("malformed alert"))
+  }
+  let code = content[1].to_int()
+  if code == alert_close_notify {
+    if self.core.state != sst_connected {
+      return Err(TlsError::UnexpectedEof)
+    }
+    self.peer_closed = true
+    self.recv.retire()
+    self.inbuf = Bytes::new(0)
+    out.push(Output::PeerClosed)
+    return Ok(())
+  }
+  if code == alert_user_canceled {
+    return Ok(())
+  }
+  Err(TlsError::PeerAlert(code))
+}
+
+///| A key change must happen on a record boundary (RFC 8446 §5.1).
+fn TlsServer::require_record_boundary(self : TlsServer, what : String) -> Result[Unit, TlsError] {
+  if self.hsbuf.length() > 0 {
+    return Err(TlsError::UnexpectedMessage(what + " not at a record boundary"))
+  }
+  Ok(())
+}
+
+///| Extract and dispatch one handshake message from the record payload stream.
+fn TlsServer::next_handshake(self : TlsServer, out : Array[Output]) -> Result[Bool, TlsError] {
+  let total = buffered_handshake_len(self.hsbuf, self.core.cfg.max_handshake_message)?
+  if total < 0 {
+    return Ok(false)
+  }
+  let msg_type = self.hsbuf[0].to_int()
+  let raw = self.hsbuf.slice(0, total)
+  let body = raw.slice(4, total)
+  self.hsbuf = self.hsbuf.slice(total, self.hsbuf.length())
+  if self.core.state == sst_connected {
+    self.on_post_handshake(msg_type, body, out)?
+    return Ok(true)
+  }
+  let action = self.core.handle_handshake(msg_type, raw, body)?
+  self.apply(action, out)?
+  Ok(true)
+}
+
+///|
+fn TlsServer::apply(self : TlsServer, action : ServerAction, out : Array[Output]) -> Result[Unit, TlsError] {
+  match action {
+    ServerAction::Continue => ()
+    ServerAction::Retry(hrr) => {
+      self.require_record_boundary("ClientHello")?
+      let records = StringBuilder::new()
+      records.write_bytes(plaintext_record(content_handshake, 0x0303, hrr))
+      self.compat_ccs(records)
+      self.ccs_allowed = true
+      out.push(Output::Send(records.to_bytes()))
+    }
+    ServerAction::Flight(flight) => {
+      if self.hsbuf.length() > 0 {
+        wipe_flight(flight)
+        return self.require_record_boundary("ClientHello")
+      }
+      let records = StringBuilder::new()
+      records.write_bytes(plaintext_record(content_handshake, 0x0303, flight.server_hello))
+      self.compat_ccs(records)
+      self.ccs_allowed = true
+      if flight.own_record_limit > 0 {
+        self.recv_inner_limit = flight.own_record_limit
+      }
+      self.peer_record_limit = flight.peer_record_limit
+      self.send.install(flight.suite, flight.hs_tx)
+      self.recv.install(flight.suite, flight.hs_rx)
+      wipe_tls_bytes(flight.hs_tx)
+      wipe_tls_bytes(flight.hs_rx)
+      let limit = send_fragment_limit(self.peer_record_limit)
+      let msgs = flight.messages
+      let mut pos = 0
+      while pos < msgs.length() {
+        let end = if msgs.length() - pos > limit { pos + limit } else { msgs.length() }
+        match self.send.seal(content_handshake, msgs.slice(pos, end)) {
+          Ok(r) => records.write_bytes(r)
+          Err(e) => {
+            wipe_flight(flight)
+            return Err(e)
+          }
+        }
+        pos = end
+      }
+      // The server sends with the application key right after its Finished (0.5-RTT).
+      self.send.install(flight.suite, flight.app_tx)
+      wipe_tls_bytes(flight.app_tx)
+      self.pending_app_rx = flight.app_rx
+      if self.core.early_data_offered {
+        self.early_skip = max_skipped_early_data
+      }
+      out.push(Output::Send(records.to_bytes()))
+    }
+    ServerAction::VerifyChain(eff) => out.push(Output::VerifyChain(eff))
+    ServerAction::Connected(info) => {
+      self.require_record_boundary("client Finished")?
+      self.recv.install(self.core.suite, self.pending_app_rx)
+      wipe_tls_bytes(self.pending_app_rx)
+      self.pending_app_rx = Bytes::new(0)
+      self.ccs_allowed = false
+      self.early_skip = 0
+      out.push(Output::Connected(info))
+    }
+  }
+  Ok(())
+}
+
+///| RFC 8446 §D.4: a dummy `change_cipher_spec` follows the first handshake message when
+///| the client asked for middlebox compatibility mode.
+fn TlsServer::compat_ccs(self : TlsServer, records : StringBuilder) -> Unit {
+  if self.core.compat_mode && !self.ccs_sent {
+    self.ccs_sent = true
+    records.write_bytes(ccs_record())
+  }
+}
+
+///|
+fn wipe_flight(flight : ServerFlight) -> Unit {
+  wipe_tls_bytes(flight.hs_rx)
+  wipe_tls_bytes(flight.hs_tx)
+  wipe_tls_bytes(flight.app_rx)
+  wipe_tls_bytes(flight.app_tx)
+}
+
+///|
+fn TlsServer::on_post_handshake(self : TlsServer, msg_type : Int, body : Bytes, out : Array[Output]) -> Result[Unit, TlsError] {
+  if msg_type == hs_key_update {
+    if body.length() != 1 {
+      return Err(TlsError::Decode("malformed KeyUpdate"))
+    }
+    let req = body[0].to_int()
+    if req != 0 && req != 1 {
+      return Err(TlsError::IllegalParameter("bad KeyUpdateRequest"))
+    }
+    self.require_record_boundary("KeyUpdate")?
+    if req == 1 {
+      // Each request makes this server send a record: bound the answers a peer can draw
+      // without sending data.
+      self.key_update_requests = self.key_update_requests + 1
+      if self.key_update_requests > max_key_update_requests {
+        return Err(TlsError::UnexpectedMessage("too many KeyUpdate requests without application data"))
+      }
+    }
+    self.recv.update()
+    if req == 1 && !self.local_closed {
+      let b = Bytes::new(1)
+      let rec = self.send.seal(content_handshake, handshake_message(hs_key_update, b))?
+      self.send.update()
+      out.push(Output::Send(rec))
+    }
+    return Ok(())
+  }
+  Err(TlsError::UnexpectedMessage("unexpected post-handshake message " + msg_type.to_string()))
+}
