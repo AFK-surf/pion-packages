@@ -1,0 +1,496 @@
+///| The server side of a DHT node (upstream `core/server.rs` and
+///| `core/server/{tokens,peers,signed_peers}.rs`): write tokens bound to the
+///| requester's IP from a rotating secret, LRU stores of announced peers and
+///| BEP 44 items, and the answer to every request.
+
+import "crypto_accel"
+
+let secret_size : Int = 32
+
+/// Default maximum number of info hashes to store peers for.
+pub let max_info_hashes : Int = 2000
+
+/// Default maximum peers per info hash.
+pub let max_peers : Int = 500
+
+/// Default maximum immutable / mutable items.
+pub let max_values : Int = 1000
+
+/// A small LRU map keyed by `Id`, most recently used first.
+pub struct Lru[V] {
+  cap : Int
+  mut keys : Array[Id]
+  mut vals : Array[V]
+}
+
+pub fn Lru::new[V](cap : Int) -> Lru[V] {
+  Lru::{ cap: if cap < 1 { 1 } else { cap }, keys: [], vals: [] }
+}
+
+pub fn Lru::length[V](self : Lru[V]) -> Int {
+  self.keys.length()
+}
+
+fn Lru::index[V](self : Lru[V], k : Id) -> Int {
+  for i in 0..<self.keys.length() {
+    if self.keys[i].eq(k) {
+      return i
+    }
+  }
+  -1
+}
+
+/// Looks `k` up and marks it most recently used.
+pub fn Lru::get[V](mut self : Lru[V], k : Id) -> Option[V] {
+  let i = self.index(k)
+  if i < 0 {
+    return None
+  }
+  if i > 0 {
+    let key = self.keys.remove(i)
+    let v = self.vals.remove(i)
+    self.keys.insert(0, key)
+    self.vals.insert(0, v)
+  }
+  Some(self.vals[0])
+}
+
+/// Looks `k` up without touching the order.
+pub fn Lru::peek[V](self : Lru[V], k : Id) -> Option[V] {
+  let i = self.index(k)
+  if i < 0 { None } else { Some(self.vals[i]) }
+}
+
+/// Inserts or replaces `k` as most recently used; returns the evicted
+/// least recently used entry (or the replaced value of `k`).
+pub fn Lru::put[V](mut self : Lru[V], k : Id, v : V) -> Option[(Id, V)] {
+  let i = self.index(k)
+  if i >= 0 {
+    let _ = self.keys.remove(i)
+    let old = self.vals.remove(i)
+    self.keys.insert(0, k)
+    self.vals.insert(0, v)
+    return Some((k, old))
+  }
+  self.keys.insert(0, k)
+  self.vals.insert(0, v)
+  if self.keys.length() > self.cap {
+    let ek = self.keys.remove(self.keys.length() - 1)
+    let ev = self.vals.remove(self.vals.length() - 1)
+    return Some((ek, ev))
+  }
+  None
+}
+
+pub fn Lru::pop_lru[V](mut self : Lru[V]) -> Option[(Id, V)] {
+  if self.keys.length() == 0 {
+    return None
+  }
+  let ek = self.keys.remove(self.keys.length() - 1)
+  let ev = self.vals.remove(self.vals.length() - 1)
+  Some((ek, ev))
+}
+
+pub fn Lru::values[V](self : Lru[V]) -> Array[V] {
+  self.vals
+}
+
+pub fn Lru::keys[V](self : Lru[V]) -> Array[Id] {
+  self.keys
+}
+
+// ---------------------------------------------------------------------------
+// tokens
+// ---------------------------------------------------------------------------
+
+/// Write tokens: the first 8 bytes of HMAC-SHA256(secret, requester IPv4),
+/// the secret (32 random bytes) rotating every 5 minutes, the current and the
+/// previous one validating. (n0-mainline uses CRC-32C of IP and secret,
+/// which is linear: one token seen lets anyone compute the token of any
+/// other IP. Tokens are opaque to clients, so the change is invisible.)
+pub struct Tokens {
+  mut prev_secret : Bytes
+  mut curr_secret : Bytes
+  mut last_updated : Int64
+}
+
+/// Token length in bytes.
+pub let token_size : Int = 8
+
+pub fn Tokens::new(rng : Rng, now : Int64) -> Tokens {
+  Tokens::{ prev_secret: rng.fill(secret_size), curr_secret: rng.fill(secret_size), last_updated: now }
+}
+
+pub fn Tokens::should_update(self : Tokens, now : Int64) -> Bool {
+  now - self.last_updated > token_rotate_interval_ms
+}
+
+pub fn Tokens::rotate(mut self : Tokens, rng : Rng, now : Int64) -> Unit {
+  self.prev_secret = self.curr_secret
+  self.curr_secret = rng.fill(secret_size)
+  self.last_updated = now
+}
+
+fn token_for(ip : UInt, secret : Bytes) -> Bytes {
+  let mut o = Bytes::new(4)
+  o[0] = ((ip >> 24) & 255U).to_int().to_byte()
+  o[1] = ((ip >> 16) & 255U).to_int().to_byte()
+  o[2] = ((ip >> 8) & 255U).to_int().to_byte()
+  o[3] = (ip & 255U).to_int().to_byte()
+  crypto_accel::hmac_sha256(secret, o).slice(0, token_size)
+}
+
+/// Constant-time equality of `token` with the `token_size` bytes of `want`:
+/// no early exit, whatever the length of `token`.
+fn token_eq(token : Bytes, want : Bytes) -> Bool {
+  let mut diff = if token.length() == token_size { 0 } else { 1 }
+  for i in 0..<token_size {
+    let t = if i < token.length() { token[i].to_int() } else { 0 }
+    diff = diff | (t ^ want[i].to_int())
+  }
+  diff == 0
+}
+
+pub fn Tokens::generate_token(self : Tokens, addr : Addr) -> Bytes {
+  token_for(addr.ip, self.curr_secret)
+}
+
+/// Checks both secrets, always, without short-circuiting.
+pub fn Tokens::validate(self : Tokens, addr : Addr, token : Bytes) -> Bool {
+  let a = token_eq(token, token_for(addr.ip, self.curr_secret))
+  let b = token_eq(token, token_for(addr.ip, self.prev_secret))
+  let ai = if a { 1 } else { 0 }
+  let bi = if b { 1 } else { 0 }
+  (ai | bi) == 1
+}
+
+// ---------------------------------------------------------------------------
+// peer stores
+// ---------------------------------------------------------------------------
+
+/// Upstream's reservoir-like sampler: item `i` of `n` is taken with
+/// probability remaining slots / remaining items.
+fn sample_indices(n : Int, target : Int, rng : Rng) -> Array[Int] {
+  let chunk = rng.fill(n * 4)
+  let mut out : Array[Int] = []
+  for i in 0..<n {
+    let slots = target - out.length()
+    let items = n - i
+    let chance = (slots.to_double() / items.to_double() * 4294967296.0)
+    // four fresh random bytes per item (upstream reads overlapping windows)
+    let o = 4 * i
+    let r = (chunk[o].to_int().to_uint() | (chunk[o + 1].to_int().to_uint() << 8) | (chunk[o + 2].to_int().to_uint() << 16) | (chunk[o + 3].to_int().to_uint() << 24)).to_double()
+    if r < chance {
+      out.push(i)
+      if out.length() == target {
+        break
+      }
+    }
+  }
+  out
+}
+
+/// Peers announced per info hash: an LRU of info hashes, each an LRU of
+/// announcing node id → address.
+pub struct PeersStore {
+  mut info_hashes : Lru[Lru[Addr]]
+  max_peers : Int
+}
+
+pub fn PeersStore::new(max_info_hashes : Int, max_peers : Int) -> PeersStore {
+  PeersStore::{ info_hashes: Lru::new(max_info_hashes), max_peers: max_peers }
+}
+
+pub fn PeersStore::add_peer(mut self : PeersStore, info_hash : Id, node_id : Id, addr : Addr) -> Unit {
+  match self.info_hashes.get(info_hash) {
+    Some(l) => {
+      let mut lru = l
+      let _ = lru.put(node_id, addr)
+    }
+    None => {
+      let mut lru : Lru[Addr] = Lru::new(self.max_peers)
+      let _ = lru.put(node_id, addr)
+      let _ = self.info_hashes.put(info_hash, lru)
+    }
+  }
+}
+
+pub fn PeersStore::info_hash_count(self : PeersStore) -> Int {
+  self.info_hashes.length()
+}
+
+/// Up to 20 peers, all of them below 20, else a random sample.
+pub fn PeersStore::get_random_peers(mut self : PeersStore, info_hash : Id, rng : Rng) -> Option[Array[Addr]] {
+  let lru = match self.info_hashes.get(info_hash) {
+    Some(l) => l
+    None => return None
+  }
+  let all = lru.values()
+  if all.length() == 0 {
+    return None
+  }
+  if all.length() < 20 {
+    return Some(all.copy())
+  }
+  let mut out : Array[Addr] = []
+  for i in sample_indices(all.length(), 20, rng) {
+    out.push(all[i])
+  }
+  Some(out)
+}
+
+/// Signed peers per info hash, keyed by the announcing public key.
+pub struct SignedPeersStore {
+  mut info_hashes : Lru[Array[SignedAnnounce]]
+  max_peers : Int
+}
+
+pub fn SignedPeersStore::new(max_info_hashes : Int, max_peers : Int) -> SignedPeersStore {
+  SignedPeersStore::{ info_hashes: Lru::new(max_info_hashes), max_peers: max_peers }
+}
+
+pub fn SignedPeersStore::add_peer(mut self : SignedPeersStore, info_hash : Id, peer : SignedAnnounce) -> Unit {
+  let mut list = match self.info_hashes.get(info_hash) {
+    Some(l) => l
+    None => {
+      let l : Array[SignedAnnounce] = []
+      let _ = self.info_hashes.put(info_hash, l)
+      l
+    }
+  }
+  for i in 0..<list.length() {
+    if bytes_eq(list[i].key, peer.key) {
+      let _ = list.remove(i)
+      break
+    }
+  }
+  list.insert(0, peer)
+  if list.length() > self.max_peers {
+    let _ = list.pop()
+  }
+}
+
+pub fn SignedPeersStore::info_hash_count(self : SignedPeersStore) -> Int {
+  self.info_hashes.length()
+}
+
+/// Up to 10 signed peers, all of them below 10, else a random sample.
+pub fn SignedPeersStore::get_random_peers(mut self : SignedPeersStore, info_hash : Id, rng : Rng) -> Option[Array[SignedAnnounce]] {
+  let all = match self.info_hashes.get(info_hash) {
+    Some(l) => l
+    None => return None
+  }
+  if all.length() == 0 {
+    return None
+  }
+  if all.length() < 10 {
+    return Some(all.copy())
+  }
+  let mut out : Array[SignedAnnounce] = []
+  for i in sample_indices(all.length(), 10, rng) {
+    out.push(all[i])
+  }
+  Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// server
+// ---------------------------------------------------------------------------
+
+/// Server limits (upstream `ServerSettings`, without the request filter:
+/// a host filters before handing a request in).
+pub struct ServerSettings {
+  pub max_info_hashes : Int
+  pub max_peers_per_info_hash : Int
+  pub max_immutable_values : Int
+  pub max_mutable_values : Int
+}
+
+pub fn ServerSettings::default() -> ServerSettings {
+  ServerSettings::{ max_info_hashes: max_info_hashes, max_peers_per_info_hash: max_peers, max_immutable_values: max_values, max_mutable_values: max_values }
+}
+
+pub struct Server {
+  mut tokens : Tokens
+  mut peers : PeersStore
+  mut signed_peers : SignedPeersStore
+  mut immutable_values : Lru[Bytes]
+  mut mutable_values : Lru[MutableItem]
+  rng : Rng
+}
+
+pub fn Server::new(settings : ServerSettings, rng : Rng, now : Int64) -> Server {
+  Server::{
+    tokens: Tokens::new(rng, now),
+    peers: PeersStore::new(settings.max_info_hashes, settings.max_peers_per_info_hash),
+    signed_peers: SignedPeersStore::new(settings.max_info_hashes, settings.max_peers_per_info_hash),
+    immutable_values: Lru::new(settings.max_immutable_values),
+    mutable_values: Lru::new(settings.max_mutable_values),
+    rng: rng,
+  }
+}
+
+fn err(code : Int, desc : String) -> MessageType {
+  MessageType::Error(ErrorSpecific::{ code: code, description: desc })
+}
+
+fn ok_ping(id : Id) -> MessageType {
+  MessageType::Response(ResponseSpecific::Ping(id))
+}
+
+/// The answer to `request` from `from`. `now_us` (Unix microseconds) checks
+/// signed announcements' timestamps.
+pub fn Server::handle_request(
+  mut self : Server,
+  routing_table : RoutingTable,
+  signed_peers_table : RoutingTable,
+  from : Addr,
+  request : RequestSpecific,
+  now : Int64,
+  now_us : Int64,
+) -> MessageType {
+  if self.tokens.should_update(now) {
+    self.tokens.rotate(self.rng, now)
+  }
+  let me = routing_table.id()
+  match request.request_type {
+    RequestTypeSpecific::Ping => ok_ping(me)
+    RequestTypeSpecific::FindNode(target) => {
+      // nodes supporting signed peers first
+      let mut nodes = signed_peers_table.closest(target)
+      if nodes.length() < max_bucket_size_k {
+        let more = routing_table.closest(target)
+        let mut i = 0
+        while nodes.length() < max_bucket_size_k && i < more.length() {
+          nodes.push(more[i])
+          i = i + 1
+        }
+      }
+      MessageType::Response(ResponseSpecific::FindNode(me, nodes))
+    }
+    RequestTypeSpecific::GetPeers(info_hash) => {
+      let token = self.tokens.generate_token(from)
+      let nodes = Some(routing_table.closest(info_hash))
+      MessageType::Response(match self.peers.get_random_peers(info_hash, self.rng) {
+        Some(values) => ResponseSpecific::GetPeers(GetPeersResponseArguments::{ responder_id: me, token: token, values: values, nodes: nodes })
+        None => ResponseSpecific::NoValues(NoValuesResponseArguments::{ responder_id: me, token: token, nodes: nodes })
+      })
+    }
+    RequestTypeSpecific::GetSignedPeers(info_hash) => {
+      let sid = signed_peers_table.id()
+      let token = self.tokens.generate_token(from)
+      let nodes = Some(signed_peers_table.closest(info_hash))
+      MessageType::Response(match self.signed_peers.get_random_peers(info_hash, self.rng) {
+        Some(ps) => {
+          let mut peers : Array[SignedPeer] = []
+          for p in ps {
+            peers.push(SignedPeer::{ k: p.key, t: p.timestamp, sig: p.signature })
+          }
+          ResponseSpecific::GetSignedPeers(GetSignedPeersResponseArguments::{ responder_id: sid, token: token, peers: peers, nodes: nodes })
+        }
+        None => ResponseSpecific::NoValues(NoValuesResponseArguments::{ responder_id: sid, token: token, nodes: nodes })
+      })
+    }
+    RequestTypeSpecific::GetValue(g) => {
+      if g.seq.is_some() {
+        return MessageType::Response(self.handle_get_mutable(routing_table, from, g.target, g.seq))
+      }
+      match self.immutable_values.get(g.target) {
+        Some(v) => MessageType::Response(ResponseSpecific::GetImmutable(GetImmutableResponseArguments::{ responder_id: me, token: self.tokens.generate_token(from), nodes: Some(routing_table.closest(g.target)), v: v }))
+        None => MessageType::Response(self.handle_get_mutable(routing_table, from, g.target, g.seq))
+      }
+    }
+    RequestTypeSpecific::Put(p) => {
+      if !self.tokens.validate(from, p.token) {
+        return err(203, "Bad token")
+      }
+      match p.put_request_type {
+        PutRequestSpecific::AnnouncePeer(a) => {
+          let peer = match a.implied_port {
+            Some(true) => from
+            _ => Addr::{ ip: from.ip, port: a.port }
+          }
+          self.peers.add_peer(a.info_hash, request.requester_id, peer)
+          ok_ping(me)
+        }
+        PutRequestSpecific::AnnounceSignedPeer(a) => match SignedAnnounce::from_dht_request(a.info_hash, a.k, a.t, a.sig, now_us) {
+          Ok(peer) => {
+            self.signed_peers.add_peer(a.info_hash, peer)
+            ok_ping(me)
+          }
+          Err(SignedAnnounceError::Timestamp) => err(203, "Invalid signed announce timestamp (too far in the future or the past)")
+          Err(SignedAnnounceError::PublicKey) => err(203, "Invalid signed announce public key")
+          Err(SignedAnnounceError::Signature) => err(203, "Invalid signed announce signature")
+        }
+        PutRequestSpecific::PutImmutable(a) => {
+          if a.v.length() > max_value_size {
+            return err(205, "Message (v field) too big.")
+          }
+          if !validate_immutable(a.v, a.target) {
+            return err(203, "Target doesn't match the sha1 hash of v field")
+          }
+          let _ = self.immutable_values.put(a.target, a.v)
+          ok_ping(me)
+        }
+        PutRequestSpecific::PutMutable(a) => {
+          if a.v.length() > max_value_size {
+            return err(205, "Message (v field) too big.")
+          }
+          match a.salt {
+            Some(s) => if s.length() > max_salt_size {
+              return err(207, "salt (salt field) too big.")
+            }
+            None => ()
+          }
+          // authenticate first (key bound to target, signature), then
+          // apply the CAS / sequence rules against what is stored
+          let item = match MutableItem::from_dht_message(a.target, a.k, a.v, a.seq, a.sig, a.salt) {
+            Ok(item) => item
+            Err(MutableError::TargetMismatch) => return err(203, "Target doesn't match the key and salt")
+            Err(_) => return err(206, "Invalid signature")
+          }
+          match self.mutable_values.get(a.target) {
+            Some(previous) => {
+              match a.cas {
+                Some(c) => if previous.seq != c {
+                  return err(301, "CAS mismatched, re-read value and try again.")
+                }
+                None => ()
+              }
+              if a.seq < previous.seq {
+                return err(302, "Sequence number less than current.")
+              }
+            }
+            None => ()
+          }
+          let _ = self.mutable_values.put(a.target, item)
+          ok_ping(me)
+        }
+      }
+    }
+  }
+}
+
+fn Server::handle_get_mutable(mut self : Server, routing_table : RoutingTable, from : Addr, target : Id, seq : Option[Int64]) -> ResponseSpecific {
+  let me = routing_table.id()
+  let token = self.tokens.generate_token(from)
+  let nodes = Some(routing_table.closest(target))
+  match self.mutable_values.get(target) {
+    Some(item) => {
+      let no_more_recent = match seq {
+        Some(s) => item.seq <= s
+        None => false
+      }
+      if no_more_recent {
+        ResponseSpecific::NoMoreRecentValue(NoMoreRecentValueResponseArguments::{ responder_id: me, token: token, nodes: nodes, seq: item.seq })
+      } else {
+        ResponseSpecific::GetMutable(GetMutableResponseArguments::{ responder_id: me, token: token, nodes: nodes, v: item.value, k: item.key, seq: item.seq, sig: item.signature })
+      }
+    }
+    None => ResponseSpecific::NoValues(NoValuesResponseArguments::{ responder_id: me, token: token, nodes: nodes })
+  }
+}
+
+pub fn Server::tokens(self : Server) -> Tokens {
+  self.tokens
+}

@@ -1,0 +1,463 @@
+///| mDNS wire messages on top of `dns`: the PTR query, the SRV/TXT/A/AAAA
+///| announcement, and reading announcements back (upstream
+///| `swarm-discovery` `sender.rs::make_query` / `make_response` and
+///| `receiver.rs::handle_msg`, with its reflector and cache-flush fixes).
+import "dns"
+import "netaddr"
+
+/// mDNS port and groups (RFC 6762 §3).
+pub let mdns_port : Int = 5353
+
+pub fn mdns_group_v4() -> netaddr::Ipv4Addr {
+  netaddr::Ipv4Addr::{ bits: 0xE00000FBU }
+}
+
+pub fn mdns_group_v6() -> netaddr::Ipv6Addr {
+  netaddr::Ipv6Addr::{ high: 0xFF02000000000000UL, low: 0xFBUL }
+}
+
+/// Records a datagram may carry (more is not an mDNS announcement).
+pub let max_records : Int = 512
+
+/// Peers whose SRV records all had TTL 0 but came without any address:
+/// listed with no addresses (an RFC 6762 goodbye; ignored otherwise).
+fn append_goodbyes(mut out : Array[Announced], ttls : Array[(String, Int64)], txts : Array[(String, Array[TxtAttr])]) -> Unit {
+  for t in ttls {
+    if t.1 != 0L {
+      continue
+    }
+    let mut seen = false
+    for o in out {
+      if o.peer_id == t.0 {
+        seen = true
+      }
+    }
+    if seen {
+      continue
+    }
+    let mut txt : Array[TxtAttr] = []
+    for x in txts {
+      if x.0 == t.0 {
+        txt = x.1
+      }
+    }
+    out.push(Announced::{ peer_id: t.0, addrs: [], txt: txt, ttl: 0L })
+  }
+}
+
+/// What a received datagram is to the discoverer.
+pub enum Inbound {
+  /// A PTR query for our service (class IN, QU bit ignored).
+  Query
+  /// Announcements: one entry per peer that had at least one address.
+  Response(Array[Announced])
+  /// Malformed, or nothing for our service.
+  Ignored
+}
+
+/// One announced peer: its id, addresses and TXT attributes, and the
+/// smallest TTL among its SRV records (seconds).
+pub struct Announced {
+  pub peer_id : String
+  pub addrs : Array[(netaddr::IpAddr, Int)]
+  pub txt : Array[TxtAttr]
+  pub ttl : Int64
+}
+
+/// Class IN with or without mDNS's cache-flush / unicast-response bit
+/// (`0x8000`, RFC 6762 §10.2 / §5.4).
+#verify
+pub fn is_class_in(class : Int) -> Bool {
+  (class & 0x7FFF) == 1
+}
+
+/// `_name._udp.local.` / `_name._tcp.local.` in wire form.
+pub fn service_name(service : String, protocol : Protocol) -> Result[dns::Name, MdnsError] {
+  let proto = match protocol {
+    Protocol::Udp => "_udp"
+    Protocol::Tcp => "_tcp"
+  }
+  let text = "_" + service + "." + proto + ".local."
+  match dns::Name::parse(text) {
+    Ok(n) => Ok(n)
+    Err(_) => Err(MdnsError::ServiceName(service))
+  }
+}
+
+/// Longest peer id: `peer_id-65535` must still be one DNS label (63 bytes).
+pub let max_peer_id_len : Int = 57
+
+/// A peer id is one label of 1..57 bytes (room for `-port` in the SRV
+/// target), no dot, and `peer_id._service` fits in 255 bytes.
+pub fn validate_peer_id(peer_id : String) -> Result[Unit, MdnsError] {
+  let n = peer_id.length()
+  if n == 0 || n > max_peer_id_len || peer_id.index_of(".") >= 0 {
+    return Err(MdnsError::PeerId(peer_id))
+  }
+  Ok(())
+}
+
+/// `label` prepended to `parent` (wire form, no compression).
+fn prepend_label(label : String, parent : dns::Name) -> dns::Name {
+  let lb = label.to_bytes()
+  let pw = parent.wire
+  let mut w = Bytes::new(1 + lb.length() + pw.length())
+  w[0] = lb.length().to_byte()
+  lb.blit_to(w, 0, 1, lb.length())
+  pw.blit_to(w, 0, 1 + lb.length(), pw.length())
+  dns::Name::{ wire: w }
+}
+
+fn local_name() -> dns::Name {
+  let mut w = Bytes::new(7)
+  w[0] = (5).to_byte()
+  w[1] = b'l'
+  w[2] = b'o'
+  w[3] = b'c'
+  w[4] = b'a'
+  w[5] = b'l'
+  w[6] = (0).to_byte()
+  dns::Name::{ wire: w }
+}
+
+fn mdns_header(response : Bool) -> dns::Header {
+  dns::Header::{ ..dns::Header::new(0), qr: response, aa: response, rd: false }
+}
+
+/// The PTR query for `service`.
+pub fn make_query(service : dns::Name) -> Bytes {
+  let msg = dns::Message::{
+    header: mdns_header(false),
+    questions: [dns::Question::new(service, dns::type_ptr, dns::class_in)],
+    answers: [],
+    authorities: [],
+    additionals: [],
+  }
+  match dns::encode_message(msg) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+fn rr(name : dns::Name, rtype : Int, ttl : Int64, rdata : dns::RData) -> dns::ResourceRecord {
+  dns::ResourceRecord::{ name: name, rtype: rtype, rclass: dns::class_in, ttl: ttl, rdata: rdata }
+}
+
+fn ip_rr(name : dns::Name, ip : netaddr::IpAddr, ttl : Int64) -> dns::ResourceRecord {
+  match ip {
+    netaddr::IpAddr::V4(v4) => {
+      let b = v4.bits
+      rr(
+        name,
+        dns::type_a,
+        ttl,
+        dns::RData::A(
+          dns::Ipv4Addr::new(
+            ((b >> 24) & 255U).to_int(),
+            ((b >> 16) & 255U).to_int(),
+            ((b >> 8) & 255U).to_int(),
+            (b & 255U).to_int(),
+          ),
+        ),
+      )
+    }
+    netaddr::IpAddr::V6(v6) => rr(name, dns::type_aaaa, ttl, dns::RData::AAAA(dns::Ipv6Addr::{ hi: v6.high, lo: v6.low }))
+  }
+}
+
+/// The announcement of `peer_id` with `addrs` and `txt` (upstream
+/// `make_response`): an SRV answer per port, targeting
+/// `peer_id-port.local.` whose A/AAAA go in the additionals, and one TXT
+/// answer if there are attributes. `None` without addresses.
+pub fn make_response(
+  service : dns::Name,
+  peer_id : String,
+  addrs : Array[(netaddr::IpAddr, Int)],
+  txt : Array[TxtAttr],
+  ttl : Int64,
+) -> Option[Bytes] {
+  if addrs.length() == 0 {
+    return None
+  }
+  let my_srv = prepend_label(peer_id, service)
+  let local = local_name()
+  let mut answers : Array[dns::ResourceRecord] = []
+  let mut additionals : Array[dns::ResourceRecord] = []
+  // ports ascending (upstream groups by port in a BTreeMap)
+  let mut ports : Array[Int] = []
+  for a in addrs {
+    let mut i = 0
+    let mut seen = false
+    while i < ports.length() {
+      if ports[i] == a.1 {
+        seen = true
+        break
+      }
+      if ports[i] > a.1 {
+        break
+      }
+      i = i + 1
+    }
+    if !seen {
+      ports.insert(i, a.1)
+    }
+  }
+  for port in ports {
+    let target = prepend_label(peer_id + "-" + port.to_string(), local)
+    answers.push(rr(my_srv, dns::type_srv, ttl, dns::RData::SRV(dns::SrvData::{ priority: 0, weight: 0, port: port, target: target })))
+    for a in addrs {
+      if a.1 == port {
+        additionals.push(ip_rr(target, a.0, ttl))
+      }
+    }
+  }
+  if txt.length() > 0 {
+    let mut parts : Array[Bytes] = []
+    for t in txt {
+      match t.value {
+        Some(v) => parts.push((t.key + "=" + v).to_bytes())
+        None => parts.push(t.key.to_bytes())
+      }
+    }
+    answers.push(rr(my_srv, dns::type_txt, ttl, dns::RData::TXT(parts)))
+  }
+  let msg = dns::Message::{ header: mdns_header(true), questions: [], answers: answers, authorities: [], additionals: additionals }
+  match dns::encode_message(msg) {
+    Ok(b) => Some(b)
+    Err(_) => None
+  }
+}
+
+/// First label of a wire name, if it is UTF-8 (the peer id).
+fn first_label(w : Bytes) -> Option[String] {
+  if w.length() < 2 {
+    return None
+  }
+  let n = w[0].to_int()
+  if n == 0 || n > 63 || 1 + n > w.length() {
+    return None
+  }
+  let label = w.slice(1, 1 + n)
+  if !valid_utf8(label) {
+    return None
+  }
+  Some(label.to_string())
+}
+
+/// Case-insensitive: `w` minus its first label equals `base`.
+fn base_is(w : Bytes, base : Bytes) -> Bool {
+  if w.length() < 1 {
+    return false
+  }
+  let n = w[0].to_int()
+  if n == 0 {
+    return false
+  }
+  let off = 1 + n
+  if w.length() - off != base.length() {
+    return false
+  }
+  for i in 0..<base.length() {
+    if dns::ascii_lower_byte(w[off + i].to_int()) != dns::ascii_lower_byte(base[i].to_int()) {
+      return false
+    }
+  }
+  true
+}
+
+fn wire_eq_ci(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if dns::ascii_lower_byte(a[i].to_int()) != dns::ascii_lower_byte(b[i].to_int()) {
+      return false
+    }
+  }
+  true
+}
+
+/// Strict UTF-8 check (no overlongs, no surrogates, max U+10FFFF).
+#verify
+pub fn valid_utf8(b : Bytes) -> Bool {
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let c = b[i].to_int()
+    if c < 0x80 {
+      i = i + 1
+      continue
+    }
+    let mut need = 0
+    let mut min = 0
+    if c >= 0xC2 && c <= 0xDF {
+      need = 1
+      min = 0x80
+    } else if c >= 0xE0 && c <= 0xEF {
+      need = 2
+      min = 0x800
+    } else if c >= 0xF0 && c <= 0xF4 {
+      need = 3
+      min = 0x10000
+    } else {
+      return false
+    }
+    if i + need >= n {
+      return false
+    }
+    let mut cp = c & (0x3F >> need)
+    for k in 1..=need {
+      let d = b[i + k].to_int()
+      if (d & 0xC0) != 0x80 {
+        return false
+      }
+      cp = (cp << 6) | (d & 0x3F)
+    }
+    if cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+      return false
+    }
+    i = i + need + 1
+  }
+  true
+}
+
+fn rr_ip(r : dns::ResourceRecord) -> Option[netaddr::IpAddr] {
+  match r.rdata {
+    dns::RData::A(a) => Some(netaddr::IpAddr::V4(netaddr::Ipv4Addr::{ bits: ((a.a << 24) | (a.b << 16) | (a.c << 8) | a.d).reinterpret_as_uint() }))
+    dns::RData::AAAA(a) => Some(netaddr::IpAddr::V6(netaddr::Ipv6Addr::{ high: a.hi, low: a.lo }))
+    _ => None
+  }
+}
+
+/// `parse_inbound` over a fully decoded `dns::Message` (strict RFC 1035
+/// decoding of every record): the reference the zero-copy scanner is
+/// differentially tested against.
+pub fn parse_inbound_reference(buf : Bytes, service : dns::Name) -> Inbound {
+  let msg = match dns::decode_message(buf) {
+    Ok(m) => m
+    Err(_) => return Inbound::Ignored
+  }
+  if msg.answers.length() + msg.authorities.length() + msg.additionals.length() > max_records {
+    return Inbound::Ignored
+  }
+  for q in msg.questions {
+    if is_class_in(q.qclass) && q.qtype == dns::type_ptr && q.name.eq_ignore_case(service) {
+      return Inbound::Query
+    }
+  }
+  let sw = service.wire
+  // (target wire, port, peer id)
+  let mut ports : Array[(Bytes, Int, String)] = []
+  // (peer id, txt, min ttl)
+  let mut txts : Array[(String, Array[TxtAttr])] = []
+  let mut ttls : Array[(String, Int64)] = []
+  for r in msg.answers {
+    let is_addr = match r.rdata {
+      dns::RData::A(_) => true
+      dns::RData::AAAA(_) => true
+      _ => false
+    }
+    if is_addr || !is_class_in(r.rclass) || !base_is(r.name.wire, sw) {
+      continue
+    }
+    let peer_id = match first_label(r.name.wire) {
+      Some(p) => p
+      None => continue
+    }
+    match r.rdata {
+      dns::RData::SRV(srv) => {
+        ports.push((srv.target.wire, srv.port, peer_id))
+        let mut found = false
+        for i in 0..<ttls.length() {
+          if ttls[i].0 == peer_id {
+            found = true
+            if r.ttl < ttls[i].1 {
+              ttls[i] = (peer_id, r.ttl)
+            }
+          }
+        }
+        if !found {
+          ttls.push((peer_id, r.ttl))
+        }
+      }
+      dns::RData::TXT(parts) => {
+        let mut idx = -1
+        for i in 0..<txts.length() {
+          if txts[i].0 == peer_id {
+            idx = i
+          }
+        }
+        if idx < 0 {
+          txts.push((peer_id, []))
+          idx = txts.length() - 1
+        }
+        let mut map = txts[idx].1
+        for s in parts {
+          if s.length() == 0 || !valid_utf8(s) {
+            continue
+          }
+          let mut eq = -1
+          for k in 0..<s.length() {
+            if s[k].to_int() == 61 {
+              eq = k
+              break
+            }
+          }
+          if eq < 0 {
+            txt_set(mut map, s.to_string(), None, true)
+          } else {
+            txt_set(mut map, s.slice(0, eq).to_string(), Some(s.slice(eq + 1, s.length()).to_string()), true)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  let lw = local_name().wire
+  let mut out : Array[Announced] = []
+  let mut pass = 0
+  while pass < 2 {
+    let section = if pass == 0 { msg.additionals } else { msg.answers }
+    for r in section {
+      let ip = match rr_ip(r) {
+        Some(ip) => ip
+        None => continue
+      }
+      if !is_class_in(r.rclass) || !base_is(r.name.wire, lw) {
+        continue
+      }
+      for p in ports {
+        if !wire_eq_ci(p.0, r.name.wire) {
+          continue
+        }
+        let mut idx = -1
+        for i in 0..<out.length() {
+          if out[i].peer_id == p.2 {
+            idx = i
+          }
+        }
+        if idx < 0 {
+          let mut ttl = 0L
+          for t in ttls {
+            if t.0 == p.2 {
+              ttl = t.1
+            }
+          }
+          let mut txt : Array[TxtAttr] = []
+          for t in txts {
+            if t.0 == p.2 {
+              txt = t.1
+            }
+          }
+          out.push(Announced::{ peer_id: p.2, addrs: [], txt: txt, ttl: ttl })
+          idx = out.length() - 1
+        }
+        let mut addrs = out[idx].addrs
+        insert_addr(mut addrs, (ip, p.1))
+      }
+    }
+    pass = pass + 1
+  }
+  append_goodbyes(mut out, ttls, txts)
+  Inbound::Response(out)
+}
