@@ -4259,6 +4259,39 @@ Peak RSS was measured separately on an 8-core Xeon Platinum 8581C Linux x86_64 h
 - envelope SHA-256: `a19baa831c76210b44441297e18ea4c2da75e5dff64bcf87025215c15ae26114`
 
 
+## `mdns` 0.1.0
+
+Google Colab VM (Linux x86_64, 2 vCPUs, Intel Xeon @ 2.00 GHz, idle; numbers from the build with the security-review fixes), Pion `835e38ca` release builds against Rust `--release` (LTO, `codegen-units = 1`, rustc 1.100.0) built on the same toolchain host. `scripts/bench_compare.py`, one warmup, nine strictly interleaved rounds, SHA-256-identical stdout. Reproduce with `sh packages/mdns/bench/run_bench.sh`.
+
+Workload: 100,000 datagrams from `packages/mdns/bench/gen_packets.py` (35,307,000 B: 98,000 swarm-discovery style announcements of 980 peers with compressed names, one in seven with the addresses in the answers section, one in three with the cache-flush bit, the IPv4 addresses moving every 5,000 packets; 2,000 PTR queries), each parsed and run through republish dedup and change detection. The reference is swarm-discovery 0.6.3's `receiver::handle_msg` (with the answers-section and cache-flush fixes) and updater on `hickory-proto` 0.26.4. Both read the corpus file inside the measured time. Stdout: counts plus an order-independent hash of the 19,600 `Discovered` events.
+
+| Workload | Implementation | Median (ms) | Min (ms) | p95 (ms) | MB/s | ns/op | Peak RSS | Speedup vs Rust |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100k mDNS datagrams: parse + discovery state machine | Pion `mdns` | 483.479 | 476.094 | 722.594 | 73.03 | 4834.79 | 36.38 MiB | **1.06×** |
+| Same corpus | Rust swarm-discovery 0.6.3 + hickory-proto 0.26.4 | 510.104 | 496.068 | 886.906 | 69.22 | 5101.04 | 36.88 MiB | 1.00× |
+
+- SHA-256: `9c632c68ce0f3532d9fd5e0214c2d161537e258ca7782e36e2b4c072aaeb7ac0`
+- The first version, which decoded every packet into a full `dns::Message`, ran at 0.81× (shared host) / 0.90× (this VM); the zero-copy scanner (`parse_inbound`, differentially tested against that decoder) gave the lead.
+
+## `mainline_dht` 0.1.0
+
+Same Colab VM, toolchains and method as `mdns` above. Reference: n0-mainline 0.6.0 (`--release`, LTO). Its KRPC codec (`common/messages.rs`, `messages/internal.rs` on `serde_bencode` 0.2) is copied into the bench because the crate does not export it; `ClosestNodes`, `Node`, `Id` and `MutableItem` come from the crate, verification from `ed25519-dalek` as the crate does. Reproduce with `sh packages/mainline_dht/bench/run_bench.sh`.
+
+| Workload | Implementation | Median (ms) | Min (ms) | p95 (ms) | ns/op | Peak RSS | Speedup vs Rust |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `krpc`: 100,000 KRPC encode + decode (ping, find_node, get_peers, get, put mutable, error; 10 kinds, 16,925,556 B encoded) | Pion | 666.280 | 653.712 | 909.397 | 6662.80 | 2.00 MiB | 1.02× |
+| Same | Rust n0-mainline codec | 681.239 | 664.756 | 1181.340 | 6812.39 | 2.38 MiB | 1.00× |
+| `routing`: 10,000 closest-20 lookups over 256 nodes | Pion | 602.010 | 583.440 | 1004.963 | 60201.01 | 2.00 MiB | **1.35×** |
+| Same | Rust `ClosestNodes` | 815.016 | 803.404 | 1019.394 | 81501.57 | 2.25 MiB | 1.00× |
+| `bep44`: 1,000 mutable items signed + verified (Ed25519, half salted) | Pion (`crypto_accel` Ed25519) | 121.853 | 119.819 | 134.190 | 121852.95 | 2.00 MiB | 0.63× |
+| Same | Rust n0-mainline + ed25519-dalek | 77.187 | 71.414 | 102.127 | 77186.91 | 2.50 MiB | 1.00× |
+
+- krpc SHA-256: `82fb2565ba129a4c6664b905a2c328021d6f4d679466472a9a904c1ff3ebd67b` (the hash covers every encoded byte: the Pion encoder is byte-identical to n0-mainline's `serde_bencode` output)
+- routing SHA-256: `163ab9ea2eef7fd6f6741122d0b693e408a56f546bdb29e01956bb862b87bbae`
+- bep44 SHA-256: `9c90ba27c32fb16c3df6ac3c9df2a9c365c6dc2cce698b08dfa0ab4374d2a850`
+
+Pion leads on routing (the closest set appends in O(1) with hash sets for the one-per-IP and duplicate rules and sorts once when read, instead of a binary insertion with an O(n) shift per node and a CRC-32C per comparison) and ties on KRPC. BEP 44 trails: Ed25519 goes through `crypto_accel` (native radix-2^51 kernels; pure-Pion `crypto` on Wasm32, byte-identical), which took it from 0.16× (512.264 ms with the pure-Pion `crypto` ref10 field, same VM) to 0.63×. The remaining gap is mostly `crypto_accel::ed25519_sign(seed, msg)` deriving the public key again on every signature (one extra base-point multiplication; dalek keeps the expanded key), plus the strict verification (canonical scalar, small-order checks).
+
 ## MASQUE v0.2.0
 
 Linux x86_64 (AMD Ryzen 7 PRO 8845HS), `pionc 0.1.0 (amd64_sysv, abi pionc-v0.40, self-hosted)` (`AFK-surf/pion@89eaafa8ee`, `--release`) and `go1.24.4`. Measured via `sh packages/masque/bench/run_bench.sh` (`ROUNDS=40000`, `scripts/bench_compare.py --warmup 1 --rounds 5`, strictly interleaved). In v0.2.0, `masque` delegates QUIC varints to `quic` and Capsule TLV framing / Quarter Stream ID helpers to `http3` (`http3::CapsuleDecoder::with_policy` + zero-allocation `feed_one` per-capsule decoding). Peak RSS stays at `1.87 MiB` (`1,961,984 B`) vs Go's `29.90 MiB` (`31,354,880 B`), while delegating through `quic`/`http3` yields `61.52 MB/s` vs Go `71.39 MB/s` (`0.86x`) on this host. Both implementations cross-decode each other's corpus identically.

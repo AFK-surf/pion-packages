@@ -1,0 +1,669 @@
+///| Sans-IO swarm discovery (upstream `swarm-discovery` 0.6.3 `sender.rs`,
+///| `updater.rs`, `guardian.rs` and `socket.rs` folded into one state
+///| machine). The host owns the sockets and the clock: it feeds received
+///| datagrams and timeouts in, and sends what `poll_transmit` hands out.
+///|
+///| Query/response cadence (upstream): wait τ plus a jitter growing with
+///| the swarm, then multicast a PTR query; on a query (ours or anyone's)
+///| wait up to 100 ms · swarm / ⌈τφ⌉ and answer, unless ⌈τφ⌉ responses
+///| were already seen. The first query goes out 20–120 ms after start
+///| (RFC 6762 §5.2), not a whole cadence later.
+import "dns"
+import "netaddr"
+
+/// xoshiro256** for timing jitter only (not a CSPRNG).
+struct Jitter {
+  mut s0 : UInt64
+  mut s1 : UInt64
+  mut s2 : UInt64
+  mut s3 : UInt64
+}
+
+fn Jitter::from_seed(seed : Bytes) -> Jitter {
+  let mut w : Array[UInt64] = []
+  for k in 0..<4 {
+    let mut v = 0UL
+    for i in 0..<8 {
+      v = (v << 8) | seed[k * 8 + i].to_int().to_int64().to_uint64()
+    }
+    w.push(v)
+  }
+  if w[0] == 0UL && w[1] == 0UL && w[2] == 0UL && w[3] == 0UL {
+    w[0] = 0x9E3779B97F4A7C15UL
+  }
+  Jitter::{ s0: w[0], s1: w[1], s2: w[2], s3: w[3] }
+}
+
+fn Jitter::next(mut self : Jitter) -> UInt64 {
+  let r = (self.s1 * 5UL).rotate_left(7) * 9UL
+  let t = self.s1 << 17
+  self.s2 = self.s2 ^ self.s0
+  self.s3 = self.s3 ^ self.s1
+  self.s1 = self.s1 ^ self.s2
+  self.s0 = self.s0 ^ self.s3
+  self.s2 = self.s2 ^ t
+  self.s3 = self.s3.rotate_left(45)
+  r
+}
+
+/// Uniform in `lo..<hi` (`hi > lo`).
+fn Jitter::range(mut self : Jitter, lo : Int64, hi : Int64) -> Int64 {
+  let span = (hi - lo).to_uint64()
+  lo + (self.next() % span).to_int64()
+}
+
+struct Known {
+  id : String
+  mut peer : Peer
+  /// RFC 6762 mode: when its records lapse (`-1L` never).
+  mut ttl_deadline : Int64
+}
+
+/// Mode of the next response: the family the query came in on, or any.
+enum Mode {
+  Any
+  V4
+  V6
+}
+
+pub struct Discoverer {
+  service : dns::Name
+  peer_id : String
+  tau_ms : Int64
+  phi : Double
+  cutoff : Int
+  ip_class : IpClass
+  ttl_mode : TtlMode
+  query : Bytes
+  service_lower : Bytes
+  mut scratch : Bytes
+  mut me_addrs : Array[(netaddr::IpAddr, Int)]
+  mut me_txt : Array[TxtAttr]
+  mut interfaces : Array[netaddr::Ipv4Addr]
+  mut known : Array[Known]
+  mut jitter : Jitter
+  /// 0: waiting to query, 1: waiting to respond.
+  mut phase : Int
+  mut timer_at : Int64
+  mut mode : Mode
+  mut swarm_size : Int
+  mut extra_delay_us : Int64
+  mut has_responded : Bool
+  mut response_count : Int
+  mut gc_at : Int64
+  mut outbox : Array[Transmit]
+  mut events : Array[MdnsEvent]
+  /// (batch id, sends not yet reported, sends that went out)
+  mut batches : Array[(Int, Int, Int)]
+  mut next_batch : Int
+  mut failing : Bool
+  mut queries_sent : Int
+  mut responses_sent : Int
+}
+
+let response_delay_us : Int64 = 100000L
+
+/// Peers kept at most (the one heard from longest ago makes room).
+pub let max_known_peers : Int = 2048
+
+/// Datagrams queued for the host at most.
+pub let max_outbox : Int = 256
+
+/// Events queued for the host at most (the oldest dropped).
+pub let max_events : Int = 1024
+
+/// Pinned-interface send batches awaiting their results.
+let max_batches : Int = 16
+
+/// Longest grace period, in cadences.
+let max_grace_cadences : Int64 = 60L
+
+fn Discoverer::emit(mut self : Discoverer, e : MdnsEvent) -> Unit {
+  if self.events.length() >= max_events {
+    let _ = self.events.remove(0)
+  }
+  self.events.push(e)
+}
+
+/// Starts discovery at `now_ms`; `seed` (32 bytes, any entropy) drives the
+/// timing jitter. Validates names as upstream `spawn` does.
+pub fn Discoverer::new(config : MdnsConfig, seed : Bytes, now_ms : Int64) -> Result[Discoverer, MdnsError] {
+  if seed.length() != 32 {
+    return Err(MdnsError::Seed)
+  }
+  let service = service_name(config.service, config.protocol)?
+  validate_peer_id(config.peer_id)?
+  if 1 + config.peer_id.length() + service.wire.length() > 255 {
+    return Err(MdnsError::PeerId(config.peer_id))
+  }
+  if config.tau_ms <= 0L {
+    return Err(MdnsError::Config("cadence must be positive"))
+  }
+  if !(config.phi > 0.0) || config.phi.is_inf() {
+    return Err(MdnsError::Config("response rate must be positive"))
+  }
+  match config.ttl_mode {
+    TtlMode::Rfc6762(t) => if t <= 0 {
+      return Err(MdnsError::Config("RFC 6762 TTL must be positive"))
+    }
+    TtlMode::SwarmCompat => ()
+  }
+  let cutoff = (config.tau_ms.to_double() / 1000.0 * config.phi).ceil().to_int()
+  let mut jitter = Jitter::from_seed(seed)
+  let first_at = now_ms + jitter.range(20L, 120L)
+  let mut ifs : Array[netaddr::Ipv4Addr] = []
+  for i in config.interfaces_v4 {
+    let mut dup = false
+    for j in ifs {
+      if j.bits == i.bits {
+        dup = true
+      }
+    }
+    if !dup {
+      ifs.push(i)
+    }
+  }
+  Ok(Discoverer::{
+    service: service,
+    peer_id: config.peer_id,
+    tau_ms: config.tau_ms,
+    phi: config.phi,
+    cutoff: if cutoff < 1 { 1 } else { cutoff },
+    ip_class: config.ip_class,
+    ttl_mode: config.ttl_mode,
+    query: make_query(service),
+    service_lower: service.to_lowercase().wire,
+    scratch: Bytes::new(1024),
+    me_addrs: [],
+    me_txt: [],
+    interfaces: ifs,
+    known: [],
+    jitter: jitter,
+    phase: 0,
+    timer_at: first_at,
+    mode: Mode::Any,
+    swarm_size: 1,
+    extra_delay_us: 0L,
+    has_responded: false,
+    response_count: 0,
+    gc_at: now_ms + config.tau_ms * 12345L / 9999L,
+    outbox: [],
+    events: [],
+    batches: [],
+    next_batch: 1,
+    failing: false,
+    queries_sent: 0,
+    responses_sent: 0,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// local peer (upstream `with_addrs` / `DropGuard` / `guardian::Input`)
+// ---------------------------------------------------------------------------
+
+pub fn Discoverer::peer_id(self : Discoverer) -> String {
+  self.peer_id
+}
+
+/// Adds `(addr, port)` pairs to what this peer announces (a port outside
+/// 0..65535 is ignored).
+pub fn Discoverer::add_addrs(mut self : Discoverer, port : Int, addrs : Array[netaddr::IpAddr]) -> Unit {
+  if port < 0 || port > 65535 {
+    return
+  }
+  for a in addrs {
+    insert_addr(mut self.me_addrs, (a, port))
+  }
+}
+
+/// Stops announcing: no addresses left. In RFC 6762 mode a goodbye (TTL 0)
+/// goes out at once.
+pub fn Discoverer::remove_all(mut self : Discoverer) -> Unit {
+  match self.ttl_mode {
+    TtlMode::Rfc6762(_) => match make_response(self.service, self.peer_id, self.me_addrs, self.me_txt, 0L) {
+      Some(p) => self.send(p, Mode::Any)
+      None => ()
+    }
+    TtlMode::SwarmCompat => ()
+  }
+  self.me_addrs = []
+  self.me_txt = []
+}
+
+pub fn Discoverer::remove_port(mut self : Discoverer, port : Int) -> Unit {
+  let mut kept : Array[(netaddr::IpAddr, Int)] = []
+  for a in self.me_addrs {
+    if a.1 != port {
+      kept.push(a)
+    }
+  }
+  self.me_addrs = kept
+}
+
+pub fn Discoverer::remove_addr(mut self : Discoverer, addr : netaddr::IpAddr) -> Unit {
+  let mut kept : Array[(netaddr::IpAddr, Int)] = []
+  for a in self.me_addrs {
+    if !ip_eq(a.0, addr) {
+      kept.push(a)
+    }
+  }
+  self.me_addrs = kept
+}
+
+pub fn Discoverer::set_txt_attribute(mut self : Discoverer, key : String, value : Option[String]) -> Result[Unit, MdnsError] {
+  validate_txt_attribute(key, value)?
+  txt_set(mut self.me_txt, key, value, false)
+  Ok(())
+}
+
+pub fn Discoverer::remove_txt_attribute(mut self : Discoverer, key : String) -> Unit {
+  let _ = txt_remove(mut self.me_txt, key)
+}
+
+/// What this peer currently announces (sorted).
+pub fn Discoverer::local_addrs(self : Discoverer) -> Array[(netaddr::IpAddr, Int)] {
+  self.me_addrs
+}
+
+/// Multicast also goes out on (and the host joins the group on) `ip`.
+pub fn Discoverer::add_interface_v4(mut self : Discoverer, ip : netaddr::Ipv4Addr) -> Unit {
+  for i in self.interfaces {
+    if i.bits == ip.bits {
+      return
+    }
+  }
+  self.interfaces.push(ip)
+}
+
+pub fn Discoverer::remove_interface_v4(mut self : Discoverer, ip : netaddr::Ipv4Addr) -> Bool {
+  for k in 0..<self.interfaces.length() {
+    if self.interfaces[k].bits == ip.bits {
+      let _ = self.interfaces.remove(k)
+      return true
+    }
+  }
+  false
+}
+
+pub fn Discoverer::interfaces_v4(self : Discoverer) -> Array[netaddr::Ipv4Addr] {
+  self.interfaces
+}
+
+// ---------------------------------------------------------------------------
+// state machine
+// ---------------------------------------------------------------------------
+
+fn Discoverer::has_v4(self : Discoverer) -> Bool {
+  match self.ip_class {
+    IpClass::V6Only => false
+    _ => true
+  }
+}
+
+fn Discoverer::has_v6(self : Discoverer) -> Bool {
+  match self.ip_class {
+    IpClass::V4Only => false
+    _ => true
+  }
+}
+
+/// Upstream `Sockets::send_msg`: every pinned IPv4 interface when there are
+/// any (each send independent: one interface refusing does not stop the
+/// others), plus IPv6 for a query; else one default socket.
+fn Discoverer::push_transmit(mut self : Discoverer, t : Transmit) -> Unit {
+  if self.outbox.length() >= max_outbox {
+    // a host that stops sending loses the oldest datagram, not memory
+    let _ = self.outbox.remove(0)
+  }
+  self.outbox.push(t)
+}
+
+fn Discoverer::send(mut self : Discoverer, payload : Bytes, mode : Mode) -> Unit {
+  let v4ish = match mode {
+    Mode::V6 => false
+    _ => true
+  }
+  let any = match mode {
+    Mode::Any => true
+    _ => false
+  }
+  if self.interfaces.length() > 0 && v4ish && self.has_v4() {
+    let b = self.next_batch
+    self.next_batch = self.next_batch + 1
+    if self.batches.length() >= max_batches {
+      let _ = self.batches.remove(0)
+    }
+    self.batches.push((b, self.interfaces.length(), 0))
+    for i in self.interfaces {
+      self.push_transmit(Transmit::{ egress: Egress::V4Interface(i), payload: payload, batch: b })
+    }
+  } else if v4ish && self.has_v4() {
+    self.push_transmit(Transmit::{ egress: Egress::V4Default, payload: payload, batch: 0 })
+  }
+  // IPv6 for a query or a response to an IPv6 query, and for a query also
+  // when IPv4 went out (an IPv6-only peer would never hear it otherwise)
+  let v6 = match mode {
+    Mode::V6 => true
+    Mode::Any => true
+    Mode::V4 => false
+  }
+  if v6 && self.has_v6() && (any || !self.has_v4() || !v4ish) {
+    self.push_transmit(Transmit::{ egress: Egress::V6Default, payload: payload, batch: 0 })
+  }
+}
+
+fn Discoverer::ttl(self : Discoverer) -> Int64 {
+  match self.ttl_mode {
+    TtlMode::SwarmCompat => 0L
+    TtlMode::Rfc6762(t) => t.to_int64()
+  }
+}
+
+/// The announcement this peer would send now (`None` without addresses).
+pub fn Discoverer::response_packet(self : Discoverer) -> Option[Bytes] {
+  make_response(self.service, self.peer_id, self.me_addrs, self.me_txt, self.ttl())
+}
+
+/// The PTR query this peer sends.
+pub fn Discoverer::query_packet(self : Discoverer) -> Bytes {
+  self.query
+}
+
+fn Discoverer::enter_wait_query(mut self : Discoverer, now : Int64) -> Unit {
+  self.phase = 0
+  // interval grows with the swarm to keep duplicates low
+  let interval_us = self.tau_ms * 1000L * self.swarm_size.to_int64() / 10L
+  let millionth = self.jitter.range(0L, 1000000L)
+  self.timer_at = now + self.tau_ms + interval_us * millionth / 1000000L / 1000L
+}
+
+fn Discoverer::enter_wait_respond(mut self : Discoverer, now : Int64, mode : Mode) -> Unit {
+  self.phase = 1
+  self.mode = mode
+  // fairness: having just responded in a large swarm, hold back some more
+  if self.has_responded {
+    let mut k = self.swarm_size / self.cutoff
+    if k > 10 {
+      k = 10
+    }
+    self.extra_delay_us = response_delay_us * k.to_int64()
+  } else {
+    self.extra_delay_us = if self.extra_delay_us > response_delay_us { self.extra_delay_us - response_delay_us } else { 0L }
+  }
+  let interval_us = response_delay_us * self.swarm_size.to_int64() / self.cutoff.to_int64()
+  let millionth = self.jitter.range(0L, 1000000L)
+  let delay_us = interval_us * millionth / 1000000L + self.extra_delay_us
+  self.timer_at = now + delay_us / 1000L
+  self.response_count = 0
+  self.has_responded = false
+}
+
+/// Feeds a datagram received on an mDNS socket from `from`.
+pub fn Discoverer::handle_datagram(mut self : Discoverer, now_ms : Int64, from : netaddr::IpAddr, payload : Bytes) -> Unit {
+  let sw = self.service_lower
+  let inbound = scan_inbound(payload, sw, mut self.scratch)
+  if self.scratch.length() > 4096 {
+    // a huge packet grew it: give the memory back
+    self.scratch = Bytes::new(1024)
+  }
+  self.handle_inbound(now_ms, from, inbound)
+}
+
+/// As `handle_datagram`, for an already parsed datagram.
+pub fn Discoverer::handle_inbound(mut self : Discoverer, now_ms : Int64, from : netaddr::IpAddr, inbound : Inbound) -> Unit {
+  match inbound {
+    Inbound::Query => if self.phase == 0 {
+      let mode = match from {
+        netaddr::IpAddr::V4(_) => Mode::V4
+        netaddr::IpAddr::V6(_) => Mode::V6
+      }
+      self.enter_wait_respond(now_ms, mode)
+    }
+    Inbound::Response(list) => {
+      self.observe(now_ms, list)
+      if self.phase == 1 {
+        for a in list {
+          if a.addrs.length() > 0 {
+            self.response_count = self.response_count + 1
+          }
+        }
+        if self.response_count >= self.cutoff {
+          // enough answers this round: stay quiet
+          self.enter_wait_query(now_ms)
+        }
+      }
+    }
+    Inbound::Ignored => ()
+  }
+}
+
+fn Discoverer::find(self : Discoverer, id : String) -> Int {
+  let mut lo = 0
+  let mut hi = self.known.length()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    let c = str_cmp(self.known[mid].id, id)
+    if c == 0 {
+      return mid
+    }
+    if c < 0 {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  -1 - lo
+}
+
+/// Upstream `updater` on a batch of announcements, plus republish dedup:
+/// the same addresses and TXT seen again only refresh `last_seen`.
+fn Discoverer::observe(mut self : Discoverer, now : Int64, list : Array[Announced]) -> Unit {
+  let rfc = match self.ttl_mode {
+    TtlMode::Rfc6762(_) => true
+    TtlMode::SwarmCompat => false
+  }
+  for a in list {
+    let idx = self.find(a.peer_id)
+    if rfc && a.ttl == 0L {
+      // goodbye
+      if idx >= 0 {
+        let _ = self.known.remove(idx)
+        self.swarm_size = self.known.length()
+        self.emit(MdnsEvent::Expired(a.peer_id))
+      }
+      continue
+    }
+    if a.addrs.length() == 0 {
+      // a TTL 0 SRV without addresses: a goodbye only in RFC 6762 mode
+      continue
+    }
+    let peer = Peer::{ addrs: a.addrs, txt: a.txt, last_seen_ms: now }
+    let deadline = if rfc { now + a.ttl * 1000L } else { -1L }
+    if idx >= 0 {
+      let k = self.known[idx]
+      let changed = !k.peer.same_content(peer)
+      k.peer = peer
+      k.ttl_deadline = deadline
+      if changed {
+        self.emit(MdnsEvent::Discovered(a.peer_id, peer))
+      }
+    } else {
+      let mut at = -1 - idx
+      if self.known.length() >= max_known_peers {
+        // full: the peer heard from longest ago makes room
+        let mut oldest = 0
+        for i in 1..<self.known.length() {
+          if self.known[i].peer.last_seen_ms < self.known[oldest].peer.last_seen_ms {
+            oldest = i
+          }
+        }
+        let gone = self.known.remove(oldest)
+        self.emit(MdnsEvent::Expired(gone.id))
+        if oldest < at {
+          at = at - 1
+        }
+      }
+      self.known.insert(at, Known::{ id: a.peer_id, peer: peer, ttl_deadline: deadline })
+      self.swarm_size = self.known.length()
+      self.emit(MdnsEvent::Discovered(a.peer_id, peer))
+    }
+  }
+}
+
+/// Upstream `updater` GC: a peer is forgotten after three per-peer cadences
+/// (`3 · n · τ / min(⌈τφ⌉, n)`) without an announcement.
+fn Discoverer::gc(mut self : Discoverer, now : Int64) -> Unit {
+  let n = self.known.length()
+  if n == 0 {
+    return
+  }
+  let mut per = self.cutoff
+  if per > n {
+    per = n
+  }
+  let mut grace = 3L * n.to_int64() * self.tau_ms / per.to_int64()
+  // a flood of peers must not stretch the grace period without bound
+  if grace > max_grace_cadences * self.tau_ms {
+    grace = max_grace_cadences * self.tau_ms
+  }
+  let mut kept : Array[Known] = []
+  for k in self.known {
+    if now - k.peer.last_seen_ms < grace {
+      kept.push(k)
+    } else {
+      self.emit(MdnsEvent::Expired(k.id))
+    }
+  }
+  self.known = kept
+  self.swarm_size = kept.length()
+}
+
+fn Discoverer::expire_ttls(mut self : Discoverer, now : Int64) -> Unit {
+  let mut kept : Array[Known] = []
+  let mut gone = false
+  for k in self.known {
+    if k.ttl_deadline >= 0L && k.ttl_deadline <= now {
+      self.emit(MdnsEvent::Expired(k.id))
+      gone = true
+    } else {
+      kept.push(k)
+    }
+  }
+  if gone {
+    self.known = kept
+    self.swarm_size = kept.length()
+  }
+}
+
+/// Drives the timers; call when `poll_timeout` is reached (calling earlier
+/// or more often is harmless).
+pub fn Discoverer::handle_timeout(mut self : Discoverer, now_ms : Int64) -> Unit {
+  if now_ms >= self.gc_at {
+    self.gc(now_ms)
+    self.gc_at = now_ms + self.tau_ms * 12345L / 9999L
+  }
+  self.expire_ttls(now_ms)
+  if now_ms >= self.timer_at {
+    if self.phase == 0 {
+      self.queries_sent = self.queries_sent + 1
+      let q = self.query
+      self.send(q, Mode::Any)
+      self.enter_wait_respond(now_ms, Mode::Any)
+    } else {
+      match self.response_packet() {
+        Some(p) => {
+          let m = self.mode
+          self.send(p, m)
+          self.has_responded = true
+          self.responses_sent = self.responses_sent + 1
+        }
+        None => ()
+      }
+      self.enter_wait_query(now_ms)
+    }
+  }
+}
+
+/// The next instant `handle_timeout` has work.
+pub fn Discoverer::poll_timeout(self : Discoverer) -> Int64 {
+  let mut t = if self.timer_at < self.gc_at { self.timer_at } else { self.gc_at }
+  for k in self.known {
+    if k.ttl_deadline >= 0L && k.ttl_deadline < t {
+      t = k.ttl_deadline
+    }
+  }
+  t
+}
+
+pub fn Discoverer::poll_transmit(mut self : Discoverer) -> Option[Transmit] {
+  if self.outbox.length() == 0 {
+    return None
+  }
+  Some(self.outbox.remove(0))
+}
+
+pub fn Discoverer::poll_event(mut self : Discoverer) -> Option[MdnsEvent] {
+  if self.events.length() == 0 {
+    return None
+  }
+  Some(self.events.remove(0))
+}
+
+/// The host reports how a pinned-interface send went. Once every send of a
+/// batch is reported: all failed → `ReachesNoInterface` (once, not per
+/// announcement); a success after that → `ReachesAgain`.
+pub fn Discoverer::on_send_result(mut self : Discoverer, t : Transmit, ok : Bool) -> Unit {
+  if t.batch == 0 {
+    return
+  }
+  for i in 0..<self.batches.length() {
+    let (b, pending, sent) = self.batches[i]
+    if b != t.batch {
+      continue
+    }
+    let p = pending - 1
+    let s = if ok { sent + 1 } else { sent }
+    if p > 0 {
+      self.batches[i] = (b, p, s)
+      return
+    }
+    let _ = self.batches.remove(i)
+    if s == 0 {
+      if !self.failing {
+        self.failing = true
+        self.emit(MdnsEvent::Diagnostic(Diagnostic::ReachesNoInterface))
+      }
+    } else if self.failing {
+      self.failing = false
+      self.emit(MdnsEvent::Diagnostic(Diagnostic::ReachesAgain))
+    }
+    return
+  }
+}
+
+/// Known peers (self included once its own multicast loops back).
+pub fn Discoverer::peers(self : Discoverer) -> Array[(String, Peer)] {
+  let mut out : Array[(String, Peer)] = []
+  for k in self.known {
+    out.push((k.id, k.peer))
+  }
+  out
+}
+
+/// Swarm size estimate used for the jitter (upstream `SizeUpdate`).
+pub fn Discoverer::swarm_size(self : Discoverer) -> Int {
+  self.swarm_size
+}
+
+pub fn Discoverer::queries_sent(self : Discoverer) -> Int {
+  self.queries_sent
+}
+
+pub fn Discoverer::responses_sent(self : Discoverer) -> Int {
+  self.responses_sent
+}
+
+/// When the pending query or response timer fires (for tests).
+pub fn Discoverer::next_send_at(self : Discoverer) -> Int64 {
+  self.timer_at
+}

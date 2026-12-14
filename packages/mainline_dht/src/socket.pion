@@ -1,0 +1,407 @@
+///| The KRPC socket layer without the socket (upstream `actor/socket.rs`):
+///| transaction ids, in-flight requests with an adaptive timeout, response
+///| validation, the outbox, and the read-failure state machine that keeps a
+///| broken socket from spinning a core: a failed read backs off (50 ms,
+///| doubling, at most 2 s; the next read's time kept here so a dropped
+///| select branch cannot cut the wait short) and from the third failure in
+///| a row asks the host to bind the socket anew. What happens is kept in a
+///| bounded, rate-limited diagnostic log.
+
+let min_request_timeout_ms : Double = 500.0
+
+/// Reads failing in a row before the socket is bound anew.
+pub let rebind_after : Int = 3
+
+/// Longest wait after a failed read.
+pub let max_read_backoff_ms : Int64 = 2000L
+
+/// In-flight requests remembered (older ones are dropped).
+pub let max_inflight : Int = 65536
+
+/// Datagrams queued for the host.
+pub let max_outbox : Int = 4096
+
+/// Socket actions queued for the host.
+pub let max_actions : Int = 16
+
+/// Lines kept between two takes of the diagnostic log.
+pub let diag_kept : Int = 64
+
+/// n0-mainline 0.6 version bytes ("RS", 0, 6).
+pub fn version_bytes() -> Bytes {
+  let mut b = Bytes::new(4)
+  b[0] = (82).to_byte()
+  b[1] = (83).to_byte()
+  b[2] = (0).to_byte()
+  b[3] = (6).to_byte()
+  b
+}
+
+/// The wait after the `n`th failed read in a row (`n >= 1`): 50 ms, doubling,
+/// at most `max_read_backoff_ms`.
+#verify
+pub fn read_backoff_ms(n : Int) -> Int64 {
+  let shift = if n - 1 < 6 { if n < 1 { 0 } else { n - 1 } } else { 6 }
+  let wait = 50L << shift
+  if wait > 2000L {
+    2000L
+  } else {
+    wait
+  }
+}
+
+/// Whether the `n`th failure in a row asks for a rebind (from the third on).
+#verify
+pub fn should_rebind(n : Int) -> Bool {
+  n >= 3
+}
+
+/// Whether the `n`th failure in a row is logged: the first three, then each
+/// power of two.
+#verify
+pub fn says_failure(n : Int) -> Bool {
+  n <= 3 || (n > 0 && (n & (n - 1)) == 0)
+}
+
+pub struct Said {
+  pub at_ms : Int64
+  pub text : String
+}
+
+/// Bounded diagnostic lines, kept only while someone takes them.
+pub struct DiagLog {
+  mut keeping : Bool
+  mut lines : Array[Said]
+  mut dropped : Int
+}
+
+pub fn DiagLog::new() -> DiagLog {
+  DiagLog::{ keeping: false, lines: [], dropped: 0 }
+}
+
+pub fn DiagLog::say(mut self : DiagLog, at_ms : Int64, text : String) -> Unit {
+  if !self.keeping {
+    return
+  }
+  if self.lines.length() >= diag_kept {
+    let _ = self.lines.remove(0)
+    self.dropped = self.dropped + 1
+  }
+  self.lines.push(Said::{ at_ms: at_ms, text: text })
+}
+
+pub fn DiagLog::is_keeping(self : DiagLog) -> Bool {
+  self.keeping
+}
+
+/// With `keep`: the lines since the last take and how many were dropped,
+/// lines kept from now on. Without: none, and none kept from now on.
+pub fn DiagLog::said(mut self : DiagLog, keep : Bool) -> (Array[Said], Int) {
+  self.keeping = keep
+  let lines = self.lines
+  let dropped = self.dropped
+  self.lines = []
+  self.dropped = 0
+  if keep { (lines, dropped) } else { ([], 0) }
+}
+
+struct Inflight {
+  tid : UInt
+  to : Addr
+  sent_at : Int64
+}
+
+/// What the host must do with its socket.
+pub enum SocketAction {
+  /// Bind anew: a socket on any port first (closing the old one), then try
+  /// `port` again, keeping the other port if it is still taken. Report the
+  /// outcome with `on_rebound`.
+  Rebind(Int)
+}
+
+pub struct KrpcSocket {
+  mut server_mode : Bool
+  mut local_port : Int
+  version : Bytes
+  mut next_tid : UInt
+  mut requests : Array[Inflight]
+  mut estimated_rtt_ms : Double
+  mut deviation_rtt_ms : Double
+  mut outbox : Array[(Bytes, Addr)]
+  mut failed_reads : Int
+  mut read_after : Int64
+  mut first_failed_at : Int64
+  mut actions : Array[SocketAction]
+  mut log : DiagLog
+  dht : Int
+}
+
+pub fn KrpcSocket::new(server_mode : Bool, local_port : Int, dht : Int) -> KrpcSocket {
+  KrpcSocket::new_with_version(server_mode, local_port, dht, version_bytes())
+}
+
+pub fn KrpcSocket::new_with_version(server_mode : Bool, local_port : Int, dht : Int, version : Bytes) -> KrpcSocket {
+  KrpcSocket::{
+    server_mode: server_mode,
+    local_port: local_port,
+    version: version,
+    next_tid: 0U,
+    requests: [],
+    estimated_rtt_ms: min_request_timeout_ms,
+    deviation_rtt_ms: 0.0,
+    outbox: [],
+    failed_reads: 0,
+    read_after: -1L,
+    first_failed_at: -1L,
+    actions: [],
+    log: DiagLog::new(),
+    dht: dht,
+  }
+}
+
+pub fn KrpcSocket::local_port(self : KrpcSocket) -> Int {
+  self.local_port
+}
+
+pub fn KrpcSocket::set_server_mode(mut self : KrpcSocket, on : Bool) -> Unit {
+  self.server_mode = on
+}
+
+pub fn KrpcSocket::version(self : KrpcSocket) -> Bytes {
+  self.version
+}
+
+/// Next transaction id (wrapping, never reused while sortable).
+pub fn KrpcSocket::tid(mut self : KrpcSocket) -> UInt {
+  let t = self.next_tid
+  self.next_tid = self.next_tid + 1U
+  t
+}
+
+pub fn KrpcSocket::set_next_tid(mut self : KrpcSocket, t : UInt) -> Unit {
+  self.next_tid = t
+}
+
+pub fn KrpcSocket::request_timeout_ms(self : KrpcSocket) -> Int64 {
+  (self.estimated_rtt_ms + 4.0 * self.deviation_rtt_ms).to_int64()
+}
+
+fn KrpcSocket::find(self : KrpcSocket, tid : UInt) -> Int {
+  let mut lo = 0
+  let mut hi = self.requests.length()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    let t = self.requests[mid].tid
+    if t == tid {
+      return mid
+    }
+    if t < tid {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  -1
+}
+
+/// Whether a response to `tid` is still awaited at `now`.
+pub fn KrpcSocket::inflight(self : KrpcSocket, tid : UInt, now : Int64) -> Bool {
+  let i = self.find(tid)
+  i >= 0 && now - self.requests[i].sent_at < self.request_timeout_ms()
+}
+
+/// Queues a request to `to`; returns its transaction id.
+pub fn KrpcSocket::request(mut self : KrpcSocket, to : Addr, request : RequestSpecific, now : Int64) -> UInt {
+  let tid = self.tid()
+  // keep the list sorted: a wrapped id starts it over
+  if self.requests.length() > 0 && self.requests[self.requests.length() - 1].tid > tid {
+    self.requests = []
+  }
+  if self.requests.length() >= max_inflight {
+    // the oldest has long timed out
+    let _ = self.requests.remove(0)
+  }
+  self.requests.push(Inflight::{ tid: tid, to: to, sent_at: now })
+  let msg = Message::{ transaction_id: tid, version: Some(self.version), requester_ip: None, read_only: !self.server_mode, message_type: MessageType::Request(request) }
+  self.queue(msg.to_bytes(), to)
+  tid
+}
+
+pub fn KrpcSocket::response(mut self : KrpcSocket, to : Addr, tid : UInt, response : ResponseSpecific) -> Unit {
+  let msg = Message::{ transaction_id: tid, version: Some(self.version), requester_ip: Some(to), read_only: !self.server_mode, message_type: MessageType::Response(response) }
+  self.queue(msg.to_bytes(), to)
+}
+
+pub fn KrpcSocket::error(mut self : KrpcSocket, to : Addr, tid : UInt, e : ErrorSpecific) -> Unit {
+  let msg = Message::{ transaction_id: tid, version: Some(self.version), requester_ip: Some(to), read_only: !self.server_mode, message_type: MessageType::Error(e) }
+  self.queue(msg.to_bytes(), to)
+}
+
+/// Queues a datagram; a host that stops sending loses the oldest, not memory.
+fn KrpcSocket::queue(mut self : KrpcSocket, bytes : Bytes, to : Addr) -> Unit {
+  if self.outbox.length() >= max_outbox {
+    let _ = self.outbox.remove(0)
+  }
+  self.outbox.push((bytes, to))
+}
+
+/// Next queued datagram for the host to send.
+pub fn KrpcSocket::poll_transmit(mut self : KrpcSocket) -> Option[(Bytes, Addr)] {
+  if self.outbox.length() == 0 {
+    return None
+  }
+  Some(self.outbox.remove(0))
+}
+
+fn KrpcSocket::update_rtt(mut self : KrpcSocket, sample_ms : Double) -> Unit {
+  if sample_ms < min_request_timeout_ms {
+    return
+  }
+  let alpha = 0.125
+  let beta = 0.25
+  let est = (1.0 - alpha) * self.estimated_rtt_ms + alpha * sample_ms
+  let d = sample_ms - est
+  let dev = (1.0 - beta) * self.deviation_rtt_ms + beta * (if d < 0.0 { 0.0 - d } else { d })
+  self.estimated_rtt_ms = est
+  self.deviation_rtt_ms = dev
+}
+
+/// A response is expected if it answers an in-flight request and comes from
+/// the address that request went to (an unspecified address matches any).
+fn KrpcSocket::is_expected_response(mut self : KrpcSocket, tid : UInt, from : Addr, now : Int64) -> Bool {
+  let i = self.find(tid)
+  if i < 0 {
+    return false
+  }
+  let r = self.requests[i]
+  // a response from another address must not cancel the real one
+  if r.to.port != from.port || (r.to.ip != 0U && r.to.ip != from.ip) {
+    return false
+  }
+  let _ = self.requests.remove(i)
+  if now - r.sent_at >= self.request_timeout_ms() {
+    // too late: dropped, and not a sample of the round trip
+    return false
+  }
+  self.update_rtt((now - r.sent_at).to_double())
+  true
+}
+
+/// Drops timed-out requests once the list grows.
+fn KrpcSocket::cleanup(mut self : KrpcSocket, now : Int64) -> Unit {
+  if self.requests.length() < 1024 {
+    return
+  }
+  let timeout = self.request_timeout_ms()
+  let mut k = 0
+  while k < self.requests.length() && now - self.requests[k].sent_at >= timeout {
+    k = k + 1
+  }
+  if k > 0 {
+    let mut rest : Array[Inflight] = []
+    for j in k..<self.requests.length() {
+      rest.push(self.requests[j])
+    }
+    self.requests = rest
+  }
+}
+
+/// A datagram read from the socket: the message, if it is a request or an
+/// awaited response from the right address. A successful read also ends a
+/// run of failed reads.
+pub fn KrpcSocket::on_datagram(mut self : KrpcSocket, now : Int64, from : Addr, bytes : Bytes) -> Option[Message] {
+  self.on_read_ok(now)
+  self.cleanup(now)
+  if from.port == 0 {
+    return None
+  }
+  let msg = match Message::from_bytes(bytes, now) {
+    Ok(m) => m
+    Err(_) => return None
+  }
+  match msg.message_type {
+    MessageType::Request(_) => Some(msg)
+    _ => if self.is_expected_response(msg.transaction_id, from, now) { Some(msg) } else { None }
+  }
+}
+
+fn KrpcSocket::on_read_ok(mut self : KrpcSocket, now : Int64) -> Unit {
+  if self.first_failed_at >= 0L {
+    self.log.say(now, "dht#" + self.dht.to_string() + " reads back after " + self.failed_reads.to_string() + " failed, " + (now - self.first_failed_at).to_string() + "ms after the first")
+    self.first_failed_at = -1L
+  }
+  self.failed_reads = 0
+  self.read_after = -1L
+}
+
+/// A read failed (`kind`, and the OS error number or -1). Backs off and,
+/// from the third failure in a row, asks for a rebind.
+pub fn KrpcSocket::on_read_error(mut self : KrpcSocket, now : Int64, kind : String, os_error : Int) -> Unit {
+  self.failed_reads = self.failed_reads + 1
+  if self.first_failed_at < 0L {
+    self.first_failed_at = now
+  }
+  let n = self.failed_reads
+  let wait = read_backoff_ms(n)
+  let says = says_failure(n)
+  if says {
+    let os = if os_error >= 0 { " (os error " + os_error.to_string() + ")" } else { "" }
+    self.log.say(now, "dht#" + self.dht.to_string() + " read failed #" + n.to_string() + ": " + kind + os + ", next read in " + wait.to_string() + "ms")
+  }
+  if should_rebind(n) && self.actions.length() < max_actions {
+    self.actions.push(SocketAction::Rebind(self.local_port))
+  }
+  self.read_after = now + wait
+}
+
+/// The host's rebind outcome: the port it is bound to now, or `None` if
+/// even a fresh socket could not be bound (the old one is kept and the
+/// next failure asks again).
+pub fn KrpcSocket::on_rebound(mut self : KrpcSocket, now : Int64, port : Option[Int]) -> Unit {
+  match port {
+    Some(p) => {
+      self.log.say(now, "dht#" + self.dht.to_string() + " bound anew: port " + self.local_port.to_string() + " -> " + p.to_string())
+      self.local_port = p
+    }
+    None => self.log.say(now, "dht#" + self.dht.to_string() + " binding anew failed")
+  }
+}
+
+/// Whether the host may read now (`false` while backing off).
+pub fn KrpcSocket::can_read(self : KrpcSocket, now : Int64) -> Bool {
+  self.read_after < 0L || now >= self.read_after
+}
+
+/// When reading may resume (`-1L`: now).
+pub fn KrpcSocket::read_after(self : KrpcSocket) -> Int64 {
+  self.read_after
+}
+
+pub fn KrpcSocket::failed_reads(self : KrpcSocket) -> Int {
+  self.failed_reads
+}
+
+pub fn KrpcSocket::poll_action(mut self : KrpcSocket) -> Option[SocketAction] {
+  if self.actions.length() == 0 {
+    return None
+  }
+  Some(self.actions.remove(0))
+}
+
+/// See `DiagLog::said`.
+pub fn KrpcSocket::said(mut self : KrpcSocket, keep : Bool) -> (Array[Said], Int) {
+  self.log.said(keep)
+}
+
+pub fn KrpcSocket::say(mut self : KrpcSocket, now : Int64, text : String) -> Unit {
+  self.log.say(now, "dht#" + self.dht.to_string() + " " + text)
+}
+
+pub fn KrpcSocket::dht(self : KrpcSocket) -> Int {
+  self.dht
+}
+
+/// Pushes a fake in-flight request (tests).
+pub fn KrpcSocket::push_inflight(mut self : KrpcSocket, tid : UInt, to : Addr, sent_at : Int64) -> Unit {
+  self.requests.push(Inflight::{ tid: tid, to: to, sent_at: sent_at })
+}

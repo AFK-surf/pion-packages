@@ -1,0 +1,516 @@
+///| Tests of the production fixes carried over from the vendored upstreams
+///| (answers-section addresses from mDNS reflectors, cache-flush class,
+///| first query after 20–120 ms, multi-interface send and join, republish
+///| dedup, goodbye / TTL expiry, per-interface send failure) and of hostile
+///| input (compression loops, truncation, oversized labels, fuzz).
+import "dns"
+import "netaddr"
+
+fn ft_name(s : String) -> dns::Name {
+  match dns::Name::parse(s) {
+    Ok(n) => n
+    Err(_) => dns::Name::root()
+  }
+}
+
+/// A hand-made announcement of `peer` on `_swarm._udp.local.` port 4000 at
+/// 10.9.8.7: SRV + TXT answers; the A record in the additionals or (as a
+/// reflector forwards it) in the answers; records of class `class`.
+fn ft_packet(peer : String, a_in_answers : Bool, class : Int, ttl : Int64) -> Bytes {
+  let srv_name = ft_name(peer + "._swarm._udp.local.")
+  let target = ft_name(peer + "-4000.local.")
+  let srv = dns::ResourceRecord::{
+    name: srv_name,
+    rtype: dns::type_srv,
+    rclass: class,
+    ttl: ttl,
+    rdata: dns::RData::SRV(dns::SrvData::{ priority: 0, weight: 0, port: 4000, target: target }),
+  }
+  let txt = dns::ResourceRecord::{ name: srv_name, rtype: dns::type_txt, rclass: class, ttl: ttl, rdata: dns::RData::TXT(["k=v".to_bytes(), "flag".to_bytes(), "k=dup".to_bytes()]) }
+  let a = dns::ResourceRecord::{ name: target, rtype: dns::type_a, rclass: class, ttl: ttl, rdata: dns::RData::A(dns::Ipv4Addr::new(10, 9, 8, 7)) }
+  let answers = if a_in_answers { [srv, txt, a] } else { [srv, txt] }
+  let additionals : Array[dns::ResourceRecord] = if a_in_answers { [] } else { [a] }
+  let msg = dns::Message::{
+    header: dns::Header::{ ..dns::Header::new(0), qr: true, aa: true, rd: false },
+    questions: [],
+    answers: answers,
+    authorities: [],
+    additionals: additionals,
+  }
+  match dns::encode_message(msg) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+fn ft_service() -> dns::Name {
+  match service_name("swarm", Protocol::Udp) {
+    Ok(n) => n
+    Err(_) => dns::Name::root()
+  }
+}
+
+fn ft_one(inb : Inbound) -> Option[Announced] {
+  match inb {
+    Inbound::Response(list) => if list.length() == 1 { Some(list[0]) } else { None }
+    _ => None
+  }
+}
+
+test "fix: addresses in the answers section (mDNS reflector) are read" {
+  match ft_one(parse_inbound(ft_packet("p1", true, 1, 0L), ft_service())) {
+    Some(a) => {
+      debug_assert(a.peer_id == "p1", "peer id")
+      debug_assert(a.addrs.length() == 1 && a.addrs[0].1 == 4000, "address from answers")
+    }
+    None => debug_assert(false, "reflected announcement dropped")
+  }
+  match ft_one(parse_inbound(ft_packet("p1", false, 1, 0L), ft_service())) {
+    Some(a) => debug_assert(a.addrs.length() == 1, "address from additionals")
+    None => debug_assert(false, "plain announcement dropped")
+  }
+}
+
+test "fix: the cache-flush bit (0x8001) still counts as class IN" {
+  match ft_one(parse_inbound(ft_packet("p2", false, 0x8001, 120L), ft_service())) {
+    Some(a) => {
+      debug_assert(a.addrs.length() == 1, "cache-flush records accepted")
+      debug_assert(a.ttl == 120L, "ttl read")
+      // first TXT occurrence of a key wins
+      debug_assert(a.txt.length() == 2 && a.txt[1].key == "k" && a.txt[1].value.unwrap_or("") == "v", "txt")
+    }
+    None => debug_assert(false, "cache-flush announcement dropped")
+  }
+  match parse_inbound(ft_packet("p2", false, 3, 0L), ft_service()) {
+    Inbound::Response(list) => debug_assert(list.length() == 0, "class CH ignored")
+    _ => debug_assert(false, "still a response")
+  }
+  debug_assert(is_class_in(1) && is_class_in(0x8001) && !is_class_in(0x8003) && !is_class_in(255), "is_class_in")
+}
+
+test "fix: QU-bit query and other services" {
+  let q = make_query(ft_service())
+  match parse_inbound(q, ft_service()) {
+    Inbound::Query => ()
+    _ => debug_assert(false, "own query")
+  }
+  match parse_inbound(q, ft_name("_other._udp.local.")) {
+    Inbound::Response(list) => debug_assert(list.length() == 0, "other service: nothing")
+    _ => debug_assert(false, "other service query is no query of ours")
+  }
+}
+
+test "fix: first query 20–120 ms after start (RFC 6762 §5.2)" {
+  for s in 0..<64 {
+    let mut d = st_disc(MdnsConfig::interactive("swarm", "me"), s, 1000L)
+    let t = d.poll_timeout()
+    debug_assert(t >= 1020L && t < 1120L, "first query at +" + (t - 1000L).to_string() + " ms")
+    d.handle_timeout(t)
+    match d.poll_transmit() {
+      Some(tx) => match parse_inbound(tx.payload, ft_service()) {
+        Inbound::Query => ()
+        _ => debug_assert(false, "a query")
+      }
+      None => debug_assert(false, "query sent")
+    }
+    // later queries wait a whole cadence at least
+    d.handle_timeout(d.poll_timeout())
+    let next = d.next_send_at()
+    debug_assert(next - t >= 700L, "then a cadence")
+  }
+}
+
+test "fix: republish dedup at the discoverer" {
+  let mut d = st_disc(MdnsConfig::new("swarm", "me"), 1, 0L)
+  let p = ft_packet("p3", false, 1, 0L)
+  d.handle_datagram(10L, st_ip4(10, 9, 8, 7), p)
+  d.handle_datagram(20L, st_ip4(10, 9, 8, 7), p)
+  d.handle_datagram(30L, st_ip4(10, 9, 8, 7), p)
+  let mut n = 0
+  while true {
+    match d.poll_event() {
+      Some(MdnsEvent::Discovered(_, _)) => n = n + 1
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(n == 1, "one discovery for three identical announcements")
+  let peers = d.peers()
+  debug_assert(peers.length() == 1 && peers[0].1.last_seen_ms == 30L, "last_seen refreshed")
+  // a changed TXT is a new discovery
+  d.handle_datagram(40L, st_ip4(10, 9, 8, 7), ft_packet("p3", true, 1, 0L))
+  match d.poll_event() {
+    Some(_) => debug_assert(false, "same content via the answers section is no change")
+    None => ()
+  }
+}
+
+test "fix: goodbye (TTL 0) and TTL expiry in RFC 6762 mode" {
+  let mut d = st_disc(MdnsConfig::new("swarm", "me").with_ttl_mode(TtlMode::Rfc6762(120)), 2, 0L)
+  d.handle_datagram(10L, st_ip4(10, 9, 8, 7), ft_packet("p4", false, 0x8001, 120L))
+  match d.poll_event() {
+    Some(MdnsEvent::Discovered(id, _)) => debug_assert(id == "p4", "discovered")
+    _ => debug_assert(false, "discovered")
+  }
+  d.handle_datagram(20L, st_ip4(10, 9, 8, 7), ft_packet("p4", false, 0x8001, 0L))
+  match d.poll_event() {
+    Some(MdnsEvent::Expired(id)) => debug_assert(id == "p4", "goodbye expires at once")
+    _ => debug_assert(false, "goodbye")
+  }
+  // TTL lapse: 1 s record, never refreshed
+  d.handle_datagram(100L, st_ip4(10, 9, 8, 7), ft_packet("p5", false, 1, 1L))
+  let _ = d.poll_event()
+  debug_assert(d.poll_timeout() <= 1100L, "deadline scheduled")
+  d.handle_timeout(1100L)
+  let mut gone = false
+  while true {
+    match d.poll_event() {
+      Some(MdnsEvent::Expired(id)) => if id == "p5" {
+        gone = true
+      }
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(gone, "expired after its TTL")
+  // swarm-discovery wire: TTL 0 is every announcement, not a goodbye
+  let mut c = st_disc(MdnsConfig::new("swarm", "me"), 3, 0L)
+  c.handle_datagram(10L, st_ip4(10, 9, 8, 7), ft_packet("p6", false, 1, 0L))
+  c.handle_datagram(20L, st_ip4(10, 9, 8, 7), ft_packet("p6", false, 1, 0L))
+  match c.poll_event() {
+    Some(MdnsEvent::Discovered(_, _)) => ()
+    _ => debug_assert(false, "discovered")
+  }
+  debug_assert(c.poll_event().is_none(), "no expiry in compat mode")
+}
+
+test "fix: RFC 6762 remove_all sends a goodbye that expires us elsewhere" {
+  let mut sim = st_sim(5L)
+  let cfg = MdnsConfig::new("swarm", "a").with_cadence_ms(1000L).with_ttl_mode(TtlMode::Rfc6762(120))
+  let mut da = st_disc(cfg, 4, 0L)
+  da.add_addrs(5000, [st_ip4(10, 0, 0, 1)])
+  let db = st_disc(MdnsConfig::new("swarm", "b").with_cadence_ms(1000L).with_ttl_mode(TtlMode::Rfc6762(120)), 5, 0L)
+  let a = sim.add("a", da, [StLink::{ subnet: 0, addr4: st_v4(10, 0, 0, 1) }])
+  let b = sim.add("b", db, [StLink::{ subnet: 0, addr4: st_v4(10, 0, 0, 2) }])
+  sim.run_until(3000L)
+  debug_assert(st_discovered(sim.nodes[b], "a").is_some(), "b found a")
+  let mut na = sim.nodes[a]
+  na.disc.remove_all()
+  sim.flush()
+  sim.run_until(sim.now + 50L)
+  debug_assert(st_expired(sim.nodes[b], "a"), "goodbye seen by b")
+}
+
+test "fix: multi-interface announce reaches every subnet" {
+  let mut sim = st_sim(5L)
+  let if1 = st_v4(10, 0, 0, 1)
+  let if2 = st_v4(10, 1, 0, 1)
+  let mut dh = st_disc(MdnsConfig::interactive("swarm", "home").with_interfaces_v4([if1, if2]), 10, 0L)
+  dh.add_addrs(7000, [netaddr::IpAddr::V4(if1), netaddr::IpAddr::V4(if2)])
+  let _ = sim.add("home", dh, [StLink::{ subnet: 1, addr4: if1 }, StLink::{ subnet: 2, addr4: if2 }])
+  // listeners: one per subnet, discovering only (no addresses)
+  let l1 = sim.add("l1", st_disc(MdnsConfig::interactive("swarm", "l1"), 11, 0L), [StLink::{ subnet: 1, addr4: st_v4(10, 0, 0, 9) }])
+  let l2 = sim.add("l2", st_disc(MdnsConfig::interactive("swarm", "l2"), 12, 0L), [StLink::{ subnet: 2, addr4: st_v4(10, 1, 0, 9) }])
+  sim.run_until(3000L)
+  debug_assert(st_discovered(sim.nodes[l1], "home").is_some(), "found on subnet 1")
+  debug_assert(st_discovered(sim.nodes[l2], "home").is_some(), "found on subnet 2")
+  // and the listeners, announcing nothing, are not discovered
+  debug_assert(st_discovered(sim.nodes[l1], "l2").is_none(), "nothing announced, nothing found")
+}
+
+test "fix: a cross-subnet reflector makes peers on both sides meet" {
+  let mut sim = st_sim(5L)
+  sim.reflect.push((1, 2))
+  let mut da = st_disc(MdnsConfig::interactive("swarm", "a"), 20, 0L)
+  da.add_addrs(1, [st_ip4(10, 0, 0, 1)])
+  let mut db = st_disc(MdnsConfig::interactive("swarm", "b"), 21, 0L)
+  db.add_addrs(2, [st_ip4(10, 1, 0, 1)])
+  let a = sim.add("a", da, [StLink::{ subnet: 1, addr4: st_v4(10, 0, 0, 1) }])
+  let b = sim.add("b", db, [StLink::{ subnet: 2, addr4: st_v4(10, 1, 0, 1) }])
+  sim.run_until(3000L)
+  debug_assert(st_discovered(sim.nodes[a], "b").is_some() && st_discovered(sim.nodes[b], "a").is_some(), "met across the reflector")
+}
+
+test "fix: one interface failing does not stop the others; all failing is said once" {
+  let mut sim = st_sim(5L)
+  let if1 = st_v4(10, 0, 0, 1)
+  let if2 = st_v4(10, 1, 0, 1)
+  let mut dh = st_disc(MdnsConfig::interactive("swarm", "home").with_interfaces_v4([if1, if2]), 30, 0L)
+  dh.add_addrs(7000, [netaddr::IpAddr::V4(if1)])
+  let h = sim.add("home", dh, [StLink::{ subnet: 1, addr4: if1 }, StLink::{ subnet: 2, addr4: if2 }])
+  let l2 = sim.add("l2", st_disc(MdnsConfig::interactive("swarm", "l2"), 31, 0L), [StLink::{ subnet: 2, addr4: st_v4(10, 1, 0, 9) }])
+  let mut nh = sim.nodes[h]
+  nh.fail_iface = 1
+  sim.run_until(3000L)
+  debug_assert(st_discovered(sim.nodes[l2], "home").is_some(), "the working interface still announced")
+  let mut diags = 0
+  for e in sim.nodes[h].events {
+    match e {
+      MdnsEvent::Diagnostic(_) => diags = diags + 1
+      _ => ()
+    }
+  }
+  debug_assert(diags == 0, "a partial failure is no diagnostic")
+  // direct: every interface refusing, three batches -> said once; then back
+  let mut d = st_disc(MdnsConfig::new("swarm", "x").with_interfaces_v4([if1, if2]), 32, 0L)
+  d.add_addrs(1, [netaddr::IpAddr::V4(if1)])
+  for _ in 0..<3 {
+    d.handle_timeout(d.poll_timeout())
+    ft_report(mut d, false, false)
+  }
+  let mut no = 0
+  let mut again = 0
+  while true {
+    match d.poll_event() {
+      Some(MdnsEvent::Diagnostic(Diagnostic::ReachesNoInterface)) => no = no + 1
+      Some(MdnsEvent::Diagnostic(Diagnostic::ReachesAgain)) => again = again + 1
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(no == 1 && again == 0, "said once")
+  d.handle_timeout(d.poll_timeout())
+  ft_report(mut d, true, false)
+  match d.poll_event() {
+    Some(MdnsEvent::Diagnostic(Diagnostic::ReachesAgain)) => ()
+    _ => debug_assert(false, "reaches again")
+  }
+}
+
+/// Reports every queued pinned-interface send: the first interface's as
+/// `ok1`, the others' as `ok2`.
+fn ft_report(mut d : Discoverer, ok1 : Bool, ok2 : Bool) -> Unit {
+  let mut first = true
+  while true {
+    match d.poll_transmit() {
+      Some(t) => match t.egress {
+        Egress::V4Interface(_) => {
+          d.on_send_result(t, if first { ok1 } else { ok2 })
+          first = false
+        }
+        _ => ()
+      }
+      None => break
+    }
+  }
+}
+
+test "fix: interleaved send batches are reported apart" {
+  let if1 = st_v4(10, 0, 0, 1)
+  let if2 = st_v4(10, 1, 0, 1)
+  let mut d = st_disc(MdnsConfig::new("swarm", "x").with_interfaces_v4([if1, if2]), 33, 0L)
+  // two batches queued before any result: the first fails on both
+  // interfaces, the second succeeds on one; results arrive interleaved
+  d.handle_timeout(d.poll_timeout())
+  d.add_addrs(1, [netaddr::IpAddr::V4(if1)])
+  d.handle_timeout(d.poll_timeout())
+  let mut sent : Array[Transmit] = []
+  while true {
+    match d.poll_transmit() {
+      Some(t) => if t.batch != 0 {
+        sent.push(t)
+      }
+      None => break
+    }
+  }
+  debug_assert(sent.length() == 4 && sent[0].batch != sent[2].batch, "two batches of two")
+  d.on_send_result(sent[0], false)
+  d.on_send_result(sent[2], true)
+  d.on_send_result(sent[1], false)
+  d.on_send_result(sent[3], false)
+  let mut no = 0
+  while true {
+    match d.poll_event() {
+      Some(MdnsEvent::Diagnostic(Diagnostic::ReachesNoInterface)) => no = no + 1
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(no == 1, "the failed batch is said, the working one is not mixed in")
+}
+
+test "fix: transmits go out per pinned interface, query also on IPv6" {
+  let if1 = st_v4(10, 0, 0, 1)
+  let if2 = st_v4(10, 1, 0, 1)
+  let mut d = st_disc(MdnsConfig::new("swarm", "x").with_interfaces_v4([if1, if2, if1]), 40, 0L)
+  d.handle_timeout(d.poll_timeout())
+  let mut v4if = 0
+  let mut v6 = 0
+  while true {
+    match d.poll_transmit() {
+      Some(t) => match t.egress {
+        Egress::V4Interface(_) => v4if = v4if + 1
+        Egress::V6Default => v6 = v6 + 1
+        Egress::V4Default => debug_assert(false, "no default socket when pinned")
+      }
+      None => break
+    }
+  }
+  debug_assert(v4if == 2 && v6 == 1, "two interfaces (deduplicated) and IPv6")
+  let mut o = st_disc(MdnsConfig::new("swarm", "x").with_ip_class(IpClass::V6Only), 41, 0L)
+  o.handle_timeout(o.poll_timeout())
+  match o.poll_transmit() {
+    Some(t) => match t.egress {
+      Egress::V6Default => ()
+      _ => debug_assert(false, "v6 only")
+    }
+    None => debug_assert(false, "sent")
+  }
+}
+
+test "fix: validation of names and TXT attributes" {
+  debug_assert(Discoverer::new(MdnsConfig::new("s", ""), st_seed(1), 0L).is_err(), "empty peer id")
+  debug_assert(Discoverer::new(MdnsConfig::new("s", "a.b"), st_seed(1), 0L).is_err(), "dotted peer id")
+  let long = "x" + "0123456789".replace("0", "0000000") + "0123456789012345678901234567890123456789012345678901234567890"
+  debug_assert(Discoverer::new(MdnsConfig::new("s", long), st_seed(1), 0L).is_err(), "label > 63")
+  debug_assert(Discoverer::new(MdnsConfig::new("s", "p"), Bytes::new(3), 0L).is_err(), "seed length")
+  let mut d = st_disc(MdnsConfig::new("swarm", "p"), 1, 0L)
+  debug_assert(d.set_txt_attribute("", None).is_err(), "empty key")
+  let mut v = ""
+  for _ in 0..<252 {
+    v = v + "v"
+  }
+  debug_assert(d.set_txt_attribute("key", Some(v)).is_err(), "too long")
+  debug_assert(d.set_txt_attribute("k", Some("v")).is_ok(), "fine")
+}
+
+fn ft_hex(text : String) -> Bytes {
+  let mut out = Bytes::new(text.length() / 2)
+  for i in 0..<out.length() {
+    let h = text.code_unit_at(2 * i)
+    let l = text.code_unit_at(2 * i + 1)
+    let hv = if h >= 97 { h - 87 } else { h - 48 }
+    let lv = if l >= 97 { l - 87 } else { l - 48 }
+    out[i] = (hv * 16 + lv).to_byte()
+  }
+  out
+}
+
+test "adversarial: compression loop, truncation, oversized label" {
+  let svc = ft_service()
+  // answer whose owner name is a pointer to itself (offset 12)
+  let looped = ft_hex("000084000000000100000000c00c00210001000000000008000000000fa0c00c")
+  match parse_inbound(looped, svc) {
+    Inbound::Ignored => ()
+    _ => debug_assert(false, "pointer loop rejected")
+  }
+  // two pointers pointing at each other
+  let mutual = ft_hex("000084000000000100000000" + "c00ec00c" + "0001000100000000" + "00040a000001")
+  match parse_inbound(mutual, svc) {
+    Inbound::Ignored => ()
+    _ => debug_assert(false, "mutual pointers rejected")
+  }
+  // label length 64 (reserved bits) and a label running past the end
+  let big = ft_hex("000084000000000100000000" + "40" + "61")
+  match parse_inbound(big, svc) {
+    Inbound::Ignored => ()
+    _ => debug_assert(false, "oversized label rejected")
+  }
+  // every truncation of a real announcement is total
+  let good = ft_packet("p7", false, 1, 0L)
+  for cut in 0..<good.length() {
+    let _ = parse_inbound(good.slice(0, cut), svc)
+  }
+  match ft_one(parse_inbound(good, svc)) {
+    Some(_) => ()
+    None => debug_assert(false, "untruncated parses")
+  }
+}
+
+test "adversarial: random and bit-flipped datagrams never panic" {
+  let svc = ft_service()
+  let good = ft_packet("p8", true, 0x8001, 120L)
+  let mut x = 0x2545F4914F6CDD1DUL
+  for _ in 0..<3000 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    let mut b = good.slice(0, good.length())
+    let flips = (x % 4UL).to_int() + 1
+    for k in 0..<flips {
+      let pos = ((x >> (8 * k)) % b.length().to_int64().to_uint64()).to_int()
+      b[pos] = ((x >> 40).to_int() & 255).to_byte()
+    }
+    let _ = parse_inbound(b, svc)
+    let mut r = Bytes::new((x % 64UL).to_int())
+    for k in 0..<r.length() {
+      r[k] = ((x >> ((k % 8) * 8)) & 255UL).to_int().to_byte()
+    }
+    let _ = parse_inbound(r, svc)
+  }
+}
+
+test "wire: our announcement round-trips" {
+  let svc = ft_service()
+  let addrs : Array[(netaddr::IpAddr, Int)] = [(st_ip4(10, 0, 0, 1), 1234), (st_ip4(10, 0, 0, 1), 1244), (st_ip6(5UL), 1234)]
+  let txt = [TxtAttr::{ key: "a", value: Some("1") }, TxtAttr::{ key: "b", value: None }]
+  match make_response(svc, "me", addrs, txt, 0L) {
+    Some(p) => match ft_one(parse_inbound(p, svc)) {
+      Some(a) => {
+        debug_assert(a.peer_id == "me", "id")
+        debug_assert(a.addrs.length() == 3, "addrs")
+        debug_assert(a.txt.length() == 2, "txt")
+      }
+      None => debug_assert(false, "parse")
+    }
+    None => debug_assert(false, "encode")
+  }
+  debug_assert(make_response(svc, "me", [], txt, 0L).is_none(), "nothing without addresses")
+}
+
+fn ft_same(a : Inbound, b : Inbound) -> Bool {
+  match (a, b) {
+    (Inbound::Query, Inbound::Query) => true
+    (Inbound::Ignored, Inbound::Ignored) => true
+    (Inbound::Response(x), Inbound::Response(y)) => {
+      if x.length() != y.length() {
+        return false
+      }
+      for i in 0..<x.length() {
+        let p = Peer::{ addrs: x[i].addrs, txt: x[i].txt, last_seen_ms: 0L }
+        let q = Peer::{ addrs: y[i].addrs, txt: y[i].txt, last_seen_ms: 0L }
+        if x[i].peer_id != y[i].peer_id || x[i].ttl != y[i].ttl || !p.same_content(q) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+test "scanner: zero-copy parse equals the full dns decode" {
+  let svc = ft_service()
+  let mut inputs : Array[Bytes] = []
+  for i in 0..<12 {
+    inputs.push(ft_packet("Peer" + i.to_string(), i % 2 == 0, if i % 3 == 0 { 0x8001 } else { 1 }, (i * 30).to_int64()))
+  }
+  let addrs : Array[(netaddr::IpAddr, Int)] = [(st_ip4(10, 0, 0, 1), 1234), (st_ip4(10, 0, 0, 2), 1244), (st_ip6(5UL), 1234)]
+  match make_response(svc, "MixedCase", addrs, [TxtAttr::{ key: "a", value: Some("1") }, TxtAttr::{ key: "flag", value: None }], 120L) {
+    Some(p) => inputs.push(p)
+    None => ()
+  }
+  inputs.push(make_query(svc))
+  inputs.push(make_query(ft_name("_other._udp.local.")))
+  for inp in inputs {
+    debug_assert(ft_same(parse_inbound(inp, svc), parse_inbound_reference(inp, svc)), "same result")
+  }
+  // mutated packets: whenever the strict decoder accepts one, the scanner
+  // reads the same; neither panics
+  let mut x = 0x9E3779B97F4A7C15UL
+  for round in 0..<4000 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    let base = inputs[round % inputs.length()]
+    let mut b = base.slice(0, base.length())
+    let pos = (x % b.length().to_int64().to_uint64()).to_int()
+    b[pos] = ((x >> 40).to_int() & 255).to_byte()
+    let fast = parse_inbound(b, svc)
+    let full = parse_inbound_reference(b, svc)
+    match full {
+      Inbound::Ignored => ()
+      _ => debug_assert(ft_same(fast, full), "mutated packet read alike at round " + round.to_string())
+    }
+  }
+}
