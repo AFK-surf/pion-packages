@@ -1,0 +1,391 @@
+///| In-memory network between a `QuicClient` and a `QuicEndpoint` with NAT, ECN, MTU and loss knobs.
+import "crypto"
+import "tls13"
+
+///| Deterministic SHA-256 counter stream: test entropy only.
+struct SeqEntropy {
+  seed : Int
+  mut counter : UInt64
+}
+
+impl EntropySource for SeqEntropy {
+  fn random_bytes(self : SeqEntropy, length : Int) -> Bytes {
+    let mut out = Bytes::new(length)
+    let mut at = 0
+    while at < length {
+      self.counter = self.counter + 1UL
+      let mut block = Bytes::new(12)
+      block[0] = self.seed.to_byte()
+      for i in 0..<8 { block[4 + i] = ((self.counter >> ((7 - i) * 8)) & 0xffUL).to_int64().to_int().to_byte() }
+      let digest = crypto::sha256(block)
+      let take = if length - at < 32 { length - at } else { 32 }
+      digest.blit_to(out, 0, at, take)
+      at = at + take
+    }
+    out
+  }
+}
+
+fn seq_entropy(seed : Int) -> SeqEntropy {
+  SeqEntropy::{ seed: seed, counter: 0UL }
+}
+
+let server_addr : String = "5b0000010443"
+let client_addr_1 : String = "c0a800020f01"
+let client_addr_2 : String = "c0a800030f02"
+
+fn h_server_config() -> tls13::ServerConfig {
+  let credential = tls13::ServerCredential::{
+    chain: [qhx(qfx_leaf_ed_der)], key: tls13::ServerKey::Ed25519(qhx(qfx_leaf_ed_seed)), names: [],
+  }
+  tls13::ServerConfig::{ ..tls13::ServerConfig::new([credential]), alpn: ["hq-test"], now_unix: qfx_now }
+}
+
+fn h_transport() -> TransportParams {
+  TransportParams::{
+    ..TransportParams::default(),
+    max_idle_timeout: 30000UL,
+    initial_max_data: 16777216UL,
+    initial_max_stream_data_bidi_local: 4194304UL,
+    initial_max_stream_data_bidi_remote: 4194304UL,
+    initial_max_stream_data_uni: 4194304UL,
+    initial_max_streams_bidi: 16UL,
+    initial_max_streams_uni: 16UL,
+    max_datagram_frame_size: Some(65535UL),
+    active_connection_id_limit: 4UL,
+  }
+}
+
+fn h_endpoint_config() -> EndpointConfig {
+  EndpointConfig::new(h_server_config(), h_transport(), Bytes::new(32))
+}
+
+fn h_client_config() -> tls13::ClientConfig {
+  tls13::ClientConfig::{
+    ..tls13::ClientConfig::new("example.com"),
+    alpn: ["hq-test"],
+    supported_groups: [tls13::group_x25519],
+    key_share_groups: [tls13::group_x25519],
+    verify: tls13::VerifyPolicy::{ anchor: tls13::TrustAnchor::SingleCaDer(qhx(qfx_ca_ed_der)), pin_sha256: [] },
+    now_unix: qfx_now,
+  }
+}
+
+fn h_client_entropy(tag : Int) -> tls13::ClientEntropy {
+  let e = seq_entropy(0x40 + tag)
+  tls13::ClientEntropy::{
+    random: e.random_bytes(32), session_id: Bytes::new(0), x25519_secret: e.random_bytes(32),
+    p256_secret: qhx("ab5473467e19346ceb0a0414e41da21d4d2445bc3025afe97c4e8dc8d513da39"), mlkem_seed: e.random_bytes(64),
+  }
+}
+
+fn h_client_with(config : tls13::ClientConfig, transport : TransportParams, options : tls13::HandshakeOptions, tag : Int) -> QuicClient {
+  let ids = seq_entropy(0x70 + tag)
+  match QuicClient::new(config, h_client_entropy(tag), transport, ids.random_bytes(8), ids.random_bytes(8), options) {
+    Ok(c) => c
+    Err(_) => panic("client fixture")
+  }
+}
+
+fn h_client(tag : Int) -> QuicClient {
+  h_client_with(h_client_config(), h_transport(), tls13::HandshakeOptions::default(), tag)
+}
+
+///| One datagram on the wire.
+struct Wire {
+  src : Bytes
+  dst : Bytes
+  ecn : EcnCodepoint
+  data : Bytes
+}
+
+struct Net {
+  client : QuicClient
+  mut ep : QuicEndpoint
+  mut now : Int64
+  ///| The client's local address.
+  mut client_local : Bytes
+  ///| What the server sees as the client's address for `client_local` (a NAT mapping), or empty.
+  mut nat : Bytes
+  mut to_server : Array[Wire]
+  mut to_client : Array[Wire]
+  client_events : Array[QuicEvent]
+  server_events : Array[(UInt64, QuicEvent)]
+  mut handle : UInt64
+  ///| Datagrams above this size are dropped (a path MTU).
+  mut path_mtu : Int
+  ///| The path clears ECN marks.
+  mut bleach_ecn : Bool
+  ///| The path marks ECT packets CE.
+  mut mark_ce : Bool
+  ///| Drop every datagram to the server.
+  mut drop_to_server : Bool
+  mut drop_to_client : Bool
+  mut server_bytes_sent : Int
+  mut server_bytes_received : Int
+  mut client_echo_ecn : Bool
+  mut seen_c : Int
+  mut seen_s : Int
+  ///| Client datagrams sent with ECT(0).
+  mut client_marked : Int
+}
+
+fn Net::new(client : QuicClient, ep : QuicEndpoint) -> Net {
+  Net::{
+    client: client, ep: ep, now: 1000L, client_local: qhx(client_addr_1), nat: Bytes::new(0),
+    to_server: [], to_client: [], client_events: [], server_events: [], handle: 0UL,
+    path_mtu: 65535, bleach_ecn: false, mark_ce: false, drop_to_server: false, drop_to_client: false,
+    server_bytes_sent: 0, server_bytes_received: 0, client_echo_ecn: true, seen_c: 0, seen_s: 0, client_marked: 0,
+  }
+}
+
+fn h_net_with(client : QuicClient, config : EndpointConfig) -> Net {
+  let ep = match QuicEndpoint::new(config, seq_entropy(9)) {
+    Ok(e) => e
+    Err(_) => panic("endpoint fixture")
+  }
+  Net::new(client, ep)
+}
+
+fn h_net(tag : Int) -> Net {
+  h_net_with(h_client(tag), h_endpoint_config())
+}
+
+fn Net::server(self : Net) -> QuicServer {
+  match self.ep.connection(self.handle) {
+    Some(s) => s
+    None => panic("no server connection")
+  }
+}
+
+///| The address the server sees for the client's current local address.
+fn Net::client_seen(self : Net, local : Bytes) -> Bytes {
+  if self.nat.length() > 0 && bytes_equal(local, self.client_local) { self.nat } else { local }
+}
+
+fn Net::take_client(self : Net, events : Array[QuicEvent]) -> Unit {
+  for e in events {
+    match e {
+      QuicEvent::SendDatagram(data) => self.to_server.push(Wire::{ src: self.client_seen(self.client_local), dst: qhx(server_addr), ecn: EcnCodepoint::NotEct, data: data })
+      QuicEvent::Transmit(t) => {
+        if t.ecn is EcnCodepoint::Ect0 { self.client_marked = self.client_marked + 1 }
+        let local = if t.path.local.length() == 0 { self.client_local } else { t.path.local }
+        self.to_server.push(Wire::{ src: self.client_seen(local), dst: qhx(server_addr), ecn: t.ecn, data: t.data })
+      }
+      _ => self.client_events.push(e)
+    }
+  }
+}
+
+fn Net::take_server(self : Net, events : Array[EndpointEvent]) -> Unit {
+  for e in events {
+    match e {
+      EndpointEvent::Transmit(t) => {
+        self.server_bytes_sent = self.server_bytes_sent + t.data.length()
+        self.to_client.push(Wire::{ src: qhx(server_addr), dst: t.path.remote, ecn: t.ecn, data: t.data })
+      }
+      EndpointEvent::Accepted(h) => self.handle = h
+      EndpointEvent::Connection(h, ev) => self.server_events.push((h, ev))
+      EndpointEvent::Drained(_) => ()
+    }
+  }
+}
+
+fn Net::path_ecn(self : Net, ecn : EcnCodepoint) -> EcnCodepoint {
+  if self.bleach_ecn { return EcnCodepoint::NotEct }
+  if self.mark_ce && ecn is EcnCodepoint::Ect0 { return EcnCodepoint::Ce }
+  ecn
+}
+
+///| Deliver queued datagrams in both directions until none remain (no timers advance).
+fn Net::flush(self : Net) -> Unit {
+  let mut rounds = 0
+  while (self.to_server.length() > 0 || self.to_client.length() > 0) && rounds < 100000 {
+    rounds = rounds + 1
+    let up = self.to_server
+    self.to_server = []
+    for w in up {
+      if self.drop_to_server || w.data.length() > self.path_mtu { continue }
+      self.server_bytes_received = self.server_bytes_received + w.data.length()
+      let path = PathAddr::new(qhx(server_addr), w.src)
+      self.take_server(self.ep.receive(w.data, path, self.path_ecn(w.ecn), self.now))
+    }
+    let down = self.to_client
+    self.to_client = []
+    for w in down {
+      if self.drop_to_client || w.data.length() > self.path_mtu { continue }
+      // Reverse NAT: the mapped address reaches the client's local address.
+      let local = if self.nat.length() > 0 && bytes_equal(w.dst, self.nat) { self.client_local } else { w.dst }
+      let path = PathAddr::new(local, qhx(server_addr))
+      self.take_client(self.client.receive_with_meta(w.data, path, self.path_ecn(w.ecn), self.now))
+    }
+  }
+}
+
+///| Advance the clock to the next timer (at most `limit` ms ahead) and fire both sides' timers.
+fn Net::tick(self : Net, limit : Int64) -> Bool {
+  let mut due = self.now + limit
+  match self.client.next_timeout_ms(self.now) { Some(t) => if t < due { due = t }; None => () }
+  match self.ep.next_timeout_ms(self.now) { Some(t) => if t < due { due = t }; None => () }
+  if due < self.now { due = self.now }
+  let fired = due < self.now + limit
+  self.now = if due == self.now { self.now + 1L } else { due }
+  self.take_client(self.client.poll(self.now))
+  self.take_server(self.ep.poll(self.now))
+  fired
+}
+
+///| Exchange datagrams and run timers for `ms` of virtual time.
+fn Net::run(self : Net, ms : Int64) -> Unit {
+  let until = self.now + ms
+  self.flush()
+  while self.now < until {
+    let _ = self.tick(until - self.now)
+    self.flush()
+  }
+}
+
+fn Net::start(self : Net) -> Unit {
+  self.take_client(self.client.start(self.now))
+  self.run(200L)
+}
+
+fn Net::client_saw(self : Net, kind : Int) -> Bool {
+  for e in self.client_events {
+    match e {
+      QuicEvent::HandshakeComplete(_) => if kind == 0 { return true }
+      QuicEvent::HandshakeConfirmed => if kind == 1 { return true }
+      QuicEvent::Closed(_) => if kind == 2 { return true }
+      QuicEvent::PathValidated(_) => if kind == 3 { return true }
+      QuicEvent::PathMigrated(_) => if kind == 4 { return true }
+      QuicEvent::PathFailed(_) => if kind == 5 { return true }
+      QuicEvent::NewToken(_) => if kind == 6 { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+fn Net::server_saw(self : Net, kind : Int) -> Bool {
+  for entry in self.server_events {
+    let (_, e) = entry
+    match e {
+      QuicEvent::HandshakeComplete(_) => if kind == 0 { return true }
+      QuicEvent::HandshakeConfirmed => if kind == 1 { return true }
+      QuicEvent::Closed(_) => if kind == 2 { return true }
+      QuicEvent::PathValidated(_) => if kind == 3 { return true }
+      QuicEvent::PathMigrated(_) => if kind == 4 { return true }
+      QuicEvent::PathFailed(_) => if kind == 5 { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+fn pattern(stream : UInt64, offset : Int, length : Int) -> Bytes {
+  let mut out = Bytes::new(length)
+  let salt = (stream & 0xffUL).to_int64().to_int()
+  for i in 0..<length { out[i] = (((offset + i) * 7 + salt + ((offset + i) >> 11)) & 0xff).to_byte() }
+  out
+}
+
+///| Received bytes per stream and their FIN, with content checked against `pattern`.
+struct Sink {
+  received : Map[UInt64, Int]
+  fins : Map[UInt64, Bool]
+  mut corrupt : Bool
+  mut datagrams : Int
+  mut datagram_bytes : Int
+}
+
+fn Sink::new() -> Sink {
+  Sink::{ received: Map::new(), fins: Map::new(), corrupt: false, datagrams: 0, datagram_bytes: 0 }
+}
+
+fn Sink::absorb(self : Sink, e : QuicEvent) -> Unit {
+  match e {
+    QuicEvent::StreamData(id, data, fin) => {
+      let at = match self.received.get(id) { Some(n) => n; None => 0 }
+      let expect = pattern(id, at, data.length())
+      if !bytes_equal(expect, data) { self.corrupt = true }
+      self.received.set(id, at + data.length())
+      if fin { self.fins.set(id, true) }
+    }
+    QuicEvent::Datagram(data) => {
+      self.datagrams = self.datagrams + 1
+      self.datagram_bytes = self.datagram_bytes + data.length()
+    }
+    _ => ()
+  }
+}
+
+fn Sink::got(self : Sink, id : UInt64) -> Int {
+  match self.received.get(id) { Some(n) => n; None => 0 }
+}
+
+fn Sink::finished(self : Sink, id : UInt64) -> Bool {
+  match self.fins.get(id) { Some(v) => v; None => false }
+}
+
+///| Writes a pattern stream in pieces as flow control and the send buffer allow.
+struct Source {
+  id : UInt64
+  total : Int
+  mut sent : Int
+}
+
+fn Source::pump_client(self : Source, c : QuicClient) -> Unit {
+  while self.sent < self.total {
+    let n = if self.total - self.sent < 65536 { self.total - self.sent } else { 65536 }
+    let data = pattern(self.id, self.sent, n)
+    match c.write_stream(self.id, data, self.sent + n == self.total) {
+      Ok(taken) => {
+        self.sent = self.sent + taken
+        if taken < n { return }
+      }
+      Err(_) => return
+    }
+  }
+}
+
+fn Source::pump_server(self : Source, s : QuicServer) -> Unit {
+  while self.sent < self.total {
+    let n = if self.total - self.sent < 65536 { self.total - self.sent } else { 65536 }
+    let data = pattern(self.id, self.sent, n)
+    match s.write_stream(self.id, data, self.sent + n == self.total) {
+      Ok(taken) => {
+        self.sent = self.sent + taken
+        if taken < n { return }
+      }
+      Err(_) => return
+    }
+  }
+}
+
+///| Run until all sources are written and sinks finished, or `budget_ms` of virtual time passes.
+fn Net::transfer(self : Net, client_out : Array[Source], server_out : Array[Source], client_in : Sink, server_in : Sink, budget_ms : Int64) -> Unit {
+  let until = self.now + budget_ms
+  while self.now < until {
+    for s in client_out { s.pump_client(self.client) }
+    self.take_client(self.client.poll(self.now))
+    let server = self.server()
+    for s in server_out { s.pump_server(server) }
+    self.take_server(self.ep.poll_connection(self.handle, self.now))
+    self.flush()
+    while self.seen_c < self.client_events.length() {
+      client_in.absorb(self.client_events[self.seen_c])
+      self.seen_c = self.seen_c + 1
+    }
+    while self.seen_s < self.server_events.length() {
+      let (_, e) = self.server_events[self.seen_s]
+      server_in.absorb(e)
+      self.seen_s = self.seen_s + 1
+    }
+    let mut done = true
+    for s in client_out { if s.sent < s.total || !server_in.finished(s.id) { done = false } }
+    for s in server_out { if s.sent < s.total || !client_in.finished(s.id) { done = false } }
+    if done { return }
+    // Sources may be waiting on the application rather than a timer: advance in small steps.
+    let _ = self.tick(min_i64(until - self.now, 5L))
+  }
+}

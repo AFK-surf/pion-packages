@@ -1,0 +1,331 @@
+///| Adversarial regressions for the protocol and security review of the server, endpoint,
+///| migration, ECN and DPLPMTUD work. Each test fails when its fix is reverted.
+import "crypto"
+import "tls13"
+
+fn marked_sent(number : UInt64) -> SentPacket {
+  SentPacket::{
+    number: number, sent_at: 1000L, size: 1200L, eliciting: true, generation: 0L, item: None,
+    delivered_at_send: 0L, delivered_time_at_send: 0L, first_sent_at: 0L, is_app_limited: false,
+    ecn_marked: true, path_generation: 0,
+  }
+}
+
+fn ack_range(largest : UInt64, smallest : UInt64, counts : Option[EcnCounts]) -> AckFrame {
+  AckFrame::{ largest_acked: largest, ack_delay: 0UL, first_ack_range: largest - smallest, ranges: [], ecn: counts }
+}
+
+test "review P0-1: local CID issuance stays bounded under RETIRE_CONNECTION_ID churn" {
+  let net = h_net(60)
+  net.start()
+  let conn = net.server().conn
+  let ids = conn.ids
+  let id_source = seq_entropy(0x61)
+  let mut refused = false
+  for _ in 0..<300 {
+    let current = ids.locals.copy()
+    for id in current {
+      if id.sequence != 0UL { require_ok(conn.retire_local_id(id.sequence, ids.source, [])) }
+    }
+    let fresh = id_source.random_bytes(8)
+    if conn.add_connection_id(fresh, id_source.random_bytes(16)) is Err(QuicClientError::WouldBlock) { refused = true }
+  }
+  let peer_limit = match conn.peer { Some(p) => p.active_connection_id_limit; None => 2UL }
+  debug_assert(refused, "issuing stops at the lifetime budget")
+  debug_assert(ids.next_local_seq <= local_cid_budget(peer_limit), "sequence numbers bounded")
+  debug_assert(ids.locals.length().to_int64().to_uint64() <= peer_limit, "retired CIDs are not kept")
+  debug_assert(conn.retire_local_id(ids.next_local_seq + 5UL, ids.source, []) == Err(0x0aUL), "retiring an unissued CID is a violation")
+}
+
+test "review P0-1: peer retirement floods are deduplicated and capped" {
+  let net = h_net(62)
+  net.start()
+  let conn = net.client.conn
+  let ids = seq_entropy(0x63)
+  let first = NewConnectionIdFrame::{
+    sequence_number: 100000UL, retire_prior_to: 100000UL, connection_id: ids.random_bytes(8), stateless_reset_token: ids.random_bytes(16),
+  }
+  require_ok(conn.new_peer_id(first))
+  let before = conn.ids.retiring
+  // The same old sequence number again and again: one RETIRE_CONNECTION_ID only.
+  for _ in 0..<200 {
+    require_ok(conn.new_peer_id(NewConnectionIdFrame::{
+      sequence_number: 50UL, retire_prior_to: 0UL, connection_id: ids.random_bytes(8), stateless_reset_token: ids.random_bytes(16),
+    }))
+  }
+  debug_assert(conn.ids.retiring == before + 1, "a repeated retired sequence is answered once")
+  // Many distinct retired sequence numbers without acknowledgements end in CONNECTION_ID_LIMIT_ERROR.
+  let mut limited = false
+  for k in 60..<300 {
+    match conn.new_peer_id(NewConnectionIdFrame::{
+      sequence_number: k.to_int64().to_uint64(), retire_prior_to: 0UL, connection_id: ids.random_bytes(8), stateless_reset_token: ids.random_bytes(16),
+    }) {
+      Err(code) => {
+        debug_assert(code == 0x09UL, "CONNECTION_ID_LIMIT_ERROR")
+        limited = true
+        break
+      }
+      Ok(_) => ()
+    }
+  }
+  debug_assert(limited, "unacknowledged retirements are bounded")
+}
+
+test "review P0-2: reverting a failed migration lifts the amplification block" {
+  let net = h_net(64)
+  net.start()
+  let server = net.server()
+  debug_assert(net.client.ping() is Ok(_), "ping")
+  net.take_client(net.client.poll(net.now))
+  // A spoofed copy of a small client packet moves the server to an address that never answers.
+  let up = net.to_server
+  net.to_server = []
+  for w in up { net.take_server(net.ep.receive(w.data, PathAddr::new(qhx(server_addr), qhx("0b0b0b0b0b0b")), EcnCodepoint::NotEct, net.now)) }
+  net.to_client = []
+  let id = match server.open_stream(true) { Ok(v) => v; Err(_) => panic("open") }
+  debug_assert(server.write_stream(id, pattern(id, 0, 20000), false) is Ok(_), "write")
+  net.take_server(net.ep.poll_connection(net.handle, net.now))
+  net.to_client = []
+  debug_assert(server.conn.amplification_blocked, "the unvalidated path is amplification-limited")
+  // The client stays silent; validation times out and the server returns to the real path.
+  net.drop_to_server = true
+  for _ in 0..<40 {
+    let _ = net.tick(200L)
+    net.to_client = []
+  }
+  debug_assert(net.server_saw(5) && bytes_equal(server.active_path().remote, qhx(client_addr_1)), "reverted")
+  debug_assert(!server.conn.amplification_blocked, "no stale block on the validated path")
+  debug_assert(server.conn.next_timeout_ms(net.now) is Some(_), "timers still run")
+}
+
+test "review P0-3: Retry and NEW_TOKEN tokens cannot be replayed" {
+  let config = EndpointConfig::{ ..h_endpoint_config(), require_retry: true }
+  let net = h_net_with(h_client(65), config)
+  net.take_client(net.client.start(net.now))
+  let first = net.to_server
+  net.to_server = []
+  for w in first { net.take_server(net.ep.receive(w.data, PathAddr::new(qhx(server_addr), w.src), EcnCodepoint::NotEct, net.now)) }
+  let retry = net.to_client
+  net.to_client = []
+  for w in retry { net.take_client(net.client.receive_with_meta(w.data, PathAddr::new(w.dst, qhx(server_addr)), EcnCodepoint::NotEct, net.now)) }
+  let with_token = net.to_server.copy()
+  net.run(300L)
+  debug_assert(net.server_saw(1), "the genuine Retry token works once")
+  // Finish and drain that connection, then replay its Initial within the token lifetime.
+  net.take_client(net.client.close(0UL, Bytes::new(0), net.now))
+  net.run(3000L)
+  debug_assert(net.ep.handles().length() == 0, "drained")
+  let mut accepted = false
+  for w in with_token {
+    for e in net.ep.receive(w.data, PathAddr::new(qhx(server_addr), w.src), EcnCodepoint::NotEct, net.now) {
+      if e is EndpointEvent::Accepted(_) { accepted = true }
+    }
+  }
+  debug_assert(!accepted, "a replayed Retry token is refused")
+  // NEW_TOKEN: the first use skips Retry, a replay does not.
+  let mut token = Bytes::new(0)
+  for e in net.client_events {
+    if e is QuicEvent::NewToken(t) { token = t }
+  }
+  debug_assert(token.length() > 0, "NEW_TOKEN received")
+  let c2 = h_client(66)
+  require_ok(c2.set_initial_token(token))
+  let initial = c2.start(net.now)
+  let mut first_use = false
+  let mut replay_use = false
+  for e in initial {
+    if e is QuicEvent::SendDatagram(d) {
+      for r in net.ep.receive(d, PathAddr::new(qhx(server_addr), qhx(client_addr_1)), EcnCodepoint::NotEct, net.now) {
+        if r is EndpointEvent::Accepted(_) { first_use = true }
+      }
+      // Same token, new connection IDs: what an attacker replaying the token would send.
+      let c3 = h_client(67)
+      require_ok(c3.set_initial_token(token))
+      for e3 in c3.start(net.now) {
+        if e3 is QuicEvent::SendDatagram(d3) {
+          for r in net.ep.receive(d3, PathAddr::new(qhx(server_addr), qhx(client_addr_1)), EcnCodepoint::NotEct, net.now) {
+            if r is EndpointEvent::Accepted(_) { replay_use = true }
+          }
+        }
+      }
+    }
+  }
+  debug_assert(first_use, "a fresh NEW_TOKEN validates the address")
+  debug_assert(!replay_use, "a replayed NEW_TOKEN does not")
+}
+
+test "review P0-4: SipHash-2-4 vectors, verified routes and the fixed bit" {
+  let key = qhx("000102030405060708090a0b0c0d0e0f")
+  let k0 = get_u64_le(key, 0)
+  let k1 = get_u64_le(key, 8)
+  debug_assert(siphash24(k0, k1, Bytes::new(0), 0, 0) == 0x726fdb47dd0e0e31UL, "SipHash-2-4 empty message")
+  debug_assert(siphash24(k0, k1, qhx("000102030405060708090a0b0c0d0e"), 0, 15) == 0xa129ca6149be45e5UL, "SipHash-2-4 15-byte message")
+  let net = h_net(68)
+  net.start()
+  // A route entry for an ID the connection does not own must not deliver to it.
+  let fake = qhx("f0f1f2f3f4f5f6f7")
+  net.ep.routes.set(net.ep.cid_key(fake), net.handle)
+  let mut packet = Bytes::new(60)
+  packet[0] = 0x41.to_byte()
+  fake.blit_to(packet, 0, 1, 8)
+  let mut reset = false
+  for e in net.ep.receive(packet, PathAddr::new(qhx(server_addr), qhx(client_addr_1)), EcnCodepoint::NotEct, net.now) {
+    match e {
+      EndpointEvent::Transmit(_) => reset = true
+      EndpointEvent::Connection(_, _) => panic("delivered to a connection that does not own the CID")
+      _ => ()
+    }
+  }
+  debug_assert(reset, "an unowned CID gets a Stateless Reset")
+  // Without the QUIC fixed bit (STUN on a shared port) nothing is sent.
+  let mut stun = Bytes::new(60)
+  stun[0] = 0x01.to_byte()
+  debug_assert(net.ep.receive(stun, PathAddr::new(qhx(server_addr), qhx(client_addr_1)), EcnCodepoint::NotEct, net.now).length() == 0, "no reset for non-QUIC")
+}
+
+fn get_u64_le(data : Bytes, at : Int) -> UInt64 {
+  let mut v = 0UL
+  for i in 0..<8 { v = v | ((data[at + i].to_int() & 0xff).to_int64().to_uint64() << (8 * i)) }
+  v
+}
+
+test "review P1-1: CONNECTION_CLOSE respects the anti-amplification limit" {
+  let ca = qhx(qfx_ca_ed_der)
+  let chain = [qhx(qfx_leaf_ed_der)]
+  for _ in 0..<20 { chain.push(ca) }
+  let credential = tls13::ServerCredential::{ chain: chain, key: tls13::ServerKey::Ed25519(qhx(qfx_leaf_ed_seed)), names: [] }
+  let server_tls = tls13::ServerConfig::{ ..h_server_config(), credentials: [credential] }
+  let net = h_net_with(h_client(69), EndpointConfig::{ ..h_endpoint_config(), tls: server_tls, issue_new_tokens: false })
+  net.take_client(net.client.start(net.now))
+  let first = net.to_server
+  net.to_server = []
+  for w in first {
+    net.server_bytes_received = net.server_bytes_received + w.data.length()
+    net.take_server(net.ep.receive(w.data, PathAddr::new(qhx(server_addr), w.src), EcnCodepoint::NotEct, net.now))
+  }
+  net.drop_to_server = true
+  net.run(3000L)
+  net.take_server(net.ep.close_connection(net.handle, 7UL, Bytes::new(0), net.now))
+  net.flush()
+  debug_assert(net.server_bytes_sent <= 3 * net.server_bytes_received, "the close stays within 3x")
+}
+
+test "review P1-2: a reordered ACK does not fail ECN validation and a new path keeps the baseline" {
+  let net = h_net(70)
+  net.client.enable_ecn()
+  net.start()
+  let conn = net.client.conn
+  let space = conn.spaces[2]
+  space.sent.clear()
+  let base = space.next_pn
+  for i in 0..<20 { space.sent.push(marked_sent(base + i.to_int64().to_uint64())) }
+  space.next_pn = base + 20UL
+  conn.ecn.phase = EcnPhase::Testing
+  let e0 = conn.ecn.ect0
+  // The later ACK (packets 10..19) arrives before the earlier one (packets 0..9).
+  require_ok(conn.acknowledge(2, ack_range(base + 19UL, base + 10UL, Some(EcnCounts::{ ect0: e0 + 20UL, ect1: 0UL, ecn_ce: conn.ecn.ce })), []))
+  require_ok(conn.acknowledge(2, ack_range(base + 9UL, base, Some(EcnCounts::{ ect0: e0 + 10UL, ect1: 0UL, ecn_ce: conn.ecn.ce })), []))
+  debug_assert(conn.ecn_state() is EcnState::Capable, "stale counts of a reordered ACK are ignored")
+  // Migration restarts validation but keeps the peer's cumulative counts as the baseline.
+  let sender = EcnSender::new()
+  sender.phase = EcnPhase::Capable
+  sender.ect0 = 100UL
+  sender.ce = 3UL
+  sender.restart()
+  debug_assert(!sender.on_ack(Some(EcnCounts::{ ect0: 105UL, ect1: 0UL, ecn_ce: 3UL }), 5UL), "no CE growth after a restart")
+  debug_assert(sender.phase is EcnPhase::Capable, "validated on the new path")
+}
+
+test "review P1-3: CE without a known send time of the largest ACKed packet does not cut the window" {
+  let net = h_net(71)
+  net.client.enable_ecn()
+  net.start()
+  let conn = net.client.conn
+  let space = conn.spaces[2]
+  space.sent.clear()
+  let base = space.next_pn
+  space.sent.push(SentPacket::{ ..marked_sent(base + 3UL), sent_at: conn.now })
+  space.next_pn = base + 5UL
+  conn.ecn.phase = EcnPhase::Capable
+  let before = conn.cc.cwnd_bytes()
+  // The ACK's largest packet (base + 4) is not tracked: no send time to date the event by.
+  let ack = AckFrame::{ largest_acked: base + 4UL, ack_delay: 0UL, first_ack_range: 0UL, ranges: [], ecn: Some(EcnCounts::{ ect0: conn.ecn.ect0, ect1: 0UL, ecn_ce: conn.ecn.ce + 1UL }) }
+  require_ok(conn.acknowledge(2, ack, []))
+  debug_assert(conn.cc.cwnd_bytes() == before, "no reduction without a send time")
+}
+
+test "review P1-4: an unaffordable PATH_RESPONSE waits without burning a packet number" {
+  let net = h_net(72)
+  net.start()
+  let server = net.server()
+  let conn = server.conn
+  let tiny = PathState::new(PathAddr::new(qhx(server_addr), qhx("0c0c0c0c0c0c")), false)
+  tiny.received = 5L
+  conn.candidate = Some(tiny)
+  conn.path_responses.push((tiny.addr, Bytes::new(8)))
+  let pn = conn.spaces[2].next_pn
+  let _ = server.poll(net.now)
+  debug_assert(conn.spaces[2].next_pn == pn, "no packet number consumed")
+  debug_assert(conn.path_responses.length() == 1, "the response waits for budget")
+  // A probed path whose peer CID gets retired is dropped.
+  let c = net.client.conn
+  let ids = seq_entropy(0x73)
+  let spare = match c.ids.spare(c.ids.selected) { Some(v) => v; None => panic("spare CID") }
+  let probe = PathState::new(PathAddr::new(qhx(client_addr_2), qhx(server_addr)), false)
+  probe.dcid_seq = spare.sequence
+  probe.dcid = spare.value
+  c.candidate = Some(probe)
+  require_ok(c.new_peer_id(NewConnectionIdFrame::{ sequence_number: 30UL, retire_prior_to: 30UL, connection_id: ids.random_bytes(8), stateless_reset_token: ids.random_bytes(16) }))
+  debug_assert(c.candidate is None, "candidate with a retired CID dropped")
+}
+
+test "review P1-5: ECN testing marks at most ten packets even within one flush" {
+  let net = h_net(74)
+  net.client.enable_ecn()
+  net.bleach_ecn = true
+  net.start()
+  let id = match net.client.open_stream(true) { Ok(v) => v; Err(_) => panic("open") }
+  let sink = Sink::new()
+  net.transfer([Source::{ id: id, total: 400000, sent: 0 }], [], Sink::new(), sink, 5000L)
+  debug_assert(net.client_marked <= ecn_testing_packets, "no more than the testing packets are marked")
+  debug_assert(net.client.ecn_state() is EcnState::Failed, "bleached path fails")
+}
+
+test "review P2: VN with long CIDs, INVALID_TOKEN, IP-only NEW_TOKEN, no idle PMTU timer" {
+  let net = h_net(75)
+  // Version Negotiation for an unknown version with a 40-byte DCID.
+  let mut probe = Bytes::new(1200)
+  probe[0] = 0xc0.to_byte()
+  write_u32_be(mut probe, 1, 0x0a0a0a0aU)
+  probe[5] = 40.to_byte()
+  probe[46] = 4.to_byte()
+  let vn = net.ep.receive(probe, PathAddr::new(qhx(server_addr), qhx(client_addr_1)), EcnCodepoint::NotEct, net.now)
+  debug_assert(vn.length() == 1, "Version Negotiation sent")
+  // A forged Retry token: CONNECTION_CLOSE INVALID_TOKEN in an Initial.
+  let forged = h_client(76)
+  require_ok(forged.set_initial_token(qhx("52000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d")))
+  let mut closed_with = 0UL
+  for e in forged.start(net.now) {
+    if e is QuicEvent::SendDatagram(d) {
+      for r in net.ep.receive(d, PathAddr::new(qhx(server_addr), qhx(client_addr_1)), EcnCodepoint::NotEct, net.now) {
+        if r is EndpointEvent::Transmit(t) {
+          for x in forged.receive(t.data, net.now) {
+            if x is QuicEvent::Closed(f) { closed_with = f.error_code }
+          }
+        }
+      }
+    }
+  }
+  debug_assert(closed_with == 0x0bUL, "INVALID_TOKEN")
+  // NEW_TOKEN binds the IP address, not the port.
+  let token = net.ep.new_token(qhx("c0a800021234"))
+  debug_assert(net.ep.open_token(token, token_kind_new, token_address(qhx("c0a800029999")), 86400000L) is Some(_), "another port of the same IP")
+  debug_assert(net.ep.open_token(token, token_kind_new, token_address(qhx("c0a800031234")), 86400000L) is None, "another IP")
+  // PMTU search finished at the limit: no periodic wakeup.
+  let p = h_net(77)
+  debug_assert(p.client.enable_mtu_discovery(1500) is Ok(_), "enable")
+  p.start()
+  p.run(3000L)
+  debug_assert(p.client.path_mtu() == 1500, "reached the limit")
+  debug_assert(p.client.conn.mtu_deadline() is None, "no PMTU timer at the limit")
+}

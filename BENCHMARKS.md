@@ -4361,6 +4361,59 @@ Cross-check on a GitHub-hosted `ubuntu-latest` runner (`AMD EPYC 7763`, GNU time
 
 Pion's RSS matches across the two hosts. Go's packet-protection RSS does not: 103.3 MiB on the 16-thread host against 8.3 MiB on the runner.
 
+## QUIC v0.3.0
+
+Final run 2026-12-14 on an otherwise idle VM (Intel Xeon @ 2.00 GHz, 2 vCPUs, one-minute load
+average 0.5), Pion `835e38ca` `--release`, Rust 1.100.0 with noq-proto 1.7.0 (`--release`, fat
+LTO, `codegen-units = 1`, ring 0.17.14 via rustls 0.23.49); `bench_compare.py` with 1 warmup and
+9 strictly interleaved rounds, stdout SHA-256 identical across implementations and rounds
+(`4948d6ad…` for both bulk rows, `346feefa…` DATAGRAM, `70a320c5…` handshake).
+
+The workloads run a Pion `QuicClient` + `QuicEndpoint` and two noq-proto `Endpoint`s over the
+same lossless zero-latency in-memory link on a virtual clock (no sockets or kernel); each round
+both sides ingest every arrived datagram and then send, CUBIC on both sides, X25519 and an
+Ed25519 certificate chain verified against its CA, AES-128-GCM only, one NEW_TOKEN per
+connection on both servers (noq additionally issues its default number of spare connection IDs,
+the Pion endpoint one to this client). Stream bytes are checksummed every 64th byte by stream
+offset in both programs.
+
+| Workload | Implementation | Median / min / p95 (ms) | Peak RSS (MiB) | vs noq-proto |
+| --- | --- | ---: | ---: | ---: |
+| 64 MiB stream, 1200 B payloads | `pion` | 324.8 / 317.8 / 365.6 | 16.88 | 0.62× |
+| 64 MiB stream, 1200 B payloads | `noq_proto` | 201.8 / 184.4 / 212.6 | 17.34 | 1.00× |
+| 64 MiB stream, 1452 B payloads | `pion` | 293.7 / 290.2 / 309.5 | 15.07 | 0.59× |
+| 64 MiB stream, 1452 B payloads | `noq_proto` | 174.3 / 165.0 / 183.1 | 16.82 | 1.00× |
+| 50,000 × 1000 B DATAGRAM echo | `pion` | 423.1 / 404.8 / 751.9 | 3.12 | 0.65× |
+| 50,000 × 1000 B DATAGRAM echo | `noq_proto` | 276.7 / 254.6 / 493.5 | 4.00 | 1.00× |
+| 1,000 handshakes + close | `pion` | 905.6 / 900.8 / 1302.8 | 3.00 | 0.59× |
+| 1,000 handshakes + close | `noq_proto` | 534.7 / 522.4 / 876.5 | 4.12 | 1.00× |
+
+Pion trails noq-proto on all four workloads (0.59–0.65×) with lower peak RSS. Per-packet
+profiles (`perf`, 256 MiB bulk and 200,000-datagram runs): AES-GCM and header protection take
+about a quarter of the samples (Pion's packet protection alone matches Go's, row below); the rest
+is the per-packet connection path, where `pion_rc_inc`/`pion_rc_dec` take about 15% and
+allocation 5–7%. About 21 heap objects remain per data packet across both ends (STREAM chunk,
+frame and Transmission objects, events, `SentPacket`, one copy per received packet), most of them
+implied by the API (`Bytes` has no shared views) or by the compiler's reference counting of
+object arguments and missing inlining; earlier optimization rounds took the same rows from
+0.52–0.56× to here. The two bulk rows and the DATAGRAM row include SipHash-2-4 routing and the
+CID ownership check added after the security review.
+
+The packet-protection and varint rows below were measured with quic-go on the shared AMD Ryzen 7
+PRO 8845HS host (load average 25–35, 5 interleaved rounds):
+
+| Workload | Implementation | Median / min / p95 (ms) | ns/op | MB/s | Peak RSS (MiB) | vs quic-go |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4,000,000 varints encode + decode | `pion` | 204.5 / 181.9 / 260.1 | 51.1 | — | 17.44 | 0.40× |
+| 4,000,000 varints encode + decode | `quic_go` | 82.3 / 80.4 / 106.5 | 20.6 | — | 16.79 | 1.00× |
+| 200,000 packets protect + unprotect | `pion` | 367.8 / 339.3 / 529.4 | 1,839.2 | 647.6 | 2.79 | 0.99× |
+| 200,000 packets protect + unprotect | `quic_go` | 365.9 / 272.0 / 819.2 | 1,829.7 | 650.9 | 37.93 | 1.00× |
+
+Packet protection now matches Go (0.99×, was 0.18× in v0.1.1): header protection reuses an
+expanded AES key (`crypto_accel::AesBlockKey`) and packets are assembled and sealed in one
+buffer. The varint code is unchanged since v0.1.1 (0.53× then; this run's 0.40× reflects the
+heavier host load).
+
 ## QUIC v0.1.1
 
 Both versions were rebuilt and measured on the same Linux x86-64 host (AMD

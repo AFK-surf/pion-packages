@@ -1,13 +1,18 @@
 # quic
 
-A pure-Pion, Sans-IO QUIC v1 client for a single UDP path. The package implements
-packet protection and TLS 1.3 integration (RFC 9001), client connection and stream
-state (RFC 9000), loss recovery (RFC 9002), CUBIC congestion control (RFC 9438,
-the default; RFC 9002 NewReno and integer BBRv1 with batch delivery-rate sampling
-are also available), and unreliable datagrams
-(RFC 9221). Loss-based controllers grow the window only while it limits sending
-(RFC 9002 §7.8), BBRv1 paces directly from its bottleneck-bandwidth estimate,
-and the sender paces 1-RTT packets with at most ten sent back to back after idle.
+A pure-Pion, Sans-IO QUIC v1 implementation for clients and servers. The package implements
+packet protection and TLS 1.3 integration (RFC 9001), connection and stream state (RFC 9000),
+loss recovery (RFC 9002), CUBIC congestion control (RFC 9438, the default; RFC 9002 NewReno and
+integer BBRv1 with batch delivery-rate sampling are also available), unreliable datagrams
+(RFC 9221), path validation, connection migration and NAT rebinding (RFC 9000 §8–§9), ECN
+(RFC 9000 §13.4) and packetization-layer path MTU discovery (RFC 8899, RFC 9000 §14.3).
+Loss-based controllers grow the window only while it limits sending (RFC 9002 §7.8), BBRv1
+paces directly from its bottleneck-bandwidth estimate, and the sender paces 1-RTT packets with
+at most ten sent back to back after idle (no pacing on paths whose RTT is below the 1 µs clock).
+
+`QuicConnection` is the connection engine; `QuicClient` and `QuicServer` wrap it for each role
+with the same methods (`connection()` returns the engine). `QuicEndpoint` routes a server's
+datagrams to its connections.
 
 ## Driving the connection
 
@@ -60,11 +65,87 @@ Applications supply socket I/O, path selection and certificate policy. The
 client uses QUIC v1 with Initial, Handshake and 1-RTT keys, 1200-byte Initial
 packets, and a configurable 1-RTT send UDP payload budget via
 `set_max_send_udp_payload_size` (called before `start`; default `1200`, allowed
-`1200..=1500`, clamped to the peer's `max_udp_payload_size`). 0-RTT, active path migration, ECN
-processing, and MTU discovery are outside this client API. Packet AEAD uses `crypto_accel` for AES-GCM acceleration on
-supported x86-64 and AArch64 CPUs, with a pure Pion fallback on Wasm32 and CPUs
-without the required instructions. Header protection and the connection engine
-use Pion.
+`1200..=1500`, clamped to the peer's `max_udp_payload_size`). 0-RTT is not supported. Packet AEAD and AES header protection use `crypto_accel` (AES-NI/VAES, ARMv8 AES) with
+key schedules expanded once per key, and packets are assembled and protected in one buffer;
+Wasm32 and CPUs without the instructions use the pure Pion fallback. Key derivation uses the
+accelerated HMAC-SHA-256.
+
+## Servers and the endpoint
+
+`QuicEndpoint::new(EndpointConfig::new(tls, transport, secret), entropy)` serves one UDP
+socket. Pass every datagram with the path it arrived on (`PathAddr::new(local, remote)`, any
+host encoding of the socket addresses) to `receive(datagram, path, ecn, now_ms)` and send each
+`EndpointEvent::Transmit` to its path. The endpoint:
+
+- routes datagrams by destination connection ID (SipHash-2-4 keyed by `secret`, each hit
+  checked against the connection's full ID; short-header datagrams without the QUIC fixed bit
+  are ignored) and accepts a client Initial (≥ 1200 bytes,
+  DCID ≥ 8 bytes) as a new `QuicServer`, reported as `Accepted(handle)`; per-connection events
+  arrive as `Connection(handle, event)` and `Drained(handle)` ends a handle;
+- sends Retry when `require_retry` is set and the Initial carries no valid token. Retry and
+  NEW_TOKEN tokens are AES-128-GCM sealed under a key derived from `secret`, bound to the
+  client's remote address and an issue time (`retry_token_lifetime_ms`,
+  `new_token_lifetime_ms`; NEW_TOKEN tokens bind the IP address only when `remote` is a 6- or
+  18-byte IP address + port). Each token is good for one connection: a replayed Retry token is
+  dropped, a replayed NEW_TOKEN proves nothing; a forged, expired or foreign Retry token gets
+  CONNECTION_CLOSE INVALID_TOKEN (RFC 9000 §8.1.2–§8.1.4). A valid token skips the
+  anti-amplification limit;
+- answers unknown versions with Version Negotiation and unroutable short-header packets with
+  a Stateless Reset derived from `secret` and the connection ID, always smaller than the packet
+  that triggered it (RFC 9000 §10.3);
+- issues spare connection IDs (up to the client's `active_connection_id_limit`, at most 4) and a
+  NEW_TOKEN after the handshake, and replaces each ID the client retires, within a lifetime
+  budget of 4 × the limit; retired IDs are dropped from the connection's tables, and a peer that
+  forces more unacknowledged RETIRE_CONNECTION_ID frames than that is closed with
+  CONNECTION_ID_LIMIT_ERROR.
+
+Use `connection(handle)` for stream and datagram calls, then `poll_connection(handle,
+now_ms)`; drive timers with `poll` and `next_timeout_ms`. `QuicServer::new` builds a server
+connection directly from a `ServerHandshake` for hosts with their own routing.
+
+Before the client's address is validated (a Handshake packet, a token, or PATH_RESPONSE) a
+server sends at most three times the bytes it received on that path (RFC 9000 §8.1). It
+confirms the handshake on completion, sends HANDSHAKE_DONE, opens streams with IDs 1, 3, 5…,
+and supports mutual TLS through `tls13::ServerConfig.client_auth`.
+
+## Paths, migration and NAT rebinding
+
+Hosts that name paths call `receive_with_meta(datagram, path, ecn, now_ms)` and send
+`QuicEvent::Transmit` payloads to `Transmit.path` with `Transmit.ecn`; plain `receive` and
+`SendDatagram` keep working for single-path clients.
+
+- A server that receives a non-probing packet with the highest packet number from a new
+  address migrates to it, restarts congestion control and RTT estimation (RFC 9000 §9.4),
+  validates the address with PATH_CHALLENGE, and limits sending there to 3× until it does
+  (`PathMigrated`, `PathValidated`). A changed destination CID switches to a fresh peer CID
+  too; a NAT rebinding keeps both. When validation times out it returns to the last validated
+  path (`PathFailed`), so a spoofed source address cannot capture the connection.
+- A client probes a path with `probe_path(path, now_ms)` and moves with
+  `migrate_path(path, now_ms)`; both use an unused peer connection ID and retire the old one
+  (`WouldBlock` without a spare ID, `InvalidState` when the server sent
+  `disable_active_migration`). PATH_RESPONSE data is checked in constant time; challenges are
+  derived from the TLS exporter.
+
+## ECN and path MTU discovery
+
+`enable_ecn()` marks 1-RTT packets ECT(0) and validates the path (RFC 9000 §13.4.2): ACK_ECN
+counts that cover the marked packets make it `Capable`; missing, decreasing or remarked counts
+make it `Failed`, after which packets go unmarked. Growth of the CE count is a congestion event
+without loss. Received codepoints are counted and reported in ACK frames.
+
+`enable_mtu_discovery(max)` starts 1-RTT packets at 1200 bytes and probes 1280, 1360, 1400,
+1452, 1472 and 1500 (and a peer limit in between) up to `min(max, peer max_udp_payload_size)`
+with PING + PADDING packets kept out of congestion control. Three lost probes end the search at
+that size, which is retried after 600 s; persistent congestion or three PTOs above 1200 bytes
+fall back to 1200 (RFC 8899 §4.3). `path_mtu()`, `max_datagram_size()` and stream chunks follow
+the current value; queued STREAM data is re-split when the MTU shrinks.
+
+## Batching
+
+`ingest_us` (connection) and `QuicEndpoint::ingest_us` process a datagram without sending;
+call `poll_us` after a batch (recvmmsg, GRO) so one ACK covers it, as other stacks do. An
+ingested datagram may be decrypted in place. `stats()` returns packet, byte and loss counters,
+the congestion window, smoothed RTT and the current path MTU.
 
 ## Verification
 
@@ -76,12 +157,28 @@ RFC 9000 Appendix A window and the encode/decode round trip; the RFC 9000 Table 
 frame allowlist for each packet level and its enforcement by
 `decode_frames_for_level`; in-bounds header-protection removal and the reserved-bit
 checks; and exact flow-control credit with bounded RTT, loss-delay and PTO
-arithmetic. The Wasm smoke package builds and exercises client Initial construction
-and key disposal.
+arithmetic. The per-packet fast paths (`fastpath.pion`) mirror those verified codecs and
+are differential-tested against them. The Wasm smoke runs a deterministic in-memory client and
+server (handshake, 64 KiB stream, DATAGRAM, close) and prints a SHA-256 of every datagram on the
+wire, identical for native and Wasm32 in debug and release builds.
 
-Two independent QUIC implementations serve as interoperability peers over real
+The package tests run client and server against each other in memory: X25519,
+X25519MLKEM768, HelloRetryRequest, mutual TLS, concurrent bidirectional and unidirectional
+4 MiB streams both ways, DATAGRAM, flow-control backpressure, key updates from both sides,
+graceful close and draining, Stateless Reset, Retry with forged, expired and foreign tokens,
+the Retry integrity tag, the 3× anti-amplification limit, NAT rebinding, active migration with
+CID rotation, probing, forged PATH_RESPONSE, a spoofed source address, `disable_active_migration`,
+ECN capable / bleached / CE paths, and PMTU discovery with a black hole.
+
+Three independent QUIC implementations serve as interoperability peers over real
 localhost UDP on Linux, with `pionc` on PATH:
 
+- `sh packages/quic/interop/noq/run.sh` (needs `cargo`) runs both directions against Rust
+  noq 1.7: the Pion client against a noq echo server (1 MiB stream echo, eight DATAGRAM echoes,
+  noq's own key update and a Pion-initiated one followed by a 256 KiB echo, exporter output
+  compared byte for byte, close 42), and a noq client against the Pion endpoint (the same plus
+  a NAT rebinding of the client's socket, `MIGRATED` + `VALIDATED` on the server, then another
+  256 KiB echo), also with mandatory Retry. `--scenario pion-client|pion-server|retry` runs one.
 - `sh packages/quic/interop/run.sh` runs against quic-go v0.54.1, built with the Go
   1.24.4 toolchain (selected through `GOTOOLCHAIN`). It also compares exporter
   output byte for byte with `ConnectionState().TLS.ExportKeyingMaterial`
@@ -90,7 +187,7 @@ localhost UDP on Linux, with `pionc` on PATH:
   1.9.2. Set `PYTHON` to an interpreter that already has `aioquic` installed to
   skip the temporary virtual environment.
 
-Both harnesses drive the same Pion client and check X25519 and X25519MLKEM768 with
+The quic-go and aioquic harnesses drive the same Pion client and check X25519 and X25519MLKEM768 with
 ALPN, concurrent byte-exact echoes of 1 MiB per stream, flow control,
 unidirectional streams, DATAGRAM, seeded UDP loss in both directions, Retry, a
 peer-observed Key Update followed by more data, and graceful close. Pass `-scenario` (quic-go) or `--scenario` (aioquic) with
@@ -99,7 +196,11 @@ quic-go). CI runs the quic-go `classic` scenario on every change.
 
 ## Benchmarks
 
-`sh packages/quic/bench/run_bench.sh` compares the Pion package with quic-go's
-`quicvarint` and with the Go standard library AES-GCM and AES header-protection
-primitives that quic-go's packet sealer uses. Results are in
-[`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v011).
+`sh packages/quic/bench/run_bench.sh` runs two comparisons. Against Rust noq-proto 1.7
+(`--release`, LTO, ring): a Pion `QuicClient` and `QuicEndpoint`, and two noq-proto
+endpoints, joined by the same lossless zero-latency in-memory link on a virtual clock, each side
+ingesting all arrived datagrams before sending: a 64 MiB stream at 1200- and 1452-byte UDP
+payloads, 50,000 echoed 1000-byte DATAGRAMs, and 1,000 full handshakes (X25519, Ed25519
+certificate chain, AES-128-GCM) with close. Against quic-go: `quicvarint` and the AES-GCM and
+header-protection primitives of its packet sealer. Results are in
+[`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).

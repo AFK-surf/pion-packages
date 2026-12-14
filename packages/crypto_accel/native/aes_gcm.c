@@ -271,6 +271,13 @@ CRYPTO_TARGET void pion_crypto_accel_tag(
     tag(schedule, rounds, nonce_block(nonce), aad, (size_t)aad_len, buf, (size_t)n, out);
 }
 
+/* One AES block under an expanded schedule (QUIC header protection, RFC 9001 §5.4.3). */
+CRYPTO_TARGET void pion_crypto_accel_encrypt_block(
+    const uint8_t *schedule, int32_t rounds, const uint8_t *in, uint8_t *out
+) {
+    store16(out, encrypt_one(schedule, rounds, load16(in)));
+}
+
 CRYPTO_TARGET void pion_crypto_accel_ctr(
     const uint8_t *schedule, int32_t rounds, const uint8_t *nonce, uint8_t *buf, int32_t n
 ) {
