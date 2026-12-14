@@ -65,6 +65,10 @@ fn configs(udp_payload: u16) -> (Arc<ServerConfig>, ClientConfig) {
     server_tls.max_early_data_size = 0;
     let mut server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls).unwrap()));
     server.transport_config(transport(udp_payload));
+    // One NEW_TOKEN per connection, like the Pion endpoint.
+    let mut tokens = noq_proto::ValidationTokenConfig::default();
+    tokens.sent(1);
+    server.validation_token_config(tokens);
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(unhex(fixtures::CA_DER))).unwrap();
     let mut client_tls = rustls::ClientConfig::builder_with_provider(provider())
