@@ -1,0 +1,1965 @@
+///| Sans-IO HTTP client: per-origin connection pool, HTTP/1.1 keep-alive and
+///| HTTP/2 multiplexing over the `http1` / `http2` codecs, redirects and timers.
+///|
+///| The driver owns sockets and clocks. It feeds events in (`on_connected`,
+///| `on_connect_failed`, `on_recv`, `on_closed`, `on_timeout`) and pulls
+///| `Action`s out with `poll_action` until it returns `None`.
+
+import "http1"
+import "http2"
+import "url"
+
+///| One admitted request (alive until its `Response` or `Error` action).
+struct Req {
+  id : Int
+  mut method : String
+  mut url : url::Url
+  mut href : String
+  mut origin : Origin
+  mut okey : String
+  mut path : String
+  mut authority : String
+  mut headers : Array[Header]
+  mut body : Bytes
+  mut redirects : Int
+  mut retries : Int
+  deadline : Int64
+  mut conn : Int
+  mut sid : Int
+  mut got_bytes : Bool
+  mut status : Int
+  mut rheaders : Array[Header]
+  rbody : Buf
+  mut body_off : Int
+  mut credit : Int
+  mut credit_data : Int
+  mut recv_allow : Int64
+  visited : Array[String]
+  mut close_req : Bool
+}
+
+///| HTTP/2 state of a connection.
+struct H2 {
+  conn : http2::Connection
+  enc : http2::HpackEncoder
+  mut next_sid : Int
+  mut peer_max : Int
+  mut active : Int
+  streams : Map[Int, Int]
+  resets : Map[Int, Bool]
+  mut goaway : Bool
+  mut max_frame : Int
+  pending_body : Array[Int]
+  rbuf : Buf
+  mut credit : Int
+  mut credit_data : Int
+  // Receive window we advertised (connection level), tracked independently of the
+  // codec so a peer overrunning it is caught even across batched WINDOW_UPDATEs.
+  mut recv_allow : Int64
+}
+
+///| One transport connection.
+struct Conn {
+  id : Int
+  okey : String
+  origin : Origin
+  // 0 connecting, 1 open, 2 draining (GOAWAY), 3 closed
+  mut state : Int
+  // 0 unknown, 1 HTTP/1.1, 2 HTTP/2
+  mut proto : Int
+  mut idle_since : Int64
+  mut served : Int
+  out : Buf
+  mut dirty : Bool
+  // HTTP/1.1 exchange
+  mut cur : Int
+  rbuf : Buf
+  mut rpos : Int
+  // 0 head, 1 Content-Length body, 2 chunked, 3 close-delimited
+  mut phase : Int
+  mut remaining : Int64
+  mut keepalive : Bool
+  // Header bytes of interim (1xx) responses already consumed for the current exchange.
+  mut interim_bytes : Int
+  mut chunked : Option[http1::ChunkedDecoder]
+  mut h2 : Option[H2]
+}
+
+///| Per-origin queue and connection list.
+struct Pool {
+  okey : String
+  origin : Origin
+  queue : Array[Int]
+  mut qhead : Int
+  conns : Array[Int]
+  mut connecting : Int
+  mut known_h2 : Bool
+  mut known_h1 : Bool
+}
+
+///| The Sans-IO client state machine.
+pub struct HttpClient {
+  cfg : PoolConfig
+  mut next_req : Int
+  mut next_conn : Int
+  reqs : Map[Int, Req]
+  conns : Map[Int, Conn]
+  pools : Map[String, Pool]
+  pool_list : Array[Pool]
+  mut total_conns : Int
+  actions : Array[Action]
+  mut ahead : Int
+  heap_t : Array[Int64]
+  heap_k : Array[Int64]
+  dirty : Array[Int]
+  mut live : Int
+  limits : http1::Limits
+}
+
+///|
+pub fn HttpClient::new(cfg : PoolConfig) -> HttpClient {
+  let d = http1::Limits::default()
+  HttpClient::{
+    cfg: cfg,
+    next_req: 1,
+    next_conn: 1,
+    reqs: Map::new(),
+    conns: Map::new(),
+    pools: Map::new(),
+    pool_list: [],
+    total_conns: 0,
+    actions: [],
+    ahead: 0,
+    heap_t: [],
+    heap_k: [],
+    dirty: [],
+    live: 0,
+    limits: http1::Limits::{
+      max_headers: d.max_headers,
+      max_header_bytes: cfg.max_header_bytes.to_int64(),
+      max_uri_bytes: d.max_uri_bytes,
+      max_chunk_size: d.max_chunk_size,
+      max_chunk_ext_bytes: d.max_chunk_ext_bytes,
+      max_trailers: d.max_trailers,
+      max_sse_event_bytes: d.max_sse_event_bytes,
+      max_sse_line_bytes: d.max_sse_line_bytes,
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Action queue and timers
+// ---------------------------------------------------------------------------
+
+///|
+fn HttpClient::emit(self : HttpClient, a : Action) -> Unit {
+  self.actions.push(a)
+}
+
+///| Next action for the driver, in emission order.
+pub fn HttpClient::poll_action(self : HttpClient) -> Option[Action] {
+  if self.ahead >= self.actions.length() {
+    if self.ahead > 0 {
+      self.actions.clear()
+      self.ahead = 0
+    }
+    return None
+  }
+  let a = self.actions[self.ahead]
+  self.ahead = self.ahead + 1
+  if self.ahead == self.actions.length() {
+    self.actions.clear()
+    self.ahead = 0
+  }
+  Some(a)
+}
+
+///| Min-heap push; `tag` = id * 2 + kind (0 request deadline, 1 idle expiry).
+fn HttpClient::timer_push(self : HttpClient, when : Int64, tag : Int64) -> Unit {
+  let t = self.heap_t
+  let k = self.heap_k
+  t.push(when)
+  k.push(tag)
+  let mut i = t.length() - 1
+  while i > 0 {
+    let p = (i - 1) / 2
+    if t[p] <= t[i] {
+      break
+    }
+    let tt = t[p]
+    t[p] = t[i]
+    t[i] = tt
+    let kk = k[p]
+    k[p] = k[i]
+    k[i] = kk
+    i = p
+  }
+}
+
+///|
+fn HttpClient::timer_pop(self : HttpClient) -> Unit {
+  let t = self.heap_t
+  let k = self.heap_k
+  let n = t.length() - 1
+  t[0] = t[n]
+  k[0] = k[n]
+  let _ = t.pop()
+  let _ = k.pop()
+  let mut i = 0
+  while true {
+    let l = 2 * i + 1
+    if l >= n {
+      break
+    }
+    let r = l + 1
+    let m = if r < n && t[r] < t[l] { r } else { l }
+    if t[i] <= t[m] {
+      break
+    }
+    let tt = t[m]
+    t[m] = t[i]
+    t[i] = tt
+    let kk = k[m]
+    k[m] = k[i]
+    k[i] = kk
+    i = m
+  }
+}
+
+///| Whether the heap top still describes a live timer.
+fn HttpClient::timer_valid(self : HttpClient, when : Int64, tag : Int64) -> Bool {
+  let id = (tag / 2L).to_int()
+  if tag % 2L == 0L {
+    match self.reqs.get(id) {
+      Some(r) => r.deadline == when
+      None => false
+    }
+  } else {
+    match self.conns.get(id) {
+      Some(c) =>
+      c.state == 1 &&
+      c.idle_since >= 0L &&
+      c.idle_since + self.cfg.idle_timeout_ms == when
+      None => false
+    }
+  }
+}
+
+///| Absolute time (ms) of the next idle expiry or request deadline, if any.
+pub fn HttpClient::next_timeout_ms(self : HttpClient) -> Option[Int64] {
+  while self.heap_t.length() > 0 {
+    let w = self.heap_t[0]
+    if self.timer_valid(w, self.heap_k[0]) {
+      return Some(w)
+    }
+    self.timer_pop()
+  }
+  None
+}
+
+///| Fire every timer due at `now_ms`.
+pub fn HttpClient::on_timeout(self : HttpClient, now_ms : Int64) -> Unit {
+  while self.heap_t.length() > 0 && self.heap_t[0] <= now_ms {
+    let w = self.heap_t[0]
+    let tag = self.heap_k[0]
+    self.timer_pop()
+    if !self.timer_valid(w, tag) {
+      continue
+    }
+    let id = (tag / 2L).to_int()
+    if tag % 2L == 0L {
+      match self.reqs.get(id) {
+        Some(r) => self.abort_req(r, ClientError::Timeout, now_ms)
+        None => ()
+      }
+    } else {
+      match self.conns.get(id) {
+        Some(c) => self.close_conn(c, now_ms)
+        None => ()
+      }
+    }
+  }
+  self.flush()
+}
+
+// ---------------------------------------------------------------------------
+// Statistics
+// ---------------------------------------------------------------------------
+
+///| Open plus connecting connections.
+pub fn HttpClient::open_conns(self : HttpClient) -> Int {
+  self.total_conns
+}
+
+///| Connections with no request in flight (HTTP/1.1 idle or HTTP/2 without streams).
+pub fn HttpClient::idle_conns(self : HttpClient) -> Int {
+  let mut n = 0
+  for p in self.pool_list {
+    for cid in p.conns {
+      match self.conns.get(cid) {
+        Some(c) => if c.state == 1 && c.idle_since >= 0L {
+          n = n + 1
+        }
+        None => ()
+      }
+    }
+  }
+  n
+}
+
+///| Requests waiting for a connection.
+pub fn HttpClient::queued(self : HttpClient) -> Int {
+  let mut n = 0
+  for p in self.pool_list {
+    n = n + p.queue.length() - p.qhead
+  }
+  n
+}
+
+///| Requests assigned to a connection and not yet complete.
+pub fn HttpClient::in_flight(self : HttpClient) -> Int {
+  self.live - self.queued()
+}
+
+// ---------------------------------------------------------------------------
+// Request admission
+// ---------------------------------------------------------------------------
+
+///| Resolved routing data of a URL.
+struct Target {
+  url : url::Url
+  href : String
+  origin : Origin
+  path : String
+  authority : String
+}
+
+///|
+fn resolve_target(u : url::Url) -> Result[Target, ClientError] {
+  let scheme = u.scheme()
+  if scheme != "http" && scheme != "https" {
+    return Err(ClientError::UnsupportedScheme(scheme))
+  }
+  if u.username() != "" || u.password() is Some(_) {
+    return Err(ClientError::InvalidUrl("credentials in URL"))
+  }
+  let host = u.hostname()
+  if host == "" {
+    return Err(ClientError::InvalidUrl("missing host"))
+  }
+  let port = match u.port_or_known_default() {
+    Some(p) => p
+    None => return Err(ClientError::InvalidUrl("missing port"))
+  }
+  let path0 = u.path()
+  let path = (if path0 == "" { "/" } else { path0 }) + u.search()
+  let href = u.href()
+  // Fragments never reach the wire or the final URL.
+  let hash_at = href.index_of("#")
+  let clean = if hash_at >= 0 { href.slice(0, hash_at) } else { href }
+  Ok(
+    Target::{
+      url: u,
+      href: clean,
+      origin: Origin::new(scheme, host, port),
+      path: path,
+      authority: u.host_and_port(),
+    },
+  )
+}
+
+///| Admit a request. Validation errors are returned synchronously; afterwards the
+///| request id ends with exactly one `Response` or `Error` action.
+pub fn HttpClient::request(
+  self : HttpClient,
+  req : ClientRequest,
+  now_ms : Int64,
+) -> Result[Int, ClientError] {
+  if !is_token(req.method) {
+    return Err(ClientError::InvalidMethod)
+  }
+  let u = match url::Url::parse(req.url) {
+    Ok(u) => u
+    Err(_) => return Err(ClientError::InvalidUrl("unparseable URL"))
+  }
+  let t = match resolve_target(u) {
+    Ok(t) => t
+    Err(e) => return Err(e)
+  }
+  let hs : Array[Header] = []
+  let mut close_req = false
+  for h in req.headers {
+    if !is_token(h.name) {
+      return Err(ClientError::InvalidHeader(h.name))
+    }
+    if !is_field_value(h.value) {
+      return Err(ClientError::InvalidHeader(h.name))
+    }
+    if is_client_managed(h.name) {
+      continue
+    }
+    if ascii_ieq(h.name, "connection") && has_close_token(h.value) {
+      close_req = true
+    }
+    hs.push(h)
+  }
+  if self.live >= self.cfg.max_pending_requests {
+    return Err(ClientError::Backpressure)
+  }
+  let id = self.next_req
+  self.next_req = self.next_req + 1
+  let deadline = if self.cfg.request_timeout_ms > 0L {
+    now_ms + self.cfg.request_timeout_ms
+  } else {
+    -1L
+  }
+  let r = Req::{
+    id: id,
+    method: req.method,
+    url: t.url,
+    href: t.href,
+    origin: t.origin,
+    okey: t.origin.key(),
+    path: t.path,
+    authority: t.authority,
+    headers: hs,
+    body: req.body,
+    redirects: 0,
+    retries: 0,
+    deadline: deadline,
+    conn: -1,
+    sid: 0,
+    got_bytes: false,
+    status: 0,
+    rheaders: [],
+    rbody: buf_new(0),
+    body_off: 0,
+    credit: 0,
+    credit_data: 0,
+    recv_allow: 0L,
+    visited: [req.method + " " + t.href],
+    close_req: close_req,
+  }
+  self.reqs.set(id, r)
+  self.live = self.live + 1
+  if deadline >= 0L {
+    self.timer_push(deadline, id.to_int64() * 2L)
+  }
+  let p = self.pool_for(r)
+  p.queue.push(id)
+  self.dispatch(p, now_ms)
+  self.flush()
+  Ok(id)
+}
+
+///|
+fn HttpClient::pool_for(self : HttpClient, r : Req) -> Pool {
+  match self.pools.get(r.okey) {
+    Some(p) => p
+    None => {
+      let p = Pool::{
+        okey: r.okey,
+        origin: r.origin,
+        queue: [],
+        qhead: 0,
+        conns: [],
+        connecting: 0,
+        known_h2: false,
+        known_h1: r.origin.scheme == "http",
+      }
+      self.pools.set(r.okey, p)
+      self.pool_list.push(p)
+      p
+    }
+  }
+}
+
+///| Cancel a queued or in-flight request. Emits `Error(id, Canceled)`; returns false
+///| when the id is unknown or already finished.
+pub fn HttpClient::cancel(self : HttpClient, req_id : Int, now_ms : Int64) -> Bool {
+  match self.reqs.get(req_id) {
+    Some(r) => {
+      self.abort_req(r, ClientError::Canceled, now_ms)
+      self.flush()
+      true
+    }
+    None => false
+  }
+}
+
+///| Fail `r` with `err`, detaching it from its connection without poisoning siblings:
+///| an HTTP/1.1 exchange closes its connection (the stream is out of sync), an HTTP/2
+///| stream is reset with `CANCEL`.
+fn HttpClient::abort_req(self : HttpClient, r : Req, err : ClientError, now_ms : Int64) -> Unit {
+  if r.conn < 0 {
+    match self.pools.get(r.okey) {
+      Some(p) => {
+        let mut i = p.qhead
+        while i < p.queue.length() {
+          if p.queue[i] == r.id {
+            let _ = p.queue.remove(i)
+            break
+          }
+          i = i + 1
+        }
+      }
+      None => ()
+    }
+    self.fail(r, err)
+    return
+  }
+  match self.conns.get(r.conn) {
+    Some(c) =>
+    if c.proto == 2 {
+      match c.h2 {
+        Some(h) => {
+          self.h2_reset(c, h, r.sid, http2::err_cancel)
+          self.h2_forget(h, r)
+          self.fail(r, err)
+          self.h2_settle(c, h, now_ms)
+        }
+        None => self.fail(r, err)
+      }
+    } else {
+      c.cur = -1
+      self.fail(r, err)
+      self.close_conn(c, now_ms)
+    }
+    None => self.fail(r, err)
+  }
+}
+
+///|
+fn HttpClient::fail(self : HttpClient, r : Req, err : ClientError) -> Unit {
+  if self.reqs.get(r.id) is None {
+    return
+  }
+  self.reqs.remove(r.id)
+  self.live = self.live - 1
+  r.conn = -1
+  self.emit(Action::Error(r.id, err))
+}
+
+///| Put `r` back at the head of its origin queue (retry or redirect).
+fn HttpClient::requeue(self : HttpClient, r : Req) -> Unit {
+  r.conn = -1
+  r.sid = 0
+  r.got_bytes = false
+  r.status = 0
+  r.rheaders = []
+  r.rbody.clear()
+  r.body_off = 0
+  r.credit = 0
+  r.credit_data = 0
+  r.recv_allow = 0L
+  let p = self.pool_for(r)
+  if p.qhead > 0 {
+    p.qhead = p.qhead - 1
+    p.queue[p.qhead] = r.id
+  } else {
+    p.queue.insert(0, r.id)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch and connection lifecycle
+// ---------------------------------------------------------------------------
+
+///|
+fn HttpClient::h2_limit(self : HttpClient, h : H2) -> Int {
+  if h.peer_max < self.cfg.max_concurrent_h2_streams {
+    h.peer_max
+  } else {
+    self.cfg.max_concurrent_h2_streams
+  }
+}
+
+///| Assign queued requests to connections, opening new ones within the limits.
+fn HttpClient::dispatch(self : HttpClient, p : Pool, now_ms : Int64) -> Unit {
+  while p.qhead < p.queue.length() {
+    let id = p.queue[p.qhead]
+    let r = match self.reqs.get(id) {
+      Some(r) => r
+      None => {
+        p.qhead = p.qhead + 1
+        continue
+      }
+    }
+    if self.try_assign(p, r, now_ms) {
+      p.qhead = p.qhead + 1
+      continue
+    }
+    let remaining = p.queue.length() - p.qhead
+    // Until ALPN has told us whether this origin speaks HTTP/2, open one connection:
+    // a multiplexed connection would make the others redundant.
+    if !p.known_h1 && p.connecting > 0 {
+      break
+    }
+    if p.connecting >= remaining {
+      break
+    }
+    if !self.open_conn(p, now_ms) {
+      break
+    }
+  }
+  if p.qhead >= p.queue.length() {
+    p.queue.clear()
+    p.qhead = 0
+  } else if p.qhead >= 64 && p.qhead * 2 >= p.queue.length() {
+    let rest : Array[Int] = []
+    let mut i = p.qhead
+    while i < p.queue.length() {
+      rest.push(p.queue[i])
+      i = i + 1
+    }
+    p.queue.clear()
+    for x in rest {
+      p.queue.push(x)
+    }
+    p.qhead = 0
+  }
+}
+
+///|
+fn HttpClient::try_assign(self : HttpClient, p : Pool, r : Req, now_ms : Int64) -> Bool {
+  let mut best : Option[Conn] = None
+  let mut best_t = -1L
+  for cid in p.conns {
+    match self.conns.get(cid) {
+      Some(c) => if c.state == 1 {
+        if c.proto == 2 {
+          match c.h2 {
+            Some(h) => if !h.goaway && h.active < self.h2_limit(h) {
+              if self.h2_start(c, h, r, now_ms) {
+                return true
+              }
+            }
+            None => ()
+          }
+        } else if c.proto == 1 && c.cur < 0 && c.idle_since >= best_t {
+          best = Some(c)
+          best_t = c.idle_since
+        }
+      }
+      None => ()
+    }
+  }
+  match best {
+    Some(c) => {
+      self.h1_start(c, r, now_ms)
+      true
+    }
+    None => false
+  }
+}
+
+///|
+fn HttpClient::open_conn(self : HttpClient, p : Pool, now_ms : Int64) -> Bool {
+  if p.conns.length() >= self.cfg.max_conns_per_host {
+    return false
+  }
+  if self.total_conns >= self.cfg.max_total_conns && !self.evict_idle(now_ms) {
+    return false
+  }
+  let id = self.next_conn
+  self.next_conn = self.next_conn + 1
+  let c = Conn::{
+    id: id,
+    okey: p.okey,
+    origin: p.origin,
+    state: 0,
+    proto: 0,
+    idle_since: -1L,
+    served: 0,
+    out: buf_new(0),
+    dirty: false,
+    cur: -1,
+    rbuf: buf_new(0),
+    rpos: 0,
+    phase: 0,
+    remaining: 0L,
+    keepalive: true,
+    interim_bytes: 0,
+    chunked: None,
+    h2: None,
+  }
+  self.conns.set(id, c)
+  p.conns.push(id)
+  p.connecting = p.connecting + 1
+  self.total_conns = self.total_conns + 1
+  self.emit(Action::Connect(id, p.origin))
+  true
+}
+
+///| Close the longest-idle connection anywhere to make room under `max_total_conns`.
+fn HttpClient::evict_idle(self : HttpClient, now_ms : Int64) -> Bool {
+  let mut victim : Option[Conn] = None
+  let mut oldest = 0L
+  for p in self.pool_list {
+    for cid in p.conns {
+      match self.conns.get(cid) {
+        Some(c) => if c.state == 1 && c.idle_since >= 0L {
+          if victim is None || c.idle_since < oldest {
+            victim = Some(c)
+            oldest = c.idle_since
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  match victim {
+    Some(c) => {
+      self.close_conn(c, now_ms)
+      true
+    }
+    None => false
+  }
+}
+
+///| Mark `c` idle, arm its expiry, and enforce `max_idle_per_host`.
+fn HttpClient::mark_idle(self : HttpClient, c : Conn, now_ms : Int64) -> Unit {
+  if c.state != 1 || c.idle_since >= 0L {
+    return
+  }
+  let p = match self.pools.get(c.okey) {
+    Some(p) => p
+    None => return
+  }
+  let mut idle = 0
+  for cid in p.conns {
+    match self.conns.get(cid) {
+      Some(o) => if o.state == 1 && o.idle_since >= 0L {
+        idle = idle + 1
+      }
+      None => ()
+    }
+  }
+  if idle >= self.cfg.max_idle_per_host {
+    self.close_conn(c, now_ms)
+    return
+  }
+  c.idle_since = now_ms
+  if self.cfg.idle_timeout_ms > 0L {
+    self.timer_push(now_ms + self.cfg.idle_timeout_ms, c.id.to_int64() * 2L + 1L)
+  }
+}
+
+///|
+fn HttpClient::write(self : HttpClient, c : Conn) -> Unit {
+  if !c.dirty {
+    c.dirty = true
+    self.dirty.push(c.id)
+  }
+}
+
+///| Emit one coalesced `Send` per connection with buffered output.
+fn HttpClient::flush(self : HttpClient) -> Unit {
+  if self.dirty.length() == 0 {
+    return
+  }
+  for id in self.dirty {
+    match self.conns.get(id) {
+      Some(c) => {
+        c.dirty = false
+        if c.out.len > 0 {
+          self.emit(Action::Send(id, c.out.take()))
+        }
+      }
+      None => ()
+    }
+  }
+  self.dirty.clear()
+}
+
+///| Remove `c` from the pool (no `Close` action) and detach it from its origin.
+fn HttpClient::detach(self : HttpClient, c : Conn) -> Unit {
+  if c.state == 3 {
+    return
+  }
+  if c.state == 0 {
+    match self.pools.get(c.okey) {
+      Some(p) => p.connecting = p.connecting - 1
+      None => ()
+    }
+  }
+  c.state = 3
+  c.idle_since = -1L
+  self.conns.remove(c.id)
+  self.total_conns = self.total_conns - 1
+  match self.pools.get(c.okey) {
+    Some(p) => match p.conns.index_of(c.id) {
+      Some(i) => {
+        let _ = p.conns.remove(i)
+      }
+      None => ()
+    }
+    None => ()
+  }
+}
+
+///| Close `c` (flushing buffered bytes first), failing or retrying whatever it carried.
+fn HttpClient::close_conn(self : HttpClient, c : Conn, now_ms : Int64) -> Unit {
+  if c.state == 3 {
+    return
+  }
+  let was_connecting = c.state == 0
+  self.detach(c)
+  if !was_connecting {
+    if c.out.len > 0 {
+      self.emit(Action::Send(c.id, c.out.take()))
+    }
+    c.dirty = false
+  }
+  self.emit(Action::Close(c.id))
+  self.orphan(c, ClientError::ConnectionClosed, false)
+  match self.pools.get(c.okey) {
+    Some(p) => self.dispatch(p, now_ms)
+    None => ()
+  }
+}
+
+///| Requests still bound to a dead connection: retry the safe ones, fail the rest.
+fn HttpClient::orphan(self : HttpClient, c : Conn, err : ClientError, allow_retry : Bool) -> Unit {
+  if c.cur >= 0 {
+    match self.reqs.get(c.cur) {
+      Some(r) => {
+        c.cur = -1
+        let reused = c.served > 1
+        if allow_retry &&
+        reused &&
+        !r.got_bytes &&
+        is_idempotent_method(r.method) &&
+        r.retries < self.cfg.max_retries {
+          r.retries = r.retries + 1
+          self.requeue(r)
+        } else {
+          self.fail(r, err)
+        }
+      }
+      None => c.cur = -1
+    }
+  }
+  match c.h2 {
+    Some(h) => {
+      let ids : Array[Int] = []
+      for sid in h.streams.keys() {
+        match h.streams.get(sid) {
+          Some(id) => ids.push(id)
+          None => ()
+        }
+      }
+      ids.sort()
+      h.streams.clear()
+      h.active = 0
+      h.pending_body.clear()
+      for id in ids {
+        match self.reqs.get(id) {
+          Some(r) =>
+          if allow_retry &&
+          !r.got_bytes &&
+          is_idempotent_method(r.method) &&
+          r.retries < self.cfg.max_retries {
+            r.retries = r.retries + 1
+            self.requeue(r)
+          } else {
+            self.fail(r, err)
+          }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+///| The transport for `conn_id` is up. `alpn` is the negotiated ALPN protocol (`"h2"`
+///| selects HTTP/2; anything else, including `""`, selects HTTP/1.1).
+pub fn HttpClient::on_connected(
+  self : HttpClient,
+  conn_id : Int,
+  alpn : String,
+  now_ms : Int64,
+) -> Unit {
+  let c = match self.conns.get(conn_id) {
+    Some(c) => c
+    None => return
+  }
+  if c.state != 0 {
+    return
+  }
+  let p = match self.pools.get(c.okey) {
+    Some(p) => p
+    None => return
+  }
+  p.connecting = p.connecting - 1
+  c.state = 1
+  if alpn == "h2" {
+    c.proto = 2
+    p.known_h2 = true
+    p.known_h1 = false
+    self.h2_init(c)
+  } else {
+    c.proto = 1
+    p.known_h1 = true
+    p.known_h2 = false
+  }
+  self.dispatch(p, now_ms)
+  self.settle(c, now_ms)
+  self.flush()
+}
+
+///| Idle bookkeeping after a connection finished (part of) its work.
+fn HttpClient::settle(self : HttpClient, c : Conn, now_ms : Int64) -> Unit {
+  if c.state != 1 {
+    return
+  }
+  let busy = match c.h2 {
+    Some(h) => h.active > 0
+    None => c.cur >= 0
+  }
+  if !busy {
+    self.mark_idle(c, now_ms)
+  }
+}
+
+///| Connecting failed: queued requests fail if the origin has no other connection.
+pub fn HttpClient::on_connect_failed(
+  self : HttpClient,
+  conn_id : Int,
+  err : String,
+  now_ms : Int64,
+) -> Unit {
+  let c = match self.conns.get(conn_id) {
+    Some(c) => c
+    None => return
+  }
+  if c.state != 0 {
+    self.on_closed(conn_id, now_ms)
+    return
+  }
+  self.detach(c)
+  match self.pools.get(c.okey) {
+    Some(p) => if p.conns.length() == 0 {
+      while p.qhead < p.queue.length() {
+        let id = p.queue[p.qhead]
+        p.qhead = p.qhead + 1
+        match self.reqs.get(id) {
+          Some(r) => self.fail(r, ClientError::ConnectFailed(err))
+          None => ()
+        }
+      }
+      p.queue.clear()
+      p.qhead = 0
+    } else {
+      self.dispatch(p, now_ms)
+    }
+    None => ()
+  }
+  self.flush()
+}
+
+///| The peer closed (or the transport failed). Close-delimited bodies complete here.
+pub fn HttpClient::on_closed(self : HttpClient, conn_id : Int, now_ms : Int64) -> Unit {
+  let c = match self.conns.get(conn_id) {
+    Some(c) => c
+    None => return
+  }
+  if c.state == 0 {
+    self.on_connect_failed(conn_id, "connection closed", now_ms)
+    return
+  }
+  if c.proto == 1 && c.cur >= 0 && c.phase == 3 {
+    match self.reqs.get(c.cur) {
+      Some(r) => {
+        c.cur = -1
+        self.detach(c)
+        self.finish(r, Protocol::Http1, now_ms)
+        match self.pools.get(c.okey) {
+          Some(p) => self.dispatch(p, now_ms)
+          None => ()
+        }
+        self.flush()
+        return
+      }
+      None => ()
+    }
+  }
+  self.detach(c)
+  c.out.clear()
+  self.orphan(c, ClientError::ConnectionClosed, true)
+  match self.pools.get(c.okey) {
+    Some(p) => self.dispatch(p, now_ms)
+    None => ()
+  }
+  self.flush()
+}
+
+///| Bytes received on `conn_id`.
+pub fn HttpClient::on_recv(
+  self : HttpClient,
+  conn_id : Int,
+  data : Bytes,
+  now_ms : Int64,
+) -> Unit {
+  let c = match self.conns.get(conn_id) {
+    Some(c) => c
+    None => return
+  }
+  if c.state == 0 || c.state == 3 || data.length() == 0 {
+    return
+  }
+  if c.proto == 2 {
+    match c.h2 {
+      Some(h) => self.h2_recv(c, h, data, now_ms)
+      None => ()
+    }
+  } else {
+    self.h1_recv(c, data, now_ms)
+  }
+  self.flush()
+}
+
+// ---------------------------------------------------------------------------
+// Completion and redirects
+// ---------------------------------------------------------------------------
+
+///|
+fn is_redirect_status(s : Int) -> Bool {
+  s == 301 || s == 302 || s == 303 || s == 307 || s == 308
+}
+
+///|
+fn find_header(hs : Array[Header], name : String) -> Option[String] {
+  for h in hs {
+    if ascii_ieq(h.name, name) {
+      return Some(h.value)
+    }
+  }
+  None
+}
+
+///| A complete response arrived for `r`: follow a redirect or deliver it.
+fn HttpClient::finish(self : HttpClient, r : Req, proto : Protocol, now_ms : Int64) -> Unit {
+  let status = r.status
+  if is_redirect_status(status) && self.cfg.max_redirects > 0 {
+    match find_header(r.rheaders, "location") {
+      Some(loc) => {
+        self.redirect(r, status, loc, now_ms)
+        return
+      }
+      None => ()
+    }
+  }
+  if self.reqs.get(r.id) is None {
+    return
+  }
+  self.reqs.remove(r.id)
+  self.live = self.live - 1
+  r.conn = -1
+  let resp = ClientResponse::{
+    status: status,
+    headers: r.rheaders,
+    body: r.rbody.take(),
+    protocol: proto,
+    url: r.href,
+    redirects: r.redirects,
+  }
+  self.emit(Action::Response(r.id, resp))
+}
+
+///|
+fn HttpClient::redirect(
+  self : HttpClient,
+  r : Req,
+  status : Int,
+  loc : String,
+  now_ms : Int64,
+) -> Unit {
+  if r.redirects >= self.cfg.max_redirects {
+    self.fail(r, ClientError::TooManyRedirects)
+    return
+  }
+  let nu = match r.url.join(loc) {
+    Ok(u) => u
+    Err(_) => {
+      self.fail(r, ClientError::InvalidRedirect("unparseable Location"))
+      return
+    }
+  }
+  let t = match resolve_target(nu) {
+    Ok(t) => t
+    Err(e) => {
+      self.fail(r, ClientError::InvalidRedirect(client_error_string(e)))
+      return
+    }
+  }
+  // RFC 9110 §15.4.2-4: 301/302 turn POST into GET; 303 turns everything but HEAD into GET.
+  let see_other = status == 303 && r.method != "HEAD"
+  let to_get = see_other || ((status == 301 || status == 302) && r.method == "POST")
+  let method = if to_get { "GET" } else { r.method }
+  let key = method + " " + t.href
+  if r.visited.index_of(key) is Some(_) {
+    self.fail(r, ClientError::RedirectLoop(t.href))
+    return
+  }
+  r.visited.push(key)
+  let cross = !t.origin.equals(r.origin)
+  let hs : Array[Header] = []
+  for h in r.headers {
+    if cross && is_credential_header(h.name) {
+      continue
+    }
+    if to_get && is_content_header(h.name) {
+      continue
+    }
+    hs.push(h)
+  }
+  r.headers = hs
+  if to_get {
+    r.body = Bytes::new(0)
+  }
+  r.method = method
+  r.url = t.url
+  r.href = t.href
+  r.origin = t.origin
+  r.okey = t.origin.key()
+  r.path = t.path
+  r.authority = t.authority
+  r.redirects = r.redirects + 1
+  self.requeue(r)
+  match self.pools.get(r.okey) {
+    Some(p) => self.dispatch(p, now_ms)
+    None => ()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1
+// ---------------------------------------------------------------------------
+
+///| Start `r` on idle HTTP/1.1 connection `c`.
+fn HttpClient::h1_start(self : HttpClient, c : Conn, r : Req, now_ms : Int64) -> Unit {
+  let hs : Array[http1::Header] = [http1::Header::new("Host", r.authority)]
+  for h in r.headers {
+    hs.push(http1::Header::new(h.name, h.value))
+  }
+  let blen = r.body.length()
+  if blen > 0 || r.method == "POST" || r.method == "PUT" || r.method == "PATCH" {
+    hs.push(http1::Header::new("Content-Length", blen.to_string()))
+  }
+  match http1::encode_request(r.method, r.path, http1::Version::Http11, hs) {
+    Ok(head) => {
+      c.out.push(head)
+      if blen > 0 {
+        c.out.push(r.body)
+      }
+      self.write(c)
+    }
+    Err(e) => {
+      self.fail(r, ClientError::InvalidHeader(http1::http_error_string(e)))
+      return
+    }
+  }
+  c.cur = r.id
+  c.idle_since = -1L
+  c.served = c.served + 1
+  c.phase = 0
+  c.rbuf.clear()
+  c.rpos = 0
+  c.keepalive = !r.close_req
+  c.interim_bytes = 0
+  r.conn = c.id
+  r.got_bytes = false
+  r.status = 0
+}
+
+///| Response bytes for the in-flight HTTP/1.1 exchange.
+fn HttpClient::h1_recv(self : HttpClient, c : Conn, data : Bytes, now_ms : Int64) -> Unit {
+  if c.cur < 0 {
+    // Nothing outstanding: unsolicited bytes desynchronize the stream.
+    self.close_conn(c, now_ms)
+    return
+  }
+  let r = match self.reqs.get(c.cur) {
+    Some(r) => r
+    None => {
+      self.close_conn(c, now_ms)
+      return
+    }
+  }
+  r.got_bytes = true
+  if c.phase == 2 {
+    self.h1_chunked(c, r, data, now_ms)
+    return
+  }
+  if c.phase == 1 || c.phase == 3 {
+    self.h1_body(c, r, data, 0, now_ms)
+    return
+  }
+  // Head phase: parse in place when no partial head is buffered.
+  let mut buf = data
+  let mut start = 0
+  let mut end = data.length()
+  if c.rbuf.len > 0 {
+    c.rbuf.push(data)
+    buf = c.rbuf.data
+    start = c.rpos
+    end = c.rbuf.len
+  }
+  while true {
+    match http1::parse_response_at(buf, start, end, self.limits) {
+      Ok(http1::ParseStatus::Partial) => {
+        if end - start + c.interim_bytes > self.cfg.max_header_bytes {
+          self.h1_error(c, r, ClientError::HeaderTooLarge, now_ms)
+          return
+        }
+        if c.rbuf.len == 0 {
+          c.rbuf.push_range(buf, start, end - start)
+        } else if start > 0 {
+          // Drop what was parsed (interim responses) so the buffer holds only the partial head.
+          c.rbuf.data.blit_to(c.rbuf.data, start, 0, end - start)
+          c.rbuf.len = end - start
+        }
+        c.rpos = 0
+        return
+      }
+      Err(http1::HttpError::HeaderTooLarge) => {
+        self.h1_error(c, r, ClientError::HeaderTooLarge, now_ms)
+        return
+      }
+      Err(e) => {
+        self.h1_error(c, r, ClientError::Protocol(http1::http_error_string(e)), now_ms)
+        return
+      }
+      Ok(http1::ParseStatus::Complete(resp, used)) => {
+        start = start + used
+        let st = resp.status
+        if st >= 100 && st < 200 {
+          if st == 101 {
+            self.h1_error(c, r, ClientError::Protocol("unexpected 101 Switching Protocols"), now_ms)
+            return
+          }
+          // Interim responses share the header budget of the exchange.
+          c.interim_bytes = c.interim_bytes + used
+          if c.interim_bytes > self.cfg.max_header_bytes {
+            self.h1_error(c, r, ClientError::HeaderTooLarge, now_ms)
+            return
+          }
+          continue
+        }
+        r.status = st
+        let hs : Array[Header] = []
+        for h in resp.headers {
+          hs.push(Header::{ name: h.name, value: h.value })
+          if ascii_ieq(h.name, "connection") && has_close_token(h.value) {
+            c.keepalive = false
+          }
+        }
+        r.rheaders = hs
+        match resp.version {
+          http1::Version::Http10 => c.keepalive = false
+          _ => ()
+        }
+        c.rbuf.clear()
+        c.rpos = 0
+        if r.method == "HEAD" || http1::is_bodyless_status(st) {
+          self.h1_done(c, r, start < end, now_ms)
+          return
+        }
+        match resp.framing {
+          http1::Framing::ContentLength(n) => {
+            if n > self.cfg.max_body_bytes.to_int64() {
+              self.h1_error(c, r, ClientError::BodyTooLarge, now_ms)
+              return
+            }
+            c.phase = 1
+            c.remaining = n
+            if n == 0L {
+              self.h1_done(c, r, start < end, now_ms)
+              return
+            }
+            self.h1_body(c, r, buf.slice(start, end), 0, now_ms)
+            return
+          }
+          http1::Framing::Chunked => {
+            c.phase = 2
+            match c.chunked {
+              Some(dec) => dec.reset()
+              None => c.chunked = Some(http1::ChunkedDecoder::with_limits(self.limits))
+            }
+            self.h1_chunked(c, r, buf.slice(start, end), now_ms)
+            return
+          }
+          http1::Framing::None => {
+            c.phase = 3
+            c.keepalive = false
+            self.h1_body(c, r, buf.slice(start, end), 0, now_ms)
+            return
+          }
+        }
+      }
+    }
+  }
+}
+
+///| Content-Length or close-delimited body bytes.
+fn HttpClient::h1_body(
+  self : HttpClient,
+  c : Conn,
+  r : Req,
+  data : Bytes,
+  off : Int,
+  now_ms : Int64,
+) -> Unit {
+  let avail = data.length() - off
+  if c.phase == 3 {
+    if r.rbody.len + avail > self.cfg.max_body_bytes {
+      self.h1_error(c, r, ClientError::BodyTooLarge, now_ms)
+      return
+    }
+    r.rbody.push_range(data, off, avail)
+    return
+  }
+  let rem = c.remaining.to_int()
+  let take = if avail < rem { avail } else { rem }
+  r.rbody.push_range(data, off, take)
+  c.remaining = c.remaining - take.to_int64()
+  if c.remaining == 0L {
+    self.h1_done(c, r, avail > take, now_ms)
+  }
+}
+
+///|
+fn HttpClient::h1_chunked(self : HttpClient, c : Conn, r : Req, data : Bytes, now_ms : Int64) -> Unit {
+  let dec = match c.chunked {
+    Some(d) => d
+    None => return
+  }
+  dec.feed(data)
+  while true {
+    match dec.next() {
+      Ok(http1::ChunkStep::Data(d)) => {
+        if r.rbody.len + d.length() > self.cfg.max_body_bytes {
+          self.h1_error(c, r, ClientError::BodyTooLarge, now_ms)
+          return
+        }
+        r.rbody.push(d)
+      }
+      Ok(http1::ChunkStep::NeedMore) => return
+      Ok(http1::ChunkStep::Done(_)) => {
+        let extra = dec.remaining_bytes() > 0
+        self.h1_done(c, r, extra, now_ms)
+        return
+      }
+      Err(e) => {
+        self.h1_error(c, r, ClientError::Protocol(http1::http_error_string(e)), now_ms)
+        return
+      }
+    }
+  }
+}
+
+///| Response complete. Trailing bytes beyond the framed message poison the connection.
+fn HttpClient::h1_done(self : HttpClient, c : Conn, r : Req, extra : Bool, now_ms : Int64) -> Unit {
+  c.cur = -1
+  c.phase = 0
+  c.rbuf.clear()
+  c.rpos = 0
+  if c.keepalive && !extra {
+    self.finish(r, Protocol::Http1, now_ms)
+    if c.state == 1 && c.cur < 0 {
+      match self.pools.get(c.okey) {
+        Some(p) => self.dispatch(p, now_ms)
+        None => ()
+      }
+      self.settle(c, now_ms)
+    }
+  } else {
+    self.close_conn(c, now_ms)
+    self.finish(r, Protocol::Http1, now_ms)
+  }
+}
+
+///|
+fn HttpClient::h1_error(self : HttpClient, c : Conn, r : Req, err : ClientError, now_ms : Int64) -> Unit {
+  c.cur = -1
+  self.fail(r, err)
+  self.close_conn(c, now_ms)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/2
+// ---------------------------------------------------------------------------
+
+///| Connection preface + SETTINGS (push disabled).
+fn HttpClient::h2_init(self : HttpClient, c : Conn) -> Unit {
+  let base = http2::ConnectionConfig::client()
+  let cc = http2::ConnectionConfig::{
+    is_server: false,
+    max_frame_size: base.max_frame_size,
+    max_header_list_size: self.cfg.max_header_bytes,
+    max_dynamic_table_size: base.max_dynamic_table_size,
+    initial_window_size: base.initial_window_size,
+    max_concurrent_streams: base.max_concurrent_streams,
+    max_rapid_resets: base.max_rapid_resets,
+    max_continuation_frames: base.max_continuation_frames,
+    validate_headers: true,
+  }
+  let h = H2::{
+    conn: http2::Connection::new(cc),
+    enc: http2::HpackEncoder::new(http2::default_header_table_size),
+    next_sid: 1,
+    peer_max: 100,
+    active: 0,
+    streams: Map::new(),
+    resets: Map::new(),
+    goaway: false,
+    max_frame: http2::default_max_frame_size,
+    pending_body: [],
+    rbuf: buf_new(0),
+    credit: 0,
+    credit_data: 0,
+    recv_allow: http2::default_initial_window_size.to_int64(),
+  }
+  c.h2 = Some(h)
+  c.out.push_str(http2::client_preface)
+  // SETTINGS: ENABLE_PUSH = 0, MAX_HEADER_LIST_SIZE.
+  c.out.frame_header(12, http2::frame_settings, 0, 0)
+  c.out.push_byte(0)
+  c.out.push_byte(http2::setting_enable_push)
+  c.out.push_byte(0)
+  c.out.push_byte(0)
+  c.out.push_byte(0)
+  c.out.push_byte(0)
+  let m = self.cfg.max_header_bytes
+  c.out.push_byte(0)
+  c.out.push_byte(http2::setting_max_header_list_size)
+  c.out.push_byte((m >> 24) & 0xFF)
+  c.out.push_byte((m >> 16) & 0xFF)
+  c.out.push_byte((m >> 8) & 0xFF)
+  c.out.push_byte(m & 0xFF)
+  self.write(c)
+}
+
+///| Open a stream for `r` on `c`. Returns false when the connection cannot take it.
+fn HttpClient::h2_start(self : HttpClient, c : Conn, h : H2, r : Req, now_ms : Int64) -> Bool {
+  let sid = h.next_sid
+  if sid > http2::max_stream_id {
+    h.goaway = true
+    return false
+  }
+  let blen = r.body.length()
+  let end_stream = blen == 0
+  match h.conn.open_stream(sid, end_stream) {
+    Ok(_) => ()
+    Err(_) => {
+      h.goaway = true
+      return false
+    }
+  }
+  h.next_sid = sid + 2
+  let hs : Array[http2::HeaderField] = [
+    http2::HeaderField::new(":method", r.method),
+    http2::HeaderField::new(":scheme", r.origin.scheme),
+    http2::HeaderField::new(":authority", r.authority),
+    http2::HeaderField::new(":path", r.path),
+  ]
+  for x in r.headers {
+    let lname = ascii_lower(x.name)
+    if is_h2_forbidden(lname, x.value) {
+      continue
+    }
+    // `te` survives only as `trailers`; send it in the lower case RFC 9113 §8.2.2 spells.
+    let value = if lname == "te" { "trailers" } else { x.value }
+    if is_sensitive(lname) {
+      hs.push(http2::HeaderField::sensitive(lname, value))
+    } else {
+      hs.push(http2::HeaderField::new(lname, value))
+    }
+  }
+  if blen > 0 || r.method == "POST" || r.method == "PUT" || r.method == "PATCH" {
+    hs.push(http2::HeaderField::new("content-length", blen.to_string()))
+  }
+  let block = h.enc.encode(hs)
+  let blk = block.length()
+  let mf = h.max_frame
+  let es_flag = if end_stream { http2::flag_end_stream } else { 0 }
+  if blk <= mf {
+    c.out.frame_header(blk, http2::frame_headers, es_flag | http2::flag_end_headers, sid)
+    c.out.push(block)
+  } else {
+    c.out.frame_header(mf, http2::frame_headers, es_flag, sid)
+    c.out.push_range(block, 0, mf)
+    let mut off = mf
+    while off < blk {
+      let n = if blk - off > mf { mf } else { blk - off }
+      let last = off + n == blk
+      c.out.frame_header(n, http2::frame_continuation, if last { http2::flag_end_headers } else { 0 }, sid)
+      c.out.push_range(block, off, n)
+      off = off + n
+    }
+  }
+  self.write(c)
+  h.streams.set(sid, r.id)
+  h.active = h.active + 1
+  c.idle_since = -1L
+  c.served = c.served + 1
+  r.conn = c.id
+  r.sid = sid
+  r.got_bytes = false
+  r.status = 0
+  r.body_off = 0
+  r.credit = 0
+  r.credit_data = 0
+  r.recv_allow = http2::default_initial_window_size.to_int64()
+  if blen > 0 && !self.h2_send_body(c, h, r) {
+    h.pending_body.push(r.id)
+  }
+  true
+}
+
+///| Send as much of `r`'s body as flow control allows; true when complete.
+fn HttpClient::h2_send_body(self : HttpClient, c : Conn, h : H2, r : Req) -> Bool {
+  let blen = r.body.length()
+  while r.body_off < blen {
+    let cw = h.conn.conn_send_window()
+    let sw = h.conn.stream_send_window(r.sid)
+    let mut win = if cw < sw { cw.to_int() } else { sw.to_int() }
+    if win > h.max_frame {
+      win = h.max_frame
+    }
+    if win <= 0 {
+      return false
+    }
+    let n = if blen - r.body_off < win { blen - r.body_off } else { win }
+    let last = r.body_off + n == blen
+    match h.conn.send_data(r.sid, n, last) {
+      Ok(_) => ()
+      Err(_) => return true
+    }
+    c.out.frame_header(n, http2::frame_data, if last { http2::flag_end_stream } else { 0 }, r.sid)
+    c.out.push_range(r.body, r.body_off, n)
+    r.body_off = r.body_off + n
+    self.write(c)
+  }
+  true
+}
+
+///|
+fn HttpClient::h2_flush_bodies(self : HttpClient, c : Conn, h : H2) -> Unit {
+  if h.pending_body.length() == 0 {
+    return
+  }
+  let keep : Array[Int] = []
+  for id in h.pending_body {
+    match self.reqs.get(id) {
+      Some(r) => if r.conn == c.id && !self.h2_send_body(c, h, r) {
+        keep.push(id)
+      }
+      None => ()
+    }
+  }
+  h.pending_body.clear()
+  for id in keep {
+    h.pending_body.push(id)
+  }
+}
+
+///| RST_STREAM `code` on `sid`; later frames for it are ignored.
+fn HttpClient::h2_reset(self : HttpClient, c : Conn, h : H2, sid : Int, code : Int) -> Unit {
+  let _ = h.conn.send_rst_stream(sid)
+  self.h2_note_reset(h, sid)
+  c.out.frame_header(4, http2::frame_rst_stream, 0, sid)
+  c.out.push_byte((code >> 24) & 0xFF)
+  c.out.push_byte((code >> 16) & 0xFF)
+  c.out.push_byte((code >> 8) & 0xFF)
+  c.out.push_byte(code & 0xFF)
+  self.write(c)
+}
+
+///| Drop `r`'s stream from the connection's bookkeeping.
+fn HttpClient::h2_forget(self : HttpClient, h : H2, r : Req) -> Unit {
+  if h.streams.get(r.sid) is Some(_) {
+    h.streams.remove(r.sid)
+    h.active = h.active - 1
+  }
+  match h.pending_body.index_of(r.id) {
+    Some(i) => {
+      let _ = h.pending_body.remove(i)
+    }
+    None => ()
+  }
+}
+
+///| After streams ended: close a drained GOAWAY connection, refill streams, track idleness.
+fn HttpClient::h2_settle(self : HttpClient, c : Conn, h : H2, now_ms : Int64) -> Unit {
+  if c.state == 3 {
+    return
+  }
+  if h.goaway {
+    if h.active == 0 {
+      self.close_conn(c, now_ms)
+    }
+    return
+  }
+  match self.pools.get(c.okey) {
+    Some(p) => self.dispatch(p, now_ms)
+    None => ()
+  }
+  self.settle(c, now_ms)
+}
+
+///|
+fn HttpClient::h2_window_update(
+  self : HttpClient,
+  c : Conn,
+  h : H2,
+  sid : Int,
+  wire : Int,
+  data : Int,
+) -> Unit {
+  // The codec's own receive windows only ever saw the unpadded `data` bytes; the peer
+  // deducted `wire` (padding included) and gets that much back.
+  if data > 0 {
+    let _ = h.conn.consume_recv_window(sid, data)
+  }
+  c.out.frame_header(4, http2::frame_window_update, 0, sid)
+  c.out.push_byte((wire >> 24) & 0x7F)
+  c.out.push_byte((wire >> 16) & 0xFF)
+  c.out.push_byte((wire >> 8) & 0xFF)
+  c.out.push_byte(wire & 0xFF)
+  self.write(c)
+  if sid == 0 {
+    h.recv_allow = h.recv_allow + wire.to_int64()
+  }
+}
+
+///| Remember that `sid` was reset (bounded: the set only suppresses duplicate RST_STREAMs).
+fn HttpClient::h2_note_reset(self : HttpClient, h : H2, sid : Int) -> Unit {
+  if h.resets.length() >= 4096 {
+    h.resets.clear()
+  }
+  h.resets.set(sid, true)
+}
+
+///| Connection-level failure: GOAWAY with `code`, then close and fail every stream.
+fn HttpClient::h2_fatal(self : HttpClient, c : Conn, h : H2, code : Int, msg : String, now_ms : Int64) -> Unit {
+  c.out.frame_header(8, http2::frame_goaway, 0, 0)
+  for _ in 0..<4 {
+    c.out.push_byte(0)
+  }
+  c.out.push_byte((code >> 24) & 0xFF)
+  c.out.push_byte((code >> 16) & 0xFF)
+  c.out.push_byte((code >> 8) & 0xFF)
+  c.out.push_byte(code & 0xFF)
+  self.write(c)
+  let ids : Array[Int] = []
+  for sid in h.streams.keys() {
+    match h.streams.get(sid) {
+      Some(id) => ids.push(id)
+      None => ()
+    }
+  }
+  ids.sort()
+  h.streams.clear()
+  h.active = 0
+  for id in ids {
+    match self.reqs.get(id) {
+      Some(r) => self.fail(r, ClientError::Protocol(msg))
+      None => ()
+    }
+  }
+  self.close_conn(c, now_ms)
+}
+
+///|
+fn HttpClient::h2_recv(self : HttpClient, c : Conn, h : H2, data0 : Bytes, now_ms : Int64) -> Unit {
+  let mut data = data0
+  if h.rbuf.len > 0 {
+    h.rbuf.push(data0)
+    data = h.rbuf.take()
+  }
+  // Frame by frame, so an error is always attributed to the exact frame that caused it
+  // (never re-fed: HEADERS blocks mutate HPACK state before their stream is checked) and
+  // DATA is accounted at its wire length, padding included (RFC 9113 §6.9.1).
+  let n = data.length()
+  let mut pos = 0
+  let mut closed_credit = 0
+  while pos < n {
+    match http2::decode_frame(data, pos, http2::default_max_frame_size) {
+      Ok((frame, next)) => {
+        let wire = next - pos - 9
+        match h.conn.receive_frame(frame) {
+          Ok(Some(ev)) => self.h2_event(c, h, ev, wire, now_ms)
+          Ok(None) => ()
+          Err(http2::H2Error::StreamClosed(sid)) => {
+            // A frame for a stream this client finished or reset (a HEADERS block is already
+            // HPACK-decoded, so the table stays in sync): ignore it (RFC 9113 §5.1), but DATA
+            // still counts against the connection window it was sent under.
+            match frame {
+              http2::Frame::Data(_, _, _) => {
+                h.recv_allow = h.recv_allow - wire.to_int64()
+                if h.recv_allow < 0L {
+                  self.h2_fatal(c, h, http2::err_flow_control_error, "DATA exceeds advertised connection window", now_ms)
+                  return
+                }
+                closed_credit = closed_credit + wire
+              }
+              _ => ()
+            }
+            if h.resets.get(sid) is None {
+              self.h2_note_reset(h, sid)
+              c.out.frame_header(4, http2::frame_rst_stream, 0, sid)
+              c.out.push_byte(0)
+              c.out.push_byte(0)
+              c.out.push_byte(0)
+              c.out.push_byte(http2::err_stream_closed)
+              self.write(c)
+            }
+          }
+          Err(e) => {
+            self.h2_fatal(c, h, http2::h2_error_code(e), http2::h2_error_message(e), now_ms)
+            return
+          }
+        }
+        if c.state == 3 {
+          return
+        }
+        pos = next
+      }
+      Err(http2::H2Error::Incomplete) => {
+        h.rbuf.push_range(data, pos, n - pos)
+        break
+      }
+      Err(e) => {
+        self.h2_fatal(c, h, http2::h2_error_code(e), http2::h2_error_message(e), now_ms)
+        return
+      }
+    }
+  }
+  if closed_credit > 0 {
+    // Bytes of ignored DATA go straight back to the peer's connection window.
+    c.out.frame_header(4, http2::frame_window_update, 0, 0)
+    c.out.push_byte((closed_credit >> 24) & 0x7F)
+    c.out.push_byte((closed_credit >> 16) & 0xFF)
+    c.out.push_byte((closed_credit >> 8) & 0xFF)
+    c.out.push_byte(closed_credit & 0xFF)
+    self.write(c)
+    h.recv_allow = h.recv_allow + closed_credit.to_int64()
+  }
+  if h.credit >= 16384 {
+    self.h2_window_update(c, h, 0, h.credit, h.credit_data)
+    h.credit = 0
+    h.credit_data = 0
+  }
+}
+
+///|
+fn HttpClient::h2_event(
+  self : HttpClient,
+  c : Conn,
+  h : H2,
+  ev : http2::ConnectionEvent,
+  wire : Int,
+  now_ms : Int64,
+) -> Unit {
+  match ev {
+    http2::ConnectionEvent::Headers(sid, hs, end) => {
+      let r = match h.streams.get(sid) {
+        Some(id) =>
+        match self.reqs.get(id) {
+          Some(r) => r
+          None => return
+        }
+        None => return
+      }
+      r.got_bytes = true
+      if r.status == 0 {
+        let mut st = 0
+        let out : Array[Header] = []
+        for f in hs {
+          if f.name == ":status" {
+            st = match f.value.to_int() {
+              Some(v) => v
+              None => 0
+            }
+          } else if f.name.length() > 0 && f.name.code_unit_at(0) != 58 {
+            out.push(Header::{ name: f.name, value: f.value })
+          }
+        }
+        if st >= 100 && st < 200 {
+          return
+        }
+        r.status = st
+        r.rheaders = out
+      }
+      if end {
+        self.h2_complete(c, h, r, now_ms)
+      }
+    }
+    http2::ConnectionEvent::Data(sid, d, end) => {
+      let n = d.length()
+      h.recv_allow = h.recv_allow - wire.to_int64()
+      if h.recv_allow < 0L {
+        self.h2_fatal(c, h, http2::err_flow_control_error, "DATA exceeds advertised connection window", now_ms)
+        return
+      }
+      h.credit = h.credit + wire
+      h.credit_data = h.credit_data + n
+      let r = match h.streams.get(sid) {
+        Some(id) =>
+        match self.reqs.get(id) {
+          Some(r) => r
+          None => return
+        }
+        None => return
+      }
+      r.recv_allow = r.recv_allow - wire.to_int64()
+      if r.recv_allow < 0L {
+        self.h2_fatal(c, h, http2::err_flow_control_error, "DATA exceeds advertised stream window", now_ms)
+        return
+      }
+      if r.status == 0 {
+        // DATA before the final response HEADERS is malformed (RFC 9113 §8.1).
+        self.h2_reset(c, h, sid, http2::err_protocol_error)
+        self.h2_forget(h, r)
+        self.fail(r, ClientError::Protocol("DATA before response headers"))
+        self.h2_settle(c, h, now_ms)
+        return
+      }
+      if r.rbody.len + n > self.cfg.max_body_bytes {
+        self.h2_reset(c, h, sid, http2::err_cancel)
+        self.h2_forget(h, r)
+        self.fail(r, ClientError::BodyTooLarge)
+        self.h2_settle(c, h, now_ms)
+        return
+      }
+      r.rbody.push(d)
+      if end {
+        self.h2_complete(c, h, r, now_ms)
+      } else {
+        r.credit = r.credit + wire
+        r.credit_data = r.credit_data + n
+        if r.credit >= 16384 {
+          self.h2_window_update(c, h, sid, r.credit, r.credit_data)
+          r.recv_allow = r.recv_allow + r.credit.to_int64()
+          r.credit = 0
+          r.credit_data = 0
+        }
+      }
+    }
+    http2::ConnectionEvent::RstStream(sid, code) => {
+      let r = match h.streams.get(sid) {
+        Some(id) =>
+        match self.reqs.get(id) {
+          Some(r) => r
+          None => return
+        }
+        None => return
+      }
+      self.h2_forget(h, r)
+      // REFUSED_STREAM guarantees the request was not processed (RFC 9113 §8.7).
+      if code == http2::err_refused_stream && !r.got_bytes && r.retries < self.cfg.max_retries {
+        r.retries = r.retries + 1
+        self.requeue(r)
+      } else {
+        self.fail(r, ClientError::StreamReset(code))
+      }
+      self.h2_settle(c, h, now_ms)
+    }
+    http2::ConnectionEvent::Settings(settings, ack) => {
+      if ack {
+        return
+      }
+      for s in settings {
+        if s.id == http2::setting_max_concurrent_streams {
+          h.peer_max = if s.value > 1000000L { 1000000 } else { s.value.to_int() }
+        } else if s.id == http2::setting_max_frame_size {
+          h.max_frame = s.value.to_int()
+        } else if s.id == http2::setting_header_table_size {
+          let v = if s.value < http2::default_header_table_size.to_int64() {
+            s.value.to_int()
+          } else {
+            http2::default_header_table_size
+          }
+          h.enc.set_max_table_size(v)
+        }
+      }
+      c.out.frame_header(0, http2::frame_settings, http2::flag_ack, 0)
+      self.write(c)
+      self.h2_flush_bodies(c, h)
+      self.h2_settle(c, h, now_ms)
+    }
+    http2::ConnectionEvent::Ping(p, ack) =>
+    if !ack {
+      c.out.frame_header(8, http2::frame_ping, http2::flag_ack, 0)
+      c.out.push(p)
+      self.write(c)
+    }
+    http2::ConnectionEvent::GoAway(last, code, _) => {
+      h.goaway = true
+      c.state = 2
+      let doomed : Array[Int] = []
+      for sid in h.streams.keys() {
+        if sid > last {
+          doomed.push(sid)
+        }
+      }
+      doomed.sort()
+      for sid in doomed {
+        match h.streams.get(sid) {
+          Some(id) => {
+            h.streams.remove(sid)
+            h.active = h.active - 1
+            match self.reqs.get(id) {
+              Some(r) => {
+                match h.pending_body.index_of(id) {
+                  Some(i) => {
+                    let _ = h.pending_body.remove(i)
+                  }
+                  None => ()
+                }
+                if is_idempotent_method(r.method) && r.retries < self.cfg.max_retries {
+                  r.retries = r.retries + 1
+                  self.requeue(r)
+                } else {
+                  self.fail(r, ClientError::GoAway(code))
+                }
+              }
+              None => ()
+            }
+          }
+          None => ()
+        }
+      }
+      if h.active == 0 {
+        c.state = 1
+        self.close_conn(c, now_ms)
+        return
+      }
+      match self.pools.get(c.okey) {
+        Some(p) => self.dispatch(p, now_ms)
+        None => ()
+      }
+    }
+    http2::ConnectionEvent::WindowUpdate(_, _) => self.h2_flush_bodies(c, h)
+    http2::ConnectionEvent::PushPromise(_, promised, _) =>
+    self.h2_reset(c, h, promised, http2::err_refused_stream)
+    _ => ()
+  }
+}
+
+///| Stream ended with END_STREAM: deliver (or redirect) and refill the connection.
+fn HttpClient::h2_complete(self : HttpClient, c : Conn, h : H2, r : Req, now_ms : Int64) -> Unit {
+  self.h2_forget(h, r)
+  self.finish(r, Protocol::Http2, now_ms)
+  if h.goaway {
+    if h.active == 0 {
+      c.state = 1
+      self.close_conn(c, now_ms)
+    }
+    return
+  }
+  self.h2_settle(c, h, now_ms)
+}
