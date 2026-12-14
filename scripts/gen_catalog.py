@@ -10,7 +10,9 @@ Usage:
 
 Authoritative sources:
   index/<name>.toml          name / version / git / tag / subdir (published packages)
-  <subdir>/pion.toml         must agree on name + version; [dependencies] -> deps
+  <subdir>/pion.toml         must agree on name + version; [dependencies] -> deps (in-repo
+                             packages only: a `{ std = true }` standard library dependency is
+                             not a registry package and is left out)
   <subdir>/wasm_smoke/       presence of wasm_smoke/pion.toml -> wasm32
   <subdir>/src/*.pion        non-test sources, comments stripped: word `World` -> world_free = false
   PACKAGE_META (below)       hand-curated category / summary / keywords
@@ -372,6 +374,14 @@ STOPWORDS = {
 }
 
 
+STD_DEP_RE = re.compile(r"^\{\s*std\s*=\s*true\s*\}$")
+
+
+def is_std_dep(spec):
+    """`{ std = true }`: the compiler's standard library package, not one of this registry."""
+    return isinstance(spec, str) and STD_DEP_RE.match(spec.strip()) is not None
+
+
 def fail(msg):
     sys.stderr.write("gen_catalog: error: %s\n" % msg)
     sys.exit(1)
@@ -506,7 +516,7 @@ def build_catalog():
             fail("%s/pion.toml: name `%s` != index `%s`" % (subdir, pkg.get("name"), name))
         if pkg.get("version") != entry["version"]:
             fail("%s/pion.toml: version `%s` != index `%s` (%s)" % (subdir, pkg.get("version"), entry["version"], rel))
-        deps = sorted(manifest.get("dependencies", {}).keys())
+        deps = sorted(d for d, spec in manifest.get("dependencies", {}).items() if not is_std_dep(spec))
 
         meta = PACKAGE_META.get(name)
         if meta is None:

@@ -1,5 +1,23 @@
 # `json` — Strict RFC 8259 JSON & RFC 8785 (JCS) for Pion
 
+> **Use the standard library `json` first.** New code, and every type with `#derive(Json)`,
+> should depend on `json = { std = true }` (the compiler's `std/json`: `JsonValue`, `Reader`,
+> `WriteJson` / `FromJson`). It is the one JSON package every library in a graph can share;
+> `updater` moved to it in 0.2.0. This package stays published (`json-v0.1.3` pins keep
+> working) for what `std/json` does not do: lossless `BigNum` numbers, RFC 6901 JSON Pointer
+> and a standalone RFC 8785 (JCS) DOM. Take it under another name next to the standard one:
+>
+> ```toml
+> [dependencies]
+> json = { std = true }
+> strict_json = { package = "json", git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.3", subdir = "packages/json" }
+> ```
+>
+> `import "strict_json"` then reaches this package. Both copies are named `json`, so
+> `pionc check` still lists them under `W_DUPLICATE_PACKAGE`; that is expected here (two
+> different packages, `json::JsonValue` and `strict_json::Json` do not mix). Packages
+> published from this repository must not depend on this one and `std/json` at once.
+
 A zero-dependency, pure-Pion, `World`-free, `Send`-clean strict **RFC 8259** JSON parser, lossless value model, RFC 6901 JSON Pointer evaluator, and **RFC 8785 (JCS)** canonical serializer.
 
 Designed to replace ad-hoc `Json` boilerplate across Pion repositories and eliminate the `> 2^53` `Int64` precision loss of `Double`-only JSON representations.

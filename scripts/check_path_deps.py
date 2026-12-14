@@ -1,9 +1,12 @@
-"""Require published packages to name every dependency as a sibling `{ path = "../<name>" }`.
+"""Require published packages to name every dependency as a sibling `{ path = "../<name>" }`,
+or as the Pion standard library package of that name, `{ std = true }`.
 
 `pionc` pins a git dependency's same-repo deps to the downstream root's pin of the same name
 only for a plain local path dep: not `workspace = true` (resolved against this repo's root at
 the dependency's own tag), not `git` (fetched as its own source) and without `package = "..."`.
 Any of those lets a downstream lock silently pull in a second, older copy of the package.
+A `{ std = true }` dependency resolves to the compiler's own `std/<name>`, the one copy every
+package in a graph shares.
 
 `python3 scripts/check_path_deps.py --self-test` runs the checker's own regression cases.
 """
@@ -44,6 +47,10 @@ def dep_problems(name, spec, packages_dir):
     want = f'{{ path = "../{name}" }}'
     if not isinstance(spec, dict):
         return [f"must be {want}, not {spec!r}"]
+    if "std" in spec:
+        if spec == {"std": True}:
+            return []
+        return [f"a standard library dependency must be exactly {{ std = true }}, not {spec!r}"]
     reasons = []
     if spec.get("workspace") is True:
         reasons.append("uses `workspace = true`")
@@ -85,6 +92,9 @@ def self_test():
         "registry version": ('[dependencies]\ncrypto = "0.7.1"\n', "must be { path"),
         "wrong path": ('[dependencies]\ncrypto = { path = "../json" }\n', "must be \"../crypto\""),
         "missing package": ('[dependencies]\nnope = { path = "../nope" }\n', "no package at packages/nope"),
+        "std": ('[dependencies]\njson = { std = true }\nterm = { std = true }\n', None),
+        "std false": ('[dependencies]\njson = { std = false }\n', "must be exactly { std = true }"),
+        "std with path": ('[dependencies]\njson = { std = true, path = "../json" }\n', "must be exactly { std = true }"),
     }
     failed = 0
     for label, (deps, want) in cases.items():

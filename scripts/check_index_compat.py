@@ -204,6 +204,8 @@ def self_test():
     assert not compatible("0.2.0", "0.1.9")
     m = '[package]\nname = "q"\n\n[dependencies]\nansi = { path = "../ansi" }\nx = { path = "../xx", version = "1" }\n\n[dev-dependencies]\nvt100 = { path = "../vt100" }\n'
     assert path_deps(m) == ["ansi", "xx"], path_deps(m)
+    m_std = '[package]\nname = "q"\n\n[dependencies]\njson = { std = true }\nsemver = { path = "../semver" }\n'
+    assert path_deps(m_std) == ["semver"], path_deps(m_std)
     assert toml_value('name = "a"\nversion = "0.3.1"\n', "version") == "0.3.1"
     assert family_problems({p: "NEW" for p in FAMILIES[0]}) == []
     mixed = {p: "NEW" for p in FAMILIES[0]}
