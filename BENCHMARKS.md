@@ -4748,6 +4748,39 @@ Cross-check on a GitHub-hosted `ubuntu-latest` runner (`AMD EPYC 7763`, GNU time
 
 Pion's RSS matches across the two hosts. Go's packet-protection RSS does not: 103.3 MiB on the 16-thread host against 8.3 MiB on the runner.
 
+## QUIC v0.3.2
+
+Run 2026-12-14 on an otherwise idle VM (Intel Xeon @ 2.20 GHz, 12 vCPUs, one-minute load
+average 0.9–1.3), Pion `974cc451` `--release`, Rust (stable, `--release`, fat LTO,
+`codegen-units = 1`) with noq-proto 1.7.0; `bench_compare.py` with 1 warmup and 9 strictly
+interleaved rounds, stdout SHA-256 identical across the three implementations and all rounds
+(`4948d6ad…` both bulk rows, `346feefa…` DATAGRAM, `70a320c5…` handshake). Same workloads as
+v0.3.0 below; 0.3.1 and 0.3.2 built from their sources in the same run.
+
+| Workload | Implementation | Median / min / p95 (ms) | Peak RSS (MiB) | vs noq-proto |
+| --- | --- | ---: | ---: | ---: |
+| 64 MiB stream, 1200 B payloads | `pion` 0.3.1 | 305.6 / 298.6 / 332.9 | 17.00 | 0.58× |
+| 64 MiB stream, 1200 B payloads | `pion` 0.3.2 | 303.2 / 295.5 / 324.8 | 17.00 | 0.59× |
+| 64 MiB stream, 1200 B payloads | `noq_proto` | 178.2 / 172.6 / 186.9 | 17.27 | 1.00× |
+| 64 MiB stream, 1452 B payloads | `pion` 0.3.1 | 279.6 / 270.4 / 292.1 | 15.07 | 0.57× |
+| 64 MiB stream, 1452 B payloads | `pion` 0.3.2 | 271.0 / 265.5 / 285.8 | 15.20 | 0.59× |
+| 64 MiB stream, 1452 B payloads | `noq_proto` | 159.3 / 156.6 / 168.3 | 16.94 | 1.00× |
+| 50,000 × 1000 B DATAGRAM echo | `pion` 0.3.1 | 387.2 / 385.8 / 390.7 | 3.25 | 0.62× |
+| 50,000 × 1000 B DATAGRAM echo | `pion` 0.3.2 | 380.5 / 378.1 / 384.7 | 3.38 | 0.63× |
+| 50,000 × 1000 B DATAGRAM echo | `noq_proto` | 239.9 / 239.2 / 243.5 | 4.12 | 1.00× |
+| 1,000 handshakes + close | `pion` 0.3.1 | 775.7 / 770.8 / 781.3 | 3.00 | 0.62× |
+| 1,000 handshakes + close | `pion` 0.3.2 | 785.3 / 782.0 / 792.5 | 2.88 | 0.61× |
+| 1,000 handshakes + close | `noq_proto` | 481.5 / 477.2 / 488.6 | 4.25 | 1.00× |
+
+These connections do not enable the multipath extensions, and 0.3.2 costs them nothing
+measurable: −0.8 % to −3.1 % on the stream and DATAGRAM rows and +1.2 % on handshakes, all
+within a few percent. Pion still trails noq-proto (0.59–0.63×). One profiling round (`pionc run
+--profile=cpu,alloc,rc`, 16 MiB bulk) found no hotspot outside what the v0.3.0 notes describe:
+the remaining allocations per packet are the send-buffer copy, the packet buffer and one copy per
+received packet; with no candidate worth 5 % the speed work stopped there. Within multipath,
+per-path timers are cached when a path is swapped out, PATH_ACK is written straight into the
+packet buffer and a path with nothing due is not visited when sending.
+
 ## QUIC v0.3.0
 
 Final run 2026-12-14 on an otherwise idle VM (Intel Xeon @ 2.00 GHz, 2 vCPUs, one-minute load
@@ -5318,6 +5351,28 @@ Linux x86_64 (Intel Xeon @ 2.20 GHz, 12 vCPU, idle VM), `rustc 1.100.0 (0ef1bc38
 | `portmapper`: 100k PCP MAP + 100k NAT-PMP exchanges, 25k SSDP + SOAP build/parse | 335.946 | 602.780 | 337.021 / 608.897 | 3359.46 / 6027.80 | 2.12 / 2.25 MiB | 1.79x (ahead) |
 
 `iroh_relay` stays 7% behind: zeroed frame buffers and per-frame view and event objects cost more than Rust's `BytesMut` and `Bytes` slicing. `portmapper` is ahead on the mixed binary + XML workload (the split per part was not measured).
+
+## `iroh_endpoint` v0.3.0
+
+Same VM and run as QUIC v0.3.2 above (1 warmup, 9 strictly interleaved rounds, stdout SHA-256
+identical across the three implementations: `c363c976…` and `e93724d7…` for `endpoint`,
+`805c399d…` `demux`, `a7f03f53…` `mesh`); `python3 packages/iroh_endpoint/bench/bench_compare.py`
+workloads, 0.2.1 and 0.3.0 built in the same run.
+
+| Workload | 0.2.1 median (ms) | 0.3.0 median (ms) | Rust median (ms) | 0.2.1 vs Rust | 0.3.0 vs Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `endpoint` 32 MiB each way + 20,000 DATAGRAMs | 629.6 | 707.3 | 222.6 | 0.35× | 0.31× |
+| `endpoint` 64 MiB each way + 20,000 DATAGRAMs | 1,111.5 | 1,272.4 | 393.5 | 0.35× | 0.31× |
+| `demux` 20M datagrams | 265.1 | 242.3 | 99.9 | 0.38× | 0.41× |
+| `mesh` 2,000 rounds | 752.9 | 747.4 | 604.9 | 0.80× | 0.81× |
+
+Peak RSS: `endpoint` 5.68 → 6.12 / 6.27 MiB (Rust 15.5 MiB), `demux` 6.00 → 6.12 MiB, `mesh`
+4.00 MiB both. `endpoint` is 12–14 % slower in 0.3.0 because the workload itself changed: both
+Pion endpoints negotiate multipath by default, so the connection keeps its relay path open as a
+validated backup next to the direct path (keep-alives, a second set of path state and timers)
+instead of migrating to the direct path, while the Rust baseline (two `noq-proto` endpoints)
+still migrates a single path. `demux` and `mesh` do not touch QUIC; their differences are run to
+run variation of the shared code.
 
 ## `iroh_endpoint` v0.2.1
 

@@ -1,0 +1,347 @@
+///| WS-relay multipath session: two endpoints behind `iroh_relay::RelayClient`s talk to an
+///| in-memory `iroh_relay::RelayServer`, every relay frame carried in RFC 6455 WebSocket binary
+///| frames (`websocket`: masked from the clients, unmasked from the server) exactly as a browser
+///| `WebSocket` would carry it. Disco is off (iroh 1.x behaviour): the connection dials by
+///| endpoint id and relay URL only, runs on the relay path while UDP is blocked, opens a direct
+///| path through NAT traversal inside multipath QUIC once UDP works, falls back to the relay
+///| when UDP dies, and also opens a custom transport path. Only the Sans-IO frame and path codec
+///| path is exercised: the host adapter (browser WebSocket, UDP) is this in-memory network.
+import "crypto"
+import "iroh_endpoint"
+import "iroh_relay"
+import "netaddr"
+import "websocket"
+
+let ws_relay_url : String = "https://relay.ws-smoke./"
+
+let ws_custom_transport : UInt64 = 42UL
+
+struct WsNet {
+  eps : Array[iroh_endpoint::IrohEndpoint]
+  clients : Array[iroh_relay::RelayClient]
+  server : iroh_relay::RelayServer
+  /// WebSocket decoders: what the server reads from client i, what client i reads.
+  at_server : Array[websocket::Decoder]
+  at_client : Array[websocket::Decoder]
+  addrs : Array[netaddr::SocketAddr]
+  custom : Array[iroh_endpoint::CustomAddr]
+  log : StringBuilder
+  received : Array[StringBuilder]
+  mut now : Int64
+  mut udp_open : Bool
+  mut udp : Int
+  mut ws_frames : Int
+  mut ws_bytes : Int
+  mut custom_sent : Int
+  mut connected : Array[UInt64]
+  mut mask : UInt
+}
+
+fn WsNet::index_of_addr(self : WsNet, a : netaddr::SocketAddr) -> Int {
+  for i in 0..<self.addrs.length() {
+    if self.addrs[i].to_string() == a.to_string() {
+      return i
+    }
+  }
+  -1
+}
+
+fn WsNet::next_mask(self : WsNet) -> UInt {
+  self.mask = self.mask * 1103515245U + 12345U
+  self.mask
+}
+
+///| Moves relay frames through WebSocket framing in both directions; returns whether anything moved.
+fn WsNet::pump_ws(self : WsNet) -> Bool {
+  let mut moved = false
+  for i in 0..<self.clients.length() {
+    while true {
+      match self.clients[i].poll_transmit() {
+        Some(f) => {
+          moved = true
+          let wire = websocket::encode_message(websocket::Message::Binary(f.to_bytes()), Some(self.next_mask()))
+          self.ws_frames = self.ws_frames + 1
+          self.ws_bytes = self.ws_bytes + wire.length()
+          self.at_server[i].feed(wire)
+          while true {
+            match self.at_server[i].next_message() {
+              Ok(Some(websocket::Message::Binary(b))) => {
+                let _ = self.server.handle_message(self.now / 1000L, i, b.take_imm())
+              }
+              Ok(Some(_)) => ()
+              Ok(None) => break
+              Err(_) => {
+                self.log.write_string("ws decode error at server\n")
+                break
+              }
+            }
+          }
+        }
+        None => break
+      }
+    }
+    while true {
+      match self.server.poll_transmit(self.now / 1000L, i) {
+        Some(f) => {
+          moved = true
+          let wire = websocket::encode_message(websocket::Message::Binary(f.to_bytes()), None)
+          self.ws_frames = self.ws_frames + 1
+          self.ws_bytes = self.ws_bytes + wire.length()
+          self.at_client[i].feed(wire)
+          while true {
+            match self.at_client[i].next_message() {
+              Ok(Some(websocket::Message::Binary(b))) => {
+                let _ = self.clients[i].handle_message(self.now / 1000L, b.take_imm())
+              }
+              Ok(Some(_)) => ()
+              Ok(None) => break
+              Err(_) => {
+                self.log.write_string("ws decode error at client\n")
+                break
+              }
+            }
+          }
+        }
+        None => break
+      }
+    }
+    while true {
+      match self.clients[i].poll_event() {
+        Some(ev) => {
+          moved = true
+          match ev {
+            iroh_relay::ClientEvent::Connected => self.log.write_string("relay ready " + i.to_string() + "\n")
+            _ => ()
+          }
+          self.eps[i].handle_relay(self.now, ws_relay_url, ev)
+        }
+        None => break
+      }
+    }
+  }
+  moved
+}
+
+fn WsNet::pump(self : WsNet) -> Unit {
+  let mut rounds = 0
+  while rounds < 20000 {
+    rounds = rounds + 1
+    let mut moved = self.pump_ws()
+    for i in 0..<self.eps.length() {
+      while true {
+        match self.eps[i].poll_output() {
+          Some(iroh_endpoint::Output::Udp(dst, ecn, data)) => {
+            self.udp = self.udp + 1
+            let j = self.index_of_addr(dst)
+            if j >= 0 && self.udp_open {
+              moved = true
+              self.eps[j].handle_udp(self.now, self.addrs[i], ecn, data)
+            }
+          }
+          Some(iroh_endpoint::Output::Relay(_, dst, ecn, data)) => {
+            moved = true
+            let d = iroh_relay::Datagrams::new(iroh_relay::ecn_from_bits(ecn), 0, data.to_imm().as_view())
+            let _ = self.clients[i].send_datagrams(self.now / 1000L, dst, d)
+          }
+          Some(iroh_endpoint::Output::Custom(dst, ecn, data)) => {
+            self.custom_sent = self.custom_sent + 1
+            for j in 0..<self.custom.length() {
+              if self.custom[j].eq(dst) {
+                moved = true
+                self.eps[j].on_custom_datagram(self.now, self.custom[i], ecn, data)
+              }
+            }
+          }
+          Some(iroh_endpoint::Output::Event(e)) => {
+            moved = true
+            match e {
+              iroh_endpoint::Event::Connected(h, _, alpn) => {
+                self.connected[i] = h
+                self.log.write_string("connected " + i.to_string() + " " + alpn + " multipath " + self.eps[i].is_multipath(h).to_string() + "\n")
+              }
+              iroh_endpoint::Event::ConnectionPath(_, p) => self.log.write_string("path " + i.to_string() + " " + p.to_string() + "\n")
+              iroh_endpoint::Event::StreamData(_, _, d, fin) => {
+                self.received[i].write_bytes(d)
+                if fin {
+                  self.log.write_string("fin " + i.to_string() + "\n")
+                }
+              }
+              iroh_endpoint::Event::Datagram(_, d) => self.log.write_string("datagram " + i.to_string() + " " + d.length().to_string() + "\n")
+              iroh_endpoint::Event::Closed(_, code, _) => self.log.write_string("closed " + i.to_string() + " " + code.to_string() + "\n")
+              _ => ()
+            }
+          }
+          None => break
+        }
+      }
+    }
+    if !moved {
+      return
+    }
+  }
+}
+
+fn WsNet::run(self : WsNet, us : Int64) -> Unit {
+  let until = self.now + us
+  self.pump()
+  let mut spins = 0
+  while spins < 200000 {
+    spins = spins + 1
+    let mut next = until
+    for e in self.eps {
+      match e.next_timeout_us() {
+        Some(t) => if t < next { next = t }
+        None => ()
+      }
+    }
+    for c in self.clients {
+      match c.poll_timeout() {
+        Some(ms) => if ms * 1000L < next { next = ms * 1000L }
+        None => ()
+      }
+    }
+    if next > self.now {
+      self.now = next
+    }
+    for e in self.eps {
+      match e.next_timeout_us() {
+        Some(t) => if t <= self.now { e.handle_timeout(self.now) }
+        None => ()
+      }
+    }
+    for c in self.clients {
+      c.handle_timeout(self.now / 1000L)
+    }
+    self.server.handle_timeout(self.now / 1000L)
+    self.pump()
+    if self.now >= until {
+      return
+    }
+  }
+}
+
+fn WsNet::send(self : WsNet, from : Int, h : UInt64, n : Int, salt : Int) -> String {
+  let ep = self.eps[from]
+  let stream = match ep.open_stream(h, true) {
+    Ok(s) => s
+    Err(_) => return "open"
+  }
+  let other = 1 - from
+  self.received[other] = StringBuilder::new()
+  let payload = pattern(n, salt)
+  let mut off = 0
+  let mut spins = 0
+  while off < payload.length() && spins < 2000 {
+    spins = spins + 1
+    match ep.write_stream_slice(h, stream, payload, off, payload.length() - off, true) {
+      Ok(k) => off = off + k
+      Err(_) => return "write"
+    }
+    ep.flush(self.now)
+    self.run(5000L)
+  }
+  self.run(200000L)
+  let got = self.received[other].to_bytes()
+  self.log.write_string("stream " + n.to_string() + " intact " + (got == payload).to_string() + " sha " + crypto::sha256_hex(got).slice(0, 16) + "\n")
+  ""
+}
+
+fn ws_path(net : WsNet, i : Int, h : UInt64) -> String {
+  match net.eps[i].connection_path(h) {
+    Some(p) => p.to_string()
+    None => "none"
+  }
+}
+
+///| The WS-relay multipath session; returns its transcript.
+pub fn ws_relay_session() -> String {
+  let net = WsNet::{
+    eps: [], clients: [], server: iroh_relay::RelayServer::new(iroh_relay::ServerConfig::default(), 5UL), at_server: [], at_client: [], addrs: [],
+    custom: [], log: StringBuilder::new(), received: [], now: 1000000L, udp_open: false, udp: 0, ws_frames: 0, ws_bytes: 0, custom_sent: 0,
+    connected: [0UL, 0UL], mask: 0x1234567U,
+  }
+  for i in 0..<2 {
+    let s = seed(50 + i)
+    let key = match iroh_endpoint::SecretKey::from_seed(s) {
+      Ok(k) => k
+      Err(_) => return "key"
+    }
+    let cfg = iroh_endpoint::EndpointConfig::{
+      ..iroh_endpoint::EndpointConfig::new(key, ["ws-smoke/1"]),
+      relay_url: Some(ws_relay_url),
+      identity_mode: iroh_endpoint::IdentityMode::RawPublicKey,
+      disco: false,
+    }
+    let ep = match iroh_endpoint::IrohEndpoint::new(cfg, Ent::{ seed: seed(150 + i), counter: 0UL }) {
+      Ok(e) => e
+      Err(_) => return "endpoint"
+    }
+    let a = sa("10.1.0." + (i + 1).to_string() + ":" + (9000 + i).to_string())
+    ep.set_local_addrs(net.now, [a])
+    let _ = ep.add_custom_transport(ws_custom_transport)
+    net.eps.push(ep)
+    net.addrs.push(a)
+    net.custom.push(iroh_endpoint::CustomAddr::new(ws_custom_transport, ("peer-" + i.to_string()).to_bytes()))
+    net.received.push(StringBuilder::new())
+    // The relay WebSocket: HTTP upgrade, then the challenge handshake over binary frames.
+    let req = iroh_relay::UpgradeRequest::{ host: "relay.ws-smoke", ws_key: "dGhlIHNhbXBsZSBub25jZQ==", client_auth: None, bearer_token: None, want_udp: false }
+    let raw = match iroh_relay::build_upgrade_request(req) {
+      Ok(b) => b
+      Err(_) => return "upgrade"
+    }
+    let parsed = match iroh_relay::parse_upgrade_request(raw) {
+      Ok(iroh_relay::UpgradeParse::Complete(p)) => p
+      _ => return "upgrade parse"
+    }
+    let challenge = Bytes::new(16)
+    challenge[0] = (i + 3).to_byte()
+    match net.server.accept(net.now / 1000L, i, parsed, challenge, None, None) {
+      Ok(_) => ()
+      Err(_) => return "accept"
+    }
+    match iroh_relay::RelayClient::new(s, parsed.version, iroh_relay::ClientConfig::default(), net.now / 1000L, (i + 1).to_int64().to_uint64()) {
+      Ok(c) => net.clients.push(c)
+      Err(_) => return "relay client"
+    }
+    net.at_server.push(websocket::Decoder::new(websocket::Role::Server, 1 << 20))
+    net.at_client.push(websocket::Decoder::new(websocket::Role::Client, 1 << 20))
+  }
+  net.run(100000L)
+  // 1. Dial by endpoint id and relay URL only; UDP is blocked.
+  let target = iroh_endpoint::EndpointAddr::new(net.eps[1].id()).with_relay(ws_relay_url)
+  let h = match net.eps[0].connect(net.now, target, "ws-smoke/1") {
+    Ok(h) => h
+    Err(_) => return "connect"
+  }
+  net.run(1000000L)
+  let hb = net.connected[1]
+  net.log.write_string("phase relay: " + ws_path(net, 0, h) + "\n")
+  let _ = net.send(0, h, 30000, 1)
+  let _ = net.eps[1].send_datagram(hb, pattern(400, 2))
+  net.eps[1].flush(net.now)
+  net.run(100000L)
+  // 2. UDP opens: NAT traversal inside the connection opens the direct path.
+  net.udp_open = true
+  net.run(8000000L)
+  net.log.write_string("phase direct: " + ws_path(net, 0, h) + " / " + ws_path(net, 1, hb) + "\n")
+  let frames_before = net.ws_frames
+  let _ = net.send(1, hb, 60000, 3)
+  net.log.write_string("ws frames during the direct transfer " + (net.ws_frames - frames_before).to_string() + "\n")
+  // 3. UDP dies: back to the relay without losing the connection.
+  net.udp_open = false
+  net.run(6000000L)
+  net.log.write_string("phase fallback: " + ws_path(net, 0, h) + "\n")
+  let _ = net.send(0, h, 20000, 4)
+  // 4. A custom transport path next to the relay one.
+  match net.eps[0].add_connection_custom_path(net.now, h, net.custom[1]) {
+    Ok(_) => ()
+    Err(e) => net.log.write_string("custom path: " + e.to_string() + "\n")
+  }
+  net.run(2000000L)
+  net.log.write_string("phase custom: " + ws_path(net, 0, h) + "\n")
+  let _ = net.send(0, h, 20000, 5)
+  net.eps[0].close(net.now, h, 3UL, "done")
+  net.run(1000000L)
+  net.log.write_string("ws frames " + net.ws_frames.to_string() + " bytes " + net.ws_bytes.to_string() + " custom datagrams " + net.custom_sent.to_string() + "\n")
+  net.log.to_string()
+}

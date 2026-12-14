@@ -27,7 +27,7 @@ fn QuicConnection::space_send_mtu(self : QuicConnection, index : Int) -> Int {
 }
 
 fn QuicConnection::header_prefix_size(self : QuicConnection, index : Int) -> Int {
-  self.prefix_size_for(index, self.ids.destination.length())
+  self.prefix_size_for(index, self.tx_dst().length())
 }
 
 fn QuicConnection::prefix_size_for(self : QuicConnection, index : Int, dst : Int) -> Int {
@@ -41,14 +41,14 @@ fn QuicConnection::prefix_size_for(self : QuicConnection, index : Int, dst : Int
 ///| Bytes this endpoint may still put on the active path: unlimited except for a server whose
 ///| client address is unvalidated (RFC 9000 §8.1).
 fn QuicConnection::send_room(self : QuicConnection) -> Int {
-  if self.role is Role::Client || self.active.validated { return 65535 }
+  if !self.amplification_limited() { return 65535 }
   let left = self.active.amplification_room() - self.pending_bytes.to_int64()
   if left <= 0L { 0 } else { min_i64(left, 65535L).to_int() }
 }
 
 fn QuicConnection::seal(self : QuicConnection, index : Int, frames : Bytes, pad_to_mtu : Bool) -> Result[Bytes, QuicError] {
   let pad = if index == 0 || pad_to_mtu { min_send_udp_payload_size } else { 0 }
-  self.seal_to(index, frames, pad, self.ids.destination, self.space_send_mtu(index))
+  self.seal_to(index, frames, pad, self.tx_dst(), self.space_send_mtu(index))
 }
 
 ///| Protect one packet to `dst` carrying `frames`, padded to `pad_total` bytes when nonzero
@@ -74,6 +74,7 @@ fn QuicConnection::seal_packet(
   pad_total : Int,
   dst : Bytes,
   limit : Int,
+  ack_path : UInt64 = 0UL,
 ) -> Result[Bytes, QuicError] {
   let space = self.spaces[index]
   let direction = self.keys[index].tx
@@ -127,6 +128,7 @@ fn QuicConnection::seal_packet(
     at = at + raw.length()
   }
   match first {
+    Some(Frame::Ack(a)) => at = if ack_path != 0UL { put_path_ack(mut out, at, ack_path, a) } else { put_frame(mut out, at, Frame::Ack(a))? }
     Some(f) => at = put_frame(mut out, at, f)?
     None => ()
   }
@@ -137,6 +139,7 @@ fn QuicConnection::seal_packet(
       at = put_frame(mut out, at, second)?
     }
   }
+  if index == 2 && self.mp.negotiated { keys.set_path(self.cur_path_id()) }
   keys.seal_in_place(mut out, prefix, pn_len, pn)?
   space.next_pn = pn + 1UL
   direction.packets = direction.packets + 1UL
@@ -258,6 +261,7 @@ fn QuicConnection::packet_wire_size(self : QuicConnection, index : Int, frame : 
 
 ///| Encoded length of a queued transmission's frame.
 fn item_frame_len(item : Transmission) -> Result[Int, QuicError] {
+  if item.ext.length() > 0 { return Ok(item.ext.length()) }
   if item.lazy {
     match item.frame {
       Frame::Stream(sf) => return Ok(lazy_stream_frame_len(sf, item.stream_bytes))
@@ -277,14 +281,19 @@ fn QuicConnection::make_packet(self : QuicConnection, index : Int) -> Result[Opt
   let tx = self.keys[index].tx
   if space.retired || tx.current is None { return Ok(None) }
   let probing = self.probes > 0 && self.probe_space == index
-  let mut peeked = space.peek()
-  while peeked is Some(item) && item.frame is Frame::Stream(_) &&
+  // Multipath: frames bound to this path come first; only the primary path takes the shared queue.
+  let multipath = index == 2 && self.mp.slots.length() > 0
+  let own = if multipath { self.mp_own() } else { self.mp.empty_own }
+  let from_own = own.length() > 0
+  let shared = !multipath || self.mp.data_allowed
+  let mut peeked = if from_own { Some(own[0]) } else if shared { space.peek() } else { None }
+  while !from_own && peeked is Some(item) && item.frame is Frame::Stream(_) &&
   self.item_wire_size(index, item)? > self.space_send_mtu(index) {
     // The path MTU shrank (black hole detection): split the chunk to fit.
     if !space.split_head() { break }
     peeked = space.peek()
   }
-  if peeked is Some(item) && item.frame is Frame::Datagram(_, _) &&
+  if !from_own && peeked is Some(item) && item.frame is Frame::Datagram(_, _) &&
   self.item_wire_size(index, item)? > self.space_send_mtu(index) {
     // The path MTU shrank below a queued DATAGRAM: drop it before it blocks the queue head
     // (it is unreliable anyway).
@@ -328,7 +337,10 @@ fn QuicConnection::make_packet(self : QuicConnection, index : Int) -> Result[Opt
   let mut body_src = self.empty
   let mut body_start = 0
   let mut body_lazy = -1
-  if queued is Some(item) {
+  let mut raw = self.empty
+  if queued is Some(item) && item.ext.length() > 0 {
+    raw = item.ext
+  } else if queued is Some(item) {
     has_body = true
     body = item.frame
     if item.lazy {
@@ -349,10 +361,15 @@ fn QuicConnection::make_packet(self : QuicConnection, index : Int) -> Result[Opt
   if pn_len == 0 { return Err(QuicError::InvalidPacketNumber) }
   let mtu = self.space_send_mtu(index)
   let max_frame_bytes = mtu - self.header_prefix_size(index) - pn_len - aead_tag_length
+  // Paths other than 0 are acknowledged with PATH_ACK, written straight into the packet.
+  let ack_path = if multipath { self.cur_path_id() } else { 0UL }
   if space.history.pending > 0 {
     let exponent = self.local.ack_delay_exponent.to_int64().to_int()
     let ack = space.history.frame(self.now, exponent, index == 2)
-    let len = frame_encoded_len(ack, false)?
+    let len = match ack {
+      Frame::Ack(a) => if ack_path != 0UL { path_ack_len(ack_path, a) } else { frame_encoded_len(ack, false)? }
+      _ => frame_encoded_len(ack, false)?
+    }
     let ack_fits_mtu = len + body_len <= max_frame_bytes
     let ack_fits_cwnd = if probing || queued is None {
       true
@@ -373,11 +390,12 @@ fn QuicConnection::make_packet(self : QuicConnection, index : Int) -> Result[Opt
       padded_response = false
       has_body = false
       body_len = 0
+      raw = self.empty
     }
   }
   let data_len = ack_len + body_len
   if data_len == 0 { return Ok(None) }
-  if self.role is Role::Server && !self.active.validated {
+  if self.amplification_limited() {
     let wire = self.packet_wire_size_for_len(index, padded_response, data_len)?
     if wire > self.send_room() {
       self.amplification_blocked = true
@@ -386,7 +404,7 @@ fn QuicConnection::make_packet(self : QuicConnection, index : Int) -> Result[Opt
   }
   let pn = space.next_pn
   let pad = if index == 0 || padded_response { min_send_udp_payload_size } else { 0 }
-  let packet = self.seal_packet(index, ack_frame, has_body, body, body_src, body_start, body_lazy, self.empty, data_len, pad, self.ids.destination, mtu)?
+  let packet = self.seal_packet(index, ack_frame, has_body, body, body_src, body_start, body_lazy, raw, data_len, pad, self.tx_dst(), mtu, ack_path)?
   // Every packet of a marked datagram counts toward the ten testing packets (P1-5).
   if self.datagram_marked { self.ecn.on_marked_sent() }
   if send_ack {
@@ -394,16 +412,21 @@ fn QuicConnection::make_packet(self : QuicConnection, index : Int) -> Result[Opt
     space.history.deadline = None
   }
   if queued is Some(item) {
-    if item.frame is Frame::Datagram(_, _) {
-      self.streams.datagrams_queued = self.streams.datagrams_queued - 1
+    if from_own {
+      own.remove(0)
+      if item.ext.length() == 0 && multipath { self.mp.slots[self.mp.cur].ping_queued = false }
+    } else {
+      if item.frame is Frame::Datagram(_, _) {
+        self.streams.datagrams_queued = self.streams.datagrams_queued - 1
+      }
+      space.take()
     }
-    space.take()
   }
   let eliciting = queued is Some(_) || probe_ping
   let in_flight = eliciting || index == 0 || pn_len + data_len < 4
   if in_flight {
     let size = packet.length().to_int64()
-    let has_more_data = space.peek() is Some(_)
+    let has_more_data = shared && space.peek() is Some(_)
     let app_in_flight_empty = index == 2 && space.sent.length() == 0
     if app_in_flight_empty {
       self.first_sent_time_us = self.now
@@ -477,7 +500,7 @@ fn QuicConnection::unpaced(self : QuicConnection) -> Bool {
 fn QuicConnection::emit(self : QuicConnection, out : Array[QuicEvent], data : Bytes) -> Unit {
   self.active.sent = self.active.sent + data.length().to_int64()
   self.stat_bytes_sent = self.stat_bytes_sent + data.length().to_int64().to_uint64()
-  if self.explicit_paths || self.datagram_marked {
+  if self.explicit_paths || self.datagram_marked || self.mp.cur != 0 {
     let ecn = if self.datagram_marked { EcnCodepoint::Ect0 } else { EcnCodepoint::NotEct }
     self.push_transmit(out, Transmit::{ path: self.active.addr, ecn: ecn, data: data })
   } else {
@@ -493,12 +516,22 @@ fn QuicConnection::flush(self : QuicConnection, out : Array[QuicEvent]) -> Unit 
     self.retire_space(1)
     out.push(QuicEvent::HandshakeConfirmed)
   }
+  if self.mp_active() {
+    self.flush_multipath(out)
+    return
+  }
+  self.flush_path(out)
+}
+
+///| Send what the current path may send: path validation, then packets of each level coalesced.
+fn QuicConnection::flush_path(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
   if !self.flush_paths(out) { return }
   let mut datagram = self.empty
   let mut last_level = -1
   self.pending_bytes = 0
   self.datagram_marked = self.connected && self.ecn.marking()
-  for i in 0..<3 {
+  let first_level = if self.mp.cur != 0 { 2 } else { 0 }
+  for i in first_level..<3 {
     while !self.closed {
       // Mark per packet: the ECN state can leave Testing mid-flush (P1-5). A datagram carries
       // one IP ECN field, so a change starts a new datagram.

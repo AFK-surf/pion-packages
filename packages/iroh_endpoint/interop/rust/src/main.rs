@@ -14,9 +14,17 @@
 //!              `Endpoint` (RFC 7250 raw public keys both ways), once with X25519MLKEM768 and once
 //!              with X25519 only: 4 MiB stream and DATAGRAM echoes checked by SHA-256.
 //!   iroh-pion  an `iroh` 1.0.3 `Endpoint` dials a Pion endpoint, same checks the other way.
+//!   pion-iroh-relay / iroh-pion-relay
+//!              Multipath QUIC with an unmodified `iroh` 1.0.3 through a real `iroh-relay` 1.5.0
+//!              server: (1) dial with only the endpoint id and the relay URL while UDP is blocked,
+//!              streams and DATAGRAMs through the relay; (2) UDP opens, NAT traversal inside the
+//!              connection (ADD_ADDRESS / REACH_OUT / probes) opens a direct path and data moves
+//!              to it; (3) UDP is black-holed in the middle of a transfer and the connection
+//!              finishes on the relay path without losing a byte (SHA-256 both ways); QUIC
+//!              address discovery reports reach the Pion endpoint.
 //!
 //!   iroh_endpoint_interop --pion <node binary>
-//!       [--scenario pion-pion|pion-noq|noq-pion|pion-iroh|iroh-pion|all]
+//!       [--scenario pion-pion|pion-noq|noq-pion|pion-iroh|iroh-pion|pion-iroh-relay|iroh-pion-relay|all]
 
 // ring's provider is deprecated only for lacking post-quantum key exchange; noq's `ring-ml-kem`
 // adds X25519MLKEM768 to it.
@@ -981,6 +989,337 @@ async fn iroh_pion(bin: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Rust iroh 1.0.3 through a real iroh-relay 1.5.0: relay -> direct -> relay (multipath)
+// ---------------------------------------------------------------------------
+
+/// An in-process `iroh-relay` 1.5.0 server on 127.0.0.1 (plain HTTP, WebSocket at `/relay`).
+async fn relay_server() -> Result<(iroh_relay::server::Server, SocketAddr, String), String> {
+    let mut cfg = iroh_relay::server::ServerConfig::default();
+    cfg.relay = Some(iroh_relay::server::RelayConfig::new("127.0.0.1:0".parse::<SocketAddr>().unwrap()));
+    let server = iroh_relay::server::Server::spawn(cfg).await.map_err(|e| format!("relay server: {e}"))?;
+    let addr = server.http_addr().unwrap();
+    Ok((server, addr, format!("http://{addr}/")))
+}
+
+/// An unmodified `iroh` 1.0.3 endpoint with the local relay as its home relay, UDP on
+/// 127.0.0.1 only and QUIC address discovery reports in both directions.
+async fn iroh_relay_endpoint(seed: &[u8; 32], url: &str) -> Result<iroh::Endpoint, String> {
+    let relay_url: iroh::RelayUrl = url.parse().map_err(|e| format!("relay url: {e}"))?;
+    let transport = iroh::endpoint::QuicTransportConfig::builder()
+        .send_observed_address_reports(true)
+        .receive_observed_address_reports(true)
+        .build();
+    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(iroh::SecretKey::from_bytes(seed))
+        .alpns(vec![ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from(relay_url)))
+        .transport_config(transport)
+        .crypto_provider(provider())
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .map_err(|e| e.to_string())?
+        .bind()
+        .await
+        .map_err(|e| format!("iroh bind: {e}"))?;
+    tokio::time::timeout(Duration::from_secs(20), ep.online()).await.map_err(|_| "iroh never reached the relay".to_string())?;
+    Ok(ep)
+}
+
+/// `(paths, selected path is IP, a validated-looking IP path is open)` of an iroh connection.
+fn iroh_paths(conn: &iroh::endpoint::Connection) -> (usize, bool, bool, String) {
+    let list = conn.paths();
+    let mut ip_selected = false;
+    let mut has_ip = false;
+    let mut desc = Vec::new();
+    for p in list.iter() {
+        if p.is_ip() {
+            has_ip = true;
+            if p.is_selected() {
+                ip_selected = true;
+            }
+        }
+        desc.push(format!(
+            "{}{}{}",
+            if p.is_relay() { "relay" } else if p.is_ip() { "ip" } else { "other" },
+            if p.is_selected() { "*" } else { "" },
+            format!("(rtt {:?})", p.rtt())
+        ));
+    }
+    (list.len(), ip_selected, has_ip, desc.join(" "))
+}
+
+async fn wait_iroh_direct(conn: &iroh::endpoint::Connection, want: bool, secs: u64) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let (_, sel, _, desc) = iroh_paths(conn);
+        if sel == want {
+            return Ok(desc);
+        }
+        if Instant::now() > deadline {
+            return Err(format!("iroh path selection never became {}: {desc}", if want { "direct" } else { "relay" }));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_connpath(node: &Node, from: usize, what: &str, secs: u64) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(l) = node.log()[from..].iter().find(|l| l.starts_with("EV CONNPATH") && l.contains(what)) {
+            return Ok(l.clone());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("{}: no ConnectionPath {what}; tail {:?}", node.name, node.log().iter().rev().take(10).collect::<Vec<_>>()));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn status_lines(node: &Node, handle: &str) -> (String, String) {
+    let before = node.log().len();
+    node.send(format!("STATUS {{now}} {handle}"));
+    for _ in 0..400 {
+        let log = node.log();
+        let paths = log[before..].iter().find(|l| l.starts_with("EV PATHS"));
+        let observed = log[before..].iter().find(|l| l.starts_with("EV OBSERVED"));
+        if let (Some(p), Some(o)) = (paths, observed) {
+            return (p.clone(), o.clone());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    (String::new(), String::new())
+}
+
+/// iroh opens a stream, writes `len` pattern bytes and reads the echo; returns the SHA-256 of
+/// the echo, after `during` ran once the first quarter was written.
+async fn iroh_echo(conn: &iroh::endpoint::Connection, len: usize, salt: usize, cut: Option<&Node>) -> Result<(String, f64), String> {
+    let data = pattern(len, salt);
+    let want = sha_hex(&data);
+    let t0 = Instant::now();
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+    let ctl = cut.map(|n| n.ctl.clone());
+    let writer = tokio::spawn(async move {
+        let quarter = data.len() / 4;
+        send.write_all(&data[..quarter]).await.unwrap();
+        if let Some(c) = ctl {
+            // Black-hole UDP in the middle of the transfer.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            c.send(Ctl::BlockUdp(true)).unwrap();
+        }
+        send.write_all(&data[quarter..]).await.unwrap();
+        send.finish().unwrap();
+    });
+    let back = tokio::time::timeout(Duration::from_secs(90), recv.read_to_end(64 << 20))
+        .await
+        .map_err(|_| "echo timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+    writer.await.unwrap();
+    let got = sha_hex(&back);
+    if got != want || back.len() != len {
+        return Err(format!("stream echo differs: {} bytes, SHA-256 {got}", back.len()));
+    }
+    Ok((got, t0.elapsed().as_secs_f64() * 1000.0))
+}
+
+async fn iroh_datagrams(conn: &iroh::endpoint::Connection, count: u8) -> usize {
+    let mut expected: Vec<String> = Vec::new();
+    for i in 0..count {
+        let mut d = pattern(1000, i as usize + 40);
+        d[0] = i;
+        let _ = conn.send_datagram(d.clone().into());
+        d[0] = 0xee;
+        expected.push(sha_hex(&d));
+    }
+    let mut echoed = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while echoed < count as usize && Instant::now() < deadline {
+        if let Ok(Ok(d)) = tokio::time::timeout(Duration::from_millis(200), conn.read_datagram()).await {
+            if let Some(k) = expected.iter().position(|h| *h == sha_hex(&d)) {
+                expected.remove(k);
+                echoed += 1;
+            }
+        }
+    }
+    echoed
+}
+
+async fn iroh_pion_relay(bin: &str) -> Result<(), String> {
+    let (server, relay_addr, url) = relay_server().await?;
+    println!("iroh-pion-relay: iroh-relay 1.5.0 server at {relay_addr}");
+    let (b, b_ws) = Node::start_with("B", bin, random_seed(), Some(url.clone()), "1 rpk");
+    attach_relay(&b, b_ws.unwrap(), relay_addr).await?;
+    b.wait("relay handshake", 10, |l| l == "EV RELAY_READY").await?;
+    b.ctl.send(Ctl::BlockUdp(true)).unwrap();
+    let rust_seed = random_seed();
+    let ep = iroh_relay_endpoint(&rust_seed, &url).await?;
+    let peer = iroh::PublicKey::from_bytes(&b.id).map_err(|e| e.to_string())?;
+    let relay_url: iroh::RelayUrl = url.parse().unwrap();
+    // Scenario 1: only the endpoint id and the relay URL; UDP to Pion is blocked.
+    let conn = tokio::time::timeout(Duration::from_secs(20), ep.connect(iroh::EndpointAddr::new(peer).with_relay_url(relay_url), ALPN))
+        .await
+        .map_err(|_| "iroh -> Pion dial timed out".to_string())?
+        .map_err(|e| format!("iroh -> Pion handshake: {e}"))?;
+    let cb = b.wait("accepted", 15, |l| l.starts_with("EV CONNECTED")).await?;
+    if !cb.contains(&hex(&endpoint_id(&rust_seed))) || !cb.contains("identity=rpk") {
+        return Err(format!("Pion authenticated the wrong client: {cb}"));
+    }
+    let hb = cb.split(' ').nth(2).unwrap().to_string();
+    let (paths, _) = status_lines(&b, &hb).await;
+    if !paths.contains("multipath=true") || !paths.contains("relay") {
+        return Err(format!("expected a multipath relay connection: {paths}"));
+    }
+    let (sha, ms) = iroh_echo(&conn, 1 << 20, 11, None).await?;
+    let n = iroh_datagrams(&conn, 16).await;
+    let (_, sel, _, desc) = iroh_paths(&conn);
+    if sel {
+        return Err(format!("expected the relay path while UDP is blocked: {desc}"));
+    }
+    println!("  [1 relay] iroh 1.0.3 dialed Pion by id + relay URL only; multipath negotiated; 1 MiB echoed in {ms:.1} ms (SHA-256 {}), {n}/16 DATAGRAM echoes; iroh paths: {desc}", &sha[..16]);
+    if n < 14 {
+        return Err("too few DATAGRAM echoes over the relay".into());
+    }
+    // Scenario 2: UDP opens; iroh starts NAT traversal rounds and opens a direct path.
+    let b_before = b.log().len();
+    b.ctl.send(Ctl::BlockUdp(false)).unwrap();
+    let desc = wait_iroh_direct(&conn, true, 40).await?;
+    let pion_path = wait_connpath(&b, b_before, "direct", 20).await?;
+    let (_, relay0) = stats(&b).await;
+    let (sha, ms) = iroh_echo(&conn, 4 << 20, 12, None).await?;
+    let (_, relay1) = stats(&b).await;
+    let n = iroh_datagrams(&conn, 32).await;
+    let (paths, observed) = status_lines(&b, &hb).await;
+    println!("  [2 direct] NAT traversal opened a direct path: iroh {desc}; Pion {pion_path}");
+    println!("    4 MiB echoed in {ms:.1} ms (SHA-256 {}), relay datagrams +{}, {n}/32 DATAGRAM echoes", &sha[..16], relay1 - relay0);
+    println!("    Pion {paths}");
+    println!("    Pion {observed}");
+    if relay1 - relay0 > 200 {
+        return Err("bulk data still went through the relay".into());
+    }
+    if !observed.contains("127.0.0.1:") {
+        return Err(format!("no QUIC address discovery report from iroh: {observed}"));
+    }
+    // Scenario 3: UDP black-holed in the middle of an 8 MiB echo.
+    let b_before = b.log().len();
+    let (sha, ms) = iroh_echo(&conn, 8 << 20, 13, Some(&b)).await?;
+    let pion_path = wait_connpath(&b, b_before, "relay", 30).await?;
+    let desc = wait_iroh_direct(&conn, false, 40).await?;
+    let n = iroh_datagrams(&conn, 16).await;
+    println!("  [3 fallback] UDP black-holed mid-transfer: 8 MiB echo finished in {ms:.1} ms (SHA-256 {} both ways), Pion {pion_path}; iroh {desc}; {n}/16 DATAGRAM echoes on the relay", &sha[..16]);
+    if n < 14 {
+        return Err("too few DATAGRAM echoes after the fallback".into());
+    }
+    let (sha, ms) = iroh_echo(&conn, 1 << 20, 14, None).await?;
+    println!("    1 MiB echoed on the relay afterwards in {ms:.1} ms (SHA-256 {})", &sha[..16]);
+    conn.close(0u32.into(), b"done");
+    b.wait("close", 10, |l| l.starts_with("EV CLOSED")).await?;
+    b.stop();
+    ep.close().await;
+    server.shutdown().await.map_err(|e| e.to_string())?;
+    println!("iroh-pion-relay: ok");
+    Ok(())
+}
+
+async fn pion_iroh_relay(bin: &str) -> Result<(), String> {
+    let (server, relay_addr, url) = relay_server().await?;
+    println!("pion-iroh-relay: iroh-relay 1.5.0 server at {relay_addr}");
+    let rust_seed = random_seed();
+    let ep = iroh_relay_endpoint(&rust_seed, &url).await?;
+    let rust_id = *ep.id().as_bytes();
+    let accepted: Arc<Mutex<Option<iroh::endpoint::Connection>>> = Arc::new(Mutex::new(None));
+    let acc2 = accepted.clone();
+    let ep2 = ep.clone();
+    tokio::spawn(async move {
+        while let Some(inc) = ep2.accept().await {
+            match inc.await {
+                Ok(conn) => {
+                    *acc2.lock().unwrap() = Some(conn.clone());
+                    spawn_iroh_echo(conn);
+                }
+                Err(e) => eprintln!("iroh accept: {e}"),
+            }
+        }
+    });
+    let (a, a_ws) = Node::start_with("A", bin, random_seed(), Some(url.clone()), "1 rpk");
+    attach_relay(&a, a_ws.unwrap(), relay_addr).await?;
+    a.wait("relay handshake", 10, |l| l == "EV RELAY_READY").await?;
+    a.ctl.send(Ctl::BlockUdp(true)).unwrap();
+    // Scenario 1: dial with only the endpoint id and the relay URL; UDP blocked.
+    a.send(format!("CONNECT {{now}} {} {url} -", hex(&rust_id)));
+    let ha = a.wait("HANDLE", 10, |l| l.starts_with("HANDLE ")).await?[7..].to_string();
+    let ca = a.wait("connected", 20, |l| l.starts_with("EV CONNECTED") || l.starts_with("EV FAILED")).await?;
+    if !ca.starts_with("EV CONNECTED") || !ca.contains(&hex(&rust_id)) || !ca.contains("identity=rpk") {
+        return Err(format!("Pion -> iroh over the relay: {ca}"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while accepted.lock().unwrap().is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let conn = accepted.lock().unwrap().clone().ok_or("iroh accepted nothing")?;
+    if *conn.remote_id().as_bytes() != a.id {
+        return Err("iroh authenticated the wrong Pion endpoint".into());
+    }
+    let (paths, _) = status_lines(&a, &ha).await;
+    if !paths.contains("multipath=true") {
+        return Err(format!("multipath not negotiated: {paths}"));
+    }
+    let ms = echo_stream(&a, &ha, 1 << 20, 15, 30).await?;
+    let n = echo_datagrams(&a, &ha, 16, 900, 14).await?;
+    println!("  [1 relay] Pion dialed iroh 1.0.3 by id + relay URL only; multipath negotiated; 1 MiB echoed in {ms:.1} ms (SHA-256 {}), {n}/16 DATAGRAM echoes; {paths}", &sha_hex(&pattern(1 << 20, 15))[..16]);
+    // Scenario 2: UDP opens; Pion runs NAT traversal rounds and opens the direct path.
+    let a_before = a.log().len();
+    a.ctl.send(Ctl::BlockUdp(false)).unwrap();
+    let pion_path = wait_connpath(&a, a_before, "direct", 40).await?;
+    let desc = wait_iroh_direct(&conn, true, 30).await?;
+    let (_, relay0) = stats(&a).await;
+    let ms = echo_stream(&a, &ha, 4 << 20, 16, 60).await?;
+    let (_, relay1) = stats(&a).await;
+    let n = echo_datagrams(&a, &ha, 32, 1000, 30).await?;
+    let (paths, observed) = status_lines(&a, &ha).await;
+    println!("  [2 direct] NAT traversal opened a direct path: Pion {pion_path}; iroh {desc}");
+    println!("    4 MiB echoed in {ms:.1} ms (SHA-256 {}), relay datagrams +{}, {n}/32 DATAGRAM echoes", &sha_hex(&pattern(4 << 20, 16))[..16], relay1 - relay0);
+    println!("    Pion {paths}");
+    println!("    Pion {observed}");
+    if relay1 - relay0 > 200 {
+        return Err("bulk data still went through the relay".into());
+    }
+    if !observed.contains("127.0.0.1:") {
+        return Err(format!("no QUIC address discovery report from iroh: {observed}"));
+    }
+    // Scenario 3: UDP black-holed while an 8 MiB echo is in flight.
+    let a_before = a.log().len();
+    let t0 = Instant::now();
+    a.send(format!("SEND {{now}} {ha} {} 17", 8 << 20));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    a.ctl.send(Ctl::BlockUdp(true)).unwrap();
+    let want = sha_hex(&pattern(8 << 20, 17));
+    let tail = format!("{} {want}", 8 << 20);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        if a.log()[a_before..].iter().any(|l| l.starts_with(&format!("EV STREAM {ha} ")) && l.ends_with(&tail)) {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("8 MiB echo did not finish after the cut; tail {:?}", a.log().iter().rev().take(10).collect::<Vec<_>>()));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let pion_path = wait_connpath(&a, a_before, "relay", 30).await?;
+    let desc = wait_iroh_direct(&conn, false, 40).await?;
+    let n = echo_datagrams(&a, &ha, 16, 900, 14).await?;
+    println!("  [3 fallback] UDP black-holed mid-transfer: 8 MiB echo finished in {ms:.1} ms (SHA-256 {} both ways), Pion {pion_path}; iroh {desc}; {n}/16 DATAGRAM echoes on the relay", &want[..16]);
+    let ms = echo_stream(&a, &ha, 1 << 20, 18, 30).await?;
+    println!("    1 MiB echoed on the relay afterwards in {ms:.1} ms");
+    a.send(format!("CLOSE {{now}} {ha} 0"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a.stop();
+    ep.close().await;
+    server.shutdown().await.map_err(|e| e.to_string())?;
+    println!("pion-iroh-relay: ok");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -1002,7 +1341,7 @@ async fn main() {
         i += 1;
     }
     let mut failed = false;
-    for s in ["pion-pion", "pion-noq", "noq-pion", "pion-iroh", "iroh-pion"] {
+    for s in ["pion-pion", "pion-noq", "noq-pion", "pion-iroh", "iroh-pion", "pion-iroh-relay", "iroh-pion-relay"] {
         if scenario != "all" && scenario != s {
             continue;
         }
@@ -1011,7 +1350,9 @@ async fn main() {
             "pion-noq" => pion_noq(&bin).await,
             "noq-pion" => noq_pion(&bin).await,
             "pion-iroh" => pion_iroh(&bin).await,
-            _ => iroh_pion(&bin).await,
+            "iroh-pion" => iroh_pion(&bin).await,
+            "pion-iroh-relay" => pion_iroh_relay(&bin).await,
+            _ => iroh_pion_relay(&bin).await,
         };
         if let Err(e) = r {
             eprintln!("{s}: FAILED: {e}");

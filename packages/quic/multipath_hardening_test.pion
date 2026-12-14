@@ -1,0 +1,258 @@
+///| Adversarial regressions for the multipath engine (in-memory harness of
+///| `noq_proto_port_test.pion`): unauthenticated packets on a new path, amplification, silent
+///| paths kept alive by forgeries, PTO on a backup path, per-path CID retirement, key update
+///| across paths, path-bound frames, NAT traversal round limits and long-lived path churn.
+
+///| The first unused CID the peer `conn` holds for `path`, or empty.
+fn hd_peer_cid(conn : QuicConnection, path : UInt64) -> Bytes {
+  for id in conn.mp.peer_ids {
+    if id.path == path && !id.used { return id.value }
+  }
+  Bytes::new(0)
+}
+
+///| A short-header packet of `n` bytes to `dcid` with junk after it.
+fn hd_forged(dcid : Bytes, n : Int, salt : Int) -> Bytes {
+  let p = Bytes::new(n)
+  p[0] = (0x41).to_byte()
+  dcid.blit_to(p, 0, 1, dcid.length())
+  for i in (1 + dcid.length())..<n { p[i] = ((i * 13 + salt) & 0xff).to_byte() }
+  p
+}
+
+fn hd_sent(net : MpNet, local : String) -> Int {
+  mp_sent(net, local)
+}
+
+test "hardening: forged 1-RTT packets on a new path create no path and get no answer (server)" {
+  let net = mp_net(3UL, 40)
+  net.start()
+  let cid = hd_peer_cid(net.conn(), 2UL)
+  debug_assert(cid.length() == 8, "client holds a server CID for path 2")
+  let before = net.server().mp.slots.length()
+  for n in [20, 400, 1200] {
+    net.take_server(net.ep.receive(hd_forged(cid, n, n), PathAddr::new(qhx(mp_server_1), qhx(mp_client_3)), EcnCodepoint::NotEct, net.now))
+  }
+  net.run(2000L)
+  debug_assert(net.server().mp.slots.length() == before, "no tentative path survives")
+  debug_assert(hd_sent(net, mp_client_3) == 0, "nothing sent to the forged address")
+  debug_assert(net.conn().is_connected() && net.server().paths().length() == 1, "connection intact")
+}
+
+test "hardening: forged packets to a client path CID from a new address get no 60x answer" {
+  let net = mp_net(3UL, 41)
+  net.start()
+  let cid = hd_peer_cid(net.server(), 2UL)
+  debug_assert(cid.length() == 8, "server holds a client CID for path 2")
+  let before = net.conn().mp.slots.length()
+  net.take_client(net.client.receive_with_meta(hd_forged(cid, 20, 1), PathAddr::new(qhx(mp_client_1), qhx(mp_server_2)), EcnCodepoint::NotEct, net.now))
+  let mut to_forger = 0
+  for w in net.to_server {
+    if bytes_equal(w.dst, qhx(mp_server_2)) { to_forger = to_forger + w.data.length() }
+  }
+  debug_assert(to_forger == 0, "no PATH_CHALLENGE in reply to 20 forged bytes")
+  debug_assert(net.conn().mp.slots.length() == before, "no path created")
+}
+
+test "hardening: an incoming client-side path obeys 3x anti-amplification until validated" {
+  let net = mp_net(3UL, 42)
+  net.start()
+  // The server opens a path towards the client; the client must not answer with more than 3x.
+  let srv = net.server()
+  match srv.open_path_us(PathAddr::new(qhx(mp_server_2), qhx(mp_client_1)), PathStatus::Available, net.now * 1000L) {
+    Ok(_) => ()
+    Err(_) => panic("server open_path")
+  }
+  net.take_server(net.ep.poll_connection(net.handle, net.now))
+  let mut challenge = 0
+  let up = net.to_client
+  net.to_client = []
+  for w in up {
+    if bytes_equal(w.src, qhx(mp_server_2)) {
+      challenge = challenge + w.data.length()
+      // Deliver a truncated copy: the client sees few bytes from the new path.
+      net.take_client(net.client.receive_with_meta(w.data, PathAddr::new(qhx(mp_client_1), qhx(mp_server_2)), EcnCodepoint::NotEct, net.now))
+    }
+  }
+  let mut back = 0
+  for w in net.to_server {
+    if bytes_equal(w.dst, qhx(mp_server_2)) { back = back + w.data.length() }
+  }
+  debug_assert(challenge > 0, "server sent its challenge")
+  debug_assert(back <= 3 * challenge, "client reply within 3x of what the path brought")
+}
+
+test "hardening: forged packets on a black-holed path do not keep it alive" {
+  let ext = TransportExtensions::{ ..mp_client_ext(3UL), path_idle_timeout_us: 3000000L, path_keep_alive_us: 1000000L }
+  // Only the client may abandon the path: the server has no path idle timeout.
+  let net = mp_net_with(ext, TransportExtensions::{ ..ext, path_idle_timeout_us: 0L }, 43)
+  net.start()
+  let _ = mp_open(net, mp_client_2, PathStatus::Available)
+  net.run(300L)
+  let _ = net.conn().set_path_status(0UL, PathStatus::Backup)
+  net.kick()
+  net.holes = [qhx(mp_client_2)]
+  // The client's path 1 CID as the server sees it (the server sends to it).
+  let cid = net.server().mp.slots[1].dcid
+  let mut t = 0
+  while t < 6000 {
+    // Garbage that looks like path 1 traffic arrives every 100 ms.
+    net.take_client(net.client.receive_with_meta(hd_forged(cid, 60, t), PathAddr::new(qhx(mp_client_2), qhx(mp_server_1)), EcnCodepoint::NotEct, net.now))
+    net.run(100L)
+    t = t + 100
+  }
+  debug_assert(mp_abandoned(net.client_events, 1UL), "the client abandoned the dead path despite the forgeries")
+  debug_assert(net.conn().is_connected(), "connection alive on path 0")
+}
+
+test "hardening: a backup path with a lost packet sends PTO probes" {
+  let ext = TransportExtensions::{ ..mp_client_ext(3UL), path_keep_alive_us: 0L, path_idle_timeout_us: 0L }
+  let net = mp_net_with(ext, ext, 44)
+  net.start()
+  let _ = mp_open(net, mp_client_2, PathStatus::Backup)
+  net.run(300L)
+  net.holes = [qhx(mp_client_2)]
+  // One ack-eliciting frame bound to path 1 (an address report) is lost.
+  net.conn().mp.slots[1].report_pending = true
+  let mut sent = 0
+  let mut t = 0
+  while t < 3000 {
+    net.take_client(net.client.poll(net.now))
+    for w in net.to_server {
+      if bytes_equal(w.src, qhx(mp_client_2)) { sent = sent + 1 }
+    }
+    net.flush()
+    net.tick(50L)
+    t = t + 50
+  }
+  debug_assert(sent >= 3, "PTO probes follow the lost packet on the backup path")
+}
+
+test "hardening: PATH_NEW_CONNECTION_ID retire_prior_to retires older CIDs of that path" {
+  let net = mp_net(3UL, 45)
+  net.start()
+  let conn = net.conn()
+  let _ = mp_open(net, mp_client_2, PathStatus::Available)
+  net.run(300L)
+  let old = conn.mp.slots[1].dcid
+  // The server issues a further CID for path 1 and asks for the older ones back.
+  let srv = net.server()
+  let fresh = qhx("a1a2a3a4a5a6a7a8")
+  let seq = match srv.add_path_connection_id(1UL, fresh, qhx("101112131415161718191a1b1c1d1e1f")) {
+    Ok(n) => n
+    Err(_) => panic("server CID")
+  }
+  net.ep.routes.set(net.ep.cid_key(fresh), net.handle)
+  let frame = NewConnectionIdFrame::{
+    sequence_number: seq, retire_prior_to: seq, connection_id: fresh,
+    stateless_reset_token: qhx("101112131415161718191a1b1c1d1e1f"),
+  }
+  debug_assert(conn.mp_new_peer_id(1UL, frame) is Ok(_), "accepted")
+  for id in conn.mp.peer_ids {
+    debug_assert(id.path != 1UL || id.sequence >= seq, "nothing below the floor remains")
+  }
+  debug_assert(!bytes_equal(conn.mp.slots[1].dcid, old), "the path moved off its retired CID")
+  let mut retires = 0
+  for t in conn.spaces[2].pending {
+    if t.ext.length() > 2 && (t.ext[0].to_int() & 0xff) == 0x7e && (t.ext[1].to_int() & 0xff) == 0x79 { retires = retires + 1 }
+  }
+  debug_assert(retires >= 1, "PATH_RETIRE_CONNECTION_ID queued")
+  net.kick()
+  net.run(300L)
+  debug_assert(conn.is_connected(), "connected")
+}
+
+test "hardening: a repeated PATH_RETIRE_CONNECTION_ID asks for one replacement only" {
+  let net = mp_net(3UL, 46)
+  net.start()
+  let srv = net.server()
+  let mut seq_id : Option[(UInt64, Bytes)] = None
+  for id in srv.mp.local_ids {
+    if id.path == 1UL && seq_id is None { seq_id = Some((id.sequence, id.value)) }
+  }
+  let (seq, _) = match seq_id { Some(v) => v; None => panic("server CID for path 1") }
+  let out : Array[QuicEvent] = []
+  debug_assert(srv.mp_retire_local_id(1UL, seq, Bytes::new(0), out) is Ok(_), "first retire")
+  debug_assert(srv.mp_retire_local_id(1UL, seq, Bytes::new(0), out) is Ok(_), "repeat")
+  let mut needed = 0
+  for e in out {
+    if e is QuicEvent::Path(PathEvent::IdsNeeded(_, _)) { needed = needed + 1 }
+  }
+  debug_assert(needed == 1, "one replacement")
+}
+
+test "hardening: a key update keeps the old-phase packet numbers of every path" {
+  let net = mp_net(3UL, 47)
+  net.start()
+  let _ = mp_open(net, mp_client_2, PathStatus::Available)
+  net.run(500L)
+  let conn = net.conn()
+  conn.mp_on_rx_rotate()
+  for i in 0..<conn.mp.slots.length() {
+    if i != conn.mp.cur {
+      let slot = conn.mp.slots[i]
+      match (slot.s_rx_previous_highest, slot.s_history.largest()) {
+        (Some(a), Some(b)) => debug_assert(a == b, "previous phase highest is the path's largest packet")
+        (None, None) => ()
+        _ => panic("previous phase highest lost")
+      }
+    }
+  }
+}
+
+test "hardening: OBSERVED_ADDRESS of an abandoned path is never resent elsewhere" {
+  let net = mp_net(3UL, 48)
+  net.start()
+  let _ = mp_open(net, mp_client_2, PathStatus::Available)
+  net.run(300L)
+  let conn = net.conn()
+  conn.mp.slots[1].report_pending = true
+  conn.use_slot(1)
+  let _ = conn.mp_own()
+  conn.use_slot(0)
+  let out : Array[QuicEvent] = []
+  conn.abandon_slot(1, 0UL, out)
+  for t in conn.spaces[2].pending {
+    let observed = t.ext.length() > 4 && (t.ext[0].to_int() & 0xff) == 0x80 && (t.ext[1].to_int() & 0xff) == 0x9f && (t.ext[2].to_int() & 0xff) == 0x81
+    debug_assert(!observed, "no OBSERVED_ADDRESS moved to the shared queue")
+  }
+}
+
+test "hardening: REACH_OUT rounds are rate limited and bounded" {
+  let net = mp_net(3UL, 49)
+  net.start()
+  let srv = net.server()
+  let out : Array[QuicEvent] = []
+  for i in 0..<20 {
+    let a = IpPort::{ ip: qhx("0a000001"), port: 1000 + i }
+    let _ = srv.handle_ext_frame(2, Bytes::new(0), ExtensionFrame::ReachOut(1UL, a), out)
+  }
+  debug_assert(srv.mp.probes.length() <= 8, "at most 8 addresses a round")
+  let _ = srv.handle_ext_frame(2, Bytes::new(0), ExtensionFrame::ReachOut(2UL, IpPort::{ ip: qhx("0a000002"), port: 9 }), out)
+  debug_assert(srv.mp.peer_round == 1UL, "a new round within a second is ignored")
+  net.run(1500L)
+  let _ = srv.handle_ext_frame(2, Bytes::new(0), ExtensionFrame::ReachOut(3UL, IpPort::{ ip: qhx("0a000003"), port: 9 }), out)
+  debug_assert(srv.mp.peer_round == 3UL && srv.mp.probes.length() == 1, "a later round is accepted")
+}
+
+test "hardening: more than 64 abandoned paths keep path IDs and CIDs coming" {
+  let net = mp_net(1UL, 50)
+  net.start()
+  let locals = [mp_client_2, mp_client_3]
+  let mut opened = 0
+  for i in 0..<70 {
+    match net.conn().open_path_us(PathAddr::new(qhx(locals[i % 2]), qhx(mp_server_1)), PathStatus::Backup, net.now * 1000L) {
+      Ok(id) => {
+        net.kick()
+        net.run(150L)
+        if mp_opened(net.client_events, id) { opened = opened + 1 }
+        let _ = net.conn().close_path(id, 0UL)
+        net.kick()
+        net.run(150L)
+      }
+      Err(_) => net.run(200L)
+    }
+  }
+  debug_assert(opened >= 66, "paths keep opening after 64 abandons")
+  debug_assert(net.conn().is_connected(), "connected")
+}

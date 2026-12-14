@@ -3,9 +3,11 @@
 A pure Pion, I/O-free peer-to-peer endpoint in the shape of [iroh](https://github.com/n0-computer/iroh)'s
 `Endpoint` and magicsock: an Ed25519 endpoint id, QUIC connections authenticated in both
 directions by RFC 7250 raw public keys (iroh 1.x) or self-signed Ed25519 certificates, one UDP socket shared by QUIC, Disco and STUN, any number
-of relays, Disco hole punching with an upgrade from the relay to the best direct UDP path, QUIC
-connection migration, NAT rebinding and network-change recovery, address discovery glue (mDNS, a
-Mainline DHT announcement, port mapping) and a source-routed circuit mesh router. No `World`, no
+of relays, multipath QUIC (iroh 1.x) that keeps relay, direct UDP and custom transport paths in one
+connection with NAT traversal and QUIC address discovery inside it, Disco hole punching and QUIC
+connection migration with peers without multipath, NAT rebinding and network-change recovery,
+address discovery glue (mDNS, a Mainline DHT announcement, port mapping) and a source-routed circuit
+mesh router. No `World`, no
 sockets, no clocks: the caller moves datagrams and passes a monotonic microsecond clock. Native and
 Wasm32 give byte-identical results.
 
@@ -34,9 +36,10 @@ the 0.1.0 handshake. Either way the peer's key must be the expected endpoint id 
 or `verify_certificate`) and CertificateVerify must verify with it (strict Ed25519).
 `peer_identity_mode(handle)` reports which one the peer used.
 
-iroh 1.x moved NAT traversal into multipath QUIC and no longer speaks Disco: with an iroh 1.x peer
-the connection runs on the direct address it was dialed or accepted on (Disco path upgrades and the
-relay path are only available between endpoints of this package).
+iroh 1.x moved NAT traversal into multipath QUIC and no longer speaks Disco. Since 0.3.0 the
+endpoint does the same (see "Multipath"), so an unmodified iroh 1.0.3 peer reached through a relay
+gets a direct path and falls back to the relay; Disco keeps working between endpoints of this
+package and with peers that do not negotiate multipath.
 
 ## Endpoint
 
@@ -115,6 +118,47 @@ ep.flush(now_us)                                                  // after queui
   in the configuration give the reflexive address. `addr()` and `Event::LocalAddrs` give what to
   announce.
 
+## Multipath
+
+`EndpointConfig` enables Multipath QUIC, QUIC address discovery and NAT traversal by default
+(`multipath`, `max_paths` 16, `address_discovery`; `quic::TransportExtensions` from
+`EndpointConfig::extensions()`), and checks its timers: `path_keep_alive_ms` (default 1000,
+100..=60000), `path_idle_timeout_ms` (3000, above the keep-alive and at most 600000) and
+`connection_idle_timeout_ms` (30000, 1000..=3600000 and at least the path idle timeout; for
+example 600000 for long-lived connections). With a peer that negotiates multipath
+(`is_multipath(handle)`):
+
+- The dialing side opens paths next to the one it dialed on: to every direct address it knows,
+  to the peer's relay and to its custom transport addresses, and runs NAT traversal rounds
+  (REACH_OUT with our candidates and probes of the addresses the peer advertised) when the
+  connection starts, when the peer advertises an address, when our candidates change and every
+  `holepunch_interval_ms` (5000) while no direct path works. The accepting side advertises its
+  candidates (bound, STUN, port-mapped and QUIC-observed addresses) with ADD_ADDRESS.
+- Both sides mark the best validated path available — the lowest-RTT direct path, else a custom
+  transport, else the relay — and the others backup; QUIC sends on the available path and moves
+  to a backup path as soon as it fails, so streams and DATAGRAMs continue across the switch.
+  `Event::ConnectionPath` reports the path data goes on, `connection_path(handle)` returns it and
+  `connection_paths(handle)` lists every path (kind, validated, status, RTT). A dead path is
+  abandoned after the path idle timeout; the relay stays as the fallback.
+- QUIC address discovery reports (`OBSERVED_ADDRESS`, UDP paths only) become local candidates
+  (`AddrSource::Qad`, at most 4, never replacing manual addresses): `observed_addrs()`,
+  `local_candidates()` and `Event::LocalAddrs`. Addresses the peer advertises in the connection
+  are kept per peer as `AddrSource::Nat`.
+- `disco: false` turns Disco off entirely (the behaviour of iroh 1.x).
+
+### Custom transports
+
+A host can carry QUIC over any datagram transport it provides (a mesh link, Bluetooth, an
+in-process channel): `add_custom_transport(transport_id)` registers it (at most
+`Limits.max_custom_transports`, 8), `EndpointAddr::with_custom_addrs([CustomAddr::new(id, addr)])`
+names a peer on it (opaque addresses of at most `max_custom_addr_len` = 255 bytes),
+`Output::Custom(addr, ecn, payload)` sends on it and `on_custom_datagram(now_us, src, ecn,
+payload)` receives from it; `PathKind::Custom(addr)` is such a path. A dial may start on a custom
+path, and on a multipath connection custom paths run next to relay and direct paths
+(`add_connection_custom_path` adds one later): a connection dialed over a custom transport moves
+to a direct UDP path once NAT traversal finds one and back to the custom transport when it dies.
+Datagrams from unregistered transports or with oversized addresses are counted as invalid.
+
 ## Circuit mesh router
 
 `CircuitRouter` is a sans-IO source-routed mesh over authenticated neighbor links: a bounded
@@ -137,12 +181,14 @@ unsolicited Disco messages (64, expired after 60 s of silence), direct addresses
 connections (1024), accepted handshakes in progress (128; more are closed with `CONNECTION_CLOSE`),
 relays (16) and their URL length (512), STUN transactions (8), queued outputs (65536; extra sends
 are dropped and counted, events never are) and Disco messages from senders we did not add (64 per second, every message,
-also after the first ping created state: each costs a box open and may cost a pong). Malformed input of any kind is counted and dropped,
+also after the first ping created state: each costs a box open and may cost a pong), custom transports (8)
+with addresses of at most 255 bytes, QUIC-observed addresses (4) and paths a dial waits to open (16);
+QUIC bounds paths, connection IDs per path and NAT traversal addresses itself. Malformed input of any kind is counted and dropped,
 never a panic. No top-level state is mutable: every value is `Send` (`thread_smoke`).
 
 ## Tests
 
-85 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
+97 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
 
 - `key_test.pion`: public keys, X25519 scalars, Montgomery forms and signatures of three seeds
   produced by `ed25519-dalek` 2.2; the `iroh::tls::name` snapshot and round trip; refused names,
@@ -166,6 +212,15 @@ never a panic. No top-level state is mutable: every value is `Send` (`thread_smo
   Relay -> Direct upgrade with QUIC migration, relay-only Disco, fallback to the relay and back,
   NAT rebinding, network change, wrong certificate, unknown ALPN, close, announcements, discovery
   sources, port mapping, two concurrent dials, dialing by id with registered addresses.
+- `multipath_test.pion`: multipath between two endpoints with Disco off (as iroh 1.x): negotiation;
+  relay first, then NAT traversal opens a direct path that takes the data while the relay only
+  keeps alive; the direct path dies mid-transfer (both directions intact, no reconnect) and comes
+  back; known direct addresses opening a path once UDP works; a direct dial keeping the relay as
+  a validated backup and failing over to it; QUIC address discovery reporting the NAT mapping as
+  a candidate; a custom transport dial upgraded to direct UDP and falling back to the custom
+  transport; custom transport limits and encoding (a custom remote never parses as an IP address,
+  a 9-byte address never leaves as UDP, empty addresses are refused); the timer settings and their bounds; a peer without
+  multipath (Disco migration); a short path idle timeout.
 - `security_test.pion`: forged and invalid Disco senders, unknown-sender caps and rate limits
   (also for a sender that already has state from its own pings: no pong per flooded ping),
   addresses shared by two sources and repeated addresses against the per-peer cap,
@@ -173,10 +228,30 @@ never a panic. No top-level state is mutable: every value is `Send` (`thread_smo
   connection / pending-handshake caps, STUN transaction, source and replay checks, 2,000 garbage
   datagrams on the socket and the relay, the output queue bound.
 
-`wasm_smoke` runs two full sessions (one with certificates, one with raw public keys) and a router chain and prints their transcripts;
-`sh wasm_smoke/four_modes.sh` checks native/wasm32 × debug/release print the same bytes.
+`wasm_smoke` runs two full sessions (one with certificates, one with raw public keys) and a router chain, then a
+WS-relay multipath session, and prints their transcripts; `sh wasm_smoke/four_modes.sh` checks native/wasm32 ×
+debug/release print the same bytes. The WS-relay session is a `wasm32` Sans-IO WS-relay frame and path codec
+smoke (the browser WebSocket I/O is provided by a host adapter): every relay frame of two `iroh_relay::RelayClient`s
+and an in-memory `iroh_relay::RelayServer` travels in RFC 6455 binary frames (`websocket`, masked from the clients);
+the connection dials by id and relay URL only, runs on the relay path, opens a direct path through NAT traversal,
+falls back to the relay and opens a custom transport path, with streams checked byte for byte at each step. It is
+not a browser end-to-end test.
 `thread_smoke` shares ids, certificates and route frames with 8 threads that each run their own
 sessions and must reproduce the main thread's transcripts.
+
+## Migrating to 0.3.0
+
+- Multipath is on by default; with an endpoint of this package or iroh 1.x the connection keeps
+  several paths instead of migrating (`multipath: false` restores the 0.2 behaviour).
+  `connection_path` reports the path data goes on.
+- `EndpointConfig` has new fields (`multipath`, `max_paths`, `address_discovery`,
+  `path_keep_alive_ms`, `path_idle_timeout_ms`, `connection_idle_timeout_ms` — which now sets the
+  QUIC idle timeout instead of `transport.max_idle_timeout` —, `holepunch_interval_ms`, `disco`);
+  literals built with `..EndpointConfig::new(..)` are unchanged.
+- `EndpointAddr` has the new field `custom_addrs` (`EndpointAddr::new` and the builders are
+  unchanged); `PathKind::Custom`, `Output::Custom`, `AddrSource::Qad` / `Nat`, `Limits.max_custom_transports`
+  and `Stats.custom_rx` / `custom_tx` are new: exhaustive matches on `PathKind`, `Output` and
+  `AddrSource` need arms for them.
 
 ## Migrating to 0.2.0
 
@@ -203,11 +278,23 @@ real `iroh-relay` 1.5.0 server started in-process:
   endpoint dials a Pion endpoint; RFC 7250 raw public keys in both directions (iroh's
   `remote_id()` and Pion's `Connected` id are the other side's key), once with X25519MLKEM768 and
   once with X25519 only; 4 MiB stream echoes and DATAGRAM echoes checked by SHA-256.
+- `pion-iroh-relay` / `iroh-pion-relay`: multipath QUIC with an unmodified iroh 1.0.3 `Endpoint`
+  whose home relay is the local `iroh-relay` 1.5.0 server, in both dial directions: (1) dial with
+  only the endpoint id and the relay URL while UDP is blocked — RFC 7250 keys, multipath
+  negotiated, 1 MiB stream and DATAGRAM echoes through the relay; (2) UDP opens — NAT traversal
+  inside the connection opens a direct path, both iroh (`Connection::paths()`) and Pion select
+  it, 4 MiB echoed with the relay carrying only keep-alives, and iroh's QUIC address discovery
+  report reaches Pion; (3) UDP is black-holed in the middle of an 8 MiB echo — the connection
+  finishes on the relay without losing a byte (SHA-256 both ways), both sides select the relay
+  and DATAGRAMs keep flowing.
 
 ## Benchmark
 
 `python3 bench/bench_compare.py`: Pion `--release` against Rust `--release` (fat LTO), 1 warmup and
-9 strictly alternating rounds, identical stdout SHA-256 required. 0.2.1 on an idle AMD EPYC 9B45
+9 strictly alternating rounds, identical stdout SHA-256 required. 0.3.0 on an idle Xeon VM
+(same run as 0.2.1): `demux` 0.41× (0.2.1: 0.38×), `endpoint` 0.31× (0.35×; the Pion endpoints now
+keep a multipath relay backup path, the Rust baseline migrates one path), `mesh` 0.81× (0.80×); see
+[`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v030). 0.2.1 on an idle AMD EPYC 9B45
 VM: `demux` 0.48× of Rust (0.2.0: 0.31×), `demux_slab` (`classify_batch`) 0.61×, `endpoint` 0.35×,
 `mesh` 0.95× (0.2.0: 1.00× in the same rounds; see the note there). See
 [`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v021) and, for 0.1.0,
@@ -220,9 +307,10 @@ whose output equals the Pion router's bit for bit).
 ## Scope
 
 - RFC 7250 raw public keys are supported in both directions (`identity_mode: RawPublicKey`), and
-  direct connections interoperate with an unmodified Rust `iroh` 1.0.3 endpoint (see
-  "Real-network interop"). Not yet: QUIC multipath and QUIC address discovery (QAD), which iroh 1.x
-  uses for NAT traversal instead of Disco (planned for the next release), and 0-RTT.
+  relay, direct and relay-to-direct-and-back multipath connections interoperate with an unmodified
+  Rust `iroh` 1.0.3 endpoint (see "Real-network interop"). Not yet: 0-RTT, the relay's own QUIC
+  address discovery endpoint (QAD here runs between the two peers), and custom transports with
+  iroh peers (only between endpoints of this package).
 - Disco only, no Tailscale peer relays (Geneve) or path MTU probing.
 - The relay connection itself (HTTP upgrade, WebSocket, `RelayClient`) is the host's: the endpoint
   consumes `iroh_relay::ClientEvent`s and asks for sends.
