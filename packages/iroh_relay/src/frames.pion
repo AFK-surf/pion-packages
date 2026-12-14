@@ -1,0 +1,676 @@
+///| The send/recv relay protocol (`protos/relay.rs`): each WebSocket binary
+///| message is one frame, a QUIC varint frame type followed by its payload.
+///|
+///| - client sends `ClientToRelayDatagram(Batch)`, `Ping`, `Pong`;
+///| - relay sends `RelayToClientDatagram(Batch)`, `EndpointGone`, `Ping`,
+///|   `Pong`, `Restarting`, `Status` (v2) or `Health` (v1).
+///|
+///| Decoders take the received message as `ImmBytes` and return datagram
+///| contents as zero-copy `ImmBytesView`s into it, so decoded messages are
+///| immutable `Send` values.
+
+/// Reads a QUIC variable-length integer (RFC 9000 §16) at `off`: returns the
+/// value and the number of bytes read, or `None` when the buffer ends first.
+/// Non-minimal encodings are accepted, as `VarInt::decode` does.
+pub fn read_varint(b : ImmBytes, off : Int) -> Option[(Int64, Int)] {
+  let n = b.length()
+  if off >= n {
+    return None
+  }
+  let first = b[off].to_int()
+  let tag = first >> 6
+  let len = 1 << tag
+  if off + len > n {
+    return None
+  }
+  let mut v = (first & 63).to_int64()
+  for i in 1..<len {
+    v = (v << 8) | b[off + i].to_int().to_int64()
+  }
+  Some((v, len))
+}
+
+/// Number of bytes `write_varint` uses for `v` (`0 <= v < 2^62`).
+#verify
+pub fn varint_len(v : Int64) -> Int {
+  if v < 64L {
+    1
+  } else if v < 16384L {
+    2
+  } else if v < 1073741824L {
+    4
+  } else {
+    8
+  }
+}
+
+/// Writes `v` as a minimal QUIC varint at `off`; returns the next offset.
+pub fn write_varint(out : Bytes, off : Int, v : Int64) -> Int {
+  let len = varint_len(v)
+  let tag = if len == 1 {
+    0
+  } else if len == 2 {
+    1
+  } else if len == 4 {
+    2
+  } else {
+    3
+  }
+  for i in 0..<len {
+    out[off + i] = ((v >> ((len - 1 - i) * 8)) & 255L).to_int().to_byte()
+  }
+  out[off] = (out[off].to_int() | (tag << 6)).to_byte()
+  off + len
+}
+
+/// Parses the frame type at the start of a frame (`FrameType::from_bytes`):
+/// returns it and the payload offset.
+pub fn read_frame_type(b : ImmBytes) -> Result[(FrameType, Int), RelayError] {
+  match read_varint(b, 0) {
+    None => Err(RelayError::UnexpectedEnd)
+    Some((code, len)) =>
+    match frame_type_from_code(code) {
+      Some(t) => Ok((t, len))
+      None => Err(RelayError::UnknownFrameType(code))
+    }
+  }
+}
+
+/// One or several datagrams relayed together (`Datagrams`): `segment_size`
+/// is `0` for a single datagram, otherwise the GSO segment size of a batch.
+#derive(Eq)
+pub val struct Datagrams {
+  /// ECN bits as on the wire (`0` none, `ecn_to_bits`); see `ecn()`.
+  pub ecn_bits : Int
+  pub segment_size : Int
+  pub contents : ImmBytesView
+}
+
+/// The ECN codepoint.
+pub fn Datagrams::ecn(self : Datagrams) -> Option[Ecn] {
+  ecn_from_bits(self.ecn_bits)
+}
+
+/// A single datagram without ECN (`impl From<AsRef<[u8]>> for Datagrams`).
+pub fn Datagrams::single(contents : ImmBytesView) -> Datagrams {
+  Datagrams::{ ecn_bits: 0, segment_size: 0, contents: contents }
+}
+
+///| Copies `b` into a single datagram.
+pub fn Datagrams::from_bytes(b : Bytes) -> Datagrams {
+  Datagrams::single(b.to_imm().as_view())
+}
+
+///| `segment_size` must be `0` (single) or `1..=65535`.
+pub fn Datagrams::new(ecn : Option[Ecn], segment_size : Int, contents : ImmBytesView) -> Datagrams {
+  Datagrams::{ ecn_bits: ecn_to_bits(ecn), segment_size: segment_size, contents: contents }
+}
+
+///|
+pub fn Datagrams::is_batch(self : Datagrams) -> Bool {
+  self.segment_size != 0
+}
+
+/// Bytes this takes after the endpoint id: ECN, optional segment size,
+/// contents.
+pub fn Datagrams::encoded_len(self : Datagrams) -> Int {
+  1 + (if self.segment_size != 0 { 2 } else { 0 }) + self.contents.length()
+}
+
+///| Writes the datagrams at `off`; returns the next offset (`-1` when they do not fit).
+pub fn Datagrams::write_to(self : Datagrams, out : Bytes, off : Int) -> Int {
+  if off < 0 || out.length() - off < self.encoded_len() {
+    return -1
+  }
+  out[off] = self.ecn_bits.to_byte()
+  let mut o = off + 1
+  if self.segment_size != 0 {
+    put_u16_be(out, o, self.segment_size)
+    o = o + 2
+  }
+  let n = self.contents.length()
+  self.contents.blit_to(out, 0, o, n)
+  o + n
+}
+
+/// `Datagrams::take_segments`: splits off at most `num_segments` datagrams.
+/// Returns `(taken, rest)`; a single datagram is taken whole, and a batch
+/// whose rest holds at most one datagram loses its segment size.
+pub fn Datagrams::take_segments(self : Datagrams, num_segments : Int) -> (Datagrams, Datagrams) {
+  let total = self.contents.length()
+  if self.segment_size == 0 {
+    let taken = Datagrams::{ ecn_bits: self.ecn_bits, segment_size: 0, contents: self.contents }
+    let rest = Datagrams::{ ecn_bits: self.ecn_bits, segment_size: 0, contents: self.contents.subview(total, total) }
+    return (taken, rest)
+  }
+  let seg = self.segment_size
+  let max_len = num_segments.to_int64() * seg.to_int64()
+  let take = if max_len < total.to_int64() { max_len.to_int() } else { total }
+  let taken_contents = self.contents.subview(0, take)
+  let rest_contents = self.contents.subview(take, total)
+  let is_batch = num_segments > 1 && seg < take
+  let rest_seg = if rest_contents.length() <= seg { 0 } else { seg }
+  (
+    Datagrams::{ ecn_bits: self.ecn_bits, segment_size: if is_batch { seg } else { 0 }, contents: taken_contents },
+    Datagrams::{ ecn_bits: self.ecn_bits, segment_size: rest_seg, contents: rest_contents },
+  )
+}
+
+/// Number of datagrams: `1` for a single one, `ceil(len / segment_size)`
+/// for a batch (`udp::segments`).
+pub fn Datagrams::segment_count(self : Datagrams) -> Int {
+  let n = self.contents.length()
+  if self.segment_size == 0 {
+    1
+  } else if n == 0 {
+    0
+  } else {
+    (n + self.segment_size - 1) / self.segment_size
+  }
+}
+
+/// The `i`th datagram of the batch.
+pub fn Datagrams::segment(self : Datagrams, i : Int) -> ImmBytesView {
+  if self.segment_size == 0 {
+    return self.contents
+  }
+  let n = self.contents.length()
+  let start = i * self.segment_size
+  let end = if start + self.segment_size > n { n } else { start + self.segment_size }
+  self.contents.subview(start, end)
+}
+
+/// Connection health a relay reports (`Status`, v2 frame 13).
+#derive(Eq)
+pub enum Status {
+  /// The connection is healthy and recovered from previous problems.
+  Healthy
+  /// Another endpoint connected with the same endpoint id.
+  SameEndpointIdConnected
+  /// The relay is rate-limiting traffic from this endpoint.
+  RateLimited
+  /// A future status code.
+  Unknown(Int)
+}
+
+///|
+#verify
+pub fn status_code(s : Status) -> Int {
+  match s {
+    Status::Healthy => 0
+    Status::SameEndpointIdConnected => 1
+    Status::RateLimited => 2
+    Status::Unknown(n) => n & 255
+  }
+}
+
+///|
+#verify
+pub fn status_from_code(n : Int) -> Status {
+  if n == 0 {
+    Status::Healthy
+  } else if n == 1 {
+    Status::SameEndpointIdConnected
+  } else if n == 2 {
+    Status::RateLimited
+  } else {
+    Status::Unknown(n)
+  }
+}
+
+/// The `Display` text, sent as a v1 `Health` problem.
+pub fn Status::to_string(self : Status) -> String {
+  match self {
+    Status::Healthy => "The connection is healthy and has recovered from previous problems"
+    Status::SameEndpointIdConnected =>
+    "Another endpoint connected with the same endpoint id. No more messages will be received."
+    Status::RateLimited =>
+    "The relay is rate-limiting this endpoint; outbound relay traffic is being throttled. Send less data over the relay, or, if you operate this relay, raise Limits::client_rx. Read more about rate limiting at https://docs.iroh.computer/relays/rate-limiting"
+    Status::Unknown(n) => "Unsupported health message (" + n.to_string() + ")"
+  }
+}
+
+/// Messages a client sends to a relay (`ClientToRelayMsg`). Ping and pong
+/// data are the 8 payload bytes as a big-endian `UInt64`.
+#derive(Eq)
+pub enum ClientToRelayMsg {
+  Ping(UInt64)
+  Pong(UInt64)
+  /// Datagrams for the destination endpoint (SendPacket).
+  Datagrams(EndpointId, Datagrams)
+}
+
+/// Messages a relay sends to a client (`RelayToClientMsg`).
+#derive(Eq)
+pub enum RelayToClientMsg {
+  /// Datagrams from the source endpoint (RecvPacket).
+  Datagrams(EndpointId, Datagrams)
+  /// A peer that sent to this client disconnected (PeerGone).
+  EndpointGone(EndpointId)
+  /// v2 connection health.
+  Status(Status)
+  /// The relay restarts: reconnect after `reconnect_in` ms, try for
+  /// `try_for` ms (each sent as a big-endian `u32`).
+  Restarting(Int64, Int64)
+  Ping(UInt64)
+  Pong(UInt64)
+  /// v1 connection health text (removed in v2).
+  Health(String)
+}
+
+///|
+pub fn ClientToRelayMsg::frame_type(self : ClientToRelayMsg) -> FrameType {
+  match self {
+    ClientToRelayMsg::Datagrams(_, d) =>
+    if d.segment_size != 0 {
+      FrameType::ClientToRelayDatagramBatch
+    } else {
+      FrameType::ClientToRelayDatagram
+    }
+    ClientToRelayMsg::Ping(_) => FrameType::Ping
+    ClientToRelayMsg::Pong(_) => FrameType::Pong
+  }
+}
+
+///|
+pub fn ClientToRelayMsg::encoded_len(self : ClientToRelayMsg) -> Int {
+  match self {
+    ClientToRelayMsg::Datagrams(_, d) => 1 + 32 + d.encoded_len()
+    _ => 9
+  }
+}
+
+/// Writes the frame at `off` of `out` (which must have `encoded_len` bytes
+/// of room); returns the next offset, or `-1` (nothing written) when it
+/// does not fit.
+pub fn ClientToRelayMsg::write_to(self : ClientToRelayMsg, out : Bytes, off : Int) -> Int {
+  if off < 0 || out.length() - off < self.encoded_len() {
+    return -1
+  }
+  out[off] = frame_type_code(self.frame_type()).to_byte()
+  match self {
+    ClientToRelayMsg::Datagrams(dst, d) => {
+      dst.write_to(out, off + 1)
+      d.write_to(out, off + 33)
+    }
+    ClientToRelayMsg::Ping(data) => {
+      put_u64_be(out, off + 1, data)
+      off + 9
+    }
+    ClientToRelayMsg::Pong(data) => {
+      put_u64_be(out, off + 1, data)
+      off + 9
+    }
+  }
+}
+
+/// The frame as one WebSocket binary message.
+pub fn ClientToRelayMsg::encode(self : ClientToRelayMsg) -> Bytes {
+  let out = Bytes::new(self.encoded_len())
+  let _ = self.write_to(out, 0)
+  out
+}
+
+/// Frame type and payload offset: a one-byte varint on the fast path.
+fn frame_head(frame : ImmBytes) -> Result[(FrameType, Int), RelayError] {
+  if frame.length() > 0 {
+    let c = frame[0].to_int()
+    if c < 14 {
+      return Ok((frame_type_from_small(c), 1))
+    }
+  }
+  read_frame_type(frame)
+}
+
+///|
+fn frame_type_from_small(c : Int) -> FrameType {
+  match frame_type_from_code(c.to_int64()) {
+    Some(t) => t
+    None => FrameType::Status
+  }
+}
+
+/// Fast-path check for a datagram frame whose type byte is `code` (single)
+/// or `code + 1` (batch), with a known or valid endpoint id: `true` when
+/// `datagram_frame_id` / `datagram_frame_datagrams` may read it. Anything
+/// else (other frames, every error) goes through the full decoder.
+pub fn is_datagram_frame(frame : ImmBytes, code : Int, cache : KeyCache) -> Bool {
+  let n = frame.length()
+  if n < 34 || n - 1 > max_packet_size() {
+    return false
+  }
+  let t = frame[0].to_int()
+  if t == code {
+    cache.valid_at(frame, 1)
+  } else if t == code + 1 {
+    n >= 36 && cache.valid_at(frame, 1)
+  } else {
+    false
+  }
+}
+
+///| The endpoint id of a frame accepted by `is_datagram_frame`.
+pub fn datagram_frame_id(frame : ImmBytes) -> EndpointId {
+  EndpointId::from_imm_at(frame, 1)
+}
+
+///| Datagram bytes in a datagram frame (after type, id, ECN and segment size).
+pub fn frame_contents_len(frame : ImmBytes) -> Int {
+  frame.length() - (if (frame[0].to_int() & 1) == 1 { 36 } else { 34 })
+}
+
+///| The datagrams of a frame accepted by `is_datagram_frame`.
+pub fn datagram_frame_datagrams(frame : ImmBytes) -> Datagrams {
+  let n = frame.length()
+  if (frame[0].to_int() & 1) == 1 {
+    Datagrams::{
+      ecn_bits: frame[33].to_int() & 3,
+      segment_size: (frame[34].to_int() << 8) | frame[35].to_int(),
+      contents: frame.view(36, n),
+    }
+  } else {
+    Datagrams::{ ecn_bits: frame[33].to_int() & 3, segment_size: 0, contents: frame.view(34, n) }
+  }
+}
+
+/// Encodes a datagram frame of type `code` (single) / `code + 1` (batch)
+/// for `id` without building a message value.
+pub fn encode_datagram_frame(code : Int, id : EndpointId, d : Datagrams) -> Bytes {
+  let out = Bytes::new(33 + d.encoded_len())
+  out[0] = (if d.segment_size != 0 { code + 1 } else { code }).to_byte()
+  id.write_to(out, 1)
+  let _ = d.write_to(out, 33)
+  out
+}
+
+/// `ClientToRelayMsg::from_bytes` (server side).
+pub fn decode_client_to_relay(frame : ImmBytes, cache : KeyCache) -> Result[ClientToRelayMsg, RelayError] {
+  let (t, off) = match frame_head(frame) {
+    Ok(x) => x
+    Err(e) => return Err(e)
+  }
+  let len = frame.length() - off
+  if len > max_packet_size() {
+    return Err(RelayError::FrameTooLarge(len))
+  }
+  match t {
+    FrameType::ClientToRelayDatagram | FrameType::ClientToRelayDatagramBatch => {
+      if len < 32 {
+        return Err(RelayError::InvalidFrame)
+      }
+      if !cache.valid_at(frame, off) {
+        return Err(RelayError::InvalidPublicKey)
+      }
+      let n = frame.length()
+      let o = off + 32
+      if t == FrameType::ClientToRelayDatagramBatch {
+        if n - o < 3 {
+          return Err(RelayError::InvalidFrame)
+        }
+        Ok(
+          ClientToRelayMsg::Datagrams(
+            EndpointId::from_imm_at(frame, off),
+            Datagrams::{
+              ecn_bits: frame[o].to_int() & 3,
+              segment_size: (frame[o + 1].to_int() << 8) | frame[o + 2].to_int(),
+              contents: frame.view(o + 3, n),
+            },
+          ),
+        )
+      } else {
+        if n - o < 1 {
+          return Err(RelayError::InvalidFrame)
+        }
+        Ok(
+          ClientToRelayMsg::Datagrams(
+            EndpointId::from_imm_at(frame, off),
+            Datagrams::{ ecn_bits: frame[o].to_int() & 3, segment_size: 0, contents: frame.view(o + 1, n) },
+          ),
+        )
+      }
+    }
+    FrameType::Ping =>
+    if len != 8 {
+      Err(RelayError::InvalidFrame)
+    } else {
+      Ok(ClientToRelayMsg::Ping(frame.read_u64_be(off)))
+    }
+    FrameType::Pong =>
+    if len != 8 {
+      Err(RelayError::InvalidFrame)
+    } else {
+      Ok(ClientToRelayMsg::Pong(frame.read_u64_be(off)))
+    }
+    _ => Err(RelayError::InvalidFrameType(t))
+  }
+}
+
+///|
+pub fn RelayToClientMsg::frame_type(self : RelayToClientMsg) -> FrameType {
+  match self {
+    RelayToClientMsg::Datagrams(_, d) =>
+    if d.segment_size != 0 {
+      FrameType::RelayToClientDatagramBatch
+    } else {
+      FrameType::RelayToClientDatagram
+    }
+    RelayToClientMsg::EndpointGone(_) => FrameType::EndpointGone
+    RelayToClientMsg::Ping(_) => FrameType::Ping
+    RelayToClientMsg::Pong(_) => FrameType::Pong
+    RelayToClientMsg::Status(_) => FrameType::Status
+    RelayToClientMsg::Restarting(_, _) => FrameType::Restarting
+    RelayToClientMsg::Health(_) => FrameType::Health
+  }
+}
+
+///|
+pub fn RelayToClientMsg::encoded_len(self : RelayToClientMsg) -> Int {
+  match self {
+    RelayToClientMsg::Datagrams(_, d) => 1 + 32 + d.encoded_len()
+    RelayToClientMsg::EndpointGone(_) => 33
+    RelayToClientMsg::Ping(_) => 9
+    RelayToClientMsg::Pong(_) => 9
+    RelayToClientMsg::Status(_) => 2
+    RelayToClientMsg::Restarting(_, _) => 9
+    RelayToClientMsg::Health(p) => 1 + p.length()
+  }
+}
+
+///| Writes the frame at `off`; returns the next offset (`-1` when it does not fit).
+pub fn RelayToClientMsg::write_to(self : RelayToClientMsg, out : Bytes, off : Int) -> Int {
+  if off < 0 || out.length() - off < self.encoded_len() {
+    return -1
+  }
+  out[off] = frame_type_code(self.frame_type()).to_byte()
+  match self {
+    RelayToClientMsg::Datagrams(src, d) => {
+      src.write_to(out, off + 1)
+      d.write_to(out, off + 33)
+    }
+    RelayToClientMsg::EndpointGone(id) => {
+      id.write_to(out, off + 1)
+      off + 33
+    }
+    RelayToClientMsg::Ping(data) => {
+      put_u64_be(out, off + 1, data)
+      off + 9
+    }
+    RelayToClientMsg::Pong(data) => {
+      put_u64_be(out, off + 1, data)
+      off + 9
+    }
+    RelayToClientMsg::Status(s) => {
+      out[off + 1] = status_code(s).to_byte()
+      off + 2
+    }
+    RelayToClientMsg::Restarting(reconnect_in, try_for) => {
+      put_u32_be(out, off + 1, reconnect_in & 0xFFFFFFFFL)
+      put_u32_be(out, off + 5, try_for & 0xFFFFFFFFL)
+      off + 9
+    }
+    RelayToClientMsg::Health(p) => {
+      let n = p.length()
+      out.copy_from_string(off + 1, p, 0, n)
+      off + 1 + n
+    }
+  }
+}
+
+///| The frame as one WebSocket binary message.
+pub fn RelayToClientMsg::encode(self : RelayToClientMsg) -> Bytes {
+  let out = Bytes::new(self.encoded_len())
+  let _ = self.write_to(out, 0)
+  out
+}
+
+/// `RelayToClientMsg::from_bytes` (client side) for the negotiated version.
+pub fn decode_relay_to_client(
+  frame : ImmBytes,
+  cache : KeyCache,
+  version : ProtocolVersion,
+) -> Result[RelayToClientMsg, RelayError] {
+  let (t, off) = match frame_head(frame) {
+    Ok(x) => x
+    Err(e) => return Err(e)
+  }
+  let len = frame.length() - off
+  if len > max_packet_size() {
+    return Err(RelayError::FrameTooLarge(len))
+  }
+  match t {
+    FrameType::RelayToClientDatagram | FrameType::RelayToClientDatagramBatch => {
+      if len < 32 {
+        return Err(RelayError::InvalidFrame)
+      }
+      if !cache.valid_at(frame, off) {
+        return Err(RelayError::InvalidPublicKey)
+      }
+      let n = frame.length()
+      let o = off + 32
+      if t == FrameType::RelayToClientDatagramBatch {
+        if n - o < 3 {
+          return Err(RelayError::InvalidFrame)
+        }
+        Ok(
+          RelayToClientMsg::Datagrams(
+            EndpointId::from_imm_at(frame, off),
+            Datagrams::{
+              ecn_bits: frame[o].to_int() & 3,
+              segment_size: (frame[o + 1].to_int() << 8) | frame[o + 2].to_int(),
+              contents: frame.view(o + 3, n),
+            },
+          ),
+        )
+      } else {
+        if n - o < 1 {
+          return Err(RelayError::InvalidFrame)
+        }
+        Ok(
+          RelayToClientMsg::Datagrams(
+            EndpointId::from_imm_at(frame, off),
+            Datagrams::{ ecn_bits: frame[o].to_int() & 3, segment_size: 0, contents: frame.view(o + 1, n) },
+          ),
+        )
+      }
+    }
+    FrameType::EndpointGone => {
+      if len != 32 {
+        return Err(RelayError::InvalidFrame)
+      }
+      match cache.key_at(frame, off) {
+        Ok(k) => Ok(RelayToClientMsg::EndpointGone(k))
+        Err(e) => Err(e)
+      }
+    }
+    FrameType::Ping =>
+    if len != 8 {
+      Err(RelayError::InvalidFrame)
+    } else {
+      Ok(RelayToClientMsg::Ping(frame.read_u64_be(off)))
+    }
+    FrameType::Pong =>
+    if len != 8 {
+      Err(RelayError::InvalidFrame)
+    } else {
+      Ok(RelayToClientMsg::Pong(frame.read_u64_be(off)))
+    }
+    FrameType::Health => {
+      if version != ProtocolVersion::V1 {
+        return Err(RelayError::FrameNotAllowedInVersion)
+      }
+      if !utf8_valid(frame, off, frame.length()) {
+        return Err(RelayError::InvalidProtocolMessageEncoding)
+      }
+      Ok(RelayToClientMsg::Health(frame.view(off, frame.length()).to_string()))
+    }
+    FrameType::Restarting => {
+      if len != 8 {
+        return Err(RelayError::InvalidFrame)
+      }
+      let a = frame.read_u32_be(off).to_int64() & 0xFFFFFFFFL
+      let b = frame.read_u32_be(off + 4).to_int64() & 0xFFFFFFFFL
+      Ok(RelayToClientMsg::Restarting(a, b))
+    }
+    FrameType::Status => {
+      if version != ProtocolVersion::V2 {
+        return Err(RelayError::FrameNotAllowedInVersion)
+      }
+      if len < 1 {
+        return Err(RelayError::InvalidFrame)
+      }
+      Ok(RelayToClientMsg::Status(status_from_code(frame[off].to_int())))
+    }
+    _ => Err(RelayError::InvalidFrameType(t))
+  }
+}
+
+/// Strict UTF-8 validation (`std::str::from_utf8`) of `b[start..end]`.
+pub fn utf8_valid(b : ImmBytes, start : Int, end : Int) -> Bool {
+  let mut i = start
+  while i < end {
+    let c = b[i].to_int()
+    if c < 0x80 {
+      i = i + 1
+      continue
+    }
+    let mut need = 0
+    let mut lo = 0x80
+    let mut hi = 0xBF
+    if c >= 0xC2 && c <= 0xDF {
+      need = 1
+    } else if c == 0xE0 {
+      need = 2
+      lo = 0xA0
+    } else if c >= 0xE1 && c <= 0xEC || c == 0xEE || c == 0xEF {
+      need = 2
+    } else if c == 0xED {
+      need = 2
+      hi = 0x9F
+    } else if c == 0xF0 {
+      need = 3
+      lo = 0x90
+    } else if c >= 0xF1 && c <= 0xF3 {
+      need = 3
+    } else if c == 0xF4 {
+      need = 3
+      hi = 0x8F
+    } else {
+      return false
+    }
+    if i + need >= end {
+      return false
+    }
+    let c1 = b[i + 1].to_int()
+    if c1 < lo || c1 > hi {
+      return false
+    }
+    for k in 2..<(need + 1) {
+      let ck = b[i + k].to_int()
+      if ck < 0x80 || ck > 0xBF {
+        return false
+      }
+    }
+    i = i + need + 1
+  }
+  true
+}
