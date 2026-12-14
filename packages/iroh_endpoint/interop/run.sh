@@ -1,9 +1,11 @@
 #!/bin/sh
 # Real-network interop of packages/iroh_endpoint: Pion <-> Pion over loopback UDP and a real
 # iroh-relay 1.5.0 server, Pion <-> Rust noq 1.7 (Ed25519 certificates, X25519MLKEM768) and
-# Pion <-> unmodified Rust iroh 1.0.3 (RFC 7250 raw public keys, X25519MLKEM768 and X25519).
-# Needs pionc and cargo on PATH. Pass `--scenario pion-pion|pion-noq|noq-pion|pion-iroh|iroh-pion`
-# for one run.
+# Pion <-> unmodified Rust iroh 1.0.3 (RFC 7250 raw public keys, X25519MLKEM768 and X25519), and
+# multipath Pion <-> iroh 1.0.3 through the real iroh-relay 1.5.0 server: relay only, NAT traversal
+# to a direct path, and the fallback to the relay when UDP dies mid-transfer, in both directions.
+# Needs pionc and cargo on PATH. Pass `--scenario pion-pion|pion-noq|noq-pion|pion-iroh|iroh-pion|
+# pion-iroh-relay|iroh-pion-relay` for one run.
 set -eu
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 if [ -n "${OUT_DIR:-}" ]; then

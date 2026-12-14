@@ -1,0 +1,432 @@
+///| Multipath glue: with a peer that negotiates Multipath QUIC (iroh 1.x or this package), one
+///| QUIC connection keeps a path per transport — the relay, direct UDP addresses and custom
+///| transports. The dialing side opens paths to the addresses it knows and runs NAT traversal
+///| rounds (the accepting side advertises its addresses); both sides mark the best validated
+///| path available and the others backup, and QUIC moves data back to a backup path as soon as
+///| the selected one stops answering. QUIC address discovery reports become local candidates.
+import "netaddr"
+import "quic"
+
+///| Most addresses kept from QUIC address discovery reports.
+let max_qad_addrs : Int = 4
+
+///| Most paths a dialed connection waits to open.
+let max_want_paths : Int = 16
+
+fn path_is_udp(p : quic::PathAddr) -> Bool {
+  path_transport(p) == 0 && udp_remote_addr(p.remote) is Some(_)
+}
+
+///| The rank of a path for selection: direct UDP, then a custom transport, then a relay.
+fn path_rank(p : quic::PathAddr) -> Int {
+  if path_is_udp(p) {
+    0
+  } else if path_transport(p) == 2 {
+    1
+  } else {
+    2
+  }
+}
+
+///| The handshake is done: on a multipath connection advertise our addresses and, when we
+///| dialed, open paths to everything we know about the peer.
+fn IrohEndpoint::mp_setup(self : IrohEndpoint, c : Conn) -> Unit {
+  let e = match self.engine(c) {
+    Some(e) => e
+    None => return
+  }
+  if !e.is_multipath() || c.multipath {
+    return
+  }
+  c.multipath = true
+  c.primary = Some(e.primary_path())
+  e.set_nat_local(udp_local(self.generation))
+  if e.is_nat_traversal() {
+    for a in self.local_candidates() {
+      let _ = e.add_nat_address(udp_remote(a))
+    }
+  }
+  match c.client {
+    Some(_) => {
+      match c.peer {
+        Some(id) => match self.peers.get(id_key(id)) {
+          Some(p) => {
+            for a in self.union_addrs(p) {
+              self.want_path(c, udp_path(self.generation, a))
+            }
+            if p.relay >= 0 {
+              self.want_path(c, relay_path(p.relay, p.id))
+            }
+            for x in p.custom {
+              if self.has_custom_transport(x.transport_id) {
+                self.want_path(c, custom_path(x))
+              }
+            }
+          }
+          None => ()
+        }
+        None => ()
+      }
+      c.next_punch_us = self.now
+    }
+    None => ()
+  }
+  self.mp_maintain(c)
+}
+
+///| Remember a path the dialing side should open (deduplicated, bounded).
+fn IrohEndpoint::want_path(self : IrohEndpoint, c : Conn, path : quic::PathAddr) -> Unit {
+  if c.client is None {
+    return
+  }
+  for w in c.want_paths {
+    if w.equals(path) {
+      return
+    }
+  }
+  if c.want_paths.length() < max_want_paths {
+    c.want_paths.push(path)
+  }
+}
+
+///| After a batch of events: the cheap checks, and the full maintenance only when paths wait
+///| to open or a NAT traversal round is due.
+fn IrohEndpoint::mp_after_events(self : IrohEndpoint, c : Conn) -> Unit {
+  if c.want_paths.length() > 0 || (c.client is Some(_) && c.next_punch_us >= 0L && self.now >= c.next_punch_us) {
+    self.mp_maintain(c)
+    return
+  }
+  match self.engine(c) {
+    Some(e) => self.mp_report_primary(c, e)
+    None => ()
+  }
+}
+
+///| Open wanted paths, run due NAT traversal rounds, select path statuses and report a change
+///| of the data path.
+fn IrohEndpoint::mp_maintain(self : IrohEndpoint, c : Conn) -> Unit {
+  if !c.multipath || !self.conns.contains(c.handle) {
+    return
+  }
+  let e = match self.engine(c) {
+    Some(e) => e
+    None => return
+  }
+  if e.is_closed() {
+    return
+  }
+  let paths = e.paths()
+  if c.want_paths.length() > 0 {
+    let still : Array[quic::PathAddr] = []
+    for w in c.want_paths {
+      let mut open = false
+      for p in paths {
+        if p.addr.equals(w) {
+          open = true
+        }
+      }
+      if open {
+        continue
+      }
+      match e.open_path_us(w, quic::PathStatus::Backup, self.now) {
+        Ok(_) => ()
+        // No connection IDs for the next path yet, or all path IDs in use: retry later.
+        Err(quic::QuicClientError::WouldBlock) | Err(quic::QuicClientError::StreamLimit) => still.push(w)
+        Err(_) => ()
+      }
+    }
+    c.want_paths = still
+  }
+  if c.client is Some(_) && e.is_nat_traversal() && c.next_punch_us >= 0L && self.now >= c.next_punch_us {
+    let mut direct = false
+    for p in e.paths() {
+      if p.validated && path_is_udp(p.addr) {
+        direct = true
+      }
+    }
+    c.next_punch_us = self.now + self.config.holepunch_interval_ms * 1000L
+    if !direct && e.remote_nat_addresses().length() > 0 {
+      let _ = e.initiate_nat_traversal_us(udp_local(self.generation), self.now)
+    }
+  }
+  self.mp_select(c, e)
+  let evs = e.poll_us(self.now)
+  self.conn_events_inner(c, evs)
+  self.mp_report_primary(c, e)
+}
+
+///| Mark the best validated path available and every other path backup: the lowest-RTT direct
+///| path, else a custom transport, else a relay.
+fn IrohEndpoint::mp_select(self : IrohEndpoint, c : Conn, e : quic::QuicConnection) -> Unit {
+  let _ = c
+  let paths = e.paths()
+  let mut best = -1
+  for i, p in paths {
+    if !p.validated {
+      continue
+    }
+    if best < 0 {
+      best = i
+      continue
+    }
+    let b = paths[best]
+    let rank = path_rank(p.addr)
+    let best_rank = path_rank(b.addr)
+    if rank < best_rank || (rank == best_rank && p.smoothed_rtt_us < b.smoothed_rtt_us) {
+      best = i
+    }
+  }
+  if best < 0 {
+    return
+  }
+  for i, p in paths {
+    let want = if i == best { quic::PathStatus::Available } else { quic::PathStatus::Backup }
+    if !(p.local_status == want) {
+      let _ = e.set_path_status(p.id, want)
+    }
+  }
+}
+
+fn IrohEndpoint::mp_report_primary(self : IrohEndpoint, c : Conn, e : quic::QuicConnection) -> Unit {
+  if !c.connected || !self.conns.contains(c.handle) {
+    return
+  }
+  let now = e.primary_path()
+  let changed = match c.primary {
+    Some(p) => !p.equals(now)
+    None => true
+  }
+  if changed {
+    c.primary = Some(now)
+    self.emit(Event::ConnectionPath(c.handle, self.path_kind(now)))
+  }
+}
+
+///| One multipath event of a connection.
+fn IrohEndpoint::path_event(self : IrohEndpoint, c : Conn, pe : quic::PathEvent) -> Unit {
+  match pe {
+    quic::PathEvent::IdsNeeded(path, count) => match c.client {
+      Some(cl) => {
+        for _ in 0..<count {
+          let id = self.fresh_cid()
+          match cl.connection().add_path_connection_id(path, id, self.entropy.random_bytes(16)) {
+            Ok(_) => {
+              let k = get_u64(id, 0)
+              c.cids.push(k)
+              self.client_cids.set(k, c.handle)
+            }
+            Err(_) => ()
+          }
+        }
+      }
+      // The accepting `quic::QuicEndpoint` issues and routes them itself.
+      None => ()
+    }
+    quic::PathEvent::Opened(_, _) | quic::PathEvent::Abandoned(_, _, _) => match self.engine(c) {
+      Some(e) => if c.multipath {
+        self.mp_select(c, e)
+        // Without a direct path, try NAT traversal again soon.
+        if c.client is Some(_) && c.next_punch_us >= 0L {
+          let soon = self.now + 500000L
+          if soon < c.next_punch_us {
+            c.next_punch_us = soon
+          }
+        }
+      }
+      None => ()
+    }
+    quic::PathEvent::RemoteStatus(_, _) => ()
+    quic::PathEvent::ObservedAddress(path_id, remote) => {
+      // Only reports about a UDP path name one of our addresses (a relay path has none).
+      let mut on_udp = false
+      match self.engine(c) {
+        Some(e) => {
+          for p in e.paths() {
+            if p.id == path_id && path_is_udp(p.addr) {
+              on_udp = true
+            }
+          }
+        }
+        None => ()
+      }
+      if on_udp {
+        match udp_remote_addr(remote) {
+          Some(a) => self.add_qad_addr(a)
+          None => ()
+        }
+      }
+    }
+    quic::PathEvent::NatAddressAdded(remote) => match udp_remote_addr(remote) {
+      Some(a) => {
+        match c.peer {
+          Some(id) => match self.peers.get(id_key(id)) {
+            Some(p) => {
+              let current : Array[netaddr::SocketAddr] = []
+              for e in p.addrs {
+                if e.source == AddrSource::Nat {
+                  current.push(e.addr)
+                }
+              }
+              push_unique(current, a)
+              self.set_source_addrs(p, AddrSource::Nat, current)
+            }
+            None => ()
+          }
+          None => ()
+        }
+        if c.client is Some(_) {
+          c.next_punch_us = self.now
+        }
+      }
+      None => ()
+    }
+    quic::PathEvent::NatAddressRemoved(remote) => match (udp_remote_addr(remote), c.peer) {
+      (Some(a), Some(id)) => match self.peers.get(id_key(id)) {
+        Some(p) => {
+          let current : Array[netaddr::SocketAddr] = []
+          for e in p.addrs {
+            if e.source == AddrSource::Nat && !sa_eq(e.addr, a) {
+              current.push(e.addr)
+            }
+          }
+          self.set_source_addrs(p, AddrSource::Nat, current)
+        }
+        None => ()
+      }
+      _ => ()
+    }
+  }
+}
+
+fn IrohEndpoint::add_qad_addr(self : IrohEndpoint, a : netaddr::SocketAddr) -> Unit {
+  for x in self.qad_addrs {
+    if sa_eq(x, a) {
+      return
+    }
+  }
+  if self.qad_addrs.length() >= max_qad_addrs {
+    let _ = self.qad_addrs.remove(0)
+  }
+  self.qad_addrs.push(a)
+  self.announce()
+}
+
+///| Our candidates changed: advertise the new ones on every multipath connection.
+fn IrohEndpoint::mp_local_addrs_changed(self : IrohEndpoint) -> Unit {
+  let now = self.local_candidates()
+  for h in self.conns.keys() {
+    match self.conns.get(h) {
+      Some(c) => if c.multipath {
+        match self.engine(c) {
+          Some(e) => if e.is_nat_traversal() {
+            let keep : Array[Bytes] = []
+            for a in now {
+              keep.push(udp_remote(a))
+            }
+            for old in e.local_nat_addresses() {
+              let mut still = false
+              for k in keep {
+                if same_bytes(k, old) {
+                  still = true
+                }
+              }
+              if !still {
+                let _ = e.remove_nat_address(old)
+              }
+            }
+            for k in keep {
+              let _ = e.add_nat_address(k)
+            }
+            if c.client is Some(_) {
+              c.next_punch_us = self.now
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///| Addresses QUIC address discovery reported for us.
+pub fn IrohEndpoint::observed_addrs(self : IrohEndpoint) -> Array[netaddr::SocketAddr] {
+  self.qad_addrs.copy()
+}
+
+///| The paths of a connection (one without multipath): kind, validation, status and RTT.
+pub fn IrohEndpoint::connection_paths(self : IrohEndpoint, handle : UInt64) -> Array[(PathKind, Bool, quic::PathStatus, Int64)] {
+  let out : Array[(PathKind, Bool, quic::PathStatus, Int64)] = []
+  match self.conn(handle) {
+    Ok((c, e)) => {
+      for p in e.paths() {
+        let addr = if p.addr.remote.length() == 0 { c.initial } else { p.addr }
+        out.push((self.path_kind(addr), p.validated, p.local_status, p.smoothed_rtt_us))
+      }
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+///| Whether a connection negotiated Multipath QUIC.
+pub fn IrohEndpoint::is_multipath(self : IrohEndpoint, handle : UInt64) -> Bool {
+  match self.conns.get(handle) {
+    Some(c) => match self.engine(c) {
+      Some(e) => e.is_multipath()
+      None => false
+    }
+    None => false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Custom transports
+// ---------------------------------------------------------------------------
+
+///| Register a transport the host provides (`Output::Custom` sends on it, `on_custom_datagram`
+///| receives from it). Peers' custom addresses on unregistered transports are ignored.
+pub fn IrohEndpoint::add_custom_transport(self : IrohEndpoint, transport_id : UInt64) -> Result[Unit, EndpointError] {
+  if self.has_custom_transport(transport_id) {
+    return Ok(())
+  }
+  if self.custom_transports.length() >= self.config.limits.max_custom_transports {
+    return Err(EndpointError::LimitReached("custom transports"))
+  }
+  self.custom_transports.push(transport_id)
+  Ok(())
+}
+
+///| A datagram received on a custom transport from `src` with IP-style ECN bits `ecn`.
+pub fn IrohEndpoint::on_custom_datagram(self : IrohEndpoint, now_us : Int64, src : CustomAddr, ecn : Int, payload : Bytes) -> Unit {
+  self.now = now_us
+  self.stats.custom_rx = self.stats.custom_rx + 1L
+  if !self.has_custom_transport(src.transport_id) || src.addr.length() == 0 || src.addr.length() > max_custom_addr_len || payload.length() == 0 {
+    self.stats.invalid_rx = self.stats.invalid_rx + 1L
+    return
+  }
+  match classify(payload) {
+    PacketKind::Quic => self.handle_quic(payload, custom_path(src), ecn)
+    _ => self.stats.invalid_rx = self.stats.invalid_rx + 1L
+  }
+}
+
+///| Open a path over a custom transport on a dialed multipath connection (it is also opened
+///| from the peer's `EndpointAddr::custom_addrs` after the handshake).
+pub fn IrohEndpoint::add_connection_custom_path(self : IrohEndpoint, now_us : Int64, handle : UInt64, addr : CustomAddr) -> Result[Unit, EndpointError] {
+  self.now = now_us
+  if !self.has_custom_transport(addr.transport_id) || addr.addr.length() == 0 || addr.addr.length() > max_custom_addr_len {
+    return Err(EndpointError::InvalidConfig("custom transport"))
+  }
+  match self.conns.get(handle) {
+    Some(c) => {
+      if !c.multipath || c.client is None {
+        return Err(EndpointError::Quic("invalid state"))
+      }
+      self.want_path(c, custom_path(addr))
+      self.mp_maintain(c)
+      Ok(())
+    }
+    None => Err(EndpointError::UnknownConnection)
+  }
+}

@@ -1,0 +1,1523 @@
+///| Multipath QUIC, address discovery and NAT traversal on a connection.
+import "crypto"
+
+///| Path-level events of a multipath connection.
+pub enum PathEvent {
+  ///| `Opened(path_id, path)`: the path is validated and may carry data.
+  Opened(UInt64, PathAddr)
+  ///| `Abandoned(path_id, path, error_code)`: the path is gone (by us, the peer or a timeout).
+  Abandoned(UInt64, PathAddr, UInt64)
+  ///| `RemoteStatus(path_id, status)`: the peer changed the status of a path.
+  RemoteStatus(UInt64, PathStatus)
+  ///| `ObservedAddress(path_id, remote)`: the peer reports seeing us at this 6- or 18-byte
+  ///| address on the path (address discovery). Repeated reports of one address are not repeated.
+  ObservedAddress(UInt64, Bytes)
+  ///| `IdsNeeded(path_id, count)`: issue `count` connection IDs for the path with
+  ///| `add_path_connection_id` (a `QuicEndpoint` does this itself).
+  IdsNeeded(UInt64, Int)
+  ///| The peer (server) advertised a NAT traversal address (6- or 18-byte remote).
+  NatAddressAdded(Bytes)
+  NatAddressRemoved(Bytes)
+}
+
+///| A snapshot of one path.
+pub struct PathInfo {
+  pub id : UInt64
+  pub addr : PathAddr
+  pub validated : Bool
+  pub local_status : PathStatus
+  pub remote_status : PathStatus
+  pub smoothed_rtt_us : Int64
+  pub congestion_window : Int64
+  pub bytes_sent : Int64
+  pub bytes_received : Int64
+}
+
+///| draft-ietf-quic-multipath error codes for PATH_ABANDON.
+pub let path_error_application_abandon : UInt64 = 0x3eUL
+pub let path_error_resource_limit : UInt64 = 0x3e75UL
+pub let path_error_unstable_or_poor : UInt64 = 0x3e76UL
+///| RFC 9000 NO_VIABLE_PATH: the peer abandoned the last path.
+let error_no_viable_path : UInt64 = 0x10UL
+
+///| NAT probes per address in a round (noq: `MAX_NAT_PROBE_ATTEMPTS`).
+let nat_probe_attempts : Int = 9
+
+///| How long a path with two unanswered PTOs must also have been silent to count as failing.
+let path_failing_floor_us : Int64 = 200000L
+
+///| Least time between two NAT traversal rounds a peer starts (REACH_OUT with a new round).
+let nat_round_interval_us : Int64 = 1000000L
+
+///| Most addresses probed in one round the peer starts.
+let nat_round_addresses : Int = 8
+
+///| Connection IDs we issue for each extra path.
+let path_cids_per_path : Int = 2
+
+///| A connection ID we issued for a path other than 0.
+struct PathLocalId {
+  path : UInt64
+  sequence : UInt64
+  value : Bytes
+  token : Bytes
+}
+
+///| A connection ID the peer issued for a path other than 0.
+struct PathPeerId {
+  path : UInt64
+  sequence : UInt64
+  value : Bytes
+  token : Bytes
+  mut used : Bool
+}
+
+///| One NAT traversal probe target (an off-path PATH_CHALLENGE on path 0).
+struct NatProbe {
+  remote : Bytes
+  mut challenge : Bytes
+  mut remaining : Int
+  mut next_at : Int64
+  mut succeeded : Bool
+}
+
+///| One path. While the path is not the connection's current one, the `s_` fields hold its
+///| per-path engine state (packet number space, recovery, congestion control, pacing, path
+///| validation, ECN and PMTUD); `QuicConnection::use_slot` swaps them in and out.
+struct PathSlot {
+  id : UInt64
+  mut s_next_pn : UInt64
+  mut s_largest_acked : Option[UInt64]
+  mut s_history : AckHistory
+  mut s_sent : Array[SentPacket]
+  mut s_ack_only : Array[AckOnlyPacket]
+  mut s_loss_time : Option[Int64]
+  mut s_last_eliciting : Option[Int64]
+  mut s_cc : dyn CongestionControl
+  mut s_bbr : Option[Bbr]
+  mut s_path_generation : Int
+  mut s_delivered : Int64
+  mut s_delivered_time_us : Int64
+  mut s_first_sent_time_us : Int64
+  mut s_app_limited_until : Int64
+  mut s_rtt : RttEstimate
+  mut s_pto_count : Int
+  mut s_probes : Int
+  mut s_probe_space : Int
+  mut s_first_rtt_at : Option[Int64]
+  mut s_pace_at : Int64
+  mut s_pace_deferred : Bool
+  mut s_burst_at : Int64
+  mut s_burst_count : Int
+  mut s_burst_limit : Int
+  mut s_active : PathState
+  mut s_candidate : Option[PathState]
+  mut s_previous : Option[PathState]
+  mut s_path_responses : Array[(PathAddr, Bytes)]
+  mut s_ecn : EcnSender
+  mut s_pmtud : Pmtud
+  mut s_amplification_blocked : Bool
+  mut s_last_rx_dcid : Bytes
+  mut s_rx_first_pn : UInt64
+  mut s_rx_previous_highest : Option[UInt64]
+  // Multipath state of the path.
+  mut dcid : Bytes
+  mut local_status : PathStatus
+  mut status_seq : UInt64
+  mut remote_status : PathStatus
+  mut remote_status_seq : UInt64
+  mut has_remote_status : Bool
+  mut abandoned : Bool
+  mut abandon_sent : Bool
+  mut drain_until : Int64
+  mut opened : Bool
+  mut last_rx : Int64
+  ///| Frames that must go on this path (PING keep-alives, OBSERVED_ADDRESS).
+  own : Array[Transmission]
+  mut ping_queued : Bool
+  mut report_pending : Bool
+  mut observed : Bytes
+  mut observed_seq : UInt64
+  mut has_observed : Bool
+  ///| The timers of the path as computed when it was last swapped out (non-data path).
+  mut due : Int64
+  ///| Opened by the peer: until validated, our sends there obey the 3x anti-amplification limit.
+  mut incoming : Bool
+  ///| Created for a packet not yet authenticated: dropped again unless it authenticates.
+  mut tentative : Bool
+}
+
+struct Multipath {
+  mut ext : TransportExtensions
+  mut peer_ext : TransportExtensions
+  ///| Both sides advertised `initial_max_path_id`.
+  mut negotiated : Bool
+  ///| We send OBSERVED_ADDRESS reports / accept them.
+  mut report : Bool
+  mut accept_reports : Bool
+  ///| NAT traversal negotiated (needs multipath).
+  mut nat : Bool
+  mut local_max : UInt64
+  mut remote_max : UInt64
+  ///| Largest path ID we asked the host connection IDs for.
+  mut ids_upto : UInt64
+  mut started : Bool
+  slots : Array[PathSlot]
+  ///| Index into `slots` of the path whose state is in the engine (0 is path 0).
+  mut cur : Int
+  ///| The path being flushed may carry connection-level frames (stream data, control frames).
+  mut data_allowed : Bool
+  mut next_open : UInt64
+  mut local_ids : Array[PathLocalId]
+  ///| Next sequence number per path ID, as `(path, next)`.
+  mut local_seqs : Array[(UInt64, UInt64)]
+  mut peer_ids : Array[PathPeerId]
+  ///| Per path: the largest retire_prior_to seen, as `(path, floor)`.
+  mut peer_floors : Array[(UInt64, UInt64)]
+  ///| Peer CIDs we sent PATH_RETIRE_CONNECTION_ID for, as `(path, sequence)`.
+  mut peer_retired : Array[(UInt64, UInt64)]
+  ///| Path IDs that were abandoned: never reused.
+  mut retired_paths : Array[UInt64]
+  ///| Every path ID below this is retired (the list above keeps only the latest 64).
+  mut retired_floor : UInt64
+  mut report_seq : UInt64
+  mut latest_observed : Option[Bytes]
+  mut queued : Array[QuicEvent]
+  empty_own : Array[Transmission]
+  // NAT traversal.
+  mut nat_local : Bytes
+  mut nat_locals : Array[(UInt64, Bytes)]
+  mut next_add_seq : UInt64
+  mut nat_remotes : Array[(UInt64, Bytes)]
+  mut round : UInt64
+  mut peer_round : UInt64
+  mut peer_round_at : Int64
+  mut probes : Array[NatProbe]
+  mut probe_attempt : Int
+  ///| Paths to open once the current packet is processed (answered NAT probes).
+  mut queued_open : Array[PathAddr]
+}
+
+fn Multipath::new(ext : TransportExtensions) -> Multipath {
+  Multipath::{
+    ext: ext, peer_ext: TransportExtensions::default(), negotiated: false, report: false, accept_reports: false, nat: false,
+    local_max: 0UL, remote_max: 0UL, ids_upto: 0UL, started: false, slots: [], cur: 0, data_allowed: true, next_open: 1UL,
+    local_ids: [], local_seqs: [], peer_ids: [], peer_floors: [], peer_retired: [], retired_paths: [], retired_floor: 0UL, report_seq: 0UL, latest_observed: None, queued: [],
+    empty_own: [], nat_local: Bytes::new(0), nat_locals: [], next_add_seq: 0UL, nat_remotes: [], round: 0UL, peer_round: 0UL, peer_round_at: -1L,
+    probes: [], probe_attempt: 0, queued_open: [],
+  }
+}
+
+fn role_sends(r : AddressDiscovery) -> Bool {
+  r == AddressDiscovery::SendOnly || r == AddressDiscovery::Both
+}
+
+fn role_receives(r : AddressDiscovery) -> Bool {
+  r == AddressDiscovery::ReceiveOnly || r == AddressDiscovery::Both
+}
+
+fn QuicConnection::mp_path_retired(self : QuicConnection, id : UInt64) -> Bool {
+  self.mp_path_retired_in(self.mp, id)
+}
+
+fn QuicConnection::mp_path_retired_in(self : QuicConnection, mp : Multipath, id : UInt64) -> Bool {
+  let _ = self
+  (id != 0UL && id < mp.retired_floor) || path_contains(mp.retired_paths, id)
+}
+
+fn path_contains(list : Array[UInt64], v : UInt64) -> Bool {
+  for x in list {
+    if x == v { return true }
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Negotiation
+// ---------------------------------------------------------------------------------------------
+
+///| Record the peer's extension parameters from its transport-parameter block.
+fn QuicConnection::mp_peer_params(self : QuicConnection, data : Bytes) -> Result[Unit, QuicError] {
+  let peer = decode_transport_extensions(data)?
+  let mp = self.mp
+  mp.peer_ext = peer
+  match (mp.ext.initial_max_path_id, peer.initial_max_path_id) {
+    (Some(local), Some(remote)) => {
+      // draft-ietf-quic-multipath §2: multipath needs non-zero-length connection IDs.
+      if self.ids.local_length == 0 || self.ids.destination.length() == 0 { return Err(QuicError::ProtocolViolation) }
+      mp.negotiated = true
+      mp.local_max = local
+      mp.remote_max = remote
+    }
+    _ => ()
+  }
+  mp.report = role_sends(mp.ext.address_discovery) && role_receives(peer.address_discovery)
+  mp.accept_reports = role_receives(mp.ext.address_discovery) && role_sends(peer.address_discovery)
+  mp.nat = mp.negotiated && mp.ext.max_nat_addresses > 0 && peer.max_nat_addresses > 0
+  Ok(())
+}
+
+///| The handshake completed: set up path 0 and ask for the connection IDs of the other paths.
+fn QuicConnection::mp_on_connected(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  let mp = self.mp
+  if mp.started { return }
+  mp.started = true
+  if mp.negotiated || mp.report || mp.accept_reports {
+    let zero = self.new_slot(0UL, self.active)
+    mp.slots.push(zero)
+    // The engine already holds path 0's state.
+    mp.cur = 0
+    zero.report_pending = mp.report
+    zero.last_rx = self.now
+  }
+  if mp.negotiated { self.mp_issue_ids(out) }
+}
+
+fn QuicConnection::mp_max_path_id(self : QuicConnection) -> UInt64 {
+  min_u64(self.mp.local_max, self.mp.remote_max)
+}
+
+///| Ask the host for connection IDs of every path ID up to the negotiated maximum.
+fn QuicConnection::mp_issue_ids(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  let mp = self.mp
+  // Path IDs only grow (one more per abandoned path); at most 64 are asked for at a time.
+  let top = min_u64(self.mp_max_path_id(), mp.ids_upto + 64UL)
+  let mut id = mp.ids_upto + 1UL
+  while id <= top {
+    if !self.mp_path_retired(id) { out.push(QuicEvent::Path(PathEvent::IdsNeeded(id, path_cids_per_path))) }
+    id = id + 1UL
+  }
+  if top > mp.ids_upto { mp.ids_upto = top }
+}
+
+///| Multipath is negotiated and the connection is past its handshake.
+fn QuicConnection::mp_active(self : QuicConnection) -> Bool {
+  self.mp.negotiated && self.mp.slots.length() > 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Path slots
+// ---------------------------------------------------------------------------------------------
+
+fn QuicConnection::fresh_cc(self : QuicConnection) -> (dyn CongestionControl, Option[Bbr]) {
+  match self.cc_kind {
+    CcKind::Cubic => (Cubic::new(1200L), None)
+    CcKind::Bbr => {
+      let bbr = Bbr::new(1200L)
+      (bbr, Some(bbr))
+    }
+    // A caller's controller cannot be recreated for another path: use NewReno there.
+    _ => (NewReno::new(1200L), None)
+  }
+}
+
+fn QuicConnection::new_slot(self : QuicConnection, id : UInt64, active : PathState) -> PathSlot {
+  let (cc, bbr) = self.fresh_cc()
+  PathSlot::{
+    id: id, s_next_pn: 0UL, s_largest_acked: None, s_history: AckHistory::new(), s_sent: [], s_ack_only: [],
+    s_loss_time: None, s_last_eliciting: None, s_cc: cc, s_bbr: bbr, s_path_generation: 0, s_delivered: 0L,
+    s_delivered_time_us: 0L, s_first_sent_time_us: 0L, s_app_limited_until: 0L, s_rtt: RttEstimate::initial(),
+    s_pto_count: 0, s_probes: 0, s_probe_space: 2, s_first_rtt_at: None, s_pace_at: self.now, s_pace_deferred: false,
+    s_burst_at: -1L, s_burst_count: 0, s_burst_limit: pacing_burst.to_int(), s_active: active, s_candidate: None,
+    s_previous: None, s_path_responses: [], s_ecn: EcnSender::new(), s_pmtud: Pmtud::new(), s_amplification_blocked: false,
+    s_last_rx_dcid: Bytes::new(0), s_rx_first_pn: packet_num_max + 1UL, s_rx_previous_highest: None,
+    dcid: Bytes::new(0), local_status: PathStatus::Available, status_seq: 0UL, remote_status: PathStatus::Available,
+    remote_status_seq: 0UL, has_remote_status: false, abandoned: false, abandon_sent: false, drain_until: 0L,
+    opened: false, last_rx: self.now, own: [], ping_queued: false, report_pending: false, observed: Bytes::new(0),
+    observed_seq: 0UL, has_observed: false, due: self.now, incoming: false, tentative: false,
+  }
+}
+
+///| Move the engine's per-path state into `slot`.
+fn QuicConnection::store_slot(self : QuicConnection, slot : PathSlot) -> Unit {
+  // Remember the path's timers as a non-data path: they only change while it is current.
+  let allowed = self.mp.data_allowed
+  self.mp.data_allowed = false
+  slot.due = match self.path_part_deadline() { Some(t) => t; None => 9223372036854775807L }
+  self.mp.data_allowed = allowed
+  let sp = self.spaces[2]
+  slot.s_next_pn = sp.next_pn
+  slot.s_largest_acked = sp.largest_acked
+  slot.s_history = sp.history
+  slot.s_sent = sp.sent
+  slot.s_ack_only = sp.ack_only
+  slot.s_loss_time = sp.loss_time
+  slot.s_last_eliciting = sp.last_eliciting
+  slot.s_cc = self.cc
+  slot.s_bbr = self.bbr
+  slot.s_path_generation = self.path_generation
+  slot.s_delivered = self.delivered
+  slot.s_delivered_time_us = self.delivered_time_us
+  slot.s_first_sent_time_us = self.first_sent_time_us
+  slot.s_app_limited_until = self.app_limited_until
+  slot.s_rtt = self.rtt
+  slot.s_pto_count = self.pto_count
+  slot.s_probes = self.probes
+  slot.s_probe_space = self.probe_space
+  slot.s_first_rtt_at = self.first_rtt_at
+  slot.s_pace_at = self.pace_at
+  slot.s_pace_deferred = self.pace_deferred
+  slot.s_burst_at = self.burst_at
+  slot.s_burst_count = self.burst_count
+  slot.s_burst_limit = self.burst_limit
+  slot.s_active = self.active
+  slot.s_candidate = self.candidate
+  slot.s_previous = self.previous
+  slot.s_path_responses = self.path_responses
+  slot.s_ecn = self.ecn
+  slot.s_pmtud = self.pmtud
+  slot.s_amplification_blocked = self.amplification_blocked
+  slot.s_last_rx_dcid = self.last_rx_dcid
+  let rx = self.keys[2].rx
+  slot.s_rx_first_pn = rx.first_pn
+  slot.s_rx_previous_highest = rx.previous_highest
+}
+
+///| Move `slot`'s per-path state into the engine.
+fn QuicConnection::load_slot(self : QuicConnection, slot : PathSlot) -> Unit {
+  let sp = self.spaces[2]
+  sp.next_pn = slot.s_next_pn
+  sp.largest_acked = slot.s_largest_acked
+  sp.history = slot.s_history
+  sp.sent = slot.s_sent
+  sp.ack_only = slot.s_ack_only
+  sp.loss_time = slot.s_loss_time
+  sp.last_eliciting = slot.s_last_eliciting
+  self.cc = slot.s_cc
+  self.bbr = slot.s_bbr
+  self.path_generation = slot.s_path_generation
+  self.delivered = slot.s_delivered
+  self.delivered_time_us = slot.s_delivered_time_us
+  self.first_sent_time_us = slot.s_first_sent_time_us
+  self.app_limited_until = slot.s_app_limited_until
+  self.rtt = slot.s_rtt
+  self.pto_count = slot.s_pto_count
+  self.probes = slot.s_probes
+  self.probe_space = slot.s_probe_space
+  self.first_rtt_at = slot.s_first_rtt_at
+  self.pace_at = slot.s_pace_at
+  self.pace_deferred = slot.s_pace_deferred
+  self.burst_at = slot.s_burst_at
+  self.burst_count = slot.s_burst_count
+  self.burst_limit = slot.s_burst_limit
+  self.active = slot.s_active
+  self.candidate = slot.s_candidate
+  self.previous = slot.s_previous
+  self.path_responses = slot.s_path_responses
+  self.ecn = slot.s_ecn
+  self.pmtud = slot.s_pmtud
+  self.amplification_blocked = slot.s_amplification_blocked
+  self.last_rx_dcid = slot.s_last_rx_dcid
+  let rx = self.keys[2].rx
+  rx.first_pn = slot.s_rx_first_pn
+  rx.previous_highest = slot.s_rx_previous_highest
+}
+
+///| Make slot `i` the connection's current path.
+fn QuicConnection::use_slot(self : QuicConnection, i : Int) -> Unit {
+  let mp = self.mp
+  if i == mp.cur || i < 0 || i >= mp.slots.length() { return }
+  self.store_slot(mp.slots[mp.cur])
+  self.load_slot(mp.slots[i])
+  mp.cur = i
+}
+
+///| The path ID of the current path (0 without multipath).
+fn QuicConnection::cur_path_id(self : QuicConnection) -> UInt64 {
+  let mp = self.mp
+  if mp.slots.length() == 0 { 0UL } else { mp.slots[mp.cur].id }
+}
+
+///| The destination connection ID of packets on the current path.
+fn QuicConnection::tx_dst(self : QuicConnection) -> Bytes {
+  let mp = self.mp
+  if mp.cur == 0 || mp.slots.length() == 0 { self.ids.destination } else { mp.slots[mp.cur].dcid }
+}
+
+fn QuicConnection::slot_index(self : QuicConnection, id : UInt64) -> Int {
+  let mp = self.mp
+  for i in 0..<mp.slots.length() {
+    if mp.slots[i].id == id { return i }
+  }
+  -1
+}
+
+fn QuicConnection::slot_pto(self : QuicConnection, i : Int) -> Int {
+  if i == self.mp.cur { self.pto_count } else { self.mp.slots[i].s_pto_count }
+}
+
+fn QuicConnection::slot_active(self : QuicConnection, i : Int) -> PathState {
+  if i == self.mp.cur { self.active } else { self.mp.slots[i].s_active }
+}
+
+///| A path that may carry packets: not abandoned, validated, with a destination CID.
+fn QuicConnection::slot_usable(self : QuicConnection, i : Int) -> Bool {
+  let slot = self.mp.slots[i]
+  !slot.abandoned && self.slot_active(i).validated && (i == 0 || slot.dcid.length() > 0)
+}
+
+///| The path that carries stream data and connection-level frames: a validated path that both
+///| sides mark available and that is not failing (two PTOs without an ACK), else the best other.
+fn QuicConnection::mp_primary(self : QuicConnection) -> Int {
+  let mp = self.mp
+  let mut best = -1
+  let mut best_score = -1
+  let mut best_rx = 0L
+  for i in 0..<mp.slots.length() {
+    if !self.slot_usable(i) { continue }
+    let slot = mp.slots[i]
+    // Two PTOs without an acknowledgement and nothing heard for a while: the path is failing.
+    // The floor keeps a busy host's scheduling delays on a sub-millisecond path from looking
+    // like a dead path.
+    let healthy = self.slot_pto(i) < 2 || self.now - slot.last_rx < path_failing_floor_us
+    // A failing path ranks below every working one; among failing paths the one that heard
+    // from the peer last wins.
+    let mut score = if healthy { 8 } else { 0 }
+    if healthy && slot.local_status == PathStatus::Available { score = score + 2 }
+    if healthy && slot.remote_status == PathStatus::Available { score = score + 4 }
+    if score > best_score || (score == best_score && !healthy && slot.last_rx > best_rx) {
+      best = i
+      best_score = score
+      best_rx = slot.last_rx
+    }
+  }
+  if best < 0 { 0 } else { best }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Receiving
+// ---------------------------------------------------------------------------------------------
+
+fn QuicConnection::mp_local_path(self : QuicConnection, data : Bytes, at : Int) -> Option[PathLocalId] {
+  let n = self.ids.local_length
+  for id in self.mp.local_ids {
+    if bytes_equal_at(id.value, data, at, n) { return Some(id) }
+  }
+  None
+}
+
+///| Pick the path of a received datagram from its destination connection ID and make it
+///| current. A packet that opens a new path creates it. Returns false to drop the datagram.
+fn QuicConnection::mp_route(self : QuicConnection, datagram : Bytes, path : PathAddr) -> Bool {
+  let mp = self.mp
+  if datagram.length() == 0 || (datagram[0].to_int() & 0x80) != 0 {
+    self.use_slot(0)
+    return true
+  }
+  let n = self.ids.local_length
+  if datagram.length() < 1 + n || self.ids.local_at(datagram, 1) is Some(_) {
+    self.use_slot(0)
+    return true
+  }
+  let local = match self.mp_local_path(datagram, 1) {
+    Some(id) => id
+    None => {
+      self.use_slot(0)
+      return true
+    }
+  }
+  let index = self.slot_index(local.path)
+  if index >= 0 {
+    self.use_slot(index)
+    return true
+  }
+  if self.mp_path_retired_in(mp, local.path) || local.path > mp.local_max || !self.confirmed_for_paths() { return false }
+  // A new path from the peer. Validate it unless another path already proved the address.
+  let mut known = false
+  for i in 0..<mp.slots.length() {
+    let a = self.slot_active(i)
+    if a.validated && a.addr.equals(path) { known = true }
+  }
+  // The slot is tentative: it becomes a path only once the packet authenticates
+  // (`mp_authenticated`), and is dropped otherwise (`mp_after_receive`).
+  let slot = self.new_slot(local.path, PathState::new(path, known))
+  slot.incoming = true
+  slot.tentative = true
+  mp.slots.push(slot)
+  self.use_slot(mp.slots.length() - 1)
+  true
+}
+
+///| A 1-RTT packet on the current path authenticated and was not a duplicate.
+fn QuicConnection::mp_authenticated(self : QuicConnection) -> Unit {
+  let mp = self.mp
+  if mp.slots.length() == 0 { return }
+  let slot = mp.slots[mp.cur]
+  slot.last_rx = self.now
+  if !slot.tentative { return }
+  slot.tentative = false
+  slot.dcid = self.mp_take_peer_id(slot.id)
+  slot.report_pending = mp.report
+  if slot.id >= mp.next_open { mp.next_open = slot.id + 1UL }
+  if !self.active.validated { self.start_challenge(self.active) }
+}
+
+///| After a datagram: a tentative path whose packet did not authenticate is forgotten.
+fn QuicConnection::mp_after_receive(self : QuicConnection) -> Unit {
+  let mp = self.mp
+  let last = mp.slots.length() - 1
+  if last <= 0 || !mp.slots[last].tentative { return }
+  self.use_slot(0)
+  let _ = mp.slots.pop()
+}
+
+///| Sends on the current path are limited to 3x what it received (RFC 9000 §8.1): a server's
+///| unvalidated client address, and any path the peer opened until it is validated.
+fn QuicConnection::amplification_limited(self : QuicConnection) -> Bool {
+  if self.active.validated { return false }
+  let mp = self.mp
+  // A path we opened ourselves sends its challenge freely; the handshake path and every path
+  // the peer opened wait for validation.
+  if mp.slots.length() == 0 || mp.cur == 0 { return self.role is Role::Server }
+  mp.slots[mp.cur].incoming
+}
+
+///| Paths open after the handshake is confirmed (the server confirms at completion).
+fn QuicConnection::confirmed_for_paths(self : QuicConnection) -> Bool {
+  self.connected && (self.confirmed || self.role is Role::Server)
+}
+
+///| An unused peer connection ID for `path`, marked used, or empty.
+fn QuicConnection::mp_take_peer_id(self : QuicConnection, path : UInt64) -> Bytes {
+  let mut pick : Option[PathPeerId] = None
+  for id in self.mp.peer_ids {
+    if id.path == path && !id.used {
+      match pick {
+        Some(p) => if id.sequence < p.sequence { pick = Some(id) }
+        None => pick = Some(id)
+      }
+    }
+  }
+  match pick {
+    Some(p) => {
+      p.used = true
+      p.value
+    }
+    None => Bytes::new(0)
+  }
+}
+
+fn QuicConnection::mp_has_peer_id(self : QuicConnection, path : UInt64) -> Bool {
+  for id in self.mp.peer_ids {
+    if id.path == path && !id.used { return true }
+  }
+  false
+}
+
+fn QuicConnection::mp_has_local_id(self : QuicConnection, path : UInt64) -> Bool {
+  for id in self.mp.local_ids {
+    if id.path == path { return true }
+  }
+  false
+}
+
+///| A packet on the current path was processed.
+
+///| Whether a frame type may be processed: extension frames need their extension negotiated.
+fn QuicConnection::ext_frame_allowed(self : QuicConnection, kind : UInt64) -> Bool {
+  if is_multipath_frame_type(kind) { return self.mp.negotiated }
+  if kind == frame_observed_ipv4 || kind == frame_observed_ipv6 { return self.mp.accept_reports }
+  self.mp.nat
+}
+
+fn QuicConnection::handle_ext_frame(self : QuicConnection, index : Int, dst : Bytes, frame : ExtensionFrame, out : Array[QuicEvent]) -> Result[Unit, UInt64] {
+  let mp = self.mp
+  if index != 2 { return Err(0x0aUL) }
+  match frame {
+    ExtensionFrame::PathAck(path, ack) => {
+      if path > mp.local_max { return Err(0x0aUL) }
+      let target = self.slot_index(path)
+      if target < 0 { return Ok(()) }
+      let back = mp.cur
+      self.use_slot(target)
+      let result = self.acknowledge(2, ack, out)
+      self.use_slot(back)
+      result
+    }
+    ExtensionFrame::PathAbandon(path, code) => {
+      if path > mp.local_max { return Err(0x0aUL) }
+      let target = self.slot_index(path)
+      if target < 0 { return Ok(()) }
+      if mp.slots[target].abandoned { return Ok(()) }
+      let mut others = false
+      for i in 0..<mp.slots.length() {
+        if i != target && self.slot_usable(i) { others = true }
+      }
+      if !others { return Err(error_no_viable_path) }
+      self.abandon_slot(target, code, out)
+      Ok(())
+    }
+    ExtensionFrame::PathStatusUpdate(path, seq, status) => {
+      if path > mp.local_max { return Err(0x0aUL) }
+      let target = self.slot_index(path)
+      if target < 0 { return Ok(()) }
+      let slot = mp.slots[target]
+      if !slot.has_remote_status || seq > slot.remote_status_seq {
+        slot.has_remote_status = true
+        slot.remote_status_seq = seq
+        slot.remote_status = status
+        out.push(QuicEvent::Path(PathEvent::RemoteStatus(path, status)))
+      }
+      Ok(())
+    }
+    ExtensionFrame::PathNewConnectionId(path, f) => {
+      if path > mp.local_max { return Err(0x0aUL) }
+      if path == 0UL { return self.new_peer_id(f) }
+      self.mp_new_peer_id(path, f)
+    }
+    ExtensionFrame::PathRetireConnectionId(path, seq) => {
+      if path > mp.local_max { return Err(0x0aUL) }
+      if path == 0UL { return self.retire_local_id(seq, dst, out) }
+      self.mp_retire_local_id(path, seq, dst, out)
+    }
+    ExtensionFrame::MaxPathId(v) => {
+      if v > mp.remote_max {
+        mp.remote_max = v
+        self.mp_issue_ids(out)
+      }
+      Ok(())
+    }
+    ExtensionFrame::PathsBlocked(v) => if v > mp.local_max { Err(0x0aUL) } else { Ok(()) }
+    ExtensionFrame::PathCidsBlocked(path, _) => if path > mp.local_max { Err(0x0aUL) } else { Ok(()) }
+    ExtensionFrame::ObservedAddress(seq, a) => {
+      if mp.slots.length() == 0 { return Ok(()) }
+      let slot = mp.slots[mp.cur]
+      // Only reports about the path they arrive on (a report on a migrating path waits).
+      if !self.rx_path.equals(self.active.addr) { return Ok(()) }
+      if slot.has_observed && seq <= slot.observed_seq { return Ok(()) }
+      let remote = a.canonical().to_remote()
+      let changed = !slot.has_observed || !bytes_equal(slot.observed, remote)
+      slot.has_observed = true
+      slot.observed_seq = seq
+      slot.observed = remote
+      if changed {
+        mp.latest_observed = Some(remote)
+        out.push(QuicEvent::Path(PathEvent::ObservedAddress(slot.id, remote)))
+      }
+      Ok(())
+    }
+    ExtensionFrame::AddAddress(seq, a) => {
+      if self.role is Role::Server { return Ok(()) }
+      let remote = a.canonical().to_remote()
+      for r in mp.nat_remotes {
+        let (s, _) = r
+        if s == seq { return Ok(()) }
+      }
+      if mp.nat_remotes.length() >= mp.ext.max_nat_addresses { return Ok(()) }
+      mp.nat_remotes.push((seq, remote))
+      out.push(QuicEvent::Path(PathEvent::NatAddressAdded(remote)))
+      Ok(())
+    }
+    ExtensionFrame::RemoveAddress(seq) => {
+      if self.role is Role::Server { return Ok(()) }
+      let kept : Array[(UInt64, Bytes)] = []
+      for r in mp.nat_remotes {
+        let (s, remote) = r
+        if s == seq { out.push(QuicEvent::Path(PathEvent::NatAddressRemoved(remote))) } else { kept.push(r) }
+      }
+      mp.nat_remotes = kept
+      Ok(())
+    }
+    ExtensionFrame::ReachOut(round, a) => {
+      if self.role is Role::Client { return Ok(()) }
+      if round > mp.peer_round {
+        // A new round restarts probing at most once per `nat_round_interval_us`: REACH_OUT frames
+        // cannot make us send probes to arbitrary addresses faster than that.
+        if mp.peer_round_at >= 0L && self.now < mp.peer_round_at + nat_round_interval_us { return Ok(()) }
+        mp.peer_round = round
+        mp.peer_round_at = self.now
+        mp.probes = []
+        mp.probe_attempt = 0
+      }
+      if round == mp.peer_round && mp.probes.length() < min_i64(mp.ext.max_nat_addresses.to_int64(), nat_round_addresses.to_int64()).to_int() {
+        let remote = a.canonical().to_remote()
+        let mut known = false
+        for p in mp.probes {
+          if bytes_equal(p.remote, remote) { known = true }
+        }
+        if !known { mp.probes.push(NatProbe::{ remote: remote, challenge: Bytes::new(0), remaining: nat_probe_attempts, next_at: self.now, succeeded: false }) }
+      }
+      Ok(())
+    }
+  }
+}
+
+fn QuicConnection::mp_new_peer_id(self : QuicConnection, path : UInt64, f : NewConnectionIdFrame) -> Result[Unit, UInt64] {
+  let mp = self.mp
+  if self.mp_path_retired_in(mp, path) { return Ok(()) }
+  let mut floor = f.retire_prior_to
+  let mut floor_at = -1
+  for k in 0..<mp.peer_floors.length() {
+    let (p, known) = mp.peer_floors[k]
+    if p == path {
+      floor_at = k
+      if known > floor { floor = known }
+    }
+  }
+  let mut existing = false
+  for id in mp.peer_ids {
+    if id.path == path {
+      if id.sequence == f.sequence_number {
+        if !bytes_equal(id.value, f.connection_id) { return Err(0x0aUL) }
+        existing = true
+      } else if bytes_equal(id.value, f.connection_id) {
+        return Err(0x0aUL)
+      }
+    }
+  }
+  // Retire every CID of the path below the floor (RFC 9000 §19.15, per path), once each.
+  let index = self.slot_index(path)
+  let mut dcid_retired = false
+  let kept : Array[PathPeerId] = []
+  for id in mp.peer_ids {
+    if id.path == path && id.sequence < floor {
+      self.mp_retire_peer(path, id.sequence)?
+      if index >= 0 && bytes_equal(mp.slots[index].dcid, id.value) { dcid_retired = true }
+    } else {
+      kept.push(id)
+    }
+  }
+  mp.peer_ids = kept
+  if floor_at >= 0 { mp.peer_floors[floor_at] = (path, floor) } else { mp.peer_floors.push((path, floor)) }
+  if f.sequence_number < floor {
+    if !existing { self.mp_retire_peer(path, f.sequence_number)? }
+  } else if !existing {
+    let mut count = 0
+    for id in mp.peer_ids {
+      if id.path == path { count = count + 1 }
+    }
+    if count.to_int64().to_uint64() >= self.local.active_connection_id_limit { return Err(0x09UL) }
+    if mp.peer_ids.length() >= 256 { return Err(0x09UL) }
+    mp.peer_ids.push(PathPeerId::{ path: path, sequence: f.sequence_number, value: f.connection_id, token: f.stateless_reset_token, used: false })
+  }
+  // A path waiting for a destination CID, or whose CID was just retired, takes a fresh one.
+  if index >= 0 && (dcid_retired || mp.slots[index].dcid.length() == 0) { mp.slots[index].dcid = self.mp_take_peer_id(path) }
+  Ok(())
+}
+
+///| Send PATH_RETIRE_CONNECTION_ID for a peer CID once, with a bound on how many may be pending.
+fn QuicConnection::mp_retire_peer(self : QuicConnection, path : UInt64, seq : UInt64) -> Result[Unit, UInt64] {
+  let mp = self.mp
+  for done in mp.peer_retired {
+    let (p, q) = done
+    if p == path && q == seq { return Ok(()) }
+  }
+  mp.peer_retired.push((path, seq))
+  // A window of recent retirements suppresses repeats; each one answers a CID the peer issued.
+  if mp.peer_retired.length() > 256 { mp.peer_retired.remove(0) }
+  self.queue_ext(ExtensionFrame::PathRetireConnectionId(path, seq))
+  Ok(())
+}
+
+fn QuicConnection::mp_retire_local_id(self : QuicConnection, path : UInt64, seq : UInt64, dst : Bytes, out : Array[QuicEvent]) -> Result[Unit, UInt64] {
+  let mp = self.mp
+  let mut issued = false
+  for e in mp.local_seqs {
+    let (p, next) = e
+    if p == path && seq < next { issued = true }
+  }
+  if !issued { return Err(0x0aUL) }
+  let kept : Array[PathLocalId] = []
+  let mut removed = false
+  for id in mp.local_ids {
+    if id.path == path && id.sequence == seq {
+      if bytes_equal(id.value, dst) { return Err(0x0aUL) }
+      out.push(QuicEvent::ConnectionIdRetired(seq, id.value))
+      removed = true
+    } else {
+      kept.push(id)
+    }
+  }
+  mp.local_ids = kept
+  // A repeated frame retires nothing and asks for nothing.
+  if removed && !self.mp_path_retired_in(mp, path) { out.push(QuicEvent::Path(PathEvent::IdsNeeded(path, 1))) }
+  Ok(())
+}
+
+///| A PATH_RESPONSE answering one of our NAT probes. Returns true when it did.
+fn QuicConnection::mp_probe_response(self : QuicConnection, data : Bytes) -> Bool {
+  let mp = self.mp
+  if !mp.nat || data.length() != 8 { return false }
+  for p in mp.probes {
+    if p.challenge.length() == 8 && crypto::constant_time_eq(p.challenge, data) {
+      p.succeeded = true
+      p.remaining = 0
+      p.challenge = Bytes::new(0)
+      if self.role is Role::Client {
+        let addr = PathAddr::new(self.rx_path.local, self.rx_path.remote)
+        let mut open = false
+        for i in 0..<mp.slots.length() {
+          if !mp.slots[i].abandoned && self.slot_active(i).addr.equals(addr) { open = true }
+        }
+        if !open { mp.queued_open.push(addr) }
+      }
+      return true
+    }
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------------------------
+
+fn QuicConnection::ext_transmission(self : QuicConnection, frame : ExtensionFrame) -> Option[Transmission] {
+  match encode_extension_frame(frame) {
+    Ok(bytes) => Some(Transmission::{
+      frame: Frame::Ping, reliable: true, stream_bytes: 0, delivered: false, queued: true, lazy: false,
+      src: self.empty, src_start: 0, ext: bytes,
+    })
+    Err(_) => None
+  }
+}
+
+///| Queue an extension frame on whichever path carries connection-level frames.
+fn QuicConnection::queue_ext(self : QuicConnection, frame : ExtensionFrame) -> Unit {
+  match self.ext_transmission(frame) {
+    Some(t) => self.spaces[2].pending.push(t)
+    None => ()
+  }
+}
+
+///| The frames that must go on the current path: OBSERVED_ADDRESS and keep-alive PINGs.
+fn QuicConnection::mp_own(self : QuicConnection) -> Array[Transmission] {
+  let mp = self.mp
+  if mp.slots.length() == 0 { return mp.empty_own }
+  let slot = mp.slots[mp.cur]
+  if slot.report_pending && !slot.abandoned {
+    slot.report_pending = false
+    match IpPort::from_remote(self.active.addr.remote) {
+      Some(a) => {
+        match self.ext_transmission(ExtensionFrame::ObservedAddress(mp.report_seq, a)) {
+          Some(t) => {
+            mp.report_seq = mp.report_seq + 1UL
+            // About this path only: never retransmitted elsewhere (the next validation reports
+            // again).
+            slot.own.push(Transmission::{ ..t, reliable: false })
+          }
+          None => ()
+        }
+      }
+      // Not an IP path (a relay or custom transport): nothing to report.
+      None => ()
+    }
+  }
+  slot.own
+}
+
+///| Send on every usable path: the primary one carries the connection-level queue, the others
+///| only their acknowledgements, path validation, keep-alives and probes.
+fn QuicConnection::flush_multipath(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  let mp = self.mp
+  if mp.queued_open.length() > 0 || self.mp_probes_pending() {
+    // Probes and new paths go from path 0, or from the data path once path 0 is abandoned.
+    self.use_slot(if mp.slots[0].abandoned { self.mp_primary() } else { 0 })
+    self.mp_open_queued()
+    self.mp_send_probes(out)
+  }
+  let primary = self.mp_primary()
+  for i in 0..<mp.slots.length() {
+    if self.closed { break }
+    let slot = mp.slots[i]
+    if i == primary || slot.abandoned || (i > 0 && slot.dcid.length() == 0) { continue }
+    // A path that is not current has nothing to send before its remembered timers.
+    let own_ready = (slot.own.length() > 0 || slot.report_pending) && slot.s_cc.can_send(min_send_udp_payload_size.to_int64()) && slot.s_pace_at <= self.now
+    if i != mp.cur && slot.due > self.now && !own_ready && slot.s_probes == 0 &&
+    !slot.s_active.challenge_pending && slot.s_path_responses.length() == 0 && !slot.s_pmtud.enabled { continue }
+    self.use_slot(i)
+    mp.data_allowed = false
+    self.flush_path(out)
+  }
+  if !self.closed {
+    self.use_slot(primary)
+    mp.data_allowed = true
+    self.flush_path(out)
+  }
+  mp.data_allowed = true
+}
+
+fn QuicConnection::mp_open_queued(self : QuicConnection) -> Unit {
+  let mp = self.mp
+  if mp.queued_open.length() == 0 { return }
+  let pending = mp.queued_open
+  mp.queued_open = []
+  for addr in pending {
+    let _ = self.open_path_inner(addr, PathStatus::Backup)
+  }
+}
+
+///| Whether a NAT probe still has attempts left.
+fn QuicConnection::mp_probes_pending(self : QuicConnection) -> Bool {
+  if !self.mp.nat { return false }
+  for p in self.mp.probes {
+    if !p.succeeded && p.remaining > 0 { return true }
+  }
+  false
+}
+
+///| Send due NAT probes: off-path PATH_CHALLENGE packets on path 0 to the candidate addresses.
+fn QuicConnection::mp_send_probes(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  let mp = self.mp
+  if !mp.nat || mp.probes.length() == 0 || !self.connected || self.closed { return }
+  let local = if mp.nat_local.length() > 0 { mp.nat_local } else { self.active.addr.local }
+  let mut sent = false
+  for p in mp.probes {
+    if p.succeeded || p.remaining <= 0 || self.now < p.next_at { continue }
+    let data = self.challenge_data()
+    if data.length() != 8 { return }
+    p.challenge = data
+    p.remaining = p.remaining - 1
+    let probe = PathState::new(PathAddr::new(local, p.remote), false)
+    // Not padded: a probe only opens NAT mappings (noq does the same).
+    let result = self.send_probe(probe, Frame::PathChallenge(data), out)
+    if result == path_send_fatal { return }
+    sent = true
+  }
+  if sent {
+    mp.probe_attempt = mp.probe_attempt + 1
+    let base = initial_rtt_us / 10L
+    let shift = if mp.probe_attempt > 8 { 8 } else { mp.probe_attempt }
+    let interval = min_i64(base * (1L << shift) - base * (1L << (shift - 1)), 2000000L)
+    for p in mp.probes {
+      if !p.succeeded && p.remaining > 0 { p.next_at = self.now + max_i64(interval, base) }
+    }
+  }
+}
+
+///| Seal one unpadded probing frame on the current path's packet number space to `path`.
+fn QuicConnection::send_probe(self : QuicConnection, path : PathState, frame : Frame, out : Array[QuicEvent]) -> Int {
+  let data = match encode_frame(frame) {
+    Ok(d) => d
+    Err(_) => return path_send_done
+  }
+  let space = self.spaces[2]
+  let pn = space.next_pn
+  match self.seal_to(2, data, 0, self.tx_dst(), min_send_udp_payload_size) {
+    Ok(packet) => {
+      space.remember_ack_only(pn, self.now, self.keys[2].tx.generation)
+      self.stat_bytes_sent = self.stat_bytes_sent + packet.length().to_int64().to_uint64()
+      self.push_transmit(out, Transmit::{ path: path.addr, ecn: EcnCodepoint::NotEct, data: packet })
+      path_send_done
+    }
+    Err(_) => path_send_fatal
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Timers
+// ---------------------------------------------------------------------------------------------
+
+fn QuicConnection::mp_deadline(self : QuicConnection) -> Int64 {
+  let mp = self.mp
+  let none = 9223372036854775807L
+  let mut due = none
+  let primary = self.mp_primary()
+  let back = mp.cur
+  for i in 0..<mp.slots.length() {
+    let slot = mp.slots[i]
+    if slot.abandoned {
+      due = min_i64(due, slot.drain_until)
+      continue
+    }
+    if i == mp.cur || i == primary {
+      // The current path and the data path: their timers live in the engine.
+      self.use_slot(i)
+      mp.data_allowed = i == primary
+      match self.path_part_deadline() {
+        Some(t) => due = min_i64(due, t)
+        None => ()
+      }
+      mp.data_allowed = true
+    } else {
+      due = min_i64(due, slot.due)
+      // Frames queued for the path since it was swapped out go once its window allows.
+      if (slot.own.length() > 0 || slot.report_pending) && slot.s_cc.can_send(min_send_udp_payload_size.to_int64()) {
+        due = min_i64(due, max_i64(self.now, slot.s_pace_at))
+      }
+    }
+    if self.slot_active(i).validated {
+      if mp.ext.path_keep_alive_us > 0L && !slot.ping_queued && (i == 0 || slot.dcid.length() > 0) {
+        let eliciting = if i == mp.cur { self.spaces[2].last_eliciting } else { slot.s_last_eliciting }
+        let last = match eliciting { Some(t) => t; None => slot.last_rx }
+        due = min_i64(due, last + mp.ext.path_keep_alive_us)
+      }
+      if mp.ext.path_idle_timeout_us > 0L && self.mp_has_live_other_path(i) {
+        due = min_i64(due, slot.last_rx + self.mp_idle_timeout(i))
+      }
+    }
+  }
+  self.use_slot(back)
+  if mp.nat {
+    for p in mp.probes {
+      if !p.succeeded && p.remaining > 0 { due = min_i64(due, p.next_at) }
+    }
+  }
+  if mp.queued.length() > 0 || mp.queued_open.length() > 0 { due = min_i64(due, self.now) }
+  due
+}
+
+fn QuicConnection::mp_has_other_path(self : QuicConnection, i : Int) -> Bool {
+  for j in 0..<self.mp.slots.length() {
+    if j != i && self.slot_usable(j) { return true }
+  }
+  false
+}
+
+///| Whether a silent path `i` may be abandoned: another usable path remains, and either `i` is
+///| a path we selected for data or the other path heard from the peer more recently (a silent
+///| backup path is never dropped in favour of a path that is even more silent).
+fn QuicConnection::mp_has_live_other_path(self : QuicConnection, i : Int) -> Bool {
+  let slot = self.mp.slots[i]
+  // A silent path we selected for data goes first: a peer that acknowledges backup paths on
+  // the data path makes them look as silent as the dead one.
+  let selected = slot.local_status == PathStatus::Available
+  for j in 0..<self.mp.slots.length() {
+    if j != i && self.slot_usable(j) && (selected || self.mp.slots[j].last_rx > slot.last_rx) { return true }
+  }
+  false
+}
+
+///| The idle timeout of path `i`. A path both sides mark backup carries no data, and a peer may
+///| acknowledge it on another path and keep it alive only with its own keep-alives (iroh: 5 s),
+///| so it gets five times the configured timeout.
+fn QuicConnection::mp_idle_timeout(self : QuicConnection, i : Int) -> Int64 {
+  let slot = self.mp.slots[i]
+  let base = self.mp.ext.path_idle_timeout_us
+  if slot.local_status == PathStatus::Backup && slot.remote_status == PathStatus::Backup { 5L * base } else { base }
+}
+
+fn QuicConnection::mp_tick(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  let mp = self.mp
+  for e in mp.queued { out.push(e) }
+  mp.queued = []
+  let mut i = 0
+  while i < mp.slots.length() && !self.closed {
+    let slot = mp.slots[i]
+    if slot.abandoned {
+      i = i + 1
+      continue
+    }
+    let active = self.slot_active(i)
+    if i > 0 && !active.validated && active.challenge.length() > 0 && self.now >= active.challenge_deadline {
+      // Path validation failed (draft-ietf-quic-multipath §3.1).
+      self.abandon_slot(i, path_error_unstable_or_poor, out)
+      i = i + 1
+      continue
+    }
+    if active.validated && mp.ext.path_idle_timeout_us > 0L && self.now >= slot.last_rx + self.mp_idle_timeout(i) && self.mp_has_live_other_path(i) {
+      self.abandon_slot(i, path_error_unstable_or_poor, out)
+      i = i + 1
+      continue
+    }
+    if active.validated && mp.ext.path_keep_alive_us > 0L && !slot.ping_queued && (i == 0 || slot.dcid.length() > 0) {
+      let eliciting = if i == mp.cur { self.spaces[2].last_eliciting } else { slot.s_last_eliciting }
+      let last = match eliciting { Some(t) => t; None => slot.last_rx }
+      if self.now >= last + mp.ext.path_keep_alive_us {
+        slot.ping_queued = true
+        slot.own.push(Transmission::{
+          frame: Frame::Ping, reliable: false, stream_bytes: 0, delivered: false, queued: true, lazy: false,
+          src: self.empty, src_start: 0, ext: self.empty,
+        })
+      }
+    }
+    // Timers of a path that is not current fire no earlier than remembered.
+    if i == mp.cur || slot.due <= self.now {
+      self.use_slot(i)
+      self.tick_path(out)
+    }
+    i = i + 1
+  }
+  // Forget drained paths.
+  let mut drained = false
+  for k in 1..<mp.slots.length() {
+    if mp.slots[k].abandoned && self.now >= mp.slots[k].drain_until { drained = true }
+  }
+  if !drained { return }
+  self.use_slot(0)
+  let kept : Array[PathSlot] = []
+  for k in 0..<mp.slots.length() {
+    let slot = mp.slots[k]
+    if k > 0 && slot.abandoned && self.now >= slot.drain_until {
+      self.mp_forget_path(slot.id, out)
+    } else {
+      kept.push(slot)
+    }
+  }
+  mp.slots.clear()
+  for slot in kept { mp.slots.push(slot) }
+}
+
+fn QuicConnection::mp_forget_path(self : QuicConnection, path : UInt64, out : Array[QuicEvent]) -> Unit {
+  let mp = self.mp
+  let kept : Array[PathLocalId] = []
+  for id in mp.local_ids {
+    if id.path == path { out.push(QuicEvent::ConnectionIdRetired(id.sequence, id.value)) } else { kept.push(id) }
+  }
+  mp.local_ids = kept
+  let peers : Array[PathPeerId] = []
+  for id in mp.peer_ids {
+    if id.path != path { peers.push(id) }
+  }
+  mp.peer_ids = peers
+}
+
+///| Abandon slot `i`: tell the peer, move its in-flight frames to the other paths and allow the
+///| peer one more path ID.
+fn QuicConnection::abandon_slot(self : QuicConnection, i : Int, code : UInt64, out : Array[QuicEvent]) -> Unit {
+  let mp = self.mp
+  let slot = mp.slots[i]
+  if slot.abandoned { return }
+  let back = mp.cur
+  self.use_slot(i)
+  slot.abandoned = true
+  slot.drain_until = self.now + 3L * self.rtt.pto_us(self.peer_ack_delay(), 0)
+  let space = self.spaces[2]
+  for packet in space.sent {
+    if packet.item is Some(item) && self.should_retry(item) {
+      item.queued = true
+      space.pending.push(item)
+    }
+  }
+  space.sent.clear()
+  space.loss_time = None
+  space.last_eliciting = None
+  space.history.pending = 0
+  space.history.deadline = None
+  for t in slot.own {
+    if t.ext.length() > 0 && t.reliable { space.pending.push(t) }
+  }
+  slot.own.clear()
+  self.probes = 0
+  self.active.challenge = Bytes::new(0)
+  self.active.challenge_pending = false
+  self.path_responses = []
+  let addr = self.active.addr
+  self.use_slot(back)
+  if !slot.abandon_sent {
+    slot.abandon_sent = true
+    self.queue_ext(ExtensionFrame::PathAbandon(slot.id, code))
+  }
+  if !path_contains(mp.retired_paths, slot.id) { mp.retired_paths.push(slot.id) }
+  if mp.retired_paths.length() > 64 {
+    // Keep the list bounded: every path ID up to the one dropped counts as retired.
+    let dropped = mp.retired_paths[0]
+    mp.retired_paths.remove(0)
+    if dropped + 1UL > mp.retired_floor { mp.retired_floor = dropped + 1UL }
+  }
+  // draft-ietf-quic-multipath §3.4: allow a replacement path.
+  if mp.local_max < max_path_id_value {
+    mp.local_max = mp.local_max + 1UL
+    self.queue_ext(ExtensionFrame::MaxPathId(mp.local_max))
+    self.mp_issue_ids(out)
+  }
+  out.push(QuicEvent::Path(PathEvent::Abandoned(slot.id, addr, code)))
+}
+
+///| Opening a path to `addr` on the client or server side (multipath negotiated).
+fn QuicConnection::open_path_inner(self : QuicConnection, addr : PathAddr, status : PathStatus) -> Result[UInt64, QuicClientError] {
+  let mp = self.mp
+  if !self.mp_active() || self.closed || !self.confirmed_for_paths() { return Err(QuicClientError::InvalidState) }
+  for i in 0..<mp.slots.length() {
+    if !mp.slots[i].abandoned && self.slot_active(i).addr.equals(addr) { return Err(QuicClientError::InvalidConfig) }
+  }
+  let mut id = mp.next_open
+  while self.mp_path_retired_in(mp, id) || self.slot_index(id) >= 0 { id = id + 1UL }
+  if id > self.mp_max_path_id() { return Err(QuicClientError::StreamLimit) }
+  if !self.mp_has_peer_id(id) || !self.mp_has_local_id(id) { return Err(QuicClientError::WouldBlock) }
+  let slot = self.new_slot(id, PathState::new(addr, false))
+  slot.dcid = self.mp_take_peer_id(id)
+  slot.local_status = status
+  slot.report_pending = mp.report
+  mp.slots.push(slot)
+  mp.next_open = id + 1UL
+  let back = mp.cur
+  self.use_slot(mp.slots.length() - 1)
+  self.start_challenge(self.active)
+  self.use_slot(back)
+  if status == PathStatus::Backup {
+    slot.status_seq = 1UL
+    self.queue_ext(ExtensionFrame::PathStatusUpdate(id, 1UL, PathStatus::Backup))
+  }
+  Ok(id)
+}
+
+///| The current path's validation finished: report a new path once.
+fn QuicConnection::mp_path_validated(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  let mp = self.mp
+  if mp.slots.length() == 0 || mp.cur == 0 { return }
+  let slot = mp.slots[mp.cur]
+  if !slot.opened && !slot.abandoned {
+    slot.opened = true
+    out.push(QuicEvent::Path(PathEvent::Opened(slot.id, self.active.addr)))
+  }
+}
+
+///| A PATH_RESPONSE that did not match the current path: try the other paths' challenges.
+fn QuicConnection::mp_other_path_response(self : QuicConnection, data : Bytes, out : Array[QuicEvent]) -> Unit {
+  let mp = self.mp
+  let back = mp.cur
+  for i in 0..<mp.slots.length() {
+    if i == back || mp.slots[i].abandoned { continue }
+    let a = self.slot_active(i)
+    if !a.validated && a.challenge.length() == 8 && crypto::constant_time_eq(a.challenge, data) {
+      self.use_slot(i)
+      self.path_response(data, out)
+      self.use_slot(back)
+      return
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------------------------
+
+///| Whether both endpoints enabled Multipath QUIC (known once the handshake completes).
+pub fn QuicConnection::is_multipath(self : QuicConnection) -> Bool {
+  self.mp.negotiated && self.connected
+}
+
+///| The extension parameters this endpoint advertised.
+pub fn QuicConnection::extensions(self : QuicConnection) -> TransportExtensions {
+  self.mp.ext
+}
+
+///| The extension parameters the peer advertised (known once its transport parameters arrive).
+pub fn QuicConnection::peer_extensions(self : QuicConnection) -> TransportExtensions {
+  self.mp.peer_ext
+}
+
+///| Open a new path to `addr` (multipath only) and validate it. Returns the path ID; the path
+///| is reported with `PathEvent::Opened` once validated. Call `poll_us` to send. Fails with
+///| `StreamLimit` at the peer's maximum path ID and `WouldBlock` without connection IDs for it.
+pub fn QuicConnection::open_path_us(self : QuicConnection, addr : PathAddr, status : PathStatus, now_us : Int64) -> Result[UInt64, QuicClientError] {
+  self.set_now_us(now_us)
+  self.open_path_inner(addr, status)
+}
+
+///| Set the status we advertise for a path (PATH_STATUS_AVAILABLE / PATH_STATUS_BACKUP).
+pub fn QuicConnection::set_path_status(self : QuicConnection, path_id : UInt64, status : PathStatus) -> Result[Unit, QuicClientError] {
+  if !self.mp_active() || self.closed { return Err(QuicClientError::InvalidState) }
+  let i = self.slot_index(path_id)
+  if i < 0 || self.mp.slots[i].abandoned { return Err(QuicClientError::InvalidConfig) }
+  let slot = self.mp.slots[i]
+  if slot.local_status == status { return Ok(()) }
+  slot.local_status = status
+  slot.status_seq = slot.status_seq + 1UL
+  self.queue_ext(ExtensionFrame::PathStatusUpdate(path_id, slot.status_seq, status))
+  Ok(())
+}
+
+///| Abandon a path (PATH_ABANDON). The last usable path cannot be abandoned.
+pub fn QuicConnection::close_path(self : QuicConnection, path_id : UInt64, error_code : UInt64) -> Result[Unit, QuicClientError] {
+  if !self.mp_active() || self.closed { return Err(QuicClientError::InvalidState) }
+  let i = self.slot_index(path_id)
+  if i < 0 || self.mp.slots[i].abandoned { return Err(QuicClientError::InvalidConfig) }
+  if !self.mp_has_other_path(i) { return Err(QuicClientError::InvalidState) }
+  self.abandon_slot(i, error_code, self.mp.queued)
+  Ok(())
+}
+
+///| The paths (path 0 only without multipath), abandoned ones excluded.
+pub fn QuicConnection::paths(self : QuicConnection) -> Array[PathInfo] {
+  let mp = self.mp
+  let out : Array[PathInfo] = []
+  if mp.slots.length() == 0 {
+    out.push(PathInfo::{
+      id: 0UL, addr: self.active.addr, validated: self.active.validated, local_status: PathStatus::Available,
+      remote_status: PathStatus::Available, smoothed_rtt_us: self.rtt.smoothed_rtt_us, congestion_window: self.cc.cwnd_bytes(),
+      bytes_sent: self.active.sent, bytes_received: self.active.received,
+    })
+    return out
+  }
+  for i in 0..<mp.slots.length() {
+    let slot = mp.slots[i]
+    if slot.abandoned { continue }
+    let a = self.slot_active(i)
+    let rtt = if i == mp.cur { self.rtt } else { slot.s_rtt }
+    let cc = if i == mp.cur { self.cc } else { slot.s_cc }
+    out.push(PathInfo::{
+      id: slot.id, addr: a.addr, validated: a.validated, local_status: slot.local_status, remote_status: slot.remote_status,
+      smoothed_rtt_us: rtt.smoothed_rtt_us, congestion_window: cc.cwnd_bytes(), bytes_sent: a.sent, bytes_received: a.received,
+    })
+  }
+  out
+}
+
+///| Issue a connection ID for `path_id` (multipath; 1..= the negotiated maximum path ID), like
+///| `add_connection_id` for path 0. CIDs must have the connection's CID length.
+pub fn QuicConnection::add_path_connection_id(self : QuicConnection, path_id : UInt64, id : Bytes, reset_token : Bytes) -> Result[UInt64, QuicClientError] {
+  let mp = self.mp
+  if !self.mp_active() || self.closed { return Err(QuicClientError::InvalidState) }
+  if path_id == 0UL { return self.add_connection_id(id, reset_token) }
+  if path_id > self.mp_max_path_id() || self.mp_path_retired_in(mp, path_id) { return Err(QuicClientError::InvalidConfig) }
+  if id.length() != self.ids.local_length || reset_token.length() != 16 { return Err(QuicClientError::InvalidConfig) }
+  let mut count = 0
+  for existing in mp.local_ids {
+    if bytes_equal(existing.value, id) { return Err(QuicClientError::InvalidConfig) }
+    if existing.path == path_id { count = count + 1 }
+  }
+  for existing in self.ids.locals {
+    if bytes_equal(existing.value, id) { return Err(QuicClientError::InvalidConfig) }
+  }
+  let peer_limit = match self.peer { Some(params) => params.active_connection_id_limit; None => 2UL }
+  if count.to_int64().to_uint64() >= peer_limit || mp.local_ids.length() >= 256 { return Err(QuicClientError::WouldBlock) }
+  let mut seq = 0UL
+  let mut found = false
+  for k in 0..<mp.local_seqs.length() {
+    let (p, next) = mp.local_seqs[k]
+    if p == path_id {
+      seq = next
+      found = true
+      mp.local_seqs[k] = (p, next + 1UL)
+    }
+  }
+  if !found { mp.local_seqs.push((path_id, 1UL)) }
+  let value = id.slice(0, id.length())
+  let token = reset_token.slice(0, 16)
+  mp.local_ids.push(PathLocalId::{ path: path_id, sequence: seq, value: value, token: token })
+  self.queue_ext(ExtensionFrame::PathNewConnectionId(path_id, NewConnectionIdFrame::{
+    sequence_number: seq, retire_prior_to: 0UL, connection_id: value, stateless_reset_token: token,
+  }))
+  Ok(seq)
+}
+
+///| Add a local address (6- or 18-byte remote encoding) to advertise for NAT traversal: a
+///| server sends it in ADD_ADDRESS, a client in the REACH_OUT frames of its next round.
+pub fn QuicConnection::add_nat_address(self : QuicConnection, remote : Bytes) -> Result[Unit, QuicClientError] {
+  let mp = self.mp
+  if !mp.nat || self.closed || !self.connected { return Err(QuicClientError::InvalidState) }
+  if IpPort::from_remote(remote) is None { return Err(QuicClientError::InvalidConfig) }
+  for e in mp.nat_locals {
+    let (_, r) = e
+    if bytes_equal(r, remote) { return Ok(()) }
+  }
+  if mp.nat_locals.length() >= mp.peer_ext.max_nat_addresses { return Err(QuicClientError::WouldBlock) }
+  let seq = mp.next_add_seq
+  mp.next_add_seq = seq + 1UL
+  let copy = remote.slice(0, remote.length())
+  mp.nat_locals.push((seq, copy))
+  if self.role is Role::Server {
+    match IpPort::from_remote(copy) {
+      Some(a) => self.queue_ext(ExtensionFrame::AddAddress(seq, a))
+      None => ()
+    }
+  }
+  Ok(())
+}
+
+///| Withdraw a local NAT traversal address.
+pub fn QuicConnection::remove_nat_address(self : QuicConnection, remote : Bytes) -> Result[Unit, QuicClientError] {
+  let mp = self.mp
+  if !mp.nat || self.closed { return Err(QuicClientError::InvalidState) }
+  let kept : Array[(UInt64, Bytes)] = []
+  for e in mp.nat_locals {
+    let (seq, r) = e
+    if bytes_equal(r, remote) {
+      if self.role is Role::Server { self.queue_ext(ExtensionFrame::RemoveAddress(seq)) }
+    } else {
+      kept.push(e)
+    }
+  }
+  mp.nat_locals = kept
+  Ok(())
+}
+
+///| The local NAT traversal addresses.
+pub fn QuicConnection::local_nat_addresses(self : QuicConnection) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  for e in self.mp.nat_locals {
+    let (_, r) = e
+    out.push(r)
+  }
+  out
+}
+
+///| The addresses the peer advertised for NAT traversal.
+pub fn QuicConnection::remote_nat_addresses(self : QuicConnection) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  for e in self.mp.nat_remotes {
+    let (_, r) = e
+    out.push(r)
+  }
+  out
+}
+
+///| Whether the NAT traversal extension was negotiated.
+pub fn QuicConnection::is_nat_traversal(self : QuicConnection) -> Bool {
+  self.mp.nat && self.connected
+}
+
+///| The `PathAddr.local` NAT probes and the paths they open use (the host's UDP socket).
+pub fn QuicConnection::set_nat_local(self : QuicConnection, local : Bytes) -> Unit {
+  self.mp.nat_local = local.slice(0, local.length())
+}
+
+///| Start a NAT traversal round (client): send REACH_OUT with our addresses and probe the
+///| server's addresses from the UDP socket named by `local` (the `PathAddr.local` of UDP
+///| paths). A probe that is answered opens a path. Returns the probed remotes.
+pub fn QuicConnection::initiate_nat_traversal_us(self : QuicConnection, local : Bytes, now_us : Int64) -> Result[Array[Bytes], QuicClientError] {
+  let mp = self.mp
+  if !mp.nat || self.closed || !self.confirmed_for_paths() { return Err(QuicClientError::InvalidState) }
+  if self.role is Role::Server { return Err(QuicClientError::InvalidState) }
+  if mp.nat_locals.length() == 0 { return Err(QuicClientError::WouldBlock) }
+  self.set_now_us(now_us)
+  mp.nat_local = local.slice(0, local.length())
+  mp.round = mp.round + 1UL
+  mp.probe_attempt = 0
+  for e in mp.nat_locals {
+    let (_, r) = e
+    match IpPort::from_remote(r) {
+      Some(a) => self.queue_ext(ExtensionFrame::ReachOut(mp.round, a))
+      None => ()
+    }
+  }
+  mp.probes = []
+  let probed : Array[Bytes] = []
+  for e in mp.nat_remotes {
+    let (_, r) = e
+    mp.probes.push(NatProbe::{ remote: r, challenge: Bytes::new(0), remaining: nat_probe_attempts, next_at: self.now, succeeded: false })
+    probed.push(r)
+  }
+  Ok(probed)
+}
+
+///| The address the peer last reported seeing us at (address discovery), if any.
+pub fn QuicConnection::observed_address(self : QuicConnection) -> Option[Bytes] {
+  self.mp.latest_observed
+}
+
+///| Whether sending `frame` on a path is a moment to report the path's address (path
+///| validation: PATH_CHALLENGE or PATH_RESPONSE).
+fn PathSlot::has_observed_report_due(self : PathSlot, frame : Frame) -> Bool {
+  if self.abandoned { return false }
+  match frame {
+    Frame::PathChallenge(_) | Frame::PathResponse(_) => true
+    _ => false
+  }
+}
+
+///| The receive key phase changed on the current path: the other paths learn their first packet
+///| number of the new phase from their next packet in it.
+fn QuicConnection::mp_on_rx_rotate(self : QuicConnection) -> Unit {
+  let mp = self.mp
+  for i in 0..<mp.slots.length() {
+    if i != mp.cur {
+      mp.slots[i].s_rx_first_pn = packet_num_max + 1UL
+      mp.slots[i].s_rx_previous_highest = mp.slots[i].s_history.largest()
+    }
+  }
+}
+
+///| The path stream data goes on: with multipath the validated path both sides mark available
+///| (falling back as paths fail), else the active path.
+pub fn QuicConnection::primary_path(self : QuicConnection) -> PathAddr {
+  if !self.mp_active() { return self.active.addr }
+  self.slot_active(self.mp_primary()).addr
+}
+
+///| The ID of the path stream data goes on (0 without multipath).
+pub fn QuicConnection::primary_path_id(self : QuicConnection) -> UInt64 {
+  if !self.mp_active() { return 0UL }
+  self.mp.slots[self.mp_primary()].id
+}

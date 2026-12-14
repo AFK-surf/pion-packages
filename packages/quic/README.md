@@ -10,6 +10,9 @@ Loss-based controllers grow the window only while it limits sending (RFC 9002 §
 paces directly from its bottleneck-bandwidth estimate, and the sender paces 1-RTT packets with
 at most ten sent back to back after idle (no pacing on paths whose RTT is below the 1 µs clock).
 
+Multipath QUIC (draft-ietf-quic-multipath-17), QUIC address discovery and the NAT traversal
+extension of iroh 1.x are available since 0.3.2 and off by default (see below).
+
 `QuicConnection` is the connection engine; `QuicClient` and `QuicServer` wrap it for each role
 with the same methods (`connection()` returns the engine). `QuicEndpoint` routes a server's
 datagrams to its connections.
@@ -130,6 +133,54 @@ Hosts that name paths call `receive_with_meta(datagram, path, ecn, now_ms)` and 
   `disable_active_migration`). PATH_RESPONSE data is checked in constant time; challenges are
   derived from the TLS exporter.
 
+## Multipath QUIC, address discovery and NAT traversal
+
+Since 0.3.2 a connection can negotiate three extensions through `TransportExtensions` (the last
+argument of `QuicClient::new` / `QuicServer::new`, or `EndpointConfig.extensions`). The default
+enables none of them and puts no extra byte on the wire: single-path connections, `http3` and
+`masque` behave exactly as before. `TransportExtensions::peer_to_peer(max_path_id)` enables all
+three as iroh 1.x does. Codepoints are those of noq-proto 1.7, the QUIC core of iroh 1.0.3:
+
+- **Multipath QUIC** (draft-ietf-quic-multipath-17): `initial_max_path_id` (0x3e); PATH_ACK /
+  PATH_ACK_ECN (0x3e/0x3f), PATH_ABANDON (0x3e75), PATH_STATUS_BACKUP / _AVAILABLE
+  (0x3e76/0x3e77), PATH_NEW_CONNECTION_ID / PATH_RETIRE_CONNECTION_ID (0x3e78/0x3e79), MAX_PATH_ID
+  (0x3e7a), PATHS_BLOCKED (0x3e7b) and PATH_CIDS_BLOCKED (0x3e7c). Every path has its own packet
+  number space, ACK history, loss recovery, RTT, congestion controller, pacing, ECN and PMTUD
+  state and path validation; the 1-RTT nonce XORs the path ID into the first four IV bytes
+  (`multipath_nonce`). `open_path_us(path, status, now_us)` opens and validates a path
+  (`PathEvent::Opened`); a path the peer opens is created by its first packet and validated with
+  PATH_CHALLENGE (3× anti-amplification on the server). `set_path_status`, `close_path`,
+  `paths()`, `primary_path()`: stream data and DATAGRAMs go on the validated path both sides
+  mark available, and move to another path as soon as it fails (two unanswered PTOs and 200 ms of
+  silence); frames in flight on an abandoned path are retransmitted on the others, so streams and
+  DATAGRAMs continue. Connection IDs per path are requested with `PathEvent::IdsNeeded` and
+  issued with `add_path_connection_id` (`QuicEndpoint` does both itself). Abandoning a path
+  raises MAX_PATH_ID by one; path IDs are never reused; peer CIDs per path are bounded by
+  `active_connection_id_limit`, the CID tables and the abandoned-path list are bounded.
+- **Path timers** (local, not on the wire): `path_keep_alive_us` sends a PING on a path that sent
+  nothing for that long; `path_idle_timeout_us` abandons a silent path while another path works
+  (five times longer for a path both sides mark backup, which a peer may acknowledge on another
+  path; the freshest path is never dropped). The connection idle timeout stays
+  `TransportParams.max_idle_timeout`.
+- **QUIC address discovery** (draft-ietf-quic-address-discovery, parameter 0x9f81a176, roles
+  send-only / receive-only / both): OBSERVED_ADDRESS (0x9f81a6 / 0x9f81a7) is sent on a path when
+  the handshake completes and whenever the path is validated, only towards a peer that asked
+  for it; reports arrive as `PathEvent::ObservedAddress(path_id, remote)` once per new address
+  (IPv4-mapped IPv6 addresses canonicalised), and `observed_address()` keeps the latest.
+- **NAT traversal** (noq/iroh, parameter 0x3d7f91120401 = number of peer addresses accepted):
+  a server advertises its addresses with `add_nat_address` (ADD_ADDRESS 0x3d7f90/91,
+  REMOVE_ADDRESS 0x3d7f94); the client receives them as `PathEvent::NatAddressAdded` and starts
+  a round with `initiate_nat_traversal_us(local, now_us)`: REACH_OUT (0x3d7f92/93) with its own
+  addresses and off-path PATH_CHALLENGE probes on path 0 (nine attempts with capped exponential
+  backoff); the server probes the client's addresses; an answered probe opens a path. Probing
+  packets from addresses being probed are accepted on both sides.
+
+The verified RFC 9000 frame and transport-parameter codecs are unchanged (the `extract-lean`
+output is byte for byte that of 0.3.1): extension parameters are appended after the RFC 9000
+block (`encode_transport_extensions` / `decode_transport_extensions`, duplicates and illegal
+values refused as noq does) and extension frames are decoded before `decode_frame`
+(`decode_extension_frame`), only when the extension was negotiated, in 1-RTT packets.
+
 ## ECN and path MTU discovery
 
 `enable_ecn()` marks 1-RTT packets ECT(0) and validates the path (RFC 9000 §13.4.2): ACK_ECN
@@ -173,6 +224,20 @@ graceful close and draining, Stateless Reset, Retry with forged, expired and for
 the Retry integrity tag, the 3× anti-amplification limit, NAT rebinding, active migration with
 CID rotation, probing, forged PATH_RESPONSE, a spoofed source address, `disable_active_migration`,
 ECN capable / bleached / CE paths, and PMTU discovery with a black hole.
+`noq_proto_port_test.pion` (31 tests) ports the multipath, address-discovery and NAT-traversal
+tests of noq-proto 1.7 (`src/frame.rs`, `src/transport_parameters.rs`, `src/tests/multipath.rs`,
+each test named after its upstream counterpart): frame and parameter coding and their malformed
+forms, the per-path nonce, negotiation and the single-path fallback, CID issuance per path,
+opening, acknowledging, statuses and scheduling of paths, closing, the last path, validation
+failure, a black-holed path failing over mid-transfer in both directions, remote abandon,
+MAX_PATH_ID after an abandon, per-path observed addresses and their deduplication and roles,
+NAT traversal rounds that open a path or not, keep-alives and the path idle timeout,
+anti-amplification on a new path, bounds of `open_path`, DATAGRAM and streams across a path
+switch, and a key update with two paths. `multipath_hardening_test.pion` (11 tests) adds
+adversarial regressions: forged packets on new paths (no path, no reply, no 60× amplification),
+3× anti-amplification on paths the peer opens, forged packets that must not keep a dead path
+alive, PTO probes on a backup path, per-path CID retirement, key update across paths,
+path-bound address reports, NAT traversal round limits and more than 64 path IDs. 172 tests in all.
 
 Three independent QUIC implementations serve as interoperability peers over real
 localhost UDP on Linux, with `pionc` on PATH:
@@ -207,4 +272,14 @@ ingesting all arrived datagrams before sending: a 64 MiB stream at 1200- and 145
 payloads, 50,000 echoed 1000-byte DATAGRAMs, and 1,000 full handshakes (X25519, Ed25519
 certificate chain, AES-128-GCM) with close. Against quic-go: `quicvarint` and the AES-GCM and
 header-protection primitives of its packet sealer. Results are in
+[`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same workloads against 0.3.1 and
+noq-proto; multipath adds no measurable cost to single-path connections) and
 [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).
+
+## Migrating to 0.3.2
+
+`QuicEvent` has the new variant `Path(PathEvent)` (only produced with `TransportExtensions`):
+exhaustive matches on `QuicEvent` need an arm for it. `EndpointConfig` has the new field
+`extensions`; literals built with `..EndpointConfig::new(..)` are unchanged. `QuicClient::new`,
+`with_congestion_control`, `with_bbr`, `QuicServer::new` and `with_bbr` take an optional last
+argument `extensions`.
