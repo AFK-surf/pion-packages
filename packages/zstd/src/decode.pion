@@ -1,517 +1,833 @@
-///| Complete RFC 8878 Zstandard frame & block decompressor.
-///| Supports multi-frame streams, Skippable Frames, Raw/RLE/Compressed blocks,
-///| 1-stream & 4-stream Huffman literals (FSE & Direct weights, Treeless reuse),
-///| Predefined/RLE/FSE/Repeat sequence modes, Repeat Offsets 1/2/3 (including LL==0),
-///| xxHash64 content checksum verification, and strict `ZstdLimits` DoS protection.
+///| RFC 8878 Zstandard block decoding shared by the one-shot and streaming decoders:
+///| Raw/RLE/Compressed blocks, 1-stream and 4-stream Huffman literals (FSE and Direct
+///| weights, Treeless reuse), Predefined/RLE/FSE/Repeat sequence modes, Repeat Offsets,
+///| and frame and block header parsing. `decompress_with_limits` is the one-shot driver.
 
 let zstd_magic : UInt = 0xFD2FB528U
 let skippable_magic_low : UInt = 0x184D2A50U
 let skippable_magic_high : UInt = 0x184D2A5FU
 let max_block_size_limit : Int = 131072
 
-///| Growable output buffer enforcing `max_output` before any allocation.
-struct OutBuf {
-  mut buf : Bytes
-  mut len : Int
-  max_output : Int
-}
+///| Writable bytes kept past the end of literals and of decoded output, so literal and match
+///| copies may move 8 or 16 bytes at a time and spill over the end of what they produce.
+let wild_slack : Int = 32
+
+///| Error codes of the hot loops, turned into `ZstdError` once outside them.
+let e_empty_stream : Int = -1
+let e_no_sentinel : Int = -2
+let e_underflow : Int = -3
+let e_offset : Int = -4
+let e_rep_zero : Int = -5
+let e_lit_overrun : Int = -6
+let e_block_max : Int = -7
+let e_out_limit : Int = -8
+let e_not_exhausted : Int = -9
+let e_huff_underflow : Int = -10
+let e_huff_not_exhausted : Int = -11
 
 ///|
-fn OutBuf::new(initial_cap : Int, max_output : Int) -> OutBuf {
-  let cap = if initial_cap < 0 {
-    0
-  } else if initial_cap > max_output {
-    max_output
+fn hot_error(code : Int) -> ZstdError {
+  if code == e_empty_stream {
+    ZstdError::InvalidBitstream("empty backward bitstream")
+  } else if code == e_no_sentinel {
+    ZstdError::InvalidBitstream("missing sentinel 1-bit")
+  } else if code == e_underflow {
+    ZstdError::InvalidBitstream("backward bitstream underflow")
+  } else if code == e_offset {
+    ZstdError::InvalidOffset("match offset out of frame/window bounds")
+  } else if code == e_rep_zero {
+    ZstdError::InvalidOffset("rep1 - 1 <= 0")
+  } else if code == e_lit_overrun {
+    ZstdError::InvalidSequences("sequence literal length overrun")
+  } else if code == e_block_max {
+    ZstdError::InvalidSequences("block decompressed size exceeds block_max")
+  } else if code == e_out_limit {
+    ZstdError::LimitExceeded("decompressed output exceeded max_output_bytes")
+  } else if code == e_huff_underflow {
+    ZstdError::InvalidBitstream("Huffman stream underflow")
+  } else if code == e_huff_not_exhausted {
+    ZstdError::InvalidBitstream("Huffman stream did not exhaust cleanly")
   } else {
-    initial_cap
+    ZstdError::InvalidBitstream("sequence bitstream did not exhaust cleanly")
   }
-  OutBuf::{ buf: Bytes::new(cap), len: 0, max_output: max_output }
 }
 
-///| Ensure room for `extra` additional bytes, rejecting before allocation if over `max_output`.
-fn OutBuf::ensure(self : OutBuf, extra : Int) -> Result[Unit, ZstdError] {
-  if extra < 0 {
-    return Err(ZstdError::LimitExceeded("negative output write"))
+///| Build a predefined sequence table once (the RFC distributions are valid by construction).
+fn predef_seq_entries(
+  norm : FixedArray[Int],
+  max_sym : Int,
+  accuracy_log : Int,
+  val_base : ImmArray[Int],
+  val_bits : ImmArray[Int],
+  is_offset : Bool,
+) -> ImmArray[Int64] {
+  // The RFC distributions are valid: the error arm (all-zero entries) is unreachable.
+  let out : FixedArray[Int64] = FixedArray::make(1 << accuracy_log, 0L)
+  match fse_build_table(norm, max_sym, accuracy_log) {
+    Ok(t) => bake_seq_entries(t.entries, out, 0, val_base, val_bits, is_offset)
+    Err(_) => ()
   }
-  let needed = self.len.to_int64() + extra.to_int64()
-  if needed > self.max_output.to_int64() {
-    return Err(
-      ZstdError::LimitExceeded("decompressed output exceeded max_output_bytes"),
-    )
-  }
-  let needed_i = needed.to_int()
-  if needed_i <= self.buf.length() {
-    return Ok(())
-  }
-  let mut new_cap : Int64 = if self.buf.length() < 1024 {
-    1024L
-  } else {
-    self.buf.length().to_int64()
-  }
-  while new_cap < needed {
-    new_cap = new_cap + (new_cap >> 1) + 1024L
-  }
-  let cap_limit = self.max_output.to_int64()
-  if new_cap > cap_limit {
-    new_cap = cap_limit
-  }
-  let nb = Bytes::new(new_cap.to_int())
-  self.buf.blit_to(nb, 0, 0, self.len)
-  self.buf = nb
-  Ok(())
+  out.to_imm()
 }
 
-///|
-fn OutBuf::write_slice(
-  self : OutBuf,
-  src : Bytes,
-  start : Int,
-  count : Int,
-) -> Result[Unit, ZstdError] {
-  if count == 0 {
-    return Ok(())
+let predef_ll_entries : ImmArray[Int64] = predef_seq_entries(
+  build_predef_ll_norm(),
+  35,
+  6,
+  ll_base,
+  ll_bits,
+  false,
+)
+let predef_of_entries : ImmArray[Int64] = predef_seq_entries(
+  build_predef_of_norm(),
+  28,
+  5,
+  ll_base,
+  ll_bits,
+  true,
+)
+let predef_ml_entries : ImmArray[Int64] = predef_seq_entries(
+  build_predef_ml_norm(),
+  52,
+  6,
+  ml_base,
+  ml_bits,
+  false,
+)
+
+///| Pack FSE decoding entries (`sym | nb << 8 | base << 16`) as sequence entries:
+///| `value_base | extra_bits << 17 | fse_nb << 22 | fse_base << 26`. Offsets keep their
+///| code in both the value and extra-bits fields.
+fn bake_seq_entries(
+  src : FixedArray[Int],
+  out : FixedArray[Int64],
+  base : Int,
+  val_base : ImmArray[Int],
+  val_bits : ImmArray[Int],
+  is_offset : Bool,
+) -> Unit {
+  let n = src.length()
+  let mut i = 0
+  while i < n {
+    let e = src[i]
+    let sym = e & 255
+    let fse_nb = (e >> 8) & 255
+    let fse_base = e >> 16
+    let head = if is_offset {
+      sym.to_int64() | (sym.to_int64() << 17)
+    } else {
+      val_base[sym].to_int64() | (val_bits[sym].to_int64() << 17)
+    }
+    out[base + i] = head | (fse_nb.to_int64() << 22) | (fse_base.to_int64() << 26)
+    i = i + 1
   }
-  match self.ensure(count) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
-  src.blit_to(self.buf, start, self.len, count)
-  self.len = self.len + count
-  Ok(())
 }
 
-///|
-fn OutBuf::write_repeat(
-  self : OutBuf,
-  byte_val : Byte,
-  count : Int,
-) -> Result[Unit, ZstdError] {
-  if count == 0 {
-    return Ok(())
-  }
-  match self.ensure(count) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
-  let dst = self.buf
-  let mut dp = self.len
-  let end = dp + count
-  while dp + 4 <= end {
-    dst[dp] = byte_val
-    dst[dp + 1] = byte_val
-    dst[dp + 2] = byte_val
-    dst[dp + 3] = byte_val
-    dp = dp + 4
-  }
-  while dp < end {
-    dst[dp] = byte_val
-    dp = dp + 1
-  }
-  self.len = dp
-  Ok(())
+///| One sequence table slot (LL, OF or ML) inside `DecCore::tables` at `base`: accuracy
+///| log, and `valid` once set in the current frame.
+struct SeqSlot {
+  base : Int
+  mut accuracy_log : Int
+  mut valid : Bool
 }
 
-///|
-fn OutBuf::write_fixed_slice(
-  self : OutBuf,
-  src : FixedArray[Byte],
-  start : Int,
-  count : Int,
-) -> Result[Unit, ZstdError] {
-  if count == 0 {
-    return Ok(())
-  }
-  match self.ensure(count) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
-  self.buf.copy_from_fixed_array(self.len, src, start, count)
-  self.len = self.len + count
-  Ok(())
-}
-
-///| Per-frame persistent decoder state (tables, repeat offsets, reusable literals scratch).
-struct FrameState {
+///| Reusable decoding workspace: repeat offsets, entropy tables of the current frame, the
+///| literals buffer and decoded sequences. One per decoder, reset at each frame.
+struct DecCore {
   mut rep1 : Int
   mut rep2 : Int
   mut rep3 : Int
-  mut prev_huff : Option[HuffTable]
-  mut prev_ll : Option[SeqFseTable]
-  mut prev_of : Option[FseTable]
-  mut prev_ml : Option[SeqFseTable]
-  mut lit_scratch : FixedArray[Byte]
+  mut lits : Bytes
+  huff : FixedArray[Int]
+  mut huff_bits : Int
+  mut huff_valid : Bool
+  ///| LL entries at 0, OF at 512, ML at 1024 (one base pointer for the decode loop).
+  tables : FixedArray[Int64]
+  ll : SeqSlot
+  of : SeqSlot
+  ml : SeqSlot
+  ///| Decoded sequences, three slots each: literal length, match length, offset value.
+  mut seqs : FixedArray[Int]
 }
 
 ///|
-fn FrameState::new() -> FrameState {
-  FrameState::{
+fn DecCore::new() -> DecCore {
+  DecCore::{
     rep1: 1,
     rep2: 4,
     rep3: 8,
-    prev_huff: None,
-    prev_ll: None,
-    prev_of: None,
-    prev_ml: None,
-    lit_scratch: FixedArray::make(0, (0).to_byte()),
+    lits: Bytes::new(0),
+    huff: FixedArray::make(2048, 0),
+    huff_bits: 0,
+    huff_valid: false,
+    tables: FixedArray::make(1536, 0L),
+    ll: SeqSlot::{ base: 0, accuracy_log: 0, valid: false },
+    of: SeqSlot::{ base: 512, accuracy_log: 0, valid: false },
+    ml: SeqSlot::{ base: 1024, accuracy_log: 0, valid: false },
+    seqs: FixedArray::make(0, 0),
   }
 }
 
-///| LZ overlap repeats newly written bytes. Copy no more than the available
-///| prefix at a time, doubling it after each blit. A single memmove would
-///| read bytes that have not been produced yet when length > offset.
-fn copy_long_match(dst : Bytes, dp : Int, offset : Int, len : Int) -> Unit {
-  let src = dp - offset
-  let mut available = offset
-  let mut remaining = len
-  while remaining > available {
-    dst.blit_to(dst, src, src + available, available)
-    remaining = remaining - available
-    available = available * 2
-  }
-  dst.blit_to(dst, src, src + available, remaining)
+///| Start a frame: repeat offsets back to `1, 4, 8`, no tables to repeat.
+fn DecCore::reset_frame(self : DecCore) -> Unit {
+  self.rep1 = 1
+  self.rep2 = 4
+  self.rep3 = 8
+  self.huff_valid = false
+  self.ll.valid = false
+  self.of.valid = false
+  self.ml.valid = false
 }
 
-///| Execute `num_seq` Zstandard sequences directly into pre-reserved `dst`.
-///| Returns new `dp >= 0` on success, or negative error code (`-1..-9`) on failure
-///| to keep `Result`/`ZstdError` heap allocations completely out of the hot loop.
-fn decode_sequences_loop(
-  data : Bytes,
-  pos : Int,
-  block_end : Int,
+///| Room for `n` literals plus the copy slack.
+fn DecCore::reserve_lits(self : DecCore, n : Int) -> Unit {
+  if self.lits.length() < n + wild_slack {
+    let cap = if n < 4096 { 4096 } else { n }
+    self.lits = Bytes::new(cap + wild_slack)
+  }
+}
+
+///| Bytes the workspace holds allocated.
+fn DecCore::retained_bytes(self : DecCore) -> Int {
+  self.lits.length() + self.seqs.length() * 4 + 2048 * 4 + 1536 * 8
+}
+
+///| Copy predefined entries into `slot`.
+fn DecCore::load_predef(
+  self : DecCore,
+  slot : SeqSlot,
+  src : ImmArray[Int64],
+  accuracy_log : Int,
+) -> Unit {
+  let n = src.length()
+  let mut i = 0
+  while i < n {
+    self.tables[slot.base + i] = src[i]
+    i = i + 1
+  }
+  slot.accuracy_log = accuracy_log
+  slot.valid = true
+}
+
+///| Small-offset LZ77 match copy (`offset < 16`) inside `dp` at `d`, writing up to 7 bytes past
+///| `d + len`, which the caller keeps inside the buffer.
+fn match_copy_short(dp : Ptr, d : Int64, offset : Int, len : Int) -> Unit {
+  let end = d + len.to_int64()
+  let off = offset.to_int64()
+  if offset >= 8 {
+    let mut di = d
+    while di < end {
+      ptr_write_i64(dp, di, ptr_read_i64(dp, di - off))
+      di = di + 8L
+    }
+    return
+  }
+  // The pattern repeats every `offset` bytes, so also every `period` bytes, a multiple of
+  // `offset` no smaller than 8: copy that much byte by byte, then 8 bytes at a time.
+  let period = if offset <= 2 || offset == 4 {
+    8
+  } else if offset == 3 {
+    9
+  } else {
+    offset * 2
+  }
+  let head = if len < period { len } else { period }
+  let mut di = d
+  let head_end = d + head.to_int64()
+  while di < head_end {
+    ptr_write_u8(dp, di, ptr_read_u8(dp, di - off))
+    di = di + 1L
+  }
+  let p = period.to_int64()
+  while di < end {
+    ptr_write_i64(dp, di, ptr_read_i64(dp, di - p))
+    di = di + 8L
+  }
+}
+
+///| Decode the `num_seq` sequences of the bitstream `src[s_start..s_end]` into `core.seqs`
+///| (literal length, match length, offset value; `-1` for an offset code above 30).
+///| Returns 0 or an error code.
+fn decode_seqs(
+  src : Bytes,
+  s_start : Int,
+  s_end : Int,
   num_seq : Int,
-  lits : FixedArray[Byte],
-  lit_len : Int,
-  block_max : Int,
-  block_out_cap : Int,
-  window_size : Int64,
-  frame_start_out : Int,
-  state : FrameState,
-  out : OutBuf,
-  dst : Bytes,
-  block_out_start : Int,
-  ll_tbl : SeqFseTable,
-  of_tbl : FseTable,
-  ml_tbl : SeqFseTable,
+  core : DecCore,
 ) -> Int {
-  if block_end <= pos || pos < 0 || block_end > data.length() {
-    return -1
+  if s_end <= s_start {
+    return e_empty_stream
   }
-  let last_byte = data[block_end - 1].to_int()
-  if last_byte == 0 {
-    return -2
+  let last = src[s_end - 1].to_int()
+  if last == 0 {
+    return e_no_sentinel
   }
-  let init_hb = high_bit(last_byte)
-  let mut byte_pos = block_end - 1
-  let mut bit_buf : UInt64 = (last_byte & ((1 << init_hb) - 1)).to_int64().to_uint64()
-  let mut bits_avail = init_hb
-  while bits_avail <= 56 && byte_pos > pos {
-    byte_pos = byte_pos - 1
-    bit_buf = (bit_buf << 8) | data[byte_pos].to_int().to_int64().to_uint64()
-    bits_avail = bits_avail + 8
+  if core.seqs.length() < num_seq * 3 {
+    core.seqs = FixedArray::make(num_seq * 3 + 384, 0)
   }
-
-  let ll_alog = ll_tbl.accuracy_log
-  let of_alog = of_tbl.accuracy_log
-  let ml_alog = ml_tbl.accuracy_log
-  if bits_avail < ll_alog + of_alog + ml_alog {
-    return -3
-  }
-  bits_avail = bits_avail - ll_alog
-  let mut st_ll = ((bit_buf >> bits_avail) & ((1UL << ll_alog) - 1UL)).to_int()
-  bits_avail = bits_avail - of_alog
-  let mut st_of = ((bit_buf >> bits_avail) & ((1UL << of_alog) - 1UL)).to_int()
-  bits_avail = bits_avail - ml_alog
-  let mut st_ml = ((bit_buf >> bits_avail) & ((1UL << ml_alog) - 1UL)).to_int()
-
-  let mut dp = block_out_start
-
-  let ll_entries = ll_tbl.entries
-  let of_entries = of_tbl.entries
-  let ml_entries = ml_tbl.entries
-  let mut lit_pos = 0
-  let mut rep1 = state.rep1
-  let mut rep2 = state.rep2
-  let mut rep3 = state.rep3
-  let mut seq_i = 0
-
-  while seq_i < num_seq {
-    let e_of = of_entries[st_of]
-    let e_ml = ml_entries[st_ml]
-    let e_ll = ll_entries[st_ll]
-    let of_code = e_of & 255
-
-    // Sequential 4-byte fast refill
-    if bits_avail <= 32 && byte_pos >= pos + 4 {
-      byte_pos = byte_pos - 4
-      bit_buf = (bit_buf << 8) |
-      data[byte_pos + 3].to_int().to_int64().to_uint64()
-      bit_buf = (bit_buf << 8) |
-      data[byte_pos + 2].to_int().to_int64().to_uint64()
-      bit_buf = (bit_buf << 8) |
-      data[byte_pos + 1].to_int().to_int64().to_uint64()
-      bit_buf = (bit_buf << 8) | data[byte_pos].to_int().to_int64().to_uint64()
-      bits_avail = bits_avail + 32
+  let sp = bytes_data_ptr(src)
+  let mut ptr = s_start.to_int64()
+  let mut bc = 8 - high_bit(last)
+  let mut cont : UInt64 = 0UL
+  if s_end - s_start >= 8 {
+    ptr = (s_end - 8).to_int64()
+    cont = ptr_read_i64(sp, ptr).reinterpret_as_uint64()
+  } else {
+    let mut i = s_end - 1
+    while i >= s_start {
+      cont = (cont << 8) | src[i].to_int().to_int64().reinterpret_as_uint64()
+      i = i - 1
     }
-
-    // Read extra bits: OF, then ML, then LL
-    let of_extra = if of_code == 0 {
-      0
-    } else {
-      if bits_avail < of_code {
-        while bits_avail <= 56 && byte_pos > pos {
-          byte_pos = byte_pos - 1
-          bit_buf = (bit_buf << 8) |
-          data[byte_pos].to_int().to_int64().to_uint64()
-          bits_avail = bits_avail + 8
-        }
-        if bits_avail < of_code {
-          return -3
-        }
+    bc = bc + (8 - (s_end - s_start)) * 8
+  }
+  let fast_ptr = s_start.to_int64() + 8L
+  let tp = fixed_array_data_ptr(core.tables)
+  let qp = fixed_array_data_ptr(core.seqs)
+  // Initial states: LL, OF, ML (OF and ML entries sit 512 and 1024 slots in).
+  let ll_log = core.ll.accuracy_log
+  let mut st_ll = (((cont << (bc & 63)) >> 1) >> (63 - ll_log)).to_int64()
+  bc = bc + ll_log
+  let of_log = core.of.accuracy_log
+  let mut st_of = (((cont << (bc & 63)) >> 1) >> (63 - of_log)).to_int64() + 512L
+  bc = bc + of_log
+  let ml_log = core.ml.accuracy_log
+  let mut st_ml = (((cont << (bc & 63)) >> 1) >> (63 - ml_log)).to_int64() + 1024L
+  bc = bc + ml_log
+  let mut q = 0L
+  let q_end = num_seq.to_int64() * 12L
+  while q < q_end {
+    // Reload: at least 57 bits are available afterwards unless the stream runs out.
+    if bc > 64 {
+      return e_underflow
+    }
+    if ptr >= fast_ptr {
+      ptr = ptr - (bc >> 3).to_int64()
+      bc = bc & 7
+      cont = ptr_read_i64(sp, ptr).reinterpret_as_uint64()
+    } else if ptr > fast_ptr - 8L {
+      let mut nb = (bc >> 3).to_int64()
+      if ptr - nb < fast_ptr - 8L {
+        nb = ptr - (fast_ptr - 8L)
       }
-      bits_avail = bits_avail - of_code
-      ((bit_buf >> bits_avail) & ((1UL << of_code) - 1UL)).to_int()
+      ptr = ptr - nb
+      bc = bc - nb.to_int() * 8
+      cont = ptr_read_i64(sp, ptr).reinterpret_as_uint64()
     }
-
+    let e_ll = ptr_read_i64(tp, st_ll * 8L)
+    let e_ml = ptr_read_i64(tp, st_ml * 8L)
+    let e_of = ptr_read_i64(tp, st_of * 8L)
+    let of_code = (e_of & 31L).to_int()
     let ml_nb = ((e_ml >> 17) & 31L).to_int()
     let ll_nb = ((e_ll >> 17) & 31L).to_int()
-    let mut match_len = (e_ml & 0x1FFFFL).to_int()
-    let mut lit_count = (e_ll & 0x1FFFFL).to_int()
-    let extra_ml_ll = ml_nb + ll_nb
-    if extra_ml_ll > 0 {
-      if bits_avail < extra_ml_ll {
-        while bits_avail <= 56 && byte_pos > pos {
-          byte_pos = byte_pos - 1
-          bit_buf = (bit_buf << 8) |
-          data[byte_pos].to_int().to_int64().to_uint64()
-          bits_avail = bits_avail + 8
-        }
-        if bits_avail < extra_ml_ll {
-          return -3
-        }
+    let of_extra = (((cont << (bc & 63)) >> 1) >> (63 - of_code)).to_int()
+    bc = bc + of_code
+    ptr_write_i32(
+      qp,
+      q + 8L,
+      if of_code > 30 { -1 } else { (1 << of_code) + of_extra },
+    )
+    ptr_write_i32(
+      qp,
+      q + 4L,
+      (e_ml & 0x1FFFFL).to_int() +
+      (((cont << (bc & 63)) >> 1) >> (63 - ml_nb)).to_int(),
+    )
+    bc = bc + ml_nb
+    if of_code + ml_nb + ll_nb > 31 {
+      if bc > 64 {
+        return e_underflow
       }
-      if ml_nb > 0 {
-        bits_avail = bits_avail - ml_nb
-        match_len = match_len +
-        ((bit_buf >> bits_avail) & ((1UL << ml_nb) - 1UL)).to_int()
-      }
-      if ll_nb > 0 {
-        bits_avail = bits_avail - ll_nb
-        lit_count = lit_count +
-        ((bit_buf >> bits_avail) & ((1UL << ll_nb) - 1UL)).to_int()
+      if ptr >= fast_ptr {
+        ptr = ptr - (bc >> 3).to_int64()
+        bc = bc & 7
+        cont = ptr_read_i64(sp, ptr).reinterpret_as_uint64()
+      } else if ptr > fast_ptr - 8L {
+        let mut nb = (bc >> 3).to_int64()
+        if ptr - nb < fast_ptr - 8L {
+          nb = ptr - (fast_ptr - 8L)
+        }
+        ptr = ptr - nb
+        bc = bc - nb.to_int() * 8
+        cont = ptr_read_i64(sp, ptr).reinterpret_as_uint64()
       }
     }
-
-    // Update FSE states if not the last sequence: LL, then ML, then OF
-    if seq_i + 1 < num_seq {
-      let ll_fse_nb = ((e_ll >> 22) & 15L).to_int()
-      let ml_fse_nb = ((e_ml >> 22) & 15L).to_int()
-      let of_fse_nb = (e_of >> 8) & 255
-      let tot_fse = ll_fse_nb + ml_fse_nb + of_fse_nb
-      if bits_avail < tot_fse {
-        while bits_avail <= 56 && byte_pos > pos {
-          byte_pos = byte_pos - 1
-          bit_buf = (bit_buf << 8) |
-          data[byte_pos].to_int().to_int64().to_uint64()
-          bits_avail = bits_avail + 8
-        }
-        if bits_avail < tot_fse {
-          return -3
-        }
-      }
-      bits_avail = bits_avail - ll_fse_nb
-      st_ll = (e_ll >> 26).to_int() +
-      ((bit_buf >> bits_avail) & ((1UL << ll_fse_nb) - 1UL)).to_int()
-      bits_avail = bits_avail - ml_fse_nb
-      st_ml = (e_ml >> 26).to_int() +
-      ((bit_buf >> bits_avail) & ((1UL << ml_fse_nb) - 1UL)).to_int()
-      bits_avail = bits_avail - of_fse_nb
-      st_of = (e_of >> 16) +
-      ((bit_buf >> bits_avail) & ((1UL << of_fse_nb) - 1UL)).to_int()
+    ptr_write_i32(
+      qp,
+      q,
+      (e_ll & 0x1FFFFL).to_int() +
+      (((cont << (bc & 63)) >> 1) >> (63 - ll_nb)).to_int(),
+    )
+    bc = bc + ll_nb
+    // State updates for all but the last sequence: LL, ML, OF. The last one reads 0 bits
+    // here only if its table says so; skipping it keeps the bit count exact.
+    q = q + 12L
+    if q < q_end {
+      let ll_fnb = ((e_ll >> 22) & 15L).to_int()
+      st_ll = (e_ll >> 26) + (((cont << (bc & 63)) >> 1) >> (63 - ll_fnb)).to_int64()
+      bc = bc + ll_fnb
+      let ml_fnb = ((e_ml >> 22) & 15L).to_int()
+      st_ml = (e_ml >> 26) + (((cont << (bc & 63)) >> 1) >> (63 - ml_fnb)).to_int64() +
+      1024L
+      bc = bc + ml_fnb
+      let of_fnb = ((e_of >> 22) & 15L).to_int()
+      st_of = (e_of >> 26) + (((cont << (bc & 63)) >> 1) >> (63 - of_fnb)).to_int64() +
+      512L
+      bc = bc + of_fnb
     }
+  }
+  // The stream must end exactly here.
+  if bc > 64 {
+    return e_underflow
+  }
+  let start = fast_ptr - 8L
+  if ptr > start {
+    let mut nb = (bc >> 3).to_int64()
+    if ptr - nb < start {
+      nb = ptr - start
+    }
+    ptr = ptr - nb
+    bc = bc - nb.to_int() * 8
+  }
+  if ptr != start || bc != 64 {
+    return e_not_exhausted
+  }
+  0
+}
 
-    // Resolve actual offset using repeat offsets (32-bit Int fast path for of_code 2..30)
-    let offset : Int = if of_code >= 2 {
-      let off = if of_code <= 30 {
-        ((1 << of_code) + of_extra) - 3
-      } else {
-        let off64 = ((1L << of_code) + of_extra.to_int64()) - 3L
-        if off64 > window_size || off64 > max_container_bytes.to_int64() {
-          return -4
-        }
-        off64.to_int()
-      }
+///| Execute `num_seq` decoded sequences (`core.seqs`) with `lit_len` literals into `dst` from
+///| `dp0`. `lim` bounds the block's output (absolute index), `lo` is the lowest index a match
+///| may reach (the frame's first byte still in `dst`). Returns the new end of output, trailing
+///| literals included, or an error code below zero.
+fn exec_seqs(
+  core : DecCore,
+  num_seq : Int,
+  lit_len : Int,
+  dst : Bytes,
+  dp0 : Int,
+  lim : Int,
+  lo : Int,
+  window : Int,
+  block_max : Int,
+) -> Int {
+  let qp = fixed_array_data_ptr(core.seqs)
+  let lp = bytes_data_ptr(core.lits)
+  let dpp = bytes_data_ptr(dst)
+  let lits_fast = core.lits.length() - 16
+  let fast_lim = dst.length() - wild_slack
+  let mut rep1 = core.rep1
+  let mut rep2 = core.rep2
+  let mut rep3 = core.rep3
+  let mut dp = dp0
+  let mut lit_pos = 0
+  let mut q = 0L
+  let q_end = num_seq.to_int64() * 12L
+  while q < q_end {
+    let lit_count = ptr_read_i32(qp, q)
+    let match_len = ptr_read_i32(qp, q + 4L)
+    let ov = ptr_read_i32(qp, q + 8L)
+    q = q + 12L
+    let offset = if ov > 3 {
       rep3 = rep2
       rep2 = rep1
-      rep1 = off
-      off
-    } else {
-      let ov = (1 << of_code) + of_extra
-      if lit_count == 0 {
-        if ov == 1 {
-          let off = rep2
-          rep2 = rep1
-          rep1 = off
-          off
-        } else if ov == 2 {
-          let off = rep3
-          rep3 = rep2
-          rep2 = rep1
-          rep1 = off
-          off
-        } else {
-          let off = rep1 - 1
-          if off <= 0 {
-            return -5
-          }
-          rep3 = rep2
-          rep2 = rep1
-          rep1 = off
-          off
-        }
-      } else if ov == 1 {
-        rep1
-      } else if ov == 2 {
+      rep1 = ov - 3
+      rep1
+    } else if ov < 0 {
+      return e_offset
+    } else if lit_count == 0 {
+      if ov == 1 {
         let off = rep2
         rep2 = rep1
         rep1 = off
         off
-      } else {
+      } else if ov == 2 {
         let off = rep3
         rep3 = rep2
         rep2 = rep1
         rep1 = off
         off
+      } else {
+        let off = rep1 - 1
+        if off <= 0 {
+          return e_rep_zero
+        }
+        rep3 = rep2
+        rep2 = rep1
+        rep1 = off
+        off
       }
-    }
-
-    // Validate literal bounds & block size (overflow-safe)
-    if lit_pos + lit_count > lit_len {
-      return -6
-    }
-    let produced_before = dp - block_out_start
-    if produced_before + lit_count + match_len > block_max {
-      return -7
-    }
-
-    // Copy literals directly into dst
-    if lit_count > 0 {
-      if produced_before + lit_count > block_out_cap {
-        return -8
-      }
-      let mut sp = lit_pos
-      let end_sp = lit_pos + lit_count
-      while sp + 4 <= end_sp {
-        dst[dp] = lits[sp]
-        dst[dp + 1] = lits[sp + 1]
-        dst[dp + 2] = lits[sp + 2]
-        dst[dp + 3] = lits[sp + 3]
-        dp = dp + 4
-        sp = sp + 4
-      }
-      while sp < end_sp {
-        dst[dp] = lits[sp]
-        dp = dp + 1
-        sp = sp + 1
-      }
-      lit_pos = end_sp
-    }
-
-    // Validate and copy match
-    let frame_written = dp - frame_start_out
-    if offset <= 0 || offset > frame_written || offset.to_int64() > window_size {
-      return -4
-    }
-    if (dp - block_out_start) + match_len > block_out_cap {
-      return -8
-    }
-    let end_dp = dp + match_len
-    if match_len >= 16 {
-      copy_long_match(dst, dp, offset, match_len)
-      dp = end_dp
+    } else if ov == 1 {
+      rep1
+    } else if ov == 2 {
+      let off = rep2
+      rep2 = rep1
+      rep1 = off
+      off
     } else {
-      while dp < end_dp {
-        dst[dp] = dst[dp - offset]
-        dp = dp + 1
+      let off = rep3
+      rep3 = rep2
+      rep2 = rep1
+      rep1 = off
+      off
+    }
+    let lit_end = lit_pos + lit_count
+    if lit_end > lit_len {
+      return e_lit_overrun
+    }
+    let d = dp + lit_count
+    let new_dp = d + match_len
+    if new_dp > lim || new_dp < dp {
+      return if new_dp - dp0 > block_max || new_dp < dp { e_block_max } else { e_out_limit }
+    }
+    if offset > d - lo || offset > window {
+      return e_offset
+    }
+    if new_dp <= fast_lim && lit_end <= lits_fast {
+      let mut si = lit_pos.to_int64()
+      let mut di = dp.to_int64()
+      let d64 = d.to_int64()
+      while di < d64 {
+        ptr_write_i64(dpp, di, ptr_read_i64(lp, si))
+        ptr_write_i64(dpp, di + 8L, ptr_read_i64(lp, si + 8L))
+        si = si + 16L
+        di = di + 16L
+      }
+      if offset >= 16 {
+        let off = offset.to_int64()
+        let end = d64 + match_len.to_int64()
+        di = d64
+        while di < end {
+          ptr_write_i64(dpp, di, ptr_read_i64(dpp, di - off))
+          ptr_write_i64(dpp, di + 8L, ptr_read_i64(dpp, di + 8L - off))
+          di = di + 16L
+        }
+      } else {
+        match_copy_short(dpp, d64, offset, match_len)
+      }
+    } else {
+      core.lits.blit_to(dst, lit_pos, dp, lit_count)
+      let mut k = d
+      while k < new_dp {
+        dst[k] = dst[k - offset]
+        k = k + 1
       }
     }
-
-    seq_i = seq_i + 1
+    lit_pos = lit_end
+    dp = new_dp
   }
-
-  // Verify sequence bitstream cleanly exhausted
-  let br = BackBitReader::{
-    data: data,
-    start: pos,
-    byte_pos: byte_pos,
-    bit_buf: bit_buf,
-    bits_avail: bits_avail,
+  core.rep1 = rep1
+  core.rep2 = rep2
+  core.rep3 = rep3
+  let rem = lit_len - lit_pos
+  if rem > 0 {
+    let end = dp + rem
+    if end > lim {
+      return if end - dp0 > block_max { e_block_max } else { e_out_limit }
+    }
+    core.lits.blit_to(dst, lit_pos, dp, rem)
+    dp = end
   }
-  if br.bits_avail != 0 || br.byte_pos != pos {
-    return -9
-  }
-
-  // Append remaining trailing literals
-  let rem_lits = lit_len - lit_pos
-  if rem_lits > 0 {
-    let produced_after = (dp - block_out_start) + rem_lits
-    if produced_after > block_max {
-      return -7
-    }
-    if produced_after > block_out_cap {
-      return -8
-    }
-    let mut sp = lit_pos
-    while sp + 4 <= lit_len {
-      dst[dp] = lits[sp]
-      dst[dp + 1] = lits[sp + 1]
-      dst[dp + 2] = lits[sp + 2]
-      dst[dp + 3] = lits[sp + 3]
-      dp = dp + 4
-      sp = sp + 4
-    }
-    while sp < lit_len {
-      dst[dp] = lits[sp]
-      dp = dp + 1
-      sp = sp + 1
-    }
-  }
-
-  state.rep1 = rep1
-  state.rep2 = rep2
-  state.rep3 = rep3
   dp
 }
 
-///| Decode a single `Compressed_Block` at `data[block_start..block_end]`.
-fn decode_compressed_block(
+///| Finish a Huffman stream from reader state `(ptr, bc, cont)`: decode symbols up to `end`
+///| one per reload, then check the stream ends exactly. Returns 0 or an error code.
+fn huff_tail(
+  sp : Ptr,
+  start : Int64,
+  tp : Ptr,
+  shift : Int,
+  op : Ptr,
+  p0 : Int64,
+  end : Int64,
+  ptr0 : Int64,
+  bc0 : Int,
+  cont0 : UInt64,
+) -> Int {
+  let mut p = p0
+  let mut ptr = ptr0
+  let mut bc = bc0
+  let mut cont = cont0
+  let fast_ptr = start + 8L
+  while p < end {
+    if bc > 64 {
+      return e_huff_underflow
+    }
+    if ptr >= fast_ptr {
+      ptr = ptr - (bc >> 3).to_int64()
+      bc = bc & 7
+      cont = ptr_read_i64(sp, ptr).reinterpret_as_uint64()
+    } else if ptr > start {
+      let mut nb = (bc >> 3).to_int64()
+      if ptr - nb < start {
+        nb = ptr - start
+      }
+      ptr = ptr - nb
+      bc = bc - nb.to_int() * 8
+      cont = ptr_read_i64(sp, ptr).reinterpret_as_uint64()
+    }
+    let e = ptr_read_i32(tp, ((cont << (bc & 63)) >> shift).to_int64() * 4L)
+    bc = bc + (e >> 8)
+    ptr_write_u8(op, p, e)
+    p = p + 1L
+  }
+  if bc > 64 {
+    return e_huff_underflow
+  }
+  if ptr > start {
+    let mut nb = (bc >> 3).to_int64()
+    if ptr - nb < start {
+      nb = ptr - start
+    }
+    ptr = ptr - nb
+    bc = bc - nb.to_int() * 8
+  }
+  if ptr != start || bc != 64 {
+    return e_huff_not_exhausted
+  }
+  0
+}
+
+///| Reader state at the start of the backward stream `src[s_start..s_end]`:
+///| `(ptr, bits_consumed, container)`, or `bits_consumed < 0` holding an error code.
+fn back_stream_init(src : Bytes, s_start : Int, s_end : Int) -> (Int64, Int, UInt64) {
+  if s_end <= s_start {
+    return (0L, e_empty_stream, 0UL)
+  }
+  let last = src[s_end - 1].to_int()
+  if last == 0 {
+    return (0L, e_no_sentinel, 0UL)
+  }
+  let bc = 8 - high_bit(last)
+  if s_end - s_start >= 8 {
+    let ptr = (s_end - 8).to_int64()
+    return (ptr, bc, src.read_u64_le(s_end - 8))
+  }
+  let mut cont : UInt64 = 0UL
+  let mut i = s_end - 1
+  while i >= s_start {
+    cont = (cont << 8) | src[i].to_int().to_int64().reinterpret_as_uint64()
+    i = i - 1
+  }
+  (s_start.to_int64(), bc + (8 - (s_end - s_start)) * 8, cont)
+}
+
+///| Decode one Huffman backward stream `src[s_start..s_end]` into `n` literals at `op + o`.
+///| Returns 0 or an error code.
+fn huff_decode_stream(
+  src : Bytes,
+  s_start : Int,
+  s_end : Int,
+  tp : Ptr,
+  max_bits : Int,
+  op : Ptr,
+  o : Int,
+  n : Int,
+) -> Int {
+  let (ptr0, bc0, cont0) = back_stream_init(src, s_start, s_end)
+  if bc0 < 0 {
+    return bc0
+  }
+  let sp = bytes_data_ptr(src)
+  let start = s_start.to_int64()
+  let fast_ptr = start + 8L
+  let shift = 64 - max_bits
+  let mut ptr = ptr0
+  let mut bc = bc0
+  let mut cont = cont0
+  let mut p = o.to_int64()
+  let end = p + n.to_int64()
+  // Four symbols per reload: 4 * 11 bits fit in the 57 a reload guarantees.
+  let fast_end = end - 4L
+  while p <= fast_end && ptr >= fast_ptr {
+    ptr = ptr - (bc >> 3).to_int64()
+    bc = bc & 7
+    cont = ptr_read_i64(sp, ptr).reinterpret_as_uint64()
+    let e0 = ptr_read_i32(tp, ((cont << bc) >> shift).to_int64() * 4L)
+    bc = bc + (e0 >> 8)
+    ptr_write_u8(op, p, e0)
+    let e1 = ptr_read_i32(tp, ((cont << bc) >> shift).to_int64() * 4L)
+    bc = bc + (e1 >> 8)
+    ptr_write_u8(op, p + 1L, e1)
+    let e2 = ptr_read_i32(tp, ((cont << bc) >> shift).to_int64() * 4L)
+    bc = bc + (e2 >> 8)
+    ptr_write_u8(op, p + 2L, e2)
+    let e3 = ptr_read_i32(tp, ((cont << bc) >> shift).to_int64() * 4L)
+    bc = bc + (e3 >> 8)
+    ptr_write_u8(op, p + 3L, e3)
+    p = p + 4L
+  }
+  huff_tail(sp, start, tp, shift, op, p, end, ptr, bc, cont)
+}
+
+///| Decode the four Huffman streams of a 4-stream literals section in lockstep, so their
+///| independent bit readers overlap in the pipeline. `ends[k]` is the end of stream `k`.
+fn huff_decode_four(
+  src : Bytes,
+  p1 : Int,
+  p2 : Int,
+  p3 : Int,
+  p4 : Int,
+  p5 : Int,
+  tp : Ptr,
+  max_bits : Int,
+  op : Ptr,
+  seg : Int,
+  rem : Int,
+) -> Int {
+  let (r1, b1_0, c1_0) = back_stream_init(src, p1, p2)
+  let (r2, b2_0, c2_0) = back_stream_init(src, p2, p3)
+  let (r3, b3_0, c3_0) = back_stream_init(src, p3, p4)
+  let (r4, b4_0, c4_0) = back_stream_init(src, p4, p5)
+  if b1_0 < 0 {
+    return b1_0
+  }
+  if b2_0 < 0 {
+    return b2_0
+  }
+  if b3_0 < 0 {
+    return b3_0
+  }
+  if b4_0 < 0 {
+    return b4_0
+  }
+  let sp = bytes_data_ptr(src)
+  let shift = 64 - max_bits
+  let mut ptr1 = r1
+  let mut ptr2 = r2
+  let mut ptr3 = r3
+  let mut ptr4 = r4
+  let mut b1 = b1_0
+  let mut b2 = b2_0
+  let mut b3 = b3_0
+  let mut b4 = b4_0
+  let mut c1 = c1_0
+  let mut c2 = c2_0
+  let mut c3 = c3_0
+  let mut c4 = c4_0
+  let f1 = p1.to_int64() + 8L
+  let f2 = p2.to_int64() + 8L
+  let f3 = p3.to_int64() + 8L
+  let f4 = p4.to_int64() + 8L
+  let s64 = seg.to_int64()
+  let o2 = ptr_offset(op, s64)
+  let o3 = ptr_offset(op, s64 * 2L)
+  let o4 = ptr_offset(op, s64 * 3L)
+  // Stream 4 is the shortest (`rem <= seg`): while it has 4 symbols left, all do.
+  let mut i = 0L
+  let fast_end = rem.to_int64() - 4L
+  while i <= fast_end && ptr1 >= f1 && ptr2 >= f2 && ptr3 >= f3 && ptr4 >= f4 {
+    ptr1 = ptr1 - (b1 >> 3).to_int64()
+    b1 = b1 & 7
+    c1 = ptr_read_i64(sp, ptr1).reinterpret_as_uint64()
+    ptr2 = ptr2 - (b2 >> 3).to_int64()
+    b2 = b2 & 7
+    c2 = ptr_read_i64(sp, ptr2).reinterpret_as_uint64()
+    ptr3 = ptr3 - (b3 >> 3).to_int64()
+    b3 = b3 & 7
+    c3 = ptr_read_i64(sp, ptr3).reinterpret_as_uint64()
+    ptr4 = ptr4 - (b4 >> 3).to_int64()
+    b4 = b4 & 7
+    c4 = ptr_read_i64(sp, ptr4).reinterpret_as_uint64()
+    let mut k = 0L
+    while k < 4L {
+      let e1 = ptr_read_i32(tp, ((c1 << b1) >> shift).to_int64() * 4L)
+      let e2 = ptr_read_i32(tp, ((c2 << b2) >> shift).to_int64() * 4L)
+      let e3 = ptr_read_i32(tp, ((c3 << b3) >> shift).to_int64() * 4L)
+      let e4 = ptr_read_i32(tp, ((c4 << b4) >> shift).to_int64() * 4L)
+      b1 = b1 + (e1 >> 8)
+      b2 = b2 + (e2 >> 8)
+      b3 = b3 + (e3 >> 8)
+      b4 = b4 + (e4 >> 8)
+      ptr_write_u8(op, i + k, e1)
+      ptr_write_u8(o2, i + k, e2)
+      ptr_write_u8(o3, i + k, e3)
+      ptr_write_u8(o4, i + k, e4)
+      k = k + 1L
+    }
+    i = i + 4L
+  }
+  let mut r = huff_tail(sp, p1.to_int64(), tp, shift, op, i, s64, ptr1, b1, c1)
+  if r == 0 {
+    r = huff_tail(sp, p2.to_int64(), tp, shift, op, s64 + i, s64 * 2L, ptr2, b2, c2)
+  }
+  if r == 0 {
+    r = huff_tail(sp, p3.to_int64(), tp, shift, op, s64 * 2L + i, s64 * 3L, ptr3, b3, c3)
+  }
+  if r == 0 {
+    r = huff_tail(
+      sp,
+      p4.to_int64(),
+      tp,
+      shift,
+      op,
+      s64 * 3L + i,
+      s64 * 3L + rem.to_int64(),
+      ptr4,
+      b4,
+      c4,
+    )
+  }
+  r
+}
+
+///| Decode a 1-stream or 4-stream Huffman literals payload into `core.lits[0..regen_size]`.
+fn huff_decode_literals(
+  core : DecCore,
   data : Bytes,
-  block_start : Int,
+  start : Int,
+  end : Int,
+  regen_size : Int,
+  four_streams : Bool,
+) -> Result[Unit, ZstdError] {
+  let tp = fixed_array_data_ptr(core.huff)
+  let bits = core.huff_bits
+  let op = bytes_data_ptr(core.lits)
+  if !four_streams {
+    let r = huff_decode_stream(data, start, end, tp, bits, op, 0, regen_size)
+    return if r == 0 { Ok(()) } else { Err(hot_error(r)) }
+  }
+  if end - start < 6 {
+    return Err(ZstdError::UnexpectedEof("truncated 4-stream Huffman jump table"))
+  }
+  let s1 = data[start].to_int() | (data[start + 1].to_int() << 8)
+  let s2 = data[start + 2].to_int() | (data[start + 3].to_int() << 8)
+  let s3 = data[start + 4].to_int() | (data[start + 5].to_int() << 8)
+  let p1 = start + 6
+  let p2 = p1 + s1
+  let p3 = p2 + s2
+  let p4 = p3 + s3
+  if p4 > end {
+    return Err(
+      ZstdError::InvalidLiteralsHeader("4-stream Huffman jump table overflow"),
+    )
+  }
+  let seg = (regen_size + 3) >> 2
+  let rem = regen_size - seg * 3
+  if rem < 0 {
+    return Err(ZstdError::InvalidLiteralsHeader("4-stream regen_size too small"))
+  }
+  let r = huff_decode_four(data, p1, p2, p3, p4, end, tp, bits, op, seg, rem)
+  if r == 0 {
+    Ok(())
+  } else {
+    Err(hot_error(r))
+  }
+}
+
+///| Parse the Literals_Section of a compressed block at `data[pos..block_end]` into `core.lits`.
+///| Returns `(lit_len, next_pos)`.
+fn decode_literals_section(
+  core : DecCore,
+  data : Bytes,
+  pos0 : Int,
   block_end : Int,
   block_max : Int,
-  window_size : Int64,
-  frame_start_out : Int,
-  state : FrameState,
-  out : OutBuf,
-  predef_ll : SeqFseTable,
-  predef_of : FseTable,
-  predef_ml : SeqFseTable,
-) -> Result[Unit, ZstdError] {
-  if block_start >= block_end {
-    return Err(ZstdError::UnexpectedEof("empty compressed block"))
-  }
-  let block_out_start = out.len
-
-  // ---- 1. Literals_Section (RFC 8878 §3.1.1.3.1) ----
-  let mut pos = block_start
+) -> Result[(Int, Int), ZstdError] {
+  let mut pos = pos0
   let b0 = data[pos].to_int()
   let lit_type = b0 & 3
   let size_fmt = (b0 >> 2) & 3
-
-  let mut raw_lit_base = -1
-  let mut lit_len = 0
-
   if lit_type == 0 || lit_type == 1 {
-    // Raw_Literals_Block (0) or RLE_Literals_Block (1)
     let regen_size = if (size_fmt & 1) == 0 {
       pos = pos + 1
       b0 >> 3
@@ -526,135 +842,184 @@ fn decode_compressed_block(
       if pos + 3 > block_end {
         return Err(ZstdError::UnexpectedEof("truncated 3-byte literals header"))
       }
-      let v = (b0 | (data[pos + 1].to_int() << 8) |
-        (data[pos + 2].to_int() << 16)) >> 4
+      let v = (b0 | (data[pos + 1].to_int() << 8) | (data[pos + 2].to_int() << 16)) >>
+      4
       pos = pos + 3
       v
     }
     if regen_size > block_max {
-      return Err(
-        ZstdError::InvalidLiteralsHeader("literals size exceeds block_max"),
-      )
+      return Err(ZstdError::InvalidLiteralsHeader("literals size exceeds block_max"))
     }
+    core.reserve_lits(regen_size)
     if lit_type == 0 {
       if pos + regen_size > block_end {
         return Err(ZstdError::UnexpectedEof("truncated raw literals"))
       }
-      raw_lit_base = pos
-      lit_len = regen_size
-      pos = pos + regen_size
-    } else {
-      if pos + 1 > block_end {
-        return Err(ZstdError::UnexpectedEof("truncated RLE literal byte"))
-      }
-      let b = data[pos]
-      pos = pos + 1
-      if state.lit_scratch.length() < regen_size {
-        state.lit_scratch = FixedArray::make(regen_size, (0).to_byte())
-      }
-      let buf = state.lit_scratch
-      let mut i = 0
-      while i < regen_size {
-        buf[i] = b
-        i = i + 1
-      }
-      lit_len = regen_size
+      data.blit_to(core.lits, pos, 0, regen_size)
+      return Ok((regen_size, pos + regen_size))
     }
+    if pos + 1 > block_end {
+      return Err(ZstdError::UnexpectedEof("truncated RLE literal byte"))
+    }
+    let b = data[pos].to_int()
+    let lits = core.lits
+    let lp = bytes_data_ptr(lits)
+    let word = (b.to_int64() * 0x0101010101010101L)
+    let mut i = 0L
+    let n = regen_size.to_int64()
+    while i < n {
+      ptr_write_i64(lp, i, word)
+      i = i + 8L
+    }
+    return Ok((regen_size, pos + 1))
+  }
+  // Compressed_Literals_Block (2) or Treeless_Literals_Block (3)
+  let mut regen_size = 0
+  let mut comp_size = 0
+  let four_streams = size_fmt != 0
+  if size_fmt == 0 || size_fmt == 1 {
+    if pos + 3 > block_end {
+      return Err(ZstdError::UnexpectedEof("truncated 3-byte compressed literals hdr"))
+    }
+    let v = b0 | (data[pos + 1].to_int() << 8) | (data[pos + 2].to_int() << 16)
+    regen_size = (v >> 4) & 0x3FF
+    comp_size = (v >> 14) & 0x3FF
+    pos = pos + 3
+  } else if size_fmt == 2 {
+    if pos + 4 > block_end {
+      return Err(ZstdError::UnexpectedEof("truncated 4-byte compressed literals hdr"))
+    }
+    let v = b0 | (data[pos + 1].to_int() << 8) | (data[pos + 2].to_int() << 16) |
+    (data[pos + 3].to_int() << 24)
+    regen_size = (v >> 4) & 0x3FFF
+    comp_size = (v >> 18) & 0x3FFF
+    pos = pos + 4
   } else {
-    // Compressed_Literals_Block (2) or Treeless_Literals_Block (3)
-    let mut regen_size = 0
-    let mut comp_size = 0
-    let four_streams = size_fmt != 0
-    if size_fmt == 0 || size_fmt == 1 {
-      if pos + 3 > block_end {
-        return Err(
-          ZstdError::UnexpectedEof("truncated 3-byte compressed literals hdr"),
-        )
-      }
-      let v = b0 | (data[pos + 1].to_int() << 8) |
-      (data[pos + 2].to_int() << 16)
-      regen_size = (v >> 4) & 0x3FF
-      comp_size = (v >> 14) & 0x3FF
-      pos = pos + 3
-    } else if size_fmt == 2 {
-      if pos + 4 > block_end {
-        return Err(
-          ZstdError::UnexpectedEof("truncated 4-byte compressed literals hdr"),
-        )
-      }
-      let v = b0 | (data[pos + 1].to_int() << 8) |
-      (data[pos + 2].to_int() << 16) | (data[pos + 3].to_int() << 24)
-      regen_size = (v >> 4) & 0x3FFF
-      comp_size = (v >> 18) & 0x3FFF
-      pos = pos + 4
-    } else {
-      if pos + 5 > block_end {
-        return Err(
-          ZstdError::UnexpectedEof("truncated 5-byte compressed literals hdr"),
-        )
-      }
-      let v : UInt64 = b0.to_int64().to_uint64() |
-      (data[pos + 1].to_int().to_int64().to_uint64() << 8) |
-      (data[pos + 2].to_int().to_int64().to_uint64() << 16) |
-      (data[pos + 3].to_int().to_int64().to_uint64() << 24) |
-      (data[pos + 4].to_int().to_int64().to_uint64() << 32)
-      regen_size = ((v >> 4) & 0x3FFFFUL).to_int()
-      comp_size = ((v >> 22) & 0x3FFFFUL).to_int()
-      pos = pos + 5
+    if pos + 5 > block_end {
+      return Err(ZstdError::UnexpectedEof("truncated 5-byte compressed literals hdr"))
     }
-    if regen_size > block_max {
-      return Err(
-        ZstdError::InvalidLiteralsHeader(
-          "compressed literals regen_size exceeds block_max",
-        ),
-      )
-    }
-    if pos + comp_size > block_end {
-      return Err(ZstdError::UnexpectedEof("truncated compressed literals data"))
-    }
-    let lit_end = pos + comp_size
-    let huff_tbl = if lit_type == 2 {
-      match huff_read_table(data, pos, lit_end) {
-        Ok((tbl, next_p)) => {
-          state.prev_huff = Some(tbl)
-          pos = next_p
-          tbl
-        }
-        Err(e) => return Err(e)
-      }
-    } else {
-      match state.prev_huff {
-        Some(tbl) => tbl
-        None =>
-        return Err(
-          ZstdError::InvalidLiteralsHeader(
-            "treeless literals without prior Huffman table",
-          ),
-        )
-      }
-    }
-    if state.lit_scratch.length() < regen_size {
-      state.lit_scratch = FixedArray::make(regen_size, (0).to_byte())
-    }
-    match
-    huff_decode_literals(
-      huff_tbl,
-      data,
-      pos,
-      lit_end,
-      state.lit_scratch,
-      regen_size,
-      four_streams,
-    ) {
-      Ok(_) => {
-        lit_len = regen_size
-        pos = lit_end
+    let v : UInt64 = b0.to_int64().to_uint64() |
+    (data[pos + 1].to_int().to_int64().to_uint64() << 8) |
+    (data[pos + 2].to_int().to_int64().to_uint64() << 16) |
+    (data[pos + 3].to_int().to_int64().to_uint64() << 24) |
+    (data[pos + 4].to_int().to_int64().to_uint64() << 32)
+    regen_size = ((v >> 4) & 0x3FFFFUL).to_int()
+    comp_size = ((v >> 22) & 0x3FFFFUL).to_int()
+    pos = pos + 5
+  }
+  if regen_size > block_max {
+    return Err(
+      ZstdError::InvalidLiteralsHeader(
+        "compressed literals regen_size exceeds block_max",
+      ),
+    )
+  }
+  if pos + comp_size > block_end {
+    return Err(ZstdError::UnexpectedEof("truncated compressed literals data"))
+  }
+  let lit_end = pos + comp_size
+  if lit_type == 2 {
+    match huff_read_table(data, pos, lit_end, core.huff) {
+      Ok((bits, next_p)) => {
+        core.huff_bits = bits
+        core.huff_valid = true
+        pos = next_p
       }
       Err(e) => return Err(e)
     }
+  } else if !core.huff_valid {
+    return Err(
+      ZstdError::InvalidLiteralsHeader(
+        "treeless literals without prior Huffman table",
+      ),
+    )
   }
+  core.reserve_lits(regen_size)
+  match huff_decode_literals(core, data, pos, lit_end, regen_size, four_streams) {
+    Ok(_) => Ok((regen_size, lit_end))
+    Err(e) => Err(e)
+  }
+}
 
-  // ---- 2. Sequences_Section (RFC 8878 §3.1.1.3.2) ----
+///| Resolve one sequence table (`mode` 0..3) into `slot`. Returns the next position.
+fn read_seq_slot(
+  core : DecCore,
+  slot : SeqSlot,
+  mode : Int,
+  data : Bytes,
+  pos : Int,
+  block_end : Int,
+  max_sym : Int,
+  max_alog : Int,
+  predef : ImmArray[Int64],
+  predef_log : Int,
+  val_base : ImmArray[Int],
+  val_bits : ImmArray[Int],
+  is_offset : Bool,
+  name : String,
+) -> Result[Int, ZstdError] {
+  if mode == 0 {
+    core.load_predef(slot, predef, predef_log)
+    Ok(pos)
+  } else if mode == 1 {
+    if pos >= block_end {
+      return Err(ZstdError::UnexpectedEof("truncated RLE " + name + " symbol"))
+    }
+    let sym = data[pos].to_int()
+    if sym > max_sym {
+      return Err(
+        ZstdError::InvalidSequences("RLE " + name + " symbol > " + max_sym.to_string()),
+      )
+    }
+    core.tables[slot.base] = if is_offset {
+      sym.to_int64() | (sym.to_int64() << 17)
+    } else {
+      val_base[sym].to_int64() | (val_bits[sym].to_int64() << 17)
+    }
+    slot.accuracy_log = 0
+    slot.valid = true
+    Ok(pos + 1)
+  } else if mode == 2 {
+    match fse_read_distribution(data, pos, block_end, max_sym, max_alog) {
+      Ok((t, np)) => {
+        bake_seq_entries(t.entries, core.tables, slot.base, val_base, val_bits, is_offset)
+        slot.accuracy_log = t.accuracy_log
+        slot.valid = true
+        Ok(np)
+      }
+      Err(e) => Err(e)
+    }
+  } else if slot.valid {
+    Ok(pos)
+  } else {
+    Err(ZstdError::InvalidSequences(name + " Repeat_Mode without prior table"))
+  }
+}
+
+///| Decode one `Compressed_Block` at `data[block_start..block_end]` into `dst` at `dp`.
+///| `lim` is the absolute output bound of this block, `lo` the lowest index matches may reach.
+///| Returns the new end of output.
+fn decode_compressed_block(
+  core : DecCore,
+  data : Bytes,
+  block_start : Int,
+  block_end : Int,
+  block_max : Int,
+  window : Int,
+  dst : Bytes,
+  dp : Int,
+  lim : Int,
+  lo : Int,
+) -> Result[Int, ZstdError] {
+  if block_start >= block_end {
+    return Err(ZstdError::UnexpectedEof("empty compressed block"))
+  }
+  let (lit_len, p1) = match
+  decode_literals_section(core, data, block_start, block_end, block_max) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  let mut pos = p1
   if pos >= block_end {
     return Err(ZstdError::UnexpectedEof("missing sequences header"))
   }
@@ -681,19 +1046,26 @@ fn decode_compressed_block(
     b1 + (b2 << 8) + 0x7F00
   }
 
+  // Every sequence produces at least 3 bytes (the shortest match).
+  if num_seq > block_max / 3 {
+    return Err(ZstdError::InvalidSequences("more sequences than the block can hold"))
+  }
   if num_seq == 0 {
     if pos != block_end {
+      return Err(ZstdError::InvalidSequences("trailing bytes in block with 0 sequences"))
+    }
+    let end = dp + lit_len
+    if end > lim {
       return Err(
-        ZstdError::InvalidSequences(
-          "trailing bytes in block with 0 sequences",
-        ),
+        if lit_len > block_max {
+          ZstdError::InvalidSequences("block decompressed size exceeds block_max")
+        } else {
+          ZstdError::LimitExceeded("decompressed output exceeded max_output_bytes")
+        },
       )
     }
-    if raw_lit_base >= 0 {
-      return out.write_slice(data, raw_lit_base, lit_len)
-    } else {
-      return out.write_fixed_slice(state.lit_scratch, 0, lit_len)
-    }
+    core.lits.blit_to(dst, 0, dp, lit_len)
+    return Ok(end)
   }
 
   if pos >= block_end {
@@ -702,184 +1074,236 @@ fn decode_compressed_block(
   let modes = data[pos].to_int()
   pos = pos + 1
   if (modes & 3) != 0 {
-    return Err(
-      ZstdError::InvalidSequences("reserved compression mode bits non-zero"),
-    )
+    return Err(ZstdError::InvalidSequences("reserved compression mode bits non-zero"))
   }
-  let ll_mode = (modes >> 6) & 3
-  let of_mode = (modes >> 4) & 3
-  let ml_mode = (modes >> 2) & 3
-
-  // Resolve LL table
-  let ll_tbl = if ll_mode == 0 {
-    state.prev_ll = Some(predef_ll)
-    predef_ll
-  } else if ll_mode == 1 {
-    if pos >= block_end {
-      return Err(ZstdError::UnexpectedEof("truncated RLE LL symbol"))
-    }
-    let sym = data[pos].to_int()
-    pos = pos + 1
-    if sym > 35 {
-      return Err(ZstdError::InvalidSequences("RLE LL symbol > 35"))
-    }
-    let t = fse_build_rle_seq_table(sym, ll_base, ll_bits)
-    state.prev_ll = Some(t)
-    t
-  } else if ll_mode == 2 {
-    match fse_read_distribution(data, pos, block_end, 35, 9) {
-      Ok((raw_t, np)) => {
-        pos = np
-        let t = fse_bake_seq_table(raw_t, ll_base, ll_bits)
-        state.prev_ll = Some(t)
-        t
-      }
-      Err(e) => return Err(e)
-    }
-  } else {
-    match state.prev_ll {
-      Some(t) => t
-      None =>
-      return Err(
-        ZstdError::InvalidSequences("LL Repeat_Mode without prior table"),
-      )
-    }
-  }
-
-  // Resolve OF table
-  let of_tbl = if of_mode == 0 {
-    state.prev_of = Some(predef_of)
-    predef_of
-  } else if of_mode == 1 {
-    if pos >= block_end {
-      return Err(ZstdError::UnexpectedEof("truncated RLE OF symbol"))
-    }
-    let sym = data[pos].to_int()
-    pos = pos + 1
-    if sym > 31 {
-      return Err(ZstdError::InvalidSequences("RLE OF symbol > 31"))
-    }
-    let t = fse_build_rle_table(sym)
-    state.prev_of = Some(t)
-    t
-  } else if of_mode == 2 {
-    match fse_read_distribution(data, pos, block_end, 31, 8) {
-      Ok((t, np)) => {
-        pos = np
-        state.prev_of = Some(t)
-        t
-      }
-      Err(e) => return Err(e)
-    }
-  } else {
-    match state.prev_of {
-      Some(t) => t
-      None =>
-      return Err(
-        ZstdError::InvalidSequences("OF Repeat_Mode without prior table"),
-      )
-    }
-  }
-
-  // Resolve ML table
-  let ml_tbl = if ml_mode == 0 {
-    state.prev_ml = Some(predef_ml)
-    predef_ml
-  } else if ml_mode == 1 {
-    if pos >= block_end {
-      return Err(ZstdError::UnexpectedEof("truncated RLE ML symbol"))
-    }
-    let sym = data[pos].to_int()
-    pos = pos + 1
-    if sym > 52 {
-      return Err(ZstdError::InvalidSequences("RLE ML symbol > 52"))
-    }
-    let t = fse_build_rle_seq_table(sym, ml_base, ml_bits)
-    state.prev_ml = Some(t)
-    t
-  } else if ml_mode == 2 {
-    match fse_read_distribution(data, pos, block_end, 52, 9) {
-      Ok((raw_t, np)) => {
-        pos = np
-        let t = fse_bake_seq_table(raw_t, ml_base, ml_bits)
-        state.prev_ml = Some(t)
-        t
-      }
-      Err(e) => return Err(e)
-    }
-  } else {
-    match state.prev_ml {
-      Some(t) => t
-      None =>
-      return Err(
-        ZstdError::InvalidSequences("ML Repeat_Mode without prior table"),
-      )
-    }
-  }
-
-  // ---- 3. Execute Sequences (RFC 8878 §3.1.1.4) ----
-  if raw_lit_base >= 0 && lit_len > 0 {
-    if state.lit_scratch.length() < lit_len {
-      state.lit_scratch = FixedArray::make(lit_len, (0).to_byte())
-    }
-    let lb = state.lit_scratch
-    let mut k = 0
-    while k < lit_len {
-      lb[k] = data[raw_lit_base + k]
-      k = k + 1
-    }
-  }
-  let rem_out_budget = out.max_output - block_out_start
-  let block_out_cap = if block_max < rem_out_budget {
-    block_max
-  } else {
-    rem_out_budget
-  }
-  match out.ensure(block_out_cap) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
-  let res_dp = decode_sequences_loop(
+  pos = match
+  read_seq_slot(
+    core,
+    core.ll,
+    (modes >> 6) & 3,
     data,
     pos,
     block_end,
-    num_seq,
-    state.lit_scratch,
-    lit_len,
-    block_max,
-    block_out_cap,
-    window_size,
-    frame_start_out,
-    state,
-    out,
-    out.buf,
-    block_out_start,
-    ll_tbl,
-    of_tbl,
-    ml_tbl,
-  )
-  if res_dp >= 0 {
-    out.len = res_dp
-    Ok(())
-  } else if res_dp == -1 {
-    Err(ZstdError::InvalidBitstream("empty backward bitstream"))
-  } else if res_dp == -2 {
-    Err(ZstdError::InvalidBitstream("missing sentinel 1-bit"))
-  } else if res_dp == -3 {
-    Err(ZstdError::InvalidBitstream("backward bitstream underflow"))
-  } else if res_dp == -4 {
-    Err(ZstdError::InvalidOffset("match offset out of frame/window bounds"))
-  } else if res_dp == -5 {
-    Err(ZstdError::InvalidOffset("rep1 - 1 <= 0"))
-  } else if res_dp == -6 {
-    Err(ZstdError::InvalidSequences("sequence literal length overrun"))
-  } else if res_dp == -7 {
-    Err(ZstdError::InvalidSequences("block decompressed size exceeds block_max"))
-  } else if res_dp == -8 {
-    Err(ZstdError::LimitExceeded("decompressed output exceeded max_output_bytes"))
-  } else {
-    Err(ZstdError::InvalidBitstream("sequence bitstream did not exhaust cleanly"))
+    35,
+    9,
+    predef_ll_entries,
+    6,
+    ll_base,
+    ll_bits,
+    false,
+    "LL",
+  ) {
+    Ok(p) => p
+    Err(e) => return Err(e)
   }
+  pos = match
+  read_seq_slot(
+    core,
+    core.of,
+    (modes >> 4) & 3,
+    data,
+    pos,
+    block_end,
+    31,
+    8,
+    predef_of_entries,
+    5,
+    ll_base,
+    ll_bits,
+    true,
+    "OF",
+  ) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  pos = match
+  read_seq_slot(
+    core,
+    core.ml,
+    (modes >> 2) & 3,
+    data,
+    pos,
+    block_end,
+    52,
+    9,
+    predef_ml_entries,
+    6,
+    ml_base,
+    ml_bits,
+    false,
+    "ML",
+  ) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  let d = decode_seqs(data, pos, block_end, num_seq, core)
+  if d < 0 {
+    return Err(hot_error(d))
+  }
+  let r = exec_seqs(core, num_seq, lit_len, dst, dp, lim, lo, window, block_max)
+  if r >= 0 {
+    Ok(r)
+  } else {
+    Err(hot_error(r))
+  }
+}
+
+///| A parsed frame header.
+struct FrameHeader {
+  mut window_size : Int
+  mut has_fcs : Bool
+  mut fcs : UInt64
+  mut has_checksum : Bool
+  mut single_segment : Bool
+  mut block_max : Int
+}
+
+///|
+fn FrameHeader::new() -> FrameHeader {
+  FrameHeader::{
+    window_size: 0,
+    has_fcs: false,
+    fcs: 0UL,
+    has_checksum: false,
+    single_segment: false,
+    block_max: 0,
+  }
+}
+
+///| Length of the frame header whose descriptor byte is `fhd` (magic excluded).
+fn frame_header_len(fhd : Int) -> Int {
+  let fcs_flag = (fhd >> 6) & 3
+  let single_segment = ((fhd >> 5) & 1) == 1
+  let did_flag = fhd & 3
+  let did_size = if did_flag == 0 { 0 } else { 1 << (did_flag - 1) }
+  let fcs_size = if fcs_flag == 0 {
+    if single_segment { 1 } else { 0 }
+  } else {
+    1 << fcs_flag
+  }
+  1 + (if single_segment { 0 } else { 1 }) + did_size + fcs_size
+}
+
+///| Parse the frame header at `data[pos..]` (after the magic) into `h`, whole header present.
+///| Enforces the window limit before anything is allocated. Returns the position after it.
+fn parse_frame_header(
+  data : Bytes,
+  pos0 : Int,
+  max_window : Int,
+  h : FrameHeader,
+) -> Result[Int, ZstdError] {
+  let mut pos = pos0
+  let fhd = data[pos].to_int()
+  pos = pos + 1
+  if (fhd & 0x08) != 0 {
+    return Err(ZstdError::InvalidFrameHeader("Frame_Header_Descriptor reserved bit set"))
+  }
+  let fcs_flag = (fhd >> 6) & 3
+  let single_segment = ((fhd >> 5) & 1) == 1
+  let did_flag = fhd & 3
+  h.single_segment = single_segment
+  h.has_checksum = ((fhd >> 2) & 1) == 1
+  let mut window : Int64 = 0L
+  if !single_segment {
+    let wd = data[pos].to_int()
+    pos = pos + 1
+    let window_log = 10 + (wd >> 3)
+    if window_log > 41 {
+      return Err(ZstdError::LimitExceeded("window_size exceeds max_window_bytes"))
+    }
+    let window_base : Int64 = 1L << window_log
+    window = window_base + (window_base >> 3) * (wd & 7).to_int64()
+    if window > max_window.to_int64() {
+      return Err(ZstdError::LimitExceeded("window_size exceeds max_window_bytes"))
+    }
+  }
+  let did_size = if did_flag == 0 { 0 } else { 1 << (did_flag - 1) }
+  if did_size > 0 {
+    let dict_id : UInt = if did_size == 1 {
+      data[pos].to_int().to_uint()
+    } else if did_size == 2 {
+      data.read_u16_le(pos).to_int().to_uint()
+    } else {
+      data.read_u32_le(pos)
+    }
+    pos = pos + did_size
+    if dict_id != 0U {
+      return Err(ZstdError::UnsupportedDictionary(dict_id))
+    }
+  }
+  h.has_fcs = true
+  if fcs_flag == 0 {
+    if single_segment {
+      h.fcs = data[pos].to_int().to_int64().to_uint64()
+      pos = pos + 1
+    } else {
+      h.has_fcs = false
+      h.fcs = 0UL
+    }
+  } else if fcs_flag == 1 {
+    h.fcs = (data.read_u16_le(pos).to_int() + 256).to_int64().to_uint64()
+    pos = pos + 2
+  } else if fcs_flag == 2 {
+    h.fcs = data.read_u32_le(pos).to_int64().to_uint64()
+    pos = pos + 4
+  } else {
+    h.fcs = data.read_u64_le(pos)
+    pos = pos + 8
+  }
+  if single_segment {
+    if h.fcs > max_window.to_int64().to_uint64() {
+      return Err(ZstdError::LimitExceeded("single-segment FCS exceeds max_window_bytes"))
+    }
+    window = h.fcs.to_int64()
+  }
+  h.window_size = window.to_int()
+  h.block_max = if window < max_block_size_limit.to_int64() {
+    window.to_int()
+  } else {
+    max_block_size_limit
+  }
+  Ok(pos)
+}
+
+///| Growable output buffer of the one-shot decoder, enforcing `max_output` before allocating.
+struct OutBuf {
+  mut buf : Bytes
+  mut len : Int
+  max_output : Int
+}
+
+///| Ensure room for `extra` more bytes plus the copy slack.
+fn OutBuf::ensure(self : OutBuf, extra : Int) -> Result[Unit, ZstdError] {
+  let needed = self.len.to_int64() + extra.to_int64()
+  if needed > self.max_output.to_int64() {
+    return Err(ZstdError::LimitExceeded("decompressed output exceeded max_output_bytes"))
+  }
+  if needed <= self.buf.length().to_int64() {
+    return Ok(())
+  }
+  let want = needed + wild_slack.to_int64()
+  let mut new_cap : Int64 = if self.buf.length() < 1024 {
+    1024L
+  } else {
+    self.buf.length().to_int64()
+  }
+  while new_cap < want {
+    new_cap = new_cap + (new_cap >> 1) + 1024L
+  }
+  let cap_limit = self.max_output.to_int64() + wild_slack.to_int64()
+  if new_cap > cap_limit {
+    new_cap = cap_limit
+  }
+  if new_cap > max_container_bytes.to_int64() {
+    new_cap = max_container_bytes.to_int64()
+  }
+  if new_cap < needed {
+    return Err(ZstdError::LimitExceeded("decompressed output exceeded max_output_bytes"))
+  }
+  let nb = Bytes::new(new_cap.to_int())
+  self.buf.blit_to(nb, 0, 0, self.len)
+  self.buf = nb
+  Ok(())
 }
 
 ///| Decompress a Zstandard stream enforcing `limits`.
@@ -900,30 +1324,16 @@ pub fn decompress_with_limits(
   if input_len == 0 {
     return Err(ZstdError::UnexpectedEof("empty zstd input"))
   }
-
-  let eff_max_out = if limits.max_output_bytes > max_container_bytes {
-    max_container_bytes
+  let eff_max_out = if limits.max_output_bytes > max_container_bytes - wild_slack {
+    max_container_bytes - wild_slack
   } else {
     limits.max_output_bytes
   }
-
-  let predef_ll = match fse_build_table(build_predef_ll_norm(), 35, 6) {
-    Ok(t) => fse_bake_seq_table(t, ll_base, ll_bits)
-    Err(e) => return Err(e)
-  }
-  let predef_of = match fse_build_table(build_predef_of_norm(), 28, 5) {
-    Ok(t) => t
-    Err(e) => return Err(e)
-  }
-  let predef_ml = match fse_build_table(build_predef_ml_norm(), 52, 6) {
-    Ok(t) => fse_bake_seq_table(t, ml_base, ml_bits)
-    Err(e) => return Err(e)
-  }
-
-  let out = OutBuf::new(0, eff_max_out)
+  let out = OutBuf::{ buf: Bytes::new(0), len: 0, max_output: eff_max_out }
+  let core = DecCore::new()
+  let h = FrameHeader::new()
   let mut pos = 0
   let mut frame_count = 0
-
   while pos < input_len {
     frame_count = frame_count + 1
     if frame_count > limits.max_frames {
@@ -934,8 +1344,6 @@ pub fn decompress_with_limits(
     }
     let magic = data.read_u32_le(pos)
     pos = pos + 4
-
-    // Skippable Frame (RFC 8878 §3.1.2)
     if magic >= skippable_magic_low && magic <= skippable_magic_high {
       if pos + 4 > input_len {
         return Err(ZstdError::UnexpectedEof("truncated skippable frame size"))
@@ -943,161 +1351,48 @@ pub fn decompress_with_limits(
       let skip_len = data.read_u32_le(pos).to_int64()
       pos = pos + 4
       if pos.to_int64() + skip_len > input_len.to_int64() {
-        return Err(
-          ZstdError::UnexpectedEof("truncated skippable frame payload"),
-        )
+        return Err(ZstdError::UnexpectedEof("truncated skippable frame payload"))
       }
       pos = (pos.to_int64() + skip_len).to_int()
       continue
     }
-
     if magic != zstd_magic {
       return Err(ZstdError::InvalidMagic(magic))
     }
-
-    // ---- Frame Header (RFC 8878 §3.1.1.1) ----
     if pos >= input_len {
       return Err(ZstdError::UnexpectedEof("missing frame header descriptor"))
     }
-    let fhd = data[pos].to_int()
-    pos = pos + 1
-
-    // Reserved bit (bit 3) MUST be 0
-    if (fhd & 0x08) != 0 {
-      return Err(
-        ZstdError::InvalidFrameHeader("Frame_Header_Descriptor reserved bit set"),
-      )
+    let hlen = frame_header_len(data[pos].to_int())
+    if pos + hlen > input_len {
+      return Err(ZstdError::UnexpectedEof("truncated frame header"))
     }
-    let fcs_flag = (fhd >> 6) & 3
-    let single_segment = ((fhd >> 5) & 1) == 1
-    let has_checksum = ((fhd >> 2) & 1) == 1
-    let did_flag = fhd & 3
-
-    // Window Descriptor (present iff !single_segment)
-    let mut window_size : Int64 = 0L
-    if !single_segment {
-      if pos >= input_len {
-        return Err(ZstdError::UnexpectedEof("missing window descriptor"))
-      }
-      let wd = data[pos].to_int()
-      pos = pos + 1
-      let exponent = wd >> 3
-      let mantissa = wd & 7
-      let window_log = 10 + exponent
-      if window_log > 41 {
-        return Err(ZstdError::LimitExceeded("window_size exceeds max_window_bytes"))
-      }
-      let window_base : Int64 = 1L << window_log
-      let window_add : Int64 = (window_base >> 3) * mantissa.to_int64()
-      window_size = window_base + window_add
-      if window_size > limits.max_window_bytes.to_int64() {
-        return Err(
-          ZstdError::LimitExceeded("window_size exceeds max_window_bytes"),
-        )
-      }
+    pos = match parse_frame_header(data, pos, limits.max_window_bytes, h) {
+      Ok(p) => p
+      Err(e) => return Err(e)
     }
-
-    // Dictionary ID
-    let did_size = if did_flag == 0 { 0 } else { 1 << (did_flag - 1) }
-    if did_size > 0 {
-      if pos + did_size > input_len {
-        return Err(ZstdError::UnexpectedEof("truncated dictionary id"))
-      }
-      let dict_id : UInt = if did_size == 1 {
-        data[pos].to_int().to_uint()
-      } else if did_size == 2 {
-        data.read_u16_le(pos).to_int().to_uint()
-      } else {
-        data.read_u32_le(pos)
-      }
-      pos = pos + did_size
-      if dict_id != 0U {
-        return Err(ZstdError::UnsupportedDictionary(dict_id))
-      }
-    }
-
-    // Frame Content Size
-    let mut has_fcs = false
-    let mut fcs : UInt64 = 0UL
-    if fcs_flag == 0 {
-      if single_segment {
-        if pos >= input_len {
-          return Err(ZstdError::UnexpectedEof("truncated 1-byte FCS"))
-        }
-        has_fcs = true
-        fcs = data[pos].to_int().to_int64().to_uint64()
-        pos = pos + 1
-      }
-    } else if fcs_flag == 1 {
-      if pos + 2 > input_len {
-        return Err(ZstdError::UnexpectedEof("truncated 2-byte FCS"))
-      }
-      has_fcs = true
-      fcs = (data.read_u16_le(pos).to_int() + 256).to_int64().to_uint64()
-      pos = pos + 2
-    } else if fcs_flag == 2 {
-      if pos + 4 > input_len {
-        return Err(ZstdError::UnexpectedEof("truncated 4-byte FCS"))
-      }
-      has_fcs = true
-      fcs = data.read_u32_le(pos).to_int64().to_uint64()
-      pos = pos + 4
-    } else {
-      if pos + 8 > input_len {
-        return Err(ZstdError::UnexpectedEof("truncated 8-byte FCS"))
-      }
-      has_fcs = true
-      fcs = data.read_u64_le(pos)
-      pos = pos + 8
-    }
-
-    // Enforce output & window limits BEFORE any allocation!
-    if has_fcs {
+    if h.has_fcs {
       let rem_out = (eff_max_out - out.len).to_int64().to_uint64()
-      if fcs > rem_out {
+      if h.fcs > rem_out {
         return Err(
-          ZstdError::LimitExceeded(
-            "Frame_Content_Size exceeds remaining max_output_bytes",
-          ),
+          ZstdError::LimitExceeded("Frame_Content_Size exceeds remaining max_output_bytes"),
         )
       }
-      if single_segment {
-        if fcs > limits.max_window_bytes.to_int64().to_uint64() {
-          return Err(
-            ZstdError::LimitExceeded(
-              "single-segment FCS exceeds max_window_bytes",
-            ),
-          )
-        }
-        window_size = fcs.to_int64()
-      }
-      // Bounded pre-allocation (cap at 4 MiB so truncated headers cannot trigger huge alloc)
-      let pre = if fcs > 4194304UL { 4194304 } else { fcs.to_int() }
-      if pre > 0 {
-        // The first known-size frame fits exactly. Avoid geometric growth
-        // past the preallocation cap and a final trim for that common case.
-        if out.buf.length() == 0 {
-          out.buf = Bytes::new(pre)
-        } else {
-          match out.ensure(pre) {
-            Ok(_) => ()
-            Err(e) => return Err(e)
-          }
+      // Bounded preallocation: a truncated header cannot trigger a huge allocation.
+      let pre = if h.fcs > 4194304UL { 4194304 } else { h.fcs.to_int() }
+      if out.buf.length() == 0 {
+        out.buf = Bytes::new(pre)
+      } else {
+        match out.ensure(pre) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
         }
       }
     }
-
-    let block_max = if window_size < max_block_size_limit.to_int64() {
-      window_size.to_int()
-    } else {
-      max_block_size_limit
-    }
-
-    // ---- Blocks Loop (RFC 8878 §3.1.1.2) ----
-    let frame_start_out = out.len
-    let state = FrameState::new()
+    let block_max = h.block_max
+    let window = h.window_size
+    let frame_start = out.len
+    core.reset_frame()
     let mut last_block = false
-
     while !last_block {
       if pos + 3 > input_len {
         return Err(ZstdError::UnexpectedEof("truncated block header"))
@@ -1108,94 +1403,131 @@ pub fn decompress_with_limits(
       last_block = (bh & 1) == 1
       let block_type = (bh >> 1) & 3
       let block_size = bh >> 3
-
       if block_type == 3 {
         return Err(ZstdError::InvalidBlockHeader("reserved block type 3"))
       }
       if block_size > block_max {
+        return Err(ZstdError::InvalidBlockHeader("block size exceeds block_max"))
+      }
+      // Output this frame may still produce if it declared its size (unsigned: a declared
+      // size near 2^64 must not wrap negative).
+      let mut fcs_left = 2147483647
+      if h.has_fcs {
+        let done = (out.len - frame_start).to_int64().to_uint64()
+        let left = if h.fcs > done { h.fcs - done } else { 0UL }
+        if left < 2147483647UL {
+          fcs_left = left.to_int64().to_int()
+        }
+      }
+      if block_type != 2 && block_size > fcs_left {
         return Err(
-          ZstdError::InvalidBlockHeader("block size exceeds block_max"),
+          ZstdError::ContentSizeMismatch("decoded frame size does not match Frame_Content_Size"),
         )
       }
-
       if block_type == 0 {
-        // Raw_Block
         if pos + block_size > input_len {
           return Err(ZstdError::UnexpectedEof("truncated raw block"))
         }
-        match out.write_slice(data, pos, block_size) {
+        match out.ensure(block_size) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
+        data.blit_to(out.buf, pos, out.len, block_size)
+        out.len = out.len + block_size
         pos = pos + block_size
       } else if block_type == 1 {
-        // RLE_Block
         if pos >= input_len {
           return Err(ZstdError::UnexpectedEof("truncated RLE block byte"))
         }
-        let b = data[pos]
-        pos = pos + 1
-        match out.write_repeat(b, block_size) {
+        match out.ensure(block_size) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
+        fill_bytes(out.buf, out.len, block_size, data[pos].to_int())
+        out.len = out.len + block_size
+        pos = pos + 1
       } else {
-        // Compressed_Block
         if pos + block_size > input_len {
           return Err(ZstdError::UnexpectedEof("truncated compressed block"))
         }
+        let mut budget = out.max_output - out.len
+        if fcs_left < budget {
+          // Output past the declared content size is a mismatch: no room for it.
+          budget = fcs_left
+        }
+        if budget < 0 {
+          budget = 0
+        }
+        let cap = if block_max < budget { block_max } else { budget }
+        match out.ensure(cap) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
         match
         decode_compressed_block(
+          core,
           data,
           pos,
           pos + block_size,
           block_max,
-          window_size,
-          frame_start_out,
-          state,
-          out,
-          predef_ll,
-          predef_of,
-          predef_ml,
+          window,
+          out.buf,
+          out.len,
+          out.len + cap,
+          frame_start,
         ) {
-          Ok(_) => ()
+          Ok(end) => out.len = end
+          Err(LimitExceeded(_)) if h.has_fcs &&
+          out.max_output - out.len > cap => return Err(
+            ZstdError::ContentSizeMismatch(
+              "decoded frame size does not match Frame_Content_Size",
+            ),
+          )
           Err(e) => return Err(e)
         }
         pos = pos + block_size
       }
     }
-
-    let frame_written = out.len - frame_start_out
-    if has_fcs && frame_written.to_int64().to_uint64() != fcs {
+    let frame_written = out.len - frame_start
+    if h.has_fcs && frame_written.to_int64().to_uint64() != h.fcs {
       return Err(
         ZstdError::ContentSizeMismatch(
           "decoded frame size does not match Frame_Content_Size",
         ),
       )
     }
-
-    // Content Checksum (RFC 8878 §3.1.1: low 32 bits of xxHash64(seed=0))
-    if has_checksum {
+    if h.has_checksum {
       if pos + 4 > input_len {
         return Err(ZstdError::UnexpectedEof("truncated content checksum"))
       }
       let expected_chk = data.read_u32_le(pos)
       pos = pos + 4
-      let actual_chk = (xxhash64_slice(
-        out.buf,
-        frame_start_out,
-        frame_written,
-        0UL,
-      ) & 0xFFFFFFFFUL).to_int().to_uint()
+      let actual_chk = (xxhash64_slice(out.buf, frame_start, frame_written, 0UL) &
+        0xFFFFFFFFUL).to_int().to_uint()
       if actual_chk != expected_chk {
         return Err(ZstdError::ChecksumMismatch("xxHash64 content checksum mismatch"))
       }
     }
   }
-
   if out.len == out.buf.length() {
     Ok(out.buf)
   } else {
     Ok(out.buf.slice(0, out.len))
+  }
+}
+
+///| Write `n` copies of byte `b` at `dst[at..]`, 8 at a time where they fit.
+fn fill_bytes(dst : Bytes, at : Int, n : Int, b : Int) -> Unit {
+  let dp = bytes_data_ptr(dst)
+  let word = b.to_int64() * 0x0101010101010101L
+  let mut i = at.to_int64()
+  let end = i + n.to_int64()
+  while i + 8L <= end {
+    ptr_write_i64(dp, i, word)
+    i = i + 8L
+  }
+  while i < end {
+    ptr_write_u8(dp, i, b)
+    i = i + 1L
   }
 }

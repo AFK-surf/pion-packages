@@ -1,24 +1,33 @@
 # `zstd`
 
-Pure Pion implementation of **Zstandard (RFC 8878)** compression, decompression, and **xxHash64** with zero external dependencies, zero `extern "C"`, zero `World` requirement, zero floating-point arithmetic, and zero module-level mutable state.
+Pure Pion implementation of **Zstandard (RFC 8878)** compression and decompression, one-shot and **streaming**, and **xxHash64**, with zero external dependencies, zero `extern "C"`, zero `World` requirement, zero floating-point arithmetic, and zero module-level mutable state. Native and Wasm32 run the same code and produce the same bytes.
 
 ## Features
 
-- **Complete RFC 8878 Decompressor**:
+- **Complete RFC 8878 Decompressor** (one-shot `decompress` and streaming `ZstdStreamDecoder`):
   - Standard frames (`0xFD2FB528`) and Skippable frames (`0x184D2A50..0x184D2A5F`), including multi-frame concatenation with interleaved skippable frames.
   - Full `Frame_Header_Descriptor` parsing (`Frame_Content_Size` 0/1/2/4/8-byte with `+256` 2-byte offset, `Single_Segment_flag`, `Content_Checksum_flag`, `Dictionary_ID_flag`, strict rejection of non-zero `Reserved_bit`, and `UnsupportedDictionary` on non-zero dictionary IDs).
   - Exact `Window_Descriptor` decoding (`Exponent`/`Mantissa`) and `Block_Maximum_Size = min(Window_Size, 128 KiB)` enforcement.
   - All block types: `Raw_Block`, `RLE_Block`, `Compressed_Block`, with strict rejection of `Reserved` block type `3`.
   - Complete `Literals_Section`: `Raw`, `RLE`, `Compressed` (both FSE-compressed and Direct 4-bit Huffman weights, 1-stream and 4-stream backward bitstreams), and `Treeless` (per-frame Huffman table reuse with rejection when absent).
   - Complete `Sequences_Section`: 0/1/2/3-byte sequence counts, `Predefined`/`RLE`/`FSE_Compressed`/`Repeat` modes (with strict rejection of non-zero reserved mode bits and missing prior tables), Repeat Offsets 1/2/3 (initial `[1, 4, 8]`, including the `LL == 0` special case), overlapping match copies, exact `Frame_Content_Size` verification, and optional 4-byte `xxHash64` content checksum verification.
-- **Pure Pion RFC 8878 Compressor**:
-  - Levels `0..=9` (`0` = store/RLE, `1..=3` = single-slot LZ77 with short lookahead, `4..=9` = bounded hash-chain LZ77) with Repeat Offsets 1/2/3, RLE/Predefined FSE sequence encoding, Raw/RLE/Direct-Huffman literal encoding, and automatic fallback to `RLE_Block`/`Raw_Block` when expansion would occur.
-  - Optional RFC 8878 4-byte `xxHash64` content checksum via `compress_with_checksum`.
+- **Streaming decoder** (`ZstdStreamDecoder`):
+  - Input cut anywhere (down to one byte at a time, across frame headers, block headers, literals, sequences and checksums). Units that arrive whole are decoded in place; a unit split across calls is gathered in an internal buffer.
+  - Output pulled in bounded pieces: `chunk_limit` caps what one call returns and `has_more` says more is ready (call again with empty input); input not decoded yet stays buffered. A block is decoded only after the previous one has been handed out.
+  - `whole` / `at_frame_boundary()` report exactly when the input taken so far ends at the end of a frame with all of its output returned; a call that takes no input, produces nothing and ends no frame leaves the mark as it was. `finish()` fails on an empty stream, a cut frame or undrained output.
+  - Only the frame window is kept as history (at most two windows plus one block, or the frame itself when its size is declared), so long streams decode in constant memory.
+  - Per-call `max_output`, and with `with_limits` a total output limit, a frame-count limit, a buffered-input limit and the per-frame window limit, checked on the frame header **before** any window buffer is allocated.
+  - `take_frame_infos()` lists completed frames (compressed size, content size, checksum present, skippable) for frame-by-frame verification of multi-frame streams.
+- **Pure Pion RFC 8878 Compressor** (one-shot `compress*`, reusable `ZstdCompressor`, streaming `ZstdStreamEncoder`):
+  - Levels `0..=9` after zstd's strategies: `0` = store/RLE, `1..=2` = fast (one hash table), `3..=4` = double fast (8-byte and 5-byte tables), `5` = greedy, `6..=7` = lazy and `8..=9` = lazy2 hash chains; repeat-offset matching and immediate repeat runs.
+  - Huffman literals over the full byte alphabet with length-limited (11-bit) codes and FSE-compressed or Direct weight descriptions, RLE and raw literals; sequences with `Predefined` / `RLE` / `FSE_Compressed` / `Repeat` tables chosen per stream by estimated cost; automatic fallback to `RLE_Block` / `Raw_Block` when that is smaller.
+  - Optional RFC 8878 4-byte `xxHash64` content checksum.
+  - `ZstdStreamEncoder` writes one frame of unknown size: `write` compresses each full block as soon as it is complete, `flush` compresses what is pending so a decoder can produce everything written so far, `finish` ends the frame (and the encoder starts a new one on the next write). Matches reach back across writes and blocks within a sliding window of `2^10..2^23` bytes (1 MiB by default); the checksum is computed incrementally.
   - Standalone `xxhash64(data : Bytes, seed : Int64) -> Int64` integer implementation.
 - **Strict DoS Protection (`ZstdLimits`)**:
   - `max_input_bytes` (default `64 MiB`), `max_output_bytes` (default `64 MiB`), `max_window_bytes` (default `8 MiB`), `max_frames` (default `1024`).
   - Any negative limit returns `Err(ZstdError::LimitExceeded(...))`; `0` is strictly enforced.
-  - Malicious `Frame_Content_Size` (e.g. 100 GiB) and RLE/match Zip Bombs are rejected **before** allocation; initial pre-allocation is bounded to `4 MiB` even when declared `Frame_Content_Size` is larger.
+  - Malicious `Frame_Content_Size` (e.g. 100 GiB), oversized windows and RLE/match Zip Bombs are rejected **before** allocation; one-shot pre-allocation is bounded to `4 MiB` even when the declared `Frame_Content_Size` is larger, and a block may not declare more sequences than its output can hold.
 
 ## Public API
 
@@ -57,14 +66,73 @@ pub fn compress_with_checksum(data : Bytes, level : Int) -> Result[Bytes, ZstdEr
 pub fn ZstdCompressor::new() -> ZstdCompressor
 pub fn ZstdCompressor::compress(self : ZstdCompressor, data : Bytes, level : Int, with_checksum : Bool) -> Result[Bytes, ZstdError]
 pub fn zstd_error_to_string(err : ZstdError) -> String
+
+// Streaming decoder.
+pub struct ZstdDecodeOutput {
+  pub data : Bytes      // decompressed bytes produced by this call
+  pub has_more : Bool   // more output is ready: call again, with empty input if need be
+  pub whole : Bool      // the input so far ends exactly at the end of a frame, all output returned
+}
+pub struct ZstdFrameInfo {
+  pub skippable : Bool
+  pub compressed_size : Int64
+  pub content_size : Int64
+  pub has_checksum : Bool
+}
+pub fn ZstdStreamDecoder::new() -> ZstdStreamDecoder  // 8 MiB window limit, no total limits
+pub fn ZstdStreamDecoder::with_limits(limits : ZstdLimits) -> Result[ZstdStreamDecoder, ZstdError]
+pub fn ZstdStreamDecoder::decode(self : ZstdStreamDecoder, input : Bytes, max_output : Int, chunk_limit : Int) -> Result[ZstdDecodeOutput, ZstdError]
+pub fn ZstdStreamDecoder::at_frame_boundary(self : ZstdStreamDecoder) -> Bool
+pub fn ZstdStreamDecoder::finish(self : ZstdStreamDecoder) -> Result[Unit, ZstdError]
+pub fn ZstdStreamDecoder::take_frame_infos(self : ZstdStreamDecoder) -> Array[ZstdFrameInfo]
+pub fn ZstdStreamDecoder::total_in(self : ZstdStreamDecoder) -> Int64
+pub fn ZstdStreamDecoder::total_out(self : ZstdStreamDecoder) -> Int64
+pub fn ZstdStreamDecoder::retained_bytes(self : ZstdStreamDecoder) -> Int
+
+// Streaming encoder.
+pub fn ZstdStreamEncoder::new(level : Int, with_checksum : Bool) -> Result[ZstdStreamEncoder, ZstdError]  // 1 MiB window
+pub fn ZstdStreamEncoder::with_window_log(level : Int, with_checksum : Bool, window_log : Int) -> Result[ZstdStreamEncoder, ZstdError]
+pub fn ZstdStreamEncoder::write(self : ZstdStreamEncoder, chunk : Bytes) -> Result[Bytes, ZstdError]
+pub fn ZstdStreamEncoder::flush(self : ZstdStreamEncoder) -> Result[Bytes, ZstdError]
+pub fn ZstdStreamEncoder::finish(self : ZstdStreamEncoder) -> Result[Bytes, ZstdError]
+pub fn ZstdStreamEncoder::retained_bytes(self : ZstdStreamEncoder) -> Int
 ```
 
-For repeated calls, create a compressor once per worker. It retains about 2 MiB of scratch space. The predefined FSE and length tables are immutable and shared. Each call starts a new frame, resets the match history and repeat offsets, and returns independent bytes. Levels and checksum settings can change between calls. The one-shot functions size their workspace for the input.
+For repeated one-shot calls, create a compressor once per worker: its workspace grows to the largest level and input used and is then reused. Each call starts a new frame, resets the match history and repeat offsets, and returns independent bytes (byte-identical to a fresh one-shot call). Levels and checksum settings can change between calls.
 
 ```pion
 let ctx = zstd::ZstdCompressor::new()
 let first = ctx.compress(data, 3, true)
 let second = ctx.compress(other_data, 1, false)
+```
+
+### Streaming
+
+Decode a stream of unknown length from a socket, at most 64 KiB of output per call, refusing windows over 4 MiB:
+
+```pion
+let dec = match zstd::ZstdStreamDecoder::with_limits(zstd::ZstdLimits::new(1048576, 2147483647, 4194304, 2147483647)) {
+  Ok(d) => d
+  Err(e) => return Err(e)
+}
+// For each piece received (any size, cut anywhere):
+let mut r = dec.decode(piece, 2147483647, 65536)?
+consume(r.data)
+while r.has_more {
+  r = dec.decode(Bytes::new(0), 2147483647, 65536)?
+  consume(r.data)
+}
+// r.whole: the input so far ends exactly at a frame boundary.
+// At end of input: dec.finish() fails on a cut frame or an empty stream.
+```
+
+Compress a stream as it is produced, making everything sent so far decodable at each flush:
+
+```pion
+let enc = zstd::ZstdStreamEncoder::new(3, true)?
+send(enc.write(event_bytes)?)
+send(enc.flush()?)     // the receiver can now decode every event written
+send(enc.finish()?)    // last block + checksum; the next write starts a new frame
 ```
 
 ## Concurrency & `Send` Guarantees
@@ -75,8 +143,12 @@ Verified directly with `pionc check --json` using `scope(world, fn(s : Scope) ->
 | --- | --- | --- |
 | `ZstdLimits` | **`Send`** | `val struct` of `Int` — may be captured directly inside `spawn`. |
 | `ZstdError` | **`Send`** | `enum` carrying `String`/`UInt`/`Int` — may be captured directly inside `spawn`. |
+| `ZstdFrameInfo` | **`Send`** | Immutable `Bool`/`Int64` fields — may be captured directly inside `spawn`. |
 | `Int64` (`xxhash64`) | **`Send`** | Primitive scalar — may be captured directly inside `spawn`. |
 | `ZstdCompressor` | **`!Send`** | Mutable workspace. Construct it inside the worker. |
+| `ZstdStreamDecoder` | **`!Send`** | Mutable stream state and history. Construct and drive it inside one worker. |
+| `ZstdStreamEncoder` | **`!Send`** | Mutable stream state and history. Construct and drive it inside one worker. |
+| `ZstdDecodeOutput` | **`!Send`** | Carries `Bytes`. |
 | `Bytes` / `Result[Bytes, ZstdError]` | **`!Send`** | `Bytes` is a mutable byte buffer in Pion (`E_NOT_SEND` on capture). Pass UTF-8 payloads as `String` or transfer ownership explicitly instead of sharing `Bytes` across `spawn`. |
 
 ## Verification
@@ -85,11 +157,13 @@ Verified directly with `pionc check --json` using `scope(world, fn(s : Scope) ->
 sh scripts/verify.sh packages/zstd
 ```
 
-The encoder audit also compares each frame from a reused compressor byte for byte with its one-shot counterpart before checking the resulting frames with `zstd -t` and `zstd -d` (levels 0–9, checksum off and on).
+`34` tests: RFC 8878 golden vectors, DoS limits, encoder round trips and workspace reuse, official `zstd` frames (`-3 --check`, `-19 --check`, `-1` from stdin) decoded under every split from one byte at a time to whole, exact `whole` frame boundaries, `chunk_limit` backpressure, per-call and total output limits, window limits before allocation, truncated / corrupt / dictionary streams, frame infos, streaming encoder round trips at every level through both decoders, `flush` decodability, window reach, bounded memory over long streams, randomized writes / flushes / splits / chunk limits, Huffman literal sections with deep codes, and random corruption / truncation of official and Pion frames through both decoders, declared content sizes near 2^64, raw-block fallback keeping the sequence tables, Huffman room bounds, and the buffered-input limit.
+
+The red-team audit (`sh packages/zstd/audit/run_audit.sh`) also compares each frame from a reused compressor byte for byte with its one-shot counterpart before checking the resulting frames with `zstd -t` and `zstd -d` (levels 0–9, checksum off and on).
 
 ### 4-Mode `wasm_smoke` Parity
 
-All four modes (`native debug`, `native --release`, `wasm32 debug`, `wasm32 --release`) exit `0` with identical stdout SHA-256 (`45532438a1e8c0b9f089403016500d9d15e50bf33ee89ea16f80f9b9ba737b2e`):
+All four modes (`native debug`, `native --release`, `wasm32 debug`, `wasm32 --release`) exit `0` with identical stdout SHA-256 (`98b423e7bf23d0cefe9123bb333e8089f339f28f601b51896ace0549bdfd7f2d`), streaming encoder and decoder included:
 
 ```sh
 pionc run packages/zstd/wasm_smoke
@@ -98,34 +172,165 @@ pionc run --target wasm32 packages/zstd/wasm_smoke
 pionc run --target wasm32 --release packages/zstd/wasm_smoke
 ```
 
-- Binary size (`v0.1.1`): `native debug` `205,200 B`, `native --release` `414,104 B`, Wasm32 debug `125,892 B`, Wasm32 `--release` `135,880 B`.
+- Binary size (`v0.2.0`, Linux x86_64, GNU ld): `native debug` `151,704 B`, `native --release` `155,336 B`, Wasm32 debug `103,183 B`, Wasm32 `--release` `79,011 B`.
 
-### Bidirectional Byte-Exact Parity (`193` Cross-Checks, `0` Mismatches)
+### Bidirectional Byte-Exact Parity (`1116` Cross-Checks, `0` Mismatches)
 
-Verified via `sh packages/zstd/bench/run_bench.sh` across 8 deterministic corpora (empty, 1 byte, 64 KiB RLE, 200 KiB multi-block RLE, 32 KiB periodic synthetic bytes, CJK UTF-8, 1 MiB Web HTML/CSS/JS/JSON, 1 MiB structured binary log):
+Verified via `sh packages/zstd/bench/run_bench.sh` across 8 deterministic corpora (empty, 1 byte, 64 KiB RLE, 200 KiB multi-block RLE, 32 KiB high-entropy bytes, CJK UTF-8, 1 MiB Web HTML/CSS/JS/JSON, 1 MiB structured binary log):
 
-- **Official `zstd v1.5.7` (`-1`, `-3`, `-9`, `-19`, with & without `--check`) → Pion `decompress`**: 64/64 byte-exact.
-- **Multi-frame concatenation + Skippable Frame → Pion `decompress`**: 1/1 byte-exact.
-- **Pion `compress_with_level` & `compress_with_checksum` (L0, L1, L3, L6) → Official `zstd -d` & Pure Safe Rust `ruzstd 0.7.3`**: 128/128 byte-exact.
+- **Official `zstd v1.5.7` (`-1`, `-3`, `-9`, `-19`, with & without `--check`, and `-3` from stdin without `Frame_Content_Size`) → Pion `decompress`**, and → **`ZstdStreamDecoder`** fed and drained 7, 4096 and 65536 bytes at a time (and 1 byte at a time for corpora up to 64 KiB).
+- **Multi-frame concatenation + Skippable Frame → Pion** one-shot and streaming (1, 13 and 65536-byte pieces).
+- **Pion `compress_with_level` / `compress_with_checksum` (levels 0–9) and `ZstdStreamEncoder` (levels 0–9; 64 KiB writes with and without checksum, 1000-byte writes) → official `zstd -d` & pure safe Rust `ruzstd 0.9.0`**.
 
-## Head-to-Head Benchmarks (`Linux x86_64`, `warmup=1`, `rounds=5`)
+```text
+  official->pion: 72
+  official->pion stream: 240
+  pion->zstd/ruzstd: 320
+  pion stream->zstd/ruzstd: 480
+  multi-frame: 4
+```
 
-Run via `sh packages/zstd/bench/run_bench.sh` using `scripts/bench_compare.py` (strictly interleaved, stdout SHA-256 verified identical across all implementations and rounds):
+## Head-to-Head Benchmarks (`Linux x86_64`, `warmup=1`, `rounds=9`)
+
+Run via `sh packages/zstd/bench/run_bench.sh` (`ROUNDS=9`) using `scripts/bench_compare.py`: whole-process timing, strictly interleaved rounds, stdout SHA-256 verified identical across all implementations and rounds. References: pure safe Rust [`ruzstd`](https://crates.io/crates/ruzstd) `0.9.0` and C `libzstd 1.5.7` through the Rust [`zstd`](https://crates.io/crates/zstd) crate `0.13.3`, both `--release`; Pion `pionc 0.1.0` (`AFK-surf/pion@835e38ca`) `--release`. Streaming decoders take 64 KiB input pieces and hand out at most 64 KiB per call; streaming encoders take 64 KiB writes. Decompression inputs are official `zstd -3` frames. The host had other concurrent load (load average about 20–30 on 16 cores): absolute numbers are low, the interleaved ratios are the comparison.
+
+As measured: decompression is 2.1–2.3x pure Rust `ruzstd` one-shot and 1.2–1.6x streaming, and 0.75–0.77x C `libzstd` one-shot (0.50–0.53x streaming). Level 3 compression reaches 0.47–0.56x C `libzstd` (0.48–0.53x streaming) at the same compression ratio as `zstd -3`; the fastest level is 2.7–3.8x `ruzstd`'s `Fastest` and 0.49–0.56x `libzstd -1`. Cachegrind attributes the remaining compression gap to instruction count (about 2.1x `libzstd`'s at level 3), not cache misses (D1 misses within 6%).
+
+| Workload | `pion_zstd` | `rust_ruzstd` (pure Rust) | `rust_zstd` (C libzstd) | Pion vs ruzstd | Pion vs libzstd |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decompress: Web HTML/CSS/JS/JSON (1 MiB x 200, official zstd -3) | 1421.0 MB/s | 669.5 MB/s | 1906.0 MB/s | 2.12x | 0.75x |
+| Streaming Decompress: Web HTML/CSS/JS/JSON (64 KiB in/out pieces, 1 MiB x 200) | 978.3 MB/s | 817.0 MB/s | 1970.7 MB/s | 1.20x | 0.50x |
+| Compress L3: Web HTML/CSS/JS/JSON (1 MiB x 50) | 221.3 MB/s | — | 397.2 MB/s | — | 0.56x |
+| Streaming Compress L3: Web HTML/CSS/JS/JSON (64 KiB writes, 1 MiB x 50) | 252.3 MB/s | — | 474.4 MB/s | — | 0.53x |
+| Compress fastest: Web HTML/CSS/JS/JSON (Pion L1 vs ruzstd Fastest vs libzstd L1, 1 MiB x 50) | 575.5 MB/s | 152.8 MB/s | 1021.7 MB/s | 3.77x | 0.56x |
+| Decompress: Structured Binary Log (1 MiB x 200, official zstd -3) | 763.9 MB/s | 332.2 MB/s | 996.8 MB/s | 2.30x | 0.77x |
+| Streaming Decompress: Structured Binary Log (64 KiB in/out pieces, 1 MiB x 200) | 579.0 MB/s | 364.6 MB/s | 1084.0 MB/s | 1.59x | 0.53x |
+| Compress L3: Structured Binary Log (1 MiB x 50) | 143.7 MB/s | — | 307.3 MB/s | — | 0.47x |
+| Streaming Compress L3: Structured Binary Log (64 KiB writes, 1 MiB x 50) | 152.3 MB/s | — | 316.8 MB/s | — | 0.48x |
+| Compress fastest: Structured Binary Log (Pion L1 vs ruzstd Fastest vs libzstd L1, 1 MiB x 50) | 294.3 MB/s | 109.4 MB/s | 606.2 MB/s | 2.69x | 0.49x |
+
+### `v0.1.3` → `v0.2.0` on the same host
+
+Interleaved in one `bench_compare.py` run (`rounds=7`, same corpora, stdout SHA-256 identical); throughput from the medians:
+
+| Workload | `v0.1.3` | `v0.2.0` | Change | C `libzstd` |
+| --- | ---: | ---: | ---: | ---: |
+| Web decompress (1 MiB × 200) | 922.6 MB/s | **1411.5 MB/s** | **1.53x** | 1647.8 MB/s |
+| Binary log decompress (1 MiB × 200) | 237.1 MB/s | **439.7 MB/s** | **1.85x** | 507.7 MB/s |
+| Web L3 compress (1 MiB × 50) | 288.6 MB/s | **309.4 MB/s** | **1.07x**, output 106,298 → 83,768 B | 555.1 MB/s |
+| Binary log L3 compress (1 MiB × 50) | 89.3 MB/s | **107.7 MB/s** | **1.21x**, output 346,527 → 262,756 B | 226.4 MB/s |
 
 ### Compression Ratios (1 MiB Corpora)
 
 | Corpus | Raw Size | `zstd -3 --no-check` | `pion_zstd` L3 | `pion_zstd` L6 |
 | --- | ---: | ---: | ---: | ---: |
-| Web HTML/CSS/JS/JSON | 1,048,576 B | 83,786 B (7.99%) | 106,298 B (10.14%) | 97,964 B (9.34%) |
-| Structured Binary Log | 1,048,576 B | 262,084 B (24.99%) | 346,527 B (33.05%) | 316,351 B (30.17%) |
+| Web HTML/CSS/JS/JSON | 1,048,576 B | 83,786 B (7.99%) | 83,768 B (7.99%) | 72,152 B (6.88%) |
+| Structured Binary Log | 1,048,576 B | 262,084 B (24.99%) | 262,756 B (25.06%) | 235,686 B (22.48%) |
 
-### Historical throughput and latency (`v0.1.1`)
+All levels (`zstd` CLI at `-1` / `-3` / `-9`, Pion one-shot L1 / L3 / L6 / L9 and streaming L3):
 
-| Workload | `pion_zstd` Median (Throughput) | `rust_ruzstd` Median (Throughput) | `rust_zstd` (C libzstd) Median (Throughput) | `pion_zstd` vs Baseline |
-| --- | ---: | ---: | ---: | ---: |
-| Web HTML/CSS/JS/JSON Decompress (1 MiB × 10) | 29.372 ms (357.00 MB/s) | 19.705 ms (532.13 MB/s) | 8.852 ms (1184.55 MB/s) | **0.67x** vs `rust_ruzstd` |
-| Web HTML/CSS/JS/JSON Compress L3 (1 MiB × 5) | 28.053 ms (186.89 MB/s) | — | 9.439 ms (555.45 MB/s) | **0.34x** vs `rust_zstd` |
-| Structured Binary Log Decompress (1 MiB × 10) | 42.608 ms (246.10 MB/s) | 33.079 ms (316.99 MB/s) | 12.702 ms (825.52 MB/s) | **0.78x** vs `rust_ruzstd` |
-| Structured Binary Log Compress L3 (1 MiB × 5) | 86.451 ms (60.65 MB/s) | — | 21.369 ms (245.35 MB/s) | **0.25x** vs `rust_zstd` |
+| Corpus | Raw | zstd -1 | zstd -3 | zstd -9 | Pion L1 | Pion L3 | Pion L3 stream | Pion L6 | Pion L9 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| web_1m.bin | 1,048,576 B | 76,479 B (7.29%) | 83,786 B (7.99%) | 64,522 B (6.15%) | 86,099 B (8.21%) | 83,768 B (7.99%) | 83,768 B (7.99%) | 72,152 B (6.88%) | 68,832 B (6.56%) |
+| binlog_1m.bin | 1,048,576 B | 269,763 B (25.73%) | 262,084 B (24.99%) | 243,132 B (23.19%) | 262,293 B (25.01%) | 262,756 B (25.06%) | 262,756 B (25.06%) | 235,686 B (22.48%) | 224,191 B (21.38%) |
 
-_`v0.1.1` (zero-alloc sequence/Huffman decode hot loops and LZ77 scratch reuse). Peak RSS reported `N/A` by `/usr/bin/time` on the Linux benchmark host. The remaining `< 1.0x` gaps (decompress vs `ruzstd`, L3 compress vs C `libzstd`) are tracked against `pionc` Wave L codegen work._
+v0.1.3 produced 106,298 B / 346,527 B at L3 and 97,964 B / 316,351 B at L6 on the same corpora.
+
+### Detailed results (`v0.2.0`)
+
+#### zstd Decompress: Web HTML/CSS/JS/JSON (1 MiB x 200, official zstd -3)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 147.583 | 126.309 | 180.639 | 1420.99 | 4.16 MiB | 2.12x |
+| `rust_ruzstd` | 313.219 | 279.538 | 340.319 | 669.55 | 9.46 MiB | 1.00x (baseline) |
+| `rust_zstd` | **110.026** | 100.574 | 170.086 | 1906.05 | 6.05 MiB | 2.85x |
+
+stdout SHA-256 `7f58e84af1106e3e0894671ab694570494292889660b5ffc4c9979e24f3628a1` (identical across implementations and rounds).
+
+#### zstd Streaming Decompress: Web HTML/CSS/JS/JSON (64 KiB in/out pieces, 1 MiB x 200)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 214.368 | 155.922 | 265.161 | 978.30 | 7.29 MiB | 1.20x |
+| `rust_ruzstd` | 256.697 | 239.314 | 288.887 | 816.98 | 6.68 MiB | 1.00x (baseline) |
+| `rust_zstd` | **106.417** | 89.240 | 148.054 | 1970.69 | 5.89 MiB | 2.41x |
+
+stdout SHA-256 `7f58e84af1106e3e0894671ab694570494292889660b5ffc4c9979e24f3628a1` (identical across implementations and rounds).
+
+#### zstd Compress L3: Web HTML/CSS/JS/JSON (1 MiB x 50)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 236.882 | 134.017 | 283.147 | 221.33 | 6.75 MiB | 0.56x |
+| `rust_zstd` | **132.010** | 62.682 | 188.334 | 397.16 | 5.32 MiB | 1.00x (baseline) |
+
+stdout SHA-256 `74268d59251e0fc870ba2a155c322be0f16c5fcb111fb357923d25d9c0e15a95` (identical across implementations and rounds).
+
+#### zstd Streaming Compress L3: Web HTML/CSS/JS/JSON (64 KiB writes, 1 MiB x 50)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 207.840 | 169.199 | 272.684 | 252.26 | 8.08 MiB | 0.53x |
+| `rust_zstd` | **110.526** | 88.262 | 161.892 | 474.36 | 6.85 MiB | 1.00x (baseline) |
+
+stdout SHA-256 `74268d59251e0fc870ba2a155c322be0f16c5fcb111fb357923d25d9c0e15a95` (identical across implementations and rounds).
+
+#### zstd Compress fastest: Web HTML/CSS/JS/JSON (Pion L1 vs ruzstd Fastest vs libzstd L1, 1 MiB x 50)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 91.106 | 83.615 | 110.263 | 575.47 | 7.92 MiB | 3.77x |
+| `rust_ruzstd` | 343.218 | 306.589 | 377.096 | 152.76 | 6.80 MiB | 1.00x (baseline) |
+| `rust_zstd` | **51.315** | 41.749 | 75.783 | 1021.71 | 3.99 MiB | 6.69x |
+
+stdout SHA-256 `d7fb918eac26ab4deb4be4860c97099fe1dde597c1b07b7bcdd7d011ebe0e9b4` (identical across implementations and rounds).
+
+#### zstd Decompress: Structured Binary Log (1 MiB x 200, official zstd -3)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 274.543 | 224.606 | 314.370 | 763.87 | 4.36 MiB | 2.30x |
+| `rust_ruzstd` | 631.366 | 540.368 | 651.119 | 332.16 | 9.71 MiB | 1.00x (baseline) |
+| `rust_zstd` | **210.389** | 167.365 | 236.769 | 996.80 | 6.20 MiB | 3.00x |
+
+stdout SHA-256 `64a862169e301b5a2b361f6b9da15b8fbdbdae3131d993113b91bd0e9c613303` (identical across implementations and rounds).
+
+#### zstd Streaming Decompress: Structured Binary Log (64 KiB in/out pieces, 1 MiB x 200)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 362.231 | 281.635 | 732.129 | 578.95 | 7.46 MiB | 1.59x |
+| `rust_ruzstd` | 575.144 | 535.990 | 886.489 | 364.63 | 6.79 MiB | 1.00x (baseline) |
+| `rust_zstd` | **193.473** | 157.294 | 243.855 | 1083.95 | 6.07 MiB | 2.97x |
+
+stdout SHA-256 `64a862169e301b5a2b361f6b9da15b8fbdbdae3131d993113b91bd0e9c613303` (identical across implementations and rounds).
+
+#### zstd Compress L3: Structured Binary Log (1 MiB x 50)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 364.960 | 293.199 | 448.536 | 143.66 | 7.12 MiB | 0.47x |
+| `rust_zstd` | **170.614** | 132.511 | 295.915 | 307.30 | 5.56 MiB | 1.00x (baseline) |
+
+stdout SHA-256 `8bdae872c27b3f751cacef1846d5405adf238b50294f62ba19380cffa9bcc0e9` (identical across implementations and rounds).
+
+#### zstd Streaming Compress L3: Structured Binary Log (64 KiB writes, 1 MiB x 50)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 344.124 | 295.609 | 379.615 | 152.35 | 9.48 MiB | 0.48x |
+| `rust_zstd` | **165.504** | 140.948 | 229.894 | 316.78 | 7.36 MiB | 1.00x (baseline) |
+
+stdout SHA-256 `8bdae872c27b3f751cacef1846d5405adf238b50294f62ba19380cffa9bcc0e9` (identical across implementations and rounds).
+
+#### zstd Compress fastest: Structured Binary Log (Pion L1 vs ruzstd Fastest vs libzstd L1, 1 MiB x 50)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 178.155 | 166.023 | 196.148 | 294.29 | 6.23 MiB | 2.69x |
+| `rust_ruzstd` | 479.126 | 420.464 | 705.369 | 109.43 | 7.39 MiB | 1.00x (baseline) |
+| `rust_zstd` | **86.491** | 77.503 | 111.993 | 606.18 | 4.41 MiB | 5.54x |
+
+stdout SHA-256 `1529e1a8657999bdd46cd03ccecbdbd6d662c60234ac782bc92199e64177e125` (identical across implementations and rounds).
+

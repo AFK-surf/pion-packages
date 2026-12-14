@@ -1,0 +1,751 @@
+///| Entropy coding for the compressor: fixed-point bit costs, FSE normalization and
+///| distribution headers (RFC 8878 §4.1.1), length-limited Huffman codes and their weight
+///| descriptions (§4.2.1, Direct or FSE-compressed), and Huffman literal streams.
+
+///| `256 * log2(1 + m / 256)` for `m` in 0..256 (floor), built once from integers.
+fn build_log2_mant() -> ImmArray[Int] {
+  let out : FixedArray[Int] = FixedArray::make(256, 0)
+  let mut m = 0
+  while m < 256 {
+    // x in Q16, in [1, 2): square repeatedly to read the fraction bit by bit.
+    let mut x : Int64 = (256 + m).to_int64() << 8
+    let mut r = 0
+    let mut bit = 7
+    while bit >= 0 {
+      x = (x * x) >> 16
+      if x >= 131072L {
+        x = x >> 1
+        r = r | (1 << bit)
+      }
+      bit = bit - 1
+    }
+    out[m] = r
+    m = m + 1
+  }
+  out.to_imm()
+}
+
+let log2_mant : ImmArray[Int] = build_log2_mant()
+
+///| `log2(v)` in 1/256 bit units for `v >= 1`.
+fn log2_256(v : Int) -> Int {
+  let hb = high_bit(v)
+  let m = if hb >= 8 { (v >> (hb - 8)) & 255 } else { (v << (8 - hb)) & 255 }
+  (hb << 8) + log2_mant[m]
+}
+
+///| Bits (in 1/256 units) to code `count[0..=max_sym]` with a distribution `norm` of
+///| `1 << log` slots; a symbol `norm` cannot code costs `-1` (impossible).
+fn cross_entropy_cost(
+  count : FixedArray[Int],
+  max_sym : Int,
+  norm : FixedArray[Int],
+  norm_len : Int,
+  log : Int,
+) -> Int64 {
+  let mut cost = 0L
+  let mut s = 0
+  while s <= max_sym {
+    let c = count[s]
+    if c > 0 {
+      if s >= norm_len {
+        return -1L
+      }
+      let n = norm[s]
+      if n == 0 {
+        return -1L
+      }
+      let p = if n < 0 { 1 } else { n }
+      cost = cost + c.to_int64() * ((log << 8) - log2_256(p)).to_int64()
+    }
+    s = s + 1
+  }
+  cost
+}
+
+///| Shannon cost (1/256 bits) of `count[0..=max_sym]` summing to `total`.
+fn entropy_cost(count : FixedArray[Int], max_sym : Int, total : Int) -> Int64 {
+  let lt = log2_256(total)
+  let mut cost = 0L
+  let mut s = 0
+  while s <= max_sym {
+    let c = count[s]
+    if c > 0 {
+      cost = cost + c.to_int64() * (lt - log2_256(c)).to_int64()
+    }
+    s = s + 1
+  }
+  cost
+}
+
+///| FSE table log for `total` symbols up to `max_sym` (FSE_optimalTableLog).
+fn fse_table_log(max_log : Int, total : Int, max_sym : Int) -> Int {
+  let mut tl = max_log
+  let max_bits_src = high_bit(total - 1) - 2
+  if max_bits_src < tl {
+    tl = max_bits_src
+  }
+  let a = high_bit(total) + 1
+  let b = high_bit(max_sym) + 2
+  let min_bits = if a < b { a } else { b }
+  if min_bits > tl {
+    tl = min_bits
+  }
+  if tl < 5 {
+    tl = 5
+  }
+  if tl > max_log {
+    tl = max_log
+  }
+  tl
+}
+
+///| Normalize `count[0..=max_sym]` (summing to `total`) to `1 << log` slots in `norm`: every
+///| present symbol gets at least one slot, the remainder is trimmed from the largest.
+fn fse_normalize(
+  count : FixedArray[Int],
+  max_sym : Int,
+  total : Int,
+  log : Int,
+  norm : FixedArray[Int],
+) -> Unit {
+  let target = 1 << log
+  let mut sum = 0
+  let mut largest = 0
+  let mut s = 0
+  while s <= max_sym {
+    let c = count[s]
+    if c == 0 {
+      norm[s] = 0
+    } else {
+      let mut v = ((c.to_int64() * target.to_int64() + (total >> 1).to_int64()) /
+        total.to_int64()).to_int()
+      if v < 1 {
+        v = 1
+      }
+      norm[s] = v
+      sum = sum + v
+      if c > count[largest] {
+        largest = s
+      }
+    }
+    s = s + 1
+  }
+  if sum < target {
+    norm[largest] = norm[largest] + (target - sum)
+    return
+  }
+  while sum > target {
+    // Take one slot from the symbol holding the most.
+    let mut best = -1
+    let mut best_n = 1
+    let mut k = 0
+    while k <= max_sym {
+      if norm[k] > best_n {
+        best_n = norm[k]
+        best = k
+      }
+      k = k + 1
+    }
+    let excess = sum - target
+    // Large tables give up several slots at once; never below one.
+    let take = if best_n - 1 < excess { best_n - 1 } else { excess }
+    let step = if take > (best_n >> 3) && (best_n >> 3) > 0 { best_n >> 3 } else { take }
+    norm[best] = best_n - step
+    sum = sum - step
+  }
+}
+
+///| Write the RFC 8878 §4.1.1 distribution header of `norm[0..=max_sym]` at `out[o..]`.
+///| Returns the bytes written.
+fn fse_write_ncount(norm : FixedArray[Int], max_sym : Int, log : Int, out : Bytes, o : Int) -> Int {
+  let mut p = o
+  let mut bits : UInt64 = (log - 5).to_int64().to_uint64()
+  let mut nbits = 4
+  let table = 1 << log
+  let mut remaining = table + 1
+  let mut threshold = table
+  let mut nb = log + 1
+  let mut s = 0
+  let mut prev0 = false
+  while s <= max_sym && remaining > 1 {
+    if prev0 {
+      let mut start = s
+      while s <= max_sym && norm[s] == 0 {
+        s = s + 1
+      }
+      while s >= start + 24 {
+        start = start + 24
+        bits = bits | (0xFFFFUL << nbits)
+        out[p] = (bits & 255UL).to_int().to_byte()
+        out[p + 1] = ((bits >> 8) & 255UL).to_int().to_byte()
+        p = p + 2
+        bits = bits >> 16
+      }
+      while s >= start + 3 {
+        start = start + 3
+        bits = bits | (3UL << nbits)
+        nbits = nbits + 2
+      }
+      bits = bits | ((s - start).to_int64().to_uint64() << nbits)
+      nbits = nbits + 2
+      if nbits > 16 {
+        out[p] = (bits & 255UL).to_int().to_byte()
+        out[p + 1] = ((bits >> 8) & 255UL).to_int().to_byte()
+        p = p + 2
+        bits = bits >> 16
+        nbits = nbits - 16
+      }
+    }
+    let n = norm[s]
+    s = s + 1
+    let maxv = 2 * threshold - 1 - remaining
+    remaining = remaining - (if n < 0 { -n } else { n })
+    let mut c = n + 1
+    if c >= threshold {
+      c = c + maxv
+    }
+    bits = bits | (c.to_int64().to_uint64() << nbits)
+    nbits = nbits + nb
+    if c < maxv {
+      nbits = nbits - 1
+    }
+    prev0 = c == 1
+    while remaining < threshold {
+      nb = nb - 1
+      threshold = threshold >> 1
+    }
+    if nbits > 16 {
+      out[p] = (bits & 255UL).to_int().to_byte()
+      out[p + 1] = ((bits >> 8) & 255UL).to_int().to_byte()
+      p = p + 2
+      bits = bits >> 16
+      nbits = nbits - 16
+    }
+  }
+  while nbits > 0 {
+    out[p] = (bits & 255UL).to_int().to_byte()
+    p = p + 1
+    bits = bits >> 8
+    nbits = nbits - 8
+  }
+  p - o
+}
+
+///| Forward LSB-first bit writer over `buf` (needs 8 writable bytes past the data).
+struct BitOut {
+  buf : Bytes
+  mut pos : Int
+  mut acc : UInt64
+  mut n : Int
+}
+
+///|
+fn BitOut::add(self : BitOut, v : Int, nb : Int) -> Unit {
+  if nb > 0 {
+    self.acc = self.acc |
+    ((v.to_int64().reinterpret_as_uint64() & ((1UL << nb) - 1UL)) << self.n)
+    self.n = self.n + nb
+    if self.n >= 32 {
+      self.flush()
+    }
+  }
+}
+
+///|
+fn BitOut::flush(self : BitOut) -> Unit {
+  let k = self.n >> 3
+  ptr_write_i64(
+    bytes_data_ptr(self.buf),
+    self.pos.to_int64(),
+    self.acc.reinterpret_as_int64(),
+  )
+  self.pos = self.pos + k
+  self.acc = if k >= 8 { 0UL } else { self.acc >> (k * 8) }
+  self.n = self.n & 7
+}
+
+///| Close with the end mark: returns the end position.
+fn BitOut::close(self : BitOut) -> Int {
+  self.add(1, 1)
+  self.flush()
+  if self.n > 0 {
+    self.pos = self.pos + 1
+  }
+  self.pos
+}
+
+///| FSE-compress the Huffman weights `w[0..n)` (alphabet 0..11) at `out[o..]`, as RFC 8878
+///| §4.2.1.1 describes: distribution header, then two interleaved states. Returns the bytes
+///| written, or 0 when the weights do not compress this way.
+fn fse_compress_weights(w : FixedArray[Int], n : Int, out : Bytes, o : Int) -> Int {
+  let count : FixedArray[Int] = FixedArray::make(13, 0)
+  let mut max_sym = 0
+  let mut max_count = 0
+  let mut i = 0
+  while i < n {
+    let v = w[i]
+    count[v] = count[v] + 1
+    if count[v] > max_count {
+      max_count = count[v]
+    }
+    if v > max_sym {
+      max_sym = v
+    }
+    i = i + 1
+  }
+  if max_count == n || max_count == 1 || n < 2 {
+    return 0
+  }
+  let log = fse_table_log(6, n, max_sym)
+  let norm : FixedArray[Int] = FixedArray::make(13, 0)
+  fse_normalize(count, max_sym, n, log, norm)
+  let hdr = fse_write_ncount(norm, max_sym, log, out, o)
+  let ct = fse_build_enc_table(norm, max_sym, log)
+  let bw = BitOut::{ buf: out, pos: o + hdr, acc: 0UL, n: 0 }
+  // Even positions use state 1, odd ones state 2; encode backwards.
+  let mut k = n - 1
+  let mut st1 = 0
+  let mut st2 = 0
+  if (n & 1) == 1 {
+    st1 = fse_init_cstate(ct, w[k])
+    st2 = fse_init_cstate(ct, w[k - 1])
+    k = k - 2
+    st1 = fse_encode_symbol(bw, ct, st1, w[k])
+    k = k - 1
+  } else {
+    st2 = fse_init_cstate(ct, w[k])
+    st1 = fse_init_cstate(ct, w[k - 1])
+    k = k - 2
+  }
+  while k >= 0 {
+    st2 = fse_encode_symbol(bw, ct, st2, w[k])
+    st1 = fse_encode_symbol(bw, ct, st1, w[k - 1])
+    k = k - 2
+  }
+  bw.add(st2 - (1 << log), log)
+  bw.add(st1 - (1 << log), log)
+  let end = bw.close()
+  end - o
+}
+
+///| Encode symbol `s` from state `st` (FSE_encodeSymbol): emit the low bits, return the next state.
+fn fse_encode_symbol(bw : BitOut, ct : FseEncTable, st : Int, s : Int) -> Int {
+  let nb = (st + ct.symtt[2 * s]) >> 16
+  bw.add(st, nb)
+  ct.state_table[(st >> nb) + ct.symtt[2 * s + 1]]
+}
+
+///| Initialize FSE encoder state for symbol `s` (FSE_initCState2).
+fn fse_init_cstate(tbl : FseEncTable, s : Int) -> Int {
+  let nb_bits_out = (tbl.symtt[2 * s] + 32768) >> 16
+  let init_val = (nb_bits_out << 16) - tbl.symtt[2 * s]
+  tbl.state_table[(init_val >> nb_bits_out) + tbl.symtt[2 * s + 1]]
+}
+
+///| Length-limited Huffman code: `depth[s]` for `count[0..=max_sym]` (0 when absent),
+///| at most `limit` bits. Returns the longest depth, or 0 when fewer than two symbols occur.
+fn huff_depths(
+  count : FixedArray[Int],
+  max_sym : Int,
+  limit : Int,
+  depth : FixedArray[Int],
+) -> Int {
+  // Present symbols by ascending count (ties by symbol): sort `count << 8 | symbol` keys.
+  let keys : Array[Int] = []
+  let mut s = 0
+  while s <= max_sym {
+    depth[s] = 0
+    let c = count[s]
+    if c > 0 {
+      keys.push((c << 8) | s)
+    }
+    s = s + 1
+  }
+  let n = keys.length()
+  if n < 2 {
+    return 0
+  }
+  keys.sort()
+  // Two-queue Huffman: leaves 0..n, internal nodes n..2n-1 created in ascending weight.
+  let weight : FixedArray[Int] = FixedArray::make(2 * n, 0)
+  let parent : FixedArray[Int] = FixedArray::make(2 * n, 0)
+  let mut i = 0
+  while i < n {
+    weight[i] = keys[i] >> 8
+    i = i + 1
+  }
+  let mut leaf = 0
+  let mut node = n
+  let mut next = n
+  while next < 2 * n - 1 {
+    let mut a = 0
+    if leaf < n && (node >= next || weight[leaf] <= weight[node]) {
+      a = leaf
+      leaf = leaf + 1
+    } else {
+      a = node
+      node = node + 1
+    }
+    let mut b = 0
+    if leaf < n && (node >= next || weight[leaf] <= weight[node]) {
+      b = leaf
+      leaf = leaf + 1
+    } else {
+      b = node
+      node = node + 1
+    }
+    weight[next] = weight[a] + weight[b]
+    parent[a] = next
+    parent[b] = next
+    next = next + 1
+  }
+  let d : FixedArray[Int] = FixedArray::make(2 * n, 0)
+  let mut k = 2 * n - 3
+  while k >= 0 {
+    d[k] = d[parent[k]] + 1
+    k = k - 1
+  }
+  let mut maxd = 0
+  i = 0
+  while i < n {
+    if d[i] > maxd {
+      maxd = d[i]
+    }
+    i = i + 1
+  }
+  if maxd > limit {
+    // Clamp to the limit, then repay the Kraft excess: deepen symbols one level, deepest
+    // first and rarest first within a level; finally shorten the most frequent symbols
+    // while the code has room. Leaves are in ascending count order.
+    let total = 1 << limit
+    let mut kraft = 0
+    i = 0
+    while i < n {
+      if d[i] > limit {
+        d[i] = limit
+      }
+      kraft = kraft + (1 << (limit - d[i]))
+      i = i + 1
+    }
+    let mut level = limit - 1
+    while kraft > total && level >= 1 {
+      i = 0
+      while i < n && kraft > total {
+        if d[i] == level {
+          d[i] = level + 1
+          kraft = kraft - (1 << (limit - level - 1))
+        }
+        i = i + 1
+      }
+      level = level - 1
+    }
+    if kraft > total {
+      return 0
+    }
+    i = n - 1
+    while i >= 0 && kraft < total {
+      while d[i] > 1 && kraft + (1 << (limit - d[i])) <= total {
+        kraft = kraft + (1 << (limit - d[i]))
+        d[i] = d[i] - 1
+      }
+      i = i - 1
+    }
+    if kraft != total {
+      return 0
+    }
+    maxd = 0
+    i = 0
+    while i < n {
+      if d[i] > maxd {
+        maxd = d[i]
+      }
+      i = i + 1
+    }
+  }
+  i = 0
+  while i < n {
+    depth[keys[i] & 255] = d[i]
+    i = i + 1
+  }
+  maxd
+}
+
+///| Huffman-encode `lits[s..s + n)` backwards as one stream at `out[o..]` with codes
+///| `code[sym] | nb << 16`. Returns the bytes written.
+fn huff_write_stream(
+  lits : Bytes,
+  s : Int,
+  n : Int,
+  code : FixedArray[Int],
+  out : Bytes,
+  o : Int,
+) -> Int {
+  let lp = bytes_data_ptr(lits)
+  let op = bytes_data_ptr(out)
+  let cp = fixed_array_data_ptr(code)
+  let mut acc : UInt64 = 0UL
+  let mut bits = 0
+  let mut p = o.to_int64()
+  let mut i = (s + n).to_int64()
+  let start = s.to_int64()
+  // Tail first so the main loop handles groups of four.
+  let tail = (n & 3).to_int64()
+  let tail_end = i - tail
+  while i > tail_end {
+    i = i - 1L
+    let c = ptr_read_i32(cp, ptr_read_u8(lp, i).to_int64() * 4L)
+    acc = acc | ((c & 0xFFFF).to_int64().reinterpret_as_uint64() << bits)
+    bits = bits + (c >> 16)
+  }
+  // Up to 33 bits of tail: flush so each group of four (44 bits) starts below 8.
+  ptr_write_i64(op, p, acc.reinterpret_as_int64())
+  p = p + (bits >> 3).to_int64()
+  acc = acc >> ((bits >> 3) * 8)
+  bits = bits & 7
+  while i > start {
+    let c0 = ptr_read_i32(cp, ptr_read_u8(lp, i - 1L).to_int64() * 4L)
+    acc = acc | ((c0 & 0xFFFF).to_int64().reinterpret_as_uint64() << bits)
+    bits = bits + (c0 >> 16)
+    let c1 = ptr_read_i32(cp, ptr_read_u8(lp, i - 2L).to_int64() * 4L)
+    acc = acc | ((c1 & 0xFFFF).to_int64().reinterpret_as_uint64() << bits)
+    bits = bits + (c1 >> 16)
+    let c2 = ptr_read_i32(cp, ptr_read_u8(lp, i - 3L).to_int64() * 4L)
+    acc = acc | ((c2 & 0xFFFF).to_int64().reinterpret_as_uint64() << bits)
+    bits = bits + (c2 >> 16)
+    let c3 = ptr_read_i32(cp, ptr_read_u8(lp, i - 4L).to_int64() * 4L)
+    acc = acc | ((c3 & 0xFFFF).to_int64().reinterpret_as_uint64() << bits)
+    bits = bits + (c3 >> 16)
+    i = i - 4L
+    ptr_write_i64(op, p, acc.reinterpret_as_int64())
+    let k = bits >> 3
+    p = p + k.to_int64()
+    acc = acc >> (k * 8)
+    bits = bits & 7
+  }
+  // End mark.
+  acc = acc | (1UL << bits)
+  bits = bits + 1
+  ptr_write_i64(op, p, acc.reinterpret_as_int64())
+  p = p + ((bits + 7) >> 3).to_int64()
+  (p - o.to_int64()).to_int()
+}
+
+///| Reusable Huffman literal encoder workspace.
+struct HuffEnc {
+  count : FixedArray[Int]
+  depth : FixedArray[Int]
+  weights : FixedArray[Int]
+  code : FixedArray[Int]
+}
+
+///|
+fn HuffEnc::new() -> HuffEnc {
+  HuffEnc::{
+    count: FixedArray::make(256, 0),
+    depth: FixedArray::make(256, 0),
+    weights: FixedArray::make(256, 0),
+    code: FixedArray::make(256, 0),
+  }
+}
+
+///| Size in bytes of a literals section header for `regen` and `comp` bytes (Huffman, 4 streams
+///| unless `single`).
+fn huff_lit_header_size(regen : Int, comp : Int, single : Bool) -> Int {
+  let m = if regen > comp { regen } else { comp }
+  if single || m < 1024 {
+    3
+  } else if m < 16384 {
+    4
+  } else {
+    5
+  }
+}
+
+///| Write the literals section of `lits[s..s + n)` at `out[o..]`: RLE, Huffman (when it saves
+///| enough) or raw. `out` needs `lit_section_bound(n)` bytes of room past `o` (Huffman is
+///| skipped when it has less). Returns the bytes written.
+fn encode_literals(
+  he : HuffEnc,
+  lits : Bytes,
+  s : Int,
+  n : Int,
+  out : Bytes,
+  o : Int,
+) -> Int {
+  if n == 0 {
+    out[o] = (0).to_byte()
+    return 1
+  }
+  let count = he.count
+  count.fill(0)
+  let lp = bytes_data_ptr(lits)
+  let mut i = s.to_int64()
+  let end = (s + n).to_int64()
+  while i < end {
+    let b = ptr_read_u8(lp, i)
+    count[b] = count[b] + 1
+    i = i + 1L
+  }
+  let mut max_sym = 255
+  while count[max_sym] == 0 {
+    max_sym = max_sym - 1
+  }
+  if count[max_sym] == n {
+    // RLE_Literals_Block
+    let h = if n < 32 { 1 } else if n < 4096 { 2 } else { 3 }
+    write_lit_header_raw(out, o, 1, n)
+    out[o + h] = lits[s]
+    return h + 1
+  }
+  let raw_size = (if n < 32 { 1 } else if n < 4096 { 2 } else { 3 }) + n
+  if n >= 64 {
+    let comp = huff_encode_literals(he, lits, s, n, max_sym, out, o)
+    if comp > 0 && comp + (n >> 6) + 2 < raw_size {
+      return comp
+    }
+  }
+  write_lit_header_raw(out, o, 0, n)
+  let h = raw_size - n
+  lits.blit_to(out, s, o + h, n)
+  raw_size
+}
+
+///| Room a literals section of `n` literals may use while being written: header slot (5),
+///| tree (1 + 128), jump table (6), 11 bits per literal, 4 end marks, and the 8-byte stores
+///| of the bit writers.
+fn lit_section_bound(n : Int) -> Int {
+  5 + 129 + 6 + (n * 11 + 7) / 8 + 4 + 16
+}
+
+///| Raw (type 0) or RLE (type 1) literals header for `n` literals.
+fn write_lit_header_raw(out : Bytes, o : Int, lit_type : Int, n : Int) -> Unit {
+  if n < 32 {
+    out[o] = ((n << 3) | lit_type).to_byte()
+  } else if n < 4096 {
+    let h = (n << 4) | 4 | lit_type
+    out[o] = (h & 255).to_byte()
+    out[o + 1] = (h >> 8).to_byte()
+  } else {
+    let h = (n << 4) | 12 | lit_type
+    out[o] = (h & 255).to_byte()
+    out[o + 1] = ((h >> 8) & 255).to_byte()
+    out[o + 2] = (h >> 16).to_byte()
+  }
+}
+
+///| Huffman-compress `lits[s..s + n)` (counts in `he.count`) as a full literals section at
+///| `out[o..]`. Returns its size, or 0 when Huffman does not apply.
+fn huff_encode_literals(
+  he : HuffEnc,
+  lits : Bytes,
+  s : Int,
+  n : Int,
+  max_sym : Int,
+  out : Bytes,
+  o : Int,
+) -> Int {
+  // Every write below (8-byte stores included) stays inside this bound.
+  if out.length() - o < lit_section_bound(n) {
+    return 0
+  }
+  let maxd = huff_depths(he.count, max_sym, 11, he.depth)
+  if maxd == 0 {
+    return 0
+  }
+  // Weights and canonical codes (RFC 8878 §4.2.1): weight = maxd + 1 - depth.
+  let weights = he.weights
+  let mut k = 0
+  while k <= max_sym {
+    let d = he.depth[k]
+    weights[k] = if d == 0 { 0 } else { maxd + 1 - d }
+    k = k + 1
+  }
+  let mut idx = 0
+  let mut w = 1
+  while w <= maxd {
+    let nb = maxd + 1 - w
+    let span = 1 << (w - 1)
+    k = 0
+    while k <= max_sym {
+      if weights[k] == w {
+        he.code[k] = (idx >> (w - 1)) | (nb << 16)
+        idx = idx + span
+      }
+      k = k + 1
+    }
+    w = w + 1
+  }
+  let single = n < 256
+  // Tree description: FSE-compressed weights if smaller, else Direct (<= 128 weights).
+  let t = o + 5
+  let num_weights = max_sym
+  let fse = fse_compress_weights(weights, num_weights, out, t + 1)
+  let direct = if num_weights <= 128 { (num_weights + 1) >> 1 } else { 1000 }
+  let tree = if fse > 0 && fse < 128 && fse < direct {
+    out[t] = fse.to_byte()
+    fse + 1
+  } else if num_weights <= 128 {
+    out[t] = (127 + num_weights).to_byte()
+    let mut wi = 0
+    while wi < num_weights {
+      let hi = weights[wi]
+      let lo = if wi + 1 < num_weights { weights[wi + 1] } else { 0 }
+      out[t + 1 + (wi >> 1)] = ((hi << 4) | lo).to_byte()
+      wi = wi + 2
+    }
+    direct + 1
+  } else {
+    return 0
+  }
+  let streams = t + tree
+  let total_streams = if single {
+    huff_write_stream(lits, s, n, he.code, out, streams)
+  } else {
+    let seg = (n + 3) >> 2
+    let st = streams + 6
+    let n1 = huff_write_stream(lits, s, seg, he.code, out, st)
+    let n2 = huff_write_stream(lits, s + seg, seg, he.code, out, st + n1)
+    let n3 = huff_write_stream(lits, s + 2 * seg, seg, he.code, out, st + n1 + n2)
+    let n4 = huff_write_stream(lits, s + 3 * seg, n - 3 * seg, he.code, out, st + n1 + n2 + n3)
+    if n1 > 65535 || n2 > 65535 || n3 > 65535 {
+      return 0
+    }
+    out[streams] = (n1 & 255).to_byte()
+    out[streams + 1] = (n1 >> 8).to_byte()
+    out[streams + 2] = (n2 & 255).to_byte()
+    out[streams + 3] = (n2 >> 8).to_byte()
+    out[streams + 4] = (n3 & 255).to_byte()
+    out[streams + 5] = (n3 >> 8).to_byte()
+    6 + n1 + n2 + n3 + n4
+  }
+  let comp = tree + total_streams
+  let h = huff_lit_header_size(n, comp, single)
+  // Header (lit type 2): size format 0 = 1 stream 10-bit sizes, 1..3 = 4 streams.
+  if h == 3 {
+    let fmt = if single { 0 } else { 1 }
+    let v = 2 | (fmt << 2) | (n << 4) | (comp << 14)
+    out[o + 2] = ((v >> 16) & 255).to_byte()
+    out[o + 1] = ((v >> 8) & 255).to_byte()
+    out[o] = (v & 255).to_byte()
+  } else if h == 4 {
+    let v = 2 | (2 << 2) | (n << 4) | (comp << 18)
+    out[o] = (v & 255).to_byte()
+    out[o + 1] = ((v >> 8) & 255).to_byte()
+    out[o + 2] = ((v >> 16) & 255).to_byte()
+    out[o + 3] = ((v >> 24) & 255).to_byte()
+  } else {
+    let v : UInt64 = 2UL | (3UL << 2) | (n.to_int64().to_uint64() << 4) |
+    (comp.to_int64().to_uint64() << 22)
+    out[o] = (v & 255UL).to_int().to_byte()
+    out[o + 1] = ((v >> 8) & 255UL).to_int().to_byte()
+    out[o + 2] = ((v >> 16) & 255UL).to_int().to_byte()
+    out[o + 3] = ((v >> 24) & 255UL).to_int().to_byte()
+    out[o + 4] = ((v >> 32) & 255UL).to_int().to_byte()
+  }
+  // The body was written after a 5-byte header slot: close the gap.
+  if h < 5 {
+    out.blit_to(out, o + 5, o + h, comp)
+  }
+  h + comp
+}

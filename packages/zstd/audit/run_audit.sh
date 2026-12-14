@@ -104,9 +104,10 @@ static() {
   echo "  module-level let mut: $n"; [ "$n" = 0 ] || fail "module-level let mut"
   m=$(grep -hE '^(pub )?let [a-zA-Z_0-9]+ *(: *[A-Za-z]|=)' "$PKG_DIR"/src/*.pion)
   nm=$(printf '%s\n' "$m" | grep -c .)
-  # Only integer constants and the seven immutable codec tables are allowed.
-  # The spawn probe below also checks transitive access to these tables.
-  ns=$(printf '%s\n' "$m" | grep -cvE ': (Int|UInt|UInt64|Int64) = -?(0x)?[0-9A-Fa-f]+(U|UL|L)?$|^let (ll|ml)_(base|bits) : ImmArray\[Int\] = \[$|^let enc_(ll|of|ml) : FseEncTable = fse_build_enc_table\(')
+  # Only integer constants and the eight immutable codec tables are allowed (length codes, the
+  # baked predefined decoding tables, the fixed-point log2 mantissas). The spawn probe below
+  # also checks transitive access to these tables.
+  ns=$(printf '%s\n' "$m" | grep -cvE ': (Int|UInt|UInt64|Int64) = -?(0x)?[0-9A-Fa-f]+(U|UL|L)?$|^let (ll|ml)_(base|bits) : ImmArray\[Int\] = \[$|^let predef_(ll|of|ml)_entries : ImmArray\[Int64\] = predef_seq_entries\($|^let log2_mant : ImmArray\[Int\] = build_log2_mant\(\)$')
   echo "  module-level lets: $nm ($ns unexpected)"; [ "$ns" = 0 ] || fail "unexpected module-level binding"
   n=$(printf '%s\n' "$SRC" | grep -cE 'Double|Float|to_double|\.to_float')
   echo "  Double / Float: $n"; [ "$n" = 0 ] || fail "floating point in src"
@@ -131,7 +132,8 @@ static() {
     printf 'import "zstd"\n\nfn probe(v : %s, world : World) -> Unit {\n%s\n}\n\n///|\npub fn main(world : World) -> Int {\n  0\n}\n' "$1" "$2" > "$P/src/main.pion"
     pionc check --json "$P" 2>&1 | $PY -c 'import json,sys; d=json.load(sys.stdin); print("ok" if d.get("ok") else ",".join(x.get("code","?") for x in d.get("diagnostics",[])))' 2> /dev/null
   }
-  for v in "zstd::ZstdLimits:Send" "zstd::ZstdError:Send" "zstd::ZstdCompressor:!Send" "Int64:Send" "Bytes:!Send" "Result[Bytes, zstd::ZstdError]:!Send"; do
+  for v in "zstd::ZstdLimits:Send" "zstd::ZstdError:Send" "zstd::ZstdCompressor:!Send" "Int64:Send" "Bytes:!Send" "Result[Bytes, zstd::ZstdError]:!Send" \
+    "zstd::ZstdStreamDecoder:!Send" "zstd::ZstdStreamEncoder:!Send" "zstd::ZstdDecodeOutput:!Send" "zstd::ZstdFrameInfo:Send"; do
     t=${v%:*}; claim=${v##*:}
     r=$(probe "$t" '  scope(world, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = v }) })')
     if [ "$t" = "zstd::ZstdCompressor" ] && [ "$r" != E_NOT_SEND ]; then

@@ -461,10 +461,10 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `unicode_segment` | v0.1.1 技术文档与密集标点 / 数字 / 缩写语料 30,800 B × 40 轮，每轮四遍（Linux x86_64） | 4,928,000 B | **18.473 ms** (266.77 MB/s) | 60.418 ms (`rust_segment` `unicode-segmentation 1.12.0`) | **3.27x** | — | — |
 | `unicode_linebreak` | v0.1.2（计时为 v0.1.1 实测）多语种 Web / 新闻排版语料 41,916 B × 200 轮 `line_breaks`（Linux x86_64） | 8,383,200 B | 53.230 ms (157.49 MB/s) | **46.286 ms** (`rust_icu_segmenter` `2.4.0`) | 0.87x | 2.30 MiB | **2.12 MiB** |
 | `unicode_linebreak` | v0.1.2（计时为 v0.1.1 实测）技术文档语料（密集数字 / 货币 / 标点）43,600 B × 200 轮 `line_breaks`（Linux x86_64） | 8,720,000 B | 65.854 ms (132.41 MB/s) | **58.761 ms** (`rust_icu_segmenter` `2.4.0`) | 0.89x | 2.30 MiB | **2.14 MiB** |
-| `zstd` | v0.1.3 Web HTML / CSS / JS / JSON 1 MiB × 10 解压（官方 `zstd -3` 帧，Linux x86_64） | 10,485,760 B | **71.976 ms** (145.68 MB/s) | 104.021 ms (`ruzstd 0.7.3`，C `libzstd 1.5.7` 为 53.222 ms) | 1.45x | **3.79 MiB** | 8.47 MiB |
-| `zstd` | v0.1.3 Web HTML / CSS / JS / JSON 1 MiB × 5 L3 压缩（Linux x86_64） | 5,242,880 B | 87.372 ms (60.01 MB/s) | **53.380 ms** (`rust_zstd` C `libzstd 1.5.7`) | 0.61x | **5.16 MiB** | 5.48 MiB |
-| `zstd` | v0.1.3 结构化二进制日志 1 MiB × 10 解压（官方 `zstd -3` 帧，Linux x86_64） | 10,485,760 B | **117.211 ms** (89.46 MB/s) | 161.106 ms (`ruzstd 0.7.3`，C `libzstd 1.5.7` 为 63.674 ms) | 1.37x | **3.97 MiB** | 9.81 MiB |
-| `zstd` | v0.1.3 结构化二进制日志 1 MiB × 5 L3 压缩（Linux x86_64） | 5,242,880 B | 184.040 ms (28.49 MB/s) | **84.734 ms** (`rust_zstd` C `libzstd 1.5.7`) | 0.46x | **5.70 MiB** | 5.91 MiB |
+| `zstd` | v0.2.0 Web HTML / CSS / JS / JSON 1 MiB × 200 解压（官方 `zstd -3` 帧，Linux x86_64） | 209,715,200 B | **147.583 ms** (1420.99 MB/s) | 313.219 ms (`ruzstd 0.9.0`，C `libzstd 1.5.7` 为 110.026 ms) | **2.12x** | **4.16 MiB** | 9.46 MiB |
+| `zstd` | v0.2.0 Web HTML / CSS / JS / JSON 1 MiB × 50 L3 压缩（Linux x86_64） | 52,428,800 B | 236.882 ms (221.33 MB/s) | **132.010 ms** (`rust_zstd` C `libzstd 1.5.7`) | 0.56x | — | — |
+| `zstd` | v0.2.0 结构化二进制日志 1 MiB × 200 解压（官方 `zstd -3` 帧，Linux x86_64） | 209,715,200 B | **274.543 ms** (763.87 MB/s) | 631.366 ms (`ruzstd 0.9.0`，C `libzstd 1.5.7` 为 210.389 ms) | **2.30x** | — | — |
+| `zstd` | v0.2.0 结构化二进制日志 1 MiB × 50 L3 压缩（Linux x86_64） | 52,428,800 B | 364.960 ms (143.66 MB/s) | **170.614 ms** (`rust_zstd` C `libzstd 1.5.7`) | 0.47x | — | — |
 
 ## `v0.1.1` 九包性能优化清零
 
@@ -3889,6 +3889,26 @@ stdout 79 B，SHA-256 `15c9425ff0699122e752b8361caabefe61c54c5231ee7211ec7ce2ef9
 红队（独立 Opus，`SIGN-OFF` 于 `b84c35e`）：21 / 21 单测；1 P1 + 4 P2 全部修复（0 P0）。`STRICT=1 sh packages/unicode_linebreak/audit/run_audit.sh` `no open findings`、exit 0：1,114,112 个码点 0 错位（含 6 个标志位）；官方 `LineBreakTest.txt` 16.0.0 16,672 / 16,672（位置与种类）× 4 模；72,217 个输入对独立参考模型与 Rust `icu_segmenter 2.4.0` 0 条未解释分歧；41 种 DoS 炸弹中除文档声明的 d32–d35 外全部线性，Wasm32 `--release` 一致；32 / 32 注入缺陷被门禁捕获。
 
 ### zstd
+
+#### `v0.2.0` 流式编解码与性能
+
+Debian 13 Linux x86_64（AMD Ryzen 7 PRO 8845HS，16 线程，测量时有其他并发负载，负载均值约 20–30），`pionc 0.1.0`（`AFK-surf/pion@835e38ca`，ABI `pionc-v0.42`）与 Rust `--release`；对照为纯安全 Rust `ruzstd 0.9.0` 与 C `libzstd 1.5.7`（经 Rust `zstd 0.13.3`）。`sh packages/zstd/bench/run_bench.sh`（`ROUNDS=9`）：`bench_compare.py` 预热 1 轮、交替 9 轮，每轮 stdout SHA-256 一致；双向互通 **1,116 / 1,116** 逐字节一致（含流式解码 1 字节到 64 KiB 切分与流式编码 0–9 级）。流式场景为 64 KiB 输入分片、每次最多取出 64 KiB 输出（解码）或 64 KiB 写入（编码）。
+
+| Workload | `pion_zstd` | `rust_ruzstd` (pure Rust) | `rust_zstd` (C libzstd) | Pion vs ruzstd | Pion vs libzstd |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decompress: Web HTML/CSS/JS/JSON (1 MiB x 200, official zstd -3) | 1421.0 MB/s | 669.5 MB/s | 1906.0 MB/s | 2.12x | 0.75x |
+| Streaming Decompress: Web HTML/CSS/JS/JSON (64 KiB in/out pieces, 1 MiB x 200) | 978.3 MB/s | 817.0 MB/s | 1970.7 MB/s | 1.20x | 0.50x |
+| Compress L3: Web HTML/CSS/JS/JSON (1 MiB x 50) | 221.3 MB/s | — | 397.2 MB/s | — | 0.56x |
+| Streaming Compress L3: Web HTML/CSS/JS/JSON (64 KiB writes, 1 MiB x 50) | 252.3 MB/s | — | 474.4 MB/s | — | 0.53x |
+| Compress fastest: Web HTML/CSS/JS/JSON (Pion L1 vs ruzstd Fastest vs libzstd L1, 1 MiB x 50) | 575.5 MB/s | 152.8 MB/s | 1021.7 MB/s | 3.77x | 0.56x |
+| Decompress: Structured Binary Log (1 MiB x 200, official zstd -3) | 763.9 MB/s | 332.2 MB/s | 996.8 MB/s | 2.30x | 0.77x |
+| Streaming Decompress: Structured Binary Log (64 KiB in/out pieces, 1 MiB x 200) | 579.0 MB/s | 364.6 MB/s | 1084.0 MB/s | 1.59x | 0.53x |
+| Compress L3: Structured Binary Log (1 MiB x 50) | 143.7 MB/s | — | 307.3 MB/s | — | 0.47x |
+| Streaming Compress L3: Structured Binary Log (64 KiB writes, 1 MiB x 50) | 152.3 MB/s | — | 316.8 MB/s | — | 0.48x |
+| Compress fastest: Structured Binary Log (Pion L1 vs ruzstd Fastest vs libzstd L1, 1 MiB x 50) | 294.3 MB/s | 109.4 MB/s | 606.2 MB/s | 2.69x | 0.49x |
+
+L3 压缩率与 `zstd -3` 持平（Web 83,768 B vs 83,786 B；二进制日志 262,756 B vs 262,084 B；v0.1.3 为 106,298 B / 346,527 B）。如实说明：解压一次性快于 `ruzstd` 2.1–2.3×，流式 1.2–1.6×，仍为 C `libzstd` 的 0.50–0.77×；L3 压缩为 `libzstd` 的 0.47–0.56×（cachegrind：指令数约为 `libzstd` 的 2.1 倍，D1 缺失相差 6% 以内，差距在指令数而非缓存）。同机 v0.1.3 → v0.2.0：Web / 二进制日志解压 1.53× / 1.85×，L3 压缩 1.07× / 1.21× 且输出小 21% / 24%。
+
 
 #### `v0.1.3` 独立帧压缩与解压
 

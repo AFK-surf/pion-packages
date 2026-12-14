@@ -25,7 +25,8 @@ elif k == "send_table":
     rows = re.findall(r"^\| `([^`]+)`(?: / `([^`]+)`)?(?: \(`[^`]+`\))? \| \*\*`(!?Send)`\*\*", t, re.M)
     got = sorted((a, b, s) for a, b, s in rows)
     want = sorted([("ZstdCompressor", "", "!Send"), ("ZstdLimits", "", "Send"), ("ZstdError", "", "Send"), ("Int64", "", "Send"),
-                   ("Bytes", "Result[Bytes, ZstdError]", "!Send")])
+                   ("Bytes", "Result[Bytes, ZstdError]", "!Send"), ("ZstdStreamDecoder", "", "!Send"),
+                   ("ZstdStreamEncoder", "", "!Send"), ("ZstdDecodeOutput", "", "!Send"), ("ZstdFrameInfo", "", "Send")])
     print("  README.md Send table rows: %s" % got)
     sys.exit(0 if got == want else 1)
 elif k == "bench_check":
