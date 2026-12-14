@@ -41,6 +41,7 @@ echo "=== BENCH 1: HTTP/1.1 Request Parse (200,000 requests) ==="
 python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --title "HTTP/1.1 Request Parse (200k mixed requests)" \
   --impl "pion=$BIN_DIR/pion_http1_bench req $REQ_DATA" \
+  --impl "pion_span=$BIN_DIR/pion_http1_bench req_span $REQ_DATA" \
   --impl "rust_httparse=$BIN_DIR/rust_http1_bench req $REQ_DATA" \
   --impl "go_net_http=$BIN_DIR/go_http1_bench req $REQ_DATA" \
   --baseline rust_httparse \
@@ -52,6 +53,7 @@ echo "=== BENCH 2: HTTP/1.1 Response + Chunked Parse (100,000 responses) ==="
 python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --title "HTTP/1.1 Response + Chunked Parse (100k chunked responses)" \
   --impl "pion=$BIN_DIR/pion_http1_bench resp_chunked $RESP_DATA" \
+  --impl "pion_span=$BIN_DIR/pion_http1_bench resp_chunked_span $RESP_DATA" \
   --impl "rust_httparse=$BIN_DIR/rust_http1_bench resp_chunked $RESP_DATA" \
   --impl "go_net_http=$BIN_DIR/go_http1_bench resp_chunked $RESP_DATA" \
   --baseline rust_httparse \
