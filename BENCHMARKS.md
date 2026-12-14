@@ -4952,3 +4952,19 @@ Linux x86_64 (Intel Xeon @ 2.20 GHz, 12 vCPU, idle VM), `rustc 1.100.0 (0ef1bc38
 | `portmapper`: 100k PCP MAP + 100k NAT-PMP exchanges, 25k SSDP + SOAP build/parse | 335.946 | 602.780 | 337.021 / 608.897 | 3359.46 / 6027.80 | 2.12 / 2.25 MiB | 1.79x (ahead) |
 
 `iroh_relay` stays 7% behind: zeroed frame buffers and per-frame view and event objects cost more than Rust's `BytesMut` and `Bytes` slicing. `portmapper` is ahead on the mixed binary + XML workload (the split per part was not measured).
+
+## `iroh_endpoint` v0.1.0
+
+Linux x86_64 (Intel Xeon @ 2.20 GHz, 12 vCPU, idle VM, load 0.9), `rustc 1.100.0 (0ef1bc386 2026-11-09)` (`--release`, fat LTO, `codegen-units = 1`), `pionc` built from `AFK-surf/pion@835e38ca` (`--release`), `--warmup 1 --rounds 9` strictly interleaved, stdout SHA-256 identical across implementations and rounds. Run with `python3 packages/iroh_endpoint/bench/bench_compare.py`. Rust baselines: the same classification rules (`demux`); two `noq-proto` 1.7.0 endpoints in memory with rustls 0.23 (ring + X25519MLKEM768 from noq's `ring-ml-kem`), rcgen Ed25519 certificates verified both ways and a server-side migration from the relay-side to the direct address (`endpoint`); `bench/rust/src/router.rs`, a Rust implementation of the same circuit router, whose output hash equals the Pion router's (`mesh`).
+
+| Workload | Pion median (ms) | Rust median (ms) | Pion p95 / Rust p95 (ms) | Throughput or ns/op (Pion / Rust) | Peak RSS (Pion / Rust) | Pion vs Rust |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `demux`: 20M mixed Disco / STUN / QUIC datagrams classified and dispatched | 520.857 | 95.579 | 531.914 / 96.625 | 26.04 / 4.78 ns/op | 6.00 / 4.75 MiB | 0.18x (behind) |
+| `endpoint`: relay connect (mutual Ed25519, X25519MLKEM768) → direct, 32 MiB each way + 20k × 1000 B DATAGRAMs | 649.229 | 225.149 | 653.116 / 227.233 | 134.17 / 386.89 MB/s | 5.66 / 15.52 MiB | 0.35x (behind) |
+| `endpoint`: same with 64 MiB each way | 1154.250 | 401.140 | 1161.915 / 414.126 | 133.61 / 384.45 MB/s | 5.66 / 15.53 MiB | 0.35x (behind) |
+| `mesh`: 2,000 rounds of a 24-node circuit router (discovery, traffic, probes, link churn, circuit table) | 767.856 | 609.034 | 772.753 / 613.055 | 383928 / 304517 ns/round | 3.88 / 3.50 MiB | 0.79x (behind) |
+
+Pion is behind on all three, with about a third of Rust's peak RSS on `endpoint`.
+- `endpoint`: the gap is the `quic` connection path, not the endpoint layer: in a CPU profile of the 64 MiB run the `iroh_endpoint` functions (demultiplexing, path lookups, the output queue) take about 5% of the samples, the rest is per-packet QUIC work (`make_packet`, loss detection, acknowledgement, AES-GCM) and its RC traffic and allocation; `quic` alone is 0.59–0.62x of noq-proto one way (see the `quic` rows), and both directions at once double the per-packet bookkeeping on each side. The Pion side additionally runs Disco (sealed pings and pongs every few seconds of virtual time), which the noq baseline has no counterpart for.
+- `demux`: the classifier and the benchmark's dispatch read bytes one at a time with bounds checks and call `classify` out of line; Rust compiles the six-byte magic and the 8-byte keys to single loads. 26 ns per datagram is about 0.5% of the per-packet QUIC cost above.
+- `mesh`: was about 8x behind (a run on a busy host) before two fixes in this release: `CircuitRouter::expire` (run on every frame) now returns at once until the earliest timed entry is due, and the hot paths compare and key the 32-byte node ids by their four words (a `Key32` compared with `==` or used as a map key boxes a copy). The remaining gap is allocation of paths and messages per frame.

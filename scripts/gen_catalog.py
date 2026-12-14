@@ -174,6 +174,8 @@ PACKAGE_META = {
              ["idna", "uts46", "punycode", "uts39", "confusable", "spoofing", "bidi", "domain", "unicode", "国际化域名"]),
     "iroh_relay": ("web-net", "Sans-IO iroh-relay 1.3.0: frames, Ed25519 handshake, UDP relay, upgrade, client/server state machines",
                    ["iroh", "relay", "derp", "nat-traversal", "websocket", "ed25519", "p2p", "中继"]),
+    "iroh_endpoint": ("web-net", "Sans-IO iroh-style P2P endpoint: Ed25519 certs, QUIC over UDP + relays, Disco hole punching, mesh router",
+                      ["iroh", "p2p", "endpoint", "magicsock", "disco", "quic", "nat-traversal", "mesh", "relay", "点对点"]),
     "jpeg": ("media-graphics", "ITU-T T.81 JPEG: baseline/extended/progressive decoder for PDF color transforms and Annex K baseline encoder",
              ["jpeg", "jpg", "t81", "baseline", "progressive", "encoder", "decoder", "dct", "huffman", "图像"]),
     "jq": ("query-lang", "jq 1.7 / gojq JSON query and transformation language engine",

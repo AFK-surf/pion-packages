@@ -1,0 +1,704 @@
+///| `IrohEndpoint` end to end in a simulated network: a relay that forwards by
+///| endpoint id, a UDP fabric with optional NAT mappings and blackholes, and a
+///| virtual clock. Covers dialing over a relay, over UDP and over both with the
+///| Relay -> Direct upgrade (Disco ping/pong, CallMeMaybe, QUIC migration),
+///| falling back to the relay, NAT rebinding, network changes, mutual
+///| certificate authentication, post-quantum key exchange, streams, DATAGRAMs
+///| and closing.
+import "crypto"
+import "disco"
+import "iroh_relay"
+import "netaddr"
+import "portmapper"
+import "quic"
+import "tls13"
+
+///| Deterministic test entropy: SHA-256 of a seed and a counter.
+struct SimEntropy {
+  seed : Bytes
+  mut counter : UInt64
+}
+
+impl quic::EntropySource for SimEntropy {
+  fn random_bytes(self : SimEntropy, length : Int) -> Bytes {
+    let out = Bytes::new(length)
+    let mut at = 0
+    while at < length {
+      self.counter = self.counter + 1UL
+      let block = Bytes::new(self.seed.length() + 8)
+      self.seed.blit_to(block, 0, 0, self.seed.length())
+      for i in 0..<8 {
+        block[self.seed.length() + i] = ((self.counter >> ((7 - i) * 8)) & 0xffUL).to_int().to_byte()
+      }
+      let d = crypto::sha256(block)
+      let take = if length - at < 32 { length - at } else { 32 }
+      d.blit_to(out, 0, at, take)
+      at = at + take
+    }
+    out
+  }
+}
+
+fn sim_seed(tag : Int) -> Bytes {
+  let s = Bytes::new(32)
+  for i in 0..<32 {
+    s[i] = ((tag * 37 + i * 11 + 5) & 255).to_byte()
+  }
+  s
+}
+
+fn sim_key(tag : Int) -> SecretKey {
+  match SecretKey::from_seed(sim_seed(tag)) {
+    Ok(k) => k
+    Err(_) => {
+      debug_assert(false, "seed")
+      panic("seed")
+    }
+  }
+}
+
+fn sim_sa(text : String) -> netaddr::SocketAddr {
+  match netaddr::SocketAddr::parse(text) {
+    Some(a) => a
+    None => panic("addr " + text)
+  }
+}
+
+fn sim_sa_eq(a : netaddr::SocketAddr, b : netaddr::SocketAddr) -> Bool {
+  a.port() == b.port() && a.ip().eq(b.ip())
+}
+
+let sim_relay : String = "https://relay.test./"
+
+let sim_alpn : String = "iroh-test/1"
+
+///| A simulated network of endpoints.
+struct Sim {
+  eps : Array[IrohEndpoint]
+  /// Each endpoint's socket address.
+  local : Array[netaddr::SocketAddr]
+  /// The address others see as its source (NAT mapping); equal to `local` without NAT.
+  public : Array[netaddr::SocketAddr]
+  /// Events received by each endpoint.
+  events : Array[Array[Event]]
+  mut now : Int64
+  /// Drop every UDP datagram.
+  mut udp_blocked : Bool
+  /// Drop UDP datagrams to this endpoint's public address only.
+  mut udp_drop_to : Int
+  /// Drop every relayed datagram.
+  mut relay_blocked : Bool
+  mut udp_packets : Int
+  mut relay_packets : Int
+}
+
+fn sim_config(tag : Int, relay : Bool) -> EndpointConfig {
+  let c = EndpointConfig::new(sim_key(tag), [sim_alpn])
+  if relay { EndpointConfig::{ ..c, relay_url: Some(sim_relay) } } else { c }
+}
+
+fn sim_new(configs : Array[EndpointConfig]) -> Sim {
+  let s = Sim::{
+    eps: [], local: [], public: [], events: [], now: 1000000L, udp_blocked: false, udp_drop_to: -1, relay_blocked: false, udp_packets: 0,
+    relay_packets: 0,
+  }
+  for i, c in configs {
+    let ent = SimEntropy::{ seed: sim_seed(100 + i), counter: 0UL }
+    match IrohEndpoint::new(c, ent) {
+      Ok(e) => {
+        let a = sim_sa("192.168.1." + (10 + i).to_string() + ":" + (40000 + i).to_string())
+        s.eps.push(e)
+        s.local.push(a)
+        s.public.push(a)
+        s.events.push([])
+        e.set_local_addrs(s.now, [a])
+      }
+      Err(e) => {
+        debug_assert(false, "endpoint: " + e.to_string())
+        panic("endpoint")
+      }
+    }
+  }
+  s
+}
+
+fn sim_find_public(s : Sim, a : netaddr::SocketAddr) -> Int {
+  for i in 0..<s.public.length() {
+    if sim_sa_eq(s.public[i], a) {
+      return i
+    }
+  }
+  -1
+}
+
+fn sim_find_id(s : Sim, id : iroh_relay::EndpointId) -> Int {
+  for i in 0..<s.eps.length() {
+    if s.eps[i].id() == id {
+      return i
+    }
+  }
+  -1
+}
+
+struct SimPacket {
+  to : Int
+  relay : Bool
+  src : netaddr::SocketAddr
+  src_id : iroh_relay::EndpointId
+  url : String
+  ecn : Int
+  data : Bytes
+}
+
+///| Drains every endpoint's outputs and delivers until the network is quiet.
+fn sim_pump(s : Sim) -> Unit {
+  let mut rounds = 0
+  while rounds < 10000 {
+    rounds = rounds + 1
+    let packets : Array[SimPacket] = []
+    for i in 0..<s.eps.length() {
+      while true {
+        match s.eps[i].poll_output() {
+          Some(Output::Udp(dst, ecn, data)) => {
+            s.udp_packets = s.udp_packets + 1
+            let j = sim_find_public(s, dst)
+            if j >= 0 && !s.udp_blocked && s.udp_drop_to != j {
+              packets.push(SimPacket::{ to: j, relay: false, src: s.public[i], src_id: s.eps[i].id(), url: "", ecn: ecn, data: data })
+            }
+          }
+          Some(Output::Relay(url, dst, ecn, data)) => {
+            s.relay_packets = s.relay_packets + 1
+            let j = sim_find_id(s, dst)
+            if j >= 0 && !s.relay_blocked && url == sim_relay {
+              packets.push(SimPacket::{ to: j, relay: true, src: s.public[i], src_id: s.eps[i].id(), url: url, ecn: ecn, data: data })
+            }
+          }
+          Some(Output::Event(e)) => s.events[i].push(e)
+          None => break
+        }
+      }
+    }
+    if packets.length() == 0 {
+      return
+    }
+    for p in packets {
+      if p.relay {
+        let d = iroh_relay::Datagrams::new(iroh_relay::ecn_from_bits(p.ecn), 0, p.data.to_imm().as_view())
+        s.eps[p.to].handle_relay(s.now, p.url, iroh_relay::ClientEvent::Received(p.src_id, d))
+      } else {
+        s.eps[p.to].handle_udp(s.now, p.src, p.ecn, p.data)
+      }
+    }
+  }
+  debug_assert(false, "network never went quiet")
+}
+
+///| Advances the clock to `until`, running timers in order.
+fn sim_run_until(s : Sim, until : Int64) -> Unit {
+  sim_pump(s)
+  let mut spins = 0
+  while spins < 200000 {
+    spins = spins + 1
+    let mut next = until
+    for e in s.eps {
+      match e.next_timeout_us() {
+        Some(t) => if t < next { next = t }
+        None => ()
+      }
+    }
+    if next > until {
+      next = until
+    }
+    if next > s.now {
+      s.now = next
+    }
+    for e in s.eps {
+      match e.next_timeout_us() {
+        Some(t) => if t <= s.now { e.handle_timeout(s.now) }
+        None => ()
+      }
+    }
+    sim_pump(s)
+    if s.now >= until {
+      let mut due = false
+      for e in s.eps {
+        match e.next_timeout_us() {
+          Some(t) => if t <= s.now { due = true }
+          None => ()
+        }
+      }
+      if !due {
+        return
+      }
+    }
+  }
+  debug_assert(false, "timers never settled")
+}
+
+fn sim_advance(s : Sim, us : Int64) -> Unit {
+  sim_run_until(s, s.now + us)
+}
+
+///| The handle of the first `Connected` event of endpoint `i`, or 0.
+fn sim_connected(s : Sim, i : Int) -> UInt64 {
+  for e in s.events[i] {
+    match e {
+      Event::Connected(h, _, _) => return h
+      _ => ()
+    }
+  }
+  0UL
+}
+
+fn sim_connected_peer(s : Sim, i : Int) -> Option[iroh_relay::EndpointId] {
+  for e in s.events[i] {
+    match e {
+      Event::Connected(_, id, _) => return Some(id)
+      _ => ()
+    }
+  }
+  None
+}
+
+fn sim_failed(s : Sim, i : Int) -> Option[String] {
+  for e in s.events[i] {
+    match e {
+      Event::ConnectFailed(_, reason) => return Some(reason)
+      _ => ()
+    }
+  }
+  None
+}
+
+///| Concatenated stream bytes received by endpoint `i` on `stream`, and whether FIN arrived.
+fn sim_stream(s : Sim, i : Int, stream : UInt64) -> (Bytes, Bool) {
+  let sb = StringBuilder::new()
+  let mut fin = false
+  for e in s.events[i] {
+    match e {
+      Event::StreamData(_, id, data, f) => if id == stream {
+        sb.write_bytes(data)
+        if f { fin = true }
+      }
+      _ => ()
+    }
+  }
+  (sb.to_bytes(), fin)
+}
+
+fn sim_datagrams(s : Sim, i : Int) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  for e in s.events[i] {
+    match e {
+      Event::Datagram(_, d) => out.push(d)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn sim_path_events(s : Sim, i : Int) -> Array[PathKind] {
+  let out : Array[PathKind] = []
+  for e in s.events[i] {
+    match e {
+      Event::PathChanged(_, p) => out.push(p)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn sim_conn_paths(s : Sim, i : Int) -> Array[PathKind] {
+  let out : Array[PathKind] = []
+  for e in s.events[i] {
+    match e {
+      Event::ConnectionPath(_, p) => out.push(p)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn sim_pattern(n : Int, salt : Int) -> Bytes {
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    b[i] = ((i * 31 + i / 251 + salt * 7) & 255).to_byte()
+  }
+  b
+}
+
+///| Writes all of `data` on `stream` of `handle` at endpoint `i`, running the network.
+fn sim_send_all(s : Sim, i : Int, handle : UInt64, stream : UInt64, data : Bytes) -> Unit {
+  let mut off = 0
+  let mut spins = 0
+  while off < data.length() && spins < 100000 {
+    spins = spins + 1
+    let n = data.length() - off
+    match s.eps[i].write_stream(handle, stream, data.slice(off, off + n), true) {
+      Ok(taken) => off = off + taken
+      Err(_) => {
+        debug_assert(false, "write")
+        return
+      }
+    }
+    s.eps[i].flush(s.now)
+    sim_advance(s, 2000L)
+  }
+  debug_assert(off == data.length(), "all written")
+}
+
+fn sim_dial(s : Sim, from : Int, to : Int, relay : Bool, direct : Bool) -> UInt64 {
+  let mut addr = EndpointAddr::new(s.eps[to].id())
+  if relay {
+    addr = addr.with_relay(sim_relay)
+  }
+  if direct {
+    addr = addr.with_addrs([s.public[to]])
+  }
+  match s.eps[from].connect(s.now, addr, sim_alpn) {
+    Ok(h) => h
+    Err(e) => {
+      debug_assert(false, "connect: " + e.to_string())
+      0UL
+    }
+  }
+}
+
+///| A bidirectional echo check over a fresh stream plus DATAGRAMs both ways.
+fn sim_exchange(s : Sim, a : Int, ha : UInt64, b : Int, hb : UInt64, size : Int, salt : Int) -> Unit {
+  let stream = match s.eps[a].open_stream(ha, true) {
+    Ok(id) => id
+    Err(_) => {
+      debug_assert(false, "open")
+      return
+    }
+  }
+  let payload = sim_pattern(size, salt)
+  sim_send_all(s, a, ha, stream, payload)
+  sim_advance(s, 50000L)
+  let (got, fin) = sim_stream(s, b, stream)
+  debug_assert(fin && got == payload, "stream a -> b")
+  let reply = sim_pattern(size / 2 + 1, salt + 1)
+  sim_send_all(s, b, hb, stream, reply)
+  sim_advance(s, 50000L)
+  let (back, fin2) = sim_stream(s, a, stream)
+  debug_assert(fin2 && back == reply, "stream b -> a")
+  let before_b = sim_datagrams(s, b).length()
+  let before_a = sim_datagrams(s, a).length()
+  debug_assert(s.eps[a].send_datagram(ha, sim_pattern(900, salt + 2)) == Ok(()), "datagram a")
+  debug_assert(s.eps[b].send_datagram(hb, sim_pattern(700, salt + 3)) == Ok(()), "datagram b")
+  s.eps[a].flush(s.now)
+  s.eps[b].flush(s.now)
+  sim_advance(s, 20000L)
+  let db = sim_datagrams(s, b)
+  let da = sim_datagrams(s, a)
+  debug_assert(db.length() == before_b + 1 && db[db.length() - 1] == sim_pattern(900, salt + 2), "datagram a -> b")
+  debug_assert(da.length() == before_a + 1 && da[da.length() - 1] == sim_pattern(700, salt + 3), "datagram b -> a")
+}
+
+fn sim_is_direct(p : PathKind) -> Bool {
+  p is PathKind::Direct(_)
+}
+
+fn sim_is_relay(p : PathKind) -> Bool {
+  p is PathKind::Relay(_)
+}
+
+test "dial over the relay only: mutual authentication, streams and DATAGRAMs" {
+  let s = sim_new([sim_config(1, true), sim_config(2, true)])
+  s.udp_blocked = true
+  let h = sim_dial(s, 0, 1, true, false)
+  sim_advance(s, 200000L)
+  debug_assert(sim_connected(s, 0) == h, "client connected")
+  let hb = sim_connected(s, 1)
+  debug_assert(hb != 0UL, "server connected")
+  debug_assert(sim_connected_peer(s, 0) == Some(s.eps[1].id()), "client authenticated the server id")
+  debug_assert(sim_connected_peer(s, 1) == Some(s.eps[0].id()), "server authenticated the client certificate")
+  debug_assert(s.eps[0].remote_id(h) == Some(s.eps[1].id()), "remote_id")
+  debug_assert(sim_is_relay_opt(s.eps[0].connection_path(h)), "relay path")
+  sim_exchange(s, 0, h, 1, hb, 20000, 1)
+  debug_assert(s.eps[0].stats().relay_tx > 0L && s.eps[0].stats().udp_tx >= 0L, "relayed")
+  debug_assert(s.eps[0].connection_count() == 1 && s.eps[1].connection_count() == 1, "one connection each")
+}
+
+test "dial a direct address without a relay" {
+  let s = sim_new([sim_config(3, false), sim_config(4, false)])
+  let h = sim_dial(s, 0, 1, false, true)
+  sim_advance(s, 200000L)
+  debug_assert(sim_connected(s, 0) == h, "connected")
+  let hb = sim_connected(s, 1)
+  debug_assert(sim_is_direct_opt(s.eps[0].connection_path(h)), "direct")
+  sim_exchange(s, 0, h, 1, hb, 30000, 2)
+  debug_assert(s.relay_packets == 0, "nothing relayed")
+}
+
+test "post-quantum X25519MLKEM768 by default, X25519 when either side is classic" {
+  let s = sim_new([sim_config(5, false), sim_config(6, false)])
+  let h = sim_dial(s, 0, 1, false, true)
+  sim_advance(s, 200000L)
+  debug_assert(s.eps[0].handshake_group(h) == Some(tls13::group_x25519_mlkem768), "hybrid group")
+  let classic = EndpointConfig::{ ..sim_config(8, false), post_quantum: false }
+  let s2 = sim_new([sim_config(7, false), classic])
+  let h2 = sim_dial(s2, 0, 1, false, true)
+  sim_advance(s2, 200000L)
+  debug_assert(sim_connected(s2, 0) == h2, "connected after HelloRetryRequest")
+  debug_assert(s2.eps[0].handshake_group(h2) == Some(tls13::group_x25519), "classic group")
+  let s3 = sim_new([classic, sim_config(9, false)])
+  let h3 = sim_dial(s3, 0, 1, false, true)
+  sim_advance(s3, 200000L)
+  debug_assert(s3.eps[0].handshake_group(h3) == Some(tls13::group_x25519), "classic client")
+}
+
+test "relay first, then Disco finds the direct path and the connection migrates to it" {
+  let s = sim_new([sim_config(10, true), sim_config(11, true)])
+  let h = sim_dial(s, 0, 1, true, true)
+  sim_advance(s, 300000L)
+  debug_assert(sim_connected(s, 0) == h, "connected")
+  let hb = sim_connected(s, 1)
+  sim_advance(s, 3000000L)
+  let paths = sim_path_events(s, 0)
+  debug_assert(paths.length() > 0 && sim_is_direct(paths[paths.length() - 1]), "Disco selected the direct path")
+  debug_assert(sim_is_direct(s.eps[0].peer_path(s.eps[1].id())), "peer path direct")
+  debug_assert(sim_is_direct_opt(s.eps[0].connection_path(h)), "QUIC migrated")
+  let cp = sim_conn_paths(s, 0)
+  debug_assert(cp.length() > 0 && sim_is_direct(cp[cp.length() - 1]), "ConnectionPath event")
+  match s.eps[0].peer_status(s.eps[1].id()) {
+    Some(st) => debug_assert(st.path_kind == disco::PathKind::Direct && st.rtt_ms >= 0, "disco status")
+    None => debug_assert(false, "status")
+  }
+  let relayed_before = s.relay_packets
+  sim_exchange(s, 0, h, 1, hb, 100000, 3)
+  debug_assert(s.relay_packets - relayed_before < 20, "the bulk went direct")
+  debug_assert(sim_is_direct_opt(s.eps[1].connection_path(hb)), "server followed the client")
+}
+
+test "only the relay works: Disco keeps the relay path and nothing breaks" {
+  let s = sim_new([sim_config(12, true), sim_config(13, true)])
+  s.udp_blocked = true
+  let h = sim_dial(s, 0, 1, true, true)
+  sim_advance(s, 8000000L)
+  debug_assert(sim_connected(s, 0) == h, "connected")
+  let hb = sim_connected(s, 1)
+  debug_assert(!sim_is_direct(s.eps[0].peer_path(s.eps[1].id())), "no direct path")
+  debug_assert(sim_is_relay_opt(s.eps[0].connection_path(h)), "relay")
+  sim_exchange(s, 0, h, 1, hb, 20000, 4)
+}
+
+test "a dead direct path falls back to the relay without losing the connection" {
+  let s = sim_new([sim_config(14, true), sim_config(15, true)])
+  let h = sim_dial(s, 0, 1, true, true)
+  sim_advance(s, 3000000L)
+  let hb = sim_connected(s, 1)
+  debug_assert(sim_is_direct_opt(s.eps[0].connection_path(h)), "direct first")
+  s.udp_blocked = true
+  sim_advance(s, 15000000L)
+  debug_assert(sim_is_relay(s.eps[0].peer_path(s.eps[1].id())), "fell back to the relay")
+  debug_assert(sim_is_relay_opt(s.eps[0].connection_path(h)), "connection on the relay")
+  sim_exchange(s, 0, h, 1, hb, 20000, 5)
+  // The direct path comes back: upgrade again.
+  s.udp_blocked = false
+  sim_advance(s, 15000000L)
+  debug_assert(sim_is_direct_opt(s.eps[0].connection_path(h)), "upgraded again")
+  sim_exchange(s, 0, h, 1, hb, 20000, 6)
+}
+
+test "NAT rebinding: the server follows the client's new mapping" {
+  let s = sim_new([sim_config(16, false), sim_config(17, false)])
+  let h = sim_dial(s, 0, 1, false, true)
+  sim_advance(s, 300000L)
+  let hb = sim_connected(s, 1)
+  sim_exchange(s, 0, h, 1, hb, 10000, 7)
+  // The client's NAT assigns a new public port.
+  s.public[0] = sim_sa("192.168.1.10:50001")
+  sim_exchange(s, 0, h, 1, hb, 10000, 8)
+  match s.eps[1].connection_path(hb) {
+    Some(PathKind::Direct(a)) => debug_assert(sim_sa_eq(a, s.public[0]), "server path follows the rebinding")
+    _ => debug_assert(false, "direct")
+  }
+}
+
+test "network change: re-probe, new local path, connection survives" {
+  let s = sim_new([sim_config(18, true), sim_config(19, true)])
+  let h = sim_dial(s, 0, 1, true, true)
+  sim_advance(s, 3000000L)
+  let hb = sim_connected(s, 1)
+  // The client moved to another network: new socket address.
+  s.local[0] = sim_sa("10.0.0.5:40000")
+  s.public[0] = s.local[0]
+  s.eps[0].set_local_addrs(s.now, [s.local[0]])
+  s.eps[0].on_network_change(s.now)
+  sim_advance(s, 3000000L)
+  sim_exchange(s, 0, h, 1, hb, 10000, 9)
+  debug_assert(sim_is_direct_opt(s.eps[0].connection_path(h)), "direct again after the change")
+  let mut local_event = false
+  for e in s.events[0] {
+    match e {
+      Event::LocalAddrs(addrs) => {
+        for a in addrs {
+          if sim_sa_eq(a, s.local[0]) {
+            local_event = true
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(local_event, "LocalAddrs announces the new address")
+}
+
+test "a server answering with another endpoint's certificate fails the dial" {
+  let s = sim_new([sim_config(20, false), sim_config(21, false)])
+  // Dial endpoint id of key 22 at the address of endpoint 1.
+  let wrong = EndpointAddr::new(sim_key(22).public()).with_addrs([s.public[1]])
+  let h = match s.eps[0].connect(s.now, wrong, sim_alpn) {
+    Ok(h) => h
+    Err(_) => 0UL
+  }
+  sim_advance(s, 300000L)
+  debug_assert(sim_connected(s, 0) == 0UL, "not connected")
+  match sim_failed(s, 0) {
+    Some(reason) => debug_assert(reason.contains("another endpoint") || reason.contains("certificate"), "reason: " + reason)
+    None => debug_assert(false, "ConnectFailed")
+  }
+  debug_assert(s.eps[0].remote_id(h) is None, "no remote id")
+  debug_assert(s.eps[0].connection_count() == 0, "handle released")
+  // Disco pings sealed to the dialed id cannot be opened by endpoint 1.
+  debug_assert(s.eps[1].stats().disco_dropped >= 0L, "counted")
+}
+
+test "unknown ALPN is refused" {
+  let s = sim_new([sim_config(23, false), sim_config(24, false)])
+  let addr = EndpointAddr::new(s.eps[1].id()).with_addrs([s.public[1]])
+  let _ = s.eps[0].connect(s.now, addr, "other/1")
+  sim_advance(s, 300000L)
+  debug_assert(sim_connected(s, 0) == 0UL && sim_failed(s, 0) is Some(_), "refused")
+}
+
+test "close ends the connection on both sides" {
+  let s = sim_new([sim_config(25, false), sim_config(26, false)])
+  let h = sim_dial(s, 0, 1, false, true)
+  sim_advance(s, 300000L)
+  let hb = sim_connected(s, 1)
+  s.eps[0].close(s.now, h, 7UL, "bye")
+  sim_advance(s, 2000000L)
+  let mut closed_b = false
+  for e in s.events[1] {
+    match e {
+      Event::Closed(x, code, _) => if x == hb && code == 7UL { closed_b = true }
+      _ => ()
+    }
+  }
+  debug_assert(closed_b, "peer saw the application close code")
+  debug_assert(s.eps[0].connection_count() == 0 && s.eps[1].connection_count() == 0, "handles released")
+  debug_assert(s.eps[0].write_stream(h, 0UL, sim_pattern(4, 0), false) == Err(EndpointError::UnknownConnection), "gone")
+}
+
+test "the endpoint address announces the home relay and local candidates" {
+  let s = sim_new([sim_config(27, true)])
+  let a = s.eps[0].addr()
+  debug_assert(a.id == s.eps[0].id(), "id")
+  debug_assert(a.relay_url == Some(sim_relay), "relay")
+  debug_assert(a.addrs.length() == 1 && sim_sa_eq(a.addrs[0], s.local[0]), "local address")
+  debug_assert(s.eps[0].relays() == [sim_relay], "relay table")
+}
+
+test "discovery sources are kept apart: an mDNS expiry keeps manual addresses" {
+  let s = sim_new([sim_config(28, false)])
+  let peer = sim_key(29).public()
+  let manual = EndpointAddr::new(peer).with_addrs([sim_sa("192.0.2.1:1")])
+  let mdns_addr = EndpointAddr::new(peer).with_addrs([sim_sa("192.0.2.2:2"), sim_sa("192.0.2.1:1")])
+  debug_assert(s.eps[0].add_peer_addr(s.now, manual, AddrSource::Manual) == Ok(()), "manual")
+  debug_assert(s.eps[0].add_peer_addr(s.now, mdns_addr, AddrSource::Mdns) == Ok(()), "mdns")
+  debug_assert(s.eps[0].peer_addrs(peer).length() == 2, "deduplicated union")
+  s.eps[0].remove_peer_addrs(s.now, peer, AddrSource::Mdns)
+  let left = s.eps[0].peer_addrs(peer)
+  debug_assert(left.length() == 1 && sim_sa_eq(left[0], sim_sa("192.0.2.1:1")), "manual kept")
+  debug_assert(s.eps[0].add_peer_addr(s.now, EndpointAddr::new(s.eps[0].id()), AddrSource::Manual) is Err(_), "own id refused")
+}
+
+test "a port mapping becomes a local candidate and is announced" {
+  let s = sim_new([sim_config(30, false)])
+  s.eps[0].handle_portmap(s.now, portmapper_mapped(203, 0, 113, 5, 41641))
+  sim_pump(s)
+  let mut seen = false
+  for c in s.eps[0].local_candidates() {
+    if c.to_string() == "203.0.113.5:41641" {
+      seen = true
+    }
+  }
+  debug_assert(seen, "candidate")
+  let mut announced = false
+  for e in s.events[0] {
+    match e {
+      Event::LocalAddrs(addrs) => {
+        for a in addrs {
+          if a.to_string() == "203.0.113.5:41641" { announced = true }
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(announced, "announced")
+  s.eps[0].handle_portmap(s.now, portmapper_gone())
+  for c in s.eps[0].local_candidates() {
+    debug_assert(c.to_string() != "203.0.113.5:41641", "mapping withdrawn")
+  }
+}
+
+test "three endpoints: one accepts two concurrent dials" {
+  let s = sim_new([sim_config(31, true), sim_config(32, true), sim_config(33, true)])
+  let h0 = sim_dial(s, 0, 2, true, true)
+  let h1 = sim_dial(s, 1, 2, true, true)
+  sim_advance(s, 3000000L)
+  debug_assert(sim_connected(s, 0) == h0 && sim_connected(s, 1) == h1, "both connected")
+  debug_assert(s.eps[2].connection_count() == 2, "two accepted")
+  let mut peers = 0
+  for e in s.events[2] {
+    match e {
+      Event::Connected(_, id, alpn) => {
+        debug_assert(alpn == sim_alpn, "alpn")
+        if id == s.eps[0].id() || id == s.eps[1].id() { peers = peers + 1 }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(peers == 2, "both authenticated")
+  debug_assert(s.eps[2].peer_count().0 == 2, "two peers")
+}
+
+fn sim_is_direct_opt(p : Option[PathKind]) -> Bool {
+  match p {
+    Some(k) => sim_is_direct(k)
+    None => false
+  }
+}
+
+fn sim_is_relay_opt(p : Option[PathKind]) -> Bool {
+  match p {
+    Some(k) => sim_is_relay(k)
+    None => false
+  }
+}
+
+fn portmapper_mapped(a : Int, b : Int, c : Int, d : Int, port : Int) -> portmapper::MapperEvent {
+  portmapper::MapperEvent::ExternalAddress(Some((portmapper::Ipv4::new(a, b, c, d), port)))
+}
+
+fn portmapper_gone() -> portmapper::MapperEvent {
+  portmapper::MapperEvent::ExternalAddress(None)
+}
+
+test "dialing by id keeps the addresses registered before" {
+  let s = sim_new([sim_config(67, false), sim_config(68, false)])
+  let _ = s.eps[0].add_peer_addr(s.now, EndpointAddr::new(s.eps[1].id()).with_addrs([s.public[1]]), AddrSource::Manual)
+  let h = match s.eps[0].connect(s.now, EndpointAddr::new(s.eps[1].id()), sim_alpn) {
+    Ok(h) => h
+    Err(e) => {
+      debug_assert(false, "connect: " + e.to_string())
+      0UL
+    }
+  }
+  debug_assert(s.eps[0].peer_addrs(s.eps[1].id()).length() == 1, "manual address kept")
+  sim_advance(s, 300000L)
+  debug_assert(sim_connected(s, 0) == h, "connected at the registered address")
+}

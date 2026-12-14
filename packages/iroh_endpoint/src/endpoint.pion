@@ -1,0 +1,1694 @@
+///| `IrohEndpoint`: one UDP socket and any number of relay connections shared
+///| by every QUIC connection of an endpoint, Disco path discovery per peer,
+///| STUN reflexive addresses and the glue to address discovery.
+///|
+///| QUIC sees real transport paths: a connection dialed through a relay sends
+///| on the relay path, and when Disco validates a direct UDP path the client
+///| migrates the connection to it (RFC 9000 §9); the server follows. When the
+///| direct path stops answering, Disco selects the relay again and the client
+///| migrates back. Accepted connections come from a `quic::QuicEndpoint` on the
+///| same socket; datagrams for our own client connections are routed by
+///| their 8-byte destination connection ID before the server endpoint sees them.
+import "crypto"
+import "disco"
+import "iroh_relay"
+import "netaddr"
+import "portmapper"
+import "quic"
+import "stun"
+import "tls13"
+
+///| Endpoint configuration.
+pub struct EndpointConfig {
+  pub secret : SecretKey
+  /// Application protocols accepted (and offered when dialing).
+  pub alpns : Array[String]
+  /// QUIC transport parameters of every connection.
+  pub transport : quic::TransportParams
+  /// Our home relay, announced to peers and used for CallMeMaybe.
+  pub relay_url : Option[String]
+  /// STUN servers asked for our reflexive address.
+  pub stun_servers : Array[netaddr::SocketAddr]
+  /// Interval between STUN rounds while servers are configured.
+  pub stun_interval_ms : Int64
+  pub limits : Limits
+  pub timings : disco::Timings
+  /// Offer and accept X25519MLKEM768 first (X25519 stays available).
+  pub post_quantum : Bool
+  /// Unix time for certificate validity checks (`0` skips them).
+  pub now_unix : Int64
+}
+
+///| Defaults: post-quantum key exchange, iroh-like transport parameters
+///| (DATAGRAM enabled), Tailscale Disco timings, default limits.
+pub fn EndpointConfig::new(secret : SecretKey, alpns : Array[String]) -> EndpointConfig {
+  EndpointConfig::{
+    secret: secret,
+    alpns: alpns,
+    transport: default_transport(),
+    relay_url: None,
+    stun_servers: [],
+    stun_interval_ms: 20000L,
+    limits: Limits::default(),
+    timings: disco::Timings::tailscale_default(),
+    post_quantum: true,
+    now_unix: 0L,
+  }
+}
+
+///| Transport parameters used by `EndpointConfig::new`.
+pub fn default_transport() -> quic::TransportParams {
+  quic::TransportParams::{
+    ..quic::TransportParams::default(),
+    max_idle_timeout: 30000UL,
+    initial_max_data: 16777216UL,
+    initial_max_stream_data_bidi_local: 4194304UL,
+    initial_max_stream_data_bidi_remote: 4194304UL,
+    initial_max_stream_data_uni: 4194304UL,
+    initial_max_streams_bidi: 100UL,
+    initial_max_streams_uni: 100UL,
+    max_datagram_frame_size: Some(65535UL),
+    active_connection_id_limit: 4UL,
+  }
+}
+
+///| 2023-01-01T00:00:00Z, the start of the validity of our certificates.
+let own_cert_not_before : Int64 = 1672531200L
+
+///| Length of the connection IDs we issue (client and server).
+let cid_len : Int = 8
+
+///| Disco ticks while a peer has a connection or traffic.
+let disco_tick_us : Int64 = 1000000L
+
+///| Unknown peers are forgotten after this long without a message.
+let unknown_peer_idle_us : Int64 = 60000000L
+
+///| A STUN transaction is abandoned after this long.
+let stun_timeout_us : Int64 = 5000000L
+
+let max_stun_candidates : Int = 4
+
+///| Observed source of Disco messages relayed by region `r` (Tailscale's DERP
+///| magic address `127.3.3.40:<region>`).
+fn derp_magic(region : Int) -> netaddr::SocketAddr {
+  match netaddr::SocketAddr::new(netaddr::IpAddr::V4(netaddr::Ipv4Addr::{ bits: 0x7f030328U }), (region & 0xffff).to_uint()) {
+    Some(a) => a
+    None => panic("derp magic address")
+  }
+}
+
+fn id_key(id : iroh_relay::EndpointId) -> (UInt64, UInt64, UInt64, UInt64) {
+  (id.w0, id.w1, id.w2, id.w3)
+}
+
+///| One QUIC connection (dialed or accepted).
+struct Conn {
+  handle : UInt64
+  /// The client engine of a dialed connection.
+  client : Option[quic::QuicClient]
+  /// The `QuicEndpoint` handle of an accepted connection.
+  server : UInt64
+  /// The id we dialed (verified against the certificate).
+  expected : Option[iroh_relay::EndpointId]
+  mut peer : Option[iroh_relay::EndpointId]
+  mut alpn : String
+  mut connected : Bool
+  mut group : Int
+  /// Where `SendDatagram` / unnamed-path transmits of a client go.
+  mut initial : quic::PathAddr
+  /// Our connection IDs (client), for routing.
+  cids : Array[UInt64]
+  generation : UInt64
+  mut fail_reason : Option[String]
+  mut extra_cids : Bool
+  /// A migration Disco asked for that QUIC could not do yet.
+  mut want_path : Option[quic::PathAddr]
+}
+
+struct AddrEntry {
+  source : AddrSource
+  addr : netaddr::SocketAddr
+}
+
+///| Per-peer state.
+struct Peer {
+  id : iroh_relay::EndpointId
+  mut path : disco::PeerPathState
+  mut box_key : Option[crypto::NaclBoxKey]
+  /// The peer's home relay (index into `relays`), or -1.
+  mut relay : Int
+  mut addrs : Array[AddrEntry]
+  mut unknown : Bool
+  mut last_seen_us : Int64
+  mut best : PathKind
+  mut next_tick_us : Int64
+  mut last_activity_us : Int64
+}
+
+struct StunTx {
+  tx : Bytes
+  server : netaddr::SocketAddr
+  sent_us : Int64
+}
+
+///| The endpoint.
+pub struct IrohEndpoint {
+  priv config : EndpointConfig
+  priv stats : Stats
+  priv entropy : dyn quic::EntropySource
+  priv server : quic::QuicEndpoint
+  priv cert : Bytes
+  priv x_secret : Bytes
+  priv out : iroh_relay::Fifo[Output]
+  priv conns : Map[UInt64, Conn]
+  priv server_handles : Map[UInt64, UInt64]
+  priv client_cids : Map[UInt64, UInt64]
+  priv mut next_client : UInt64
+  priv peers : Map[(UInt64, UInt64, UInt64, UInt64), Peer]
+  priv mut relays : Array[String]
+  priv mut bound : Array[netaddr::SocketAddr]
+  priv mut stun_addrs : Array[netaddr::SocketAddr]
+  priv mut mapped : Option[netaddr::SocketAddr]
+  priv mut announced : Array[netaddr::SocketAddr]
+  priv mut generation : Int
+  priv mut stun_inflight : Array[StunTx]
+  priv mut next_stun_us : Int64
+  priv mut tokens : Int
+  priv mut tokens_at_us : Int64
+  priv mut now : Int64
+  /// Per-datagram caches: the path of the last UDP source, the address of the last UDP
+  /// destination (most datagrams come from and go to the same peer).
+  priv mut rx_src : Option[netaddr::SocketAddr]
+  priv mut rx_path : quic::PathAddr
+  priv mut tx_remote : Bytes
+  priv mut tx_addr : Option[netaddr::SocketAddr]
+}
+
+///| Builds an endpoint; `entropy` must be a CSPRNG.
+pub fn IrohEndpoint::new(config : EndpointConfig, entropy : dyn quic::EntropySource) -> Result[IrohEndpoint, EndpointError] {
+  if config.alpns.length() == 0 {
+    return Err(EndpointError::InvalidConfig("no ALPN"))
+  }
+  let l = config.limits
+  if l.max_peers < 1 || l.max_connections < 1 || l.max_relays < 1 || l.max_addrs_per_peer < 1 || l.max_queued_outputs < 1 || l.max_pending_handshakes < 1 {
+    return Err(EndpointError::InvalidConfig("limits"))
+  }
+  let cert = self_signed_certificate(config.secret)?
+  let groups = if config.post_quantum { [tls13::group_x25519_mlkem768, tls13::group_x25519] } else { [tls13::group_x25519] }
+  let cred = tls13::ServerCredential::{ chain: [cert], key: tls13::ServerKey::Ed25519(config.secret.seed()), names: [] }
+  let tls = tls13::ServerConfig::{
+    ..tls13::ServerConfig::new([cred]),
+    supported_groups: groups,
+    alpn: config.alpns.copy(),
+    client_auth: Some(tls13::ClientAuth::{ required: true, anchor: tls13::TrustAnchor::System, pin_sha256: [], signature_schemes: [tls13::sig_ed25519] }),
+    now_unix: config.now_unix,
+  }
+  let ecfg = quic::EndpointConfig::{
+    ..quic::EndpointConfig::new(tls, config.transport, entropy.random_bytes(32)),
+    cid_length: cid_len,
+    max_connections: l.max_connections,
+  }
+  let server = match quic::QuicEndpoint::new(ecfg, entropy) {
+    Ok(s) => s
+    Err(e) => return Err(EndpointError::Quic(e.to_string()))
+  }
+  let relays : Array[String] = []
+  match config.relay_url {
+    Some(u) => {
+      if u.length() == 0 || u.length() > l.max_url_len {
+        return Err(EndpointError::InvalidConfig("relay URL"))
+      }
+      relays.push(u)
+    }
+    None => ()
+  }
+  Ok(IrohEndpoint::{
+    config: config, stats: Stats::new(), entropy: entropy, server: server, cert: cert, x_secret: config.secret.x25519_secret(), out: iroh_relay::Fifo::new(),
+    conns: Map::new(), server_handles: Map::new(), client_cids: Map::new(), next_client: 0UL, peers: Map::new(), relays: relays, bound: [],
+    stun_addrs: [], mapped: None, announced: [], generation: 1, stun_inflight: [], next_stun_us: -1L, tokens: l.unknown_disco_per_second,
+    tokens_at_us: 0L, now: 0L, rx_src: None, rx_path: quic::PathAddr::unspecified(), tx_remote: Bytes::new(0), tx_addr: None,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Output queue
+// ---------------------------------------------------------------------------
+
+fn IrohEndpoint::emit(self : IrohEndpoint, e : Event) -> Unit {
+  self.out.push(Output::Event(e))
+}
+
+fn IrohEndpoint::room(self : IrohEndpoint) -> Bool {
+  if self.out.length() >= self.config.limits.max_queued_outputs {
+    self.stats.output_dropped = self.stats.output_dropped + 1L
+    return false
+  }
+  true
+}
+
+fn IrohEndpoint::send_udp(self : IrohEndpoint, dst : netaddr::SocketAddr, ecn : Int, data : Bytes) -> Unit {
+  if self.room() {
+    self.stats.udp_tx = self.stats.udp_tx + 1L
+    self.out.push(Output::Udp(dst, ecn, data))
+  }
+}
+
+fn IrohEndpoint::send_relay(self : IrohEndpoint, relay : Int, dst : iroh_relay::EndpointId, ecn : Int, data : Bytes) -> Unit {
+  if relay < 0 || relay >= self.relays.length() {
+    return
+  }
+  if self.room() {
+    self.stats.relay_tx = self.stats.relay_tx + 1L
+    self.out.push(Output::Relay(self.relays[relay], dst, ecn, data))
+  }
+}
+
+///| The UDP path of `src` in the current socket generation (cached for the last source).
+fn IrohEndpoint::rx_udp_path(self : IrohEndpoint, src : netaddr::SocketAddr) -> quic::PathAddr {
+  match self.rx_src {
+    Some(last) => if sa_eq(last, src) && self.rx_path.local.length() == 5 && udp_local_generation(self.rx_path.local) == self.generation {
+      return self.rx_path
+    }
+    None => ()
+  }
+  let p = udp_path(self.generation, src)
+  self.rx_src = Some(src)
+  self.rx_path = p
+  p
+}
+
+fn same_bytes(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+///| Sends a QUIC datagram on a path.
+fn IrohEndpoint::send_path(self : IrohEndpoint, path : quic::PathAddr, ecn : Int, data : Bytes) -> Unit {
+  if self.tx_addr is Some(_) && same_bytes(path.remote, self.tx_remote) {
+    match self.tx_addr {
+      Some(a) => return self.send_udp(a, ecn, data)
+      None => ()
+    }
+  }
+  match udp_remote_addr(path.remote) {
+    Some(a) => {
+      self.tx_remote = path.remote
+      self.tx_addr = Some(a)
+      self.send_udp(a, ecn, data)
+    }
+    None => match relay_remote_parts(path.remote) {
+      Some((relay, peer)) => self.send_relay(relay, peer, ecn, data)
+      None => ()
+    }
+  }
+}
+
+fn IrohEndpoint::path_kind(self : IrohEndpoint, path : quic::PathAddr) -> PathKind {
+  match udp_remote_addr(path.remote) {
+    Some(a) => PathKind::Direct(a)
+    None => match relay_remote_parts(path.remote) {
+      Some((relay, _)) => if relay < self.relays.length() { PathKind::Relay(self.relays[relay]) } else { PathKind::Unreachable }
+      None => PathKind::Unreachable
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Identity, addresses, relays
+// ---------------------------------------------------------------------------
+
+///| Our endpoint id.
+pub fn IrohEndpoint::id(self : IrohEndpoint) -> iroh_relay::EndpointId {
+  self.config.secret.public()
+}
+
+///| Our address to announce: home relay and local candidate addresses.
+pub fn IrohEndpoint::addr(self : IrohEndpoint) -> EndpointAddr {
+  EndpointAddr::{ id: self.id(), relay_url: self.config.relay_url, addrs: self.local_candidates() }
+}
+
+fn push_unique(xs : Array[netaddr::SocketAddr], a : netaddr::SocketAddr) -> Unit {
+  for x in xs {
+    if sa_eq(x, a) {
+      return
+    }
+  }
+  xs.push(a)
+}
+
+///| Our current local candidates: bound, reflexive (STUN) and mapped addresses.
+pub fn IrohEndpoint::local_candidates(self : IrohEndpoint) -> Array[netaddr::SocketAddr] {
+  let out : Array[netaddr::SocketAddr] = []
+  for a in self.bound {
+    push_unique(out, a)
+  }
+  for a in self.stun_addrs {
+    push_unique(out, a)
+  }
+  match self.mapped {
+    Some(a) => push_unique(out, a)
+    None => ()
+  }
+  out
+}
+
+fn same_addrs(a : Array[netaddr::SocketAddr], b : Array[netaddr::SocketAddr]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if !sa_eq(a[i], b[i]) {
+      return false
+    }
+  }
+  true
+}
+
+fn IrohEndpoint::announce(self : IrohEndpoint) -> Unit {
+  let now = self.local_candidates()
+  if !same_addrs(now, self.announced) {
+    self.announced = now
+    self.emit(Event::LocalAddrs(now.copy()))
+  }
+}
+
+///| The addresses of our UDP socket (interfaces) after a bind or a network change.
+pub fn IrohEndpoint::set_local_addrs(self : IrohEndpoint, now_us : Int64, addrs : Array[netaddr::SocketAddr]) -> Unit {
+  self.now = now_us
+  let b : Array[netaddr::SocketAddr] = []
+  for a in addrs {
+    if b.length() < self.config.limits.max_addrs_per_peer {
+      push_unique(b, a)
+    }
+  }
+  self.bound = b
+  self.announce()
+}
+
+///| The relay index of `url`, adding it when there is room.
+fn IrohEndpoint::relay_index(self : IrohEndpoint, url : String) -> Result[Int, EndpointError] {
+  for i, u in self.relays {
+    if u == url {
+      return Ok(i)
+    }
+  }
+  if url.length() == 0 || url.length() > self.config.limits.max_url_len {
+    return Err(EndpointError::InvalidConfig("relay URL"))
+  }
+  if self.relays.length() >= self.config.limits.max_relays || self.relays.length() >= 255 {
+    return Err(EndpointError::LimitReached("relays"))
+  }
+  self.relays.push(url)
+  Ok(self.relays.length() - 1)
+}
+
+///| Relay URLs in use (home relay first).
+pub fn IrohEndpoint::relays(self : IrohEndpoint) -> Array[String] {
+  self.relays.copy()
+}
+
+// ---------------------------------------------------------------------------
+// Peers and Disco
+// ---------------------------------------------------------------------------
+
+fn IrohEndpoint::new_peer(self : IrohEndpoint, id : iroh_relay::EndpointId, unknown : Bool) -> Peer {
+  let path = match disco::PeerPathState::new(self.config.timings, self.entropy.random_bytes(32)) {
+    Ok(p) => p
+    Err(_) => panic("disco seed")
+  }
+  Peer::{
+    id: id.compact(), path: path, box_key: None, relay: -1, addrs: [], unknown: unknown, last_seen_us: self.now, best: PathKind::Unreachable, next_tick_us: -1L,
+    last_activity_us: -1000000000L,
+  }
+}
+
+fn disco_step(p : Peer, now_ms : Int64, ev : disco::PathEvent) -> Array[disco::PathAction] {
+  let mut st = p.path
+  let acts = st.step(now_ms, ev)
+  p.path = st
+  acts
+}
+
+///| `(known, unknown)` peer counts.
+fn IrohEndpoint::counts(self : IrohEndpoint) -> (Int, Int) {
+  let mut known = 0
+  let mut unknown = 0
+  for k in self.peers.keys() {
+    match self.peers.get(k) {
+      Some(p) => if p.unknown { unknown = unknown + 1 } else { known = known + 1 }
+      None => ()
+    }
+  }
+  (known, unknown)
+}
+
+///| The state of a known peer, created (or promoted from unknown) when there is room.
+fn IrohEndpoint::known_peer(self : IrohEndpoint, id : iroh_relay::EndpointId) -> Result[Peer, EndpointError] {
+  match self.peers.get(id_key(id)) {
+    Some(p) => {
+      if p.unknown {
+        if self.counts().0 >= self.config.limits.max_peers {
+          return Err(EndpointError::LimitReached("peers"))
+        }
+        p.unknown = false
+      }
+      Ok(p)
+    }
+    None => {
+      if self.counts().0 >= self.config.limits.max_peers {
+        return Err(EndpointError::LimitReached("peers"))
+      }
+      let p = self.new_peer(id, false)
+      self.peers.set(id_key(id), p)
+      Ok(p)
+    }
+  }
+}
+
+fn IrohEndpoint::peer_box(self : IrohEndpoint, p : Peer) -> Option[crypto::NaclBoxKey] {
+  match p.box_key {
+    Some(k) => Some(k)
+    None => match endpoint_id_to_x25519(p.id) {
+      Some(u) => match crypto::NaclBoxKey::new(u, self.x_secret) {
+        Ok(k) => {
+          p.box_key = Some(k)
+          Some(k)
+        }
+        Err(_) => None
+      }
+      None => None
+    }
+  }
+}
+
+fn IrohEndpoint::union_addrs(self : IrohEndpoint, p : Peer) -> Array[netaddr::SocketAddr] {
+  let out : Array[netaddr::SocketAddr] = []
+  for e in p.addrs {
+    push_unique(out, e.addr)
+  }
+  out
+}
+
+///| Replaces the addresses `source` knows for `p` (bounded per peer).
+fn IrohEndpoint::set_source_addrs(self : IrohEndpoint, p : Peer, source : AddrSource, addrs : Array[netaddr::SocketAddr]) -> Unit {
+  let kept : Array[AddrEntry] = []
+  for e in p.addrs {
+    if e.source != source {
+      kept.push(e)
+    }
+  }
+  let max = self.config.limits.max_addrs_per_peer
+  // Distinct addresses over all sources; each source keeps its own entry for an address
+  // another source also knows, so withdrawing one source never drops another's.
+  let seen : Array[netaddr::SocketAddr] = []
+  for e in kept {
+    push_unique(seen, e.addr)
+  }
+  let mut distinct = seen.length()
+  for a in addrs {
+    let mut same_source_dup = false
+    for e in kept {
+      if e.source == source && sa_eq(e.addr, a) {
+        same_source_dup = true
+        break
+      }
+    }
+    if same_source_dup {
+      continue
+    }
+    let mut any_dup = false
+    for x in seen {
+      if sa_eq(x, a) {
+        any_dup = true
+        break
+      }
+    }
+    if !any_dup && distinct >= max {
+      break
+    }
+    kept.push(AddrEntry::{ source: source, addr: a })
+    if !any_dup {
+      seen.push(a)
+      distinct = distinct + 1
+    }
+  }
+  p.addrs = kept
+  let acts = disco_step(p, self.now / 1000L, disco::PathEvent::EndpointsFromNetmap(self.union_addrs(p)))
+  self.path_actions(p, acts)
+}
+
+fn IrohEndpoint::set_peer_relay(self : IrohEndpoint, p : Peer, relay : Int) -> Unit {
+  if p.relay != relay {
+    p.relay = relay
+    let acts = disco_step(p, self.now / 1000L, disco::PathEvent::SetDerpRegion(relay + 1))
+    self.path_actions(p, acts)
+  }
+}
+
+///| Adds what a discovery source knows about a peer (replacing that source's
+///| earlier addresses for the peer).
+pub fn IrohEndpoint::add_peer_addr(self : IrohEndpoint, now_us : Int64, addr : EndpointAddr, source : AddrSource) -> Result[Unit, EndpointError] {
+  self.now = now_us
+  self.merge_peer_addr(addr, source, true)
+}
+
+///| `add_peer_addr`; with `replace` false an empty address list leaves the source's
+///| earlier addresses alone (a dial that names only the id or the relay).
+fn IrohEndpoint::merge_peer_addr(self : IrohEndpoint, addr : EndpointAddr, source : AddrSource, replace : Bool) -> Result[Unit, EndpointError] {
+  if addr.id == self.id() {
+    return Err(EndpointError::InvalidKey)
+  }
+  if endpoint_id_from_bytes(addr.id.to_bytes()) is None {
+    return Err(EndpointError::InvalidKey)
+  }
+  let relay = match addr.relay_url {
+    Some(u) => self.relay_index(u)?
+    None => -1
+  }
+  let p = self.known_peer(addr.id)?
+  if relay >= 0 {
+    self.set_peer_relay(p, relay)
+  }
+  if replace || addr.addrs.length() > 0 {
+    self.set_source_addrs(p, source, addr.addrs)
+  }
+  Ok(())
+}
+
+///| A discovery source withdrew a peer (mDNS expiry).
+pub fn IrohEndpoint::remove_peer_addrs(self : IrohEndpoint, now_us : Int64, id : iroh_relay::EndpointId, source : AddrSource) -> Unit {
+  self.now = now_us
+  match self.peers.get(id_key(id)) {
+    Some(p) => self.set_source_addrs(p, source, [])
+    None => ()
+  }
+}
+
+///| Direct addresses known for a peer (all sources).
+pub fn IrohEndpoint::peer_addrs(self : IrohEndpoint, id : iroh_relay::EndpointId) -> Array[netaddr::SocketAddr] {
+  match self.peers.get(id_key(id)) {
+    Some(p) => self.union_addrs(p)
+    None => []
+  }
+}
+
+///| Seals a Disco message to `p` and sends it to `target`.
+fn IrohEndpoint::send_disco(self : IrohEndpoint, p : Peer, target : disco::SendTarget, msg : disco::Message) -> Unit {
+  let key = match self.peer_box(p) {
+    Some(k) => k
+    None => return
+  }
+  let pkt = match disco::seal_envelope(key, self.id().to_bytes(), self.entropy.random_bytes(24), msg) {
+    Ok(b) => b
+    Err(_) => return
+  }
+  match target {
+    disco::SendTarget::Udp(a) => self.send_udp(a, 0, pkt)
+    disco::SendTarget::Derp(region) => self.send_relay(region - 1, p.id, 0, pkt)
+  }
+}
+
+fn IrohEndpoint::path_actions(self : IrohEndpoint, p : Peer, acts : Array[disco::PathAction]) -> Unit {
+  for a in acts {
+    match a {
+      disco::PathAction::SendPing(target, tx) => self.send_disco(p, target, disco::Message::Ping(tx, Some(self.id().to_bytes()), 0))
+      disco::PathAction::SendPong(target, tx, observed) => self.send_disco(p, target, disco::Message::Pong(tx, observed))
+      disco::PathAction::SendCallMeMaybe(region) => {
+        let eps = self.local_candidates()
+        if eps.length() > 0 {
+          self.send_disco(p, disco::SendTarget::Derp(region), disco::Message::CallMeMaybe(eps))
+        }
+      }
+      disco::PathAction::SetBestPath(status) => self.set_best(p, status)
+    }
+  }
+}
+
+fn IrohEndpoint::relay_kind(self : IrohEndpoint, p : Peer) -> PathKind {
+  if p.relay >= 0 && p.relay < self.relays.length() { PathKind::Relay(self.relays[p.relay]) } else { PathKind::Unreachable }
+}
+
+fn IrohEndpoint::set_best(self : IrohEndpoint, p : Peer, status : disco::PeerPathStatus) -> Unit {
+  let kind = match status.path_kind {
+    disco::PathKind::Direct => match status.direct_endpoint {
+      Some(a) => PathKind::Direct(a)
+      None => self.relay_kind(p)
+    }
+    _ => self.relay_kind(p)
+  }
+  if kind.eq(p.best) {
+    return
+  }
+  p.best = kind
+  self.emit(Event::PathChanged(p.id, kind))
+  self.migrate_peer(p)
+}
+
+///| The path to send to `p` on now.
+fn IrohEndpoint::best_path(self : IrohEndpoint, p : Peer) -> Option[quic::PathAddr] {
+  match p.best {
+    PathKind::Direct(a) => Some(udp_path(self.generation, a))
+    _ => if p.relay >= 0 {
+      Some(relay_path(p.relay, p.id))
+    } else {
+      let addrs = self.union_addrs(p)
+      if addrs.length() > 0 { Some(udp_path(self.generation, addrs[0])) } else { None }
+    }
+  }
+}
+
+///| Moves the dialed connections to `p` onto its best path.
+fn IrohEndpoint::migrate_peer(self : IrohEndpoint, p : Peer) -> Unit {
+  let target = match p.best {
+    PathKind::Unreachable => return
+    _ => match self.best_path(p) {
+      Some(t) => t
+      None => return
+    }
+  }
+  for h in self.conns.keys() {
+    match self.conns.get(h) {
+      Some(c) => if c.connected && c.peer == Some(p.id) && c.client is Some(_) {
+        c.want_path = Some(target)
+        self.try_migrate(c)
+      }
+      None => ()
+    }
+  }
+}
+
+fn IrohEndpoint::try_migrate(self : IrohEndpoint, c : Conn) -> Unit {
+  let target = match c.want_path {
+    Some(t) => t
+    None => return
+  }
+  let client = match c.client {
+    Some(cl) => cl
+    None => return
+  }
+  let active = client.active_path()
+  let effective = if active.remote.length() == 0 { c.initial } else { active }
+  if effective.equals(target) {
+    c.want_path = None
+    return
+  }
+  if !client.is_confirmed() {
+    return
+  }
+  match client.migrate_path_us(target, self.now) {
+    Ok(evs) => {
+      c.want_path = None
+      self.conn_events(c, evs)
+    }
+    Err(_) => ()
+  }
+}
+
+fn IrohEndpoint::refill_tokens(self : IrohEndpoint) -> Unit {
+  let per = self.config.limits.unknown_disco_per_second
+  let elapsed = self.now - self.tokens_at_us
+  if elapsed >= 1000000L {
+    self.tokens = per
+    self.tokens_at_us = self.now
+  } else if elapsed > 0L {
+    let add = (elapsed * per.to_int64() / 1000000L).to_int()
+    if add > 0 {
+      self.tokens = if self.tokens + add > per { per } else { self.tokens + add }
+      self.tokens_at_us = self.now
+    }
+  }
+}
+
+///| A Disco envelope from UDP `src` (`relay < 0`) or relayed by `relay` from `relay_src`.
+fn IrohEndpoint::handle_disco(self : IrohEndpoint, pkt : Bytes, src : netaddr::SocketAddr, relay : Int, relay_src : Option[iroh_relay::EndpointId]) -> Unit {
+  let sender = match disco::envelope_source(pkt) {
+    Some(b) => match endpoint_id_from_bytes(b) {
+      Some(id) => id
+      None => {
+        self.stats.disco_dropped = self.stats.disco_dropped + 1L
+        return
+      }
+    }
+    None => {
+      self.stats.disco_dropped = self.stats.disco_dropped + 1L
+      return
+    }
+  }
+  if sender == self.id() || (relay_src is Some(r) && r != sender) {
+    self.stats.disco_dropped = self.stats.disco_dropped + 1L
+    return
+  }
+  let existing = self.peers.get(id_key(sender))
+  // Every message from a sender we have no reason to talk to (no state, or state created
+  // only by its own unsolicited pings) spends a token: a known-unknown sender cannot flood
+  // pings and get one pong each.
+  let unsolicited = match existing {
+    Some(p) => p.unknown
+    None => true
+  }
+  if unsolicited {
+    self.refill_tokens()
+    if self.tokens <= 0 || (existing is None && self.counts().1 >= self.config.limits.max_unknown_peers) {
+      self.stats.disco_dropped = self.stats.disco_dropped + 1L
+      return
+    }
+    self.tokens = self.tokens - 1
+  }
+  let p = match existing {
+    Some(p) => p
+    None => self.new_peer(sender, true)
+  }
+  let key = match self.peer_box(p) {
+    Some(k) => k
+    None => {
+      self.stats.disco_dropped = self.stats.disco_dropped + 1L
+      return
+    }
+  }
+  let msg = match disco::open_envelope(key, pkt) {
+    Ok((_, m)) => m
+    Err(_) => {
+      self.stats.disco_dropped = self.stats.disco_dropped + 1L
+      return
+    }
+  }
+  if existing is None {
+    // Only a ping from an unknown sender creates state.
+    match msg {
+      disco::Message::Ping(_, _, _) => self.peers.set(id_key(sender), p)
+      _ => {
+        self.stats.disco_dropped = self.stats.disco_dropped + 1L
+        return
+      }
+    }
+  }
+  self.stats.disco_rx = self.stats.disco_rx + 1L
+  p.last_seen_us = self.now
+  let now_ms = self.now / 1000L
+  let via = if relay >= 0 { disco::RxVia::Derp(relay + 1) } else { disco::RxVia::Udp }
+  let from = if relay >= 0 { derp_magic(relay + 1) } else { src }
+  if relay >= 0 && p.relay < 0 {
+    self.set_peer_relay(p, relay)
+  }
+  let acts = match msg {
+    disco::Message::Ping(tx, _, _) => disco_step(p, now_ms, disco::PathEvent::RxPing(via, from, tx))
+    disco::Message::Pong(tx, observed) => disco_step(p, now_ms, disco::PathEvent::RxPong(via, if relay >= 0 { None } else { Some(src) }, tx, observed))
+    disco::Message::CallMeMaybe(eps) => if relay >= 0 && !p.unknown {
+      let bounded : Array[netaddr::SocketAddr] = []
+      for e in eps {
+        if bounded.length() < self.config.limits.max_addrs_per_peer {
+          push_unique(bounded, e)
+        }
+      }
+      self.set_source_addrs(p, AddrSource::Disco, bounded)
+      disco_step(p, now_ms, disco::PathEvent::RxCallMeMaybe(true, bounded))
+    } else {
+      []
+    }
+    disco::Message::Unknown(_, _) => []
+  }
+  self.path_actions(p, acts)
+  self.schedule_tick(p)
+}
+
+fn IrohEndpoint::schedule_tick(self : IrohEndpoint, p : Peer) -> Unit {
+  if p.unknown {
+    return
+  }
+  if p.next_tick_us < 0L || p.next_tick_us > self.now + disco_tick_us {
+    p.next_tick_us = self.now + disco_tick_us
+  }
+}
+
+fn IrohEndpoint::peer_has_conn(self : IrohEndpoint, p : Peer) -> Bool {
+  for h in self.conns.keys() {
+    match self.conns.get(h) {
+      Some(c) => if c.peer == Some(p.id) || c.expected == Some(p.id) {
+        return true
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+///| Outbound activity towards a peer: keeps Disco probing (at most once a second).
+fn IrohEndpoint::activity(self : IrohEndpoint, p : Peer) -> Unit {
+  if self.now - p.last_activity_us < disco_tick_us {
+    return
+  }
+  p.last_activity_us = self.now
+  let acts = disco_step(p, self.now / 1000L, disco::PathEvent::TxActivity)
+  self.path_actions(p, acts)
+  self.schedule_tick(p)
+}
+
+///| Disco telemetry of a peer.
+pub fn IrohEndpoint::peer_status(self : IrohEndpoint, id : iroh_relay::EndpointId) -> Option[disco::PeerPathStatus] {
+  match self.peers.get(id_key(id)) {
+    Some(p) => Some(p.path.status())
+    None => None
+  }
+}
+
+///| The selected path to a peer.
+pub fn IrohEndpoint::peer_path(self : IrohEndpoint, id : iroh_relay::EndpointId) -> PathKind {
+  match self.peers.get(id_key(id)) {
+    Some(p) => match p.best {
+      PathKind::Unreachable => self.relay_kind(p)
+      k => k
+    }
+    None => PathKind::Unreachable
+  }
+}
+
+///| `(known, unknown)` peer counts: peers with state, and those known only
+///| from unsolicited Disco messages.
+pub fn IrohEndpoint::peer_count(self : IrohEndpoint) -> (Int, Int) {
+  self.counts()
+}
+
+// ---------------------------------------------------------------------------
+// STUN
+// ---------------------------------------------------------------------------
+
+fn IrohEndpoint::stun_round(self : IrohEndpoint) -> Unit {
+  if self.config.stun_servers.length() == 0 {
+    return
+  }
+  let live : Array[StunTx] = []
+  for t in self.stun_inflight {
+    if self.now - t.sent_us < stun_timeout_us {
+      live.push(t)
+    }
+  }
+  self.stun_inflight = live
+  for server in self.config.stun_servers {
+    if self.stun_inflight.length() >= self.config.limits.max_stun_in_flight {
+      break
+    }
+    let tx = self.entropy.random_bytes(12)
+    match stun::encode_message(stun::Message::new(stun::MessageClass::Request, stun::MessageMethod::Binding, tx)) {
+      Ok(b) => {
+        self.stun_inflight.push(StunTx::{ tx: tx, server: server, sent_us: self.now })
+        self.send_udp(server, 0, b)
+      }
+      Err(_) => ()
+    }
+  }
+  self.next_stun_us = self.now + self.config.stun_interval_ms * 1000L
+}
+
+fn stun_to_netaddr(a : stun::SocketAddr) -> Option[netaddr::SocketAddr] {
+  match a {
+    stun::SocketAddr::Ipv4(ip, port) => netaddr::SocketAddr::new(netaddr::IpAddr::V4(netaddr::Ipv4Addr::{ bits: ip }), port.to_uint())
+    stun::SocketAddr::Ipv6(ip16, port) => {
+      if ip16.length() != 16 {
+        return None
+      }
+      let r = Bytes::new(18)
+      ip16.blit_to(r, 0, 0, 16)
+      r[16] = ((port >> 8) & 255).to_byte()
+      r[17] = (port & 255).to_byte()
+      udp_remote_addr(r)
+    }
+  }
+}
+
+fn IrohEndpoint::handle_stun(self : IrohEndpoint, pkt : Bytes, src : netaddr::SocketAddr) -> Unit {
+  self.stats.stun_rx = self.stats.stun_rx + 1L
+  let m = match stun::decode_message(pkt) {
+    Ok(m) => m
+    Err(_) => {
+      self.stats.stun_dropped = self.stats.stun_dropped + 1L
+      return
+    }
+  }
+  let mut index = -1
+  for i, t in self.stun_inflight {
+    if t.tx == m.transaction_id && sa_eq(t.server, src) && self.now - t.sent_us < stun_timeout_us {
+      index = i
+    }
+  }
+  if index < 0 || !stun::message_class_eq(m.msg_class, stun::MessageClass::SuccessResponse) {
+    self.stats.stun_dropped = self.stats.stun_dropped + 1L
+    return
+  }
+  let _ = self.stun_inflight.remove(index)
+  for a in m.attributes {
+    match a {
+      stun::Attribute::XorMappedAddress(x) => match stun_to_netaddr(x) {
+        Some(addr) => {
+          let mut known = false
+          for s in self.stun_addrs {
+            if sa_eq(s, addr) {
+              known = true
+            }
+          }
+          if !known {
+            if self.stun_addrs.length() >= max_stun_candidates {
+              let _ = self.stun_addrs.remove(0)
+            }
+            self.stun_addrs.push(addr)
+            self.announce()
+          }
+        }
+        None => ()
+      }
+      _ => ()
+    }
+  }
+}
+
+///| A port-mapper event: the mapped external address becomes a candidate.
+pub fn IrohEndpoint::handle_portmap(self : IrohEndpoint, now_us : Int64, event : portmapper::MapperEvent) -> Unit {
+  self.now = now_us
+  match portmap_external(event) {
+    Some(m) => {
+      self.mapped = m
+      self.announce()
+    }
+    None => ()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Connections
+// ---------------------------------------------------------------------------
+
+///| Open connections.
+pub fn IrohEndpoint::connection_count(self : IrohEndpoint) -> Int {
+  self.conns.length()
+}
+
+fn IrohEndpoint::pending_handshakes(self : IrohEndpoint) -> Int {
+  let mut n = 0
+  for h in self.conns.keys() {
+    match self.conns.get(h) {
+      Some(c) => if !c.connected && c.client is None { n = n + 1 }
+      None => ()
+    }
+  }
+  n
+}
+
+fn get_u64(b : Bytes, at : Int) -> UInt64 {
+  let mut w = 0UL
+  for i in 0..<8 {
+    w = (w << 8) | b[at + i].to_int().to_int64().to_uint64()
+  }
+  w
+}
+
+///| A fresh 8-byte connection ID not used by another of our client connections.
+fn IrohEndpoint::fresh_cid(self : IrohEndpoint) -> Bytes {
+  while true {
+    let id = self.entropy.random_bytes(cid_len)
+    if !self.client_cids.contains(get_u64(id, 0)) {
+      return id
+    }
+  }
+  Bytes::new(cid_len)
+}
+
+///| Dials `addr` with `alpn`; returns the connection handle.
+pub fn IrohEndpoint::connect(self : IrohEndpoint, now_us : Int64, addr : EndpointAddr, alpn : String) -> Result[UInt64, EndpointError] {
+  self.now = now_us
+  if self.conns.length() >= self.config.limits.max_connections {
+    return Err(EndpointError::LimitReached("connections"))
+  }
+  if addr.relay_url is None && addr.addrs.length() == 0 && self.peers.get(id_key(addr.id)) is None {
+    return Err(EndpointError::NoPath)
+  }
+  // Dialing by id (or id and relay) keeps the addresses registered for the peer before.
+  self.merge_peer_addr(addr, AddrSource::Manual, false)?
+  let p = self.known_peer(addr.id)?
+  let initial = match self.best_path(p) {
+    Some(path) => path
+    None => return Err(EndpointError::NoPath)
+  }
+  self.next_client = self.next_client + 1UL
+  let handle = self.next_client * 2UL + 1UL
+  let groups = if self.config.post_quantum { [tls13::group_x25519_mlkem768, tls13::group_x25519] } else { [tls13::group_x25519] }
+  let tls = tls13::ClientConfig::{
+    ..tls13::ClientConfig::new(endpoint_id_dns_name(addr.id)),
+    alpn: [alpn],
+    supported_groups: groups,
+    key_share_groups: groups,
+    signature_schemes: [tls13::sig_ed25519],
+    // The client checks its own certificate's validity before offering it;
+    // without a clock, use the start of our certificates' validity.
+    now_unix: if self.config.now_unix > 0L { self.config.now_unix } else { own_cert_not_before },
+  }
+  let ent = tls13::ClientEntropy::{
+    random: self.entropy.random_bytes(32),
+    session_id: Bytes::new(0),
+    x25519_secret: self.entropy.random_bytes(32),
+    p256_secret: Bytes::new(0),
+    mlkem_seed: if self.config.post_quantum { self.entropy.random_bytes(64) } else { Bytes::new(0) },
+  }
+  let options = tls13::HandshakeOptions::{
+    ..tls13::HandshakeOptions::default(),
+    client_identity: Some(tls13::ClientIdentity::{
+      generation: handle, credential_id: 1UL, certificate_chain: [self.cert], signature_schemes: [tls13::sig_ed25519], required: true,
+    }),
+  }
+  let scid = self.fresh_cid()
+  let client = match quic::QuicClient::new(tls, ent, self.config.transport, scid, self.entropy.random_bytes(cid_len), options) {
+    Ok(c) => c
+    Err(_) => return Err(EndpointError::Quic("client configuration"))
+  }
+  let key = get_u64(scid, 0)
+  let c = Conn::{
+    handle: handle, client: Some(client), server: 0UL, expected: Some(addr.id.compact()), peer: None, alpn: alpn, connected: false, group: 0, initial: initial,
+    cids: [key], generation: handle, fail_reason: None, extra_cids: false, want_path: None,
+  }
+  self.conns.set(handle, c)
+  self.client_cids.set(key, handle)
+  let evs = client.start_us(now_us)
+  self.conn_events(c, evs)
+  self.activity(p)
+  Ok(handle)
+}
+
+fn IrohEndpoint::engine(self : IrohEndpoint, c : Conn) -> Option[quic::QuicConnection] {
+  match c.client {
+    Some(cl) => Some(cl.connection())
+    None => match self.server.connection(c.server) {
+      Some(s) => Some(s.connection())
+      None => None
+    }
+  }
+}
+
+fn IrohEndpoint::drop_conn(self : IrohEndpoint, c : Conn) -> Unit {
+  self.conns.remove(c.handle)
+  for k in c.cids {
+    if self.client_cids.get(k) == Some(c.handle) {
+      self.client_cids.remove(k)
+    }
+  }
+  if c.client is None {
+    self.server_handles.remove(c.server)
+  }
+}
+
+fn close_reason(f : quic::ConnectionCloseFrame) -> String {
+  f.reason_phrase.to_string()
+}
+
+///| Handles the events of one connection.
+fn IrohEndpoint::conn_events(self : IrohEndpoint, c : Conn, evs : Array[quic::QuicEvent]) -> Unit {
+  for ev in evs {
+    match ev {
+      quic::QuicEvent::SendDatagram(d) => self.send_path(c.initial, 0, d)
+      quic::QuicEvent::Transmit(t) => {
+        if t.path.remote.length() == 0 {
+          self.send_path(c.initial, t.ecn.bits(), t.data)
+        } else {
+          self.send_path(t.path, t.ecn.bits(), t.data)
+        }
+      }
+      quic::QuicEvent::VerifyChain(effect) => {
+        let verdict = match verify_certificate(effect.der_certs, c.expected, self.config.now_unix) {
+          Ok(id) => {
+            c.peer = Some(id)
+            Ok(())
+          }
+          Err(e) => {
+            let reason = e.to_string()
+            c.fail_reason = Some(reason)
+            Err(reason)
+          }
+        }
+        match c.client {
+          Some(cl) => self.conn_events(c, cl.resume_verify_us(verdict, self.now))
+          None => self.endpoint_events(self.server.resume_verify_us(c.server, verdict, self.now))
+        }
+      }
+      quic::QuicEvent::SignClientVerify(effect) => match c.client {
+        Some(cl) => {
+          let sig = tls13::ClientVerifySignature::{
+            generation: effect.generation, credential_id: effect.credential_id, scheme: effect.scheme, token: effect.token,
+            signature: Ok(self.config.secret.sign(effect.content)),
+          }
+          self.conn_events(c, cl.resume_client_signature_us(sig, self.now))
+        }
+        None => ()
+      }
+      quic::QuicEvent::HandshakeComplete(info) => {
+        c.group = info.group
+        match info.alpn {
+          Some(a) => c.alpn = a
+          None => ()
+        }
+        match c.peer {
+          Some(id) => {
+            c.connected = true
+            self.emit(Event::Connected(c.handle, id, c.alpn))
+            self.on_connected(c, id)
+          }
+          None => {
+            c.fail_reason = Some("no client certificate")
+            self.close(self.now, c.handle, 0UL, "no client certificate")
+          }
+        }
+      }
+      quic::QuicEvent::HandshakeConfirmed => {
+        self.add_spare_cids(c)
+        self.try_migrate(c)
+      }
+      quic::QuicEvent::VersionNegotiationFailed => {
+        if self.conns.contains(c.handle) {
+          self.emit(Event::ConnectFailed(c.handle, "no common QUIC version"))
+          self.drop_conn(c)
+        }
+      }
+      quic::QuicEvent::StreamData(id, data, fin) => self.emit(Event::StreamData(c.handle, id, data, fin))
+      quic::QuicEvent::StreamReset(id, code) => self.emit(Event::StreamReset(c.handle, id, code))
+      quic::QuicEvent::StopSending(id, code) => self.emit(Event::StopSending(c.handle, id, code))
+      quic::QuicEvent::Writable => self.emit(Event::Writable(c.handle))
+      quic::QuicEvent::Datagram(d) => self.emit(Event::Datagram(c.handle, d))
+      quic::QuicEvent::Closed(f) => {
+        if self.conns.contains(c.handle) {
+          if c.connected {
+            self.emit(Event::Closed(c.handle, f.error_code, close_reason(f)))
+          } else {
+            let reason = match c.fail_reason {
+              Some(r) => r
+              None => {
+                let r = close_reason(f)
+                if r.length() > 0 { r } else { "connection closed during the handshake (code " + f.error_code.to_string() + ")" }
+              }
+            }
+            self.emit(Event::ConnectFailed(c.handle, reason))
+          }
+          self.drop_conn(c)
+        }
+      }
+      quic::QuicEvent::PathMigrated(path) => if c.connected {
+        let p = if path.remote.length() == 0 { c.initial } else { path }
+        self.emit(Event::ConnectionPath(c.handle, self.path_kind(p)))
+      }
+      quic::QuicEvent::PathValidated(_) => ()
+      quic::QuicEvent::PathFailed(_) => ()
+      quic::QuicEvent::NewToken(_) => ()
+      quic::QuicEvent::ConnectionIdRetired(_, _) => ()
+    }
+  }
+}
+
+///| Gives the server two spare connection IDs of a dialed connection, for its
+///| migrations.
+fn IrohEndpoint::add_spare_cids(self : IrohEndpoint, c : Conn) -> Unit {
+  if c.extra_cids {
+    return
+  }
+  c.extra_cids = true
+  match c.client {
+    Some(cl) => {
+      for _ in 0..<2 {
+        let id = self.fresh_cid()
+        match cl.add_connection_id(id, self.entropy.random_bytes(16)) {
+          Ok(_) => {
+            let k = get_u64(id, 0)
+            c.cids.push(k)
+            self.client_cids.set(k, c.handle)
+          }
+          Err(_) => ()
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+///| A connection authenticated `id`: remember how the peer was reached and
+///| start Disco towards it.
+fn IrohEndpoint::on_connected(self : IrohEndpoint, c : Conn, id : iroh_relay::EndpointId) -> Unit {
+  let p = match self.known_peer(id) {
+    Ok(p) => p
+    Err(_) => return
+  }
+  match self.engine(c) {
+    Some(e) => {
+      let path = e.active_path()
+      match relay_remote_parts(path.remote) {
+        Some((relay, _)) => if p.relay < 0 { self.set_peer_relay(p, relay) }
+        None => match udp_remote_addr(path.remote) {
+          Some(a) => if c.client is None { self.set_source_addrs(p, AddrSource::Incoming, [a]) }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  self.activity(p)
+}
+
+fn IrohEndpoint::conn(self : IrohEndpoint, handle : UInt64) -> Result[(Conn, quic::QuicConnection), EndpointError] {
+  match self.conns.get(handle) {
+    Some(c) => match self.engine(c) {
+      Some(e) => Ok((c, e))
+      None => Err(EndpointError::UnknownConnection)
+    }
+    None => Err(EndpointError::UnknownConnection)
+  }
+}
+
+fn quic_err(e : quic::QuicClientError) -> EndpointError {
+  EndpointError::Quic(
+    match e {
+      quic::QuicClientError::InvalidConfig => "invalid argument"
+      quic::QuicClientError::Tls(_) => "tls"
+      quic::QuicClientError::InvalidState => "invalid state"
+      quic::QuicClientError::StreamLimit => "stream limit"
+      quic::QuicClientError::StreamState => "stream state"
+      quic::QuicClientError::DatagramTooLarge => "datagram too large"
+      quic::QuicClientError::WouldBlock => "would block"
+    },
+  )
+}
+
+///| Opens a stream on a connected connection.
+pub fn IrohEndpoint::open_stream(self : IrohEndpoint, handle : UInt64, bidi : Bool) -> Result[UInt64, EndpointError] {
+  let (_, e) = self.conn(handle)?
+  match e.open_stream(bidi) {
+    Ok(id) => Ok(id)
+    Err(x) => Err(quic_err(x))
+  }
+}
+
+///| Queues stream data; returns the accepted prefix length (see `quic`).
+pub fn IrohEndpoint::write_stream(self : IrohEndpoint, handle : UInt64, stream : UInt64, data : Bytes, fin : Bool) -> Result[Int, EndpointError] {
+  let (_, e) = self.conn(handle)?
+  match e.write_stream(stream, data, fin) {
+    Ok(n) => Ok(n)
+    Err(x) => Err(quic_err(x))
+  }
+}
+
+///| Queues `data[start, start + length)` on a stream without copying the rest.
+pub fn IrohEndpoint::write_stream_slice(self : IrohEndpoint, handle : UInt64, stream : UInt64, data : Bytes, start : Int, length : Int, fin : Bool) -> Result[Int, EndpointError] {
+  let (_, e) = self.conn(handle)?
+  match e.write_stream_slice(stream, data, start, length, fin) {
+    Ok(n) => Ok(n)
+    Err(x) => Err(quic_err(x))
+  }
+}
+
+///| Queues an unreliable DATAGRAM.
+pub fn IrohEndpoint::send_datagram(self : IrohEndpoint, handle : UInt64, data : Bytes) -> Result[Unit, EndpointError] {
+  let (_, e) = self.conn(handle)?
+  match e.send_datagram(data) {
+    Ok(_) => Ok(())
+    Err(x) => Err(quic_err(x))
+  }
+}
+
+///| How many more `send_datagram` calls the connection accepts now.
+pub fn IrohEndpoint::datagram_room(self : IrohEndpoint, handle : UInt64) -> Int {
+  match self.conn(handle) {
+    Ok((_, e)) => e.datagram_room()
+    Err(_) => 0
+  }
+}
+
+///| Closes a connection with an application error code. The handle is
+///| released at once; QUIC keeps answering with CONNECTION_CLOSE.
+pub fn IrohEndpoint::close(self : IrohEndpoint, now_us : Int64, handle : UInt64, code : UInt64, reason : String) -> Unit {
+  self.now = now_us
+  match self.conns.get(handle) {
+    Some(c) => {
+      self.drop_conn(c)
+      match c.client {
+        Some(cl) => {
+          let evs = cl.close_us(code, reason.to_bytes(), now_us)
+          for ev in evs {
+            match ev {
+              quic::QuicEvent::SendDatagram(d) => self.send_path(c.initial, 0, d)
+              quic::QuicEvent::Transmit(t) => self.send_path(if t.path.remote.length() == 0 { c.initial } else { t.path }, t.ecn.bits(), t.data)
+              _ => ()
+            }
+          }
+        }
+        None => {
+          let evs = self.server.close_connection(c.server, code, reason.to_bytes(), now_us / 1000L)
+          self.endpoint_events(evs)
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+///| The authenticated peer of a connection (after `Connected`).
+pub fn IrohEndpoint::remote_id(self : IrohEndpoint, handle : UInt64) -> Option[iroh_relay::EndpointId] {
+  match self.conns.get(handle) {
+    Some(c) => if c.connected { c.peer } else { None }
+    None => None
+  }
+}
+
+///| The key exchange group of a connected connection (`tls13::group_*`).
+pub fn IrohEndpoint::handshake_group(self : IrohEndpoint, handle : UInt64) -> Option[Int] {
+  match self.conns.get(handle) {
+    Some(c) => if c.connected { Some(c.group) } else { None }
+    None => None
+  }
+}
+
+///| The path a connection currently sends on.
+pub fn IrohEndpoint::connection_path(self : IrohEndpoint, handle : UInt64) -> Option[PathKind] {
+  match self.conn(handle) {
+    Ok((c, e)) => {
+      let p = e.active_path()
+      Some(self.path_kind(if p.remote.length() == 0 { c.initial } else { p }))
+    }
+    Err(_) => None
+  }
+}
+
+///| QUIC statistics of a connection.
+pub fn IrohEndpoint::connection_stats(self : IrohEndpoint, handle : UInt64) -> Option[quic::ConnectionStats] {
+  match self.conn(handle) {
+    Ok((_, e)) => Some(e.stats())
+    Err(_) => None
+  }
+}
+
+///| Handles server endpoint events.
+fn IrohEndpoint::endpoint_events(self : IrohEndpoint, evs : Array[quic::EndpointEvent]) -> Unit {
+  for ev in evs {
+    match ev {
+      quic::EndpointEvent::Transmit(t) => self.send_path(t.path, t.ecn.bits(), t.data)
+      quic::EndpointEvent::Accepted(h) => {
+        let handle = h * 2UL
+        if self.conns.length() >= self.config.limits.max_connections || self.pending_handshakes() >= self.config.limits.max_pending_handshakes {
+          self.stats.handshakes_refused = self.stats.handshakes_refused + 1L
+          let more = self.server.close_connection(h, 0x2UL, "busy".to_bytes(), self.now / 1000L)
+          self.endpoint_events(more)
+          continue
+        }
+        let path = match self.server.connection(h) {
+          Some(s) => s.active_path()
+          None => quic::PathAddr::unspecified()
+        }
+        let c = Conn::{
+          handle: handle, client: None, server: h, expected: None, peer: None, alpn: "", connected: false, group: 0, initial: path, cids: [],
+          generation: 0UL, fail_reason: None, extra_cids: true, want_path: None,
+        }
+        self.conns.set(handle, c)
+        self.server_handles.set(h, handle)
+      }
+      quic::EndpointEvent::Connection(h, e) => match self.server_handles.get(h) {
+        Some(handle) => match self.conns.get(handle) {
+          Some(c) => self.conn_events(c, [e])
+          None => ()
+        }
+        None => ()
+      }
+      quic::EndpointEvent::Drained(h) => match self.server_handles.get(h) {
+        Some(handle) => match self.conns.get(handle) {
+          Some(c) => {
+            if c.connected {
+              self.emit(Event::Closed(handle, 0UL, "drained"))
+            } else {
+              self.emit(Event::ConnectFailed(handle, "handshake abandoned"))
+            }
+            self.drop_conn(c)
+          }
+          None => self.server_handles.remove(h)
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+///| The 8-byte destination connection ID of a QUIC packet as a routing key.
+fn quic_dcid_key(pkt : Bytes) -> Option[UInt64] {
+  let n = pkt.length()
+  if (pkt[0].to_int() & 0x80) != 0 {
+    if n < 6 + cid_len || pkt[5].to_int() != cid_len {
+      return None
+    }
+    Some(get_u64(pkt, 6))
+  } else if n >= 1 + cid_len {
+    Some(get_u64(pkt, 1))
+  } else {
+    None
+  }
+}
+
+fn IrohEndpoint::handle_quic(self : IrohEndpoint, pkt : Bytes, path : quic::PathAddr, ecn : Int) -> Unit {
+  self.stats.quic_rx = self.stats.quic_rx + 1L
+  let code = quic::EcnCodepoint::from_bits(ecn)
+  match quic_dcid_key(pkt) {
+    Some(k) => match self.client_cids.get(k) {
+      Some(handle) => match self.conns.get(handle) {
+        Some(c) => match c.client {
+          Some(cl) => {
+            let evs = cl.receive_with_meta_us(pkt, path, code, self.now)
+            self.conn_events(c, evs)
+            return
+          }
+          None => ()
+        }
+        None => ()
+      }
+      None => ()
+    }
+    None => ()
+  }
+  let evs = self.server.receive_us(pkt, path, code, self.now)
+  self.endpoint_events(evs)
+}
+
+///| A datagram received on our UDP socket from `src` with IP ECN bits `ecn`.
+pub fn IrohEndpoint::handle_udp(self : IrohEndpoint, now_us : Int64, src : netaddr::SocketAddr, ecn : Int, pkt : Bytes) -> Unit {
+  self.now = now_us
+  self.stats.udp_rx = self.stats.udp_rx + 1L
+  match classify(pkt) {
+    PacketKind::Disco => self.handle_disco(pkt, src, -1, None)
+    PacketKind::Stun => self.handle_stun(pkt, src)
+    PacketKind::Quic => self.handle_quic(pkt, self.rx_udp_path(src), ecn)
+    PacketKind::Invalid => self.stats.invalid_rx = self.stats.invalid_rx + 1L
+  }
+}
+
+///| An event of the relay client of `relay_url`: datagrams (Disco envelopes or
+///| QUIC packets), peers gone, connection state.
+pub fn IrohEndpoint::handle_relay(self : IrohEndpoint, now_us : Int64, relay_url : String, event : iroh_relay::ClientEvent) -> Unit {
+  self.now = now_us
+  match event {
+    iroh_relay::ClientEvent::Received(src, d) => {
+      let relay = match self.relay_index(relay_url) {
+        Ok(i) => i
+        Err(_) => {
+          self.stats.invalid_rx = self.stats.invalid_rx + 1L
+          return
+        }
+      }
+      for i in 0..<d.segment_count() {
+        self.stats.relay_rx = self.stats.relay_rx + 1L
+        let pkt = d.segment(i).to_bytes()
+        match classify(pkt) {
+          PacketKind::Disco => self.handle_disco(pkt, derp_magic(relay + 1), relay, Some(src))
+          PacketKind::Quic => self.handle_quic(pkt, relay_path(relay, src.compact()), d.ecn_bits)
+          _ => self.stats.invalid_rx = self.stats.invalid_rx + 1L
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+///| The network changed (link up/down, new interface address): re-probe
+///| every peer, refresh STUN and move connections to a fresh local path.
+pub fn IrohEndpoint::on_network_change(self : IrohEndpoint, now_us : Int64) -> Unit {
+  self.now = now_us
+  self.generation = self.generation + 1
+  for k in self.peers.keys() {
+    match self.peers.get(k) {
+      Some(p) => {
+        let acts = disco_step(p, now_us / 1000L, disco::PathEvent::NetworkGeneration(self.generation))
+        self.path_actions(p, acts)
+        p.last_activity_us = -1000000000L
+        if !p.unknown && self.peer_has_conn(p) {
+          self.activity(p)
+        }
+      }
+      None => ()
+    }
+  }
+  // Dialed connections on a direct path move to the new socket generation.
+  for h in self.conns.keys() {
+    match self.conns.get(h) {
+      Some(c) => match c.client {
+        Some(cl) => if c.connected {
+          let active = cl.active_path()
+          let eff = if active.remote.length() == 0 { c.initial } else { active }
+          match udp_remote_addr(eff.remote) {
+            Some(a) => {
+              c.want_path = Some(udp_path(self.generation, a))
+              self.try_migrate(c)
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  self.stun_round()
+}
+
+///| Sends queued application data. Call after stream writes and datagram sends.
+pub fn IrohEndpoint::flush(self : IrohEndpoint, now_us : Int64) -> Unit {
+  self.now = now_us
+  for h in self.conns.keys() {
+    match self.conns.get(h) {
+      Some(c) => match c.client {
+        Some(cl) => self.conn_events(c, cl.poll_us(now_us))
+        None => ()
+      }
+      None => ()
+    }
+  }
+  self.endpoint_events(self.server.poll_us(now_us))
+  for h in self.conns.keys() {
+    match self.conns.get(h) {
+      Some(c) => match c.peer {
+        Some(id) => match self.peers.get(id_key(id)) {
+          Some(p) => self.activity(p)
+          None => ()
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+}
+
+///| Runs timers. Call at `next_timeout_us`.
+pub fn IrohEndpoint::handle_timeout(self : IrohEndpoint, now_us : Int64) -> Unit {
+  self.now = now_us
+  for h in self.conns.keys() {
+    match self.conns.get(h) {
+      Some(c) => {
+        match c.client {
+          Some(cl) => match cl.next_timeout_us(now_us) {
+            Some(t) => if t <= now_us { self.conn_events(c, cl.poll_us(now_us)) }
+            None => ()
+          }
+          None => ()
+        }
+        // Timers above may have closed and released this connection.
+        if c.want_path is Some(_) && self.conns.contains(h) {
+          self.try_migrate(c)
+        }
+      }
+      None => ()
+    }
+  }
+  match self.server.next_timeout_us(now_us) {
+    Some(t) => if t <= now_us { self.endpoint_events(self.server.poll_us(now_us)) }
+    None => ()
+  }
+  for k in self.peers.keys() {
+    match self.peers.get(k) {
+      Some(p) => {
+        if p.unknown && now_us - p.last_seen_us >= unknown_peer_idle_us {
+          self.peers.remove(k)
+          continue
+        }
+        if p.next_tick_us >= 0L && p.next_tick_us <= now_us {
+          p.next_tick_us = -1L
+          let acts = disco_step(p, now_us / 1000L, disco::PathEvent::Tick)
+          self.path_actions(p, acts)
+          if self.peer_has_conn(p) || p.path.in_flight_count() > 0 {
+            self.schedule_tick(p)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if self.next_stun_us >= 0L && self.next_stun_us <= now_us {
+    self.stun_round()
+  }
+}
+
+fn take(best : Int64, t : Int64) -> Int64 {
+  if best < 0L || t < best { t } else { best }
+}
+
+///| The next instant `handle_timeout` must run.
+pub fn IrohEndpoint::next_timeout_us(self : IrohEndpoint) -> Option[Int64] {
+  let mut best = -1L
+  for h in self.conns.keys() {
+    match self.conns.get(h) {
+      Some(c) => {
+        match c.client {
+          Some(cl) => match cl.next_timeout_us(self.now) {
+            Some(t) => best = take(best, t)
+            None => ()
+          }
+          None => ()
+        }
+        if c.want_path is Some(_) {
+          best = take(best, self.now + 100000L)
+        }
+      }
+      None => ()
+    }
+  }
+  match self.server.next_timeout_us(self.now) {
+    Some(t) => best = take(best, t)
+    None => ()
+  }
+  let mut unknown = false
+  for k in self.peers.keys() {
+    match self.peers.get(k) {
+      Some(p) => {
+        if p.next_tick_us >= 0L {
+          best = take(best, p.next_tick_us)
+        }
+        if p.unknown {
+          unknown = true
+          best = take(best, p.last_seen_us + unknown_peer_idle_us)
+        }
+      }
+      None => ()
+    }
+  }
+  if self.next_stun_us >= 0L {
+    best = take(best, self.next_stun_us)
+  }
+  let _ = unknown
+  if best < 0L { None } else { Some(best) }
+}
+
+///| The next output (sends and events) in order.
+pub fn IrohEndpoint::poll_output(self : IrohEndpoint) -> Option[Output] {
+  self.out.pop()
+}
+
+///| Packet counters.
+pub fn IrohEndpoint::stats(self : IrohEndpoint) -> Stats {
+  self.stats
+}

@@ -1,0 +1,190 @@
+# `iroh_endpoint` — Sans-IO iroh-style P2P endpoint
+
+A pure Pion, I/O-free peer-to-peer endpoint in the shape of [iroh](https://github.com/n0-computer/iroh)'s
+`Endpoint` and magicsock: an Ed25519 endpoint id, QUIC connections authenticated by self-signed
+Ed25519 certificates in both directions, one UDP socket shared by QUIC, Disco and STUN, any number
+of relays, Disco hole punching with an upgrade from the relay to the best direct UDP path, QUIC
+connection migration, NAT rebinding and network-change recovery, address discovery glue (mDNS, a
+Mainline DHT announcement, port mapping) and a source-routed circuit mesh router. No `World`, no
+sockets, no clocks: the caller moves datagrams and passes a monotonic microsecond clock. Native and
+Wasm32 give byte-identical results.
+
+Built on the in-repo `quic` (connections and the accepting `QuicEndpoint`), `tls13` (X25519MLKEM768
+first, X25519 as fallback; Ed25519 certificates and client identities), `crypto_accel` (Ed25519,
+AES-GCM), `disco` (envelopes and per-peer path selection), `stun`, `iroh_relay` (relay client
+events), `netaddr`, `asn1`, `mdns`, `mainline_dht` and `portmapper`.
+
+## About the TLS identity
+
+iroh 1.x authenticates endpoints with RFC 7250 raw public keys and no longer uses Disco (it moved
+NAT traversal into multipath QUIC). This package follows the earlier iroh design (0.2x / 0.3x
+magicsock): a self-signed X.509 v3 Ed25519 certificate whose key is the endpoint id, verified in
+both directions, and Disco over the shared socket. `tls13` has no raw public key support, so the
+handshake does not interoperate with iroh 1.x; it does with any QUIC stack that accepts the
+certificate (the interop below runs Rust `noq` with a custom verifier).
+
+## Endpoint
+
+```pion
+import "iroh_endpoint"
+
+let key = iroh_endpoint::SecretKey::from_seed(seed32)?            // 32 bytes from the OS CSPRNG
+let cfg = iroh_endpoint::EndpointConfig::{
+  ..iroh_endpoint::EndpointConfig::new(key, ["my-alpn/1"]),
+  relay_url: Some("https://relay.example./"),
+}
+let ep = iroh_endpoint::IrohEndpoint::new(cfg, entropy)?          // entropy: dyn quic::EntropySource
+ep.set_local_addrs(now_us, [bound_addr])
+
+let h = ep.connect(now_us, peer_addr, "my-alpn/1")?               // EndpointAddr: id, relay, addrs
+ep.handle_udp(now_us, src, ecn_bits, datagram)                    // every datagram on the socket
+ep.handle_relay(now_us, relay_url, relay_client_event)            // iroh_relay::ClientEvent
+ep.handle_timeout(now_us)                                         // at ep.next_timeout_us()
+while true {
+  match ep.poll_output() {
+    Some(iroh_endpoint::Output::Udp(dst, ecn, data)) => udp_send(dst, ecn, data)
+    Some(iroh_endpoint::Output::Relay(url, dst, ecn, data)) => relay_client(url).send_datagrams(...)
+    Some(iroh_endpoint::Output::Event(e)) => handle(e)            // Connected, StreamData, Datagram, ...
+    None => break
+  }
+}
+let s = ep.open_stream(h, true)?
+let _ = ep.write_stream(h, s, data, true)?
+ep.flush(now_us)                                                  // after queuing application data
+```
+
+- **Identity**: `SecretKey` (seed, public key, strict Ed25519 signatures through `crypto_accel`,
+  the X25519 scalar Disco uses), `endpoint_id_to_x25519` (`VerifyingKey::to_montgomery`) and the
+  `<base32-dnssec>.iroh.invalid` name iroh gives an endpoint id in TLS.
+- **Certificates**: `self_signed_certificate` (X.509 v3, Ed25519 key and signature, SAN with the
+  endpoint name, critical KeyUsage `digitalSignature`, deterministic per key) and
+  `verify_certificate`: exactly one certificate, Ed25519 key and both signature algorithms without
+  parameters, a valid point, a self-signature that verifies with that key, the dialed endpoint id,
+  and the validity period when a clock is configured. Every other certificate is refused
+  (`Empty`, `Intermediates`, `Malformed`, `NotEd25519`, `InvalidKey`, `BadSignature`,
+  `WrongEndpoint`, `Expired`). Both sides check: a dialing client verifies the server, and the
+  accepting side requires and verifies a client certificate (mutual TLS).
+- **Key exchange**: `X25519MLKEM768` first, `X25519` available; `post_quantum: false` offers
+  X25519 only. `handshake_group(handle)` reports the result.
+- **One socket**: `classify` sorts a datagram without allocating — Disco (the `TS💬` magic and a
+  full envelope header) first, because its `T` has the QUIC fixed bit; QUIC by its first byte;
+  STUN by RFC 8489 (zero top bits, magic cookie `0x2112A442`, exact 4-aligned length). QUIC
+  datagrams for our dialed connections are routed by their 8-byte destination connection ID, all
+  others go to the accepting `quic::QuicEndpoint`. Source address and ECN bits reach QUIC.
+- **Paths**: QUIC sees real transport paths. A UDP path is the socket generation and the remote IP
+  and port (so QUIC address tokens bind to the IP); a relay path is the relay and the peer id.
+  A dial starts on the peer's best known path — the Disco-validated direct address, else its
+  relay, else its first direct address.
+- **Disco**: one `disco::PeerPathState` per peer. Envelopes are NaCl boxes between the X25519
+  forms of the two endpoint ids, so an envelope authenticates its claimed sender; relayed
+  envelopes must also come from that sender. Pings, pongs and CallMeMaybe (honoured only through
+  a relay) validate direct addresses. When Disco selects a direct path the dialing side migrates
+  its connections (RFC 9000 §9; the accepting side follows); when the direct path stops answering
+  Disco selects the relay again and the client migrates back.
+- **Network changes**: `on_network_change` starts a new socket generation, resets Disco probing
+  (dropping in-flight pings), runs a STUN round and moves dialed connections on a direct path to
+  the new local path. NAT rebinding needs nothing: the accepting side follows the new source.
+- **Discovery**: `add_peer_addr(addr, source)` keeps each source's addresses apart (an mDNS expiry,
+  `remove_peer_addrs`, keeps the addresses the application gave). `endpoint_addr_from_mdns` /
+  `endpoint_addr_to_mdns` convert `mdns` records; `announcement_item` signs a BEP 44 mutable
+  item (salt `iroh`, the endpoint key) for `mainline_dht` and `endpoint_addr_from_item` verifies
+  one; `handle_portmap` turns a `portmapper` external address into a local candidate. STUN servers
+  in the configuration give the reflexive address. `addr()` and `Event::LocalAddrs` give what to
+  announce.
+
+## Circuit mesh router
+
+`CircuitRouter` is a sans-IO source-routed mesh over authenticated neighbor links: a bounded
+discovery flood (each `(origin, request)` is forwarded once per shorter prefix, a target answers at
+most twice), offers that walk the path back, data that follows the source route in each frame,
+`Broken` reports, once-a-second probes of active routes, a primary and a backup route per target,
+promotion of a verified faster backup only after three slow probe replies of the primary, unreachable
+backoff from 3 s doubling to 60 s, idle expiry and transit roles. `circuit_id` names a path
+independently of its direction; the empty path names the bootstrap circuit. `CircuitTable` is the
+address table of a QUIC custom transport over the router (`scope || peer || circuit`, 96 bytes): the
+preferred circuit or, while a peer has no route, the bootstrap address is selectable; a backup stays
+valid; only a circuit dropped from the routes is withdrawn, and a withdrawn circuit is never selectable
+again. `encode_route_frame` / `decode_route_frame` is the wire codec; it refuses oversized paths and
+packets before allocating them.
+
+## Limits
+
+Every table a remote peer can grow is bounded (`Limits`): peers (1024) and peers known only from
+unsolicited Disco messages (64, expired after 60 s of silence), direct addresses per peer (16),
+connections (1024), accepted handshakes in progress (128; more are closed with `CONNECTION_CLOSE`),
+relays (16) and their URL length (512), STUN transactions (8), queued outputs (65536; extra sends
+are dropped and counted, events never are) and Disco messages from senders we did not add (64 per second, every message,
+also after the first ping created state: each costs a box open and may cost a pong). Malformed input of any kind is counted and dropped,
+never a panic. No top-level state is mutable: every value is `Send` (`thread_smoke`).
+
+## Tests
+
+79 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
+
+- `key_test.pion`: public keys, X25519 scalars, Montgomery forms and signatures of three seeds
+  produced by `ed25519-dalek` 2.2; the `iroh::tls::name` snapshot and round trip; refused names,
+  ids and seeds; malleated and non-canonical signatures.
+- `cert_test.pion`: certificate structure and determinism, and every refusal (wrong endpoint,
+  chains, every prefix, tampered TBS and signature, a signature of another key, Ed448 key and
+  algorithms, mismatched algorithms, an off-curve key, validity).
+- `demux_test.pion`: the three protocols, their edge cases, and agreement with `disco` / `stun`
+  predicates on 3,000 random and planted datagrams.
+- `discovery_test.pion`: announcements (round trip, every prefix and bit flip, size limits), DHT
+  items (signature, tampered value, swapped key), mDNS records and port-mapping events.
+- `routing_test.pion`: the reference suite of the circuit router (19 scenarios: neighbor replay
+  and revocation, detaching, transit roles, requested circuits, chain discovery, circuit identity,
+  wire limits, scope and sender checks, cycles, broken links, idle expiry, sustained-slow
+  promotion, candidate validation without backoff, latency spikes, delayed probes, probe cadence,
+  idle routers, clique discovery, offer caps, exponential backoff, link flapping, cold bridges,
+  bridge wake-up, dead direct routes), the circuit table (selectable / routed / withdrawn, backups,
+  bootstrap) and its address checks.
+- `endpoint_test.pion`: a simulated network (relay by endpoint id, UDP with NAT mappings and
+  blackholes, virtual clock): relay-only and direct-only dials, post-quantum and classic groups,
+  Relay -> Direct upgrade with QUIC migration, relay-only Disco, fallback to the relay and back,
+  NAT rebinding, network change, wrong certificate, unknown ALPN, close, announcements, discovery
+  sources, port mapping, two concurrent dials, dialing by id with registered addresses.
+- `security_test.pion`: forged and invalid Disco senders, unknown-sender caps and rate limits
+  (also for a sender that already has state from its own pings: no pong per flooded ping),
+  addresses shared by two sources and repeated addresses against the per-peer cap,
+  CallMeMaybe only through the relay and bounded, relay source mismatch, address / relay / peer /
+  connection / pending-handshake caps, STUN transaction, source and replay checks, 2,000 garbage
+  datagrams on the socket and the relay, the output queue bound.
+
+`wasm_smoke` runs two full sessions and a router chain and prints their transcripts;
+`sh wasm_smoke/four_modes.sh` checks native/wasm32 × debug/release print the same bytes.
+`thread_smoke` shares ids, certificates and route frames with 8 threads that each run their own
+sessions and must reproduce the main thread's transcripts.
+
+## Real-network interop
+
+`sh interop/run.sh` (needs `pionc` and `cargo`) runs each Pion endpoint as a process driven over
+stdin/stdout by a Rust harness that owns its real UDP socket on 127.0.0.1 and its WebSocket to a
+real `iroh-relay` 1.5.0 server started in-process:
+
+- `pion-pion`: both endpoints authenticate to the relay (challenge and `ClientAuth`), dial through
+  the relay with UDP blocked, echo a stream and DATAGRAMs; UDP opens and Disco upgrades the
+  connection to the direct path (8 MiB echoed, no bulk data through the relay); the dialing
+  socket moves without telling the endpoint (NAT rebinding: the accepting side follows); a network
+  change; UDP dies (fallback to the relay) and returns (direct again).
+- `pion-noq` / `noq-pion`: a Pion endpoint dials Rust `noq` 1.7 and `noq` dials a Pion endpoint,
+  with rcgen Ed25519 certificates verified by a custom verifier on the Rust side, mutual
+  authentication and X25519MLKEM768 (noq's `ring-ml-kem`); 4 MiB stream and DATAGRAM echoes.
+
+## Benchmark
+
+`python3 bench/bench_compare.py`: Pion `--release` against Rust `--release` (fat LTO), 1 warmup and
+9 strictly alternating rounds, identical stdout SHA-256 required. See
+[`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v010) for the numbers. The Rust side runs the
+same classification rules (`demux`), two `noq-proto` 1.7 endpoints in memory with rustls, the same
+Ed25519 certificates and X25519MLKEM768 and a server-side migration from the relay-side address
+(`endpoint`), and a Rust implementation of the same router (`mesh`, `bench/rust/src/router.rs`,
+whose output equals the Pion router's bit for bit).
+
+## Scope
+
+- No RFC 7250 raw public keys (see above), no QUIC multipath, no QUIC address discovery (QAD), no
+  0-RTT.
+- Disco only, no Tailscale peer relays (Geneve) or path MTU probing.
+- The relay connection itself (HTTP upgrade, WebSocket, `RelayClient`) is the host's: the endpoint
+  consumes `iroh_relay::ClientEvent`s and asks for sends.
+- STUN is a client for reflexive addresses; the endpoint answers no STUN requests.
