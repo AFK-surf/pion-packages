@@ -1,9 +1,25 @@
 ///| Streaming RFC 8878 encoder: one frame of unknown size, compressed as it is written,
-///| keeping a sliding window of history across blocks.
+///| keeping a sliding window of history so matches reach back across writes and blocks.
+///|
+///| Written bytes go into a history buffer; every full block (128 KiB, or the window if
+///| smaller) is compressed at once, `flush` compresses what is left, and `finish` ends the
+///| frame with a last block and the optional checksum. Memory is bounded by the window.
 
 ///|
 pub struct ZstdStreamEncoder {
   priv level : Int
+  priv with_checksum : Bool
+  priv p : Params
+  priv window : Int
+  priv max_blk : Int
+  priv core : EncCore
+  priv xxh : Xxh64
+  // `hist[frame_lo..pend)` is history, `hist[pend..hist_len)` written but not compressed.
+  priv mut hist : Bytes
+  priv mut hist_len : Int
+  priv mut pend : Int
+  priv mut frame_lo : Int
+  priv mut started : Bool
 }
 
 ///| An encoder at `level` (0..=9) with a 1 MiB window.
@@ -11,43 +27,189 @@ pub fn ZstdStreamEncoder::new(
   level : Int,
   with_checksum : Bool,
 ) -> Result[ZstdStreamEncoder, ZstdError] {
-  let _ = with_checksum
-  Err(ZstdError::InvalidLevel(level))
+  ZstdStreamEncoder::with_window_log(level, with_checksum, 20)
 }
 
-///| An encoder at `level` with a window of `1 << window_log` bytes (10..=23).
+///| An encoder at `level` (0..=9) with a window of `1 << window_log` bytes (10..=23; decoders
+///| with the default limits accept up to 23).
 pub fn ZstdStreamEncoder::with_window_log(
   level : Int,
   with_checksum : Bool,
   window_log : Int,
 ) -> Result[ZstdStreamEncoder, ZstdError] {
-  let _ = (with_checksum, window_log)
-  Err(ZstdError::InvalidLevel(level))
+  if level < 0 || level > 9 {
+    return Err(ZstdError::InvalidLevel(level))
+  }
+  if window_log < 10 || window_log > 23 {
+    return Err(ZstdError::InvalidFrameHeader("window_log must be within 10..=23"))
+  }
+  let base = params_for(level, -1L)
+  let p = Params::{
+    strategy: base.strategy,
+    window_log: window_log,
+    hash_log: base.hash_log.min(window_log + 1),
+    small_log: base.small_log.min(window_log + 1),
+    min_match: base.min_match,
+    attempts: base.attempts,
+  }
+  let window = 1 << window_log
+  let max_blk = window.min(max_block_size_limit)
+  Ok(ZstdStreamEncoder::{
+    level: level,
+    with_checksum: with_checksum,
+    p: p,
+    window: window,
+    max_blk: max_blk,
+    core: EncCore::new(),
+    xxh: Xxh64::new(0UL),
+    hist: Bytes::new(0),
+    hist_len: 0,
+    pend: 0,
+    frame_lo: 0,
+    started: false,
+  })
 }
 
-///| Take `chunk` and return the compressed bytes ready so far.
+///| History plus room to slide into: one window more, or two blocks if that is larger.
+fn ZstdStreamEncoder::capacity(self : ZstdStreamEncoder) -> Int {
+  let room = if self.window > 2 * self.max_blk { self.window } else { 2 * self.max_blk }
+  self.window + room + 32
+}
+
+///| Begin a frame: header, fresh tables and history.
+fn ZstdStreamEncoder::begin(self : ZstdStreamEncoder, out : ByteVec) -> Unit {
+  out.push_u32_le(zstd_magic)
+  out.push_byte((if self.with_checksum { 4 } else { 0 }).to_byte())
+  out.push_byte(((self.p.window_log - 10) << 3).to_byte())
+  let cap = self.capacity()
+  if self.hist.length() < cap {
+    self.hist = Bytes::new(cap)
+  }
+  self.hist_len = 0
+  self.pend = 0
+  self.frame_lo = 0
+  self.core.start_frame(self.p, self.max_blk)
+  self.core.t.new_epoch(cap)
+  self.xxh.reset()
+  self.started = true
+}
+
+///| Drop history older than the window: move the rest down, and the match tables with it.
+fn ZstdStreamEncoder::slide(self : ZstdStreamEncoder) -> Unit {
+  let keep_from = if self.pend - self.window > self.frame_lo {
+    self.pend - self.window
+  } else {
+    self.frame_lo
+  }
+  if keep_from <= 0 {
+    return
+  }
+  let n = self.hist_len - keep_from
+  self.hist.blit_to(self.hist, keep_from, 0, n)
+  self.hist_len = n
+  self.pend = self.pend - keep_from
+  self.frame_lo = 0
+  let t = self.core.t
+  if t.base.to_int64() + keep_from.to_int64() + t.span.to_int64() > 1073741823L {
+    // Positions would run out of range: start the tables over (history matches are lost).
+    t.new_epoch(t.span)
+  } else {
+    t.base = t.base + keep_from
+    t.next_insert = if t.next_insert > keep_from { t.next_insert - keep_from } else { 0 }
+  }
+}
+
+///| Compress pending input as one block.
+fn ZstdStreamEncoder::block(self : ZstdStreamEncoder, last : Bool, out : ByteVec) -> Unit {
+  let len = self.hist_len - self.pend
+  emit_block(
+    self.core,
+    self.hist,
+    self.frame_lo,
+    self.pend,
+    len,
+    self.window,
+    self.p,
+    last,
+    out,
+  )
+  self.pend = self.hist_len
+}
+
+///| Take `chunk` and return the compressed bytes ready so far (whole blocks; possibly none).
 pub fn ZstdStreamEncoder::write(
   self : ZstdStreamEncoder,
   chunk : Bytes,
 ) -> Result[Bytes, ZstdError] {
-  let _ = (self, chunk)
-  Err(ZstdError::InvalidLevel(0))
+  let out = ByteVec::new(64)
+  let n = chunk.length()
+  if n == 0 {
+    return Ok(Bytes::new(0))
+  }
+  if !self.started {
+    self.begin(out)
+  }
+  self.xxh.update(chunk, 0, n)
+  let cap = self.hist.length()
+  let mut at = 0
+  while at < n {
+    if self.hist_len >= cap - 32 {
+      self.slide()
+    }
+    let room = cap - 32 - self.hist_len
+    let pending = self.hist_len - self.pend
+    let mut take = n - at
+    if take > room {
+      take = room
+    }
+    if take > self.max_blk - pending {
+      take = self.max_blk - pending
+    }
+    chunk.blit_to(self.hist, at, self.hist_len, take)
+    self.hist_len = self.hist_len + take
+    at = at + take
+    if self.hist_len - self.pend == self.max_blk {
+      self.block(false, out)
+      if self.hist_len + self.max_blk + 32 > cap {
+        self.slide()
+      }
+    }
+  }
+  Ok(out.to_bytes())
 }
 
-///| Compress everything written so far, so a decoder can produce all of it now.
+///| Compress everything written so far, so a decoder can produce all of it now. Returns the
+///| bytes to send (empty when nothing was pending).
 pub fn ZstdStreamEncoder::flush(self : ZstdStreamEncoder) -> Result[Bytes, ZstdError] {
-  let _ = self
-  Err(ZstdError::InvalidLevel(0))
+  if !self.started || self.hist_len == self.pend {
+    return Ok(Bytes::new(0))
+  }
+  let out = ByteVec::new(self.hist_len - self.pend + 64)
+  self.block(false, out)
+  if self.hist_len + self.max_blk + 32 > self.hist.length() {
+    self.slide()
+  }
+  Ok(out.to_bytes())
 }
 
-///| End the frame. The encoder then starts a new frame on the next write.
+///| End the frame: the last block and, if asked for, the content checksum. The next `write`
+///| starts a new frame.
 pub fn ZstdStreamEncoder::finish(self : ZstdStreamEncoder) -> Result[Bytes, ZstdError] {
-  let _ = self
-  Err(ZstdError::InvalidLevel(0))
+  let out = ByteVec::new(self.hist_len - self.pend + 64)
+  if !self.started {
+    self.begin(out)
+  }
+  self.block(true, out)
+  if self.with_checksum {
+    out.push_u32_le((self.xxh.digest() & 0xFFFFFFFFUL).to_int().to_uint())
+  }
+  self.started = false
+  self.hist_len = 0
+  self.pend = 0
+  Ok(out.to_bytes())
 }
 
 ///| Bytes the encoder holds allocated for history, buffered input and tables.
 pub fn ZstdStreamEncoder::retained_bytes(self : ZstdStreamEncoder) -> Int {
-  let _ = self
-  0
+  self.hist.length() + self.core.retained_bytes()
 }
