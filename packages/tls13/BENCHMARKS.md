@@ -2,7 +2,7 @@
 
 ## v0.6.0: TlsServer, native kernels, against rustls
 
-Run 2026-12-14 with `CPU=6 ROUNDS=9 sh packages/tls13/bench/run_bench.sh` binaries on station
+Run 2026-12-14 with the `CPU=6 ROUNDS=9 sh packages/tls13/bench/run_bench.sh` binaries on
 hardware: AMD Ryzen 7 PRO 8845HS, Linux 6.12 x86_64, one pinned logical CPU, shared host (load
 average 10–13 during the run). Pion `835e38ca` (`pionc 0.1.0 amd64_sysv, abi pionc-v0.42`)
 `--release`; rustls 0.23.49 with aws-lc-rs, rustc 1.100.0 `--release` (thin LTO); Go 1.24.4.
