@@ -162,6 +162,8 @@ PACKAGE_META = {
               ["http2", "h2", "hpack", "frame", "rfc9113", "stream", "flow-control", "协议"]),
     "http3": ("web-net", "Sans-IO HTTP/3 client, static QPACK, Extended CONNECT and RFC 9297 Capsule core (RFC 9114/9204/9220/9297)",
               ["http3", "h3", "qpack", "capsule", "rfc9114", "rfc9204", "rfc9220", "rfc9297", "sans-io", "协议"]),
+    "http_client": ("web-net", "Sans-IO HTTP client: per-origin pool, HTTP/1.1 keep-alive, HTTP/2 multiplexing with GOAWAY/RST, redirects",
+                    ["http-client", "connection-pool", "keep-alive", "http2", "multiplexing", "redirect", "goaway", "sans-io", "客户端"]),
     "http_cache": ("web-net", "RFC 9111 HTTP cache policy engine, conditional requests and bounded LRU store",
                    ["http-cache", "cache-control", "etag", "vary", "lru", "rfc9111", "缓存"]),
     "huffman": ("web-net", "RFC 7541 static Huffman codec (#verify pure static table, 0 externals) shared by http2 and http3",

@@ -190,7 +190,61 @@ Verified via `sh packages/zstd/bench/run_bench.sh` across 8 deterministic corpor
   multi-frame: 4
 ```
 
-## Head-to-Head Benchmarks (`Linux x86_64`, `warmup=1`, `rounds=9`)
+## `v0.2.1`: head-to-head against C `libzstd` (idle host)
+
+C `libzstd` is the baseline: it is what the Rust `zstd` crate (and so a Rust application shell) links.
+Pure safe Rust `ruzstd 0.9.0` is listed second. Measured with `bench_compare.py` on an idle 12-vCPU
+`Intel Xeon @ 2.20GHz` Linux x86_64 VM (load average 0.5–1.3 for the whole run), `warmup=1`,
+`rounds=9`, strictly interleaved, stdout SHA-256 identical for every implementation and round;
+`pionc` built from `AFK-surf/pion@974cc451`, Rust 1.100 `--release`, `libzstd 1.5.7` through
+`zstd 0.13.3`. Same corpora and commands as `bench/run_bench.sh` (decompression inputs are
+official `zstd -3` frames). Throughput from the medians:
+
+| Workload | `pion_zstd` v0.2.1 | v0.2.0 | C `libzstd` | `ruzstd` | **Pion / libzstd** | Pion / ruzstd |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Decompress, Web (1 MiB × 200) | 853.0 MB/s | 848.9 MB/s | 1316.6 MB/s | 396.0 MB/s | **0.65x** | 2.15x |
+| Streaming decompress, Web (64 KiB pieces) | 638.1 MB/s | 635.6 MB/s | 1296.4 MB/s | 418.9 MB/s | **0.49x** | 1.52x |
+| Compress L3, Web (1 MiB × 50) | 308.3 MB/s | 307.4 MB/s | 561.8 MB/s | — | **0.55x** | — |
+| Streaming compress L3, Web (64 KiB writes) | 277.4 MB/s | 276.5 MB/s | 520.8 MB/s | — | **0.53x** | — |
+| Compress fastest, Web (Pion L1 / libzstd L1 / ruzstd Fastest) | 348.6 MB/s | 347.1 MB/s | 710.0 MB/s | 84.4 MB/s | **0.49x** | 4.13x |
+| Decompress, binary log (1 MiB × 200) | 416.2 MB/s | 402.3 MB/s | 757.7 MB/s | 182.9 MB/s | **0.55x** | 2.28x |
+| Streaming decompress, binary log | 346.5 MB/s | 339.8 MB/s | 755.1 MB/s | 189.0 MB/s | **0.46x** | 1.83x |
+| Compress L3, binary log | 101.5 MB/s | 102.8 MB/s | 214.1 MB/s | — | **0.47x** | — |
+| Streaming compress L3, binary log | 97.0 MB/s | 97.1 MB/s | 205.4 MB/s | — | **0.47x** | — |
+| Compress fastest, binary log | 138.4 MB/s | 138.6 MB/s | 318.8 MB/s | 55.4 MB/s | **0.43x** | 2.50x |
+
+Pion is behind C `libzstd` on every workload: 0.43–0.55x compressing, 0.55–0.65x one-shot and
+0.46–0.49x streaming decompressing (at the same compression ratio as `zstd -3`; output bytes are
+unchanged from v0.2.0). It is 1.5–4.1x faster than `ruzstd`.
+
+**What v0.2.1 changed.** The 4-stream Huffman literal decoder now runs the streams as two
+interleaved pairs instead of four at once: four bit readers (12 live 64-bit values plus table,
+output and bound pointers) did not fit the register file, and every symbol paid for spills. The
+pair loop keeps everything in registers. Instruction counts (`valgrind --tool=callgrind`, one
+decompression of the 1 MiB binary log): Huffman literal decoding 4.51 M → 2.91 M instructions
+(−35%), the whole decompression 22.0 M → 20.4 M (−7.3%); Web 10.06 M → 9.95 M. Wall clock above:
++3.5% one-shot and +2.0% streaming on the binary log, within noise on Web; compression is
+unchanged. Output, errors and limits are unchanged (34 / 34 unit tests, `audit` with 1,116
+cross-checks, 6,000-stream fuzz and 25 / 25 injected bugs caught, 4-mode `wasm_smoke` hash as
+below).
+
+**Where the remaining gap is.** Not in the algorithms: the match finder, sequence coder and
+decoder follow `libzstd`'s (double-fast with overlapped table probes, 4-stream Huffman, FSE state
+tables baked per block, 16-byte wild copies). Per-function instruction counts against `libzstd`
+(callgrind, same inputs): the level-3 match finder (`dfast_probe_flat` + `find_dfast` +
+`SeqStore::push` + `count_match`) runs about 38 M instructions per MiB of the binary log against
+17 M in `ZSTD_compressBlock_doubleFast`; sequence encoding about 15 M against 7 M
+(`ZSTD_encodeSequences_bmi2` + `ZSTD_seqToCodes`); sequence decode + execute 14.7 M against 7.5 M
+(`ZSTD_decompressSequences_bmi2`); Huffman decoding 2.9 M against 1.5 M (an unsymbolized function in the
+`libzstd` build, by its size the hand-written x86-64 assembly Huffman loop). That is about 2x the instructions for the same work. The
+difference is code generation: `libzstd` is compiled with BMI2 (`shlx` / `shrx` variable shifts
+without the `cl` register, used throughout its bit readers and writers), 16-byte SSE copies, and
+a register allocator that keeps the double-fast probe loop (17 live values) out of memory; the
+`pionc` back end emits `mov`/`shl %cl` pairs for each variable shift, two 8-byte moves per wild
+copy, and spills in the probe loop. Closing it needs back-end work (shift selection, wider
+copies), not changes in this package.
+
+## `v0.2.0` Head-to-Head Benchmarks (`Linux x86_64`, `warmup=1`, `rounds=9`, loaded host)
 
 Run via `sh packages/zstd/bench/run_bench.sh` (`ROUNDS=9`) using `scripts/bench_compare.py`: whole-process timing, strictly interleaved rounds, stdout SHA-256 verified identical across all implementations and rounds. References: pure safe Rust [`ruzstd`](https://crates.io/crates/ruzstd) `0.9.0` and C `libzstd 1.5.7` through the Rust [`zstd`](https://crates.io/crates/zstd) crate `0.13.3`, both `--release`; Pion `pionc 0.1.0` (`AFK-surf/pion@835e38ca`) `--release`. Streaming decoders take 64 KiB input pieces and hand out at most 64 KiB per call; streaming encoders take 64 KiB writes. Decompression inputs are official `zstd -3` frames. The host had other concurrent load (load average about 20–30 on 16 cores): absolute numbers are low, the interleaved ratios are the comparison.
 

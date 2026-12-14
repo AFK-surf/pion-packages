@@ -314,6 +314,8 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `http2` | v0.1.1 HPACK 头块流解码（100,000 块，Huffman + 动态表，Linux x86_64） | 3,445,400 B | **167.889 ms** (20.52 MB/s) | 219.293 ms (`rust_h2_0.4.20`) / 428.630 ms (`go_x_net_v0.62`) | **1.31x** (vs Rust) · **2.55x** (vs Go) | — | — |
 | `http2` | v0.1.1 HPACK 批量编码（100,000 块，Huffman ON + 动态表，Linux x86_64） | 28,562,500 B | **118.212 ms** (241.62 MB/s) | 126.790 ms (`rust_h2_0.4.20`) / 182.881 ms (`go_x_net_v0.62`) | **1.07x** (vs Rust) · **1.55x** (vs Go) | — | — |
 | `http2` | v0.1.1 混合 HTTP/2 帧引擎（200,000 帧：解帧 + CONTINUATION + HPACK，Linux x86_64） | 5,689,500 B | **137.648 ms** (41.33 MB/s) | 144.096 ms (`rust_h2_0.4.20`) / 358.146 ms (`go_x_net_v0.62`) | **1.05x** (vs Rust) · **2.60x** (vs Go) | — | — |
+| `http_client` | v0.1.0 H1 keep-alive 池化往返 100,000 次（客户端 + 进程内服务端走内存，空闲 Linux x86_64） | 100,000 ops | **358.166 ms** (3,582 ns/op) | 622.903 ms (`rust_hyper` 1.13.1 + `hyper-util` 0.1.22) | **1.74x** | 4.88 MiB | **3.38 MiB** |
+| `http_client` | v0.1.0 H2 100 并发流多路复用 100,000 次（同上） | 100,000 ops | **593.741 ms** (5,937 ns/op) | 1111.408 ms (`rust_hyper` / `h2 0.4.21`) | **1.87x** | **3.00 MiB** | 4.50 MiB |
 | `jsonschema` | v0.1.1 W1 MCP 工具调用批量校验（含启动 + 解析 + 编译，Linux x86_64） | 50,000 ops | **48.277 ms** | 73.090 ms (`rust_jsonschema_0.29.1`) | **1.51x** | — | — |
 | `jsonschema` | v0.1.1 W2 清单 / 工作流批量校验（含启动 + 解析 + 编译，Linux x86_64） | 20,000 ops | **65.148 ms** | 88.548 ms (`rust_jsonschema_0.29.1`) | **1.36x** | — | — |
 | `jsonschema` | v0.1.1 W3 编译 + 校验 E2E（Linux x86_64） | 2,000 schemas | **71.239 ms** | 90.666 ms (`rust_jsonschema_0.29.1`) | **1.27x** | — | — |
@@ -465,10 +467,10 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `unicode_segment` | v0.1.1 技术文档与密集标点 / 数字 / 缩写语料 30,800 B × 40 轮，每轮四遍（Linux x86_64） | 4,928,000 B | **18.473 ms** (266.77 MB/s) | 60.418 ms (`rust_segment` `unicode-segmentation 1.12.0`) | **3.27x** | — | — |
 | `unicode_linebreak` | v0.1.2（计时为 v0.1.1 实测）多语种 Web / 新闻排版语料 41,916 B × 200 轮 `line_breaks`（Linux x86_64） | 8,383,200 B | 53.230 ms (157.49 MB/s) | **46.286 ms** (`rust_icu_segmenter` `2.4.0`) | 0.87x | 2.30 MiB | **2.12 MiB** |
 | `unicode_linebreak` | v0.1.2（计时为 v0.1.1 实测）技术文档语料（密集数字 / 货币 / 标点）43,600 B × 200 轮 `line_breaks`（Linux x86_64） | 8,720,000 B | 65.854 ms (132.41 MB/s) | **58.761 ms** (`rust_icu_segmenter` `2.4.0`) | 0.89x | 2.30 MiB | **2.14 MiB** |
-| `zstd` | v0.2.0 Web HTML / CSS / JS / JSON 1 MiB × 200 解压（官方 `zstd -3` 帧，Linux x86_64） | 209,715,200 B | **147.583 ms** (1420.99 MB/s) | 313.219 ms (`ruzstd 0.9.0`，C `libzstd 1.5.7` 为 110.026 ms) | **2.12x** | **4.16 MiB** | 9.46 MiB |
-| `zstd` | v0.2.0 Web HTML / CSS / JS / JSON 1 MiB × 50 L3 压缩（Linux x86_64） | 52,428,800 B | 236.882 ms (221.33 MB/s) | **132.010 ms** (`rust_zstd` C `libzstd 1.5.7`) | 0.56x | — | — |
-| `zstd` | v0.2.0 结构化二进制日志 1 MiB × 200 解压（官方 `zstd -3` 帧，Linux x86_64） | 209,715,200 B | **274.543 ms** (763.87 MB/s) | 631.366 ms (`ruzstd 0.9.0`，C `libzstd 1.5.7` 为 210.389 ms) | **2.30x** | — | — |
-| `zstd` | v0.2.0 结构化二进制日志 1 MiB × 50 L3 压缩（Linux x86_64） | 52,428,800 B | 364.960 ms (143.66 MB/s) | **170.614 ms** (`rust_zstd` C `libzstd 1.5.7`) | 0.47x | — | — |
+| `zstd` | v0.2.1 Web HTML / CSS / JS / JSON 1 MiB × 200 解压（官方 `zstd -3` 帧，空闲 Linux x86_64） | 209,715,200 B | 245.846 ms (853.03 MB/s) | **159.280 ms** (C `libzstd 1.5.7`；`ruzstd 0.9.0` 为 529.607 ms，Pion 2.15x) | 0.65x | **4.08 MiB** | 5.95 MiB |
+| `zstd` | v0.2.1 Web HTML / CSS / JS / JSON 1 MiB × 50 L3 压缩（空闲 Linux x86_64） | 52,428,800 B | 170.072 ms (308.27 MB/s) | **93.328 ms** (C `libzstd 1.5.7`) | 0.55x | 6.67 MiB | **5.36 MiB** |
+| `zstd` | v0.2.1 结构化二进制日志 1 MiB × 200 解压（官方 `zstd -3` 帧，空闲 Linux x86_64） | 209,715,200 B | 503.914 ms (416.17 MB/s) | **276.761 ms** (C `libzstd 1.5.7`；`ruzstd 0.9.0` 为 1146.685 ms，Pion 2.28x) | 0.55x | **4.31 MiB** | 6.21 MiB |
+| `zstd` | v0.2.1 结构化二进制日志 1 MiB × 50 L3 压缩（空闲 Linux x86_64） | 52,428,800 B | 516.725 ms (101.46 MB/s) | **244.927 ms** (C `libzstd 1.5.7`) | 0.47x | 6.99 MiB | **5.55 MiB** |
 
 ## `v0.1.1` 九包性能优化清零
 
@@ -2831,6 +2833,57 @@ Single-certificate extension cliff (`N = 64,000` distinct extensions, `1.2 MB` D
 
 红队：19 / 19 单测（复用 `base64` + `crypto`），`audit/` 零改动且 `audit` **36 / 37**（16 / 16 control 全绿；2 P0 + 8 P1 + 11 P2 中仅保留 `p1_sshsig_verify_has_no_trust_anchor`：按已批准方案 `sshsig_verify` 保持 `ssh-keygen -Y check-novalidate` 语义，信任锚校验由 `sshsig_verify_with_key` / `sshsig_verify_allowed` 提供）。落后项：全部 6 项吞吐落后——Go `crypto/*` 使用 ARMv8 加密扩展与域运算汇编，`packages/crypto` 为纯标量可移植 Pion（ECDSA P-256 仅 0.04×，约慢 20–25×）。领先项：峰值 RSS 2.1–2.4 MiB vs Go 10.3–17.1 MiB；`known_hosts` 通配 `("a*" × n) + "b"` 在 `n = 20,000` 仍 0.03–0.05 s，而 Go `knownhosts`（`n = 11` 58.5 s）与 OpenSSH `ssh-keygen -F`（`n = 11` 17.0 s）指数回溯。
 
+### http_client
+
+#### `v0.1.0`：池化 HTTP/1.1 keep-alive 与 HTTP/2 多路复用调度（对 Rust `hyper`）
+
+对照为 Rust `hyper 1.13.1` + `hyper-util 0.1.22`（legacy 池化 `Client`；HTTP/2 下即 `h2 0.4.21`）+ `tokio 1.54.2` 单线程运行时，`--release`（`lto = "thin"`、`codegen-units = 1`）。两边都是「客户端 + 进程内服务端」走内存：Pion 用 `http_client` 驱动基于 `http1` / `http2` 包的服务端，Rust 用 hyper 客户端对 hyper 服务端（`tokio::io::duplex`）；每个响应体为 `ok:<path>`（带 `content-type` 与 `content-length`），stdout 输出请求数、字节数与与完成顺序无关的摘要，两边逐字节一致。`h1`：单连接顺序 keep-alive 往返（并发 1，池化复用）；`h2`：单连接 100 并发流（服务端 `SETTINGS_MAX_CONCURRENT_STREAMS = 100`）。空闲 Linux x86_64 VM（12 vCPU `Intel Xeon @ 2.20GHz`，负载均值 < 2），`pionc` 自 `AFK-surf/pion@974cc451` 自举，`bench_compare.py` `--warmup 1 --rounds 9` 严格交替。脚本：`sh packages/http_client/bench/run_bench.sh`（`N=100000` 复测 ≥ 100 ms 口径）。
+
+| Workload | `pion_http_client` | `rust_hyper` | Speedup | Peak RSS (Pion / Rust) |
+| --- | ---: | ---: | ---: | ---: |
+| H1 keep-alive 池化往返 10,000 次 | 39.237 ms (3,924 ns/op) | 65.144 ms (6,514 ns/op) | **1.66x** | 2.88 / 3.25 MiB |
+| H1 keep-alive 池化往返 100,000 次 | 358.166 ms (3,582 ns/op) | 622.903 ms (6,229 ns/op) | **1.74x** | 4.88 / 3.38 MiB |
+| H2 100 并发流多路复用 10,000 次 | 63.480 ms (6,348 ns/op) | 114.429 ms (11,443 ns/op) | **1.80x** | 2.88 / 4.50 MiB |
+| H2 100 并发流多路复用 100,000 次 | 593.741 ms (5,937 ns/op) | 1111.408 ms (11,114 ns/op) | **1.87x** | 3.00 / 4.50 MiB |
+
+如实说明：10,000 次两项 Pion 运行不足 100 ms，按任务要求列出，另以 100,000 次复测（倍率一致）。两边都包含服务端的工作与各自的调度：Rust 一侧的时间里有 tokio 任务唤醒与 `duplex` 管道，Pion 一侧的驱动循环是同步直调；这是 Rust 应用里 `reqwest` / `hyper` 实际承担的开销，也是本包作为 Sans-IO 状态机省掉的部分，不代表纯协议编解码的倍率（编解码对比见 `http1` / `http2` 段）。H1 100,000 次 Pion 峰值 RSS 高于 hyper（4.88 vs 3.38 MiB），其余三项低于 hyper；Pion 的 RSS 在 10,000 → 300,000 次之间保持平稳（无随请求数增长的状态）。
+
+#### H1 keep-alive pooled round trips (10,000 sequential requests, one connection)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | vs `rust_hyper` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_http_client` | 39.237 | 38.630 | 41.471 | 3923.7 | 2.88 MiB | **1.66x** |
+| `rust_hyper` | 65.144 | 64.568 | 65.476 | 6514.4 | 3.25 MiB | 1.00x (baseline) |
+
+_stdout SHA-256 identical across implementations and rounds: `483530756656142161a5adbd85964ebf6cbd3fb010feb422ad2687b293a82ab0`._
+
+#### H1 keep-alive pooled round trips (100,000)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | vs `rust_hyper` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_http_client` | 358.166 | 357.500 | 361.597 | 3581.7 | 4.88 MiB | **1.74x** |
+| `rust_hyper` | 622.903 | 611.981 | 627.205 | 6229.0 | 3.38 MiB | 1.00x (baseline) |
+
+_stdout SHA-256 identical across implementations and rounds: `aa1b969873c5e702a1031e4d0df2f0a35ef4dbcc702100362a887a464e4414cb`._
+
+#### H2 multiplexed dispatch (10,000 requests, 100 concurrent streams, one connection)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | vs `rust_hyper` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_http_client` | 63.480 | 62.760 | 64.789 | 6348.0 | 2.88 MiB | **1.80x** |
+| `rust_hyper` | 114.429 | 113.415 | 116.101 | 11442.9 | 4.50 MiB | 1.00x (baseline) |
+
+_stdout SHA-256 identical across implementations and rounds: `017bf671187a27d7008d1ff1c1634860007b47a384e12d8f51f1dc3004a226b5`._
+
+#### H2 multiplexed dispatch (100,000)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | vs `rust_hyper` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_http_client` | 593.741 | 591.028 | 596.192 | 5937.4 | 3.00 MiB | **1.87x** |
+| `rust_hyper` | 1111.408 | 1103.190 | 1126.404 | 11114.1 | 4.50 MiB | 1.00x (baseline) |
+
+_stdout SHA-256 identical across implementations and rounds: `e9c13555f858d15bb032e6ea4a169824f8295bf3bb302573de39485b1a1f6b31`._
+
 ### http_cache
 
 参考实现：纯 Rust [`http-cache-semantics`](https://crates.io/crates/http-cache-semantics) `3.0.0`（`--release`），在计时循环外预构建 `http::Request` / `http::Response` 对象以保持严格对等口径。`sh packages/http_cache/bench/run_bench.sh` 在 `Darwin arm64` 上经 `scripts/bench_compare.py`（`warmup=1`、`rounds=5`，严格交替）运行于 12 组真实 YouTube / Twitter(X) / Cloudflare CDN / GitHub API 场景（`3,912 B × 5,000 = 60,000` 次策略 + `Vary` + 条件重验证 + 304 合并评估），双方完整规范决策摘要经 SHA-256 逐字节一致校验（`381d374237a9503d7bf37d00fce5073ac74741213a17cefb98a1264cc44f229e`）。详见 [`packages/http_cache/README.md`](packages/http_cache/README.md)。
@@ -3893,6 +3946,132 @@ stdout 79 B，SHA-256 `15c9425ff0699122e752b8361caabefe61c54c5231ee7211ec7ce2ef9
 红队（独立 Opus，`SIGN-OFF` 于 `b84c35e`）：21 / 21 单测；1 P1 + 4 P2 全部修复（0 P0）。`STRICT=1 sh packages/unicode_linebreak/audit/run_audit.sh` `no open findings`、exit 0：1,114,112 个码点 0 错位（含 6 个标志位）；官方 `LineBreakTest.txt` 16.0.0 16,672 / 16,672（位置与种类）× 4 模；72,217 个输入对独立参考模型与 Rust `icu_segmenter 2.4.0` 0 条未解释分歧；41 种 DoS 炸弹中除文档声明的 d32–d35 外全部线性，Wasm32 `--release` 一致；32 / 32 注入缺陷被门禁捕获。
 
 ### zstd
+
+#### `v0.2.1`：以 C `libzstd` 为主基线（空闲机复测）
+
+C `libzstd 1.5.7`（经 Rust `zstd 0.13.3`，即 Rust 应用实际链接的实现）为主基线，纯安全 Rust `ruzstd 0.9.0` 次之，并列出同机 `v0.2.0` 作前后对照。空闲 Linux x86_64 VM（12 vCPU `Intel Xeon @ 2.20GHz`，全程负载均值 0.5–1.3），`pionc` 自 `AFK-surf/pion@974cc451` 种子自举，Rust 1.100 `--release`，`bench_compare.py` `--warmup 1 --rounds 9` 严格交替，各实现与各轮 stdout SHA-256 一致；语料与命令同 `packages/zstd/bench/run_bench.sh`（解压输入为官方 `zstd 1.5.7 -3` 帧）。
+
+| Workload | `pion_zstd` v0.2.1 | v0.2.0 | C `libzstd` | `ruzstd` | **Pion / libzstd** | Pion / ruzstd |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 解压 Web（1 MiB × 200） | 853.0 MB/s | 848.9 MB/s | 1316.6 MB/s | 396.0 MB/s | **0.65x** | 2.15x |
+| 流式解压 Web（64 KiB 分片） | 638.1 MB/s | 635.6 MB/s | 1296.4 MB/s | 418.9 MB/s | **0.49x** | 1.52x |
+| L3 压缩 Web（1 MiB × 50） | 308.3 MB/s | 307.4 MB/s | 561.8 MB/s | — | **0.55x** | — |
+| 流式 L3 压缩 Web（64 KiB 写入） | 277.4 MB/s | 276.5 MB/s | 520.8 MB/s | — | **0.53x** | — |
+| 最快档压缩 Web（Pion L1 / libzstd L1 / ruzstd Fastest） | 348.6 MB/s | 347.1 MB/s | 710.0 MB/s | 84.4 MB/s | **0.49x** | 4.13x |
+| 解压二进制日志（1 MiB × 200） | 416.2 MB/s | 402.3 MB/s | 757.7 MB/s | 182.9 MB/s | **0.55x** | 2.28x |
+| 流式解压二进制日志 | 346.5 MB/s | 339.8 MB/s | 755.1 MB/s | 189.0 MB/s | **0.46x** | 1.83x |
+| L3 压缩二进制日志 | 101.5 MB/s | 102.8 MB/s | 214.1 MB/s | — | **0.47x** | — |
+| 流式 L3 压缩二进制日志 | 97.0 MB/s | 97.1 MB/s | 205.4 MB/s | — | **0.47x** | — |
+| 最快档压缩二进制日志 | 138.4 MB/s | 138.6 MB/s | 318.8 MB/s | 55.4 MB/s | **0.43x** | 2.50x |
+
+如实说明：Pion 在全部 10 项上落后 C `libzstd`（压缩 0.43–0.55x，一次性解压 0.55–0.65x，流式解压 0.46–0.49x），领先 `ruzstd` 1.5–4.1x。`v0.2.1` 把 4 流 Huffman 字面量解码改为两两交错（4 路位读取器连同表、输出与边界指针超出寄存器堆，每个符号都在溢出 / 重载），callgrind 计：二进制日志 1 MiB 一次解压中 Huffman 解码 4.51 M → 2.91 M 条指令（−35%），整次解压 22.0 M → 20.4 M（−7.3%），Web 10.06 M → 9.95 M；墙钟二进制日志一次性 +3.5%、流式 +2.0%，Web 在噪声内，压缩不变（输出字节与 `v0.2.0` 相同）。剩余差距的根因是代码生成而非算法：同输入下 L3 匹配查找约 38 M 对 17 M 条指令 / MiB（`ZSTD_compressBlock_doubleFast`），序列编码约 15 M 对 7 M，序列解码 + 执行 14.7 M 对 7.5 M（`ZSTD_decompressSequences_bmi2`），Huffman 解码 2.9 M 对 1.5 M（`libzstd` 汇编循环），即同样工作约 2 倍指令：`libzstd` 以 BMI2（`shlx` / `shrx`，变量移位不经 `cl`）、16 字节 SSE 拷贝和能把 17 个活跃值留在寄存器里的分配器编译，`pionc` 后端每次变量移位为 `mov`+`shl %cl`、每次 wild copy 两次 8 字节搬运、double-fast 探测循环有溢出。要再追需后端改进（移位指令选择、更宽拷贝），不在本包范围。
+
+#### zstd v0.2.1 Decompress: Web HTML/CSS/JS/JSON (1 MiB x 200, official zstd -3)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | vs C `libzstd` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 245.846 | 245.172 | 249.478 | 853.03 | 4.08 MiB | 0.65x |
+| `pion_zstd_v0.2.0` | 247.046 | 245.570 | 248.734 | 848.89 | 4.08 MiB | 0.64x |
+| `rust_zstd` | 159.280 | 157.918 | 161.403 | 1316.64 | 5.95 MiB | 1.00x (baseline) |
+| `rust_ruzstd` | 529.607 | 523.571 | 534.643 | 395.98 | 9.45 MiB | 0.30x |
+
+_stdout SHA-256 identical across all implementations and rounds: `7f58e84af1106e3e0894671ab694570494292889660b5ffc4c9979e24f3628a1`._
+
+#### zstd v0.2.1 Streaming Decompress: Web HTML/CSS/JS/JSON (64 KiB in/out pieces, 1 MiB x 200)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | vs C `libzstd` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 328.676 | 323.773 | 329.807 | 638.06 | 7.25 MiB | 0.49x |
+| `pion_zstd_v0.2.0` | 329.950 | 327.019 | 333.278 | 635.60 | 7.25 MiB | 0.49x |
+| `rust_zstd` | 161.771 | 161.002 | 168.153 | 1296.37 | 5.89 MiB | 1.00x (baseline) |
+| `rust_ruzstd` | 500.655 | 498.291 | 503.636 | 418.88 | 6.61 MiB | 0.32x |
+
+_stdout SHA-256 identical across all implementations and rounds: `7f58e84af1106e3e0894671ab694570494292889660b5ffc4c9979e24f3628a1`._
+
+#### zstd v0.2.1 Compress L3: Web HTML/CSS/JS/JSON (1 MiB x 50)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | vs C `libzstd` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 170.072 | 168.839 | 176.685 | 308.27 | 6.67 MiB | 0.55x |
+| `pion_zstd_v0.2.0` | 170.535 | 169.076 | 174.401 | 307.44 | 6.71 MiB | 0.55x |
+| `rust_zstd` | 93.328 | 92.038 | 94.487 | 561.77 | 5.36 MiB | 1.00x (baseline) |
+
+_stdout SHA-256 identical across all implementations and rounds: `74268d59251e0fc870ba2a155c322be0f16c5fcb111fb357923d25d9c0e15a95`._
+
+#### zstd v0.2.1 Streaming Compress L3: Web HTML/CSS/JS/JSON (64 KiB writes, 1 MiB x 50)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | vs C `libzstd` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 189.000 | 185.409 | 191.730 | 277.40 | 7.95 MiB | 0.53x |
+| `pion_zstd_v0.2.0` | 189.587 | 187.317 | 191.810 | 276.54 | 7.95 MiB | 0.53x |
+| `rust_zstd` | 100.662 | 98.822 | 102.438 | 520.84 | 5.98 MiB | 1.00x (baseline) |
+
+_stdout SHA-256 identical across all implementations and rounds: `74268d59251e0fc870ba2a155c322be0f16c5fcb111fb357923d25d9c0e15a95`._
+
+#### zstd v0.2.1 Compress fastest: Web HTML/CSS/JS/JSON (Pion L1 / libzstd L1 / ruzstd Fastest, 1 MiB x 50)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | vs C `libzstd` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 150.416 | 148.518 | 151.705 | 348.56 | 5.86 MiB | 0.49x |
+| `pion_zstd_v0.2.0` | 151.040 | 149.953 | 153.760 | 347.12 | 5.86 MiB | 0.49x |
+| `rust_zstd` | 73.846 | 73.454 | 74.921 | 709.97 | 4.00 MiB | 1.00x (baseline) |
+| `rust_ruzstd` | 621.507 | 617.542 | 629.927 | 84.36 | 7.37 MiB | 0.12x |
+
+_stdout SHA-256 identical across all implementations and rounds: `d7fb918eac26ab4deb4be4860c97099fe1dde597c1b07b7bcdd7d011ebe0e9b4`._
+
+#### zstd v0.2.1 Decompress: Structured Binary Log (1 MiB x 200, official zstd -3)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | vs C `libzstd` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 503.914 | 503.075 | 507.026 | 416.17 | 4.31 MiB | 0.55x |
+| `pion_zstd_v0.2.0` | 521.325 | 519.370 | 522.940 | 402.27 | 4.31 MiB | 0.53x |
+| `rust_zstd` | 276.761 | 273.457 | 280.775 | 757.75 | 6.21 MiB | 1.00x (baseline) |
+| `rust_ruzstd` | 1146.685 | 1139.305 | 1159.676 | 182.89 | 9.63 MiB | 0.24x |
+
+_stdout SHA-256 identical across all implementations and rounds: `64a862169e301b5a2b361f6b9da15b8fbdbdae3131d993113b91bd0e9c613303`._
+
+#### zstd v0.2.1 Streaming Decompress: Structured Binary Log (64 KiB in/out pieces, 1 MiB x 200)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | vs C `libzstd` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 605.199 | 596.295 | 609.750 | 346.52 | 7.41 MiB | 0.46x |
+| `pion_zstd_v0.2.0` | 617.199 | 615.220 | 618.999 | 339.79 | 7.41 MiB | 0.45x |
+| `rust_zstd` | 277.729 | 274.400 | 282.718 | 755.11 | 6.08 MiB | 1.00x (baseline) |
+| `rust_ruzstd` | 1109.710 | 1104.963 | 1127.201 | 188.98 | 6.88 MiB | 0.25x |
+
+_stdout SHA-256 identical across all implementations and rounds: `64a862169e301b5a2b361f6b9da15b8fbdbdae3131d993113b91bd0e9c613303`._
+
+#### zstd v0.2.1 Compress L3: Structured Binary Log (1 MiB x 50)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | vs C `libzstd` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 516.725 | 508.236 | 529.411 | 101.46 | 6.99 MiB | 0.47x |
+| `pion_zstd_v0.2.0` | 509.973 | 503.664 | 514.790 | 102.81 | 6.98 MiB | 0.48x |
+| `rust_zstd` | 244.927 | 240.719 | 249.095 | 214.06 | 5.55 MiB | 1.00x (baseline) |
+
+_stdout SHA-256 identical across all implementations and rounds: `8bdae872c27b3f751cacef1846d5405adf238b50294f62ba19380cffa9bcc0e9`._
+
+#### zstd v0.2.1 Streaming Compress L3: Structured Binary Log (64 KiB writes, 1 MiB x 50)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | vs C `libzstd` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 540.487 | 532.146 | 545.535 | 97.00 | 9.45 MiB | 0.47x |
+| `pion_zstd_v0.2.0` | 539.689 | 532.781 | 551.990 | 97.15 | 9.43 MiB | 0.47x |
+| `rust_zstd` | 255.230 | 250.138 | 261.137 | 205.42 | 6.11 MiB | 1.00x (baseline) |
+
+_stdout SHA-256 identical across all implementations and rounds: `8bdae872c27b3f751cacef1846d5405adf238b50294f62ba19380cffa9bcc0e9`._
+
+#### zstd v0.2.1 Compress fastest: Structured Binary Log (Pion L1 / libzstd L1 / ruzstd Fastest, 1 MiB x 50)
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | vs C `libzstd` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_zstd` | 378.712 | 375.875 | 384.410 | 138.44 | 6.17 MiB | 0.43x |
+| `pion_zstd_v0.2.0` | 378.387 | 375.956 | 380.415 | 138.56 | 6.17 MiB | 0.43x |
+| `rust_zstd` | 164.482 | 163.705 | 165.212 | 318.75 | 4.45 MiB | 1.00x (baseline) |
+| `rust_ruzstd` | 947.155 | 928.361 | 960.582 | 55.35 | 7.65 MiB | 0.17x |
+
+_stdout SHA-256 identical across all implementations and rounds: `1529e1a8657999bdd46cd03ccecbdbd6d662c60234ac782bc92199e64177e125`._
+
 
 #### `v0.2.0` 流式编解码与性能
 

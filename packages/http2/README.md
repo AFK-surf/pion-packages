@@ -1,8 +1,19 @@
-# `http2` (`v0.1.0`)
+# `http2` (`v0.1.3`)
 
 Pure Pion, zero-dependency, Sans-IO HTTP/2 (RFC 9113) frame codec, HPACK (RFC 7541) header compression engine, and stream state machine / flow-control window engine (`Native` + `Wasm32`, no `World` dependency, `Send`-safe value types).
 
 Designed and differentially verified alongside Rust [`h2` 0.4.20](https://github.com/hyperium/h2) and Go 1.27 [`golang.org/x/net` v0.62.0](https://pkg.go.dev/golang.org/x/net/http2) (`http2.Framer`, `http2.Server`, `http2/hpack`).
+
+## `v0.1.3`: thread-safe connections
+
+`Connection`, `HpackEncoder` and `HpackDecoder` no longer touch mutable module-level state, so they
+can be created and driven inside `spawn` (checked by `pionc check`, exercised by
+`http_client/thread_smoke`): the static-table arrays, the header-character table and the preface
+constant are immutable (`ImmArray` / `ImmBytes`), and each `HpackDecoder` builds its Huffman decode
+tables (`huffman::HuffDecodeTables`, about 45 KiB) on its first Huffman-coded string instead of
+sharing one module-level instance. Wire behaviour is unchanged (24 / 24 unit tests, `audit` 50 / 50,
+`pionc extract-lean` output byte-identical to `v0.1.2`). The free function `huffman_decode` keeps
+its module-level tables.
 
 ## Features
 
