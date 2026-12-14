@@ -88,6 +88,7 @@ bench_one() { # name file chunk msgs rounds bytes_per_round
   python3 "$ROOT_DIR/scripts/bench_compare.py" \
     --title "WebSocket adversarial: $name (chunk=$chunk, x$rounds)" \
     --impl "pion=$BIN/adv_pion $file $chunk $msgs $rounds" \
+    --impl "pion_next_into=$BIN/adv_pion $file $chunk $msgs $rounds into" \
     --impl "rust_tungstenite=$BIN/adv_rust $file $chunk $msgs $rounds" \
     --impl "go_coder_ws=$BIN/adv_go $file $chunk $msgs $rounds" \
     --baseline rust_tungstenite --warmup 1 --rounds "$ROUNDS" \

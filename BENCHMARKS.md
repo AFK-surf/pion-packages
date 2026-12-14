@@ -132,11 +132,15 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `highlight` | HTML 端到端：1 MiB minified JS | 1 MiB | 48.33 ms | — (`prismjs`) | **15.55x** | 33.42 MiB | — |
 | `glob` | 50,000 路径 × 80 条 `GlobSet` 规则 × 20（`matches_into`） | 1,000,000 calls | 116.529 ms | 243.484 ms (`rust_globset`) | **2.09x** | 7.27 MiB | 5.89 MiB |
 | `glob` | 对抗：`complex_rules_5000` 编译（v0.1.0 21.9 s） | 5,000 rules | 24.8 ms | 55.0 ms (`rust_globset`) | **2.22x** | 52.5 MiB | 58.9 MiB |
-| `websocket` | v0.2.1 大帧 `big_1m` 1 MiB × 1,024（Linux x86_64） | 1.07 GB | 92.38 MB/s | **307.97 MB/s** (`tungstenite`) | 0.30x | — | — |
-| `websocket` | v0.2.1 大帧 `big_16m` 16 MiB × 64（Linux x86_64） | 1.07 GB | **95.67 MB/s** | 15.47 MB/s (`tungstenite`) | **6.19x** | — | — |
-| `websocket` | v0.2.1 小帧 `tiny_1m` 5M × 16 B（Linux x86_64；参考由 Go 改为 Rust） | 110 MB | 99.57 MB/s (`221.0 ns/op`) | **150.06 MB/s** (`tungstenite`) | 0.66x | — | — |
-| `websocket` | v0.2.1 分片风暴 `frag_storm` 1,000 × 10,000 × 10 B（Linux x86_64） | 160 MB | **165.22 MB/s** | 87.06 MB/s (`tungstenite`) | **1.90x** | — | — |
-| `websocket` | v0.2.1 50,000 帧混合（`bench/run_bench.sh`，Linux x86_64） | 50.88 MB | 520.857 ms (97.69 MB/s) | **302.503 ms** (`tungstenite`) / 1,441.860 ms (`go_coder_ws`) | 0.58x (vs Rust) · **2.77x** (vs Go) | — | — |
+| `websocket` | v0.3.0 大帧 `big_64k` 64 KiB × 16,384（Linux x86_64） | 1.07 GB | 3,484.93 MB/s · `next_into` 3,703.29 MB/s | 3,926.91 MB/s (`tungstenite`) | 0.89x · `next_into` 0.94x | 129.88 MiB | 130.12 MiB |
+| `websocket` | v0.3.0 大帧 `big_1m` 1 MiB × 1,024（Linux x86_64） | 1.07 GB | 2,969.47 MB/s · `next_into` 3,366.06 MB/s | 981.73 MB/s (`tungstenite`) | **3.02x** · `next_into` **3.43x** | 131.70 MiB | 132.25 MiB |
+| `websocket` | v0.3.0 大帧 `big_16m` 16 MiB × 64（Linux x86_64） | 1.07 GB | 2,268.25 MB/s · `next_into` 2,751.13 MB/s | 36.46 MB/s (`tungstenite`) | **62.22x** · `next_into` **75.46x** | 161.73 MiB | 162.25 MiB |
+| `websocket` | v0.3.0 UTF-8 文本 `text_1m` 1 MiB × 1,024（Linux x86_64） | 1.07 GB | 738.66 MB/s · `next_into` 783.43 MB/s | 449.19 MB/s (`tungstenite`) | **1.64x** · `next_into` **1.74x** | 132.70 MiB | 132.25 MiB |
+| `websocket` | v0.3.0 `big_1m_c4k` 1 MiB，4 KiB 读（Linux x86_64） | 536.9 MB | 2,037.27 MB/s · `next_into` 2,173.66 MB/s | 78.56 MB/s (`tungstenite`) | **25.93x** · `next_into` **27.67x** | 131.67 MiB | 132.12 MiB |
+| `websocket` | v0.3.0 分片风暴 `frag_storm` 1,000 × 10,000 × 10 B（Linux x86_64） | 160.0 MB | 666.84 MB/s · `next_into` 649.32 MB/s | 250.11 MB/s (`tungstenite`) | **2.67x** · `next_into` **2.60x** | 17.38 MiB | 17.50 MiB |
+| `websocket` | v0.3.0 小帧 `tiny_1m` 5M × 16 B（Linux x86_64） | 110.0 MB | 239.60 MB/s · `next_into` 381.52 MB/s | 312.74 MB/s (`tungstenite`) | 0.77x · `next_into` **1.22x** | 22.62 MiB | 23.00 MiB |
+| `websocket` | v0.3.0 `drip_20k` 1 字节读（Linux x86_64） | 2.2 MB | 6.85 MB/s · `next_into` 6.46 MB/s | 0.75 MB/s (`tungstenite`) | **9.16x** · `next_into` **8.64x** | 2.00 MiB | 2.50 MiB |
+| `websocket` | v0.3.0 50,000 帧混合（`bench/run_bench.sh`，Linux x86_64） | 50.88 MB | 127.6 ms (398.90 MB/s) | 121.8 ms (`tungstenite`) / 321.4 ms (`go_coder_ws`) | 0.96x (vs Rust) · **2.52x** (vs Go) | 1.88 MiB | 2.12 MiB / 11.04 MiB |
 | `tar` | v0.1.1 混合 USTAR/PAX/GNU 全量读 + 全负载 FNV-1a（40,000 entries，Linux x86_64） | 122.9 MB | **147.022 ms** | 224.529 ms (`go_tar`) / 154.323 ms (`rust_tar`) | **1.53x** (vs Go) · **1.05x** (vs Rust) | 13.56 MiB | 21.88 / 7.79 MiB |
 | `tar` | v0.1.1 混合 USTAR/PAX/GNU 写（40,000 entries，Linux x86_64） | 122.9 MB | 111.906 ms | 228.338 ms (`go_tar`) / **61.106 ms** (`rust_tar`) | **2.04x** (vs Go) · 0.55x (vs Rust) | 32.09 MiB | 40.19 / 18.00 MiB |
 | `tar` | v0.1.1 对抗：写 64 MiB 单文件 ×10（Linux x86_64） | — | 1480.2 ms | **824.8 ms** (`go_tar`) / 1334.2 ms (`rust_tar`) | 0.56x (vs Go) · 0.90x (vs Rust) | **130.0 MiB** | 325.4 / 130.0 MiB |
@@ -150,9 +154,9 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `url` | v0.1.2 混合 URL 批量 parse + join + serialize（Linux x86_64） | 14,278,136 B | 161.412 ms (88.46 MB/s) | **145.522 ms** (`rust_url`) | 0.90x | — | — |
 | `url` | v0.1.2 `URLSearchParams` parse + mutate + sort + serialize（Linux x86_64） | 16,996,736 B | 379.602 ms (44.78 MB/s) | **325.113 ms** (`rust_url`) | 0.86x | — | — |
 | `url` | v0.1.2 对抗：`adv_join`（净库时间，Linux x86_64） | 200,000 cases | 92.1 ms | **83.5 ms** (`rust_url`) | 0.91x | — | — |
-| `http1` | HTTP/1.1 请求解析（200,000 条混合请求） | 67.92 MB | 232.180 ms | 342.642 ms (`go_net_http`) / 86.743 ms (`rust_httparse`) | **1.48x**（vs Go）/ 0.37x（vs Rust） | 34.20 MiB | 47.80 / 18.05 MiB |
-| `http1` | 响应 + chunked 流式解码（100,000 条 chunked 响应） | 40.77 MB | 174.160 ms | 219.393 ms (`go_net_http`) / 92.271 ms (`rust_httparse`) | **1.26x**（vs Go）/ 0.53x（vs Rust） | 21.27 MiB | 40.91 / 11.58 MiB |
-| `http1` | WHATWG SSE 流式解码（400,000 个 LLM token 事件，4 KiB 分块） | 44.21 MB | 250.726 ms | 161.732 ms (`rust_sse`) / 175.662 ms (`go_sse`) | 0.65x（vs Rust）/ 0.70x（vs Go） | 44.52 MiB | 22.95 / 57.92 MiB |
+| `http1` | v0.2.0 HTTP/1.1 请求解析（200,000 条混合请求，Linux x86_64） | 68.12 MB | 329.4 ms · span 234.7 ms | 853.6 ms (`go_net_http`) / 160.8 ms (`rust_httparse`) | **2.59x**（vs Go）/ 0.49x · span 0.69x（vs Rust） | 17.88 MiB | 39.75 MiB / 18.25 MiB |
+| `http1` | v0.2.0 响应 + chunked 解码（100,000 条 chunked 响应，Linux x86_64） | 40.77 MB | 277.5 ms · span 202.5 ms | 543.8 ms (`go_net_http`) / 149.8 ms (`rust_httparse`) | **1.96x**（vs Go）/ 0.54x · span 0.74x（vs Rust） | 11.50 MiB | 27.00 MiB / 11.75 MiB |
+| `http1` | v0.2.0 WHATWG SSE 流式解码（400,000 个 LLM token 事件，4 KiB 分块，Linux x86_64） | 44.21 MB | 359.3 ms | 287.7 ms (`rust_sse`) / 323.9 ms (`go_sse`) | 0.80x（vs Rust）/ 0.90x（vs Go） | 44.38 MiB | 23.00 MiB / 48.25 MiB |
 | `jwt` | 签发 50,000 个 JWT（25,000 HS256 + 25,000 HS512；Pion 纯软件标量 SHA-2 vs 参考实现 ARMv8 硬件 SHA-2 指令） | 50,000 ops | 150.028 ms | 58.353 ms (`rust_jsonwebtoken`) / 101.761 ms (`go_golang_jwt`) | 0.39x（vs Rust） | **1.95 MiB** | 2.28 / 18.19 MiB |
 | `jwt` | 验签 50,000 个 JWT（含 `exp` / `nbf` / `iss` / `aud` 校验，同上纯软件 SHA-2） | 50,000 ops | 182.783 ms | 62.162 ms (`rust_jsonwebtoken`) / 107.808 ms (`go_golang_jwt`) | 0.34x（vs Rust） | 28.16 MiB | 15.42 / 42.44 MiB |
 | `xml` | v0.1.1 DOM 解析 + 全树遍历（indexed 访问器，Linux x86_64） | 6.45 MB | 42.621 ms (151.33 MB/s) | **31.583 ms** (`rust_roxmltree`) | 0.74x | — | — |
@@ -4766,3 +4770,71 @@ Measured on Linux x86_64 (16 cores, AVX2) with `pionc` built from `AFK-surf/pion
 | `html` | XSS Sanitize + Serialize (`ugc_xss.html` x 20) | 56.237 / 51.041 / 66.031 | 57.162 / 52.556 / 74.626 | 0.98x | +1.6% | 3.15 / 4.90 MiB | `07a42875443631f0` |
 
 Notes: `json` and `csv` use inline 8-byte scalar pre-checks before invoking SIMD so short keys/fields avoid FFI call overhead (`W1/W2/W3` stay neutral-to-faster while longer strings/fields accelerate 1.69x–1.85x). Dense-match patterns (`[ \t\r\n]+` hitting every ~10 bytes) and short-tag-heavy `ugc_xss.html` stay near parity (0.97x–0.98x).
+
+## `websocket` v0.3.0 / `http1` v0.2.0 热路径优化（Linux x86_64 同机，前后 + Rust 头对头）
+
+两包热路径从逐字节标量循环改为纯 Pion 64 位字访问（`bytes_data_ptr` + `ptr_read_i64` / `ptr_write_i64`，无 `extern "C"`）：`websocket` 64 位 XOR 掩码 + 64 位 ASCII 累加、由 `#verify` 字节 DFA `utf8_dfa_step` 生成表的 shift-DFA UTF-8 校验（双依赖链）、文本暂存复用、新增零分配 `Decoder::next_into(Inbound)`；`http1` 64 位 SWAR 扫描（字段值 / request-target / SSE 换行与 ASCII、NUL 检查）、新增零拷贝 span API（`parse_request_spans` / `parse_response_spans` + 可复用 `HeadSpans`，与 owned API 共用同一套解析与防走私校验）、字段字符串一次分配。
+
+同一台主机（12 vCPU Intel Xeon @ 2.20 GHz）上 `scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替，`pion_before` 为上一版（同一 `pionc`，abi `pionc-v0.42`），所有实现所有轮次 stdout SHA-256 逐字节一致；表中为中位数。验证：`websocket` 196/196 单测（另在 `--target wasm32` debug / release 下 196/196）、红队 22/23（同上一版，唯一未过为未实现的 RFC 7692）、帧差分 154 例 / 握手 23 例 / 2,000 例变异 fuzz 输出与上一版逐字节一致；`http1` 54/54 单测（wasm32 下 54/54）、红队 33/33、101 例差分输出与上一版逐字节一致、200,000 例 fuzz 0 分歧；两包 4 模式 `wasm_smoke` stdout 一致（`websocket` `70d4188a…315c`，`http1` `7653f8c9…b01a`），`pionc extract-lean` 输出与上一版逐字节一致。
+
+**`websocket` 流式对抗基准（`audit/run_audit.sh bench`）**
+
+| Workload | Pion v0.2.1 (MB/s) | Pion v0.3.0 `next_message` (MB/s) | Pion v0.3.0 `next_into` (MB/s) | Rust `tungstenite` (MB/s) | v0.3.0 vs v0.2.1 | `next_message` vs Rust | `next_into` vs Rust |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `big_64k` 64 KiB frames | 767.88 | 3,484.93 | 3,703.29 | 3,926.91 | 4.54x | 0.89x | 0.94x |
+| `big_1m` 1 MiB frames | 742.41 | 2,969.47 | 3,366.06 | 981.73 | 4.00x | 3.02x | 3.43x |
+| `big_16m` 16 MiB frames | 672.16 | 2,268.25 | 2,751.13 | 36.46 | 3.37x | 62.22x | 75.46x |
+| `text_1m` UTF-8 1 MiB frames | 240.46 | 738.66 | 783.43 | 449.19 | 3.07x | 1.64x | 1.74x |
+| `big_1m_c4k` 1 MiB, 4 KiB reads | 662.63 | 2,037.27 | 2,173.66 | 78.56 | 3.07x | 25.93x | 27.67x |
+| `frag_storm` 1,000 × 10,000 × 10 B | 455.10 | 666.84 | 649.32 | 250.11 | 1.47x | 2.67x | 2.60x |
+| `tiny_1m` 5M × 16 B frames | 193.23 | 239.60 | 381.52 | 312.74 | 1.24x | 0.77x | 1.22x |
+| `drip_20k` 1-byte reads | 6.94 | 6.85 | 6.46 | 0.75 | 0.99x | 9.16x | 8.64x |
+
+**`websocket` 50,000 帧混合（`bench/run_bench.sh`）**
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | MB/s | Peak RSS | vs rust_tungstenite |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_before` | 267.6 | 266.0 | 268.6 | 190.13 | 2.00 MiB | 0.46x |
+| `pion` | 127.6 | 127.5 | 127.9 | 398.90 | 1.88 MiB | 0.96x |
+| `rust_tungstenite` | 121.8 | 121.8 | 122.3 | 417.62 | 2.12 MiB | 1.00x |
+| `go_coder_ws` | 321.4 | 319.7 | 324.1 | 158.30 | 11.04 MiB | 0.38x |
+
+_stdout SHA-256 identical across all implementations and rounds: `7830282bc43598507bfee624e7f55c3bbd01505b2f8e8e4674117ca67e349c92`._
+
+**`http1` 请求解析（`bench/run_bench.sh`，`pion_span` 为 span API）**
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | MB/s | Peak RSS | vs rust_httparse |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_before` | 396.4 | 395.0 | 398.1 | 171.84 | 18.00 MiB | 0.41x |
+| `pion` | 329.4 | 327.9 | 330.9 | 206.83 | 17.88 MiB | 0.49x |
+| `pion_span` | 234.7 | 233.4 | 237.0 | 290.26 | 17.88 MiB | 0.69x |
+| `rust_httparse` | 160.8 | 159.0 | 162.3 | 423.53 | 18.25 MiB | 1.00x |
+| `go_net_http` | 853.6 | 852.3 | 864.9 | 79.81 | 39.75 MiB | 0.19x |
+
+_stdout SHA-256 identical across all implementations and rounds: `22105653148191566895982242188d0a4099257942497e496744d4fdd6386da6`._
+
+**`http1` 响应 + chunked（`pion` 为流式 `ChunkedDecoder`，`pion_span` 为 span API + 与 `httparse` 同口径的就地 `parse_chunk_size_with_limits`）**
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | MB/s | Peak RSS | vs rust_httparse |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_before` | 294.9 | 294.0 | 298.4 | 138.25 | 11.50 MiB | 0.51x |
+| `pion` | 277.5 | 276.6 | 280.7 | 146.91 | 11.50 MiB | 0.54x |
+| `pion_span` | 202.5 | 201.8 | 203.5 | 201.27 | 11.38 MiB | 0.74x |
+| `rust_httparse` | 149.8 | 148.8 | 149.9 | 272.17 | 11.75 MiB | 1.00x |
+| `go_net_http` | 543.8 | 538.6 | 551.5 | 74.96 | 27.00 MiB | 0.28x |
+
+_stdout SHA-256 identical across all implementations and rounds: `013527f1383bbe4530655961b0a38850948e52cc635f27671c7c4d65c00da36c`._
+
+**`http1` WHATWG SSE**
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | MB/s | Peak RSS | vs rust_sse |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_before` | 420.7 | 419.6 | 422.7 | 105.10 | 44.25 MiB | 0.68x |
+| `pion` | 359.3 | 358.4 | 370.0 | 123.07 | 44.38 MiB | 0.80x |
+| `rust_sse` | 287.7 | 287.2 | 288.6 | 153.68 | 23.00 MiB | 1.00x |
+| `go_sse` | 323.9 | 322.4 | 325.0 | 136.51 | 48.25 MiB | 0.89x |
+
+_stdout SHA-256 identical across all implementations and rounds: `cfa251a98ea173c40138cf1f424b54fd6b0df67cddf2b41dc9eff50cde928cb0`._
+
+如实说明：领先项为 `websocket` `big_1m` / `big_16m` / `text_1m` / `big_1m_c4k` / `frag_storm` / `drip_20k`（对 Rust 1.64x–62x）；仍落后项为 `websocket` `big_64k` 0.89x（`next_into` 0.94x）、`tiny_1m` 0.77x（`next_into` 1.22x）、混合帧 0.96x，以及 `http1` 请求 0.49x（span 0.69x）、响应 + chunked 0.54x（span 0.74x）、SSE 0.80x。`http1` 的剩余差距在每个字段约 200 条指令的解析器开销（帧长 / 走私 / `Host` 校验与记录）和 owned API 每字段两个 `String` 的分配释放；`websocket` 小帧的差距在每条消息的 `Bytes` + `Message` / `Result` 装箱分配与 RC 释放，`next_into` 已消除。
+
