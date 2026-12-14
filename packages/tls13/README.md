@@ -47,6 +47,58 @@ list is available as path material only.
 
 `verify_chain_with_anchor` checks: every link signature (RSA PKCS#1 v1.5 SHA-256/384/512, ECDSA P-256 / P-384 with SHA-256 / SHA-384 / SHA-512 (RFC 5758 §3.2: the signature OID selects the hash and the issuer key the curve; `secp384r1` SPKI validated on the curve), Ed25519 and ML-DSA-87; P-521 and RSA-PSS-signed certificates are not supported yet), so WebPKI-shaped chains "RSA or P-384 root -> P-384 intermediate -> P-384 or P-256 leaf" verify in pure Pion, every validity period at `ClientConfig.now_unix` (anchor included), `cA` / `keyCertSign` / `pathLenConstraint`, the leaf's `serverAuth` EKU when an EKU is present, the leaf's KeyUsage allowing `digitalSignature` when present (also enforced for leaf pins and the host path), CA EKUs allowing `serverAuth` or `anyExtendedKeyUsage` when present, including on the trust anchor, the `server_name` identity against SAN dNSName / iPAddress only (`[v6]` brackets accepted; a leaf without subjectAltName is rejected, no CN fallback), rejection of unknown critical extensions, and every CA's `NameConstraints` (dNSName, IPv4 / IPv6 permitted / excluded subtrees) applied to every certificate below it in the path; critical constraints on other name forms are rejected. `TlsClient::peer_certificates` returns the presented chain, also after a rejection, for diagnostics.
 
+## Raw public keys (RFC 7250)
+
+`ClientConfig.server_certificate_types` / `client_certificate_types` and the same fields of
+`ServerConfig` enable RFC 7250 raw public keys. Each is a preference list of `cert_type_raw_public_key`
+(2) and `cert_type_x509` (0); empty (the default) sends and accepts nothing new, so existing
+configurations behave and serialize exactly as before.
+
+```pion
+let cfg = tls13::ClientConfig::{
+  ..tls13::ClientConfig::new("peer.example"),
+  server_certificate_types: [tls13::cert_type_raw_public_key],   // the server must send a raw key
+  client_certificate_types: [tls13::cert_type_raw_public_key],   // we authenticate with one
+}
+let options = tls13::HandshakeOptions::{
+  ..tls13::HandshakeOptions::default(),
+  client_identity: Some(tls13::ClientIdentity::{
+    generation: g, credential_id: 1UL, certificate_chain: [spki_der], signature_schemes: [tls13::sig_ed25519], required: true,
+  }),
+}
+// The host gets VerifyChain with certificate_type == cert_type_raw_public_key and
+// der_certs == [server SubjectPublicKeyInfo DER]: authenticate the key, never as an X.509 chain.
+```
+
+- **ClientHello**: `client_certificate_type` (19) and `server_certificate_type` (20) carry the
+  configured lists. A server parses them strictly (`decode_error` for an empty or mis-sized list)
+  and a second ClientHello must repeat them.
+- **Negotiation** (server): the first configured type the client offers, where a missing extension
+  means X.509 only. No type in common is `unsupported_certificate`; for a client certificate that
+  happens only when client authentication is required (optional authentication then sends no
+  CertificateRequest). A server with empty lists ignores the extensions. EncryptedExtensions carries
+  the single selected type only in reply to the client's extension (and `client_certificate_type`
+  only with a CertificateRequest).
+- **EncryptedExtensions** (client): exactly one byte that the client offered (`decode_error` /
+  `illegal_parameter`), unsolicited extensions are `unsupported_extension`. A missing
+  `server_certificate_type` means X.509: when the client did not offer X.509 the handshake fails with
+  `unsupported_certificate`, never falling back. The same rule applies to a CertificateRequest
+  without `client_certificate_type`.
+- **Certificate**: exactly one `CertificateEntry` whose `cert_data` is a canonical DER
+  `SubjectPublicKeyInfo` (`parse_raw_public_key`: no trailing bytes, `unused_bits == 0`, no
+  parameters for Ed25519 / ML-DSA-87, no small-order Ed25519 point, Ed25519 / P-256 / P-384 /
+  ML-DSA-87 / RSA). An X.509 certificate, two entries or a malformed key is `bad_certificate`.
+  CertificateVerify uses the same transcript and must verify with that key.
+- **Authentication**: client side `TrustAnchor::System` (host, `VerifyChainEffect.certificate_type`),
+  `PinnedSpki` or `PinnedLeaf` (every pin list is over the `SubjectPublicKeyInfo` DER); server side
+  `ClientAuth.anchor` `System` or `PinnedLeaf` (SHA-256 of the key). Configurations that cannot
+  authenticate a raw key (a CA anchor) are refused by `TlsClient::new` / `TlsServer::new`.
+  `HandshakeInfo.peer_certificate_type` reports what the peer sent.
+- **Credentials**: a server credential whose leaf is an X.509 certificate serves both types (its
+  `SubjectPublicKeyInfo` for raw keys); a credential whose only entry is a bare
+  `SubjectPublicKeyInfo` serves raw keys only. A client identity that is a bare
+  `SubjectPublicKeyInfo` needs `client_certificate_types == [cert_type_raw_public_key]`.
+
 ## Post-quantum policies and client identity
 
 Set `HandshakeOptions.algorithms` to `AlgorithmPolicy::Cnsa2` to require
@@ -241,6 +293,16 @@ Use an application-specific label of 1–249 bytes. Both `None` and an empty
 context hash the empty string. The output length can be 0–8160 bytes for
 SHA-256 or 0–12240 bytes for SHA-384. Calls fail before handshake completion
 and after `close()`, which erases the exporter master secret.
+
+## Migrating to 0.6.2
+
+`ClientConfig`, `ServerConfig`, `VerifyChainEffect` and `HandshakeInfo` gained fields
+(`server_certificate_types`, `client_certificate_types`, `certificate_type`,
+`peer_certificate_type`). Configurations built with `..ClientConfig::new(..)` /
+`..ServerConfig::new(..)` keep compiling and behaving as before; a struct literal listing every
+field needs the new ones. A host that answers `VerifyChain` must treat
+`certificate_type == cert_type_raw_public_key` as a bare key, never as an X.509 chain; it only
+occurs when raw public keys were configured.
 
 ## Migrating to 0.6.0
 
