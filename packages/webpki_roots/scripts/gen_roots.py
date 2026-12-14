@@ -11,7 +11,7 @@ Input is Mozilla's CCADB report of included CA certificates (the source the Rust
 Roots with the Websites trust bit are kept. A root whose "Distrust for TLS After Date"
 is on or before the generation date is dropped: certificates it issued afterwards are not
 trusted, and a static set cannot express that. Mozilla-applied DNS name constraints are
-kept per root. Writes data/mozilla_roots.der (DER certificates back to back) and
+kept per root as `.suffix` (subdomains only). Writes data/mozilla_roots.der (DER certificates back to back) and
 src/roots_table.pion (labels, SHA-256 fingerprints and constraints in the same order).
 """
 import base64
@@ -44,7 +44,8 @@ def main():
         for c in constraints:
             if not c.startswith("*."):
                 raise SystemExit("unsupported constraint " + c)
-            names.append(c[2:])
+            # Leading dot: strict subdomains only (`*.tr` does not admit the bare `tr`).
+            names.append(c[1:])
         roots.append((fp, r["Common Name or Certificate Name"].strip(), der, names))
     roots.sort(key=lambda x: x[0])
     with open(os.path.join(pkg, "data", "mozilla_roots.der"), "wb") as f:

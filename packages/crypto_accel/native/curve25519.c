@@ -321,6 +321,10 @@ void pion_crypto_accel_x25519(uint8_t out[32], const uint8_t scalar[32], const u
     wipe(da, sizeof da);
     wipe(cb, sizeof cb);
     wipe(t, sizeof t);
+    wipe(a, sizeof a);
+    wipe(b, sizeof b);
+    wipe(c, sizeof c);
+    wipe(d, sizeof d);
 }
 
 /* ------------------------------------------------------- Edwards25519 group */

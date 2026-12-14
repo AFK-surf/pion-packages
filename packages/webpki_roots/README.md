@@ -31,9 +31,10 @@ let cfg = tls13::ClientConfig::{
 - `roots()` returns `WebPkiRoot { label, sha256, der, permitted_dns }` for every root
   (fresh copies of the DER), sorted by SHA-256 fingerprint; `root_ders()` returns only
   the DER; `count()` the number of roots.
-- `permitted_dns` carries Mozilla-applied name constraints: leaf DNS names must lie
-  under one of the suffixes, and IP address names are not allowed.
-  `tls13::RootStore::add_constrained` enforces them.
+- `permitted_dns` carries Mozilla-applied name constraints as `.suffix` entries (`*.tr`
+  becomes `.tr`): every leaf DNS name must be a strict subdomain, and IP address names
+  are not allowed. `tls13::RootStore::add_constrained` enforces them. `root_ders()`
+  drops the constraints: do not build a trust store from it alone.
 - `tls13::RootStore` indexes the anchors by subject name, so path building looks up a
   certificate's issuers directly instead of trying every root. `tls13` checks
   `github.com`, `www.google.com` and `letsencrypt.org` chains (RSA and ECDSA, a

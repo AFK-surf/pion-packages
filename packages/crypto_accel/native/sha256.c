@@ -3,6 +3,21 @@
 #include <stdint.h>
 #include <string.h>
 
+/* Process-wide CPU feature cache: relaxed atomics (every racing writer stores the same value). */
+#ifndef PION_FEATURE_CACHE
+#define PION_FEATURE_CACHE
+#if defined(__GNUC__) || defined(__clang__)
+#define FEATURE_VAR(name) static int32_t name = -1
+#define FEATURE_LOAD(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+#define FEATURE_STORE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
+#else
+/* MSVC: aligned volatile 32-bit accesses are atomic on x86-64 and arm64. */
+#define FEATURE_VAR(name) static volatile int32_t name = -1
+#define FEATURE_LOAD(x) (x)
+#define FEATURE_STORE(x, v) ((x) = (v))
+#endif
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #if defined(_MSC_VER)
@@ -110,15 +125,15 @@ static SHA_TARGET void sha256_ni(uint32_t st[8], const uint8_t *p, size_t blocks
     _mm_storeu_si128((__m128i *)(void *)&st[4], state1);
 }
 
-static volatile int32_t sha_cached = -1;
+FEATURE_VAR(sha_cached);
 #endif
 
 static void compress(uint32_t st[8], const uint8_t *p, size_t blocks) {
 #if defined(SHA_X86)
-    int32_t v = sha_cached;
+    int32_t v = FEATURE_LOAD(sha_cached);
     if (v < 0) {
         v = cpu_has_sha() ? 1 : 0;
-        sha_cached = v;
+        FEATURE_STORE(sha_cached, v);
     }
     if (v) {
         sha256_ni(st, p, blocks);

@@ -4,6 +4,21 @@
 #include <stdint.h>
 #include <string.h>
 
+/* Process-wide CPU feature cache: relaxed atomics (every racing writer stores the same value). */
+#ifndef PION_FEATURE_CACHE
+#define PION_FEATURE_CACHE
+#if defined(__GNUC__) || defined(__clang__)
+#define FEATURE_VAR(name) static int32_t name = -1
+#define FEATURE_LOAD(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+#define FEATURE_STORE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
+#else
+/* MSVC: aligned volatile 32-bit accesses are atomic on x86-64 and arm64. */
+#define FEATURE_VAR(name) static volatile int32_t name = -1
+#define FEATURE_LOAD(x) (x)
+#define FEATURE_STORE(x, v) ((x) = (v))
+#endif
+#endif
+
 #if defined(__SIZEOF_INT128__)
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -90,10 +105,10 @@ static void chacha_xor_portable(uint32_t st[16], uint8_t *buf, size_t n) {
 }
 
 #if defined(CHACHA_AVX2)
-static volatile int32_t avx2_cached = -1;
+FEATURE_VAR(avx2_cached);
 
 static int use_avx2(void) {
-    int32_t v = avx2_cached;
+    int32_t v = FEATURE_LOAD(avx2_cached);
     if (v < 0) {
         unsigned eax, ebx, ecx, edx;
         v = 0;
@@ -102,7 +117,7 @@ static int use_avx2(void) {
             __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
             if ((lo & 6) == 6 && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && ((ebx >> 5) & 1)) v = 1;
         }
-        avx2_cached = v;
+        FEATURE_STORE(avx2_cached, v);
     }
     return v;
 }
@@ -408,7 +423,9 @@ int32_t pion_crypto_accel_chacha_available(void) {
  * without touching anything when the AAD overlaps the buffer (the caller then uses the
  * portable path, which defines that order of reads). */
 int32_t pion_crypto_accel_chacha_seal(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad, int32_t aad_len, uint8_t *buf, int32_t len) {
-    if (aad_len > 0 && aad < buf + len + 16 && buf < aad + aad_len) return 0;
+    if (len < 0 || aad_len < 0) return 0;
+    uintptr_t a = (uintptr_t)aad, b = (uintptr_t)buf;
+    if (aad_len > 0 && a < b + (uintptr_t)len + 16 && b < a + (uintptr_t)aad_len) return 0;
     uint32_t st0[16], st[16];
     chacha_init(st0, key, nonce, 0);
     memcpy(st, st0, sizeof st);
@@ -423,6 +440,7 @@ int32_t pion_crypto_accel_chacha_seal(const uint8_t key[32], const uint8_t nonce
 /* Authenticate buf[0..len) (ciphertext followed by the tag), then decrypt in place.
  * Returns 1 on success and 0 when the tag does not match (buffer unchanged). */
 int32_t pion_crypto_accel_chacha_open(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad, int32_t aad_len, uint8_t *buf, int32_t len) {
+    if (len < 16 || aad_len < 0) return 0;
     size_t n = (size_t)len - 16;
     uint32_t st0[16], st[16];
     chacha_init(st0, key, nonce, 0);

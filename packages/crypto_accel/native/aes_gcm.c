@@ -2,6 +2,21 @@
 #include <stddef.h>
 #include <string.h>
 
+/* Process-wide CPU feature cache: relaxed atomics (every racing writer stores the same value). */
+#ifndef PION_FEATURE_CACHE
+#define PION_FEATURE_CACHE
+#if defined(__GNUC__) || defined(__clang__)
+#define FEATURE_VAR(name) static int32_t name = -1
+#define FEATURE_LOAD(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+#define FEATURE_STORE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
+#else
+/* MSVC: aligned volatile 32-bit accesses are atomic on x86-64 and arm64. */
+#define FEATURE_VAR(name) static volatile int32_t name = -1
+#define FEATURE_LOAD(x) (x)
+#define FEATURE_STORE(x, v) ((x) = (v))
+#endif
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64)
 #include "aes_x86.h"
 #else
@@ -12,13 +27,13 @@ enum { BLOCK = 16, HASH_OFFSET = 15 * BLOCK };
 
 /* CPUID can trap to the hypervisor in a VM, so detect once per process: -1 unknown,
  * otherwise the cached answer. Concurrent first calls store the same value. */
-static volatile int32_t accel_cached = -1;
+FEATURE_VAR(accel_cached);
 
 int32_t pion_crypto_accel_available(void) {
-    int32_t v = accel_cached;
+    int32_t v = FEATURE_LOAD(accel_cached);
     if (v < 0) {
         v = cpu_has_crypto() ? 1 : 0;
-        accel_cached = v;
+        FEATURE_STORE(accel_cached, v);
     }
     return v;
 }
@@ -318,8 +333,10 @@ static inline CRYPTO_TARGET void finish_tag(
     store16(out, vxor(encrypt_one(schedule, rounds, counter_block(base, 1)), reflect_bytes(state)));
 }
 
+/* Address ranges compared as integers: relational `<` between unrelated objects is undefined. */
 static int overlaps(const uint8_t *a, size_t an, const uint8_t *b, size_t bn) {
-    return an != 0 && bn != 0 && a < b + bn && b < a + an;
+    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    return an != 0 && bn != 0 && x < y + bn && y < x + an;
 }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -340,13 +357,13 @@ static int cpu_has_wide(void) {
     return ((ebx >> 5) & 1) && ((ecx >> 9) & 1) && ((ecx >> 10) & 1);
 }
 
-static volatile int32_t wide_cached = -1;
+FEATURE_VAR(wide_cached);
 
 static int use_wide(void) {
-    int32_t v = wide_cached;
+    int32_t v = FEATURE_LOAD(wide_cached);
     if (v < 0) {
         v = cpu_has_wide() ? 1 : 0;
-        wide_cached = v;
+        FEATURE_STORE(wide_cached, v);
     }
     return v;
 }
@@ -384,7 +401,8 @@ static inline WIDE_TARGET Vec wide_ghash8(Vec state, const Wide hp[4], const uin
     Wide lo = _mm256_setzero_si256(), hi = _mm256_setzero_si256(), cross = _mm256_setzero_si256();
     for (int j = 0; j < 4; ++j) {
         Wide d = wide_reflect(_mm256_loadu_si256((const __m256i *)(const void *)(data + 32 * j)));
-        if (j == 0) d = _mm256_xor_si256(d, _mm256_castsi128_si256(state));
+        /* Zero-extend: the upper half of _mm256_castsi128_si256 is undefined. */
+        if (j == 0) d = _mm256_xor_si256(d, _mm256_inserti128_si256(_mm256_setzero_si256(), state, 0));
         Wide h = hp[j];
         lo = _mm256_xor_si256(lo, _mm256_clmulepi64_epi128(d, h, 0x00));
         hi = _mm256_xor_si256(hi, _mm256_clmulepi64_epi128(d, h, 0x11));
@@ -502,11 +520,14 @@ CRYPTO_TARGET void pion_crypto_accel_seal_fused(
 }
 
 /* Decrypt buf[0..len-16) in place when the tag at its end verifies; returns 1. On a tag
- * mismatch the ciphertext is restored and 0 is returned, so the buffer is unchanged. */
+ * mismatch the ciphertext is restored and 0 is returned, so the buffer is unchanged once the
+ * call returns. The buffer is plaintext for a while during the call: no other thread may read
+ * it concurrently (the Pion caller holds it exclusively). */
 CRYPTO_TARGET int32_t pion_crypto_accel_open_fused(
     const uint8_t *schedule, int32_t rounds, const uint8_t *nonce, const uint8_t *aad,
     int32_t aad_len, uint8_t *buf, int32_t len
 ) {
+    if (len < BLOCK || aad_len < 0) return 0;
     size_t n = (size_t)len - BLOCK;
     const uint8_t *h = schedule + HASH_OFFSET;
     Vec base = nonce_block(nonce);
