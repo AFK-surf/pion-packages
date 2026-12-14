@@ -1,0 +1,1137 @@
+///| The sans-IO port mapping client (`portmapper::Service`, `Probe`,
+///| `CurrentMapping`, `mapping::Mapping`).
+///|
+///| - `probe` asks PCP (ANNOUNCE), NAT-PMP (external address) and UPnP
+///|   (SSDP search, then the description and service documents) at once;
+///|   a protocol that answered is trusted for 10 minutes, a failed probe
+///|   for 5 seconds.
+///| - A mapping is requested with the best available protocol, in the order
+///|   PCP, NAT-PMP, UPnP. A NAT-PMP-only gateway answering a PCP request
+///|   makes the client fall back to NAT-PMP at once.
+///| - A mapping is renewed at half its lifetime and dropped when the second
+///|   half passes without renewal. Failed attempts are retried with
+///|   exponential backoff (1 s doubling up to 5 min).
+///| - Every change of the external address is reported as an event.
+///| - `deactivate` releases the mapping (lifetime 0, or UPnP
+///|   `DeletePortMapping`).
+///|
+///| The caller sends `poll_transmit` packets (UDP to the gateway or the SSDP
+///| group, HTTP requests to the UPnP gateway) and feeds the answers back to
+///| `handle_udp` and `handle_http`; time is an explicit millisecond clock
+///| and randomness (PCP nonces, UPnP ports) comes from the seed.
+import "http1"
+
+/// PCP and NAT-PMP answer timeout (`PCP_RECV_TIMEOUT`, `NAT_PMP_RECV_TIMEOUT`).
+#verify
+pub fn recv_timeout_ms() -> Int64 {
+  500L
+}
+
+/// UPnP search timeout (`UPNP_SEARCH_TIMEOUT`).
+#verify
+pub fn upnp_search_timeout_ms() -> Int64 {
+  1000L
+}
+
+/// How long a successful probe is trusted (`AVAILABILITY_TRUST_DURATION`).
+#verify
+pub fn availability_trust_ms() -> Int64 {
+  600000L
+}
+
+/// How long a failed probe is trusted (`UNAVAILABILITY_TRUST_DURATION`).
+#verify
+pub fn unavailability_trust_ms() -> Int64 {
+  5000L
+}
+
+/// Lifetime asked of PCP (1 h).
+#verify
+pub fn pcp_requested_lifetime_s() -> Int64 {
+  3600L
+}
+
+/// Lifetime asked of NAT-PMP (2 h).
+#verify
+pub fn natpmp_requested_lifetime_s() -> Int64 {
+  7200L
+}
+
+/// UPnP lease (2 h) and its fixed half lifetime (1 h).
+#verify
+pub fn upnp_lease_s() -> Int64 {
+  7200L
+}
+
+///|
+#verify
+pub fn upnp_half_lifetime_ms() -> Int64 {
+  3600000L
+}
+
+/// Backoff after `failures` consecutive failed attempts.
+#verify
+pub fn backoff_ms(failures : Int) -> Int64 {
+  let mut d = 1000L
+  let mut i = 1
+  while i < failures && d < 300000L {
+    d = d * 2L
+    i = i + 1
+  }
+  if d > 300000L {
+    300000L
+  } else {
+    d
+  }
+}
+
+/// UPnP mapping description (`PORT_MAPPING_DESCRIPTION`).
+pub fn upnp_description() -> String {
+  "iroh-portmap"
+}
+
+/// Which protocols to use.
+pub val struct MapperConfig {
+  pub enable_upnp : Bool
+  pub enable_pcp : Bool
+  pub enable_nat_pmp : Bool
+  pub protocol : Protocol
+}
+
+///|
+pub fn MapperConfig::default() -> MapperConfig {
+  MapperConfig::{ enable_upnp: true, enable_pcp: true, enable_nat_pmp: true, protocol: Protocol::Udp }
+}
+
+/// Which protocols are known to work (`ProbeOutput`).
+#derive(Eq)
+pub val struct ProbeOutput {
+  pub upnp : Bool
+  pub pcp : Bool
+  pub nat_pmp : Bool
+}
+
+///|
+pub fn ProbeOutput::all_available(self : ProbeOutput) -> Bool {
+  self.upnp && self.pcp && self.nat_pmp
+}
+
+/// A packet or request to send.
+pub enum Transmit {
+  /// UDP payload to `ip:port`.
+  Udp(Ipv4, Int, Bytes)
+  /// HTTP request `id` to `ip:port`; answer with `handle_http(id, ...)`.
+  Http(Int, Ipv4, Int, Bytes)
+}
+
+/// The mapping protocol in use.
+#derive(Eq)
+pub enum Method {
+  Pcp
+  NatPmp
+  Upnp
+}
+
+/// What the mapper tells its owner.
+#derive(Eq)
+pub enum MapperEvent {
+  /// A probe finished.
+  ProbeDone(ProbeOutput)
+  /// The external address changed (`None`: no mapping).
+  ExternalAddress(Option[(Ipv4, Int)])
+  /// A mapping attempt failed; the next is scheduled with backoff.
+  MappingFailed(String)
+}
+
+///|
+struct UpnpGateway {
+  ip : Ipv4
+  port : Int
+  /// The service found (`WANIPConnection:1/2` or `WANPPPConnection:1`),
+  /// named in every SOAP action.
+  service_type : String
+  /// Origin-form path on `ip:port` (resolved and checked, never another host).
+  control_url : String
+  schema : Array[ActionSchema]
+}
+
+///|
+struct Active {
+  method : Method
+  external_ip : Ipv4
+  external_port : Int
+  /// Renew at `deadline`; after a renewal deadline passed, expire at the next.
+  mut deadline : Int64
+  mut expire_after : Bool
+  half_ms : Int64
+  nonce : Bytes
+}
+
+/// Steps of the attempt in flight.
+#derive(Eq)
+enum Step {
+  Idle
+  PcpMap
+  PmpMap
+  PmpAddr
+  UpnpExternalIp
+  UpnpAdd
+  UpnpAddAny
+}
+
+/// Steps of the UPnP probe chain.
+#derive(Eq)
+enum UpnpProbe {
+  Off
+  Search
+  Description
+  Schema
+}
+
+/// The port mapper state machine.
+pub struct PortMapper {
+  config : MapperConfig
+  local_ip : Ipv4
+  gateway : Ipv4
+  mut local_port : Int
+  mut rng : UInt64
+  out : Array[Transmit]
+  events : Array[MapperEvent]
+  // Probe state.
+  mut last_probe : Int64
+  mut last_pcp : Int64
+  mut last_nat_pmp : Int64
+  mut last_upnp : Int64
+  mut upnp_gw : Option[UpnpGateway]
+  mut probing : Bool
+  mut probe_pcp_wait : Bool
+  mut probe_pmp_wait : Bool
+  mut probe_upnp : UpnpProbe
+  mut probe_deadline_udp : Int64
+  mut probe_deadline_upnp : Int64
+  mut probe_upnp_ip : Ipv4
+  mut probe_upnp_port : Int
+  mut probe_upnp_control : String
+  mut probe_upnp_service : String
+  mut http_probe_id : Int
+  mut want_mapping_after_probe : Bool
+  // Attempt state.
+  mut step : Step
+  mut step_deadline : Int64
+  mut nonce : Bytes
+  mut preferred : Option[(Ipv4, Int)]
+  mut pmp_port : Int
+  mut pmp_lifetime : Int64
+  mut upnp_ip : Ipv4
+  mut pmp_epoch : Int64
+  mut pmp_epoch_at : Int64
+  mut has_pmp_epoch : Bool
+  mut probe_upnp_path : String
+  mut upnp_try_port : Int
+  mut upnp_tries : Int
+  mut http_attempt_id : Int
+  mut next_http_id : Int
+  // Mapping state.
+  mut active : Option[Active]
+  mut failures : Int
+  mut retry_at : Int64
+  mut last_external : Option[(Ipv4, Int)]
+  mut deactivated : Bool
+}
+
+///|
+pub fn PortMapper::new(config : MapperConfig, local_ip : Ipv4, gateway : Ipv4, seed : UInt64) -> PortMapper {
+  PortMapper::{
+    config: config,
+    local_ip: local_ip,
+    gateway: gateway,
+    local_port: 0,
+    rng: seed,
+    out: [],
+    events: [],
+    last_probe: -1000000000L,
+    last_pcp: -1000000000L,
+    last_nat_pmp: -1000000000L,
+    last_upnp: -1000000000L,
+    upnp_gw: None,
+    probing: false,
+    probe_pcp_wait: false,
+    probe_pmp_wait: false,
+    probe_upnp: UpnpProbe::Off,
+    probe_deadline_udp: 0L,
+    probe_deadline_upnp: 0L,
+    probe_upnp_ip: Ipv4::{ bits: 0U },
+    probe_upnp_port: 0,
+    probe_upnp_control: "",
+    probe_upnp_service: "",
+    http_probe_id: -1,
+    want_mapping_after_probe: false,
+    step: Step::Idle,
+    step_deadline: 0L,
+    nonce: Bytes::new(12),
+    preferred: None,
+    pmp_port: 0,
+    pmp_lifetime: 0L,
+    upnp_ip: Ipv4::{ bits: 0U },
+    pmp_epoch: 0L,
+    pmp_epoch_at: 0L,
+    has_pmp_epoch: false,
+    probe_upnp_path: "/",
+    upnp_try_port: 0,
+    upnp_tries: 0,
+    http_attempt_id: -1,
+    next_http_id: 1,
+    active: None,
+    failures: 0,
+    retry_at: -1L,
+    last_external: None,
+    deactivated: false,
+  }
+}
+
+///|
+fn PortMapper::rand(self : PortMapper) -> UInt64 {
+  self.rng = self.rng + 0x9E3779B97F4A7C15UL
+  let mut z = self.rng
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL
+  z ^ (z >> 31)
+}
+
+///| Which protocols are trusted at `now` (`Probe::output`).
+pub fn PortMapper::probe_output(self : PortMapper, now : Int64) -> ProbeOutput {
+  ProbeOutput::{
+    upnp: self.upnp_gw is Some(_) && self.last_upnp + availability_trust_ms() > now,
+    pcp: self.last_pcp + availability_trust_ms() > now,
+    nat_pmp: self.last_nat_pmp + availability_trust_ms() > now,
+  }
+}
+
+/// Starts a probe of every enabled protocol not already known to work.
+pub fn PortMapper::probe(self : PortMapper, now : Int64) -> Unit {
+  if self.probing {
+    return
+  }
+  let have = self.probe_output(now)
+  self.probing = true
+  self.probe_deadline_udp = now + recv_timeout_ms()
+  self.probe_deadline_upnp = now + upnp_search_timeout_ms()
+  if self.config.enable_pcp && !have.pcp {
+    self.probe_pcp_wait = true
+    self.out.push(Transmit::Udp(self.gateway, server_port(), pcp_announce(ipv4_mapped(self.local_ip)).encode()))
+  }
+  if self.config.enable_nat_pmp && !have.nat_pmp {
+    self.probe_pmp_wait = true
+    self.out.push(Transmit::Udp(self.gateway, server_port(), NatPmpRequest::ExternalAddress.encode()))
+  }
+  if self.config.enable_upnp && !have.upnp {
+    self.probe_upnp = UpnpProbe::Search
+    self.out.push(Transmit::Udp(ssdp_multicast_addr(), ssdp_port(), ssdp_search_request().to_bytes()))
+  }
+  self.check_probe_done(now)
+}
+
+///|
+fn PortMapper::check_probe_done(self : PortMapper, now : Int64) -> Unit {
+  if self.probing && !self.probe_pcp_wait && !self.probe_pmp_wait && self.probe_upnp == UpnpProbe::Off {
+    self.probing = false
+    self.last_probe = now
+    self.events.push(MapperEvent::ProbeDone(self.probe_output(now)))
+    if self.want_mapping_after_probe {
+      self.want_mapping_after_probe = false
+      self.get_mapping(now)
+    }
+  }
+}
+
+/// Sets the local port to map (`0` for none) and gets a mapping for it,
+/// releasing the mapping of the previous port (`update_local_port`).
+pub fn PortMapper::update_local_port(self : PortMapper, now : Int64, port : Int) -> Unit {
+  self.deactivated = false
+  if port != self.local_port {
+    let prev = self.last_external
+    self.release_active()
+    self.step = Step::Idle
+    self.local_port = port
+    self.failures = 0
+    self.get_mapping_with(now, prev)
+  } else if self.active is None {
+    self.get_mapping(now)
+  }
+}
+
+/// Asks for a mapping of the current local port (`procure_mapping`).
+pub fn PortMapper::procure_mapping(self : PortMapper, now : Int64) -> Unit {
+  self.deactivated = false
+  if self.active is None && self.step == Step::Idle {
+    self.get_mapping(now)
+  }
+}
+
+/// Releases the mapping and stops renewing it (`deactivate`).
+pub fn PortMapper::deactivate(self : PortMapper, now : Int64) -> Unit {
+  let _ = now
+  self.release_active()
+  self.step = Step::Idle
+  self.deactivated = true
+  self.retry_at = -1L
+}
+
+///| The current external address.
+pub fn PortMapper::external_address(self : PortMapper) -> Option[(Ipv4, Int)] {
+  match self.active {
+    Some(a) => Some((a.external_ip, a.external_port))
+    None => None
+  }
+}
+
+///| The protocol of the current mapping.
+pub fn PortMapper::method(self : PortMapper) -> Option[Method] {
+  match self.active {
+    Some(a) => Some(a.method)
+    None => None
+  }
+}
+
+///|
+fn PortMapper::get_mapping(self : PortMapper, now : Int64) -> Unit {
+  let prev = match self.active {
+    Some(a) => Some((a.external_ip, a.external_port))
+    None => None
+  }
+  self.get_mapping_with(now, prev)
+}
+
+///|
+fn PortMapper::get_mapping_with(self : PortMapper, now : Int64, prev : Option[(Ipv4, Int)]) -> Unit {
+  if self.local_port == 0 || self.deactivated || self.step != Step::Idle {
+    return
+  }
+  self.preferred = prev
+  let p = self.probe_output(now)
+  if p.pcp {
+    self.start_pcp(now)
+  } else if p.nat_pmp {
+    self.start_pmp(now)
+  } else if p.upnp {
+    self.start_upnp(now)
+  } else if self.last_probe + unavailability_trust_ms() <= now {
+    // Nothing known: probe first, then map with what answered.
+    self.want_mapping_after_probe = true
+    self.probe(now)
+  } else {
+    self.fail(now, "no port mapping protocol available")
+  }
+}
+
+///|
+fn PortMapper::start_pcp(self : PortMapper, now : Int64) -> Unit {
+  let nonce = Bytes::new(12)
+  put_u64(nonce, 0, self.rand())
+  let r = self.rand()
+  for i in 0..<4 {
+    nonce[8 + i] = ((r >> (i * 8)) & 255UL).to_int().to_byte()
+  }
+  self.nonce = nonce
+  let (pref_ip, pref_port) = match self.preferred {
+    Some((ip, port)) => (Some(ip), Some(port))
+    None => (None, None)
+  }
+  let req = pcp_mapping(nonce, self.config.protocol, self.local_port, self.local_ip, pref_port, pref_ip, pcp_requested_lifetime_s())
+  self.out.push(Transmit::Udp(self.gateway, server_port(), req.encode()))
+  self.step = Step::PcpMap
+  self.step_deadline = now + recv_timeout_ms()
+}
+
+///|
+fn put_u64(b : Bytes, off : Int, v : UInt64) -> Unit {
+  for i in 0..<8 {
+    b[off + i] = ((v >> (56 - 8 * i)) & 255UL).to_int().to_byte()
+  }
+}
+
+///|
+fn PortMapper::start_pmp(self : PortMapper, now : Int64) -> Unit {
+  let pref = match self.preferred {
+    Some((_, port)) => port
+    None => 0
+  }
+  let req = NatPmpRequest::Mapping(self.config.protocol, self.local_port, pref, natpmp_requested_lifetime_s())
+  self.out.push(Transmit::Udp(self.gateway, server_port(), req.encode()))
+  self.step = Step::PmpMap
+  self.step_deadline = now + recv_timeout_ms()
+}
+
+///|
+fn PortMapper::start_upnp(self : PortMapper, now : Int64) -> Unit {
+  match self.upnp_gw {
+    Some(gw) => {
+      let id = self.next_id()
+      self.http_attempt_id = id
+      match soap_http_request_for(gw.service_type, gw.ip, gw.port, gw.control_url, "GetExternalIPAddress", soap_get_external_ip_for(gw.service_type)) {
+        Ok(req) => {
+          self.out.push(Transmit::Http(id, gw.ip, gw.port, req))
+          self.step = Step::UpnpExternalIp
+          self.step_deadline = now + upnp_search_timeout_ms()
+          self.upnp_tries = 0
+        }
+        Err(_) => self.fail(now, "upnp request")
+      }
+    }
+    None => self.fail(now, "no upnp gateway")
+  }
+}
+
+///|
+fn PortMapper::next_id(self : PortMapper) -> Int {
+  let id = self.next_http_id
+  self.next_http_id = self.next_http_id + 1
+  id
+}
+
+///|
+fn PortMapper::fail(self : PortMapper, now : Int64, why : String) -> Unit {
+  self.step = Step::Idle
+  self.failures = self.failures + 1
+  self.retry_at = now + backoff_ms(self.failures)
+  self.events.push(MapperEvent::MappingFailed(why))
+}
+
+///|
+fn PortMapper::succeed(self : PortMapper, now : Int64, a : Active) -> Unit {
+  self.step = Step::Idle
+  self.failures = 0
+  self.retry_at = -1L
+  a.deadline = now + a.half_ms
+  self.active = Some(a)
+  self.set_external(Some((a.external_ip, a.external_port)))
+}
+
+///|
+fn PortMapper::set_external(self : PortMapper, e : Option[(Ipv4, Int)]) -> Unit {
+  let changed = match (self.last_external, e) {
+    (None, None) => false
+    (Some((a, p)), Some((b, q))) => a != b || p != q
+    _ => true
+  }
+  if changed {
+    self.last_external = e
+    self.events.push(MapperEvent::ExternalAddress(e))
+  }
+}
+
+///|
+fn PortMapper::release_active(self : PortMapper) -> Unit {
+  match self.active {
+    Some(a) => {
+      match a.method {
+        Method::Pcp => {
+          let req = pcp_mapping(a.nonce, self.config.protocol, self.local_port, self.local_ip, None, None, 0L)
+          self.out.push(Transmit::Udp(self.gateway, server_port(), req.encode()))
+        }
+        Method::NatPmp => {
+          let req = NatPmpRequest::Mapping(self.config.protocol, self.local_port, 0, 0L)
+          self.out.push(Transmit::Udp(self.gateway, server_port(), req.encode()))
+        }
+        Method::Upnp =>
+        match self.upnp_gw {
+          Some(gw) => {
+            let args = schema_args(gw.schema, "DeletePortMapping").unwrap_or(default_delete_port_mapping_args())
+            match soap_http_request_for(gw.service_type, gw.ip, gw.port, gw.control_url, "DeletePortMapping", soap_delete_port_mapping_for(gw.service_type, args, self.config.protocol, a.external_port)) {
+              Ok(req) => self.out.push(Transmit::Http(self.next_id(), gw.ip, gw.port, req))
+              Err(_) => ()
+            }
+          }
+          None => ()
+        }
+      }
+      self.active = None
+      self.set_external(None)
+    }
+    None => ()
+  }
+}
+
+/// Feeds a UDP packet from `ip:port` (gateway answers, NAT-PMP or PCP
+/// announcements, SSDP answers).
+pub fn PortMapper::handle_udp(self : PortMapper, now : Int64, ip : Ipv4, port : Int, data : Bytes) -> Unit {
+  if port == ssdp_port() {
+    self.on_ssdp(now, ip, data)
+    return
+  }
+  if ip != self.gateway || (port != server_port() && port != natpmp_client_port()) {
+    return
+  }
+  if data.length() == 0 {
+    return
+  }
+  if data[0].to_int() == 2 {
+    self.on_pcp(now, data)
+  } else if data[0].to_int() == 0 {
+    // A NAT-PMP-only gateway answers a PCP request with a NAT-PMP
+    // `UnsupportedVersion` (RFC 6887 §9): that is the PCP answer.
+    let unsupported = data.length() >= 4 && (data[1].to_int() & 128) != 0 && data[2].to_int() == 0 && data[3].to_int() == 1
+    if unsupported && (self.step == Step::PcpMap || self.probe_pcp_wait) {
+      self.on_pcp(now, data)
+    } else {
+      self.on_pmp(now, data)
+    }
+  }
+}
+
+///|
+fn PortMapper::on_pcp(self : PortMapper, now : Int64, data : Bytes) -> Unit {
+  match decode_pcp_response(data) {
+    Ok(r) =>
+    match r.map {
+      None => {
+        // ANNOUNCE: a probe answer, or an unsolicited announcement after
+        // the gateway lost its state: map again.
+        self.last_pcp = now
+        if self.probe_pcp_wait {
+          self.probe_pcp_wait = false
+          self.check_probe_done(now)
+        } else {
+          match self.active {
+            Some(a) =>
+            if a.method == Method::Pcp && self.step == Step::Idle {
+              self.get_mapping(now)
+            }
+            None => ()
+          }
+        }
+      }
+      Some(m) => {
+        if self.step != Step::PcpMap {
+          return
+        }
+        if !nonce_eq(m.nonce, self.nonce) {
+          // A late answer to an earlier request (a release, a timed out
+          // attempt): not ours, keep waiting.
+          return
+        }
+        if m.protocol != iana_protocol(self.config.protocol) {
+          return self.fail(now, "received mapping does not match the requested protocol")
+        }
+        if m.internal_port != self.local_port {
+          return self.fail(now, "received mapping is for a local port that does not match the requested one")
+        }
+        if m.external_port == 0 {
+          return self.fail(now, "received 0 external port for mapping")
+        }
+        if r.lifetime == 0L {
+          return self.fail(now, "mapping refused (lifetime 0)")
+        }
+        match to_ipv4_mapped(m.external_address) {
+          Some(ip) => {
+            self.last_pcp = now
+            self.succeed(now, Active::{
+              method: Method::Pcp,
+              external_ip: ip,
+              external_port: m.external_port,
+              deadline: 0L,
+              expire_after: false,
+              half_ms: half_lifetime_ms(r.lifetime),
+              nonce: self.nonce,
+            })
+          }
+          None => self.fail(now, "received external address is not ipv4")
+        }
+      }
+    }
+    Err(PcpError::NatPmpOnly) => {
+      // RFC 6887 §9: the gateway speaks only NAT-PMP.
+      self.last_pcp = -1000000000L
+      self.last_nat_pmp = now
+      if self.probe_pcp_wait {
+        self.probe_pcp_wait = false
+        self.check_probe_done(now)
+      }
+      if self.step == Step::PcpMap && self.config.enable_nat_pmp {
+        self.step = Step::Idle
+        self.start_pmp(now)
+      }
+    }
+    Err(e) =>
+    if self.step == Step::PcpMap {
+      let why = match e {
+        PcpError::ErrorCode(c, _) => "PCP error: " + c.to_string()
+        _ => "PCP protocol error"
+      }
+      self.fail(now, why)
+    } else if self.probe_pcp_wait {
+      self.probe_pcp_wait = false
+      self.check_probe_done(now)
+    }
+  }
+}
+
+///|
+fn PortMapper::on_pmp(self : PortMapper, now : Int64, data : Bytes) -> Unit {
+  match decode_natpmp_response(data) {
+    Ok(NatPmpResponse::PublicAddress(epoch, ip)) => {
+      self.last_nat_pmp = now
+      if self.probe_pmp_wait {
+        self.probe_pmp_wait = false
+        self.check_probe_done(now)
+      }
+      if self.check_epoch(now, epoch) {
+        return
+      }
+      if self.step == Step::PmpAddr {
+        self.succeed(now, Active::{
+          method: Method::NatPmp,
+          external_ip: ip,
+          external_port: self.pmp_port,
+          deadline: 0L,
+          expire_after: false,
+          half_ms: half_lifetime_ms(self.pmp_lifetime),
+          nonce: Bytes::new(0),
+        })
+      } else {
+        // An address change announcement (RFC 6886 §3.2.1).
+        match self.active {
+          Some(a) =>
+          if a.method == Method::NatPmp && a.external_ip != ip {
+            let moved = Active::{
+              method: a.method,
+              external_ip: ip,
+              external_port: a.external_port,
+              deadline: a.deadline,
+              expire_after: a.expire_after,
+              half_ms: a.half_ms,
+              nonce: a.nonce,
+            }
+            self.active = Some(moved)
+            self.set_external(Some((ip, a.external_port)))
+          }
+          None => ()
+        }
+      }
+    }
+    Ok(NatPmpResponse::PortMap(proto, epoch, private_port, external_port, lifetime)) => {
+      if self.step != Step::PmpMap {
+        return
+      }
+      self.note_epoch(now, epoch)
+      if private_port != self.local_port || proto != self.config.protocol {
+        return self.fail(now, "server returned unexpected response for mapping request")
+      }
+      if external_port == 0 {
+        return self.fail(now, "received 0 port from server as external port")
+      }
+      if lifetime == 0L {
+        return self.fail(now, "mapping refused (lifetime 0)")
+      }
+      self.last_nat_pmp = now
+      self.pmp_port = external_port
+      self.pmp_lifetime = lifetime
+      self.out.push(Transmit::Udp(self.gateway, server_port(), NatPmpRequest::ExternalAddress.encode()))
+      self.step = Step::PmpAddr
+      self.step_deadline = now + recv_timeout_ms()
+    }
+    Err(e) =>
+    if self.step == Step::PmpMap || self.step == Step::PmpAddr {
+      self.fail(now, "NAT-PMP: " + e.to_string())
+    } else if self.probe_pmp_wait {
+      self.probe_pmp_wait = false
+      self.check_probe_done(now)
+    }
+  }
+}
+
+///|
+fn PortMapper::on_ssdp(self : PortMapper, now : Int64, from : Ipv4, data : Bytes) -> Unit {
+  if self.probe_upnp != UpnpProbe::Search {
+    return
+  }
+  match parse_ssdp_response(data.to_string()) {
+    Ok(r) => {
+      // The description must be fetched from the host that answered, on a
+      // usable unicast address: no request on behalf of a spoofed answer to
+      // loopback, link-local (cloud metadata), multicast or broadcast.
+      if r.ip != from || !is_usable_gateway_addr(r.ip) || r.port == 0 {
+        return
+      }
+      self.probe_upnp_path = r.path
+      let id = self.next_id()
+      self.http_probe_id = id
+      self.probe_upnp_ip = r.ip
+      self.probe_upnp_port = r.port
+      match http_get_request(r.ip, r.port, r.path) {
+        Ok(req) => {
+          self.out.push(Transmit::Http(id, r.ip, r.port, req))
+          self.probe_upnp = UpnpProbe::Description
+        }
+        Err(_) => ()
+      }
+    }
+    Err(_) => ()
+  }
+  let _ = now
+}
+
+/// The body of an HTTP response (by `Content-Length`, else to the end).
+pub fn http_response_body(raw : Bytes) -> Option[(Int, String)] {
+  match http1::parse_response(raw) {
+    Ok(http1::ParseStatus::Complete(r, n)) => {
+      let end = match r.content_length() {
+        Some(cl) => if cl >= 0L && cl <= (raw.length() - n).to_int64() { n + cl.to_int() } else { raw.length() }
+        None => raw.length()
+      }
+      Some((r.status, raw.slice(n, end).to_string()))
+    }
+    _ => None
+  }
+}
+
+/// Feeds the complete HTTP response to request `id`.
+pub fn PortMapper::handle_http(self : PortMapper, now : Int64, id : Int, raw : Bytes) -> Unit {
+  let body = match http_response_body(raw) {
+    Some((_, b)) => b
+    None => ""
+  }
+  if id == self.http_probe_id {
+    self.on_upnp_probe(now, body)
+  } else if id == self.http_attempt_id {
+    self.on_upnp_attempt(now, body)
+  }
+}
+
+///|
+fn PortMapper::on_upnp_probe(self : PortMapper, now : Int64, body : String) -> Unit {
+  match self.probe_upnp {
+    UpnpProbe::Description =>
+    match parse_device_description(body) {
+      Ok(urls) => {
+        let control = resolve_upnp_url(self.probe_upnp_ip, self.probe_upnp_port, self.probe_upnp_path, urls.control_url)
+        let scpd = resolve_upnp_url(self.probe_upnp_ip, self.probe_upnp_port, self.probe_upnp_path, urls.scpd_url)
+        let (control_path, scpd_path) = match (control, scpd) {
+          (Some(c), Some(d)) => (c, d)
+          _ => return self.end_upnp_probe(now, None)
+        }
+        self.probe_upnp_control = control_path
+        self.probe_upnp_service = urls.service_type
+        let id = self.next_id()
+        self.http_probe_id = id
+        match http_get_request(self.probe_upnp_ip, self.probe_upnp_port, scpd_path) {
+          Ok(req) => {
+            self.out.push(Transmit::Http(id, self.probe_upnp_ip, self.probe_upnp_port, req))
+            self.probe_upnp = UpnpProbe::Schema
+          }
+          Err(_) => self.end_upnp_probe(now, None)
+        }
+      }
+      Err(_) => self.end_upnp_probe(now, None)
+    }
+    UpnpProbe::Schema =>
+    match parse_service_description(body) {
+      Ok(schema) =>
+      self.end_upnp_probe(now, Some(UpnpGateway::{
+        ip: self.probe_upnp_ip,
+        port: self.probe_upnp_port,
+        service_type: self.probe_upnp_service,
+        control_url: self.probe_upnp_control,
+        schema: schema,
+      }))
+      Err(_) => self.end_upnp_probe(now, None)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn PortMapper::end_upnp_probe(self : PortMapper, now : Int64, gw : Option[UpnpGateway]) -> Unit {
+  match gw {
+    Some(g) => {
+      self.upnp_gw = Some(g)
+      self.last_upnp = now
+    }
+    None => ()
+  }
+  self.probe_upnp = UpnpProbe::Off
+  self.http_probe_id = -1
+  self.check_probe_done(now)
+}
+
+///|
+fn PortMapper::on_upnp_attempt(self : PortMapper, now : Int64, body : String) -> Unit {
+  let gw = match self.upnp_gw {
+    Some(g) => g
+    None => return self.fail(now, "no upnp gateway")
+  }
+  match self.step {
+    Step::UpnpExternalIp =>
+    match parse_get_external_ip(body) {
+      Ok(ip) => {
+        self.upnp_ip = ip
+        match self.preferred {
+          Some((_, port)) => self.upnp_add(now, gw, port)
+          None => self.upnp_add_any(now, gw)
+        }
+      }
+      Err(UpnpError::NotIpv4) => self.fail(now, "igd device's external ip is ipv6")
+      Err(_) => self.fail(now, "Get external IP")
+    }
+    Step::UpnpAdd =>
+    match parse_add_port_mapping(body) {
+      Ok(_) => self.upnp_done(now, self.upnp_try_port)
+      Err(UpnpError::PortInUse) =>
+      if self.upnp_tries >= 20 {
+        self.fail(now, "Add any port: no ports available")
+      } else {
+        self.upnp_add_random(now, gw)
+      }
+      Err(UpnpError::SamePortValuesRequired) =>
+      if self.upnp_try_port != self.local_port {
+        self.upnp_add(now, gw, self.local_port)
+      } else {
+        self.fail(now, "Add any port")
+      }
+      Err(_) =>
+      match self.preferred {
+        Some(_) => {
+          self.preferred = None
+          self.upnp_add_any(now, gw)
+        }
+        None => self.fail(now, "Add any port")
+      }
+    }
+    Step::UpnpAddAny =>
+    match parse_add_any_port_mapping(body) {
+      Ok(p) => self.upnp_done(now, p)
+      Err(_) => self.fail(now, "Add any port")
+    }
+    _ => ()
+  }
+}
+
+///|
+fn PortMapper::upnp_done(self : PortMapper, now : Int64, port : Int) -> Unit {
+  if port == 0 {
+    return self.fail(now, "Zero external port")
+  }
+  self.succeed(now, Active::{
+    method: Method::Upnp,
+    external_ip: self.upnp_ip,
+    external_port: port,
+    deadline: 0L,
+    expire_after: false,
+    half_ms: upnp_half_lifetime_ms(),
+    nonce: Bytes::new(0),
+  })
+}
+
+///|
+fn PortMapper::upnp_send(self : PortMapper, now : Int64, gw : UpnpGateway, action : String, body : String, step : Step) -> Unit {
+  let id = self.next_id()
+  self.http_attempt_id = id
+  match soap_http_request_for(gw.service_type, gw.ip, gw.port, gw.control_url, action, body) {
+    Ok(req) => {
+      self.out.push(Transmit::Http(id, gw.ip, gw.port, req))
+      self.step = step
+      self.step_deadline = now + upnp_search_timeout_ms()
+    }
+    Err(_) => self.fail(now, "upnp request")
+  }
+}
+
+///|
+fn PortMapper::upnp_add(self : PortMapper, now : Int64, gw : UpnpGateway, port : Int) -> Unit {
+  self.upnp_try_port = port
+  self.upnp_tries = self.upnp_tries + 1
+  let args = schema_args(gw.schema, "AddPortMapping").unwrap_or(default_add_port_mapping_args())
+  let body = soap_add_port_mapping_for(gw.service_type, args, self.config.protocol, port, self.local_ip, self.local_port, upnp_lease_s(), upnp_description())
+  self.upnp_send(now, gw, "AddPortMapping", body, Step::UpnpAdd)
+}
+
+///|
+fn PortMapper::upnp_add_random(self : PortMapper, now : Int64, gw : UpnpGateway) -> Unit {
+  let port = 32768 + (self.rand() % 32767UL).to_int()
+  self.upnp_add(now, gw, port)
+}
+
+///|
+fn PortMapper::upnp_add_any(self : PortMapper, now : Int64, gw : UpnpGateway) -> Unit {
+  match schema_args(gw.schema, "AddAnyPortMapping") {
+    Some(args) => {
+      let port = 32768 + (self.rand() % 32767UL).to_int()
+      let body = soap_add_any_port_mapping_for(gw.service_type, args, self.config.protocol, port, self.local_ip, self.local_port, upnp_lease_s(), upnp_description())
+      self.upnp_send(now, gw, "AddAnyPortMapping", body, Step::UpnpAddAny)
+    }
+    None => self.upnp_add_random(now, gw)
+  }
+}
+
+/// The next instant `handle_timeout` must run.
+pub fn PortMapper::poll_timeout(self : PortMapper) -> Option[Int64] {
+  let mut best : Option[Int64] = None
+  let consider = fn(t : Int64, b : Option[Int64]) -> Option[Int64] {
+    match b {
+      Some(x) => Some(if t < x { t } else { x })
+      None => Some(t)
+    }
+  }
+  if self.probe_pcp_wait || self.probe_pmp_wait {
+    best = consider(self.probe_deadline_udp, best)
+  }
+  if self.probe_upnp != UpnpProbe::Off {
+    best = consider(self.probe_deadline_upnp, best)
+  }
+  if self.step != Step::Idle {
+    best = consider(self.step_deadline, best)
+  }
+  match self.active {
+    Some(a) => best = consider(a.deadline, best)
+    None => ()
+  }
+  if self.retry_at >= 0L {
+    best = consider(self.retry_at, best)
+  }
+  best
+}
+
+/// Runs timers: probe and answer timeouts, renewals, expiry, retries.
+pub fn PortMapper::handle_timeout(self : PortMapper, now : Int64) -> Unit {
+  if (self.probe_pcp_wait || self.probe_pmp_wait) && now >= self.probe_deadline_udp {
+    self.probe_pcp_wait = false
+    self.probe_pmp_wait = false
+    self.check_probe_done(now)
+  }
+  if self.probe_upnp != UpnpProbe::Off && now >= self.probe_deadline_upnp {
+    self.end_upnp_probe(now, None)
+  }
+  if self.step != Step::Idle && now >= self.step_deadline {
+    if self.step == Step::PcpMap && self.config.enable_nat_pmp && self.probe_output(now).nat_pmp {
+      self.step = Step::Idle
+      self.start_pmp(now)
+    } else {
+      self.fail(now, "read timeout")
+    }
+  }
+  match self.active {
+    Some(a) =>
+    if now >= a.deadline {
+      if a.expire_after {
+        self.active = None
+        self.set_external(None)
+        self.get_mapping_with(now, None)
+      } else {
+        a.deadline = now + a.half_ms
+        a.expire_after = true
+        if self.step == Step::Idle {
+          self.renew(now, a)
+        }
+      }
+    }
+    None => ()
+  }
+  // A due retry is always consumed: a failed renewal of a live mapping is
+  // retried (until the mapping expires), a failed first mapping starts over.
+  if self.retry_at >= 0L && now >= self.retry_at && self.step == Step::Idle {
+    self.retry_at = -1L
+    match self.active {
+      Some(a) => self.renew(now, a)
+      None => self.get_mapping_with(now, self.last_external)
+    }
+  }
+}
+
+///| Asks the gateway to extend mapping `a`, with the same protocol.
+fn PortMapper::renew(self : PortMapper, now : Int64, a : Active) -> Unit {
+  if self.deactivated || self.local_port == 0 {
+    return
+  }
+  self.preferred = Some((a.external_ip, a.external_port))
+  match a.method {
+    Method::Pcp => self.renew_pcp(now, a)
+    Method::NatPmp => self.start_pmp(now)
+    Method::Upnp => self.start_upnp(now)
+  }
+}
+
+/// Half a lifetime in ms, at least 1 s (a lifetime of 1 s would otherwise
+/// renew in a tight loop).
+#verify
+pub fn half_lifetime_ms(lifetime_s : Int64) -> Int64 {
+  let h = lifetime_s / 2L * 1000L
+  if h < 1000L {
+    1000L
+  } else {
+    h
+  }
+}
+
+/// Constant-time comparison of a received 12-byte nonce with ours.
+fn nonce_eq(got : ImmBytes, want : Bytes) -> Bool {
+  if got.length() != 12 || want.length() != 12 {
+    return false
+  }
+  let mut diff = 0
+  for i in 0..<12 {
+    diff = diff | (got[i].to_int() ^ want[i].to_int())
+  }
+  diff == 0
+}
+
+/// Whether a UPnP description may be fetched from `ip`: not unspecified
+/// (`0/8`), loopback (`127/8`), link-local (`169.254/16`, cloud metadata),
+/// multicast (`224/4`), reserved (`240/4`) or broadcast.
+pub fn is_usable_gateway_addr(ip : Ipv4) -> Bool {
+  let a = ((ip.bits >> 24) & 255U).reinterpret_as_int()
+  let b = ((ip.bits >> 16) & 255U).reinterpret_as_int()
+  !(a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224)
+}
+
+/// Records the gateway epoch of a NAT-PMP answer.
+fn PortMapper::note_epoch(self : PortMapper, now : Int64, epoch : Int64) -> Unit {
+  self.pmp_epoch = epoch
+  self.pmp_epoch_at = now
+  self.has_pmp_epoch = true
+}
+
+/// RFC 6886 §3.6: an epoch that went backwards (or too slowly) means the
+/// gateway lost its mappings: map again. Returns `true` when it did.
+fn PortMapper::check_epoch(self : PortMapper, now : Int64, epoch : Int64) -> Bool {
+  let lost = self.has_pmp_epoch && !natpmp_epoch_valid(self.pmp_epoch, self.pmp_epoch_at, epoch, now)
+  self.note_epoch(now, epoch)
+  if !lost {
+    return false
+  }
+  match self.active {
+    Some(a) =>
+    if a.method == Method::NatPmp && self.step == Step::Idle {
+      self.renew(now, a)
+      return true
+    }
+    None => ()
+  }
+  false
+}
+
+///|
+fn PortMapper::renew_pcp(self : PortMapper, now : Int64, a : Active) -> Unit {
+  self.nonce = a.nonce
+  let req = pcp_mapping(a.nonce, self.config.protocol, self.local_port, self.local_ip, Some(a.external_port), Some(a.external_ip), pcp_requested_lifetime_s())
+  self.out.push(Transmit::Udp(self.gateway, server_port(), req.encode()))
+  self.step = Step::PcpMap
+  self.step_deadline = now + recv_timeout_ms()
+}
+
+///| Next packet or request to send.
+pub fn PortMapper::poll_transmit(self : PortMapper) -> Option[Transmit] {
+  if self.out.length() == 0 {
+    None
+  } else {
+    Some(self.out.remove(0))
+  }
+}
+
+///| Next event for the owner.
+pub fn PortMapper::poll_event(self : PortMapper) -> Option[MapperEvent] {
+  if self.events.length() == 0 {
+    None
+  } else {
+    Some(self.events.remove(0))
+  }
+}

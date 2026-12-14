@@ -4942,3 +4942,13 @@ _stdout SHA-256 identical across all implementations and rounds: `cfa251a98ea173
 stdout SHA-256：frames `7b1f43819035c77f64deae97fe597b24c1021844ccf0b181ff7acd6856864ed2`，mux / mux_shared `eb1ce47b4153189822c6d87419ee236c1323f56631e54d13870d025fe86bddbd`，shell `9e64de0d3b4a8230fa9caa973399f566ce11be485e418e99e89fb67f9686005c`。
 
 如实说明：领先项为流复用路由本身 1.08×（开放寻址 ID 表 + 原地改写，稳态零分配，对 SipHash `HashMap`）；包编解码 0.95×、Shell v2 0.96×；落后项为“每帧新分配 64 B 负载”的流复用 0.73×——差距在运行时：Pion 的 `Bytes` 是对象 + 缓冲两次分配，Rust 的 `Vec` / `Bytes` 拷贝是一次 `malloc`，每帧多约 24 ns。
+## `iroh_relay` / `portmapper` v0.1.0 (Rust `iroh-relay` 1.3.0 / `portmapper` 0.19.3 + `igd-next` 0.17.1)
+
+Linux x86_64 (Intel Xeon @ 2.20 GHz, 12 vCPU, idle VM), `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `pionc` built from `AFK-surf/pion@835e38ca`, both `--release`, `--warmup 1 --rounds 9`, stdout SHA-256 identical across implementations and rounds. Run with `python3 packages/<name>/bench/bench_compare.py`. The Rust programs reuse the upstream crate-private codecs copied verbatim (see each package README).
+
+| Workload | Pion median (ms) | Rust median (ms) | Pion p95 / Rust p95 (ms) | ns/op (Pion / Rust) | Peak RSS (Pion / Rust) | Pion vs Rust |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `iroh_relay`: 100k relayed 1,200 B datagrams client → server → client + 10k Ping/Pong + 25k UDP relay packets | 105.876 | 98.218 | 108.316 / 99.224 | 1058.76 / 982.18 | 2.00 / 4.25 MiB | 0.93x (behind) |
+| `portmapper`: 100k PCP MAP + 100k NAT-PMP exchanges, 25k SSDP + SOAP build/parse | 335.946 | 602.780 | 337.021 / 608.897 | 3359.46 / 6027.80 | 2.12 / 2.25 MiB | 1.79x (ahead) |
+
+`iroh_relay` stays 7% behind: zeroed frame buffers and per-frame view and event objects cost more than Rust's `BytesMut` and `Bytes` slicing. `portmapper` is ahead on the mixed binary + XML workload (the split per part was not measured).

@@ -1,0 +1,773 @@
+///| Sans-IO relay server (`server/http_server.rs`, `server/clients.rs`,
+///| `server/client.rs`, `server/udp.rs`): authenticates connections,
+///| routes datagrams between endpoints, keeps a bounded queue per client
+///| (drops when full, drops packets that waited longer than
+///| `MAX_PACKET_WAIT`), pings clients and closes the ones whose pong does not
+///| come, tells peers when a sender disconnects (`EndpointGone`) and handles
+///| several connections of the same endpoint id. Connection ids are chosen
+///| by the caller; the UDP way is keyed by the token handed out in the
+///| upgrade answer.
+import "crypto"
+import "netaddr"
+
+/// Server tunables.
+pub val struct ServerConfig {
+  /// Datagram frames queued per client before new ones are dropped.
+  pub queue_depth : Int
+  /// Idle time before the server pings a client (ms).
+  pub ping_interval_ms : Int64
+  /// Upper bound of the pong timeout (ms).
+  pub ping_timeout_ms : Int64
+  /// Datagrams that waited longer than this are dropped (ms).
+  pub max_packet_wait_ms : Int64
+  /// Capacity of the key cache.
+  pub key_cache_capacity : Int
+  /// Connections accepted at once (authenticated or not).
+  pub max_connections : Int
+  /// Time a connection has to authenticate (ms).
+  pub handshake_timeout_ms : Int64
+}
+
+///|
+pub fn ServerConfig::default() -> ServerConfig {
+  ServerConfig::{
+    queue_depth: per_client_send_queue_depth(),
+    ping_interval_ms: ping_interval_ms(),
+    ping_timeout_ms: ping_timeout_ms(),
+    max_packet_wait_ms: max_packet_wait_ms(),
+    key_cache_capacity: 1048576,
+    max_connections: 65536,
+    handshake_timeout_ms: 10000L,
+  }
+}
+
+/// UDP datagrams one relayed batch may turn into (a batch of 64 KiB with a
+/// 1-byte segment size would otherwise become 65,501 packets).
+#verify
+pub fn max_udp_segments_per_batch() -> Int {
+  64
+}
+
+/// UDP packets waiting in `poll_udp_transmit` before new ones are dropped.
+#verify
+pub fn max_udp_queue() -> Int {
+  4096
+}
+
+/// Destinations remembered per sender for `EndpointGone`.
+#verify
+pub fn max_sent_to_per_endpoint() -> Int {
+  4096
+}
+
+/// What the server tells its owner.
+#derive(Eq)
+pub enum ServerEvent {
+  /// A connection authenticated and was authorized.
+  ClientConnected(Int, EndpointId, Mechanism)
+  /// A connection closed (by `disconnect`, a protocol error or a ping
+  /// timeout); the owner closes its socket.
+  ClientClosed(Int, RelayError)
+}
+
+/// Counters (`server::Metrics`).
+pub struct ServerStats {
+  pub mut packets_forwarded : Int64
+  pub mut bytes_forwarded : Int64
+  pub mut dropped_no_client : Int64
+  pub mut dropped_queue_full : Int64
+  pub mut dropped_expired : Int64
+  pub mut dropped_udp_no_addr : Int64
+  pub mut dropped_udp_too_large : Int64
+  pub mut pings_sent : Int64
+  pub mut pongs_sent : Int64
+  pub mut dropped_udp_queue_full : Int64
+  pub mut dropped_control : Int64
+}
+
+///|
+struct Conn {
+  id : Int
+  version : ProtocolVersion
+  mut authed : Bool
+  mut closed : Bool
+  challenge : Bytes
+  mut endpoint : EndpointId
+  ctrl : Fifo[ImmBytes]
+  /// Encoded `RelayToClientDatagram(Batch)` frames and when they were queued.
+  data : Fifo[ImmBytes]
+  data_at : Fifo[Int64]
+  ping : PingTracker
+  mut last_rx : Int64
+  accepted_at : Int64
+  udp_token : Option[Bytes]
+  mut udp_addr : Option[netaddr::SocketAddr]
+  /// The last destination recorded in `sent_to` for this sender.
+  mut ld0 : UInt64
+  mut ld1 : UInt64
+  mut ld2 : UInt64
+  mut ld3 : UInt64
+  mut has_last_dst : Bool
+}
+
+///|
+struct EndpointState {
+  mut active : Int
+  mut active_conn : Conn
+  inactive : Array[Int]
+}
+
+///|
+fn k4(id : EndpointId) -> (UInt64, UInt64, UInt64, UInt64) {
+  (id.w0, id.w1, id.w2, id.w3)
+}
+
+/// The relay server state machine.
+pub struct RelayServer {
+  config : ServerConfig
+  cache : KeyCache
+  conns : Map[Int, Conn]
+  clients : Map[(UInt64, UInt64, UInt64, UInt64), EndpointState]
+  sent_to : Map[(UInt64, UInt64, UInt64, UInt64), Map[(UInt64, UInt64, UInt64, UInt64), EndpointId]]
+  udp_tokens : Map[String, Int]
+  udp_out : Fifo[(netaddr::SocketAddr, ImmBytes)]
+  events : Fifo[ServerEvent]
+  mut restricted : Option[Array[EndpointId]]
+  mut rng : UInt64
+  pub stats : ServerStats
+}
+
+///|
+pub fn RelayServer::new(config : ServerConfig, seed : UInt64) -> RelayServer {
+  RelayServer::{
+    config: config,
+    cache: KeyCache::new(config.key_cache_capacity),
+    conns: Map::new(),
+    clients: Map::new(),
+    sent_to: Map::new(),
+    udp_tokens: Map::new(),
+    udp_out: Fifo::new(),
+    events: Fifo::new(),
+    restricted: None,
+    rng: seed,
+    stats: ServerStats::{
+      packets_forwarded: 0L,
+      bytes_forwarded: 0L,
+      dropped_no_client: 0L,
+      dropped_queue_full: 0L,
+      dropped_expired: 0L,
+      dropped_udp_no_addr: 0L,
+      dropped_udp_too_large: 0L,
+      pings_sent: 0L,
+      pongs_sent: 0L,
+      dropped_udp_queue_full: 0L,
+      dropped_control: 0L,
+    },
+  }
+}
+
+/// Only these endpoints are authorized (access control); others are
+/// denied with `"not authorized"` after authenticating.
+pub fn RelayServer::restrict_to(self : RelayServer, ids : Array[EndpointId]) -> Unit {
+  self.restricted = Some(ids)
+}
+
+///|
+fn token_key(t : Bytes) -> String {
+  crypto::bytes_to_hex(t)
+}
+
+/// Starts the handshake on connection `conn` after a validated upgrade
+/// request. `challenge` is 16 fresh random bytes; `key_material` the TLS
+/// export for the client's key (when the transport has one); `udp_token`
+/// the token offered in the upgrade answer, if any. A present but malformed
+/// client auth header fails the connection, as upstream does; one that does
+/// not verify falls back to the challenge.
+pub fn RelayServer::accept(
+  self : RelayServer,
+  now : Int64,
+  conn : Int,
+  upgrade : ParsedUpgrade,
+  challenge : Bytes,
+  key_material : Option[Bytes],
+  udp_token : Option[Bytes],
+) -> Result[Unit, RelayError] {
+  if challenge.length() != challenge_len() {
+    return Err(RelayError::InvalidArgument("challenge must be 16 bytes"))
+  }
+  match udp_token {
+    Some(t) => if t.length() != udp_token_len() { return Err(RelayError::InvalidArgument("UDP token must be 16 bytes")) }
+    None => ()
+  }
+  if self.conns.contains(conn) {
+    return Err(RelayError::DuplicateConnection(conn))
+  }
+  if self.conns.length() >= self.config.max_connections {
+    return Err(RelayError::TooManyConnections)
+  }
+  let c = Conn::{
+    id: conn,
+    version: upgrade.version,
+    authed: false,
+    closed: false,
+    challenge: challenge.slice(0, 16),
+    endpoint: EndpointId::zero(),
+    ctrl: Fifo::new(),
+    data: Fifo::new(),
+    data_at: Fifo::new(),
+    ping: PingTracker::new(self.config.ping_timeout_ms),
+    last_rx: now,
+    accepted_at: now,
+    udp_token: match udp_token {
+      Some(t) => Some(t.slice(0, 16))
+      None => None
+    },
+    udp_addr: None,
+    ld0: 0UL,
+    ld1: 0UL,
+    ld2: 0UL,
+    ld3: 0UL,
+    has_last_dst: false,
+  }
+  match upgrade.client_auth {
+    Some(h) => {
+      let auth = match parse_client_auth_header(h) {
+        Ok(a) => a
+        Err(e) => return Err(e)
+      }
+      self.conns.set(conn, c)
+      let ok = match key_material {
+        Some(km) => auth.verify(km) == Ok(())
+        None => false
+      }
+      if ok {
+        return self.authorize(now, c, auth.public_key, Mechanism::SignedKeyMaterial)
+      }
+      c.ctrl.push(encode_server_challenge(c.challenge).take_imm())
+      Ok(())
+    }
+    None => {
+      self.conns.set(conn, c)
+      c.ctrl.push(encode_server_challenge(c.challenge).take_imm())
+      Ok(())
+    }
+  }
+}
+
+///|
+fn RelayServer::authorize(
+  self : RelayServer,
+  now : Int64,
+  c : Conn,
+  id : EndpointId,
+  mech : Mechanism,
+) -> Result[Unit, RelayError] {
+  let allowed = match self.restricted {
+    Some(ids) => ids.contains(id)
+    None => true
+  }
+  if !allowed {
+    c.ctrl.push(encode_server_denies_auth("not authorized").take_imm())
+    c.closed = true
+    self.events.push(ServerEvent::ClientClosed(c.id, RelayError::ServerDeniedAuth("not authorized")))
+    return Err(RelayError::ServerDeniedAuth("not authorized"))
+  }
+  c.authed = true
+  c.endpoint = id.compact()
+  c.last_rx = now
+  c.ctrl.push(encode_server_confirms_auth().take_imm())
+  match c.udp_token {
+    Some(t) => self.udp_tokens.set(token_key(t), c.id)
+    None => ()
+  }
+  let key = (id.w0, id.w1, id.w2, id.w3)
+  match self.clients.get(key) {
+    Some(st) => {
+      match self.conns.get(st.active) {
+        Some(old) => self.send_health(old, Status::SameEndpointIdConnected)
+        None => ()
+      }
+      st.inactive.push(st.active)
+      st.active = c.id
+      st.active_conn = c
+    }
+    None => self.clients.set(key, EndpointState::{ active: c.id, active_conn: c, inactive: [] })
+  }
+  self.events.push(ServerEvent::ClientConnected(c.id, id, mech))
+  Ok(())
+}
+
+///|
+fn RelayServer::send_health(self : RelayServer, c : Conn, s : Status) -> Unit {
+  let _ = self
+  match c.version {
+    ProtocolVersion::V2 => c.ctrl.push(RelayToClientMsg::Status(s).encode().take_imm())
+    ProtocolVersion::V1 => c.ctrl.push(RelayToClientMsg::Health(s.to_string()).encode().take_imm())
+  }
+}
+
+///|
+fn RelayServer::close_conn(self : RelayServer, c : Conn, e : RelayError) -> RelayError {
+  if !c.closed {
+    c.closed = true
+    self.events.push(ServerEvent::ClientClosed(c.id, e))
+  }
+  e
+}
+
+/// Feeds one WebSocket binary message from connection `conn`. On error the
+/// connection is closed (`ClientClosed` event); the owner drains
+/// `poll_transmit` (a denial may be queued) and then calls `disconnect`.
+pub fn RelayServer::handle_message(self : RelayServer, now : Int64, conn : Int, msg : ImmBytes) -> Result[Unit, RelayError] {
+  let c = match self.conns.get(conn) {
+    Some(c) => c
+    None => return Err(RelayError::UnknownConnection(conn))
+  }
+  if c.closed {
+    return Err(RelayError::NotConnected)
+  }
+  c.last_rx = now
+  if !c.authed {
+    return match decode_handshake_frame(msg, [FrameType::ClientAuth]) {
+      Ok(HandshakeFrame::ClientAuth(pk, sig)) =>
+      match verify_client_auth(c.challenge, pk, sig) {
+        Ok(_) => self.authorize(now, c, pk, Mechanism::SignedChallenge)
+        Err(e) => {
+          c.ctrl.push(encode_server_denies_auth("signature invalid").take_imm())
+          Err(self.close_conn(c, e))
+        }
+      }
+      Ok(_) => Err(self.close_conn(c, RelayError::InvalidFrame))
+      Err(e) => Err(self.close_conn(c, e))
+    }
+  }
+  // A batch with segment size 0 is relayed as a single datagram (as the
+  // upstream re-encoding does), so it takes the general path.
+  // Fast path: a datagram frame for a connected endpoint (whose key was
+  // validated when it authenticated). Everything else, including unknown
+  // destinations whose key must still be checked, takes the decoder.
+  let n = msg.length()
+  if n >= 34 && n - 1 <= max_packet_size() {
+    let t = msg[0].to_int()
+    if (t == 4 || (t == 5 && n >= 36 && (msg[34].to_int() | msg[35].to_int()) != 0)) && self.route_frame(now, c, msg) {
+      return Ok(())
+    }
+  }
+  match decode_client_to_relay(msg, self.cache) {
+    Ok(ClientToRelayMsg::Datagrams(dst, d)) => {
+      self.route_from(now, c, dst, d)
+      Ok(())
+    }
+    Ok(ClientToRelayMsg::Ping(data)) => {
+      if c.ctrl.length() < self.config.queue_depth {
+        c.ctrl.push(RelayToClientMsg::Pong(data).encode().take_imm())
+        self.stats.pongs_sent = self.stats.pongs_sent + 1L
+      } else {
+        self.stats.dropped_control = self.stats.dropped_control + 1L
+      }
+      Ok(())
+    }
+    Ok(ClientToRelayMsg::Pong(data)) => {
+      let _ = c.ping.pong_received(now, data)
+      Ok(())
+    }
+    Err(e) => Err(self.close_conn(c, e))
+  }
+}
+
+/// Routes datagrams from `src` to the active connection of `dst`
+/// (`Clients::send_packet`).
+pub fn RelayServer::route(self : RelayServer, now : Int64, src : EndpointId, dst : EndpointId, d : Datagrams) -> Unit {
+  match self.clients.get((src.w0, src.w1, src.w2, src.w3)) {
+    Some(st) => self.route_from(now, st.active_conn, dst, d)
+    None => {
+      // A sender without a connection (tests, UDP before registration).
+      match self.enqueue(now, src, dst, d) {
+        Some(_) => self.note_sent(src, dst)
+        None => ()
+      }
+    }
+  }
+}
+
+///| Routes datagrams from connection `c`.
+fn RelayServer::route_from(self : RelayServer, now : Int64, c : Conn, dst : EndpointId, d : Datagrams) -> Unit {
+  match self.enqueue(now, c.endpoint, dst, d) {
+    Some(_) => {
+      if !(c.has_last_dst && c.ld0 == dst.w0 && c.ld1 == dst.w1 && c.ld2 == dst.w2 && c.ld3 == dst.w3) {
+        self.note_sent(c.endpoint, dst)
+        c.ld0 = dst.w0
+        c.ld1 = dst.w1
+        c.ld2 = dst.w2
+        c.ld3 = dst.w3
+        c.has_last_dst = true
+      }
+    }
+    None => ()
+  }
+}
+
+/// The forwarding fast path for a datagram frame accepted by
+/// `is_datagram_frame`: routes by the id's words and builds an
+/// `EndpointId` only the first time `c` sends to that destination.
+fn RelayServer::route_frame(self : RelayServer, now : Int64, c : Conn, msg : ImmBytes) -> Bool {
+  let w0 = msg.read_u64_be(1)
+  let w1 = msg.read_u64_be(9)
+  let w2 = msg.read_u64_be(17)
+  let w3 = msg.read_u64_be(25)
+  let target = match self.clients.get((w0, w1, w2, w3)) {
+    Some(st) => st.active_conn
+    None => return false
+  }
+  if target.data.length() >= self.config.queue_depth {
+    self.stats.dropped_queue_full = self.stats.dropped_queue_full + 1L
+    return true
+  }
+  // The relayed frame is the received one with the type and the id
+  // swapped: `[4|5] dst ecn [seg] contents` -> `[6|7] src ecn [seg] contents`.
+  let out = msg.to_bytes()
+  out[0] = (msg[0].to_int() + 2).to_byte()
+  c.endpoint.write_to(out, 1)
+  out[33] = (msg[33].to_int() & 3).to_byte()
+  target.data.push(out.take_imm())
+  target.data_at.push(now)
+  if !(c.has_last_dst && c.ld0 == w0 && c.ld1 == w1 && c.ld2 == w2 && c.ld3 == w3) {
+    self.note_sent(c.endpoint, datagram_frame_id(msg))
+    c.ld0 = w0
+    c.ld1 = w1
+    c.ld2 = w2
+    c.ld3 = w3
+    c.has_last_dst = true
+  }
+  true
+}
+
+///|
+fn RelayServer::enqueue(self : RelayServer, now : Int64, src : EndpointId, dst : EndpointId, d : Datagrams) -> Option[Int] {
+  let target = match self.clients.get((dst.w0, dst.w1, dst.w2, dst.w3)) {
+    Some(st) => st.active_conn
+    None => {
+      self.stats.dropped_no_client = self.stats.dropped_no_client + 1L
+      return None
+    }
+  }
+  if target.data.length() >= self.config.queue_depth {
+    self.stats.dropped_queue_full = self.stats.dropped_queue_full + 1L
+    return None
+  }
+  target.data.push(encode_datagram_frame(6, src, d).take_imm())
+  target.data_at.push(now)
+  Some(target.id)
+}
+
+///| Records that `src` sent to `dst` (`sent_to`), for `EndpointGone`.
+fn RelayServer::note_sent(self : RelayServer, src : EndpointId, dst : EndpointId) -> Unit {
+  match self.sent_to.get((src.w0, src.w1, src.w2, src.w3)) {
+    Some(m) =>
+    if !m.contains((dst.w0, dst.w1, dst.w2, dst.w3)) && m.length() < max_sent_to_per_endpoint() {
+      m.set((dst.w0, dst.w1, dst.w2, dst.w3), dst.compact())
+    }
+    None => {
+      let m : Map[(UInt64, UInt64, UInt64, UInt64), EndpointId] = Map::new()
+      m.set((dst.w0, dst.w1, dst.w2, dst.w3), dst.compact())
+      self.sent_to.set((src.w0, src.w1, src.w2, src.w3), m)
+    }
+  }
+}
+
+/// Next WebSocket binary message for connection `conn`. Control frames go
+/// first; datagrams that waited too long are dropped; a connection with a
+/// UDP registration has its datagrams sent through `poll_udp_transmit`.
+pub fn RelayServer::poll_transmit(self : RelayServer, now : Int64, conn : Int) -> Option[ImmBytes] {
+  let c = match self.conns.get(conn) {
+    Some(c) => c
+    None => return None
+  }
+  match c.ctrl.pop() {
+    Some(b) => return Some(b)
+    None => ()
+  }
+  if c.closed {
+    return None
+  }
+  while true {
+    if c.data.length() == 0 {
+      return None
+    }
+    let at = c.data_at.take_front()
+    let f = c.data.take_front()
+    if now - at > self.config.max_packet_wait_ms {
+      self.stats.dropped_expired = self.stats.dropped_expired + 1L
+      continue
+    }
+    match c.udp_token {
+      Some(_) => {
+        self.send_udp(c, f)
+        continue
+      }
+      None => ()
+    }
+    self.stats.packets_forwarded = self.stats.packets_forwarded + 1L
+    self.stats.bytes_forwarded = self.stats.bytes_forwarded + frame_contents_len(f).to_int64()
+    return Some(f)
+  }
+  None
+}
+
+/// Writes the next datagram frame for `conn` into `out` at offset 0 and
+/// returns its length (`0` when nothing is queued): the allocation-free
+/// variant of `poll_transmit` for datagram frames. `out` must hold
+/// `MAX_PACKET_SIZE + 64` bytes. Control frames still come first.
+pub fn RelayServer::poll_transmit_into(self : RelayServer, now : Int64, conn : Int, out : Bytes) -> Int {
+  match self.poll_transmit(now, conn) {
+    Some(f) => {
+      f.blit_to(out, 0, 0, f.length())
+      f.length()
+    }
+    None => 0
+  }
+}
+
+///|
+fn RelayServer::send_udp(self : RelayServer, c : Conn, f : ImmBytes) -> Unit {
+  let addr = match c.udp_addr {
+    Some(a) => a
+    None => {
+      self.stats.dropped_udp_no_addr = self.stats.dropped_udp_no_addr + 1L
+      return
+    }
+  }
+  let src = datagram_frame_id(f)
+  let d = datagram_frame_datagrams(f)
+  let count = d.segment_count()
+  for i in 0..<count {
+    if i >= max_udp_segments_per_batch() || self.udp_out.length() >= max_udp_queue() {
+      self.stats.dropped_udp_queue_full = self.stats.dropped_udp_queue_full + (count - i).to_int64()
+      break
+    }
+    let seg = d.segment(i)
+    if seg.length() > max_udp_datagram() {
+      self.stats.dropped_udp_too_large = self.stats.dropped_udp_too_large + 1L
+      continue
+    }
+    self.udp_out.push((addr, encode_udp_from_relay(src, d.ecn_bits, seg).take_imm()))
+    self.stats.packets_forwarded = self.stats.packets_forwarded + 1L
+    self.stats.bytes_forwarded = self.stats.bytes_forwarded + seg.length().to_int64()
+  }
+}
+
+/// Feeds a UDP packet from `from` (`UdpRelay::read`): a hello with a known
+/// token records the client's address and is answered with a hello ack; a
+/// datagram with a known token and a valid destination is routed like a
+/// WebSocket datagram. Everything else is ignored.
+pub fn RelayServer::handle_udp(self : RelayServer, now : Int64, from : netaddr::SocketAddr, packet : ImmBytes) -> Unit {
+  match read_udp_to_relay(packet) {
+    Some(UdpPacket::Hello(token, _)) =>
+    match self.udp_conn(token) {
+      Some(c) => {
+        c.udp_addr = Some(from)
+        if self.udp_out.length() < max_udp_queue() {
+          self.udp_out.push((from, encode_udp_hello_ack().take_imm()))
+        } else {
+          self.stats.dropped_udp_queue_full = self.stats.dropped_udp_queue_full + 1L
+        }
+      }
+      None => ()
+    }
+    Some(UdpPacket::ToRelay(token, dst, ecn, contents)) =>
+    match self.udp_conn(token) {
+      Some(c) =>
+      match self.cache.check(dst) {
+        Ok(_) =>
+        // Relayed as a datagram frame: it must fit `MAX_PACKET_SIZE`.
+        if 32 + 1 + contents.length() <= max_packet_size() {
+          c.udp_addr = Some(from)
+          self.route_from(now, c, dst, Datagrams::new(ecn_from_bits(ecn), 0, contents))
+        }
+        Err(_) => ()
+      }
+      None => ()
+    }
+    _ => ()
+  }
+}
+
+///|
+fn RelayServer::udp_conn(self : RelayServer, token : ImmBytes) -> Option[Conn] {
+  match self.udp_tokens.get(token_key(token.to_bytes())) {
+    Some(id) =>
+    match self.conns.get(id) {
+      Some(c) => if c.closed || !c.authed { None } else { Some(c) }
+      None => None
+    }
+    None => None
+  }
+}
+
+/// Next UDP packet to send and its destination.
+pub fn RelayServer::poll_udp_transmit(self : RelayServer) -> Option[(netaddr::SocketAddr, ImmBytes)] {
+  self.udp_out.pop()
+}
+
+///| Next event for the owner.
+pub fn RelayServer::poll_event(self : RelayServer) -> Option[ServerEvent] {
+  self.events.pop()
+}
+
+/// Forgets connection `conn` (`Clients::unregister`): the latest inactive
+/// connection of the same endpoint becomes active again (and hears
+/// `Healthy`), or, for the last one, every peer it sent to hears
+/// `EndpointGone`.
+pub fn RelayServer::disconnect(self : RelayServer, conn : Int) -> Unit {
+  let c = match self.conns.get(conn) {
+    Some(c) => c
+    None => return
+  }
+  self.conns.remove(conn)
+  match c.udp_token {
+    Some(t) => self.udp_tokens.remove(token_key(t))
+    None => ()
+  }
+  if !c.authed {
+    return
+  }
+  let key = k4(c.endpoint)
+  let st = match self.clients.get(key) {
+    Some(s) => s
+    None => return
+  }
+  if st.active == conn {
+    match st.inactive.pop() {
+      Some(prev) => {
+        st.active = prev
+        match self.conns.get(prev) {
+          Some(p) => {
+            st.active_conn = p
+            self.send_health(p, Status::Healthy)
+          }
+          None => ()
+        }
+      }
+      None => {
+        self.clients.remove(key)
+        match self.sent_to.get(key) {
+          Some(peers) => {
+            self.sent_to.remove(key)
+            for pk in peers.keys() {
+              match peers.get(pk) {
+                Some(peer_id) => self.notify_gone(peer_id, c.endpoint)
+                None => ()
+              }
+            }
+          }
+          None => ()
+        }
+      }
+    }
+  } else {
+    match st.inactive.index_of(conn) {
+      Some(i) => {
+        let _ = st.inactive.remove(i)
+      }
+      None => ()
+    }
+  }
+}
+
+///|
+fn RelayServer::notify_gone(self : RelayServer, peer : EndpointId, gone : EndpointId) -> Unit {
+  match self.clients.get((peer.w0, peer.w1, peer.w2, peer.w3)) {
+    Some(st) =>
+    match self.conns.get(st.active) {
+      Some(p) =>
+      if p.ctrl.length() < self.config.queue_depth {
+        p.ctrl.push(RelayToClientMsg::EndpointGone(gone).encode().take_imm())
+      }
+      None => ()
+    }
+    None => ()
+  }
+}
+
+/// Sends `Restarting` to every connection.
+pub fn RelayServer::announce_restart(self : RelayServer, reconnect_in_ms : Int64, try_for_ms : Int64) -> Unit {
+  for id in self.conns.keys() {
+    match self.conns.get(id) {
+      Some(c) => if c.authed && !c.closed { c.ctrl.push(RelayToClientMsg::Restarting(reconnect_in_ms, try_for_ms).encode().take_imm()) }
+      None => ()
+    }
+  }
+}
+
+/// The earliest instant `handle_timeout` must run.
+pub fn RelayServer::poll_timeout(self : RelayServer) -> Option[Int64] {
+  let mut best : Option[Int64] = None
+  for id in self.conns.keys() {
+    match self.conns.get(id) {
+      Some(c) =>
+      if !c.closed {
+        let t = if !c.authed {
+          c.accepted_at + self.config.handshake_timeout_ms
+        } else {
+          match c.ping.deadline() {
+            Some(d) => d
+            None => c.last_rx + self.config.ping_interval_ms
+          }
+        }
+        best = match best {
+          Some(b) => Some(if t < b { t } else { b })
+          None => Some(t)
+        }
+      }
+      None => ()
+    }
+  }
+  best
+}
+
+/// Runs timers: closes connections that did not authenticate within
+/// `handshake_timeout_ms`, pings idle clients, closes the ones whose pong is
+/// late.
+pub fn RelayServer::handle_timeout(self : RelayServer, now : Int64) -> Unit {
+  for id in self.conns.keys() {
+    match self.conns.get(id) {
+      Some(c) =>
+      if !c.authed && !c.closed && now >= c.accepted_at + self.config.handshake_timeout_ms {
+        let _ = self.close_conn(c, RelayError::HandshakeTimeout)
+      } else if c.authed && !c.closed {
+        if c.ping.is_expired(now) {
+          let _ = self.close_conn(c, RelayError::PingTimeout)
+        } else if c.ping.deadline() == None && now >= c.last_rx + self.config.ping_interval_ms {
+          let (s, data) = splitmix64(self.rng)
+          self.rng = s
+          c.ping.start(now, data)
+          c.last_rx = now
+          c.ctrl.push(RelayToClientMsg::Ping(data).encode().take_imm())
+          self.stats.pings_sent = self.stats.pings_sent + 1L
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///| Number of connections (including unauthenticated ones).
+pub fn RelayServer::connection_count(self : RelayServer) -> Int {
+  self.conns.length()
+}
+
+///| The active connection of an endpoint.
+pub fn RelayServer::active_connection(self : RelayServer, id : EndpointId) -> Option[Int] {
+  match self.clients.get((id.w0, id.w1, id.w2, id.w3)) {
+    Some(st) => Some(st.active)
+    None => None
+  }
+}
+
+///| Datagram frames queued for a connection.
+pub fn RelayServer::queued(self : RelayServer, conn : Int) -> Int {
+  match self.conns.get(conn) {
+    Some(c) => c.data.length() + c.ctrl.length()
+    None => 0
+  }
+}
