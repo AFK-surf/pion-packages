@@ -165,6 +165,12 @@ for cname in ["web_1m.bin", "binlog_1m.bin"]:
         cells.append(os.path.getsize(os.path.join(out_dir, name)))
     row = " | ".join(f"{c:,} B ({c * 100 / raw_sz:.2f}%)" for c in cells)
     print(f"| {cname} | {raw_sz:,} B | {row} |")
+for cname in ["web_1m.bin", "binlog_1m.bin"]:
+    raw_sz = os.path.getsize(os.path.join(corpus_dir, cname))
+    ref_l3 = os.path.getsize(os.path.join(out_dir, f"ref_{cname}_l3_0.zst"))
+    pion_l3 = os.path.getsize(os.path.join(out_dir, f"pion_{cname}_compress__l3.zst"))
+    pion_l6 = os.path.getsize(os.path.join(out_dir, f"pion_{cname}_compress__l6.zst"))
+    print(f"  Ratio {cname} ({raw_sz} B): zstd-L3={ref_l3} B ({ref_l3*100/raw_sz:.2f}%), pion-L3={pion_l3} B ({pion_l3*100/raw_sz:.2f}%), pion-L6={pion_l6} B ({pion_l6*100/raw_sz:.2f}%)")
 PYEOF
 
 # Benchmark inputs: official zstd -3 frames of the dual corpora.
