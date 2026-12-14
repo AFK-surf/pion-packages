@@ -16,7 +16,7 @@ sh "$here/fixtures.sh" "$openssl" "$out/certs"
 "$pionc" build -o "$out/driver" "$root/packages/quic/interop/pq/driver"
 "$pionc" build --target wasm32 -o "$out/driver.wasm" "$root/packages/quic/interop/pq/driver"
 nm --defined-only "$out/driver" > "$out/symbols"
-test "$(grep -c ' T pion_crypto_accel_seal$' "$out/symbols")" = 1
+test "$(grep -c ' T pion_crypto_accel_seal_fused$' "$out/symbols")" = 1
 (cd "$root/packages/quic/interop/pq" && go build -mod=readonly -trimpath -o "$out/quic-go" .)
 python3 "$here/run.py" --openssl "$openssl" --certs "$out/certs" --driver "$out/driver" \
   --quic-go "$out/quic-go" --wasm "$out/driver.wasm" --wasm-runtime "$runtime"
