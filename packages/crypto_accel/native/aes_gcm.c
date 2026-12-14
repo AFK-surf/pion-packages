@@ -10,8 +10,17 @@
 
 enum { BLOCK = 16, HASH_OFFSET = 15 * BLOCK };
 
+/* CPUID can trap to the hypervisor in a VM, so detect once per process: -1 unknown,
+ * otherwise the cached answer. Concurrent first calls store the same value. */
+static volatile int32_t accel_cached = -1;
+
 int32_t pion_crypto_accel_available(void) {
-    return cpu_has_crypto();
+    int32_t v = accel_cached;
+    if (v < 0) {
+        v = cpu_has_crypto() ? 1 : 0;
+        accel_cached = v;
+    }
+    return v;
 }
 
 void pion_crypto_accel_erase(uint8_t *p, int32_t n) {

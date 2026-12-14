@@ -1,0 +1,803 @@
+/* Curve25519 / Edwards25519 kernels for crypto_accel: radix-2^51 field arithmetic with
+ * 64x64->128-bit multiplies, the RFC 7748 X25519 Montgomery ladder, a constant-time
+ * fixed-base comb with signed radix-16 digits (ref10 layout) and a variable-time
+ * sliding-window double-scalar multiplication for Ed25519 verification.
+ *
+ * Stateless: every function works on caller-provided buffers. Secret-dependent work
+ * (ladder, fixed-base comb, scalar reduction) uses no secret-dependent branches or
+ * memory indices. Only `pion_crypto_accel_ed25519_verify` is variable time, and it
+ * handles public values only. Hashing (SHA-512) stays in Pion. */
+#include <stdint.h>
+#include <string.h>
+
+#if defined(__SIZEOF_INT128__)
+
+typedef unsigned __int128 u128;
+typedef uint64_t fe51[5];
+
+typedef struct {
+    fe51 yplusx, yminusx, xy2d;
+} ge_precomp;
+
+typedef struct {
+    fe51 X, Y, Z;
+} ge_p2;
+
+typedef struct {
+    fe51 X, Y, Z, T;
+} ge_p3;
+
+typedef struct {
+    fe51 X, Y, Z, T;
+} ge_p1p1;
+
+typedef struct {
+    fe51 YplusX, YminusX, Z, T2d;
+} ge_cached;
+
+#include "ed25519_tables.h"
+
+#define MASK51 0x7ffffffffffffULL
+
+/* Inlining the multiply and square into the ladder and group formulas saves about a
+ * third of the scalar multiplication time. */
+#if defined(__GNUC__) || defined(__clang__)
+#define FE_INLINE inline __attribute__((always_inline))
+#else
+#define FE_INLINE inline
+#endif
+
+static void wipe(void *p, size_t n) {
+    volatile uint8_t *v = (volatile uint8_t *)p;
+    while (n--) {
+        *v++ = 0;
+    }
+}
+
+static inline uint64_t load64_le(const uint8_t *p) {
+    uint64_t r = 0;
+    for (int i = 7; i >= 0; --i) {
+        r = (r << 8) | p[i];
+    }
+    return r;
+}
+
+static inline void store64_le(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        p[i] = (uint8_t)(v >> (8 * i));
+    }
+}
+
+static inline void fe_copy(fe51 h, const fe51 f) {
+    for (int i = 0; i < 5; ++i) h[i] = f[i];
+}
+
+static inline void fe_0(fe51 h) {
+    for (int i = 0; i < 5; ++i) h[i] = 0;
+}
+
+static inline void fe_1(fe51 h) {
+    h[0] = 1;
+    for (int i = 1; i < 5; ++i) h[i] = 0;
+}
+
+static void fe_frombytes(fe51 h, const uint8_t s[32]) {
+    h[0] = load64_le(s) & MASK51;
+    h[1] = (load64_le(s + 6) >> 3) & MASK51;
+    h[2] = (load64_le(s + 12) >> 6) & MASK51;
+    h[3] = (load64_le(s + 19) >> 1) & MASK51;
+    h[4] = (load64_le(s + 24) >> 12) & MASK51;
+}
+
+/* Weak reduction: limbs < 2^51 + 2^13 afterwards. */
+static inline void fe_carry(fe51 h) {
+    uint64_t c;
+    c = h[0] >> 51; h[0] &= MASK51; h[1] += c;
+    c = h[1] >> 51; h[1] &= MASK51; h[2] += c;
+    c = h[2] >> 51; h[2] &= MASK51; h[3] += c;
+    c = h[3] >> 51; h[3] &= MASK51; h[4] += c;
+    c = h[4] >> 51; h[4] &= MASK51; h[0] += 19 * c;
+}
+
+static void fe_tobytes(uint8_t s[32], const fe51 f) {
+    uint64_t t[5];
+    fe_copy(t, f);
+    fe_carry(t);
+    fe_carry(t);
+    /* t < 2^255 + 2^13; q = 1 exactly when t >= p. */
+    uint64_t q = (t[0] + 19) >> 51;
+    q = (t[1] + q) >> 51;
+    q = (t[2] + q) >> 51;
+    q = (t[3] + q) >> 51;
+    q = (t[4] + q) >> 51;
+    t[0] += 19 * q;
+    uint64_t c;
+    c = t[0] >> 51; t[0] &= MASK51; t[1] += c;
+    c = t[1] >> 51; t[1] &= MASK51; t[2] += c;
+    c = t[2] >> 51; t[2] &= MASK51; t[3] += c;
+    c = t[3] >> 51; t[3] &= MASK51; t[4] += c;
+    t[4] &= MASK51;
+    store64_le(s, t[0] | (t[1] << 51));
+    store64_le(s + 8, (t[1] >> 13) | (t[2] << 38));
+    store64_le(s + 16, (t[2] >> 26) | (t[3] << 25));
+    store64_le(s + 24, (t[3] >> 39) | (t[4] << 12));
+}
+
+static inline void fe_add(fe51 h, const fe51 f, const fe51 g) {
+    for (int i = 0; i < 5; ++i) h[i] = f[i] + g[i];
+}
+
+/* h = f - g + 4p, then weakly reduced. Inputs below 2^53. */
+static inline void fe_sub(fe51 h, const fe51 f, const fe51 g) {
+    h[0] = f[0] + 0x1fffffffffffb4ULL - g[0];
+    h[1] = f[1] + 0x1ffffffffffffcULL - g[1];
+    h[2] = f[2] + 0x1ffffffffffffcULL - g[2];
+    h[3] = f[3] + 0x1ffffffffffffcULL - g[3];
+    h[4] = f[4] + 0x1ffffffffffffcULL - g[4];
+    fe_carry(h);
+}
+
+static inline void fe_neg(fe51 h, const fe51 f) {
+    fe51 zero = {0, 0, 0, 0, 0};
+    fe_sub(h, zero, f);
+}
+
+static FE_INLINE void fe_mul(fe51 h, const fe51 f, const fe51 g) {
+    uint64_t f0 = f[0], f1 = f[1], f2 = f[2], f3 = f[3], f4 = f[4];
+    uint64_t g0 = g[0], g1 = g[1], g2 = g[2], g3 = g[3], g4 = g[4];
+    uint64_t g1_19 = 19 * g1, g2_19 = 19 * g2, g3_19 = 19 * g3, g4_19 = 19 * g4;
+    u128 t0 = (u128)f0 * g0 + (u128)f1 * g4_19 + (u128)f2 * g3_19 + (u128)f3 * g2_19 + (u128)f4 * g1_19;
+    u128 t1 = (u128)f0 * g1 + (u128)f1 * g0 + (u128)f2 * g4_19 + (u128)f3 * g3_19 + (u128)f4 * g2_19;
+    u128 t2 = (u128)f0 * g2 + (u128)f1 * g1 + (u128)f2 * g0 + (u128)f3 * g4_19 + (u128)f4 * g3_19;
+    u128 t3 = (u128)f0 * g3 + (u128)f1 * g2 + (u128)f2 * g1 + (u128)f3 * g0 + (u128)f4 * g4_19;
+    u128 t4 = (u128)f0 * g4 + (u128)f1 * g3 + (u128)f2 * g2 + (u128)f3 * g1 + (u128)f4 * g0;
+    uint64_t r0, r1, r2, r3, r4, c;
+    r0 = (uint64_t)t0 & MASK51; t1 += (uint64_t)(t0 >> 51);
+    r1 = (uint64_t)t1 & MASK51; t2 += (uint64_t)(t1 >> 51);
+    r2 = (uint64_t)t2 & MASK51; t3 += (uint64_t)(t2 >> 51);
+    r3 = (uint64_t)t3 & MASK51; t4 += (uint64_t)(t3 >> 51);
+    r4 = (uint64_t)t4 & MASK51; c = (uint64_t)(t4 >> 51);
+    r0 += 19 * c;
+    c = r0 >> 51; r0 &= MASK51; r1 += c;
+    h[0] = r0; h[1] = r1; h[2] = r2; h[3] = r3; h[4] = r4;
+}
+
+static FE_INLINE void fe_sq(fe51 h, const fe51 f) {
+    uint64_t f0 = f[0], f1 = f[1], f2 = f[2], f3 = f[3], f4 = f[4];
+    uint64_t d0 = 2 * f0, d1 = 2 * f1, d2 = 38 * f2, d419 = 19 * f4, d4 = 2 * d419;
+    u128 t0 = (u128)f0 * f0 + (u128)d4 * f1 + (u128)d2 * f3;
+    u128 t1 = (u128)d0 * f1 + (u128)d4 * f2 + (u128)f3 * (19 * f3);
+    u128 t2 = (u128)d0 * f2 + (u128)f1 * f1 + (u128)d4 * f3;
+    u128 t3 = (u128)d0 * f3 + (u128)d1 * f2 + (u128)f4 * d419;
+    u128 t4 = (u128)d0 * f4 + (u128)d1 * f3 + (u128)f2 * f2;
+    uint64_t r0, r1, r2, r3, r4, c;
+    r0 = (uint64_t)t0 & MASK51; t1 += (uint64_t)(t0 >> 51);
+    r1 = (uint64_t)t1 & MASK51; t2 += (uint64_t)(t1 >> 51);
+    r2 = (uint64_t)t2 & MASK51; t3 += (uint64_t)(t2 >> 51);
+    r3 = (uint64_t)t3 & MASK51; t4 += (uint64_t)(t3 >> 51);
+    r4 = (uint64_t)t4 & MASK51; c = (uint64_t)(t4 >> 51);
+    r0 += 19 * c;
+    c = r0 >> 51; r0 &= MASK51; r1 += c;
+    h[0] = r0; h[1] = r1; h[2] = r2; h[3] = r3; h[4] = r4;
+}
+
+static void fe_sqn(fe51 h, const fe51 f, int n) {
+    fe_sq(h, f);
+    while (--n > 0) fe_sq(h, h);
+}
+
+static void fe_mul_small(fe51 h, const fe51 f, uint64_t k) {
+    u128 t;
+    uint64_t c = 0;
+    for (int i = 0; i < 5; ++i) {
+        t = (u128)f[i] * k + c;
+        h[i] = (uint64_t)t & MASK51;
+        c = (uint64_t)(t >> 51);
+    }
+    h[0] += 19 * c;
+    c = h[0] >> 51; h[0] &= MASK51; h[1] += c;
+}
+
+/* z^(2^250 - 1) in `t250`, z^11 in `z11`. */
+static void fe_pow_core(fe51 t250, fe51 z11, const fe51 z) {
+    fe51 t0, t1, t2, z9;
+    fe_sq(t0, z);              /* z^2 */
+    fe_sqn(t1, t0, 2);         /* z^8 */
+    fe_mul(z9, t1, z);         /* z^9 */
+    fe_mul(z11, z9, t0);       /* z^11 */
+    fe_sq(t0, z11);            /* z^22 */
+    fe_mul(t0, t0, z9);        /* z^(2^5 - 1) */
+    fe_sqn(t1, t0, 5);
+    fe_mul(t0, t1, t0);        /* 2^10 - 1 */
+    fe_sqn(t1, t0, 10);
+    fe_mul(t1, t1, t0);        /* 2^20 - 1 */
+    fe_sqn(t2, t1, 20);
+    fe_mul(t1, t2, t1);        /* 2^40 - 1 */
+    fe_sqn(t1, t1, 10);
+    fe_mul(t0, t1, t0);        /* 2^50 - 1 */
+    fe_sqn(t1, t0, 50);
+    fe_mul(t1, t1, t0);        /* 2^100 - 1 */
+    fe_sqn(t2, t1, 100);
+    fe_mul(t1, t2, t1);        /* 2^200 - 1 */
+    fe_sqn(t1, t1, 50);
+    fe_mul(t250, t1, t0);      /* 2^250 - 1 */
+}
+
+static void fe_invert(fe51 out, const fe51 z) {
+    fe51 t, z11;
+    fe_pow_core(t, z11, z);
+    fe_sqn(t, t, 5);
+    fe_mul(out, t, z11);       /* 2^255 - 21 = p - 2 */
+}
+
+static void fe_pow22523(fe51 out, const fe51 z) {
+    fe51 t, z11;
+    fe_pow_core(t, z11, z);
+    fe_sqn(t, t, 2);
+    fe_mul(out, t, z);         /* 2^252 - 3 */
+}
+
+static int fe_isnegative(const fe51 f) {
+    uint8_t s[32];
+    fe_tobytes(s, f);
+    return s[0] & 1;
+}
+
+static int fe_iszero(const fe51 f) {
+    uint8_t s[32];
+    fe_tobytes(s, f);
+    uint8_t acc = 0;
+    for (int i = 0; i < 32; ++i) acc |= s[i];
+    return acc == 0;
+}
+
+static inline void fe_cswap(fe51 f, fe51 g, uint64_t b) {
+    uint64_t mask = 0 - b;
+    for (int i = 0; i < 5; ++i) {
+        uint64_t x = mask & (f[i] ^ g[i]);
+        f[i] ^= x;
+        g[i] ^= x;
+    }
+}
+
+static inline void fe_cmov(fe51 f, const fe51 g, uint64_t b) {
+    uint64_t mask = 0 - b;
+    for (int i = 0; i < 5; ++i) f[i] ^= mask & (f[i] ^ g[i]);
+}
+
+/* ---------------------------------------------------------------- X25519 */
+
+/* RFC 7748 §5 ladder; `scalar` is clamped here, bit 255 of `point` is ignored. */
+void pion_crypto_accel_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
+    uint8_t k[32];
+    memcpy(k, scalar, 32);
+    k[0] &= 248;
+    k[31] = (uint8_t)((k[31] & 127) | 64);
+    fe51 x1, x2, z2, x3, z3, a, aa, b, bb, e, c, d, da, cb, t;
+    fe_frombytes(x1, point);
+    fe_1(x2);
+    fe_0(z2);
+    fe_copy(x3, x1);
+    fe_1(z3);
+    uint64_t swap = 0;
+    for (int pos = 254; pos >= 0; --pos) {
+        uint64_t bit = (k[pos >> 3] >> (pos & 7)) & 1;
+        swap ^= bit;
+        fe_cswap(x2, x3, swap);
+        fe_cswap(z2, z3, swap);
+        swap = bit;
+        fe_add(a, x2, z2);
+        fe_sq(aa, a);
+        fe_sub(b, x2, z2);
+        fe_sq(bb, b);
+        fe_sub(e, aa, bb);
+        fe_add(c, x3, z3);
+        fe_sub(d, x3, z3);
+        fe_mul(da, d, a);
+        fe_mul(cb, c, b);
+        fe_add(t, da, cb);
+        fe_sq(x3, t);
+        fe_sub(t, da, cb);
+        fe_sq(t, t);
+        fe_mul(z3, x1, t);
+        fe_mul(x2, aa, bb);
+        fe_mul_small(t, e, 121665);
+        fe_add(t, aa, t);
+        fe_mul(z2, e, t);
+    }
+    fe_cswap(x2, x3, swap);
+    fe_cswap(z2, z3, swap);
+    fe_invert(z2, z2);
+    fe_mul(x2, x2, z2);
+    fe_tobytes(out, x2);
+    wipe(k, sizeof k);
+    wipe(x2, sizeof x2);
+    wipe(z2, sizeof z2);
+    wipe(x3, sizeof x3);
+    wipe(z3, sizeof z3);
+    wipe(aa, sizeof aa);
+    wipe(bb, sizeof bb);
+    wipe(e, sizeof e);
+    wipe(da, sizeof da);
+    wipe(cb, sizeof cb);
+    wipe(t, sizeof t);
+}
+
+/* ------------------------------------------------------- Edwards25519 group */
+
+static void ge_p3_0(ge_p3 *h) {
+    fe_0(h->X);
+    fe_1(h->Y);
+    fe_1(h->Z);
+    fe_0(h->T);
+}
+
+static void ge_p1p1_to_p2(ge_p2 *r, const ge_p1p1 *p) {
+    fe_mul(r->X, p->X, p->T);
+    fe_mul(r->Y, p->Y, p->Z);
+    fe_mul(r->Z, p->Z, p->T);
+}
+
+static void ge_p1p1_to_p3(ge_p3 *r, const ge_p1p1 *p) {
+    fe_mul(r->X, p->X, p->T);
+    fe_mul(r->Y, p->Y, p->Z);
+    fe_mul(r->Z, p->Z, p->T);
+    fe_mul(r->T, p->X, p->Y);
+}
+
+static void ge_p3_to_p2(ge_p2 *r, const ge_p3 *p) {
+    fe_copy(r->X, p->X);
+    fe_copy(r->Y, p->Y);
+    fe_copy(r->Z, p->Z);
+}
+
+static void ge_p3_to_cached(ge_cached *r, const ge_p3 *p) {
+    fe_add(r->YplusX, p->Y, p->X);
+    fe_sub(r->YminusX, p->Y, p->X);
+    fe_copy(r->Z, p->Z);
+    fe_mul(r->T2d, p->T, ed_d2);
+}
+
+static void ge_p2_dbl(ge_p1p1 *r, const ge_p2 *p) {
+    fe51 t0;
+    fe_sq(r->X, p->X);
+    fe_sq(r->Z, p->Y);
+    fe_sq(r->T, p->Z);
+    fe_add(r->T, r->T, r->T);
+    fe_add(r->Y, p->X, p->Y);
+    fe_sq(t0, r->Y);
+    fe_add(r->Y, r->Z, r->X);
+    fe_sub(r->Z, r->Z, r->X);
+    fe_sub(r->X, t0, r->Y);
+    fe_sub(r->T, r->T, r->Z);
+}
+
+static void ge_p3_dbl(ge_p1p1 *r, const ge_p3 *p) {
+    ge_p2 q;
+    ge_p3_to_p2(&q, p);
+    ge_p2_dbl(r, &q);
+}
+
+static void ge_add(ge_p1p1 *r, const ge_p3 *p, const ge_cached *q) {
+    fe51 t0;
+    fe_add(r->X, p->Y, p->X);
+    fe_sub(r->Y, p->Y, p->X);
+    fe_mul(r->Z, r->X, q->YplusX);
+    fe_mul(r->Y, r->Y, q->YminusX);
+    fe_mul(r->T, q->T2d, p->T);
+    fe_mul(r->X, p->Z, q->Z);
+    fe_add(t0, r->X, r->X);
+    fe_sub(r->X, r->Z, r->Y);
+    fe_add(r->Y, r->Z, r->Y);
+    fe_add(r->Z, t0, r->T);
+    fe_sub(r->T, t0, r->T);
+}
+
+static void ge_sub(ge_p1p1 *r, const ge_p3 *p, const ge_cached *q) {
+    fe51 t0;
+    fe_add(r->X, p->Y, p->X);
+    fe_sub(r->Y, p->Y, p->X);
+    fe_mul(r->Z, r->X, q->YminusX);
+    fe_mul(r->Y, r->Y, q->YplusX);
+    fe_mul(r->T, q->T2d, p->T);
+    fe_mul(r->X, p->Z, q->Z);
+    fe_add(t0, r->X, r->X);
+    fe_sub(r->X, r->Z, r->Y);
+    fe_add(r->Y, r->Z, r->Y);
+    fe_sub(r->Z, t0, r->T);
+    fe_add(r->T, t0, r->T);
+}
+
+static void ge_madd(ge_p1p1 *r, const ge_p3 *p, const ge_precomp *q) {
+    fe51 t0;
+    fe_add(r->X, p->Y, p->X);
+    fe_sub(r->Y, p->Y, p->X);
+    fe_mul(r->Z, r->X, q->yplusx);
+    fe_mul(r->Y, r->Y, q->yminusx);
+    fe_mul(r->T, q->xy2d, p->T);
+    fe_add(t0, p->Z, p->Z);
+    fe_sub(r->X, r->Z, r->Y);
+    fe_add(r->Y, r->Z, r->Y);
+    fe_add(r->Z, t0, r->T);
+    fe_sub(r->T, t0, r->T);
+}
+
+static void ge_msub(ge_p1p1 *r, const ge_p3 *p, const ge_precomp *q) {
+    fe51 t0;
+    fe_add(r->X, p->Y, p->X);
+    fe_sub(r->Y, p->Y, p->X);
+    fe_mul(r->Z, r->X, q->yminusx);
+    fe_mul(r->Y, r->Y, q->yplusx);
+    fe_mul(r->T, q->xy2d, p->T);
+    fe_add(t0, p->Z, p->Z);
+    fe_sub(r->X, r->Z, r->Y);
+    fe_add(r->Y, r->Z, r->Y);
+    fe_sub(r->Z, t0, r->T);
+    fe_add(r->T, t0, r->T);
+}
+
+static void ge_tobytes(uint8_t s[32], const fe51 X, const fe51 Y, const fe51 Z) {
+    fe51 recip, x, y;
+    fe_invert(recip, Z);
+    fe_mul(x, X, recip);
+    fe_mul(y, Y, recip);
+    fe_tobytes(s, y);
+    s[31] ^= (uint8_t)(fe_isnegative(x) << 7);
+}
+
+/* Constant-time equality of two signed digits in [-8, 8] (as unsigned bytes). */
+static inline uint64_t ct_equal(uint8_t b, uint8_t c) {
+    uint32_t x = (uint32_t)(b ^ c);
+    x -= 1;
+    return (uint64_t)(x >> 31);
+}
+
+static inline uint64_t ct_negative(int8_t b) {
+    return (uint64_t)((uint64_t)(int64_t)b >> 63);
+}
+
+static void precomp_cmov(ge_precomp *t, const ge_precomp *u, uint64_t b) {
+    fe_cmov(t->yplusx, u->yplusx, b);
+    fe_cmov(t->yminusx, u->yminusx, b);
+    fe_cmov(t->xy2d, u->xy2d, b);
+}
+
+static void precomp_select(ge_precomp *t, int pos, int8_t b) {
+    ge_precomp minust;
+    uint64_t bnegative = ct_negative(b);
+    uint8_t babs = (uint8_t)(b - (int8_t)(((0 - bnegative) & (uint64_t)(uint8_t)b) << 1));
+    fe_1(t->yplusx);
+    fe_1(t->yminusx);
+    fe_0(t->xy2d);
+    for (int j = 0; j < 8; ++j) {
+        precomp_cmov(t, &ed_base[pos][j], ct_equal(babs, (uint8_t)(j + 1)));
+    }
+    fe_copy(minust.yplusx, t->yminusx);
+    fe_copy(minust.yminusx, t->yplusx);
+    fe_neg(minust.xy2d, t->xy2d);
+    precomp_cmov(t, &minust, bnegative);
+}
+
+/* h = a * B for a 32-byte little-endian scalar with a[31] <= 127. Constant time. */
+static void ge_scalarmult_base(ge_p3 *h, const uint8_t a[32]) {
+    int8_t e[64];
+    for (int i = 0; i < 32; ++i) {
+        e[2 * i] = (int8_t)(a[i] & 15);
+        e[2 * i + 1] = (int8_t)((a[i] >> 4) & 15);
+    }
+    int8_t carry = 0;
+    for (int i = 0; i < 63; ++i) {
+        e[i] = (int8_t)(e[i] + carry);
+        carry = (int8_t)((e[i] + 8) >> 4);
+        e[i] = (int8_t)(e[i] - (carry << 4));
+    }
+    e[63] = (int8_t)(e[63] + carry);
+    ge_p1p1 r;
+    ge_p2 s;
+    ge_precomp t;
+    ge_p3_0(h);
+    for (int i = 1; i < 64; i += 2) {
+        precomp_select(&t, i / 2, e[i]);
+        ge_madd(&r, h, &t);
+        ge_p1p1_to_p3(h, &r);
+    }
+    ge_p3_dbl(&r, h);
+    ge_p1p1_to_p2(&s, &r);
+    ge_p2_dbl(&r, &s);
+    ge_p1p1_to_p2(&s, &r);
+    ge_p2_dbl(&r, &s);
+    ge_p1p1_to_p2(&s, &r);
+    ge_p2_dbl(&r, &s);
+    ge_p1p1_to_p3(h, &r);
+    for (int i = 0; i < 64; i += 2) {
+        precomp_select(&t, i / 2, e[i]);
+        ge_madd(&r, h, &t);
+        ge_p1p1_to_p3(h, &r);
+    }
+    wipe(e, sizeof e);
+    wipe(&t, sizeof t);
+    wipe(&r, sizeof r);
+    wipe(&s, sizeof s);
+}
+
+/* Compressed a * B. */
+void pion_crypto_accel_ed25519_base(uint8_t out[32], const uint8_t scalar[32]) {
+    ge_p3 h;
+    ge_scalarmult_base(&h, scalar);
+    ge_tobytes(out, h.X, h.Y, h.Z);
+    wipe(&h, sizeof h);
+}
+
+/* X25519 public key through the Edwards fixed-base comb: u = (Z + Y) / (Z - Y). */
+void pion_crypto_accel_x25519_base(uint8_t out[32], const uint8_t scalar[32]) {
+    uint8_t k[32];
+    memcpy(k, scalar, 32);
+    k[0] &= 248;
+    k[31] = (uint8_t)((k[31] & 127) | 64);
+    ge_p3 h;
+    ge_scalarmult_base(&h, k);
+    fe51 n, d;
+    fe_add(n, h.Z, h.Y);
+    fe_sub(d, h.Z, h.Y);
+    fe_invert(d, d);
+    fe_mul(n, n, d);
+    fe_tobytes(out, n);
+    wipe(k, sizeof k);
+    wipe(&h, sizeof h);
+    wipe(n, sizeof n);
+    wipe(d, sizeof d);
+}
+
+/* ------------------------------------------------------- scalars mod L */
+
+static const int64_t ed_l[32] = {
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+};
+
+/* Reduce a 64-limb little-endian integer (8-bit limbs, possibly with larger values) mod L.
+ * Same algorithm as the portable Pion `sc_mod_l` (TweetNaCl `modL`), no data-dependent branches. */
+static void sc_mod_l(uint8_t r[32], int64_t x[64]) {
+    int64_t carry;
+    int i, j;
+    for (i = 63; i >= 32; --i) {
+        carry = 0;
+        for (j = i - 32; j < i - 12; ++j) {
+            x[j] += carry - 16 * x[i] * ed_l[j - (i - 32)];
+            carry = (x[j] + 128) >> 8;
+            x[j] -= carry * 256;
+        }
+        x[j] += carry;
+        x[i] = 0;
+    }
+    carry = 0;
+    for (j = 0; j < 32; ++j) {
+        x[j] += carry - (x[31] >> 4) * ed_l[j];
+        carry = x[j] >> 8;
+        x[j] &= 255;
+    }
+    for (j = 0; j < 32; ++j) x[j] -= carry * ed_l[j];
+    for (i = 0; i < 32; ++i) {
+        x[i + 1] += x[i] >> 8;
+        r[i] = (uint8_t)(x[i] & 255);
+    }
+}
+
+static void sc_reduce64(uint8_t r[32], const uint8_t h[64]) {
+    int64_t x[64];
+    for (int i = 0; i < 64; ++i) x[i] = h[i];
+    sc_mod_l(r, x);
+    wipe(x, sizeof x);
+}
+
+/* RFC 8032 §5.1.6 steps 2–3: r = SHA-512(prefix || M) mod L, R = [r]B. */
+void pion_crypto_accel_ed25519_nonce(uint8_t big_r[32], uint8_t r[32], const uint8_t digest[64]) {
+    sc_reduce64(r, digest);
+    pion_crypto_accel_ed25519_base(big_r, r);
+}
+
+/* RFC 8032 §5.1.6 steps 4–5: S = (r + (k mod L) * a) mod L. */
+void pion_crypto_accel_ed25519_scalar(uint8_t s[32], const uint8_t k_digest[64], const uint8_t a[32], const uint8_t r[32]) {
+    uint8_t k[32];
+    sc_reduce64(k, k_digest);
+    int64_t x[64];
+    for (int i = 0; i < 64; ++i) x[i] = 0;
+    for (int i = 0; i < 32; ++i) x[i] = r[i];
+    for (int i = 0; i < 32; ++i) {
+        for (int j = 0; j < 32; ++j) {
+            x[i + j] += (int64_t)k[i] * (int64_t)a[j];
+        }
+    }
+    sc_mod_l(s, x);
+    wipe(x, sizeof x);
+    wipe(k, sizeof k);
+}
+
+/* ------------------------------------------------- Ed25519 verification */
+
+/* Strict decoding with the rules of the portable `ge_frombytes_strict`:
+ * 0 ok, 1 non-canonical, 2 not on the curve, 3 small order. */
+static int ge_frombytes_strict(ge_p3 *h, const uint8_t s[32]) {
+    /* y < p */
+    int canonical = 0;
+    if ((s[31] & 0x7f) != 0x7f) canonical = 1;
+    for (int i = 1; i < 31 && !canonical; ++i) {
+        if (s[i] != 0xff) canonical = 1;
+    }
+    if (!canonical && s[0] < 0xed) canonical = 1;
+    if (!canonical) return 1;
+    fe51 u, v, v3, vxx, check;
+    fe_frombytes(h->Y, s);
+    fe_1(h->Z);
+    fe_sq(u, h->Y);
+    fe_mul(v, u, ed_d);
+    fe_sub(u, u, h->Z);        /* y^2 - 1 */
+    fe_add(v, v, h->Z);        /* d y^2 + 1 */
+    fe_sq(v3, v);
+    fe_mul(v3, v3, v);         /* v^3 */
+    fe_sq(h->X, v3);
+    fe_mul(h->X, h->X, v);
+    fe_mul(h->X, h->X, u);     /* u v^7 */
+    fe_pow22523(h->X, h->X);
+    fe_mul(h->X, h->X, v3);
+    fe_mul(h->X, h->X, u);     /* u v^3 (u v^7)^((p-5)/8) */
+    fe_sq(vxx, h->X);
+    fe_mul(vxx, vxx, v);
+    fe_sub(check, vxx, u);
+    if (!fe_iszero(check)) {
+        fe_add(check, vxx, u);
+        if (!fe_iszero(check)) return 2;
+        fe_mul(h->X, h->X, ed_sqrtm1);
+    }
+    int sign = s[31] >> 7;
+    if (fe_iszero(h->X)) {
+        if (sign) return 1;
+    } else if (fe_isnegative(h->X) != sign) {
+        fe_neg(h->X, h->X);
+    }
+    fe_mul(h->T, h->X, h->Y);
+    /* [8]P == identity? */
+    ge_p1p1 r;
+    ge_p2 q;
+    ge_p3_dbl(&r, h);
+    ge_p1p1_to_p2(&q, &r);
+    ge_p2_dbl(&r, &q);
+    ge_p1p1_to_p2(&q, &r);
+    ge_p2_dbl(&r, &q);
+    ge_p1p1_to_p2(&q, &r);
+    fe51 yz;
+    fe_sub(yz, q.Y, q.Z);
+    if (fe_iszero(q.X) && fe_iszero(yz)) return 3;
+    return 0;
+}
+
+static void slide(int8_t r[256], const uint8_t a[32]) {
+    for (int i = 0; i < 256; ++i) r[i] = (int8_t)(1 & (a[i >> 3] >> (i & 7)));
+    for (int i = 0; i < 256; ++i) {
+        if (!r[i]) continue;
+        for (int b = 1; b <= 6 && i + b < 256; ++b) {
+            if (!r[i + b]) continue;
+            if (r[i] + (r[i + b] << b) <= 15) {
+                r[i] = (int8_t)(r[i] + (r[i + b] << b));
+                r[i + b] = 0;
+            } else if (r[i] - (r[i + b] << b) >= -15) {
+                r[i] = (int8_t)(r[i] - (r[i + b] << b));
+                for (int k = i + b; k < 256; ++k) {
+                    if (!r[k]) {
+                        r[k] = 1;
+                        break;
+                    }
+                    r[k] = 0;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/* r = a * A + b * B (variable time; public inputs only). */
+static void ge_double_scalarmult_vartime(ge_p2 *r, const uint8_t a[32], const ge_p3 *A, const uint8_t b[32]) {
+    int8_t aslide[256], bslide[256];
+    ge_cached Ai[8];
+    ge_p1p1 t;
+    ge_p3 u, A2;
+    slide(aslide, a);
+    slide(bslide, b);
+    ge_p3_to_cached(&Ai[0], A);
+    ge_p3_dbl(&t, A);
+    ge_p1p1_to_p3(&A2, &t);
+    for (int i = 0; i < 7; ++i) {
+        ge_add(&t, &A2, &Ai[i]);
+        ge_p1p1_to_p3(&u, &t);
+        ge_p3_to_cached(&Ai[i + 1], &u);
+    }
+    fe_0(r->X);
+    fe_1(r->Y);
+    fe_1(r->Z);
+    int i = 255;
+    while (i >= 0 && !aslide[i] && !bslide[i]) --i;
+    for (; i >= 0; --i) {
+        ge_p2_dbl(&t, r);
+        if (aslide[i] > 0) {
+            ge_p1p1_to_p3(&u, &t);
+            ge_add(&t, &u, &Ai[aslide[i] / 2]);
+        } else if (aslide[i] < 0) {
+            ge_p1p1_to_p3(&u, &t);
+            ge_sub(&t, &u, &Ai[(-aslide[i]) / 2]);
+        }
+        if (bslide[i] > 0) {
+            ge_p1p1_to_p3(&u, &t);
+            ge_madd(&t, &u, &ed_bi[bslide[i] / 2]);
+        } else if (bslide[i] < 0) {
+            ge_p1p1_to_p3(&u, &t);
+            ge_msub(&t, &u, &ed_bi[(-bslide[i]) / 2]);
+        }
+        ge_p1p1_to_p2(r, &t);
+    }
+}
+
+/* Strict RFC 8032 check of [S]B == R + [k]A with k = SHA-512(R || A || M) mod L.
+ * `s` must already be canonical (< L). Returns 0 when the signature verifies,
+ * 1 for a non-canonical point, 2 for an off-curve point, 3 for a small-order point
+ * and 4 for a mismatch. */
+int32_t pion_crypto_accel_ed25519_verify(const uint8_t public_key[32], const uint8_t sig_r[32], const uint8_t k_digest[64], const uint8_t s[32]) {
+    ge_p3 A, R;
+    int rc = ge_frombytes_strict(&A, public_key);
+    if (rc != 0) return rc;
+    rc = ge_frombytes_strict(&R, sig_r);
+    if (rc != 0) return rc;
+    uint8_t k[32];
+    sc_reduce64(k, k_digest);
+    /* -A */
+    fe_neg(A.X, A.X);
+    fe_neg(A.T, A.T);
+    ge_p2 check;
+    ge_double_scalarmult_vartime(&check, k, &A, s);
+    /* Projective comparison with R (Z = 1): X == R.x * Z and Y == R.y * Z. */
+    fe51 t, d;
+    fe_mul(t, R.X, check.Z);
+    fe_sub(d, check.X, t);
+    if (!fe_iszero(d)) return 4;
+    fe_mul(t, R.Y, check.Z);
+    fe_sub(d, check.Y, t);
+    if (!fe_iszero(d)) return 4;
+    return 0;
+}
+
+int32_t pion_crypto_accel_curve25519_available(void) {
+    return 1;
+}
+
+#else /* no 128-bit integers: the Pion code paths stay in use */
+
+int32_t pion_crypto_accel_curve25519_available(void) {
+    return 0;
+}
+
+void pion_crypto_accel_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
+    (void)out; (void)scalar; (void)point;
+}
+
+void pion_crypto_accel_x25519_base(uint8_t out[32], const uint8_t scalar[32]) {
+    (void)out; (void)scalar;
+}
+
+void pion_crypto_accel_ed25519_base(uint8_t out[32], const uint8_t scalar[32]) {
+    (void)out; (void)scalar;
+}
+
+void pion_crypto_accel_ed25519_nonce(uint8_t big_r[32], uint8_t r[32], const uint8_t digest[64]) {
+    (void)big_r; (void)r; (void)digest;
+}
+
+void pion_crypto_accel_ed25519_scalar(uint8_t s[32], const uint8_t k_digest[64], const uint8_t a[32], const uint8_t r[32]) {
+    (void)s; (void)k_digest; (void)a; (void)r;
+}
+
+int32_t pion_crypto_accel_ed25519_verify(const uint8_t public_key[32], const uint8_t sig_r[32], const uint8_t k_digest[64], const uint8_t s[32]) {
+    (void)public_key; (void)sig_r; (void)k_digest; (void)s;
+    return 4;
+}
+
+#endif
