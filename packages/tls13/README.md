@@ -14,7 +14,7 @@ Built on the in-repo `crypto` (P-256/P-384 ECDH/ECDSA, RSA-PSS and PKCS#1 v1.5 v
 - **Configurable ClientHello layout**: `ClientConfig.extension_order` is a list of `ClientExt` slots emitted in order (`Padding`, `Raw` for GREASE, …), so a profile can reproduce a ClientHello byte for byte — the RFC 8448 traces are reproduced exactly.
 - **Records**: TLSInnerPlaintext padding, per-direction 64-bit sequence numbers with overflow guard, fragment/coalesce tolerant reassembly, RFC 8449 `record_size_limit` enforced on send (peer's limit) and on receive (our advertised limit, counting the content type and padding; records decrypted before EncryptedExtensions are checked retroactively), middlebox compatibility mode (32-byte `legacy_session_id` + dummy `change_cipher_spec`).
 - **Post-handshake**: NewSessionTicket consumed and dropped, KeyUpdate in both directions (answering `update_requested`), `close_notify`, fatal alert classification (`TlsError::PeerAlert(code)` + `alert_name`). 0-RTT and PSK resumption are not offered.
-- **Client authentication**: optional host-owned ML-DSA-87 or ECDSA P-256 credentials. Without an identity, CertificateRequest is answered with an empty Certificate.
+- **Client authentication**: optional host-owned ML-DSA-87, ECDSA P-256 or Ed25519 credentials (Ed25519 since 0.6.1, for peer-to-peer stacks whose self-signed certificates carry the endpoint key). Without an identity, CertificateRequest is answered with an empty Certificate.
 
 ## Certificate verification
 
@@ -73,8 +73,8 @@ Use independent entropy for every connection and every KEM and a separate
 For mTLS, configure `client_identity: Some(ClientIdentity { ... })` with its
 certificate chain, allowed signature schemes, host credential ID and fresh
 nonzero connection generation. Use `required: true` to fail when the server
-does not request a compatible identity. ECDSA P-256 is available with explicit
-interop configuration. The host owns the private key. Certificate selection
+does not request a compatible identity. ECDSA P-256 and Ed25519 (`sig_ed25519`)
+are available with explicit interop configuration. The host owns the private key. Certificate selection
 requires the leaf to match recognized KeyUsage and ExtendedKeyUsage filters in
 the server's request. For an RSA-PSS-signed leaf sent alone, the server must
 offer both RSA-PSS signature scheme families for the leaf's digest. Including

@@ -1,0 +1,381 @@
+///| One `IrohEndpoint` driven over stdin/stdout by the interop harness, which
+///| owns the real UDP socket, the WebSocket to the relay server and the clock
+///| (microseconds). One command per line, answered by output lines and `END`:
+///|
+///|   INIT <now> <seed> <relay_url|-> <pq 0|1>     create the endpoint (prints `ID <hex>`)
+///|   LOCAL <now> <ip:port>                       our socket address
+///|   WS <now> <1|2>                              the WebSocket to the relay is up (protocol version)
+///|   WSIN <now> <hex>                            a binary WebSocket message from the relay
+///|   UDPIN <now> <ip:port> <ecn> <hex>           a datagram on our socket
+///|   TICK <now>                                  timers
+///|   CONNECT <now> <id> <relay_url|-> <ip:port|-> dial (prints `HANDLE <h>`)
+///|   SEND <now> <h> <len> <salt>                 open a stream and send `len` pattern bytes with FIN
+///|   DGRAMS <now> <h> <count> <len>              send DATAGRAMs
+///|   NETCHANGE <now> <ip:port>                   the socket moved to a new address
+///|   CLOSE <now> <h> <code>
+///|   STATUS <now> <h>                            prints `PATH`, `GROUP`, `STATS`
+///|
+///| Output: `UDP <ip:port> <ecn> <hex>`, `WSOUT <hex>`, `EV ...`, `TIMER <us>`.
+///| Streams opened by the peer are echoed back; DATAGRAMs are echoed too.
+import "crypto"
+import "iroh_endpoint"
+import "iroh_relay"
+import "netaddr"
+import "quic"
+
+fn hex_nibble(c : Int) -> Int {
+  if c <= 57 { c - 48 } else if c <= 70 { c - 55 } else { c - 87 }
+}
+
+fn unhex(s : String) -> Bytes {
+  let n = s.length() / 2
+  let data = Bytes::new(n)
+  for i in 0..<n {
+    data[i] = (16 * hex_nibble(s.code_unit_at(2 * i)) + hex_nibble(s.code_unit_at(2 * i + 1))).to_byte()
+  }
+  data
+}
+
+fn fields(line : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..=line.length() {
+    if i == line.length() || line.code_unit_at(i) == 32 {
+      if i > start { out.push(line.slice(start, i)) }
+      start = i + 1
+    }
+  }
+  out
+}
+
+fn number(s : String) -> Int64 {
+  let mut n = 0L
+  for i in 0..<s.length() { n = 10L * n + (s.code_unit_at(i) - 48).to_int64() }
+  n
+}
+
+///| Harness-seeded entropy (SHA-256 over a random seed and a counter).
+struct SeededEntropy {
+  seed : Bytes
+  mut counter : UInt64
+}
+
+impl quic::EntropySource for SeededEntropy {
+  fn random_bytes(self : SeededEntropy, length : Int) -> Bytes {
+    let out = Bytes::new(length)
+    let mut at = 0
+    while at < length {
+      self.counter = self.counter + 1UL
+      let block = Bytes::new(self.seed.length() + 8)
+      self.seed.blit_to(block, 0, 0, self.seed.length())
+      for i in 0..<8 { block[self.seed.length() + i] = ((self.counter >> ((7 - i) * 8)) & 0xffUL).to_int().to_byte() }
+      let digest = crypto::sha256(block)
+      let take = if length - at < 32 { length - at } else { 32 }
+      digest.blit_to(out, 0, at, take)
+      at = at + take
+    }
+    out
+  }
+}
+
+fn pattern(n : Int, salt : Int) -> Bytes {
+  let b = Bytes::new(n)
+  for i in 0..<n { b[i] = ((i * 31 + i / 251 + salt * 7) & 255).to_byte() }
+  b
+}
+
+struct Pending {
+  handle : UInt64
+  stream : UInt64
+  data : Bytes
+  mut off : Int
+}
+
+struct Node {
+  ep : iroh_endpoint::IrohEndpoint
+  seed : Bytes
+  relay_url : Option[String]
+  mut relay : Option[iroh_relay::RelayClient]
+  pending : Array[Pending]
+  incoming : Map[(UInt64, UInt64), StringBuilder]
+  opened : Map[(UInt64, UInt64), Bool]
+}
+
+fn Node::write_pending(self : Node, now : Int64) -> Unit {
+  for p in self.pending {
+    while p.off < p.data.length() {
+      match self.ep.write_stream_slice(p.handle, p.stream, p.data, p.off, p.data.length() - p.off, true) {
+        Ok(n) => {
+          p.off = p.off + n
+          if n == 0 { break }
+        }
+        Err(_) => break
+      }
+    }
+  }
+  let rest : Array[Pending] = []
+  for p in self.pending {
+    if p.off < p.data.length() { rest.push(p) }
+  }
+  self.pending.clear()
+  for p in rest { self.pending.push(p) }
+  self.ep.flush(now)
+}
+
+fn Node::drain(self : Node, world : World, now : Int64) -> Unit {
+  let mut rounds = 0
+  while rounds < 64 {
+    rounds = rounds + 1
+    let mut any = false
+    while true {
+      match self.ep.poll_output() {
+        Some(iroh_endpoint::Output::Udp(dst, ecn, data)) => io_println(world, "UDP " + dst.to_string() + " " + ecn.to_string() + " " + crypto::bytes_to_hex(data))
+        Some(iroh_endpoint::Output::Relay(_, dst, ecn, data)) => match self.relay {
+          Some(rc) => {
+            let d = iroh_relay::Datagrams::new(iroh_relay::ecn_from_bits(ecn), 0, data.to_imm().as_view())
+            let _ = rc.send_datagrams(now / 1000L, dst, d)
+          }
+          None => ()
+        }
+        Some(iroh_endpoint::Output::Event(e)) => {
+          any = true
+          self.event(world, e, now)
+        }
+        None => break
+      }
+    }
+    match self.relay {
+      Some(rc) => {
+        while true {
+          match rc.poll_transmit() {
+            Some(f) => io_println(world, "WSOUT " + crypto::bytes_to_hex(f.to_bytes()))
+            None => break
+          }
+        }
+        while true {
+          match rc.poll_event() {
+            Some(ev) => {
+              any = true
+              match ev {
+                iroh_relay::ClientEvent::Connected => io_println(world, "EV RELAY_READY")
+                iroh_relay::ClientEvent::Closed(e) => io_println(world, "EV RELAY_CLOSED " + e.to_string())
+                _ => ()
+              }
+              match self.relay_url {
+                Some(u) => self.ep.handle_relay(now, u, ev)
+                None => ()
+              }
+            }
+            None => break
+          }
+        }
+      }
+      None => ()
+    }
+    if !any { break }
+  }
+}
+
+fn Node::event(self : Node, world : World, e : iroh_endpoint::Event, now : Int64) -> Unit {
+  match e {
+    iroh_endpoint::Event::Connected(h, id, alpn) => {
+      let g = match self.ep.handshake_group(h) { Some(g) => g; None => 0 }
+      io_println(world, "EV CONNECTED " + h.to_string() + " " + crypto::bytes_to_hex(id.to_bytes()) + " " + alpn + " group=" + g.to_string())
+    }
+    iroh_endpoint::Event::ConnectFailed(h, reason) => io_println(world, "EV FAILED " + h.to_string() + " " + reason)
+    iroh_endpoint::Event::StreamData(h, id, data, fin) => {
+      let key = (h, id)
+      let sb = match self.incoming.get(key) {
+        Some(sb) => sb
+        None => {
+          let sb = StringBuilder::new()
+          self.incoming.set(key, sb)
+          sb
+        }
+      }
+      sb.write_bytes(data)
+      if fin {
+        let all = sb.to_bytes()
+        self.incoming.remove(key)
+        io_println(world, "EV STREAM " + h.to_string() + " " + id.to_string() + " " + all.length().to_string() + " " + crypto::sha256_hex(all))
+        if self.opened.get(key) is None {
+          self.pending.push(Pending::{ handle: h, stream: id, data: all, off: 0 })
+          self.write_pending(now)
+        }
+      }
+    }
+    iroh_endpoint::Event::Datagram(h, d) => {
+      io_println(world, "EV DGRAM " + h.to_string() + " " + d.length().to_string() + " " + crypto::sha256_hex(d))
+      if d.length() > 0 && d[0].to_int() != 0xee {
+        let back = d.slice(0, d.length())
+        back[0] = (0xee).to_byte()
+        let _ = self.ep.send_datagram(h, back)
+        self.ep.flush(now)
+      }
+    }
+    iroh_endpoint::Event::Writable(_) => self.write_pending(now)
+    iroh_endpoint::Event::Closed(h, code, reason) => io_println(world, "EV CLOSED " + h.to_string() + " " + code.to_string() + " " + reason)
+    iroh_endpoint::Event::PathChanged(id, p) => io_println(world, "EV PATH " + crypto::bytes_to_hex(id.to_bytes()).slice(0, 8) + " " + p.to_string())
+    iroh_endpoint::Event::ConnectionPath(h, p) => io_println(world, "EV CONNPATH " + h.to_string() + " " + p.to_string())
+    iroh_endpoint::Event::LocalAddrs(addrs) => io_println(world, "EV LOCAL " + addrs.length().to_string())
+    _ => ()
+  }
+}
+
+fn Node::timer(self : Node, world : World) -> Unit {
+  let mut t = match self.ep.next_timeout_us() { Some(t) => t; None => -1L }
+  match self.relay {
+    Some(rc) => match rc.poll_timeout() {
+      Some(ms) => if t < 0L || ms * 1000L < t { t = ms * 1000L }
+      None => ()
+    }
+    None => ()
+  }
+  if t >= 0L { io_println(world, "TIMER " + t.to_string()) }
+}
+
+fn parse_addr(s : String) -> Option[netaddr::SocketAddr] {
+  if s == "-" { None } else { netaddr::SocketAddr::parse(s) }
+}
+
+fn init(world : World, f : Array[String], now : Int64) -> Option[Node] {
+  let seed = unhex(f[2])
+  let key = match iroh_endpoint::SecretKey::from_seed(seed) {
+    Ok(k) => k
+    Err(_) => return None
+  }
+  let relay = if f[3] == "-" { None } else { Some(f[3]) }
+  let cfg = iroh_endpoint::EndpointConfig::{
+    ..iroh_endpoint::EndpointConfig::new(key, ["iroh-interop/1"]),
+    relay_url: relay,
+    post_quantum: f[4] == "1",
+  }
+  match iroh_endpoint::IrohEndpoint::new(cfg, SeededEntropy::{ seed: crypto::sha256(seed), counter: 0UL }) {
+    Ok(ep) => {
+      io_println(world, "ID " + crypto::bytes_to_hex(ep.id().to_bytes()))
+      let _ = now
+      Some(Node::{ ep: ep, seed: seed, relay_url: relay, relay: None, pending: [], incoming: Map::new(), opened: Map::new() })
+    }
+    Err(_) => None
+  }
+}
+
+fn command(world : World, n : Node, f : Array[String], now : Int64) -> Unit {
+  let c = f[0]
+  if c == "LOCAL" {
+    match parse_addr(f[2]) {
+      Some(a) => n.ep.set_local_addrs(now, [a])
+      None => ()
+    }
+  } else if c == "WS" {
+    let version = if f[2] == "1" { iroh_relay::ProtocolVersion::V1 } else { iroh_relay::ProtocolVersion::V2 }
+    match iroh_relay::RelayClient::new(n.seed, version, iroh_relay::ClientConfig::default(), now / 1000L, 7UL) {
+      Ok(rc) => n.relay = Some(rc)
+      Err(e) => io_println(world, "EV ERROR relay client " + e.to_string())
+    }
+  } else if c == "WSIN" {
+    match n.relay {
+      Some(rc) => match rc.handle_message(now / 1000L, unhex(f[2]).take_imm()) {
+        Ok(_) => ()
+        Err(e) => io_println(world, "EV RELAY_ERROR " + e.to_string())
+      }
+      None => ()
+    }
+  } else if c == "UDPIN" {
+    match parse_addr(f[2]) {
+      Some(a) => n.ep.handle_udp(now, a, number(f[3]).to_int(), unhex(f[4]))
+      None => ()
+    }
+  } else if c == "TICK" {
+    n.ep.handle_timeout(now)
+    match n.relay {
+      Some(rc) => rc.handle_timeout(now / 1000L)
+      None => ()
+    }
+  } else if c == "CONNECT" {
+    let id = match iroh_endpoint::endpoint_id_from_bytes(unhex(f[2])) {
+      Some(id) => id
+      None => {
+        io_println(world, "EV ERROR bad id")
+        return
+      }
+    }
+    let mut addr = iroh_endpoint::EndpointAddr::new(id)
+    if f[3] != "-" { addr = addr.with_relay(f[3]) }
+    match parse_addr(f[4]) {
+      Some(a) => addr = addr.with_addrs([a])
+      None => ()
+    }
+    match n.ep.connect(now, addr, "iroh-interop/1") {
+      Ok(h) => io_println(world, "HANDLE " + h.to_string())
+      Err(e) => io_println(world, "EV ERROR connect " + e.to_string())
+    }
+  } else if c == "SEND" {
+    let h = number(f[2]).to_uint64()
+    match n.ep.open_stream(h, true) {
+      Ok(id) => {
+        n.opened.set((h, id), true)
+        let data = pattern(number(f[3]).to_int(), number(f[4]).to_int())
+        io_println(world, "EV OPENED " + h.to_string() + " " + id.to_string() + " " + crypto::sha256_hex(data))
+        n.pending.push(Pending::{ handle: h, stream: id, data: data, off: 0 })
+        n.write_pending(now)
+      }
+      Err(e) => io_println(world, "EV ERROR open " + e.to_string())
+    }
+  } else if c == "DGRAMS" {
+    let h = number(f[2]).to_uint64()
+    let count = number(f[3]).to_int()
+    for i in 0..<count {
+      let d = pattern(number(f[4]).to_int(), i + 1)
+      d[0] = (i & 0x7f).to_byte()
+      let _ = n.ep.send_datagram(h, d)
+    }
+    n.ep.flush(now)
+  } else if c == "NETCHANGE" {
+    match parse_addr(f[2]) {
+      Some(a) => {
+        n.ep.set_local_addrs(now, [a])
+        n.ep.on_network_change(now)
+      }
+      None => ()
+    }
+  } else if c == "CLOSE" {
+    n.ep.close(now, number(f[2]).to_uint64(), number(f[3]).to_uint64(), "bye")
+  } else if c == "STATUS" {
+    let h = number(f[2]).to_uint64()
+    match n.ep.connection_path(h) {
+      Some(p) => io_println(world, "EV STATUS_PATH " + h.to_string() + " " + p.to_string())
+      None => io_println(world, "EV STATUS_PATH " + h.to_string() + " none")
+    }
+    let s = n.ep.stats()
+    io_println(world, "EV STATS udp_tx=" + s.udp_tx.to_string() + " relay_tx=" + s.relay_tx.to_string() + " disco_rx=" + s.disco_rx.to_string())
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let mut node : Option[Node] = None
+  while true {
+    let line = match io_read_line(world) {
+      Some(v) => v
+      None => break
+    }
+    let f = fields(line)
+    if f.length() < 2 { continue }
+    let now = number(f[1])
+    if f[0] == "INIT" {
+      node = init(world, f, now)
+      if node is None { io_println(world, "EV ERROR init") }
+    } else {
+      match node {
+        Some(n) => {
+          command(world, n, f, now)
+          n.drain(world, now)
+          n.timer(world)
+        }
+        None => ()
+      }
+    }
+    io_println(world, "END")
+  }
+  0
+}

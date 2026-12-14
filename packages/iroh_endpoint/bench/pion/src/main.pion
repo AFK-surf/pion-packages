@@ -1,0 +1,533 @@
+///| Pion side of the `iroh_endpoint` head-to-head benchmark (stdout must match `../rust`):
+///|
+///|   iroh_endpoint_bench demux <packets>      classify and dispatch a mixed Disco / STUN / QUIC corpus
+///|   iroh_endpoint_bench endpoint <bytes> <datagrams>
+///|        connect through the relay (mutual Ed25519 certificates, X25519MLKEM768), move to the
+///|        direct path, then `bytes` on one stream each way and a DATAGRAM burst, in memory
+///|   iroh_endpoint_bench mesh <rounds>        circuit router: discovery, traffic, probes, churn, circuit table
+import "iroh_endpoint"
+import "iroh_relay"
+import "netaddr"
+import "quic"
+import "tls13"
+
+// ---------------------------------------------------------------------------
+// demux
+// ---------------------------------------------------------------------------
+
+fn xorshift(s : UInt64) -> UInt64 {
+  let mut x = s
+  x = x ^ (x << 13)
+  x = x ^ (x >> 7)
+  x = x ^ (x << 17)
+  x
+}
+
+///| The corpus: 4096 datagrams, eight shapes in turn (three short-header QUIC, one long-header
+///| QUIC, one Disco envelope, one STUN message, one STUN-like datagram with a bad length, one
+///| datagram without the QUIC fixed bit).
+fn corpus() -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  let mut s = 0x9e3779b97f4a7c15UL
+  for i in 0..<4096 {
+    s = xorshift(s)
+    let kind = i % 8
+    let len = match kind {
+      3 => 1200 + (s % 200UL).to_int()
+      4 => 62 + 16 + (s % 120UL).to_int()
+      5 | 6 => 20 + 4 * (s % 20UL).to_int()
+      _ => 24 + (s % 1300UL).to_int()
+    }
+    let b = Bytes::new(len)
+    let mut t = s
+    for j in 0..<len {
+      t = t * 6364136223846793005UL + 1442695040888963407UL
+      b[j] = (t >> 56).to_int().to_byte()
+    }
+    match kind {
+      0 | 1 | 2 => b[0] = ((b[0].to_int() & 0x3f) | 0x40).to_byte()
+      3 => {
+        b[0] = ((b[0].to_int() & 0x0f) | 0xc0).to_byte()
+        b[5] = (8).to_byte()
+      }
+      4 => {
+        let m = [0x54, 0x53, 0xf0, 0x9f, 0x92, 0xac]
+        for k in 0..<6 { b[k] = m[k].to_byte() }
+      }
+      5 | 6 => {
+        b[0] = (b[0].to_int() & 1).to_byte()
+        let body = if kind == 5 { len - 20 } else { len - 16 }
+        b[2] = ((body >> 8) & 255).to_byte()
+        b[3] = (body & 255).to_byte()
+        b[4] = (0x21).to_byte()
+        b[5] = (0x12).to_byte()
+        b[6] = (0xa4).to_byte()
+        b[7] = (0x42).to_byte()
+      }
+      _ => b[0] = (b[0].to_int() & 0x3f).to_byte()
+    }
+    out.push(b)
+  }
+  out
+}
+
+fn fnv(h : UInt64, v : UInt64) -> UInt64 {
+  (h ^ v) * 0x100000001b3UL
+}
+
+fn get_u64(b : Bytes, at : Int) -> UInt64 {
+  let mut w = 0UL
+  for i in 0..<8 {
+    w = (w << 8) | b[at + i].to_int().to_int64().to_uint64()
+  }
+  w
+}
+
+///| Classifies `packets` datagrams and dispatches each to its handler key: the QUIC
+///| destination connection ID, the Disco sender key prefix, the STUN transaction ID prefix.
+fn bench_demux(world : World, packets : Int) -> Unit {
+  let c = corpus()
+  let mut quic = 0
+  let mut disco = 0
+  let mut stun = 0
+  let mut invalid = 0
+  let mut h = 0xcbf29ce484222325UL
+  for i in 0..<packets {
+    let p = c[i & 4095]
+    match iroh_endpoint::classify(p) {
+      iroh_endpoint::PacketKind::Quic => {
+        quic = quic + 1
+        let key = if (p[0].to_int() & 0x80) != 0 { get_u64(p, 6) } else { get_u64(p, 1) }
+        h = fnv(h, key)
+      }
+      iroh_endpoint::PacketKind::Disco => {
+        disco = disco + 1
+        h = fnv(h, get_u64(p, 6))
+      }
+      iroh_endpoint::PacketKind::Stun => {
+        stun = stun + 1
+        h = fnv(h, get_u64(p, 8))
+      }
+      iroh_endpoint::PacketKind::Invalid => {
+        invalid = invalid + 1
+        h = fnv(h, p.length().to_int64().to_uint64())
+      }
+    }
+  }
+  io_println(world, "demux packets=" + packets.to_string() + " quic=" + quic.to_string() + " disco=" + disco.to_string() + " stun=" + stun.to_string() + " invalid=" + invalid.to_string() + " hash=" + h.to_string(radix=16))
+}
+
+// ---------------------------------------------------------------------------
+// endpoint
+// ---------------------------------------------------------------------------
+
+struct Ent {
+  mut s : UInt64
+}
+
+impl quic::EntropySource for Ent {
+  fn random_bytes(self : Ent, length : Int) -> Bytes {
+    let out = Bytes::new(length)
+    for i in 0..<length {
+      self.s = xorshift(self.s)
+      out[i] = (self.s >> 32).to_int().to_byte()
+    }
+    out
+  }
+}
+
+let relay : String = "https://relay.bench./"
+
+struct Net {
+  a : iroh_endpoint::IrohEndpoint
+  b : iroh_endpoint::IrohEndpoint
+  a_addr : netaddr::SocketAddr
+  b_addr : netaddr::SocketAddr
+  mut udp_open : Bool
+  mut now : Int64
+  mut ha : UInt64
+  mut hb : UInt64
+  mut migrated : Bool
+  mut b_stream : Option[UInt64]
+  mut c2s : Int
+  mut c2s_sum : UInt64
+  mut c2s_fin : Bool
+  mut s2c : Int
+  mut s2c_sum : UInt64
+  mut s2c_fin : Bool
+  mut dgrams : Int
+  mut dgram_bytes : Int
+  mut group : Int
+}
+
+fn sample(sum : UInt64, at : Int, d : Bytes) -> UInt64 {
+  // Every 64th byte by stream offset.
+  let mut s = sum
+  let mut i = (64 - at % 64) % 64
+  while i < d.length() {
+    s = s + d[i].to_int().to_int64().to_uint64()
+    i = i + 64
+  }
+  s
+}
+
+fn Net::deliver(self : Net, from_a : Bool) -> Bool {
+  let src = if from_a { self.a } else { self.b }
+  let dst = if from_a { self.b } else { self.a }
+  let src_addr = if from_a { self.a_addr } else { self.b_addr }
+  let mut moved = false
+  while true {
+    match src.poll_output() {
+      Some(iroh_endpoint::Output::Udp(_, ecn, data)) => if self.udp_open {
+        moved = true
+        dst.handle_udp(self.now, src_addr, ecn, data)
+      }
+      Some(iroh_endpoint::Output::Relay(_, _, ecn, data)) => {
+        moved = true
+        let d = iroh_relay::Datagrams::new(iroh_relay::ecn_from_bits(ecn), 0, data.to_imm().as_view())
+        dst.handle_relay(self.now, relay, iroh_relay::ClientEvent::Received(src.id(), d))
+      }
+      Some(iroh_endpoint::Output::Event(e)) => {
+        moved = true
+        self.event(from_a, e)
+      }
+      None => break
+    }
+  }
+  moved
+}
+
+fn Net::event(self : Net, at_a : Bool, e : iroh_endpoint::Event) -> Unit {
+  match e {
+    iroh_endpoint::Event::Connected(h, _, _) => if at_a {
+      self.ha = h
+      self.group = match self.a.handshake_group(h) {
+        Some(g) => g
+        None => 0
+      }
+    } else {
+      self.hb = h
+    }
+    iroh_endpoint::Event::ConnectionPath(_, p) => if at_a && p is iroh_endpoint::PathKind::Direct(_) { self.migrated = true }
+    iroh_endpoint::Event::StreamData(_, id, data, fin) => if at_a {
+      self.s2c_sum = sample(self.s2c_sum, self.s2c, data)
+      self.s2c = self.s2c + data.length()
+      if fin { self.s2c_fin = true }
+    } else {
+      if self.b_stream is None { self.b_stream = Some(id) }
+      self.c2s_sum = sample(self.c2s_sum, self.c2s, data)
+      self.c2s = self.c2s + data.length()
+      if fin { self.c2s_fin = true }
+    }
+    iroh_endpoint::Event::Datagram(_, d) => if !at_a {
+      self.dgrams = self.dgrams + 1
+      self.dgram_bytes = self.dgram_bytes + d.length()
+    }
+    _ => ()
+  }
+}
+
+///| Moves everything that can move; then runs the earliest timer.
+fn Net::step(self : Net) -> Unit {
+  let mut rounds = 0
+  while rounds < 1000 {
+    rounds = rounds + 1
+    let x = self.deliver(true)
+    let y = self.deliver(false)
+    if !x && !y { break }
+  }
+  let mut next = -1L
+  for e in [self.a, self.b] {
+    match e.next_timeout_us() {
+      Some(t) => if next < 0L || t < next { next = t }
+      None => ()
+    }
+  }
+  if next > self.now { self.now = next } else { self.now = self.now + 1L }
+  for e in [self.a, self.b] {
+    match e.next_timeout_us() {
+      Some(t) => if t <= self.now { e.handle_timeout(self.now) }
+      None => ()
+    }
+  }
+}
+
+fn block() -> Bytes {
+  let b = Bytes::new(65536)
+  for i in 0..<65536 {
+    b[i] = ((i * 31 + i / 257) & 0xff).to_byte()
+  }
+  b
+}
+
+fn Net::write(self : Net, ep : iroh_endpoint::IrohEndpoint, h : UInt64, stream : UInt64, blk : Bytes, total : Int, written : Int) -> Int {
+  let mut w = written
+  while w < total {
+    let at = w % 65536
+    let n = if 65536 - at < total - w { 65536 - at } else { total - w }
+    match ep.write_stream_slice(h, stream, blk, at, n, w + n == total) {
+      Ok(k) => {
+        w = w + k
+        if k < n { break }
+      }
+      Err(_) => break
+    }
+  }
+  ep.flush(self.now)
+  w
+}
+
+fn bench_endpoint(world : World, total : Int, datagrams : Int) -> Unit {
+  let mk = fn(tag : Int) -> iroh_endpoint::IrohEndpoint {
+    let seed = Bytes::new(32)
+    for i in 0..<32 { seed[i] = (tag * 13 + i).to_byte() }
+    let key = match iroh_endpoint::SecretKey::from_seed(seed) {
+      Ok(k) => k
+      Err(_) => panic("key")
+    }
+    let cfg = iroh_endpoint::EndpointConfig::{ ..iroh_endpoint::EndpointConfig::new(key, ["bench"]), relay_url: Some(relay) }
+    match iroh_endpoint::IrohEndpoint::new(cfg, Ent::{ s: 0x1234567UL + tag.to_int64().to_uint64() }) {
+      Ok(e) => e
+      Err(_) => panic("endpoint")
+    }
+  }
+  let a_addr = match netaddr::SocketAddr::parse("10.0.0.1:4433") { Some(x) => x; None => return }
+  let b_addr = match netaddr::SocketAddr::parse("10.0.0.2:4433") { Some(x) => x; None => return }
+  let net = Net::{
+    a: mk(1), b: mk(2), a_addr: a_addr, b_addr: b_addr, udp_open: false, now: 1000000L, ha: 0UL, hb: 0UL, migrated: false, b_stream: None,
+    c2s: 0, c2s_sum: 0UL, c2s_fin: false, s2c: 0, s2c_sum: 0UL, s2c_fin: false, dgrams: 0, dgram_bytes: 0, group: 0,
+  }
+  net.a.set_local_addrs(net.now, [a_addr])
+  net.b.set_local_addrs(net.now, [b_addr])
+  let target = iroh_endpoint::EndpointAddr::new(net.b.id()).with_relay(relay).with_addrs([b_addr])
+  match net.a.connect(net.now, target, "bench") {
+    Ok(_) => ()
+    Err(_) => return
+  }
+  // The handshake runs through the relay; then UDP opens and Disco upgrades the path.
+  while net.ha == 0UL || net.hb == 0UL {
+    net.step()
+  }
+  net.udp_open = true
+  while !net.migrated {
+    net.step()
+  }
+  let blk = block()
+  let a_stream = match net.a.open_stream(net.ha, true) {
+    Ok(s) => s
+    Err(_) => return
+  }
+  let mut a_written = 0
+  let mut b_written = 0
+  let mut sent = 0
+  let dgram = Bytes::new(1000)
+  for i in 0..<1000 { dgram[i] = ((i * 7) & 0xff).to_byte() }
+  while !(net.c2s_fin && net.s2c_fin && net.dgrams == datagrams) {
+    if a_written < total {
+      a_written = net.write(net.a, net.ha, a_stream, blk, total, a_written)
+    }
+    match net.b_stream {
+      Some(s) => if b_written < total { b_written = net.write(net.b, net.hb, s, blk, total, b_written) }
+      None => ()
+    }
+    if net.c2s_fin && net.s2c_fin && sent < datagrams {
+      while sent < datagrams && net.a.datagram_room(net.ha) > 0 {
+        match net.a.send_datagram(net.ha, dgram) {
+          Ok(_) => sent = sent + 1
+          Err(_) => break
+        }
+      }
+      net.a.flush(net.now)
+    }
+    net.step()
+  }
+  let label = if net.group == tls13::group_x25519_mlkem768 { "x25519mlkem768" } else { "other" }
+  io_println(world, "connect relay mutual-ed25519 " + label)
+  io_println(world, "path direct")
+  io_println(world, "c2s bytes=" + net.c2s.to_string() + " sum=" + net.c2s_sum.to_string())
+  io_println(world, "s2c bytes=" + net.s2c.to_string() + " sum=" + net.s2c_sum.to_string())
+  io_println(world, "datagrams n=" + net.dgrams.to_string() + " bytes=" + net.dgram_bytes.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// mesh
+// ---------------------------------------------------------------------------
+
+let mesh_nodes : Int = 24
+
+fn node(i : Int) -> iroh_endpoint::Key32 {
+  iroh_endpoint::Key32::fill(i + 1)
+}
+
+fn index_of(k : iroh_endpoint::Key32) -> Int {
+  (k.w0 >> 56).to_int() - 1
+}
+
+struct Mesh {
+  nodes : Array[iroh_endpoint::CircuitRouter]
+  mut hash : UInt64
+  mut frames : Int
+  mut delivers : Int
+  mut discovers : Int
+  mut probes : Int
+}
+
+fn hash_path(h : UInt64, path : Array[iroh_endpoint::Key32]) -> UInt64 {
+  let mut x = fnv(h, path.length().to_int64().to_uint64())
+  for k in path {
+    x = fnv(x, index_of(k).to_int64().to_uint64())
+  }
+  x
+}
+
+fn Mesh::run(self : Mesh, from : Int, actions : Array[iroh_endpoint::RouteAction], now : Int64) -> Unit {
+  let queue : Array[(Int, iroh_endpoint::RouteAction)] = []
+  for a in actions { queue.push((from, a)) }
+  let mut head = 0
+  while head < queue.length() && head < 100000 {
+    let (src, act) = queue[head]
+    head = head + 1
+    match act {
+      iroh_endpoint::RouteAction::Send(to, frame) => {
+        self.frames = self.frames + 1
+        let ti = index_of(to)
+        let mut h = fnv(self.hash, 1UL)
+        h = fnv(h, ti.to_int64().to_uint64())
+        match frame.message {
+          iroh_endpoint::RouteMessage::Discover(req, target, path) => {
+            self.discovers = self.discovers + 1
+            h = hash_path(fnv(fnv(fnv(h, 11UL), req), index_of(target).to_int64().to_uint64()), path)
+          }
+          iroh_endpoint::RouteMessage::Offer(req, path, cursor) => h = fnv(hash_path(fnv(fnv(h, 12UL), req), path), cursor.to_int64().to_uint64())
+          iroh_endpoint::RouteMessage::Data(path, cursor, packet) => h = fnv(fnv(hash_path(fnv(h, 13UL), path), cursor.to_int64().to_uint64()), packet.length().to_int64().to_uint64())
+          iroh_endpoint::RouteMessage::Broken(path, cursor) => h = fnv(hash_path(fnv(h, 14UL), path), cursor.to_int64().to_uint64())
+          iroh_endpoint::RouteMessage::Probe(path, cursor, req, reply) => {
+            self.probes = self.probes + 1
+            h = fnv(fnv(fnv(hash_path(fnv(h, 15UL), path), cursor.to_int64().to_uint64()), req), if reply { 1UL } else { 0UL })
+          }
+        }
+        self.hash = h
+        if ti >= 0 && ti < self.nodes.length() {
+          for x in self.nodes[ti].receive(node(src), frame, now) {
+            queue.push((ti, x))
+          }
+        }
+      }
+      iroh_endpoint::RouteAction::Deliver(source, packet, circuit) => {
+        self.delivers = self.delivers + 1
+        self.hash = fnv(fnv(fnv(fnv(self.hash, 2UL), index_of(source).to_int64().to_uint64()), packet.length().to_int64().to_uint64()), circuit.w0)
+      }
+    }
+  }
+}
+
+fn bench_mesh(world : World, rounds : Int) -> Unit {
+  let all : Array[iroh_endpoint::Key32] = []
+  for i in 0..<mesh_nodes { all.push(node(i)) }
+  let m = Mesh::{ nodes: [], hash: 0xcbf29ce484222325UL, frames: 0, delivers: 0, discovers: 0, probes: 0 }
+  for i in 0..<mesh_nodes {
+    let r = iroh_endpoint::CircuitRouter::new(node(i), iroh_endpoint::Key32::fill(99), iroh_endpoint::Key32::fill(98))
+    let _ = r.directory(all)
+    m.nodes.push(r)
+  }
+  let edges : Array[(Int, Int)] = []
+  for i in 0..<mesh_nodes {
+    edges.push((i, (i + 1) % mesh_nodes))
+    if i % 3 == 0 { edges.push((i, (i + 5) % mesh_nodes)) }
+  }
+  for e in edges {
+    let _ = m.nodes[e.0].link_up(node(e.1))
+    let _ = m.nodes[e.1].link_up(node(e.0))
+  }
+  let table = iroh_endpoint::CircuitTable::new(node(0), iroh_endpoint::Key32::fill(99), iroh_endpoint::Key32::fill(98))
+  let mut selectable = 0
+  let mut routed = 0
+  let mut withdrawn = 0
+  let mut down : Option[(Int, Int)] = None
+  let mut prev : Array[(iroh_endpoint::Key32, Array[iroh_endpoint::Key32])] = []
+  for r in 0..<rounds {
+    let t = r.to_int64() * 250L
+    let mut src = 0
+    while src < mesh_nodes {
+      let target = (src * 7 + r) % mesh_nodes
+      if target != src {
+        let packet = Bytes::new(64 + r % 100)
+        let acts = m.nodes[src].packet(node(target), packet, t)
+        m.run(src, acts, t)
+      }
+      src = src + 4
+    }
+    for i in 0..<mesh_nodes {
+      if i % 2 == r % 2 {
+        let acts = m.nodes[i].tick(t)
+        m.run(i, acts, t + 3L)
+      }
+    }
+    if r % 20 == 0 {
+      let e = edges[(r / 20) % edges.length()]
+      m.nodes[e.0].link_down(node(e.1))
+      m.nodes[e.1].link_down(node(e.0))
+      down = Some(e)
+    }
+    if r % 20 == 10 {
+      match down {
+        Some(e) => {
+          let _ = m.nodes[e.0].link_up(node(e.1))
+          let _ = m.nodes[e.1].link_up(node(e.0))
+          m.run(e.0, m.nodes[e.0].neighbor_ready(node(e.1), t), t)
+          m.run(e.1, m.nodes[e.1].neighbor_ready(node(e.0), t), t)
+        }
+        None => ()
+      }
+    }
+    if r % 10 == 0 {
+      let prefs = m.nodes[0].route_preferences()
+      table.update_routes(prefs)
+      // Circuits published last time that routing has since dropped are withdrawn.
+      for p in prev {
+        for c in p.1 {
+          if table.withdrawn(iroh_endpoint::circuit_address(iroh_endpoint::Key32::fill(99), p.0, c)) { withdrawn = withdrawn + 1 }
+        }
+      }
+      prev = prefs
+      for p in prefs {
+        let addr = table.address(p.0)
+        if table.selectable(addr) { selectable = selectable + 1 }
+        if table.routed(addr) { routed = routed + 1 }
+        for c in p.1 {
+          let ca = iroh_endpoint::circuit_address(iroh_endpoint::Key32::fill(99), p.0, c)
+          if table.selectable(ca) { selectable = selectable + 1 }
+          if table.routed(ca) { routed = routed + 1 }
+          if table.withdrawn(ca) { withdrawn = withdrawn + 1 }
+        }
+      }
+    }
+  }
+  let mut routes = 0
+  for i in 0..<mesh_nodes {
+    for j in 0..<mesh_nodes {
+      routes = routes + m.nodes[i].routes(node(j)).length()
+    }
+  }
+  io_println(world, "mesh rounds=" + rounds.to_string() + " frames=" + m.frames.to_string() + " discovers=" + m.discovers.to_string() + " probes=" + m.probes.to_string() + " delivers=" + m.delivers.to_string() + " routes=" + routes.to_string())
+  io_println(world, "table selectable=" + selectable.to_string() + " routed=" + routed.to_string() + " withdrawn=" + withdrawn.to_string() + " hash=" + m.hash.to_string(radix=16))
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() < 3 {
+    io_println(world, "usage: iroh_endpoint_bench demux <packets> | endpoint <bytes> <datagrams> | mesh <rounds>")
+    return 2
+  }
+  let n = args[2].to_int().unwrap_or(0)
+  if args[1] == "demux" {
+    bench_demux(world, n)
+  } else if args[1] == "endpoint" {
+    bench_endpoint(world, n, if args.length() > 3 { args[3].to_int().unwrap_or(0) } else { 0 })
+  } else if args[1] == "mesh" {
+    bench_mesh(world, n)
+  } else {
+    return 2
+  }
+  0
+}

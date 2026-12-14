@@ -100,7 +100,11 @@ host encoding of the socket addresses) to `receive(datagram, path, ecn, now_ms)`
   CONNECTION_ID_LIMIT_ERROR.
 
 Use `connection(handle)` for stream and datagram calls, then `poll_connection(handle,
-now_ms)`; drive timers with `poll` and `next_timeout_ms`. `QuicServer::new` builds a server
+now_ms)`; drive timers with `poll` and `next_timeout_ms`. When `tls13::ServerConfig.client_auth` uses the `System` anchor, a
+connection reports the client chain as `VerifyChain`: answer it with
+`QuicEndpoint::resume_verify_us(handle, verdict, now_us)` (since 0.3.1), not the connection's own
+`resume_verify_us`, so that the completed handshake goes through the endpoint, which then issues
+the spare connection IDs and the NEW_TOKEN. `QuicServer::new` builds a server
 connection directly from a `ServerHandshake` for hosts with their own routing.
 
 Before the client's address is validated (a Handshake packet, a token, or PATH_RESPONSE) a
