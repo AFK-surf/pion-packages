@@ -4233,6 +4233,60 @@ AES-128/256-GCM 同机对照，Linux x86_64（Intel 虚拟机，4 vCPU，固定 
 | AES-256-GCM | 1,350 B | `8989b12777be92dc05d58a2521f1afce0457b29f0c4daa65eb42b40da2e553c2` |
 | AES-256-GCM | 16,384 B | `f49df2b3dd70def55909af7a486be102353ad578d389563db558cb484f1e490a` |
 
+## crypto_accel 0.1.4: streaming SHA-256 and Ed25519 key pair
+
+Linux x86_64, AMD Ryzen 7 PRO 8845HS (SHA-NI) shared with other jobs (load average ~24 on 16 threads), every process pinned to one core with `taskset -c 11`; `pionc 0.1.0 (amd64_sysv, abi pionc-v0.42)` at `AFK-surf/pion@835e38ca` `--release`, `rustc 1.100.0` with `sha2` 0.10.9 and `ed25519-dalek` 2.2.0 (`opt-level = 3`, LTO, one codegen unit, default features: runtime SHA-NI and AVX2 dispatch). Run `BENCH_PIN="taskset -c 11" sh packages/crypto_accel/bench/run_stream_bench.sh /tmp/crypto-accel-stream`; one warmup and five interleaved rounds per implementation, stdout SHA-256 identical in every round. Times include building the 1 MiB input buffer and process start.
+
+The SHA-256 workload hashes a 1 MiB buffer 256 times (256 MiB) through one streaming hasher in pieces of the given size and prints the digest. `pion_crypto` is `crypto::Sha256`, `pion_accel` is `crypto_accel::Sha256Accel`. `Sha256Accel` reaches 0.88–1.01× of Rust and 6.0–8.3× of the pure-Pion hasher; the 64-byte case trails most because each update is one native call for a single block.
+
+### Streaming SHA-256, 16,384-byte updates
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs rust_sha2) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_crypto` | 954.665 | 869.191 | 1131.405 | 281.18 | 2.92 MiB | 0.12x |
+| `pion_accel` | 127.536 | 117.691 | 129.510 | 2104.78 | 3.02 MiB | 0.93x |
+| `rust_sha2` | 118.537 | 118.317 | 134.351 | 2264.58 | 2.95 MiB | 1.00x (baseline) |
+_SHA-256 verified identical across all implementations and rounds: `818ae40d92f21a793ce439d28ec29b51c8779e1f53d3afeaae583e18e4d64fbf`._
+
+### Streaming SHA-256, 4,096-byte updates
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs rust_sha2) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_crypto` | 1039.611 | 967.571 | 1072.475 | 258.21 | 2.90 MiB | 0.13x |
+| `pion_accel` | 129.430 | 121.045 | 134.527 | 2073.98 | 2.91 MiB | 1.01x |
+| `rust_sha2` | 130.826 | 119.708 | 203.788 | 2051.85 | 2.93 MiB | 1.00x (baseline) |
+_SHA-256 verified identical across all implementations and rounds: `818ae40d92f21a793ce439d28ec29b51c8779e1f53d3afeaae583e18e4d64fbf`._
+
+### Streaming SHA-256, 1,350-byte updates
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs rust_sha2) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_crypto` | 1022.083 | 900.972 | 1121.817 | 262.64 | 2.89 MiB | 0.12x |
+| `pion_accel` | 123.643 | 123.356 | 125.443 | 2171.05 | 3.02 MiB | 0.98x |
+| `rust_sha2` | 120.799 | 119.134 | 130.794 | 2222.16 | 2.89 MiB | 1.00x (baseline) |
+_SHA-256 verified identical across all implementations and rounds: `818ae40d92f21a793ce439d28ec29b51c8779e1f53d3afeaae583e18e4d64fbf`._
+
+### Streaming SHA-256, 64-byte updates
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs rust_sha2) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_crypto` | 930.690 | 871.327 | 976.701 | 288.43 | 2.95 MiB | 0.15x |
+| `pion_accel` | 154.875 | 153.547 | 158.177 | 1733.24 | 2.96 MiB | 0.88x |
+| `rust_sha2` | 136.061 | 135.081 | 136.448 | 1972.91 | 2.83 MiB | 1.00x (baseline) |
+_SHA-256 verified identical across all implementations and rounds: `818ae40d92f21a793ce439d28ec29b51c8779e1f53d3afeaae583e18e4d64fbf`._
+
+### Ed25519 signing
+
+20,000 signatures of 130-byte messages with one key; stdout is the SHA-256 of all signatures. `pion_crypto_keypair` is `crypto::Ed25519KeyPair::sign`, `pion_accel_oneshot` is `crypto_accel::ed25519_sign(seed, msg)` (derives the key on every call), `pion_accel_keypair` is `crypto_accel::Ed25519KeyPair::sign`, `rust_dalek` is `SigningKey::sign`. Keeping the expanded key makes signing 1.70× faster than the one-shot call and brings it to 0.89× of dalek.
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_dalek) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion_crypto_keypair` | 1443.851 | 1369.175 | 1543.255 | 72192.53 | 2.94 MiB | 0.20x |
+| `pion_accel_oneshot` | 560.606 | 540.384 | 576.715 | 28030.29 | 3.02 MiB | 0.52x |
+| `pion_accel_keypair` | 330.633 | 317.169 | 341.038 | 16531.64 | 2.91 MiB | 0.89x |
+| `rust_dalek` | 292.964 | 272.842 | 302.548 | 14648.23 | 2.87 MiB | 1.00x (baseline) |
+_SHA-256 verified identical across all implementations and rounds: `11750e1c4f92c67af77eec05ef063f4411a4e715b9f9e2d2174110bcfccb1d56`._
+
 ## `disco` 0.1.0
 
 Same Linux x86_64 sandbox (2 paravirtual vCPUs), Pion `22eabaa7` release builds and Go 1.27.4 with `tailscale.com` at `ec75c026e412` and `golang.org/x/crypto` v0.59.0. Each comparison used one warmup, five interleaved rounds, matching inputs and SHA-256-identical stdout. Peak RSS was not available on this host and is listed below from a separate run. Reproduce with `sh scripts/bench_disco.sh`.

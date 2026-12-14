@@ -1,5 +1,7 @@
-/* SHA-256 and HMAC-SHA-256 for crypto_accel: the x86-64 SHA extensions when the CPU has
- * them, portable C otherwise. Stateless one-shot functions over caller buffers. */
+/* SHA-256 and HMAC-SHA-256 for crypto_accel: the x86-64 SHA extensions or the ARMv8 SHA-256
+ * instructions when the CPU has them, portable C otherwise. Stateless functions over caller
+ * buffers: one-shot digests, and the block / finish steps of the Pion-side streaming hasher,
+ * whose state lives in Pion `Bytes`. */
 #include <stdint.h>
 #include <string.h>
 
@@ -43,6 +45,20 @@ static const uint32_t K256[64] = {
     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 };
+
+#if defined(__aarch64__) && !defined(__AARCH64EB__) && (defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__))
+#include <arm_neon.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
+#define SHA_ARM 1
+#if defined(__clang__)
+#define SHA_ARM_TARGET __attribute__((target("sha2")))
+#else
+#define SHA_ARM_TARGET __attribute__((target("arch=armv8-a+crypto")))
+#endif
+#endif
 
 #define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
 
@@ -128,15 +144,57 @@ static SHA_TARGET void sha256_ni(uint32_t st[8], const uint8_t *p, size_t blocks
 FEATURE_VAR(sha_cached);
 #endif
 
+#if defined(SHA_ARM)
+static int cpu_has_sha(void) {
+#if defined(__APPLE__)
+    return 1;
+#else
+    return (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0;
+#endif
+}
+
+/* FIPS 180-4 rounds with SHA256H / SHA256H2 / SHA256SU0 / SHA256SU1: the state stays ABCD | EFGH,
+ * so no lane shuffles. Group g computes W[4g..4g+3] + K and schedules W[4g+16..4g+19]. */
+static SHA_ARM_TARGET void sha256_armv8(uint32_t st[8], const uint8_t *p, size_t blocks) {
+    uint32x4_t s0 = vld1q_u32(&st[0]);
+    uint32x4_t s1 = vld1q_u32(&st[4]);
+    while (blocks--) {
+        const uint32x4_t abcd = s0, efgh = s1;
+        uint32x4_t m[4];
+        for (int i = 0; i < 4; ++i) m[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
+        for (int g = 0; g < 16; ++g) {
+            const uint32x4_t wk = vaddq_u32(m[g & 3], vld1q_u32(&K256[4 * g]));
+            if (g < 12) {
+                m[g & 3] = vsha256su1q_u32(vsha256su0q_u32(m[g & 3], m[(g + 1) & 3]), m[(g + 2) & 3], m[(g + 3) & 3]);
+            }
+            const uint32x4_t prev = s0;
+            s0 = vsha256hq_u32(s0, s1, wk);
+            s1 = vsha256h2q_u32(s1, prev, wk);
+        }
+        s0 = vaddq_u32(s0, abcd);
+        s1 = vaddq_u32(s1, efgh);
+        p += 64;
+    }
+    vst1q_u32(&st[0], s0);
+    vst1q_u32(&st[4], s1);
+}
+
+FEATURE_VAR(sha_cached);
+#endif
+
 static void compress(uint32_t st[8], const uint8_t *p, size_t blocks) {
-#if defined(SHA_X86)
+#if defined(SHA_X86) || defined(SHA_ARM)
     int32_t v = FEATURE_LOAD(sha_cached);
     if (v < 0) {
         v = cpu_has_sha() ? 1 : 0;
         FEATURE_STORE(sha_cached, v);
     }
     if (v) {
+#if defined(SHA_X86)
         sha256_ni(st, p, blocks);
+#else
+        sha256_armv8(st, p, blocks);
+#endif
         return;
     }
 #endif
@@ -207,6 +265,7 @@ static void erase(void *p, size_t n) {
 }
 
 void pion_crypto_accel_sha256(uint8_t out[32], const uint8_t *data, int32_t len) {
+    if (!out || (len > 0 && !data)) return;
     Sha256Ctx c;
     ctx_init(&c);
     if (len > 0) ctx_update(&c, data, (size_t)len);
@@ -237,5 +296,38 @@ void pion_crypto_accel_hmac_sha256(uint8_t out[32], const uint8_t *key, int32_t 
     erase(k, sizeof k);
     erase(pad, sizeof pad);
     erase(inner, sizeof inner);
+    erase(&c, sizeof c);
+}
+
+/* Streaming steps for crypto_accel's Sha256Accel. `state` is the 32-byte chaining value as eight
+ * uint32 in host byte order, held in a Pion `Bytes` (copied through a local array so no unaligned
+ * word access reaches the kernels). */
+void pion_crypto_accel_sha256_init(uint8_t *state) {
+    if (!state) return;
+    Sha256Ctx c;
+    ctx_init(&c);
+    memcpy(state, c.st, sizeof c.st);
+}
+
+/* Compress `blocks` full 64-byte blocks of `p` into `state`. */
+void pion_crypto_accel_sha256_blocks(uint8_t *state, const uint8_t *p, int32_t blocks) {
+    uint32_t st[8];
+    if (!state || !p || blocks <= 0) return;
+    memcpy(st, state, sizeof st);
+    compress(st, p, (size_t)blocks);
+    memcpy(state, st, sizeof st);
+    erase(st, sizeof st);
+}
+
+/* Digest of `state` after `total` message bytes, the last `fill` (< 64) of which wait in `buf`.
+ * `state` and `buf` are not modified, so the hasher can keep absorbing afterwards. */
+void pion_crypto_accel_sha256_finish(uint8_t out[32], const uint8_t *state, const uint8_t *buf, int32_t fill, int64_t total) {
+    Sha256Ctx c;
+    if (!out || !state || (fill > 0 && fill < 64 && !buf)) return;
+    memcpy(c.st, state, sizeof c.st);
+    c.used = (fill > 0 && fill < 64) ? (size_t)fill : 0;
+    if (c.used) memcpy(c.buf, buf, c.used);
+    c.total = (uint64_t)total;
+    ctx_final(&c, out);
     erase(&c, sizeof c);
 }
