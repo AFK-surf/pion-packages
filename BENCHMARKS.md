@@ -7420,6 +7420,56 @@ GNU ld 链接的 release 探针测得单字表 130,879 B。相同工具链的体
 | Wasm32 | 4,364 B | 137,460 B | 133,096 B |
 | gzip -9 Wasm32 | 1,969 B | 119,832 B | 117,863 B |
 
+## pinyin v0.2.0
+
+0.2.0 把单字表拆成基本区表 `pinyin_basic.bin`（U+4E00..U+9FFF，20,924 个码位，含全部 1,549 个读音的拼写，72,753 B）和扩展区表 `pinyin_ext.bin`（其余 20,999 个码位，59,948 B），两表各用一个 `include_bytes`。全量 API 结果与 0.1.0 一致：包内测试逐码点遍历 U+0000..U+10FFFF，41,923 个已收录码位的全部读音摘要与固定上游 `pinyin.txt` 和 0.1.0 构建算出的值相同（FNV-1a `11810593366983527979`）。
+
+### 体积
+
+同机 Linux x86-64，Pion `d73fd5ed`，GNU ld，`sh packages/pinyin/size_probe/measure.sh`。0.1.0 列用同一编译器重测 `2f1fc0bb` 上的探针。
+
+| Release 产物 | hello | 0.1.0 全量 | 0.2.0 全量 | 0.2.0 只用基本区 | 基本区 vs 0.2.0 全量 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ELF 文件 | 26,360 B | 158,728 B | 159,528 B | 101,904 B | −57,624 B（−36.1%） |
+| strip 后 ELF | 22,952 B | 154,088 B | 154,184 B | 96,776 B | −57,408 B（−37.2%） |
+| ELF `.rodata` | 864 B | 131,776 B | 133,600 B | 73,664 B | −59,936 B（−44.9%） |
+| Wasm32 | 4,364 B | 137,486 B | 139,310 B | 82,961 B | −56,349 B（−40.4%） |
+| gzip -9 Wasm32 | 1,969 B | 119,823 B | 122,237 B | 70,424 B | −51,813 B（−42.4%） |
+
+只调用 `*_basic` 的程序不链接扩展区表：相对 hello 的 `.rodata` 增量 72,800 B，等于基本区表 72,753 B 加 47 B 代码常量。全量探针比 0.1.0 多 1,824 B `.rodata`（第二张表的表头和页目录；两表合计 132,701 B，比单表 130,879 B 多 1,822 B），strip 后多 96 B。
+
+### 查找微基准
+
+口径同 0.1.0：上游三篇原文夹具（不含扩展区字，全部 533 个汉字在基本区）重复 2,500 次，共 1,760,000 个输入标量；`pion` 走全量 API，`pion_basic` 走 `*_basic`，`pion_baseline` 是同一编译器构建的 0.1.0（`PINYIN_BASELINE=<0.1.0 checkout>`）。四方 stdout 逐字节一致；全量 API 对 U+3000..U+323FF 区间的两种模式摘要仍与 Rust 一致。主机共享（load average 约 14–18），全部进程用 `taskset` 固定在同一核。`sh packages/pinyin/bench/run_bench.sh`，ns/op 按输入标量计。
+
+#### pinyin primary (1760000 input scalars)
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `29 B` (`sha256:8e8d1fce7c433ee8...`) | Ops: `1760000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 41.677 | 40.763 | 60.806 | 23.68 | 1.74 MiB | 0.26x |
+| `pion_basic` | 45.640 | 37.899 | 55.313 | 25.93 | 1.72 MiB | 0.23x |
+| `pion_baseline` | 37.496 | 35.957 | 54.594 | 21.30 | 1.70 MiB | 0.29x |
+| `rust` | 10.707 | 9.908 | 12.619 | 6.08 | 2.64 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `8e8d1fce7c433ee83bc0715e4ccf795377a926a14811e113a99b314002b55871`._
+
+#### pinyin all (1760000 input scalars)
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `28 B` (`sha256:23cb60bebdc2ab4d...`) | Ops: `1760000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 122.877 | 115.766 | 128.857 | 69.82 | 1.71 MiB | 0.27x |
+| `pion_basic` | 111.363 | 108.956 | 118.597 | 63.27 | 1.74 MiB | 0.30x |
+| `pion_baseline` | 124.046 | 117.727 | 142.454 | 70.48 | 1.72 MiB | 0.27x |
+| `rust` | 33.110 | 32.037 | 34.256 | 18.81 | 2.70 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `23cb60bebdc2ab4d1ed019552f24dd780d2064a9c5af63a559ced81dd706153f`._
+
+如实说明：三种 Pion 构建的差距在本机噪声范围内。第二次完整复测为 primary `pion` / `pion_basic` / `pion_baseline` 中位数 47.919 / 41.691 / 39.609 ms，all 142.839 / 131.736 / 115.444 ms；两次中 primary 的 0.1.0 都最快（最小值比 0.2.0 全量低 7.8–11.8%），all 两次的排序不一致。拆表后每次查找多一次表选择和页目录起点读取。基本区 API 只省体积，不保证更快。Pion 仍为 Rust `pinyin 0.11.0` 的 0.21–0.30x。
+
 ## fts v0.2.0 默认路径
 
 同一 Linux x86-64 主机，固定单核，编译器 `974cc451`。两个 release 产物均使用 `Index::new()`，依次建索引和查询同一份 150,000 文档的多语言语料（9,509,991 B）。基线为 `ea04b588` 上的 FTS 0.1.1。建索引加 30 次查询中位数下降 4.3%，加 600 次查询中位数上升 1.9%，峰值 RSS 相近。
