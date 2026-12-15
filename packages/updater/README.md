@@ -27,6 +27,14 @@ Zero-`World`, Wasm32-compatible application self-update core.
 - `json = { std = true }` (the standard library's `std/json`)
 - `semver`
 
+## 0.3.2
+
+Built against `crypto_accel` 0.1.8: SHA-256 on x86-64 CPUs without the SHA extensions uses AVX2 +
+BMI2 or SSSE3 kernels (1.66× on 16 KiB updates on a Xeon VM without SHA extensions), and its C
+sources build with Clang targeting MSVC. No API or output change; on that VM the delta bench
+(50 `SFDELTA1` 256 KiB applies + SHA-256) runs 1.36× faster
+([BENCHMARKS.md](../../BENCHMARKS.md#crypto_accel-018-sha-256-on-x86-64-without-sha-extensions)).
+
 ## Delta encoder (0.3.1)
 
 Version 0.3.1 caches the byte bucket ends, indexes sparse offsets by 256-byte page, and compares

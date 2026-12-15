@@ -4492,6 +4492,54 @@ Pion was slower in both workloads. Go's amd64 Keccak permutation is hand-written
 - `sha3` SHA-256: `56628e148a5e33247dbb803f87ed9a04f66a43d229f23d9f9d7d73146a38eee9`
 - `mlkem768` SHA-256: `98e889f791c90f072f490905f2fb762aecdd2733072611978d5459704c4927a2`
 
+## crypto_accel 0.1.8: SHA-256 on x86-64 without SHA extensions
+
+0.1.8 adds two SHA-256 block kernels for x86-64 CPUs without the SHA extensions: the message
+schedule four words at a time in vector registers (two blocks per register with AVX2, RORX from
+BMI2 in the rounds; one block with SSSE3) and the rounds in scalar registers. The SHA extensions
+and the ARMv8 instructions stay first; portable C, also reworked, is the fallback.
+
+Run 2026-12-15 on a Google Colab L4 VM (Intel Xeon @ 2.20 GHz, 12 vCPUs, AVX2, BMI2 and AVX-512F,
+no SHA extensions; load average 1.5 at the start), every process pinned to core 1
+(`taskset -c 1`); Pion `974cc451` `--release` built on a Debian GCC 14 host, the C kernels with
+GCC 14 `-O3`; OpenSSL 3.0.13 of the VM (its own AVX2 SHA-256). `scripts/bench_compare.py`, 1 warmup
+and 7 strictly interleaved rounds, stdout SHA-256 identical across all implementations and rounds
+(`sh packages/crypto_accel/bench/run_sha256_bench.sh <dir>`, with `PION_STREAM_BASE` set to the
+same driver built against 0.1.7 at `e4623bcb`). 256 MiB hashed by one `Sha256Accel` in pieces:
+
+| Updates | 0.1.7 | 0.1.8 | `crypto` (Pion) | OpenSSL | 0.1.8 vs 0.1.7 | 0.1.8 vs OpenSSL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | 180.8 MB/s | 300.6 MB/s | 122.2 MB/s | 369.3 MB/s | 1.66× | 0.81× |
+| 4 KiB | 180.8 MB/s | 300.0 MB/s | 122.3 MB/s | 369.1 MB/s | 1.66× | 0.81× |
+| 1,350 B | 179.3 MB/s | 292.8 MB/s | 120.9 MB/s | 362.3 MB/s | 1.63× | 0.81× |
+| 64 B | 170.7 MB/s | 233.6 MB/s | 121.0 MB/s | 315.1 MB/s | 1.37× | 0.74× |
+
+Medians (ms) for 16 KiB updates: 0.1.7 1,484.9, 0.1.8 893.0, `crypto` 2,195.9, OpenSSL 726.9; peak
+RSS 2.75 MiB for the Pion programs and 6.12 MiB for OpenSSL. In the same rounds `updater` 0.3.1's
+bench (50 `SFDELTA1` 256 KiB delta applies, each followed by SHA-256) took 213.0 ms against 0.1.7
+and 156.5 ms against 0.1.8 (1.36×).
+
+Supplementary microbenchmark (not `bench_compare.py`): each block kernel alone, 256 MiB in one call
+and in one-block calls (64-byte updates go through the latter), best of three in one C program
+(GCC 14 `-O3`), three runs:
+
+| Kernel | One call | One-block calls |
+| --- | ---: | ---: |
+| 0.1.7 portable C | 182.5 MB/s | 182.0 MB/s |
+| 0.1.8 portable C | 225.1 MB/s | 207.4 MB/s |
+| 0.1.8 SSSE3 | 246.0 MB/s | 221.0 MB/s |
+| 0.1.8 AVX2 + BMI2 | 302.4 MB/s | 235.3 MB/s |
+| OpenSSL `EVP_Digest` | 372.5 MB/s | |
+
+0.1.8 stays 18.6–25.9 % below OpenSSL (OpenSSL is 22.9–34.9 % faster): its assembly interleaves the next blocks' message schedule with the
+rounds, while these kernels schedule a pair of blocks first and then run its rounds. On a Google
+Colab T4 VM (Xeon @ 2.00 GHz, 2 vCPUs) the 16 KiB row moved from 180.7 to 287.7 MB/s.
+
+On a CPU with the SHA extensions (AMD Ryzen 7 PRO 8845HS, shared, load average ~19, `taskset -c 7`,
+9 rounds) the kernel is unchanged: 16 KiB updates 2,072.7 (0.1.7) and 2,049.1 MB/s (0.1.8) median,
+126.7 and 126.9 ms minimum. 64-byte updates went from 1,163.0 to 1,612.4 MB/s because the stack
+wipe after each call is now a `memset` behind a compiler barrier instead of a volatile byte loop.
+
 ## crypto_accel 0.1.5: ChaCha20-Poly1305, ML-KEM-768, Ed25519 verifying keys and RSA-2048 key generation
 
 Google Colab VM: Linux x86_64 (kernel 6.6), AMD EPYC 9B45 (Zen 5, AVX-512), 48 vCPUs, idle (1-minute load average 1.42 at the start, 1.04 at the end, our own benchmark process included); every process pinned to one core with `taskset -c 1`. Pion `974cc451` (`pionc` bootstrapped from the seed on the same VM) `--release`, C kernels built by GCC 13.3.0; Rust 1.100.1 `--release` with fat LTO and one codegen unit (`CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, also for benches whose `Cargo.toml` asks for thin LTO). `scripts/bench_compare.py`, 1 warmup and 9 strictly interleaved rounds; stdout SHA-256 identical across all implementations and rounds (hashes below). Previous releases were built from `60fd94d6` and measured in the same rounds.

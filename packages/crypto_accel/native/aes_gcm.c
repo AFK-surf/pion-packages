@@ -354,6 +354,18 @@ static int overlaps(const uint8_t *a, size_t an, const uint8_t *b, size_t bn) {
 /* VAES + VPCLMULQDQ on 256-bit registers: two blocks per instruction. Needs AVX2, VAES,
  * VPCLMULQDQ and OS support for the YMM state. */
 static int cpu_has_wide(void) {
+#if defined(_MSC_VER)
+    /* Clang targeting MSVC: <intrin.h> has no <cpuid.h> helpers. */
+    int regs[4];
+    __cpuid(regs, 0);
+    if (regs[0] < 7) return 0;
+    __cpuid(regs, 1);
+    const unsigned ecx1 = (unsigned)regs[2];
+    if (!((ecx1 >> 27) & 1) || !((ecx1 >> 28) & 1)) return 0; /* OSXSAVE, AVX */
+    if ((_xgetbv(0) & 6) != 6) return 0;
+    __cpuidex(regs, 7, 0);
+    const unsigned ebx = (unsigned)regs[1], ecx = (unsigned)regs[2];
+#else
     unsigned eax, ebx, ecx, edx;
     if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 0;
     if (!((ecx >> 27) & 1) || !((ecx >> 28) & 1)) return 0; /* OSXSAVE, AVX */
@@ -361,6 +373,7 @@ static int cpu_has_wide(void) {
     __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
     if ((lo & 6) != 6) return 0;
     if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return 0;
+#endif
     return ((ebx >> 5) & 1) && ((ecx >> 9) & 1) && ((ecx >> 10) & 1);
 }
 
