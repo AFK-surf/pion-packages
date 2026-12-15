@@ -6738,3 +6738,71 @@ pixels per second (`jbig2` reports bytes only). Times include process start-up.
 Earlier single-core-pinned figures, including two `ccitt` PDF images (0.97x and 0.80x), are in
 `packages/ccitt/README.md` and `packages/jbig2/README.md`. All three packages publish with zero `@pion-mut-global`
 lines in their `.pionsig` and pass an 8-thread `thread_smoke` (`wrong=0`).
+
+## `tzdb` v0.1.0 vs jiff-tzdb 1.0.0
+
+Linux x86_64, Pion `974cc451` Native `--release` and Rust `--release` with LTO.
+Both sides embed IANA tzdata 2026f and query the same 598 names. Pion returns
+mutable TZif copies and Rust returns static slices. Exact Rust hits also check
+the returned spelling. Walk includes the byte-order list sort on the Rust side.
+A miss operation tries both lookup APIs. The cold case includes process startup.
+
+Run `sh packages/tzdb/bench/run_bench.sh 2000`. Each mode has one warmup and
+five interleaved measurement rounds. The first four modes each process
+1,196,000 queries. Checksums cover the returned names and hit counts.
+The full TZif data and transition semantics are checked separately by the package tests.
+
+### Hot exact lookup: 598 names x 2000 rounds
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `60 B` (`sha256:d733a5069c8f218a...`) | Ops: `1196000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_jiff_tzdb) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 118.458 | 114.380 | 121.629 | 99.05 | 2.23 MiB | 0.80x |
+| `rust_jiff_tzdb` | 95.150 | 94.299 | 95.971 | 79.56 | 2.05 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `d733a5069c8f218ae678ac9d77fe30870129392e956f607cbefc625eb3fe9310`._
+
+### Hot ignore-case lookup: 598 upper-cased names x 2000 rounds
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `60 B` (`sha256:199b96a11f915e96...`) | Ops: `1196000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_jiff_tzdb) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 220.317 | 185.903 | 237.628 | 184.21 | 2.24 MiB | 0.45x |
+| `rust_jiff_tzdb` | 99.901 | 98.031 | 114.739 | 83.53 | 2.05 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `199b96a11f915e96aaeb9f908963a2b559c28a280f458ea7dfbf8e723ad249ea`._
+
+### Unknown names (exact + ignore-case): 598 x 2000 rounds
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `54 B` (`sha256:baef87d611032964...`) | Ops: `1196000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_jiff_tzdb) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 225.921 | 214.042 | 242.397 | 188.90 | 2.11 MiB | 0.87x |
+| `rust_jiff_tzdb` | 197.239 | 176.161 | 224.212 | 164.92 | 2.08 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `baef87d6110329641cef8bf82b70801fb86bb7686a0aec0d14804c35eb255200`._
+
+### Full traversal: available() then get each, x 2000
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `60 B` (`sha256:8f597a4017c26c51...`) | Ops: `1196000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_jiff_tzdb) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 117.739 | 114.599 | 123.925 | 98.44 | 2.41 MiB | 1.05x |
+| `rust_jiff_tzdb` | 123.165 | 118.513 | 128.387 | 102.98 | 2.08 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `8f597a4017c26c51749dc1ec94e217db92c0ab26fd76cc8e30e3c2425c2e6d8f`._
+
+### Cold: process start + one ignore-case lookup
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `47 B` (`sha256:14f1e2deef2d320e...`) | Ops: `1`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_jiff_tzdb) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 2.220 | 1.987 | 2.569 | 2219522.00 | 2.06 MiB | 1.23x |
+| `rust_jiff_tzdb` | 2.730 | 2.236 | 3.342 | 2729830.00 | 2.09 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `14f1e2deef2d320e631dd2643fe192df46ed3f4c7a99ca5ad32050548931b464`._

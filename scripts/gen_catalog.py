@@ -324,6 +324,8 @@ PACKAGE_META = {
              ["toml", "config", "parser", "serializer", "cargo", "配置"]),
     "totp": ("crypto-auth", "RFC 4226 HOTP, RFC 6238 TOTP (SHA-1/256/512, replay window) and otpauth:// URI codec",
              ["totp", "hotp", "otp", "otpauth", "2fa", "mfa", "rfc4226", "rfc6238", "动态口令"]),
+    "tzdb": ("core-utils", "Embedded IANA time zone database with TZif lookup and canonical aliases",
+             ["tzdb", "tzdata", "timezone", "time-zone", "iana", "tzif", "zoneinfo", "dst", "时区"]),
     "unicode_bidi": ("markup-docs", "Unicode 16 UAX #9 bidirectional algorithm: levels, reordering and mirroring",
                      ["bidi", "uax9", "rtl", "arabic", "hebrew", "unicode", "双向文本"]),
     "unicode_linebreak": ("markup-docs", "Unicode 16.0 UAX #14 line breaking with O(n) LineBreakIter and backward-anchored cursor",

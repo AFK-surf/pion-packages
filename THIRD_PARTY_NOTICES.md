@@ -101,6 +101,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - **Copyright**: Copyright Andrew Gallant (BurntSushi) and contributors
 - **License**: MIT OR Unlicense (MIT full text in `LICENSE`)
 
+### IANA Time Zone Database (`packages/tzdb/`)
+
+- **Upstream** is IANA tzdata and tzcode `2026f`. The generator builds that release's
+  `zic` to compile the embedded TZif files and produce the test references.
+- IANA places the source data used here in the public domain. The package code is
+  MIT-licensed. [IANA tzdb 2026f license](https://data.iana.org/time-zones/tzdb-2026f/LICENSE)
+
 ### dtolnay/semver & petgraph (`packages/semver/`, `packages/graph/`)
 - **Upstream**: `dtolnay/semver` (<https://github.com/dtolnay/semver>), `petgraph/petgraph` (<https://github.com/petgraph/petgraph>)
 - **Copyright**: Copyright David Tolnay (`semver`); Copyright petgraph contributors (`petgraph`)
