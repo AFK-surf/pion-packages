@@ -262,6 +262,8 @@ PACKAGE_META = {
                 ["openapi", "swagger", "api", "ref", "schema", "routing", "接口文档"]),
     "font_subset": ("media-graphics", "TrueType and OpenType CFF1 subsetting, embedding permissions and bare CID-keyed CFF export",
                     ["font", "subset", "opentype", "truetype", "cff", "cidfont", "pdf", "cmap", "字体"]),
+    "katex_fonts": ("media-graphics", "Twenty original KaTeX TrueType math fonts with per-face link-time stripping",
+                    ["katex", "fonts", "truetype", "ttf", "math", "ofl", "字体"]),
     "opentype": ("media-graphics", "OpenType/TrueType (SFNT + TTC) binary font parser: cmap, hmtx/vmtx, kern, fvar/avar & glyf outlines",
                  ["opentype", "truetype", "font", "sfnt", "ttc", "cmap", "glyf", "fvar", "variable-font", "字体"]),
     "ordered_collections": ("core-utils", "OrderedMap/OrderedSet (FNV-1a default, custom new_by), O(1) LruCache (entry/weight bounded), Iter & seq",
