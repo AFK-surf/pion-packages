@@ -15,7 +15,7 @@ A pure Pion implementation of the **Yjs / YATA** collaborative CRDT engine with 
   - `apply_update` (idempotent, handles duplicate, fragmented, and out-of-order causal deliveries & out-of-order deletes via pending queue)
   - `merge_updates`, `diff_update`, & `diff_update_sv` (operates directly on decoded wire blocks + DeleteSets without requiring base state).
 - **Hostile-input limits (`src/limits.pion`)**: `Doc::apply_update_with_limits(update, ApplyLimits)` bounds the update size, the struct count, the pending (out-of-order) queue in bytes, the pending retry rounds, and an integration step budget shared by the update and its pending retries (structs visited + YATA conflict-scan and map-chain walks). Limit errors (`CrdtError::is_limit`, codes `LIMIT_*`) never panic, never drop pending bytes stored before the call, and never grow the queue past `max_pending_bytes`; size and struct-count limits fail before the document is touched, step / pending limits may leave a causally ready prefix applied (the rest is rejected and resent by state-vector sync). `Doc::apply_update` uses `ApplyLimits::default()` (64 MiB update, 64 MiB queue, 500M steps, 4M structs, 64 retry rounds).
-- **`RelativePosition` (`src/relpos.pion`)**: `create_relative_position_from_type_index` (UTF-16 offsets in `YText`, elements in `YArray`, `assoc >= 0` / `assoc < 0`), `create_absolute_position_from_relative_position`, and `encode_relative_position` / `decode_relative_position`, byte-for-byte identical to Yjs `encodeRelativePosition` / `decodeRelativePosition` (checked against 677 official `yjs@13.6.33` position vectors — 612 type-index sweeps, 46 anchors after concurrent edits / deletions, 18 hand-built wire vectors, 1 assoc-less decode — over 20 documents, from `audit/node/gen_relpos_fixtures.mjs`). Differences from Yjs: a position with no anchor encodes to zero bytes (Yjs throws); decoding rejects an unknown tag (Yjs returns an anchor-less position) and an `assoc` outside `Int`; a negative index is treated as `0`; resolving uses `followUndoneDeletions = false` (no `UndoManager` yet).
+- **`RelativePosition` (`src/relpos.pion`)**: `create_relative_position_from_type_index` (UTF-16 offsets in `YText`, elements in `YArray`, `assoc >= 0` / `assoc < 0`), `create_absolute_position_from_relative_position`, and `encode_relative_position` / `decode_relative_position`, byte-for-byte identical to Yjs `encodeRelativePosition` / `decodeRelativePosition` (checked against 677 official `yjs@13.6.33` position vectors — 612 type-index sweeps, 46 anchors after concurrent edits / deletions, 18 hand-built wire vectors, 1 assoc-less decode — over 20 documents, from `audit/node/gen_relpos_fixtures.mjs`). Differences from Yjs: a position with no anchor encodes to zero bytes (Yjs throws); decoding rejects an unknown tag (Yjs returns an anchor-less position) and an `assoc` outside `Int`; a negative index is treated as `0`; resolving uses `followUndoneDeletions = false`; relative positions continue to refer to their original wire anchors after an undo.
 
 ## Transactions and rich-text deltas
 
@@ -24,6 +24,35 @@ A pure Pion implementation of the **Yjs / YATA** collaborative CRDT engine with 
 `doc.apply_update_with_origin(update, origin, limits)` returns a remote commit with `local == false`. The commit includes operations made ready from the pending queue during the call. A remote apply can leave a causal prefix integrated before returning `Err` under `LIMIT_STEPS` or a pending-queue limit. That call returns no commit, so consumers applying events outside a transaction must reread the document state to reconcile any applied changes. Declare root types with `get_text`, `get_array`, or `get_map` before applying remote updates when their kind cannot be inferred from the item payload. Update v1 carries root names and item contents.
 
 `YText::to_delta` snapshots visible text and JSON embeds with their formatting. `YText::apply_delta` consumes insert, retain, and delete operations at UTF-16 offsets. Insert attributes are explicit. On retains, a JSON value of `"null"` clears the corresponding attribute. Retaining beyond the end extends the text with newlines, following Yjs. `Doc::new_with_gc(client_id, false)` retains the payload of deleted items while keeping them out of visible values. `Doc::new(client_id)` enables garbage collection.
+
+## Undo and redo in v0.3.0
+
+Create the editing document with `Doc::new_with_gc(client_id, false)` to retain the payloads needed to restore deleted items. Scope a manager to one or more shared types using the public `type_id` fields on `YText`, `YArray`, and `YMap`. A scope includes descendants. An empty scope captures nothing.
+
+```pion
+import "crdt"
+
+pub fn undo_example() -> String {
+  let doc = crdt::Doc::new_with_gc(1UL, false)
+  let text = doc.get_text("body")
+  text.push(doc, "abc")
+  let history = crdt::UndoManager::new([text.type_id], crdt::UndoOptions::default())
+  let (_, edit) = doc.transact("typing", true, fn(d : crdt::Doc) {
+    text.delete(d, 1, 1)
+  })
+  let _ = history.record(doc, edit, 0L)
+  let _ = history.undo(doc)
+  text.to_string(doc) // "abc"
+}
+```
+
+Call `record(doc, commit, now_ms)` once per completed local edit, in order, with a monotonic timestamp in milliseconds. Apply incoming updates with `apply_update_with_origin` outside local edit transactions. The default empty `tracked_origins` accepts all local origins. A nonempty list selects exact strings. Consecutive scoped edits with the same origin merge when less than `capture_timeout_ms` apart (default 500 ms). Set the timeout to zero or call `stop_capturing()` to start a separate group. A new captured edit clears redo.
+
+`undo(doc)` and `redo(doc)` return the effective inverse as a local `Commit` with an `update_v1` ready to send to peers. The default origins are `"undo"` and `"redo"`. Pass `origin="…"` to override them. History skips stale operations and does not record its own replay commits. Call replay outside an active transaction. Re-read nested handles from the containing type after a subtree is restored, since undo creates new wire items and a new nested handle for the restored value.
+
+By default, map replay preserves later conflicting writes. Set `ignore_remote_map_changes` to allow replay to overwrite those values. With garbage collection enabled, insertion undo still removes live inserted items, and replay silently skips deleted items whose payloads were collected, including any redo that would need those payloads. Other peers may still enable GC when the editing document retains its tombstones.
+
+The two stacks share the configured limits of `max_stack_items` (default 100) and `max_history_bytes` (default 1 MiB). The byte budget charges interval, entry, and origin metadata. The manager evicts older entries as needed, and an edit that exceeds the whole budget can leave no entry. A nonpositive limit disables capture. These limits govern history, while the document owns its retained CRDT payloads and restoration links. Use `can_undo()`, `can_redo()`, `undo_len()`, `redo_len()`, and `clear()` to manage the stacks.
 
 ## Quick Example
 
@@ -53,6 +82,7 @@ pub fn example() -> String {
   pionc check --json packages/crdt
   pionc test --json packages/crdt
   ```
+- **Undo and redo**: `undo_test.pion` exercises text and formatting, array and map replay, nested types, concurrent edits, and the explicit clock and capacity rules. XML and shared text embeds are covered with v1 fixtures generated by Yjs. [Yjs 13.6.33 undo/redo tests](https://github.com/yjs/yjs/blob/v13.6.33/tests/undo-redo.tests.js)
 - **Red-Team Audit (`packages/crdt/audit`, v0.2.0)**: 16/16 red-team tests pass and 660 three-way differential fuzz runs (Pion / Node.js `yjs` / Rust `yrs`) show 0 mismatches. `encodeStateAsUpdate` size on the `automerge-paper` trace (5-way): `pion` **223,411 B**, `rust_yrs` **223,411 B**, `node_yjs` **223,414 B**, `rust_y_octo` **260,509 B**, `node_y_octo_wasm` **260,509 B** (v0.1.0: 990,662 B). Reproduce with `sh packages/crdt/audit/run_audit.sh`.
 - **Wasm32 smoke build**:
   ```sh

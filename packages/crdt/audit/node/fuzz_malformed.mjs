@@ -13,6 +13,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const [, , PION, YRS, NRAND = '300', OUT = '/tmp/crdt-fuzz/malformed'] = process.argv;
 fs.mkdirSync(OUT, { recursive: true });
 const TIMEOUT = 20;
+const timer = process.env.CRDT_AUDIT_TIME || '/usr/bin/time';
+const bsdTime = process.platform === 'darwin';
+const timeArgs = bsdTime ? ['-l'] : ['-f', 'pion-audit-max-rss-kib=%M'];
+fs.accessSync(timer, fs.constants.X_OK);
 const vu = (n) => { n = BigInt(n); const o = []; do { let b = Number(n & 0x7fn); n >>= 7n; if (n) b |= 0x80; o.push(b); } while (n); return o; };
 const H = (a) => Buffer.from(a).toString('hex');
 const str = (s) => { const b = [...Buffer.from(s, 'utf8')]; return [...vu(b.length), ...b]; };
@@ -82,12 +86,14 @@ for (let i = 0; i < +NRAND; i++) {
 function runOne(bin, args, script) {
   const f = path.join(OUT, 'case.txt'); fs.writeFileSync(f, script);
   const t0 = Date.now();
-  const r = spawnSync('/usr/bin/time', ['-l', ...bin, ...args, f], { encoding: 'utf8', timeout: TIMEOUT * 1000, maxBuffer: 1 << 28 });
+  const r = spawnSync(timer, [...timeArgs, ...bin, ...args, f], { encoding: 'utf8', timeout: TIMEOUT * 1000, maxBuffer: 1 << 28 });
   const ms = Date.now() - t0;
-  const rss = +(/(\d+)\s+maximum resident set size/.exec(r.stderr || '') || [0, 0])[1];
+  const rssPattern = bsdTime ? /(\d+)\s+maximum resident set size/ : /pion-audit-max-rss-kib=(\d+)/;
+  const rss = +(rssPattern.exec(r.stderr || '')?.[1] || 0) * (bsdTime ? 1 : 1024);
   const out = (r.stdout || '').split('\n').filter(Boolean);
   let status = 'ok';
   if (r.error && r.error.code === 'ETIMEDOUT') status = 'HANG';
+  else if (r.error) throw r.error;
   else if (r.signal) status = 'SIGNAL_' + r.signal;
   else if (/Command terminated abnormally|signal/i.test(r.stderr || '') && r.status !== 0) status = 'CRASH';
   else if (r.status !== 0) status = 'EXIT_' + r.status;
