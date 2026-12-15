@@ -1,3 +1,52 @@
+///| Per-path mutable counterpart of the verified estimator. Keep the old smoothed
+///| value until the variance has been computed.
+struct RttState {
+  mut latest_rtt_us : Int64
+  mut min_rtt_us : Int64
+  mut smoothed_rtt_us : Int64
+  mut rttvar_us : Int64
+}
+
+fn RttState::initial() -> RttState {
+  RttState::{ latest_rtt_us: 0L, min_rtt_us: 0L, smoothed_rtt_us: initial_rtt_us, rttvar_us: initial_rtt_us / 2L }
+}
+
+fn RttState::sample(self : RttState, measured_us : Int64, ack_delay_us : Int64) -> Unit {
+  let latest = min_i64(max_i64(measured_us, 1L), recovery_time_max)
+  if self.latest_rtt_us == 0L {
+    self.latest_rtt_us = latest
+    self.min_rtt_us = latest
+    self.smoothed_rtt_us = latest
+    self.rttvar_us = latest / 2L
+    return
+  }
+  let minimum = min_i64(self.min_rtt_us, latest)
+  let delay = max_i64(0L, ack_delay_us)
+  let adjusted = if delay <= latest - minimum { latest - delay } else { latest }
+  let delta = max_i64(self.smoothed_rtt_us - adjusted, adjusted - self.smoothed_rtt_us)
+  self.latest_rtt_us = latest
+  self.min_rtt_us = minimum
+  self.rttvar_us = (3L * self.rttvar_us + delta) / 4L
+  self.smoothed_rtt_us = (7L * self.smoothed_rtt_us + adjusted) / 8L
+}
+
+fn RttState::loss_delay_us(self : RttState) -> Int64 {
+  max_i64(recovery_granularity_us, 9L * max_i64(self.latest_rtt_us, self.smoothed_rtt_us) / 8L)
+}
+
+fn RttState::pto_us(self : RttState, max_ack_delay_us : Int64, backoff : Int) -> Int64 {
+  let base = self.smoothed_rtt_us +
+  max_i64(4L * self.rttvar_us, recovery_granularity_us) +
+  min_i64(max_i64(max_ack_delay_us, 0L), recovery_time_max)
+  let mut duration = min_i64(base, recovery_time_max)
+  let mut i = 0
+  while i < backoff && duration < recovery_time_max {
+    duration = min_i64(2L * duration, recovery_time_max)
+    i = i + 1
+  }
+  duration
+}
+
 ///| ACK handling, loss detection, probe timeout, and the shared session alarm.
 
 fn QuicConnection::peer_ack_delay(self : QuicConnection) -> Int64 {
@@ -21,12 +70,38 @@ fn QuicConnection::ack_delay(self : QuicConnection, encoded : UInt64) -> Int64 {
 }
 
 fn QuicConnection::acknowledge(self : QuicConnection, index : Int, ack : AckFrame, out : Array[QuicEvent]) -> Result[Unit, UInt64] {
+  let code = self.apply_ack(index, ack.largest_acked, ack.ack_delay, ack.first_ack_range, Some(ack), out)
+  if code == 0UL { Ok(()) } else { Err(code) }
+}
+
+///| An ordinary ACK always refers to path zero. A PATH_ACK names its path explicitly.
+fn QuicConnection::acknowledge_single_range(
+  self : QuicConnection, path : UInt64, largest : UInt64, delay : UInt64, first : UInt64, out : Array[QuicEvent],
+) -> UInt64 {
+  let back = self.mp.cur
+  let mut target = 0
+  if path != varint_max {
+    if path > self.mp.local_max { return 0x0aUL }
+    target = self.slot_index(path)
+    if target < 0 { return 0UL }
+  }
+  if target != back { self.use_slot(target) }
+  let code = self.apply_ack(2, largest, delay, first, None, out)
+  if target != back { self.use_slot(back) }
+  code
+}
+
+///| The frame is only needed for additional ranges or ECN counts.
+fn QuicConnection::apply_ack(
+  self : QuicConnection, index : Int, high : UInt64, delay : UInt64, first : UInt64, ack : Option[AckFrame], out : Array[QuicEvent],
+) -> UInt64 {
+  let low = high - first
   let space = self.spaces[index]
-  if ack.largest_acked >= space.next_pn { return Err(0x0aUL) }
+  if high >= space.next_pn { return 0x0aUL }
   // RFC 9000 §13.4.2.1: ECN counts are validated only on an ACK that raises the largest
   // acknowledged packet; a reordered older ACK carries stale counts (P1-2).
-  let advances = match space.largest_acked { Some(known) => ack.largest_acked > known; None => true }
-  if advances { space.largest_acked = Some(ack.largest_acked) }
+  let advances = match space.largest_acked { Some(known) => high > known; None => true }
+  if advances { space.largest_acked = Some(high) }
   // Multipath: a newly acknowledged packet proves the path works, wherever the ACK arrived.
   if advances && index == 2 && self.mp.slots.length() > 0 { self.mp.slots[self.mp.cur].last_rx = self.now }
   let mut eliciting = false
@@ -35,15 +110,15 @@ fn QuicConnection::acknowledge(self : QuicConnection, index : Int, ack : AckFram
   let mut sample = no_instant
   let mut newly_marked = 0UL
   let mut largest_sent_at = -1L
-  if index == 2 { self.mtu_probe_acked(ack) }
+  if index == 2 { self.mtu_probe_acked(ack, low, high) }
   // ACK-only packets (not in flight) still give RTT samples; visited in place, without
   // collecting them into an array first.
   let ack_only = space.ack_only
   for i in 0..<ack_only.length() {
     let packet = ack_only[i]
-    if packet.number <= ack.largest_acked && ack_covers(ack, packet.number) {
+    if packet.number <= high && (packet.number >= low || (ack is Some(f) && ack_covers(f, packet.number))) {
       ack_only[i] = no_ack_only_packet()
-      if packet.number == ack.largest_acked {
+      if packet.number == high {
         sample = self.now - packet.sent_at
         largest_sent_at = packet.sent_at
       }
@@ -53,21 +128,41 @@ fn QuicConnection::acknowledge(self : QuicConnection, index : Int, ack : AckFram
   // Packets above the largest acknowledged cannot be covered by this ACK; `sent` is in
   // packet-number order, so the scan stops there.
   let sent = space.sent
-  for i in space.sent_head..<sent.length() {
-    let packet = sent[i]
-    if packet.number > ack.largest_acked { break }
-    if ack_covers(ack, packet.number) {
-      if ack.largest_acked == packet.number {
-        sample = self.now - packet.sent_at
-        largest_sent_at = packet.sent_at
-      }
-      if packet.eliciting { eliciting = true }
-      if packet.ecn_marked { newly_marked = newly_marked + 1UL }
-      if index == 1 { self.peer_validated = true }
-      if index == 2 { self.keys[2].tx.acknowledge_generation(packet.generation, self.now) }
+  let head = space.sent_head
+  let mut direct_end = head
+  // An advancing ACK covering the live head leaves no earlier packet to lose.
+  // Packet numbers increase strictly. Try the dense prefix first, then handle gaps.
+  if index == 2 && advances && head < sent.length() && sent[head].number >= low && sent[head].number <= high &&
+  self.keys[2].tx.acked && (self.ecn.phase is EcnPhase::Disabled || self.ecn.phase is EcnPhase::Failed) {
+    let span = high - sent[head].number
+    let mut last = sent.length() - 1
+    if span < (last - head).to_int64().to_uint64() { last = head + span.to_int64().to_int() }
+    while last > head && sent[last].number > high { last -= 1 }
+    let packet = sent[last]
+    if packet.number == high && packet.eliciting {
+      direct_end = last + 1
+      eliciting = true
+      sample = self.now - packet.sent_at
+      largest_sent_at = packet.sent_at
     }
   }
-  if index == 2 && advances && self.ecn.on_ack(ack.ecn, newly_marked) && largest_sent_at >= 0L {
+  if direct_end == head {
+    for i in space.sent_head..<sent.length() {
+      let packet = sent[i]
+      if packet.number > high { break }
+      if packet.number >= low || (ack is Some(f) && ack_covers(f, packet.number)) {
+        if high == packet.number {
+          sample = self.now - packet.sent_at
+          largest_sent_at = packet.sent_at
+        }
+        if packet.eliciting { eliciting = true }
+        if packet.ecn_marked { newly_marked = newly_marked + 1UL }
+        if index == 1 { self.peer_validated = true }
+        if index == 2 { self.keys[2].tx.acknowledge_generation(packet.generation, self.now) }
+      }
+    }
+  }
+  if index == 2 && advances && self.ecn.on_ack(match ack { Some(f) => f.ecn; None => None }, newly_marked) && largest_sent_at >= 0L {
     // RFC 9002 §7.1 / §B.7: a CE count increase is a congestion event without loss, dated by the
     // send time of the largest acknowledged packet so one RTT reduces once (P1-3).
     self.cc.on_packet_lost(0L, largest_sent_at, self.now)
@@ -76,20 +171,26 @@ fn QuicConnection::acknowledge(self : QuicConnection, index : Int, ack : AckFram
   if eliciting {
     if sample != no_instant {
       if self.first_rtt_at is None { self.first_rtt_at = Some(self.now) }
-      self.rtt = self.rtt.sample(sample, if index == 2 { self.ack_delay(ack.ack_delay) } else { 0L })
+      self.rtt.sample(sample, if index == 2 { self.ack_delay(delay) } else { 0L })
       rtt_sample_us = self.rtt.latest_rtt_us
     }
     if self.peer_validated { self.pto_count = 0 }
   }
-  self.detect_loss(index, Some(ack), out, rtt_sample_us)
-  Ok(())
+  if direct_end > head {
+    space.loss_time = None
+    space.sent_head = direct_end
+    self.finish_delivery(index, sent, head, direct_end, out, rtt_sample_us, false)
+    space.compact_sent()
+  } else {
+    self.detect_loss(index, ack, out, rtt_sample_us, low, high)
+  }
+  0UL
 }
 
-fn QuicConnection::deliver(self : QuicConnection, item : Transmission, out : Array[QuicEvent]) -> Unit {
+fn QuicConnection::deliver(self : QuicConnection, item : Transmission) -> Unit {
   item.delivered = true
   if item.stream_bytes > 0 {
     self.streams.buffered = self.streams.buffered - item.stream_bytes
-    out.push(QuicEvent::Writable)
   }
   match item.frame {
     Frame::Stream(frame) => self.stream_data_acked(frame, if item.lazy { item.stream_bytes } else { frame.data.length() })
@@ -126,6 +227,8 @@ fn QuicConnection::detect_loss(
   ack : Option[AckFrame],
   out : Array[QuicEvent],
   rtt_sample_us : Int64 = -1L,
+  ack_low : UInt64 = 1UL,
+  ack_high : UInt64 = 0UL,
 ) -> Unit {
   let space = self.spaces[index]
   space.loss_time = None
@@ -155,7 +258,7 @@ fn QuicConnection::detect_loss(
   while end < total && sent[end].number <= largest { end = end + 1 }
   for i in head..<end {
     let packet = sent[i]
-    let acknowledged = match ack { Some(f) => ack_covers(f, packet.number); None => false }
+    let acknowledged = (packet.number >= ack_low && packet.number <= ack_high) || (ack is Some(f) && ack_covers(f, packet.number))
     if acknowledged {
       acked.push(packet)
       persistent_start = no_instant
@@ -193,6 +296,14 @@ fn QuicConnection::detect_loss(
   }
   space.sent_head = new_head
   space.compact_sent()
+  self.finish_delivery(index, acked, 0, acked.length(), out, rtt_sample_us, had_loss)
+  acked.clear()
+}
+
+fn QuicConnection::finish_delivery(
+  self : QuicConnection, index : Int, acked : Array[SentPacket], start : Int, end : Int,
+  out : Array[QuicEvent], rtt_sample_us : Int64, had_loss : Bool,
+) -> Unit {
   let mut acked_bytes = 0L
   let mut has_sample = false
   let mut prior_delivered = 0L
@@ -200,7 +311,9 @@ fn QuicConnection::detect_loss(
   let mut prior_first_sent = 0L
   let mut sample_sent_at = 0L
   let mut sample_app_limited = false
-  for packet in acked {
+  let mut writable = false
+  for i in start..<end {
+    let packet = acked[i]
     if packet.path_generation == self.path_generation { self.cc.on_packet_acked(packet.size, packet.sent_at) }
     if index == 2 {
       self.delivered = self.delivered + packet.size
@@ -216,9 +329,12 @@ fn QuicConnection::detect_loss(
         sample_app_limited = packet.is_app_limited
       }
     }
-    if packet.item is Some(item) && !item.delivered { self.deliver(item, out) }
+    if packet.item is Some(item) && !item.delivered {
+      self.deliver(item)
+      if item.stream_bytes > 0 { writable = true }
+    }
   }
-  acked.clear()
+  if writable { out.push(QuicEvent::Writable) }
   if self.bbr is Some(bbr) {
     if index == 2 && has_sample {
       if sample_sent_at > self.first_sent_time_us {
