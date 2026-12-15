@@ -159,4 +159,26 @@ W('item_over_type', new Y.RelativePosition(Y.createID(1, 1), 'x', Y.createID(2, 
   const r = Y.decodeRelativePosition(noAssoc);
   out.push(['D', 'no_assoc', H(noAssoc), 'item', r.item.client, r.item.clock, r.assoc].join('|'));
 }
+// FUZZ=<n>: n extra random multi-client documents (text + array, inserts/deletes, partial syncs)
+// with full R sweeps, for ad-hoc differential runs (not part of the committed vectors).
+const FUZZ = Number(process.env.FUZZ || 0);
+let seed = Number(process.env.SEED || 1);
+const rnd = (n) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return (seed >>> 8) % n; };
+const ALPHA = ['a', 'b', '中', '😀', 'xyz', '🎉!'];
+for (let f = 0; f < FUZZ; f++) {
+  const docs = [doc(100 + f * 4), doc(101 + f * 4), doc(102 + f * 4)];
+  for (let step = 0; step < 40; step++) {
+    const d = docs[rnd(3)];
+    const t = d.getText('t'); const a = d.getArray('a');
+    const k = rnd(10);
+    if (k < 4) t.insert(rnd(t.length + 1), ALPHA[rnd(ALPHA.length)]);
+    else if (k < 6 && t.length > 0) { const p = rnd(t.length); t.delete(p, Math.min(1 + rnd(3), t.length - p)); }
+    else if (k < 8) a.insert(rnd(a.length + 1), [rnd(100)]);
+    else if (k < 9 && a.length > 0) a.delete(rnd(a.length), 1);
+    else { const x = docs[rnd(3)]; Y.applyUpdate(x, Y.encodeStateAsUpdate(d)); }
+  }
+  for (const x of docs) for (const y of docs) Y.applyUpdate(x, Y.encodeStateAsUpdate(y));
+  sweep('fuzz' + f + '_t', docs[0], 't:t');
+  sweep('fuzz' + f + '_a', docs[0], 'a:a');
+}
 process.stdout.write(out.join('\n') + '\n');
