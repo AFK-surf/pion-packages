@@ -1,5 +1,6 @@
 /* SHA-256 and HMAC-SHA-256 for crypto_accel: the x86-64 SHA extensions or the ARMv8 SHA-256
- * instructions when the CPU has them, portable C otherwise. Stateless functions over caller
+ * instructions when the CPU has them; on x86-64 without them, a vector message schedule (AVX2 with
+ * BMI2, or SSSE3) and scalar rounds; portable C otherwise. Stateless functions over caller
  * buffers: one-shot digests, and the block / finish steps of the Pion-side streaming hasher,
  * whose state lives in Pion `Bytes`. */
 #include <stdint.h>
@@ -71,46 +72,227 @@ static const uint32_t K256[64] = {
 #endif
 
 #define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+#define BSIG0(x) (ROR(x, 2) ^ ROR(x, 13) ^ ROR(x, 22))
+#define BSIG1(x) (ROR(x, 6) ^ ROR(x, 11) ^ ROR(x, 25))
+#define SSIG0(x) (ROR(x, 7) ^ ROR(x, 18) ^ ((x) >> 3))
+#define SSIG1(x) (ROR(x, 17) ^ ROR(x, 19) ^ ((x) >> 10))
 
+/* One FIPS 180-4 round with `wk` = W[t] + K[t], renaming the working variables instead of moving
+ * them. Ch(e, f, g) = (e & f) + (~e & g) (the two terms share no bits), Maj(a, b, c) =
+ * ((a ^ b) & (b ^ c)) ^ b. */
+#define RND(a, b, c, d, e, f, g, h, wk)                                          \
+    do {                                                                         \
+        uint32_t t1_ = (h) + BSIG1(e) + (((e) & (f)) + (~(e) & (g))) + (wk);     \
+        (d) += t1_;                                                              \
+        (h) = t1_ + BSIG0(a) + ((((a) ^ (b)) & ((b) ^ (c))) ^ (b));              \
+    } while (0)
+
+/* Eight rounds t .. t + 7 (t a multiple of 8); WK(t) names W[t] + K[t]. */
+#define RND8(WK, t)                                \
+    RND(a, b, c, d, e, f, g, h, WK((t) + 0));      \
+    RND(h, a, b, c, d, e, f, g, WK((t) + 1));      \
+    RND(g, h, a, b, c, d, e, f, WK((t) + 2));      \
+    RND(f, g, h, a, b, c, d, e, WK((t) + 3));      \
+    RND(e, f, g, h, a, b, c, d, WK((t) + 4));      \
+    RND(d, e, f, g, h, a, b, c, WK((t) + 5));      \
+    RND(c, d, e, f, g, h, a, b, WK((t) + 6));      \
+    RND(b, c, d, e, f, g, h, a, WK((t) + 7))
+
+/* All 64 rounds of one block into `st`. W[t] + K[t] for t = 8j + k (k < 8) is
+ * wk[STEP * j + IDX(k)]. */
+#define ROUNDS64(st, wk, STEP, IDX)                                                              \
+    do {                                                                                         \
+        uint32_t a = (st)[0], b = (st)[1], c = (st)[2], d = (st)[3];                             \
+        uint32_t e = (st)[4], f = (st)[5], g = (st)[6], h = (st)[7];                             \
+        const uint32_t *q_ = (wk);                                                               \
+        for (int j_ = 0; j_ < 8; ++j_, q_ += (STEP)) {                                           \
+            RND8(ROUNDS_WK_##IDX, 0);                                                            \
+        }                                                                                        \
+        (st)[0] += a; (st)[1] += b; (st)[2] += c; (st)[3] += d;                                  \
+        (st)[4] += e; (st)[5] += f; (st)[6] += g; (st)[7] += h;                                  \
+    } while (0)
+#define ROUNDS_WK_LINEAR(k) q_[k]
+#define ROUNDS_WK_PLUS_K(k) (q_[k] + K256[8 * j_ + (k)])
+#define ROUNDS_WK_PAIR_A(k) q_[8 * ((k) >> 2) + ((k) & 3)]
+#define ROUNDS_WK_PAIR_B(k) q_[8 * ((k) >> 2) + 4 + ((k) & 3)]
+
+static inline uint32_t load_be32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* Zero secrets on the stack: memset kept alive by a compiler barrier that may read the bytes
+ * (GCC / Clang), a volatile byte loop elsewhere. */
+static void erase(void *p, size_t n) {
+#if defined(__GNUC__) || defined(__clang__)
+    memset(p, 0, n);
+    __asm__ __volatile__("" : : "r"(p) : "memory");
+#else
+    volatile uint8_t *v = (volatile uint8_t *)p;
+    while (n--) *v++ = 0;
+#endif
+}
+
+/* Portable C: the message schedule, then the rounds. */
 static void sha256_portable(uint32_t st[8], const uint8_t *p, size_t blocks) {
     uint32_t w[64];
     while (blocks--) {
-        for (int i = 0; i < 16; ++i) {
-            w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
-        }
-        for (int i = 16; i < 64; ++i) {
-            uint32_t s0 = ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            uint32_t s1 = ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-        uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
-        for (int i = 0; i < 64; ++i) {
-            uint32_t t1 = h + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & f) ^ (~e & g)) + K256[i] + w[i];
-            uint32_t t2 = (ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
-            h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-        }
-        st[0] += a; st[1] += b; st[2] += c; st[3] += d; st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+        for (int i = 0; i < 16; ++i) w[i] = load_be32(p + 4 * i);
+        for (int i = 16; i < 64; ++i) w[i] = w[i - 16] + SSIG0(w[i - 15]) + w[i - 7] + SSIG1(w[i - 2]);
+        ROUNDS64(st, w, 8, PLUS_K);
         p += 64;
     }
+    erase(w, sizeof w);
 }
 
-#if defined(SHA_X86)
-static int cpu_has_sha(void) {
-#if defined(_MSC_VER)
-    int regs[4];
-    __cpuid(regs, 0);
-    if (regs[0] < 7) return 0;
-    __cpuidex(regs, 7, 0);
-    int sha = ((unsigned)regs[1] >> 29) & 1;
-    __cpuid(regs, 1);
-    return sha && (((unsigned)regs[2] >> 19) & 1) && (((unsigned)regs[2] >> 9) & 1);
-#else
-    unsigned eax, ebx, ecx, edx;
-    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return 0;
-    int sha = (ebx >> 29) & 1;
-    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 0;
-    return sha && ((ecx >> 19) & 1) && ((ecx >> 9) & 1); /* SSE4.1, SSSE3 */
+#if defined(SHA_X86) && (defined(__GNUC__) || defined(__clang__))
+/* x86-64 without SHA extensions: the message schedule four words per step in vector registers
+ * (one block per 128-bit lane), W + K spilled to the stack, the rounds in scalar registers. AVX2
+ * schedules two blocks at once and its BMI2 RORX does a rotate in one instruction without
+ * clobbering the source; SSSE3 (Intel since Core 2, AMD since Bulldozer) schedules one. One source, two instantiations: `P` is the intrinsic prefix (_mm_ / _mm256_), `SI` the
+ * integer-vector suffix (si128 / si256), `L` the blocks per iteration. */
+#define SHA_VEC 1
+#define SSSE3_TARGET __attribute__((target("ssse3")))
+#define AVX2_TARGET __attribute__((target("avx,avx2,bmi,bmi2")))
+
+/* Byte masks, repeated for each 128-bit lane: big-endian words, σ1 lanes 0 and 2 to words 0-1
+ * and to words 2-3. */
+static const uint8_t SHA_MASKS[3][32] = {
+    {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12},
+    {0, 1, 2, 3, 8, 9, 10, 11, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+     0, 1, 2, 3, 8, 9, 10, 11, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80},
+    {0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 8, 9, 10, 11,
+     0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 8, 9, 10, 11},
+};
+
+/* σ1 of words 0 and 2 of `d` (each word doubled into a 64-bit lane by the caller) into lanes 0, 2:
+ * a 64-bit right shift of (x:x) leaves ROR(x, n) in its low word. */
+#define VSSIG1(P, SI, d) \
+    P##xor_##SI(P##xor_##SI(P##srli_epi64(d, 17), P##srli_epi64(d, 19)), P##srli_epi32(d, 10))
+
+/* W[t .. t+3] from X0 = W[t-16 .. t-13], ..., X3 = W[t-4 .. t-1], per 128-bit lane, into X0. */
+#define VEXPAND(V, P, SI, X0, X1, X2, X3, lo, hi)                                                \
+    do {                                                                                         \
+        const V w15_ = P##alignr_epi8(X1, X0, 4);                                                \
+        const V s0_ = P##xor_##SI(                                                               \
+            P##xor_##SI(P##xor_##SI(P##srli_epi32(w15_, 7), P##srli_epi32(w15_, 18)),            \
+                        P##xor_##SI(P##srli_epi32(w15_, 3), P##slli_epi32(w15_, 25))),           \
+            P##slli_epi32(w15_, 14));                                                            \
+        V n_ = P##add_epi32(P##add_epi32(X0, P##alignr_epi8(X3, X2, 4)), s0_);                   \
+        n_ = P##add_epi32(n_, P##shuffle_epi8(VSSIG1(P, SI, P##shuffle_epi32(X3, 0xFA)), lo));   \
+        X0 = P##add_epi32(n_, P##shuffle_epi8(VSSIG1(P, SI, P##shuffle_epi32(n_, 0x50)), hi));   \
+    } while (0)
+
+/* W + K for all 64 rounds of L blocks into wk: group g (rounds 4g .. 4g+3) of block i at
+ * wk[4 * (L * g + i)]. LOAD(i) gives message bytes 16i .. 16i+15 of each block, KV(g) the round
+ * constants 4g .. 4g+3 in each lane. */
+#define VSCHEDULE(V, P, SI, L, LOAD, KV, wk)                                                     \
+    do {                                                                                         \
+        const V bswap_ = P##loadu_##SI((const void *)SHA_MASKS[0]);                              \
+        const V lo_ = P##loadu_##SI((const void *)SHA_MASKS[1]);                                 \
+        const V hi_ = P##loadu_##SI((const void *)SHA_MASKS[2]);                                 \
+        V x0_ = P##shuffle_epi8(LOAD(0), bswap_), x1_ = P##shuffle_epi8(LOAD(1), bswap_);        \
+        V x2_ = P##shuffle_epi8(LOAD(2), bswap_), x3_ = P##shuffle_epi8(LOAD(3), bswap_);        \
+        for (int g_ = 0;; g_ += 4) {                                                             \
+            P##storeu_##SI((void *)&(wk)[4 * L * g_], P##add_epi32(x0_, KV(g_)));                \
+            P##storeu_##SI((void *)&(wk)[4 * L * (g_ + 1)], P##add_epi32(x1_, KV(g_ + 1)));      \
+            P##storeu_##SI((void *)&(wk)[4 * L * (g_ + 2)], P##add_epi32(x2_, KV(g_ + 2)));      \
+            P##storeu_##SI((void *)&(wk)[4 * L * (g_ + 3)], P##add_epi32(x3_, KV(g_ + 3)));      \
+            if (g_ == 12) break;                                                                 \
+            VEXPAND(V, P, SI, x0_, x1_, x2_, x3_, lo_, hi_);                                     \
+            VEXPAND(V, P, SI, x1_, x2_, x3_, x0_, lo_, hi_);                                     \
+            VEXPAND(V, P, SI, x2_, x3_, x0_, x1_, lo_, hi_);                                     \
+            VEXPAND(V, P, SI, x3_, x0_, x1_, x2_, lo_, hi_);                                     \
+        }                                                                                        \
+    } while (0)
+
+#define LOAD1(i) _mm_loadu_si128((const __m128i *)(const void *)(p + 16 * (i)))
+#define KV1(g) _mm_loadu_si128((const __m128i *)(const void *)&K256[4 * (g)])
+
+static SSSE3_TARGET void sha256_ssse3(uint32_t st[8], const uint8_t *p, size_t blocks) {
+    uint32_t wk[64];
+    while (blocks--) {
+        VSCHEDULE(__m128i, _mm_, si128, 1, LOAD1, KV1, wk);
+        ROUNDS64(st, wk, 8, LINEAR);
+        p += 64;
+    }
+    erase(wk, sizeof wk);
+}
+
+#define LOAD2(i)                                                                                     \
+    _mm256_inserti128_si256(_mm256_castsi128_si256(LOAD1(i)),                                        \
+                            _mm_loadu_si128((const __m128i *)(const void *)(p + 64 + 16 * (i))), 1)
+#define KV2(g) _mm256_broadcastsi128_si256(KV1(g))
+
+static AVX2_TARGET void sha256_avx2(uint32_t st[8], const uint8_t *p, size_t blocks) {
+    uint32_t wk[128];
+    const size_t pairs = blocks / 2;
+    for (; blocks >= 2; blocks -= 2) {
+        VSCHEDULE(__m256i, _mm256_, si256, 2, LOAD2, KV2, wk);
+        ROUNDS64(st, wk, 16, PAIR_A);
+        ROUNDS64(st, wk, 16, PAIR_B);
+        p += 128;
+    }
+    if (blocks) {
+        VSCHEDULE(__m128i, _mm_, si128, 1, LOAD1, KV1, wk);
+        ROUNDS64(st, wk, 8, LINEAR);
+    }
+    erase(wk, pairs ? sizeof wk : 64 * sizeof wk[0]);
+}
 #endif
+
+/* Block kernels; bit k of sha_kernels() is set when kernel k runs on this CPU. */
+enum { SHA_PORTABLE = 0, SHA_SSSE3 = 1, SHA_AVX2 = 2, SHA_HW = 3 };
+
+#if defined(SHA_X86)
+/* CPUID leaf `leaf`, subleaf `sub` into r[0..3] = EAX, EBX, ECX, EDX (0 past the highest leaf),
+ * and XCR0. <intrin.h> on MSVC and Clang targeting MSVC (no <cpuid.h> there), <cpuid.h> and
+ * XGETBV otherwise; callers read XCR0 only after seeing OSXSAVE. */
+static void sha_cpuid(unsigned leaf, unsigned sub, unsigned r[4]) {
+#if defined(_MSC_VER)
+    int v[4];
+    __cpuid(v, 0);
+    if ((unsigned)v[0] < leaf) {
+        r[0] = r[1] = r[2] = r[3] = 0;
+        return;
+    }
+    __cpuidex(v, (int)leaf, (int)sub);
+    for (int i = 0; i < 4; ++i) r[i] = (unsigned)v[i];
+#else
+    if (!__get_cpuid_count(leaf, sub, &r[0], &r[1], &r[2], &r[3])) r[0] = r[1] = r[2] = r[3] = 0;
+#endif
+}
+
+#if defined(SHA_VEC)
+static unsigned sha_xcr0(void) {
+#if defined(_MSC_VER)
+    return (unsigned)_xgetbv(0);
+#else
+    unsigned lo, hi;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    (void)hi;
+    return lo;
+#endif
+}
+#endif
+
+static int32_t sha_kernels(void) {
+    int32_t m = 1 << SHA_PORTABLE;
+    unsigned l1[4], l7[4];
+    sha_cpuid(1, 0, l1);
+    sha_cpuid(7, 0, l7);
+    const int ssse3 = (l1[2] >> 9) & 1, sse41 = (l1[2] >> 19) & 1;
+    if (((l7[1] >> 29) & 1) && ssse3 && sse41) m |= 1 << SHA_HW;
+#if defined(SHA_VEC)
+    if (ssse3) m |= 1 << SHA_SSSE3;
+    /* AVX2, BMI1 and BMI2, and AVX with the OS saving the XMM and YMM state (OSXSAVE, then XCR0
+     * bits 1 and 2): the CPUID feature bits alone do not say the OS enabled YMM. */
+    const unsigned avx2_bmi = (1u << 5) | (1u << 3) | (1u << 8);
+    if (ssse3 && ((l1[2] >> 27) & 1) && ((l1[2] >> 28) & 1) && (l7[1] & avx2_bmi) == avx2_bmi &&
+        (sha_xcr0() & 6) == 6) {
+        m |= 1 << SHA_AVX2;
+    }
+#endif
+    return m;
 }
 
 static SHA_TARGET void sha256_ni(uint32_t st[8], const uint8_t *p, size_t blocks) {
@@ -155,11 +337,11 @@ FEATURE_VAR(sha_cached);
 #endif
 
 #if defined(SHA_ARM)
-static int cpu_has_sha(void) {
+static int32_t sha_kernels(void) {
 #if defined(__APPLE__)
-    return 1;
+    return (1 << SHA_PORTABLE) | (1 << SHA_HW);
 #else
-    return (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0;
+    return (getauxval(AT_HWCAP) & HWCAP_SHA2) ? (1 << SHA_PORTABLE) | (1 << SHA_HW) : 1 << SHA_PORTABLE;
 #endif
 }
 
@@ -192,23 +374,49 @@ static SHA_ARM_TARGET void sha256_armv8(uint32_t st[8], const uint8_t *p, size_t
 FEATURE_VAR(sha_cached);
 #endif
 
-static void compress(uint32_t st[8], const uint8_t *p, size_t blocks) {
-#if defined(SHA_X86) || defined(SHA_ARM)
-    int32_t v = FEATURE_LOAD(sha_cached);
-    if (v < 0) {
-        v = cpu_has_sha() ? 1 : 0;
-        FEATURE_STORE(sha_cached, v);
-    }
-    if (v) {
+#if !defined(SHA_X86) && !defined(SHA_ARM)
+static int32_t sha_kernels(void) { return 1 << SHA_PORTABLE; }
+FEATURE_VAR(sha_cached);
+#endif
+
+/* Run kernel `k` (one this CPU has). */
+static void compress_with(int32_t k, uint32_t st[8], const uint8_t *p, size_t blocks) {
+    switch (k) {
 #if defined(SHA_X86)
-        sha256_ni(st, p, blocks);
-#else
-        sha256_armv8(st, p, blocks);
+    case SHA_HW: sha256_ni(st, p, blocks); return;
+#elif defined(SHA_ARM)
+    case SHA_HW: sha256_armv8(st, p, blocks); return;
 #endif
-        return;
+#if defined(SHA_VEC)
+    case SHA_AVX2: sha256_avx2(st, p, blocks); return;
+    case SHA_SSSE3: sha256_ssse3(st, p, blocks); return;
+#endif
+    default: sha256_portable(st, p, blocks); return;
     }
-#endif
-    sha256_portable(st, p, blocks);
+}
+
+/* sha_kernels() once per process (cached + 1, 0 meaning not yet read). */
+FEATURE_VAR(sha_mask_cached);
+
+static int32_t kernel_mask(void) {
+    int32_t m = FEATURE_LOAD(sha_mask_cached);
+    if (m <= 0) {
+        m = sha_kernels() + 1;
+        FEATURE_STORE(sha_mask_cached, m);
+    }
+    return m - 1;
+}
+
+/* Through the fastest kernel this CPU has. */
+static void compress(uint32_t st[8], const uint8_t *p, size_t blocks) {
+    int32_t k = FEATURE_LOAD(sha_cached);
+    if (k < 0) {
+        const int32_t m = kernel_mask();
+        k = SHA_HW;
+        while (k > SHA_PORTABLE && !((m >> k) & 1)) --k;
+        FEATURE_STORE(sha_cached, k);
+    }
+    compress_with(k, st, p, blocks);
 }
 
 typedef struct {
@@ -267,11 +475,6 @@ static void ctx_final(Sha256Ctx *c, uint8_t out[32]) {
         out[4 * i + 2] = (uint8_t)(c->st[i] >> 8);
         out[4 * i + 3] = (uint8_t)c->st[i];
     }
-}
-
-static void erase(void *p, size_t n) {
-    volatile uint8_t *v = (volatile uint8_t *)p;
-    while (n--) *v++ = 0;
 }
 
 void pion_crypto_accel_sha256(uint8_t out[32], const uint8_t *data, int32_t len) {
@@ -340,4 +543,23 @@ void pion_crypto_accel_sha256_finish(uint8_t out[32], const uint8_t *state, cons
     c.total = (uint64_t)total;
     ctx_final(&c, out);
     erase(&c, sizeof c);
+}
+
+/* For tests and benchmarks: the bit set of block kernels this CPU runs (bit 0 portable C, 1 SSSE3,
+ * 2 AVX2 + BMI2, 3 SHA extensions / ARMv8 SHA-256 instructions). */
+int32_t pion_crypto_accel_sha256_kernels(void) {
+    return kernel_mask();
+}
+
+/* pion_crypto_accel_sha256_blocks through kernel `kernel` alone. Returns 0, leaving `state`
+ * unchanged, when this CPU lacks it. */
+int32_t pion_crypto_accel_sha256_blocks_with(uint8_t *state, const uint8_t *p, int32_t blocks, int32_t kernel) {
+    uint32_t st[8];
+    if (kernel < 0 || kernel > SHA_HW || !((kernel_mask() >> kernel) & 1)) return 0;
+    if (!state || !p || blocks <= 0) return 1;
+    memcpy(st, state, sizeof st);
+    compress_with(kernel, st, p, (size_t)blocks);
+    memcpy(state, st, sizeof st);
+    erase(st, sizeof st);
+    return 1;
 }
