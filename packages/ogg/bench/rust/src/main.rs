@@ -88,24 +88,28 @@ fn encode_all(pkts: &[(Vec<u8>, u32, u8, u64)]) -> Vec<u8> {
     w.into_inner()
 }
 
-fn decode_summary(stream: &[u8]) -> (usize, usize, u64, u64) {
+fn decode_summary(stream: &[u8]) -> (usize, usize, usize, usize, u64, u64) {
     let mut r = PacketReader::new(Cursor::new(stream));
-    let mut count = 0usize;
-    let mut total_bytes = 0usize;
+    let mut c1 = 0usize;
+    let mut c2 = 0usize;
+    let mut b1 = 0usize;
+    let mut b2 = 0usize;
     let mut h1 = 0xcbf29ce484222325u64;
     let mut h2 = 0xcbf29ce484222325u64;
     while let Some(p) = r.read_packet().expect("read_packet failed") {
-        count += 1;
-        total_bytes += p.data.len();
         if p.stream_serial() == 0x100 {
+            c1 += 1;
+            b1 += p.data.len();
             h1 = (h1 ^ (p.data.len() as u64)).wrapping_mul(0x100000001b3);
             h1 = fnv64_bytes(h1, &p.data);
         } else {
+            c2 += 1;
+            b2 += p.data.len();
             h2 = (h2 ^ (p.data.len() as u64)).wrapping_mul(0x100000001b3);
             h2 = fnv64_bytes(h2, &p.data);
         }
     }
-    (count, total_bytes, h1, h2)
+    (c1, c2, b1, b2, h1, h2)
 }
 
 fn main() {
@@ -123,8 +127,8 @@ fn main() {
     }
     if cmd == "verify-wire" {
         let wire = fs::read(&args[2]).expect("read failed");
-        let (count, total_bytes, h1, h2) = decode_summary(&wire);
-        println!("verify count={count} bytes={total_bytes} h1={h1:x} h2={h2:x}");
+        let (c1, c2, b1, b2, h1, h2) = decode_summary(&wire);
+        println!("verify c1={c1} c2={c2} b1={b1} b2={b2} h1={h1:x} h2={h2:x}");
         return;
     }
     if cmd == "read" {
@@ -135,9 +139,9 @@ fn main() {
         let mut h1 = 0xcbf29ce484222325u64;
         let mut h2 = 0xcbf29ce484222325u64;
         for _ in 0..iters {
-            let (c, b, dh1, dh2) = decode_summary(&wire);
-            total_pkts += c;
-            total_bytes += b;
+            let (c1, c2, b1, b2, dh1, dh2) = decode_summary(&wire);
+            total_pkts += c1 + c2;
+            total_bytes += b1 + b2;
             h1 = (h1 ^ dh1).wrapping_mul(0x100000001b3);
             h2 = (h2 ^ dh2).wrapping_mul(0x100000001b3);
         }
@@ -165,9 +169,9 @@ fn main() {
             let mut h2 = 0xcbf29ce484222325u64;
             for _ in 0..iters {
                 let wire = encode_all(&pkts);
-                let (c, b, dh1, dh2) = decode_summary(&wire);
-                total_pkts += c;
-                total_bytes += b;
+                let (c1, c2, b1, b2, dh1, dh2) = decode_summary(&wire);
+                total_pkts += c1 + c2;
+                total_bytes += b1 + b2;
                 h1 = (h1 ^ dh1).wrapping_mul(0x100000001b3);
                 h2 = (h2 ^ dh2).wrapping_mul(0x100000001b3);
             }

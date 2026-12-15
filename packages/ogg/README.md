@@ -28,7 +28,7 @@ match reader.next_packet() {
 - **Page codec** (`OggPage`, `parse_page`, `parse_page_at`, `encode_page`, `PageReader`): full RFC 3533 27-byte header + segment table + body; streaming `PageReader` resynchronizes across garbage prefixes and bad CRCs by advancing 1 byte per RFC 3533 without stalling or panicking.
 - **Logical packet codec** (`PacketReader`, `PacketWriter`, `OggPacket`, `PacketWriteEndInfo`):
   - Complete RFC 3533 lacing support (`0`, `254`, `255`, `256`, `510`, `65025`, and multi-page >100 KB packets with `continued` flag and `-1L` intermediate granule positions).
-  - Interleaved multi-stream routing by `serial_number` and chained streams (BOS/EOS, including serial reuse).
+  - Interleaved multi-stream routing by `serial_number` and chained streams (BOS/EOS; standard RFC 3533 chained logical bitstreams should assign a fresh `serial_number` per chain link, while same-serial reuse is accepted leniently for robustness).
   - Explicit `NormalPacket` / `EndPage` / `EndStream` flush control and incremental `take_bytes()` / `flush_stream()`.
 - **Safety limits** (`OggLimits`): `max_packet_bytes` (prevents unbounded 255-lacing OOM bombs), `max_streams` (prevents serial hash-map flooding), and `max_resync_bytes` (bounds resync scanning).
 
