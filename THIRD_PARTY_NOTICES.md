@@ -32,6 +32,13 @@ text is provided in [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt).
 
 ## Third-Party Components, Data Tables, and Test Suites
 
+### infer (`packages/mime/infer_test.pion` and structured sniffing benchmarks)
+
+- **Upstream**: [bojand/infer v0.22.0](https://github.com/bojand/infer/tree/v0.22.0)
+- **Copyright**: Copyright (c) 2019 Bojan
+- **License**: MIT (full text in `LICENSE`)
+- The tests include short signature and container-header excerpts. The benchmark downloads the pinned upstream samples.
+
 ### Brotli (`packages/brotli/src/tables.pion`)
 - **Upstream**: `google/brotli` (<https://github.com/google/brotli>)
 - **Copyright**: Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors

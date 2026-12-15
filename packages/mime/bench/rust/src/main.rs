@@ -56,22 +56,30 @@ fn canonicalize_infer(kind: infer::Type) -> &'static str {
     }
 }
 
-fn bench_sniff(data: &[u8]) {
+fn sniff_samples(data: &[u8]) -> Vec<&[u8]> {
     let mut samples: Vec<&[u8]> = Vec::new();
     let mut pos = 0usize;
     while pos + 4 <= data.len() {
-        let slen = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let slen =
+            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         pos += 4;
-        if pos + slen > data.len() {
+        if slen > data.len() - pos {
             process::exit(1);
         }
         samples.push(&data[pos..pos + slen]);
         pos += slen;
     }
+    if pos != data.len() {
+        process::exit(1);
+    }
+    samples
+}
+
+fn bench_sniff(samples: &[&[u8]]) {
     let mut ops: i64 = 0;
     let mut checksum: i64 = 0;
     for _ in 0..1000 {
-        for &s in &samples {
+        for &s in samples {
             let m = match infer::get(s) {
                 Some(k) => canonicalize_infer(k),
                 None => "application/octet-stream",
@@ -85,6 +93,38 @@ fn bench_sniff(data: &[u8]) {
     println!("checksum={}", checksum);
 }
 
+fn canonical_structured_mime(kind: infer_structured::Type) -> &'static str {
+    match kind.extension() {
+        "elf" => "application/x-elf",
+        "ico" => "image/x-icon",
+        "ttf" => "font/ttf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "wav" => "audio/wav",
+        "ogg" => "application/ogg",
+        _ => kind.mime_type(),
+    }
+}
+
+fn bench_sniff_type(samples: &[&[u8]]) {
+    for &sample in samples {
+        match infer_structured::get(sample) {
+            Some(found) => println!("{}|{}", found.extension(), canonical_structured_mime(found)),
+            None => println!("-"),
+        }
+    }
+    let mut checksum = 0;
+    for _ in 0..4096 {
+        for &sample in samples {
+            let byte =
+                infer_structured::get(sample).map_or(0, |found| found.extension().as_bytes()[0]);
+            checksum = mix(checksum, i64::from(byte));
+        }
+    }
+    println!("ops={}", samples.len() * 4096);
+    println!("checksum={checksum}");
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
@@ -94,7 +134,8 @@ fn main() {
     let data = fs::read(&args[2]).unwrap_or_else(|_| process::exit(1));
     match args[1].as_str() {
         "headers_mt" => bench_headers_mt(&data),
-        "sniff" => bench_sniff(&data),
+        "sniff" => bench_sniff(&sniff_samples(&data)),
+        "sniff_type" => bench_sniff_type(&sniff_samples(&data)),
         other => {
             eprintln!("unknown mode: {}", other);
             process::exit(1);
