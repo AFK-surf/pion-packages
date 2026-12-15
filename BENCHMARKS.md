@@ -4492,6 +4492,59 @@ Pion was slower in both workloads. Go's amd64 Keccak permutation is hand-written
 - `sha3` SHA-256: `56628e148a5e33247dbb803f87ed9a04f66a43d229f23d9f9d7d73146a38eee9`
 - `mlkem768` SHA-256: `98e889f791c90f072f490905f2fb762aecdd2733072611978d5459704c4927a2`
 
+## crypto_accel 0.1.13: Curve25519 tables and group operations on radix 2^64
+
+A = `crypto_accel` 0.1.12 (`76b30a77`), B = 0.1.13. Machine: idle 2-vCPU Intel Xeon VM at 2.00 GHz
+(BMI2 + ADX; load average 0.87 before the run), one pinned core. Strictly alternating runs (rounds
+alternate AB and BA), 1 warmup + 9 rounds. "pair" is the median over rounds of A / B within the
+round; p95 is about 1.5× the median for every row on this VM (both vCPUs share one core).
+
+C entry points (the C driver of 0.1.12 calling the exported functions, median ns of 9 rounds):
+
+| Operation | A median | B median | A / B | pair | A min | B min | A p95 | B p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GCC 13.3 `-O3` | | | | | | | | |
+| `ed25519_verify_msg` | 48,994 | 48,197 | 1.02× | 1.02× | 47,536 | 46,836 | 71,331 | 69,078 |
+| `ed25519_vk_verify` | 41,286 | 40,263 | 1.03× | 1.04× | 40,651 | 38,968 | 63,946 | 61,473 |
+| `ed25519_sign_expanded` (64 B) | 21,688 | 17,935 | 1.21× | 1.21× | 20,878 | 17,567 | 34,881 | 26,514 |
+| `ed25519_base` (public key) | 17,954 | 14,217 | 1.26× | 1.27× | 17,740 | 14,004 | 29,424 | 21,766 |
+| `x25519_base` | 17,882 | 14,434 | 1.24× | 1.27× | 17,564 | 13,927 | 28,734 | 20,944 |
+| `x25519` | 47,193 | 45,170 | 1.04× | 1.05× | 45,890 | 44,368 | 62,353 | 60,782 |
+| Clang 18.1 `-O3` | | | | | | | | |
+| `ed25519_verify_msg` | 48,842 | 47,152 | 1.04× | 1.03× | 46,798 | 46,658 | 74,665 | 69,271 |
+| `ed25519_vk_verify` | 41,148 | 39,853 | 1.03× | 1.06× | 40,834 | 38,893 | 62,270 | 59,260 |
+| `ed25519_sign_expanded` (64 B) | 21,372 | 17,452 | 1.22× | 1.23× | 20,977 | 16,860 | 34,085 | 26,409 |
+| `ed25519_base` (public key) | 18,864 | 14,713 | 1.28× | 1.28× | 18,037 | 14,437 | 30,076 | 21,239 |
+| `x25519_base` | 19,072 | 14,782 | 1.29× | 1.27× | 18,319 | 14,266 | 31,357 | 22,289 |
+| `x25519` | 46,740 | 45,505 | 1.03× | 1.04× | 45,801 | 44,212 | 66,439 | 65,417 |
+
+Pion level (`scripts/bench_compare.py`, drivers built once with Pion `974cc451` `--release` on an
+x86-64 Linux station and copied to the VM; stdout SHA-256 identical across both and all rounds):
+`packages/crypto_accel/bench/v015` (20,000 operations) and `packages/quic/bench/pion`
+(`handshake 1000`):
+
+| Workload | A median | B median | B min | B p95 | B / A | Peak RSS A → B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ed25519 verify, key decoded per call | 50.83 µs | 50.22 µs | 49.45 µs | 73.79 µs | 1.01× (+1%) | 2.88 → 2.88 MiB |
+| Ed25519 verify, prepared key | 44.20 µs | 42.54 µs | 42.19 µs | 65.65 µs | 1.04× (+4%) | 2.88 → 2.88 MiB |
+| Ed25519 sign, 130 B | 22.43 µs | 18.51 µs | 17.81 µs | 27.85 µs | 1.21× (+21%) | 2.38 → 2.38 MiB |
+| QUIC full handshake + close | 604.26 µs | 594.01 µs | 570.92 µs | 817.74 µs | 1.02× (+2%) | 3.00 → 3.12 MiB |
+
+Where the time went (earlier runs on the same kind of VM, C driver, GCC, min of the rounds;
+indicative, not A/B-gated): the radix-2^64 tables and the SSE2 selection give most of the
+fixed-base gain (public key 16,486 → 13,455 ns without inlining the group operations, 13,133 ns
+with); inlining the group operations is worth 1–3% on every Edwards row and is kept only in the
+two hot loops (as fast as inlining everywhere in a direct comparison, and 32 KB less code under
+GCC); the register-resident `fe64_sqn` is worth up to 1%. Operands in memory instead of a `memory`
+clobber on the multiplication and squaring gave X25519 a further 1–3% but need more registers than
+GCC has with `-fno-omit-frame-pointer`; not included.
+
+Verification and the ladder stay within 1–5%: both are bound by the radix-2^64 multiplication
+and squaring (their carry chains run on the two ADX ports), which this release does not change.
+Code size (`size -A`, `-O3`): GCC `.text` 135,606 → 145,382 B and `.rodata` 38,688 → 69,504 B
+(the 30 KB radix-2^64 tables); Clang `.text` 265,614 → 201,298 B, `.rodata` 38,408 → 69,232 B. The
+Pion drivers grow from 477,552 to 518,704 B (Ed25519) and from 1,329,664 to 1,366,680 B (QUIC).
+
 ## crypto_accel 0.1.12: Ed25519 on radix 2^64
 
 A = `crypto_accel` 0.1.11 (`dc5c030b`), B = 0.1.12; same Pion compiler (`974cc451`), `--release`,

@@ -286,7 +286,8 @@ static inline void fe_cmov(fe51 f, const fe51 g, uint64_t b) {
 
 /* ---------------------------------------------------------------- X25519 */
 
-#if defined(__x86_64__) || defined(_M_X64)
+/* GCC-style inline asm and target attributes: GCC, Clang and clang-cl only (not cl.exe). */
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #define HAVE_FE64 1
 static int use_fe64(void);
 static void x25519_fe64(uint8_t out[32], const uint8_t k[32], const uint8_t point[32]);
@@ -858,7 +859,8 @@ void pion_crypto_accel_sha512_3(uint8_t out[64], const uint8_t *a, size_t alen, 
 #if defined(HAVE_FE64)
 static int ed64_verify_digest(const uint8_t public_key[32], const uint8_t sig_r[32], const uint8_t k_digest[64], const uint8_t s[32]);
 static int ed64_verify_msg(const uint8_t public_key[32], const uint8_t sig[64], const uint8_t *msg, size_t n);
-static int ed64_verify_prepared(const ge_cached *negA51, const uint8_t sig_r[32], const uint8_t k[32], const uint8_t s[32]);
+static int ed64_vk_prepare(uint8_t *vk, const uint8_t public_key[32]);
+static int ed64_vk_verify(const uint8_t *vk, const uint8_t sig[64], const uint8_t k[32]);
 #endif
 
 /* [S]B == R + [k]A with -A given by its odd multiples: 0 or the strict-decoding / mismatch code
@@ -932,6 +934,9 @@ int32_t pion_crypto_accel_ed25519_vk_size(void) {
  * (pion_crypto_accel_ed25519_vk_size() bytes). */
 int32_t pion_crypto_accel_ed25519_vk_prepare(uint8_t *vk, const uint8_t public_key[32]) {
     if (!vk || !public_key) return 2;
+#if defined(HAVE_FE64)
+    if (use_fe64()) return ed64_vk_prepare(vk, public_key);
+#endif
     ge_p3 A;
     int rc = ge_frombytes_strict(&A, public_key);
     if (rc != 0) return rc;
@@ -950,11 +955,11 @@ int32_t pion_crypto_accel_ed25519_vk_verify(const uint8_t *vk, const uint8_t pub
     uint8_t digest[64], k[32];
     pion_crypto_accel_sha512_3(digest, sig, 32, public_key, 32, msg, len > 0 ? (size_t)len : 0);
     sc_reduce64(k, digest);
+#if defined(HAVE_FE64)
+    if (use_fe64()) return ed64_vk_verify(vk, sig, k);
+#endif
     ge_cached negA[ED_VK_POINTS];
     memcpy(negA, vk, sizeof negA);
-#if defined(HAVE_FE64)
-    if (use_fe64()) return ed64_verify_prepared(negA, sig, k, sig + 32);
-#endif
     return ed_verify_core(negA, ED_AW_KEY, sig, k, sig + 32);
 }
 
@@ -987,11 +992,12 @@ void pion_crypto_accel_ed25519_sign_expanded(uint8_t sig[64], const uint8_t expa
  * indices. Used only when CPUID reports BMI2 (MULX) and ADX (ADCX / ADOX).
  *
  * The X25519 ladder and the Edwards operations (fixed-base comb, strict point decoding, the
- * double-scalar multiplication of verification) run on these elements; the precomputed tables
- * stay radix 2^51 and are converted one point at a time (fe51_to_fe64). Additions and
+ * double-scalar multiplication of verification, prepared keys) run on these elements, with their
+ * own radix-2^64 tables (ed25519_tables64.h) so that nothing is converted on use. Additions and
  * subtractions are register-only asm without a memory clobber, so the compiler keeps their limbs
- * in registers; squaring doubles the cross products on CF while adding the diagonal on OF. Other
- * CPUs run the radix-2^51 code above unchanged. */
+ * in registers; squaring doubles the cross products on CF while adding the diagonal on OF, and
+ * runs of squarings keep the limbs in registers (fe64_sqn). Other CPUs run the radix-2^51 code
+ * above unchanged. */
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
@@ -1280,8 +1286,9 @@ static FE64_INLINE FE64_TARGET void fe64_sub(fe64 h, const fe64 f, const fe64 g)
     h[0] = r0; h[1] = r1; h[2] = r2; h[3] = r3;
 }
 
-/* h = f * k for k < 2^32. */
-static FE64_INLINE FE64_TARGET void fe64_mul_small(fe64 h, const fe64 f, uint64_t k) {
+/* h = g + f * k for k < 2^32 (the a24 step of the ladder): one carry chain for the product,
+ * one for the addition and a single fold of the bits above 2^256 (below 2^34) as 38. */
+static FE64_INLINE FE64_TARGET void fe64_mul_small_add(fe64 h, const fe64 f, uint64_t k, const fe64 g) {
     __asm__ volatile(
         "movq %[k], %%rdx\n\t"
         "mulxq 0(%[f]), %%r8, %%rcx\n\t"
@@ -1291,6 +1298,11 @@ static FE64_INLINE FE64_TARGET void fe64_mul_small(fe64 h, const fe64 f, uint64_
         "adcq %%rax, %%r10\n\t"
         "mulxq 24(%[f]), %%r11, %%rax\n\t"
         "adcq %%rcx, %%r11\n\t"
+        "adcq $0, %%rax\n\t"
+        "addq 0(%[g]), %%r8\n\t"
+        "adcq 8(%[g]), %%r9\n\t"
+        "adcq 16(%[g]), %%r10\n\t"
+        "adcq 24(%[g]), %%r11\n\t"
         "adcq $0, %%rax\n\t"
         "imulq $38, %%rax, %%rax\n\t"
         "addq %%rax, %%r8\n\t"
@@ -1305,7 +1317,7 @@ static FE64_INLINE FE64_TARGET void fe64_mul_small(fe64 h, const fe64 f, uint64_
         "movq %%r10, 16(%[h])\n\t"
         "movq %%r11, 24(%[h])\n\t"
         :
-        : [h] "r"(h), [f] "r"(f), [k] "r"(k)
+        : [h] "r"(h), [f] "r"(f), [k] "r"(k), [g] "r"(g)
         : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
 }
 
@@ -1329,6 +1341,7 @@ static FE64_TARGET void fe64_tobytes(uint8_t s[32], const fe64 f) {
     c = _addcarry_u64(c, t2, 0, &u2);
     (void)_addcarry_u64(c, t3, 0, &u3);
     uint64_t m = (uint64_t)0 - (u3 >> 63);
+    __asm__("" : "+r"(m)); /* keep the select a mask, not a CMOV on a secret bit */
     u3 &= 0x7fffffffffffffffULL;
     store64_le(s, (t0 & ~m) | (u0 & m));
     store64_le(s + 8, (t1 & ~m) | (u1 & m));
@@ -1338,6 +1351,8 @@ static FE64_TARGET void fe64_tobytes(uint8_t s[32], const fe64 f) {
 
 static FE64_INLINE FE64_TARGET void fe64_cswap(fe64 f, fe64 g, uint64_t b) {
     uint64_t mask = 0 - b;
+    /* opaque to the optimizer, which would otherwise select on the secret bit (CMOV) */
+    __asm__("" : "+r"(mask));
     for (int i = 0; i < 4; ++i) {
         uint64_t x = mask & (f[i] ^ g[i]);
         f[i] ^= x;
@@ -1345,9 +1360,96 @@ static FE64_INLINE FE64_TARGET void fe64_cswap(fe64 f, fe64 g, uint64_t b) {
     }
 }
 
+/* (a0, a1, a2, a3) = (a0, a1, a2, a3)^2: fe64_sq on limbs held in registers, so that a run of
+ * squarings passes each result to the next without a store and a reload. a0 serves as a
+ * temporary once its diagonal square is taken and a1 as the zero of the fold. */
+static FE64_INLINE FE64_TARGET void fe64_sq_regs(uint64_t *a0, uint64_t *a1, uint64_t *a2, uint64_t *a3) {
+    __asm__(
+        /* off-diagonal: a0 * (a1, a2, a3) -> s1..s4 = r9..r12 */
+        "movq %[a0], %%rdx\n\t"
+        "mulxq %[a1], %%r9, %%r10\n\t"
+        "mulxq %[a2], %%rax, %%r11\n\t"
+        "addq %%rax, %%r10\n\t"
+        "mulxq %[a3], %%rax, %%r12\n\t"
+        "adcq %%rax, %%r11\n\t"
+        "adcq $0, %%r12\n\t"
+        /* a1 * (a2, a3) at s3..s5 (s5 = r13) */
+        "movq %[a1], %%rdx\n\t"
+        "xorl %%ecx, %%ecx\n\t"
+        "mulxq %[a2], %%rax, %%r8\n\t"
+        "adoxq %%rax, %%r11\n\t"
+        "adcxq %%r8, %%r12\n\t"
+        "mulxq %[a3], %%rax, %%r13\n\t"
+        "adoxq %%rax, %%r12\n\t"
+        "adcxq %%rcx, %%r13\n\t"
+        "adoxq %%rcx, %%r13\n\t"
+        /* a2 * a3 at s5..s6 (s6 = r14) */
+        "movq %[a2], %%rdx\n\t"
+        "mulxq %[a3], %%rax, %%r14\n\t"
+        "addq %%rax, %%r13\n\t"
+        "adcq $0, %%r14\n\t"
+        /* double s1..s6 on CF while adding the diagonal squares on OF: s0 = r8, s7 = rcx */
+        "xorl %%ecx, %%ecx\n\t"
+        "movq %[a0], %%rdx\n\t"
+        "mulxq %%rdx, %%r8, %%rax\n\t"
+        "adcxq %%r9, %%r9\n\t"
+        "adoxq %%rax, %%r9\n\t"
+        "movq %[a1], %%rdx\n\t"
+        "mulxq %%rdx, %%rax, %[a0]\n\t"
+        "adcxq %%r10, %%r10\n\t"
+        "adoxq %%rax, %%r10\n\t"
+        "adcxq %%r11, %%r11\n\t"
+        "adoxq %[a0], %%r11\n\t"
+        "movq %[a2], %%rdx\n\t"
+        "mulxq %%rdx, %%rax, %[a0]\n\t"
+        "adcxq %%r12, %%r12\n\t"
+        "adoxq %%rax, %%r12\n\t"
+        "adcxq %%r13, %%r13\n\t"
+        "adoxq %[a0], %%r13\n\t"
+        "movq %[a3], %%rdx\n\t"
+        "mulxq %%rdx, %%rax, %[a0]\n\t"
+        "adcxq %%r14, %%r14\n\t"
+        "adoxq %%rax, %%r14\n\t"
+        "adcxq %%rcx, %%rcx\n\t"
+        "adoxq %[a0], %%rcx\n\t"
+        /* low r8..r11, high r12, r13, r14, rcx: fold 2^256 = 38 */
+        "movl $38, %%edx\n\t"
+        "xorl %k[a1], %k[a1]\n\t"
+        "mulxq %%r12, %%rax, %%r12\n\t"
+        "adoxq %%rax, %%r8\n\t"
+        "adcxq %%r12, %%r9\n\t"
+        "mulxq %%r13, %%rax, %%r13\n\t"
+        "adoxq %%rax, %%r9\n\t"
+        "adcxq %%r13, %%r10\n\t"
+        "mulxq %%r14, %%rax, %%r14\n\t"
+        "adoxq %%rax, %%r10\n\t"
+        "adcxq %%r14, %%r11\n\t"
+        "mulxq %%rcx, %%rax, %%rcx\n\t"
+        "adoxq %%rax, %%r11\n\t"
+        "adcxq %[a1], %%rcx\n\t"
+        "adoxq %[a1], %%rcx\n\t"
+        "imulq $38, %%rcx, %%rax\n\t"
+        "addq %%rax, %%r8\n\t"
+        "adcq %[a1], %%r9\n\t"
+        "adcq %[a1], %%r10\n\t"
+        "adcq %[a1], %%r11\n\t"
+        "sbbq %%rax, %%rax\n\t"
+        "andq $38, %%rax\n\t"
+        "addq %%rax, %%r8\n\t"
+        "movq %%r8, %[a0]\n\t"
+        "movq %%r9, %[a1]\n\t"
+        "movq %%r10, %[a2]\n\t"
+        "movq %%r11, %[a3]\n\t"
+        : [a0] "+r"(*a0), [a1] "+r"(*a1), [a2] "+r"(*a2), [a3] "+r"(*a3)
+        :
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "cc");
+}
+
+/* h = f^(2^n) for n >= 1, the limbs staying in registers between the squarings. */
 static FE64_TARGET void fe64_sqn(fe64 h, const fe64 f, int n) {
-    fe64_sq(h, f);
-    while (--n > 0) fe64_sq(h, h);
+    uint64_t a0 = f[0], a1 = f[1], a2 = f[2], a3 = f[3];
+    for (int i = 0; i < n; ++i) fe64_sq_regs(&a0, &a1, &a2, &a3);
+    h[0] = a0; h[1] = a1; h[2] = a2; h[3] = a3;
 }
 
 /* z^(p - 2) with the addition chain of fe_invert. */
@@ -1416,8 +1518,7 @@ static FE64_TARGET void x25519_fe64(uint8_t out[32], const uint8_t k[32], const 
         fe64_sq(L.t, L.t);
         fe64_mul(L.z3, L.x1, L.t);
         fe64_mul(L.x2, L.aa, L.bb);
-        fe64_mul_small(L.t, L.e, 121665);
-        fe64_add(L.t, L.aa, L.t);
+        fe64_mul_small_add(L.t, L.e, 121665, L.aa);
         fe64_mul(L.z2, L.e, L.t);
     }
     fe64_cswap(L.x2, L.x3, swap);
@@ -1431,8 +1532,9 @@ static FE64_TARGET void x25519_fe64(uint8_t out[32], const uint8_t k[32], const 
 /* ------------------------------------- Edwards25519 on radix-2^64 elements (x86-64) */
 
 /* The group code above on fe64 elements, with the same formulas, decoding rules and result
- * codes. The precomputed points stay radix-2^51 tables (ed_base, ed_bi8, prepared keys) and are
- * converted when used: one point per comb step, one per nonzero NAF digit of S. */
+ * codes. The precomputed points come from ed25519_tables64.h (ed64_base, ed64_bi8: the values of
+ * ed_base and ed_bi8) and prepared keys hold radix-2^64 points. The group operations are inlined
+ * into the two hot loops (comb step, verification step) and called out of line elsewhere. */
 
 typedef struct {
     fe64 yplusx, yminusx, xy2d;
@@ -1454,32 +1556,7 @@ typedef struct {
     fe64 YplusX, YminusX, Z, T2d;
 } ge64_cached;
 
-/* The radix-2^51 value f (limbs below 2^53: canonical limbs, fe_carry outputs, or unreduced
- * fe_add outputs such as ge_cached::YplusX) as four 64-bit limbs below 2^256 standing for the
- * same residue. Straight-line, constant time. */
-static FE64_INLINE void fe51_to_fe64(fe64 h, const fe51 f) {
-    u128 acc = (u128)f[0] + ((u128)f[1] << 51);
-    uint64_t h0 = (uint64_t)acc;
-    acc = (acc >> 64) + ((u128)f[2] << 38);
-    uint64_t h1 = (uint64_t)acc;
-    acc = (acc >> 64) + ((u128)f[3] << 25);
-    uint64_t h2 = (uint64_t)acc;
-    acc = (acc >> 64) + ((u128)f[4] << 12);
-    uint64_t h3 = (uint64_t)acc;
-    /* The value is below 2^258, so the bits at 2^256 are at most 3: fold as 38 per unit, then
-     * once more in case that carries (the low limb is then below 38 * 3). */
-    uint64_t top = (uint64_t)(acc >> 64);
-    acc = (u128)h0 + 38 * top;
-    h0 = (uint64_t)acc;
-    acc = (acc >> 64) + h1;
-    h1 = (uint64_t)acc;
-    acc = (acc >> 64) + h2;
-    h2 = (uint64_t)acc;
-    acc = (acc >> 64) + h3;
-    h3 = (uint64_t)acc;
-    h0 += 38 * (uint64_t)(acc >> 64);
-    h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3;
-}
+#include "ed25519_tables64.h"
 
 static FE64_INLINE void fe64_copy(fe64 h, const fe64 f) {
     h[0] = f[0]; h[1] = f[1]; h[2] = f[2]; h[3] = f[3];
@@ -1539,26 +1616,13 @@ static FE64_TARGET void fe64_pow22523(fe64 out, const fe64 z) {
     fe64_mul(out, t1, z);
 }
 
-static FE64_INLINE void ge64_precomp_from51(ge64_precomp *r, const ge_precomp *p) {
-    fe51_to_fe64(r->yplusx, p->yplusx);
-    fe51_to_fe64(r->yminusx, p->yminusx);
-    fe51_to_fe64(r->xy2d, p->xy2d);
-}
-
-static FE64_INLINE void ge64_cached_from51(ge64_cached *r, const ge_cached *p) {
-    fe51_to_fe64(r->YplusX, p->YplusX);
-    fe51_to_fe64(r->YminusX, p->YminusX);
-    fe51_to_fe64(r->Z, p->Z);
-    fe51_to_fe64(r->T2d, p->T2d);
-}
-
-static FE64_TARGET void ge64_p1p1_to_p2(ge64_p2 *r, const ge64_p1p1 *p) {
+static FE64_INLINE FE64_TARGET void ge64_p1p1_to_p2_inl(ge64_p2 *r, const ge64_p1p1 *p) {
     fe64_mul(r->X, p->X, p->T);
     fe64_mul(r->Y, p->Y, p->Z);
     fe64_mul(r->Z, p->Z, p->T);
 }
 
-static FE64_TARGET void ge64_p1p1_to_p3(ge64_p3 *r, const ge64_p1p1 *p) {
+static FE64_INLINE FE64_TARGET void ge64_p1p1_to_p3_inl(ge64_p3 *r, const ge64_p1p1 *p) {
     fe64_mul(r->X, p->X, p->T);
     fe64_mul(r->Y, p->Y, p->Z);
     fe64_mul(r->Z, p->Z, p->T);
@@ -1566,21 +1630,20 @@ static FE64_TARGET void ge64_p1p1_to_p3(ge64_p3 *r, const ge64_p1p1 *p) {
 }
 
 static FE64_TARGET void ge64_p3_to_cached(ge64_cached *r, const ge64_p3 *p) {
-    fe64 d2;
     fe64_add(r->YplusX, p->Y, p->X);
     fe64_sub(r->YminusX, p->Y, p->X);
     fe64_copy(r->Z, p->Z);
-    fe51_to_fe64(d2, ed_d2);
-    fe64_mul(r->T2d, p->T, d2);
+    fe64_mul(r->T2d, p->T, ed64_d2);
 }
 
-static FE64_TARGET void ge64_p2_dbl(ge64_p1p1 *r, const ge64_p2 *p) {
+/* r = 2 * (X : Y : Z); shared by the p2 and p3 doublings so that neither copies its input. */
+static FE64_INLINE FE64_TARGET void ge64_dbl(ge64_p1p1 *r, const fe64 X, const fe64 Y, const fe64 Z) {
     fe64 t0;
-    fe64_sq(r->X, p->X);
-    fe64_sq(r->Z, p->Y);
-    fe64_sq(r->T, p->Z);
+    fe64_sq(r->X, X);
+    fe64_sq(r->Z, Y);
+    fe64_sq(r->T, Z);
     fe64_add(r->T, r->T, r->T);
-    fe64_add(r->Y, p->X, p->Y);
+    fe64_add(r->Y, X, Y);
     fe64_sq(t0, r->Y);
     fe64_add(r->Y, r->Z, r->X);
     fe64_sub(r->Z, r->Z, r->X);
@@ -1588,15 +1651,16 @@ static FE64_TARGET void ge64_p2_dbl(ge64_p1p1 *r, const ge64_p2 *p) {
     fe64_sub(r->T, r->T, r->Z);
 }
 
-static FE64_TARGET void ge64_p3_dbl(ge64_p1p1 *r, const ge64_p3 *p) {
-    ge64_p2 q;
-    fe64_copy(q.X, p->X);
-    fe64_copy(q.Y, p->Y);
-    fe64_copy(q.Z, p->Z);
-    ge64_p2_dbl(r, &q);
+static FE64_INLINE FE64_TARGET void ge64_p2_dbl_inl(ge64_p1p1 *r, const ge64_p2 *p) {
+    ge64_dbl(r, p->X, p->Y, p->Z);
 }
 
-/* r = p + q (sign = 0) or p - q (sign = 1) for a cached q. */
+static FE64_INLINE FE64_TARGET void ge64_p3_dbl_inl(ge64_p1p1 *r, const ge64_p3 *p) {
+    ge64_dbl(r, p->X, p->Y, p->Z);
+}
+
+/* r = p + q (sub = 0) or p - q (sub = 1) for q given as (Y + X, Y - X, Z, 2dT), or as an affine
+ * precomputed point (qz = NULL: Z = 1). */
 static FE64_INLINE FE64_TARGET void ge64_addsub(ge64_p1p1 *r, const ge64_p3 *p, const fe64 qp, const fe64 qm, const fe64 qz, const fe64 qt, int sub) {
     fe64 t0;
     fe64_add(r->X, p->Y, p->X);
@@ -1621,20 +1685,34 @@ static FE64_INLINE FE64_TARGET void ge64_addsub(ge64_p1p1 *r, const ge64_p3 *p, 
     }
 }
 
-static FE64_TARGET void ge64_add(ge64_p1p1 *r, const ge64_p3 *p, const ge64_cached *q) {
+static FE64_INLINE FE64_TARGET void ge64_add_inl(ge64_p1p1 *r, const ge64_p3 *p, const ge64_cached *q) {
     ge64_addsub(r, p, q->YplusX, q->YminusX, q->Z, q->T2d, 0);
 }
 
-static FE64_TARGET void ge64_sub(ge64_p1p1 *r, const ge64_p3 *p, const ge64_cached *q) {
-    ge64_addsub(r, p, q->YminusX, q->YplusX, q->Z, q->T2d, 1);
-}
-
-static FE64_TARGET void ge64_madd(ge64_p1p1 *r, const ge64_p3 *p, const ge64_precomp *q) {
+static FE64_INLINE FE64_TARGET void ge64_madd_inl(ge64_p1p1 *r, const ge64_p3 *p, const ge64_precomp *q) {
     ge64_addsub(r, p, q->yplusx, q->yminusx, NULL, q->xy2d, 0);
 }
 
-static FE64_TARGET void ge64_msub(ge64_p1p1 *r, const ge64_p3 *p, const ge64_precomp *q) {
-    ge64_addsub(r, p, q->yminusx, q->yplusx, NULL, q->xy2d, 1);
+/* Out-of-line copies for the cold call sites (decoding, odd multiples, the comb's doublings);
+ * the hot loops of the scalar multiplications inline the _inl versions. */
+static FE64_TARGET void ge64_p1p1_to_p2(ge64_p2 *r, const ge64_p1p1 *p) {
+    ge64_p1p1_to_p2_inl(r, p);
+}
+
+static FE64_TARGET void ge64_p1p1_to_p3(ge64_p3 *r, const ge64_p1p1 *p) {
+    ge64_p1p1_to_p3_inl(r, p);
+}
+
+static FE64_TARGET void ge64_p2_dbl(ge64_p1p1 *r, const ge64_p2 *p) {
+    ge64_p2_dbl_inl(r, p);
+}
+
+static FE64_TARGET void ge64_p3_dbl(ge64_p1p1 *r, const ge64_p3 *p) {
+    ge64_p3_dbl_inl(r, p);
+}
+
+static FE64_TARGET void ge64_add(ge64_p1p1 *r, const ge64_p3 *p, const ge64_cached *q) {
+    ge64_add_inl(r, p, q);
 }
 
 static FE64_TARGET void ge64_tobytes(uint8_t s[32], const fe64 X, const fe64 Y, const fe64 Z) {
@@ -1649,9 +1727,50 @@ static FE64_TARGET void ge64_tobytes(uint8_t s[32], const fe64 X, const fe64 Y, 
     wipe(y, sizeof y);
 }
 
-/* h = a * B for a[31] <= 127: the comb of ge_scalarmult_base. The secret digit picks one
- * radix-2^51 table point by constant-time masking (precomp_select); only that point is
- * converted. Constant time. */
+/* t = b * 256^pos * B for a secret digit -8 <= b <= 8 (the identity for 0): every entry of
+ * row `pos` of ed64_base is read and masked in, then the result is negated under a mask when
+ * b < 0. No secret branch or index. */
+static FE64_INLINE FE64_TARGET void precomp64_select(ge64_precomp *t, int pos, int8_t b) {
+    uint64_t bnegative = ct_negative(b);
+    uint8_t babs = (uint8_t)(b - (int8_t)(((0 - bnegative) & (uint64_t)(uint8_t)b) << 1));
+    /* the 12 limbs as six SSE2 lanes pairs, starting at (1, 1, 0) */
+    __m128i r0 = _mm_set_epi64x(0, 1), r1 = _mm_setzero_si128(), r2 = _mm_set_epi64x(0, 1);
+    __m128i r3 = _mm_setzero_si128(), r4 = _mm_setzero_si128(), r5 = _mm_setzero_si128();
+    for (int j = 0; j < 8; ++j) {
+        const __m128i *u = (const __m128i *)(const void *)&ed64_base[pos][j];
+        uint64_t m = 0 - ct_equal(babs, (uint8_t)(j + 1));
+        /* opaque to the optimizer, which would otherwise turn the masking into a branch */
+        __asm__("" : "+r"(m));
+        __m128i mask = _mm_set1_epi64x((long long)m);
+        r0 = _mm_xor_si128(r0, _mm_and_si128(mask, _mm_xor_si128(r0, _mm_loadu_si128(u + 0))));
+        r1 = _mm_xor_si128(r1, _mm_and_si128(mask, _mm_xor_si128(r1, _mm_loadu_si128(u + 1))));
+        r2 = _mm_xor_si128(r2, _mm_and_si128(mask, _mm_xor_si128(r2, _mm_loadu_si128(u + 2))));
+        r3 = _mm_xor_si128(r3, _mm_and_si128(mask, _mm_xor_si128(r3, _mm_loadu_si128(u + 3))));
+        r4 = _mm_xor_si128(r4, _mm_and_si128(mask, _mm_xor_si128(r4, _mm_loadu_si128(u + 4))));
+        r5 = _mm_xor_si128(r5, _mm_and_si128(mask, _mm_xor_si128(r5, _mm_loadu_si128(u + 5))));
+    }
+    /* -(y + x, y - x, 2dxy) = (y - x, y + x, -2dxy): swap the first two under the sign mask */
+    uint64_t nm = 0 - bnegative;
+    __asm__("" : "+r"(nm));
+    __m128i neg = _mm_set1_epi64x((long long)nm);
+    __m128i x0 = _mm_and_si128(neg, _mm_xor_si128(r0, r2));
+    __m128i x1 = _mm_and_si128(neg, _mm_xor_si128(r1, r3));
+    _mm_storeu_si128((__m128i *)(void *)&t->yplusx[0], _mm_xor_si128(r0, x0));
+    _mm_storeu_si128((__m128i *)(void *)&t->yplusx[2], _mm_xor_si128(r1, x1));
+    _mm_storeu_si128((__m128i *)(void *)&t->yminusx[0], _mm_xor_si128(r2, x0));
+    _mm_storeu_si128((__m128i *)(void *)&t->yminusx[2], _mm_xor_si128(r3, x1));
+    fe64 z;
+    _mm_storeu_si128((__m128i *)(void *)&z[0], r4);
+    _mm_storeu_si128((__m128i *)(void *)&z[2], r5);
+    fe64 n;
+    fe64_neg(n, z);
+    for (int i = 0; i < 4; ++i) t->xy2d[i] = z[i] ^ (nm & (z[i] ^ n[i]));
+    wipe(z, sizeof z);
+    wipe(n, sizeof n);
+}
+
+/* h = a * B for a[31] <= 127: the comb of ge_scalarmult_base on the radix-2^64 table.
+ * Constant time. */
 static FE64_TARGET void ge64_scalarmult_base(ge64_p3 *h, const uint8_t a[32]) {
     int8_t e[64];
     for (int i = 0; i < 32; ++i) {
@@ -1667,17 +1786,15 @@ static FE64_TARGET void ge64_scalarmult_base(ge64_p3 *h, const uint8_t a[32]) {
     e[63] = (int8_t)(e[63] + carry);
     ge64_p1p1 r;
     ge64_p2 s;
-    ge_precomp t51;
     ge64_precomp t;
     fe64_0(h->X);
     fe64_1(h->Y);
     fe64_1(h->Z);
     fe64_0(h->T);
     for (int i = 1; i < 64; i += 2) {
-        precomp_select(&t51, i / 2, e[i]);
-        ge64_precomp_from51(&t, &t51);
-        ge64_madd(&r, h, &t);
-        ge64_p1p1_to_p3(h, &r);
+        precomp64_select(&t, i / 2, e[i]);
+        ge64_madd_inl(&r, h, &t);
+        ge64_p1p1_to_p3_inl(h, &r);
     }
     ge64_p3_dbl(&r, h);
     ge64_p1p1_to_p2(&s, &r);
@@ -1688,13 +1805,11 @@ static FE64_TARGET void ge64_scalarmult_base(ge64_p3 *h, const uint8_t a[32]) {
     ge64_p2_dbl(&r, &s);
     ge64_p1p1_to_p3(h, &r);
     for (int i = 0; i < 64; i += 2) {
-        precomp_select(&t51, i / 2, e[i]);
-        ge64_precomp_from51(&t, &t51);
-        ge64_madd(&r, h, &t);
-        ge64_p1p1_to_p3(h, &r);
+        precomp64_select(&t, i / 2, e[i]);
+        ge64_madd_inl(&r, h, &t);
+        ge64_p1p1_to_p3_inl(h, &r);
     }
     wipe(e, sizeof e);
-    wipe(&t51, sizeof t51);
     wipe(&t, sizeof t);
     wipe(&r, sizeof r);
     wipe(&s, sizeof s);
@@ -1731,12 +1846,11 @@ static FE64_TARGET int ge64_frombytes_strict(ge64_p3 *h, const uint8_t s[32]) {
     }
     if (!canonical && s[0] < 0xed) canonical = 1;
     if (!canonical) return 1;
-    fe64 u, v, v3, vxx, check, d;
+    fe64 u, v, v3, vxx, check;
     fe64_frombytes(h->Y, s);
     fe64_1(h->Z);
     fe64_sq(u, h->Y);
-    fe51_to_fe64(d, ed_d);
-    fe64_mul(v, u, d);
+    fe64_mul(v, u, ed64_d);
     fe64_sub(u, u, h->Z);      /* y^2 - 1 */
     fe64_add(v, v, h->Z);      /* d y^2 + 1 */
     fe64_sq(v3, v);
@@ -1753,8 +1867,7 @@ static FE64_TARGET int ge64_frombytes_strict(ge64_p3 *h, const uint8_t s[32]) {
     if (!fe64_iszero(check)) {
         fe64_add(check, vxx, u);
         if (!fe64_iszero(check)) return 2;
-        fe51_to_fe64(d, ed_sqrtm1);
-        fe64_mul(h->X, h->X, d);
+        fe64_mul(h->X, h->X, ed64_sqrtm1);
     }
     int sign = s[31] >> 7;
     if (fe64_iszero(h->X)) {
@@ -1792,13 +1905,12 @@ static FE64_TARGET void ge64_odd_multiples(ge64_cached *Ai, int n, const ge64_p3
     }
 }
 
-/* ge_double_scalarmult_vartime on fe64; each nonzero digit of S converts its ed_bi8 point.
- * Variable time; public inputs only. */
+/* ge_double_scalarmult_vartime on fe64 with the radix-2^64 ed64_bi8. Variable time; public
+ * inputs only. */
 static FE64_TARGET void ge64_double_scalarmult_vartime(ge64_p2 *r, const uint8_t k[32], const ge64_cached *Ai, int aw, const uint8_t s[32]) {
     int8_t knaf[256], snaf[256];
     ge64_p1p1 t;
     ge64_p3 u;
-    ge64_precomp b;
     wnaf(knaf, k, aw);
     wnaf(snaf, s, 8);
     fe64_0(r->X);
@@ -1807,24 +1919,21 @@ static FE64_TARGET void ge64_double_scalarmult_vartime(ge64_p2 *r, const uint8_t
     int i = 255;
     while (i >= 0 && !knaf[i] && !snaf[i]) --i;
     for (; i >= 0; --i) {
-        ge64_p2_dbl(&t, r);
-        if (knaf[i] > 0) {
-            ge64_p1p1_to_p3(&u, &t);
-            ge64_add(&t, &u, &Ai[knaf[i] / 2]);
-        } else if (knaf[i] < 0) {
-            ge64_p1p1_to_p3(&u, &t);
-            ge64_sub(&t, &u, &Ai[(-knaf[i]) / 2]);
+        ge64_p2_dbl_inl(&t, r);
+        /* one inlined copy of each step, the sign chosen at run time (public digits) */
+        if (knaf[i]) {
+            int neg = knaf[i] < 0;
+            const ge64_cached *q = &Ai[(neg ? -knaf[i] : knaf[i]) / 2];
+            ge64_p1p1_to_p3_inl(&u, &t);
+            ge64_addsub(&t, &u, neg ? q->YminusX : q->YplusX, neg ? q->YplusX : q->YminusX, q->Z, q->T2d, neg);
         }
-        if (snaf[i] > 0) {
-            ge64_p1p1_to_p3(&u, &t);
-            ge64_precomp_from51(&b, &ed_bi8[snaf[i] / 2]);
-            ge64_madd(&t, &u, &b);
-        } else if (snaf[i] < 0) {
-            ge64_p1p1_to_p3(&u, &t);
-            ge64_precomp_from51(&b, &ed_bi8[(-snaf[i]) / 2]);
-            ge64_msub(&t, &u, &b);
+        if (snaf[i]) {
+            int neg = snaf[i] < 0;
+            const ge64_precomp *q = &ed64_bi8[(neg ? -snaf[i] : snaf[i]) / 2];
+            ge64_p1p1_to_p3_inl(&u, &t);
+            ge64_addsub(&t, &u, neg ? q->yminusx : q->yplusx, neg ? q->yplusx : q->yminusx, NULL, q->xy2d, neg);
         }
-        ge64_p1p1_to_p2(r, &t);
+        ge64_p1p1_to_p2_inl(r, &t);
     }
 }
 
@@ -1874,11 +1983,26 @@ static FE64_TARGET int ed64_verify_msg(const uint8_t public_key[32], const uint8
     return ed64_verify_core(negA, ED_AW_CALL, sig, k, sig + 32);
 }
 
-/* Verification against a prepared key (the radix-2^51 odd multiples of -A, converted here). */
-static FE64_TARGET int ed64_verify_prepared(const ge_cached *negA51, const uint8_t sig_r[32], const uint8_t k[32], const uint8_t s[32]) {
+/* A prepared key on this path: the first ED_VK_POINTS * sizeof(ge64_cached) bytes of `vk` hold
+ * the radix-2^64 odd multiples of -A. The choice between this layout and the radix-2^51 one is
+ * use_fe64(), fixed for the process, and the table never leaves it, so prepare and verify
+ * always agree. */
+static FE64_TARGET int ed64_vk_prepare(uint8_t *vk, const uint8_t public_key[32]) {
+    ge64_p3 A;
+    int rc = ge64_frombytes_strict(&A, public_key);
+    if (rc != 0) return rc;
+    fe64_neg(A.X, A.X);
+    fe64_neg(A.T, A.T);
     ge64_cached negA[ED_VK_POINTS];
-    for (int i = 0; i < ED_VK_POINTS; ++i) ge64_cached_from51(&negA[i], &negA51[i]);
-    return ed64_verify_core(negA, ED_AW_KEY, sig_r, k, s);
+    ge64_odd_multiples(negA, ED_VK_POINTS, &A);
+    memcpy(vk, negA, sizeof negA);
+    return 0;
+}
+
+static FE64_TARGET int ed64_vk_verify(const uint8_t *vk, const uint8_t sig[64], const uint8_t k[32]) {
+    ge64_cached negA[ED_VK_POINTS];
+    memcpy(negA, vk, sizeof negA);
+    return ed64_verify_core(negA, ED_AW_KEY, sig, k, sig + 32);
 }
 #endif
 
