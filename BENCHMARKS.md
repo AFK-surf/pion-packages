@@ -2571,6 +2571,36 @@ Because short batch runs (20–85 ms) include fixed process start-up, file I/O, 
 
 ### mime
 
+#### Structured file sniffing v0.2.0
+
+Run `sh packages/mime/bench/run_sniff_type.sh <output-directory>` to compare Native release binaries built with Pion `974cc451` and Rust 1.100.1 (`infer =0.22.0`, locked, LTO). Both drivers use the same complete upstream sample files on Linux x86_64 (AMD Ryzen 7 PRO 8845HS), run 4,096 passes per corpus, and report every sample's detected extension and MIME type plus a checksum. The Rust driver normalizes MIME aliases where the packages use different names for the same extension.
+
+##### Structured file sniffing (media-binary, 39 files)
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `822 B` (`sha256:445a1f52a1b8a6bd...`) | Ops: `159744`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_infer) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 29.166 | 25.941 | 38.666 | 182.58 | 28.82 MiB | 1.29x |
+| `rust_infer` | 37.519 | 29.550 | 53.944 | 234.87 | 14.57 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `445a1f52a1b8a6bd98cb1741c5a114d08e4f64e75cbb6781af7794f89fb1e6a7`._
+
+##### Structured file sniffing (documents, 10 files)
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `514 B` (`sha256:71b73c3593b31d8d...`) | Ops: `40960`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_infer) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 7.442 | 5.459 | 9.246 | 181.68 | 2.56 MiB | 33.01x |
+| `rust_infer` | 245.631 | 222.464 | 304.412 | 5996.85 | 2.28 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `71b73c3593b31d8d95a715c80dc14b76d04f400dd567ab9a313cd6e39aa9b40a`._
+
+The document corpus includes three legacy Office compound files. Pion checks the first directory sector and uses a fixed ZIP scan budget. Rust `infer` opens the compound file with `cfb`. The Pion benchmark process used more peak RSS in both corpora. Peak RSS includes loading and retaining each corpus and its in-memory sample representation.
+
+#### MIME v0.1.0 benchmarks
+
 参考实现：Go 1.27.3 标准库（`mime` / `mime/multipart` / `mime/quotedprintable`）与 Rust `mime 0.3.18` + `infer 0.16.0`。以下内容如实摘录自 [`packages/mime/README.md`](packages/mime/README.md)。
 
 Run with `sh packages/mime/bench/run_bench.sh` via `scripts/bench_compare.py --warmup 1 --rounds 5` (strictly interleaved, locked `go.sum` / `Cargo.lock`, mandatory stdout SHA-256 verification) on **Darwin arm64** against:

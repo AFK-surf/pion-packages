@@ -1,4 +1,4 @@
-# `mime` (`v0.1.0`)
+# `mime` (`v0.2.0`)
 
 Pure Pion, zero-dependency, Native + Wasm32 MIME Media-Type, Content-Disposition, HTTP `Accept` negotiation, `multipart/*` streaming codec, Quoted-Printable / RFC 2047 Encoded-Words, and magic-byte MIME sniffing engine (no `World` dependency).
 
@@ -20,16 +20,20 @@ Designed alongside Go 1.27 `mime` / `mime/multipart` / `mime/quotedprintable` an
   - `qp_decode` / `qp_decode_str` / `qp_encode` / `qp_encode_binary`: 256-entry LUT decoding, soft line breaks (`=\r\n`, `=\n`, trailing `=` at EOF), RFC 2045 §6.7 literal passthrough for malformed `=` sequences, NUL/CTL rejection, trailing whitespace stripping/encoding, 76-column soft wrapping.
   - `decode_rfc2047` / `decode_rfc2047_word` / `encode_rfc2047_q` / `encode_rfc2047_b`: `=?charset?B/Q?...?=` with built-in zero-dependency Base64, RFC 2047 §6.2 adjacent encoded-word whitespace folding, cross-word multi-byte UTF-8 joining for adjacent same-charset words, and UTF-8 character-safe <=75-column splitting.
 - **Extension Mapping & Magic-Byte Sniffing**:
-  - `mime_from_extension` / `extension_from_mime` / `sniff_mime`: first-byte dispatched magic detection for 40+ formats (PNG, JPEG, GIF, WebP, BMP, ICO, AVIF, HEIF, TIFF, PSD, JXL, PDF, PostScript, RTF, ZIP, GZIP, ZSTD, BZIP2, XZ, 7z, RAR, LZ4, CAB, DEB, TAR, WASM, ELF, Mach-O, Java `.class`, PE, CRX, DICOM, SWF, MP4/ISO-BMFF, M4A, QuickTime, 3GP, WebM, Matroska, AVI, MP3, AAC, OGG, FLAC, WAV, MIDI, WOFF, WOFF2, TTF, OTF, SQLite), WHATWG tag-terminating HTML/XML/JSON, UTF-8/UTF-16 BOM text, and `application/octet-stream` fallback. Never promotes untrusted bytes to scriptable `image/svg+xml`.
+  - `mime_from_extension` / `extension_from_mime` / `sniff_mime`: first-byte dispatched magic detection for 40+ formats (PNG, JPEG, GIF, WebP, BMP, ICO, AVIF, HEIF, TIFF, PSD, JXL, PDF, PostScript, RTF, ZIP, GZIP, ZSTD, BZIP2, XZ, 7z, RAR, LZ4, CAB, DEB, TAR, WASM, ELF, Mach-O, Java `.class`, PE, CRX, DICOM, SWF, MP4/ISO-BMFF, M4A, QuickTime, 3GP, WebM, Matroska, AVI, MP3, AAC, OGG, FLAC, WAV, MIDI, WOFF, WOFF2, TTF, OTF, SQLite), WHATWG tag-terminating HTML/XML/JSON, UTF-8/UTF-16 BOM text, and `application/octet-stream` fallback. The WHATWG sniffer never returns `image/svg+xml`.
+  - `sniff_type(data : Bytes) -> Option[FileType]` returns the detected format's `mime`, `extension` (without the dot), and `matcher_type`. Use it to identify files from bytes, including SVG root tags, Ogg Opus and Vorbis, JPEG 2000, and the document and archive formats below. An unrecognized signature returns `None`. The category helpers are `is_image`, `is_video`, `is_audio`, `is_archive`, `is_document` (including ebooks), and `is_font`. Generic Ogg is in the audio family and returns `application/ogg`.
+  - For ZIP, `sniff_type` follows at most 32 local headers within the first 64 KiB and reads only filenames and stored `mimetype` entries. It identifies DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB, and JAR. It stops when a data descriptor, ZIP64 size, or out-of-window member prevents locating the next local header. Recognition falls back to ZIP when no subtype is established within the scan. No entry is decompressed.
+  - Legacy Word, Excel, and PowerPoint are identified from the first compound-file directory sector within the first 64 KiB. Other recognized compound-file containers return `application/x-ole-storage`.
+  - All three original APIs retain their existing behavior and mappings. The extension lookups also cover the added formats. Some aliases share a mapping, including `.oga` and `.ogg`.
 
 ## Security & Red-Team Defenses
 
-All malformed inputs return explicit `Err(MimeError)` (or `"application/octet-stream"` for `sniff_mime`) with **0 panics** and **0 Wasm32 traps**:
+The MIME parsers report malformed headers and bodies through `Err(MimeError)`. Both file sniffers check bounds before reading signatures or metadata.
 
 - **Periodic & Near-Miss Boundary DoS ($O(N)$ worst case)**: Two-Way (Crochemore-Perrin) + Horspool skip guarantees linear-time scanning on both 10 MB near-miss payloads and 8 MiB periodic `a`×70 worst-case boundaries (**16.8 ms vs Go 20.4 ms**).
 - **Quadratic Parameter Bomb Defense ($O(n)$)**: Hash-indexed parameter & RFC 2231 continuation assembly eliminates $O(n^2)$ CPU DoS (64 × 60 KiB RFC 2231 headers: **136.4 ms vs Go 184.0 ms**), reinforced by `MultipartLimits::max_params_per_header`.
 - **Multipart Smuggling & Writer Injection**: First-boundary EOL mode locking prevents bare-LF part smuggling in CRLF messages; `--boundary--garbage` and part-header NUL/CTLs are rejected; `MultipartWriter` rejects body boundary injection and offers `from_random_bytes`.
-- **XSS & Filename Spoofing**: `sniff_mime` never sniffs `image/svg+xml` and enforces WHATWG HTML tag-terminating bytes; `safe_filename()` neutralizes path traversal, Windows DOS devices, trailing dots/spaces, NTFS ADS `:`, bidi overrides, C0/C1 controls, dotfiles, and >255-byte names.
+- **XSS & Filename Spoofing**: `sniff_mime` applies WHATWG HTML tag-terminating bytes. `sniff_type` is for file identification, including scriptable formats such as SVG. `safe_filename()` neutralizes path traversal, Windows DOS devices, trailing dots/spaces, NTFS ADS `:`, bidi overrides, C0/C1 controls, dotfiles, and >255-byte names.
 - **Resource Exhaustion Defense**: 100,000 empty parts bomb immediately fails with `MimeError::TooManyParts`; oversized part headers/bodies fail with `HeaderTooLarge`, `TooManyHeaders`, or `PartTooLarge` without OOM.
 - **Total Sniffer**: Empty, 1-byte, truncated magic prefixes, and all-zero buffers are bounds-checked with zero panics.
 
@@ -55,21 +59,17 @@ let r = match mime::MultipartReader::new(payload, "my-boundary") { Ok(x) => x, E
 let parts = r.read_all()
 
 // 5. Magic-byte sniffing
-let kind = mime::sniff_mime(raw_bytes)
+let content_type = mime::sniff_mime(raw_bytes)
+let format = mime::sniff_type(raw_bytes)
 ```
 
 ## Verification
 
-- `pionc fmt --check packages/mime`: PASS
-- `pionc check --json packages/mime`: PASS (0 diagnostics)
-- `pionc test --json packages/mime`: **24/24 PASS** (`media_type_test.pion`, `multipart_test.pion`, `encoding_test.pion`, `sniff_test.pion`, `security_redteam_test.pion`)
-- `pionc test --json packages/mime/audit`: **26/26 PASS** (`16/16 redteam_*` + `10/10 control_*`, 0 FAIL)
-- `sh packages/mime/audit/run_audit.sh all`: **40,500 differential cases** across 4 modes (Native/Wasm32 × debug/release) with **0 traps / 0 byte differences**
-- `packages/mime/wasm_smoke` 4-mode matrix (non-empty stdout, byte-identical SHA-256 `d87d0a45762847bdd06a81cbf7332760579ab2084aed02032ae7202aa74659b2`):
-  - Native debug (`pionc build` + run): exit `0`
-  - Native release (`pionc build --release` + run): exit `0`
-  - Wasm32 debug (`pionc build --target wasm32` + `node`): exit `0`
-  - Wasm32 release (`pionc build --release --target wasm32` + `node`): exit `0`
+Validation used `pionc` at `974cc451558060e28affaa6d83adeececbb50a2f` for Native and Wasm32.
+
+- The tests in `infer_test.pion` use header bytes from Rust `infer` v0.22.0 and exercise oversized lengths, truncation, ZIP entry boundaries, and the scan budget.
+- All 36 package tests and all 26 audit tests passed on both Native and Wasm32.
+- `wasm_smoke` produced the same stdout in Native and Wasm32 debug and release builds (SHA-256 `0039111fe564045e7ee4c4705f6d65657acae8cebcd0b02aa809cb531be6612d`). The Native `thread_smoke` reported `wrong=0` across eight threads.
 
 ## Formal Verification (Lean 4)
 
@@ -80,6 +80,10 @@ Run `sh packages/mime/proofs/run_proofs.sh` (or `sh scripts/verify-lean.sh mime`
 - **Native vs Lean Differential**: `45/45` cases byte-identical (`diff -u` exit `0`).
 
 ## Head-to-Head Benchmarks
+
+Run `sh packages/mime/bench/run_sniff_type.sh <output-directory>` to compare `sniff_type` with Rust `infer` v0.22.0 using the same upstream sample files. [See the structured sniffing results.](../../BENCHMARKS.md#structured-file-sniffing-v020)
+
+### MIME v0.1.0 benchmarks
 
 Run with `sh packages/mime/bench/run_bench.sh` via `scripts/bench_compare.py --warmup 1 --rounds 5` (strictly interleaved, locked `go.sum` / `Cargo.lock`, mandatory stdout SHA-256 verification) on **Darwin arm64** against:
 - **Go 1.27.3** stdlib (`mime`, `mime/multipart`, `mime/quotedprintable`, `-mod=readonly`)
