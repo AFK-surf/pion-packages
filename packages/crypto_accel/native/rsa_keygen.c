@@ -104,9 +104,14 @@ static uint64_t add_n(uint64_t *r, const uint64_t *a, const uint64_t *b, size_t 
     return carry;
 }
 
+/* a mod m for a 32-bit m, in 32-bit halves so that no 128-bit division is
+ * needed (x86_64-pc-windows-msvc has no __umodti3). */
 static uint32_t mod_small(const uint64_t *a, size_t n, uint32_t m) {
-    rsa_u128 rem = 0;
-    for (size_t i = n; i-- > 0;) rem = ((rem << 64) | a[i]) % m;
+    uint64_t rem = 0;
+    for (size_t i = n; i-- > 0;) {
+        rem = ((rem << 32) | (a[i] >> 32)) % m;
+        rem = ((rem << 32) | (uint32_t)a[i]) % m;
+    }
     return (uint32_t)rem;
 }
 
@@ -132,13 +137,17 @@ static uint64_t mul_small_add(uint64_t *r, const uint64_t *a, size_t n, uint64_t
     return (uint64_t)carry;
 }
 
-/* a /= k exactly (n limbs); the remainder is zero by construction. */
-static void div_small(uint64_t *a, size_t n, uint64_t k) {
-    rsa_u128 rem = 0;
+/* a /= k exactly (n limbs, 32-bit k); the remainder is zero by construction.
+ * Divides in 32-bit halves, as mod_small does. */
+static void div_small(uint64_t *a, size_t n, uint32_t k) {
+    uint64_t rem = 0;
     for (size_t i = n; i-- > 0;) {
-        rsa_u128 cur = (rem << 64) | a[i];
-        a[i] = (uint64_t)(cur / k);
-        rem = cur % k;
+        uint64_t hi = (rem << 32) | (a[i] >> 32);
+        uint64_t qh = hi / k;
+        rem = hi % k;
+        uint64_t lo = (rem << 32) | (uint32_t)a[i];
+        a[i] = (qh << 32) | (lo / k);
+        rem = lo % k;
     }
 }
 

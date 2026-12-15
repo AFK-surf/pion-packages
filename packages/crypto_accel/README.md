@@ -60,6 +60,9 @@ the portable Pion code (`rsa_generate_2048_software`, used on Wasm32) give the s
 same seed. `RsaGeneratedKey` holds the PKCS#8 private key DER (`wipe()` erases it in place), the
 SPKI DER, the modulus and the public exponent; the keys parse, sign and verify with `crypto`, and
 the native kernel's keys pass OpenSSL 3.5 `EVP_PKEY_check`, private and pairwise checks.
+Since 0.1.9 the kernel reduces and divides by the small primes and e in 32-bit halves with 64-bit
+arithmetic, so it needs no 128-bit division routine (`__umodti3`, absent from the MSVC runtime)
+when built with Clang for `x86_64-pc-windows-msvc`; keys are byte-identical to 0.1.8.
 
 ## Benchmarks (0.1.5)
 
