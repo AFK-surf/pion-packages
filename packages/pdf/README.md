@@ -71,12 +71,12 @@ Use `Page::glyph_run_embedded(x, y, size, font, glyphs)` after shaping with an e
 
 - `gid` is the glyph ID in the registered face. The pen starts at `(x, y)` in PDF user space. Each glyph is drawn at `(pen_x + x_offset, y + y_offset)` before the pen moves by `x_advance`. The offsets, advance, and size are in points, and positive `y_offset` moves upward in the default coordinate system.
 - Set `text` to the full Unicode cluster on one glyph and to `""` on any additional glyphs in that cluster. For example, a single `fi` ligature glyph carries `"fi"`, and an attached mark can carry `""` when its base glyph already carries the full cluster.
-- `add_page` snapshots each run and returns `PdfError::InvalidFont` for a foreign handle or an out-of-range GID. Empty runs, invalid placement numbers, and nonpositive sizes are ignored when drawing. Cluster text must fit within 512 UTF-16BE bytes or `add_page` returns `PdfError::LimitExceeded`.
+- `glyph_run_embedded` copies each run when called, so the caller can clear or reuse its array immediately. `add_page` returns `PdfError::InvalidFont` for a foreign handle or an out-of-range GID. Empty runs, invalid placement numbers, and nonpositive sizes are ignored when drawing. Cluster text must fit within 512 UTF-16BE bytes or `add_page` returns `PdfError::LimitExceeded`.
 - Runs and `text_embedded` share the same font resource and document-wide subset. Both support `subset=false`, TrueType, and name-keyed or CID-keyed CFF1. Each distinct glyph ID and text pair gets its own CID. Continuation CIDs carry outlines and widths, with their ToUnicode entries omitted.
 
 ## Verification
 
-- **Unit tests**: `pionc test packages/pdf` and `pionc test --target wasm32 packages/pdf` both pass 33 tests, including Folio extraction across TrueType, name-keyed CFF and CID-keyed CFF. The audit package passes 30 tests per target.
+- **Unit tests**: `pionc test packages/pdf` and `pionc test --target wasm32 packages/pdf` both pass 36 tests, including Folio extraction across TrueType, name-keyed CFF and CID-keyed CFF. The audit package passes 30 tests per target.
 - **Determinism and concurrency**: All four `wasm_smoke` modes produce stdout SHA-256 `64b5f8f1ad04aebb4c0d13897ba122283a2c9965f07525b5ecfdb014211314a9`. Eight native threads run 200 rounds each with `wrong=0`, including shaped runs.
 - **Independent interoperability**: [verify_cidfont.py](bench/verify_cidfont.py) checks qpdf streams, exact Poppler text, caller-specified glyph positions, and FontTools TrueType and CFF outlines in subset and full embedding modes. It accepts a built `packages/pdf/bench/pion_bench` executable, and optional `--font FONT TEXT` pairs for installed fonts.
 

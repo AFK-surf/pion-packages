@@ -136,7 +136,7 @@ def verify_glyph_run(binary, path, out):
         assert type0["/Encoding"] == "/Identity-H"
 
         content = stream_data(pdf, page["contents"][0]).decode()
-        groups = re.findall(r"1 0 0 1 ([\d.]+) ([\d.]+) Tm <([0-9A-F]+)> Tj", content)
+        groups = re.findall(r"1 0 0 1 (-?[\d.]+) (-?[\d.]+) Tm <([0-9A-F]+)> Tj", content)
         assert [len(codes) // 4 for _, _, codes in groups] == [2, 1, 2, 2, 1], content
         widths = cid_widths(descendant)
         placed = []
