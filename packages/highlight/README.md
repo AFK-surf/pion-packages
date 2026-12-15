@@ -78,16 +78,21 @@ pub fn highlight_ansi(lang : Language, src : String) -> String
 
 ## Verification & Head-to-Head Benchmark
 
-- **Tests**: **281 tests** across `languages_test.pion` (35), `systems_lang_test.pion` (48), `scripting_lang_test.pion` (40), `data_web_lang_test.pion` (48), `extra_lang_test.pion` (48), `invariants_test.pion` (50 — including all 35 languages incremental `highlight_line` == `highlight` exact span equivalence, full byte coverage, UTF-8 CJK/Emoji, unclosed multiline delimiters, deep nested comments, and 10 KB adversarial O(n) stress tests), and `redteam_coverage_test.pion` (12).
-- **Concurrency & Wasm32**: `packages/highlight/thread_smoke` passes 8 threads × 200 rounds (`wrong=0`), `.pionsig` verified 0 `@pion-mut-global`; `packages/highlight/wasm_smoke` passes all 4 modes (Native debug/release, Wasm32 debug/release) with identical stdout SHA-256 (`c8e127f0f2292a4aff24990f3f40780a7e5b1303ae1f727b72947e03cdbbb86c`).
-- **Red-Team Audit (`packages/highlight/audit`)**: 35/35 red-team tests pass; tricky-case byte classification accuracy 98.9–100% vs `shiki` / `prismjs`; 19 pathological 1 MiB scans all linear at 9–75 ms (`prismjs` times out on 4). Reproduce with `sh packages/highlight/audit/run_audit.sh`.
-- **v0.3.0 Token-Stream Benchmark** (`Linux x86_64`, `packages/highlight/bench/run_bench.sh`, `--warmup 1 --rounds 5`, strictly interleaved, SHA-256 verified identical):
+- **Tests**: **288 tests** across `languages_test.pion` (35), `systems_lang_test.pion` (48), `scripting_lang_test.pion` (40), `data_web_lang_test.pion` (48), `extra_lang_test.pion` (55), `invariants_test.pion` (50 — including all 35 languages incremental `highlight_line` == `highlight` exact span equivalence, full byte coverage, UTF-8 CJK/Emoji, unclosed multiline delimiters, deep nested comment overflow guards, and 10 KB adversarial O(n) stress tests), and `redteam_coverage_test.pion` (12 — including all 35 languages UTF-8 hostile boundary matrix).
+- **Concurrency & Wasm32**: `packages/highlight/thread_smoke` passes 8 threads × 200 rounds (`wrong=0`), `.pionsig` verified 0 `@pion-mut-global`; `packages/highlight/wasm_smoke` passes all 4 modes (Native debug/release, Wasm32 debug/release) with non-empty span/HTML assertions and identical stdout SHA-256 (`c8e127f0f2292a4aff24990f3f40780a7e5b1303ae1f727b72947e03cdbbb86c`).
+- **Red-Team Audit (`packages/highlight/audit`, v0.2.0 suite)**: 35/35 red-team tests pass; tricky-case byte classification accuracy 98.9–100% vs `shiki` / `prismjs` on the audited corpus; 19 pathological 1 MiB scans all linear at 9–75 ms (`prismjs` times out on 4). Reproduce with `sh packages/highlight/audit/run_audit.sh`.
+- **v0.3.0 Head-to-Head Token-Stream Benchmark (9 languages)** (`Linux x86_64`, `sh packages/highlight/bench/run_bench.sh`, `8,316,000 B`, `--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 verified identical `1fec95f5f26869f0...`):
 
-| Workload | Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 9 languages (8,316,000 B) | `node-prismjs` | 724.529 | 719.102 | 758.632 | 11.48 | 98.93 MiB | 1.00x (baseline) |
-| 9 languages (8,316,000 B) | `pion-highlight` (v0.3.0) | 99.759 | 96.093 | 114.540 | 83.36 | 2.42 MiB | **7.26x** |
-| 11 Wave-2 languages (3,764,000 B) | `pion-highlight` (v0.3.0) | 47.353 | 45.924 | 76.628 | 79.49 | 2.05 MiB | — |
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `node-prismjs` | 724.529 | 719.102 | 758.632 | 11.48 | 98.93 MiB | 1.00x (baseline) |
+| `pion-highlight` (v0.3.0) | 99.759 | 96.093 | 114.540 | 83.36 | 2.42 MiB | **7.26x** |
+
+- **v0.3.0 Standalone Throughput Benchmark (11 Wave-2 languages)** (`Linux x86_64`, `sh packages/highlight/bench/run_bench.sh --extra`, `corpus_extra.txt` × 2000 = `3,812,000 B`, `--warmup 1 --rounds 5`, stdout SHA-256 `398783fd0c304c32...`):
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `pion-highlight-w2` (v0.3.0) | 63.684 | 53.694 | 68.386 | 59.86 | 2.07 MiB |
 
 - **v0.2.0 HTML End-to-End Benchmark** (`run_audit.sh` §5a/§5b, `highlight_html` vs `prismjs` HTML, stdout SHA-256 identical):
 
