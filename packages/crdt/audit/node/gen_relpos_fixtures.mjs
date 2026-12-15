@@ -43,7 +43,8 @@ const sweep = (name, src, path) => {
   const d = clone(src);
   out.push(['U', name, H(Y.encodeStateAsUpdate(src))].join('|'));
   const ty = resolve(d, path);
-  const len = ty.length;
+  // Y.Map has no `length` (its `_start` is always null): sweep indices 0..1 only.
+  const len = ty instanceof Y.Map ? 0 : ty.length;
   for (let i = 0; i <= len + 1; i++) {
     for (const assoc of [-1, 0, 1]) {
       const rpos = Y.createRelativePositionFromTypeIndex(ty, i, assoc);
