@@ -4513,6 +4513,108 @@ Pion was slower in both workloads. Go's amd64 Keccak permutation is hand-written
 - `sha3` SHA-256: `56628e148a5e33247dbb803f87ed9a04f66a43d229f23d9f9d7d73146a38eee9`
 - `mlkem768` SHA-256: `98e889f791c90f072f490905f2fb762aecdd2733072611978d5459704c4927a2`
 
+## crypto_accel 0.1.15 — AES-GCM tail and tag
+
+A is 0.1.14 at `e35a77ed`. B overlaps encryption of J0 with tail counters,
+uses one eight-lane round loop for longer tails and hashes short AAD directly.
+The schedule format and API are unchanged. On Linux x86-64 (Xeon, 2.20 GHz)
+each group ran on one logical CPU with one warmup and nine measured rounds.
+A copy of `scripts/bench_compare.py` reversed the entire implementation order
+on alternate measured rounds. All stdout SHA-256 digests matched within each
+group. Timing includes process startup. Each cell for an implementation gives
+median [min, p95] milliseconds / MB per second / peak RSS in MiB. Ratios give
+A/B for the medians and the median [min, p95] of nine paired A/B times.
+Values above 1 favor B. Percentiles use linear interpolation.
+
+### C seal and open
+
+Each iteration seals and opens one record in place with a cached key. AAD is
+13 bytes. Plaintext byte i is (37i + 91) mod 256, key and AAD use offsets 17
+and 29. The iteration counter occupies the last four bytes of a 12-byte nonce
+in big-endian order. Each row uses floor(110000000 / (190 + 0.27 × size))
+iterations. Both directions count toward throughput. The first and last
+ciphertext and tag are checked byte for byte against OpenSSL 3.0.13 EVP.
+The output includes a rolling digest sampling one tag byte per iteration and
+SHA-256 of the last recovered plaintext with its tag. EVP runs in each round
+as a timing reference and reuses the key with a fresh IV.
+
+The geometric mean of the 16 paired medians at 20, 1000, 1200 and 1452 bytes
+is 1.0424×. All 16 improve. The four 64-byte cases improve by 6.99–10.81%.
+At 256 bytes GCC loses 0.39% for AES-128 and gains 0.31% for AES-256.
+Clang gains 6.23% and 5.48%, respectively. At 16 KiB the paired medians
+range from effectively flat to 1.0295×.
+
+| Compiler, AES bits, bytes | A | B | Median ratio | Paired ratio | EVP |
+|---|---|---|---:|---|---|
+| gcc-128-20 | 105.46 [105.15, 105.75] / 213.5 / 5.50 | 97.25 [96.95, 97.62] / 231.5 / 5.50 | 1.0844 | 1.0852 [1.0799, 1.0872] | 415.72 [415.04, 418.71] / 54.2 / 5.50 |
+| gcc-128-64 | 86.10 [85.83, 88.98] / 788.9 / 5.62 | 80.82 [80.01, 86.52] / 840.5 / 5.62 | 1.0653 | 1.0699 [0.9951, 1.0770] | 393.72 [392.70, 398.47] / 172.5 / 5.50 |
+| gcc-128-256 | 114.56 [114.29, 114.91] / 1897.3 / 5.62 | 115.06 [114.78, 115.92] / 1889.0 / 5.62 | 0.9956 | 0.9961 [0.9837, 0.9987] | 363.67 [363.16, 364.61] / 597.7 / 5.50 |
+| gcc-128-1000 | 191.93 [186.48, 192.84] / 2491.9 / 5.62 | 186.37 [183.99, 186.83] / 2566.2 / 5.50 | 1.0298 | 1.0290 [1.0096, 1.0371] | 303.62 [301.09, 307.89] / 1575.2 / 5.50 |
+| gcc-128-1200 | 184.96 [182.93, 187.89] / 2777.0 / 5.62 | 180.53 [178.59, 181.93] / 2845.0 / 5.62 | 1.0245 | 1.0253 [1.0113, 1.0387] | 281.15 [278.94, 284.52] / 1826.9 / 5.38 |
+| gcc-128-1452 | 199.60 [196.57, 201.34] / 2749.7 / 5.62 | 194.80 [192.07, 196.66] / 2817.4 / 5.50 | 1.0246 | 1.0201 [1.0091, 1.0404] | 269.11 [268.08, 271.74] / 2039.5 / 5.50 |
+| gcc-128-16384 | 230.16 [225.06, 233.27] / 3394.3 / 5.62 | 229.52 [224.07, 233.20] / 3403.8 / 5.62 | 1.0028 | 1.0000 [0.9876, 1.0220] | 199.59 [198.37, 200.56] / 3914.2 / 5.50 |
+| gcc-256-20 | 109.60 [109.16, 110.33] / 205.5 / 5.62 | 99.95 [99.36, 100.22] / 225.3 / 5.50 | 1.0965 | 1.0981 [1.0908, 1.1038] | 430.86 [430.27, 431.90] / 52.3 / 5.50 |
+| gcc-256-64 | 95.59 [94.16, 96.42] / 710.6 / 5.62 | 86.29 [84.75, 89.33] / 787.2 / 5.50 | 1.1078 | 1.1081 [1.0667, 1.1166] | 400.90 [399.12, 414.66] / 169.4 / 5.50 |
+| gcc-256-256 | 132.24 [131.36, 135.24] / 1643.7 / 5.62 | 133.03 [131.25, 134.76] / 1633.8 / 5.62 | 0.9940 | 1.0031 [0.9867, 1.0066] | 380.11 [378.74, 385.03] / 571.8 / 5.50 |
+| gcc-256-1000 | 223.00 [222.34, 224.99] / 2144.7 / 5.50 | 217.92 [217.13, 219.14] / 2194.6 / 5.50 | 1.0233 | 1.0228 [1.0179, 1.0350] | 341.29 [340.26, 342.44] / 1401.4 / 5.50 |
+| gcc-256-1200 | 220.61 [219.76, 222.24] / 2328.2 / 5.62 | 215.80 [215.01, 218.30] / 2380.0 / 5.62 | 1.0223 | 1.0221 [1.0120, 1.0276] | 319.35 [319.01, 328.88] / 1608.3 / 5.50 |
+| gcc-256-1452 | 235.76 [235.39, 236.89] / 2327.9 / 5.50 | 232.49 [231.67, 234.52] / 2360.7 / 5.62 | 1.0141 | 1.0136 [1.0028, 1.0206] | 313.40 [312.93, 315.92] / 1751.2 / 5.50 |
+| gcc-256-16384 | 289.46 [287.63, 297.24] / 2699.0 / 5.62 | 285.74 [284.47, 289.71] / 2734.2 / 5.62 | 1.0130 | 1.0095 [0.9995, 1.0421] | 261.83 [261.53, 262.56] / 2983.9 / 5.38 |
+| clang-128-20 | 102.38 [102.23, 102.98] / 219.9 / 5.62 | 93.80 [93.56, 94.49] / 240.1 / 5.62 | 1.0914 | 1.0907 [1.0844, 1.0989] | 414.94 [413.21, 418.68] / 54.3 / 5.38 |
+| clang-128-64 | 81.57 [79.86, 81.92] / 832.8 / 5.50 | 75.17 [73.98, 76.44] / 903.6 / 5.50 | 1.0851 | 1.0853 [1.0539, 1.0911] | 392.67 [391.60, 395.53] / 173.0 / 5.50 |
+| clang-128-256 | 122.96 [118.23, 123.74] / 1767.7 / 5.50 | 115.85 [111.25, 116.99] / 1876.2 / 5.62 | 1.0614 | 1.0623 [1.0464, 1.0867] | 364.18 [363.06, 371.00] / 596.8 / 5.50 |
+| clang-128-1000 | 203.60 [199.89, 205.37] / 2349.0 / 5.62 | 195.91 [191.19, 196.54] / 2441.2 / 5.50 | 1.0393 | 1.0419 [1.0203, 1.0508] | 302.65 [300.58, 307.43] / 1580.3 / 5.50 |
+| clang-128-1200 | 201.29 [201.02, 202.32] / 2551.6 / 5.62 | 194.08 [192.01, 194.70] / 2646.5 / 5.50 | 1.0372 | 1.0403 [1.0322, 1.0454] | 280.69 [278.66, 284.82] / 1829.8 / 5.50 |
+| clang-128-1452 | 218.69 [216.51, 223.34] / 2509.6 / 5.62 | 211.28 [208.07, 212.66] / 2597.7 / 5.62 | 1.0351 | 1.0325 [1.0256, 1.0683] | 268.80 [268.07, 272.56] / 2041.8 / 5.50 |
+| clang-128-16384 | 269.76 [263.95, 271.05] / 2896.1 / 5.50 | 262.07 [258.80, 266.32] / 2981.0 / 5.62 | 1.0293 | 1.0295 [0.9840, 1.0402] | 199.45 [199.03, 201.33] / 3917.0 / 5.50 |
+| clang-256-20 | 105.83 [105.56, 106.60] / 212.8 / 5.62 | 96.89 [96.49, 97.29] / 232.4 / 5.62 | 1.0923 | 1.0935 [1.0892, 1.0969] | 429.53 [428.81, 431.85] / 52.4 / 5.50 |
+| clang-256-64 | 91.44 [91.11, 91.75] / 742.8 / 5.50 | 82.85 [82.03, 83.73] / 819.9 / 5.62 | 1.1037 | 1.1020 [1.0864, 1.1135] | 399.66 [397.81, 404.22] / 170.0 / 5.50 |
+| clang-256-256 | 141.00 [138.74, 141.30] / 1541.5 / 5.62 | 133.50 [133.19, 134.72] / 1628.1 / 5.62 | 1.0562 | 1.0548 [1.0323, 1.0584] | 379.04 [378.52, 380.50] / 573.4 / 5.50 |
+| clang-256-1000 | 255.78 [246.92, 258.61] / 1869.8 / 5.62 | 247.42 [241.27, 248.02] / 1933.0 / 5.62 | 1.0338 | 1.0310 [1.0142, 1.0443] | 340.71 [339.73, 341.93] / 1403.7 / 5.38 |
+| clang-256-1200 | 256.00 [253.06, 257.98] / 2006.3 / 5.50 | 249.82 [246.12, 250.22] / 2055.9 / 5.50 | 1.0247 | 1.0241 [1.0124, 1.0415] | 320.70 [320.30, 323.06] / 1601.5 / 5.50 |
+| clang-256-1452 | 276.01 [273.85, 276.54] / 1988.4 / 5.62 | 272.24 [271.01, 273.10] / 2015.9 / 5.62 | 1.0138 | 1.0142 [1.0056, 1.0176] | 313.59 [312.94, 317.69] / 1750.1 / 5.50 |
+| clang-256-16384 | 354.96 [351.50, 356.06] / 2201.0 / 5.62 | 354.53 [353.65, 355.03] / 2203.6 / 5.62 | 1.0012 | 1.0007 [0.9914, 1.0048] | 262.24 [261.76, 264.30] / 2979.1 / 5.50 |
+
+### Single-file build
+
+Each compiler built `aes_gcm.c` with `-O3 -Wall -Wextra -Werror` in alternating
+order. The table reports the ELF .text section in bytes and median wall time
+in milliseconds.
+
+| Compiler | A bytes | B bytes | A ms | B ms | Median ratio | Paired ratio |
+|---|---:|---:|---:|---:|---:|---|
+| GCC 13.3 | 61320 | 48845 | 2173.47 | 1857.35 | 1.1702 | 1.1736 [1.1644, 1.1798] |
+| Clang 18.1 | 38202 | 37017 | 985.78 | 974.25 | 1.0118 | 1.0103 [1.0057, 1.0174] |
+
+### Pion and endpoint
+
+Pion `974cc451` built the native benchmarks with `--release`. The two builds
+differ only in the AES-GCM C source. The package's `bench/pion_bench` uses
+31-byte AAD and floor(16777216 / size) iterations. EVP and Rust
+`aws-lc-rs` 1.18.1 (`--release`, `LessSafeKey`) use the same input and output
+recipe. The Rust driver copies the detached tag into the buffer before open
+and restores it afterward for the final checksum. Keys are cached in all
+four drivers. The endpoint row runs `endpoint-single 67108864 20000` with
+multipath disabled, 64 MiB in each direction and 20,000 1000-byte datagrams.
+
+| Workload | A | B | Median ratio | Paired ratio | EVP | Rust |
+|---|---|---|---:|---|---|---|
+| pion-128-64 | 108.98 [108.60, 109.63] / 307.9 / 2.00 | 106.86 [106.51, 107.88] / 314.0 / 2.00 | 1.0198 | 1.0198 [1.0073, 1.0252] | 201.33 [200.64, 202.74] / 166.7 / 5.50 | 94.02 [93.75, 96.17] / 356.9 / 2.25 |
+| pion-128-1350 | 17.92 [17.88, 18.03] / 1871.9 / 2.00 | 17.85 [17.82, 17.89] / 1879.5 / 2.00 | 1.0041 | 1.0051 [1.0006, 1.0081] | 21.57 [21.45, 21.66] / 1555.8 / 5.50 | 14.13 [14.03, 14.52] / 2375.0 / 2.38 |
+| pion-128-16384 | 12.27 [12.18, 12.34] / 2733.8 / 2.00 | 12.20 [12.02, 12.29] / 2750.0 / 2.00 | 1.0059 | 1.0046 [1.0005, 1.0119] | 12.97 [12.88, 13.62] / 2587.6 / 5.50 | 10.01 [9.95, 10.64] / 3353.3 / 2.38 |
+| pion-256-64 | 113.18 [112.87, 113.84] / 296.5 / 2.00 | 111.72 [111.24, 112.95] / 300.3 / 2.00 | 1.0130 | 1.0130 [0.9996, 1.0181] | 204.83 [203.88, 211.90] / 163.8 / 5.50 | 98.93 [98.26, 100.45] / 339.2 / 2.25 |
+| pion-256-1350 | 20.23 [20.06, 20.39] / 1658.7 / 2.00 | 20.15 [20.00, 20.26] / 1665.2 / 2.00 | 1.0040 | 1.0054 [0.9963, 1.0097] | 24.29 [24.20, 24.61] / 1381.1 / 5.38 | 17.14 [17.07, 17.23] / 1957.5 / 2.38 |
+| pion-256-16384 | 14.81 [14.69, 15.10] / 2265.7 / 2.00 | 14.72 [14.55, 14.83] / 2279.3 / 2.00 | 1.0060 | 1.0120 [0.9922, 1.0190] | 15.74 [15.63, 15.88] / 2131.5 / 5.50 | 12.86 [12.81, 13.17] / 2608.6 / 2.38 |
+| endpoint_single_64m | 634.62 [631.00, 637.28] / 243.0 / 5.89 | 631.36 [626.22, 634.15] / 244.3 / 5.89 | 1.0052 | 1.0060 [0.9943, 1.0119] | — | — |
+
+For 64-byte records the four payload blocks use four lanes and J0 is
+encrypted separately. A multiple of 128 bytes bypasses the tail function.
+Pion gains 1.30–1.98% at 64 bytes. B beats EVP and trails Rust on all six
+Pion record workloads. Small differences on short runs are sensitive to
+startup and scheduling. The endpoint improved in eight of nine pairs,
+with a paired median of 1.0060× and a range that crosses parity.
+The endpoint comparison uses the QUIC sources at `e35a77ed` on both sides.
+
 ## crypto_accel 0.1.14: SHA-256 on AVX2 and BMI2
 
 On x86-64 without SHA extensions, the AVX2 kernel now overlaps the message schedule with

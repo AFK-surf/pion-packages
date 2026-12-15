@@ -294,7 +294,11 @@ static inline CRYPTO_TARGET Vec finish_tag(
     return vxor(encrypt_one(schedule, rounds, counter_block(base, 1)), gf_out(state));
 }
 
-static inline CRYPTO_TARGET Vec tag(
+/* Keep the fallback tag computation shared across the overlap and two-pass paths. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static CRYPTO_TARGET Vec tag(
     const uint8_t *schedule, int rounds, Vec base, const uint8_t *aad, size_t aad_len,
     const uint8_t *buf, size_t n
 ) {
@@ -375,6 +379,22 @@ static GCM_INLINE CRYPTO_TARGET void counters8(Vec base, uint32_t counter, Vec x
     for (int j = 0; j < 8; ++j) x[j] = counter_block(base, counter + (uint32_t)j);
 }
 
+static GCM_INLINE CRYPTO_TARGET void encrypt8(const uint8_t *schedule, int rounds, Vec x[8]) {
+    Vec rk = load16(schedule);
+    for (int j = 0; j < 8; ++j) x[j] = aes_begin(x[j], rk);
+    for (int r = 1; r < AES_LAST_ROUND(rounds); ++r) {
+        rk = load16(schedule + r * BLOCK);
+        for (int j = 0; j < 8; ++j) x[j] = aes_round(x[j], rk);
+    }
+    rk = load16(schedule + rounds * BLOCK);
+#if defined(__x86_64__) || defined(_M_X64)
+    for (int j = 0; j < 8; ++j) x[j] = aes_last(x[j], rk);
+#else
+    Vec penultimate = load16(schedule + (rounds - 1) * BLOCK);
+    for (int j = 0; j < 8; ++j) x[j] = aes_last(x[j], penultimate, rk);
+#endif
+}
+
 /* Seals the full 128-byte chunks of p[0..n) from counter 2 on; returns the GHASH state with
  * every chunk hashed and sets *done to the bytes processed. */
 static GCM_INLINE CRYPTO_TARGET Vec seal_chunks(
@@ -389,22 +409,7 @@ static GCM_INLINE CRYPTO_TARGET Vec seal_chunks(
     Vec x[8], g[8];
     uint32_t counter = 2;
     counters8(base, counter, x);
-    /* First chunk: nothing to hash yet. */
-    {
-        Vec rk = load16(schedule);
-        for (int j = 0; j < 8; ++j) x[j] = aes_begin(x[j], rk);
-        for (int r = 1; r < AES_LAST_ROUND(rounds); ++r) {
-            rk = load16(schedule + r * BLOCK);
-            for (int j = 0; j < 8; ++j) x[j] = aes_round(x[j], rk);
-        }
-        rk = load16(schedule + rounds * BLOCK);
-#if defined(__x86_64__) || defined(_M_X64)
-        for (int j = 0; j < 8; ++j) x[j] = aes_last(x[j], rk);
-#else
-        Vec penultimate = load16(schedule + (rounds - 1) * BLOCK);
-        for (int j = 0; j < 8; ++j) x[j] = aes_last(x[j], penultimate, rk);
-#endif
-    }
+    encrypt8(schedule, rounds, x);
     for (;;) {
         for (int j = 0; j < 8; ++j) {
             Vec c = vxor(load16(p + off + j * BLOCK), x[j]);
@@ -459,33 +464,32 @@ static CRYPTO_TARGET Vec open_chunks_any(
     return open_chunks(schedule, 14, pw, base, state, p, n, done);
 }
 
-/* The last 1..127 bytes at p, from `counter` on, in one pass: up to eight keystream blocks in
- * flight, then one aggregated GHASH of the ciphertext blocks and, when it fits, the length
- * block. Returns the final GHASH state (length block included). */
-static inline CRYPTO_TARGET Vec tail_and_lengths(
+/* Finish the last 1..127 bytes and return the tag. Use a spare lane for J0
+ * unless all four or all eight lanes carry payload counters. */
+static CRYPTO_TARGET Vec finish_fused_tag(
     const uint8_t *schedule, int rounds, const Power pw[8], Vec base, Vec state, uint8_t *p,
     size_t left, uint32_t counter, int sealing, Vec lengths
 ) {
     const int count = (int)((left + BLOCK - 1) / BLOCK);
     const size_t partial = left % BLOCK;
-    const int full = partial ? count - 1 : count;
-    Vec ks[8], g[9];
-    if (count > 4) {
-        for (int j = 0; j < 8; ++j) ks[j] = counter_block(base, counter + (uint32_t)j);
-        FourBlocks a = {ks[0], ks[1], ks[2], ks[3]}, b = {ks[4], ks[5], ks[6], ks[7]};
-        a = encrypt_blocks(schedule, rounds, a, 4);
-        b = encrypt_blocks(schedule, rounds, b, 4);
-        ks[0] = a.a; ks[1] = a.b; ks[2] = a.c; ks[3] = a.d;
-        ks[4] = b.a; ks[5] = b.b; ks[6] = b.c; ks[7] = b.d;
-    } else if (count > 1) {
+    const int full = (int)(left / BLOCK);
+    Vec ks[8], g[8];
+    Vec j0 = counter_block(base, 1);
+    Vec mask;
+    if (count <= 4) {
         FourBlocks a = {
             counter_block(base, counter), counter_block(base, counter + 1),
-            counter_block(base, counter + 2), counter_block(base, counter + 3)
+            counter_block(base, counter + 2), count == 4 ? counter_block(base, counter + 3) : j0
         };
         a = encrypt_blocks(schedule, rounds, a, 4);
-        ks[0] = a.a; ks[1] = a.b; ks[2] = a.c; ks[3] = a.d;
+        ks[0] = a.a; ks[1] = a.b; ks[2] = a.c;
+        ks[3] = a.d;
+        mask = count == 4 ? encrypt_one(schedule, rounds, j0) : a.d;
     } else {
-        ks[0] = encrypt_one(schedule, rounds, counter_block(base, counter));
+        counters8(base, counter, ks);
+        if (count < 8) ks[7] = j0;
+        encrypt8(schedule, rounds, ks);
+        mask = count < 8 ? ks[7] : encrypt_one(schedule, rounds, j0);
     }
     for (int j = 0; j < full; ++j) {
         Vec in = load16(p + j * BLOCK);
@@ -504,12 +508,10 @@ static inline CRYPTO_TARGET Vec tail_and_lengths(
             (void)xor_partial(q, partial, ks[full]);
         }
     }
-    if (count < 8) {
-        g[count] = lengths;
-        return ghash_blocks(state, pw, g, count + 1);
-    }
-    state = ghash_blocks(state, pw, g, count);
-    return ghash_blocks(state, pw, &lengths, 1);
+    if (count < 8) g[count] = lengths;
+    state = ghash_blocks(state, pw, g, count < 8 ? count + 1 : count);
+    if (count == 8) state = ghash_blocks(state, pw, &lengths, 1);
+    return vxor(mask, gf_out(state));
 }
 
 /* Address ranges compared as integers: relational `<` between unrelated objects is undefined. */
@@ -734,6 +736,17 @@ static WIDE_TARGET Vec wide_open(const uint8_t *schedule, int rounds, Vec base, 
 }
 #endif
 
+/* A short header needs at most one multiplication. */
+static CRYPTO_TARGET Vec hash_aad(const Power pw[8], const uint8_t *aad, size_t n) {
+    if (n == 0) return vec_make(0, 0);
+    if (n > BLOCK) return ghash(vec_make(0, 0), pw, aad, n);
+    Block tail = {{0}};
+    memcpy(tail.b, aad, n);
+    Vec block = gf_in(load16(tail.b));
+    wipe16(tail.b);
+    return reduce(product(block, pw[0]));
+}
+
 /* Encrypt buf[0..n) in place and write the tag to buf[n..n+16). */
 CRYPTO_TARGET void pion_crypto_accel_seal_fused(
     const uint8_t *schedule, int32_t rounds, const uint8_t *nonce, const uint8_t *aad,
@@ -747,24 +760,25 @@ CRYPTO_TARGET void pion_crypto_accel_seal_fused(
     Power pw[8];
     load_powers(schedule, pw);
     Vec base = nonce_block(nonce);
-    Vec state = ghash(vec_make(0, 0), pw, aad, (size_t)aad_len);
+    Vec state = hash_aad(pw, aad, (size_t)aad_len);
     size_t done = 0;
 #if defined(HAVE_WIDE)
-    if (use_wide()) {
+    if (n >= 8 * BLOCK && use_wide()) {
         state = wide_seal(schedule, rounds, base, state, buf, n, &done);
     } else
 #endif
     {
         state = seal_chunks_any(schedule, rounds, pw, base, state, buf, n, &done);
     }
-    Vec lengths = gf_lengths((uint64_t)aad_len * 8, (uint64_t)n * 8);
-    if (n - done) {
-        state = tail_and_lengths(schedule, rounds, pw, base, state, buf + done, n - done,
-                                 2 + (uint32_t)(done / BLOCK), 1, lengths);
+    Vec expected;
+    if (n == done) {
+        expected = finish_tag(schedule, rounds, base, pw, state, (size_t)aad_len, n);
     } else {
-        state = ghash_blocks(state, pw, &lengths, 1);
+        Vec lengths = gf_lengths((uint64_t)aad_len * 8, (uint64_t)n * 8);
+        expected = finish_fused_tag(schedule, rounds, pw, base, state, buf + done, n - done,
+                                    2 + (uint32_t)(done / BLOCK), 1, lengths);
     }
-    store16(buf + n, vxor(encrypt_one(schedule, rounds, counter_block(base, 1)), gf_out(state)));
+    store16(buf + n, expected);
 }
 
 /* Decrypt buf[0..len-16) in place when the tag at its end verifies; returns 1. On a tag
@@ -786,24 +800,24 @@ CRYPTO_TARGET int32_t pion_crypto_accel_open_fused(
     }
     Power pw[8];
     load_powers(schedule, pw);
-    Vec state = ghash(vec_make(0, 0), pw, aad, (size_t)aad_len);
+    Vec state = hash_aad(pw, aad, (size_t)aad_len);
     size_t done = 0;
 #if defined(HAVE_WIDE)
-    if (use_wide()) {
+    if (n >= 8 * BLOCK && use_wide()) {
         state = wide_open(schedule, rounds, base, state, buf, n, &done);
     } else
 #endif
     {
         state = open_chunks_any(schedule, rounds, pw, base, state, buf, n, &done);
     }
-    Vec lengths = gf_lengths((uint64_t)aad_len * 8, (uint64_t)n * 8);
-    if (n - done) {
-        state = tail_and_lengths(schedule, rounds, pw, base, state, buf + done, n - done,
-                                 2 + (uint32_t)(done / BLOCK), 0, lengths);
+    Vec expected;
+    if (n == done) {
+        expected = finish_tag(schedule, rounds, base, pw, state, (size_t)aad_len, n);
     } else {
-        state = ghash_blocks(state, pw, &lengths, 1);
+        Vec lengths = gf_lengths((uint64_t)aad_len * 8, (uint64_t)n * 8);
+        expected = finish_fused_tag(schedule, rounds, pw, base, state, buf + done, n - done,
+                                    2 + (uint32_t)(done / BLOCK), 0, lengths);
     }
-    Vec expected = vxor(encrypt_one(schedule, rounds, counter_block(base, 1)), gf_out(state));
     if (!vec_equal(expected, load16(buf + n))) {
         /* CTR is its own inverse: put the ciphertext back. */
         ctr(schedule, rounds, base, buf, n);
