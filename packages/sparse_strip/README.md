@@ -16,8 +16,12 @@ Supported: solid paints (`AlphaColor::<Srgb>::from_rgba8` semantics), the defaul
 non-zero and even-odd fills, strokes (kurbo `stroke_with`, including dashes), transforms, the
 pixel-aligned rectangle fast path, clip paths and clip rectangles (non-isolated clipping), layers
 with an optional clip path and opacity, the aliasing threshold and `TargetInit::Clear(bg)`.
-Not ported: gradients, images, blend modes other than `Normal`/`SrcOver`, masks, filters, glyph
-atlases and multi-threading.
+Sampled paints follow vello's low-precision pipeline: axial and two-point radial gradients
+(`GradientPaint`, `set_gradient_paint`) and premultiplied RGBA8 images with `Pad`/`Repeat` extends
+and nearest, bilinear or bicubic filtering (`ImagePaint`, `set_image_paint`, optional alpha-mask
+tint). Compositing covers the PDF/SVG blend modes (`MixMode`), draw and layer alpha masks
+(`set_draw_composite`, `push_composite_layer`, `LayerMask`) and cached glyph rasters
+(`fill_glyph_raster`). Not ported: filters, vello's glyph atlases and multi-threading.
 
 The kurbo geometry (`KPoint`, `KVec2`, `KAffine`, `KRect`, `KPathEl`, `KBezPath`, `KStroke`, ...)
 and the `libm` ports live in `src/kurbo_*.pion` and `src/libm_*.pion`.

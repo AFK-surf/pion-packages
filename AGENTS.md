@@ -27,6 +27,7 @@
 - 统一通过根目录 `scripts/bench_compare.py` 运行（至少 `--warmup 1 --rounds 5`，严格交替轮转顺序）。
 - **强制 stdout SHA-256 逐字节一致校验**：所有参与对比的实现必须输出完全一致的 stdout 字节流；任何哈希不一致视为基准无效，必须立即修到一致，禁止输出伪造或跳过校验的榜单。
 - 报告中位数（ms）、min、p95、吞吐（MB/s 或 ns/op）、峰值 RSS 与相对基线倍率。**如实记录领先与落后项**，禁止挑拣有利输入或隐瞒弱项，并将汇总同步到根目录 `BENCHMARKS.md`。
+- **纯数据包**（如 `folio_cmaps`/`folio_std14`/`tzdb`/`unicode_*`/`pinyin`）以下列四项替代跨语言吞吐头对头基准：查找微基准、`.rodata` 与 Wasm32 体积增量探针、可复现生成器 `--check`（接入 CI）、数据再分发许可核验（写入 `pion.toml` `license` 与 `THIRD_PARTY_NOTICES.md`）。超过 256 KiB 的 `.pion` 文件须登记到 `scripts/check_data_packages.py`（数据表或上游测试向量，带体积上限），禁止把测试语料写成 `.pion` 绕过夹具预算。
 
 ### 1.4 内置 Git-Index Registry
 - 每个通过验收的包必须在 `index/<name>.toml` 注册，格式严格遵循 `AFK-surf/pion` `SPEC.md` §6：
@@ -73,6 +74,7 @@ scripts/verify.sh       # 统一快检脚本（fmt / check / test / git status�
 scripts/bench_compare.py# 零依赖 Python 3 头对头基准与 SHA-256 校验框架
 scripts/gen_catalog.py  # 零依赖 Python 3 catalog.json 生成 / 校验与 skill 速查表输出
 scripts/check_fixture_budget.py # 包内测试夹具体积预算门禁
+scripts/check_data_packages.py  # 超过 256 KiB 的 `.pion` 文件须登记为受审数据表或测试向量（`--self-test` 自测）
 scripts/check_path_deps.py      # 包清单依赖一律 `{ path = "../<pkg>" }` 或标准库 `{ std = true }`，禁 `workspace = true`/`git`/`package =`（否则下游根 pin 统一失效；`--self-test` 自测）
 scripts/check_folio_deps.py     # Folio 包组依赖方向与零 invar / 零仓外依赖门禁
 scripts/check_index_compat.py   # 注册表一致性：各包发版时所依赖的版本与 index 现行版本须兼容（既有不一致见只减不增的 `scripts/index_compat_baseline.txt`）、共享大依赖的一族包须同一提交发版（`--self-test` 自测）

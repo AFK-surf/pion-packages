@@ -40,6 +40,11 @@ BASELINE = os.path.join(ROOT, "scripts", "index_compat_baseline.txt")
 FAMILIES = [
     ["unicode_width", "unicode_segment", "ansi", "vt100", "prompt", "table", "progress", "cellbuf", "cli",
      "cli_lex"],
+    # Folio: the PDF stack shares folio_syntax / folio_font. The image decoders it uses (ccitt, jbig2,
+    # jpeg, jpeg2000) are not members: nothing else in the family is needed for them, so they release
+    # on their own.
+    ["folio_syntax", "folio_font", "folio_interpret", "folio_text", "folio_render", "folio_cmaps",
+     "folio_std14", "folio"],
 ]
 
 
@@ -215,6 +220,31 @@ def self_test():
     leaf_old = {"ansi": "NEW", "table": "NEW", "unicode_width": "abc123"}
     assert family_problems(leaf_old, deps) == [], "a leaf on an older commit is fine"
     assert len(family_problems({"ansi": "abc", "table": "NEW", "unicode_width": "abc"}, deps)) == 1
+    folio = FAMILIES[1]
+    folio_deps = {"folio_syntax": ["flate", "crypto"], "folio_font": ["folio_syntax", "opentype"],
+                  "folio_interpret": ["folio_syntax", "folio_font"],
+                  "folio_text": ["folio_syntax", "folio_interpret", "folio_font"],
+                  "folio_cmaps": ["base64", "brotli", "folio_font"], "folio_std14": ["base64", "folio_font"],
+                  "folio_render": ["folio_syntax", "folio_interpret", "folio_font", "folio_cmaps",
+                                   "folio_std14", "jpeg", "jpeg2000", "ccitt", "jbig2"],
+                  "folio": ["folio_syntax", "folio_text", "folio_render"],
+                  "ccitt": [], "jbig2": ["ccitt"], "jpeg2000": []}
+    together = {p: "317c967b6b" for p in folio}
+    assert family_problems(together, folio_deps) == [], "folio released on one commit"
+    split = dict(together)
+    split["folio_text"] = "NEW"
+    probs = family_problems(split, folio_deps)
+    assert len(probs) == 1 and "folio_syntax/" in probs[0] and "folio_text" in probs[0], probs
+    split = dict(together)
+    split["folio_render"] = "abc123"
+    assert len(family_problems(split, folio_deps)) == 1, "folio_render on its own commit fails"
+    syntax_old = dict(together)
+    syntax_old["folio_syntax"] = "abc123"
+    assert family_problems(syntax_old, folio_deps) == [], "folio_syntax (a family leaf) may be older"
+    leaves = dict(together)
+    leaves.update({"ccitt": "NEW", "jbig2": "NEW", "jpeg2000": "abc123"})
+    assert family_problems(leaves, folio_deps) == [], "ccitt / jbig2 / jpeg2000 release on their own"
+    assert not set(["ccitt", "jbig2", "jpeg", "jpeg2000"]) & set(p for fam in FAMILIES for p in fam)
     e = [("q 0.1.0 p 0.1.0", "m1"), ("r 0.2.0 p 0.1.0", "m2")]
     notes, fails, stale = classify_edges(e, {"q 0.1.0 p 0.1.0"})
     assert notes == ["m1"] and fails == ["m2"] and stale == [], "known edge noted, new edge fails"

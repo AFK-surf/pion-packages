@@ -6512,3 +6512,52 @@ Endpoint dispatch removes redundant
 map lookups and skips byte comparisons on identical path objects. Public events and queued outputs
 retain their ownership. Mesh sizes temporary arrays up front and only rebuilds expired route lists
 when an entry expires. Probe forwarding remains the largest managed allocation site.
+
+## Folio image decoders: `ccitt` / `jbig2` / `jpeg2000` v0.1.0
+
+Linux x86-64 (AMD Ryzen 7 PRO 8845HS, shared host, load average 6–10 during the runs), `pionc` 974cc45155 `--release`,
+Rust 1.100.1 `--release`, Node 24.22.1. Every timing below comes from `scripts/bench_compare.py` (one or two warmups,
+strictly interleaved rounds) and its stdout SHA-256 matched across all implementations and rounds. Where a decoder
+writes its output to a file, a wrapper prints the decoder's stdout followed by the SHA-256 of the decoded bytes, so
+the checked stdout covers every output byte.
+
+Correctness against the pinned Rust oracles on the full upstream suites (`hayro-v0.9.0` fixtures):
+
+| Package | Oracle | Cases | Result |
+| --- | --- | ---: | --- |
+| `jpeg2000` | `hayro-jpeg2000 =0.5.0`, wasm32-wasip1 `+simd128` under Node (`bench/compare.py`) | 224 (208 streams + 16 non-default settings) | 224 / 224, 5,172,196 bytes identical |
+| `jbig2` | `hayro-jbig2 =0.4.0` native (`bench/compare.py`) | 184 | 183 byte-exact + 1 decoder-tolerance check, 0 failures, 401,109 bytes |
+| `ccitt` | hayro-ccitt 0.5.0 vectors in `upstream_test.pion` | 55 upstream tests | all pass |
+
+`jpeg2000` on two 2048 × 1536 RGB codestreams written by Pillow 13.0.0 (OpenJPEG) from one seeded synthetic image
+(sinusoidal gradients plus ±12 noise): `irreversible=False` (lossless 5/3, 6,132,741 bytes) and `irreversible=True`
+at rate 20 (lossy 9/7, 471,820 bytes). One decode per process, output written to a temporary file and hashed.
+`pion_main` is the decoder before this release's thread-safety change (main e35a77ed).
+
+| Input | Decoder | Median (ms) | Min (ms) | p95 (ms) | Peak RSS | Pion vs it |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| lossless 5/3 | Pion | 1634.589 | 1252.416 | 1710.878 | 57.35 MiB | 1.00x |
+| | Pion (main) | 1584.680 | 1224.649 | 1741.332 | 57.33 MiB | 0.97x |
+| | Rust native | **855.940** | 699.921 | 1004.298 | 81.04 MiB | 0.52x |
+| | Rust wasm32 (Node) | 1193.874 | 840.773 | 1295.196 | 148.69 MiB | 0.73x |
+| lossy 9/7 | Pion | 188.814 | 172.170 | 231.307 | 53.38 MiB | 1.00x |
+| | Pion (main) | **184.338** | 171.948 | 226.537 | 51.96 MiB | 0.98x |
+| | Rust wasm32 (Node) | 272.633 | 217.461 | 342.248 | 144.12 MiB | **1.44x** |
+
+Pion trails native Rust by 1.91x on the lossless stream and is 1.37x slower than the Rust wasm32 build there; on the
+lossy stream it is 1.44x faster than the Rust wasm32 build. Rust native is left out of the lossy row: its 9/7
+samples differ from the wasm32 canonical output (`fearless_simd` takes a different float path natively), so its
+stdout hash does not match. Before / after this release, decoding in one process (bench driver repeat argument,
+output discarded): lossy × 10 1784.676 vs 1787.682 ms median (11 rounds), lossless × 3 3895.443 vs 3928.745 ms; a
+separate 21-round one-decode run gave 174.753 vs 178.346 ms. The thread-safety change is within noise.
+
+`ccitt` and `jbig2` (Pion vs the Rust release build of the same hayro crate, 9 rounds):
+
+| Workload | Pion median / min / p95 (ms) | Rust median / min / p95 (ms) | Peak RSS Pion / Rust | Pion vs Rust |
+| --- | ---: | ---: | ---: | ---: |
+| `ccitt` upstream `codes_g4.bin` 5,200 × 400 Group 4, 200 decodes | 15.626 / 14.201 / 18.173 | **10.328** / 9.326 / 14.084 | 3.57 / 2.84 MiB | 0.66x |
+| `jbig2` upstream `huffman_many_symbols.jbig2` (12,780 bytes) | 22.219 / 19.745 / 24.145 | **21.250** / 20.408 / 23.432 | 20.42 / 13.52 MiB | 0.96x |
+
+Earlier single-core-pinned figures, including two `ccitt` PDF images (0.97x and 0.80x), are in
+`packages/ccitt/README.md` and `packages/jbig2/README.md`. All three packages publish with zero `@pion-mut-global`
+lines in their `.pionsig` and pass an 8-thread `thread_smoke` (`wrong=0`).
