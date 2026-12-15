@@ -130,7 +130,15 @@ Hosts that name paths call `receive_with_meta(datagram, path, ecn, now_ms)` and 
   validates the address with PATH_CHALLENGE, and limits sending there to 3× until it does
   (`PathMigrated`, `PathValidated`). A changed destination CID switches to a fresh peer CID
   too; a NAT rebinding keeps both. When validation times out it returns to the last validated
-  path (`PathFailed`), so a spoofed source address cannot capture the connection.
+  path (`PathFailed`) and restarts congestion control, so a spoofed source address cannot
+  capture the connection.
+- When only the peer's port changed (a NAT rebinding: same local address, same destination CID
+  and a remote of the same IP address) the server keeps its congestion window and RTT estimate,
+  as RFC 9000 §9.4 allows, and still validates the new port with PATH_CHALLENGE under the 3×
+  limit. A remote of 6 or 18 bytes is read as an IPv4 or IPv6 address followed by a 2-byte port
+  (the same convention that binds NEW_TOKEN tokens to the address); remotes of any other length,
+  a new IP address, a new local address, a changed destination CID (on any path) and every client
+  migration restart congestion control and RTT estimation.
 - A client probes a path with `probe_path(path, now_ms)` and moves with
   `migrate_path(path, now_ms)`; both use an unused peer connection ID and retire the old one
   (`WouldBlock` without a spare ID, `InvalidState` when the server sent
@@ -241,7 +249,12 @@ switch, and a key update with two paths. `multipath_hardening_test.pion` (11 tes
 adversarial regressions: forged packets on new paths (no path, no reply, no 60× amplification),
 3× anti-amplification on paths the peer opens, forged packets that must not keep a dead path
 alive, PTO probes on a backup path, per-path CID retirement, key update across paths,
-path-bound address reports, NAT traversal round limits and more than 64 path IDs. 172 tests in all.
+path-bound address reports, NAT traversal round limits and more than 64 path IDs.
+`migration_test.pion` checks which rebindings keep congestion and RTT state (IPv4 and IPv6 port
+changes) and which restart it (a new IP, a new CID on path 0 or on a multipath path, a new local
+address, opaque remotes of other lengths), consecutive rebindings that fall back, a spoofed port
+on the client's IP, and a DATAGRAM echo on a 200 µs virtual-clock loopback that rebinds halfway
+without stalling. 194 tests in all.
 
 Three independent QUIC implementations serve as interoperability peers over real
 localhost UDP on Linux, with `pionc` on PATH:
@@ -284,6 +297,22 @@ of (RC operations are a fifth to a third of the top-of-stack samples of the pack
 results are in [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same workloads against 0.3.1 and
 noq-proto; multipath adds no measurable cost to single-path connections) and
 [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).
+
+## Changes in 0.3.7
+
+No API change; extract-lean output identical to 0.3.6. Requires `crypto_accel` 0.1.11.
+
+- A server that follows a NAT rebinding which changed only the peer's port (same local address,
+  same destination CID, a 6- or 18-byte remote with the same IPv4 or IPv6 address) keeps its
+  congestion window and RTT estimate (RFC 9000 §9.4) instead of restarting at a 12,000-byte
+  window and a 333 ms RTT. The new port is still validated with PATH_CHALLENGE under the 3×
+  anti-amplification limit, and a failed validation still returns to the last validated path and
+  restarts congestion control. On a 200 µs virtual-clock loopback, 2,000 1,000-byte DATAGRAM
+  echoes with 16 outstanding and a port rebinding halfway took 48,169 µs with a 22,955 µs stall
+  (at the initial 333 ms RTT and 12,000-byte window the server's pacer held the first packets on
+  the new port for 22,955 µs); they now take 25,026 µs, the same as without the rebinding, with
+  no gap between echoes above 174 µs (`migration_test.pion`). A new destination CID on any path,
+  multipath paths included, still restarts congestion control.
 
 ## Changes in 0.3.6
 
