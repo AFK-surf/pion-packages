@@ -16,6 +16,8 @@ The page renderer draws image XObjects and inline images, image masks, transpare
 masks. It supports the sixteen PDF blend modes, shading types 1–7, and tiling patterns. Downscaled JPEG 2000
 images use the wavelet resolution appropriate for the device transform.
 
-Pages with visible text report it as unsupported while glyph painting is pending. The frozen-corpus page and
-intermediate image comparisons against Hayro can be reproduced with
+Text is painted from the glyph outlines of [folio_font](../folio_font) (embedded programs, the standard 14 fonts of
+[folio_std14](../folio_std14)) and from the glyph procedures of Type 3 fonts; a visible glyph without a font program
+is reported as `text-font-program`. The frozen-corpus page and intermediate image comparisons against Hayro can be
+reproduced with
 [`w2_review.py`](../folio/bench/w2_review.py).
