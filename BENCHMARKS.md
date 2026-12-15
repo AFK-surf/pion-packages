@@ -7696,3 +7696,34 @@ Measured on Linux x86_64 with `pionc` (`974cc451`) and `rustc 1.100.0` (`--relea
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | 10 math layouts × 500 → SVG (5,000 renders) | 51.385 / 36.226 / 59.356 | 41.563 / 39.818 / 47.898 | 10,276.95 / 8,312.61 | 2.19 / 2.12 | **1.24x** | `f962baa145ad3d55bda25d5e11e337a3ae8df9c13b3c07b47ad9c3dac84b2449` |
 | End-to-end Pion `tex_to_svg` (10 formulas × 500) | — | 97.093 / 80.999 / 103.805 | — / 19,418.66 | — / 2.11 | — | `f244d43f89822768658ce39cd176119f30601485799bb299e07dbde96dc68a24` |
+
+### `katex_fonts`
+
+Linux x86-64 with Pion `d73fd5ed`, GCC 14.2.0 and Binaryen `wasm-opt` 123.
+The release programs sum the byte lengths returned by their direct getters.
+The probe checks all 20 original TTFs for exact presence or absence in ELF
+`.rodata` and in initialized Wasm linear memory.
+
+| Getters called | TTF bytes | Stripped ELF bytes | ELF `.rodata` bytes | `.rodata` Δ vs control | Wasm32 bytes | Wasm32 Δ vs control |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| None (control) | 0 | 18,840 | 960 | 0 | 5,005 | 0 |
+| Main Regular | 68,880 | 88,536 | 69,856 | +68,896 | 75,687 | +70,682 |
+| 13 `texmath` core faces | 428,700 | 453,752 | 429,728 | +428,768 | 435,659 | +430,654 |
+| All 20 faces | 643,384 | 671,224 | 644,448 | +643,488 | 650,581 | +645,576 |
+
+Calling one getter removes the other 19 fonts. Compared with the all-face
+build, `.rodata` falls by 574,592 bytes (89.2%) and Wasm32 falls by
+574,894 bytes (88.4%).
+
+The Native release lookup microbenchmark runs one warmup and five measured
+rounds of 2,100,000 lookups. Each cycle traverses the 20 exact names and one
+miss, accumulating the returned font lengths plus one per miss. The checksum
+was `64338500000` in every round.
+
+| Workload | Min (ms) | Median (ms) | P95 (ms, nearest rank) | Median ns/lookup |
+| --- | ---: | ---: | ---: | ---: |
+| `face_by_name`, 20 hits + 1 miss | 37.146 | 37.795 | 38.037 | 18.00 |
+
+Reproduce with [the size probe](packages/katex_fonts/tools/measure_sizes.py).
+For lookup timings, build `packages/katex_fonts/bench` with
+`pionc build --release` and run the executable.
