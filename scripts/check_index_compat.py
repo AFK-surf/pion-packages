@@ -227,13 +227,17 @@ def analyze(index, tags, show, resolve):
             missing.append(entry["tag"])
         manifest = show(ref, "packages/%s/pion.toml" % q)
         if manifest is None:
+            fails.append("%s: packages/%s/pion.toml missing at %s" % (q, q, ref))
             continue
         deps_of[q] = path_deps(manifest)
         for p in deps_of[q]:
             if p not in index:
                 continue
             dep = show(ref, "packages/%s/pion.toml" % p)
-            against = toml_value(dep, "version") if dep else None
+            if dep is None:
+                fails.append("%s: dependency packages/%s/pion.toml missing at %s" % (q, p, ref))
+                continue
+            against = toml_value(dep, "version")
             served = index[p].get("version")
             if against and not compatible(against, served):
                 edges.append(("%s %s %s %s" % (q, qv, p, against),
@@ -350,6 +354,15 @@ def self_test():
     idx["folio_text"] = {"name": "folio_text", "version": "0.1.1", "rev": "dead"}
     _, _, _, _, fails = analyze(idx, {"folio_font-v0.1.0"}, show, resolve)
     assert any("does not resolve" in f for f in fails), fails
+    idx["folio_text"] = {"name": "folio_text", "version": "0.1.1", "rev": "aaaa"}
+    del files[("aaaa", "packages/folio_text/pion.toml")]
+    _, _, _, _, fails = analyze(idx, {"folio_font-v0.1.0"}, show, resolve)
+    assert fails == ["folio_text: packages/folio_text/pion.toml missing at aaaa"], fails
+    files[("aaaa", "packages/folio_text/pion.toml")] = commented
+    del files[("aaaa", "packages/folio_syntax/pion.toml")]
+    _, _, _, _, fails = analyze(idx, {"folio_font-v0.1.0"}, show, resolve)
+    assert "folio_syntax: packages/folio_syntax/pion.toml missing at aaaa" in fails, fails
+    assert "folio_text: dependency packages/folio_syntax/pion.toml missing at aaaa" in fails, fails
     e = [("q 0.1.0 p 0.1.0", "m1"), ("r 0.2.0 p 0.1.0", "m2")]
     notes, fails, stale = classify_edges(e, {"q 0.1.0 p 0.1.0"})
     assert notes == ["m1"] and fails == ["m2"] and stale == [], "known edge noted, new edge fails"
