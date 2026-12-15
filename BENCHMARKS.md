@@ -4936,6 +4936,61 @@ Cross-check on a GitHub-hosted `ubuntu-latest` runner (`AMD EPYC 7763`, GNU time
 
 Pion's RSS matches across the two hosts. Go's packet-protection RSS does not: 103.3 MiB on the 16-thread host against 8.3 MiB on the runner.
 
+## QUIC v0.3.6
+
+Run 2026-12-15 on an otherwise idle Colab VM (Intel Xeon @ 2.00 GHz, 2 vCPUs, load average 0.34 at
+the start); Pion `974cc451`, `--release`, binaries built on Debian 13 (GCC 14.2). Old (`7f978bc5`:
+`quic` 0.3.5, `crypto_accel` 0.1.11) and new bench drivers (the same driver source on both sides)
+alternate AB / BA, 1 warmup and 10 rounds per workload; stdout SHA-256 identical between old and
+new in every round. Times are wall-clock; CPU is the process's user + system time.
+
+| Workload | old median / min / p95 ms | new median / min / p95 ms | Δ median | CPU median ms (old / new) | peak RSS MiB |
+|---|---|---|---|---|---|
+| `datagram 50000 1000` | 232.30 / 219.22 / 442.66 | 226.59 / 220.66 / 456.77 | −2.5 % | 231.43 / 226.22 | 13.12 / 13.12 |
+| `bulk 67108864 1200` | 189.69 / 185.47 / 211.32 | 187.67 / 182.68 / 202.00 | −1.1 % | 189.14 / 187.25 | 17.02 / 17.02 |
+| `handshake 1000` | 625.75 / 607.88 / 1035.83 | 622.93 / 604.69 / 1007.45 | −0.4 % | 625.02 / 622.16 | 13.14 / 13.14 |
+| `datagram_clock 10000 1000 100` | 73.29 / 72.08 / 77.50 | 73.28 / 72.55 / 86.54 | 0.0 % | 71.78 / 71.78 | 44.50 / 44.50 |
+| `datagram_clock 10000 1000 0` | 70.22 / 69.15 / 75.62 | 70.49 / 69.48 / 83.75 | +0.4 % | 69.77 / 70.10 | 44.38 / 44.38 |
+| `datagram_loops 10000 1000 100` (host wall clock) | 110.96 / 70.42 / 146.36 | 116.85 / 68.84 / 119.83 | +5.3 % | 107.09 / 112.85 | 44.50 / 44.38 |
+
+Hashes: `346feefa…` DATAGRAM 50000, `4948d6ad…` stream, `70a320c5…` handshake, `2247d3c8…` both
+`datagram_clock` rows. The two `datagram_clock` rows run the 64-window echo of 10,000 DATAGRAMs on
+the host clock with a 1 ms-tick event loop (timers rounded up to whole milliseconds, arrivals
+delivered at once) and 100 µs / 0 µs one-way delay: old and new slept a median of 1 ms and 0 ms
+in all, so this single-loop harness, where the peer's in-flight packets always wake the loop
+before a pacing deadline, does not reproduce the 1 ms sleeps the 0.3.5 pacer causes in a client
+event loop of its own; the peak RSS of these rows includes the harness's link queues.
+
+`datagram_loops 10000 1000 100` puts client and server in event loops of their own on a virtual
+clock (100 µs one-way delay, timers rounded up to 1 ms, processing free): deterministic, the
+10,000 echoes take 80.6 ms of virtual time with 0.3.5 and 71.8 ms with 0.3.6 (−10.9 %), with no
+timer wakeup on either side: the old pacer's 1–5 µs holds after 25 packets were released by the
+next arriving packet, a round-trip later. That result is the virtual time the program prints, not a wall-clock measurement;
+the last table row is the same program's host wall-clock time in the same 10 alternating rounds
+(identical stdout), where it is simulation cost only: both sides ran about 70 ms in rounds 0–3 and
+about 117 ms in rounds 4–9 (the VM slowed for both alike), so the +5.3 % median and the CPU
+medians reflect that shift, not the pacer.
+
+Exact counts (`--profile=rc`, whole run divided by the operations; client and server together):
+
+| | 0.3.5 | 0.3.6 | Δ |
+|---|---:|---:|---:|
+| RC operations per handshake (`handshake 200`) | 12,728.1 | 10,720.0 | −15.8 % |
+| in `PacketKeys::wipe` | 1,088.0 | 640.0 | −41.2 % |
+| in `wipe_bytes` | 576.0 | 0.0 | −100 % |
+| in HKDF-Expand (`hkdf_sha256_expand_accel`) | 912.0 | 240.0 | −73.7 % |
+| in `KeyDirection::wipe` | 362.0 | 234.0 | −35.4 % |
+| objects destroyed per handshake | 2,649.6 | 2,649.6 | 0 |
+| RC operations per DATAGRAM echo (`datagram 10000 1000`) | 311.94 | 310.65 | −0.4 % |
+| objects destroyed per echo | 22.92 | 22.92 | 0 |
+
+- The `mut Bytes` argument of `wipe_bytes` retains and releases the buffer and writes it back into
+  its field or local; the new `zero_bytes` writes through the shared buffer (no RC operation). What
+  is left in `PacketKeys::wipe` is the `let mut` copy each key engine needs for its `mut self`
+  `wipe` in `crypto_accel` and the empty buffers assigned to the wiped fields.
+- The echo path is unchanged but for `flush_path` no longer calling `make_packet_raw` for retired
+  levels; its remaining RC operations are the ones listed for 0.3.5 below.
+
 ## QUIC v0.3.5 / `crypto_accel` v0.1.10
 
 Run 2026-12-15 on an otherwise idle Colab VM (Intel Xeon @ 2.20 GHz, 12 vCPUs, load average 0.74
