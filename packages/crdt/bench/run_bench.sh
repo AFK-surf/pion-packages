@@ -1,30 +1,30 @@
 #!/bin/sh
 # Head-to-head benchmark runner for packages/crdt (Pion Native vs Node.js official yjs).
-# All build artifacts and Node dependencies are placed in /tmp to keep the git worktree clean.
+# Build artifacts and Node dependencies live outside the worktree.
 set -eu
 
 BENCH_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(CDPATH= cd -- "$BENCH_DIR/../../.." && pwd)
-OUT_DIR="/tmp/pion-crdt-bench"
+OUT_DIR=${CRDT_BENCH_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/pion-crdt-bench.XXXXXX")}
 BIN_DIR="$OUT_DIR/bin"
 NODE_DIR="$OUT_DIR/node"
+PIONC=${PIONC:-pionc}
+YJS_VERSION=13.6.33
 
 mkdir -p "$BIN_DIR" "$NODE_DIR"
 
-if [ ! -d "$NODE_DIR/node_modules/yjs" ]; then
-  if [ -d "/tmp/crdt-node/node_modules/yjs" ]; then
-    ln -sfn /tmp/crdt-node/node_modules "$NODE_DIR/node_modules"
-  else
-    echo "==> Installing official yjs into $NODE_DIR"
-    (cd "$NODE_DIR" && npm init -y >/dev/null 2>&1 && npm install yjs >/dev/null 2>&1)
+if [ -z "${YJS_MODULE:-}" ]; then
+  YJS_MODULE="$NODE_DIR/node_modules/yjs"
+  if [ ! -f "$YJS_MODULE/package.json" ] || [ "$(node -p "require('$YJS_MODULE/package.json').version")" != "$YJS_VERSION" ]; then
+    npm install --prefix "$NODE_DIR" --no-audit --no-fund "yjs@$YJS_VERSION"
   fi
 fi
-
-export YJS_MODULE="$NODE_DIR/node_modules/yjs"
+export YJS_MODULE
 
 echo "==> Building Pion Native benchmarks (--release)"
-pionc build --release -o "$BIN_DIR/pion_text" "$BENCH_DIR/pion_text"
-pionc build --release -o "$BIN_DIR/pion_sync" "$BENCH_DIR/pion_sync"
+"$PIONC" build --release -o "$BIN_DIR/pion_text" "$BENCH_DIR/pion_text"
+"$PIONC" build --release -o "$BIN_DIR/pion_sync" "$BENCH_DIR/pion_sync"
+"$PIONC" build --release -o "$BIN_DIR/pion_undo" "$BENCH_DIR/pion_undo"
 
 echo ""
 echo "=== WORKLOAD 1: Sequential + Random Text Edits (20,000 ops x 10 iters) + v1 Encode/Decode ==="
@@ -45,3 +45,12 @@ python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --baseline node_yjs \
   --warmup 1 --rounds 5 --ops 100000 \
   --md-out "$OUT_DIR/concurrent_sync.md" --json-out "$OUT_DIR/concurrent_sync.json"
+
+echo "=== WORKLOAD 3: Transactional text undo and redo (256 x 64 undo/redo pairs) ==="
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "CRDT: Transactional Text Undo and Redo" \
+  --impl "pion=$BIN_DIR/pion_undo" \
+  --impl "node_yjs=node $BENCH_DIR/bench_node_undo.mjs" \
+  --baseline node_yjs \
+  --warmup 1 --rounds 5 --ops 32768 \
+  --md-out "$OUT_DIR/undo.md" --json-out "$OUT_DIR/undo.json"

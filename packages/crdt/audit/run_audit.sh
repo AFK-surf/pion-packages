@@ -18,6 +18,7 @@ SECTIONS=${SECTIONS:-"tests fuzz yrs malformed size bench"}
 SEEDS=${SEEDS:-60}
 ROUNDS=${ROUNDS:-5}
 YJS_VERSION=13.6.33
+PIONC=${PIONC:-pionc}
 YOCTO_REV=$(awk -F'"' '/^[[:space:]]*y-octo[[:space:]]*=/{for(i=1;i<=NF;i++) if($i ~ /rev[[:space:]]*=/) {print $(i+1); exit}}' "$AUDIT_DIR/rust/Cargo.toml")
 if [ -z "$YOCTO_REV" ]; then
   echo "failed to parse y-octo rev from $AUDIT_DIR/rust/Cargo.toml" >&2
@@ -41,13 +42,13 @@ SUMMARY="$AUDIT_OUT/summary.txt"
 say() { echo "$*" | tee -a "$SUMMARY"; }
 has() { case " $SECTIONS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
-say "== setup ($(uname -sm), node $(node --version), $(pionc --version), $(cargo --version))"
+say "== setup ($(uname -sm), node $(node --version), $("$PIONC" --version), $(cargo --version))"
 if [ ! -d "$YJS_MODULE" ] || ! grep -q "\"version\": \"$YJS_VERSION\"" "$YJS_MODULE/package.json"; then
   (cd "$AUDIT_CACHE" && { [ -f package.json ] || npm init -y >/dev/null; } && npm install "yjs@$YJS_VERSION" >/dev/null 2>&1) || { say "npm install yjs failed"; exit 1; }
 fi
 say "yjs $(node -p "require('$YJS_MODULE/package.json').version")"
-pionc build --release -o "$HARNESS" "$AUDIT_DIR/harness" || exit 1
-pionc build --release -o "$PBENCH" "$AUDIT_DIR/bench/pion_bench" || exit 1
+"$PIONC" build --release -o "$HARNESS" "$AUDIT_DIR/harness" || exit 1
+"$PIONC" build --release -o "$PBENCH" "$AUDIT_DIR/bench/pion_bench" || exit 1
 (cd "$AUDIT_DIR/rust" && cargo build --release --locked --bins >"$AUDIT_OUT/cargo-rust.log" 2>&1) || { tail -30 "$AUDIT_OUT/cargo-rust.log"; exit 1; }
 tail -1 "$AUDIT_OUT/cargo-rust.log"
 YOCTO_DIR="$AUDIT_CACHE/y-octo"
@@ -83,7 +84,7 @@ fi
 if has tests; then
   say ""
   say "== [1] pionc test packages/crdt/audit (each FAIL = evidence; control_* must PASS)"
-  pionc test --json -p crdt_redteam_audit "$AUDIT_DIR" 2>"$AUDIT_OUT/tests.stderr" >"$AUDIT_OUT/tests.json"
+  "$PIONC" test --json -p crdt_redteam_audit "$AUDIT_DIR" 2>"$AUDIT_OUT/tests.stderr" >"$AUDIT_OUT/tests.json"
   python3 - "$AUDIT_OUT/tests.json" "$AUDIT_OUT/tests.stderr" <<'EOF' | tee -a "$SUMMARY"
 import json, sys
 j = json.load(open(sys.argv[1]))
