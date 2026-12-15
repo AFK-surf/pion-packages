@@ -7,7 +7,7 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no C/FFI bindin
 ## Features
 
 - **RFC 1951 Raw DEFLATE (`src/inflate.pion`, `src/deflate.pion`, `src/huffman.pion`)**:
-  - **Decompressor (`deflate_decompress`, `deflate_decompress_with_limit`)**:
+  - **Decompressor (`deflate_decompress`, `deflate_decompress_with_limit`, and `deflate_decompress_with_limit_consumed`, which also returns how many input bytes the stream took, so a caller framing each stream exactly can refuse bytes past its end)**:
     - Supports all three block types: Stored (`BTYPE=00`), Fixed Huffman (`BTYPE=01`), and Dynamic Huffman (`BTYPE=10`).
     - 64-bit bit buffer (`UInt64`) with sequential 32-bit refills, **10-bit primary + secondary packed Huffman LUTs**, split fast/slow Huffman decode loops (immutable `out` in `inflate_huffman_fast`, single exit point, zero per-symbol EOF/bounds/`Result` overhead, literal-to-match LUT fall-through), safe `ISIZE` trailer pre-allocation hint for single-member gzip streams, zero-loop Stored block slicing (`Bytes::slice` + balanced pairwise `Bytes::concat`), fast RLE `dist == 1` fill, and 8-byte unrolled `dist >= 8` back-reference copies.
     - Handles overlapping RLE copies (`dist < len`), full 32 KiB sliding window (`dist == 32768`), and preset dictionary history (for zlib `FDICT`).

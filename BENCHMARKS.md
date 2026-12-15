@@ -5312,6 +5312,55 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41, self-
 
 Notes: `dmath::parse_double` (`0.04x`) trails glibc `strtod` due to its pure-Pion big-integer fallback path, and `dmath` transcendental math (`0.37x` vs C `libm -O2`) trades throughput for cross-platform bit-exact Native/Wasm32 determinism.
 
+## Updater v0.3.0 (SA-IS + bsdiff delta encoder)
+
+0.3.0 replaces the encoder's exact-match search (a 16,384-slot 4-byte hash, matches of 32 bytes or more) with
+bsdiff over an SA-IS suffix array, after whole-file and same-block passes (see `packages/updater/README.md`).
+Measured on one Google Colab VM (12 vCPU Xeon @ 2.20 GHz, 52 GB), Pion `974cc451` `--release`, two strictly
+alternating rounds of 0.2.0, 0.3.0 and the reference per input (sizes identical in both rounds; times are round 1 /
+round 2); the variant rows (other chunk size, no `file_sizes`) ran once after them. Each Pion run reads the old
+tree (regular files in UTF-8 byte order, laid end to end), encodes with `files` and `file_sizes`, applies the
+delta back with `apply_delta_bytes` and writes it, as an updater CLI does. The reference is a C encoder (SA-IS +
+the same passes + bsdiff, zlib level 6, 1 MiB chunks, `-O3`, deflating on a second thread), driven from Node.js,
+its verify included. Peak RSS: the whole process tree, sampled every 20 ms.
+
+Inputs (not in the tree): *real*, two consecutive Linux x64 builds of a 260 MB desktop application (old: the
+installed tree, 29 files, 260,142,516 B; new: the next build's raw tar, 260,485,120 B); *synth*, 130 MB of
+machine ELF bytes with a rebuilt main binary (4-byte displacements shifted in 6% of its pages, a recompiled
+1.2 MB region, 0.8 MB inserted, 0.5 MB deleted, 300 small edits) and 240 small resource files changed, added or
+removed.
+
+| Input | Encoder | Delta | Records | Wall (encode + apply back) | Encode | Peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| real | 0.2.0, 64 KiB chunks | 102,298,889 B (97.56 MiB) | 47 | 29.67 / 29.93 s | 19.83 / 20.03 s | 1,466 MB |
+| real | 0.2.0, 1 MiB chunks | 99,440,934 B (94.83 MiB) | 47 | 29.75 s | 19.94 s | 1,455 MB |
+| real | **0.3.0, 1 MiB chunks** | **3,596,779 B (3.43 MiB)** | 76,587 | 30.84 / 31.62 s | 22.14 / 22.90 s | **1,047 MB** |
+| real | 0.3.0, 64 KiB chunks | 3,695,993 B (3.52 MiB) | 76,587 | 32.29 s | 23.50 s | 1,047 MB |
+| real | 0.3.0, no `file_sizes` | 3,596,786 B (3.43 MiB) | 76,589 | 31.76 s | 23.05 s | 1,047 MB |
+| real | C reference | 3,528,699 B (3.37 MiB) | 76,587 | 15.09 / 16.22 s | — | 1,452 MB |
+| synth | 0.2.0, 64 KiB chunks | 43,316,725 B (41.31 MiB) | 155 | 13.82 / 13.81 s | 9.03 / 9.02 s | 737 MB |
+| synth | 0.2.0, 1 MiB chunks | 41,157,072 B (39.25 MiB) | 155 | 13.80 s | 9.03 s | 719 MB |
+| synth | **0.3.0, 1 MiB chunks** | **1,324,674 B (1.26 MiB)** | 11,866 | 11.32 / 11.40 s | 6.97 / 7.04 s | **515 MB** |
+| synth | 0.3.0, 64 KiB chunks | 1,373,753 B (1.31 MiB) | 11,866 | 11.49 s | 7.14 s | 516 MB |
+| synth | 0.3.0, no `file_sizes` | 1,326,628 B (1.27 MiB) | 12,123 | 11.22 s | 6.89 s | 515 MB |
+| synth | C reference | 1,302,037 B (1.24 MiB) | 11,866 | 3.74 / 3.72 s | — | 692 MB |
+
+- At the same 1 MiB chunks 0.3.0 makes a delta 27.65× (real: 99,440,934 → 3,596,779 B) and 31.07× (synth:
+  41,157,072 → 1,324,674 B) smaller than 0.2.0 (28.44× / 32.70× against 0.2.0's default 64 KiB chunks), and
+  1.019× (real) / 1.017× (synth) the C reference's size. The uncompressed record streams are byte-identical to the
+  reference's (real: 262,323,208 B, synth: 130,711,664 B, same SHA-256), so the ~2% left is `flate` level 6 against
+  zlib level 6 on the same bytes.
+- 0.2.0 copied 0.29% (real) / 0.45% (synth) of the new bytes from old; 0.3.0 copies 99.78% / 99.30% as `new - old`
+  differences, 1.1% / 0.48% of them nonzero (relocated pointers and offsets).
+- Lagging: end to end 0.3.0 takes 2.0× (real) and 3.0× (synth) the C reference's wall time; its encode alone takes
+  1.47× / 1.86× of the reference's whole run (read, encode, verify), and the apply-back adds 7.8 s / 3.9 s.
+  Peak RSS is 0.72× / 0.74× the reference's: the suffix array is built in place in one `Int` array (4 bytes per
+  sorted old byte) where the reference allocates its LMS, name and order arrays beside it.
+- All deltas of 0.3.0 (both chunk sizes, with and without `file_sizes`) and of the reference apply byte for byte
+  through the C `SFDELTA1` applier, a JavaScript applier and `apply_delta_bytes`; a changed or missing old file
+  and 8 kinds of patch tampering (payload, magic, old SHA-256, made size, unsafe path, truncation, trailing byte) are
+  refused by all three (43/43 per input; a crash, timeout or missing input counts as a failure, not a refusal).
+
 ## Updater v0.2.0 (`std/json` migration)
 
 0.2.0 moves `updater` from this repository's `json` package to the standard library `std/json` (see `packages/updater/README.md`). Same Google Colab VM and Pion `974cc451` build as `mainline_dht` 0.1.1 above; 0.1.4 and 0.2.0 measured in the same strictly interleaved rounds (`scripts/bench_compare.py`, two warmups, 21 rounds), SHA-256-identical stdout. The JSON path workload is a bench of its own (not in the tree): 20,000 × (`parse_release_feed` of a 640-byte feed + `machine_from_json_string` + `machine_to_json_string` of the 33-key WAL), the same source built against both versions.
