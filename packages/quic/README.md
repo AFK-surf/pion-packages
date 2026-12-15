@@ -261,7 +261,7 @@ path-bound address reports, NAT traversal round limits and more than 64 path IDs
 changes) and which restart it (a new IP, a new CID on path 0 or on a multipath path, a new local
 address, opaque remotes of other lengths), consecutive rebindings that fall back, a spoofed port
 on the client's IP, and a DATAGRAM echo on a 200 µs virtual-clock loopback that rebinds halfway
-without stalling. 194 tests in all.
+without stalling. 213 tests in all.
 
 Three independent QUIC implementations serve as interoperability peers over real
 localhost UDP on Linux, with `pionc` on PATH:
@@ -305,13 +305,22 @@ results are in [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same
 noq-proto; multipath adds no measurable cost to single-path connections) and
 [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).
 
+## Changes in 0.3.12
+
+STREAM chunks keep their ID, offset and FIN flag alongside the payload slice.
+Each path reuses sent packet records in a ring. Resetting a stream also cancels
+outstanding chunks on inactive paths. The endpoint checks the last matched
+multipath CID first and delivers through the same connection lookup.
+Nonce, SipHash and varint operations use fixed-width loads or stores.
+See the [measurements](BENCHMARKS.md#quic-v0312).
+
 ## Changes in 0.3.11
 
 1-RTT STREAM and single-range ACK and PATH_ACK frames take a direct receive
 path. Recovery updates RTT in place and sends one `Writable` notification per
 ACK batch that returns stream credit. On notification, resume writing until
 the stream blocks or the application runs out of data. Empty sends skip
-header preparation. See the [measurements](BENCHMARKS.md).
+header preparation. See the [measurements](BENCHMARKS.md#quic-v0311).
 
 ## Changes in 0.3.10
 
