@@ -4880,6 +4880,70 @@ Cross-check on a GitHub-hosted `ubuntu-latest` runner (`AMD EPYC 7763`, GNU time
 
 Pion's RSS matches across the two hosts. Go's packet-protection RSS does not: 103.3 MiB on the 16-thread host against 8.3 MiB on the runner.
 
+## QUIC v0.3.5 / `crypto_accel` v0.1.10
+
+Run 2026-12-15 on an otherwise idle Colab VM (Intel Xeon @ 2.20 GHz, 12 vCPUs, load average 0.74
+at the start and 1.28–1.40 during the runs), every process pinned to core 1 (`taskset -c 1`); Pion
+`974cc451` bootstrapped from the seed on the VM, `--release`, GCC 13.3. Old (`20def086`: `quic`
+0.3.4, `crypto_accel` 0.1.9) and new bench drivers alternate strictly through
+`scripts/bench_compare.py`, 1 warmup and 9 rounds per workload; stdout SHA-256 identical between
+old and new in every round. No Rust rows: this release changes only the Pion side (the noq-proto
+baselines are in the sections below).
+
+| Workload | old median / min / p95 ms | new median / min / p95 ms | Δ median | speedup | peak RSS (MiB, old / new) |
+|---|---|---|---|---|---|
+| `datagram 20000 1000` | 154.6 / 152.6 / 164.6 | 118.0 / 115.4 / 122.2 | −23.7 % | 1.31× | 3.38 / 3.38 |
+| `datagram 50000 1000` | 376.5 / 374.0 / 382.8 | 282.7 / 281.6 / 286.1 | −24.9 % | 1.33× | 3.38 / 3.38 |
+| `bulk 67108864 1200` | 307.7 / 298.9 / 309.5 | 243.7 / 238.9 / 248.4 | −20.8 % | 1.26× | 17.00 / 17.02 |
+| `bulk 67108864 1452` | 276.9 / 275.9 / 280.2 | 226.1 / 221.2 / 230.6 | −18.3 % | 1.22× | 15.20 / 15.20 |
+| `handshake 1000` | 688.6 / 685.7 / 694.0 | 681.4 / 679.2 / 687.4 | −1.0 % | 1.01× | 3.00 / 3.00 |
+
+Hashes: `dbc1e94a…` DATAGRAM 20000, `346feefa…` DATAGRAM 50000, `4948d6ad…` both stream rows,
+`70a320c5…` handshake.
+
+Exact counts (deterministic). RC calls and `pion_alloc_uninit` calls are counted in the release
+binaries under callgrind (calls into `pion_rc_inc` / `pion_rc_dec`, per echo, `datagram 4000`
+minus `datagram 2000`); heap objects, bytes and RC operations of the `--profile=alloc,rc` build
+are per echo, `datagram 20000` minus `datagram 0`; instructions are callgrind `Ir`.
+
+| DATAGRAM echo, per echo | 0.3.4 | 0.3.5 | Δ |
+|---|---:|---:|---:|
+| instructions (`Ir`) | 54,970 | 43,146 | −21.5 % |
+| RC calls, release binary | 703.7 | 276.2 | −60.7 % |
+| heap allocations, release binary | 27.5 | 22.7 | −17.6 % |
+| heap objects, `--profile=alloc` | 27.61 | 22.76 | −17.6 % |
+| heap bytes, `--profile=alloc` | 1,579.7 | 1,344.1 | −14.9 % |
+| RC operations, `--profile=rc` | 705.7 | 311.2 | −55.9 % |
+| RC calls in `make_packet` → `make_packet_raw` | 106.4 | 48.3 | −54.6 % |
+| RC calls in `seal_packet` | 44.7 | 16.0 | −64.2 % |
+| RC calls in header protection (`mask_ok` + AES block) | 116.0 | 8.0 | −93.1 % |
+| RC calls in packet sealing (`seal_in_place` + AEAD wrapper + header copy) | 66.0 | 4.0 | −93.9 % |
+| RC calls in packet opening (`open_application` + `open_fast` + AEAD wrapper) | 110.0 | 26.0 | −76.4 % |
+| RC calls in `detect_loss` (0.09 calls per echo) | 16.9 | 14.8 | −12.3 % |
+| RC calls in `receive_on` / `receive_protected` | 24.0 / 24.0 | 24.0 / 24.0 | 0 % |
+
+Other workloads (instructions from callgrind; objects and RC operations from `--profile=alloc,rc`
+over the whole run): `bulk 4194304 1200` instructions −17.5 %, `bulk 4194304 1452` −16.3 %;
+`bulk 16777216 1200` heap objects 222,350 → 207,501 (−6.7 %), RC operations 5,899,579 →
+2,556,084 (−56.7 %); `handshake 100` instructions −1.1 %, `handshake 200` heap objects −1.5 %,
+RC operations −12.4 %.
+
+- Most of the RC traffic removed came from `mut Bytes` parameters: with this compiler a call
+  passing a `mut` argument retains and releases that argument and every other heap argument at
+  each layer, and the AEAD and header-protection calls forwarded the packet buffer `mut` through
+  three layers. `Bytes` are written in place without `mut`, so `crypto_accel` 0.1.10 adds
+  `encrypt_block_fast` and `seal_aad_prefix_fast` / `open_aad_prefix_fast` (associated data =
+  `buf[0, off)`, no header copy), and the `quic` packet path drops `mut` where the buffer is only
+  written. Loads of `mut` fields are retained too: the nonce and mask scratch buffers became
+  immutable fields, and the congestion controller and ACK history are loaded once per packet.
+- What remains per echo is mostly API objects (`Transmit`, `QuicEvent`, the queued
+  `Transmission`, `SentPacket`, the copied datagram payload) and field writes of the receive path
+  (`receive_on`, `receive_protected`: unchanged at 24 RC calls each). The AES-GCM kernels are
+  now 45 % of the instructions of an echo (`seal_fused` + `open_fused` + `ghash`).
+- `detect_loss` runs once per ACK (0.09 times per echo here: the in-memory link acknowledges
+  batches); its per-call RC change is the reused scratch arrays and the `Int64` loss deadline
+  (one boxed `Option` per call instead of one per outstanding packet).
+
 ## QUIC v0.3.4 / `iroh_endpoint` v0.3.2
 
 Run 2026-12-15 on an otherwise idle Colab VM (Intel Xeon @ 2.20 GHz, 12 vCPUs, load average 0.59
