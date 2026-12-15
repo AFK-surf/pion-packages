@@ -294,6 +294,13 @@ context hash the empty string. The output length can be 0–8160 bytes for
 SHA-256 or 0–12240 bytes for SHA-384. Calls fail before handshake completion
 and after `close()`, which erases the exporter master secret.
 
+## Changes in 0.6.6
+
+Single-block HKDF expansion returns a full digest directly or copies the requested prefix
+and erases the temporary digest. For ASCII labels the encoded label and counter share one
+buffer. UTF-8 labels and multi-block expansion retain their existing wire encoding.
+No API changes.
+
 ## Migrating to 0.6.5
 
 No API change. The handshake transcript is a running hash (`crypto_accel::Sha256Accel` or

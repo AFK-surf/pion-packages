@@ -298,6 +298,17 @@ results are in [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same
 noq-proto; multipath adds no measurable cost to single-path connections) and
 [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).
 
+## Changes in 0.3.8
+
+The connection keeps an owned copy of each active 1-RTT traffic secret. It derives the next
+generation on a local update or the first apparent peer update. Failed authentication leaves
+the tentative keys cached and the active generation unchanged. Reordered packets can still
+use the previous keys. Rotation erases the replaced secret, and teardown erases both active
+and tentative secrets. SHA-256 label expansion uses the single-block path in `tls13` 0.6.6.
+
+Sent-packet history tracks the packet number, key generation, timing and congestion data
+for DATAGRAM packets without retaining the frame payload for retransmission.
+
 ## Changes in 0.3.7
 
 No API change; extract-lean output identical to 0.3.6. Requires `crypto_accel` 0.1.11.

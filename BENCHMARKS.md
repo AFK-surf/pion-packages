@@ -4985,6 +4985,44 @@ Cross-check on a GitHub-hosted `ubuntu-latest` runner (`AMD EPYC 7763`, GNU time
 
 Pion's RSS matches across the two hosts. Go's packet-protection RSS does not: 103.3 MiB on the 16-thread host against 8.3 MiB on the runner.
 
+## QUIC v0.3.8 / `tls13` v0.6.6
+
+2026-12-15, dedicated Colab T4 VM (Intel(R) Xeon(R) CPU @ 2.00GHz), Pion `974cc451`, native `--release`.
+A is `e8146969` (QUIC 0.3.7, TLS 0.6.5), B is QUIC 0.3.8 with TLS 0.6.6.
+`scripts/bench_compare.py` alternated AB / BA for ten rounds after one warmup per binary.
+Both drivers use the same in-memory QUIC pair. The hybrid variant restricts both peers to
+X25519MLKEM768 and supplies 64 bytes from the benchmark entropy stream for the client seed.
+SHA-256 prefixes refer to identical stdout in every run. Rates are ns/op for handshakes
+and DATAGRAM echoes, MB/s for streams. CPU times are child-process user plus system time,
+including the measurement helper. These timings compare two Pion builds.
+
+| Workload | A median / min / p95 ms | B median / min / p95 ms | Δ median | CPU median ms A → B | A → B rate | Peak RSS MB A → B | SHA-256 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 500 X25519 | 300.83 / 288.16 / 466.98 | 284.51 / 270.54 / 436.81 | -5.43% | 299.53 → 284.07 | 601669.35 → 569023.97 | 3.28 → 3.28 | `b513abd57f84` |
+| 500 X25519MLKEM768 | 422.39 / 401.48 / 629.92 | 392.49 / 376.17 / 640.55 | -7.08% | 421.92 → 391.94 | 844786.85 → 784979.77 | 3.41 → 3.28 | `b513abd57f84` |
+| 50,000 × 1,000 B echoes | 230.16 / 220.88 / 244.87 | 228.56 / 222.87 / 238.07 | -0.69% | 229.91 → 228.21 | 4603.19 → 4571.28 | 3.54 → 3.41 | `346feefa2d03` |
+| 64 MiB, MTU 1200 | 192.54 / 186.41 / 207.63 | 192.22 / 187.99 / 208.10 | -0.17% | 192.25 → 191.94 | 348.54 → 349.13 | 17.97 → 17.97 | `4948d6ade60d` |
+| 64 MiB, MTU 1452 | 219.45 / 174.53 / 316.82 | 291.15 / 175.16 / 308.22 | +32.68% | 218.08 → 277.99 | 305.81 → 230.49 | 16.07 → 16.07 | `4948d6ade60d` |
+
+Separate `--profile=alloc,rc` whole-process totals include startup and teardown.
+RC counts include ordinary and atomic increments and decrements.
+
+| Workload | RC operations A → B | Managed allocations A → B | Managed KB A → B |
+|---|---:|---:|---:|
+| 10 X25519 | 107,395 → 95,115 (-11.43%) | 26,629 → 22,309 (-16.22%) | 1,419.344 → 1,211.344 (-14.65%) |
+| 1,000 × 1,000 B echoes | 320,115 → 315,039 (-1.59%) | 25,343 → 24,935 (-1.61%) | 1,482.512 → 1,462.864 (-1.33%) |
+
+The 10-round MTU 1452 series varied substantially on both binaries. A second series
+reused the same binaries for both MTUs with one warmup and 30 AB / BA rounds.
+The paired change is the median of the per-round B/A changes.
+
+| MTU | Rounds | A median / min / p95 ms | B median / min / p95 ms | Δ median | Paired change | MB/s A → B | RSS MB A → B |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1200 | 10 | 192.54 / 186.41 / 207.63 | 192.22 / 187.99 / 208.10 | -0.17% | -0.07% | 348.54 → 349.13 | 17.97 → 17.97 |
+| 1200 | 30 | 193.79 / 186.63 / 349.54 | 199.88 / 187.68 / 335.17 | +3.14% | -0.24% | 346.30 → 335.75 | 17.97 → 17.97 |
+| 1452 | 10 | 219.45 / 174.53 / 316.82 | 291.15 / 175.16 / 308.22 | +32.68% | +1.14% | 305.81 → 230.49 | 16.07 → 16.07 |
+| 1452 | 30 | 175.01 / 168.01 / 308.27 | 176.91 / 168.44 / 299.75 | +1.08% | +0.85% | 383.45 → 379.34 | 16.07 → 16.07 |
+
 ## QUIC v0.3.6
 
 Run 2026-12-15 on an otherwise idle Colab VM (Intel Xeon @ 2.00 GHz, 2 vCPUs, load average 0.34 at
