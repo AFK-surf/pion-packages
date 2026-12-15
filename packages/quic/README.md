@@ -209,6 +209,13 @@ the current value; queued STREAM data is re-split when the MTU shrinks.
 
 ## Batching
 
+Use `QuicConnection::receive_owned_with_meta_us`, `QuicClient::receive_owned_with_meta_us`
+or `QuicEndpoint::receive_owned_us` when the caller can give up the entire UDP buffer.
+These methods return immediate output like their borrowed counterparts. The receiver
+may decrypt the datagram in place. Do not read, reuse or modify the buffer through
+any alias after the call, even on failure. Keep using `receive_with_meta_us` or
+`QuicEndpoint::receive_us` if the caller needs to retain the original wire bytes.
+
 `ingest_us` (connection) and `QuicEndpoint::ingest_us` process a datagram without sending;
 call `poll_us` after a batch (recvmmsg, GRO) so one ACK covers it, as other stacks do. An
 ingested datagram may be decrypted in place. `stats()` returns packet, byte and loss counters,
@@ -297,6 +304,15 @@ of (RC operations are a fifth to a third of the top-of-stack samples of the pack
 results are in [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same workloads against 0.3.1 and
 noq-proto; multipath adds no measurable cost to single-path connections) and
 [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).
+
+## Changes in 0.3.10
+
+Multipath connections reuse a primary path decision while all paths are below two
+probe timeouts. The scheduler recomputes it after path, status, validation or CID
+changes and while the choice depends on elapsed time. Short packets check the last
+matched path CID before the full lookup. See [receiving and batching](#batching)
+for the new immediate receive methods and [benchmarks](../../BENCHMARKS.md#quic-v0310)
+for results with the existing callers.
 
 ## Changes in 0.3.8
 
