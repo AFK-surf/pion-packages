@@ -102,11 +102,13 @@ fn decode_summary(stream: &[u8]) -> (usize, usize, usize, usize, u64, u64) {
             b1 += p.data.len();
             h1 = (h1 ^ (p.data.len() as u64)).wrapping_mul(0x100000001b3);
             h1 = fnv64_bytes(h1, &p.data);
-        } else {
+        } else if p.stream_serial() == 0x200 {
             c2 += 1;
             b2 += p.data.len();
             h2 = (h2 ^ (p.data.len() as u64)).wrapping_mul(0x100000001b3);
             h2 = fnv64_bytes(h2, &p.data);
+        } else {
+            panic!("unexpected stream serial: {}", p.stream_serial());
         }
     }
     (c1, c2, b1, b2, h1, h2)

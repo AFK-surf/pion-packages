@@ -25,7 +25,7 @@ match reader.next_packet() {
 ## Features
 
 - **Ogg CRC-32** (`ogg_crc32`, `ogg_crc32_update`, `ogg_crc32_update_slice`): polynomial `0x04C11DB7`, MSB-first, no reflection, no final XOR, initial value `0`, implemented with an immutable `ImmArray[UInt]` slicing-by-8 lookup table.
-- **Page codec** (`OggPage`, `parse_page`, `parse_page_at`, `encode_page`, `PageReader`): full RFC 3533 27-byte header + segment table + body; streaming `PageReader` resynchronizes across garbage prefixes and bad CRCs by advancing 1 byte per RFC 3533 without stalling or panicking.
+- **Page codec** (`OggPage`, `parse_page`, `parse_page_at`, `encode_page`, `PageReader`): full RFC 3533 27-byte header + segment table + body; streaming `PageReader` resynchronizes across garbage prefixes and bad CRCs by advancing 1 byte per RFC 3533 without stalling or panicking. When EOF is signalled (`finish()` or `from_bytes*`) and only truncated/invalid trailing bytes remain with no complete valid page, `next_page()` / `next_packet()` leniently returns `Ok(None)`.
 - **Logical packet codec** (`PacketReader`, `PacketWriter`, `OggPacket`, `PacketWriteEndInfo`):
   - Complete RFC 3533 lacing support (`0`, `254`, `255`, `256`, `510`, `65025`, and multi-page >100 KB packets with `continued` flag and `-1L` intermediate granule positions).
   - Interleaved multi-stream routing by `serial_number` and chained streams (BOS/EOS; standard RFC 3533 chained logical bitstreams should assign a fresh `serial_number` per chain link, while same-serial reuse is accepted leniently for robustness).
