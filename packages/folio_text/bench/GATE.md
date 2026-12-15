@@ -1,7 +1,7 @@
 # `pdftext` replacement gate (W2)
 
-Question: can `monoid` switch its PDF text import from `pdftext` (AFK-surf/invar `packages/pdftext` at `6c36c04`, the
-revision `monoid` pins) to `folio_text`? The frozen rule (design §7.3, §8.3): the first-screen bundle increment and the
+Question: can the host application switch its PDF text import from `pdftext` (the reference package repository `packages/pdftext` at `6c36c04`, the
+revision the host application pins) to `folio_text`? The frozen rule (design §7.3, §8.3): the first-screen bundle increment and the
 first-press-to-selectable-word latency must both be no worse than `pdftext`. Selection behaviour and hayro text-event
 parity are reported alongside.
 
@@ -107,7 +107,7 @@ completion; a page that stops early, a malformed line or an unlisted difference 
 
 ## W4 Track BN: text font options and a document-wide font cache
 
-Re-measured on `main` at `e8df8d0a` (`PION_REV` `5b57c979`) against `pdftext` at AFK-surf/invar `main` (whose `zip`
+Re-measured on `main` at `e8df8d0a` (`PION_REV` `5b57c979`) against `pdftext` at the reference package repository `main` (whose `zip`
 now shares `flate` / `crypto` with Folio). Changes, none of which changes what `folio_text` extracts:
 
 - `folio_font::FontOptions::text()` (used by `page_text`, `page_view` and `Doc::open`) carries no glyph ID source
@@ -144,11 +144,10 @@ processes on one core, 7 rounds over 10 manifest pages (open, cold first render,
 instance) gives geomean ratios of 0.997x / 1.031x / 0.996x; reruns of the pages that moved (21 rounds; 60 renders per
 instance) give 0.984x / 0.999x / 0.992x and 1.038x / 1.020x / 1.003x, the direction of each page flipping between runs.
 
-In the product's own web bundle (AFK-surf/monoid `main` at `1a9f464e`, its toolchain, `pionc build --release --target
-wasm32 pion/app/packages/stillfail_web` with Binaryen 125, `pdftext` swapped for `folio_text` by path in `sfapp` and
-`sfbase`; Folio brings its own `flate` / `crypto`, so those are counted twice as before):
+In the product's own web bundle (the host application at `1a9f464e`, its toolchain, `pionc build --release --target wasm32` with Binaryen 125, `pdftext` swapped for `folio_text` by path in both
+the application and its shared package. Folio brings its own `flate` and `crypto`, so the build counts both copies):
 
-| `stillfail_web.wasm` | raw | gzip -9 | brotli -q 11 |
+| `application.wasm` | raw | gzip -9 | brotli -q 11 |
 |---|---:|---:|---:|
 | `pdftext` (as shipped) | 15,971,602 B | 5,098,469 B | 3,644,518 B |
 | `folio_text` before | 16,370,057 B (+389.1 KB, +2.49%) | 5,248,144 B (+146.2 KB, +2.94%) | 3,751,538 B (+104.5 KB, +2.94%) |
@@ -189,7 +188,7 @@ start-up and the syntax layer, not in font programs.
 
 ## W4 Track BP: cold selection and font cache repair
 
-This run compares the candidate with Folio at `efc6e3c4` and Invar's `pdftext` at `cf8cbf46`. The three builds
+This run compares the candidate with Folio at `efc6e3c4` and the reference `pdftext` at `cf8cbf46`. The three builds
 use Pion `5b57c979`, with the comparison harness pointed at local package copies. The `pdftext` build uses the
 baseline tree's shared `flate`, `crypto`, `ordered_collections` and `utf16` packages.
 
@@ -273,7 +272,7 @@ The following cells show the median in ms in the order `pdftext` / Folio base / 
 | `text_standard14` | 0.217 / 0.359 / 0.287 | 0.169 / 0.327 / 0.262 | 7.070 / 8.918 / 8.618 | 5.553 / 6.868 / 6.645 |
 | `xref_invalid_offsets` | 0.203 / 0.291 / 0.302 | 0.101 / 0.146 / 0.150 | 4.095 / 9.905 / 9.617 | 2.159 / 6.865 / 6.612 |
 
-### Text timing on the L4ES paravirtual CPU
+### Text timing on the Linux paravirtual CPU
 
 The repeat used the same Node and Binaryen versions and round counts. It measured Native cold first at 3.639 to
 4.043 ms (+11.1% against the Folio base) and Wasm32 at 51.746 to 51.133 ms (-1.2%). The much longer absolute
@@ -315,20 +314,20 @@ candidate is 410 B smaller raw and 475 B larger Brotli-11 than the Folio base. T
 size in Track BN above comes from the earlier product build. The candidate's integrated size still needs
 measurement against the 100 KB Brotli budget.
 
-## W4 Track BR: `TextSink` direct selection path, `selection.pion` hot path, and `stillfail_web.wasm` size
+## W4 Track BR: `TextSink` direct selection path, `selection.pion` hot path, and `application.wasm` size
 
 Measured at R2 commit `dfe6d6fb` against merge base `AFK-surf/pion-packages` `main@92a8a387` (and historical
-`main@37576d44` / `AFK-surf/invar` `pdftext@9616c33d`) with Pion `5b57c979` and Binaryen 125 (`-Oz`) on `l4es`
+`main@37576d44` / `the reference package repository` `pdftext@9616c33d`) with Pion `5b57c979` and Binaryen 125 (`-Oz`) on Linux x86_64
 (x86-64 Linux, single core `taskset -c 1`, Node v24.22.0).
 
-### Integrated `stillfail_web.wasm` marginal delta (`AFK-surf/monoid@703641becc`)
+### Integrated Pion `application.wasm` size change
 
-Built with `monoid`'s pinned Pion toolchain (`267d18c8`) and Binaryen 125 `-Oz`, compressed with `gzip -9 -n` and
+Built with the host application's pinned Pion toolchain (`267d18c8`) and Binaryen 125 `-Oz`, compressed with `gzip -9 -n` and
 `brotli -q 11` CLI:
 
-| `stillfail_web.wasm` | Raw | `gzip -9 -n` | `brotli -q 11` |
+| `application.wasm` | Raw | `gzip -9 -n` | `brotli -q 11` |
 |---|---:|---:|---:|
-| `invar/pdftext` (as shipped) | 15,941,376 B | 5,090,772 B | 3,641,941 B |
+| `pdftext` (as shipped) | 15,941,376 B | 5,090,772 B | 3,641,941 B |
 | `folio_text` (`main@37576d44`) | 16,322,053 B (+371.75 KB, +2.39%) | 5,230,494 B (+136.45 KB, +2.74%) | 3,739,885 B (+95.65 KB, +2.69%) |
 | `folio_text` (Track BR R2 `dfe6d6fb`) | 16,312,520 B (+362.45 KB, +2.33%) | 5,227,808 B (+133.82 KB, +2.69%) | 3,736,472 B (+94,531 B / +92.32 KiB, +2.60%) |
 
@@ -354,7 +353,7 @@ Note: `pdf-worker.wasm` has a small net increase vs `main@92a8a387` (`+473 B` ra
 
 - `folio_interpret`: add `TextSink` + `interpret_page_text_sink` and dispatch `Tj`/`TJ` behind an internal
   `TextDriver` trait object (`DeviceTextDriver` / `GlyphSinkDriver` / `TextSinkDriver`), so builds that use only
-  one mode (`pdf-worker.wasm` or `stillfail_web.wasm`) dead-strip the other modes. Under `interpret_page_text_sink`,
+  one mode (`pdf-worker.wasm` or `application.wasm`) dead-strip the other modes. Under `interpret_page_text_sink`,
   no `PageSource` offset scan, `GlyphCode`, `PositionedGlyph`, `GlyphRun`, image/shading/marked-content events, or
   form clip/group events are created.
 - `folio_text`: route `page_view` / `Doc::page` through `SelSink` implementing `TextSink` (projecting `bounds`
@@ -363,7 +362,7 @@ Note: `pdf-worker.wasm` has a small net increase vs `main@92a8a387` (`+473 B` ra
   `selection.pion` with direct key-array merge sorts.
 - `gate/wasm_cmaps/src/main.pion`: switch from `folio_cmaps::font_options(None)` to `folio_cmaps::text_options()`.
 
-### Verification and timing (`l4es` single core `taskset -c 1`)
+### Verification and timing (Linux x86_64 single core `taskset -c 1`)
 
 - All six affected packages (`folio_syntax`, `folio_font`, `folio_cmaps`, `folio_interpret`, `folio_text`,
   `folio_text/options_test`) pass `pionc test` on both Native and Wasm32, plus `scripts/test_folio_checks.py` and
@@ -371,7 +370,7 @@ Note: `pdf-worker.wasm` has a small net increase vs `main@92a8a387` (`+473 B` ra
 - Selection output is byte-identical on **376/376** PDFs (56 manifest + 1 CJK sample + 319 hayro custom).
 - Render output matches **839/839** rows (**201/201** production worker rows against frozen `wasm32-simd128.tsv`
   and **638/638** Native custom first-page rows at 256/1024 px); `pdf-worker.wasm` passes ABI v1 checks and 10-page
-  steady-frame timing is `0.9751x` (open `1.1350x`, cold `1.0559x`, within L4ES paravirtual jitter).
+  steady-frame timing is `0.9751x` (open `1.1350x`, cold `1.0559x`, within Linux paravirtual jitter).
 - Warm `Doc::page()` geomean across the 10 unencrypted PDFs: **0.833x (-16.7%) Native** and **0.869x (-13.1%) Wasm32**
   (e.g. `font_type1_10` 8.78 -> 4.81 ms Native / 16.43 -> 12.89 ms Wasm32; `font_truetype_7` 14.73 -> 9.97 ms Native /
   31.08 -> 22.03 ms Wasm32; `font_cid_2` 2.50 -> 1.59 ms Wasm32).

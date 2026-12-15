@@ -22,7 +22,7 @@ use std::io::Write;
 use std::time::Instant;
 
 // The product worker source, unmodified.
-#[path = "../monoid-pdf-wasm/src/lib.rs"]
+#[path = "../pdf-worker/src/lib.rs"]
 #[allow(dead_code)]
 mod worker;
 

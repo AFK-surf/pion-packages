@@ -290,26 +290,26 @@
 
 ---
 
-## 7. Reproducible Raw Archives (`AFK-surf/folio-corpus`)
+## 7. Reproducible Raw Archives (the corpus mirror)
 
-All 10 raw `.tsv` / `.tsv.gz` archives are stored in private repository [`AFK-surf/folio-corpus`](https://github.com/AFK-surf/folio-corpus) under `sha256/<sha256>` (indexed in `bench-artifacts.tsv`), keeping `packages/folio` in-repo fixtures at `+0 B`:
+All 10 raw `.tsv` / `.tsv.gz` archives are stored in the content-addressed corpus mirror under `sha256/<sha256>` (indexed in `bench-artifacts.tsv`), keeping `packages/folio` in-repo fixtures at `+0 B`:
 
 | Archive | Bytes | Description | SHA-256 | URI |
 | --- | ---: | --- | --- | --- |
-| `w4-fbab9744-w1-wasm-default.tsv.gz` | 47,609 | W1 18-cell paired Wasm32 `default` samples | `c6e0557227703f5d4c2e3be792b42b755b67996e91545af03227e0010862e826` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/c6e0557227703f5d4c2e3be792b42b755b67996e91545af03227e0010862e826` |
-| `w4-fbab9744-w1-wasm-steady.tsv.gz` | 47,888 | W1 18-cell paired Wasm32 `--no-liftoff` samples | `ed039672e02d4c0915eeedf29993e0239d3777bcac388ab7f72325344d96afa6` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/ed039672e02d4c0915eeedf29993e0239d3777bcac388ab7f72325344d96afa6` |
-| `w4-fbab9744-custom-mem.tsv.gz` | 17,464 | 313 custom Wasm32 `default` memory + timing | `34530c65e5b1a6d0c7ed43c0d248d7b1545c6503e0325b07760bb5ec0eb96991` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/34530c65e5b1a6d0c7ed43c0d248d7b1545c6503e0325b07760bb5ec0eb96991` |
-| `w4-fbab9744-custom-steady.tsv.gz` | 17,950 | 313 custom Wasm32 `--no-liftoff` steady timing | `49ba566f9dc21e286eefa44bf8a6d82fe74d39e69953654493ffa2c518b88873` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/49ba566f9dc21e286eefa44bf8a6d82fe74d39e69953654493ffa2c518b88873` |
-| `w4-fbab9744-linux-native46.tsv` | 7,304 | Linux `x86_64` 46-scenario parity SHA-256 ledger | `5a4f4b0183d800ea4119e4ecdef89cd6807f3e5eff8c8f546ab003e856e5c7ac` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/5a4f4b0183d800ea4119e4ecdef89cd6807f3e5eff8c8f546ab003e856e5c7ac` |
-| `w4-fbab9744-linux-samples.tsv.gz` | 15,934 | Linux `x86_64` 46-scenario raw paired timing samples | `54d89a08140d7a237bcae90e25cf432032e9be8af69acaf90639bb41da756854` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/54d89a08140d7a237bcae90e25cf432032e9be8af69acaf90639bb41da756854` |
-| `w4-fbab9744-linux-ccit4.tsv.gz` | 493 | Linux `x86_64` `image_ccit_4 p0@1024` paired samples | `ddc67af8d31f1bdfdc5b47f1333716f3e713259fb363f51c709aef97b4c518e1` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/ddc67af8d31f1bdfdc5b47f1333716f3e713259fb363f51c709aef97b4c518e1` |
-| `w4-fbab9744-mac-native46.tsv` | 7,304 | macOS `arm64` 46-scenario parity SHA-256 ledger | `cfec6a4dc15622dee40353b0b16ed25da3d0b20fffb29212372099f0817bd373` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/cfec6a4dc15622dee40353b0b16ed25da3d0b20fffb29212372099f0817bd373` |
-| `w4-fbab9744-mac-samples.tsv.gz` | 14,618 | macOS `arm64` 46-scenario raw paired timing samples | `8599315d2328bee4330e7ceb86d61033a271dfbc1f5e58577069b406866415bb` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/8599315d2328bee4330e7ceb86d61033a271dfbc1f5e58577069b406866415bb` |
-| `w4-fbab9744-mac-ccit4.tsv.gz` | 513 | macOS `arm64` `image_ccit_4 p0@1024` paired samples | `916523c98b9239f8c72f8606476c14f06eb3ed390e67002e8d6c8cb4d3122df4` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/916523c98b9239f8c72f8606476c14f06eb3ed390e67002e8d6c8cb4d3122df4` |
+| `w4-fbab9744-w1-wasm-default.tsv.gz` | 47,609 | W1 18-cell paired Wasm32 `default` samples | `c6e0557227703f5d4c2e3be792b42b755b67996e91545af03227e0010862e826` | `$FOLIO_CORPUS_MIRROR/sha256/c6e0557227703f5d4c2e3be792b42b755b67996e91545af03227e0010862e826` |
+| `w4-fbab9744-w1-wasm-steady.tsv.gz` | 47,888 | W1 18-cell paired Wasm32 `--no-liftoff` samples | `ed039672e02d4c0915eeedf29993e0239d3777bcac388ab7f72325344d96afa6` | `$FOLIO_CORPUS_MIRROR/sha256/ed039672e02d4c0915eeedf29993e0239d3777bcac388ab7f72325344d96afa6` |
+| `w4-fbab9744-custom-mem.tsv.gz` | 17,464 | 313 custom Wasm32 `default` memory + timing | `34530c65e5b1a6d0c7ed43c0d248d7b1545c6503e0325b07760bb5ec0eb96991` | `$FOLIO_CORPUS_MIRROR/sha256/34530c65e5b1a6d0c7ed43c0d248d7b1545c6503e0325b07760bb5ec0eb96991` |
+| `w4-fbab9744-custom-steady.tsv.gz` | 17,950 | 313 custom Wasm32 `--no-liftoff` steady timing | `49ba566f9dc21e286eefa44bf8a6d82fe74d39e69953654493ffa2c518b88873` | `$FOLIO_CORPUS_MIRROR/sha256/49ba566f9dc21e286eefa44bf8a6d82fe74d39e69953654493ffa2c518b88873` |
+| `w4-fbab9744-linux-native46.tsv` | 7,304 | Linux `x86_64` 46-scenario parity SHA-256 ledger | `5a4f4b0183d800ea4119e4ecdef89cd6807f3e5eff8c8f546ab003e856e5c7ac` | `$FOLIO_CORPUS_MIRROR/sha256/5a4f4b0183d800ea4119e4ecdef89cd6807f3e5eff8c8f546ab003e856e5c7ac` |
+| `w4-fbab9744-linux-samples.tsv.gz` | 15,934 | Linux `x86_64` 46-scenario raw paired timing samples | `54d89a08140d7a237bcae90e25cf432032e9be8af69acaf90639bb41da756854` | `$FOLIO_CORPUS_MIRROR/sha256/54d89a08140d7a237bcae90e25cf432032e9be8af69acaf90639bb41da756854` |
+| `w4-fbab9744-linux-ccit4.tsv.gz` | 493 | Linux `x86_64` `image_ccit_4 p0@1024` paired samples | `ddc67af8d31f1bdfdc5b47f1333716f3e713259fb363f51c709aef97b4c518e1` | `$FOLIO_CORPUS_MIRROR/sha256/ddc67af8d31f1bdfdc5b47f1333716f3e713259fb363f51c709aef97b4c518e1` |
+| `w4-fbab9744-mac-native46.tsv` | 7,304 | macOS `arm64` 46-scenario parity SHA-256 ledger | `cfec6a4dc15622dee40353b0b16ed25da3d0b20fffb29212372099f0817bd373` | `$FOLIO_CORPUS_MIRROR/sha256/cfec6a4dc15622dee40353b0b16ed25da3d0b20fffb29212372099f0817bd373` |
+| `w4-fbab9744-mac-samples.tsv.gz` | 14,618 | macOS `arm64` 46-scenario raw paired timing samples | `8599315d2328bee4330e7ceb86d61033a271dfbc1f5e58577069b406866415bb` | `$FOLIO_CORPUS_MIRROR/sha256/8599315d2328bee4330e7ceb86d61033a271dfbc1f5e58577069b406866415bb` |
+| `w4-fbab9744-mac-ccit4.tsv.gz` | 513 | macOS `arm64` `image_ccit_4 p0@1024` paired samples | `916523c98b9239f8c72f8606476c14f06eb3ed390e67002e8d6c8cb4d3122df4` | `$FOLIO_CORPUS_MIRROR/sha256/916523c98b9239f8c72f8606476c14f06eb3ed390e67002e8d6c8cb4d3122df4` |
 
 Verification example (fetch via `gh api` or authenticated HTTPS into `/tmp/<hash>.gz`):
 
 ```sh
-gh api repos/AFK-surf/folio-corpus/contents/sha256/<sha256> -H "Accept: application/vnd.github.raw" > /tmp/<hash>.gz
+gh api "$FOLIO_CORPUS_REPO/contents/sha256/<sha256>" -H "Accept: application/vnd.github.raw" > /tmp/<hash>.gz
 sha256sum /tmp/<hash>.gz
 ```

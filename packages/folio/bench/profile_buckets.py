@@ -100,7 +100,7 @@ def stage_of(crate, sub):
     return f"other: {crate}"
 
 
-HOST_PREFIXES = ("folio_rust_oracle::", "stillfail_pdf_wasm::", "std::rt::", "main", "_start", "__libc_start")
+HOST_PREFIXES = ("folio_rust_oracle::", "folio_oracle_worker::", "std::rt::", "main", "_start", "__libc_start")
 LIBC_HOT = ("mem", "__mem", "malloc", "free", "realloc", "calloc", "_int_", "__libc_", "brk", "sbrk", "mmap", "munmap",
             "sysmalloc", "unlink_chunk", "alloc_perturb", "madvise", "mprotect", "tcache", "systrim")
 
@@ -112,7 +112,7 @@ def classify_native(function, obj):
     if base.startswith(("libc.", "libc-", "ld-linux", "libm.", "libgcc")) or (
             "::" not in name and name.lstrip("_").startswith(LIBC_HOT)):
         return "libc", name
-    if "::worker::" in name or name.startswith("stillfail_pdf_wasm::"):
+    if "::worker::" in name or name.startswith("folio_oracle_worker::"):
         return "hayro", "worker glue (frame copy, render call)"
     if name.startswith(HOST_PREFIXES):
         return "(host)", name

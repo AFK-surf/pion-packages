@@ -356,9 +356,9 @@
   - `corpus_0004641 p43@1024`: peak reserved dropped `39.37 -> 18.88 MiB` (`-52.0%`), peak RSS `49.5 -> 25.7 MiB`, RC ops `182,653 -> 134,390 / run` (`-26.4%`).
   - `strip_render` & `rect_render` & `store_tile_component` dropped out of the User Top 15; `ContentParser::next_op` fell from `#8` (`2.79%`) to `#11` (`1.92%`).
 
-## 8. Archived Raw Artifacts (`AFK-surf/folio-corpus`)
+## 8. Archived Raw Artifacts (the corpus mirror)
 
-All `14` raw artifacts (`397,132 B` total) are archived in [`AFK-surf/folio-corpus`](https://github.com/AFK-surf/folio-corpus/commit/68ad78640dd855b8fedca85695bae50f76f0dd89) under `sha256/<sha256>` and indexed in `bench-artifacts.tsv`, keeping `packages/folio` in-repo fixtures at `+0 B`.
+All `14` raw artifacts (`397,132 B` total) are archived in the corpus mirror under `sha256/<sha256>` and indexed in `bench-artifacts.tsv`, keeping `packages/folio` in-repo fixtures at `+0 B`.
 
 | Artifact Name | SHA-256 | Size (B) |
 |---|---|---:|

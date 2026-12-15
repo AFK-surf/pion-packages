@@ -400,7 +400,7 @@ The shared run had sampled load1 11.75–70.90.
 
 ## Raw evidence
 
-The counter, parity, per-iteration timing and profile receipts are indexed by SHA-256 in the [private corpus archive](https://github.com/AFK-surf/folio-corpus/commit/c2a92ecbf6fc3e54b08c3778dfda6cade9fcf6d7). Public in-repository fixture delta is 0 B.
+The counter, parity, per-iteration timing and profile receipts are indexed by SHA-256 in the private corpus archive. Public in-repository fixture delta is 0 B.
 
 | Artifact | SHA-256 | Bytes |
 |---|---|---|

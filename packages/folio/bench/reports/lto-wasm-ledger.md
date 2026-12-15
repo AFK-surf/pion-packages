@@ -1,4 +1,4 @@
-# Folio W0 Fat-LTO Wasm Size Ledger (`monoid@428e35b8d211`)
+# Folio W0 Fat-LTO Wasm Size Ledger (the archived Rust reference)
 
 ## Artifact Bytes & Checksums
 
@@ -106,7 +106,7 @@ Because all `4,084 / 4,084` function indices in `pdf-worker.opt-named.wasm` matc
 | `(function count field)` | - | 2 | 0.00% |
 | **sum** | **4,084** | **1,916,695** | **100.00%** |
 
-- **CI Data Section (`1,178,033 B`, `37.98%` of CI file)**: Closed pre-`wasm-opt` ELF linker attribution (`Data 1,190,407 B` in §2 below) shows `75.53%` anonymous constants (`.rodata` CFF/encoding/ICC/JBIG2/decode tables from `stillfail_pdf_wasm`), `21.34%` named statics, and `3.01%` linker merged constant pool; `wasm-opt -Oz` trims `12,374 B` (`1,190,407` -> `1,178,033 B`, including `1,311 B` path-string reduction vs local `1,179,344 B`).
+- **CI Data Section (`1,178,033 B`, `37.98%` of CI file)**: Closed pre-`wasm-opt` ELF linker attribution (`Data 1,190,407 B` in §2 below) shows `75.53%` anonymous constants (`.rodata` CFF/encoding/ICC/JBIG2/decode tables from `folio_oracle_worker`), `21.34%` named statics, and `3.01%` linker merged constant pool; `wasm-opt -Oz` trims `12,374 B` (`1,190,407` -> `1,178,033 B`, including `1,311 B` path-string reduction vs local `1,179,344 B`).
 
 ---
 
@@ -226,7 +226,7 @@ Compared with `pdf-worker.cargo.wasm` (`3,781,045` bytes):
 
 | input object | bytes | % of code |
 |---|---:|---:|
-| stillfail_pdf_wasm (root crate codegen unit) | 2123612 | 98.71% |
+| folio_oracle_worker (root crate codegen unit) | 2123612 | 98.71% |
 | compiler_builtins (rlib object, compiled without LTO) | 27638 | 1.28% |
 | (function size fields, count field, bytes outside every chunk) | 44 | 0.00% |
 
@@ -286,8 +286,8 @@ Compared with `pdf-worker.cargo.wasm` (`3,781,045` bytes):
 
 | origin | bytes | % of data | % of file |
 |---|---:|---:|---:|
-| anonymous constants: stillfail_pdf_wasm | 899088 | 75.53% | 21.37% |
-| named statics: stillfail_pdf_wasm | 253979 | 21.34% | 6.04% |
+| anonymous constants: folio_oracle_worker | 899088 | 75.53% | 21.37% |
+| named statics: folio_oracle_worker | 253979 | 21.34% | 6.04% |
 | merged string and constant pool (linker) | 35798 | 3.01% | 0.85% |
 | segment headers, padding and bytes outside every map chunk | 782 | 0.07% | 0.02% |
 | anonymous constants: compiler_builtins | 536 | 0.05% | 0.01% |
@@ -298,43 +298,43 @@ Compared with `pdf-worker.cargo.wasm` (`3,781,045` bytes):
 
 | bytes | file offset | section | first bytes |
 |---:|---:|---|---|
-| 250740 | 2350675 | stillfail_pdf_wasm .rodata..Lanon.53e36fd82d0eca27fb46f4c5f7 | 160000005b2221f714aba777 |
-| 70528 | 2940463 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | a9000000f0091b0015000000 |
-| 44352 | 3016911 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | f90800002a060000136d1b00 |
+| 250740 | 2350675 | folio_oracle_worker .rodata..Lanon.53e36fd82d0eca27fb46f4c5f7 | 160000005b2221f714aba777 |
+| 70528 | 2940463 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | a9000000f0091b0015000000 |
+| 44352 | 3016911 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | f90800002a060000136d1b00 |
 | 35798 | 2158755 | <internal> .rodata | a70000001d696e76616c6964 |
-| 29513 | 2822583 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 15cbbd0b0100040200010101 |
-| 21227 | 2780623 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 83ad060b0100040200010101 |
-| 20733 | 2801850 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 1b83850b0100040200010101 |
-| 19469 | 2741759 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | fb56050b0100040200010101 |
-| 19395 | 2761228 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | f706030b0100040200010101 |
-| 19151 | 2722608 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 053b060b0100040200010101 |
-| 18746 | 2703862 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | e9f78f0b0100040200010101 |
-| 18055 | 2685807 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | f733c30b0100040200010101 |
-| 17597 | 2668210 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | f722060b0100040200010101 |
-| 16729 | 2852096 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 0589070b0100040200010101 |
-| 16418 | 2651792 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | f71f050b0100040200010101 |
-| 16344 | 2619109 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 0b33060e0100040200010101 |
-| 16339 | 2635453 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 425a7f0b0100040200010101 |
-| 15025 | 2604084 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 6772616d0100040200010101 |
-| 8464 | 3108131 | stillfail_pdf_wasm .rodata..Lanon.5a245321a3282257227f059365 | 210000000000211041444245 |
-| 7056 | 2875123 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e20000000002000000 |
-| 5920 | 3010991 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 03000000000000007e000000 |
-| 5632 | 2318659 | stillfail_pdf_wasm .rodata..Lanon.d38346330fe5af286c8d325e2a | 190000000000020000000000 |
-| 5196 | 3307531 | stillfail_pdf_wasm .rodata..Lanon.b8441074bd0d859ead5d832839 | da010000200000005d000000 |
-| 4096 | 3329263 | stillfail_pdf_wasm .rodata..Lanon.f87c73afe832ffac93089e0a45 | 72726f7200000000463b6765 |
-| 3780 | 3090515 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e2970f210006000000 |
-| 3780 | 3086707 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e2970f210006000000 |
-| 3780 | 3080099 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e2970f210006000000 |
-| 3780 | 3076291 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e2970f210006000000 |
-| 3780 | 3072483 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e2970f210006000000 |
-| 3780 | 3068675 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e2970f210006000000 |
-| 3780 | 3064867 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | a6000000970f210006000000 |
-| 3128 | 3279139 | stillfail_pdf_wasm .rodata..Lanon.abe5cefb1f7e6c4e379e772d19 | 6c640000790c210007000000 |
-| 2616 | 3099443 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 0200000040000000800d2100 |
-| 2496 | 3105275 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 2200000044000000850d2100 |
-| 2496 | 3102419 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 03000000b00d21000c000000 |
-| 2424 | 3084235 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 6c000000a2e21a0004000000 |
-| 2424 | 2872671 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 04000000bd00000048e21a00 |
-| 2280 | 3094675 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | a9000000890f1b0003000000 |
-| 2268 | 3062067 | stillfail_pdf_wasm .rodata..Lanon.8aae1548199460777345d5993a | 000000002b000000180d2100 |
-| 2184 | 3305327 | stillfail_pdf_wasm .rodata..Lanon.b8441074bd0d859ead5d832839 | 670000004050210005000000 |
+| 29513 | 2822583 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 15cbbd0b0100040200010101 |
+| 21227 | 2780623 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 83ad060b0100040200010101 |
+| 20733 | 2801850 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 1b83850b0100040200010101 |
+| 19469 | 2741759 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | fb56050b0100040200010101 |
+| 19395 | 2761228 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | f706030b0100040200010101 |
+| 19151 | 2722608 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 053b060b0100040200010101 |
+| 18746 | 2703862 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | e9f78f0b0100040200010101 |
+| 18055 | 2685807 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | f733c30b0100040200010101 |
+| 17597 | 2668210 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | f722060b0100040200010101 |
+| 16729 | 2852096 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 0589070b0100040200010101 |
+| 16418 | 2651792 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | f71f050b0100040200010101 |
+| 16344 | 2619109 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 0b33060e0100040200010101 |
+| 16339 | 2635453 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 425a7f0b0100040200010101 |
+| 15025 | 2604084 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 6772616d0100040200010101 |
+| 8464 | 3108131 | folio_oracle_worker .rodata..Lanon.5a245321a3282257227f059365 | 210000000000211041444245 |
+| 7056 | 2875123 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e20000000002000000 |
+| 5920 | 3010991 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 03000000000000007e000000 |
+| 5632 | 2318659 | folio_oracle_worker .rodata..Lanon.d38346330fe5af286c8d325e2a | 190000000000020000000000 |
+| 5196 | 3307531 | folio_oracle_worker .rodata..Lanon.b8441074bd0d859ead5d832839 | da010000200000005d000000 |
+| 4096 | 3329263 | folio_oracle_worker .rodata..Lanon.f87c73afe832ffac93089e0a45 | 72726f7200000000463b6765 |
+| 3780 | 3090515 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e2970f210006000000 |
+| 3780 | 3086707 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e2970f210006000000 |
+| 3780 | 3080099 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e2970f210006000000 |
+| 3780 | 3076291 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e2970f210006000000 |
+| 3780 | 3072483 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e2970f210006000000 |
+| 3780 | 3068675 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 9ede07e2970f210006000000 |
+| 3780 | 3064867 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | a6000000970f210006000000 |
+| 3128 | 3279139 | folio_oracle_worker .rodata..Lanon.abe5cefb1f7e6c4e379e772d19 | 6c640000790c210007000000 |
+| 2616 | 3099443 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 0200000040000000800d2100 |
+| 2496 | 3105275 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 2200000044000000850d2100 |
+| 2496 | 3102419 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 03000000b00d21000c000000 |
+| 2424 | 3084235 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 6c000000a2e21a0004000000 |
+| 2424 | 2872671 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 04000000bd00000048e21a00 |
+| 2280 | 3094675 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | a9000000890f1b0003000000 |
+| 2268 | 3062067 | folio_oracle_worker .rodata..Lanon.8aae1548199460777345d5993a | 000000002b000000180d2100 |
+| 2184 | 3305327 | folio_oracle_worker .rodata..Lanon.b8441074bd0d859ead5d832839 | 670000004050210005000000 |

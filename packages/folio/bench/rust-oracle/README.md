@@ -6,8 +6,8 @@ runner, one build script.
 
 | Path | What it is |
 |---|---|
-| `monoid-pdf-wasm/` | The product PDF worker crate, copied unmodified (see `monoid-pdf-wasm/PROVENANCE.md`). Its `Cargo.lock` pins every dependency. |
-| `Cargo.toml`, `Cargo.lock`, `src/main.rs` | Native CLI. It compiles `monoid-pdf-wasm/src/lib.rs` as a module and calls the same ABI v1 entry points the browser worker calls (`prepare` / `invoke` / `output_ptr`). `Cargo.lock` is the product lock with only the root package renamed, so `cargo tree --locked` resolves the same 77 packages at the same versions. |
+| `pdf-worker/` | The archived benchmark PDF worker with a Folio-specific crate name (see `pdf-worker/PROVENANCE.md`). Its `Cargo.lock` pins every dependency. |
+| `Cargo.toml`, `Cargo.lock`, `src/main.rs` | Native CLI. It compiles `pdf-worker/src/lib.rs` as a module and calls the same ABI v1 entry points the browser worker calls (`prepare` / `invoke` / `output_ptr`). `Cargo.lock` is the product lock with only the root package renamed, so `cargo tree --locked` resolves the same 77 packages at the same versions. |
 | `run_wasm.mjs` | Node runner for the product wasm (`wasm32-unknown-unknown`, `+simd128`), same ABI v1 calls as the browser worker, same output lines as the CLI. |
 | `build.sh` | Builds everything into a directory outside the repository. |
 
@@ -29,7 +29,7 @@ directory).
 
 | Output | What it is |
 |---|---|
-| `wasm/pdf-worker.wasm` | **The product artifact**: produced by running the pinned `monoid-pdf-wasm/build.sh` itself (cargo with fat LTO and `+simd128`, then `wasm-opt -Oz`). The wasm reference for hashes, size and timing. |
+| `wasm/pdf-worker.wasm` | **The Wasm reference**: produced by running the pinned `pdf-worker/build.sh` itself (cargo with fat LTO and `+simd128`, then `wasm-opt -Oz`). The wasm reference for hashes, size and timing. |
 | `wasm/pdf-worker.cargo.wasm` | The same build before `wasm-opt`. |
 | `wasm/pdf-worker.named.wasm`, `.map` | The cargo build again, not stripped, with a linker map: input of `../wasm_ledger.py`. |
 | `bin/folio-rust-oracle` | Native CLI, **product-equivalent** profile `oracle` (`opt-level = "z"`, fat LTO, one codegen unit, `panic = "abort"`). Native hashes (`../goldens/native-x86_64.tsv`) and product-equivalent native timings come from this one. |

@@ -444,18 +444,18 @@ def setup(rust_oracle_dir, workdir, cargo_home):
 vello_common = {{ path = "{p}/patched/vello_common" }}
 vello_cpu = {{ path = "{p}/patched/vello_cpu" }}
 """
-    for ct in (p / "rust-oracle/Cargo.toml", p / "rust-oracle/monoid-pdf-wasm/Cargo.toml"):
+    for ct in (p / "rust-oracle/Cargo.toml", p / "rust-oracle/pdf-worker/Cargo.toml"):
         txt = replace_once(ct.read_text(encoding="utf-8"), "[dependencies]\n", '[dependencies]\nvello_common = "0.3.0"\n', ct.name)
         ct.write_text(txt + patch_sec, encoding="utf-8")
 
-    # 6. Export probe symbols in monoid-pdf-wasm/src/lib.rs and allow --offline build
-    wlib = p / "rust-oracle/monoid-pdf-wasm/src/lib.rs"
+    # 6. Export probe symbols in pdf-worker/src/lib.rs and allow --offline build
+    wlib = p / "rust-oracle/pdf-worker/src/lib.rs"
     wsrc = wlib.read_text(encoding="utf-8").replace("#![deny(unsafe_code)]", "// #![deny(unsafe_code)]")
     wsrc = replace_once(
         wsrc,
         "let (logical_w, logical_h) = page.render_dimensions();",
         "vello_common::probe_hooks::reset();\n    let (logical_w, logical_h) = page.render_dimensions();",
-        "monoid-pdf-wasm lib.rs reset",
+        "pdf-worker lib.rs reset",
     )
     wlib.write_text(
         wsrc
@@ -476,7 +476,7 @@ pub extern "C" fn probe_slot_hi(idx: u32) -> u32 {
         encoding="utf-8",
     )
 
-    bsh = p / "rust-oracle/monoid-pdf-wasm/build.sh"
+    bsh = p / "rust-oracle/pdf-worker/build.sh"
     bsh.write_text(bsh.read_text(encoding="utf-8").replace('locked="--locked"', 'locked="--offline"'), encoding="utf-8")
 
     # 7. Hook FOLIO_PROBE_DIR RGBA + probe snapshot dump in rust-oracle/src/main.rs

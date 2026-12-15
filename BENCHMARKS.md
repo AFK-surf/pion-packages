@@ -7304,3 +7304,112 @@ Source SHA-256 values were `89c3c497f618fdaa0b2d1e98fef93582f28c71debd2c4a8cdf41
 FontTools independently verified 232 mapped glyphs across both GID modes and
 five fonts, including two generated CFF1 fixtures. Reproduction commands are in
 [the package benchmark README](packages/font_subset/bench/README.md).
+
+## Folio Send Benchmarks
+
+Native release builds on an AMD Ryzen 7 PRO 8845HS (Linux x86_64), with each
+comparison pinned to one logical CPU. The Pion revision was
+`974cc451558060e28affaa6d83adeececbb50a2f` and the before revision was
+`06c155285f75905e2cbe36a70e3b88e9554b23b2`. Each workload used two warmup
+rounds and interleaved measured rounds in `scripts/bench_compare.py`. Every
+compared stdout matched by SHA-256.
+
+### Sparse Strip
+
+Run `ROUNDS_PER_SAMPLE=400 SAMPLES=21 packages/sparse_strip/bench/run_bench.sh BASELINE_WORKTREE RESULT_DIR`
+with `PIONC` set to the pinned compiler. Each drawing round records and
+rasterizes 64 shapes into a 256 × 256 RGBA8 buffer. The raster workload records
+a clipped scene once, then rasterizes it 400 times per sample. Vello CPU 0.3.0
+uses its single-threaded 8-bit pipeline. The drawing throughput denominator is
+one shape, with one rasterization as the denominator for the raster workload.
+
+| Workload | Build | Min / median / p95 (ms) | Median ns/op | Peak RSS (KB) | Speed vs before |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Fill | Before | 75.00/77.46/81.09 | 3,026 | 3,199 | 1.000×  |
+| Fill | After | 73.91/76.15/79.45 | 2,975 | 3,195 | 1.017× -1.68% time |
+| Fill | Vello | 36.30/37.95/39.99 | 1,482 | 3,781 | 2.041× (reference) |
+| Stroke lines | Before | 75.02/76.96/85.19 | 3,006 | 4,907 | 1.000×  |
+| Stroke lines | After | 74.39/76.78/87.17 | 2,999 | 4,997 | 1.002× -0.24% time |
+| Stroke lines | Vello | 38.91/40.94/45.40 | 1,599 | 3,895 | 1.880× (reference) |
+| Clip and fill | Before | 108.29/112.50/123.45 | 4,395 | 4,948 | 1.000×  |
+| Clip and fill | After | 106.55/109.78/136.28 | 4,288 | 3,191 | 1.025× -2.42% time |
+| Clip and fill | Vello | 50.17/51.90/65.09 | 2,027 | 3,838 | 2.168× (reference) |
+| Raster | Before | 21.62/22.41/31.08 | 56,024 | 5,001 | 1.000×  |
+| Raster | After | 21.63/22.49/26.44 | 56,232 | 3,219 | 0.996× +0.37% time |
+| Raster | Vello | 12.57/12.95/17.37 | 32,371 | 3,756 | 1.731× (reference) |
+| Stroke curves | Before | 164.59/168.53/178.05 | 6,583 | 5,091 | 1.000×  |
+| Stroke curves | After | 164.85/169.20/174.64 | 6,610 | 3,207 | 0.996× +0.40% time |
+
+The curved stroke has identical pixels and stdout before and after the Send
+fix. On that same scene the existing Pion port differs from Vello Native in
+**5 of 65,536 pixels**, each by **1 LSB** at most. The driver reports the raw
+RGBA difference for this scene. The other four scenes match all three
+implementations byte for byte.
+
+### PDF rendering and text
+
+Twenty paired rounds. The render workload used `packages/folio/cli` at 1,024 px
+with 90 passes per sample over the checked-in `vector_paths.pdf` and
+`text_standard14.pdf` self-made fixtures. The text workload used
+`packages/folio_text/bench/gate/native` for 3,500 passes of opening a document,
+extracting each page and querying a 4 × 4 selection grid over
+`text_standard14.pdf` and `cjk_unijis_utf16_h.pdf`.
+
+| Workload | Build | Min / median / p95 (ms) | Median ns/op | Peak RSS (KB) | Speed vs before |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Render vector paths | Before | 51.93/54.65/60.90 | 607,272 | 9,630 | 1.000×  |
+| Render vector paths | After | 51.88/54.54/65.72 | 605,948 | 9,650 | 1.002× -0.22% time |
+| Render standard-font text | Before | 235.01/246.27/272.71 | 2,736,351 | 9,228 | 1.000×  |
+| Render standard-font text | After | 237.16/244.35/269.32 | 2,714,997 | 9,249 | 1.008× -0.78% time |
+| Extract and select Helvetica text | Before | 291.91/301.68/346.87 | 86,195 | 2,908 | 1.000×  |
+| Extract and select Helvetica text | After | 296.55/307.99/338.89 | 87,998 | 2,753 | 0.980× +2.09% time |
+| Extract and select CJK text | Before | 66.38/70.82/72.80 | 20,234 | 2,793 | 1.000×  |
+| Extract and select CJK text | After | 68.53/70.62/74.56 | 20,178 | 4,714 | 1.003× -0.28% time |
+
+The first Helvetica run had a 4.3% higher after median. The implementation now
+reuses one caller-owned empty resource dictionary for all missing resource
+entries. In the repeated measurement the after median was 2.1% higher, while
+paired log ratios averaged +0.02% (approximate 95% interval −1.97% to +2.05%).
+All nine paired intervals span zero. The raster interval has the largest
+uncertainty, with an upper estimate of +5.04%.
+
+| Workload | Paired time change (approx. 95% interval) |
+| --- | ---: |
+| Fill | -2.22% [-4.88%, +0.51%] |
+| Stroke lines | -0.10% [-2.63%, +2.49%] |
+| Clip and fill | +0.25% [-2.41%, +2.99%] |
+| Raster | -2.04% [-8.65%, +5.04%] |
+| Stroke curves | -0.06% [-1.68%, +1.58%] |
+| Render vector paths | -0.24% [-2.35%, +1.93%] |
+| Render standard-font text | -1.23% [-3.09%, +0.67%] |
+| Extract and select Helvetica text | +0.02% [-1.97%, +2.05%] |
+| Extract and select CJK text | +1.03% [-0.76%, +2.84%] |
+
+| Workload | Verified stdout SHA-256 |
+| --- | --- |
+| Fill | `7778fa9fa3785fa90dbb19685442e06f12ff7bdcabdf00a1ecc4e850cb548c3c` |
+| Stroke lines | `86bbfa6ee36d01e03346876c7c09e751d0bee8407a27cf596d04f81370aa4edb` |
+| Clip and fill | `0e8e822a104944457470ede4f62427a65a7f870f4535d1ae1039c38c6d130910` |
+| Raster | `0e8e822a104944457470ede4f62427a65a7f870f4535d1ae1039c38c6d130910` |
+| Stroke curves | `dcb965469a1ee447fe5c93bb3112512d3ba27a795aa82b0d9dbd5fdec2e88669` |
+| Render vector paths | `0b03e7cb6e8d04ad449f2d8a2f4602efc0672d8aed69fe4f91caaac13b35679b` |
+| Render standard-font text | `d563d9692fad7ab4088fd25413a06e9ca92a92f55d8e06ff4177680d2951c758` |
+| Extract and select Helvetica text | `c6275cfd3cc407507c86a6b415f2aa9f4bf668b8106a6c4dde739f5ef096796b` |
+| Extract and select CJK text | `bcbdc31b9d592d48303e776ab05c29dba6083846ff73870f07e1aa514104f9c6` |
+
+### Embedded CMaps and standard fonts
+
+Release-build probes compare the loader to a minimal `World` program. Native
+sizes are ELF `.rodata`, and Wasm32 sizes are raw module sizes with wasm-opt
+disabled. First lookup uses a fresh bundle or font provider. Warm lookup is
+the median of nine processes, each making 200,000 calls against one provider
+and summing the returned byte lengths.
+
+| Package and lookup | First lookup | Warm lookup | Native .rodata increase | Wasm32 increase |
+| --- | ---: | ---: | ---: | ---: |
+| `folio_cmaps` / UniGB-UCS2-H, 33,216 bytes | 4.602 ms | 512.6 ns/op | 487.328 KB | 594.673 KB |
+| `folio_std14` / Helvetica, 15,025 bytes | 0.020 ms | 9.4 ns/op | 355.744 KB | 369.529 KB |
+
+The loader smoke checks verify matching hashes across Native and Wasm32 in dev
+and release builds. The asset generator checks one Hayro CMap archive and all
+14 Foxit fonts against their pinned upstream SHA-256 digests.
