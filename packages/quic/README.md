@@ -281,6 +281,21 @@ results are in [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same
 noq-proto; multipath adds no measurable cost to single-path connections) and
 [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).
 
+## Changes in 0.3.4
+
+No API change; extract-lean output identical to 0.3.3.
+
+- The pending queue releases its taken prefix by moving the rest once into an exactly sized array
+  (before: out to a temporary and back), once at least 128 entries are taken and they outweigh the
+  rest: 14–16 % fewer instructions on deep queues.
+- PATH_ACK frames (one per multipath ACK received) decode with the tuple-free ACK decoder (the
+  `AckFrame` and its ranges are still allocated) instead of `read_varint` tuples and a
+  `(frame, next)` tuple; the extension frame type is read
+  without a tuple. The router looks up a connection ID's handle without an `Option[UInt64]`.
+  The `iroh_endpoint` endpoint benchmark went from 319,684 to 4,376 boxed scalar tuples.
+- See [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v034--iroh_endpoint-v032), which also records a
+  ring-buffer queue that was measured and not kept.
+
 ## Changes in 0.3.3
 
 No API change (needs `crypto_accel` 0.1.6). Fewer heap objects per packet and less work per ACK:

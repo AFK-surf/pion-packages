@@ -239,6 +239,15 @@ not a browser end-to-end test.
 `thread_smoke` shares ids, certificates and route frames with 8 threads that each run their own
 sessions and must reproduce the main thread's transcripts.
 
+## Migrating to 0.3.2
+
+No API change. Built on `quic` 0.3.4. The circuit router keeps the bootstrap circuit id from
+creation, memoizes circuit ids and accepted paths (at most 256 each; accepted paths are forgotten
+whenever the directory changes), checks a path with one role lookup per hop and writes its map keys in place instead of boxing
+tuple keys on its packet paths: `mesh` time −36.1 %, 19 % fewer heap objects. The endpoint looks up
+connections without boxed tuples or `Option[UInt64]` per packet (`endpoint`: 21 % fewer heap
+objects). See [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v034--iroh_endpoint-v032).
+
 ## Migrating to 0.3.1
 
 No API change. Built on `quic` 0.3.3 (ACKs visit only the packets they can acknowledge; fewer
