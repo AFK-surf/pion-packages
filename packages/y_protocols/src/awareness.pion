@@ -1,0 +1,504 @@
+///| Sans-IO Yjs Awareness protocol (`y-protocols/awareness`) driven by an external monotonic clock.
+
+///| Per-client awareness clock and last-updated timestamp (milliseconds).
+pub val struct AwarenessMeta {
+  pub clock : UInt64
+  pub last_updated : Int64
+}
+
+///| Client IDs affected by an awareness state transition.
+///| - `added`, `updated`, `removed` mirror upstream `y-protocols/awareness` `change` events
+///|   (`updated` only contains clients whose state JSON actually changed).
+///| - `clock_updated` mirrors upstream `update` event clock advances (including same-state
+///|   renews and local keep-alive bumps) so hosts know which clients to forward/rebroadcast.
+///| - `local_rebroadcast` is `Some(frame)` when a remote `"null"` attempted to delete our live
+///|   local state: the local clock is bumped to `remote_clock + 1` and the host should
+///|   immediately broadcast `frame` to keep the local peer alive across the cluster.
+pub struct AwarenessChange {
+  pub added : Array[UInt64]
+  pub updated : Array[UInt64]
+  pub clock_updated : Array[UInt64]
+  pub removed : Array[UInt64]
+  pub local_rebroadcast : Option[Bytes]
+}
+
+///| True when any client state was added, changed, or removed (upstream `change` event).
+pub fn AwarenessChange::has_change(self : AwarenessChange) -> Bool {
+  self.added.length() > 0 || self.updated.length() > 0 || self.removed.length() > 0
+}
+
+///| True when any client was added, clock-updated, removed, or requires local keep-alive rebroadcast
+///| (upstream `update` event).
+pub fn AwarenessChange::has_update(self : AwarenessChange) -> Bool {
+  self.added.length() > 0 ||
+  self.clock_updated.length() > 0 ||
+  self.removed.length() > 0 ||
+  self.local_rebroadcast.is_some()
+}
+
+///| True when no clients were affected at all (neither `change` nor `update`).
+pub fn AwarenessChange::is_empty(self : AwarenessChange) -> Bool {
+  !self.has_update()
+}
+
+///| All client IDs touched by this update (`added` + `clock_updated` + `removed`),
+///| suitable for passing directly to `Awareness::encode_update` when relaying updates.
+pub fn AwarenessChange::update_clients(self : AwarenessChange) -> Array[UInt64] {
+  let out : Array[UInt64] = Array::new()
+  let mut i = 0
+  while i < self.added.length() {
+    out.push(self.added[i])
+    i = i + 1
+  }
+  i = 0
+  while i < self.clock_updated.length() {
+    out.push(self.clock_updated[i])
+    i = i + 1
+  }
+  i = 0
+  while i < self.removed.length() {
+    out.push(self.removed[i])
+    i = i + 1
+  }
+  out
+}
+
+///| Outcome of a Sans-IO `Awareness::tick` call.
+pub struct AwarenessTick {
+  pub renewed : Bool
+  pub removed : Array[UInt64]
+  pub broadcast : Option[Bytes]
+}
+
+///| Sans-IO Awareness state machine.
+pub struct Awareness {
+  local_client_id : UInt64
+  limits : AwarenessLimits
+  states : Map[Int64, String]
+  meta : Map[Int64, AwarenessMeta]
+}
+
+struct ParsedAwarenessEntry {
+  client_id : UInt64
+  clock : UInt64
+  state_json : String
+  is_null : Bool
+}
+
+fn is_max_u64(v : UInt64) -> Bool {
+  v == 0xFFFF_FFFF_FFFF_FFFFUL
+}
+
+fn sat_inc_u64(v : UInt64) -> UInt64 {
+  if is_max_u64(v) {
+    v
+  } else {
+    v + 1UL
+  }
+}
+
+///| Overflow-safe elapsed check: returns `false` on clock rollback (`now_ms < last_updated`),
+///| otherwise computes unsigned difference in `UInt64` without signed `Int64` overflow.
+fn elapsed_at_least(now_ms : Int64, last_updated : Int64, threshold_ms : Int64) -> Bool {
+  if now_ms < last_updated {
+    return false
+  }
+  if threshold_ms <= 0L {
+    return true
+  }
+  let diff = now_ms.to_uint64() - last_updated.to_uint64()
+  diff >= threshold_ms.to_uint64()
+}
+
+fn is_ascii_ws(b : Int) -> Bool {
+  b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn is_null_state_json(s : String) -> Bool {
+  if s == "null" {
+    return true
+  }
+  let b = s.to_bytes()
+  let mut start = 0
+  let mut end = b.length()
+  while start < end && is_ascii_ws(b[start].to_int() & 0xFF) {
+    start = start + 1
+  }
+  while end > start && is_ascii_ws(b[end - 1].to_int() & 0xFF) {
+    end = end - 1
+  }
+  if end - start != 4 {
+    return false
+  }
+  (b[start].to_int() & 0xFF) == 110 &&
+  (b[start + 1].to_int() & 0xFF) == 117 &&
+  (b[start + 2].to_int() & 0xFF) == 108 &&
+  (b[start + 3].to_int() & 0xFF) == 108
+}
+
+fn sort_u64_asc(arr : Array[UInt64]) -> Unit {
+  let n = arr.length()
+  let mut i = 1
+  while i < n {
+    let key = arr[i]
+    let mut j = i - 1
+    while j >= 0 && arr[j] > key {
+      arr[j + 1] = arr[j]
+      j = j - 1
+    }
+    arr[j + 1] = key
+    i = i + 1
+  }
+}
+
+///| Create a new `Awareness` instance for `client_id`.
+///| Starts offline (no local state) until `set_local_state` is called.
+pub fn Awareness::new(
+  client_id : UInt64,
+  limits~ : AwarenessLimits = AwarenessLimits::default(),
+) -> Awareness {
+  Awareness::{
+    local_client_id: client_id,
+    limits: limits,
+    states: Map::new(),
+    meta: Map::new(),
+  }
+}
+
+///| Local client identifier.
+pub fn Awareness::client_id(self : Awareness) -> UInt64 {
+  self.local_client_id
+}
+
+///| Number of currently active clients (those with non-null state).
+pub fn Awareness::client_count(self : Awareness) -> Int {
+  self.states.length()
+}
+
+///| Set or clear the local client's awareness JSON state and return the broadcast frame.
+///| Clock starts at `1` on the first call (matching official `y-protocols` peer acceptance rules)
+///| and increments on every call. Passing `None` (or `"null"`) marks the local client offline.
+pub fn Awareness::set_local_state(
+  self : Awareness,
+  state_json : Option[String],
+  now_ms : Int64,
+) -> Bytes {
+  let key = self.local_client_id.to_int64()
+  let next_clock = match self.meta.get(key) {
+    Some(m) => sat_inc_u64(m.clock)
+    None => 1UL
+  }
+  match state_json {
+    Some(s) => {
+      if is_null_state_json(s) {
+        self.states.remove(key)
+      } else {
+        self.states.set(key, s)
+      }
+    }
+    None => self.states.remove(key)
+  }
+  self.meta.set(key, AwarenessMeta::{ clock: next_clock, last_updated: now_ms })
+  self.encode_update([self.local_client_id])
+}
+
+///| Get the local client's current JSON state, if active.
+pub fn Awareness::get_local_state(self : Awareness) -> Option[String] {
+  self.states.get(self.local_client_id.to_int64())
+}
+
+///| Get a client's current JSON state, if active.
+pub fn Awareness::get_state(self : Awareness, client_id : UInt64) -> Option[String] {
+  self.states.get(client_id.to_int64())
+}
+
+///| Snapshot of all currently active client states.
+pub fn Awareness::get_states(self : Awareness) -> Map[UInt64, String] {
+  let out : Map[UInt64, String] = Map::new()
+  let keys = self.states.keys()
+  let mut i = 0
+  while i < keys.length() {
+    let k = keys[i]
+    match self.states.get(k) {
+      Some(v) => out.set(k.to_uint64(), v)
+      None => ()
+    }
+    i = i + 1
+  }
+  out
+}
+
+///| Get metadata (clock and last-updated timestamp) for a client, if known.
+pub fn Awareness::get_meta(self : Awareness, client_id : UInt64) -> Option[AwarenessMeta] {
+  self.meta.get(client_id.to_int64())
+}
+
+///| Encode an awareness update frame for the specified `clients`.
+pub fn Awareness::encode_update(self : Awareness, clients : Array[UInt64]) -> Bytes {
+  let w = WireWriter::new()
+  w.write_var_uint(clients.length().to_int64().to_uint64())
+  let mut i = 0
+  while i < clients.length() {
+    let cid = clients[i]
+    let key = cid.to_int64()
+    let clock = match self.meta.get(key) {
+      Some(m) => m.clock
+      None => 0UL
+    }
+    let state_str = match self.states.get(key) {
+      Some(s) => s
+      None => "null"
+    }
+    w.write_var_uint(cid)
+    w.write_var_uint(clock)
+    w.write_var_string(state_str)
+    i = i + 1
+  }
+  w.to_bytes()
+}
+
+///| Encode an awareness update frame containing all currently active clients (sorted ascending by client ID).
+pub fn Awareness::encode_all(self : Awareness) -> Bytes {
+  let keys = self.states.keys()
+  let clients : Array[UInt64] = Array::new()
+  let mut i = 0
+  while i < keys.length() {
+    clients.push(keys[i].to_uint64())
+    i = i + 1
+  }
+  sort_u64_asc(clients)
+  self.encode_update(clients)
+}
+
+///| Apply a remote awareness update frame at monotonic timestamp `now_ms`.
+///| Validates the entire frame atomically before mutating internal state.
+///| Matches official `y-protocols/awareness.js` acceptance semantics:
+///| unknown clients have `prev_clock = 0`, so an entry applies iff
+///| `clock > prev_clock || (clock == prev_clock && is_null && has_state)`.
+pub fn Awareness::apply_update(
+  self : Awareness,
+  data : Bytes,
+  now_ms : Int64,
+) -> Result[AwarenessChange, ProtocolError] {
+  let r = WireReader::new(data, self.limits.max_frame_bytes, self.limits.max_varint_bytes)?
+  let len_u = r.read_var_uint()?
+  if self.limits.max_clients < 0 || len_u > self.limits.max_clients.to_int64().to_uint64() {
+    return Err(ProtocolError::new("LIMIT_CLIENTS", "awareness update exceeds max_clients"))
+  }
+  // Each client entry requires at least 3 bytes (varUint client_id + varUint clock + varString len).
+  let min_bytes = len_u * 3UL
+  if min_bytes > r.remaining().to_int64().to_uint64() {
+    return Err(ProtocolError::new("UNEXPECTED_EOF", "awareness update truncated before declared client count"))
+  }
+  let count = len_u.to_int()
+  let entries : Array[ParsedAwarenessEntry] = Array::new()
+  let mut i = 0
+  while i < count {
+    let cid = r.read_var_uint()?
+    let clock = r.read_var_uint()?
+    let state_json = r.read_var_string(self.limits.max_state_json_bytes, "LIMIT_STATE_JSON_BYTES")?
+    let is_null = is_null_state_json(state_json)
+    entries.push(ParsedAwarenessEntry::{
+      client_id: cid,
+      clock: clock,
+      state_json: state_json,
+      is_null: is_null,
+    })
+    i = i + 1
+  }
+  r.ensure_eof()?
+
+  // Enforce total tracked client cap atomically before mutating `self`.
+  // Only count unknown clients that will actually be accepted (`clock > 0`).
+  let seen_new : Map[Int64, Bool] = Map::new()
+  let mut new_clients = 0
+  let mut ci = 0
+  while ci < entries.length() {
+    let e = entries[ci]
+    let k = e.client_id.to_int64()
+    if self.meta.get(k).is_none() && e.clock > 0UL && seen_new.get(k).is_none() {
+      seen_new.set(k, true)
+      new_clients = new_clients + 1
+    }
+    ci = ci + 1
+  }
+  if self.meta.length() + new_clients > self.limits.max_clients {
+    return Err(ProtocolError::new("LIMIT_CLIENTS", "tracked awareness clients would exceed max_clients"))
+  }
+
+  let added : Array[UInt64] = Array::new()
+  let updated : Array[UInt64] = Array::new()
+  let clock_updated : Array[UInt64] = Array::new()
+  let removed : Array[UInt64] = Array::new()
+  let mut need_local_rebroadcast = false
+
+  let mut ei = 0
+  while ei < entries.length() {
+    let entry = entries[ei]
+    let cid = entry.client_id
+    let key = cid.to_int64()
+    let prev_meta = self.meta.get(key)
+    let prev_state = self.states.get(key)
+    let has_state = prev_state.is_some()
+    let prev_clock = match prev_meta {
+      Some(m) => m.clock
+      None => 0UL
+    }
+    let should_apply = entry.clock > prev_clock || (entry.clock == prev_clock && entry.is_null && has_state)
+    if should_apply {
+      let mut applied_clock = entry.clock
+      if entry.is_null {
+        if cid == self.local_client_id && has_state {
+          // Never let a remote peer delete our live local state; bump local clock to re-assert liveness.
+          // Match upstream awareness.js:257-294: report `cid` in `removed` so both `change` and `update`
+          // fire (UI online state is read from `get_state(id)` / `get_states()`), and emit `local_rebroadcast`.
+          // If clock is already at UInt64::MAX, it cannot advance further so no futile rebroadcast is emitted.
+          if !is_max_u64(entry.clock) {
+            applied_clock = entry.clock + 1UL
+            self.meta.set(key, AwarenessMeta::{ clock: applied_clock, last_updated: now_ms })
+            removed.push(cid)
+            need_local_rebroadcast = true
+          } else {
+            self.meta.set(key, AwarenessMeta::{ clock: entry.clock, last_updated: now_ms })
+          }
+        } else {
+          self.states.remove(key)
+          self.meta.set(key, AwarenessMeta::{ clock: applied_clock, last_updated: now_ms })
+          // Match upstream awareness.js:275: any accepted null for a previously known client
+          // reports `removed` so relays forward higher-clock nulls (e.g. null@4 after null@2).
+          if prev_meta.is_some() {
+            removed.push(cid)
+          }
+        }
+      } else {
+        self.states.set(key, entry.state_json)
+        self.meta.set(key, AwarenessMeta::{ clock: applied_clock, last_updated: now_ms })
+        if prev_meta.is_none() {
+          added.push(cid)
+        } else {
+          clock_updated.push(cid)
+          let changed = match prev_state {
+            Some(ps) => !json_state_eq(ps, entry.state_json)
+            None => true
+          }
+          if changed {
+            updated.push(cid)
+          }
+        }
+      }
+    }
+    ei = ei + 1
+  }
+
+  let local_rebroadcast = if need_local_rebroadcast {
+    Some(self.encode_update([self.local_client_id]))
+  } else {
+    None
+  }
+
+  Ok(AwarenessChange::{
+    added: added,
+    updated: updated,
+    clock_updated: clock_updated,
+    removed: removed,
+    local_rebroadcast: local_rebroadcast,
+  })
+}
+
+///| Advance the Sans-IO clock to `now_ms`, renewing local state and expiring stale remote clients.
+pub fn Awareness::tick(self : Awareness, now_ms : Int64) -> AwarenessTick {
+  let to_broadcast : Array[UInt64] = Array::new()
+  let mut renewed = false
+
+  // 1. Renew local client state if active, clock < UInt64::MAX, and elapsed >= renew_interval_ms.
+  let local_key = self.local_client_id.to_int64()
+  if self.states.get(local_key).is_some() {
+    match self.meta.get(local_key) {
+      Some(m) => {
+        if !is_max_u64(m.clock) && elapsed_at_least(now_ms, m.last_updated, self.limits.renew_interval_ms) {
+          self.meta.set(
+            local_key,
+            AwarenessMeta::{ clock: m.clock + 1UL, last_updated: now_ms },
+          )
+          renewed = true
+          to_broadcast.push(self.local_client_id)
+        }
+      }
+      None => ()
+    }
+  }
+
+  // 2. Expire remote clients whose last_updated is older than expire_timeout_ms.
+  let keys = self.states.keys()
+  let active_clients : Array[UInt64] = Array::new()
+  let mut ki = 0
+  while ki < keys.length() {
+    active_clients.push(keys[ki].to_uint64())
+    ki = ki + 1
+  }
+  sort_u64_asc(active_clients)
+
+  let removed : Array[UInt64] = Array::new()
+  let mut ci = 0
+  while ci < active_clients.length() {
+    let cid = active_clients[ci]
+    if cid != self.local_client_id {
+      let key = cid.to_int64()
+      match self.meta.get(key) {
+        Some(m) => {
+          if elapsed_at_least(now_ms, m.last_updated, self.limits.expire_timeout_ms) {
+            self.states.remove(key)
+            removed.push(cid)
+            to_broadcast.push(cid)
+          }
+        }
+        None => ()
+      }
+    }
+    ci = ci + 1
+  }
+
+  let broadcast = if to_broadcast.length() > 0 {
+    Some(self.encode_update(to_broadcast))
+  } else {
+    None
+  }
+  AwarenessTick::{ renewed: renewed, removed: removed, broadcast: broadcast }
+}
+
+///| Explicitly remove `clients` from active state and return `(change, broadcast_frame)`.
+pub fn Awareness::remove_states(
+  self : Awareness,
+  clients : Array[UInt64],
+  now_ms : Int64,
+) -> (AwarenessChange, Bytes) {
+  let removed : Array[UInt64] = Array::new()
+  let mut i = 0
+  while i < clients.length() {
+    let cid = clients[i]
+    let key = cid.to_int64()
+    if self.states.get(key).is_some() {
+      self.states.remove(key)
+      if cid == self.local_client_id {
+        let next_clock = match self.meta.get(key) {
+          Some(m) => sat_inc_u64(m.clock)
+          None => 1UL
+        }
+        self.meta.set(key, AwarenessMeta::{ clock: next_clock, last_updated: now_ms })
+      }
+      removed.push(cid)
+    }
+    i = i + 1
+  }
+  let frame = self.encode_update(removed)
+  (
+    AwarenessChange::{
+      added: [],
+      updated: [],
+      clock_updated: [],
+      removed: removed,
+      local_rebroadcast: None,
+    },
+    frame,
+  )
+}

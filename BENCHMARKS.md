@@ -7231,3 +7231,14 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | St
 | `current` | 629.500 | 617.146 | 636.205 | 15.11 | 77.80 MiB | 0.98x |
 
 _SHA-256 verified identical across all implementations and rounds: `f17b750877fc45f934f7efc501dc50791f6252070cbc11e448aec9ca4d5cb425`._
+
+### y_protocols (Sync & Awareness)
+
+Head-to-head against official Node.js `y-protocols@1.0.7` + `yjs@13.6.33` + `lib0@0.2.121` (`Linux x86_64`, warmup 1, rounds 5, strictly interleaved). Timing values are median / minimum / p95 in ms. Rate and peak RSS pairs are Node.js / Pion. Speedup is Node.js median divided by Pion median.
+
+*Scope note*: For Awareness, Node.js `y-protocols` parses/serializes JSON objects (`JSON.parse` / `JSON.stringify`) and performs deep object comparison (`equalityDeep`) per update, whereas Pion `y_protocols` stores raw UTF-8 JSON strings and performs canonical JSON value equality only when raw strings differ (fast-pathing identical strings). Baseline numbers were measured at `fcb5d32e` (`y-protocols@1.0.7`). In the Awareness benchmark stdout, `final_hex` reports the hex-encoded byte length (`last_all.length * 2`) confirming wire-size parity.
+
+| Workload | Node.js `y-protocols` ms | Pion ms | Rate (ns/op) | Peak RSS (MiB) | Speedup | Stdout SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Sync handshake + live Update (2,000 iters) | 593.052 / 455.101 / 960.315 | 18.568 / 14.501 / 20.234 | 296526.14 / 9284.10 | 92.05 / 2.12 | 31.94x | `f1930cf20d2d4d139c3e2f0219b248f8b3add93c787ba6d864bdf39b992ae3b3` |
+| Awareness 50-peer × 500-round encode/apply (25,000 updates) | 420.709 / 365.836 / 437.563 | 21.828 / 20.591 / 24.219 | 16828.37 / 873.12 | 86.80 / 1.97 | 19.27x | `3f5a08a54b35cbb111341859ae2ba4c8d28bb9c64d125a7ee7350d6321a4f13b` |
