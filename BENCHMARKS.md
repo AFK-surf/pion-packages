@@ -7242,3 +7242,20 @@ Head-to-head against official Node.js `y-protocols@1.0.7` + `yjs@13.6.33` + `lib
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | Sync handshake + live Update (2,000 iters) | 593.052 / 455.101 / 960.315 | 18.568 / 14.501 / 20.234 | 296526.14 / 9284.10 | 92.05 / 2.12 | 31.94x | `f1930cf20d2d4d139c3e2f0219b248f8b3add93c787ba6d864bdf39b992ae3b3` |
 | Awareness 50-peer × 500-round encode/apply (25,000 updates) | 420.709 / 365.836 / 437.563 | 21.828 / 20.591 / 24.219 | 16828.37 / 873.12 | 86.80 / 1.97 | 19.27x | `3f5a08a54b35cbb111341859ae2ba4c8d28bb9c64d125a7ee7350d6321a4f13b` |
+
+## html_to_markdown
+
+`html_to_markdown` v0.1.0 对 Rust [`htmd` 0.7.0](https://crates.io/crates/htmd/0.7.0)。
+Linux x86_64，AMD Ryzen 7 PRO 8845HS，Pion `974cc451` 与 Rust 1.100.0。
+两端使用 release，每轮转换同一输入 20 次，按 `scripts/bench_compare.py` 1 轮预热、5 轮严格交替。
+两份生成的手册覆盖正文、标题、引用、行内格式、列表和代码。每轮完整 Markdown stdout 均通过 SHA-256 一致性校验。
+
+| 语料 | 实现 | 中位数 / 最小值 / p95（ms） | 吞吐（MB/s） | 峰值 RSS（MiB） | 相对 htmd 速度 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 正文（186,589 B × 20） | htmd | 56.002 / 52.864 / 64.165 | 66.64 | 5.12 | 1.00× |
+| 正文（186,589 B × 20） | Pion | 99.030 / 91.871 / 108.301 | 37.68 | 4.09 | 0.57× |
+| 混合（177,845 B × 20） | htmd | 124.923 / 108.685 / 152.195 | 28.47 | 5.81 | 1.00× |
+| 混合（177,845 B × 20） | Pion | 209.304 / 194.058 / 228.862 | 16.99 | 5.28 | 0.60× |
+
+Pion 两组分别多用 43.028 ms 和 84.381 ms，峰值 RSS 分别少 1.03 MiB 和 0.53 MiB。
+[复现命令、完整哈希与覆盖范围](packages/html_to_markdown/README.md#benchmark)
