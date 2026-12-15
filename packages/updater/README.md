@@ -27,6 +27,12 @@ Zero-`World`, Wasm32-compatible application self-update core.
 - `json = { std = true }` (the standard library's `std/json`)
 - `semver`
 
+## 0.3.3
+
+Built against `crypto_accel` 0.1.9, whose RSA-2048 kernel no longer calls the 128-bit division
+routine `__umodti3`, so the package links with Clang targeting MSVC (`lld-link`). No API or
+output change.
+
 ## 0.3.2
 
 Built against `crypto_accel` 0.1.8: SHA-256 on x86-64 CPUs without the SHA extensions uses AVX2 +
