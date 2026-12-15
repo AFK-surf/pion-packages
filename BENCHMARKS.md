@@ -4832,6 +4832,53 @@ Cross-check on a GitHub-hosted `ubuntu-latest` runner (`AMD EPYC 7763`, GNU time
 
 Pion's RSS matches across the two hosts. Go's packet-protection RSS does not: 103.3 MiB on the 16-thread host against 8.3 MiB on the runner.
 
+## QUIC v0.3.4 / `iroh_endpoint` v0.3.2
+
+Run 2026-12-15 on an otherwise idle Colab VM (Intel Xeon @ 2.20 GHz, 12 vCPUs, load average 0.59
+at the start); Pion `974cc451` `--release`. Old (`7a106caa`: `quic` 0.3.3, `iroh_endpoint` 0.3.1)
+and new bench drivers alternate strictly, 1 warmup and 9 rounds per workload; stdout SHA-256 is
+identical between old and new in every workload. Heap objects, RC operations and `scalar_tuple`
+objects are exact counts from `--profile=alloc,rc` builds of the same drivers (deterministic);
+peak RSS from `/usr/bin/time` on the build host. No Rust rows: this release changes only the Pion
+side (the Rust baselines are in the sections below).
+
+| Workload | old median ms | new median ms | Δ | min ms (old / new) | heap objects | RC ops (inc+dec) | `scalar_tuple` objects | peak RSS (MiB) |
+|---|---|---|---|---|---|---|---|---|
+| `mesh 2000` (iroh)¹ | 721.0 | 460.8 | -36.1% | 716.8 / 458.0 | 9,167,421 → 7,436,030 (-18.9%) | 30,364,512 → 28,982,469 (-4.6%) | 274,508 → 111,945 | 3.8 → 5.2 |
+| `demux 20000000` (iroh) | 261.9 | 249.6 | -4.7% | 258.0 / 247.0 | 4,640 → 4,640 (+0.0%) | 4,623 → 4,623 (+0.0%) | 0 → 0 | 5.8 → 5.9 |
+| `demux-slab 20000000` (iroh) | 315.0 | 309.7 | -1.7% | 314.0 / 308.9 | 4,643 → 4,643 (+0.0%) | 4,628 → 4,628 (+0.0%) | 0 → 0 | 7.8 → 7.7 |
+| `endpoint 33554432 20000` (iroh) | 622.6 | 610.7 | -1.9% | 618.2 / 608.3 | 3,172,776 → 2,500,954 (-21.2%) | 56,734,451 → 55,130,855 (-2.8%) | 319,684 → 4,376 | 6.1 → 6.1 |
+| `endpoint-single 33554432 20000` (iroh) | 545.8 | 537.4 | -1.5% | 542.3 / 532.8 | 2,712,260 → 2,474,577 (-8.8%) | 52,070,215 → 51,530,370 (-1.0%) | 1,300 → 1,225 | 5.6 → 5.6 |
+| `datagram 50000 1000` (quic) | 373.2 | 374.3 | +0.3% | 371.4 / 372.1 | 1,427,755 → 1,377,751 (-3.5%) | 35,339,512 → 35,289,508 (-0.1%) | 104 → 104 | 3.1 → 3.2 |
+| `bulk 67108864 1452` (quic) | 257.8 | 254.8 | -1.2% | 254.5 / 253.2 | 775,401 → 727,271 (-6.2%) | 19,563,390 → 19,427,194 (-0.7%) | 166 → 166 | 15.3 → 15.2 |
+| `bulk 67108864 1200` (quic) | 292.2 | 285.5 | -2.3% | 283.3 / 281.1 | 939,256 → 880,886 (-6.2%) | 23,720,593 → 23,553,799 (-0.7%) | 166 → 166 | 17.0 → 16.8 |
+| `handshake 1000` (quic) | 732.6 | 735.5 | +0.4% | 730.9 / 734.1 | 2,692,139 → 2,688,139 (-0.1%) | 14,528,218 → 14,524,218 (-0.0%) | 107,000 → 107,000 | 3.0 → 3.0 |
+
+¹ Re-run alone (same VM type, 1 warmup and 9 interleaved rounds) after review: probes go to a
+new list each round again (`Route.probes` is public; a list a caller kept must not change).
+
+- `mesh`: the bootstrap circuit id is fixed per router (before: two BLAKE3 instances per sent
+  packet), circuit ids and accepted paths are memoized per router (bounded at 256 entries; the
+  path memo empties when the directory changes), a path is checked with one role lookup per hop,
+  `(origin, request)` and `(target)` keys are written in place instead of returned as tuples,
+  and expiry computes the next deadline in the same pass. CPU
+  instructions −43 % (cachegrind, 500 rounds: 1,444.7 M → 816.8 M). Peak RSS +1.4 MiB: the memos
+  of the 24 routers.
+- `endpoint`: PATH_ACK frames decode without a `(frame, next)` tuple and without `read_varint`
+  tuples, the QUIC router and the endpoint look up handles without a boxed `Option[UInt64]`, and
+  stream writes and datagrams no longer box a `(Conn, engine)` tuple.
+- `demux` / `demux_slab`: no source change (classification already allocates nothing); the
+  differences are run-to-run and code-layout noise.
+- `quic` in-memory workloads: within noise (instructions: DATAGRAM −0.2 %, stream −0.5 %,
+  handshakes 0 %; cachegrind). The pending queue's compaction now moves the rest once instead of
+  out and back: a 4096-deep queue drained one by one costs 2.51 M → 2.16 M instructions (−14 %), a
+  queue held 1024 deep for 4096 enqueue/take pairs 2.28 M → 1.92 M (−16 %); the in-flight list is
+  unchanged (0.66 M for 4096 packets acknowledged 16 at a time).
+- A power-of-two ring buffer for the pending and in-flight queues (no compaction at all, each
+  freed slot cleared at once) was measured and not kept: with this compiler every slot write is a
+  `pion_arr_set` call with its reference counting, +16 % / +11 % / +68 % instructions on the three
+  queue workloads above, +2.3 % on the DATAGRAM echo.
+
 ## QUIC v0.3.3
 
 Run 2026-12-14 on an otherwise idle Colab VM (Intel Xeon @ 2.20 GHz, 12 vCPUs; one-minute load
