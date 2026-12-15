@@ -7590,3 +7590,12 @@ per target. Triangle, Catmull–Rom and Lanczos3 differed in 1,096, 24 and
 Wasm32. The corpus includes mixed-axis scales, a one-pixel
 input and seeded dimensions. Mitchell and alpha-associated filtering have
 separate constant-color and transparency tests.
+
+### `texmath_outline`
+
+Measured on Linux x86_64 with `pionc` (`974cc451`) and `rustc 1.100.0` (`--release`, LTO) via `scripts/bench_compare.py` (`--warmup 1 --rounds 5`, strictly interleaved, mandatory byte-for-byte full canonical SVG stdout SHA-256 match):
+
+| Workload | Rust `ttf-parser 0.25.1` ms (med/min/p95) | Pion `texmath_outline` ms (med/min/p95) | Rate (ns/op, Rust / Pion) | Peak RSS (MiB, Rust / Pion) | Ratio | Stdout SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 10 math layouts × 500 → SVG (5,000 renders) | 51.385 / 36.226 / 59.356 | 41.563 / 39.818 / 47.898 | 10,276.95 / 8,312.61 | 2.19 / 2.12 | **1.24x** | `f962baa145ad3d55bda25d5e11e337a3ae8df9c13b3c07b47ad9c3dac84b2449` |
+| End-to-end Pion `tex_to_svg` (10 formulas × 500) | — | 97.093 / 80.999 / 103.805 | — / 19,418.66 | — / 2.11 | — | `f244d43f89822768658ce39cd176119f30601485799bb299e07dbde96dc68a24` |
