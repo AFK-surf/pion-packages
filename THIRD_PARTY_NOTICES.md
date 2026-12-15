@@ -39,6 +39,12 @@ text is provided in [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt).
 - **License**: MIT (full text in `LICENSE`)
 - The tests include short signature and container-header excerpts. The benchmark downloads the pinned upstream samples.
 
+### image-rs/image (BMP and ICO fixtures, resize reference outputs)
+
+- **Upstream** [image-rs/image 0.25.10](https://github.com/image-rs/image/tree/76e57184f22772dad1138e96954e57945406b15e), published under MIT OR Apache-2.0. The MIT option is used here for upstream contributions.
+- **Fixtures** `packages/bmp/tests/` and `packages/ico/tests/` use the upstream integration fixtures. The V4/V5 BMP examples are shortened to two rows for the fixture budget. The upstream files also include generated [BMP Suite](https://entropymine.com/jason/bmpsuite/) images from Jason Summers, whose generated images are released into the public domain.
+- **Reference outputs** `packages/image_resize/tests/` contains RGBA8 outputs generated with `image::imageops::resize` 0.25.10. The Rust benchmark dependency is test-only.
+
 ### Brotli (`packages/brotli/src/tables.pion`)
 - **Upstream**: `google/brotli` (<https://github.com/google/brotli>)
 - **Copyright**: Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors
