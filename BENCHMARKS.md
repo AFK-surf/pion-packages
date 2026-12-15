@@ -2411,6 +2411,31 @@ _SHA-256: `bd519a5b90095c9523b1d7ca8d114f327f4b87d62b2eec8f11c1560c84c5ca6b`._
 
 验收：15 / 15 单测（复用 `flate` 20 / 20），`audit` 30 / 30，`wasm_smoke` 4 模式 SHA-256 一致，`thread_smoke` 8 线程 × 200 轮 `wrong=0`，`.pionsig` 0 个 `@pion-mut-global`。三项中位耗时均低于 `v0.1.1` 的 Linux 历史记录，`images_flate` 达 Rust `pdf-writer` 的 **1.15x**，`report100` 为 0.88x，`images_rle` 为 0.82x。
 
+#### PDF v0.3.0
+
+Linux x86-64, AMD Ryzen 7 PRO 8845HS, Pion `aaef0a1c827c`, native release. The Standard 14 result builds the same `report100` driver against v0.2.0 (`07f40336`) and the measured candidate (`83beaf0c`), with 4 warmups and 61 alternating rounds on the same logical CPU. The embedded-font rows use the `cidfont` driver with the same 100 pages, input font and text in both modes, with 3 warmups and 31 alternating rounds per font. File writes and qpdf checks run outside the samples. All rows use `scripts/bench_compare.py`.
+
+| 100-page workload | Median / min / P95 (ms) | Pages/s | Peak RSS (MB) | PDF bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Standard 14, v0.2.0 | 9.190 / 8.634 / 10.244 | 10,882 | 3.22 | 94,831 |
+| Standard 14, v0.3.0 | 9.310 / 8.792 / 10.823 | 10,741 | 3.61 | 94,831 |
+| DejaVu Sans TrueType, full | 24.994 / 24.137 / 29.882 | 4,001 | 7.05 | 421,268 |
+| DejaVu Sans TrueType, subset | 6.598 / 6.041 / 9.347 | 15,155 | 5.21 | 39,664 |
+| Nimbus Sans CFF1, full | 7.585 / 6.984 / 11.197 | 13,184 | 3.64 | 77,500 |
+| Nimbus Sans CFF1, subset | 5.917 / 5.183 / 10.007 | 16,900 | 3.50 | 36,154 |
+
+The Standard 14 PDF is byte-identical at 94,831 B. Median latency moved by +1.3% (9.190 to 9.310 ms) and peak RSS by +0.37 MiB (3.07 to 3.44 MiB). The same standard-only executable grew from 178,552 to 209,808 bytes, with the SFNT subsetter and CFF writer excluded by the linker. TrueType subsetting is 3.79× faster than full embedding and saves 381,604 B (90.6%). CFF1 subsetting is 1.28× faster and saves 41,346 B (53.3%).
+
+Stdout SHA-256 was identical in each comparison. Standard 14: `7d94df94115001e969984e9db0d70326bb24f34637864b595207d2e4e1fec0e2`. Both embedded pairs: `e86f8839b750788dec8e0b6bd35aa1f707a9e8316e70fda9e48ed984efe2df39`. The generated PDFs have these SHA-256 digests.
+
+| Output | SHA-256 |
+| --- | --- |
+| std-baseline | `f8681583f6a70609bb8ba4cc6b0fccea35eb47ba6516a75718d6abf9aee387e9` |
+| bench-ttf-full | `26afda83148bbf8a580e1f4840171b554ee0a61f822fc19aa7c45703dbdcd6fa` |
+| bench-ttf-subset | `65dc469efb53eec9d25dac184ce14a08f65b7122b8a5864a097f9a89370e0c81` |
+| bench-cff-full | `5f6515a493da3bba661110b95f747267eb0b21cb1df19ddfff88b129a0c1911b` |
+| bench-cff-subset | `a6ef633b1b93432d47568670a47f09edbdbe143b77a1e83e07068a965b6ce941` |
+
 ### fts
 
 参考实现：SQLite [FTS5](https://www.sqlite.org/fts5.html)（C `-O3 -lsqlite3` 与 Python `sqlite3`，均为 `:memory:`，`tokenize="unicode61 tokenchars '_'"`）。`sh packages/fts/bench/run_bench.sh 10000` 在确定性的 10,000 文档多语言 + 代码语料（英文、中文、日文、韩文、`CamelCase`、`snake_case`、`#PR`、十六进制 SHA）上跑 30 个查询（精确、CJK、代码词、短语、前缀、`NOT`），调用 `scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替采样，三方 stdout SHA-256 逐字节一致。Pion 在建索引时现场分词，SQLite FTS5 摄入同源 `fts5_index_text` 产出的 token。编译器 `AFK-surf/pion@8d110a3`。详见 [`packages/fts/README.md`](packages/fts/README.md)。
