@@ -66,7 +66,36 @@ static inline CRYPTO_TARGET Vec mul_hi(Vec a, Vec b) {
     return vreinterpretq_u8_p128(vmull_high_p64(vreinterpretq_p64_u8(a), vreinterpretq_p64_u8(b)));
 }
 
-static inline CRYPTO_TARGET Vec reflect_bytes(Vec x) { return vrbitq_u8(x); }
+/* GHASH's wire encoding gives the most significant bit of each byte the lowest exponent in
+ * that byte: RBIT reflects the bits within bytes, so a block is the polynomial with x^i at bit i
+ * and PMULL multiplies it directly (one instruction per block). */
+static inline CRYPTO_TARGET Vec gf_in(Vec x) { return vrbitq_u8(x); }
+static inline CRYPTO_TARGET Vec gf_out(Vec x) { return vrbitq_u8(x); }
+
+/* hi * x^128 + lo modulo x^128 + x^7 + x^2 + x + 1: fold the high terms twice (the first
+ * multiplication can overflow the 128-bit field by at most seven bits). */
+static inline CRYPTO_TARGET Vec gf_fold(Vec lo, Vec hi) {
+    const Vec polynomial = vec_make(0x87, 0);
+    Vec lower = mul_lo(hi, polynomial);
+    Vec upper = mul_lo(swap64(hi), polynomial);
+    return vxor(vxor(lo, lower), vxor(up64(upper), mul_lo(down64(upper), polynomial)));
+}
+
+static inline CRYPTO_TARGET Vec gf_key(Vec e0) { return vrbitq_u8(e0); }
+
+static inline uint64_t gf_reverse64(uint64_t x) {
+    x = (x >> 32) | (x << 32);
+    x = ((x >> 16) & 0x0000ffff0000ffffULL) | ((x & 0x0000ffff0000ffffULL) << 16);
+    return ((x >> 8) & 0x00ff00ff00ff00ffULL) | ((x & 0x00ff00ff00ff00ffULL) << 8);
+}
+
+static inline CRYPTO_TARGET Vec gf_lengths(uint64_t aad_bits, uint64_t text_bits) {
+    return vrbitq_u8(vec_make(gf_reverse64(aad_bits), gf_reverse64(text_bits)));
+}
+
+static inline CRYPTO_TARGET int vec_equal(Vec a, Vec b) {
+    return vminvq_u8(vceqq_u8(a, b)) == 0xff;
+}
 
 static inline CRYPTO_TARGET uint32_t aes_subword(uint32_t word) {
     Vec x = vreinterpretq_u8_u32(vdupq_n_u32(word));

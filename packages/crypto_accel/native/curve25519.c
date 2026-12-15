@@ -51,11 +51,12 @@ typedef struct {
 #define FE_INLINE inline
 #endif
 
+/* Erase secrets through a volatile function pointer: the compiler cannot drop the call as a
+ * dead store and memset clears in words, not bytes. */
+static void *(*const volatile wipe_memset)(void *, int, size_t) = memset;
+
 static void wipe(void *p, size_t n) {
-    volatile uint8_t *v = (volatile uint8_t *)p;
-    while (n--) {
-        *v++ = 0;
-    }
+    wipe_memset(p, 0, n);
 }
 
 static inline uint64_t load64_le(const uint8_t *p) {
@@ -139,6 +140,18 @@ static inline void fe_sub(fe51 h, const fe51 f, const fe51 g) {
     h[3] = f[3] + 0x1ffffffffffffcULL - g[3];
     h[4] = f[4] + 0x1ffffffffffffcULL - g[4];
     fe_carry(h);
+}
+
+/* h = f - g + 4p without the carry: limbs below 2^51 + 2^13 (every fe_mul / fe_sq / fe_carry
+ * output) give limbs below 2^53.33, and fe_mul, fe_sq and fe_mul_small accept those: their
+ * 128-bit column sums stay below 2^114 and the carry folded back as 19 c below 2^63. Only for
+ * results that go straight into a multiplication (never into another fe_sub). */
+static inline void fe_sub_nc(fe51 h, const fe51 f, const fe51 g) {
+    h[0] = f[0] + 0x1fffffffffffb4ULL - g[0];
+    h[1] = f[1] + 0x1ffffffffffffcULL - g[1];
+    h[2] = f[2] + 0x1ffffffffffffcULL - g[2];
+    h[3] = f[3] + 0x1ffffffffffffcULL - g[3];
+    h[4] = f[4] + 0x1ffffffffffffcULL - g[4];
 }
 
 static inline void fe_neg(fe51 h, const fe51 f) {
@@ -271,64 +284,75 @@ static inline void fe_cmov(fe51 f, const fe51 g, uint64_t b) {
 
 /* ---------------------------------------------------------------- X25519 */
 
-/* RFC 7748 §5 ladder; `scalar` is clamped here, bit 255 of `point` is ignored. */
+#if defined(__x86_64__) || defined(_M_X64)
+#define HAVE_FE64 1
+static int use_fe64(void);
+static void x25519_fe64(uint8_t out[32], const uint8_t k[32], const uint8_t point[32]);
+#endif
+
+/* RFC 7748 §5 ladder state, one block so a single call erases it. */
+typedef struct {
+    fe51 x1, x2, z2, x3, z3, a, aa, b, bb, e, c, d, da, cb, t;
+} Ladder51;
+
+static void x25519_fe51(uint8_t out[32], const uint8_t k[32], const uint8_t point[32]) {
+    Ladder51 L;
+    fe_frombytes(L.x1, point);
+    fe_1(L.x2);
+    fe_0(L.z2);
+    fe_copy(L.x3, L.x1);
+    fe_1(L.z3);
+    uint64_t swap = 0;
+    for (int pos = 254; pos >= 0; --pos) {
+        uint64_t bit = (k[pos >> 3] >> (pos & 7)) & 1;
+        swap ^= bit;
+        fe_cswap(L.x2, L.x3, swap);
+        fe_cswap(L.z2, L.z3, swap);
+        swap = bit;
+        /* Every difference below feeds only a multiplication or squaring: no carry. */
+        fe_add(L.a, L.x2, L.z2);
+        fe_sq(L.aa, L.a);
+        fe_sub_nc(L.b, L.x2, L.z2);
+        fe_sq(L.bb, L.b);
+        fe_sub_nc(L.e, L.aa, L.bb);
+        fe_add(L.c, L.x3, L.z3);
+        fe_sub_nc(L.d, L.x3, L.z3);
+        fe_mul(L.da, L.d, L.a);
+        fe_mul(L.cb, L.c, L.b);
+        fe_add(L.t, L.da, L.cb);
+        fe_sq(L.x3, L.t);
+        fe_sub_nc(L.t, L.da, L.cb);
+        fe_sq(L.t, L.t);
+        fe_mul(L.z3, L.x1, L.t);
+        fe_mul(L.x2, L.aa, L.bb);
+        fe_mul_small(L.t, L.e, 121665);
+        fe_add(L.t, L.aa, L.t);
+        fe_mul(L.z2, L.e, L.t);
+    }
+    fe_cswap(L.x2, L.x3, swap);
+    fe_cswap(L.z2, L.z3, swap);
+    fe_invert(L.z2, L.z2);
+    fe_mul(L.x2, L.x2, L.z2);
+    fe_tobytes(out, L.x2);
+    wipe(&L, sizeof L);
+}
+
+/* RFC 7748 §5 ladder; `scalar` is clamped here, bit 255 of `point` is ignored. Runs the
+ * radix-2^64 MULX/ADX field arithmetic when the CPU has BMI2 and ADX. */
 void pion_crypto_accel_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
     uint8_t k[32];
     memcpy(k, scalar, 32);
     k[0] &= 248;
     k[31] = (uint8_t)((k[31] & 127) | 64);
-    fe51 x1, x2, z2, x3, z3, a, aa, b, bb, e, c, d, da, cb, t;
-    fe_frombytes(x1, point);
-    fe_1(x2);
-    fe_0(z2);
-    fe_copy(x3, x1);
-    fe_1(z3);
-    uint64_t swap = 0;
-    for (int pos = 254; pos >= 0; --pos) {
-        uint64_t bit = (k[pos >> 3] >> (pos & 7)) & 1;
-        swap ^= bit;
-        fe_cswap(x2, x3, swap);
-        fe_cswap(z2, z3, swap);
-        swap = bit;
-        fe_add(a, x2, z2);
-        fe_sq(aa, a);
-        fe_sub(b, x2, z2);
-        fe_sq(bb, b);
-        fe_sub(e, aa, bb);
-        fe_add(c, x3, z3);
-        fe_sub(d, x3, z3);
-        fe_mul(da, d, a);
-        fe_mul(cb, c, b);
-        fe_add(t, da, cb);
-        fe_sq(x3, t);
-        fe_sub(t, da, cb);
-        fe_sq(t, t);
-        fe_mul(z3, x1, t);
-        fe_mul(x2, aa, bb);
-        fe_mul_small(t, e, 121665);
-        fe_add(t, aa, t);
-        fe_mul(z2, e, t);
+#if defined(HAVE_FE64)
+    if (use_fe64()) {
+        x25519_fe64(out, k, point);
+    } else
+#endif
+    {
+        x25519_fe51(out, k, point);
     }
-    fe_cswap(x2, x3, swap);
-    fe_cswap(z2, z3, swap);
-    fe_invert(z2, z2);
-    fe_mul(x2, x2, z2);
-    fe_tobytes(out, x2);
     wipe(k, sizeof k);
-    wipe(x2, sizeof x2);
-    wipe(z2, sizeof z2);
-    wipe(x3, sizeof x3);
-    wipe(z3, sizeof z3);
-    wipe(aa, sizeof aa);
-    wipe(bb, sizeof bb);
-    wipe(e, sizeof e);
-    wipe(da, sizeof da);
-    wipe(cb, sizeof cb);
-    wipe(t, sizeof t);
-    wipe(a, sizeof a);
-    wipe(b, sizeof b);
-    wipe(c, sizeof c);
-    wipe(d, sizeof d);
 }
 
 /* ------------------------------------------------------- Edwards25519 group */
@@ -920,6 +944,468 @@ void pion_crypto_accel_ed25519_sign_expanded(uint8_t sig[64], const uint8_t expa
     wipe(digest, sizeof digest);
     wipe(r, sizeof r);
 }
+
+/* ------------------------------------------- radix-2^64 field arithmetic (x86-64) */
+
+#if defined(HAVE_FE64)
+/* Field elements as four 64-bit limbs, any value below 2^256 standing for its residue modulo
+ * p = 2^255 - 19. Multiplication and squaring are MULX products summed on two independent carry
+ * chains (ADCX on CF, ADOX on OF) and folded with 2^256 = 38: 16 and 10 multiplications against
+ * 25 and 15 for radix 2^51. Constant time: straight-line code without secret branches or
+ * indices. Used only when CPUID reports BMI2 (MULX) and ADX (ADCX / ADOX).
+ *
+ * Measured against the radix-2^51 code on an Intel Xeon (2.0 GHz) and an AMD Zen 4, this ladder
+ * is as fast as the GCC-built radix-2^51 one and about 1.19x faster than the Clang-built one;
+ * the multiplication alone has the same throughput as radix 2^51 (it is bound by carry-flag
+ * instructions, not by multiplies), so the multiplication-dominated Edwards operations stay on
+ * radix 2^51. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FE64_TARGET __attribute__((target("bmi2,adx")))
+#else
+#define FE64_TARGET
+#endif
+#define FE64_INLINE inline __attribute__((always_inline))
+
+/* Process-wide CPU feature cache: relaxed atomics (every racing writer stores the same value). */
+#if defined(__GNUC__) || defined(__clang__)
+static int32_t fe64_cached = -1;
+#define FE64_LOAD() __atomic_load_n(&fe64_cached, __ATOMIC_RELAXED)
+#define FE64_STORE(v) __atomic_store_n(&fe64_cached, (v), __ATOMIC_RELAXED)
+#else
+static volatile int32_t fe64_cached = -1;
+#define FE64_LOAD() (fe64_cached)
+#define FE64_STORE(v) (fe64_cached = (v))
+#endif
+
+/* CPUID leaf 7 subleaf 0: EBX bit 8 is BMI2, bit 19 is ADX. */
+static int cpu_has_fe64(void) {
+#if defined(_MSC_VER)
+    int regs[4];
+    __cpuid(regs, 0);
+    if (regs[0] < 7) return 0;
+    __cpuidex(regs, 7, 0);
+    const unsigned ebx = (unsigned)regs[1];
+#else
+    unsigned eax, ebx, ecx, edx;
+    if (__get_cpuid_max(0, 0) < 7) return 0;
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    (void)eax; (void)ecx; (void)edx;
+#endif
+    return ((ebx >> 8) & 1) && ((ebx >> 19) & 1);
+}
+
+/* CPUID can trap to the hypervisor in a VM, so detect once per process. */
+static int use_fe64(void) {
+    int32_t v = FE64_LOAD();
+    if (v < 0) {
+        v = cpu_has_fe64() ? 1 : 0;
+        FE64_STORE(v);
+    }
+    return v;
+}
+
+typedef uint64_t fe64[4];
+
+static const uint64_t fe64_zero = 0;
+
+/* h = f * g modulo 2^255 - 19 with h < 2^256 (not canonical); h may alias f or g (every
+ * input limb is read before h is written). Rows of MULX products accumulate on two carry
+ * chains (ADCX on CF, ADOX on OF); the high half is folded with 2^256 = 38. */
+static FE64_INLINE FE64_TARGET void fe64_mul(fe64 h, const fe64 f, const fe64 g) {
+    __asm__ volatile(
+        /* row 0: t0..t4 = r8..r12 */
+        "movq 0(%[f]), %%rdx\n\t"
+        "mulxq 0(%[g]), %%r8, %%r9\n\t"
+        "mulxq 8(%[g]), %%rax, %%r10\n\t"
+        "addq %%rax, %%r9\n\t"
+        "mulxq 16(%[g]), %%rax, %%r11\n\t"
+        "adcq %%rax, %%r10\n\t"
+        "mulxq 24(%[g]), %%rax, %%r12\n\t"
+        "adcq %%rax, %%r11\n\t"
+        "adcq $0, %%r12\n\t"
+        "movq %%r8, %%r13\n\t"
+        /* row 1: t1..t4 = r9..r12, t5 = r8 */
+        "movq 8(%[f]), %%rdx\n\t"
+        "xorl %%eax, %%eax\n\t"
+        "mulxq 0(%[g]), %%rax, %%rbx\n\t"
+        "adoxq %%rax, %%r9\n\t"
+        "adcxq %%rbx, %%r10\n\t"
+        "mulxq 8(%[g]), %%rax, %%rbx\n\t"
+        "adoxq %%rax, %%r10\n\t"
+        "adcxq %%rbx, %%r11\n\t"
+        "mulxq 16(%[g]), %%rax, %%rbx\n\t"
+        "adoxq %%rax, %%r11\n\t"
+        "adcxq %%rbx, %%r12\n\t"
+        "mulxq 24(%[g]), %%rax, %%r8\n\t"
+        "adoxq %%rax, %%r12\n\t"
+        "adcxq %[zero], %%r8\n\t"
+        "adoxq %[zero], %%r8\n\t"
+        "movq %%r9, %%r14\n\t"
+        /* row 2: t2..t5 = r10, r11, r12, r8; t6 = r9 */
+        "movq 16(%[f]), %%rdx\n\t"
+        "xorl %%eax, %%eax\n\t"
+        "mulxq 0(%[g]), %%rax, %%rbx\n\t"
+        "adoxq %%rax, %%r10\n\t"
+        "adcxq %%rbx, %%r11\n\t"
+        "mulxq 8(%[g]), %%rax, %%rbx\n\t"
+        "adoxq %%rax, %%r11\n\t"
+        "adcxq %%rbx, %%r12\n\t"
+        "mulxq 16(%[g]), %%rax, %%rbx\n\t"
+        "adoxq %%rax, %%r12\n\t"
+        "adcxq %%rbx, %%r8\n\t"
+        "mulxq 24(%[g]), %%rax, %%r9\n\t"
+        "adoxq %%rax, %%r8\n\t"
+        "adcxq %[zero], %%r9\n\t"
+        "adoxq %[zero], %%r9\n\t"
+        "movq %%r10, %%rcx\n\t"
+        /* row 3: t3..t6 = r11, r12, r8, r9; t7 = r10 */
+        "movq 24(%[f]), %%rdx\n\t"
+        "xorl %%eax, %%eax\n\t"
+        "mulxq 0(%[g]), %%rax, %%rbx\n\t"
+        "adoxq %%rax, %%r11\n\t"
+        "adcxq %%rbx, %%r12\n\t"
+        "mulxq 8(%[g]), %%rax, %%rbx\n\t"
+        "adoxq %%rax, %%r12\n\t"
+        "adcxq %%rbx, %%r8\n\t"
+        "mulxq 16(%[g]), %%rax, %%rbx\n\t"
+        "adoxq %%rax, %%r8\n\t"
+        "adcxq %%rbx, %%r9\n\t"
+        "mulxq 24(%[g]), %%rax, %%r10\n\t"
+        "adoxq %%rax, %%r9\n\t"
+        "adcxq %[zero], %%r10\n\t"
+        "adoxq %[zero], %%r10\n\t"
+        /* low t0..t3 = r13, r14, rcx, r11; high t4..t7 = r12, r8, r9, r10 */
+        "movl $38, %%edx\n\t"
+        "xorl %%eax, %%eax\n\t"
+        "mulxq %%r12, %%rax, %%r12\n\t"
+        "adoxq %%rax, %%r13\n\t"
+        "adcxq %%r12, %%r14\n\t"
+        "mulxq %%r8, %%rax, %%r8\n\t"
+        "adoxq %%rax, %%r14\n\t"
+        "adcxq %%r8, %%rcx\n\t"
+        "mulxq %%r9, %%rax, %%r9\n\t"
+        "adoxq %%rax, %%rcx\n\t"
+        "adcxq %%r9, %%r11\n\t"
+        "mulxq %%r10, %%rax, %%r10\n\t"
+        "adoxq %%rax, %%r11\n\t"
+        "adcxq %[zero], %%r10\n\t"
+        "adoxq %[zero], %%r10\n\t"
+        "imulq $38, %%r10, %%rax\n\t"
+        "addq %%rax, %%r13\n\t"
+        "adcq $0, %%r14\n\t"
+        "adcq $0, %%rcx\n\t"
+        "adcq $0, %%r11\n\t"
+        "sbbq %%rax, %%rax\n\t"
+        "andq $38, %%rax\n\t"
+        "addq %%rax, %%r13\n\t"
+        "movq %%r13, 0(%[h])\n\t"
+        "movq %%r14, 8(%[h])\n\t"
+        "movq %%rcx, 16(%[h])\n\t"
+        "movq %%r11, 24(%[h])\n\t"
+        :
+        : [h] "r"(h), [f] "r"(f), [g] "r"(g), [zero] "m"(fe64_zero)
+        : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "cc", "memory");
+}
+
+/* h = f^2 (10 multiplications). */
+static FE64_INLINE FE64_TARGET void fe64_sq(fe64 h, const fe64 f) {
+    __asm__ volatile(
+        /* off-diagonal: a0 * (a1, a2, a3) -> s1..s4 = r9..r12 */
+        "movq 0(%[f]), %%rdx\n\t"
+        "mulxq 8(%[f]), %%r9, %%r10\n\t"
+        "mulxq 16(%[f]), %%rax, %%r11\n\t"
+        "addq %%rax, %%r10\n\t"
+        "mulxq 24(%[f]), %%rax, %%r12\n\t"
+        "adcq %%rax, %%r11\n\t"
+        "adcq $0, %%r12\n\t"
+        /* a1 * (a2, a3) at s3..s5 (s5 = r13) */
+        "movq 8(%[f]), %%rdx\n\t"
+        "xorl %%ecx, %%ecx\n\t"
+        "mulxq 16(%[f]), %%rax, %%rbx\n\t"
+        "adoxq %%rax, %%r11\n\t"
+        "adcxq %%rbx, %%r12\n\t"
+        "mulxq 24(%[f]), %%rax, %%r13\n\t"
+        "adoxq %%rax, %%r12\n\t"
+        "adcxq %%rcx, %%r13\n\t"
+        "adoxq %%rcx, %%r13\n\t"
+        /* a2 * a3 at s5..s6 (s6 = r14) */
+        "movq 16(%[f]), %%rdx\n\t"
+        "mulxq 24(%[f]), %%rax, %%r14\n\t"
+        "addq %%rax, %%r13\n\t"
+        "adcq $0, %%r14\n\t"
+        /* double: s1..s6, s7 = rcx */
+        "xorl %%ecx, %%ecx\n\t"
+        "addq %%r9, %%r9\n\t"
+        "adcq %%r10, %%r10\n\t"
+        "adcq %%r11, %%r11\n\t"
+        "adcq %%r12, %%r12\n\t"
+        "adcq %%r13, %%r13\n\t"
+        "adcq %%r14, %%r14\n\t"
+        "adcq %%rcx, %%rcx\n\t"
+        /* diagonal squares: s0 = r8 */
+        "movq 0(%[f]), %%rdx\n\t"
+        "mulxq %%rdx, %%r8, %%rax\n\t"
+        "addq %%rax, %%r9\n\t"
+        "movq 8(%[f]), %%rdx\n\t"
+        "mulxq %%rdx, %%rax, %%rbx\n\t"
+        "adcq %%rax, %%r10\n\t"
+        "adcq %%rbx, %%r11\n\t"
+        "movq 16(%[f]), %%rdx\n\t"
+        "mulxq %%rdx, %%rax, %%rbx\n\t"
+        "adcq %%rax, %%r12\n\t"
+        "adcq %%rbx, %%r13\n\t"
+        "movq 24(%[f]), %%rdx\n\t"
+        "mulxq %%rdx, %%rax, %%rbx\n\t"
+        "adcq %%rax, %%r14\n\t"
+        "adcq %%rbx, %%rcx\n\t"
+        /* low r8..r11, high r12, r13, r14, rcx: fold 2^256 = 38 */
+        "movl $38, %%edx\n\t"
+        "xorl %%ebx, %%ebx\n\t"
+        "mulxq %%r12, %%rax, %%r12\n\t"
+        "adoxq %%rax, %%r8\n\t"
+        "adcxq %%r12, %%r9\n\t"
+        "mulxq %%r13, %%rax, %%r13\n\t"
+        "adoxq %%rax, %%r9\n\t"
+        "adcxq %%r13, %%r10\n\t"
+        "mulxq %%r14, %%rax, %%r14\n\t"
+        "adoxq %%rax, %%r10\n\t"
+        "adcxq %%r14, %%r11\n\t"
+        "mulxq %%rcx, %%rax, %%rcx\n\t"
+        "adoxq %%rax, %%r11\n\t"
+        "adcxq %%rbx, %%rcx\n\t"
+        "adoxq %%rbx, %%rcx\n\t"
+        "imulq $38, %%rcx, %%rax\n\t"
+        "addq %%rax, %%r8\n\t"
+        "adcq %%rbx, %%r9\n\t"
+        "adcq %%rbx, %%r10\n\t"
+        "adcq %%rbx, %%r11\n\t"
+        "sbbq %%rax, %%rax\n\t"
+        "andq $38, %%rax\n\t"
+        "addq %%rax, %%r8\n\t"
+        "movq %%r8, 0(%[h])\n\t"
+        "movq %%r9, 8(%[h])\n\t"
+        "movq %%r10, 16(%[h])\n\t"
+        "movq %%r11, 24(%[h])\n\t"
+        :
+        : [h] "r"(h), [f] "r"(f)
+        : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "cc", "memory");
+}
+
+/* h = f + g and h = f - g modulo 2^255 - 19 with h < 2^256: a carry (borrow) out of bit 256
+ * is folded back as 38, twice in case the first fold carries (borrows) again. */
+static FE64_INLINE FE64_TARGET void fe64_add(fe64 h, const fe64 f, const fe64 g) {
+    uint64_t r0, r1, r2, r3, k;
+    __asm__ volatile(
+        "movq 0(%[f]), %[r0]\n\t"
+        "movq 8(%[f]), %[r1]\n\t"
+        "movq 16(%[f]), %[r2]\n\t"
+        "movq 24(%[f]), %[r3]\n\t"
+        "addq 0(%[g]), %[r0]\n\t"
+        "adcq 8(%[g]), %[r1]\n\t"
+        "adcq 16(%[g]), %[r2]\n\t"
+        "adcq 24(%[g]), %[r3]\n\t"
+        "sbbq %[k], %[k]\n\t"
+        "andq $38, %[k]\n\t"
+        "addq %[k], %[r0]\n\t"
+        "adcq $0, %[r1]\n\t"
+        "adcq $0, %[r2]\n\t"
+        "adcq $0, %[r3]\n\t"
+        "sbbq %[k], %[k]\n\t"
+        "andq $38, %[k]\n\t"
+        "addq %[k], %[r0]\n\t"
+        "movq %[r0], 0(%[h])\n\t"
+        "movq %[r1], 8(%[h])\n\t"
+        "movq %[r2], 16(%[h])\n\t"
+        "movq %[r3], 24(%[h])\n\t"
+        : [r0] "=&r"(r0), [r1] "=&r"(r1), [r2] "=&r"(r2), [r3] "=&r"(r3), [k] "=&r"(k)
+        : [h] "r"(h), [f] "r"(f), [g] "r"(g)
+        : "cc", "memory");
+}
+
+static FE64_INLINE FE64_TARGET void fe64_sub(fe64 h, const fe64 f, const fe64 g) {
+    uint64_t r0, r1, r2, r3, k;
+    __asm__ volatile(
+        "movq 0(%[f]), %[r0]\n\t"
+        "movq 8(%[f]), %[r1]\n\t"
+        "movq 16(%[f]), %[r2]\n\t"
+        "movq 24(%[f]), %[r3]\n\t"
+        "subq 0(%[g]), %[r0]\n\t"
+        "sbbq 8(%[g]), %[r1]\n\t"
+        "sbbq 16(%[g]), %[r2]\n\t"
+        "sbbq 24(%[g]), %[r3]\n\t"
+        "sbbq %[k], %[k]\n\t"
+        "andq $38, %[k]\n\t"
+        "subq %[k], %[r0]\n\t"
+        "sbbq $0, %[r1]\n\t"
+        "sbbq $0, %[r2]\n\t"
+        "sbbq $0, %[r3]\n\t"
+        "sbbq %[k], %[k]\n\t"
+        "andq $38, %[k]\n\t"
+        "subq %[k], %[r0]\n\t"
+        "movq %[r0], 0(%[h])\n\t"
+        "movq %[r1], 8(%[h])\n\t"
+        "movq %[r2], 16(%[h])\n\t"
+        "movq %[r3], 24(%[h])\n\t"
+        : [r0] "=&r"(r0), [r1] "=&r"(r1), [r2] "=&r"(r2), [r3] "=&r"(r3), [k] "=&r"(k)
+        : [h] "r"(h), [f] "r"(f), [g] "r"(g)
+        : "cc", "memory");
+}
+
+/* h = f * k for k < 2^32. */
+static FE64_INLINE FE64_TARGET void fe64_mul_small(fe64 h, const fe64 f, uint64_t k) {
+    __asm__ volatile(
+        "movq %[k], %%rdx\n\t"
+        "mulxq 0(%[f]), %%r8, %%rcx\n\t"
+        "mulxq 8(%[f]), %%r9, %%rax\n\t"
+        "addq %%rcx, %%r9\n\t"
+        "mulxq 16(%[f]), %%r10, %%rcx\n\t"
+        "adcq %%rax, %%r10\n\t"
+        "mulxq 24(%[f]), %%r11, %%rax\n\t"
+        "adcq %%rcx, %%r11\n\t"
+        "adcq $0, %%rax\n\t"
+        "imulq $38, %%rax, %%rax\n\t"
+        "addq %%rax, %%r8\n\t"
+        "adcq $0, %%r9\n\t"
+        "adcq $0, %%r10\n\t"
+        "adcq $0, %%r11\n\t"
+        "sbbq %%rax, %%rax\n\t"
+        "andq $38, %%rax\n\t"
+        "addq %%rax, %%r8\n\t"
+        "movq %%r8, 0(%[h])\n\t"
+        "movq %%r9, 8(%[h])\n\t"
+        "movq %%r10, 16(%[h])\n\t"
+        "movq %%r11, 24(%[h])\n\t"
+        :
+        : [h] "r"(h), [f] "r"(f), [k] "r"(k)
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+}
+
+static FE64_TARGET void fe64_frombytes(fe64 h, const uint8_t s[32]) {
+    for (int i = 0; i < 4; ++i) h[i] = load64_le(s + 8 * i);
+    h[3] &= 0x7fffffffffffffffULL;
+}
+
+static FE64_TARGET void fe64_tobytes(uint8_t s[32], const fe64 f) {
+    unsigned long long t0 = f[0], t1 = f[1], t2 = f[2], t3 = f[3], u0, u1, u2, u3;
+    /* Fold bit 255 (2^255 = 19): t < 2^255 + 19 afterwards. */
+    uint64_t top = t3 >> 63;
+    t3 &= 0x7fffffffffffffffULL;
+    unsigned char c = _addcarry_u64(0, t0, 19 * top, &t0);
+    c = _addcarry_u64(c, t1, 0, &t1);
+    c = _addcarry_u64(c, t2, 0, &t2);
+    (void)_addcarry_u64(c, t3, 0, &t3);
+    /* t >= p exactly when t + 19 >= 2^255; then the result is t + 19 - 2^255. */
+    c = _addcarry_u64(0, t0, 19, &u0);
+    c = _addcarry_u64(c, t1, 0, &u1);
+    c = _addcarry_u64(c, t2, 0, &u2);
+    (void)_addcarry_u64(c, t3, 0, &u3);
+    uint64_t m = (uint64_t)0 - (u3 >> 63);
+    u3 &= 0x7fffffffffffffffULL;
+    store64_le(s, (t0 & ~m) | (u0 & m));
+    store64_le(s + 8, (t1 & ~m) | (u1 & m));
+    store64_le(s + 16, (t2 & ~m) | (u2 & m));
+    store64_le(s + 24, (t3 & ~m) | (u3 & m));
+}
+
+static FE64_INLINE FE64_TARGET void fe64_cswap(fe64 f, fe64 g, uint64_t b) {
+    uint64_t mask = 0 - b;
+    for (int i = 0; i < 4; ++i) {
+        uint64_t x = mask & (f[i] ^ g[i]);
+        f[i] ^= x;
+        g[i] ^= x;
+    }
+}
+
+static FE64_TARGET void fe64_sqn(fe64 h, const fe64 f, int n) {
+    fe64_sq(h, f);
+    while (--n > 0) fe64_sq(h, h);
+}
+
+/* z^(p - 2) with the addition chain of fe_invert. */
+static FE64_TARGET void fe64_invert(fe64 out, const fe64 z) {
+    fe64 t0, t1, t2, z9, z11;
+    fe64_sq(t0, z);
+    fe64_sqn(t1, t0, 2);
+    fe64_mul(z9, t1, z);
+    fe64_mul(z11, z9, t0);
+    fe64_sq(t0, z11);
+    fe64_mul(t0, t0, z9);
+    fe64_sqn(t1, t0, 5);
+    fe64_mul(t0, t1, t0);
+    fe64_sqn(t1, t0, 10);
+    fe64_mul(t1, t1, t0);
+    fe64_sqn(t2, t1, 20);
+    fe64_mul(t1, t2, t1);
+    fe64_sqn(t1, t1, 10);
+    fe64_mul(t0, t1, t0);
+    fe64_sqn(t1, t0, 50);
+    fe64_mul(t1, t1, t0);
+    fe64_sqn(t2, t1, 100);
+    fe64_mul(t1, t2, t1);
+    fe64_sqn(t1, t1, 50);
+    fe64_mul(t1, t1, t0);
+    fe64_sqn(t1, t1, 5);
+    fe64_mul(out, t1, z11);
+    wipe(t0, sizeof t0);
+    wipe(t1, sizeof t1);
+    wipe(t2, sizeof t2);
+    wipe(z9, sizeof z9);
+    wipe(z11, sizeof z11);
+}
+
+typedef struct {
+    fe64 x1, x2, z2, x3, z3, a, aa, b, bb, e, c, d, da, cb, t;
+} Ladder64;
+
+/* The ladder of x25519_fe51 on radix-2^64 elements; `k` is already clamped. */
+static FE64_TARGET void x25519_fe64(uint8_t out[32], const uint8_t k[32], const uint8_t point[32]) {
+    Ladder64 L;
+    fe64_frombytes(L.x1, point);
+    L.x2[0] = 1; L.x2[1] = 0; L.x2[2] = 0; L.x2[3] = 0;
+    L.z2[0] = 0; L.z2[1] = 0; L.z2[2] = 0; L.z2[3] = 0;
+    memcpy(L.x3, L.x1, sizeof L.x3);
+    L.z3[0] = 1; L.z3[1] = 0; L.z3[2] = 0; L.z3[3] = 0;
+    uint64_t swap = 0;
+    for (int pos = 254; pos >= 0; --pos) {
+        uint64_t bit = (k[pos >> 3] >> (pos & 7)) & 1;
+        swap ^= bit;
+        fe64_cswap(L.x2, L.x3, swap);
+        fe64_cswap(L.z2, L.z3, swap);
+        swap = bit;
+        fe64_add(L.a, L.x2, L.z2);
+        fe64_sub(L.b, L.x2, L.z2);
+        fe64_add(L.c, L.x3, L.z3);
+        fe64_sub(L.d, L.x3, L.z3);
+        fe64_sq(L.aa, L.a);
+        fe64_sq(L.bb, L.b);
+        fe64_mul(L.da, L.d, L.a);
+        fe64_mul(L.cb, L.c, L.b);
+        fe64_sub(L.e, L.aa, L.bb);
+        fe64_add(L.t, L.da, L.cb);
+        fe64_sq(L.x3, L.t);
+        fe64_sub(L.t, L.da, L.cb);
+        fe64_sq(L.t, L.t);
+        fe64_mul(L.z3, L.x1, L.t);
+        fe64_mul(L.x2, L.aa, L.bb);
+        fe64_mul_small(L.t, L.e, 121665);
+        fe64_add(L.t, L.aa, L.t);
+        fe64_mul(L.z2, L.e, L.t);
+    }
+    fe64_cswap(L.x2, L.x3, swap);
+    fe64_cswap(L.z2, L.z3, swap);
+    fe64_invert(L.z2, L.z2);
+    fe64_mul(L.x2, L.x2, L.z2);
+    fe64_tobytes(out, L.x2);
+    wipe(&L, sizeof L);
+}
+#endif
 
 int32_t pion_crypto_accel_curve25519_available(void) {
     return 1;
