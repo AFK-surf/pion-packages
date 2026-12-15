@@ -7,7 +7,7 @@ Idiomatic pure Pion port of Rust [`pulldown-cmark`](https://github.com/pulldown-
 - **Upstream**: [`pulldown-cmark/pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark) `v0.13.1` (MIT)
 - **Specification**: [CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/) + GitHub Flavored Markdown (GFM) Tables, Strikethrough, Task Lists, Autolink Literals + CommonMark CJK-friendly emphasis amendments (Unicode 17)
 
-## Compliance & Test Coverage (`808 / 808` PASS, Native and Wasm32)
+## Compliance & Test Coverage (`812 / 812` PASS, Native and Wasm32)
 
 | Suite | Passed | Notes |
 | --- | ---: | --- |
