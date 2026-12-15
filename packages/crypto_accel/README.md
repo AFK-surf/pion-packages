@@ -304,11 +304,33 @@ native targets, and `thread_smoke` runs 8 threads that stream, sign with one sha
 and append to one shared hasher.
 
 The [Wycheproof](https://github.com/C2SP/wycheproof/tree/c0cfeee0654850a5f407628a00381e6e685227cd/testvectors_v1)
-fixtures include all 316 AES-GCM and 325 ChaCha20-Poly1305 records at that revision.
-The 103 AES-192 records exercise rejection of unsupported key lengths. The
-remaining records exercise their algorithm's nonce and authentication contract
-on both default dispatch and forced software. See the
+fixtures include all 316 AES-GCM, 325 ChaCha20-Poly1305, 210 Ed25519 and 518 X25519
+records at that revision. The 103 AES-192 records exercise rejection of unsupported key
+lengths. The remaining AEAD records exercise their algorithm's nonce and authentication
+contract on both default dispatch and forced software. The Ed25519 records run through
+`ed25519_verify_strict`, `Ed25519VerifyingKey` and `crypto::ed25519_verify_strict`, which
+must agree: valid signatures are accepted, the invalid ones (malleable or non-canonical S,
+non-canonical R, truncated or padded signatures, edge values) rejected, the 8 small-order
+public keys rejected and the 21 acceptable mixed-order ones accepted (their signatures
+satisfy the cofactorless equation). The X25519 records (twist points, non-canonical and bit-255 u,
+low-order u, edge-case scalars) run through `x25519` and `crypto::x25519`; the 31 low-order
+inputs with an all-zero secret are `SmallOrderPoint`. On a native x86-64 test machine with
+BMI2 and ADX they exercise the `fe64` kernels; the Wasm32 run exercises `crypto`. See the
 [Wycheproof license](testdata/WYCHEPROOF-LICENSE).
+
+`sh packages/crypto_accel/ctgrind/run.sh` (CI, Linux x86-64) checks the AES-GCM, X25519,
+Ed25519, SHA-512 and SHA-256 / HMAC kernels for secret-dependent branches and memory
+addresses under Valgrind memcheck: keys, scalars, seeds, nonces and plaintexts are marked
+undefined, the kernels are built at `-O2`, and the run must report 0 errors on both the
+`fe64` (MULX/ADX) and radix-2^51 curve code, the AES-NI/PCLMULQDQ AES-GCM code at 0 to
+1,000 bytes (seal, fused seal, open with a valid and a forged tag) and every SHA-256 kernel.
+The one declassified value is the tag-comparison mask of AES-GCM open (whether a tag
+verifies is public). Each secret-derived output must still be undefined before it is
+compared with its known answer, so lost taint fails the run. Controls guard against a blind
+checker: a secret branch, a secret table index and an early-exit compare must each be
+reported, and with the tag mask left secret the tag verdict of open must be the only report.
+Valgrind cannot run the VAES/VPCLMULQDQ AES-GCM path, so that path is not covered, and
+memcheck does not see variable-latency instructions.
 
 Run the Go standard library comparison with
 `sh packages/crypto_accel/bench/run_bench.sh /tmp/crypto-accel-bench` from the
