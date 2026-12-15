@@ -49,8 +49,18 @@ static const uint32_t K256[64] = {
 #if defined(__aarch64__) && !defined(__AARCH64EB__) && (defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__))
 #include <arm_neon.h>
 #if defined(__linux__) || defined(__ANDROID__)
-#include <asm/hwcap.h>
 #include <sys/auxv.h>
+#if defined(__has_include)
+#if __has_include(<asm/hwcap.h>)
+#include <asm/hwcap.h>
+#endif
+#else
+#include <asm/hwcap.h>
+#endif
+/* Linux arm64 UAPI bits for sysroots without kernel headers. */
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1UL << 6)
+#endif
 #endif
 #define SHA_ARM 1
 #if defined(__clang__)

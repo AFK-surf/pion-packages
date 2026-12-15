@@ -7,8 +7,21 @@
 #include <arm_neon.h>
 #endif
 #if defined(__linux__) || defined(__ANDROID__)
-#include <asm/hwcap.h>
 #include <sys/auxv.h>
+#if defined(__has_include)
+#if __has_include(<asm/hwcap.h>)
+#include <asm/hwcap.h>
+#endif
+#else
+#include <asm/hwcap.h>
+#endif
+/* Linux arm64 UAPI bits for sysroots without kernel headers. */
+#ifndef HWCAP_AES
+#define HWCAP_AES (1UL << 3)
+#endif
+#ifndef HWCAP_PMULL
+#define HWCAP_PMULL (1UL << 4)
+#endif
 #endif
 
 #if defined(__clang__)
