@@ -7571,6 +7571,34 @@ FontTools independently verified 232 mapped glyphs across both GID modes and
 five fonts, including two generated CFF1 fixtures. Reproduction commands are in
 [the package benchmark README](packages/font_subset/bench/README.md).
 
+### Variable CFF2
+
+Same CPU and operating system, pinned to one logical CPU. Pion native release
+used `d73fd5ede15833656a488865c54849404eab517a`. FontTools 4.69.1 ran on
+Python 3.13.5. The 1.88 MB Adobe Source Serif 4 Variable Roman input and 98
+requested GIDs were identical. Each process read the source bytes once and
+produced three compact variable CFF2 SFNTs per round, with cmap disabled.
+Timings include process startup, output serialization and the metrics report.
+The benchmark interleaved one warmup and five measured rounds per implementation.
+
+| Implementation | Median / min / P95 (ms) | Input MB/s | Peak RSS (MiB) | Output size (retained) |
+| --- | ---: | ---: | ---: | ---: |
+| Pion | 4.864 / 4.303 / 5.161 | 1162.07 | 4.19 | 85.12 KB (4.52%) |
+| FontTools | 1158.974 / 1135.154 / 1173.779 | 4.88 | 58.72 | 80.91 KB (4.29%) |
+
+Pion's median wall time was 238.27× lower and its output was 4.22 KB (5.21%)
+larger. Both programs emitted the same canonical advance and side-bearing
+report in every round, SHA-256
+`266496236f6ea7cf8fc522318e1171e19c42e9ebd5a78ecf21cace6ada8cace3`.
+The source SHA-256 was
+`867b73c6a954a4a64616906d179f94572a748790a1d022ebeeff07f56ea0221a`.
+Rust `subsetter` 0.2.6 with its variation feature converts CFF2 to static
+TrueType. FontTools provides the variable CFF2 comparison.
+
+FontTools separately verified 2,180 exact per-glyph comparisons of outlines,
+bounding boxes and `hmtx`, using two generated variable fonts and Source Serif
+in both GID modes at the default and four other axis locations.
+
 ## Folio Send Benchmarks
 
 Native release builds on an AMD Ryzen 7 PRO 8845HS (Linux x86_64), with each

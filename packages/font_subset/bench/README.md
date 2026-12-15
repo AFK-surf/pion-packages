@@ -30,3 +30,19 @@ their advances and side bearings. Its SHA-256 gate compares those reports.
 Font sizes are measured separately because table and subroutine retention
 policies differ. The timed programs load each source once and repeatedly
 subset it. Results are reported in the root [BENCHMARKS.md](../../../BENCHMARKS.md#font_subset).
+
+## Variable CFF2
+
+The FontTools validator creates two CFF2 fonts with two axes, multiple Font
+DICTs, `vsindex` and `blend`, global and local subroutines, and implicit
+and explicit HVAR mappings. It checks exact drawing commands, bounds,
+horizontal metrics, and empty omitted glyphs at the default and four other
+locations in both GID modes. The Source Serif 4 Variable Roman input is
+downloaded into the scratch directory.
+
+```sh
+SOURCE_SERIF="$OUT/SourceSerif4Variable-Roman.otf"
+curl -fL https://raw.githubusercontent.com/adobe-fonts/source-serif/80d3f8894c09c937bebfa9011247d2e1c79fd6f4/VAR/SourceSerif4Variable-Roman.otf -o "$SOURCE_SERIF"
+python3 -B packages/font_subset/bench/validate_cff2.py "$OUT/font-subset-pion" "$SOURCE_SERIF"
+python3 -B packages/font_subset/bench/run_cff2.py "$OUT/font-subset-pion" "$SOURCE_SERIF" --out "$OUT"
+```
