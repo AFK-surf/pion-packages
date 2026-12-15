@@ -7468,8 +7468,8 @@ input MB per second. The ratio is Rust median divided by Pion median.
 | Catmull–Rom resize | 130.08 / 115.08 / 148.69 | 97.23 / 68.36 / 151.03 | 199.95 / 267.49 | 1.97 / 2.86 | 0.75× | `1306ca4f40c58736` |
 
 For pixel parity, the independent-channel path matched Rust on all 1,410,160
-channel values across 54 resize shapes (up, down, mixed, unequal input
-and output aspect ratios, one-pixel input, and seeded dimensions). The measured maximum absolute
-error was **0 LSB** for Nearest, Triangle, Catmull–Rom, Lanczos3, and Gaussian.
+channel values across 54 resize shapes, including mixed-axis scales, a
+one-pixel input and seeded dimensions. The measured maximum absolute error
+was **0 LSB** for Nearest, Triangle, Catmull–Rom, Lanczos3, and Gaussian.
 Mitchell and alpha-associated filtering have separate constant-color and
 transparency tests.

@@ -7,7 +7,8 @@ packed RGBA8, in top-to-bottom order with straight alpha.
   through `decode_with_limits(data, limits)`.
 - `decode_dib_with_limits(data, limits)` accepts a packed DIB without the
   14-byte BMP file header. `decode_icon_dib` handles an icon's doubled DIB height,
-  expected directory dimensions, and the optional 32-bit AND mask.
+  expected directory dimensions, and the one-bit AND mask. A 32-bit frame
+  may omit the mask.
 - `encode_rgb(width, height, rgb)` writes aligned 24-bit BGR scanlines.
   `encode_rgba(width, height, rgba)` writes a 32-bit sRGB BITMAPV4 file with
   explicit RGBA channel masks. Both write bottom-up rows with zero padding.
