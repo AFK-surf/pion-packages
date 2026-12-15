@@ -5312,6 +5312,48 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41, self-
 
 Notes: `dmath::parse_double` (`0.04x`) trails glibc `strtod` due to its pure-Pion big-integer fallback path, and `dmath` transcendental math (`0.37x` vs C `libm -O2`) trades throughput for cross-platform bit-exact Native/Wasm32 determinism.
 
+## Updater v0.3.1 (delta encoding and replay)
+
+Linux x86-64, 12 vCPUs (Xeon @ 2.20 GHz without SHA-NI), Pion `d44d56b1` release. The inputs and
+reference are the same as in [0.3.0](#updater-v030-sa-is--bsdiff-delta-encoder). Both package
+versions were linked locally to the same CLI. Its file reads, delta generation, replay, checks,
+digest reporting and atomic write are included. The reference includes Node.js, C with one zlib worker
+and verification. All runs use 1 MiB chunks and level 6. The first round ran 0.3.0, 0.3.1, C and
+the second reversed that order. RSS is the largest sum across the process tree sampled every 20 ms.
+
+| Input | Encoder | Wall (s), both rounds | Peak RSS (MiB) | Delta (bytes) |
+| --- | --- | ---: | ---: | ---: |
+| Real | 0.3.0 | 31.03 / 31.23 | 789.6 | 3,596,779 |
+| Real | 0.3.1 | 24.68 / 24.87 | 789.7 | 3,596,779 |
+| Real | C | 13.43 / 13.42 | 1,452.4 | 3,528,699 |
+| Synthetic | 0.3.0 | 12.46 / 12.42 | 391.7 | 1,324,674 |
+| Synthetic | 0.3.1 | 8.52 / 8.49 | 391.7 | 1,324,674 |
+| Synthetic | C | 3.66 / 3.64 | 691.7 | 1,302,037 |
+
+The two Pion releases produced byte-identical deltas. The decompressed records also matched C.
+Mean wall time fell **20.4%** on real and **31.6%** on synthetic, to **1.85×** and **2.33×**
+the reference. Both still exceed 1.3×. These are end-to-end comparisons with different verification
+costs. The CLI hashes the old tree three times and the new data twice (including the reconstructed
+bytes). The package now uses `crypto_accel` for three of those operations. Its native SHA-256
+implementation used portable C on this CPU. The CLI still uses `crypto` for its own digests.
+
+One separate instrumented run per version and input, in seconds. The encoder includes the old
+digest. Replay includes old and reconstructed digest checks. The final row counts all hashes,
+including those already in the two preceding totals. Search and output exclude compression.
+
+| Stage | Real 0.3.0 | Real 0.3.1 | Synthetic 0.3.0 | Synthetic 0.3.1 |
+| --- | ---: | ---: | ---: | ---: |
+| Whole files | 0.28 | 0.32 | 0.25 | 0.27 |
+| Same blocks | 1.03 | 0.89 | 0.34 | 0.30 |
+| SA-IS | 5.81 | 5.27 | 0.63 | 0.58 |
+| Prefix buckets | 0.27 | 0.27 | 0.13 | 0.13 |
+| Other index work, including offset mapping | 1.27 | 0.09 | 0.34 | 0.03 |
+| Search and record output | 8.00 | 5.91 | 3.66 | 1.56 |
+| DEFLATE | 1.28 | 1.27 | 0.52 | 0.52 |
+| Encoder total | 20.05 | 15.47 | 6.93 | 4.12 |
+| Replay total | 5.59 | 3.56 | 2.76 | 1.82 |
+| SHA-256 across CLI and library | 10.58 | 8.60 | 5.29 | 4.32 |
+
 ## Updater v0.3.0 (SA-IS + bsdiff delta encoder)
 
 0.3.0 replaces the encoder's exact-match search (a 16,384-slot 4-byte hash, matches of 32 bytes or more) with
