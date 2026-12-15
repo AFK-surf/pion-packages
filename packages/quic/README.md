@@ -7,8 +7,12 @@ integer BBRv1 with batch delivery-rate sampling are also available), unreliable 
 (RFC 9221), path validation, connection migration and NAT rebinding (RFC 9000 §8–§9), ECN
 (RFC 9000 §13.4) and packetization-layer path MTU discovery (RFC 8899, RFC 9000 §14.3).
 Loss-based controllers grow the window only while it limits sending (RFC 9002 §7.8), BBRv1
-paces directly from its bottleneck-bandwidth estimate, and the sender paces 1-RTT packets with
-at most ten sent back to back after idle (no pacing on paths whose RTT is below the 1 µs clock).
+paces directly from its bottleneck-bandwidth estimate, and the sender paces 1-RTT packets with a
+token bucket (RFC 9002 §7.7) that charges each packet's bytes: ten packets back to back after
+idle, then a byte budget of one 1 ms quantum of the pacing rate, between 10 and 256 full-MTU
+packets' worth, capped at 10 ms of the rate but always room for one full packet, so smaller packets
+burst more (about 511 of 600 B with no rate) and very slow paths fewer than ten full ones; it waits
+only when the bucket is empty (no pacing on paths whose RTT is below the 1 µs clock).
 
 Multipath QUIC (draft-ietf-quic-multipath-17), QUIC address discovery and the NAT traversal
 extension of iroh 1.x are available since 0.3.2 and off by default (see below).
@@ -280,6 +284,33 @@ of (RC operations are a fifth to a third of the top-of-stack samples of the pack
 results are in [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same workloads against 0.3.1 and
 noq-proto; multipath adds no measurable cost to single-path connections) and
 [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).
+
+## Changes in 0.3.6
+
+No API change; extract-lean output identical to 0.3.5 (all twelve packages `proofs/run_proofs.sh`
+extracts). Requires `crypto_accel` 0.1.11.
+
+- Pacing is a token bucket in GCRA form (`pace_sent`): the release time advances by each packet's
+  cost at the pacing rate (picosecond resolution, no 1 µs floor per packet) and may lag `now` by
+  the bucket's depth. The bucket is a byte budget: a backlogged sender gets one 1 ms quantum of
+  the rate, between 10 and 256 full-MTU packets' worth of bytes, capped at 10 ms of the rate but
+  always room for one full packet (noq's bounds), so packets smaller than the MTU burst more (about
+  511 of 600 B when the controller has no rate) and a very slow path, held to 10 ms of its rate,
+  fewer than ten full ones; an idle sender gets ten packets of the size it sends. Before, a
+  sender past 25 packets at one instant had its release time put 1–5 µs ahead, which an event loop
+  with 1 ms timers turned into a 1 ms sleep on loopback and LAN paths whose window drains in far
+  less than a millisecond. A 50 Mbit/s, 40 ms path still bursts at most ten packets and keeps its
+  rate (`pacing_test.pion`); a controller with no rate (`pacing_delay_us` 0) bursts at most 256
+  full-MTU packets' worth of bytes per instant instead of 25 packets.
+- Key material is wiped through the shared buffer (`zero_bytes`) instead of a `mut` argument
+  (`wipe_bytes`, still `#verify` and public, moves the buffer out and back): `PacketKeys::wipe`
+  1,088 → 640 RC operations per handshake, `wipe_bytes` 576 → 0, HKDF-Expand 912 → 240; 12,728 →
+  10,720 per client-and-server handshake (−15.8 %), heap objects unchanged.
+- `flush_path` skips retired packet-number spaces: 311.9 → 310.7 RC operations per DATAGRAM echo.
+- `bench/pion`: `datagram_clock` (the echo on the host clock with a 1 ms-tick event loop and an
+  optional one-way delay) and `datagram_loops` (client and server in event loops of their own on a
+  virtual clock, timers rounded up to 1 ms). See
+  [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v036).
 
 ## Changes in 0.3.5
 
