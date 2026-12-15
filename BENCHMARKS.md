@@ -7259,3 +7259,40 @@ Linux x86_64，AMD Ryzen 7 PRO 8845HS，Pion `974cc451` 与 Rust 1.100.0。
 
 Pion 两组分别多用 43.028 ms 和 84.381 ms，峰值 RSS 分别少 1.03 MiB 和 0.53 MiB。
 [复现命令、完整哈希与覆盖范围](packages/html_to_markdown/README.md#benchmark)
+
+## font_subset
+
+Linux x86-64, AMD Ryzen 7 PRO 8845HS. Native release builds use Pion
+`974cc451558060e28affaa6d83adeececbb50a2f` and Rust `subsetter` 0.2.6
+with its static-font build. Each scenario uses one warmup and five timed rounds
+with interleaved implementations. The TTF and Name-keyed CFF1 process 25
+subsets per round. The CID-keyed CFF1 processes five. Each program reads the
+font once per round. Throughput uses source size multiplied by iterations.
+
+| Input (size, requested GIDs) | Implementation | Median / min / P95 (ms) | Input MB/s | Peak RSS (MiB) | Output size (retained) | Pion / Rust throughput |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Noto Sans Regular TTF (512.67 KB, 98) | Pion | 4.904 / 4.386 / 6.440 | 2613.58 | 2.76 | 19.76 KB (3.85%) | 1.01× |
+| | Rust | 4.939 / 4.522 / 5.450 | 2595.31 | 3.50 | 19.89 KB (3.88%) | |
+| Nimbus Sans Regular Name-keyed CFF1 (82.26 KB, 98) | Pion | 5.455 / 5.012 / 6.193 | 377.04 | 2.10 | 15.30 KB (18.60%) | 1.09× |
+| | Rust | 5.921 / 5.653 / 6.121 | 347.32 | 3.17 | 8.04 KB (9.78%) | |
+| Noto Sans CJK JP Regular CID-keyed CFF1 (16.47 MB, 102) | Pion | 14.870 / 14.584 / 17.803 | 5537.10 | 21.64 | 44.39 KB (0.27%) | 0.76× |
+| | Rust | 11.372 / 10.380 / 16.001 | 7240.44 | 19.61 | 11.26 KB (0.07%) | |
+
+Pion retained 33.12 KB more CJK output data, including stable subroutine
+slots and the source CID namespace. Reading the input CFF table in place cut
+Pion's CJK median from 43.786 ms to 14.870 ms and peak RSS from 34.55 to
+21.64 MiB. All three post-change comparisons produced identical canonical
+advance and side-bearing reports across implementations and rounds, in table
+order.
+
+- TTF stdout SHA-256 `1a45be89fa4de30e1408989f57540405023dc1a8a2a6393fc0d92b6091eb6f10`
+- Name-keyed stdout SHA-256 `cd8682be50f2cff25734a0294df3b39991ac47cd0886ccdeed8d8a18c877793c`
+- CID-keyed stdout SHA-256 `8f8e25b2d5c50711ba7dd732e7630ca1949ecee2b86995ddb11cd7b00f241699`
+
+Source SHA-256 values were `89c3c497f618fdaa0b2d1e98fef93582f28c71debd2c4a8cdf41f190ced2909d`
+(Noto Sans), `7c25be4d78155523080ab85b10277150657ff7dabbcad7037bdd536c9b6d0d08`
+(Nimbus Sans), and `828bf816295d2f293f5f25f09777b3be53ff981df1ec1d7a57cc66f12b50ab55`
+(Noto Sans CJK JP, TTC face 0 saved as a standalone SFNT with timestamps retained).
+FontTools independently verified 232 mapped glyphs across both GID modes and
+five fonts, including two generated CFF1 fixtures. Reproduction commands are in
+[the package benchmark README](packages/font_subset/bench/README.md).
