@@ -7424,3 +7424,20 @@ _SHA-256 verified identical across all implementations and rounds: `5a86f0559cf0
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `rust_docx_rs` (`0.4.22`) | 56.571 | 54.372 | 83.916 | 2.35 | 8.39 MiB | 1.00x (baseline) |
 | `pion` (`packages/docx`) | 31.593 | 30.006 | 39.485 | 4.20 | 4.09 MiB | **1.79x** |
+
+## ogg
+
+Native release builds on Linux x86-64, with Pion `974cc451558060e28affaa6d83adeececbb50a2f`
+against Rust `ogg` `0.9.2` (`opt-level = 3`, `lto = "thin"`). Run via
+`sh packages/ogg/bench/run_bench.sh` (`scripts/bench_compare.py`, 1 warmup, 5 strictly
+interleaved rounds). Before timing, the harness verifies bidirectional wire interoperability
+(Rust-written 3.8 MB 2-stream Ogg decoded by Pion and Pion-written Ogg decoded by Rust produce
+identical per-stream packet counts, byte totals, and FNV-1a hashes). Timing values are
+median / minimum / p95 in ms; rate and peak RSS pairs are Rust / Pion; ratio is Rust median
+divided by Pion median.
+
+| Workload | Rust ms | Pion ms | Rate (ns/op) | Peak RSS (MiB) | Ratio | Stdout SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| write (2000 pkts, ~2.7 MB x10 = 27 MB) | 90.549 / 88.761 / 106.881 | 88.600 / 79.980 / 126.583 | 4527.43 / 4430.00 | 7.54 / 13.61 | 1.02x | `f55f76bd72d43e62365249c18356dba315b58c9c66f46e89d7db26e0dcee5ed3` |
+| read (2000 pkts, 2 streams, 3.8 MB x10 = 38 MB) | 136.407 / 132.174 / 151.292 | 94.786 / 90.493 / 110.351 | 6820.33 / 4739.30 | 5.89 / 9.96 | 1.44x | `9e1010a6c371fea1ac0884f7f3a07bcc527bd9806f1536f043128094d5b8aaf6` |
+| roundtrip (2000 pkts, 2 streams, 3.8 MB x5 = 19 MB) | 117.983 / 115.285 / 159.600 | 107.044 / 95.713 / 171.311 | 11798.29 / 10704.37 | 9.75 / 15.58 | 1.10x | `b58374f7e448c6e647a9cd34fb61c2e1dba3e13fde36516f3c3b56073cbc0319` |
