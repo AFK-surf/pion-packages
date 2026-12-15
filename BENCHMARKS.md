@@ -4492,6 +4492,84 @@ Pion was slower in both workloads. Go's amd64 Keccak permutation is hand-written
 - `sha3` SHA-256: `56628e148a5e33247dbb803f87ed9a04f66a43d229f23d9f9d7d73146a38eee9`
 - `mlkem768` SHA-256: `98e889f791c90f072f490905f2fb762aecdd2733072611978d5459704c4927a2`
 
+## crypto_accel 0.1.14: SHA-256 on AVX2 and BMI2
+
+On x86-64 without SHA extensions, the AVX2 kernel now overlaps the message schedule with
+scalar rounds. SHA extensions, SSSE3 and portable compression are unchanged.
+A is 0.1.13 at `033920c8`, B is 0.1.14. Each runtime comparison used one warmup and nine timed
+rounds pinned to one logical CPU per group on Linux x86-64 Xeon VMs. All digests matched.
+We reran groups when EVP took over 55 ms (median of three probes) to hash 16 MiB in 1 MiB updates.
+Sampling noise remains visible in the paired ranges.
+Speeds give the ratio of median times (reference / row), then the median of paired
+ratios [min, p95]. Values above 1 favor the row. Percentiles use linear interpolation.
+
+### Native streaming loop
+
+The C harness hashes 16 MiB in updates of the specified byte count, repeating a 1 MiB
+buffer with byte i equal to (31i + floor(i/57)) mod 256. Timing covers updates and
+finalization. Each round reverses the order of A, the 16-round and 4-round loops,
+and OpenSSL EVP SHA-256. Both compilers use `-O3`. The table shows B, the four-round loop.
+Across the five sizes, the geometric mean of paired median speedups over A is 1.101×
+with GCC and 1.004× with Clang. Against the 16-round loop the corresponding ratios
+are 1.003× and 0.9995×. The shorter loop also reduces code size and compiler time.
+Clang loses 1.6%, 2.2%, 0.2% and 1.1% at 256 B, 1 KiB, 16 KiB and 1 MiB respectively.
+EVP remains faster across all sizes.
+
+| Compiler / bytes | ms med/min/p95 | MB/s | vs A | vs EVP |
+|---|---:|---:|---:|---:|
+| gcc 64 | 55.29/54.08/70.72 | 303.4 | 1.216 · 1.209 [0.934, 1.256] | 0.945 · 0.943 [0.711, 0.978] |
+| gcc 256 | 50.81/48.97/58.66 | 330.2 | 1.043 · 1.044 [0.835, 1.156] | 0.847 · 0.844 [0.719, 0.914] |
+| gcc 1024 | 50.75/48.55/62.38 | 330.6 | 1.064 · 1.077 [0.836, 1.108] | 0.859 · 0.856 [0.669, 0.912] |
+| gcc 16384 | 47.83/47.32/51.01 | 350.8 | 1.081 · 1.080 [1.006, 1.212] | 0.886 · 0.883 [0.825, 1.015] |
+| gcc 1048576 | 49.46/47.89/54.89 | 339.2 | 1.103 · 1.100 [0.976, 1.289] | 0.872 · 0.873 [0.795, 0.972] |
+| clang 64 | 55.07/53.43/66.07 | 304.7 | 1.073 · 1.074 [0.868, 1.108] | 0.898 · 0.902 [0.764, 0.947] |
+| clang 256 | 51.43/49.84/58.22 | 326.2 | 0.985 · 0.984 [0.832, 1.088] | 0.844 · 0.843 [0.701, 0.905] |
+| clang 1024 | 51.52/50.36/64.20 | 325.6 | 0.985 · 0.978 [0.712, 1.047] | 0.828 · 0.824 [0.604, 0.852] |
+| clang 16384 | 53.52/51.55/56.29 | 313.5 | 0.992 · 0.998 [0.951, 1.153] | 0.844 · 0.857 [0.808, 0.927] |
+| clang 1048576 | 50.28/49.43/50.89 | 333.7 | 0.989 · 0.989 [0.976, 1.219] | 0.835 · 0.844 [0.818, 0.872] |
+
+Single-file compilation of `sha256.c` with a fresh compiler process per sample,
+one warmup and five timed rounds. Each cell gives object `.text` bytes / median ms.
+
+| Compiler | A | 16 rounds | 4 rounds |
+|---|---:|---:|---:|
+| GCC 13.3 | 13723 / 968.6 | 15403 / 1050.3 | 11947 / 842.6 |
+| Clang 18.1 | 11625 / 838.0 | 13257 / 827.9 | 9977 / 734.1 |
+
+### Pion streaming and updater
+
+Pion `59087669`, release mode, using `scripts/bench_compare.py` with rotating order
+and identical stdout. Numeric workloads are the existing 256 MiB SHA-256 stream benchmark
+in updates of that many bytes, compared with OpenSSL EVP and Rust sha2 0.10.9.
+The updater workloads include fixture construction and verification. Delta applies
+50 patches to 256 KiB inputs and large applies four to 32 MiB inputs.
+MB/s uses nominal output bytes for updater. RSS is peak process memory.
+Updater median time fell from 104.00 to 98.27 ms for delta and from 1619.12 to 1540.13 ms
+for large. The paired range for delta includes slowdowns.
+
+| Workload | Build | ms med/min/p95 | MB/s | RSS MB | vs A | vs EVP |
+|---|---|---:|---:|---:|---:|---:|
+| delta | A | 104.00/102.83/111.68 | 126.0 | 4.33 | 1.000 · 1.000 [1.000, 1.000] | — |
+| delta | B | 98.27/96.48/109.52 | 133.4 | 4.33 | 1.058 · 1.062 [0.901, 1.116] | — |
+| large | A | 1619.12/1573.30/2382.38 | 82.9 | 105.52 | 1.000 · 1.000 [1.000, 1.000] | — |
+| large | B | 1540.13/1519.46/1842.15 | 87.1 | 105.52 | 1.051 · 1.057 [1.009, 1.532] | — |
+| 64 | A | 1131.89/1111.73/1611.33 | 237.2 | 2.75 | 1.000 · 1.000 [1.000, 1.000] | 0.735 · 0.733 [0.669, 0.872] |
+| 64 | B | 968.41/954.47/1321.49 | 277.2 | 2.75 | 1.169 · 1.174 [0.839, 1.587] | 0.860 · 0.863 [0.604, 1.330] |
+| 64 | sha2 | 1532.03/1515.81/2594.83 | 175.2 | 3.01 | 0.739 · 0.739 [0.428, 1.050] | 0.543 · 0.538 [0.307, 0.876] |
+| 64 | evp | 832.45/798.27/1346.30 | 322.5 | 6.42 | 1.360 · 1.364 [1.049, 1.481] | 1.000 · 1.000 [1.000, 1.000] |
+| 1350 | A | 884.44/856.52/991.77 | 303.5 | 2.88 | 1.000 · 1.000 [1.000, 1.000] | 0.806 · 0.807 [0.677, 1.000] |
+| 1350 | B | 829.50/797.78/1347.40 | 323.6 | 2.88 | 1.066 · 1.070 [0.684, 1.100] | 0.860 · 0.869 [0.513, 1.044] |
+| 1350 | sha2 | 1479.80/1456.35/2519.84 | 181.4 | 3.01 | 0.598 · 0.588 [0.330, 0.618] | 0.482 · 0.474 [0.298, 0.492] |
+| 1350 | evp | 713.13/692.00/864.85 | 376.4 | 6.42 | 1.240 · 1.239 [0.891, 1.414] | 1.000 · 1.000 [1.000, 1.000] |
+| 4096 | A | 875.05/851.01/1223.07 | 306.8 | 2.75 | 1.000 · 1.000 [1.000, 1.000] | 0.816 · 0.813 [0.654, 0.909] |
+| 4096 | B | 832.21/796.57/1275.52 | 322.6 | 2.88 | 1.051 · 1.068 [0.691, 1.183] | 0.858 · 0.846 [0.552, 1.070] |
+| 4096 | sha2 | 1469.56/1445.37/2227.09 | 182.7 | 3.01 | 0.595 · 0.589 [0.350, 0.787] | 0.486 · 0.479 [0.294, 0.704] |
+| 4096 | evp | 713.69/684.08/1036.46 | 376.1 | 6.42 | 1.226 · 1.230 [1.046, 1.439] | 1.000 · 1.000 [1.000, 1.000] |
+| 16384 | A | 888.36/861.40/1322.88 | 302.2 | 2.75 | 1.000 · 1.000 [1.000, 1.000] | 0.832 · 0.830 [0.559, 1.190] |
+| 16384 | B | 828.30/801.07/1264.70 | 324.1 | 2.75 | 1.073 · 1.059 [0.992, 1.127] | 0.893 · 0.887 [0.554, 1.278] |
+| 16384 | sha2 | 1523.29/1489.69/2133.99 | 176.2 | 3.01 | 0.583 · 0.589 [0.377, 0.817] | 0.485 · 0.486 [0.413, 0.675] |
+| 16384 | evp | 739.33/711.75/1208.04 | 363.1 | 6.29 | 1.202 · 1.204 [0.722, 1.564] | 1.000 · 1.000 [1.000, 1.000] |
+
 ## crypto_accel 0.1.13: Curve25519 tables and group operations on radix 2^64
 
 A = `crypto_accel` 0.1.12 (`76b30a77`), B = 0.1.13. Machine: idle 2-vCPU Intel Xeon VM at 2.00 GHz

@@ -113,8 +113,6 @@ static const uint32_t K256[64] = {
     } while (0)
 #define ROUNDS_WK_LINEAR(k) q_[k]
 #define ROUNDS_WK_PLUS_K(k) (q_[k] + K256[8 * j_ + (k)])
-#define ROUNDS_WK_PAIR_A(k) q_[8 * ((k) >> 2) + ((k) & 3)]
-#define ROUNDS_WK_PAIR_B(k) q_[8 * ((k) >> 2) + 4 + ((k) & 3)]
 
 static inline uint32_t load_be32(const uint8_t *p) {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
@@ -146,10 +144,11 @@ static void sha256_portable(uint32_t st[8], const uint8_t *p, size_t blocks) {
 
 #if defined(SHA_X86) && (defined(__GNUC__) || defined(__clang__))
 /* x86-64 without SHA extensions: the message schedule four words per step in vector registers
- * (one block per 128-bit lane), W + K spilled to the stack, the rounds in scalar registers. AVX2
+ * (one block per 128-bit lane), W + K buffered as needed, the rounds in scalar registers. AVX2
  * schedules two blocks at once and its BMI2 RORX does a rotate in one instruction without
- * clobbering the source; SSSE3 (Intel since Core 2, AMD since Bulldozer) schedules one. One source, two instantiations: `P` is the intrinsic prefix (_mm_ / _mm256_), `SI` the
- * integer-vector suffix (si128 / si256), `L` the blocks per iteration. */
+ * clobbering the source; SSSE3 (Intel since Core 2, AMD since Bulldozer) schedules one.
+ * In VEXPAND, `P` is the intrinsic prefix (_mm_ / _mm256_) and `SI` the
+ * integer-vector suffix (si128 / si256). */
 #define SHA_VEC 1
 #define SSSE3_TARGET __attribute__((target("ssse3")))
 #define AVX2_TARGET __attribute__((target("avx,avx2,bmi,bmi2")))
@@ -223,20 +222,48 @@ static SSSE3_TARGET void sha256_ssse3(uint32_t st[8], const uint8_t *p, size_t b
                             _mm_loadu_si128((const __m128i *)(const void *)(p + 64 + 16 * (i))), 1)
 #define KV2(g) _mm256_broadcastsi128_si256(KV1(g))
 
+/* Each 128-bit lane carries four consecutive schedule words. Consume the
+ * low lane immediately and save only the second block for feed-forward. */
+#define TAKE1(y, g) (y)
+#define TAKE2(y, g)                                                                               \
+    (_mm_storeu_si128((void *)(wk + 4 * (g)), _mm256_extracti128_si256(y, 1)),                    \
+     _mm256_castsi256_si128(y))
+#define STITCH(V, P, SI, LOAD, KV, TAKE)                                                          \
+    do {                                                                                          \
+        const V swap = P##loadu_##SI((const void *)SHA_MASKS[0]);                                 \
+        const V lo = P##loadu_##SI((const void *)SHA_MASKS[1]);                                   \
+        const V hi = P##loadu_##SI((const void *)SHA_MASKS[2]);                                   \
+        V x0 = P##shuffle_epi8(LOAD(0), swap), x1 = P##shuffle_epi8(LOAD(1), swap);               \
+        V x2 = P##shuffle_epi8(LOAD(2), swap), x3 = P##shuffle_epi8(LOAD(3), swap);               \
+        uint32_t a = st[0], b = st[1], c = st[2], d = st[3];                                      \
+        uint32_t e = st[4], f = st[5], g = st[6], h = st[7];                                      \
+        for (int t = 0; t < 16; ++t) {                                                            \
+            const V y = P##add_epi32(x0, KV(t));                                                  \
+            const __m128i words = TAKE(y, t);                                                     \
+            if (t < 12) VEXPAND(V, P, SI, x0, x1, x2, x3, lo, hi);                                \
+            V next = x0; x0 = x1; x1 = x2; x2 = x3; x3 = next;                                    \
+            RND(a, b, c, d, e, f, g, h, (uint32_t)_mm_extract_epi32(words, 0));                   \
+            RND(h, a, b, c, d, e, f, g, (uint32_t)_mm_extract_epi32(words, 1));                   \
+            RND(g, h, a, b, c, d, e, f, (uint32_t)_mm_extract_epi32(words, 2));                   \
+            RND(f, g, h, a, b, c, d, e, (uint32_t)_mm_extract_epi32(words, 3));                   \
+            uint32_t u = a; a = e; e = u; u = b; b = f; f = u;                                    \
+            u = c; c = g; g = u; u = d; d = h; h = u;                                             \
+        }                                                                                         \
+        st[0] += a; st[1] += b; st[2] += c; st[3] += d;                                           \
+        st[4] += e; st[5] += f; st[6] += g; st[7] += h;                                           \
+    } while (0)
+
 static AVX2_TARGET void sha256_avx2(uint32_t st[8], const uint8_t *p, size_t blocks) {
-    uint32_t wk[128];
-    const size_t pairs = blocks / 2;
-    for (; blocks >= 2; blocks -= 2) {
-        VSCHEDULE(__m256i, _mm256_, si256, 2, LOAD2, KV2, wk);
-        ROUNDS64(st, wk, 16, PAIR_A);
-        ROUNDS64(st, wk, 16, PAIR_B);
-        p += 128;
+    if (blocks >= 2) {
+        uint32_t wk[64];
+        for (; blocks >= 2; blocks -= 2) {
+            STITCH(__m256i, _mm256_, si256, LOAD2, KV2, TAKE2);
+            ROUNDS64(st, wk, 8, LINEAR);
+            p += 128;
+        }
+        erase(wk, sizeof wk);
     }
-    if (blocks) {
-        VSCHEDULE(__m128i, _mm_, si128, 1, LOAD1, KV1, wk);
-        ROUNDS64(st, wk, 8, LINEAR);
-    }
-    erase(wk, pairs ? sizeof wk : 64 * sizeof wk[0]);
+    if (blocks) STITCH(__m128i, _mm_, si128, LOAD1, KV1, TAKE1);
 }
 #endif
 

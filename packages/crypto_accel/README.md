@@ -315,7 +315,12 @@ Linux / Android arm64 with the SHA2 hardware capability, the ARMv8 SHA-256 instr
 without SHA extensions (0.1.8) it computes the message schedule four words at a time in vector
 registers, two blocks per 256-bit register with AVX2 (RORX from BMI2 in the rounds; YMM use also
 requires OSXSAVE and XCR0 to enable the XMM and YMM state) or one block with SSSE3, and runs the
-rounds in scalar registers. Other CPUs use portable C. CPU features are detected once per
+rounds in scalar registers. Since 0.1.14 the AVX2 path interleaves schedule expansion with
+compression in groups of 4 rounds. The first block consumes four words at a time directly from
+the low lane. Only the second block needs a 256-byte schedule buffer, wiped before return.
+An odd trailing block uses the same interleaving without a schedule array.
+See the [compiler and workload comparisons](../../BENCHMARKS.md#crypto_accel-0114-sha-256-on-avx2-and-bmi2).
+Other CPUs use portable C. CPU features are detected once per
 process. Wasm32 and the other targets run `crypto::Sha256`. The hasher holds only
 bytes and integers (a 32-byte chaining value, a 64-byte block buffer, the fill and an `Int64`
 message length): there is no native handle to free, and it can be moved to another thread or
@@ -328,7 +333,7 @@ runs at 300.6 MB/s with 0.1.8 against 180.8 MB/s with 0.1.7 (OpenSSL 3.0: 369.3 
 updates at 233.6 against 170.7 MB/s; CPUs with SHA extensions are unchanged
 ([BENCHMARKS.md](../../BENCHMARKS.md#crypto_accel-018-sha-256-on-x86-64-without-sha-extensions)).
 The tests run every kernel the CPU has against `crypto::sha256` (FIPS 180-4 vectors; lengths
-around one and two blocks up to 64 KiB; unaligned input; blocks fed in pieces of 1 to 5).
+around one and two blocks up to 64 KiB; unaligned input; blocks fed in groups of 1–5 or 9).
 
 `Ed25519KeyPair::from_seed(seed)` expands a seed once (clamped scalar, nonce prefix and public
 key) so `sign` / `try_sign` skip the seed hash and the public-key base-point multiplication that
