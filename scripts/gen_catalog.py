@@ -344,6 +344,8 @@ PACKAGE_META = {
                  ["template", "jinja2", "minijinja", "render", "macro", "escape", "模板"]),
     "texmath": ("markup-docs", "TeX math parser, KaTeX-compatible MathML serializer and box layout IR",
                 ["tex", "latex", "math", "katex", "mathml", "formula", "数学公式"]),
+    "texmath_outline": ("markup-docs", "Pure-outline vector DisplayList and standalone SVG renderer for texmath using caller-supplied OpenType fonts",
+                        ["tex", "latex", "math", "svg", "outline", "opentype", "vector", "数学公式", "轮廓"]),
     "thumbhash": ("media-graphics", "Compact image placeholder encoder and decoder (evanw/thumbhash): RGBA, average color and aspect ratio",
                   ["thumbhash", "placeholder", "image", "blurhash", "dct", "rgba", "缩略图"]),
     "time": ("core-utils", "Civil date/time/timestamp/duration types with RFC 3339, RFC 2822, HTTP-date and ISO 8601",
