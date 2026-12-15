@@ -4492,6 +4492,55 @@ Pion was slower in both workloads. Go's amd64 Keccak permutation is hand-written
 - `sha3` SHA-256: `56628e148a5e33247dbb803f87ed9a04f66a43d229f23d9f9d7d73146a38eee9`
 - `mlkem768` SHA-256: `98e889f791c90f072f490905f2fb762aecdd2733072611978d5459704c4927a2`
 
+## crypto_accel 0.1.12: Ed25519 on radix 2^64
+
+A = `crypto_accel` 0.1.11 (`dc5c030b`), B = 0.1.12; same Pion compiler (`974cc451`), `--release`,
+C kernels built by the host `cc` (GCC 13.3) with the package's `-O3`. Machine: idle 2-vCPU Intel
+Xeon VM at 2.00 GHz (BMI2 + ADX), one pinned core. Strictly alternating runs (rounds alternate AB
+and BA), 1 warmup + 9 rounds, stdout SHA-256 identical across all implementations and rounds.
+
+Pion level (`scripts/bench_compare.py`): `packages/crypto_accel/bench/v015` (`ed25519-verify`,
+`ed25519-vk`, `ed25519-sign`, 20,000 operations, against ed25519-dalek 2.2.0 `--release`) and
+`packages/quic/bench/pion` (`handshake 1000`, against noq-proto 1.7.0 `--release`, fat LTO):
+
+| Workload | A median | B median | B min | B p95 | Rust median | B / A | B vs Rust |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ed25519 verify, key decoded per call | 59.79 µs | 47.93 µs | 46.71 µs | 73.59 µs | 67.11 µs (dalek) | 1.25× (+25%) | 1.40× |
+| Ed25519 verify, prepared key | 51.41 µs | 41.82 µs | 40.78 µs | 62.19 µs | 54.10 µs (dalek) | 1.23× (+23%) | 1.29× |
+| Ed25519 sign, 130 B | 23.85 µs | 21.01 µs | 20.43 µs | 24.77 µs | 23.28 µs (dalek) | 1.14× (+14%) | 1.11× |
+| QUIC full handshake + close | 645.68 µs | 622.21 µs | 581.72 µs | 914.33 µs | 618.95 µs (noq-proto) | 1.04× (+4%) | 0.99× |
+
+Peak RSS: 2.88 → 3.00 MiB (verify rows), 2.38 → 2.38 MiB (sign), 3.00 → 3.12 MiB (handshake). In
+the same handshake run 0.1.11 was at 0.96× of noq-proto and 0.1.12 at 0.99×; the handshake p95
+of all three implementations is about 1.5× its median on this VM.
+
+C entry points (a C driver calling the exported functions, median ns of 9 rounds, AB/BA
+rotation over four builds: A, B, B with the 0.1.11 squaring (C), and B with the 0.1.11
+memory-clobbering addition and subtraction (D)):
+
+| Operation | A 0.1.11 | B 0.1.12 | B / A | C (old squaring) | D (old add/sub) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ed25519_verify_msg` | 56,039 | 44,998 | 1.25× (+25%) | 45,868 | 47,475 |
+| `ed25519_vk_verify` | 48,030 | 38,398 | 1.25× (+25%) | 39,465 | 41,088 |
+| `ed25519_sign_expanded` (64 B) | 22,156 | 20,172 | 1.10× (+10%) | 21,046 | 20,488 |
+| `ed25519_base` (public key) | 19,318 | 16,843 | 1.15× (+15%) | 17,142 | 17,083 |
+| `x25519_base` | 19,306 | 17,099 | 1.13× (+13%) | 17,265 | 17,142 |
+| `x25519` | 43,468 | 43,667 | 1.00× (-0.5%) | 44,198 | 43,327 |
+
+Both primitive changes pay on this Xeon (the old squaring costs 2% of a verification, the old
+addition and subtraction 5.5%). X25519 is level: its ladder was already on radix 2^64.
+
+The same C driver on a shared AMD Ryzen 7 PRO 8845HS (Zen 4, load about 8, not idle; GCC 14.2):
+verify 32,373 → 26,736 ns (1.21×), prepared key 27,412 → 23,170 ns (1.18×), sign 11,571 →
+10,581 ns (1.09×), public key 10,507 → 9,285 ns (1.13×), `x25519_base` 10,624 → 9,496 ns (1.12×),
+`x25519` 25,666 → 26,186 ns (0.98×). On this CPU neither primitive change is a clear gain over
+the 0.1.11 ones within the noise (verify 26,724 with the old squaring, 26,279 with the old
+addition and subtraction).
+
+The verification gain stays below 1.3×: the radix-2^64 multiplication is bound by its carry-flag
+chains (TSC ticks per multiplication about 38 against 55 for radix 2^51 on Zen 4, latency-bound),
+and the precomputed tables are converted from radix 2^51 on use.
+
 ## crypto_accel 0.1.11: GHASH in the POLYVAL domain, X25519 on radix 2^64
 
 A = `crypto_accel` 0.1.10 (`15c8a451`), B = 0.1.11; same Pion compiler (`974cc451`), `--release`,
