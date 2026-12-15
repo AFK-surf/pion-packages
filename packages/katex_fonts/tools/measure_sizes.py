@@ -26,7 +26,7 @@ PROFILES = {"empty": (), "single": ("Main-Regular",), "core": CORE, "all": tuple
 # the original bytes in linear memory.
 READ_WASM_MEMORY = """
 import { pathToFileURL } from "node:url";
-const [runtime, wasm, expected] = process.argv.slice(1);
+const [wasm, runtime, expected] = process.argv.slice(1);
 const { runWasmFile } = await import(pathToFileURL(runtime));
 let output = "";
 const { exitCode, instance } = await runWasmFile(wasm, [], {
@@ -70,7 +70,7 @@ def measure(pionc, wasm_rt, directory, label, faces, fonts):
         raise SystemExit(f"{label}: incorrect total returned by the getters: {output!r}")
 
     memory = subprocess.check_output([
-        "node", "--input-type=module", "-e", READ_WASM_MEMORY, wasm_rt, wasm, str(payload_size),
+        "node", "--input-type=module", "-e", READ_WASM_MEMORY, wasm, wasm_rt, str(payload_size),
     ])
     for segment, contents in [(".rodata", rodata.read_bytes()), ("Wasm memory", memory)]:
         for face, ttf in fonts.items():

@@ -107,7 +107,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 - **Upstream** [KaTeX/katex-fonts `0.0.4`](https://github.com/KaTeX/katex-fonts/tree/56e79c93c88c9054b017cc92e496b383e0bf82d7/fonts), commit `56e79c93c88c9054b017cc92e496b383e0bf82d7`, `fonts/*.ttf`.
 - **Copyright** Copyright (c) 2009-2010 Design Science, Inc. and Copyright (c) 2014-2018 Khan Academy.
-- **License** SIL Open Font License 1.1 ([full text](LICENSES/OFL-1.1.txt), also included in the [package](packages/katex_fonts/LICENSE)).
+- **License** SIL Open Font License 1.1 ([full text](LICENSES/KaTeX-OFL-1.1.txt), also included in the [package](packages/katex_fonts/LICENSE)).
 - **Redistribution** The 20 TTFs are unmodified and total 643,384 bytes.
 
 Reserved Font Names recorded in the upstream SFNT name tables
