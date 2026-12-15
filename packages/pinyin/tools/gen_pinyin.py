@@ -14,7 +14,11 @@ import urllib.request
 REV = "fa9761fff402f8560196b1ba085c437c52b56d7c"
 URL = f"https://raw.githubusercontent.com/mozillazg/pinyin-data/{REV}/pinyin.txt"
 SHA256 = "6170ab4ff7c9740fe765b1d35e6d3ad43554dd02874199388db513c44dcddf9d"
-OUTPUT = Path(__file__).resolve().parents[1] / "data" / "pinyin.bin"
+DATA = Path(__file__).resolve().parents[1] / "data"
+BASIC_OUTPUT = DATA / "pinyin_basic.bin"
+EXT_OUTPUT = DATA / "pinyin_ext.bin"
+BASIC_FIRST = 0x4E00
+BASIC_LAST = 0x9FFF
 PAGE_SIZE = 64
 LIST = 0x8000
 TONES = dict(zip("\u0304\u0301\u030c\u0300", range(1, 5)))
@@ -93,7 +97,8 @@ def encode_lookup(data, ids):
     for cp, readings in sorted(data.items()):
         pages.setdefault(cp // PAGE_SIZE, []).append((cp % PAGE_SIZE, readings))
 
-    directory = [0] * (max(pages) + 1)
+    first_page = min(pages)
+    directory = [0] * (max(pages) - first_page + 1)
     blocks = bytearray()
     primary = []
     alt_blocks = bytearray()
@@ -101,7 +106,7 @@ def encode_lookup(data, ids):
     tail_offsets = {}
     tails = []
     for i, (page, entries) in enumerate(pages.items(), 1):
-        directory[page] = i
+        directory[page - first_page] = i
         mask = sum(1 << slot for slot, _ in entries)
         alternate = [(slot, readings[1:]) for slot, readings in entries if len(readings) > 1]
         alt_block = len(alt_blocks) // 10 + 1 if alternate else 0
@@ -116,7 +121,7 @@ def encode_lookup(data, ids):
                 tails.extend(ids[r] for r in tail[:-1])
                 tails.append(ids[tail[-1]] | LIST)
             alt_index.append(tail_offsets[tail])
-    return (
+    return first_page, (
         pack_words(directory), blocks, pack_bits(primary, 11), alt_blocks,
         pack_bits(alt_index, 13), pack_words(tails),
     )
@@ -140,24 +145,42 @@ def encode_spellings(syllables):
     return rows, pool
 
 
-def build_table(data):
-    syllables = sorted({reading for readings in data.values() for reading in readings})
-    ids = {reading: i for i, reading in enumerate(syllables)}
-    directory, blocks, primary, alt_blocks, alt_index, tails = encode_lookup(data, ids)
-    rows, pool = encode_spellings(syllables)
-    # Header: u32 directory count followed by the absolute offsets of the six
-    # sections after the directory and primary block descriptors.
-    header = [len(directory) // 2]
-    start = 28 + len(directory) + len(blocks)
+HEADER = 32
+
+
+def build_part(data, ids, spellings):
+    """Encode one lookup table: header, directory, blocks and sections.
+
+    Header: u32 directory length, u32 first 64-scalar page, then the absolute
+    offsets of the primary IDs, alternate blocks, alternate indexes, alternate
+    lists, spelling rows and spelling pool. Reading IDs are shared by both
+    tables, so only the basic table carries the spelling rows and pool; in the
+    extension table those two sections are empty.
+    """
+    first_page, (directory, blocks, primary, alt_blocks, alt_index, tails) = encode_lookup(data, ids)
+    rows, pool = spellings
+    header = [len(directory) // 2, first_page]
+    start = HEADER + len(directory) + len(blocks)
     for section in (primary, alt_blocks, alt_index, tails, rows, pool):
         header.append(start)
         start += len(section)
-    blob = b"".join((struct.pack("<7I", *header), directory, blocks, primary,
+    blob = b"".join((struct.pack("<8I", *header), directory, blocks, primary,
                      alt_blocks, alt_index, tails, rows, pool))
     if len(blob) > 256 * 1024:
         raise ValueError("table exceeds the 256 KiB data budget")
-    print(f"{len(data)} scalars, {len(ids)} tonal readings, {len(blob)} bytes")
     return blob
+
+
+def build_tables(data):
+    syllables = sorted({reading for readings in data.values() for reading in readings})
+    ids = {reading: i for i, reading in enumerate(syllables)}
+    basic = {cp: rs for cp, rs in data.items() if BASIC_FIRST <= cp <= BASIC_LAST}
+    ext = {cp: rs for cp, rs in data.items() if not BASIC_FIRST <= cp <= BASIC_LAST}
+    basic_blob = build_part(basic, ids, encode_spellings(syllables))
+    ext_blob = build_part(ext, ids, (b"", b""))
+    print(f"{len(data)} scalars ({len(basic)} basic, {len(ext)} extension), "
+          f"{len(ids)} tonal readings, {len(basic_blob)} + {len(ext_blob)} bytes")
+    return {BASIC_OUTPUT: basic_blob, EXT_OUTPUT: ext_blob}
 
 
 def main():
@@ -166,13 +189,16 @@ def main():
     parser.add_argument("--source", type=Path, help="use a local copy of the pinned source")
     args = parser.parse_args()
     try:
-        blob = build_table(read_source(args.source))
+        tables = build_tables(read_source(args.source))
         if args.check:
-            if not OUTPUT.is_file() or OUTPUT.read_bytes() != blob:
-                parser.exit(1, "pinyin.bin is stale; run tools/gen_pinyin.py\n")
+            stale = [path.name for path, blob in tables.items()
+                     if not path.is_file() or path.read_bytes() != blob]
+            if stale:
+                parser.exit(1, f"{', '.join(stale)} stale; run tools/gen_pinyin.py\n")
         else:
-            OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-            OUTPUT.write_bytes(blob)
+            DATA.mkdir(parents=True, exist_ok=True)
+            for path, blob in tables.items():
+                path.write_bytes(blob)
     except (OSError, HTTPException, ValueError) as exc:
         parser.exit(1, f"gen_pinyin: {exc}\n")
 

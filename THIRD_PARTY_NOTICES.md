@@ -488,6 +488,6 @@ granted, provided that this notice is preserved.
 
 ### Single-character Hanyu Pinyin data and vectors (`packages/pinyin/`)
 
-- `data/pinyin.bin` derives from [mozillazg/pinyin-data 0.15.0](https://github.com/mozillazg/pinyin-data/tree/fa9761fff402f8560196b1ba085c437c52b56d7c), Copyright (c) 2016 mozillazg, [MIT](packages/pinyin/LICENSE). The [pinned source file](https://raw.githubusercontent.com/mozillazg/pinyin-data/fa9761fff402f8560196b1ba085c437c52b56d7c/pinyin.txt) has SHA-256 `6170ab4ff7c9740fe765b1d35e6d3ad43554dd02874199388db513c44dcddf9d`.
+- `data/pinyin_basic.bin` and `data/pinyin_ext.bin` derive from [mozillazg/pinyin-data 0.15.0](https://github.com/mozillazg/pinyin-data/tree/fa9761fff402f8560196b1ba085c437c52b56d7c), Copyright (c) 2016 mozillazg, [MIT](packages/pinyin/LICENSE). The [pinned source file](https://raw.githubusercontent.com/mozillazg/pinyin-data/fa9761fff402f8560196b1ba085c437c52b56d7c/pinyin.txt) has SHA-256 `6170ab4ff7c9740fe765b1d35e6d3ad43554dd02874199388db513c44dcddf9d`.
 - The pinned upstream merge includes Unicode 16.0.0 Unihan readings. Copyright © 1991–2026 Unicode, Inc., [Unicode-3.0](packages/pinyin/data/Unicode-3.0.txt).
 - `testdata/rust-pinyin/` and the heteronym vectors in `pinyin_test.pion` come from [rust-pinyin 0.11.0](https://github.com/mozillazg/rust-pinyin/tree/76fc7d30de40c85f4cc7e8e138da677a172a78b4/tests), Copyright (c) 2016 mozillazg, [MIT](packages/pinyin/LICENSE).
