@@ -1,6 +1,6 @@
 # `updater`
 
-Pure-Pion, zero-`World`, Wasm32-compatible application self-update core.
+Zero-`World`, Wasm32-compatible application self-update core.
 
 ## Features
 
@@ -21,11 +21,18 @@ Pure-Pion, zero-`World`, Wasm32-compatible application self-update core.
 
 - `base64`
 - `crypto`
+- `crypto_accel` (supported native targets require a C toolchain to build and link the C kernels.
+  Wasm32 uses the pure Pion software fallback.)
 - `flate`
 - `json = { std = true }` (the standard library's `std/json`)
 - `semver`
 
-## Delta encoder (0.3.0)
+## Delta encoder (0.3.1)
+
+Version 0.3.1 caches the byte bucket ends, indexes sparse offsets by 256-byte page, and compares
+suffixes in little-endian words before ordering the first differing byte. Unchanged spans use bulk
+copies. `artifact_sha256_hex(data)` computes the lowercase digest used for delta and artifact checks
+via `crypto_accel` (native kernels on supported targets, portable Pion on Wasm32).
 
 `encode_delta_bytes(old, new_data, files~, file_sizes~, chunk_size~, level~)` writes the same `SFDELTA1`
 container and `(x, y, z)` record stream as before; every applier of 0.2.0 (and other `SFDELTA1` appliers)
