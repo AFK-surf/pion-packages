@@ -2436,6 +2436,18 @@ Stdout SHA-256 was identical in each comparison. Standard 14: `7d94df94115001e96
 | bench-cff-full | `5f6515a493da3bba661110b95f747267eb0b21cb1df19ddfff88b129a0c1911b` |
 | bench-cff-subset | `a6ef633b1b93432d47568670a47f09edbdbe143b77a1e83e07068a965b6ce941` |
 
+#### PDF v0.4.0
+
+Linux x86-64, Pion `d73fd5ede158` (pinned by CI), qpdf 12.2.0, Poppler 25.03.0, and FontTools 4.69.1. The release `report100` executable produced byte-identical 94,831-byte Standard 14 PDFs at the v0.3.0 baseline (`2f1fc0bb`) and with v0.4.0. The PDF SHA-256 is `f8681583f6a70609bb8ba4cc6b0fccea35eb47ba6516a75718d6abf9aee387e9`.
+
+`packages/pdf/bench/verify_cidfont.py` runs the `glyphrun` benchmark driver with each checked-in font and both embedding modes. Every output passes `qpdf --check`, and Poppler extracts the exact text, including both ligatures and the emoji ZWJ cluster. The verifier decodes the content stream and width table to check all eight glyph origins. It also checks that the continuation has a distinct CID and the expected outline, that mixed shaped and unshaped text shares its font resource, and that FontTools finds the same outline for every shown CID. Folio independently extracts each cluster in the Native and Wasm32 unit tests.
+
+| Font fixture | Subset PDF (bytes) | Full PDF (bytes) |
+| --- | ---: | ---: |
+| TrueType (`unicode.ttf`) | 2,312 | 4,405 |
+| Name-keyed CFF1 (`unicode.otf`) | 2,503 | 3,518 |
+| CID-keyed CFF1 (`cid.otf`) | 2,007 | 2,990 |
+
 ### fts
 
 参考实现：SQLite [FTS5](https://www.sqlite.org/fts5.html)（C `-O3 -lsqlite3` 与 Python `sqlite3`，均为 `:memory:`，`tokenize="unicode61 tokenchars '_'"`）。`sh packages/fts/bench/run_bench.sh 10000` 在确定性的 10,000 文档多语言 + 代码语料（英文、中文、日文、韩文、`CamelCase`、`snake_case`、`#PR`、十六进制 SHA）上跑 30 个查询（精确、CJK、代码词、短语、前缀、`NOT`），调用 `scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替采样，三方 stdout SHA-256 逐字节一致。Pion 在建索引时现场分词，SQLite FTS5 摄入同源 `fts5_index_text` 产出的 token。编译器 `AFK-surf/pion@8d110a3`。详见 [`packages/fts/README.md`](packages/fts/README.md)。
