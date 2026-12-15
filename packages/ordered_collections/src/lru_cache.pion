@@ -1,0 +1,921 @@
+/// Generic O(1) amortized access-order LRU cache supporting both entry-count
+/// limits and optional weight/byte limits.
+///
+/// Zero dependencies, zero `World`, zero mutable globals, Native + Wasm32.
+
+let LRU_NONE : Int = -1
+let LRU_EMPTY : Int = -1
+let LRU_DELETED : Int = -2
+let LRU_MAX_INIT_ENTRIES : Int = 4096
+let LRU_MAX_TABLE_CAP : Int = 0x40000000
+let LRU_MAX_ENTRIES : Int = 872415232
+let LRU_MAX_WEIGHT_TOTAL : Int64 = 9223372036854775807L
+
+/// An O(1) amortized access-order LRU cache keyed by `K : MapKey`.
+///
+/// Entries are ordered from most-recently-used (MRU, `head`) to
+/// least-recently-used (LRU, `tail`).
+///
+/// - Entry-count mode (`LruCache::new(cap)`): `cap <= 0` disables caching safely.
+/// - Weight-bounded mode (`LruCache::with_max_weight(max_weight, max_entries~)`):
+///   `max_weight <= 0L` disables caching safely; `max_entries > 0` enforces an
+///   additional entry-count ceiling; negative weights are clamped to `0L`;
+///   single entries with `weight > max_weight` are rejected (removing any stale
+///   existing entry for that key).
+/// - Total weight representation invariant: across both modes, any write or
+///   update whose resulting total weight would exceed `Int64::MAX`
+///   (`9223372036854775807L`) is rejected cleanly (removing any stale existing
+///   entry on update, leaving existing entries untouched on new-key insertion),
+///   so `current_weight()` is always the exact, non-negative sum of live weights.
+pub struct LruCache[K, V] {
+  mut keys : Array[Option[K]]
+  mut vals : Array[Option[V]]
+  mut hashes : Array[Int]
+  mut prev : Array[Int]
+  mut next : Array[Int]
+  mut weights : Array[Int64]
+  mut slots : Array[Int]
+  mut slot_used : Int
+  mut head : Int
+  mut tail : Int
+  mut free_head : Int
+  mut count : Int
+  mut cap : Int
+  mut max_wt : Int64
+  mut cur_wt : Int64
+  mut weight_limited : Bool
+}
+
+fn lru_table_cap(entries : Int) -> Int {
+  let mut c = 8
+  let target = if entries > 0 { entries } else { 1 }
+  while c < LRU_MAX_TABLE_CAP && c / 2 < target {
+    c = c * 2
+  }
+  c
+}
+
+/// Computes whether the hash slot table needs a rebuild before inserting one more
+/// entry, using `Int64` arithmetic so `slen * 3` never overflows 32-bit `Int`.
+/// Returns `0` when no rebuild is needed, or the target power-of-two slot length
+/// (`slen` to purge tombstones, `slen * 2` to grow). Aborts if `slen` is already
+/// `LRU_MAX_TABLE_CAP` and live entries would exceed `LRU_MAX_ENTRIES`.
+fn lru_slot_action(used : Int, count : Int, slen : Int) -> Int {
+  if slen >= LRU_MAX_TABLE_CAP {
+    if count + 1 > LRU_MAX_ENTRIES {
+      panic("abort: LruCache capacity overflow")
+    }
+    if used + 1 > LRU_MAX_ENTRIES {
+      return LRU_MAX_TABLE_CAP
+    }
+    return 0
+  }
+  if (used.to_int64() + 1L) * 4L >= slen.to_int64() * 3L {
+    if count.to_int64() * 2L >= slen.to_int64() {
+      return slen * 2
+    }
+    return slen
+  }
+  0
+}
+
+/// Creates an entry-bounded LRU cache with capacity `cap`.
+///
+/// If `cap <= 0`, caching is disabled (all insertions are safely ignored without panicking).
+pub fn LruCache::new[K, V](cap : Int) -> LruCache[K, V] {
+  let c = if cap > 0 { cap } else { 0 }
+  LruCache::{
+    keys: [],
+    vals: [],
+    hashes: [],
+    prev: [],
+    next: [],
+    weights: [],
+    slots: [],
+    slot_used: 0,
+    head: LRU_NONE,
+    tail: LRU_NONE,
+    free_head: LRU_NONE,
+    count: 0,
+    cap: c,
+    max_wt: 0L,
+    cur_wt: 0L,
+    weight_limited: false,
+  }
+}
+
+/// Creates a weight-bounded LRU cache with maximum total weight `max_weight`,
+/// optionally also bounded by `max_entries` when `max_entries > 0`.
+///
+/// - If `max_weight <= 0L`, caching is disabled (all insertions are safely ignored).
+/// - Single entries with `weight > max_weight` are rejected (if the key already exists,
+///   its stale entry is removed and returned).
+/// - Negative weights are clamped to `0L`.
+pub fn LruCache::with_max_weight[K, V](
+  max_weight : Int64,
+  max_entries~ : Int = 0,
+) -> LruCache[K, V] {
+  let mw = if max_weight > 0L { max_weight } else { 0L }
+  let mc = if max_entries > 0 { max_entries } else { 0 }
+  LruCache::{
+    keys: [],
+    vals: [],
+    hashes: [],
+    prev: [],
+    next: [],
+    weights: [],
+    slots: [],
+    slot_used: 0,
+    head: LRU_NONE,
+    tail: LRU_NONE,
+    free_head: LRU_NONE,
+    count: 0,
+    cap: mc,
+    max_wt: mw,
+    cur_wt: 0L,
+    weight_limited: true,
+  }
+}
+
+fn LruCache::is_disabled[K, V](self : LruCache[K, V]) -> Bool {
+  if self.weight_limited {
+    self.max_wt <= 0L
+  } else {
+    self.cap <= 0
+  }
+}
+
+fn LruCache::unlink[K, V](self : LruCache[K, V], idx : Int) -> Unit {
+  let p = self.prev[idx]
+  let n = self.next[idx]
+  if p != LRU_NONE {
+    self.next[p] = n
+  } else {
+    self.head = n
+  }
+  if n != LRU_NONE {
+    self.prev[n] = p
+  } else {
+    self.tail = p
+  }
+  self.prev[idx] = LRU_NONE
+  self.next[idx] = LRU_NONE
+}
+
+fn LruCache::push_front[K, V](self : LruCache[K, V], idx : Int) -> Unit {
+  self.prev[idx] = LRU_NONE
+  self.next[idx] = self.head
+  if self.head != LRU_NONE {
+    self.prev[self.head] = idx
+  } else {
+    self.tail = idx
+  }
+  self.head = idx
+}
+
+fn LruCache::push_back[K, V](self : LruCache[K, V], idx : Int) -> Unit {
+  self.next[idx] = LRU_NONE
+  self.prev[idx] = self.tail
+  if self.tail != LRU_NONE {
+    self.next[self.tail] = idx
+  } else {
+    self.head = idx
+  }
+  self.tail = idx
+}
+
+fn LruCache::move_to_front[K, V](self : LruCache[K, V], idx : Int) -> Unit {
+  if self.head == idx {
+    return
+  }
+  self.unlink(idx)
+  self.push_front(idx)
+}
+
+fn LruCache::move_to_back[K, V](self : LruCache[K, V], idx : Int) -> Unit {
+  if self.tail == idx {
+    return
+  }
+  self.unlink(idx)
+  self.push_back(idx)
+}
+
+fn LruCache::rehash[K, V](self : LruCache[K, V], new_cap : Int) -> Unit {
+  let ns = Array::make(new_cap, LRU_EMPTY)
+  let mask = new_cap - 1
+  let mut cur = self.head
+  while cur != LRU_NONE {
+    let mut j = self.hashes[cur] & mask
+    while ns[j] != LRU_EMPTY {
+      j = (j + 1) & mask
+    }
+    ns[j] = cur
+    cur = self.next[cur]
+  }
+  self.slots = ns
+  self.slot_used = self.count
+}
+
+fn LruCache::ensure_slot_capacity[K, V](self : LruCache[K, V]) -> Unit {
+  let slen = self.slots.length()
+  if slen == 0 {
+    let init_entries = if self.cap > 0 && self.cap <= LRU_MAX_INIT_ENTRIES {
+      self.cap
+    } else {
+      8
+    }
+    self.slots = Array::make(lru_table_cap(init_entries), LRU_EMPTY)
+    self.slot_used = 0
+    return
+  }
+  let action = lru_slot_action(self.slot_used, self.count, slen)
+  if action > 0 {
+    self.rehash(action)
+  }
+}
+
+fn LruCache::find_node[K : MapKey, V](self : LruCache[K, V], k : K, h : Int) -> Int {
+  let slen = self.slots.length()
+  if self.count == 0 || slen == 0 {
+    return LRU_NONE
+  }
+  let mask = slen - 1
+  let mut j = h & mask
+  while true {
+    let idx = self.slots[j]
+    if idx == LRU_EMPTY {
+      return LRU_NONE
+    }
+    if idx >= 0 && self.hashes[idx] == h {
+      match self.keys[idx] {
+        Some(ek) => if ek.key_eq(k) { return idx }
+        None => ()
+      }
+    }
+    j = (j + 1) & mask
+  }
+  LRU_NONE
+}
+
+fn LruCache::remove_slot_by_idx[K, V](self : LruCache[K, V], idx : Int) -> Unit {
+  let slen = self.slots.length()
+  if slen == 0 {
+    return
+  }
+  let mask = slen - 1
+  let mut j = self.hashes[idx] & mask
+  while true {
+    let cur = self.slots[j]
+    if cur == idx {
+      self.slots[j] = LRU_DELETED
+      return
+    }
+    if cur == LRU_EMPTY {
+      return
+    }
+    j = (j + 1) & mask
+  }
+}
+
+fn LruCache::insert_slot[K, V](self : LruCache[K, V], idx : Int, h : Int) -> Unit {
+  self.ensure_slot_capacity()
+  let mask = self.slots.length() - 1
+  let mut j = h & mask
+  while self.slots[j] >= 0 {
+    j = (j + 1) & mask
+  }
+  if self.slots[j] == LRU_EMPTY {
+    self.slot_used = self.slot_used + 1
+  }
+  self.slots[j] = idx
+}
+
+fn LruCache::alloc_node[K, V](
+  self : LruCache[K, V],
+  k : K,
+  v : V,
+  h : Int,
+  w : Int64,
+) -> Int {
+  if self.free_head != LRU_NONE {
+    let idx = self.free_head
+    self.free_head = self.next[idx]
+    self.keys[idx] = Some(k)
+    self.vals[idx] = Some(v)
+    self.hashes[idx] = h
+    self.prev[idx] = LRU_NONE
+    self.next[idx] = LRU_NONE
+    self.weights[idx] = w
+    return idx
+  }
+  let idx = self.keys.length()
+  self.keys.push(Some(k))
+  self.vals.push(Some(v))
+  self.hashes.push(h)
+  self.prev.push(LRU_NONE)
+  self.next.push(LRU_NONE)
+  self.weights.push(w)
+  idx
+}
+
+fn LruCache::free_node[K, V](self : LruCache[K, V], idx : Int) -> Unit {
+  self.keys[idx] = None
+  self.vals[idx] = None
+  self.weights[idx] = 0L
+  self.prev[idx] = LRU_NONE
+  self.next[idx] = self.free_head
+  self.free_head = idx
+}
+
+fn LruCache::evict_tail_discard[K, V](self : LruCache[K, V]) -> Unit {
+  let idx = self.tail
+  if idx == LRU_NONE {
+    return
+  }
+  let w = self.weights[idx]
+  self.remove_slot_by_idx(idx)
+  self.unlink(idx)
+  self.free_node(idx)
+  self.count = self.count - 1
+  self.cur_wt = self.cur_wt - w
+}
+
+fn LruCache::evict_tail_pair[K, V](self : LruCache[K, V]) -> Option[(K, V)] {
+  let idx = self.tail
+  if idx == LRU_NONE {
+    return None
+  }
+  let ok = self.keys[idx]
+  let ov = self.vals[idx]
+  let w = self.weights[idx]
+  self.remove_slot_by_idx(idx)
+  self.unlink(idx)
+  self.free_node(idx)
+  self.count = self.count - 1
+  self.cur_wt = self.cur_wt - w
+  match ok {
+    Some(k) => match ov {
+      Some(v) => Some((k, v))
+      None => None
+    }
+    None => None
+  }
+}
+
+/// Returns the number of live entries in the cache.
+pub fn LruCache::len[K, V](self : LruCache[K, V]) -> Int {
+  self.count
+}
+
+/// Returns the entry capacity limit (`0` when disabled or weight-only unbounded).
+pub fn LruCache::cap[K, V](self : LruCache[K, V]) -> Int {
+  self.cap
+}
+
+/// Returns the weight limit (`0L` when entry-only or disabled).
+pub fn LruCache::max_weight[K, V](self : LruCache[K, V]) -> Int64 {
+  self.max_wt
+}
+
+/// Returns the current total weight of all live entries.
+pub fn LruCache::current_weight[K, V](self : LruCache[K, V]) -> Int64 {
+  self.cur_wt
+}
+
+/// Returns `true` if the cache contains no entries.
+pub fn LruCache::is_empty[K, V](self : LruCache[K, V]) -> Bool {
+  self.count == 0
+}
+
+/// Removes all entries from the cache and releases all key/value references.
+pub fn LruCache::clear[K, V](self : LruCache[K, V]) -> Unit {
+  self.keys = []
+  self.vals = []
+  self.hashes = []
+  self.prev = []
+  self.next = []
+  self.weights = []
+  self.slots = []
+  self.slot_used = 0
+  self.head = LRU_NONE
+  self.tail = LRU_NONE
+  self.free_head = LRU_NONE
+  self.count = 0
+  self.cur_wt = 0L
+}
+
+/// Looks up `k`, promoting it to MRU if present.
+pub fn LruCache::get[K : MapKey, V](self : LruCache[K, V], k : K) -> Option[V] {
+  if self.count == 0 {
+    return None
+  }
+  let idx = self.find_node(k, k.key_hash())
+  if idx == LRU_NONE {
+    return None
+  }
+  self.move_to_front(idx)
+  self.vals[idx]
+}
+
+/// Looks up `k` without modifying access order.
+pub fn LruCache::peek[K : MapKey, V](self : LruCache[K, V], k : K) -> Option[V] {
+  if self.count == 0 {
+    return None
+  }
+  let idx = self.find_node(k, k.key_hash())
+  if idx == LRU_NONE {
+    return None
+  }
+  self.vals[idx]
+}
+
+/// Returns `true` if `k` is in the cache, without modifying access order.
+pub fn LruCache::contains[K : MapKey, V](self : LruCache[K, V], k : K) -> Bool {
+  if self.count == 0 {
+    return false
+  }
+  self.find_node(k, k.key_hash()) != LRU_NONE
+}
+
+/// Inserts or updates `(k, v)` with default weight `1L`, returning the previous value if `k` existed.
+pub fn LruCache::put[K : MapKey, V](self : LruCache[K, V], k : K, v : V) -> Option[V] {
+  self.put_weighted(k, v, 1L)
+}
+
+/// Inserts or updates `(k, v)` with explicit `weight` (negative clamped to `0L`),
+/// returning the previous value if `k` existed.
+pub fn LruCache::put_weighted[K : MapKey, V](
+  self : LruCache[K, V],
+  k : K,
+  v : V,
+  weight : Int64,
+) -> Option[V] {
+  if self.is_disabled() {
+    return None
+  }
+  let w = if weight < 0L { 0L } else { weight }
+  let h = k.key_hash()
+  let existing = self.find_node(k, h)
+  if existing != LRU_NONE {
+    let old_v = self.vals[existing]
+    let old_w = self.weights[existing]
+    let rem_wt = self.cur_wt - old_w
+    if (self.weight_limited && w > self.max_wt) ||
+    (!self.weight_limited && rem_wt > LRU_MAX_WEIGHT_TOTAL - w) {
+      self.remove_slot_by_idx(existing)
+      self.unlink(existing)
+      self.free_node(existing)
+      self.count = self.count - 1
+      self.cur_wt = rem_wt
+      return old_v
+    }
+    self.cur_wt = rem_wt
+    self.vals[existing] = Some(v)
+    self.weights[existing] = 0L
+    self.move_to_front(existing)
+    while self.weight_limited && self.count > 1 && self.cur_wt > self.max_wt - w {
+      self.evict_tail_discard()
+    }
+    self.weights[existing] = w
+    self.cur_wt = self.cur_wt + w
+    return old_v
+  }
+  if self.weight_limited && w > self.max_wt {
+    return None
+  }
+  if !self.weight_limited {
+    let after_cap_wt = if self.cap > 0 && self.count >= self.cap && self.tail != LRU_NONE {
+      self.cur_wt - self.weights[self.tail]
+    } else {
+      self.cur_wt
+    }
+    if after_cap_wt > LRU_MAX_WEIGHT_TOTAL - w {
+      return None
+    }
+  }
+  while (self.cap > 0 && self.count >= self.cap) ||
+  (self.weight_limited && self.count > 0 && self.cur_wt > self.max_wt - w) {
+    self.evict_tail_discard()
+  }
+  let idx = self.alloc_node(k, v, h, w)
+  self.insert_slot(idx, h)
+  self.push_front(idx)
+  self.count = self.count + 1
+  self.cur_wt = self.cur_wt + w
+  None
+}
+
+/// Inserts or updates `(k, v)` with default weight `1L`, returning either the
+/// replaced `(old_k, old_v)` or the first evicted `(lru_k, lru_v)` entry if any.
+pub fn LruCache::push[K : MapKey, V](self : LruCache[K, V], k : K, v : V) -> Option[(K, V)] {
+  if self.is_disabled() {
+    return None
+  }
+  let w = 1L
+  let h = k.key_hash()
+  let existing = self.find_node(k, h)
+  if existing != LRU_NONE {
+    let old_k = self.keys[existing]
+    let old_v = self.vals[existing]
+    let old_w = self.weights[existing]
+    let rem_wt = self.cur_wt - old_w
+    if (self.weight_limited && w > self.max_wt) ||
+    (!self.weight_limited && rem_wt > LRU_MAX_WEIGHT_TOTAL - w) {
+      self.remove_slot_by_idx(existing)
+      self.unlink(existing)
+      self.free_node(existing)
+      self.count = self.count - 1
+      self.cur_wt = rem_wt
+      return match old_k {
+        Some(ok) => match old_v {
+          Some(ov) => Some((ok, ov))
+          None => None
+        }
+        None => None
+      }
+    }
+    self.cur_wt = rem_wt
+    self.vals[existing] = Some(v)
+    self.weights[existing] = 0L
+    self.move_to_front(existing)
+    while self.weight_limited && self.count > 1 && self.cur_wt > self.max_wt - w {
+      self.evict_tail_discard()
+    }
+    self.weights[existing] = w
+    self.cur_wt = self.cur_wt + w
+    return match old_k {
+      Some(ok) => match old_v {
+        Some(ov) => Some((ok, ov))
+        None => None
+      }
+      None => None
+    }
+  }
+  if self.weight_limited && w > self.max_wt {
+    return None
+  }
+  if !self.weight_limited {
+    let after_cap_wt = if self.cap > 0 && self.count >= self.cap && self.tail != LRU_NONE {
+      self.cur_wt - self.weights[self.tail]
+    } else {
+      self.cur_wt
+    }
+    if after_cap_wt > LRU_MAX_WEIGHT_TOTAL - w {
+      return None
+    }
+  }
+  let mut first_evicted : Option[(K, V)] = None
+  while (self.cap > 0 && self.count >= self.cap) ||
+  (self.weight_limited && self.count > 0 && self.cur_wt > self.max_wt - w) {
+    let ev = self.evict_tail_pair()
+    if first_evicted is None {
+      first_evicted = ev
+    }
+  }
+  let idx = self.alloc_node(k, v, h, w)
+  self.insert_slot(idx, h)
+  self.push_front(idx)
+  self.count = self.count + 1
+  self.cur_wt = self.cur_wt + w
+  first_evicted
+}
+
+/// Inserts or updates `(k, v)` with explicit `weight`, returning `(old_value, evicted_entries)`.
+pub fn LruCache::push_weighted[K : MapKey, V](
+  self : LruCache[K, V],
+  k : K,
+  v : V,
+  weight : Int64,
+) -> (Option[V], Array[(K, V)]) {
+  let evicted : Array[(K, V)] = []
+  if self.is_disabled() {
+    return (None, evicted)
+  }
+  let w = if weight < 0L { 0L } else { weight }
+  let h = k.key_hash()
+  let existing = self.find_node(k, h)
+  if existing != LRU_NONE {
+    let old_v = self.vals[existing]
+    let old_w = self.weights[existing]
+    let rem_wt = self.cur_wt - old_w
+    if (self.weight_limited && w > self.max_wt) ||
+    (!self.weight_limited && rem_wt > LRU_MAX_WEIGHT_TOTAL - w) {
+      self.remove_slot_by_idx(existing)
+      self.unlink(existing)
+      self.free_node(existing)
+      self.count = self.count - 1
+      self.cur_wt = rem_wt
+      return (old_v, evicted)
+    }
+    self.cur_wt = rem_wt
+    self.vals[existing] = Some(v)
+    self.weights[existing] = 0L
+    self.move_to_front(existing)
+    while self.weight_limited && self.count > 1 && self.cur_wt > self.max_wt - w {
+      match self.evict_tail_pair() {
+        Some(pair) => evicted.push(pair)
+        None => break
+      }
+    }
+    self.weights[existing] = w
+    self.cur_wt = self.cur_wt + w
+    return (old_v, evicted)
+  }
+  if self.weight_limited && w > self.max_wt {
+    return (None, evicted)
+  }
+  if !self.weight_limited {
+    let after_cap_wt = if self.cap > 0 && self.count >= self.cap && self.tail != LRU_NONE {
+      self.cur_wt - self.weights[self.tail]
+    } else {
+      self.cur_wt
+    }
+    if after_cap_wt > LRU_MAX_WEIGHT_TOTAL - w {
+      return (None, evicted)
+    }
+  }
+  while (self.cap > 0 && self.count >= self.cap) ||
+  (self.weight_limited && self.count > 0 && self.cur_wt > self.max_wt - w) {
+    match self.evict_tail_pair() {
+      Some(pair) => evicted.push(pair)
+      None => break
+    }
+  }
+  let idx = self.alloc_node(k, v, h, w)
+  self.insert_slot(idx, h)
+  self.push_front(idx)
+  self.count = self.count + 1
+  self.cur_wt = self.cur_wt + w
+  (None, evicted)
+}
+
+/// Removes `k` from the cache and returns its value if present.
+pub fn LruCache::pop[K : MapKey, V](self : LruCache[K, V], k : K) -> Option[V] {
+  if self.count == 0 {
+    return None
+  }
+  let idx = self.find_node(k, k.key_hash())
+  if idx == LRU_NONE {
+    return None
+  }
+  let old_v = self.vals[idx]
+  let w = self.weights[idx]
+  self.remove_slot_by_idx(idx)
+  self.unlink(idx)
+  self.free_node(idx)
+  self.count = self.count - 1
+  self.cur_wt = self.cur_wt - w
+  old_v
+}
+
+/// Removes and returns the least-recently-used `(k, v)` entry.
+pub fn LruCache::pop_lru[K, V](self : LruCache[K, V]) -> Option[(K, V)] {
+  self.evict_tail_pair()
+}
+
+/// Returns the least-recently-used `(k, v)` entry without removing or reordering it.
+pub fn LruCache::peek_lru[K, V](self : LruCache[K, V]) -> Option[(K, V)] {
+  let idx = self.tail
+  if idx == LRU_NONE {
+    return None
+  }
+  match self.keys[idx] {
+    Some(k) => match self.vals[idx] {
+      Some(v) => Some((k, v))
+      None => None
+    }
+    None => None
+  }
+}
+
+/// Returns the most-recently-used `(k, v)` entry without removing or reordering it.
+pub fn LruCache::peek_mru[K, V](self : LruCache[K, V]) -> Option[(K, V)] {
+  let idx = self.head
+  if idx == LRU_NONE {
+    return None
+  }
+  match self.keys[idx] {
+    Some(k) => match self.vals[idx] {
+      Some(v) => Some((k, v))
+      None => None
+    }
+    None => None
+  }
+}
+
+/// Moves `k` to the MRU position. Returns `true` if `k` was present.
+pub fn LruCache::promote[K : MapKey, V](self : LruCache[K, V], k : K) -> Bool {
+  if self.count == 0 {
+    return false
+  }
+  let idx = self.find_node(k, k.key_hash())
+  if idx == LRU_NONE {
+    return false
+  }
+  self.move_to_front(idx)
+  true
+}
+
+/// Moves `k` to the LRU position. Returns `true` if `k` was present.
+pub fn LruCache::demote[K : MapKey, V](self : LruCache[K, V], k : K) -> Bool {
+  if self.count == 0 {
+    return false
+  }
+  let idx = self.find_node(k, k.key_hash())
+  if idx == LRU_NONE {
+    return false
+  }
+  self.move_to_back(idx)
+  true
+}
+
+/// Updates the entry capacity and returns any evicted `(k, v)` entries in eviction order.
+///
+/// - In entry-count mode (`!weight_limited`), `new_cap <= 0` disables the cache and evicts all entries.
+/// - In weight-bounded mode, `new_cap <= 0` removes the entry-count ceiling while preserving the weight limit.
+pub fn LruCache::resize[K, V](self : LruCache[K, V], new_cap : Int) -> Array[(K, V)] {
+  self.cap = if new_cap > 0 { new_cap } else { 0 }
+  let evicted : Array[(K, V)] = []
+  if !self.weight_limited && self.cap == 0 {
+    while self.count > 0 {
+      match self.evict_tail_pair() {
+        Some(pair) => evicted.push(pair)
+        None => break
+      }
+    }
+  } else if self.cap > 0 {
+    while self.count > self.cap {
+      match self.evict_tail_pair() {
+        Some(pair) => evicted.push(pair)
+        None => break
+      }
+    }
+  }
+  evicted
+}
+
+/// Updates the weight limit and returns any evicted `(k, v)` entries in eviction order.
+///
+/// Setting `new_max_weight <= 0L` disables caching and evicts all entries.
+pub fn LruCache::resize_weight[K, V](self : LruCache[K, V], new_max_weight : Int64) -> Array[(K, V)] {
+  self.weight_limited = true
+  self.max_wt = if new_max_weight > 0L { new_max_weight } else { 0L }
+  let evicted : Array[(K, V)] = []
+  if self.max_wt == 0L {
+    while self.count > 0 {
+      match self.evict_tail_pair() {
+        Some(pair) => evicted.push(pair)
+        None => break
+      }
+    }
+  } else {
+    while self.count > 0 && self.cur_wt > self.max_wt {
+      match self.evict_tail_pair() {
+        Some(pair) => evicted.push(pair)
+        None => break
+      }
+    }
+  }
+  evicted
+}
+
+/// Returns all keys in MRU -> LRU order.
+pub fn LruCache::keys[K, V](self : LruCache[K, V]) -> Array[K] {
+  let out : Array[K] = Array::with_capacity(self.count)
+  let mut cur = self.head
+  while cur != LRU_NONE {
+    match self.keys[cur] {
+      Some(k) => out.push(k)
+      None => ()
+    }
+    cur = self.next[cur]
+  }
+  out
+}
+
+/// Returns all `(k, v)` pairs in MRU -> LRU order.
+pub fn LruCache::to_array[K, V](self : LruCache[K, V]) -> Array[(K, V)] {
+  let out : Array[(K, V)] = Array::with_capacity(self.count)
+  let mut cur = self.head
+  while cur != LRU_NONE {
+    match self.keys[cur] {
+      Some(k) => match self.vals[cur] {
+        Some(v) => out.push((k, v))
+        None => ()
+      }
+      None => ()
+    }
+    cur = self.next[cur]
+  }
+  out
+}
+
+/// Package-internal structural invariant checker for tests.
+fn LruCache::debug_check_invariants[K, V](self : LruCache[K, V]) -> Unit {
+  let pool_len = self.keys.length()
+  debug_assert(self.vals.length() == pool_len, "pool vals length")
+  debug_assert(self.hashes.length() == pool_len, "pool hashes length")
+  debug_assert(self.prev.length() == pool_len, "pool prev length")
+  debug_assert(self.next.length() == pool_len, "pool next length")
+  debug_assert(self.weights.length() == pool_len, "pool weights length")
+  debug_assert(self.count >= 0 && self.count <= pool_len, "count bounds")
+  if self.cap > 0 {
+    debug_assert(self.count <= self.cap, "count <= cap")
+  }
+  debug_assert(self.cur_wt >= 0L, "cur_wt non-negative")
+  if self.weight_limited {
+    debug_assert(self.cur_wt <= self.max_wt, "cur_wt <= max_wt")
+  }
+  if self.count == 0 {
+    debug_assert(self.head == LRU_NONE && self.tail == LRU_NONE, "empty head/tail")
+    debug_assert(self.cur_wt == 0L, "empty cur_wt == 0L")
+  } else {
+    debug_assert(self.head != LRU_NONE && self.tail != LRU_NONE, "non-empty head/tail")
+    debug_assert(self.prev[self.head] == LRU_NONE, "head.prev == -1")
+    debug_assert(self.next[self.tail] == LRU_NONE, "tail.next == -1")
+  }
+  let seen = Array::make(pool_len, 0)
+  let mut cur = self.head
+  let mut prev_idx = LRU_NONE
+  let mut live = 0
+  let mut wt_sum = 0L
+  while cur != LRU_NONE {
+    debug_assert(cur >= 0 && cur < pool_len, "live node in bounds")
+    debug_assert(seen[cur] == 0, "acyclic list")
+    seen[cur] = 1
+    debug_assert(self.prev[cur] == prev_idx, "prev back-pointer")
+    debug_assert(self.keys[cur] is Some(_), "live key is Some")
+    debug_assert(self.vals[cur] is Some(_), "live val is Some")
+    debug_assert(self.weights[cur] >= 0L, "non-negative weight")
+    wt_sum = wt_sum + self.weights[cur]
+    live = live + 1
+    prev_idx = cur
+    cur = self.next[cur]
+  }
+  debug_assert(prev_idx == self.tail, "tail matches last node")
+  debug_assert(live == self.count, "list length == count")
+  debug_assert(wt_sum == self.cur_wt, "weight sum == cur_wt")
+
+  // Free list must cover all remaining pool slots and hold None keys/vals
+  let mut fcur = self.free_head
+  let mut free_cnt = 0
+  while fcur != LRU_NONE {
+    debug_assert(fcur >= 0 && fcur < pool_len, "free node in bounds")
+    debug_assert(seen[fcur] == 0, "free node disjoint and acyclic")
+    seen[fcur] = 2
+    debug_assert(self.keys[fcur] is None, "free key released")
+    debug_assert(self.vals[fcur] is None, "free val released")
+    free_cnt = free_cnt + 1
+    fcur = self.next[fcur]
+  }
+  debug_assert(live + free_cnt == pool_len, "live + free == pool_len")
+
+  // Hash table consistency
+  let slen = self.slots.length()
+  if slen > 0 {
+    debug_assert((slen & (slen - 1)) == 0, "slots len is power of 2")
+    let mut used = 0
+    let mut slot_live = 0
+    let in_slot = Array::make(pool_len, 0)
+    let mut i = 0
+    while i < slen {
+      let s = self.slots[i]
+      if s != LRU_EMPTY {
+        used = used + 1
+      }
+      if s >= 0 {
+        debug_assert(s < pool_len && seen[s] == 1, "slot points to live node")
+        debug_assert(in_slot[s] == 0, "no duplicate node in slots")
+        in_slot[s] = 1
+        slot_live = slot_live + 1
+      }
+      i = i + 1
+    }
+    debug_assert(used == self.slot_used, "slot_used exact")
+    debug_assert(slot_live == self.count, "slot_live == count")
+    // Every live node must be findable on its probe chain
+    let mask = slen - 1
+    cur = self.head
+    while cur != LRU_NONE {
+      let mut j = self.hashes[cur] & mask
+      let mut found = false
+      let mut probes = 0
+      while probes < slen {
+        let s = self.slots[j]
+        if s == cur {
+          found = true
+          break
+        }
+        if s == LRU_EMPTY {
+          break
+        }
+        j = (j + 1) & mask
+        probes = probes + 1
+      }
+      debug_assert(found, "live node reachable in hash table")
+      cur = self.next[cur]
+    }
+  } else {
+    debug_assert(self.count == 0 && self.slot_used == 0, "empty slots implies count == 0")
+  }
+}

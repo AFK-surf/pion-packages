@@ -6973,3 +6973,15 @@ Rust / Pion. The ratio is Rust median divided by Pion median.
 | contains (mixed, x5) | 221.849 / 210.483 / 237.077 | 772.637 / 745.240 / 818.556 | 44.37 / 154.53 | 3.67 / 4.24 | 0.29x | `0c0cecc5b9187c02e9cc4bdd4a577935cf8821570e47bb6889a93ade90575dda` |
 | serialize (mixed, x100) | 97.456 / 95.573 / 99.066 | 452.376 / 427.317 / 460.438 | 974561.13 / 4523764.30 | 4.62 / 5.16 | 0.22x | `6aa304d29e5d4e2280ea92249abb4f21b44e65c97dcb697d521476481eb9a8db` |
 | deserialize (mixed, x100) | 107.290 / 98.670 / 114.234 | 464.780 / 455.924 / 491.770 | 1072902.05 / 4647797.13 | 5.30 / 6.11 | 0.23x | `7e11da183a2831b906936096fd23cb2b21a0102a3e93c05bcbb0c455ff161a98` |
+
+## `ordered_collections` v0.2.0: `LruCache` vs Rust `lru`
+
+Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.42, self-hosted)` (`--release`, `AFK-surf/pion@974cc451`) and Rust `lru` `0.12.5` (`cargo build --release`) via `sh packages/ordered_collections/bench/run_lru_bench.sh` (`scripts/bench_compare.py --warmup 1 --rounds 5`, strictly interleaved, mandatory stdout SHA-256 verification).
+
+| Workload | Ops | Pion Median / Min / P95 (ms) | Rust `lru` Median / Min / P95 (ms) | Pion ns/op | Rust ns/op | Pion Peak RSS | Rust Peak RSS | Pion vs Rust | Verified SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Hot hit (`cap=4096`, `get`) | 2,000,000 | 59.797 / 52.930 / 71.333 | **25.040** / 17.709 / 27.123 | 29.90 | 12.52 | **2.04 MiB** | 2.26 MiB | 0.42x | `23564bbbf89946f5` |
+| Zipf churn (`cap=4096`, `get`/`put`) | 1,000,000 | 90.138 / 83.446 / 99.268 | **31.800** / 28.319 / 34.642 | 90.14 | 31.80 | **2.21 MiB** | 2.57 MiB | 0.35x | `728a85f39527b484` |
+| `put`+evict (`cap=4096`, `put`) | 1,000,000 | 68.006 / 66.544 / 94.632 | **27.488** / 21.934 / 39.533 | 68.01 | 27.49 | **2.16 MiB** | 2.52 MiB | 0.40x | `4e7a19abb9f9eb2a` |
+
+Notes: Pion `LruCache[K, V]` uses an intrusive doubly-linked node pool with free-slot reuse and an open-addressing hash index (zero per-op heap allocation on cache hits and steady-state node slot reuse; sustained key churn periodically rebuilds the hash slot array to clear tombstones), achieving lower peak RSS than Rust `lru` across all three workloads while trailing LLVM-optimized Rust `lru` at 0.35–0.42x throughput. Dead-code elimination probe on an `OrderedMap`-only `--release` binary confirms **0 `LruCache` symbols** and **`+0 B` `.text`** (`17156 B` vs `17156 B`).
