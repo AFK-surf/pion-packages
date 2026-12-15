@@ -114,6 +114,8 @@ PACKAGE_META = {
               ["dmath", "math", "ieee754", "fdlibm", "deterministic", "float", "trig", "exp", "log", "pow", "数学"]),
     "dns": ("web-net", "Sans-IO DNS wire codec with name compression, 18 structured record types and HTTPS/SVCB service lookup",
             ["dns", "resolver", "rr", "rfc1035", "rfc9460", "https", "svcb", "ech", "domain", "srv", "txt", "域名"]),
+    "docx": ("markup-docs", "Read-only OOXML/ECMA-376 DOCX extractor: metadata, headings, styles, lists, tables, links, media & ParseLimits",
+             ["docx", "ooxml", "word", "ecma-376", "opc", "document", "table", "hyperlink", "文档提取"]),
     "effect": ("core-utils", "Deterministic structured-concurrency runtime: fibers, scopes, queues, semaphores, virtual clock",
                ["effect", "fiber", "concurrency", "scheduler", "async", "runtime", "simulation", "并发"]),
     "email": ("web-net", "RFC 5322 email headers, MIME tree build/extract, DKIM sign/verify and mbox",

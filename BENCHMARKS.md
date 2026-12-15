@@ -7413,3 +7413,14 @@ and summing the returned byte lengths.
 The loader smoke checks verify matching hashes across Native and Wasm32 in dev
 and release builds. The asset generator checks one Hayro CMap archive and all
 14 Foxit fonts against their pinned upstream SHA-256 digests.
+
+## docx
+
+Native release build on Linux x86-64 (Ryzen 7 PRO 8845HS), with Pion `974cc451558060e28affaa6d83adeececbb50a2f` (`packages/docx` `v0.1.0`) against Rust `docx-rs 0.4.22` (`--release`, thin LTO, `codegen-units = 1`). Interleaved `--warmup 1 --rounds 5` via `sh packages/docx/bench/run_bench.sh` (`scripts/bench_compare.py`). Corpus: synthetic deterministic 80-section DOCX with 40 tables, styles, numbering, hyperlinks, CJK text, and placeholder PNG bytes (`6,637 B` compressed × 20 iterations = `132,740 B`); the cross-implementation stdout SHA-256 validates top-level block/paragraph/table counts, extracted plain-text byte length, and FNV-1a 64-bit plain-text digest.
+
+_SHA-256 verified identical across all implementations and rounds: `5a86f0559cf03793b5c8d8909c69bc0f87142c5c7a50c2814804b22eb0472de6`._
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs `rust_docx_rs`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rust_docx_rs` (`0.4.22`) | 56.571 | 54.372 | 83.916 | 2.35 | 8.39 MiB | 1.00x (baseline) |
+| `pion` (`packages/docx`) | 31.593 | 30.006 | 39.485 | 4.20 | 4.09 MiB | **1.79x** |
