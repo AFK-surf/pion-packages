@@ -477,3 +477,9 @@ granted, provided that this notice is preserved.
 - **License**: MIT (upstream is dual-licensed MIT OR Apache-2.0)
 - **Use** The algorithms and container semantics in `packages/roaring/src/` reference roaring-rs. Integration tests and generated vectors also use this upstream.
 - **Portable format** [RoaringFormatSpec](https://github.com/RoaringBitmap/RoaringFormatSpec) ([Apache-2.0](LICENSES/Apache-2.0.txt)). `packages/roaring/src/format_test.pion` records the lengths and FNV-1a checksums of the upstream `bitmapwithruns.bin` and `bitmapwithoutruns.bin` fixtures.
+
+### Single-character Hanyu Pinyin data and vectors (`packages/pinyin/`)
+
+- `data/pinyin.bin` derives from [mozillazg/pinyin-data 0.15.0](https://github.com/mozillazg/pinyin-data/tree/fa9761fff402f8560196b1ba085c437c52b56d7c), Copyright (c) 2016 mozillazg, [MIT](packages/pinyin/LICENSE). The [pinned source file](https://raw.githubusercontent.com/mozillazg/pinyin-data/fa9761fff402f8560196b1ba085c437c52b56d7c/pinyin.txt) has SHA-256 `6170ab4ff7c9740fe765b1d35e6d3ad43554dd02874199388db513c44dcddf9d`.
+- The pinned upstream merge includes Unicode 16.0.0 Unihan readings. Copyright © 1991–2024 Unicode, Inc., [Unicode-3.0](packages/pinyin/data/Unicode-3.0.txt).
+- `testdata/rust-pinyin/` and the heteronym vectors in `pinyin_test.pion` come from [rust-pinyin 0.11.0](https://github.com/mozillazg/rust-pinyin/tree/76fc7d30de40c85f4cc7e8e138da677a172a78b4/tests), Copyright (c) 2016 mozillazg, [MIT](packages/pinyin/LICENSE).

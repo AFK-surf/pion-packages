@@ -29,6 +29,14 @@ Zero-dependency, `World`-free full-text search engine for **Native** and **Wasm3
   - Returns `Hit { doc_id, score, order_key }` sorted by `score` descending (positive Okapi BM25 equal to `-fts5_bm25()`), then `order_key` descending, then `doc_id` ascending.
 - `bm25_score(tf, df, doc_len, doc_count, total_tokens, k1~, b~) -> Double`
 
+### Custom analysis
+
+`Index::with_hooks(hooks)` uses default BM25 settings. `Index::with_bm25_and_hooks(k1, b, hooks)` also accepts custom settings.
+
+- `TokenizerHooks.normalizer : Option[(String) -> String]` transforms whole document text and queries before tokenization. The transformed query supplies the operators and terms that search parses.
+- `TokenizerHooks.token_expander : Option[(String) -> Array[String]]` receives each base document token and returns final searchable terms, such as lowercased synonyms or romanizations. Search uses these postings for exact terms, prefixes and exclusions. Empty terms and duplicates for a single token occurrence are skipped. BM25 document length and quoted phrase positions use the base token sequence.
+- Set both fields to `None` to use the default tokenizer. Call the standalone `snippet` with the original text and literal terms to obtain highlight ranges in its UTF-8 output.
+
 ### Snippet & Highlights (`src/snippet.pion`)
 
 - `snippet(text : String, query : String, max_chars~ : Int = 120) -> Snippet`
@@ -54,7 +62,8 @@ sh scripts/verify.sh packages/fts
 `wasm_smoke` exercises tokenization, FTS5 expression formatting, indexing, removal, BM25 ranking, tag filtering, and UTF-8 snippet extraction. All four builds produce byte-identical stdout:
 
 ```sh
-W=/tmp/fts-smoke; mkdir -p "$W"; RT="$HOME/.pion/share/pion/pion_wasm_rt.mjs"
+W=$(mktemp -d)
+RT="$HOME/.pion/share/pion/pion_wasm_rt.mjs"
 pionc build -o "$W/native_debug" packages/fts/wasm_smoke
 pionc build --release -o "$W/native_release" packages/fts/wasm_smoke
 pionc build --target wasm32 -o "$W/debug.wasm" packages/fts/wasm_smoke
@@ -64,7 +73,6 @@ pionc build --release --target wasm32 -o "$W/release.wasm" packages/fts/wasm_smo
 node "$RT" "$W/debug.wasm" > "$W/wd.out"
 node "$RT" "$W/release.wasm" > "$W/wr.out"
 shasum -a 256 "$W"/*.out
-# 1ebc76fd113f109093c0d76af062b1300d6b6a5846920a24552ff45759715562
 ```
 
 ## Head-to-Head Benchmark

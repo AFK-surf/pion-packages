@@ -7138,3 +7138,69 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.42, self-
 | `put`+evict (`cap=4096`, `put`) | 1,000,000 | 68.006 / 66.544 / 94.632 | **27.488** / 21.934 / 39.533 | 68.01 | 27.49 | **2.16 MiB** | 2.52 MiB | 0.40x | `4e7a19abb9f9eb2a` |
 
 Notes: Pion `LruCache[K, V]` uses an intrusive doubly-linked node pool with free-slot reuse and an open-addressing hash index (zero per-op heap allocation on cache hits and steady-state node slot reuse; sustained key churn periodically rebuilds the hash slot array to clear tombstones), achieving lower peak RSS than Rust `lru` across all three workloads while trailing LLVM-optimized Rust `lru` at 0.35–0.42x throughput. Dead-code elimination probe on an `OrderedMap`-only `--release` binary confirms **0 `LruCache` symbols** and **`+0 B` `.text`** (`17156 B` vs `17156 B`).
+
+## pinyin v0.1.0
+
+同机 Linux x86-64（Ryzen 7 PRO 8845HS），Pion `974cc451` 和 Rust `pinyin = 0.11.0` 均为 release。用上游三篇原文测试夹具重复 2,500 次，合计 1,760,000 个输入标量。`primary` 校验主读音的无调拼写，`all` 校验每个标量的所有读音及调号顺序。另逐一访问包含全部 41,923 个已收录码位的 Unicode 区间，两种模式的摘要均与 Rust 一致。
+
+`sh packages/pinyin/bench/run_bench.sh`。下表的 ns/op 按输入标量计。
+
+### pinyin primary (1760000 input scalars)
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `29 B` (`sha256:8e8d1fce7c433ee8...`) | Ops: `1760000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 42.035 | 39.834 | 49.753 | 23.88 | 2.04 MiB | 0.25x |
+| `rust` | 10.659 | 10.118 | 11.622 | 6.06 | 2.60 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `8e8d1fce7c433ee83bc0715e4ccf795377a926a14811e113a99b314002b55871`._
+
+### pinyin all (1760000 input scalars)
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `28 B` (`sha256:23cb60bebdc2ab4d...`) | Ops: `1760000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` | 149.547 | 120.345 | 161.368 | 84.97 | 2.01 MiB | 0.24x |
+| `rust` | 36.155 | 33.344 | 39.067 | 20.54 | 2.73 MiB | 1.00x (baseline) |
+
+_SHA-256 verified identical across all implementations and rounds: `23cb60bebdc2ab4d1ed019552f24dd780d2064a9c5af63a559ced81dd706153f`._
+
+
+GNU ld 链接的 release 探针测得单字表 130,879 B。相同工具链的体积增量如下。
+
+| Release 产物 | 基准 | 拼音探针 | 增量 |
+| --- | ---: | ---: | ---: |
+| ELF 文件 | 22,104 B | 158,504 B | 136,400 B |
+| ELF `.rodata` | 832 B | 131,744 B | 130,912 B |
+| Wasm32 | 4,364 B | 137,460 B | 133,096 B |
+| gzip -9 Wasm32 | 1,969 B | 119,832 B | 117,863 B |
+
+## fts v0.2.0 默认路径
+
+同一 Linux x86-64 主机，固定单核，编译器 `974cc451`。两个 release 产物均使用 `Index::new()`，依次建索引和查询同一份 150,000 文档的多语言语料（9,509,991 B）。基线为 `ea04b588` 上的 FTS 0.1.1。建索引加 30 次查询中位数下降 4.3%，加 600 次查询中位数上升 1.9%，峰值 RSS 相近。
+
+`sh packages/fts/bench/compare_default.sh <baseline-checkout>`。
+
+### FTS default: 150,000 docs + 30 queries
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `3348 B` (`sha256:7852433a5dd5c767...`) | Input: `9509991 B`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs baseline) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline` | 216.651 | 207.210 | 231.951 | 43.90 | 77.80 MiB | 1.00x (baseline) |
+| `current` | 207.359 | 206.870 | 222.596 | 45.86 | 77.78 MiB | 1.04x |
+
+_SHA-256 verified identical across all implementations and rounds: `7852433a5dd5c76730fbe43959600539a31f2cf7343bf010df79fd433bbc98a2`._
+
+### FTS default: 150,000 docs + 600 queries
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `3351 B` (`sha256:f17b750877fc45f9...`) | Input: `9509991 B`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs baseline) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline` | 617.940 | 605.023 | 689.496 | 15.39 | 77.75 MiB | 1.00x (baseline) |
+| `current` | 629.500 | 617.146 | 636.205 | 15.11 | 77.80 MiB | 0.98x |
+
+_SHA-256 verified identical across all implementations and rounds: `f17b750877fc45f934f7efc501dc50791f6252070cbc11e448aec9ca4d5cb425`._

@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Generate the embedded single-character readings from pinned pinyin-data."""
+
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import struct
+import unicodedata
+import urllib.request
+
+REV = "fa9761fff402f8560196b1ba085c437c52b56d7c"
+URL = f"https://raw.githubusercontent.com/mozillazg/pinyin-data/{REV}/pinyin.txt"
+SHA256 = "6170ab4ff7c9740fe765b1d35e6d3ad43554dd02874199388db513c44dcddf9d"
+OUTPUT = Path(__file__).resolve().parents[1] / "data" / "pinyin.bin"
+PAGE_SIZE = 64
+LIST = 0x8000
+TONES = dict(zip("\u0304\u0301\u030c\u0300", range(1, 5)))
+
+
+def read_source(path):
+    if path is None:
+        with urllib.request.urlopen(URL, timeout=20) as response:
+            data = response.read()
+    else:
+        data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != SHA256:
+        raise ValueError(f"SHA-256 mismatch for {path or URL}")
+    result = {}
+    for line in data.decode("utf-8").splitlines():
+        entry = line.split("#", 1)[0].strip()
+        if not entry:
+            continue
+        cp, raw = entry.split(": ")
+        cp = int(cp.removeprefix("U+"), 16)
+        if cp in result or not 0 <= cp <= 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+            raise ValueError(f"invalid or duplicate scalar U+{cp:04X}")
+        result[cp] = tuple(dict.fromkeys(raw.split(",")))
+    return result
+
+
+def spelling(marked):
+    """Return the plain spelling and byte position of the upstream tone mark."""
+    plain = []
+    tone = 0
+    cut = 0
+    for ch in unicodedata.normalize("NFD", marked):
+        if ch in TONES:
+            if tone:
+                raise ValueError(f"multiple tones on {marked!r}")
+            tone = TONES[ch]
+            cut = len(unicodedata.normalize("NFC", "".join(plain)).encode("utf-8"))
+        else:
+            plain.append(ch)
+    plain = unicodedata.normalize("NFC", "".join(plain))
+    if not re.fullmatch("[a-züê]+", plain):
+        raise ValueError(f"invalid reading {marked!r}")
+    return plain, tone, cut
+
+
+def pack_words(values):
+    return struct.pack(f"<{len(values)}H", *values)
+
+
+def pack_bits(values, width):
+    out = bytearray()
+    bits = buffer = 0
+    for value in values:
+        if not 0 <= value < 1 << width:
+            raise ValueError(f"{value} exceeds {width} bits")
+        buffer |= value << bits
+        bits += width
+        while bits >= 8:
+            out.append(buffer & 0xFF)
+            buffer >>= 8
+            bits -= 8
+    if bits:
+        out.append(buffer)
+    return out
+
+
+def encode_lookup(data, ids):
+    pages = {}
+    for cp, readings in sorted(data.items()):
+        pages.setdefault(cp // PAGE_SIZE, []).append((cp % PAGE_SIZE, readings))
+
+    directory = [0] * (max(pages) + 1)
+    blocks = bytearray()
+    primary = []
+    alt_blocks = bytearray()
+    alt_index = []
+    tail_offsets = {}
+    tails = []
+    for i, (page, entries) in enumerate(pages.items(), 1):
+        directory[page] = i
+        mask = sum(1 << slot for slot, _ in entries)
+        alternate = [(slot, readings[1:]) for slot, readings in entries if len(readings) > 1]
+        alt_block = len(alt_blocks) // 10 + 1 if alternate else 0
+        blocks.extend(struct.pack("<QHH", mask, len(primary), alt_block))
+        primary.extend(ids[rs[0]] for _, rs in entries)
+        if alternate:
+            alt_mask = sum(1 << slot for slot, _ in alternate)
+            alt_blocks.extend(struct.pack("<QH", alt_mask, len(alt_index)))
+        for _, tail in alternate:
+            if tail not in tail_offsets:
+                tail_offsets[tail] = len(tails)
+                tails.extend(ids[r] for r in tail[:-1])
+                tails.append(ids[tail[-1]] | LIST)
+            alt_index.append(tail_offsets[tail])
+    return (
+        pack_words(directory), blocks, pack_bits(primary, 11), alt_blocks,
+        pack_bits(alt_index, 13), pack_words(tails),
+    )
+
+
+def encode_spellings(syllables):
+    pool = bytearray()
+    offsets = {}
+    rows = bytearray()
+    for marked in syllables:
+        plain, tone, cut = spelling(marked)
+        rows.append(tone | (cut << 3))
+        for text in (plain, marked):
+            encoded = text.encode("utf-8")
+            if encoded not in offsets:
+                offsets[encoded] = len(pool)
+                pool.extend(encoded)
+            if len(encoded) > 7 or offsets[encoded] >= 8192:
+                raise ValueError("pinyin spelling pool span exceeds 16 bits")
+            rows.extend(struct.pack("<H", offsets[encoded] << 3 | len(encoded)))
+    return rows, pool
+
+
+def build_table(data):
+    syllables = sorted({reading for readings in data.values() for reading in readings})
+    ids = {reading: i for i, reading in enumerate(syllables)}
+    directory, blocks, primary, alt_blocks, alt_index, tails = encode_lookup(data, ids)
+    rows, pool = encode_spellings(syllables)
+    # Header: u32 directory count followed by the absolute offsets of the six
+    # sections after the directory and primary block descriptors.
+    header = [len(directory) // 2]
+    start = 28 + len(directory) + len(blocks)
+    for section in (primary, alt_blocks, alt_index, tails, rows, pool):
+        header.append(start)
+        start += len(section)
+    blob = b"".join((struct.pack("<7I", *header), directory, blocks, primary,
+                     alt_blocks, alt_index, tails, rows, pool))
+    if len(blob) > 256 * 1024:
+        raise ValueError("table exceeds the 256 KiB data budget")
+    print(f"{len(data)} scalars, {len(ids)} tonal readings, {len(blob)} bytes")
+    return blob
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="compare table with checked-in data")
+    parser.add_argument("--source", type=Path, help="use a local copy of the pinned source")
+    args = parser.parse_args()
+    try:
+        blob = build_table(read_source(args.source))
+        if args.check:
+            if not OUTPUT.is_file() or OUTPUT.read_bytes() != blob:
+                parser.exit(1, "pinyin.bin is stale; run tools/gen_pinyin.py\n")
+        else:
+            OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+            OUTPUT.write_bytes(blob)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"gen_pinyin: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
