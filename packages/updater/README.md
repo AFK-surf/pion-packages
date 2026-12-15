@@ -27,6 +27,17 @@ Zero-`World`, Wasm32-compatible application self-update core.
 - `json = { std = true }` (the standard library's `std/json`)
 - `semver`
 
+## 0.3.6
+
+Client apply and encoder replay share one inflater per patch. In-bounds
+differences resume scanning unchanged words after each changed word.
+Literal runs and archive gaps use bulk copies. The SFDELTA1 layout, chunk
+framing, output budgets and SHA-256 checks are unchanged.
+
+Run the benchmark binary with `large` for four 32 MiB replays, each with
+30 MiB of sparse differences and 2 MiB of literals. The existing `delta`
+and `manifest` modes have matching Node.js benchmarks. [Results](../../BENCHMARKS.md#flate-v016--updater-v036).
+
 ## 0.3.5
 
 `suffix_array` follows Yuta Mori's sais 2.4.1 layout. The scans keep each suffix's S/L type in the sign
