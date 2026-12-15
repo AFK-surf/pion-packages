@@ -6334,6 +6334,159 @@ Pion is behind on all three, with about a third of Rust's peak RSS on `endpoint`
 - `demux`: the classifier and the benchmark's dispatch read bytes one at a time with bounds checks and call `classify` out of line; Rust compiles the six-byte magic and the 8-byte keys to single loads. 26 ns per datagram is about 0.5% of the per-packet QUIC cost above.
 - `mesh`: was about 8x behind (a run on a busy host) before two fixes in this release: `CircuitRouter::expire` (run on every frame) now returns at once until the earliest timed entry is due, and the hot paths compare and key the 32-byte node ids by their four words (a `Key32` compared with `==` or used as a map key boxes a copy). The remaining gap is allocation of paths and messages per frame.
 
+## QUIC v0.3.10
+
+2026-12-15. A is v0.3.9 at `e35a77ed`. B is v0.3.10 with the multipath primary
+and CID caches and the new owned receive methods. Both use prebuilt Pion
+`974cc451` in native release mode. The unchanged `iroh_endpoint` callers still
+borrow their input buffers.
+
+All three binaries per workload ran on CPU 0 of the same Linux x86_64 VM
+(Intel Xeon 2.00 GHz, rustc 1.100.1, Go 1.27.5).
+A temporary copy of `scripts/bench_compare.py` changed only the measured order.
+After one warmup each, A and B alternated AB / BA for nine rounds, with the
+reference rotating through the first, middle and last positions. Stdout matched
+byte for byte across implementations and runs. Times show median / min / P95
+in ms. Rates use decimal MB/s except for handshake and varint (ns/op). RSS
+uses decimal MB. Each speedup divides the baseline time by the candidate time (B vs A
+uses A/B) and reports the ratio of medians followed by the paired median
+[min, P95]. P95 uses linear interpolation.
+
+The endpoint driver transfers 64 or 32 MiB each way plus 20,000 datagrams
+of 1,000 bytes. The Rust endpoint reference runs single path in all three rows.
+Only Pion `endpoint_64m` exercises multipath. Rust noq-proto covers 64 MiB
+bulk transfers at 1,200 and 1,452 byte UDP payloads, 50,000 echoes of 1,000
+bytes and 1,000 handshakes with close. Go covers 4 million varint round trips
+and 200,000 packet protection round trips at 1,191 bytes each.
+
+| Workload | A ms | B ms | Ref ms | Rate A / B / Ref | Peak RSS MB A / B / Ref | SHA-256 prefix |
+|---|---:|---:|---:|---:|---:|---|
+| `endpoint_64m` | 734.39 / 701.78 / 1007.39 | 696.39 / 677.91 / 1258.24 | 377.12 / 361.50 / 531.51 | 209.99 / 221.45 / 408.93 | 6.65 / 6.66 / 16.57 | `e93724d73284` |
+| `endpoint_single_64m` | 592.45 / 569.63 / 880.91 | 596.30 / 572.87 / 935.95 | 376.96 / 362.97 / 544.23 | 260.31 / 258.62 / 409.10 | 6.18 / 6.18 / 16.31 | `e93724d73284` |
+| `endpoint_single_32m` | 339.54 / 323.74 / 619.85 | 339.24 / 326.95 / 589.28 | 210.55 / 202.28 / 318.47 | 256.55 / 256.78 / 413.71 | 6.18 / 6.18 / 15.91 | `c363c976489e` |
+| `bulk_1200` | 196.90 / 178.23 / 314.30 | 188.38 / 177.23 / 335.40 | 170.18 / 156.30 / 286.14 | 340.84 / 356.25 / 394.35 | 17.97 / 17.97 / 18.15 | `4948d6ade60d` |
+| `bulk_1452` | 168.75 / 163.54 / 185.31 | 165.08 / 162.68 / 168.44 | 140.51 / 137.79 / 152.30 | 397.69 / 406.51 / 477.62 | 16.07 / 16.07 / 17.77 | `4948d6ade60d` |
+| `datagram` | 208.08 / 206.08 / 395.83 | 209.89 / 206.17 / 411.64 | 237.43 / 219.81 / 396.95 | 480.59 / 476.44 / 421.18 | 3.67 / 3.67 / 4.33 | `346feefa2d03` |
+| `handshake` | 516.85 / 502.05 / 663.31 | 520.05 / 508.65 / 781.45 | 596.96 / 581.94 / 860.64 | 516846.89 / 520048.33 / 596957.70 | 3.28 / 3.28 / 4.19 | `70a320c5bdaf` |
+| `varint` | 364.54 / 341.56 / 621.23 | 378.64 / 363.28 / 672.07 | 111.11 / 108.92 / 156.60 | 91.13 / 94.66 / 27.78 | 17.43 / 17.43 / 17.56 | `1e6a535c2e93` |
+| `packets` | 490.58 / 481.44 / 758.80 | 491.01 / 478.43 / 804.46 | 274.31 / 261.36 / 454.01 | 485.54 / 485.12 / 868.36 | 2.88 / 3.01 / 7.63 | `0b1d9d2dbc9e` |
+
+| Workload | B vs A | A vs Ref | B vs Ref |
+|---|---:|---:|---:|
+| `endpoint_64m` | 1.055× / 1.034 [0.749, 1.185] | 0.514× / 0.533 [0.364, 0.603] | 0.542× / 0.526 [0.306, 0.564] |
+| `endpoint_single_64m` | 0.994× / 0.986 [0.747, 1.033] | 0.636× / 0.629 [0.607, 0.666] | 0.632× / 0.621 [0.492, 0.658] |
+| `endpoint_single_32m` | 1.001× / 1.024 [0.573, 1.194] | 0.620× / 0.622 [0.340, 0.684] | 0.621× / 0.621 [0.359, 0.668] |
+| `bulk_1200` | 1.045× / 1.006 [0.802, 1.074] | 0.864× / 0.858 [0.609, 1.028] | 0.903× / 0.883 [0.572, 0.957] |
+| `bulk_1452` | 1.022× / 1.018 [0.997, 1.100] | 0.833× / 0.837 [0.726, 0.910] | 0.851× / 0.853 [0.819, 0.917] |
+| `datagram` | 0.991× / 0.996 [0.874, 1.361] | 1.141× / 1.082 [0.733, 1.407] | 1.131× / 1.078 [0.929, 1.582] |
+| `handshake` | 0.994× / 0.990 [0.698, 1.027] | 1.155× / 1.166 [1.109, 1.295] | 1.148× / 1.148 [0.805, 1.239] |
+| `varint` | 0.963× / 0.915 [0.655, 1.362] | 0.305× / 0.317 [0.222, 0.371] | 0.293× / 0.292 [0.203, 0.347] |
+| `packets` | 0.999× / 0.983 [0.893, 1.060] | 0.559× / 0.550 [0.486, 0.731] | 0.559× / 0.544 [0.470, 0.681] |
+
+Six single-path 64 MiB A runs at each checkpoint gave median times (ms) before, between and after the two suites of 595.21 / 589.51 / 580.38.
+
+The separate 64 MiB RC runs used `--profile=rc`, `PION_PROF_MODES=4`,
+`PION_PROF_SAMPLE_RATE=1` and an unset `PION_RT_LIB`. The totals count
+increments and decrements, including atomic operations. Function rows show
+self counts. Zero means no attributed operations. The rows omit other
+functions, so their changes need not sum to the total.
+
+| RC inc + dec, including atomic | Multipath A → B | Single path A → B |
+|---|---:|---:|
+| `total` | 47,176,190 → 44,965,890 (-2,210,300, -4.69%) | 39,747,655 → 39,747,657 (+2, +0.00%) |
+| `make_packet_raw` | 6,724,185 → 6,724,185 (+0, +0.00%) | 6,238,943 → 6,238,943 (+0, +0.00%) |
+| `flush_path` | 2,342,009 → 2,342,009 (+0, +0.00%) | 2,328,217 → 2,328,217 (+0, +0.00%) |
+| `mp_primary` | 1,794,846 → 0 (-1,794,846, -100.00%) | 0 → 0 |
+| `mp_local_path` | 518,777 → 107,767 (-411,010, -79.23%) | 0 → 0 |
+| `mp_route` | 617,668 → 1,160 (-616,508, -99.81%) | 0 → 0 |
+| `store_slot` | 743,518 → 743,518 (+0, +0.00%) | 0 → 0 |
+| `acknowledge` | 1,565,998 → 1,565,998 (+0, +0.00%) | 2,098,216 → 2,098,216 (+0, +0.00%) |
+| `detect_loss` | 1,658,013 → 1,658,013 (+0, +0.00%) | 1,647,819 → 1,647,819 (+0, +0.00%) |
+
+The multipath endpoint saved 38.00 ms at the median and 2,210,300 RC
+operations (4.69%). Its P95 rose from 1,007.39 to 1,258.24 ms. The single-path
+64 MiB median rose 3.85 ms and the 32 MiB median was nearly flat. Both bulk
+medians improved. Datagram, handshake and packet protection medians were
+slightly slower. Varint took 14.10 ms longer at the median, with paired
+speedups spanning 0.655× to 1.362× (min to P95). This driver exercises
+neither the receive methods nor the path scheduler. Baseline drift and wide
+paired ranges limit conclusions about small changes.
+
+### Initial results and single-path checks
+
+The first build used separate send and ownership booleans. Its multipath check
+also ran before matching a local CID in the packet decoder. The table preserves
+this build's results against its own baseline. All nine stdout hashes matched
+the final series.
+
+| Workload | A ms | B ms | Ref ms | Rate A / B / Ref | Peak RSS MB A / B / Ref | SHA-256 prefix |
+|---|---:|---:|---:|---:|---:|---|
+| `endpoint_64m` | 709.48 / 690.34 / 1063.33 | 679.72 / 666.53 / 787.47 | 373.68 / 361.26 / 641.11 | 217.37 / 226.88 / 412.70 | 6.65 / 6.66 / 16.31 | `e93724d73284` |
+| `endpoint_single_64m` | 592.49 / 573.73 / 829.64 | 589.65 / 573.29 / 896.79 | 378.99 / 358.36 / 640.08 | 260.29 / 261.54 / 406.92 | 6.18 / 6.18 / 16.30 | `e93724d73284` |
+| `endpoint_single_32m` | 340.54 / 325.34 / 624.49 | 329.31 / 322.07 / 566.87 | 209.69 / 201.03 / 351.94 | 255.80 / 264.52 / 415.42 | 6.19 / 6.18 / 16.09 | `c363c976489e` |
+| `bulk_1200` | 181.04 / 175.63 / 306.75 | 182.15 / 176.71 / 315.29 | 171.10 / 153.84 / 285.90 | 370.69 / 368.42 / 392.21 | 17.97 / 17.97 / 18.06 | `4948d6ade60d` |
+| `bulk_1452` | 162.77 / 161.18 / 168.72 | 168.90 / 163.31 / 181.87 | 139.11 / 138.48 / 150.40 | 412.30 / 397.32 / 482.42 | 16.07 / 16.07 / 17.78 | `4948d6ade60d` |
+| `datagram` | 221.62 / 207.87 / 406.16 | 222.81 / 207.16 / 394.39 | 227.27 / 219.16 / 396.12 | 451.22 / 448.81 / 440.01 | 3.67 / 3.67 / 4.19 | `346feefa2d03` |
+| `handshake` | 523.33 / 502.42 / 737.66 | 521.35 / 505.16 / 706.86 | 596.21 / 580.01 / 879.98 | 523332.43 / 521353.62 / 596208.27 | 3.28 / 3.28 / 4.33 | `70a320c5bdaf` |
+| `varint` | 359.21 / 343.05 / 610.01 | 350.88 / 339.13 / 626.00 | 110.72 / 109.43 / 140.34 | 89.80 / 87.72 / 27.68 | 17.43 / 17.43 / 17.56 | `1e6a535c2e93` |
+| `packets` | 495.06 / 478.34 / 652.81 | 498.24 / 486.73 / 921.07 | 269.58 / 261.73 / 373.69 | 481.15 / 478.09 / 883.59 | 2.88 / 3.01 / 8.49 | `0b1d9d2dbc9e` |
+
+| Workload | B vs A | A vs Ref | B vs Ref |
+|---|---:|---:|---:|
+| `endpoint_64m` | 1.044× / 1.046 [0.996, 1.364] | 0.527× / 0.532 [0.501, 0.680] | 0.550× / 0.545 [0.513, 0.865] |
+| `endpoint_single_64m` | 1.005× / 0.994 [0.875, 1.067] | 0.640× / 0.645 [0.564, 0.944] | 0.643× / 0.657 [0.564, 0.936] |
+| `endpoint_single_32m` | 1.034× / 1.038 [0.949, 1.166] | 0.616× / 0.605 [0.561, 0.808] | 0.637× / 0.634 [0.572, 0.807] |
+| `bulk_1200` | 0.994× / 0.994 [0.898, 1.168] | 0.945× / 0.892 [0.767, 0.994] | 0.939× / 0.902 [0.795, 0.993] |
+| `bulk_1452` | 0.964× / 0.976 [0.911, 1.002] | 0.855× / 0.859 [0.824, 0.909] | 0.824× / 0.847 [0.750, 0.892] |
+| `datagram` | 0.995× / 0.980 [0.572, 1.115] | 1.025× / 1.035 [0.960, 1.531] | 1.020× / 1.051 [0.956, 1.097] |
+| `handshake` | 1.004× / 1.010 [0.964, 1.116] | 1.139× / 1.166 [0.969, 1.307] | 1.144× / 1.158 [1.085, 1.283] |
+| `varint` | 1.024× / 1.003 [0.961, 1.269] | 0.308× / 0.305 [0.215, 0.331] | 0.316× / 0.316 [0.207, 0.332] |
+| `packets` | 0.994× / 0.982 [0.676, 1.017] | 0.545× / 0.539 [0.447, 0.623] | 0.541× / 0.538 [0.302, 0.562] |
+
+Six single-path 64 MiB A runs at each checkpoint gave median times (ms) before, between and after the two suites of 585.08 / 588.14 / 594.30.
+
+| RC inc + dec, including atomic | Multipath A → B | Single path A → B |
+|---|---:|---:|
+| `total` | 47,176,190 → 44,967,814 (-2,208,376, -4.68%) | 39,747,655 → 39,747,657 (+2, +0.00%) |
+| `make_packet_raw` | 6,724,185 → 6,724,185 (+0, +0.00%) | 6,238,943 → 6,238,943 (+0, +0.00%) |
+| `flush_path` | 2,342,009 → 2,342,009 (+0, +0.00%) | 2,328,217 → 2,328,217 (+0, +0.00%) |
+| `mp_primary` | 1,794,846 → 0 (-1,794,846, -100.00%) | 0 → 0 |
+| `mp_local_path` | 518,777 → 107,767 (-411,010, -79.23%) | 0 → 0 |
+| `mp_route` | 617,668 → 1,160 (-616,508, -99.81%) | 0 → 0 |
+| `store_slot` | 743,518 → 743,518 (+0, +0.00%) | 0 → 0 |
+| `acknowledge` | 1,565,998 → 1,565,998 (+0, +0.00%) | 2,098,216 → 2,098,216 (+0, +0.00%) |
+| `detect_loss` | 1,658,013 → 1,658,013 (+0, +0.00%) | 1,647,819 → 1,647,819 (+0, +0.00%) |
+
+Four-way checks rotated the execution order for nine rounds after one warmup.
+The first check isolated the multipath changes (T1), the owned API (T4) and
+their initial combination. The last check compared the revised build with
+a fresh A. Both used the same inputs and produced the same hashes as above.
+
+| Check | Workload | A ms | Candidate ms | Candidate vs A |
+|---|---|---:|---:|---:|
+| T1 | bulk_1452 | 162.94 / 160.43 / 163.66 | 163.77 / 161.49 / 167.94 | 0.995× / 0.994 [0.959, 1.010] |
+| T4 | bulk_1452 | 162.94 / 160.43 / 163.66 | 163.58 / 161.13 / 180.26 | 0.996× / 0.996 [0.894, 1.015] |
+| Initial T1+T4 | bulk_1452 | 162.94 / 160.43 / 163.66 | 165.82 / 162.98 / 183.56 | 0.983× / 0.972 [0.888, 0.999] |
+| T1 | datagram | 220.25 / 206.46 / 410.33 | 211.12 / 204.55 / 384.32 | 1.043× / 1.048 [0.918, 1.473] |
+| T4 | datagram | 220.25 / 206.46 / 410.33 | 214.74 / 205.83 / 314.99 | 1.026× / 1.061 [0.933, 1.787] |
+| Initial T1+T4 | datagram | 220.25 / 206.46 / 410.33 | 211.85 / 204.95 / 383.47 | 1.040× / 1.031 [0.908, 1.462] |
+| T1 | packets | 493.10 / 478.84 / 913.75 | 566.50 / 548.81 / 882.44 | 0.870× / 0.869 [0.731, 1.504] |
+| T4 | packets | 493.10 / 478.84 / 913.75 | 564.55 / 544.63 / 850.63 | 0.873× / 0.884 [0.464, 1.604] |
+| Initial T1+T4 | packets | 493.10 / 478.84 / 913.75 | 497.65 / 484.52 / 861.86 | 0.991× / 0.999 [0.729, 1.476] |
+| Revised | bulk_1452 | 173.99 / 165.60 / 274.55 | 163.45 / 159.96 / 279.25 | 1.065× / 1.021 [0.800, 1.107] |
+| Revised | datagram | 213.78 / 206.20 / 419.52 | 209.15 / 205.07 / 317.93 | 1.022× / 1.029 [0.986, 1.864] |
+| Revised | packets | 499.00 / 481.63 / 910.65 | 495.24 / 485.96 / 716.43 | 1.008× / 1.004 [0.980, 1.559] |
+
+The initial combination lost all nine paired bulk rounds at 1,452 bytes.
+The compiler passed the seventh argument on the stack. A six-argument
+integer variant reached 0.995× paired on this workload but only 0.879× on
+packets. The revised build passes one receive mode in a register, checks
+multipath only on a local CID miss in the decoder and shares the eight-byte
+CID comparison. The packet protection driver never calls the receive methods.
+Its timing varied with code placement even when the disassembled protection
+and benchmark routines matched after address normalization. The measurements
+cannot isolate the cost of the stack argument alone.
+
 ## QUIC v0.3.9
 
 2026-12-15. A is v0.3.8 (`76b30a77`), B is v0.3.9. Both use the same prebuilt
