@@ -1,17 +1,22 @@
 #!/bin/sh
 # Reproducible head-to-head benchmark runner for packages/markdown vs Rust pulldown-cmark.
-# All build artifacts and generated corpora are kept in /tmp (zero worktree pollution).
+# Build artifacts and generated corpora are kept outside the worktree.
 set -eu
 
 PKG_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 ROOT_DIR=$(CDPATH= cd -- "$PKG_DIR/../.." && pwd)
-TMP_DIR="${TMPDIR:-/tmp}/pion-markdown-bench"
+MODE=${1:-gfm}
+case "$MODE" in
+  gfm|math) ;;
+  *) echo "usage: $0 [gfm|math]" >&2; exit 2 ;;
+esac
+TMP_DIR=${MARKDOWN_BENCH_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/pion-markdown-bench.XXXXXX")}
 mkdir -p "$TMP_DIR/rust_src/src"
 
 export PATH="${HOME}/.pion/bin:${HOME}/.cargo/bin:${PATH}"
 
 echo "==> Building Pion native release benchmark"
-pionc build --release -o "$TMP_DIR/bench_pion" "$PKG_DIR/bench/pion_bench"
+"${PIONC:-pionc}" build --release -o "$TMP_DIR/bench_pion" "$PKG_DIR/bench/pion_bench"
 
 echo "==> Building Rust pulldown-cmark release benchmark"
 cp "$PKG_DIR/bench/rust_bench/Cargo.toml" "$TMP_DIR/rust_src/Cargo.toml"
@@ -19,8 +24,8 @@ cp "$PKG_DIR/bench/rust_bench/src/main.rs" "$TMP_DIR/rust_src/src/main.rs"
 CARGO_TARGET_DIR="$TMP_DIR/rust_target" cargo build --release --manifest-path "$TMP_DIR/rust_src/Cargo.toml"
 cp "$TMP_DIR/rust_target/release/rust_markdown_bench" "$TMP_DIR/bench_rust"
 
-echo "==> Generating Mixed GFM benchmark corpus (~2.5 MB)"
-python3 - "$TMP_DIR/corpus_gfm.md" << 'PYEOF'
+echo "==> Generating the $MODE benchmark corpus"
+python3 - "$TMP_DIR/corpus.md" "$MODE" << 'PYEOF'
 import sys
 gfm_section = """# Release Notes & Architecture Review
 
@@ -57,15 +62,45 @@ fn parse_markdown(input: &str) -> String {
 ```
 
 [pion-lang]: https://github.com/AFK-surf/pion "Pion Programming Language"
-""".encode("utf-8")
-reps = (2500000 // len(gfm_section)) + 1
+"""
+if sys.argv[2] == "math":
+    gfm_section += r"""
+## Quadratic equations and variance
+
+For $a \ne 0$, the roots of $ax^2 + bx + c = 0$ are
+$$
+x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}.
+$$
+
+For a random variable $X$ with mean $\mu$, the variance is
+$$\operatorname{Var}(X) = \mathbb{E}[(X - \mu)^2].$$
+
+| Quantity | Equation |
+| :--- | ---: |
+| Mean | $\mu = \mathbb{E}[X]$ |
+| Standard deviation | $\sigma = \sqrt{\operatorname{Var}(X)}$ |
+
+> The variance is nonnegative because $(X - \mu)^2 \ge 0$.
+"""
+gfm_section = gfm_section.encode("utf-8")
+target_size = 16000000 if sys.argv[2] == "math" else 2500000
+reps = (target_size // len(gfm_section)) + 1
 open(sys.argv[1], "wb").write(b"\n".join([gfm_section] * reps))
 PYEOF
 
-C2_BYTES=$(wc -c < "$TMP_DIR/corpus_gfm.md" | tr -d ' ')
+cd "$TMP_DIR"
+INPUT_BYTES=$(wc -c < corpus.md | tr -d ' ')
 python3 "$ROOT_DIR/scripts/bench_compare.py" \
-  --title "Markdown Parse + Render HTML (Mixed GFM Corpus, 2.50 MB)" \
-  --impl "rust_pulldown_cmark=$TMP_DIR/bench_rust $TMP_DIR/corpus_gfm.md gfm" \
-  --impl "pion_markdown=$TMP_DIR/bench_pion $TMP_DIR/corpus_gfm.md gfm" \
+  --title "Markdown $MODE Parse + Render HTML" \
+  --impl "rust_pulldown_cmark=./bench_rust corpus.md $MODE" \
+  --impl "pion_markdown=./bench_pion corpus.md $MODE" \
   --baseline rust_pulldown_cmark \
-  --warmup 1 --rounds 5 --bytes "$C2_BYTES"
+  --warmup 1 --rounds 5 --bytes "$INPUT_BYTES" --json-out html.json
+
+if test "$MODE" = math; then
+  python3 "$ROOT_DIR/scripts/bench_compare.py" \
+    --title "Markdown math Parse + Serialize" \
+    --impl "pion_markdown=./bench_pion corpus.md roundtrip" \
+    --warmup 1 --rounds 5 --bytes "$INPUT_BYTES" --json-out roundtrip.json
+fi
+printf 'Results: %s\n' "$TMP_DIR"

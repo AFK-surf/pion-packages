@@ -7,7 +7,7 @@ Idiomatic pure Pion port of Rust [`pulldown-cmark`](https://github.com/pulldown-
 - **Upstream**: [`pulldown-cmark/pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark) `v0.13.1` (MIT)
 - **Specification**: [CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/) + GitHub Flavored Markdown (GFM) Tables, Strikethrough, Task Lists, Autolink Literals + CommonMark CJK-friendly emphasis amendments (Unicode 17)
 
-## Compliance & Test Coverage (`751 / 751` PASS, Native and Wasm32)
+## Compliance & Test Coverage (`808 / 808` PASS, Native and Wasm32)
 
 | Suite | Passed | Notes |
 | --- | ---: | --- |
@@ -21,6 +21,8 @@ Idiomatic pure Pion port of Rust [`pulldown-cmark`](https://github.com/pulldown-
 | Pathological & Extended Tests (`extensions_test.pion` + 10k stress) | **7 / 7** | Iterative block rendering (50k+ nesting, 0 SIGSEGV), O(N) inline parsing, `parse_with_offsets`, footnotes, YAML/Pluses frontmatter |
 | Tree AST & Plain-Text Extraction (`ast_plain_text_test.pion`) | **17 / 17** | Full `Document`/`Block`/`Inline` AST, GFM tables/tasklists/footnotes/frontmatter, grapheme-safe `max_chars` (CJK, Emoji ZWJ, combining marks, flags), `<script>`/`<style>` & HTML entity stripping, O(N) text coalescing, 50k `>` & 32k `- ` stack safety, AST vs Event consistency |
 | Custom Inline Rules (`inline_rules_test.pion` + `inline_rules_invariant_test.pion`, `v0.4.0`) | **26 / 26** | Rule priority over escapes / entities / delimiters / brackets, atomic nodes, rule order, `start` caching, footnotes keep rule text, `triggers`, structural rules over brackets, the content-rule contract (state and `end` against the final tree on 300 generated inputs with a fixed-seed rule that hits, and fixed cases), the `<a>` prefix state across paragraphs and into footnote definitions (same in every entry point), the GFM bare-link exception, and identical HTML + AST for all 700 CommonMark / GFM / CJK test inputs with no rules and with a never-matching rule tried at every byte |
+| Dollar-delimited math | **47 / 47 upstream examples** | pulldown-cmark 0.13.0 math fixtures, plus currency, events and AST regressions |
+| AST serialization | **CommonMark + GFM corpus** | Structural round-trips across the spec examples, plus frontmatter, footnotes, math, escapes and deep nesting |
 | Red-Team P0 / P1 Audit (`audit/tests/redteam_test.pion`) | **P0 6/6, P1 41/41, OK 8/8** | 0 SIGSEGV, 0 direct-vs-parse divergences across 85,152 differential cases |
 | Red-Team v0.3.0 Audit (`audit_v030/run_audit.sh`) | **P1 7/7, P2 7/7, PRE 1/1, OK 10/10** | Full `FUZZ=20000` `exit 0`: 0 AST-vs-event mismatches, 0 `plain_text` invariant violations (`I1`–`I4`), 6/6 linear scaling probes, 19/19 4-mode SHA-256 parity |
 | Upstream `pulldown-cmark 0.13.1` `table` / `strikethrough` / `regression` | **27/28, 14/15, 192/210** | 954 / 1,148 total across all upstream suites |
@@ -70,13 +72,13 @@ let from_ast = doc.plain_text(markdown::PlainTextOptions::default())
 ```
 
 - `Options` (`val struct`): `tables`, `strikethrough`, `tasklists`, `autolinks`, `smart_punctuation`, `cjk_friendly`, with `Options::commonmark()` and `Options::gfm()`.
-- `ExtendedOptions` (`val struct`, `Send`): wraps `base : Options` plus optional `footnotes`, `yaml_frontmatter`, `pluses_frontmatter`.
+- `ExtendedOptions` (`val struct`, `Send`): wraps `base : Options` plus optional `footnotes`, `yaml_frontmatter`, `pluses_frontmatter`, and `math`.
 - **Custom inline rules (`v0.4.0`)**: content rules `InlineRule { start, scan : (String, Int, Int, InlineState) -> Option[(Int, Inline)], triggers }` with `InlineState { in_link, in_html_anchor }`, and structural rules `StructuralRule { start, scan : (String, Int, Int) -> Option[(Int, Inline)], triggers }`, passed to the `*_with_rules` entry points (see below).
 - `Event`, `OffsetEvent`, `Tag`, `TagEnd`, `Alignment`, `CodeBlockKind`, `LinkType`, `MetadataBlockKind`
 - **Tree AST (`v0.3.0`)**: `Document`, `FrontMatter`, `Block`, `Inline`, `ListItem`, `TableCell`
   - `parse_document(src : String, opts : Options) -> Document`
   - `parse_document_extended(src : String, opts : ExtendedOptions) -> Document`
-  - Note: `Inline::Math` and `PlainTextOptions.math_placeholder` are currently reserved for manually constructed or extension-transformed `Document` ASTs; the default CommonMark/GFM parser does not automatically parse `$...$` into `Inline::Math`.
+- **Markdown serialization (`v0.5.0`)**: `to_markdown(doc : Document) -> String` and `to_markdown_with_options(doc : Document, opts : StringifyOptions) -> String`. `StringifyOptions::default()` includes frontmatter. Set `include_front_matter` to `false` to serialize the document body.
 - **Plain-Text Extraction (`v0.3.0`)**: `PlainTextOptions` (`PlainTextOptions::default()`)
   - `Document::plain_text(self : Document, pt_opts : PlainTextOptions) -> String`
   - `to_plain_text(src : String, opts : Options, pt_opts : PlainTextOptions) -> String`
@@ -89,6 +91,23 @@ let from_ast = doc.plain_text(markdown::PlainTextOptions::default())
 - `to_html(src : String, opts : Options) -> String` (direct zero-Event streaming HTML renderer)
 - `to_html_pulldown(src : String, opts : Options) -> String` (direct zero-Event streaming `pulldown-cmark` HTML renderer)
 - `to_html_extended(src : String, opts : ExtendedOptions) -> String` / `to_html_pulldown_extended(src : String, opts : ExtendedOptions) -> String`
+
+## Markdown serialization and math
+
+```pion
+import "markdown"
+
+let opts = markdown::ExtendedOptions::full().with_math()
+let doc = markdown::parse_document_extended("Inline $x^2$.\n\n$$\na < b\n$$\n", opts)
+let normalized = markdown::to_markdown(doc)
+let reparsed = markdown::parse_document_extended(normalized, opts)
+```
+
+The serializer writes normalized Markdown from the AST using explicit stacks. Parse the result with the same extensions to recover the equivalent AST. Fence lengths, list markers, link syntax, and escapes may differ from the source.
+
+`ExtendedOptions::from_options(...)` and `ExtendedOptions::full()` both leave math disabled. Call `with_math()` to recognize `$...$` and `$$...$$`, including `$$` on separate lines around a display equation. The event stream carries `InlineMath(tex)` and `DisplayMath(tex)`, the AST carries `Inline::Math(display, tex)`, and HTML rendering escapes TeX in `math-inline` and `math-display` spans. Plain-text extraction emits the TeX payload or the configured `math_placeholder`.
+
+Code spans consume their dollar signs before math can read them, escaped dollars stay literal, and currency pairs such as `$5 and $10` stay text.
 
 ## Custom Inline Rules (`v0.4.0`)
 
@@ -153,8 +172,7 @@ the committed structure, before the call:
 
 `scan` may be called more than once for one position and must have no side effects. What a rule produced is final:
 no later pass rescans it (footnote references included: `rewrite_footnote_refs` keeps the `Text` events rule hits
-produced). Rule links are `LinkType::Inline` in the event stream; `Inline::Math` has no event form and is emitted as
-its plain source text.
+produced). Rule links are `LinkType::Inline` in the event stream; `Inline::Math` emits `Event::InlineMath(tex)` or `Event::DisplayMath(tex)` with its TeX payload.
 
 `triggers` is a hint, never a decision: a rule none of whose characters appears in a document's source (or in a
 string the block parser makes from it) is left out of that document, and a document no rule is left in is parsed
