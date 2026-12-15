@@ -18,6 +18,13 @@ detected once per process. Unsupported CPUs, Windows arm64, RV64 and Wasm32 use
 `crypto`, as do other AES nonce lengths. `new_software_only` is available for
 backend parity tests.
 
+Since 0.1.15 the fused native path encrypts the tag counter J0 alongside the
+last payload counters. One to three payload blocks share a four-lane batch
+with J0. Five to seven share an eight-lane batch with J0. Empty tails
+and tails of four or eight blocks use a separate J0 encryption. The final GHASH includes the length
+block in the same reduction whenever it fits. Empty AAD needs no hash
+operation and a header of 1 to 16 bytes needs one field multiplication.
+
 ChaCha20-Poly1305 keys use a native kernel on the same native targets. ChaCha20 runs
 AVX-512F (sixteen word-sliced blocks per iteration), AVX2 (eight) or SSSE3 (four) on
 x86-64, NEON (four) on AArch64 and portable C elsewhere; Poly1305 uses four interleaved
