@@ -4,7 +4,7 @@
 A downstream project resolves every package of this repository to the version `index/<name>.toml`
 names, and the package graph keeps one copy per package name. So for every package Q in the index
 and every path dependency P of Q (as `packages/Q/pion.toml` reads at Q's released tag), the version
-of P that Q was released against (`packages/P/pion.toml` at that same commit) must be compatible
+of P that Q was released against (`packages/P/pion.toml` at that same commit; an entry's `rev` stands for its tag) must be compatible
 with the version of P the index serves now: same major version from 1.0 on, same minor version
 before 1.0 (Cargo's rule). Otherwise Q's release does not build against today's P, and Q must be
 released again.
@@ -85,25 +85,86 @@ def classify_edges(edges, baseline):
     return notes, fails, stale
 
 
+try:
+    import tomllib
+except ImportError:  # Python < 3.11: fall back to the line reader below
+    tomllib = None
+
+
+def _strip_comment(line):
+    """`line` without a trailing `# comment` outside double-quoted strings."""
+    quoted = False
+    for i, c in enumerate(line):
+        if c == '"' and (i == 0 or line[i - 1] != "\\"):
+            quoted = not quoted
+        elif c == "#" and not quoted:
+            return line[:i]
+    return line
+
+
+def parse_toml(text):
+    """The manifest as a dict: `tomllib` when present, else a reader for the flat subset the manifests use
+    (`[section]` headers, `key = "string"` and `key = { k = "v", ... }` lines, `#` comments)."""
+    if tomllib is not None:
+        return tomllib.loads(text)
+    out = {}
+    table = out
+    for line in text.splitlines():
+        s = _strip_comment(line).strip()
+        if not s:
+            continue
+        m = re.match(r'^\[([A-Za-z0-9_.-]+)\]$', s)
+        if m:
+            table = out
+            for part in m.group(1).split("."):
+                table = table.setdefault(part, {})
+            continue
+        m = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*(.*)$', s)
+        if not m:
+            continue
+        key, value = m.group(1), m.group(2).strip()
+        if value.startswith("{"):
+            table[key] = dict(re.findall(r'([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"', value))
+            for k, v in re.findall(r'([A-Za-z0-9_-]+)\s*=\s*(true|false)\b', value):
+                table[key][k] = v == "true"
+        elif value.startswith('"'):
+            table[key] = value[1:value.index('"', 1)]
+    return out
+
+
 def toml_value(text, key):
-    m = re.search(r'^%s\s*=\s*"([^"]*)"' % re.escape(key), text, re.M)
-    return m.group(1) if m else None
+    """A top-level string value (`[package]` keys are looked up in `[package]` too)."""
+    data = parse_toml(text)
+    value = data.get(key, data.get("package", {}).get(key) if isinstance(data.get("package"), dict) else None)
+    return value if isinstance(value, str) else None
 
 
 def path_deps(text):
     """Path dependencies of a package manifest ([dependencies] only, not dev-dependencies)."""
     out = []
-    section = None
-    for line in text.splitlines():
-        s = line.strip()
-        if s.startswith("["):
-            section = s
-            continue
-        if section == "[dependencies]":
-            m = re.match(r'^([A-Za-z0-9_]+)\s*=\s*\{[^}]*path\s*=\s*"\.\./([A-Za-z0-9_]+)"', s)
+    for _, spec in parse_toml(text).get("dependencies", {}).items():
+        if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+            m = re.match(r'^\.\./([A-Za-z0-9_]+)$', spec["path"])
             if m:
-                out.append(m.group(2))
+                out.append(m.group(1))
     return out
+
+
+def release_of(entry, tags, resolve):
+    """Where an index entry's release is read from and the commit it names: `(ref, commit, fail)`.
+    A `tag` that exists is read at the tag; a `tag` this change creates (not yet in `tags`) is read from the
+    working tree as `"NEW"`; a `rev` is read at that commit; a `rev` that does not resolve fails."""
+    tag, rev = entry.get("tag"), entry.get("rev")
+    if tag:
+        if tag in tags:
+            return tag, resolve(tag), None
+        return "HEAD", "NEW", None
+    if rev:
+        commit = resolve(rev)
+        if not commit:
+            return "HEAD", "NEW", "%s: rev %s does not resolve to a commit (fetch it)" % (entry.get("name"), rev)
+        return rev, commit, None
+    return "HEAD", "NEW", None
 
 
 def parse_version(v):
@@ -147,6 +208,42 @@ class Git:
         return data.decode()
 
 
+def analyze(index, tags, show, resolve):
+    """`index[name]`: the parsed `index/<name>.toml`; `show(ref, path)`: a file at a ref (`HEAD`: working tree);
+    `resolve(ref)`: its commit or None. Returns (inconsistent edges, deps_of, commit_of, missing tags, fails)."""
+    fails = []
+    missing = []
+    edges = []
+    deps_of = {}
+    commit_of = {}
+    for q in sorted(index):
+        entry = index[q]
+        qv = entry.get("version")
+        ref, commit, fail = release_of(entry, tags, resolve)
+        commit_of[q] = commit[:10]
+        if fail:
+            fails.append(fail)
+        if ref == "HEAD" and entry.get("tag"):
+            missing.append(entry["tag"])
+        manifest = show(ref, "packages/%s/pion.toml" % q)
+        if manifest is None:
+            continue
+        deps_of[q] = path_deps(manifest)
+        for p in deps_of[q]:
+            if p not in index:
+                continue
+            dep = show(ref, "packages/%s/pion.toml" % p)
+            against = toml_value(dep, "version") if dep else None
+            served = index[p].get("version")
+            if against and not compatible(against, served):
+                edges.append(("%s %s %s %s" % (q, qv, p, against),
+                              "%s %s (%s) was released against %s %s; the index serves %s %s: "
+                              "%s moved to an incompatible version, so %s must be released again"
+                              % (q, qv, ref, p, against, p, served, p, q)))
+    fails += family_problems({p: commit_of[p] for fam in FAMILIES for p in fam if p in commit_of}, deps_of)
+    return edges, deps_of, commit_of, missing, fails
+
+
 def main():
     tags = set(subprocess.run(["git", "-C", ROOT, "tag", "--list"], stdout=subprocess.PIPE).stdout.decode().split())
     if not tags:
@@ -156,43 +253,20 @@ def main():
     index = {}
     for f in sorted(os.listdir(os.path.join(ROOT, "index"))):
         if f.endswith(".toml"):
-            text = open(os.path.join(ROOT, "index", f)).read()
-            index[toml_value(text, "name")] = (toml_value(text, "version"), toml_value(text, "tag"))
+            entry = parse_toml(open(os.path.join(ROOT, "index", f)).read())
+            index[entry["name"]] = entry
     git = Git()
-    fails = []
-    missing = []
-    edges = []
-    deps_of = {}
-    for q, (qv, qtag) in sorted(index.items()):
-        rev = qtag if qtag in tags else "HEAD"
-        if rev == "HEAD" and qtag:
-            missing.append(qtag)
-        manifest = git.show(rev, "packages/%s/pion.toml" % q)
-        if manifest is None:
-            continue
-        deps_of[q] = path_deps(manifest)
-        for p in path_deps(manifest):
-            if p not in index:
-                continue
-            dep = git.show(rev, "packages/%s/pion.toml" % p)
-            against = toml_value(dep, "version") if dep else None
-            served = index[p][0]
-            if against and not compatible(against, served):
-                edges.append(("%s %s %s %s" % (q, qv, p, against),
-                              "%s %s (%s) was released against %s %s; the index serves %s %s: "
-                              "%s moved to an incompatible version, so %s must be released again"
-                              % (q, qv, rev, p, against, p, served, p, q)))
-    commit_of = {}
-    for q, (_, qtag) in index.items():
-        if qtag in tags:
-            r = subprocess.run(["git", "-C", ROOT, "rev-list", "-n1", qtag], stdout=subprocess.PIPE)
-            commit_of[q] = r.stdout.decode().strip()[:10]
-        else:
-            commit_of[q] = "NEW"
+
+    def resolve(ref):
+        r = subprocess.run(["git", "-C", ROOT, "rev-list", "-n1", ref], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL)
+        out = r.stdout.decode().strip()
+        return out if r.returncode == 0 and out else None
+
+    edges, _, _, missing, fails = analyze(index, tags, git.show, resolve)
     baseline = read_baseline()
     notes, new_fails, stale = classify_edges(edges, baseline)
-    fails += new_fails + stale
-    fails += family_problems({p: commit_of[p] for fam in FAMILIES for p in fam if p in commit_of}, deps_of)
+    fails = new_fails + stale + fails
     for n in notes:
         print("known (baseline) " + n)
     for f in fails:
@@ -245,6 +319,37 @@ def self_test():
     leaves.update({"ccitt": "NEW", "jbig2": "NEW", "jpeg2000": "abc123"})
     assert family_problems(leaves, folio_deps) == [], "ccitt / jbig2 / jpeg2000 release on their own"
     assert not set(["ccitt", "jbig2", "jpeg", "jpeg2000"]) & set(p for fam in FAMILIES for p in fam)
+    commented = '[package]\nname = "folio_text"\nversion = "0.1.1"\n\n[dependencies] # shared layers\n' \
+        'folio_syntax = { path = "../folio_syntax" } # objects\nfolio_font = { path = "../folio_font" }\n'
+    assert path_deps(commented) == ["folio_syntax", "folio_font"], path_deps(commented)
+    assert toml_value(commented, "version") == "0.1.1"
+    # End to end: a Folio member on its own commit is caught even with a commented [dependencies] header,
+    # and a `rev` entry is read at its commit instead of being treated as new.
+    files = {
+        ("aaaa", "packages/folio_syntax/pion.toml"): '[package]\nname = "folio_syntax"\nversion = "0.1.0"\n',
+        ("aaaa", "packages/folio_font/pion.toml"):
+            '[package]\nname = "folio_font"\nversion = "0.1.0"\n\n[dependencies] # layers\n'
+            'folio_syntax = { path = "../folio_syntax" }\n',
+        ("HEAD", "packages/folio_text/pion.toml"): commented,
+        ("HEAD", "packages/folio_syntax/pion.toml"): '[package]\nname = "folio_syntax"\nversion = "0.1.0"\n',
+        ("HEAD", "packages/folio_font/pion.toml"): '[package]\nname = "folio_font"\nversion = "0.1.0"\n',
+    }
+    show = lambda ref, path: files.get(("aaaa" if ref in ("folio_font-v0.1.0", "aaaa") else ref, path))
+    resolve = lambda ref: {"folio_font-v0.1.0": "aaaa000000", "aaaa": "aaaa000000"}.get(ref)
+    idx = {"folio_syntax": {"name": "folio_syntax", "version": "0.1.0", "rev": "aaaa"},
+           "folio_font": {"name": "folio_font", "version": "0.1.0", "tag": "folio_font-v0.1.0"},
+           "folio_text": {"name": "folio_text", "version": "0.1.1", "tag": "folio_text-v0.1.1"}}
+    _, deps, commits, missing, fails = analyze(idx, {"folio_font-v0.1.0"}, show, resolve)
+    assert commits == {"folio_syntax": "aaaa000000", "folio_font": "aaaa000000", "folio_text": "NEW"}, commits
+    assert deps["folio_text"] == ["folio_syntax", "folio_font"] and missing == ["folio_text-v0.1.1"]
+    assert len(fails) == 1 and "folio_text" in fails[0], fails
+    idx["folio_text"] = {"name": "folio_text", "version": "0.1.1", "rev": "aaaa"}
+    files[("aaaa", "packages/folio_text/pion.toml")] = commented
+    _, _, commits, _, fails = analyze(idx, {"folio_font-v0.1.0"}, show, resolve)
+    assert commits["folio_text"] == "aaaa000000" and fails == [], (commits, fails)
+    idx["folio_text"] = {"name": "folio_text", "version": "0.1.1", "rev": "dead"}
+    _, _, _, _, fails = analyze(idx, {"folio_font-v0.1.0"}, show, resolve)
+    assert any("does not resolve" in f for f in fails), fails
     e = [("q 0.1.0 p 0.1.0", "m1"), ("r 0.2.0 p 0.1.0", "m2")]
     notes, fails, stale = classify_edges(e, {"q 0.1.0 p 0.1.0"})
     assert notes == ["m1"] and fails == ["m2"] and stale == [], "known edge noted, new edge fails"

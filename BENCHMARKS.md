@@ -6534,15 +6534,15 @@ Correctness against the pinned Rust oracles on the full upstream suites (`hayro-
 at rate 20 (lossy 9/7, 471,820 bytes). One decode per process, output written to a temporary file and hashed.
 `pion_main` is the decoder before this release's thread-safety change (main e35a77ed).
 
-| Input | Decoder | Median (ms) | Min (ms) | p95 (ms) | Peak RSS | Pion vs it |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| lossless 5/3 | Pion | 1634.589 | 1252.416 | 1710.878 | 57.35 MiB | 1.00x |
-| | Pion (main) | 1584.680 | 1224.649 | 1741.332 | 57.33 MiB | 0.97x |
-| | Rust native | **855.940** | 699.921 | 1004.298 | 81.04 MiB | 0.52x |
-| | Rust wasm32 (Node) | 1193.874 | 840.773 | 1295.196 | 148.69 MiB | 0.73x |
-| lossy 9/7 | Pion | 188.814 | 172.170 | 231.307 | 53.38 MiB | 1.00x |
-| | Pion (main) | **184.338** | 171.948 | 226.537 | 51.96 MiB | 0.98x |
-| | Rust wasm32 (Node) | 272.633 | 217.461 | 342.248 | 144.12 MiB | **1.44x** |
+| Input | Decoder | Median (ms) | Min (ms) | p95 (ms) | Input MB/s | Output MP/s | Peak RSS | Pion vs it |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| lossless 5/3 | Pion | 1634.589 | 1252.416 | 1710.878 | 3.75 | 1.92 | 57.35 MiB | 1.00x |
+| | Pion (main) | 1584.680 | 1224.649 | 1741.332 | 3.87 | 1.99 | 57.33 MiB | 0.97x |
+| | Rust native | **855.940** | 699.921 | 1004.298 | 7.16 | 3.68 | 81.04 MiB | 0.52x |
+| | Rust wasm32 (Node) | 1193.874 | 840.773 | 1295.196 | 5.14 | 2.63 | 148.69 MiB | 0.73x |
+| lossy 9/7 | Pion | 188.814 | 172.170 | 231.307 | 2.50 | 16.66 | 53.38 MiB | 1.00x |
+| | Pion (main) | **184.338** | 171.948 | 226.537 | 2.56 | 17.07 | 51.96 MiB | 0.98x |
+| | Rust wasm32 (Node) | 272.633 | 217.461 | 342.248 | 1.73 | 11.54 | 144.12 MiB | **1.44x** |
 
 Pion trails native Rust by 1.91x on the lossless stream and is 1.37x slower than the Rust wasm32 build there; on the
 lossy stream it is 1.44x faster than the Rust wasm32 build. Rust native is left out of the lossy row: its 9/7
@@ -6553,10 +6553,13 @@ separate 21-round one-decode run gave 174.753 vs 178.346 ms. The thread-safety c
 
 `ccitt` and `jbig2` (Pion vs the Rust release build of the same hayro crate, 9 rounds):
 
-| Workload | Pion median / min / p95 (ms) | Rust median / min / p95 (ms) | Peak RSS Pion / Rust | Pion vs Rust |
-| --- | ---: | ---: | ---: | ---: |
-| `ccitt` upstream `codes_g4.bin` 5,200 × 400 Group 4, 200 decodes | 15.626 / 14.201 / 18.173 | **10.328** / 9.326 / 14.084 | 3.57 / 2.84 MiB | 0.66x |
-| `jbig2` upstream `huffman_many_symbols.jbig2` (12,780 bytes) | 22.219 / 19.745 / 24.145 | **21.250** / 20.408 / 23.432 | 20.42 / 13.52 MiB | 0.96x |
+| Workload | Pion median / min / p95 (ms) | Rust median / min / p95 (ms) | Input MB/s Pion / Rust | Output MP/s Pion / Rust | Peak RSS Pion / Rust | Pion vs Rust |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ccitt` upstream `codes_g4.bin` 5,200 × 400 Group 4, 200 decodes | 15.626 / 14.201 / 18.173 | **10.328** / 9.326 / 14.084 | 34.87 / 52.75 | 26622 / 40279 | 3.57 / 2.84 MiB | 0.66x |
+| `jbig2` upstream `huffman_many_symbols.jbig2` (12,780 bytes) | 22.219 / 19.745 / 24.145 | **21.250** / 20.408 / 23.432 | 0.58 / 0.60 | — | 20.42 / 13.52 MiB | 0.96x |
+
+Input MB/s is encoded bytes per second of wall time (for `ccitt`, the 2,724-byte stream × 200); output MP/s is decoded
+pixels per second (`jbig2` reports bytes only). Times include process start-up.
 
 Earlier single-core-pinned figures, including two `ccitt` PDF images (0.97x and 0.80x), are in
 `packages/ccitt/README.md` and `packages/jbig2/README.md`. All three packages publish with zero `@pion-mut-global`

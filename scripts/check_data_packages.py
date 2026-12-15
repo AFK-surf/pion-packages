@@ -43,8 +43,15 @@ REGISTERED = {
 
 KINDS = ("data", "vectors")
 
+# Data tables registered before the generator rule; every other `data` entry must name its generator.
+LEGACY_NO_GENERATOR = {
+    "packages/encoding/src/tables.pion",
+    "packages/folio_std14/src/data.pion",
+    "packages/folio_cmaps/src/data.pion",
+}
 
-def problems(sizes, registered, exists):
+
+def problems(sizes, registered, exists, legacy=LEGACY_NO_GENERATOR):
     """Violations for tracked `.pion` files `sizes` (path -> bytes) against `registered`;
     `exists(path)` tells whether a generator script is present."""
     out = []
@@ -60,6 +67,8 @@ def problems(sizes, registered, exists):
             out.append("%s: unknown kind %r" % (path, kind))
         if kind == "vectors" and not path.endswith("_test.pion"):
             out.append("%s: a vector file must be a *_test.pion file" % path)
+        if kind == "data" and generator is None and path not in legacy:
+            out.append("%s: a data table must name the generator whose --check reproduces it" % path)
         if generator is not None and not exists(generator):
             out.append("%s: generator %s does not exist" % (path, generator))
         if size > cap:
@@ -71,13 +80,18 @@ def problems(sizes, registered, exists):
     return out
 
 
+def is_pion(name):
+    """A Pion source path, whatever the case of its suffix (as `check_fixture_budget.py` compares suffixes)."""
+    return name.lower().endswith(".pion")
+
+
 def tracked_sizes(root):
     listing = subprocess.run(["git", "-C", root, "ls-files", "-z", "--", "packages"],
                              check=True, stdout=subprocess.PIPE).stdout
     out = {}
     for name in listing.decode("utf-8", "surrogateescape").split("\0"):
         full = os.path.join(root, name)
-        if name.endswith(".pion") and os.path.isfile(full) and not os.path.islink(full):
+        if is_pion(name) and os.path.isfile(full) and not os.path.islink(full):
             out[name] = os.path.getsize(full)
     return out
 
@@ -116,8 +130,17 @@ def self_test():
     assert len(problems(ok, reg, lambda p: False)) == 1, "a missing generator fails"
     bad = {"packages/b/vectors.pion": ("vectors", 400 * KIB, None)}
     assert len(problems({"packages/b/vectors.pion": 300 * KIB}, bad, yes)) == 1, "vectors live in *_test.pion"
+    assert is_pion("packages/c/CORPUS.PION") and is_pion("a/b.Pion") and not is_pion("a/b.pion.txt")
+    upper = dict(ok)
+    upper["packages/c/CORPUS.PION"] = LIMIT + 1
+    assert len(problems(upper, reg, yes)) == 1, "an upper-case .PION file is checked too"
+    nogen = {"packages/d/src/data.pion": ("data", 300 * KIB, None)}
+    p = problems({"packages/d/src/data.pion": 300 * KIB}, nogen, yes)
+    assert len(p) == 1 and "generator" in p[0], p
+    assert problems({"packages/d/src/data.pion": 300 * KIB}, nogen, yes, {"packages/d/src/data.pion"}) == []
     for path, (kind, cap, _) in REGISTERED.items():
         assert kind in KINDS and cap > LIMIT, path
+    assert LEGACY_NO_GENERATOR <= set(REGISTERED), "legacy entries stay registered"
     print("self-test ok")
 
 
