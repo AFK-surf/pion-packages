@@ -91,13 +91,30 @@ directly: with Pion `974cc451` a `Result[Int, CryptoError]` is a heap object, an
 path that seals and opens every packet paid two of them. Other nonce lengths and the portable
 backend (Wasm32 and the other targets) go through the `Result` forms, so they still allocate. `quic` 0.3.3 uses them.
 
+## Associated data in front of the payload (0.1.10)
+
+`Aes128GcmKey` and `Aes256GcmKey` have `seal_aad_prefix_fast(buf, off, pt_len, nonce)` and
+`open_aad_prefix_fast(buf, off, ct_and_tag_len, nonce)`: `seal_in_place_fast` /
+`open_in_place_fast` whose associated data is `buf[0, off)`, the packet header in front of its
+payload, so the caller copies no header out. `buf` is written in place and not passed `mut`: with
+Pion `974cc451` a `mut` argument costs a retain and release of it and of every other argument at
+each call layer, about 12 RC operations per AEAD call on the QUIC packet path, 0 now. Same
+results as the separate-AAD forms (sealed length, plaintext length, -2 for a forged header or tag
+with the buffer unchanged, -1 for invalid inputs) on both backends; the native hardware path with
+a 12-byte nonce passes the prefix to the fused kernel directly, other nonce lengths and the
+portable backend copy the header and run the separate-AAD form (`aes_gcm_fast_test.pion`). No C
+source changed.
+
 ## Single AES blocks
 
 `AesBlockKey::new(key)` expands a 16- or 32-byte AES key once; `encrypt_block_into(src,
 src_off, dst, dst_off)` encrypts one 16-byte block between two buffers without allocating,
 on the same AES instructions as AES-GCM (portable `crypto` elsewhere). QUIC header protection
 (RFC 9001 §5.4.3) uses it with one key per packet-protection key. The tests check the FIPS-197
-Appendix C vectors.
+Appendix C vectors. `encrypt_block_fast(src, src_off, dst, dst_off)` (0.1.10) is the same without a
+`Result` and without a `mut` buffer: true, or false for a wiped key or out-of-range offsets, with
+no RC traffic on the native path (`quic` header protection: 29 RC operations per packet before, 2
+after).
 
 ## X25519, Ed25519 and SHA-256
 

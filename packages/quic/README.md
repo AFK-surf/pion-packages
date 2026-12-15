@@ -281,6 +281,37 @@ results are in [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same
 noq-proto; multipath adds no measurable cost to single-path connections) and
 [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).
 
+## Changes in 0.3.5
+
+No API change; extract-lean output identical to 0.3.4. Requires `crypto_accel` 0.1.10.
+
+- ACK and PATH_ACK frames are sized (`AckHistory::encoded_len`) and written
+  (`AckHistory::write_into`) straight from the receive history into the packet: no `AckFrame`,
+  range array, `Frame` or `Option` per sent ACK. Byte-for-byte equal to the built frame for one
+  and many ranges, ECN counts, PATH_ACK / PATH_ACK_ECN and 1- to 8-byte varints
+  (`hotpath_test.pion`).
+- `make_packet_raw` returns the packet's `Bytes` and leaves a failure in a `tx_error` field that
+  `flush_path` takes (no `Result` per packet); the queue head is matched once, and while
+  `make_packet_raw` schedules a packet the path MTU, destination connection ID, header size,
+  packet-number length, congestion controller and ACK history are looked up once instead of up to
+  four times (`seal_packet` still computes the header size and packet-number length itself).
+- Packet protection calls the AES-GCM kernels with the header in front of the payload as the
+  associated data (`seal_aad_prefix_fast` / `open_aad_prefix_fast`: no header copy) and header
+  protection with `AesBlockKey::encrypt_block_fast`; buffers that are only written in place are
+  no longer passed `mut`, which with this compiler costs a retain and release of every other
+  argument at each layer. Header protection went from 29 RC operations per packet to 2, packet
+  sealing and opening from 35 and 33 (key wrappers and header copy included) to 2 each.
+- `detect_loss` reuses two per-space scratch arrays (emptied before it returns) and keeps the
+  persistent-congestion start and the loss deadline as `Int64` instead of boxed `Option`s (one
+  `Option` per call instead of one per outstanding packet); `acknowledge` visits ACK-only packets
+  in place and keeps the RTT sample as an `Int64`.
+- A received DATAGRAM frame becomes its event without a `Frame`; a 1-RTT packet no longer
+  allocates an empty source CID; a single-range ACK shares an empty range list; the nonce is
+  written with two loads and twelve stores.
+- DATAGRAM echo: RC operations per echo 703.7 → 276.2 and heap objects 27.5 → 22.7 (release
+  build, callgrind call counts); instructions per echo −21.5 %, per 4 MiB stream −16 to −18 %. See
+  [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v035--crypto_accel-v0110).
+
 ## Changes in 0.3.4
 
 No API change; extract-lean output identical to 0.3.3.
