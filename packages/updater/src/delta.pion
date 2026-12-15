@@ -305,11 +305,43 @@ pub fn encode_verified_delta_bytes(
   chunk_size~ : Int = DEFAULT_DELTA_CHUNK,
   level~ : Int = 6,
 ) -> Result[Bytes, UpdaterError] {
-  encode_delta(old, new_data, files, file_sizes, chunk_size, level, true)
+  encode_delta(old, new_data, files, file_sizes, chunk_size, level, true, false, compress_serial)
+}
+
+///| As `encode_verified_delta_bytes`, with the deflate step done by `compress_chunks(produce, level)`,
+///| which the encoder calls once on its own thread. `produce(emit)` runs the record search and hands each
+///| raw chunk of the record stream, in stream order, to `emit` as a `Bytes` nothing else holds;
+///| `emit` returns `false` to stop the stream early. `compress_chunks` returns one `(raw_len, packed)`
+///| per emitted chunk, in emission order, `packed` being `flate::deflate_compress(chunk, level)` — so
+///| the result is the same patch, byte for byte, as `encode_verified_delta_bytes`'s, whichever thread
+///| deflated. A caller with threads can therefore overlap search and compression (for example a worker
+///| deflating chunks received over a `Channel[ImmBytes]` while `produce` runs); the old digest, the
+///| literal fallback, the container and the replay check stay inside this function. `produce` runs once:
+///| calling it again emits nothing and makes the encode `Err`. The chunk count and every `raw_len` must
+///| match what was emitted, also when the record stream is over budget and the encoder falls back to one
+///| literal record (it then discards the caller's chunks and deflates the literal stream itself).
+///| Otherwise the replay checks the decompressed record stream against the SHA-256 of the chunks as
+///| `produce` handed them out (taken before `emit` sees them), so a chunk changed by the caller, even
+///| in a byte the replay ignores, is `Err`.
+pub fn encode_verified_delta_bytes_with_compressor(
+  old : Bytes,
+  new_data : Bytes,
+  compress_chunks : (((Bytes) -> Bool) -> Unit, Int) -> Result[Array[(Int, Bytes)], UpdaterError],
+  files~ : Array[String] = [],
+  file_sizes~ : Array[Int64] = [],
+  chunk_size~ : Int = DEFAULT_DELTA_CHUNK,
+  level~ : Int = 6,
+) -> Result[Bytes, UpdaterError] {
+  encode_delta(old, new_data, files, file_sizes, chunk_size, level, true, true, compress_chunks)
 }
 
 fn verify_encoded_delta(old : Bytes, target : Bytes, delta : Bytes, digest : String) -> Result[Unit, UpdaterError] {
-  let output = replay_delta(old, delta, target.length().to_int64(), "", MAX_DELTA_OUTPUT, Some(digest))?
+  verify_encoded_delta_stream(old, target, delta, digest, None)
+}
+
+///| As `verify_encoded_delta`, also requiring the decompressed record stream to hash to `raw_hash`.
+fn verify_encoded_delta_stream(old : Bytes, target : Bytes, delta : Bytes, digest : String, raw_hash : Option[Bytes]) -> Result[Unit, UpdaterError] {
+  let output = replay_delta(old, delta, target.length().to_int64(), "", MAX_DELTA_OUTPUT, Some(digest), raw_hash)?
   if output != target {
     return Err(UpdaterError::DeltaFormat("encoded delta reconstructs different bytes"))
   }
@@ -331,10 +363,52 @@ pub fn encode_delta_bytes(
   chunk_size~ : Int = DEFAULT_DELTA_CHUNK,
   level~ : Int = 6,
 ) -> Result[Bytes, UpdaterError] {
-  encode_delta(old, new_data, files, file_sizes, chunk_size, level, false)
+  encode_delta(old, new_data, files, file_sizes, chunk_size, level, false, false, compress_serial)
 }
 
-fn encode_delta(old : Bytes, new_data : Bytes, files : Array[String], file_sizes : Array[Int64], chunk_size : Int, level : Int, verify : Bool) -> Result[Bytes, UpdaterError] {
+///| What `produce` saw of the record stream: how often it was called, its record count, whether `emit` stopped
+///| it, the raw length of every chunk handed out, and the search's own error.
+struct DeltaRun {
+  mut calls : Int
+  mut records : Int64
+  mut stopped : Bool
+  lens : Array[Int]
+  mut err : Option[UpdaterError]
+}
+
+///| Deflates every chunk `produce` emits, in order, on the calling thread.
+fn compress_serial(produce : ((Bytes) -> Bool) -> Unit, level : Int) -> Result[Array[(Int, Bytes)], UpdaterError] {
+  let out : Array[(Int, Bytes)] = []
+  let failed = DeltaRun::{ calls: 0, records: 0L, stopped: false, lens: [], err: None }
+  produce(fn(raw : Bytes) -> Bool {
+    match flate::deflate_compress(raw, level) {
+      Ok(p) => {
+        out.push((raw.length(), p))
+        true
+      }
+      Err(_) => {
+        failed.stopped = true
+        false
+      }
+    }
+  })
+  if failed.stopped {
+    return Err(UpdaterError::DeltaFormat("failed to compress delta chunk"))
+  }
+  Ok(out)
+}
+
+fn encode_delta(
+  old : Bytes,
+  new_data : Bytes,
+  files : Array[String],
+  file_sizes : Array[Int64],
+  chunk_size : Int,
+  level : Int,
+  verify : Bool,
+  check_raw_hash : Bool,
+  compress_chunks : (((Bytes) -> Bool) -> Unit, Int) -> Result[Array[(Int, Bytes)], UpdaterError],
+) -> Result[Bytes, UpdaterError] {
   if chunk_size <= 0 || chunk_size > DELTA_CHUNK {
     return Err(UpdaterError::DeltaLimitExceeded("chunk_size out of allowed range 1..DELTA_CHUNK"))
   }
@@ -373,11 +447,51 @@ fn encode_delta(old : Bytes, new_data : Bytes, files : Array[String], file_sizes
   let new_len = new_data.length()
   let old_hash = crypto_accel::sha256(old)
 
-  let made = bsdiff_chunks(old, new_data, sizes, chunk_size, level)?
-  if made.failed {
-    return Err(UpdaterError::DeltaFormat("failed to compress delta chunk"))
+  // The search (with its suffix array) lives inside `produce` only, so it is gone before the replay.
+  let run = DeltaRun::{ calls: 0, records: 0L, stopped: false, lens: [], err: None }
+  // With a caller's compressor, the digest of every raw chunk as handed out (before `emit` sees it).
+  let stream_hash = crypto_accel::Sha256Accel::new()
+  let produce = fn(emit : (Bytes) -> Bool) -> Unit {
+    run.calls = run.calls + 1
+    if run.calls > 1 {
+      return
+    }
+    let sr = match delta_search(old, new_data, sizes) {
+      Ok(s) => s
+      Err(e) => {
+        run.err = Some(e)
+        return
+      }
+    }
+    let out = bsdiff_emit(sr, chunk_size, fn(raw : Bytes) -> Bool {
+      run.lens.push(raw.length())
+      if check_raw_hash {
+        stream_hash.update(raw)
+      }
+      emit(raw)
+    })
+    run.records = out.records
+    run.stopped = out.stopped
   }
-  let stream_len = made.records * 24L + new_len.to_int64()
+  let made = compress_chunks(produce, level)
+  match run.err {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  let made = made?
+  if run.calls != 1 || run.stopped || made.length() != run.lens.length() {
+    return Err(UpdaterError::DeltaFormat("compressed chunks do not match the record stream"))
+  }
+  // Every chunk's raw length is checked even when the literal fallback below discards them.
+  let mut ci = 0
+  while ci < made.length() {
+    let (raw_len, _) = made[ci]
+    if raw_len != run.lens[ci] {
+      return Err(UpdaterError::DeltaFormat("compressed chunks do not match the record stream"))
+    }
+    ci = ci + 1
+  }
+  let stream_len = run.records * 24L + new_len.to_int64()
   let budget = new_len.to_int64() * 2L + 1048576L
   let raw_lens : Array[Int] = []
   let packs : Array[Bytes] = []
@@ -397,10 +511,11 @@ fn encode_delta(old : Bytes, new_data : Bytes, files : Array[String], file_sizes
       off = off + take
     }
   } else {
-    let mut ci = 0
-    while ci < made.packs.length() {
-      raw_lens.push(made.raw_lens[ci])
-      packs.push(made.packs[ci])
+    ci = 0
+    while ci < made.length() {
+      let (raw_len, packed) = made[ci]
+      raw_lens.push(raw_len)
+      packs.push(packed)
       ci = ci + 1
     }
   }
@@ -449,7 +564,9 @@ fn encode_delta(old : Bytes, new_data : Bytes, files : Array[String], file_sizes
   }
   // the end chunk: 8 zero bytes, already zero
   if verify {
-    verify_encoded_delta(old, new_data, out, crypto::bytes_to_hex(old_hash))?
+    // a caller's compressor: the replayed record stream must be the one produced, byte for byte
+    let want_raw = if check_raw_hash && stream_len <= budget { Some(stream_hash.finalize()) } else { None }
+    verify_encoded_delta_stream(old, new_data, out, crypto::bytes_to_hex(old_hash), want_raw)?
   }
   Ok(out)
 }
@@ -489,9 +606,11 @@ struct ChunkReader {
   mut pos : Int
   mut total_inflated : Int64
   max_inflated : Int64
+  // every inflated byte, in order, when the caller checks the record stream's digest
+  raw_hash : Option[crypto_accel::Sha256Accel]
 }
 
-fn ChunkReader::new(d : Bytes, start : Int, max_inflated : Int64) -> ChunkReader {
+fn ChunkReader::new(d : Bytes, start : Int, max_inflated : Int64, raw_hash : Option[crypto_accel::Sha256Accel]) -> ChunkReader {
   ChunkReader::{
     d: d,
     at: start,
@@ -499,6 +618,7 @@ fn ChunkReader::new(d : Bytes, start : Int, max_inflated : Int64) -> ChunkReader
     pos: 0,
     total_inflated: 0L,
     max_inflated: max_inflated,
+    raw_hash: raw_hash,
   }
 }
 
@@ -539,6 +659,10 @@ fn ChunkReader::next_chunk(self : ChunkReader) -> Result[Bool, UpdaterError] {
   }
   if inflated.length() != raw_len {
     return Err(UpdaterError::DeltaFormat("delta chunk inflated size mismatch"))
+  }
+  match self.raw_hash {
+    Some(hh) => hh.update(inflated)
+    None => ()
   }
   self.buf = inflated
   self.pos = 0
@@ -697,10 +821,19 @@ pub fn apply_delta_bytes(
   expected_made_sha256~ : String = "",
   max_output_size~ : Int64 = MAX_DELTA_OUTPUT,
 ) -> Result[Bytes, UpdaterError] {
-  replay_delta(old, delta, expected_made_size, expected_made_sha256, max_output_size, None)
+  replay_delta(old, delta, expected_made_size, expected_made_sha256, max_output_size, None, None)
 }
 
-fn replay_delta(old : Bytes, delta : Bytes, expected_made_size : Int64, expected_made_sha256 : String, max_output_size : Int64, encoded_digest : Option[String]) -> Result[Bytes, UpdaterError] {
+///| `expected_raw_hash`, when given, is the SHA-256 the decompressed record stream must have.
+fn replay_delta(
+  old : Bytes,
+  delta : Bytes,
+  expected_made_size : Int64,
+  expected_made_sha256 : String,
+  max_output_size : Int64,
+  encoded_digest : Option[String],
+  expected_raw_hash : Option[Bytes],
+) -> Result[Bytes, UpdaterError] {
   if max_output_size < 0L || max_output_size > MAX_DELTA_OUTPUT {
     return Err(UpdaterError::DeltaLimitExceeded("invalid max_output_size cap"))
   }
@@ -741,7 +874,11 @@ fn replay_delta(old : Bytes, delta : Bytes, expected_made_size : Int64, expected
   let made64 = h.made_size
   let made = made64.to_int()
   let max_stream = made64 * 2L + 1048576L
-  let reader = ChunkReader::new(delta, h.payload, max_stream)
+  let raw_hash = match expected_raw_hash {
+    Some(_) => Some(crypto_accel::Sha256Accel::new())
+    None => None
+  }
+  let reader = ChunkReader::new(delta, h.payload, max_stream, raw_hash)
   let out = Bytes::new(made)
   let ctrl = Bytes::new(24)
   let old_size = old_blob.length().to_int64()
@@ -823,6 +960,12 @@ fn replay_delta(old : Bytes, delta : Bytes, expected_made_size : Int64, expected
   }
 
   let _ = reader.finish()?
+  match (expected_raw_hash, raw_hash) {
+    (Some(want), Some(hh)) => if hh.finalize() != want {
+      return Err(UpdaterError::DeltaFormat("encoded delta carries a different record stream"))
+    }
+    _ => ()
+  }
   let final_out = apply_deflate_ranges(out, h.deflate, max_output_size)?
   if final_out.length().to_int64() > max_output_size {
     return Err(UpdaterError::DeltaLimitExceeded("final output size exceeds max_output_size"))
