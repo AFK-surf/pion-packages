@@ -1,6 +1,6 @@
 # Folio Wave 4 Track BS: quiet M5 Max Native -O3 gate
 
-Measured `AFK-surf/pion-packages@37576d44f5ff02dc02a08cd4cecbcdd7f2328875`, which includes [#212](https://github.com/AFK-surf/pion-packages/pull/212), [#218](https://github.com/AFK-surf/pion-packages/pull/218) and [#219](https://github.com/AFK-surf/pion-packages/pull/219) after [Track BO](./w4-track-bo-ad4975b3-gate.md). The Pion pin is unchanged at `5b57c979bbd0374030ba2ed26d90630dcdf38d3a`. The Rust reference is the locked the archived Rust reference oracle (`packages/folio/bench/rust-oracle`, Rust 1.95.0, `--locked`, profile `oracle-speed`). This report covers only the macOS arm64 Native `-O3` matrix and the nine-cell profile. Track BO's Wasm, Linux and Custom results are not re-measured.
+Measured `AFK-surf/pion-packages@37576d44f5ff02dc02a08cd4cecbcdd7f2328875`, which includes [#212](https://github.com/AFK-surf/pion-packages/pull/212), [#218](https://github.com/AFK-surf/pion-packages/pull/218) and [#219](https://github.com/AFK-surf/pion-packages/pull/219) after [Track BO](./w4-track-bo-ad4975b3-gate.md). The Pion pin is unchanged at `5b57c979bbd0374030ba2ed26d90630dcdf38d3a`. The Rust reference is the archived Rust oracle (`packages/folio/bench/rust-oracle`, Rust 1.95.0, `--locked`, profile `oracle-speed`). This report covers only the macOS arm64 Native `-O3` matrix and the nine-cell profile. Track BO's Wasm, Linux and Custom results are not re-measured.
 
 ## Method
 
@@ -95,7 +95,7 @@ Track BO's rank 6 `ContentParser::next_op` fell to rank 17 (1.74%, 3/9 cells), a
 
 ## Raw evidence
 
-Samples, receipts and the profile are indexed by SHA-256 in the private corpus archive (folio-corpus#2). Public in-repository fixture delta is 0 B. To reproduce the slice intervals, run `python3 bo-harness/aggregate.py native <samples>.tsv.gz mac` using the Track BO replay layout.
+Samples, receipts and the profile are indexed by SHA-256 in the corpus mirror. Public in-repository fixture delta is 0 B. To reproduce the slice intervals, run `python3 bo-harness/aggregate.py native <samples>.tsv.gz mac` using the Track BO replay layout.
 
 | Artifact | SHA-256 | Bytes |
 |---|---|---|

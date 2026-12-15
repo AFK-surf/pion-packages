@@ -9,7 +9,7 @@ This directory archives the reproducible W0 baseline closure artifacts generated
 
 ## Folio W4 Track BS Quiet M5 Max Report (`main@37576d44`, `pion@5b57c979`)
 
-- [Track BS M5 Max report](./w4-track-bs-37576d44-mac-gate.md) re-measures the Native `-O3` 46+1 matrix and the nine-cell profile on a quiet Apple M5 Max (load1 4.15–5.10, CPU÷wall ≥ 0.976). All 46 is 1.0208× [1.0092, 1.0324], with 18/46 cells at UB95 ≤ 1.00×, so M5 Max parity is not reached. Exact 34 is 1.0039× [0.9924, 1.0155]: no significant difference from Rust (both runs' two-sided 95% intervals contain 1.00×; primary one-sided UB95 1.0128). A replicate run gave 1.0081× and 0.9900×. The raw samples are in the corpus mirror (#2, +0 B fixtures).
+- [Track BS M5 Max report](./w4-track-bs-37576d44-mac-gate.md) re-measures the Native `-O3` 46+1 matrix and the nine-cell profile on a quiet Apple M5 Max (load1 4.15–5.10, CPU÷wall ≥ 0.976). All 46 is 1.0208× [1.0092, 1.0324], with 18/46 cells at UB95 ≤ 1.00×, so M5 Max parity is not reached. Exact 34 is 1.0039× [0.9924, 1.0155]: no significant difference from Rust (both runs' two-sided 95% intervals contain 1.00×; primary one-sided UB95 1.0128). A replicate run gave 1.0081× and 0.9900×. The raw samples are in the corpus mirror (+0 B of in-repository fixtures).
 
 ## Folio W4 Track BO Gate Report (`main@ad4975b3`, `pion@5b57c979`)
 
@@ -55,7 +55,7 @@ This directory archives the reproducible W0 baseline closure artifacts generated
   - **Correctness**: Native `151` pkgs / `8,089/8,089` PASS on both arches (including `ccitt 68/68` & `jbig2 203/203` on `macos-arm64` with `0` SIGSEGV), `extract-lean 58/58`, `thread_smoke 12/12`, `wasm_smoke 150/150` compile, `pionc test --target wasm32` `8,087/8,088` (sole failure `texmath` `security: deep nesting depth guard` confirmed pre-existing on `6057c1ee`), `ct_ssa_check.py` PASS (`pion#533`), `check_folio_red.sh 0`, `test_abi.mjs` PASS; `0` FMA across Native & Wasm32.
   - **Parity & Size**: `201/201` manifest (`0` diff), `638/638` custom (`616` RGBA-identical + `12` expected decryption errors + `10` `partial:unsupported`, `0/638` Linux vs Mac diffs); `pdf-worker.wasm` (`Binaryen 125 -Oz`) `2,048,336 B` raw / `1,038,852 B` GNU `gzip -9nc` / `900,526 B` CLI `brotli -q 11` (`0` imports, `11` exports).
   - **Wasm32 & Native Perf (`iter=2..7` W1 window)**: W1 18-cell steady geomean `0.6317x` (`default`, `163.076 vs 215.113 ms`, Track AC `0.6691x`) / `0.4000x` (`--no-liftoff`, `154.725 vs 248.280 ms`, Track AC `0.4009x`); 313 custom `@1024px` mem `0.6196x` (`310/313 <= Rust`) & `--no-liftoff` steady `0.5910x` (`@256px` `0.8508x`); Linux Native 46 geomean `1.0079x` (`Exact 34` `0.9800x`, `<= 1.00x` `20/46`, All 46 sum `0.5255x`, vs Track AC `1.0845x`); Mac Native 46 (under load) `1.2530x` (`<= 1.00x` `14/46`, All 46 sum `0.8115x`, vs Track AC `1.3762x`); `image_ccit_4 p0@1024` exact SHA `22eb3678…` across all 4 binaries.
-  - All 10 raw `.tsv` / `.tsv.gz` archives (`177,077 B` total) are archived in the corpus mirror under `sha256/<sha256>` (listed in §7 of `w4-pion-rev-fbab9744-gate.md` and `bench-artifacts.tsv` in `folio-corpus`), keeping `packages/folio` in-repo fixtures at `+0 B`.
+  - All 10 raw `.tsv` / `.tsv.gz` archives (`177,077 B` total) are archived in the corpus mirror under `sha256/<sha256>` (listed in §7 of `w4-pion-rev-fbab9744-gate.md` and in the corpus mirror index), keeping `packages/folio` in-repo fixtures at `+0 B`.
 
 ## Folio W4 Track V Gate Report (`pion@6057c1ee`)
 

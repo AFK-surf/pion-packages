@@ -144,9 +144,8 @@ processes on one core, 7 rounds over 10 manifest pages (open, cold first render,
 instance) gives geomean ratios of 0.997x / 1.031x / 0.996x; reruns of the pages that moved (21 rounds; 60 renders per
 instance) give 0.984x / 0.999x / 0.992x and 1.038x / 1.020x / 1.003x, the direction of each page flipping between runs.
 
-In the product's own web bundle (the host application at `1a9f464e`, its toolchain, `pionc build --release --target
-wasm32 the web application` with Binaryen 125, `pdftext` swapped for `folio_text` by path in the application and
-`sfbase`; Folio brings its own `flate` / `crypto`, so those are counted twice as before):
+In the product's own web bundle (the host application at `1a9f464e`, its toolchain, `pionc build --release --target wasm32` with Binaryen 125, `pdftext` swapped for `folio_text` by path in both
+the application and its shared package. Folio brings its own `flate` and `crypto`, so the build counts both copies):
 
 | `application.wasm` | raw | gzip -9 | brotli -q 11 |
 |---|---:|---:|---:|
@@ -189,7 +188,7 @@ start-up and the syntax layer, not in font programs.
 
 ## W4 Track BP: cold selection and font cache repair
 
-This run compares the candidate with Folio at `efc6e3c4` and Invar's `pdftext` at `cf8cbf46`. The three builds
+This run compares the candidate with Folio at `efc6e3c4` and the reference `pdftext` at `cf8cbf46`. The three builds
 use Pion `5b57c979`, with the comparison harness pointed at local package copies. The `pdftext` build uses the
 baseline tree's shared `flate`, `crypto`, `ordered_collections` and `utf16` packages.
 
@@ -321,14 +320,14 @@ Measured at R2 commit `dfe6d6fb` against merge base `AFK-surf/pion-packages` `ma
 `main@37576d44` / `the reference package repository` `pdftext@9616c33d`) with Pion `5b57c979` and Binaryen 125 (`-Oz`) on Linux x86_64
 (x86-64 Linux, single core `taskset -c 1`, Node v24.22.0).
 
-### Integrated `application.wasm` marginal delta (the archived Rust reference)
+### Integrated Pion `application.wasm` size change
 
 Built with the host application's pinned Pion toolchain (`267d18c8`) and Binaryen 125 `-Oz`, compressed with `gzip -9 -n` and
 `brotli -q 11` CLI:
 
 | `application.wasm` | Raw | `gzip -9 -n` | `brotli -q 11` |
 |---|---:|---:|---:|
-| `invar/pdftext` (as shipped) | 15,941,376 B | 5,090,772 B | 3,641,941 B |
+| `pdftext` (as shipped) | 15,941,376 B | 5,090,772 B | 3,641,941 B |
 | `folio_text` (`main@37576d44`) | 16,322,053 B (+371.75 KB, +2.39%) | 5,230,494 B (+136.45 KB, +2.74%) | 3,739,885 B (+95.65 KB, +2.69%) |
 | `folio_text` (Track BR R2 `dfe6d6fb`) | 16,312,520 B (+362.45 KB, +2.33%) | 5,227,808 B (+133.82 KB, +2.69%) | 3,736,472 B (+94,531 B / +92.32 KiB, +2.60%) |
 
