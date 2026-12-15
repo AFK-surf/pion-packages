@@ -162,6 +162,8 @@ PACKAGE_META = {
              ["hpke", "rfc9180", "x25519", "kem", "aead", "hybrid-encryption", "ech", "sans-io", "混合加密"]),
     "html": ("markup-docs", "WHATWG HTML5 parser, CSS selector queries, XSS sanitizer and srcset/picture selection",
              ["html", "html5", "dom", "selector", "sanitize", "xss", "parser", "网页解析"]),
+    "html_to_markdown": ("markup-docs", "Bounded HTML5 document and fragment conversion to CommonMark and GFM Markdown via the markdown AST",
+                         ["html", "markdown", "gfm", "commonmark", "converter", "html2md", "转换"]),
     "http1": ("web-net", "Sans-IO HTTP/1.1 parser (owned or zero-copy spans) and encoder with chunked coding and smuggling guards",
               ["http", "http1", "rfc9112", "request", "response", "chunked", "parser", "协议"]),
     "http2": ("web-net", "Sans-IO HTTP/2 frame codec, HPACK compression and stream/flow-control state machine",
