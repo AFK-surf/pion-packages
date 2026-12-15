@@ -458,3 +458,15 @@ granted, provided that this notice is preserved.
 - **Packages** `unicode_norm` and `unicode_props`.
 - **Source** [Unicode Character Database 16.0.0](https://www.unicode.org/Public/16.0.0/ucd/). Normalization uses `UnicodeData.txt`, `DerivedNormalizationProps.txt` and `NormalizationTest.txt`. Character properties use `UnicodeData.txt`, `Scripts.txt`, `ScriptExtensions.txt` and `PropertyValueAliases.txt`. Each package's generator records the input digests and produces the tables and test samples from the official files.
 - **Copyright** © 1991–2024 Unicode, Inc. **License** [Unicode License v3 (Unicode-3.0)](LICENSES/Unicode-3.0.txt).
+
+### strsim-rs (`packages/strsim/src/upstream_test.pion` and algorithm reference)
+- **Upstream**: `rapidfuzz/strsim-rs` 0.11.1 (<https://github.com/rapidfuzz/strsim-rs>)
+- **Copyright**: Copyright (c) 2015 Danny Guo, (c) 2016 Titus Wormer, (c) 2018 Akash Kurdekar
+- **License**: MIT (full text in `LICENSE`)
+
+### roaring-rs and RoaringFormatSpec (`packages/roaring/src/`)
+- **Upstream**: `RoaringBitmap/roaring-rs` 0.11.5 (<https://github.com/RoaringBitmap/roaring-rs>)
+- **Copyright**: Copyright (c) 2016 The roaring-rs developers
+- **License**: MIT (upstream is dual-licensed MIT OR Apache-2.0)
+- **Use** The algorithms and container semantics in `packages/roaring/src/` reference roaring-rs. Integration tests and generated vectors also use this upstream.
+- **Portable format** [RoaringFormatSpec](https://github.com/RoaringBitmap/RoaringFormatSpec) ([Apache-2.0](LICENSES/Apache-2.0.txt)). `packages/roaring/src/format_test.pion` records the lengths and FNV-1a checksums of the upstream `bitmapwithruns.bin` and `bitmapwithoutruns.bin` fixtures.

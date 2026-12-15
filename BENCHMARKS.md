@@ -6806,3 +6806,50 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | St
 | `rust_jiff_tzdb` | 2.730 | 2.236 | 3.342 | 2729830.00 | 2.09 MiB | 1.00x (baseline) |
 
 _SHA-256 verified identical across all implementations and rounds: `14f1e2deef2d320e631dd2643fe192df46ed3f4c7a99ca5ad32050548931b464`._
+
+## String similarity and Roaring bitmap
+
+Native release builds on Linux x86-64 (Ryzen 7 PRO 8845HS), with Pion
+`974cc451558060e28affaa6d83adeececbb50a2f` against Rust strsim 0.11.1 and
+roaring 0.11.5. The benchmark runner interleaved one warmup and five measured
+rounds per implementation. All stdout outputs matched by SHA-256. Roaring
+measurements include deterministic dataset construction in both processes.
+The Roaring harness also verifies byte-for-byte portable output and reads each
+implementation's output with the other implementation.
+
+### String similarity
+
+Timing values are median / minimum / p95 in ms. Rate and peak RSS pairs are
+Rust / Pion. The ratio is Rust median divided by Pion median.
+
+| Workload | Rust ms | Pion ms | Rate (MB/s) | Peak RSS (MiB) | Ratio | Stdout SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| levenshtein (ascii, 20k pairs x20) | 91.482 / 89.474 / 99.906 | 174.082 / 165.093 / 211.204 | 68.81 / 36.16 | 2.68 / 4.04 | 0.53x | `ed7b10996a139c86519e15cdea6c38234c7fccf51a25436984c46ca74ff06100` |
+| damerau (ascii, 20k pairs x5) | 89.407 / 75.582 / 97.705 | 140.418 / 135.513 / 162.208 | 17.60 / 11.21 | 2.68 / 4.02 | 0.64x | `c3a42b4eb1f5ab7bc1f83af3e095bb959b268979b2660c4a9ebb0219e6dce202` |
+| jaro_winkler (ascii, 20k pairs x20) | 122.237 / 120.240 / 124.531 | 162.572 / 143.654 / 184.104 | 51.49 / 38.72 | 2.64 / 4.06 | 0.75x | `960471da1aaeba2c3c3ff6873908d5c68e61cc68908b1cf9e3ed3474b4096e5d` |
+| levenshtein (unicode, 20k pairs x20) | 87.055 / 85.876 / 88.036 | 142.975 / 139.101 / 148.282 | 79.80 / 48.59 | 2.76 / 4.12 | 0.61x | `4a50a3cc43acce71aa38e47de17cb9f13cb79a22dfac92672a9c6e41acc43d5f` |
+| damerau (unicode, 20k pairs x5) | 68.789 / 67.687 / 83.774 | 108.140 / 102.314 / 128.785 | 25.25 / 16.06 | 2.82 / 4.12 | 0.64x | `bf693b44590f309ace3cf3d05e80ec773f0fe2e7133b0f0496eab370cc8ab2c2` |
+| jaro_winkler (unicode, 20k pairs x20) | 141.376 / 126.446 / 154.176 | 154.505 / 134.375 / 168.198 | 49.14 / 44.96 | 2.70 / 4.13 | 0.92x | `eefe9320e046da2b1578e3983173d29d685a2f845dbad2e2c0d833e12d46e7a5` |
+
+### Roaring bitmap
+
+Timing values are median / minimum / p95 in ms. Rate and peak RSS pairs are
+Rust / Pion. The ratio is Rust median divided by Pion median.
+
+| Workload | Rust ms | Pion ms | Rate (ns/op) | Peak RSS (MiB) | Ratio | Stdout SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| union (sparse, x100) | 241.083 / 226.399 / 261.691 | 349.981 / 319.680 / 358.862 | 2410831.58 / 3499810.56 | 4.64 / 8.57 | 0.69x | `7d0a5c571423ec9d4ed12c5f429484366529896ea8819f3b9def5f23a8e00817` |
+| intersection (sparse, x100) | 207.663 / 196.912 / 217.029 | 275.638 / 263.344 / 301.620 | 2076626.51 / 2756383.29 | 3.69 / 5.90 | 0.75x | `8254a20cee145fdece9d596a8b936906546fadf7a1bbc93c787f68c4a23a22f1` |
+| contains (sparse, x5) | 201.510 / 188.441 / 219.373 | 627.030 / 618.951 / 696.568 | 40.30 / 125.41 | 3.50 / 5.95 | 0.32x | `1c68ebfa0d11cbe10de5ad7a681e423e5bb7ecbe699fd66a3f09499739eb9b82` |
+| serialize (sparse, x100) | 74.012 / 52.112 / 89.695 | 152.342 / 111.764 / 225.989 | 740117.70 / 1523422.15 | 3.88 / 6.45 | 0.49x | `97fcf46eae20b2dfc97acc5b056becb54a7dd55db5a33858f4848aa382711afb` |
+| deserialize (sparse, x100) | 76.811 / 73.382 / 90.171 | 122.483 / 117.860 / 144.309 | 768107.09 / 1224827.06 | 4.42 / 7.76 | 0.63x | `119b672222302be93343f97e87b69c865e45d913a8d90110a7420e3d34c735ab` |
+| union (dense, x100) | 215.615 / 184.219 / 250.674 | 833.818 / 818.791 / 866.105 | 2156146.76 / 8338183.62 | 5.12 / 6.16 | 0.26x | `92110d7bee937846e213afc0f0e059652eee509397bf47713e1f70f56f3a61b2` |
+| intersection (dense, x100) | 306.370 / 280.346 / 344.866 | 1046.746 / 935.616 / 1084.243 | 3063698.34 / 10467463.21 | 4.74 / 6.70 | 0.29x | `afbca8369a521f00be87e3c2cbc3a513be18953b9cf6a6b7b497ddb93e931b55` |
+| contains (dense, x5) | 217.970 / 189.420 / 274.836 | 1009.052 / 892.968 / 1048.252 | 43.59 / 201.81 | 4.17 / 5.94 | 0.22x | `91d5bc37d71305afd66efa548848baec3ecbb887e19cdb6aa173f3e7d05bb2a7` |
+| serialize (dense, x100) | 148.994 / 139.379 / 164.712 | 738.965 / 705.286 / 777.676 | 1489935.61 / 7389645.39 | 5.17 / 6.90 | 0.20x | `660769a4e734a09bc6e4a445ffde66a03895bca825ea35002a3d49a5877c1e3a` |
+| deserialize (dense, x100) | 188.756 / 174.601 / 197.941 | 735.784 / 716.803 / 774.657 | 1887563.40 / 7357837.36 | 6.11 / 7.00 | 0.26x | `aab4006c2b34cb2d712dde2965c330b020f998b73a5852b962d2790bab7475c8` |
+| union (mixed, x100) | 200.658 / 187.771 / 219.881 | 535.275 / 526.203 / 608.440 | 2006577.03 / 5352752.78 | 4.86 / 5.78 | 0.37x | `13e68fc71e5d064deadea9ae05493bde1c66ca5dea4f23702677117b421d1a36` |
+| intersection (mixed, x100) | 204.415 / 184.944 / 211.350 | 559.414 / 542.607 / 584.836 | 2044145.75 / 5594136.17 | 4.73 / 4.76 | 0.37x | `e08bb641e0361fcbec6a97c51937febaa10b8191831179c57774977b808e1a9b` |
+| contains (mixed, x5) | 221.849 / 210.483 / 237.077 | 772.637 / 745.240 / 818.556 | 44.37 / 154.53 | 3.67 / 4.24 | 0.29x | `0c0cecc5b9187c02e9cc4bdd4a577935cf8821570e47bb6889a93ade90575dda` |
+| serialize (mixed, x100) | 97.456 / 95.573 / 99.066 | 452.376 / 427.317 / 460.438 | 974561.13 / 4523764.30 | 4.62 / 5.16 | 0.22x | `6aa304d29e5d4e2280ea92249abb4f21b44e65c97dcb697d521476481eb9a8db` |
+| deserialize (mixed, x100) | 107.290 / 98.670 / 114.234 | 464.780 / 455.924 / 491.770 | 1072902.05 / 4647797.13 | 5.30 / 6.11 | 0.23x | `7e11da183a2831b906936096fd23cb2b21a0102a3e93c05bcbb0c455ff161a98` |
