@@ -1,0 +1,856 @@
+///| The `SFDELTA1` encoder's search: bsdiff (Colin Percival) over a suffix array of the old bytes, with
+///| two cheap passes in front of it.
+///|
+///| 1. Whole files: every old file (from `file_sizes`) found again, unchanged, in the new bytes, by a
+///|    rolling hash of its first `DELTA_WINDOW` bytes.
+///| 2. Same blocks: every `DELTA_BLOCK`-aligned old block found again in the gaps between them, grown
+///|    backward and forward while the bytes agree.
+///| 3. bsdiff: approximate matches (a match is kept while it agrees on all but at most 8 more bytes than
+///|    the old offset already agrees on), extended forward and backward by half-agreement and trimmed where
+///|    two overlap. A match's bytes go out as `new - old` differences, so code whose offsets moved by a
+///|    constant (relocations) leaves mostly zero and small repeated bytes, which deflate packs well.
+///|
+///| When the runs of 1 and 2 cover at least 1/8 of the old bytes, only the old bytes outside them are
+///| suffix-sorted (a smaller array, faster) and a new position inside a run takes the run as its match.
+///| The record stream is the same `(x, y, z)` triples with `x` diff bytes and `y` extra bytes as before.
+
+import "flate"
+
+pub let DELTA_WINDOW : Int = 256
+pub let DELTA_BLOCK : Int = 256
+let DELTA_HASH_MUL : Int = 0x01000193
+let DELTA_PREFIXES : Int = 16777216
+let DELTA_PREFIXED_FROM : Int = 1048576
+
+// ---- runs: (made, old, len) found before the suffix-array search ----
+
+struct DeltaRuns {
+  made : Array[Int]
+  old : Array[Int]
+  len : Array[Int]
+}
+
+fn DeltaRuns::new() -> DeltaRuns {
+  DeltaRuns::{ made: [], old: [], len: [] }
+}
+
+fn DeltaRuns::push(self : DeltaRuns, made : Int, old : Int, len : Int) -> Unit {
+  self.made.push(made)
+  self.old.push(old)
+  self.len.push(len)
+}
+
+fn DeltaRuns::count(self : DeltaRuns) -> Int {
+  self.made.length()
+}
+
+fn roll_hash(b : Bytes, at : Int, len : Int) -> Int {
+  let mut h = 0
+  let mut i = 0
+  while i < len {
+    h = h * DELTA_HASH_MUL + (b[at + i].to_int() & 0xFF)
+    i = i + 1
+  }
+  h
+}
+
+fn hash_pow(len : Int) -> Int {
+  let mut top = 1
+  let mut i = 0
+  while i < len {
+    top = top * DELTA_HASH_MUL
+    i = i + 1
+  }
+  top
+}
+
+fn roll_next(h : Int, top : Int, b : Bytes, p : Int, w : Int) -> Int {
+  h * DELTA_HASH_MUL - (b[p].to_int() & 0xFF) * top + (b[p + w].to_int() & 0xFF)
+}
+
+fn is_flat(b : Bytes, at : Int, len : Int) -> Bool {
+  let first = b[at]
+  let mut i = 1
+  while i < len {
+    if b[at + i] != first {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn next_pow2(n : Int) -> Int {
+  let mut c = 16
+  while c < n {
+    c = c << 1
+  }
+  c
+}
+
+fn bloom_bit(h : Int) -> Int {
+  1 << ((h >> 10) & 31)
+}
+
+fn bloom_word(h : Int) -> Int {
+  (h >> 15) & 0x1FFFF
+}
+
+fn slot_of(h : Int, mask : Int) -> Int {
+  (h ^ ((h >> 16) & 0xFFFF)) & mask
+}
+
+///| `a[ao, ao + n) == b[bo, bo + n)` (all in range).
+fn same_bytes(a : Bytes, ao : Int, b : Bytes, bo : Int, n : Int) -> Bool {
+  let mut i = 0
+  while i + 8 <= n {
+    if a.read_u64_le(ao + i) != b.read_u64_le(bo + i) {
+      return false
+    }
+    i = i + 8
+  }
+  while i < n {
+    if a[ao + i] != b[bo + i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| How many of `a[ao, ao + n)` and `b[bo, bo + n)` agree from the start (all in range).
+fn common_len(a : Bytes, ao : Int, b : Bytes, bo : Int, n : Int) -> Int {
+  let mut i = 0
+  while i + 8 <= n {
+    let x = a.read_u64_le(ao + i)
+    let y = b.read_u64_le(bo + i)
+    if x != y {
+      return i + ((x ^ y).trailing_zeros() >> 3)
+    }
+    i = i + 8
+  }
+  while i < n && a[ao + i] == b[bo + i] {
+    i = i + 1
+  }
+  i
+}
+
+///| Old files (`at`, `len` laid end to end) that appear unchanged in `made`, left to right.
+fn find_whole_files(old : Bytes, made : Bytes, sizes : Array[Int]) -> DeltaRuns {
+  let out = DeltaRuns::new()
+  let w = DELTA_WINDOW
+  let newsize = made.length()
+  let nfiles = sizes.length()
+  if nfiles == 0 || newsize < w {
+    return out
+  }
+  let bits : FixedArray[Int] = FixedArray::make(1 << 17, 0)
+  let e_at : Array[Int] = []
+  let e_len : Array[Int] = []
+  let e_hash : Array[Int] = []
+  let mut at = 0
+  let mut i = 0
+  while i < nfiles {
+    let len = sizes[i]
+    if len >= w && !is_flat(old, at, w) {
+      let h = roll_hash(old, at, w)
+      bits[bloom_word(h)] = bits[bloom_word(h)] | bloom_bit(h)
+      e_at.push(at)
+      e_len.push(len)
+      e_hash.push(h)
+    }
+    at = at + len
+    i = i + 1
+  }
+  let valid = e_at.length()
+  if valid == 0 {
+    return out
+  }
+  // Order: hash (unsigned) ascending, then length descending, then offset ascending.
+  let by_len : Array[Int64] = []
+  i = 0
+  while i < valid {
+    by_len.push(((0x7FFFFFFF - e_len[i]).to_int64() << 31) | (e_at[i].to_int64() << 0))
+    i = i + 1
+  }
+  by_len.sort()
+  let rank_of : FixedArray[Int] = FixedArray::make(valid, 0)
+  let at_rank : Array[Int] = []
+  // (offsets are unique, so each key names one entry: find it by offset)
+  let idx_by_at : Map[Int, Int] = Map::new()
+  i = 0
+  while i < valid {
+    idx_by_at.set(e_at[i], i)
+    i = i + 1
+  }
+  i = 0
+  while i < valid {
+    let a = (by_len[i] & 0x7FFFFFFFL).to_int()
+    let ix = idx_by_at.get(a).unwrap_or(0)
+    rank_of[ix] = i
+    at_rank.push(ix)
+    i = i + 1
+  }
+  let keys : Array[Int64] = []
+  i = 0
+  while i < valid {
+    keys.push(((e_hash[i].to_int64() & 0xFFFFFFFFL) << 20) | rank_of[i].to_int64())
+    i = i + 1
+  }
+  keys.sort()
+  let s_at : FixedArray[Int] = FixedArray::make(valid, 0)
+  let s_len : FixedArray[Int] = FixedArray::make(valid, 0)
+  let s_hash : FixedArray[Int] = FixedArray::make(valid, 0)
+  i = 0
+  while i < valid {
+    let ix = at_rank[(keys[i] & 0xFFFFFL).to_int()]
+    s_at[i] = e_at[ix]
+    s_len[i] = e_len[ix]
+    s_hash[i] = e_hash[ix]
+    i = i + 1
+  }
+  let cap = next_pow2(valid * 2)
+  let mask = cap - 1
+  let t_hash : FixedArray[Int] = FixedArray::make(cap, 0)
+  let t_start : FixedArray[Int] = FixedArray::make(cap, 0)
+  let t_count : FixedArray[Int] = FixedArray::make(cap, 0)
+  i = 0
+  while i < valid {
+    let h = s_hash[i]
+    let start = i
+    while i < valid && s_hash[i] == h {
+      i = i + 1
+    }
+    let mut ix = slot_of(h, mask)
+    while t_count[ix] != 0 {
+      ix = (ix + 1) & mask
+    }
+    t_hash[ix] = h
+    t_start[ix] = start
+    t_count[ix] = i - start
+  }
+  let top = hash_pow(w)
+  // Bytes compared against candidate files, in all: files that agree with the new bytes far but not to
+  // their end (periodic data) would otherwise be compared again at every position. Once spent, the rest
+  // is left to the same-block pass and bsdiff.
+  let mut budget = 4L * newsize.to_int64() + 16777216L
+  let mut p = 0
+  let mut h = roll_hash(made, 0, w)
+  while budget > 0L {
+    let mut found = -1
+    if (bits[bloom_word(h)] & bloom_bit(h)) != 0 {
+      let mut ix = slot_of(h, mask)
+      while t_count[ix] != 0 {
+        if t_hash[ix] == h {
+          let end = t_start[ix] + t_count[ix]
+          let mut j = t_start[ix]
+          while j < end && budget > 0L {
+            let flen = s_len[j]
+            budget = budget - 1L
+            if flen <= newsize - p {
+              let agree = common_len(old, s_at[j], made, p, flen)
+              budget = budget - agree.to_int64()
+              if agree == flen {
+                found = j
+                break
+              }
+            }
+            j = j + 1
+          }
+          break
+        }
+        ix = (ix + 1) & mask
+      }
+    }
+    if found >= 0 {
+      out.push(p, s_at[found], s_len[found])
+      p = p + s_len[found]
+      if p + w > newsize {
+        break
+      }
+      h = roll_hash(made, p, w)
+    } else {
+      if p + w >= newsize {
+        break
+      }
+      h = roll_next(h, top, made, p, w)
+      p = p + 1
+    }
+  }
+  out
+}
+
+fn look_gap(
+  old : Bytes,
+  made : Bytes,
+  from : Int,
+  to : Int,
+  bits : FixedArray[Int],
+  t_hash : FixedArray[Int],
+  t_off1 : FixedArray[Int],
+  mask : Int,
+  top : Int,
+  out : DeltaRuns,
+) -> Unit {
+  let b = DELTA_BLOCK
+  let oldsize = old.length()
+  let mut p = from
+  if to - p < b {
+    return
+  }
+  let mut h = roll_hash(made, p, b)
+  while true {
+    let mut o = -1
+    if (bits[bloom_word(h)] & bloom_bit(h)) != 0 {
+      let mut ix = slot_of(h, mask)
+      while t_off1[ix] != 0 {
+        if t_hash[ix] == h {
+          o = t_off1[ix] - 1
+          break
+        }
+        ix = (ix + 1) & mask
+      }
+    }
+    if o >= 0 && same_bytes(old, o, made, p, b) {
+      let mut back = 0
+      let most = if p - from < o { p - from } else { o }
+      while back < most && made[p - back - 1] == old[o - back - 1] {
+        back = back + 1
+      }
+      let mut len = b
+      let ahead = if to - p < oldsize - o { to - p } else { oldsize - o }
+      while len < ahead && made[p + len] == old[o + len] {
+        len = len + 1
+      }
+      out.push(p - back, o - back, back + len)
+      p = p + len
+      if p + b > to {
+        return
+      }
+      h = roll_hash(made, p, b)
+    } else {
+      if p + b >= to {
+        return
+      }
+      h = roll_next(h, top, made, p, b)
+      p = p + 1
+    }
+  }
+}
+
+///| The whole-file runs `wf` with the same-block runs found in the gaps between them, by `made`.
+fn find_same_blocks(old : Bytes, made : Bytes, wf : DeltaRuns) -> DeltaRuns {
+  let b = DELTA_BLOCK
+  let oldsize = old.length()
+  let newsize = made.length()
+  if newsize < b || oldsize < b {
+    return wf
+  }
+  let out = DeltaRuns::new()
+  let bits : FixedArray[Int] = FixedArray::make(1 << 17, 0)
+  let nblocks = oldsize / b
+  let cap = next_pow2(nblocks * 2)
+  let mask = cap - 1
+  let t_hash : FixedArray[Int] = FixedArray::make(cap, 0)
+  let t_off1 : FixedArray[Int] = FixedArray::make(cap, 0)
+  let mut at = 0
+  while at + b <= oldsize {
+    if !is_flat(old, at, b) {
+      let h = roll_hash(old, at, b)
+      let mut ix = slot_of(h, mask)
+      let mut exists = false
+      while t_off1[ix] != 0 {
+        if t_hash[ix] == h {
+          exists = true
+          break
+        }
+        ix = (ix + 1) & mask
+      }
+      if !exists {
+        t_hash[ix] = h
+        t_off1[ix] = at + 1
+        bits[bloom_word(h)] = bits[bloom_word(h)] | bloom_bit(h)
+      }
+    }
+    at = at + b
+  }
+  let top = hash_pow(b)
+  let mut from = 0
+  let mut i = 0
+  while i < wf.count() {
+    look_gap(old, made, from, wf.made[i], bits, t_hash, t_off1, mask, top, out)
+    out.push(wf.made[i], wf.old[i], wf.len[i])
+    from = wf.made[i] + wf.len[i]
+    i = i + 1
+  }
+  look_gap(old, made, from, newsize, bits, t_hash, t_off1, mask, top, out)
+  out
+}
+
+// ---- the suffix array searched ----
+
+///| What of the old bytes no run covers, as ascending `[start, end)` gaps, and its total length.
+fn outside_gaps(oldsize : Int, runs : DeltaRuns) -> (Array[Int], Array[Int], Int) {
+  let taken : Array[Int64] = []
+  let mut i = 0
+  while i < runs.count() {
+    taken.push((runs.old[i].to_int64() << 32) | (runs.old[i] + runs.len[i]).to_int64())
+    i = i + 1
+  }
+  taken.sort()
+  taken.push((oldsize.to_int64() << 32) | oldsize.to_int64())
+  let starts : Array[Int] = []
+  let ends : Array[Int] = []
+  let mut o = 0
+  let mut m = 0
+  i = 0
+  while i < taken.length() {
+    let s = (taken[i] >> 32).to_int()
+    let e = (taken[i] & 0xFFFFFFFFL).to_int()
+    if s > o {
+      starts.push(o)
+      ends.push(s)
+      m = m + (s - o)
+    }
+    if e > o {
+      o = e
+    }
+    i = i + 1
+  }
+  (starts, ends, m)
+}
+
+///| Counts of 3-byte prefixes of the suffixes of `sorted`, as bucket starts into `I` (`I[0]` is the
+///| empty suffix): suffix ranks with prefix `p` are `[starts[p], starts[p + 1])`.
+fn prefix_starts(sorted : Bytes) -> FixedArray[Int] {
+  let m = sorted.length()
+  let starts : FixedArray[Int] = FixedArray::make(DELTA_PREFIXES + 1, 0)
+  let mut r = 0
+  while r + 2 < m {
+    let p = ((sorted[r].to_int() & 0xFF) << 16) | ((sorted[r + 1].to_int() & 0xFF) << 8) | (sorted[r + 2].to_int() & 0xFF)
+    starts[p + 1] = starts[p + 1] + 1
+    r = r + 1
+  }
+  if m >= 2 {
+    let p = ((sorted[m - 2].to_int() & 0xFF) << 16) | ((sorted[m - 1].to_int() & 0xFF) << 8)
+    starts[p + 1] = starts[p + 1] + 1
+  }
+  if m >= 1 {
+    let p = (sorted[m - 1].to_int() & 0xFF) << 16
+    starts[p + 1] = starts[p + 1] + 1
+  }
+  starts[0] = 1
+  let mut i = 1
+  while i <= DELTA_PREFIXES {
+    starts[i] = starts[i] + starts[i - 1]
+    i = i + 1
+  }
+  starts
+}
+
+///| The searched suffix array `I` (`I[0]` = `oldsize`, the empty suffix) and its prefix buckets.
+struct DeltaIndex {
+  sa : FixedArray[Int]
+  starts : FixedArray[Int]
+  has_starts : Bool
+  // sorted by the bytes outside the runs laid end to end, not by old: neighbours in it need not share
+  // a prefix in old, so the search may not skip bytes it compared before
+  sparse : Bool
+}
+
+fn index_whole(old : Bytes) -> Result[DeltaIndex, UpdaterError] {
+  let n = old.length()
+  check_sa_len(n)?
+  let sa : FixedArray[Int] = FixedArray::make(n + 1, 0)
+  suffix_array_into(old, sa, 1)
+  sa[0] = n
+  let has = n >= DELTA_PREFIXED_FROM
+  Ok(DeltaIndex::{ sa: sa, starts: if has { prefix_starts(old) } else { FixedArray::make(0, 0) }, has_starts: has, sparse: false })
+}
+
+fn index_sparse(old : Bytes, g_start : Array[Int], g_end : Array[Int], m : Int) -> Result[DeltaIndex, UpdaterError] {
+  check_sa_len(m)?
+  let reduced = Bytes::new(m)
+  let g_red : Array[Int] = []
+  let mut r = 0
+  let mut i = 0
+  while i < g_start.length() {
+    g_red.push(r)
+    let len = g_end[i] - g_start[i]
+    old.blit_to(reduced, g_start[i], r, len)
+    r = r + len
+    i = i + 1
+  }
+  let sa : FixedArray[Int] = FixedArray::make(m + 1, 0)
+  suffix_array_into(reduced, sa, 1)
+  sa[0] = old.length()
+  // reduced offset -> old offset: the gap holding it (gaps ascend in both).
+  let ng = g_red.length()
+  i = 1
+  while i <= m {
+    let v = sa[i]
+    let mut lo = 0
+    let mut hi = ng - 1
+    while lo < hi {
+      let mid = (lo + hi + 1) >> 1
+      if g_red[mid] <= v {
+        lo = mid
+      } else {
+        hi = mid - 1
+      }
+    }
+    sa[i] = g_start[lo] + (v - g_red[lo])
+    i = i + 1
+  }
+  let has = m >= DELTA_PREFIXED_FROM
+  Ok(DeltaIndex::{ sa: sa, starts: if has { prefix_starts(reduced) } else { FixedArray::make(0, 0) }, has_starts: has, sparse: true })
+}
+
+// ---- the records out, deflated chunk by chunk ----
+
+struct DeltaChunker {
+  buf : Bytes
+  size : Int
+  level : Int
+  mut fill : Int
+  raw_lens : Array[Int]
+  packs : Array[Bytes]
+  mut records : Int64
+  mut failed : Bool
+}
+
+fn DeltaChunker::new(size : Int, level : Int) -> DeltaChunker {
+  DeltaChunker::{
+    buf: Bytes::new(size),
+    size: size,
+    level: level,
+    fill: 0,
+    raw_lens: [],
+    packs: [],
+    records: 0L,
+    failed: false,
+  }
+}
+
+fn DeltaChunker::flush(self : DeltaChunker) -> Unit {
+  if self.fill == 0 {
+    return
+  }
+  let raw = if self.fill == self.size { self.buf } else { self.buf.slice(0, self.fill) }
+  match flate::deflate_compress(raw, self.level) {
+    Ok(p) => {
+      self.raw_lens.push(self.fill)
+      self.packs.push(p)
+    }
+    Err(_) => self.failed = true
+  }
+  self.fill = 0
+}
+
+fn DeltaChunker::extra(self : DeltaChunker, from : Bytes, at : Int, n : Int) -> Unit {
+  let mut done = 0
+  while done < n {
+    let room = self.size - self.fill
+    let k = if n - done < room { n - done } else { room }
+    from.blit_to(self.buf, at + done, self.fill, k)
+    self.fill = self.fill + k
+    done = done + k
+    if self.fill == self.size {
+      self.flush()
+    }
+  }
+}
+
+fn DeltaChunker::diff(self : DeltaChunker, made : Bytes, s : Int, old : Bytes, o : Int, n : Int) -> Unit {
+  let mut done = 0
+  while done < n {
+    let room = self.size - self.fill
+    let k = if n - done < room { n - done } else { room }
+    let base = self.fill
+    let mut i = 0
+    while i < k {
+      let a = made[s + done + i].to_int()
+      let b = old[o + done + i].to_int()
+      self.buf[base + i] = ((a - b) & 0xFF).to_byte()
+      i = i + 1
+    }
+    self.fill = self.fill + k
+    done = done + k
+    if self.fill == self.size {
+      self.flush()
+    }
+  }
+}
+
+fn DeltaChunker::put_i64(self : DeltaChunker, v : Int64) -> Unit {
+  let mut i = 0
+  while i < 8 {
+    self.buf[self.fill] = ((v >> (i * 8)) & 0xFFL).to_int().to_byte()
+    self.fill = self.fill + 1
+    if self.fill == self.size {
+      self.flush()
+    }
+    i = i + 1
+  }
+}
+
+fn DeltaChunker::record(self : DeltaChunker, x : Int, y : Int, z : Int) -> Unit {
+  self.put_i64(x.to_int64())
+  self.put_i64(y.to_int64())
+  self.put_i64(z.to_int64())
+  self.records = self.records + 1L
+}
+
+// ---- bsdiff ----
+
+struct DeltaSearch {
+  old : Bytes
+  made : Bytes
+  oldsize : Int
+  newsize : Int
+  index : DeltaIndex
+  known : DeltaRuns
+  mut k : Int
+  mut pos : Int
+}
+
+fn DeltaSearch::matchlen(self : DeltaSearch, o : Int, s : Int) -> Int {
+  self.matchlen_from(o, s, 0)
+}
+
+///| As `matchlen`, the first `from` bytes known to agree.
+fn DeltaSearch::matchlen_from(self : DeltaSearch, o : Int, s : Int, from : Int) -> Int {
+  let a = self.oldsize - o
+  let b = self.newsize - s
+  let n = if a < b { a } else { b }
+  let mut i = from
+  while i + 8 <= n {
+    let x = self.old.read_u64_le(o + i)
+    let y = self.made.read_u64_le(s + i)
+    if x != y {
+      return i + ((x ^ y).trailing_zeros() >> 3)
+    }
+    i = i + 8
+  }
+  while i < n && self.old[o + i] == self.made[s + i] {
+    i = i + 1
+  }
+  i
+}
+
+///| Where the old suffix at `o` and the new suffix at `s` first differ, given that their first `from`
+///| bytes agree, times 2, plus 1 when the old suffix sorts first: `(lcp << 1) | below`.
+fn DeltaSearch::below_lcp(self : DeltaSearch, o : Int, s : Int, from : Int) -> Int {
+  let a = self.oldsize - o
+  let b = self.newsize - s
+  let n = if a < b { a } else { b }
+  let mut i = from
+  while i + 8 <= n {
+    let x = self.old.read_u64_be(o + i)
+    let y = self.made.read_u64_be(s + i)
+    if x != y {
+      let k = i + ((x ^ y).leading_zeros() >> 3)
+      return (k << 1) | (if x < y { 1 } else { 0 })
+    }
+    i = i + 8
+  }
+  while i < n {
+    let x = self.old[o + i]
+    let y = self.made[s + i]
+    if x != y {
+      return (i << 1) | (if x < y { 1 } else { 0 })
+    }
+    i = i + 1
+  }
+  // equal over the shorter: the shorter suffix sorts first (the suffix array's own order). Taking it as
+  // "not below" (as bsdiff's memcmp does) sends the search to a 1-byte match where a run reaches the end
+  // of old or new, and makes runs of equal bytes there quadratic.
+  (n << 1) | (if a < b { 1 } else { 0 })
+}
+
+fn DeltaSearch::search(self : DeltaSearch, scan : Int) -> Int {
+  let kn = self.known.count()
+  while self.k < kn && self.known.made[self.k] + self.known.len[self.k] <= scan {
+    self.k = self.k + 1
+  }
+  if self.k < kn && self.known.made[self.k] <= scan {
+    let rm = self.known.made[self.k]
+    self.pos = self.known.old[self.k] + (scan - rm)
+    let n = rm + self.known.len[self.k] - scan
+    return n + self.matchlen(self.pos + n, scan + n)
+  }
+  let sa = self.index.sa
+  let last = sa.length() - 1
+  let mut st = 0
+  let mut en = last
+  if self.index.has_starts && scan + 3 <= self.newsize {
+    let p = ((self.made[scan].to_int() & 0xFF) << 16) |
+    ((self.made[scan + 1].to_int() & 0xFF) << 8) |
+    (self.made[scan + 2].to_int() & 0xFF)
+    st = self.index.starts[p] - 1
+    let e = self.index.starts[p + 1]
+    en = if e < last { e } else { last }
+  }
+  // (Manber & Myers: every suffix between sa[st] and sa[en] agrees with the new suffix on at least
+  // min(lcp_st, lcp_en) bytes, so each step compares from there: a step costs the bytes it learns, not
+  // the whole common prefix again. The steps and their outcome are those of the plain binary search.)
+  // (Not over a sparse index: it is sorted by the gaps laid end to end, so the bound does not hold in old.)
+  let skip = !self.index.sparse
+  let mut lcp_st = 0
+  let mut lcp_en = 0
+  while en - st >= 2 {
+    let x = st + ((en - st) >> 1)
+    let from = if !skip { 0 } else if lcp_st < lcp_en { lcp_st } else { lcp_en }
+    let r = self.below_lcp(sa[x], scan, from)
+    if (r & 1) == 1 {
+      st = x
+      lcp_st = if skip { r >> 1 } else { 0 }
+    } else {
+      en = x
+      lcp_en = if skip { r >> 1 } else { 0 }
+    }
+  }
+  let x = self.matchlen_from(sa[st], scan, lcp_st)
+  let y = self.matchlen_from(sa[en], scan, lcp_en)
+  if x > y {
+    self.pos = sa[st]
+    return x
+  }
+  self.pos = sa[en]
+  y
+}
+
+fn old_at(old : Bytes, oldsize : Int, i : Int) -> Int {
+  if i >= 0 && i < oldsize {
+    old[i].to_int() & 0xFF
+  } else {
+    -1
+  }
+}
+
+fn run_bsdiff(sr : DeltaSearch, out : DeltaChunker) -> Unit {
+  let old = sr.old
+  let made = sr.made
+  let oldsize = sr.oldsize
+  let newsize = sr.newsize
+  let mut scan = 0
+  let mut len = 0
+  let mut lastscan = 0
+  let mut lastpos = 0
+  let mut lastoffset = 0
+  while scan < newsize {
+    let mut oldscore = 0
+    scan = scan + len
+    let mut scsc = scan
+    while scan < newsize {
+      len = sr.search(scan)
+      while scsc < scan + len {
+        if old_at(old, oldsize, scsc + lastoffset) == (made[scsc].to_int() & 0xFF) {
+          oldscore = oldscore + 1
+        }
+        scsc = scsc + 1
+      }
+      if (len == oldscore && len != 0) || len > oldscore + 8 {
+        break
+      }
+      if old_at(old, oldsize, scan + lastoffset) == (made[scan].to_int() & 0xFF) {
+        oldscore = oldscore - 1
+      }
+      scan = scan + 1
+    }
+    if len == oldscore && scan != newsize {
+      continue
+    }
+    let pos = sr.pos
+    let mut s = 0
+    let mut sf = 0
+    let mut lenf = 0
+    let mut i = 0
+    while lastscan + i < scan && lastpos + i < oldsize {
+      if old[lastpos + i] == made[lastscan + i] {
+        s = s + 1
+      }
+      i = i + 1
+      if s * 2 - i > sf * 2 - lenf {
+        sf = s
+        lenf = i
+      }
+    }
+    let mut lenb = 0
+    if scan < newsize {
+      let mut sb = 0
+      s = 0
+      i = 1
+      while scan >= lastscan + i && pos >= i {
+        if old[pos - i] == made[scan - i] {
+          s = s + 1
+        }
+        if s * 2 - i > sb * 2 - lenb {
+          sb = s
+          lenb = i
+        }
+        i = i + 1
+      }
+    }
+    if lastscan + lenf > scan - lenb {
+      let overlap = lastscan + lenf - (scan - lenb)
+      let mut ss = 0
+      let mut lens = 0
+      s = 0
+      i = 0
+      while i < overlap {
+        if made[lastscan + lenf - overlap + i] == old[lastpos + lenf - overlap + i] {
+          s = s + 1
+        }
+        if made[scan - lenb + i] == old[pos - lenb + i] {
+          s = s - 1
+        }
+        if s > ss {
+          ss = s
+          lens = i + 1
+        }
+        i = i + 1
+      }
+      lenf = lenf + lens - overlap
+      lenb = lenb - lens
+    }
+    let y = scan - lenb - (lastscan + lenf)
+    out.record(lenf, y, pos - lenb - (lastpos + lenf))
+    out.diff(made, lastscan, old, lastpos, lenf)
+    out.extra(made, lastscan + lenf, y)
+    lastscan = scan - lenb
+    lastpos = pos - lenb
+    lastoffset = pos - scan
+  }
+}
+
+///| The deflated record stream turning `old` into `made`: `(raw_len, packed)` per chunk of `chunk_size`
+///| raw bytes, the number of records, and whether deflate failed.
+fn bsdiff_chunks(old : Bytes, made : Bytes, file_sizes : Array[Int], chunk_size : Int, level : Int) -> Result[DeltaChunker, UpdaterError] {
+  let sr = delta_search(old, made, file_sizes)?
+  let out = DeltaChunker::new(chunk_size, level)
+  run_bsdiff(sr, out)
+  out.flush()
+  Ok(out)
+}
+
+///| The search over `old` for `made`: runs found first, the suffix array of what they leave.
+fn delta_search(old : Bytes, made : Bytes, file_sizes : Array[Int]) -> Result[DeltaSearch, UpdaterError] {
+  let oldsize = old.length()
+  let runs = find_same_blocks(old, made, find_whole_files(old, made, file_sizes))
+  let (g_start, g_end, m) = outside_gaps(oldsize, runs)
+  let covered = (oldsize - m).to_int64()
+  let sparse = covered > 0L && covered * 8L >= oldsize.to_int64()
+  let index = if sparse { index_sparse(old, g_start, g_end, m)? } else { index_whole(old)? }
+  let sr = DeltaSearch::{
+    old: old,
+    made: made,
+    oldsize: oldsize,
+    newsize: made.length(),
+    index: index,
+    known: if sparse { runs } else { DeltaRuns::new() },
+    k: 0,
+    pos: 0,
+  }
+  Ok(sr)
+}

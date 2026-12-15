@@ -8,9 +8,10 @@ Pure-Pion, zero-`World`, Wasm32-compatible application self-update core.
   - Wire-compatible with desktop/app single-file feeds (`latest.json` with `signed`, `raw`, `deltas[]`, `min_os`, `expires`, `revoked_builds`/`revoked_versions`) and multi-platform service feeds (`builds[platform]`).
   - Strict Ed25519 verification (`crypto::ed25519_verify_strict`) with explicit `KeyRing` (zero hardcoded keys), mandatory `expected_kind` domain separation, pre-allocation Base64 caps, RFC 8785 canonical JSON signing, and strict JSON parsing that rejects duplicate keys (see *JSON* below).
   - `semver::cmp_precedence` rollback protection, monotonic build baseline guard, default-on `require_expiry`, `published_at` anti-freeze watermark, non-skippable `min_os` check, and strict delta-to-signed-`raw` binding.
-- **Bit-Exact `SFDELTA1` Binary Delta Codec (`src/delta.pion`)**:
+- **Bit-Exact `SFDELTA1` Binary Delta Codec (`src/delta.pion`, `src/bsdiff.pion`, `src/sais.pion`)**:
   - Multi-file `SFDELTA1` container parser, encoder (with automatic literal fallback on pathological inputs so output streams never exceed the applier's DoS budget), and bounded chunked `flate` bspatch applier.
-  - Pre-allocation `max_output_size` & `expected_made_size` checks, zero-progress control-triple rejection, strict buffer bounds, and SHA-256 verification on both old and reconstructed payloads.
+  - Since 0.3.0 the encoder is bsdiff over a suffix array (SA-IS, linear time) of the old bytes, with whole-file and same-block passes in front of it (see *Delta encoder* below).
+  - Pre-allocation `max_output_size` & `expected_made_size` checks, strict buffer bounds (a `(0, 0, z)` record is a pure seek; seeking before or past the old bytes reads zeros; an old offset past ±2^62 is refused, so a run of large seeks never wraps it; bytes after a chunk's deflate stream inside its packed length are refused), and SHA-256 verification on both old and reconstructed payloads.
 - **Crash-Safe WAL + Sans-IO Update State Machine (`src/state.pion`)**:
   - Full lifecycle (`Idle -> Checking -> Available -> Downloading -> Verifying -> Staged -> Swapping -> Trial -> Committed`, plus `RollingBack` and `Failed`).
   - Preserves `HealthReceipt` / `confirm_health` (nonce + build + PID verification), `next_trial_attempt`, `begin_rollback` / `finish_rollback` / `abort_swap_rollback`, `decide_recovery`, `LkgRecord`, and in-flight-safe `gc_deletable_builds`.
@@ -23,6 +24,43 @@ Pure-Pion, zero-`World`, Wasm32-compatible application self-update core.
 - `flate`
 - `json = { std = true }` (the standard library's `std/json`)
 - `semver`
+
+## Delta encoder (0.3.0)
+
+`encode_delta_bytes(old, new_data, files~, file_sizes~, chunk_size~, level~)` writes the same `SFDELTA1`
+container and `(x, y, z)` record stream as before; every applier of 0.2.0 (and other `SFDELTA1` appliers)
+applies its output unchanged. What changed is how matches are found:
+
+1. **Whole files** (when `file_sizes` gives each old file's length): an old file found again, unchanged, in
+   the new bytes, by a rolling hash of its first 256 bytes.
+2. **Same blocks**: 256-byte old blocks found again between those, grown backward and forward.
+3. **bsdiff** (Colin Percival) over the suffix array of the old bytes (`suffix_array`, SA-IS): approximate
+   matches. A match is kept while it agrees on more than 8 bytes beyond what the current old offset already
+   agrees on, extended both ways while at least half its bytes agree, and trimmed where two overlap. Its bytes go
+   out as `new - old` differences, so code whose pointers and offsets moved by a constant leaves runs of zero
+   and small repeated bytes, which deflate packs far better than the bytes themselves.
+
+When the runs of 1 and 2 cover at least 1/8 of the old bytes, only the rest is suffix-sorted and a position
+inside a run takes the run as its match. The passes and their tie-breaks are those of the reference C encoder
+this follows, but for one: its binary search counts a suffix that is a prefix of the searched bytes as equal,
+this one sorts it first (true suffix order), so a run reaching the end of old or new is one match instead of a
+1-byte match per position (quadratic on long runs). On a 260 MB real desktop update and a 130 MB synthetic one
+(2 alternating rounds each) the record streams are byte-identical to the reference's; at 1 MiB chunks the deltas
+are 3.43 MiB (0.2.0 at the same chunks: 94.83 MiB, 27.65×; the reference with zlib: 3.37 MiB) and 1.26 MiB
+(0.2.0: 39.25 MiB, 31.07×), see
+[`BENCHMARKS.md`](../../BENCHMARKS.md#updater-v030-sa-is--bsdiff-delta-encoder).
+
+Memory: the suffix array is 4 bytes per old byte sorted (plus 1/8 byte of type bits and, at the first
+recursion level, one `Int` per distinct LMS name). The whole old bytes are sorted in place; when only the
+part outside the runs is sorted, that part is first copied out (at most the old size, usually far less).
+At most `MAX_SUFFIX_ARRAY` (536,000,000) bytes are sorted, which keeps the array under the runtime's 2 GiB
+allocation limit; past it `encode_delta_bytes` returns `DeltaLimitExceeded`. Pass
+`chunk_size=DELTA_CHUNK` (1 MiB) for the best compression: deflate then sees longer runs (the default stays
+64 KiB).
+
+The v0.2.0 encoder (exact matches of at least 32 bytes through a 16,384-slot 4-byte hash) is gone: on relocated
+code, where a 4-byte field changes every 16–64 bytes, it found almost nothing to copy (`bsdiff_test.pion` keeps it,
+renamed, as the size baseline: 0.3.0 is at least 5× smaller there).
 
 ## JSON (`src/strict_json.pion`)
 

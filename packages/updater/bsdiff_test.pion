@@ -1,0 +1,855 @@
+///| bsdiff encoder (v0.3.0): approximate matches on relocated code, whole files and same blocks, and the
+///| red-team edges (empty sides, tampered patches, crafted seeks), each applied back and SHA-256 checked.
+///| The v0.2.0 exact-match (`hash4`) encoder is kept below, verbatim but renamed, as the size baseline.
+
+import "crypto"
+import "flate"
+
+fn lg_push_u16_le(out : Array[Byte], v : Int) -> Unit {
+  out.push((v & 0xFF).to_byte())
+  out.push(((v >> 8) & 0xFF).to_byte())
+}
+
+fn lg_push_u32_le(out : Array[Byte], v : Int64) -> Unit {
+  out.push((v & 0xFFL).to_int().to_byte())
+  out.push(((v >> 8) & 0xFFL).to_int().to_byte())
+  out.push(((v >> 16) & 0xFFL).to_int().to_byte())
+  out.push(((v >> 24) & 0xFFL).to_int().to_byte())
+}
+
+fn lg_push_u64_le(out : Array[Byte], v : Int64) -> Unit {
+  lg_push_u32_le(out, v & 0xFFFFFFFFL)
+  lg_push_u32_le(out, (v >> 32) & 0xFFFFFFFFL)
+}
+
+fn lg_push_bytes(out : Array[Byte], src : Bytes) -> Unit {
+  let mut i = 0
+  while i < src.length() {
+    out.push(src[i])
+    i = i + 1
+  }
+}
+
+fn lg_array_to_bytes(arr : Array[Byte]) -> Bytes {
+  let b = Bytes::new(arr.length())
+  let mut i = 0
+  while i < arr.length() {
+    b[i] = arr[i]
+    i = i + 1
+  }
+  b
+}
+
+// ---- v0.2.0 encoder (baseline) ----
+
+fn legacy_hash4_t(b : Bytes, pos : Int) -> Int {
+  let v = (b[pos].to_int() & 0xFF) |
+  ((b[pos + 1].to_int() & 0xFF) << 8) |
+  ((b[pos + 2].to_int() & 0xFF) << 16) |
+  ((b[pos + 3].to_int() & 0xFF) << 24)
+  ((v * 0x1E35A7BD) >> 18) & 0x3FFF
+}
+
+///| Build a single literal bspatch stream `(0, new_len, 0) + new_data`.
+fn legacy_literal_t(new_data : Bytes) -> Bytes {
+  let new_len = new_data.length()
+  if new_len == 0 {
+    return Bytes::new(0)
+  }
+  let out : Array[Byte] = Array::with_capacity(24 + new_len)
+  lg_push_u64_le(out, 0L)
+  lg_push_u64_le(out, new_len.to_int64())
+  lg_push_u64_le(out, 0L)
+  lg_push_bytes(out, new_data)
+  lg_array_to_bytes(out)
+}
+
+///| Encode an `SFDELTA1` binary delta patch transforming `old` into `new_data`.
+///| Automatically falls back to a single literal stream whenever bspatch control overhead
+///| would exceed `new_data.length() + 65536`, guaranteeing that every encoded patch stays
+///| strictly within the applier's DoS stream budget.
+fn legacy_encode_t(
+  old : Bytes,
+  new_data : Bytes,
+  files~ : Array[String] = [],
+  chunk_size~ : Int = DEFAULT_DELTA_CHUNK,
+  level~ : Int = 6,
+) -> Result[Bytes, UpdaterError] {
+  if chunk_size <= 0 || chunk_size > DELTA_CHUNK {
+    return Err(UpdaterError::DeltaLimitExceeded("chunk_size out of allowed range 1..DELTA_CHUNK"))
+  }
+  if level < 0 || level > 9 {
+    return Err(UpdaterError::DeltaFormat("compression level must be 0..9"))
+  }
+  if files.length() > MAX_DELTA_FILES {
+    return Err(UpdaterError::DeltaLimitExceeded("too many files in delta header"))
+  }
+  let mut fi = 0
+  while fi < files.length() {
+    let _ = check_delta_path(files[fi])?
+    if files[fi].to_bytes().length() > 65535 {
+      return Err(UpdaterError::DeltaLimitExceeded("delta file path exceeds u16 length"))
+    }
+    fi = fi + 1
+  }
+
+  let old_len = old.length()
+  let new_len = new_data.length()
+  let old_hash = crypto::sha256(old)
+
+  // Build 16K-entry 4-byte hash table over `old` for fast match discovery.
+  let table_size = 16384
+  let head : FixedArray[Int] = FixedArray::make(table_size, -1)
+  if old_len >= 4 {
+    let mut i = 0
+    while i <= old_len - 4 {
+      head[legacy_hash4_t(old, i)] = i
+      i = i + 1
+    }
+  }
+
+  // Cap uncompressed instruction stream at `new_len + 65536`; fall back to literal if exceeded.
+  let stream_cap = new_len + 65536
+  let stream : Array[Byte] = []
+  let mut fallback_literal = false
+  let mut new_pos = 0
+  let mut old_cursor = 0
+  let mut pending_extra_start = 0
+
+  while new_pos < new_len {
+    if stream.length() > stream_cap {
+      fallback_literal = true
+      break
+    }
+    let mut best_old = -1
+    let mut best_len = 0
+    if old_len >= 4 && new_pos <= new_len - 4 {
+      let cand = head[legacy_hash4_t(new_data, new_pos)]
+      if cand >= 0 {
+        let mut m = 0
+        while new_pos + m < new_len &&
+        cand + m < old_len &&
+        new_data[new_pos + m] == old[cand + m] {
+          m = m + 1
+        }
+        // Require match >= 32 bytes (or >= 16 if already aligned) so control headers never bloat stream.
+        let min_match = if cand == old_cursor && new_pos == pending_extra_start { 16 } else { 32 }
+        if m >= min_match {
+          best_old = cand
+          best_len = m
+        }
+      }
+    }
+    if best_old >= 0 {
+      let mut back = 0
+      while new_pos - back > pending_extra_start &&
+      best_old - back > 0 &&
+      new_data[new_pos - back - 1] == old[best_old - back - 1] {
+        back = back + 1
+      }
+      let match_new = new_pos - back
+      let match_old = best_old - back
+      let match_len = best_len + back
+
+      let extra_len = match_new - pending_extra_start
+      if extra_len > 0 || old_cursor != match_old {
+        let seek_delta = (match_old - old_cursor).to_int64()
+        if extra_len > 0 {
+          lg_push_u64_le(stream, 0L)
+          lg_push_u64_le(stream, extra_len.to_int64())
+          lg_push_u64_le(stream, seek_delta)
+          let mut e = pending_extra_start
+          while e < match_new {
+            stream.push(new_data[e])
+            e = e + 1
+          }
+          old_cursor = match_old
+        } else {
+          // Pure seek without extra bytes is not emitted as a zero-progress (0, 0, z) triple;
+          // instead emit 1 literal extra byte with seek_delta = match_old - old_cursor + 1?
+          // Better: only seek by adjusting the previous triple's z, or emit 1 literal byte!
+          let seek_after = (match_old + 1 - old_cursor).to_int64()
+          lg_push_u64_le(stream, 0L)
+          lg_push_u64_le(stream, 1L)
+          lg_push_u64_le(stream, seek_after)
+          stream.push(new_data[match_new])
+          old_cursor = match_old + 1
+          let rem_len = match_len - 1
+          if rem_len > 0 {
+            lg_push_u64_le(stream, rem_len.to_int64())
+            lg_push_u64_le(stream, 0L)
+            lg_push_u64_le(stream, 0L)
+            let mut d = 0
+            while d < rem_len {
+              let nb = new_data[match_new + 1 + d].to_int() & 0xFF
+              let ob = old[match_old + 1 + d].to_int() & 0xFF
+              stream.push(((nb - ob) & 0xFF).to_byte())
+              d = d + 1
+            }
+            old_cursor = match_old + 1 + rem_len
+          }
+          new_pos = match_new + match_len
+          pending_extra_start = new_pos
+          continue
+        }
+      }
+
+      lg_push_u64_le(stream, match_len.to_int64())
+      lg_push_u64_le(stream, 0L)
+      lg_push_u64_le(stream, 0L)
+      let mut d = 0
+      while d < match_len {
+        let nb = new_data[match_new + d].to_int() & 0xFF
+        let ob = old[match_old + d].to_int() & 0xFF
+        stream.push(((nb - ob) & 0xFF).to_byte())
+        d = d + 1
+      }
+      old_cursor = match_old + match_len
+      new_pos = match_new + match_len
+      pending_extra_start = new_pos
+    } else {
+      new_pos = new_pos + 1
+    }
+  }
+
+  let raw_stream = if fallback_literal {
+    legacy_literal_t(new_data)
+  } else {
+    let tail_extra = new_len - pending_extra_start
+    if tail_extra > 0 {
+      lg_push_u64_le(stream, 0L)
+      lg_push_u64_le(stream, tail_extra.to_int64())
+      lg_push_u64_le(stream, 0L)
+      let mut e = pending_extra_start
+      while e < new_len {
+        stream.push(new_data[e])
+        e = e + 1
+      }
+    }
+    if stream.length() > stream_cap {
+      legacy_literal_t(new_data)
+    } else {
+      lg_array_to_bytes(stream)
+    }
+  }
+
+  // Assemble SFDELTA1 container header + chunked DEFLATE stream + end chunk (0, 0).
+  let out : Array[Byte] = []
+  lg_push_bytes(out, DELTA_MAGIC.to_bytes())
+  lg_push_u32_le(out, files.length().to_int64())
+  let mut k = 0
+  while k < files.length() {
+    let fb = files[k].to_bytes()
+    lg_push_u16_le(out, fb.length())
+    lg_push_bytes(out, fb)
+    k = k + 1
+  }
+  lg_push_u32_le(out, 0L) // n_inflate = 0
+  lg_push_u64_le(out, old_len.to_int64())
+  lg_push_bytes(out, old_hash)
+  lg_push_u32_le(out, 0L) // n_deflate = 0
+  lg_push_u64_le(out, new_len.to_int64())
+
+  let mut off = 0
+  while off < raw_stream.length() {
+    let rem = raw_stream.length() - off
+    let take = if rem > chunk_size { chunk_size } else { rem }
+    let slice = raw_stream.slice(off, off + take)
+    let packed = match flate::deflate_compress(slice, level) {
+      Ok(b) => b
+      Err(_) => return Err(UpdaterError::DeltaFormat("failed to compress delta chunk"))
+    }
+    lg_push_u32_le(out, take.to_int64())
+    lg_push_u32_le(out, packed.length().to_int64())
+    lg_push_bytes(out, packed)
+    off = off + take
+  }
+  lg_push_u32_le(out, 0L)
+  lg_push_u32_le(out, 0L)
+  Ok(lg_array_to_bytes(out))
+}
+
+// ---- fixtures ----
+
+fn bd_lcg_t(seed : Int, n : Int) -> Bytes {
+  let b = Bytes::new(n)
+  let mut x = seed
+  let mut i = 0
+  while i < n {
+    x = x * 1103515245 + 12345
+    b[i] = ((x >> 16) & 0xFF).to_byte()
+    i = i + 1
+  }
+  b
+}
+
+///| Code-like bytes: 16-byte instructions from 32 templates, bytes 4..8 of each a little-endian displacement.
+fn bd_code_t(seed : Int, n : Int) -> Bytes {
+  let templates = bd_lcg_t(seed + 1, 32 * 16)
+  let b = Bytes::new(n)
+  let mut x = seed
+  let mut at = 0
+  while at < n {
+    x = x * 1103515245 + 12345
+    let t = (x >> 16) & 31
+    let mut i = 0
+    while i < 16 && at + i < n {
+      b[at + i] = templates[t * 16 + i]
+      i = i + 1
+    }
+    x = x * 1103515245 + 12345
+    let disp = (x >> 8) & 0xFFFFF
+    let mut k = 0
+    while k < 4 && at + 4 + k < n {
+      b[at + 4 + k] = ((disp >> (k * 8)) & 0xFF).to_byte()
+      k = k + 1
+    }
+    at = at + 16
+  }
+  b
+}
+
+///| `old` relinked: every 16 to 64 bytes a 4-byte little-endian displacement moves by `shift`.
+fn bd_relocate_t(old : Bytes, seed : Int, shift : Int) -> Bytes {
+  let b = Bytes::new(old.length())
+  old.blit_to(b, 0, 0, old.length())
+  let mut x = seed
+  let mut at = 4
+  while at + 4 <= b.length() {
+    let v = (b[at].to_int() & 0xFF) | ((b[at + 1].to_int() & 0xFF) << 8) | ((b[at + 2].to_int() & 0xFF) << 16) | ((b[at + 3].to_int() & 0xFF) << 24)
+    let nv = v + shift
+    let mut k = 0
+    while k < 4 {
+      b[at + k] = ((nv >> (k * 8)) & 0xFF).to_byte()
+      k = k + 1
+    }
+    x = x * 1103515245 + 12345
+    at = at + 16 * (1 + ((x >> 16) & 3))
+  }
+  b
+}
+
+fn bd_concat_t(parts : Array[Bytes]) -> Bytes {
+  let mut n = 0
+  for p in parts {
+    n = n + p.length()
+  }
+  let out = Bytes::new(n)
+  let mut at = 0
+  for p in parts {
+    p.blit_to(out, 0, at, p.length())
+    at = at + p.length()
+  }
+  out
+}
+
+fn bd_roundtrip_t(old : Bytes, made : Bytes, delta : Bytes) -> Bool {
+  match apply_delta_bytes(old, delta, expected_made_size=made.length().to_int64(), expected_made_sha256=crypto::sha256_hex(made)) {
+    Ok(got) => crypto::sha256_hex(got) == crypto::sha256_hex(made) && got.length() == made.length()
+    Err(_) => false
+  }
+}
+
+fn bd_encode_t(old : Bytes, made : Bytes) -> Bytes {
+  match encode_delta_bytes(old, made, chunk_size=DELTA_CHUNK) {
+    Ok(d) => d
+    Err(_) => Bytes::new(0)
+  }
+}
+
+test "bsdiff: relocated code (a 4-byte offset moved every 16-64 B) is at least 5x smaller than v0.2.0 and roundtrips" {
+  // 1.25 MiB: past the 1 MiB mark where the search narrows by 3-byte prefix buckets
+  let old = bd_code_t(7, 1310720)
+  let made = bd_relocate_t(old, 99, 0x1230)
+  let d3 = bd_encode_t(old, made)
+  let d2 = match legacy_encode_t(old, made, chunk_size=DELTA_CHUNK) {
+    Ok(d) => d
+    Err(_) => Bytes::new(0)
+  }
+  debug_assert(d3.length() > 0 && d2.length() > 0, "both encode")
+  debug_assert(bd_roundtrip_t(old, made, d3), "v0.3.0 delta roundtrips")
+  debug_assert(bd_roundtrip_t(old, made, d2), "v0.2.0 delta roundtrips")
+  debug_assert(d2.length() >= d3.length() * 5, "v0.2.0 " + d2.length().to_string() + " B vs v0.3.0 " + d3.length().to_string() + " B")
+  // small: under the prefix-bucket mark
+  let old_s = bd_code_t(11, 65536)
+  let made_s = bd_relocate_t(old_s, 5, 64)
+  let s3 = bd_encode_t(old_s, made_s)
+  let s2 = match legacy_encode_t(old_s, made_s, chunk_size=DELTA_CHUNK) {
+    Ok(d) => d
+    Err(_) => Bytes::new(0)
+  }
+  debug_assert(bd_roundtrip_t(old_s, made_s, s3), "64 KiB roundtrip")
+  debug_assert(s2.length() >= s3.length() * 5, "64 KiB: v0.2.0 " + s2.length().to_string() + " B vs v0.3.0 " + s3.length().to_string() + " B")
+}
+
+test "bsdiff: whole files, same blocks and the sparse suffix array, with and without file sizes" {
+  let a = bd_code_t(21, 1200000)
+  let b = bd_lcg_t(22, 700000)
+  let c = bd_lcg_t(23, 300000)
+  let old = bd_concat_t([a, b, c])
+  // made: b whole, a relinked, a new tail, c's middle block moved to the front
+  let made = bd_concat_t([c.slice(100000, 200000), b, bd_relocate_t(a, 3, 0x40), bd_lcg_t(24, 50000)])
+  let files = ["lib/a.bin", "lib/b.bin", "res/c.pak"]
+  let sizes = [1200000L, 700000L, 300000L]
+  let with_sizes = match encode_delta_bytes(old, made, files=files, file_sizes=sizes, chunk_size=DELTA_CHUNK) {
+    Ok(d) => d
+    Err(_) => Bytes::new(0)
+  }
+  let without = match encode_delta_bytes(old, made, files=files, chunk_size=DELTA_CHUNK) {
+    Ok(d) => d
+    Err(_) => Bytes::new(0)
+  }
+  debug_assert(bd_roundtrip_t(old, made, with_sizes), "with file sizes roundtrips")
+  debug_assert(bd_roundtrip_t(old, made, without), "without file sizes roundtrips")
+  // all of made but 50 KB of new bytes is old bytes, moved or relinked: under a tenth of it
+  debug_assert(with_sizes.length() * 10 < made.length(), "with sizes " + with_sizes.length().to_string() + " B")
+  debug_assert(without.length() * 10 < made.length(), "without sizes " + without.length().to_string() + " B")
+  let h = match parse_delta_header(with_sizes) {
+    Ok(h) => h
+    Err(_) => return
+  }
+  debug_assert(h.files.length() == 3 && h.files[2] == "res/c.pak" && h.made_size == made.length().to_int64(), "header")
+  // deterministic
+  let again = match encode_delta_bytes(old, made, files=files, file_sizes=sizes, chunk_size=DELTA_CHUNK) {
+    Ok(d) => d
+    Err(_) => Bytes::new(0)
+  }
+  debug_assert(again == with_sizes, "same input, same bytes")
+}
+
+test "bsdiff red team: empty sides, shorter new, file_sizes checks" {
+  let x = bd_code_t(31, 40000)
+  let empty = Bytes::new(0)
+  debug_assert(bd_roundtrip_t(empty, x, bd_encode_t(empty, x)), "empty old")
+  debug_assert(bd_roundtrip_t(x, empty, bd_encode_t(x, empty)), "empty new")
+  debug_assert(bd_roundtrip_t(empty, empty, bd_encode_t(empty, empty)), "both empty")
+  let short = x.slice(5000, 9000)
+  let ds = bd_encode_t(x, short)
+  debug_assert(bd_roundtrip_t(x, short, ds), "new shorter than old")
+  debug_assert(ds.length() < 400, "4000 old bytes cost " + ds.length().to_string() + " B")
+  let one = Bytes::new(1)
+  debug_assert(bd_roundtrip_t(one, x, bd_encode_t(one, x)), "1-byte old")
+  debug_assert(bd_roundtrip_t(x, one, bd_encode_t(x, one)), "1-byte new")
+  // (runs touching both ends are bsdiff's slow case: the binary search ties on equal prefixes and finds 1-byte matches)
+  let flat = Bytes::new(3000)
+  let flat2 = Bytes::new(3100)
+  debug_assert(bd_roundtrip_t(flat, flat2, bd_encode_t(flat, flat2)), "all-zero old and new")
+  let bad_count = encode_delta_bytes(x, x, files=["a", "b"], file_sizes=[40000L])
+  debug_assert(bad_count.is_err(), "one size for two files refused")
+  let bad_sum = encode_delta_bytes(x, x, files=["a", "b"], file_sizes=[20000L, 19999L])
+  debug_assert(bad_sum.is_err(), "sizes not adding up refused")
+  let bad_neg = encode_delta_bytes(x, x, files=["a", "b"], file_sizes=[40001L, -1L])
+  debug_assert(bad_neg.is_err(), "negative size refused")
+}
+
+test "bsdiff red team: every tampered byte of a patch is refused or caught by the SHA-256" {
+  // (but the file name: the applier is handed the old bytes, the host reads them by the names, so a renamed
+  // file is caught by the old SHA-256 there)
+  let old = bd_code_t(41, 20000)
+  let made = bd_relocate_t(old, 42, 0x77)
+  let d = match encode_delta_bytes(old, made, files=["app.bin"], file_sizes=[20000L]) {
+    Ok(d) => d
+    Err(_) => Bytes::new(0)
+  }
+  debug_assert(bd_roundtrip_t(old, made, d), "untampered roundtrips")
+  let want = crypto::sha256_hex(made)
+  let name_at = 14
+  let name_end = name_at + 7
+  let mut i = 0
+  let mut refused = 0
+  while i < d.length() {
+    if i == name_at {
+      i = name_end
+    }
+    let t = Bytes::new(d.length())
+    d.blit_to(t, 0, 0, d.length())
+    t[i] = ((t[i].to_int() ^ 0xFF) & 0xFF).to_byte()
+    let r = apply_delta_bytes(old, t, expected_made_size=made.length().to_int64(), expected_made_sha256=want)
+    if r.is_err() {
+      refused = refused + 1
+    }
+    i = i + 1
+  }
+  debug_assert(refused == d.length() - 7, "refused " + refused.to_string() + " of " + d.length().to_string())
+}
+
+fn bd_rec_t(x : Int64, y : Int64, z : Int64) -> Bytes {
+  let s : Array[Byte] = []
+  lg_push_u64_le(s, x)
+  lg_push_u64_le(s, y)
+  lg_push_u64_le(s, z)
+  lg_array_to_bytes(s)
+}
+
+///| An `SFDELTA1` patch of one chunk holding `stream` (records and their bytes) for `old`.
+fn bd_patch_t(old : Bytes, made_size : Int, stream : Bytes) -> Bytes {
+  let out : Array[Byte] = []
+  lg_push_bytes(out, "SFDELTA1".to_bytes())
+  lg_push_u32_le(out, 0L)
+  lg_push_u32_le(out, 0L)
+  lg_push_u64_le(out, old.length().to_int64())
+  lg_push_bytes(out, crypto::sha256(old))
+  lg_push_u32_le(out, 0L)
+  lg_push_u64_le(out, made_size.to_int64())
+  let packed = match flate::deflate_compress(stream, 6) {
+    Ok(p) => p
+    Err(_) => Bytes::new(0)
+  }
+  lg_push_u32_le(out, stream.length().to_int64())
+  lg_push_u32_le(out, packed.length().to_int64())
+  lg_push_bytes(out, packed)
+  lg_push_u32_le(out, 0L)
+  lg_push_u32_le(out, 0L)
+  lg_array_to_bytes(out)
+}
+
+test "bsdiff red team: crafted seeks far past old read zeros, out-of-range numbers are refused" {
+  let old = bd_lcg_t(51, 1000)
+  // 16 extra bytes, a seek 2^40 past old, then 16 diff bytes of 0: zero-filled, never an out-of-bounds read
+  let far = bd_patch_t(old, 32, bd_concat_t([bd_rec_t(0L, 16L, 1099511627776L), Bytes::new(16), bd_rec_t(16L, 0L, 0L), Bytes::new(16)]))
+  match apply_delta_bytes(old, far) {
+    Ok(got) => {
+      let mut zeros = 0
+      let mut i = 16
+      while i < 32 {
+        if got[i].to_int() == 0 {
+          zeros = zeros + 1
+        }
+        i = i + 1
+      }
+      debug_assert(got.length() == 32 && zeros == 16, "zero-filled past old")
+    }
+    Err(e) => debug_assert(false, "a far seek is applied with zero fill: " + e.to_string())
+  }
+  // seek back before 0
+  let back = bd_patch_t(old, 16, bd_concat_t([bd_rec_t(0L, 0L, -1099511627776L), bd_rec_t(16L, 0L, 0L), Bytes::new(16)]))
+  debug_assert(apply_delta_bytes(old, back).is_ok(), "a seek before 0 reads zeros")
+  // 2^62: past the 53-bit safe range
+  let huge = bd_patch_t(old, 16, bd_concat_t([bd_rec_t(16L, 0L, 4611686018427387904L), Bytes::new(16)]))
+  debug_assert(apply_delta_bytes(old, huge).is_err(), "seek past 2^53 refused")
+  let neg = bd_patch_t(old, 16, bd_concat_t([bd_rec_t(-16L, 32L, 0L), Bytes::new(16)]))
+  debug_assert(apply_delta_bytes(old, neg).is_err(), "negative length refused")
+  let over = bd_patch_t(old, 16, bd_concat_t([bd_rec_t(8L, 9L, 0L), Bytes::new(17)]))
+  debug_assert(apply_delta_bytes(old, over).is_err(), "record past made_size refused")
+}
+
+///| A patch whose record stream is `stream`, cut into chunks of 997 raw bytes.
+fn bd_patch_chunked_t(old : Bytes, made_size : Int, stream : Bytes) -> Bytes {
+  let out : Array[Byte] = []
+  lg_push_bytes(out, "SFDELTA1".to_bytes())
+  lg_push_u32_le(out, 0L)
+  lg_push_u32_le(out, 0L)
+  lg_push_u64_le(out, old.length().to_int64())
+  lg_push_bytes(out, crypto::sha256(old))
+  lg_push_u32_le(out, 0L)
+  lg_push_u64_le(out, made_size.to_int64())
+  let mut off = 0
+  while off < stream.length() {
+    let take = if stream.length() - off > 997 { 997 } else { stream.length() - off }
+    let packed = match flate::deflate_compress(stream.slice(off, off + take), 1) {
+      Ok(p) => p
+      Err(_) => Bytes::new(0)
+    }
+    lg_push_u32_le(out, take.to_int64())
+    lg_push_u32_le(out, packed.length().to_int64())
+    lg_push_bytes(out, packed)
+    off = off + take
+  }
+  lg_push_u32_le(out, 0L)
+  lg_push_u32_le(out, 0L)
+  lg_array_to_bytes(out)
+}
+
+fn bd_inflate_stream_t(d : Bytes) -> Bytes {
+  let h = match parse_delta_header(d) {
+    Ok(h) => h
+    Err(_) => return Bytes::new(0)
+  }
+  let parts : Array[Bytes] = []
+  let mut at = h.payload
+  while at + 8 <= d.length() {
+    let raw = (d[at].to_int() & 0xFF) | ((d[at + 1].to_int() & 0xFF) << 8) | ((d[at + 2].to_int() & 0xFF) << 16)
+    let packed = (d[at + 4].to_int() & 0xFF) | ((d[at + 5].to_int() & 0xFF) << 8) | ((d[at + 6].to_int() & 0xFF) << 16)
+    at = at + 8
+    if raw == 0 {
+      break
+    }
+    match flate::deflate_decompress(d.slice(at, at + packed)) {
+      Ok(b) => parts.push(b)
+      Err(_) => return Bytes::new(0)
+    }
+    at = at + packed
+  }
+  bd_concat_t(parts)
+}
+
+test "apply fuzz: 3000 mutated record streams and containers are applied or refused, never a crash" {
+  let old = bd_code_t(61, 6000)
+  let made = bd_concat_t([bd_relocate_t(old, 62, 0x99).slice(0, 4000), bd_lcg_t(63, 500), old.slice(1000, 3000)])
+  let d = match encode_delta_bytes(old, made, files=["a.bin"], file_sizes=[6000L]) {
+    Ok(d) => d
+    Err(_) => Bytes::new(0)
+  }
+  let stream = bd_inflate_stream_t(d)
+  debug_assert(stream.length() > 24, "record stream read back")
+  debug_assert(bd_roundtrip_t(old, made, bd_patch_chunked_t(old, made.length(), stream)), "re-chunked stream applies")
+  let want = crypto::sha256_hex(made)
+  let mut x = 12345
+  let mut ok_wrong = 0
+  let mut iter = 0
+  while iter < 3000 {
+    x = x * 1103515245 + 12345
+    let kind = ((x >> 16) & 0x7FFF) % 8
+    let t = Bytes::new(stream.length())
+    stream.blit_to(t, 0, 0, stream.length())
+    let mut made_size = made.length()
+    if kind == 0 {
+      // a record field byte: lengths, seeks (sign bits, high bytes)
+      x = x * 1103515245 + 12345
+      let at = ((x >> 8) & 0x7FFFFF) % t.length()
+      x = x * 1103515245 + 12345
+      t[at] = ((x >> 16) & 0xFF).to_byte()
+    } else if kind == 1 {
+      // the high byte of the first record's x, y or z: past 2^53, negative
+      x = x * 1103515245 + 12345
+      let at = 8 * (((x >> 16) & 0x7FFF) % 3) + 7
+      t[at] = (((x >> 8) & 1) * 0x80 + ((x >> 20) & 0x7F)).to_byte()
+    } else if kind == 2 {
+      made_size = (x >> 8) & 0x3FFF
+    } else if kind == 3 {
+      // the stream cut or doubled
+      let n = ((x >> 8) & 0x7FFFFF) % (t.length() * 2 + 1)
+      let u = Bytes::new(n)
+      let mut i = 0
+      while i < n {
+        u[i] = t[i % t.length()]
+        i = i + 1
+      }
+      let r = apply_delta_bytes(old, bd_patch_chunked_t(old, made_size, u), expected_made_sha256=want)
+      if r.is_ok() && n != t.length() {
+        ok_wrong = ok_wrong + 1
+      }
+      iter = iter + 1
+      continue
+    } else if kind == 4 {
+      // container bytes
+      let c = Bytes::new(d.length())
+      d.blit_to(c, 0, 0, d.length())
+      x = x * 1103515245 + 12345
+      let at = ((x >> 8) & 0x7FFFFF) % c.length()
+      x = x * 1103515245 + 12345
+      c[at] = ((x >> 16) & 0xFF).to_byte()
+      match apply_delta_bytes(old, c, expected_made_sha256=want) {
+        Ok(got) => if !(got == made) {
+          ok_wrong = ok_wrong + 1
+        }
+        Err(_) => ()
+      }
+      let cut = ((x >> 4) & 0x7FFFFF) % c.length()
+      debug_assert(apply_delta_bytes(old, c.slice(0, cut)).is_err(), "a cut container is refused")
+      iter = iter + 1
+      continue
+    } else if kind == 6 {
+      // seeks of up to 2^53 each, one after another: the old offset must not wrap around
+      let big = 9007199254740991L
+      let recs : Array[Bytes] = []
+      let mut r = 0
+      while r < 1100 {
+        recs.push(bd_rec_t(0L, 0L, if ((x >> 20) & 1) == 0 { big } else { -big }))
+        r = r + 1
+      }
+      recs.push(bd_rec_t(16L, 0L, 0L))
+      recs.push(Bytes::new(16))
+      debug_assert(apply_delta_bytes(old, bd_patch_chunked_t(old, 16, bd_concat_t(recs))).is_err(), "a seek run past 2^53 is refused")
+      iter = iter + 1
+      continue
+    } else if kind == 7 {
+      // a valid chunk followed, inside its packed length, by bytes past its deflate stream
+      let c = bd_patch_chunked_t(old, made.length(), stream)
+      let h = match parse_delta_header(c) {
+        Ok(h) => h
+        Err(_) => return
+      }
+      let p = h.payload
+      let packed = (c[p + 4].to_int() & 0xFF) | ((c[p + 5].to_int() & 0xFF) << 8) | ((c[p + 6].to_int() & 0xFF) << 16)
+      let extra = 1 + ((x >> 8) & 7)
+      let t2 = Bytes::new(c.length() + extra)
+      c.blit_to(t2, 0, 0, p + 8 + packed)
+      c.blit_to(t2, p + 8 + packed, p + 8 + packed + extra, c.length() - p - 8 - packed)
+      let np = packed + extra
+      t2[p + 4] = (np & 0xFF).to_byte()
+      t2[p + 5] = ((np >> 8) & 0xFF).to_byte()
+      t2[p + 6] = ((np >> 16) & 0xFF).to_byte()
+      t2[p + 7] = ((np >> 24) & 0xFF).to_byte()
+      debug_assert(apply_delta_bytes(old, t2).is_err(), "bytes past a chunk's deflate stream are refused")
+      iter = iter + 1
+      continue
+    } else {
+      // random records over random bytes
+      let n = 24 + ((x >> 8) & 0xFFF)
+      let r = bd_lcg_t(x, n)
+      let mut k = 0
+      while k + 24 <= n {
+        // small lengths most of the time so records get applied
+        r[k + 2] = (0).to_byte()
+        r[k + 3] = (0).to_byte()
+        r[k + 4] = (0).to_byte()
+        r[k + 5] = (0).to_byte()
+        r[k + 6] = (0).to_byte()
+        r[k + 7] = (0).to_byte()
+        r[k + 10] = (0).to_byte()
+        r[k + 11] = (0).to_byte()
+        r[k + 12] = (0).to_byte()
+        r[k + 13] = (0).to_byte()
+        r[k + 14] = (0).to_byte()
+        r[k + 15] = (0).to_byte()
+        k = k + 24 + ((r[k].to_int() & 0xFF) | ((r[k + 1].to_int() & 0x0F) << 8)) + (r[k + 8].to_int() & 0xFF)
+      }
+      let ms = (x >> 8) & 0x1FFF
+      match apply_delta_bytes(old, bd_patch_chunked_t(old, ms, r)) {
+        Ok(out) => debug_assert(out.length() == ms, "an applied patch makes made_size bytes")
+        Err(_) => ()
+      }
+      iter = iter + 1
+      continue
+    }
+    let r = apply_delta_bytes(old, bd_patch_chunked_t(old, made_size, t), expected_made_sha256=want)
+    match r {
+      Ok(got) => if !(got == made) {
+        ok_wrong = ok_wrong + 1
+      }
+      Err(_) => ()
+    }
+    iter = iter + 1
+  }
+  debug_assert(ok_wrong == 0, "a wrong result passed the SHA-256 check " + ok_wrong.to_string() + " times")
+}
+
+test "bsdiff degenerate inputs: runs to the end, 0xFF + zero tail, periodic files stay fast and small" {
+  // 64 KiB of zeros against 70 KiB of zeros: one match, not one per byte
+  let z1 = Bytes::new(65536)
+  let z2 = Bytes::new(71680)
+  let dz = bd_encode_t(z1, z2)
+  debug_assert(bd_roundtrip_t(z1, z2, dz), "zeros roundtrip")
+  debug_assert(dz.length() < 200, "zeros: " + dz.length().to_string() + " B")
+  let dzr = bd_encode_t(z2, z1)
+  debug_assert(bd_roundtrip_t(z2, z1, dzr) && dzr.length() < 200, "zeros, shorter new")
+  // 1 MiB of 0xFF then a zero tail, against the same with a longer tail
+  let f1 = Bytes::new(1048576 + 4096)
+  let mut i = 0
+  while i < 1048576 {
+    f1[i] = (255).to_byte()
+    i = i + 1
+  }
+  let f2 = Bytes::new(1048576 + 65536)
+  f1.blit_to(f2, 0, 0, 1048576)
+  let df = bd_encode_t(f1, f2)
+  debug_assert(bd_roundtrip_t(f1, f2, df), "0xFF + zero tail roundtrip")
+  debug_assert(df.length() < 2000, "0xFF + zero tail: " + df.length().to_string() + " B")
+  // periodic: 16 files of the same 256-byte period, each 4 KiB with a different last byte; new is the period
+  // repeated, so at every position every file's hash matches and agrees for up to 4095 bytes (the whole-file
+  // pass gives up on its comparison budget)
+  let period = bd_lcg_t(71, 256)
+  let files : Array[String] = []
+  let sizes : Array[Int64] = []
+  let parts : Array[Bytes] = []
+  i = 0
+  while i < 16 {
+    let f = Bytes::new(4096)
+    let mut k = 0
+    while k < 4096 {
+      f[k] = period[k & 255]
+      k = k + 1
+    }
+    f[4095] = ((i * 3 + 1) & 0xFF).to_byte()
+    files.push("p/f" + i.to_string())
+    sizes.push(4096L)
+    parts.push(f)
+    i = i + 1
+  }
+  let old = bd_concat_t(parts)
+  let made = Bytes::new(65536)
+  i = 0
+  while i < made.length() {
+    made[i] = period[i & 255]
+    i = i + 1
+  }
+  let dp = match encode_delta_bytes(old, made, files=files, file_sizes=sizes, chunk_size=DELTA_CHUNK) {
+    Ok(d) => d
+    Err(_) => Bytes::new(0)
+  }
+  debug_assert(bd_roundtrip_t(old, made, dp), "periodic roundtrip")
+  debug_assert(dp.length() < 2000, "periodic: " + dp.length().to_string() + " B")
+}
+
+test "apply: a run of seeks within 2^53 each cannot wrap the old offset" {
+  let old = bd_lcg_t(81, 64)
+  let big = 9007199254740991L
+  // 1100 seeks of 2^53 - 1: past Int64 if summed without a check, wrapping back near old[0]
+  let recs : Array[Bytes] = []
+  let mut r = 0
+  while r < 1100 {
+    recs.push(bd_rec_t(0L, 0L, big))
+    r = r + 1
+  }
+  recs.push(bd_rec_t(16L, 0L, 0L))
+  recs.push(Bytes::new(16))
+  debug_assert(apply_delta_bytes(old, bd_patch_t(old, 16, bd_concat_t(recs))).is_err(), "forward seek run refused")
+  let back : Array[Bytes] = []
+  r = 0
+  while r < 1100 {
+    back.push(bd_rec_t(0L, 0L, -big))
+    r = r + 1
+  }
+  back.push(bd_rec_t(16L, 0L, 0L))
+  back.push(Bytes::new(16))
+  debug_assert(apply_delta_bytes(old, bd_patch_t(old, 16, bd_concat_t(back))).is_err(), "backward seek run refused")
+  // one seek of 2^53 - 1 is a record's own range: still applied, reading zeros
+  let one = bd_patch_t(old, 16, bd_concat_t([bd_rec_t(0L, 0L, big), bd_rec_t(16L, 0L, 0L), Bytes::new(16)]))
+  match apply_delta_bytes(old, one) {
+    Ok(got) => debug_assert(got == Bytes::new(16), "a single large seek reads zeros")
+    Err(e) => debug_assert(false, "a single large seek applies: " + e.to_string())
+  }
+}
+
+test "sparse search: a match is the bytes old and new really share (no prefix skipped across gaps)" {
+  // a 256-byte file found whole makes the index sparse; its gaps "101101" and "001110" are sorted laid end
+  // to end, so neighbours in the index need not share a prefix in old
+  let f = bd_concat_t(["1010".to_bytes(), Bytes::new(252)])
+  let old = bd_concat_t(["101101".to_bytes(), f, "001110".to_bytes()])
+  let made = bd_concat_t(["1001111101".to_bytes(), f])
+  let sr = match delta_search(old, made, [6, 256, 6]) {
+    Ok(s) => s
+    Err(_) => return
+  }
+  debug_assert(sr.index.sparse, "sparse index")
+  let mut scan = 0
+  while scan < 10 {
+    let len = sr.search(scan)
+    debug_assert(len == sr.matchlen(sr.pos, scan), "scan " + scan.to_string() + ": len " + len.to_string() + " at " + sr.pos.to_string() + " is what old and new share")
+    scan = scan + 1
+  }
+  let d = match encode_delta_bytes(old, made, files=["a", "b", "c"], file_sizes=[6L, 256L, 6L]) {
+    Ok(d) => d
+    Err(_) => Bytes::new(0)
+  }
+  debug_assert(bd_roundtrip_t(old, made, d), "roundtrip")
+}
+
+test "delta header size is checked before it is built" {
+  let files = ["a/b.bin", "c.pak"]
+  match delta_header_len(files, 1000L) {
+    Ok(n) => debug_assert(n == 68L + 9L + 7L, "68 fixed + (2 + 7) + (2 + 5)")
+    Err(_) => debug_assert(false, "small header")
+  }
+  // (with the end chunk) 92 bytes: refused under a 91-byte cap, accepted at 92
+  debug_assert(delta_header_len(files, 91L).is_err(), "past the cap refused")
+  debug_assert(delta_header_len(files, 92L).is_ok(), "at the cap")
+  debug_assert(delta_header_len(["../x"], 1000L).is_err(), "unsafe path refused")
+  // empty new, no chunks: the header alone is still within the output cap
+  let d = encode_delta_bytes(Bytes::new(10), Bytes::new(0), files=files)
+  match d {
+    Ok(b) => debug_assert(b.length() == 92, "header + end chunk only: " + b.length().to_string())
+    Err(_) => debug_assert(false, "empty new encodes")
+  }
+}
