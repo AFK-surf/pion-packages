@@ -2581,8 +2581,8 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | St
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_infer) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 29.166 | 25.941 | 38.666 | 182.58 | 28.82 MiB | 1.29x |
-| `rust_infer` | 37.519 | 29.550 | 53.944 | 234.87 | 14.57 MiB | 1.00x (baseline) |
+| `pion` | 18.199 | 17.760 | 20.388 | 113.93 | 28.85 MiB | 1.36x |
+| `rust_infer` | 24.706 | 23.030 | 40.764 | 154.66 | 14.57 MiB | 1.00x (baseline) |
 
 _SHA-256 verified identical across all implementations and rounds: `445a1f52a1b8a6bd98cb1741c5a114d08e4f64e75cbb6781af7794f89fb1e6a7`._
 
@@ -2592,8 +2592,8 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | St
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_infer) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 7.442 | 5.459 | 9.246 | 181.68 | 2.56 MiB | 33.01x |
-| `rust_infer` | 245.631 | 222.464 | 304.412 | 5996.85 | 2.28 MiB | 1.00x (baseline) |
+| `pion` | 5.853 | 4.489 | 7.114 | 142.90 | 2.50 MiB | 31.10x |
+| `rust_infer` | 182.061 | 174.923 | 193.226 | 4444.86 | 2.25 MiB | 1.00x (baseline) |
 
 _SHA-256 verified identical across all implementations and rounds: `71b73c3593b31d8d95a715c80dc14b76d04f400dd567ab9a313cd6e39aa9b40a`._
 

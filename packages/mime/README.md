@@ -22,7 +22,7 @@ Designed alongside Go 1.27 `mime` / `mime/multipart` / `mime/quotedprintable` an
 - **Extension Mapping & Magic-Byte Sniffing**:
   - `mime_from_extension` / `extension_from_mime` / `sniff_mime`: first-byte dispatched magic detection for 40+ formats (PNG, JPEG, GIF, WebP, BMP, ICO, AVIF, HEIF, TIFF, PSD, JXL, PDF, PostScript, RTF, ZIP, GZIP, ZSTD, BZIP2, XZ, 7z, RAR, LZ4, CAB, DEB, TAR, WASM, ELF, Mach-O, Java `.class`, PE, CRX, DICOM, SWF, MP4/ISO-BMFF, M4A, QuickTime, 3GP, WebM, Matroska, AVI, MP3, AAC, OGG, FLAC, WAV, MIDI, WOFF, WOFF2, TTF, OTF, SQLite), WHATWG tag-terminating HTML/XML/JSON, UTF-8/UTF-16 BOM text, and `application/octet-stream` fallback. The WHATWG sniffer never returns `image/svg+xml`.
   - `sniff_type(data : Bytes) -> Option[FileType]` returns the detected format's `mime`, `extension` (without the dot), and `matcher_type`. Use it to identify files from bytes, including SVG root tags, Ogg Opus and Vorbis, JPEG 2000, and the document and archive formats below. An unrecognized signature returns `None`. The category helpers are `is_image`, `is_video`, `is_audio`, `is_archive`, `is_document` (including ebooks), and `is_font`. Generic Ogg is in the audio family and returns `application/ogg`.
-  - For ZIP, `sniff_type` follows at most 32 local headers within the first 64 KiB and reads only filenames and stored `mimetype` entries. It identifies DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB, and JAR. It stops when a data descriptor, ZIP64 size, or out-of-window member prevents locating the next local header. Recognition falls back to ZIP when no subtype is established within the scan. No entry is decompressed.
+  - For ZIP, `sniff_type` follows at most 32 local headers within the first 64 KiB and reads only filenames and a stored `mimetype` when it is the first entry. It identifies DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB, and JAR. It stops when a data descriptor, ZIP64 size, or out-of-window member prevents locating the next local header. Recognition falls back to ZIP when no subtype is established within the scan. No entry is decompressed.
   - Legacy Word, Excel, and PowerPoint are identified from the first compound-file directory sector within the first 64 KiB. Other recognized compound-file containers return `application/x-ole-storage`.
   - All three original APIs retain their existing behavior and mappings. The extension lookups also cover the added formats. Some aliases share a mapping, including `.oga` and `.ogg`.
 
@@ -68,7 +68,7 @@ let format = mime::sniff_type(raw_bytes)
 Validation used `pionc` at `974cc451558060e28affaa6d83adeececbb50a2f` for Native and Wasm32.
 
 - The tests in `infer_test.pion` use header bytes from Rust `infer` v0.22.0 and exercise oversized lengths, truncation, ZIP entry boundaries, and the scan budget.
-- All 36 package tests and all 26 audit tests passed on both Native and Wasm32.
+- All 41 package tests and all 26 audit tests passed on both Native and Wasm32.
 - `wasm_smoke` produced the same stdout in Native and Wasm32 debug and release builds (SHA-256 `0039111fe564045e7ee4c4705f6d65657acae8cebcd0b02aa809cb531be6612d`). The Native `thread_smoke` reported `wrong=0` across eight threads.
 
 ## Formal Verification (Lean 4)
