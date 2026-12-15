@@ -90,7 +90,8 @@ XML-escaped. `marks` is empty for the five graph families, whose output is byte-
 v0.5.0 adds `Packet`, `Kanban`, `Radar`, `Treemap`, `Requirement`, and `C4` to
 `Diagram`. Update exhaustive matches when adopting the new variants. `ClassDiagram.namespaces`
 lists namespace IDs, display labels and parents. Include `namespaces: []` in class diagram
-literals that have no namespace.
+literals that have no namespace. Class namespace depth is capped at 64, including dotted
+segments. A lower value in `ParseLimits` takes precedence.
 
 - `parse(src : String) -> Result[Diagram, ParseError]`
 - `layout(diagram : Diagram) -> Scene`
