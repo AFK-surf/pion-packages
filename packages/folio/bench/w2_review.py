@@ -43,7 +43,7 @@ def build(args):
                        cwd=ROOT, check=True)
 
     # Copy the reference lock and build profile. Only the instrumentation entry point changes.
-    pinned = HERE / "rust-oracle" / "monoid-pdf-wasm"
+    pinned = HERE / "rust-oracle" / "pdf-worker"
     crate = out / "hayro-image-probe"
     (crate / "src").mkdir(parents=True, exist_ok=True)
     for name in ("Cargo.toml", "Cargo.lock"):
@@ -56,7 +56,7 @@ def build(args):
         cmd.append("--offline")
     subprocess.run(cmd, cwd=crate, check=True,
                    env={**os.environ, "CARGO_ENCODED_RUSTFLAGS": "-Ctarget-feature=+simd128"})
-    oracle = target / "wasm32-unknown-unknown" / "wasm-release" / "stillfail_pdf_wasm.wasm"
+    oracle = target / "wasm32-unknown-unknown" / "wasm-release" / "folio_oracle_worker.wasm"
     node = os.environ.get("NODE", "node")
     return [node, args.pion_wasm_rt, str(folio)], [node, args.pion_wasm_rt, str(images)], [
         node, str(PROBE / "dump.mjs"), str(oracle)]

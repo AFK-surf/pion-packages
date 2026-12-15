@@ -5,7 +5,7 @@ unmodified Rust product worker built for wasm32 (+simd128) with the product's Ru
     custom_review.py --out DIR [--hayro DIR] [--sizes 256,1024] [--jobs 4] [--offline]
 
 Builds into --out (outside the repository): `folio-cli.wasm` with PIONC, and the product worker crate
-`rust-oracle/monoid-pdf-wasm` with `cargo +1.95.0` (`--toolchain`; `wasm-release`, `+simd128`; the crate's own lock). Without --hayro,
+`rust-oracle/pdf-worker` with `cargo +1.95.0` (`--toolchain`; `wasm-release`, `+simd128`; the crate's own lock). Without --hayro,
 the PDFs are fetched by a sparse, blob-filtered clone of https://github.com/LaurenzV/hayro at the commit pinned in
 corpus/README.md into --out/hayro.
 
@@ -65,7 +65,7 @@ def build(args):
     folio = args.out / "folio-cli.wasm"
     subprocess.run([args.pionc, "build", "--target", "wasm32", "-o", str(folio), str(ROOT / "packages/folio/cli")],
                    cwd=ROOT, check=True)
-    crate = HERE / "rust-oracle" / "monoid-pdf-wasm"
+    crate = HERE / "rust-oracle" / "pdf-worker"
     target = args.out / "cargo-target"
     cargo = ["cargo"] + ([f"+{args.toolchain}"] if args.toolchain else [])
     cmd = [*cargo, "build", "--locked", "--profile", "wasm-release", "--target", "wasm32-unknown-unknown",
@@ -73,7 +73,7 @@ def build(args):
     if args.offline:
         cmd.append("--offline")
     subprocess.run(cmd, check=True, env={**os.environ, "CARGO_ENCODED_RUSTFLAGS": "-Ctarget-feature=+simd128"})
-    oracle = target / "wasm32-unknown-unknown" / "wasm-release" / "stillfail_pdf_wasm.wasm"
+    oracle = target / "wasm32-unknown-unknown" / "wasm-release" / "folio_oracle_worker.wasm"
     node = os.environ.get("NODE", "node")
     return [node, args.pion_wasm_rt, str(folio)], [node, str(HERE / "rust-oracle" / "run_wasm.mjs"), str(oracle)]
 

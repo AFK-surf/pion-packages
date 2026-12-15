@@ -41,16 +41,16 @@ if [ -z "$wasm_opt" ] || [ ! -x "$wasm_opt" ]; then
   exit 1
 fi
 CARGO_TARGET_DIR="$out/target-wasm" PION_WASM_OPT="$wasm_opt" PION_NO_WASM_OPT=0 \
-  sh "$root/monoid-pdf-wasm/build.sh" "$out/wasm"
-cp -f "$out/target-wasm/wasm32-unknown-unknown/wasm-release/stillfail_pdf_wasm.wasm" \
+  sh "$root/pdf-worker/build.sh" "$out/wasm"
+cp -f "$out/target-wasm/wasm32-unknown-unknown/wasm-release/folio_oracle_worker.wasm" \
   "$out/wasm/pdf-worker.cargo.wasm"
 
 # Named sibling for size attribution: the same profile, with rustc told not to strip (the
 # later flag wins) and the linker asked for a map. Its code and data must equal the cargo build's.
 sep=$(printf '\037')
 CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+simd128${sep}-Cstrip=none${sep}-Clink-arg=--Map=$out/wasm/pdf-worker.named.map" \
-  cargo build --locked --manifest-path "$root/monoid-pdf-wasm/Cargo.toml" --profile wasm-release \
+  cargo build --locked --manifest-path "$root/pdf-worker/Cargo.toml" --profile wasm-release \
   --target wasm32-unknown-unknown --target-dir "$out/target-wasm-named"
-cp -f "$out/target-wasm-named/wasm32-unknown-unknown/wasm-release/stillfail_pdf_wasm.wasm" \
+cp -f "$out/target-wasm-named/wasm32-unknown-unknown/wasm-release/folio_oracle_worker.wasm" \
   "$out/wasm/pdf-worker.named.wasm"
 ls -l "$out/bin" "$out/wasm"

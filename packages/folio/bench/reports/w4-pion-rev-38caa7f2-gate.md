@@ -372,9 +372,9 @@
   - `decode_hex_prefix` (`1.25%`, `#22`), `Fine::row_mask` (`1.48%`, `#20`), `Fine::run_cmd_words` (`0.54%`, `#44`), `horizontal_rgb_row` (`1.65%`, `#17`), and `inverse_v_rows` (`1.62%`, `#18`) all dropped out of the Top 15.
   - **Remaining primary targets**: `ImagePaint::fill_bilinear_skew_repeat_unmasked` (`#1`, `9.05%`, `81.41%` of `pattern_tiling_nested`), `composite_alpha_normal_impl` (`#2`, `5.50%`), `eval_lut4_17_tri` (`#3`, `4.61%`), nearest image samplers (`#4`, `#12`, `#14`, `#15`), `Tiles::sort_tiles` (`#6`, `3.54%`), and high RC/alloc counts in `font_type1_10` (`46,054 allocs` & `435,706 rc_ops` per run) and `integration_coat_of_arms` (`434,196 rc_ops` per run).
 
-## 8. Archived Raw Artifacts (`AFK-surf/folio-corpus`)
+## 8. Archived Raw Artifacts (the corpus mirror)
 
-All `14` raw artifacts (`433,448 B` total) are archived in [`AFK-surf/folio-corpus`](https://github.com/AFK-surf/folio-corpus/commit/ff3b6eac6b9b2df7531e3270b12a661b78314241) under `sha256/<sha256>` and indexed in `bench-artifacts.tsv`, keeping `packages/folio` in-repo fixtures at `+0 B`.
+All `14` raw artifacts (`433,448 B` total) are archived in the corpus mirror under `sha256/<sha256>` and indexed in `bench-artifacts.tsv`, keeping `packages/folio` in-repo fixtures at `+0 B`.
 
 | Artifact Name | SHA-256 | Size (B) |
 |---|---|---:|

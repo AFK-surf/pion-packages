@@ -136,7 +136,7 @@ def main(argv=None):
     run(["cargo", "build", "--manifest-path", str(workdir / "rust-oracle/Cargo.toml"), "--release", "--offline"], env=env_nat)
 
     env_wasm = dict(os.environ, CARGO_TARGET_DIR=str(workdir / "target-wasm"), PION_WASM_OPT=args.wasm_opt)
-    run(["sh", str(workdir / "rust-oracle/monoid-pdf-wasm/build.sh"), str(workdir / "wasm-out")], env=env_wasm)
+    run(["sh", str(workdir / "rust-oracle/pdf-worker/build.sh"), str(workdir / "wasm-out")], env=env_wasm)
 
     diff_bin = workdir / "rgba_diff"
     run(["cc", "-O3", str(here / "rgba_diff.c"), "-o", str(diff_bin)])

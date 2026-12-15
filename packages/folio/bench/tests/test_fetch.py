@@ -68,11 +68,11 @@ class FetchCorpus(unittest.TestCase):
             self.assertEqual(fetch.mirror_token("https://example.com/bucket"), "tok-folio")
             # Plain http:// mirror must never receive FOLIO_CORPUS_TOKEN or GitHub fallback tokens.
             self.assertEqual(fetch.mirror_token("http://example.com/bucket"), "")
-            self.assertEqual(fetch.mirror_token("http://raw.githubusercontent.com/AFK-surf/folio-corpus/main"), "")
-            self.assertEqual(fetch.mirror_token("ftp://raw.githubusercontent.com/AFK-surf/folio-corpus/main"), "")
+            self.assertEqual(fetch.mirror_token("http://raw.githubusercontent.com/example-org/fixture-mirror/main"), "")
+            self.assertEqual(fetch.mirror_token("ftp://raw.githubusercontent.com/example-org/fixture-mirror/main"), "")
             del os.environ["FOLIO_CORPUS_TOKEN"]
             self.assertEqual(fetch.mirror_token("https://example.com/bucket"), "")
-            self.assertEqual(fetch.mirror_token("https://raw.githubusercontent.com/AFK-surf/folio-corpus/main"), "tok-gh")
+            self.assertEqual(fetch.mirror_token("https://raw.githubusercontent.com/example-org/fixture-mirror/main"), "tok-gh")
         finally:
             for k, v in old_env.items():
                 if v is None:
@@ -133,7 +133,7 @@ class FetchCorpus(unittest.TestCase):
 
         # 2. Cross-origin HTTPS redirect (different host or port) strips Authorization completely.
         cross_routes = {
-            f"https://github.com/AFK-surf/folio-corpus/raw/main/sha256/{sha}": (
+            f"https://github.com/example-org/fixture-mirror/raw/main/sha256/{sha}": (
                 302,
                 {"Location": f"https://objects.githubusercontent.com/blob/{sha}"},
                 b"",
@@ -143,7 +143,7 @@ class FetchCorpus(unittest.TestCase):
         h_cross = _FakeHTTPSHandler(cross_routes)
         dest2 = os.path.join(self.tmp, "cross.pdf")
         err2 = fetch.download(
-            f"https://github.com/AFK-surf/folio-corpus/raw/main/sha256/{sha}",
+            f"https://github.com/example-org/fixture-mirror/raw/main/sha256/{sha}",
             dest2,
             entry,
             headers=auth_headers,
@@ -153,7 +153,7 @@ class FetchCorpus(unittest.TestCase):
         self.assertEqual(
             h_cross.seen,
             [
-                (f"https://github.com/AFK-surf/folio-corpus/raw/main/sha256/{sha}", "Bearer top-secret"),
+                (f"https://github.com/example-org/fixture-mirror/raw/main/sha256/{sha}", "Bearer top-secret"),
                 (f"https://objects.githubusercontent.com/blob/{sha}", None),
             ],
         )

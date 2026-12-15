@@ -12,7 +12,7 @@ logical_w_bits logical_h_bits rgba_sha256 status`.
 | `wasm32-simd128.tsv` | product worker wasm (`wasm32-unknown-unknown`, `+simd128`), Node 24.22.1 | `18124106915600f608914249fdf9cd91f5c4d2e5915c64b35adc6f1d40e62b57` |
 
 Each listing was reproduced byte for byte by a second run across build
-variants at `monoid@428e35b8d211`: `native-x86_64.tsv` matches `bin/folio-rust-oracle`
+variants at the archived Rust reference: `native-x86_64.tsv` matches `bin/folio-rust-oracle`
 (`opt-level = "z"`) and `bin/folio-rust-oracle-o3` (`opt-level = 3`) with 0/201
 differences; `wasm32-simd128.tsv` matches both the CI release artifact
 `pdf-worker.wasm` (`3,101,793` bytes, sha256

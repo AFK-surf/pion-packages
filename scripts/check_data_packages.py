@@ -28,8 +28,8 @@ REGISTERED = {
     "packages/brotli/src/tables.pion": ("data", 1142813, "packages/brotli/scripts/gen_tables.py"),
     "packages/psl/src/psl_index.pion": ("data", 577644, "packages/psl/scripts/gen_psl_index.py"),
     "packages/encoding/src/tables.pion": ("data", 434342, None),
-    "packages/folio_std14/src/data.pion": ("data", 355464, None),
-    "packages/folio_cmaps/src/data.pion": ("data", 334670, None),
+    "packages/folio_std14/src/data.pion": ("data", 355464, "scripts/gen_folio_data.py"),
+    "packages/folio_cmaps/src/data.pion": ("data", 334670, "scripts/gen_folio_data.py"),
     "packages/mldsa87/acvp_test.pion": ("vectors", 928660, None),
     "packages/strs/src/go_diff_test.pion": ("vectors", 777610, None),
     "packages/crypto/rsa_pss_wycheproof_test.pion": ("vectors", 569194, None),
@@ -46,8 +46,6 @@ KINDS = ("data", "vectors")
 # Data tables registered before the generator rule; every other `data` entry must name its generator.
 LEGACY_NO_GENERATOR = {
     "packages/encoding/src/tables.pion",
-    "packages/folio_std14/src/data.pion",
-    "packages/folio_cmaps/src/data.pion",
 }
 
 

@@ -363,11 +363,13 @@ Ported algorithms and data, used under the MIT option of their dual licences whe
   Incorporated; use, copy and distribution permitted with the notices retained: `Adobe-Core14-AFM-MustRead.html`, the
   widths are a modified extract of the AFM files); the simple-font encodings of Apache PDFBox (Apache-2.0).
 - **Adobe cmap-resources** (`adobe-type-tools/cmap-resources`, as packed by hayro-cmap 0.1.1 `assets/cmaps.brotli`):
-  Copyright 1990-2023 Adobe, BSD-3-Clause. Embedded in `packages/folio_cmaps/src/data.pion` (full licence:
+  Copyright 1990-2023 Adobe, BSD-3-Clause. The `folio_cmaps` package declares MIT AND BSD-3-Clause. The asset is embedded in
+  `packages/folio_cmaps/src/data.pion` (full licence:
   `packages/folio_cmaps/LICENSE-cmap-resources.txt`) and, trimmed, in
   `packages/folio_font/src/cmap_bcmap_fixture_test.pion` (`packages/folio_font/licenses/Adobe-cmap-resources.txt`).
 - **Foxit fonts of PDFium** (`hayro-font 0.5.0` `assets/Foxit*.pfb`, bare CFF): Copyright 2014 PDFium Authors,
-  original code Copyright 2014 Foxit Software Inc., BSD-3-Clause. Embedded in `packages/folio_std14/src/data.pion` and
+  original code Copyright 2014 Foxit Software Inc., BSD-3-Clause. The `folio_std14` package declares MIT AND BSD-3-Clause. The fonts are embedded in
+  `packages/folio_std14/src/data.pion` and
   (`FoxitSans.pfb`) in `packages/folio_font/program_test.pion`; full licence and notice in
   `packages/folio_std14/LICENSE-foxit.txt`.
 - **Test fonts** embedded (base64) in `packages/folio_font/program_test.pion`: `NotoSerifYezidi-Regular.otf`

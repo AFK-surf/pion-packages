@@ -5,7 +5,7 @@
 - **Compared Against**:
   - Previous Pion Gate: `fbab97443320ee0460e0c863b85a2e84b4666155` (`w4-pion-rev-fbab9744-gate.md`, `origin/main` @ `7e696765`)
   - Track AC Reference Baseline: `AFK-surf/pion-packages @ 2faf2bf3` with `PION_REV=6057c1ee`: W1 `default` `0.7759x [0.7616, 0.7904]` (18-cell geo `0.6691x`), W1 `--no-liftoff` `0.6511x [0.6450, 0.6574]` (18-cell geo `0.4009x`), Linux Native 46 geo `1.0845x` (`Exact 34` geo `1.0546x`), Mac Native 46 geo `1.3762x` (`Exact 34` geo `1.3477x`, `image_ccit_4 1.7988x`), `pdf-worker.wasm` `2,067 KB` raw / `903 KB` brotli-11.
-  - Frozen Rust Oracle Baseline: Wasm32 comparisons use the locked CI product worker `ci-pdf-worker.wasm` (`AFK-surf/monoid@428e35b8d211`, SHA-256 `2a1daba9167998e79edbedc02dc53acd63093d1f48f012d578f2de1e0c004e80`, `3,101,793 B` raw / `1,489,246 B` GNU `gzip -9nc` / `1,497,420 B` Node `gzip -9` / `1,243,890 B` `brotli -11`); Native comparisons use `folio-rust-oracle-o3`.
+  - Frozen Rust Oracle Baseline: Wasm32 comparisons use the locked CI product worker `ci-pdf-worker.wasm` (the archived Rust reference, SHA-256 `2a1daba9167998e79edbedc02dc53acd63093d1f48f012d578f2de1e0c004e80`, `3,101,793 B` raw / `1,489,246 B` GNU `gzip -9nc` / `1,497,420 B` Node `gzip -9` / `1,243,890 B` `brotli -11`); Native comparisons use `folio-rust-oracle-o3`.
 - **Measurement Hosts**:
   - `linux-x86_64` (`AMD Ryzen 7 PRO 8845HS`, Node `v24.22.1` Wasm32 pinned to quietest core `taskset -c 10` for R2 `build.sh` vs `2a1daba9` + `v24.14.1`/`v24.22.1` AVX2 `--release` Native)
   - `macos-arm64` (`apple-m5-max`, native NEON `--release` + `folio_prof` User-Only, `9`-cell clean baselines collected at `load1 24.26` and Native 46+1 collected at `load1 24.18 -> 14.84`)
@@ -48,7 +48,7 @@
 ### 3.1 `pdf-worker.wasm` Size Ledger (`packages/folio/worker/build.sh` vs Locked Rust `2a1daba9`)
 
 - Folio `pdf-worker.wasm` (`packages/folio/worker/build.sh`, `Binaryen 125 -Oz`, `PION_NO_WASM_OPT=1` + `--skip-pass=memory-packing --strip-debug --strip-producers`): SHA-256 `8b3e43590a46ba0866a6b33e766e4a6798b80c43cfcaa401073b053e01f23d43`
-- Locked Rust `ci-pdf-worker.wasm` (`AFK-surf/monoid@428e35b8d211`): SHA-256 `2a1daba9167998e79edbedc02dc53acd63093d1f48f012d578f2de1e0c004e80`
+- Locked Rust `ci-pdf-worker.wasm` (the archived Rust reference): SHA-256 `2a1daba9167998e79edbedc02dc53acd63093d1f48f012d578f2de1e0c004e80`
 
 | Metric | Folio `ef54fc95` (`build.sh`) | Locked Rust (`2a1daba9`) | Ratio (Folio / Rust) |
 | --- | ---: | ---: | ---: |
@@ -278,19 +278,19 @@
 
 ---
 
-## 6. Reproducible Raw Archives (`AFK-surf/folio-corpus`)
+## 6. Reproducible Raw Archives (the corpus mirror)
 
-All 10 raw `.tsv` / `.tsv.gz` archives (`6` Native + `2` R2 canonical `build.sh` vs `2a1daba9` W1 Wasm32 + `2` R1 provenance W1 Wasm32) are stored in private repository [`AFK-surf/folio-corpus`](https://github.com/AFK-surf/folio-corpus) (`a2b3e3a5`, under `sha256/<sha256>`, indexed in `bench-artifacts.tsv`), keeping `packages/folio` in-repo fixtures at `+0 B`:
+All 10 raw `.tsv` / `.tsv.gz` archives (`6` Native + `2` R2 canonical `build.sh` vs `2a1daba9` W1 Wasm32 + `2` R1 provenance W1 Wasm32) are stored in the content-addressed corpus mirror (`a2b3e3a5`, under `sha256/<sha256>`, indexed in `bench-artifacts.tsv`), keeping `packages/folio` in-repo fixtures at `+0 B`:
 
 | Archive | Bytes | Description | SHA-256 | URI |
 | --- | ---: | --- | --- | --- |
-| `w4-ef54fc95-r2-w1-wasm-default.tsv.gz` | 47,757 | R2 authoritative W1 18-cell paired Wasm32 `default` (`build.sh` `8b3e4359` vs locked `2a1daba9`, `iter=2..7`) | `2be861032371d2fef4928fed22fc4af3a25aca49489422bbff8f9b2013279da4` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/2be861032371d2fef4928fed22fc4af3a25aca49489422bbff8f9b2013279da4` |
-| `w4-ef54fc95-r2-w1-wasm-steady.tsv.gz` | 47,473 | R2 authoritative W1 18-cell paired Wasm32 `--no-liftoff` (`build.sh` `8b3e4359` vs locked `2a1daba9`, `iter=2..7`) | `7f67c342b23291f89544ad1805623aa8675c41f049aa83b1c8e3f2f2839c9e8e` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/7f67c342b23291f89544ad1805623aa8675c41f049aa83b1c8e3f2f2839c9e8e` |
-| `w4-ef54fc95-w1-wasm-default.tsv.gz` | 47,817 | R1 W1 18-cell paired Wasm32 `default` (`43116af5` vs `38c1d240`, superseded provenance) | `6e9ab7b4faf6323c1b399210619881a4ada73940f175872771dedfcc6f4c5111` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/6e9ab7b4faf6323c1b399210619881a4ada73940f175872771dedfcc6f4c5111` |
-| `w4-ef54fc95-w1-wasm-steady.tsv.gz` | 48,383 | R1 W1 18-cell paired Wasm32 `--no-liftoff` (`43116af5` vs `38c1d240`, superseded provenance) | `587c8f04454de0dae23e5695d8d35306d1f28153a770f2edbb515e9dd80d1362` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/587c8f04454de0dae23e5695d8d35306d1f28153a770f2edbb515e9dd80d1362` |
-| `w4-ef54fc95-linux-native46.tsv` | 7,304 | Linux `x86_64` 46-scenario parity SHA-256 ledger | `5a4f4b0183d800ea4119e4ecdef89cd6807f3e5eff8c8f546ab003e856e5c7ac` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/5a4f4b0183d800ea4119e4ecdef89cd6807f3e5eff8c8f546ab003e856e5c7ac` |
-| `w4-ef54fc95-linux-samples.tsv.gz` | 14,621 | Linux `x86_64` 46-scenario raw paired timing samples | `d078905f584fcafde0eb20b473a240deced1c712f1fff1eadb2dd8d56ddcdc1b` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/d078905f584fcafde0eb20b473a240deced1c712f1fff1eadb2dd8d56ddcdc1b` |
-| `w4-ef54fc95-linux-ccit4.tsv.gz` | 465 | Linux `x86_64` `image_ccit_4 p0@1024` paired samples | `ca55367e8a11426751993ca50a40ca4b665551d6c44a8f52d3ba63c48ea711df` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/ca55367e8a11426751993ca50a40ca4b665551d6c44a8f52d3ba63c48ea711df` |
-| `w4-ef54fc95-mac-native46.tsv` | 7,304 | macOS `arm64` 46-scenario parity SHA-256 ledger | `cfec6a4dc15622dee40353b0b16ed25da3d0b20fffb29212372099f0817bd373` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/cfec6a4dc15622dee40353b0b16ed25da3d0b20fffb29212372099f0817bd373` |
-| `w4-ef54fc95-mac-samples.tsv.gz` | 13,224 | macOS `arm64` 46-scenario raw paired timing samples | `7082df99004a6399613df46f3adba2f47240198e47078f03f83950e5aa0b8cca` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/7082df99004a6399613df46f3adba2f47240198e47078f03f83950e5aa0b8cca` |
-| `w4-ef54fc95-mac-ccit4.tsv.gz` | 438 | macOS `arm64` `image_ccit_4 p0@1024` paired samples | `4dcc0273fa64c3e65b16172b3b11b0c94722377326333f7a90ac8e01c84a486e` | `https://raw.githubusercontent.com/AFK-surf/folio-corpus/main/sha256/4dcc0273fa64c3e65b16172b3b11b0c94722377326333f7a90ac8e01c84a486e` |
+| `w4-ef54fc95-r2-w1-wasm-default.tsv.gz` | 47,757 | R2 authoritative W1 18-cell paired Wasm32 `default` (`build.sh` `8b3e4359` vs locked `2a1daba9`, `iter=2..7`) | `2be861032371d2fef4928fed22fc4af3a25aca49489422bbff8f9b2013279da4` | `$FOLIO_CORPUS_MIRROR/sha256/2be861032371d2fef4928fed22fc4af3a25aca49489422bbff8f9b2013279da4` |
+| `w4-ef54fc95-r2-w1-wasm-steady.tsv.gz` | 47,473 | R2 authoritative W1 18-cell paired Wasm32 `--no-liftoff` (`build.sh` `8b3e4359` vs locked `2a1daba9`, `iter=2..7`) | `7f67c342b23291f89544ad1805623aa8675c41f049aa83b1c8e3f2f2839c9e8e` | `$FOLIO_CORPUS_MIRROR/sha256/7f67c342b23291f89544ad1805623aa8675c41f049aa83b1c8e3f2f2839c9e8e` |
+| `w4-ef54fc95-w1-wasm-default.tsv.gz` | 47,817 | R1 W1 18-cell paired Wasm32 `default` (`43116af5` vs `38c1d240`, superseded provenance) | `6e9ab7b4faf6323c1b399210619881a4ada73940f175872771dedfcc6f4c5111` | `$FOLIO_CORPUS_MIRROR/sha256/6e9ab7b4faf6323c1b399210619881a4ada73940f175872771dedfcc6f4c5111` |
+| `w4-ef54fc95-w1-wasm-steady.tsv.gz` | 48,383 | R1 W1 18-cell paired Wasm32 `--no-liftoff` (`43116af5` vs `38c1d240`, superseded provenance) | `587c8f04454de0dae23e5695d8d35306d1f28153a770f2edbb515e9dd80d1362` | `$FOLIO_CORPUS_MIRROR/sha256/587c8f04454de0dae23e5695d8d35306d1f28153a770f2edbb515e9dd80d1362` |
+| `w4-ef54fc95-linux-native46.tsv` | 7,304 | Linux `x86_64` 46-scenario parity SHA-256 ledger | `5a4f4b0183d800ea4119e4ecdef89cd6807f3e5eff8c8f546ab003e856e5c7ac` | `$FOLIO_CORPUS_MIRROR/sha256/5a4f4b0183d800ea4119e4ecdef89cd6807f3e5eff8c8f546ab003e856e5c7ac` |
+| `w4-ef54fc95-linux-samples.tsv.gz` | 14,621 | Linux `x86_64` 46-scenario raw paired timing samples | `d078905f584fcafde0eb20b473a240deced1c712f1fff1eadb2dd8d56ddcdc1b` | `$FOLIO_CORPUS_MIRROR/sha256/d078905f584fcafde0eb20b473a240deced1c712f1fff1eadb2dd8d56ddcdc1b` |
+| `w4-ef54fc95-linux-ccit4.tsv.gz` | 465 | Linux `x86_64` `image_ccit_4 p0@1024` paired samples | `ca55367e8a11426751993ca50a40ca4b665551d6c44a8f52d3ba63c48ea711df` | `$FOLIO_CORPUS_MIRROR/sha256/ca55367e8a11426751993ca50a40ca4b665551d6c44a8f52d3ba63c48ea711df` |
+| `w4-ef54fc95-mac-native46.tsv` | 7,304 | macOS `arm64` 46-scenario parity SHA-256 ledger | `cfec6a4dc15622dee40353b0b16ed25da3d0b20fffb29212372099f0817bd373` | `$FOLIO_CORPUS_MIRROR/sha256/cfec6a4dc15622dee40353b0b16ed25da3d0b20fffb29212372099f0817bd373` |
+| `w4-ef54fc95-mac-samples.tsv.gz` | 13,224 | macOS `arm64` 46-scenario raw paired timing samples | `7082df99004a6399613df46f3adba2f47240198e47078f03f83950e5aa0b8cca` | `$FOLIO_CORPUS_MIRROR/sha256/7082df99004a6399613df46f3adba2f47240198e47078f03f83950e5aa0b8cca` |
+| `w4-ef54fc95-mac-ccit4.tsv.gz` | 438 | macOS `arm64` `image_ccit_4 p0@1024` paired samples | `4dcc0273fa64c3e65b16172b3b11b0c94722377326333f7a90ac8e01c84a486e` | `$FOLIO_CORPUS_MIRROR/sha256/4dcc0273fa64c3e65b16172b3b11b0c94722377326333f7a90ac8e01c84a486e` |

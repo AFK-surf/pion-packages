@@ -90,21 +90,16 @@ for the fixture budget that is enforced on what does).
    A run that cannot obtain an entry reports it as `error:missing_file`; it is
    counted, never skipped.
 
-```text
-MIRROR ASSIGNMENT (ACTIVE — 2026-12-06)
-  storage URI : https://github.com/AFK-surf/folio-corpus (mirror base: https://raw.githubusercontent.com/AFK-surf/folio-corpus/main)
-  layout      : sha256/<sha256> (all 53 non-selfmade corpus PDFs: 11 upstream-object-store + 42 upstream-repo, 13,640,614 B; plus archived raw A/A & RSS .tsv.gz evidence referenced by reports/aa-baseline.md)
-  owner       : darkskygit (DarkSky) / AFK-surf/open-agent
-  retention   : retained as long as any published Folio baseline or manifest references the SHA-256; `main` branch deletion and force-push blocked by GitHub repository ruleset
-  access (ACL): private repository in AFK-surf; admin to AFK-surf/open-agent, read via HTTPS token only (`FOLIO_CORPUS_TOKEN` / `GITHUB_TOKEN` / `gh auth token`, same-origin restricted)
-```
+A content-addressed mirror can serve the archived inputs and raw measurements by SHA-256.
+Set `FOLIO_CORPUS_MIRROR` to its base URL to replay preserved files. The driver checks
+the SHA-256 of every fetched input.
 
 Replay from an empty cache against the private mirror alone (without falling back to upstream):
 
 ```sh
 python3 packages/folio/bench/corpus/fetch.py \
   --cache /tmp/folio-corpus-replay \
-  --mirror https://raw.githubusercontent.com/AFK-surf/folio-corpus/main \
+  --mirror "$FOLIO_CORPUS_MIRROR" \
   --mirror-only
 ```
 
