@@ -236,7 +236,7 @@ PACKAGE_META = {
                  ["markdown", "commonmark", "gfm", "html", "ast", "md", "math", "渲染"]),
     "masque": ("web-net", "Sans-IO RFC 9297/9298/9484 HTTP Datagrams, CONNECT-UDP and CONNECT-IP codecs",
               ["masque", "connect-udp", "connect-ip", "capsule", "http-datagram", "rfc9298", "quic", "proxy", "sans-io"]),
-    "mermaid": ("markup-docs", "Mermaid parser, layout and themed SVG for 15 diagram kinds (flowchart, sequence, class, ER, gantt, pie, …)",
+    "mermaid": ("markup-docs", "Mermaid parser, layout and themed SVG for 21 diagram kinds",
                 ["mermaid", "diagram", "flowchart", "sequence", "svg", "layout", "dagre", "theme", "uml", "gantt", "pie", "chart", "图表"]),
     "mldsa87": ("crypto-auth", "FIPS 204 ML-DSA-87 key generation, deterministic and hedged signing, and strict verification",
                 ["ml-dsa", "mldsa87", "dilithium", "fips204", "post-quantum", "signature", "pqc", "后量子签名"]),

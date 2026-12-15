@@ -4,15 +4,14 @@ Pure Pion, zero-JS, zero-DOM (`linkedom`-free), zero-`World` Mermaid diagram par
 
 ## Supported Diagrams
 
-15 diagram kinds: 5 graph families laid out by the Sugiyama / sequence engines, and 10 chart kinds
-laid out by their own engines and drawn with `SceneMark` primitives.
+21 diagram kinds cover both graphs and charts. Graph families use the Sugiyama or sequence layout engines. Chart families lay out their own drawing primitives.
 
 ### Graph families
 
 - **Flowchart (`flowchart` / `graph` `TD|TB|BT|LR|RL`)**: YAML frontmatter (`---...---`), Unicode IDs, all 14 node shapes (`[]`, `()`, `([])`, `[[]]`, `[()]`, `(())`, `((()))`, `{}`, `{{}}`, `>]`, `[/ /]`, `[\ \]`, `[/ \]`, `[\ /]`) plus v11 `@{ shape, label }` syntax, all edge styles & arrows (`-->`, `---`, `-.->`, `==>`, `~~~`, `<-->`, `o--o`, `x--x`, `--x`, `--o`), pipe & inline labels (with or without spaces, e.g. `A--text-->B`), edge IDs (`e1@-->`) and edge attributes (`e1@{...}`), chaining, `&` multi-source/multi-target, nested `subgraph ... end` with per-subgraph `direction` and cluster-to-cluster edges, `classDef`/`class`/`:::`/`style`, `accTitle`/`accDescr` (single & multi-line), `%%` comments, entity decoding (`#quot;`, `#amp;`, `#9829;`), markdown strings, and `<br/>` multi-line labels.
 - **Sequence Diagram (`sequenceDiagram`)**: `participant`/`actor` aliases (incl. `create participant`, `@{ type }`, `box ... end`), all arrow kinds (incl. bidirectional `<<->>` / `<<-->>` and central connections `()`), activations (`+`/`-`, `activate`/`deactivate`), `Note left of / right of / over`, nested `loop`/`alt`/`else`/`opt`/`par`/`and`/`critical`/`option`/`break`/`rect` blocks (iterative layout, stack-safe on deep nesting), `autonumber` (`start step` / `off`), `link`/`links`, `accTitle`/`accDescr`, semicolon-separated statements, and full 2D coordinate layout.
 - **State Diagram (`stateDiagram` / `stateDiagram-v2`)**: scoped `[*]` start/end nodes, transitions with labels, `state "Desc" as id`, `id : desc`, `:::class`, nested composite states `state Foo { ... }`, `--` concurrency regions, `<<choice>>`/`<<fork>>`/`<<join>>`, inline, multiline, and floating `note`, `hide empty description`, `direction`.
-- **Class Diagram (`classDiagram`)**: class blocks, bracket labels `class A["Label"]`, fields/methods/visibility (`+`/`-`/`#`/`~`), generics `~T~`, annotations `<<interface>>`/`<<abstract>>`, namespaces (including backtick-quoted names), all single-way and two-way UML relation kinds and cardinalities, `classDef`/`:::`/`callback`.
+- **Class Diagram (`classDiagram`)**: class blocks, bracket labels `class A["Label"]`, fields/methods/visibility (`+`/`-`/`#`/`~`), generics `~T~`, annotations `<<interface>>`/`<<abstract>>`, nested namespaces (block notation, dotted notation, labels, and backtick-quoted names), all single-way and two-way UML relation kinds and cardinalities, `classDef`/`:::`/`callback`.
 - **ER Diagram (`erDiagram`)**: Unicode & quoted entities, aliases, attributes (`type name PK/FK/UK "comment"`), symbolic (`||`, `|o`, `o|`, `}|`, `|{`, `}o`, `o{`) and word cardinalities (`one or more to zero or more`, etc.), identifying (`--`) and non-identifying (`..`) relationships, `style`/`classDef`/`class`.
 
 ### Chart kinds (v0.4.0)
@@ -55,6 +54,28 @@ Syntax follows mermaid v12 (the ported v12 parser/DB specs are the unit tests); 
 In chart bodies a `%%` glued to text (`100%% done`, `axisFormat %d%%`) stays text; `%%` at the start
 of a line or after a blank starts a comment. Deliberate differences from v12 are listed at the top of each `src/chart_<kind>.pion`.
 
+### Additional diagrams in v0.5.0
+
+- [**Packet**](https://mermaid.js.org/syntax/packet.html) accepts `packet` and `packet-beta`,
+  inclusive bit ranges, single bits and relative bit counts. Fields crossing a 32-bit row
+  boundary are split into separate boxes. The node limit covers rows and field fragments.
+- [**Kanban**](https://mermaid.js.org/syntax/kanban.html) uses indentation to associate cards
+  with columns. Card metadata displays the assignee, priority and ticket as text.
+- [**Radar**](https://mermaid.js.org/syntax/radar.html) accepts `radar` and `radar-beta`, axes,
+  positional and named series values, `min`, `max`, `ticks`, and polygon or circular graticules.
+  The node budget includes plotted points and grid marks.
+- [**Treemap**](https://mermaid.js.org/syntax/treemap.html) accepts `treemap` and `treemap-beta`,
+  indented sections, nonnegative leaf weights and safe `classDef` paints. The squarified
+  layout allocates leaf area by weight.
+- [**Requirement**](https://mermaid.js.org/syntax/requirementDiagram.html) uses
+  `requirementDiagram` for requirements, elements, and directed `satisfies`, `verifies`,
+  `refines`, `traces`, `contains`, `copies`, and `derives` relations.
+- [**C4**](https://mermaid.js.org/syntax/c4.html) accepts `C4Context`, `C4Container`,
+  `C4Component`, `C4Dynamic`, and `C4Deployment`. It supports people, systems, containers,
+  components, nested boundary and deployment boxes, relationship macros, and element paints.
+  Directional relationship and layout hints use the package's layered placement. Links and
+  sprites are kept out of the SVG.
+
 ### Chart scene primitives
 
 Chart kinds put their geometry in `Scene.marks : Array[SceneMark]` (`rect`, `circle`, `path`, `text`;
@@ -66,10 +87,10 @@ XML-escaped. `marks` is empty for the five graph families, whose output is byte-
 
 ## Public API
 
-v0.4.0 adds the `Diagram` variants `Pie`, `Gantt`, `Mindmap`, `GitGraph`, `Timeline`, `Quadrant`,
-`Journey`, `XyChart`, `Block`, `Sankey` (with their AST types) and the `Scene.marks` field; code that
-matches `Diagram` exhaustively or builds `Scene` literals needs a `_` arm / `marks: []`. Everything
-else is unchanged.
+v0.5.0 adds `Packet`, `Kanban`, `Radar`, `Treemap`, `Requirement`, and `C4` to
+`Diagram`. Update exhaustive matches when adopting the new variants. `ClassDiagram.namespaces`
+lists namespace IDs, display labels and parents. Include `namespaces: []` in class diagram
+literals that have no namespace.
 
 - `parse(src : String) -> Result[Diagram, ParseError]`
 - `layout(diagram : Diagram) -> Scene`
@@ -97,7 +118,7 @@ edges now carry real UML / crow's-foot markers. The options API adds:
 - `layout_with_options(diagram, opts) -> Scene`: text measured per line with
   `opts.measure_text(line, font_size_px, bold)` or the built-in `measure_text_width` (UTF-8
   codepoints: CJK / Hangul / fullwidth / emoji 1 em, combining and zero-width marks 0, proportional
-  Latin), for all five diagram families; sequence diagrams also get dashed lifelines.
+  Latin), for every diagram family; sequence diagrams also get dashed lifelines.
 - `render_svg_with_options(scene, node_styles, opts)`, `render_scene(scene, opts)`,
   `diagram_node_styles(d)`, `parse_with_limits(src, limits)`, `check_limits(d, limits)`.
 
@@ -126,6 +147,24 @@ Class relations map to `start_arrow` / `end_arrow` `triangle` (`<|--`, `..|>`), 
 - `src/theme.pion` — `RenderTheme` / `RenderOptions` / `ParseLimits`, UTF-8 text measurement, colour whitelist
 - `wasm_smoke/` — Wasm32 compilation verification target
 - `bench/` — Head-to-head benchmarks vs official Node.js `mermaid` + `@dagrejs/dagre` and vs Rust `merman` (`run_merman_bench.sh`)
+
+## Verification (v0.5.0)
+
+Phase 1 verification uses compiler revision `974cc451558060e28affaa6d83adeececbb50a2f` on Native and Wasm32. The smoke program emits the full
+SVG for all 21 diagram kinds. Native dev, Native release, Wasm32 dev, and Wasm32 release can
+be compared by SHA-256. The native thread smoke renders the namespace regression and all six
+new diagram kinds concurrently on eight threads.
+
+```sh
+pionc test --json packages/mermaid
+pionc test --target wasm32 --json packages/mermaid
+BASE_REF=06c15528 sh packages/mermaid/bench/run_merman_bench.sh
+```
+
+The benchmark checks AST counts, finite geometry, closed SVG and safe Pion paints for 65 Merman
+fixtures before timing. It includes both restored namespace cases and all six additional
+diagram kinds. `BASE_REF` also runs the 57-fixture legacy workload against that revision. See
+[BENCHMARKS.md](../../BENCHMARKS.md#mermaid) for measurements.
 
 ## Verification (v0.4.0)
 

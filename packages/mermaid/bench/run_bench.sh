@@ -3,9 +3,11 @@ set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 BENCH_DIR="$ROOT_DIR/packages/mermaid/bench"
-DATA_DIR="/tmp/mermaid-bench-data"
-BIN_DIR="/tmp/mermaid-bench-bin"
-NODE_DIR="${MERMAID_BENCH_NODE_DIR:-/tmp/mermaid-bench-node}"
+OUT=${OUT:-$(mktemp -d "${TMPDIR:-/tmp}/mermaid-bench.XXXXXXXX")}
+DATA_DIR="$OUT/data"
+BIN_DIR="$OUT/bin"
+NODE_DIR="${MERMAID_BENCH_NODE_DIR:?set to the directory containing the Node reference dependencies}"
+PIONC=${PIONC:-pionc}
 PARSE_ITERS="${PARSE_ITERS:-50}"
 LAYOUT_ITERS="${LAYOUT_ITERS:-20}"
 mkdir -p "$DATA_DIR" "$BIN_DIR"
@@ -20,8 +22,8 @@ PARSE_STEADY_BYTES=$((PARSE_BYTES * PARSE_ITERS))
 LAYOUT_STEADY_BYTES=$((LAYOUT_BYTES * LAYOUT_ITERS))
 
 echo "==> Building Pion Native (--release) benchmark binaries into $BIN_DIR"
-pionc build --release "$BENCH_DIR/bench_parse" -o "$BIN_DIR/bench_parse"
-pionc build --release "$BENCH_DIR/bench_layout" -o "$BIN_DIR/bench_layout"
+"$PIONC" build --release "$BENCH_DIR/bench_parse" -o "$BIN_DIR/bench_parse"
+"$PIONC" build --release "$BENCH_DIR/bench_layout" -o "$BIN_DIR/bench_layout"
 
 echo ""
 echo "==> Benchmark 1A (Steady-State, --iters $PARSE_ITERS): Parse + Canonical Topology JSON"
