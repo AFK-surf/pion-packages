@@ -27,6 +27,34 @@ Zero-`World`, Wasm32-compatible application self-update core.
 - `json = { std = true }` (the standard library's `std/json`)
 - `semver`
 
+## 0.3.5
+
+`suffix_array` follows Yuta Mori's sais 2.4.1 layout. The scans keep each suffix's S/L type in the sign
+of its suffix-array entry. They read only the neighbouring bytes `T[j - 1]` and `T[j]` and keep the
+current bucket cursor in a local. The bytes level and the reduced levels are separate functions with
+no per-symbol branch on the level kind. The `n / 8`-byte type bit set is gone. A reduced level puts its
+bucket arrays in the suffix array's free space when they fit. The result is the same suffix array: a
+string has exactly one. `sais_diff_test.pion` keeps the 0.3.4 construction and compares every entry on
+random, periodic, monotone, two-symbol and repeat-heavy strings of 0 to 1 MiB. On a 120 MiB synthetic
+input, sorting alone ran 2.63× faster on a 2-vCPU Xeon VM. Peak RSS fell from 644.12 to 601.88 MiB.
+Patches are byte-identical to 0.3.4 (see [`BENCHMARKS.md`](../../BENCHMARKS.md#updater-v035-sa-is-without-type-bits-and-a-caller-side-compressor)).
+
+`encode_verified_delta_bytes_with_compressor(old, new_data, compress_chunks, ...)` takes the same
+arguments as `encode_verified_delta_bytes` plus a compressor. The encoder calls
+`compress_chunks(produce, level)` once on its own thread. `produce(emit)` runs the search and hands each
+raw `chunk_size` piece of the record stream to `emit` as a `Bytes` nothing else holds. `emit` returns
+`false` to stop early. `compress_chunks` returns `(raw_len, flate::deflate_compress(chunk, level))` per
+chunk in order. With that, the patch is byte-identical to `encode_verified_delta_bytes`. A native
+caller can deflate on a worker thread fed by a bounded `Channel[ImmBytes]` while `produce` runs (the
+package's `thread_smoke` does this). The old digest, the literal fallback, the container and the full
+replay stay inside the encoder. `produce` runs once; a second call emits nothing and fails the encode.
+The chunk count and every `raw_len` must match what was emitted, also when the record stream is over
+budget and the encoder falls back to one literal record (it then discards the caller's chunks). Otherwise
+the replay checks the decompressed record stream against the SHA-256 of the chunks as `produce` handed
+them out, before `emit` saw them. A compressor that skips `produce`, drops, reorders or alters a chunk
+(even a byte the replay would ignore), or reports a wrong length, gets `Err`. The package itself still spawns no threads and takes no `World`.
+The search's suffix array is freed before the replay, as in 0.3.4.
+
 ## 0.3.4
 
 Publishers can use `encode_verified_delta_bytes` with the same arguments as `encode_delta_bytes`
@@ -83,8 +111,8 @@ are 3.43 MiB (0.2.0 at the same chunks: 94.83 MiB, 27.65×; the reference with z
 (0.2.0: 39.25 MiB, 31.07×), see
 [`BENCHMARKS.md`](../../BENCHMARKS.md#updater-v030-sa-is--bsdiff-delta-encoder).
 
-Memory: the suffix array is 4 bytes per old byte sorted (plus 1/8 byte of type bits and, at the first
-recursion level, one `Int` per distinct LMS name). The whole old bytes are sorted in place; when only the
+Memory: the suffix array is 4 bytes per old byte sorted (since 0.3.5 with no type bits beside it; a
+recursion level whose alphabet does not fit in the array's free space allocates its bucket array). The whole old bytes are sorted in place; when only the
 part outside the runs is sorted, that part is first copied out (at most the old size, usually far less).
 At most `MAX_SUFFIX_ARRAY` (536,000,000) bytes are sorted, which keeps the array under the runtime's 2 GiB
 allocation limit; past it `encode_delta_bytes` returns `DeltaLimitExceeded`. Pass

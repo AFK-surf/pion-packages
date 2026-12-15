@@ -5631,6 +5631,60 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41, self-
 
 Notes: `dmath::parse_double` (`0.04x`) trails glibc `strtod` due to its pure-Pion big-integer fallback path, and `dmath` transcendental math (`0.37x` vs C `libm -O2`) trades throughput for cross-platform bit-exact Native/Wasm32 determinism.
 
+## Updater v0.3.5 (SA-IS without type bits and a caller-side compressor)
+
+Google Colab T4 VMs: Linux x86-64, 2 vCPUs (Xeon @ 2.00 GHz). Pion `974cc451`
+release. Both drivers read the inputs inside the process; the encode driver also writes the patch. Each
+driver is built once against 0.3.4 and once against 0.3.5, with identical local dependencies. The timer
+is the process wall time. CPU is user plus system time. Peak RSS is the process's maximum resident set.
+One warmup, then rounds that alternate the arm order (ABBA). Every number below is recomputed from the
+raw JSON lines of the runs.
+
+Input (not in the tree): a deterministic 120 MiB synthetic build. *old* is 125,829,120 B of code-like
+blocks drawn from a 6,000-block vocabulary, each copy with up to 3 point mutations. *new* is
+126,143,693 B: 4-byte displacements shifted in 6% of the 4 KiB pages, a 1.2 MiB region regenerated,
+0.8 MiB inserted, 0.5 MiB deleted and 300 8-byte edits.
+
+**`suffix_array(old)`** (one VM, two runs, 1 warmup per arm in each: 8 measured rounds of 0.3.4 and 9 of
+0.3.5; the first run's time limit cut its round 5 of 0.3.4).
+Both versions produce the same array (order hash `7878114851462481426`).
+
+| Version | Median (ms) | Min (ms) | P95 (ms) | CPU median (ms) | Peak RSS (MiB) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.3.4 | 74894.1 | 73652.0 | 77562.2 | 74339.0 | 644.12 | 1.00× |
+| 0.3.5 | 28435.1 | 28077.3 | 29628.6 | 28235.2 | 601.88 | 2.63× |
+
+**`encode_verified_delta_bytes(old, new, chunk_size=DELTA_CHUNK)`**, 1 MiB chunks, level 6, 9 rounds. The
+third arm calls `encode_verified_delta_bytes_with_compressor` with deflate on a second thread (a
+4-deep `Channel[ImmBytes]`, as in the package's `thread_smoke`). All 60 runs of both tables (warmups included)
+wrote the same 2,408,500 B patch (SHA-256 `795ef8bb7a6d6e7142a116a88c54fd68d8070d21ffbcca5d68c2466bacb5c038`).
+The first table is unpinned. In the second, the serial arms are pinned to CPU 0 and the threaded arm to
+CPUs 0 and 1.
+
+| Arm (unpinned) | Median (ms) | Min (ms) | P95 (ms) | CPU median (ms) | Peak RSS (MiB) | Paired speedup (median) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.3.4 | 7264.3 | 6188.4 | 7454.3 | 7133.9 | 375.51 | 1.00× |
+| 0.3.5 serial | 5733.8 | 5437.8 | 6495.5 | 5671.4 | 373.78 | 1.28× |
+| 0.3.5, deflate on a thread | 5829.4 | 5385.2 | 6583.5 | 6416.4 | 378.70 | 1.18× |
+
+| Arm (pinned) | Median (ms) | Min (ms) | P95 (ms) | CPU median (ms) | Peak RSS (MiB) | Paired speedup (median) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.3.4 | 7177.4 | 6283.6 | 7575.2 | 7114.2 | 375.42 | 1.00× |
+| 0.3.5 serial | 6448.3 | 5486.3 | 6757.4 | 6347.2 | 373.79 | 1.10× |
+| 0.3.5, deflate on a thread | 6046.1 | 5516.4 | 6703.2 | 6615.5 | 378.67 | 1.14× |
+
+- Paired speedup is the median over rounds of 0.3.4's wall time divided by the arm's wall time in the
+  same round.
+- Run times on these VMs alternate between two levels about 1 s apart from one process to the next,
+  independent of version. The paired ratios therefore span 0.94× to 1.37× for the serial arm.
+- The encode gain is smaller than the sorting gain: the same-block pass leaves only part of *old* to sort
+  on this input.
+- On these 2-vCPU VMs the threaded arm's median CPU time is 0.27 to 0.74 s above the serial arm's, and its
+  median wall time is 0.10 s higher (unpinned) and 0.40 s lower (pinned). This input shows no reliable
+  gain from the thread on these VMs.
+- Peak RSS against 0.3.4: 0.3.5 serial is 1.73 MiB lower unpinned (1.63 MiB pinned); the threaded arm is
+  3.18 MiB higher unpinned (3.25 MiB pinned), for the chunks in flight.
+
 ## Updater v0.3.4 (verified delta encoding)
 
 Linux x86-64, Xeon 2.00 GHz, one pinned CPU, Pion `7f48b0a8e9` release, identical local
