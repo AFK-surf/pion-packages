@@ -6669,6 +6669,33 @@ Pion is behind on all three, with about a third of Rust's peak RSS on `endpoint`
 - `demux`: the classifier and the benchmark's dispatch read bytes one at a time with bounds checks and call `classify` out of line; Rust compiles the six-byte magic and the 8-byte keys to single loads. 26 ns per datagram is about 0.5% of the per-packet QUIC cost above.
 - `mesh`: was about 8x behind (a run on a busy host) before two fixes in this release: `CircuitRouter::expire` (run on every frame) now returns at once until the earliest timed entry is due, and the hot paths compare and key the 32-byte node ids by their four words (a `Key32` compared with `==` or used as a map key boxes a copy). The remaining gap is allocation of paths and messages per frame.
 
+## QUIC v0.3.13
+
+A is `bb612e91`. B pairs quic 0.3.13 with iroh_endpoint 0.3.6. Both used
+Pion `d73fd5ed` on one Linux x86-64 Xeon VM with one warmup and nine
+interleaved rounds. Ratios divide elapsed times.
+DATAGRAM and 200 handshakes took 0.09% and 0.18% longer. The other five
+medians fell. A separate 21-round DATAGRAM check measured a 0.23% increase.
+
+Bulk sends 64 MiB at each UDP payload limit. Datagram echoes 50,000
+messages of 1,000 bytes. Handshake opens and closes 200 or 1,000 connections.
+Varint encodes and decodes four million values. Packets seals and opens
+200,000 packets of 1,191 bytes. The last two use Go 1.24.6 with quic-go
+v0.54.1 and Go cryptography as references. The others use Rust.
+Rates are MB/s for byte workloads and ns/op for handshakes and varints.
+
+| Workload | A ms | B ms | Δ ms (%) | Ref ms | Ref / B | Paired ref / B [min, P95] |
+|---|---:|---:|---:|---:|---:|---:|
+| bulk_1200 | 168.343 | 167.270 | -1.073 (-0.64%) | 169.737 | 1.01475 | 1.01139 [0.96495, 1.04536] |
+| bulk_1452 | 157.321 | 155.211 | -2.110 (-1.34%) | 150.907 | 0.97227 | 0.97528 [0.94983, 0.98916] |
+| datagram | 205.248 | 205.431 | +0.184 (+0.09%) | 240.196 | 1.16923 | 1.16939 [1.14618, 1.17712] |
+| handshake_1000 | 519.830 | 518.186 | -1.644 (-0.32%) | 629.205 | 1.21425 | 1.21301 [1.20809, 1.22140] |
+| handshake_200 | 105.768 | 105.954 | +0.186 (+0.18%) | 128.289 | 1.21080 | 1.21083 [1.20585, 1.22607] |
+| packets | 457.042 | 453.148 | -3.894 (-0.85%) | 280.180 | 0.61830 | 0.62025 [0.61228, 0.62493] |
+| varint | 201.957 | 198.545 | -3.412 (-1.69%) | 122.244 | 0.61570 | 0.61435 [0.60719, 0.61888] |
+
+[Full measurements and stdout hashes](packages/quic/BENCHMARKS.md)
+
 ## QUIC v0.3.12
 
 On Linux x86-64 with Pion `d73fd5ed`, median 64 MiB endpoint time fell
@@ -6935,6 +6962,34 @@ The `blake3_derive_key` row is where the change shows: 3.63x the calls per secon
 and 5 RC operations per call instead of 24 and 44. `mesh 2000` did not get faster: at A, its 2,000
 rounds call `blake3_derive_key` 490 times in total, so `wipe` was a negligible share of that run;
 the paired median is -0.16%, inside the spread of the series.
+
+## iroh_endpoint v0.3.6
+
+A is `bb612e91`. B pairs quic 0.3.13 with iroh_endpoint 0.3.6. Both used
+Pion `d73fd5ed` on one Linux x86-64 Xeon VM with one warmup and nine
+interleaved rounds. Ratios divide elapsed times.
+Single-path 64 MiB finished ahead of Rust in all nine rounds. At 32 MiB
+it took 1.207 ms longer by median. Multipath 64 MiB took 35.684 ms longer
+than the single-path Rust reference. All three immediate-driver medians fell.
+
+The transfer sends 32 or 64 MiB each way plus 20,000 datagrams of
+1,000 bytes. Pion establishes a relay connection and migrates to UDP.
+The default keeps multipath enabled. The single-path variant disables it.
+Rust uses one path and models migration by changing the address.
+The batch driver uses `drain_outputs`, `ingest_udp_owned` and `flush`.
+The compatibility driver uses `poll_output` and borrowed `handle_udp` on
+both revisions. Each driver has a separate Rust measurement. Rates are MB/s.
+
+| Workload | A ms | B ms | Δ ms (%) | Ref ms | Ref / B | Paired ref / B [min, P95] |
+|---|---:|---:|---:|---:|---:|---:|
+| endpoint_64m | 443.645 | 425.513 | -18.132 (-4.09%) | 389.829 | 0.91614 | 0.91622 [0.89761, 0.95486] |
+| endpoint_64m_compat | 627.667 | 613.137 | -14.530 (-2.31%) | 384.371 | 0.62689 | 0.62870 [0.62214, 0.63628] |
+| endpoint_single_32m | 230.867 | 222.677 | -8.191 (-3.55%) | 221.470 | 0.99458 | 0.99659 [0.97871, 1.01638] |
+| endpoint_single_32m_compat | 307.264 | 302.949 | -4.315 (-1.40%) | 219.623 | 0.72495 | 0.72374 [0.70922, 0.73898] |
+| endpoint_single_64m | 403.473 | 387.426 | -16.048 (-3.98%) | 390.689 | 1.00842 | 1.01335 [1.00112, 1.02450] |
+| endpoint_single_64m_compat | 535.997 | 527.492 | -8.506 (-1.59%) | 387.190 | 0.73402 | 0.73523 [0.71992, 0.74526] |
+
+[Full measurements and stdout hashes](packages/iroh_endpoint/BENCHMARKS.md)
 
 ## `iroh_endpoint` v0.3.5
 
