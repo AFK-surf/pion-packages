@@ -5722,6 +5722,48 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41, self-
 
 Notes: `dmath::parse_double` (`0.04x`) trails glibc `strtod` due to its pure-Pion big-integer fallback path, and `dmath` transcendental math (`0.37x` vs C `libm -O2`) trades throughput for cross-platform bit-exact Native/Wasm32 determinism.
 
+## flate v0.1.6 + updater v0.3.6
+
+Linux x86-64, 2 vCPUs, Intel Xeon 2.00 GHz, Pion `974cc451`, Node.js 22.23.5.
+A is `920e1459` with the same benchmark driver as B. B uses the bounded raw
+DEFLATE API and the new replay loops. Each comparison used
+`scripts/bench_compare.py`, one warmup per binary, nine rounds alternating
+AB/BA, and exact stdout SHA-256 agreement across all runs. Times include
+startup, input construction and verification. MB/s counts reconstructed
+bytes in decimal MB. RSS is the largest sample in decimal MB.
+
+| Workload | Build | Median ms | Min ms | P95 ms | MB/s | Peak RSS MB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| delta, 50 × 256 KiB | A | 138.18 | 136.29 | 140.88 | 94.86 | 4.75 |
+| | B | 109.07 | 103.20 | 116.20 | 120.17 | 4.62 |
+| large, 4 × 32 MiB | A | 1998.27 | 1956.03 | 2606.63 | 67.17 | 108.24 |
+| | B | 1621.30 | 1597.82 | 2464.89 | 82.78 | 105.79 |
+| manifest, 1000 verifications | A | 322.25 | 315.17 | 342.06 | — | 2.23 |
+| | B | 321.90 | 315.43 | 336.93 | — | 2.10 |
+| delta, separate Node comparison | Node | 331.36 | 200.89 | 361.96 | 39.56 | 84.91 |
+| | B | 168.30 | 104.99 | 176.43 | 77.88 | 4.61 |
+| manifest, separate Node comparison | Node | 187.95 | 181.91 | 345.79 | — | 53.99 |
+| | B | 342.80 | 313.06 | 619.40 | — | 2.23 |
+
+| Time ratio | Ratio of medians | Median of paired ratios [min, P95] |
+| --- | ---: | ---: |
+| delta A/B | 1.267× | 1.282× [1.172, 1.319] |
+| large A/B | 1.233× | 1.213× [0.894, 1.627] |
+| manifest A/B | 1.001× | 1.004× [0.934, 1.057] |
+| delta Node/B | 1.969× | 2.028× [1.422, 2.125] |
+| manifest Node/B | 0.548× | 0.558× [0.373, 0.583] |
+
+The Node comparison uses its own paired B samples because timing varied
+across runs. Node uses OpenSSL and zlib through `node:crypto` and `node:zlib`
+and implements the benchmark's single-record delta. It remains faster on
+manifest verification. The large workload has a separate control chunk,
+30 sparse 1 MiB difference chunks and two 1 MiB literal chunks. It checks
+the old digest and an independently constructed target digest on every
+replay. One or more large rounds favored A. In separate allocation profiles
+of the large driver, backing allocations fell from 546.00 to 338.14 MB,
+managed allocations from 275.40 to 65.51 KB and RC operations from
+20,357 to 7,869. The manifest allocation and RC totals were unchanged.
+
 ## Updater v0.3.5 (SA-IS without type bits and a caller-side compressor)
 
 Google Colab T4 VMs: Linux x86-64, 2 vCPUs (Xeon @ 2.00 GHz). Pion `974cc451`

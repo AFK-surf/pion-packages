@@ -28,6 +28,15 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no C/FFI bindin
   - **IEEE CRC-32**: Single flat `4096`-entry (`16 × 256`) `FixedArray[UInt]` Slice-by-16 lookup table (zero multi-table pointer spills) — `crc32`, `crc32_update`, `crc32_update_slice`, and streaming `Crc32`.
   - **Adler-32**: `NMAX = 5552` deferred modulo with low-register-pressure 8-byte (2×4-byte) unrolled inner loop — `adler32`, `adler32_update`, `adler32_update_slice`, and streaming `Adler32`.
 
+## Bounded raw streams in 0.1.6
+
+`ctx.deflate_decompress_slice_with_limit_consumed(data, start, len, max_output_bytes)`
+decodes one stream inside the specified byte range without copying the input.
+The returned count starts at zero relative to `start`. Require `used == len`
+for an exact frame. A zero limit means unlimited. The optional
+`expected_bytes` hint affects initial capacity only. Always validate the
+returned length separately when the frame specifies one.
+
 ## Output Limits & Memory Model
 
 All compression and decompression entry points are **one-shot (`Bytes -> Bytes`)**:
@@ -78,7 +87,7 @@ let gout = match gz {
 
 Every check below is reproducible with `sh packages/flate/audit/run_audit.sh all`:
 
-- **Unit & Red-Team Compliance Suite**: **21 / 21 passing** (`pionc test --json packages/flate`) + **11 / 11 passing** (`pionc test --json packages/flate/audit`, including all 4 `redteam_*` compliance guards and 7 `control_*` regression guards).
+- **Unit & Red-Team Compliance Suite**: **34 / 34 passing** (`pionc test --json packages/flate`) + **11 / 11 passing** (`pionc test --json packages/flate/audit`, including all 4 `redteam_*` compliance guards and 7 `control_*` regression guards).
 - **Differential RFC Edge Vectors (`difftest.py vectors`)**: **81 / 81** vectors pass across 5 decoders (Pion Native, Pion Wasm32, Go `compress/*`, Rust `flate2/miniz_oxide`, CPython `zlib`), with **0** Native vs Wasm32 mismatches.
 - **Compressor Interoperability (`difftest.py compress`)**: **100 / 100** streams (10 pathological & real corpora × levels `0..9`, including Fibonacci-frequency literals forcing 15-bit Package-Merge clamping) decode byte-identically across Pion, Go, Rust `miniz_oxide`, and CPython `zlib`.
 - **Differential Mutation Fuzz (`difftest.py fuzz`)**: **24,000** mutated raw/zlib/gzip cases with **0** crashes/hangs, **0** Native vs Wasm32 diffs, and **0** disagreements vs unanimous `(Go, Rust, Python)`.
