@@ -41,6 +41,8 @@ fn subset_text(font : Bytes) -> Result[font_subset::SubsetResult, font_subset::S
   use their default instance. TTC and CFF2 inputs return `UnsupportedFormat`.
   Type 2 indices dependent on `random` return `UnsupportedFormat`.
 
+The 22 tests pass on Native and Wasm32.
+
 ```sh
 pionc test packages/font_subset
 pionc test --target wasm32 packages/font_subset
@@ -48,3 +50,9 @@ pionc test --target wasm32 packages/font_subset
 
 The benchmark and independent outline comparison are documented in
 [bench/README.md](bench/README.md).
+
+## Bare CFF1 for PDF
+
+`check_embedding` validates the SFNT directory, outline container and embedding permissions. Pass `subset=false` to allow embedding a font whose license requires the full font program.
+
+`cff_cid_program(font_bytes, [0, 4, 7, 4], "ExampleFont")` writes a bare Adobe-Identity CFF1 program for PDF `CIDFontType0C`. The array indexes specify CIDs, beginning at .notdef, and repeated GIDs allow distinct CIDs to share one outline. It rekeys both name-keyed and CID-keyed inputs, retaining Font DICTs and subroutine bias and flattening legacy `seac` composites into ordinary Type 2 outlines. `subset=false` retains all original glyphs and subroutines.

@@ -2,7 +2,7 @@
 
 A pure Pion, zero-`World`, zero-`extern "C"` PDF 1.4 document builder and structural validator, backed by `packages/flate` for RFC 1950 `/FlateDecode`.
 
-Safe to use from several native threads: the only state shared between documents are the two mutex-protected counters for `ImageId` ownership tags (`1..=32766`, cycling) and 64-bit monotonic `OutlineId` document IDs (`packages/pdf/thread_smoke` runs 8 threads in CI).
+Safe to use from several native threads: the only state shared between documents are the two mutex-protected counters for `ImageId` ownership tags (`1..=32766`, cycling) and 64-bit monotonic document IDs shared by `FontId` and `OutlineId` (`packages/pdf/thread_smoke` runs 8 threads in CI).
 
 ## Features
 
@@ -15,6 +15,7 @@ Safe to use from several native threads: the only state shared between documents
   - Document metadata (`/Info`: Title, Author, Subject, Keywords, Creator, Producer) with ISO 32000-1 §7.9.2.2 text string encoding (ASCII literal strings with strict `escape_pdf_string`, non-ASCII encoded as UTF-16BE with `FE FF` BOM).
   - Exact 10-digit byte-offset `xref` table, `/Root`, `/Size`, `startxref`, and `%%EOF` emitted via an overflow-safe budgeted `ByteBuf` with zero-allocation ASCII integer/fixed-point formatters (no scientific notation, exact integer parts up to `1e14`, up to 12 fractional digits for small-scale transforms).
   - **Text**: All 14 PDF Standard Type 1 fonts (`Helvetica`, `Helvetica-Bold`, `Times-Roman`, `Courier`, `Symbol`, `ZapfDingbats`, etc.) emitted on demand; Latin text fonts transcode UTF-8 to `/WinAnsiEncoding` (cp1252).
+  - **Embedded fonts**: single-face TrueType (`CIDFontType2`, `FontFile2`) and OpenType CFF1 (`CIDFontType0`, bare `CIDFontType0C`), with deterministic document-wide subsetting, `Identity-H`, compact `/W`, and a UTF-16BE `/ToUnicode` CMap. A TrueType CID map stream preserves distinct Unicode scalars that share an outline.
   - **2D Vector Graphics**: `save`/`restore` (with `q`/`Q` balance & underflow checking), `concat_matrix` (singular-matrix guard), `set_fill_rgb`/`set_stroke_rgb`/`set_fill_gray`/`set_stroke_gray`, `set_line_width`/`set_line_cap`/`set_line_join`/`set_miter_limit`/`set_dash` (operand-range validated), `move_to`/`line_to`/`cubic_to`/`rect`/`close_path`, `fill`/`fill_even_odd`/`stroke`/`close_and_stroke`/`fill_and_stroke`/`clip`/`clip_even_odd`.
   - **Images**: `add_rgb_image`, `add_rgba_image` (`AlphaMode::BlendWhite` division-free white-paper compositing or `AlphaMode::SoftMask` `/SMask` `DeviceGray` transparency), `add_jpeg_image` (zero-recompression `/DCTDecode` passthrough with full SOF0–SOF15 dimension/component validation and Adobe APP14 CMYK `/Decode [1 0 1 0 1 0 1 0]` inversion), per-document `ImageId` ownership tags, O(1) resource deduplication, plus convenience `encode_pdf_pages` / `encode_pdf_pages_with_compression` / `encode_pdf_pages_sized` / `encode_pdf_pages_sized_with_compression`.
   - **Hyperlink Annotations (`/Annots`, ISO 32000-1 §12.5.6.5)**: `Page::add_link_uri(x, y, width, height, uri)` (`/Type /Annot /Subtype /Link /Rect [...] /Border [0 0 0] /A <</Type /Action /S /URI /URI (...)>>`) and `Page::add_link_page(x, y, width, height, target_page, dest_y~)` (`/Dest [page 0 R /XYZ null y null]` or `/Fit`). Snapshotted immutably at `PdfDoc::add_page`, strictly validates finite/positive rectangles, URI length/control-character rejection & literal escaping, and rejects out-of-bounds `target_page` at `encode()`. Pages without links emit no `/Annots` (zero regression).
@@ -44,15 +45,37 @@ let _ = doc.add_page(page)
 let bytes = doc.encode()
 ```
 
+## Embedded text
+
+```pion
+import "pdf"
+
+fn typeset(font_bytes : Bytes, line : String) -> Result[Bytes, pdf::PdfError] {
+  let doc = pdf::PdfDoc::new()
+  let font = doc.add_font(font_bytes)?
+  let page = pdf::Page::letter()
+  let width = doc.measure_text(font, 14.0, line)?
+  page.text_embedded((page.width() - width) / 2.0, 720.0, 14.0, font, line)
+  let _ = doc.add_page(page)?
+  doc.encode()
+}
+```
+
+`add_font` copies and validates the font data. It honors OS/2 embedding permissions by default and accepts `subset=false` for full embedding. A caller with separate licensing can explicitly set `check_fs_type=false`. `add_page` rejects a foreign handle and freezes the exact draw order, including intermixed standard text, image and vector operations.
+
+Text uses horizontal OpenType cmap advances, without shaping, kerning, color glyph rendering or variation selection. Supply a single-face SFNT with TrueType or CFF1 outlines. Missing glyphs display .notdef and retain their Unicode scalar in the extracted text. `measure_text` uses the same design units as the stored PDF widths. When no stem metric is available, the descriptor estimates `StemV` from the font weight class.
+
 ## Verification
 
-- **Unit & Spec Suite**: `sh scripts/verify.sh packages/pdf` — **15 / 15 passing** (`pdf` 15/15, backed by `flate` 20/20), 0 diagnostics, `pionc fmt --check` clean.
-- **Red-Team Security & Compliance Suite**: `packages/pdf/audit/redteam_test.pion` — **30 / 30 passing** (`p0` 1/1, `p1` 8/8, `p2` 12/12, `control` 9/9); hostile inputs (`v_length_wrap`, `v_xref_50m`, `v_quadratic_40k` in 6 ms, `bigtext 1100 MiB`, `r_bomb_2g`) all handled cleanly without panic, hang, or OOM.
-- **Four-Mode `wasm_smoke`** (`packages/pdf/wasm_smoke`): Native debug, Native `--release`, Wasm32 debug, and Wasm32 `--release` (covering URI/page links and CJK/Emoji outlines) all exit `0` with byte-identical stdout SHA-256 (`662efb3d7e050147...`).
-- **Concurrency & Thread Safety**: `packages/pdf/thread_smoke` (8 threads × 200 rounds with images, links, outlines, and cross-doc ownership checks) passes with `wrong=0`; `.pionsig` has 0 `@pion-mut-global`.
-- **Third-Party Parser Interop**: Generated navigation PDFs (URI links, internal `/XYZ` & `/Fit` links, multi-level CJK/Emoji/collapsed `/Outlines`) pass `qpdf 12.2.0 --check` with 0 warnings/errors and `pdfinfo` cleanly; all benchmark PDFs parse cleanly under Rust `lopdf 0.35.0`.
+- **Unit tests**: `pionc test packages/pdf` and `pionc test --target wasm32 packages/pdf` both pass 24 tests, including Folio extraction across TrueType, name-keyed CFF and CID-keyed CFF. The audit package passes 30 tests per target.
+- **Determinism and concurrency**: All four `wasm_smoke` modes produce stdout SHA-256 `5f8ce8935b1f47338c4fd6850419a391fc51dcb7a617e85147bf604db5d5b1de`. Eight native threads run 200 rounds each with `wrong=0`.
+- **Independent interoperability**: [verify_cidfont.py](bench/verify_cidfont.py) checks qpdf streams, Poppler text extraction and FontTools CFF outlines in subset and full embedding modes. It accepts a built `packages/pdf/bench/pion_bench` executable, and optional `--font FONT TEXT` pairs for installed fonts.
 
-## Benchmarks (`packages/pdf/bench/run_bench.sh`)
+## Benchmarks
+
+In the benchmark of candidate `83beaf0c`, the same 100-page Standard 14 report produced identical 94,831-byte PDFs with v0.2.0 and v0.3.0. Median runtime was 9.190 vs 9.310 ms (+1.3%). The 100-page TrueType subset ran in 6.598 ms, at 15,155 pages/s, and produced 39,664 B. The CFF1 subset ran in 5.917 ms, at 16,900 pages/s, and produced 36,154 B. [Full timing distributions, peak RSS and SHA-256](../../BENCHMARKS.md#pdf-v030).
+
+### Historical PDF 0.2.0 benchmarks (`packages/pdf/bench/run_bench.sh`)
 
 Measured on `Linux x86_64` (`AFK-surf/pion@974cc45155`) via `scripts/bench_compare.py` (`--warmup 1 --rounds 5`, strictly interleaved, mandatory stdout SHA-256 verification) against **Rust `pdf-writer 0.12.1` + `flate2 1.1` (`rust_backend`, `--release`)** (Peak RSS measured via `wait4` `ru_maxrss`):
 
