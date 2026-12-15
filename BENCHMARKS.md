@@ -730,6 +730,22 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 
 参考实现：Rust [`pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark)（`cargo build --release`，`opt-level = 3`，`lto = "thin"`，基准用 `0.13.6`）。`v0.2.1`（P49 性能优化）由 `AFK-surf/pion@a62689d5` 构建，`warmup=1`、`rounds=5`。详见 [`packages/markdown/README.md`](packages/markdown/README.md)。
 
+#### Markdown v0.5.0 · 数学和序列化
+
+Linux x86-64、AMD Ryzen 7 PRO 8845HS。Pion `974cc451558060e28affaa6d83adeececbb50a2f` release 与 Rust `1.100.0` release（`pulldown-cmark =0.13.6`，thin LTO）处理同一份 `16,009,895 B` 混合 GFM 与 TeX 语料。`sh packages/markdown/bench/run_bench.sh math` 使用 `scripts/bench_compare.py`，预热 1 轮、严格交替 5 轮，校验未经归一化的 stdout。共享主机上 Pion HTML 的尾延迟波动较大。
+
+| 工作负载 | 实现 | 中位数 (ms) | 最小值 (ms) | P95 (ms) | 吞吐 (MB/s) | 峰值 RSS (MiB) | 相对 Rust |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 解析数学并渲染 HTML | Rust | 271.798 | 248.249 | 310.306 | 58.90 | 150.06 | 1.00× |
+| 解析数学并渲染 HTML | Pion | 410.095 | 381.895 | 715.228 | 39.04 | 226.22 | 0.66× |
+| 解析数学并序列化 Markdown | Pion | 577.399 | 454.603 | 682.486 | 27.73 | 197.45 | — |
+
+- HTML 输出 `33,492,192 B`，两边逐字节一致。SHA-256 `bebdf574a6c475a8323569b13e163b0eb289148ca935e4fc1b444fbac224ed20`。
+- Markdown 输出 `15,980,447 B`，各轮逐字节一致。SHA-256 `c67a9a09940d19bd7f595c8f0a78d12551582182c59cc637d06cd132ec270729`。
+- 独立的 `markdown/to_markdown_doc` 微基准先解析 `52,430 B` 文档，再对同一个 AST 计时。5 个样本的中位数为 `0.461 ms`，最小值 `0.414 ms`，P95 `0.517 ms`，按源文档大小折算 `113.68 MB/s`。
+
+#### 历史基准
+
 **1. CommonMark 0.31.2 `spec.txt` × 12（`2,458,295 B` 输入 → `2,690,436 B` HTML）**
 
 | Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |

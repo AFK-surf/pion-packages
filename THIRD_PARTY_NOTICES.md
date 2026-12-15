@@ -44,7 +44,7 @@ text is provided in [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt).
 - **Copyright**: Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors
 - **License**: MIT (full text in `LICENSE`)
 
-### pulldown-cmark (`packages/markdown/src/entities.pion`, `packages/markdown/gfm_test.pion` `smart_punct_test_*`, and parser/entity references)
+### pulldown-cmark (`packages/markdown/src/entities.pion`, `packages/markdown/gfm_test.pion` `smart_punct_test_*`, `packages/markdown/pulldown_math_test.pion`, and parser/entity references)
 - **Upstream**: `pulldown-cmark/pulldown-cmark` (<https://github.com/pulldown-cmark/pulldown-cmark>)
 - **Copyright**: Copyright 2015 Google Inc. / pulldown-cmark contributors
 - **License**: MIT (full text in `LICENSE`)
