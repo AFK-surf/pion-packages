@@ -46,7 +46,7 @@ let bytes = doc.encode()
 
 ## Verification
 
-- **Unit & Spec Suite**: `sh scripts/verify.sh packages/pdf` — **14 / 14 passing** (`pdf` 14/14, backed by `flate` 20/20), 0 diagnostics, `pionc fmt --check` clean.
+- **Unit & Spec Suite**: `sh scripts/verify.sh packages/pdf` — **15 / 15 passing** (`pdf` 15/15, backed by `flate` 20/20), 0 diagnostics, `pionc fmt --check` clean.
 - **Red-Team Security & Compliance Suite**: `packages/pdf/audit/redteam_test.pion` — **30 / 30 passing** (`p0` 1/1, `p1` 8/8, `p2` 12/12, `control` 9/9); hostile inputs (`v_length_wrap`, `v_xref_50m`, `v_quadratic_40k` in 6 ms, `bigtext 1100 MiB`, `r_bomb_2g`) all handled cleanly without panic, hang, or OOM.
 - **Four-Mode `wasm_smoke`** (`packages/pdf/wasm_smoke`): Native debug, Native `--release`, Wasm32 debug, and Wasm32 `--release` (covering URI/page links and CJK/Emoji outlines) all exit `0` with byte-identical stdout SHA-256 (`662efb3d7e050147...`).
 - **Concurrency & Thread Safety**: `packages/pdf/thread_smoke` (8 threads × 200 rounds with images, links, outlines, and cross-doc ownership checks) passes with `wrong=0`; `.pionsig` has 0 `@pion-mut-global`.
@@ -66,4 +66,4 @@ Measured on `Linux x86_64` (`AFK-surf/pion@974cc45155`) via `scripts/bench_compa
 - **Phase breakdown (`audit/probe perf`, best of 5)**:
   - `report100`: `build_content_ms=1`, `encode_uncompressed_ms=0`, `encode_flate6_ms=8` — `packages/pdf` content building + PDF assembly is ~1 ms total; the remaining ~8 ms is per-page `flate::zlib_compress` (100× 3.5 KB streams in `packages/flate`).
   - `images10`: `rgba_to_white_rgb_ms=19`, `rle_encode_ms=10` (~1.44 GB/s), `flate_encode6_ms=77`, `full_flate_ms=96`, `full_uncompressed_ms=26`.
-- **Honest notes**: Zero-COW `FixedArray[Byte]` `ByteBuf` + zero-copy large-payload chunking + zero-allocation `write_int`/`write_num`/`write_pad10` + 4-byte unrolled ASCII escaping + single-pass fused scan+copy `rle_encode` deliver zero regression in v0.2.0 across all three workloads (`images_flate` **1.15×** vs Rust `--release`, `report100` **0.88×**, `images_rle` **0.82×**). Remaining gap vs Rust `--release` on `report100` (`0.88×`) is dominated by per-page `flate::zlib_compress`, and on `images_rle` (`0.82×`) by synthetic RGBA input generation and scalar QBE bounds-checked byte loops vs LLVM auto-vectorization.
+- **Honest notes**: Zero-COW `FixedArray[Byte]` `ByteBuf` + zero-copy large-payload chunking + zero-allocation `write_int`/`write_num`/`write_pad10` + 4-byte unrolled ASCII escaping + single-pass fused scan+copy `rle_encode` keep all three median latencies below the historical `v0.1.1` Linux record (`images_flate` **1.15×** vs Rust `--release`, `report100` **0.88×**, `images_rle` **0.82×**). Remaining gap vs Rust `--release` on `report100` (`0.88×`) is dominated by per-page `flate::zlib_compress`, and on `images_rle` (`0.82×`) by synthetic RGBA input generation and scalar QBE bounds-checked byte loops vs LLVM auto-vectorization.
