@@ -280,9 +280,9 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `hyphenation` | `bench100k` 批量断词（100k × 10，`opportunities_into`） | 10.28 MB（1M ops） | 144.435 ms | 487.704 ms (`rust_hyphenation`) | **3.38x** | 10.02 MiB | 9.06 MiB |
 | `hyphenation` | 全量去重词典（235,915 词 × 10，`opportunities_into`） | 22.57 MB（2.36M ops） | 457.358 ms | 1,154.906 ms (`rust_hyphenation`) | **2.53x** | 18.58 MiB | 15.56 MiB |
 | `hyphenation` | 词典文本建树（4,938 模式 + 1,441 例外 × 20） | 20 loads | 33.691 ms | 34.398 ms (`rust_from_text`) / 10.458 ms (`rust_bincode`) | **1.02x** (vs 文本建树) · 0.31x (vs 预编译 bincode) | 4.72 MiB | 4.48 / 2.23 MiB |
-| `pdf` | v0.1.1 100 页矢量 + 文本报表（`/FlateDecode`，Linux x86_64） | 100 pages | 14.45 ms (144.5 us/page) | **6.31 ms** (`rust_pdf_writer`) | 0.44x | 5.85 MiB | 5.85 MiB |
-| `pdf` | v0.1.1 10 页 800×600 RGBA 导出（`/FlateDecode`，14.4 MB RGB，Linux x86_64） | 14.4 MB | 125.09 ms (115.12 MB/s) | **101.48 ms** (`rust_pdf_writer`) | 0.81x | 23.54 MiB | **23.30 MiB** |
-| `pdf` | v0.1.1 10 页 800×600 RGBA 导出（`/RunLengthDecode`，14.4 MB RGB，Linux x86_64） | 14.4 MB | 72.89 ms (197.57 MB/s) | **54.75 ms** (`rust_pdf_writer`) | 0.75x | 44.10 MiB | **33.30 MiB** |
+| `pdf` | v0.2.0 100 页矢量 + 文本报表（`/FlateDecode`，Linux x86_64） | 100 pages | 11.23 ms (112.3 us/page) | **9.87 ms** (`rust_pdf_writer`) | 0.88x | 3.39 MiB | **2.96 MiB** |
+| `pdf` | v0.2.0 10 页 800×600 RGBA 导出（`/FlateDecode`，14.4 MB RGB，Linux x86_64） | 14.4 MB | **93.09 ms** (154.70 MB/s) | 106.73 ms (`rust_pdf_writer`) | **1.15x** | 23.57 MiB | **23.28 MiB** |
+| `pdf` | v0.2.0 10 页 800×600 RGBA 导出（`/RunLengthDecode`，14.4 MB RGB，Linux x86_64） | 14.4 MB | 61.61 ms (233.74 MB/s) | **50.70 ms** (`rust_pdf_writer`) | 0.82x | 44.02 MiB | **35.19 MiB** |
 | `fts` | v0.1.1 10,000 文档建索引 + 30 查询（多语言 + 代码语料，同机复测） | 620,254 B | **62.901 ms** | 115.457 ms (`sqlite_fts5_c`) / 196.164 ms (`sqlite_fts5_py`) | **1.84x** (vs C) · **3.12x** (vs Python) | 7.18 MiB | 7.16 / 17.59 MiB |
 | `fts` | v0.1.1 10,000 文档建索引 + 600 查询（30 × 20，同机复测） | 600 queries | **151.629 ms** | 920.315 ms (`sqlite_fts5_c`) / 1162.060 ms (`sqlite_fts5_py`) | **6.07x** (vs C) · **7.66x** (vs Python) | 7.20 MiB | 7.17 / 17.55 MiB |
 | `zip` | 全量解压 + CRC-32（200 个 JSON / 日志 / 源码文件） | 23,566,337 B | 51.997 ms | 43.306 ms (`go_zip`) / 29.660 ms (`rust_zip`) | 0.83x (vs Go) · 0.57x (vs Rust) | 6.23 MiB | 15.42 / 4.75 MiB |
@@ -2302,15 +2302,15 @@ _SHA-256: `bd519a5b90095c9523b1d7ca8d114f327f4b87d62b2eec8f11c1560c84c5ca6b`._
 
 ### pdf
 
-参考实现：Rust [`pdf-writer`](https://github.com/typst/pdf-writer) `0.12.1` + `flate2 1.1`（`rust_backend`, `--release`）。通过 `sh packages/pdf/bench/run_bench.sh` 在 `Darwin arm64` 上调用 `scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替采样，stdout SHA-256 逐字节一致，且全部产出 PDF 通过 Rust `lopdf 0.35.0` 第三方解析校验。详见 [`packages/pdf/README.md`](packages/pdf/README.md)。
+参考实现：Rust [`pdf-writer`](https://github.com/typst/pdf-writer) `0.12.1` + `flate2 1.1`（`rust_backend`, `--release`）。v0.2.0（新增 `/Annots` 超链接注释与 `/Outlines` 书签目录树，无链接/书签文档输出零回归）通过 `packages/pdf/bench/run_bench.sh` 在 `Linux x86_64`（`AFK-surf/pion@974cc45155`）上调用 `scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替采样，stdout SHA-256 逐字节一致，且全部产出 PDF 通过 Rust `lopdf 0.35.0` 与 `qpdf 12.2.0 --check`（0 warnings/errors）第三方解析校验。详见 [`packages/pdf/README.md`](packages/pdf/README.md)。
 
-| Workload | Pion Median | Rust `pdf-writer` Median | Pion Throughput / ns/op | Pion Peak RSS | Rust Peak RSS | Speedup vs Rust |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100-Page Vector + Text Report (`/FlateDecode`) | 22.71 ms | 14.57 ms | 227.1 us/page | **4.11 MiB** | 6.36 MiB | 0.64x |
-| 10-Page 800×600 RGBA Image Export (`/FlateDecode`, 14.4 MB RGB) | 75.77 ms | 74.52 ms | 190.06 MB/s | **24.62 MiB** | 27.61 MiB | 0.98x |
-| 10-Page 800×600 RGBA Image Export (`/RunLengthDecode`, 14.4 MB RGB) | 64.56 ms | 37.54 ms | 223.05 MB/s | 55.41 MiB | 38.20 MiB | 0.58x |
+| Workload | Pion v0.2.0 Median (Min / P95) | 历史 v0.1.1 记录 (Linux) | Rust `pdf-writer` Median (Min / P95) | Pion Throughput / ns/op | Pion Peak RSS | Rust Peak RSS | Speedup vs Rust |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100-Page Vector + Text Report (`/FlateDecode`) | 11.23 ms (10.04 / 13.05) | 14.45 ms (0.44x) | **9.87 ms** (7.24 / 25.49) | 112.3 us/page | 3.39 MiB | **2.96 MiB** | 0.88x |
+| 10-Page 800×600 RGBA Image Export (`/FlateDecode`, 14.4 MB RGB) | **93.09 ms** (92.68 / 100.11) | 125.09 ms (0.81x) | 106.73 ms (97.93 / 141.13) | 154.70 MB/s | 23.57 MiB | **23.28 MiB** | **1.15x** |
+| 10-Page 800×600 RGBA Image Export (`/RunLengthDecode`, 14.4 MB RGB) | 61.61 ms (59.84 / 73.55) | 72.89 ms (0.75x) | **50.70 ms** (48.90 / 65.62) | 233.74 MB/s | 44.02 MiB | **35.19 MiB** | 0.82x |
 
-红队：8 / 8 单测（复用 `flate` 20 / 20），`audit` 30 / 30（2 P0 + 9 P1 + 14 P2 清零，`v_quadratic_40k` 提速 2,380× 至 6 ms）。领先项：`images_flate` 与 Rust `--release` 基本持平（0.98x）且峰值 RSS 更低（24.62 vs 27.61 MiB）；`report100` 峰值 RSS 同样更低（4.11 vs 6.36 MiB），输出体积更小（93 KB vs 97 KB）。落后项：`report100` 为 0.64x（每流 `flate` 状态初始化占 22.7 ms 中约 11 ms）；`images_rle` 为 0.58x 且峰值 RSS 较高（55.41 vs 38.20 MiB，标量 PackBits 扫描与逐字节拷贝对比 LLVM 自动向量化 Rust）。
+验收：15 / 15 单测（复用 `flate` 20 / 20），`audit` 30 / 30，`wasm_smoke` 4 模式 SHA-256 一致，`thread_smoke` 8 线程 × 200 轮 `wrong=0`，`.pionsig` 0 个 `@pion-mut-global`。三项中位耗时均低于 `v0.1.1` 的 Linux 历史记录，`images_flate` 达 Rust `pdf-writer` 的 **1.15x**，`report100` 为 0.88x，`images_rle` 为 0.82x。
 
 ### fts
 
