@@ -2258,11 +2258,11 @@ _SHA-256: `bd519a5b90095c9523b1d7ca8d114f327f4b87d62b2eec8f11c1560c84c5ca6b`._
 
 参考实现：Rust [`pdf-writer`](https://github.com/typst/pdf-writer) `0.12.1` + `flate2 1.1`（`rust_backend`, `--release`）。v0.2.0（新增 `/Annots` 超链接注释与 `/Outlines` 书签目录树，无链接/书签文档输出零回归）通过 `packages/pdf/bench/run_bench.sh` 在 `Linux x86_64`（`AFK-surf/pion@974cc45155`）上调用 `scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替采样，stdout SHA-256 逐字节一致，且全部产出 PDF 通过 Rust `lopdf 0.35.0` 与 `qpdf 12.2.0 --check`（0 warnings/errors）第三方解析校验。详见 [`packages/pdf/README.md`](packages/pdf/README.md)。
 
-| Workload | Pion v0.2.0 Median | Rust `pdf-writer` Median | Pion Throughput / ns/op | Pion Peak RSS | Rust Peak RSS | Speedup vs Rust |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100-Page Vector + Text Report (`/FlateDecode`) | 11.23 ms | **9.87 ms** | 112.3 us/page | 3.39 MiB | **2.96 MiB** | 0.88x |
-| 10-Page 800×600 RGBA Image Export (`/FlateDecode`, 14.4 MB RGB) | **93.09 ms** | 106.73 ms | 154.70 MB/s | 23.57 MiB | **23.28 MiB** | **1.15x** |
-| 10-Page 800×600 RGBA Image Export (`/RunLengthDecode`, 14.4 MB RGB) | 61.61 ms | **50.70 ms** | 233.74 MB/s | 44.02 MiB | **35.19 MiB** | 0.82x |
+| Workload | Pion v0.2.0 Median (Min / P95) | Pion v0.1.1 (Linux) | Rust `pdf-writer` Median (Min / P95) | Pion Throughput / ns/op | Pion Peak RSS | Rust Peak RSS | Speedup vs Rust |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100-Page Vector + Text Report (`/FlateDecode`) | 11.23 ms (10.04 / 13.05) | 14.45 ms (0.44x) | **9.87 ms** (7.24 / 25.49) | 112.3 us/page | 3.39 MiB | **2.96 MiB** | 0.88x |
+| 10-Page 800×600 RGBA Image Export (`/FlateDecode`, 14.4 MB RGB) | **93.09 ms** (92.68 / 100.11) | 125.09 ms (0.81x) | 106.73 ms (97.93 / 141.13) | 154.70 MB/s | 23.57 MiB | **23.28 MiB** | **1.15x** |
+| 10-Page 800×600 RGBA Image Export (`/RunLengthDecode`, 14.4 MB RGB) | 61.61 ms (59.84 / 73.55) | 72.89 ms (0.75x) | **50.70 ms** (48.90 / 65.62) | 233.74 MB/s | 44.02 MiB | **35.19 MiB** | 0.82x |
 
 验收：14 / 14 单测（复用 `flate` 20 / 20），`audit` 30 / 30，`wasm_smoke` 4 模式 SHA-256 一致，`thread_smoke` 8 线程 × 200 轮 `wrong=0`，`.pionsig` 0 个 `@pion-mut-global`。原有文档生成性能零退化，`images_flate` 达 Rust `pdf-writer` 的 **1.15x**，`report100` 为 0.88x，`images_rle` 为 0.82x。
 
