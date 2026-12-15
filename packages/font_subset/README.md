@@ -1,0 +1,50 @@
+# font_subset
+
+A pure Pion subsetter for single-face TrueType SFNT and OpenType CFF1 fonts.
+It supports compact and preserved glyph IDs, Unicode cmap formats 4 and 12,
+and SFNT checksum regeneration. The library has zero runtime dependencies,
+uses no `World` capability, and works on Native and Wasm32.
+
+```pion
+import "font_subset"
+
+fn subset_text(font : Bytes) -> Result[font_subset::SubsetResult, font_subset::SubsetError] {
+  font_subset::subset_codepoints(font, [0x0041, 0x00E9, 0x6F22])
+}
+```
+
+- `subset_glyphs` accepts GIDs and reports out-of-range IDs. `subset_codepoints`
+  accepts Unicode scalar values and skips unmapped characters. Both retain
+  `.notdef` at GID 0 and close over outline dependencies.
+- `gid_map` lists retained original and output GIDs in ascending original GID
+  order. `glyph_count` counts every slot in the output font. Compact mode is
+  the default. `preserve_gids` keeps the original number of slots and leaves
+  omitted glyphs empty.
+- `keep_cmap` defaults to true. GID-based subsets keep Unicode mappings for
+  every retained glyph. Codepoint-based subsets keep the requested mappings.
+  Format 4 covers BMP mappings when they fit. Format 12 handles supplementary
+  mappings and large BMP subsets.
+- `check_fs_type` defaults to true. When an older font combines embedding
+  permissions, preview/print or editable embedding takes precedence over
+  restricted embedding. No-subsetting and bitmap-only flags still return
+  `EmbeddingRestricted`. Set it to false to override the check. The output
+  preserves the original embedding flags.
+- `SubsetLimits` controls input bytes, input glyph count, TrueType composite
+  nesting and CFF1 subroutine nesting. The implementation also bounds expanded
+  composite sizes and executed CharString operations.
+- TrueType subsets retain glyph hints, rebuild outline and metric tables and
+  reduce `post` to format 3. CFF1 subsets preserve CIDs in CID-keyed fonts and
+  SIDs in Name-keyed fonts. They prune the FDArray and subroutine programs
+  while keeping subroutine indices stable.
+- The output targets font embedding and direct Unicode glyph access. OpenType
+  shaping, color and variation tables are omitted. TrueType variable outlines
+  use their default instance. TTC and CFF2 inputs return `UnsupportedFormat`.
+  Type 2 indices dependent on `random` return `UnsupportedFormat`.
+
+```sh
+pionc test packages/font_subset
+pionc test --target wasm32 packages/font_subset
+```
+
+The benchmark and independent outline comparison are documented in
+[bench/README.md](bench/README.md).

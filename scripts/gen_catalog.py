@@ -250,6 +250,8 @@ PACKAGE_META = {
               ["noise", "ik", "ikpsk2", "ikhfs", "handshake", "blake2s", "chacha20", "x25519", "ml-kem", "post-quantum"]),
     "openapi": ("core-utils", "OpenAPI 3.0/3.1 JSON+YAML loader, $ref resolution, validation and request routing",
                 ["openapi", "swagger", "api", "ref", "schema", "routing", "接口文档"]),
+    "font_subset": ("media-graphics", "TrueType and OpenType CFF1 font subsetting with glyph closure and embedding permissions",
+                    ["font", "subset", "opentype", "truetype", "cff", "cidfont", "pdf", "cmap", "字体"]),
     "opentype": ("media-graphics", "OpenType/TrueType (SFNT + TTC) binary font parser: cmap, hmtx/vmtx, kern, fvar/avar & glyf outlines",
                  ["opentype", "truetype", "font", "sfnt", "ttc", "cmap", "glyf", "fvar", "variable-font", "字体"]),
     "ordered_collections": ("core-utils", "OrderedMap/OrderedSet (FNV-1a default, custom new_by), O(1) LruCache (entry/weight bounded), Iter & seq",
