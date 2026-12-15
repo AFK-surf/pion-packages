@@ -167,6 +167,51 @@ for the Curve25519 and handshake rows), identical stdout; medians, details in
 The Ed25519 rows are within the run-to-run spread (their code is unchanged apart from erasure);
 the QUIC handshake is dominated by other work and is unchanged.
 
+## Ed25519 on radix 2^64 (0.1.12)
+
+No API or output change; every result and every verification code is byte-identical to 0.1.11.
+
+- **Ed25519 on x86-64 with BMI2 and ADX** runs the Edwards operations on the four-limb radix-2^64
+  elements of the 0.1.11 X25519 ladder: the fixed-base comb of public keys and signatures
+  (`ed25519_public_key`, `ed25519_sign`, `Ed25519KeyPair`, `x25519_public_key`), strict point
+  decoding, and the double-scalar multiplication of `ed25519_verify_strict` and
+  `Ed25519VerifyingKey::verify_strict`, with the same formulas, checks and result codes. The
+  precomputed tables stay radix 2^51 and are converted one point at a time: the comb selects its
+  entry in constant time as before and converts only that entry; verification converts the
+  table point of each nonzero NAF digit of S (about 28 per signature) and the 32 points of a
+  prepared key. No new tables, globals or locks; secrets on the stack are erased as before.
+  Other CPUs, ARM64 and Wasm32 keep the 0.1.11 code.
+- The radix-2^64 addition and subtraction are register-only inline assembly without a memory
+  clobber (the compiler keeps the limbs in registers around them), and squaring doubles the
+  cross products on the CF chain (ADCX) while adding the diagonal squares on the OF chain (ADOX)
+  instead of two serial carry chains. Both also apply to the X25519 ladder, which stays level.
+- Checked against the radix-2^51 path of the same build: RFC 8032 vectors; 10,000 random keys,
+  signatures and verifications through the one-shot, digest and prepared-key entry points with
+  one-bit changes of signature, key and message, random R and A, and S + L; the eight
+  small-order points, x = 0 with the sign bit, y = p - 1, p, p + 1, 2^255 - 1 and a band of 64
+  encodings around each with both signs, as key and as R; S = L - 1, L, 2^256 - 1. Field
+  operations on 0, 1, p - 1, p, p + 1, 2^255 - 1, 2^255, 2^256 - 38, 2^256 - 1 and random values
+  with every aliasing of the output against Python integers. GCC and Clang, ASan + UBSan, and a
+  4-thread TSan run.
+
+Strictly alternating A/B (rounds alternate AB and BA) on an idle 2-vCPU Intel Xeon VM at 2.00 GHz
+(BMI2, ADX), one pinned core, 1 warmup + 9 rounds, medians; Pion `974cc451` `--release`, C built
+by the host `cc` (GCC 13.3) with the package's `-O3`; identical stdout in every row. Details in
+[BENCHMARKS.md](../../BENCHMARKS.md#crypto_accel-0112-ed25519-on-radix-264):
+
+| Workload | 0.1.11 | 0.1.12 | 0.1.12 / 0.1.11 |
+| --- | ---: | ---: | ---: |
+| Ed25519 verify (Pion driver) | 59.79 µs | 47.93 µs | 1.25× (+25%) |
+| Ed25519 verify, prepared key (Pion driver) | 51.41 µs | 41.82 µs | 1.23× (+23%) |
+| Ed25519 sign, 130 B (Pion driver) | 23.85 µs | 21.01 µs | 1.14× (+14%) |
+| Ed25519 public key (C entry point) | 19.32 µs | 16.84 µs | 1.15× (+15%) |
+| X25519 public key (C entry point) | 19.31 µs | 17.10 µs | 1.13× (+13%) |
+| X25519 shared secret (C entry point) | 43.47 µs | 43.67 µs | 1.00× (-0.5%) |
+| quic handshake x 1000 | 645.68 µs | 622.21 µs | 1.04× (+4%) |
+
+Verification gains 1.25×, below the 1.3× aimed for: the radix-2^64 multiplication is bound by
+its carry-flag chains, so only squarings and additions gain much. X25519 is level.
+
 ## Single AES blocks
 
 `AesBlockKey::new(key)` expands a 16- or 32-byte AES key once; `encrypt_block_into(src,
@@ -183,7 +228,7 @@ after).
 `x25519`, `x25519_public_key`, `ed25519_public_key`, `ed25519_sign`,
 `ed25519_verify_strict`, `sha256` and `hmac_sha256` have the signatures, results
 and errors of the `crypto` functions of the same name. On the native targets
-they run radix-2^51 Curve25519 kernels (RFC 7748 ladder, on radix 2^64 with BMI2 + ADX since 0.1.11; ref10 fixed-base comb
+they run radix-2^51 Curve25519 kernels (on radix 2^64 with BMI2 + ADX: the RFC 7748 ladder since 0.1.11, the Edwards operations since 0.1.12; ref10 fixed-base comb
 with signed radix-16 digits for public keys and signatures; variable-time
 sliding-window double-scalar multiplication only for verification) and SHA-256
 with the x86-64 SHA extensions or the ARMv8 SHA-256 instructions (on x86-64 without SHA extensions,
