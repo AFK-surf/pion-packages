@@ -445,3 +445,9 @@ granted, provided that this notice is preserved.
 ### n0-mainline 0.6.0 (`packages/mainline_dht/`)
 
 - `packages/mainline_dht/src/` ports n0-mainline 0.6.0 (<https://github.com/n0-computer/n0-mainline>, itself derived from nuhvi/mainline; Copyright (c) the mainline and n0-mainline authors, MIT or Apache-2.0), and its `*_test.pion` files adapt its unit and integration tests, including the BEP 42 vectors and the 100-id routing table vectors. `packages/mainline_dht/bench/rust/src/messages.rs` and `internal.rs` copy its KRPC codec (MIT or Apache-2.0), which in turn credits rustydht-lib. BEP 44 test vectors are from the BitTorrent Enhancement Proposal 44 (<https://www.bittorrent.org/beps/bep_0044.html>).
+
+### Unicode 16.0.0 normalization and character properties
+
+- **Packages** `unicode_norm` and `unicode_props`.
+- **Source** [Unicode Character Database 16.0.0](https://www.unicode.org/Public/16.0.0/ucd/). Normalization uses `UnicodeData.txt`, `DerivedNormalizationProps.txt` and `NormalizationTest.txt`. Character properties use `UnicodeData.txt`, `Scripts.txt`, `ScriptExtensions.txt` and `PropertyValueAliases.txt`. Each package's generator records the input digests and produces the tables and test samples from the official files.
+- **Copyright** © 1991–2024 Unicode, Inc. **License** [Unicode License v3 (Unicode-3.0)](LICENSES/Unicode-3.0.txt).

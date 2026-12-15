@@ -3812,6 +3812,27 @@ stdout 64 B，SHA-256 `3debee67da84f79a28a8d51b9cbe60f1244b60f54b8d4c76aebb64d08
 
 红队（独立 Opus，`SIGN-OFF` 于 `aae61ca`）：30 / 30 单测；2 P2 全部修复（0 P0 / 0 P1）。`STRICT=1 sh packages/structured_fields/audit/run_audit.sh` `OPEN findings: none`、exit 0：红队 + 对照用例 14 / 14 × 4 模；官方 `httpwg/structured-field-tests` 全部 20 个文件 1,607 / 1,607 解析 + 553 / 553 序列化；24,857 个解析输入与 5,254 个序列化 AST 对独立参考模型与 Rust `sfv 0.16.1` 0 条未解释分歧；30 / 30 个 DoS 炸弹在 native 与 Wasm32 `--release` 上全部在预算内（最坏 1 M 不同键字典 native 1.27 s / 367 MiB、Wasm32 1.67 s）；15 / 15 注入缺陷被对照用例捕获。
 
+### Unicode 16.0.0 normalization and properties
+
+Linux x86-64 with an AMD Ryzen 7 PRO 8845HS, Pion `974cc451558060e28affaa6d83adeececbb50a2f` and Rust 1.100.1. Both builds use release mode and Rust uses LTO. References are `unicode-normalization 0.1.24`, `unicode-general-category 1.1.0` and `unicode-script 0.5.7`, each with Unicode 16.0.0 data. [Benchmark runner](scripts/bench_unicode.py).
+
+Normalization measures four passes per iteration, one per form. Each implementation uses its quick check to reuse an already normalized string. Property lookups measure General_Category, Script and Script_Extensions once per codepoint, using pre-encoded 32-bit codepoint input. Each scenario uses one warmup and five interleaved rounds. The raw stdout includes the result transcript and the measured iterations' totals. SHA-256 matched across both implementations in every round.
+
+| Package | Corpus | Iterations | Input MB | Pion ms median [min, p95] | Rust ms median [min, p95] | Pion / Rust MB/s | Pion / Rust peak RSS MiB | Speedup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `unicode_norm` | ASCII | 12,000 | 312.00 | 302.772 [246.657, 322.550] | 170.722 [160.583, 332.076] | 1030.48 / 1827.53 | 2.05 / 2.13 | 0.56x |
+| `unicode_norm` | Mixed Latin | 600 | 19.20 | 352.836 [351.130, 361.136] | 165.522 [160.664, 198.783] | 54.42 / 116.00 | 2.22 / 2.17 | 0.47x |
+| `unicode_norm` | CJK/Hangul | 600 | 27.12 | 673.529 [644.766, 757.471] | 218.542 [201.279, 220.218] | 40.27 / 124.10 | 2.26 / 2.17 | 0.32x |
+| `unicode_norm` | Long combining run | 600 | 39.33 | 1309.143 [1188.611, 1402.513] | 326.947 [232.058, 345.022] | 30.04 / 120.28 | 2.31 / 2.28 | 0.25x |
+| `unicode_props` | ASCII | 600 | 15.60 | 327.479 [261.330, 333.274] | 223.583 [196.141, 252.988] | 47.64 / 69.77 | 4.23 / 2.18 | 0.68x |
+| `unicode_props` | Mixed Latin | 600 | 15.12 | 323.579 [301.995, 348.896] | 235.116 [183.614, 245.932] | 46.73 / 64.31 | 2.45 / 2.12 | 0.73x |
+| `unicode_props` | CJK/Hangul | 600 | 9.84 | 221.022 [204.244, 241.859] | 159.694 [140.040, 169.427] | 44.52 / 61.62 | 2.38 / 2.11 | 0.72x |
+| `unicode_props` | Long combining run | 600 | 19.67 | 521.716 [420.161, 614.468] | 296.147 [249.810, 316.067] | 37.69 / 66.40 | 3.18 / 2.15 | 0.57x |
+
+Pion trails Rust in all eight cases. Normalization throughput ranges from 0.25x to 0.56x of Rust, with the largest gap on long combining runs. Property throughput ranges from 0.57x to 0.73x. Each property scenario includes the allocation and traversal of the Pion Script_Extensions array, while the Rust API supplies an iterable compact set.
+
+Native GNU ld 2.44 size probes measured 800 B of ELF `.rodata*` for hello, 43,616 B for the NFC-only program (+42,816 B), and 26,752 B for the category-only program (+25,952 B). Symbol checks verified the NFC-only binary links canonical decomposition data and drops the compatibility data. The category-only binary links General_Category data and drops both Script and Script_Extensions data.
+
 ### unicode_segment
 
 #### `unicode_segment` `v0.1.2` / `unicode_width` `v0.1.1`：查找表换成多级 trie（前后对比，macOS ARM64）
