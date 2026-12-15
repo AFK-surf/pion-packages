@@ -5471,6 +5471,33 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41, self-
 
 Notes: `dmath::parse_double` (`0.04x`) trails glibc `strtod` due to its pure-Pion big-integer fallback path, and `dmath` transcendental math (`0.37x` vs C `libm -O2`) trades throughput for cross-platform bit-exact Native/Wasm32 determinism.
 
+## Updater v0.3.4 (verified delta encoding)
+
+Linux x86-64, Xeon 2.00 GHz, one pinned CPU, Pion `7f48b0a8e9` release, identical local
+dependencies (`crypto_accel` 0.1.10). The baseline calls 0.3.3 `encode_delta_bytes`,
+`apply_delta_bytes` with the target length, then compares all output bytes. 0.3.4 calls
+`encode_verified_delta_bytes`, which performs the same replay but reuses the old digest
+computed during encoding. This is not a speedup claim for encoding alone or for applying
+untrusted patches.
+
+Synthetic ELF rebuild as in 0.3.0, with 244 old files (130,291,164 B concatenated), a
+130,426,880 B target tar, generated file names, file sizes, 1 MiB chunks and level 6.
+All runs emitted the same 1,319,240 B patch (SHA-256
+`8ce8f8e5fff67d44f4e440b239b7f32744761651028477903a9062cf2a3efc06`).
+
+`scripts/bench_compare.py`, one warmup and 11 alternating rounds. Process times include
+reading the inputs and writing the patch; throughput counts the target bytes.
+
+| Encoder and replay | Median (ms) | Min (ms) | P95 (ms) | MB/s | Peak RSS (MiB) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.3.3, separate calls | 5166.581 | 4875.384 | 6370.569 | 25.24 | 382.41 | 1.00× |
+| 0.3.4, verified | 4639.089 | 4491.052 | 5718.385 | 28.11 | 385.04 | 1.11× |
+
+Inside the process, the median for encoding plus replay fell from 4960.314 to 4422.025 ms
+(−10.85%). Peak RSS rose by 2.63 MiB. On a separate 4 MiB edited ELF sample, Callgrind
+counted 1,293,606,883 vs 1,172,651,588 instructions (−9.35%). The saving depends on the
+cost of hashing the old input; it need not carry over to CPUs with SHA extensions.
+
 ## Updater v0.3.1 (delta encoding and replay)
 
 Linux x86-64, 12 vCPUs (Xeon @ 2.20 GHz without SHA-NI), Pion `d44d56b1` release. The inputs and

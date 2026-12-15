@@ -27,6 +27,18 @@ Zero-`World`, Wasm32-compatible application self-update core.
 - `json = { std = true }` (the standard library's `std/json`)
 - `semver`
 
+## 0.3.4
+
+Publishers can use `encode_verified_delta_bytes` with the same arguments as `encode_delta_bytes`
+to generate a patch and check it before publication. It returns the same patch bytes only after
+replaying the entire stream and comparing the result byte for byte with `new_data`. The replay
+checks the header against the SHA-256 computed from `old` during this call. No caller-supplied
+digest is accepted. The encoder emits no archive ranges, so this check rejects them.
+
+For a patch read from disk or received over the network, continue to use `apply_delta_bytes`.
+It always hashes the old bytes after any requested inflation. Publisher self-checks do not
+replace verification against the signed target size and digest on the receiving side.
+
 ## 0.3.3
 
 Built against `crypto_accel` 0.1.9, whose RSA-2048 kernel no longer calls the 128-bit division
