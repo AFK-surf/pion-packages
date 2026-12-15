@@ -1,5 +1,5 @@
 #!/bin/sh
-# Native ELF and Wasm32 sizes against a release hello world.
+# Native ELF and Wasm32 sizes against a release hello world. Requires Linux with GNU size (-A).
 set -eu
 
 PROBE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

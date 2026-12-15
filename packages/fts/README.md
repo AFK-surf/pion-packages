@@ -34,7 +34,7 @@ Zero-dependency, `World`-free full-text search engine for **Native** and **Wasm3
 `Index::with_hooks(hooks)` uses default BM25 settings. `Index::with_bm25_and_hooks(k1, b, hooks)` also accepts custom settings.
 
 - `TokenizerHooks.normalizer : Option[(String) -> String]` transforms whole document text and queries before tokenization. The transformed query supplies the operators and terms that search parses.
-- `TokenizerHooks.token_expander : Option[(String) -> Array[String]]` receives each base document token and returns final searchable terms, such as lowercased synonyms or romanizations. Search uses these postings for exact terms, prefixes and exclusions. Empty terms and duplicates for a single token occurrence are skipped. BM25 document length and quoted phrase positions use the base token sequence.
+- `TokenizerHooks.token_expander : Option[(String) -> Array[String]]` receives each base document token. Its output is indexed verbatim. Return lowercase terms matching the `unicode61` folding used by `tokenize_query`, which folds `ü` to `u` and `ê` to `e`. Search uses these postings for exact terms, prefixes and exclusions. Empty terms and duplicates for a single token occurrence are skipped. BM25 document length and quoted phrase positions use the base token sequence.
 - Set both fields to `None` to use the default tokenizer. Call the standalone `snippet` with the original text and literal terms to obtain highlight ranges in its UTF-8 output.
 
 ### Snippet & Highlights (`src/snippet.pion`)

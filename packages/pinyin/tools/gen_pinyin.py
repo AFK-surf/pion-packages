@@ -3,9 +3,11 @@
 
 import argparse
 import hashlib
+from http.client import HTTPException
 from pathlib import Path
 import re
 import struct
+import time
 import unicodedata
 import urllib.request
 
@@ -20,8 +22,15 @@ TONES = dict(zip("\u0304\u0301\u030c\u0300", range(1, 5)))
 
 def read_source(path):
     if path is None:
-        with urllib.request.urlopen(URL, timeout=20) as response:
-            data = response.read()
+        for retries_left in range(3, -1, -1):
+            try:
+                with urllib.request.urlopen(URL, timeout=20) as response:
+                    data = response.read()
+                break
+            except (OSError, HTTPException):
+                if retries_left == 0:
+                    raise
+                time.sleep(1)
     else:
         data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != SHA256:
@@ -164,7 +173,7 @@ def main():
         else:
             OUTPUT.parent.mkdir(parents=True, exist_ok=True)
             OUTPUT.write_bytes(blob)
-    except (OSError, ValueError) as exc:
+    except (OSError, HTTPException, ValueError) as exc:
         parser.exit(1, f"gen_pinyin: {exc}\n")
 
 
