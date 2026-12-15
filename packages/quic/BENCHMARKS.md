@@ -1,3 +1,69 @@
+# QUIC v0.3.13
+
+A is `bb612e91` (quic 0.3.12 and iroh_endpoint 0.3.5). B uses quic 0.3.13
+and iroh_endpoint 0.3.6. All binaries ran on CPU 0 of one Linux x86-64
+VM with 12 Intel Xeon 2.20 GHz vCPUs. The cgroup throttle counter stayed
+at zero. Pion used `d73fd5ed` in release mode. Rust used 1.100.1, locked
+noq-proto 1.7.0, fat LTO and one codegen unit.
+
+The repository benchmark driver ran one warmup and nine measured rounds.
+Only the run order changed. A and B alternated first relative to each other,
+with the reference rotating through all three positions. Every implementation
+and round for each workload produced identical stdout. Ratios divide elapsed
+times. A ratio above one favors the denominator. Paired ratios use the median
+of same-round quotients. P95 uses linear interpolation. MB and MB/s use
+decimal units. RSS is the largest measured resident set.
+
+Bulk sends 64 MiB at each UDP payload limit. Datagram echoes 50,000
+messages of 1,000 bytes. Handshake opens and closes 200 or 1,000 connections.
+Varint encodes and decodes four million values. Packets seals and opens
+200,000 packets of 1,191 bytes. The last two use Go 1.24.6 with quic-go
+v0.54.1 and Go cryptography as references. The others use Rust.
+Rates are MB/s for byte workloads and ns/op for handshakes and varints.
+
+| Workload | Build | Median / min / P95 ms | Rate | Peak RSS MB | Δ ms from A | Ref / build | Paired ref / build [min, P95] | Paired A / build [min, P95] |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| bulk_1200 | A | 168.343 / 166.534 / 170.094 | 398.64 | 17.400 | +0.000 (+0.00%) | 1.00828 | 1.00356 [0.99329, 1.03223] | 1.00000 [1.00000, 1.00000] |
+| bulk_1200 | B | 167.270 / 164.315 / 174.030 | 401.20 | 17.400 | -1.073 (-0.64%) | 1.01475 | 1.01139 [0.96495, 1.04536] | 1.01314 [0.96578, 1.01835] |
+| bulk_1200 | Rust | 169.737 / 167.127 / 172.935 | 395.37 | 18.158 | +1.394 (+0.83%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 0.99645 [0.96770, 1.00617] |
+| bulk_1452 | A | 157.321 / 153.298 / 159.417 | 426.57 | 15.344 | +0.000 (+0.00%) | 0.95923 | 0.95970 [0.94243, 0.98283] | 1.00000 [1.00000, 1.00000] |
+| bulk_1452 | B | 155.211 / 153.199 / 157.372 | 432.37 | 15.344 | -2.110 (-1.34%) | 0.97227 | 0.97528 [0.94983, 0.98916] | 1.00630 [0.99157, 1.02881] |
+| bulk_1452 | Rust | 150.907 / 149.117 / 152.517 | 444.70 | 17.715 | -6.414 (-4.08%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 1.04199 [1.00942, 1.05866] |
+| datagram | A | 205.248 / 203.901 / 209.647 | 487.22 | 3.277 | +0.000 (+0.00%) | 1.17028 | 1.17023 [1.13315, 1.17731] | 1.00000 [1.00000, 1.00000] |
+| datagram | B | 205.431 / 203.061 / 209.218 | 486.78 | 3.277 | +0.184 (+0.09%) | 1.16923 | 1.16939 [1.14618, 1.17712] | 0.99422 [0.98643, 1.02319] |
+| datagram | Rust | 240.196 / 238.408 / 241.580 | 416.33 | 4.325 | +34.949 (+17.03%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 0.85453 [0.84889, 0.87438] |
+| handshake_1000 | A | 519.830 / 517.308 / 537.301 | 519829.97 | 2.884 | +0.000 (+0.00%) | 1.21040 | 1.21408 [1.15385, 1.21639] | 1.00000 [1.00000, 1.00000] |
+| handshake_1000 | B | 518.186 / 516.239 / 523.180 | 518185.52 | 2.884 | -1.644 (-0.32%) | 1.21425 | 1.21301 [1.20809, 1.22140] | 0.99926 [0.99506, 1.03841] |
+| handshake_1000 | Rust | 629.205 / 628.174 / 633.695 | 629204.56 | 4.325 | +109.375 (+21.04%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 0.82367 [0.82127, 0.85224] |
+| handshake_200 | A | 105.768 / 105.535 / 106.457 | 528841.62 | 2.884 | +0.000 (+0.00%) | 1.21292 | 1.21160 [1.20171, 1.22664] | 1.00000 [1.00000, 1.00000] |
+| handshake_200 | B | 105.954 / 105.384 / 106.306 | 529769.36 | 2.884 | +0.186 (+0.18%) | 1.21080 | 1.21083 [1.20585, 1.22607] | 1.00027 [0.99593, 1.00318] |
+| handshake_200 | Rust | 128.289 / 127.602 / 129.916 | 641443.29 | 4.325 | +22.520 (+21.29%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 0.82536 [0.81166, 0.83016] |
+| packets | A | 457.042 / 456.403 / 458.591 | 521.18 | 2.621 | +0.000 (+0.00%) | 0.61303 | 0.61263 [0.60790, 0.61968] | 1.00000 [1.00000, 1.00000] |
+| packets | B | 453.148 / 450.976 / 455.399 | 525.66 | 2.490 | -3.894 (-0.85%) | 0.61830 | 0.62025 [0.61228, 0.62493] | 1.00829 [1.00336, 1.01391] |
+| packets | Go | 280.180 / 277.454 / 283.158 | 850.17 | 6.947 | -176.862 (-38.70%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 1.63231 [1.60571, 1.64127] |
+| varint | A | 201.957 / 201.001 / 203.816 | 50.49 | 16.908 | +0.000 (+0.00%) | 0.60530 | 0.60260 [0.59889, 0.60816] | 1.00000 [1.00000, 1.00000] |
+| varint | B | 198.545 / 197.504 / 199.635 | 49.64 | 16.908 | -3.412 (-1.69%) | 0.61570 | 0.61435 [0.60719, 0.61888] | 1.01596 [1.01203, 1.02752] |
+| varint | Go | 122.244 / 120.842 / 122.901 | 30.56 | 17.302 | -79.713 (-39.47%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 1.65948 [1.64293, 1.66897] |
+
+| Workload | stdout SHA-256 |
+|---|---|
+| bulk_1200 | `4948d6ade60def5197f4812ba0b86b60e0c7ced8b37471b93f5597492e511ea2` |
+| bulk_1452 | `4948d6ade60def5197f4812ba0b86b60e0c7ced8b37471b93f5597492e511ea2` |
+| datagram | `346feefa2d03b387e64a2dacc58d8dc02348b2eb0629e3560efb19bf8b93bc05` |
+| handshake_1000 | `70a320c5bdafee2b4cb920e49b0769665c7c149d099e24f54f33a0fa23456d8b` |
+| handshake_200 | `36753db7b421cbced07b308ce5ecdc2d57c9a4388369538e3875e349de55acc5` |
+| packets | `0b1d9d2dbc9ec07acd832a85191acf4ead914a5d56e321d9f4cc9198d1179b61` |
+| varint | `1e6a535c2e932bd88b4628b6b5dcd4be535b3a191a1f83f2a1f931662514127b` |
+
+In the nine measured rounds, DATAGRAM median elapsed time rose 0.09%
+and the paired B/A time change was +0.58%. A separate A/B run on the
+same VM with one warmup and 21 alternating rounds measured 205.783 ms
+for A and 206.247 ms for B (+0.23%, paired +0.09%). The output hash
+matched the table. The throttle counter stayed at zero. Handshake time
+rose 0.18% at 200 connections and fell 0.32% at 1,000.
+
+[Endpoint measurements and RC profiles](../iroh_endpoint/BENCHMARKS.md#iroh_endpoint-v036).
+
 # QUIC v0.3.12
 
 A is v0.3.11 at `b484efd7`. B is v0.3.12. The two release builds use Pion

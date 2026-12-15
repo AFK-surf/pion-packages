@@ -1,3 +1,84 @@
+# iroh_endpoint v0.3.6
+
+A is `bb612e91` (quic 0.3.12 and iroh_endpoint 0.3.5). B uses quic 0.3.13
+and iroh_endpoint 0.3.6. All binaries ran on CPU 0 of one Linux x86-64
+VM with 12 Intel Xeon 2.20 GHz vCPUs. The cgroup throttle counter stayed
+at zero. Pion used `d73fd5ed` in release mode. Rust used 1.100.1, locked
+noq-proto 1.7.0, fat LTO and one codegen unit.
+
+The repository benchmark driver ran one warmup and nine measured rounds.
+Only the run order changed. A and B alternated first relative to each other,
+with the reference rotating through all three positions. Every implementation
+and round for each workload produced identical stdout. Ratios divide elapsed
+times. A ratio above one favors the denominator. Paired ratios use the median
+of same-round quotients. P95 uses linear interpolation. MB and MB/s use
+decimal units. RSS is the largest measured resident set.
+
+The transfer sends 32 or 64 MiB each way plus 20,000 datagrams of
+1,000 bytes. Pion establishes a relay connection and migrates to UDP.
+The default keeps multipath enabled. The single-path variant disables it.
+Rust uses one path and models migration by changing the address.
+The batch driver uses `drain_outputs`, `ingest_udp_owned` and `flush`.
+The compatibility driver uses `poll_output` and borrowed `handle_udp` on
+both revisions. Each driver has a separate Rust measurement. Rates are MB/s.
+
+| Workload | Build | Median / min / P95 ms | Rate | Peak RSS MB | Δ ms from A | Ref / build | Paired ref / build [min, P95] | Paired A / build [min, P95] |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| endpoint_64m | A | 443.645 / 438.888 / 448.878 | 347.62 | 6.177 | +0.000 (+0.00%) | 0.87870 | 0.88017 [0.86291, 0.90316] | 1.00000 [1.00000, 1.00000] |
+| endpoint_64m | B | 425.513 / 421.621 / 427.660 | 362.43 | 6.181 | -18.132 (-4.09%) | 0.91614 | 0.91622 [0.89761, 0.95486] | 1.04095 [1.03804, 1.05745] |
+| endpoint_64m | Rust | 389.829 / 382.824 / 404.981 | 395.60 | 16.278 | -53.816 (-12.13%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 1.13614 [1.10273, 1.15161] |
+| endpoint_64m_compat | A | 627.667 / 623.041 / 635.225 | 245.70 | 5.849 | +0.000 (+0.00%) | 0.61238 | 0.61434 [0.60412, 0.62132] | 1.00000 [1.00000, 1.00000] |
+| endpoint_64m_compat | B | 613.137 / 607.776 / 616.676 | 251.52 | 5.857 | -14.530 (-2.31%) | 0.62689 | 0.62870 [0.62214, 0.63628] | 1.02306 [1.01762, 1.03267] |
+| endpoint_64m_compat | Rust | 384.371 / 382.762 / 388.663 | 401.22 | 16.286 | -243.296 (-38.76%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 1.62775 [1.60548, 1.65415] |
+| endpoint_single_32m | A | 230.867 / 229.263 / 232.483 | 377.31 | 6.128 | +0.000 (+0.00%) | 0.95929 | 0.95379 [0.94334, 0.98142] | 1.00000 [1.00000, 1.00000] |
+| endpoint_single_32m | B | 222.677 / 221.197 / 223.991 | 391.19 | 6.119 | -8.191 (-3.55%) | 0.99458 | 0.99659 [0.97871, 1.01638] | 1.03750 [1.02699, 1.04430] |
+| endpoint_single_32m | Rust | 221.470 / 216.488 / 226.602 | 393.32 | 15.876 | -9.398 (-4.07%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 1.04845 [1.01789, 1.05898] |
+| endpoint_single_32m_compat | A | 307.264 / 305.738 / 311.009 | 283.50 | 5.894 | +0.000 (+0.00%) | 0.71477 | 0.71268 [0.70704, 0.72523] | 1.00000 [1.00000, 1.00000] |
+| endpoint_single_32m_compat | B | 302.949 / 301.605 / 306.250 | 287.54 | 5.898 | -4.315 (-1.40%) | 0.72495 | 0.72374 [0.70922, 0.73898] | 1.01659 [0.99516, 1.02877] |
+| endpoint_single_32m_compat | Rust | 219.623 / 217.329 / 224.345 | 396.63 | 16.314 | -87.642 (-28.52%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 1.40316 [1.36794, 1.41413] |
+| endpoint_single_64m | A | 403.473 / 397.820 / 405.571 | 382.23 | 6.087 | +0.000 (+0.00%) | 0.96831 | 0.96742 [0.95785, 0.98722] | 1.00000 [1.00000, 1.00000] |
+| endpoint_single_64m | B | 387.426 / 384.231 / 388.488 | 398.06 | 6.107 | -16.048 (-3.98%) | 1.00842 | 1.01335 [1.00112, 1.02450] | 1.04223 [1.03484, 1.04855] |
+| endpoint_single_64m | Rust | 390.689 / 388.032 / 394.318 | 394.73 | 16.437 | -12.784 (-3.17%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 1.03368 [1.00849, 1.04296] |
+| endpoint_single_64m_compat | A | 535.997 / 533.552 / 542.283 | 287.72 | 5.894 | +0.000 (+0.00%) | 0.72237 | 0.71966 [0.71521, 0.72920] | 1.00000 [1.00000, 1.00000] |
+| endpoint_single_64m_compat | B | 527.492 / 523.276 / 532.571 | 292.36 | 5.898 | -8.506 (-1.59%) | 0.73402 | 0.73523 [0.71992, 0.74526] | 1.01877 [1.00431, 1.02470] |
+| endpoint_single_64m_compat | Rust | 387.190 / 382.017 / 394.853 | 398.30 | 16.519 | -148.807 (-27.76%) | 1.00000 | 1.00000 [1.00000, 1.00000] | 1.38955 [1.37056, 1.39693] |
+
+| Workload | stdout SHA-256 |
+|---|---|
+| endpoint_64m | `e93724d73284e05220ecd845fa22074f0b02facb0ee8102726f1a13dce6c2a48` |
+| endpoint_64m_compat | `e93724d73284e05220ecd845fa22074f0b02facb0ee8102726f1a13dce6c2a48` |
+| endpoint_single_32m | `c363c976489e19b660185ecec30c5697a703d7528a23d702e5d0a1f2e3f14e8b` |
+| endpoint_single_32m_compat | `c363c976489e19b660185ecec30c5697a703d7528a23d702e5d0a1f2e3f14e8b` |
+| endpoint_single_64m | `e93724d73284e05220ecd845fa22074f0b02facb0ee8102726f1a13dce6c2a48` |
+| endpoint_single_64m_compat | `e93724d73284e05220ecd845fa22074f0b02facb0ee8102726f1a13dce6c2a48` |
+
+Single-path 64 MiB finished ahead of Rust in nine of nine rounds.
+The median time difference was 3.264 ms. Single-path 32 MiB finished
+ahead in four of nine rounds. Multipath 64 MiB finished behind Rust in
+all nine rounds. The immediate driver improved on A in all three medians.
+
+## Separate allocation and reference count runs
+
+The instrumented release binary ran once per mode and workload, with
+PION_PROF_MODES set to 2 or 4. All profile outputs matched the timing
+runs. RC counts sum increments and decrements. The engine fields are
+immutable, and the three packet functions have zero attributed RC operations.
+
+| Workload | Metric | A | B | Change |
+|---|---|---:|---:|---:|
+| endpoint_64m | Managed bytes | 94,826,352 | 69,358,992 | -25,467,360 (-26.86%) |
+| endpoint_64m | Allocations | 1,594,372 | 1,089,615 | -504,757 (-31.66%) |
+| endpoint_64m | RC inc + dec | 20,306,223 | 18,687,306 | -1,618,917 (-7.97%) |
+| endpoint_64m | mask_ok RC | 558,124 | 0 | -558,124 (-100.00%) |
+| endpoint_64m | open_fast RC | 279,054 | 0 | -279,054 (-100.00%) |
+| endpoint_64m | seal_in_place RC | 279,070 | 0 | -279,070 (-100.00%) |
+| endpoint_single_64m | Managed bytes | 100,679,224 | 75,568,392 | -25,110,832 (-24.94%) |
+| endpoint_single_64m | Allocations | 1,630,895 | 1,132,686 | -498,209 (-30.55%) |
+| endpoint_single_64m | RC inc + dec | 18,720,842 | 17,108,049 | -1,612,793 (-8.61%) |
+| endpoint_single_64m | mask_ok RC | 551,678 | 0 | -551,678 (-100.00%) |
+| endpoint_single_64m | open_fast RC | 275,838 | 0 | -275,838 (-100.00%) |
+| endpoint_single_64m | seal_in_place RC | 275,840 | 0 | -275,840 (-100.00%) |
+
 # iroh_endpoint 0.3.5 measurements
 
 ## What changed

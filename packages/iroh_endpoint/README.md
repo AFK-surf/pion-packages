@@ -186,6 +186,14 @@ with addresses of at most 255 bytes, QUIC-observed addresses (4) and paths a dia
 QUIC bounds paths, connection IDs per path and NAT traversal addresses itself. Malformed input of any kind is counted and dropped,
 never a panic. No top-level state is mutable: every value is `Send` (`thread_smoke`).
 
+## QUIC output reuse (0.3.6)
+
+This release requires `quic` 0.3.13 or later. Batched receives, flushes and
+timer polls reuse QUIC output storage. A nested call gets separate storage
+while the outer events are being handled. The same path selection, queue
+limits and drop counters apply. Existing host APIs are unchanged.
+See the [batch and immediate driver measurements](BENCHMARKS.md#iroh_endpoint-v036).
+
 ## Batched UDP and output (0.3.5)
 
 With `quic` 0.3.11 or later, transfer each exclusive UDP buffer to
@@ -214,7 +222,7 @@ and now gives that buffer to QUIC for in-place decryption. Custom transports kee
 
 ## Tests
 
-109 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
+111 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
 
 - `key_test.pion`: public keys, X25519 scalars, Montgomery forms and signatures of three seeds
   produced by `ed25519-dalek` 2.2; the `iroh::tls::name` snapshot and round trip; refused names,

@@ -261,7 +261,7 @@ path-bound address reports, NAT traversal round limits and more than 64 path IDs
 changes) and which restart it (a new IP, a new CID on path 0 or on a multipath path, a new local
 address, opaque remotes of other lengths), consecutive rebindings that fall back, a spoofed port
 on the client's IP, and a DATAGRAM echo on a 200 µs virtual-clock loopback that rebinds halfway
-without stalling. 213 tests in all.
+without stalling. 216 tests in all.
 
 Three independent QUIC implementations serve as interoperability peers over real
 localhost UDP on Linux, with `pionc` on PATH:
@@ -304,6 +304,22 @@ of (RC operations are a fifth to a third of the top-of-stack samples of the pack
 results are in [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same workloads against 0.3.1 and
 noq-proto; multipath adds no measurable cost to single-path connections) and
 [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).
+
+## Changes in 0.3.13
+
+Packet protection borrows immutable engine fields. Wiping a key clears the
+engines and scratch buffers in place and disables subsequent use.
+
+For a `QuicClient` or `QuicEndpoint`, create one `OutputBatch::new()` and pass
+it as the final argument to `ingest_into` or `poll_into`. The other arguments
+match `ingest_us` and `poll_us`. Ingest takes exclusive ownership of the datagram.
+After **each** call, send `packets[i]` on `paths[i]` with ECN bits `ecns[i]`,
+then process `events` in order. For server ingest these are data or writable
+events for one connection named by `handle`. Finally process `endpoint`
+(server only), including acceptance, control and draining. Later transmits
+stay in the event stream. Call `clear()` before reuse. Use a separate batch for
+nested calls. The existing array-returning methods still own their results.
+See the [measurements](BENCHMARKS.md#quic-v0313).
 
 ## Changes in 0.3.12
 
