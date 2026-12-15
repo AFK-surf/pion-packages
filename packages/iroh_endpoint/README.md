@@ -188,7 +188,7 @@ never a panic. No top-level state is mutable: every value is `Send` (`thread_smo
 
 ## Tests
 
-97 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
+102 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
 
 - `key_test.pion`: public keys, X25519 scalars, Montgomery forms and signatures of three seeds
   produced by `ed25519-dalek` 2.2; the `iroh::tls::name` snapshot and round trip; refused names,
@@ -197,12 +197,12 @@ never a panic. No top-level state is mutable: every value is `Send` (`thread_smo
   chains, every prefix, tampered TBS and signature, a signature of another key, Ed448 key and
   algorithms, mismatched algorithms, an off-curve key, validity).
 - `demux_test.pion`: the three protocols, their edge cases, and agreement with `disco` / `stun`
-  predicates on 3,000 random and planted datagrams.
+  predicates on 3,000 random and planted datagrams, slab offsets and UDP address cache comparisons.
 - `discovery_test.pion`: announcements (round trip, every prefix and bit flip, size limits), DHT
   items (signature, tampered value, swapped key), mDNS records and port-mapping events.
-- `routing_test.pion`: the reference suite of the circuit router (19 scenarios: neighbor replay
+- `routing_test.pion`: the reference suite of the circuit router (neighbor replay
   and revocation, detaching, transit roles, requested circuits, chain discovery, circuit identity,
-  wire limits, scope and sender checks, cycles, broken links, idle expiry, sustained-slow
+  wire limits, scope and sender checks, cycles, broken links, idle expiry and list snapshots, sustained-slow
   promotion, candidate validation without backoff, latency spikes, delayed probes, probe cadence,
   idle routers, clique discovery, offer caps, exponential backoff, link flapping, cold bridges,
   bridge wake-up, dead direct routes), the circuit table (selectable / routed / withdrawn, backups,
@@ -308,7 +308,10 @@ real `iroh-relay` 1.5.0 server started in-process:
 `python3 bench/bench_compare.py`: Pion `--release` against Rust `--release` (fat LTO), 1 warmup and
 9 strictly alternating rounds, identical stdout SHA-256 required. `endpoint_single_*` runs the
 Pion endpoints with `multipath: false`, the single-path work of the Rust program; `endpoint_*`
-keeps the default multipath setup. 0.3.1 on an idle Xeon VM, against 0.3.0 in the same rounds:
+keeps the default multipath setup. See the [0.3.3 results](../../BENCHMARKS.md#iroh_endpoint-v033)
+for both transfer sizes, paired comparisons against 0.3.2 and Rust, and allocation profiles.
+
+0.3.1 on an idle Xeon VM, against 0.3.0 in the same rounds:
 `endpoint_single` 0.42× (0.34×), `endpoint` 0.37× (0.31×), `demux` 0.38×, `mesh` 0.81×; see
 [`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v031). 0.3.0 on an idle Xeon VM
 (same run as 0.2.1): `demux` 0.41× (0.2.1: 0.38×), `endpoint` 0.31× (0.35×; the Pion endpoints now

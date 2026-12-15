@@ -6311,3 +6311,84 @@ The `blake3_derive_key` row is where the change shows: 3.63x the calls per secon
 and 5 RC operations per call instead of 24 and 44. `mesh 2000` did not get faster: at A, its 2,000
 rounds call `blake3_derive_key` 490 times in total, so `wipe` was a negligible share of that run;
 the paired median is -0.16%, inside the spread of the series.
+
+## `iroh_endpoint` v0.3.3
+
+Linux x86_64, Intel(R) Xeon(R) CPU @ 2.00GHz. Each process ran on logical CPU 1. One-minute load at the start of each series ranged from 0.53 to 0.99. The reading after the last series was 1.04.
+A is 0.3.2 at `2355eda2`, B is 0.3.3. Both use `crypto` 0.8.4, `quic` 0.3.9, `crypto_accel` 0.1.13
+and Pion `974cc451` in release mode. R uses Rust 1.100.1 in release mode with fat LTO and one codegen unit.
+The endpoint reference uses two single-path `noq-proto` 1.7.0 endpoints. The single-path rows compare
+the same migration work. The multipath rows keep a validated backup relay path on the Pion side.
+
+`packages/iroh_endpoint/bench/bench_compare.py --prebuilt-dir` ran B against A and separately
+against R with one warmup and nine alternating rounds per pair. In the first series the reference
+slot ran A with the same arguments as B, including `endpoint-single`. All stdout SHA-256 digests
+matched across both series for each workload. Ratios divide the reference time by B's time.
+The first ratio uses the two medians. The second uses the nine within-round ratios.
+
+| Workload | A/B | Paired median [min, p95] | R/B | Paired median [min, p95] |
+| --- | ---: | ---: | ---: | ---: |
+| `demux` | 1.043× | 1.025 [0.999, 1.122] | 0.395× | 0.396 [0.361, 0.443] |
+| `demux_slab` | 1.204× | 1.149 [0.576, 1.218] | 0.564× | 0.720 [0.434, 0.864] |
+| `mesh` | 1.051× | 1.055 [0.941, 1.075] | 1.368× | 1.379 [0.792, 1.848] |
+| `endpoint_32m` | 1.016× | 1.006 [0.965, 1.334] | 0.496× | 0.496 [0.348, 0.533] |
+| `endpoint_single_32m` | 0.962× | 0.962 [0.613, 1.026] | 0.567× | 0.593 [0.562, 0.646] |
+| `endpoint_64m` | 1.026× | 1.021 [0.631, 1.135] | 0.516× | 0.513 [0.317, 0.537] |
+| `endpoint_single_64m` | 1.002× | 0.984 [0.662, 1.021] | 0.617× | 0.610 [0.590, 0.681] |
+
+Each endpoint transfers 32 or 64 MiB each way plus 20,000 datagrams of 1,000 bytes.
+Demux processes 20 million packets individually or in batches of 64. Mesh runs 2,000 rounds on 24 nodes.
+Rates are MB/s for endpoint rows and ns/op for the others. B appears once per series.
+
+| Workload | Series | Median / min / p95 (ms) | Rate | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| `demux` | A | 248.12 / 242.51 / 260.97 | 12.41 | 6.00 |
+| `demux` | B vs A | 237.82 / 228.64 / 249.00 | 11.89 | 6.00 |
+| `demux` | R | 93.97 / 91.32 / 104.57 | 4.70 | 4.62 |
+| `demux` | B vs R | 238.20 / 231.37 / 251.77 | 11.91 | 6.00 |
+| `demux_slab` | A | 305.27 / 288.74 / 589.10 | 15.26 | 7.88 |
+| `demux_slab` | B vs A | 253.61 / 248.08 / 517.06 | 12.68 | 7.88 |
+| `demux_slab` | R | 195.74 / 191.17 / 386.22 | 9.79 | 6.88 |
+| `demux_slab` | B vs R | 347.17 / 249.64 / 524.49 | 17.36 | 7.88 |
+| `mesh` | A | 449.72 / 430.68 / 454.19 | 224860.11 | 5.25 |
+| `mesh` | B vs A | 427.97 / 417.81 / 454.89 | 213985.67 | 5.25 |
+| `mesh` | R | 576.70 / 564.55 / 952.00 | 288351.62 | 3.50 |
+| `mesh` | B vs R | 421.58 / 409.51 / 738.57 | 210787.98 | 5.25 |
+| `endpoint_32m` | A | 425.81 / 402.96 / 748.89 | 204.57 | 6.14 |
+| `endpoint_32m` | B vs A | 419.20 / 401.92 / 666.41 | 207.80 | 6.18 |
+| `endpoint_32m` | R | 214.72 / 207.60 / 384.50 | 405.69 | 15.32 |
+| `endpoint_32m` | B vs R | 432.70 / 404.42 / 779.03 | 201.32 | 6.13 |
+| `endpoint_single_32m` | A | 352.47 / 342.51 / 679.58 | 247.14 | 5.76 |
+| `endpoint_single_32m` | B vs A | 366.46 / 348.59 / 664.12 | 237.70 | 5.77 |
+| `endpoint_single_32m` | R | 210.39 / 204.45 / 245.52 | 414.04 | 15.41 |
+| `endpoint_single_32m` | B vs R | 371.18 / 345.86 / 392.31 | 234.68 | 5.76 |
+| `endpoint_64m` | A | 769.20 / 746.66 / 1236.80 | 200.49 | 6.22 |
+| `endpoint_64m` | B vs A | 749.45 / 721.94 / 1303.11 | 205.78 | 6.22 |
+| `endpoint_64m` | R | 384.52 / 360.50 / 398.95 | 401.06 | 15.69 |
+| `endpoint_64m` | B vs R | 744.77 / 733.04 / 1052.58 | 207.07 | 6.21 |
+| `endpoint_single_64m` | A | 621.20 / 605.70 / 813.92 | 248.26 | 5.76 |
+| `endpoint_single_64m` | B vs A | 619.77 / 605.64 / 1124.62 | 248.83 | 5.77 |
+| `endpoint_single_64m` | R | 381.69 / 368.13 / 663.67 | 404.03 | 15.62 |
+| `endpoint_single_64m` | B vs R | 618.30 / 594.89 / 1040.05 | 249.42 | 5.77 |
+
+Separate `--profile=alloc,rc` runs include setup. RC counts use the profile diff total, including destruction.
+
+| Workload | Managed objects A → B | Managed bytes A → B | Backing bytes A → B | RC operations A → B |
+| --- | ---: | ---: | ---: | ---: |
+| `demux` | 4,640 unchanged | 231,312 unchanged | 2,262,094 unchanged | 9,246 unchanged |
+| `demux_slab` | 4,643 unchanged | 231,480 unchanged | 4,459,120 unchanged | 9,254 unchanged |
+| `mesh` | 7,425,740 → 7,348,573 (-1.04%) | 386,543,680 → 382,222,328 (-1.12%) | 80,481,192 → 66,038,152 (-17.95%) | 36,389,082 → 35,475,940 (-2.51%) |
+| `endpoint_32m` | 1,942,071 unchanged | 106,578,976 unchanged | 345,730,004 unchanged | 29,117,308 unchanged |
+| `endpoint_single_32m` | 1,858,803 unchanged | 104,802,656 unchanged | 345,615,513 unchanged | 24,577,658 unchanged |
+
+The slab loop validates both offsets and dispatches without calling `classify_at` per packet.
+Scalar demux moved from 248.12 to 237.82 ms. Its classifier source is unchanged and the native
+instructions differ only in the displacement of the bounds panic call. The timing difference
+cannot be attributed to a classifier change. Slab results varied between series, with B at
+253.61 ms against A and 347.17 ms against R. Single-path 32 MiB slowed from 352.47 to
+366.46 ms (+3.97%). Single-path 64 MiB was nearly flat by median time, with a paired ratio of 0.984.
+
+Endpoint dispatch removes redundant
+map lookups and skips byte comparisons on identical path objects. Public events and queued outputs
+retain their ownership. Mesh sizes temporary arrays up front and only rebuilds expired route lists
+when an entry expires. Probe forwarding remains the largest managed allocation site.
