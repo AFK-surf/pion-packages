@@ -186,6 +186,23 @@ with addresses of at most 255 bytes, QUIC-observed addresses (4) and paths a dia
 QUIC bounds paths, connection IDs per path and NAT traversal addresses itself. Malformed input of any kind is counted and dropped,
 never a panic. No top-level state is mutable: every value is `Send` (`thread_smoke`).
 
+## Batched UDP and output (0.3.5)
+
+With `quic` 0.3.11 or later, transfer each exclusive UDP buffer to
+`ingest_udp_owned(now_us, src, ecn_bits, datagram)`. Never reuse the buffer or any alias.
+Call `flush(now_us)` once after the batch, even when the application has no writes.
+QUIC can then acknowledge several packets together. Disco, STUN and stateless QUIC
+responses are processed immediately. As with QUIC `ingest_us`, this defers the
+normal send poll. Protocol effects such as certificate verification, path
+maintenance and connection close can still produce output before `flush`.
+Use `handle_udp_owned` for immediate per-packet
+processing or `handle_udp` to keep the input bytes.
+
+`drain_outputs()` returns all pending sends and events in FIFO order. It detaches
+the queue in constant time when no prefix has been polled. After a partial
+`poll_output()`, it copies just the remaining entries. The returned array belongs
+to the caller. Process it in order, then drain again if callbacks queued more output.
+
 ## Receive buffer ownership (0.3.4)
 
 With `quic` 0.3.10 or later, `handle_udp_owned(now_us, src, ecn_bits, datagram)` can decrypt
@@ -197,7 +214,7 @@ and now gives that buffer to QUIC for in-place decryption. Custom transports kee
 
 ## Tests
 
-104 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
+109 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
 
 - `key_test.pion`: public keys, X25519 scalars, Montgomery forms and signatures of three seeds
   produced by `ed25519-dalek` 2.2; the `iroh::tls::name` snapshot and round trip; refused names,
@@ -318,7 +335,12 @@ real `iroh-relay` 1.5.0 server started in-process:
 `python3 bench/bench_compare.py`: Pion `--release` against Rust `--release` (fat LTO), 1 warmup and
 9 strictly alternating rounds, identical stdout SHA-256 required. `endpoint_single_*` runs the
 Pion endpoints with `multipath: false`, the single-path work of the Rust program; `endpoint_*`
-keeps the default multipath setup. The 0.3.4 driver hands each UDP output to `handle_udp_owned`
+keeps the default multipath setup. The 0.3.5 driver drains each side in one pass and
+flushes the destination once per UDP batch. The [0.3.5 results](../../BENCHMARKS.md#iroh_endpoint-v035)
+compare the original driver, the batch driver and Rust. [Measurements and profiles](BENCHMARKS.md)
+include the individual changes.
+
+The 0.3.4 driver hands each UDP output to `handle_udp_owned`
 once. See the [0.3.4 results](../../BENCHMARKS.md#iroh_endpoint-v034) for the borrowed control,
 the 0.3.3 baseline and Rust. See the [0.3.3 results](../../BENCHMARKS.md#iroh_endpoint-v033)
 for both transfer sizes, paired comparisons against 0.3.2 and Rust, and allocation profiles.

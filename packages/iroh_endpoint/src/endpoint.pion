@@ -237,10 +237,13 @@ pub struct IrohEndpoint {
   priv server : quic::QuicEndpoint
   priv cert : Bytes
   priv x_secret : Bytes
-  priv out : iroh_relay::Fifo[Output]
+  priv mut out_items : Array[Output]
+  priv mut out_head : Int
   priv conns : Map[UInt64, Conn]
   priv server_handles : Map[UInt64, UInt64]
   priv client_cids : Map[UInt64, UInt64]
+  priv mut last_rx_cid : UInt64
+  priv mut last_rx_conn : Option[Conn]
   priv mut next_client : UInt64
   priv peers : Map[(UInt64, UInt64, UInt64, UInt64), Peer]
   priv mut relays : Array[String]
@@ -311,8 +314,8 @@ pub fn IrohEndpoint::new(config : EndpointConfig, entropy : dyn quic::EntropySou
     None => ()
   }
   Ok(IrohEndpoint::{
-    config: config, stats: Stats::new(), entropy: entropy, server: server, cert: cert, x_secret: config.secret.x25519_secret(), out: iroh_relay::Fifo::new(),
-    conns: Map::new(), server_handles: Map::new(), client_cids: Map::new(), next_client: 0UL, peers: Map::new(), relays: relays, bound: [],
+    config: config, stats: Stats::new(), entropy: entropy, server: server, cert: cert, x_secret: config.secret.x25519_secret(), out_items: [], out_head: 0,
+    conns: Map::new(), server_handles: Map::new(), client_cids: Map::new(), last_rx_cid: 0UL, last_rx_conn: None, next_client: 0UL, peers: Map::new(), relays: relays, bound: [],
     stun_addrs: [], mapped: None, announced: [], generation: 1, stun_inflight: [], next_stun_us: -1L, tokens: l.unknown_disco_per_second,
     tokens_at_us: 0L, now: 0L, rx_src: None, rx_path: quic::PathAddr::unspecified(), tx_remote: Bytes::new(0), tx_addr: None,
     qad_addrs: [], custom_transports: [],
@@ -324,11 +327,11 @@ pub fn IrohEndpoint::new(config : EndpointConfig, entropy : dyn quic::EntropySou
 // ---------------------------------------------------------------------------
 
 fn IrohEndpoint::emit(self : IrohEndpoint, e : Event) -> Unit {
-  self.out.push(Output::Event(e))
+  self.out_items.push(Output::Event(e))
 }
 
 fn IrohEndpoint::room(self : IrohEndpoint) -> Bool {
-  if self.out.length() >= self.config.limits.max_queued_outputs {
+  if self.out_items.length() - self.out_head >= self.config.limits.max_queued_outputs {
     self.stats.output_dropped = self.stats.output_dropped + 1L
     return false
   }
@@ -338,7 +341,7 @@ fn IrohEndpoint::room(self : IrohEndpoint) -> Bool {
 fn IrohEndpoint::send_udp(self : IrohEndpoint, dst : netaddr::SocketAddr, ecn : Int, data : Bytes) -> Unit {
   if self.room() {
     self.stats.udp_tx = self.stats.udp_tx + 1L
-    self.out.push(Output::Udp(dst, ecn, data))
+    self.out_items.push(Output::Udp(dst, ecn, data))
   }
 }
 
@@ -348,7 +351,7 @@ fn IrohEndpoint::send_relay(self : IrohEndpoint, relay : Int, dst : iroh_relay::
   }
   if self.room() {
     self.stats.relay_tx = self.stats.relay_tx + 1L
-    self.out.push(Output::Relay(self.relays[relay], dst, ecn, data))
+    self.out_items.push(Output::Relay(self.relays[relay], dst, ecn, data))
   }
 }
 
@@ -425,7 +428,7 @@ fn IrohEndpoint::send_custom(self : IrohEndpoint, a : CustomAddr, ecn : Int, dat
   }
   if self.room() {
     self.stats.custom_tx = self.stats.custom_tx + 1L
-    self.out.push(Output::Custom(a, ecn, data))
+    self.out_items.push(Output::Custom(a, ecn, data))
   }
 }
 
@@ -1269,6 +1272,7 @@ fn IrohEndpoint::engine(self : IrohEndpoint, c : Conn) -> Option[quic::QuicConne
 }
 
 fn IrohEndpoint::drop_conn(self : IrohEndpoint, c : Conn) -> Unit {
+  self.last_rx_conn = None
   self.conns.remove(c.handle)
   for k in c.cids {
     if self.client_cids.get(k) == Some(c.handle) {
@@ -1414,6 +1418,7 @@ fn IrohEndpoint::conn_event_inner(self : IrohEndpoint, c : Conn, ev : quic::Quic
         // The peer retired one of our CIDs: it no longer routes to this connection.
         let k = get_u64(id, 0)
         if self.client_cids.get(k) == Some(c.handle) {
+          if self.last_rx_cid == k { self.last_rx_conn = None }
           self.client_cids.remove(k)
         }
       }
@@ -1632,10 +1637,12 @@ pub fn IrohEndpoint::connection_stats(self : IrohEndpoint, handle : UInt64) -> O
 
 ///| Handles server endpoint events.
 fn IrohEndpoint::endpoint_events(self : IrohEndpoint, evs : Array[quic::EndpointEvent]) -> Unit {
+  let mut previous : Option[Conn] = None
   for ev in evs {
     match ev {
       quic::EndpointEvent::Transmit(t) => self.send_path(t.path, t.ecn.bits(), t.data)
       quic::EndpointEvent::Accepted(h) => {
+        previous = None
         let handle = h * 2UL
         if self.conns.length() >= self.config.limits.max_connections || self.pending_handshakes() >= self.config.limits.max_pending_handshakes {
           self.stats.handshakes_refused = self.stats.handshakes_refused + 1L
@@ -1654,25 +1661,43 @@ fn IrohEndpoint::endpoint_events(self : IrohEndpoint, evs : Array[quic::Endpoint
         self.conns.set(handle, c)
         self.server_handles.set(h, handle)
       }
-      quic::EndpointEvent::Connection(h, e) => if self.server_handles.contains(h) {
-        match self.conns.get(h * 2UL) {
-          Some(c) => self.conn_event(c, e)
-          None => ()
+      quic::EndpointEvent::Connection(h, e) => {
+        let route = match previous {
+          Some(c) => if c.server == h { previous } else { self.conns.get(h * 2UL) }
+          None => self.conns.get(h * 2UL)
+        }
+        match route {
+          Some(c) => {
+            // Only keep a route across events that cannot close the connection
+            // or re-enter endpoint_events during verification.
+            previous = match e {
+              quic::QuicEvent::StreamData(_, _, _) => route
+              quic::QuicEvent::Datagram(_) => route
+              quic::QuicEvent::Writable => route
+              quic::QuicEvent::Transmit(_) => route
+              _ => None
+            }
+            self.conn_event(c, e)
+          }
+          None => previous = None
         }
       }
-      quic::EndpointEvent::Drained(h) => match self.server_handles.get(h) {
-        Some(handle) => match self.conns.get(handle) {
-          Some(c) => {
-            if c.connected {
-              self.emit(Event::Closed(handle, 0UL, "drained"))
-            } else {
-              self.emit(Event::ConnectFailed(handle, "handshake abandoned"))
+      quic::EndpointEvent::Drained(h) => {
+        previous = None
+        match self.server_handles.get(h) {
+          Some(handle) => match self.conns.get(handle) {
+            Some(c) => {
+              if c.connected {
+                self.emit(Event::Closed(handle, 0UL, "drained"))
+              } else {
+                self.emit(Event::ConnectFailed(handle, "handshake abandoned"))
+              }
+              self.drop_conn(c)
             }
-            self.drop_conn(c)
+            None => self.server_handles.remove(h)
           }
-          None => self.server_handles.remove(h)
+          None => ()
         }
-        None => ()
       }
     }
   }
@@ -1696,6 +1721,19 @@ fn quic_dcid_at(pkt : Bytes) -> Int {
   } else {
     -1
   }
+}
+
+///| Only live client CIDs are cached. New IDs are fresh, and retirement
+///| and connection removal clear the cached route before the next lookup.
+fn IrohEndpoint::rx_client(self : IrohEndpoint, cid : UInt64) -> Option[Conn] {
+  if self.last_rx_cid == cid && self.last_rx_conn is Some(_) {
+    return self.last_rx_conn
+  }
+  let handle = self.client_cids.get(cid).unwrap_or(0UL)
+  if handle == 0UL { return None }
+  self.last_rx_cid = cid
+  self.last_rx_conn = self.conns.get(handle)
+  self.last_rx_conn
 }
 
 fn IrohEndpoint::handle_quic(self : IrohEndpoint, pkt : Bytes, path : quic::PathAddr, ecn : Int) -> Unit {
@@ -1773,6 +1811,41 @@ pub fn IrohEndpoint::handle_udp_owned(self : IrohEndpoint, now_us : Int64, src :
     PacketKind::Disco => self.handle_disco(pkt, src, -1, None)
     PacketKind::Stun => self.handle_stun(pkt, src)
     PacketKind::Quic => self.handle_quic_owned(pkt, self.rx_udp_path(src), ecn)
+    PacketKind::Invalid => self.stats.invalid_rx = self.stats.invalid_rx + 1L
+  }
+}
+
+fn IrohEndpoint::ingest_quic_owned(self : IrohEndpoint, pkt : Bytes, path : quic::PathAddr, ecn : Int) -> Unit {
+  self.stats.quic_rx = self.stats.quic_rx + 1L
+  let code = quic::EcnCodepoint::from_bits(ecn)
+  let at = quic_dcid_at(pkt)
+  if at >= 0 {
+    match self.rx_client(get_u64(pkt, at)) {
+      Some(c) => match c.client {
+        Some(cl) => {
+          let evs = cl.ingest_us(pkt, path, code, self.now)
+          self.conn_events(c, evs)
+          return
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  let evs = self.server.ingest_us(pkt, path, code, self.now)
+  self.endpoint_events(evs)
+}
+
+///| Takes exclusive ownership of one UDP datagram. Do not reuse it or
+///| any alias. Call `flush(now_us)` once after the batch to send queued QUIC
+///| traffic. Disco, STUN and stateless QUIC responses are processed immediately.
+pub fn IrohEndpoint::ingest_udp_owned(self : IrohEndpoint, now_us : Int64, src : netaddr::SocketAddr, ecn : Int, pkt : Bytes) -> Unit {
+  self.now = now_us
+  self.stats.udp_rx = self.stats.udp_rx + 1L
+  match classify(pkt) {
+    PacketKind::Disco => self.handle_disco(pkt, src, -1, None)
+    PacketKind::Stun => self.handle_stun(pkt, src)
+    PacketKind::Quic => self.ingest_quic_owned(pkt, self.rx_udp_path(src), ecn)
     PacketKind::Invalid => self.stats.invalid_rx = self.stats.invalid_rx + 1L
   }
 }
@@ -1987,7 +2060,34 @@ pub fn IrohEndpoint::next_timeout_us(self : IrohEndpoint) -> Option[Int64] {
 
 ///| The next output (sends and events) in order.
 pub fn IrohEndpoint::poll_output(self : IrohEndpoint) -> Option[Output] {
-  self.out.pop()
+  if self.out_head == self.out_items.length() { return None }
+  let item = self.out_items[self.out_head]
+  self.out_head = self.out_head + 1
+  if self.out_head == self.out_items.length() {
+    self.out_items.clear()
+    self.out_head = 0
+  } else if self.out_head >= 1024 && self.out_head * 2 >= self.out_items.length() {
+    self.compact_outputs()
+  }
+  Some(item)
+}
+
+fn IrohEndpoint::compact_outputs(self : IrohEndpoint) -> Unit {
+  let rest : Array[Output] = Array::with_capacity(self.out_items.length() - self.out_head)
+  for i in self.out_head..<self.out_items.length() {
+    rest.push(self.out_items[i])
+  }
+  self.out_items = rest
+  self.out_head = 0
+}
+
+///| Takes all pending sends and events in order. With no partially polled
+///| prefix this transfers the entire array in constant time.
+pub fn IrohEndpoint::drain_outputs(self : IrohEndpoint) -> Array[Output] {
+  if self.out_head != 0 { self.compact_outputs() }
+  let items = self.out_items
+  self.out_items = []
+  items
 }
 
 ///| Packet counters.
