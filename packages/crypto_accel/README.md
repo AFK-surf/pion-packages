@@ -105,6 +105,68 @@ a 12-byte nonce passes the prefix to the fused kernel directly, other nonce leng
 portable backend copy the header and run the separate-AAD form (`aes_gcm_fast_test.pion`). No C
 source changed.
 
+## GHASH in the POLYVAL domain, X25519 on radix 2^64 (0.1.11)
+
+No API or output change; every result is byte-identical to 0.1.10.
+
+- **AES-GCM on x86-64** keeps GHASH in the byte-reversed POLYVAL domain (RFC 8452 Appendix A):
+  a block enters the field with one PSHUFB instead of a 15-instruction bit reflection, the hash
+  key is H' = mulX_POLYVAL(ByteReverse(H)) (powers H'^1..H'^8 in the same 368-byte schedule),
+  and each 128-byte chunk is reduced with two carry-less multiplications instead of three. AES-NI
+  detection now also requires SSSE3. Seal and open keep the ciphertext in registers between the
+  CTR XOR and GHASH, and issue each chunk's eight AES streams between the multiplications of
+  independent GHASH input (the previous chunk when sealing, the same chunk when opening), on the
+  128-bit and the VAES / VPCLMULQDQ paths. The last 1..127 bytes run in one pass (up to eight
+  keystream blocks, one aggregated reduction with the length block when it fits): a 1018-byte
+  QUIC datagram is 7 chunks and one 122-byte tail. The nonce block is built in registers and the
+  tag is compared in registers, without stack copies or byte-wise erasure. ARM64 keeps its
+  reflected-bit representation (RBIT is one instruction) behind the same `gf_in` / `gf_fold`
+  interface and is bit-for-bit the 0.1.10 kernel.
+- **X25519 on x86-64 with BMI2 and ADX** (CPUID leaf 7, cached per process) runs the RFC 7748
+  ladder on four 64-bit limbs: MULX products on two carry chains (ADCX / ADOX), 16 multiplies per
+  multiplication and 10 per squaring instead of 25 and 15. Constant time, inline assembly for
+  GCC and Clang (including Clang for `x86_64-pc-windows-msvc`); other CPUs keep radix 2^51. The
+  Edwards operations (public keys, signatures, verification) stay on radix 2^51: measured per
+  operation, the radix-2^64 multiplication is only about 10% faster (it is bound by carry-flag
+  instructions) and its additions cost more, so a point addition step would be slower. The
+  radix-2^51 ladder skips the carry of differences that feed a multiplication directly (bounds in
+  `fe_sub_nc`) and erases its state in one block.
+- Tests: every length 0..300 and 1000 / 1018 / 1200 / 1452 / 4096 / 16384 bytes against
+  `crypto` with a forged-byte check (`aes_gcm_fast_test.pion`), and the ladder against `crypto`
+  on u = 0, 1, p - 1, p, p + 1, 2^255 - 1, 2^256 - 1, order-8 points and random values
+  (`curve25519_test.pion`).
+
+Strictly alternating A/B (rounds alternate AB and BA) on an idle 2-vCPU Intel Xeon VM at 2.00 GHz (AES-NI, PCLMULQDQ, AVX2,
+BMI2, ADX; no VAES, so the 128-bit path), `--release`, one pinned core, 1 warmup + 9 rounds (15
+for the Curve25519 and handshake rows), identical stdout; medians, details in
+[BENCHMARKS.md](../../BENCHMARKS.md#crypto_accel-0111-ghash-in-the-polyval-domain-x25519-on-radix-264):
+
+| Workload | 0.1.10 | 0.1.11 | 0.1.11 / 0.1.10 |
+| --- | ---: | ---: | ---: |
+| AES-128-GCM seal 1000 B | 1009 MB/s | 1282 MB/s | 1.27× (+27%) |
+| AES-128-GCM seal 1200 B | 1140 MB/s | 1506 MB/s | 1.32× (+32%) |
+| AES-128-GCM seal 16 KiB | 1807 MB/s | 3255 MB/s | 1.80× (+80%) |
+| AES-128-GCM open 1000 B | 1489 MB/s | 2262 MB/s | 1.52× (+52%) |
+| AES-128-GCM open 1200 B | 1591 MB/s | 2481 MB/s | 1.56× (+56%) |
+| AES-128-GCM open 16 KiB | 2037 MB/s | 3249 MB/s | 1.59× (+59%) |
+| AES-256-GCM seal 1000 B | 887 MB/s | 1097 MB/s | 1.24× (+24%) |
+| AES-256-GCM seal 1200 B | 950 MB/s | 1266 MB/s | 1.33× (+33%) |
+| AES-256-GCM seal 16 KiB | 1644 MB/s | 2594 MB/s | 1.58× (+58%) |
+| AES-256-GCM open 1000 B | 1310 MB/s | 1877 MB/s | 1.43× (+43%) |
+| AES-256-GCM open 1200 B | 1406 MB/s | 2115 MB/s | 1.50× (+50%) |
+| AES-256-GCM open 16 KiB | 1733 MB/s | 2742 MB/s | 1.58× (+58%) |
+| X25519 shared secret | 50.51 µs | 42.98 µs | 1.17× (+17%) |
+| X25519 public key | 20.67 µs | 19.70 µs | 1.05× (+5%) |
+| Ed25519 sign (130 B) | 23.28 µs | 22.78 µs | 1.02× (+2%) |
+| Ed25519 verify (130 B) | 59.05 µs | 60.39 µs | 0.98× (-2%) |
+| Ed25519 verify, prepared key | 52.18 µs | 50.12 µs | 1.04× (+4%) |
+| quic datagram 50k x 1000 B | 5.54 µs | 4.55 µs | 1.22× (+22%) |
+| quic bulk 64 MiB | 304 MB/s | 345 MB/s | 1.14× (+14%) |
+| quic handshake x 1000 | 660.47 µs | 659.82 µs | 1.00× (+0%) |
+
+The Ed25519 rows are within the run-to-run spread (their code is unchanged apart from erasure);
+the QUIC handshake is dominated by other work and is unchanged.
+
 ## Single AES blocks
 
 `AesBlockKey::new(key)` expands a 16- or 32-byte AES key once; `encrypt_block_into(src,
@@ -121,7 +183,7 @@ after).
 `x25519`, `x25519_public_key`, `ed25519_public_key`, `ed25519_sign`,
 `ed25519_verify_strict`, `sha256` and `hmac_sha256` have the signatures, results
 and errors of the `crypto` functions of the same name. On the native targets
-they run radix-2^51 Curve25519 kernels (RFC 7748 ladder; ref10 fixed-base comb
+they run radix-2^51 Curve25519 kernels (RFC 7748 ladder, on radix 2^64 with BMI2 + ADX since 0.1.11; ref10 fixed-base comb
 with signed radix-16 digits for public keys and signatures; variable-time
 sliding-window double-scalar multiplication only for verification) and SHA-256
 with the x86-64 SHA extensions or the ARMv8 SHA-256 instructions (on x86-64 without SHA extensions,

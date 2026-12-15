@@ -4492,6 +4492,62 @@ Pion was slower in both workloads. Go's amd64 Keccak permutation is hand-written
 - `sha3` SHA-256: `56628e148a5e33247dbb803f87ed9a04f66a43d229f23d9f9d7d73146a38eee9`
 - `mlkem768` SHA-256: `98e889f791c90f072f490905f2fb762aecdd2733072611978d5459704c4927a2`
 
+## crypto_accel 0.1.11: GHASH in the POLYVAL domain, X25519 on radix 2^64
+
+A = `crypto_accel` 0.1.10 (`15c8a451`), B = 0.1.11; same Pion compiler (`974cc451`), `--release`,
+C kernels built by the host `cc` (GCC 14) with the package's `-O3`. Strictly alternating
+`scripts/bench_compare.py` runs (rounds alternate AB and BA), one pinned core, 1 warmup + 9 rounds (15 for the X25519, Ed25519
+and handshake rows, re-run after a noisy-neighbour burst hit both sides of the first run), stdout
+SHA-256 identical between A and B in every row. Machine: idle 2-vCPU Intel Xeon VM at 2.00 GHz,
+AES-NI + PCLMULQDQ + AVX2 + BMI2 + ADX, no VAES (the 128-bit AES-GCM path). Workloads: a
+deterministic Pion driver calling `seal_in_place_fast` (1,000,000 x 1000 B, 833,333 x 1200 B,
+60,000 x 16 KiB; 21-byte AAD) and `open_in_place_fast` on a fresh copy of one sealed record per call
+(the copy is included in the open rows), `x25519` / `x25519_public_key` / `Ed25519KeyPair::sign` /
+`ed25519_verify_strict` / `Ed25519VerifyingKey::verify_strict`, and `packages/quic/bench/pion`
+(`datagram 50000 1000`, `bulk 67108864 1200`, `handshake 1000`). Medians:
+
+| Workload | Xeon 0.1.10 | Xeon 0.1.11 | Xeon 0.1.11 / 0.1.10 |
+| --- | ---: | ---: | ---: |
+| AES-128-GCM seal 1000 B | 1009 MB/s | 1282 MB/s | 1.27× (+27%) |
+| AES-128-GCM seal 1200 B | 1140 MB/s | 1506 MB/s | 1.32× (+32%) |
+| AES-128-GCM seal 16 KiB | 1807 MB/s | 3255 MB/s | 1.80× (+80%) |
+| AES-128-GCM open 1000 B | 1489 MB/s | 2262 MB/s | 1.52× (+52%) |
+| AES-128-GCM open 1200 B | 1591 MB/s | 2481 MB/s | 1.56× (+56%) |
+| AES-128-GCM open 16 KiB | 2037 MB/s | 3249 MB/s | 1.59× (+59%) |
+| AES-256-GCM seal 1000 B | 887 MB/s | 1097 MB/s | 1.24× (+24%) |
+| AES-256-GCM seal 1200 B | 950 MB/s | 1266 MB/s | 1.33× (+33%) |
+| AES-256-GCM seal 16 KiB | 1644 MB/s | 2594 MB/s | 1.58× (+58%) |
+| AES-256-GCM open 1000 B | 1310 MB/s | 1877 MB/s | 1.43× (+43%) |
+| AES-256-GCM open 1200 B | 1406 MB/s | 2115 MB/s | 1.50× (+50%) |
+| AES-256-GCM open 16 KiB | 1733 MB/s | 2742 MB/s | 1.58× (+58%) |
+| X25519 shared secret | 50.51 µs | 42.98 µs | 1.17× (+17%) |
+| X25519 public key | 20.67 µs | 19.70 µs | 1.05× (+5%) |
+| Ed25519 sign (130 B) | 23.28 µs | 22.78 µs | 1.02× (+2%) |
+| Ed25519 verify (130 B) | 59.05 µs | 60.39 µs | 0.98× (-2%) |
+| Ed25519 verify, prepared key | 52.18 µs | 50.12 µs | 1.04× (+4%) |
+| quic datagram 50k x 1000 B | 5.54 µs | 4.55 µs | 1.22× (+22%) |
+| quic bulk 64 MiB | 304 MB/s | 345 MB/s | 1.14× (+14%) |
+| quic handshake x 1000 | 660.47 µs | 659.82 µs | 1.00× (+0%) |
+
+Every row is listed, including the unchanged ones: the Ed25519 rows move within the run-to-run
+spread (their field arithmetic is unchanged; the minimum of B is within 0.33% of A or below it),
+and the QUIC handshake is dominated by work outside these kernels. The VAES / VPCLMULQDQ path was
+checked for correctness (62,014 differential cases against OpenSSL with `wide=1`, sanitizers) on
+a shared AMD Zen 4 host; no idle VAES VM was available for an A/B in this release.
+
+Why the Edwards operations stay on radix 2^51 (TSC ticks per operation, Xeon above, GCC 14):
+
+| Field operation | radix 2^51 | radix 2^64 MULX/ADX |
+| --- | ---: | ---: |
+| multiplication, latency | 40.9 | 33.3 |
+| multiplication, throughput (4 chains) | 30.5 | 27.5 |
+| squaring, throughput | 32.7 | 21.2 |
+| subtraction, latency | 10.6 | 9.8 |
+| addition, latency | 0.3 | 9.7 |
+
+The ladder is squaring-heavy and gains; a fixed-base comb step (7 multiplications, 6 additions or
+subtractions and a radix-2^51 table entry to convert) would cost about 255 ticks against 231.
+
 ## crypto_accel 0.1.8: SHA-256 on x86-64 without SHA extensions
 
 0.1.8 adds two SHA-256 block kernels for x86-64 CPUs without the SHA extensions: the message
