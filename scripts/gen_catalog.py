@@ -81,6 +81,8 @@ PACKAGE_META = {
                ["cookie", "http", "rfc6265", "samesite", "chips", "psl", "public-suffix", "cookie-jar", "浏览器"]),
     "crdt": ("core-utils", "Yjs/YATA CRDT engine (YText, YArray, YMap) with Yjs Update v1 wire compatibility",
              ["crdt", "yjs", "yata", "collaboration", "sync", "ytext", "ymap", "协同编辑"]),
+    "y_protocols": ("web-net", "Yjs y-protocols wire codecs: Sync Step1/Step2/Update, y-websocket framing, and Sans-IO Awareness",
+                    ["yjs", "y-protocols", "sync", "awareness", "crdt", "lib0", "sans-io", "collaboration", "协同编辑"]),
     "cron": ("core-utils", "Cron expression parser and calendar scheduler with Quartz L/W/# extensions and macros",
              ["cron", "crontab", "schedule", "quartz", "timer", "next-run", "定时任务"]),
     "crypto": ("crypto-auth", "SHA-1/2, BLAKE2/3, HMAC/HKDF, PBKDF2/scrypt, AES-GCM/CBC, (X)ChaCha20, Ed/X25519/ristretto255, P-256/384, RSA",
