@@ -6265,3 +6265,49 @@ Echo and bulk paired medians improved in both series. X25519 changed direction
 between series and took 1.57% longer by the 30-round paired median. Hybrid
 handshakes were nearly flat in that series. These samples do not establish a
 handshake speedup or rule out a small slowdown.
+
+## crypto v0.8.4
+
+2026-12-15. A is crypto v0.8.3 (`2de3eabd`), B is crypto v0.8.4. Both use the same prebuilt Pion
+`974cc451` with native `--release`. The `crypto` driver `packages/crypto/bench/pion_bench` gains a
+`blake3_derive` mode (1,000,000 `blake3_derive_key` calls with a 26-byte context and 32 bytes of
+key material); the A binary was built from the A sources with that driver file copied in, so both
+run the same loop. `mesh 2000` is the `iroh_endpoint` circuit-router workload, whose circuit ids
+are `blake3_derive_key` outputs.
+
+One series on an idle cloud Linux x86_64 VM (Intel(R) Xeon(R) CPU @ 2.20GHz, 12 vCPUs) with
+`scripts/bench_compare.py`: one warmup per binary, then 9 rounds in alternating AB / BA order.
+SHA-256 prefixes identify stdout that matched across binaries and runs. Times are median / min /
+p95 in ms. Δ compares medians (B/A − 1). Paired Δ reports median / min / p95 of each round's
+B/A − 1. Negative values mean less time. Rates are ns/op. RSS uses decimal MB. One-minute load
+sampled before and after each workload ranged from 1.46 to 1.79.
+
+| Workload | A ms | B ms | Δ | Paired Δ | Rate A → B | Peak RSS MB A → B | SHA-256 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 1,000,000 × `blake3_derive_key` (32 B) | 4300.59 / 4289.56 / 4360.12 | 1186.19 / 1183.97 / 1189.03 | -72.42% | -72.43% / -72.87% / -72.31% | 4300.59 → 1186.19 | 1.84 → 1.84 | `e375ea7357b7` |
+| `iroh_endpoint` `mesh 2000` | 461.22 / 459.81 / 470.63 | 461.98 / 458.26 / 464.41 | +0.17% | -0.16% / -2.07% / +0.84% | 230611.32 → 230991.92 | 5.24 → 5.24 | `a7f03f53ed04` |
+
+Separate native x86-64 `--profile=alloc,rc` runs count managed allocations and RC increments and
+decrements, including atomic ones. `crypto` columns sum self counts for functions in that package;
+process totals include the driver and dependencies.
+
+| Workload | `crypto` allocations A → B | `crypto` RC A → B | Process allocations A → B | Process RC A → B |
+|---|---:|---:|---:|---:|
+| 1,000,000 × `blake3_derive_key` | 24,000,002 → 3,000,002 (-87.50%) | 36,000,001 → 4,000,001 (-88.89%) | 24,000,009 → 3,000,009 (-87.50%) | 44,000,011 → 5,000,011 (-88.64%) |
+| `mesh 2000` | 11,760 → 1,470 (-87.50%) | 21,070 → 1,960 (-90.70%) | 7,436,030 → 7,425,740 (-0.14%) | 28,982,470 → 28,963,360 (-0.07%) |
+
+What changed:
+- `blake3`, `blake3_xof`, `blake3_keyed`, `blake3_derive_key` and `blake3_derive_key_xof` hash an
+  input of at most 1,024 bytes (one chunk, so no chaining-value stack) in two scratch arrays of 24
+  and 16 words instead of building a streaming `Blake3Hasher` (key, chaining value, block words,
+  output words, a 64-byte buffer and a 432-word stack). `derive_key` with a context of at most
+  1,024 bytes reads the context string in place and runs both passes in the same two arrays. The
+  keyed and derive-key paths zero both arrays before returning, as `wipe` did before.
+- `Blake3Hasher` records the highest stack depth it reached; `wipe` and `reset` clear only the
+  stack words below it (all words above it were never written) and clear the other arrays in
+  separate loops, instead of 432 iterations with four range checks each.
+
+The `blake3_derive_key` row is where the change shows: 3.63x the calls per second, 3 allocations
+and 5 RC operations per call instead of 24 and 44. `mesh 2000` did not get faster: at A, its 2,000
+rounds call `blake3_derive_key` 490 times in total, so `wipe` was a negligible share of that run;
+the paired median is -0.16%, inside the spread of the series.
