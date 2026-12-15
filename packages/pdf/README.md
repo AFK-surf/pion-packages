@@ -2,7 +2,7 @@
 
 A pure Pion, zero-`World`, zero-`extern "C"` PDF 1.4 document builder and structural validator, backed by `packages/flate` for RFC 1950 `/FlateDecode`.
 
-Safe to use from several native threads: the only state shared between documents is the mutex-protected counter their `ImageId` ownership tags (`1..=32766`, cycling) come from (`packages/pdf/thread_smoke` runs 8 threads in CI).
+Safe to use from several native threads: the only state shared between documents are the two mutex-protected counters for `ImageId` ownership tags (`1..=32766`, cycling) and 64-bit monotonic `OutlineId` document IDs (`packages/pdf/thread_smoke` runs 8 threads in CI).
 
 ## Features
 
@@ -56,7 +56,7 @@ let bytes = doc.encode()
 
 Measured on `Linux x86_64` (`AFK-surf/pion@974cc45155`) via `scripts/bench_compare.py` (`--warmup 1 --rounds 5`, strictly interleaved, mandatory stdout SHA-256 verification) against **Rust `pdf-writer 0.12.1` + `flate2 1.1` (`rust_backend`, `--release`)** (Peak RSS measured via `wait4` `ru_maxrss`):
 
-| Workload | Pion v0.2.0 Median (Min / P95) | Pion v0.1.1 (Linux) | Rust `pdf-writer` Median (Min / P95) | Pion Throughput / ns/op | Pion Peak RSS | Rust Peak RSS | Speedup vs Rust |
+| Workload | Pion v0.2.0 Median (Min / P95) | Historical v0.1.1 (Linux) | Rust `pdf-writer` Median (Min / P95) | Pion Throughput / ns/op | Pion Peak RSS | Rust Peak RSS | Speedup vs Rust |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 100-Page Vector + Text Report (`/FlateDecode`) | 11.23 ms (10.04 / 13.05) | 14.45 ms (0.44×) | 9.87 ms (7.24 / 25.49) | 112.3 us/page | 3.39 MiB | 2.96 MiB | **0.88×** |
 | 10-Page 800×600 RGBA Image Export (`/FlateDecode`, 14.4 MB RGB) | 93.09 ms (92.68 / 100.11) | 125.09 ms (0.81×) | 106.73 ms (97.93 / 141.13) | 154.70 MB/s | 23.57 MiB | 23.28 MiB | **1.15×** |
