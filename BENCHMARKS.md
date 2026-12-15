@@ -1185,7 +1185,20 @@ SHA-256：`3e1929251b4f124f4f35012b86df7c3b1ad83579b233cee32aacc5fb05a48ece`
 
 ### highlight
 
-参考实现：Node.js [`prismjs`](https://github.com/PrismJS/prism)（Node.js `v24.22.2`），分类准确率另对照 `shiki`。详见 [`packages/highlight/README.md`](packages/highlight/README.md)。
+参考实现：Node.js [`prismjs`](https://github.com/PrismJS/prism)（Node.js `v24.22.1`/`v24.22.2`），分类准确率另对照 `shiki`。详见 [`packages/highlight/README.md`](packages/highlight/README.md)。
+
+**v0.3.0 原 9 语种头对头 Token 流基准（`Linux x86_64`，`sh packages/highlight/bench/run_bench.sh`，`--warmup 1 --rounds 5`，严格交替，SHA-256 `1fec95f5f26869f0...` 一致）**
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `node-prismjs` | 724.529 | 719.102 | 758.632 | 11.48 | 98.93 MiB | 1.00x (baseline) |
+| `pion-highlight` (v0.3.0) | 99.759 | 96.093 | 114.540 | 83.36 | 2.42 MiB | **7.26x** |
+
+**v0.3.0 新增 11 语种独立吞吐基准（`Linux x86_64`，`sh packages/highlight/bench/run_bench.sh --extra`，`corpus_extra.txt` × 2000 = `3,812,000 B`，单实现，SHA-256 `398783fd0c304c32...`）**
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `pion-highlight-w2` (v0.3.0) | 63.684 | 53.694 | 68.386 | 59.86 | 2.07 MiB |
 
 **v0.2.0 HTML 端到端（`audit/run_audit.sh` §5a / §5b，`highlight_html` vs `prismjs` HTML，SHA-256 一致）**
 
@@ -1194,9 +1207,8 @@ SHA-256：`3e1929251b4f124f4f35012b86df7c3b1ad83579b233cee32aacc5fb05a48ece`
 | §5a corpus × 20（756 KB） | 23.08 ms | 32.76 MB/s | 2.52 MiB | **6.67x** |
 | §5b 1 MiB minified JS | 48.33 ms | 21.69 MB/s | 33.42 MiB | **15.55x** |
 
-- 19 项 1 MiB 病态扫描全部线性，9–75 ms（`prismjs` 有 4 项超时）。
-- tricky cases 逐字节分类准确率 98.9–100%（对照 `shiki` / `prismjs`）。
-- 24 门语言；216/216 单测、35/35 红队。
+- 35 门语言（保持原 24 种枚举顺序与 ID `0..23` 不变，新增 `Graphql`/`Latex`/`Typst`/`Lua`/`Zig`/`Elixir`/`Dart`/`Scala`/`R`/`Mermaid`/`Ini`）；288/288 单测（含全 35 语种 `invariants_test.pion` 增量等价与对抗测试、全 35 语种 `redteam_coverage_test.pion` UTF-8 恶意输入边界矩阵）、8 线程并发冒烟 `wrong=0`、4 模式 `wasm_smoke` SHA-256 一致、`.pionsig` 0 个 `@pion-mut-global`。
+- `packages/highlight/audit`（v0.2.0 红队套件）：35/35 红队用例通过；19 项 1 MiB 病态扫描全部线性，9–75 ms（`prismjs` 有 4 项超时）；原 9/24 语种 tricky cases 逐字节分类准确率 98.9–100%（对照 `shiki` / `prismjs`）。
 
 v0.1.0 历史数据（9 语言 token 流 + 无损重建，8,316,000 B：112.973 ms vs 1,354.656 ms，11.99x）见包 README。本组仅对照 JavaScript 参考实现。
 

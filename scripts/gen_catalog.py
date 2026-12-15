@@ -150,7 +150,7 @@ PACKAGE_META = {
                 ["graphql", "query", "sdl", "schema", "parser", "minify", "查询"]),
     "hcl": ("data-formats", "HashiCorp HCL2 parser, evaluator with built-in functions and hclwrite-style formatter",
             ["hcl", "hcl2", "terraform", "config", "hashicorp", "cty", "配置"]),
-    "highlight": ("markup-docs", "Incremental line-state syntax highlighter for 24 languages with HTML output",
+    "highlight": ("markup-docs", "Incremental line-state syntax highlighter for 35 languages with HTML/ANSI output",
                   ["highlight", "syntax", "code", "tokenizer", "shiki", "html", "语法高亮"]),
     "hls": ("media-graphics", "RFC 8216 / 8216bis LL-HLS (.m3u8) Master/Media playlist parser, validator, ABR selector and serializer",
             ["hls", "m3u8", "ll-hls", "rfc8216", "streaming", "playlist", "abr", "video", "流媒体"]),

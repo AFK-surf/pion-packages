@@ -1,10 +1,10 @@
 # `highlight`
 
-Pure Pion zero-allocation, line-state incremental syntax highlighting engine (24 languages including Java, Kotlin, Swift, C#, PHP, Ruby, Dockerfile, and Markdown), designed to replace JavaScript `shiki` / `prismjs` for native and WebAssembly editors and code viewers.
+Pure Pion zero-allocation, line-state incremental syntax highlighting engine (35 languages, preserving v0.2.0 IDs `0..23` and adding GraphQL, LaTeX, Typst, Lua, Zig, Elixir, Dart, Scala, R, Mermaid, and INI in v0.3.0), designed to replace JavaScript `shiki` / `prismjs` for native and WebAssembly editors and code viewers.
 
-Zero regex backtracking, zero JavaScript, zero C glue, zero `World` dependency, `Send`-safe immutable value types, and dual-target verified on **Native (`arm64_apple`)** and **WebAssembly (`wasm32`)**.
+Zero regex backtracking, zero JavaScript, zero C glue, zero `World` dependency, 0 `@pion-mut-global`, `Send`-safe immutable value types, and dual-target verified on **Native** and **WebAssembly (`wasm32`)**.
 
-## Supported Languages (24 Languages & Aliases)
+## Supported Languages (35 Languages & Aliases)
 
 | Language | Canonical & Aliases | Highlights & Incremental State |
 | --- | --- | --- |
@@ -32,6 +32,17 @@ Zero regex backtracking, zero JavaScript, zero C glue, zero `World` dependency, 
 | `Css` | `css`, `scss` | Selectors (`.cls`, `#id`, nested `@media` & SCSS), `//` & `/* */` comments, `$var` variables, negative numbers (`-1.5em`), `#hex` colors, `!important` |
 | `Diff` | `diff`, `patch` | `diff --git`, `---`/`+++`, `@@ ... @@` headers, `+` added lines, `-` deleted lines |
 | `Markdown` | `markdown`, `md` | Headings, fenced code blocks ```` ``` ```` / `~~~`, inline `` `code` ``, `**bold**`, `_italic_`, list markers, blockquotes, `[label](url)` links |
+| `Graphql` | `graphql`, `gql` | Schema & query keywords, multiline `"""..."""` block strings (with `\"""`), `$variables`, `@directives`, `#` comments, `...` spread |
+| `Latex` | `latex`, `tex` | `\begin{env}`/`\end{env}` environments, structural commands, `%` comments & `\%` escapes, inline `$...$` & multiline display `$$...$$` math |
+| `Typst` | `typst`, `typ` | Nested `/* /* */ */` & `//` comments, `#let`/`#set`/`#show`, multiline strings, raw blocks ```` ``` ````, multiline `$...$` math, `<label>`, `@ref`, length units (`12pt`, `2cm`) |
+| `Lua` | `lua` | Arbitrary-level multiline `--[=[...]=]` long comments & `[=[...]=]` long strings, `::label::`, hex floats, `~=`/`..`/`...` |
+| `Zig` | `zig` | `@import`/`@as` builtins, `\\` multiline string literals, arbitrary bit-width integer types (`u7`, `i128`), `///`/`//!` doc comments |
+| `Elixir` | `elixir`, `ex`, `exs` | Multiline `"""` / `'''` heredocs, `~s`/`~r`/`~w` sigils & sigil heredocs, `@doc`/`@moduledoc` attributes, `:atoms`, keyword list keys, `\|>` pipe |
+| `Dart` | `dart` | Nested `/* /* */ */` comments, `r"..."`/`r"""..."""` raw & triple-quoted strings, `@override` annotations, `??`/`?.`/`?..`/`..` null-aware & cascade ops |
+| `Scala` | `scala`, `sc` | Nested `/* /* */ */` comments, multiline raw `"""..."""` & interpolated `s"..."`/`raw"..."` strings, `@tailrec` annotations, Scala 3 `given`/`using`/`enum` |
+| `R` | `r` | `<-`/`<<-`/`\|>` operators, `%in%`/`%>%` infix operators, `#` comments, `TRUE`/`FALSE`/`NA`/`Inf`, `42L` suffixes, `pkg::fn` |
+| `Mermaid` | `mermaid`, `mmd` | Diagram keywords (`flowchart`, `sequenceDiagram`, `classDiagram`, `stateDiagram-v2`, `subgraph`), `-->`/`-.->`/`->>`/`==>` arrows, `%%` comments |
+| `Ini` | `ini`, `cfg`, `conf`, `properties` | `[section]` headers, `key = val` & `key: val` properties, `;` & `#` full-line/inline comments, booleans & numbers |
 
 ## Architecture
 
@@ -48,7 +59,7 @@ Zero regex backtracking, zero JavaScript, zero C glue, zero `World` dependency, 
 ## Public API
 
 ```pion
-pub enum Language { Pion, Rust, Go, TypeScript, JavaScript, Python, C, Cpp, Json, Toml, Yaml, Sql, Shell, Html, Css, Diff, Markdown, Java, Kotlin, Swift, CSharp, Php, Ruby, Dockerfile }
+pub enum Language { Pion, Rust, Go, TypeScript, JavaScript, Python, C, Cpp, Json, Toml, Yaml, Sql, Shell, Html, Css, Diff, Markdown, Java, Kotlin, Swift, CSharp, Php, Ruby, Dockerfile, Graphql, Latex, Typst, Lua, Zig, Elixir, Dart, Scala, R, Mermaid, Ini }
 pub enum TokenKind { Plain, Keyword, Type, Function, String, Number, Comment, Operator, Punctuation, Constant, Attribute, Property, Tag, Variable, Namespace, DiffAdd, DiffDel, DiffHeader }
 pub val struct Span { pub start : Int, pub end : Int, pub kind : TokenKind }
 pub val struct LineState { pub mode : Int, pub depth : Int, pub delim : Int, pub sub_mode : Int, pub sub_depth : Int, pub sub_delim : Int, pub tag : String }
@@ -67,9 +78,22 @@ pub fn highlight_ansi(lang : Language, src : String) -> String
 
 ## Verification & Head-to-Head Benchmark
 
-- **Tests**: **216 tests** across `languages_test.pion` (32), `systems_lang_test.pion` (48), `scripting_lang_test.pion` (40), `data_web_lang_test.pion` (48), `invariants_test.pion` (36 — including 17-language incremental `highlight_line` == `highlight` exact span equivalence, full byte coverage, UTF-8 CJK/Emoji, unclosed delimiters, and 10 KB adversarial O(n) stress tests), and `redteam_coverage_test.pion` (12).
-- **Red-Team Audit (`packages/highlight/audit`, v0.2.0)**: 35/35 red-team tests pass; tricky-case byte classification accuracy 98.9–100% vs `shiki` / `prismjs`; 19 pathological 1 MiB scans all linear at 9–75 ms (`prismjs` times out on 4). Reproduce with `sh packages/highlight/audit/run_audit.sh`.
-- **Wasm32**: `pionc build --target wasm32 packages/highlight/wasm_smoke -o /tmp/highlight_smoke.wasm` (passes with 0 errors).
+- **Tests**: **288 tests** across `languages_test.pion` (35), `systems_lang_test.pion` (48), `scripting_lang_test.pion` (40), `data_web_lang_test.pion` (48), `extra_lang_test.pion` (55), `invariants_test.pion` (50 — including all 35 languages incremental `highlight_line` == `highlight` exact span equivalence, full byte coverage, UTF-8 CJK/Emoji, unclosed multiline delimiters, deep nested comment overflow guards, and 10 KB adversarial O(n) stress tests), and `redteam_coverage_test.pion` (12 — including all 35 languages UTF-8 hostile boundary matrix).
+- **Concurrency & Wasm32**: `packages/highlight/thread_smoke` passes 8 threads × 200 rounds (`wrong=0`), `.pionsig` verified 0 `@pion-mut-global`; `packages/highlight/wasm_smoke` passes all 4 modes (Native debug/release, Wasm32 debug/release) with non-empty span/HTML assertions and identical stdout SHA-256 (`c8e127f0f2292a4aff24990f3f40780a7e5b1303ae1f727b72947e03cdbbb86c`).
+- **Red-Team Audit (`packages/highlight/audit`, v0.2.0 suite)**: 35/35 red-team tests pass; tricky-case byte classification accuracy 98.9–100% vs `shiki` / `prismjs` on the audited corpus; 19 pathological 1 MiB scans all linear at 9–75 ms (`prismjs` times out on 4). Reproduce with `sh packages/highlight/audit/run_audit.sh`.
+- **v0.3.0 Head-to-Head Token-Stream Benchmark (9 languages)** (`Linux x86_64`, `sh packages/highlight/bench/run_bench.sh`, `8,316,000 B`, `--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 verified identical `1fec95f5f26869f0...`):
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `node-prismjs` | 724.529 | 719.102 | 758.632 | 11.48 | 98.93 MiB | 1.00x (baseline) |
+| `pion-highlight` (v0.3.0) | 99.759 | 96.093 | 114.540 | 83.36 | 2.42 MiB | **7.26x** |
+
+- **v0.3.0 Standalone Throughput Benchmark (11 Wave-2 languages)** (`Linux x86_64`, `sh packages/highlight/bench/run_bench.sh --extra`, `corpus_extra.txt` × 2000 = `3,812,000 B`, `--warmup 1 --rounds 5`, stdout SHA-256 `398783fd0c304c32...`):
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `pion-highlight-w2` (v0.3.0) | 63.684 | 53.694 | 68.386 | 59.86 | 2.07 MiB |
+
 - **v0.2.0 HTML End-to-End Benchmark** (`run_audit.sh` §5a/§5b, `highlight_html` vs `prismjs` HTML, stdout SHA-256 identical):
 
 | Workload | `pion-highlight` Median | Throughput | Peak RSS | Speedup (vs `prismjs`) |
