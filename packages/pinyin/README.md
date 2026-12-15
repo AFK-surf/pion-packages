@@ -35,7 +35,7 @@ Release builds from `size_probe/measure.sh` (Linux x86-64, GNU ld, Pion `d73fd5e
 | Wasm32 | 4,364 B | 139,310 B | 82,961 B | −56,349 B (−40.4%) |
 | gzip -9 Wasm32 | 1,969 B | 122,237 B | 70,424 B | −51,813 B (−42.4%) |
 
-The two tables add 1,822 B over the single 0.1.0 table (130,879 B), for the second header and page directory. The full-API probe grows by 1,824 B of `.rodata` and 96 B stripped. Lookup speed is in [BENCHMARKS.md](../../BENCHMARKS.md#pinyin-v020).
+The two tables add 1,822 B over the single 0.1.0 table (130,879 B): 36 B of headers, 272 B of page directory, and 1,514 B (83.1%) because each table deduplicates its alternate-reading lists separately, so 740 lists appear in both. The full-API probe grows by 1,824 B of `.rodata` and 96 B stripped. Lookup speed is in [BENCHMARKS.md](../../BENCHMARKS.md#pinyin-v020).
 
 `integration_test.pion` shows how to combine the library with optional FTS token expansion and Unicode NFKC normalization. The runtime library has no dependencies.
 
