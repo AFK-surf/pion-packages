@@ -6160,3 +6160,55 @@ Pion is behind on all three, with about a third of Rust's peak RSS on `endpoint`
 - `endpoint`: the gap is the `quic` connection path, not the endpoint layer: in a CPU profile of the 64 MiB run the `iroh_endpoint` functions (demultiplexing, path lookups, the output queue) take about 5% of the samples, the rest is per-packet QUIC work (`make_packet`, loss detection, acknowledgement, AES-GCM) and its RC traffic and allocation; `quic` alone is 0.59–0.62x of noq-proto one way (see the `quic` rows), and both directions at once double the per-packet bookkeeping on each side. The Pion side additionally runs Disco (sealed pings and pongs every few seconds of virtual time), which the noq baseline has no counterpart for.
 - `demux`: the classifier and the benchmark's dispatch read bytes one at a time with bounds checks and call `classify` out of line; Rust compiles the six-byte magic and the 8-byte keys to single loads. 26 ns per datagram is about 0.5% of the per-packet QUIC cost above.
 - `mesh`: was about 8x behind (a run on a busy host) before two fixes in this release: `CircuitRouter::expire` (run on every frame) now returns at once until the earliest timed entry is due, and the hot paths compare and key the 32-byte node ids by their four words (a `Key32` compared with `==` or used as a map key boxes a copy). The remaining gap is allocation of paths and messages per frame.
+
+## QUIC v0.3.9
+
+2026-12-15. A is v0.3.8 (`76b30a77`), B is v0.3.9. Both use the same prebuilt
+Pion `974cc451` with native `--release`. The lossless in-memory driver is
+`packages/quic/bench/pion`. For the hybrid workload only, both copies restrict
+both peers to X25519MLKEM768 and take a 64-byte client seed from the counter stream.
+
+Each series uses an idle cloud Linux x86_64 VM and `scripts/bench_compare.py` with one
+warmup per binary and alternating AB / BA order. SHA-256 prefixes identify stdout
+that matched across binaries and runs. Times are median / min / p95 in ms.
+Δ compares medians (B/A − 1). Paired Δ reports median / min / p95 of each round's
+B/A − 1. Negative values mean less time. Rates are ns/op for echoes and handshakes
+and MB/s for bulk. RSS uses decimal MB.
+
+10 rounds on Intel(R) Xeon(R) CPU @ 2.00GHz. One-minute load sampled before and after each workload ranged from 0.65 to 0.78.
+
+| Workload | A ms | B ms | Δ | Paired Δ | Rate A → B | Peak RSS MB A → B | SHA-256 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 50,000 × 1,000 B echoes | 240.27 / 224.90 / 457.36 | 236.15 / 214.22 / 425.64 | -1.72% | -2.13% / -13.97% / +22.64% | 4805.47 → 4722.92 | 3.54 → 3.67 | `346feefa2d03` |
+| 500 X25519 | 294.64 / 280.54 / 469.19 | 295.49 / 277.45 / 454.72 | +0.29% | -1.71% / -6.46% / +32.56% | 589280.43 → 590984.70 | 3.28 → 3.28 | `b513abd57f84` |
+| 500 X25519MLKEM768 | 407.54 / 383.17 / 559.59 | 398.75 / 388.33 / 543.84 | -2.16% | -2.62% / -11.58% / +15.09% | 815074.00 → 797499.18 | 3.41 → 3.28 | `b513abd57f84` |
+| 64 MiB, MTU 1452 | 188.11 / 178.80 / 199.70 | 187.22 / 175.47 / 196.49 | -0.47% | -3.11% / -11.40% / +8.20% | 356.76 → 358.45 | 16.07 → 16.07 | `4948d6ade60d` |
+
+30 rounds on Intel(R) Xeon(R) CPU @ 2.00GHz. One-minute load sampled before and after each workload ranged from 0.51 to 0.86.
+
+| Workload | A ms | B ms | Δ | Paired Δ | Rate A → B | Peak RSS MB A → B | SHA-256 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 50,000 × 1,000 B echoes | 232.25 / 221.94 / 418.74 | 217.51 / 209.71 / 406.16 | -6.34% | -6.42% / -45.54% / +4.74% | 4644.91 → 4350.27 | 3.54 → 3.67 | `346feefa2d03` |
+| 500 X25519 | 280.82 / 272.77 / 434.57 | 287.27 / 276.20 / 409.60 | +2.29% | +1.57% / -17.72% / +6.26% | 561648.15 → 574535.20 | 3.28 → 3.28 | `b513abd57f84` |
+| 500 X25519MLKEM768 | 397.74 / 374.21 / 641.53 | 398.92 / 379.97 / 620.56 | +0.30% | -0.01% / -14.36% / +19.05% | 795479.36 → 797841.86 | 3.41 → 3.41 | `b513abd57f84` |
+| 64 MiB, MTU 1452 | 208.07 / 198.06 / 364.75 | 198.05 / 191.66 / 329.41 | -4.82% | -4.60% / -29.76% / +6.93% | 322.52 → 338.85 | 16.07 → 16.19 | `4948d6ade60d` |
+
+Separate native x86-64 `--profile=alloc,rc` runs count managed allocations and RC
+increments and decrements, including atomic ones. QUIC columns sum self counts for
+functions in the `quic` package. Process totals include the driver and dependencies.
+
+| Workload | QUIC allocations A → B | QUIC RC A → B | Process allocations A → B | Process RC A → B |
+|---|---:|---:|---:|---:|
+| 50,000 × 1,000 B echoes | 1,128,905 → 779,187 (-30.98%) | 13,506,631 → 10,847,446 (-19.69%) | 1,135,093 → 785,375 (-30.81%) | 15,289,153 → 12,630,445 (-17.39%) |
+| 500 X25519 | 405,023 → 403,523 (-0.37%) | 2,686,024 → 2,610,024 (-2.83%) | 1,108,639 → 1,107,139 (-0.14%) | 4,745,705 → 4,670,205 (-1.59%) |
+| 500 X25519MLKEM768 | 445,023 → 443,023 (-0.45%) | 2,945,024 → 2,859,524 (-2.90%) | 1,165,139 → 1,163,139 (-0.17%) | 5,054,205 → 4,969,205 (-1.68%) |
+| 64 MiB, MTU 1452 | 676,455 → 628,326 (-7.11%) | 7,525,412 → 6,609,785 (-12.17%) | 678,028 → 629,899 (-7.10%) | 8,399,068 → 7,483,443 (-10.90%) |
+
+The fixed-size echo workload reuses private copies after transmission. The pool
+retains up to 64 payloads per connection until reuse or close. A length mismatch
+takes the ordinary copying path. Applications with varying sizes may see smaller gains.
+
+Echo and bulk paired medians improved in both series. X25519 changed direction
+between series and took 1.57% longer by the 30-round paired median. Hybrid
+handshakes were nearly flat in that series. These samples do not establish a
+handshake speedup or rule out a small slowdown.
