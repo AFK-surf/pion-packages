@@ -7447,7 +7447,7 @@ divided by Pion median.
 Pion at `974cc451558060e28affaa6d83adeececbb50a2f` and Rust `image` 0.25.10
 with rustc 1.100.1, both optimized, on Debian 13 x86-64 (AMD Ryzen 7 PRO
 8845HS). Reproduce with `python3 scripts/bench_images.py /path/to/results`.
-Each case uses one warmup and five interleaved rounds. The runner checks
+Each successful case uses one warmup and five interleaved rounds. The runner checks
 the raw stdout bytes with SHA-256 across both implementations and all rounds.
 BMP and ICO runs perform 2,400 operations on image-rs fixtures or decoded
 RGB(A) input derived from them. The resize runs perform 800 straight-channel
@@ -7458,18 +7458,24 @@ input MB per second. The ratio is Rust median divided by Pion median.
 
 | Operation | Pion ms | Rust ms | Pion / Rust MB/s | Pion / Rust peak RSS (MiB) | Ratio | SHA-256 prefix |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| BMP 24-bit decode | 69.87 / 54.61 / 102.54 | 61.94 / 45.43 / 70.73 | 845.99 / 954.38 | 1.95 / 2.82 | 0.89× | `ac4dbaf6110c3f2c` |
-| BMP RLE8 decode | 147.35 / 104.71 / 270.66 | 44.90 / 43.47 / 57.25 | 143.13 / 469.71 | 1.98 / 2.77 | 0.30× | `9f33d52c158d2859` |
-| BMP 24-bit encode | 56.93 / 44.69 / 145.61 | 20.87 / 20.23 / 40.17 | 1027.92 / 2803.70 | 1.98 / 2.69 | 0.37× | `9f5923e7ac1e852c` |
-| BMP 32-bit encode | 65.98 / 50.61 / 75.88 | 15.81 / 14.22 / 19.65 | 1182.56 / 4935.98 | 3.79 / 2.65 | 0.24× | `a41159e1400cca3b` |
-| ICO DIB decode | 14.44 / 12.70 / 16.14 | 8.61 / 8.18 / 15.14 | 542.19 / 909.39 | 2.00 / 2.80 | 0.60× | `1c36e9d46fe44582` |
-| ICO PNG decode | 55.81 / 55.14 / 61.50 | 24.23 / 17.02 / 36.00 | 28.29 / 65.17 | 2.13 / 2.70 | 0.43× | `1c36e9d46fe44582` |
-| Lanczos3 resize | 167.66 / 142.07 / 203.56 | 95.25 / 74.56 / 116.24 | 155.13 / 273.06 | 2.08 / 2.91 | 0.57× | `6edfb519e5b71897` |
-| Catmull–Rom resize | 130.08 / 115.08 / 148.69 | 97.23 / 68.36 / 151.03 | 199.95 / 267.49 | 1.97 / 2.86 | 0.75× | `1306ca4f40c58736` |
+| BMP 24-bit decode | 79.12 / 74.21 / 91.59 | 79.82 / 77.51 / 144.86 | 747.12 / 740.59 | 1.95 / 2.79 | 1.01× | `ac4dbaf6110c3f2c` |
+| BMP RLE8 decode | 167.54 / 145.70 / 257.42 | 67.63 / 63.93 / 78.17 | 125.88 / 311.88 | 2.05 / 2.71 | 0.40× | `9f33d52c158d2859` |
+| BMP 24-bit encode | 57.68 / 52.65 / 65.63 | 38.31 / 29.67 / 43.07 | 1014.62 / 1527.63 | 1.98 / 2.66 | 0.66× | `9f5923e7ac1e852c` |
+| BMP 32-bit encode | 74.63 / 71.93 / 86.30 | 21.65 / 21.59 / 38.36 | 1045.57 / 3604.64 | 1.92 / 2.70 | 0.29× | `a41159e1400cca3b` |
+| ICO DIB decode | 63.43 / 31.80 / 100.46 | 35.01 / 26.52 / 60.00 | 123.43 / 223.62 | 2.12 / 2.76 | 0.55× | `1c36e9d46fe44582` |
+| ICO PNG decode | 87.48 / 76.15 / 148.87 | 38.65 / 28.64 / 45.84 | 18.05 / 40.86 | 2.13 / 2.77 | 0.44× | `1c36e9d46fe44582` |
 
-For pixel parity, the independent-channel path matched Rust on all 1,410,160
-channel values across 54 resize shapes, including mixed-axis scales, a
-one-pixel input and seeded dimensions. The measured maximum absolute error
-was **0 LSB** for Nearest, Triangle, Catmull–Rom, Lanczos3, and Gaussian.
-Mitchell and alpha-associated filtering have separate constant-color and
-transparency tests.
+The two resize cases reached a stdout SHA-256 mismatch in warmup after the
+Double coordinate change, so the strict runner rejected their timing results.
+On the same 127×64 to 61×33 input, Lanczos3 first differed at byte 3904
+(Rust `6edfb519e5b71897`, Pion `49b1c544fcd6e1d1`), and Catmull–Rom first
+differed at byte 3908 (Rust `1306ca4f40c58736`, Pion `4937a8a120ad1e06`).
+
+With Double sampling coordinates, Nearest matched Rust on all 54 shapes
+on both Native and Wasm32. Triangle, Catmull–Rom, Lanczos3 and Gaussian
+had a maximum absolute error of **1 LSB** across 1,410,160 channel values
+per target. Triangle, Catmull–Rom and Lanczos3 differed in 1,096, 24 and
+12 values on each target. Gaussian differed in 9 on Native and 10 on
+Wasm32. The corpus includes mixed-axis scales, a one-pixel
+input and seeded dimensions. Mitchell and alpha-associated filtering have
+separate constant-color and transparency tests.
