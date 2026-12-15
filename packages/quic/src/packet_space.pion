@@ -215,9 +215,12 @@ struct Transmission {
   stream_bytes : Int
   mut delivered : Bool
   mut queued : Bool
-  ///| A STREAM chunk whose bytes are `src[src_start, src_start + stream_bytes)` instead of the
-  ///| frame's (empty) `data`: written into the packet when sent, never copied on its own.
+  ///| A STREAM chunk whose bytes are `src[src_start, src_start + stream_bytes)` and whose
+  ///| header is stored inline. For lazy chunks `frame` is a placeholder PING.
   lazy : Bool
+  stream_id : UInt64
+  stream_offset : UInt64
+  stream_fin : Bool
   src : Bytes
   src_start : Int
   ///| An encoded extension frame (multipath, address discovery, NAT traversal) sent instead of
@@ -236,20 +239,65 @@ fn Transmission::stream_data(self : Transmission) -> Bytes {
 }
 
 struct SentPacket {
-  number : UInt64
-  sent_at : Int64
-  size : Int64
-  eliciting : Bool
-  generation : Int64
-  item : Option[Transmission]
-  delivered_at_send : Int64
-  delivered_time_at_send : Int64
-  first_sent_at : Int64
-  is_app_limited : Bool
+  mut number : UInt64
+  mut sent_at : Int64
+  mut size : Int64
+  mut eliciting : Bool
+  mut generation : Int64
+  mut item : Option[Transmission]
+  mut delivered_at_send : Int64
+  mut delivered_time_at_send : Int64
+  mut first_sent_at : Int64
+  mut is_app_limited : Bool
   ///| Sent with ECT(0).
-  ecn_marked : Bool
+  mut ecn_marked : Bool
   ///| Congestion controller generation: packets from an abandoned path release nothing.
-  path_generation : Int
+  mut path_generation : Int
+}
+
+///| Each physical slot owns a distinct reusable record. Only the live interval
+///| [head, head + len) modulo capacity may hold transmission references.
+struct SentRing {
+  mut slots : Array[SentPacket]
+  mut head : Int
+  mut len : Int
+}
+
+fn SentRing::new() -> SentRing {
+  SentRing::{ slots: [], head: 0, len: 0 }
+}
+
+fn SentRing::get(self : SentRing, i : Int) -> SentPacket {
+  self.slots[(self.head + i) & (self.slots.length() - 1)]
+}
+
+fn SentRing::grow(self : SentRing) -> Unit {
+  let capacity = if self.len == 0 { 4 } else { self.len * 2 }
+  let slots : Array[SentPacket] = Array::with_capacity(capacity)
+  for i in 0..<self.len { slots.push(self.get(i)) }
+  for _ in self.len..<capacity {
+    slots.push(SentPacket::{
+      number: 0UL, sent_at: 0L, size: 0L, eliciting: false, generation: 0L, item: None,
+      delivered_at_send: 0L, delivered_time_at_send: 0L, first_sent_at: 0L,
+      is_app_limited: false, ecn_marked: false, path_generation: 0,
+    })
+  }
+  self.slots = slots
+  self.head = 0
+}
+
+fn SentRing::reserve(self : SentRing) -> SentPacket {
+  if self.len == self.slots.length() { self.grow() }
+  let slot = self.get(self.len)
+  self.len += 1
+  slot
+}
+
+// The caller has already cleared all released items.
+fn SentRing::advance(self : SentRing, n : Int) -> Unit {
+  if n == 0 { return }
+  self.head = (self.head + n) & (self.slots.length() - 1)
+  self.len -= n
 }
 
 val struct AckOnlyPacket {
@@ -262,11 +310,7 @@ struct PacketSpace {
   mut next_pn : UInt64
   mut largest_acked : Option[UInt64]
   mut history : AckHistory
-  ///| Packets in flight in packet-number order: `sent[sent_head..]`. Acknowledged and lost
-  ///| packets leave from the front by moving `sent_head` (no copy of the rest per ACK); the
-  ///| array is compacted once the dead prefix is as long as the live part.
-  mut sent : Array[SentPacket]
-  mut sent_head : Int
+  mut sent : SentRing
   mut ack_only : Array[AckOnlyPacket]
   mut pending : Array[Transmission]
   mut pending_head : Int
@@ -280,15 +324,15 @@ struct PacketSpace {
   ///| A zero-length placeholder for non-lazy transmissions (per space: a top-level `Bytes` would be
   ///| mutable shared state).
   empty : Bytes
-  ///| `detect_loss` scratch: the packets one ACK acknowledges and the ones it leaves outstanding.
+  ///| `detect_loss` scratch: the packets one ACK acknowledges and the indices it leaves outstanding.
   ///| Empty between calls.
   acked_scratch : Array[SentPacket]
-  kept_scratch : Array[SentPacket]
+  kept_scratch : Array[Int]
 }
 
 fn PacketSpace::new() -> PacketSpace {
   PacketSpace::{
-    next_pn: 0UL, largest_acked: None, history: AckHistory::new(), sent: [], sent_head: 0, ack_only: [],
+    next_pn: 0UL, largest_acked: None, history: AckHistory::new(), sent: SentRing::new(), ack_only: [],
     pending: [], pending_head: 0, crypto_rx: Reassembly::new(), crypto_offset: 0UL,
     loss_time: None, last_eliciting: no_instant, retired: false, empty: Bytes::new(0),
     acked_scratch: [], kept_scratch: [],
@@ -301,7 +345,7 @@ let no_instant : Int64 = -4611686018427387904L
 fn PacketSpace::enqueue(self : PacketSpace, frame : Frame, reliable : Bool, stream_bytes : Int) -> Unit {
   self.pending.push(Transmission::{
     frame: frame, reliable: reliable, stream_bytes: stream_bytes, delivered: false, queued: true,
-    lazy: false, src: self.empty, src_start: 0, ext: self.empty,
+    lazy: false, stream_id: 0UL, stream_offset: 0UL, stream_fin: false, src: self.empty, src_start: 0, ext: self.empty,
   })
 }
 
@@ -319,10 +363,10 @@ fn PacketSpace::enqueue_datagram(self : PacketSpace, data : Bytes, spare : Array
 }
 
 ///| Queue a STREAM chunk of `src[start, start + length)` without copying it.
-fn PacketSpace::enqueue_chunk(self : PacketSpace, frame : Frame, src : Bytes, start : Int, length : Int) -> Unit {
+fn PacketSpace::enqueue_chunk(self : PacketSpace, id : UInt64, offset : UInt64, fin : Bool, src : Bytes, start : Int, length : Int) -> Unit {
   self.pending.push(Transmission::{
-    frame: frame, reliable: true, stream_bytes: length, delivered: false, queued: true,
-    lazy: true, src: src, src_start: start, ext: self.empty,
+    frame: Frame::Ping, reliable: true, stream_bytes: length, delivered: false, queued: true,
+    lazy: true, stream_id: id, stream_offset: offset, stream_fin: fin, src: src, src_start: start, ext: self.empty,
   })
 }
 
@@ -352,6 +396,17 @@ fn PacketSpace::has_pending(self : PacketSpace) -> Bool {
 ///| The original stays referenced by in-flight packets but no longer accounts for its bytes.
 fn PacketSpace::split_head(self : PacketSpace) -> Bool {
   let item = self.pending[self.pending_head]
+  if item.lazy {
+    if item.stream_bytes < 2 { return false }
+    let half = item.stream_bytes / 2
+    let first = Transmission::{ ..item, stream_bytes: half, stream_fin: false }
+    let second = Transmission::{
+      ..item, stream_bytes: item.stream_bytes - half, src_start: item.src_start + half,
+      stream_offset: item.stream_offset + half.to_int64().to_uint64(),
+    }
+    self.replace_head(item, first, second)
+    return true
+  }
   let sf = match item.frame {
     Frame::Stream(f) => f
     _ => return false
@@ -363,13 +418,18 @@ fn PacketSpace::split_head(self : PacketSpace) -> Bool {
   let first = Transmission::{
     frame: Frame::Stream(StreamFrame::{ ..sf, fin: false, data: data.slice(0, half) }),
     reliable: true, stream_bytes: if item.stream_bytes > 0 { half } else { 0 }, delivered: false, queued: true,
-    lazy: false, src: self.empty, src_start: 0, ext: self.empty,
+    lazy: false, stream_id: 0UL, stream_offset: 0UL, stream_fin: false, src: self.empty, src_start: 0, ext: self.empty,
   }
   let second = Transmission::{
     frame: Frame::Stream(StreamFrame::{ ..sf, offset: sf.offset + half.to_int64().to_uint64(), data: data.slice(half, len) }),
     reliable: true, stream_bytes: if item.stream_bytes > 0 { item.stream_bytes - half } else { 0 }, delivered: false, queued: true,
-    lazy: false, src: self.empty, src_start: 0, ext: self.empty,
+    lazy: false, stream_id: 0UL, stream_offset: 0UL, stream_fin: false, src: self.empty, src_start: 0, ext: self.empty,
   }
+  self.replace_head(item, first, second)
+  true
+}
+
+fn PacketSpace::replace_head(self : PacketSpace, item : Transmission, first : Transmission, second : Transmission) -> Unit {
   item.delivered = true
   item.queued = false
   let rebuilt : Array[Transmission] = []
@@ -383,7 +443,6 @@ fn PacketSpace::split_head(self : PacketSpace) -> Bool {
   }
   self.pending.clear()
   for t in rebuilt { self.pending.push(t) }
-  true
 }
 
 fn PacketSpace::take(self : PacketSpace) -> Unit {
@@ -428,48 +487,32 @@ fn PacketSpace::take_acked_ack_only(self : PacketSpace, ack : AckFrame) -> Array
 
 ///| Number of packets in flight.
 fn PacketSpace::in_flight_count(self : PacketSpace) -> Int {
-  self.sent.length() - self.sent_head
+  self.sent.len
 }
 
-///| The `i`-th packet in flight (0 is the oldest).
 fn PacketSpace::sent_at(self : PacketSpace, i : Int) -> SentPacket {
-  self.sent[self.sent_head + i]
+  self.sent.get(i)
 }
 
-///| A copy of the packets in flight, oldest first.
+///| Borrowed records, valid until the next mutation of the queue.
 fn PacketSpace::live_sent(self : PacketSpace) -> Array[SentPacket] {
   let out : Array[SentPacket] = []
-  for i in self.sent_head..<self.sent.length() { out.push(self.sent[i]) }
+  for i in 0..<self.sent.len { out.push(self.sent.get(i)) }
   out
 }
 
-///| Forget every packet in flight.
 fn PacketSpace::clear_sent(self : PacketSpace) -> Unit {
-  self.sent.clear()
-  self.sent_head = 0
-}
-
-///| Drop the dead prefix `sent[0, sent_head)` once it is at least as long as the live part, so
-///| the array stays within twice the packets in flight (amortized O(1) per packet).
-fn PacketSpace::compact_sent(self : PacketSpace) -> Unit {
-  let head = self.sent_head
-  if head == 0 { return }
-  let n = self.sent.length()
-  if head == n {
-    self.sent.clear()
-    self.sent_head = 0
-    return
+  for i in 0..<self.sent.len {
+    let packet = self.sent.get(i)
+    packet.item = None
   }
-  if head < 32 || head * 2 < n { return }
-  let live : Array[SentPacket] = Array::with_capacity(n - head)
-  for i in head..<n { live.push(self.sent[i]) }
-  self.sent = live
-  self.sent_head = 0
+  self.sent.head = 0
+  self.sent.len = 0
 }
 
 fn PacketSpace::discard(self : PacketSpace, cc : dyn CongestionControl, generation : Int) -> Unit {
-  for i in self.sent_head..<self.sent.length() {
-    let packet = self.sent[i]
+  for i in 0..<self.sent.len {
+    let packet = self.sent.get(i)
     if packet.path_generation == generation { cc.on_packet_discarded(packet.size) }
   }
   self.clear_sent()
