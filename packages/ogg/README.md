@@ -7,7 +7,10 @@ import "ogg"
 
 let writer = ogg::PacketWriter::new()
 let _ = writer.write_packet(payload, 0x1001U, ogg::EndStream, 960L)
-let wire = writer.into_bytes()
+let wire = match writer.into_bytes() {
+  Ok(b) => b
+  Err(_) => Bytes::new(0)
+}
 
 let reader = ogg::PacketReader::from_bytes(wire)
 match reader.next_packet() {
