@@ -6756,6 +6756,101 @@ and 5 RC operations per call instead of 24 and 44. `mesh 2000` did not get faste
 rounds call `blake3_derive_key` 490 times in total, so `wipe` was a negligible share of that run;
 the paired median is -0.16%, inside the spread of the series.
 
+## `iroh_endpoint` v0.3.4
+
+The Pion benchmark now hands the fresh UDP buffer from `poll_output()` to `handle_udp_owned`
+once. This lets QUIC decrypt short packets in place. `handle_udp` still borrows its argument.
+Both new builds transfer the relay segment copy to QUIC, saving the second copy. The unchanged
+Rust driver feeds `BytesMut` to two single-path `noq-proto` 1.7.0 endpoints. Only Pion maintains
+a validated relay backup in the multipath workload. The single-path rows disable that feature.
+Demux and mesh do not use the new receive path.
+
+- A runs 0.3.3 at `aed8e3c9`. B_borrowed runs 0.3.4 with A's driver. B_owned runs 0.3.4 with
+  the new driver. All three use `crypto_accel` 0.1.15, `quic` 0.3.10 and Pion `974cc451` in release mode.
+- Rust uses 1.100.1, the locked dependencies, release mode, fat LTO and one codegen unit.
+- All four ran on the same Linux x86_64 machine (Intel Xeon 2.20 GHz, pinned to logical CPU 0). A temporary copy of
+  `scripts/bench_compare.py` changed only the four-way rotation to forward/reverse order.
+  Each workload ran once for warmup and nine times for measurement in table order on odd
+  rounds and reversed on even rounds. Every stdout SHA-256 matched within each workload.
+- The transfer rate counts both streams plus 20,000 datagrams of 1,000 bytes each. The other
+  rows report ns per packet for demux and ns per router round for mesh. RSS is the maximum
+  process peak across measured rounds. MB is decimal.
+
+The owned driver reduced median time by 3.79% on multipath 64 MiB, 1.99% on single-path
+64 MiB and 2.30% on single-path 32 MiB against A. The borrowed driver took 0.51%, 0.27%
+and 0.35% longer respectively, with unchanged UDP and QUIC borrowed function bodies.
+Rust remained faster on all three transfers.
+
+The slab median rose 5.65% for B_borrowed and 0.13% for B_owned. All three Pion binaries
+had the same 335 instructions in `classify_batch` after normalizing addresses and relocations
+(SHA-256 `87e532164d76577cbe91791bbd6f7cac17fe2d74e7913d4dce26a3e423089a64`).
+Its entry moved from 0xd7b10 in A to 0xd7b40 in B_borrowed and stayed at 0xd7b10 in B_owned.
+That is consistent with layout sensitivity, though the comparison does not establish causality.
+
+| Workload | Build | Median / min / p95 (ms) | MB/s or ns/op | Peak RSS (MB) |
+| --- | ---: | ---: | ---: | ---: |
+| `endpoint_64m` | A | 714.40 / 711.43 / 718.66 | 215.869 | 6.656 |
+| `endpoint_64m` | B_borrowed | 718.05 / 710.47 / 726.49 | 214.772 | 6.656 |
+| `endpoint_64m` | B_owned | 687.35 / 682.15 / 690.29 | 224.366 | 6.615 |
+| `endpoint_64m` | Rust | 403.72 / 388.77 / 407.05 | 381.991 | 16.286 |
+| `endpoint_single_64m` | A | 615.00 / 611.21 / 623.64 | 250.762 | 6.181 |
+| `endpoint_single_64m` | B_borrowed | 616.64 / 615.07 / 621.29 | 250.095 | 6.177 |
+| `endpoint_single_64m` | B_owned | 602.76 / 595.94 / 608.54 | 255.852 | 6.181 |
+| `endpoint_single_64m` | Rust | 395.55 / 385.46 / 406.78 | 389.884 | 16.314 |
+| `endpoint_single_32m` | A | 349.43 / 346.73 / 356.57 | 249.292 | 6.177 |
+| `endpoint_single_32m` | B_borrowed | 350.63 / 347.61 / 356.42 | 248.435 | 6.181 |
+| `endpoint_single_32m` | B_owned | 341.41 / 339.56 / 348.58 | 255.148 | 6.181 |
+| `endpoint_single_32m` | Rust | 218.80 / 217.21 / 224.07 | 398.112 | 16.306 |
+| `demux` | A | 264.10 / 258.92 / 265.58 | 13.205 | 6.291 |
+| `demux` | B_borrowed | 243.07 / 239.78 / 243.90 | 12.153 | 6.291 |
+| `demux` | B_owned | 265.13 / 258.25 / 266.54 | 13.257 | 6.291 |
+| `demux` | Rust | 99.66 / 99.57 / 100.81 | 4.983 | 4.981 |
+| `demux_slab` | A | 256.36 / 255.00 / 257.82 | 12.818 | 8.389 |
+| `demux_slab` | B_borrowed | 270.85 / 270.29 / 274.49 | 13.543 | 8.389 |
+| `demux_slab` | B_owned | 256.69 / 255.43 / 258.02 | 12.835 | 8.389 |
+| `demux_slab` | Rust | 204.65 / 204.04 / 206.27 | 10.233 | 7.209 |
+| `mesh` | A | 442.41 / 436.49 / 466.77 | 221203.261 | 5.636 |
+| `mesh` | B_borrowed | 442.38 / 435.95 / 469.59 | 221188.062 | 5.505 |
+| `mesh` | B_owned | 442.06 / 434.60 / 462.14 | 221030.677 | 5.505 |
+| `mesh` | Rust | 602.05 / 599.30 / 608.91 | 301022.993 | 3.670 |
+
+Each cell gives the ratio of median times, then the median [minimum, p95] of nine paired
+time ratios. Above 1 means the denominator ran faster. B and O denote B_borrowed and B_owned.
+
+| Workload | A/B | A/O | B/O | Rust/O |
+| --- | ---: | ---: | ---: | ---: |
+| `endpoint_64m` | 0.995× · 0.995 [0.981, 1.004] | 1.039× · 1.044 [1.031, 1.049] | 1.045× · 1.046 [1.035, 1.055] | 0.587× · 0.587 [0.569, 0.591] |
+| `endpoint_single_64m` | 0.997× · 1.000 [0.986, 1.010] | 1.020× · 1.027 [1.006, 1.038] | 1.023× · 1.030 [1.011, 1.034] | 0.656× · 0.657 [0.642, 0.674] |
+| `endpoint_single_32m` | 0.997× · 1.000 [0.990, 1.003] | 1.023× · 1.023 [1.005, 1.033] | 1.027× · 1.026 [1.007, 1.034] | 0.641× · 0.643 [0.621, 0.658] |
+| `demux` | 1.087× · 1.087 [1.071, 1.094] | 0.996× · 0.999 [0.978, 1.016] | 0.917× · 0.918 [0.913, 0.934] | 0.376× · 0.377 [0.373, 0.386] |
+| `demux_slab` | 0.946× · 0.945 [0.929, 0.953] | 0.999× · 0.999 [0.992, 1.005] | 1.055× · 1.055 [1.052, 1.066] | 0.797× · 0.796 [0.792, 0.807] |
+| `mesh` | 1.000× · 0.999 [0.986, 1.023] | 1.001× · 0.999 [0.989, 1.038] | 1.001× · 1.004 [0.981, 1.022] | 1.362× · 1.368 [1.301, 1.389] |
+
+Separate whole-process profiles include setup and use `--profile=alloc` and `--profile=rc`
+with `PION_RT_LIB` unset and `PION_PROF_MODES` set to 2 and 4 respectively. RC counts include
+increments, decrements and destructions. Changes are relative to A. Backing bytes count cumulative
+allocations, not peak live memory.
+For the two 64 MiB workloads, B_owned added 206,648 and 205,205 increments respectively.
+Destructions fell by the same counts and decrements stayed unchanged.
+
+| Workload | Build | Backing bytes | Backing allocations | Managed objects | Managed bytes | RC operations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `endpoint_64m` | A | 627,770,496 | 788,401 | 3,431,886 | 187,922,760 | 48,397,757 |
+| `endpoint_64m` | B_borrowed | 627,731,037 (-39,459, -0.0063%) | 787,264 (-1,137, -0.1442%) | 3,430,749 (-1,137, -0.0331%) | 187,868,192 (-54,568, -0.0290%) | 48,397,757 (+0, +0.0000%) |
+| `endpoint_64m` | B_owned | 466,301,064 (-161,469,432, -25.7211%) | 581,753 (-206,648, -26.2110%) | 3,225,238 (-206,648, -6.0214%) | 178,003,664 (-9,919,096, -5.2783%) | 48,397,757 (+0, +0.0000%) |
+| `endpoint_single_64m` | A | 627,605,717 | 780,810 | 3,297,643 | 184,674,800 | 43,045,281 |
+| `endpoint_single_64m` | B_borrowed | 627,605,254 (-463, -0.0001%) | 780,800 (-10, -0.0013%) | 3,297,633 (-10, -0.0003%) | 184,674,328 (-472, -0.0003%) | 43,045,281 (+0, +0.0000%) |
+| `endpoint_single_64m` | B_owned | 466,208,555 (-161,397,162, -25.7163%) | 575,605 (-205,205, -26.2810%) | 3,092,438 (-205,205, -6.2228%) | 174,824,968 (-9,849,832, -5.3336%) | 43,045,281 (+0, +0.0000%) |
+
+| Workload | Common stdout SHA-256 |
+| --- | ---: |
+| `endpoint_64m` | `e93724d73284e05220ecd845fa22074f0b02facb0ee8102726f1a13dce6c2a48` |
+| `endpoint_single_64m` | `e93724d73284e05220ecd845fa22074f0b02facb0ee8102726f1a13dce6c2a48` |
+| `endpoint_single_32m` | `c363c976489e19b660185ecec30c5697a703d7528a23d702e5d0a1f2e3f14e8b` |
+| `demux` | `805c399d373c82b0b0c6a8b6b099d024df60be8518e40d15e7ef777687cada23` |
+| `demux_slab` | `805c399d373c82b0b0c6a8b6b099d024df60be8518e40d15e7ef777687cada23` |
+| `mesh` | `a7f03f53ed04a7041c12b1f27fefd441cb9ec2e86a18b7881662b31e51963b61` |
+
 ## `iroh_endpoint` v0.3.3
 
 Linux x86_64, Intel(R) Xeon(R) CPU @ 2.00GHz. Each process ran on logical CPU 1. One-minute load at the start of each series ranged from 0.53 to 0.99. The reading after the last series was 1.04.

@@ -186,9 +186,18 @@ with addresses of at most 255 bytes, QUIC-observed addresses (4) and paths a dia
 QUIC bounds paths, connection IDs per path and NAT traversal addresses itself. Malformed input of any kind is counted and dropped,
 never a panic. No top-level state is mutable: every value is `Send` (`thread_smoke`).
 
+## Receive buffer ownership (0.3.4)
+
+With `quic` 0.3.10 or later, `handle_udp_owned(now_us, src, ecn_bits, datagram)` can decrypt
+QUIC short packets in place. Give it an exclusive buffer. Never read, write or recycle the
+datagram or any alias after the call, even if the packet is dropped. Use `handle_udp` for shared
+or reusable buffers. It leaves their bytes intact. Both methods dispatch Disco and STUN the same
+way and produce the same events. Relay input still materializes each segment as a fresh buffer
+and now gives that buffer to QUIC for in-place decryption. Custom transports keep borrowing.
+
 ## Tests
 
-102 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
+104 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
 
 - `key_test.pion`: public keys, X25519 scalars, Montgomery forms and signatures of three seeds
   produced by `ed25519-dalek` 2.2; the `iroh::tls::name` snapshot and round trip; refused names,
@@ -211,7 +220,8 @@ never a panic. No top-level state is mutable: every value is `Send` (`thread_smo
   blackholes, virtual clock): relay-only and direct-only dials, post-quantum and classic groups,
   Relay -> Direct upgrade with QUIC migration, relay-only Disco, fallback to the relay and back,
   NAT rebinding, network change, wrong certificate, unknown ALPN, close, announcements, discovery
-  sources, port mapping, two concurrent dials, dialing by id with registered addresses.
+  sources, port mapping, two concurrent dials, dialing by id with registered addresses, borrowed
+  ciphertext preservation and event parity for owned UDP on both sides in both path modes.
 - `multipath_test.pion`: multipath between two endpoints with Disco off (as iroh 1.x): negotiation;
   relay first, then NAT traversal opens a direct path that takes the data while the relay only
   keeps alive; the direct path dies mid-transfer (both directions intact, no reconnect) and comes
@@ -308,7 +318,9 @@ real `iroh-relay` 1.5.0 server started in-process:
 `python3 bench/bench_compare.py`: Pion `--release` against Rust `--release` (fat LTO), 1 warmup and
 9 strictly alternating rounds, identical stdout SHA-256 required. `endpoint_single_*` runs the
 Pion endpoints with `multipath: false`, the single-path work of the Rust program; `endpoint_*`
-keeps the default multipath setup. See the [0.3.3 results](../../BENCHMARKS.md#iroh_endpoint-v033)
+keeps the default multipath setup. The 0.3.4 driver hands each UDP output to `handle_udp_owned`
+once. See the [0.3.4 results](../../BENCHMARKS.md#iroh_endpoint-v034) for the borrowed control,
+the 0.3.3 baseline and Rust. See the [0.3.3 results](../../BENCHMARKS.md#iroh_endpoint-v033)
 for both transfer sizes, paired comparisons against 0.3.2 and Rust, and allocation profiles.
 
 0.3.1 on an idle Xeon VM, against 0.3.0 in the same rounds:
