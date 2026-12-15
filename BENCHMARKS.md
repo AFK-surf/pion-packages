@@ -6560,6 +6560,14 @@ Pion is behind on all three, with about a third of Rust's peak RSS on `endpoint`
 - `demux`: the classifier and the benchmark's dispatch read bytes one at a time with bounds checks and call `classify` out of line; Rust compiles the six-byte magic and the 8-byte keys to single loads. 26 ns per datagram is about 0.5% of the per-packet QUIC cost above.
 - `mesh`: was about 8x behind (a run on a busy host) before two fixes in this release: `CircuitRouter::expire` (run on every frame) now returns at once until the earliest timed entry is due, and the hot paths compare and key the 32-byte node ids by their four words (a `Key32` compared with `==` or used as a map key boxes a copy). The remaining gap is allocation of paths and messages per frame.
 
+## QUIC v0.3.11
+
+On Linux x86-64 with Pion `aaef0a1c`, median 64 MiB endpoint time fell
+from 659.098 to 614.124 ms with multipath and from 591.303 to 550.022 ms
+with one path. The single-path Rust reference took 391.468 ms. Median
+QUIC 1,452-byte bulk and DATAGRAM times fell 2.50% and 2.01%.
+See [all workloads, individual changes and allocation counts](packages/quic/BENCHMARKS.md).
+
 ## QUIC v0.3.10
 
 2026-12-15. A is v0.3.9 at `e35a77ed`. B is v0.3.10 with the multipath primary

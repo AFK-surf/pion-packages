@@ -305,6 +305,14 @@ results are in [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same
 noq-proto; multipath adds no measurable cost to single-path connections) and
 [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).
 
+## Changes in 0.3.11
+
+1-RTT STREAM and single-range ACK and PATH_ACK frames take a direct receive
+path. Recovery updates RTT in place and sends one `Writable` notification per
+ACK batch that returns stream credit. On notification, resume writing until
+the stream blocks or the application runs out of data. Empty sends skip
+header preparation. See the [measurements](BENCHMARKS.md).
+
 ## Changes in 0.3.10
 
 Multipath connections reuse a primary path decision while all paths are below two
