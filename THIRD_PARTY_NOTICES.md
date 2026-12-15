@@ -103,6 +103,51 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - **Copyright**: Copyright (c) 2013-2020 Khan Academy and other contributors
 - **License**: MIT (full text in `LICENSE`)
 
+### KaTeX TrueType fonts (`packages/katex_fonts`)
+
+- **Upstream** [KaTeX/katex-fonts `0.0.4`](https://github.com/KaTeX/katex-fonts/tree/56e79c93c88c9054b017cc92e496b383e0bf82d7/fonts), commit `56e79c93c88c9054b017cc92e496b383e0bf82d7`, `fonts/*.ttf`.
+- **Copyright** Copyright (c) 2009-2010 Design Science, Inc. and Copyright (c) 2014-2018 Khan Academy.
+- **License** SIL Open Font License 1.1 ([full text](LICENSES/KaTeX-OFL-1.1.txt), also included in the [package](packages/katex_fonts/LICENSE)).
+- **Redistribution** The 20 TTFs are unmodified and total 643,384 bytes.
+
+Reserved Font Names recorded in the upstream SFNT name tables
+
+`KaTeX_AMS`,
+`KaTeX_Caligraphic`,
+`KaTeX_Fraktur`,
+`KaTeX_Main`,
+`KaTeX_Math`,
+`KaTeX_SansSerif`,
+`KaTeX_Script`,
+`KaTeX_Size1`,
+`KaTeX_Size2`,
+`KaTeX_Size3`,
+`KaTeX_Size4`,
+`KaTeX_Typewriter`.
+
+| Upstream filename | SHA-256 |
+| --- | --- |
+| `KaTeX_AMS-Regular.ttf` | `479c8788e05d188c708214c72d2b1d03a0834b035cf621fd26ecc2a048e97d9b` |
+| `KaTeX_Caligraphic-Bold.ttf` | `697b1c9f6e11e42800664b58d06173e96548f87ad8b96a37cb01fa4b897dff9b` |
+| `KaTeX_Caligraphic-Regular.ttf` | `b40a2796e46b2f558dcb5158bc76ffd7d5a7cbe35c0662a7599c9e1a88ae4e3c` |
+| `KaTeX_Fraktur-Bold.ttf` | `f7184e0f0eb9ebd69d81acbd01bbd2519b82f4a4701530d40e47154680d07a02` |
+| `KaTeX_Fraktur-Regular.ttf` | `ae44802f0b88aca9a5b0150990c7dbd2c51bcf725da05cfb71f878c476017711` |
+| `KaTeX_Main-Bold.ttf` | `deba64bdc3911c01e7bee8c1c9c736d3f5859eaea0d91d5a793a140b21d6b1c6` |
+| `KaTeX_Main-BoldItalic.ttf` | `a70a4daf27a074dbc86ca6b186306b852792929da734394fbc62ad3b788aefe5` |
+| `KaTeX_Main-Italic.ttf` | `06af0fba8798a625f89e5c605569a3a44828e2677fa9481fe06205d2062c7ba9` |
+| `KaTeX_Main-Regular.ttf` | `eab76eab40c7dd342bc38c05d008b96a3a603f6c0bf635701ed1c6b2f0c12fcd` |
+| `KaTeX_Math-BoldItalic.ttf` | `23d872b2185ce3c530e32c25bbad141de622dcc3171e939f33b2b1b55086396e` |
+| `KaTeX_Math-Italic.ttf` | `517b4b11866ae3d18e74168ebb179f88cb56668de40ea1e23fff0a61f78ef04a` |
+| `KaTeX_SansSerif-Bold.ttf` | `e818e3cd8065e949ca547607045e1cca24912d02f1b44d3efcac67ba6320f619` |
+| `KaTeX_SansSerif-Italic.ttf` | `60b247213ad93691bcdb19438cb0b67c7ea2fb4b3a72e82078beb791dd2b941a` |
+| `KaTeX_SansSerif-Regular.ttf` | `081f08cf7e0a8a68cdbb29977fb0bb10a1dc71f7ae9b53648f79e98532ee26fe` |
+| `KaTeX_Script-Regular.ttf` | `cc796f5fea153a7134e5050fad1bcccadee89d52ace60d498f6fc1f1e069032e` |
+| `KaTeX_Size1-Regular.ttf` | `5293e7e9ac564ccd10deceec3a4cf3fa0754d3ce53ba3a4af21ae215686af001` |
+| `KaTeX_Size2-Regular.ttf` | `48c988b76e6f36614ca627c3c1ff550fa02da781a97364475374b5c02912f2a2` |
+| `KaTeX_Size3-Regular.ttf` | `230588b650d4d4d4e47127f7d6d6a0f88ae73dabc10948928eb20ea850f26ad9` |
+| `KaTeX_Size4-Regular.ttf` | `114d46ba510a4d816884afcd2b98a4d6cebd5ea7afdeb6f849fe5abf9b727ee9` |
+| `KaTeX_Typewriter-Regular.ttf` | `c3d1c2c8c0455af0db352e704e4fd4c5ae692cb3b895b6be752f5a89bf3b93f5` |
+
 ### imara-diff (`packages/diff/`)
 - **Upstream**: `pascalkuthe/imara-diff` (<https://github.com/pascalkuthe/imara-diff>)
 - **Copyright**: Copyright Pascal Kuthe
