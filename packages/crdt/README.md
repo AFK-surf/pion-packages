@@ -17,6 +17,14 @@ A pure Pion implementation of the **Yjs / YATA** collaborative CRDT engine with 
 - **Hostile-input limits (`src/limits.pion`)**: `Doc::apply_update_with_limits(update, ApplyLimits)` bounds the update size, the struct count, the pending (out-of-order) queue in bytes, the pending retry rounds, and an integration step budget shared by the update and its pending retries (structs visited + YATA conflict-scan and map-chain walks). Limit errors (`CrdtError::is_limit`, codes `LIMIT_*`) never panic, never drop pending bytes stored before the call, and never grow the queue past `max_pending_bytes`; size and struct-count limits fail before the document is touched, step / pending limits may leave a causally ready prefix applied (the rest is rejected and resent by state-vector sync). `Doc::apply_update` uses `ApplyLimits::default()` (64 MiB update, 64 MiB queue, 500M steps, 4M structs, 64 retry rounds).
 - **`RelativePosition` (`src/relpos.pion`)**: `create_relative_position_from_type_index` (UTF-16 offsets in `YText`, elements in `YArray`, `assoc >= 0` / `assoc < 0`), `create_absolute_position_from_relative_position`, and `encode_relative_position` / `decode_relative_position`, byte-for-byte identical to Yjs `encodeRelativePosition` / `decodeRelativePosition` (checked against 677 official `yjs@13.6.33` position vectors — 612 type-index sweeps, 46 anchors after concurrent edits / deletions, 18 hand-built wire vectors, 1 assoc-less decode — over 20 documents, from `audit/node/gen_relpos_fixtures.mjs`). Differences from Yjs: a position with no anchor encodes to zero bytes (Yjs throws); decoding rejects an unknown tag (Yjs returns an anchor-less position) and an `assoc` outside `Int`; a negative index is treated as `0`; resolving uses `followUndoneDeletions = false` (no `UndoManager` yet).
 
+## Transactions and rich-text deltas
+
+`doc.transact(origin, local, edit)` calls `edit(doc)` synchronously and returns its result and a `Commit`. The outermost commit carries the before and after state vectors, newly deleted clocks, and the integrated Yjs v1 update. It also carries per-type text and array deltas and map key changes, in first-change order. A nested transaction joins its caller and returns an empty commit with the outer origin and locality. A commit that advances no clocks and deletes no new items carries the v1 empty update `00 00`.
+
+`doc.apply_update_with_origin(update, origin, limits)` returns a remote commit with `local == false`. The commit includes operations made ready from the pending queue during the call. A remote apply can leave a causal prefix integrated before returning `Err` under `LIMIT_STEPS` or a pending-queue limit. That call returns no commit, so consumers applying events outside a transaction must reread the document state to reconcile any applied changes. Declare root types with `get_text`, `get_array`, or `get_map` before applying remote updates when their kind cannot be inferred from the item payload. Update v1 carries root names and item contents.
+
+`YText::to_delta` snapshots visible text and JSON embeds with their formatting. `YText::apply_delta` consumes insert, retain, and delete operations at UTF-16 offsets. Insert attributes are explicit. On retains, a JSON value of `"null"` clears the corresponding attribute. Retaining beyond the end extends the text with newlines, following Yjs. `Doc::new_with_gc(client_id, false)` retains the payload of deleted items while keeping them out of visible values. `Doc::new(client_id)` enables garbage collection.
+
 ## Quick Example
 
 ```pion
@@ -39,7 +47,7 @@ pub fn example() -> String {
 
 ## Verification
 
-- **134 unit, protocol, convergence (SEC), and official Node.js `yjs` golden wire-vector tests**:
+- **Unit, protocol, convergence, and official Node.js `yjs` golden-vector tests**:
   ```sh
   pionc fmt --check packages/crdt
   pionc check --json packages/crdt
