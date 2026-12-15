@@ -67,7 +67,7 @@ Text uses horizontal OpenType cmap advances, without shaping, kerning, color gly
 
 ## Verification
 
-- **Unit tests**: `pionc test packages/pdf` and `pionc test --target wasm32 packages/pdf` both pass 24 tests, including Folio extraction across TrueType, name-keyed CFF and CID-keyed CFF. The audit package passes 30 tests per target.
+- **Unit tests**: `pionc test packages/pdf` and `pionc test --target wasm32 packages/pdf` both pass 25 tests, including Folio extraction across TrueType, name-keyed CFF and CID-keyed CFF. The audit package passes 30 tests per target.
 - **Determinism and concurrency**: All four `wasm_smoke` modes produce stdout SHA-256 `5f8ce8935b1f47338c4fd6850419a391fc51dcb7a617e85147bf604db5d5b1de`. Eight native threads run 200 rounds each with `wrong=0`.
 - **Independent interoperability**: [verify_cidfont.py](bench/verify_cidfont.py) checks qpdf streams, Poppler text extraction and FontTools CFF outlines in subset and full embedding modes. It accepts a built `packages/pdf/bench/pion_bench` executable, and optional `--font FONT TEXT` pairs for installed fonts.
 

@@ -1,6 +1,6 @@
 # font_subset
 
-A pure Pion subsetter for single-face TrueType SFNT and OpenType CFF1 fonts.
+A pure Pion subsetter for single-face TrueType SFNT and OpenType CFF1 and CFF2 fonts.
 It supports compact and preserved glyph IDs, Unicode cmap formats 4 and 12,
 and SFNT checksum regeneration. The library has zero runtime dependencies,
 uses no `World` capability, and works on Native and Wasm32.
@@ -30,26 +30,36 @@ fn subset_text(font : Bytes) -> Result[font_subset::SubsetResult, font_subset::S
   `EmbeddingRestricted`. Set it to false to override the check. The output
   preserves the original embedding flags.
 - `SubsetLimits` controls input bytes, input glyph count, TrueType composite
-  nesting and CFF1 subroutine nesting. The implementation also bounds expanded
+  nesting and CFF subroutine nesting. The implementation also bounds expanded
   composite sizes and executed CharString operations.
 - TrueType subsets retain glyph hints, rebuild outline and metric tables and
   reduce `post` to format 3. CFF1 subsets preserve CIDs in CID-keyed fonts and
   SIDs in Name-keyed fonts. They prune the FDArray and subroutine programs
   while keeping subroutine indices stable.
-- The output targets font embedding and direct Unicode glyph access. OpenType
-  shaping, color and variation tables are omitted. TrueType variable outlines
-  use their default instance. TTC and CFF2 inputs return `UnsupportedFormat`.
-  Type 2 indices dependent on `random` return `UnsupportedFormat`.
+- CFF2 subsets preserve the variation store and axes (`fvar`, `avar`, `STAT`),
+  remap advance and side-bearing variation indices in `HVAR`, and keep
+  reachable subroutines at their original indices. They support both GID modes.
+- The output targets font embedding and direct Unicode glyph access. Shaping
+  and color tables are omitted. TrueType variable outlines use their default
+  instance. TTC inputs and CFF1 Type 2 indices dependent on `random` return
+  `UnsupportedFormat`. PDF 1.4 embedding accepts TrueType and CFF1.
 
-The 22 tests pass on Native and Wasm32.
+The 31 tests cover Native and Wasm32.
 
 ```sh
 pionc test packages/font_subset
 pionc test --target wasm32 packages/font_subset
 ```
 
-The benchmark and independent outline comparison are documented in
-[bench/README.md](bench/README.md).
+FontTools verified 2,180 exact comparisons of glyph outlines, bounding boxes,
+and `hmtx` at five axis locations in both GID modes. The inputs were two
+generated CFF2 fonts and Adobe Source Serif 4 Variable Roman.
+
+On Linux x86-64, three Source Serif CFF2 subsets per round took a median of
+4.864 ms in Pion and 1158.974 ms in FontTools 4.69.1. The outputs were
+85.12 KB and 80.91 KB respectively. The Rust `subsetter` 0.2.6 variation
+path converts CFF2 to static TrueType. See [the benchmark results](../../BENCHMARKS.md#font_subset)
+and [reproduction commands](bench/README.md).
 
 ## Bare CFF1 for PDF
 
