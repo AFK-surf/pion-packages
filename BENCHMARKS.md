@@ -4077,6 +4077,29 @@ SHA-256: `7a4ec307b3a987955ac58fb6a748b43c0242950e35c5a4b48480c14a7de98224`
 
 ### email
 
+#### Email 0.1.6 with crypto 0.8.6
+
+With one Ed25519 keypair per 2,000 emails, W3 took **384.202 ms wall and 344.426 ms CPU** at the median. Go took 395.662 and 346.452 ms. Paired Go/Pion ratios were **1.035× wall** and **1.020× CPU**. Both intervals cross 1 and both one-sided lower bounds fall below 1. This run does not establish parity or a lead. The per-message seed API reached **0.760× wall** and **0.831× CPU** against the same Go run.
+
+Relative to 0.1.5, reuse reduced median wall time by 137.225 ms (26.32%) and CPU by 75.757 ms (18.03%). The seed path changed by +28.236 ms (+5.42%) wall and −1.483 ms (−0.35%) CPU. Both seed comparisons with 0.1.5 are inconclusive. W1 median wall rose 0.161 ms (0.55%) and W2 fell 0.452 ms (0.50%). Neither guard showed a statistically significant change on either clock.
+
+[31-round protocol, distributions, digests and profiles](packages/email/BENCHMARKS.md). The per-message seed control and keypair reuse run use the same binary. Ratios divide the reference time by Pion time.
+
+| Work | Clock | Left / right | Median Δ ms (%) | Ratio [95% CI] LB95 |
+|---|---|---|---:|---:|
+| W3 | wall | base / new | -137.225 (-26.32%) | 1.308 [1.218, 1.405] 1.233 |
+| W3 | wall | gob / new | -11.460 (-2.90%) | 1.035 [0.944, 1.136] 0.959 |
+| W3 | wall | gob / seed | +154.001 (+38.92%) | 0.760 [0.697, 0.829] 0.707 |
+| W3 | cpu | base / new | -75.757 (-18.03%) | 1.227 [1.190, 1.266] 1.196 |
+| W3 | cpu | gob / new | -2.026 (-0.58%) | 1.020 [0.986, 1.055] 0.992 |
+| W3 | cpu | gob / seed | +72.248 (+20.85%) | 0.831 [0.811, 0.851] 0.815 |
+| W1 | wall | base / new | +0.161 (+0.55%) | 1.000 [0.968, 1.033] 0.973 |
+| W1 | cpu | base / new | +0.035 (+0.12%) | 1.000 [0.968, 1.033] 0.973 |
+| W2 | wall | base / new | -0.452 (-0.50%) | 1.033 [0.963, 1.108] 0.974 |
+| W2 | wall | gob / new | -421.378 (-82.44%) | 6.107 [5.696, 6.548] 5.763 |
+| W2 | cpu | base / new | -0.518 (-0.58%) | 1.010 [0.957, 1.067] 0.966 |
+| W2 | cpu | gob / new | -421.234 (-82.52%) | 5.919 [5.629, 6.225] 5.677 |
+
 #### Email 0.1.5 with crypto 0.8.6
 
 [Full protocol, distributions, digests and profiles](packages/email/BENCHMARKS.md). On the same CPU, 31 rotating rounds compared `412c56c2`, `0245fa90` and Go 1.24.4. The paired ratios remain below Go parity.

@@ -1,4 +1,4 @@
-# `email` (`v0.1.4`)
+# `email` (`v0.1.6`)
 
 Pure Pion, zero-C-dependency, `World`-free, Native + Wasm32 email parsing, construction, MIME tree extraction, RFC 6376/8301/8463 DKIM signing/verification, and `mbox` engine.
 
@@ -21,7 +21,8 @@ Built directly on in-repo `packages/mime`, `packages/base64`, `packages/time`, a
   - One-call extractors: `text_body()`, `html_body()` (automatically transcoded to valid UTF-8 via declared `charset`), `attachments()` (including `message/rfc822` parts and RFC 2047-decoded filenames), `inline_parts()`, `part_by_cid()`, with `safe_filename` path-traversal/control/DOS-device sanitization.
   - `EmailBuilder`: injection-safe fluent builder with automatic RFC 2047 chunked folding (`<= 76` chars/line for non-ASCII subjects), RFC 2046 §5.1.1 boundary seed validation, attachment `content_type` validation (rejecting `multipart/*`), Base64 76-column wrapping, and deterministic boundary seeding (`World`-free).
 - **RFC 6376 / 8301 / 8463 DKIM & `mbox` (`src/dkim.pion`, `src/rsa_verify.pion`, `src/mbox.pion`)**:
-  - `canonicalize_header`, `canonicalize_body`, `parse_dkim_signature`, `dkim_sign_ed25519`, `dkim_verify_ed25519`, `dkim_sign_rsa`, `dkim_verify_rsa`, `dkim_verify_rsa_spki_der`.
+  - `canonicalize_header`, `canonicalize_body`, `parse_dkim_signature`, `dkim_sign_ed25519`, `dkim_sign_ed25519_with_keypair`, `dkim_verify_ed25519`, `dkim_sign_rsa`, `dkim_verify_rsa`, `dkim_verify_rsa_spki_der`.
+  - For batches, derive one `crypto::Ed25519KeyPair::from_seed(seed)` per worker and pass it to `dkim_sign_ed25519_with_keypair(raw_email, cfg, kp)`. The caller must call `kp.wipe()` on every exit. A wiped key returns `InvalidDkim("ed25519 signing failed")` for valid input. The seed API wipes its temporary key internally.
   - All four RFC 6376 §3.4 canonicalization modes, constant-time `bh=` SHA-256 verification, bottom-up multi-header selection, multi-`DKIM-Signature` header traversal, duplicate `From:` smuggling rejection (`n_from > h_from`, while preserving valid oversigning `h=from:from`), mandatory `From` coverage in `h=` for both signing and verification, duplicate tag rejection (RFC 6376 §3.2), required tag (`v a b bh d s h`) and `l=`/`t=`/`x=` overflow enforcement.
   - `dkim_verify_rsa_spki_der(raw_email, spki_der)` verifies 1024–4096-bit RSA DKIM keys per RFC 8301 §3.2 (`>= 2048` bits delegated to `packages/crypto`; `1024..2047` bits verified via pure-Pion PKCS#1 v1.5 SHA-256; `< 1024` bits such as 512-bit strictly rejected).
   - `parse_mbox`, `parse_mbox_with_limits`, `format_mbox_entry`, `format_mbox`: `mboxo` and lossless `mboxrd` (`>*From ` escaping/unescaping, including empty messages and messages without trailing newlines) with `From ` line newline-injection rejection and decoupled message-count limits (`>= 1,000,000` messages by default).
@@ -55,12 +56,17 @@ let atts = msg.attachments()
 
 ## Verification
 
-Pion `1c9c44f7` passed 18/18 package tests in Native and Wasm32 debug and release. The four `wasm_smoke` outputs have SHA-256 `91fcc77f98975ceb3bad38cfc72c046af51f0587fe8252bbcbec4bf5f29bb315`. Native `thread_smoke` reported `wrong=0` with eight workers over 1,000 rounds each. Lean extraction is byte-identical to the previous release.
-The email audit passed 173 checks, including the RFC 8463 RSA vector through the DKIM-specific SPKI verifier and rejection of an altered message.
+Pion `eddb5a0e` passed 21/21 tests in Native and Wasm32 dev and release. All four `wasm_smoke` outputs have SHA-256 `91fcc77f98975ceb3bad38cfc72c046af51f0587fe8252bbcbec4bf5f29bb315`. Native dev and release `thread_smoke` both reported `wrong=0` across eight workers, each with 32 DKIM round trips and 1,000 MIME checks. The compiler rejects sharing a keypair across workers (`E_NOT_SEND`).
+
+In the earlier release, the email audit passed 173 checks, including the RFC 8463 RSA vector through the DKIM-specific SPKI verifier and rejection of an altered message.
 
 ## Head-to-Head Benchmarks
 
 Run `sh packages/email/bench/run_bench.sh`. W1 parses 250 distinct messages 20 times, hashes the decoded subject, both bodies and attachments, and compares with Rust `mail-parser 0.9.4`. W2 compares 100,000 address and date operations with Go `net/mail`. W3 compares 2,000 build, sign and verify cycles with Go `go-msgauth 0.7.0`.
+
+See [the 0.1.6 report](BENCHMARKS.md) for the two W3 modes. `w3_dkim` reuses one keypair like Go. `w3_dkim_seed` derives a key for each signature. Both intentionally print the same workload identifier for byte comparison.
+
+### Historical results for 0.1.4
 
 Linux x86_64, Ryzen 7 PRO 8845HS, one pinned CPU on a shared host. Pion `1c9c44f7` release, Go 1.27.5 and Rust 1.100.0 release with locked dependencies. The comparison adds the previous release built from `cf08fcbb` to the standard drivers and rotates the order using `scripts/bench_compare.py` with one warmup and 25 measured rounds (61 for W1). Speeds are reference median divided by Pion median. All rounds use identical stdout. W1 varies with host load. The separate 21-round two-way run recorded 35.902 ms for Pion and 33.961 ms for Rust (0.946×). The 61-round comparison below also includes the previous Pion release. These runs do not establish a consistent W1 lead.
 
