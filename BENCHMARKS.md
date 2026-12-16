@@ -11480,3 +11480,18 @@ From `5839904e` to `b97b5921`, single-pass token classification and deferred ter
 ### Folio
 
 On unchanged `5839904e`, 31 paired blocks at one and 20 repeats isolated higher fixed CPU costs for Folio against Hayro 0.9 O3. For #18 and #31 respectively, Folio spent 5.760 and 7.751 ms more on the fitted fixed component, then saved 1.709 and 1.845 ms per additional frame. Hayro/Folio CPU slope ratios were 1.1155 [1.0809, 1.1511] and 1.1886 [1.1694, 1.2082]. Slopes include copying. Both internal steady render wall intervals crossed parity. The intercept includes startup, hashing and cold work, so this comparison cannot attribute the excess to hashing alone. See [the paired process and render breakdown](packages/folio/bench/reports/native-render-020.md#follow-up-on-18-and-31-2026-12-16).
+
+All 87 assertions in `collections_test.pion` and 58 in `fifo_test.pion` now execute in release. Inverting the front comparison at `fifo_test.pion:49` in the 12,000-step array oracle produced “negative control: front oracle inverted” in native release (44 passed, one failed, exit 1). After restoration, all 45 tests passed in each of Native and Wasm32, dev and release. The native release thread smoke reported `threads=8 rounds=400 wrong=0`.
+
+### `js` v0.1.0 vs C QuickJS-ng (`-O2`)
+
+Platform: `Linux x86_64` (AMD Ryzen 7 PRO 8845HS) | Warmup: `1` | Rounds: `5` (strictly interleaved via `scripts/bench_compare.py`) | Stdout SHA-256 verified 100% identical across all rounds.
+
+| Workload | Pion Median (ms) | QuickJS-ng `-O2` Median (ms) | Peak RSS (Pion / QJS) | Ratio vs QJS | Stdout SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `fib` (recursive `fib(28) × 6`) | 3093.080 | 319.823 | 2.25 / 3.04 MiB | 0.10× | `c33ac1fd75bb3552` |
+| `array_sort` (4,000 ints × 8, dense + merge sort) | 180.796 | 43.176 | 2.68 / 3.34 MiB | 0.24× | `3b13c979a895a013` |
+| `json_transform` (1,000 objects × 15, JSShape IC + JSON roundtrip) | 90.856 | 48.645 | 8.69 / 3.68 MiB | 0.54× | `d7550f4ef1b4091c` |
+| `closure_bitwise` (400,000 closure + bitwise + method iters) | 478.137 | 45.456 | 2.19 / 2.91 MiB | 0.10× | `bc438e216b4b39ad` |
+
+Honest note: on scaled workloads (no longer dominated by process startup), Pion `js` v0.1.0 (`--release`) runs at 0.10×–0.54× of C QuickJS-ng `-O2` (Tier 2 interpreter level; `fib` and `closure_bitwise` are call/dispatch-bound at 0.10×, `array_sort` 0.24×, `json_transform` 0.54× with 2.36× RSS). Peak RSS is lower than QuickJS-ng on 3 of 4 workloads (`2.19–2.68 MiB` vs `2.91–3.34 MiB`).
