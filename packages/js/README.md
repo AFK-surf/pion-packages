@@ -23,6 +23,7 @@ Pure Pion sandboxed ECMAScript (ES5 + ES6 core) bytecode compiler and virtual ma
 - **Primitive wrappers**: `new Number()` / `new String()` / `new Boolean()` return primitive values rather than wrapper objects.
 - **Parameter & property semantics**: destructuring in function parameters (`function f({a}) {}`), `writable: false` enforcement on `Object.defineProperty`, strict-mode runtime errors (e.g. assigning to undeclared globals or frozen objects), and Temporal Dead Zone (TDZ) `ReferenceError` on `let`/`const` before initialization are not yet enforced.
 - **Function source & formatting**: `Function.prototype.toString()` returns a placeholder string; `String.prototype.toLowerCase`/`toUpperCase` are ASCII-only (no full Unicode case folding or `localeCompare`); `Number.prototype.toPrecision`/`toExponential` are not yet implemented.
+- **Permanent atom table & host stack bounds**: distinct property names written to objects are interned permanently (`~128 B + key length` charged against `max_memory_bytes`, capping a single VM at ~240k unique written property names under the default 32 MiB limit; reading non-existent keys does not intern). Class methods are currently enumerable; `get_global` returns `JsValue::Null` if materializing the value exceeds `max_memory_bytes`; default `max_host_reentry = 64` uses ~320 KiB of native stack.
 
 ## Usage
 
