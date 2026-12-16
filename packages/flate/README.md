@@ -28,6 +28,25 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no C/FFI bindin
   - **IEEE CRC-32**: Single flat `4096`-entry (`16 × 256`) `FixedArray[UInt]` Slice-by-16 lookup table (zero multi-table pointer spills) — `crc32`, `crc32_update`, `crc32_update_slice`, and streaming `Crc32`.
   - **Adler-32**: `NMAX = 5552` deferred modulo with 128-byte groups accumulated in four 16-bit lanes and an 8-byte scalar tail — `adler32`, `adler32_update`, `adler32_update_slice`, and streaming `Adler32`.
 
+## Compression and checksums in 0.1.10
+
+Level 1 hashes four bytes at a time and indexes token starts. The writer
+packs a whole token into one 64-bit word, committing only its complete
+bytes. The 2 MiB mixed input compressed to 93,848 bytes at level 1, down
+from 102,743 bytes. Level 6 still produced the same 77,754 bytes.
+
+CRC-32 advances four independent 32-bit lanes through the existing 16 KiB
+table. Gzip checksums a contiguous prefix of stored blocks as it copies
+them, then verifies the remaining bytes before accepting the member.
+Inflate reuses the lookup following a literal when a full match
+fits and copies matches up to 16 bytes inline at distances of at least
+eight. Rebuilding full-search tables now resets an exhausted position
+range even after a caller clears `full_ready`. The public context fields
+are unchanged from 0.1.6.
+
+See the [paired benchmarks](../../BENCHMARKS.md#flate-0110) for compression,
+checksums, decompression across corpus shapes, and PNG and ICO results.
+
 ## Context compatibility and throughput in 0.1.9
 
 Downstream code can again use `DeflateContext::{ ..base, l1_ready: false }`.
@@ -109,14 +128,14 @@ let gout = match gz {
 
 Every check below is reproducible with `sh packages/flate/audit/run_audit.sh all`:
 
-- **Unit & Red-Team Compliance Suite**: **41 / 41 passing** (`pionc test --json packages/flate`) + **11 / 11 passing** (`pionc test --json packages/flate/audit`, including all 4 `redteam_*` compliance guards and 7 `control_*` regression guards).
+- **Unit & Red-Team Compliance Suite**: **43 / 43 passing** (`pionc test --json packages/flate`) + **11 / 11 passing** (`pionc test --json packages/flate/audit`, including all 4 `redteam_*` compliance guards and 7 `control_*` regression guards).
 - **Differential RFC Edge Vectors (`difftest.py vectors`)**: **81 / 81** vectors pass across 5 decoders (Pion Native, Pion Wasm32, Go `compress/*`, Rust `flate2/miniz_oxide`, CPython `zlib`), with **0** Native vs Wasm32 mismatches.
 - **Compressor Interoperability (`difftest.py compress`)**: **100 / 100** streams (10 pathological & real corpora × levels `0..9`, including Fibonacci-frequency literals forcing 15-bit Package-Merge clamping) decode byte-identically across Pion, Go, Rust `miniz_oxide`, and CPython `zlib`.
 - **Differential Mutation Fuzz (`difftest.py fuzz`)**: **24,000** mutated raw/zlib/gzip cases with **0** crashes/hangs, **0** Native vs Wasm32 diffs, and **0** disagreements vs unanimous `(Go, Rust, Python)`.
 - **Dual-Target Smoke (`packages/flate/wasm_smoke`)**: Native debug/release + Wasm32 debug/release all 4 modes exit `0` with identical stdout SHA-256.
 - **Formatting & Typecheck**: `pionc fmt --check packages/flate` and `pionc check --json packages/flate` pass with 0 diagnostics.
 
-## Multi-Shape Benchmarks
+## Historical Multi-Shape Benchmarks
 
 Measured via `sh packages/flate/audit/run_audit.sh bench` (`scripts/bench_compare.py`, `--warmup 1 --rounds 5`, strictly interleaved, mandatory stdout SHA-256 verification) on Linux `x86_64` (AMD Ryzen 7 PRO 8845HS) against **Rust `flate2 1.1.11` (`rust_backend` / `miniz_oxide` + `crc32fast`/`simd-adler32`, `--release`)** and **Go `go1.24.4` `compress/gzip` + `hash/{crc32,adler32}`**.
 
