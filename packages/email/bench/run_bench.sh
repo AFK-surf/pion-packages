@@ -65,6 +65,7 @@ echo "=== W3: 2,000 Email Build + DKIM relaxed/relaxed Ed25519 Sign/Verify (Pion
 python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --title "W3: 2,000 Email Build + DKIM Ed25519 Sign/Verify (Pion vs Go go-msgauth)" \
   --impl "pion=$BIN_DIR/pion_email_bench w3_dkim" \
+  --impl "pion_seed=$BIN_DIR/pion_email_bench w3_dkim_seed" \
   --impl "go_msgauth=$BIN_DIR/go_email_bench w3_dkim" \
   --baseline go_msgauth \
   --warmup 1 --rounds 5 --ops 2000 \
