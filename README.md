@@ -555,14 +555,14 @@ Wave 10 发布验证在 `AFK-surf/pion@c375cee` 上完成：`sh scripts/verify.s
 | 包 | 版本 | 用途 |
 | --- | --- | --- |
 | [`sparse_strip`](packages/sparse_strip) | `0.1.3` | 抗锯齿路径填充、描边、裁剪和稀疏条带光栅化 |
-| [`folio_cmaps`](packages/folio_cmaps) | `0.1.3` | PDF 预定义 Adobe CMap 数据，BSD-3-Clause |
-| [`folio_std14`](packages/folio_std14) | `0.1.3` | 标准 14 字体的 Foxit CFF 替代字形程序，BSD-3-Clause |
-| [`folio_render`](packages/folio_render) | `0.1.3` | 光栅化 PDF 页面、字形、图像和渐变 |
-| [`folio`](packages/folio) | `0.1.3` | 打开 PDF、查询页面、提取文本和渲染 |
-| [`folio_syntax`](packages/folio_syntax) | `0.1.1` | PDF 对象、交叉引用修复、过滤器和解密 |
-| [`folio_font`](packages/folio_font) | `0.1.4` | PDF 字体、编码和字形轮廓 |
-| [`folio_interpret`](packages/folio_interpret) | `0.1.4` | PDF 内容流解释和图形设备事件 |
-| [`folio_text`](packages/folio_text) | `0.1.5` | PDF 文本、阅读顺序、字形坐标和选区 |
+| [`folio_cmaps`](packages/folio_cmaps) | `0.1.4` | PDF 预定义 Adobe CMap 数据，BSD-3-Clause |
+| [`folio_std14`](packages/folio_std14) | `0.1.4` | 标准 14 字体的 Foxit CFF 替代字形程序，BSD-3-Clause |
+| [`folio_render`](packages/folio_render) | `0.1.4` | 光栅化 PDF 页面、字形、图像和渐变 |
+| [`folio`](packages/folio) | `0.1.4` | 打开 PDF、查询页面、提取文本和渲染 |
+| [`folio_syntax`](packages/folio_syntax) | `0.1.2` | PDF 对象、交叉引用修复、过滤器和解密 |
+| [`folio_font`](packages/folio_font) | `0.1.5` | PDF 字体、编码和字形轮廓 |
+| [`folio_interpret`](packages/folio_interpret) | `0.1.5` | PDF 内容流解释和图形设备事件 |
+| [`folio_text`](packages/folio_text) | `0.1.6` | PDF 文本、阅读顺序、字形坐标和选区 |
 
 渲染对照见 [77 项逐页测量](packages/folio/bench/reports/native-render-013.md) 和 [冷帧、逐帧变换与长路径](BENCHMARKS.md#folio-rendering-and-sparse-strip-013)。仅几何和 RGBA SHA-256 均相同的页面计入胜率。
 
