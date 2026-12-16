@@ -1,4 +1,4 @@
-# `mime` (`v0.2.1`)
+# `mime` (`v0.2.4`)
 
 Pure Pion, zero-dependency, Native + Wasm32 MIME Media-Type, Content-Disposition, HTTP `Accept` negotiation, `multipart/*` streaming codec, Quoted-Printable / RFC 2047 Encoded-Words, and magic-byte MIME sniffing engine (no `World` dependency).
 
@@ -65,8 +65,8 @@ let format = mime::sniff_type(raw_bytes)
 
 ## Verification
 
-Pion `1c9c44f7` passed 42/42 package tests in Native and Wasm32 debug and release. The four `wasm_smoke` outputs have SHA-256 `0039111fe564045e7ee4c4705f6d65657acae8cebcd0b02aa809cb531be6612d`. Native `thread_smoke` reported `wrong=0` with eight workers over 1,000 rounds each. Lean extraction is byte-identical to the previous release.
-The MIME audit passed 26 tests in each mode and agreed across all four Pion modes on 40,500 differential cases.
+Pion `eddb5a0e` passed 47/47 package tests in Native and Wasm32 debug and release. The four `wasm_smoke` outputs have SHA-256 `0039111fe564045e7ee4c4705f6d65657acae8cebcd0b02aa809cb531be6612d`. Native `thread_smoke` reported `wrong=0` with eight workers over 1,000 rounds each. Lean extraction is byte-identical to the previous release.
+The media-type differential test checks 76,320 parameter combinations against the full parser in each mode, including extended keys, duplicate names, escapes, non-ASCII values and token boundaries. See the [benchmark report](../../BENCHMARKS.md#mime) for separate original and zero-copy hash measurements.
 
 ## Formal Verification (Lean 4)
 
