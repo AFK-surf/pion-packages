@@ -16,4 +16,13 @@ CARGO_TARGET_DIR=/tmp/jbig2-oracle cargo build --release --manifest-path package
 python3 packages/jbig2/bench/compare.py /path/to/hayro/hayro-jbig2/tests/streams /tmp/pion-jbig2 /tmp/jbig2-oracle/release/jbig2-bench
 ```
 
-The 184-case suite compared 400,845 packed bytes with zero differences. A separately split embedded page and its global stream compared another 2,289 bytes. In five alternating runs of the upstream `huffman_many_symbols.jbig2` input (12,780 bytes), Pion measured 29.086 ms median, 20.088 ms minimum, 61.963 ms p95, 0.44 MB/s and 17.89 MiB peak RSS. The Rust release decoder measured 25.284 ms median, 21.971 ms minimum, 27.665 ms p95, 0.51 MB/s and 13.47 MiB peak RSS. Stdout SHA-256 matched on every round.
+## 0.1.1 performance
+
+Symbol Huffman tables keep IDs grouped by code length. Unused codes
+still advance the ID. The 184 upstream cases include 183 exact comparisons
+(401,109 bytes) and one malformed-input tolerance check.
+
+Median process time from 21 interleaved rounds on one Linux x86-64 core
+([full comparison and hashes](../../BENCHMARKS.md)), 0.1.0 → 0.1.1.
+
+- JBIG2 20.188 → 15.962 ms (-20.94%), 1.199× vs Rust native.

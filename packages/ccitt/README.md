@@ -20,13 +20,16 @@ They report decoded rows, bytes consumed and the entire packed bitmap in hex. Fo
 
 Use `decode_with_pdf_recovery` for ISO 32000 `DamagedRowsBeforeError` substitution. For Group 3 with `end_of_line` enabled and `end_of_block` disabled, it copies the previous intact row or emits white if the damaged row is first or follows another damaged row.
 
-Pion and the hayro-ccitt 0.5.0 release build emitted identical stdout across nine alternating rounds on one pinned Linux x86-64 core. The host ran other work at the same time.
+## 0.1.1 performance
 
-| Group 4 stream | Decoder | Median (ms) | Min (ms) | p95 (ms) | Peak RSS | Speed vs Rust |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| upstream `codes_g4.bin`, 5,200 × 400, 200 decodes | Pion | 23.007 | 21.279 | 35.167 | 3.51 MiB | 0.51× |
-| | hayro-ccitt | 11.703 | 10.272 | 17.710 | 2.84 MiB | 1.00× |
-| hayro `image_ccit_3.pdf`, 1,451 × 2,528, 100 decodes | Pion | 127.466 | 119.797 | 143.969 | 4.71 MiB | 0.97× |
-| | hayro-ccitt | 123.738 | 106.856 | 134.314 | 3.76 MiB | 1.00× |
-| hayro `image_ccit_4.pdf`, 2,336 × 2,857, 100 decodes | Pion | 147.452 | 143.334 | 173.711 | 7.07 MiB | 0.80× |
-| | hayro-ccitt | 117.265 | 113.482 | 120.914 | 4.60 MiB | 1.00× |
+Group 4 alternates two change buffers by row parity. Packing writes
+only set spans in a zeroed row, retaining zero padding in either polarity.
+The original decoder with the new hex formatter took 9.968 ms on the codes
+workload. The timings below include formatting.
+
+Median process time from 21 interleaved rounds on one Linux x86-64 core
+([full comparison and hashes](../../BENCHMARKS.md)), 0.1.0 → 0.1.1.
+
+- Group 4 codes ×200 11.592 → 7.259 ms (-37.38%), 1.172× vs Rust native.
+- PDF 3 ×100 103.209 → 95.983 ms (-7.00%), 1.070× vs Rust native.
+- PDF 4 ×100 111.735 → 100.213 ms (-10.31%), 1.111× vs Rust native.

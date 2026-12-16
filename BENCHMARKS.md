@@ -7523,6 +7523,105 @@ map lookups and skips byte comparisons on identical path objects. Public events 
 retain their ownership. Mesh sizes temporary arrays up front and only rebuilds expired route lists
 when an entry expires. Probe forwarding remains the largest managed allocation site.
 
+## Folio image decoders: `ccitt` / `jbig2` / `jpeg2000` v0.1.1
+
+On Linux x86-64 (Ryzen 7 PRO 8845HS), both Pion versions used `1c9c44f7d3`
+in release mode. A is `c000fcb`, B is 0.1.1. Rust 1.100.1 used release builds
+of hayro-ccitt 0.5.0, hayro-jbig2 0.4.0 and hayro-jpeg2000 0.5.0.
+W is the last crate built for wasm32-wasip1 with simd128 under Node 24.22.1.
+Native Rust's 9/7 float path produces different samples, so only W is the
+byte-matched Rust reference for 9/7.
+
+Each `scripts/bench_compare.py` run used one warmup and 21 interleaved
+rounds under `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 3`.
+One-minute load averages at the boundaries were 4.06, 4.06, 4.06, 3.82,
+3.85 (codes, JBIG2, PDF 3 and PDF 4), then 19.42, 9.34, 8.21 (5/3 and 9/7).
+The ratio divides each reference median by B. Δ compares B with A.
+
+| Workload | A → B median (ms) | Δ time | Native Rust / B | W / B |
+| --- | ---: | ---: | ---: | ---: |
+| Group 4 codes ×200 | 11.592 → 7.259 | -37.38% | 1.172× | — |
+| PDF 3 ×100 | 103.209 → 95.983 | -7.00% | 1.070× | — |
+| PDF 4 ×100 | 111.735 → 100.213 | -10.31% | 1.111× | — |
+| JBIG2 | 20.188 → 15.962 | -20.94% | 1.199× | — |
+| 5/3 | 1299.910 → 674.656 | -48.10% | 1.004× | 1.365× |
+| 9/7 | 157.560 → 122.808 | -22.06% | — | 1.880× |
+
+| Workload | Build | Median / min / p95 (ms) | Input MB/s | Output MP/s | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Group 4 codes ×200 | A | 11.592 / 11.103 / 12.709 | 47.00 | 35887.438 | 5.30 |
+| Group 4 codes ×200 | A with B driver | 9.968 / 9.569 / 11.590 | 54.65 | 41732.291 | 3.14 |
+| Group 4 codes ×200 | B | 7.259 / 6.895 / 7.705 | 75.05 | 57310.538 | 5.05 |
+| Group 4 codes ×200 | Rust | 8.508 / 8.230 / 13.139 | 64.03 | 48893.433 | 2.88 |
+| PDF 3 ×100 | A | 103.209 / 101.028 / 110.045 | 26.76 | 3554.071 | 7.12 |
+| PDF 3 ×100 | A with B driver | 100.364 / 97.303 / 107.804 | 27.52 | 3654.810 | 6.21 |
+| PDF 3 ×100 | B | 95.983 / 93.180 / 99.564 | 28.77 | 3821.631 | 4.30 |
+| PDF 3 ×100 | Rust | 102.692 / 101.105 / 111.835 | 26.89 | 3571.978 | 3.82 |
+| PDF 4 ×100 | A | 111.735 / 108.973 / 147.985 | 27.91 | 5973.002 | 10.25 |
+| PDF 4 ×100 | A with B driver | 108.881 / 103.061 / 132.073 | 28.64 | 6129.578 | 6.42 |
+| PDF 4 ×100 | B | 100.213 / 97.716 / 118.114 | 31.12 | 6659.740 | 8.24 |
+| PDF 4 ×100 | Rust | 111.332 / 106.359 / 128.318 | 28.01 | 5994.618 | 4.51 |
+| JBIG2 | A | 20.188 / 19.089 / 20.709 | 0.63 | 0.880 | 22.07 |
+| JBIG2 | B | 15.962 / 15.227 / 16.921 | 0.80 | 1.113 | 13.19 |
+| JBIG2 | Rust | 19.136 / 17.687 / 20.049 | 0.67 | 0.928 | 15.43 |
+| 5/3 | A | 1299.910 / 1237.299 / 1688.370 | 4.72 | 2.420 | 57.11 |
+| 5/3 | B | 674.656 / 639.416 / 972.771 | 9.10 | 4.663 | 57.12 |
+| 5/3 | Rust | 677.084 / 640.068 / 845.911 | 9.06 | 4.646 | 81.09 |
+| 5/3 | W | 920.908 / 855.597 / 1197.160 | 6.66 | 3.416 | 149.57 |
+| 9/7 | A | 157.560 / 154.583 / 163.253 | 2.99 | 19.965 | 51.65 |
+| 9/7 | B | 122.808 / 120.867 / 123.941 | 3.84 | 25.615 | 51.70 |
+| 9/7 | W | 230.898 / 223.131 / 234.204 | 2.04 | 13.624 | 142.52 |
+| 5/3 repeat | B | 646.535 / 633.848 / 659.469 | 9.49 | 4.866 | 57.06 |
+| 5/3 repeat | Rust | 646.193 / 632.677 / 663.466 | 9.50 | 4.868 | 81.13 |
+
+A further 21 alternating native-only 5/3 rounds (load 8.21 → 5.95) gave
+0.999× with the same hash. Pooling all 42 measured samples for each
+native build gives 654.705 ms for B and 655.526 ms for Rust (1.001×).
+
+Separate release profiles with allocation and RC tracking include setup.
+The Group 4 codes profile ran 2,000 iterations. Alternating change buffers
+cut non-atomic increments from 3,212,002 to 12,002. JBIG2 symbol IDs grouped
+by code length reduced backing allocations from 23.03 to 8.35 MB. JPEG 2000
+uses a 64-bit code register, packed four-row context windows and a fused
+5/3 lifting schedule. Its lossless managed allocations grew from 957,232 to
+994,744 bytes with the new scratch tables.
+
+The CCITT drivers print row count, consumed bytes and the entire bitmap in hex.
+B writes hex to a pre-sized byte buffer. The control keeps A's decoder and
+uses B's output code. With formatting held constant, decode plus output time
+fell by 27.18%, 4.37% and 7.96% respectively. The three Group 4 inputs from
+hayro-v0.9.0 use `k=-1`, no byte alignment, no EOL and EOB enabled.
+
+- `codes_g4.bin` is 2,724 bytes at 5,200 × 400.
+- `image_ccit_3.pdf` and `image_ccit_4.pdf` contribute their CCITTFaxDecode
+  streams (27,619 bytes at 1,451 × 2,528 and 31,187 bytes at 2,336 × 2,857).
+  These timings exclude PDF interpretation and rendering.
+- `huffman_many_symbols.jbig2` is 12,780 bytes, page 0 at 163 × 109.
+- The historical JPEG 2000 streams were unavailable. Both builds decoded
+  the same new 2,048 × 1,536 RGB image with sinusoidal gradients and seeded
+  ±12 noise. Run [generate.py](packages/jpeg2000/bench/generate.py) outside
+  the checkout with Pillow 13.0.0. The lossless 5/3 and rate-20 lossy 9/7
+  codestreams are 6,137,129 and 471,506 bytes. Only within-run comparisons
+  use the same inputs.
+
+Process startup is included. For file-output decoders, the measured wrapper
+appends the lowercase SHA-256 of the complete output file and a newline to
+the decoder's stdout. Every round matched these stdout hashes.
+
+| Workload | SHA-256 |
+| --- | --- |
+| Group 4 codes ×200 | `72db33926d2d525a71d92f8d950c1b0190cccdd82e23fee8395191eba868f906` |
+| PDF 3 ×100 | `9f4957766c1de66141090a3f8185cd3df762bd5ee6f74b6dd86fe18dfe795535` |
+| PDF 4 ×100 | `314238e2ada75922f35e296731534fb107f17319c0d21400c2b87994c7eaa32a` |
+| JBIG2 | `2e45873ff88e26ca895058fa952508976ba71ffe6d7e53e8748777dc52c44988` |
+| 5/3 | `6da849162d30b1a2736149f4176e4f3813b063c4597c7f8b1633fb1857a8e176` |
+| 9/7 | `9d8794e538159ae4e0c89b279b01d4f07adac700963b66108da0fca25a986ee9` |
+
+Full upstream checks passed for 55 CCITT tests, 184 JBIG2 cases (183 exact,
+401,109 matching bytes, one malformed-input tolerance check) and 224 JPEG 2000
+cases (5,172,196 matching bytes against W). All three passed eight-thread
+smoke tests with zero errors.
+
 ## Folio image decoders: `ccitt` / `jbig2` / `jpeg2000` v0.1.0
 
 Linux x86-64 (AMD Ryzen 7 PRO 8845HS, shared host, load average 6–10 during the runs), `pionc` 974cc45155 `--release`,
@@ -7571,8 +7670,7 @@ separate 21-round one-decode run gave 174.753 vs 178.346 ms. The thread-safety c
 Input MB/s is encoded bytes per second of wall time (for `ccitt`, the 2,724-byte stream × 200); output MP/s is decoded
 pixels per second (`jbig2` reports bytes only). Times include process start-up.
 
-Earlier single-core-pinned figures, including two `ccitt` PDF images (0.97x and 0.80x), are in
-`packages/ccitt/README.md` and `packages/jbig2/README.md`. All three packages publish with zero `@pion-mut-global`
+Earlier pinned results for the two `ccitt` PDF images were 0.97x and 0.80x. All three packages publish with zero `@pion-mut-global`
 lines in their `.pionsig` and pass an 8-thread `thread_smoke` (`wrong=0`).
 
 ## `tzdb` v0.1.1 vs jiff-tzdb 1.0.0
