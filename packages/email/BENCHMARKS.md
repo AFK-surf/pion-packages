@@ -1,3 +1,98 @@
+# Email 0.1.6 with crypto 0.8.6
+
+With one Ed25519 keypair per 2,000 emails, W3 took **384.202 ms wall and 344.426 ms CPU** at the median. Go took 395.662 and 346.452 ms. Paired Go/Pion ratios were **1.035× wall** and **1.020× CPU**. Both intervals cross 1 and both one-sided lower bounds fall below 1. This run does not establish parity or a lead. The per-message seed API reached **0.760× wall** and **0.831× CPU** against the same Go run.
+
+Relative to 0.1.5, reuse reduced median wall time by 137.225 ms (26.32%) and CPU by 75.757 ms (18.03%). The seed path changed by +28.236 ms (+5.42%) wall and −1.483 ms (−0.35%) CPU. Both seed comparisons with 0.1.5 are inconclusive. W1 median wall rose 0.161 ms (0.55%) and W2 fell 0.452 ms (0.50%). Neither guard showed a statistically significant change on either clock.
+
+## Work and measurement
+
+Linux x86-64, Ryzen 7 PRO 8845HS, Pion `eddb5a0e` release, Go 1.24.4, Rust 1.100.0 release. The run started at 14:45:34 UTC and ended at 14:47:24 UTC on 2026-12-16. Load averages went from 29.66 / 19.50 / 16.00 to 26.89 / 21.94 / 17.30. CPU 6 shares core 6 with CPU 14. The shared host was heavily loaded. A cooperative flock and `taskset -c 6` do not isolate either sibling from other work. Compare within this run only.
+
+One warmup per implementation and workload preceded 31 measured rounds rotating the starting implementation each round. We used `scripts/bench_compare.py` run_once with the Linux wait4 helper, elapsed wall time and the change in RUSAGE_CHILDREN user plus system time, including startup and wrapper cost. No samples were removed. Ratios are geometric means of paired left/right times. We exponentiate two-sided 95% Student t intervals and one-sided 95% lower bounds on mean log ratios (30 df). Median changes are right minus left, relative to left.
+
+- `base` is 0.1.5 at `15a6c804`. `new` is `ab620bbe`. W3 also includes `reuse`, a diagnostic build with only the keypair API and driver change, and `seed`, the same final binary as new with `w3_dkim_seed`. Base and seed derive a verification key once and a signing key for each message. Reuse and new use a single keypair throughout, as does Go (`gob`).
+- W3 builds, signs and verifies 2,000 messages with relaxed/relaxed DKIM. Pion uses EmailBuilder, a fixed timestamp, a supplied public key and strict point checks. Go builds raw bytes directly, uses go-msgauth 0.7.0 with a TXT callback and recomputes the body digest for the checksum. Both hash raw messages, verified domains, signed header counts and body digests. Signed headers can differ across languages.
+- W1 parses 250 MIME messages 20 times and hashes subjects, text, HTML and attachments. Rust mail-parser 0.9.4 can borrow slices while Pion owns decoded fields. W2 parses 100,000 address lists and dates, hashing flattened addresses and timestamps against Go net/mail. These short Pion processes serve as regression guards.
+
+## Paired comparisons
+
+| Work | Clock | Left / right | Median Δ ms (%) | Ratio [95% CI] LB95 |
+|---|---|---|---:|---:|
+| W3 | wall | base / new | -137.225 (-26.32%) | 1.308 [1.218, 1.405] 1.233 |
+| W3 | wall | gob / new | -11.460 (-2.90%) | 1.035 [0.944, 1.136] 0.959 |
+| W3 | wall | base / seed | +28.236 (+5.42%) | 0.960 [0.848, 1.087] 0.866 |
+| W3 | wall | reuse / new | -43.504 (-10.17%) | 1.107 [1.008, 1.216] 1.024 |
+| W3 | wall | seed / new | -165.461 (-30.10%) | 1.362 [1.244, 1.493] 1.263 |
+| W3 | wall | gob / seed | +154.001 (+38.92%) | 0.760 [0.697, 0.829] 0.707 |
+| W3 | cpu | base / new | -75.757 (-18.03%) | 1.227 [1.190, 1.266] 1.196 |
+| W3 | cpu | gob / new | -2.026 (-0.58%) | 1.020 [0.986, 1.055] 0.992 |
+| W3 | cpu | base / seed | -1.483 (-0.35%) | 1.000 [0.966, 1.035] 0.972 |
+| W3 | cpu | reuse / new | -2.928 (-0.84%) | 1.014 [0.985, 1.044] 0.990 |
+| W3 | cpu | seed / new | -74.274 (-17.74%) | 1.227 [1.205, 1.250] 1.209 |
+| W3 | cpu | gob / seed | +72.248 (+20.85%) | 0.831 [0.811, 0.851] 0.815 |
+| W1 | wall | base / new | +0.161 (+0.55%) | 1.000 [0.968, 1.033] 0.973 |
+| W1 | wall | email-bench-rust / new | -4.359 (-12.96%) | 1.127 [1.089, 1.167] 1.095 |
+| W1 | cpu | base / new | +0.035 (+0.12%) | 1.000 [0.968, 1.033] 0.973 |
+| W1 | cpu | email-bench-rust / new | -4.412 (-13.27%) | 1.129 [1.090, 1.169] 1.097 |
+| W2 | wall | base / new | -0.452 (-0.50%) | 1.033 [0.963, 1.108] 0.974 |
+| W2 | wall | gob / new | -421.378 (-82.44%) | 6.107 [5.696, 6.548] 5.763 |
+| W2 | cpu | base / new | -0.518 (-0.58%) | 1.010 [0.957, 1.067] 0.966 |
+| W2 | cpu | gob / new | -421.234 (-82.52%) | 5.919 [5.629, 6.225] 5.677 |
+
+## Distributions
+
+| Work | Clock | Build | Median ms | Min ms | p95 ms | Median ns/op | Peak RSS MiB |
+|---|---|---|---:|---:|---:|---:|---:|
+| W3 | wall | base | 521.427 | 317.458 | 891.029 | 260714 | 1.95 |
+| W3 | wall | reuse | 427.706 | 282.642 | 797.744 | 213853 | 1.91 |
+| W3 | wall | new | 384.202 | 258.103 | 688.077 | 192101 | 1.95 |
+| W3 | wall | seed | 549.663 | 325.970 | 1171.968 | 274831 | 1.95 |
+| W3 | wall | gob | 395.662 | 288.206 | 807.603 | 197831 | 12.07 |
+| W3 | cpu | base | 420.183 | 316.857 | 450.380 | 210091 | 1.95 |
+| W3 | cpu | reuse | 347.354 | 282.074 | 364.181 | 173677 | 1.91 |
+| W3 | cpu | new | 344.426 | 257.466 | 360.428 | 172213 | 1.95 |
+| W3 | cpu | seed | 418.700 | 325.379 | 450.053 | 209350 | 1.95 |
+| W3 | cpu | gob | 346.452 | 287.545 | 393.880 | 173226 | 12.07 |
+| W1 | wall | base | 29.120 | 26.338 | 32.837 | 5824 | 2.69 |
+| W1 | wall | new | 29.281 | 24.292 | 34.362 | 5856 | 2.70 |
+| W1 | wall | email-bench-rust | 33.640 | 27.468 | 36.665 | 6728 | 2.76 |
+| W1 | cpu | base | 28.789 | 25.791 | 32.384 | 5758 | 2.69 |
+| W1 | cpu | new | 28.824 | 23.846 | 33.862 | 5765 | 2.70 |
+| W1 | cpu | email-bench-rust | 33.236 | 27.102 | 36.160 | 6647 | 2.76 |
+| W2 | wall | base | 90.237 | 76.469 | 162.120 | 902 | 2.19 |
+| W2 | wall | new | 89.785 | 75.887 | 139.834 | 898 | 2.20 |
+| W2 | wall | gob | 511.163 | 444.101 | 1155.465 | 5112 | 12.07 |
+| W2 | cpu | base | 89.720 | 76.049 | 126.416 | 897 | 2.19 |
+| W2 | cpu | new | 89.202 | 75.517 | 124.225 | 892 | 2.20 |
+| W2 | cpu | gob | 510.436 | 443.425 | 825.260 | 5104 | 12.07 |
+
+## Output checks
+
+Every warmup and measured process matched its workload's stdout byte for byte. SHA-256 digests follow.
+
+- W3 `22223d47651049b1e97bcb09f9a11326f3dc32ac91d74fb790a04d19fabe7eda`
+- W1 `38ce7a358e162dc3d24eac354cec116c69bb18e9285ee0bf01e87773ce8a59d4`
+- W2 `1d0df93f8a814b8bdecfc1a80825b48d26caeb67c3cbcdbbc9c5835608d786a6`
+
+Both W3 modes print `mode=w3_dkim`, 2,000 verifications and checksum `183983576`. A separate untimed Pion driver printed each signed message before verification. The 2,000 signed messages plus the usual summary matched byte for byte across base, new and seed (SHA-256 `f544c025cc9d2afb5725b2c68f947e90aac177454db33a12f6891f31cd0753eb`).
+
+## Cost breakdown
+
+Twenty separate CPU profiles of new yielded 1,405 samples. Estimated milliseconds scale inclusive sample shares by the clean 344.426 ms CPU median. They are approximate, since profiling changes execution costs.
+
+| W3 component | Samples | Share | Estimated ms |
+|---|---:|---:|---:|
+| Strict Ed25519 verification | 858 | 61.07% | 210.33 |
+| Ed25519KeyPair::try_sign | 364 | 25.91% | 89.23 |
+| DKIM SHA-256 | 36 | 2.56% | 8.83 |
+| Remaining email, driver, setup and runtime | 147 | 10.46% | 36.04 |
+
+The remainder is an upper estimate for non-cryptographic email work. Field multiplication and squaring accounted for 802 self samples (57.08%, about 196.60 ms) within Ed25519. Further gains there require separate crypto or code generation work. This profile does not establish a compiler limit.
+
+Against reuse, trimming tag views before materialization, taking builder bytes directly and writing the DKIM prefix into the output reduced managed allocation from 43,366,688 to 34,886,688 bytes (−8,480,000, −19.55%) and allocation count from 458,071 to 406,071 (−52,000, −11.35%) in separate alloc/RC profiles. The CPU time ratio for those changes alone was 1.014 [0.985, 1.044]. Most of the demonstrated CPU benefit comes from key reuse.
+
+---
+
 # DKIM with crypto 0.8.6
 
 W3 took **277.196 ms per 2,000 messages**, down 256.658 ms (48.08%) from 0.8.5. Go took 202.836 ms. The paired throughput ratio reached **0.718× Go** on wall time and **0.717×** on CPU time. The 1.00× target remains open. The earlier 0.470× result was measured separately. For this run the baseline median ratio was 0.380×.
