@@ -11493,5 +11493,7 @@ Platform: `Linux x86_64` (AMD Ryzen 7 PRO 8845HS) | Warmup: `1` | Rounds: `5` (s
 | `array_sort` (4,000 ints × 8, dense + merge sort) | 180.796 | 43.176 | 2.68 / 3.34 MiB | 0.24× | `3b13c979a895a013` |
 | `json_transform` (1,000 objects × 15, JSShape IC + JSON roundtrip) | 90.856 | 48.645 | 8.69 / 3.68 MiB | 0.54× | `d7550f4ef1b4091c` |
 | `closure_bitwise` (400,000 closure + bitwise + method iters) | 478.137 | 45.456 | 2.19 / 2.91 MiB | 0.10× | `bc438e216b4b39ad` |
+| `regex_html_replace` (20,000-tag HTML global `replace(/<p>/g)` × 2) | 45.202 | 27.158 | 7.98 / 8.36 MiB | 0.60× | `7ccbc31603a0c20c` |
+| `map_40k` (40,000 `Map` inserts + 40,000 lookups) | 152.919 | 25.419 | 28.84 / 8.53 MiB | 0.17× | `a7d2c332e95de87f` |
 
-Honest note: on scaled workloads (no longer dominated by process startup), Pion `js` v0.1.0 (`--release`) runs at 0.10×–0.54× of C QuickJS-ng `-O2` (Tier 2 interpreter level; `fib` and `closure_bitwise` are call/dispatch-bound at 0.10×, `array_sort` 0.24×, `json_transform` 0.54× with 2.36× RSS). Peak RSS is lower than QuickJS-ng on 3 of 4 workloads (`2.19–2.68 MiB` vs `2.91–3.34 MiB`).
+Honest note: on scaled workloads (no longer dominated by process startup), Pion `js` v0.1.0 (`--release`) runs at 0.10×–0.60× of C QuickJS-ng `-O2` (Tier 2 interpreter level; `fib` and `closure_bitwise` are call/dispatch-bound at 0.10×, `map_40k` 0.17×, `array_sort` 0.24×, `json_transform` 0.54×, `regex_html_replace` 0.60× with lower RSS 7.98 vs 8.36 MiB). Peak RSS is lower than QuickJS-ng on 4 of 6 workloads.
