@@ -17,6 +17,7 @@ struct LoopCtx {
   break_patches : Array[Int]
   continue_patches : Array[Int]
   scope_depth : Int
+  try_depth : Int
   for_let_slots : Array[Int]
 }
 
@@ -30,6 +31,7 @@ struct FnCompiler {
   upvals : Array[UpvalDesc]
   loops : Array[LoopCtx]
   mut scope_depth : Int
+  mut try_depth : Int
   mut next_slot : Int
   mut max_locals : Int
   mut ic_count : Int
@@ -38,6 +40,12 @@ struct FnCompiler {
   is_script : Bool
   result_slot : Int
   mut num_params : Int
+  // O(1) last-LHS tracking to eliminate exponential re-parsing in `parse_assign_expr` (P0-9)
+  mut last_lhs_kind : Int // -1=none, 0=local, 1=upval, 2=global, 3=field, 4=elem
+  mut last_lhs_arg : Int
+  mut last_lhs_is_const : Bool
+  mut last_lhs_start_pc : Int
+  mut last_lhs_end_pc : Int
 }
 
 fn FnCompiler::new(
@@ -56,6 +64,7 @@ fn FnCompiler::new(
     upvals: [],
     loops: [],
     scope_depth: 0,
+    try_depth: 0,
     next_slot: 0,
     max_locals: 0,
     ic_count: 0,
@@ -64,12 +73,39 @@ fn FnCompiler::new(
     is_script,
     result_slot: if is_script { 0 } else { -1 },
     num_params: 0,
+    last_lhs_kind: -1,
+    last_lhs_arg: 0,
+    last_lhs_is_const: false,
+    last_lhs_start_pc: -1,
+    last_lhs_end_pc: -1,
   }
   if is_script {
     fc.next_slot = 1
     fc.max_locals = 1
   }
   fc
+}
+
+fn FnCompiler::record_lhs(
+  self : FnCompiler,
+  kind : Int,
+  arg : Int,
+  is_const : Bool,
+  start_pc : Int,
+) -> Unit {
+  self.last_lhs_kind = kind
+  self.last_lhs_arg = arg
+  self.last_lhs_is_const = is_const
+  self.last_lhs_start_pc = start_pc
+  self.last_lhs_end_pc = self.code.length()
+}
+
+fn FnCompiler::emit_try_jump(self : FnCompiler, target_try_depth : Int) -> Int {
+  self.emit(OP_TRY_JUMP)
+  self.emit_u16(target_try_depth)
+  let patch = self.code.length()
+  self.emit_i32(0)
+  patch
 }
 
 fn FnCompiler::emit(self : FnCompiler, op : Int) -> Unit {
@@ -245,7 +281,7 @@ val struct ParserSnap {
 ///| Left-hand side classification for assignments and `++`/`--`.
 enum LhsTarget {
   Local(Int, Bool) // (slot, is_const)
-  Upval(Int)
+  Upval(Int, Bool) // (upval_idx, is_const)
   Global(Int) // atom const idx
   Field(Int) // atom const idx (object already on stack)
   Elem // (object, key already on stack)
@@ -259,11 +295,12 @@ struct Parser {
   mut ast_depth : Int
   protos : Array[FuncProto]
   fn_stack : Array[FnCompiler]
+  hoisted_fn_positions : Map[Int, Bool]
   mut err : Option[JsError]
 }
 
-fn Parser::new(source : String, limits : JsLimits) -> Parser {
-  let lex = Lexer::new(source, limits.max_fuel)
+fn Parser::new(source : String, limits : JsLimits, fuel_box : Array[Int64]) -> Parser {
+  let lex = Lexer::new(source, fuel_box)
   let first = lex.next_token()
   let p = Parser::{
     lex,
@@ -273,6 +310,7 @@ fn Parser::new(source : String, limits : JsLimits) -> Parser {
     ast_depth: 0,
     protos: [],
     fn_stack: [],
+    hoisted_fn_positions: Map::new(),
     err: lex.err,
   }
   p
@@ -296,6 +334,7 @@ fn Parser::restore(self : Parser, s : ParserSnap) -> Unit {
   self.lex.pos = s.pos
   self.lex.line = s.line
   self.lex.line_start = s.line_start
+  self.lex.err = None
   self.cur = s.cur
   self.prev = s.prev
 }
@@ -420,14 +459,18 @@ fn Parser::resolve_var(self : Parser, fn_idx : Int, name : String) -> (Int, Int,
 
 fn Parser::emit_get_var(self : Parser, name : String) -> Unit {
   let fc = self.fc()
-  let (kind, idx, _) = self.resolve_var(self.fn_stack.length() - 1, name)
+  let start_pc = fc.code.length()
+  let (kind, idx, is_c) = self.resolve_var(self.fn_stack.length() - 1, name)
   if kind == 0 {
     fc.emit_op_u16(OP_GET_LOCAL, idx)
+    fc.record_lhs(0, idx, is_c, start_pc)
   } else if kind == 1 {
     fc.emit_op_u16(OP_GET_UPVAL, idx)
+    fc.record_lhs(1, idx, is_c, start_pc)
   } else {
     let a = fc.add_const_atom(name)
     fc.emit_op_u16(OP_GET_GLOBAL, a)
+    fc.record_lhs(2, a, false, start_pc)
   }
 }
 
@@ -551,32 +594,36 @@ fn Parser::parse_assign_expr(self : Parser) -> Bool {
     }
   }
 
-  // Snapshot before LHS so if followed by an assignment op we can emit proper store
-  let saved = self.snap()
-  let code_start = self.fc().code.length()
+  // Parse LHS once in O(N) time; if followed by an assignment op, pop only the trailing GET (P0-9)!
   if !self.parse_cond_expr() {
     self.leave_depth()
     return false
   }
   if is_assign_op(self.cur.kind) {
     let op_tok = self.cur.kind
-    // Re-parse LHS as an assignable target!
-    // Truncate emitted RHS-form code and restore lexer to `saved`
-    while self.fc().code.length() > code_start {
-      let _ = self.fc().code.pop()
-    }
-    self.restore(saved)
-    let lhs = match self.parse_lhs_target() {
-      Some(t) => t
-      None => {
-        self.leave_depth()
-        return false
-      }
-    }
-    if !self.expect(op_tok, "expected assignment operator") {
+    let fc = self.fc()
+    if fc.last_lhs_end_pc != fc.code.length() || fc.last_lhs_kind < 0 {
       self.leave_depth()
-      return false
+      return self.syntax_err("invalid left-hand side in assignment")
     }
+    let lhs = if fc.last_lhs_kind == 0 {
+      LhsTarget::Local(fc.last_lhs_arg, fc.last_lhs_is_const)
+    } else if fc.last_lhs_kind == 1 {
+      LhsTarget::Upval(fc.last_lhs_arg, fc.last_lhs_is_const)
+    } else if fc.last_lhs_kind == 2 {
+      LhsTarget::Global(fc.last_lhs_arg)
+    } else if fc.last_lhs_kind == 3 {
+      LhsTarget::Field(fc.last_lhs_arg)
+    } else {
+      LhsTarget::Elem
+    }
+    let trim_to = fc.last_lhs_start_pc
+    while fc.code.length() > trim_to {
+      let _ = fc.code.pop()
+    }
+    fc.last_lhs_kind = -1
+    fc.last_lhs_end_pc = -1
+    let _ = self.advance() // consume assignment operator
     let ok = self.emit_assign(lhs, op_tok)
     self.leave_depth()
     return ok
@@ -645,7 +692,7 @@ fn Parser::parse_lhs_target(self : Parser) -> Option[LhsTarget] {
       if kind == 0 {
         return Some(LhsTarget::Local(idx, is_c))
       } else if kind == 1 {
-        return Some(LhsTarget::Upval(idx))
+        return Some(LhsTarget::Upval(idx, is_c))
       } else {
         return Some(LhsTarget::Global(fc.add_const_atom(name)))
       }
@@ -700,6 +747,15 @@ fn Parser::parse_lhs_target(self : Parser) -> Option[LhsTarget] {
   }
 }
 
+fn Parser::emit_const_err(self : Parser) -> Unit {
+  let fc = self.fc()
+  let msg_c = fc.add_const_str("Assignment to constant variable")
+  fc.emit(OP_NEW_ERROR)
+  fc.emit_u8(1) // JsErrorKind::Type
+  fc.emit_u16(msg_c)
+  fc.emit(OP_PUSH_UNDEF)
+}
+
 fn Parser::emit_assign(self : Parser, lhs : LhsTarget, op_tok : Int) -> Bool {
   let fc = self.fc()
   if op_tok == TK_ASSIGN {
@@ -707,8 +763,10 @@ fn Parser::emit_assign(self : Parser, lhs : LhsTarget, op_tok : Int) -> Bool {
       return false
     }
     match lhs {
-      LhsTarget::Local(slot, _) => fc.emit_op_u16(OP_SET_LOCAL, slot)
-      LhsTarget::Upval(uv) => fc.emit_op_u16(OP_SET_UPVAL, uv)
+      LhsTarget::Local(slot, is_c) =>
+      if is_c { fc.emit(OP_DROP); self.emit_const_err() } else { fc.emit_op_u16(OP_SET_LOCAL, slot) }
+      LhsTarget::Upval(uv, is_c) =>
+      if is_c { fc.emit(OP_DROP); self.emit_const_err() } else { fc.emit_op_u16(OP_SET_UPVAL, uv) }
       LhsTarget::Global(a) => {
         fc.emit(OP_DUP)
         fc.emit_op_u16(OP_PUT_GLOBAL, a)
@@ -724,7 +782,7 @@ fn Parser::emit_assign(self : Parser, lhs : LhsTarget, op_tok : Int) -> Bool {
   // Compound assignment (`+=`, `-=`, etc.) or logical assignment (`&&=`, `||=`, `??=`)
   let is_logical = op_tok == TK_LAND_ASSIGN || op_tok == TK_LOR_ASSIGN || op_tok == TK_NULLISH_ASSIGN
   match lhs {
-    LhsTarget::Local(slot, _) => {
+    LhsTarget::Local(slot, is_c) => {
       fc.emit_op_u16(OP_GET_LOCAL, slot)
       if is_logical {
         let jop = if op_tok == TK_LAND_ASSIGN {
@@ -739,23 +797,23 @@ fn Parser::emit_assign(self : Parser, lhs : LhsTarget, op_tok : Int) -> Bool {
         if !self.parse_assign_expr() {
           return false
         }
-        fc.emit_op_u16(OP_SET_LOCAL, slot)
+        if is_c { fc.emit(OP_DROP); self.emit_const_err() } else { fc.emit_op_u16(OP_SET_LOCAL, slot) }
         fc.patch_jump_here(skip)
       } else {
         if !self.parse_assign_expr() {
           return false
         }
         fc.emit(compound_assign_binop(op_tok))
-        fc.emit_op_u16(OP_SET_LOCAL, slot)
+        if is_c { fc.emit(OP_DROP); self.emit_const_err() } else { fc.emit_op_u16(OP_SET_LOCAL, slot) }
       }
     }
-    LhsTarget::Upval(uv) => {
+    LhsTarget::Upval(uv, is_c) => {
       fc.emit_op_u16(OP_GET_UPVAL, uv)
       if !self.parse_assign_expr() {
         return false
       }
       fc.emit(compound_assign_binop(op_tok))
-      fc.emit_op_u16(OP_SET_UPVAL, uv)
+      if is_c { fc.emit(OP_DROP); self.emit_const_err() } else { fc.emit_op_u16(OP_SET_UPVAL, uv) }
     }
     LhsTarget::Global(a) => {
       fc.emit_op_u16(OP_GET_GLOBAL, a)
@@ -863,8 +921,13 @@ fn binop_opcode(k : Int) -> Int {
 ///| Iterative precedence-climbing (Pratt) binary expression parser.
 ///| Left-associative chains (`1+1+...+1`) execute in O(1) host stack depth!
 fn Parser::parse_binary_expr(self : Parser, min_prec : Int) -> Bool {
+  let first_k = self.cur.kind
+  let started_unary = first_k == TK_NOT || first_k == TK_BIT_NOT || first_k == TK_PLUS || first_k == TK_MINUS || first_k == TK_VOID || first_k == TK_TYPEOF || first_k == TK_DELETE
   if !self.parse_unary_expr() {
     return false
+  }
+  if started_unary && self.cur.kind == TK_POW {
+    return self.syntax_err("Unary operator used immediately before exponentiation expression")
   }
   // Explicit iterative operator stack for O(1) host recursion on arbitrary chains
   let op_stack : Array[Int] = []
@@ -1063,9 +1126,12 @@ fn Parser::emit_update(
   let fc = self.fc()
   let op = if is_inc { OP_INC } else { OP_DEC }
   match lhs {
-    LhsTarget::Local(slot, _) => {
+    LhsTarget::Local(slot, is_c) => {
       fc.emit_op_u16(OP_GET_LOCAL, slot)
-      if is_prefix {
+      if is_c {
+        fc.emit(OP_DROP)
+        self.emit_const_err()
+      } else if is_prefix {
         fc.emit(op)
         fc.emit_op_u16(OP_SET_LOCAL, slot)
       } else {
@@ -1075,9 +1141,12 @@ fn Parser::emit_update(
         fc.emit_op_u16(OP_PUT_LOCAL, slot)
       }
     }
-    LhsTarget::Upval(uv) => {
+    LhsTarget::Upval(uv, is_c) => {
       fc.emit_op_u16(OP_GET_UPVAL, uv)
-      if is_prefix {
+      if is_c {
+        fc.emit(OP_DROP)
+        self.emit_const_err()
+      } else if is_prefix {
         fc.emit(op)
         fc.emit_op_u16(OP_SET_UPVAL, uv)
       } else {
@@ -1275,8 +1344,12 @@ fn Parser::parse_postfix_chain(self : Parser, in_opt : Bool) -> Bool {
           return false
         }
       } else {
+        let start_pc = fc.code.length()
         let ic = fc.alloc_ic()
         fc.emit_op_u16_u16(OP_GET_FIELD, a, ic)
+        if opt_patches.length() == 0 {
+          fc.record_lhs(3, a, false, start_pc)
+        }
       }
     } else if self.match_tok(TK_LBRACK) {
       if self.cur.kind == TK_RBRACK {
@@ -1291,6 +1364,7 @@ fn Parser::parse_postfix_chain(self : Parser, in_opt : Bool) -> Bool {
       if !self.expect(TK_RBRACK, "expected ']'") {
         return false
       }
+      let start_pc = fc.code.length()
       fc.emit(OP_GET_ELEM)
       if self.cur.kind == TK_LPAREN {
         let _ = self.advance()
@@ -1299,6 +1373,8 @@ fn Parser::parse_postfix_chain(self : Parser, in_opt : Bool) -> Bool {
         if !self.parse_call_args_and_emit(true, false) {
           return false
         }
+      } else if opt_patches.length() == 0 {
+        fc.record_lhs(4, 0, false, start_pc)
       }
     } else if self.match_tok(TK_LPAREN) {
       if !self.parse_call_args_and_emit(false, false) {

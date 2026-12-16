@@ -79,6 +79,25 @@ for (let r = 0; r < 5; r++) {
 "json300x5=" + checksum;
 EOF
 
+# 4. Closures + Bitwise + Method Calls (40,000 iterations)
+cat > "$TMP_DIR/closure_bitwise.js" << 'EOF'
+function makeAcc(seed) {
+  let state = seed | 0;
+  return {
+    step(x) {
+      state = ((state ^ x) + ((state << 5) | (state >>> 27))) | 0;
+      return state;
+    }
+  };
+}
+const acc = makeAcc(0x12345678);
+let out = 0;
+for (let i = 0; i < 40000; i++) {
+  out = (out + acc.step(i)) | 0;
+}
+"closure_bit40k=" + out;
+EOF
+
 echo "==> Building Pion Native benchmark (--release)"
 "$PIONC" build --release -o "$TMP_DIR/pion_js_bench" "$REPO_ROOT/packages/js/bench/pion_js"
 
@@ -111,3 +130,12 @@ python3 "$REPO_ROOT/scripts/bench_compare.py" \
   --baseline quickjs_ng \
   --impl "pion=$TMP_DIR/pion_js_bench $TMP_DIR/json_transform.js" \
   --impl "quickjs_ng=$TMP_DIR/c_qjs_bench $TMP_DIR/json_transform.js"
+
+echo ""
+echo "=== 4. Closures + Bitwise + Method Calls (40,000 iters) ==="
+python3 "$REPO_ROOT/scripts/bench_compare.py" \
+  --title "js closure_bitwise: 40,000 iters" \
+  --warmup 1 --rounds 5 \
+  --baseline quickjs_ng \
+  --impl "pion=$TMP_DIR/pion_js_bench $TMP_DIR/closure_bitwise.js" \
+  --impl "quickjs_ng=$TMP_DIR/c_qjs_bench $TMP_DIR/closure_bitwise.js"
