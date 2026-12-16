@@ -35,7 +35,7 @@ Zero-dependency, pure-Pion cryptographic primitives package (`World`-free, porta
 3. **Canonical point encoding (`A` and `R`)**: rejects `y >= p` (`p = 2^255 - 19`), off-curve points (`InvalidPoint`), and non-canonical negative zero (`x == 0` with sign bit `1`, `NonCanonicalPoint`).
 4. **Small-order torsion rejection (`A` and `R`)**: checks `[8]P != O` for both public key `A` and signature point `R`, rejecting all 8 small-order torsion points (`SmallOrderPoint`).
 5. **Strict un-cofactored equation**: verifies `[S]B == R + [k]A` directly in projective coordinates.
-6. **Side channels**: key generation and signing use a 4-bit fixed-window base-point ladder whose table lookup is branch-free (`ct_eq_nibble` + masked `cmov`). Verification is variable-time (public inputs only).
+6. **Side channels**: key generation and signing use a 4-bit fixed-window base-point ladder whose table lookup is branch-free (`ct_eq_nibble` + masked `cmov`). Verification uses variable-time width-5 signed windows on public inputs only. It reuses the odd multiples in the first fixed-base table and caches the odd public-key multiples for one verification.
 
 ### X25519 (RFC 7748)
 

@@ -2636,6 +2636,48 @@ _SHA-256 verified identical across all implementations and rounds: `8e7d2450047c
 
 ### crypto
 
+#### Ed25519 verification in crypto 0.8.5
+
+Width-5 signed windows reuse the existing odd multiples of B and cache eight odd multiples of the public point. Completed coordinates omit the extended T product between successive doublings. The verifier still checks the strict uncofactored equation. In the verify-only diagnostic, wall time fell 26.41% (1.359×), below the 2× target. The signing path has zero source changes. Its diagnostic ELF `.text` differs only in the source line passed to the panic handler on use after wipe.
+
+Both this table and the [email rerun](#email) compare `2860bd4e` and `3df972ba` with Pion `eddb5a0e` release on a shared Linux x86-64 Ryzen 7 PRO 8845HS. We ran `scripts/bench_compare.py` under `flock` and `taskset -c 6`, GOMAXPROCS=1, one warmup then 31 rotating rounds with byte-identical stdout checked every run. CPU measures child user + system time including the timing helper. Each interval uses paired log time ratios, exponentiating the mean and Student-t bounds (30 df, two-sided 95% CI and one-sided lower 95% bound). Ratios above one favor the new build. Host contention affects wall time.
+
+The stock crypto driver signs and verifies 200 changing 128-byte messages with a cached key pair. Two diagnostic variants of both drivers run 2,000 operations each. Sign hashes signatures for varying messages. Verify signs once, then repeatedly verifies and hashes that signature on the same message. Each includes setup. The reference is Go 1.26.0 Ed25519. The short combined run is a cross-check.
+
+| Workload | Clock | Old / new / reference median ms | New time Δ | Old/new median ratio | vs reference old → new | Paired old/new GM [95% CI] LB95 | Paired reference/new GM [95% CI] LB95 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| verify | Wall | 427.115 / 314.328 / 115.783 | -26.41% | 1.359× | 0.271× → 0.368× | 1.353 [1.284, 1.425] 1.295 | 0.367 [0.347, 0.389] 0.350 |
+| verify | CPU | 415.850 / 308.911 / 113.493 | -25.72% | 1.346× | 0.273× → 0.367× | 1.369 [1.339, 1.399] 1.344 | 0.369 [0.359, 0.378] 0.361 |
+| sign | Wall | 220.603 / 209.179 / 56.338 | -5.18% | 1.055× | 0.255× → 0.269× | 1.015 [0.970, 1.061] 0.978 | 0.268 [0.257, 0.281] 0.259 |
+| sign | CPU | 207.272 / 200.509 / 53.990 | -3.26% | 1.034× | 0.260× → 0.269× | 1.027 [0.991, 1.064] 0.997 | 0.267 [0.259, 0.275] 0.260 |
+| sign + verify | Wall | 57.274 / 49.039 / 19.283 | -14.38% | 1.168× | 0.337× → 0.393× | 1.153 [1.116, 1.191] 1.122 | 0.392 [0.379, 0.406] 0.381 |
+| sign + verify | CPU | 56.857 / 48.669 / 18.728 | -14.40% | 1.168× | 0.329× → 0.385× | 1.153 [1.116, 1.192] 1.122 | 0.383 [0.373, 0.394] 0.374 |
+
+<details>
+<summary>Wall time distribution, throughput, memory and stdout digests</summary>
+
+| Workload | Build | Min / p95 ms | ns/op | Peak MiB |
+|---|---|---:|---:|---:|
+| verify | old | 389.304 / 541.135 | 213557.4 | 1.88 |
+| verify | new | 279.236 / 407.597 | 157164.1 | 1.88 |
+| verify | go | 102.338 / 151.055 | 57891.5 | 4.94 |
+| sign | old | 170.243 / 249.660 | 110301.3 | 1.86 |
+| sign | new | 178.210 / 275.235 | 104589.6 | 1.87 |
+| sign | go | 46.312 / 77.029 | 28169.1 | 6.98 |
+| sign + verify | old | 50.432 / 67.781 | 286368.2 | 1.87 |
+| sign + verify | new | 41.490 / 59.764 | 245194.3 | 1.88 |
+| sign + verify | go | 15.990 / 25.241 | 96414.4 | 6.98 |
+
+- verify SHA-256 `ca08ce1adec8d7094aafa19de6f9f7ddb2fc9a8fed7cd714002435236bf0f848`
+- sign SHA-256 `e2f94f4bfbc2ea99d12ad6b81ee33d55b70e03b3f8c38dff2a8c10af6fde892c`
+- sign + verify SHA-256 `a21b396964e8a93990c01c9d55f8ffb23850f995b5e970231ff3b9dfa12e1b9b`
+
+</details>
+
+Release `wasm_smoke` files, decimal KB, old → new. Crypto ELF 482.376 → 488.048 (+1.18%), Wasm 250.514 → 253.665 (+1.26%). Email ELF 369.712 → 375.392 (+1.54%), Wasm 212.694 → 215.722 (+1.42%). ELF `.rodata` stayed at 38.640 KB and 85.488 KB respectively. The checked-in proofs and extracted Lean modules were unchanged.
+
+#### Earlier crypto results
+
 `v0.4.1`。参考实现：Go `go1.27.3` 标准库 `crypto/sha256` / `crypto/sha512` / `crypto/hmac` / `crypto/ed25519` / `crypto/ecdsa` / `crypto/aes` + `cipher.NewGCMWithNonceSize` / `crypto/ecdh` 与 `golang.org/x/crypto` `v0.58.0`（`curve25519` / `chacha20poly1305` / `hkdf` / `pbkdf2` / `scrypt`），源码见 [`packages/crypto/bench/`](packages/crypto/bench/)。数据取自包 v0.3.0 红队修复后刷新的 README（`Darwin arm64`，`AFK-surf/pion@66d2b4b`），发布验证（`verify.sh` 79 包、`audit_v030/run_audit.sh tests` / `diff` / `ct`、`audit/ct_ssa_check.py` 与 `wasm_smoke` 4 模式）同样使用 `AFK-surf/pion@66d2b4b`（`v0.2.0` 为 `AFK-surf/pion@c375cee`）。`sh packages/crypto/bench/run_bench.sh` 先做 `wasm_smoke` 4 模式 SHA-256 校验，再构建 Pion `--release` 与 Go 二进制并对 12 个负载调用 `scripts/bench_compare.py --warmup 1 --rounds 5`（严格交替），双方 stdout SHA-256 在每个负载上逐字节一致。详见 [`packages/crypto/README.md`](packages/crypto/README.md)。
 
 | Workload | Pion Median / Peak RSS | Go Median / Peak RSS | Pion 吞吐 / 单次 | Pion vs Go |
@@ -4023,6 +4065,44 @@ SHA-256: `7a4ec307b3a987955ac58fb6a748b43c0242950e35c5a4b48480c14a7de98224`
 - **Safety & Cross-Runtime Guarantees**: All recursion paths clamp `max_depth` to a stack-safe ceiling (`160`) to prevent native stack overflow (`SIGSEGV`) and Wasm32 `RangeError`; all number-to-integer conversions are range-checked to avoid Wasm32 `f64→i32/i64` traps; `max_output_bytes` bounds templates, `join`, `format`, `jsonencode`, and `eval_body_to_json` incrementally.
 
 ### email
+
+#### Email 0.1.5 with crypto 0.8.5
+
+W3 wall time fell by 129.224 ms (11.74%) per 2,000 messages, reaching 0.470× Go. The 1.00× goal remains open. The earlier 93.69% figure covers signing and verification together. In the detailed historical profile below, verification alone accounted for 46.60%. The new verifier leaves signing, key derivation and field arithmetic unchanged.
+
+The [crypto measurement protocol](#ed25519-verification-in-crypto-085) applies here. The stock drivers compare 5,000 MIME parses with Rust 1.100.0 `mail-parser` 0.9.4, 100,000 address/date pairs with Go 1.24.4 `net/mail`, and DKIM build/sign/verify with Go 1.24.4 `go-msgauth` 0.7.0. Go builds raw messages directly and reuses a derived key. Pion uses EmailBuilder and passes a seed to each signing call. W3 checks message bytes and verification results including body hashes, without requiring identical signature headers. W1 and W2 do not call Ed25519.
+
+W1 took 4.00% longer in the first series. A follow-up with the same binaries, one warmup and 201 alternating old/new pairs (200 df) did not reproduce the slowdown. Wall medians were 24.073 → 23.863 ms (−0.87%, paired GM 1.008, CI [0.999, 1.017], LB95 1.000). CPU medians were 23.688 → 23.536 ms (−0.64%, GM 1.008, CI [0.998, 1.017], LB95 1.000). All stdout digests matched the first series. W2 and signing also have paired intervals spanning parity. W3 wall p95 increased from 1870.268 to 2093.459 ms on this shared host.
+
+| Workload | Clock | Old / new / reference median ms | New time Δ | Old/new median ratio | vs reference old → new | Paired old/new GM [95% CI] LB95 | Paired reference/new GM [95% CI] LB95 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| W1 MIME | Wall | 24.472 / 25.452 / 29.239 | +4.00% | 0.961× | 1.195× → 1.149× | 0.967 [0.935, 1.001] 0.941 | 1.148 [1.115, 1.183] 1.121 |
+| W1 MIME | CPU | 24.143 / 25.087 / 28.903 | +3.91% | 0.962× | 1.197× → 1.152× | 0.967 [0.935, 1.000] 0.940 | 1.150 [1.116, 1.184] 1.122 |
+| W2 addresses + dates | Wall | 85.578 / 82.360 / 484.662 | -3.76% | 1.039× | 5.663× → 5.885× | 1.038 [0.991, 1.088] 0.999 | 5.804 [5.583, 6.034] 5.619 |
+| W2 addresses + dates | CPU | 85.191 / 82.001 / 484.034 | -3.74% | 1.039× | 5.682× → 5.903× | 1.038 [0.991, 1.087] 0.999 | 5.810 [5.597, 6.032] 5.633 |
+| W3 DKIM | Wall | 1100.853 / 971.629 / 456.362 | -11.74% | 1.133× | 0.415× → 0.470× | 1.098 [1.017, 1.185] 1.030 | 0.456 [0.428, 0.486] 0.433 |
+| W3 DKIM | CPU | 933.412 / 815.207 / 371.978 | -12.66% | 1.145× | 0.399× → 0.456× | 1.140 [1.112, 1.168] 1.117 | 0.438 [0.427, 0.448] 0.429 |
+
+<details>
+<summary>Wall time distribution, throughput, memory and stdout digests</summary>
+
+| Workload | Build | Min / p95 ms | ns/op | Peak MiB |
+|---|---|---:|---:|---:|
+| W1 MIME | old | 22.706 / 29.232 | 4894.5 | 2.65 |
+| W1 MIME | new | 23.078 / 29.271 | 5090.5 | 2.67 |
+| W1 MIME | rust | 25.442 / 33.824 | 5847.8 | 2.76 |
+| W2 addresses + dates | old | 75.435 / 115.941 | 855.8 | 2.16 |
+| W2 addresses + dates | new | 73.377 / 99.094 | 823.6 | 2.16 |
+| W2 addresses + dates | go | 412.967 / 597.841 | 4846.6 | 12.12 |
+| W3 DKIM | old | 877.546 / 1870.268 | 550426.5 | 1.91 |
+| W3 DKIM | new | 702.847 / 2093.459 | 485814.7 | 1.91 |
+| W3 DKIM | go | 307.281 / 1105.938 | 228181.2 | 12.43 |
+
+- W1 MIME SHA-256 `38ce7a358e162dc3d24eac354cec116c69bb18e9285ee0bf01e87773ce8a59d4`
+- W2 addresses + dates SHA-256 `1d0df93f8a814b8bdecfc1a80825b48d26caeb67c3cbcdbbc9c5835608d786a6`
+- W3 DKIM SHA-256 `22223d47651049b1e97bcb09f9a11326f3dc32ac91d74fb790a04d19fabe7eda`
+
+</details>
 
 #### v0.1.5 W1 MIME tree
 
