@@ -3004,6 +3004,41 @@ Because short batch runs (20–85 ms) include fixed process start-up, file I/O, 
 
 ### mime
 
+#### Media type parser trials on Pion `d599b924` (0.2.2 unchanged)
+
+Linux x86-64, shared Ryzen 7 PRO 8845HS, Pion `d599b924` release, Rust 1.100.0 release. Baseline `7e066d49`.
+`flock ~/.cache/shelf/.bench-cpu.lock taskset -c 6` ran `scripts/bench_compare.py` with one warmup and 180 (headers_mt) or 48 (other workloads) measured rounds, rotating the starting implementation. Stdout SHA-256 matched in every invocation within each workload.
+Ratios are geometric means of paired time ratios with one-sided bounds [LB95, UB95] computed as exp(mean(d) ± t(0.95, n−1) × sd(d)/√n) for log ratio d.
+The references are Go 1.27.0, Rust `mime` 0.3.18, `infer` 0.16.0 for magic bytes and `infer` 0.22.0 for structured sniffing. The drivers and corpus generators are those of `bench/run_bench.sh` and `bench/run_sniff_type.sh`. Cells show median/min/p95 ms · ns/op (MB/s for multipart and qp) · peak MiB.
+
+The parser-only candidate returns `Result` directly on simple input and calls the RFC parser on fallback. This removes the intermediate optional result. Profiling `headers_mt` with `--profile=alloc,rc` showed 300,003 increments and 1,401,022 decrements, down by 200,000 each. Allocations remained 1,101,030 (64.549 MB). Every parse still owns a fresh mutable parameter array. The library remains at 0.2.2 because the speedup did not repeat.
+
+| Workload | Old | Candidate | Rust | Go | Old/new | Rust/new | Go/new |
+|---|---|---|---|---|---|---|---|
+| `headers_mt` | 40.259/32.210/51.416 · 201.30 · 1.74 | 40.414/30.876/52.173 · 202.07 · 1.74 | 28.591/22.910/37.743 · 142.96 · 2.19 | 69.249/54.141/87.422 · 346.25 · 11.15 | 1.0173 [1.0001,1.0348] | 0.7130 [0.7009,0.7253] | 1.7101 [1.6865,1.7340] |
+| `headers_full` | 123.726/98.340/214.468 · 618.63 · 1.81 | 123.727/88.999/236.598 · 618.63 · 1.85 | – | 158.200/118.749/342.979 · 791.00 · 11.07 | 1.0085 [0.9767,1.0414] | – | 1.2821 [1.2416,1.3239] |
+| `multipart` | 53.863/46.258/62.256 · 973.84 · 56.55 | 52.298/46.587/62.159 · 1002.98 · 56.55 | – | 90.965/86.213/114.184 · 576.64 · 118.70 | 1.0096 [0.9915,1.0280] | – | 1.7674 [1.7353,1.8000] |
+| `qp` | 54.791/49.666/74.858 · 306.20 · 46.31 | 55.469/48.978/84.811 · 302.46 · 46.31 | – | 81.251/72.325/120.715 · 206.49 · 53.91 | 0.9763 [0.9420,1.0118] | – | 1.4535 [1.3835,1.5270] |
+| `sniff` | 9.646/8.715/12.035 · 96.46 · 1.74 | 9.523/8.932/12.151 · 95.23 · 1.74 | 14.312/13.576/17.193 · 143.12 · 2.20 | – | 0.9879 [0.9681,1.0080] | 1.4662 [1.4365,1.4965] | – |
+| `media-binary` | 28.005/23.551/45.280 · 175.31 · 26.68 | 28.053/23.161/55.545 · 175.62 · 26.68 | 31.790/30.201/65.645 · 199.01 · 14.59 | – | 1.0189 [0.9893,1.0494] | 1.2092 [1.1680,1.2518] | – |
+| `documents` | 7.644/4.881/10.856 · 186.61 · 2.18 | 7.685/4.833/9.150 · 187.62 · 2.18 | 185.435/174.179/222.078 · 4527.23 · 2.34 | – | 1.0394 [0.9767,1.1062] | 26.6960 [25.3851,28.0745] | – |
+
+In the 180-round four-way run, old/new just cleared parity at LB95 1.0001, despite the median rising from 40.259 to 40.414 ms. In an independent 180-round old/new run, medians were 52.884 and 51.605 ms, but the paired ratio was 0.9891 [0.9556, 1.0238]. Pooling the 360 log ratios gave 1.0031 [0.9840, 1.0225], so the reduction in RC traffic did not establish a repeatable throughput gain.
+
+**Other trials**
+
+Interning parameter names and values after token scanning added substring comparisons and yielded old/new 0.9615 [0.9432, 0.9800] on headers_mt (81 rounds). Comparing common names including the equals sign before scanning gave 0.9906 [0.9711, 1.0105] with the direct return (48 rounds). Delaying the parameter array until its exact length was known saved 0.640 MB, but old/new was 1.0107 [0.9861, 1.0360] on headers_mt and 0.9804 [0.9401, 1.0224] on headers_full (48 rounds). The existing case-insensitive comparison already checks exact equality.
+
+Returning common registered strings from `essence()` by length and field comparisons saved 180,000 concatenations (9.280 MB) in 200,000 media-type parses, giving 1.0662 [1.0481, 1.0847] over 120 rounds. But mixed headers slowed from 107.835 to 112.183 ms (+4.03%, old/new 0.9569 [0.9305, 0.9840], 48 rounds). The mixed driver has only 80,000 media-type calls. The `text/html` and `multipart/form-data` cases save 40,000 allocations (2.080 MB). The other 40,000 calls still concatenate. In `objdump -d`, the original caller directly invokes `pion_str_concat_n` at 0x141d7. The trial calls an out-of-line `MediaType::essence` at 0x145ca, so misses pay for both dispatch and concatenation. A separate 48-round repeat gave 0.9817 [0.9371, 1.0283]. The extra work on misses is observable, but the exact time cost is sensitive to host load. The dispatch was discarded.
+
+- `headers_mt` — `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6`
+- `headers_full` — `549e031f7958ce5eb731bb7517877082c7bc83ba1a3de8b1eea76fe6b0f5e55c`
+- `multipart` — `792007fefaba0ec5c328a7a9142c02d667d6ddd0dc58658935440ecc48101e39`
+- `qp` — `7680fc8584f4cf31ba330eeed449ffca494efff3c06efee79d148707bd1862bd`
+- `sniff` — `58428bd96f4707549477eb91fc02e793a497fabf19415d34b2c81cabdd3d7526`
+- `media-binary` — `445a1f52a1b8a6bd98cb1741c5a114d08e4f64e75cbb6781af7794f89fb1e6a7`
+- `documents` — `71b73c3593b31d8d95a715c80dc14b76d04f400dd567ab9a313cd6e39aa9b40a`
+
 #### v0.2.2 Media type
 
 Linux x86-64, shared Ryzen 7 PRO 8845HS, Pion `1c9c44f7` and Rust 1.100.1 release. Each comparison used the standard drivers and `scripts/bench_compare.py` under `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 2`, one warmup and 101 measured pairs alternating the starting implementation. Times are median/min/p95. Ratios divide reference time by Pion time. For paired log ratios x, GM = exp(mean(x)) and the one-sided 95% lower bound LB95 = exp(mean(x) − t₀.₉₅,₁₀₀ × sd(x)/√101). Each row uses its own paired run.
@@ -8216,6 +8251,66 @@ The release probes in `packages/pinyin/size_probe/measure.sh` have identical siz
 Full and basic ELF `.rodata` measure 109,384 and 49,416 bytes, respectively. Wasm32 measures 114,213 and 57,314 bytes.
 In each build, all 755 complete aligned 64-byte blocks of `pinyin_ext.bin` with at least 20 distinct byte values occurred in both full probes. Neither basic probe contained any of those blocks.
 
+## pinyin v0.2.2
+
+Linux x86-64, shared Ryzen 7 PRO 8845HS, Pion `d599b924` release, Rust 1.100.0 release. Baseline `7e066d49`.
+`flock ~/.cache/shelf/.bench-cpu.lock taskset -c 6` ran `scripts/bench_compare.py` with one warmup and 48 measured rounds, rotating the starting implementation. Stdout SHA-256 matched in every invocation within each workload.
+Ratios are geometric means of paired time ratios with one-sided bounds [LB95, UB95] computed as exp(mean(d) ± t(0.95, n−1) × sd(d)/√n) for log ratio d.
+The 0.2.1 and 0.2.2 drivers use the three rust-pinyin fixtures, 704 decoded scalars × 25,000 repetitions. Rust uses `pinyin` 0.11.0. The suffix-only driver substitutes `p.with_tone_num_end()` for `p.plain()` in both languages. For each implementation the cells give median/min/p95 ms · ns per scalar · peak RSS in MiB.
+
+| Workload | Old | Candidate | Rust | Old/new | Rust/new |
+|---|---|---|---|---|---|
+| `primary` | 155.592/109.522/185.358 · 8.84 · 1.83 | 136.726/94.123/181.371 · 7.77 · 1.86 | 100.266/81.741/122.669 · 5.70 · 2.64 | 1.1192 [1.0846,1.1549] | 0.7319 [0.7031,0.7618] |
+| `primary_basic` | 153.954/121.703/255.690 · 8.75 · 1.78 | 135.656/108.193/183.032 · 7.71 · 1.86 | 105.162/84.736/177.938 · 5.98 · 2.66 | 1.2051 [1.1362,1.2783] | 0.7971 [0.7609,0.8351] |
+| `all` | 355.546/279.950/505.448 · 20.20 · 1.82 | 355.875/271.599/412.257 · 20.22 · 1.90 | 350.016/304.893/429.287 · 19.89 · 2.77 | 1.0316 [1.0016,1.0626] | 1.0153 [0.9839,1.0477] |
+| `with_tone_num_end` | 107.512/91.547/224.176 · 6.11 · 1.73 | 105.504/89.940/249.057 · 5.99 · 1.74 | 91.214/83.789/176.045 · 5.18 · 2.69 | 1.0004 [0.9755,1.0260] | 0.8252 [0.7912,0.8607] |
+| `all_basic` | 317.876/259.858/573.630 · 18.06 · 1.83 | 333.113/259.114/593.080 · 18.93 · 1.86 | 336.368/293.731/523.040 · 19.11 · 2.77 | 0.9703 [0.9305,1.0117] | 1.0104 [0.9779,1.0439] |
+
+Only the `plain()` lookup changes. The suffix-only executables are byte-identical across the two Pion builds. Primary and basic primary throughput rose 11.92% and 20.51% on paired log ratios. The mixed driver’s `all_basic` median increased 4.79%. Its paired ratio interval spans parity and cannot rule out a small slowdown. A separate driver fixed to basic multi-reading output, with no `plain()` call, produced byte-identical stripped ELFs (207,640 B, SHA-256 `74a95973532ec0b1075f44021817b82f2668f82a98693c250f25644ac88c3809`). Changes in all-reading times do not establish a faster multi-reading algorithm.
+The full-range check against Rust covers U+3000..U+D7FF and U+E000..U+323FF. SHA-256 matched for both primary (`c4466376cae4fc3ad7f798a45967a392433754aa2a9d40e2386d0a364fdd9ffd`) and all readings (`3520ae133b74e37984ae05c0e06e3b9f54fe2689bae5b303b8117f12e09f0681`).
+
+### Lookup and hashing probes
+
+The following 36-round diagnostics use 0.2.1. Both drivers decode the input once before the hot loop. For `length`, replace the token hash with addition of the spelling's UTF-8 byte length, retaining lookup, the hit count and newline mixing. For `hash`, resolve each primary spelling once before the repetitions, store `"-"` for misses and hash the stored sequence including commas and newlines in every repetition. Only compare equal modes. These timings overlap and cannot be subtracted as independent stages.
+
+| Workload | Implementation | Median/min/p95 ms | ns/op | MB/s | Peak MiB | Baseline/time [LB95, UB95] |
+|---|---|---:|---:|---:|---:|---:|
+| primary-plain-full | pion | 112.637/95.674/177.120 | 6.40 | – | 1.82 | 1 |
+|  | rust | 80.464/73.178/106.656 | 4.57 | – | 2.66 | 1.4474 [1.3804,1.5177] |
+| primary_basic-plain-full | pion | 125.087/92.466/187.428 | 7.11 | – | 1.81 | 1 |
+|  | rust | 90.376/73.541/134.475 | 5.13 | – | 2.62 | 1.3931 [1.3401,1.4482] |
+| primary-plain-length | pion | 89.180/67.655/133.805 | 5.07 | – | 1.82 | 1 |
+|  | rust | 48.870/38.010/63.927 | 2.78 | – | 2.68 | 1.9010 [1.8081,1.9986] |
+| primary_basic-plain-length | pion | 78.726/66.772/108.355 | 4.47 | – | 1.81 | 1 |
+|  | rust | 44.409/38.028/67.438 | 2.52 | – | 2.65 | 1.7302 [1.6659,1.7970] |
+| primary-plain-hash | pion | 74.516/70.849/80.104 | 4.23 | – | 1.74 | 1 |
+|  | rust | 75.053/70.733/79.446 | 4.26 | – | 2.49 | 1.0053 [0.9927,1.0181] |
+| primary-with_tone_num_end-full | pion | 106.449/92.523/130.000 | 6.05 | – | 1.76 | 1 |
+|  | rust | 89.703/84.695/97.523 | 5.10 | – | 2.65 | 1.1959 [1.1627,1.2301] |
+| primary-with_tone_num_end-length | pion | 52.219/44.207/76.134 | 2.97 | – | 1.74 | 1 |
+|  | rust | 36.115/32.265/56.934 | 2.05 | – | 2.66 | 1.3943 [1.3387,1.4521] |
+| primary-with_tone_num_end-hash | pion | 81.090/79.226/83.371 | 4.61 | – | 1.74 | 1 |
+|  | rust | 81.372/79.389/83.171 | 4.62 | – | 2.51 | 0.9983 [0.9965,1.0000] |
+
+With the strings prepared, Pion/Rust time ratios are 1.0053 (plain) and 0.9983 (suffix). With lookup and lengths they are 1.9010 and 1.3943. The suffix path already indexes by pronunciation ID. In the 0.2.1 x86-64 `objdump -d` output, the basic lookup uses `movzwl` at 0xe2a2 or 0xe30e, masks the low 11 bits and uses a register conditional move for the optional result. The plain spelling then needs another checked 16-bit load at 0xe391, a nine-bit mask and an indexed string pointer. Rust loads the ID at 0xb75a6 and computes the row address at 0xb75bb–0xb75c6. The Pion 0.2.2 loop indexes the spelling pointers at 0x1535f–0x15380 without the metadata read. Both versions retain the out-of-line byte hash. An intermediate 32-bit metadata array retained the dependent read and gave a primary LB95 of 0.9942.
+
+### Size and reachability
+
+The generated table now has 1,549 references to 426 distinct unmarked spellings. The compact dictionary remains in use for bulk transliteration. The plain-only probe chooses 北 or 中 from the argument count, calls `to_pinyin` or `to_pinyin_basic`, and prints only `plain()`. The string probes use `size_probe` and `size_probe/basic`. Each full ELF and Wasm32 module contains all 755 aligned 64-byte blocks of `pinyin_ext.bin` with at least 20 distinct byte values. All basic modules contain 0/755.
+
+| Probe | ELF bytes, old → new | Wasm32 bytes, old → new |
+|---|---:|---:|
+| Plain | 196,976 → 226,080 (+29,104, +14.78%) | 112,069 → 117,762 (+5,693, +5.08%) |
+| Plain basic | 134,872 → 163,976 (+29,104, +21.58%) | 55,167 → 60,860 (+5,693, +10.32%) |
+| String | 135,312 → 135,312 (0%) | 114,213 → 114,213 (0%) |
+| String basic | 77,328 → 77,328 (0%) | 57,314 → 57,314 (0%) |
+
+Benchmark SHA-256 digests follow. Each basic mode matches its full equivalent.
+
+- `primary` — `f4b2d211cf236e354d7936e16494f978b20703ee1d4143560ff5a7f8bf3ee738`
+- `all` — `f5fbe59c910a7f35d3c3704dda8e853f7f091ff8a2f3302f11343d34516bb509`
+- `with_tone_num_end` — `f91c30c3de01bec1af28b5095d8aba16e56da72e292164c1d9e45734c0e709ff`
+
 ## fts v0.2.0 默认路径
 
 同一 Linux x86-64 主机，固定单核，编译器 `974cc451`。两个 release 产物均使用 `Index::new()`，依次建索引和查询同一份 150,000 文档的多语言语料（9,509,991 B）。基线为 `ea04b588` 上的 FTS 0.1.1。建索引加 30 次查询中位数下降 4.3%，加 600 次查询中位数上升 1.9%，峰值 RSS 相近。
@@ -9295,6 +9390,62 @@ Build improved, but neither sparse codec showed a statistically clear improvemen
 
 The LRU implementation is byte-identical to 0.3.0. With capacity 4,096, hot_hit performs two million gets, zipf_churn one million mixed accesses, and put_evict one million puts.
 Hot hits improved but still trailed Rust. Neither churn nor eviction showed a statistically clear speedup.
+
+#### Hot-hit probes on Pion `d599b924` (0.4.0 unchanged)
+
+Linux x86-64, shared Ryzen 7 PRO 8845HS, Pion `d599b924` release, Rust 1.100.0 release. Baseline `7e066d49`.
+`flock ~/.cache/shelf/.bench-cpu.lock taskset -c 6` ran `scripts/bench_compare.py` with one warmup and 96 (hash) or 48 (layout) measured rounds, rotating the starting implementation. Stdout SHA-256 matched in every invocation within each workload.
+Ratios are geometric means of paired time ratios with one-sided bounds [LB95, UB95] computed as exp(mean(d) ± t(0.95, n−1) × sd(d)/√n) for log ratio d.
+The hot-hit driver inserts keys 0 through 4095, then uses the same two million seeded accesses in every run. Rust uses `lru` 0.12.5.
+The three diagnostic drivers wrap the key in a single-Int value struct, with unchanged equality. `collision` repeats the production lowbias32 finalizer. `permutation` keeps both odd multipliers and replaces right XOR shifts 16/15/16 with left XOR shifts 16/5/7. `identity` returns the key directly. Both alternatives are collision-free for this dense input and can cluster badly on strided inputs.
+
+| Workload | Implementation | Median/min/p95 ms | ns/op | MB/s | Peak MiB | Baseline/time [LB95, UB95] |
+|---|---|---:|---:|---:|---:|---:|
+| hash | old | 18.827/15.938/21.904 | 9.41 | – | 1.74 | 1 |
+|  | collision | 18.838/16.089/23.621 | 9.42 | – | 1.74 | 0.9970 [0.9854,1.0089] |
+|  | permutation | 15.306/12.770/18.604 | 7.65 | – | 1.74 | 1.2241 [1.2053,1.2432] |
+|  | identity | 12.580/10.905/16.994 | 6.29 | – | 1.74 | 1.4805 [1.4499,1.5118] |
+|  | rust | 15.200/12.893/19.084 | 7.60 | – | 2.36 | 1.2217 [1.1991,1.2447] |
+
+The stock median gap to Rust was 1.81 ns/get. The permutation removed 1.76 ns/get versus stock while retaining two multiplies. It also changes shift direction and bucket locality, so this is a sensitivity test with two confounding factors.
+Replaying the xorshift32 sequence from `0x243F6A88` against the final bucket chains gives 3,629 occupied buckets and 1,771,698 / 213,164 / 14,130 / 1,008 hits at depths 1–4. Thus 228,302 gets (11.42%) needed at least one extra probe, averaging 1.122224 probes/get.
+
+In the stock ELF, `objdump -d` shows the call to `Int.key_hash` at 0x1edf, the bucket load at 0x1f02 and two inline 64-bit loads from a 16-byte slot at 0x1f2d/31. The key is tested for absence at 0x1f36 and compared at 0x1f3b. There is no tuple allocation or heap unboxing. A mismatch loads the next index at 0x1f50 and repeats the slot lookup. The promotion reads two links at 0x1f81/89, validates all three destination indices and writes four links at 0x1fa0–1fb3.
+
+The split trial moved keys and values into separate optional arrays, loading the value only after equality. The bucket trials changed the initial and growth targets from four to eight or sixteen buckets per entry, increasing bucket storage from 64 to 128 or 256 KiB. All retain removal semantics. The OrderedMap-only driver produced a byte-identical ELF (+0 B) with zero LruCache symbols. Each block below uses its own stock baseline.
+
+| Workload | Implementation | Median/min/p95 ms | ns/op | MB/s | Peak MiB | Baseline/time [LB95, UB95] |
+|---|---|---:|---:|---:|---:|---:|
+| isolate-hot_hit | old | 17.043/15.971/20.436 | 8.52 | – | 1.74 | 1 |
+|  | split | 17.899/16.712/20.173 | 8.95 | – | 1.74 | 0.9684 [0.9506,0.9865] |
+|  | lowbias | 17.771/16.521/19.415 | 8.89 | – | 1.74 | 0.9831 [0.9613,1.0053] |
+|  | odd | 12.074/11.124/13.359 | 6.04 | – | 1.74 | 1.4406 [1.4068,1.4753] |
+|  | identity | 11.475/10.752/13.752 | 5.74 | – | 1.74 | 1.4903 [1.4511,1.5305] |
+|  | rust | 13.643/12.094/16.434 | 6.82 | – | 2.35 | 1.2597 [1.2265,1.2938] |
+| isolate-zipf_churn | old | 23.134/22.069/26.734 | 23.13 | – | 1.74 | 1 |
+|  | split | 24.038/22.515/27.358 | 24.04 | – | 1.74 | 0.9719 [0.9557,0.9884] |
+|  | rust | 22.962/20.427/28.093 | 22.96 | – | 2.59 | 1.0098 [0.9782,1.0424] |
+| isolate-put_evict | old | 18.334/16.700/23.920 | 18.33 | – | 1.74 | 1 |
+|  | split | 19.781/17.240/24.251 | 19.78 | – | 1.74 | 0.9587 [0.9349,0.9832] |
+|  | rust | 25.102/19.566/32.292 | 25.10 | – | 2.59 | 0.7787 [0.7470,0.8118] |
+| hot_hit | old | 17.096/16.005/23.734 | 8.55 | – | 1.74 | 1 |
+|  | eight | 16.334/14.652/23.856 | 8.17 | – | 1.81 | 1.0218 [0.9894,1.0552] |
+|  | sixteen | 17.284/14.581/25.123 | 8.64 | – | 1.93 | 0.9800 [0.9365,1.0255] |
+|  | rust | 14.078/12.311/20.637 | 7.04 | – | 2.37 | 1.2110 [1.1677,1.2559] |
+| zipf_churn | old | 25.666/22.221/30.944 | 25.67 | – | 1.74 | 1 |
+|  | eight | 22.581/19.258/29.106 | 22.58 | – | 1.87 | 1.1154 [1.0787,1.1533] |
+|  | sixteen | 22.192/18.345/27.227 | 22.19 | – | 1.93 | 1.1574 [1.1155,1.2009] |
+|  | rust | 24.959/21.364/31.944 | 24.96 | – | 2.60 | 1.0165 [0.9880,1.0459] |
+| put_evict | old | 18.928/16.878/23.344 | 18.93 | – | 1.74 | 1 |
+|  | eight | 16.148/14.575/21.218 | 16.15 | – | 1.81 | 1.1318 [1.0995,1.1650] |
+|  | sixteen | 15.226/13.659/23.094 | 15.23 | – | 1.93 | 1.1714 [1.1315,1.2127] |
+|  | rust | 22.509/19.448/37.035 | 22.51 | – | 2.61 | 0.7700 [0.7379,0.8034] |
+
+Splitting hurt all three workloads. More buckets helped churn and eviction but did not establish a hot-hit gain. No library or hash changes shipped. Stdout SHA-256 by workload follows.
+
+- `hot_hit` — `23564bbbf89946f52fcdcde460a8f29df70a542859b3055154f758b237087946`
+- `zipf_churn` — `728a85f39527b484d582427ce46ee5ab8f015f51bc9c4c9000f5c12b4ad0d040`
+- `put_evict` — `4e7a19abb9f9eb2ad582b3956cc6a6db031259f2e0fa6072fbd9dbd07270767d`
 
 #### LruCache in ordered_collections 0.4.0 on Pion `28ddda31`
 

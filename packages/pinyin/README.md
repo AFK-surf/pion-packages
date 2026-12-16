@@ -19,6 +19,10 @@ let basic = pinyin::to_pinyin_string_basic("一𠀀", separator=" ") // "yi 𠀀
 - `Pinyin` exposes `plain()`, `with_tone()`, `with_tone_num()`, `with_tone_num_end()`, `first_letter()` and `tone()`. For `zhōng`, the numeric forms are `zho1ng` and `zhong1`. Neutral readings have tone 0 and no suffix. Unmarked spellings preserve `ü` and `ê`. Applications that accept ASCII `v` for `ü` can apply that convention at the input boundary.
 - The string helpers use the primary reading per scalar. They keep unlisted scalars by default, or skip them with `keep_unmapped=false`. `to_pinyin_string` joins the resulting pieces with `separator` (default `""`). This package performs no phrase disambiguation.
 
+## Plain readings in 0.2.2
+
+`plain()` uses the pronunciation ID to index a table of 1,549 references to 426 distinct strings. This avoids the extra lookup through the spelling metadata. The [0.2.2 measurements](../../BENCHMARKS.md#pinyin-v022) include the size cost for clients that use `plain()`. The bulk string helpers still use their compact byte dictionary, and basic-only clients still omit the extension table.
+
 ## Basic block and extension tables
 
 Version 0.2.1 stores a 16-bit word per scalar in U+4E00..U+9FFF in `pinyin_basic.bin` (41,984 B, 20,924 listed scalars). The low 11 bits select the primary reading. The high bits rank polyphonic scalars within groups of 16. Only multi-reading lookups need `pinyin_alt.bin` (23,732 B). `data/pinyin_ext.bin` (59,948 B) covers the other 20,999 listed scalars: CJK Extensions A–H, the two listed compatibility ideographs, U+3007 and the private-use readings of the upstream table. The pinned source has no Extension I readings.
@@ -39,7 +43,7 @@ All five single-format Wasm32 probes shrink. Each calls `to_pinyin` and prints j
 
 Among these probes, only `wasm_smoke`, which links all five formats, grows. Its stripped ELF grows from 158,344 to 326,360 B and its Wasm32 module from 143,528 to 193,323 B. It includes static string headers and pointer tables alongside the binary data. With the dense basic index and 8-byte rows for marked and inline-numbered readings, the binary tables total 156,954 B, up from 132,701 B.
 
-The `primary` benchmark calls `to_pinyin` and `plain()` and reaches about 0.67× Rust throughput. The `all` benchmark calls `to_pinyin_multi` and formats each reading with `with_tone_num_end()`. The basic variants use the corresponding `*_basic` lookups. Both all-reading measurements are within noise of 1.00× Rust over 31 rounds. Under high load, five rounds gave 0.80× for full and 0.78× for basic. Both `with_tone()` and `with_tone_num()` still allocate a `String` through `spelling_at` on every call. Their speed was not measured separately. See [performance and size measurements](../../BENCHMARKS.md#pinyin-v021).
+In 0.2.1 the `primary` benchmark calls `to_pinyin` and `plain()` and reaches about 0.67× Rust throughput. The `all` benchmark calls `to_pinyin_multi` and formats each reading with `with_tone_num_end()`. The basic variants use the corresponding `*_basic` lookups. Both all-reading measurements are within noise of 1.00× Rust over 31 rounds. Under high load, five rounds gave 0.80× for full and 0.78× for basic. Both `with_tone()` and `with_tone_num()` still allocate a `String` through `spelling_at` on every call. Their speed was not measured separately. See [performance and size measurements](../../BENCHMARKS.md#pinyin-v021).
 
 `integration_test.pion` shows how to combine the library with optional FTS token expansion and Unicode NFKC normalization. The runtime library has no dependencies.
 
