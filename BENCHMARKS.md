@@ -9022,3 +9022,74 @@ Minimum ms / p95 ms / MB/s / peak RSS MiB in the same run. The reference is Rust
 | gzip big16 ×2 | 122.16 / 173.58 / 243.71 / 39.11 | 102.36 / 170.60 / 293.07 / 39.11 | 104.75 / 229.06 / 292.61 / 40.30 | 252.30 / 609.11 / 117.14 / 71.53 |
 
 </details>
+
+## Compiler comparison on Roaring and LRU (2026-12-16)
+
+Only the Pion toolchain changed between A (`1c9c44f7`) and B (`ecd99e6d`, including AFK-surf/pion#918 and AFK-surf/pion#921).
+This range spans 11 compiler commits, so the results reflect the combined toolchain delta and cannot be attributed to #918 or #921 individually.
+Both built `pion-packages` at `bc3160e4` in release mode. The reference R used Rust 1.100.1 in release mode with `roaring` 0.11.5 and `lru` 0.12.5.
+On a shared Linux x86-64 Ryzen 7 PRO 8845HS, each case ran under a file lock on one pinned logical CPU.
+We used the timing and digest checks from `scripts/bench_compare.py` with a balanced schedule.
+After one warmup per implementation, 24 rounds alternated A/B and B/A, rotating Rust through all three positions every two rounds.
+All three stdout SHA-256 digests matched in every round, including warmup.
+
+The three time columns give whole-process median/min/p95 in ms. Speedup is the geometric mean of paired A/B times.
+LB95 is exp(mean(d) − t(0.95, n−1) × sample_sd(d) / √n) for d = ln(A/B), the one-sided Student t lower bound.
+The last two speed columns use paired R/A and R/B times. Values above one favor Pion.
+Ratios can differ from ratios of medians, especially on this busy host.
+
+| Case | A ms | B ms | R ms | Speedup | LB95 | A vs R | B vs R | stdout SHA-256 prefix |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| build | 292.131/183.094/467.178 | 265.068/159.524/361.015 | 132.644/84.657/214.676 | 1.108× | 1.028× | 0.479× | 0.531× | `dc67cd9b131dcaa7` |
+| sparse-serialize | 410.355/332.940/791.192 | 434.600/284.848/627.845 | 215.135/139.394/304.434 | 1.013× | 0.903× | 0.480× | 0.487× | `97fcf46eae20b2df` |
+| sparse-deserialize | 281.227/202.878/348.724 | 280.029/208.917/357.795 | 228.179/181.345/258.299 | 0.991× | 0.933× | 0.815× | 0.808× | `119b672222302be9` |
+| dense-union | 648.076/293.061/875.905 | 610.722/370.717/864.978 | 662.784/371.185/838.453 | 1.094× | 0.989× | 1.015× | 1.110× | `92110d7bee937846` |
+| dense-intersection | 534.184/299.971/771.760 | 486.679/331.857/745.144 | 580.089/392.691/668.022 | 1.073× | 0.991× | 1.029× | 1.105× | `afbca8369a521f00` |
+| mixed-serialize | 109.334/98.453/204.303 | 111.746/97.506/238.387 | 183.132/162.389/317.149 | 1.004× | 0.913× | 1.552× | 1.557× | `6aa304d29e5d4e22` |
+| hot_hit | 38.612/30.110/51.053 | 35.225/25.977/44.123 | 31.616/19.384/51.270 | 1.138× | 1.062× | 0.828× | 0.942× | `23564bbbf89946f5` |
+| zipf_churn | 48.734/40.460/106.539 | 48.255/40.827/84.233 | 76.507/52.808/98.395 | 1.024× | 0.884× | 1.389× | 1.423× | `728a85f39527b484` |
+| put_evict | 32.073/22.869/71.511 | 31.957/21.339/51.546 | 54.993/31.533/83.864 | 1.067× | 0.955× | 1.495× | 1.594× | `4e7a19abb9f9eb2a` |
+
+### Roaring 0.1.1
+
+The build case runs `union sparse 0` to construct both seeded bitmaps (400,000 insert attempts) and report their sizes without performing a union.
+The other cases each include construction plus 100 operations, including initial serialization for deserialize.
+Build improved, but neither sparse codec showed a statistically clear improvement. Both still trailed Rust in this run.
+
+### LruCache in ordered_collections 0.4.0
+
+The LRU implementation is byte-identical to 0.3.0. With capacity 4,096, hot_hit performs two million gets, zipf_churn one million mixed accesses, and put_evict one million puts.
+Hot hits improved but still trailed Rust. Neither churn nor eviction showed a statistically clear speedup.
+
+### Effective cost and peak memory
+
+Each cell gives ns/op over the entire process and peak RSS in decimal MB.
+The denominator is insert attempts for build, operations for other Roaring cases and accesses for LRU.
+
+| Case | A ns/op / MB | B ns/op / MB | R ns/op / MB |
+|---|---:|---:|---:|
+| build | 730.33 / 5.10 | 662.67 / 5.10 | 331.61 / 3.84 |
+| sparse-serialize | 4103551.00 / 5.62 | 4345998.00 / 5.62 | 2151346.00 / 4.19 |
+| sparse-deserialize | 2812270.00 / 6.93 | 2800293.00 / 6.93 | 2281787.00 / 4.73 |
+| dense-union | 6480762.00 / 5.29 | 6107216.00 / 5.29 | 6627835.00 / 5.42 |
+| dense-intersection | 5341838.00 / 6.69 | 4866789.00 / 5.22 | 5800892.00 / 5.23 |
+| mixed-serialize | 1093337.00 / 5.35 | 1117460.00 / 5.35 | 1831320.00 / 5.09 |
+| hot_hit | 19.31 / 1.81 | 17.61 / 1.82 | 15.81 / 2.47 |
+| zipf_churn | 48.73 / 1.82 | 48.26 / 1.81 | 76.51 / 2.73 |
+| put_evict | 32.07 / 1.81 | 31.96 / 1.82 | 54.99 / 2.62 |
+
+### Regression checks
+
+The same schedule covered OrderedMap, ICO PNG decoding, gzip level 1, Brotli web quality 6, long combining runs and CommonMark.
+The initial 24 pairs showed drops above 2% for OrderedMap, gzip and Brotli. We retained all pairs and added 72 for OrderedMap and 24 each for gzip and Brotli.
+The gzip and Brotli executables were byte-identical between compilers. Brotli's apparent slowdown is consistent with measurement noise.
+No guard's one-sided 95% upper bound on A/B was below 1/1.02. The intervals remain too wide to rule out small effects.
+
+| Guard | Pairs | A median ms | B median ms | Speedup | LB95 | UB95 |
+|---|---:|---:|---:|---:|---:|---:|
+| OrderedMap | 96 | 68.670 | 68.518 | 0.981× | 0.948× | 1.015× |
+| ico | 24 | 23.550 | 23.754 | 0.999× | 0.960× | 1.040× |
+| gzip | 48 | 23.306 | 23.005 | 0.999× | 0.969× | 1.029× |
+| web | 48 | 18.564 | 18.926 | 0.975× | 0.939× | 1.012× |
+| long | 24 | 324.209 | 328.423 | 1.029× | 0.974× | 1.088× |
+| common | 24 | 30.275 | 28.943 | 1.045× | 0.998× | 1.094× |
