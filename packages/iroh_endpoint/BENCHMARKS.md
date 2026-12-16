@@ -1,3 +1,74 @@
+# iroh_endpoint v0.3.7
+
+A is `22414992` and B combines quic 0.3.14 with iroh_endpoint 0.3.7.
+Both used Pion `4dead7c2` in release mode on one 12-vCPU Linux x86-64
+Xeon. The driver used `scripts/bench_compare.py` with one warmup and
+nine rounds, alternating A/B and B/A before the reference in each round.
+All stdout SHA-256 hashes matched. The tables give hash prefixes.
+Rust uses noq-proto 1.7.0, fat LTO and one codegen unit.
+Each transfer starts on a relay, moves to UDP and sends the named MiB
+in each direction plus 20,000 datagrams of 1000 bytes. Rust models
+migration with an address change on one path. Pion enables multipath
+except in the single-path rows. Compatibility runs substitute
+`poll_output` and borrowed `handle_udp` for `drain_outputs` and
+`ingest_udp_owned` with a receive batch flush.
+
+Times are median / minimum / p95 in ms. Δ compares B with A.
+Ref/B divides median times. Rates are MB/s except for handshakes
+and varints (ns/op). Peak RSS is in MB.
+
+| Workload | A ms | B ms | Δ ms (%) | Ref ms | Ref/B | Rate A/B/Ref | RSS A/B/Ref | SHA-256 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| endpoint_64m | 428.285 / 423.656 / 433.120 | 412.091 / 406.683 / 429.616 | -16.195 (-3.78%) | 395.889 / 391.297 / 405.010 | 0.96068× | 360.08 / 374.23 / 389.55 | 6.18 / 6.07 / 16.36 | `e93724d73284` |
+| endpoint_64m_compat | 614.617 / 611.046 / 620.542 | 603.978 / 600.730 / 609.576 | -10.639 (-1.73%) | 396.423 / 391.303 / 410.709 | 0.65635× | 250.92 / 255.34 / 389.02 | 5.73 / 5.73 / 16.71 | `e93724d73284` |
+| endpoint_single_32m | 224.180 / 220.592 / 229.418 | 221.333 / 218.743 / 226.472 | -2.847 (-1.27%) | 224.383 / 221.800 / 227.734 | 1.01378× | 388.57 / 393.56 / 388.21 | 6.02 / 5.98 / 16.25 | `c363c976489e` |
+| endpoint_single_32m_compat | 303.622 / 300.619 / 307.487 | 301.307 / 299.276 / 302.302 | -2.315 (-0.76%) | 222.863 / 219.528 / 226.006 | 0.73965× | 286.90 / 289.10 / 390.86 | 6.00 / 5.95 / 16.21 | `c363c976489e` |
+| endpoint_single_64m | 387.440 / 382.510 / 400.663 | 385.903 / 382.216 / 392.826 | -1.536 (-0.40%) | 400.081 / 389.261 / 402.715 | 1.03674× | 398.04 / 399.63 / 385.47 | 5.98 / 6.11 / 16.54 | `e93724d73284` |
+| endpoint_single_64m_compat | 527.232 / 523.420 / 530.611 | 521.439 / 518.994 / 542.965 | -5.794 (-1.10%) | 394.009 / 389.868 / 397.480 | 0.75562× | 292.50 / 295.75 / 391.41 | 5.90 / 5.90 / 16.55 | `e93724d73284` |
+
+All six median times fell. The 64 MiB multipath transfer still took
+16.202 ms longer than the single-path Rust reference. Both batched
+single-path medians beat Rust. All three compatibility runs trailed it.
+Peak RSS rose from 5.98 to 6.11 MB on the batched single-path 64 MiB run.
+
+The paired ratios below use the median, minimum and p95 of nine
+individual ratios. Wins count rounds in which B finished before A.
+
+| Workload | Wins | Paired A/B | Paired Ref/B |
+|---|---:|---:|---:|
+| endpoint_64m | 8/9 | 1.03789 [0.97502, 1.05094] | 0.95684 [0.90713, 0.98362] |
+| endpoint_64m_compat | 9/9 | 1.01496 [1.00926, 1.03185] | 0.65946 [0.63977, 0.67920] |
+| endpoint_single_32m | 7/9 | 1.01225 [0.98033, 1.03672] | 1.01198 [0.98097, 1.03576] |
+| endpoint_single_32m_compat | 7/9 | 1.00789 [0.99625, 1.01915] | 0.73965 [0.72569, 0.75119] |
+| endpoint_single_64m | 4/9 | 0.99996 [0.97369, 1.04330] | 1.02269 [0.99088, 1.05295] |
+| endpoint_single_64m_compat | 7/9 | 1.01174 [0.95249, 1.01956] | 0.75285 [0.72032, 0.75877] |
+
+Separate release builds with profiling enabled ran each case once in
+mode 2 and once in mode 4. Counts cover the entire process. RC sums
+increments and decrements. All stdout hashes matched the timing runs.
+
+| Workload | Allocations A → B (Δ) | Managed bytes A → B (Δ) | RC A → B (Δ) |
+|---|---:|---:|---:|
+|endpoint_64m|1089615 → 1089615 (+0, +0.00%)|69359000 → 69359000 (+0, +0.00%)|18361524 → 16210102 (-2151422, -11.72%)|
+|endpoint_64m_compat|2065878 → 2065878 (+0, +0.00%)|124003680 → 124003680 (+0, +0.00%)|29152941 → 27633573 (-1519368, -5.21%)|
+|endpoint_single_32m|682702 → 682702 (+0, +0.00%)|46209184 → 46209184 (+0, +0.00%)|9757231 → 9088075 (-669156, -6.86%)|
+|endpoint_single_32m_compat|1188670 → 1188670 (+0, +0.00%)|73223528 → 73223528 (+0, +0.00%)|15069769 → 14188721 (-881048, -5.85%)|
+|endpoint_single_64m|1132686 → 1132686 (+0, +0.00%)|75568400 → 75568400 (+0, +0.00%)|16807679 → 15670119 (-1137560, -6.77%)|
+|endpoint_single_64m_compat|2053960 → 2053960 (+0, +0.00%)|126012184 → 126012184 (+0, +0.00%)|26159467 → 24636627 (-1522840, -5.82%)|
+
+The 64 MiB multipath run kept allocation counts and managed bytes
+unchanged. The following RC counts use the compiler's per-site map.
+
+| Function | A | B | Δ |
+|---|---:|---:|---:|
+| `primary_path` | 426831 | 1599 | -425232 (-99.63%) |
+| `mp_report_primary` | 142279 | 535 | -141744 (-99.62%) |
+| `mp_after_events` | 63277 | 478 | -62799 (-99.24%) |
+| `flush_path` | 993904 | 165634 | -828270 (-83.34%) |
+| `receive_on` | 837157 | 522343 | -314814 (-37.61%) |
+| `receive_packet` | 278121 | 278121 | +0 (+0.00%) |
+| `mp_own` | 148196 | 148196 | +0 (+0.00%) |
+
 # iroh_endpoint v0.3.6
 
 A is `bb612e91` (quic 0.3.12 and iroh_endpoint 0.3.5). B uses quic 0.3.13
