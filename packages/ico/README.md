@@ -26,3 +26,8 @@ decoded pixels and 16 MiB of RGBA output. See the [benchmarks](../../BENCHMARKS.
 Version 0.1.1 validates every directory entry while retaining only the best
 entry for single-frame decoding. DIB decoding uses the packed BMP path.
 PNG entries still use the bounded PNG decoder.
+
+Version 0.1.2 pins the package tree containing `png` 0.1.3 and `flate` 0.1.9
+through the existing relative dependencies. A consumer can run `pionc add ico`
+without adding either package directly. See the
+[PNG frame benchmark](../../BENCHMARKS.md#flate-019-and-ico-012).

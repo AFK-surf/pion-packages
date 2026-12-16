@@ -28,6 +28,18 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no C/FFI bindin
   - **IEEE CRC-32**: Single flat `4096`-entry (`16 × 256`) `FixedArray[UInt]` Slice-by-16 lookup table (zero multi-table pointer spills) — `crc32`, `crc32_update`, `crc32_update_slice`, and streaming `Crc32`.
   - **Adler-32**: `NMAX = 5552` deferred modulo with 128-byte groups accumulated in four 16-bit lanes and an 8-byte scalar tail — `adler32`, `adler32_update`, `adler32_update_slice`, and streaming `Adler32`.
 
+## Context compatibility and throughput in 0.1.9
+
+Downstream code can again use `DeflateContext::{ ..base, l1_ready: false }`.
+The full-search position counter lives in the private bit writer. This restores
+the field list from 0.1.6. The writer emits complete 32-bit words, and inflate
+can decode two direct literals per refill check. Sized zlib decodes of up to
+16 KiB of compressed input reuse per-thread Huffman scratch. Each call still
+validates the stream and clears references to input and output buffers.
+
+The [18-workload comparison](../../BENCHMARKS.md#flate-019-and-ico-012)
+includes the remaining gaps to Rust on level 1 and incompressible data.
+
 ## Inflation in 0.1.8
 
 Dynamic blocks skip absent literal symbols and allocate secondary scratch only for long codes. Complete trees overwrite their tables. Empty and singleton trees clear invalid entries on reuse. Stored blocks can fill a bounded output buffer directly. The checksum, dictionary and output limit checks still apply on every path.
@@ -97,7 +109,7 @@ let gout = match gz {
 
 Every check below is reproducible with `sh packages/flate/audit/run_audit.sh all`:
 
-- **Unit & Red-Team Compliance Suite**: **34 / 34 passing** (`pionc test --json packages/flate`) + **11 / 11 passing** (`pionc test --json packages/flate/audit`, including all 4 `redteam_*` compliance guards and 7 `control_*` regression guards).
+- **Unit & Red-Team Compliance Suite**: **41 / 41 passing** (`pionc test --json packages/flate`) + **11 / 11 passing** (`pionc test --json packages/flate/audit`, including all 4 `redteam_*` compliance guards and 7 `control_*` regression guards).
 - **Differential RFC Edge Vectors (`difftest.py vectors`)**: **81 / 81** vectors pass across 5 decoders (Pion Native, Pion Wasm32, Go `compress/*`, Rust `flate2/miniz_oxide`, CPython `zlib`), with **0** Native vs Wasm32 mismatches.
 - **Compressor Interoperability (`difftest.py compress`)**: **100 / 100** streams (10 pathological & real corpora × levels `0..9`, including Fibonacci-frequency literals forcing 15-bit Package-Merge clamping) decode byte-identically across Pion, Go, Rust `miniz_oxide`, and CPython `zlib`.
 - **Differential Mutation Fuzz (`difftest.py fuzz`)**: **24,000** mutated raw/zlib/gzip cases with **0** crashes/hangs, **0** Native vs Wasm32 diffs, and **0** disagreements vs unanimous `(Go, Rust, Python)`.
