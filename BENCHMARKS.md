@@ -10660,3 +10660,180 @@ builds on all seven inputs (77,754 bytes for mixed).
 | json | 1,563,166 | 1,418,952 | -9.2% | 1,479,578 | 1,415,978 |
 | source | 1,449,170 | 1,382,639 | -4.6% | 1,539,470 | 1,348,251 |
 | text | 1,188,773 | 1,057,648 | -11.0% | 1,118,624 | 1,053,570 |
+
+## Compiler comparison on 28 native workloads (2026-12-16)
+
+Keep `eddb5a0e`. On package sources at `2860bd4e`, **0/28** workloads reached a one-sided 95% lower bound of 1.05 for old/new on either clock with `14c05cae`. Neither compiler retained the extension table for basic-only pinyin clients. No row confirmed a slowdown above 2%, but only **9/28** excluded it on both clocks. Of six cross-package controls, mixed contains and gzip failed to exclude it. The candidate did not advance to repository-wide smoke, test or proof qualification.
+
+### Method and workloads
+
+Linux x86-64, shared Ryzen 7 PRO 8845HS, logical CPU 6 under a shared benchmark lock. Both Pion stage-2 compilers built the same release drivers, including the separately labeled standalone ICO dependency graph. `scripts/bench_compare.py` used an external timing hook, one discarded warmup per implementation and rotating order. Every invocation checked full stdout SHA-256 within its workload. Wall covers process start through exit, CPU is child user plus system time. For Folio, wall is mean in-process render time excluding iteration zero, CPU covers the whole process. RSS is the maximum of three separate output-checked runs. Compare implementations within rows only. Host load changed substantially between batches.
+
+- ordered_collections 0.4.2 uses 2M FIFO/deque operations or 1M bounded map writes with capacity 4,096 against Rust VecDeque or HashMap plus VecDeque. LRU uses Rust lru 0.12.5 (2M hot hits, 1M churn or evictions).
+- mime 0.2.4 uses headers_mt ×200 against Rust mime 0.3.18. The zero row uses the scratch driver from `zero_copy_bench.py`. Brotli 0.1.9 uses Small q5 (512 packets ×10) against Google C libbrotlidec 1.1.0.
+- pinyin 0.2.3 uses 704 prose scalars ×25,000 against Rust pinyin 0.11.0. Tone substitutes `with_tone_num_end()` for `plain()` in both drivers. All five rows use byte-identical old and new native executables per driver. Neither field borrowing nor constant table lowering changed their instruction counts. All three single-reading paths still trail Rust. The full multi-reading path leads, while basic multi-reading is unresolved.
+- sparse_strip 0.1.7 uses 400 frames including the final hash against Vello CPU 0.3.0, including the moving stress driver from the [previous run](packages/folio/bench/reports/native-render-018.md). Folio 0.1.8 uses that report's page IDs against Hayro 0.9.0 at opt-level 3. Render 16 times on ID 4 and six times otherwise. IDs 4 and 7 trail Hayro. IDs 32 and 42 lead on warm wall time.
+- Controls use roaring mixed union ×100 and contains ×5M against roaring 0.11.5, flate 2 MiB mixed gzip ×10 against flate2 1.1.11, unicode_props CJK/Hangul ×600 against unicode-general-category and unicode-script, markdown GFM against pulldown-cmark 0.13.6 and crdt two-client sync 5,000 ×10 against Yjs 13.6.33.
+- Standalone `ico-v0.1.2` uses its tagged bmp 0.1.1, png 0.1.3 and flate 0.1.9, decoding PNG-backed ICO ×2,400 against image 0.25.10. The reference/old wall interval crosses one. Even though reference/new clears one in this batch, the two native executables match byte for byte. This leaves a portable lead unresolved.
+
+### Paired ratios
+
+Each cell gives geometric mean [LB95, UB95] from paired log ratios using one-sided Student t bounds per row, without multiplicity adjustment. Higher favors the denominator. To exclude a regression above 2%, old/new LB95 must reach 1/1.02. To confirm one, UB95 must fall below that threshold.
+
+| Case | Rounds | Old/new wall | Old/new CPU | Ref/old wall | Ref/new wall | Ref/old CPU | Ref/new CPU |
+|---|---:|---|---|---|---|---|---|
+| fifo | 31 | 1.0251 [0.9372, 1.1213] | 1.0570 [0.9870, 1.1321] | 0.6135 [0.5580, 0.6745] | 0.6289 [0.5717, 0.6919] | 0.5138 [0.4740, 0.5570] | 0.5431 [0.4969, 0.5937] |
+| deque | 31 | 0.9922 [0.9336, 1.0545] | 1.0107 [0.9687, 1.0546] | 0.6071 [0.5687, 0.6481] | 0.6024 [0.5668, 0.6401] | 0.4913 [0.4741, 0.5092] | 0.4966 [0.4762, 0.5180] |
+| map | 31 | 0.9709 [0.9422, 1.0006] | 0.9682 [0.9408, 0.9964] | 0.7643 [0.7431, 0.7861] | 0.7421 [0.7273, 0.7571] | 0.7574 [0.7353, 0.7802] | 0.7333 [0.7173, 0.7497] |
+| hot_hit | 31 | 0.9888 [0.9585, 1.0202] | 0.9884 [0.9570, 1.0208] | 1.1509 [1.1199, 1.1828] | 1.1381 [1.1026, 1.1748] | 1.1585 [1.1266, 1.1912] | 1.1451 [1.1061, 1.1854] |
+| zipf_churn | 31 | 0.9913 [0.9545, 1.0296] | 0.9850 [0.9511, 1.0202] | 1.4026 [1.3562, 1.4506] | 1.3904 [1.3315, 1.4518] | 1.4344 [1.3871, 1.4832] | 1.4129 [1.3534, 1.4750] |
+| put_evict | 31 | 0.9927 [0.9549, 1.0320] | 0.9931 [0.9528, 1.0351] | 2.1248 [1.9700, 2.2918] | 2.1092 [1.9587, 2.2714] | 2.2534 [2.0766, 2.4452] | 2.2378 [2.0715, 2.4173] |
+| mime | 61 | 1.0020 [0.9835, 1.0209] | 0.9999 [0.9822, 1.0180] | 0.7691 [0.7570, 0.7813] | 0.7707 [0.7566, 0.7850] | 0.7676 [0.7553, 0.7801] | 0.7676 [0.7532, 0.7822] |
+| zero | 61 | 0.9926 [0.9644, 1.0217] | 1.0032 [0.9849, 1.0218] | 0.7974 [0.7787, 0.8165] | 0.7915 [0.7710, 0.8125] | 0.8004 [0.7857, 0.8153] | 0.8029 [0.7906, 0.8154] |
+| small | 101 | 1.0252 [1.0028, 1.0481] | 1.0056 [0.9908, 1.0206] | 0.9773 [0.9533, 1.0019] | 1.0019 [0.9864, 1.0177] | 1.0045 [0.9909, 1.0183] | 1.0101 [0.9965, 1.0239] |
+| primary | 31 | 1.0433 [0.9921, 1.0971] | 1.0390 [0.9902, 1.0903] | 0.8641 [0.8234, 0.9068] | 0.9015 [0.8692, 0.9350] | 0.8655 [0.8291, 0.9035] | 0.8993 [0.8674, 0.9322] |
+| primary_basic | 31 | 0.9813 [0.9384, 1.0261] | 0.9791 [0.9377, 1.0223] | 0.7868 [0.7677, 0.8063] | 0.7720 [0.7383, 0.8073] | 0.7814 [0.7655, 0.7977] | 0.7651 [0.7314, 0.8003] |
+| tone | 31 | 0.9865 [0.9618, 1.0120] | 0.9883 [0.9629, 1.0145] | 0.8038 [0.7801, 0.8283] | 0.7930 [0.7675, 0.8193] | 0.7955 [0.7738, 0.8177] | 0.7862 [0.7631, 0.8100] |
+| all | 31 | 1.0116 [0.9711, 1.0539] | 1.0119 [0.9715, 1.0541] | 1.0518 [1.0121, 1.0931] | 1.0640 [1.0226, 1.1072] | 1.0426 [1.0023, 1.0844] | 1.0550 [1.0135, 1.0982] |
+| all_basic | 31 | 1.0082 [0.9648, 1.0535] | 1.0192 [0.9804, 1.0595] | 0.9786 [0.9247, 1.0356] | 0.9865 [0.9329, 1.0433] | 0.9948 [0.9448, 1.0475] | 1.0139 [0.9667, 1.0633] |
+| cold | 31 | 0.9954 [0.9336, 1.0613] | 1.0177 [0.9956, 1.0403] | 0.6330 [0.6035, 0.6639] | 0.6301 [0.5974, 0.6646] | 0.6052 [0.5930, 0.6177] | 0.6160 [0.6007, 0.6316] |
+| affine | 31 | 0.9932 [0.9346, 1.0554] | 1.0249 [1.0018, 1.0486] | 0.6318 [0.5841, 0.6834] | 0.6275 [0.5785, 0.6807] | 0.5912 [0.5765, 0.6063] | 0.6059 [0.5909, 0.6214] |
+| moving | 31 | 1.0283 [0.9943, 1.0634] | 1.0181 [1.0011, 1.0354] | 0.7047 [0.6746, 0.7363] | 0.7247 [0.6960, 0.7545] | 0.6798 [0.6689, 0.6910] | 0.6921 [0.6828, 0.7016] |
+| union | 31 | 1.0129 [0.9825, 1.0443] | 1.0110 [0.9842, 1.0386] | 1.3345 [1.2924, 1.3781] | 1.3518 [1.3134, 1.3912] | 1.3266 [1.2916, 1.3626] | 1.3412 [1.3139, 1.3691] |
+| contains | 31 | 0.9747 [0.8926, 1.0644] | 0.9720 [0.8903, 1.0611] | 1.1589 [1.0959, 1.2255] | 1.1296 [1.0655, 1.1976] | 1.1627 [1.0990, 1.2301] | 1.1301 [1.0660, 1.1981] |
+| flate | 31 | 1.0317 [0.9839, 1.0817] | 0.9937 [0.9587, 1.0299] | 1.6180 [1.5677, 1.6700] | 1.6693 [1.6104, 1.7304] | 1.7729 [1.7364, 1.8101] | 1.7616 [1.7155, 1.8090] |
+| unicode | 31 | 1.0228 [0.9828, 1.0645] | 1.0229 [0.9826, 1.0648] | 2.0657 [1.9825, 2.1524] | 2.1128 [2.0404, 2.1879] | 2.0675 [1.9837, 2.1548] | 2.1148 [2.0421, 2.1902] |
+| markdown | 31 | 1.0095 [0.9890, 1.0303] | 1.0108 [0.9885, 1.0337] | 1.2815 [1.2523, 1.3114] | 1.2937 [1.2665, 1.3214] | 1.3335 [1.3034, 1.3642] | 1.3479 [1.3168, 1.3798] |
+| crdt | 31 | 1.0490 [0.9904, 1.1110] | 1.0479 [0.9894, 1.1098] | 14.7436 [14.1739, 15.3362] | 15.4657 [14.8722, 16.0830] | 14.7794 [14.2093, 15.3723] | 15.4870 [14.8952, 16.1022] |
+| pdf4 | 31 | 0.9676 [0.9193, 1.0184] | 1.0068 [0.9502, 1.0668] | 0.7773 [0.7426, 0.8136] | 0.7521 [0.7199, 0.7858] | 0.8657 [0.8158, 0.9187] | 0.8716 [0.8391, 0.9053] |
+| pdf7 | 31 | 1.0078 [0.9860, 1.0301] | 1.0062 [0.9869, 1.0260] | 0.6713 [0.6597, 0.6832] | 0.6766 [0.6603, 0.6933] | 0.6912 [0.6808, 0.7018] | 0.6955 [0.6799, 0.7114] |
+| pdf32 | 31 | 1.0013 [0.9659, 1.0380] | 1.0054 [0.9761, 1.0356] | 1.0969 [1.0565, 1.1388] | 1.0983 [1.0558, 1.1425] | 1.0241 [0.9933, 1.0559] | 1.0297 [0.9971, 1.0633] |
+| pdf42 | 31 | 1.0074 [0.9766, 1.0391] | 1.0125 [0.9880, 1.0376] | 1.2774 [1.2483, 1.3073] | 1.2869 [1.2437, 1.3315] | 1.0749 [1.0547, 1.0955] | 1.0883 [1.0624, 1.1148] |
+| ico | 31 | 1.0720 [1.0106, 1.1371] | 1.0002 [0.9765, 1.0244] | 1.0350 [0.9781, 1.0952] | 1.1095 [1.0537, 1.1683] | 1.1234 [1.1004, 1.1468] | 1.1236 [1.0946, 1.1533] |
+
+### Process and render measurements
+
+Cells give wall median/min/p95 ms, CPU median ms, work units per second and peak MiB. Units are operations for collections and MIME, packets for Small, scalars for pinyin, frames for strip, renders for PDF, queries for contains, unions for union, iterations for gzip and Unicode, full workloads for GFM and sync, and decodes for ICO. SHA-256 prefixes identify stdout.
+
+| Case | Old | New | Reference | SHA-256 |
+|---|---|---|---|---|
+| fifo | 11.664/8.193/20.211 · 9.603 · 1.715e+08 · 1.58 | 11.146/7.474/24.607 · 8.635 · 1.794e+08 · 1.59 | 7.388/5.152/10.538 · 4.966 · 2.707e+08 · 2.18 | 692b9b329d2d |
+| deque | 9.347/7.334/12.103 · 7.624 · 2.14e+08 · 1.58 | 9.889/6.829/11.797 · 7.615 · 2.022e+08 · 1.59 | 5.644/4.328/8.716 · 3.796 · 3.543e+08 · 2.18 | f718b13e4df7 |
+| map | 38.990/33.100/44.133 · 36.916 · 2.565e+07 · 1.71 | 39.568/35.300/45.348 · 37.306 · 2.527e+07 · 1.72 | 29.596/26.251/32.794 · 27.424 · 3.379e+07 · 2.27 | 03e6c57e6ab4 |
+| hot_hit | 19.868/13.708/22.688 · 18.214 · 1.007e+08 · 1.71 | 20.044/15.057/22.019 · 18.532 · 9.978e+07 · 1.71 | 22.479/15.716/24.978 · 20.897 · 8.897e+07 · 2.35 | 23564bbbf899 |
+| zipf_churn | 26.973/23.258/33.958 · 25.245 · 3.707e+07 · 1.64 | 27.066/22.812/32.742 · 25.221 · 3.695e+07 · 1.71 | 38.561/28.929/47.622 · 36.640 · 2.593e+07 · 2.40 | 728a85f39527 |
+| put_evict | 14.248/12.101/18.127 · 12.624 · 7.019e+07 · 1.63 | 13.932/11.986/18.138 · 12.433 · 7.178e+07 · 1.71 | 29.342/23.901/47.969 · 27.785 · 3.408e+07 · 2.51 | 4e7a19abb9f9 |
+| mime | 28.782/26.426/34.216 · 28.394 · 6.949e+06 · 1.85 | 28.544/26.311/35.873 · 28.158 · 7.007e+06 · 1.78 | 22.125/20.851/26.738 · 21.744 · 9.04e+06 · 2.05 | b8e823b81e6f |
+| zero | 32.403/24.762/44.123 · 31.856 · 6.172e+06 · 1.87 | 32.761/24.992/44.618 · 32.058 · 6.105e+06 · 1.76 | 25.650/21.146/32.864 · 25.069 · 7.797e+06 · 2.16 | b8e823b81e6f |
+| small | 17.458/12.666/26.336 · 15.731 · 2.933e+05 · 2.10 | 17.262/12.708/21.458 · 15.561 · 2.966e+05 · 2.11 | 17.242/12.338/20.905 · 15.777 · 2.969e+05 · 1.97 | f0a0d4a0923e |
+| primary | 91.154/81.441/135.030 · 89.612 · 1.931e+08 · 1.94 | 90.342/80.356/123.611 · 88.252 · 1.948e+08 · 1.81 | 82.918/76.991/99.497 · 81.064 · 2.123e+08 · 2.70 | f4b2d211cf23 |
+| primary_basic | 117.005/90.630/125.016 · 115.170 · 1.504e+08 · 1.88 | 116.755/81.972/142.098 · 115.065 · 1.507e+08 · 1.86 | 90.128/82.052/94.998 · 88.195 · 1.953e+08 · 2.69 | f4b2d211cf23 |
+| tone | 139.205/97.315/151.570 · 136.744 · 1.264e+08 · 1.89 | 138.674/102.010/149.786 · 137.810 · 1.269e+08 · 1.80 | 106.805/91.778/115.781 · 104.999 · 1.648e+08 · 2.62 | f91c30c3de01 |
+| all | 358.349/264.694/423.915 · 357.502 · 4.911e+07 · 1.84 | 338.853/268.418/419.118 · 336.047 · 5.194e+07 · 1.93 | 367.561/335.654/419.593 · 365.030 · 4.788e+07 · 2.72 | f5fbe59c910a |
+| all_basic | 407.490/315.767/504.252 · 383.078 · 4.319e+07 · 1.92 | 399.513/283.412/507.340 · 385.926 · 4.405e+07 · 1.94 | 380.914/330.717/445.431 · 372.609 · 4.62e+07 · 2.64 | f5fbe59c910a |
+| cold | 94.463/87.189/126.736 · 91.142 · 4234 · 2.76 | 94.456/74.378/130.477 · 89.607 · 4235 · 2.76 | 59.694/51.924/87.105 · 53.655 · 6701 · 3.46 | 65edbd3c40dc |
+| affine | 124.887/73.325/212.228 · 107.456 · 3203 · 2.77 | 135.956/73.230/211.376 · 105.646 · 2942 · 2.79 | 74.881/47.275/178.962 · 64.281 · 5342 · 3.46 | f7d67d3db637 |
+| moving | 185.090/150.337/242.312 · 170.688 · 2161 · 3.38 | 179.017/141.811/228.559 · 163.955 · 2234 · 3.43 | 123.823/99.717/200.136 · 114.366 · 3230 · 4.09 | 9e0b0ebb4c43 |
+| union | 191.569/151.514/233.065 · 187.018 · 522 · 4.94 | 188.325/150.889/229.125 · 182.567 · 531 · 4.86 | 244.741/227.564/336.838 · 241.129 · 408.6 · 4.99 | 13e68fc71e5d |
+| contains | 276.174/203.413/379.799 · 274.484 · 1.81e+07 · 4.38 | 258.612/195.830/422.317 · 257.025 · 1.933e+07 · 4.21 | 320.808/242.715/383.750 · 319.152 · 1.559e+07 · 3.68 | 0c0cecc5b918 |
+| flate | 11.010/9.177/13.106 · 8.684 · 908.3 · 5.79 | 10.333/9.410/12.783 · 8.818 · 967.8 · 5.87 | 17.899/16.452/19.647 · 15.925 · 558.7 · 6.34 | 6c4fcdae9eaa |
+| unicode | 58.103/51.598/75.845 · 57.712 · 1.033e+04 · 2.01 | 56.211/51.001/70.630 · 55.788 · 1.067e+04 · 2.04 | 120.777/105.491/149.004 · 120.166 · 4968 · 2.03 | 17629cc84a7c |
+| markdown | 24.635/22.407/30.749 · 21.222 · 40.59 · 18.57 | 24.195/21.901/29.999 · 21.341 · 41.33 · 18.38 | 30.768/28.900/38.705 · 28.211 · 32.5 · 24.06 | eb0ade9169df |
+| crdt | 165.218/140.728/280.592 · 164.519 · 6.053 · 8.11 | 165.760/139.798/228.758 · 163.212 · 6.033 · 8.10 | 2546.195/2057.677/3591.983 · 2544.024 · 0.3927 · 227.58 | 32c9ec4460bf |
+| pdf4 | 0.594/0.560/0.743 · 12.629 · 1684 · 4.45 | 0.595/0.552/0.834 · 12.545 · 1680 · 4.38 | 0.454/0.402/0.685 · 11.313 · 2203 · 6.71 | 8d1cbd1ae658 |
+| pdf7 | 9.835/8.606/12.853 · 66.177 · 101.7 · 7.43 | 9.685/8.667/12.664 · 64.504 · 103.3 · 7.32 | 6.729/5.882/8.480 · 46.508 · 148.6 · 7.83 | 4c60053e0bf8 |
+| pdf32 | 5.324/4.373/6.140 · 51.346 · 187.8 · 11.37 | 5.393/4.379/6.152 · 51.485 · 185.4 · 11.23 | 5.635/4.592/7.038 · 52.623 · 177.5 · 12.44 | 8a4836e0f56a |
+| pdf42 | 5.842/4.435/6.271 · 68.224 · 171.2 · 11.96 | 5.840/4.458/6.560 · 68.622 · 171.2 · 12.06 | 7.498/5.799/7.961 · 73.767 · 133.4 · 13.93 | 58d45acec121 |
+| ico | 24.312/16.080/36.929 · 20.681 · 9.872e+04 · 1.84 | 23.853/16.157/29.922 · 21.432 · 1.006e+05 · 1.76 | 26.158/19.324/37.958 · 23.654 · 9.175e+04 · 2.73 | 1c36e9d46fe4 |
+
+### Dynamic instructions and release sizes
+
+Cachegrind 3.24 instruction references for one full invocation, including process startup. Small path-dependent differences can occur even for identical binaries. ELF and Wasm32 sizes are uncompressed decimal KB. The final column compares ELF SHA-256.
+
+| Case | Instructions old → new (change) | ELF old → new | Wasm old → new | Same ELF |
+|---|---|---|---|---|
+| fifo | 101,230,754 → 101,230,754 (+0.0000%) | 39.928 → 39.928 (+0.000%) | 13.887 → 13.823 (-0.461%) | yes |
+| deque | 103,194,674 → 103,194,674 (+0.0000%) | 39.928 → 39.928 (+0.000%) | 13.887 → 13.823 (-0.461%) | yes |
+| map | 511,378,259 → 511,378,259 (+0.0000%) | 39.928 → 39.928 (+0.000%) | 13.887 → 13.823 (-0.461%) | yes |
+| hot_hit | 217,986,753 → 217,986,753 (+0.0000%) | 39.048 → 39.048 (+0.000%) | 14.664 → 14.616 (-0.327%) | yes |
+| zipf_churn | 241,334,328 → 241,334,328 (+0.0000%) | 39.048 → 39.048 (+0.000%) | 14.664 → 14.616 (-0.327%) | yes |
+| put_evict | 208,406,109 → 208,406,109 (+0.0000%) | 39.048 → 39.048 (+0.000%) | 14.664 → 14.616 (-0.327%) | yes |
+| mime | 391,097,054 → 388,017,054 (-0.7875%) | 171.608 → 167.512 (-2.387%) | 76.026 → 75.540 (-0.639%) | no |
+| zero | 346,477,054 → 343,397,054 (-0.8889%) | 171.608 → 167.512 (-2.387%) | 76.015 → 75.529 (-0.639%) | no |
+| small | 197,889,410 → 197,889,410 (+0.0000%) | 267.680 → 267.680 (+0.000%) | 192.669 → 192.593 (-0.039%) | yes |
+| primary | 1,685,267,571 → 1,685,267,571 (+0.0000%) | 497.472 → 497.472 (+0.000%) | 199.922 → 199.878 (-0.022%) | yes |
+| primary_basic | 1,595,492,599 → 1,595,492,599 (+0.0000%) | 497.472 → 497.472 (+0.000%) | 199.922 → 199.878 (-0.022%) | yes |
+| tone | 1,791,047,747 → 1,791,047,747 (+0.0000%) | 414.608 → 414.608 (+0.000%) | 186.175 → 186.131 (-0.024%) | yes |
+| all | 5,234,642,677 → 5,234,642,677 (+0.0000%) | 497.472 → 497.472 (+0.000%) | 199.922 → 199.878 (-0.022%) | yes |
+| all_basic | 5,127,268,397 → 5,127,268,397 (+0.0000%) | 497.472 → 497.472 (+0.000%) | 199.922 → 199.878 (-0.022%) | yes |
+| cold | 1,099,202,263 → 1,099,202,263 (+0.0000%) | 320.784 → 320.784 (+0.000%) | 156.706 → 156.460 (-0.157%) | no |
+| affine | 1,312,619,103 → 1,312,619,103 (+0.0000%) | 320.784 → 320.784 (+0.000%) | 156.706 → 156.460 (-0.157%) | no |
+| moving | 2,303,282,771 → 2,303,282,771 (+0.0000%) | 320.968 → 320.968 (+0.000%) | 157.062 → 156.816 (-0.157%) | no |
+| union | 1,869,638,089 → 1,869,638,089 (+0.0000%) | 88.472 → 88.472 (+0.000%) | 38.601 → 38.445 (-0.404%) | yes |
+| contains | 1,802,802,706 → 1,802,802,706 (+0.0000%) | 88.472 → 88.472 (+0.000%) | 38.601 → 38.445 (-0.404%) | yes |
+| flate | 87,197,936 → 87,197,936 (+0.0000%) | 153.232 → 153.232 (+0.000%) | 65.059 → 64.981 (-0.120%) | yes |
+| unicode | 1,144,796,154 → 1,144,796,154 (+0.0000%) | 124.032 → 124.032 (+0.000%) | 65.363 → 65.319 (-0.067%) | yes |
+| markdown | 200,310,425 → 199,982,445 (-0.1637%) | 816.112 → 816.112 (+0.000%) | 240.321 → 239.901 (-0.175%) | no |
+| crdt | 693,889,866 → 693,813,647 (-0.0110%) | 225.080 → 225.080 (+0.000%) | 117.216 → 116.448 (-0.655%) | yes |
+| pdf4 | 201,367,173 → 201,353,960 (-0.0066%) | 3192.920 → 3181.400 (-0.361%) | 2111.536 → 2105.876 (-0.268%) | no |
+| pdf7 | 770,648,940 → 770,636,027 (-0.0017%) | 3192.920 → 3181.400 (-0.361%) | 2111.536 → 2105.876 (-0.268%) | no |
+| pdf32 | 641,460,841 → 641,448,852 (-0.0019%) | 3192.920 → 3181.400 (-0.361%) | 2111.536 → 2105.876 (-0.268%) | no |
+| pdf42 | 888,552,837 → 888,540,404 (-0.0014%) | 3192.920 → 3181.400 (-0.361%) | 2111.536 → 2105.876 (-0.268%) | no |
+| ico | 269,122,723 → 269,122,723 (+0.0000%) | 195.960 → 195.960 (+0.000%) | 129.754 → 129.653 (-0.078%) | yes |
+
+### Pinyin extension reachability
+
+Each scratch driver references one lookup API directly. Search each file for the 755 aligned 64-byte blocks of `pinyin_ext.bin` with at least 20 distinct bytes. Counts are identical on both compilers and targets. Merely setting the benchmark selector to a constant while retaining both call sites still linked all 755 blocks in both Wasm basic variants. The single-API probes remove unreachable calls at source level.
+
+| Probe | ELF KB old → new | Wasm KB old → new | Hits |
+|---|---|---|---|
+| primary | 235.904 → 235.904 | 127.513 → 127.469 | 755 |
+| primary_basic | 173.792 → 173.792 | 70.624 → 70.580 | 0 |
+| all | 414.456 → 414.456 | 185.620 → 185.576 | 755 |
+| all_basic | 352.376 → 352.376 | 128.297 → 128.253 | 0 |
+
+### Where ordered collections spend time
+
+SIGPROF requested a 1 ms interval, pooling the two identical FIFO driver executables. Counts are exclusive, including startup and unassigned samples. FIFO and deque each ran 2,200 processes, map 220. Short processes can undersample startup and the last timer interval.
+
+- FIFO (1,198 samples) spent 43.5% in push and 39.2% in pop, with 7.3% in option unwrap.
+- Deque (1,927) spent 21.8% in push_front, 20.0% in push_back, 19.9% in pop_back and 17.8% in pop_front, plus 9.7% in option unwrap.
+- BoundedFifoMap (1,672) spent 15.1% in find_node, 11.5% in remove_slot_by_idx, 10.0% in write, 9.6% in alloc_node and 9.0% in insert_slot. Measure slot maintenance separately from ring operations. All three LRU workloads still lead Rust on both clocks.
+
+### MIME ownership and parsing controls
+
+Use the pinned compiler and zero-copy hash for 1,000 headers ×200. All controls and Rust mime 0.3.18 produced `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6`. A prepares 1,000 values once before the loop, then consumes essence and charset. B constructs a fresh value and parameter array by template index, including 40,000 value slices and 80,000 empty arrays. C parses and consumes. R runs the original Rust driver. Process costs include setup, so A includes one preparation pass.
+
+For an additive breakdown use arithmetic means of paired times. **C − R = (A − R) + (B − A) + (C − B)**. Consumption alone took 18.19 ms wall. Its difference against the complete Rust path is negative. Construction cost 6.80 ms and parsing above template construction cost 8.58 ms. The latter includes validation, dispatch and result handling. These are incremental driver costs, not exclusive function timings. Time intervals are two-sided 95% paired Student t, share intervals use 5,000 paired bootstrap resamples of the 61 rounds.
+
+| Clock | Control or difference | Mean ms [95% CI] | Share of C − R [95% CI] |
+|---|---|---|---|
+| wall | A | 18.189 [17.127, 19.251] | — |
+| wall | B | 24.985 [23.928, 26.042] | — |
+| wall | C | 33.568 [32.048, 35.089] | — |
+| wall | R | 26.601 [25.707, 27.495] | — |
+| wall | C − R | 6.967 [5.946, 7.988] | — |
+| wall | A − R | -8.412 [-9.597, -7.227] | -120.7% [-146.7, -97.6] |
+| wall | B − A | 6.796 [6.054, 7.538] | 97.5% [83.0, 114.9] |
+| wall | C − B | 8.583 [7.305, 9.861] | 123.2% [109.0, 137.5] |
+| wall | B − E | 1.126 [0.258, 1.993] | 16.2% [4.5, 30.4] |
+| wall | B − D (101 pairs) | 0.372 [-0.647, 1.390] | 5.3% of main gap |
+| CPU | A | 17.060 [16.470, 17.651] | — |
+| CPU | B | 23.746 [23.068, 24.424] | — |
+| CPU | C | 31.653 [30.703, 32.602] | — |
+| CPU | R | 25.268 [24.661, 25.875] | — |
+| CPU | C − R | 6.384 [5.706, 7.063] | — |
+| CPU | A − R | -8.208 [-8.935, -7.481] | -128.6% [-147.2, -112.5] |
+| CPU | B − A | 6.686 [6.194, 7.177] | 104.7% [94.7, 116.6] |
+| CPU | C − B | 7.907 [7.135, 8.678] | 123.8% [114.1, 134.1] |
+| CPU | B − E | 1.250 [0.738, 1.762] | 19.6% [12.1, 29.0] |
+| CPU | B − D (101 pairs) | 0.370 [-0.386, 1.125] | 5.8% of main gap |
+
+E reuses complete prepared values only for the four parameterless templates. B − E includes bypassed construction and different branching. D instead constructs every value and substitutes one read-only shared empty array for the 80,000 fresh empty arrays, in a separate 101-pair B/D run. Its interval crosses zero on both clocks. This control cannot justify sharing mutable arrays in the public parser. The B − D share uses the main batch gap for scale only. Both controls overlap B − A.
+
+### Coverage checks on the pinned compiler
+
+One warmup and five rotating rounds on CPU 6, with the repository drivers.
+
+- highlight 0.3.0 `--extra` covers GraphQL, LaTeX, Typst, Lua, Zig, Elixir, Dart, Scala, R, Mermaid and INI. Standalone wall median/min/p95 50.195/42.792/52.450 ms at 75.94 MB/s, peak 1.80 MiB, stdout `398783fd0c304c32`. The nine-language Prism comparison does not establish a ratio for these eleven.
+- fts 0.2.0 indexed 10,000 documents and ran 30 or 600 queries. Pion tokenized raw text, SQLite FTS5 ingested prepared tokens. For 30 queries Pion/C/Python medians were 17.700/47.420/76.747 ms (C/Pion 2.68×, stdout `1d044d63afdb2ecb`). For 600 they were 53.048/431.853/448.303 ms (8.14×, `742eb42a94d684ec`). The [150,000-document comparison](#fts-v020-默认路径) measures two Pion versions.
