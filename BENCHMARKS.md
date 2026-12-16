@@ -9316,6 +9316,25 @@ Two 11-pair screens left Folio 0.1.8 and sparse_strip 0.1.7 unchanged. Row bucke
 
 In five-round checks with matching output, Vello/Pion median wall ratios were 0.610× cold, 0.600× affine, 0.675× moving and 0.673× long4098 with admission disabled. Static replay and mixed scenes are separate. The single-line SIMD kernel accounted for 22.1–40.5% of the four miss profiles.
 
+### Folio 0.1.9 — direct rectangle fills
+
+[Native render 020](packages/folio/bench/reports/native-render-020.md) compares `3f84d02d` (C) with `d8d50f82` (B) and Hayro 0.9 O3 (H) on Pion `7174faf9`. The optional sink avoids building rectangle path arrays. On #4, steady median fell from 1.0386 to 0.9027 ms (−13.09%) and four-render managed allocation from 1,586,584 to 665,144 bytes (−58.1%). #7 remained unresolved against B. Both still trail Hayro. #32 led by point estimate, #42 also by its steady lower bound.
+
+Each cell is the 31-pair geometric mean with one-sided LB95 in parentheses. The report gives two-sided intervals, absolute times, all 77 guards, equal-output profiles and instructions.
+
+| Case | Engines | First | Steady | Process CPU | Wall |
+|---|---|---:|---:|---:|---:|
+| 4 | B/C | 1.0994 (0.9746) | 1.1049 (1.0291) | 1.0768 (1.0353) | 1.0789 (1.0025) |
+| 4 | H/C | 0.9374 (0.8448) | 0.8177 (0.7740) | 0.8968 (0.8643) | 0.8907 (0.8353) |
+| 7 | B/C | 1.0110 (0.9370) | 0.9794 (0.9136) | 1.0002 (0.9885) | 0.9840 (0.9261) |
+| 7 | H/C | 0.7010 (0.6393) | 0.6544 (0.6194) | 0.6949 (0.6839) | 0.6860 (0.6506) |
+| 32 | B/C | 0.9391 (0.8394) | 0.9595 (0.9013) | 0.9955 (0.9827) | 0.9575 (0.8988) |
+| 32 | H/C | 1.5146 (1.3636) | 1.0652 (0.9664) | 1.0439 (1.0263) | 1.0518 (0.9623) |
+| 42 | B/C | 1.0482 (1.0086) | 0.9848 (0.9495) | 1.0092 (0.9950) | 1.0053 (0.9760) |
+| 42 | H/C | 1.0773 (1.0292) | 1.3676 (1.3050) | 1.2200 (1.1991) | 1.2327 (1.1836) |
+
+All 77 complete records matched B. Unchanged sparse_strip 0.1.7 still trailed Vello CPU 0.3.0 in cold, affine, moving and long4098 Off. Vello/Pion CPU ratios were 0.6368, 0.6498, 0.6819 and 0.7153 respectively. The #72 CPU slowdown in two runs did not recur in two more checks. No changes to line batching, row bucketing or image sampling were made.
+
 ## Folio rendering 0.1.7 and sparse strip 0.1.6
 
 [Measurements, controls and all 77 checksums](packages/folio/bench/reports/native-render-017.md)
