@@ -3326,6 +3326,105 @@ Because short batch runs (20–85 ms) include fixed process start-up, file I/O, 
 
 ### mime
 
+#### v0.2.4 Media type parsing and separate hash control
+
+Pion `eddb5a0e`, source `732d1600` vs baseline `372ee05c`, release builds on a shared Ryzen 7 PRO 8845HS (Linux x86-64). The parser selects candidate subtypes by byte, then validates the full spelling and delimiter. It skips unnecessary whitespace scans, directly builds single-parameter arrays, and shares exact IANA charset and RFC 3676 spellings. Accessors dispatch on major length and reuse ASCII case comparison. Each parse still returns a fresh mutable array.
+
+The original driver is unchanged. To reproduce the diagnostic, run `python3 packages/mime/zero_copy_bench.py "$scratch/control"` with an existing scratch parent outside the repository, then build that directory with `pionc build --release`. Only the Pion driver's hash input changes from a copied Bytes buffer to `String.code_unit_at`. Length and each unsigned UTF-8 byte enter the same modulo recurrence. Rust 1.100.0 (`mime` 0.3.18, `infer` 0.16.0) borrows bytes via `as_bytes()` and Go 1.27.0 indexes strings directly. Both tables reuse those same runs. The original Rust driver has no mixed-header, QP or multipart mode and Go has no equivalent sniff mode. QP never calls the string hash. Rust can borrow the essence and parameters from input while Pion materializes an owned result. The control still includes digest arithmetic, lookups, process startup and input handling.
+
+One warmup then 201 rounds of headers_mt, 81 each of headers_full, sniff and qp, and 41 of multipart under `flock ~/.cache/shelf/.bench-cpu.lock` and `taskset -c 6`. A scratch copy of `scripts/bench_compare.py` added child CPU time (wait4 user + system) and stored each full stdout SHA-256. The first implementation rotated every round. All digests matched within workloads across both drivers and all languages. The ASCII headers_mt corpus has 1,000 lines drawn from ten templates, iterated 200 times. Its checksum was 569648993 (stdout SHA-256 `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6`). The mixed headers include decoded non-ASCII strings. A separate seven-string probe including empty, combining, CJK and four-byte UTF-8 agreed across both Pion hashes, Go, Rust and a byte reference.
+
+Ratios are paired geometric means of row time divided by 0.2.4 time under the indicated driver. Percentages are (ratio − 1) × 100. Brackets show two-sided 95% Student t intervals on log ratios, LB the one-sided 95% lower bound. Above 1 favors 0.2.4. Rates use wall medians in ns/op or decimal MB/s for qp and multipart. RSS is peak MiB. Shared-host scheduling particularly affects wall p95.
+
+##### Original driver
+
+| Workload | Build | Wall med / min / p95 ms | CPU med ms | Rate | RSS MiB | Wall ratio | CPU ratio |
+|---|---|---:|---:|---:|---:|---:|---:|
+| headers_mt | 0.2.4 | 44.182 / 26.642 / 83.655 | 38.868 | 220.91 | 1.87 | — | — |
+| headers_mt | 0.2.3 | 45.516 / 27.451 / 88.027 | 40.063 | 227.58 | 1.87 | 1.0180× (+1.80%) [0.9866, 1.0505] LB 0.9916 | 1.0276× (+2.76%) [1.0149, 1.0404] LB 1.0170 |
+| headers_mt | Rust | 31.019 / 21.353 / 62.644 | 26.827 | 155.10 | 2.22 | 0.7067× (-29.33%) [0.6780, 0.7367] LB 0.6826 | 0.6999× (-30.01%) [0.6901, 0.7099] LB 0.6917 |
+| headers_mt | Go | 85.480 / 48.421 / 162.614 | 77.453 | 427.40 | 12.47 | 1.8953× (+89.53%) [1.8299, 1.9631] LB 1.8403 | 1.9964× (+99.64%) [1.9639, 2.0294] LB 1.9691 |
+| headers_full | 0.2.4 | 149.585 / 104.844 / 281.535 | 116.118 | 747.92 | 2.00 | — | — |
+| headers_full | 0.2.3 | 145.027 / 100.109 / 299.568 | 116.191 | 725.13 | 2.00 | 1.0041× (+0.41%) [0.9393, 1.0733] LB 0.9497 | 0.9975× (-0.25%) [0.9866, 1.0086] LB 0.9884 |
+| headers_full | Go | 209.066 / 137.079 / 327.922 | 163.556 | 1045.33 | 11.31 | 1.3157× (+31.57%) [1.2370, 1.3995] LB 1.2496 | 1.4036× (+40.36%) [1.3766, 1.4311] LB 1.3809 |
+| sniff | 0.2.4 | 21.869 / 11.789 / 57.428 | 10.859 | 218.69 | 1.80 | — | — |
+| sniff | 0.2.3 | 22.141 / 12.216 / 52.928 | 10.890 | 221.41 | 1.80 | 0.9695× (-3.05%) [0.8732, 1.0764] LB 0.8883 | 1.0090× (+0.90%) [0.9951, 1.0232] LB 0.9974 |
+| sniff | Rust | 31.258 / 17.040 / 82.650 | 16.289 | 312.58 | 2.23 | 1.4241× (+42.41%) [1.2444, 1.6299] LB 1.2722 | 1.5076× (+50.76%) [1.4916, 1.5239] LB 1.4942 |
+| qp | 0.2.4 | 91.048 / 66.968 / 169.983 | 76.281 | 184.27 | 47.95 | — | — |
+| qp | 0.2.3 | 94.621 / 61.542 / 190.423 | 76.627 | 177.31 | 47.79 | 1.0431× (+4.31%) [0.9831, 1.1069] LB 0.9927 | 1.0010× (+0.10%) [0.9843, 1.0180] LB 0.9870 |
+| qp | Go | 139.254 / 95.477 / 230.910 | 119.609 | 120.48 | 56.49 | 1.4697× (+46.97%) [1.3969, 1.5462] LB 1.4086 | 1.5642× (+56.42%) [1.5352, 1.5939] LB 1.5399 |
+| multipart | 0.2.4 | 72.858 / 59.981 / 97.120 | 66.174 | 719.95 | 56.66 | — | — |
+| multipart | 0.2.3 | 77.230 / 53.693 / 104.173 | 69.295 | 679.19 | 56.66 | 1.0368× (+3.68%) [0.9834, 1.0931] LB 0.9921 | 1.0225× (+2.25%) [0.9941, 1.0517] LB 0.9988 |
+| multipart | Go | 127.420 / 94.667 / 157.210 | 119.612 | 411.66 | 118.77 | 1.6930× (+69.30%) [1.6249, 1.7640] LB 1.6361 | 1.7649× (+76.49%) [1.7175, 1.8137] LB 1.7254 |
+
+##### Zero-copy hash diagnostic
+
+| Workload | Build | Wall med / min / p95 ms | CPU med ms | Rate | RSS MiB | Wall ratio | CPU ratio |
+|---|---|---:|---:|---:|---:|---:|---:|
+| headers_mt | 0.2.4 | 39.881 / 24.590 / 82.043 | 34.926 | 199.41 | 1.87 | — | — |
+| headers_mt | 0.2.3 | 41.453 / 25.811 / 96.939 | 36.943 | 207.27 | 1.87 | 1.0613× (+6.13%) [1.0202, 1.1040] LB 1.0267 | 1.0566× (+5.66%) [1.0433, 1.0700] LB 1.0455 |
+| headers_mt | Rust | 31.019 / 21.353 / 62.644 | 26.827 | 155.10 | 2.22 | 0.7755× (-22.45%) [0.7454, 0.8068] LB 0.7502 | 0.7758× (-22.42%) [0.7676, 0.7841] LB 0.7689 |
+| headers_mt | Go | 85.480 / 48.421 / 162.614 | 77.453 | 427.40 | 12.47 | 2.0797× (+107.97%) [1.9923, 2.1711] LB 2.0062 | 2.2128× (+121.28%) [2.1811, 2.2450] LB 2.1862 |
+| headers_full | 0.2.4 | 141.132 / 94.954 / 268.030 | 110.966 | 705.66 | 2.00 | — | — |
+| headers_full | 0.2.3 | 148.024 / 103.095 / 285.052 | 112.315 | 740.12 | 2.00 | 1.0933× (+9.33%) [1.0250, 1.1661] LB 1.0359 | 1.0094× (+0.94%) [1.0008, 1.0181] LB 1.0022 |
+| headers_full | Go | 209.066 / 137.079 / 327.922 | 163.556 | 1045.33 | 11.31 | 1.4025× (+40.25%) [1.3166, 1.4939] LB 1.3303 | 1.4590× (+45.90%) [1.4338, 1.4847] LB 1.4379 |
+| sniff | 0.2.4 | 20.687 / 10.683 / 55.883 | 9.807 | 206.87 | 1.80 | — | — |
+| sniff | 0.2.3 | 19.512 / 11.323 / 48.059 | 9.884 | 195.12 | 1.80 | 1.0156× (+1.56%) [0.9354, 1.1027] LB 0.9481 | 1.0069× (+0.69%) [0.9959, 1.0180] LB 0.9977 |
+| sniff | Rust | 31.258 / 17.040 / 82.650 | 16.289 | 312.58 | 2.23 | 1.6102× (+61.02%) [1.4748, 1.7581] LB 1.4961 | 1.6634× (+66.34%) [1.6469, 1.6801] LB 1.6496 |
+| multipart | 0.2.4 | 76.461 / 54.944 / 97.528 | 66.371 | 686.02 | 56.66 | — | — |
+| multipart | 0.2.3 | 75.658 / 54.882 / 100.744 | 67.171 | 693.30 | 56.66 | 1.0123× (+1.23%) [0.9563, 1.0716] LB 0.9654 | 1.0107× (+1.07%) [0.9727, 1.0502] LB 0.9790 |
+| multipart | Go | 127.420 / 94.667 / 157.210 | 119.612 | 411.66 | 118.77 | 1.6729× (+67.29%) [1.5977, 1.7517] LB 1.6100 | 1.7759× (+77.59%) [1.7207, 1.8329] LB 1.7298 |
+
+##### Paired headers_mt checks
+
+The original-driver wall interval crossed 1, so a separate fixed 401-round Pion-only replication used the same two drivers, core and rotation. All rounds are retained. The first two rows isolate hash consumption within a version. The replication compares versions within a driver. Each ratio is first time divided by second time.
+
+| Comparison | Wall medians ms | CPU medians ms | Wall ratio | CPU ratio |
+|---|---:|---:|---:|---:|
+| 0.2.3 original / direct | 45.516 / 41.453 | 40.063 / 36.943 | 1.0526× (+5.26%) [1.0087, 1.0984] LB 1.0157 | 1.0780× (+7.80%) [1.0640, 1.0921] LB 1.0663 |
+| 0.2.4 original / direct | 44.182 / 39.881 | 38.868 / 34.926 | 1.0973× (+9.73%) [1.0522, 1.1444] LB 1.0594 | 1.1084× (+10.84%) [1.0928, 1.1241] LB 1.0953 |
+| Original 0.2.3 / 0.2.4 | 47.233 / 46.346 | 40.518 / 39.298 | 1.0287× (+2.87%) [0.9995, 1.0588] LB 1.0042 | 1.0355× (+3.55%) [1.0249, 1.0463] LB 1.0266 |
+| Direct 0.2.3 / 0.2.4 | 43.883 / 41.346 | 37.306 / 35.426 | 1.0470× (+4.70%) [1.0211, 1.0736] LB 1.0253 | 1.0414× (+4.14%) [1.0327, 1.0502] LB 1.0341 |
+| Original pooled 602, 0.2.3 / 0.2.4 | 46.201 / 45.297 | 40.371 / 39.166 | 1.0251× (+2.51%) [1.0030, 1.0478] LB 1.0065 | 1.0329× (+3.29%) [1.0246, 1.0412] LB 1.0259 |
+| Direct pooled 602, 0.2.3 / 0.2.4 | 43.100 / 40.619 | 37.183 / 35.319 | 1.0518× (+5.18%) [1.0297, 1.0743] LB 1.0332 | 1.0465× (+4.65%) [1.0392, 1.0538] LB 1.0403 |
+
+The 602-round rows combine paired log ratios from both runs as a descriptive summary. Original-driver wall evidence is weaker than CPU evidence. Neither run individually excludes 1 at two-sided 95% for original wall time, though the replication's one-sided lower bound exceeds 1. Direct-hash gains survive both clocks in both runs. Rust still leads on headers_mt, while Pion leads Go. Mixed headers improve on the direct driver. The original mixed-header CPU estimate slightly favors 0.2.3. Its interval and the sniff, QP and multipart intervals include parity, so small regressions remain possible. The original sniff wall estimate favors 0.2.3 despite a lower median for 0.2.4. The Pion release benchmark executable grew from 161,488 to 163,536 bytes (+1.27%).
+
+##### Allocation and CPU profiles
+
+Separate whole-program `--profile=alloc,rc` runs count managed bytes and non-atomic RC operations. Nine separate `--profile=cpu` runs per cell give pooled SIGPROF self samples. Short sniff runs yield too few samples to infer a hotspot ranking. Timing tables use only uninstrumented binaries.
+
+The original hash accounts for 280,000 copies (18.40 MB) on headers_mt. Removing those copies leaves digest arithmetic. The 80,000 baseline value slices are four values repeated 20,000 times apiece across the ten templates. Reusing exact `iso-8859-1` and `flowed` literals saves 40,000 strings (1.76 MB), leaving version and boundary values as owned slices. Single-parameter arrays save 0.64 MB. On the direct driver the parser changes save 40,000 allocations (8.32%) and 2.40 MB (8.13%). The 200,000 MediaType objects and 200,000 mutable arrays still cost 9.60 and 15.04 MB respectively, together 90.89% of direct managed bytes. Other rows include runtime initialization, arguments and input setup. The driver's World is outside the library. Mixed-header RC traffic increases with the deferred array on multi-parameter inputs even as total allocation falls.
+
+| headers_mt, count / bytes | 0.2.3 original | 0.2.3 direct | 0.2.4 original | 0.2.4 direct |
+|---|---:|---:|---:|---:|
+| hash_str Bytes | 280,000 / 18,400,000 | 0 / 0 | 280,000 / 18,400,000 | 0 / 0 |
+| media_tail Array | 140,000 / 9,920,000 | 140,000 / 9,920,000 | 140,000 / 9,920,000 | 140,000 / 9,920,000 |
+| media_params Array | 60,000 / 5,760,000 | 60,000 / 5,760,000 | 60,000 / 5,120,000 | 60,000 / 5,120,000 |
+| media_params String | 80,000 / 4,160,000 | 80,000 / 4,160,000 | 40,000 / 2,400,000 | 40,000 / 2,400,000 |
+| split_lines String | 1,000 / 67,200 | 1,000 / 67,200 | 1,000 / 67,200 | 1,000 / 67,200 |
+| Other String | 5 / 304 | 5 / 304 | 5 / 304 | 5 / 304 |
+| Other Bytes | 1 / 48 | 1 / 48 | 1 / 48 | 1 / 48 |
+| Other Array | 22 / 1,456 | 22 / 1,456 | 22 / 1,456 | 22 / 1,456 |
+| MediaType | 200,000 / 9,600,000 | 200,000 / 9,600,000 | 200,000 / 9,600,000 | 200,000 / 9,600,000 |
+| Other Enum | 1 / 40 | 1 / 40 | 1 / 40 | 1 / 40 |
+| Other World | 1 / 40 | 1 / 40 | 1 / 40 | 1 / 40 |
+
+| Workload | Version / hash | Allocations / bytes | RC inc / dec | SIGPROF hash_str / total | Largest other self samples |
+|---|---|---:|---:|---:|---|
+| headers_mt | 0.2.3 original | 761,030 / 47,909,088 | 300,003 / 1,061,022 | 25 / 50 | pion_alloc_uninit 4, media_params 4, pion_rc_dec 3, parse_media_type 2 |
+| headers_mt | 0.2.3 direct | 481,030 / 29,509,088 | 300,003 / 781,022 | 16 / 43 | media_params 4, bench_headers_mt 4, [external] 3, media_key 2 |
+| headers_mt | 0.2.4 original | 721,030 / 45,509,088 | 300,003 / 1,021,022 | 22 / 71 | pion_rc_dec 7, pion_alloc_uninit 6, media_params 6, pion_rc_mask 5 |
+| headers_mt | 0.2.4 direct | 441,030 / 27,109,088 | 300,003 / 741,022 | 23 / 69 | media_params 9, pion_rc_dec 8, bench_headers_mt 6, pion_destroy 4 |
+| headers_full | 0.2.3 original | 2,603,032 / 161,275,616 | 1,100,003 / 3,703,024 | 32 / 144 | pion_alloc_uninit 16, pion_destroy 10, [external] 8, parse_params_block 8 |
+| headers_full | 0.2.3 direct | 2,343,032 / 143,355,616 | 1,100,003 / 3,443,024 | 30 / 139 | pion_alloc_uninit 14, decode_rfc2047 13, parse_params_block 11, pion_destroy 8 |
+| headers_full | 0.2.4 original | 2,583,032 / 159,035,616 | 1,160,003 / 3,743,024 | 27 / 244 | pion_alloc_uninit 27, pion_rc_dec 20, pion_destroy 15, parse_params_fast 15 |
+| headers_full | 0.2.4 direct | 2,323,032 / 141,115,616 | 1,160,003 / 3,483,024 | 38 / 291 | pion_destroy 23, pion_alloc_uninit 21, parse_params_block 21, [external] 16 |
+| sniff | 0.2.3 original | 235,130 / 14,171,160 | 100,003 / 335,122 | 2 / 3 | pion_bytes_from_ptr 1 |
+| sniff | 0.2.3 direct | 135,130 / 7,611,160 | 100,003 / 235,122 | 3 / 5 | pion_destroy 1, pion_rc_dec 1 |
+| sniff | 0.2.4 original | 235,130 / 14,171,160 | 100,003 / 335,122 | 6 / 11 | pion_rc_dec 2, pion_bytes_alloc_uninit 1, sniff_mime 1, pion_alloc_uninit 1 |
+| sniff | 0.2.4 direct | 135,130 / 7,611,160 | 100,003 / 235,122 | 3 / 9 | pion_alloc_uninit 2, match_ascii_at 2, pion_bytes_from_ptr 1, pion_bytes_alloc_uninit 1 |
+
 #### v0.2.3 Media type parsing and accessors
 
 Source `07e1b9ff` vs `3bb26f8b`, both built with Pion `eddb5a0e` in release mode. Linux x86-64 on a shared Ryzen 7 PRO 8845HS, pinned to CPU 6 under `flock ~/.cache/shelf/.bench-cpu.lock`. Go 1.27.0 stdlib, Rust 1.100.0 release with `mime` 0.3.18, `infer` 0.16.0 (sniff) and 0.22.0 (sniff_type).
