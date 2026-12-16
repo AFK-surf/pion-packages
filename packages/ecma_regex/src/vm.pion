@@ -1,0 +1,763 @@
+///| Non-recursive explicit-stack backtracking VM for `packages/ecma_regex`.
+///| Supports Latin-1 (`Bytes`) and UTF-16 (`Array[Int]`, both BMP and surrogate-pair
+///| Unicode modes), deterministic step fuel, stack limits, and interrupt callbacks.
+///| Semantics follow ECMA-262 and QuickJS libregexp (MIT License, Copyright (c) 2017-2018 Fabrice Bellard).
+
+let STATE_SPLIT : Int = 0
+let STATE_LOOKAHEAD : Int = 1
+let STATE_NEGATIVE_LOOKAHEAD : Int = 2
+
+let POLL_INTERVAL : Int = 1024
+
+///| Read code point at `cpos` and return `(cp, next_cpos)`.
+fn vm_get_char(
+  cbuf_type : Int,
+  latin1 : Bytes,
+  utf16 : Array[Int],
+  cpos : Int,
+  clen : Int,
+) -> (Int, Int) {
+  if cbuf_type == 0 {
+    return (latin1[cpos].to_int(), cpos + 1)
+  }
+  let c = utf16[cpos]
+  let np = cpos + 1
+  if cbuf_type == 2 && is_hi_surrogate(c) && np < clen {
+    let c2 = utf16[np]
+    if is_lo_surrogate(c2) {
+      return (combine_surrogates(c, c2), np + 1)
+    }
+  }
+  (c, np)
+}
+
+///| Peek code point at `cpos` without advancing.
+fn vm_peek_char(
+  cbuf_type : Int,
+  latin1 : Bytes,
+  utf16 : Array[Int],
+  cpos : Int,
+  clen : Int,
+) -> Int {
+  if cbuf_type == 0 {
+    return latin1[cpos].to_int()
+  }
+  let c = utf16[cpos]
+  if cbuf_type == 2 && is_hi_surrogate(c) && cpos + 1 < clen {
+    let c2 = utf16[cpos + 1]
+    if is_lo_surrogate(c2) {
+      return combine_surrogates(c, c2)
+    }
+  }
+  c
+}
+
+///| Peek previous code point before `cpos` without moving `cpos`.
+fn vm_peek_prev_char(
+  cbuf_type : Int,
+  latin1 : Bytes,
+  utf16 : Array[Int],
+  cpos : Int,
+) -> Int {
+  if cbuf_type == 0 {
+    return latin1[cpos - 1].to_int()
+  }
+  let p = cpos - 1
+  let c = utf16[p]
+  if cbuf_type == 2 && is_lo_surrogate(c) && p > 0 {
+    let c0 = utf16[p - 1]
+    if is_hi_surrogate(c0) {
+      return combine_surrogates(c0, c)
+    }
+  }
+  c
+}
+
+///| Read previous code point before `cpos` and return `(cp, prev_cpos)`.
+fn vm_get_prev_char(
+  cbuf_type : Int,
+  latin1 : Bytes,
+  utf16 : Array[Int],
+  cpos : Int,
+) -> (Int, Int) {
+  if cbuf_type == 0 {
+    let p = cpos - 1
+    return (latin1[p].to_int(), p)
+  }
+  let p = cpos - 1
+  let c = utf16[p]
+  if cbuf_type == 2 && is_lo_surrogate(c) && p > 0 {
+    let c0 = utf16[p - 1]
+    if is_hi_surrogate(c0) {
+      return (combine_surrogates(c0, c), p - 1)
+    }
+  }
+  (c, p)
+}
+
+///| Step `cpos` back by one code point (or code unit if `!unicode`).
+fn vm_prev_pos(cbuf_type : Int, utf16 : Array[Int], cpos : Int) -> Int {
+  if cbuf_type == 0 {
+    return cpos - 1
+  }
+  let p = cpos - 1
+  if cbuf_type == 2 && is_lo_surrogate(utf16[p]) && p > 0 && is_hi_surrogate(utf16[p - 1]) {
+    return p - 1
+  }
+  p
+}
+
+///| Ensure `stack` has room for `needed` elements.
+fn ensure_stack(stack : Array[Int], needed : Int, max_elems : Int) -> Bool {
+  if needed > max_elems {
+    return false
+  }
+  while stack.length() < needed {
+    stack.push(0)
+  }
+  true
+}
+
+///| Core backtracking VM execution.
+///| Returns `Ok(Some(captures))` (array of `2 * capture_count` ints, `-1` for unset),
+///| `Ok(None)` if no match, or `Err(RegexError)` on fuel/stack/interrupt/bytecode error.
+fn vm_exec_core(
+  re : CompiledRegex,
+  cbuf_type_in : Int,
+  latin1 : Bytes,
+  utf16 : Array[Int],
+  start_idx : Int,
+  clen : Int,
+  limits : RegexLimits,
+  poll_opt : Option[() -> Bool],
+) -> Result[Option[Array[Int]], RegexError] {
+  if start_idx < 0 || start_idx > clen {
+    return Ok(None)
+  }
+  let bc = re.bytecode
+  let is_unicode = re.flags.unicode || re.flags.unicode_sets
+  let cap_count = re.capture_count
+  let reg_count = re.register_count
+  let cbuf_type = if cbuf_type_in == 1 && is_unicode { 2 } else { cbuf_type_in }
+
+  let total_slots = cap_count * 2 + reg_count
+  let capture : Array[Int] = Array::with_capacity(total_slots)
+  let mut ci = 0
+  while ci < total_slots {
+    capture.push(-1)
+    ci = ci + 1
+  }
+
+  let mut cpos = start_idx
+  if cbuf_type == 2 && cpos > 0 && cpos < clen {
+    if is_lo_surrogate(utf16[cpos]) && is_hi_surrogate(utf16[cpos - 1]) {
+      cpos = cpos - 1
+    }
+  }
+
+  let stack : Array[Int] = Array::with_capacity(64)
+  let mut si = 0
+  while si < 64 {
+    stack.push(0)
+    si = si + 1
+  }
+  let mut sp = 0
+  let mut bp = 0
+  let mut pc = RE_HEADER_LEN
+  let mut fuel = limits.max_fuel
+  let mut poll_counter = POLL_INTERVAL
+  let max_stack = limits.max_stack_elems
+
+  while true {
+    let op = bc[pc].to_int()
+    pc = pc + 1
+    let mut failed = false
+
+    if op == REOP_MATCH {
+      let res : Array[Int] = Array::with_capacity(cap_count * 2)
+      let mut k = 0
+      while k < cap_count * 2 {
+        res.push(capture[k])
+        k = k + 1
+      }
+      return Ok(Some(res))
+    } else if op == REOP_CHAR || op == REOP_CHAR_I {
+      let target_ch = bc_get_u16(bc, pc)
+      pc = pc + 2
+      if cpos >= clen {
+        failed = true
+      } else {
+        let (c0, np) = vm_get_char(cbuf_type, latin1, utf16, cpos, clen)
+        cpos = np
+        let c = if op == REOP_CHAR_I { canonicalize(c0, is_unicode) } else { c0 }
+        if c != target_ch {
+          failed = true
+        }
+      }
+    } else if op == REOP_CHAR32 || op == REOP_CHAR32_I {
+      let target_ch = bc_get_i32(bc, pc)
+      pc = pc + 4
+      if cpos >= clen {
+        failed = true
+      } else {
+        let (c0, np) = vm_get_char(cbuf_type, latin1, utf16, cpos, clen)
+        cpos = np
+        let c = if op == REOP_CHAR32_I { canonicalize(c0, is_unicode) } else { c0 }
+        if c != target_ch {
+          failed = true
+        }
+      }
+    } else if op == REOP_DOT {
+      if cpos >= clen {
+        failed = true
+      } else {
+        let (c, np) = vm_get_char(cbuf_type, latin1, utf16, cpos, clen)
+        cpos = np
+        if is_line_terminator(c) {
+          failed = true
+        }
+      }
+    } else if op == REOP_ANY {
+      if cpos >= clen {
+        failed = true
+      } else {
+        let (_, np) = vm_get_char(cbuf_type, latin1, utf16, cpos, clen)
+        cpos = np
+      }
+    } else if op == REOP_SPACE {
+      if cpos >= clen {
+        failed = true
+      } else {
+        let (c, np) = vm_get_char(cbuf_type, latin1, utf16, cpos, clen)
+        cpos = np
+        if !is_space(c) {
+          failed = true
+        }
+      }
+    } else if op == REOP_NOT_SPACE {
+      if cpos >= clen {
+        failed = true
+      } else {
+        let (c, np) = vm_get_char(cbuf_type, latin1, utf16, cpos, clen)
+        cpos = np
+        if is_space(c) {
+          failed = true
+        }
+      }
+    } else if op == REOP_LINE_START || op == REOP_LINE_START_M {
+      if cpos != 0 {
+        if op == REOP_LINE_START {
+          failed = true
+        } else {
+          let c = vm_peek_prev_char(cbuf_type, latin1, utf16, cpos)
+          if !is_line_terminator(c) {
+            failed = true
+          }
+        }
+      }
+    } else if op == REOP_LINE_END || op == REOP_LINE_END_M {
+      if cpos != clen {
+        if op == REOP_LINE_END {
+          failed = true
+        } else {
+          let c = vm_peek_char(cbuf_type, latin1, utf16, cpos, clen)
+          if !is_line_terminator(c) {
+            failed = true
+          }
+        }
+      }
+    } else if op == REOP_GOTO {
+      let off = bc_get_i32(bc, pc)
+      pc = pc + 4 + off
+      fuel = fuel - 1L
+      if fuel <= 0L {
+        return Err(RegexError::new(RegexErrorKind::FuelExhausted, "execution fuel exhausted", -1))
+      }
+      poll_counter = poll_counter - 1
+      if poll_counter <= 0 {
+        poll_counter = POLL_INTERVAL
+        match poll_opt {
+          Some(poll) =>
+          if poll() {
+            return Err(RegexError::new(RegexErrorKind::Interrupted, "execution interrupted", -1))
+          }
+          None => ()
+        }
+      }
+    } else if op == REOP_SPLIT_GOTO_FIRST || op == REOP_SPLIT_NEXT_FIRST {
+      let off = bc_get_i32(bc, pc)
+      pc = pc + 4
+      let pc1 = if op == REOP_SPLIT_NEXT_FIRST {
+        pc + off
+      } else {
+        let cur = pc
+        pc = pc + off
+        cur
+      }
+      if !ensure_stack(stack, sp + 3, max_stack) {
+        return Err(RegexError::new(RegexErrorKind::StackLimitExceeded, "backtracking stack limit exceeded", -1))
+      }
+      stack[sp] = pc1
+      stack[sp + 1] = cpos
+      stack[sp + 2] = (bp << 2) | STATE_SPLIT
+      sp = sp + 3
+      bp = sp
+      fuel = fuel - 1L
+      if fuel <= 0L {
+        return Err(RegexError::new(RegexErrorKind::FuelExhausted, "execution fuel exhausted", -1))
+      }
+    } else if op == REOP_LOOKAHEAD || op == REOP_NEGATIVE_LOOKAHEAD {
+      let off = bc_get_i32(bc, pc)
+      pc = pc + 4
+      if !ensure_stack(stack, sp + 3, max_stack) {
+        return Err(RegexError::new(RegexErrorKind::StackLimitExceeded, "backtracking stack limit exceeded", -1))
+      }
+      let st_type = if op == REOP_LOOKAHEAD { STATE_LOOKAHEAD } else { STATE_NEGATIVE_LOOKAHEAD }
+      stack[sp] = pc + off
+      stack[sp + 1] = cpos
+      stack[sp + 2] = (bp << 2) | st_type
+      sp = sp + 3
+      bp = sp
+    } else if op == REOP_LOOKAHEAD_MATCH {
+      let sp_top = sp
+      while true {
+        let sp1 = sp
+        sp = bp
+        pc = stack[sp - 3]
+        cpos = stack[sp - 2]
+        let packed = stack[sp - 1]
+        let st_type = packed & 3
+        bp = packed >> 2
+        stack[sp - 1] = sp1
+        sp = sp - 3
+        if st_type == STATE_LOOKAHEAD {
+          break
+        }
+      }
+      if sp != 0 {
+        let mut sp1 = sp
+        while sp1 < sp_top {
+          let next_sp = stack[sp1 + 2]
+          sp1 = sp1 + 3
+          while sp1 < next_sp {
+            stack[sp] = stack[sp1]
+            sp = sp + 1
+            sp1 = sp1 + 1
+          }
+        }
+      }
+    } else if op == REOP_NEGATIVE_LOOKAHEAD_MATCH {
+      while true {
+        while sp > bp {
+          capture[stack[sp - 2]] = stack[sp - 1]
+          sp = sp - 2
+        }
+        pc = stack[sp - 3]
+        cpos = stack[sp - 2]
+        let packed = stack[sp - 1]
+        let st_type = packed & 3
+        bp = packed >> 2
+        sp = sp - 3
+        if st_type == STATE_NEGATIVE_LOOKAHEAD {
+          break
+        }
+      }
+      failed = true
+    } else if op == REOP_SAVE_START || op == REOP_SAVE_END {
+      let cap_i = bc[pc].to_int()
+      pc = pc + 1
+      if cap_i >= cap_count {
+        return Err(RegexError::new(RegexErrorKind::InvalidBytecode, "capture index out of bounds", pc))
+      }
+      let idx = 2 * cap_i + (op - REOP_SAVE_START)
+      if !ensure_stack(stack, sp + 2, max_stack) {
+        return Err(RegexError::new(RegexErrorKind::StackLimitExceeded, "backtracking stack limit exceeded", -1))
+      }
+      stack[sp] = idx
+      stack[sp + 1] = capture[idx]
+      sp = sp + 2
+      capture[idx] = cpos
+    } else if op == REOP_SAVE_RESET {
+      let mut s0 = bc[pc].to_int()
+      let s1 = bc[pc + 1].to_int()
+      pc = pc + 2
+      if s1 >= cap_count {
+        return Err(RegexError::new(RegexErrorKind::InvalidBytecode, "save_reset out of bounds", pc))
+      }
+      if !ensure_stack(stack, sp + 4 * (s1 - s0 + 1), max_stack) {
+        return Err(RegexError::new(RegexErrorKind::StackLimitExceeded, "backtracking stack limit exceeded", -1))
+      }
+      while s0 <= s1 {
+        let idx0 = 2 * s0
+        stack[sp] = idx0
+        stack[sp + 1] = capture[idx0]
+        sp = sp + 2
+        capture[idx0] = -1
+        let idx1 = idx0 + 1
+        stack[sp] = idx1
+        stack[sp + 1] = capture[idx1]
+        sp = sp + 2
+        capture[idx1] = -1
+        s0 = s0 + 1
+      }
+    } else if op == REOP_SET_I32 {
+      let idx = 2 * cap_count + bc[pc].to_int()
+      let imm = bc_get_i32(bc, pc + 1)
+      pc = pc + 5
+      // SAVE_CAPTURE_CHECK
+      let mut sp1 = sp
+      let mut found = false
+      while sp1 > bp {
+        if stack[sp1 - 2] == idx {
+          found = true
+          break
+        }
+        sp1 = sp1 - 2
+      }
+      if !found {
+        if !ensure_stack(stack, sp + 2, max_stack) {
+          return Err(RegexError::new(RegexErrorKind::StackLimitExceeded, "backtracking stack limit exceeded", -1))
+        }
+        stack[sp] = idx
+        stack[sp + 1] = capture[idx]
+        sp = sp + 2
+      }
+      capture[idx] = imm
+    } else if op == REOP_LOOP {
+      let idx = 2 * cap_count + bc[pc].to_int()
+      let off = bc_get_i32(bc, pc + 1)
+      pc = pc + 5
+      let val2 = capture[idx] - 1
+      let mut sp1 = sp
+      let mut found = false
+      while sp1 > bp {
+        if stack[sp1 - 2] == idx {
+          found = true
+          break
+        }
+        sp1 = sp1 - 2
+      }
+      if !found {
+        if !ensure_stack(stack, sp + 2, max_stack) {
+          return Err(RegexError::new(RegexErrorKind::StackLimitExceeded, "backtracking stack limit exceeded", -1))
+        }
+        stack[sp] = idx
+        stack[sp + 1] = capture[idx]
+        sp = sp + 2
+      }
+      capture[idx] = val2
+      if val2 != 0 {
+        pc = pc + off
+        fuel = fuel - 1L
+        if fuel <= 0L {
+          return Err(RegexError::new(RegexErrorKind::FuelExhausted, "execution fuel exhausted", -1))
+        }
+        poll_counter = poll_counter - 1
+        if poll_counter <= 0 {
+          poll_counter = POLL_INTERVAL
+          match poll_opt {
+            Some(poll) =>
+            if poll() {
+              return Err(RegexError::new(RegexErrorKind::Interrupted, "execution interrupted", -1))
+            }
+            None => ()
+          }
+        }
+      }
+    } else if op == REOP_LOOP_SPLIT_GOTO_FIRST || op == REOP_LOOP_SPLIT_NEXT_FIRST ||
+    op == REOP_LOOP_CHECK_ADV_SPLIT_GOTO_FIRST || op == REOP_LOOP_CHECK_ADV_SPLIT_NEXT_FIRST {
+      let idx = 2 * cap_count + bc[pc].to_int()
+      let limit = bc_get_i32(bc, pc + 1)
+      let off = bc_get_i32(bc, pc + 5)
+      pc = pc + 9
+      let val2 = capture[idx] - 1
+      let mut sp1 = sp
+      let mut found = false
+      while sp1 > bp {
+        if stack[sp1 - 2] == idx {
+          found = true
+          break
+        }
+        sp1 = sp1 - 2
+      }
+      if !found {
+        if !ensure_stack(stack, sp + 2, max_stack) {
+          return Err(RegexError::new(RegexErrorKind::StackLimitExceeded, "backtracking stack limit exceeded", -1))
+        }
+        stack[sp] = idx
+        stack[sp + 1] = capture[idx]
+        sp = sp + 2
+      }
+      capture[idx] = val2
+      if val2 > limit {
+        pc = pc + off
+        fuel = fuel - 1L
+        if fuel <= 0L {
+          return Err(RegexError::new(RegexErrorKind::FuelExhausted, "execution fuel exhausted", -1))
+        }
+        poll_counter = poll_counter - 1
+        if poll_counter <= 0 {
+          poll_counter = POLL_INTERVAL
+          match poll_opt {
+            Some(poll) =>
+            if poll() {
+              return Err(RegexError::new(RegexErrorKind::Interrupted, "execution interrupted", -1))
+            }
+            None => ()
+          }
+        }
+      } else {
+        if (op == REOP_LOOP_CHECK_ADV_SPLIT_GOTO_FIRST || op == REOP_LOOP_CHECK_ADV_SPLIT_NEXT_FIRST) &&
+        capture[idx + 1] == cpos && val2 != limit {
+          failed = true
+        } else if val2 != 0 {
+          let pc1 = if op == REOP_LOOP_SPLIT_NEXT_FIRST || op == REOP_LOOP_CHECK_ADV_SPLIT_NEXT_FIRST {
+            pc + off
+          } else {
+            let cur = pc
+            pc = pc + off
+            cur
+          }
+          if !ensure_stack(stack, sp + 3, max_stack) {
+            return Err(RegexError::new(RegexErrorKind::StackLimitExceeded, "backtracking stack limit exceeded", -1))
+          }
+          stack[sp] = pc1
+          stack[sp + 1] = cpos
+          stack[sp + 2] = (bp << 2) | STATE_SPLIT
+          sp = sp + 3
+          bp = sp
+          fuel = fuel - 1L
+          if fuel <= 0L {
+            return Err(RegexError::new(RegexErrorKind::FuelExhausted, "execution fuel exhausted", -1))
+          }
+        }
+      }
+    } else if op == REOP_SET_CHAR_POS {
+      let idx = 2 * cap_count + bc[pc].to_int()
+      pc = pc + 1
+      let mut sp1 = sp
+      let mut found = false
+      while sp1 > bp {
+        if stack[sp1 - 2] == idx {
+          found = true
+          break
+        }
+        sp1 = sp1 - 2
+      }
+      if !found {
+        if !ensure_stack(stack, sp + 2, max_stack) {
+          return Err(RegexError::new(RegexErrorKind::StackLimitExceeded, "backtracking stack limit exceeded", -1))
+        }
+        stack[sp] = idx
+        stack[sp + 1] = capture[idx]
+        sp = sp + 2
+      }
+      capture[idx] = cpos
+    } else if op == REOP_CHECK_ADVANCE {
+      let idx = 2 * cap_count + bc[pc].to_int()
+      pc = pc + 1
+      if capture[idx] == cpos {
+        failed = true
+      }
+    } else if op == REOP_WORD_BOUNDARY || op == REOP_WORD_BOUNDARY_I ||
+    op == REOP_NOT_WORD_BOUNDARY || op == REOP_NOT_WORD_BOUNDARY_I {
+      let ic = op == REOP_WORD_BOUNDARY_I || op == REOP_NOT_WORD_BOUNDARY_I
+      let is_b = op == REOP_WORD_BOUNDARY || op == REOP_WORD_BOUNDARY_I
+      let v1 = if cpos == 0 {
+        false
+      } else {
+        is_word_char(vm_peek_prev_char(cbuf_type, latin1, utf16, cpos), ic)
+      }
+      let v2 = if cpos >= clen {
+        false
+      } else {
+        is_word_char(vm_peek_char(cbuf_type, latin1, utf16, cpos, clen), ic)
+      }
+      let diff = v1 != v2
+      if diff != is_b {
+        failed = true
+      }
+    } else if op == REOP_BACK_REFERENCE || op == REOP_BACK_REFERENCE_I ||
+    op == REOP_BACKWARD_BACK_REFERENCE || op == REOP_BACKWARD_BACK_REFERENCE_I {
+      let n = bc[pc].to_int()
+      let pc1 = pc + 1
+      pc = pc1 + n
+      let is_fwd = op == REOP_BACK_REFERENCE || op == REOP_BACK_REFERENCE_I
+      let is_ic = op == REOP_BACK_REFERENCE_I || op == REOP_BACKWARD_BACK_REFERENCE_I
+      let mut i = 0
+      while i < n {
+        let g = bc[pc1 + i].to_int()
+        if g >= cap_count {
+          failed = true
+          break
+        }
+        let s0 = capture[2 * g]
+        let e0 = capture[2 * g + 1]
+        if s0 >= 0 && e0 >= 0 {
+          if is_fwd {
+            let mut p1 = s0
+            while p1 < e0 {
+              if cpos >= clen {
+                failed = true
+                break
+              }
+              let (ch1, np1) = vm_get_char(cbuf_type, latin1, utf16, p1, e0)
+              let (ch2, np2) = vm_get_char(cbuf_type, latin1, utf16, cpos, clen)
+              p1 = np1
+              cpos = np2
+              let a = if is_ic { canonicalize(ch1, is_unicode) } else { ch1 }
+              let b = if is_ic { canonicalize(ch2, is_unicode) } else { ch2 }
+              if a != b {
+                failed = true
+                break
+              }
+            }
+          } else {
+            let mut p1 = e0
+            while p1 > s0 {
+              if cpos == 0 {
+                failed = true
+                break
+              }
+              let (ch1, np1) = vm_get_prev_char(cbuf_type, latin1, utf16, p1)
+              let (ch2, np2) = vm_get_prev_char(cbuf_type, latin1, utf16, cpos)
+              p1 = np1
+              cpos = np2
+              let a = if is_ic { canonicalize(ch1, is_unicode) } else { ch1 }
+              let b = if is_ic { canonicalize(ch2, is_unicode) } else { ch2 }
+              if a != b {
+                failed = true
+                break
+              }
+            }
+          }
+          break
+        }
+        i = i + 1
+      }
+    } else if op == REOP_RANGE || op == REOP_RANGE_I {
+      let n = bc_get_u16(bc, pc)
+      pc = pc + 2
+      if cpos >= clen {
+        failed = true
+      } else {
+        let (c0, np) = vm_get_char(cbuf_type, latin1, utf16, cpos, clen)
+        cpos = np
+        let c = if op == REOP_RANGE_I { canonicalize(c0, is_unicode) } else { c0 }
+        let low0 = bc_get_u16(bc, pc)
+        let high_last = bc_get_u16(bc, pc + (n - 1) * 4 + 2)
+        if c < low0 {
+          failed = true
+        } else if c >= 0xFFFF && high_last == 0xFFFF {
+          pc = pc + 4 * n
+        } else if c > high_last {
+          failed = true
+        } else {
+          let mut lo = 0
+          let mut hi = n - 1
+          let mut matched = false
+          while lo <= hi {
+            let mid = (lo + hi) / 2
+            let lo_v = bc_get_u16(bc, pc + mid * 4)
+            let hi_v = bc_get_u16(bc, pc + mid * 4 + 2)
+            if c < lo_v {
+              hi = mid - 1
+            } else if c > hi_v {
+              lo = mid + 1
+            } else {
+              matched = true
+              break
+            }
+          }
+          if matched {
+            pc = pc + 4 * n
+          } else {
+            failed = true
+          }
+        }
+      }
+    } else if op == REOP_RANGE32 || op == REOP_RANGE32_I {
+      let n = bc_get_u16(bc, pc)
+      pc = pc + 2
+      if cpos >= clen {
+        failed = true
+      } else {
+        let (c0, np) = vm_get_char(cbuf_type, latin1, utf16, cpos, clen)
+        cpos = np
+        let c = if op == REOP_RANGE32_I { canonicalize(c0, is_unicode) } else { c0 }
+        let low0 = bc_get_i32(bc, pc)
+        let high_last = bc_get_i32(bc, pc + (n - 1) * 8 + 4)
+        if c < low0 || c > high_last {
+          failed = true
+        } else {
+          let mut lo = 0
+          let mut hi = n - 1
+          let mut matched = false
+          while lo <= hi {
+            let mid = (lo + hi) / 2
+            let lo_v = bc_get_i32(bc, pc + mid * 8)
+            let hi_v = bc_get_i32(bc, pc + mid * 8 + 4)
+            if c < lo_v {
+              hi = mid - 1
+            } else if c > hi_v {
+              lo = mid + 1
+            } else {
+              matched = true
+              break
+            }
+          }
+          if matched {
+            pc = pc + 8 * n
+          } else {
+            failed = true
+          }
+        }
+      }
+    } else if op == REOP_PREV {
+      if cpos == 0 {
+        failed = true
+      } else {
+        cpos = vm_prev_pos(cbuf_type, utf16, cpos)
+      }
+    } else {
+      return Err(RegexError::new(RegexErrorKind::InvalidBytecode, "unknown opcode", pc - 1))
+    }
+
+    if failed {
+      while true {
+        if bp == 0 {
+          return Ok(None)
+        }
+        while sp > bp {
+          capture[stack[sp - 2]] = stack[sp - 1]
+          sp = sp - 2
+        }
+        pc = stack[sp - 3]
+        cpos = stack[sp - 2]
+        let packed = stack[sp - 1]
+        let st_type = packed & 3
+        bp = packed >> 2
+        sp = sp - 3
+        if st_type != STATE_LOOKAHEAD {
+          break
+        }
+      }
+      fuel = fuel - 1L
+      if fuel <= 0L {
+        return Err(RegexError::new(RegexErrorKind::FuelExhausted, "execution fuel exhausted", -1))
+      }
+      poll_counter = poll_counter - 1
+      if poll_counter <= 0 {
+        poll_counter = POLL_INTERVAL
+        match poll_opt {
+          Some(poll) =>
+          if poll() {
+            return Err(RegexError::new(RegexErrorKind::Interrupted, "execution interrupted", -1))
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  Ok(None)
+}
