@@ -15,7 +15,7 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no C/FFI bindin
     - Supports all compression levels `0..9`: level `0` (Stored blocks), level `1` (1-slot 14-bit direct-hash fast LZ77 with zero `prev` chain allocation), levels `2..3` (lean greedy LZ77 with adaptive miss-skipping), levels `4..9` (lazy-matching LZ77 with carry-over, 32 KiB sliding window, 15-bit multiplicative hash chains, 6-arg register-only `lz77_find_match`, and standard zlib-style `good_length`/`max_lazy`/`nice_length` early exit).
     - Zero-COW `FixedArray[Byte]` `BitWriter` with hoisted local `bitbuf`/`bitcnt` and packed `(code << 5) | nbits` / `len_pack` / `dist_pack` token emission.
     - **Incompressible / high-entropy fast path**: cheap entropy + 3-byte-match probe skips LZ77 & Package-Merge on random/already-compressed chunks and emits Stored blocks directly via native `Bytes::slice` `memcpy`.
-    - Exact **Package-Merge** length-limited (`<= 15` bit litlen/dist, `<= 7` bit code-length) Canonical Huffman encoder and per-block minimum-cost selection among Stored, Fixed Huffman, and Dynamic Huffman.
+    - A two-queue Huffman builder with a **Package-Merge** fallback for length-limited (`<= 15` bit litlen/dist, `<= 7` bit code-length) Canonical Huffman encoder and per-block minimum-cost selection among Stored, Fixed Huffman, and Dynamic Huffman.
 - **RFC 1950 zlib (`src/zlib.pion`)**:
   - `zlib_compress`, `zlib_compress_default`, `zlib_decompress`, `zlib_decompress_with_limit`, `zlib_decompress_sized` (the limit plus an expected output length), and `zlib_decompress_with_dict`.
   - Validates `CMF`/`FLG` `FCHECK` (`(CMF*256 + FLG) % 31 == 0`), `CM == 8`, `CINFO <= 7`, `FDICT` preset dictionary `DICTID` Adler-32 (including empty preset dictionary `DICTID == adler32("") == 1` via `zlib_decompress_with_dict`), and 4-byte big-endian Adler-32 trailer.
@@ -27,6 +27,10 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no C/FFI bindin
 - **High-Throughput Checksums (`src/checksum.pion`)**:
   - **IEEE CRC-32**: Single flat `4096`-entry (`16 × 256`) `FixedArray[UInt]` Slice-by-16 lookup table (zero multi-table pointer spills) — `crc32`, `crc32_update`, `crc32_update_slice`, and streaming `Crc32`.
   - **Adler-32**: `NMAX = 5552` deferred modulo with low-register-pressure 8-byte (2×4-byte) unrolled inner loop — `adler32`, `adler32_update`, `adler32_update_slice`, and streaming `Adler32`.
+
+## Compression in 0.1.7
+
+LZ77 compares eight bytes per load and indexes overlapping keys in input order. Reused contexts assign independent position ranges to successive streams and reset the hash table before the position counter would overflow. [Compression benchmarks](../../BENCHMARKS.md#flate-v017) compare levels 1 and 6 with 0.1.6.
 
 ## Bounded raw streams in 0.1.6
 

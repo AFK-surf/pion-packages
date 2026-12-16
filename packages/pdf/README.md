@@ -82,6 +82,8 @@ Use `Page::glyph_run_embedded(x, y, size, font, glyphs)` after shaping with an e
 
 ## Benchmarks
 
+[Version 0.4.1 timings and digests](../../BENCHMARKS.md#pdf-v041) compare the same 100-page report and two ten-page image exports with 0.4.0 and Rust. Page streams reuse compression scratch space. PackBits scans eight possible run starts at once, and the one-shot image writer releases each compressed stream after copying it. All three PDFs and all 12 embedded-font and glyph-run outputs match 0.4.0 byte for byte.
+
 With the CI-pinned compiler, v0.4.0 and v0.3.0 produce the same 94,831-byte Standard 14 report. [Glyph run interoperability and digest](../../BENCHMARKS.md#pdf-v040).
 
 In the benchmark of candidate `83beaf0c`, the same 100-page Standard 14 report produced identical 94,831-byte PDFs with v0.2.0 and v0.3.0. Median runtime was 9.190 vs 9.310 ms (+1.3%). The 100-page TrueType subset ran in 6.598 ms, at 15,155 pages/s, and produced 39,664 B. The CFF1 subset ran in 5.917 ms, at 16,900 pages/s, and produced 36,154 B. [Full timing distributions, peak RSS and SHA-256](../../BENCHMARKS.md#pdf-v030).
