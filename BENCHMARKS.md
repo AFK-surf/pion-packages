@@ -10976,3 +10976,17 @@ One warmup and five rotating rounds on CPU 6, with the repository drivers.
 
 - highlight 0.3.0 `--extra` covers GraphQL, LaTeX, Typst, Lua, Zig, Elixir, Dart, Scala, R, Mermaid and INI. Standalone wall median/min/p95 50.195/42.792/52.450 ms at 75.94 MB/s, peak 1.80 MiB, stdout `398783fd0c304c32`. The nine-language Prism comparison does not establish a ratio for these eleven.
 - fts 0.2.0 indexed 10,000 documents and ran 30 or 600 queries. Pion tokenized raw text, SQLite FTS5 ingested prepared tokens. For 30 queries Pion/C/Python medians were 17.700/47.420/76.747 ms (C/Pion 2.68×, stdout `1d044d63afdb2ecb`). For 600 they were 53.048/431.853/448.303 ms (8.14×, `742eb42a94d684ec`). The [150,000-document comparison](#fts-v020-默认路径) measures two Pion versions.
+
+---
+
+## `charset_sniff`（v0.1.0，Linux x86_64）
+
+五级字符编码探测与解码流水线（`packages/charset_sniff/bench/run_bench.sh`），通过 `scripts/bench_compare.py`（`--warmup 1 --rounds 5`，严格交替，stdout SHA-256 逐字节一致）与同机 Node.js WHATWG `TextDecoder`（V8/ICU 原生解码器）对照：
+
+| Workload | Input | Pion Median | Node `TextDecoder` Median | Speedup (Pion vs Node) | Pion Min / P95 | Pion Throughput | Pion Peak RSS | Node Peak RSS | Stdout SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| W1: UTF-8 HTML (`<meta charset=utf-8>`) ×5 | 10,898,000 B | **44.521 ms** | 125.637 ms | **2.82x** | 42.248 / 45.406 ms | 244.79 MB/s | **6.42 MiB** | 60.07 MiB | `dede7dacc86d6773` |
+| W2: Headerless GB18030 Heuristic ×5 | 4,470,000 B | 290.460 ms | **147.258 ms** | 0.51x | 287.422 / 292.347 ms | 15.39 MB/s | **3.80 MiB** | 59.98 MiB | `7fd1b00fb143b669` |
+| W3: Mixed 5-Level Pipeline ×5 | 5,931,750 B | 237.087 ms | **152.141 ms** | 0.64x | 236.368 / 237.502 ms | 25.02 MB/s | **4.45 MiB** | 60.32 MiB | `b1e90fda94b8dab7` |
+
+口径说明：对照为 Node.js 内置 WHATWG `TextDecoder`（V8 + ICU 原生表），非独立 Rust crate。W1（带 `<meta>` 声明的 UTF-8 HTML）Pion 领先 2.82x；W2/W3（无声明 CJK 启发式全量无损试解）Pion 为 0.51x / 0.64x（落后于 ICU 表驱动解码），峰值 RSS 低 13.6x–15.8x。

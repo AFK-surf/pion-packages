@@ -1,0 +1,1076 @@
+///| Five-level character encoding detection and decoding pipeline built on `encoding`.
+///|
+///| Priority order:
+///|   1. Explicit caller-supplied encoding label (`explicit_hint`, via `for_label_no_replacement`)
+///|   2. Byte Order Mark via `encoding::sniff_bom` (UTF-8 / UTF-16LE / UTF-16BE; flags `FF FE 00 00` ambiguity)
+///|   3. HTTP `Content-Type` header `charset=...` parameter (quote-aware exact parameter name)
+///|   4. HTML `<meta charset="...">` / `<meta http-equiv="content-type" content="...charset=...">`
+///|      (skips comments, enforces tag/attribute boundaries, validates losslessness via `encoding::Decoder`)
+///|   5. Full-input strict RFC 3629 UTF-8 validation -> CJK lossless filter & frequency scoring
+///|      (GB18030 / Big5 / Shift_JIS) with explicit confidence & candidate list
+///|
+///| Pure Pion: zero `World`, zero `extern "C"`, Wasm32-compatible, zero mutable globals.
+
+import "encoding" as enc
+
+///| Provenance of the detected character encoding.
+pub enum CharsetSource {
+  ExplicitHint
+  Bom
+  HttpHeader
+  HtmlMeta
+  Utf8Strict
+  HeuristicCjk
+}
+
+///| Reliability classification of a detection result.
+pub enum Confidence {
+  /// Authoritative declaration or unambiguous BOM / lossless full-input UTF-8.
+  Definitive
+  /// Strong heuristic margin on sufficient non-ASCII evidence.
+  Strong
+  /// Small sample or narrow margin between multiple lossless candidates.
+  Weak
+  /// Multiple plausible interpretations (e.g., `FF FE 00 00` UTF-16LE vs UTF-32LE, or tied CJK scores).
+  Ambiguous
+  /// No candidate decoded the full input without replacement errors.
+  Lossy
+}
+
+///| Result of encoding detection: WHATWG `Encoding`, canonical lowercase name,
+///| provenance, confidence, ranked heuristic candidates, and UTF-32LE BOM ambiguity flag.
+pub struct DetectedCharset {
+  pub encoding : enc::Encoding
+  pub label : String
+  pub source : CharsetSource
+  pub confidence : Confidence
+  pub candidates : Array[(enc::Encoding, Int)]
+  pub bom_ambiguous_utf32le : Bool
+}
+
+///| Result of lossy-tolerant decoding with explicit decoder error reporting.
+pub struct DecodeResult {
+  pub text : String
+  pub detected : DetectedCharset
+  pub had_errors : Bool
+}
+
+///| Structured error returned by `decode_strict` when full-input decoding fails
+///| or when an explicit hint names an unsupported/replacement encoding.
+pub struct SniffDecodeError {
+  pub encoding : enc::Encoding
+  pub label : String
+  pub source : CharsetSource
+  pub byte_offset : Int
+  pub message : String
+}
+
+fn ascii_lower_byte(b : Int) -> Int {
+  if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn is_ws(b : Int) -> Bool {
+  b == 9 || b == 10 || b == 12 || b == 13 || b == 32
+}
+
+fn is_ascii_alpha(b : Int) -> Bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_attr_name_stop(b : Int) -> Bool {
+  is_ws(b) || b == 47 || b == 61 || b == 62
+}
+
+fn ascii_lower_string(s : String) -> String {
+  let b = s.to_bytes()
+  let out = Bytes::new(b.length())
+  let mut i = 0
+  while i < b.length() {
+    out[i] = ascii_lower_byte(b[i].to_int()).to_byte()
+    i = i + 1
+  }
+  out.to_string()
+}
+
+fn bytes_to_ascii_lower(data : Bytes, start : Int, end : Int) -> String {
+  let len = end - start
+  if len <= 0 {
+    return ""
+  }
+  let out = Bytes::new(len)
+  let mut i = 0
+  while i < len {
+    out[i] = ascii_lower_byte(data[start + i].to_int()).to_byte()
+    i = i + 1
+  }
+  out.to_string()
+}
+
+fn trim_ws_bounds(data : Bytes, start : Int, end : Int) -> (Int, Int) {
+  let mut s = start
+  let mut e = end
+  while s < e && is_ws(data[s].to_int()) {
+    s = s + 1
+  }
+  while e > s && is_ws(data[e - 1].to_int()) {
+    e = e - 1
+  }
+  (s, e)
+}
+
+///| Canonical lowercase WHATWG encoding name (covers all 40 WHATWG encodings via `Encoding::name()`).
+pub fn encoding_canonical_label(e : enc::Encoding) -> String {
+  ascii_lower_string(e.name())
+}
+
+///| Level 2: Detect Byte Order Mark using `encoding::sniff_bom` (UTF-8, UTF-16LE, UTF-16BE).
+///| Note: WHATWG Encoding Standard does not define UTF-32/UCS-4; `FF FE 00 00` matches UTF-16LE
+///| and is separately flagged via `is_ambiguous_utf32le_bom`.
+pub fn sniff_bom(data : Bytes) -> Option[enc::Encoding] {
+  match enc::sniff_bom(data) {
+    Some((e, _)) => Some(e)
+    None => None
+  }
+}
+
+///| Returns true when `data` begins with `FF FE 00 00` (ambiguous between UTF-16LE + NUL and UTF-32LE BOM).
+pub fn is_ambiguous_utf32le_bom(data : Bytes) -> Bool {
+  data.length() >= 4 &&
+  data[0].to_int() == 0xFF &&
+  data[1].to_int() == 0xFE &&
+  data[2].to_int() == 0x00 &&
+  data[3].to_int() == 0x00
+}
+
+///| Level 3: Extract `charset=...` from an HTTP `Content-Type` header value.
+///| Scans `;`-separated parameters, requires an exact parameter name match (`charset`,
+///| case-insensitive), and treats `"` / `'` as quoted-string delimiters only at value start
+///| (so apostrophes inside unquoted values like `foo=it's; charset=windows-1251` never
+///| swallow subsequent parameters).
+pub fn parse_http_content_type_charset(
+  content_type : String,
+) -> Option[enc::Encoding] {
+  let b = content_type.to_bytes()
+  let n = b.length()
+  // Skip media-type up to first ';'
+  let mut i = 0
+  while i < n &&
+  b[i].to_int() != 59 &&
+  b[i].to_int() != 13 &&
+  b[i].to_int() != 10 {
+    i = i + 1
+  }
+  if i < n && b[i].to_int() == 59 {
+    i = i + 1
+  }
+
+  // Parse each `;`-separated parameter
+  while i < n {
+    while i < n && is_ws(b[i].to_int()) {
+      i = i + 1
+    }
+    if i >= n {
+      break
+    }
+    let ch0 = b[i].to_int()
+    if ch0 == 13 || ch0 == 10 {
+      break
+    }
+    if ch0 == 59 {
+      i = i + 1
+      continue
+    }
+    // Parameter name runs up to '=', ';', '\r', '\n'
+    let name_start = i
+    while i < n &&
+    b[i].to_int() != 61 &&
+    b[i].to_int() != 59 &&
+    b[i].to_int() != 13 &&
+    b[i].to_int() != 10 {
+      i = i + 1
+    }
+    let (ns, ne) = trim_ws_bounds(b, name_start, i)
+    let name = bytes_to_ascii_lower(b, ns, ne)
+    if i >= n || b[i].to_int() != 61 {
+      if i < n && b[i].to_int() == 59 {
+        i = i + 1
+      }
+      continue
+    }
+    // Skip '=' and leading whitespace before value
+    i = i + 1
+    while i < n && is_ws(b[i].to_int()) {
+      i = i + 1
+    }
+    // Only recognize quotes at value start
+    let mut val_label = ""
+    let mut valid_val = true
+    if i < n && (b[i].to_int() == 34 || b[i].to_int() == 39) {
+      let q = b[i].to_int()
+      i = i + 1
+      let sb = StringBuilder::new()
+      let mut closed = false
+      while i < n {
+        let c = b[i].to_int()
+        if c == 92 && i + 1 < n {
+          sb.write_byte(ascii_lower_byte(b[i + 1].to_int()).to_byte())
+          i = i + 2
+          continue
+        }
+        if c == q {
+          closed = true
+          i = i + 1
+          break
+        }
+        if c == 13 || c == 10 {
+          break
+        }
+        sb.write_byte(ascii_lower_byte(c).to_byte())
+        i = i + 1
+      }
+      if closed {
+        let raw_b = sb.to_string().to_bytes()
+        let (vs, ve) = trim_ws_bounds(raw_b, 0, raw_b.length())
+        val_label = bytes_to_ascii_lower(raw_b, vs, ve)
+      } else {
+        valid_val = false
+      }
+      // Advance to parameter delimiter
+      while i < n &&
+      b[i].to_int() != 59 &&
+      b[i].to_int() != 13 &&
+      b[i].to_int() != 10 {
+        i = i + 1
+      }
+    } else {
+      let val_start = i
+      while i < n &&
+      b[i].to_int() != 59 &&
+      b[i].to_int() != 13 &&
+      b[i].to_int() != 10 {
+        i = i + 1
+      }
+      let (vs, ve) = trim_ws_bounds(b, val_start, i)
+      val_label = bytes_to_ascii_lower(b, vs, ve)
+    }
+    if i < n && b[i].to_int() == 59 {
+      i = i + 1
+    }
+    if valid_val && name == "charset" && val_label.length() > 0 {
+      match enc::Encoding::for_label_no_replacement(val_label) {
+        Some(e) => return Some(e)
+        None => ()
+      }
+    }
+  }
+  None
+}
+
+fn matches_ascii_ci(data : Bytes, pos : Int, limit : Int, lit : String) -> Bool {
+  let lb = lit.to_bytes()
+  if pos + lb.length() > limit {
+    return false
+  }
+  let mut i = 0
+  while i < lb.length() {
+    if ascii_lower_byte(data[pos + i].to_int()) !=
+    ascii_lower_byte(lb[i].to_int()) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn skip_html_tag_after_name(data : Bytes, start : Int, limit : Int) -> Int {
+  let mut p = start
+  while p < limit {
+    while p < limit && (is_ws(data[p].to_int()) || data[p].to_int() == 47) {
+      p = p + 1
+    }
+    if p >= limit {
+      return limit
+    }
+    if data[p].to_int() == 62 {
+      return p + 1
+    }
+    while p < limit && !is_attr_name_stop(data[p].to_int()) {
+      p = p + 1
+    }
+    while p < limit && is_ws(data[p].to_int()) {
+      p = p + 1
+    }
+    if p < limit && data[p].to_int() == 61 {
+      p = p + 1
+      while p < limit && is_ws(data[p].to_int()) {
+        p = p + 1
+      }
+      if p < limit && (data[p].to_int() == 34 || data[p].to_int() == 39) {
+        let q = data[p].to_int()
+        p = p + 1
+        while p < limit && data[p].to_int() != q {
+          p = p + 1
+        }
+        if p < limit {
+          p = p + 1
+        }
+      } else {
+        while p < limit &&
+        !is_ws(data[p].to_int()) &&
+        data[p].to_int() != 62 {
+          p = p + 1
+        }
+      }
+    }
+  }
+  limit
+}
+
+///| Level 4a: Scan first 4096 bytes for HTML `<meta>` charset declarations.
+///| Skips `<!-- ... -->` comments and non-`<meta>` tags (respecting quoted attribute
+///| values so `<link title='<meta charset=...>'>` is ignored), reads full HTML attribute
+///| names up to whitespace/`/`/`=`/`>` (so `data-x.charset` never matches `charset`),
+///| discards values truncated at the 4096-byte window boundary without a terminator, and
+///| recognizes both `<meta charset="...">` and paired
+///| `<meta http-equiv="Content-Type" content="...charset=...">` (in any attribute order).
+pub fn extract_html_meta_charset(data : Bytes) -> Option[enc::Encoding] {
+  let truncated = data.length() > 4096
+  let limit = if truncated { 4096 } else { data.length() }
+  let mut i = 0
+  while i < limit {
+    if data[i].to_int() != 60 {
+      i = i + 1
+      continue
+    }
+    // Skip HTML comments `<!-- ... -->`
+    if i + 3 < limit &&
+    data[i + 1].to_int() == 33 &&
+    data[i + 2].to_int() == 45 &&
+    data[i + 3].to_int() == 45 {
+      let mut j = i + 4
+      let mut closed = false
+      while j + 2 < limit {
+        if data[j].to_int() == 45 &&
+        data[j + 1].to_int() == 45 &&
+        data[j + 2].to_int() == 62 {
+          i = j + 3
+          closed = true
+          break
+        }
+        j = j + 1
+      }
+      if !closed {
+        return None
+      }
+      continue
+    }
+    // Check exact `<meta` followed by whitespace, '/', or '>'
+    if matches_ascii_ci(data, i + 1, limit, "meta") {
+      let after_name = i + 5
+      if after_name < limit {
+        let next_c = data[after_name].to_int()
+        if is_ws(next_c) || next_c == 47 || next_c == 62 {
+          let mut p = after_name
+          let mut direct_charset : Option[String] = None
+          let mut http_equiv : Option[String] = None
+          let mut content_attr : Option[String] = None
+
+          // Parse attributes until unquoted '>'
+          while p < limit {
+            while p < limit && (is_ws(data[p].to_int()) || data[p].to_int() == 47) {
+              p = p + 1
+            }
+            if p >= limit {
+              break
+            }
+            if data[p].to_int() == 62 {
+              p = p + 1
+              break
+            }
+            // Read full attribute name up to whitespace, '/', '=', or '>'
+            let name_start = p
+            while p < limit && !is_attr_name_stop(data[p].to_int()) {
+              p = p + 1
+            }
+            let name_end = p
+            if name_end == name_start {
+              p = p + 1
+              continue
+            }
+            let attr_name = bytes_to_ascii_lower(data, name_start, name_end)
+            while p < limit && is_ws(data[p].to_int()) {
+              p = p + 1
+            }
+            let mut attr_val = ""
+            let mut val_complete = true
+            if p < limit && data[p].to_int() == 61 {
+              p = p + 1
+              while p < limit && is_ws(data[p].to_int()) {
+                p = p + 1
+              }
+              if p < limit && (data[p].to_int() == 34 || data[p].to_int() == 39) {
+                let q = data[p].to_int()
+                p = p + 1
+                let val_start = p
+                while p < limit && data[p].to_int() != q {
+                  p = p + 1
+                }
+                if p < limit {
+                  attr_val = data.slice(val_start, p).to_string()
+                  p = p + 1
+                } else {
+                  // Unclosed quoted value at window boundary: discard
+                  val_complete = false
+                }
+              } else {
+                let val_start = p
+                while p < limit &&
+                !is_ws(data[p].to_int()) &&
+                data[p].to_int() != 62 {
+                  p = p + 1
+                }
+                if truncated && p >= limit {
+                  // Unquoted value hit 4 KiB truncation boundary without terminator: discard
+                  val_complete = false
+                } else {
+                  attr_val = data.slice(val_start, p).to_string()
+                }
+              }
+            }
+            if val_complete {
+              if attr_name == "charset" {
+                direct_charset = Some(attr_val)
+              } else if attr_name == "http-equiv" {
+                http_equiv = Some(ascii_lower_string(attr_val))
+              } else if attr_name == "content" {
+                content_attr = Some(attr_val)
+              }
+            }
+          }
+
+          // Evaluate extracted `<meta>` attributes
+          match direct_charset {
+            Some(cs) => {
+              let cb = cs.to_bytes()
+              let (ts, te) = trim_ws_bounds(cb, 0, cb.length())
+              let norm = bytes_to_ascii_lower(cb, ts, te)
+              match enc::Encoding::for_label_no_replacement(norm) {
+                Some(e) => return Some(e)
+                None => ()
+              }
+            }
+            None => ()
+          }
+          match (http_equiv, content_attr) {
+            (Some(he), Some(ct)) => {
+              let hb = he.to_bytes()
+              let (hs, he_end) = trim_ws_bounds(hb, 0, hb.length())
+              if bytes_to_ascii_lower(hb, hs, he_end) == "content-type" {
+                match parse_http_content_type_charset(ct) {
+                  Some(e) => return Some(e)
+                  None => ()
+                }
+              }
+            }
+            _ => ()
+          }
+          i = p
+          continue
+        }
+      }
+    }
+    // Skip any other start/end tag `<tag ...>` or `</tag ...>` respecting quoted attributes
+    if i + 1 < limit {
+      let c1 = data[i + 1].to_int()
+      if is_ascii_alpha(c1) {
+        let mut p = i + 2
+        while p < limit && !is_attr_name_stop(data[p].to_int()) {
+          p = p + 1
+        }
+        i = skip_html_tag_after_name(data, p, limit)
+        continue
+      }
+      if c1 == 47 && i + 2 < limit && is_ascii_alpha(data[i + 2].to_int()) {
+        let mut p = i + 3
+        while p < limit && !is_attr_name_stop(data[p].to_int()) {
+          p = p + 1
+        }
+        i = skip_html_tag_after_name(data, p, limit)
+        continue
+      }
+      if c1 == 33 || c1 == 63 {
+        let mut p = i + 2
+        while p < limit && data[p].to_int() != 62 {
+          p = p + 1
+        }
+        i = if p < limit { p + 1 } else { limit }
+        continue
+      }
+    }
+    i = i + 1
+  }
+  None
+}
+
+///| Strict RFC 3629 UTF-8 byte sequence validator covering the entire input.
+pub fn is_valid_utf8(data : Bytes) -> Bool {
+  let n = data.length()
+  let mut i = 0
+  while i < n {
+    let b0 = data[i].to_int()
+    if b0 < 0x80 {
+      i = i + 1
+    } else if (b0 & 0xE0) == 0xC0 {
+      if i + 1 >= n {
+        return false
+      }
+      let b1 = data[i + 1].to_int()
+      if (b1 & 0xC0) != 0x80 || b0 < 0xC2 {
+        return false
+      }
+      i = i + 2
+    } else if (b0 & 0xF0) == 0xE0 {
+      if i + 2 >= n {
+        return false
+      }
+      let b1 = data[i + 1].to_int()
+      let b2 = data[i + 2].to_int()
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+        return false
+      }
+      if b0 == 0xE0 && b1 < 0xA0 {
+        return false
+      }
+      if b0 == 0xED && b1 >= 0xA0 {
+        return false
+      }
+      i = i + 3
+    } else if (b0 & 0xF8) == 0xF0 {
+      if i + 3 >= n {
+        return false
+      }
+      let b1 = data[i + 1].to_int()
+      let b2 = data[i + 2].to_int()
+      let b3 = data[i + 3].to_int()
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+        return false
+      }
+      if b0 == 0xF0 && b1 < 0x90 {
+        return false
+      }
+      if b0 > 0xF4 || (b0 == 0xF4 && b1 >= 0x90) {
+        return false
+      }
+      i = i + 4
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+fn has_non_ascii(data : Bytes) -> Bool {
+  let mut i = 0
+  while i < data.length() {
+    if data[i].to_int() >= 0x80 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///| Authoritative full-input lossless check delegated directly to `encoding::Decoder` (fatal mode).
+///| Zero divergence from `packages/encoding` across all 40 WHATWG encodings.
+pub fn can_decode_losslessly(encoding : enc::Encoding, data : Bytes) -> Bool {
+  match encoding {
+    enc::Encoding::Utf8 => is_valid_utf8(data)
+    enc::Encoding::Replacement => false
+    _ =>
+    match enc::decode_with_options(
+      encoding,
+      data,
+      enc::DecodeOptions::new(true, false),
+    ) {
+      Ok(_) => true
+      Err(_) => false
+    }
+  }
+}
+
+///| Level 4b: Validate an HTML `<meta>` encoding declaration against the full input:
+///| 1. Must decode the entire input losslessly via `encoding::Decoder`.
+///| 2. If the declaration is non-UTF-8 but the full input is valid non-ASCII UTF-8 whose
+///|    decoded text quality clearly beats the declared encoding, reject the mislabeled `<meta>`.
+pub fn validate_declared_encoding(
+  encoding : enc::Encoding,
+  data : Bytes,
+) -> Bool {
+  if !can_decode_losslessly(encoding, data) {
+    return false
+  }
+  match encoding {
+    enc::Encoding::Utf8 => true
+    _ => {
+      if has_non_ascii(data) && is_valid_utf8(data) {
+        let utf8_text = enc::decode(enc::Encoding::Utf8, data)
+        let decl_text = enc::decode(encoding, data)
+        let decl_mode = match encoding {
+          enc::Encoding::Gbk => 1
+          enc::Encoding::Gb18030 => 1
+          enc::Encoding::Big5 => 2
+          enc::Encoding::ShiftJis => 3
+          _ => 0
+        }
+        let utf8_score = score_decoded_text(utf8_text, 0)
+        let decl_score = score_decoded_text(decl_text, decl_mode)
+        if utf8_score > decl_score {
+          return false
+        }
+      }
+      true
+    }
+  }
+}
+
+fn is_common_simplified_cp(cp : Int) -> Bool {
+  cp == 0x7684 ||
+  cp == 0x4E00 ||
+  cp == 0x662F ||
+  cp == 0x4E0D ||
+  cp == 0x4E86 ||
+  cp == 0x4EBA ||
+  cp == 0x5728 ||
+  cp == 0x6709 ||
+  cp == 0x6211 ||
+  cp == 0x4ED6 ||
+  cp == 0x8FD9 ||
+  cp == 0x4E2A ||
+  cp == 0x4EEC ||
+  cp == 0x4E2D ||
+  cp == 0x6765 ||
+  cp == 0x4E0A ||
+  cp == 0x5927 ||
+  cp == 0x4E3A ||
+  cp == 0x56FD ||
+  cp == 0x8BF4 ||
+  cp == 0x65F6 ||
+  cp == 0x4F1A ||
+  cp == 0x5BF9 ||
+  cp == 0x5F00 ||
+  cp == 0x540E ||
+  cp == 0x4E66 ||
+  cp == 0x7AE0 ||
+  cp == 0x7B2C ||
+  cp == 0x5C0F ||
+  cp == 0x957F ||
+  cp == 0x8FC7 ||
+  cp == 0x8FD8 ||
+  cp == 0x89C1 ||
+  cp == 0x6CA1 ||
+  cp == 0x4ECE ||
+  cp == 0x65E0 ||
+  cp == 0x5B66 ||
+  cp == 0x7ECF ||
+  cp == 0x5934 ||
+  cp == 0x95EE ||
+  cp == 0x4E0E ||
+  cp == 0x8BA9 ||
+  cp == 0x4F60 ||
+  cp == 0x597D
+}
+
+fn is_common_traditional_cp(cp : Int) -> Bool {
+  cp == 0x9019 ||
+  cp == 0x500B ||
+  cp == 0x5011 ||
+  cp == 0x4F86 ||
+  cp == 0x70BA ||
+  cp == 0x570B ||
+  cp == 0x8AAA ||
+  cp == 0x6642 ||
+  cp == 0x6703 ||
+  cp == 0x5C0D ||
+  cp == 0x958B ||
+  cp == 0x5F8C ||
+  cp == 0x66F8 ||
+  cp == 0x9577 ||
+  cp == 0x904E ||
+  cp == 0x9084 ||
+  cp == 0x898B ||
+  cp == 0x6C92 ||
+  cp == 0x5F9E ||
+  cp == 0x7121 ||
+  cp == 0x5B78 ||
+  cp == 0x7D93 ||
+  cp == 0x982D ||
+  cp == 0x554F ||
+  cp == 0x8207 ||
+  cp == 0x8B93 ||
+  cp == 0x9AD4 ||
+  cp == 0x9EDE ||
+  cp == 0x95DC ||
+  cp == 0x767C ||
+  cp == 0x6A5F ||
+  cp == 0x6A23 ||
+  cp == 0x7E41
+}
+
+///| Score decoded UTF-8 text quality over a bounded scoring window (up to 16 KiB of decoded text).
+///| `mode`: 0=UTF-8, 1=GB18030, 2=Big5, 3=Shift_JIS.
+fn score_decoded_text(text : String, mode : Int) -> Int {
+  let b = text.to_bytes()
+  let limit = if b.length() > 16384 { 16384 } else { b.length() }
+  let mut score = 0
+  let mut kana_count = 0
+  let mut halfwidth_kana_count = 0
+  let mut i = 0
+  while i < limit {
+    let b0 = b[i].to_int()
+    if b0 < 0x80 {
+      if b0 == 9 || b0 == 10 || b0 == 13 || (b0 >= 32 && b0 <= 126) {
+        score = score + 1
+      } else {
+        score = score - 15
+      }
+      i = i + 1
+    } else if (b0 & 0xF0) == 0xE0 && i + 2 < limit {
+      let b1 = b[i + 1].to_int()
+      let b2 = b[i + 2].to_int()
+      let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      if cp == 0xFFFD {
+        score = score - 80
+      } else if cp >= 0x3040 && cp <= 0x30FF {
+        kana_count = kana_count + 1
+        score = score +
+        (if mode == 3 { 30 } else if mode == 0 { 20 } else { 2 })
+      } else if cp >= 0x4E00 && cp <= 0x9FFF {
+        score = score + 6
+        if is_common_simplified_cp(cp) {
+          score = score + (if mode == 1 || mode == 0 { 16 } else { 4 })
+        }
+        if is_common_traditional_cp(cp) {
+          score = score + (if mode == 2 || mode == 0 { 20 } else { 4 })
+        }
+      } else if cp >= 0x3000 && cp <= 0x303F {
+        score = score + 10
+      } else if cp >= 0xFF01 && cp <= 0xFF5E {
+        score = score + 8
+      } else if cp >= 0xFF61 && cp <= 0xFF9F {
+        // Half-width katakana: frequently produced by misdecoded GBK/Big5 bytes;
+        // do NOT reward unconditionally.
+        halfwidth_kana_count = halfwidth_kana_count + 1
+        score = score - 4
+      } else {
+        score = score - 8
+      }
+      i = i + 3
+    } else if (b0 & 0xE0) == 0xC0 && i + 1 < limit {
+      score = score - 3
+      i = i + 2
+    } else if (b0 & 0xF8) == 0xF0 && i + 3 < limit {
+      score = score + 1
+      i = i + 4
+    } else {
+      // Stop cleanly at boundary if limit cut a multibyte UTF-8 sequence
+      break
+    }
+  }
+  // Penalize bogus Shift_JIS decodes that emit half-width katakana with zero full-width kana
+  if mode == 3 && halfwidth_kana_count > 0 && kana_count == 0 {
+    score = score - halfwidth_kana_count * 10
+  }
+  score
+}
+
+fn count_non_ascii_bytes(data : Bytes) -> Int {
+  let limit = if data.length() > 16384 { 16384 } else { data.length() }
+  let mut cnt = 0
+  let mut i = 0
+  while i < limit {
+    if data[i].to_int() >= 0x80 {
+      cnt = cnt + 1
+    }
+    i = i + 1
+  }
+  cnt
+}
+
+fn sort_candidates_desc(
+  cands : Array[(enc::Encoding, Int)],
+) -> Array[(enc::Encoding, Int)] {
+  let out : Array[(enc::Encoding, Int)] = []
+  let mut i = 0
+  while i < cands.length() {
+    out.push(cands[i])
+    i = i + 1
+  }
+  let mut a = 1
+  while a < out.length() {
+    let key = out[a]
+    let (_, ks) = key
+    let mut b = a - 1
+    while b >= 0 {
+      let (_, bs) = out[b]
+      if bs < ks {
+        out[b + 1] = out[b]
+        b = b - 1
+      } else {
+        break
+      }
+    }
+    out[b + 1] = key
+    a = a + 1
+  }
+  out
+}
+
+///| Five-level character encoding detection:
+///| 1. `explicit_hint` -> 2. BOM -> 3. HTTP `Content-Type` -> 4. validated HTML `<meta>`
+///| -> 5. Full-input strict UTF-8 -> CJK lossless filter + frequency scoring (GB18030 / Big5 / Shift_JIS).
+pub fn detect_charset(
+  data : Bytes,
+  explicit_hint : Option[String],
+  http_content_type : Option[String],
+) -> DetectedCharset {
+  let ambig_u32 = is_ambiguous_utf32le_bom(data)
+
+  // Level 1: Explicit caller hint (replacement encodings ignored to prevent silent data destruction)
+  match explicit_hint {
+    Some(cs) =>
+    if cs.length() > 0 {
+      match enc::Encoding::for_label_no_replacement(cs) {
+        Some(e) =>
+        return DetectedCharset::{
+          encoding: e,
+          label: encoding_canonical_label(e),
+          source: CharsetSource::ExplicitHint,
+          confidence: if can_decode_losslessly(e, data) {
+            Confidence::Definitive
+          } else {
+            Confidence::Lossy
+          },
+          candidates: [],
+          bom_ambiguous_utf32le: ambig_u32,
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+
+  // Level 2: BOM (delegated to `encoding::sniff_bom`)
+  match sniff_bom(data) {
+    Some(e) =>
+    return DetectedCharset::{
+      encoding: e,
+      label: encoding_canonical_label(e),
+      source: CharsetSource::Bom,
+      confidence: if ambig_u32 {
+        Confidence::Ambiguous
+      } else if can_decode_losslessly(e, data) {
+        Confidence::Definitive
+      } else {
+        Confidence::Lossy
+      },
+      candidates: [],
+      bom_ambiguous_utf32le: ambig_u32,
+    }
+    None => ()
+  }
+
+  // Level 3: HTTP Content-Type header
+  match http_content_type {
+    Some(ct) =>
+    match parse_http_content_type_charset(ct) {
+      Some(e) =>
+      return DetectedCharset::{
+        encoding: e,
+        label: encoding_canonical_label(e),
+        source: CharsetSource::HttpHeader,
+        confidence: if can_decode_losslessly(e, data) {
+          Confidence::Definitive
+        } else {
+          Confidence::Lossy
+        },
+        candidates: [],
+        bom_ambiguous_utf32le: false,
+      }
+      None => ()
+    }
+    None => ()
+  }
+
+  // Level 4: HTML <meta> validated against full input via `encoding::Decoder`
+  match extract_html_meta_charset(data) {
+    Some(e) =>
+    if validate_declared_encoding(e, data) {
+      return DetectedCharset::{
+        encoding: e,
+        label: encoding_canonical_label(e),
+        source: CharsetSource::HtmlMeta,
+        confidence: Confidence::Definitive,
+        candidates: [],
+        bom_ambiguous_utf32le: false,
+      }
+    }
+    None => ()
+  }
+
+  // Level 5a: Full-input strict RFC 3629 UTF-8 validation
+  if is_valid_utf8(data) {
+    return DetectedCharset::{
+      encoding: enc::Encoding::Utf8,
+      label: "utf-8",
+      source: CharsetSource::Utf8Strict,
+      confidence: Confidence::Definitive,
+      candidates: [],
+      bom_ambiguous_utf32le: false,
+    }
+  }
+
+  // Level 5b: CJK lossless filter + frequency scoring (GB18030 / Big5 / Shift_JIS)
+  let cjk_list : Array[(enc::Encoding, Int)] = [
+    (enc::Encoding::Gb18030, 1),
+    (enc::Encoding::Big5, 2),
+    (enc::Encoding::ShiftJis, 3),
+  ]
+  let lossless_cands : Array[(enc::Encoding, Int)] = []
+  let all_cands : Array[(enc::Encoding, Int)] = []
+  let mut ci = 0
+  while ci < cjk_list.length() {
+    let (e, mode) = cjk_list[ci]
+    let dec_res = enc::decode_with_options(
+      e,
+      data,
+      enc::DecodeOptions::new(true, false),
+    )
+    match dec_res {
+      Ok(txt) => {
+        let sc = score_decoded_text(txt, mode)
+        lossless_cands.push((e, sc))
+        all_cands.push((e, sc))
+      }
+      Err(_) => {
+        let txt = enc::decode(e, data)
+        let sc = score_decoded_text(txt, mode)
+        all_cands.push((e, sc))
+      }
+    }
+    ci = ci + 1
+  }
+
+  if lossless_cands.length() == 0 {
+    // No CJK candidate decoded the input losslessly -> report Lossy honestly
+    let ranked = sort_candidates_desc(all_cands)
+    let (best_e, _) = ranked[0]
+    return DetectedCharset::{
+      encoding: best_e,
+      label: encoding_canonical_label(best_e),
+      source: CharsetSource::HeuristicCjk,
+      confidence: Confidence::Lossy,
+      candidates: ranked,
+      bom_ambiguous_utf32le: false,
+    }
+  }
+
+  let ranked = sort_candidates_desc(lossless_cands)
+  let (best_e, best_score) = ranked[0]
+  let non_ascii = count_non_ascii_bytes(data)
+  let conf = if ranked.length() == 1 {
+    Confidence::Strong
+  } else {
+    let (_, second_score) = ranked[1]
+    let margin = best_score - second_score
+    if margin == 0 {
+      Confidence::Ambiguous
+    } else if non_ascii < 16 || margin < 20 {
+      Confidence::Weak
+    } else {
+      Confidence::Strong
+    }
+  }
+  DetectedCharset::{
+    encoding: best_e,
+    label: encoding_canonical_label(best_e),
+    source: CharsetSource::HeuristicCjk,
+    confidence: conf,
+    candidates: ranked,
+    bom_ambiguous_utf32le: false,
+  }
+}
+
+///| Detect charset and decode `data` lossily while exposing `had_errors` directly
+///| from `encoding::Decoder` (never inferred by counting U+FFFD in the text).
+pub fn decode_with_report(
+  data : Bytes,
+  explicit_hint : Option[String],
+  http_content_type : Option[String],
+) -> DecodeResult {
+  let detected = detect_charset(data, explicit_hint, http_content_type)
+  let dec = enc::Decoder::new(detected.encoding)
+  let text = match dec.decode_chunk(data, true) {
+    Ok(s) => s
+    Err(_) => ""
+  }
+  DecodeResult::{ text, detected, had_errors: dec.had_errors() }
+}
+
+///| Detect charset and decode `data` strictly: fails with `SniffDecodeError`
+///| if an explicit hint names an unsupported/replacement encoding or if decoding
+///| encounters any malformed byte sequence anywhere in the full input.
+pub fn decode_strict(
+  data : Bytes,
+  explicit_hint : Option[String],
+  http_content_type : Option[String],
+) -> Result[(String, DetectedCharset), SniffDecodeError] {
+  match explicit_hint {
+    Some(cs) =>
+    if cs.length() > 0 {
+      match enc::Encoding::for_label_no_replacement(cs) {
+        Some(_) => ()
+        None =>
+        return Err(SniffDecodeError::{
+          encoding: enc::Encoding::Replacement,
+          label: ascii_lower_string(cs),
+          source: CharsetSource::ExplicitHint,
+          byte_offset: 0,
+          message: "unsupported or replacement encoding hint: " + cs,
+        })
+      }
+    }
+    None => ()
+  }
+  let detected = detect_charset(data, explicit_hint, http_content_type)
+  match enc::decode_with_options(
+    detected.encoding,
+    data,
+    enc::DecodeOptions::new(true, false),
+  ) {
+    Ok(text) => Ok((text, detected))
+    Err(err) => {
+      let off = match err {
+        enc::DecodeError::MalformedSequence(pos) => pos
+        enc::DecodeError::TruncatedSequence(pos) => pos
+        enc::DecodeError::ReplacementEncoding => 0
+      }
+      Err(SniffDecodeError::{
+        encoding: detected.encoding,
+        label: detected.label,
+        source: detected.source,
+        byte_offset: off,
+        message: err.to_string(),
+      })
+    }
+  }
+}
+
+///| Convenience wrapper returning `(decoded_text, detected_charset)` (lossy-tolerant).
+pub fn decode_with_detection(
+  data : Bytes,
+  explicit_hint : Option[String],
+  http_content_type : Option[String],
+) -> (String, DetectedCharset) {
+  let rep = decode_with_report(data, explicit_hint, http_content_type)
+  (rep.text, rep.detected)
+}
