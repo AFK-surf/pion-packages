@@ -9242,6 +9242,14 @@ Across cases, the equal-weight geometric means of paired B/C ratios were 1.0017 
 
 The initial guard 44 wall signal did not repeat in two independent 31-pair checks (B/C 1.0303 and 1.0094). The competing CPU signal against Legacy also failed to repeat (Legacy/C 0.9973 and 0.9910). Small costs remain possible. Across separate runs, affine clearly improved over A but did not consistently improve over B. Pages 4 and 7 still trail Hayro. Cold, affine, moving and competing still trail Vello.
 
+### Folio and sparse_strip follow-up at 51e017e5
+
+[Current profiles, paired experiments and stress reproduction](packages/folio/bench/reports/native-render-019.md)
+
+Two 11-pair screens left Folio 0.1.8 and sparse_strip 0.1.7 unchanged. Row bucketing yielded 1.011× on moving and 0.989× on long4098 with admission disabled. Image sampling yielded 1.040× on page 32 and 0.943× on page 42 in steady rendering. The unchanged build already led Hayro by point estimate on both pages in that run.
+
+In five-round checks with matching output, Vello/Pion median wall ratios were 0.610× cold, 0.600× affine, 0.675× moving and 0.673× long4098 with admission disabled. Static replay and mixed scenes are separate. The single-line SIMD kernel accounted for 22.1–40.5% of the four miss profiles.
+
 ## Folio rendering 0.1.7 and sparse strip 0.1.6
 
 [Measurements, controls and all 77 checksums](packages/folio/bench/reports/native-render-017.md)
