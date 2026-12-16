@@ -7,7 +7,7 @@ Idiomatic pure Pion port of Rust [`pulldown-cmark`](https://github.com/pulldown-
 - **Upstream**: [`pulldown-cmark/pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark) `v0.13.1` (MIT)
 - **Specification**: [CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/) + GitHub Flavored Markdown (GFM) Tables, Strikethrough, Task Lists, Autolink Literals + CommonMark CJK-friendly emphasis amendments (Unicode 17)
 
-## Compliance & Test Coverage (`812 / 812` PASS, Native and Wasm32)
+## Compliance & Test Coverage (`815 / 815` PASS, Native and Wasm32)
 
 | Suite | Passed | Notes |
 | --- | ---: | --- |
@@ -213,6 +213,18 @@ rule pays it only where its `start` answers.
 
 The package ships no rules of its own.
 
+## HTML benchmarks for v0.5.1
+
+On Linux x86-64, all three implementations produced byte-identical HTML in 31 interleaved rounds. Times are medians in ms. The [full results](../../BENCHMARKS.md#markdown) include min, p95, throughput, RSS and SHA-256.
+
+| Corpus | 0.5.0 | 0.5.1 | Rust pulldown-cmark 0.13.6 | Rust time / 0.5.1 time | Pion peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CommonMark 0.31.2 `spec.txt` × 12 | 15.296 | 14.656 | 15.994 | 1.09× | 13.40 → 13.46 |
+| Mixed GFM | 24.174 | 23.374 | 27.216 | 1.16× | 24.21 → 19.78 |
+| Math + GFM | 270.106 | 112.984 | 129.203 | 1.14× | 236.50 → 119.12 |
+
+With math enabled and footnotes, both frontmatter formats and autolinks disabled, `to_html_pulldown_extended` writes directly from block and inline spans. Other extended configurations keep the event renderer. The scanner reuses a per-document index of math delimiters. Both renderers share the same math matching rules.
+
 ## Head-to-Head Benchmarks (`Darwin arm64`, `warmup=1`, `rounds=5`, SHA-256 Verified)
 
 Run via `scripts/bench_compare.py` with mandatory stdout SHA-256 byte-for-byte verification against Rust `pulldown-cmark 0.13.6` (`cargo build --release`, `opt-level = 3`, `lto = "thin"`), built with `pionc` (`AFK-surf/pion@a62689d5`).
@@ -256,7 +268,7 @@ Run via `scripts/bench_compare.py` with mandatory stdout SHA-256 byte-for-byte v
 
 50k nested `>` blockquotes and 32k nested lists run with 0 SIGSEGV; 3-way differential across 85,152 cases has `0` `direct != events` divergences.
 
-### Honest Bottleneck Analysis
+### Historical Darwin arm64 bottleneck analysis
 
 With `StringBuilder::with_capacity` + `StringBuilder::write_substring` (`pion_strbuf_push_slice`), 4×-unrolled 256-byte LUT HTML escaping, zero-allocation `val struct LinkInfo` span links, zero-tuple ref-def/fence scanners, top-level block & simple inline fast paths, and reduced RC traffic in `scan_inlines_to_ctx` / `process_emphasis`, `pion_markdown` reaches **84%–85%** of Rust `pulldown-cmark --release` end-to-end (**121.7 MB/s** CommonMark, **107.3 MB/s** Mixed GFM; in-process compute `9.16 ms` vs Rust `5.82 ms` on CommonMark and `12.11 ms` vs Rust `9.01 ms` on Mixed GFM) while using **6%–24% less Peak RSS than Rust** (`12.30 MiB vs 13.03 MiB` on CommonMark, `18.44 MiB vs 24.36 MiB` on Mixed GFM).
 

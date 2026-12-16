@@ -96,9 +96,9 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 
 | Package | Workload | Input | Pion Median | Reference Median | Speedup (vs Ref) | Pion Peak RSS | Ref Peak RSS |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `markdown` | CommonMark 0.31.2 `spec.txt` × 12 → HTML（v0.2.1 P49） | 2,458,295 B | 20.201 ms | 16.869 ms (`rust_pulldown_cmark`) | 0.84x | 12.30 MiB | 13.03 MiB |
-| `markdown` | Mixed GFM corpus → HTML（v0.2.1 P49） | 2,503,227 B | 23.326 ms | 19.904 ms (`rust_pulldown_cmark`) | 0.85x | 18.44 MiB | 24.36 MiB |
-| `markdown` | Mixed GFM corpus → HTML（v0.3.0 回归复测） | 2,503,227 B | 23.704 ms | 21.543 ms (`rust_pulldown_cmark`) | 0.91x | 18.44 MiB | — |
+| `markdown` | CommonMark 0.31.2 `spec.txt` × 12 → HTML（v0.5.1） | 2,458,295 B | 14.656 ms | 15.994 ms (`rust_pulldown_cmark`) | 1.09x | 13.46 MiB | 14.76 MiB |
+| `markdown` | Mixed GFM → HTML（v0.5.1） | 2,503,227 B | 23.374 ms | 27.216 ms (`rust_pulldown_cmark`) | 1.16x | 19.78 MiB | 25.87 MiB |
+| `markdown` | Math + GFM → HTML（v0.5.1） | 16,009,895 B | 112.984 ms | 129.203 ms (`rust_pulldown_cmark`) | 1.14x | 119.12 MiB | 153.50 MiB |
 | `markdown` | v0.3.0 `parse_document` 树状 AST（Mixed GFM） | 2,503,227 B | 35.851 ms (69.82 MB/s) | — | — | 33.84 MiB | — |
 | `markdown` | v0.3.0 `to_plain_text` 全文（`collapse_whitespace`） | 2,503,227 B | 41.174 ms (60.80 MB/s) | — | — | 34.88 MiB | — |
 | `markdown` | v0.3.0 `to_plain_text` 预览（`max_chars: 120` + 占位符） | 2,503,227 B | 34.076 ms (73.46 MB/s) | — | — | 33.86 MiB | — |
@@ -729,6 +729,30 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 ### markdown
 
 参考实现：Rust [`pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark)（`cargo build --release`，`opt-level = 3`，`lto = "thin"`，基准用 `0.13.6`）。`v0.2.1`（P49 性能优化）由 `AFK-surf/pion@a62689d5` 构建，`warmup=1`、`rounds=5`。详见 [`packages/markdown/README.md`](packages/markdown/README.md)。
+
+#### Markdown v0.5.1 · HTML 渲染
+
+Linux x86-64，AMD Ryzen 7 PRO 8845HS。Pion `1c9c44f7d3a92360c327e982129c0a49d164cedf` release，基线为 `pion-packages@2ae076c`。Rust 1.100.1 release，`pulldown-cmark =0.13.6`，thin LTO。用 `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 3` 运行 `scripts/bench_compare.py`，预热 1 轮，三方交替 31 轮，计入读文件和输出 HTML。采样前后一分钟负载为 9.35 和 9.47，机器上有其他任务。倍率为 Rust 中位数除以对应实现中位数。
+
+| 输入 | 实现 | 中位数 (ms) | 最小值 (ms) | P95 (ms) | MB/s | 峰值 RSS (MiB) | 相对 Rust |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CommonMark 0.31.2 `spec.txt` × 12 | Rust | 15.994 | 15.064 | 18.599 | 153.71 | 14.76 | 1.00× |
+| CommonMark 0.31.2 `spec.txt` × 12 | Pion 0.5.0 | 15.296 | 14.192 | 16.747 | 160.72 | 13.40 | 1.05× |
+| CommonMark 0.31.2 `spec.txt` × 12 | Pion 0.5.1 | 14.656 | 13.547 | 16.589 | 167.73 | 13.46 | 1.09× |
+| Mixed GFM | Rust | 27.216 | 23.457 | 32.057 | 91.98 | 25.87 | 1.00× |
+| Mixed GFM | Pion 0.5.0 | 24.174 | 21.534 | 26.928 | 103.55 | 24.21 | 1.13× |
+| Mixed GFM | Pion 0.5.1 | 23.374 | 19.248 | 24.523 | 107.10 | 19.78 | 1.16× |
+| Math + GFM | Rust | 129.203 | 124.638 | 179.516 | 123.91 | 153.50 | 1.00× |
+| Math + GFM | Pion 0.5.0 | 270.106 | 255.273 | 423.016 | 59.27 | 236.50 | 0.48× |
+| Math + GFM | Pion 0.5.1 | 112.984 | 105.952 | 178.105 | 141.70 | 119.12 | 1.14× |
+
+三方各轮的标准输出逐字节一致。CommonMark 语料取官方 `spec.txt` 从 `# Introduction` 起的正文，保留末尾换行，用一个 LF 连接 12 份。另两组使用 `packages/markdown/bench/run_bench.sh` 的 `gfm` 和 `math` 生成器。
+
+- CommonMark 0.31.2 `spec.txt` × 12，输入 2,458,295 B，输出 2,690,436 B，SHA-256 `a72cc1c4e54ce0990a10f277818f85a5e87db112e86b0bc84844b3c0ec54620a`。
+- Mixed GFM，输入 2,503,227 B，输出 4,976,832 B，SHA-256 `eb0ade9169dfd54fc25a08adb046413fa61bfb44182c6fd0a7310bb8aaf7eba3`。
+- Math + GFM，输入 16,009,895 B，输出 33,492,192 B，SHA-256 `bebdf574a6c475a8323569b13e163b0eb289148ca935e4fc1b444fbac224ed20`。
+
+数学输入在关闭脚注、两种 frontmatter 和自动链接时，由 `to_html_pulldown_extended` 直接输出 HTML，省去完整事件数组及复制。按文档复用美元符号索引，按源位置向前查找闭合符。单独运行 `--profile=alloc,rc`，数学语料的托管分配从 3,455,291 次降至 68,765 次，分配量从 212.30 MB 降至 56.18 MB。三组中位耗时分别降低 4.2%、3.3%、58.2%，CommonMark 峰值 RSS 增加 0.06 MiB，另两组分别减少 4.43 和 117.38 MiB。
 
 #### Markdown v0.5.0 · 数学和序列化
 
