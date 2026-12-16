@@ -387,3 +387,10 @@ whose output equals the Pion router's bit for bit).
 - The relay connection itself (HTTP upgrade, WebSocket, `RelayClient`) is the host's: the endpoint
   consumes `iroh_relay::ClientEvent`s and asks for sends.
 - STUN is a client for reflexive addresses; the endpoint answers no STUN requests.
+
+## Certificate serials (0.3.8)
+
+Certificate generation uses `crypto_accel::sha256` for the deterministic serial
+number, with the same input bytes and portable fallback. The
+[transfer benchmarks](../../BENCHMARKS.md#ml-kem-768-and-endpoint-benchmarks-crypto_accel-0116-quic-0315-iroh_endpoint-038)
+cover both single-path and multipath connections.
