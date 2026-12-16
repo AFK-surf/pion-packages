@@ -1,6 +1,6 @@
-# `ordered_collections` — Insertion-Order Preserving Collections, LRU Cache & Iterators
+# `ordered_collections` — Insertion-Order Preserving Collections, Queues, LRU Cache & Iterators
 
-Zero-dependency, 100% pure-Pion, `World`-free collection and iterator package providing insertion-order preserving `OrderedMap[K, V]`, `OrderedSet[T]`, O(1) amortized access-order `LruCache[K, V]`, lazy `Iter[T]` / `Iter2[A, B]`, `Cell[T]`, `Hasher` / `xxh_string`, and sequence helpers (`arr_*`, `bytes_*`, `opt_map`, `result_map`).
+Zero-dependency, 100% pure-Pion, `World`-free collection and iterator package providing insertion-order preserving `OrderedMap[K, V]`, `OrderedSet[T]`, O(1) amortized access-order `LruCache[K, V]`, double-ended and FIFO queues, a FIFO eviction map, lazy `Iter[T]` / `Iter2[A, B]`, `Cell[T]`, `Hasher` / `xxh_string`, and sequence helpers (`arr_*`, `bytes_*`, `opt_map`, `result_map`).
 
 ## License
 
@@ -12,6 +12,12 @@ All 14 `LruCache` storage fields are now `priv mut`. All 25 public method signat
 
 ## Public API
 
+- **`Deque[T]`** uses a power-of-two ring. `push_front`, `push_back`, `pop_front`, `pop_back`, `peek_front`, `peek_back` and zero-based `get` take amortized O(1). Empty pops, empty peeks and out-of-range indices return `None`. Popping clears the slot immediately.
+- **`FifoQueue[T]`** exposes `push`, `pop` and `peek` on the same ring. Push appends at the back. Pop and peek read the front.
+  - Both queues have `new()`, `with_capacity(n)` (rounds up to a power of two, minimum 8), `length()`, `is_empty()`, `clear()`, `each(f)`, stable in-place `retain(pred)` and `to_array()`. Reserving initializes O(capacity) slots. Clear keeps the allocation. Clear, traversal, filtering and snapshots take O(length). Callbacks run front to back and must not mutate the queue.
+- **`BoundedFifoMap[K, V]`** shares the intrusive node pool and hash index with `LruCache`. Key operations use `K : MapKey`. `new(max_entries)` sets a count limit. `unbounded()` leaves eviction to the caller.
+  - `put(k, v)` updates in place. `put_last(k, v)` moves an updated entry to the newest position. Both return only the evicted pair, or `None`. A nonpositive limit immediately returns the incoming pair and stores nothing.
+  - `get` and `contains` preserve order. `remove` returns the removed value. `peek_oldest` and `pop_oldest` return an optional pair. These operations and writes take expected amortized O(1). `keys` and `to_array` snapshot oldest first. Also provides `length`, `is_empty` and `clear`.
 - **`OrderedMap[K, V]`**: Insertion-order preserving hash map with `MapKey` trait, `new`, `new_by(hash, eq)`, `set`, `get`, `remove`, `contains`, `each`, `keys`, `values`, `length`, cursor accessors (`slot_len`, `slot_live`, `slot_key`, `slot_val` — callers must verify `slot_live(i)` before reading key/value, as `remove` clears dead slots immediately to release RC references), and lazy iterators (`ordered_map_iter2`, `ordered_map_iter_lazy`, `ordered_map_keys_iter`, `ordered_map_values_iter`). Internal storage fields (`keys_tbl`, `evals`) are implementation details and not part of the stability contract; use `values()` / `slot_live(i)` instead.
 - **`OrderedSet[T]`**: Insertion-order preserving hash set (`add`, `remove`, `contains`, `each`, `length`, set operations).
 - **`LruCache[K, V]`**: O(1) amortized access-order LRU cache backed by an intrusive doubly-linked node pool, free-slot list, and chained hash index (`MapKey`).
@@ -28,16 +34,40 @@ All 14 `LruCache` storage fields are now `priv mut`. All 25 public method signat
 
 Integer keys retain the lowbias32 bucket hash. For strides 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048 and 4096, the 4,096-key test used 3,629, 3,645, 3,639, 3,609, 3,596, 3,620, 3,630, 3,642, 3,627, 3,622, 3,624, 3,619 and 3,634 buckets respectively. All exceeded the 3,200 minimum.
 
-By default, `OrderedMap::new()` and `LruCache::new()` use deterministic 32-bit hashing (`MapKey`) so iteration order and bucket layout are reproducible for trusted keys. **It is not hash-flooding resistant**: when storing untrusted / attacker-controlled keys in `OrderedMap`, construct the map via `OrderedMap::new_by(hash, eq)` and supply a keyed hash function (e.g., SipHash or a secret-keyed PRF).
+Like `LruCache`, `BoundedFifoMap` uses deterministic 32-bit `MapKey` hashing. Neither protects against hash flooding. For untrusted keys use `OrderedMap::new_by(hash, eq)` with a keyed hash such as SipHash, or apply external flood protection.
 
 ## Verification
 
-- **Unit & Differential Tests**: 30 / 30 test groups pass (`pionc test --only-pkg packages/ordered_collections`), including ported Rust `lru` test cases, edge capacities (`cap <= 0`, `cap == 1`), `Int64::MAX` total-weight overflow protection, bucket size saturation and power-of-two stride tests, weight growth self-preservation, 100% hash collision & 5k bucket churn tests, and a 12,000-op randomized differential fuzz test against a naive reference oracle with per-step structural invariant verification.
-- **4-Mode `wasm_smoke`**: Native debug, Native release, Wasm32 debug (Node + `pion_wasm_rt.mjs`), and Wasm32 release produce byte-identical stdout (`110 B`, `sha256: f45a1c593b13dff846416f7eae5be9cc48af929bf41987b393f493d6e80d5aa3`).
+- **Unit & Differential Tests**: 37 / 37 test groups pass (`pionc test --only-pkg packages/ordered_collections`), including wrapped growth, 12,000 mixed deque operations against an array, 50,000 FIFO rotations, weak-reference release, same-key reinsertion, colliding FIFO keys, ported Rust `lru` test cases, edge capacities (`cap <= 0`, `cap == 1`), `Int64::MAX` total-weight overflow protection, bucket size saturation and power-of-two stride tests, weight growth self-preservation, 100% hash collision & 5k bucket churn tests, and a 12,000-op randomized differential fuzz test against a naive reference oracle with per-step structural invariant verification.
+- **4-Mode `wasm_smoke`**: Native debug, Native release, Wasm32 debug (Node + `pion_wasm_rt.mjs`), and Wasm32 release produce byte-identical stdout (`146 B`, `sha256: 3142e38382a6db9a0bc618de5502d852252d4d69b6b1df3b4332fa5eacaa3338`).
 - **Concurrency & Globals**: 0 mutable globals in `.pionsig`; 8-thread `packages/ordered_collections/thread_smoke` passes (`wrong=0`).
 - **ELF DCE Probe**: OrderedMap-only `--release` binary has 0 `LruCache` symbols (`nm`) and `+0 B` `.text` (`17521 B` vs `17521 B`).
 
 ## Benchmarks
+
+### FIFO and deque vs Rust
+
+Run `sh packages/ordered_collections/bench/run_fifo_bench.sh`. Linux x86_64, pinned to one CPU, Pion `1c9c44f7` (ABI v0.44) and Rust 1.100.0, both release builds. Each workload uses one warmup and five interleaved rounds with byte-identical stdout verified by `scripts/bench_compare.py`.
+
+The queue cases push and pop one million integers each with up to 4,096 live items. FIFO pops from the front. The deque alternates insertion ends and changes removal ends every two operations. Rust uses `VecDeque`. The map runs one million writes (25% updates) at a limit of 4,096 against Rust `HashMap` plus `VecDeque`. Checksums include all removals and the final contents in order.
+
+| Workload | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup vs Rust |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fifo | `rust` | 7.023 | 5.393 | 7.142 | 3.51 | 2.18 MiB | 1.00x (baseline) |
+| fifo | `pion` | 10.195 | 9.889 | 10.278 | 5.10 | 1.73 MiB | 0.69x |
+| fifo | `compact` | 8.888 | 8.629 | 12.417 | 4.44 | 1.73 MiB | 0.79x |
+| deque | `rust` | 7.667 | 5.798 | 7.771 | 3.83 | 2.12 MiB | 1.00x (baseline) |
+| deque | `pion` | 9.946 | 9.811 | 10.222 | 4.97 | 1.72 MiB | 0.77x |
+| map | `rust` | 25.793 | 25.458 | 27.920 | 25.79 | 2.32 MiB | 1.00x (baseline) |
+| map | `pion` | 41.611 | 39.486 | 43.680 | 41.61 | 1.73 MiB | 0.62x |
+
+`compact` is a benchmark-only Pion FIFO that copies live slots when the dead prefix reaches half the array. It took 12.8% less median time than the ring FIFO here. The public FIFO uses the deque ring to avoid periodic copies at steady capacity and share one implementation. Rust had lower medians across all three workloads. The Pion implementations used less peak RSS in this run.
+
+Verified stdout SHA-256 digests
+
+- fifo `692b9b329d2d11afb08af23ac05fba96d3a27b0c93613096184c32244cac6283`
+- deque `f718b13e4df739d1385753638b45a0a3183fe9cf188bec40dde851167db6121e`
+- map `03e6c57e6ab47463642b12c915b9ca16b40e06b9ad849910cdb1d21b4c1cbd33`
 
 ### `LruCache[Int, Int]` vs Rust `lru` 0.12.5
 
