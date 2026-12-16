@@ -8153,3 +8153,27 @@ unchanged. The following RC counts use the compiler's per-site map.
 | `receive_on` | 837157 | 522343 | -314814 (-37.61%) |
 | `receive_packet` | 278121 | 278121 | +0 (+0.00%) |
 | `mp_own` | 148196 | 148196 | +0 (+0.00%) |
+
+## `ordered_collections` v0.4.0 FIFO and deque vs Rust
+
+Run `sh packages/ordered_collections/bench/run_fifo_bench.sh`. Linux x86_64, pinned to one CPU, Pion `1c9c44f7` (ABI v0.44) and Rust 1.100.0, both release builds. Each workload uses one warmup and five interleaved rounds with byte-identical stdout verified by `scripts/bench_compare.py`.
+
+The queue cases push and pop one million integers each with up to 4,096 live items. FIFO pops from the front. The deque alternates insertion ends and changes removal ends every two operations. Rust uses `VecDeque`. The map runs one million writes (25% updates) at a limit of 4,096 against Rust `HashMap` plus `VecDeque`. Checksums include all removals and the final contents in order.
+
+| Workload | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup vs Rust |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fifo | `rust` | 7.023 | 5.393 | 7.142 | 3.51 | 2.18 MiB | 1.00x (baseline) |
+| fifo | `pion` | 10.195 | 9.889 | 10.278 | 5.10 | 1.73 MiB | 0.69x |
+| fifo | `compact` | 8.888 | 8.629 | 12.417 | 4.44 | 1.73 MiB | 0.79x |
+| deque | `rust` | 7.667 | 5.798 | 7.771 | 3.83 | 2.12 MiB | 1.00x (baseline) |
+| deque | `pion` | 9.946 | 9.811 | 10.222 | 4.97 | 1.72 MiB | 0.77x |
+| map | `rust` | 25.793 | 25.458 | 27.920 | 25.79 | 2.32 MiB | 1.00x (baseline) |
+| map | `pion` | 41.611 | 39.486 | 43.680 | 41.61 | 1.73 MiB | 0.62x |
+
+`compact` is a benchmark-only Pion FIFO that copies live slots when the dead prefix reaches half the array. It took 12.8% less median time than the ring FIFO here. The public FIFO uses the deque ring to avoid periodic copies at steady capacity and share one implementation. Rust had lower medians across all three workloads. The Pion implementations used less peak RSS in this run.
+
+Verified stdout SHA-256 digests
+
+- fifo `692b9b329d2d11afb08af23ac05fba96d3a27b0c93613096184c32244cac6283`
+- deque `f718b13e4df739d1385753638b45a0a3183fe9cf188bec40dde851167db6121e`
+- map `03e6c57e6ab47463642b12c915b9ca16b40e06b9ad849910cdb1d21b4c1cbd33`
