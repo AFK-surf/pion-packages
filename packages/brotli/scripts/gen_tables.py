@@ -1114,13 +1114,9 @@ def build_source() -> str:
         ["Static RFC 7932 context lookup table (2,048 entries)."],
     )
     lines.append("")
-    lines += fmt_array(
-        "static_dict",
-        "Byte",
-        [f"b'\\x{b:02X}'" for b in dict_bytes],
-        16,
-        ["Static RFC 7932 dictionary (122,784 bytes)."],
-    )
+    lines.append("///| Static RFC 7932 dictionary (122,784 bytes).")
+    raw = "".join(f"\\x{b:02X}" for b in dict_bytes)
+    lines.append(f'let static_dict : ImmBytes = ImmBytes::from_string("{raw}")')
     return "\n".join(lines) + "\n"
 
 
