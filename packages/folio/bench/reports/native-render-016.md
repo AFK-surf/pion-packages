@@ -1,10 +1,42 @@
 # Native Folio 0.1.6 and sparse_strip 0.1.5
 
-**Review candidate.** Row 41 regressed in both steady wall time and process CPU. Fill and row 39 also have adverse signals in independent follow-ups.
+All Pion release binaries use `PION_REV = eddb5a0ea176b6c93850fad48b804008354ca557` with the same local dependency chain from Folio through `folio_syntax 0.1.2` to `flate 0.1.11`. A is `cb3323559fadbb9134fa4853e7a4a8d87fe7b046`. The original B is `a4bf9728` (Z). H is the native Hayro O3 oracle. V is Vello CPU 0.3.0 with its u8 pipeline.
 
-All Pion release binaries use `PION_REV = eddb5a0ea176b6c93850fad48b804008354ca557` with the same local dependency chain from Folio through `folio_syntax 0.1.2` to `flate 0.1.11`. A is `cb3323559fadbb9134fa4853e7a4a8d87fe7b046`. B is the candidate in this change. H is the native Hayro O3 oracle. V is Vello CPU 0.3.0 with its u8 pipeline.
+The measurements used Linux x86-64 on a shared Ryzen 7 PRO 8845HS with `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 12`. The lock serializes participating benchmarks, but does not exclude other work. PDF invocations used one warm-up round, then fresh processes in alternating pair order or all six triplet permutations. Row 41 uses three 12-round blocks in the original Z run, with one discarded warm-up per block. Each steady sample is the mean of renders after the first, from 16 renders for 4, three for 41 and six elsewhere. One fresh process per sample provides a digest of its first render. Times are ms. Triples of times show min, median and nearest-rank p95. Delta is the change in median relative to A. Ratios are geometric means of paired observations. LB is the one-sided 95% Student t lower bound on the log scale transformed back to a ratio. Reverse LB uses the reciprocal observations. Bounds are per row and do not adjust for multiple comparisons. A/B and H/B above one favor B. A reverse bound above one indicates evidence of a slowdown.
 
-The measurements used Linux x86-64 on a shared Ryzen 7 PRO 8845HS with `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 12`. The lock serializes participating benchmarks, but does not exclude other work. PDF invocations used one warm-up round, then fresh processes in alternating pair order or all six triplet permutations. Row 41 uses three 12-round blocks in the final run, with one discarded warm-up per block. Each steady sample is the mean of renders after the first, from 16 renders for 4, three for 41 and six elsewhere. One fresh process per sample provides a digest of its first render. Times are ms. Triples of times show min, median and nearest-rank p95. Delta is the change in median relative to A. Ratios are geometric means of paired observations. LB is the one-sided 95% Student t lower bound on the log scale transformed back to a ratio. Reverse LB uses the reciprocal observations. Bounds are per row and do not adjust for multiple comparisons. A/B and H/B above one favor B. A reverse bound above one indicates evidence of a slowdown.
+## Follow-up after moving the hint to misses
+
+A is `cb332355`, Z is `a4bf9728`, and **Tip** includes the final miss-only hint change. All use Pion `eddb5a0e` and `flate 0.1.11`. On a cache hit the full key already matches the admitted path and transform. The generator copies coverage without reading, computing or updating the hint. On a miss it records the new hint, delaying replacement when the hint changed. The regression test runs A, A, B, A, A, A as successive path shapes and checks both admission and pixels against fresh contexts. The three earlier tests now enforce their checks in release mode too.
+
+All 77 Tip page records matched A. Each sparse strip mode combination (native or Wasm32, debug or release) passed 198 tests, with a successful Wasm smoke and zero wrong results in the eight-thread smoke. The earlier workspace and other package counts below apply to Z.
+
+The new PDF comparisons rotated all six A/Z/Tip orders on CPU 12 under the shared lock, with one discarded warm-up round and three renders per invocation on 41 or six on 39. Wall times omit the first render. CPU covers the process. Fill used two warm-ups and 31 rotating rounds of A/Z/Tip/Vello at 400 frames, checking the same output digest. Times are medians in ms. Each ratio gives the paired geometric mean, its one-sided 95% lower bound and the reciprocal lower bound. A/Tip and Z/Tip above one favor Tip.
+
+| Case | N | A | Z | Tip | A/Tip | Z/Tip | Tip/A |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 41 steady wall | 24 | 431.8748 | 431.3222 | 438.3385 | 0.9764/0.9643/1.0115 | 0.9822/0.9705/1.0061 | 1.0242/1.0115/0.9643 |
+| 41 process CPU | 24 | 1317.0920 | 1310.8170 | 1337.3875 | 0.9769/0.9675/1.0137 | 0.9770/0.9656/1.0117 | 1.0236/1.0137/0.9675 |
+| 39 steady wall | 63 | 1.5188 | 1.4976 | 1.5050 | 0.9979/0.9815/0.9856 | 0.9911/0.9751/0.9927 | 1.0021/0.9856/0.9815 |
+| 39 process CPU | 63 | 26.2620 | 26.0530 | 26.1390 | 0.9986/0.9870/0.9897 | 0.9946/0.9825/0.9932 | 1.0014/0.9897/0.9870 |
+| fill wall | 31 | 18.0178 | 17.9725 | 17.9439 | 0.9967/0.9756/0.9821 | 0.9973/0.9786/0.9840 | 1.0033/0.9821/0.9756 |
+
+Vello fill median was 42.8601 ms. Vello/Tip was 2.3878/2.3456 (GM/lower bound).
+
+**Row 41 still regressed against A.** Tip/A was 1.0242 on steady wall time and 1.0236 on process CPU. Both lower bounds exceeded one, as did the Tip/Z bounds (1.0061 and 1.0117). In this rotation Z/A was 1.0059 on steady wall time and 1.0000 on CPU, so the earlier 36-triplet Z slowdown did not repeat at the same magnitude. The comparison with Hayro still involves different pixels.
+
+On 39, neither the wall nor CPU comparison established a regression or a gain. Fill avoided the hit-time hint operations, but the 31 pairs did not establish an end-to-end speedup versus Z or A. Its previous slowdown signal did not reproduce in this rotation. The comparisons below preserve those earlier observations.
+
+The first five functions in a fresh SIGPROF profile of A on 41 accounted for 1,330 of 1,685 ticks across five processes with three renders each. All five moved by +576 bytes from A to Z and +544 bytes from A to Tip. Their normalized instruction sequences matched across all three binaries. The comparison removes instruction addresses, normalizes branch destinations to symbol plus offset, and masks package hashes and RIP-relative displacements. This rules out a changed instruction sequence in these functions under that comparison. It cannot establish that address placement caused a timing change or rule out changes in caller work.
+
+| Symbol | Ticks | Share | A | Z | Tip | Instructions each |
+| --- | --- | --- | --- | --- | --- | --- |
+| `folio_render.CalcProgram__run` | 778 | 46.17% | 0x1789c0 | 0x178c00 | 0x178be0 | 1203 |
+| `folio_render.sample_mesh_triangle` | 149 | 8.84% | 0x18c0c0 | 0x18c300 | 0x18c2e0 | 797 |
+| `folio_render.pow_exp2_parts` | 145 | 8.61% | 0x17df51 | 0x17e191 | 0x17e171 | 104 |
+| `folio_render.pow_log2_parts` | 133 | 7.89% | 0x17dc29 | 0x17de69 | 0x17de49 | 181 |
+| `folio_render.calc_binary` | 125 | 7.42% | 0x178568 | 0x1787a8 | 0x178788 | 309 |
+
+**Earlier measurements.** In the following original tables, B denotes Z at `a4bf9728`. Only the follow-up above measures Tip. The earlier A/B/H comparisons and risks are retained separately.
 
 ## Baseline against Hayro
 
@@ -42,11 +74,11 @@ Process CPU in ms per invocation, including startup, hashing and copies.
 
 ## Findings and remaining risks
 
-- **Row 41 regressed on both timers.** In 36 triplets steady median wall time rose from 439.7652 to 447.9615 ms. Paired B/A was 1.0352 with a lower bound of 1.0123. Process CPU rose from 1,343.1330 to 1,364.9240 ms per invocation, with B/A 1.0309 and lower bound 1.0118. The 21-pair screen with two renders had B/A 0.9750, so it missed this regression. The candidate fails the no-regression goal. The differing Hayro output does not affect the A/B comparison.
+- **Row 41 regressed on both timers.** In 36 triplets steady median wall time rose from 439.7652 to 447.9615 ms. Paired B/A was 1.0352 with a lower bound of 1.0123. Process CPU rose from 1,343.1330 to 1,364.9240 ms per invocation, with B/A 1.0309 and lower bound 1.0118. The 21-pair screen with two renders had B/A 0.9750, so it missed this regression. Z failed the no-regression goal. The differing Hayro output does not affect the A/B comparison.
 - Row 68 had steady B/A 1.0026 (lower bound 0.9469) and process CPU B/A 0.9974 (lower bound 0.9857) in 31 triplets. Neither establishes equivalence.
 - Long dropped from 218.2541 to 42.9544 ms per 400 frames (−80.32%). Paired A/B was 5.0736 with a 4.8239 lower bound. V/B was 3.2514. Peak RSS rose from 3.33 to 3.50 MiB. Cold and affine improved by factors of 1.0614 and 1.0945, but V/B was only 0.6040 and 0.5908. Seven of nine equal-output modes beat Vello by the lower bound.
 - Across the ten equal-output PDF triplets, B was faster than Hayro on eight by paired geometric mean and five by the lower bound (32, 33, 42, 66 and 67). On 4 and 7, H/B remained 0.7081 and 0.6525. The 63-pair check on 4 found a process CPU benefit (A/B 1.0321, lower bound 1.0236) without a clear steady wall benefit (0.9964). On 7 and 67 that check gave A/B 0.9573 and 0.9485 on the wall clock and 0.9998 and 1.0044 for CPU. The slower wall estimates warrant attention even though the reverse bounds fell below one.
-- **Fill and row 39 remain regression risks.** Fill A/B was 0.9923 initially. In a new 31-round comparison A/B was 0.9838 with a B/A lower bound of 1.0032, despite a V/B ratio of 2.3508. The hit path still computes an admission hint before comparing the full key. Row 39 process CPU A/B was 0.9975 in 31 pairs and 0.9916 in 63 pairs. The latter B/A lower bound reached 1.0026. Its steady A/B was 0.9955 and 0.9875 respectively.
+- **Fill and row 39 remain regression risks.** Fill A/B was 0.9923 initially. In a new 31-round comparison A/B was 0.9838 with a B/A lower bound of 1.0032, despite a V/B ratio of 2.3508. In Z the hit path still computes an admission hint before comparing the full key. Row 39 process CPU A/B was 0.9975 in 31 pairs and 0.9916 in 63 pairs. The latter B/A lower bound reached 1.0026. Its steady A/B was 0.9955 and 0.9875 respectively.
 - On 32, the initial B/A lower bounds were 1.0075 for wall time and 1.0070 for CPU. A fresh 63-pair batch gave A/B 0.9995 and 1.0078. On 42 the repeat gave 0.9965 and 0.9954. Clip had a B/A lower bound of 1.0063 initially and 0.9777 in a new batch. The follow-ups did not reproduce the warnings on 32 or clip. The shared host showed substantial load variation. Compare implementations within each batch and keep the independent observations separate.
 - A second 63-pair check started after both sibling CPUs were at least 80% idle over two seconds. On 39 the median rose from 1.469 to 1.521 ms. A/B was 0.9647 for steady wall time (B/A lower bound 1.0108) and 0.9944 for CPU (B/A lower bound 0.9882). On 7, 67 and 68 the corresponding wall ratios were 1.0019, 1.0063 and 1.0132. This start condition does not guarantee an idle host throughout the batch.
 
@@ -64,7 +96,7 @@ Row 31 spent more time in blitting, RGB resampling and PNG unfiltering than in a
 
 For cold and affine, line4 took 25.20% and 26.49%. F alone had A/F lower bounds of 1.0022 and 1.0018. M alone reached an A/M lower bound of 1.0398 on affine. Those screens do not establish a combined speedup. For long, the A profile includes 42.77% line4, 11.27% tile generation and 10.28% radix sort. A hit skips all three. The benchmark records the same path each frame, so the result does not carry over to continuously changing coordinates.
 
-A final isolated offset experiment I retained the exact points after Newton correction for the next refinement. On 7 the I/A wall and process CPU ratios were 1.0306 and 0.9771, with lower bounds of 0.9503 and 0.9476. Neither direction was conclusive. I is excluded. The candidate is Z, comprising the coverage budget and admission policy, delayed inverse evaluations and horizontal coverage reuse.
+A final isolated offset experiment I retained the exact points after Newton correction for the next refinement. On 7 the I/A wall and process CPU ratios were 1.0306 and 0.9771, with lower bounds of 0.9503 and 0.9476. Neither direction was conclusive. I is excluded. The first build was Z, comprising the coverage budget and admission policy, delayed inverse evaluations and horizontal coverage reuse.
 
 ## Code comparison for the guards
 
@@ -74,7 +106,7 @@ The first six symbols on 32 account for 1,413 of 2,014 ticks. Disassembly of tho
 
 The comparison covers 77/77 identical CLI records between A and B. Native and Wasm32 debug and release each passed 769 tests across the eight updated packages. All eight Wasm smokes passed. The sparse strip, Folio render and Folio thread smokes completed with eight threads and zero wrong results. The workspace passed 11,125 tests in one run. Source checks found no public declaration changes, World uses or mutable global annotations in those libraries. The dependency, catalog and index checks reported no new errors. Four unrelated index compatibility warnings remain in the baseline.
 
-## Final PDF comparisons
+## PDF comparisons for Z
 
 | Row | Document, page and px | N | A | B min/med/p95 | Δ | A/B, LB, reverse LB | H | H/test, LB | Pixels |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
