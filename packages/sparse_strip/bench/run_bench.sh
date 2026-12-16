@@ -29,10 +29,10 @@ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$build/cargo} cargo build --locked --releas
 rust_bin="${CARGO_TARGET_DIR:-$build/cargo}/release/sparse-strip-vello-bench"
 
 rounds=${ROUNDS_PER_SAMPLE:-120}
-for mode in fill stroke clip raster stroke-curves alias blend; do
+for mode in fill stroke clip raster stroke-curves alias blend cold affine long; do
   ops=$((rounds * 64))
   if [ "$mode" = blend ]; then ops=$((rounds * 128)); fi
-  if [ "$mode" = raster ]; then ops=$rounds; fi
+  if [ "$mode" = raster ] || [ "$mode" = long ]; then ops=$rounds; fi
   set --
   if [ "$mode" != stroke-curves ]; then
     set -- --impl "vello='$rust_bin' $mode $rounds"
