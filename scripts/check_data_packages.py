@@ -25,7 +25,7 @@ LIMIT = 256 * KIB
 
 # path: (kind, cap in bytes, generator script or None). Caps are the sizes when the gate came in.
 REGISTERED = {
-    "packages/brotli/src/tables.pion": ("data", 1142813, "packages/brotli/scripts/gen_tables.py"),
+    "packages/brotli/src/tables.pion": ("data", 1146177, "packages/brotli/scripts/gen_tables.py"),
     "packages/psl/src/psl_index.pion": ("data", 577644, "packages/psl/scripts/gen_psl_index.py"),
     "packages/encoding/src/tables.pion": ("data", 434342, None),
     "packages/folio_std14/src/data.pion": ("data", 355464, "scripts/gen_folio_data.py"),

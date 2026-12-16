@@ -1033,7 +1033,7 @@ def build_source() -> str:
             x >>= 1
         rev8.append(str(r))
 
-    # cmd_insert_lut & cmd_copy_lut (704 entries)
+    # cmd_lut (704 entries)
     insert_base = [
         0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578,
         1090, 2114, 6210, 22594,
@@ -1050,12 +1050,18 @@ def build_source() -> str:
         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24,
     ]
     cell_copy = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16]
-    cmd_insert_lut, cmd_copy_lut = [], []
+    cmd_lut = []
     for sym in range(704):
         ic = cell_insert[sym >> 6] + ((sym >> 3) & 7)
         cc = cell_copy[sym >> 6] + (sym & 7)
-        cmd_insert_lut.append(str((insert_bits[ic] << 16) | insert_base[ic]))
-        cmd_copy_lut.append(str((copy_bits[cc] << 16) | copy_base[cc]))
+        # 15 insert base, 12 copy base, 5 insert bits, 6 total extra bits,
+        # 2 distance context, 24 copy mask. All copy codes with extra
+        # bits have base >= 10, hence their context is always 3.
+        ib, cb = insert_bits[ic], copy_bits[cc]
+        ctx = min(copy_base[cc] - 2, 3)
+        packed = (insert_base[ic] | (copy_base[cc] << 15) | (ib << 27)
+                  | ((ib + cb) << 32) | (ctx << 38) | (((1 << cb) - 1) << 40))
+        cmd_lut.append(f"{packed}UL")
 
     # dict_offsets
     dict_offsets = [0] * 25
@@ -1092,9 +1098,7 @@ def build_source() -> str:
     lines.append("")
     lines += fmt_array("rev8", "Int", rev8, 16, ["8-bit bit-reversal lookup table (256 entries)."])
     lines.append("")
-    lines += fmt_array("cmd_insert_lut", "Int", cmd_insert_lut, 12, ["Precomputed 704-entry insert-length LUT: `(insert_bits << 16) | insert_base`."])
-    lines.append("")
-    lines += fmt_array("cmd_copy_lut", "Int", cmd_copy_lut, 12, ["Precomputed 704-entry copy-length LUT: `(copy_bits << 16) | copy_base`."])
+    lines += fmt_array("cmd_lut", "UInt64", cmd_lut, 5, ["Insert/copy bases, insert and total extra widths, distance context and copy mask."])
     lines.append("")
     lines += fmt_array("dict_bits", "Int", [str(x) for x in DICT_BITS], 16, ["RFC 7932 static dictionary word count log2 per length (0..24)."])
     lines.append("")
