@@ -1,6 +1,7 @@
 # html_to_markdown
 
-Convert HTML documents and fragments into CommonMark and GFM Markdown. Version 0.1.1
+Convert HTML documents and fragments into CommonMark and GFM Markdown. Version 0.1.2
+is 0.1.1 rebuilt against `markdown` 0.6.0 (no change of its own). Version 0.1.1
 streams balanced paragraphs, headings, simple formatting, lists, quotations
 and code directly into Markdown when the default depth limit is in effect.
 The writer accepts a restricted grammar with at most 16 nested containers
