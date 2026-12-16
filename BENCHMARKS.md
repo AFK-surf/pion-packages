@@ -8834,3 +8834,90 @@ run on the same shared Ryzen host measured 1,192.787 ms for A and 934.073 ms for
 The handshake median improved by 0.56%. Single-path transfer took 0.35% longer
 and multipath took 0.15% less time. Both transfers remained faster than Rust.
 The handshake loop does not isolate endpoint construction or use ML-KEM.
+
+## flate 0.1.9 and ico 0.1.2
+
+The baseline is `ac5b45f5` (flate 0.1.8, ico 0.1.1). Both builds use
+png 0.1.3 and Pion `1c9c44f7`, native release, on a shared Linux x86-64
+Ryzen 7 PRO 8845HS. Rust 1.100.0 uses image 0.25.10, flate2 1.1.11
+with the Rust backend, and adler2 2.0.1. Go is 1.24.4.
+
+The workloads and byte counts follow [the previous comparison](#png-013-and-flate-018).
+The ICO test decodes `png-32bpp-alpha.ico` and writes 4,096 RGBA bytes
+(SHA-256 `1c36e9d46fe44582f94be4db7d79d58ea259b0b2a59c7f3328974d0222bfaa97`).
+IDAT measures only the 579-byte zlib payload with a 4,128-byte limit and hint.
+Gzip levels 1 and 6 produced byte-identical streams before and after
+(102,743 and 77,754 bytes). Python gzip and Pion both decoded all six
+Pion, Go and Rust streams back to the input.
+
+Each row uses a single run of `scripts/bench_compare.py`, with one warmup,
+rotating execution order and stdout SHA-256 checks every round. A file
+lock serialized the runs on CPU 9. The table gives wall-clock medians
+including startup. Δ is the change in Pion time. Ref/new divides the Rust
+median (Go for PNG) by the new median. LB95 is a one-sided distribution-free
+95% lower bound on the median of **paired per-round ratios**, using the
+largest order statistic k with P[Binomial(n, 0.5) < k] ≤ 0.05. This can
+differ from a ratio of medians. Values near one with LB95 below one do
+not establish a lead.
+
+| Workload | n | Old ms | New ms | Δ time | Rust ms | Go ms | Ref/new | LB95 | Old/new LB95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ICO PNG ×2400 | 41 | 59.54 | 50.43 | -15.3% | 59.06 | — | 1.171× | 0.963 | 0.974 |
+| IDAT ×2400 | 21 | 31.27 | 25.19 | -19.5% | — | — | — | — | 1.029 |
+| PNG RGBA8 ×50 | 21 | 74.08 | 74.37 | +0.4% | — | 156.47 | 2.104× | 1.956 | 0.975 |
+| PNG palette ×50 | 21 | 46.79 | 45.75 | -2.2% | — | 93.32 | 2.040× | 1.984 | 0.996 |
+| PNG RGBA16 ×30 | 21 | 314.67 | 282.63 | -10.2% | — | 655.54 | 2.319× | 2.244 | 1.082 |
+| PNG Adam7 ×30 | 21 | 190.40 | 183.98 | -3.4% | — | 354.97 | 1.929× | 1.830 | 0.991 |
+| PNG gray ×50 | 21 | 60.03 | 59.71 | -0.5% | — | 93.39 | 1.564× | 1.509 | 1.002 |
+| PNG encode ×10 | 21 | 119.18 | 115.32 | -3.2% | — | 186.25 | 1.615× | 1.582 | 0.963 |
+| gzip mixed ×10 | 21 | 46.54 | 35.29 | -24.2% | 35.30 | 83.56 | 1.000× | 0.948 | 1.097 |
+| gzip L1 ×6 | 21 | 56.81 | 47.51 | -16.4% | 42.16 | 74.25 | 0.887× | 0.872 | 1.076 |
+| gzip L6 ×4 | 21 | 107.21 | 89.44 | -16.6% | 121.80 | 163.85 | 1.362× | 1.255 | 0.935 |
+| CRC + Adler ×32 | 21 | 75.44 | 39.70 | -47.4% | 42.74 | 44.46 | 1.077× | 0.770 | 1.159 |
+| gzip entropy ×8 | 21 | 59.24 | 38.45 | -35.1% | 34.50 | 88.40 | 0.897× | 0.877 | 1.205 |
+| gzip html ×8 | 21 | 111.49 | 70.06 | -37.2% | 91.73 | 273.73 | 1.309× | 1.145 | 1.000 |
+| gzip json ×8 | 21 | 152.91 | 132.49 | -13.4% | 138.98 | 373.34 | 1.049× | 0.962 | 0.896 |
+| gzip source ×8 | 21 | 132.58 | 124.66 | -6.0% | 146.76 | 409.44 | 1.177× | 0.848 | 0.921 |
+| gzip text ×8 | 21 | 78.36 | 80.80 | +3.1% | 94.63 | 207.71 | 1.171× | 1.079 | 0.948 |
+| gzip big16 ×2 | 21 | 137.68 | 114.49 | -16.8% | 114.67 | 286.45 | 1.002× | 1.007 | 1.150 |
+
+Level 1 and high-entropy gzip still trail Rust. The checksum wall-clock
+ratio is particularly sensitive to scheduling. Across the same 21 rounds,
+median child CPU time for CRC + Adler fell from 62.81 to 35.56 ms, versus
+29.13 ms in Rust (0.819×). Rust's crc32fast binary includes vector
+carry-less multiplication (`vpclmullqlqdq`, `vpclmulhqhqdq`). Pion uses
+scalar loads into a private, lazily initialized per-thread slicing table.
+The 16 KiB table has the same number of entries as before. The flate
+benchmark's ELF `.rodata` stayed at 7,144 bytes.
+
+The two higher wall medians were text (+3.1%) and PNG RGBA8 (+0.4%).
+Their median child CPU times fell from 71.85 to 69.78 ms and 69.22 to
+67.81 ms. Both comparisons include scheduler noise. The CPU times come
+from child resource usage deltas taken around each timed invocation.
+
+<details><summary>Wall-clock distribution, throughput and memory</summary>
+
+Minimum ms / p95 ms / MB/s / peak RSS MiB in the same run. The reference is Rust where available, otherwise Go.
+
+| Workload | Old | New | Reference | Additional Go |
+| --- | --- | --- | --- | --- |
+| ICO PNG ×2400 | 29.39 / 99.79 / 26.52 / 1.84 | 27.65 / 118.99 / 31.31 / 1.84 | 31.69 / 120.07 / 26.74 / 2.80 | — |
+| IDAT ×2400 | 18.02 / 59.53 / 316.81 / 1.74 | 18.80 / 62.63 / 393.33 / 1.74 | — | — |
+| PNG RGBA8 ×50 | 68.74 / 81.75 / 707.71 / 4.86 | 68.31 / 86.88 / 704.99 / 4.83 | 144.71 / 170.10 / 335.07 / 8.47 | — |
+| PNG palette ×50 | 43.04 / 53.87 / 1120.62 / 4.11 | 42.03 / 50.43 / 1145.91 / 4.10 | 88.53 / 106.60 / 561.82 / 8.49 | — |
+| PNG RGBA16 ×30 | 216.13 / 523.30 / 99.97 / 5.24 | 248.54 / 429.68 / 111.30 / 5.22 | 565.60 / 955.76 / 47.99 / 14.42 | — |
+| PNG Adam7 ×30 | 159.64 / 214.25 / 165.22 / 5.32 | 165.69 / 205.58 / 170.99 / 5.36 | 296.02 / 393.55 / 88.62 / 10.26 | — |
+| PNG gray ×50 | 55.42 / 71.48 / 873.32 / 3.99 | 54.63 / 66.29 / 878.06 / 3.98 | 84.07 / 105.02 / 561.40 / 7.90 | — |
+| PNG encode ×10 | 92.99 / 160.54 / 87.98 / 5.78 | 95.63 / 135.16 / 90.93 / 5.71 | 160.10 / 238.17 / 56.30 / 7.89 | — |
+| gzip mixed ×10 | 30.28 / 98.01 / 450.65 / 7.77 | 23.52 / 66.06 / 594.32 / 5.81 | 26.51 / 76.02 / 594.03 / 6.42 | 48.07 / 148.32 / 250.99 / 9.68 |
+| gzip L1 ×6 | 39.05 / 117.54 / 221.49 / 6.82 | 27.82 / 90.10 / 264.82 / 6.81 | 29.10 / 74.01 / 298.46 / 7.00 | 39.87 / 117.19 / 169.46 / 14.04 |
+| gzip L6 ×4 | 43.65 / 221.96 / 78.24 / 7.05 | 39.10 / 187.93 / 93.79 / 8.92 | 60.84 / 239.71 / 68.87 / 7.02 | 90.12 / 370.66 / 51.20 / 13.09 |
+| CRC + Adler ×32 | 56.02 / 108.49 / 889.55 / 3.69 | 36.06 / 85.25 / 1690.55 / 5.64 | 28.71 / 79.52 / 1570.15 / 4.22 | 31.82 / 123.91 / 1509.54 / 5.71 |
+| gzip entropy ×8 | 41.08 / 156.07 / 566.37 / 13.74 | 29.72 / 89.28 / 872.66 / 13.70 | 27.58 / 69.70 / 972.48 / 18.23 | 51.90 / 158.07 / 379.59 / 22.50 |
+| gzip html ×8 | 68.29 / 237.23 / 300.97 / 12.39 | 59.93 / 315.54 / 478.94 / 12.32 | 72.25 / 282.10 / 365.81 / 15.28 | 205.80 / 519.02 / 122.58 / 19.00 |
+| gzip json ×8 | 94.35 / 339.70 / 219.44 / 10.94 | 79.02 / 257.02 / 253.26 / 10.94 | 100.42 / 329.29 / 241.43 / 15.39 | 288.70 / 1006.78 / 89.88 / 19.40 |
+| gzip source ×8 | 89.74 / 360.03 / 253.08 / 10.81 | 80.18 / 276.11 / 269.17 / 10.84 | 93.58 / 203.07 / 228.63 / 17.43 | 259.58 / 756.31 / 81.95 / 19.79 |
+| gzip text ×8 | 73.31 / 105.45 / 191.55 / 6.32 | 67.56 / 154.88 / 185.75 / 6.35 | 82.92 / 134.36 / 158.62 / 7.96 | 178.31 / 278.38 / 72.26 / 12.14 |
+| gzip big16 ×2 | 122.16 / 173.58 / 243.71 / 39.11 | 102.36 / 170.60 / 293.07 / 39.11 | 104.75 / 229.06 / 292.61 / 40.30 | 252.30 / 609.11 / 117.14 / 71.53 |
+
+</details>
