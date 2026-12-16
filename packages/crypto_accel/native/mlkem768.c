@@ -327,8 +327,66 @@ static inline MK_AVX2 __m256i v_barrett(__m256i a) {
     return _mm256_sub_epi16(a, _mm256_mullo_epi16(t, q));
 }
 
-/* The forward NTT layers with len >= 16 (zeta indices 1..15), then the scalar tail. */
-static MK_AVX2 unsigned ntt_avx2_head(int16_t *r) {
+/* In each 32-coefficient tile, collect the lower and upper halves of every
+ * butterfly into x and y. The low and high 128-bit lanes handle independent
+ * 16-coefficient blocks. Each shuffle is undone before storing the tile. */
+static inline MK_AVX2 void butterfly(__m256i *x, __m256i *y, __m256i z, int inverse) {
+    __m256i zq = _mm256_mullo_epi16(z, _mm256_set1_epi16(QINV));
+    __m256i a = *x, b = *y;
+    if (inverse) {
+        *x = v_barrett(_mm256_add_epi16(a, b));
+        *y = v_fqmul_c(_mm256_sub_epi16(b, a), z, zq);
+    } else {
+        __m256i t = v_fqmul_c(b, z, zq);
+        *x = _mm256_add_epi16(a, t);
+        *y = _mm256_sub_epi16(a, t);
+    }
+}
+
+static inline MK_AVX2 void short_layers(int16_t *r, int inverse) {
+    for (unsigned i = 0; i < 8; ++i, r += 32) {
+        /* Inverse twiddles descend from the last index in each layer. */
+        const int step = inverse ? -1 : 1;
+        const int16_t *u = zetas + (inverse ? 31 - 2*i : 16 + 2*i);
+        const int16_t *v = zetas + (inverse ? 63 - 4*i : 32 + 4*i);
+        const int16_t *w = zetas + (inverse ? 127 - 8*i : 64 + 8*i);
+        __m256i z8 = _mm256_set_m128i(_mm_set1_epi16(u[step]), _mm_set1_epi16(u[0]));
+        __m256i z4 = _mm256_setr_epi16(v[0], v[0], v[0], v[0], v[step], v[step], v[step], v[step],
+                                       v[2*step], v[2*step], v[2*step], v[2*step],
+                                       v[3*step], v[3*step], v[3*step], v[3*step]);
+        __m128i tw = _mm_loadu_si128((const __m128i *)(const void *)(inverse ? w - 7 : w));
+        if (inverse) tw = _mm_shuffle_epi8(tw, _mm_setr_epi8(14,15,12,13,10,11,8,9,6,7,4,5,2,3,0,1));
+        __m256i z2 = _mm256_cvtepu16_epi32(tw);
+        z2 = _mm256_or_si256(z2, _mm256_slli_epi32(z2, 16));
+
+        __m256i a = _mm256_loadu_si256((const __m256i *)(const void *)r);
+        __m256i b = _mm256_loadu_si256((const __m256i *)(const void *)(r + 16));
+        __m256i x = _mm256_permute2x128_si256(a, b, 0x20);
+        __m256i y = _mm256_permute2x128_si256(a, b, 0x31);
+        if (!inverse) butterfly(&x, &y, z8, 0);
+        a = _mm256_unpacklo_epi64(x, y);
+        b = _mm256_unpackhi_epi64(x, y);
+        if (!inverse) butterfly(&a, &b, z4, 0);
+        /* Pair order within each 128-bit lane: 0, 2, 1, 3. */
+        x = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b), 0x88));
+        y = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(a), _mm256_castsi256_ps(b), 0xdd));
+        butterfly(&x, &y, _mm256_shuffle_epi32(z2, 0xd8), inverse);
+        a = _mm256_unpacklo_epi32(x, y);
+        b = _mm256_unpackhi_epi32(x, y);
+        if (inverse) butterfly(&a, &b, z4, 1);
+        x = _mm256_unpacklo_epi64(a, b);
+        y = _mm256_unpackhi_epi64(a, b);
+        if (inverse) butterfly(&x, &y, z8, 1);
+        else {
+            x = v_barrett(x);
+            y = v_barrett(y);
+        }
+        _mm256_storeu_si256((__m256i *)(void *)r, _mm256_permute2x128_si256(x, y, 0x20));
+        _mm256_storeu_si256((__m256i *)(void *)(r + 16), _mm256_permute2x128_si256(x, y, 0x31));
+    }
+}
+
+static MK_AVX2 void ntt_avx2(int16_t *r) {
     unsigned k = 1;
     for (unsigned len = 128; len >= 16; len >>= 1) {
         for (unsigned start = 0; start < 256; start += 2 * len) {
@@ -343,14 +401,7 @@ static MK_AVX2 unsigned ntt_avx2_head(int16_t *r) {
             }
         }
     }
-    return k;
-}
-
-static MK_AVX2 void reduce_avx2(int16_t *r) {
-    for (unsigned j = 0; j < MLKEM_N; j += 16) {
-        __m256i x = _mm256_loadu_si256((const __m256i *)(const void *)&r[j]);
-        _mm256_storeu_si256((__m256i *)(void *)&r[j], v_barrett(x));
-    }
+    short_layers(r, 0);
     _mm256_zeroupper();
 }
 
@@ -385,35 +436,39 @@ static inline MK_AVX2 __m256i v_fqmul(__m256i a, __m256i b) {
     return _mm256_sub_epi16(_mm256_mulhi_epi16(a, b), _mm256_mulhi_epi16(t, q));
 }
 
-/* poly_basemul on 32-coefficient chunks: split each into the first and second elements of
- * its pairs, multiply lane by lane, interleave back. Same lane arithmetic as the scalar code. */
-static MK_AVX2 void basemul_avx2(int16_t *r, const int16_t *a, const int16_t *b) {
+/* Accumulate all three products in split lanes (sum bounded by 6q),
+ * then reduce and interleave just once per 32 coefficients. */
+static MK_AVX2 void polyvec_basemul_acc_avx2(int16_t *r, const polyvec *a, const polyvec *b) {
     const __m256i split = _mm256_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
                                            0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
-    const __m256i join = _mm256_setr_epi8(0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
-                                          0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15);
     for (unsigned c = 0; c < 8; ++c) {
-        const int16_t *x = a + 32 * c, *y = b + 32 * c;
-        __m256i a0 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)x), split);
-        __m256i a1 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(x + 16)), split);
-        __m256i b0 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)y), split);
-        __m256i b1 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(y + 16)), split);
-        __m256i ae = _mm256_unpacklo_epi64(a0, a1), ao = _mm256_unpackhi_epi64(a0, a1);
-        __m256i be = _mm256_unpacklo_epi64(b0, b1), bo = _mm256_unpackhi_epi64(b0, b1);
-        __m256i zv = _mm256_loadu_si256((const __m256i *)(const void *)bm_zeta[c]);
-        __m256i zq = _mm256_loadu_si256((const __m256i *)(const void *)bm_zetaq[c]);
-        __m256i re = _mm256_add_epi16(v_fqmul_c(v_fqmul(ao, bo), zv, zq), v_fqmul(ae, be));
-        __m256i ro = _mm256_add_epi16(v_fqmul(ae, bo), v_fqmul(ao, be));
-        __m256i r0 = _mm256_shuffle_epi8(_mm256_unpacklo_epi64(re, ro), join);
-        __m256i r1 = _mm256_shuffle_epi8(_mm256_unpackhi_epi64(re, ro), join);
+        __m256i re = _mm256_setzero_si256(), ro = _mm256_setzero_si256();
+        for (unsigned i = 0; i < MLKEM_K; ++i) {
+            const int16_t *x = a->v[i].c + 32 * c, *y = b->v[i].c + 32 * c;
+            __m256i a0 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)x), split);
+            __m256i a1 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(x + 16)), split);
+            __m256i b0 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)y), split);
+            __m256i b1 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(y + 16)), split);
+            __m256i ae = _mm256_unpacklo_epi64(a0, a1), ao = _mm256_unpackhi_epi64(a0, a1);
+            __m256i be = _mm256_unpacklo_epi64(b0, b1), bo = _mm256_unpackhi_epi64(b0, b1);
+            __m256i zv = _mm256_loadu_si256((const __m256i *)(const void *)bm_zeta[c]);
+            __m256i zq = _mm256_loadu_si256((const __m256i *)(const void *)bm_zetaq[c]);
+            re = _mm256_add_epi16(re, _mm256_add_epi16(v_fqmul_c(v_fqmul(ao, bo), zv, zq), v_fqmul(ae, be)));
+            ro = _mm256_add_epi16(ro, _mm256_add_epi16(v_fqmul(ae, bo), v_fqmul(ao, be)));
+        }
+        re = v_barrett(re);
+        ro = v_barrett(ro);
+        __m256i r0 = _mm256_unpacklo_epi16(re, ro);
+        __m256i r1 = _mm256_unpackhi_epi16(re, ro);
         _mm256_storeu_si256((__m256i *)(void *)(r + 32 * c), r0);
         _mm256_storeu_si256((__m256i *)(void *)(r + 32 * c + 16), r1);
     }
     _mm256_zeroupper();
 }
 
-/* The inverse NTT layers with len >= 16 (from zeta index k down) and the final scaling. */
-static MK_AVX2 void invntt_avx2_tail(int16_t *r, unsigned k) {
+static MK_AVX2 void invntt_avx2(int16_t *r) {
+    short_layers(r, 1);
+    unsigned k = 15;
     for (unsigned len = 16; len <= 128; len <<= 1) {
         for (unsigned start = 0; start < 256; start += 2 * len) {
             int16_t z = zetas[k--];
@@ -439,14 +494,14 @@ static MK_AVX2 void invntt_avx2_tail(int16_t *r, unsigned k) {
 /* Forward NTT, output in bit-reversed order; coefficients grow by at most 7q. */
 static void poly_ntt(poly *p) {
     int16_t *r = p->c;
-    unsigned k = 1, top = 128;
+    unsigned k = 1;
 #if defined(MLKEM_AVX2)
     if (mk_use_avx2()) {
-        k = ntt_avx2_head(r);
-        top = 8;
+        ntt_avx2(r);
+        return;
     }
 #endif
-    for (unsigned len = top; len >= 2; len >>= 1) {
+    for (unsigned len = 128; len >= 2; len >>= 1) {
         for (unsigned start = 0; start < 256; start += 2 * len) {
             int16_t zeta = zetas[k++];
             for (unsigned j = start; j < start + len; ++j) {
@@ -456,12 +511,6 @@ static void poly_ntt(poly *p) {
             }
         }
     }
-#if defined(MLKEM_AVX2)
-    if (mk_use_avx2()) {
-        reduce_avx2(r);
-        return;
-    }
-#endif
     for (unsigned i = 0; i < MLKEM_N; ++i) r[i] = barrett_reduce(r[i]);
 }
 
@@ -469,12 +518,14 @@ static void poly_ntt(poly *p) {
 static void poly_invntt_tomont(poly *p) {
     int16_t *r = p->c;
     const int16_t f = 1441; /* 2^32 / 128 mod q */
-    unsigned k = 127, top = 128;
+    unsigned k = 127;
 #if defined(MLKEM_AVX2)
-    int vec = mk_use_avx2();
-    if (vec) top = 8;
+    if (mk_use_avx2()) {
+        invntt_avx2(r);
+        return;
+    }
 #endif
-    for (unsigned len = 2; len <= top; len <<= 1) {
+    for (unsigned len = 2; len <= 128; len <<= 1) {
         for (unsigned start = 0; start < 256; start += 2 * len) {
             int16_t zeta = zetas[k--];
             for (unsigned j = start; j < start + len; ++j) {
@@ -485,24 +536,12 @@ static void poly_invntt_tomont(poly *p) {
             }
         }
     }
-#if defined(MLKEM_AVX2)
-    if (vec) {
-        invntt_avx2_tail(r, k);
-        return;
-    }
-#endif
     for (unsigned j = 0; j < MLKEM_N; ++j) r[j] = fqmul(r[j], f);
 }
 
 /* r = a * b in the NTT domain (pairs of degree-1 products modulo X^2 - zeta); every output
  * coefficient lies in (-2q, 2q). */
 static void poly_basemul(poly *r, const poly *a, const poly *b) {
-#if defined(MLKEM_AVX2)
-    if (mk_use_avx2()) {
-        basemul_avx2(r->c, a->c, b->c);
-        return;
-    }
-#endif
     for (unsigned i = 0; i < 64; ++i) {
         int16_t zeta = zetas[64 + i];
         const int16_t *x = &a->c[4 * i], *y = &b->c[4 * i];
@@ -517,6 +556,12 @@ static void poly_basemul(poly *r, const poly *a, const poly *b) {
 /* r = sum_i a[i] * b[i] (NTT domain), Barrett-reduced; the sum of three terms stays in
  * (-6q, 6q), inside int16_t. */
 static void polyvec_basemul_acc(poly *r, const polyvec *a, const polyvec *b) {
+#if defined(MLKEM_AVX2)
+    if (mk_use_avx2()) {
+        polyvec_basemul_acc_avx2(r->c, a, b);
+        return;
+    }
+#endif
     poly t;
     poly_basemul(r, &a->v[0], &b->v[0]);
     for (unsigned i = 1; i < MLKEM_K; ++i) {
@@ -861,7 +906,8 @@ static void gen_matrix(polyvec a[MLKEM_K], const uint8_t rho[32], int transposed
             xy[n][0] = (uint8_t)(transposed ? i : j);
             xy[n][1] = (uint8_t)(transposed ? j : i);
             if (++n == 4 || k + 1 == MLKEM_K * MLKEM_K) {
-                poly_uniform_x4(r, n, rho, (const uint8_t(*)[2])xy);
+                if (n == 1) poly_uniform(r[0], rho, xy[0][0], xy[0][1]);
+                else poly_uniform_x4(r, n, rho, (const uint8_t(*)[2])xy);
                 n = 0;
             }
         }
@@ -904,6 +950,9 @@ static void kpke_keygen(uint8_t ek[EK_BYTES], uint8_t dk_pke[POLYVECBYTES], cons
     SHA3_512(buf, in, 33);
     const uint8_t *rho = buf, *sigma = buf + 32;
     polyvec a[MLKEM_K], s, e, t;
+#ifdef MLKEM_PUBLIC_RHO
+    MLKEM_PUBLIC_RHO(rho);
+#endif
     gen_matrix(a, rho, 0);
     poly *noise[2 * MLKEM_K];
     for (unsigned i = 0; i < MLKEM_K; ++i) {

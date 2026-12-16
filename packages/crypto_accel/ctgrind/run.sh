@@ -1,7 +1,7 @@
 #!/bin/sh
 # Constant-time regression gate for the crypto_accel native kernels (x86-64 Linux).
 #
-# Builds ctgrind.c against native/{aes_gcm,curve25519,sha512,sha256}.c at -O2 and runs it under
+# Builds ctgrind.c against native/{aes_gcm,curve25519,sha512,sha256,mlkem768}.c at -O2 and runs it under
 # Valgrind memcheck with every secret input marked undefined: any branch or memory address that
 # depends on a secret is an error, and the gate requires 0 errors. negative.c then checks the
 # checker: a secret branch, a secret table index and an early-exit compare must each make
@@ -75,4 +75,7 @@ if ! $VG "$OUT/ctgrind" check "$FE64"; then
     echo "ctgrind: FAIL: secret-dependent branch or memory address (or wrong result) above" >&2
     exit 1
 fi
+$CC $CFLAGS "$HERE/ct_mlkem.c" -o "$OUT/ct_mlkem"
+"$OUT/ct_mlkem"
+$VG "$OUT/ct_mlkem"
 echo "ctgrind: OK, 0 memcheck errors"

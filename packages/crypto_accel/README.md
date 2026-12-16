@@ -403,3 +403,17 @@ memcheck does not see variable-latency instructions.
 Run the Go standard library comparison with
 `sh packages/crypto_accel/bench/run_bench.sh /tmp/crypto-accel-bench` from the
 repository root on a supported native machine.
+
+## ML-KEM-768 (0.1.16)
+
+The AVX2 path now runs all seven forward and inverse NTT layers in vectors
+and accumulates the three polynomial products before interleaving the result.
+Matrix expansion uses scalar SHAKE for the ninth polynomial.
+The constant-time gate exercises scalar and available AVX2 paths, including
+implicit rejection. It treats the public matrix seed and encapsulation key
+as public while tracking the secret noise seed, private coefficients and messages.
+
+On a Ryzen 7 PRO 8845HS the median for keygen, encapsulation and decapsulation
+fell from 70.25 to 53.83 µs per triplet. aws-lc-rs took 43.99 µs. See the
+[benchmark results](../../BENCHMARKS.md#ml-kem-768-and-endpoint-benchmarks-crypto_accel-0116-quic-0315-iroh_endpoint-038)
+for the paired ratios and run conditions.

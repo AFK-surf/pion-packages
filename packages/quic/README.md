@@ -490,3 +490,11 @@ exhaustive matches on `QuicEvent` need an arm for it. `EndpointConfig` has the n
 `extensions`; literals built with `..EndpointConfig::new(..)` are unchanged. `QuicClient::new`,
 `with_congestion_control`, `with_bbr`, `QuicServer::new` and `with_bbr` take an optional last
 argument `extensions`.
+
+## Endpoint key derivation (0.3.15)
+
+Server endpoints use the TLS 1.3 HKDF-SHA256 implementation for the address
+token, stateless reset and routing keys. Address tokens use the AES-128-GCM
+backend selected by `crypto_accel`. The labels and token format are unchanged.
+The [handshake benchmark](../../BENCHMARKS.md#ml-kem-768-and-endpoint-benchmarks-crypto_accel-0116-quic-0315-iroh_endpoint-038)
+reuses the endpoint across all connections.

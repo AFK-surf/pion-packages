@@ -8539,3 +8539,46 @@ Verified stdout SHA-256 digests
 - fifo `692b9b329d2d11afb08af23ac05fba96d3a27b0c93613096184c32244cac6283`
 - deque `f718b13e4df739d1385753638b45a0a3183fe9cf188bec40dde851167db6121e`
 - map `03e6c57e6ab47463642b12c915b9ca16b40e06b9ad849910cdb1d21b4c1cbd33`
+
+## ML-KEM-768 and endpoint benchmarks (crypto_accel 0.1.16, quic 0.3.15, iroh_endpoint 0.3.8)
+
+A is `2ae076cd` and B is the updated package set. Linux x86-64, release builds with
+Pion `1c9c44f7d3a9` and the locked Rust benchmarks. Each workload ran on one pinned
+CPU with one warmup and nine rotating rounds using `scripts/bench_compare.py`.
+All stdout hashes matched within each workload. Times are median / min / P95 in ms.
+Ratios show the ratio of medians followed by the median of same-round ratios
+[min, interpolated P95]. Values above 1 favor B.
+
+The Ryzen 7 PRO 8845HS ran 20,000 keygen + encaps + decaps operations per sample
+against aws-lc-rs 1.20.0. The Xeon 2.20 GHz VM ran 200 X25519 handshakes with one
+reused server endpoint and two relay-to-direct workloads against noq-proto 1.7.
+Both transfers use 64 MiB each way plus 20,000 1,000-byte datagrams. Rust uses
+a single path in both comparisons. Pion keeps the relay as backup in the last row.
+
+| Workload | Implementation | ms | ns/op or MB/s | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| ML-KEM-768 | A | 1404.925 / 1119.730 / 1651.028 | 70246.25 | 2.05 |
+| ML-KEM-768 | B | 1076.546 / 983.274 / 1306.102 | 53827.31 | 2.01 |
+| ML-KEM-768 | rust | 879.804 / 801.765 / 995.947 | 43990.18 | 3.26 |
+| QUIC handshakes | A | 106.126 / 105.834 / 107.475 | 530632.60 | 2.62 |
+| QUIC handshakes | B | 105.528 / 105.144 / 106.503 | 527639.32 | 2.62 |
+| QUIC handshakes | rust | 130.348 / 129.743 / 132.280 | 651742.00 | 4.00 |
+| Single path | A | 346.138 / 343.092 / 347.178 | 445.54 | 5.88 |
+| Single path | B | 347.342 / 345.219 / 352.760 | 443.99 | 5.75 |
+| Single path | rust | 388.876 / 387.092 / 392.553 | 396.57 | 15.50 |
+| Multipath | A | 357.359 / 354.787 / 359.827 | 431.55 | 6.00 |
+| Multipath | B | 356.808 / 353.046 / 361.958 | 432.21 | 6.00 |
+| Multipath | rust | 388.263 / 384.583 / 394.278 | 397.20 | 15.59 |
+
+| Workload | A / B | Rust / B |
+| --- | ---: | ---: |
+| ML-KEM-768 | 1.3050× / 1.2481 [0.9417, 1.4675] | 0.8172× / 0.8417 [0.6192, 0.9127] |
+| QUIC handshakes | 1.0057× / 1.0048 [1.0010, 1.0152] | 1.2352× / 1.2312 [1.2269, 1.2524] |
+| Single path | 0.9965× / 0.9993 [0.9784, 1.0016] | 1.1196× / 1.1192 [1.1065, 1.1345] |
+| Multipath | 1.0015× / 1.0024 [0.9829, 1.0087] | 1.0882× / 1.0893 [1.0663, 1.1100] |
+
+ML-KEM improved over A but still trails aws-lc-rs. A separate alternating AB/BA
+run on the same shared Ryzen host measured 1,192.787 ms for A and 934.073 ms for B.
+The handshake median improved by 0.56%. Single-path transfer took 0.35% longer
+and multipath took 0.15% less time. Both transfers remained faster than Rust.
+The handshake loop does not isolate endpoint construction or use ML-KEM.
