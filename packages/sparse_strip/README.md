@@ -53,3 +53,11 @@ opacity and clip layers, strokes with dashes, translucent colours, canvases such
 1024x1325) are rendered by `vello_cpu 0.3.0` compiled for wasm32 `+simd128` under Node and by this
 package on native and on Wasm32; the RGBA hashes are compared scene by scene. `golden_test.pion`
 holds a few of those scenes with the Rust hashes.
+
+## 0.1.1
+
+Repeated frames can reuse up to 128 small path masks after `reset`. Each slot compares the path contents,
+transform bits, culling bounds, fill rule, antialiasing and undashed stroke style.
+Clipping and paint are applied on every draw. Small flat scenes retain bucketed commands between renders.
+Disjoint opaque black spans over transparency can write coverage directly into the new RGBA buffer.
+No returned pixel buffer is retained. See the [measurements](../../BENCHMARKS.md#folio-rendering-and-sparse-strip-011).

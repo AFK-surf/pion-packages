@@ -554,15 +554,15 @@ Wave 10 发布验证在 `AFK-surf/pion@c375cee` 上完成：`sh scripts/verify.s
 
 | 包 | 版本 | 用途 |
 | --- | --- | --- |
-| [`sparse_strip`](packages/sparse_strip) | `0.1.0` | 抗锯齿路径填充、描边、裁剪和稀疏条带光栅化 |
-| [`folio_cmaps`](packages/folio_cmaps) | `0.1.0` | PDF 预定义 Adobe CMap 数据，BSD-3-Clause |
-| [`folio_std14`](packages/folio_std14) | `0.1.0` | 标准 14 字体的 Foxit CFF 替代字形程序，BSD-3-Clause |
-| [`folio_render`](packages/folio_render) | `0.1.0` | 光栅化 PDF 页面、字形、图像和渐变 |
-| [`folio`](packages/folio) | `0.1.0` | 打开 PDF、查询页面、提取文本和渲染 |
+| [`sparse_strip`](packages/sparse_strip) | `0.1.1` | 抗锯齿路径填充、描边、裁剪和稀疏条带光栅化 |
+| [`folio_cmaps`](packages/folio_cmaps) | `0.1.1` | PDF 预定义 Adobe CMap 数据，BSD-3-Clause |
+| [`folio_std14`](packages/folio_std14) | `0.1.1` | 标准 14 字体的 Foxit CFF 替代字形程序，BSD-3-Clause |
+| [`folio_render`](packages/folio_render) | `0.1.1` | 光栅化 PDF 页面、字形、图像和渐变 |
+| [`folio`](packages/folio) | `0.1.1` | 打开 PDF、查询页面、提取文本和渲染 |
 | [`folio_syntax`](packages/folio_syntax) | `0.1.1` | PDF 对象、交叉引用修复、过滤器和解密 |
-| [`folio_font`](packages/folio_font) | `0.1.1` | PDF 字体、编码和字形轮廓 |
-| [`folio_interpret`](packages/folio_interpret) | `0.1.1` | PDF 内容流解释和图形设备事件 |
-| [`folio_text`](packages/folio_text) | `0.1.2` | PDF 文本、阅读顺序、字形坐标和选区 |
+| [`folio_font`](packages/folio_font) | `0.1.2` | PDF 字体、编码和字形轮廓 |
+| [`folio_interpret`](packages/folio_interpret) | `0.1.2` | PDF 内容流解释和图形设备事件 |
+| [`folio_text`](packages/folio_text) | `0.1.3` | PDF 文本、阅读顺序、字形坐标和选区 |
 
 基准见 [Folio 并发安全复测](BENCHMARKS.md#folio-send-benchmarks)。
 

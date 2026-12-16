@@ -8,3 +8,7 @@ It depends on [folio_syntax](../folio_syntax) and [folio_interpret](../folio_int
 
 - [`bench/hayro-text-oracle`](bench/hayro-text-oracle), [`bench/dump`](bench/dump), [`bench/compare_text.py`](bench/compare_text.py), [`bench/run_parity.sh`](bench/run_parity.sh): text-event parity with hayro.
 - [`bench/gate`](bench/gate): the `pdftext` replacement gate (size, first-press latency, selection comparison); results in [`bench/GATE.md`](bench/GATE.md).
+
+## 0.1.3
+
+Ships with the Folio rendering update to keep shared path dependencies on one revision.
