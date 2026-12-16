@@ -10117,6 +10117,57 @@ Verified stdout SHA-256 digests
 - deque `f718b13e4df739d1385753638b45a0a3183fe9cf188bec40dde851167db6121e`
 - map `03e6c57e6ab47463642b12c915b9ca16b40e06b9ad849910cdb1d21b4c1cbd33`
 
+### ordered_collections 0.4.3 — FIFO, deque and eviction
+
+Linux x86_64, Ryzen 7 PRO 8845HS, CPU 2, Pion `eddb5a0e` release and Rust 1.100.1 release. Baseline `2860bd4e`. Two warmups and 51 interleaved rounds per implementation with identical stdout SHA-256 within each workload. The runner uses `scripts/bench_compare.py` with its Linux wait4 helper extended to collect child CPU time alongside RSS. Wall time includes process startup. The CPU column sums user and system time.
+
+The unchanged queue workloads push and pop one million integers at a high-water mark of 4,096 against Rust VecDeque. The map performs one million writes (25% updates). Rust uses HashMap and VecDeque, Pion uses a chained table and a linked node pool. Rust uses its default randomized hasher and Pion uses MapKey. The guards use Rust lru 0.12.5 and the existing 260,000-operation OrderedMap benchmark.
+
+| Workload | Build | Wall median / min / p95 (ms) | CPU median (ms) | Wall ns/op | Peak RSS (KiB) |
+|---|---|---:|---:|---:|---:|
+| fifo | 0.4.2 | 10.401 / 8.430 / 18.448 | 7.214 | 5.20 | 1632 |
+| fifo | 0.4.3 | 9.659 / 8.198 / 16.099 | 6.846 | 4.83 | 1632 |
+| fifo | Rust | 6.110 / 4.522 / 14.108 | 3.435 | 3.06 | 2232 |
+| deque | 0.4.2 | 10.988 / 6.948 / 30.556 | 8.117 | 5.49 | 1632 |
+| deque | 0.4.3 | 10.612 / 6.424 / 24.027 | 7.573 | 5.31 | 1632 |
+| deque | Rust | 6.504 / 4.156 / 16.418 | 3.919 | 3.25 | 2232 |
+| map | 0.4.2 | 57.818 / 35.080 / 123.585 | 41.136 | 57.82 | 1760 |
+| map | 0.4.3 | 35.198 / 21.372 / 63.888 | 23.467 | 35.20 | 1760 |
+| map | Rust | 44.868 / 27.460 / 92.249 | 29.895 | 44.87 | 2380 |
+| hot_hit | 0.4.2 | 28.811 / 19.440 / 58.028 | 20.430 | 14.41 | 1760 |
+| hot_hit | 0.4.3 | 28.721 / 20.466 / 65.157 | 20.136 | 14.36 | 1760 |
+| hot_hit | Rust | 32.748 / 21.482 / 73.722 | 23.671 | 16.37 | 2404 |
+| zipf_churn | 0.4.2 | 50.498 / 28.105 / 88.295 | 31.757 | 50.50 | 1760 |
+| zipf_churn | 0.4.3 | 50.054 / 29.502 / 80.485 | 32.140 | 50.05 | 1760 |
+| zipf_churn | Rust | 75.677 / 56.128 / 125.265 | 50.721 | 75.68 | 2648 |
+| put_evict | 0.4.2 | 20.902 / 14.593 / 28.535 | 16.181 | 20.90 | 1760 |
+| put_evict | 0.4.3 | 21.193 / 15.509 / 29.610 | 16.254 | 21.19 | 1800 |
+| put_evict | Rust | 44.624 / 34.606 / 75.019 | 38.202 | 44.62 | 2636 |
+| ordered | 0.4.2 | 91.368 / 71.384 / 124.670 | 75.624 | 351.42 | 14480 |
+| ordered | 0.4.3 | 97.486 / 71.274 / 142.694 | 77.159 | 374.95 | 14480 |
+
+Speedups divide the reference median by the 0.4.3 median. Brackets give two-sided 95% percentile intervals followed by the one-sided 95% lower bound from 10,000 paired round bootstrap samples. The core was shared, so wall times include scheduling noise. The deque wall interval spans parity with 0.4.2. Both queues improved on CPU time, while only the map beat Rust on both clocks.
+
+| Workload | Reference | Wall × [95% CI], LB95 | CPU × [95% CI], LB95 |
+|---|---|---:|---:|
+| fifo | 0.4.2 | 1.077 [1.031,1.231], 1.040 | 1.054 [1.034,1.088], 1.037 |
+| fifo | Rust | 0.633 [0.613,0.671], 0.618 | 0.502 [0.490,0.516], 0.492 |
+| deque | 0.4.2 | 1.035 [0.969,1.136], 0.976 | 1.072 [1.040,1.139], 1.047 |
+| deque | Rust | 0.613 [0.562,0.653], 0.565 | 0.517 [0.506,0.549], 0.507 |
+| map | 0.4.2 | 1.643 [1.441,1.864], 1.487 | 1.753 [1.660,1.795], 1.679 |
+| map | Rust | 1.275 [1.087,1.414], 1.122 | 1.274 [1.243,1.303], 1.245 |
+| hot_hit | 0.4.2 | 1.003 [0.825,1.124], 0.855 | 1.015 [0.967,1.044], 0.970 |
+| hot_hit | Rust | 1.140 [0.926,1.321], 0.949 | 1.176 [1.117,1.216], 1.124 |
+| zipf_churn | 0.4.2 | 1.009 [0.909,1.126], 0.928 | 0.988 [0.950,1.023], 0.959 |
+| zipf_churn | Rust | 1.512 [1.352,1.692], 1.397 | 1.578 [1.520,1.663], 1.536 |
+| put_evict | 0.4.2 | 0.986 [0.915,1.060], 0.925 | 0.996 [0.978,1.014], 0.980 |
+| put_evict | Rust | 2.106 [1.939,2.565], 1.966 | 2.350 [2.212,2.571], 2.237 |
+| ordered | 0.4.2 | 0.937 [0.861,1.050], 0.872 | 0.980 [0.942,1.025], 0.948 |
+
+The FIFO and deque keep independent wrapping cursors, cache the power-of-two mask and clear vacated slots immediately. The FIFO no longer allocates a separate deque. The full map reuses the oldest node and leaves its hash chain untouched when the bucket stays the same. The option containing the returned key/value pair still allocates once per eviction.
+
+The queue workloads remain slower than Rust. Neither integer ring allocates or performs reference counting per operation. Native code still calls push, pop and opt_unwrap separately and checks the slot index on both insertion and removal. The LRU and OrderedMap benchmark binaries were byte-identical across package versions.
+
 ## ML-KEM-768 and endpoint benchmarks (crypto_accel 0.1.16, quic 0.3.15, iroh_endpoint 0.3.8)
 
 A is `2ae076cd` and B is the updated package set. Linux x86-64, release builds with
