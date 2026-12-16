@@ -8003,6 +8003,93 @@ ratio is to the Rust median of its own run.
 
 ### Roaring bitmap
 
+#### Roaring 0.1.3 on Pion `eddb5a0e`
+
+A is 0.1.2 at `cb332355`, B is 0.1.3, and R is Rust 1.100.0 with
+`roaring` 0.11.5 and LTO. Both Pion release builds used
+`PION_REV = eddb5a0e`. On a shared Linux x86-64 Ryzen 7 PRO 8845HS,
+`flock ~/.cache/shelf/.bench-cpu.lock taskset -c 5` ran
+`scripts/bench_compare.py` with one warmup and 33 rotating triples per case.
+The unchanged programs build both inputs from the same two seeds and run
+100 operations or 5 million membership probes. Rust uses borrowed set
+operators and checks its serialized length. Pion calls the bitmap methods
+and writes an exactly sized buffer. Each serializer hashes the first 64
+bytes and includes the full length in the checksum. All stdout SHA-256
+hashes matched. Separate full-wire comparisons and cross-reads passed for
+all three datasets and both upstream portable fixtures.
+
+Cells give median/min/p95 ms · ns/op · MB/s · peak RSS in decimal MB.
+MB/s normalizes all workloads to 100 copies of the first input's portable
+size (432,628 / 1,049,608 / 904,180 bytes for sparse / dense / mixed).
+For set operations and probes this measures normalized workload size. Each ratio is the geometric mean of paired process times
+with throughput change and a two-sided 95% interval. For log ratios d,
+the endpoints are exp(mean(d) ± 2.036933 × sd(d) / √33). A lower bound
+above one favors B. Intervals describe individual cases on this shared host.
+
+B led Rust in all 15 cases by the lower-bound criterion. The closest
+estimate was sparse union at 1.1868×. Sparse serialization reached 1.2744×.
+Compared with A, the five sparse gains ranged from 30.93% to 47.00%.
+Nine of 15 intervals favored B and six spanned one. Dense union and mixed
+membership had point estimates below one, so we repeated both cases.
+
+| Case | A | B | R | A/B | R/B | SHA-256 prefix |
+|---|---|---|---|---|---|---|
+| sparse union | 404.42/269.66/497.80 · 4044180.54 · 106.98 · 6.99 | 267.84/182.40/345.18 · 2678359.35 · 161.53 · 6.02 | 325.57/274.76/367.45 · 3255677.65 · 132.88 · 4.81 | 1.4700 (+47.00%) [1.4041, 1.5390] | 1.1868 (+18.68%) [1.1360, 1.2399] | `7d0a5c571423ec9d` |
+| sparse intersection | 171.86/99.63/277.05 · 1718554.79 · 251.74 · 5.29 | 125.07/70.37/196.86 · 1250653.77 · 345.92 · 4.76 | 251.98/205.19/296.17 · 2519833.96 · 171.69 · 3.78 | 1.3632 (+36.32%) [1.2338, 1.5061] | 1.9939 (+99.39%) [1.8322, 2.1699] | `8254a20cee145fde` |
+| sparse contains | 147.02/121.91/194.88 · 29.40 · 294.27 · 5.16 | 103.54/90.10/126.05 · 20.71 · 417.84 · 4.63 | 212.01/194.46/272.11 · 42.40 · 204.06 · 3.81 | 1.4407 (+44.07%) [1.3639, 1.5219] | 2.0632 (+106.32%) [1.9577, 2.1743] | `1c68ebfa0d11cbe1` |
+| sparse serialize | 57.17/44.37/93.44 · 571729.73 · 756.70 · 5.68 | 41.76/31.39/57.73 · 417568.72 · 1036.06 · 5.03 | 52.90/43.95/74.16 · 528983.86 · 817.85 · 4.17 | 1.4013 (+40.13%) [1.2922, 1.5195] | 1.2744 (+27.44%) [1.1745, 1.3828] | `97fcf46eae20b2df` |
+| sparse deserialize | 64.83/52.94/104.16 · 648330.23 · 667.30 · 6.99 | 47.58/42.05/77.84 · 475836.12 · 909.20 · 6.07 | 79.45/69.67/113.66 · 794543.12 · 544.50 · 4.80 | 1.3093 (+30.93%) [1.2188, 1.4065] | 1.5782 (+57.82%) [1.5062, 1.6538] | `119b672222302be9` |
+| dense union | 115.85/98.76/166.65 · 1158546.85 · 905.97 · 5.40 | 119.23/95.58/174.30 · 1192346.26 · 880.29 · 5.44 | 209.25/173.56/285.77 · 2092529.83 · 501.60 · 5.41 | 0.9671 (-3.29%) [0.9154, 1.0218] | 1.7232 (+72.32%) [1.6132, 1.8407] | `92110d7bee937846` |
+| dense intersection | 210.80/193.61/321.18 · 2107997.85 · 497.92 · 5.41 | 192.02/185.04/270.74 · 1920180.27 · 546.62 · 5.42 | 254.38/240.58/306.23 · 2543811.97 · 412.61 · 5.12 | 1.0831 (+8.31%) [1.0453, 1.1224] | 1.3080 (+30.80%) [1.2649, 1.3526] | `afbca8369a521f00` |
+| dense contains | 172.02/72.12/402.25 · 34.40 · 610.15 · 4.37 | 141.86/69.58/278.06 · 28.37 · 739.87 · 4.50 | 293.12/182.10/465.24 · 58.62 · 358.09 · 4.46 | 1.1679 (+16.79%) [1.0344, 1.3187] | 2.0515 (+105.15%) [1.8173, 2.3159] | `91d5bc37d71305af` |
+| dense serialize | 64.46/57.98/86.34 · 644576.61 · 1628.37 · 5.42 | 59.56/54.16/77.88 · 595624.54 · 1762.20 · 5.55 | 145.46/132.78/186.02 · 1454580.62 · 721.59 · 5.51 | 1.0668 (+6.68%) [1.0152, 1.1209] | 2.4069 (+140.69%) [2.3081, 2.5099] | `660769a4e734a09b` |
+| dense deserialize | 139.79/99.84/232.26 · 1397924.84 · 750.83 · 6.39 | 132.13/99.68/245.87 · 1321345.84 · 794.35 · 6.43 | 226.91/192.77/309.94 · 2269106.98 · 462.56 · 6.43 | 1.0695 (+6.95%) [0.9790, 1.1684] | 1.7741 (+77.41%) [1.6358, 1.9241] | `aab4006c2b34cb2d` |
+| mixed union | 149.76/131.50/203.66 · 1497580.84 · 603.76 · 5.16 | 153.84/129.27/195.12 · 1538400.56 · 587.74 · 5.23 | 217.89/201.73/247.74 · 2178888.98 · 414.97 · 5.25 | 1.0132 (+1.32%) [0.9750, 1.0528] | 1.4233 (+42.33%) [1.3710, 1.4775] | `13e68fc71e5d064d` |
+| mixed intersection | 87.73/80.97/114.11 · 877287.52 · 1030.65 · 4.76 | 87.75/81.95/99.38 · 877509.64 · 1030.39 · 4.76 | 198.84/187.68/219.99 · 1988396.88 · 454.73 · 4.92 | 1.0293 (+2.93%) [0.9622, 1.1010] | 2.2509 (+125.09%) [2.1744, 2.3301] | `e08bb641e0361fcb` |
+| mixed contains | 189.38/154.23/316.97 · 37.88 · 477.45 · 4.50 | 187.11/158.20/356.35 · 37.42 · 483.23 · 4.50 | 235.75/202.68/355.09 · 47.15 · 383.53 · 3.94 | 0.9556 (-4.44%) [0.9018, 1.0125] | 1.2047 (+20.47%) [1.1420, 1.2710] | `0c0cecc5b9187c02` |
+| mixed serialize | 55.22/49.00/78.49 · 552178.12 · 1637.48 · 5.42 | 53.32/48.54/62.31 · 533184.17 · 1695.81 · 5.42 | 106.37/97.48/123.46 · 1063656.55 · 850.07 · 5.00 | 1.0576 (+5.76%) [1.0033, 1.1148] | 1.9915 (+99.15%) [1.9319, 2.0530] | `6aa304d29e5d4e22` |
+| mixed deserialize | 59.77/55.61/124.89 · 597673.52 · 1512.83 · 5.68 | 60.03/55.84/114.41 · 600253.20 · 1506.33 · 5.68 | 106.80/94.54/148.96 · 1068027.24 · 846.59 · 5.77 | 1.0052 (+0.52%) [0.9396, 1.0755] | 1.6287 (+62.87%) [1.5320, 1.7315] | `7e11da183a2831b9` |
+
+The follow-up used 66 more rotating triples per case (t = 1.997138).
+The two runs together give 99 pairs (t = 1.984467). The pooled intervals
+are descriptive because we selected these two cases after the first run.
+
+| Repeat | A | B | R | A/B | R/B | SHA-256 prefix |
+|---|---|---|---|---|---|---|
+| dense union | 146.30/98.83/257.16 · 1463042.82 · 717.41 · 5.40 | 138.70/96.77/221.63 · 1386974.26 · 756.76 · 5.44 | 239.52/174.40/342.79 · 2395198.92 · 438.21 · 5.38 | 1.0497 (+4.97%) [0.9954, 1.1069] | 1.6845 (+68.45%) [1.6059, 1.7669] | `92110d7bee937846` |
+| mixed contains | 247.34/166.79/441.06 · 49.47 · 365.56 · 4.50 | 260.17/171.73/455.09 · 52.03 · 347.53 · 4.50 | 296.01/214.84/448.88 · 59.20 · 305.45 · 3.94 | 0.9663 (-3.37%) [0.9075, 1.0288] | 1.1332 (+13.32%) [1.0655, 1.2052] | `0c0cecc5b9187c02` |
+
+| All 99 pairs | A/B | R/B |
+|---|---|---|
+| dense union | 1.0214 (+2.14%) [0.9813, 1.0631] | 1.6973 (+69.73%) [1.6338, 1.7631] |
+| mixed contains | 0.9627 (-3.73%) [0.9199, 1.0075] | 1.1566 (+15.66%) [1.1062, 1.2093] |
+
+Neither pooled upper bound against A was below one. Mixed membership
+still has a negative point estimate, and the interval allows a slowdown.
+The same case retained a lower bound of 1.1062× against Rust.
+
+Array containers now own their u16 buffer, cardinality, prefix counts
+and membership masks directly. The directory still moves one pointer per
+key. A separate allocation profile subtracted the zero-operation process
+from the 100-union process for each version. Managed allocation counts
+went from 1,679,706 − 41,106 = 1,638,600 to 844,122 − 24,722 = 819,400.
+The difference is exactly two allocations for each of 409,600 output
+containers. Retains fell from 2,457,800 to 1,638,600 over the same window.
+The rankings above use uninstrumented builds.
+
+The merge now walks both ends using byte offsets. Serialization writes
+the descriptors, offsets and payloads in one loop after computing the
+layout. Each result remains independently editable. A prototype with
+parallel key, cardinality and buffer arrays deferred constructing editable
+containers until a subsequent access. It ran sparse union plus length in
+227.84 ms versus 248.38 ms for flat containers with byte offsets in a
+seven-round screen. That workload only reads the length. A separate nine-round Pion
+screen added a membership probe for 0 and insertion of 42 before each
+length read. The parallel prototype took 127.52 ms, the byte-offset
+prototype 134.37 ms and B 121.72 ms. The screens ran under different
+loads. Only within-screen comparisons are meaningful. We kept a single
+editable representation to avoid rebuilding the directory on first access.
+
 #### Roaring 0.1.2 on Pion `d599b924`
 
 A is 0.1.1 at `7e066d49`, B is 0.1.2, and R is Rust 1.100.0 with `roaring` 0.11.5 and LTO.
