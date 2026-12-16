@@ -7736,14 +7736,6 @@ The reference tests check 63,913 transitions against CPython zoneinfo.
 
 ## String similarity and Roaring bitmap
 
-Native release builds on Linux x86-64 (Ryzen 7 PRO 8845HS), with Pion
-`974cc451558060e28affaa6d83adeececbb50a2f` against Rust strsim 0.11.1 and
-roaring 0.11.5. The benchmark runner interleaved one warmup and five measured
-rounds per implementation. All stdout outputs matched by SHA-256. Roaring
-measurements include deterministic dataset construction in both processes.
-The Roaring harness also verifies byte-for-byte portable output and reads each
-implementation's output with the other implementation.
-
 ### String similarity
 
 `strsim` 0.1.1 was measured separately from the Roaring rows. The runs were
@@ -7781,26 +7773,94 @@ ratio is to the Rust median of its own run.
 
 ### Roaring bitmap
 
-Timing values are median / minimum / p95 in ms. Rate and peak RSS pairs are
-Rust / Pion. The ratio is Rust median divided by Pion median.
+Native release on Linux x86-64, Intel Xeon 2.00 GHz (KVM), Pion
+`1c9c44f7` and Rust 1.100.1 (`roaring 0.11.5`, LTO). We ran
+`scripts/bench_compare.py` under `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 1`
+with one warmup and strictly interleaved rounds. Every implementation and
+round matched the stdout SHA-256 for its workload. Both codecs also read
+each other's byte-identical payloads for the three datasets and both
+upstream fixtures with and without runs.
 
-| Workload | Rust ms | Pion ms | Rate (ns/op) | Peak RSS (MiB) | Ratio | Stdout SHA-256 |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| union (sparse, x100) | 241.083 / 226.399 / 261.691 | 349.981 / 319.680 / 358.862 | 2410831.58 / 3499810.56 | 4.64 / 8.57 | 0.69x | `7d0a5c571423ec9d4ed12c5f429484366529896ea8819f3b9def5f23a8e00817` |
-| intersection (sparse, x100) | 207.663 / 196.912 / 217.029 | 275.638 / 263.344 / 301.620 | 2076626.51 / 2756383.29 | 3.69 / 5.90 | 0.75x | `8254a20cee145fdece9d596a8b936906546fadf7a1bbc93c787f68c4a23a22f1` |
-| contains (sparse, x5) | 201.510 / 188.441 / 219.373 | 627.030 / 618.951 / 696.568 | 40.30 / 125.41 | 3.50 / 5.95 | 0.32x | `1c68ebfa0d11cbe10de5ad7a681e423e5bb7ecbe699fd66a3f09499739eb9b82` |
-| serialize (sparse, x100) | 74.012 / 52.112 / 89.695 | 152.342 / 111.764 / 225.989 | 740117.70 / 1523422.15 | 3.88 / 6.45 | 0.49x | `97fcf46eae20b2dfc97acc5b056becb54a7dd55db5a33858f4848aa382711afb` |
-| deserialize (sparse, x100) | 76.811 / 73.382 / 90.171 | 122.483 / 117.860 / 144.309 | 768107.09 / 1224827.06 | 4.42 / 7.76 | 0.63x | `119b672222302be93343f97e87b69c865e45d913a8d90110a7420e3d34c735ab` |
-| union (dense, x100) | 215.615 / 184.219 / 250.674 | 833.818 / 818.791 / 866.105 | 2156146.76 / 8338183.62 | 5.12 / 6.16 | 0.26x | `92110d7bee937846e213afc0f0e059652eee509397bf47713e1f70f56f3a61b2` |
-| intersection (dense, x100) | 306.370 / 280.346 / 344.866 | 1046.746 / 935.616 / 1084.243 | 3063698.34 / 10467463.21 | 4.74 / 6.70 | 0.29x | `afbca8369a521f00be87e3c2cbc3a513be18953b9cf6a6b7b497ddb93e931b55` |
-| contains (dense, x5) | 217.970 / 189.420 / 274.836 | 1009.052 / 892.968 / 1048.252 | 43.59 / 201.81 | 4.17 / 5.94 | 0.22x | `91d5bc37d71305afd66efa548848baec3ecbb887e19cdb6aa173f3e7d05bb2a7` |
-| serialize (dense, x100) | 148.994 / 139.379 / 164.712 | 738.965 / 705.286 / 777.676 | 1489935.61 / 7389645.39 | 5.17 / 6.90 | 0.20x | `660769a4e734a09bc6e4a445ffde66a03895bca825ea35002a3d49a5877c1e3a` |
-| deserialize (dense, x100) | 188.756 / 174.601 / 197.941 | 735.784 / 716.803 / 774.657 | 1887563.40 / 7357837.36 | 6.11 / 7.00 | 0.26x | `aab4006c2b34cb2d712dde2965c330b020f998b73a5852b962d2790bab7475c8` |
-| union (mixed, x100) | 200.658 / 187.771 / 219.881 | 535.275 / 526.203 / 608.440 | 2006577.03 / 5352752.78 | 4.86 / 5.78 | 0.37x | `13e68fc71e5d064deadea9ae05493bde1c66ca5dea4f23702677117b421d1a36` |
-| intersection (mixed, x100) | 204.415 / 184.944 / 211.350 | 559.414 / 542.607 / 584.836 | 2044145.75 / 5594136.17 | 4.73 / 4.76 | 0.37x | `e08bb641e0361fcbec6a97c51937febaa10b8191831179c57774977b808e1a9b` |
-| contains (mixed, x5) | 221.849 / 210.483 / 237.077 | 772.637 / 745.240 / 818.556 | 44.37 / 154.53 | 3.67 / 4.24 | 0.29x | `0c0cecc5b9187c02e9cc4bdd4a577935cf8821570e47bb6889a93ade90575dda` |
-| serialize (mixed, x100) | 97.456 / 95.573 / 99.066 | 452.376 / 427.317 / 460.438 | 974561.13 / 4523764.30 | 4.62 / 5.16 | 0.22x | `6aa304d29e5d4e2280ea92249abb4f21b44e65c97dcb697d521476481eb9a8db` |
-| deserialize (mixed, x100) | 107.290 / 98.670 / 114.234 | 464.780 / 455.924 / 491.770 | 1072902.05 / 4647797.13 | 5.30 / 6.11 | 0.23x | `7e11da183a2831b906936096fd23cb2b21a0102a3e93c05bcbb0c455ff161a98` |
+The first table shows five rounds of all three implementations, including
+construction of both datasets in each process. Times are median/min/p95
+in ms. Savings use the 0.1.0 median at `9c33462e` as the denominator.
+
+| Workload | 0.1.0 | 0.1.1 | Rust | Saved ms | Saved % | Rust / 0.1.1 |
+|---|---:|---:|---:|---:|---:|---:|
+| sparse union | 637.083/610.845/864.763 | 334.290/332.837/413.687 | 409.069/402.243/482.995 | 302.793 | 47.5% | 1.224× |
+| sparse intersection | 481.632/471.164/663.467 | 223.023/202.010/305.774 | 386.340/374.988/456.902 | 258.608 | 53.7% | 1.732× |
+| sparse contains | 1171.352/1165.145/1231.907 | 292.766/287.439/376.143 | 395.819/385.514/469.976 | 878.586 | 75.0% | 1.352× |
+| sparse serialize | 202.240/169.391/249.881 | 121.334/80.349/127.187 | 114.995/76.578/127.626 | 80.906 | 40.0% | 0.948× |
+| sparse deserialize | 246.931/244.753/257.566 | 109.432/106.643/113.086 | 121.067/120.353/126.295 | 137.498 | 55.7% | 1.106× |
+| dense union | 1327.619/1224.294/1690.772 | 213.903/198.857/315.351 | 329.805/296.807/355.824 | 1113.716 | 83.9% | 1.542× |
+| dense intersection | 1446.615/1421.671/2311.492 | 412.845/404.734/586.309 | 474.872/464.336/504.399 | 1033.771 | 71.5% | 1.150× |
+| dense contains | 1531.948/1516.852/2062.031 | 214.685/212.306/227.626 | 346.161/329.486/415.878 | 1317.263 | 86.0% | 1.612× |
+| dense serialize | 1192.114/1185.153/1643.954 | 161.520/160.690/167.108 | 256.945/251.232/321.086 | 1030.594 | 86.5% | 1.591× |
+| dense deserialize | 1204.308/1201.493/1895.300 | 203.602/194.570/215.276 | 288.933/283.675/362.711 | 1000.706 | 83.1% | 1.419× |
+| mixed union | 993.751/991.544/1602.799 | 280.365/272.292/420.467 | 354.329/348.584/357.571 | 713.386 | 71.8% | 1.264× |
+| mixed intersection | 948.427/947.269/955.939 | 213.188/209.296/214.969 | 362.038/359.001/378.304 | 735.240 | 77.5% | 1.698× |
+| mixed contains | 1399.139/1390.171/1415.458 | 378.976/372.238/495.800 | 397.775/384.847/527.331 | 1020.163 | 72.9% | 1.050× |
+| mixed serialize | 752.540/751.160/765.866 | 123.299/121.530/125.396 | 184.531/183.196/222.715 | 629.241 | 83.6% | 1.497× |
+| mixed deserialize | 814.274/790.544/1401.399 | 136.775/131.446/251.774 | 198.696/193.882/228.098 | 677.500 | 83.2% | 1.453× |
+
+For all three serialize workloads and every other initial ratio at or
+below 1.20× we ran a separate 21-round
+comparison of Rust and 0.1.1. When the five- and 21-round medians fell
+on opposite sides of parity, we added 42 rounds and pooled all 63 paired
+samples for that workload. The second table uses the longer runs where
+available. The 0.1.0 column always uses the original five rounds. Throughput
+is effective decimal MB/s over the full process time. Set operations count
+four bytes per input member across 100 operations, contains counts five
+million four-byte queries, and codecs count 100 portable payloads (432,628 /
+1,049,608 / 904,180 bytes respectively). Each throughput is paired with
+peak RSS in decimal MB.
+
+| Workload | Rounds | 0.1.1 ms (median/min/p95) | Rust ms (median/min/p95) | 0.1.0 MB/s / MB | 0.1.1 MB/s / MB | Rust MB/s / MB | Rust / 0.1.1 | stdout SHA-256 prefix |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| sparse union | 5 | 334.290/332.837/413.687 | 409.069/402.243/482.995 | 251.1 / 8.52 | 478.5 / 6.82 | 391.0 / 4.80 | 1.224× | `7d0a5c571423ec9d` |
+| sparse intersection | 5 | 223.023/202.010/305.774 | 386.340/374.988/456.902 | 332.1 / 5.90 | 717.2 / 4.98 | 414.0 / 3.80 | 1.732× | `8254a20cee145fde` |
+| sparse contains | 5 | 292.766/287.439/376.143 | 395.819/385.514/469.976 | 17.1 / 5.90 | 68.3 / 4.98 | 50.5 / 3.80 | 1.352× | `1c68ebfa0d11cbe1` |
+| sparse serialize | 21 | 82.003/79.791/86.534 | 76.871/75.468/86.020 | 213.9 / 6.42 | 527.6 / 5.51 | 562.8 / 4.19 | 0.937× | `97fcf46eae20b2df` |
+| sparse deserialize | 63 | 123.001/106.004/187.493 | 121.649/119.243/206.648 | 175.2 / 7.86 | 351.7 / 6.82 | 355.6 / 4.80 | 0.989× | `119b672222302be9` |
+| dense union | 5 | 213.903/198.857/315.351 | 329.805/296.807/355.824 | 1072.4 / 6.29 | 6655.8 / 5.07 | 4316.8 / 5.37 | 1.542× | `92110d7bee937846` |
+| dense intersection | 21 | 418.745/401.083/604.665 | 475.467/459.674/565.700 | 984.2 / 6.83 | 3399.9 / 5.09 | 2994.3 / 5.16 | 1.135× | `afbca8369a521f00` |
+| dense contains | 5 | 214.685/212.306/227.626 | 346.161/329.486/415.878 | 13.1 / 6.16 | 93.2 / 4.19 | 57.8 / 4.46 | 1.612× | `91d5bc37d71305af` |
+| dense serialize | 21 | 166.700/159.931/299.455 | 261.742/247.002/338.597 | 88.0 / 7.21 | 629.6 / 5.24 | 401.0 / 5.51 | 1.570× | `660769a4e734a09b` |
+| dense deserialize | 5 | 203.602/194.570/215.276 | 288.933/283.675/362.711 | 87.2 / 7.34 | 515.5 / 6.13 | 363.3 / 6.43 | 1.419× | `aab4006c2b34cb2d` |
+| mixed union | 5 | 280.365/272.292/420.467 | 354.329/348.584/357.571 | 2158.6 / 5.39 | 7651.1 / 4.87 | 6054.0 / 5.24 | 1.264× | `13e68fc71e5d064d` |
+| mixed intersection | 5 | 213.188/209.296/214.969 | 362.038/359.001/378.304 | 2261.7 / 4.60 | 10062.0 / 4.33 | 5925.1 / 5.04 | 1.698× | `e08bb641e0361fcb` |
+| mixed contains | 21 | 380.492/371.893/561.587 | 395.904/382.484/540.043 | 14.3 / 4.06 | 52.6 / 4.33 | 50.5 / 4.06 | 1.041× | `0c0cecc5b9187c02` |
+| mixed serialize | 21 | 123.510/121.385/244.464 | 185.075/182.462/260.710 | 120.2 / 4.98 | 732.1 / 5.24 | 488.5 / 5.02 | 1.498× | `6aa304d29e5d4e22` |
+| mixed deserialize | 5 | 136.775/131.446/251.774 | 198.696/193.882/228.098 | 111.0 / 5.90 | 661.1 / 5.51 | 455.1 / 5.77 | 1.453× | `7e11da183a2831b9` |
+
+13 of 15 workloads reached a median ratio of at least 1.00× (0.937–1.732×).
+For sparse serialize, Pion took 5.132 ms longer than Rust (6.7% more time over 21 rounds).
+For sparse deserialize, Pion took 1.352 ms longer than Rust (1.1% more time over 63 rounds).
+
+Each of the 100 serialize calls computes the layout and writes a fresh
+portable buffer, including all descriptors, offsets and payloads. Both
+sparse inputs have 4,096 containers, with 28–78 and 26–75 values per
+container respectively. All stay in packed array form, far below the
+512-entry threshold for early promotion on out-of-order inserts.
+
+The separate 21-round `serialize sparse 0` control builds both inputs
+and skips the encoding loop. Pion 0.1.1 took 58.562/56.212/65.772 ms and Rust took
+49.206/48.149/52.215 ms (median/min/p95). For `serialize mixed 0` the corresponding
+times were 97.070/94.363/109.833 and 163.802/161.141/171.302 ms. Explicit `run_optimize()` in
+the mixed construction phase compacts small bitmap stores into arrays
+when run encoding would not save space. These control times are included for
+diagnosis only. All reported ratios use end-to-end measurements.
+In a Callgrind profile of `serialize sparse 100`, insertion into the
+bitmap, packed insertion and prefix lookup accounted for 20.76%, 8.03%
+and 6.55% of instructions respectively (exclusive counts). Inserting new
+keys still shifts the sorted container directory one slot at a time. Replaying the two sparse
+key sequences gives 8,280,475 shifted slots (66.24 MB of pointers on x86-64).
+In the separate sparse deserialize profile, the decoder itself accounted
+for 29.36% of instructions. Reference release in `pion_rc_dec_mask` and
+allocation in `pion_alloc_uninit` contributed another 9.53% and 8.05%.
+Sparse deserialize varied across batches (0.74× for 21 rounds, 1.09× for
+the added 42 rounds). The table retains all 63 samples.
+The lookup metadata and earlier bitmap promotion can increase peak RSS.
 
 ## `ordered_collections` v0.3.0: `LruCache` vs Rust `lru`
 
