@@ -8349,6 +8349,113 @@ tests shared SHA-256 `86b35eb28435ec85dad76a2cfdabe2dba7a8e0fe4c53d50a3ea2e1b6ca
 Eight threads ran 50 rounds each with zero mismatches.
 See the [benchmark guide](packages/font_subset/bench/README.md).
 
+## Folio rendering 0.1.5 and sparse strip 0.1.4
+
+[Profiles, line4 probe, checksums, regression checks and all 77 rows](packages/folio/bench/reports/native-render-015.md)
+
+A is `7e066d49` and B uses the new sparse strip renderer. Both use
+Pion `d599b924` in release mode. H is Hayro O3 and V is Vello CPU
+0.3.0. All batches share one lock on logical CPU 12 of a Linux Ryzen 7
+PRO 8845HS. Single times are medians and triples are min/median/p95
+in ms. Δ compares medians. Ratios use paired geometric means with
+one-sided 95% Student t lower bounds on log ratios.
+
+Skewed bilinear repeat uses an integer remainder for small coordinates.
+Row 42 now beats Hayro with identical output. Rows 4 and 7 still trail.
+Row 44 uses four fixed source columns for a rotated image. Its output
+differs from Hayro. Direct checks for every row compare only A and B.
+All 77 outputs match A in geometry, status and RGBA SHA-256. By median, A wins 49/54 (90.7%) exact rows and B wins 50/54 (92.6%). By the lower bound, wins change from 43/54 (79.6%) for A to 40/54 (74.1%) for B. B has a lower median on 17/23 (73.9%) different-output rows, excluded from wins.
+
+| Row | Scene | px | Page | N | A | B | Δ | A/B | LB95 | B/A-LB95 | H | H/B | LB95 | Pixels |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2 | `vector_paths` | 1024 | 0 | 7 | 0.5343 | 0.4878/0.6960/0.9667 | +30.3% | 0.7826 | 0.6198 | 1.0121 | 0.9962 | 1.3001 | 1.1371 | diff |
+| 4 | `path_rendering_16` | 256 | 0 | 105 | 1.0675 | 0.6312/1.0290/1.3628 | -3.6% | 1.0005 | 0.9691 | 0.9682 | 0.8301 | 0.8014 | 0.7741 | exact |
+| 7 | `integration_coat_of_arms` | 256 | 0 | 105 | 13.1665 | 10.8050/12.9162/23.7405 | -1.9% | 0.9606 | 0.9308 | 1.0088 | 8.5333 | 0.6466 | 0.6222 | exact |
+| 39 | `pdfjs_alphatrans` | 1024 | 0 | 7 | 2.5350 | 1.7763/2.2957/2.7132 | -9.4% | 1.0996 | 0.9555 | 0.7902 | 4.2110 | 1.9079 | 1.6692 | exact |
+| 41 | `pattern_shading_type6_2` | 1024 | 0 | 7 | 633.0765 | 633.9987/688.6242/990.3973 | +8.8% | 1.0302 | 0.8430 | 0.7944 | 1914.2663 | 2.5828 | 2.2021 | diff |
+| 42 | `pattern_tiling_nested` | 1024 | 0 | 105 | 7.4185 | 3.9065/5.9350/6.8231 | -20.0% | 1.2405 | 1.2072 | 0.7845 | 7.3643 | 1.2403 | 1.2026 | exact |
+| 44 | `corpus_0004641` | 1024 | 43 | 7 | 35.8780 | 31.6807/32.7585/48.2722 | -8.7% | 1.0070 | 0.8829 | 0.8706 | 41.9756 | 1.1691 | 1.0401 | diff |
+| 67 | `image_jbig2_2` | 1024 | 3 | 7 | 16.9342 | 15.9767/16.4495/19.9143 | -2.9% | 1.0140 | 0.9279 | 0.9024 | 17.1978 | 1.0217 | 0.9949 | exact |
+| 68 | `image_jbig2_2` | 1024 | 4 | 7 | 17.8370 | 14.0405/15.8283/20.7563 | -11.3% | 1.0143 | 0.9633 | 0.9362 | 15.7104 | 1.0381 | 0.9325 | exact |
+| 70 | `pdfjs_freeculture` | 1024 | 0 | 7 | 37.2600 | 37.1365/37.5680/45.0390 | +0.8% | 0.9520 | 0.8901 | 0.9821 | 16.3140 | 0.4390 | 0.3935 | diff |
+| 74 | `encrypted_rc4_rev2` | 1024 | 0 | 7 | 0.5643 | 0.4642/0.6843/1.1141 | +21.3% | 0.8686 | 0.7135 | 0.9456 | 2.3598 | 3.7969 | 2.9210 | exact |
+
+Row 42 beats Hayro over 105 triplets (H/B 1.2403, LB95 1.2026).
+On row 44 the 105 direct pairs drop from 59.4165 to 51.2533 ms
+(−13.7%, B/A 0.8659, LB95 0.8431). On row 2 a fresh 420-pair
+holdout gives B/A 0.9946, LB95 0.9668. Including the preceding 21
+and 105 pairs gives 1.0104, LB95 0.9862.
+
+**Wall-time caveat.** Rows 41 and 68 have direct B/A lower bounds
+above one. Row 7 has a pooled signal (1.0150, LB95 1.0040) but its
+315 independent pairs give 1.0064 with LB95 0.9965. On row 41,
+the following wall times use the mean of renders 2–5 in each process.
+
+| Row 41 batch | Pairs | A ms | B ms | B/A | LB95 |
+|---|---:|---:|---:|---:|---:|
+| Triplets | 7 | 633.0765 | 688.6242 | 0.9707 | 0.7944 |
+| Direct screen | 21 | 478.9468 | 502.0785 | 1.0545 | 1.0163 |
+| Extra 1 | 35 | 708.4110 | 719.3690 | 1.0204 | 0.9825 |
+| Extra 2 | 35 | 666.2885 | 662.0225 | 1.0034 | 0.9807 |
+| Extra 3 | 35 | 507.6513 | 536.7095 | 1.0484 | 1.0207 |
+| Three extra blocks | 105 | 631.9808 | 628.9783 | 1.0239 | 1.0066 |
+| All direct | 126 | 606.0335 | 609.5104 | 1.0289 | 1.0132 |
+
+The extra blocks have a slightly lower combined B median (−0.5%)
+despite a higher paired geometric mean. The A median varies by
+200.76 ms across blocks on this shared machine. This variation
+alone cannot establish the cause.
+
+A second way to summarize the same three blocks takes the median of
+all five renders per launch, including the first. The A/B block
+medians are 703.808/721.222, 670.630/667.432 and 494.173/541.714 ms.
+The corresponding B/A geometric means are 1.0078, 0.9949 and 1.0598.
+The A median dropped 29.8% from the first to the third block.
+
+Separate locked checks used one render per process, one warmup
+pair and alternating launch order. CPU is child user plus system
+time from getrusage, including startup, opening, rendering and
+hashing. The complete output was checked on each invocation.
+
+| Row | Pairs | A CPU ms | B CPU ms | CPU B/A | LB95 | A wall ms | B wall ms | Wall B/A | LB95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 41 | 21 | 730.033 | 726.216 | 0.9907 | 0.9629 | 771.648 | 750.044 | 0.9759 | 0.9258 |
+| 68 | 105 | 53.104 | 53.281 | 1.0159 | 0.9966 | 54.956 | 56.707 | 1.0244 | 0.9994 |
+
+Neither CPU check confirms the steady-render slowdown. For each
+page the top ten sampled executable functions by combined count
+have identical disassembly after removing addresses and RIP-relative
+displacements while preserving branch labels. Row 41 spends 1637/3648
+and 994/2165 samples in `CalcProgram::run`. Row 68 spends 666 and
+883 samples in the JBIG2 generic row decoder. Neither profile has
+samples in the changed quarter-turn or repeating bilinear routines.
+Sampling cannot rule out infrequent calls. Row 68's 126 direct
+wall pairs still give 1.0347, LB95 1.0081. These whole-process checks
+do not establish equivalence of steady render times.
+
+The line4 pilot medians are 3.318 ns for a checked call and
+29.646 ns for the full call including computation. The subsequent
+50-block rotating probe estimates 2.893 ns for call and checks
+above loop overhead, plus 26.165 ns for preparation and computation.
+
+Each sparse process renders 400 frames. RSS is peak MB in A/B/V order.
+The report includes independent A/B checks
+for all ten modes. Vello still leads on cold, affine and long.
+Stroke-curves differs from Vello at five pixels and is ranked only A/B.
+
+| Mode | N | A | B | Δ | A/B | LB95 | V | V/B | LB95 | B-ns/op | RSS-MB |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| cold | 84 | 70.2506/97.2369/119.9586 | 75.4581/98.7605/116.8788 | +1.6% | 0.9896 | 0.9737 | 37.8058/55.3935/64.1750 | 0.5582 | 0.5470 | 3858 | 3.00/2.99/3.76 |
+| affine | 84 | 81.4266/126.5005/154.3871 | 75.5428/124.1508/151.3207 | -1.9% | 1.0272 | 1.0074 | 50.7627/68.7649/81.0755 | 0.5610 | 0.5498 | 4850 | 3.13/3.13/3.78 |
+| long | 84 | 113.8684/181.7840/202.0373 | 125.3959/181.1146/196.5118 | -0.4% | 0.9851 | 0.9653 | 81.3044/121.7601/140.6725 | 0.6686 | 0.6558 | 452786 | 3.52/3.51/4.10 |
+| fill | 63 | 17.5022/26.5753/34.0039 | 17.0573/27.1189/34.4005 | +2.0% | 0.9988 | 0.9688 | 40.3056/61.3984/72.9792 | 2.3018 | 2.2105 | 1059 | 2.97/3.00/3.80 |
+| stroke | 63 | 27.4375/36.0758/42.8009 | 27.0357/36.9881/42.5653 | +2.5% | 0.9802 | 0.9537 | 48.3194/67.4147/76.8226 | 1.8430 | 1.8001 | 1445 | 3.12/3.13/3.85 |
+| clip | 35 | 39.7702/52.9136/58.4912 | 39.8975/53.5809/62.9427 | +1.3% | 0.9962 | 0.9530 | 69.7500/85.8727/97.2750 | 1.6289 | 1.5815 | 2093 | 3.12/3.12/3.78 |
+| raster | 35 | 10.3397/15.0805/17.9522 | 11.2141/14.8148/16.7879 | -1.8% | 1.0312 | 0.9795 | 17.7658/25.1997/29.2142 | 1.7156 | 1.6421 | 37037 | 3.00/2.97/3.80 |
+| stroke-curves | 63 | 21.8157/33.9299/39.4238 | 21.2283/32.9137/39.8853 | -3.0% | 1.0120 | 0.9857 | diff | — | — | 1286 | 3.00/3.00 |
+| alias | 35 | 18.0890/27.9005/30.3163 | 20.5251/28.8852/30.9971 | +3.5% | 0.9677 | 0.9291 | 46.7882/64.4659/71.1324 | 2.2891 | 2.2127 | 1128 | 3.00/2.99/3.73 |
+| blend | 35 | 49.6936/77.5956/86.1064 | 49.6283/74.6544/86.2752 | -3.8% | 1.0227 | 0.9836 | 78.2994/112.4400/121.8359 | 1.5085 | 1.4607 | 1458 | 3.18/3.24/3.84 |
+
 ## Folio rendering 0.1.4
 
 [All 77 rows, direct checks and process timings](packages/folio/bench/reports/native-render-014.md)
