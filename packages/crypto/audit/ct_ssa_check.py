@@ -25,7 +25,7 @@ TARGETS = ("native", "wasm32")
 CT_FUNCS = [
     "fe51_add", "fe51_sub", "fe51_neg", "fe51_cmov", "fe51_cneg", "fe51_carry",
     "fe51_mul", "fe51_sq", "fe51_sq_blocks5", "fe51_invert", "fe51_pow22523",
-    "fe51_frombytes", "fe51_tobytes", "fe51_is_negative", "ge51_dbl", "ge51_tobytes",
+    "fe51_frombytes", "fe51_reduce", "fe51_is_zero", "fe51_tobytes", "fe51_is_negative", "ge51_dbl", "ge51_tobytes",
     "ge51_x", "ge51_y", "ge51_z", "ge51_t", "ge51_set", "ge51_new", "ge51_finish",
     "ge51_select_base", "ge51_mixed_in_place", "ge51_scalarmult_base",
     "big_mod_ct", "mont_ctx_ct", "mont_mul_mod_ct", "mod_add_ct", "mod_sub_ct", "mont_pow_ct",
