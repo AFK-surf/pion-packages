@@ -8260,6 +8260,43 @@ tests shared SHA-256 `86b35eb28435ec85dad76a2cfdabe2dba7a8e0fe4c53d50a3ea2e1b6ca
 Eight threads ran 50 rounds each with zero mismatches.
 See the [benchmark guide](packages/font_subset/bench/README.md).
 
+## Folio rendering and sparse strip 0.1.3
+
+[All 77 measurements, methods and previous regression checks](packages/folio/bench/reports/native-render-013.md)
+
+On shared Linux x86-64 (Ryzen 7 PRO 8845HS, CPU 12), paired runs compare
+`bc3160e4` (A) and 0.1.3 (B), both compiled with Pion `1c9c44f7` in release mode.
+H is native Hayro O3, V is Vello CPU 0.3.0. Changes compare medians. Ratios are
+geometric means with one-sided Student t lower bounds on paired log ratios.
+B/A LB95 above one flags a possible slowdown.
+
+By median time, A wins 52/54 (96.3%) and B wins 52/54 (96.3%) exact rows. B has H/B LB95 > 1 on 45/54 (83.3%). Among 23 differing outputs B is faster on 18/23 (78.3%), for diagnosis only.
+The two 256 px pages below still trail Hayro. Geometry and pixel digests match
+between Pion builds on all 77 rows. Direct AB/BA checks of the four previously
+flagged rows found no slowdown above 2% with LB95 above one in 21 pairs.
+
+| # | Scene | Page | px | Rounds | A median | B min/median/p95 | Change | A/B | LB95 | B/A LB95 | H median | H/B | LB95 | Pixels |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 4 | `path_rendering_16` | 0 | 256 | 63 | 1.149 | 0.713/1.131/2.037 | -1.6% | 1.090 | 1.012 | 0.852 | 0.801 | 0.704 | 0.660 | exact |
+| 7 | `integration_coat_of_arms` | 0 | 256 | 63 | 14.077 | 12.330/13.649/20.006 | -3.0% | 1.040 | 1.007 | 0.931 | 8.666 | 0.630 | 0.608 | exact |
+
+Sparse strip results cover 400 frames per process. The changing inputs and
+long path have 63 samples, the others 21. The curved stroke has different
+Vello pixels and is excluded from cross-engine comparison.
+
+| Mode | A ms | B ms | Change | A/B | LB95 | V ms | V/B | LB95 | B ns/op | B RSS MB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cold | 104.297/110.960/150.542 | 103.228/111.972/139.225 | +0.9% | 1.007 | 0.983 | 56.492/62.181/88.608 | 0.560 | 0.546 | 4373.9 | 3.00 |
+| affine | 128.260/143.707/253.699 | 119.430/134.576/193.806 | -6.4% | 1.104 | 1.052 | 68.552/73.540/158.152 | 0.587 | 0.562 | 5256.9 | 4.73 |
+| long | 202.332/237.812/348.380 | 181.622/217.708/365.176 | -8.5% | 1.079 | 1.042 | 121.424/134.632/199.267 | 0.625 | 0.599 | 544269.2 | 3.51 |
+| fill | 32.612/35.491/43.854 | 32.538/35.258/38.287 | -0.7% | 1.033 | 0.985 | 68.761/73.442/78.390 | 2.094 | 2.045 | 1377.3 | 2.99 |
+| stroke | 42.561/46.639/54.572 | 42.221/46.925/55.159 | +0.6% | 0.992 | 0.924 | 76.292/84.848/105.577 | 1.791 | 1.665 | 1833.0 | 3.13 |
+| clip | 60.740/68.689/117.397 | 60.452/75.171/101.291 | +9.4% | 1.014 | 0.960 | 91.914/110.765/156.067 | 1.495 | 1.404 | 2936.4 | 3.10 |
+| raster | 18.198/21.817/25.857 | 17.645/19.177/24.263 | -12.1% | 1.080 | 1.027 | 31.041/35.298/41.046 | 1.803 | 1.692 | 47941.5 | 2.92 |
+| stroke-curves | 38.326/43.351/56.203 | 37.187/41.458/52.100 | -4.4% | 1.034 | 0.974 | — | — | — | 1619.4 | 3.01 |
+| alias | 33.463/38.572/53.716 | 33.004/38.214/48.626 | -0.9% | 1.049 | 0.983 | 70.771/81.338/91.075 | 2.119 | 2.031 | 1492.7 | 4.83 |
+| blend | 84.744/95.463/120.649 | 85.813/92.709/119.507 | -2.9% | 0.995 | 0.945 | 128.108/139.311/173.859 | 1.487 | 1.416 | 1810.7 | 3.24 |
+
 ## Folio rendering and sparse strip 0.1.2
 
 Linux x86-64, AMD Ryzen 7 PRO 8845HS, logical CPU 7 under a shared benchmark lock.

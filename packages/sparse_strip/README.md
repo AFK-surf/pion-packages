@@ -54,6 +54,13 @@ opacity and clip layers, strokes with dashes, translucent colours, canvases such
 package on native and on Wasm32; the RGBA hashes are compared scene by scene. `golden_test.pion`
 holds a few of those scenes with the Rust hashes.
 
+## 0.1.3
+
+Consecutive line segments share one output reservation. Single-row tiles use
+the original segment endpoints, and single-strip intersections bypass the gap
+iterator. The [measurements](../folio/bench/reports/native-render-013.md#sparse-strip)
+include cold paths, changing transforms and a 4,096-point path.
+
 ## 0.1.2
 
 Cubic subdivision sums estimates as it writes them and avoids evaluating unused
