@@ -213,19 +213,33 @@ def generate(work, cache):
 
     index_of = {n: i for i, n in enumerate(names)}
     canon = [index_of[canonical(n, zones, links)] for n in names]
-    ci = sorted(range(len(names)), key=lambda i: names[i].lower().encode())
+    # Match find() in src/tzdb.pion. OR 32 also merges some punctuation
+    # with controls, so a candidate always needs a full equality check.
+    slots = [0xffff] * 2048
+    if len(names) >= len(slots):
+        raise SystemExit("grow the name index to leave at least one empty slot")
+    mask = len(slots) - 1
+    for i, name in enumerate(names):
+        if len(name) < 2 or not all(c.isascii() and (c.isalnum() or c in "+-/_") for c in name):
+            raise SystemExit(f"unsupported zone name: {name!r}")
+        h = len(name)
+        for c in (name[0], name[len(name) // 2], name[-2], name[-1]):
+            h = (h * 37 + (ord(c) | 32)) & mask
+        while slots[h] != 0xffff:
+            h = (h + 1) & mask
+        slots[h] = i
     n_names = len(names)
-    tzif_base = n_names * RECORD + n_names * 2
+    tzif_base = n_names * RECORD + len(slots) * 2
     index = bytearray()
     name_off = 0
     for i, n in enumerate(names):
         o, ln = tzif_base + offsets[order[i]], len(blobs[order[i]])
         assert name_off < 1 << 16 and len(n) < 1 << 8 and o < 1 << 24 and ln < 1 << 16
-        index += struct.pack(">HBH", name_off, len(n), canon[i]) + o.to_bytes(3, "big")
-        index += struct.pack(">H", ln)
+        index += struct.pack("<HBH", name_off, len(n), canon[i]) + o.to_bytes(3, "little")
+        index += struct.pack("<H", ln)
         name_off += len(n) + 1
-    for i in ci:
-        index += struct.pack(">H", i)
+    for i in slots:
+        index += struct.pack("<H", i)
     assert len(index) == tzif_base
     blob_bytes = bytes(index) + tzif_bytes
 
@@ -233,17 +247,19 @@ def generate(work, cache):
          "///| compiled by `zic -b slim` of tzcode " + VERSION + "; do not edit.",
          f"///| {n_names} names ({len(zones)} Zone, {len(links)} Link), "
          f"{len(blobs)} distinct TZif files ({len(tzif_bytes)} bytes).",
-         "///| `data/tzdb.bin` (big-endian): per name in `names_text` order a record of name offset",
+         "///| `data/tzdb.bin` (little-endian): per name in `names_text` order a record of name offset",
          "///| (u16) and length (u8) in `names_text`, index of its Zone (u16), TZif offset (u24) and",
-         "///| length (u16) in the blob; then the name indices sorted by ASCII-lowercased bytes",
-         "///| (u16 each); then the distinct TZif files back to back.", "",
+         "///| length (u16) in the blob; then a linear-probed hash table of name indices",
+         "///| (u16 each, 0xffff for empty); then the distinct TZif files back to back.", "",
          "///| IANA tzdata release of the embedded data.",
          f'let tzdata_version : String = "{VERSION}"', "",
          "///| Number of names.",
          f"let name_count : Int = {n_names}", "",
-         "///| Offset of the case-folded order in `blob`.",
-         f"let ci_base : Int = {n_names * RECORD}", "",
-         "///| Index records, case-folded order and TZif files.",
+         "///| Offset of the hash table in `blob`.",
+         f"let slot_base : Int = {n_names * RECORD}", "",
+         f"let slot_mask : Int = {mask}", "",
+         f"let max_name_len : Int = {max(map(len, names))}", "",
+         "///| Index records, hash slots and TZif files.",
          'let blob : ImmBytes = include_bytes("../data/tzdb.bin")', "",
          "///| Every Zone and Link name, sorted by bytes, one per line.",
          "let names_text : String ="]
