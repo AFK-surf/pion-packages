@@ -1,12 +1,12 @@
 #!/bin/sh
 # Head-to-head benchmark runner for packages/brotli:
 # Pion Native (--release) vs Rust brotli (--release) vs C libbrotlidec (-O3, optional).
-# All build artifacts, Cargo lockfile, and corpora are isolated in /tmp.
+# All build artifacts, Cargo lockfile, and corpora are isolated in a temporary directory by default.
 set -eu
 
 BENCH_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(CDPATH= cd -- "$BENCH_DIR/../../.." && pwd)
-OUT_DIR="/tmp/pion-brotli-bench"
+OUT_DIR=${OUT_DIR:-$(mktemp -d)}
 BIN_DIR="$OUT_DIR/bin"
 
 mkdir -p "$BIN_DIR"
@@ -37,9 +37,8 @@ SMALL_SIZE=$(wc -c < "$SMALL_RAW" | tr -d ' ')
 echo "==> Building Pion Native benchmark (--release)"
 "$PIONC_BIN" build --release -o "$BIN_DIR/pion_brotli_bench" "$BENCH_DIR/pion_bench"
 
-echo "==> Building Rust brotli benchmark (--release, isolated in /tmp)"
-rm -rf "$OUT_DIR/rust-proj"
-mkdir -p "$OUT_DIR/rust-proj"
+echo "==> Building Rust brotli benchmark (--release)"
+mkdir "$OUT_DIR/rust-proj"
 cp -R "$BENCH_DIR/rust/Cargo.toml" "$BENCH_DIR/rust/src" "$OUT_DIR/rust-proj/"
 CARGO_TARGET_DIR="$OUT_DIR/rust-target" cargo build --release \
   --manifest-path "$OUT_DIR/rust-proj/Cargo.toml"
@@ -51,6 +50,10 @@ if [ -d "/opt/homebrew/include/brotli" ] && [ -f "/opt/homebrew/lib/libbrotlidec
   cc -O3 -I/opt/homebrew/include "$BENCH_DIR/c/brotli_bench.c" \
     -L/opt/homebrew/lib -lbrotlidec -Wl,-rpath,/opt/homebrew/lib \
     -o "$BIN_DIR/c_brotli_bench"
+  HAS_C=1
+elif pkg-config --exists libbrotlidec 2>/dev/null; then
+  echo "==> Building C libbrotlidec $(pkg-config --modversion libbrotlidec) benchmark (-O3)"
+  cc -O3 "$BENCH_DIR/c/brotli_bench.c" $(pkg-config --cflags --libs libbrotlidec) -o "$BIN_DIR/c_brotli_bench"
   HAS_C=1
 fi
 
@@ -93,7 +96,7 @@ if [ "$HAS_C" -eq 1 ]; then
     --impl "rust_brotli=$BIN_DIR/rust_brotli_bench decode $WEB_BR 10" \
     --impl "c_brotlidec=$BIN_DIR/c_brotli_bench decode $WEB_BR 10" \
     --baseline rust_brotli \
-    --warmup 1 --rounds 5 --bytes "$WEB_BYTES" \
+    --warmup 1 --rounds "${ROUNDS:-5}" --bytes "$WEB_BYTES" \
     --md-out "$OUT_DIR/bench_web.md" --json-out "$OUT_DIR/bench_web.json"
 else
   python3 "$ROOT_DIR/scripts/bench_compare.py" \
@@ -101,7 +104,7 @@ else
     --impl "pion=$BIN_DIR/pion_brotli_bench decode $WEB_BR 10" \
     --impl "rust_brotli=$BIN_DIR/rust_brotli_bench decode $WEB_BR 10" \
     --baseline rust_brotli \
-    --warmup 1 --rounds 5 --bytes "$WEB_BYTES" \
+    --warmup 1 --rounds "${ROUNDS:-5}" --bytes "$WEB_BYTES" \
     --md-out "$OUT_DIR/bench_web.md" --json-out "$OUT_DIR/bench_web.json"
 fi
 
@@ -115,7 +118,7 @@ if [ "$HAS_C" -eq 1 ]; then
     --impl "rust_brotli=$BIN_DIR/rust_brotli_bench decode $WOFF2_BR 10" \
     --impl "c_brotlidec=$BIN_DIR/c_brotli_bench decode $WOFF2_BR 10" \
     --baseline rust_brotli \
-    --warmup 1 --rounds 5 --bytes "$WOFF2_BYTES" \
+    --warmup 1 --rounds "${ROUNDS:-5}" --bytes "$WOFF2_BYTES" \
     --md-out "$OUT_DIR/bench_woff2.md" --json-out "$OUT_DIR/bench_woff2.json"
 else
   python3 "$ROOT_DIR/scripts/bench_compare.py" \
@@ -123,7 +126,7 @@ else
     --impl "pion=$BIN_DIR/pion_brotli_bench decode $WOFF2_BR 10" \
     --impl "rust_brotli=$BIN_DIR/rust_brotli_bench decode $WOFF2_BR 10" \
     --baseline rust_brotli \
-    --warmup 1 --rounds 5 --bytes "$WOFF2_BYTES" \
+    --warmup 1 --rounds "${ROUNDS:-5}" --bytes "$WOFF2_BYTES" \
     --md-out "$OUT_DIR/bench_woff2.md" --json-out "$OUT_DIR/bench_woff2.json"
 fi
 
@@ -137,7 +140,7 @@ if [ "$HAS_C" -eq 1 ]; then
     --impl "rust_brotli=$BIN_DIR/rust_brotli_bench batch $SMALL_BATCH 10" \
     --impl "c_brotlidec=$BIN_DIR/c_brotli_bench batch $SMALL_BATCH 10" \
     --baseline rust_brotli \
-    --warmup 1 --rounds 5 --bytes "$SMALL_BYTES" --ops 5120 \
+    --warmup 1 --rounds "${ROUNDS:-5}" --bytes "$SMALL_BYTES" --ops 5120 \
     --md-out "$OUT_DIR/bench_small.md" --json-out "$OUT_DIR/bench_small.json"
 else
   python3 "$ROOT_DIR/scripts/bench_compare.py" \
@@ -145,6 +148,6 @@ else
     --impl "pion=$BIN_DIR/pion_brotli_bench batch $SMALL_BATCH 10" \
     --impl "rust_brotli=$BIN_DIR/rust_brotli_bench batch $SMALL_BATCH 10" \
     --baseline rust_brotli \
-    --warmup 1 --rounds 5 --bytes "$SMALL_BYTES" --ops 5120 \
+    --warmup 1 --rounds "${ROUNDS:-5}" --bytes "$SMALL_BYTES" --ops 5120 \
     --md-out "$OUT_DIR/bench_small.md" --json-out "$OUT_DIR/bench_small.json"
 fi

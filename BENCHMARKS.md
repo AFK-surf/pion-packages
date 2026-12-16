@@ -270,9 +270,9 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `crypto` | PBKDF2-HMAC-SHA256（v0.8.2，500,000 次迭代，32 B，Linux x86_64） | 500,000 iters | 313.452 ms (626.90 ns/op) | 290.726 ms (Go `x/crypto`) | 0.93x | **1.88 MiB** | 3.25 MiB |
 | `crypto` | scrypt `N=16384, r=8, p=1`（v0.4.0，32 B × 4） | 4 次 | 130.075 ms (32.52 ms/op) | 80.441 ms (Go `x/crypto`) | 0.62x | **33.78 MiB** | 39.81 MiB |
 | `crypto` | ristretto255 CPace 形一轮（v0.8.0，Linux x86_64） | 200 次 | 91.789 ms (458.94 µs/op) | 21.300 ms (Go `gtank/ristretto255`) | 0.23x | **2.31 MiB** | 6.96 MiB |
-| `brotli` | v0.1.1 Web HTML/CSS/JS/JSON 解压（2 MiB q6 × 10，Linux x86_64） | 20 MiB | 43.789 ms | 37.679 ms (`rust_brotli`) / **27.192 ms** (`c_brotlidec`) | 0.86x (vs Rust) · 0.62x (vs C) | — | — |
-| `brotli` | v0.1.1 WOFF2 字体载荷解压（1 MiB q11 × 10，Linux x86_64） | 10 MiB | 45.033 ms | 27.724 ms (`rust_brotli`) / **20.157 ms** (`c_brotlidec`) | 0.62x (vs Rust) · 0.45x (vs C) | — | — |
-| `brotli` | v0.1.1 小包批量解压（512 pkts q5 × 10，Linux x86_64） | 5,120 pkts | 53.128 ms | 60.263 ms (`rust_brotli`) / **22.670 ms** (`c_brotlidec`) | **1.13x** (vs Rust) · 0.43x (vs C) | — | — |
+| `brotli` | v0.1.4 Web q6 解压（Linux x86_64） | 20 MiB | 10.343 ms | 13.563 ms (Rust) / 11.478 ms (C) | 1.31× (vs Rust) · 1.11× (vs C) | 7.73 MiB | 9.57 MiB / 8.92 MiB |
+| `brotli` | v0.1.4 WOFF2 q11 解压（Linux x86_64） | 10 MiB | 12.382 ms | 13.083 ms (Rust) / 11.234 ms (C) | 1.06× (vs Rust) · 0.91× (vs C) | 3.97 MiB | 6.42 MiB / 5.92 MiB |
+| `brotli` | v0.1.4 Small q5 解压（Linux x86_64） | 5,120 pkts | 18.375 ms | 30.827 ms (Rust) / 11.536 ms (C) | 1.68× (vs Rust) · 0.63× (vs C) | 3.59 MiB | 2.45 MiB / 2.08 MiB |
 | `unicode_bidi` | v0.1.1 Pure LTR 快路径（40k ops，Linux x86_64） | 3.95 MB | **223.448 ms** | 610.910 ms (`rust_unicode_bidi`) | **2.73x** | — | — |
 | `unicode_bidi` | v0.1.1 Mixed 阿/希/英双向混排（10k ops，Linux x86_64） | 900 KB | **164.294 ms** | 244.927 ms (`rust_unicode_bidi`) | **1.49x** | — | — |
 | `unicode_bidi` | v0.1.1 Deep 嵌套隔离与配对括号（5k ops，Linux x86_64） | 383 KB | **118.067 ms** | 124.999 ms (`rust_unicode_bidi`) | **1.06x** | — | — |
@@ -2393,15 +2393,36 @@ v0.2.0：69 / 69 单测（含 40 个红队测试）；`wasm_smoke` 4 模式 stdo
 
 ### brotli
 
-参考实现：Rust [`brotli`](https://github.com/dropbox/rust-brotli) `7.0.0`（`--release`）与 Google C [`libbrotlidec`](https://github.com/google/brotli) `1.2.1`（`-O3`）。通过 `sh packages/brotli/bench/run_bench.sh` 在 `Darwin arm64` 上调用 `scripts/bench_compare.py --warmup 1 --rounds 5` 严格交替采样，三方 stdout SHA-256 逐字节一致。详见 [`packages/brotli/README.md`](packages/brotli/README.md)。
+在 Linux x86_64、AMD Ryzen 7 PRO 8845HS 的 CPU 11 上，使用 Pion `1c9c44f7`、Rust `brotli 7.0.0`（均为 release）和系统 `libbrotlidec 1.1.0`（C 驱动 `-O3`）。基线为 `cf08fcbb` 加同样的 Linux 基准支持。两次均用 `flock` 串行锁核，预热 1 轮，三方严格交替 21 轮，每轮 stdout SHA-256 一致。每进程解码 10 次，包含启动、读取和末轮 FNV 校验。复现命令见 [包说明](packages/brotli/README.md#head-to-head-benchmarks)。
 
-| Workload | `pion` Median (Throughput) | `rust_brotli` Median (Throughput) | `c_brotlidec` Median (Throughput) | `pion` vs `rust_brotli` |
-| --- | ---: | ---: | ---: | ---: |
-| Web HTML/CSS/JS/JSON (2 MiB q6 × 10 = 20 MiB) | 34.820 ms (602.28 MB/s) | 25.524 ms (821.63 MB/s) | 24.281 ms (863.71 MB/s) | 0.73x |
-| WOFF2 Binary Font Payload (1 MiB q11 × 10 = 10 MiB) | 33.678 ms (311.35 MB/s) | 24.419 ms (429.41 MB/s) | 25.004 ms (419.36 MB/s) | 0.73x |
-| Small Packet Batch (512 pkts q5 × 10 = 5,120 pkts) | 43.355 ms (62.80 MB/s) | 69.620 ms (39.11 MB/s) | 35.054 ms (77.67 MB/s) | **1.61x** |
+变化百分比按 Pion 0.1.4 相对 0.1.3 计算，倍率为同轮组参照实现的中位耗时除以新版 Pion 中位耗时。三项均超过 Rust。WOFF2 模拟载荷和小包仍慢于 C。Web 与小包各有一轮 RSS 明显偏高，峰值照录。
 
-红队：10 / 10 单测，`audit` 6 / 6，226,218 例差分与 Google C `libbrotlidec 1.2.1` 0 差异；IMTF 修复后提速 10.5×，`hp_literals` 达 C 的 0.85×；`wasm_smoke` 4 模式 stdout SHA-256 均为 `027a31d9b0e0094c6dc068938bfd187f8561d338945e1b828ecd6cb3cd71e23e`。领先项：小包批量解压反超 Rust `brotli` 至 **1.61x**（无每包大型状态结构分配开销）。落后项：Web 与 WOFF2 大流解压为 Rust 的 0.73x（C 的 0.70x–0.74x），受纯标量热循环与边界检查数组访问限制；小包批量仍为 C 的 0.81x。
+| Workload | Total | Median Δ | MB/s Δ | Peak RSS Δ | vs Rust | vs C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Web q6 | 20 MiB | -44.9% | +81.5% | +30.0% | 1.31× | 1.11× |
+| WOFF2 q11 | 10 MiB | -35.9% | +56.1% | +0.7% | 1.06× | 0.91× |
+| Small q5 | 5,120 pkts | -20.7% | +26.1% | +69.9% | 1.68× | 0.63× |
+
+| Workload | Pion version | Decoder | Median ms | Min ms | P95 ms | MB/s | Peak RSS MiB |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Web q6 | 0.1.3 | Pion | 18.771 | 18.160 | 19.801 | 1117.25 | 5.94 |
+| Web q6 | 0.1.3 | Rust | 15.194 | 14.171 | 16.426 | 1380.25 | 9.50 |
+| Web q6 | 0.1.3 | C | 12.995 | 12.427 | 14.632 | 1613.83 | 8.92 |
+| Web q6 | 0.1.4 | Pion | 10.343 | 9.770 | 10.898 | 2027.60 | 7.73 |
+| Web q6 | 0.1.4 | Rust | 13.563 | 11.949 | 14.870 | 1546.20 | 9.57 |
+| Web q6 | 0.1.4 | C | 11.478 | 10.938 | 12.141 | 1827.17 | 8.92 |
+| WOFF2 q11 | 0.1.3 | Pion | 19.331 | 18.537 | 22.312 | 542.44 | 3.95 |
+| WOFF2 q11 | 0.1.3 | Rust | 14.546 | 13.654 | 16.287 | 720.86 | 6.38 |
+| WOFF2 q11 | 0.1.3 | C | 12.536 | 11.876 | 13.620 | 836.43 | 5.98 |
+| WOFF2 q11 | 0.1.4 | Pion | 12.382 | 12.148 | 12.932 | 846.89 | 3.97 |
+| WOFF2 q11 | 0.1.4 | Rust | 13.083 | 12.659 | 13.836 | 801.46 | 6.42 |
+| WOFF2 q11 | 0.1.4 | C | 11.234 | 10.877 | 11.636 | 933.42 | 5.92 |
+| Small q5 | 0.1.3 | Pion | 23.175 | 22.425 | 24.002 | 117.48 | 2.11 |
+| Small q5 | 0.1.3 | Rust | 32.772 | 31.796 | 35.321 | 83.08 | 2.47 |
+| Small q5 | 0.1.3 | C | 12.379 | 11.828 | 14.318 | 219.93 | 2.08 |
+| Small q5 | 0.1.4 | Pion | 18.375 | 17.860 | 18.774 | 148.17 | 3.59 |
+| Small q5 | 0.1.4 | Rust | 30.827 | 30.378 | 31.680 | 88.32 | 2.45 |
+| Small q5 | 0.1.4 | C | 11.536 | 11.091 | 11.824 | 236.00 | 2.08 |
 
 ### unicode_bidi
 
