@@ -37,3 +37,7 @@ Both write only into the given directory, which must be new or empty, and need R
 Speed, native, against the oracle built with `-O3` on one shared x86-64 machine (medians of 5 interleaved rounds of `scripts/bench_compare.py`, same output, hashing and printing included; every glyph at 13 sizes and unhinted): the 14 standard CFF fonts take 184 ms against 79 ms (2.3 times as long), 21 TrueType fonts from PDFs 158 ms against 102 ms (1.5 times).
 
 Gaps: CFF2, variable fonts and `VARC` are not ported.
+
+## 0.1.2
+
+Ships with the Folio rendering update to keep shared path dependencies on one revision. The TrueType slot test now allocates definitions in release builds.

@@ -21,3 +21,10 @@ Text is painted from the glyph outlines of [folio_font](../folio_font) (embedded
 is reported as `text-font-program`. The frozen-corpus page and intermediate image comparisons against Hayro can be
 reproduced with
 [`w2_review.py`](../folio/bench/w2_review.py).
+
+## 0.1.1
+
+The renderer checks eight-output Hermite windows for uniform grayscale input and reuses exact RGB
+conversions within an 8-bit ICC image. The local table checks all three input bytes on each hit.
+Image fixtures now interpret the page in release tests as well as debug tests.
+See the [measurements](../../BENCHMARKS.md#folio-rendering-and-sparse-strip-011).

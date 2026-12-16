@@ -1,5 +1,5 @@
 use sha2::{Digest, Sha256};
-use vello_cpu::color::palette::css::BLACK;
+use vello_cpu::color::palette::css::{BLACK, RED};
 use vello_cpu::kurbo::{Affine, BezPath, Cap, Join, Rect, Shape, Stroke};
 use vello_cpu::{Pixmap, RenderContext, Resources};
 
@@ -36,7 +36,7 @@ fn main() {
         rounds > 0
             && matches!(
                 mode.as_str(),
-                "fill" | "stroke" | "stroke-curves" | "clip" | "raster"
+                "alias" | "blend" | "fill" | "stroke" | "stroke-curves" | "clip" | "raster"
             )
     );
     let mut path = BezPath::new();
@@ -63,8 +63,15 @@ fn main() {
         if mode != "raster" {
             ctx.reset();
             ctx.set_paint(BLACK);
+            if mode == "alias" {
+                ctx.set_aliasing_threshold(Some(128));
+            }
             ctx.set_stroke(Stroke::new(2.0).with_join(Join::Bevel).with_caps(Cap::Butt));
             draw(&mut ctx, &path, &clip, &mode);
+            if mode == "blend" {
+                ctx.set_paint(RED.with_alpha(128.0 / 255.0));
+                draw(&mut ctx, &path, &clip, &mode);
+            }
             ctx.flush();
         }
         pixels = Pixmap::new(SIDE, SIDE);

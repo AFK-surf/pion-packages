@@ -8165,6 +8165,50 @@ tests shared SHA-256 `86b35eb28435ec85dad76a2cfdabe2dba7a8e0fe4c53d50a3ea2e1b6ca
 Eight threads ran 50 rounds each with zero mismatches.
 See the [benchmark guide](packages/font_subset/bench/README.md).
 
+## Folio rendering and sparse strip 0.1.1
+
+Linux x86-64, AMD Ryzen 7 PRO 8845HS, logical CPU 7 under a shared benchmark lock.
+Both Pion builds used `1c9c44f7` in release mode. The prior package revision was `0ed0ffe1`.
+The host was shared, so individual wall times can vary with load.
+
+### Sparse strip on repeated frames
+
+Run `ROUNDS_PER_SAMPLE=400 SAMPLES=21 packages/sparse_strip/bench/run_bench.sh BASELINE_WORKTREE RESULT_DIR`
+under `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 7`. Two warmups precede 21 interleaved rounds.
+Each 256 × 256 frame draws 64 shapes. Blend overlays a second pass of 64 half-opaque red shapes.
+Alias uses a threshold of 128. Raster records the clipped scene once and renders it to a fresh buffer
+400 times. The other workloads reset and record each frame. Identical paths in successive frames can
+reuse coverage, so these results do not predict first-frame speed.
+
+| Workload | Before ms | Now ms | Vello CPU 0.3 ms | Time saved | Vello / now | RGBA vs Vello |
+|---|---:|---:|---:|---:|---:|---|
+| fill | 134.151 | 32.062 | 66.861 | 76.1% | 2.085× | exact |
+| stroke | 132.961 | 36.850 | 68.793 | 72.3% | 1.867× | exact |
+| clip | 207.553 | 60.160 | 91.658 | 71.0% | 1.524× | exact |
+| raster | 29.526 | 12.303 | 20.361 | 58.3% | 1.655× | exact |
+| alias | 124.077 | 29.589 | 65.591 | 76.2% | 2.217× | exact |
+| blend | 238.797 | 73.720 | 108.127 | 69.1% | 1.467× | exact |
+| stroke-curves | 255.158 | 27.576 | 94.729† | 89.2% | — | 5 pixels, 1 LSB |
+
+The before and after SHA-256 values match for all seven scenes. † The curved stroke differs
+from native Vello on 5 of 65,536 pixels, unchanged from the baseline. Its separate 21-round
+diagnostic measured 22.301 ms for Pion and 94.729 ms for Vello. It is excluded from the speed ranking.
+
+### Folio against Hayro 0.9.0
+
+The W4 set contains 46 page and resolution combinations. The expanded set adds CCIT4 and
+all remaining renderable manifest pages at 1024 px. A password-protected input produced
+the expected decryption error on both engines. All 77 output lines, including RGBA SHA-256,
+matched the prior Pion build. Counts in the last two columns include known pixel differences
+and serve only as timing diagnostics.
+
+| Set | Exact wins before | Exact wins now | All timings before | All timings now |
+|---|---:|---:|---:|---:|
+| W4 | 27/34 (79.4%) | 30/34 (88.2%) | 35/46 (76.1%) | 39/46 (84.8%) |
+| Expanded | 43/54 (79.6%) | 46/54 (85.2%) | 60/77 (77.9%) | 64/77 (83.1%) |
+
+[All scenarios, hashes policy, sampling and remaining gaps](packages/folio/bench/reports/native-render-011.md)
+
 ## Folio Send Benchmarks
 
 Native release builds on an AMD Ryzen 7 PRO 8845HS (Linux x86_64), with each
