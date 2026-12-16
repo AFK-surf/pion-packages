@@ -21,27 +21,27 @@ let basic = pinyin::to_pinyin_string_basic("一𠀀", separator=" ") // "yi 𠀀
 
 ## Basic block and extension tables
 
-The data ships as two tables, each loaded by its own `include_bytes`. `data/pinyin_basic.bin` (72,753 B) covers the CJK Unified Ideographs block U+4E00..U+9FFF (20,924 listed scalars) and holds the spellings of all 1,549 readings. `data/pinyin_ext.bin` (59,948 B) covers the other 20,999 listed scalars: CJK Extensions A–H, the two listed compatibility ideographs, U+3007 and the private-use readings of the upstream table. The pinned source has no Extension I readings.
+Version 0.2.1 stores a 16-bit word per scalar in U+4E00..U+9FFF in `pinyin_basic.bin` (41,984 B, 20,924 listed scalars). The low 11 bits select the primary reading. The high bits rank polyphonic scalars within groups of 16. Only multi-reading lookups need `pinyin_alt.bin` (23,732 B). `data/pinyin_ext.bin` (59,948 B) covers the other 20,999 listed scalars: CJK Extensions A–H, the two listed compatibility ideographs, U+3007 and the private-use readings of the upstream table. The pinned source has no Extension I readings.
 
 `to_pinyin`, `to_pinyin_multi`, `to_pinyin_vec`, `to_pinyin_string` and `to_initials` read both tables and return the same results as 0.1.0 for every scalar. `to_pinyin_basic`, `to_pinyin_multi_basic`, `to_pinyin_vec_basic`, `to_pinyin_string_basic` and `to_initials_basic` take the same arguments but read only the basic table: other scalars return `None` or count as unmapped. A program that calls only the `*_basic` functions does not link `pinyin_ext.bin`.
 
-Release builds from `size_probe/measure.sh` (Linux x86-64, GNU ld, Pion `d73fd5ed`):
+Release builds from `size_probe/measure.sh` on Linux x86-64 with Pion `4dead7c2` use the same string helpers as 0.2.0.
 
-| Release build | hello | full (`to_pinyin_string`) | basic (`to_pinyin_string_basic`) | basic vs full |
+| Artifact (B) | full 0.2.0 → 0.2.1 | Change | basic 0.2.0 → 0.2.1 | Change |
 | --- | ---: | ---: | ---: | ---: |
-| ELF file | 26,360 B | 159,528 B | 101,904 B | −57,624 B (−36.1%) |
-| Stripped ELF | 22,952 B | 154,184 B | 96,776 B | −57,408 B (−37.2%) |
-| ELF `.rodata` | 864 B | 133,600 B | 73,664 B | −59,936 B (−44.9%) |
-| Wasm32 | 4,364 B | 139,310 B | 82,961 B | −56,349 B (−40.4%) |
-| gzip -9 Wasm32 | 1,969 B | 122,237 B | 70,424 B | −51,813 B (−42.4%) |
+| ELF | 159,528 → 135,248 | -15.2% | 101,904 → 77,264 | -24.2% |
+| Stripped ELF | 154,184 → 129,720 | -15.9% | 96,776 → 72,312 | -25.3% |
+| ELF `.rodata` | 133,600 → 109,344 | -18.2% | 73,664 → 49,376 | -33.0% |
+| Wasm32 | 139,310 → 114,213 | -18.0% | 82,961 → 57,314 | -30.9% |
+| gzip -9 Wasm32 | 122,237 → 96,895 | -20.7% | 70,424 → 45,134 | -35.9% |
 
-The two tables add 1,822 B over the single 0.1.0 table (130,879 B): 36 B of headers, 272 B of page directory, and 1,514 B (83.1%) because each table deduplicates its alternate-reading lists separately, so 740 lists appear in both. The full-API probe grows by 1,824 B of `.rodata` and 96 B stripped. Lookup speed is in [BENCHMARKS.md](../../BENCHMARKS.md#pinyin-v020).
+The full and basic string probes both shrink. Programs that use every spelling format pay for static string headers and pointer tables. The stripped all-format smoke executable grows from 158,344 to 326,360 B. See [performance and size measurements](../../BENCHMARKS.md#pinyin-v021).
 
 `integration_test.pion` shows how to combine the library with optional FTS token expansion and Unicode NFKC normalization. The runtime library has no dependencies.
 
 ## Data and validation
 
-Each table uses bitmap-ranked 64-scalar blocks, 11-bit primary reading IDs, 13-bit offsets into shared alternate lists, and deduplicated plain and marked spellings. Reading IDs are shared, so the spelling rows live only in the basic table. `tools/gen_pinyin.py` writes both tables and verifies the pinned upstream SHA-256 before reading data. See the [third-party notices](../../THIRD_PARTY_NOTICES.md) for sources and licenses.
+The extension table retains its bitmap-ranked 64-scalar blocks. All 1,549 readings share the same IDs. The generator emits separate immutable arrays for 426 plain spellings, 24 initials and 1,549 tone suffix spellings. The two other formats use compact length-prefixed UTF-8 rows. String conversion reads plain bytes directly so it can omit the literal arrays. The generator verifies the pinned upstream SHA-256 before reading data. See the [third-party notices](../../THIRD_PARTY_NOTICES.md) for sources and licenses.
 
 ```sh
 python3 -I -B packages/pinyin/tools/gen_pinyin.py --check
