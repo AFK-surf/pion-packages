@@ -1,4 +1,4 @@
-# `mime` (`v0.2.0`)
+# `mime` (`v0.2.1`)
 
 Pure Pion, zero-dependency, Native + Wasm32 MIME Media-Type, Content-Disposition, HTTP `Accept` negotiation, `multipart/*` streaming codec, Quoted-Printable / RFC 2047 Encoded-Words, and magic-byte MIME sniffing engine (no `World` dependency).
 
@@ -65,11 +65,8 @@ let format = mime::sniff_type(raw_bytes)
 
 ## Verification
 
-Validation used `pionc` at `974cc451558060e28affaa6d83adeececbb50a2f` for Native and Wasm32.
-
-- The tests in `infer_test.pion` use header bytes from Rust `infer` v0.22.0 and exercise oversized lengths, truncation, ZIP entry boundaries, and the scan budget.
-- All 41 package tests and all 26 audit tests passed on both Native and Wasm32.
-- `wasm_smoke` produced the same stdout in Native and Wasm32 debug and release builds (SHA-256 `0039111fe564045e7ee4c4705f6d65657acae8cebcd0b02aa809cb531be6612d`). The Native `thread_smoke` reported `wrong=0` across eight threads.
+Pion `1c9c44f7` passed 42/42 package tests in Native and Wasm32 debug and release. The four `wasm_smoke` outputs have SHA-256 `0039111fe564045e7ee4c4705f6d65657acae8cebcd0b02aa809cb531be6612d`. Native `thread_smoke` reported `wrong=0` with eight workers over 1,000 rounds each. Lean extraction is byte-identical to the previous release.
+The MIME audit passed 26 tests in each mode and agreed across all four Pion modes on 40,500 differential cases.
 
 ## Formal Verification (Lean 4)
 
@@ -81,71 +78,64 @@ Run `sh packages/mime/proofs/run_proofs.sh` (or `sh scripts/verify-lean.sh mime`
 
 ## Head-to-Head Benchmarks
 
-Run `sh packages/mime/bench/run_sniff_type.sh <output-directory>` to compare `sniff_type` with Rust `infer` v0.22.0 using the same upstream sample files. [See the structured sniffing results.](../../BENCHMARKS.md#structured-file-sniffing-v020)
+Run `sh packages/mime/bench/run_bench.sh` and `sh packages/mime/bench/run_sniff_type.sh <output-directory>`. References are Go stdlib, Rust `mime 0.3.18`, `infer 0.16.0` for magic bytes and `infer 0.22.0` for structured files.
 
-### MIME v0.1.0 benchmarks
+Linux x86_64, Ryzen 7 PRO 8845HS, one pinned CPU on a shared host. Pion `1c9c44f7` release, Go 1.27.5 and Rust 1.100.0 release with locked dependencies. The comparison adds the previous release built from `cf08fcbb` to the standard drivers and rotates the order using `scripts/bench_compare.py` with one warmup and 25 measured rounds. Speeds are reference median divided by Pion median. All rounds use identical stdout. Small differences are sensitive to host load.
 
-Run with `sh packages/mime/bench/run_bench.sh` via `scripts/bench_compare.py --warmup 1 --rounds 5` (strictly interleaved, locked `go.sum` / `Cargo.lock`, mandatory stdout SHA-256 verification) on **Darwin arm64** against:
-- **Go 1.27.3** stdlib (`mime`, `mime/multipart`, `mime/quotedprintable`, `-mod=readonly`)
-- **Rust 1.100.0** (`mime 0.3.18` + `infer 0.16.0`, `--release --locked`)
+| Workload | Previous ms | Current ms | Time change | Reference | Reference ms | Previous speed | Current speed |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 50 MiB multipart | 80.413 | 79.865 | -0.7% | `go_stdlib` | 135.413 | 1.684× | 1.696× |
+| Mixed headers | 86.959 | 79.404 | -8.7% | `go_stdlib` | 88.899 | 1.022× | 1.120× |
+| Media type | 52.396 | 35.194 | -32.8% | `go_stdlib` | 56.618 | 1.081× | 1.609× |
+| Media type | 52.396 | 35.194 | -32.8% | `rust_mime` | 25.488 | 0.486× | 0.724× |
+| Quoted-printable | 69.843 | 63.969 | -8.4% | `go_stdlib` | 100.410 | 1.438× | 1.570× |
+| Magic bytes | 8.800 | 8.832 | +0.4% | `rust_infer` | 13.544 | 1.539× | 1.534× |
+| Media / binary | 21.129 | 20.107 | -4.8% | `rust_infer` | 28.321 | 1.340× | 1.409× |
+| Documents | 7.011 | 7.187 | +2.5% | `rust_infer` | 190.752 | 27.208× | 26.542× |
 
-### 1. 50 MB `multipart/form-data` Parse (10 × 5 MiB binary attachments + 200 form fields)
+| Workload | Implementation | Median ms | Min ms | p95 ms | Throughput | Peak RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 50 MiB multipart | `previous` | 80.413 | 47.420 | 218.852 | 652.31 MB/s | 56.57 |
+| 50 MiB multipart | `pion` | 79.865 | 48.203 | 212.243 | 656.78 MB/s | 56.52 |
+| 50 MiB multipart | `go_stdlib` | 135.413 | 82.375 | 357.458 | 387.36 MB/s | 120.65 |
+| Mixed headers | `previous` | 86.959 | 72.628 | 141.721 | 136.85 MB/s | 1.81 |
+| Mixed headers | `pion` | 79.404 | 68.652 | 124.846 | 149.87 MB/s | 1.80 |
+| Mixed headers | `go_stdlib` | 88.899 | 67.937 | 152.469 | 133.86 MB/s | 10.88 |
+| Media type | `previous` | 52.396 | 41.774 | 66.005 | 115.66 MB/s | 1.74 |
+| Media type | `pion` | 35.194 | 30.005 | 46.873 | 172.19 MB/s | 3.41 |
+| Media type | `go_stdlib` | 56.618 | 45.870 | 71.293 | 107.03 MB/s | 11.14 |
+| Media type | `rust_mime` | 25.488 | 21.469 | 30.269 | 237.76 MB/s | 2.18 |
+| Quoted-printable | `previous` | 69.843 | 40.304 | 117.978 | 240.21 MB/s | 47.20 |
+| Quoted-printable | `pion` | 63.969 | 33.089 | 101.028 | 262.27 MB/s | 47.14 |
+| Quoted-printable | `go_stdlib` | 100.410 | 65.201 | 147.383 | 167.09 MB/s | 56.39 |
+| Magic bytes | `previous` | 8.800 | 8.187 | 10.838 | 542.03 MB/s | 1.74 |
+| Magic bytes | `pion` | 8.832 | 8.314 | 10.164 | 540.10 MB/s | 1.73 |
+| Magic bytes | `rust_infer` | 13.544 | 13.053 | 17.318 | 352.19 MB/s | 2.18 |
+| Media / binary | `previous` | 21.129 | 18.184 | 28.439 | 132.27 ns/op | 26.71 |
+| Media / binary | `pion` | 20.107 | 19.134 | 23.056 | 125.87 ns/op | 26.75 |
+| Media / binary | `rust_infer` | 28.321 | 24.150 | 30.555 | 177.29 ns/op | 14.59 |
+| Documents | `previous` | 7.011 | 4.846 | 10.382 | 171.16 ns/op | 2.18 |
+| Documents | `pion` | 7.187 | 4.907 | 10.675 | 175.46 ns/op | 2.18 |
+| Documents | `rust_infer` | 190.752 | 172.096 | 221.572 | 4657.02 ns/op | 2.32 |
 
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `63 B` (`sha256:792007fefaba0ec5...`) | Input: `52453980 B`
+<details>
+<summary>Verified stdout SHA-256 for each workload</summary>
 
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs go_stdlib) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 39.383 | 38.959 | 41.377 | 1331.88 | 101.88 MiB | 0.89x |
-| `go_stdlib` | 34.855 | 32.817 | 37.470 | 1504.94 | 120.06 MiB | 1.00x (baseline) |
+- 50 MiB multipart `792007fefaba0ec5c328a7a9142c02d667d6ddd0dc58658935440ecc48101e39`
+- Mixed headers `549e031f7958ce5eb731bb7517877082c7bc83ba1a3de8b1eea76fe6b0f5e55c`
+- Media type `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6`
+- Quoted-printable `7680fc8584f4cf31ba330eeed449ffca494efff3c06efee79d148707bd1862bd`
+- Magic bytes `58428bd96f4707549477eb91fc02e793a497fabf19415d34b2c81cabdd3d7526`
+- Media / binary `445a1f52a1b8a6bd98cb1741c5a114d08e4f64e75cbb6781af7794f89fb1e6a7`
+- Documents `71b73c3593b31d8d95a715c80dc14b76d04f400dd567ab9a313cd6e39aa9b40a`
 
-_SHA-256 verified identical across all implementations and rounds: `792007fefaba0ec5c328a7a9142c02d667d6ddd0dc58658935440ecc48101e39`._
+</details>
 
-### 2a. 200k Mixed `Content-Type` / `Content-Disposition` / RFC 2047 Header Parse
+The common parser scans lowercase tokens on the original string. Escapes, duplicate keys, long parameter lists and RFC 2231 still use the general parser. The 10 media-type templates exercise simple parameters. Rust `mime` stores offsets into one string and borrows the essence. Pion still materializes separate type, subtype and parameter strings and joins the essence on demand. This workload remains slower than Rust.
 
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `48 B` (`sha256:549e031f7958ce5e...`) | Input: `11900000 B` | Ops: `200000`
+Go multipart reads through a streaming reader while Pion parses a memory buffer. The structured benchmark runs 4,096 passes over 39 media/binary files and 10 documents. Both drivers report extensions and MIME types, with aliases normalized in the Rust driver. Neither sniffer nor the multipart search changed in this patch.
 
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs go_stdlib) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 124.604 | 117.952 | 125.890 | 95.50 | 623.02 | 2.33 MiB | 0.60x |
-| `go_stdlib` | 74.173 | 68.211 | 77.216 | 160.44 | 370.87 | 12.14 MiB | 1.00x (baseline) |
-
-_SHA-256 verified identical across all implementations and rounds: `549e031f7958ce5eb731bb7517877082c7bc83ba1a3de8b1eea76fe6b0f5e55c`._
-
-### 2b. 200k `Content-Type` Media-Type Parse (Pion vs Go 1.27 vs Rust `mime 0.3`)
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `46 B` (`sha256:b8e823b81e6f5cca...`) | Input: `6060000 B` | Ops: `200000`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_mime) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 79.984 | 78.698 | 83.950 | 75.76 | 399.92 | 2.06 MiB | 0.39x |
-| `go_stdlib` | 44.954 | 42.894 | 46.320 | 134.80 | 224.77 | 11.98 MiB | 0.69x |
-| `rust_mime` | 31.236 | 29.393 | 34.145 | 194.00 | 156.18 | 1.97 MiB | 1.00x (baseline) |
-
-_SHA-256 verified identical across all implementations and rounds: `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6`._
-
-### 3a. 16 MB Quoted-Printable Decode
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `50 B` (`sha256:7680fc8584f4cf31...`) | Input: `16777217 B`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs go_stdlib) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 40.049 | 37.152 | 41.652 | 418.91 | 48.25 MiB | 1.72x |
-| `go_stdlib` | 69.042 | 66.728 | 72.467 | 243.00 | 55.42 MiB | 1.00x (baseline) |
-
-_SHA-256 verified identical across all implementations and rounds: `7680fc8584f4cf31ba330eeed449ffca494efff3c06efee79d148707bd1862bd`._
-
-### 3b. 100k Magic-Byte MIME Sniffing (Pion vs Rust `infer 0.16`)
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `40 B` (`sha256:58428bd96f470754...`) | Input: `4770000 B` | Ops: `100000`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_infer) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 20.325 | 16.584 | 23.947 | 234.68 | 203.25 | 1.86 MiB | 0.83x |
-| `rust_infer` | 16.937 | 16.623 | 19.214 | 281.64 | 169.37 | 1.80 MiB | 1.00x (baseline) |
-
-_SHA-256 verified identical across all implementations and rounds: `58428bd96f4707549477eb91fc02e793a497fabf19415d34b2c81cabdd3d7526`._
-
-### 4. Red-Team Adversarial Performance Probes (`sh packages/mime/audit/run_audit.sh perf`)
+### Historical v0.1.0 Red-Team Adversarial Performance Probes (`sh packages/mime/audit/run_audit.sh perf`)
 
 All probes verified with identical stdout SHA-256 against Go 1.27 (`--warmup 1 --rounds 5`):
 
@@ -159,13 +149,3 @@ All probes verified with identical stdout SHA-256 against Go 1.27 (`--warmup 1 -
 | **P0-1**: 64 × 60 KiB RFC 2231 param bomb | 13,171 ms | **136.4 ms** | 184.0 ms | **0.7x** (faster, **96× speedup**) |
 | Wasm32 release: `bmh_worst_8.bin` | 2.43 s | **0.09 s** | — | **27× speedup** |
 | Wasm32 release: `mp_cont_bomb.bin` | 12.02 s | **0.31 s** | — | **39× speedup** |
-
-### Honest Performance Analysis
-
-- **Wins**:
-  - **Quoted-Printable Decode (16 MB)**: Pion (`418.91 MB/s`) is **1.72x faster** than Go 1.27 `mime/quotedprintable` (`243.00 MB/s`) with lower peak RSS (`48.25 MiB` vs `55.42 MiB`).
-  - **Adversarial Multipart & RFC 2231 Bombs**: Pion beats Go 1.27 on 8 MiB periodic worst-case boundary search (`0.8x` time), 8 MiB random/near-miss bodies (`0.7–0.9x`), 1000-part fan-out (`0.7x`), and 64 × 60 KiB RFC 2231 parameter bombs (`0.7x`). Note that Go reads multipart through a streaming `io.Reader` and copies part bodies, whereas Pion slices an in-memory `Bytes` buffer.
-  - **50 MB `multipart/form-data` Parse**: Pion (`1,331.88 MB/s`) achieves **0.89x** of Go 1.27 (`1,504.94 MB/s`) while consuming **15% less peak RSS** (`101.88 MiB` vs `120.06 MiB`).
-- **Gaps**:
-  - **Short Header Parsing (`headers_full` / `headers_mt`) & Plain-Param Bomb**: Pion (`399.92 ns/op` on `Content-Type`, `623.02 ns/op` on mixed headers, `1.5x` time on 64 × 60 KiB plain params) trails Go 1.27 (`224.77 / 370.87 ns/op`) and Rust `mime 0.3` (`156.18 ns/op`), though Pion uses **5–6x less peak RSS** than Go (`2.06–2.33 MiB` vs `11.98–12.14 MiB`) because Pion allocates per-component `String` slices instead of keeping a single backing buffer with index spans.
-  - **Magic-Byte Sniffing (100k ops)**: After expanding coverage to 40+ formats (matching `infer 0.16`), Pion (`203.25 ns/op`) is **0.83x** of Rust `infer 0.16` (`169.37 ns/op`) with near-identical ~1.8 MiB peak RSS.
