@@ -2002,12 +2002,53 @@ Ratios above one favor the new build.
 | PNG gray ×50 | 41.684 | 41.908 | +0.5% | 57.569 | 1.001 [0.989, 1.013] | 1.382 [1.349, 1.416] |
 | PNG encode ×10 | 81.692 | 80.072 | -2.0% | 134.526 | 1.027 [0.990, 1.066] | 1.791 [1.734, 1.850] |
 
-All 17 rows with an external reference had lower bounds above one
-against that reference on both clocks. Against the old Pion build, the
+All 17 externally referenced rows in this **workspace combination** cleared
+parity on both clocks. PNG and ICO resolved flate 0.1.11 by path here.
+Their standalone tags resolve older versions. Against the old Pion build, the
 gzip L6 wall median rose by 0.009 ms even though the paired ratio favored
 the new build. Gray PNG rose by 0.164 ms and its paired interval spanned
 one. The shared host showed substantial timing variation, particularly
 on RGBA16 and Adam7.
+
+##### Standalone tags and workspace dependencies
+
+A separate 31-round comparison uses `PION_REV = eddb5a0e` throughout with the same CPU, harness, reference versions, clocks and confidence calculation as above. Each standalone build uses the files of its own tag, including all relative path dependencies. Workspace builds use `cb332355` throughout.
+
+| Root | Standalone revision | Standalone dependencies | Workspace dependencies |
+|---|---|---|---|
+| flate 0.1.11 | `b85e7af5` | none | none |
+| png 0.1.3 | `9c33462e` | flate 0.1.8 | flate 0.1.11 |
+| ico 0.1.2 | `ce204602` | bmp 0.1.1, png 0.1.3, flate 0.1.9 | bmp 0.1.1, png 0.1.3, flate 0.1.11 |
+
+Each cell reports wall median/min/p95 ms · MB/s · peak MiB. Throughput counts uncompressed bytes, RGBA bytes for PNG and input bytes for ICO. The L1 and L6 rows include verification. The checksum row counts input once. SHA-256 matched across all three binaries on every invocation.
+
+| Workload | Reference | Standalone | Workspace | SHA-256 prefix |
+|---|---|---|---|---|
+| CRC + Adler ×32 | 30.25/21.22/51.42 · 2218.56 · 4.16 | 21.37/14.47/35.53 · 3140.55 · 3.72 | 21.70/14.97/31.33 · 3093.07 · 3.71 | `4b367f57c0b62d30` |
+| gzip mixed ×10 | 25.95/20.44/55.06 · 808.09 · 7.63 | 17.06/14.30/47.70 · 1229.32 · 5.85 | 16.68/13.28/43.39 · 1257.44 · 5.85 | `6c4fcdae9eaa30bc` |
+| gzip L1 ×6 | 23.39/19.04/29.36 · 537.92 · 6.98 | 16.17/12.35/21.21 · 778.26 · 6.84 | 15.83/12.24/20.53 · 795.07 · 6.82 | `943acce11c58562b` |
+| gzip L6 ×4 | 52.49/41.31/62.03 · 159.83 · 7.00 | 32.59/25.28/40.64 · 257.41 · 7.02 | 32.16/23.54/41.56 · 260.84 · 7.02 | `850250c463598a4e` |
+| gzip entropy ×8 | 21.30/18.29/27.92 · 1575.26 · 18.25 | 16.48/11.89/21.65 · 2035.53 · 13.73 | 16.77/12.26/22.48 · 2000.67 · 13.74 | `e6b18684877bbbcd` |
+| gzip big16 ×2 | 93.21/81.00/112.78 · 359.99 · 40.20 | 78.43/63.66/92.78 · 427.84 · 39.08 | 77.15/63.95/93.33 · 434.92 · 39.13 | `62336fe915607e76` |
+| PNG RGBA8 ×50 | 119.33/98.48/203.37 · 439.36 · 7.45 | 58.93/52.22/87.93 · 889.72 · 4.91 | 58.53/52.38/87.53 · 895.69 · 4.79 | `8666524c93553050` |
+| PNG gray ×50 | 77.97/63.29/151.37 · 672.45 · 7.90 | 51.03/45.26/101.03 · 1027.48 · 4.04 | 49.55/44.92/87.64 · 1058.12 · 4.04 | `4443c1ab08587854` |
+| PNG encode ×10 | 145.20/109.60/175.62 · 72.21 · 10.16 | 87.70/63.15/105.48 · 119.57 · 5.78 | 93.76/62.80/123.98 · 111.83 · 5.78 | `e1c837289c3a0ec5` |
+| ICO PNG ×2400 | 24.06/18.40/29.13 · 65.64 · 2.75 | 22.99/17.29/30.52 · 68.70 · 1.82 | 20.39/16.19/27.67 · 77.45 · 1.82 | `1c36e9d46fe44582` |
+
+| Workload | Ref/tag wall | Ref/workspace wall | CPU ms ref/tag/workspace | Ref/tag CPU | Ref/workspace CPU |
+|---|---|---|---|---|---|
+| CRC + Adler ×32 | 1.4096 [1.3177,1.5080] | 1.4160 [1.3440,1.4918] | 26.26/18.21/18.48 | 1.4468 [1.3842,1.5121] | 1.4388 [1.3913,1.4879] |
+| gzip mixed ×10 | 1.4460 [1.3302,1.5719] | 1.4994 [1.3474,1.6685] | 20.68/12.46/12.48 | 1.6614 [1.5973,1.7281] | 1.6514 [1.5977,1.7068] |
+| gzip L1 ×6 | 1.4486 [1.3769,1.5240] | 1.4839 [1.4222,1.5482] | 21.55/14.67/14.15 | 1.4890 [1.4149,1.5671] | 1.5221 [1.4581,1.5889] |
+| gzip L6 ×4 | 1.5622 [1.5131,1.6129] | 1.5613 [1.4588,1.6711] | 49.62/30.73/29.84 | 1.6133 [1.5630,1.6651] | 1.6282 [1.5596,1.6999] |
+| gzip entropy ×8 | 1.3379 [1.2705,1.4089] | 1.3058 [1.2466,1.3678] | 19.87/15.02/15.20 | 1.3706 [1.2987,1.4465] | 1.3362 [1.2734,1.4021] |
+| gzip big16 ×2 | 1.2037 [1.1622,1.2466] | 1.2135 [1.1764,1.2517] | 91.49/77.12/75.37 | 1.1989 [1.1637,1.2352] | 1.2146 [1.1830,1.2471] |
+| PNG RGBA8 ×50 | 2.0136 [1.8816,2.1548] | 2.0281 [1.9219,2.1402] | 117.80/57.67/56.47 | 1.9943 [1.9093,2.0830] | 2.0348 [1.9537,2.1192] |
+| PNG gray ×50 | 1.4922 [1.4069,1.5826] | 1.5604 [1.4416,1.6891] | 75.37/47.55/46.26 | 1.4620 [1.3929,1.5344] | 1.5533 [1.4924,1.6166] |
+| PNG encode ×10 | 1.7269 [1.6588,1.7978] | 1.6504 [1.5508,1.7563] | 140.59/83.89/84.02 | 1.7302 [1.6733,1.7892] | 1.6978 [1.6171,1.7825] |
+| ICO PNG ×2400 | 1.0219 [0.9768,1.0691] | 1.1332 [1.0797,1.1893] | 21.50/20.64/18.47 | 1.0397 [0.9989,1.0823] | 1.1460 [1.0921,1.2026] |
+
+Both flate drivers were byte-identical across configurations. Their measured differences reflect run variation. The workspace cleared parity on both clocks for 10/10 rows, the standalone builds for 9/10. The ICO tag interval includes parity on both clocks, so the earlier 1.110× standalone result did not repeat with a lower bound above one.
 
 ##### Checksum throughput and footprint
 
@@ -3156,7 +3197,7 @@ The parser-only candidate returns `Result` directly on simple input and calls th
 | `media-binary` | 28.005/23.551/45.280 · 175.31 · 26.68 | 28.053/23.161/55.545 · 175.62 · 26.68 | 31.790/30.201/65.645 · 199.01 · 14.59 | – | 1.0189 [0.9893,1.0494] | 1.2092 [1.1680,1.2518] | – |
 | `documents` | 7.644/4.881/10.856 · 186.61 · 2.18 | 7.685/4.833/9.150 · 187.62 · 2.18 | 185.435/174.179/222.078 · 4527.23 · 2.34 | – | 1.0394 [0.9767,1.1062] | 26.6960 [25.3851,28.0745] | – |
 
-In the 180-round four-way run, old/new just cleared parity at LB95 1.0001, despite the median rising from 40.259 to 40.414 ms. In an independent 180-round old/new run, medians were 52.884 and 51.605 ms, but the paired ratio was 0.9891 [0.9556, 1.0238]. Pooling the 360 log ratios gave 1.0031 [0.9840, 1.0225], so the reduction in RC traffic did not establish a repeatable throughput gain.
+In the 180-round four-way run, old/new just cleared parity at LB95 1.0001, despite the median rising from 40.259 to 40.414 ms. In an independent 180-round old/new run, medians were 52.884 and 51.605 ms, but the paired ratio was 0.9891 [0.9556, 1.0238]. Pooling the 360 log ratios gave 1.0031 [0.9840, 1.0225], so this specific direct-`Result` rewrite did not establish a repeatable throughput gain. The trial does not isolate the cost of reference counting or rule out other parser changes.
 
 **Other trials**
 
@@ -8472,6 +8513,61 @@ The release probes in `packages/pinyin/size_probe/measure.sh` have identical siz
 Full and basic ELF `.rodata` measure 109,384 and 49,416 bytes, respectively. Wasm32 measures 114,213 and 57,314 bytes.
 In each build, all 755 complete aligned 64-byte blocks of `pinyin_ext.bin` with at least 20 distinct byte values occurred in both full probes. Neither basic probe contained any of those blocks.
 
+## pinyin v0.2.3
+
+Both package versions use `PION_REV = eddb5a0e`, with old sources from `cb332355`. Linux x86-64, shared Ryzen 7 PRO 8845HS, Rust 1.100.0, release builds. CPU 13 under `flock ~/.cache/shelf/.bench-cpu.lock`, one warmup and 48 rotating rounds of `scripts/bench_compare.py`. The wait4 helper also records child user + system time. Every invocation matched stdout SHA-256 within its row. Cells give wall median/min/p95 ms · ns/op · peak MiB. Ratios use paired log times and separate one-sided 95% bounds exp(mean ± t(0.95,n−1) × SD/√n). Values above one favor the new build.
+
+Pion 0.2.2 vs 0.2.3 and Rust `pinyin` 0.11.0. Both drivers decode the three fixtures before the hot loop (704 scalars × 25,000 repetitions). Basic rows compare against the full Rust API on these same fixtures. The suffix trial substitutes `with_tone_num_end()` for `plain()` in both drivers.
+
+| Workload | Old | New | Rust | Old/new | Rust/new | Rust/new CPU |
+|---|---|---|---|---|---|---|
+| `primary` | 79.60/74.01/91.60 · 4.52 · 1.89 | 78.64/73.02/98.19 · 4.47 · 1.91 | 71.69/68.17/88.83 · 4.07 · 2.66 | 0.9891 [0.9679,1.0107] | 0.9088 [0.8944,0.9234] | 0.9048 [0.8887,0.9212] |
+| `primary_basic` | 74.01/71.28/94.08 · 4.21 · 1.89 | 72.61/70.13/90.75 · 4.13 · 1.91 | 68.86/67.14/78.15 · 3.91 · 2.67 | 1.0234 [1.0033,1.0439] | 0.9392 [0.9257,0.9529] | 0.9390 [0.9257,0.9525] |
+| `with_tone_num_end` | 89.31/83.18/116.89 · 5.07 · 1.84 | 88.24/82.43/136.00 · 5.01 · 1.86 | 82.72/78.66/96.80 · 4.70 · 2.67 | 0.9885 [0.9513,1.0271] | 0.8990 [0.8667,0.9325] | 0.9080 [0.8855,0.9310] |
+| `all` | 262.43/236.99/341.83 · 14.91 · 1.89 | 248.16/231.35/340.34 · 14.10 · 1.92 | 293.70/275.31/340.63 · 16.69 · 2.72 | 1.0069 [0.9886,1.0256] | 1.1317 [1.1011,1.1632] | 1.1324 [1.1017,1.1639] |
+| `all_basic` | 264.88/238.46/389.73 · 15.05 · 1.89 | 263.47/230.76/381.94 · 14.97 · 1.92 | 301.52/273.19/374.67 · 17.13 · 2.72 | 1.0449 [1.0139,1.0768] | 1.1307 [1.0979,1.1644] | 1.1219 [1.0929,1.1517] |
+
+Both multi-reading rows clear parity against Rust on this run. The old build also cleared parity here, so the earlier variation between a lead and a near tie cannot be assigned to a code change. Of the two multi-reading rows, only the basic variant shows a reliable gain over the old build in this three-way run. All three primary-reading rows still trail Rust. The single-reading changes are small, with only basic primary clearing parity against the previous version.
+
+A second 48-round run with only Rust and 0.2.3 at 25,000 repetitions gave Rust/Pion wall ratios of `all` 1.1350 [1.1094,1.1613] (290.67 vs 243.33 ms) and `all_basic` 1.1606 [1.1355,1.1863] (281.91 vs 242.09 ms).
+
+A separate old/new check (48 rounds, 12,000 repetitions) gave 127.81 → 120.76 ms for all readings (1.0631 [1.0314,1.0958]) and 115.83 → 109.18 ms for basic all readings (1.0422 [1.0222,1.0625]). Full-range SHA-256 matches Rust across U+3000..U+D7FF and U+E000..U+323FF for both primary (41,923 hits) and all (53,457 readings).
+
+### Lookup, allocation and hashing on `eddb5a0e`
+
+The 0.2.2 release ELF inlines both primary entry points and both static name lookups. In the mixed driver, `0x461f6` checks the block, the checked 16-bit loads at `0x462a2` and `0x4630e` feed a mask and a register conditional move for the option. Plain and suffix string references are loaded via checked arrays at `0x4635f` and `0x463f8`, with no per-name RC call. The byte hash remains a call. The multi wrappers call `basic_multi`, which calls `pion_arr_new` even for a singleton. The caller releases the result at `0x46446`.
+
+In 0.2.3 the primary word is already the ID or 2047. The load at `0x4cba2` goes directly to the sentinel comparison. Multi-reading lookup uses the same scalar offset in two tables, eliminating the dependency on a group base and rank. The loads remain checked and results remain independently mutable. The singleton and two-reading cases still allocate at `0x4c337` and `0x4c315` respectively.
+
+The following 24-round probes use 12,000 repetitions. Count consumes hit counts or reading counts. Length replaces token hashing with summing spelling byte lengths. Hash resolves the plain tokens once, then hashes the stored sequence. The probes overlap and cannot be subtracted as independent costs.
+
+| Probe | 0.2.2 | 0.2.3 | Rust | Rust/0.2.3 |
+|---|---|---|---|---|
+| Primary count | 18.68/18.14/20.17 · 2.21 · 1.75 | 18.04/17.64/20.75 · 2.14 · 1.71 | 16.24/15.72/19.28 · 1.92 · 2.67 | 0.9012 [0.8776,0.9254] |
+| All count | 70.36/67.40/74.36 · 8.33 · 1.74 | 66.76/64.03/71.95 · 7.90 · 1.77 | 60.52/57.83/66.11 · 7.16 · 2.64 | 0.9078 [0.8893,0.9267] |
+| Primary length | 20.57/20.09/22.18 · 2.44 · 1.89 | 20.25/19.46/22.13 · 2.40 · 1.86 | 15.84/15.33/17.02 · 1.88 · 2.65 | 0.7795 [0.7599,0.7995] |
+| All length | 81.56/78.03/85.09 · 9.65 · 1.89 | 77.84/75.56/84.59 · 9.21 · 1.91 | 76.42/74.02/80.47 · 9.05 · 2.68 | 0.9769 [0.9614,0.9926] |
+| Prepared hash | 33.50/32.95/34.42 · 3.97 · 1.77 | 33.60/33.01/36.46 · 3.98 · 1.78 | 33.67/33.33/34.33 · 3.99 · 2.45 | 0.9946 [0.9805,1.0089] |
+
+Hashing prepared strings is close to parity. The primary count and spelling-length probes still lag. In a separate Pion control, wrapping each primary hit in a singleton array and iterating it preserved the output but raised the 0.2.2 median from 37.11 to 64.30 ms. This includes iteration and lifetime management. It does not price allocation alone.
+
+A 24-round offset probe (25,000 repetitions) sums the masked 0.2.2 IDs under the same unsigned block guard. The checked 16-bit ImmBytes read took 18.97 ms, a checked 32-bit array copy 13.98 ms, and a pointer into that same prevalidated array 14.12 ms (checked/pointer 0.9917 [0.9554,1.0294]). The first comparison changes both storage and access width. The second gives no clear case for bypassing the check. This revision has no `imm_bytes_data_ptr` primitive.
+
+An end-to-end 16-round check (6,000 repetitions) also tried immutable Int arrays. Packing two IDs per Int gave 19.41/20.12/56.71 ms for primary/basic primary/all, compared with 19.26/19.50/55.72 ms for the selected representation. One Int per ID gave 18.67/19.01/56.51 ms but added 41,896 B to the mixed driver. Neither established primary parity with Rust, so the package keeps the 16-bit table.
+
+### Reachability and size
+
+Each probe links one API family. Plain and multi use the benchmark with a fixed lookup, string uses the package size probes. The full binaries contain 755/755 high-diversity aligned 64-byte extension blocks and basic binaries contain 0/755 on both targets. Only multi clients pay for the larger side table (23,732 → 50,680 B).
+
+| Probe | ELF B, old → new | Wasm32 B, old → new |
+|---|---|---|
+| plain | 229,376 → 229,376 (+0, +0.00%) | 127,517 → 127,513 (-4, -0.003%) |
+| Plain basic | 167,904 → 167,904 (+0, +0.00%) | 70,628 → 70,624 (-4, -0.01%) |
+| multi | 379,640 → 406,584 (+26,944, +7.10%) | 158,741 → 185,620 (+26,879, +16.93%) |
+| Multi basic | 317,808 → 344,688 (+26,880, +8.46%) | 101,422 → 128,297 (+26,875, +26.50%) |
+| string | 133,128 → 133,128 (+0, +0.00%) | 114,213 → 114,209 (-4, -0.004%) |
+| String basic | 71,720 → 71,720 (+0, +0.00%) | 57,314 → 57,310 (-4, -0.01%) |
+
 ## pinyin v0.2.2
 
 Linux x86-64, shared Ryzen 7 PRO 8845HS, Pion `d599b924` release, Rust 1.100.0 release. Baseline `7e066d49`.
@@ -8490,7 +8586,7 @@ The 0.2.1 and 0.2.2 drivers use the three rust-pinyin fixtures, 704 decoded scal
 Only the `plain()` lookup changes. The suffix-only executables are byte-identical across the two Pion builds. Primary and basic primary throughput rose 11.92% and 20.51% on paired log ratios. The mixed driver’s `all_basic` median increased 4.79%. Its paired ratio interval spans parity and cannot rule out a small slowdown. A separate driver fixed to basic multi-reading output, with no `plain()` call, produced byte-identical stripped ELFs (207,640 B, SHA-256 `74a95973532ec0b1075f44021817b82f2668f82a98693c250f25644ac88c3809`). Changes in all-reading times do not establish a faster multi-reading algorithm.
 The full-range check against Rust covers U+3000..U+D7FF and U+E000..U+323FF. SHA-256 matched for both primary (`c4466376cae4fc3ad7f798a45967a392433754aa2a9d40e2386d0a364fdd9ffd`) and all readings (`3520ae133b74e37984ae05c0e06e3b9f54fe2689bae5b303b8117f12e09f0681`).
 
-### Lookup and hashing probes
+### Historical lookup and hashing probes for 0.2.1
 
 The following 36-round diagnostics use 0.2.1. Both drivers decode the input once before the hot loop. For `length`, replace the token hash with addition of the spelling's UTF-8 byte length, retaining lookup, the hit count and newline mixing. For `hash`, resolve each primary spelling once before the repetitions, store `"-"` for misses and hash the stored sequence including commas and newlines in every repetition. Only compare equal modes. These timings overlap and cannot be subtracted as independent stages.
 
@@ -9713,6 +9809,48 @@ Ratios can differ from ratios of medians, especially on this busy host.
 The build case runs `union sparse 0` to construct both seeded bitmaps (400,000 insert attempts) and report their sizes without performing a union.
 The other cases each include construction plus 100 operations, including initial serialization for deserialize.
 Build improved, but neither sparse codec showed a statistically clear improvement. Both still trailed Rust in this run.
+
+### LruCache in ordered_collections 0.4.1
+
+Both package versions use `PION_REV = eddb5a0e`, with old sources from `cb332355`. Linux x86-64, shared Ryzen 7 PRO 8845HS, Rust 1.100.0, release builds. CPU 13 under `flock ~/.cache/shelf/.bench-cpu.lock`, one warmup and 96 rotating rounds of `scripts/bench_compare.py`. The wait4 helper also records child user + system time. Every invocation matched stdout SHA-256 within its row. Cells give wall median/min/p95 ms · ns/op · peak MiB. Ratios use paired log times and separate one-sided 95% bounds exp(mean ± t(0.95,n−1) × SD/√n). Values above one favor the new build.
+
+Rust `lru` 0.12.5 and both package drivers use capacity 4,096 and identical seeded operations. The first row performs two million gets, the others one million operations each.
+
+| Workload | Old | New | Rust | Old/new | Rust/new | Rust/new CPU |
+|---|---|---|---|---|---|---|
+| `hot_hit` | 16.16/14.49/17.85 · 8.08 · 1.75 | 11.83/10.83/13.83 · 5.92 · 1.75 | 12.39/10.83/16.06 · 6.19 · 2.30 | 1.3513 [1.3368,1.3660] | 1.0669 [1.0443,1.0899] | 1.0714 [1.0476,1.0958] |
+| `zipf_churn` | 22.65/20.57/31.22 · 22.65 · 1.75 | 19.66/17.71/24.05 · 19.66 · 1.75 | 21.08/18.68/27.36 · 21.08 · 2.55 | 1.1728 [1.1503,1.1957] | 1.0785 [1.0579,1.0996] | 1.0836 [1.0623,1.1054] |
+| `put_evict` | 17.96/14.81/24.82 · 17.96 · 1.75 | 12.30/10.31/17.67 · 12.30 · 1.75 | 22.79/17.83/35.80 · 22.79 · 2.57 | 1.4301 [1.3893,1.4720] | 1.8558 [1.7868,1.9273] | 1.9517 [1.8786,2.0277] |
+
+The only production change is integer bucket hashing. On the dense hot-hit keys, occupied buckets rose from 3,629 to 4,096 (+12.87%). XOR with the logical six-bit right shift mixes strided keys before a wrapping multiplication by `0xA0761D6478BD642F`. The upper word supplies bucket bits. This reduces the arithmetic and changes the bucket distribution together. Unlike lowbias32 the projected hash need not be bijective. Equality still checks the stored key. The separate xxHash32 API, link checks, storage and public signatures are unchanged.
+
+#### Fixed lowbias32 controls
+
+48 interleaved rounds on the same CPU. The reverse trial appends to each chain during prefill, preserving the key order, node indices and bucket count. Capacity variants change the initial and growth load targets together, so their working sets and probe counts both vary. The last two trials use the same concrete Int get helper, either calling the trait hash or spelling out the identical lowbias32 operations inside it.
+
+| Trial | Wall ms · ns/get · MiB | Stock/trial |
+|---|---|---|
+| Stock 4× | 16.57/14.90/21.22 · 8.29 · 1.75 | 1.0000 [1.0000,1.0000] |
+| Reversed chains | 16.46/15.23/20.84 · 8.23 · 1.75 | 1.0037 [0.9844,1.0233] |
+| 2× | 19.60/18.27/23.05 · 9.80 · 1.75 | 0.8545 [0.8262,0.8839] |
+| 8× | 14.91/13.50/19.31 · 7.45 · 1.88 | 1.0983 [1.0586,1.1396] |
+| 16× | 15.08/13.26/19.86 · 7.54 · 2.00 | 1.0950 [1.0550,1.1366] |
+| Concrete call | 16.68/14.88/21.22 · 8.34 · 1.75 | 1.0035 [0.9793,1.0283] |
+| Concrete inline | 16.25/14.82/20.20 · 8.13 · 1.75 | 1.0209 [0.9939,1.0486] |
+
+The concrete call/inline ratio was 1.0173 [0.9899,1.0455]. Reversing chains alone had no clear effect. The larger tables used 128 or 256 KiB of buckets instead of 64 KiB. These controls measure layout separately from the production hash change. The earlier shift-direction trial below cannot attribute the full gap to collisions.
+
+In `eddb5a0e`, `compiler/src/core/pir_opt.pion` admits implementation methods as inline candidates only for call-free bodies of cost ≤8. The lowbias32 expression alone includes three shifts, three XORs and two multiplies before any bindings or conversions. Replacing mutable assignments with immutable bindings retained the call. A shorter multiply-high control inlined, ruling out a blanket trait restriction. Both shipping variants still call the hash at `0x307f` in this build. No speedup is credited to eliminating that call.
+
+The 4,096-key test occupied 3,513–4,096 of 16,384 buckets across powers of two from 1 through 2²⁰ and ten additional strides. A plain golden-ratio multiply-high trial occupied only 266 buckets at stride 31 and was discarded. The following 24-round OrderedMap checks build and read 32 maps of 32,768 keys each, validating key order and values. Strides cycle through powers of two 1..65,536. Random keys use xorshift32 from `0x243F6A88`. One operation includes insertion, order verification and lookup.
+
+| Keys | 0.4.0 | 0.4.1 | Old/new |
+|---|---|---|---|
+| seq | 76.40/63.70/103.37 · 72.86 · 3.53 | 47.66/36.03/68.02 · 45.45 · 3.53 | 1.5900 [1.4731,1.7160] |
+| stride | 64.83/56.52/82.68 · 61.82 · 3.53 | 55.37/49.38/64.63 · 52.81 · 3.53 | 1.1833 [1.1362,1.2324] |
+| rng | 62.09/57.49/71.17 · 59.21 · 3.47 | 61.99/56.45/71.61 · 59.12 · 3.53 | 0.9929 [0.9602,1.0266] |
+
+Random-key throughput remains inconclusive. For the first 4,096 random keys the occupied bucket count changed from 3,628 to 3,607 (−0.58%), with maximum chain length 3 → 4. The OrderedMap-only string driver is 33,296 B ELF and 14,855 B Wasm32 in both builds (+0 B), with no LruCache symbols.
 
 ### LruCache in ordered_collections 0.4.0
 

@@ -32,7 +32,7 @@ All 14 `LruCache` storage fields are now `priv mut`. All 25 public method signat
 
 ## Hashing & Security Note
 
-Integer keys retain the lowbias32 bucket hash. For strides 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048 and 4096, the 4,096-key test used 3,629, 3,645, 3,639, 3,609, 3,596, 3,620, 3,630, 3,642, 3,627, 3,622, 3,624, 3,619 and 3,634 buckets respectively. All exceeded the 3,200 minimum.
+Version 0.4.1 folds integer keys with a logical right shift and XOR before multiplying by an odd 64-bit constant and taking the upper word. This changes bucket placement, preserving insertion order and the separate xxHash32 API. With 4,096 keys and 16,384 buckets the stride test occupies 3,513–4,096 buckets across 21 powers of two and ten other strides.
 
 Like `LruCache`, `BoundedFifoMap` uses deterministic 32-bit `MapKey` hashing. Neither protects against hash flooding. For untrusted keys use `OrderedMap::new_by(hash, eq)` with a keyed hash such as SipHash, or apply external flood protection.
 
