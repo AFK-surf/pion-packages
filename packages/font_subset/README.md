@@ -35,7 +35,10 @@ fn subset_text(font : Bytes) -> Result[font_subset::SubsetResult, font_subset::S
 - TrueType subsets retain glyph hints, rebuild outline and metric tables and
   reduce `post` to format 3. CFF1 subsets preserve CIDs in CID-keyed fonts and
   SIDs in Name-keyed fonts. They prune the FDArray and subroutine programs
-  while keeping subroutine indices stable.
+  while keeping live subroutine indices stable. Version 0.2.1 trims unused
+  trailing slots without changing Type 2 bias. On Noto Sans CJK JP, five
+  102-GID subsets took 9.345 ms per round, down from 15.578 ms. Output
+  shrank from 44,388 to 21,688 bytes.
 - CFF2 subsets preserve the variation store and axes (`fvar`, `avar`, `STAT`),
   remap advance and side-bearing variation indices in `HVAR`, and keep
   reachable subroutines at their original indices. They support both GID modes.
@@ -56,7 +59,7 @@ and `hmtx` at five axis locations in both GID modes. The inputs were two
 generated CFF2 fonts and Adobe Source Serif 4 Variable Roman.
 
 On Linux x86-64, three Source Serif CFF2 subsets per round took a median of
-4.864 ms in Pion and 1158.974 ms in FontTools 4.69.1. The outputs were
+6.615 ms in Pion and 1458.816 ms in FontTools 4.69.1. The outputs were
 85.12 KB and 80.91 KB respectively. The Rust `subsetter` 0.2.6 variation
 path converts CFF2 to static TrueType. See [the benchmark results](../../BENCHMARKS.md#font_subset)
 and [reproduction commands](bench/README.md).
