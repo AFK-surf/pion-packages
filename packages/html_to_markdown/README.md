@@ -1,8 +1,13 @@
 # html_to_markdown
 
-Convert HTML documents and fragments into CommonMark and GFM Markdown. The
-converter parses with [`html`](../html), builds a [`markdown`](../markdown)
-document, and uses `markdown::to_markdown` to serialize it.
+Convert HTML documents and fragments into CommonMark and GFM Markdown. Version 0.1.1
+streams balanced paragraphs, headings, simple formatting, lists, quotations
+and code directly into Markdown when the default depth limit is in effect.
+The writer accepts a restricted grammar with at most 16 nested containers
+and 49,000 tags. It discards partial output on any mismatch. Links, images,
+entities in visible text, tables, nested lists, HTML error recovery and lower
+depth limits use the full [HTML parser](../html) and [Markdown AST](../markdown).
+`convert_to_document` always builds the AST. Both paths produce the same bytes.
 
 ```sh
 pionc add html_to_markdown --registry https://github.com/AFK-surf/pion-packages.git
@@ -47,8 +52,9 @@ error. Use `convert_with_options` for a structured `ConvertError` or
 The default input limit is 1 MiB and the maximum DOM depth is 64, including
 implicit document elements. Callers can lower either limit. The parser accepts
 at most 100,000 DOM nodes and 128 distinct attributes per start tag. Attribute
-names and decoded values are limited to 8 KiB each. Conversion checks the
-final tree depth before walking it. The library performs no I/O and uses no
+names and decoded values are limited to 8 KiB each. The DOM path checks final tree depth
+before walking it. The streaming grammar bounds depth and node count by
+construction and accepts only a short language attribute on the HTML root. The library performs no I/O and uses no
 mutable global state.
 
 ## Benchmark
@@ -60,19 +66,25 @@ warmup and five measured rounds and checks the complete Markdown output on
 every run. The generated manuals cover prose, headings, quotes, emphasis,
 lists, and code. Links, images, and tables are covered by the conversion tests.
 
-Linux x86_64, AMD Ryzen 7 PRO 8845HS, Pion `974cc451`, Rust 1.100.0,
+For the three-way comparison below, build the same Pion driver at
+`2ae076cd` and at 0.1.1. Add the older executable as another `--impl`
+between htmd and the new binary in the harness invocation and use
+`--rounds 21`. All three ran on CPU 4 under the same benchmark lock on
+Linux x86_64, AMD Ryzen 7 PRO 8845HS, Pion `4dead7c2`, Rust 1.100.1,
 [`htmd` 0.7.0](https://crates.io/crates/htmd/0.7.0).
 
 | Workload | Implementation | Median / min / p95 (ms) | MB/s | Peak RSS (MiB) | Speed vs htmd |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Prose (186,589 bytes × 20) | htmd | 56.002 / 52.864 / 64.165 | 66.64 | 5.12 | 1.00× |
-| Prose (186,589 bytes × 20) | Pion | 99.030 / 91.871 / 108.301 | 37.68 | 4.09 | 0.57× |
-| Mixed (177,845 bytes × 20) | htmd | 124.923 / 108.685 / 152.195 | 28.47 | 5.81 | 1.00× |
-| Mixed (177,845 bytes × 20) | Pion | 209.304 / 194.058 / 228.862 | 16.99 | 5.28 | 0.60× |
+| Prose (186,589 B × 20) | htmd | 66.606 / 62.306 / 77.790 | 56.03 | 5.12 | 1.00× |
+| Prose (186,589 B × 20) | Pion 0.1.0 | 111.653 / 106.861 / 127.546 | 33.42 | 4.00 | 0.60× |
+| Prose (186,589 B × 20) | Pion 0.1.1 | 25.149 / 21.945 / 31.229 | 148.39 | 2.57 | 2.65× |
+| Mixed (177,845 B × 20) | htmd | 148.345 / 119.610 / 186.396 | 23.98 | 5.95 | 1.00× |
+| Mixed (177,845 B × 20) | Pion 0.1.0 | 264.497 / 227.999 / 290.705 | 13.45 | 5.76 | 0.56× |
+| Mixed (177,845 B × 20) | Pion 0.1.1 | 25.643 / 18.389 / 28.568 | 138.71 | 4.36 | 5.79× |
 
-Pion took 1.77× as long on prose and 1.68× as long on the mixed manual.
-Peak RSS was 1.03 MiB lower on prose and 0.53 MiB lower on the mixed manual.
-Both implementations produced identical stdout in all rounds.
+Both manuals fit the streaming grammar. These results do not measure the
+fallback path, which may scan a prefix twice. All three binaries produced
+identical stdout in every round.
 
 - Prose SHA-256 `6367c19eb6469940e48f618e0705ebeb3390feac4c8fcb6a7c8e05a716acd73c`
 - Mixed SHA-256 `0ad7512fb594e9ef810ff7464206d4a393a2a8f4e16c1571546adf8579e013e9`
