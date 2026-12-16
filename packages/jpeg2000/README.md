@@ -38,3 +38,21 @@ python3 packages/jpeg2000/bench/compare.py /path/to/hayro-jpeg2000/tests/streams
   /tmp/jpeg2000-pion \
   "node --no-warnings packages/jpeg2000/bench/wasm-oracle.mjs /tmp/jpeg2000-rust/wasm32-wasip1/release/jpeg2000-bench.wasm"
 ```
+
+## 0.1.1 performance
+
+The arithmetic decoder batches ordinary input bytes and uses a transition
+table local to each decode. Each four-row column shares a word of significance,
+visit and refinement flags. The [input generator](bench/generate.py) produces
+the two 2,048 × 1,536 codestreams with Pillow 13.0.0. All 224 upstream cases
+matched the Rust wasm32 oracle (5,172,196 bytes).
+
+Median process time from 21 interleaved rounds on one Linux x86-64 core
+([full comparison and hashes](../../BENCHMARKS.md)), 0.1.0 → 0.1.1.
+
+- 5/3 1299.910 → 674.656 ms (-48.10%), 1.004× vs Rust native.
+- 9/7 157.560 → 122.808 ms (-22.06%), 1.880× vs Rust wasm32.
+
+A further 21 alternating native-only 5/3 rounds (load 8.21 → 5.95) gave
+0.999× with the same hash. Pooling all 42 measured samples for each
+native build gives 654.705 ms for 0.1.1 and 655.526 ms for Rust (1.001×).
