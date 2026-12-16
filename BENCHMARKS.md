@@ -3235,6 +3235,49 @@ Because short batch runs (20–85 ms) include fixed process start-up, file I/O, 
 
 ### mime
 
+#### v0.2.3 Media type parsing and accessors
+
+Source `07e1b9ff` vs `3bb26f8b`, both built with Pion `eddb5a0e` in release mode. Linux x86-64 on a shared Ryzen 7 PRO 8845HS, pinned to CPU 6 under `flock ~/.cache/shelf/.bench-cpu.lock`. Go 1.27.0 stdlib, Rust 1.100.0 release with `mime` 0.3.18, `infer` 0.16.0 (sniff) and 0.22.0 (sniff_type).
+The unchanged drivers and corpora from `bench/run_bench.sh` and `bench/run_sniff_type.sh` ran under a scratch copy of `scripts/bench_compare.py` extended to record child CPU time from wait4 and each stdout digest. One warmup and 41 measured rounds rotated the first implementation. Every invocation matched its workload's SHA-256. Media-binary and documents are the two sniff_type sets.
+
+Ratios divide each row's time by 0.2.3 in the same round. Brackets give two-sided 95% Student t intervals for the geometric mean, calculated on paired log ratios (40 df). Above 1 favors 0.2.3. Wall times include process startup and input reads. Rates are ns/op except decimal MB/s for multipart and qp. RSS is peak MiB.
+
+| Workload | Build | Wall median / min / p95 ms | CPU median ms | Rate | RSS | Wall ratio | CPU ratio |
+|---|---|---:|---:|---:|---:|---:|---:|
+| headers_mt | 0.2.3 | 29.613 / 27.288 / 44.938 | 28.363 | 148.07 | 1.87 | — | — |
+| headers_mt | 0.2.2 | 31.978 / 29.085 / 46.113 | 30.699 | 159.89 | 1.87 | 1.064 [1.033, 1.095] | 1.068 [1.036, 1.100] |
+| headers_mt | Rust | 22.691 / 20.557 / 29.229 | 21.529 | 113.45 | 2.22 | 0.748 [0.716, 0.781] | 0.739 [0.707, 0.772] |
+| headers_mt | Go | 52.092 / 45.490 / 75.440 | 50.500 | 260.46 | 10.83 | 1.773 [1.717, 1.831] | 1.801 [1.744, 1.859] |
+| headers_full | 0.2.3 | 90.513 / 66.754 / 123.282 | 88.761 | 452.56 | 2.00 | — | — |
+| headers_full | 0.2.2 | 99.668 / 71.448 / 128.071 | 97.709 | 498.34 | 1.99 | 1.046 [1.003, 1.091] | 1.045 [1.001, 1.091] |
+| headers_full | Go | 121.448 / 83.416 / 166.841 | 119.558 | 607.24 | 11.51 | 1.277 [1.210, 1.347] | 1.280 [1.213, 1.350] |
+| multipart | 0.2.3 | 51.824 / 43.748 / 62.169 | 50.237 | 1012.16 | 56.66 | — | — |
+| multipart | 0.2.2 | 51.874 / 41.732 / 64.415 | 50.204 | 1011.17 | 56.65 | 1.010 [0.977, 1.045] | 1.011 [0.978, 1.045] |
+| multipart | Go | 96.884 / 78.963 / 116.405 | 95.303 | 541.41 | 120.35 | 1.854 [1.792, 1.919] | 1.878 [1.814, 1.945] |
+| qp | 0.2.3 | 65.363 / 42.182 / 110.409 | 62.726 | 256.68 | 47.97 | — | — |
+| qp | 0.2.2 | 63.090 / 38.033 / 113.487 | 61.259 | 265.93 | 47.61 | 0.981 [0.943, 1.021] | 0.989 [0.948, 1.032] |
+| qp | Go | 100.673 / 66.232 / 177.163 | 98.744 | 166.65 | 56.55 | 1.540 [1.478, 1.605] | 1.563 [1.504, 1.624] |
+| sniff | 0.2.3 | 9.682 / 8.240 / 13.137 | 8.394 | 96.82 | 1.80 | — | — |
+| sniff | 0.2.2 | 9.557 / 8.171 / 13.734 | 8.413 | 95.57 | 1.80 | 0.979 [0.942, 1.018] | 0.983 [0.946, 1.021] |
+| sniff | Rust | 15.165 / 13.160 / 20.385 | 13.845 | 151.65 | 2.20 | 1.546 [1.509, 1.584] | 1.626 [1.586, 1.668] |
+| media-binary | 0.2.3 | 18.674 / 15.849 / 22.534 | 17.336 | 116.90 | 26.85 | — | — |
+| media-binary | 0.2.2 | 19.101 / 17.205 / 23.373 | 17.799 | 119.57 | 26.83 | 1.010 [0.981, 1.040] | 1.009 [0.979, 1.041] |
+| media-binary | Rust | 25.696 / 23.089 / 29.021 | 24.207 | 160.86 | 14.61 | 1.352 [1.323, 1.381] | 1.374 [1.343, 1.405] |
+| documents | 0.2.3 | 6.078 / 4.598 / 9.579 | 4.750 | 148.39 | 2.37 | — | — |
+| documents | 0.2.2 | 6.275 / 4.757 / 8.999 | 4.905 | 153.21 | 2.37 | 1.000 [0.928, 1.078] | 1.003 [0.926, 1.087] |
+| documents | Rust | 229.191 / 180.882 / 279.194 | 227.448 | 5595.48 | 2.37 | 35.394 [33.093, 37.856] | 45.099 [41.930, 48.507] |
+
+Both clocks show gains on headers_mt and headers_full. Rust mime remains faster on headers_mt. For multipart, qp, sniff and both sniff_type sets, both intervals against 0.2.2 include 1. The wall point estimates favor 0.2.2 on qp and sniff, so these measurements cannot establish zero slowdown.
+
+Separate `--profile=alloc,rc` runs include the complete driver. Registered essences return literals and the generic three-part concatenation already used one allocation. Ordinary parameters use the original string, and RFC 2231 name indexes promote to hash tables at eight entries. All parses own fresh mutable arrays.
+
+| Workload | Managed allocations | Managed MB | RC increments | RC decrements |
+|---|---:|---:|---:|---:|
+| headers_mt | 1,101,030 → 761,030 (−30.88%) | 64.549 → 47.909 (−25.78%) | 500,003 → 300,003 (−40.00%) | 1,601,022 → 1,061,022 (−33.73%) |
+| headers_full | 3,303,032 → 2,603,032 (−21.19%) | 213.116 → 161.276 (−24.32%) | 1,180,003 → 1,100,003 (−6.78%) | 4,483,024 → 3,703,024 (−17.40%) |
+
+On headers_mt, the Pion driver's `hash_str` copies strings into Bytes (280,000 allocations, 18.4 MB), while Rust hashes borrowed slices. Across 24 additional SIGPROF runs per build, hashing accounted for 69/175 baseline and 57/137 candidate self samples. The candidate also allocates 200,000 MediaType records, 200,000 parameter arrays and 80,000 value strings.
+
 #### Media type parser trials on Pion `d599b924` (0.2.2 unchanged)
 
 Linux x86-64, shared Ryzen 7 PRO 8845HS, Pion `d599b924` release, Rust 1.100.0 release. Baseline `7e066d49`.
