@@ -3379,6 +3379,17 @@ Because short batch runs (20–85 ms) include fixed process start-up, file I/O, 
 
 ### mime
 
+#### v0.3.0 Immutable media types
+
+[Full measurements, paired intervals, allocation profiles and checksums](packages/mime/BENCHMARKS.md) for 101 interleaved rounds per workload on Linux x86-64 with Pion `eddb5a0e`. Ratios are paired geometric means of reference time divided by 0.3.0 time. Rust uses `mime` 0.3.18 and Go uses 1.27.0.
+
+| 200k headers_mt | Wall median 0.2.4 → 0.3.0 (ms) | Old / new wall | Rust / new wall [95% CI], LB95 | Rust / new CPU [95% CI], LB95 | Go / new wall | Managed MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 28.934 → 22.075 | 1.3245× | 0.9744 [0.9440, 1.0058], 0.9489 | 0.9889 [0.9659, 1.0125], 0.9697 | 3.9135× | 45.509 → 23.274 |
+| Direct hash | 27.671 → 20.397 | 1.3111× | 1.0564 [1.0255, 1.0882], 1.0304 | 1.0724 [1.0537, 1.0914], 1.0567 | 4.2425× | 27.109 → 4.874 |
+
+The direct hash avoids 280,000 string-to-byte copies and clears the Rust target on both clocks. The original driver retains those copies and its Rust comparisons remain inconclusive. Original mixed headers improved by 1.0587× wall and 1.0336× CPU against 0.2.4.
+
 #### v0.2.4 Media type parsing and separate hash control
 
 Pion `eddb5a0e`, source `732d1600` vs baseline `372ee05c`, release builds on a shared Ryzen 7 PRO 8845HS (Linux x86-64). The parser selects candidate subtypes by byte, then validates the full spelling and delimiter. It skips unnecessary whitespace scans, directly builds single-parameter arrays, and shares exact IANA charset and RFC 3676 spellings. Accessors dispatch on major length and reuse ASCII case comparison. Each parse still returns a fresh mutable array.
