@@ -23,6 +23,11 @@ FN_PREFIX_RE = SYM_PREFIX_RE + r"fn_"
 METHOD_PREFIX_RE = SYM_PREFIX_RE + r"m_"
 TARGETS = ("native", "wasm32")
 CT_FUNCS = [
+    "fe51_add", "fe51_sub", "fe51_neg", "fe51_cmov", "fe51_cneg", "fe51_carry",
+    "fe51_mul", "fe51_sq", "fe51_sq_blocks5", "fe51_invert", "fe51_pow22523",
+    "fe51_frombytes", "fe51_tobytes", "fe51_is_negative", "ge51_dbl", "ge51_tobytes",
+    "ge51_x", "ge51_y", "ge51_z", "ge51_t", "ge51_set", "ge51_new", "ge51_finish",
+    "ge51_select_base", "ge51_mixed_in_place", "ge51_scalarmult_base",
     "big_mod_ct", "mont_ctx_ct", "mont_mul_mod_ct", "mod_add_ct", "mod_sub_ct", "mont_pow_ct",
     "limbs_mul_add_ct", "mont_mul_limbs", "mont_n0_inv", "ct_eq_nibble",
     "fp_add", "fp_sub", "fp_mul", "fp_cmov", "p256_cmov", "p256_add", "p256_dbl",
@@ -58,6 +63,7 @@ WIPE_FUNCS = {
 }
 # Weighted call checks: inlining `p384_wipe_point` expands to 3 `wipe_u64_arr` calls.
 REQUIRED_WIPE_CHECKS = {
+    "ge51_scalarmult_base": [("digits", {"wipe_int_arr": 1, "wipe_u32_arr": 1}, 1)],
     "p384_ecdh": [
         ("wipe_u64_arr", {"wipe_u64_arr": 1}, 5),
         ("p384_wipe_point|inlined", {"p384_wipe_point": 3, "wipe_u64_arr": 1}, 11),
@@ -164,7 +170,7 @@ def wipe_zero_stores(body, expected_ops):
     return hits
 
 
-def data_branches(body):
+def data_branches(body, name=None):
     defs = ssa_defs(body)
     bad = []
     for line in body.split("\n"):
@@ -175,6 +181,12 @@ def data_branches(body):
         if label.startswith(STRUCTURAL):
             continue
         cond = defs.get(m.group(1), "")
+        # Only these fixed-width byte operations: input offset/length and
+        # destination length/read-only flag are public. No data comparisons.
+        if name in ("fe51_frombytes", "fe51_tobytes") and re.fullmatch(
+            r"br8_oob_\d+" if name == "fe51_frombytes" else r"(bw8_oob|bw_ro)_\d+", label
+        ) and re.fullmatch(r"csltl %\S+, 0", cond):
+            continue
         # RC multithread ownership check (`AFK-surf/pion#533`): branches solely on public `$pion_mt_flag`.
         if label.startswith("_rct_mt") and cond == "loaduw $pion_mt_flag":
             continue
@@ -207,7 +219,7 @@ def check_target(target):
             print("MISSING  [%s] %s (not emitted; inlined or renamed?)" % (target, name))
             ok = False
             continue
-        bad = data_branches(funcs[name])
+        bad = data_branches(funcs[name], name)
         print("%-8s [%s] %-24s %s" % ("PASS" if not bad else "FAIL", target, name, "; ".join(bad[:4])))
         ok = ok and not bad
     for name, forbidden in FORBIDDEN_CALLS.items():

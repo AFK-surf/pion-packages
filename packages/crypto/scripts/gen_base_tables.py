@@ -100,10 +100,36 @@ def render(doc, name, ty, words, per_line):
     return "\n".join(lines) + "\n"
 
 
+def niels51(odd=False):
+    """Affine (y+x, y-x, 2dxy). Row i has multiples 1..8 of [256^i]B."""
+    words = []
+    base = ed_base()
+    for _ in range(1 if odd else 32):
+        step = ed_add(base, base) if odd else base
+        point = base
+        for _ in range(64 if odd else 8):
+            x, y = point
+            for v in (y + x, y - x, 2 * ED * x * y):
+                for i in range(5):
+                    words.append("%dUL" % ((v % EP >> (51 * i)) & ((1 << 51) - 1)))
+            point = ed_add(point, step)
+        for _ in range(8):
+            base = ed_add(base, base)
+    return words
+
+
 def outputs():
     ed = ["0x%08XU" % (w & 0xFFFFFFFF) for x, y in points(ed_base(), ed_add) for v in (x, y, x * y % EP) for w in ed_limbs(v)]
     p256 = ["0x%08XU" % w for x, y in points(PG, p256_add) for v in (x, y) for w in p256_limbs(v)]
     return {
+        "ed25519_base_table51.pion": render(
+            ["Signing: [j * 256^i]B, i = 0..31, j = 1..8, affine (y+x, y-x, 2dxy)."],
+            "ed25519_base_table51", "UInt64", niels51(), 5,
+        ),
+        "ed25519_odd_table51.pion": render(
+            ["Public verification: [1, 3, ..., 127]B in affine Niels form."],
+            "ed25519_odd_table51", "UInt64", niels51(odd=True), 5,
+        ),
         "ed25519_base_table.pion": render(
             [
                 "Read-only Ed25519 fixed-base comb: `[j * 2^(64 * i)]B` at word `((i * 15) + j - 1) * 30`",
