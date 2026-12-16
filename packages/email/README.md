@@ -1,4 +1,4 @@
-# `email` (`v0.1.0`)
+# `email` (`v0.1.4`)
 
 Pure Pion, zero-C-dependency, `World`-free, Native + Wasm32 email parsing, construction, MIME tree extraction, RFC 6376/8301/8463 DKIM signing/verification, and `mbox` engine.
 
@@ -55,47 +55,66 @@ let atts = msg.attachments()
 
 ## Verification
 
-- `sh scripts/verify.sh packages/email`: **PASS** (`pionc fmt --check`, `pionc check --json`, `pionc test --json`: **14/14 `email` tests PASS**, 392/392 including workspace deps, 0 failures)
-- `packages/email/wasm_smoke` 4-mode matrix (all exit `0`, byte-identical stdout SHA-256):
-  - Native debug (`pionc build` + run): exit `0`
-  - Native release (`pionc build --release` + run): exit `0`
-  - Wasm32 debug (`pionc build --target wasm32` + `node pion_wasm_rt.mjs`): exit `0`
-  - Wasm32 release (`pionc build --release --target wasm32` + `node pion_wasm_rt.mjs`): exit `0`
+Pion `1c9c44f7` passed 18/18 package tests in Native and Wasm32 debug and release. The four `wasm_smoke` outputs have SHA-256 `91fcc77f98975ceb3bad38cfc72c046af51f0587fe8252bbcbec4bf5f29bb315`. Native `thread_smoke` reported `wrong=0` with eight workers over 1,000 rounds each. Lean extraction is byte-identical to the previous release.
+The email audit passed 173 checks, including the RFC 8463 RSA vector through the DKIM-specific SPKI verifier and rejection of an altered message.
 
 ## Head-to-Head Benchmarks
 
-Run with `sh packages/email/bench/run_bench.sh` via `scripts/bench_compare.py --warmup 1 --rounds 5` (strictly interleaved, locked `Cargo.lock` / `go.sum`, mandatory stdout SHA-256 verification) on **Linux x86_64** against:
-- **Rust** `mail-parser 0.9.4` (`--release --locked`)
-- **Go** stdlib `net/mail` + `github.com/emersion/go-msgauth v0.7.0` (`-mod=readonly`)
+Run `sh packages/email/bench/run_bench.sh`. W1 parses 250 distinct messages 20 times, hashes the decoded subject, both bodies and attachments, and compares with Rust `mail-parser 0.9.4`. W2 compares 100,000 address and date operations with Go `net/mail`. W3 compares 2,000 build, sign and verify cycles with Go `go-msgauth 0.7.0`.
 
-### W1: 5,000 Multi-Part MIME Emails Parse & Body/Attachment Hash
+Linux x86_64, Ryzen 7 PRO 8845HS, one pinned CPU on a shared host. Pion `1c9c44f7` release, Go 1.27.5 and Rust 1.100.0 release with locked dependencies. The comparison adds the previous release built from `cf08fcbb` to the standard drivers and rotates the order using `scripts/bench_compare.py` with one warmup and 25 measured rounds (61 for W1). Speeds are reference median divided by Pion median. All rounds use identical stdout. W1 varies with host load. The separate 21-round two-way run recorded 35.902 ms for Pion and 33.961 ms for Rust (0.946×). The 61-round comparison below also includes the previous Pion release. These runs do not establish a consistent W1 lead.
 
-Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` | Input: `6,345,580 B` | Ops: `5,000` | SHA-256: `38ce7a358e162dc3d24eac354cec116c69bb18e9285ee0bf01e87773ce8a59d4`
+| Workload | Previous ms | Current ms | Time change | Reference | Reference ms | Previous speed | Current speed |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| W1 MIME tree | 64.916 | 48.138 | -25.8% | `rust_mail_parser` | 54.702 | 0.843× | 1.136× |
+| W2 Addresses and dates | 124.318 | 124.593 | +0.2% | `go_net_mail` | 736.072 | 5.921× | 5.908× |
+| W3 DKIM | 903.213 | 864.691 | -4.3% | `go_msgauth` | 284.342 | 0.315× | 0.329× |
 
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_mail_parser) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 45.717 | 42.855 | 70.914 | 138.80 | 9143.45 | 3.23 MiB | 0.68x |
-| `rust_mail_parser` | 31.198 | 29.140 | 40.992 | 203.40 | 6239.49 | 2.66 MiB | 1.00x (baseline) |
+| Workload | Implementation | Median ms | Min ms | p95 ms | Throughput | Peak RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| W1 MIME tree | `previous` | 64.916 | 51.907 | 112.118 | 97.75 MB/s | 2.61 |
+| W1 MIME tree | `pion` | 48.138 | 40.382 | 92.591 | 131.82 MB/s | 2.64 |
+| W1 MIME tree | `rust_mail_parser` | 54.702 | 42.317 | 88.658 | 116.00 MB/s | 2.73 |
+| W2 Addresses and dates | `previous` | 124.318 | 94.191 | 190.036 | 100.48 MB/s | 2.11 |
+| W2 Addresses and dates | `pion` | 124.593 | 101.922 | 203.939 | 100.26 MB/s | 2.10 |
+| W2 Addresses and dates | `go_net_mail` | 736.072 | 590.663 | 1045.055 | 16.97 MB/s | 12.31 |
+| W3 DKIM | `previous` | 903.213 | 649.691 | 2822.834 | 451606.66 ns/op | 1.86 |
+| W3 DKIM | `pion` | 864.691 | 662.054 | 2353.362 | 432345.45 ns/op | 1.86 |
+| W3 DKIM | `go_msgauth` | 284.342 | 198.678 | 1171.928 | 142171.09 ns/op | 12.82 |
 
-### W2: 100,000 Complex RFC 5322 Address-List & Date Parses
+<details>
+<summary>Verified stdout SHA-256 for each workload</summary>
 
-Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` | Input: `12,492,000 B` | Ops: `100,000` | SHA-256: `1d0df93f8a814b8bdecfc1a80825b48d26caeb67c3cbcdbbc9c5835608d786a6`
+- W1 MIME tree `38ce7a358e162dc3d24eac354cec116c69bb18e9285ee0bf01e87773ce8a59d4`
+- W2 Addresses and dates `1d0df93f8a814b8bdecfc1a80825b48d26caeb67c3cbcdbbc9c5835608d786a6`
+- W3 DKIM `22223d47651049b1e97bcb09f9a11326f3dc32ac91d74fb790a04d19fabe7eda`
 
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs go_net_mail) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 107.311 | 97.797 | 113.613 | 116.41 | 1073.11 | 2.75 MiB | **5.46x** |
-| `go_net_mail` | 585.907 | 539.598 | 761.654 | 21.32 | 5859.07 | 74.74 MiB | 1.00x (baseline) |
+</details>
 
-### W3: 2,000 Email Build + DKIM `relaxed/relaxed` Ed25519 Sign/Verify Roundtrip
+W1 now builds the tree in document order while popping work from the stack. Header scanning uses bounded byte searches and exact wide reads. Pion owns message fields, while Rust can borrow slices. W3 uses the Pion builder and a supplied public key. Go writes equivalent bytes to a buffer and uses an in-memory TXT callback. The checksum covers the unsigned bytes, verified domain, header count and canonical body hash.
 
-Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` | Ops: `2,000` | SHA-256: `22223d47651049b1e97bcb09f9a11326f3dc32ac91d74fb790a04d19fabe7eda`
+### DKIM cost breakdown
 
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs go_msgauth) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 1300.975 | 1208.894 | 1350.477 | 650487.60 | 2.51 MiB | 0.24x |
-| `go_msgauth` | 313.733 | 273.150 | 384.612 | 156866.52 | 11.79 MiB | 1.00x (baseline) |
+A separate diagnostic build timed the same W3 calls using Linux thread CPU time to exclude scheduler delays. Only this build redirected instrumentation calls to `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` at link time. The main benchmark uses uninstrumented wall time. The two versions alternated for 25 rounds after one warmup. All 2,000 signatures verified per round and the original stdout digest matched after removing timer lines. Timings include measurement overhead. Independent medians of per-run times and shares need not sum exactly. The residual includes the builder's transfer encoding. The Base64 rows cover DKIM fields.
 
-> **Honest Assessment**: `packages/email` outperforms Go `net/mail` by **5.46x** (116.41 MB/s, with 27x lower RSS) on complex RFC 5322 address-list and date parsing (W2), reaches **138.80 MB/s** (**0.68x** of Rust `mail-parser`, up from 0.52x / 111.19 MB/s) on full multi-part MIME tree parsing + charset validation + QP/Base64 decoding (W1, where Rust `mail-parser` borrows zero-copy `&[u8]` slices vs `EmailMessage`'s owned `String`/`Bytes` fields), and runs at **0.24x** of `github.com/emersion/go-msgauth v0.7.0` (with 4.7x lower RSS) on full end-to-end DKIM sign/re-parse/verify (W3) because ~98.5% of W3 time is spent in `packages/crypto`'s portable pure-Pion Ed25519 curve arithmetic (~1035 ms) while `packages/email`'s own builder + header/body canonicalization + DKIM parsing takes only ~15 ms (<1.5%).
+| W3 bucket | Previous ms | Current ms | Current share |
+| --- | ---: | ---: | ---: |
+| Total | 882.875 | 869.226 | 100.00% |
+| Ed25519 sign | 371.822 | 371.593 | 42.61% |
+| Ed25519 verify | 408.088 | 405.065 | 46.60% |
+| SHA-256 | 16.428 | 16.402 | 1.84% |
+| Base64 encode | 3.635 | 3.693 | 0.41% |
+| Base64 decode | 3.866 | 3.924 | 0.44% |
+| Body canonicalization | 3.856 | 3.869 | 0.43% |
+| Header selection and canonicalization | 8.555 | 8.041 | 0.91% |
+| Header parsing | 10.726 | 8.776 | 0.99% |
+| Builder, tag handling, checksum and remaining work | 53.269 | 52.835 | 5.78% |
+| Ed25519 subtotal | 780.198 | 776.050 | 89.17% |
+| All other work | 102.677 | 98.073 | 10.83% |
+
+A second 25-round diagnostic timed only the two Ed25519 calls and the full loop to reduce timer overhead. Their combined share was 93.48% before and 93.69% after the change. The median remaining CPU time fell from 56.039 to 50.447 ms per 2,000 messages (−10.0%). The fully instrumented table above includes substantially more clock reads.
+
+Ed25519 dominates W3. The remaining time includes the full builder, DKIM processing and benchmark checksumming. The email changes preserve the constant-time crypto implementation.
 
 ## Formal Verification (Lean 4)
 

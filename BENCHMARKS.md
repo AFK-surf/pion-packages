@@ -321,11 +321,13 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `jsonschema` | v0.1.1 W3 编译 + 校验 E2E（Linux x86_64） | 2,000 schemas | **71.239 ms** | 90.666 ms (`rust_jsonschema_0.29.1`) | **1.27x** | — | — |
 | `jsonschema` | v0.1.1 W1 稳态校验斜率（去除固定开销，2,000 次，Linux x86_64） | — | 882 ns/op | **495 ns/op** (`rust_jsonschema_0.29.1`) | 0.56x | — | — |
 | `jsonschema` | v0.1.1 W2 稳态校验斜率（去除固定开销，2,000 次，Linux x86_64） | — | 2840 ns/op | **1170 ns/op** (`rust_jsonschema_0.29.1`) | 0.41x | — | — |
-| `mime` | 50 MB `multipart/form-data` 解析（10 × 5 MiB 附件 + 200 字段） | 52,453,980 B | 39.383 ms (1331.88 MB/s) | 34.855 ms (`go_stdlib`) | 0.89x | **101.88 MiB** | 120.06 MiB |
-| `mime` | 20 万混合 `Content-Type` / `Content-Disposition` / RFC 2047 头部解析 | 11,900,000 B | 124.604 ms (95.50 MB/s) | 74.173 ms (`go_stdlib`) | 0.60x | **2.33 MiB** | 12.14 MiB |
-| `mime` | 20 万 `Content-Type` 媒体类型解析 | 6,060,000 B | 79.984 ms (75.76 MB/s) | 31.236 ms (`rust_mime`) | 0.39x | 2.06 MiB | 1.97 MiB |
-| `mime` | 16 MB Quoted-Printable 解码 | 16,777,217 B | **40.049 ms** (418.91 MB/s) | 69.042 ms (`go_stdlib`) | **1.72x** | **48.25 MiB** | 55.42 MiB |
-| `mime` | 10 万次魔数 MIME 嗅探 | 4,770,000 B | 20.325 ms (234.68 MB/s) | 16.937 ms (`rust_infer`) | 0.83x | 1.86 MiB | 1.80 MiB |
+| `mime` | 50 MiB multipart | 52,453,980 B | 79.865 ms (656.78 MB/s) | 135.413 ms (`go_stdlib`) | 1.696x | 56.52 MiB | 120.65 MiB |
+| `mime` | Mixed headers | 11,900,000 B | 79.404 ms (149.87 MB/s) | 88.899 ms (`go_stdlib`) | 1.120x | 1.80 MiB | 10.88 MiB |
+| `mime` | Media type | 6,060,000 B | 35.194 ms (172.19 MB/s) | 25.488 ms (`rust_mime`) | 0.724x | 3.41 MiB | 2.18 MiB |
+| `mime` | Quoted-printable | 16,777,217 B | 63.969 ms (262.27 MB/s) | 100.410 ms (`go_stdlib`) | 1.570x | 47.14 MiB | 56.39 MiB |
+| `mime` | Magic bytes | 4,770,000 B | 8.832 ms (540.10 MB/s) | 13.544 ms (`rust_infer`) | 1.534x | 1.73 MiB | 2.18 MiB |
+| `mime` | Media / binary | 159,744 ops | 20.107 ms (125.87 ns/op) | 28.321 ms (`rust_infer`) | 1.409x | 26.75 MiB | 14.59 MiB |
+| `mime` | Documents | 40,960 ops | 7.187 ms (175.46 ns/op) | 190.752 ms (`rust_infer`) | 26.542x | 2.18 MiB | 2.32 MiB |
 | `asn1` | 真实 PEM 证书链完整解析（10,000 张多算法 X.509 v3） | 11,010,800 B | 68.050 ms (161.80 MB/s) | 60.654 ms (`go_x509`) | 0.89x | **3.08 MiB** | 16.55 MiB |
 | `asn1` | 纯 DER X.509 v3 解析 + 3× SAN 主机名校验（50,000 张） | 38,604,000 B | 215.075 ms (179.49 MB/s) | 182.652 ms (`go_x509`) | 0.85x | **2.56 MiB** | 18.91 MiB |
 | `asn1` | 通用 ASN.1 DER TLV 编码 + 解码往返（100,000 结构） | 7,635,000 B | **120.671 ms** (63.27 MB/s) | 178.035 ms (`go_asn1`) | **1.48x** | **1.94 MiB** | 16.34 MiB |
@@ -384,9 +386,9 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `hcl` | v0.1.1 大 Terraform 配置（2,111 块）解析 + AST 遍历（× 15，Linux x86_64） | 2,111 blocks | **1270.113 ms** | 2893.458 ms (`go_hcl v2.23.0`) | **2.28x** | **12.67 MiB** | 54.01 MiB |
 | `hcl` | v0.1.1 批量解析 + `EvalContext` 表达式 / `for` / 模板 / 内建函数（× 1,000，Linux x86_64） | 1,000 ops | **125.589 ms** | 1030.191 ms (`go_hcl v2.23.0`) | **8.20x** | **11.09 MiB** | 14.29 MiB |
 | `hcl` | v0.1.1 `format_hcl` vs `hclwrite.Format` 批量规范格式化（× 3,000，逐字节一致，Linux x86_64） | 3,000 ops | **223.281 ms** | 1562.187 ms (`go_hcl v2.23.0`) | **7.00x** | **11.09 MiB** | 35.43 MiB |
-| `email` | v0.1.1 5,000 封多部分 MIME 邮件解析 + 正文 / 附件哈希（Linux x86_64） | 6.35 MB | 45.717 ms (138.80 MB/s) | **31.198 ms** (`rust_mail_parser 0.9.4`) | 0.68x | 3.23 MiB | **2.66 MiB** |
-| `email` | v0.1.1 100,000 次复杂 RFC 5322 地址列表 + 日期解析（Linux x86_64） | 12.49 MB | **107.311 ms** (116.41 MB/s) | 585.907 ms (`go_net_mail`) | **5.46x** | **2.75 MiB** | 74.74 MiB |
-| `email` | v0.1.1 2,000 封邮件构建 + DKIM `relaxed/relaxed` Ed25519 签名 / 验签往返（Linux x86_64） | 2,000 ops | 1300.975 ms | **313.733 ms** (`go_msgauth v0.7.0`) | 0.24x | **2.51 MiB** | 11.79 MiB |
+| `email` | W1 MIME tree | 6,345,580 B | 48.138 ms (131.82 MB/s) | 54.702 ms (`rust_mail_parser`) | 1.136x | 2.64 MiB | 2.73 MiB |
+| `email` | W2 Addresses and dates | 12,492,000 B | 124.593 ms (100.26 MB/s) | 736.072 ms (`go_net_mail`) | 5.908x | 2.10 MiB | 12.31 MiB |
+| `email` | W3 DKIM | 2,000 ops | 864.691 ms (432345.45 ns/op) | 284.342 ms (`go_msgauth`) | 0.329x | 1.86 MiB | 12.82 MiB |
 | `jsonpath` | v0.1.1 W1 复杂 K8s / OpenAPI JSONPath 编译 + 查询 + 规范化路径（Linux x86_64，`--rounds 7`） | 120 ops | **170.964 ms** | 487.597 ms (`rust_serde_json_path 0.7.2`) | **2.85x** | **4.75 MiB** | 5.81 MiB |
 | `jsonpath` | v0.1.1 W2 预编译 JSONPath 热路径吞吐（Linux x86_64，`--rounds 7`；README 记多轮区间 0.85x–1.19x） | 50,000 ops | 142.954 ms | **120.807 ms** (`rust_serde_json_path 0.7.2`) | 0.85x | **2.82 MiB** | 3.22 MiB |
 | `jsonpath` | v0.1.1 W3 RFC 6902 `diff_patch` + `apply_patch` + RFC 7396 `merge_patch` 往返（Linux x86_64，`--rounds 7`；min **1.27x**） | 5,000 ops | 92.641 ms | **73.981 ms** (`rust_json_patch 4.2.0`) | 0.80x | **3.32 MiB** | 3.41 MiB |
@@ -2969,99 +2971,66 @@ Because short batch runs (20–85 ms) include fixed process start-up, file I/O, 
 
 ### mime
 
-#### Structured file sniffing v0.2.0
+#### v0.2.1
 
-Run `sh packages/mime/bench/run_sniff_type.sh <output-directory>` to compare Native release binaries built with Pion `974cc451` and Rust 1.100.1 (`infer =0.22.0`, locked, LTO). Both drivers use the same complete upstream sample files on Linux x86_64 (AMD Ryzen 7 PRO 8845HS), run 4,096 passes per corpus, and report every sample's detected extension and MIME type plus a checksum. The Rust driver normalizes MIME aliases where the packages use different names for the same extension.
+Run `sh packages/mime/bench/run_bench.sh` and `sh packages/mime/bench/run_sniff_type.sh <output-directory>`. References are Go stdlib, Rust `mime 0.3.18`, `infer 0.16.0` for magic bytes and `infer 0.22.0` for structured files.
 
-##### Structured file sniffing (media-binary, 39 files)
+Linux x86_64, Ryzen 7 PRO 8845HS, one pinned CPU on a shared host. Pion `1c9c44f7` release, Go 1.27.5 and Rust 1.100.0 release with locked dependencies. The comparison adds the previous release built from `cf08fcbb` to the standard drivers and rotates the order using `scripts/bench_compare.py` with one warmup and 25 measured rounds. Speeds are reference median divided by Pion median. All rounds use identical stdout. Small differences are sensitive to host load.
 
-Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `822 B` (`sha256:445a1f52a1b8a6bd...`) | Ops: `159744`
+| Workload | Previous ms | Current ms | Time change | Reference | Reference ms | Previous speed | Current speed |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 50 MiB multipart | 80.413 | 79.865 | -0.7% | `go_stdlib` | 135.413 | 1.684× | 1.696× |
+| Mixed headers | 86.959 | 79.404 | -8.7% | `go_stdlib` | 88.899 | 1.022× | 1.120× |
+| Media type | 52.396 | 35.194 | -32.8% | `go_stdlib` | 56.618 | 1.081× | 1.609× |
+| Media type | 52.396 | 35.194 | -32.8% | `rust_mime` | 25.488 | 0.486× | 0.724× |
+| Quoted-printable | 69.843 | 63.969 | -8.4% | `go_stdlib` | 100.410 | 1.438× | 1.570× |
+| Magic bytes | 8.800 | 8.832 | +0.4% | `rust_infer` | 13.544 | 1.539× | 1.534× |
+| Media / binary | 21.129 | 20.107 | -4.8% | `rust_infer` | 28.321 | 1.340× | 1.409× |
+| Documents | 7.011 | 7.187 | +2.5% | `rust_infer` | 190.752 | 27.208× | 26.542× |
 
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_infer) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 18.199 | 17.760 | 20.388 | 113.93 | 28.85 MiB | 1.36x |
-| `rust_infer` | 24.706 | 23.030 | 40.764 | 154.66 | 14.57 MiB | 1.00x (baseline) |
+| Workload | Implementation | Median ms | Min ms | p95 ms | Throughput | Peak RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 50 MiB multipart | `previous` | 80.413 | 47.420 | 218.852 | 652.31 MB/s | 56.57 |
+| 50 MiB multipart | `pion` | 79.865 | 48.203 | 212.243 | 656.78 MB/s | 56.52 |
+| 50 MiB multipart | `go_stdlib` | 135.413 | 82.375 | 357.458 | 387.36 MB/s | 120.65 |
+| Mixed headers | `previous` | 86.959 | 72.628 | 141.721 | 136.85 MB/s | 1.81 |
+| Mixed headers | `pion` | 79.404 | 68.652 | 124.846 | 149.87 MB/s | 1.80 |
+| Mixed headers | `go_stdlib` | 88.899 | 67.937 | 152.469 | 133.86 MB/s | 10.88 |
+| Media type | `previous` | 52.396 | 41.774 | 66.005 | 115.66 MB/s | 1.74 |
+| Media type | `pion` | 35.194 | 30.005 | 46.873 | 172.19 MB/s | 3.41 |
+| Media type | `go_stdlib` | 56.618 | 45.870 | 71.293 | 107.03 MB/s | 11.14 |
+| Media type | `rust_mime` | 25.488 | 21.469 | 30.269 | 237.76 MB/s | 2.18 |
+| Quoted-printable | `previous` | 69.843 | 40.304 | 117.978 | 240.21 MB/s | 47.20 |
+| Quoted-printable | `pion` | 63.969 | 33.089 | 101.028 | 262.27 MB/s | 47.14 |
+| Quoted-printable | `go_stdlib` | 100.410 | 65.201 | 147.383 | 167.09 MB/s | 56.39 |
+| Magic bytes | `previous` | 8.800 | 8.187 | 10.838 | 542.03 MB/s | 1.74 |
+| Magic bytes | `pion` | 8.832 | 8.314 | 10.164 | 540.10 MB/s | 1.73 |
+| Magic bytes | `rust_infer` | 13.544 | 13.053 | 17.318 | 352.19 MB/s | 2.18 |
+| Media / binary | `previous` | 21.129 | 18.184 | 28.439 | 132.27 ns/op | 26.71 |
+| Media / binary | `pion` | 20.107 | 19.134 | 23.056 | 125.87 ns/op | 26.75 |
+| Media / binary | `rust_infer` | 28.321 | 24.150 | 30.555 | 177.29 ns/op | 14.59 |
+| Documents | `previous` | 7.011 | 4.846 | 10.382 | 171.16 ns/op | 2.18 |
+| Documents | `pion` | 7.187 | 4.907 | 10.675 | 175.46 ns/op | 2.18 |
+| Documents | `rust_infer` | 190.752 | 172.096 | 221.572 | 4657.02 ns/op | 2.32 |
 
-_SHA-256 verified identical across all implementations and rounds: `445a1f52a1b8a6bd98cb1741c5a114d08e4f64e75cbb6781af7794f89fb1e6a7`._
+<details>
+<summary>Verified stdout SHA-256 for each workload</summary>
 
-##### Structured file sniffing (documents, 10 files)
+- 50 MiB multipart `792007fefaba0ec5c328a7a9142c02d667d6ddd0dc58658935440ecc48101e39`
+- Mixed headers `549e031f7958ce5eb731bb7517877082c7bc83ba1a3de8b1eea76fe6b0f5e55c`
+- Media type `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6`
+- Quoted-printable `7680fc8584f4cf31ba330eeed449ffca494efff3c06efee79d148707bd1862bd`
+- Magic bytes `58428bd96f4707549477eb91fc02e793a497fabf19415d34b2c81cabdd3d7526`
+- Media / binary `445a1f52a1b8a6bd98cb1741c5a114d08e4f64e75cbb6781af7794f89fb1e6a7`
+- Documents `71b73c3593b31d8d95a715c80dc14b76d04f400dd567ab9a313cd6e39aa9b40a`
 
-Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `514 B` (`sha256:71b73c3593b31d8d...`) | Ops: `40960`
+</details>
 
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_infer) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 5.853 | 4.489 | 7.114 | 142.90 | 2.50 MiB | 31.10x |
-| `rust_infer` | 182.061 | 174.923 | 193.226 | 4444.86 | 2.25 MiB | 1.00x (baseline) |
+The common parser scans lowercase tokens on the original string. Escapes, duplicate keys, long parameter lists and RFC 2231 still use the general parser. The 10 media-type templates exercise simple parameters. Rust `mime` stores offsets into one string and borrows the essence. Pion still materializes separate type, subtype and parameter strings and joins the essence on demand. This workload remains slower than Rust.
 
-_SHA-256 verified identical across all implementations and rounds: `71b73c3593b31d8d95a715c80dc14b76d04f400dd567ab9a313cd6e39aa9b40a`._
+Go multipart reads through a streaming reader while Pion parses a memory buffer. The structured benchmark runs 4,096 passes over 39 media/binary files and 10 documents. Both drivers report extensions and MIME types, with aliases normalized in the Rust driver. Neither sniffer nor the multipart search changed in this patch.
 
-The document corpus includes three legacy Office compound files. Pion checks the first directory sector and uses a fixed ZIP scan budget. Rust `infer` opens the compound file with `cfb`. The Pion benchmark process used more peak RSS in both corpora. Peak RSS includes loading and retaining each corpus and its in-memory sample representation.
-
-#### MIME v0.1.0 benchmarks
-
-参考实现：Go 1.27.3 标准库（`mime` / `mime/multipart` / `mime/quotedprintable`）与 Rust `mime 0.3.18` + `infer 0.16.0`。以下内容如实摘录自 [`packages/mime/README.md`](packages/mime/README.md)。
-
-Run with `sh packages/mime/bench/run_bench.sh` via `scripts/bench_compare.py --warmup 1 --rounds 5` (strictly interleaved, locked `go.sum` / `Cargo.lock`, mandatory stdout SHA-256 verification) on **Darwin arm64** against:
-- **Go 1.27.3** stdlib (`mime`, `mime/multipart`, `mime/quotedprintable`, `-mod=readonly`)
-- **Rust 1.100.0** (`mime 0.3.18` + `infer 0.16.0`, `--release --locked`)
-
-#### 1. 50 MB `multipart/form-data` Parse (10 × 5 MiB binary attachments + 200 form fields)
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `63 B` (`sha256:792007fefaba0ec5...`) | Input: `52453980 B`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs go_stdlib) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 39.383 | 38.959 | 41.377 | 1331.88 | 101.88 MiB | 0.89x |
-| `go_stdlib` | 34.855 | 32.817 | 37.470 | 1504.94 | 120.06 MiB | 1.00x (baseline) |
-
-_SHA-256 verified identical across all implementations and rounds: `792007fefaba0ec5c328a7a9142c02d667d6ddd0dc58658935440ecc48101e39`._
-
-#### 2a. 200k Mixed `Content-Type` / `Content-Disposition` / RFC 2047 Header Parse
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `48 B` (`sha256:549e031f7958ce5e...`) | Input: `11900000 B` | Ops: `200000`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs go_stdlib) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 124.604 | 117.952 | 125.890 | 95.50 | 623.02 | 2.33 MiB | 0.60x |
-| `go_stdlib` | 74.173 | 68.211 | 77.216 | 160.44 | 370.87 | 12.14 MiB | 1.00x (baseline) |
-
-_SHA-256 verified identical across all implementations and rounds: `549e031f7958ce5eb731bb7517877082c7bc83ba1a3de8b1eea76fe6b0f5e55c`._
-
-#### 2b. 200k `Content-Type` Media-Type Parse (Pion vs Go 1.27 vs Rust `mime 0.3`)
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `46 B` (`sha256:b8e823b81e6f5cca...`) | Input: `6060000 B` | Ops: `200000`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_mime) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 79.984 | 78.698 | 83.950 | 75.76 | 399.92 | 2.06 MiB | 0.39x |
-| `go_stdlib` | 44.954 | 42.894 | 46.320 | 134.80 | 224.77 | 11.98 MiB | 0.69x |
-| `rust_mime` | 31.236 | 29.393 | 34.145 | 194.00 | 156.18 | 1.97 MiB | 1.00x (baseline) |
-
-_SHA-256 verified identical across all implementations and rounds: `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6`._
-
-#### 3a. 16 MB Quoted-Printable Decode
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `50 B` (`sha256:7680fc8584f4cf31...`) | Input: `16777217 B`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs go_stdlib) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 40.049 | 37.152 | 41.652 | 418.91 | 48.25 MiB | 1.72x |
-| `go_stdlib` | 69.042 | 66.728 | 72.467 | 243.00 | 55.42 MiB | 1.00x (baseline) |
-
-_SHA-256 verified identical across all implementations and rounds: `7680fc8584f4cf31ba330eeed449ffca494efff3c06efee79d148707bd1862bd`._
-
-#### 3b. 100k Magic-Byte MIME Sniffing (Pion vs Rust `infer 0.16`)
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `40 B` (`sha256:58428bd96f470754...`) | Input: `4770000 B` | Ops: `100000`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_infer) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 20.325 | 16.584 | 23.947 | 234.68 | 203.25 | 1.86 MiB | 0.83x |
-| `rust_infer` | 16.937 | 16.623 | 19.214 | 281.64 | 169.37 | 1.80 MiB | 1.00x (baseline) |
-
-_SHA-256 verified identical across all implementations and rounds: `58428bd96f4707549477eb91fc02e793a497fabf19415d34b2c81cabdd3d7526`._
-
-#### 4. Red-Team Adversarial Performance Probes (`sh packages/mime/audit/run_audit.sh perf`)
+#### Historical v0.1.0 Red-Team Adversarial Performance Probes (`sh packages/mime/audit/run_audit.sh perf`)
 
 All probes verified with identical stdout SHA-256 against Go 1.27 (`--warmup 1 --rounds 5`):
 
@@ -3076,15 +3045,6 @@ All probes verified with identical stdout SHA-256 against Go 1.27 (`--warmup 1 -
 | Wasm32 release: `bmh_worst_8.bin` | 2.43 s | **0.09 s** | — | **27× speedup** |
 | Wasm32 release: `mp_cont_bomb.bin` | 12.02 s | **0.31 s** | — | **39× speedup** |
 
-#### Honest Performance Analysis
-
-- **Wins**:
-  - **Quoted-Printable Decode (16 MB)**: Pion (`418.91 MB/s`) is **1.72x faster** than Go 1.27 `mime/quotedprintable` (`243.00 MB/s`) with lower peak RSS (`48.25 MiB` vs `55.42 MiB`).
-  - **Adversarial Multipart & RFC 2231 Bombs**: Pion beats Go 1.27 on 8 MiB periodic worst-case boundary search (`0.8x` time), 8 MiB random/near-miss bodies (`0.7–0.9x`), 1000-part fan-out (`0.7x`), and 64 × 60 KiB RFC 2231 parameter bombs (`0.7x`). Note that Go reads multipart through a streaming `io.Reader` and copies part bodies, whereas Pion slices an in-memory `Bytes` buffer.
-  - **50 MB `multipart/form-data` Parse**: Pion (`1,331.88 MB/s`) achieves **0.89x** of Go 1.27 (`1,504.94 MB/s`) while consuming **15% less peak RSS** (`101.88 MiB` vs `120.06 MiB`).
-- **Gaps**:
-  - **Short Header Parsing (`headers_full` / `headers_mt`) & Plain-Param Bomb**: Pion (`399.92 ns/op` on `Content-Type`, `623.02 ns/op` on mixed headers, `1.5x` time on 64 × 60 KiB plain params) trails Go 1.27 (`224.77 / 370.87 ns/op`) and Rust `mime 0.3` (`156.18 ns/op`), though Pion uses **5–6x less peak RSS** than Go (`2.06–2.33 MiB` vs `11.98–12.14 MiB`) because Pion allocates per-component `String` slices instead of keeping a single backing buffer with index spans.
-  - **Magic-Byte Sniffing (100k ops)**: After expanding coverage to 40+ formats (matching `infer 0.16`), Pion (`203.25 ns/op`) is **0.83x** of Rust `infer 0.16` (`169.37 ns/op`) with near-identical ~1.8 MiB peak RSS.
 
 ### asn1
 
@@ -3518,36 +3478,63 @@ SHA-256: `7a4ec307b3a987955ac58fb6a748b43c0242950e35c5a4b48480c14a7de98224`
 
 ### email
 
-参考实现：Rust [`mail-parser`](https://crates.io/crates/mail-parser) `0.9.4`（`--release --locked`）、Go 标准库 `net/mail` 与 [`github.com/emersion/go-msgauth`](https://github.com/emersion/go-msgauth) `v0.7.0`（`-mod=readonly`）。`sh packages/email/bench/run_bench.sh` 经 `scripts/bench_compare.py`（`warmup=1`、`rounds=5`，严格交替，stdout SHA-256 逐字节一致）运行。详见 [`packages/email/README.md`](packages/email/README.md)。
+#### v0.1.4
 
-#### W1: 5,000 Multi-Part MIME Emails Parse & Body/Attachment Hash
+Run `sh packages/email/bench/run_bench.sh`. W1 parses 250 distinct messages 20 times, hashes the decoded subject, both bodies and attachments, and compares with Rust `mail-parser 0.9.4`. W2 compares 100,000 address and date operations with Go `net/mail`. W3 compares 2,000 build, sign and verify cycles with Go `go-msgauth 0.7.0`.
 
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` | Input: `6,345,580 B` | Ops: `5,000` | SHA-256: `38ce7a358e162dc3d24eac354cec116c69bb18e9285ee0bf01e87773ce8a59d4`
+Linux x86_64, Ryzen 7 PRO 8845HS, one pinned CPU on a shared host. Pion `1c9c44f7` release, Go 1.27.5 and Rust 1.100.0 release with locked dependencies. The comparison adds the previous release built from `cf08fcbb` to the standard drivers and rotates the order using `scripts/bench_compare.py` with one warmup and 25 measured rounds (61 for W1). Speeds are reference median divided by Pion median. All rounds use identical stdout. W1 varies with host load. The separate 21-round two-way run recorded 35.902 ms for Pion and 33.961 ms for Rust (0.946×). The 61-round comparison below also includes the previous Pion release. These runs do not establish a consistent W1 lead.
 
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_mail_parser) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 48.458 | 48.087 | 50.830 | 130.95 | 9691.67 | 3.23 MiB | 0.52x |
-| `rust_mail_parser` | 25.434 | 25.074 | 26.399 | 249.49 | 5086.76 | 2.69 MiB | 1.00x (baseline) |
+| Workload | Previous ms | Current ms | Time change | Reference | Reference ms | Previous speed | Current speed |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| W1 MIME tree | 64.916 | 48.138 | -25.8% | `rust_mail_parser` | 54.702 | 0.843× | 1.136× |
+| W2 Addresses and dates | 124.318 | 124.593 | +0.2% | `go_net_mail` | 736.072 | 5.921× | 5.908× |
+| W3 DKIM | 903.213 | 864.691 | -4.3% | `go_msgauth` | 284.342 | 0.315× | 0.329× |
 
-#### W2: 100,000 Complex RFC 5322 Address-List & Date Parses
+| Workload | Implementation | Median ms | Min ms | p95 ms | Throughput | Peak RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| W1 MIME tree | `previous` | 64.916 | 51.907 | 112.118 | 97.75 MB/s | 2.61 |
+| W1 MIME tree | `pion` | 48.138 | 40.382 | 92.591 | 131.82 MB/s | 2.64 |
+| W1 MIME tree | `rust_mail_parser` | 54.702 | 42.317 | 88.658 | 116.00 MB/s | 2.73 |
+| W2 Addresses and dates | `previous` | 124.318 | 94.191 | 190.036 | 100.48 MB/s | 2.11 |
+| W2 Addresses and dates | `pion` | 124.593 | 101.922 | 203.939 | 100.26 MB/s | 2.10 |
+| W2 Addresses and dates | `go_net_mail` | 736.072 | 590.663 | 1045.055 | 16.97 MB/s | 12.31 |
+| W3 DKIM | `previous` | 903.213 | 649.691 | 2822.834 | 451606.66 ns/op | 1.86 |
+| W3 DKIM | `pion` | 864.691 | 662.054 | 2353.362 | 432345.45 ns/op | 1.86 |
+| W3 DKIM | `go_msgauth` | 284.342 | 198.678 | 1171.928 | 142171.09 ns/op | 12.82 |
 
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` | Input: `12,492,000 B` | Ops: `100,000` | SHA-256: `1d0df93f8a814b8bdecfc1a80825b48d26caeb67c3cbcdbbc9c5835608d786a6`
+<details>
+<summary>Verified stdout SHA-256 for each workload</summary>
 
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs go_net_mail) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 120.999 | 120.128 | 122.108 | 103.24 | 1209.99 | 2.36 MiB | **1.73x** |
-| `go_net_mail` | 208.833 | 204.809 | 214.841 | 59.82 | 2088.32 | 17.27 MiB | 1.00x (baseline) |
+- W1 MIME tree `38ce7a358e162dc3d24eac354cec116c69bb18e9285ee0bf01e87773ce8a59d4`
+- W2 Addresses and dates `1d0df93f8a814b8bdecfc1a80825b48d26caeb67c3cbcdbbc9c5835608d786a6`
+- W3 DKIM `22223d47651049b1e97bcb09f9a11326f3dc32ac91d74fb790a04d19fabe7eda`
 
-#### W3: 2,000 Email Build + DKIM `relaxed/relaxed` Ed25519 Sign/Verify Roundtrip
+</details>
 
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` | Ops: `2,000` | SHA-256: `22223d47651049b1e97bcb09f9a11326f3dc32ac91d74fb790a04d19fabe7eda`
+W1 now builds the tree in document order while popping work from the stack. Header scanning uses bounded byte searches and exact wide reads. Pion owns message fields, while Rust can borrow slices. W3 uses the Pion builder and a supplied public key. Go writes equivalent bytes to a buffer and uses an in-memory TXT callback. The checksum covers the unsigned bytes, verified domain, header count and canonical body hash.
 
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs go_msgauth) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 575.242 | 572.885 | 576.752 | 287620.96 | 2.38 MiB | 0.21x |
-| `go_msgauth` | 121.817 | 119.132 | 123.446 | 60908.71 | 16.98 MiB | 1.00x (baseline) |
+#### DKIM cost breakdown
 
-> **Honest Assessment**: `packages/email` outperforms Go `net/mail` by **1.73x** (with 7.3x lower RSS) on complex RFC 5322 address-list and date parsing (W2), reaches **130.95 MB/s** (0.52x of Rust `mail-parser`, up from 113 MB/s) on full multi-part MIME tree parsing + charset validation + QP/Base64 decoding (W1), and runs at **0.21x** of `github.com/emersion/go-msgauth v0.7.0` (with 7.1x lower RSS) on full end-to-end DKIM sign/re-parse/verify (W3) because `packages/crypto` uses portable pure-Pion Ed25519 curve arithmetic versus Go's assembly implementation.
+A separate diagnostic build timed the same W3 calls using Linux thread CPU time to exclude scheduler delays. Only this build redirected instrumentation calls to `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` at link time. The main benchmark uses uninstrumented wall time. The two versions alternated for 25 rounds after one warmup. All 2,000 signatures verified per round and the original stdout digest matched after removing timer lines. Timings include measurement overhead. Independent medians of per-run times and shares need not sum exactly. The residual includes the builder's transfer encoding. The Base64 rows cover DKIM fields.
+
+| W3 bucket | Previous ms | Current ms | Current share |
+| --- | ---: | ---: | ---: |
+| Total | 882.875 | 869.226 | 100.00% |
+| Ed25519 sign | 371.822 | 371.593 | 42.61% |
+| Ed25519 verify | 408.088 | 405.065 | 46.60% |
+| SHA-256 | 16.428 | 16.402 | 1.84% |
+| Base64 encode | 3.635 | 3.693 | 0.41% |
+| Base64 decode | 3.866 | 3.924 | 0.44% |
+| Body canonicalization | 3.856 | 3.869 | 0.43% |
+| Header selection and canonicalization | 8.555 | 8.041 | 0.91% |
+| Header parsing | 10.726 | 8.776 | 0.99% |
+| Builder, tag handling, checksum and remaining work | 53.269 | 52.835 | 5.78% |
+| Ed25519 subtotal | 780.198 | 776.050 | 89.17% |
+| All other work | 102.677 | 98.073 | 10.83% |
+
+A second 25-round diagnostic timed only the two Ed25519 calls and the full loop to reduce timer overhead. Their combined share was 93.48% before and 93.69% after the change. The median remaining CPU time fell from 56.039 to 50.447 ms per 2,000 messages (−10.0%). The fully instrumented table above includes substantially more clock reads.
+
+Ed25519 dominates W3. The remaining time includes the full builder, DKIM processing and benchmark checksumming. The email changes preserve the constant-time crypto implementation.
 
 ### jsonpath
 
