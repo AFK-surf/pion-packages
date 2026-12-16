@@ -89,6 +89,16 @@ pub fn example() -> String {
   pionc build --target wasm32 -o /tmp/crdt_wasm_smoke.wasm packages/crdt/wasm_smoke
   ```
 
+## v0.3.1 text editing and update application
+
+Short deletes shift marker offsets without rewriting item IDs and timestamps when no marker is removed. Streaming apply checks the left item's linked successor for an exact right-origin ID before consulting the clock index. Interior offsets, missing neighbors and concurrent inserts still use the index. The YATA integration logic, update limits and public API are unchanged.
+
+The native and Wasm32 release tests now evaluate decoder reads, edits and their assertions in every build. The suite covers deletions between and across markers and concurrent inserts with matching clocks from different clients.
+
+On Linux x86_64 with Pion `1c9c44f7d3`, the median for 60,000 mixed text edits was 64.408 ms versus 109.631 ms for Rust y-octo. Applying the Automerge trace update to 20 fresh documents took 125.531 ms versus 140.726 ms for Rust yrs. Undo and redo took 128.374 ms versus 1,082.716 ms for Yjs. All seven workloads matched the four other implementations byte for byte. In separate paired runs against v0.3.0, remote apply time fell 11.53%. Append medians rose 0.53–1.94% and undo rose 0.75%, within the observed variation.
+
+See the [five-way results and paired v0.3.0 measurements](../../BENCHMARKS.md#crdt) for the same-host timings, peak RSS and output hashes. The older tables below were recorded with different toolchains.
+
 ## v0.2.0 Five-Way Benchmarks (Pion vs `y-octo` vs `y-octo-wasm` vs `yrs` vs `yjs`)
 
 Reference implementations:
