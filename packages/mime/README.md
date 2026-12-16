@@ -1,8 +1,29 @@
-# `mime` (`v0.2.4`)
+# `mime` (`v0.3.0`)
 
 Pure Pion, zero-dependency, Native + Wasm32 MIME Media-Type, Content-Disposition, HTTP `Accept` negotiation, `multipart/*` streaming codec, Quoted-Printable / RFC 2047 Encoded-Words, and magic-byte MIME sniffing engine (no `World` dependency).
 
 Designed alongside Go 1.27 `mime` / `mime/multipart` / `mime/quotedprintable` and Rust `mime` / `infer`, covering RFC 2045, 2046, 2047, 2231, 5987, 6266, 7578, 9110, and WHATWG MIME Sniffing.
+
+## Migrating from 0.2.4
+
+`MediaType` is now an immutable, shareable value. Use the following replacements.
+
+| 0.2.4 | 0.3.0 |
+| --- | --- |
+| `mt.type_name`, `mt.subtype` | `mt.type_name()`, `mt.subtype()` |
+| `mt.params.length()` | `mt.param_count()` |
+| `mt.params` | `mt.params()` returns a fresh array in input order |
+| Public field construction | `mime::MediaType::new("text", "plain", ps)` |
+
+To edit parameters, change the snapshot and construct a new value. The constructor copies the input, lowercases the type, subtype and names, and preserves value case. Use it with trusted tokens. Invalid tokens and parameter names containing `*` panic. For untrusted input, use `parse_media_type` and handle its `Result`. Pass an unfolded value without raw CR or LF. The parser rejects conflicting duplicates and coalesces equal duplicates. The constructor retains duplicates in order, so lookup returns the first match. As before, `to_string()` falls back to the essence if canonical formatting fails.
+
+```pion
+let ps = mt.params()
+ps.push(mime::Param::new("version", "2"))
+let updated = mime::MediaType::new(mt.type_name(), mt.subtype(), ps)
+```
+
+`essence()` returns the stored lowercase string. `param(name)` still ignores ASCII case. A single unescaped terminal value may retain the original header and allocate a slice on lookup. Two parameters fit inline, with an immutable array for any further entries. The 18 registered spellings share immutable results for a bare essence and the exact UTF-8 charset suffixes described in the [measurements](BENCHMARKS.md).
 
 ## Features
 
@@ -65,8 +86,10 @@ let format = mime::sniff_type(raw_bytes)
 
 ## Verification
 
-Pion `eddb5a0e` passed 47/47 package tests in Native and Wasm32 debug and release. The four `wasm_smoke` outputs have SHA-256 `0039111fe564045e7ee4c4705f6d65657acae8cebcd0b02aa809cb531be6612d`. Native `thread_smoke` reported `wrong=0` with eight workers over 1,000 rounds each. Lean extraction is byte-identical to the previous release.
+Pion `eddb5a0e` passed 49/49 package tests in Native and Wasm32 debug and release. The four `wasm_smoke` outputs have SHA-256 `0039111fe564045e7ee4c4705f6d65657acae8cebcd0b02aa809cb531be6612d`. Native `thread_smoke` reported `wrong=0` with eight workers over 1,000 rounds each. Lean extraction is byte-identical to the previous release.
 The media-type differential test checks 76,320 parameter combinations against the full parser in each mode, including extended keys, duplicate names, escapes, non-ASCII values and token boundaries. See the [benchmark report](../../BENCHMARKS.md#mime) for separate original and zero-copy hash measurements.
+
+The audit ran 40,500 cases across 11 groups, with identical outputs in all four Pion modes. Against 0.2.4, all 83 changed outputs contained raw CR or LF. Fourteen previously accepted inputs now fail and 69 failures report a different error. On 5,000 media-type cases, Go agreed on 4,369 normalized results and Rust agreed on 3,769 accept/reject decisions. The libraries differ on extended parameters, invalid input and duplicate handling.
 
 ## Formal Verification (Lean 4)
 
@@ -80,60 +103,7 @@ Run `sh packages/mime/proofs/run_proofs.sh` (or `sh scripts/verify-lean.sh mime`
 
 Run `sh packages/mime/bench/run_bench.sh` and `sh packages/mime/bench/run_sniff_type.sh <output-directory>`. References are Go stdlib, Rust `mime 0.3.18`, `infer 0.16.0` for magic bytes and `infer 0.22.0` for structured files.
 
-Linux x86_64, Ryzen 7 PRO 8845HS, one pinned CPU on a shared host. Pion `1c9c44f7` release, Go 1.27.5 and Rust 1.100.0 release with locked dependencies. The comparison adds the previous release built from `cf08fcbb` to the standard drivers and rotates the order using `scripts/bench_compare.py` with one warmup and 25 measured rounds. Speeds are reference median divided by Pion median. All rounds use identical stdout. Small differences are sensitive to host load.
-
-| Workload | Previous ms | Current ms | Time change | Reference | Reference ms | Previous speed | Current speed |
-| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
-| 50 MiB multipart | 80.413 | 79.865 | -0.7% | `go_stdlib` | 135.413 | 1.684× | 1.696× |
-| Mixed headers | 86.959 | 79.404 | -8.7% | `go_stdlib` | 88.899 | 1.022× | 1.120× |
-| Media type | 52.396 | 35.194 | -32.8% | `go_stdlib` | 56.618 | 1.081× | 1.609× |
-| Media type | 52.396 | 35.194 | -32.8% | `rust_mime` | 25.488 | 0.486× | 0.724× |
-| Quoted-printable | 69.843 | 63.969 | -8.4% | `go_stdlib` | 100.410 | 1.438× | 1.570× |
-| Magic bytes | 8.800 | 8.832 | +0.4% | `rust_infer` | 13.544 | 1.539× | 1.534× |
-| Media / binary | 21.129 | 20.107 | -4.8% | `rust_infer` | 28.321 | 1.340× | 1.409× |
-| Documents | 7.011 | 7.187 | +2.5% | `rust_infer` | 190.752 | 27.208× | 26.542× |
-
-| Workload | Implementation | Median ms | Min ms | p95 ms | Throughput | Peak RSS MiB |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 50 MiB multipart | `previous` | 80.413 | 47.420 | 218.852 | 652.31 MB/s | 56.57 |
-| 50 MiB multipart | `pion` | 79.865 | 48.203 | 212.243 | 656.78 MB/s | 56.52 |
-| 50 MiB multipart | `go_stdlib` | 135.413 | 82.375 | 357.458 | 387.36 MB/s | 120.65 |
-| Mixed headers | `previous` | 86.959 | 72.628 | 141.721 | 136.85 MB/s | 1.81 |
-| Mixed headers | `pion` | 79.404 | 68.652 | 124.846 | 149.87 MB/s | 1.80 |
-| Mixed headers | `go_stdlib` | 88.899 | 67.937 | 152.469 | 133.86 MB/s | 10.88 |
-| Media type | `previous` | 52.396 | 41.774 | 66.005 | 115.66 MB/s | 1.74 |
-| Media type | `pion` | 35.194 | 30.005 | 46.873 | 172.19 MB/s | 3.41 |
-| Media type | `go_stdlib` | 56.618 | 45.870 | 71.293 | 107.03 MB/s | 11.14 |
-| Media type | `rust_mime` | 25.488 | 21.469 | 30.269 | 237.76 MB/s | 2.18 |
-| Quoted-printable | `previous` | 69.843 | 40.304 | 117.978 | 240.21 MB/s | 47.20 |
-| Quoted-printable | `pion` | 63.969 | 33.089 | 101.028 | 262.27 MB/s | 47.14 |
-| Quoted-printable | `go_stdlib` | 100.410 | 65.201 | 147.383 | 167.09 MB/s | 56.39 |
-| Magic bytes | `previous` | 8.800 | 8.187 | 10.838 | 542.03 MB/s | 1.74 |
-| Magic bytes | `pion` | 8.832 | 8.314 | 10.164 | 540.10 MB/s | 1.73 |
-| Magic bytes | `rust_infer` | 13.544 | 13.053 | 17.318 | 352.19 MB/s | 2.18 |
-| Media / binary | `previous` | 21.129 | 18.184 | 28.439 | 132.27 ns/op | 26.71 |
-| Media / binary | `pion` | 20.107 | 19.134 | 23.056 | 125.87 ns/op | 26.75 |
-| Media / binary | `rust_infer` | 28.321 | 24.150 | 30.555 | 177.29 ns/op | 14.59 |
-| Documents | `previous` | 7.011 | 4.846 | 10.382 | 171.16 ns/op | 2.18 |
-| Documents | `pion` | 7.187 | 4.907 | 10.675 | 175.46 ns/op | 2.18 |
-| Documents | `rust_infer` | 190.752 | 172.096 | 221.572 | 4657.02 ns/op | 2.32 |
-
-<details>
-<summary>Verified stdout SHA-256 for each workload</summary>
-
-- 50 MiB multipart `792007fefaba0ec5c328a7a9142c02d667d6ddd0dc58658935440ecc48101e39`
-- Mixed headers `549e031f7958ce5eb731bb7517877082c7bc83ba1a3de8b1eea76fe6b0f5e55c`
-- Media type `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6`
-- Quoted-printable `7680fc8584f4cf31ba330eeed449ffca494efff3c06efee79d148707bd1862bd`
-- Magic bytes `58428bd96f4707549477eb91fc02e793a497fabf19415d34b2c81cabdd3d7526`
-- Media / binary `445a1f52a1b8a6bd98cb1741c5a114d08e4f64e75cbb6781af7794f89fb1e6a7`
-- Documents `71b73c3593b31d8d95a715c80dc14b76d04f400dd567ab9a313cd6e39aa9b40a`
-
-</details>
-
-The common parser scans lowercase tokens on the original string. Escapes, duplicate keys, long parameter lists and RFC 2231 still use the general parser. The 10 media-type templates exercise simple parameters. Rust `mime` stores offsets into one string and borrows the essence. Pion still materializes separate type, subtype and parameter strings and joins the essence on demand. This workload remains slower than Rust.
-
-Go multipart reads through a streaming reader while Pion parses a memory buffer. The structured benchmark runs 4,096 passes over 39 media/binary files and 10 documents. Both drivers report extensions and MIME types, with aliases normalized in the Rust driver. Neither sniffer nor the multipart search changed in this patch.
+[0.3.0 measurements](BENCHMARKS.md) cover both hash drivers. On 200,000 media types the original driver measured 0.974× Rust and 3.913× Go by paired wall time. Hashing directly from strings measured 1.056× Rust and 4.242× Go. The original Rust comparison includes parity in its 95% interval. Direct-hash managed allocation fell from 27.109 MB to 4.874 MB.
 
 ### Historical v0.1.0 Red-Team Adversarial Performance Probes (`sh packages/mime/audit/run_audit.sh perf`)
 

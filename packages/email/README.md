@@ -1,4 +1,6 @@
-# `email` (`v0.1.6`)
+# `email` (`v0.1.7`)
+
+Version 0.1.7 picks up the immutable MediaType API in `mime` 0.3.0. The email API is unchanged.
 
 Pure Pion, zero-C-dependency, `World`-free, Native + Wasm32 email parsing, construction, MIME tree extraction, RFC 6376/8301/8463 DKIM signing/verification, and `mbox` engine.
 
