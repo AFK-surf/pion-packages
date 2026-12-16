@@ -8667,108 +8667,120 @@ See the [benchmark guide](packages/font_subset/bench/README.md).
 
 ## Folio rendering 0.1.6 and sparse strip 0.1.5
 
-[Paired timings, rejected variants, twelve profiles and 77 output checks](packages/folio/bench/reports/native-render-016.md)
+[All 77 checksums, profiles, measurements and experiments](packages/folio/bench/reports/native-render-016.md)
 
-### Follow-up after moving the hint to misses
+A is `cb3323559fadbb9134fa4853e7a4a8d87fe7b046`. B is the tested source commit `729fd618bfce2c881a3482d76583dfca0ee02e3b`. The following documentation commit changes no package code. Both release builds use `PION_REV = eddb5a0ea176b6c93850fad48b804008354ca557` with Folio → `folio_syntax 0.1.2` → `flate 0.1.11`. H is Hayro O3 and V is Vello CPU 0.3.0 with the u8 pipeline.
 
-A is `cb332355`, Z is `a4bf9728`, and **Tip** includes the final miss-only hint change. All use Pion `eddb5a0e` and `flate 0.1.11`. On a cache hit the full key already matches the admitted path and transform. The generator copies coverage without reading, computing or updating the hint. On a miss it records the new hint, delaying replacement when the hint changed. The regression test runs A, A, B, A, A, A as successive path shapes and checks both admission and pixels against fresh contexts. The three earlier tests now enforce their checks in release mode too.
+All 77 Pion page records matched on dimensions, status and RGBA SHA-256. Across eight packages, native and Wasm32 debug and release each passed 771/771 tests, including 199 in sparse_strip. All eight Wasm smoke tests passed. Three eight-thread smokes reported `wrong=0`. The workspace passed 11,127/11,127 tests. Public declarations were unchanged. Library checks found zero World uses or mutable global annotations. Catalog, dependency and index checks passed with four known index warnings.
 
-All 77 Tip page records matched A. Each sparse strip mode combination (native or Wasm32, debug or release) passed 198 tests, with a successful Wasm smoke and zero wrong results in the eight-thread smoke. The earlier workspace and other package counts below apply to Z.
+### Results and limits
 
-The new PDF comparisons rotated all six A/Z/Tip orders on CPU 12 under the shared lock, with one discarded warm-up round and three renders per invocation on 41 or six on 39. Wall times omit the first render. CPU covers the process. Fill used two warm-ups and 31 rotating rounds of A/Z/Tip/Vello at 400 frames, checking the same output digest. Times are medians in ms. Each ratio gives the paired geometric mean, its one-sided 95% lower bound and the reciprocal lower bound. A/Tip and Z/Tip above one favor Tip.
+- Long fell from 112.355 to 21.420 ms per process. Paired A/B was 5.1819 (lower bound 5.0085), and V/B was 3.5560. Peak RSS rose from 3.36 to 3.48 MiB. Cold and affine improved by factors of 1.0581 and 1.0692, but V/B remained 0.6120 and 0.6162. Seven of nine equal-output modes beat Vello by the lower bound.
+- In the 31-round triplets, seven of eleven equal-output rows had H/B above one. Six had lower bounds above one (18, 31, 33, 39, 66 and 68). On 4 the A/B ratio improved to 1.0634 (lower bound 1.0310), but H/B remained 0.7211. On 7 A/B was 1.0128 (lower bound 0.9997) and H/B was 0.6602. Timing differences on these two rows remain substantial.
+- H/B on 32 and 67 changed from 0.9734 and 0.9986 to 1.0121 and 1.0256 in a separate 63-round check. Only 67 cleared one by the lower bound in that repeat. On 42 H/B varied from 1.0057 to 1.2935. Results near one are sensitive to the batch and do not demonstrate equivalence.
+- On 39, steady wall and process CPU A/B were 0.9870 and 1.0009. On 68 the respective ratios were 1.0224 and 1.0107. Neither page reproduced a statistically clear slowdown. The initial stroke B/A lower bound of 1.0076 fell to 0.9904 on repeat. Fill A/B was 0.9774 and 1.0058, with no clear gain or slowdown.
+- **Row 70 remains a regression risk.** Its first B/A steady wall lower bound was 1.0032. On repeat the bound fell to 0.9985, but both A/B estimates (0.9698 and 0.9660) favored A. Process CPU A/B was 0.9780 and 0.9722. The second run does not rule out a slowdown.
+- **Row 41 still shows a process CPU regression.** In 24 triplets steady wall B/A was 1.0215 (lower bound 0.9776) and process CPU B/A was 1.0374 (lower bound 1.0025). The two 12-round blocks had markedly different baseline wall medians (448.2853 and 635.7703 ms). Their wall B/A ratios were 1.0327 and 1.0105, and CPU ratios were 1.0315 and 1.0434. Both blocks enter the table. The disassembly below does not establish the cause.
 
-| Case | N | A | Z | Tip | A/Tip | Z/Tip | Tip/A |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 41 steady wall | 24 | 431.8748 | 431.3222 | 438.3385 | 0.9764/0.9643/1.0115 | 0.9822/0.9705/1.0061 | 1.0242/1.0115/0.9643 |
-| 41 process CPU | 24 | 1317.0920 | 1310.8170 | 1337.3875 | 0.9769/0.9675/1.0137 | 0.9770/0.9656/1.0117 | 1.0236/1.0137/0.9675 |
-| 39 steady wall | 63 | 1.5188 | 1.4976 | 1.5050 | 0.9979/0.9815/0.9856 | 0.9911/0.9751/0.9927 | 1.0021/0.9856/0.9815 |
-| 39 process CPU | 63 | 26.2620 | 26.0530 | 26.1390 | 0.9986/0.9870/0.9897 | 0.9946/0.9825/0.9932 | 1.0014/0.9897/0.9870 |
-| fill wall | 31 | 18.0178 | 17.9725 | 17.9439 | 0.9967/0.9756/0.9821 | 0.9973/0.9786/0.9840 | 1.0033/0.9821/0.9756 |
+### Measurements
 
-Vello fill median was 42.8601 ms. Vello/Tip was 2.3878/2.3456 (GM/lower bound).
+All runs used the shared benchmark lock and CPU 12 on a Linux x86-64 Ryzen 7 PRO 8845HS. Times are ms. Single times are medians, triples are min/median/nearest-rank p95 and Δ compares medians. Ratios show paired geometric means and one-sided 95% Student t lower bounds on log ratios transformed back to the original scale. The third value for A/B is the B/A lower bound. Values above one for that reverse bound signal a slowdown. Bounds are per comparison, without multiplicity adjustment.
 
-**Row 41 still regressed against A.** Tip/A was 1.0242 on steady wall time and 1.0236 on process CPU. Both lower bounds exceeded one, as did the Tip/Z bounds (1.0061 and 1.0117). In this rotation Z/A was 1.0059 on steady wall time and 1.0000 on CPU, so the earlier 36-triplet Z slowdown did not repeat at the same magnitude. The comparison with Hayro still involves different pixels.
-
-On 39, neither the wall nor CPU comparison established a regression or a gain. Fill avoided the hit-time hint operations, but the 31 pairs did not establish an end-to-end speedup versus Z or A. Its previous slowdown signal did not reproduce in this rotation. The comparisons below preserve those earlier observations.
-
-The first five functions in a fresh SIGPROF profile of A on 41 accounted for 1,330 of 1,685 ticks across five processes with three renders each. All five moved by +576 bytes from A to Z and +544 bytes from A to Tip. Their normalized instruction sequences matched across all three binaries. The comparison removes instruction addresses, normalizes branch destinations to symbol plus offset, and masks package hashes and RIP-relative displacements. This rules out a changed instruction sequence in these functions under that comparison. It cannot establish that address placement caused a timing change or rule out changes in caller work.
-
-| Symbol | Ticks | Share | A | Z | Tip | Instructions each |
-| --- | --- | --- | --- | --- | --- | --- |
-| `folio_render.CalcProgram__run` | 778 | 46.17% | 0x1789c0 | 0x178c00 | 0x178be0 | 1203 |
-| `folio_render.sample_mesh_triangle` | 149 | 8.84% | 0x18c0c0 | 0x18c300 | 0x18c2e0 | 797 |
-| `folio_render.pow_exp2_parts` | 145 | 8.61% | 0x17df51 | 0x17e191 | 0x17e171 | 104 |
-| `folio_render.pow_log2_parts` | 133 | 7.89% | 0x17dc29 | 0x17de69 | 0x17de49 | 181 |
-| `folio_render.calc_binary` | 125 | 7.42% | 0x178568 | 0x1787a8 | 0x178788 | 309 |
-
-**Earlier measurements.** In the following original tables, B denotes Z at `a4bf9728`. Only the follow-up above measures Tip. The earlier A/B/H comparisons and risks are retained separately.
-
-Both release builds use Pion `eddb5a0e` and `folio_syntax 0.1.2` with `flate 0.1.11`. A is `cb332355`. B pools bounded coverage snapshots, reuses horizontal coverage between rectangle bands and delays inverse integral evaluation until a quadratic emits points. All 77 A/B page records agree on dimensions, status and RGBA SHA-256.
-
-The tables show ms on Linux Ryzen 7 PRO 8845HS CPU 12 under a shared benchmark lock. Time triples are min/median/p95. Δ compares medians. Ratios show paired geometric means and one-sided 95% lower bounds. A/B also shows the lower bound for B/A. H is Hayro O3. V is Vello CPU 0.3.0. A/B rows without H only check the Pion change. Row 41 has different pixels in H, so it is excluded from parity counts.
-
-### Findings and remaining risks
-
-- **Row 41 regressed on both timers.** In 36 triplets steady median wall time rose from 439.7652 to 447.9615 ms. Paired B/A was 1.0352 with a lower bound of 1.0123. Process CPU rose from 1,343.1330 to 1,364.9240 ms per invocation, with B/A 1.0309 and lower bound 1.0118. The 21-pair screen with two renders had B/A 0.9750, so it missed this regression. Z failed the no-regression goal. The differing Hayro output does not affect the A/B comparison.
-- Row 68 had steady B/A 1.0026 (lower bound 0.9469) and process CPU B/A 0.9974 (lower bound 0.9857) in 31 triplets. Neither establishes equivalence.
-- Long dropped from 218.2541 to 42.9544 ms per 400 frames (−80.32%). Paired A/B was 5.0736 with a 4.8239 lower bound. V/B was 3.2514. Peak RSS rose from 3.33 to 3.50 MiB. Cold and affine improved by factors of 1.0614 and 1.0945, but V/B was only 0.6040 and 0.5908. Seven of nine equal-output modes beat Vello by the lower bound.
-- Across the ten equal-output PDF triplets, B was faster than Hayro on eight by paired geometric mean and five by the lower bound (32, 33, 42, 66 and 67). On 4 and 7, H/B remained 0.7081 and 0.6525. The 63-pair check on 4 found a process CPU benefit (A/B 1.0321, lower bound 1.0236) without a clear steady wall benefit (0.9964). On 7 and 67 that check gave A/B 0.9573 and 0.9485 on the wall clock and 0.9998 and 1.0044 for CPU. The slower wall estimates warrant attention even though the reverse bounds fell below one.
-- **Fill and row 39 remain regression risks.** Fill A/B was 0.9923 initially. In a new 31-round comparison A/B was 0.9838 with a B/A lower bound of 1.0032, despite a V/B ratio of 2.3508. In Z the hit path still computes an admission hint before comparing the full key. Row 39 process CPU A/B was 0.9975 in 31 pairs and 0.9916 in 63 pairs. The latter B/A lower bound reached 1.0026. Its steady A/B was 0.9955 and 0.9875 respectively.
-- On 32, the initial B/A lower bounds were 1.0075 for wall time and 1.0070 for CPU. A fresh 63-pair batch gave A/B 0.9995 and 1.0078. On 42 the repeat gave 0.9965 and 0.9954. Clip had a B/A lower bound of 1.0063 initially and 0.9777 in a new batch. The follow-ups did not reproduce the warnings on 32 or clip. The shared host showed substantial load variation. Compare implementations within each batch and keep the independent observations separate.
-- A second 63-pair check started after both sibling CPUs were at least 80% idle over two seconds. On 39 the median rose from 1.469 to 1.521 ms. A/B was 0.9647 for steady wall time (B/A lower bound 1.0108) and 0.9944 for CPU (B/A lower bound 0.9882). On 7, 67 and 68 the corresponding wall ratios were 1.0019, 1.0063 and 1.0132. This start condition does not guarantee an idle host throughout the batch.
+PDF processes rotated through all six triplet orders or alternated pairs with one discarded round per batch. Steady samples are the mean after omitting the first render of 16 on 4, three on 41 and six elsewhere. Row 41 uses two 12-round blocks, each with a warm-up. The CLI hashes the first render. Row 41 produces different pixels in H and is excluded from parity counts. A/B-only rows are Pion guards.
 
 | Row | Document, page and px | N | A | B min/med/p95 | Δ | A/B, LB, reverse LB | H | H/test, LB | Pixels |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 2 | `vector_paths` p0 @1024 | 31 | 1.1004 | 0.9648/1.0984/1.8178 | -0.18% | 1.0427/0.9588/0.8818 | — | — | A/B |
-| 4 | `path_rendering_16` p0 @256 | 31 | 1.0881 | 0.9702/1.0775/1.1889 | -0.97% | 1.0000/0.9843/0.9844 | 0.7635 | 0.7081/0.6902 | exact |
-| 7 | `integration_coat_of_arms` p0 @256 | 31 | 13.8840 | 12.5508/13.5060/21.6404 | -2.72% | 1.0341/0.9686/0.9058 | 9.2084 | 0.6525/0.6069 | exact |
-| 18 | `fonts_type1_latex` p0 @1024 | 31 | 15.5472 | 13.7486/15.1876/22.9390 | -2.31% | 1.0109/0.9608/0.9401 | 16.0690 | 1.0512/0.9903 | exact |
-| 31 | `stream_jpx_1` p2 @1024 | 31 | 9.7970 | 8.3542/9.7588/17.8474 | -0.39% | 0.9766/0.9163/0.9608 | 10.4569 | 1.0153/0.9362 | exact |
-| 32 | `image_ccit_3` p0 @1024 | 31 | 6.5694 | 6.2592/6.7186/8.9394 | +2.27% | 0.9618/0.9319/1.0075 | 7.5597 | 1.1255/1.0449 | exact |
-| 33 | `pdfjs_ccitt_EndOfBlock_false` p0 @1024 | 31 | 1.4556 | 1.2862/1.4412/1.6170 | -0.99% | 1.0450/0.9932/0.9095 | 1.9383 | 1.3970/1.3462 | exact |
-| 39 | `pdfjs_alphatrans` p0 @1024 | 31 | 2.6016 | 2.4714/2.7226/4.2278 | +4.65% | 0.9955/0.9307/0.9392 | — | — | A/B |
-| 41 | `pattern_shading_type6_2` p0 @1024 | 36 | 439.7652 | 423.6480/447.9615/562.2080 | +1.86% | 0.9660/0.9446/1.0123 | 1413.3816 | 3.0995/2.9514 | diff |
-| 42 | `pattern_tiling_nested` p0 @1024 | 31 | 6.3710 | 5.8844/6.6244/11.1646 | +3.98% | 0.9491/0.8891/0.9871 | 9.0646 | 1.3754/1.2733 | exact |
-| 44 | `corpus_0004641` p43 @1024 | 31 | 75.9674 | 61.7272/84.5922/227.8728 | +11.35% | 1.0076/0.8926/0.8792 | — | — | A/B |
-| 66 | `image_jbig2_2` p2 @1024 | 31 | 22.8512 | 21.6152/23.4538/29.0962 | +2.64% | 0.9939/0.9529/0.9646 | 24.2204 | 1.0380/1.0053 | exact |
-| 67 | `image_jbig2_2` p3 @1024 | 31 | 24.6020 | 22.4290/23.8916/39.2294 | -2.89% | 0.9745/0.9309/0.9804 | 25.7366 | 1.0596/1.0085 | exact |
-| 68 | `image_jbig2_2` p4 @1024 | 31 | 23.0892 | 21.2702/22.5386/51.6034 | -2.38% | 0.9974/0.9419/0.9469 | 24.3470 | 1.0520/0.9973 | exact |
-| 70 | `pdfjs_freeculture` p0 @1024 | 31 | 40.5498 | 34.9728/39.3554/67.0778 | -2.95% | 1.0221/0.9869/0.9448 | — | — | A/B |
+| 2 | `vector_paths` p0 @1024 | 31 | 0.4486 | 0.4200/0.4446/0.5582 | -0.89% | 1.0020/0.9677/0.9639 | — | — | A/B |
+| 4 | `path_rendering_16` p0 @256 | 31 | 0.5637 | 0.5231/0.5433/0.6904 | -3.61% | 1.0634/1.0310/0.9117 | 0.3808 | 0.7211/0.6975 | exact |
+| 7 | `integration_coat_of_arms` p0 @256 | 31 | 8.3300 | 8.0692/8.3106/8.7548 | -0.23% | 1.0128/0.9997/0.9746 | 5.4215 | 0.6602/0.6494 | exact |
+| 18 | `fonts_type1_latex` p0 @1024 | 31 | 8.1882 | 7.3742/8.1540/10.5202 | -0.42% | 0.9989/0.9654/0.9675 | 9.2653 | 1.1338/1.1102 | exact |
+| 31 | `stream_jpx_1` p2 @1024 | 31 | 5.5330 | 5.1558/5.4462/6.5032 | -1.57% | 1.0024/0.9827/0.9780 | 6.0960 | 1.0996/1.0730 | exact |
+| 32 | `image_ccit_3` p0 @1024 | 31 | 3.7668 | 3.6310/3.8216/4.5740 | +1.45% | 0.9894/0.9724/0.9934 | 3.7489 | 0.9734/0.9447 | exact |
+| 33 | `pdfjs_ccitt_EndOfBlock_false` p0 @1024 | 31 | 0.6300 | 0.5904/0.6232/0.7034 | -1.08% | 1.0055/0.9854/0.9747 | 0.8850 | 1.4034/1.3564 | exact |
+| 39 | `pdfjs_alphatrans` p0 @1024 | 31 | 1.3224 | 1.2568/1.3222/1.7446 | -0.02% | 0.9870/0.9613/0.9868 | 2.2756 | 1.7265/1.6468 | exact |
+| 41 | `pattern_shading_type6_2` p0 @1024 | 24 | 469.0475 | 454.7990/491.3737/757.0125 | +4.76% | 0.9789/0.9368/0.9776 | 1697.4805 | 3.7825/3.4042 | diff |
+| 42 | `pattern_tiling_nested` p0 @1024 | 31 | 3.7168 | 3.6196/3.7096/3.8278 | -0.19% | 1.0191/0.9954/0.9584 | 3.7566 | 1.0057/0.9899 | exact |
+| 44 | `corpus_0004641` p43 @1024 | 31 | 33.6386 | 30.5102/33.6786/43.4848 | +0.12% | 1.0178/0.9838/0.9496 | — | — | A/B |
+| 66 | `image_jbig2_2` p2 @1024 | 31 | 13.8392 | 13.5480/13.8272/14.2940 | -0.09% | 1.0072/1.0009/0.9867 | 14.0322 | 1.0239/1.0109 | exact |
+| 67 | `image_jbig2_2` p3 @1024 | 31 | 14.3822 | 13.9922/14.3350/15.7542 | -0.33% | 0.9915/0.9809/0.9978 | 14.4276 | 0.9986/0.9857 | exact |
+| 68 | `image_jbig2_2` p4 @1024 | 31 | 13.6550 | 13.1836/13.4848/14.9544 | -1.25% | 1.0224/1.0036/0.9602 | 14.2735 | 1.0571/1.0343 | exact |
+| 70 | `pdfjs_freeculture` p0 @1024 | 31 | 35.5930 | 34.9890/36.8682/40.6230 | +3.58% | 0.9698/0.9434/1.0032 | — | — | A/B |
 
 Process CPU in ms per invocation, including startup, hashing and copies.
 
 | Row | A | B | A/B, LB, reverse LB | H | H/test, LB |
 | --- | --- | --- | --- | --- | --- |
-| 2 | 34.2350 | 34.3990 | 0.9990/0.9773/0.9792 | — | — |
-| 4 | 21.6230 | 21.1070 | 1.0184/1.0085/0.9724 | 17.2650 | 0.8165/0.8072 |
-| 7 | 85.0810 | 85.2180 | 0.9976/0.9924/0.9972 | 57.6260 | 0.6776/0.6712 |
-| 18 | 120.4850 | 121.3270 | 0.9965/0.9881/0.9952 | 122.8410 | 1.0426/1.0005 |
-| 31 | 85.9830 | 86.9630 | 0.9941/0.9588/0.9702 | 87.3720 | 0.9874/0.9482 |
-| 32 | 60.2350 | 61.2850 | 0.9739/0.9551/1.0070 | 63.9160 | 1.0404/1.0093 |
-| 33 | 32.5870 | 32.3420 | 1.0345/0.9997/0.9342 | 33.5890 | 1.0517/1.0320 |
-| 39 | 40.2740 | 40.4090 | 0.9975/0.9829/0.9878 | — | — |
-| 41 | 1343.1330 | 1364.9240 | 0.9700/0.9520/1.0118 | 4228.1010 | 3.0246/2.9168 |
-| 42 | 71.0000 | 71.6940 | 0.9967/0.9854/0.9920 | 82.1090 | 1.1405/1.1195 |
-| 44 | 416.9870 | 419.5530 | 0.9989/0.9916/0.9938 | — | — |
-| 66 | 168.5640 | 168.0070 | 1.0010/0.9879/0.9859 | 170.6090 | 1.0190/1.0062 |
-| 67 | 175.6100 | 175.1200 | 0.9986/0.9869/0.9896 | 179.3490 | 1.0142/1.0020 |
-| 68 | 166.5840 | 166.0320 | 1.0026/0.9909/0.9857 | 171.5500 | 1.0244/1.0107 |
-| 70 | 284.3100 | 279.9850 | 1.0244/0.9970/0.9501 | — | — |
+| 2 | 19.4100 | 19.3880 | 1.0009/0.9864/0.9845 | — | — |
+| 4 | 11.7160 | 11.3120 | 1.0608/1.0294/0.9147 | 9.6670 | 0.8543/0.8280 |
+| 7 | 55.5980 | 55.4470 | 1.0057/0.9938/0.9826 | 37.6490 | 0.6851/0.6740 |
+| 18 | 71.7820 | 71.7780 | 0.9985/0.9746/0.9775 | 76.5840 | 1.0659/1.0484 |
+| 31 | 53.7700 | 52.6430 | 1.0031/0.9877/0.9817 | 55.1020 | 1.0297/1.0118 |
+| 32 | 36.8930 | 36.7040 | 1.0044/0.9902/0.9816 | 35.1440 | 0.9509/0.9308 |
+| 33 | 18.3780 | 18.2800 | 1.0049/0.9936/0.9839 | 18.2690 | 1.0072/0.9885 |
+| 39 | 22.9570 | 22.7380 | 1.0009/0.9837/0.9819 | 27.1690 | 1.1920/1.1600 |
+| 41 | 1432.8550 | 1512.0980 | 0.9640/0.9315/1.0025 | 5035.6180 | 3.4734/3.3011 |
+| 42 | 42.8270 | 42.7940 | 1.0074/0.9927/0.9781 | 39.6790 | 0.9201/0.9071 |
+| 44 | 236.8360 | 239.9970 | 1.0163/0.9839/0.9526 | — | — |
+| 66 | 105.1010 | 104.9480 | 1.0046/0.9995/0.9905 | 103.4790 | 0.9886/0.9788 |
+| 67 | 108.2530 | 108.7730 | 0.9893/0.9773/0.9986 | 105.3260 | 0.9657/0.9532 |
+| 68 | 104.1410 | 103.8100 | 1.0107/0.9943/0.9735 | 105.6130 | 1.0102/0.9918 |
+| 70 | 253.7940 | 261.6390 | 0.9780/0.9548/0.9982 | — | — |
 
-Sparse processes used 400 frames in each of 31 measured rounds. Long repeats the same 4,097-element path. Curved strokes differ from Vello. Its timing is diagnostic only, with separate digests in the report.
+### Independent checks near parity
+
+We selected 32, 42 and 67 for a follow-up because they had H/B point estimates within 3% of one. A second 63-round triplet run used the same builds, inputs and repeats. We repeated the 31 A/B pairs on 70 after a reverse bound above one. These observations do not replace the first samples.
+
+| Row | Document, page and px | N | A | B min/med/p95 | Δ | A/B, LB, reverse LB | H | H/test, LB | Pixels |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 32 | `image_ccit_3` p0 @1024 | 63 | 4.0146 | 3.7958/4.0902/5.1940 | +1.88% | 0.9945/0.9637/0.9744 | 4.2099 | 1.0121/0.9898 | exact |
+| 42 | `pattern_tiling_nested` p0 @1024 | 63 | 4.0228 | 3.7376/3.9876/5.6098 | -0.88% | 0.9968/0.9767/0.9829 | 5.3658 | 1.2935/1.2674 | exact |
+| 67 | `image_jbig2_2` p3 @1024 | 63 | 15.1736 | 14.6676/15.0270/16.7592 | -0.97% | 0.9983/0.9887/0.9921 | 15.4271 | 1.0256/1.0132 | exact |
+| 70 | `pdfjs_freeculture` p0 @1024 | 31 | 36.6306 | 35.1986/38.7688/55.9506 | +5.84% | 0.9660/0.9317/0.9985 | — | — | A/B |
+
+Process CPU in ms per invocation, including startup, hashing and copies.
+
+| Row | A | B | A/B, LB, reverse LB | H | H/test, LB |
+| --- | --- | --- | --- | --- | --- |
+| 32 | 39.2460 | 40.2490 | 0.9821/0.9604/0.9957 | 39.7060 | 0.9755/0.9608 |
+| 42 | 48.6010 | 47.4110 | 1.0092/0.9928/0.9748 | 52.9760 | 1.0982/1.0800 |
+| 67 | 114.5890 | 113.9340 | 0.9951/0.9857/0.9954 | 114.8650 | 1.0040/0.9940 |
+| 70 | 261.9330 | 273.2170 | 0.9722/0.9424/0.9970 | — | — |
+
+### Sparse strip
+
+Each implementation ran 400 frames per process in two warm-ups and 31 measured rounds with rotating order. The runner checked the SHA-256 of the 65-byte stdout record on each run. One operation is 1/64 frame, except blend (1/128), raster and long (one frame). Long reuses one 4,097-element closed path across frames, including initial admission. It measures reuse, not new geometry each frame. For stroke-curves, a diagnostic copy of the runner required the distinct 015 Vello digest and identical A/B digests. Vello timing for this case is excluded from rankings.
 
 | Mode | A | B | Δ | A/B, LB, reverse LB | V | V/B, LB | B ns/op | MiB A/B/V | A/B stdout SHA prefix |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| fill | 33.0016/37.7055/42.6358 | 33.5425/36.5528/44.1074 | -3.06% | 0.9923/0.9597/0.9746 | 69.3962/75.6708/93.7365 | 2.0726/2.0230 | 1428 | 2.87/2.86/3.60 | 7778fa9fa378 |
-| stroke | 39.6699/44.8030/50.8424 | 40.8153/44.3035/48.6628 | -1.11% | 1.0037/0.9777/0.9705 | 75.7184/79.4078/97.8334 | 1.8124/1.7635 | 1731 | 2.98/2.97/3.68 | 86bbfa6ee36d |
-| clip | 59.4910/71.5711/80.7429 | 61.9087/70.5027/93.7254 | -1.49% | 0.9627/0.9327/1.0063 | 92.6455/107.9797/119.6390 | 1.4487/1.3994 | 2754 | 2.98/3.00/3.60 | 0e8e822a1049 |
-| raster | 17.7156/19.2123/25.4016 | 17.3850/19.9328/28.8585 | +3.75% | 0.9732/0.9407/0.9932 | 31.1662/33.7365/39.6998 | 1.6793/1.6241 | 49832 | 2.85/2.85/3.62 | 0e8e822a1049 |
-| alias | 32.9063/35.6318/43.8585 | 30.7908/36.3619/66.9015 | +2.05% | 0.9449/0.8911/0.9980 | 71.0023/77.0743/99.0444 | 2.0362/1.9161 | 1420 | 2.84/2.86/3.61 | e5a2ba036ea5 |
-| blend | 90.1004/99.7231/179.0142 | 90.4847/98.4445/127.3224 | -1.28% | 1.0616/1.0008/0.8880 | 126.1499/140.7292/195.2247 | 1.4065/1.3267 | 1923 | 3.11/3.10/3.66 | 2178d597144f |
-| cold | 106.4545/118.8091/144.8029 | 100.9807/109.4698/156.2709 | -7.86% | 1.0614/1.0164/0.9022 | 55.4447/65.8909/119.7391 | 0.6040/0.5644 | 4276 | 2.84/2.86/3.59 | 65edbd3c40dc |
-| affine | 131.1720/146.9231/186.3733 | 121.0394/132.0309/188.1070 | -10.14% | 1.0945/1.0379/0.8664 | 71.1367/80.6901/103.6589 | 0.5908/0.5689 | 5157 | 2.98/2.84/3.61 | f7d67d3db637 |
-| long | 177.9423/218.2541/329.4994 | 35.0488/42.9544/59.5226 | -80.32% | 5.0736/4.8239/0.1874 | 120.3158/137.1340/216.3079 | 3.2514/3.0817 | 107386 | 3.33/3.50/3.92 | 19ddbf52854d |
-| stroke-curves (diff) | 19.4690/21.0540/23.2915 | 19.4827/21.2589/23.0798 | +0.97% | 0.9973/0.9722/0.9774 | 89.3684/93.5469/101.6309 | diff | 830 | 2.85/2.87/3.92 | dcb965469a1e |
+| fill | 15.7400/16.8405/21.1510 | 15.8706/17.2034/22.6209 | +2.15% | 0.9774/0.9398/0.9837 | 38.0055/41.0060/46.9059 | 2.3326/2.2749 | 672 | 2.87/2.85/3.64 | 7778fa9fa378 |
+| stroke | 20.5050/21.3309/23.9601 | 20.5708/21.9817/27.3851 | +3.05% | 0.9648/0.9379/1.0076 | 39.5927/42.1625/48.5520 | 1.9004/1.8466 | 859 | 2.96/2.99/3.70 | 86bbfa6ee36d |
+| clip | 30.6920/32.6611/39.0082 | 31.1218/32.3725/43.5637 | -0.88% | 0.9933/0.9609/0.9739 | 51.4643/54.2166/58.6689 | 1.6329/1.5830 | 1265 | 2.95/2.97/3.64 | 0e8e822a1049 |
+| raster | 8.4346/8.8253/10.8480 | 8.5321/8.8422/10.7942 | +0.19% | 0.9959/0.9601/0.9680 | 13.0813/13.9698/15.7598 | 1.5529/1.5070 | 22105 | 2.85/2.87/3.61 | 0e8e822a1049 |
+| alias | 15.8378/16.6800/21.5243 | 15.9198/16.7236/18.6878 | +0.26% | 1.0097/0.9862/0.9673 | 38.0118/40.0847/45.4272 | 2.3842/2.3315 | 653 | 2.87/2.85/3.63 | e5a2ba036ea5 |
+| blend | 43.7953/47.4359/73.3525 | 44.7114/49.8829/60.5264 | +5.16% | 0.9860/0.9438/0.9707 | 69.5462/75.0901/87.2601 | 1.5191/1.4717 | 974 | 3.07/3.09/3.67 | 2178d597144f |
+| cold | 56.6936/58.4755/66.1559 | 52.8194/54.9316/59.8530 | -6.06% | 1.0581/1.0410/0.9298 | 31.9977/33.6934/40.3667 | 0.6120/0.5967 | 2146 | 2.87/2.84/3.58 | 65edbd3c40dc |
+| affine | 66.4669/70.3948/85.0926 | 62.7777/66.4609/74.9931 | -5.59% | 1.0692/1.0394/0.9092 | 37.9399/40.4991/48.4794 | 0.6162/0.6014 | 2596 | 2.99/2.87/3.62 | f7d67d3db637 |
+| long | 101.2432/112.3549/126.7131 | 19.5533/21.4204/26.6065 | -80.94% | 5.1819/5.0085/0.1865 | 72.4663/76.5164/87.8896 | 3.5560/3.4420 | 53551 | 3.36/3.48/3.91 | 19ddbf52854d |
+| stroke-curves (diff) | 18.8357/20.0938/26.1942 | 18.4029/20.2010/25.9756 | +0.53% | 1.0051/0.9800/0.9701 | 86.8951/90.5697/98.7025 | diff | 789 | 2.84/2.87/3.89 | dcb965469a1e |
+
+Independent 31-round repeats used the same builds and frame count on stroke and fill. Neither batch replaces the other.
+
+| Mode | A | B | Δ | A/B, LB, reverse LB | V | V/B, LB |
+| --- | --- | --- | --- | --- | --- | --- |
+| stroke | 21.4064 | 21.5922 | +0.87% | 0.9927/0.9760/0.9904 | 41.0545 | 1.9234/1.8842 |
+| fill | 16.2440 | 16.3651 | +0.75% | 1.0058/0.9802/0.9689 | 38.7056 | 2.3887/2.3447 |
+
+### Row 41 attribution
+
+Five processes with three renders each produced 1,758 SIGPROF samples on A. The top five functions accounted for 1,347 samples (76.62%). All five moved by +736 bytes. Their normalized instructions matched after removing instruction addresses, expressing branch destinations as symbol plus offset and masking package hashes and RIP-relative displacements. This does not establish that layout caused a timing change. The comparison leaves open effects from callers, memory placement and scheduling.
+
+| Symbol | Ticks | Share | A | B | Instructions each |
+| --- | --- | --- | --- | --- | --- |
+| `folio_render.CalcProgram__run` | 784 | 44.6% | 0x1789c0 | 0x178ca0 | 1203 |
+| `folio_render.pow_exp2_parts` | 169 | 9.61% | 0x17df51 | 0x17e231 | 104 |
+| `folio_render.sample_mesh_triangle` | 166 | 9.44% | 0x18c0c0 | 0x18c3a0 | 797 |
+| `folio_render.pow_log2_parts` | 117 | 6.66% | 0x17dc29 | 0x17df09 | 181 |
+| `folio_render.calc_binary` | 111 | 6.31% | 0x178568 | 0x178848 | 309 |
 
 ## Folio rendering 0.1.5 and sparse strip 0.1.4
 
