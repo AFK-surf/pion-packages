@@ -183,7 +183,7 @@ The initial affine batch ran with a B median of 101.75 ms. Later B medians were 
 
 The first affine batch gave C/B lower bounds of 1.0143 wall and 1.0203 CPU. For sensitivity only, combining all 93 pairs after observing the initial signal gives B/C of 0.9881 wall and 0.9915 CPU, with reverse lower bounds of 0.9872 and 0.9873. These pooled figures cannot replace a prespecified comparison. On row 18 the first reverse CPU bound was 0.999978, very close to one. The repeat did not show a clear slowdown. The earlier stroke signal against A remains uncertain despite the new guard passing.
 
-For the additional paths the V/C wall ratio fell from 4.884 at 4,095 points to 0.708 at 4,098. Translating the path each frame gave 0.725. Three competitors gave 0.940. The static-path speedup depends on admission and reuse.
+For the additional paths the V/C wall ratio fell from 4.884 at 4,095 points to 0.708 at 4,098. Translating the path each frame gave 0.722. Three competitors gave 0.940. The static-path speedup depends on admission and reuse.
 
 As a separate stdout check, scripts/bench_compare.py ran one warm-up and five rounds per standard mode. It compared B and C on every mode and included V on the nine matching modes. The 400-frame curved stroke differed from V on 5 of 65,536 pixels, with maximum channel delta 1. B and C matched exactly.
 

@@ -9138,6 +9138,30 @@ tests shared SHA-256 `86b35eb28435ec85dad76a2cfdabe2dba7a8e0fe4c53d50a3ea2e1b6ca
 Eight threads ran 50 rounds each with zero mismatches.
 See the [benchmark guide](packages/font_subset/bench/README.md).
 
+## Folio rendering 0.1.8 and sparse strip 0.1.7
+
+[Paired measurements, cache controls and all 77 PDF checksums](packages/folio/bench/reports/native-render-018.md)
+
+The measured release source is `50830d6baec7a181b85f88dae348dbd31e72d6b8` (C). B is `372ee05c638a69b4dd8dc3c8e471f1c654de2ecf`. A is the older `cb332355` comparison for affine. All Pion binaries use `eddb5a0ea176b6c93850fad48b804008354ca557` in release mode with flate 0.1.11. H is Hayro 0.9 at opt-level 3 and V is Vello CPU 0.3.0 with the u8 pipeline. The host was a Linux x86-64 Ryzen 7 PRO 8845HS.
+
+C led H on 6/11 by estimate and 5/11 by LB95 for the 11 priority pages. C led V on 7/9 by estimate and 7/9 by LB95 for the nine matching standard modes. The curved stroke differs and is listed separately.
+
+- **4** 0.8101 → 0.8259 ms (+0.0159 ms, +1.96%). B/C wall 1.0018× (LB95 0.9535), CPU 1.0077× (LB95 0.9645). H/C wall 0.7367×.
+- **7** 8.6850 → 8.5474 ms (-0.1376 ms, -1.58%). B/C wall 1.0075× (LB95 0.9902), CPU 1.0085× (LB95 0.9945). H/C wall 0.6477×.
+- **cold** 52.4878 → 56.3935 ms (+3.9057 ms, +7.44%). B/C wall 1.0115× (LB95 0.9765), CPU 1.0115× (LB95 0.9765). V/C wall 0.6144×.
+- **affine** 66.0925 → 66.8391 ms (+0.7466 ms, +1.13%). B/C wall 1.0070× (LB95 0.9750), CPU 1.0068× (LB95 0.9748). V/C wall 0.6263×.
+- **affine** 118.9003 → 101.4819 ms (-17.4184 ms, -14.65%). A/C wall 1.1667× (LB95 1.1132), CPU 1.1771× (LB95 1.1408).
+- **long4095** 30.8460 → 30.4468 ms (-0.3993 ms, -1.29%). B/C wall 1.0445× (LB95 0.9908), CPU 1.0539× (LB95 1.0179). V/C wall 3.9846×.
+- **long4098** 177.8584 → 26.7686 ms (-151.0898 ms, -84.95%). B/C wall 6.3875× (LB95 6.0880), CPU 6.4783× (LB95 6.2926). V/C wall 4.3047×.
+- **moving** 179.8227 → 173.9089 ms (-5.9138 ms, -3.29%). B/C wall 1.0489× (LB95 0.9897), CPU 1.0337× (LB95 0.9985). V/C wall 0.7139×.
+- **competing** 311.5125 → 288.0862 ms (-23.4264 ms, -7.52%). B/C wall 1.0537× (LB95 0.9951), CPU 1.0114× (LB95 0.9858). V/C wall 0.9342×.
+
+Reverse LB95 above one against earlier Pion builds occurred in 44 B/C wall 0.9219 (reverse LB95 1.0086). A bound crossing one leaves the direction unresolved.
+
+Across cases, the equal-weight geometric means of paired B/C ratios were 1.0017 wall and 1.0037 CPU on the 11 priority pages, 1.0204 and 1.0202 on nine matching strip modes, and 1.6479 and 1.6345 on four stress cases. The large stress gain is concentrated in long4098. The primary wall medians for page 4, cold and affine increased despite small favorable paired estimates.
+
+The initial guard 44 wall signal did not repeat in two independent 31-pair checks (B/C 1.0303 and 1.0094). The competing CPU signal against Legacy also failed to repeat (Legacy/C 0.9973 and 0.9910). Small costs remain possible. Across separate runs, affine clearly improved over A but did not consistently improve over B. Pages 4 and 7 still trail Hayro. Cold, affine, moving and competing still trail Vello.
+
 ## Folio rendering 0.1.7 and sparse strip 0.1.6
 
 [Measurements, controls and all 77 checksums](packages/folio/bench/reports/native-render-017.md)

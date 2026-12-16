@@ -54,6 +54,14 @@ opacity and clip layers, strokes with dashes, translucent colours, canvases such
 package on native and on Wasm32; the RGBA hashes are compared scene by scene. `golden_test.pion`
 holds a few of those scenes with the Rust hashes.
 
+## 0.1.7
+
+The frame cache admits snapshots by payload size. Up to 128 slots share
+433,152 bytes for path data, strip keys and coverage. A path with more
+than 4,096 elements can now qualify. Reuse still requires a full match.
+The [measurements](../folio/bench/reports/native-render-018.md) include
+moving paths, three competing draws and a run with caching disabled.
+
 ## 0.1.3
 
 Consecutive line segments share one output reservation. Single-row tiles use
