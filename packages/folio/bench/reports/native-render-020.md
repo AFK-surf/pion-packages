@@ -871,3 +871,44 @@ Input IDs follow report 014. B and C agree on full stdout for each case.
 | 75 | 0 | 1024 × 1024 | `2c6e6ae2509f7b2cc2022b802f523663b44245cc8ae4b15179395772f7bcaafd` |
 | 76 | 0 | 1024 × 1024 | `516567b5645bd3a88ddc6f39dc3bbc01b958ded6c5d79004857036212eae9713` |
 | 77 | 0 | 1024 × 512 | `f0b77f5eec4b7f3d86df52936e4853dd733fd8287aa63c364c69a14578a654e4` |
+
+## Follow-up on #18 and #31, 2026-12-16
+
+**The one-frame CPU deficit comes from fixed work in this run.** On #18 Folio spent 4.052 ms more CPU than Hayro for one frame. Its fitted fixed cost was 5.760 ms higher, offset by a 1.709 ms saving per additional frame. On #31 the corresponding differences were +5.905, +7.751 and −1.845 ms. With 20 frames Folio used 28.413 and 29.154 ms less CPU respectively. Both internal warm render wall intervals cross parity. These data establish a process CPU difference, but leave the wall-time ranking open.
+
+This diagnostic used unchanged Folio at `5839904e` with Pion `7174faf9` release and locked Hayro 0.9.0 `oracle-speed` (Rust 1.100.0, O3). Both CLIs used `--px 1024 --timing --pages P --repeat N file.pdf`. Inputs were the manifest-verified `fonts_type1_latex` page 0 and `stream_jpx_1` page 2. Each block ran both engines at N = 1 and 20, alternating engine order each block and reversing repeat order every two blocks. One warmup block was excluded, leaving 31 paired blocks per case. All 128 stdout records per case matched byte for byte across engines and repeat counts. The SHA-256 digests were `75b77378abfb60f99beca22240c7276f1f523431a589e0c453a44d0e30afb7fb` and `b8606d7f65ada92cc1efa2abfa470035303027fe6bbf6dd3e291e9fae84781e3`. The CLIs hash the first image and check the outcome on repeats. This does not verify every repeated pixel buffer.
+
+The shared Ryzen 7 PRO 8845HS ran both engines on logical CPU 6 under `flock /tmp/pion-packages-bench.lock`. Load averages (1/5/15 min) rose from 39.69/41.02/36.36 to 42.14/41.26/36.60 on #18 and from 43.17/41.49/36.70 to 44.24/41.94/37.00 on #31. The lock cannot exclude unrelated work.
+
+For each block, slope = (T20 − T1) / 19 and fixed = T1 − slope. CPU is wait4 user + system, wall is monotonic time from fork through wait. Slope includes rendering, copying, loop overhead and diagnostic output. Fixed includes launch, input and image hashing, open, first-frame work above steady cost and exit. The two-point fit assumes linear repeat cost and cannot distinguish those individual CPU contributions. Internal rows use the CLI elapsed timers. Render1 and open come from N = 1. Warm and copy average iterations 1–19 at N = 20. Rest subtracts open, render and output copy from T1 wall, leaving input copy, hashing, startup, scheduling and other overhead. Opening by itself was slightly faster for Folio. A useful next measurement would time hashing and process setup separately.
+
+Times are arithmetic means in ms. Differences use paired t intervals, ratios use paired log-t intervals and a one-sided lower bound (30 df). Positive differences favor Hayro. Ratios above 1 favor Folio. Scheduling produced nonpositive fitted wall components in #31, so those rows retain every difference and omit the undefined log ratio.
+
+| Case | Clock and component | Folio | Hayro | Folio − Hayro [95% CI] | Hayro/Folio [95% CI] LB95 |
+|---|---|---:|---:|---:|---:|
+| 18 | cpu T1 | 46.846 | 42.794 | +4.052 [+3.012, +5.091] | 0.9135 [0.8921, 0.9355] 0.8957 |
+| 18 | cpu T20 | 335.691 | 364.105 | -28.413 [-38.049, -18.777] | 1.0870 [1.0584, 1.1163] 1.0632 |
+| 18 | cpu slope | 15.202 | 16.911 | -1.709 [-2.230, -1.188] | 1.1155 [1.0809, 1.1511] 1.0867 |
+| 18 | cpu fixed | 31.644 | 25.883 | +5.760 [+4.466, +7.055] | 0.8162 [0.7783, 0.8558] 0.7846 |
+| 18 | wall T1 | 65.734 | 61.426 | +4.308 [-4.674, +13.290] | 0.9446 [0.8530, 1.0461] 0.8678 |
+| 18 | wall T20 | 466.540 | 484.809 | -18.269 [-70.723, +34.185] | 1.0573 [0.9574, 1.1677] 0.9735 |
+| 18 | wall slope | 21.095 | 22.283 | -1.188 [-3.945, +1.568] | 1.0752 [0.9550, 1.2105] 0.9743 |
+| 18 | wall fixed | 44.639 | 39.143 | +5.496 [-4.100, +15.093] | 0.7984 [0.5973, 1.0672] 0.6273 |
+| 18 | internal render1 | 23.657 | 26.781 | -3.124 [-7.538, +1.290] | 1.1371 [0.9837, 1.3145] 1.0081 |
+| 18 | internal warm | 19.721 | 20.567 | -0.846 [-3.018, +1.325] | 1.0646 [0.9644, 1.1751] 0.9807 |
+| 18 | internal copy | 0.819 | 0.467 | +0.352 [+0.070, +0.633] | 0.6971 [0.5656, 0.8592] 0.5860 |
+| 18 | internal open | 0.089 | 0.103 | -0.014 [-0.026, -0.002] | 1.1316 [1.0334, 1.2391] 1.0493 |
+| 18 | internal rest | 39.220 | 31.747 | +7.473 [+1.289, +13.656] | 0.8258 [0.7461, 0.9141] 0.7590 |
+| 31 | cpu T1 | 39.528 | 33.622 | +5.905 [+5.245, +6.566] | 0.8513 [0.8378, 0.8651] 0.8401 |
+| 31 | cpu T20 | 225.823 | 254.977 | -29.154 [-32.541, -25.767] | 1.1294 [1.1132, 1.1458] 1.1159 |
+| 31 | cpu slope | 9.805 | 11.650 | -1.845 [-2.015, -1.675] | 1.1886 [1.1694, 1.2082] 1.1726 |
+| 31 | cpu fixed | 29.723 | 21.972 | +7.751 [+7.092, +8.410] | 0.7395 [0.7235, 0.7558] 0.7262 |
+| 31 | wall T1 | 68.821 | 54.261 | +14.559 [-10.571, +39.689] | 0.8512 [0.6764, 1.0713] 0.7032 |
+| 31 | wall T20 | 388.578 | 358.586 | +29.992 [-44.920, +104.904] | 0.9746 [0.8315, 1.1424] 0.8541 |
+| 31 | wall slope | 16.829 | 16.017 | +0.812 [-3.478, +5.102] | — |
+| 31 | wall fixed | 51.991 | 38.244 | +13.747 [-13.409, +40.903] | — |
+| 31 | internal render1 | 20.264 | 21.318 | -1.053 [-10.958, +8.851] | 1.0360 [0.7985, 1.3440] 0.8344 |
+| 31 | internal warm | 15.382 | 14.156 | +1.226 [-1.668, +4.121] | 0.9681 [0.8319, 1.1266] 0.8535 |
+| 31 | internal copy | 0.619 | 0.427 | +0.192 [-0.001, +0.385] | 0.7025 [0.5577, 0.8849] 0.5799 |
+| 31 | internal open | 0.112 | 0.125 | -0.013 [-0.020, -0.006] | 1.1205 [1.0595, 1.1850] 1.0696 |
+| 31 | internal rest | 46.526 | 31.173 | +15.352 [-1.301, +32.006] | 0.7615 [0.6084, 0.9532] 0.6319 |
