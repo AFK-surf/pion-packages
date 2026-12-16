@@ -8260,6 +8260,70 @@ tests shared SHA-256 `86b35eb28435ec85dad76a2cfdabe2dba7a8e0fe4c53d50a3ea2e1b6ca
 Eight threads ran 50 rounds each with zero mismatches.
 See the [benchmark guide](packages/font_subset/bench/README.md).
 
+## Folio rendering and sparse strip 0.1.2
+
+Linux x86-64, AMD Ryzen 7 PRO 8845HS, logical CPU 7 under a shared benchmark lock.
+Both native Pion builds used `1c9c44f7` in release mode. Before is `ac5b45f5`.
+The machine was shared. Small differences can reflect scheduling and clock variation.
+Ratios divide medians. LB95 is the one-sided 95% lower bound on the geometric
+mean of paired ratios, using Student's t on log ratios as in `aa_stats.py`.
+
+### Sparse strip controls
+
+Run `ROUNDS_PER_SAMPLE=400 SAMPLES=21 packages/sparse_strip/bench/run_bench.sh BASELINE_WORKTREE RESULT_DIR`
+under the lock and CPU affinity. The same driver runs on both Pion versions.
+Each sample renders 400 frames, including setup and final RGBA hashing in process wall time.
+After two warmups, `bench_compare.py` interleaves 21 samples and checks stdout SHA-256.
+All Pion pairs match. Native Vello CPU 0.3.0 differs by 1 LSB at 5 of 65,536 pixels on
+stroke-curves, so that row compares Pion versions only.
+
+- Cold constructs 64 distinct cubic paths per frame, changing the starting point on every draw.
+- Affine changes scale every frame for all 64 translated paths.
+- Long fills one closed 4,096-point zigzag per frame, beyond the 16-command reuse limit.
+- The other workloads use repeated frames. Raster renders a prepared scene.
+
+| Workload | Before ms | Now ms | Time change | Before/now LB95 | Vello ms | Vello/now | Vello/now LB95 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fill | 30.911 | 30.857 | -0.2% | 0.979 | 64.228 | 2.081× | 2.072 |
+| stroke | 38.358 | 39.367 | +2.6% | 0.951 | 68.932 | 1.751× | 1.735 |
+| clip | 41.693 | 39.379 | -5.6% | 1.012 | 63.597 | 1.615× | 1.576 |
+| raster | 10.127 | 10.502 | +3.7% | 0.906 | 17.182 | 1.636× | 1.542 |
+| stroke-curves | 25.113 | 23.594 | -6.0% | 0.946 | — | diff | — |
+| alias | 21.780 | 21.757 | -0.1% | 0.949 | 50.616 | 2.326× | 2.167 |
+| blend | 51.635 | 50.785 | -1.6% | 0.970 | 80.636 | 1.588× | 1.489 |
+| cold | 64.907 | 62.440 | -3.8% | 1.031 | 36.075 | 0.578× | 0.572 |
+| affine | 79.836 | 76.323 | -4.4% | 1.024 | 43.244 | 0.567× | 0.559 |
+| long | 197.361 | 168.898 | -14.4% | 1.055 | 106.415 | 0.630× | 0.592 |
+
+Pion trails Vello on all three new controls. Repeated short shapes benefit
+from retained masks. Those timings do not predict throughput on changing geometry.
+
+### Folio and Hayro 0.9.0
+
+The exact set requires the same input, page, geometry, logical dimensions, RGBA SHA-256
+and status. Only these rows count as wins (Hayro / Pion ≥ 1). The final column
+gives faster timings among differing outputs for diagnosis only.
+
+| Set | Exact wins before | Exact wins now | Exact LB95 > 1 | Diff faster now (diagnostic) |
+|---|---:|---:|---:|---:|
+| W4 | 30/34 (88.2%) | 32/34 (94.1%) | 29/34 (85.3%) | 9/12 (75.0%) |
+| Expanded | 47/54 (87.0%) | 52/54 (96.3%) | 49/54 (90.7%) | 18/23 (78.3%) |
+
+Six of the eight exact losses in the [previous study](packages/folio/bench/reports/native-render-011.md)
+now reach parity by median time. This is a comparison with the historical loss list.
+The before column above uses fresh measurements on this host. Row 31 is close
+to parity (1.010× with LB95 0.973). The four scanned JBIG2 pages each have
+LB95 above one. They use the template 0 context loop. Its packed MQ state
+removes a dependent load on non-adapting pixels. Rows with white lookahead
+can decode 32 white pixels together. In the 184 upstream JBIG2 cases,
+183 match byte for byte (401,109 bytes) and one malformed input meets the tolerance rule.
+All 77 Pion outputs match the prior build. The remaining exact losses are rows 4, 7.
+On Free Culture page 0 the Pion median fell from 81.239 to 65.123 ms
+(−19.8%). Hayro rendered different pixels in 33.567 ms. This row stays
+outside the win count.
+
+[All timings, paired bounds and method](packages/folio/bench/reports/native-render-012.md)
+
 ## Folio rendering and sparse strip 0.1.1
 
 Linux x86-64, AMD Ryzen 7 PRO 8845HS, logical CPU 7 under a shared benchmark lock.

@@ -200,7 +200,7 @@ pionc add <package-name>
 | [`jpeg`](packages/jpeg) | `0.1.1` | 纯 Pion ITU-T T.81 JPEG：解码 8-bit 基线 / 扩展顺序 / 渐进式 Huffman DCT（交错与逐分量扫描、重启标记、AVI1 缩写表、Adobe APP14，PDF `ColorTransform` 语义，供 Folio 使用）；`0.1.0` 新增 Annex K 基线编码器 `encode_rgba` / `encode_rgb`（JFIF 1.01、YCbCr 4:4:4、libjpeg 质量缩放默认 90、Annex K.3 Huffman 表），与 Invar 编码器逐字节一致；尺寸与 `Int64` 缓冲长度校验、DC / AC 类别钳位，不可信输入零 `panic`，零依赖、零模块级可变状态、无 `World` | 解码：[zune-jpeg](https://github.com/etemesi254/zune-image) `0.5.15` 全量夹具；编码：Invar `pixels/jpeg.pion` 344 例 4 模式逐字节对拍 + Pillow（libjpeg-turbo 3.2.0）全量解码 | 33 / 33 | ✅ `wasm_smoke` | [编码 0.28–0.30×（vs Rust `jpeg-encoder 0.7.1` 4:4:4，体积相差 ≤ 0.3%，共享 Linux x86_64）](BENCHMARKS.md#jpeg-v010-encoder) | `pionc add jpeg --registry https://github.com/AFK-surf/pion-packages.git` |
 | [`jpeg2000`](packages/jpeg2000) | `0.1.1` | 纯 Pion JPEG 2000（J2K 码流与 JP2）解码：MQ 与 raw 编码通道、EBCOT 包组装、5/3 可逆与 9/7 不可逆小波（与 Wasm32 规范 f32 逐位一致）、RCT / ICT、JP2 分量 / 调色板 / 颜色映射与降分辨率 `decode_at_resolution`，零依赖、无 `World`，可在 `spawn` 工作线程内独立解码（`.pionsig` 零 `@pion-mut-global`） | [hayro-jpeg2000](https://crates.io/crates/hayro-jpeg2000) `0.5.0` (Rust, MIT/Apache-2.0)，`hayro-v0.9.0` 208 流 + 16 设置 224 例逐字节对拍 | 22 / 22 | ✅ `wasm_smoke` · 8 线程 `thread_smoke` | [2048×1536 有损 9/7 1.44× · 无损 5/3 0.73×（vs Rust wasm32；无损 0.52× vs Rust native）](BENCHMARKS.md#folio-image-decoders-ccitt--jbig2--jpeg2000-v010) | `pionc add jpeg2000 --registry https://github.com/AFK-surf/pion-packages.git` |
 | [`ccitt`](packages/ccitt) | `0.1.1` | 纯 Pion CCITT Group 3（1-D / 混合 2-D）与 Group 4（MMR）传真解码，PDF `CCITTFaxDecode` 全部参数、`decode_with_recovery` / `decode_with_pdf_recovery`（`DamagedRowsBeforeError`）与 Group 4 完整前缀，分配前按 `Limits` 拒绝像素炸弹，零依赖、无 `World`，`.pionsig` 零 `@pion-mut-global` | [hayro-ccitt](https://github.com/LaurenzV/hayro/tree/3f3825c3e50bb41ed6ec6c3f4b6007978bd13def/hayro-ccitt) `0.5.0` (Rust, MIT/Apache-2.0)，55 个上游测试全量移植 | 74 / 74 | ✅ `wasm_smoke` · 8 线程 `thread_smoke` | [`codes_g4.bin` × 200 0.66× Rust（SHA-256 一致）](BENCHMARKS.md#folio-image-decoders-ccitt--jbig2--jpeg2000-v010) | `pionc add ccitt --registry https://github.com/AFK-surf/pion-packages.git` |
-| [`jbig2`](packages/jbig2) | `0.1.1` | 纯 Pion ITU-T T.88 JBIG2 二值图解码：MQ / Huffman / MMR、通用与细化区域、符号字典、文本、图案字典与半色调、顺序与随机访问组织、PDF 嵌入流与 `JBIG2Globals`，`Limits` 约束位图、符号数与符号像素，依赖 `ccitt`，无 `World` | [hayro-jbig2](https://github.com/LaurenzV/hayro/tree/3f3825c3e50bb41ed6ec6c3f4b6007978bd13def/hayro-jbig2) `0.4.0` (Rust, MIT/Apache-2.0)，184 例上游夹具对拍（183 例逐字节一致、1 例解码容差、0 失败） | 211 / 211 | ✅ `wasm_smoke` · 8 线程 `thread_smoke` | [`huffman_many_symbols` 0.96× Rust（SHA-256 一致）](BENCHMARKS.md#folio-image-decoders-ccitt--jbig2--jpeg2000-v010) | `pionc add jbig2 --registry https://github.com/AFK-surf/pion-packages.git` |
+| [`jbig2`](packages/jbig2) | `0.1.2` | 纯 Pion ITU-T T.88 JBIG2 二值图解码：MQ / Huffman / MMR、通用与细化区域、符号字典、文本、图案字典与半色调、顺序与随机访问组织、PDF 嵌入流与 `JBIG2Globals`，`Limits` 约束位图、符号数与符号像素，依赖 `ccitt`，无 `World` | [hayro-jbig2](https://github.com/LaurenzV/hayro/tree/3f3825c3e50bb41ed6ec6c3f4b6007978bd13def/hayro-jbig2) `0.4.0` (Rust, MIT/Apache-2.0)，184 例上游夹具对拍（183 例逐字节一致、1 例解码容差、0 失败） | 213 / 213 | ✅ `wasm_smoke` · 8 线程 `thread_smoke` | [`huffman_many_symbols` 0.96× Rust（SHA-256 一致）](BENCHMARKS.md#folio-image-decoders-ccitt--jbig2--jpeg2000-v010) | `pionc add jbig2 --registry https://github.com/AFK-surf/pion-packages.git` |
 | [`adb_proto`](packages/adb_proto) | `0.1.0` | 纯 Pion Sans-IO ADB 协议：24 字节包头编解码与流式解码器、CNXN / AUTH / STLS 握手与 delayed_ack 窗口、多客户端共享一条设备连接的流复用（ID 重写、`reverse:` 路由、会话断开只关自己的流）、Shell v2 与 Sync v1/v2 帧、Android 11+ 无线配对（BoringSSL SPAKE2 / edwards25519 + AES-128-GCM） | [`tarigo/libadb`](https://github.com/tarigo/libadb) `0.7.0` (Rust, MIT)；线格式对照 AOSP `adb` | 229 / 229 | ✅ `wasm_smoke` | [包编解码 0.95× · Shell v2 0.96× · 流复用路由 1.08×（逐帧新分配 64 B 负载时 0.73×）（vs Rust libadb，Linux x86_64）](BENCHMARKS.md#adb_proto) | `pionc add adb_proto --registry https://github.com/AFK-surf/pion-packages.git` |
 
 全仓 118 个包合计 **7,353 / 7,353** 单测通过。
@@ -554,17 +554,19 @@ Wave 10 发布验证在 `AFK-surf/pion@c375cee` 上完成：`sh scripts/verify.s
 
 | 包 | 版本 | 用途 |
 | --- | --- | --- |
-| [`sparse_strip`](packages/sparse_strip) | `0.1.1` | 抗锯齿路径填充、描边、裁剪和稀疏条带光栅化 |
-| [`folio_cmaps`](packages/folio_cmaps) | `0.1.1` | PDF 预定义 Adobe CMap 数据，BSD-3-Clause |
-| [`folio_std14`](packages/folio_std14) | `0.1.1` | 标准 14 字体的 Foxit CFF 替代字形程序，BSD-3-Clause |
-| [`folio_render`](packages/folio_render) | `0.1.1` | 光栅化 PDF 页面、字形、图像和渐变 |
-| [`folio`](packages/folio) | `0.1.1` | 打开 PDF、查询页面、提取文本和渲染 |
+| [`sparse_strip`](packages/sparse_strip) | `0.1.2` | 抗锯齿路径填充、描边、裁剪和稀疏条带光栅化 |
+| [`folio_cmaps`](packages/folio_cmaps) | `0.1.2` | PDF 预定义 Adobe CMap 数据，BSD-3-Clause |
+| [`folio_std14`](packages/folio_std14) | `0.1.2` | 标准 14 字体的 Foxit CFF 替代字形程序，BSD-3-Clause |
+| [`folio_render`](packages/folio_render) | `0.1.2` | 光栅化 PDF 页面、字形、图像和渐变 |
+| [`folio`](packages/folio) | `0.1.2` | 打开 PDF、查询页面、提取文本和渲染 |
 | [`folio_syntax`](packages/folio_syntax) | `0.1.1` | PDF 对象、交叉引用修复、过滤器和解密 |
-| [`folio_font`](packages/folio_font) | `0.1.2` | PDF 字体、编码和字形轮廓 |
-| [`folio_interpret`](packages/folio_interpret) | `0.1.2` | PDF 内容流解释和图形设备事件 |
-| [`folio_text`](packages/folio_text) | `0.1.3` | PDF 文本、阅读顺序、字形坐标和选区 |
+| [`folio_font`](packages/folio_font) | `0.1.3` | PDF 字体、编码和字形轮廓 |
+| [`folio_interpret`](packages/folio_interpret) | `0.1.3` | PDF 内容流解释和图形设备事件 |
+| [`folio_text`](packages/folio_text) | `0.1.4` | PDF 文本、阅读顺序、字形坐标和选区 |
 
-基准见 [Folio 并发安全复测](BENCHMARKS.md#folio-send-benchmarks)。
+渲染对照见 [77 项逐页测量](packages/folio/bench/reports/native-render-012.md) 和 [冷帧、逐帧变换与长路径](BENCHMARKS.md#sparse-strip-controls)。仅几何和 RGBA SHA-256 均相同的页面计入胜率。
+
+并发基准见 [Folio 并发安全复测](BENCHMARKS.md#folio-send-benchmarks)。
 
 ## License
 

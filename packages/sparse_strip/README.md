@@ -54,6 +54,13 @@ opacity and clip layers, strokes with dashes, translucent colours, canvases such
 package on native and on Wasm32; the RGBA hashes are compared scene by scene. `golden_test.pion`
 holds a few of those scenes with the Rust hashes.
 
+## 0.1.2
+
+Cubic subdivision sums estimates as it writes them and avoids evaluating unused
+tail positions. Tiling checks row boundaries directly. Clip intersections handle
+fully opaque and transparent pairs of columns together. The [benchmark controls](../../BENCHMARKS.md#sparse-strip-controls)
+exercise fresh geometry, a changing affine transform and a 4,096-point path.
+
 ## 0.1.1
 
 Repeated frames can reuse up to 128 small path masks after `reset`. Each slot compares the path contents,

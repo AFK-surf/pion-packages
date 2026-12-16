@@ -16,6 +16,14 @@ CARGO_TARGET_DIR=/tmp/jbig2-oracle cargo build --release --manifest-path package
 python3 packages/jbig2/bench/compare.py /path/to/hayro/hayro-jbig2/tests/streams /tmp/pion-jbig2 /tmp/jbig2-oracle/release/jbig2-bench
 ```
 
+## 0.1.2
+
+MQ contexts carry the probability estimate, transitions and most probable symbol
+in one word. The nominal template 0 loop decodes 32 white pixels together only
+when both prior rows, the label and the interval guarantee that no state changes.
+The [rendering report](../folio/bench/reports/native-render-012.md) covers four scanned pages.
+The standalone upstream comparison still has 183 exact cases and one tolerance check.
+
 ## 0.1.1 performance
 
 Symbol Huffman tables keep IDs grouped by code length. Unused codes

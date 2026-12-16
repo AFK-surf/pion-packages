@@ -4,6 +4,12 @@ The facade of Folio, a pure Pion PDF engine: `open`, `page_info`, `render`, `pag
 
 **Status:** opens plain and encrypted documents, renders pages (vector content, images, shadings, patterns, transparency and text, including Type 3 fonts) with the pixels of hayro 0.9.0 built for wasm32, and extracts page text. Registered in [the package index](../../index/folio.toml).
 
+## 0.1.2
+
+The renderer processes RGB masks and image filters in blocks and the JBIG2
+decoder packs probability transitions into each context. The [77-scenario comparison](bench/reports/native-render-012.md)
+separates exact-output wins from timings for different pixels.
+
 ## 0.1.1
 
 Ships with the Folio rendering update to keep shared path dependencies on one revision.

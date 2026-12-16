@@ -22,6 +22,13 @@ is reported as `text-font-program`. The frozen-corpus page and intermediate imag
 reproduced with
 [`w2_review.py`](../folio/bench/w2_review.py).
 
+## 0.1.2
+
+The ICC conversion loop uses packed RGB reads and writes with a separate
+last-pixel path. Mask processing groups eight transparent or opaque pixels.
+Nonnegative horizontal RGB filters with an exact Q15 sum accumulate red and
+blue in separate lanes of one integer. See the [per-page rendering measurements](../folio/bench/reports/native-render-012.md).
+
 ## 0.1.1
 
 The renderer checks eight-output Hermite windows for uniform grayscale input and reuses exact RGB
