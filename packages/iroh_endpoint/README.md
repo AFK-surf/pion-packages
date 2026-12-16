@@ -186,6 +186,14 @@ with addresses of at most 255 bytes, QUIC-observed addresses (4) and paths a dia
 QUIC bounds paths, connection IDs per path and NAT traversal addresses itself. Malformed input of any kind is counted and dropped,
 never a panic. No top-level state is mutable: every value is `Send` (`thread_smoke`).
 
+## Multipath batch handling (0.3.7)
+
+Requires `quic` 0.3.14 or later. Stable data batches skip primary path
+queries. Status changes, validation, abandonment and time-dependent
+failover still trigger path checks. Pending path opens and scheduled
+NAT traversal keep their previous deadlines.
+See the [batch and immediate driver results](BENCHMARKS.md#iroh_endpoint-v037).
+
 ## QUIC output reuse (0.3.6)
 
 This release requires `quic` 0.3.13 or later. Batched receives, flushes and
@@ -222,7 +230,7 @@ and now gives that buffer to QUIC for in-place decryption. Custom transports kee
 
 ## Tests
 
-111 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
+113 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
 
 - `key_test.pion`: public keys, X25519 scalars, Montgomery forms and signatures of three seeds
   produced by `ed25519-dalek` 2.2; the `iroh::tls::name` snapshot and round trip; refused names,

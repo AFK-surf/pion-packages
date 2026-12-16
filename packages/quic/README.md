@@ -305,6 +305,18 @@ results are in [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v032) (0.3.2: the same
 noq-proto; multipath adds no measurable cost to single-path connections) and
 [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v030).
 
+## Changes in 0.3.14
+
+`OutputBatch.path_dirty` tells the consumer when to recheck the primary
+path for the flat event array. It stays true while selection depends on
+time after repeated PTOs. Process server `endpoint` events independently.
+`clear()` resets the flag. Use `OutputBatch::new()` to initialize a batch.
+
+A first short header can reuse the destination CID matched during routing.
+Held and coalesced packets still check the wire bytes. A standalone 1-RTT
+packet goes straight to the output queue.
+See the [transport measurements](BENCHMARKS.md#quic-v0314).
+
 ## Changes in 0.3.13
 
 Packet protection borrows immutable engine fields. Wiping a key clears the

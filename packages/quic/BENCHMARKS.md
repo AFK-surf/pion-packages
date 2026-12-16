@@ -1,3 +1,63 @@
+# QUIC v0.3.14
+
+A is `22414992` and B combines quic 0.3.14 with iroh_endpoint 0.3.7.
+Both used Pion `4dead7c2` in release mode on one 12-vCPU Linux x86-64
+Xeon. The driver used `scripts/bench_compare.py` with one warmup and
+nine rounds, alternating A/B and B/A before the reference in each round.
+All stdout SHA-256 hashes matched. The tables give hash prefixes.
+Rust uses noq-proto 1.7.0, fat LTO and one codegen unit.
+Bulk sends 64 MiB with a UDP payload limit of 1200 or 1452 bytes.
+Datagram echoes 50,000 messages of 1000 bytes. Handshake counts full
+connections including close. Go 1.24.6 with quic-go v0.54.1 supplies
+the varint reference (four million encode/decode pairs) and Go AES
+supplies the packet reference (200,000 seal/open pairs, 1191 bytes
+counted once per pair). Other workloads use Rust.
+
+Times are median / minimum / p95 in ms. Δ compares B with A.
+Ref/B divides median times. Rates are MB/s except for handshakes
+and varints (ns/op). Peak RSS is in MB.
+
+| Workload | A ms | B ms | Δ ms (%) | Ref ms | Ref/B | Rate A/B/Ref | RSS A/B/Ref | SHA-256 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| bulk_1200 | 176.436 / 170.269 / 181.090 | 174.653 / 168.391 / 178.001 | -1.783 (-1.01%) | 174.335 / 172.170 / 179.606 | 0.99818× | 380.36 / 384.24 / 384.94 | 17.40 / 17.42 / 18.24 | `4948d6ade60d` |
+| bulk_1452 | 162.678 / 161.208 / 164.442 | 160.690 / 157.368 / 166.854 | -1.988 (-1.22%) | 156.113 / 153.512 / 158.667 | 0.97151× | 412.53 / 417.63 / 429.87 | 15.34 / 15.34 / 17.90 | `4948d6ade60d` |
+| datagram | 204.533 / 202.460 / 208.925 | 202.126 / 200.551 / 204.602 | -2.407 (-1.18%) | 241.407 / 240.033 / 242.878 | 1.19434× | 488.92 / 494.74 / 414.24 | 3.28 / 3.28 / 4.19 | `346feefa2d03` |
+| handshake_1000 | 521.975 / 519.812 / 527.139 | 518.760 / 516.408 / 521.949 | -3.214 (-0.62%) | 632.934 / 629.806 / 635.973 | 1.22009× | 521974.60 / 518760.50 / 632934.17 | 2.88 / 2.88 / 4.33 | `70a320c5bdaf` |
+| handshake_200 | 106.896 / 105.921 / 109.866 | 106.059 / 105.514 / 108.900 | -0.837 (-0.78%) | 129.699 / 128.751 / 131.079 | 1.22289× | 534480.38 / 530297.15 / 648493.19 | 2.88 / 2.88 / 4.19 | `36753db7b421` |
+| packets | 454.505 / 451.506 / 457.649 | 452.691 / 450.120 / 457.091 | -1.814 (-0.40%) | 296.053 / 295.199 / 298.486 | 0.65398× | 524.09 / 526.19 / 804.59 | 2.49 / 2.49 / 8.25 | `0b1d9d2dbc9e` |
+| varint | 204.310 / 203.582 / 205.069 | 200.145 / 198.908 / 202.131 | -4.165 (-2.04%) | 123.927 / 123.141 / 125.737 | 0.61918× | 51.08 / 50.04 / 30.98 | 16.91 / 16.91 / 17.56 | `1e6a535c2e93` |
+
+All seven median times fell. Both bulk transfers still took longer than Rust.
+Go remained ahead on packet protection and varints. The varint loop
+does not exercise the changed connection code.
+
+The paired ratios below use the median, minimum and p95 of nine
+individual ratios. Wins count rounds in which B finished before A.
+
+| Workload | Wins | Paired A/B | Paired Ref/B |
+|---|---:|---:|---:|
+| bulk_1200 | 7/9 | 1.00748 [0.97456, 1.03573] | 1.01266 [0.96931, 1.04922] |
+| bulk_1452 | 6/9 | 1.01286 [0.96887, 1.03688] | 0.98134 [0.92450, 0.98960] |
+| datagram | 7/9 | 1.01755 [0.99682, 1.03350] | 1.19336 [1.17717, 1.20310] |
+| handshake_1000 | 8/9 | 1.00563 [0.99825, 1.01795] | 1.21919 [1.20715, 1.22748] |
+| handshake_200 | 7/9 | 1.00805 [0.96866, 1.03145] | 1.22289 [1.16808, 1.23584] |
+| packets | 8/9 | 1.00330 [0.99008, 1.01028] | 0.65402 [0.64888, 0.65799] |
+| varint | 9/9 | 1.02009 [1.00759, 1.02827] | 0.61909 [0.60987, 0.62848] |
+
+Separate release builds with profiling enabled ran each case once in
+mode 2 and once in mode 4. Counts cover the entire process. RC sums
+increments and decrements. All stdout hashes matched the timing runs.
+
+| Workload | Allocations A → B (Δ) | Managed bytes A → B (Δ) | RC A → B (Δ) |
+|---|---:|---:|---:|
+|bulk_1200|474926 → 474926 (+0, +0.00%)|28806624 → 28806624 (+0, +0.00%)|6447477 → 5863449 (-584028, -9.06%)|
+|bulk_1452|390942 → 390942 (+0, +0.00%)|23621296 → 23621296 (+0, +0.00%)|5314965 → 4833337 (-481628, -9.06%)|
+|datagram|671240 → 671240 (+0, +0.00%)|32482624 → 32482624 (+0, +0.00%)|9444959 → 8454271 (-990688, -10.49%)|
+|handshake_1000|2080139 → 2080139 (+0, +0.00%)|154974264 → 154974264 (+0, +0.00%)|6496190 → 6440190 (-56000, -0.86%)|
+|handshake_200|416139 → 416139 (+0, +0.00%)|31006256 → 31006256 (+0, +0.00%)|1299390 → 1288190 (-11200, -0.86%)|
+|packets|2400063 → 2400063 (+0, +0.00%)|126404688 → 126404688 (+0, +0.00%)|6000094 → 6000094 (+0, +0.00%)|
+|varint|29 → 29 (+0, +0.00%)|1560 → 1560 (+0, +0.00%)|24 → 24 (+0, +0.00%)|
+
 # QUIC v0.3.13
 
 A is `bb612e91` (quic 0.3.12 and iroh_endpoint 0.3.5). B uses quic 0.3.13
