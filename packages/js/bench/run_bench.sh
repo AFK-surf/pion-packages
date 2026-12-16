@@ -98,6 +98,26 @@ for (let i = 0; i < 400000; i++) {
 "closure_bit400k=" + out;
 EOF
 
+# 5. Slice 3: Global RegExp replace on 20,000-tag HTML string
+cat > "$TMP_DIR/regex_html_replace.js" << 'EOF'
+const html = "<p>hello</p>".repeat(20000);
+const out = html.replace(/<p>/g, "<div>").replace(/<\/p>/g, "</div>");
+"regex_html=" + out.length;
+EOF
+
+# 6. Slice 3: O(1) Map 40,000 inserts + 40,000 lookups
+cat > "$TMP_DIR/map_40k.js" << 'EOF'
+const m = new Map();
+for (let i = 0; i < 40000; i++) {
+  m.set("k" + i, i);
+}
+let sum = 0;
+for (let i = 0; i < 40000; i++) {
+  sum += m.get("k" + i);
+}
+"map40k=" + m.size + ":" + sum;
+EOF
+
 echo "==> Building Pion Native benchmark (--release)"
 "$PIONC" build --release -o "$TMP_DIR/pion_js_bench" "$REPO_ROOT/packages/js/bench/pion_js"
 
@@ -139,3 +159,21 @@ python3 "$REPO_ROOT/scripts/bench_compare.py" \
   --baseline quickjs_ng \
   --impl "pion=$TMP_DIR/pion_js_bench $TMP_DIR/closure_bitwise.js" \
   --impl "quickjs_ng=$TMP_DIR/c_qjs_bench $TMP_DIR/closure_bitwise.js"
+
+echo ""
+echo "=== 5. RegExp Global Replace on HTML (20,000 tags x 2) ==="
+python3 "$REPO_ROOT/scripts/bench_compare.py" \
+  --title "js regex_html_replace: 20,000 tags x 2" \
+  --warmup 1 --rounds 5 \
+  --baseline quickjs_ng \
+  --impl "pion=$TMP_DIR/pion_js_bench $TMP_DIR/regex_html_replace.js" \
+  --impl "quickjs_ng=$TMP_DIR/c_qjs_bench $TMP_DIR/regex_html_replace.js"
+
+echo ""
+echo "=== 6. Map Insert + Lookup (40,000 keys) ==="
+python3 "$REPO_ROOT/scripts/bench_compare.py" \
+  --title "js map_40k: 40,000 insert + lookup" \
+  --warmup 1 --rounds 5 \
+  --baseline quickjs_ng \
+  --impl "pion=$TMP_DIR/pion_js_bench $TMP_DIR/map_40k.js" \
+  --impl "quickjs_ng=$TMP_DIR/c_qjs_bench $TMP_DIR/map_40k.js"
