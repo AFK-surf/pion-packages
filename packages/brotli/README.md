@@ -1,11 +1,11 @@
-# `brotli` (`v0.1.5`)
+# `brotli` (`v0.1.6`)
 
 Pure Pion implementation of the **Brotli (RFC 7932)** decompressor with zero external dependencies, zero `extern "C"`, and no `World` requirement.
 
 ## Features
 
 - Complete RFC 7932 decoding: empty streams, uncompressed meta-blocks, metadata meta-blocks, multi-meta-block streams, canonical simple & complex prefix codes, context modeling with RLE + MTF, distance ring buffer, and the full 122,784-byte static dictionary with all 121 transforms.
-- High-performance pure Pion hot path: 64-bit bit buffer with checked word reloads, compact single-tree roots and flattened 2-level canonical prefix-code LUTs with branchless single-symbol encoding (zero inner-loop RC), precomputed 704-entry command insert/copy LUTs, split single-tree/multi-tree `Int`-returning hot loops, fresh single-meta-block `Bytes` allocation (zero final copy), reusable `CodeScratch` storing only nonzero code lengths in symbol order, module-level cached static dictionary & `FixedArray[Int]` context LUT, in-place dictionary transforms, and bulk LZ77 copies that double the initialized span on overlap.
+- High-performance pure Pion hot path: 64-bit bit buffer with checked word reloads, compact single-tree roots and flattened 2-level canonical prefix-code LUTs with branchless single-symbol encoding (zero inner-loop RC), precomputed 704-entry packed command LUT, split single-tree/multi-tree `Int`-returning hot loops, fresh single-meta-block `Bytes` allocation (zero final copy), reusable `CodeScratch` storing only nonzero code lengths in symbol order, module-level cached static dictionary & `ImmArray[Int]` context LUT, in-place dictionary transforms, and bulk LZ77 copies that double the initialized span on overlap.
 - Strict security & compliance checks: `DecodeLimits` (`max_output_bytes`, `max_window_bits`) enforced before allocation and writes to defeat decompression bombs; strict rejection of non-zero padding bits, trailing garbage bytes, duplicate simple prefix symbols, `insert`/`copy`/dictionary overruns, and non-canonical `MLEN`/`MSKIPLEN`.
 
 ### `DecodeLimits` Semantics & Platform Notes
@@ -61,43 +61,50 @@ pionc run --target wasm32 --release packages/brotli/wasm_smoke
 
 ## Head-to-head benchmarks
 
-Pion `1c9c44f7` and Rust `brotli 7.0.0` used release builds. The C harness used `-O3` and system `libbrotlidec 1.1.0`. Both runs used Linux x86_64 on a Ryzen 7 PRO 8845HS. The baseline is `ac5b45f5`. Install the Brotli CLI, development headers and pkg-config, then run
+Version 0.1.6 packs both length bases, bit widths, the distance context and the copy mask into one 64-bit command lookup. It updates the command table offset only at block switches and counts code lengths during parsing. With existing history, unsplit blocks with direct lookup tables can decode short commands from one word. The general loop resumes at the first unsupported command.
+
+Each process decodes the input ten times, including startup, input and a final FNV digest. The baseline is 0.1.5 at `bc3160e4`. On Linux x86_64 (Ryzen 7 PRO 8845HS, CPU 11), Pion `1c9c44f7` and Rust `brotli 7.0.0` used release builds. The C driver used `-O3` with system `libbrotlidec 1.1.0`. After one warmup, the three implementations rotated every round with matching stdout SHA-256 throughout. Web and Small used 101 rounds, the synthetic WOFF2 payload 301 and the separate command probe 31.
+
+Install the Brotli CLI, development headers and pkg-config. To repeat the main workloads with 301 rounds each, run
 
 ```sh
-ROUNDS=51 flock ~/.cache/shelf/.bench-cpu.lock taskset -c 11 sh packages/brotli/bench/run_bench.sh
+ROUNDS=301 flock ~/.cache/shelf/.bench-cpu.lock taskset -c 11 sh packages/brotli/bench/run_bench.sh
 ```
 
-The script prints its temporary directory. Set `OUT_DIR` to a fresh directory to keep the JSON there. Each run used one warmup and 51 strictly interleaved rounds with identical stdout SHA-256. Each process decodes a 2 MiB web corpus, a 1 MiB synthetic font payload or 512 packets ten times. Timings include process startup, input and the final FNV digest. Pion sizes the first output from its block header. Rust and C grow output buffers as needed.
+For the command probe, use the same three benchmark binaries with `decode hp_cmds.br 10` on the stream from `audit/hotpath_gen.py`. The audit driver uses a different iteration count.
 
-Version 0.1.5 parses unsplit headers in one read, builds compact tables for short codes, reloads the next 64-bit word at command boundaries in multi-tree blocks and loads context history only on insertion. All mutable scratch space belongs to one decode call.
-
-Changes compare 0.1.5 with 0.1.4. Speedups divide the reference median by the 0.1.5 median within each run. LB95 is the one-sided 95% lower confidence bound for the median paired ratio (exact binomial sign method on same-round ratios). Shared CPU load varied during the runs. Pion beats Rust on all three workloads. Web reaches 1.224× C. WOFF2 reaches 0.950× C. Small reaches 0.737× C.
-
-For small packets the median per-run peak RSS fell from 1.91 to 1.88 MiB. The maximum rose from 2.03 to 3.71 MiB, with two of 51 new runs over 3 MiB. In a separate Linux probe (100 processes per version, 20 batch iterations per process, one `smaps_rollup` sample 12 ms after launch), all three samples over 3 MiB had a 2 MiB anonymous huge page. One was on 0.1.4 and two on 0.1.5. Without huge pages, the median sample was 1,964 KiB on both versions.
+Changes compare Pion 0.1.6 with 0.1.5 in separate runs on a shared CPU. Ratios divide the reference median by the new Pion median in the same run. LB95 is the one-sided 95% lower bound for the geometric mean of paired ratios. For each round take the log of reference time divided by Pion time, subtract the Student t critical value times the standard error from the sample mean, then exponentiate. Small remains slower than C. Its median per-process peak RSS was 2044 KiB on 0.1.5 and 2040 KiB on 0.1.6. The table reports maxima.
 
 | Workload | Total | Median Δ | MB/s Δ | Peak RSS Δ | vs Rust (LB95) | vs C (LB95) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Web q6 | 20 MiB | -25.3% | +33.9% | -1.3% | 1.565× (1.464×) | 1.224× (1.165×) |
-| WOFF2 q11 | 10 MiB | -6.2% | +6.6% | +0.2% | 1.153× (1.150×) | 0.950× (0.921×) |
-| Small q5 | 5,120 pkts | -17.5% | +21.2% | +82.9% | 2.030× (1.985×) | 0.737× (0.699×) |
+| Web q6 | 20 MiB | -5.6% | +5.9% | -0.1% | 1.705× (1.620×) | 1.355× (1.282×) |
+| WOFF2 q11 | 10 MiB | +1.6% | -1.6% | +0.1% | 1.278× (1.239×) | 1.038× (1.023×) |
+| Small q5 | 5,120 pkts | -8.1% | +8.8% | -0.2% | 2.222× (2.152×) | 0.770× (0.743×) |
+| `hp_cmds` | 12.54 MB | -32.4% | +47.8% | +0.6% | 1.082× (1.018×) | 0.663× (0.620×) |
 
 | Workload | Pion version | Decoder | Median ms | Min ms | P95 ms | MB/s | Peak RSS MiB |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Web q6 | 0.1.4 | Pion | 25.040 | 17.048 | 40.597 | 837.54 | 5.93 |
-| Web q6 | 0.1.4 | Rust | 38.995 | 26.009 | 61.000 | 537.80 | 9.56 |
-| Web q6 | 0.1.4 | C | 29.940 | 20.211 | 43.186 | 700.45 | 8.92 |
-| Web q6 | 0.1.5 | Pion | 18.703 | 13.124 | 25.792 | 1121.30 | 5.86 |
-| Web q6 | 0.1.5 | Rust | 29.269 | 20.790 | 35.024 | 716.50 | 9.52 |
-| Web q6 | 0.1.5 | C | 22.900 | 16.983 | 29.447 | 915.78 | 8.92 |
-| WOFF2 q11 | 0.1.4 | Pion | 23.040 | 15.015 | 35.030 | 455.11 | 3.97 |
-| WOFF2 q11 | 0.1.4 | Rust | 24.729 | 17.853 | 31.744 | 424.03 | 6.44 |
-| WOFF2 q11 | 0.1.4 | C | 19.857 | 14.922 | 26.935 | 528.08 | 5.97 |
-| WOFF2 q11 | 0.1.5 | Pion | 21.611 | 16.091 | 28.453 | 485.21 | 3.98 |
-| WOFF2 q11 | 0.1.5 | Rust | 24.912 | 20.052 | 34.776 | 420.91 | 6.43 |
-| WOFF2 q11 | 0.1.5 | C | 20.533 | 14.235 | 25.924 | 510.68 | 5.98 |
-| Small q5 | 0.1.4 | Pion | 26.435 | 21.954 | 34.775 | 102.99 | 2.03 |
-| Small q5 | 0.1.4 | Rust | 45.022 | 37.100 | 59.925 | 60.47 | 2.48 |
-| Small q5 | 0.1.4 | C | 16.457 | 13.973 | 22.018 | 165.43 | 2.08 |
-| Small q5 | 0.1.5 | Pion | 21.817 | 18.704 | 29.827 | 124.79 | 3.71 |
-| Small q5 | 0.1.5 | Rust | 44.282 | 37.355 | 60.737 | 61.48 | 2.48 |
-| Small q5 | 0.1.5 | C | 16.082 | 13.764 | 21.355 | 169.29 | 2.08 |
+| Web q6 | 0.1.5 | Pion | 20.462 | 17.779 | 25.964 | 1024.89 | 5.97 |
+| Web q6 | 0.1.5 | Rust | 34.558 | 26.972 | 38.297 | 606.85 | 9.72 |
+| Web q6 | 0.1.5 | C | 28.002 | 21.108 | 30.606 | 748.93 | 9.22 |
+| Web q6 | 0.1.6 | Pion | 19.325 | 17.376 | 24.684 | 1085.20 | 5.97 |
+| Web q6 | 0.1.6 | Rust | 32.945 | 27.954 | 39.163 | 636.56 | 9.66 |
+| Web q6 | 0.1.6 | C | 26.182 | 21.628 | 30.706 | 800.99 | 9.00 |
+| WOFF2 q11 | 0.1.5 | Pion | 21.827 | 17.924 | 26.515 | 480.40 | 4.07 |
+| WOFF2 q11 | 0.1.5 | Rust | 26.329 | 21.931 | 30.223 | 398.27 | 6.48 |
+| WOFF2 q11 | 0.1.5 | C | 21.259 | 18.146 | 23.200 | 493.24 | 5.96 |
+| WOFF2 q11 | 0.1.6 | Pion | 22.177 | 14.750 | 39.650 | 472.83 | 4.07 |
+| WOFF2 q11 | 0.1.6 | Rust | 28.336 | 21.595 | 47.092 | 370.06 | 6.48 |
+| WOFF2 q11 | 0.1.6 | C | 23.016 | 17.027 | 40.023 | 455.58 | 5.96 |
+| Small q5 | 0.1.5 | Pion | 29.310 | 26.761 | 34.380 | 92.89 | 2.10 |
+| Small q5 | 0.1.5 | Rust | 60.628 | 56.446 | 77.799 | 44.91 | 2.51 |
+| Small q5 | 0.1.5 | C | 20.851 | 19.671 | 28.244 | 130.57 | 2.10 |
+| Small q5 | 0.1.6 | Pion | 26.944 | 20.486 | 35.583 | 101.04 | 2.09 |
+| Small q5 | 0.1.6 | Rust | 59.867 | 55.114 | 74.592 | 45.48 | 2.46 |
+| Small q5 | 0.1.6 | C | 20.756 | 19.136 | 25.531 | 131.17 | 2.10 |
+| `hp_cmds` | 0.1.5 | Pion | 140.573 | 128.065 | 153.490 | 89.21 | 9.89 |
+| `hp_cmds` | 0.1.5 | Rust | 100.846 | 91.632 | 115.485 | 124.36 | 9.18 |
+| `hp_cmds` | 0.1.5 | C | 61.776 | 56.905 | 68.377 | 203.01 | 9.39 |
+| `hp_cmds` | 0.1.6 | Pion | 95.084 | 90.603 | 111.310 | 131.89 | 9.95 |
+| `hp_cmds` | 0.1.6 | Rust | 102.876 | 81.531 | 111.653 | 121.90 | 9.22 |
+| `hp_cmds` | 0.1.6 | C | 63.066 | 55.832 | 67.716 | 198.85 | 9.36 |
