@@ -9039,6 +9039,34 @@ tests shared SHA-256 `86b35eb28435ec85dad76a2cfdabe2dba7a8e0fe4c53d50a3ea2e1b6ca
 Eight threads ran 50 rounds each with zero mismatches.
 See the [benchmark guide](packages/font_subset/bench/README.md).
 
+## Folio rendering 0.1.7 and sparse strip 0.1.6
+
+[Measurements, controls and all 77 checksums](packages/folio/bench/reports/native-render-017.md)
+
+The release source is `d5838631c67e447538b5bb6a8e6d8026dfd30c7a` (Folio 0.1.7 and sparse_strip 0.1.6). A is `cb332355`, B is `3bb26f8b`, C is the release source. The builds use Pion `eddb5a0ea176b6c93850fad48b804008354ca557`, Linux x86-64, Ryzen 7 PRO 8845HS. H is Hayro O3, V is Vello CPU 0.3.0 u8. The PDF comparison covers 11 priority pages with identical output. The separate verification compares 77 complete B and C records.
+
+C led H on 8/11 by point estimate and 7/11 by lower bound. C led V on 7/9 by point estimate and 7/9 by lower bound among nine matching modes. The different curved stroke stays outside that count.
+
+- 4 (B → C) 0.5597 → 0.5381 ms (-3.86%). Paired B/C 1.0369. H/C 0.7696.
+- 7 (B → C) 8.9572 → 8.9104 ms (-0.52%). Paired B/C 1.0066. H/C 0.6595.
+- cold (B → C) 72.4842 → 68.8075 ms (-5.07%). Paired B/C 1.0340. V/C 0.6347.
+- affine (B → C) 101.7463 → 113.0299 ms (+11.09%). Paired B/C 0.9414. V/C 0.5896.
+- long (B → C) 31.9136 → 24.7748 ms (-22.37%). Paired B/C 1.3462. V/C 4.4252.
+- stroke (B → C) 36.6073 → 35.5381 ms (-2.92%). Paired B/C 1.0252. V/C 1.9042.
+- stroke (A → C) 31.3212 → 34.0037 ms (+8.56%). Paired A/C 1.0042.
+- 70 (A → C) 52.2516 → 51.2708 ms (-1.88%). Paired A/C 1.0729.
+- 41 (A → C) 487.1005 → 416.0960 ms (-14.58%). Paired A/C 1.0899.
+- 44 (A → C) 41.2540 → 39.1088 ms (-5.20%). Paired A/C 1.0206.
+
+- Reverse lower bounds above one (guard, both clocks checked) — none.
+- Reverse lower bounds above one (pdf, both clocks checked) — none.
+- Reverse lower bounds above one (strip, both clocks checked) — affine steady, affine cpu.
+- Reverse lower bounds above one (stress, both clocks checked) — none.
+
+The first affine triplets showed a slowdown on both clocks. Two further 31-round checks gave wall B/C of 1.023 and 1.002 and process CPU B/C of 1.021 and 1.010. Neither repeated the slowdown. A small regression remains possible. Cold and affine still trail Vello. Pages 4 and 7 still trail Hayro. Only 4 showed a clear improvement against B on both the original and repeat runs.
+
+All 77 complete Pion records matched. Each of the four native/Wasm32 debug/release configurations passed 774 tests across eight packages. Eight Wasm32 smoke programs passed. Three eight-thread programs reported `wrong=0`. The workspace passed 11,133 tests. Public declarations were unchanged. Library checks found zero World uses or mutable global annotations. Catalog and dependency checks passed. Index verification retained four known warnings.
+
 ## Folio rendering 0.1.6 and sparse strip 0.1.5
 
 [All 77 checksums, profiles, measurements and experiments](packages/folio/bench/reports/native-render-016.md)
