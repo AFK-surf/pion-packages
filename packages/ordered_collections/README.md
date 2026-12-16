@@ -13,7 +13,7 @@ All 14 `LruCache` storage fields are now `priv mut`. All 25 public method signat
 ## Public API
 
 - **`Deque[T]`** uses a power-of-two ring. `push_front`, `push_back`, `pop_front`, `pop_back`, `peek_front`, `peek_back` and zero-based `get` take amortized O(1). Empty pops, empty peeks and out-of-range indices return `None`. Popping clears the slot immediately.
-- **`FifoQueue[T]`** exposes `push`, `pop` and `peek` on the same ring. Push appends at the back. Pop and peek read the front.
+- **`FifoQueue[T]`** exposes `push`, `pop` and `peek` on its own power-of-two ring. Push appends at the back. Pop and peek read the front.
   - Both queues have `new()`, `with_capacity(n)` (rounds up to a power of two, minimum 8), `length()`, `is_empty()`, `clear()`, `each(f)`, stable in-place `retain(pred)` and `to_array()`. Reserving initializes O(capacity) slots. Clear keeps the allocation. Clear, traversal, filtering and snapshots take O(length). Callbacks run front to back and must not mutate the queue.
 - **`BoundedFifoMap[K, V]`** shares the intrusive node pool and hash index with `LruCache`. Key operations use `K : MapKey`. `new(max_entries)` sets a count limit. `unbounded()` leaves eviction to the caller.
   - `put(k, v)` updates in place. `put_last(k, v)` moves an updated entry to the newest position. Both return only the evicted pair, or `None`. A nonpositive limit immediately returns the incoming pair and stores nothing.
@@ -39,14 +39,20 @@ Like `LruCache`, `BoundedFifoMap` uses deterministic 32-bit `MapKey` hashing. Ne
 
 ## Verification
 
-- **Unit & Differential Tests**: 41 / 41 test groups pass (`pionc test --only-pkg packages/ordered_collections`), including wrapped growth, 12,000 mixed deque operations against an array, 50,000 FIFO rotations, weak-reference release, same-key reinsertion, FIFO callback order, stable filtering and slot reuse, colliding FIFO keys, ported Rust `lru` test cases, edge capacities (`cap <= 0`, `cap == 1`), `Int64::MAX` total-weight overflow protection, bucket size saturation and power-of-two stride tests, weight growth self-preservation, 100% hash collision & 5k bucket churn tests, and a 12,000-op randomized differential fuzz test against a naive reference oracle with per-step structural invariant verification.
+- **Unit & Differential Tests**: 45 / 45 test groups pass (`pionc test --only-pkg packages/ordered_collections`), including signed cursor rollover, wrapped growth, nested visits, 12,000 mixed deque operations against an array, 50,000 FIFO rotations, weak-reference release, same-key reinsertion, FIFO callback order, stable filtering and slot reuse, colliding FIFO keys, ported Rust `lru` test cases, edge capacities (`cap <= 0`, `cap == 1`), `Int64::MAX` total-weight overflow protection, bucket size saturation and power-of-two stride tests, weight growth self-preservation, 100% hash collision & 5k bucket churn tests, and a 12,000-op randomized differential fuzz test against a naive reference oracle with per-step structural invariant verification.
 - **4-Mode `wasm_smoke`**: Native debug, Native release, Wasm32 debug (Node + `pion_wasm_rt.mjs`), and Wasm32 release produce byte-identical stdout (`146 B`, `sha256: 3142e38382a6db9a0bc618de5502d852252d4d69b6b1df3b4332fa5eacaa3338`).
 - **Concurrency & Globals**: 0 mutable globals in `.pionsig`; 8-thread `packages/ordered_collections/thread_smoke` passes (`wrong=0`).
-- **ELF DCE Probe**: OrderedMap-only `--release` binary has 0 `LruCache` symbols (`nm`) and `+0 B` `.text` (`17521 B` vs `17521 B`).
+- **ELF DCE Probe**: OrderedMap-only `--release` binary has no `LruCache`, `Deque`, `FifoQueue` or `BoundedFifoMap` symbols. The entire 38,792-byte ELF matches the 0.4.2 build byte for byte.
 
 ## Benchmarks
 
-### FIFO and deque vs Rust
+### FIFO and deque in 0.4.3
+
+Both queues store optional values in a fixed array with wrapping head and tail cursors. They share growth and filtering logic. A full FIFO map reuses the oldest node on a miss and keeps its position in the hash chain if the bucket is unchanged.
+
+In the [51-round comparison](../../BENCHMARKS.md#ordered_collections-043--fifo-deque-and-eviction), FIFO, deque and map CPU speedups over 0.4.2 were 1.054×, 1.072× and 1.753×. The corresponding ratios against Rust were 0.502×, 0.517× and 1.274×.
+
+### FIFO and deque vs Rust (0.4.0)
 
 Run `sh packages/ordered_collections/bench/run_fifo_bench.sh`. Linux x86_64, pinned to one CPU, Pion `1c9c44f7` (ABI v0.44) and Rust 1.100.0, both release builds. Each workload uses one warmup and five interleaved rounds with byte-identical stdout verified by `scripts/bench_compare.py`.
 
@@ -62,7 +68,7 @@ The queue cases push and pop one million integers each with up to 4,096 live ite
 | map | `rust` | 25.793 | 25.458 | 27.920 | 25.79 | 2.32 MiB | 1.00x (baseline) |
 | map | `pion` | 41.611 | 39.486 | 43.680 | 41.61 | 1.73 MiB | 0.62x |
 
-`compact` is a benchmark-only Pion FIFO that copies live slots when the dead prefix reaches half the array. It took 12.8% less median time than the ring FIFO here. The public FIFO uses the deque ring to avoid periodic copies at steady capacity and share one implementation. Rust had lower medians across all three workloads. The Pion implementations used less peak RSS in this run.
+`compact` is a benchmark-only Pion FIFO that copies live slots when the dead prefix reaches half the array. It took 12.8% less median time than the ring FIFO here. The 0.4.0 FIFO used the deque ring to avoid periodic copies at steady capacity and share one implementation. Rust had lower medians across all three workloads. The Pion implementations used less peak RSS in this run.
 
 Verified stdout SHA-256 digests
 
