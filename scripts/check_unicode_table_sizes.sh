@@ -51,26 +51,55 @@ fail=0
 [ "$("$T/bin/norm" "e$(printf '\314\201')")" = "$(printf '\303\251')" ] || { echo "size_probe (unicode_norm) gave a wrong answer"; fail=1; }
 [ "$("$T/bin/props" 131072)" = "Lo" ] || { echo "size_probe (unicode_props) gave a wrong answer"; fail=1; }
 
-syms=$(nm "$T/bin/seg" 2> /dev/null || true)
-printf '%s\n' "$syms" | grep -q 'const_g_blob' || { echo "graphemes-only program: no const_g_blob symbol; did the table names change?"; fail=1; }
-if printf '%s\n' "$syms" | grep -qE 'const_(w|s)_blob'; then
-  echo "graphemes-only program links the word / sentence tables:"
-  printf '%s\n' "$syms" | grep -E 'const_(w|s)_blob'
-  fail=1
-fi
-check_symbols() {
-  symbols=$(nm "$T/bin/$1")
-  if ! printf '%s\n' "$symbols" | grep -q "$2"; then
-    echo "$1: required symbol $2 missing"
-    fail=1
-  fi
-  if printf '%s\n' "$symbols" | grep -E "$3"; then
-    echo "$1: unused table linked"
-    fail=1
-  fi
-}
-check_symbols norm 'const_canonical_decomp_index_blob' 'const_compatibility_'
-check_symbols props 'const_category_id_blob' 'const_(script_(id|by_id)|extensions_)'
+# Direct table reads can discard const_* wrappers. Match complete generated
+# payloads, including the forbidden ones, independently of symbol retention.
+python3 - "$ROOT/packages" "$T/bin" <<'PY' || fail=1
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+
+packages, binaries = map(Path, sys.argv[1:])
+errors = []
+
+def check(probe, package, required, forbidden, legacy):
+    source = packages / ("unicode_" + package) / "src"
+    text = "\n".join(p.read_text() for p in source.glob("*tables.pion"))
+    binary = (binaries / probe).read_bytes()
+    for name in [required, *forbidden]:
+        match = re.search(rf"^let {name} : String = \"((?:\\x[0-9A-Fa-f]{{2}})+)\"$", text, re.M)
+        if match:
+            payload = bytes.fromhex(match[1].replace("\\x", ""))
+        else:
+            array = re.search(rf"^let {name} : ImmArray\[(Int|Script)\] = \[([^]]+)\]", text, re.M)
+            if not array:
+                sys.exit(f"{probe}: cannot read generated table {name}")
+            items = array[2].strip().rstrip(",").split(",")
+            if array[1] == "Int":
+                payload = struct.pack(f"<{len(items)}i", *map(int, items))
+            else:
+                # Native Script values are one-based, pointer-sized enum tags.
+                variants = re.search(r"pub enum Script \{([^}]+)\}", text)[1].split()
+                tags = {"Script::" + v: i for i, v in enumerate(variants, 1)}
+                payload = struct.pack(f"<{len(items)}Q", *(tags[x.strip()] for x in items))
+        if (payload in binary) != (name == required):
+            reason = "required table missing" if name == required else "unused table linked"
+            errors.append(f"{probe}: {reason}: {name}")
+    # Retain the original negative checks for any surviving wrappers.
+    if re.search(legacy, subprocess.check_output(["nm", binaries / probe], text=True)):
+        errors.append(f"{probe}: unused table symbol linked")
+
+check("seg", "segment", "g_blob", ["w_blob", "s_blob"], r"const_(w|s)_blob")
+check("norm", "norm", "canonical_decomp_index_blob",
+      ["compatibility_decomp_index_blob", "compatibility_decomp_pool_blob",
+       "compatibility_info_blob", "compatibility_info_table"], r"const_compatibility_")
+check("props", "props", "category_id_blob",
+      ["script_id_blob", "scripts_by_id", "extensions_offset_blob",
+       "extensions_offset_table", "extensions_pool_blob"], r"const_(script_id|scripts?_by_id|extensions_)")
+if errors:
+    sys.exit("\n".join(errors))
+PY
 hello=$(rodata "$T/bin/hello")
 seg=$(rodata "$T/bin/seg")
 width=$(rodata "$T/bin/width")
