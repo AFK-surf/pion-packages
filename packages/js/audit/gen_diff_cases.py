@@ -251,6 +251,38 @@ def build_cases():
     ]:
         add(stmt)
 
+    # 8. Slice 3: RegExp, TypedArray/ArrayBuffer, Map/Set, Date, dynamic eval/Function
+    for stmt in [
+        "/^hello/i.test('Hello World')",
+        "let r = new RegExp('(\\\\w+)=(\\\\d+)', 'g'); let m1 = r.exec('a=1 b=22'); let m2 = r.exec('a=1 b=22'); m1[1]+':'+m1[2]+'|'+m2[1]+':'+m2[2]+'|'+r.lastIndex",
+        "let m = /(?<y>\\d{4})-(?<m>\\d{2})/.exec('2026-12'); m.groups.y + '/' + m.groups.m + '@' + m.index",
+        "'a1b22c333'.match(/\\d+/g).join(',')",
+        "'hello world'.search(/wor/)",
+        "'a1b2c'.split(/(\\d)/).join('|')",
+        "'a=1, b=22'.replace(/(\\w+)=(\\d+)/g, '$2:$1')",
+        "'item1 item20 item3'.replace(/item(\\d+)/g, (m, num, off) => '[' + (Number(num) * 2) + '@' + off + ']')",
+        "'foo bar foo'.replaceAll(/foo/g, s => s.toUpperCase())",
+        "/abc/gi.toString()",
+        "let buf = new ArrayBuffer(8); let u8 = new Uint8Array(buf); u8[0] = 0x12; u8[1] = 0x34; let u16 = new Uint16Array(buf); u16[0].toString(16) + '|' + u8.byteLength + '|' + ArrayBuffer.isView(u8) + '|' + ArrayBuffer.isView(buf)",
+        "let c = new Uint8ClampedArray([-5, 100, 300]); c[0] + ',' + c[1] + ',' + c[2]",
+        "let i8 = new Int8Array([127, 128, -1]); i8[0] + ',' + i8[1] + ',' + i8[2]",
+        "let f64 = new Float64Array([1.5, 2.25, 3.75]); f64.reduce((a, b) => a + b, 0)",
+        "let a = new Uint8Array([10, 20, 30, 40]); let sub = a.subarray(1, 3); sub[0] = 99; let cp = a.slice(1, 3); cp[0] = 77; a.join(',') + '|' + cp.join(',')",
+        "let dst = new Int32Array(4); dst.set([5, 6], 1); dst.join(',')",
+        "new Uint8Array([3, 1, 4, 2]).sort().join(',')",
+        "let m = new Map([['a', 1], ['b', 2]]); m.set('c', 3).set('a', 10); m.set(NaN, 99); let ks = []; for (let [k, v] of m) ks.push(k + '=' + v); m.size + '|' + m.get(NaN) + '|' + m.has('b') + '|' + m.delete('b') + '|' + m.size + '|' + ks.join(',')",
+        "let s = new Set([1, 2, 2, 3, NaN, NaN]); s.add(4); s.delete(2); let out = []; for (let v of s) out.push(v); s.size + '|' + s.has(NaN) + '|' + out.join(',')",
+        "Date.UTC(2026, 0, 15, 12, 30, 45, 500)",
+        "new Date('2026-12-16T08:09:10.123Z').toISOString()",
+        "let d = new Date('2026-12-16T08:09:10.123Z'); d.getUTCFullYear() + '-' + (d.getUTCMonth() + 1) + '-' + d.getUTCDate() + ' ' + d.getUTCHours() + ':' + d.getUTCMinutes() + ':' + d.getUTCSeconds() + '.' + d.getUTCMilliseconds()",
+        "Date.parse('2023-11-14T22:13:20.000Z')",
+        "eval('1 + 2 * 3')",
+        "eval(42)",
+        "var x = 10; eval('x + 32')",
+        "let add = new Function('a', 'b', 'return a + b'); add(19, 23)",
+    ]:
+        add(stmt)
+
     return cases
 
 
