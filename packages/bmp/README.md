@@ -28,3 +28,6 @@ offsets, invalid channel masks, and RLE literals that cross a row return errors.
 The test corpus includes [image-rs 0.25.10](https://github.com/image-rs/image/tree/v0.25.10/tests/images/bmp)
 BMP files and its packed clipboard DIB. The V4/V5 24-bit fixtures retain the
 headers and two original pixel rows. See the [benchmarks](../../BENCHMARKS.md#bmp-ico-and-image_resize).
+
+Version 0.1.1 swaps red and blue in packed scanlines and expands RLE
+palette entries once per image. Row tails never read into the next row.

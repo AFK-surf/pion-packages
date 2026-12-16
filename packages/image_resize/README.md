@@ -20,3 +20,11 @@ either image and the vertical pass, and 256 MiB for the output and scratch
 buffers. Dimensions and exact source length are validated before allocating.
 
 See the [benchmarks and pixel parity results](../../BENCHMARKS.md#bmp-ico-and-image_resize).
+
+Version 0.1.1 uses image-rs Float coordinates for straight filtering on axes
+shorter than 2²³ pixels at both ends. This can move a nearest sample at an
+exact tie (80 → 133 at x=66 selects 39). The default alpha-aware path keeps
+Double coordinates and selects 40 there. Large axes retain Double precision
+in both modes. Straight filtering caches up to 1 MiB of converted rows within
+the working budget and accumulates channels with portable SIMD. When space
+is tight the scalar path uses one row and the same tap order.

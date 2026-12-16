@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGES = ROOT / "packages"
 
 
-def run(out, compiler, cargo):
+def run(out, compiler, cargo, rounds):
     with tempfile.TemporaryDirectory(prefix="pion-image-bench-") as tmp:
         temp = Path(tmp)
         rust_project = PACKAGES / "bmp/bench/rust/Cargo.toml"
@@ -45,6 +45,8 @@ def run(out, compiler, cargo):
             ("bmp-encode-rgba", "bmp", "rgba", "rgba", rgba, 2400),
             ("ico-decode-dib", "ico", "decode", "decode-ico", ico / "bmp-24bpp-mask.ico", 2400),
             ("ico-decode-png", "ico", "decode", "decode-ico", ico / "png-32bpp-alpha.ico", 2400),
+            ("resize-nearest", "image_resize", "nearest", "nearest", rgba, 800),
+            ("resize-triangle", "image_resize", "triangle", "triangle", rgba, 800),
             ("resize-lanczos3", "image_resize", "lanczos3", "lanczos3", rgba, 800),
             ("resize-catmullrom", "image_resize", "catmullrom", "catmullrom", rgba, 800),
         ]
@@ -56,7 +58,7 @@ def run(out, compiler, cargo):
             result = subprocess.run([
                 sys.executable, ROOT / "scripts/bench_compare.py",
                 "--title", title, "--impl", f"rust=exec {rust_cmd}", "--impl", f"pion=exec {pion_cmd}",
-                "--warmup", "1", "--rounds", "5", "--baseline", "rust",
+                "--warmup", "1", "--rounds", str(rounds), "--baseline", "rust",
                 "--bytes", str(source.stat().st_size * iterations),
                 "--json-out", out / f"{title}.json", "--md-out", out / f"{title}.md",
             ])
@@ -71,6 +73,7 @@ if __name__ == "__main__":
     parser.add_argument("--pionc", default=os.environ.get("PIONC", "pionc"))
     parser.add_argument("--cargo", default="cargo")
     parser.add_argument("out", type=Path)
+    parser.add_argument("--rounds", type=int, default=5)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    run(args.out.resolve(), args.pionc, args.cargo)
+    run(args.out.resolve(), args.pionc, args.cargo, args.rounds)
