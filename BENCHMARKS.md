@@ -1744,6 +1744,18 @@ _SHA-256 verified identical across all implementations and rounds: `9f98f5bc3836
 
 红队：20/20 单测 + 审计 11/11；81/81 RFC 边界差分向量（Pion Native / Wasm32、Go、Rust `miniz_oxide`、CPython `zlib`），100/100 压缩互操作流，24,000 例变异 fuzz 0 崩溃 / 挂起、0 Native vs Wasm32 差异、对 Go / Rust / Python 一致结果 0 分歧。领先项：gzip 解压在 5 个可压缩 / 混合语料上为 Go 的 **1.03–1.09×**；L6 压缩在 `big16` / `json` / `entropy` 上为 `miniz_oxide` 的 **1.04× / 1.15× / 7.96×**；随机数据 L9 为 Go 的 **2.24×**；100,000 个空 gzip member 0.00 s。落后项：gzip 解压为 `miniz_oxide` 的 0.71–0.78×（`entropy` 为 0.33×）；CRC-32 + Adler-32 为 `miniz_oxide` 的 0.40–0.49×、Go 的 0.63–0.72×（Rust `crc32fast` 与 Go 使用 ARMv8 硬件 `CRC32X` 指令，Pion 为标量 Slice-by-16）；可压缩数据 L1 压缩为 `miniz_oxide` 的 0.38–0.48×，L6 为 Go 的 0.26–0.38×。已知限制：所有入口均为一次性 `Bytes -> Bytes`，尚无流式 `Inflater` / `Deflater`，峰值 RSS 随 `O(input + output)` 增长（默认 256 MiB 上限下 1 GiB 炸弹 394.1 MiB RSS）；解码不可信数据时应显式设置较小的 `max_output_bytes`。
 
+#### Flate v0.1.7
+
+The [PDF v0.4.1 comparison](#pdf-v041) also measured the unchanged `packages/flate/bench` mixed 2 MiB corpus with both Pion versions, the same compiler, lock and CPU, two warmups and 31 alternating rounds (load 5.71 → 5.49). Level 6 processes four copies per sample and level 1 processes six. Times are median / min / P95 in ms. Throughput and RSS list 0.1.6 then 0.1.7. Both levels produced byte-identical gzip streams that decoded to the original corpus with GNU gzip.
+
+| Workload | 0.1.6 | 0.1.7 | MB/s | Peak RSS (MiB) | Delta | 0.1.6 / 0.1.7 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `compress6` | 33.819 / 32.650 / 34.624 | 25.924 / 25.477 / 26.295 | 248.05 / 323.59 | 8.93 / 7.02 | -23.3% | **1.30×** |
+| `compress1` | 28.533 / 27.992 / 29.524 | 21.492 / 20.980 / 22.284 | 441.00 / 585.47 | 6.85 / 6.84 | -24.7% | **1.33×** |
+
+- `compress6` stdout SHA-256 `850250c463598a4e3cb0921caaf8ce9dbacace5bc02d22ecfd86408ece64a26e`, gzip SHA-256 `5772e1d82d6e3ee1f80d1a7e21dc190b07c7fa0377288c89f6e13ceec2fb1d18`.
+- `compress1` stdout SHA-256 `943acce11c58562b66393947fe05cdfe42a23eb9d80f41dc8f13028a133158c1`, gzip SHA-256 `459f62a7bdd71c97a322685b073c107f4e5b41bff3a95cdf6a377ebcf2bee00e`.
+
 ### decimal
 
 参考实现：Rust [`rust_decimal`](https://github.com/paupino/rust-decimal) `=1.37.2`（`--release`，`rustc 1.100.0`）。`--warmup 1 --rounds 5`，标准负载 `sh packages/decimal/bench/run_bench.sh`，对抗负载 `sh packages/decimal/audit/run_audit.sh`。详见 [`packages/decimal/README.md`](packages/decimal/README.md)。
@@ -2447,6 +2459,41 @@ Linux x86-64, Pion `d73fd5ede158` (pinned by CI), qpdf 12.2.0, Poppler 25.03.0, 
 | TrueType (`unicode.ttf`) | 2,312 | 4,405 |
 | Name-keyed CFF1 (`unicode.otf`) | 2,503 | 3,518 |
 | CID-keyed CFF1 (`cid.otf`) | 2,007 | 2,990 |
+
+#### PDF v0.4.1
+
+Linux x86-64, AMD Ryzen 7 PRO 8845HS, CI Pion `1c9c44f7`, native release. The same drivers compare PDF 0.4.0 with flate 0.1.6 at `7076e01b`, PDF 0.4.1 with flate 0.1.7, and Rust `pdf-writer 0.12.1` with `flate2 1.1.11` (rust_backend). All three use the same page contents. The timed image cases include generation of ten 800×600 RGBA inputs and process 14.4 MB of RGB. File writes and validation run outside the samples.
+
+`scripts/bench_compare.py` ran under `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 3` with two warmups and 31 interleaved rounds. The first report sample was noisy (8.338 ms versus Rust 6.942 ms, 0.83×). A longer run with five warmups and 151 rounds gave 6.035 versus 6.563 ms (1.09×). The report row includes all 182 samples per implementation. One-minute load averages before and after the PDF runs were 6.38 → 5.71 and 4.62 → 4.49.
+
+Times are median / min / P95 in ms. Rates (µs/page for the report, MB/s for images) and peak RSS follow the column order 0.4.0 / 0.4.1 / Rust. The delta measures median latency against 0.4.0.
+
+| Workload | 0.4.0 | 0.4.1 | Rust | Rates | Peak RSS (MiB) | Delta | Rust / 0.4.1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `report100` | 9.002 / 8.482 / 14.224 | 6.091 / 5.554 / 9.075 | 6.606 / 6.030 / 9.680 | 90.02 / 60.91 / 66.06 | 5.41 / 5.45 / 3.03 | -32.3% | **1.08×** |
+| `images_flate` | 84.526 / 82.599 / 99.109 | 71.714 / 70.199 / 78.208 | 91.085 / 89.440 / 95.095 | 170.36 / 200.80 / 158.09 | 26.25 / 26.23 / 23.37 | -15.2% | **1.27×** |
+| `images_rle` | 51.020 / 49.454 / 56.761 | 40.979 / 39.177 / 44.764 | 45.424 / 43.304 / 49.804 | 282.24 / 351.40 / 317.01 | 46.07 / 39.91 / 35.41 | -19.7% | **1.11×** |
+
+The report reuses DEFLATE scratch space across pages. In a separate `--profile=alloc,rc` run this reduced cumulative backing allocations from 73.02 MB to 2.17 MB. The one-shot image encoder releases compressed streams as it copies them into the output. RLE peak RSS fell by 6.16 MiB but remains 4.50 MiB above Rust.
+
+All three implementations emitted identical benchmark summaries. The two Pion versions also emitted identical PDF files. Rust uses a different PDF serialization. Both writers passed `lopdf 0.35.0` page counts and `qpdf 12.2.0 --check`.
+
+| Workload | Stdout SHA-256 | Pion bytes | Pion PDF SHA-256 |
+| --- | --- | ---: | --- |
+| `report100` | `7d94df94115001e969984e9db0d70326bb24f34637864b595207d2e4e1fec0e2` | 94,831 | `f8681583f6a70609bb8ba4cc6b0fccea35eb47ba6516a75718d6abf9aee387e9` |
+| `images_flate` | `74c5342fa6c81381a630877cea23629417c1f156fe97416fa51be3ec1fe74408` | 853,334 | `e24c118195e722d3d3e70abc0a1be8384c8e0259014ecaff543de59d8f330f25` |
+| `images_rle` | `ad0fbe7e187bcafec5da4aad3cf54f686d0a595c7adbe8b804ae9c4b98dddd04` | 11,062,260 | `202d4e6a4e8073388d49e6142e4e5b77c78947269aa611ff70f5ef4d25d6bf71` |
+
+The 100-page CIDFont runs used the three checked-in fixtures and the text from `verify_cidfont.py` with two warmups and 31 interleaved rounds. Rates are µs/page. All six PDFs and the six corresponding glyph-run fixtures matched 0.4.0 byte for byte. Poppler and FontTools checks covered text, glyph placement and outlines.
+
+| Fixture and mode | 0.4.0 | 0.4.1 | Rates | Peak RSS (MiB) | Delta | 0.4.0 / 0.4.1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `unicode.ttf-subset` | 6.121 / 4.357 / 6.805 | 3.050 / 2.830 / 4.036 | 61.21 / 30.50 | 3.11 / 3.07 | -50.2% | **2.01×** |
+| `unicode.ttf-full` | 6.561 / 4.499 / 7.204 | 4.115 / 3.038 / 5.124 | 65.61 / 41.15 | 3.09 / 4.84 | -37.3% | **1.59×** |
+| `unicode.otf-subset` | 4.792 / 4.379 / 7.103 | 3.115 / 2.842 / 4.054 | 47.92 / 31.15 | 5.01 / 3.10 | -35.0% | **1.54×** |
+| `unicode.otf-full` | 5.192 / 4.488 / 7.184 | 4.010 / 2.996 / 4.453 | 51.92 / 40.10 | 3.15 / 3.07 | -22.8% | **1.29×** |
+| `cid.otf-subset` | 4.797 / 4.445 / 7.096 | 3.165 / 2.927 / 4.263 | 47.97 / 31.65 | 4.77 / 4.76 | -34.0% | **1.52×** |
+| `cid.otf-full` | 6.284 / 4.424 / 7.394 | 4.174 / 2.893 / 4.760 | 62.84 / 41.74 | 3.15 / 4.90 | -33.6% | **1.51×** |
 
 ### fts
 
