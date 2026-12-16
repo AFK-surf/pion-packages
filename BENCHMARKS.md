@@ -7782,68 +7782,63 @@ Linux x86_64，AMD Ryzen 7 PRO 8845HS，Pion `4dead7c2`，Rust 1.100.1。三个 
 
 ## font_subset
 
-Linux x86-64, AMD Ryzen 7 PRO 8845HS. Native release builds use Pion
-`974cc451558060e28affaa6d83adeececbb50a2f` and Rust `subsetter` 0.2.6
-with its static-font build. Each scenario uses one warmup and five timed rounds
-with interleaved implementations. The TTF and Name-keyed CFF1 process 25
-subsets per round. The CID-keyed CFF1 processes five. Each program reads the
-font once per round. Throughput uses source size multiplied by iterations.
+Linux x86-64, AMD Ryzen 7 PRO 8845HS. Both Pion versions used native release
+builds with compiler `1c9c44f7d3a92360c327e982129c0a49d164cedf`. The 0.2.0
+baseline was built from `a00238af`. We pinned all processes to CPU 3 under
+one exclusive benchmark lock. Load averages went from 7.20 / 11.31 / 12.69
+to 7.22 / 11.05 / 12.57. Each input had one warmup followed by 45 interleaved
+rounds for static fonts and nine for CFF2. Each round rotated the old Pion,
+new Pion and reference implementations through `scripts/bench_compare.py`.
 
-| Input (size, requested GIDs) | Implementation | Median / min / P95 (ms) | Input MB/s | Peak RSS (MiB) | Output size (retained) | Pion / Rust throughput |
+Each process read the font once, subset the same requested GIDs with cmap
+disabled, and reported advances and side bearings from the result. Timing
+includes startup, input, serialization and reporting. Throughput counts input
+bytes times subsets per round. The ratio divides the reference median by
+the Pion median. Rust used static `subsetter` 0.2.6. Its variation feature
+produces static TrueType, so variable CFF2 uses FontTools 4.69.1 on Python
+3.13.5 to preserve variation data.
+
+| Input (size, GIDs, subsets/round) | Implementation | Median / min / P95 (ms) | Input MB/s | Peak RSS (MiB) | Output (bytes) | vs reference |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Noto Sans Regular TTF (512.67 KB, 98) | Pion | 4.904 / 4.386 / 6.440 | 2613.58 | 2.76 | 19.76 KB (3.85%) | 1.01× |
-| | Rust | 4.939 / 4.522 / 5.450 | 2595.31 | 3.50 | 19.89 KB (3.88%) | |
-| Nimbus Sans Regular Name-keyed CFF1 (82.26 KB, 98) | Pion | 5.455 / 5.012 / 6.193 | 377.04 | 2.10 | 15.30 KB (18.60%) | 1.09× |
-| | Rust | 5.921 / 5.653 / 6.121 | 347.32 | 3.17 | 8.04 KB (9.78%) | |
-| Noto Sans CJK JP Regular CID-keyed CFF1 (16.47 MB, 102) | Pion | 14.870 / 14.584 / 17.803 | 5537.10 | 21.64 | 44.39 KB (0.27%) | 0.76× |
-| | Rust | 11.372 / 10.380 / 16.001 | 7240.44 | 19.61 | 11.26 KB (0.07%) | |
+| Noto Sans Regular TTF (512.67 KB, 98, 25) | Pion 0.2.0 | 5.170 / 3.949 / 5.944 | 2478.93 | 3.02 | 19,756 | 1.00× |
+|  | Pion 0.2.1 | 4.665 / 3.645 / 6.166 | 2747.30 | 4.79 | 19,756 | 1.11× |
+|  | Rust | 5.159 / 3.979 / 6.316 | 2484.24 | 3.56 | 19,888 | — |
+| Nimbus Sans Regular Name-keyed CFF1 (82.26 KB, 98, 25) | Pion 0.2.0 | 6.075 / 4.529 / 7.353 | 338.55 | 4.14 | 15,300 | 1.12× |
+|  | Pion 0.2.1 | 5.592 / 4.051 / 7.054 | 367.78 | 4.00 | 15,280 | 1.22× |
+|  | Rust | 6.811 / 5.949 / 9.529 | 301.94 | 3.32 | 8,044 | — |
+| Noto Sans CJK JP Regular CID-keyed CFF1 (16.47 MB, 102, 5) | Pion 0.2.0 | 15.578 / 14.744 / 21.515 | 5285.60 | 21.59 | 44,388 | 0.70× |
+|  | Pion 0.2.1 | 9.345 / 8.923 / 12.692 | 8810.72 | 21.10 | 21,688 | 1.16× |
+|  | Rust | 10.829 / 10.023 / 15.037 | 7603.30 | 19.63 | 11,264 | — |
+| Source Serif 4 Variable Roman CFF2 (1.88 MB, 98, 3) | Pion 0.2.0 | 6.921 / 5.001 / 10.256 | 816.65 | 4.27 | 85,124 | 210.77× |
+|  | Pion 0.2.1 | 6.615 / 4.967 / 9.291 | 854.54 | 6.07 | 85,124 | 220.54× |
+|  | FontTools | 1458.816 / 1291.559 / 1841.599 | 3.87 | 58.82 | 80,908 | — |
 
-Pion retained 33.12 KB more CJK output data, including stable subroutine
-slots and the source CID namespace. Reading the input CFF table in place cut
-Pion's CJK median from 43.786 ms to 14.870 ms and peak RSS from 34.55 to
-21.64 MiB. All three post-change comparisons produced identical canonical
-advance and side-bearing reports across implementations and rounds, in table
-order.
+CJK median time fell by 6.233 ms (40.0%). The CFF1 writer tracks live
+subroutines per INDEX, emits empty interior slots, and trims trailing slots
+within the same Type 2 bias band. This saved 22,700 bytes (51.1%) while
+keeping call operands and CIDs stable. The output remains 10,424 bytes
+larger than Rust's. All INDEX offsets are still checked. SFNT checksum
+adjustment reuses each aligned table sum. TTF and CFF2 peak RSS rose by
+1.77 and 1.80 MiB respectively. Their median RSS was 2.83 → 2.84 MiB
+and 4.09 → 4.18 MiB.
 
-- TTF stdout SHA-256 `1a45be89fa4de30e1408989f57540405023dc1a8a2a6393fc0d92b6091eb6f10`
-- Name-keyed stdout SHA-256 `cd8682be50f2cff25734a0294df3b39991ac47cd0886ccdeed8d8a18c877793c`
-- CID-keyed stdout SHA-256 `8f8e25b2d5c50711ba7dd732e7630ca1949ecee2b86995ddb11cd7b00f241699`
+SHA-256 matched across implementations and rounds for every metrics report.
+Output fonts differ in retained tables and subroutine slots. The CJK input
+was TTC face 0 saved as a standalone SFNT with timestamps retained.
 
-Source SHA-256 values were `89c3c497f618fdaa0b2d1e98fef93582f28c71debd2c4a8cdf41f190ced2909d`
-(Noto Sans), `7c25be4d78155523080ab85b10277150657ff7dabbcad7037bdd536c9b6d0d08`
-(Nimbus Sans), and `828bf816295d2f293f5f25f09777b3be53ff981df1ec1d7a57cc66f12b50ab55`
-(Noto Sans CJK JP, TTC face 0 saved as a standalone SFNT with timestamps retained).
-FontTools independently verified 232 mapped glyphs across both GID modes and
-five fonts, including two generated CFF1 fixtures. Reproduction commands are in
-[the package benchmark README](packages/font_subset/bench/README.md).
+| Input | Source SHA-256 | Metrics stdout SHA-256 |
+| --- | --- | --- |
+| Noto Sans Regular TTF | `89c3c497f618fdaa0b2d1e98fef93582f28c71debd2c4a8cdf41f190ced2909d` | `1a45be89fa4de30e1408989f57540405023dc1a8a2a6393fc0d92b6091eb6f10` |
+| Nimbus Sans Regular Name-keyed CFF1 | `7c25be4d78155523080ab85b10277150657ff7dabbcad7037bdd536c9b6d0d08` | `cd8682be50f2cff25734a0294df3b39991ac47cd0886ccdeed8d8a18c877793c` |
+| Noto Sans CJK JP Regular CID-keyed CFF1 | `828bf816295d2f293f5f25f09777b3be53ff981df1ec1d7a57cc66f12b50ab55` | `8f8e25b2d5c50711ba7dd732e7630ca1949ecee2b86995ddb11cd7b00f241699` |
+| Source Serif 4 Variable Roman CFF2 | `867b73c6a954a4a64616906d179f94572a748790a1d022ebeeff07f56ea0221a` | `266496236f6ea7cf8fc522318e1171e19c42e9ebd5a78ecf21cace6ada8cace3` |
 
-### Variable CFF2
-
-Same CPU and operating system, pinned to one logical CPU. Pion native release
-used `d73fd5ede15833656a488865c54849404eab517a`. FontTools 4.69.1 ran on
-Python 3.13.5. The 1.88 MB Adobe Source Serif 4 Variable Roman input and 98
-requested GIDs were identical. Each process read the source bytes once and
-produced three compact variable CFF2 SFNTs per round, with cmap disabled.
-Timings include process startup, output serialization and the metrics report.
-The benchmark interleaved one warmup and five measured rounds per implementation.
-
-| Implementation | Median / min / P95 (ms) | Input MB/s | Peak RSS (MiB) | Output size (retained) |
-| --- | ---: | ---: | ---: | ---: |
-| Pion | 4.864 / 4.303 / 5.161 | 1162.07 | 4.19 | 85.12 KB (4.52%) |
-| FontTools | 1158.974 / 1135.154 / 1173.779 | 4.88 | 58.72 | 80.91 KB (4.29%) |
-
-Pion's median wall time was 238.27× lower and its output was 4.22 KB (5.21%)
-larger. Both programs emitted the same canonical advance and side-bearing
-report in every round, SHA-256
-`266496236f6ea7cf8fc522318e1171e19c42e9ebd5a78ecf21cace6ada8cace3`.
-The source SHA-256 was
-`867b73c6a954a4a64616906d179f94572a748790a1d022ebeeff07f56ea0221a`.
-Rust `subsetter` 0.2.6 with its variation feature converts CFF2 to static
-TrueType. FontTools provides the variable CFF2 comparison.
-
-FontTools separately verified 2,180 exact per-glyph comparisons of outlines,
-bounding boxes and `hmtx`, using two generated variable fonts and Source Serif
-in both GID modes at the default and four other axis locations.
+FontTools verified 258 static and 2,180 variable per-glyph comparisons of
+outlines, bounds and horizontal metrics in both GID modes. The variable
+checks covered five axis locations. Native and Wasm32 dev and release smoke
+tests shared SHA-256 `86b35eb28435ec85dad76a2cfdabe2dba7a8e0fe4c53d50a3ea2e1b6ca44dbb4`.
+Eight threads ran 50 rounds each with zero mismatches.
+See the [benchmark guide](packages/font_subset/bench/README.md).
 
 ## Folio Send Benchmarks
 
