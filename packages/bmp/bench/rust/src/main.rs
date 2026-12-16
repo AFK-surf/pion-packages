@@ -46,10 +46,12 @@ fn benchmark_codec(mode: &str, input: &[u8]) -> Vec<u8> {
 
 fn benchmark_resize(input: Vec<u8>, mode: &str) -> Vec<u8> {
     let source = RgbaImage::from_raw(127, 64, input).unwrap();
-    let filter = if mode == "lanczos3" {
-        FilterType::Lanczos3
-    } else {
-        FilterType::CatmullRom
+    let filter = match mode {
+        "nearest" => FilterType::Nearest,
+        "triangle" => FilterType::Triangle,
+        "lanczos3" => FilterType::Lanczos3,
+        "catmullrom" => FilterType::CatmullRom,
+        _ => unreachable!(),
     };
     let mut result = Vec::new();
     for _ in 0..800 {
@@ -65,7 +67,7 @@ fn main() {
     let input = fs::read(&args[2]).unwrap();
     let result = match mode {
         "prepare-rgb" | "prepare-rgba" => prepare(&input, ImageFormat::Bmp, mode == "prepare-rgb"),
-        "lanczos3" | "catmullrom" => benchmark_resize(input, mode),
+        "nearest" | "triangle" | "lanczos3" | "catmullrom" => benchmark_resize(input, mode),
         _ => benchmark_codec(mode, &input),
     };
     io::stdout().lock().write_all(&result).unwrap();

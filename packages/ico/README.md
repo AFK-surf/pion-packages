@@ -22,3 +22,7 @@ A 32-bit frame may omit its AND mask. Encoded entries use RGBA8 PNG.
 
 The default decoder accepts at most 256 entries, 16 MiB of input, 4,194,304
 decoded pixels and 16 MiB of RGBA output. See the [benchmarks](../../BENCHMARKS.md#bmp-ico-and-image_resize).
+
+Version 0.1.1 validates every directory entry while retaining only the best
+entry for single-frame decoding. DIB decoding uses the packed BMP path.
+PNG entries still use the bounded PNG decoder.

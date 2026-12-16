@@ -7946,41 +7946,69 @@ divided by Pion median.
 
 ## BMP, ICO and image_resize
 
-Pion at `974cc451558060e28affaa6d83adeececbb50a2f` and Rust `image` 0.25.10
-with rustc 1.100.1, both optimized, on Debian 13 x86-64 (AMD Ryzen 7 PRO
-8845HS). Reproduce with `python3 scripts/bench_images.py /path/to/results`.
-Each successful case uses one warmup and five interleaved rounds. The runner checks
-the raw stdout bytes with SHA-256 across both implementations and all rounds.
-BMP and ICO runs perform 2,400 operations on image-rs fixtures or decoded
-RGB(A) input derived from them. The resize runs perform 800 straight-channel
-resizes from 127×64 to 61×33 on the same RGBA input.
-
-Time columns give median / minimum / p95 in milliseconds. Throughput uses
-input MB per second. The ratio is Rust median divided by Pion median.
+Versions 0.1.1, Pion `4dead7c2` with its SIMD runtime, Rust `image` 0.25.10
+with rustc 1.100.0, both release builds on Debian 13 x86-64 (Ryzen 7 PRO
+8845HS). All ten **native** comparisons passed strict raw stdout SHA-256
+verification on one warmup and 21 alternating rounds. To reproduce, run
+`flock ~/.cache/shelf/.bench-cpu.lock taskset -c 3 python3 scripts/bench_images.py /path/to/results --rounds 21`.
+The one-minute load average was 12.50 before sampling and 12.40 afterwards.
+Each codec process handles 2,400 copies of an image-rs fixture or its decoded
+RGB(A) input. Each resize process applies the same straight RGBA filter 800
+times from 127×64 to 61×33. Throughput counts input bytes. Times are median /
+minimum / p95. The ratio divides Rust median time by Pion median time.
 
 | Operation | Pion ms | Rust ms | Pion / Rust MB/s | Pion / Rust peak RSS (MiB) | Ratio | SHA-256 prefix |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| BMP 24-bit decode | 79.12 / 74.21 / 91.59 | 79.82 / 77.51 / 144.86 | 747.12 / 740.59 | 1.95 / 2.79 | 1.01× | `ac4dbaf6110c3f2c` |
-| BMP RLE8 decode | 167.54 / 145.70 / 257.42 | 67.63 / 63.93 / 78.17 | 125.88 / 311.88 | 2.05 / 2.71 | 0.40× | `9f33d52c158d2859` |
-| BMP 24-bit encode | 57.68 / 52.65 / 65.63 | 38.31 / 29.67 / 43.07 | 1014.62 / 1527.63 | 1.98 / 2.66 | 0.66× | `9f5923e7ac1e852c` |
-| BMP 32-bit encode | 74.63 / 71.93 / 86.30 | 21.65 / 21.59 / 38.36 | 1045.57 / 3604.64 | 1.92 / 2.70 | 0.29× | `a41159e1400cca3b` |
-| ICO DIB decode | 63.43 / 31.80 / 100.46 | 35.01 / 26.52 / 60.00 | 123.43 / 223.62 | 2.12 / 2.76 | 0.55× | `1c36e9d46fe44582` |
-| ICO PNG decode | 87.48 / 76.15 / 148.87 | 38.65 / 28.64 / 45.84 | 18.05 / 40.86 | 2.13 / 2.77 | 0.44× | `1c36e9d46fe44582` |
+| BMP 24-bit decode | 29.86 / 28.76 / 31.09 | 73.91 / 72.08 / 77.46 | 1979.81 / 799.80 | 3.42 / 2.81 | 2.48× | `ac4dbaf6110c3f2c` |
+| BMP RLE8 decode | 35.98 / 35.50 / 37.01 | 61.01 / 60.17 / 62.69 | 586.15 / 345.68 | 3.55 / 2.72 | 1.70× | `9f33d52c158d2859` |
+| BMP 24-bit encode | 16.69 / 16.27 / 17.26 | 29.88 / 29.24 / 30.48 | 3506.51 / 1958.33 | 1.73 / 2.73 | 1.79× | `9f5923e7ac1e852c` |
+| BMP 32-bit encode | 17.17 / 16.70 / 18.01 | 22.43 / 22.10 / 24.02 | 4543.87 / 3479.31 | 1.74 / 2.79 | 1.31× | `a41159e1400cca3b` |
+| ICO DIB decode | 9.68 / 9.51 / 10.37 | 12.47 / 12.30 / 13.64 | 808.57 / 627.61 | 1.82 / 2.73 | 1.29× | `1c36e9d46fe44582` |
+| ICO PNG decode | 66.17 / 65.25 / 68.22 | 21.96 / 21.58 / 24.42 | 23.87 / 71.90 | 1.82 / 2.80 | 0.33× | `1c36e9d46fe44582` |
+| Nearest | 7.36 / 7.07 / 8.23 | 44.19 / 42.92 / 45.10 | 3531.90 / 588.64 | 2.03 / 2.86 | 6.00× | `b267af19cade1731` |
+| Triangle | 49.25 / 48.80 / 49.82 | 66.43 / 64.86 / 67.53 | 528.07 / 391.55 | 2.03 / 2.86 | 1.35× | `d1ba5a566aba6282` |
+| Lanczos3 | 54.42 / 53.12 / 81.51 | 68.55 / 67.31 / 76.70 | 477.94 / 379.42 | 4.04 / 2.93 | 1.26× | `6edfb519e5b71897` |
+| Catmull–Rom | 40.62 / 39.72 / 44.53 | 51.67 / 50.63 / 70.69 | 640.26 / 503.34 | 2.03 / 2.93 | 1.27× | `1306ca4f40c58736` |
 
-The two resize cases reached a stdout SHA-256 mismatch in warmup after the
-Double coordinate change, so the strict runner rejected their timing results.
-On the same 127×64 to 61×33 input, Lanczos3 first differed at byte 3904
-(Rust `6edfb519e5b71897`, Pion `49b1c544fcd6e1d1`), and Catmull–Rom first
-differed at byte 3908 (Rust `1306ca4f40c58736`, Pion `4937a8a120ad1e06`).
+**Pion version comparison.** A separate run alternated the same release
+drivers against `07ae3ea0` and 0.1.1 for nine measured rounds on the same
+locked CPU. Medians include process startup. Negative changes mean less time.
+Each version produced stable output. The three nonzero channel counts below
+are corrections of 1 LSB each in the old Float/Double coordinate calculation.
+Only the new outputs passed all ten strict comparisons with Rust.
 
-With Double sampling coordinates, Nearest matched Rust on all 54 shapes
-on both Native and Wasm32. Triangle, Catmull–Rom, Lanczos3 and Gaussian
-had a maximum absolute error of **1 LSB** across 1,410,160 channel values
-per target. Triangle, Catmull–Rom and Lanczos3 differed in 1,096, 24 and
-12 values on each target. Gaussian differed in 9 on Native and 10 on
-Wasm32. The corpus includes mixed-axis scales, a one-pixel
-input and seeded dimensions. Mitchell and alpha-associated filtering have
-separate constant-color and transparency tests.
+| Operation | 0.1.0 ms | 0.1.1 ms | Time change | Changed bytes |
+| --- | ---: | ---: | ---: | ---: |
+| BMP 24-bit decode | 52.56 | 23.73 | -54.8% | 0 |
+| BMP RLE8 decode | 141.92 | 32.08 | -77.4% | 0 |
+| BMP 24-bit encode | 35.11 | 8.28 | -76.4% | 0 |
+| BMP 32-bit encode | 46.40 | 8.96 | -80.7% | 0 |
+| ICO DIB decode | 10.13 | 5.18 | -48.9% | 0 |
+| ICO PNG decode | 42.85 | 44.17 | +3.1% | 0 |
+| Nearest | 7.78 | 5.03 | -35.4% | 0 |
+| Triangle | 57.24 | 30.28 | -47.1% | 11 |
+| Lanczos3 | 137.57 | 57.59 | -58.1% | 8 |
+| Catmull–Rom | 90.56 | 38.44 | -57.5% | 9 |
+
+**ICO PNG remains slower.** In an additional 31-round alternating diagnostic,
+2,400 complete decodes took 43.80 ms (0.1.0 took 41.05 ms and Rust took
+15.84 ms). Decoding the extracted 636-byte PNG directly with the same limits
+took 46.18 ms. Inflating just its IDAT stream to 4,128 bytes took 28.50 ms.
+Reading the directory and slicing the payload took 1.03 ms. These are
+independent process medians and cannot be added. The best-frame path saves
+one directory array per call (93,612 → 91,212 managed allocations per batch)
+without a demonstrated end-to-end speedup. A dedicated 31-round SHA-checked
+old/new rerun gave 41.85 → 41.68 ms (−0.4%). Inflation alone exceeds Rust's
+whole-frame time. Neither PNG nor flate was changed.
+
+**Pixel checks.** A separate 54-shape corpus contains 1,276,988 channel values
+per filter per target. It uses the pixel pattern in `resize_test.pion`, the
+four reference shapes there, 127×64 → 61×33, 1×1 → 11×34, and 48 tuples of
+four consecutive `randint(1, 155)` draws from Python `random.Random(78245)`.
+All five straight filters matched Rust byte for byte on Native. On Wasm32,
+Nearest, Triangle and Catmull–Rom matched all 54 shapes. Lanczos3 and Gaussian
+each differed in one channel by 1 LSB. These checks are independent of the
+strict benchmark. The default alpha-aware path keeps Double coordinates.
 
 ### `texmath_outline`
 
