@@ -1,0 +1,542 @@
+///| Incremental parsing of append-only Markdown (a reply streamed in token by token).
+///|
+///| `StreamParser::parse(src)` returns exactly `parse_document_extended*(src, ...)` (structurally equal, `==`), for
+///| every `src`. When `src` extends the previous call's source, the top-level blocks the previous call had *sealed*
+///| are returned as the same heap objects (`physical_equal`), and only the text after them (the unsealed tail) is
+///| parsed again, and `==` between two results compares each shared block in O(1).
+///|
+///| Sealed blocks are shared, read only, between the results of successive calls: never change their inner arrays
+///| (`Paragraph(xs)`, `List` items, table rows, ...) in place; copy a block first, or call `reset()`. The top-level
+///| `blocks` array of each result is the caller's own.
+///|
+///| A block is sealed at a *cut*: the start of a complete line (its `\n` received) that begins a new top-level block
+///| right after a blank line (or right after an ATX heading). Every earlier line was then read with full knowledge of
+///| the lines that decide it, so no later text can change how it was split into blocks. The tail is parsed on its own
+///| with the state that crosses the cut carried over:
+///| - the link reference definitions of the sealed text (the tail is resolved against them); a tail that defines a
+///|   reference itself could change earlier links, so it is parsed with the whole source instead;
+///| - with footnotes, the definition extractor's fence state and the definitions already seen; a change in the set of
+///|   footnote labels could change earlier references, so it is parsed with the whole source instead;
+///| - frontmatter, once its closing line (or a first line that cannot open one) is complete.
+///| Anything else (a source that is not an extension of the previous one, a frontmatter still open, a tail the block
+///| parser had to normalize) parses the whole source, and the next cut is found from that result.
+///| With custom inline or structural rules every call parses the whole source: a rule's `scan` reads the source and
+///| its offsets, which a tail parsed on its own could not give it exactly.
+
+///| An incremental Markdown parser for a source that grows at its end (see the file comment). Not `Send`: keep one
+///| per stream.
+pub struct StreamParser {
+  priv opts : ExtendedOptions
+  // custom rules (non-empty: every call parses the whole source)
+  priv rules : Array[InlineRule]
+  priv structural : Array[StructuralRule]
+  // the previous call's source (`has_prev` false before the first call and after `reset`)
+  priv mut has_prev : Bool
+  priv mut prev_src : String
+  // the cut: source offset of the first unsealed line (-1: none), and the sealed top-level body blocks before it
+  priv mut cut : Int
+  priv sealed : Array[Block]
+  // frontmatter (final whenever there is a cut) and where the body starts
+  priv mut front_matter : Option[FrontMatter]
+  // the link reference definitions of the sealed text
+  priv mut ref_defs : Map[String, LinkDef]
+  // footnotes: the extractor's fence state at the cut, the sealed definitions, and the previous call's label set
+  priv mut fn_in_fence : Bool
+  priv mut fn_fence_ch : Int
+  priv mut fn_fence_len : Int
+  priv fn_order : Array[String]
+  priv mut fn_bodies : Map[String, String]
+  priv mut fn_all : Map[String, String]
+  priv mut fn_all_count : Int
+}
+
+///| An incremental parser equal to `parse_document(src, opts)` at every call.
+pub fn StreamParser::new(opts : Options) -> StreamParser {
+  stream_parser_make(ExtendedOptions::from_options(opts), [], [])
+}
+
+///| An incremental parser equal to `parse_document_extended(src, opts)` at every call.
+pub fn StreamParser::new_extended(opts : ExtendedOptions) -> StreamParser {
+  stream_parser_make(opts, [], [])
+}
+
+///| A parser equal to `parse_document_extended_with_rules(src, opts, rules, structural~)` at every call. With any rule
+///| (`rules` or `structural` non-empty) every call parses the whole source, so that each rule's `scan` sees the same
+///| source and offsets as in that function; with none it is `new_extended(opts)`. The arrays are copied.
+pub fn StreamParser::new_extended_with_rules(
+  opts : ExtendedOptions,
+  rules : Array[InlineRule],
+  structural~ : Array[StructuralRule] = [],
+) -> StreamParser {
+  stream_parser_make(opts, rules.copy(), structural.copy())
+}
+
+///|
+fn stream_parser_make(opts : ExtendedOptions, rules : Array[InlineRule], structural : Array[StructuralRule]) -> StreamParser {
+  StreamParser::{
+    opts,
+    rules,
+    structural,
+    has_prev: false,
+    prev_src: "",
+    cut: -1,
+    sealed: [],
+    front_matter: None,
+    ref_defs: Map::new(),
+    fn_in_fence: false,
+    fn_fence_ch: 0,
+    fn_fence_len: 0,
+    fn_order: [],
+    fn_bodies: Map::new(),
+    fn_all: Map::new(),
+    fn_all_count: 0,
+  }
+}
+
+///| Forget the previous call: the next `parse` reads its source from the start.
+pub fn StreamParser::reset(self : StreamParser) -> Unit {
+  self.has_prev = false
+  self.prev_src = ""
+  self.drop_cut()
+}
+
+///|
+fn StreamParser::drop_cut(self : StreamParser) -> Unit {
+  self.cut = -1
+  self.sealed.clear()
+  self.front_matter = None
+  self.ref_defs = Map::new()
+  self.fn_in_fence = false
+  self.fn_fence_ch = 0
+  self.fn_fence_len = 0
+  self.fn_order.clear()
+  self.fn_bodies = Map::new()
+}
+
+///| Parse `src`: the same `Document` as the matching `parse_document*` entry point. When `src` extends the previous
+///| call's source, the blocks sealed before the cut are the previous call's objects and only the rest is parsed.
+///| Every call builds a new `blocks` array and new unsealed blocks (the same source again re-parses its unsealed
+///| tail); only the sealed blocks are shared with other calls' results, read only (see the file comment).
+pub fn StreamParser::parse(self : StreamParser, src : String) -> Document {
+  if self.has_prev && src.length() >= self.prev_src.length() && src.starts_with(self.prev_src) {
+    if self.cut >= 0 {
+      match self.parse_tail(src) {
+        Some(doc) => return doc
+        None => ()
+      }
+    }
+  }
+  self.parse_full(src)
+}
+
+///|
+fn StreamParser::finish(self : StreamParser, src : String, doc : Document) -> Document {
+  self.has_prev = true
+  self.prev_src = src
+  doc
+}
+
+///| Whether any custom rule is set (then every call parses the whole source).
+fn StreamParser::has_custom_rules(self : StreamParser) -> Bool {
+  self.rules.length() > 0 || self.structural.length() > 0
+}
+
+///| Whether a frontmatter scan of `src` (with result `fm` ending at `after`) can no longer change as text is appended:
+///| a frontmatter whose closing line is complete, or a complete first line that cannot open one.
+fn stream_front_matter_final(src : String, opts : ExtendedOptions, found : Bool, after : Int) -> Bool {
+  if !opts.yaml_frontmatter && !opts.pluses_frontmatter {
+    return true
+  }
+  if found {
+    return after > 0 && src.code_unit_at(after - 1) == 10
+  }
+  let n = src.length()
+  let mut le = 0
+  while le < n && src.code_unit_at(le) != 10 {
+    le = le + 1
+  }
+  if le >= n {
+    return false
+  }
+  let mut te = le
+  while te > 0 && (src.code_unit_at(te - 1) == 32 || src.code_unit_at(te - 1) == 9 || src.code_unit_at(te - 1) == 13) {
+    te = te - 1
+  }
+  let delim = te == 3 &&
+  (
+    (opts.yaml_frontmatter && starts_with_lit(src, 0, 3, "---")) ||
+    (opts.pluses_frontmatter && starts_with_lit(src, 0, 3, "+++"))
+  )
+  !delim
+}
+
+///| Where the node `idx` of `doc` starts: the start of the line holding its first content (-1 when unknown).
+fn stream_node_line_start(doc : BlockDoc, idx : Int) -> Int {
+  let mut c = idx
+  let mut s = -1
+  while c >= 0 {
+    let m = doc.meta[c]
+    let kind = m.kf & 15
+    if kind >= 4 && kind <= 8 {
+      if m.line_len <= 0 {
+        return -1
+      }
+      let sp = doc.all_lines[m.line_start]
+      if sp.pad < 0 {
+        return -1
+      }
+      s = sp.start
+      break
+    } else if kind == 10 {
+      let sp = doc.table_cells[m.extra]
+      if sp.pad < 0 {
+        return -1
+      }
+      s = sp.start
+      break
+    } else if kind >= 1 && kind <= 3 {
+      c = doc.tree[c].first_child
+    } else {
+      return -1
+    }
+  }
+  if s < 0 || s > doc.src.length() {
+    return -1
+  }
+  while s > 0 && doc.src.code_unit_at(s - 1) != 10 {
+    s = s - 1
+  }
+  s
+}
+
+///| Whether a top-level node produces a block in `build_blocks_from_doc` (an item or an empty node does not).
+fn stream_node_makes_block(doc : BlockDoc, idx : Int) -> Bool {
+  let kind = doc.meta[idx].kf & 15
+  kind == 1 || kind == 2 || (kind >= 4 && kind <= 10)
+}
+
+///| The cut in `doc` (parsed from `text`): `(offset, blocks before it)` for the start of the last top-level node that
+///| is a safe cut (see the file comment), else `(-1, 0)`.
+fn stream_find_cut(doc : BlockDoc, text : String) -> (Int, Int) {
+  if !physical_equal(doc.src, text) && doc.src != text {
+    return (-1, 0)
+  }
+  let nodes : Array[Int] = []
+  let mut c = doc.tree[0].first_child
+  while c >= 0 {
+    nodes.push(c)
+    c = doc.tree[c].next_sibling
+  }
+  let mut k = nodes.length() - 1
+  while k >= 1 {
+    let p = stream_cut_before(doc, text, nodes[k], nodes[k - 1])
+    if p > 0 {
+      let mut count = 0
+      for j in 0..<k {
+        if stream_node_makes_block(doc, nodes[j]) {
+          count = count + 1
+        }
+      }
+      return (p, count)
+    }
+    k = k - 1
+  }
+  (-1, 0)
+}
+
+///| Where a cut before the top-level node `node` would be (`before` is the node ahead of it), or -1 when that is not
+///| a safe cut: its first line must be complete and follow a blank line or the last line of an ATX heading.
+fn stream_cut_before(doc : BlockDoc, text : String, node : Int, before : Int) -> Int {
+  let p = stream_node_line_start(doc, node)
+  if p <= 0 {
+    return -1
+  }
+  let n = text.length()
+  // the line at the cut is complete
+  let mut e = p
+  while e < n && text.code_unit_at(e) != 10 {
+    e = e + 1
+  }
+  if e >= n {
+    return -1
+  }
+  // the line before it is blank, or it is the one line of an ATX heading right before
+  let mut ls = p - 1
+  while ls > 0 && text.code_unit_at(ls - 1) != 10 {
+    ls = ls - 1
+  }
+  let mut blank = true
+  let mut i = ls
+  while i < p - 1 {
+    let b = text.code_unit_at(i)
+    if b != 32 && b != 9 {
+      blank = false
+      break
+    }
+    i = i + 1
+  }
+  if !blank {
+    let m = doc.meta[before]
+    if (m.kf & 15) != 5 || m.line_len != 1 {
+      return -1
+    }
+    let sp = doc.all_lines[m.line_start]
+    if sp.pad < 0 || sp.start < ls || sp.end > p - 1 || !stream_is_atx_line(text, ls, p - 1) {
+      return -1
+    }
+  }
+  p
+}
+
+///| Whether `text[a..b)` is an ATX heading line (up to three spaces, then `#`).
+fn stream_is_atx_line(text : String, a : Int, b : Int) -> Bool {
+  let mut i = a
+  while i < b && i - a < 3 && text.code_unit_at(i) == 32 {
+    i = i + 1
+  }
+  i < b && text.code_unit_at(i) == 35
+}
+
+///| Build the footnote definition blocks (`parse_document_extended_impl`'s last step) onto `blocks`.
+fn stream_push_footnotes(
+  blocks : Array[Block],
+  order : Array[String],
+  bodies : Map[String, String],
+  ctx : InlineCtx,
+  base : Options,
+) -> Unit {
+  for lbl in order {
+    match bodies.get(lbl) {
+      Some(def_src) => {
+        let def_doc = parse_blocks(def_src, base)
+        let empty_defs : Map[String, String] = Map::new()
+        blocks.push(Block::FootnoteDefinition(lbl, build_blocks_from_doc(def_doc, ctx, base, false, empty_defs)))
+      }
+      None => ()
+    }
+  }
+}
+
+///| A fresh inline context (no custom rules: with rules every call is a whole `parse_document_extended_impl`).
+fn StreamParser::inline_ctx(self : StreamParser) -> InlineCtx {
+  new_inline_ctx(self.opts.base, true, math=self.opts.math)
+}
+
+///| Parse the whole source (as `parse_document_extended_impl`), then find the cut for the next call.
+fn StreamParser::parse_full(self : StreamParser, src : String) -> Document {
+  self.drop_cut()
+  if self.has_custom_rules() {
+    return self.finish(src, parse_document_extended_impl(src, self.opts, Some(self.rules), structural=self.structural))
+  }
+  let opts = self.opts
+  let mut body_start = 0
+  let mut found = false
+  if opts.yaml_frontmatter || opts.pluses_frontmatter {
+    match scan_frontmatter(src, opts.yaml_frontmatter, opts.pluses_frontmatter) {
+      Some((kind, content, after)) => {
+        self.front_matter = Some(FrontMatter::{ kind, content })
+        body_start = after
+        found = true
+      }
+      None => ()
+    }
+  }
+  let body = if body_start == 0 { src } else { src.slice(body_start, src.length()) }
+  let ex = if opts.footnotes {
+    extract_footnote_defs_from(body, 0, false, 0, 0, true)
+  } else {
+    FootnoteExtract::{ cleaned: body, order: [], bodies: Map::new(), starts: [], lines: [] }
+  }
+  let doc = parse_blocks(ex.cleaned, opts.base)
+  let ctx = self.inline_ctx()
+  let has_fn = ex.order.length() > 0
+  let blocks = build_blocks_from_doc(doc, ctx, opts.base, has_fn, ex.bodies)
+  let n_body = blocks.length()
+  stream_push_footnotes(blocks, ex.order, ex.bodies, ctx, opts.base)
+  let result = Document::{ blocks, front_matter: self.front_matter }
+  self.fn_all = ex.bodies
+  self.fn_all_count = ex.order.length()
+  // the cut for the next call
+  if stream_front_matter_final(src, opts, found, body_start) {
+    let (p, nseal) = stream_find_cut(doc, ex.cleaned)
+    if p > 0 && nseal <= n_body {
+      let mut ok = true
+      // the sealed text's reference definitions are the document's, unless the tail defines some
+      if doc.ref_defs.length() > 0 && parse_blocks(ex.cleaned.slice(p, ex.cleaned.length()), opts.base).ref_defs.length() > 0 {
+        ok = false
+      }
+      let mut p_body = p
+      let mut st_fence = false
+      let mut st_ch = 0
+      let mut st_len = 0
+      if ok && opts.footnotes {
+        match stream_line_at(ex.lines, p) {
+          Some((src_off, f, ch, len)) => {
+            p_body = src_off
+            st_fence = f
+            st_ch = ch
+            st_len = len
+          }
+          None => ok = false
+        }
+      }
+      if ok {
+        self.cut = body_start + p_body
+        self.ref_defs = doc.ref_defs
+        self.fn_in_fence = st_fence
+        self.fn_fence_ch = st_ch
+        self.fn_fence_len = st_len
+        for i, lbl in ex.order {
+          if ex.starts[i] < p_body {
+            self.fn_order.push(lbl)
+            match ex.bodies.get(lbl) {
+              Some(b) => self.fn_bodies.set(lbl, b)
+              None => ()
+            }
+          }
+        }
+        for i in 0..<nseal {
+          self.sealed.push(blocks[i])
+        }
+      } else {
+        self.drop_cut()
+      }
+    }
+  }
+  if self.cut < 0 {
+    // (frontmatter is still read from the whole source next time)
+    self.front_matter = None
+  }
+  self.finish(src, result)
+}
+
+///| The kept line starting at `cleaned` offset `p`: its source offset and the fence state before it.
+fn stream_line_at(lines : Array[Int], p : Int) -> Option[(Int, Bool, Int, Int)] {
+  let mut lo = 0
+  let mut hi = lines.length() / 5
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    let v = lines[mid * 5]
+    if v == p {
+      return Some((lines[mid * 5 + 1], lines[mid * 5 + 2] != 0, lines[mid * 5 + 3], lines[mid * 5 + 4]))
+    } else if v < p {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  None
+}
+
+///| Parse only the text after the cut and put the sealed blocks in front of it; `None` when the tail could change
+///| the sealed blocks (then the whole source is parsed).
+fn StreamParser::parse_tail(self : StreamParser, src : String) -> Option[Document] {
+  let opts = self.opts
+  let n = src.length()
+  let cut = self.cut
+  let raw_tail = src.slice(cut, n)
+  let mut order = self.fn_order
+  let mut bodies = self.fn_bodies
+  let mut lines : Array[Int] = []
+  let mut starts : Array[Int] = []
+  let mut tail_order : Array[String] = []
+  let text = if opts.footnotes {
+    let ex = extract_footnote_defs_from(src, cut, self.fn_in_fence, self.fn_fence_ch, self.fn_fence_len, true)
+    if ex.order.length() > 0 {
+      order = []
+      bodies = Map::new()
+      for lbl in self.fn_order {
+        order.push(lbl)
+        match self.fn_bodies.get(lbl) {
+          Some(b) => bodies.set(lbl, b)
+          None => ()
+        }
+      }
+      for lbl in ex.order {
+        if !bodies.contains(lbl) {
+          order.push(lbl)
+          match ex.bodies.get(lbl) {
+            Some(b) => bodies.set(lbl, b)
+            None => ()
+          }
+        }
+      }
+    }
+    // the footnote labels decide which `[^x]` in the sealed blocks are references: they must not change
+    if order.length() != self.fn_all_count {
+      return None
+    }
+    for lbl in order {
+      if !self.fn_all.contains(lbl) {
+        return None
+      }
+    }
+    lines = ex.lines
+    starts = ex.starts
+    tail_order = ex.order
+    ex.cleaned
+  } else {
+    raw_tail
+  }
+  let tdoc = parse_blocks(text, opts.base)
+  if tdoc.ref_defs.length() > 0 {
+    // a new reference definition could turn earlier `[x]` into links
+    return None
+  }
+  let doc = if self.ref_defs.length() > 0 { BlockDoc::{ ..tdoc, ref_defs: self.ref_defs } } else { tdoc }
+  let ctx = self.inline_ctx()
+  let has_fn = order.length() > 0
+  let tail_blocks = build_blocks_from_doc(doc, ctx, opts.base, has_fn, bodies)
+  let blocks : Array[Block] = Array::with_capacity(self.sealed.length() + tail_blocks.length() + order.length())
+  for b in self.sealed {
+    blocks.push(b)
+  }
+  for b in tail_blocks {
+    blocks.push(b)
+  }
+  stream_push_footnotes(blocks, order, bodies, ctx, opts.base)
+  let result = Document::{ blocks, front_matter: self.front_matter }
+  self.fn_all = bodies
+  self.fn_all_count = order.length()
+  // move the cut forward
+  let (p, nseal) = stream_find_cut(tdoc, text)
+  if p > 0 && nseal <= tail_blocks.length() {
+    let mut new_cut = cut + p
+    let mut ok = true
+    let mut st_fence = false
+    let mut st_ch = 0
+    let mut st_len = 0
+    if opts.footnotes {
+      match stream_line_at(lines, p) {
+        Some((src_off, f, ch, len)) => {
+          new_cut = src_off
+          st_fence = f
+          st_ch = ch
+          st_len = len
+        }
+        None => ok = false
+      }
+    }
+    if ok {
+      if opts.footnotes {
+        self.fn_in_fence = st_fence
+        self.fn_fence_ch = st_ch
+        self.fn_fence_len = st_len
+        for i, lbl in tail_order {
+          if starts[i] < new_cut && !self.fn_bodies.contains(lbl) {
+            self.fn_order.push(lbl)
+            match bodies.get(lbl) {
+              Some(b) => self.fn_bodies.set(lbl, b)
+              None => ()
+            }
+          }
+        }
+      }
+      for i in 0..<nseal {
+        self.sealed.push(tail_blocks[i])
+      }
+      self.cut = new_cut
+    }
+  }
+  Some(self.finish(src, result))
+}

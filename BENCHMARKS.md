@@ -102,6 +102,8 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `markdown` | v0.3.0 `parse_document` 树状 AST（Mixed GFM） | 2,503,227 B | 35.851 ms (69.82 MB/s) | — | — | 33.84 MiB | — |
 | `markdown` | v0.3.0 `to_plain_text` 全文（`collapse_whitespace`） | 2,503,227 B | 41.174 ms (60.80 MB/s) | — | — | 34.88 MiB | — |
 | `markdown` | v0.3.0 `to_plain_text` 预览（`max_chars: 120` + 占位符） | 2,503,227 B | 34.076 ms (73.46 MB/s) | — | — | 33.86 MiB | — |
+| `markdown` | v0.6.0 `to_plain_text` 预览（`max_chars: 120`，零 AST 直出 vs 建树） | 20,716 B × 200 | 15.409 ms | 64.145 ms（v0.5.1 建树再提取） | **4.16x** | 3.86 MiB | 3.84 MiB |
+| `markdown` | v0.6.0 `StreamParser` 流式 150 步 × 20 vs 每步全量解析 | 20,716 B | 50.558 ms | 487.423 ms（每步 `parse_document_extended`） | **9.64x** | 2.42 MiB | 4.12 MiB |
 | `markdown` | 对抗：`nested_strong_emph`（v0.1.0 6,019 ms） | 224 KB | 8.4 ms | — | **1.01x**（56 KB 交替基准） | — | — |
 | `texmath` | v0.3.4 500 行 × 20 → MathML（Native，Linux x86_64） | 10,000 ops | **23.20 ms** | 707.59 ms (`node-katex`) | **30.50x**（[同目标 Rust 共同语料 2.70x](#texmath)） | 5.17 MiB | 80.89 MiB |
 | `texmath` | v0.3.4 500 行 × 20 → MathML（Wasm32，Linux x86_64） | 10,000 ops | **137.99 ms** | 707.59 ms (`node-katex`) | **5.13x**（[同目标 Rust 共同语料 1.88x](#texmath)） | 66.47 MiB | 80.89 MiB |
@@ -769,6 +771,28 @@ Linux x86-64、AMD Ryzen 7 PRO 8845HS。Pion `974cc451558060e28affaa6d83adeececb
 - HTML 输出 `33,492,192 B`，两边逐字节一致。SHA-256 `bebdf574a6c475a8323569b13e163b0eb289148ca935e4fc1b444fbac224ed20`。
 - Markdown 输出 `15,980,447 B`，各轮逐字节一致。SHA-256 `c67a9a09940d19bd7f595c8f0a78d12551582182c59cc637d06cd132ec270729`。
 - 独立的 `markdown/to_markdown_doc` 微基准先解析 `52,430 B` 文档，再对同一个 AST 计时。5 个样本的中位数为 `0.461 ms`，最小值 `0.414 ms`，P95 `0.517 ms`，按源文档大小折算 `113.68 MB/s`。
+
+#### Markdown v0.6.0 · 零 AST 纯文本与流式解析
+
+Linux x86-64、Intel Xeon Platinum 8581C（轻负载主机，采样前后 1 分钟负载 3.41 / 3.88，进程绑定 CPU 3）。Pion `AFK-surf/pion@1c9c44f7`（CI 固定版本）release。
+`sh packages/markdown/bench/run_stream_bench.sh`（`ROUNDS=21`）用 `scripts/bench_compare.py` 预热 1 轮、严格交替 21 轮，同一二进制两种模式，校验完整 stdout。
+语料是生成的 `20,716 B` 技术文档（18 节，每节标题、中英混排含链接与行内代码的段落、Rust 代码块、对齐表格，共 72 个顶层块）。
+基线就是 v0.5.1 的做法：`to_plain_text` 原本即 `parse_document(...).plain_text(...)`（保留不变），流式场景原本每步调用 `parse_document_extended`。
+
+| 工作负载 | 实现 | 中位数 (ms) | 最小值 (ms) | P95 (ms) | 单次 | 吞吐 (MB/s) | 峰值 RSS (MiB) | 相对基线 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `to_plain_text` `max_chars: 120` + 占位符，200 次 | 建树再提取 | 64.145 | 58.312 | 72.818 | 320.7 µs | 64.59 | 3.84 | 1.00× |
+| 同上 | 零 AST 直出 | 15.409 | 14.190 | 19.560 | 77.0 µs | 268.88 | 3.86 | **4.16×** |
+| `to_plain_text` 全文，200 次 | 建树再提取 | 92.271 | 79.353 | 106.260 | 461.4 µs | 44.90 | 3.75 | 1.00× |
+| 同上 | 零 AST 直出 | 83.805 | 67.488 | 97.712 | 419.0 µs | 49.44 | 4.07 | **1.10×** |
+| 流式 150 步（约 138 B/步）× 20 | 每步 `parse_document_extended` | 487.423 | 430.464 | 637.154 | 24.4 ms / 流 | — | 4.12 | 1.00× |
+| 同上 | `StreamParser` | 50.558 | 42.783 | 60.215 | 2.5 ms / 流 | — | 2.42 | **9.64×** |
+
+- 预览少 48.736 ms（76.0%），全文少 8.467 ms（9.2%），流式少 436.866 ms（89.6%）。全文提取仍要解析每段行内内容，省下的只是建树和遍历，所以收益小。
+- 同一进程内 ABBA 交替 9 轮（`stream_stats`）：一次 150 步的流总耗时 19.474 ms → 1.973 ms（9.9×）；最后 20 步每步 221.75 µs → 12.30 µs（18.0×）；前一步返回的 5,421 个块中，5,220 个在下一步作为同一对象复用（96.3%）。
+- 本分支较早的构建（未含每次返回独立 `blocks` 数组）在负载 15–24 的共享 AMD Ryzen 7 PRO 8845HS 上测两次：预览 3.58× / 3.65×，全文 1.48× / 1.31×，流式 13.50× / 12.20×（绝对耗时受负载影响大，不作为主数据）。
+- SHA-256：预览 `d124b781142d7ab2070866559be9a5e859048dced44521ac571b8eed531298ad`、全文 `22971049b493b4a158c916fb44683b1313afad3e79bab3c269e30d8a4ba84a66`、流式最终文档序列化 `5bfe20d5cac1da004c44255c77a7c240d62ad9c612050abdb482c7c6c8261dd9`。
+- 弱项：全文纯文本只快 9%。流式的尾部是最后一个顶层块加新追加的文本，只有一个持续增长的块（一张长列表、一个长代码块）时每步仍重解析整个块；尾部出现新的链接引用定义、脚注标签集合变化、frontmatter 未闭合时整篇重解析。
 
 #### 历史基准
 
