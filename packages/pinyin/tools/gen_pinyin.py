@@ -130,39 +130,32 @@ def encode_lookup(data, ids):
 
 
 def encode_basic(data, ids):
-    """Low 11 bits are the primary ID. High bits are a one-based rank
-    among polyphonic scalars in this group of 16 (zero for a singleton).
-    The separate side table is unreachable from primary-only programs.
+    """Parallel 16-bit primary and alternate maps, indexed by scalar.
+
+    The alternate word holds a second ID directly or points past the
+    dense map to an interned tail. Primary-only consumers omit this map.
     """
-    words, groups, offsets, tails = [], [], [], []
+    words, side, tails = [], [], []
     seen = {}
+    start = BASIC_LAST - BASIC_FIRST + 1
     for cp in range(BASIC_FIRST, BASIC_LAST + 1):
-        if cp % 16 == 0:
-            groups.append(len(offsets))
         readings = data.get(cp, ())
-        word = ids[readings[0]] if readings else 0x7FF
+        words.append(ids[readings[0]] if readings else 0x7FF)
         tail = readings[1:]
-        if tail:
-            if len(tail) == 1:
-                offsets.append((True, ids[tail[0]]))
-            else:
-                if tail not in seen:
-                    if len(tail) >= 32:
-                        raise ValueError("too many alternate readings")
-                    seen[tail] = len(tails)
-                    tails.append(ids[tail[0]] | (len(tail) << 11))
-                    tails.extend(ids[r] for r in tail[1:])
-                offsets.append((False, seen[tail]))
-            word |= (len(offsets) - groups[-1]) << 11
-        words.append(word)
-    # Each group points just before its first offset (rank starts at 1).
-    side = [len(groups) + i - 1 for i in groups]
-    start = len(groups) + len(offsets)
-    if start < 2048:
-        raise ValueError("alternate offsets overlap singleton IDs")
-    if start + len(tails) > 0xFFFF:
+        if not tail:
+            side.append(0x7FF)
+        elif len(tail) == 1:
+            side.append(ids[tail[0]])
+        else:
+            if tail not in seen:
+                if len(tail) >= 32:
+                    raise ValueError("too many alternate readings")
+                seen[tail] = start + len(tails)
+                tails.append(ids[tail[0]] | (len(tail) << 11))
+                tails.extend(ids[r] for r in tail[1:])
+            side.append(seen[tail])
+    if start + len(tails) > 0x10000:
         raise ValueError("alternate table exceeds 16-bit word offsets")
-    side.extend(i if single else start + i for single, i in offsets)
     return pack_words(words), pack_words(side + tails)
 
 
