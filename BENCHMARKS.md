@@ -7421,17 +7421,38 @@ implementation's output with the other implementation.
 
 ### String similarity
 
+`strsim` 0.1.1 was measured separately from the Roaring rows. The runs were
+Native release builds on Linux x86-64 (Intel Xeon Platinum 8581C, 8 vCPUs,
+load average about 3, benchmark pinned to one core) with Pion
+`4dead7c2780eacdf6dbba65759176e81909e1d0f` (the CI `PION_REV` at measurement time) against Rust
+strsim 0.11.1 (`--release`, LTO). The benchmark runner used one warmup and
+nine strictly interleaved measured rounds per implementation. All stdout
+outputs matched by SHA-256.
+
 Timing values are median / minimum / p95 in ms. Rate and peak RSS pairs are
 Rust / Pion. The ratio is Rust median divided by Pion median.
 
 | Workload | Rust ms | Pion ms | Rate (MB/s) | Peak RSS (MiB) | Ratio | Stdout SHA-256 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| levenshtein (ascii, 20k pairs x20) | 91.482 / 89.474 / 99.906 | 174.082 / 165.093 / 211.204 | 68.81 / 36.16 | 2.68 / 4.04 | 0.53x | `ed7b10996a139c86519e15cdea6c38234c7fccf51a25436984c46ca74ff06100` |
-| damerau (ascii, 20k pairs x5) | 89.407 / 75.582 / 97.705 | 140.418 / 135.513 / 162.208 | 17.60 / 11.21 | 2.68 / 4.02 | 0.64x | `c3a42b4eb1f5ab7bc1f83af3e095bb959b268979b2660c4a9ebb0219e6dce202` |
-| jaro_winkler (ascii, 20k pairs x20) | 122.237 / 120.240 / 124.531 | 162.572 / 143.654 / 184.104 | 51.49 / 38.72 | 2.64 / 4.06 | 0.75x | `960471da1aaeba2c3c3ff6873908d5c68e61cc68908b1cf9e3ed3474b4096e5d` |
-| levenshtein (unicode, 20k pairs x20) | 87.055 / 85.876 / 88.036 | 142.975 / 139.101 / 148.282 | 79.80 / 48.59 | 2.76 / 4.12 | 0.61x | `4a50a3cc43acce71aa38e47de17cb9f13cb79a22dfac92672a9c6e41acc43d5f` |
-| damerau (unicode, 20k pairs x5) | 68.789 / 67.687 / 83.774 | 108.140 / 102.314 / 128.785 | 25.25 / 16.06 | 2.82 / 4.12 | 0.64x | `bf693b44590f309ace3cf3d05e80ec773f0fe2e7133b0f0496eab370cc8ab2c2` |
-| jaro_winkler (unicode, 20k pairs x20) | 141.376 / 126.446 / 154.176 | 154.505 / 134.375 / 168.198 | 49.14 / 44.96 | 2.70 / 4.13 | 0.92x | `eefe9320e046da2b1578e3983173d29d685a2f845dbad2e2c0d833e12d46e7a5` |
+| levenshtein (ascii, 20k pairs x20) | 175.217 / 161.355 / 203.576 | 92.368 / 81.477 / 109.575 | 35.92 / 68.15 | 2.57 / 3.78 | 1.90x | `ed7b10996a139c86519e15cdea6c38234c7fccf51a25436984c46ca74ff06100` |
+| damerau (ascii, 20k pairs x5) | 140.999 / 127.416 / 152.961 | 92.048 / 84.454 / 104.584 | 11.16 / 17.10 | 2.58 / 3.80 | 1.53x | `c3a42b4eb1f5ab7bc1f83af3e095bb959b268979b2660c4a9ebb0219e6dce202` |
+| jaro_winkler (ascii, 20k pairs x20) | 257.196 / 227.251 / 277.419 | 145.180 / 131.309 / 157.429 | 24.47 / 43.36 | 2.58 / 3.79 | 1.77x | `960471da1aaeba2c3c3ff6873908d5c68e61cc68908b1cf9e3ed3474b4096e5d` |
+| levenshtein (unicode, 20k pairs x20) | 177.994 / 163.945 / 203.950 | 126.908 / 112.291 / 147.933 | 39.03 / 54.74 | 2.73 / 3.93 | 1.40x | `4a50a3cc43acce71aa38e47de17cb9f13cb79a22dfac92672a9c6e41acc43d5f` |
+| damerau (unicode, 20k pairs x5) | 131.346 / 123.510 / 138.104 | 60.893 / 55.783 / 68.891 | 13.22 / 28.52 | 2.70 / 3.91 | 2.16x | `bf693b44590f309ace3cf3d05e80ec773f0fe2e7133b0f0496eab370cc8ab2c2` |
+| jaro_winkler (unicode, 20k pairs x20) | 242.207 / 227.999 / 255.358 | 184.453 / 174.396 / 191.734 | 28.68 / 37.66 | 2.78 / 3.93 | 1.31x | `eefe9320e046da2b1578e3983173d29d685a2f845dbad2e2c0d833e12d46e7a5` |
+
+The 0.1.0 code was built with the same compiler and measured on the same host
+just before 0.1.1 (five rounds; same corpora and checksums). Each version's
+ratio is to the Rust median of its own run.
+
+| Workload | 0.1.0 Pion ms | 0.1.1 Pion ms | 0.1.0 ratio | 0.1.1 ratio | Main change |
+| --- | ---: | ---: | ---: | ---: | --- |
+| levenshtein (ascii) | 321.493 | 92.368 | 0.56x | 1.90x | Myers bit-parallel (≤ 64 scalars), common prefix/suffix removal, one allocation |
+| damerau (ascii) | 216.759 | 92.048 | 0.68x | 1.53x | Myers row step plus Zhao–Sahni transposition terms at candidate cells only |
+| jaro_winkler (ascii) | 259.695 | 145.180 | 0.94x | 1.77x | Match bit vectors (≤ 64 scalars) |
+| levenshtein (unicode) | 231.811 | 126.908 | 0.71x | 1.40x | Pattern decoded straight into the bit-vector table, text streamed |
+| damerau (unicode) | 181.413 | 60.893 | 0.70x | 2.16x | As ASCII; non-ASCII scalars go through a hashed bit-vector table |
+| jaro_winkler (unicode) | 220.721 | 184.453 | 1.09x | 1.31x | Single UTF-8 decode, bit vectors |
 
 ### Roaring bitmap
 

@@ -20,10 +20,26 @@ let similarity = strsim::jaro_winkler("martha", "marhta")
 
 Metrics compare Unicode scalar values with no normalization or case folding.
 If a Pion string contains malformed UTF-8, each invalid byte is a distinct
-comparison unit outside the scalar range. Edit distances use rolling rows and
-linear auxiliary space, including unrestricted Damerau–Levenshtein.
-Computing a distance between long dissimilar inputs can still take quadratic
-time, so applications can bound the input length before calling these APIs.
+comparison unit outside the scalar range.
 
-The tests include Rust strsim 0.11.1 vectors. Run the Native comparison with
+The edit distances skip the common prefix and suffix. If the shorter
+remaining input has at most 64 scalars, they use 64-bit bit-parallel
+algorithms:
+
+- Levenshtein uses Myers' algorithm.
+- OSA uses Hyyrö's transposition extension.
+- Unrestricted Damerau–Levenshtein runs one Myers step per row. It then
+  adds Zhao and Sahni's transposition terms only at the cells where they
+  can apply.
+
+Jaro and Jaro–Winkler use match bit vectors for inputs of up to 64 scalars.
+Longer inputs use multi-word Myers for Levenshtein. It switches to one
+rolling row when the bit-vector table would no longer fit in linear space,
+for example when there are many distinct non-ASCII scalars. The other
+metrics use rolling rows. Auxiliary space is always linear. Long dissimilar inputs can
+still take quadratic time, so applications can bound the input length
+before calling these APIs.
+
+The tests include Rust strsim 0.11.1 vectors and a 10,000-pair differential
+check against the 0.1.0 rolling-row implementation. Run the Native comparison with
 `sh packages/strsim/bench/run_bench.sh` from the repository root.
