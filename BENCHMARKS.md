@@ -7445,17 +7445,91 @@ Rust / Pion. The ratio is Rust median divided by Pion median.
 | serialize (mixed, x100) | 97.456 / 95.573 / 99.066 | 452.376 / 427.317 / 460.438 | 974561.13 / 4523764.30 | 4.62 / 5.16 | 0.22x | `6aa304d29e5d4e2280ea92249abb4f21b44e65c97dcb697d521476481eb9a8db` |
 | deserialize (mixed, x100) | 107.290 / 98.670 / 114.234 | 464.780 / 455.924 / 491.770 | 1072902.05 / 4647797.13 | 5.30 / 6.11 | 0.23x | `7e11da183a2831b906936096fd23cb2b21a0102a3e93c05bcbb0c455ff161a98` |
 
-## `ordered_collections` v0.2.0: `LruCache` vs Rust `lru`
+## `ordered_collections` v0.3.0: `LruCache` vs Rust `lru`
 
-Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.42, self-hosted)` (`--release`, `AFK-surf/pion@974cc451`) and Rust `lru` `0.12.5` (`cargo build --release`) via `sh packages/ordered_collections/bench/run_lru_bench.sh` (`scripts/bench_compare.py --warmup 1 --rounds 5`, strictly interleaved, mandatory stdout SHA-256 verification).
+Version 0.3.0 marks all 14 storage fields of `LruCache` as `priv mut`. All 25 public method signatures are unchanged. Direct field access and struct literals from 0.2.0 require migration to the constructors and methods.
 
-| Workload | Ops | Pion Median / Min / P95 (ms) | Rust `lru` Median / Min / P95 (ms) | Pion ns/op | Rust ns/op | Pion Peak RSS | Rust Peak RSS | Pion vs Rust | Verified SHA-256 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Hot hit (`cap=4096`, `get`) | 2,000,000 | 59.797 / 52.930 / 71.333 | **25.040** / 17.709 / 27.123 | 29.90 | 12.52 | **2.04 MiB** | 2.26 MiB | 0.42x | `23564bbbf89946f5` |
-| Zipf churn (`cap=4096`, `get`/`put`) | 1,000,000 | 90.138 / 83.446 / 99.268 | **31.800** / 28.319 / 34.642 | 90.14 | 31.80 | **2.21 MiB** | 2.57 MiB | 0.35x | `728a85f39527b484` |
-| `put`+evict (`cap=4096`, `put`) | 1,000,000 | 68.006 / 66.544 / 94.632 | **27.488** / 21.934 / 39.533 | 68.01 | 27.49 | **2.16 MiB** | 2.52 MiB | 0.40x | `4e7a19abb9f9eb2a` |
+On a shared Linux x86-64 Ryzen 7 PRO 8845HS, CPU 2 under `flock ~/.cache/shelf/.bench-cpu.lock`, `pionc` 0.1.0 (ABI v0.44, `1c9c44f7`) and Rust 1.100.0 with `lru` 0.12.5 (default hashbrown + foldhash), both release. The workload and checksums are unchanged. Each LRU holds 4,096 entries. Hot hit runs 2M lookups, Zipf churn runs 1M lookups with insertion on misses, and put + evict runs 1M writes.
 
-Notes: Pion `LruCache[K, V]` uses an intrusive doubly-linked node pool with free-slot reuse and an open-addressing hash index (zero per-op heap allocation on cache hits and steady-state node slot reuse; sustained key churn periodically rebuilds the hash slot array to clear tombstones), achieving lower peak RSS than Rust `lru` across all three workloads while trailing LLVM-optimized Rust `lru` at 0.35–0.42x throughput. Dead-code elimination probe on an `OrderedMap`-only `--release` binary confirms **0 `LruCache` symbols** and **`+0 B` `.text`** (`17156 B` vs `17156 B`).
+**Hot hits still trail Rust, Zipf churn is close to parity, and eviction is faster.** The five-round comparison gave 0.83×, 0.93× and 1.17× respectively. To control for changing host load, the following comparison interleaves Rust, the baseline at `2ae076cd` and the new build with `scripts/bench_compare.py` (one warmup, 15 rounds). Relative speeds use Rust for LRU and the previous Pion build for OrderedMap.
+
+| Workload | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Relative speed |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hot hit | Rust 0.12.5 | 14.340 | 12.306 | 15.743 | 7.17 | 2.32 MiB | 1.00x (baseline) |
+| Hot hit | Pion 0.2.0 | 42.141 | 39.348 | 48.328 | 21.07 | 1.80 MiB | 0.34x |
+| Hot hit | Pion 0.3.0 | 19.325 | 17.404 | 21.105 | 9.66 | 1.74 MiB | 0.74x |
+| Zipf churn | Rust 0.12.5 | 26.959 | 22.050 | 37.870 | 26.96 | 2.61 MiB | 1.00x (baseline) |
+| Zipf churn | Pion 0.2.0 | 76.182 | 70.185 | 84.004 | 76.18 | 1.81 MiB | 0.35x |
+| Zipf churn | Pion 0.3.0 | 26.381 | 23.575 | 34.956 | 26.38 | 1.73 MiB | 1.02x |
+| Put + evict | Rust 0.12.5 | 24.730 | 19.261 | 34.246 | 24.73 | 2.59 MiB | 1.00x (baseline) |
+| Put + evict | Pion 0.2.0 | 65.160 | 60.360 | 79.302 | 65.16 | 1.80 MiB | 0.38x |
+| Put + evict | Pion 0.3.0 | 18.911 | 16.519 | 27.534 | 18.91 | 1.74 MiB | 1.31x |
+| OrderedMap | Pion 0.2.0 | 28.886 | 26.792 | 35.502 | 111.10 | 14.11 MiB | 1.00x (baseline) |
+| OrderedMap | Pion 0.3.0 | 31.619 | 25.281 | 45.217 | 121.61 | 14.11 MiB | 0.91x |
+
+The LRU medians fell by 54.1%, 65.4% and 71.0% from 0.2.0. OrderedMap's median rose by 9.5% and p95 rose by 27.4% in this shared-host run. The two OrderedMap-only release executables were byte-identical (SHA-256 `b9844e114e5d5d08cdbe5d980f4e9940d8273be4bd533c97120584e3ca4c0564`), with 38,864 bytes total, 17,521 bytes of `.text` (+0 B) and zero `LruCache` symbols.
+
+The bucket chains avoid tombstone rebuilds. A full unit-weight cache reuses the LRU node. Each hit immediately splices its node to the front. The `bench --profile=alloc,rc` runs around the same workload functions showed 12 → 16, 248 → 16 and 339 → 16 managed allocations, including setup and checksum formatting. Cumulative array backing allocations fell from 327,536 / 8,060,784 / 11,042,672 bytes to 196,640 bytes each. The new integer workloads each recorded one retain and 17 releases. Profiling times are excluded.
+
+The release SSA for `get[Int, Int]` still calls `Int::key_hash` and `Int::key_eq`. A first-bucket hit checks the bucket and tuple array bounds, tests the optional key and validates four link indices on promotion. No per-hit allocation or reference count change was observed.
+
+<details>
+<summary>Five-round two-way runs and full stdout checksums</summary>
+
+Run `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 2 sh packages/ordered_collections/bench/run_lru_bench.sh` and `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 2 sh packages/ordered_collections/bench/run_bench.sh`. Both use one warmup and five interleaved rounds. The OrderedMap baseline here is Node.
+
+| Workload | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Relative speed |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hot hit | Rust 0.12.5 | 16.326 | 12.825 | 20.699 | 8.16 | 2.36 MiB | 1.00x (baseline) |
+| Hot hit | Pion 0.3.0 | 19.780 | 18.557 | 20.567 | 9.89 | 1.72 MiB | 0.83x |
+| Zipf churn | Rust 0.12.5 | 27.211 | 26.698 | 30.105 | 27.21 | 2.56 MiB | 1.00x (baseline) |
+| Zipf churn | Pion 0.3.0 | 29.288 | 24.476 | 30.980 | 29.29 | 1.72 MiB | 0.93x |
+| Put + evict | Rust 0.12.5 | 24.164 | 21.736 | 27.447 | 24.16 | 2.53 MiB | 1.00x (baseline) |
+| Put + evict | Pion 0.3.0 | 20.632 | 18.481 | 24.432 | 20.63 | 1.73 MiB | 1.17x |
+| OrderedMap | `node_map` | 94.253 | 87.803 | 103.126 | 362.51 | 81.96 MiB | 1.00x (baseline) |
+| OrderedMap | `python_dict` | 82.531 | 78.863 | 89.022 | 317.43 | 23.44 MiB | 1.14x |
+| OrderedMap | `pion_ordered_map` | 26.511 | 25.180 | 28.472 | 101.97 | 14.04 MiB | 3.56x |
+
+- Hot hit SHA-256 `23564bbbf89946f52fcdcde460a8f29df70a542859b3055154f758b237087946`
+- Zipf churn SHA-256 `728a85f39527b484d582427ce46ee5ab8f015f51bc9c4c9000f5c12b4ad0d040`
+- Put + evict SHA-256 `4e7a19abb9f9eb2ad582b3956cc6a6db031259f2e0fa6072fbd9dbd07270767d`
+- OrderedMap SHA-256 `7672f8f6c80e2db4276f103bc796007252ddd71558ebf3c20cb1eb86f4b665a1`
+
+</details>
+
+<details>
+<summary>Integer key distribution and hash comparison</summary>
+
+Both `Int` and `UInt` retain the 0.2.0 lowbias32 bucket hash. With 4,096 keys of the form `i * stride` and 16,384 buckets, the release test requires at least 3,200 occupied buckets at each stride. The folded Fibonacci candidate failed this check. The single-multiply candidate passed it but did not consistently improve aligned-key workloads.
+
+| Stride | Retained lowbias32 | Folded Fibonacci | Single multiply |
+| ---: | ---: | ---: | ---: |
+| 1 | 3629 | 4096 | 3683 |
+| 2 | 3645 | 4096 | 3636 |
+| 4 | 3639 | 3191 | 3680 |
+| 8 | 3609 | 2101 | 3751 |
+| 16 | 3596 | 2752 | 3588 |
+| 32 | 3620 | 2644 | 3348 |
+| 64 | 3630 | 2425 | 3261 |
+| 128 | 3642 | 2146 | 3391 |
+| 256 | 3627 | 2691 | 3610 |
+| 512 | 3622 | 2838 | 3619 |
+| 1024 | 3624 | 3099 | 3705 |
+| 2048 | 3619 | 3201 | 3689 |
+| 4096 | 3634 | 4096 | 3676 |
+
+With 131,072 slots at 75% load, simulated linear insertion averaged 2.48 and 2.50 probes at strides 32 and 64 with lowbias32, versus 16.43 and 15.98 with folded Fibonacci. The regression test measures actual OrderedMap displacement one entry below the growth threshold and requires fewer than four probes per entry on average.
+
+The following 260k-operation OrderedMap runs use integer keys with the indicated strides instead of strings. Only the Int and UInt bucket mixers differ between builds. Each run uses one warmup and 21 interleaved rounds on CPU 2, reversing the starting implementation for run 2. The candidate drops lowbias32's second multiplication and final xor-shift. Both runs verified identical output SHA-256 across implementations.
+
+| Stride | Run | lowbias32 median / p95 (ms) | Single multiply median / p95 (ms) | Candidate speed | SHA-256 |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 32 | 1 | 14.302 / 18.497 | 13.564 / 18.389 | 1.05x | `e9bae315fdbf9ffafac55bbadecd82d1cdafd10cc87af9e29546760fc2c776b9` |
+| 64 | 1 | 13.689 / 19.616 | 13.271 / 18.892 | 1.03x | `b8a142702821c87c8b316560d1d6f3281aaa129885b2da9c60223b7fff254d43` |
+| 32 | 2 | 13.978 / 16.160 | 15.050 / 17.803 | 0.93x | `e9bae315fdbf9ffafac55bbadecd82d1cdafd10cc87af9e29546760fc2c776b9` |
+| 64 | 2 | 37.654 / 54.110 | 36.104 / 52.721 | 1.04x | `b8a142702821c87c8b316560d1d6f3281aaa129885b2da9c60223b7fff254d43` |
+
+</details>
 
 ## pinyin v0.1.0
 

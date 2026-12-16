@@ -6,11 +6,16 @@ Zero-dependency, 100% pure-Pion, `World`-free collection and iterator package pr
 
 `MIT`
 
+## Migration to 0.3.0
+
+All 14 `LruCache` storage fields are now `priv mut`. All 25 public method signatures are unchanged. Code that read or wrote fields directly or constructed a struct literal must use `new` or `with_max_weight` and the accessors below.
+
 ## Public API
 
 - **`OrderedMap[K, V]`**: Insertion-order preserving hash map with `MapKey` trait, `new`, `new_by(hash, eq)`, `set`, `get`, `remove`, `contains`, `each`, `keys`, `values`, `length`, cursor accessors (`slot_len`, `slot_live`, `slot_key`, `slot_val` — callers must verify `slot_live(i)` before reading key/value, as `remove` clears dead slots immediately to release RC references), and lazy iterators (`ordered_map_iter2`, `ordered_map_iter_lazy`, `ordered_map_keys_iter`, `ordered_map_values_iter`). Internal storage fields (`keys_tbl`, `evals`) are implementation details and not part of the stability contract; use `values()` / `slot_live(i)` instead.
 - **`OrderedSet[T]`**: Insertion-order preserving hash set (`add`, `remove`, `contains`, `each`, `length`, set operations).
-- **`LruCache[K, V]`**: O(1) amortized access-order LRU cache backed by an intrusive doubly-linked node pool, free-slot list, and open-addressing hash index (`MapKey`).
+- **`LruCache[K, V]`**: O(1) amortized access-order LRU cache backed by an intrusive doubly-linked node pool, free-slot list, and chained hash index (`MapKey`).
+  - **Storage in 0.3.0** — Each hit updates recency immediately. The pool stores key/value pairs together and links in adjacent integer slots. Full unit-weight caches reuse the tail on insertion. The first non-unit weight materializes the weight table. Use the documented methods to inspect entries as the backing fields have changed.
   - **Constructors**:
     - `LruCache::new(cap : Int) -> LruCache[K, V]`: entry-count bounded (`cap <= 0` safely disables caching without panicking; insertions are ignored).
     - `LruCache::with_max_weight(max_weight : Int64, max_entries~ : Int = 0) -> LruCache[K, V]`: weight/byte bounded with optional `max_entries > 0` ceiling (`max_weight <= 0L` disables caching; negative weights are clamped to `0L`; single entries with `weight > max_weight` are rejected and drop any stale existing entry for that key; updating an existing key's weight never evicts the updated key itself; across both modes, writes whose resulting total weight would exceed `Int64::MAX` are rejected so `current_weight()` never overflows).
@@ -21,40 +26,27 @@ Zero-dependency, 100% pure-Pion, `World`-free collection and iterator package pr
 
 ## Hashing & Security Note
 
+Integer keys retain the lowbias32 bucket hash. For strides 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048 and 4096, the 4,096-key test used 3,629, 3,645, 3,639, 3,609, 3,596, 3,620, 3,630, 3,642, 3,627, 3,622, 3,624, 3,619 and 3,634 buckets respectively. All exceeded the 3,200 minimum.
+
 By default, `OrderedMap::new()` and `LruCache::new()` use deterministic 32-bit hashing (`MapKey`) so iteration order and bucket layout are reproducible for trusted keys. **It is not hash-flooding resistant**: when storing untrusted / attacker-controlled keys in `OrderedMap`, construct the map via `OrderedMap::new_by(hash, eq)` and supply a keyed hash function (e.g., SipHash or a secret-keyed PRF).
 
 ## Verification
 
-- **Unit & Differential Tests**: 26 / 26 test groups pass (`pionc test --only-pkg packages/ordered_collections`), including ported Rust `lru` test cases, edge capacities (`cap <= 0`, `cap == 1`), `Int64::MAX` total-weight overflow protection, hash slot threshold overflow arithmetic tests, weight growth self-preservation, 100% hash collision & 5k tombstone churn tests, and a 12,000-op randomized differential fuzz test against a naive reference oracle with per-step structural invariant verification.
+- **Unit & Differential Tests**: 30 / 30 test groups pass (`pionc test --only-pkg packages/ordered_collections`), including ported Rust `lru` test cases, edge capacities (`cap <= 0`, `cap == 1`), `Int64::MAX` total-weight overflow protection, bucket size saturation and power-of-two stride tests, weight growth self-preservation, 100% hash collision & 5k bucket churn tests, and a 12,000-op randomized differential fuzz test against a naive reference oracle with per-step structural invariant verification.
 - **4-Mode `wasm_smoke`**: Native debug, Native release, Wasm32 debug (Node + `pion_wasm_rt.mjs`), and Wasm32 release produce byte-identical stdout (`110 B`, `sha256: f45a1c593b13dff846416f7eae5be9cc48af929bf41987b393f493d6e80d5aa3`).
 - **Concurrency & Globals**: 0 mutable globals in `.pionsig`; 8-thread `packages/ordered_collections/thread_smoke` passes (`wrong=0`).
-- **ELF DCE Probe**: OrderedMap-only `--release` binary has 0 `LruCache` symbols (`nm`) and `+0 B` `.text` (`17156 B` vs `17156 B`).
+- **ELF DCE Probe**: OrderedMap-only `--release` binary has 0 `LruCache` symbols (`nm`) and `+0 B` `.text` (`17521 B` vs `17521 B`).
 
 ## Benchmarks
 
-### `LruCache[Int, Int]` vs Rust `lru` (`v0.12.5`, `--release`)
+### `LruCache[Int, Int]` vs Rust `lru` 0.12.5
 
-Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.42, self-hosted)` (`--release`, `AFK-surf/pion@974cc451`) via `sh packages/ordered_collections/bench/run_lru_bench.sh` (`scripts/bench_compare.py --warmup 1 --rounds 5`, strictly interleaved, mandatory stdout SHA-256 verification):
+Linux x86-64, CPU 2, `pionc` at `1c9c44f7`, release builds, capacity 4,096. The three-way comparison used one warmup and 15 interleaved rounds. Hot hits trailed Rust in both runs. Zipf churn was close to parity.
 
-| Workload | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `rust_lru`) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hot hit (`cap=4096`, 2M `get`) | `rust_lru` | **25.040** | 17.709 | 27.123 | 12.52 | 2.26 MiB | 1.00x (baseline) |
-| Hot hit (`cap=4096`, 2M `get`) | `pion_lru` | 59.797 | 52.930 | 71.333 | 29.90 | **2.04 MiB** | 0.42x |
-| Zipf churn (`cap=4096`, 1M `get`/`put`) | `rust_lru` | **31.800** | 28.319 | 34.642 | 31.80 | 2.57 MiB | 1.00x (baseline) |
-| Zipf churn (`cap=4096`, 1M `get`/`put`) | `pion_lru` | 90.138 | 83.446 | 99.268 | 90.14 | **2.21 MiB** | 0.35x |
-| `put`+evict (`cap=4096`, 1M `put`) | `rust_lru` | **27.488** | 21.934 | 39.533 | 27.49 | 2.52 MiB | 1.00x (baseline) |
-| `put`+evict (`cap=4096`, 1M `put`) | `pion_lru` | 68.006 | 66.544 | 94.632 | 68.01 | **2.16 MiB** | 0.40x |
+| Workload | 0.2.0 median | 0.3.0 median | Rust median | 0.3.0 vs Rust (15 / 5 rounds) |
+| --- | ---: | ---: | ---: | ---: |
+| Hot hit, 2M gets | 42.141 ms | 19.325 ms | 14.340 ms | 0.74× / 0.83× |
+| Zipf churn, 1M lookups | 76.182 ms | 26.381 ms | 26.959 ms | 1.02× / 0.93× |
+| Put + evict, 1M writes | 65.160 ms | 18.911 ms | 24.730 ms | 1.31× / 1.17× |
 
-- Verified stdout SHA-256: Hot hit `23564bbbf89946f5...`, Zipf churn `728a85f39527b484...`, `put`+evict `4e7a19abb9f9eb2a...`.
-
-### `OrderedMap` 100k insert + 100k lookup + 25k update + 25k remove + 10k reinsert + ordered iterate (260,000 ops)
-
-Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41, self-hosted)` (`--release`, `AFK-surf/pion@7a164387`), Node.js, and Python 3 via `sh packages/ordered_collections/bench/run_bench.sh` (`scripts/bench_compare.py --warmup 1 --rounds 5`, strictly interleaved, 32-bit unsigned checksum with zero JS `BigInt`, mandatory stdout SHA-256 verification).
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `node_map`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `node_map` (V8 `Map`) | 1220.883 | 735.514 | 1658.507 | 4695.71 | 81.95 MiB | 1.00x (baseline) |
-| `python_dict` (`dict`) | 673.992 | 529.080 | 1493.351 | 2592.28 | 23.87 MiB | 1.81x |
-| `pion_ordered_map` | 320.557 | 216.937 | 453.953 | 1232.91 | 12.66 MiB | **3.81x** |
-
-- Verified stdout SHA-256 (`72 B`): `7672f8f6c80e2db4276f103bc796007252ddd71558ebf3c20cb1eb86f4b665a1`
+The byte-identical OrderedMap-only executables took 28.886 ms before and 31.619 ms after the update. See [full benchmark results](../../BENCHMARKS.md#ordered_collections-v030-lrucache-vs-rust-lru) for timings, RSS, stride comparisons and output SHA-256 values.
