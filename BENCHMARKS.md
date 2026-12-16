@@ -10927,3 +10927,13 @@ Platform: `Linux x86_64` (AMD Ryzen 7 PRO 8845HS) | Warmup: `1` | Rounds: `5` (s
 | `lookaround` (lookbehind + lookahead + named captures, 4k lines × 3) | 772 KB | 60.706 | 9.736 | 12.72 MB/s | 79.34 MB/s | 2.28 / 1.91 MiB | 0.16× | `667af2f2df51fa3e` |
 | `backref` (`<tag>.*?</\1>` `/i`, 2k lines × 3) | 303 KB | 19.546 | 4.449 | 15.48 MB/s | 68.01 MB/s | 1.98 / 1.93 MiB | 0.23× | `1ab7337157ab59ba` |
 | `unicode` (`\p{Script=Han}\|\p{Script=Greek}\|\b[a-z]{4,}\b` `/iu`, 2k lines × 3) | 280 KB | 37.154 | 6.392 | 7.54 MB/s | 43.80 MB/s | 2.21 / 2.04 MiB | 0.17× | `f149ebe5843cc971` |
+
+### `js` v0.1.0 vs C QuickJS-ng (`-O2`)
+
+Platform: `Linux x86_64` (AMD Ryzen 7 PRO 8845HS) | Warmup: `1` | Rounds: `5` (strictly interleaved via `scripts/bench_compare.py`) | Stdout SHA-256 verified 100% identical across all rounds.
+
+| Workload | Pion Median (ms) | QuickJS-ng `-O2` Median (ms) | Peak RSS (Pion / QJS) | Ratio vs QJS | Stdout SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `fib` (recursive `fib(24) × 6`) | 237.421 | 40.484 | 2.04 / 3.02 MiB | 0.17× | `99d726a195c8447f` |
+| `array_sort` (1,500 ints × 4, dense + merge sort) | 22.394 | 8.717 | 2.18 / 3.16 MiB | 0.39× | `152b1434e6b3fd78` |
+| `json_transform` (300 objects × 5, JSShape IC + JSON roundtrip) | 10.533 | 8.676 | 3.77 / 3.36 MiB | 0.82× | `28e6af35bbe1ea71` |

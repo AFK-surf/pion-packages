@@ -1,0 +1,113 @@
+#!/bin/sh
+# Head-to-head benchmark: Pion `packages/js` (--release) vs QuickJS-ng (-O2)
+# Strictly interleaved via scripts/bench_compare.py with SHA-256 stdout verification.
+set -eu
+
+REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+PIONC="${PIONC:-pionc}"
+QUICKJS_DIR="${QUICKJS_DIR:-}"
+if [ -z "$QUICKJS_DIR" ] || [ ! -f "$QUICKJS_DIR/build/libqjs.a" ]; then
+  echo "error: set QUICKJS_DIR to a built quickjs-ng checkout containing build/libqjs.a" >&2
+  exit 1
+fi
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pion-js-bench.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+echo "==> Generating synthetic JS benchmark scripts in $TMP_DIR"
+
+# 1. Recursive Fibonacci (function call & stack frame overhead)
+cat > "$TMP_DIR/fib.js" << 'EOF'
+function fib(n) {
+  if (n <= 1) return n;
+  return fib(n - 1) + fib(n - 2);
+}
+let total = 0;
+for (let i = 0; i < 6; i++) {
+  total += fib(24);
+}
+"fib24x6=" + total;
+EOF
+
+# 2. Dense Array + Merge Sort + HOF pipeline
+cat > "$TMP_DIR/array_sort.js" << 'EOF'
+let seed = 1234567;
+function nextRand() {
+  seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+  return seed;
+}
+let checksum = 0;
+for (let r = 0; r < 4; r++) {
+  let arr = [];
+  for (let i = 0; i < 1500; i++) {
+    arr.push(nextRand() % 10000);
+  }
+  arr.sort((a, b) => a - b);
+  let sum = 0;
+  for (let i = 0; i < arr.length; i++) {
+    sum = (sum * 31 + arr[i]) % 1000000007;
+  }
+  checksum = (checksum + sum) % 1000000007;
+}
+"sort1500x4=" + checksum;
+EOF
+
+# 3. Object Shape IC + String + JSON roundtrip
+cat > "$TMP_DIR/json_transform.js" << 'EOF'
+let items = [];
+for (let i = 0; i < 300; i++) {
+  items.push({
+    id: i,
+    name: "item_" + i,
+    score: (i * 17) % 100,
+    active: (i % 2) === 0
+  });
+}
+let checksum = 0;
+for (let r = 0; r < 5; r++) {
+  let raw = JSON.stringify(items);
+  let parsed = JSON.parse(raw);
+  let acc = 0;
+  for (let i = 0; i < parsed.length; i++) {
+    let it = parsed[i];
+    if (it.active) {
+      acc += it.score + it.name.length;
+    }
+  }
+  checksum += acc;
+}
+"json300x5=" + checksum;
+EOF
+
+echo "==> Building Pion Native benchmark (--release)"
+"$PIONC" build --release -o "$TMP_DIR/pion_js_bench" "$REPO_ROOT/packages/js/bench/pion_js"
+
+echo "==> Building C QuickJS-ng benchmark (-O2)"
+cc -O2 -I"$QUICKJS_DIR" "$REPO_ROOT/packages/js/bench/c_quickjs/bench.c" "$QUICKJS_DIR/build/libqjs.a" -lm -lpthread -o "$TMP_DIR/c_qjs_bench"
+
+echo ""
+echo "=== 1. Recursive Fibonacci (fib(24) x 6) ==="
+python3 "$REPO_ROOT/scripts/bench_compare.py" \
+  --title "js fib: fib(24) x 6" \
+  --warmup 1 --rounds 5 \
+  --baseline quickjs_ng \
+  --impl "pion=$TMP_DIR/pion_js_bench $TMP_DIR/fib.js" \
+  --impl "quickjs_ng=$TMP_DIR/c_qjs_bench $TMP_DIR/fib.js"
+
+echo ""
+echo "=== 2. Dense Array + Merge Sort (1,500 ints x 4) ==="
+python3 "$REPO_ROOT/scripts/bench_compare.py" \
+  --title "js array_sort: 1,500 ints x 4" \
+  --warmup 1 --rounds 5 \
+  --baseline quickjs_ng \
+  --impl "pion=$TMP_DIR/pion_js_bench $TMP_DIR/array_sort.js" \
+  --impl "quickjs_ng=$TMP_DIR/c_qjs_bench $TMP_DIR/array_sort.js"
+
+echo ""
+echo "=== 3. Object Shape IC + JSON Roundtrip (300 objects x 5) ==="
+python3 "$REPO_ROOT/scripts/bench_compare.py" \
+  --title "js json_transform: 300 objects x 5" \
+  --warmup 1 --rounds 5 \
+  --baseline quickjs_ng \
+  --impl "pion=$TMP_DIR/pion_js_bench $TMP_DIR/json_transform.js" \
+  --impl "quickjs_ng=$TMP_DIR/c_qjs_bench $TMP_DIR/json_transform.js"
