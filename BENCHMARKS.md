@@ -105,8 +105,8 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `markdown` | v0.6.0 `to_plain_text` 预览（`max_chars: 120`，零 AST 直出 vs 建树） | 20,716 B × 200 | 15.409 ms | 64.145 ms（v0.5.1 建树再提取） | **4.16x** | 3.86 MiB | 3.84 MiB |
 | `markdown` | v0.6.0 `StreamParser` 流式 150 步 × 20 vs 每步全量解析 | 20,716 B | 50.558 ms | 487.423 ms（每步 `parse_document_extended`） | **9.64x** | 2.42 MiB | 4.12 MiB |
 | `markdown` | 对抗：`nested_strong_emph`（v0.1.0 6,019 ms） | 224 KB | 8.4 ms | — | **1.01x**（56 KB 交替基准） | — | — |
-| `texmath` | v0.3.4 500 行 × 20 → MathML（Native，Linux x86_64） | 10,000 ops | **23.20 ms** | 707.59 ms (`node-katex`) | **30.50x**（[同目标 Rust 共同语料 2.70x](#texmath)） | 5.17 MiB | 80.89 MiB |
-| `texmath` | v0.3.4 500 行 × 20 → MathML（Wasm32，Linux x86_64） | 10,000 ops | **137.99 ms** | 707.59 ms (`node-katex`) | **5.13x**（[同目标 Rust 共同语料 1.88x](#texmath)） | 66.47 MiB | 80.89 MiB |
+| `texmath` | v0.3.4 500 行 × 20 → MathML（Native，Linux x86_64） | 10,000 ops | **23.20 ms** | 707.59 ms (`node-katex`) | **30.50x**（[同目标 Rust 61 行规范化等价语料 2.70x](#texmath)） | 5.17 MiB | 80.89 MiB |
+| `texmath` | v0.3.4 500 行 × 20 → MathML（Wasm32，Linux x86_64） | 10,000 ops | **137.99 ms** | 707.59 ms (`node-katex`) | **5.13x**（[同目标 Rust 61 行规范化等价语料 1.88x](#texmath)） | 66.47 MiB | 80.89 MiB |
 | `mermaid` | 对抗布局 `subgraphs 300` / `dense 40` / `wide 2000` / `scc 200` | — | — | `mermaid` 12.3.0 + `dagre` | **217.2x / 110.1x / 87.3x / 82.3x** | — | — |
 | `mermaid` | 稳态 Parse + canonical JSON（`--iters 50`，v0.1.0 记录） | 1.12 MB | 45.997 ms | 13,376.880 ms (`node-mermaid`) | **290.82x** | 2.72 MiB | 252.36 MiB |
 | `mermaid` | v0.4.0 性能波：57 条 merman 官方 fixture（15 类图）端到端 parse + layout + SVG，稳态 20 × 语料（Linux x86_64，单核绑定） | 1.87 MB | **118.785 ms** | 1,004.426 ms (`merman-rs` 0.12.3) | **8.46x** | 5.04 MiB | 28.81 MiB |
@@ -325,7 +325,7 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `jsonschema` | v0.1.1 W2 稳态校验斜率（去除固定开销，2,000 次，Linux x86_64） | — | 2840 ns/op | **1170 ns/op** (`rust_jsonschema_0.29.1`) | 0.41x | — | — |
 | `mime` | 50 MiB multipart | 52,453,980 B | 79.865 ms (656.78 MB/s) | 135.413 ms (`go_stdlib`) | 1.696x | 56.52 MiB | 120.65 MiB |
 | `mime` | Mixed headers | 11,900,000 B | 79.404 ms (149.87 MB/s) | 88.899 ms (`go_stdlib`) | 1.120x | 1.80 MiB | 10.88 MiB |
-| `mime` | Media type | 6,060,000 B | 35.194 ms (172.19 MB/s) | 25.488 ms (`rust_mime`) | 0.724x | 3.41 MiB | 2.18 MiB |
+| `mime` | Media type | 6,060,000 B | 43.908 ms (138.02 MB/s) | 29.354 ms (`rust_mime`) | 0.669x | 3.54 MiB | 2.25 MiB |
 | `mime` | Quoted-printable | 16,777,217 B | 63.969 ms (262.27 MB/s) | 100.410 ms (`go_stdlib`) | 1.570x | 47.14 MiB | 56.39 MiB |
 | `mime` | Magic bytes | 4,770,000 B | 8.832 ms (540.10 MB/s) | 13.544 ms (`rust_infer`) | 1.534x | 1.73 MiB | 2.18 MiB |
 | `mime` | Media / binary | 159,744 ops | 20.107 ms (125.87 ns/op) | 28.321 ms (`rust_infer`) | 1.409x | 26.75 MiB | 14.59 MiB |
@@ -388,7 +388,7 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `hcl` | v0.1.1 大 Terraform 配置（2,111 块）解析 + AST 遍历（× 15，Linux x86_64） | 2,111 blocks | **1270.113 ms** | 2893.458 ms (`go_hcl v2.23.0`) | **2.28x** | **12.67 MiB** | 54.01 MiB |
 | `hcl` | v0.1.1 批量解析 + `EvalContext` 表达式 / `for` / 模板 / 内建函数（× 1,000，Linux x86_64） | 1,000 ops | **125.589 ms** | 1030.191 ms (`go_hcl v2.23.0`) | **8.20x** | **11.09 MiB** | 14.29 MiB |
 | `hcl` | v0.1.1 `format_hcl` vs `hclwrite.Format` 批量规范格式化（× 3,000，逐字节一致，Linux x86_64） | 3,000 ops | **223.281 ms** | 1562.187 ms (`go_hcl v2.23.0`) | **7.00x** | **11.09 MiB** | 35.43 MiB |
-| `email` | W1 MIME tree | 6,345,580 B | 48.138 ms (131.82 MB/s) | 54.702 ms (`rust_mail_parser`) | 1.136x | 2.64 MiB | 2.73 MiB |
+| `email` | W1 MIME tree | 6,345,580 B | 37.401 ms (169.66 MB/s) | 45.108 ms (`rust_mail_parser`) | 1.206x | 2.65 MiB | 2.77 MiB |
 | `email` | W2 Addresses and dates | 12,492,000 B | 124.593 ms (100.26 MB/s) | 736.072 ms (`go_net_mail`) | 5.908x | 2.10 MiB | 12.31 MiB |
 | `email` | W3 DKIM | 2,000 ops | 864.691 ms (432345.45 ns/op) | 284.342 ms (`go_msgauth`) | 0.329x | 1.86 MiB | 12.82 MiB |
 | `jsonpath` | v0.1.1 W1 复杂 K8s / OpenAPI JSONPath 编译 + 查询 + 规范化路径（Linux x86_64，`--rounds 7`） | 120 ops | **170.964 ms** | 487.597 ms (`rust_serde_json_path 0.7.2`) | **2.85x** | **4.75 MiB** | 5.81 MiB |
@@ -847,7 +847,7 @@ v0.2.0 对照：CommonMark 23.001 ms（0.79x，15.73 MiB）、Mixed GFM 29.847 m
 
 Linux x86_64，Ryzen 7 PRO 8845HS，`pion@4dead7c2`、Rust 1.100.0 / math-core 0.9.0、Node.js 24.22.1 / KaTeX 0.19.1。对照版为 `07ae3ea0` 的 0.3.3。两版均为 release，用同一个编译器。每组用 `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 4`，预热一轮，再逐轮轮换起始顺序。计时包含进程启动、首次输出和 Wasm32 的 Node 宿主。见[复现步骤](packages/texmath/README.md#rust-mathml-comparison)。
 
-**61 行共同语料 × 1,000，7 轮**。52 个不同公式，54 行属于同一分式与根式模板。规范化后 41,788 B，SHA-256 为 `738416d1c78cae136376f23dccb1bce56e7b064fc58b91f99d93c82c7030992f`。
+**61 行共同语料 × 1,000，7 轮**。52 个不同公式，54 行属于同一分式与根式模板。Pion 和 Rust math-core 的规范化输出逐字节相同，Native 为 2.70×，Wasm32 为 1.88×。规范化后 41,788 B，SHA-256 为 `738416d1c78cae136376f23dccb1bce56e7b064fc58b91f99d93c82c7030992f`。
 
 | 实现 | 中位数 ms | 最小值 ms | P95 ms | ns/op | 峰值 RSS MiB | 同目标 Rust / 本行 | 相对 0.3.3 耗时 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -858,7 +858,7 @@ Linux x86_64，Ryzen 7 PRO 8845HS，`pion@4dead7c2`、Rust 1.100.0 / math-core 0
 | Pion 0.3.4 Native | 76.814 | 48.779 | 81.413 | 1259.25 | 2.30 | 2.70× | -73.25% |
 | Pion 0.3.4 Wasm32 | 211.223 | 159.625 | 233.311 | 3462.67 | 63.19 | 1.88× | -68.07% |
 
-**500 行全量 × 20，25 轮**。两版 Pion 与 KaTeX 原始输出逐字节相同，314,336 B，SHA-256 为 `7c3c83901ff427fecac643e702c47cb71e546e8ef1641c429a7b11a57db2e9fa`。Rust 两端输出一致，292,569 B，SHA-256 为 `7744dc45c79202f6f334a698c08be3ffb505f85a07a1920600617f7c33ca110f`。Rust 在间距、重音和矩阵属性上有差异，全量跨渲染器倍率只比较吞吐。
+**500 行全量 × 20，25 轮**。两版 Pion 与 KaTeX 原始输出逐字节相同，314,336 B，SHA-256 为 `7c3c83901ff427fecac643e702c47cb71e546e8ef1641c429a7b11a57db2e9fa`。Rust 两端输出一致，292,569 B，SHA-256 为 `7744dc45c79202f6f334a698c08be3ffb505f85a07a1920600617f7c33ca110f`。Rust 在间距、重音和矩阵属性上有差异，全量倍率（Native 2.06×、Wasm32 1.29×）仅作**吞吐诊断（throughput diagnostic）**，不计入等价胜负。
 
 | 实现 | 中位数 ms | 最小值 ms | P95 ms | ns/op | 峰值 RSS MiB | 同目标 Rust / 本行 | 相对 0.3.3 耗时 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -2995,6 +2995,20 @@ Because short batch runs (20–85 ms) include fixed process start-up, file I/O, 
 
 ### mime
 
+#### v0.2.2 Media type
+
+Linux x86-64, shared Ryzen 7 PRO 8845HS, Pion `1c9c44f7` and Rust 1.100.1 release. Each comparison used the standard drivers and `scripts/bench_compare.py` under `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 2`, one warmup and 101 measured pairs alternating the starting implementation. Times are median/min/p95. Ratios divide reference time by Pion time. For paired log ratios x, GM = exp(mean(x)) and the one-sided 95% lower bound LB95 = exp(mean(x) − t₀.₉₅,₁₀₀ × sd(x)/√101). Each row uses its own paired run.
+
+| Reference | Reference ms | Pion ms | ns/op (ref / Pion) | Peak MiB (ref / Pion) | Median ratio | Paired GM | LB95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pion 0.2.1 at `ac5b45f5` | 48.550/33.208/62.448 | 45.184/31.150/60.693 | 242.75 / 225.92 | 3.70 / 3.54 | 1.075× | 1.057× | 1.031× |
+| Rust `mime` 0.3.18 | 29.354/22.193/30.561 | 43.908/29.966/47.080 | 146.77 / 219.54 | 2.25 / 3.54 | 0.669× | 0.673× | 0.666× |
+| Go 1.27.0 stdlib | 71.387/48.233/92.056 | 42.591/29.264/52.722 | 356.93 / 212.96 | 12.70 / 3.57 | 1.676× | 1.710× | 1.670× |
+
+Stdout SHA-256 `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6` matched every invocation.
+
+The 200,000-parse median fell 6.9% from 0.2.1. Reusing immutable strings for common registered types and reserving space for simple parameters reduced managed allocations from 1,441,030 to 1,101,030 (−23.6%) and managed bytes from 77.189 to 64.549 MB (−16.4%). The standard corpus repeats ten header forms, seven of which use the canonical path. The result depends on that mix. Each public `MediaType` still owns two `String` fields and a fresh mutable `Array[Param]`. The profile recorded 200,000 parameter arrays and 200,000 `essence()` concatenations (10.56 MB for the concatenations). Rust returns an essence slice. This explains part of the remaining difference without establishing a hard lower bound.
+
 #### v0.2.1
 
 Run `sh packages/mime/bench/run_bench.sh` and `sh packages/mime/bench/run_sniff_type.sh <output-directory>`. References are Go stdlib, Rust `mime 0.3.18`, `infer 0.16.0` for magic bytes and `infer 0.22.0` for structured files.
@@ -3502,6 +3516,19 @@ SHA-256: `7a4ec307b3a987955ac58fb6a748b43c0242950e35c5a4b48480c14a7de98224`
 
 ### email
 
+#### v0.1.5 W1 MIME tree
+
+Linux x86-64, shared Ryzen 7 PRO 8845HS, Pion `1c9c44f7` and Rust 1.100.1 release. Each comparison used the standard drivers and `scripts/bench_compare.py` under `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 2`, one warmup and 101 measured pairs alternating the starting implementation. Times are median/min/p95. Ratios divide reference time by Pion time. For paired log ratios x, GM = exp(mean(x)) and the one-sided 95% lower bound LB95 = exp(mean(x) − t₀.₉₅,₁₀₀ × sd(x)/√101). Each row uses its own paired run.
+
+| Reference | Reference ms | Pion ms | ns/op (ref / Pion) | Peak MiB (ref / Pion) | Median ratio | Paired GM | LB95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pion 0.1.4 at `ac5b45f5` | 33.086/27.119/44.174 | 28.615/25.080/39.402 | 6617.23 / 5722.91 | 4.00 / 3.99 | 1.156× | 1.114× | 1.093× |
+| Rust `mail-parser` 0.9.4 | 45.108/28.371/49.292 | 37.401/24.979/40.164 | 9021.53 / 7480.24 | 2.77 / 2.65 | 1.206× | 1.188× | 1.169× |
+
+Stdout SHA-256 `38ce7a358e162dc3d24eac354cec116c69bb18e9285ee0bf01e87773ce8a59d4` matched every invocation.
+
+The W1 median fell 13.5% from 0.1.4. The header scanner records the first case-insensitive occurrence of each MIME field as it appends headers and passes the same work item to the iterative tree parser. Adjacent byte slices and string conversions compile into a single copy. Folded headers and encoded words write literal ranges directly. A separate allocation profile over 5,000 messages recorded 480,295 → 340,295 managed allocations (−29.1%) and 39.575 → 33.655 MB (−15.0%). W2 and W3 below are historical measurements.
+
 #### v0.1.4
 
 Run `sh packages/email/bench/run_bench.sh`. W1 parses 250 distinct messages 20 times, hashes the decoded subject, both bodies and attachments, and compares with Rust `mail-parser 0.9.4`. W2 compares 100,000 address and date operations with Go `net/mail`. W3 compares 2,000 build, sign and verify cycles with Go `go-msgauth 0.7.0`.
@@ -3555,6 +3582,8 @@ A separate diagnostic build timed the same W3 calls using Linux thread CPU time 
 | Builder, tag handling, checksum and remaining work | 53.269 | 52.835 | 5.78% |
 | Ed25519 subtotal | 780.198 | 776.050 | 89.17% |
 | All other work | 102.677 | 98.073 | 10.83% |
+
+**W3 DKIM (0.329× Go) remains a separate cryptography performance issue.** Constant-time `crypto::ed25519` signing and verification account for 93.69% of the measured loop. This parser update leaves the cryptographic implementation and its constant-time requirements unchanged.
 
 A second 25-round diagnostic timed only the two Ed25519 calls and the full loop to reduce timer overhead. Their combined share was 93.48% before and 93.69% after the change. The median remaining CPU time fell from 56.039 to 50.447 ms per 2,000 messages (−10.0%). The fully instrumented table above includes substantially more clock reads.
 
@@ -7834,7 +7863,7 @@ peak RSS in decimal MB.
 | mixed deserialize | 5 | 136.775/131.446/251.774 | 198.696/193.882/228.098 | 111.0 / 5.90 | 661.1 / 5.51 | 455.1 / 5.77 | 1.453× | `7e11da183a2831b9` |
 
 13 of 15 workloads reached a median ratio of at least 1.00× (0.937–1.732×).
-For sparse serialize, Pion took 5.132 ms longer than Rust (6.7% more time over 21 rounds).
+For sparse serialize, the five-round before/after comparison was 202.240 → 121.334 ms (−40.0%). The separate 21-round comparison measured Pion at 82.003 ms and Rust at 76.871 ms (0.937×). Pion took 5.132 ms longer (+6.7%). Only the five-round samples enter the reduction calculation.
 For sparse deserialize, Pion took 1.352 ms longer than Rust (1.1% more time over 63 rounds).
 
 Each of the 100 serialize calls computes the layout and writes a fresh
@@ -7864,9 +7893,13 @@ The lookup metadata and earlier bitmap promotion can increase peak RSS.
 
 ## `ordered_collections` v0.3.0: `LruCache` vs Rust `lru`
 
+Hash lookup is expected amortized O(1) under a well-distributed hash. Collisions can lengthen the bucket chain. These LRU results exclude the FIFO (0.69×), deque (0.77×) and FIFO map (0.62×) workloads introduced in #323 and reported separately for v0.4.0.
+
 Version 0.3.0 marks all 14 storage fields of `LruCache` as `priv mut`. All 25 public method signatures are unchanged. Direct field access and struct literals from 0.2.0 require migration to the constructors and methods.
 
 On a shared Linux x86-64 Ryzen 7 PRO 8845HS, CPU 2 under `flock ~/.cache/shelf/.bench-cpu.lock`, `pionc` 0.1.0 (ABI v0.44, `1c9c44f7`) and Rust 1.100.0 with `lru` 0.12.5 (default hashbrown + foldhash), both release. The workload and checksums are unchanged. Each LRU holds 4,096 entries. Hot hit runs 2M lookups, Zipf churn runs 1M lookups with insertion on misses, and put + evict runs 1M writes.
+
+**Zipf remains near parity without a stable lead.** A separate two-way run at `ac5b45f5` used the same CPU lock, Pion `1c9c44f7`, Rust 1.100.1 and `lru` 0.12.5. After one warmup, 41 alternating pairs produced identical stdout in every run (SHA-256 below). Median/min/p95 in ms were 30.376/23.153/32.226 for Pion and 30.035/21.848/34.662 for Rust (30.38/30.03 ns per operation, peak RSS 1.77/2.60 MiB). The median ratio was 0.989×. The geometric mean of paired Rust/Pion ratios was 1.013× with a one-sided 95% Student t lower bound of 0.996× on exponentiating the log interval.
 
 **Hot hits still trail Rust, Zipf churn is close to parity, and eviction is faster.** The five-round comparison gave 0.83×, 0.93× and 1.17× respectively. To control for changing host load, the following comparison interleaves Rust, the baseline at `2ae076cd` and the new build with `scripts/bench_compare.py` (one warmup, 15 rounds). Relative speeds use Rust for LRU and the previous Pion build for OrderedMap.
 
@@ -8390,6 +8423,8 @@ _SHA-256 verified identical across all implementations and rounds: `5a86f0559cf0
 | `pion` (`packages/docx`) | 31.593 | 30.006 | 39.485 | 4.20 | 4.09 MiB | **1.79x** |
 
 ## ogg
+
+**Write retest at `ac5b45f5`.** On Linux x86-64 (Ryzen 7 PRO 8845HS), Pion `1c9c44f7` and Rust 1.100.1 (`ogg` 0.9.2), both release, ran the same 20,000-packet workload via `scripts/bench_compare.py` under `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 2`. One warmup and 41 alternating pairs matched the write SHA-256 below on every run. Median/min/p95 were 61.355/59.085/73.385 ms for Pion and 78.469/77.124/83.826 ms for Rust (3067.74/3923.46 ns per packet, peak RSS 15.64/8.83 MiB). Rust/Pion was 1.279× by medians and 1.252× by paired geometric mean, with a one-sided 95% Student t lower bound of 1.234× computed in log space. The original five-round results follow.
 
 Native release builds on Linux x86-64, with Pion `974cc451558060e28affaa6d83adeececbb50a2f`
 against Rust `ogg` `0.9.2` (`opt-level = 3`, `lto = "thin"`). Run via
