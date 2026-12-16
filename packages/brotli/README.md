@@ -1,4 +1,4 @@
-# `brotli` (`v0.1.8`)
+# `brotli` (`v0.1.9`)
 
 Pure Pion implementation of the **Brotli (RFC 7932)** decompressor with zero external dependencies, zero `extern "C"`, and no `World` requirement.
 
@@ -60,6 +60,10 @@ pionc run --target wasm32 --release packages/brotli/wasm_smoke
 ```
 
 ## Head-to-head benchmarks
+
+Version 0.1.9 groups code-length symbols by bit length and builds a 32-byte lookup table. The same per-decode workspace holds the histogram and packed symbols. Single-tree headers return the three root arrays directly.
+
+### Version 0.1.8
 
 Version 0.1.8 shares a single 82-slot workspace across code-length histograms, canonical cursors and the length decoder. Direct roots now handle variable-length insertions, dictionary references and overlap. A command that runs out of lookahead resumes at its original bit position. Full eight-bit literal trees use bit reversal. If a context map references such a tree, dispatch once per meta-block so the ordinary loop requires no extra per-literal branch. The static dictionary is stored as immutable bytes for bounded bulk copies.
 
