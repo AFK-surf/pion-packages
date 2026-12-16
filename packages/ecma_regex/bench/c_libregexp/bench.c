@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
     int flags = 0;
     int use_u16 = 0;
     if (strcmp(mode, "lookaround") == 0) {
-        pat = "(?<=\\[)(?<level>INFO|WARN|ERROR)(?=\\])\\s+(?<mod>[a-z0-9_-]+):\\s+req=(?<req>[0-9a-f]{8})(?=\\s|$)";
+        pat = "(?<=\\[)(?<level>INFO|WARN|ERROR)(?=\\])\\]\\s+(?<mod>[a-z0-9_-]+):\\s+req=(?<req>[0-9a-f]{8})(?=\\s|$)";
         flags = 0;
         use_u16 = 0;
     } else if (strcmp(mode, "backref") == 0) {
@@ -125,6 +125,10 @@ int main(int argc, char **argv) {
         int pos = 0;
         while (pos <= clen) {
             int ret = lre_exec(capture, bc, cbuf, pos, clen, cbuf_type, NULL);
+            if (ret < 0) {
+                fprintf(stderr, "exec error: %d\n", ret);
+                return 2;
+            }
             if (ret != 1) break;
             int s0 = (int)((capture[0] - cbuf) >> shift);
             int e0 = (int)((capture[1] - cbuf) >> shift);
@@ -137,6 +141,11 @@ int main(int argc, char **argv) {
                 pos = e0;
             }
         }
+    }
+
+    if (total_matches <= 0) {
+        fprintf(stderr, "benchmark error: expected >0 matches for mode=%s\n", mode);
+        return 3;
     }
 
     printf("mode=%s\n", mode);

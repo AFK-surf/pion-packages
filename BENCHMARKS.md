@@ -10924,6 +10924,6 @@ Platform: `Linux x86_64` (AMD Ryzen 7 PRO 8845HS) | Warmup: `1` | Rounds: `5` (s
 
 | Workload | Input (total) | Pion Median (ms) | C `libregexp` `-O2` Median (ms) | Pion Throughput | C Throughput | Peak RSS (Pion / C) | Ratio vs C | Stdout SHA-256 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
-| `lookaround` (lookbehind + lookahead + named captures, 4k lines × 3) | 772 KB | 143.776 | 23.543 | 5.37 MB/s | 32.81 MB/s | 2.24 / 1.93 MiB | 0.16× | `11c569efef6d66b2` |
-| `backref` (`<tag>.*?</\1>` `/i`, 2k lines × 3) | 303 KB | 47.627 | 16.380 | 6.35 MB/s | 18.47 MB/s | 2.00 / 1.82 MiB | 0.34× | `1ab7337157ab59ba` |
-| `unicode` (`\p{Script=Han}\|\p{Script=Greek}\|\b[a-z]{4,}\b` `/iu`, 2k lines × 3) | 280 KB | 79.614 | 12.106 | 3.52 MB/s | 23.13 MB/s | 2.21 / 2.05 MiB | 0.15× | `f149ebe5843cc971` |
+| `lookaround` (lookbehind + lookahead + named captures, 4k lines × 3) | 772 KB | 60.706 | 9.736 | 12.72 MB/s | 79.34 MB/s | 2.28 / 1.91 MiB | 0.16× | `667af2f2df51fa3e` |
+| `backref` (`<tag>.*?</\1>` `/i`, 2k lines × 3) | 303 KB | 19.546 | 4.449 | 15.48 MB/s | 68.01 MB/s | 1.98 / 1.93 MiB | 0.23× | `1ab7337157ab59ba` |
+| `unicode` (`\p{Script=Han}\|\p{Script=Greek}\|\b[a-z]{4,}\b` `/iu`, 2k lines × 3) | 280 KB | 37.154 | 6.392 | 7.54 MB/s | 43.80 MB/s | 2.21 / 2.04 MiB | 0.17× | `f149ebe5843cc971` |
