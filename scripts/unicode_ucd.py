@@ -102,13 +102,90 @@ fn {name}(cp : Int) -> Int {{
   if cp.reinterpret_as_uint() >= {limit}U {{
     return 0
   }}
-  let group = {data_name}.code_unit_at(cp >> 10)
-  let pos = {len(root)} + ((group << 5) | ((cp >> 5) & 31)) * 2
-  let leaf = {data_name}.code_unit_at(pos) | ({data_name}.code_unit_at(pos + 1) << 8)
-  {data_name}.code_unit_at({len(root + middle)} + ((leaf << 5) | (cp & 31)))
+  let blob = {data_name}
+  let pos = {len(root)} + ((blob.code_unit_at(cp >> 10) << 5) | ((cp >> 5) & 31)) * 2
+  let leaf = blob.code_unit_at(pos) | (blob.code_unit_at(pos + 1) << 8)
+  blob.code_unit_at({len(root + middle)} + ((leaf << 5) | (cp & 31)))
 }}
 """
     return source
+
+
+def int_trie(name, values, width=1, leaf_bits=4):
+    """Encode integer values (`width` little-endian bytes each) with leaves of
+    2**leaf_bits codepoints and groups of 32 leaf IDs. Codepoints at or past the
+    last nonzero value read as zero."""
+    leaf = 1 << leaf_bits
+    span = leaf * 32
+    limit = len(values)
+    while limit and values[limit - 1] == 0:
+        limit -= 1
+    values = list(values[:limit]) + [0] * ((-limit) % span)
+    leaves = {}
+    leaf_ids = []
+    for i in range(0, len(values), leaf):
+        block = tuple(values[i:i + leaf])
+        leaf_ids.append(leaves.setdefault(block, len(leaves)))
+    root = []
+    groups = {}
+    for i in range(0, len(leaf_ids), 32):
+        group = tuple(leaf_ids[i:i + 32])
+        root.append(groups.setdefault(group, len(groups)))
+    assert max(root) < 256 and len(leaves) < 65536
+    root = bytes(root)
+    middle = b"".join(index.to_bytes(2, "little") for group in groups for index in group)
+    data = b"".join(v.to_bytes(width, "little") for block in leaves for v in block)
+    blob = root + middle + data
+    shift = leaf_bits + 5
+    data_name = f"{name}_blob"
+    if width == 1:
+        read = f"{data_name}.code_unit_at(at)"
+    else:
+        assert width == 2
+        read = f"{data_name}.code_unit_at(at) | ({data_name}.code_unit_at(at + 1) << 8)"
+    at = f"{len(root + middle)} + ((leaf << {leaf_bits}) | (cp & {leaf - 1}))"
+    if width != 1:
+        at = f"{len(root + middle)} + ((leaf << {leaf_bits}) | (cp & {leaf - 1})) * {width}"
+    tail = f"  {read}\n"
+    return string_bytes(data_name, blob) + f"""
+fn {name}(cp : Int) -> Int {{
+  if cp.reinterpret_as_uint() >= {limit}U {{
+    return 0
+  }}
+  let group = {data_name}.code_unit_at(cp >> {shift})
+  let pos = {len(root)} + ((group << 5) | ((cp >> {leaf_bits}) & 31)) * 2
+  let leaf = {data_name}.code_unit_at(pos) | ({data_name}.code_unit_at(pos + 1) << 8)
+  let at = {at}
+""" + tail + "}\n"
+
+
+def two_stage_table(name, values, table, block_bits):
+    """Map codepoints to an index into `table` (a list of ints) with a byte per block of
+    2**block_bits codepoints naming a deduplicated block of byte indices. Codepoints at or
+    past the last nonzero index read as table[0]."""
+    block = 1 << block_bits
+    limit = len(values)
+    while limit and values[limit - 1] == 0:
+        limit -= 1
+    values = list(values[:limit]) + [0] * ((-limit) % block)
+    blocks = {}
+    stage1 = []
+    for i in range(0, len(values), block):
+        stage1.append(blocks.setdefault(tuple(values[i:i + block]), len(blocks)))
+    assert len(blocks) <= 256 and max(values) < len(table) <= 256
+    blob = bytes(stage1) + bytes(v for b in blocks for v in b)
+    entries = ", ".join(str(v) for v in table)
+    return string_bytes(f"{name}_blob", blob) + f"""
+let {name}_table : ImmArray[Int] = [{entries}]
+
+fn {name}(cp : Int) -> Int {{
+  if cp.reinterpret_as_uint() >= {limit}U {{
+    return {table[0]}
+  }}
+  let block = {name}_blob.code_unit_at(cp >> {block_bits})
+  {name}_table[{name}_blob.code_unit_at({len(stage1)} + ((block << {block_bits}) | (cp & {block - 1})))]
+}}
+"""
 
 
 def emit(path, contents, check):

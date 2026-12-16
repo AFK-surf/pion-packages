@@ -26,29 +26,49 @@ def materialize(ranges, default):
 def enum(name, names, default):
     out = [f"///| Unicode 16.0.0 {name} values.", "#derive(Eq)", f"pub enum {name} {{"]
     out += [f"  {long}" for _, long in names]
-    out += ["}", "", f"fn {name.lower()}_from_id(id : Int) -> {name} {{", "  match id {"]
+    out += ["}", "", f"fn {name.lower()}_from_id(id : Int) -> {name} {{"]
+    if name == "Script":
+        out += [f"  if id == {i} {{\n    return Script::{long}\n  }}" for i, (_, long) in enumerate(names)
+                if long in FREQUENT_SCRIPTS]
+    out += ["  match id {"]
     out += [f"    {i} => {name}::{long}" for i, (_, long) in enumerate(names) if i != default]
     out += [f"    _ => {name}::{names[default][1]}", "  }", "}", ""]
     return "\n".join(out)
 
 
+# Scripts most text uses, tested before the jump table.
+FREQUENT_SCRIPTS = ("Common", "Inherited", "Latin", "Han", "Hangul")
+
+
 def string_method(enum_name, method, names, index):
-    out = [f"pub fn {enum_name}::{method}(self : {enum_name}) -> String {{", "  match self {"]
+    out = [f"pub fn {enum_name}::{method}(self : {enum_name}) -> String {{"]
+    if enum_name == "Script":
+        out += [f'  if self == Script::{long} {{\n    return "{(short, long)[index]}"\n  }}'
+                for short, long in names if long in FREQUENT_SCRIPTS]
+    out += ["  match self {"]
     out += [f'    {enum_name}::{long} => "{(short, long)[index]}"' for short, long in names]
     return "\n".join(out + ["  }", "}", ""])
 
 
 def extensions_table(ranges, script_ids):
-    """Records contain a 3-byte lower and upper bound and 2-byte pool offset."""
-    records = bytearray()
+    """A two-stage table from codepoint to pool offset (or -1) of the explicit set: its length and script IDs."""
     pool = bytearray()
     offsets = {}
+    set_ids = [0] * ucd.CODEPOINTS
+    table = [-1]
     for lo, hi, aliases in sorted(ranges):
-        offset = offsets.setdefault(aliases, len(pool))
-        if offset == len(pool):
+        offset = offsets.get(aliases)
+        if offset is None:
+            offset = offsets[aliases] = len(pool)
             pool.extend([len(aliases), *(script_ids[a] for a in aliases)])
-        records.extend(lo.to_bytes(3, "little") + hi.to_bytes(3, "little") + offset.to_bytes(2, "little"))
-    return HEADER + ucd.string_bytes("extensions_index_blob", records) + "\n" + ucd.string_bytes("extensions_pool_blob", pool)
+            table.append(offset)
+        set_ids[lo:hi + 1] = [table.index(offset)] * (hi - lo + 1)
+    # Singleton sets {id} follow, at extensions_singleton_base + 2 * id.
+    base = len(pool)
+    for i in range(len(script_ids)):
+        pool.extend([1, i])
+    return (HEADER + ucd.two_stage_table("extensions_offset", set_ids, table, 6) + "\n" +
+            ucd.string_bytes("extensions_pool_blob", pool) + f"\nlet extensions_singleton_base : Int = {base}\n")
 
 
 def conformance_sample(gc, gc_names, scripts, script_names, extensions):
@@ -95,7 +115,10 @@ pub fn is_{group}(category : GeneralCategory) -> Bool {{
   }}
 }}
 """
-    script_type = enum("Script", script_names, 0) + "\n" + string_method("Script", "short_name", script_names, 0) + "\n" + string_method("Script", "to_string", script_names, 1)
+    to_id = ["fn script_to_id(s : Script) -> Int {", "  match s {"]
+    to_id += [f"    Script::{long} => {i}" for i, (_, long) in enumerate(script_names)]
+    to_id = "\n".join(to_id + ["  }", "}", ""])
+    script_type = enum("Script", script_names, 0) + "\n" + to_id + "\n" + string_method("Script", "short_name", script_names, 0) + "\n" + string_method("Script", "to_string", script_names, 1)
     return {
         "category_tables.pion": HEADER + gc_type + "\n" + ucd.byte_trie("category_id", gc),
         "script_tables.pion": HEADER + script_type + "\n" + ucd.byte_trie("script_id", scripts),
