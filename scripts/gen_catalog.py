@@ -302,6 +302,8 @@ PACKAGE_META = {
                ["qrcode", "qr", "barcode", "reed-solomon", "svg", "encoder", "二维码"]),
     "regex": ("query-lang", "Linear-time regex engine (RE2/Rust syntax): Unicode, captures, RegexSet, SIMD prefilters, Bytes ranges",
               ["regex", "regexp", "re2", "pattern", "match", "unicode", "simd", "bytes", "grep", "正则"]),
+    "ecma_regex": ("query-lang", "ECMA-262 backtracking regex engine: lookaround, backreferences, named groups, Unicode properties, fuel",
+                   ["regex", "regexp", "ecma", "ecmascript", "lookbehind", "lookahead", "backreference", "unicode", "utf16", "正则"]),
     "quic": ("web-net", "Sans-IO QUIC v1 client, server, endpoint: Retry, migration, ECN, PMTUD, DATAGRAM, multipath (RFC 9000/9221)",
              ["quic", "rfc9000", "rfc9001", "rfc9002", "rfc9221", "rfc8899", "udp", "datagram", "transport", "server", "endpoint", "migration", "nat-rebinding", "ecn", "pmtud", "key-update", "retry", "multipath", "address-discovery", "nat-traversal", "sans-io", "传输协议"]),
     "resp": ("web-net", "Sans-IO Redis RESP2/RESP3 codec, streaming decoder, pipelines and cluster slot hashing",

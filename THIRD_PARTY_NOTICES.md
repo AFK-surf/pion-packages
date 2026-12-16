@@ -536,3 +536,10 @@ granted, provided that this notice is preserved.
 - `data/pinyin_basic.bin` and `data/pinyin_ext.bin` derive from [mozillazg/pinyin-data 0.15.0](https://github.com/mozillazg/pinyin-data/tree/fa9761fff402f8560196b1ba085c437c52b56d7c), Copyright (c) 2016 mozillazg, [MIT](packages/pinyin/LICENSE). The [pinned source file](https://raw.githubusercontent.com/mozillazg/pinyin-data/fa9761fff402f8560196b1ba085c437c52b56d7c/pinyin.txt) has SHA-256 `6170ab4ff7c9740fe765b1d35e6d3ad43554dd02874199388db513c44dcddf9d`.
 - The pinned upstream merge includes Unicode 16.0.0 Unihan readings. Copyright © 1991–2026 Unicode, Inc., [Unicode-3.0](packages/pinyin/data/Unicode-3.0.txt).
 - `testdata/rust-pinyin/` and the heteronym vectors in `pinyin_test.pion` come from [rust-pinyin 0.11.0](https://github.com/mozillazg/rust-pinyin/tree/76fc7d30de40c85f4cc7e8e138da677a172a78b4/tests), Copyright (c) 2016 mozillazg, [MIT](packages/pinyin/LICENSE).
+
+### QuickJS `libregexp` and ECMA-262 Unicode property tables (`packages/ecma_regex/`)
+
+- **Upstream**: [quickjs-ng/quickjs v0.18.0](https://github.com/quickjs-ng/quickjs/tree/v0.18.0) (`libregexp.c`, `libregexp.h`, `libregexp-opcode.h`, `lre-test.c`, `tests/test_builtin.js`)
+- **Copyright**: Copyright (c) 2017–2018 Fabrice Bellard; QuickJS-ng contributors (Charlie Gordon, Ben Noordhuis, Saúl Ibarra Corretgé, Marcin Kolny)
+- **License**: MIT (full text in `LICENSE`)
+- **Unicode tables**: `packages/ecma_regex/src/unicode_tables.pion` contains compact ECMA-262 case-folding and Unicode binary property tables derived from the Unicode Character Database under [Unicode License v3 (Unicode-3.0)](LICENSES/Unicode-3.0.txt); General_Category, Script, and Script_Extensions reuse `packages/unicode_props`.

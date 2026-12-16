@@ -11033,3 +11033,13 @@ One warmup and five rotating rounds on CPU 6, with the repository drivers.
 | W3: Mixed 5-Level Pipeline ×5 | 5,931,750 B | 237.087 ms | **152.141 ms** | 0.64x | 236.368 / 237.502 ms | 25.02 MB/s | **4.45 MiB** | 60.32 MiB | `b1e90fda94b8dab7` |
 
 口径说明：对照为 Node.js 内置 WHATWG `TextDecoder`（V8 + ICU 原生表），非独立 Rust crate。W1（带 `<meta>` 声明的 UTF-8 HTML）Pion 领先 2.82x；W2/W3（无声明 CJK 启发式全量无损试解）Pion 为 0.51x / 0.64x（落后于 ICU 表驱动解码），峰值 RSS 低 13.6x–15.8x。
+
+### `ecma_regex` v0.1.0 vs C QuickJS `libregexp` (`-O2`)
+
+Platform: `Linux x86_64` (AMD Ryzen 7 PRO 8845HS) | Warmup: `1` | Rounds: `5` (strictly interleaved via `scripts/bench_compare.py`) | Stdout SHA-256 verified 100% identical across all rounds.
+
+| Workload | Input (total) | Pion Median (ms) | C `libregexp` `-O2` Median (ms) | Pion Throughput | C Throughput | Peak RSS (Pion / C) | Ratio vs C | Stdout SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| `lookaround` (lookbehind + lookahead + named captures, 4k lines × 3) | 772 KB | 60.706 | 9.736 | 12.72 MB/s | 79.34 MB/s | 2.28 / 1.91 MiB | 0.16× | `667af2f2df51fa3e` |
+| `backref` (`<tag>.*?</\1>` `/i`, 2k lines × 3) | 303 KB | 19.546 | 4.449 | 15.48 MB/s | 68.01 MB/s | 1.98 / 1.93 MiB | 0.23× | `1ab7337157ab59ba` |
+| `unicode` (`\p{Script=Han}\|\p{Script=Greek}\|\b[a-z]{4,}\b` `/iu`, 2k lines × 3) | 280 KB | 37.154 | 6.392 | 7.54 MB/s | 43.80 MB/s | 2.21 / 2.04 MiB | 0.17× | `f149ebe5843cc971` |
