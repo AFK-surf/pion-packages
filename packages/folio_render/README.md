@@ -22,6 +22,12 @@ is reported as `text-font-program`. The frozen-corpus page and intermediate imag
 reproduced with
 [`w2_review.py`](../folio/bench/w2_review.py).
 
+## 0.1.3
+
+RGB resampling checks individual tap sums only when needed. The ICC binding
+and packed-mask retry tests now exercise those operations in release builds.
+See the [native rendering report](../folio/bench/reports/native-render-013.md).
+
 ## 0.1.2
 
 The ICC conversion loop uses packed RGB reads and writes with a separate
