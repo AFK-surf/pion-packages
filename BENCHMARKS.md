@@ -1930,6 +1930,145 @@ The [PDF v0.4.1 comparison](#pdf-v041) also measured the unchanged `packages/fla
 - `compress6` stdout SHA-256 `850250c463598a4e3cb0921caaf8ce9dbacace5bc02d22ecfd86408ece64a26e`, gzip SHA-256 `5772e1d82d6e3ee1f80d1a7e21dc190b07c7fa0377288c89f6e13ceec2fb1d18`.
 - `compress1` stdout SHA-256 `943acce11c58562b66393947fe05cdfe42a23eb9d80f41dc8f13028a133158c1`, gzip SHA-256 `459f62a7bdd71c97a322685b073c107f4e5b41bff3a95cdf6a377ebcf2bee00e`.
 
+#### flate 0.1.11
+
+CRC-32 now uses `simd_crc32_ieee_bytes` after clamping the slice bounds.
+Native x86-64 can use PCLMULQDQ and SSE4.1. Wasm32 uses scalar SSA.
+Removing the per-thread slicing table saves 16 KiB of table storage on each
+thread that used CRC. On the 64 MiB checksum workload the new build took
+14.36 ms versus 26.40 ms previously and 21.13 ms for Rust.
+
+Old is flate 0.1.10 at `ac9e8a4d` with Pion `d599b924`. New is flate
+0.1.11 with Pion `eddb5a0e`. These results include all seven compiler
+and runtime commits as well as the package change. The [workloads](#png-013-and-flate-018)
+use the same iteration counts as [0.1.10](#flate-0110). Rust 1.100.0
+uses flate2 1.1.11, crc32fast 1.5.6 (1.5.5 for the six audit streams),
+adler2 2.0.1 and image 0.25.10 for ICO. PNG uses Go 1.24.4.
+The IDAT diagnostic compares only the two Pion builds.
+
+Linux x86-64, Ryzen 7 PRO 8845HS, release builds, CPU 13 under
+`flock ~/.cache/shelf/.bench-cpu.lock`. Each row uses one warmup and
+31 rotating interleaved rounds in `scripts/bench_compare.py`, checking
+stdout SHA-256 on every invocation. Wall time includes process startup
+and output collection. The wait4 helper also recorded user plus system
+CPU time for each child. Ratios are paired geometric means with separate
+one-sided 95% lower and upper bounds. For each log time ratio, the bounds
+are exp(mean ± 1.697261 × sample SD / √31), without multiplicity correction.
+Ratios above one favor the new build.
+
+##### Wall clock
+
+| Workload | Old ms | New ms | Δ median | Ref ms | Old/new [LB95, UB95] | Ref/new [LB95, UB95] |
+|---|---:|---:|---:|---:|---:|---:|
+| CRC + Adler ×32 | 26.404 | 14.360 | -45.6% | 21.129 | 1.840 [1.811, 1.869] | 1.481 [1.450, 1.512] |
+| gzip mixed ×10 | 15.414 | 11.394 | -26.1% | 18.451 | 1.364 [1.309, 1.421] | 1.608 [1.544, 1.675] |
+| gzip L1 ×6 | 17.098 | 14.041 | -17.9% | 19.204 | 1.252 [1.205, 1.302] | 1.435 [1.371, 1.501] |
+| gzip L6 ×4 | 27.187 | 27.196 | +0.0% | 42.716 | 1.075 [1.031, 1.121] | 1.625 [1.562, 1.690] |
+| gzip entropy ×8 | 18.261 | 13.695 | -25.0% | 19.500 | 1.402 [1.358, 1.447] | 1.469 [1.438, 1.499] |
+| gzip html ×8 | 55.523 | 46.667 | -15.9% | 69.140 | 1.175 [1.146, 1.205] | 1.466 [1.428, 1.506] |
+| gzip json ×8 | 70.395 | 63.079 | -10.4% | 87.945 | 1.125 [1.091, 1.159] | 1.442 [1.324, 1.570] |
+| gzip source ×8 | 66.800 | 58.813 | -12.0% | 83.225 | 1.102 [1.042, 1.167] | 1.386 [1.309, 1.467] |
+| gzip text ×8 | 67.356 | 64.301 | -4.5% | 85.489 | 1.063 [1.016, 1.113] | 1.381 [1.305, 1.461] |
+| gzip big16 ×2 | 97.948 | 85.942 | -12.3% | 104.366 | 1.149 [1.096, 1.205] | 1.189 [1.129, 1.253] |
+| ICO PNG ×2400 | 22.555 | 22.276 | -1.2% | 25.111 | 1.024 [0.995, 1.054] | 1.136 [1.098, 1.175] |
+| IDAT ×2400 | 12.753 | 13.989 | +9.7% | — | 0.938 [0.886, 0.993] | — |
+| PNG RGBA8 ×50 | 56.502 | 54.219 | -4.0% | 108.003 | 1.043 [1.012, 1.075] | 2.060 [1.987, 2.135] |
+| PNG palette ×50 | 32.175 | 31.981 | -0.6% | 64.759 | 1.013 [0.989, 1.038] | 2.037 [1.962, 2.116] |
+| PNG RGBA16 ×30 | 302.344 | 239.233 | -20.9% | 644.487 | 1.170 [1.085, 1.262] | 2.393 [2.176, 2.631] |
+| PNG Adam7 ×30 | 150.472 | 136.388 | -9.4% | 272.575 | 1.052 [0.987, 1.122] | 1.877 [1.763, 1.998] |
+| PNG gray ×50 | 42.939 | 43.103 | +0.4% | 59.015 | 1.000 [0.987, 1.013] | 1.373 [1.339, 1.407] |
+| PNG encode ×10 | 85.243 | 81.913 | -3.9% | 142.562 | 1.031 [0.980, 1.085] | 1.804 [1.723, 1.888] |
+
+##### Process CPU
+
+| Workload | Old ms | New ms | Δ median | Ref ms | Old/new [LB95, UB95] | Ref/new [LB95, UB95] |
+|---|---:|---:|---:|---:|---:|---:|
+| CRC + Adler ×32 | 25.238 | 13.285 | -47.4% | 19.982 | 1.918 [1.888, 1.949] | 1.524 [1.494, 1.554] |
+| gzip mixed ×10 | 13.222 | 9.226 | -30.2% | 15.978 | 1.435 [1.377, 1.494] | 1.732 [1.661, 1.806] |
+| gzip L1 ×6 | 15.703 | 12.583 | -19.9% | 17.906 | 1.264 [1.216, 1.314] | 1.450 [1.406, 1.495] |
+| gzip L6 ×4 | 25.737 | 25.722 | -0.1% | 41.306 | 1.058 [1.017, 1.100] | 1.652 [1.596, 1.710] |
+| gzip entropy ×8 | 16.920 | 12.064 | -28.7% | 18.168 | 1.440 [1.397, 1.484] | 1.516 [1.483, 1.550] |
+| gzip html ×8 | 53.146 | 44.791 | -15.7% | 66.619 | 1.190 [1.165, 1.216] | 1.489 [1.456, 1.523] |
+| gzip json ×8 | 68.749 | 61.528 | -10.5% | 84.901 | 1.126 [1.102, 1.152] | 1.397 [1.364, 1.431] |
+| gzip source ×8 | 64.580 | 56.505 | -12.5% | 81.192 | 1.135 [1.110, 1.161] | 1.441 [1.405, 1.477] |
+| gzip text ×8 | 63.536 | 60.534 | -4.7% | 80.873 | 1.052 [1.031, 1.074] | 1.339 [1.314, 1.365] |
+| gzip big16 ×2 | 91.273 | 81.378 | -10.8% | 100.183 | 1.138 [1.112, 1.165] | 1.236 [1.207, 1.266] |
+| ICO PNG ×2400 | 19.885 | 19.456 | -2.2% | 22.559 | 1.040 [1.016, 1.064] | 1.175 [1.149, 1.201] |
+| IDAT ×2400 | 11.077 | 11.661 | +5.3% | — | 0.939 [0.880, 1.002] | — |
+| PNG RGBA8 ×50 | 55.155 | 52.829 | -4.2% | 106.842 | 1.045 [1.014, 1.078] | 2.089 [2.018, 2.163] |
+| PNG palette ×50 | 30.716 | 30.334 | -1.2% | 63.195 | 1.015 [0.991, 1.041] | 2.080 [2.000, 2.164] |
+| PNG RGBA16 ×30 | 255.222 | 224.918 | -11.9% | 541.937 | 1.111 [1.079, 1.144] | 2.390 [2.305, 2.478] |
+| PNG Adam7 ×30 | 137.763 | 133.936 | -2.8% | 253.987 | 1.018 [0.981, 1.056] | 1.873 [1.790, 1.959] |
+| PNG gray ×50 | 41.684 | 41.908 | +0.5% | 57.569 | 1.001 [0.989, 1.013] | 1.382 [1.349, 1.416] |
+| PNG encode ×10 | 81.692 | 80.072 | -2.0% | 134.526 | 1.027 [0.990, 1.066] | 1.791 [1.734, 1.850] |
+
+All 17 rows with an external reference had lower bounds above one
+against that reference on both clocks. Against the old Pion build, the
+gzip L6 wall median rose by 0.009 ms even though the paired ratio favored
+the new build. Gray PNG rose by 0.164 ms and its paired interval spanned
+one. The shared host showed substantial timing variation, particularly
+on RGBA16 and Adam7.
+
+##### Checksum throughput and footprint
+
+Times are median / minimum / P95 in ms. MB/s counts input bytes once
+for the combined CRC-32 and Adler-32 pass.
+
+| Build | Wall ms | CPU ms | Wall MB/s | CPU MB/s | Peak RSS (MB) |
+|---|---:|---:|---:|---:|---:|
+| old | 26.404 / 24.018 / 29.793 | 25.238 / 23.005 / 28.351 | 2541.7 | 2659.0 | 3.887 |
+| new | 14.360 / 13.527 / 15.699 | 13.285 / 12.438 / 14.426 | 4673.2 | 5051.5 | 3.858 |
+| rust | 21.129 / 18.920 / 24.483 | 19.982 / 17.906 / 23.136 | 3176.2 | 3358.5 | 4.383 |
+
+The flate smoke program changed from 106,654 to 106,026 B in `.text`,
+5,840 to 5,904 B in `.rodata`, 120,384 to 119,808 B in stripped ELF,
+and 61,372 to 60,028 B in Wasm32. The stripped roaring benchmark
+stayed at 69,784 B without CRC calls.
+
+The shared native CRC fallback reserves an 8 KiB table per process.
+The smoke ELF's `.bss` grew from 1,640 to 9,864 B. The removed 16 KiB
+per-thread table was allocated at runtime.
+
+##### IDAT follow-up
+
+The initial 31 pairs put the upper wall bound below one. An independent
+121-round run added the old package built with the new compiler (middle)
+under the same lock and CPU affinity. The samples remain separate.
+All outputs had SHA-256
+`8f27495c31ceda3903b8a395dfef967f31d07bf9e9125967af6e2ff2e0674280`.
+
+| Metric | Old / middle / new median ms | Old/middle [LB95, UB95] | Middle/new [LB95, UB95] | Old/new [LB95, UB95] |
+|---|---:|---:|---:|---:|
+| Wall | 11.988 / 12.240 / 11.829 | 0.987 [0.965, 1.010] | 1.004 [0.982, 1.026] | 0.991 [0.969, 1.013] |
+| CPU | 10.764 / 10.915 / 10.552 | 0.989 [0.965, 1.013] | 1.005 [0.981, 1.029] | 0.993 [0.970, 1.017] |
+
+The second run did not confirm the slowdown. All six intervals span one.
+After normalizing addresses and package identifiers, the disassembly
+matched across all three builds for both Huffman loops, dynamic tree
+reading, literal/length table construction, Adler-32 and the zlib range
+decoder. The shared raw inflate function grew by 13 B in the new package.
+
+##### Compiler pin checks
+
+For the seven other workloads both builds used the same package source.
+The ratios below compare Pion `d599b924` with `eddb5a0e` under the same
+lock on CPU 13. We retained the initial 384 pairs for every workload.
+Where wall timing was inconclusive at the 2% threshold, the final decision
+uses an independent 1,536-pair repeat on the same input. Both samples
+are shown separately. Each final sample met LB95 > 1/1.02 and UB95 ≥ 1
+on both clocks, without adjustment for multiple testing or retesting.
+
+| Workload | Pairs | Wall old / new ms | Wall ratio [LB95, UB95] | CPU old / new ms | CPU ratio [LB95, UB95] |
+|---|---:|---:|---:|---:|---:|
+| unicode_props CJK/Hangul ×600 | 384 | 91.403 / 90.877 | 1.0119 [0.9951, 1.0289] | 82.994 / 82.850 | 1.0024 [0.9934, 1.0115] |
+| roaring mixed union ×100 | 384 | 241.141 / 238.948 | 1.0038 [0.9837, 1.0244] | 220.367 / 218.988 | 0.9961 [0.9897, 1.0024] |
+| LruCache hot hit | 384 | 32.652 / 32.522 | 1.0071 [0.9864, 1.0281] | 27.165 / 27.236 | 1.0070 [0.9972, 1.0170] |
+| pinyin primary ×2500 | 384 | 19.634 / 19.632 | 0.9987 [0.9820, 1.0157] | 15.508 / 15.549 | 1.0013 [0.9913, 1.0114] |
+| brotli web decode ×10 | 384 | 20.652 / 20.376 | 1.0000 [0.9784, 1.0220] | 16.997 / 16.951 | 1.0009 [0.9893, 1.0127] |
+| brotli web decode ×10 | 1536 | 19.956 / 19.845 | 0.9933 [0.9836, 1.0030] | 16.585 / 16.595 | 1.0032 [0.9978, 1.0085] |
+| markdown GFM | 384 | 33.118 / 33.193 | 1.0145 [0.9953, 1.0341] | 28.771 / 28.669 | 0.9940 [0.9841, 1.0039] |
+| crdt text 20000 ×10 | 384 | 297.494 / 293.249 | 1.0145 [0.9998, 1.0294] | 295.980 / 291.894 | 1.0079 [0.9968, 1.0191] |
+
 ### decimal
 
 参考实现：Rust [`rust_decimal`](https://github.com/paupino/rust-decimal) `=1.37.2`（`--release`，`rustc 1.100.0`）。`--warmup 1 --rounds 5`，标准负载 `sh packages/decimal/bench/run_bench.sh`，对抗负载 `sh packages/decimal/audit/run_audit.sh`。详见 [`packages/decimal/README.md`](packages/decimal/README.md)。
