@@ -8146,7 +8146,7 @@ Only the new outputs passed all ten strict comparisons with Rust.
 | Lanczos3 | 137.57 | 57.59 | -58.1% | 8 |
 | Catmull–Rom | 90.56 | 38.44 | -57.5% | 9 |
 
-**ICO PNG remains slower.** In an additional 31-round alternating diagnostic,
+**Original ICO PNG diagnostic.** In an additional 31-round alternating diagnostic,
 2,400 complete decodes took 43.80 ms (0.1.0 took 41.05 ms and Rust took
 15.84 ms). Decoding the extracted 636-byte PNG directly with the same limits
 took 46.18 ms. Inflating just its IDAT stream to 4,128 bytes took 28.50 ms.
@@ -8165,6 +8165,130 @@ All five straight filters matched Rust byte for byte on Native. On Wasm32,
 Nearest, Triangle and Catmull–Rom matched all 54 shapes. Lanczos3 and Gaussian
 each differed in one channel by 1 LSB. These checks are independent of the
 strict benchmark. The default alpha-aware path keeps Double coordinates.
+
+### PNG 0.1.3 and flate 0.1.8
+
+The unchanged ICO 0.1.1 driver reached parity with Rust on PNG frames.
+The old 0.33× row above used a different compiler. On this run, using
+Pion `1c9c44f7` for both builds, the ratio moved from 0.367× to 1.005×.
+The 0.5% lead is within run-to-run noise. Each process decoded
+`png-32bpp-alpha.ico` 2,400 times and wrote the final 4,096 RGBA bytes
+(SHA-256 `1c36e9d46fe44582f94be4db7d79d58ea259b0b2a59c7f3328974d0222bfaa97`).
+The IDAT diagnostic calls `zlib_decompress_sized` with both size arguments
+set to 4,128, using the 579-byte IDAT payload from the same file.
+
+Linux x86-64, Ryzen 7 PRO 8845HS, native release builds, CPU 9 under
+`flock ~/.cache/shelf/.bench-cpu.lock`. One warmup per implementation,
+then rotating execution order via `scripts/bench_compare.py` with identical
+stdout SHA-256 required every round. Baseline `a711952a` used flate 0.1.7
+and png 0.1.2. References were Rust 1.100.0 (`image 0.25.10`,
+`flate2 1.1.11` with the Rust backend) and Go 1.24.4. All times include
+process startup on a shared host. Compare within each row.
+
+PNG uses the 512×512 fixtures from `packages/png/bench`, with FNV-64 of
+the final RGBA buffer including a verification decode for encoding.
+The gzip mixed, compression and checksum rows use `packages/flate/bench`
+(2 MiB per iteration). Compression includes one verification decode and
+CRC. The six additional gzip streams use `packages/flate/audit/gen_corpora.py`
+and the audit drivers, which print output length and CRC. Throughput counts
+ICO input bytes, RGBA bytes for PNG and uncompressed bytes otherwise.
+
+| Workload | Rounds | Old ms | New ms | Time change | Rust ms | Go ms | Ref / new |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ICO PNG ×2400 | 61 | 76.62 | 27.96 | -63.5% | 28.09 | — | 1.005× |
+| IDAT ×2400 | 31 | 51.89 | 25.60 | -50.7% | — | — | — |
+| PNG RGBA8 ×50 | 7 | 186.48 | 56.18 | -69.9% | — | 183.83 | 3.272× |
+| PNG palette ×50 | 7 | 165.47 | 48.33 | -70.8% | — | 199.93 | 4.137× |
+| PNG RGBA16 ×30 | 7 | 475.56 | 418.92 | -11.9% | — | 775.40 | 1.851× |
+| PNG Adam7 ×30 | 7 | 512.40 | 259.88 | -49.3% | — | 594.26 | 2.287× |
+| PNG gray ×50 | 7 | 213.21 | 74.35 | -65.1% | — | 201.12 | 2.705× |
+| PNG encode ×10 | 7 | 294.38 | 166.95 | -43.3% | — | 292.89 | 1.754× |
+| gzip mixed ×10 | 21 | 55.35 | 39.78 | -28.1% | 30.73 | 150.38 | 0.772× |
+| gzip L1 ×6 | 21 | 38.28 | 33.41 | -12.7% | 26.45 | 55.43 | 0.792× |
+| gzip L6 ×4 | 21 | 47.23 | 45.26 | -4.2% | 61.50 | 93.20 | 1.359× |
+| CRC + Adler ×32 | 21 | 109.46 | 68.51 | -37.4% | 33.42 | 39.24 | 0.488× |
+| gzip entropy ×8 | 21 | 63.64 | 48.51 | -23.8% | 32.97 | 148.91 | 0.680× |
+| gzip html ×8 | 7 | 145.77 | 97.01 | -33.5% | 90.71 | 247.46 | 0.935× |
+| gzip json ×8 | 21 | 173.28 | 107.81 | -37.8% | 108.32 | 295.96 | 1.005× |
+| gzip source ×8 | 21 | 150.26 | 91.59 | -39.0% | 95.16 | 243.34 | 1.039× |
+| gzip text ×8 | 7 | 99.38 | 70.58 | -29.0% | 85.10 | 210.31 | 1.206× |
+| gzip big16 ×2 | 7 | 174.43 | 127.55 | -26.9% | 110.67 | 279.37 | 0.868× |
+
+The reference column uses Rust when available, otherwise Go. The gzip
+level 1 and 6 outputs stayed byte-identical to the baseline (102,743 and
+77,754 bytes). PNG output stayed at 19,963 bytes, 29.1% larger than Go's
+15,463 bytes. The checksum pair and gzip level 1 still trail Rust.
+
+<details>
+<summary>Median / minimum / p95 in ms, throughput and peak RSS for each implementation</summary>
+
+| Workload | Implementation | ms | MB/s | RSS (MiB) | SHA-256 prefix |
+| --- | --- | ---: | ---: | ---: | --- |
+| ICO PNG ×2400 | base | 76.62 / 57.31 / 154.11 | 20.61 | 1.83 | `1c36e9d46fe44582` |
+| ICO PNG ×2400 | pion | 27.96 / 18.99 / 54.06 | 56.49 | 1.84 | `1c36e9d46fe44582` |
+| ICO PNG ×2400 | rust | 28.09 / 19.96 / 83.86 | 56.21 | 2.81 | `1c36e9d46fe44582` |
+| IDAT ×2400 | base | 51.89 / 36.67 / 84.71 | 190.93 | 1.74 | `8f27495c31ceda39` |
+| IDAT ×2400 | pion | 25.60 / 16.80 / 48.69 | 386.94 | 1.73 | `8f27495c31ceda39` |
+| PNG RGBA8 ×50 | base | 186.48 / 181.62 / 203.41 | 281.15 | 4.73 | `8666524c93553050` |
+| PNG RGBA8 ×50 | pion | 56.18 / 52.94 / 67.66 | 933.19 | 4.84 | `8666524c93553050` |
+| PNG RGBA8 ×50 | go | 183.83 / 177.76 / 241.95 | 285.21 | 22.32 | `8666524c93553050` |
+| PNG palette ×50 | base | 165.47 / 103.42 / 300.25 | 316.85 | 4.14 | `4d3c45976880ef2d` |
+| PNG palette ×50 | pion | 48.33 / 47.55 / 138.93 | 1084.89 | 4.09 | `4d3c45976880ef2d` |
+| PNG palette ×50 | go | 199.93 / 133.45 / 417.71 | 262.24 | 17.96 | `4d3c45976880ef2d` |
+| PNG RGBA16 ×30 | base | 475.56 / 409.68 / 679.04 | 66.15 | 5.19 | `800c70899c312e2d` |
+| PNG RGBA16 ×30 | pion | 418.92 / 206.01 / 460.32 | 75.09 | 5.23 | `800c70899c312e2d` |
+| PNG RGBA16 ×30 | go | 775.40 / 487.06 / 975.50 | 40.57 | 28.18 | `800c70899c312e2d` |
+| PNG Adam7 ×30 | base | 512.40 / 382.56 / 573.79 | 61.39 | 5.81 | `8666524c93553050` |
+| PNG Adam7 ×30 | pion | 259.88 / 233.87 / 336.34 | 121.04 | 5.32 | `8666524c93553050` |
+| PNG Adam7 ×30 | go | 594.26 / 518.66 / 851.01 | 52.94 | 16.09 | `8666524c93553050` |
+| PNG gray ×50 | base | 213.21 / 102.24 / 275.01 | 245.91 | 3.97 | `4443c1ab08587854` |
+| PNG gray ×50 | pion | 74.35 / 58.54 / 170.31 | 705.18 | 3.98 | `4443c1ab08587854` |
+| PNG gray ×50 | go | 201.12 / 179.89 / 330.12 | 260.68 | 23.98 | `4443c1ab08587854` |
+| PNG encode ×10 | base | 294.38 / 248.15 / 832.17 | 35.62 | 5.71 | `e1c837289c3a0ec5` |
+| PNG encode ×10 | pion | 166.95 / 120.55 / 340.92 | 62.81 | 5.71 | `e1c837289c3a0ec5` |
+| PNG encode ×10 | go | 292.89 / 223.02 / 553.77 | 35.80 | 8.40 | `e1c837289c3a0ec5` |
+| gzip mixed ×10 | base | 55.35 / 45.04 / 85.94 | 378.88 | 5.82 | `6c4fcdae9eaa30bc` |
+| gzip mixed ×10 | pion | 39.78 / 28.20 / 64.11 | 527.16 | 5.81 | `6c4fcdae9eaa30bc` |
+| gzip mixed ×10 | go | 150.38 / 123.56 / 187.59 | 139.45 | 48.00 | `6c4fcdae9eaa30bc` |
+| gzip mixed ×10 | rust | 30.73 / 25.15 / 49.20 | 682.48 | 6.41 | `6c4fcdae9eaa30bc` |
+| gzip L1 ×6 | base | 38.28 / 32.73 / 51.65 | 328.71 | 6.82 | `943acce11c58562b` |
+| gzip L1 ×6 | pion | 33.41 / 26.62 / 49.05 | 376.65 | 6.82 | `943acce11c58562b` |
+| gzip L1 ×6 | go | 55.43 / 42.39 / 68.20 | 227.02 | 20.14 | `943acce11c58562b` |
+| gzip L1 ×6 | rust | 26.45 / 22.38 / 44.41 | 475.68 | 6.96 | `943acce11c58562b` |
+| gzip L6 ×4 | base | 47.23 / 43.45 / 79.17 | 177.60 | 7.03 | `850250c463598a4e` |
+| gzip L6 ×4 | pion | 45.26 / 38.96 / 62.27 | 185.35 | 6.98 | `850250c463598a4e` |
+| gzip L6 ×4 | go | 93.20 / 79.36 / 110.56 | 90.00 | 12.59 | `850250c463598a4e` |
+| gzip L6 ×4 | rust | 61.50 / 50.84 / 99.58 | 136.39 | 6.98 | `850250c463598a4e` |
+| CRC + Adler ×32 | base | 109.46 / 81.53 / 146.77 | 613.07 | 3.69 | `4b367f57c0b62d30` |
+| CRC + Adler ×32 | pion | 68.51 / 51.93 / 105.63 | 979.54 | 3.69 | `4b367f57c0b62d30` |
+| CRC + Adler ×32 | go | 39.24 / 29.94 / 79.94 | 1710.38 | 4.02 | `4b367f57c0b62d30` |
+| CRC + Adler ×32 | rust | 33.42 / 26.02 / 54.90 | 2007.87 | 4.20 | `4b367f57c0b62d30` |
+| gzip entropy ×8 | base | 63.64 / 53.52 / 104.32 | 527.26 | 18.70 | `e6b18684877bbbcd` |
+| gzip entropy ×8 | pion | 48.51 / 43.02 / 58.07 | 691.70 | 13.69 | `e6b18684877bbbcd` |
+| gzip entropy ×8 | go | 148.91 / 112.74 / 187.03 | 225.34 | 74.51 | `e6b18684877bbbcd` |
+| gzip entropy ×8 | rust | 32.97 / 28.52 / 63.77 | 1017.86 | 14.48 | `e6b18684877bbbcd` |
+| gzip html ×8 | base | 145.77 / 125.39 / 200.61 | 230.19 | 10.57 | `8ef9b90ade544cf4` |
+| gzip html ×8 | pion | 97.01 / 73.80 / 147.65 | 345.90 | 10.57 | `8ef9b90ade544cf4` |
+| gzip html ×8 | go | 247.46 / 224.40 / 285.34 | 135.59 | 37.86 | `8ef9b90ade544cf4` |
+| gzip html ×8 | rust | 90.71 / 80.69 / 138.55 | 369.91 | 11.71 | `8ef9b90ade544cf4` |
+| gzip json ×8 | base | 173.28 / 148.38 / 200.18 | 193.64 | 10.99 | `331e5031705d9ff5` |
+| gzip json ×8 | pion | 107.81 / 94.08 / 135.15 | 311.25 | 10.94 | `331e5031705d9ff5` |
+| gzip json ×8 | go | 295.96 / 261.87 / 353.70 | 113.37 | 36.11 | `331e5031705d9ff5` |
+| gzip json ×8 | rust | 108.32 / 92.49 / 136.64 | 309.77 | 11.84 | `331e5031705d9ff5` |
+| gzip source ×8 | base | 150.26 / 120.30 / 172.60 | 223.30 | 10.79 | `0a01a92305253675` |
+| gzip source ×8 | pion | 91.59 / 74.58 / 112.71 | 366.35 | 10.82 | `0a01a92305253675` |
+| gzip source ×8 | go | 243.34 / 196.52 / 293.79 | 137.89 | 44.64 | `0a01a92305253675` |
+| gzip source ×8 | rust | 95.16 / 79.84 / 124.92 | 352.60 | 14.87 | `0a01a92305253675` |
+| gzip text ×8 | base | 99.38 / 89.34 / 119.10 | 151.03 | 6.32 | `db0e69fd7d9670dc` |
+| gzip text ×8 | pion | 70.58 / 64.71 / 81.24 | 212.65 | 6.35 | `db0e69fd7d9670dc` |
+| gzip text ×8 | go | 210.31 / 173.20 / 282.23 | 71.37 | 27.59 | `db0e69fd7d9670dc` |
+| gzip text ×8 | rust | 85.10 / 80.00 / 89.23 | 176.38 | 7.05 | `db0e69fd7d9670dc` |
+| gzip big16 ×2 | base | 174.43 / 154.15 / 320.22 | 192.36 | 39.07 | `62336fe915607e76` |
+| gzip big16 ×2 | pion | 127.55 / 107.28 / 131.83 | 263.07 | 39.06 | `62336fe915607e76` |
+| gzip big16 ×2 | go | 279.37 / 247.37 / 336.31 | 120.11 | 97.77 | `62336fe915607e76` |
+| gzip big16 ×2 | rust | 110.67 / 104.99 / 166.16 | 303.20 | 40.16 | `62336fe915607e76` |
+
+</details>
 
 ### `texmath_outline`
 

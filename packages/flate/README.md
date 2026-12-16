@@ -9,7 +9,7 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no C/FFI bindin
 - **RFC 1951 Raw DEFLATE (`src/inflate.pion`, `src/deflate.pion`, `src/huffman.pion`)**:
   - **Decompressor (`deflate_decompress`, `deflate_decompress_with_limit`, and `deflate_decompress_with_limit_consumed`, which also returns how many input bytes the stream took, so a caller framing each stream exactly can refuse bytes past its end)**:
     - Supports all three block types: Stored (`BTYPE=00`), Fixed Huffman (`BTYPE=01`), and Dynamic Huffman (`BTYPE=10`).
-    - 64-bit bit buffer (`UInt64`) with sequential 32-bit refills, **10-bit primary + secondary packed Huffman LUTs**, split fast/slow Huffman decode loops (immutable `out` in `inflate_huffman_fast`, single exit point, zero per-symbol EOF/bounds/`Result` overhead, literal-to-match LUT fall-through), safe `ISIZE` trailer pre-allocation hint for single-member gzip streams, zero-loop Stored block slicing (`Bytes::slice` + balanced pairwise `Bytes::concat`), fast RLE `dist == 1` fill, and 8-byte unrolled `dist >= 8` back-reference copies.
+    - Dynamic blocks use a 64-bit bit buffer and root tables sized to the alphabet, capped at 10 literal/length bits and 9 distance bits with subtables for longer codes. Fixed blocks use immutable tables. Fast loops reserve 258 output bytes and 8 input bytes before decoding a token. The tail checks each symbol and copy.
     - Handles overlapping RLE copies (`dist < len`), full 32 KiB sliding window (`dist == 32768`), and preset dictionary history (for zlib `FDICT`).
   - **Compressor (`deflate_compress`, `deflate_compress_default`)**:
     - Supports all compression levels `0..9`: level `0` (Stored blocks), level `1` (1-slot 14-bit direct-hash fast LZ77 with zero `prev` chain allocation), levels `2..3` (lean greedy LZ77 with adaptive miss-skipping), levels `4..9` (lazy-matching LZ77 with carry-over, 32 KiB sliding window, 15-bit multiplicative hash chains, 6-arg register-only `lz77_find_match`, and standard zlib-style `good_length`/`max_lazy`/`nice_length` early exit).
@@ -26,7 +26,13 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no C/FFI bindin
   - Multi-member concatenated gzip decoding (`member_count`) with reusable inflate scratch tables, lazy output allocation (zero buffer allocation for empty members), per-member `CRC-32` + `ISIZE` trailer validation, and cumulative `max_output_bytes` enforcement.
 - **High-Throughput Checksums (`src/checksum.pion`)**:
   - **IEEE CRC-32**: Single flat `4096`-entry (`16 × 256`) `FixedArray[UInt]` Slice-by-16 lookup table (zero multi-table pointer spills) — `crc32`, `crc32_update`, `crc32_update_slice`, and streaming `Crc32`.
-  - **Adler-32**: `NMAX = 5552` deferred modulo with low-register-pressure 8-byte (2×4-byte) unrolled inner loop — `adler32`, `adler32_update`, `adler32_update_slice`, and streaming `Adler32`.
+  - **Adler-32**: `NMAX = 5552` deferred modulo with 128-byte groups accumulated in four 16-bit lanes and an 8-byte scalar tail — `adler32`, `adler32_update`, `adler32_update_slice`, and streaming `Adler32`.
+
+## Inflation in 0.1.8
+
+Dynamic blocks skip absent literal symbols and allocate secondary scratch only for long codes. Complete trees overwrite their tables. Empty and singleton trees clear invalid entries on reuse. Stored blocks can fill a bounded output buffer directly. The checksum, dictionary and output limit checks still apply on every path.
+
+On the 2 MiB mixed corpus, ten gzip decodes took 39.78 ms versus 55.35 ms in 0.1.7. On the small PNG stream, 2,400 sized zlib decodes took 25.60 ms versus 51.89 ms. See [the full comparison](../../BENCHMARKS.md#png-013-and-flate-018) for the six additional stream shapes, compression and checksums.
 
 ## Compression in 0.1.7
 
