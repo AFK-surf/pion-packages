@@ -7835,6 +7835,94 @@ ratio is to the Rust median of its own run.
 
 ### Roaring bitmap
 
+#### Roaring 0.1.2 on Pion `d599b924`
+
+A is 0.1.1 at `7e066d49`, B is 0.1.2, and R is Rust 1.100.0 with `roaring` 0.11.5 and LTO.
+All three used release builds on Linux x86-64 (Ryzen 7 PRO 8845HS). The host was shared.
+We ran the unchanged workloads under `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 6`
+using `scripts/bench_compare.py`, one warmup and 22 rotating triples per case.
+Each process built both inputs and ran 100 operations or 5 million probes.
+All stdout SHA-256 hashes matched in each case. Throughput counts 100 portable payloads
+of 432,628, 1,049,608 and 904,180 bytes respectively for sparse, dense and mixed inputs.
+Cells show median/min/p95 ms · ns/op · MB/s · peak RSS in decimal MB.
+Ratios give the geometric mean of paired times and the percentage change in throughput.
+Each bracket shows one-sided 95% lower and upper bounds, exp(mean(d) ± 1.720743 × sd(d) / √22)
+for the paired log time ratio d. A lower bound above one favors B.
+
+B led Rust in 13 of 15 cases by the lower-bound criterion, including all 11
+previous wins. Sparse union and serialization still trailed Rust. Relative
+to A, sparse union gained 13.11% and intersection gained 33.70%. Both sparse
+codec estimates were slightly positive, with intervals spanning one.
+None of the 15 A/B upper bounds fell below one. The 66-triple membership
+repeat measured 0.9997× against A, with bounds of 0.9678 and 1.0327.
+Small regressions remain possible.
+
+| Case | A | B | R | A/B | R/B | SHA-256 prefix |
+|---|---|---|---|---|---|---|
+| sparse union | 412.75/328.31/480.92 · 4127476.41 · — · 6.93 | 362.90/289.47/432.84 · 3629032.07 · — · 6.93 | 321.89/290.79/367.20 · 3218875.39 · — · 4.91 | 1.1311 (+13.11%) [1.0897, 1.1742] | 0.8961 (-10.39%) [0.8590, 0.9348] | `7d0a5c571423ec9d` |
+| sparse intersection | 250.58/181.95/400.57 · 2505842.08 · — · 5.23 | 184.69/132.12/303.69 · 1846852.68 · — · 5.23 | 256.59/221.20/328.67 · 2565923.66 · — · 3.87 | 1.3370 (+33.70%) [1.2418, 1.4395] | 1.3773 (+37.73%) [1.2840, 1.4774] | `8254a20cee145fde` |
+| sparse contains | 169.89/154.90/235.83 · 33.98 · — · 5.10 | 180.70/150.17/254.24 · 36.14 · — · 5.09 | 236.78/208.51/280.77 · 47.36 · — · 3.72 | 0.9596 (-4.04%) [0.9165, 1.0048] | 1.2805 (+28.05%) [1.2049, 1.3608] | `1c68ebfa0d11cbe1` |
+| sparse serialize | 52.41/46.98/59.71 · 524072.13 · 825.51 · 5.62 | 51.04/45.87/63.30 · 510447.47 · 847.55 · 5.62 | 49.88/45.43/54.99 · 498843.41 · 867.26 · 4.13 | 1.0184 (+1.84%) [0.9827, 1.0555] | 0.9541 (-4.59%) [0.9226, 0.9866] | `97fcf46eae20b2df` |
+| sparse deserialize | 64.36/59.80/77.55 · 643571.69 · 672.23 · 6.93 | 64.93/60.73/73.10 · 649263.90 · 666.34 · 6.92 | 78.35/73.68/80.95 · 783511.55 · 552.17 · 4.71 | 1.0192 (+1.92%) [0.9868, 1.0527] | 1.1897 (+18.97%) [1.1638, 1.2161] | `119b672222302be9` |
+| dense union | 128.91/115.84/146.19 · 1289082.34 · — · 5.28 | 127.23/117.17/158.46 · 1272267.33 · — · 5.28 | 212.49/197.65/244.27 · 2124938.18 · — · 5.44 | 0.9864 (-1.36%) [0.9623, 1.0110] | 1.6432 (+64.32%) [1.5773, 1.7119] | `92110d7bee937846` |
+| dense intersection | 259.09/214.87/302.47 · 2590920.16 · — · 5.30 | 262.98/225.85/317.08 · 2629828.70 · — · 5.30 | 339.58/292.36/374.24 · 3395794.60 · — · 5.16 | 0.9686 (-3.14%) [0.9230, 1.0165] | 1.2469 (+24.69%) [1.1936, 1.3025] | `afbca8369a521f00` |
+| dense contains | 173.94/92.78/266.65 · 34.79 · — · 4.30 | 165.19/108.46/279.18 · 33.04 · — · 4.31 | 274.64/215.17/391.30 · 54.93 · — · 4.37 | 0.9965 (-0.35%) [0.9030, 1.0997] | 1.7410 (+74.10%) [1.5957, 1.8996] | `91d5bc37d71305af` |
+| dense serialize | 94.55/72.88/134.31 · 945525.99 · 1110.08 · 5.36 | 90.91/74.00/116.39 · 909078.41 · 1154.58 · 5.36 | 183.43/166.02/226.35 · 1834284.19 · 572.22 · 5.55 | 1.0627 (+6.27%) [0.9909, 1.1396] | 2.0693 (+106.93%) [1.9778, 2.1651] | `660769a4e734a09b` |
+| dense deserialize | 152.92/109.73/211.01 · 1529221.83 · 686.37 · 6.34 | 158.24/111.87/214.99 · 1582408.54 · 663.30 · 6.34 | 238.90/195.91/355.77 · 2388961.71 · 439.36 · 6.34 | 0.9702 (-2.98%) [0.9152, 1.0285] | 1.5986 (+59.86%) [1.5021, 1.7013] | `aab4006c2b34cb2d` |
+| mixed union | 173.46/151.30/213.44 · 1734572.88 · — · 5.04 | 165.09/130.10/211.32 · 1650911.21 · — · 5.04 | 221.17/205.07/258.19 · 2211710.68 · — · 5.31 | 1.0665 (+6.65%) [1.0342, 1.0998] | 1.3533 (+35.33%) [1.3041, 1.4043] | `13e68fc71e5d064d` |
+| mixed intersection | 110.35/100.51/128.65 · 1103522.26 · — · 4.56 | 105.39/92.20/123.22 · 1053880.77 · — · 4.71 | 222.96/212.29/237.29 · 2229574.54 · — · 4.94 | 1.0588 (+5.88%) [1.0232, 1.0957] | 2.1188 (+111.88%) [2.0575, 2.1819] | `e08bb641e0361fcb` |
+| mixed contains | 257.24/223.41/362.77 · 51.45 · — · 4.44 | 253.76/215.69/359.51 · 50.75 · — · 4.44 | 292.97/261.22/356.73 · 58.59 · — · 3.84 | 1.0079 (+0.79%) [0.9636, 1.0543] | 1.1289 (+12.89%) [1.0809, 1.1791] | `0c0cecc5b9187c02` |
+| mixed serialize | 62.75/55.38/71.39 · 627468.81 · 1441.00 · 5.35 | 59.90/55.72/70.35 · 598989.68 · 1509.51 · 5.32 | 109.39/102.21/120.78 · 1093883.15 · 826.58 · 5.10 | 1.0194 (+1.94%) [1.0011, 1.0380] | 1.7826 (+78.26%) [1.7333, 1.8333] | `6aa304d29e5d4e22` |
+| mixed deserialize | 67.91/63.13/79.73 · 679100.88 · 1331.44 · 5.62 | 68.26/63.33/74.06 · 682579.85 · 1324.65 · 5.62 | 110.59/102.87/123.48 · 1105856.56 · 817.63 · 5.68 | 1.0256 (+2.56%) [0.9965, 1.0554] | 1.6245 (+62.45%) [1.5903, 1.6594] | `7e11da183a2831b9` |
+
+For the sparse phase measurements, separate builds added timers around both dataset constructors and the 100-operation loop. Deserialize setup includes one serialization. Each cell shows median setup ms (median share of wall time) / loop ms (share) / process ms over 22 rotations. Launch, printing and teardown are outside the two timers. The timed binaries above contain no instrumentation.
+
+| Sparse | A | B | R |
+|---|---|---|---|
+| union | 94.5 (15.8%) / 484.5 (83.4%) / 572.2 | 82.0 (15.2%) / 446.0 (84.0%) / 535.0 | 56.0 (14.2%) / 327.0 (84.8%) / 387.1 |
+| intersection | 167.5 (29.4%) / 381.5 (69.7%) / 556.2 | 134.0 (26.0%) / 369.0 (72.9%) / 537.7 | 83.5 (20.9%) / 309.0 (78.0%) / 419.2 |
+| serialize | 168.0 (61.7%) / 96.0 (34.3%) / 275.4 | 158.0 (61.1%) / 87.5 (35.2%) / 287.5 | 88.0 (61.3%) / 50.5 (35.5%) / 141.1 |
+| deserialize | 207.0 (72.8%) / 56.0 (23.3%) / 270.1 | 204.5 (74.8%) / 56.5 (20.8%) / 273.7 | 100.0 (47.6%) / 93.0 (47.1%) / 205.8 |
+
+The separate instrumented run was much slower. Even the same two constructors in B
+took 82.0 ms in the union run and 158.0 ms in the serialization run. The process
+medians for intersection and deserialization favored Rust in that run, reversing
+the uninstrumented result. Use the phase shares to locate costs within each run.
+The rankings above apply to the original binaries under the measured conditions.
+
+We also ran a predefined 66-triple repeat of sparse contains to check the previous regression. It uses the same protocol and t(0.95, 65) = 1.668636. Both samples are reported separately.
+
+| Case | A | B | R | A/B | R/B | SHA-256 prefix |
+|---|---|---|---|---|---|---|
+| sparse contains | 168.34/148.73/230.18 · 33.67 · — · 5.10 | 170.60/146.17/249.36 · 34.12 · — · 5.10 | 234.61/212.25/298.03 · 46.92 · — · 3.73 | 0.9997 (-0.03%) [0.9678, 1.0327] | 1.3475 (+34.75%) [1.3102, 1.3859] | `1c68ebfa0d11cbe1` |
+
+In a 22-round isolation run, reverting just the insertion changes gave 0.9220×
+the old sparse membership throughput (0.8861–0.9595), despite similar construction
+times. The previous candidate gave 0.9348× (0.9068–0.9636) in the same run.
+The original and previous lookup functions had the same normalized instructions
+at different addresses. This does not isolate a particular alignment effect.
+B reuses the directory entry it just checked. On a direct hit the generated
+x86-64 code skips the second bounds check and slot load. Keys with gaps
+still use the existing lookup fallback.
+
+Replaying the two sparse seeds gave 4,096 keys per input and 26–78 values per key.
+Of 400,000 inserts, 330,265 hit the existing direct key index and three hit its offset variant.
+The remaining 69,732 used binary search. Directory insertion moved 66.24 MB of pointers
+and sorted array insertion shifted 9.76 MB of tails. Copying directly around the new slot on
+8,323 growths saves 0.14 MB of redundant shifts. Temporary symmetric differences can exceed
+4,096 entries before conversion, so a global capacity cap would break them.
+
+A separate allocation profile counted 41,106 managed allocations and 800,133 retains
+for construction in both versions. Two-ended union and direct array dispatch reduced
+retains from 4,486,733 to 3,257,933 over the full sparse union case. The 1,679,706 managed
+allocations remained. Only 144 of 4,096 intersections were nonempty, with 141 singletons
+and three pairs. B uses one 81,922-byte workspace per eligible intersection call and copies
+only live matches. Across 100 operations this raised cumulative backing allocation from
+1.36 to 8.73 MB. These allocation totals are separate from peak RSS.
+Serialization still computes the layout afresh and copies each packed payload.
+Deserialization reads the validated descriptor as one word and retains all order,
+offset, cardinality and truncation checks.
+
 #### Roaring 0.1.1 on Pion `28ddda31`
 
 B uses the unchanged package and R uses Rust 1.100.0 with `roaring` 0.11.5 and LTO.
