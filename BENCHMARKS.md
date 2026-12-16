@@ -73,7 +73,7 @@
 - `gif`：1.07x / 1.18x（Darwin arm64）在本机为 0.73x / 1.03x，静态图解码慢于 Go。
 - `webp`：解码对 Go 为 0.90x / 0.92x / 1.05x；对 C `libwebp` 用时为其 2.1 倍（无损，像素一致）至 2.8–4.1 倍（有损，像素不同）。无损编码的 5.49x 对的是 `libwebp -z 4`，Pion 的输出比它大 11.6%–13.1%（`libwebp` 1.5.0 / 1.3.2），属于时间与体积的取舍，不是等量对比。
 - `markdown`：转 HTML 对 `pulldown-cmark` 为 0.93x（总榜 0.84x–0.91x）；`parse_document` 的 69.82 MB/s 没有同构对手，不能当作对比结论引用。
-- `texmath`：对 KaTeX 的倍率（总榜 4.79x，本次 5.44x）是对 Node.js 上的 JavaScript；对原生 Rust `math-core` 共同语料为 0.56x。
+- `texmath`：对 KaTeX 的倍率（当时总榜 4.79x，本次 5.44x）是对 Node.js 上的 JavaScript；对原生 Rust `math-core` 共同语料为 0.56x。
 - `unicode_segment` 1.89x / 3.93x、`html` 1.00x / 1.23x / 1.42x 与总榜方向一致。`css` 对 `cssparser` 的规则树对比中，参考侧的树是审计代码里写的，只宜说「同一档」。
 
 ## 基准总榜（v0.2.0 + Wave 4–15 + Wave 17–34 + `base64` + `effect` + `crypto` + 浏览器与多媒体沉淀波 1–10 + `fts` + `v0.1.1` 九包性能优化清零 + Tier A 优化波次 1（8 基座包） + Tier A 优化波次 2（8 生态包） + Tier A 优化波次 3（8 生态包） + Tier A 优化波次 4（8 生态包） + Tier A 优化波次 5（8 生态包） + Tier A 优化波次 6（8 生态包））
@@ -103,8 +103,8 @@ Tier A 优化波次 6（`json5` / `webp` / `toml` / `icc` / `hls` / `ical` / `cs
 | `markdown` | v0.3.0 `to_plain_text` 全文（`collapse_whitespace`） | 2,503,227 B | 41.174 ms (60.80 MB/s) | — | — | 34.88 MiB | — |
 | `markdown` | v0.3.0 `to_plain_text` 预览（`max_chars: 120` + 占位符） | 2,503,227 B | 34.076 ms (73.46 MB/s) | — | — | 33.86 MiB | — |
 | `markdown` | 对抗：`nested_strong_emph`（v0.1.0 6,019 ms） | 224 KB | 8.4 ms | — | **1.01x**（56 KB 交替基准） | — | — |
-| `texmath` | v0.2.1 `bench/corpus.txt` × 20 → MathML（Native，Linux x86_64） | 10,000 ops | **182.05 ms** | 872.20 ms (`node-katex`) | **4.79x**（对手是 Node.js 上的 JavaScript；对原生 Rust `math-core` 为 0.56x，见上文「独立复测」） | **11.25 MiB** | 76.91 MiB |
-| `texmath` | v0.2.1 同上（Wasm32 `--release`，Linux x86_64；`.wasm` 411.1 KB） | 10,000 ops | **521.01 ms** | 872.20 ms (`node-katex`) | **1.67x** | 88.84 MiB | 76.91 MiB |
+| `texmath` | v0.3.4 500 行 × 20 → MathML（Native，Linux x86_64） | 10,000 ops | **23.20 ms** | 707.59 ms (`node-katex`) | **30.50x**（[同目标 Rust 共同语料 2.70x](#texmath)） | 5.17 MiB | 80.89 MiB |
+| `texmath` | v0.3.4 500 行 × 20 → MathML（Wasm32，Linux x86_64） | 10,000 ops | **137.99 ms** | 707.59 ms (`node-katex`) | **5.13x**（[同目标 Rust 共同语料 1.88x](#texmath)） | 66.47 MiB | 80.89 MiB |
 | `mermaid` | 对抗布局 `subgraphs 300` / `dense 40` / `wide 2000` / `scc 200` | — | — | `mermaid` 12.3.0 + `dagre` | **217.2x / 110.1x / 87.3x / 82.3x** | — | — |
 | `mermaid` | 稳态 Parse + canonical JSON（`--iters 50`，v0.1.0 记录） | 1.12 MB | 45.997 ms | 13,376.880 ms (`node-mermaid`) | **290.82x** | 2.72 MiB | 252.36 MiB |
 | `mermaid` | v0.4.0 性能波：57 条 merman 官方 fixture（15 类图）端到端 parse + layout + SVG，稳态 20 × 语料（Linux x86_64，单核绑定） | 1.87 MB | **118.785 ms** | 1,004.426 ms (`merman-rs` 0.12.3) | **8.46x** | 5.04 MiB | 28.81 MiB |
@@ -816,6 +816,37 @@ v0.2.0 对照：CommonMark 23.001 ms（0.79x，15.73 MiB）、Mixed GFM 29.847 m
 `pulldown-cmark` 只有事件流、没有树状 AST 与纯文本预览，这一组无同构上游实现，只列 Pion 自身数据。725 / 725 单测；`audit_v030`（0 P0 + 3 P1 + 6 P2 + 1 既有缺陷全部修复）`QUICK=1` **exit 0**；`wasm_smoke` 4 模式 stdout 均为 `639 B`、SHA-256 `dbb0840afd40e42a7fe5c059665a57695ae70099f6f96955722ced80b7a4ec02`。
 
 ### texmath
+
+#### v0.3.4 短公式直接写出 MathML
+
+Linux x86_64，Ryzen 7 PRO 8845HS，`pion@4dead7c2`、Rust 1.100.0 / math-core 0.9.0、Node.js 24.22.1 / KaTeX 0.19.1。对照版为 `07ae3ea0` 的 0.3.3。两版均为 release，用同一个编译器。每组用 `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 4`，预热一轮，再逐轮轮换起始顺序。计时包含进程启动、首次输出和 Wasm32 的 Node 宿主。见[复现步骤](packages/texmath/README.md#rust-mathml-comparison)。
+
+**61 行共同语料 × 1,000，7 轮**。52 个不同公式，54 行属于同一分式与根式模板。规范化后 41,788 B，SHA-256 为 `738416d1c78cae136376f23dccb1bce56e7b064fc58b91f99d93c82c7030992f`。
+
+| 实现 | 中位数 ms | 最小值 ms | P95 ms | ns/op | 峰值 RSS MiB | 同目标 Rust / 本行 | 相对 0.3.3 耗时 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rust math-core Native | 207.564 | 166.323 | 262.308 | 3402.68 | 2.45 | 1.00× | — |
+| Rust math-core Wasm32 | 397.643 | 287.449 | 436.008 | 6518.74 | 67.18 | 1.00× | — |
+| Pion 0.3.3 Native | 287.106 | 223.867 | 361.530 | 4706.66 | 2.27 | 0.72× | — |
+| Pion 0.3.3 Wasm32 | 661.422 | 541.671 | 744.172 | 10842.98 | 65.47 | 0.60× | — |
+| Pion 0.3.4 Native | 76.814 | 48.779 | 81.413 | 1259.25 | 2.30 | 2.70× | -73.25% |
+| Pion 0.3.4 Wasm32 | 211.223 | 159.625 | 233.311 | 3462.67 | 63.19 | 1.88× | -68.07% |
+
+**500 行全量 × 20，25 轮**。两版 Pion 与 KaTeX 原始输出逐字节相同，314,336 B，SHA-256 为 `7c3c83901ff427fecac643e702c47cb71e546e8ef1641c429a7b11a57db2e9fa`。Rust 两端输出一致，292,569 B，SHA-256 为 `7744dc45c79202f6f334a698c08be3ffb505f85a07a1920600617f7c33ca110f`。Rust 在间距、重音和矩阵属性上有差异，全量跨渲染器倍率只比较吞吐。
+
+| 实现 | 中位数 ms | 最小值 ms | P95 ms | ns/op | 峰值 RSS MiB | 同目标 Rust / 本行 | 相对 0.3.3 耗时 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rust math-core Native | 47.831 | 36.077 | 58.524 | 4783.13 | 2.55 | 1.00× | — |
+| Rust math-core Wasm32 | 177.780 | 142.334 | 216.215 | 17778.02 | 68.22 | 1.00× | — |
+| Pion 0.3.3 Native | 73.298 | 52.935 | 90.541 | 7329.77 | 3.43 | 0.65× | — |
+| Pion 0.3.3 Wasm32 | 233.120 | 177.469 | 288.732 | 23312.04 | 66.00 | 0.76× | — |
+| Pion 0.3.4 Native | 23.196 | 18.247 | 32.143 | 2319.59 | 5.17 | 2.06× | -68.35% |
+| Pion 0.3.4 Wasm32 | 137.991 | 107.827 | 200.223 | 13799.13 | 66.47 | 1.29× | -40.81% |
+| Node KaTeX | 707.588 | 503.039 | 962.443 | 70758.77 | 80.89 | — | — |
+
+`to_mathml` 对短公式按字节范围预读参数和上下标，直接写入共用的 MathML 外层和表格格式。宏、复杂分组和不支持的输入回到完整解析器。12 条混合公式 × 100 的 `alloc,rc` 剖析中，托管分配 6,591,200 → 3,976,800 B（−39.67%），分配次数 105,900 → 59,700（−43.63%），RC 事件 679,600 → 360,800（−46.91%）。回退可能丢弃已写入的缓冲区，后备分配 1,504,800 → 1,704,400 B（+13.26%）。Wasm32 基准驱动 169.884 → 179.170 KB（+5.47%）。
+
+`texmath_outline` 的 Native 和 Wasm32 release 基准程序在两个版本间分别逐字节相同。10 条公式 × 1,000 的 SVG 端到端对照跑了 25 轮，Native 中位数 178.397 → 179.350 ms（+0.53%），Wasm32 406.275 → 460.725 ms（+13.40%）。追加 51 轮交替采样，Native 147.702 → 145.017 ms（−1.82%），Wasm32 368.157 → 363.487 ms（−1.27%）。两次差值方向相反，程序字节相同，未观察到可归因于代码的性能变化。
 
 参考实现：[`KaTeX`](https://github.com/KaTeX/KaTeX) `v0.19.1`（Node.js `v24.22.2`，`katex.renderToString(..., { output: "mathml" })`）。详见 [`packages/texmath/README.md`](packages/texmath/README.md)。
 

@@ -15,7 +15,8 @@ Zero JavaScript, zero C glue, zero `World` dependency, `Send`-safe value types, 
    - Real CM/KaTeX font metrics across 13 font tables (`Main-Regular`, `Math-Italic`, `Math-BoldItalic`, `Main-Bold`, `Size1..4-Regular`, `AMS-Regular`, `Caligraphic-Regular`, `Fraktur-Regular`, `SansSerif-Regular`, `Typewriter-Regular`) plus TeXbook `sigmasAndXis`.
    - Implements TeXbook Rules 11 (roots with Size1–Size4 surd depths), 12 (accents), 13 (large operators & display limits), 15 (fractions), 18 (scripts with character-box & script-style drop rules), 19 (axis-centered delimiters), and p. 170 inter-atom spacing with binary-operator cancellation. Verified against KaTeX `__renderToHTMLTree` across 60 formulas (0 / 60 mismatches within 0.005em).
    - Emits positioned `LayoutBox` trees (`Glyph`, `HBox`, `VBox`, `Rule`, `Kern`, `Delim`, `Radical`, `ColorBox`, `ShiftBox`) with `(x, y, width, height, depth, font_style, scale)` ready for native GPU UI rendering.
-4. **KaTeX-Compatible MathML Serializer (`src/mathml.pion`)**
+4. **KaTeX-Compatible MathML Serializer (`src/mathml.pion`, `src/stream_mathml.pion`)**
+   - Since 0.3.4, `to_mathml` can emit short formulas directly from byte ranges. It looks ahead over arguments and scripts to choose the opening tag, then writes children in MathML order. This path is bounded to 512 input bytes and 12 recursive levels. Unsupported constructs, ambiguous grouping and incomplete input discard the tentative output and use the full parser, preserving its expansion limits and diagnostics. Parsing and layout APIs are unchanged.
    - Byte-for-byte compatible with `katex.renderToString(tex, { output: "mathml", displayMode })` across 55 unit vectors, 100/100 red-team differential cases, 500 benchmark formulas (SHA-256 verified), and all 126 valid cases in the KaTeX v0.19.1 screenshotter corpus. Both parsers reject the intentional error case and return their own diagnostic text.
 
 ## Public API
@@ -38,7 +39,7 @@ pub fn box_metrics(b : LayoutBox) -> Metrics
 
 > **Independent re-measure (2026-12-10)**: against KaTeX on Node.js, which is JavaScript and not a native implementation, **5.44×** (583.33 ms vs 3,173.15 ms for 50,000 formulas, byte-identical MathML); against native Rust `math-core =0.9.0` on the 61 common formulas **0.56×** (545.50 ms vs 303.46 ms). Method: the packages' own `bench/` programs run from `AFK-surf/pion` `scripts/bench-packages.sh` on an idle Linux x86_64 host, 9 interleaved rounds, runs scaled to at least 100 ms; see the root [`BENCHMARKS.md`](../../BENCHMARKS.md), 「独立复测」.
 
-- **Tests**: 239 tests across `parser_test.pion` (66), `errors_test.pion` (38), `mathml_test.pion` (55), `katex_parity_test.pion` (40), `layout_test.pion` (34), and `security_test.pion` (6).
+- **Tests**: 243 tests including two release-active checks against the AST writer for direct rendering and fallback.
 - **Red-Team Audit (`packages/texmath/audit`)**. All 168 audit tests pass, including all 60 reference layouts within 0.005 em. The screenshotter MathML differential has 126/127 byte-identical cases (99.2%). Reproduce with `KATEX_VERSION=0.19.1 sh packages/texmath/audit/run_audit.sh`.
 - **Wasm32**: `pionc build --target wasm32 packages/texmath/wasm_smoke -o /tmp/texmath_smoke.wasm`
 
@@ -48,20 +49,22 @@ pub fn box_metrics(b : LayoutBox) -> Metrics
 
 The timed commands emit each first-pass MathML document and the total number of renders and bytes. The runner validates each implementation's raw SHA-256 across all rounds. Outside the timing window, a shared XML normalizer checks the output counts and canonicalizes the documents, removing the KaTeX outer HTML span and a redundant single-child root `mrow`. It preserves the presentation tree's remaining structure and attributes, display mode and LaTeX annotation. The resulting stdout must pass the same SHA-256 comparison across all implementations. The 500-formula KaTeX benchmark in `bench/run_bench.sh` compares original stdout byte for byte.
 
-The Wasm32 comparison requires the Rust `wasm32-wasip1` target.
+The Wasm32 comparison requires the Rust `wasm32-wasip1` target. For the Node reference, set `KATEX_PATH` to the installed KaTeX 0.19.1 package directory.
 
 ```sh
 rustup target add wasm32-wasip1
 python3 packages/texmath/bench/run_rust_bench.py \
   --wasm-runtime /path/to/pion/runtime/pion_wasm_rt.mjs \
-  --base /path/to/baseline/pion-packages
+  --base /path/to/baseline/pion-packages --rounds 7
 ```
 
-The `--full-corpus` option measures Native throughput on all 500 rows. Each renderer must reproduce its own raw SHA-256 across all rounds, since the renderers produce different MathML bytes for some inputs. The [benchmark results](../../BENCHMARKS.md#texmath) include both the matching-target comparison and the full-corpus throughput reference.
+The `--full-corpus` option measures Native throughput on all 500 rows. Add `--wasm-runtime` for both targets and `--katex` for the Node reference. This mode interleaves the implementations using the repository timing helper, verifying raw bytes separately for Rust and for the KaTeX-compatible renderers. Each renderer must reproduce its own raw SHA-256 across all rounds, since the renderers produce different MathML bytes for some inputs. The [benchmark results](../../BENCHMARKS.md#texmath) include both the matching-target comparison and the full-corpus throughput reference.
 
 ```sh
 python3 packages/texmath/bench/run_rust_bench.py \
-  --full-corpus --base /path/to/baseline/pion-packages
+  --full-corpus --base /path/to/baseline/pion-packages \
+  --wasm-runtime /path/to/pion/runtime/pion_wasm_rt.mjs \
+  --katex --rounds 25 --json-out /tmp/texmath-full.json
 ```
 
 ### v0.2.1 Head-to-Head (after Wasm32 + Native performance & size optimization)
