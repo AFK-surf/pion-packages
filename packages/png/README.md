@@ -24,17 +24,26 @@ Pure-Pion RFC 2083 PNG codec built on `flate` (reusing its Slice-by-16 CRC-32 an
 - `encode_grayscale(width : Int, height : Int, gray : Bytes) -> Result[Bytes, PngError]`
 - `encode_indexed(width : Int, height : Int, bit_depth : Int, palette : Bytes, trns : Bytes, indices : Bytes) -> Result[Bytes, PngError]`
 
-## Head-to-Head Benchmark (`Linux x86_64`)
+## Decode and encode performance in 0.1.3
 
-Measured with `sh packages/png/bench/run_bench.sh` (`scripts/bench_compare.py`, `--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 verified identical across all rounds and implementations):
+Single IDAT chunks decode directly from the input range. Fragmented streams
+use one assembly buffer after chunk order, lengths and CRCs are checked.
+RGBA8 filtering uses independent packed byte lanes, including the original
+Paeth tie order. Palette entries are expanded once per indexed 8-bit image.
 
-| Workload | Input | Pion Median | Reference Median (`go_image_png`) | Speedup | Pion Peak RSS | Ref Peak RSS |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Decode 512×512 RGBA8888 (×50) | 52.43 MB | **349.725 ms** (`149.91 MB/s`) | 643.223 ms (`81.51 MB/s`) | **1.84x** | **4.86 MiB** | 9.91 MiB |
-| Decode 512×512 Indexed 8-bit Palette (×50) | 52.43 MB | **169.883 ms** (`308.62 MB/s`) | 241.209 ms (`217.36 MB/s`) | **1.42x** | **4.21 MiB** | 8.34 MiB |
-| Decode 512×512 16-bit RGBA64 → RGBA8 (×30) | 31.46 MB | **582.029 ms** (`54.05 MB/s`) | 1449.898 ms (`21.70 MB/s`) | **2.49x** | **5.30 MiB** | 14.67 MiB |
-| Decode 512×512 Adam7 Interlaced RGBA8 (×30) | 31.46 MB | **426.536 ms** (`73.75 MB/s`) | 746.772 ms (`42.12 MB/s`) | **1.75x** | **5.93 MiB** | 11.42 MiB |
-| Decode 512×512 Grayscale 8-bit → RGBA8 (×50) | 52.43 MB | **352.804 ms** (`148.61 MB/s`) | 553.704 ms (`94.69 MB/s`) | **1.57x** | **4.18 MiB** | 11.19 MiB |
-| Encode 512×512 RGBA8888 (×10) | 10.49 MB | 685.041 ms (`15.31 MB/s`) | **482.753 ms** (`21.72 MB/s`) | 0.70x | **5.67 MiB** | 8.22 MiB |
+Medians in milliseconds for the 512×512 drivers in `bench/run_bench.sh`,
+Linux x86-64, Pion `1c9c44f7`, Go 1.24.4. All implementations ran on one
+locked CPU in rotating order with identical stdout each round.
 
-- **Encoded output size (`512×512` RGBA8888)**: Pion `19,963 B` (`19.5 KiB`) vs Go `image/png` `15,463 B` (`15.1 KiB`, `+29.1%`). Pion leads all 5 decode workloads (`1.42x–2.49x`, ~2× lower RSS) and trails Go on RGBA8 encode speed (`0.70x`) and compressed size due to `flate` level-6 deflate ratio and adaptive 5-filter evaluation.
+| Operation | 0.1.2 | 0.1.3 | Go image/png | Go / 0.1.3 |
+| --- | ---: | ---: | ---: | ---: |
+| PNG RGBA8 ×50 | 186.48 | 56.18 | 183.83 | 3.272× |
+| PNG palette ×50 | 165.47 | 48.33 | 199.93 | 4.137× |
+| PNG RGBA16 ×30 | 475.56 | 418.92 | 775.40 | 1.851× |
+| PNG Adam7 ×30 | 512.40 | 259.88 | 594.26 | 2.287× |
+| PNG gray ×50 | 213.21 | 74.35 | 201.12 | 2.705× |
+| PNG encode ×10 | 294.38 | 166.95 | 292.89 | 1.754× |
+
+The encoded image is 19,963 bytes in both Pion versions and 15,463 bytes
+in Go. See [the complete measurements](../../BENCHMARKS.md#png-013-and-flate-018)
+for sample counts, tails, memory, throughput and the ICO comparison.

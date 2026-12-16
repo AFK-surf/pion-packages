@@ -25,6 +25,7 @@ struct InflateState {
   mut out_len : Int
   mut out_cap : Int
   mut safe_end : Int
+  priv mut lit_mask : UInt64
   mut dist_mask : UInt64
   mut err_sym : Int
   mut dict : Bytes
@@ -50,6 +51,7 @@ fn InflateState::new() -> InflateState {
     out_len: 0,
     out_cap: 0,
     safe_end: 0,
+    lit_mask: 1023UL,
     dist_mask: 31UL,
     err_sym: 0,
     dict: Bytes::new(0),
@@ -112,8 +114,6 @@ pub fn InflateContext::new() -> InflateContext {
 ///|
 fn ensure_inflate_scratch(s : InflateContext) -> Unit {
   if !s.initialized {
-    s.dyn_litlen_lut = FixedArray::make(2048, 0)
-    s.dyn_dist_lut = FixedArray::make(1024, 0)
     s.cl_lut = FixedArray::make(128, 0)
     s.cl_lens = FixedArray::make(19, 0)
     s.code_lens = FixedArray::make(320, 0)
@@ -121,8 +121,6 @@ fn ensure_inflate_scratch(s : InflateContext) -> Unit {
     s.dist_lens = FixedArray::make(32, 0)
     s.huff_count = FixedArray::make(16, 0)
     s.huff_next_code = FixedArray::make(16, 0)
-    s.huff_sub_max_bits = FixedArray::make(1024, 0)
-    s.huff_sym_codes = FixedArray::make(320, 0)
     s.initialized = true
   }
 }
@@ -199,11 +197,7 @@ fn inflate_ensure_out(
         return false
       }
       if shift > 0 {
-        let mut i = 0
-        while i < keep {
-          out[i] = out[shift + i]
-          i = i + 1
-        }
+        out.blit_to(out, shift, 0, keep)
         state.stream_slid = state.stream_slid + shift
         len = keep
         state.stream_pos = keep
@@ -265,26 +259,19 @@ fn inflate_copy_dist8(
   dist : Int,
   match_len : Int,
 ) -> Int {
+  let dst = bytes_data_ptr(out)
   let mut d = out_len
   let mut s = out_len - dist
   let end = out_len + match_len
-  let end8 = end - 8
-  while d <= end8 {
-    out[d] = out[s]
-    out[d + 1] = out[s + 1]
-    out[d + 2] = out[s + 2]
-    out[d + 3] = out[s + 3]
-    out[d + 4] = out[s + 4]
-    out[d + 5] = out[s + 5]
-    out[d + 6] = out[s + 6]
-    out[d + 7] = out[s + 7]
+  // Only called with room for 258 bytes. Speculative tail bytes never
+  // become history until the decoder writes them. Cap at 258, not 264.
+  while d < end && d <= out_len + 250 {
+    ptr_write_i64(dst, d.to_int64(), ptr_read_i64(dst, s.to_int64()))
     d = d + 8
     s = s + 8
   }
-  while d < end {
-    out[d] = out[s]
-    d = d + 1
-    s = s + 1
+  if d < end {
+    ptr_write_i64(dst, (end - 8).to_int64(), ptr_read_i64(dst, (end - 8 - dist).to_int64()))
   }
   end
 }
@@ -296,18 +283,13 @@ fn inflate_fill_rle1(
   match_len : Int,
 ) -> Int {
   let fill = out[out_len - 1]
+  let word = fill.to_int().to_int64() * 0x0101010101010101L
+  let dst = bytes_data_ptr(out)
   let mut d = out_len
   let end = out_len + match_len
   let end8 = end - 8
   while d <= end8 {
-    out[d] = fill
-    out[d + 1] = fill
-    out[d + 2] = fill
-    out[d + 3] = fill
-    out[d + 4] = fill
-    out[d + 5] = fill
-    out[d + 6] = fill
-    out[d + 7] = fill
+    ptr_write_i64(dst, d.to_int64(), word)
     d = d + 8
   }
   while d < end {
@@ -317,13 +299,23 @@ fn inflate_fill_rle1(
   end
 }
 
-///| Cold helper: overlapping LZ77 copy (`2 <= dist < 8`).
+///| Exact copy for the slow tail and for short overlapping distances.
 fn inflate_copy_overlap(
   out : Bytes,
   out_len : Int,
   dist : Int,
   match_len : Int,
 ) -> Int {
+  if match_len >= 16 {
+    let mut n = if dist < match_len { dist } else { match_len }
+    out.blit_to(out, out_len - dist, out_len, n)
+    while n < match_len {
+      let take = if n < match_len - n { n } else { match_len - n }
+      out.blit_to(out, out_len, out_len + n, take)
+      n = n + take
+    }
+    return out_len + match_len
+  }
   let src_start = out_len - dist
   let mut k = 0
   while k < match_len {
@@ -344,10 +336,7 @@ fn inflate_read_dynamic_trees(
   let cl_lut = scratch.cl_lut
   let cl_lens = scratch.cl_lens
   let code_lens = scratch.code_lens
-  let litlen_lens = scratch.litlen_lens
   let dist_lens = scratch.dist_lens
-  let dyn_litlen_lut = scratch.dyn_litlen_lut
-  let dyn_dist_lut = scratch.dyn_dist_lut
   let h_count = scratch.huff_count
   let h_next = scratch.huff_next_code
   let h_sub = scratch.huff_sub_max_bits
@@ -396,14 +385,27 @@ fn inflate_read_dynamic_trees(
     ci = ci + 1
   }
   match build_inflate_table_scratch(cl_lens, 19, cl_lut, 7, false, h_count, h_next, h_sub, h_sym) {
+    Ok(1) => return Err(FlateError::InvalidHuffmanTree("incomplete code-length alphabet"))
     Ok(_) => ()
     Err(e) => return Err(e)
   }
 
   // Decode hlit + hdist code lengths
+  // Record nonzero literal/length symbols in order. Zero runs need no
+  // stores except in the distance alphabet, which is decoded densely.
+  let active = scratch.litlen_lens
+  let mut used = 0
+  let mut ll = 1
+  code_lens[256] = 0
   let total_codes = hlit + hdist
   let mut idx = 0
+  let mut previous = 0
   while idx < total_codes {
+    if bitcnt < 15 && in_pos <= in_len - 4 {
+      bitbuf = bitbuf | (data.read_u32_le(in_pos).to_uint64() << bitcnt)
+      bitcnt = bitcnt + 32
+      in_pos = in_pos + 4
+    }
     while bitcnt < 15 && in_pos < in_len {
       bitbuf = bitbuf | (data[in_pos].to_int().to_int64().to_uint64() << bitcnt)
       in_pos = in_pos + 1
@@ -421,6 +423,12 @@ fn inflate_read_dynamic_trees(
     bitbuf = bitbuf >> nb
     bitcnt = bitcnt - nb
     if csym < 16 {
+      if csym != 0 && idx < hlit {
+        active[used] = idx
+        used = used + 1
+        if csym > ll { ll = csym }
+      }
+      previous = csym
       code_lens[idx] = csym
       idx = idx + 1
     } else {
@@ -438,7 +446,7 @@ fn inflate_read_dynamic_trees(
         if bitcnt < 2 {
           return Err(FlateError::UnexpectedEof("truncated repeat-16 extra bits"))
         }
-        rep_val = code_lens[idx - 1]
+        rep_val = previous
         rep_cnt = 3 + (bitbuf & 3UL).to_int()
         bitbuf = bitbuf >> 2
         bitcnt = bitcnt - 2
@@ -472,11 +480,18 @@ fn inflate_read_dynamic_trees(
       if idx + rep_cnt > total_codes {
         return Err(FlateError::InvalidHuffmanTree("code-length repeat exceeds HLIT+HDIST"))
       }
-      let mut r = 0
-      while r < rep_cnt {
+      previous = rep_val
+      let stop = idx + rep_cnt
+      if rep_val == 0 && idx < hlit {
+        idx = if stop < hlit { stop } else { hlit }
+      }
+      while idx < stop {
+        if idx < hlit {
+          active[used] = idx
+          used = used + 1
+        }
         code_lens[idx] = rep_val
         idx = idx + 1
-        r = r + 1
       }
     }
   }
@@ -484,33 +499,30 @@ fn inflate_read_dynamic_trees(
   if code_lens[256] == 0 {
     return Err(FlateError::InvalidHuffmanTree("missing EOB symbol 256"))
   }
-  let mut li = 0
-  while li < hlit {
-    litlen_lens[li] = code_lens[li]
-    li = li + 1
+  // Short alphabets need only a direct table. Keep the original 10/9-bit
+  // split whenever a subtable is needed, so decoding long codes is unchanged.
+  let mut dl = 1
+  for j in 0..<hdist {
+    let n = code_lens[hlit + j]
+    dist_lens[j] = n
+    if n > dl { dl = n }
   }
-  while li < 288 {
-    litlen_lens[li] = 0
-    li = li + 1
+  let lb = if ll > 10 { 10 } else { ll }
+  let db = if dl > 9 { 9 } else { dl }
+  let ls = if ll > 10 { 2048 } else { 1 << lb }
+  let ds = if dl > 9 { 1024 } else { 1 << db }
+  if scratch.dyn_litlen_lut.length() < ls { scratch.dyn_litlen_lut = FixedArray::make(ls, 0) }
+  if scratch.dyn_dist_lut.length() < ds { scratch.dyn_dist_lut = FixedArray::make(ds, 0) }
+  if (ll > 10 || dl > 9) && h_sub.length() < 1024 {
+    scratch.huff_sub_max_bits = FixedArray::make(1024, 0)
+    scratch.huff_sym_codes = FixedArray::make(288, 0)
   }
-  let mut di = 0
-  while di < hdist {
-    dist_lens[di] = code_lens[hlit + di]
-    di = di + 1
-  }
-  while di < 32 {
-    dist_lens[di] = 0
-    di = di + 1
-  }
-
-  match build_litlen_inflate_table_scratch(litlen_lens, hlit, dyn_litlen_lut, 10, h_count, h_next, h_sub, h_sym) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
-  match build_dist_inflate_table_scratch(dist_lens, hdist, dyn_dist_lut, 9, true, h_count, h_next, h_sub, h_sym) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
+  let sub = scratch.huff_sub_max_bits
+  let codes = scratch.huff_sym_codes
+  let _ = build_litlen_inflate_table_scratch(code_lens, active, used, scratch.dyn_litlen_lut, lb, h_count, h_next, sub, codes)?
+  let _ = build_dist_inflate_table_scratch(dist_lens, hdist, scratch.dyn_dist_lut, db, true, h_count, h_next, sub, codes)?
+  state.lit_mask = (1UL << lb) - 1UL
+  state.dist_mask = (1UL << db) - 1UL
 
   state.in_pos = in_pos
   state.bitbuf = bitbuf
@@ -570,47 +582,35 @@ fn inflate_huffman_fast(
   let mut out_len = state.out_len
   let in_lim8 = in_len - 8
   let out_safe = state.safe_end - 258
+  let lit_mask = state.lit_mask
   let dist_mask = state.dist_mask
   let mut rc = -1
+  let dst = bytes_data_ptr(out)
+  let src = bytes_data_ptr(data)
+  // Both masks were set from the validated root sizes when building
+  // the tables. Subtable lookups retain their explicit bounds checks.
+  let lit_ptr = fixed_array_data_ptr(cur_litlen)
+  let dist_ptr = fixed_array_data_ptr(cur_dist)
 
   while in_pos <= in_lim8 && out_len <= out_safe {
-    // Guaranteed >= 8 input bytes remain: sequential 32-bit refill (low register pressure)
-    if bitcnt <= 32 {
-      let mut w : UInt = data[in_pos].to_int().to_uint()
-      w = w | (data[in_pos + 1].to_int().to_uint() << 8)
-      w = w | (data[in_pos + 2].to_int().to_uint() << 16)
-      w = w | (data[in_pos + 3].to_int().to_uint() << 24)
-      bitbuf = bitbuf | (w.to_int64().to_uint64() << bitcnt)
-      in_pos = in_pos + 4
-      bitcnt = bitcnt + 32
+    // A match consumes at most 15 + 5 + 15 + 13 = 48 bits.
+    // Count only complete bytes. Uncounted high bits duplicate the
+    // next input byte and are discarded on exit.
+    if bitcnt < 48 {
+      bitbuf = bitbuf | (ptr_read_i64(src, in_pos.to_int64()).to_uint64() << bitcnt)
+      in_pos = in_pos + (7 - (bitcnt >> 3))
+      bitcnt = bitcnt | 56
     }
 
     // Decode literal/length symbol via 10-bit primary LUT
-    let mut ent = cur_litlen[(bitbuf & 1023UL).to_int()]
+    let mut ent = ptr_read_i32(lit_ptr, ((bitbuf & lit_mask) << 2).to_int64())
     if (ent & 48) == 32 {
       let nb = ent & 15
       bitbuf = bitbuf >> nb
       bitcnt = bitcnt - nb
       out[out_len] = (ent >> 8).to_byte()
       out_len = out_len + 1
-      // Drain consecutive direct literals while >= 20 bits and safe room remain;
-      // if the next symbol is a match/EOB/subtable, fall straight through without re-reading LUT!
-      let mut fell_through = false
-      while bitcnt >= 20 && out_len <= out_safe {
-        ent = cur_litlen[(bitbuf & 1023UL).to_int()]
-        if (ent & 48) != 32 {
-          fell_through = true
-          break
-        }
-        let nb2 = ent & 15
-        bitbuf = bitbuf >> nb2
-        bitcnt = bitcnt - nb2
-        out[out_len] = (ent >> 8).to_byte()
-        out_len = out_len + 1
-      }
-      if !fell_through {
-        continue
-      }
+      continue
     }
 
     if (ent & 16) != 0 {
@@ -657,25 +657,12 @@ fn inflate_huffman_fast(
     // Packed length: lbase + lextra extra bits
     let lextra = (ent >> 8) & 15
     let mut match_len = ent >> 12
-    if lextra > 0 {
-      match_len = match_len + (bitbuf & ((1UL << lextra) - 1UL)).to_int()
-      bitbuf = bitbuf >> lextra
-      bitcnt = bitcnt - lextra
-    }
-
-    // Guaranteed >= 4 input bytes still remain: refill before distance if bitcnt < 28
-    if bitcnt < 28 {
-      let mut w : UInt = data[in_pos].to_int().to_uint()
-      w = w | (data[in_pos + 1].to_int().to_uint() << 8)
-      w = w | (data[in_pos + 2].to_int().to_uint() << 16)
-      w = w | (data[in_pos + 3].to_int().to_uint() << 24)
-      bitbuf = bitbuf | (w.to_int64().to_uint64() << bitcnt)
-      in_pos = in_pos + 4
-      bitcnt = bitcnt + 32
-    }
+    match_len = match_len + (bitbuf & ((1UL << lextra) - 1UL)).to_int()
+    bitbuf = bitbuf >> lextra
+    bitcnt = bitcnt - lextra
 
     // Decode packed distance symbol
-    let mut dent = cur_dist[(bitbuf & dist_mask).to_int()]
+    let mut dent = ptr_read_i32(dist_ptr, ((bitbuf & dist_mask) << 2).to_int64())
     if (dent & 48) == 32 {
       let dnb = dent & 15
       bitbuf = bitbuf >> dnb
@@ -711,11 +698,9 @@ fn inflate_huffman_fast(
 
     let dextra = (dent >> 6) & 15
     let mut dist = dent >> 10
-    if dextra > 0 {
-      dist = dist + (bitbuf & ((1UL << dextra) - 1UL)).to_int()
-      bitbuf = bitbuf >> dextra
-      bitcnt = bitcnt - dextra
-    }
+    dist = dist + (bitbuf & ((1UL << dextra) - 1UL)).to_int()
+    bitbuf = bitbuf >> dextra
+    bitcnt = bitcnt - dextra
 
     if dist <= 0 || dist > out_len {
       if dist <= 0 || dist > out_len + state.dict_len {
@@ -723,6 +708,11 @@ fn inflate_huffman_fast(
         break
       }
       out_len = inflate_copy_dict(out, out_len, state.dict, state.dict_len, dist, match_len)
+    } else if dist >= 8 && match_len <= 8 {
+      // The fast loop reserves 258 writable bytes. As in the bulk path,
+      // no speculative byte is read before it is overwritten.
+      ptr_write_i64(dst, out_len.to_int64(), ptr_read_i64(dst, (out_len - dist).to_int64()))
+      out_len = out_len + match_len
     } else if dist >= 8 {
       out_len = inflate_copy_dist8(out, out_len, dist, match_len)
     } else if dist == 1 {
@@ -733,7 +723,7 @@ fn inflate_huffman_fast(
   }
 
   state.in_pos = in_pos
-  state.bitbuf = bitbuf
+  state.bitbuf = bitbuf & ((1UL << bitcnt) - 1UL)
   state.bitcnt = bitcnt
   state.out_len = out_len
   rc
@@ -754,6 +744,7 @@ fn inflate_huffman_slow(
   let mut out = state.out
   let mut out_len = state.out_len
   let mut safe_end = state.safe_end
+  let lit_mask = state.lit_mask
   let dist_mask = state.dist_mask
   let masks = bit_masks
   let in_lim8 = in_len - 8
@@ -775,7 +766,7 @@ fn inflate_huffman_slow(
       bitcnt = bitcnt + 8
     }
 
-    let mut ent = cur_litlen[(bitbuf & 1023UL).to_int()]
+    let mut ent = cur_litlen[(bitbuf & lit_mask).to_int()]
     if (ent & 48) == 32 {
       let nb = ent & 15
       if bitcnt < nb {
@@ -1004,14 +995,12 @@ fn inflate_huffman_fast_fixed(
   let in_lim8 = in_len - 8
   let out_safe = state.safe_end - 258
   let mut rc = -1
+  let dst = bytes_data_ptr(out)
 
   while in_pos <= in_lim8 && out_len <= out_safe {
     if bitcnt <= 32 {
-      let mut w : UInt = data[in_pos].to_int().to_uint()
-      w = w | (data[in_pos + 1].to_int().to_uint() << 8)
-      w = w | (data[in_pos + 2].to_int().to_uint() << 16)
-      w = w | (data[in_pos + 3].to_int().to_uint() << 24)
-      bitbuf = bitbuf | (w.to_int64().to_uint64() << bitcnt)
+      let w = data.read_u32_le(in_pos)
+      bitbuf = bitbuf | (w.to_uint64() << bitcnt)
       in_pos = in_pos + 4
       bitcnt = bitcnt + 32
     }
@@ -1062,18 +1051,13 @@ fn inflate_huffman_fast_fixed(
 
     let lextra = (ent >> 8) & 15
     let mut match_len = ent >> 12
-    if lextra > 0 {
-      match_len = match_len + (bitbuf & ((1UL << lextra) - 1UL)).to_int()
-      bitbuf = bitbuf >> lextra
-      bitcnt = bitcnt - lextra
-    }
+    match_len = match_len + (bitbuf & ((1UL << lextra) - 1UL)).to_int()
+    bitbuf = bitbuf >> lextra
+    bitcnt = bitcnt - lextra
 
     if bitcnt < 28 {
-      let mut w : UInt = data[in_pos].to_int().to_uint()
-      w = w | (data[in_pos + 1].to_int().to_uint() << 8)
-      w = w | (data[in_pos + 2].to_int().to_uint() << 16)
-      w = w | (data[in_pos + 3].to_int().to_uint() << 24)
-      bitbuf = bitbuf | (w.to_int64().to_uint64() << bitcnt)
+      let w = data.read_u32_le(in_pos)
+      bitbuf = bitbuf | (w.to_uint64() << bitcnt)
       in_pos = in_pos + 4
       bitcnt = bitcnt + 32
     }
@@ -1096,11 +1080,9 @@ fn inflate_huffman_fast_fixed(
 
     let dextra = (dent >> 6) & 15
     let mut dist = dent >> 10
-    if dextra > 0 {
-      dist = dist + (bitbuf & ((1UL << dextra) - 1UL)).to_int()
-      bitbuf = bitbuf >> dextra
-      bitcnt = bitcnt - dextra
-    }
+    dist = dist + (bitbuf & ((1UL << dextra) - 1UL)).to_int()
+    bitbuf = bitbuf >> dextra
+    bitcnt = bitcnt - dextra
 
     if dist <= 0 || dist > out_len {
       if dist <= 0 || dist > out_len + state.dict_len {
@@ -1108,6 +1090,11 @@ fn inflate_huffman_fast_fixed(
         break
       }
       out_len = inflate_copy_dict(out, out_len, state.dict, state.dict_len, dist, match_len)
+    } else if dist >= 8 && match_len <= 8 {
+      // The fast loop reserves 258 writable bytes. As in the bulk path,
+      // no speculative byte is read before it is overwritten.
+      ptr_write_i64(dst, out_len.to_int64(), ptr_read_i64(dst, (out_len - dist).to_int64()))
+      out_len = out_len + match_len
     } else if dist >= 8 {
       out_len = inflate_copy_dist8(out, out_len, dist, match_len)
     } else if dist == 1 {
@@ -1474,7 +1461,16 @@ fn inflate_raw_range_into(
         state.in_pos = pos
         continue
       }
-      if state.out_len == 0 {
+      // On multi-block stored streams, use a bounded size hint to
+      // avoid keeping a second copy of every chunk. A trailer cannot
+      // force an allocation larger than the input or the output limit.
+      if state.out_len == 0 && stored_total == 0 && bfinal == 0 &&
+      init_hint >= slen && init_hint <= rem_in && init_hint <= 33554432 {
+        state.out = Bytes::new(init_hint)
+        state.out_cap = init_hint
+        state.safe_end = init_hint
+      }
+      if state.out_cap == 0 {
         if slen > max_output_bytes - stored_total {
           state.out = Bytes::new(0)
           state.dict = Bytes::new(0)
@@ -1534,7 +1530,6 @@ fn inflate_raw_range_into(
           return Err(e)
         }
       }
-      state.dist_mask = 511UL
       inflate_huffman_block(
         data,
         in_len,
