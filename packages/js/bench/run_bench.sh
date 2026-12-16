@@ -24,9 +24,9 @@ function fib(n) {
 }
 let total = 0;
 for (let i = 0; i < 6; i++) {
-  total += fib(24);
+  total += fib(28);
 }
-"fib24x6=" + total;
+"fib28x6=" + total;
 EOF
 
 # 2. Dense Array + Merge Sort + HOF pipeline
@@ -37,9 +37,9 @@ function nextRand() {
   return seed;
 }
 let checksum = 0;
-for (let r = 0; r < 4; r++) {
+for (let r = 0; r < 8; r++) {
   let arr = [];
-  for (let i = 0; i < 1500; i++) {
+  for (let i = 0; i < 4000; i++) {
     arr.push(nextRand() % 10000);
   }
   arr.sort((a, b) => a - b);
@@ -49,13 +49,13 @@ for (let r = 0; r < 4; r++) {
   }
   checksum = (checksum + sum) % 1000000007;
 }
-"sort1500x4=" + checksum;
+"sort4000x8=" + checksum;
 EOF
 
 # 3. Object Shape IC + String + JSON roundtrip
 cat > "$TMP_DIR/json_transform.js" << 'EOF'
 let items = [];
-for (let i = 0; i < 300; i++) {
+for (let i = 0; i < 1000; i++) {
   items.push({
     id: i,
     name: "item_" + i,
@@ -64,7 +64,7 @@ for (let i = 0; i < 300; i++) {
   });
 }
 let checksum = 0;
-for (let r = 0; r < 5; r++) {
+for (let r = 0; r < 15; r++) {
   let raw = JSON.stringify(items);
   let parsed = JSON.parse(raw);
   let acc = 0;
@@ -76,10 +76,10 @@ for (let r = 0; r < 5; r++) {
   }
   checksum += acc;
 }
-"json300x5=" + checksum;
+"json1000x15=" + checksum;
 EOF
 
-# 4. Closures + Bitwise + Method Calls (40,000 iterations)
+# 4. Closures + Bitwise + Method Calls (400,000 iterations)
 cat > "$TMP_DIR/closure_bitwise.js" << 'EOF'
 function makeAcc(seed) {
   let state = seed | 0;
@@ -92,10 +92,10 @@ function makeAcc(seed) {
 }
 const acc = makeAcc(0x12345678);
 let out = 0;
-for (let i = 0; i < 40000; i++) {
+for (let i = 0; i < 400000; i++) {
   out = (out + acc.step(i)) | 0;
 }
-"closure_bit40k=" + out;
+"closure_bit400k=" + out;
 EOF
 
 echo "==> Building Pion Native benchmark (--release)"
@@ -105,36 +105,36 @@ echo "==> Building C QuickJS-ng benchmark (-O2)"
 cc -O2 -I"$QUICKJS_DIR" "$REPO_ROOT/packages/js/bench/c_quickjs/bench.c" "$QUICKJS_DIR/build/libqjs.a" -lm -lpthread -o "$TMP_DIR/c_qjs_bench"
 
 echo ""
-echo "=== 1. Recursive Fibonacci (fib(24) x 6) ==="
+echo "=== 1. Recursive Fibonacci (fib(28) x 6) ==="
 python3 "$REPO_ROOT/scripts/bench_compare.py" \
-  --title "js fib: fib(24) x 6" \
+  --title "js fib: fib(28) x 6" \
   --warmup 1 --rounds 5 \
   --baseline quickjs_ng \
   --impl "pion=$TMP_DIR/pion_js_bench $TMP_DIR/fib.js" \
   --impl "quickjs_ng=$TMP_DIR/c_qjs_bench $TMP_DIR/fib.js"
 
 echo ""
-echo "=== 2. Dense Array + Merge Sort (1,500 ints x 4) ==="
+echo "=== 2. Dense Array + Merge Sort (4,000 ints x 8) ==="
 python3 "$REPO_ROOT/scripts/bench_compare.py" \
-  --title "js array_sort: 1,500 ints x 4" \
+  --title "js array_sort: 4,000 ints x 8" \
   --warmup 1 --rounds 5 \
   --baseline quickjs_ng \
   --impl "pion=$TMP_DIR/pion_js_bench $TMP_DIR/array_sort.js" \
   --impl "quickjs_ng=$TMP_DIR/c_qjs_bench $TMP_DIR/array_sort.js"
 
 echo ""
-echo "=== 3. Object Shape IC + JSON Roundtrip (300 objects x 5) ==="
+echo "=== 3. Object Shape IC + JSON Roundtrip (1,000 objects x 15) ==="
 python3 "$REPO_ROOT/scripts/bench_compare.py" \
-  --title "js json_transform: 300 objects x 5" \
+  --title "js json_transform: 1,000 objects x 15" \
   --warmup 1 --rounds 5 \
   --baseline quickjs_ng \
   --impl "pion=$TMP_DIR/pion_js_bench $TMP_DIR/json_transform.js" \
   --impl "quickjs_ng=$TMP_DIR/c_qjs_bench $TMP_DIR/json_transform.js"
 
 echo ""
-echo "=== 4. Closures + Bitwise + Method Calls (40,000 iters) ==="
+echo "=== 4. Closures + Bitwise + Method Calls (400,000 iters) ==="
 python3 "$REPO_ROOT/scripts/bench_compare.py" \
-  --title "js closure_bitwise: 40,000 iters" \
+  --title "js closure_bitwise: 400,000 iters" \
   --warmup 1 --rounds 5 \
   --baseline quickjs_ng \
   --impl "pion=$TMP_DIR/pion_js_bench $TMP_DIR/closure_bitwise.js" \
