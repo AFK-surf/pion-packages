@@ -8189,6 +8189,33 @@ Linux x86-64，Ryzen 7 PRO 8845HS，Pion `4dead7c2`、Rust `pinyin 0.11.0`，均
 
 41,923 个码位的 FNV-1a 为 `11810593366983527979`，53,457 条读音的五种拼写与声调合并校验为 `6189062626395862639`。Native / Wasm32 各 dev 和 release 的 `wasm_smoke` 输出 SHA-256 均为 `8ad868d79d783b70f5586d22449d96950fd8c9764f89b2a6e77612a142bf61b3`。8 线程共 336,000 次查找，`wrong=0`。
 
+### pinyin 0.2.1 on Pion `d599b924`
+
+A and B use unchanged 0.2.1 sources at `9b3682a0` with Pion `28ddda31` and `d599b924`, respectively.
+R uses Rust 1.100.0 and `pinyin` 0.11.0.
+See the [compiler comparison](#pion_rev-regression-checks-on-9b3682a0) for the paired log ratios, LB95 and units.
+
+Each process read the same three UTF-8 fixtures (2,008 bytes, 704 scalars) and traversed the decoded scalars 25,000 times (17.6 million scalar inputs, 50.2 MB equivalent).
+The drivers hash every output token and print the count and rolling hash.
+`primary` hashes the first reading in plain form. For `with_tone_num_end`, copies of both drivers used the same primary lookup with just `p.plain()` replaced by `p.with_tone_num_end()`.
+`all` hashes every reading with its tone number at the end. Pion returns an array and Rust iterates the readings.
+The two basic paths use Pion's basic-block lookup and the corresponding full Rust lookup. These texts contain no extension-block scalars.
+
+| Case | Pairs | A | B | R | R/B | R/A | A/B | stdout SHA-256 |
+|---|---|---|---|---|---|---|---|---|
+| `primary` | 36 | 126.813/119.402/200.796 · 7.21 · 395.86 · 1.91 | 93.170/88.408/138.511 · 5.29 · 538.80 · 1.91 | 72.541/69.524/89.981 · 4.12 · 692.02 · 2.77 | 0.7500× (-25.00%) [0.7279, 0.7727] | 0.5511× (-44.89%) [0.5334, 0.5694] | 1.3609× (+36.09%) [1.3274, 1.3954] | `f4b2d211cf236e354d7936e16494f978b20703ee1d4143560ff5a7f8bf3ee738` |
+| `primary_basic` | 36 | 146.764/122.231/171.404 · 8.34 · 342.04 · 1.92 | 103.783/87.863/124.346 · 5.90 · 483.70 · 1.91 | 77.782/70.838/86.327 · 4.42 · 645.39 · 2.79 | 0.7536× (-24.64%) [0.7310, 0.7769] | 0.5371× (-46.29%) [0.5225, 0.5520] | 1.4032× (+40.32%) [1.3548, 1.4534] | `f4b2d211cf236e354d7936e16494f978b20703ee1d4143560ff5a7f8bf3ee738` |
+| `all` | 36 | 307.057/278.761/351.144 · 17.45 · 163.49 · 1.90 | 264.982/243.373/334.844 · 15.06 · 189.45 · 1.95 | 297.413/279.489/317.050 · 16.90 · 168.79 · 2.92 | 1.0997× (+9.97%) [1.0759, 1.1240] | 0.9564× (-4.36%) [0.9386, 0.9747] | 1.1498× (+14.98%) [1.1173, 1.1833] | `f5fbe59c910a7f35d3c3704dda8e853f7f091ff8a2f3302f11343d34516bb509` |
+| `with_tone_num_end` | 36 | 221.465/135.658/323.223 · 12.58 · 226.67 · 1.82 | 147.138/92.598/188.289 · 8.36 · 341.18 · 1.83 | 111.615/85.503/151.822 · 6.34 · 449.76 · 2.79 | 0.7934× (-20.66%) [0.7702, 0.8173] | 0.5301× (-46.99%) [0.5071, 0.5542] | 1.4965× (+49.65%) [1.4283, 1.5680] | `f91c30c3de01bec1af28b5095d8aba16e56da72e292164c1d9e45734c0e709ff` |
+| `all_basic` | 36 | 389.201/290.417/497.822 · 22.11 · 128.98 · 1.90 | 312.237/257.276/428.894 · 17.74 · 160.78 · 1.92 | 325.213/292.494/388.862 · 18.48 · 154.36 · 2.92 | 1.0297× (+2.97%) [0.9941, 1.0665] | 0.8581× (-14.19%) [0.8291, 0.8882] | 1.1999× (+19.99%) [1.1504, 1.2515] | `f5fbe59c910a7f35d3c3704dda8e853f7f091ff8a2f3302f11343d34516bb509` |
+
+Throughput rose 14.98% to 49.65% over A across the four main paths. The three primary-reading paths still trail Rust.
+For all readings, Pion moved from 0.9564× to 1.0997× Rust. The extra `all_basic` comparison with Rust remains inconclusive (LB95 0.9941×).
+
+The release probes in `packages/pinyin/size_probe/measure.sh` have identical sizes on A and B (GNU ld 2.44).
+Full and basic ELF `.rodata` measure 109,384 and 49,416 bytes, respectively. Wasm32 measures 114,213 and 57,314 bytes.
+In each build, all 755 complete aligned 64-byte blocks of `pinyin_ext.bin` with at least 20 distinct byte values occurred in both full probes. Neither basic probe contained any of those blocks.
+
 ## fts v0.2.0 默认路径
 
 同一 Linux x86-64 主机，固定单核，编译器 `974cc451`。两个 release 产物均使用 `Index::new()`，依次建索引和查询同一份 150,000 文档的多语言语料（9,509,991 B）。基线为 `ea04b588` 上的 FTS 0.1.1。建索引加 30 次查询中位数下降 4.3%，加 600 次查询中位数上升 1.9%，峰值 RSS 相近。
@@ -9156,6 +9183,56 @@ Minimum ms / p95 ms / MB/s / peak RSS MiB in the same run. The reference is Rust
 </details>
 
 ## Compiler comparison on Roaring and LRU (2026-12-16)
+
+### PION_REV regression checks on `9b3682a0`
+
+Only the compiler changed from A (`28ddda31`) to B (`d599b924`).
+The three commits in this range cover a standard-library test gate, cross-package table inlining and immortal string reference counting, and flat tuple array copying and boxing.
+The measurements capture their combined effect. They do not isolate individual pull requests.
+
+All four tables for this revision use release builds on shared Linux x86-64 (Ryzen 7 PRO 8845HS), a shared file lock and logical CPU 6.
+We used `scripts/bench_compare.py` for whole-process timing and peak RSS, rotating through all execution orders with one warmup per implementation per batch.
+Within each case the stdout SHA-256 matched across all implementations, warmups and measured rounds.
+Cells give median/min/p95 ms · ns/op · MB/s · peak RSS in decimal MB. A dash indicates no byte denominator.
+For each pair let d be the log time ratio. Ratios show exp(mean(d)), the corresponding throughput change and [LB95, UB95].
+The one-sided Student t bounds are exp(mean(d) ± t(0.95, n−1) × sample_sd(d) / √n).
+Values above one favor the denominator. Bounds are per comparison, without adjustment for repeated checks.
+
+Each pair covered one workload with ten Brotli decodes of the 2 MiB Web corpus at quality 6, six level-1 gzip encodes of the 2 MiB flate corpus, 260,000 OrderedMap operations plus iteration, or two million LruCache hits at capacity 4,096.
+After 42 pairs the lower bounds for Web, OrderedMap and hot hits were 0.9791, 0.9580 and 0.9709.
+We retained those samples and added 378 pairs for each of these three cases.
+All four final lower bounds exceed 1/1.02. Each guard executable was byte-identical between A and B.
+
+| Case | Pairs | A | B | A/B | stdout SHA-256 |
+|---|---|---|---|---|---|
+| `web-q6` | 420 | 10.651/9.130/14.168 · 1065142.65 · 1968.89 · 6.31 | 10.571/9.122/14.095 · 1057147.40 · 1983.78 · 6.28 | 0.9976× (-0.24%) [0.9910, 1.0043] | `12a60135140e4ce0523d49f6254ff98806c73d1ffea43f00d04bf024367fb22d` |
+| `gzip-L1` | 42 | 15.547/14.249/18.335 · 2591247.50 · 809.32 · 7.14 | 15.653/14.087/18.098 · 2608775.50 · 803.88 · 7.18 | 1.0025× (+0.25%) [0.9872, 1.0180] | `943acce11c58562b66393947fe05cdfe42a23eb9d80f41dc8f13028a133158c1` |
+| `OrderedMap` | 420 | 26.900/20.940/37.432 · 103.46 · — · 14.79 | 26.491/21.107/38.391 · 101.89 · — · 14.79 | 1.0015× (+0.15%) [0.9908, 1.0122] | `7672f8f6c80e2db4276f103bc796007252ddd71558ebf3c20cb1eb86f4b665a1` |
+| `hot_hit` | 420 | 15.611/14.809/19.410 · 7.81 · — · 1.82 | 15.593/14.814/19.631 · 7.80 · — · 1.82 | 0.9959× (-0.41%) [0.9889, 1.0031] | `23564bbbf89946f52fcdcde460a8f29df70a542859b3055154f758b237087946` |
+
+#### unicode_props 0.1.2 on Pion `d599b924`
+
+Both builds used unchanged 0.1.2 sources and produced byte-identical benchmark executables.
+R uses Rust 1.100.0 with `unicode-general-category` 1.1.0 and `unicode-script` 0.5.7 (LTO).
+Each round used 600 passes over the UTF-32LE input from `scripts/bench_unicode.py`, counting three property queries per scalar.
+
+| Case | Pairs | A | B | R | R/B | R/A | A/B | stdout SHA-256 |
+|---|---|---|---|---|---|---|---|---|
+| `ascii` | 24 | 98.427/83.836/115.726 · 8.41 · 158.49 · 2.08 | 98.001/79.299/116.957 · 8.38 · 159.18 · 2.08 | 216.640/186.392/248.818 · 18.52 · 72.01 · 2.29 | 2.2061× (+120.61%) [2.1208, 2.2948] | 2.2250× (+122.50%) [2.1321, 2.3219] | 0.9915× (-0.85%) [0.9550, 1.0294] | `f1c7ca9ad4b66e190080c32d6e069c9794b97b374faed8a844a49136f63b84b6` |
+| `latin` | 24 | 94.387/79.241/119.305 · 8.32 · 160.19 · 2.22 | 93.209/80.075/113.420 · 8.22 · 162.22 · 2.22 | 184.626/168.753/215.744 · 16.28 · 81.90 · 2.27 | 2.0255× (+102.55%) [1.9561, 2.0974] | 2.0268× (+102.68%) [1.9509, 2.1058] | 0.9993× (-0.07%) [0.9571, 1.0435] | `22d3d6827347a1d100314cac480f417f3794bd0d85cfaf1caf092c601646eec6` |
+| `cjk_hangul` | 24 | 60.147/51.148/84.557 · 8.15 · 163.60 · 2.08 | 60.908/53.690/83.382 · 8.25 · 161.56 · 2.08 | 119.103/107.272/157.674 · 16.14 · 82.62 · 2.29 | 1.9937× (+99.37%) [1.9170, 2.0734] | 1.9489× (+94.89%) [1.8209, 2.0859] | 1.0230× (+2.30%) [0.9675, 1.0817] | `17629cc84a7c5967dcab723ab0d364390864d16551d51f1dfbbb33d898a5bfeb` |
+| `long_combining` | 24 | 168.010/154.849/241.781 · 11.39 · 117.05 · 3.00 | 173.674/155.755/247.341 · 11.78 · 113.23 · 3.00 | 229.465/204.389/304.661 · 15.56 · 85.70 · 2.28 | 1.2976× (+29.76%) [1.2362, 1.3620] | 1.3283× (+32.83%) [1.2773, 1.3814] | 0.9768× (-2.32%) [0.9417, 1.0133] | `10e84306314c6f1585c5814ef5905a1452752686a3167a6a274efedf3fdc0769` |
+
+The initial 24 rounds left all four A/B lower bounds below 1/1.02. Long combining showed a 2.32% throughput deficit despite identical executable hashes.
+The following A/B totals retain those 24 pairs and add alternating runs without Rust. The Rust comparisons above use only the original three-way rounds.
+We checked at 240, 720 and 1,200 total pairs, stopping each workload when LB95 exceeded 1/1.02. All four passed.
+
+| Case | Pairs | A | B | A/B | stdout SHA-256 |
+|---|---|---|---|---|---|
+| `ascii-AB` | 720 | 107.230/75.695/144.793 · 9.16 · 145.48 · 2.08 | 108.413/75.556/151.581 · 9.27 · 143.89 · 2.08 | 0.9932× (-0.68%) [0.9848, 1.0017] | `f1c7ca9ad4b66e190080c32d6e069c9794b97b374faed8a844a49136f63b84b6` |
+| `latin-AB` | 1200 | 152.373/79.241/279.617 · 13.44 · 99.23 · 2.22 | 152.381/80.075/282.480 · 13.44 · 99.22 · 2.22 | 1.0007× (+0.07%) [0.9885, 1.0130] | `22d3d6827347a1d100314cac480f417f3794bd0d85cfaf1caf092c601646eec6` |
+| `cjk_hangul-AB` | 720 | 110.595/51.148/206.085 · 14.99 · 88.97 · 2.08 | 110.579/53.690/194.271 · 14.98 · 88.99 · 2.08 | 1.0124× (+1.24%) [0.9952, 1.0300] | `17629cc84a7c5967dcab723ab0d364390864d16551d51f1dfbbb33d898a5bfeb` |
+| `long_combining-AB` | 240 | 181.605/146.581/228.296 · 12.31 · 108.29 · 3.00 | 177.777/145.134/229.204 · 12.05 · 110.62 · 3.00 | 0.9995× (-0.05%) [0.9870, 1.0121] | `10e84306314c6f1585c5814ef5905a1452752686a3167a6a274efedf3fdc0769` |
 
 ### PION_REV regression checks on `6812481b`
 
