@@ -11462,3 +11462,21 @@ In a disposable copy, changing only test-file calls from `debug_assert` to a loc
 ### Ordered collections after the test change
 
 All 87 assertions in `collections_test.pion` and 58 in `fifo_test.pion` now execute in release. Inverting the front comparison at `fifo_test.pion:49` in the 12,000-step array oracle produced “negative control: front oracle inverted” in native release (44 passed, one failed, exit 1). After restoration, all 45 tests passed in each of Native and Wasm32, dev and release. The native release thread smoke reported `threads=8 rounds=400 wrong=0`.
+
+## MIME 0.3.1 and Folio process costs — 2026-12-16
+
+Both experiments used Pion `7174faf9` release, Linux x86-64, a shared Ryzen 7 PRO 8845HS and logical CPU 6 under the benchmark lock. One warmup was excluded. All reported groups matched stdout SHA-256 across implementations and rounds. Ratios are paired geometric means with two-sided log-t 95% intervals. Above 1 favors Pion.
+
+### MIME
+
+From `5839904e` to `b97b5921`, single-pass token classification and deferred terminal parameter values reduced dynamic CPU time from 57.690 to 54.200 ms (−6.05%) and removed 100,000 allocations (4 MB) per 200,000 parses. The paired CPU speedup was 1.0621× [1.0534, 1.0709]. Rust mime 0.3.18 still used 7.457 ms less CPU at the median. The original copying driver added 3.072 ms CPU in a separate candidate control. No significant slowdown appeared on headers_full, multipart, qp or sniff. See [MIME measurements and four-stage ablation](packages/mime/BENCHMARKS.md#mime-031-general-path-ablation-on-pion-7174faf9--2026-12-16) for the ownership costs, unregistered parameter control, Go comparison, one-sided bounds and load averages.
+
+| Rust / Pion | Rounds | Wall [95% CI] | CPU [95% CI] |
+|---|---:|---:|---:|
+| Dynamic direct | 51 | 0.8705 [0.7827, 0.9682] | 0.8670 [0.8605, 0.8735] |
+| Ten templates direct | 101 | 1.1431 [1.0826, 1.2070] | 1.1252 [1.1128, 1.1378] |
+| Ten templates original | 101 | 1.0308 [0.9760, 1.0888] | 0.9969 [0.9899, 1.0040] |
+
+### Folio
+
+On unchanged `5839904e`, 31 paired blocks at one and 20 repeats isolated higher fixed CPU costs for Folio against Hayro 0.9 O3. For #18 and #31 respectively, Folio spent 5.760 and 7.751 ms more on the fitted fixed component, then saved 1.709 and 1.845 ms per additional frame. Hayro/Folio CPU slope ratios were 1.1155 [1.0809, 1.1511] and 1.1886 [1.1694, 1.2082]. Slopes include copying. Both internal steady render wall intervals crossed parity. The intercept includes startup, hashing and cold work, so this comparison cannot attribute the excess to hashing alone. See [the paired process and render breakdown](packages/folio/bench/reports/native-render-020.md#follow-up-on-18-and-31-2026-12-16).

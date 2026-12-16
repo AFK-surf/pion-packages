@@ -172,3 +172,127 @@ A timing hook for `scripts/bench_compare.py` measured monotonic fork-to-wait4 wa
 | direct | 16:05:05–16:05:40 | 50.32/35.86/27.80 → 51.16/37.72/28.72 | `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6` |
 | original | 16:05:40–16:06:13 | 51.16/37.72/28.72 → 51.67/39.35/29.60 | `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6` |
 | dynamic | 16:06:14–16:06:32 | 51.67/39.35/29.60 → 53.66/40.34/30.08 | `afa00ba6d01d28b2b9a99fe8d017fbb9d07ac90c7d8f7651fc04f5c0b6f2435a` |
+
+## MIME 0.3.1 general-path ablation on Pion 7174faf9 — 2026-12-16
+
+**Dynamic parsing improved, but still trails Rust.** At 200,000 parses, CPU medians fell from 57.690 to 54.200 ms (−3.490 ms, −6.05%). Rust took 46.743 ms, leaving a 7.457 ms gap (+15.95% relative to Rust). The paired baseline/candidate CPU ratio was 1.0621×. The wall median fell 3.946 ms (6.42%), but the wall interval includes parity. Against Rust the ten-template direct driver leads on both clocks. The original ten-template driver remains statistically tied. None of the four guard comparisons against 0.3.0 shows a significant slowdown. Their intervals allow small regressions.
+
+### What changed
+
+The scanner classifies each byte once and accumulates uppercase and star flags. A star in a parameter name still selects the RFC parser. A signed offset identifies which terminal parameter can borrow the immutable header, so the second value no longer needs an eager copy. The end follows from the header length and opening quote. Trailing whitespace uses an owned value. Escapes, duplicates and longer lists retain the existing fallback. Reading a borrowed value repeatedly can repeat the slice and holding a parsed pair can keep the header alive longer. The public API, 18 registered groups and accepted suffixes are unchanged.
+
+The isolated controls below use paired CPU times on the dynamic input. Each row adds only the stated change to its comparator. The flag encoding allows the name scan to accumulate star and uppercase information in one operation.
+
+| Change | Comparator | Rounds | Comparator / variant [95% CI] LB95 | Decision |
+|---|---|---:|---:|---|
+| Defer terminal second value | 0.3.0 | 31 | 1.0108 [1.0013, 1.0205] 1.0029 | Keep |
+| Single token lookup | 0.3.0 | 31 | 0.9945 [0.9627, 1.0274] 0.9680 | Inconclusive alone |
+| Guard audio prefix and initial whitespace call | 0.3.0 | 31 | 1.0001 [0.9869, 1.0135] 0.9891 | Drop |
+| Defer lowercase essence using an extra end field | 0.3.0 | 31 | 0.9423 [0.9278, 0.9570] 0.9302 | Drop |
+| Accumulate essence flags | Deferred second + single lookup | 41 | 1.0060 [0.9982, 1.0139] 0.9995 | Shared flag encoding |
+| Accumulate parameter name flags | Previous row's variant | 41 | 1.0404 [1.0279, 1.0530] 1.0299 | Keep |
+| Unroll essence scan by two | Combined candidate | 41 | 0.9971 [0.9845, 1.0099] 0.9866 | Drop |
+| Skip type scan after checking a literal application prefix | Combined candidate | 41 | 1.0157 [1.0036, 1.0279] 1.0056 | Drop because both dynamic families share this prefix |
+| Defer terminal second value | Flag scans only | 41 | 1.0316 [1.0121, 1.0515] 1.0153 | Confirmed |
+
+### Cost of the dynamic path
+
+Each scratch driver precomputes the same arrays of strings and optional charset values once for 1,000 lines. Hash runs 200 passes over those outputs. Scan adds the real dispatch and token loops, key lookup, parameter access and unboxed value construction using cached strings in place of allocating slices. Unexpected fallback aborts the probe. Materialize restores production slicing. Box restores the aggregate Result return. All stages reproduce the entire checksum. The first baseline decomposition preceded the optimizations. This table uses a second 31-round run interleaving both revisions and both untouched drivers. A discarded scratch run substituted the wrong first value and failed the warmup digest. The corrected probe passed all rounds.
+
+Entries are differences of successive process medians in ms. Managed bytes and allocations are differences of full-rate allocation profiles. The first row includes startup and cache preparation. The last two rows are independent controls with no precomputed arrays.
+
+| Stage | 0.3.0 wall / CPU | 0.3.1 wall / CPU | 0.3.0 bytes / allocations | 0.3.1 bytes / allocations |
+|---|---:|---:|---:|---:|
+| Direct hash | 26.533 / 26.281 | 26.631 / 26.310 | 259,208 / 3,605 | 259,208 / 3,605 |
+| Scan and lookup | 23.259 / 23.105 | 22.936 / 22.938 | 0 / 0 | 0 / 0 |
+| Materialize | 6.050 / 5.979 | 3.233 / 3.305 | 16,800,000 / 300,000 | 12,800,000 / 200,000 |
+| Box and release | 1.856 / 2.083 | 3.765 / 3.631 | 16,000,000 / 200,000 | 16,000,000 / 200,000 |
+| Production direct total | 54.323 / 54.025 | 51.300 / 51.020 | 32,895,016 / 501,102 | 28,895,016 / 401,102 |
+| Extra cost of original hash over direct | 3.127 / 3.121 | 3.025 / 3.072 | 21,600,000 / 300,000 | 21,600,000 / 300,000 |
+
+These are measured marginal costs. Cache accesses, RC and code generation interact. For instance the boxed probe takes 57.448 / 56.184 ms CPU for 0.3.0 / 0.3.1, exceeding the production controls by 3.423 / 5.164 ms. Avoid adding those probe deltas to predict a production speedup. CPU sampling (`--profile=cpu`) saw hash_str in 8/23 and 7/14 samples respectively, too sparse for precise attribution. The timings above use uninstrumented release binaries.
+
+With `--profile=alloc,rc` at sample rate 1, production lost 100,000 allocations (19.96%) and 4,000,000 managed bytes (12.16%). RC increments rose from 500,003 to 600,003, decrements stayed at 1,001,022 and destroys fell from 501,020 to 401,020. The single boundary value is never read on these lines, so first() makes zero lazy slices. The two-parameter charset uses a shared string. The second parameter accounts for the removed 4 MB. The remaining 200,000 essence slices consume 12.8 MB. SSA still emits `pion_alloc_uninit(w 56, w 4100, l 55)` for the success payload in media_params, 80 managed bytes per result including overhead. The deferred essence experiment enlarged the payload and every consumer still requested the string. Rust mime 0.3.18 owns a dynamic source and returns a borrowed essence from it. Pion returns a String. Slicing and boxing together cost about 6.94 ms CPU in the candidate probe. That is comparable to the observed Rust gap, but the probe does not isolate equivalent Rust costs or prove the entire difference comes from ownership.
+
+### Reproduction and checks
+
+Compare `5839904e` and `b97b5921` on Linux x86-64, Ryzen 7 PRO 8845HS with Pion `7174faf9` release, locked Rust 1.100.0 release (mime 0.3.18, infer 0.16.0) and Go 1.27.0. Use the preceding dynamic recipe unchanged (50,390 B), the repository corpus generator, original driver and zero_copy_bench.py. The extra control repeats LF-terminated `model/mesh{i}; x-seed=q{i}; y-unit="u{i}"` for decimal i = 0…999, with 200 passes. Its candidate executable was byte-identical to the final build. Tests also read both unknown parameters. The four other guards use the original driver.
+
+Each group ran under `flock /tmp/pion-packages-bench.lock` and `taskset -c 6`. scripts/bench_compare.py rotated the starting implementation with one excluded warmup. Its wait4 helper was extended to measure CLOCK_MONOTONIC from fork through wait and child user + system time. Peak RSS comes from the same helper. Every measured and warmup stdout matched within each reported group. Log ratios use paired Student t with rounds − 1 degrees of freedom, per-comparison two-sided 95% intervals and one-sided 95% lower bounds. Values above one favor the candidate. High host load particularly affected wall results.
+
+All 50 mime and 22 email tests passed on Native and Wasm32 in dev and release. The shared MediaType smoke ran eight threads × 1,000 iterations with zero errors. Lean extraction produced 12 functions and a zero-byte diff. Format, check, Wasm smoke build, catalog, path dependencies and index compatibility passed with four existing unrelated baseline entries and no email warning.
+
+### Paired speed ratios
+
+| Input | Reference / candidate | Wall [95% CI] LB95 | CPU [95% CI] LB95 |
+|---|---|---:|---:|
+| Dynamic direct | 0.3.0 | 1.0773 [0.9762, 1.1889] 0.9923 | 1.0621 [1.0534, 1.0709] 1.0548 |
+| Dynamic direct | Rust | 0.8705 [0.7827, 0.9682] 0.7966 | 0.8670 [0.8605, 0.8735] 0.8615 |
+| Dynamic direct | Go | 2.0524 [1.8757, 2.2456] 1.9039 | 2.0973 [2.0712, 2.1237] 2.0755 |
+| Unregistered direct | 0.3.0 | 1.0944 [0.9742, 1.2293] 0.9935 | 1.0465 [1.0292, 1.0642] 1.0321 |
+| Unregistered direct | Rust | 0.8578 [0.7701, 0.9554] 0.7843 | 0.8084 [0.7929, 0.8241] 0.7955 |
+| Unregistered direct | Go | 2.6090 [2.3775, 2.8631] 2.4151 | 2.5036 [2.4626, 2.5453] 2.4694 |
+| Ten direct | 0.3.0 | 1.0565 [1.0080, 1.1074] 1.0157 | 1.0156 [1.0082, 1.0230] 1.0094 |
+| Ten direct | Rust | 1.1431 [1.0826, 1.2070] 1.0922 | 1.1252 [1.1128, 1.1378] 1.1148 |
+| Ten direct | Go | 3.1187 [2.9478, 3.2996] 2.9750 | 3.0916 [3.0592, 3.1242] 3.0645 |
+| Ten original | 0.3.0 | 1.0242 [0.9782, 1.0722] 0.9856 | 1.0201 [1.0117, 1.0285] 1.0131 |
+| Ten original | Rust | 1.0308 [0.9760, 1.0888] 0.9847 | 0.9969 [0.9899, 1.0040] 0.9910 |
+| Ten original | Go | 2.6838 [2.5731, 2.7992] 2.5909 | 2.6775 [2.6477, 2.7076] 2.6525 |
+| headers_full | 0.3.0 | 0.9836 [0.9467, 1.0220] 0.9528 | 0.9924 [0.9596, 1.0264] 0.9651 |
+| headers_full | Go | 1.3835 [1.3310, 1.4381] 1.3397 | 1.3852 [1.3348, 1.4376] 1.3432 |
+| multipart | 0.3.0 | 1.0255 [0.9281, 1.1333] 0.9439 | 0.9982 [0.9763, 1.0205] 0.9800 |
+| multipart | Go | 1.8021 [1.6573, 1.9596] 1.6809 | 1.8615 [1.8073, 1.9173] 1.8164 |
+| qp | 0.3.0 | 1.0254 [1.0010, 1.0503] 1.0051 | 1.0143 [0.9907, 1.0385] 0.9946 |
+| qp | Go | 1.6496 [1.6034, 1.6973] 1.6111 | 1.6385 [1.6011, 1.6767] 1.6073 |
+| sniff | 0.3.0 | 0.9934 [0.9587, 1.0293] 0.9645 | 0.9955 [0.9609, 1.0313] 0.9667 |
+| sniff | Rust | 1.5811 [1.4951, 1.6720] 1.5093 | 1.5582 [1.5248, 1.5924] 1.5304 |
+
+### Whole-process measurements
+
+| Input | Build | Wall median / min / p95 (ms) | CPU median (ms) | MB/s | Peak RSS (MB) |
+|---|---|---:|---:|---:|---:|
+| Dynamic direct | 0.3.0 | 61.428 / 54.428 / 112.673 | 57.690 | 164.06 | 1.92 |
+| Dynamic direct | 0.3.1 | 57.482 / 52.424 / 91.992 | 54.200 | 175.32 | 1.92 |
+| Dynamic direct | Rust | 49.957 / 44.930 / 92.000 | 46.743 | 201.73 | 2.27 |
+| Dynamic direct | Go | 121.597 / 110.519 / 190.381 | 113.954 | 82.88 | 13.31 |
+| Unregistered direct | 0.3.0 | 49.193 / 43.973 / 85.453 | 47.018 | 169.42 | 1.91 |
+| Unregistered direct | candidate | 48.657 / 40.869 / 63.686 | 45.432 | 171.28 | 1.92 |
+| Unregistered direct | Rust | 39.323 / 34.222 / 77.773 | 36.398 | 211.94 | 2.25 |
+| Unregistered direct | Go | 121.729 / 107.133 / 190.871 | 112.710 | 68.46 | 9.99 |
+| Ten direct | 0.3.0 | 26.125 / 22.798 / 53.703 | 24.700 | 231.96 | 1.92 |
+| Ten direct | 0.3.1 | 25.724 / 20.283 / 45.438 | 24.469 | 235.58 | 1.92 |
+| Ten direct | Rust | 29.584 / 23.503 / 50.091 | 27.537 | 204.84 | 2.26 |
+| Ten direct | Go | 83.555 / 65.959 / 129.360 | 75.468 | 72.53 | 11.51 |
+| Ten original | 0.3.0 | 29.159 / 25.961 / 45.251 | 27.915 | 207.82 | 1.92 |
+| Ten original | 0.3.1 | 28.974 / 24.715 / 48.407 | 27.452 | 209.15 | 1.92 |
+| Ten original | Rust | 28.957 / 26.323 / 50.428 | 27.212 | 209.28 | 2.27 |
+| Ten original | Go | 79.042 / 67.762 / 117.821 | 73.144 | 76.67 | 13.20 |
+| headers_full | 0.3.0 | 102.076 / 77.239 / 113.770 | 101.721 | 116.58 | 2.05 |
+| headers_full | 0.3.1 | 102.476 / 79.452 / 121.796 | 99.811 | 116.12 | 2.05 |
+| headers_full | Go | 141.223 / 100.359 / 166.367 | 138.337 | 84.26 | 13.34 |
+| multipart | 0.3.0 | 67.966 / 56.091 / 113.782 | 65.011 | 771.77 | 59.45 |
+| multipart | 0.3.1 | 66.766 / 56.846 / 106.953 | 64.591 | 785.64 | 59.37 |
+| multipart | Go | 127.581 / 108.067 / 151.987 | 123.434 | 411.14 | 126.38 |
+| qp | 0.3.0 | 74.489 / 69.510 / 80.147 | 73.325 | 225.23 | 48.71 |
+| qp | 0.3.1 | 72.724 / 62.857 / 79.161 | 71.823 | 230.70 | 48.71 |
+| qp | Go | 119.230 / 99.414 / 132.757 | 117.996 | 140.71 | 58.18 |
+| sniff | 0.3.0 | 10.386 / 8.603 / 11.154 | 10.063 | 459.26 | 1.78 |
+| sniff | 0.3.1 | 10.518 / 7.730 / 11.214 | 10.144 | 453.52 | 1.79 |
+| sniff | Rust | 15.763 / 13.355 / 19.337 | 15.423 | 302.60 | 2.23 |
+
+### Run checks
+
+| Input | Rounds | Load averages before → after (1/5/15 min) | Stdout SHA-256 |
+|---|---:|---|---|
+| Dynamic direct | 51 | 44.24/41.94/37.00 → 41.12/41.39/36.90 | `afa00ba6d01d28b2b9a99fe8d017fbb9d07ac90c7d8f7651fc04f5c0b6f2435a` |
+| Unregistered direct | 31 | 42.04/41.52/36.41 → 41.08/41.32/36.40 | `7376a2da02952a5388d72a2ca243b43f735b428fca87f8ede2fedad98cd85afa` |
+| Ten direct | 101 | 39.83/41.11/36.84 → 39.16/40.94/36.88 | `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6` |
+| Ten original | 101 | 39.16/40.94/36.88 → 38.53/40.69/36.88 | `b8e823b81e6f5cca03be4d98c61a840d24916cdf331841e2cf064cffbc7a7bb6` |
+| headers_full | 31 | 38.53/40.69/36.88 → 35.12/39.83/36.66 | `549e031f7958ce5eb731bb7517877082c7bc83ba1a3de8b1eea76fe6b0f5e55c` |
+| multipart | 31 | 35.12/39.83/36.66 → 34.54/39.54/36.60 | `792007fefaba0ec5c328a7a9142c02d667d6ddd0dc58658935440ecc48101e39` |
+| qp | 31 | 34.54/39.54/36.60 → 33.22/39.19/36.50 | `7680fc8584f4cf31ba330eeed449ffca494efff3c06efee79d148707bd1862bd` |
+| sniff | 31 | 33.22/39.19/36.50 → 32.56/38.95/36.44 | `58428bd96f4707549477eb91fc02e793a497fabf19415d34b2c81cabdd3d7526` |
+| Isolated changes | 31 | 48.69/42.28/36.19 → 43.13/41.44/36.04 | `afa00ba6d01d28b2b9a99fe8d017fbb9d07ac90c7d8f7651fc04f5c0b6f2435a` |
+| Flag combinations | 41 | 43.16/41.52/36.16 → 43.69/41.78/36.39 | `afa00ba6d01d28b2b9a99fe8d017fbb9d07ac90c7d8f7651fc04f5c0b6f2435a` |
+| Terminal offset check | 41 | 42.48/41.59/36.38 → 42.04/41.52/36.41 | `afa00ba6d01d28b2b9a99fe8d017fbb9d07ac90c7d8f7651fc04f5c0b6f2435a` |
+| Combined probes | 31 | 29.70/37.87/36.13 → 26.57/36.62/35.76 | `afa00ba6d01d28b2b9a99fe8d017fbb9d07ac90c7d8f7651fc04f5c0b6f2435a` |
