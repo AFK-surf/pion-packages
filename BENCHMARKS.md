@@ -8260,6 +8260,39 @@ tests shared SHA-256 `86b35eb28435ec85dad76a2cfdabe2dba7a8e0fe4c53d50a3ea2e1b6ca
 Eight threads ran 50 rounds each with zero mismatches.
 See the [benchmark guide](packages/font_subset/bench/README.md).
 
+## Folio rendering 0.1.4
+
+[All 77 rows, direct checks and process timings](packages/folio/bench/reports/native-render-014.md)
+
+On shared Linux x86-64 (Ryzen 7 PRO 8845HS), A is `e5f54e2e`, B is Folio
+0.1.4, both built with Pion `ecd99e6d` in release mode. H is Hayro O3.
+All timing runs hold the same advisory lock and use logical CPU 12.
+Changes compare medians. Ratios are geometric means of paired times.
+LB95 is the one-sided 95% Student t lower bound on the log scale,
+transformed back to a ratio.
+
+Short decimals now use integer byte operations to assemble the mantissa. The
+binary64 division and sign bit are unchanged. Common move, line and cubic
+operators take a shorter dispatch path. Pion reproduces all 77 baseline output
+lines. The two 256 px rows below improve against the previous build and still
+trail Hayro.
+
+| Row | A ms | B ms | Change | A/B | LB95 | H ms | H/B | LB95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 `path_rendering_16` | 0.8832 | 0.8472 | -4.1% | 1.0299 | 1.0151 | 0.6433 | 0.7618 | 0.7514 |
+| 7 `integration_coat_of_arms` | 12.3652 | 11.8987 | -3.8% | 1.0341 | 1.0248 | 7.7294 | 0.6579 | 0.6524 |
+
+By median time, A wins 50/54 (92.6%) exact rows and B wins 51/54 (94.4%).
+H/B LB95 exceeds one on 47/54 (87.0%). B has a lower median on 18/23 (78.3%)
+rows with different pixels, which are excluded from wins. Row 42 also trails Hayro
+after 94 rounds (A 8.4086, B 8.2172, H 8.0420 ms). Its median fell 2.3%
+against A, with A/B LB95 0.9900.
+
+Of 46 direct 21-pair checks, only row 53 had B/A LB95 above one.
+Independent 105-pair checks on all seven flagged rows did not confirm a
+slowdown. Row 47 remains sensitive to pooling. B/A LB95 is 0.9933 for 336
+direct pairs and 1.0003 when the 31 screening triplets are also included.
+
 ## Folio rendering and sparse strip 0.1.3
 
 [All 77 measurements, methods and previous regression checks](packages/folio/bench/reports/native-render-013.md)
