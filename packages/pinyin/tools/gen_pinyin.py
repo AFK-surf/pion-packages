@@ -72,6 +72,8 @@ def spelling(marked):
 
 
 def pack_words(values):
+    if any(not 0 <= value <= 0xFFFF for value in values):
+        raise ValueError("word exceeds unsigned 16-bit range")
     return struct.pack(f"<{len(values)}H", *values)
 
 
@@ -145,9 +147,9 @@ def encode_basic(data, ids):
                 offsets.append((True, ids[tail[0]]))
             else:
                 if tail not in seen:
-                    seen[tail] = len(tails)
                     if len(tail) >= 32:
                         raise ValueError("too many alternate readings")
+                    seen[tail] = len(tails)
                     tails.append(ids[tail[0]] | (len(tail) << 11))
                     tails.extend(ids[r] for r in tail[1:])
                 offsets.append((False, seen[tail]))
@@ -158,6 +160,8 @@ def encode_basic(data, ids):
     start = len(groups) + len(offsets)
     if start < 2048:
         raise ValueError("alternate offsets overlap singleton IDs")
+    if start + len(tails) > 0xFFFF:
+        raise ValueError("alternate table exceeds 16-bit word offsets")
     side.extend(i if single else start + i for single, i in offsets)
     return pack_words(words), pack_words(side + tails)
 
@@ -224,6 +228,12 @@ def build_tables(data):
     ids = {reading: i for i, reading in enumerate(syllables)}
     basic = {cp: rs for cp, rs in data.items() if BASIC_FIRST <= cp <= BASIC_LAST}
     ext = {cp: rs for cp, rs in data.items() if not BASIC_FIRST <= cp <= BASIC_LAST}
+    # Keep this generation check in sync with may_have_extension in src/pinyin.pion.
+    # A future upstream expansion must never generate unreachable readings.
+    for cp in ext:
+        if not (cp == 0x3007 or 0x3400 <= cp <= 0x4DFF or
+                0xE000 <= cp <= 0xFAFF or cp >= 0x20000):
+            raise ValueError(f"U+{cp:04X} is outside may_have_extension")
     if len(ids) > 0x7FF:
         raise ValueError("reading ID collides with the missing sentinel")
     basic_blob, side = encode_basic(basic, ids)

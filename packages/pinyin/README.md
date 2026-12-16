@@ -35,7 +35,11 @@ Release builds from `size_probe/measure.sh` on Linux x86-64 with Pion `4dead7c2`
 | Wasm32 | 139,310 → 114,213 | -18.0% | 82,961 → 57,314 | -30.9% |
 | gzip -9 Wasm32 | 122,237 → 96,895 | -20.7% | 70,424 → 45,134 | -35.9% |
 
-The full and basic string probes both shrink. Programs that use every spelling format pay for static string headers and pointer tables. The stripped all-format smoke executable grows from 158,344 to 326,360 B. See [performance and size measurements](../../BENCHMARKS.md#pinyin-v021).
+All five single-format Wasm32 probes shrink. Each calls `to_pinyin` and prints just one spelling. The reductions are 18.1% for `plain()`, 13.5% for `with_tone()`, 13.8% for `with_tone_num()`, 9.8% for `with_tone_num_end()` and 21.8% for `first_letter()`.
+
+Among these probes, only `wasm_smoke`, which links all five formats, grows. Its stripped ELF grows from 158,344 to 326,360 B and its Wasm32 module from 143,528 to 193,323 B. It includes static string headers and pointer tables alongside the binary data. With the dense basic index and 8-byte rows for marked and inline-numbered readings, the binary tables total 156,954 B, up from 132,701 B.
+
+The `primary` benchmark calls `to_pinyin` and `plain()` and reaches about 0.67× Rust throughput. The `all` benchmark calls `to_pinyin_multi` and formats each reading with `with_tone_num_end()`. The basic variants use the corresponding `*_basic` lookups. Both all-reading measurements are within noise of 1.00× Rust over 31 rounds. Under high load, five rounds gave 0.80× for full and 0.78× for basic. Both `with_tone()` and `with_tone_num()` still allocate a `String` through `spelling_at` on every call. Their speed was not measured separately. See [performance and size measurements](../../BENCHMARKS.md#pinyin-v021).
 
 `integration_test.pion` shows how to combine the library with optional FTS token expansion and Unicode NFKC normalization. The runtime library has no dependencies.
 
