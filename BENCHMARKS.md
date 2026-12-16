@@ -2636,6 +2636,10 @@ _SHA-256 verified identical across all implementations and rounds: `8e7d2450047c
 
 ### crypto
 
+#### Ed25519 in crypto 0.8.7
+
+On Pion `7174faf9`, 2,000 signatures took 79.677 ms wall / 76.758 ms CPU and 2,000 strict verifications took 179.485 / 168.562 ms. Median CPU fell 11.39% and 19.86% respectively from 0.8.6. Paired Go/Pion wall and CPU ratios remained below one for signing (0.7457× / 0.7686×) and verification (0.7138× / 0.7408×). See the [email W3 study](packages/email/BENCHMARKS.md) for the fixed-digest controls, DKIM workloads and confidence intervals.
+
 #### Ed25519 in crypto 0.8.6
 
 [Full protocol, distributions, digests and profiles](packages/email/BENCHMARKS.md). On the same CPU, 31 rotating rounds compared `412c56c2`, `0245fa90` and Go 1.24.4. The paired ratios remain below Go parity.
@@ -4087,6 +4091,14 @@ SHA-256: `7a4ec307b3a987955ac58fb6a748b43c0242950e35c5a4b48480c14a7de98224`
 - **Safety & Cross-Runtime Guarantees**: All recursion paths clamp `max_depth` to a stack-safe ceiling (`160`) to prevent native stack overflow (`SIGSEGV`) and Wasm32 `RangeError`; all number-to-integer conversions are range-checked to avoid Wasm32 `f64→i32/i64` traps; `max_output_bytes` bounds templates, `join`, `format`, `jsonencode`, and `eval_body_to_json` incrementally.
 
 ### email
+
+#### Email 0.1.8 with crypto 0.8.7
+
+With a reused keypair, Pion built, signed and verified 2,000 emails in **323.743 ms wall / 301.603 ms CPU** at the median. Go took 368.370 / 348.483 ms. Paired Go/Pion ratios were **1.1555× wall** (95% CI 1.0751–1.2418, one-sided LB95 1.0883) and **1.1496× CPU** (1.1153–1.1851, LB95 1.1210). The seed API still trailed Go at 0.9677× / 0.9655×. Independent signing and verification also trailed Go. The end-to-end advantage comes from lower DKIM overhead around the cryptographic operations.
+
+Against email 0.1.7 and crypto 0.8.6, median W3 fell 80.089 ms (19.83%) wall and 57.482 ms (16.01%) CPU. The field changes account for the demonstrated time gain. The email changes alone saved 1.04 MB managed and 2.88 MB backing allocations, with inconclusive timing. W1 reached 1.2431× / 1.1953× against Rust and W2 reached 6.2850× / 6.4342× against Go.
+
+See the [paired results and stage breakdown](packages/email/BENCHMARKS.md) for the full comparison.
 
 #### Email 0.1.6 with crypto 0.8.6
 
