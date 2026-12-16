@@ -1,3 +1,97 @@
+# Email 0.1.8 with crypto 0.8.7
+
+With a reused keypair, Pion built, signed and verified 2,000 emails in **323.743 ms wall / 301.603 ms CPU** at the median. Go took 368.370 / 348.483 ms. Paired Go/Pion ratios were **1.1555× wall** (95% CI 1.0751–1.2418, one-sided LB95 1.0883) and **1.1496× CPU** (1.1153–1.1851, LB95 1.1210). The seed API still trailed Go at 0.9677× / 0.9655×. Independent signing and verification also trailed Go. The end-to-end advantage comes from lower DKIM overhead around the cryptographic operations.
+
+Against email 0.1.7 and crypto 0.8.6, median W3 fell 80.089 ms (19.83%) wall and 57.482 ms (16.01%) CPU. The field changes account for the demonstrated time gain. The email changes alone saved 1.04 MB managed and 2.88 MB backing allocations, with inconclusive timing. W1 reached 1.2431× / 1.1953× against Rust and W2 reached 6.2850× / 6.4342× against Go.
+
+## Measurement
+
+Linux x86-64, Ryzen 7 PRO 8845HS, compiler `7174faf9` release, Go 1.24.4 with GOMAXPROCS=1, Rust 1.100.0 release. The run started 2026-12-16 16:40:32 UTC with load 25.56 / 25.95 / 23.13 and ended 16:42:56 with load 32.85 / 27.81 / 24.17. CPU 6 shares a core with CPU 14. The cooperative benchmark lock and affinity leave both exposed to other host work, including concurrent tests. Compare within this run only.
+
+We used `scripts/bench_compare.py` run_once, its Linux wait4 RSS helper and the change in child user + system time. Both clocks include process startup and wrapper overhead. Each workload rotated the first driver each round. All 651 stdout hashes matched their respective workload across 31 rounds, including one discarded warmup. No other exclusions. Each pair uses 30 log time ratios, reporting the exponentiated mean, two-sided Student t 95% CI and one-sided 95% lower bound (29 df). Ratios are left/right, so values above one favor the right. Changes are right minus left medians relative to left. Times below are min/median/nearest-rank p95. RSS is the maximum across measured runs.
+
+- Base is `d8d50f82`, new is `8806e991`, and cryptoOnly uses the base with just the new field source. W3 uses the unchanged drivers. Both reuse a keypair except baseSeed and newSeed, which derive the signing key per message. Each seed result pairs with the same Go observation as the reused-key comparison.
+- Pion uses EmailBuilder, a fixed timestamp, a supplied verification key and strict point checks. Go writes the message bytes directly, signs with go-msgauth 0.7.0, looks up the key via a TXT callback and recomputes the canonical body hash for the checksum. The checksum covers raw messages, verified domains, signed header counts and body hashes. Signed headers can differ. The build control hashes just the raw messages.
+- Independent controls use seed bytes 1 through 32, one keypair and SHA-256(seed) as a fixed 32-byte message. Each process makes one initial signature, then signs or verifies 2,000 times and hashes all 64 signature bytes per iteration. Verification reuses the same valid signature. Fixed input avoids construction costs and differs from the varying W3 digests.
+- W1 parses 250 MIME messages 20 times against Rust mail-parser 0.9.4. W2 parses 100,000 address lists and dates against Go net/mail. W2 CPU rose 2.426 ms (2.01%) from base, with an interval spanning one.
+
+| Work | Driver | Wall ms | CPU ms | ns/op wall | Peak MiB |
+|---|---|---:|---:|---:|---:|
+| W3 | new | 276.273/323.743/506.767 | 274.713/301.603/411.881 | 161871.3 | 1.95 |
+| W3 | Go | 317.717/368.370/702.667 | 316.578/348.483/477.980 | 184184.9 | 10.91 |
+| W3 | baseSeed | 416.898/456.938/704.596 | 402.672/436.851/562.889 | 228469.1 | 1.92 |
+| W3 | newSeed | 349.130/395.842/590.510 | 337.457/359.283/454.038 | 197920.9 | 1.95 |
+| W3 | cryptoOnly | 269.390/329.119/455.469 | 268.756/296.180/379.370 | 164559.3 | 1.95 |
+| W3 | base | 316.935/403.831/621.032 | 315.782/359.085/493.860 | 201915.6 | 1.94 |
+| W1 | new | 28.191/39.821/57.621 | 27.721/37.222/44.535 | 7964.3 | 2.66 |
+| W1 | Rust | 36.130/50.395/71.250 | 35.657/44.541/50.933 | 10079.0 | 2.76 |
+| W1 | base | 33.250/41.305/80.146 | 32.308/38.098/41.586 | 8261.0 | 2.69 |
+| W2 | new | 103.090/130.388/267.262 | 101.379/123.397/172.814 | 1303.9 | 2.20 |
+| W2 | Go | 722.416/847.467/1261.457 | 719.152/786.828/985.698 | 8474.7 | 11.90 |
+| W2 | base | 114.165/130.989/232.339 | 112.768/120.971/145.513 | 1309.9 | 2.19 |
+| sign | new | 68.715/79.677/144.649 | 67.093/76.758/110.173 | 39838.7 | 1.80 |
+| sign | Go | 51.070/62.469/87.082 | 50.121/58.615/75.798 | 31234.5 | 3.69 |
+| sign | base | 74.604/89.170/126.483 | 73.557/86.627/109.501 | 44585.2 | 1.80 |
+| verify | new | 156.581/179.485/288.211 | 148.467/168.562/216.203 | 89742.4 | 1.80 |
+| verify | Go | 109.432/133.784/187.199 | 108.415/124.892/154.996 | 66892.0 | 2.05 |
+| verify | base | 198.171/220.994/300.761 | 195.096/210.323/259.613 | 110497.1 | 1.80 |
+| build | new | 6.944/9.949/14.356 | 6.327/8.084/10.086 | 4974.7 | 1.75 |
+| build | Go | 9.187/12.297/24.410 | 8.496/10.409/17.021 | 6148.5 | 4.30 |
+| build | base | 6.826/9.491/19.018 | 6.358/8.024/11.182 | 4745.3 | 1.80 |
+
+| Work | Left / right | Δ wall ms | Wall ratio, CI and LB | Δ CPU ms | CPU ratio, CI and LB |
+|---|---|---:|---|---:|---|
+| W3 | base/new | -80.089 (-19.83%) | 1.2168 [1.1392, 1.2997] ≥ 1.1520 | -57.482 (-16.01%) | 1.1922 [1.1749, 1.2097] ≥ 1.1778 |
+| W3 | Go/new | -44.627 (-12.11%) | 1.1555 [1.0751, 1.2418] ≥ 1.0883 | -46.880 (-13.45%) | 1.1496 [1.1153, 1.1851] ≥ 1.1210 |
+| W3 | baseSeed/newSeed | -61.096 (-13.37%) | 1.1883 [1.1338, 1.2455] ≥ 1.1428 | -77.568 (-17.76%) | 1.2022 [1.1737, 1.2313] ≥ 1.1785 |
+| W3 | Go/newSeed | +27.472 (+7.46%) | 0.9677 [0.8981, 1.0427] ≥ 0.9095 | +10.800 (+3.10%) | 0.9655 [0.9392, 0.9926] ≥ 0.9436 |
+| W3 | base/cryptoOnly | -74.713 (-18.50%) | 1.2283 [1.1424, 1.3207] ≥ 1.1565 | -62.905 (-17.52%) | 1.2161 [1.1933, 1.2392] ≥ 1.1972 |
+| W3 | cryptoOnly/new | -5.376 (-1.63%) | 0.9906 [0.9280, 1.0575] ≥ 0.9383 | +5.423 (+1.83%) | 0.9804 [0.9578, 1.0034] ≥ 0.9616 |
+| W3 | Go/base | +35.462 (+9.63%) | 0.9496 [0.8732, 1.0327] ≥ 0.8857 | +10.602 (+3.04%) | 0.9643 [0.9318, 0.9980] ≥ 0.9372 |
+| W1 | base/new | -1.484 (-3.59%) | 1.0728 [1.0041, 1.1463] ≥ 1.0154 | -0.876 (-2.30%) | 1.0227 [1.0010, 1.0449] ≥ 1.0046 |
+| W1 | Rust/new | -10.574 (-20.98%) | 1.2431 [1.1602, 1.3321] ≥ 1.1738 | -7.319 (-16.43%) | 1.1953 [1.1633, 1.2282] ≥ 1.1687 |
+| W2 | base/new | -0.601 (-0.46%) | 1.0059 [0.9168, 1.1037] ≥ 0.9313 | +2.426 (+2.01%) | 0.9831 [0.9376, 1.0309] ≥ 0.9451 |
+| W2 | Go/new | -717.079 (-84.61%) | 6.2850 [5.8702, 6.7291] ≥ 5.9385 | -663.431 (-84.32%) | 6.4342 [6.1862, 6.6922] ≥ 6.2275 |
+| sign | base/new | -9.493 (-10.65%) | 1.0883 [1.0282, 1.1519] ≥ 1.0381 | -9.869 (-11.39%) | 1.1117 [1.0791, 1.1453] ≥ 1.0845 |
+| sign | Go/new | +17.208 (+27.55%) | 0.7457 [0.6916, 0.8041] ≥ 0.7004 | +18.143 (+30.95%) | 0.7686 [0.7378, 0.8007] ≥ 0.7430 |
+| verify | base/new | -41.509 (-18.78%) | 1.2161 [1.1550, 1.2803] ≥ 1.1651 | -41.761 (-19.86%) | 1.2548 [1.2143, 1.2966] ≥ 1.2211 |
+| verify | Go/new | +45.701 (+34.16%) | 0.7138 [0.6801, 0.7491] ≥ 0.6857 | +43.670 (+34.97%) | 0.7408 [0.7255, 0.7564] ≥ 0.7281 |
+| build | base/new | +0.459 (+4.83%) | 1.0037 [0.9108, 1.1061] ≥ 0.9259 | +0.059 (+0.74%) | 0.9982 [0.9505, 1.0484] ≥ 0.9584 |
+| build | Go/new | -2.348 (-19.09%) | 1.2633 [1.1392, 1.4009] ≥ 1.1593 | -2.325 (-22.34%) | 1.2969 [1.2353, 1.3617] ≥ 1.2455 |
+
+### Stdout SHA-256
+
+- W3 `22223d47651049b1e97bcb09f9a11326f3dc32ac91d74fb790a04d19fabe7eda`
+- W1 `38ce7a358e162dc3d24eac354cec116c69bb18e9285ee0bf01e87773ce8a59d4`
+- W2 `1d0df93f8a814b8bdecfc1a80825b48d26caeb67c3cbcdbbc9c5835608d786a6`
+- sign `5ed62f7e1a610c0395e63659d0c81078fe98442ab1afeaedf2f200ab3f02ac35`
+- verify `5ed62f7e1a610c0395e63659d0c81078fe98442ab1afeaedf2f200ab3f02ac35`
+- build `e301bfe39b675a15260c8db6040320424e4c7648a1b88e4a07f0cc5fd284c215`
+
+## In-process stage breakdown
+
+Separate instrumented release builds recorded monotonic elapsed time inside the original W3 loops. Each cell is the median in ms over ten runs after one warmup, with the same W3 output checked each time. These runs used the lock and CPU 6 under different host load. They include timer overhead and scheduling interruptions. Independent medians need not sum, and these times are separate from the formal pairs.
+
+| Driver | Build | DKIM excluding Ed25519 | Sign | Verify | DKIM including Ed25519 |
+|---|---:|---:|---:|---:|---:|
+| base | 12.816 | 68.487 | 142.466 | 330.556 | 542.751 |
+| new | 11.109 | 56.809 | 127.407 | 243.209 | 426.665 |
+| go | 8.539 | 215.216 | 98.976 | 169.831 | 488.652 |
+
+Build ends when raw bytes are ready. DKIM spans signing through verification, excluding the benchmark checksum. We subtract the two timed Ed25519 calls per run to isolate parsing, canonicalization, hashes, header handling, key lookup and other library overhead. Go uses a signing goroutine. Its measured signing interval covers the signer call, with coordination included in the residual. The additional Go checksum digest falls outside this table and inside the formal measurement.
+
+## Allocation, code generation and checks
+
+Separate alloc/RC profiles measured 34.892 → 30.925 MB managed (−3.967 MB, −11.37%), 406,143 → 342,154 allocations (−15.76%) and 31.160 → 28.280 MB backing (−9.24%). The crypto-only build used 31.965 MB managed and 31.160 MB backing. DKIM writes substrings directly, reserves header space and parses tag views before materializing owned fields. Signature parsing dropped from 2.768 to 1.856 MB. Field serialization fell from 2.000 to 0.160 MB by using reduced limbs for zero and parity. Native SSA shows five → three null result-buffer calls to fe51_mul, all remaining calls in point decoding (0.832 → 0.576 MB attributed to the multiply).
+
+CPU profiles collected only 103 base and 72 new samples. Multiply plus square accounted for 59.22% → 51.39% of self samples and selection for 3.88% → 4.17%. These shares are descriptive. Shifting operands by 8 and 5 maps the radix-51 boundary onto bit 64. The native multiply body has 171 mov instructions versus 283 before, and 5 wide masks versus 30. Doubling stores completed coordinates directly. Selection swaps and negates scalar limbs after the full eight-entry scan. Table bounds checks remain on public offsets. A trial expanding verification addition increased total managed allocation to 70.80 MB through caller boxing and was discarded.
+
+Native and Wasm32 CT SSA checks passed. Lean extraction was byte-identical for crypto (40 functions), email (11), mime (12) and extracted dependencies. Crypto 360/360 and email 22/22 passed in all four target/build combinations, including 210 Ed25519 Wycheproof vectors. The slow test passed and eight threads reported zero mismatches over four rounds. Workspace dev passed 11,299 native and 11,295 Wasm32 tests.
+
+SHA-256-only binaries stayed at 29.056 KB native and 13.320 KB Wasm32 (0% change). Both lack the complete 30,720-byte signing and 7,680-byte verification tables present in the crypto smoke binaries. The latter moved from 541.192 to 540.752 KB native (−0.440 KB, −0.081%) and 305.114 to 305.224 KB Wasm32 (+0.110 KB, +0.036%). Sizes use decimal KB and MB.
+
+---
+
 # Email 0.1.6 with crypto 0.8.6
 
 With one Ed25519 keypair per 2,000 emails, W3 took **384.202 ms wall and 344.426 ms CPU** at the median. Go took 395.662 and 346.452 ms. Paired Go/Pion ratios were **1.035× wall** and **1.020× CPU**. Both intervals cross 1 and both one-sided lower bounds fall below 1. This run does not establish parity or a lead. The per-message seed API reached **0.760× wall** and **0.831× CPU** against the same Go run.
