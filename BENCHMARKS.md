@@ -2636,6 +2636,17 @@ _SHA-256 verified identical across all implementations and rounds: `8e7d2450047c
 
 ### crypto
 
+#### Ed25519 in crypto 0.8.6
+
+[Full protocol, distributions, digests and profiles](packages/email/BENCHMARKS.md). On the same CPU, 31 rotating rounds compared `412c56c2`, `0245fa90` and Go 1.24.4. The paired ratios remain below Go parity.
+
+| Work | Clock | Old / new / Go median ms | New time change in ms (%) | Go/old → Go/new medians | Old/new GM [95% CI] LB95 | Go/new GM [95% CI] LB95 |
+|---|---|---:|---:|---:|---:|---:|
+| sign | wall | 552.694 / 223.929 / 137.376 | -328.765 (-59.48%) | 0.249 → 0.613 | 2.446 [2.353, 2.542] 2.368 | 0.640 [0.611, 0.671] 0.616 |
+| sign | cpu | 541.577 / 222.606 / 136.649 | -318.971 (-58.90%) | 0.252 → 0.614 | 2.441 [2.357, 2.529] 2.371 | 0.635 [0.613, 0.658] 0.617 |
+| verify | wall | 495.070 / 308.990 / 176.501 | -186.081 (-37.59%) | 0.357 → 0.571 | 1.602 [1.539, 1.668] 1.549 | 0.581 [0.557, 0.605] 0.561 |
+| verify | cpu | 489.521 / 301.961 / 175.678 | -187.560 (-38.32%) | 0.359 → 0.582 | 1.606 [1.550, 1.663] 1.560 | 0.577 [0.557, 0.599] 0.561 |
+
 #### Ed25519 verification in crypto 0.8.5
 
 Width-5 signed windows reuse the existing odd multiples of B and cache eight odd multiples of the public point. Completed coordinates omit the extended T product between successive doublings. The verifier still checks the strict uncofactored equation. In the verify-only diagnostic, wall time fell 26.41% (1.359×), below the 2× target. The signing path has zero source changes. Its diagnostic ELF `.text` differs only in the source line passed to the panic handler on use after wipe.
@@ -4065,6 +4076,15 @@ SHA-256: `7a4ec307b3a987955ac58fb6a748b43c0242950e35c5a4b48480c14a7de98224`
 - **Safety & Cross-Runtime Guarantees**: All recursion paths clamp `max_depth` to a stack-safe ceiling (`160`) to prevent native stack overflow (`SIGSEGV`) and Wasm32 `RangeError`; all number-to-integer conversions are range-checked to avoid Wasm32 `f64→i32/i64` traps; `max_output_bytes` bounds templates, `join`, `format`, `jsonencode`, and `eval_body_to_json` incrementally.
 
 ### email
+
+#### Email 0.1.5 with crypto 0.8.6
+
+[Full protocol, distributions, digests and profiles](packages/email/BENCHMARKS.md). On the same CPU, 31 rotating rounds compared `412c56c2`, `0245fa90` and Go 1.24.4. The paired ratios remain below Go parity.
+
+| Work | Clock | Old / new / Go median ms | New time change in ms (%) | Go/old → Go/new medians | Old/new GM [95% CI] LB95 | Go/new GM [95% CI] LB95 |
+|---|---|---:|---:|---:|---:|---:|
+| w3_dkim | wall | 533.854 / 277.196 / 202.836 | -256.658 (-48.08%) | 0.380 → 0.732 | 1.893 [1.844, 1.943] 1.852 | 0.718 [0.698, 0.737] 0.702 |
+| w3_dkim | cpu | 531.717 / 276.694 / 202.307 | -255.023 (-47.96%) | 0.380 → 0.731 | 1.894 [1.845, 1.944] 1.853 | 0.717 [0.698, 0.736] 0.701 |
 
 #### Email 0.1.5 with crypto 0.8.5
 
