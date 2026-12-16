@@ -69,8 +69,8 @@ check_symbols() {
     fail=1
   fi
 }
-check_symbols norm 'const_canonical_decomp_index_blob' 'const_compatibility_(decomp|qc)'
-check_symbols props 'const_category_id_blob' 'const_(script_id|extensions_)'
+check_symbols norm 'const_canonical_decomp_index_blob' 'const_compatibility_'
+check_symbols props 'const_category_id_blob' 'const_(script_(id|by_id)|extensions_)'
 hello=$(rodata "$T/bin/hello")
 seg=$(rodata "$T/bin/seg")
 width=$(rodata "$T/bin/width")

@@ -16,7 +16,7 @@ let cps = norm::nfkd_codepoints([0xFF21])  // [0x0041]
 - `ccc(cp)` returns the canonical combining class, with zero for invalid codepoints.
 - `is_nfc_quick`, `is_nfd_quick`, `is_nfkc_quick` and `is_nfkd_quick` return `QuickCheck::Yes`, `Maybe` or `No`. `Maybe` can occur for composed forms. The corresponding predicates without `_quick` return exact Boolean answers.
 
-Hangul syllables use algorithmic decomposition and composition. The canonical ordering pass uses insertion sort for short runs and stable counting sort for long unordered runs. NFC and NFD callers link canonical tables. NFKC and NFKD callers also link the compatibility tables.
+Normalization starts with the quick check. When every codepoint has a Yes quick check and the combining classes are in canonical order, the input is returned without allocating. Otherwise segments that pass are copied as bytes, and each segment with a Maybe or No result, or out of order, is rescanned from the stable starter before it (combining class 0 and a Yes quick check) to the next one, then decomposed, reordered and composed. Hangul syllables use algorithmic decomposition and composition. The canonical ordering pass uses insertion sort for short runs and stable counting sort for long unordered runs. NFC and NFD callers link canonical tables. NFKC and NFKD callers also link the compatibility tables.
 
 ## Verification
 

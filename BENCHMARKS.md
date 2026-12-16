@@ -4026,6 +4026,35 @@ stdout 64 B，SHA-256 `3debee67da84f79a28a8d51b9cbe60f1244b60f54b8d4c76aebb64d08
 
 ### Unicode 16.0.0 normalization and properties
 
+#### `unicode_norm` `v0.1.1` / `unicode_props` `v0.1.1`: before and after
+
+Same machine, same corpora and runner as the `v0.1.0` table below: Linux x86-64 (AMD Ryzen 7 PRO 8845HS, 16-core shared machine, load average 5–11 during the runs), pinned to one core with `taskset -c 4`, Pion `4dead7c2780eacdf6dbba65759176e81909e1d0f` (CI `PION_REV`) `--release`, Rust 1.100.1 `--release` with LTO. "Before" is `v0.1.0` measured in the same session. One warmup, five interleaved rounds; stdout SHA-256 matched across both implementations in every round. Shared-machine noise moves ratios by about ±10%.
+
+| Package | Corpus | Iterations | Input MB | Pion ms median [min, p95] | Rust ms median [min, p95] | Pion / Rust MB/s | Pion / Rust peak RSS MiB | Before | After | stdout SHA-256 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `unicode_norm` | ASCII | 12,000 | 312.00 | 7.423 [7.155, 7.459] | 107.132 [106.301, 108.550] | 42034.52 / 2912.31 | 1.73 / 2.05 | 0.36x | **14.43x** | `50a12d8ba6136bf705ae025bd4cc3d6877059c86aa288e0d6c0e499532842305` |
+| `unicode_norm` | Mixed Latin | 600 | 19.20 | 112.613 [110.792, 119.601] | 167.162 [162.254, 176.446] | 170.50 / 114.86 | 1.73 / 2.16 | 0.56x | **1.48x** | `05c800dca587d8840b9c1d72fe4a576ea63188e024c2fa9e35c90e6b10437aa1` |
+| `unicode_norm` | CJK/Hangul | 600 | 27.12 | 120.514 [115.200, 128.920] | 147.731 [144.530, 162.285] | 225.04 / 183.58 | 1.89 / 2.19 | 0.28x | **1.23x** | `08653e25760dbb635d67c9d4ea76bf24d91d9be45020b9b1fdf5f114721009fc` |
+| `unicode_norm` | Long combining run | 600 | 39.33 | 196.828 [174.957, 223.975] | 217.391 [215.052, 227.681] | 199.80 / 180.90 | 2.21 / 2.29 | 0.20x | **1.10x** | `3bd85b5918ee7003d8bb22cc2de4bf443c983f3107c0cbee105c133d4a2324a0` |
+| `unicode_props` | ASCII | 600 | 15.60 | 98.638 [97.924, 104.861] | 189.389 [182.663, 196.733] | 158.15 / 82.37 | 2.01 / 2.21 | 0.89x | **1.92x** | `f1c7ca9ad4b66e190080c32d6e069c9794b97b374faed8a844a49136f63b84b6` |
+| `unicode_props` | Mixed Latin | 600 | 15.12 | 109.809 [107.562, 110.147] | 160.450 [159.052, 166.002] | 137.69 / 94.23 | 2.13 / 2.18 | 0.78x | **1.46x** | `22d3d6827347a1d100314cac480f417f3794bd0d85cfaf1caf092c601646eec6` |
+| `unicode_props` | CJK/Hangul | 600 | 9.84 | 82.539 [81.890, 88.091] | 109.981 [109.137, 114.800] | 119.22 / 89.47 | 2.05 / 2.14 | 0.84x | **1.33x** | `17629cc84a7c5967dcab723ab0d364390864d16551d51f1dfbbb33d898a5bfeb` |
+| `unicode_props` | Long combining run | 600 | 19.67 | 252.229 [235.917, 264.460] | 229.378 [201.224, 239.929] | 77.97 / 85.73 | 2.82 / 2.10 | 0.65x | **0.91x** | `10e84306314c6f1585c5814ef5905a1452752686a3167a6a274efedf3fdc0769` |
+
+Seven of the eight cases now lead Rust. `unicode_props` on the long combining run still trails at 0.91x.
+
+`unicode_norm` changes. Normalization starts with the quick check. An input whose codepoints all have a Yes quick check, in canonical order, is returned without allocating. Otherwise segments that pass are copied as bytes, and each segment with a Maybe or No result, or out of order, is rescanned from the preceding stable starter (canonical combining class 0 with a Yes quick check) to the next one, then decoded, decomposed, reordered and composed. ASCII runs are skipped with `simd_find_ascii_special2_str`. The combining class and both quick-check properties of a form come from one two-stage table. Canonical and compatibility decompositions are 16-bit tries instead of binary searches. Composition is only tried for codepoints with a Maybe quick check. NFC/NFD and NFKC/NFKD share one implementation monomorphized over a `Form` trait, so NFC-only programs still drop every compatibility table. Output is written as UTF-8 bytes into one buffer.
+
+`unicode_props` changes. Script_Extensions uses a two-stage table instead of a binary search over ranges. The new `script_extension_set(cp) -> ScriptExtensions` (`length`, `get`, `contains`) reads the set without allocating, like Rust's compact `ScriptExtension`; the benchmark iterates it in place of the allocating `script_extensions`, which is unchanged. `has_script_extension` compares IDs. The five most common scripts are tested before the `match` jump tables of `script_from_id` and `Script::short_name`.
+
+The remaining gap is code generation. pionc lowers `script_from_id` (`Int` to `Script`) and `Script::short_name` to jump tables, so each Script_Extensions element costs two indirect jumps. A `ImmArray[Script]` lookup in place of `script_from_id` measured 1.62x / 1.49x / 1.12x / 1.13x on the four property corpora (0.87x / 0.85x without it). pionc materializes a literal `ImmArray` statically only for scalar and `String` elements, so that table would be built at package initialization and linked into category-only programs. It is not used. A static table for unit-enum literals, or lowering dense constant `match` to a table load, in pionc would close the gap without linking Script data into category-only programs.
+
+Read-only data (`sh scripts/check_unicode_table_sizes.sh`, GNU ld, `.rodata*` over a 768 B hello): NFC-only program 42,880 B → **41,440 B** (limit 44,000 B), with no compatibility symbol linked. Category-only program 26,016 B → 26,016 B (limit 27,000 B), with no Script or Script_Extensions symbol linked.
+
+Verification: all Parts 0–5 of `NormalizationTest.txt` (19,965 rows, 399,300 relations) and the 1,094,979 singleton scalars omitted by Part 1, and all 1,114,112 codepoints for the three property files, with 0 mismatches in Native and Wasm32, dev and release. One million random strings (marks, Hangul, compatibility characters, malformed UTF-8) matched `v0.1.0` in all four forms, the exact predicates and the codepoint-array functions.
+
+#### `v0.1.0`
+
 Linux x86-64 with an AMD Ryzen 7 PRO 8845HS, Pion `974cc451558060e28affaa6d83adeececbb50a2f` and Rust 1.100.1. Both builds use release mode and Rust uses LTO. References are `unicode-normalization 0.1.24`, `unicode-general-category 1.1.0` and `unicode-script 0.5.7`, each with Unicode 16.0.0 data. [Benchmark runner](scripts/bench_unicode.py).
 
 Normalization measures four passes per iteration, one per form. Each implementation uses its quick check to reuse an already normalized string. Property lookups measure General_Category, Script and Script_Extensions once per codepoint, using pre-encoded 32-bit codepoint input. Each scenario uses one warmup and five interleaved rounds. The raw stdout includes the result transcript and the measured iterations' totals. SHA-256 matched across both implementations in every round.
