@@ -543,3 +543,8 @@ granted, provided that this notice is preserved.
 - **Copyright**: Copyright (c) 2017–2018 Fabrice Bellard; QuickJS-ng contributors (Charlie Gordon, Ben Noordhuis, Saúl Ibarra Corretgé, Marcin Kolny)
 - **License**: MIT (full text in `LICENSE`)
 - **Unicode tables**: `packages/ecma_regex/src/unicode_tables.pion` contains compact ECMA-262 case-folding and Unicode binary property tables derived from the Unicode Character Database under [Unicode License v3 (Unicode-3.0)](LICENSES/Unicode-3.0.txt); General_Category, Script, and Script_Extensions reuse `packages/unicode_props`.
+
+### QuickJS-ng (`packages/js/`)
+
+- **Upstream**: [quickjs-ng/quickjs](https://github.com/quickjs-ng/quickjs) (`v0.18.0`, MIT License; Copyright (c) 2017-2021 Fabrice Bellard, Charlie Gordon, and QuickJS-ng contributors)
+- **Usage**: Clean-room pure Pion ES5+ES6 bytecode VM (`packages/js/src/`) referencing QuickJS-ng semantics and verified via differential testing and head-to-head benchmarking against `libqjs.a` (`packages/js/audit/` and `packages/js/bench/`).
