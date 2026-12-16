@@ -10917,3 +10917,13 @@ One warmup and five rotating rounds on CPU 6, with the repository drivers.
 
 - highlight 0.3.0 `--extra` covers GraphQL, LaTeX, Typst, Lua, Zig, Elixir, Dart, Scala, R, Mermaid and INI. Standalone wall median/min/p95 50.195/42.792/52.450 ms at 75.94 MB/s, peak 1.80 MiB, stdout `398783fd0c304c32`. The nine-language Prism comparison does not establish a ratio for these eleven.
 - fts 0.2.0 indexed 10,000 documents and ran 30 or 600 queries. Pion tokenized raw text, SQLite FTS5 ingested prepared tokens. For 30 queries Pion/C/Python medians were 17.700/47.420/76.747 ms (C/Pion 2.68×, stdout `1d044d63afdb2ecb`). For 600 they were 53.048/431.853/448.303 ms (8.14×, `742eb42a94d684ec`). The [150,000-document comparison](#fts-v020-默认路径) measures two Pion versions.
+
+### `ecma_regex` v0.1.0 vs C QuickJS `libregexp` (`-O2`)
+
+Platform: `Linux x86_64` (AMD Ryzen 7 PRO 8845HS) | Warmup: `1` | Rounds: `5` (strictly interleaved via `scripts/bench_compare.py`) | Stdout SHA-256 verified 100% identical across all rounds.
+
+| Workload | Input (total) | Pion Median (ms) | C `libregexp` `-O2` Median (ms) | Pion Throughput | C Throughput | Peak RSS (Pion / C) | Ratio vs C | Stdout SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| `lookaround` (lookbehind + lookahead + named captures, 4k lines × 3) | 772 KB | 143.776 | 23.543 | 5.37 MB/s | 32.81 MB/s | 2.24 / 1.93 MiB | 0.16× | `11c569efef6d66b2` |
+| `backref` (`<tag>.*?</\1>` `/i`, 2k lines × 3) | 303 KB | 47.627 | 16.380 | 6.35 MB/s | 18.47 MB/s | 2.00 / 1.82 MiB | 0.34× | `1ab7337157ab59ba` |
+| `unicode` (`\p{Script=Han}\|\p{Script=Greek}\|\b[a-z]{4,}\b` `/iu`, 2k lines × 3) | 280 KB | 79.614 | 12.106 | 3.52 MB/s | 23.13 MB/s | 2.21 / 2.05 MiB | 0.15× | `f149ebe5843cc971` |
