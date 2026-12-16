@@ -26,25 +26,23 @@ def materialize(ranges, default):
 def enum(name, names, default):
     out = [f"///| Unicode 16.0.0 {name} values.", "#derive(Eq)", f"pub enum {name} {{"]
     out += [f"  {long}" for _, long in names]
-    out += ["}", "", f"fn {name.lower()}_from_id(id : Int) -> {name} {{"]
+    out += ["}", ""]
     if name == "Script":
-        out += [f"  if id == {i} {{\n    return Script::{long}\n  }}" for i, (_, long) in enumerate(names)
-                if long in FREQUENT_SCRIPTS]
+        # Both the trie and the extension pool store IDs from script_names.
+        out += ["let scripts_by_id : ImmArray[Script] = ["]
+        out += [f"  Script::{long}," for _, long in names]
+        return "\n".join(out + ["]", "", "fn script_from_id(id : Int) -> Script {",
+                               "  scripts_by_id[id]", "}", ""])
+    out += [f"fn {name.lower()}_from_id(id : Int) -> {name} {{"]
     out += ["  match id {"]
     out += [f"    {i} => {name}::{long}" for i, (_, long) in enumerate(names) if i != default]
     out += [f"    _ => {name}::{names[default][1]}", "  }", "}", ""]
     return "\n".join(out)
 
 
-# Scripts most text uses, tested before the jump table.
-FREQUENT_SCRIPTS = ("Common", "Inherited", "Latin", "Han", "Hangul")
-
-
 def string_method(enum_name, method, names, index):
     out = [f"pub fn {enum_name}::{method}(self : {enum_name}) -> String {{"]
-    if enum_name == "Script":
-        out += [f'  if self == Script::{long} {{\n    return "{(short, long)[index]}"\n  }}'
-                for short, long in names if long in FREQUENT_SCRIPTS]
+    # Keep the match dense so the compiler can index the aliases directly.
     out += ["  match self {"]
     out += [f'    {enum_name}::{long} => "{(short, long)[index]}"' for short, long in names]
     return "\n".join(out + ["  }", "}", ""])

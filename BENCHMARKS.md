@@ -4291,6 +4291,30 @@ stdout 64 B，SHA-256 `3debee67da84f79a28a8d51b9cbe60f1244b60f54b8d4c76aebb64d08
 
 ### Unicode 16.0.0 normalization and properties
 
+#### `unicode_props` 0.1.2 on Pion `28ddda31`
+
+The generated trie and extension pool index the same 171-entry static `ImmArray[Script]`.
+Removing the five early returns from each Script name method lets the compiler lower the dense matches to indexed loads.
+On this ELF build the static array symbol is in `.data`.
+The category-only probe retained no Script symbols and its full `.rodata` grew by 32 bytes, from 26,824 to 26,856 bytes (+0.12%).
+The Wasm32 probe shrank from 29,981 to 29,264 bytes (−2.39%), including a 24,234-byte data section. It was byte-identical to a build with the Script and extension sources removed.
+All three properties agreed with Unicode 16.0.0 across 1,114,112 codepoints.
+
+A is 0.1.1 on `ecd99e6d`, B is 0.1.2 on `28ddda31`, and R is Rust 1.100.0 with `unicode-general-category` 1.1.0 and `unicode-script` 0.5.7 (LTO).
+A/B includes both the package changes and three compiler commits.
+Each of 24 rounds used 600 passes over the UTF-32LE input from `scripts/bench_unicode.py`, counting three property queries per codepoint.
+All four R/B lower bounds exceed one. Long combining went from 0.9254× to 1.3059× Rust.
+
+See the [measurement method](#pion_rev-regression-checks-on-6812481b) for the paired log ratios and one-sided bounds.
+Cells show median/min/p95 ms · ns/op · MB/s · peak RSS in MB. A dash means no byte denominator.
+
+| Case | A | B | R | R/B | A/B | R/A | SHA-256 prefix |
+|---|---|---|---|---|---|---|---|
+| ascii | 136.539/120.152/203.584 · 11.67 · 114.25 · 2.08 | 104.729/92.181/168.725 · 8.95 · 148.96 · 2.08 | 250.273/215.840/381.290 · 21.39 · 62.33 · 2.30 | 2.3363 (+133.63%) [2.1963, 2.4852] | 1.3017 (+30.17%) [1.2196, 1.3894] | 1.7948 (+79.48%) [1.7335, 1.8582] | `f1c7ca9ad4b66e19` |
+| latin | 154.908/117.976/194.818 · 13.66 · 97.61 · 2.22 | 114.823/81.241/186.892 · 10.13 · 131.68 · 2.21 | 238.833/179.424/387.497 · 21.06 · 63.31 · 2.30 | 2.0608 (+106.08%) [1.9365, 2.1932] | 1.3062 (+30.62%) [1.2214, 1.3968] | 1.5778 (+57.78%) [1.4834, 1.6781] | `22d3d6827347a1d1` |
+| cjk_hangul | 106.976/86.849/116.846 · 14.50 · 91.98 · 2.08 | 74.149/54.441/83.722 · 10.05 · 132.70 · 2.08 | 150.084/119.474/180.632 · 20.34 · 65.56 · 2.24 | 2.0711 (+107.11%) [1.9820, 2.1643] | 1.4705 (+47.05%) [1.3976, 1.5473] | 1.4084 (+40.84%) [1.3493, 1.4701] | `17629cc84a7c5967` |
+| long_combining | 318.574/253.837/385.374 · 21.60 · 61.73 · 2.99 | 225.180/157.806/317.267 · 15.27 · 87.33 · 3.00 | 292.596/230.143/362.547 · 19.84 · 67.21 · 2.26 | 1.3059 (+30.59%) [1.2405, 1.3748] | 1.4112 (+41.12%) [1.3338, 1.4932] | 0.9254 (-7.46%) [0.8911, 0.9610] | `10e84306314c6f15` |
+
 #### `unicode_norm` `v0.1.1` / `unicode_props` `v0.1.1`: before and after
 
 Same machine, same corpora and runner as the `v0.1.0` table below: Linux x86-64 (AMD Ryzen 7 PRO 8845HS, 16-core shared machine, load average 5–11 during the runs), pinned to one core with `taskset -c 4`, Pion `4dead7c2780eacdf6dbba65759176e81909e1d0f` (CI `PION_REV`) `--release`, Rust 1.100.1 `--release` with LTO. "Before" is `v0.1.0` measured in the same session. One warmup, five interleaved rounds; stdout SHA-256 matched across both implementations in every round. Shared-machine noise moves ratios by about ±10%.
@@ -7811,6 +7835,37 @@ ratio is to the Rust median of its own run.
 
 ### Roaring bitmap
 
+#### Roaring 0.1.1 on Pion `28ddda31`
+
+B uses the unchanged package and R uses Rust 1.100.0 with `roaring` 0.11.5 and LTO.
+The 22 pairs include construction of both bitmaps, then 5 million membership probes or 100 operations.
+Codec throughput counts 100 copies of the verified wire payload (432,628 / 1,049,608 / 904,180 bytes for sparse / dense / mixed).
+Eleven of 15 R/B lower bounds exceed one. Sparse union, intersection and serialization trail Rust.
+Sparse deserialization remains inconclusive at 0.9984×.
+
+See the [measurement method](#pion_rev-regression-checks-on-6812481b) for the paired log ratios and one-sided bounds.
+Cells show median/min/p95 ms · ns/op · MB/s · peak RSS in MB. A dash means no byte denominator.
+
+| Case | B | R | R/B | SHA-256 prefix |
+|---|---|---|---|---|
+| sparse-union | 525.248/443.471/588.805 · 5252482.64 · — · 6.93 | 375.028/355.955/410.237 · 3750284.82 · — · 4.80 | 0.7261 (-27.39%) [0.7073, 0.7453] | `7d0a5c571423ec9d` |
+| sparse-intersection | 356.757/216.987/492.204 · 3567571.81 · — · 5.21 | 310.687/247.219/373.010 · 3106865.21 · — · 3.91 | 0.8646 (-13.54%) [0.7969, 0.9380] | `8254a20cee145fde` |
+| sparse-contains | 336.761/166.039/801.899 · 67.35 · — · 5.09 | 374.059/246.841/1245.591 · 74.81 · — · 3.81 | 1.2080 (+20.80%) [1.1076, 1.3176] | `1c68ebfa0d11cbe1` |
+| sparse-serialize | 147.389/76.176/214.116 · 1473890.29 · 293.53 · 5.62 | 92.524/55.528/139.916 · 925238.76 · 467.59 · 4.12 | 0.6786 (-32.14%) [0.6130, 0.7511] | `97fcf46eae20b2df` |
+| sparse-deserialize | 156.290/117.187/189.228 · 1562902.66 · 276.81 · 6.93 | 149.042/122.123/196.108 · 1490422.17 · 290.27 · 4.72 | 0.9984 (-0.16%) [0.9341, 1.0673] | `119b672222302be9` |
+| dense-union | 134.549/110.382/161.277 · 1345485.53 · — · 5.28 | 210.039/183.446/252.441 · 2100385.54 · — · 5.40 | 1.6142 (+61.42%) [1.5609, 1.6693] | `92110d7bee937846` |
+| dense-intersection | 295.649/219.522/396.971 · 2956487.69 · — · 5.30 | 353.921/270.852/464.063 · 3539210.80 · — · 5.23 | 1.1939 (+19.39%) [1.1492, 1.2404] | `afbca8369a521f00` |
+| dense-contains | 272.864/127.455/427.400 · 54.57 · — · 4.30 | 373.889/266.608/632.891 · 74.78 · — · 4.42 | 1.5761 (+57.61%) [1.4157, 1.7547] | `91d5bc37d71305af` |
+| dense-serialize | 232.866/111.216/292.726 · 2328658.05 · 450.74 · 5.35 | 339.027/200.671/384.295 · 3390272.30 · 309.59 · 5.44 | 1.4364 (+43.64%) [1.3279, 1.5537] | `660769a4e734a09b` |
+| dense-deserialize | 278.128/170.851/465.121 · 2781280.96 · 377.38 · 6.33 | 369.048/290.634/475.746 · 3690477.37 · 284.41 · 6.35 | 1.3430 (+34.30%) [1.2304, 1.4660] | `aab4006c2b34cb2d` |
+| mixed-union | 222.798/193.334/286.941 · 2227981.64 · — · 5.09 | 273.144/244.139/352.436 · 2731438.21 · — · 5.31 | 1.2413 (+24.13%) [1.1676, 1.3197] | `13e68fc71e5d064d` |
+| mixed-intersection | 145.318/122.284/178.079 · 1453183.34 · — · 4.57 | 267.511/235.840/292.804 · 2675110.60 · — · 5.03 | 1.8132 (+81.32%) [1.7440, 1.8851] | `e08bb641e0361fcb` |
+| mixed-contains | 405.934/276.365/535.470 · 81.19 · — · 4.44 | 441.584/320.999/561.752 · 88.32 · — · 3.99 | 1.0795 (+7.95%) [1.0140, 1.1494] | `0c0cecc5b9187c02` |
+| mixed-serialize | 64.206/54.761/85.175 · 642063.31 · 1408.24 · 5.35 | 122.050/105.139/143.400 · 1220499.02 · 740.83 · 4.92 | 1.8285 (+82.85%) [1.7466, 1.9142] | `6aa304d29e5d4e22` |
+| mixed-deserialize | 89.211/71.353/119.638 · 892111.95 · 1013.53 · 5.62 | 132.351/112.686/158.155 · 1323507.73 · 683.17 · 5.76 | 1.4978 (+49.78%) [1.4315, 1.5672] | `7e11da183a2831b9` |
+
+#### Previous run on Pion `1c9c44f7`
+
 Native release on Linux x86-64, Intel Xeon 2.00 GHz (KVM), Pion
 `1c9c44f7` and Rust 1.100.1 (`roaring 0.11.5`, LTO). We ran
 `scripts/bench_compare.py` under `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 1`
@@ -9069,6 +9124,32 @@ Minimum ms / p95 ms / MB/s / peak RSS MiB in the same run. The reference is Rust
 
 ## Compiler comparison on Roaring and LRU (2026-12-16)
 
+### PION_REV regression checks on `6812481b`
+
+A uses `ecd99e6d` and B uses `28ddda31` with identical package sources for these checks.
+The range contains three commits covering boxed tuple specialization, slab allocation and constant lowering.
+The ratios measure their combined effect. We cannot isolate any one pull request.
+Each pair used ten decodes of the 2 MiB Brotli web corpus (quality 6), six level-1 gzip encodes of the 2 MiB flate corpus, or 260,000 OrderedMap operations plus iteration.
+The initial 42 pairs gave an OrderedMap estimate of 0.9716×. We kept those pairs and added 378 for all three workloads.
+All three 420-pair lower bounds exceed 1/1.02, ruling out a slowdown above 2% at the stated confidence level. None exceeds one.
+
+These tables use Linux x86-64 on a shared Ryzen 7 PRO 8845HS, release builds, a shared file lock and CPU 6.
+We used the whole-process timer and RSS helper in `scripts/bench_compare.py`, one warmup per implementation per batch and all permutations in rotation.
+The stdout SHA-256 matched across every warmup and measured run for each workload.
+Each implementation cell gives median/min/p95 ms · ns/op · MB/s · peak RSS in decimal MB.
+A dash means the workload has no byte denominator.
+Ratios are geometric means of paired times, followed by throughput change and [LB95, UB95].
+Each bound is one-sided, computed as exp(mean(d) ± t(0.95, n−1) × sample_sd(d) / √n) for the log time ratio d.
+R/B above one favors Pion B. A/B above one favors B over the previous build A.
+
+| Case | A | B | A/B | SHA-256 prefix |
+|---|---|---|---|---|
+| web-q6 | 23.653/12.821/49.312 · 2365286.50 · 886.64 · 8.11 | 23.727/12.451/47.379 · 2372749.85 · 883.85 · 6.32 | 1.0151 (+1.51%) [0.9900, 1.0410] | `12a60135140e4ce0` |
+| gzip-L1 | 28.276/17.348/55.533 · 4712735.16 · 445.00 · 9.18 | 27.832/16.926/56.137 · 4638618.17 · 452.11 · 7.19 | 1.0179 (+1.79%) [0.9925, 1.0438] | `943acce11c58562b` |
+| OrderedMap | 83.542/36.430/150.432 · 321.32 · — · 15.56 | 83.273/38.713/140.268 · 320.28 · — · 14.79 | 1.0173 (+1.73%) [0.9958, 1.0393] | `7672f8f6c80e2db4` |
+
+### Earlier compiler comparison (1c9c44f7 to ecd99e6d)
+
 Only the Pion toolchain changed between A (`1c9c44f7`) and B (`ecd99e6d`, including AFK-surf/pion#918 and AFK-surf/pion#921).
 This range spans 11 compiler commits, so the results reflect the combined toolchain delta and cannot be attributed to #918 or #921 individually.
 Both built `pion-packages` at `bc3160e4` in release mode. The reference R used Rust 1.100.1 in release mode with `roaring` 0.11.5 and `lru` 0.12.5.
@@ -9104,6 +9185,22 @@ Build improved, but neither sparse codec showed a statistically clear improvemen
 
 The LRU implementation is byte-identical to 0.3.0. With capacity 4,096, hot_hit performs two million gets, zipf_churn one million mixed accesses, and put_evict one million puts.
 Hot hits improved but still trailed Rust. Neither churn nor eviction showed a statistically clear speedup.
+
+#### LruCache in ordered_collections 0.4.0 on Pion `28ddda31`
+
+B uses unchanged `ordered_collections` 0.4.0. R uses Rust 1.100.0 with `lru` 0.12.5.
+At capacity 4,096, each of 22 pairs ran two million hot gets or one million churn accesses or evicting puts.
+Hot hits still trail Rust. Churn and eviction lead.
+A separate 42-pair trial replacing the validated pointer updates in `get` with ordinary array indexing reduced hot-hit throughput by 12.72% (0.8728×, LB95 0.8074×), so we kept the existing code.
+
+See the [measurement method](#pion_rev-regression-checks-on-6812481b) for the paired log ratios and one-sided bounds.
+Cells show median/min/p95 ms · ns/op · MB/s · peak RSS in MB. A dash means no byte denominator.
+
+| Case | B | R | R/B | SHA-256 prefix |
+|---|---|---|---|---|
+| hot_hit | 23.298/19.506/30.696 · 11.65 · — · 1.82 | 20.356/16.311/33.456 · 10.18 · — · 2.45 | 0.8704 (-12.96%) [0.8039, 0.9424] | `23564bbbf89946f5` |
+| zipf_churn | 30.490/25.574/37.547 · 30.49 · — · 1.82 | 37.468/26.519/51.181 · 37.47 · — · 2.72 | 1.1927 (+19.27%) [1.1168, 1.2737] | `728a85f39527b484` |
+| put_evict | 23.072/20.171/26.736 · 23.07 · — · 1.82 | 28.645/22.700/41.097 · 28.64 · — · 2.73 | 1.2847 (+28.47%) [1.1870, 1.3904] | `4e7a19abb9f9eb2a` |
 
 ### Effective cost and peak memory
 
