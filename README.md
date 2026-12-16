@@ -554,17 +554,17 @@ Wave 10 发布验证在 `AFK-surf/pion@c375cee` 上完成：`sh scripts/verify.s
 
 | 包 | 版本 | 用途 |
 | --- | --- | --- |
-| [`sparse_strip`](packages/sparse_strip) | `0.1.6` | 抗锯齿路径填充、描边、裁剪和稀疏条带光栅化 |
-| [`folio_cmaps`](packages/folio_cmaps) | `0.1.7` | PDF 预定义 Adobe CMap 数据，BSD-3-Clause |
-| [`folio_std14`](packages/folio_std14) | `0.1.7` | 标准 14 字体的 Foxit CFF 替代字形程序，BSD-3-Clause |
-| [`folio_render`](packages/folio_render) | `0.1.7` | 光栅化 PDF 页面、字形、图像和渐变 |
-| [`folio`](packages/folio) | `0.1.7` | 打开 PDF、查询页面、提取文本和渲染 |
+| [`sparse_strip`](packages/sparse_strip) | `0.1.7` | 抗锯齿路径填充、描边、裁剪和稀疏条带光栅化 |
+| [`folio_cmaps`](packages/folio_cmaps) | `0.1.8` | PDF 预定义 Adobe CMap 数据，BSD-3-Clause |
+| [`folio_std14`](packages/folio_std14) | `0.1.8` | 标准 14 字体的 Foxit CFF 替代字形程序，BSD-3-Clause |
+| [`folio_render`](packages/folio_render) | `0.1.8` | 光栅化 PDF 页面、字形、图像和渐变 |
+| [`folio`](packages/folio) | `0.1.8` | 打开 PDF、查询页面、提取文本和渲染 |
 | [`folio_syntax`](packages/folio_syntax) | `0.1.2` | PDF 对象、交叉引用修复、过滤器和解密 |
-| [`folio_font`](packages/folio_font) | `0.1.8` | PDF 字体、编码和字形轮廓 |
-| [`folio_interpret`](packages/folio_interpret) | `0.1.8` | PDF 内容流解释和图形设备事件 |
-| [`folio_text`](packages/folio_text) | `0.1.9` | PDF 文本、阅读顺序、字形坐标和选区 |
+| [`folio_font`](packages/folio_font) | `0.1.9` | PDF 字体、编码和字形轮廓 |
+| [`folio_interpret`](packages/folio_interpret) | `0.1.9` | PDF 内容流解释和图形设备事件 |
+| [`folio_text`](packages/folio_text) | `0.1.10` | PDF 文本、阅读顺序、字形坐标和选区 |
 
-渲染对照见 [77 项逐页校验与重点页测量](packages/folio/bench/reports/native-render-017.md) 和 [Folio 0.1.7 与 sparse_strip 0.1.6 汇总](BENCHMARKS.md#folio-rendering-017-and-sparse-strip-016)。仅几何和 RGBA SHA-256 均相同的页面计入胜率。历史结果见 [Folio 0.1.6](packages/folio/bench/reports/native-render-016.md)、[Folio 0.1.4](BENCHMARKS.md#folio-rendering-014) 和 [冷帧、逐帧变换与长路径](BENCHMARKS.md#folio-rendering-and-sparse-strip-013)。
+渲染对照见 [77 项逐页校验与重点页测量](packages/folio/bench/reports/native-render-018.md) 和 [Folio 0.1.8 与 sparse_strip 0.1.7 汇总](BENCHMARKS.md#folio-rendering-018-and-sparse-strip-017)。仅几何和 RGBA SHA-256 均相同的页面计入胜率。历史结果见 [Folio 0.1.7](packages/folio/bench/reports/native-render-017.md)、[Folio 0.1.6](packages/folio/bench/reports/native-render-016.md)、[Folio 0.1.4](BENCHMARKS.md#folio-rendering-014) 和 [冷帧、逐帧变换与长路径](BENCHMARKS.md#folio-rendering-and-sparse-strip-013)。
 
 并发基准见 [Folio 并发安全复测](BENCHMARKS.md#folio-send-benchmarks)。
 
