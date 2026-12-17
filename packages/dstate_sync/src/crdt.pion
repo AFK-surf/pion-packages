@@ -1,0 +1,1253 @@
+///| Causal `DotStore` Delta-State CRDT (`(entries, causal_ctx : DotContext)`).
+///|
+///| Join law `(S1, C1) ⊔ (S2, C2) = (S', C1 ⊔ C2)`:
+///| - A live entity birth `b` (with `d = b.dot()`) from `S1` survives iff `b ∈ S2` or `d ∉ C2`,
+///|   and symmetrically for `S2`.
+///| - A live field cell `c` (with `cd = c.clock.dot()`, `bd = c.birth_ver.dot()`) from `S1`
+///|   survives iff `bd` survived in `S'[k]` AND (`c ∈ S2` or `cd ∉ C2`), and symmetrically for `S2`.
+///| - Deleted entities leave zero tombstones in `entries`; their `birth_dot` remains permanently in
+///|   `causal_ctx` (compacted to O(1) contiguous floor per actor).
+
+import "crypto"
+
+#derive(Eq)
+pub enum EntityStatus {
+  Live
+  Dead
+}
+
+#derive(Eq)
+pub struct EntityLifecycle {
+  pub status : EntityStatus
+  pub birth_ver : RecordClock
+  pub tomb_ver : Option[RecordClock]
+}
+
+fn derive_entity_status(
+  birth_ver : RecordClock,
+  tomb_ver : Option[RecordClock],
+) -> EntityStatus {
+  match tomb_ver {
+    None => Live
+    Some(tv) => if compare_clock(birth_ver, tv) > 0 { Live } else { Dead }
+  }
+}
+
+pub fn EntityLifecycle::live(birth_ver : RecordClock) -> EntityLifecycle {
+  EntityLifecycle::{ status: Live, birth_ver: copy_clock(birth_ver), tomb_ver: None }
+}
+
+pub fn EntityLifecycle::dead(
+  birth_ver : RecordClock,
+  tomb_ver : RecordClock,
+) -> EntityLifecycle {
+  let b = copy_clock(birth_ver)
+  let t = copy_clock(tomb_ver)
+  let st = derive_entity_status(b, Some(t))
+  EntityLifecycle::{ status: st, birth_ver: b, tomb_ver: Some(t) }
+}
+
+///| Same-instance semilattice join of two `EntityLifecycle` records.
+///| Rejects cross-instance joins (`a.birth_ver.dot() != b.birth_ver.dot()`) with
+///| `Err(InvalidArgument(_))` so deleting an old instance can never collapse into
+///| or kill a concurrent new instance.
+pub fn join_lifecycle(
+  a : EntityLifecycle,
+  b : EntityLifecycle,
+) -> Result[EntityLifecycle, SyncError] {
+  if a.birth_ver.dot() != b.birth_ver.dot() {
+    return Err(InvalidArgument("cannot join lifecycles of distinct entity instances"))
+  }
+  let birth = copy_clock(max_clock(a.birth_ver, b.birth_ver))
+  let tomb = match (a.tomb_ver, b.tomb_ver) {
+    (None, None) => None
+    (Some(x), None) => Some(copy_clock(x))
+    (None, Some(y)) => Some(copy_clock(y))
+    (Some(x), Some(y)) => Some(copy_clock(max_clock(x, y)))
+  }
+  let st = derive_entity_status(birth, tomb)
+  Ok(EntityLifecycle::{ status: st, birth_ver: birth, tomb_ver: tomb })
+}
+
+pub enum CellValue {
+  Null
+  Bool(Bool)
+  Int64(Int64)
+  Float64(Double)
+  Str(String)
+  Bytes(Bytes)
+  Deleted
+}
+
+fn copy_cell_value(v : CellValue) -> CellValue {
+  match v {
+    Bytes(b) => Bytes(copy_bytes(b))
+    _ => v
+  }
+}
+
+fn cell_value_tag(v : CellValue) -> Int {
+  match v {
+    Null => 0
+    Bool(_) => 1
+    Int64(_) => 2
+    Float64(_) => 3
+    Str(_) => 4
+    Bytes(_) => 5
+    Deleted => 6
+  }
+}
+
+pub fn cell_value_eq(a : CellValue, b : CellValue) -> Bool {
+  compare_cell_value(a, b) == 0
+}
+
+pub fn compare_cell_value(a : CellValue, b : CellValue) -> Int {
+  let ta = cell_value_tag(a)
+  let tb = cell_value_tag(b)
+  if ta < tb {
+    return -1
+  }
+  if ta > tb {
+    return 1
+  }
+  match (a, b) {
+    (Null, Null) => 0
+    (Deleted, Deleted) => 0
+    (Bool(x), Bool(y)) => if x == y { 0 } else if y { -1 } else { 1 }
+    (Int64(x), Int64(y)) => if x < y { -1 } else if x > y { 1 } else { 0 }
+    (Float64(x), Float64(y)) => {
+      let bx = x.to_bits()
+      let by = y.to_bits()
+      if bx < by { -1 } else if bx > by { 1 } else { 0 }
+    }
+    (Str(x), Str(y)) => compare_bytes(x.to_bytes(), y.to_bytes())
+    (Bytes(x), Bytes(y)) => compare_bytes(x, y)
+    _ => 0
+  }
+}
+
+pub struct Cell {
+  pub entity_key : String
+  pub field_key : String
+  pub birth_ver : RecordClock
+  pub clock : RecordClock
+  pub value : CellValue
+}
+
+pub fn Cell::new(
+  entity_key : String,
+  field_key : String,
+  birth_ver : RecordClock,
+  clock : RecordClock,
+  value : CellValue,
+) -> Cell {
+  Cell::{
+    entity_key,
+    field_key,
+    birth_ver: copy_clock(birth_ver),
+    clock: copy_clock(clock),
+    value: copy_cell_value(value),
+  }
+}
+
+fn copy_cell(c : Cell) -> Cell {
+  Cell::new(c.entity_key, c.field_key, c.birth_ver, c.clock, c.value)
+}
+
+///| Self-contained Causal Delta carrying live entity births, live cells, and causal context.
+pub struct DeltaBatch {
+  pub entities : Array[(String, EntityLifecycle)]
+  pub cells : Array[Cell]
+  pub ctx : DotContext
+}
+
+pub fn DeltaBatch::empty() -> DeltaBatch {
+  DeltaBatch::{ entities: [], cells: [], ctx: DotContext::new() }
+}
+
+///| Internal per-entity live birth set and per-field live cell versions.
+struct EntityEntry {
+  births : Array[RecordClock]
+  cells : Map[String, Array[Cell]]
+}
+
+fn EntityEntry::new() -> EntityEntry {
+  EntityEntry::{ births: [], cells: Map::new() }
+}
+
+fn EntityEntry::clone(self : EntityEntry) -> EntityEntry {
+  let births : Array[RecordClock] = []
+  for i = 0; i < self.births.length(); i = i + 1 {
+    births.push(copy_clock(self.births[i]))
+  }
+  let cells : Map[String, Array[Cell]] = Map::new()
+  for fk in self.cells.keys() {
+    match self.cells.get(fk) {
+      Some(arr) => {
+        let copy : Array[Cell] = []
+        for i = 0; i < arr.length(); i = i + 1 {
+          copy.push(copy_cell(arr[i]))
+        }
+        cells.set(fk, copy)
+      }
+      None => ()
+    }
+  }
+  EntityEntry::{ births, cells }
+}
+
+fn sort_clocks(arr : Array[RecordClock]) -> Unit {
+  let n = arr.length()
+  let mut gap = n / 2
+  while gap > 0 {
+    for i = gap; i < n; i = i + 1 {
+      let cur = arr[i]
+      let mut j = i
+      while j >= gap && compare_clock(arr[j - gap], cur) > 0 {
+        arr[j] = arr[j - gap]
+        j = j - gap
+      }
+      arr[j] = cur
+    }
+    gap = gap / 2
+  }
+}
+
+fn sort_cells_canonical(arr : Array[Cell]) -> Unit {
+  let n = arr.length()
+  let mut gap = n / 2
+  while gap > 0 {
+    for i = gap; i < n; i = i + 1 {
+      let cur = arr[i]
+      let mut j = i
+      while j >= gap && compare_cell_canonical(arr[j - gap], cur) > 0 {
+        arr[j] = arr[j - gap]
+        j = j - gap
+      }
+      arr[j] = cur
+    }
+    gap = gap / 2
+  }
+}
+
+fn compare_cell_canonical(a : Cell, b : Cell) -> Int {
+  let fc = compare_bytes(a.field_key.to_bytes(), b.field_key.to_bytes())
+  if fc != 0 { return fc }
+  let bc = compare_clock(a.birth_ver, b.birth_ver)
+  if bc != 0 { return bc }
+  let cc = compare_clock(a.clock, b.clock)
+  if cc != 0 { return cc }
+  compare_cell_value(a.value, b.value)
+}
+
+fn has_birth_dot(births : Array[RecordClock], dot : Dot) -> Bool {
+  for i = 0; i < births.length(); i = i + 1 {
+    if births[i].dot() == dot {
+      return true
+    }
+  }
+  false
+}
+
+fn winning_birth(births : Array[RecordClock]) -> Option[RecordClock] {
+  if births.length() == 0 {
+    return None
+  }
+  let mut best = births[0]
+  for i = 1; i < births.length(); i = i + 1 {
+    if compare_clock(births[i], best) > 0 {
+      best = births[i]
+    }
+  }
+  Some(copy_clock(best))
+}
+
+fn has_cell_dot(cells : Array[Cell], dot : Dot) -> Bool {
+  for i = 0; i < cells.length(); i = i + 1 {
+    if cells[i].clock.dot() == dot {
+      return true
+    }
+  }
+  false
+}
+
+fn winning_cell_for_birth(cells : Array[Cell], birth : RecordClock) -> Option[Cell] {
+  let bd = birth.dot()
+  let mut best : Option[Cell] = None
+  for i = 0; i < cells.length(); i = i + 1 {
+    let c = cells[i]
+    if c.birth_ver.dot() == bd {
+      best = match best {
+        None => Some(c)
+        Some(prev) => {
+          let cmp = compare_clock(prev.clock, c.clock)
+          if cmp < 0 || (cmp == 0 && compare_cell_value(prev.value, c.value) < 0) {
+            Some(c)
+          } else {
+            Some(prev)
+          }
+        }
+      }
+    }
+  }
+  best
+}
+
+///| Standard Causal `DotStore` CRDT: `(entries, ctx : DotContext)`.
+///| Zero tombstones in `entries`; deleted dots live compactly in `ctx`.
+pub struct SyncStore {
+  entries : Map[String, EntityEntry]
+  ctx : DotContext
+}
+
+pub fn SyncStore::new() -> SyncStore {
+  SyncStore::{ entries: Map::new(), ctx: DotContext::new() }
+}
+
+pub fn SyncStore::clone(self : SyncStore) -> SyncStore {
+  let entries : Map[String, EntityEntry] = Map::new()
+  for k in self.entries.keys() {
+    match self.entries.get(k) {
+      Some(e) => entries.set(k, e.clone())
+      None => ()
+    }
+  }
+  SyncStore::{ entries, ctx: self.ctx.clone() }
+}
+
+pub fn SyncStore::get_entity(self : SyncStore, entity_key : String) -> Option[EntityLifecycle] {
+  match self.entries.get(entity_key) {
+    Some(e) =>
+    match winning_birth(e.births) {
+      Some(b) => Some(EntityLifecycle::live(b))
+      None => None
+    }
+    None => None
+  }
+}
+
+pub fn SyncStore::is_live(self : SyncStore, entity_key : String) -> Bool {
+  match self.entries.get(entity_key) {
+    Some(e) => e.births.length() > 0
+    None => false
+  }
+}
+
+pub fn SyncStore::get_cell(self : SyncStore, entity_key : String, field_key : String) -> Option[Cell] {
+  let e = match self.entries.get(entity_key) {
+    Some(x) => x
+    None => return None
+  }
+  let wb = match winning_birth(e.births) {
+    Some(b) => b
+    None => return None
+  }
+  match e.cells.get(field_key) {
+    Some(arr) =>
+    match winning_cell_for_birth(arr, wb) {
+      Some(c) => Some(copy_cell(c))
+      None => None
+    }
+    None => None
+  }
+}
+
+pub fn SyncStore::max_clock_for_entity(self : SyncStore, entity_key : String) -> Option[RecordClock] {
+  let e = match self.entries.get(entity_key) {
+    Some(x) => x
+    None => return None
+  }
+  let mut best = winning_birth(e.births)
+  for fk in e.cells.keys() {
+    match e.cells.get(fk) {
+      Some(arr) => {
+        for i = 0; i < arr.length(); i = i + 1 {
+          best = match best {
+            Some(b) => Some(copy_clock(max_clock(b, arr[i].clock)))
+            None => Some(copy_clock(arr[i].clock))
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  best
+}
+
+pub fn SyncStore::entity_count(self : SyncStore) -> Int {
+  self.entries.length()
+}
+
+pub fn SyncStore::live_entity_count(self : SyncStore) -> Int {
+  self.entries.length()
+}
+
+pub fn SyncStore::cell_count(self : SyncStore, entity_key : String) -> Int {
+  let e = match self.entries.get(entity_key) {
+    Some(x) => x
+    None => return 0
+  }
+  let wb = match winning_birth(e.births) {
+    Some(b) => b
+    None => return 0
+  }
+  let mut count = 0
+  for fk in e.cells.keys() {
+    match e.cells.get(fk) {
+      Some(arr) => {
+        if winning_cell_for_birth(arr, wb).is_some() {
+          count = count + 1
+        }
+      }
+      None => ()
+    }
+  }
+  count
+}
+
+pub fn SyncStore::total_cell_count(self : SyncStore) -> Int {
+  let mut total = 0
+  for k in self.entries.keys() {
+    total = total + self.cell_count(k)
+  }
+  total
+}
+
+///| Exact causal context (contiguous floor + sorted intervals).
+pub fn SyncStore::causal_context(self : SyncStore) -> DotContext {
+  self.ctx.clone()
+}
+
+///| Contiguous version vector (only advances on contiguous / committed progress).
+pub fn SyncStore::version_vector(self : SyncStore) -> VersionVector {
+  self.ctx.contiguous_vv()
+}
+
+pub fn SyncStore::apply_local_entity(
+  self : SyncStore,
+  entity_key : String,
+  lifecycle : EntityLifecycle,
+) -> Bool {
+  self.apply_entity_internal(entity_key, lifecycle)
+}
+
+pub fn SyncStore::apply_entity(
+  self : SyncStore,
+  entity_key : String,
+  lifecycle : EntityLifecycle,
+) -> Bool {
+  self.apply_entity_internal(entity_key, lifecycle)
+}
+
+fn SyncStore::apply_entity_internal(
+  self : SyncStore,
+  entity_key : String,
+  lifecycle : EntityLifecycle,
+) -> Bool {
+  let b_copy = copy_clock(lifecycle.birth_ver)
+  let t_copy = match lifecycle.tomb_ver {
+    Some(tv) => Some(copy_clock(tv))
+    None => None
+  }
+  let normalized_st = derive_entity_status(b_copy, t_copy)
+  let bd = b_copy.dot()
+  if normalized_st == Dead {
+    let tomb_dot = match t_copy {
+      Some(tv) => tv.dot()
+      None => bd
+    }
+    let _ = self.ctx.insert_dot(bd.actor_id, bd.seq)
+    let _ = self.ctx.insert_dot(tomb_dot.actor_id, tomb_dot.seq)
+    match self.entries.get(entity_key) {
+      None => false
+      Some(e) => {
+        if !has_birth_dot(e.births, bd) {
+          return false
+        }
+        let kept_births : Array[RecordClock] = []
+        for i = 0; i < e.births.length(); i = i + 1 {
+          if e.births[i].dot() != bd {
+            kept_births.push(e.births[i])
+          }
+        }
+        if kept_births.length() == 0 {
+          let _ = self.entries.remove(entity_key)
+        } else {
+          let empty_fks : Array[String] = []
+          for fk in e.cells.keys() {
+            match e.cells.get(fk) {
+              Some(arr) => {
+                let kept_cells : Array[Cell] = []
+                for j = 0; j < arr.length(); j = j + 1 {
+                  if arr[j].birth_ver.dot() != bd {
+                    kept_cells.push(arr[j])
+                  }
+                }
+                if kept_cells.length() == 0 {
+                  empty_fks.push(fk)
+                } else {
+                  e.cells.set(fk, kept_cells)
+                }
+              }
+              None => ()
+            }
+          }
+          for fk in empty_fks {
+            let _ = e.cells.remove(fk)
+          }
+          self.entries.set(entity_key, EntityEntry::{ births: kept_births, cells: e.cells })
+        }
+        true
+      }
+    }
+  } else {
+    let already_seen = self.ctx.contains(bd.actor_id, bd.seq)
+    match self.entries.get(entity_key) {
+      Some(e) => {
+        if has_birth_dot(e.births, bd) || already_seen {
+          return false
+        }
+        let _ = self.ctx.insert_dot(bd.actor_id, bd.seq)
+        e.births.push(b_copy)
+        sort_clocks(e.births)
+        true
+      }
+      None => {
+        if already_seen {
+          return false
+        }
+        let _ = self.ctx.insert_dot(bd.actor_id, bd.seq)
+        let e = EntityEntry::new()
+        e.births.push(b_copy)
+        self.entries.set(entity_key, e)
+        true
+      }
+    }
+  }
+}
+
+pub fn SyncStore::apply_local_cell(self : SyncStore, cell : Cell) -> Bool {
+  self.apply_cell_internal(cell, true)
+}
+
+pub fn SyncStore::apply_cell(self : SyncStore, cell : Cell) -> Bool {
+  self.apply_cell_internal(cell, false)
+}
+
+fn SyncStore::apply_cell_internal(
+  self : SyncStore,
+  cell : Cell,
+  local_op : Bool,
+) -> Bool {
+  let c_copy = copy_cell(cell)
+  let bd = c_copy.birth_ver.dot()
+  let cd = c_copy.clock.dot()
+  if bd == cd {
+    return false
+  }
+  let e = match self.entries.get(c_copy.entity_key) {
+    Some(x) => x
+    None => return false
+  }
+  if !has_birth_dot(e.births, bd) {
+    return false
+  }
+  if self.ctx.contains(cd.actor_id, cd.seq) {
+    return false
+  }
+  let _ = self.ctx.insert_dot(cd.actor_id, cd.seq)
+  match e.cells.get(c_copy.field_key) {
+    Some(arr) => {
+      if local_op {
+        let kept : Array[Cell] = []
+        for i = 0; i < arr.length(); i = i + 1 {
+          if arr[i].birth_ver.dot() != bd {
+            kept.push(arr[i])
+          }
+        }
+        kept.push(c_copy)
+        e.cells.set(c_copy.field_key, kept)
+      } else {
+        arr.push(c_copy)
+      }
+    }
+    None => {
+      e.cells.set(c_copy.field_key, [c_copy])
+    }
+  }
+  true
+}
+
+fn dot_id_key(d : Dot) -> String {
+  bytes_to_hex(d.actor_id) + ":" + d.seq.to_string()
+}
+
+fn entity_dot_fingerprint(k : String, b : RecordClock) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("E|")
+  sb.write_string(k.length().to_string())
+  sb.write_char(':')
+  sb.write_string(k)
+  sb.write_char('|')
+  write_clock_canonical(sb, b)
+  sb.to_string()
+}
+
+fn cell_dot_fingerprint(c : Cell) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("C|")
+  sb.write_string(c.entity_key.length().to_string())
+  sb.write_char(':')
+  sb.write_string(c.entity_key)
+  sb.write_char('|')
+  sb.write_string(c.field_key.length().to_string())
+  sb.write_char(':')
+  sb.write_string(c.field_key)
+  sb.write_char('|')
+  write_clock_canonical(sb, c.birth_ver)
+  sb.write_char('|')
+  write_clock_canonical(sb, c.clock)
+  sb.write_char('|')
+  write_value_canonical(sb, c.value)
+  sb.to_string()
+}
+
+fn populate_base_fingerprints(base : SyncStore, out : Map[String, String]) -> Unit {
+  for k in base.entries.keys() {
+    match base.entries.get(k) {
+      Some(e) => {
+        for i = 0; i < e.births.length(); i = i + 1 {
+          let b = e.births[i]
+          out.set(dot_id_key(b.dot()), entity_dot_fingerprint(k, b))
+        }
+        for fk in e.cells.keys() {
+          match e.cells.get(fk) {
+            Some(arr) => {
+              for i = 0; i < arr.length(); i = i + 1 {
+                let c = arr[i]
+                out.set(dot_id_key(c.clock.dot()), cell_dot_fingerprint(c))
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///| Validate all live entity & cell dots in `(entities, cells)` against `base`'s live entries
+///| for global dot uniqueness and exact content fingerprint match (used by Mode-2 manifest sync
+///| to check conflicts against the real `local_store` before digest-isolated staging).
+fn validate_live_dot_conflicts(
+  base : SyncStore,
+  entities : Array[(String, EntityLifecycle)],
+  cells : Array[Cell],
+) -> Result[Unit, SyncError] {
+  let seen_fp : Map[String, String] = Map::new()
+  let base_fp : Map[String, String] = Map::new()
+  let mut base_fp_loaded = false
+
+  for i = 0; i < entities.length(); i = i + 1 {
+    let (k, lc) = entities[i]
+    if lc.status == Dead || lc.tomb_ver.is_some() {
+      return Err(InvalidArgument("DeltaBatch only accepts live entity lifecycles; encode deletions in ctx"))
+    }
+    let b = copy_clock(lc.birth_ver)
+    let bd = b.dot()
+    let dk = dot_id_key(bd)
+    let fp = entity_dot_fingerprint(k, b)
+    match seen_fp.get(dk) {
+      Some(prev) => if prev != fp { return Err(InvalidArgument("conflicting duplicate entity dot in batch")) }
+      None => seen_fp.set(dk, fp)
+    }
+    if base.ctx.contains(bd.actor_id, bd.seq) {
+      if !base_fp_loaded {
+        populate_base_fingerprints(base, base_fp)
+        base_fp_loaded = true
+      }
+      match base_fp.get(dk) {
+        Some(prev) => if prev != fp { return Err(InvalidArgument("conflicting entity dot already live in store")) }
+        None => ()
+      }
+    }
+  }
+
+  for i = 0; i < cells.length(); i = i + 1 {
+    let c = copy_cell(cells[i])
+    let bd = c.birth_ver.dot()
+    let cd = c.clock.dot()
+    if bd == cd {
+      return Err(InvalidArgument("cell dot cannot equal entity birth dot"))
+    }
+    let dk = dot_id_key(cd)
+    let fp = cell_dot_fingerprint(c)
+    match seen_fp.get(dk) {
+      Some(prev) => if prev != fp { return Err(InvalidArgument("conflicting duplicate cell dot in batch")) }
+      None => seen_fp.set(dk, fp)
+    }
+    if base.ctx.contains(cd.actor_id, cd.seq) {
+      if !base_fp_loaded {
+        populate_base_fingerprints(base, base_fp)
+        base_fp_loaded = true
+      }
+      match base_fp.get(dk) {
+        Some(prev) => if prev != fp { return Err(InvalidArgument("conflicting cell dot already live in store")) }
+        None => ()
+      }
+    }
+    if base.ctx.contains(bd.actor_id, bd.seq) {
+      if !base_fp_loaded {
+        populate_base_fingerprints(base, base_fp)
+        base_fp_loaded = true
+      }
+      let bdk = dot_id_key(bd)
+      let bfp = entity_dot_fingerprint(c.entity_key, c.birth_ver)
+      match base_fp.get(bdk) {
+        Some(prev) => if prev != bfp { return Err(InvalidArgument("cell birth_ver conflicts with live entity in store")) }
+        None => ()
+      }
+    }
+  }
+  Ok(())
+}
+
+///| Build a validated `DeltaStore` (a `SyncStore`) from a pure Causal `DeltaBatch`
+///| (live entries + causal `ctx`; deletions are expressed solely by `dot ∈ ctx && dot ∉ entries`).
+///| Shared atomically by both `apply_batch` and `apply_ordered_batch`:
+///| - Iron Rule A: rejects any `Dead` lifecycle or `tomb_ver is Some(_)` in `batch.entities`,
+///| - Iron Rule B: enforces global dot uniqueness & exact content fingerprint match both within
+///|   `batch` and against all live entities/cells in `base` (idempotent replay allowed; any
+///|   conflicting content under the same dot rejects the entire batch atomically),
+///| - Iron Rule C: every cell's parent `(entity_key, cell.birth_ver.dot())` must be live in
+///|   `batch.entities` or live in `base` (never accepted solely from `batch.ctx`).
+fn build_delta_store(
+  base : SyncStore,
+  batch : DeltaBatch,
+) -> Result[SyncStore, SyncError] {
+  let delta = SyncStore::new()
+  let seen_fp : Map[String, String] = Map::new()
+  let base_fp : Map[String, String] = Map::new()
+  let mut base_fp_loaded = false
+
+  // Step 1: Validate & stage live entities (Iron Rule A + Iron Rule B)
+  for i = 0; i < batch.entities.length(); i = i + 1 {
+    let (k, lc) = batch.entities[i]
+    if lc.status == Dead || lc.tomb_ver.is_some() {
+      return Err(InvalidArgument("DeltaBatch only accepts live entity lifecycles; encode deletions in ctx"))
+    }
+    let b = copy_clock(lc.birth_ver)
+    let bd = b.dot()
+    let dk = dot_id_key(bd)
+    let fp = entity_dot_fingerprint(k, b)
+    match seen_fp.get(dk) {
+      Some(prev) => if prev != fp { return Err(InvalidArgument("conflicting duplicate entity dot in batch")) }
+      None => seen_fp.set(dk, fp)
+    }
+    if base.ctx.contains(bd.actor_id, bd.seq) {
+      if !base_fp_loaded {
+        populate_base_fingerprints(base, base_fp)
+        base_fp_loaded = true
+      }
+      match base_fp.get(dk) {
+        Some(prev) => if prev != fp { return Err(InvalidArgument("conflicting entity dot already live in store")) }
+        None => ()
+      }
+    }
+    let e = match delta.entries.get(k) {
+      Some(ex) => ex
+      None => {
+        let ex = EntityEntry::new()
+        delta.entries.set(k, ex)
+        ex
+      }
+    }
+    if !has_birth_dot(e.births, bd) {
+      e.births.push(b)
+      sort_clocks(e.births)
+    }
+    let _ = delta.ctx.insert_dot(bd.actor_id, bd.seq)
+  }
+
+  // Step 2: Validate & stage cells (Iron Rule B + Iron Rule C)
+  for i = 0; i < batch.cells.length(); i = i + 1 {
+    let c = copy_cell(batch.cells[i])
+    let bd = c.birth_ver.dot()
+    let cd = c.clock.dot()
+    if bd == cd {
+      return Err(InvalidArgument("cell dot cannot equal entity birth dot"))
+    }
+    let dk = dot_id_key(cd)
+    let fp = cell_dot_fingerprint(c)
+    match seen_fp.get(dk) {
+      Some(prev) => if prev != fp { return Err(InvalidArgument("conflicting duplicate cell dot in batch")) }
+      None => seen_fp.set(dk, fp)
+    }
+    if base.ctx.contains(cd.actor_id, cd.seq) {
+      if !base_fp_loaded {
+        populate_base_fingerprints(base, base_fp)
+        base_fp_loaded = true
+      }
+      match base_fp.get(dk) {
+        Some(prev) => if prev != fp { return Err(InvalidArgument("conflicting cell dot already live in store")) }
+        None => ()
+      }
+    }
+    // Iron Rule C: parent `(entity_key, birth_dot)` must be live in `delta` or live in `base`
+    let in_delta = match delta.entries.get(c.entity_key) {
+      Some(e) => has_birth_dot(e.births, bd)
+      None => false
+    }
+    let in_base_live = match base.entries.get(c.entity_key) {
+      Some(e) => has_birth_dot(e.births, bd)
+      None => false
+    }
+    if !in_delta && !in_base_live {
+      return Err(InvalidArgument("orphan cell in batch: missing live parent entity"))
+    }
+    // Verify parent birth_ver fingerprint matches if already known
+    let bdk = dot_id_key(bd)
+    let bfp = entity_dot_fingerprint(c.entity_key, c.birth_ver)
+    match seen_fp.get(bdk) {
+      Some(prev) => if prev != bfp { return Err(InvalidArgument("cell birth_ver conflicts with entity in batch")) }
+      None => ()
+    }
+    if in_base_live {
+      if !base_fp_loaded {
+        populate_base_fingerprints(base, base_fp)
+        base_fp_loaded = true
+      }
+      match base_fp.get(bdk) {
+        Some(prev) => if prev != bfp { return Err(InvalidArgument("cell birth_ver conflicts with live entity in store")) }
+        None => ()
+      }
+    }
+    // Ensure `delta` carries the live birth so merging `delta` keeps the cell attached
+    let e = match delta.entries.get(c.entity_key) {
+      Some(ex) => ex
+      None => {
+        let ex = EntityEntry::new()
+        delta.entries.set(c.entity_key, ex)
+        ex
+      }
+    }
+    if !has_birth_dot(e.births, bd) {
+      e.births.push(copy_clock(c.birth_ver))
+      sort_clocks(e.births)
+    }
+    let arr = match e.cells.get(c.field_key) {
+      Some(a) => a
+      None => {
+        let a : Array[Cell] = []
+        e.cells.set(c.field_key, a)
+        a
+      }
+    }
+    if !has_cell_dot(arr, cd) {
+      arr.push(c)
+    }
+    let _ = delta.ctx.insert_dot(cd.actor_id, cd.seq)
+  }
+
+  // Step 3: Merge `batch.ctx` into `delta.ctx` (so deletions encoded in `batch.ctx` apply in the single merge!)
+  if !batch.ctx.is_empty() {
+    let _ = delta.ctx.merge(batch.ctx)
+  }
+  Ok(delta)
+}
+
+///| Atomically apply an unordered Causal Delta batch via ONE single Causal `DotStore::merge`.
+///| Shares the exact same validation as `apply_ordered_batch`; any invalid/conflicting/orphan batch
+///| is rejected atomically (returns 0 with zero state or `ctx` mutation).
+pub fn SyncStore::apply_batch(self : SyncStore, batch : DeltaBatch) -> Int {
+  match build_delta_store(self, batch) {
+    Ok(delta) => self.merge(delta)
+    Err(_) => 0
+  }
+}
+
+///| Atomically apply an ordered Mode-1 batch and verify `stream_vv` coverage.
+///| - Rejects Dead lifecycles, conflicting duplicate dots, reused birth dots, orphan cells, and
+///|   unproven `stream_vv` (e.g. empty batch claiming a higher `stream_vv` than `self.ctx ⊔ delta.ctx`).
+///| - Performs ONE single Causal `DotStore::merge` on validated state (never drops batch items).
+pub fn SyncStore::apply_ordered_batch(
+  self : SyncStore,
+  batch : DeltaBatch,
+  stream_vv : VersionVector,
+) -> Result[Int, SyncError] {
+  let delta = match build_delta_store(self, batch) {
+    Ok(d) => d
+    Err(e) => return Err(e)
+  }
+  // Verify `self.ctx ⊔ delta.ctx` contiguously covers every entry in `stream_vv`!
+  let combined_ctx = self.ctx.clone()
+  let _ = combined_ctx.merge(delta.ctx)
+  let combined_vv = combined_ctx.contiguous_vv()
+  for k in stream_vv.entries.keys() {
+    match (stream_vv.entries.get(k), stream_vv.actors.get(k)) {
+      (Some(req_seq), Some(actor)) => {
+        if combined_vv.get(actor) < req_seq {
+          return Err(InvalidArgument("stream_vv exceeds contiguous causal coverage of store + batch"))
+        }
+      }
+      _ => ()
+    }
+  }
+  let changed = self.merge(delta)
+  Ok(changed)
+}
+
+///| Standard Causal `DotStore` semilattice join: `(S1, C1) ⊔ (S2, C2) = (S', C1 ⊔ C2)`.
+///| Mathematically guaranteed to be idempotent, commutative, and associative for ALL stores.
+pub fn SyncStore::merge(self : SyncStore, other : SyncStore) -> Int {
+  let c1 = self.ctx.clone()
+  let c2 = other.ctx.clone()
+  let all_keys_map : Map[String, Bool] = Map::new()
+  for k in self.entries.keys() {
+    all_keys_map.set(k, true)
+  }
+  for k in other.entries.keys() {
+    all_keys_map.set(k, true)
+  }
+  let all_keys : Array[String] = []
+  for k in all_keys_map.keys() {
+    all_keys.push(k)
+  }
+  sort_strings(all_keys)
+
+  let mut changed = 0
+  let new_entries : Map[String, EntityEntry] = Map::new()
+  for k in all_keys {
+    let e1_opt = self.entries.get(k)
+    let e2_opt = other.entries.get(k)
+    let kept_births : Array[RecordClock] = []
+    match e1_opt {
+      Some(e1) => {
+        for i = 0; i < e1.births.length(); i = i + 1 {
+          let b = e1.births[i]
+          let bd = b.dot()
+          let in_e2 = match e2_opt {
+            Some(e2) => has_birth_dot(e2.births, bd)
+            None => false
+          }
+          if in_e2 || !c2.contains(bd.actor_id, bd.seq) {
+            if !has_birth_dot(kept_births, bd) {
+              kept_births.push(copy_clock(b))
+            }
+          } else {
+            changed = changed + 1
+          }
+        }
+      }
+      None => ()
+    }
+    match e2_opt {
+      Some(e2) => {
+        for i = 0; i < e2.births.length(); i = i + 1 {
+          let b = e2.births[i]
+          let bd = b.dot()
+          let in_e1 = match e1_opt {
+            Some(e1) => has_birth_dot(e1.births, bd)
+            None => false
+          }
+          if in_e1 || !c1.contains(bd.actor_id, bd.seq) {
+            if !has_birth_dot(kept_births, bd) {
+              kept_births.push(copy_clock(b))
+              if !in_e1 {
+                changed = changed + 1
+              }
+            }
+          }
+        }
+      }
+      None => ()
+    }
+    if kept_births.length() > 0 {
+      sort_clocks(kept_births)
+      let new_cells : Map[String, Array[Cell]] = Map::new()
+      let fkeys_map : Map[String, Bool] = Map::new()
+      match e1_opt {
+        Some(e1) => {
+          for fk in e1.cells.keys() {
+            fkeys_map.set(fk, true)
+          }
+        }
+        None => ()
+      }
+      match e2_opt {
+        Some(e2) => {
+          for fk in e2.cells.keys() {
+            fkeys_map.set(fk, true)
+          }
+        }
+        None => ()
+      }
+      for fk in fkeys_map.keys() {
+        let arr1_opt = match e1_opt {
+          Some(e1) => e1.cells.get(fk)
+          None => None
+        }
+        let arr2_opt = match e2_opt {
+          Some(e2) => e2.cells.get(fk)
+          None => None
+        }
+        let kept_cells : Array[Cell] = []
+        match arr1_opt {
+          Some(a1) => {
+            for i = 0; i < a1.length(); i = i + 1 {
+              let c = a1[i]
+              let bd = c.birth_ver.dot()
+              let cd = c.clock.dot()
+              if has_birth_dot(kept_births, bd) {
+                let in_a2 = match arr2_opt {
+                  Some(a2) => has_cell_dot(a2, cd)
+                  None => false
+                }
+                if in_a2 || !c2.contains(cd.actor_id, cd.seq) {
+                  if !has_cell_dot(kept_cells, cd) {
+                    kept_cells.push(copy_cell(c))
+                  }
+                } else {
+                  changed = changed + 1
+                }
+              } else {
+                changed = changed + 1
+              }
+            }
+          }
+          None => ()
+        }
+        match arr2_opt {
+          Some(a2) => {
+            for i = 0; i < a2.length(); i = i + 1 {
+              let c = a2[i]
+              let bd = c.birth_ver.dot()
+              let cd = c.clock.dot()
+              if has_birth_dot(kept_births, bd) {
+                let in_a1 = match arr1_opt {
+                  Some(a1) => has_cell_dot(a1, cd)
+                  None => false
+                }
+                if in_a1 || !c1.contains(cd.actor_id, cd.seq) {
+                  if !has_cell_dot(kept_cells, cd) {
+                    kept_cells.push(copy_cell(c))
+                    if !in_a1 {
+                      changed = changed + 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+          None => ()
+        }
+        if kept_cells.length() > 0 {
+          new_cells.set(fk, kept_cells)
+        }
+      }
+      new_entries.set(k, EntityEntry::{ births: kept_births, cells: new_cells })
+    }
+  }
+  let old_keys = self.sorted_entity_keys()
+  for k in old_keys {
+    let _ = self.entries.remove(k)
+  }
+  for k in new_entries.keys() {
+    match new_entries.get(k) {
+      Some(e) => self.entries.set(k, e)
+      None => ()
+    }
+  }
+  let _ = self.ctx.merge(other.ctx)
+  changed
+}
+
+fn write_clock_canonical(sb : StringBuilder, c : RecordClock) -> Unit {
+  sb.write_string(origin_rank(c.origin).to_string())
+  sb.write_char(':')
+  sb.write_string(c.hlc_ms.to_string())
+  sb.write_char(':')
+  sb.write_string(c.dev_seq.to_string())
+  sb.write_char(':')
+  sb.write_string(bytes_to_hex(c.actor_id))
+}
+
+fn write_value_canonical(sb : StringBuilder, v : CellValue) -> Unit {
+  match v {
+    Null => sb.write_string("N")
+    Bool(b) => sb.write_string(if b { "B:1" } else { "B:0" })
+    Int64(n) => {
+      sb.write_string("I:")
+      sb.write_string(n.to_string())
+    }
+    Float64(f) => {
+      sb.write_string("F:")
+      sb.write_string(f.to_bits().to_string())
+    }
+    Str(s) => {
+      sb.write_string("S:")
+      sb.write_string(s.length().to_string())
+      sb.write_char(':')
+      sb.write_string(s)
+    }
+    Bytes(b) => {
+      sb.write_string("Y:")
+      sb.write_string(bytes_to_hex(b))
+    }
+    Deleted => sb.write_string("D")
+  }
+}
+
+///| Compute deterministic BLAKE3 digest of ALL surviving `births` and ALL surviving `cells`
+///| under `entity_key` (covers concurrent hidden instances as well as the current winner!).
+pub fn SyncStore::entity_state_digest(self : SyncStore, entity_key : String) -> Option[Bytes] {
+  let e = match self.entries.get(entity_key) {
+    Some(x) => x
+    None => return None
+  }
+  if e.births.length() == 0 {
+    return None
+  }
+  let births_sorted : Array[RecordClock] = []
+  for i = 0; i < e.births.length(); i = i + 1 {
+    births_sorted.push(e.births[i])
+  }
+  sort_clocks(births_sorted)
+  let sb = StringBuilder::new()
+  sb.write_string("B|")
+  sb.write_string(births_sorted.length().to_string())
+  sb.write_char('\n')
+  for i = 0; i < births_sorted.length(); i = i + 1 {
+    write_clock_canonical(sb, births_sorted[i])
+    sb.write_char('\n')
+  }
+  let all_cells : Array[Cell] = []
+  for fk in e.cells.keys() {
+    match e.cells.get(fk) {
+      Some(arr) => {
+        for i = 0; i < arr.length(); i = i + 1 {
+          all_cells.push(arr[i])
+        }
+      }
+      None => ()
+    }
+  }
+  sort_cells_canonical(all_cells)
+  sb.write_string("C|")
+  sb.write_string(all_cells.length().to_string())
+  sb.write_char('\n')
+  for i = 0; i < all_cells.length(); i = i + 1 {
+    let c = all_cells[i]
+    sb.write_string(c.field_key.length().to_string())
+    sb.write_char(':')
+    sb.write_string(c.field_key)
+    sb.write_char('|')
+    write_clock_canonical(sb, c.birth_ver)
+    sb.write_char('|')
+    write_clock_canonical(sb, c.clock)
+    sb.write_char('|')
+    write_value_canonical(sb, c.value)
+    sb.write_char('\n')
+  }
+  Some(crypto::blake3(sb.to_string().to_bytes()))
+}
+
+///| Export all live entities and cells in canonical sorted order for byte-exact comparison.
+pub fn SyncStore::canonical_projection(self : SyncStore) -> Bytes {
+  let keys = self.sorted_entity_keys()
+  let sb = StringBuilder::new()
+  for k in keys {
+    match self.get_entity(k) {
+      Some(lc) => {
+        if lc.status == Live {
+          sb.write_string("E|")
+          sb.write_string(k.length().to_string())
+          sb.write_char(':')
+          sb.write_string(k)
+          sb.write_char('|')
+          write_clock_canonical(sb, lc.birth_ver)
+          sb.write_char('\n')
+          let cs = self.sorted_cells(k)
+          for c in cs {
+            sb.write_string("C|")
+            sb.write_string(c.field_key.length().to_string())
+            sb.write_char(':')
+            sb.write_string(c.field_key)
+            sb.write_char('|')
+            write_clock_canonical(sb, c.birth_ver)
+            sb.write_char('|')
+            write_clock_canonical(sb, c.clock)
+            sb.write_char('|')
+            write_value_canonical(sb, c.value)
+            sb.write_char('\n')
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  sb.to_string().to_bytes()
+}
+
+///| List all live entity keys currently present in the store (sorted).
+pub fn SyncStore::sorted_entity_keys(self : SyncStore) -> Array[String] {
+  let keys : Array[String] = []
+  for k in self.entries.keys() {
+    keys.push(k)
+  }
+  sort_strings(keys)
+  keys
+}
+
+///| List winning cells of a live entity (sorted by field_key).
+pub fn SyncStore::sorted_cells(self : SyncStore, entity_key : String) -> Array[Cell] {
+  let out : Array[Cell] = []
+  let e = match self.entries.get(entity_key) {
+    Some(x) => x
+    None => return out
+  }
+  let wb = match winning_birth(e.births) {
+    Some(b) => b
+    None => return out
+  }
+  let fkeys : Array[String] = []
+  for fk in e.cells.keys() {
+    fkeys.push(fk)
+  }
+  sort_strings(fkeys)
+  for fk in fkeys {
+    match e.cells.get(fk) {
+      Some(arr) => {
+        match winning_cell_for_birth(arr, wb) {
+          Some(c) => out.push(copy_cell(c))
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+///| List ALL surviving cells across ALL surviving births of `entity_key` (canonical order).
+pub fn SyncStore::all_cells(self : SyncStore, entity_key : String) -> Array[Cell] {
+  let out : Array[Cell] = []
+  let e = match self.entries.get(entity_key) {
+    Some(x) => x
+    None => return out
+  }
+  for fk in e.cells.keys() {
+    match e.cells.get(fk) {
+      Some(arr) => {
+        for i = 0; i < arr.length(); i = i + 1 {
+          out.push(copy_cell(arr[i]))
+        }
+      }
+      None => ()
+    }
+  }
+  sort_cells_canonical(out)
+  out
+}
