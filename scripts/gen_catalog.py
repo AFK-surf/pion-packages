@@ -416,7 +416,7 @@ PACKAGE_META = {
               ["xpath", "xml", "query", "axes", "selector", "查询"]),
     "yaml": ("data-formats", "YAML 1.2 Core Schema multi-document parser, anchors/merge keys, emitter and JSON output",
              ["yaml", "yml", "config", "parser", "emitter", "anchors", "配置"]),
-    "zip": ("compression-archive", "ZIP read/write (store/deflate), ZIP64, data descriptors, SFX and a random-access streaming reader",
+    "zip": ("compression-archive", "ZIP read/write (store/deflate), ZIP64, data descriptors, SFX, constant-memory streaming reader and writer",
             ["zip", "archive", "zip64", "deflate", "unzip", "compression", "streaming", "压缩包"]),
     "zstd": ("compression-archive", "RFC 8878 Zstandard one-shot and streaming decompressor and compressor, xxHash64, strict Zip Bomb DoS limits",
              ["zstd", "zstandard", "rfc8878", "compression", "decompress", "streaming", "fse", "huffman", "xxhash64", "压缩"]),

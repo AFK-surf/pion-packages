@@ -1,72 +1,356 @@
-///| Callback-driven streaming ZIP writer (`ZipStreamWriter`), zero `World` — RED STUB.
+///| Callback-driven streaming ZIP writer (`ZipStreamWriter`): constant memory, no `World`,
+///| no 2 GiB archive cap.
+///|
+///| File entries are written the way Go `archive/zip.Writer` and CPython `zipfile` write to a
+///| non-seekable stream: the Local File Header goes out as soon as the entry begins, with
+///| general purpose bit 3 set and zero CRC-32 / sizes, and a Data Descriptor
+///| (`PK\x07\x08` + CRC-32 + sizes) follows the payload. The descriptor carries 4-byte sizes
+///| (16 bytes) unless the entry was begun with `force_zip64` (the LFH then carries a 20-byte
+///| ZIP64 extra field with `0xFFFFFFFF` sentinels, as in CPython) or either final size reaches
+///| `0xFFFFFFFF`; it then carries 8-byte sizes (24 bytes), matching APPNOTE §4.3.9.2 and the
+///| width rule of `ZipReader` / `ZipStreamReader`. DEFLATE runs through one reused
+///| `flate::DeflateStreamEncoder`, so the output does not depend on how `write_data` input is
+///| split. Directories and symlinks have their contents up front and are written with known
+///| CRC-32 / sizes and no descriptor, byte-identical to `ZipWriter`.
+///|
+///| The Central Directory, the optional ZIP64 EOCD record + locator and the EOCD are encoded by
+///| the same code as `ZipWriter` and leave through the callback in chunks of at most 64 KiB.
 
 import "flate"
 
-///| Callback-driven streaming ZIP archive writer.
+///| Largest `Int64`, the bound for every byte counter.
+let zsw_int64_max : Int64 = 9223372036854775807L
+
+///| Callback-driven streaming ZIP archive writer (zero `World`).
+///|
+///| Every encoded byte range is passed to `write_chunk` in archive order. Store payload chunks
+///| are the caller's own `Bytes`, and names or comments of 2 KiB or more are passed without a
+///| copy, so the callback must not modify what it receives in place. `Err(msg)` from the
+///| callback is reported as sticky `ZipError::IoError(msg)`: every later call returns it and
+///| the callback is not called again.
 pub struct ZipStreamWriter {
   priv sink : (Bytes) -> Result[Unit, String]
+  // Header / Central Directory scratch buffer, drained to `sink` after each header.
+  priv zb : ZipBuf
+  priv records : Array[CdRecord]
+  // Archive bytes accepted by `sink` so far (the next entry's offset).
   priv mut offset : Int64
+  priv mut comment : String
+  priv mut finished : Bool
+  priv mut failed : Option[ZipError]
+  // The open entry, if any.
+  priv mut active : Bool
+  priv mut cur_name : Bytes
+  priv mut cur_comment : Bytes
+  priv mut cur_opts : WriteOptions
+  priv mut cur_flags : UInt
+  priv mut cur_dos_date : UInt
+  priv mut cur_dos_time : UInt
+  priv mut cur_offset : Int64
+  priv mut cur_uncomp : Int64
+  priv mut cur_comp : Int64
+  priv crc : flate::Crc32
+  // DEFLATE encoder reused across entries of the same level (`reset` keeps its tables).
+  priv mut enc : Option[flate::DeflateStreamEncoder]
+  priv mut enc_level : Int
 }
 
-///|
+///| Create a new `ZipStreamWriter` emitting the archive through `write_chunk`.
 pub fn ZipStreamWriter::new(write_chunk : (Bytes) -> Result[Unit, String]) -> ZipStreamWriter {
-  ZipStreamWriter::{ sink: write_chunk, offset: 0L }
+  ZipStreamWriter::{
+    sink: write_chunk,
+    zb: ZipBuf::new(),
+    records: [],
+    offset: 0L,
+    comment: "",
+    finished: false,
+    failed: Option::None,
+    active: false,
+    cur_name: Bytes::new(0),
+    cur_comment: Bytes::new(0),
+    cur_opts: WriteOptions::default(),
+    cur_flags: 0U,
+    cur_dos_date: 0U,
+    cur_dos_time: 0U,
+    cur_offset: 0L,
+    cur_uncomp: 0L,
+    cur_comp: 0L,
+    crc: flate::Crc32::new(),
+    enc: Option::None,
+    enc_level: -1,
+  }
 }
 
-///|
-pub fn ZipStreamWriter::set_comment(self : ZipStreamWriter, comment : String) -> Result[Unit, ZipError] {
-  let _ = comment
-  Err(ZipError::UnsupportedFeature("stub"))
-}
-
-///|
+///| Total archive bytes accepted by `write_chunk` so far.
 pub fn ZipStreamWriter::bytes_written(self : ZipStreamWriter) -> Int64 {
-  0L
+  self.offset
 }
 
-///|
+///| Number of completed entries (an open entry is not counted until `end_file`).
 pub fn ZipStreamWriter::entry_count(self : ZipStreamWriter) -> Int {
-  0
+  self.records.length()
+}
+
+///| Sticky failure, or `InvalidArgument` once finished.
+fn zsw_guard(self : ZipStreamWriter) -> Result[Unit, ZipError] {
+  match self.failed {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if self.finished {
+    return Err(ZipError::InvalidArgument("ZipStreamWriter already finished"))
+  }
+  Ok(())
+}
+
+///| `zsw_guard` plus: no entry may be open.
+fn zsw_guard_idle(self : ZipStreamWriter) -> Result[Unit, ZipError] {
+  zsw_guard(self)?
+  if self.active {
+    return Err(ZipError::InvalidArgument("an entry is still open; call end_file first"))
+  }
+  Ok(())
+}
+
+///| Record a sticky failure and return it.
+fn zsw_fail(self : ZipStreamWriter, e : ZipError) -> Result[Unit, ZipError] {
+  self.failed = Option::Some(e)
+  Err(e)
+}
+
+///| Pass `b` to the callback and count it (sticky `IoError` / `LimitExceeded` on failure).
+fn zsw_emit(self : ZipStreamWriter, b : Bytes) -> Result[Unit, ZipError] {
+  let n = b.length().to_int64()
+  if n == 0L {
+    return Ok(())
+  }
+  if self.offset > zsw_int64_max - n {
+    return zsw_fail(self, ZipError::LimitExceeded("archive size overflows Int64"))
+  }
+  match self.sink(b) {
+    Ok(_) => ()
+    Err(msg) => return zsw_fail(self, ZipError::IoError(msg))
+  }
+  self.offset = self.offset + n
+  Ok(())
 }
 
 ///|
+fn zsw_is_ok(r : Result[Unit, ZipError]) -> Bool {
+  match r {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+///| Pass everything buffered in the scratch builder to the callback, in order.
+fn zsw_drain(self : ZipStreamWriter) -> Result[Unit, ZipError] {
+  let zb = self.zb
+  let mut ok = true
+  let mut i = 0
+  while ok && i < zb.chunks.length() {
+    ok = zsw_is_ok(zsw_emit(self, zb.chunks[i]))
+    i = i + 1
+  }
+  zb.chunks.clear()
+  if ok && zb.len > 0 {
+    // `slice` copies, so the scratch buffer can be reused at once.
+    ok = zsw_is_ok(zsw_emit(self, zb.buf.slice(0, zb.len)))
+  }
+  zb.len = 0
+  zsw_guard(self)
+}
+
+///| Set the archive-level EOCD comment (at most 65535 UTF-8 bytes). Allowed until `finish`,
+///| also while an entry is open.
+pub fn ZipStreamWriter::set_comment(self : ZipStreamWriter, comment : String) -> Result[Unit, ZipError] {
+  zsw_guard(self)?
+  if comment.to_bytes().length() > 65535 {
+    return Err(ZipError::InvalidArgument("archive comment exceeds 65535 bytes"))
+  }
+  self.comment = comment
+  Ok(())
+}
+
+///| Begin a streamed file entry with default options (Deflate level 6, mode `0o100644`).
 pub fn ZipStreamWriter::begin_file(self : ZipStreamWriter, name : String) -> Result[Unit, ZipError] {
   self.begin_file_with_options(name, WriteOptions::default())
 }
 
-///|
+///| Begin a streamed Store (method 0) file entry.
 pub fn ZipStreamWriter::begin_file_stored(self : ZipStreamWriter, name : String) -> Result[Unit, ZipError] {
   self.begin_file_with_options(name, WriteOptions::stored())
 }
 
-///|
+///| Begin a streamed file entry and write its Local File Header. Arguments are validated before
+///| any byte is written; a rejected call leaves the writer unchanged.
 pub fn ZipStreamWriter::begin_file_with_options(
   self : ZipStreamWriter,
   name : String,
   opts : WriteOptions,
 ) -> Result[Unit, ZipError] {
-  let _ = name
-  let _ = opts
-  Err(ZipError::UnsupportedFeature("stub"))
+  zsw_guard_idle(self)?
+  let name_bytes = name.to_bytes()
+  let comment_bytes = opts.comment.to_bytes()
+  zip_validate_entry(name_bytes, comment_bytes, opts)?
+  if opts.method == method_deflate() {
+    match self.enc {
+      Some(e) =>
+      if self.enc_level == opts.level {
+        e.reset()
+      } else {
+        zsw_new_encoder(self, opts.level)?
+      }
+      None => zsw_new_encoder(self, opts.level)?
+    }
+  }
+
+  let flags = flag_data_descriptor |
+  (if has_non_ascii(name_bytes) || has_non_ascii(comment_bytes) { flag_utf8 } else { 0U })
+  let (dos_date, dos_time) = opts.modified.to_dos()
+  let zb = self.zb
+  zb_push_u32(zb, sig_local_file_header)
+  zb_push_u16(zb, if opts.force_zip64 { 45U } else { 20U })
+  zb_push_u16(zb, flags)
+  zb_push_u16(zb, opts.method)
+  zb_push_u16(zb, dos_time)
+  zb_push_u16(zb, dos_date)
+  zb_push_u32(zb, 0U) // CRC-32: in the Data Descriptor
+  zb_push_u32(zb, if opts.force_zip64 { 0xFFFFFFFFU } else { 0U })
+  zb_push_u32(zb, if opts.force_zip64 { 0xFFFFFFFFU } else { 0U })
+  zb_push_u16(zb, name_bytes.length().to_uint())
+  zb_push_u16(zb, if opts.force_zip64 { 20U } else { 0U })
+  zb_push_bytes(zb, name_bytes)
+  if opts.force_zip64 {
+    // ZIP64 Extra Field (0x0001): sizes unknown yet, final values in the 24-byte descriptor.
+    zb_push_u16(zb, extra_id_zip64)
+    zb_push_u16(zb, 16U)
+    zb_push_u64(zb, 0L)
+    zb_push_u64(zb, 0L)
+  }
+
+  self.active = true
+  self.cur_name = name_bytes
+  self.cur_comment = comment_bytes
+  self.cur_opts = opts
+  self.cur_flags = flags
+  self.cur_dos_date = dos_date
+  self.cur_dos_time = dos_time
+  self.cur_offset = self.offset
+  self.cur_uncomp = 0L
+  self.cur_comp = 0L
+  self.crc.reset()
+  zsw_drain(self)
 }
 
-///|
+///| Replace the cached encoder with a fresh one at `level`.
+fn zsw_new_encoder(self : ZipStreamWriter, level : Int) -> Result[Unit, ZipError] {
+  match flate::DeflateStreamEncoder::new(level) {
+    Ok(e) => {
+      self.enc = Option::Some(e)
+      self.enc_level = level
+      Ok(())
+    }
+    Err(e) => Err(ZipError::CompressError(flate::flate_error_message(e)))
+  }
+}
+
+///| The encoder of the open DEFLATE entry.
+fn zsw_encoder(self : ZipStreamWriter) -> flate::DeflateStreamEncoder {
+  match self.enc {
+    Some(e) => e
+    None => panic("ZipStreamWriter: DEFLATE entry without encoder")
+  }
+}
+
+///| Append payload bytes to the open entry. DEFLATE output and Store payloads are passed to the
+///| callback as soon as they are available; an empty `data` does nothing.
 pub fn ZipStreamWriter::write_data(self : ZipStreamWriter, data : Bytes) -> Result[Unit, ZipError] {
-  let _ = flate::crc32(data)
-  Err(ZipError::UnsupportedFeature("stub"))
+  zsw_guard(self)?
+  if !self.active {
+    return Err(ZipError::InvalidArgument("no open entry; call begin_file first"))
+  }
+  let n = data.length().to_int64()
+  if n == 0L {
+    return Ok(())
+  }
+  if self.cur_uncomp > zsw_int64_max - n {
+    return zsw_fail(self, ZipError::LimitExceeded("entry size overflows Int64"))
+  }
+  self.crc.update(data)
+  self.cur_uncomp = self.cur_uncomp + n
+  if self.cur_opts.method == method_store() {
+    zsw_emit(self, data)?
+    self.cur_comp = self.cur_comp + n
+    return Ok(())
+  }
+  match zsw_encoder(self).write(data) {
+    Ok(out) => {
+      zsw_emit(self, out)?
+      self.cur_comp = self.cur_comp + out.length().to_int64()
+      Ok(())
+    }
+    Err(e) => zsw_fail(self, ZipError::CompressError(flate::flate_error_message(e)))
+  }
 }
 
-///|
+///| Close the open entry: flush the DEFLATE stream and write the Data Descriptor.
 pub fn ZipStreamWriter::end_file(self : ZipStreamWriter) -> Result[Unit, ZipError] {
-  Err(ZipError::UnsupportedFeature("stub"))
+  zsw_guard(self)?
+  if !self.active {
+    return Err(ZipError::InvalidArgument("no open entry; call begin_file first"))
+  }
+  if self.cur_opts.method == method_deflate() {
+    match zsw_encoder(self).finish() {
+      Ok(out) => {
+        zsw_emit(self, out)?
+        self.cur_comp = self.cur_comp + out.length().to_int64()
+      }
+      Err(e) => return zsw_fail(self, ZipError::CompressError(flate::flate_error_message(e)))
+    }
+  }
+  let crc = self.crc.finalize()
+  let comp = self.cur_comp
+  let uncomp = self.cur_uncomp
+  let zb = self.zb
+  zb_push_u32(zb, sig_data_descriptor)
+  zb_push_u32(zb, crc)
+  if self.cur_opts.force_zip64 || comp >= 0xFFFFFFFFL || uncomp >= 0xFFFFFFFFL {
+    zb_push_u64(zb, comp)
+    zb_push_u64(zb, uncomp)
+  } else {
+    zb_push_u32(zb, comp.to_int().to_uint())
+    zb_push_u32(zb, uncomp.to_int().to_uint())
+  }
+  zsw_drain(self)?
+  self.records.push(
+    CdRecord::{
+      name: self.cur_name,
+      comment: self.cur_comment,
+      method: self.cur_opts.method,
+      flags: self.cur_flags,
+      dos_time: self.cur_dos_time,
+      dos_date: self.cur_dos_date,
+      crc32: crc,
+      compressed_size: comp,
+      uncompressed_size: uncomp,
+      external_attr: zip_external_attr(self.cur_name, self.cur_opts.unix_mode),
+      local_header_offset: self.cur_offset,
+      force_zip64: self.cur_opts.force_zip64,
+    },
+  )
+  self.active = false
+  self.cur_name = Bytes::new(0)
+  self.cur_comment = Bytes::new(0)
+  Ok(())
 }
 
-///|
+///| Add a whole file using default options (Deflate level 6).
 pub fn ZipStreamWriter::add_file(self : ZipStreamWriter, name : String, data : Bytes) -> Result[Unit, ZipError] {
   self.add_file_with_options(name, data, WriteOptions::default())
 }
 
-///|
+///| Add a whole file using Store (method 0).
 pub fn ZipStreamWriter::add_file_stored(
   self : ZipStreamWriter,
   name : String,
@@ -75,58 +359,137 @@ pub fn ZipStreamWriter::add_file_stored(
   self.add_file_with_options(name, data, WriteOptions::stored())
 }
 
-///|
+///| Add a whole file with explicit options (`begin_file_with_options` + `write_data` +
+///| `end_file`). Rejected while another entry is open.
 pub fn ZipStreamWriter::add_file_with_options(
   self : ZipStreamWriter,
   name : String,
   data : Bytes,
   opts : WriteOptions,
 ) -> Result[Unit, ZipError] {
-  let _ = name
-  let _ = data
-  let _ = opts
-  Err(ZipError::UnsupportedFeature("stub"))
+  self.begin_file_with_options(name, opts)?
+  self.write_data(data)?
+  self.end_file()
 }
 
-///|
+///| Write an entry whose contents are known up front (directories, symlinks): known CRC-32
+///| and sizes in the Local File Header, no Data Descriptor, byte-identical to `ZipWriter`.
+fn zsw_add_sized(
+  self : ZipStreamWriter,
+  name : String,
+  data : Bytes,
+  opts : WriteOptions,
+) -> Result[Unit, ZipError] {
+  zsw_guard_idle(self)?
+  let name_bytes = name.to_bytes()
+  let comment_bytes = opts.comment.to_bytes()
+  zip_validate_entry(name_bytes, comment_bytes, opts)?
+  let (rec, _) = zip_push_sized_entry(
+    self.zb,
+    name_bytes,
+    comment_bytes,
+    opts,
+    flate::crc32(data),
+    data,
+    data.length().to_int64(),
+    self.offset,
+  )
+  zsw_drain(self)?
+  self.records.push(rec)
+  Ok(())
+}
+
+///| Add a directory entry (mode `0o40755`, trailing `'/'` appended if missing).
 pub fn ZipStreamWriter::add_dir(self : ZipStreamWriter, name : String) -> Result[Unit, ZipError] {
-  self.add_dir_with_options(name, WriteOptions::stored())
+  self.add_dir_with_options(name, WriteOptions::{ ..WriteOptions::stored(), unix_mode: 0x41EDU })
 }
 
-///|
+///| Add a directory entry with explicit options: always Store, `S_IFDIR` added when the mode
+///| has no file type bits, trailing `'/'` appended if missing.
 pub fn ZipStreamWriter::add_dir_with_options(
   self : ZipStreamWriter,
   name : String,
   opts : WriteOptions,
 ) -> Result[Unit, ZipError] {
-  let _ = name
-  let _ = opts
-  Err(ZipError::UnsupportedFeature("stub"))
+  let n = name.length()
+  let dir_name = if n > 0 && name.code_unit_at(n - 1) == 47 { name } else { name + "/" }
+  let dir_opts = WriteOptions::{
+    ..opts,
+    method: method_store(),
+    level: 0,
+    unix_mode: if (opts.unix_mode & s_ifmt) == 0U {
+      s_ifdir | (opts.unix_mode & 0x0FFFU)
+    } else {
+      opts.unix_mode
+    },
+  }
+  zsw_add_sized(self, dir_name, Bytes::new(0), dir_opts)
 }
 
-///|
+///| Add a POSIX symbolic link entry (`S_IFLNK | 0o777`) whose contents are `target`.
 pub fn ZipStreamWriter::add_symlink(
   self : ZipStreamWriter,
   name : String,
   target : String,
 ) -> Result[Unit, ZipError] {
-  self.add_symlink_with_options(name, target, WriteOptions::stored())
+  self.add_symlink_with_options(
+    name,
+    target,
+    WriteOptions::{ ..WriteOptions::stored(), unix_mode: 0xA1FFU },
+  )
 }
 
-///|
+///| Add a POSIX symbolic link entry with explicit options: always Store, `S_IFLNK` added when
+///| the mode has no file type bits.
 pub fn ZipStreamWriter::add_symlink_with_options(
   self : ZipStreamWriter,
   name : String,
   target : String,
   opts : WriteOptions,
 ) -> Result[Unit, ZipError] {
-  let _ = name
-  let _ = target
-  let _ = opts
-  Err(ZipError::UnsupportedFeature("stub"))
+  let link_opts = WriteOptions::{
+    ..opts,
+    method: method_store(),
+    level: 0,
+    unix_mode: if (opts.unix_mode & s_ifmt) == 0U {
+      s_iflnk | (opts.unix_mode & 0x0FFFU)
+    } else {
+      opts.unix_mode
+    },
+  }
+  zsw_add_sized(self, name, target.to_bytes(), link_opts)
 }
 
-///|
+///| Write the Central Directory, the ZIP64 EOCD record + locator when needed and the EOCD with
+///| the archive comment, in chunks of at most 64 KiB. Returns the total archive size.
 pub fn ZipStreamWriter::finish(self : ZipStreamWriter) -> Result[Int64, ZipError] {
-  Err(ZipError::UnsupportedFeature("stub"))
+  zsw_guard_idle(self)?
+  let zb = self.zb
+  let cd_start = self.offset
+  let mut cd_size = 0L
+  let mut any_zip64 = false
+  let mut i = 0
+  while i < self.records.length() {
+    let (len, has_z64) = zip_push_cd_record(zb, self.records[i])
+    cd_size = cd_size + len
+    if has_z64 {
+      any_zip64 = true
+    }
+    // A full 64 KiB scratch buffer has moved to `chunks`: pass it on.
+    if zb.chunks.length() > 0 {
+      zsw_drain(self)?
+    }
+    i = i + 1
+  }
+  let _ = zip_push_end_records(
+    zb,
+    self.records.length().to_int64(),
+    cd_start,
+    cd_size,
+    any_zip64,
+    self.comment.to_bytes(),
+  )
+  zsw_drain(self)?
+  self.finished = true
+  Ok(self.offset)
 }
