@@ -167,7 +167,7 @@ Verified directly with `pionc check --json` using `scope(world, fn(s : Scope) ->
 sh scripts/verify.sh packages/zstd
 ```
 
-`49` tests: RFC 8878 golden vectors, DoS limits, encoder round trips and workspace reuse, official `zstd` frames (`-3 --check`, `-19 --check`, `-1` from stdin) decoded under every split from one byte at a time to whole, exact `whole` frame boundaries, `chunk_limit` backpressure, per-call and total output limits, window limits before allocation, truncated / corrupt / dictionary streams, frame infos, streaming encoder round trips at every level through both decoders, `flush` decodability, window reach, bounded memory over long streams, randomized writes / flushes / splits / chunk limits, Huffman literal sections with deep codes, and random corruption / truncation of official and Pion frames through both decoders, declared content sizes near 2^64, raw-block fallback keeping the sequence tables, Huffman room bounds, the buffered-input limit, and 64-bit total output limits (negative and `0L` bounds, exact budget and one byte over across frames, declared sizes past 2 GiB refused on the header, a 2,202,009,600-byte RLE stream decoded to the byte, and `with_limits_max_output` keeping window, frame and input limits), and for the high levels: every level `0..=19` with and without checksum, raw fallback of incompressible input, dense three-byte matches, Treeless literal sections with a raw block in between (through both decoders), `compress_with_window_log` bounds / headers / determinism across levels, windows and an epoch rollover, a match 20 MiB back found with `window_log = 25` one-shot and streaming (decoded with a 32 MiB window limit and refused under the default one), and streaming memory at every high level, the 64-bit frame size bound for 1 KiB blocks and the workspace size accounting.
+`50` tests: RFC 8878 golden vectors, DoS limits, encoder round trips and workspace reuse, official `zstd` frames (`-3 --check`, `-19 --check`, `-1` from stdin) decoded under every split from one byte at a time to whole, exact `whole` frame boundaries, `chunk_limit` backpressure, per-call and total output limits, window limits before allocation, truncated / corrupt / dictionary streams, frame infos, streaming encoder round trips at every level through both decoders, `flush` decodability, window reach, bounded memory over long streams, randomized writes / flushes / splits / chunk limits, Huffman literal sections with deep codes, and random corruption / truncation of official and Pion frames through both decoders, declared content sizes near 2^64, raw-block fallback keeping the sequence tables, Huffman room bounds, the buffered-input limit, and 64-bit total output limits (negative and `0L` bounds, exact budget and one byte over across frames, declared sizes past 2 GiB refused on the header, a 2,202,009,600-byte RLE stream decoded to the byte, and `with_limits_max_output` keeping window, frame and input limits), and for the high levels: every level `0..=19` with and without checksum, raw fallback of incompressible input, dense three-byte matches, Treeless literal sections with a raw block in between (through both decoders), `compress_with_window_log` bounds / headers / determinism across levels, windows and an epoch rollover, a match 20 MiB back found with `window_log = 25` one-shot and streaming (decoded with a 32 MiB window limit and refused under the default one), and streaming memory at every high level, the 64-bit frame size bound for 1 KiB blocks, the streaming write bound refused before any state changes, and the workspace size accounting.
 
 The red-team audit (`sh packages/zstd/audit/run_audit.sh`) also compares each frame from a reused compressor byte for byte with its one-shot counterpart before checking the resulting frames with `zstd -t` and `zstd -d` (levels 0–9, checksum off and on).
 
@@ -200,25 +200,33 @@ Verified via `sh packages/zstd/bench/run_bench.sh` across 8 deterministic corpor
   multi-frame: 4
 ```
 
+`run_bench.sh` checks Pion levels `0..=19` through `zstd -d` and `ruzstd`, and official `zstd`
+`-1` / `-3` / `-9` / `-19` frames through Pion; it does not run `zstd -t`. A separate all-level
+check for `v0.3.0` ran `zstd -t` and `zstd -d` (SHA-256 against the input) on every Pion frame of the
+8 corpora at levels `0..=19`, one-shot with checksum and streaming with `window_log = 25`
+(320 / 320), and on the 51.11 MiB ELF frames below.
+
 ## `v0.3.0`: high levels and 32 MiB windows
 
 ### Interleaved head-to-head on the 1 MiB bench corpora
 
 `bench_compare.py --warmup 1 --rounds 5`, strictly interleaved, one compression of the 1 MiB corpus
-per process (`pion_bench compress <level>` against `zstd -q -c --single-thread -<level>`, both
-writing to `/dev/null`, so the compared stdout is empty and identical; the compressed frames differ
-by design and are checked separately: every level of both directions passes `zstd -t` / `zstd -d`
-and `ruzstd` in `bench/run_bench.sh`). Shared 16-core Linux x86_64 host, load average 13–17.
+per process: `pion_bench compress <level> <in> 1 -` and `zstd -q -c --single-thread -<level> <in>`
+both write their real frame to stdout, and `--stdout-normalizer 'zstd -q -d -c'` decompresses every
+timed sample outside the measurement, checked with `--expect-sha256` against the corpus
+(`web_1m.bin` `c4c350d8ca243cc9c8391a1e20e3d591fc300f6e866d1d7a5393bce39976ea59`,
+`binlog_1m.bin` `f0b0155a375469cec19af2a77730c4dcc51d7b5d16fd747ed7c173cd0190b43a`; every round
+of both implementations matched). Shared 16-core Linux x86_64 host, load average 6–11.
 
 | Workload | Pion median | Pion min | Pion P95 | Pion RSS | `zstd` median | `zstd` min | `zstd` P95 | `zstd` RSS | Pion / `zstd` | Size Pion / `zstd` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Web L12 | 22.28 ms (47.1 MB/s) | 20.82 ms | 27.27 ms | 15.04 MiB | 23.62 ms (44.4 MB/s) | 20.73 ms | 24.17 ms | 14.95 MiB | **1.06x** | 71,083 / 65,065 B |
-| Web L15 | 138.24 ms (7.6 MB/s) | 125.22 ms | 140.43 ms | 26.99 MiB | 37.71 ms (27.8 MB/s) | 35.77 ms | 45.12 ms | 20.84 MiB | **0.27x** | 66,359 / 64,162 B |
-| Binary log L12 | 55.93 ms (18.8 MB/s) | 51.86 ms | 58.24 ms | 15.47 MiB | 35.49 ms (29.6 MB/s) | 33.44 ms | 40.82 ms | 14.94 MiB | **0.63x** | 237,795 / 231,983 B |
-| Binary log L15 | 168.09 ms (6.2 MB/s) | 142.92 ms | 183.66 ms | 27.48 MiB | 71.10 ms (14.7 MB/s) | 60.04 ms | 101.67 ms | 21.00 MiB | **0.42x** | 228,512 / 231,762 B |
+| Web L12 | 32.60 ms (32.2 MB/s) | 27.02 ms | 48.86 ms | 14.99 MiB | 39.12 ms (26.8 MB/s) | 26.63 ms | 42.79 ms | 14.71 MiB | **1.20x** | 71,083 / 65,065 B |
+| Web L15 | 171.76 ms (6.1 MB/s) | 162.62 ms | 222.96 ms | 27.07 MiB | 49.73 ms (21.1 MB/s) | 42.55 ms | 55.54 ms | 21.04 MiB | **0.29x** | 66,359 / 64,162 B |
+| Binary log L12 | 88.09 ms (11.9 MB/s) | 83.01 ms | 105.52 ms | 15.57 MiB | 51.14 ms (20.5 MB/s) | 43.59 ms | 78.47 ms | 14.93 MiB | **0.58x** | 237,795 / 231,983 B |
+| Binary log L15 | 202.03 ms (5.2 MB/s) | 176.62 ms | 233.29 ms | 27.38 MiB | 99.27 ms (10.6 MB/s) | 91.66 ms | 109.27 ms | 21.05 MiB | **0.49x** | 228,512 / 231,762 B |
 
 Times include process start-up (about 1 ms for either). L12 keeps up with `zstd -12` on Web text
-but produces 9.2% more; L15 is 2.4–3.7x slower than `zstd -15`.
+but produces 9.2% more; L15 is 2.0–3.5x slower than `zstd -15`.
 
 ### Large-file observation: 51.11 MiB ELF corpus (single runs)
 
