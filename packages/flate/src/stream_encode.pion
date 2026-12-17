@@ -1,40 +1,606 @@
-///| Streaming RFC 1951 encoder (Red-phase stub).
+///| Streaming RFC 1951 raw DEFLATE encoder with a 32 KiB sliding window that
+///| reaches back across writes, flushes, and blocks.
+///|
+///| Input is copied into a fixed 64 KiB window (`[0..32768)` history plus the
+///| bytes not yet coded). Coding runs only when the window is full or on
+///| `flush`/`finish`, so the stream does not depend on how input is split.
+///| A full window is coded up to a 262-byte look-ahead, then slides by
+///| 32 KiB and rebases the hash chains. Memory stays bounded by the window.
+
+///| Window capacity: 32 KiB of history plus up to 32 KiB of new input.
+let se_window : Int = 65536
+
+///| Slide distance and DEFLATE history size.
+let se_half : Int = 32768
+
+///| Look-ahead kept by a regular write: a lazy match at `pos + 1` may read 258 bytes.
+let se_lookahead : Int = 262
+
+///| Largest stored block payload; level 0 buffers one block.
+let se_stored_max : Int = 65535
+
+///| Per-level search parameters (index = level), matching `deflate_compress`.
+let se_max_chain : ImmArray[Int] = [0, 4, 8, 16, 16, 32, 64, 128, 256, 512]
+
+let se_good_len : ImmArray[Int] = [0, 4, 4, 4, 4, 8, 8, 8, 32, 32]
+
+let se_max_lazy : ImmArray[Int] = [0, 0, 0, 0, 4, 16, 16, 32, 64, 128]
+
+let se_nice_len : ImmArray[Int] = [0, 8, 16, 32, 32, 64, 128, 128, 258, 258]
+
+let se_max_ins : ImmArray[Int] = [0, 4, 8, 16, 16, 32, 64, 128, 258, 258]
+
+let se_skip_shift : ImmArray[Int] = [0, 5, 6, 6, 7, 7, 7, 0, 0, 0]
+
+let se_skip_max : ImmArray[Int] = [0, 64, 32, 32, 16, 16, 16, 1, 1, 1]
+
+///| Incremental raw DEFLATE encoder. `write` returns the complete bytes coded so far,
+///| `flush` makes everything written decodable (zlib `Z_SYNC_FLUSH`), and `finish`
+///| ends the stream with a final block.
 pub struct DeflateStreamEncoder {
   priv level : Int
-  priv mut total_in_ : Int64
-  priv mut total_out_ : Int64
+  priv cfg : Int
+  priv lazy_cfg : Int
+  priv max_lazy : Int
+  priv max_ins : Int
+  priv skip_shift : Int
+  priv skip_max : Int
+  // Bit writer, token buffers, block histograms, and Huffman scratch.
+  priv ctx : DeflateContext
+  // `window[block_start..pos)` is tokenized but not yet emitted, `[pos..end)` not yet coded.
+  priv window : Bytes
+  // Hash heads and chains hold 1-based window positions; 0 is empty.
+  priv head : FixedArray[Int]
+  priv prev : FixedArray[Int]
+  priv mut end : Int
+  priv mut pos : Int
+  priv mut block_start : Int
+  priv mut tok_cnt : Int
+  priv mut match_cnt : Int
+  priv mut miss_count : Int
+  priv mut consec_stored : Int
+  priv mut pending_len : Int
+  priv mut pending_dist : Int
+  priv mut at_start : Bool
+  priv mut read : Int64
+  priv mut written : Int64
   priv mut finished : Bool
 }
 
-pub fn DeflateStreamEncoder::new(level : Int) -> Result[DeflateStreamEncoder, FlateError] {
-  Ok(DeflateStreamEncoder::{ level: level, total_in_: 0L, total_out_: 0L, finished: false })
+///| Drain the complete bytes staged in `bw`, keeping the partial bit buffer.
+fn bw_take_bytes(bw : BitWriter) -> Bytes {
+  bw_flush_chunk(bw)
+  if bw.chunks.length() == 0 {
+    return Bytes::new(0)
+  }
+  let out = concat_bytes_chunks(bw.chunks)
+  bw.chunks.clear()
+  out
 }
 
+///| Index `[start, min(stop, n - 2))` with 1-based positions.
+fn se_insert_range(
+  data : Bytes, n : Int, head : FixedArray[Int], prev : FixedArray[Int],
+  start : Int, stop : Int,
+) -> Unit {
+  let end = if stop < n - 2 { stop } else { n - 2 }
+  let mut i = start
+  while i <= end - 4 && i <= n - 8 {
+    let word = data.read_u64_be(i)
+    let h0 = ((((word >> 40).to_int() & 0xFFFFFF) * 506832829) >> 17) & 32767
+    prev[i & 32767] = head[h0]
+    head[h0] = i + 1
+    let h1 = ((((word >> 32).to_int() & 0xFFFFFF) * 506832829) >> 17) & 32767
+    prev[(i + 1) & 32767] = head[h1]
+    head[h1] = i + 2
+    let h2 = ((((word >> 24).to_int() & 0xFFFFFF) * 506832829) >> 17) & 32767
+    prev[(i + 2) & 32767] = head[h2]
+    head[h2] = i + 3
+    let h3 = ((((word >> 16).to_int() & 0xFFFFFF) * 506832829) >> 17) & 32767
+    prev[(i + 3) & 32767] = head[h3]
+    head[h3] = i + 4
+    i = i + 4
+  }
+  while i < end {
+    let h = lz77_hash3(data, i)
+    prev[i & 32767] = head[h]
+    head[h] = i + 1
+    i = i + 1
+  }
+}
+
+///| `lz77_find_match` over the valid window prefix `data[0..n)` with 1-based chains.
+fn se_find_match(
+  data : Bytes,
+  n : Int,
+  pos : Int,
+  start_cand : Int,
+  prev : FixedArray[Int],
+  cfg : Int,
+  prev_best_len : Int,
+) -> Int {
+  let max_len = if n - pos < 258 { n - pos } else { 258 }
+  if max_len < 3 || prev_best_len >= max_len {
+    return 0
+  }
+  let max_chain = cfg & 1023
+  let nice_len = (cfg >> 10) & 1023
+  let good_len = cfg >> 20
+  let min_pos = if pos > 32768 { pos - 32768 } else { 0 }
+  let mut best_len = prev_best_len
+  let mut best_dist = 0
+  let mut steps = if best_len >= good_len { max_chain >> 2 } else { max_chain }
+  if steps <= 0 {
+    steps = 1
+  }
+  let prefix = data.read_u16_le(pos)
+  let b2 = data[pos + 2]
+  let mut end_pair = data.read_u16_le(pos + best_len - 1)
+  let mut cand = start_cand
+  while cand >= min_pos && steps > 0 {
+    if data.read_u16_le(cand + best_len - 1) == end_pair &&
+    data.read_u16_le(cand) == prefix &&
+    data[cand + 2] == b2 {
+      let mlen = lz77_extend(data, cand, pos, max_len)
+      if mlen > best_len {
+        best_len = mlen
+        best_dist = pos - cand
+        if best_len >= nice_len || best_len == max_len {
+          break
+        }
+        end_pair = data.read_u16_le(pos + best_len - 1)
+        if best_len >= good_len && steps > (max_chain >> 2) {
+          steps = max_chain >> 2
+        }
+      }
+    }
+    let next_cand = prev[cand & 32767] - 1
+    if next_cand >= cand {
+      break
+    }
+    cand = next_cand
+    steps = steps - 1
+  }
+  if best_dist == 0 {
+    return 0
+  }
+  (best_len << 16) | best_dist
+}
+
+///| Create a streaming raw DEFLATE encoder at `level` (0..9).
+pub fn DeflateStreamEncoder::new(level : Int) -> Result[DeflateStreamEncoder, FlateError] {
+  if level < 0 || level > 9 {
+    return Err(FlateError::InvalidLevel(level))
+  }
+  let ctx = DeflateContext::new()
+  let empty : FixedArray[Int] = FixedArray::make(0, 0)
+  let hashed = level > 0
+  bw_reset(ctx.bw, if hashed { 65536 } else { 512 })
+  if hashed {
+    ensure_deflate_common(ctx)
+    reset_block_freqs(ctx.lit_freqs, ctx.dist_freqs)
+  }
+  let chain = se_max_chain[level]
+  let tail = (se_good_len[level] << 20) | (se_nice_len[level] << 10)
+  Ok(DeflateStreamEncoder::{
+    level: level,
+    cfg: tail | chain,
+    lazy_cfg: tail | (chain >> 1),
+    max_lazy: se_max_lazy[level],
+    max_ins: se_max_ins[level],
+    skip_shift: se_skip_shift[level],
+    skip_max: se_skip_max[level],
+    ctx: ctx,
+    window: Bytes::new(se_window),
+    head: if hashed { FixedArray::make(32768, 0) } else { empty },
+    prev: if hashed { FixedArray::make(32768, 0) } else { empty },
+    end: 0,
+    pos: 0,
+    block_start: 0,
+    tok_cnt: 0,
+    match_cnt: 0,
+    miss_count: 0,
+    consec_stored: 0,
+    pending_len: 0,
+    pending_dist: 0,
+    at_start: true,
+    read: 0L,
+    written: 0L,
+    finished: false,
+  })
+}
+
+///| Emit the buffered tokens as one block and start the next at `pos`.
+fn DeflateStreamEncoder::flush_block(self : DeflateStreamEncoder, is_final : Bool) -> Unit {
+  if self.tok_cnt > 0 {
+    let ctx = self.ctx
+    let was_stored = flush_lz77_block(
+      ctx, ctx.bw, self.window, self.block_start, self.pos - self.block_start,
+      ctx.tok_lit_len, ctx.tok_dist, self.tok_cnt, self.match_cnt,
+      ctx.lit_freqs, ctx.dist_freqs, is_final,
+    )
+    self.consec_stored = if was_stored { self.consec_stored + 1 } else { 0 }
+    self.tok_cnt = 0
+    self.match_cnt = 0
+    reset_block_freqs(ctx.lit_freqs, ctx.dist_freqs)
+  }
+  self.block_start = self.pos
+}
+
+///| Tokenize `window[pos..end)`, keeping `se_lookahead` bytes unless `drain`.
+///| Mirrors `deflate_lazy` (and `deflate_greedy` when `max_lazy == 0`); blocks
+///| flushed here are never final.
+fn DeflateStreamEncoder::process(self : DeflateStreamEncoder, drain : Bool) -> Unit {
+  let n = self.end
+  let limit = if drain { n } else { n - se_lookahead }
+  let mut pos = self.pos
+  if pos >= limit {
+    return
+  }
+  let data = self.window
+  let ctx = self.ctx
+  let bw = ctx.bw
+  let head = self.head
+  let prev = self.prev
+  let cfg = self.cfg
+  let lazy_cfg = self.lazy_cfg
+  let max_lazy = self.max_lazy
+  let max_ins_limit = self.max_ins
+  let skip_shift = self.skip_shift
+  let skip_max = self.skip_max
+  let max_tokens = 32768
+  let tok_lit_len = ctx.tok_lit_len
+  let tok_dist = ctx.tok_dist
+  let lit_freqs = ctx.lit_freqs
+  let dist_freqs = ctx.dist_freqs
+  let ltc = len_to_code
+  let d_small = dist_to_code_small
+  let d_hi = dist_to_code_hi
+
+  let mut tok_cnt = self.tok_cnt
+  let mut match_cnt = self.match_cnt
+  let mut block_start = self.block_start
+  let mut miss_count = self.miss_count
+  let mut consec_stored = self.consec_stored
+  let mut pending_len = self.pending_len
+  let mut pending_dist = self.pending_dist
+  let mut at_start = self.at_start
+
+  while pos < limit {
+    if tok_cnt == 0 && pending_len == 0 && n - pos >= 8192 {
+      if consec_stored > 0 || (at_start && n - pos >= 16384) {
+        let probe_len = if consec_stored >= 2 { 1024 } else { 2048 }
+        if is_incompressible_probe(ctx, data, pos, probe_len) {
+          let chunk = if n - pos > 65535 { 65535 } else { n - pos }
+          emit_stored_blocks(bw, data, pos, chunk, false)
+          pos = pos + chunk
+          block_start = pos
+          consec_stored = consec_stored + 1
+          at_start = false
+          continue
+        }
+        consec_stored = 0
+      }
+    }
+    at_start = false
+
+    let mut match_len = 0
+    let mut match_dist = 0
+
+    if pending_len >= 3 {
+      match_len = pending_len
+      match_dist = pending_dist
+      pending_len = 0
+      pending_dist = 0
+    } else if pos + 2 < n {
+      let h = lz77_hash3(data, pos)
+      let cand = head[h]
+      prev[pos & 32767] = cand
+      head[h] = pos + 1
+      if cand > 0 {
+        let packed = se_find_match(data, n, pos, cand - 1, prev, cfg, 2)
+        if packed != 0 {
+          match_len = packed >> 16
+          match_dist = packed & 65535
+        }
+      }
+    }
+
+    let mut lazy_inserted = false
+    if match_len >= 3 && match_len < max_lazy && pos + 3 < n {
+      let h2 = lz77_hash3(data, pos + 1)
+      let cand2 = head[h2]
+      prev[(pos + 1) & 32767] = cand2
+      head[h2] = pos + 2
+      lazy_inserted = true
+      if cand2 > 0 {
+        let packed2 = se_find_match(data, n, pos + 1, cand2 - 1, prev, lazy_cfg, match_len)
+        if packed2 != 0 {
+          let b = data[pos].to_int()
+          tok_lit_len[tok_cnt] = b
+          tok_dist[tok_cnt] = 0
+          tok_cnt = tok_cnt + 1
+          lit_freqs[b] = lit_freqs[b] + 1
+          pos = pos + 1
+          pending_len = packed2 >> 16
+          pending_dist = packed2 & 65535
+          miss_count = 0
+          if tok_cnt == max_tokens {
+            let was_stored = flush_lz77_block(
+              ctx, bw, data, block_start, pos - block_start, tok_lit_len, tok_dist,
+              tok_cnt, match_cnt, lit_freqs, dist_freqs, false,
+            )
+            consec_stored = if was_stored { consec_stored + 1 } else { 0 }
+            tok_cnt = 0
+            match_cnt = 0
+            block_start = pos
+            reset_block_freqs(lit_freqs, dist_freqs)
+          }
+          continue
+        }
+      }
+    }
+
+    if match_len >= 3 {
+      miss_count = 0
+      tok_lit_len[tok_cnt] = match_len
+      tok_dist[tok_cnt] = match_dist
+      tok_cnt = tok_cnt + 1
+      match_cnt = match_cnt + 1
+      let lsym = 257 + ltc[match_len]
+      lit_freqs[lsym] = lit_freqs[lsym] + 1
+      let dcode = if match_dist <= 512 { d_small[match_dist] } else { d_hi[(match_dist - 1) >> 7] }
+      dist_freqs[dcode] = dist_freqs[dcode] + 1
+
+      let max_ins = if match_len > max_ins_limit { max_ins_limit } else { match_len }
+      let step = if lazy_inserted { 2 } else { 1 }
+      se_insert_range(data, n, head, prev, pos + step, pos + max_ins)
+      if match_len > max_ins_limit {
+        let tail = pos + match_len - 1
+        if tail + 2 < n {
+          let hp = lz77_hash3(data, tail)
+          prev[tail & 32767] = head[hp]
+          head[hp] = tail + 1
+        }
+      }
+      pos = pos + match_len
+    } else {
+      let b = data[pos].to_int()
+      tok_lit_len[tok_cnt] = b
+      tok_dist[tok_cnt] = 0
+      tok_cnt = tok_cnt + 1
+      lit_freqs[b] = lit_freqs[b] + 1
+      pos = pos + 1
+      miss_count = miss_count + 1
+
+      if skip_shift > 0 && miss_count >= (1 << skip_shift) && tok_cnt < max_tokens {
+        let mut skip = miss_count >> skip_shift
+        if skip > skip_max {
+          skip = skip_max
+        }
+        let room = max_tokens - tok_cnt
+        if skip > room {
+          skip = room
+        }
+        if skip > n - pos {
+          skip = n - pos
+        }
+        let mut s = 0
+        while s < skip {
+          let sb = data[pos].to_int()
+          tok_lit_len[tok_cnt] = sb
+          tok_dist[tok_cnt] = 0
+          tok_cnt = tok_cnt + 1
+          lit_freqs[sb] = lit_freqs[sb] + 1
+          pos = pos + 1
+          s = s + 1
+        }
+        miss_count = miss_count + skip
+      }
+    }
+
+    if tok_cnt == max_tokens {
+      let was_stored = flush_lz77_block(
+        ctx, bw, data, block_start, pos - block_start, tok_lit_len, tok_dist,
+        tok_cnt, match_cnt, lit_freqs, dist_freqs, false,
+      )
+      consec_stored = if was_stored { consec_stored + 1 } else { 0 }
+      tok_cnt = 0
+      match_cnt = 0
+      block_start = pos
+      reset_block_freqs(lit_freqs, dist_freqs)
+    }
+  }
+
+  self.pos = pos
+  self.tok_cnt = tok_cnt
+  self.match_cnt = match_cnt
+  self.block_start = block_start
+  self.miss_count = miss_count
+  self.consec_stored = consec_stored
+  self.pending_len = pending_len
+  self.pending_dist = pending_dist
+  self.at_start = at_start
+}
+
+///| zlib `slide_hash`: `v > 32768 ? v - 32768 : 0` on 1-based positions (`v <= 65536`).
+///| Two 4-byte slots per 64-bit word: `v + 32767` carries into bit 16 exactly when
+///| `v > 32768`, giving a lane mask; masked lanes cannot borrow across.
+fn se_rebase(t : FixedArray[Int]) -> Unit {
+  if t.length() != 32768 { panic("hash table size") }
+  // Unchecked slot access; the length is verified above.
+  let p = fixed_array_data_ptr(t)
+  let mut off = 0L
+  while off < 131072L {
+    let x = ptr_read_i64(p, off)
+    let y = ptr_read_i64(p, off + 8L)
+    let mx = (((x + 0x00007FFF00007FFFL) >> 16) & 0x0000000100000001L) * 0xFFFFFFFFL
+    let my = (((y + 0x00007FFF00007FFFL) >> 16) & 0x0000000100000001L) * 0xFFFFFFFFL
+    ptr_write_i64(p, off, (x & mx) - (0x0000800000008000L & mx))
+    ptr_write_i64(p, off + 8L, (y & my) - (0x0000800000008000L & my))
+    off = off + 16L
+  }
+}
+
+///| Drop the oldest 32 KiB. A block that starts there is emitted first, so a
+///| Stored fallback always reads bytes still in the window.
+fn DeflateStreamEncoder::slide(self : DeflateStreamEncoder) -> Unit {
+  if self.block_start < se_half {
+    self.flush_block(false)
+  }
+  let keep = self.end - se_half
+  self.window.blit_to(self.window, se_half, 0, keep)
+  self.end = keep
+  self.pos = self.pos - se_half
+  self.block_start = self.block_start - se_half
+  se_rebase(self.head)
+  se_rebase(self.prev)
+}
+
+///| Return and count the complete output bytes produced so far.
+fn DeflateStreamEncoder::take(self : DeflateStreamEncoder) -> Bytes {
+  let out = bw_take_bytes(self.ctx.bw)
+  self.written = self.written + out.length().to_int64()
+  out
+}
+
+///| Compress `data`, returning the complete bytes produced so far (possibly empty).
 pub fn DeflateStreamEncoder::write(self : DeflateStreamEncoder, data : Bytes) -> Result[Bytes, FlateError] {
   self.write_slice(data, 0, data.length())
 }
 
-pub fn DeflateStreamEncoder::write_slice(self : DeflateStreamEncoder, data : Bytes, start : Int, end : Int) -> Result[Bytes, FlateError] {
-  let _ = data
-  let _ = start
-  let _ = end
-  Err(FlateError::UnsupportedFeature("todo"))
+///| Compress the half-open range `data[start..end)`. Large inputs are fed through the
+///| fixed window in bounded steps.
+pub fn DeflateStreamEncoder::write_slice(
+  self : DeflateStreamEncoder,
+  data : Bytes,
+  start : Int,
+  end : Int,
+) -> Result[Bytes, FlateError] {
+  if self.finished {
+    return Err(FlateError::InvalidHeader("stream encoder already finished"))
+  }
+  if start < 0 || start > end || end > data.length() {
+    return Err(FlateError::InvalidHeader("invalid DEFLATE slice"))
+  }
+  self.read = self.read + (end - start).to_int64()
+  let window = self.window
+  let mut i = start
+  if self.level == 0 {
+    while i < end {
+      // Emit a full block only once more input arrives, so `finish` can mark it final.
+      if self.end == se_stored_max {
+        emit_stored_blocks(self.ctx.bw, window, 0, se_stored_max, false)
+        self.end = 0
+      }
+      let room = se_stored_max - self.end
+      let take = if end - i < room { end - i } else { room }
+      data.blit_to(window, i, self.end, take)
+      self.end = self.end + take
+      i = i + take
+    }
+  } else {
+    while i < end {
+      if self.end == se_window {
+        self.process(false)
+        self.slide()
+      }
+      let room = se_window - self.end
+      let take = if end - i < room { end - i } else { room }
+      data.blit_to(window, i, self.end, take)
+      self.end = self.end + take
+      i = i + take
+    }
+  }
+  Ok(self.take())
 }
 
+///| Sync flush (zlib `Z_SYNC_FLUSH`): code all buffered input into non-final blocks, then
+///| append an empty stored block so the output so far ends on a byte boundary and decodes
+///| completely. History is kept for later writes.
 pub fn DeflateStreamEncoder::flush(self : DeflateStreamEncoder) -> Result[Bytes, FlateError] {
-  Err(FlateError::UnsupportedFeature("todo"))
+  if self.finished {
+    return Err(FlateError::InvalidHeader("stream encoder already finished"))
+  }
+  let bw = self.ctx.bw
+  if self.level == 0 {
+    if self.end > 0 {
+      emit_stored_blocks(bw, self.window, 0, self.end, false)
+      self.end = 0
+    }
+  } else {
+    self.process(true)
+    self.flush_block(false)
+  }
+  emit_stored_blocks(bw, self.window, 0, 0, false)
+  Ok(self.take())
 }
 
+///| Code all remaining input and end the stream with a final block. An empty
+///| remainder becomes an empty final block. Later calls fail.
 pub fn DeflateStreamEncoder::finish(self : DeflateStreamEncoder) -> Result[Bytes, FlateError] {
-  Err(FlateError::UnsupportedFeature("todo"))
+  if self.finished {
+    return Err(FlateError::InvalidHeader("stream encoder already finished"))
+  }
+  let bw = self.ctx.bw
+  if self.level == 0 {
+    emit_stored_blocks(bw, self.window, 0, self.end, true)
+    self.end = 0
+  } else {
+    self.process(true)
+    if self.tok_cnt > 0 {
+      self.flush_block(true)
+    } else {
+      // Empty fixed-Huffman final block: BFINAL=1, BTYPE=01, end-of-block code 0000000.
+      bw_write_bits(bw, 3, 3)
+      bw_write_bits(bw, 0, 7)
+    }
+  }
+  bw_align_byte(bw)
+  self.finished = true
+  Ok(self.take())
 }
 
-pub fn DeflateStreamEncoder::reset(self : DeflateStreamEncoder) -> Unit { () }
+///| Start a new stream at the same level, reusing the window, tables, and buffers.
+pub fn DeflateStreamEncoder::reset(self : DeflateStreamEncoder) -> Unit {
+  self.end = 0
+  self.pos = 0
+  self.block_start = 0
+  self.tok_cnt = 0
+  self.match_cnt = 0
+  self.miss_count = 0
+  self.consec_stored = 0
+  self.pending_len = 0
+  self.pending_dist = 0
+  self.at_start = true
+  self.read = 0L
+  self.written = 0L
+  self.finished = false
+  self.head.fill(0)
+  self.prev.fill(0)
+  let ctx = self.ctx
+  bw_reset(ctx.bw, ctx.bw.cap)
+  if self.level > 0 {
+    reset_block_freqs(ctx.lit_freqs, ctx.dist_freqs)
+  }
+}
 
-pub fn DeflateStreamEncoder::total_in(self : DeflateStreamEncoder) -> Int64 { self.total_in_ }
+///| Input bytes accepted so far.
+pub fn DeflateStreamEncoder::total_in(self : DeflateStreamEncoder) -> Int64 { self.read }
 
-pub fn DeflateStreamEncoder::total_out(self : DeflateStreamEncoder) -> Int64 { self.total_out_ }
+///| Output bytes returned so far.
+pub fn DeflateStreamEncoder::total_out(self : DeflateStreamEncoder) -> Int64 { self.written }
 
+///| Whether `finish` has completed.
 pub fn DeflateStreamEncoder::is_finished(self : DeflateStreamEncoder) -> Bool { self.finished }
 
-pub fn DeflateStreamEncoder::retained_bytes(self : DeflateStreamEncoder) -> Int { 0 }
+///| Input bytes accepted but not yet emitted, plus bit-writer bytes not yet returned.
+///| Bounded by the 64 KiB window plus a few bits.
+pub fn DeflateStreamEncoder::retained_bytes(self : DeflateStreamEncoder) -> Int {
+  let bw = self.ctx.bw
+  let mut staged = bw.len + ((bw.bitcnt + 7) >> 3)
+  for c in bw.chunks {
+    staged = staged + c.length()
+  }
+  (self.end - self.block_start) + staged
+}

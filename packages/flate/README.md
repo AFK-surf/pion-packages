@@ -28,6 +28,39 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no C/FFI bindin
   - **IEEE CRC-32**: Single flat `4096`-entry (`16 × 256`) `FixedArray[UInt]` Slice-by-16 lookup table (zero multi-table pointer spills) — `crc32`, `crc32_update`, `crc32_update_slice`, and streaming `Crc32`.
   - **Adler-32**: `NMAX = 5552` deferred modulo with 128-byte groups accumulated in four 16-bit lanes and an 8-byte scalar tail — `adler32`, `adler32_update`, `adler32_update_slice`, and streaming `Adler32`.
 
+## Streaming encode in 0.1.13
+
+`DeflateStreamEncoder::new(level)` and `GzipStreamEncoder::new(level)` (or
+`GzipStreamEncoder::with_header(level, header)`) compress input as it is
+written, with no `World`. Each `write(data)` or `write_slice(data, start, end)`
+returns the complete output bytes produced so far, which may be empty.
+
+- `flush()` is a sync flush (zlib `Z_SYNC_FLUSH`). It codes all buffered
+  input into non-final blocks and appends an empty stored block
+  (`00 00 FF FF`). Everything returned so far then decodes in full with any
+  stream decoder. History is kept, so later writes still match earlier data.
+- `finish()` writes the final block. Gzip also appends the CRC-32 and ISIZE
+  (input length modulo 2^32). After `finish`, every call returns
+  `InvalidHeader`. `reset()` starts a new raw stream at the same level and
+  reuses the window, tables and buffers.
+- Levels 1..9 run hash-chain LZ77 over a fixed 64 KiB window: 32 KiB of
+  history plus up to 32 KiB of new input. A full window is coded up to a
+  262-byte look-ahead, then slides by 32 KiB and rebases the hash chains.
+  Matches reach across writes, flushes and blocks. Coding starts only when
+  the window fills or on `flush`/`finish`, so the output does not depend on
+  how the input is split. Level 0 emits stored blocks of up to 65,535 bytes.
+- `with_header` checks the header when it is called, using the same
+  ISO-8859-1, NUL and `FEXTRA <= 65535` checks as
+  `gzip_compress_with_header`. The header bytes are identical to that
+  function's. They are sent before the first output.
+- `total_in()` and `total_out()` use Int64. `retained_bytes()` counts input
+  accepted but not yet emitted plus staged output bytes. It stays at most
+  64 KiB plus a few bits. The standalone `large_stream` check streams
+  2,202,009,600 bytes of raw DEFLATE (`encode-raw`) and a single
+  4,296,015,872-byte gzip member (`encode-gzip`). Each output piece goes
+  straight to a stream decoder, which checks CRC-32 and the wrapped ISIZE.
+  Peak RSS stays under 9 MB.
+
 ## Streaming decode in 0.1.12
 
 Use `DeflateStreamDecoder::new()` for raw DEFLATE or `GzipStreamDecoder::new()`
@@ -106,11 +139,11 @@ returned length separately when the frame specifies one.
 
 ## Output Limits & Memory Model
 
-All compression and decompression entry points are **one-shot (`Bytes -> Bytes`)**:
+The one-shot compression and decompression entry points (`Bytes -> Bytes`) behave as follows:
 
 - **Default limit**: `deflate_decompress`, `zlib_decompress`, and `gzip_decompress` enforce `default_max_output_bytes = 268435456` (**256 MiB**). Exceeding the limit returns `Err(FlateError::OutputLimitExceeded(_))` before writing or growing past the cap.
 - **Custom or unlimited**: Pass any positive byte limit to `*_with_limit` / `gzip_decompress_full` / `zlib_decompress_with_dict` (recommended for untrusted inputs, e.g. 1–16 MiB). Pass **`0`** to **disable the output limit** (for trusted large `.gz`/`.zlib`/DEFLATE payloads up to Pion's `Int` container limit).
-- **One-shot memory boundary**: Because there is currently no incremental/streaming `Inflater`/`Deflater` state machine, peak RSS scales as `O(input + output)` (up to ~1.5× `max_output_bytes` during the final geometric buffer growth on a zip bomb, e.g., ~394 MiB RSS at the default 256 MiB cap vs ~6 MiB RSS with a 1 MiB cap). Set an explicit small `max_output_bytes` whenever decoding untrusted data.
+- **One-shot memory boundary**: The one-shot functions hold the whole input and output, so peak RSS scales as `O(input + output)` (up to ~1.5× `max_output_bytes` during the final geometric buffer growth on a zip bomb, e.g., ~394 MiB RSS at the default 256 MiB cap vs ~6 MiB RSS with a 1 MiB cap). Set an explicit small `max_output_bytes` whenever decoding untrusted data. Use the stream encoders and decoders for bounded memory.
 
 ## Quick Start
 
