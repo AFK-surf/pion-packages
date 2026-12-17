@@ -17,6 +17,7 @@ Pure Pion implementation of **Zstandard (RFC 8878)** compression and decompressi
   - `whole` / `at_frame_boundary()` report exactly when the input taken so far ends at the end of a frame with all of its output returned; a call that takes no input, produces nothing and ends no frame leaves the mark as it was. `finish()` fails on an empty stream, a cut frame or undrained output.
   - Only the frame window is kept as history (at most two windows plus one block, or the frame itself when its size is declared), so long streams decode in constant memory.
   - Per-call `max_output`, and with `with_limits` a total output limit, a frame-count limit, a buffered-input limit and the per-frame window limit, checked on the frame header **before** any window buffer is allocated.
+  - 64-bit total output limits past the 2 GiB - 1 that `ZstdLimits.max_output_bytes : Int` holds: `with_max_output(Int64)` (other limits as `new()`) and `with_limits_max_output(limits, Int64)` (window, frame and buffered-input limits from `limits`). A declared `Frame_Content_Size` over what is left is refused on the frame header; `0L` allows no output; a negative bound is `LimitExceeded`.
   - `take_frame_infos()` lists completed frames (compressed size, content size, checksum present, skippable) for frame-by-frame verification of multi-frame streams.
 - **Pure Pion RFC 8878 Compressor** (one-shot `compress*`, reusable `ZstdCompressor`, streaming `ZstdStreamEncoder`):
   - Levels `0..=9` after zstd's strategies: `0` = store/RLE, `1..=2` = fast (one hash table), `3..=4` = double fast (8-byte and 5-byte tables), `5` = greedy, `6..=7` = lazy and `8..=9` = lazy2 hash chains; repeat-offset matching and immediate repeat runs.
@@ -81,6 +82,8 @@ pub struct ZstdFrameInfo {
 }
 pub fn ZstdStreamDecoder::new() -> ZstdStreamDecoder  // 8 MiB window limit, no total limits
 pub fn ZstdStreamDecoder::with_limits(limits : ZstdLimits) -> Result[ZstdStreamDecoder, ZstdError]
+pub fn ZstdStreamDecoder::with_max_output(max_output_bytes : Int64) -> Result[ZstdStreamDecoder, ZstdError]
+pub fn ZstdStreamDecoder::with_limits_max_output(limits : ZstdLimits, max_output_bytes : Int64) -> Result[ZstdStreamDecoder, ZstdError]
 pub fn ZstdStreamDecoder::decode(self : ZstdStreamDecoder, input : Bytes, max_output : Int, chunk_limit : Int) -> Result[ZstdDecodeOutput, ZstdError]
 pub fn ZstdStreamDecoder::at_frame_boundary(self : ZstdStreamDecoder) -> Bool
 pub fn ZstdStreamDecoder::finish(self : ZstdStreamDecoder) -> Result[Unit, ZstdError]
@@ -157,7 +160,7 @@ Verified directly with `pionc check --json` using `scope(world, fn(s : Scope) ->
 sh scripts/verify.sh packages/zstd
 ```
 
-`34` tests: RFC 8878 golden vectors, DoS limits, encoder round trips and workspace reuse, official `zstd` frames (`-3 --check`, `-19 --check`, `-1` from stdin) decoded under every split from one byte at a time to whole, exact `whole` frame boundaries, `chunk_limit` backpressure, per-call and total output limits, window limits before allocation, truncated / corrupt / dictionary streams, frame infos, streaming encoder round trips at every level through both decoders, `flush` decodability, window reach, bounded memory over long streams, randomized writes / flushes / splits / chunk limits, Huffman literal sections with deep codes, and random corruption / truncation of official and Pion frames through both decoders, declared content sizes near 2^64, raw-block fallback keeping the sequence tables, Huffman room bounds, and the buffered-input limit.
+`40` tests: RFC 8878 golden vectors, DoS limits, encoder round trips and workspace reuse, official `zstd` frames (`-3 --check`, `-19 --check`, `-1` from stdin) decoded under every split from one byte at a time to whole, exact `whole` frame boundaries, `chunk_limit` backpressure, per-call and total output limits, window limits before allocation, truncated / corrupt / dictionary streams, frame infos, streaming encoder round trips at every level through both decoders, `flush` decodability, window reach, bounded memory over long streams, randomized writes / flushes / splits / chunk limits, Huffman literal sections with deep codes, and random corruption / truncation of official and Pion frames through both decoders, declared content sizes near 2^64, raw-block fallback keeping the sequence tables, Huffman room bounds, the buffered-input limit, and 64-bit total output limits (negative and `0L` bounds, exact budget and one byte over across frames, declared sizes past 2 GiB refused on the header, a 2,202,009,600-byte RLE stream decoded to the byte, and `with_limits_max_output` keeping window, frame and input limits).
 
 The red-team audit (`sh packages/zstd/audit/run_audit.sh`) also compares each frame from a reused compressor byte for byte with its one-shot counterpart before checking the resulting frames with `zstd -t` and `zstd -d` (levels 0–9, checksum off and on).
 
