@@ -21,8 +21,22 @@ Designed with a **Sans-IO** architecture: no `World` dependency, `Send`-safe pub
   - Store (Method 0) and Deflate (Method 8, configurable compression levels `0..9`).
   - Automatic UTF-8 flag (bit 11) for non-ASCII filenames/comments, MS-DOS timestamps, file & archive comments, directories (`add_dir`), and POSIX symlinks (`add_symlink`).
   - Automatic **ZIP64** headers (`0x0001` Extra Field + ZIP64 EOCD + Locator) when entry count reaches `>= 0xFFFF` or when `WriteOptions.force_zip64` is enabled.
-- **In-Memory Size Limit (2 GiB Ceiling)**:
-  - Because `ZipReader` and `ZipWriter` operate on in-memory `Bytes` buffers whose length and indices are signed 32-bit `Int`, single archives and single entries are capped at **`2 GiB - 1` (`2,147,483,647` bytes)**. Archives or entries `>= 2 GiB` cannot be represented in memory and return `ZipError::LimitExceeded`; streaming I/O for multi-gigabyte archives is outside the current Sans-IO `Bytes` buffer API.
+- **Streaming Random-Access Reader (`ZipStreamReader`, since 0.2.0)**:
+  - Opens archives of any size (> 4 GiB ZIP64, > 2 GiB entries) through a caller-supplied `read_at(offset : Int64, len : Int) -> Result[Bytes, String]` callback, with no `World` dependency: a file, an HTTP range client, a blob store or an in-memory buffer can all back it.
+  - `open` reads only the EOCD window (at most `min(total_size, 65557)` bytes), the 20-byte ZIP64 locator and 56-byte ZIP64 EOCD record, the Central Directory (refused past the `2^31 - 17` byte single-`Bytes` limit) and, for the overlap check, each entry's 30-byte Local File Header. It applies the same EOCD/ZIP64/SFX/Central Directory rules, SipHash-1-3 name index and open-time `Limits` checks as `ZipReader` (like `ZipReader::open_with_limits`, `max_total_size` is not enforced at open, so a large archive can be opened to read one small entry).
+  - `read_entry_stream` / `read_entry_stream_with_limits` / `open_by_name_stream` validate the LFH (signature, method, CRC/size agreement, byte-exact name) and Data Descriptor (12/16 or 20/24 bytes), then hand the payload to `write_chunk` in chunks of at most 64 KiB, with an incremental CRC-32. Neither the archive nor an entry is ever held in memory as a whole. DEFLATE runs through `flate::DeflateStreamDecoder` capped at `min(uncompressed_size, max_entry_size, compressed_size × max_compression_ratio)`, so a forged Central Directory size stops the stream as soon as the cap is passed. Trailing bytes after the DEFLATE end-of-stream inside the declared compressed size are rejected.
+  - The callback may return short reads (it is called again for the rest), over-reads (truncated) or an error. A `read_at` or `write_chunk` error comes back as `ZipError::IoError(msg)`; an empty read is `Truncated`.
+  - `read_entry` collects a small entry into one `Bytes` and refuses entries declared larger than the `2^31 - 17` byte single-`Bytes` limit before reading any payload.
+  - `Limits::streaming()` raises `max_entry_size` and `max_total_size` to 1 TiB and keeps the default entry count, compression ratio, duplicate and overlap guards.
+  - Measured on a virtual 4,702,178,066-byte ZIP64 archive whose entries start at offset 4,700,000,000: `open` issues 2 reads totalling 65,587 bytes, and streaming a 2,202,009,600-byte DEFLATE entry reads 2,177,759 bytes, takes 0.35 s and peaks at 1.8 MB RSS (release build, x86-64 Linux).
+
+```pion
+let src = zip::ZipStreamReader::open_with_limits(file_size, fn(off : Int64, len : Int) -> Result[Bytes, String] {
+  read_file_range(off, len) // any random-access source
+}, zip::Limits::streaming())
+```
+- **In-Memory Size Limit for `ZipReader` / `ZipWriter` (2 GiB Ceiling)**:
+  - Because `ZipReader` and `ZipWriter` operate on in-memory `Bytes` buffers whose length and indices are signed 32-bit `Int`, single archives and single entries are capped at **`2 GiB - 1` (`2,147,483,647` bytes)**. Archives or entries `>= 2 GiB` cannot be represented in memory and return `ZipError::LimitExceeded`; use `ZipStreamReader` to read them.
 - **Day-1 Security Defenses**:
   - **Zip-Slip & Path Sanitizer (`clean_extract_path`)**: Rejects `..` traversal (`/` and `\`), absolute paths, control characters (`0x00..0x1F`, `0x7F`), Windows drive letters & NTFS Alternate Data Streams (`:`), trailing `.` or space on any segment, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, superscript `COM¹`..`COM³` / `LPT¹`..`LPT³`, `CONIN$`, `CONOUT$`, case-insensitive with optional extension/trailing spaces).
   - **Zip Bomb Protection (`Limits`)**: Configurable `max_entries`, `max_entry_size`, `max_total_size`, and `max_compression_ratio`. Enforces strict byte caps inside `flate::deflate_decompress_with_limit`—including against lying headers claiming `uncompressed_size == 0`—so malicious streams terminate without OOM.
@@ -47,7 +61,7 @@ let archive = match w.finish() {
   }
 }
 
-// Read and verify entries safely
+// Read and verify entries safely (in memory)
 match zip::ZipReader::open(archive) {
   Ok(r) => {
     match r.open_by_name("dir/中文.txt") {
@@ -67,7 +81,7 @@ match zip::ZipReader::open(archive) {
 
 ## Verification
 
-- **Compliance & Security Suite**: `pionc test --json packages/zip` — **35 / 35 passing** (15/15 `zip` tests + 20/20 dependency `flate` tests), covering APPNOTE 6.3.10, Python `zipfile` & Go `archive/zip` embedded interop vectors, Data Descriptors with and without signature, ZIP64, CRC-32 mismatch, Zip-Slip, Zip Bombs (honest & lying headers), overlaps, duplicates, SFX `baseOffset`, trailing bytes, LFH/CD filename checks, MS-DOS timestamp clamping, and every prefix truncation.
+- **Compliance & Security Suite**: `pionc test --json packages/zip` — **27 / 27 `zip` tests passing** in debug and `--release` (10 of them for `ZipStreamReader`: differential checks against `ZipReader` on every vector with 1/3/7/511-byte short reads and over-reads, Python `zipfile` vectors, I/O error propagation, bombs (including lying headers at 0 and 64 KiB caps) and corruption, ZIP64 data descriptors, a small-`max_entries` Central Directory bound, and a virtual > 4 GiB ZIP64 archive with a 2.2 GB entry), covering APPNOTE 6.3.10, Python `zipfile` & Go `archive/zip` embedded interop vectors, Data Descriptors with and without signature, ZIP64, CRC-32 mismatch, Zip-Slip, Zip Bombs (honest & lying headers), overlaps, duplicates, SFX `baseOffset`, trailing bytes, LFH/CD filename checks, MS-DOS timestamp clamping, and every prefix truncation.
 - **Red-Team Audit Suite (`packages/zip/audit`)**:
   - `pionc test --json packages/zip/audit`: **18 / 18 passing** (12/12 `redteam_*` + 6/6 `control_*`).
   - `sh packages/zip/audit/run_audit.sh all`: **0 crashes** across 62 crafted differential vectors and 12,000 mutation-fuzz cases (6,000 clean + 6,000 including crash seeds), **100% byte-identical** stdout across all 4 build modes (Native/Wasm32 × debug/release), and **0.09 s** on 65,536 adversarial HashDoS colliding names (linear, matching 0.10 s control).
@@ -98,6 +112,17 @@ _SHA-256 verified identical across all implementations and rounds: `df6e3ff7b792
 | `pion` | 51.997 | 46.998 | 59.155 | 453.22 | 6.23 MiB | 0.83x |
 | `go_zip` | 43.306 | 42.174 | 43.810 | 544.18 | 15.42 MiB | 1.00x (baseline) |
 | `rust_zip` | 29.660 | 29.248 | 30.896 | 794.55 | 4.75 MiB | 1.46x |
+
+`ZipStreamReader` (0.2.0) on the same workload, re-measured on Linux x86-64 with `bench_compare.py --warmup 1 --rounds 7` (Go 1.24.4, same machine, interleaved; `pion_bench stream` prints the same stdout as `read`, SHA-256 `df6e3ff7…` identical across all four):
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs `go_zip`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pion` `ZipReader` 0.1.3 | 15.168 | 14.299 | 16.248 | 1553.74 | 4.53 MiB | 3.38x |
+| `pion` `ZipReader` 0.2.0 | 15.299 | 14.979 | 18.914 | 1540.39 | 4.53 MiB | 3.35x |
+| `pion` `ZipStreamReader` 0.2.0 | 17.999 | 15.201 | 24.165 | 1309.33 | 4.27 MiB | 2.85x |
+| `go_zip` (`zip.NewReader` over `bytes.Reader`) | 51.268 | 42.918 | 58.834 | 459.67 | 19.06 MiB | 1.00x (baseline) |
+
+The streaming reader is 18% slower than the in-memory `ZipReader` at the median on this corpus (extra copies through `read_at` and 64 KiB chunking) and uses slightly less memory.
 
 ### 2. Deflate L6 Pack & Write (200 mixed JSON/log/source files, 23,566,337 B uncompressed)
 

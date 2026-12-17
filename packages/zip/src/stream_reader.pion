@@ -1,0 +1,756 @@
+///| Random-access streaming ZIP reader (`ZipStreamReader`) over a caller-supplied
+///| `read_at(offset, len)` callback: never materializes the whole archive or a whole entry.
+///| Reads only the EOCD tail (<= 65557 bytes), the ZIP64 locator/record, the Central Directory
+///| and each entry's Local File Header on demand, then inflates Store/DEFLATE payloads in
+///| 64 KiB chunks through `flate::DeflateStreamDecoder` with incremental CRC-32.
+///| Pure Pion, no `World`; all offsets and sizes are 64-bit (> 4 GiB ZIP64 archives and entries).
+
+import "flate"
+
+///| Payload read / output chunk size (64 KiB).
+let stream_chunk : Int = 65536
+
+///| Largest length a single runtime `Bytes` can hold (`2^31 - 17`, Pion `SPEC.md` `Bytes` limit).
+let stream_max_bytes : Int64 = 2147483631L
+
+///| Largest Central Directory record: 46-byte header + 3 × 65535-byte variable fields.
+let stream_max_cd_record : Int64 = 196651L
+
+///| Size of the EOCD search window: 22-byte EOCD + 65535-byte maximum comment.
+let stream_tail_max : Int64 = 65557L
+
+///| Streaming random-access ZIP archive reader.
+pub struct ZipStreamReader {
+  total_size : Int64
+  read_at : (Int64, Int) -> Result[Bytes, String]
+  entries : Array[ZipEntry]
+  name_index : NameIndex
+  comment : String
+  is_zip64 : Bool
+  limits : Limits
+  cd_offset : Int64
+}
+
+///| Read exactly `len` bytes at `off`: bounds-checked against `total`, loops over short reads,
+///| truncates over-reads, maps an empty read to `Truncated` and a callback error to `IoError`.
+fn stream_read_exact(
+  read_at : (Int64, Int) -> Result[Bytes, String],
+  total : Int64,
+  off : Int64,
+  len : Int,
+) -> Result[Bytes, ZipError] {
+  if len < 0 || !in_range64(off, len.to_int64(), total) {
+    return Err(
+      ZipError::Truncated(
+        "read of " + len.to_string() + " bytes at offset " + off.to_string() + " past archive end",
+      ),
+    )
+  }
+  if len == 0 {
+    return Ok(Bytes::new(0))
+  }
+  let first = match read_at(off, len) {
+    Ok(b) => b
+    Err(msg) => return Err(ZipError::IoError(msg))
+  }
+  let n0 = first.length()
+  if n0 == len {
+    return Ok(first)
+  }
+  if n0 > len {
+    return Ok(first.slice(0, len))
+  }
+  if n0 == 0 {
+    return Err(ZipError::Truncated("read_at returned no data at offset " + off.to_string()))
+  }
+  let out = Bytes::new(len)
+  first.blit_to(out, 0, 0, n0)
+  let mut filled = n0
+  while filled < len {
+    let want = len - filled
+    let at = off + filled.to_int64()
+    let got = match read_at(at, want) {
+      Ok(b) => b
+      Err(msg) => return Err(ZipError::IoError(msg))
+    }
+    let n = got.length()
+    if n == 0 {
+      return Err(ZipError::Truncated("read_at returned no data at offset " + at.to_string()))
+    }
+    let k = if n > want { want } else { n }
+    got.blit_to(out, 0, filled, k)
+    filled = filled + k
+  }
+  Ok(out)
+}
+
+///| Cached EOCD tail window plus the random-access source, for small header reads.
+struct StreamSource {
+  read_at : (Int64, Int) -> Result[Bytes, String]
+  total : Int64
+  tail : Bytes
+  tail_base : Int64
+}
+
+///| Read `len` bytes at absolute `off`, served from the cached tail when fully inside it.
+fn StreamSource::peek(self : StreamSource, off : Int64, len : Int) -> Result[Bytes, ZipError] {
+  let tail_len = self.tail.length().to_int64()
+  if off >= self.tail_base && len >= 0 && in_range64(off - self.tail_base, len.to_int64(), tail_len) {
+    let s = (off - self.tail_base).to_int()
+    return Ok(self.tail.slice(s, s + len))
+  }
+  stream_read_exact(self.read_at, self.total, off, len)
+}
+
+///|
+fn StreamSource::peek_u32(self : StreamSource, off : Int64) -> Result[UInt, ZipError] {
+  let b = self.peek(off, 4)?
+  Ok(read_u32_le(b, 0))
+}
+
+///| Streaming counterpart of `is_plausible_eocd` (absolute offsets, on-demand reads).
+fn stream_plausible_eocd(src : StreamSource, pos : Int) -> Result[Bool, ZipError] {
+  let t = src.tail
+  let disk_num = read_u16_le(t, pos + 4)
+  let cd_disk = read_u16_le(t, pos + 6)
+  let n_ent = read_u16_le(t, pos + 10)
+  let cd_sz = read_u32_le(t, pos + 12)
+  let cd_off = read_u32_le(t, pos + 16)
+  let pos64 = src.tail_base + pos.to_int64()
+  let has_sentinel = disk_num == 0xFFFFU ||
+  cd_disk == 0xFFFFU ||
+  n_ent == 0xFFFFU ||
+  cd_sz == 0xFFFFFFFFU ||
+  cd_off == 0xFFFFFFFFU
+  if has_sentinel {
+    if pos64 < 20L {
+      return Ok(false)
+    }
+    return Ok(src.peek_u32(pos64 - 20L)? == sig_zip64_locator)
+  }
+  let cd_sz64 = cd_sz.to_int64() & 0xFFFFFFFFL
+  let cd_off64 = cd_off.to_int64() & 0xFFFFFFFFL
+  if cd_sz64 == 0L && n_ent == 0U {
+    return Ok(true)
+  }
+  if cd_sz64 >= 4L && cd_sz64 <= pos64 {
+    if in_range64(cd_off64, cd_sz64, pos64) && src.peek_u32(cd_off64)? == sig_central_dir {
+      return Ok(true)
+    }
+    let sfx_cd_off = pos64 - cd_sz64
+    if cd_off64 <= sfx_cd_off && src.peek_u32(sfx_cd_off)? == sig_central_dir {
+      return Ok(true)
+    }
+  }
+  Ok(false)
+}
+
+///| Streaming counterpart of `find_eocd`: position of the EOCD inside the cached tail.
+fn stream_find_eocd(src : StreamSource) -> Result[Int, ZipError] {
+  let t = src.tail
+  let n = t.length()
+  let min_pos = if n > 22 + 65535 { n - 22 - 65535 } else { 0 }
+  let mut pos = n - 22
+  let mut fallback = -1
+  while pos >= min_pos {
+    if t[pos].to_int() == 0x50 && read_u32_le(t, pos) == sig_eocd {
+      let comment_len = read_u16_le(t, pos + 20).to_int()
+      if pos + 22 + comment_len <= n {
+        if fallback < 0 {
+          fallback = pos
+        }
+        if stream_plausible_eocd(src, pos)? {
+          return Ok(pos)
+        }
+      }
+    }
+    pos = pos - 1
+  }
+  if fallback >= 0 {
+    return Ok(fallback)
+  }
+  Err(ZipError::InvalidArchive("end of central directory signature not found"))
+}
+
+///| Open a streaming ZIP reader with default hardened security limits.
+pub fn ZipStreamReader::open(
+  total_size : Int64,
+  read_at : (Int64, Int) -> Result[Bytes, String],
+) -> Result[ZipStreamReader, ZipError] {
+  ZipStreamReader::open_with_limits(total_size, read_at, Limits::default())
+}
+
+///| Open a streaming ZIP reader with explicit security limits. Reads only the EOCD tail,
+///| ZIP64 records, Central Directory and (for overlap checks) each Local File Header.
+pub fn ZipStreamReader::open_with_limits(
+  total_size : Int64,
+  read_at : (Int64, Int) -> Result[Bytes, String],
+  limits : Limits,
+) -> Result[ZipStreamReader, ZipError] {
+  if total_size < 0L {
+    return Err(ZipError::InvalidArgument("negative archive size"))
+  }
+  if total_size < 22L {
+    return Err(ZipError::Truncated("archive smaller than 22-byte EOCD"))
+  }
+  let tail_len = if total_size < stream_tail_max { total_size } else { stream_tail_max }
+  let tail_base = total_size - tail_len
+  let tail = stream_read_exact(read_at, total_size, tail_base, tail_len.to_int())?
+  let src = StreamSource::{ read_at, total: total_size, tail, tail_base }
+  let eocd_pos = stream_find_eocd(src)?
+  let eocd_abs = tail_base + eocd_pos.to_int64()
+  let disk_num = read_u16_le(tail, eocd_pos + 4)
+  let cd_disk = read_u16_le(tail, eocd_pos + 6)
+  let mut total_entries = read_u16_le(tail, eocd_pos + 10).to_int64()
+  let mut cd_size = read_u32_le(tail, eocd_pos + 12).to_int64() & 0xFFFFFFFFL
+  let mut cd_offset = read_u32_le(tail, eocd_pos + 16).to_int64() & 0xFFFFFFFFL
+  let comment_len = read_u16_le(tail, eocd_pos + 20).to_int()
+  let comment = if comment_len > 0 {
+    tail.slice(eocd_pos + 22, eocd_pos + 22 + comment_len).to_string()
+  } else {
+    ""
+  }
+
+  let has_sentinel = disk_num == 0xFFFFU ||
+  cd_disk == 0xFFFFU ||
+  total_entries == 0xFFFFL ||
+  cd_size == 0xFFFFFFFFL ||
+  cd_offset == 0xFFFFFFFFL
+
+  let mut archive_is_zip64 = false
+  let mut eocd_is_zip64 = false
+  let mut eocd_start = eocd_abs
+
+  // ZIP64 EOCD Locator immediately before EOCD (APPNOTE §4.4.1.4), same rules as `ZipReader`.
+  let loc_sig = if eocd_abs >= 20L { src.peek_u32(eocd_abs - 20L)? } else { 0U }
+  if loc_sig == sig_zip64_locator {
+    let loc_pos = eocd_abs - 20L
+    let loc = src.peek(loc_pos, 20)?
+    let z64_disk = read_u32_le(loc, 4)
+    let z64_eocd_off = read_i64_le(loc, 8)
+    let total_disks = read_u32_le(loc, 16)
+    if !in_range64(z64_eocd_off, 56L, loc_pos) {
+      if has_sentinel {
+        return Err(ZipError::InvalidArchive("ZIP64 EOCD offset out of bounds"))
+      }
+      if disk_num != 0U || cd_disk != 0U {
+        return Err(ZipError::UnsupportedFeature("multi-disk archives are not supported"))
+      }
+    } else {
+      let z = src.peek(z64_eocd_off, 56)?
+      if read_u32_le(z, 0) != sig_zip64_eocd {
+        if has_sentinel {
+          return Err(ZipError::InvalidArchive("bad ZIP64 EOCD signature"))
+        }
+        if disk_num != 0U || cd_disk != 0U {
+          return Err(ZipError::UnsupportedFeature("multi-disk archives are not supported"))
+        }
+      } else {
+        if z64_disk != 0U || total_disks > 1U {
+          return Err(ZipError::UnsupportedFeature("multi-disk ZIP64 archives are not supported"))
+        }
+        let rec_size = read_i64_le(z, 4)
+        if rec_size < 44L || !in_range64(z64_eocd_off + 12L, rec_size, loc_pos) {
+          return Err(ZipError::InvalidArchive("invalid ZIP64 EOCD record size"))
+        }
+        if read_u32_le(z, 16) != 0U || read_u32_le(z, 20) != 0U {
+          return Err(ZipError::UnsupportedFeature("multi-disk ZIP64 archives are not supported"))
+        }
+        let z_total_entries = read_i64_le(z, 32)
+        let z_cd_size = read_i64_le(z, 40)
+        let z_cd_offset = read_i64_le(z, 48)
+        if z_total_entries < 0L ||
+        z_total_entries > 0x7FFFFFFFL ||
+        z_cd_size < 0L ||
+        z_cd_offset < 0L {
+          return Err(ZipError::InvalidArchive("ZIP64 EOCD count, size, or offset out of range"))
+        }
+        if total_entries != 0xFFFFL && z_total_entries != total_entries {
+          return Err(ZipError::InvalidArchive("ZIP64 EOCD entry count disagrees with 32-bit EOCD"))
+        }
+        if cd_size != 0xFFFFFFFFL && z_cd_size != cd_size {
+          return Err(ZipError::InvalidArchive("ZIP64 EOCD size disagrees with 32-bit EOCD"))
+        }
+        if cd_offset != 0xFFFFFFFFL && z_cd_offset != cd_offset {
+          return Err(ZipError::InvalidArchive("ZIP64 EOCD offset disagrees with 32-bit EOCD"))
+        }
+        total_entries = z_total_entries
+        cd_size = z_cd_size
+        cd_offset = z_cd_offset
+        eocd_start = z64_eocd_off
+        archive_is_zip64 = true
+        eocd_is_zip64 = true
+      }
+    }
+  } else {
+    if has_sentinel {
+      return Err(ZipError::InvalidArchive("EOCD has ZIP64 sentinel without ZIP64 locator"))
+    }
+    if disk_num != 0U || cd_disk != 0U {
+      return Err(ZipError::UnsupportedFeature("multi-disk archives are not supported"))
+    }
+  }
+
+  if total_entries < 0L ||
+  total_entries > 0x7FFFFFFFL ||
+  cd_size < 0L ||
+  cd_offset < 0L ||
+  eocd_start < 0L ||
+  eocd_start > total_size {
+    return Err(ZipError::InvalidArchive("invalid central directory count, size, or offset"))
+  }
+  if !in_range64(cd_offset, cd_size, eocd_start) {
+    return Err(ZipError::Truncated("central directory extends past EOCD"))
+  }
+
+  // Prepended SFX stub / `zip1 || zip2` via Go-style `baseOffset`.
+  let mut base_offset : Int64 = 0L
+  if cd_size >= 4L && src.peek_u32(cd_offset)? != sig_central_dir {
+    let cand_cd_off = eocd_start - cd_size
+    let cand_base = cand_cd_off - cd_offset
+    if cand_base > 0L &&
+    in_range64(cand_cd_off, cd_size, eocd_start) &&
+    src.peek_u32(cand_cd_off)? == sig_central_dir {
+      base_offset = cand_base
+      cd_offset = cand_cd_off
+    }
+  }
+
+  if eocd_is_zip64 && limits.max_entries > 0 && total_entries > limits.max_entries.to_int64() {
+    return Err(
+      ZipError::LimitExceeded(
+        "entry count " +
+        total_entries.to_string() +
+        " exceeds max_entries " +
+        limits.max_entries.to_string(),
+      ),
+    )
+  }
+  // The Central Directory is held in one `Bytes`: refuse it past the runtime `Bytes` limit.
+  if cd_size > stream_max_bytes {
+    return Err(ZipError::LimitExceeded("central directory exceeds the single-Bytes limit"))
+  }
+
+  // One Central Directory record is at most 46 + 3 * 65535 = 196651 bytes: with a small
+  // `max_entries`, refuse an oversized `cd_size` before allocating and reading it.
+  if limits.max_entries > 0 &&
+  limits.max_entries.to_int64() <= stream_max_bytes / stream_max_cd_record &&
+  cd_size > limits.max_entries.to_int64() * stream_max_cd_record {
+    return Err(ZipError::LimitExceeded("central directory size exceeds max_entries bound"))
+  }
+  let cd = src.peek(cd_offset, cd_size.to_int())?
+  let max_possible_by_size = (cd_size / 46L).to_int()
+  let est_entries = if eocd_is_zip64 && total_entries.to_int() < max_possible_by_size {
+    total_entries.to_int()
+  } else {
+    max_possible_by_size
+  }
+  let (k0, k1) = derive_index_keys(tail, cd_offset, cd_size, eocd_pos)
+  let entries : Array[ZipEntry] = []
+  let name_index = NameIndex::with_capacity(k0, k1, est_entries)
+  if parse_cd_entries(cd, 0, cd.length(), cd_offset, base_offset, limits, entries, name_index)? {
+    archive_is_zip64 = true
+  }
+
+  if eocd_is_zip64 {
+    if entries.length().to_int64() != total_entries {
+      return Err(ZipError::InvalidArchive("central directory entry count mismatch"))
+    }
+  } else if (entries.length() & 0xFFFF).to_int64() != total_entries {
+    return Err(ZipError::InvalidArchive("central directory entry count mismatch"))
+  }
+
+  if limits.reject_overlaps {
+    stream_check_no_overlaps(src, entries, cd_offset)?
+  }
+
+  Ok(
+    ZipStreamReader::{
+      total_size,
+      read_at,
+      entries,
+      name_index,
+      comment,
+      is_zip64: archive_is_zip64,
+      limits,
+      cd_offset,
+    },
+  )
+}
+
+///| Streaming counterpart of `check_no_overlaps`: reads each 30-byte Local File Header.
+fn stream_check_no_overlaps(
+  src : StreamSource,
+  entries : Array[ZipEntry],
+  cd_offset : Int64,
+) -> Result[Unit, ZipError] {
+  let n = entries.length()
+  if n <= 1 {
+    return Ok(())
+  }
+  let starts : FixedArray[Int64] = FixedArray::make(n, 0L)
+  let ends : FixedArray[Int64] = FixedArray::make(n, 0L)
+  let mut sorted = true
+  let mut i = 0
+  while i < n {
+    let e = entries[i]
+    let lh = e.local_header_offset
+    if !in_range64(lh, 30L, cd_offset) {
+      return Err(ZipError::Truncated("local header offset out of bounds"))
+    }
+    let h = src.peek(lh, 30)?
+    if read_u32_le(h, 0) != sig_local_file_header {
+      return Err(ZipError::InvalidArchive("bad local file header signature"))
+    }
+    let hdr_len = 30L + read_u16_le(h, 26).to_int64() + read_u16_le(h, 28).to_int64()
+    if !in_range64(lh, hdr_len, cd_offset) {
+      return Err(ZipError::Truncated("entry local header extends past central directory"))
+    }
+    let data_start = lh + hdr_len
+    if !in_range64(data_start, e.compressed_size, cd_offset) {
+      return Err(ZipError::Truncated("entry payload extends past central directory"))
+    }
+    starts[i] = lh
+    ends[i] = data_start + e.compressed_size
+    if i > 0 && lh < starts[i - 1] {
+      sorted = false
+    }
+    i = i + 1
+  }
+  check_ranges_disjoint(entries, starts, ends, sorted)
+}
+
+///| Number of entries in the archive.
+pub fn ZipStreamReader::len(self : ZipStreamReader) -> Int {
+  self.entries.length()
+}
+
+///| Returns true if the archive has no entries.
+pub fn ZipStreamReader::is_empty(self : ZipStreamReader) -> Bool {
+  self.entries.length() == 0
+}
+
+///| Archive-level comment from EOCD.
+pub fn ZipStreamReader::comment(self : ZipStreamReader) -> String {
+  self.comment
+}
+
+///| Returns true if the archive uses ZIP64 EOCD or any ZIP64 entry.
+pub fn ZipStreamReader::is_zip64(self : ZipStreamReader) -> Bool {
+  self.is_zip64
+}
+
+///| Total archive size passed to `open`.
+pub fn ZipStreamReader::total_size(self : ZipStreamReader) -> Int64 {
+  self.total_size
+}
+
+///| All Central Directory entries in archive order.
+pub fn ZipStreamReader::entries(self : ZipStreamReader) -> Array[ZipEntry] {
+  self.entries
+}
+
+///| Return the entry metadata at `index`, if in bounds.
+pub fn ZipStreamReader::entry_at(self : ZipStreamReader, index : Int) -> Option[ZipEntry] {
+  if index < 0 || index >= self.entries.length() {
+    Option::None
+  } else {
+    Option::Some(self.entries[index])
+  }
+}
+
+///| Look up an entry index by exact name in O(1) time.
+pub fn ZipStreamReader::find_index(self : ZipStreamReader, name : String) -> Option[Int] {
+  ni_get(self.name_index, self.entries, name)
+}
+
+///| Stream, decompress and CRC-32 verify the entry at `index` using reader limits.
+///| Returns the number of bytes passed to `write_chunk` (chunks of at most 64 KiB).
+pub fn ZipStreamReader::read_entry_stream(
+  self : ZipStreamReader,
+  index : Int,
+  write_chunk : (Bytes) -> Result[Unit, String],
+) -> Result[Int64, ZipError] {
+  self.read_entry_stream_with_limits(index, self.limits, write_chunk)
+}
+
+///| Stream the entry with exact `name` (O(1) lookup) using reader limits.
+pub fn ZipStreamReader::open_by_name_stream(
+  self : ZipStreamReader,
+  name : String,
+  write_chunk : (Bytes) -> Result[Unit, String],
+) -> Result[Int64, ZipError] {
+  match ni_get(self.name_index, self.entries, name) {
+    Some(idx) => self.read_entry_stream_with_limits(idx, self.limits, write_chunk)
+    None => Err(ZipError::EntryNotFound(name))
+  }
+}
+
+///| Read a whole (small) entry into one `Bytes` using reader limits; refuses entries whose
+///| declared size exceeds `max_entry_size` or the single-`Bytes` limit (`2^31 - 17`) before reading.
+pub fn ZipStreamReader::read_entry(self : ZipStreamReader, index : Int) -> Result[Bytes, ZipError] {
+  match self.entry_at(index) {
+    Some(e) =>
+    if e.uncompressed_size > stream_max_bytes {
+      return Err(ZipError::LimitExceeded("entry exceeds the single-Bytes limit"))
+    }
+    None => return Err(ZipError::EntryNotFound("index " + index.to_string()))
+  }
+  let chunks : Array[Bytes] = []
+  let _ = self.read_entry_stream_with_limits(
+    index,
+    self.limits,
+    fn(b : Bytes) -> Result[Unit, String] {
+      chunks.push(b)
+      Ok(())
+    },
+  )?
+  Ok(concat_bytes_chunks(chunks))
+}
+
+///| Pass one output chunk to the sink, mapping a sink error to `IoError`.
+fn stream_emit(
+  write_chunk : (Bytes) -> Result[Unit, String],
+  b : Bytes,
+) -> Result[Unit, ZipError] {
+  match write_chunk(b) {
+    Ok(_) => Ok(())
+    Err(msg) => Err(ZipError::IoError(msg))
+  }
+}
+
+///| Stream, decompress and CRC-32 verify the entry at `index` using explicit `limits`.
+///| DEFLATE output is capped at `min(uncompressed_size, max_entry_size, ratio cap)` so a
+///| forged Central Directory cannot make the decoder run past the declared size.
+pub fn ZipStreamReader::read_entry_stream_with_limits(
+  self : ZipStreamReader,
+  index : Int,
+  limits : Limits,
+  write_chunk : (Bytes) -> Result[Unit, String],
+) -> Result[Int64, ZipError] {
+  if index < 0 || index >= self.entries.length() {
+    return Err(ZipError::EntryNotFound("index " + index.to_string()))
+  }
+  let entry = self.entries[index]
+  if (entry.flags & flag_encrypted) != 0U {
+    return Err(ZipError::UnsupportedFeature("encrypted entries are not supported"))
+  }
+  if entry.method != method_store() && entry.method != method_deflate() {
+    return Err(ZipError::UnsupportedMethod(entry.method))
+  }
+  if limits.max_entry_size > 0L && entry.uncompressed_size > limits.max_entry_size {
+    return Err(
+      ZipError::LimitExceeded(
+        "entry " +
+        entry.name +
+        " uncompressed size " +
+        entry.uncompressed_size.to_string() +
+        " exceeds max_entry_size " +
+        limits.max_entry_size.to_string(),
+      ),
+    )
+  }
+  if limits.max_compression_ratio > 0 && entry.uncompressed_size > 1024L {
+    let ratio = limits.max_compression_ratio.to_int64()
+    if entry.compressed_size <= 0L ||
+    (entry.compressed_size <= 0x7FFFFFFFFFFFFFFFL / ratio &&
+      entry.uncompressed_size > entry.compressed_size * ratio) {
+      return Err(
+        ZipError::LimitExceeded("entry " + entry.name + " exceeds max_compression_ratio"),
+      )
+    }
+  }
+
+  // Local File Header, validated against the Central Directory.
+  let bound = self.cd_offset
+  let lh_off = entry.local_header_offset
+  if !in_range64(lh_off, 30L, bound) {
+    return Err(ZipError::Truncated("local file header out of bounds"))
+  }
+  let lfh = stream_read_exact(self.read_at, self.total_size, lh_off, 30)?
+  if read_u32_le(lfh, 0) != sig_local_file_header {
+    return Err(ZipError::InvalidArchive("bad local file header signature"))
+  }
+  let lfh_flags = read_u16_le(lfh, 6)
+  if read_u16_le(lfh, 8) != entry.method {
+    return Err(ZipError::InvalidArchive("LFH compression method disagrees with CD"))
+  }
+  let has_dd = (lfh_flags & flag_data_descriptor) != 0U
+  if !has_dd {
+    let lfh_crc = read_u32_le(lfh, 14)
+    let lfh_comp = read_u32_le(lfh, 18)
+    if lfh_crc != 0U && entry.crc32 != 0U && lfh_crc != entry.crc32 {
+      return Err(ZipError::InvalidArchive("LFH CRC-32 disagrees with CD"))
+    }
+    if lfh_comp != 0xFFFFFFFFU && (lfh_comp.to_int64() & 0xFFFFFFFFL) != entry.compressed_size {
+      return Err(ZipError::InvalidArchive("LFH compressed size disagrees with CD"))
+    }
+  }
+  let name_len = read_u16_le(lfh, 26).to_int()
+  let extra_len = read_u16_le(lfh, 28).to_int()
+  let hdr_len = (30 + name_len + extra_len).to_int64()
+  if !in_range64(lh_off, hdr_len, bound) {
+    return Err(ZipError::Truncated("local file header variable fields out of bounds"))
+  }
+  let data_start64 = lh_off + hdr_len
+  if !in_range64(data_start64, entry.compressed_size, bound) {
+    return Err(ZipError::Truncated("entry compressed data extends past central directory"))
+  }
+  let data_end64 = data_start64 + entry.compressed_size
+  let var = stream_read_exact(self.read_at, self.total_size, lh_off + 30L, name_len + extra_len)?
+  let expected_name = entry.name.to_bytes()
+  if name_len != expected_name.length() {
+    return Err(ZipError::InvalidArchive("LFH filename disagrees with CD"))
+  }
+  let mut ni = 0
+  while ni < name_len {
+    if var[ni] != expected_name[ni] {
+      return Err(ZipError::InvalidArchive("LFH filename disagrees with CD"))
+    }
+    ni = ni + 1
+  }
+
+  // Data Descriptor (bit 3): 8-byte sizes iff the LFH carries a `0x0001` ZIP64 extra field.
+  if has_dd {
+    let dd_is_zip64 = has_zip64_extra(var, name_len, name_len + extra_len)
+    let avail64 = bound - data_end64
+    if avail64 < 12L {
+      return Err(ZipError::Truncated("missing data descriptor"))
+    }
+    let avail = if avail64 < 24L { avail64.to_int() } else { 24 }
+    let dd = stream_read_exact(self.read_at, self.total_size, data_end64, avail)?
+    let has_sig = read_u32_le(dd, 0) == sig_data_descriptor
+    let body_off = if has_sig { 4 } else { 0 }
+    let body_avail = avail - body_off
+    if dd_is_zip64 {
+      if body_avail < 20 {
+        return Err(ZipError::Truncated("truncated ZIP64 data descriptor"))
+      }
+      if read_u32_le(dd, body_off) != entry.crc32 ||
+      read_i64_le(dd, body_off + 4) != entry.compressed_size ||
+      read_i64_le(dd, body_off + 12) != entry.uncompressed_size {
+        return Err(ZipError::InvalidArchive("ZIP64 data descriptor mismatch"))
+      }
+    } else {
+      if body_avail < 12 {
+        return Err(ZipError::Truncated("truncated data descriptor"))
+      }
+      if read_u32_le(dd, body_off) != entry.crc32 ||
+      (read_u32_le(dd, body_off + 4).to_int64() & 0xFFFFFFFFL) != entry.compressed_size ||
+      (read_u32_le(dd, body_off + 8).to_int64() & 0xFFFFFFFFL) != entry.uncompressed_size {
+        return Err(ZipError::InvalidArchive("data descriptor mismatch"))
+      }
+    }
+  }
+
+  let mut crc : UInt = 0U
+  let mut out_total : Int64 = 0L
+  if entry.method == method_store() {
+    if entry.compressed_size != entry.uncompressed_size {
+      return Err(ZipError::InvalidArchive("stored entry compressed_size != uncompressed_size"))
+    }
+    let mut pos = data_start64
+    while pos < data_end64 {
+      let left = data_end64 - pos
+      let n = if left < stream_chunk.to_int64() { left.to_int() } else { stream_chunk }
+      let b = stream_read_exact(self.read_at, self.total_size, pos, n)?
+      crc = flate::crc32_update(crc, b)
+      stream_emit(write_chunk, b)?
+      pos = pos + n.to_int64()
+      out_total = out_total + n.to_int64()
+    }
+  } else {
+    // Strict output cap so lying headers cannot bypass limits.
+    let mut cap64 = entry.uncompressed_size
+    if limits.max_entry_size > 0L && limits.max_entry_size < cap64 {
+      cap64 = limits.max_entry_size
+    }
+    if limits.max_compression_ratio > 0 {
+      let ratio = limits.max_compression_ratio.to_int64()
+      let ratio_cap = if entry.compressed_size <= 0L {
+        1024L
+      } else if entry.compressed_size > 0x7FFFFFFFFFFFFFFFL / ratio {
+        0x7FFFFFFFFFFFFFFFL
+      } else {
+        let rc = entry.compressed_size * ratio
+        if rc < 1024L { 1024L } else { rc }
+      }
+      if ratio_cap < cap64 {
+        cap64 = ratio_cap
+      }
+    }
+    // `with_max_output(0)` means unlimited; a zero cap is enforced per call below instead.
+    let decoder = if cap64 > 0L {
+      match flate::DeflateStreamDecoder::with_max_output(cap64) {
+        Ok(d) => d
+        Err(e) => return Err(ZipError::DecompressError(flate::flate_error_message(e)))
+      }
+    } else {
+      flate::DeflateStreamDecoder::new()
+    }
+    let mut in_pos = data_start64
+    let mut buf = Bytes::new(0)
+    let mut bpos = 0
+    let mut bend = 0
+    let mut finished = false
+    while !finished {
+      if bpos == bend && in_pos < data_end64 {
+        let left = data_end64 - in_pos
+        let n = if left < stream_chunk.to_int64() { left.to_int() } else { stream_chunk }
+        buf = stream_read_exact(self.read_at, self.total_size, in_pos, n)?
+        in_pos = in_pos + n.to_int64()
+        bpos = 0
+        bend = n
+      }
+      let remaining = cap64 - out_total
+      let max_out = if remaining < stream_chunk.to_int64() { remaining.to_int() } else { stream_chunk }
+      let o = match decoder.decode_slice(buf, bpos, bend, max_out, stream_chunk) {
+        Ok(o) => o
+        Err(flate::FlateError::OutputLimitExceeded(_)) =>
+        return Err(
+          ZipError::LimitExceeded(
+            "entry " + entry.name + " decompressed past its " + cap64.to_string() + "-byte cap",
+          ),
+        )
+        Err(e) => return Err(ZipError::DecompressError(flate::flate_error_message(e)))
+      }
+      bpos = bpos + o.consumed
+      let produced = o.data.length()
+      if produced > 0 {
+        crc = flate::crc32_update(crc, o.data)
+        stream_emit(write_chunk, o.data)?
+        out_total = out_total + produced.to_int64()
+      }
+      finished = o.finished
+      if !finished && !o.has_more {
+        if bpos == bend && in_pos == data_end64 {
+          return Err(ZipError::DecompressError("unexpected end of DEFLATE stream"))
+        }
+        if o.consumed == 0 && produced == 0 && bpos < bend {
+          return Err(ZipError::DecompressError("DEFLATE decoder made no progress"))
+        }
+      }
+    }
+    match decoder.finish() {
+      Ok(_) => ()
+      Err(e) => return Err(ZipError::DecompressError(flate::flate_error_message(e)))
+    }
+    if bpos != bend || in_pos != data_end64 {
+      return Err(ZipError::InvalidArchive("trailing bytes after DEFLATE stream in entry payload"))
+    }
+    if out_total != entry.uncompressed_size {
+      return Err(
+        ZipError::DecompressError(
+          "decompressed size " +
+          out_total.to_string() +
+          " != declared " +
+          entry.uncompressed_size.to_string(),
+        ),
+      )
+    }
+  }
+  if crc != entry.crc32 {
+    return Err(ZipError::ChecksumMismatch(entry.crc32, crc))
+  }
+  Ok(out_total)
+}
