@@ -11537,3 +11537,13 @@ Pion `7174faf9` `--release`, Linux x86_64 sandbox (4 vCPU), `scripts/bench_compa
 | Pion `cjk_typeset` | 134.112 | 132.121 | 169.230 | 55,880 | 2.40 MiB | 24.40× |
 
 Stdout SHA-256 `e0c829b341edf88f427da2b09b3155cdc15849f49a6ede22dad442fbd7e737c2` (96,544 B) was identical across both implementations and all rounds. Each layout of a paragraph of about 280 characters takes about 56 µs, including the line-breaking search (look-ahead over at most five candidate ends, each simulated two lines ahead, plus a full greedy chain for comparison). The width-independent `prepare` step runs once per paragraph. The Wasm32 smoke module (`wasm_smoke`) is 148,099 B in debug. Most of it is the linked `unicode_props` / `unicode_linebreak` / `unicode_segment` tables. Native debug and release and Wasm32 debug and release print the same output (SHA-256 `2ca01f50…62f8`).
+
+
+### `dstate_sync` v0.1.0 vs Node.js (`bench/ref.mjs`)
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved via `scripts/bench_compare.py`) | Stdout SHA-256 `968aee8ea6feb147...` verified 100% identical across all rounds.
+
+| Implementation | Workload | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `node_ref` | 5k Causal DotStore merge + live projection | 272.710 | 254.103 | 290.828 | 27270.99 | 87.26 MiB | 1.00x |
+| `pion_native` | 5k Causal DotStore merge + live projection | **198.523** | **194.633** | **201.972** | **19852.27** | **17.52 MiB** | **1.37x** |
