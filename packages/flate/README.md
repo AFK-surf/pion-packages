@@ -28,6 +28,32 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no C/FFI bindin
   - **IEEE CRC-32**: Single flat `4096`-entry (`16 × 256`) `FixedArray[UInt]` Slice-by-16 lookup table (zero multi-table pointer spills) — `crc32`, `crc32_update`, `crc32_update_slice`, and streaming `Crc32`.
   - **Adler-32**: `NMAX = 5552` deferred modulo with 128-byte groups accumulated in four 16-bit lanes and an 8-byte scalar tail — `adler32`, `adler32_update`, `adler32_update_slice`, and streaming `Adler32`.
 
+## Streaming decode in 0.1.12
+
+Use `DeflateStreamDecoder::new()` for raw DEFLATE or `GzipStreamDecoder::new()`
+for concatenated gzip members. Both default to 256 MiB total output.
+`with_max_output(bytes)` accepts an Int64 budget across all members, with
+`0L` for unlimited output. Limit errors report at most 2147483647.
+
+Call `decode(input, max_output, chunk_limit)` with arbitrary input splits.
+`max_output` is a hard per-call budget. A positive `chunk_limit` pauses
+output at that many bytes. Append each returned `data` and drain
+`has_more` with empty input. At EOF call `finish()` to detect truncation.
+Errors persist until reset or replacement.
+
+- Raw DEFLATE consumes only `consumed` bytes. Resubmit the remaining input
+  until `finished`, then pass any suffix to the enclosing format.
+  `decode_slice(input, start, end, max_output, chunk_limit)` takes a checked
+  half-open range. `reset()` reuses the history buffer and lookup tables.
+- Gzip accepts the entire input and buffers any unprocessed suffix. Bound
+  input chunk size and drain before feeding more to bound memory. Each
+  header is limited to 1 MiB. `header()` and `current_header()` return the
+  first and latest parsed headers. `whole` marks a verified member boundary.
+  Treat streamed output as provisional until the trailer validates.
+- `total_in()` and `total_out()` use Int64. `retained_bytes()` counts buffer
+  payloads, excluding object overhead and returned output. The standalone
+  `large_stream` check exercises a 64-bit budget and gzip ISIZE wraparound.
+
 ## Compression and checksums in 0.1.10
 
 Level 1 hashes four bytes at a time and indexes token starts. The writer
