@@ -37,6 +37,7 @@ echo "=== WORKLOAD 1: Multi-File Mixed Text/JSON ZIP Full Decompress + CRC-32 (2
 python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --title "ZIP: Full Decompress + CRC-32 (200 mixed files, 23.6 MB)" \
   --impl "pion=$BIN_DIR/pion_bench read $OUT_DIR/mixed_28mb.zip 1" \
+  --impl "pion_stream=$BIN_DIR/pion_bench stream $OUT_DIR/mixed_28mb.zip 1" \
   --impl "go_zip=$BIN_DIR/go_bench read $OUT_DIR/mixed_28mb.zip 1" \
   --impl "rust_zip=$BIN_DIR/rust_bench read $OUT_DIR/mixed_28mb.zip 1" \
   --baseline go_zip \
