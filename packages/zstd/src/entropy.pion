@@ -534,12 +534,21 @@ fn huff_write_stream(
   (p - o.to_int64()).to_int()
 }
 
-///| Reusable Huffman literal encoder workspace.
+///| Reusable Huffman literal encoder workspace. It also remembers the tree the decoder holds
+///| (from the last Huffman-compressed literals section of the frame) for Treeless sections.
 struct HuffEnc {
   count : FixedArray[Int]
   depth : FixedArray[Int]
   weights : FixedArray[Int]
   code : FixedArray[Int]
+  // Tree of the last committed Compressed_Literals_Block: `code | bits << 16`, 0 if absent.
+  prev_code : FixedArray[Int]
+  mut prev_valid : Bool
+  // Treeless_Literals_Block allowed (levels 10..=19).
+  mut allow_repeat : Bool
+  // The last `encode_literals` built a new tree (`code` for symbols up to `pending_max`).
+  mut pending : Bool
+  mut pending_max : Int
 }
 
 ///|
@@ -549,7 +558,27 @@ fn HuffEnc::new() -> HuffEnc {
     depth: FixedArray::make(256, 0),
     weights: FixedArray::make(256, 0),
     code: FixedArray::make(256, 0),
+    prev_code: FixedArray::make(256, 0),
+    prev_valid: false,
+    allow_repeat: false,
+    pending: false,
+    pending_max: 0,
   }
+}
+
+///| The block holding the last literals section was sent compressed: a new tree it described
+///| is now the decoder's (raw and RLE sections, Treeless ones and raw blocks keep the old one).
+fn HuffEnc::commit(self : HuffEnc) -> Unit {
+  if !self.pending {
+    return
+  }
+  let mut k = 0
+  while k < 256 {
+    self.prev_code[k] = if k <= self.pending_max && self.depth[k] > 0 { self.code[k] } else { 0 }
+    k = k + 1
+  }
+  self.prev_valid = true
+  self.pending = false
 }
 
 ///| Size in bytes of a literals section header for `regen` and `comp` bytes (Huffman, 4 streams
@@ -565,9 +594,10 @@ fn huff_lit_header_size(regen : Int, comp : Int, single : Bool) -> Int {
   }
 }
 
-///| Write the literals section of `lits[s..s + n)` at `out[o..]`: RLE, Huffman (when it saves
-///| enough) or raw. `out` needs `lit_section_bound(n)` bytes of room past `o` (Huffman is
-///| skipped when it has less). Returns the bytes written.
+///| Write the literals section of `lits[s..s + n)` at `out[o..]`: RLE, Huffman (a new tree, or
+///| the previous one as a Treeless section, when it saves enough) or raw. `out` needs
+///| `2 * lit_section_bound(n)` bytes of room past `o` (Huffman is skipped when it has less).
+///| Returns the bytes written.
 fn encode_literals(
   he : HuffEnc,
   lits : Bytes,
@@ -576,6 +606,7 @@ fn encode_literals(
   out : Bytes,
   o : Int,
 ) -> Int {
+  he.pending = false
   if n == 0 {
     out[o] = (0).to_byte()
     return 1
@@ -604,7 +635,25 @@ fn encode_literals(
   let raw_size = (if n < 32 { 1 } else if n < 4096 { 2 } else { 3 }) + n
   if n >= 64 {
     let comp = huff_encode_literals(he, lits, s, n, max_sym, out, o)
-    if comp > 0 && comp + (n >> 6) + 2 < raw_size {
+    let fresh_ok = comp > 0 && comp + (n >> 6) + 2 < raw_size
+    // Treeless: the decoder's tree codes every literal here and its streams beat the new tree.
+    if he.allow_repeat && he.prev_valid {
+      let est = treeless_estimate(he, max_sym, n)
+      let best_so_far = if fresh_ok { comp } else { raw_size - (n >> 6) - 2 }
+      if est > 0 && est + 2 < best_so_far {
+        let o2 = o + lit_section_bound(n)
+        let tl = huff_encode_streams(he.prev_code, lits, s, n, out, o2, 0, 3)
+        if tl > 0 && tl < best_so_far {
+          out.blit_to(out, o2, o, tl)
+          he.pending = false
+          return tl
+        }
+      }
+    }
+    if fresh_ok {
+      // Only levels that may send Treeless sections need the tree after the block.
+      he.pending = he.allow_repeat
+      he.pending_max = max_sym
       return comp
     }
   }
@@ -612,6 +661,27 @@ fn encode_literals(
   let h = raw_size - n
   lits.blit_to(out, s, o + h, n)
   raw_size
+}
+
+///| Estimated size of a Treeless section of the counted literals with the previous tree, or
+///| -1 when that tree lacks one of them.
+fn treeless_estimate(he : HuffEnc, max_sym : Int, n : Int) -> Int {
+  let mut bits = 0L
+  let mut k = 0
+  while k <= max_sym {
+    let c = he.count[k]
+    if c > 0 {
+      let nb = he.prev_code[k] >> 16
+      if nb == 0 {
+        return -1
+      }
+      bits = bits + c.to_int64() * nb.to_int64()
+    }
+    k = k + 1
+  }
+  let streams = if n < 256 { 1 } else { 4 }
+  let body = ((bits + 7L) / 8L).to_int() + streams + (if streams == 4 { 6 } else { 0 })
+  body + huff_lit_header_size(n, body, n < 256)
 }
 
 ///| Room a literals section of `n` literals may use while being written: header slot (5),
@@ -679,7 +749,6 @@ fn huff_encode_literals(
     }
     w = w + 1
   }
-  let single = n < 256
   // Tree description: FSE-compressed weights if smaller, else Direct (<= 128 weights).
   let t = o + 5
   let num_weights = max_sym
@@ -701,16 +770,37 @@ fn huff_encode_literals(
   } else {
     return 0
   }
-  let streams = t + tree
+  huff_encode_streams(he.code, lits, s, n, out, o, tree, 2)
+}
+
+///| Huffman streams of `lits[s..s + n)` with `code` after `tree` bytes of tree description
+///| already at `out[o + 5..]`, then the literals section header (`lit_type` 2 compressed or 3
+///| Treeless) at `out[o..]`, the body moved up against it. Returns the section size, or 0
+///| when a stream is too long for its jump table.
+fn huff_encode_streams(
+  code : FixedArray[Int],
+  lits : Bytes,
+  s : Int,
+  n : Int,
+  out : Bytes,
+  o : Int,
+  tree : Int,
+  lit_type : Int,
+) -> Int {
+  if out.length() - o < lit_section_bound(n) {
+    return 0
+  }
+  let single = n < 256
+  let streams = o + 5 + tree
   let total_streams = if single {
-    huff_write_stream(lits, s, n, he.code, out, streams)
+    huff_write_stream(lits, s, n, code, out, streams)
   } else {
     let seg = (n + 3) >> 2
     let st = streams + 6
-    let n1 = huff_write_stream(lits, s, seg, he.code, out, st)
-    let n2 = huff_write_stream(lits, s + seg, seg, he.code, out, st + n1)
-    let n3 = huff_write_stream(lits, s + 2 * seg, seg, he.code, out, st + n1 + n2)
-    let n4 = huff_write_stream(lits, s + 3 * seg, n - 3 * seg, he.code, out, st + n1 + n2 + n3)
+    let n1 = huff_write_stream(lits, s, seg, code, out, st)
+    let n2 = huff_write_stream(lits, s + seg, seg, code, out, st + n1)
+    let n3 = huff_write_stream(lits, s + 2 * seg, seg, code, out, st + n1 + n2)
+    let n4 = huff_write_stream(lits, s + 3 * seg, n - 3 * seg, code, out, st + n1 + n2 + n3)
     if n1 > 65535 || n2 > 65535 || n3 > 65535 {
       return 0
     }
@@ -724,21 +814,22 @@ fn huff_encode_literals(
   }
   let comp = tree + total_streams
   let h = huff_lit_header_size(n, comp, single)
-  // Header (lit type 2): size format 0 = 1 stream 10-bit sizes, 1..3 = 4 streams.
+  // Header: size format 0 = 1 stream 10-bit sizes, 1..3 = 4 streams.
   if h == 3 {
     let fmt = if single { 0 } else { 1 }
-    let v = 2 | (fmt << 2) | (n << 4) | (comp << 14)
+    let v = lit_type | (fmt << 2) | (n << 4) | (comp << 14)
     out[o + 2] = ((v >> 16) & 255).to_byte()
     out[o + 1] = ((v >> 8) & 255).to_byte()
     out[o] = (v & 255).to_byte()
   } else if h == 4 {
-    let v = 2 | (2 << 2) | (n << 4) | (comp << 18)
+    let v = lit_type | (2 << 2) | (n << 4) | (comp << 18)
     out[o] = (v & 255).to_byte()
     out[o + 1] = ((v >> 8) & 255).to_byte()
     out[o + 2] = ((v >> 16) & 255).to_byte()
     out[o + 3] = ((v >> 24) & 255).to_byte()
   } else {
-    let v : UInt64 = 2UL | (3UL << 2) | (n.to_int64().to_uint64() << 4) |
+    let v : UInt64 = lit_type.to_int64().to_uint64() | (3UL << 2) |
+    (n.to_int64().to_uint64() << 4) |
     (comp.to_int64().to_uint64() << 22)
     out[o] = (v & 255UL).to_int().to_byte()
     out[o + 1] = ((v >> 8) & 255UL).to_int().to_byte()
