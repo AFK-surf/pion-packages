@@ -376,6 +376,8 @@ PACKAGE_META = {
                       ["unicode", "ucd", "uax24", "general-category", "script", "script-extensions"]),
     "unicode_segment": ("markup-docs", "Unicode 16.0 UAX #29 extended grapheme, word and sentence segmentation with O(n) cursors",
                         ["unicode", "uax29", "grapheme", "word-break", "sentence-break", "emoji", "cursor", "segmentation", "分词"]),
+    "cjk_typeset": ("markup-docs", "CLREQ Chinese paragraph layout: punctuation squeeze ledger, kinsoku, look-ahead line breaking, justification",
+                    ["cjk", "chinese", "typesetting", "clreq", "kinsoku", "line-breaking", "justification", "punctuation", "排版", "标点挤压"]),
     "unicode_width": ("markup-docs", "Unicode 16.0 East Asian Width and terminal display width for scalar values, graphemes and strings",
                       ["unicode", "east-asian-width", "uax11", "terminal", "width", "cjk", "emoji", "字符宽度"]),
     "updater": ("core-utils", "Sans-IO signed release manifests, SemVer rollback guard, bsdiff binary delta (SA-IS) & state machine",
