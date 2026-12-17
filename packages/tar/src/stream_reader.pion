@@ -152,15 +152,30 @@ fn stream_take(self : StreamReader, max : Int) -> Result[Bytes, TarError] {
   Ok(c)
 }
 
+///| Largest look-ahead window `stream_fill` assembles (one `Bytes`, same cap as payloads).
+let stream_max_window : Int = 2147482624
+
 ///| Grow the look-ahead window to at least `target` bytes (or until end of stream).
-///| Always assembles into a fresh buffer so slices handed out earlier are never overwritten.
+///| Requests at most `target - len` bytes in total from the source, so it never asks for bytes past
+///| a point the parser proved it needs. Spare capacity past `head + len` was never handed out, so it
+///| is filled in place; otherwise a fresh buffer (with geometric spare room) is assembled, so slices
+///| handed out earlier are never overwritten and repeated small fills stay amortized O(n).
 fn stream_fill(self : StreamReader, target : Int) -> Result[Unit, TarError] {
   if self.len >= target || self.src_eof {
     return Ok(())
   }
-  let mut nb = Bytes::new(target)
-  if self.len > 0 {
-    self.buf.blit_to(nb, self.head, 0, self.len)
+  let mut nb = self.buf
+  let mut base = self.head
+  if base + target > nb.length() {
+    let mut cap = if self.len > stream_max_window / 2 { stream_max_window } else { self.len * 2 }
+    if cap < target {
+      cap = target
+    }
+    nb = Bytes::new(cap)
+    if self.len > 0 {
+      self.buf.blit_to(nb, self.head, 0, self.len)
+    }
+    base = 0
   }
   let mut have = self.len
   while have < target {
@@ -169,7 +184,7 @@ fn stream_fill(self : StreamReader, target : Int) -> Result[Unit, TarError] {
       Err(msg) => {
         // Keep what was already read so the error is the only observable effect.
         self.buf = nb
-        self.head = 0
+        self.head = base
         self.len = have
         return Err(TarError::IoError(msg))
       }
@@ -179,18 +194,101 @@ fn stream_fill(self : StreamReader, target : Int) -> Result[Unit, TarError] {
       self.src_eof = true
       break
     }
-    if have + cn > nb.length() {
-      let grown = Bytes::new(have + cn)
-      nb.blit_to(grown, 0, 0, have)
-      nb = grown
+    if cn > stream_max_window - base - have {
+      self.buf = nb
+      self.head = base
+      self.len = have
+      return Err(TarError::LimitExceeded("stream look-ahead buffer overflow"))
     }
-    c.blit_to(nb, 0, have, cn)
+    if base + have + cn > nb.length() {
+      // Over-long chunk: keep the surplus too (it is consumed later as payload or next headers).
+      let grown = Bytes::new(have + cn)
+      nb.blit_to(grown, base, 0, have)
+      nb = grown
+      base = 0
+    }
+    c.blit_to(nb, 0, base + have, cn)
     have = have + cn
   }
   self.buf = nb
-  self.head = 0
+  self.head = base
   self.len = have
   Ok(())
+}
+
+///| Round `n` up to the next 512-byte block boundary (window offsets start block aligned).
+fn stream_round_block(n : Int64) -> Int64 {
+  (n + 511L) / 512L * 512L
+}
+
+///| Pre-load the header chain at the window start without parsing it: walk PAX / GNU meta headers
+///| (`x`, `g`, `L`, `K`) by their size fields, old-GNU sparse extension blocks by their flags, and a
+///| leading zero block, requesting from the source exactly the blocks those structures declare.
+///| One pass loads a whole chain, so `Reader` is not re-run once per chain element. Stops (leaving
+///| the verdict to `Reader`) at the entry header, at anything malformed and at the look-ahead budget.
+fn stream_preload_chain(self : StreamReader) -> Result[Unit, TarError] {
+  let pax = self.limits.max_pax_bytes.to_int64()
+  let mut p : Int64 = 0L
+  while true {
+    if !stream_preload_to(self, p + 512L)? {
+      return Ok(())
+    }
+    let off = self.head + p.to_int()
+    if is_zero_block(self.buf, off) {
+      let _ = stream_preload_to(self, p + 1024L)?
+      return Ok(())
+    }
+    let tf = self.buf[off + 156]
+    if tf == type_gnu_sparse() {
+      let mut ext = self.buf[off + 482].to_int() != 0
+      let mut q = p + 512L
+      while ext {
+        if !stream_preload_to(self, q + 512L)? {
+          return Ok(())
+        }
+        ext = self.buf[self.head + q.to_int() + 504].to_int() != 0
+        q = q + 512L
+      }
+      return Ok(())
+    }
+    if tf != type_x_header() &&
+    tf != type_x_global_header() &&
+    tf != type_gnu_long_name() &&
+    tf != type_gnu_long_link() {
+      return Ok(())
+    }
+    let size = match parse_num_fast(self.buf, off + 124, off + 136) {
+      Ok(v) => v
+      Err(_) => return Ok(())
+    }
+    if size < 0L || size > pax {
+      return Ok(())
+    }
+    let end = p + 512L + stream_round_block(size)
+    if !stream_preload_to(self, end)? {
+      return Ok(())
+    }
+    if tf == type_x_global_header() {
+      return Ok(())
+    }
+    p = end
+  }
+  Ok(())
+}
+
+///| Ensure the window holds `end` bytes, within the look-ahead budget. False when it cannot.
+fn stream_preload_to(self : StreamReader, end : Int64) -> Result[Bool, TarError] {
+  if end > self.hdr_budget.to_int64() {
+    return Ok(false)
+  }
+  if end <= self.len.to_int64() {
+    return Ok(true)
+  }
+  if self.src_eof {
+    return Ok(false)
+  }
+  stream_fill(self, end.to_int())?
+  Ok(end <= self.len.to_int64())
 }
 
 ///| Drop `n <= self.len` look-ahead bytes as consumed archive bytes.
@@ -255,46 +353,29 @@ pub fn StreamReader::next(self : StreamReader) -> Result[Option[Header], TarErro
       Err(e) => return Err(stream_fail(self, e))
     }
   }
-  if self.len < 512 && !self.src_eof {
-    match stream_fill(self, 512) {
-      Ok(_) => ()
-      Err(e) => return Err(stream_fail(self, e))
-    }
+  match stream_preload_chain(self) {
+    Ok(_) => ()
+    Err(e) => return Err(stream_fail(self, e))
   }
   while true {
-    let win = self.buf.slice(self.head, self.head + self.len)
+    // Parse at most `hdr_budget` bytes: an over-long source chunk must not widen the budget, and the
+    // bytes past the parsed header chain stay buffered for the payload and later entries.
+    let win_len = if self.len > self.hdr_budget { self.hdr_budget } else { self.len }
+    let win = self.buf.slice(self.head, self.head + win_len)
     let r = Reader::with_limits(win, self.hdr_limits)
     let res = r.next()
-    let pax_need = if self.limits.max_pax_bytes > 512 {
-      self.limits.max_pax_bytes.to_int64()
-    } else {
-      512L
+    // `Reader` records in `need_end` how far it needed to read when the window, not the archive,
+    // ended its parse: a missing header / meta payload / padding / sparse block, or a zero block
+    // whose partner is not loaded yet. A complete double zero-block EOF, an inherent truncation
+    // (e.g. a sparse 1.0 map longer than its entry) and every other error leave it at 0.
+    let need = match res {
+      Ok(None) => r.need_end
+      Ok(Some(h)) => if h.typeflag == type_x_global_header() { r.need_end } else { 0L }
+      Err(UnexpectedEof) => r.need_end
+      _ => 0L
     }
-    let max_need = pax_need + 1024L
-    let need_more = !self.src_eof &&
-    (match res {
-      // `Reader` stopped before the end of the window only on a genuine double zero-block EOF.
-      // A window that starts with the complete 1024-byte EOF marker is final as well: never pull
-      // (and possibly block on) bytes past the end-of-archive marker of a framed or live stream.
-      Ok(None) =>
-      r.pos >= self.len.to_int64() &&
-      !(
-        r.pos == 1024L &&
-        self.len >= 1024 &&
-        is_zero_block(win, 0) &&
-        is_zero_block(win, 512)
-      )
-      // A `g` header whose payload padding was cut by the window end: `Reader` clamps to the window
-      // end, which leaves its position off the 512-byte grid (a complete, aligned `g` is final).
-      Ok(Some(h)) => h.typeflag == type_x_global_header() && (r.pos & 511L) != 0L
-      // Every look-ahead `Reader` performs past its position is bounded by one meta payload / sparse
-      // map (`max_pax_bytes`) plus a header block; with that much in the window, the EOF is inherent
-      // to the archive (e.g. a sparse 1.0 map longer than the entry) and is reported as is.
-      Err(UnexpectedEof) => self.len.to_int64() - r.pos < max_need
-      _ => false
-    })
-    if need_more {
-      if self.len >= self.hdr_budget {
+    if need > 0L && (win_len < self.len || !self.src_eof) {
+      if win_len >= self.hdr_budget {
         return Err(
           stream_fail(
             self,
@@ -302,11 +383,18 @@ pub fn StreamReader::next(self : StreamReader) -> Result[Option[Header], TarErro
           ),
         )
       }
-      let mut target = if self.len < 1024 { 1024 } else { self.len * 2 }
-      if target > self.hdr_budget {
-        target = self.hdr_budget
+      // Load exactly the blocks `Reader` asked for; inside a cut sparse 1.0 map, read ahead
+      // geometrically but only within the entry's own declared data (never past it).
+      let mut target = stream_round_block(need)
+      let grow = stream_round_block(r.grow_end)
+      if grow > target {
+        let dbl = self.len.to_int64() * 2L
+        target = if dbl < target { target } else if dbl > grow { grow } else { dbl }
       }
-      match stream_fill(self, target) {
+      if target > self.hdr_budget.to_int64() {
+        target = self.hdr_budget.to_int64()
+      }
+      match stream_fill(self, target.to_int()) {
         Ok(_) => ()
         Err(e) => return Err(stream_fail(self, e))
       }
