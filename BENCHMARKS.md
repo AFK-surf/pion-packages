@@ -11526,3 +11526,14 @@ Platform: `Linux x86_64` (AMD Ryzen 7 PRO 8845HS) | Warmup: `1` | Rounds: `5` (s
 | `map_40k` (40,000 `Map` inserts + 40,000 lookups) | 152.919 | 25.419 | 28.84 / 8.53 MiB | 0.17× | `a7d2c332e95de87f` |
 
 Honest note: on scaled workloads (no longer dominated by process startup), Pion `js` v0.1.0 (`--release`) runs at 0.10×–0.60× of C QuickJS-ng `-O2` (Tier 2 interpreter level; `fib` and `closure_bitwise` are call/dispatch-bound at 0.10×, `map_40k` 0.17×, `array_sort` 0.24×, `json_transform` 0.54×, `regex_html_replace` 0.60× with lower RSS 7.98 vs 8.36 MiB). Peak RSS is lower than QuickJS-ng on 4 of 6 workloads.
+
+## cjk_typeset 0.1.0 vs Python reference port — 2026-12-17
+
+Pion `7174faf9` `--release`, Linux x86_64 sandbox (4 vCPU), `scripts/bench_compare.py` with 1 warmup and 5 strictly interleaved rounds. The workload is `packages/cjk_typeset/bench/run_bench.sh`: 400 generated paragraphs (`gen_corpus.py`), each prepared once under the M0 metric model and laid out at grid counts 8, 12, 16, 20, 28 and 36 (2,400 layouts). The opponent is `bench/ref/cjk_typeset_ref.py`, a CPython 3.13 port of the same algorithm and integer arithmetic. No independent CLREQ engine exists to compare against, so this only checks that the output matches a second implementation byte for byte and measures speed against an interpreter. It is not a comparison with a compiled engine.
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/layout | Peak RSS | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Python 3.13 reference | 3272.952 | 3206.408 | 3369.229 | 1,363,730 | 13.67 MiB | 1.00× |
+| Pion `cjk_typeset` | 134.112 | 132.121 | 169.230 | 55,880 | 2.40 MiB | 24.40× |
+
+Stdout SHA-256 `e0c829b341edf88f427da2b09b3155cdc15849f49a6ede22dad442fbd7e737c2` (96,544 B) was identical across both implementations and all rounds. Each layout of a paragraph of about 280 characters takes about 56 µs, including the line-breaking search (look-ahead over at most five candidate ends, each simulated two lines ahead, plus a full greedy chain for comparison). The width-independent `prepare` step runs once per paragraph. The Wasm32 smoke module (`wasm_smoke`) is 148,099 B in debug. Most of it is the linked `unicode_props` / `unicode_linebreak` / `unicode_segment` tables. Native debug and release and Wasm32 debug and release print the same output (SHA-256 `2ca01f50…62f8`).
