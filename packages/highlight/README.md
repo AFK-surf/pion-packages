@@ -1,10 +1,10 @@
 # `highlight`
 
-Pure Pion zero-allocation, line-state incremental syntax highlighting engine (35 languages, preserving v0.2.0 IDs `0..23` and adding GraphQL, LaTeX, Typst, Lua, Zig, Elixir, Dart, Scala, R, Mermaid, and INI in v0.3.0), designed to replace JavaScript `shiki` / `prismjs` for native and WebAssembly editors and code viewers.
+Pure Pion zero-allocation, line-state incremental syntax highlighting engine (36 languages, preserving v0.3.0 IDs `0..34` and adding Gleam at ID 35), designed to replace JavaScript `shiki` / `prismjs` for native and WebAssembly editors and code viewers.
 
 Zero regex backtracking, zero JavaScript, zero C glue, zero `World` dependency, 0 `@pion-mut-global`, `Send`-safe immutable value types, and dual-target verified on **Native** and **WebAssembly (`wasm32`)**.
 
-## Supported Languages (35 Languages & Aliases)
+## Supported Languages (36 Languages & Aliases)
 
 | Language | Canonical & Aliases | Highlights & Incremental State |
 | --- | --- | --- |
@@ -43,6 +43,7 @@ Zero regex backtracking, zero JavaScript, zero C glue, zero `World` dependency, 
 | `R` | `r` | `<-`/`<<-`/`\|>` operators, `%in%`/`%>%` infix operators, `#` comments, `TRUE`/`FALSE`/`NA`/`Inf`, `42L` suffixes, `pkg::fn` |
 | `Mermaid` | `mermaid`, `mmd` | Diagram keywords (`flowchart`, `sequenceDiagram`, `classDiagram`, `stateDiagram-v2`, `subgraph`), `-->`/`-.->`/`->>`/`==>` arrows, `%%` comments |
 | `Ini` | `ini`, `cfg`, `conf`, `properties` | `[section]` headers, `key = val` & `key: val` properties, `;` & `#` full-line/inline comments, booleans & numbers |
+| `Gleam` | `gleam` | Keywords, types and constructors, attributes, functions, `//` comments, multiline strings, pipelines and float operators |
 
 ## Architecture
 
@@ -59,7 +60,7 @@ Zero regex backtracking, zero JavaScript, zero C glue, zero `World` dependency, 
 ## Public API
 
 ```pion
-pub enum Language { Pion, Rust, Go, TypeScript, JavaScript, Python, C, Cpp, Json, Toml, Yaml, Sql, Shell, Html, Css, Diff, Markdown, Java, Kotlin, Swift, CSharp, Php, Ruby, Dockerfile, Graphql, Latex, Typst, Lua, Zig, Elixir, Dart, Scala, R, Mermaid, Ini }
+pub enum Language { Pion, Rust, Go, TypeScript, JavaScript, Python, C, Cpp, Json, Toml, Yaml, Sql, Shell, Html, Css, Diff, Markdown, Java, Kotlin, Swift, CSharp, Php, Ruby, Dockerfile, Graphql, Latex, Typst, Lua, Zig, Elixir, Dart, Scala, R, Mermaid, Ini, Gleam }
 pub enum TokenKind { Plain, Keyword, Type, Function, String, Number, Comment, Operator, Punctuation, Constant, Attribute, Property, Tag, Variable, Namespace, DiffAdd, DiffDel, DiffHeader }
 pub val struct Span { pub start : Int, pub end : Int, pub kind : TokenKind }
 pub val struct LineState { pub mode : Int, pub depth : Int, pub delim : Int, pub sub_mode : Int, pub sub_depth : Int, pub sub_delim : Int, pub tag : String }
@@ -78,8 +79,8 @@ pub fn highlight_ansi(lang : Language, src : String) -> String
 
 ## Verification & Head-to-Head Benchmark
 
-- **Tests**: **288 tests** across `languages_test.pion` (35), `systems_lang_test.pion` (48), `scripting_lang_test.pion` (40), `data_web_lang_test.pion` (48), `extra_lang_test.pion` (55), `invariants_test.pion` (50 — including all 35 languages incremental `highlight_line` == `highlight` exact span equivalence, full byte coverage, UTF-8 CJK/Emoji, unclosed multiline delimiters, deep nested comment overflow guards, and 10 KB adversarial O(n) stress tests), and `redteam_coverage_test.pion` (12 — including all 35 languages UTF-8 hostile boundary matrix).
-- **Concurrency & Wasm32**: `packages/highlight/thread_smoke` passes 8 threads × 200 rounds (`wrong=0`), `.pionsig` verified 0 `@pion-mut-global`; `packages/highlight/wasm_smoke` passes all 4 modes (Native debug/release, Wasm32 debug/release) with non-empty span/HTML assertions and identical stdout SHA-256 (`c8e127f0f2292a4aff24990f3f40780a7e5b1303ae1f727b72947e03cdbbb86c`).
+- **Tests** cover token classes, language names, HTML rendering, incremental and full highlighting equivalence, byte coverage and UTF-8 boundaries for all 36 languages.
+- **Concurrency & Wasm32**: `thread_smoke` checks concurrent highlighting. `wasm_smoke` prints a digest of the spans and HTML for comparison across native and Wasm32 builds.
 - **Red-Team Audit (`packages/highlight/audit`, v0.2.0 suite)**: 35/35 red-team tests pass; tricky-case byte classification accuracy 98.9–100% vs `shiki` / `prismjs` on the audited corpus; 19 pathological 1 MiB scans all linear at 9–75 ms (`prismjs` times out on 4). Reproduce with `sh packages/highlight/audit/run_audit.sh`.
 - **v0.3.0 Head-to-Head Token-Stream Benchmark (9 languages)** (`Linux x86_64`, `sh packages/highlight/bench/run_bench.sh`, `8,316,000 B`, `--warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 verified identical `1fec95f5f26869f0...`):
 
