@@ -122,12 +122,12 @@ for chunk in [1, 13, 65536]:
     assert sha(mf_dec) == mf_expected
     counts["multi-frame"] += 1
 
-# Direction 2: Pion one-shot (levels 0..9) and streaming (levels 0..9, 64 KiB and 1000-byte
+# Direction 2: Pion one-shot (levels 0..19) and streaming (levels 0..19, 64 KiB and 1000-byte
 # writes) compressors, with & without checksum -> official `zstd -d` and Rust `ruzstd`.
 for cname in corpora:
     raw_path = os.path.join(corpus_dir, cname)
     raw_sha = sha(raw_path)
-    for lvl in range(10):
+    for lvl in range(20):
         variants = [("compress", []), ("compress_chk", []),
                     ("stream_compress", ["65536"]), ("stream_compress_chk", ["65536"]),
                     ("stream_compress", ["1000"])]

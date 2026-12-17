@@ -20,10 +20,16 @@ Pure Pion implementation of **Zstandard (RFC 8878)** compression and decompressi
   - 64-bit total output limits past the 2 GiB - 1 that `ZstdLimits.max_output_bytes : Int` holds: `with_max_output(Int64)` (other limits as `new()`) and `with_limits_max_output(limits, Int64)` (window, frame and buffered-input limits from `limits`). A declared `Frame_Content_Size` over what is left is refused on the frame header; `0L` allows no output; a negative bound is `LimitExceeded`.
   - `take_frame_infos()` lists completed frames (compressed size, content size, checksum present, skippable) for frame-by-frame verification of multi-frame streams.
 - **Pure Pion RFC 8878 Compressor** (one-shot `compress*`, reusable `ZstdCompressor`, streaming `ZstdStreamEncoder`):
-  - Levels `0..=9` after zstd's strategies: `0` = store/RLE, `1..=2` = fast (one hash table), `3..=4` = double fast (8-byte and 5-byte tables), `5` = greedy, `6..=7` = lazy and `8..=9` = lazy2 hash chains; repeat-offset matching and immediate repeat runs.
+  - Levels `0..=9` after zstd's strategies: `0` = store/RLE, `1..=2` = fast (one hash table), `3..=4` = double fast (8-byte and 5-byte tables), `5` = greedy, `6..=7` = lazy and `8..=9` = lazy2 hash chains; repeat-offset matching and immediate repeat runs. Windows stay at most 4 MiB, so every frame decodes under the default 8 MiB window limit.
+  - High levels `10..=19` with windows up to **32 MiB** (`window_log` 23 / 24 / 25 for levels 10 / 11 / 12, 25 from 13 on, shrunk to the input):
+    - `10..=12` = dual hash lazy2: 4-way buckets of 4-byte and 8-byte hashes (16 bytes per bucket), the 8-byte table sampled so it spans the whole window; lazy evaluation two positions ahead over all three repeat offsets (and `rep1 - 1` after no literals), gains priced by offset bits, backward extension.
+    - `13..=15` = binary tree lazy2: a suffix-sorted binary tree per hash bucket (`2^21..2^22` nodes, links checked to point at live, strictly older nodes so stale links can neither loop nor misdirect) plus the sampled 4-way 8-byte table for far matches.
+    - `16..=19` = binary tree optimal parsing: every candidate match of the tree, repeat offsets and (at `18..=19`, minimum match 3) a 3-byte head table, priced in 1/256 bits from the previous blocks' literal, literal length, match length and offset statistics, and resolved as a shortest path over spans of up to 2048 positions; matches of the target length or longer are taken at once.
+    - Huffman literal sections may reuse the tree of the previous compressed block (`Treeless_Literals_Block`) when that is smaller; a block sent raw never replaces the tree the decoder holds.
+  - Frames with windows over 8 MiB (levels `11..=19` on inputs over 8 MiB, or an explicit `window_log` 24 / 25) need `ZstdLimits` with `max_window_bytes` of at least the window here (`33554432` for 32 MiB); the `zstd` CLI accepts up to 128 MiB by default. `ZstdCompressor::compress_with_window_log` picks the window for a level, for example level 12 with `window_log = 25`, or level 19 with `window_log = 23` for decoders with the default 8 MiB limit.
   - Huffman literals over the full byte alphabet with length-limited (11-bit) codes and FSE-compressed or Direct weight descriptions, RLE and raw literals; sequences with `Predefined` / `RLE` / `FSE_Compressed` / `Repeat` tables chosen per stream by estimated cost; automatic fallback to `RLE_Block` / `Raw_Block` when that is smaller.
   - Optional RFC 8878 4-byte `xxHash64` content checksum.
-  - `ZstdStreamEncoder` writes one frame of unknown size: `write` compresses each full block as soon as it is complete, `flush` compresses what is pending so a decoder can produce everything written so far, `finish` ends the frame (and the encoder starts a new one on the next write). Matches reach back across writes and blocks within a sliding window of `2^10..2^23` bytes (1 MiB by default); the checksum is computed incrementally.
+  - `ZstdStreamEncoder` writes one frame of unknown size: `write` compresses each full block as soon as it is complete, `flush` compresses what is pending so a decoder can produce everything written so far, `finish` ends the frame (and the encoder starts a new one on the next write). Matches reach back across writes and blocks within a sliding window of `2^10..2^25` bytes (1 MiB by default; at most 8 MiB of slack past the window, so a 32 MiB window holds 40 MiB of history); the checksum is computed incrementally.
   - Standalone `xxhash64(data : Bytes, seed : Int64) -> Int64` integer implementation.
 - **Strict DoS Protection (`ZstdLimits`)**:
   - `max_input_bytes` (default `64 MiB`), `max_output_bytes` (default `64 MiB`), `max_window_bytes` (default `8 MiB`), `max_frames` (default `1024`).
@@ -62,10 +68,11 @@ pub fn xxhash64(data : Bytes, seed : Int64) -> Int64
 pub fn decompress(data : Bytes) -> Result[Bytes, ZstdError]
 pub fn decompress_with_limits(data : Bytes, limits : ZstdLimits) -> Result[Bytes, ZstdError]
 pub fn compress(data : Bytes) -> Result[Bytes, ZstdError]
-pub fn compress_with_level(data : Bytes, level : Int) -> Result[Bytes, ZstdError]
+pub fn compress_with_level(data : Bytes, level : Int) -> Result[Bytes, ZstdError]  // levels 0..=19
 pub fn compress_with_checksum(data : Bytes, level : Int) -> Result[Bytes, ZstdError]
 pub fn ZstdCompressor::new() -> ZstdCompressor
 pub fn ZstdCompressor::compress(self : ZstdCompressor, data : Bytes, level : Int, with_checksum : Bool) -> Result[Bytes, ZstdError]
+pub fn ZstdCompressor::compress_with_window_log(self : ZstdCompressor, data : Bytes, level : Int, with_checksum : Bool, window_log : Int) -> Result[Bytes, ZstdError]  // levels 0..=19, window_log 10..=25
 pub fn zstd_error_to_string(err : ZstdError) -> String
 
 // Streaming decoder.
@@ -94,7 +101,7 @@ pub fn ZstdStreamDecoder::retained_bytes(self : ZstdStreamDecoder) -> Int
 
 // Streaming encoder.
 pub fn ZstdStreamEncoder::new(level : Int, with_checksum : Bool) -> Result[ZstdStreamEncoder, ZstdError]  // 1 MiB window
-pub fn ZstdStreamEncoder::with_window_log(level : Int, with_checksum : Bool, window_log : Int) -> Result[ZstdStreamEncoder, ZstdError]
+pub fn ZstdStreamEncoder::with_window_log(level : Int, with_checksum : Bool, window_log : Int) -> Result[ZstdStreamEncoder, ZstdError]  // window_log 10..=25
 pub fn ZstdStreamEncoder::write(self : ZstdStreamEncoder, chunk : Bytes) -> Result[Bytes, ZstdError]
 pub fn ZstdStreamEncoder::flush(self : ZstdStreamEncoder) -> Result[Bytes, ZstdError]
 pub fn ZstdStreamEncoder::finish(self : ZstdStreamEncoder) -> Result[Bytes, ZstdError]
@@ -160,13 +167,13 @@ Verified directly with `pionc check --json` using `scope(world, fn(s : Scope) ->
 sh scripts/verify.sh packages/zstd
 ```
 
-`40` tests: RFC 8878 golden vectors, DoS limits, encoder round trips and workspace reuse, official `zstd` frames (`-3 --check`, `-19 --check`, `-1` from stdin) decoded under every split from one byte at a time to whole, exact `whole` frame boundaries, `chunk_limit` backpressure, per-call and total output limits, window limits before allocation, truncated / corrupt / dictionary streams, frame infos, streaming encoder round trips at every level through both decoders, `flush` decodability, window reach, bounded memory over long streams, randomized writes / flushes / splits / chunk limits, Huffman literal sections with deep codes, and random corruption / truncation of official and Pion frames through both decoders, declared content sizes near 2^64, raw-block fallback keeping the sequence tables, Huffman room bounds, the buffered-input limit, and 64-bit total output limits (negative and `0L` bounds, exact budget and one byte over across frames, declared sizes past 2 GiB refused on the header, a 2,202,009,600-byte RLE stream decoded to the byte, and `with_limits_max_output` keeping window, frame and input limits).
+`47` tests: RFC 8878 golden vectors, DoS limits, encoder round trips and workspace reuse, official `zstd` frames (`-3 --check`, `-19 --check`, `-1` from stdin) decoded under every split from one byte at a time to whole, exact `whole` frame boundaries, `chunk_limit` backpressure, per-call and total output limits, window limits before allocation, truncated / corrupt / dictionary streams, frame infos, streaming encoder round trips at every level through both decoders, `flush` decodability, window reach, bounded memory over long streams, randomized writes / flushes / splits / chunk limits, Huffman literal sections with deep codes, and random corruption / truncation of official and Pion frames through both decoders, declared content sizes near 2^64, raw-block fallback keeping the sequence tables, Huffman room bounds, the buffered-input limit, and 64-bit total output limits (negative and `0L` bounds, exact budget and one byte over across frames, declared sizes past 2 GiB refused on the header, a 2,202,009,600-byte RLE stream decoded to the byte, and `with_limits_max_output` keeping window, frame and input limits), and for the high levels: every level `0..=19` with and without checksum, raw fallback of incompressible input, dense three-byte matches, Treeless literal sections with a raw block in between (through both decoders), `compress_with_window_log` bounds / headers / determinism across levels, windows and an epoch rollover, a match 20 MiB back found with `window_log = 25` one-shot and streaming (decoded with a 32 MiB window limit and refused under the default one), and streaming memory at every high level.
 
 The red-team audit (`sh packages/zstd/audit/run_audit.sh`) also compares each frame from a reused compressor byte for byte with its one-shot counterpart before checking the resulting frames with `zstd -t` and `zstd -d` (levels 0–9, checksum off and on).
 
 ### 4-Mode `wasm_smoke` Parity
 
-All four modes (`native debug`, `native --release`, `wasm32 debug`, `wasm32 --release`) exit `0` with identical stdout SHA-256 (`98b423e7bf23d0cefe9123bb333e8089f339f28f601b51896ace0549bdfd7f2d`), streaming encoder and decoder included:
+All four modes (`native debug`, `native --release`, `wasm32 debug`, `wasm32 --release`) exit `0` with identical stdout SHA-256 (`ee284ebe7093ea7a58c444cfd80ac30870862e4c6fe3037898713d74f9a7c9b3`), streaming encoder and decoder included:
 
 ```sh
 pionc run packages/zstd/wasm_smoke
@@ -177,21 +184,76 @@ pionc run --target wasm32 --release packages/zstd/wasm_smoke
 
 - Binary size (`v0.2.0`, Linux x86_64, GNU ld): `native debug` `151,704 B`, `native --release` `155,336 B`, Wasm32 debug `103,183 B`, Wasm32 `--release` `79,011 B`.
 
-### Bidirectional Byte-Exact Parity (`1116` Cross-Checks, `0` Mismatches)
+### Bidirectional Byte-Exact Parity (`1916` Cross-Checks, `0` Mismatches)
 
 Verified via `sh packages/zstd/bench/run_bench.sh` across 8 deterministic corpora (empty, 1 byte, 64 KiB RLE, 200 KiB multi-block RLE, 32 KiB high-entropy bytes, CJK UTF-8, 1 MiB Web HTML/CSS/JS/JSON, 1 MiB structured binary log):
 
 - **Official `zstd v1.5.7` (`-1`, `-3`, `-9`, `-19`, with & without `--check`, and `-3` from stdin without `Frame_Content_Size`) → Pion `decompress`**, and → **`ZstdStreamDecoder`** fed and drained 7, 4096 and 65536 bytes at a time (and 1 byte at a time for corpora up to 64 KiB).
 - **Multi-frame concatenation + Skippable Frame → Pion** one-shot and streaming (1, 13 and 65536-byte pieces).
-- **Pion `compress_with_level` / `compress_with_checksum` (levels 0–9) and `ZstdStreamEncoder` (levels 0–9; 64 KiB writes with and without checksum, 1000-byte writes) → official `zstd -d` & pure safe Rust `ruzstd 0.9.0`**.
+- **Pion `compress_with_level` / `compress_with_checksum` (levels 0–19) and `ZstdStreamEncoder` (levels 0–19; 64 KiB writes with and without checksum, 1000-byte writes) → official `zstd -d` & pure safe Rust `ruzstd 0.9.0`**.
 
 ```text
   official->pion: 72
   official->pion stream: 240
-  pion->zstd/ruzstd: 320
-  pion stream->zstd/ruzstd: 480
+  pion->zstd/ruzstd: 640
+  pion stream->zstd/ruzstd: 960
   multi-frame: 4
 ```
+
+## `v0.3.0`: high levels and 32 MiB windows on a 53.6 MiB ELF corpus
+
+Corpus: 53,592,624 B of real x86-64 ELF code (`libclang-19.so.19` + the `pionc2` compiler binary +
+`libcrypto.so.3`, concatenated in a temporary directory, not committed). One run per row on a shared
+16-core Linux x86_64 host (load average 12–22 during the run, so wall times are noisy; user CPU is
+listed too). Peak RSS from `getrusage`. Every output was checked with the official `zstd 1.5.7 -t`
+and decompressed by `zstd -d --long=31` to the input's SHA-256 (all 19 rows OK). Pion rows carry
+the content checksum, as `zstd` does by default.
+
+| Encoder | Window | Size | Ratio | Wall | User | Throughput | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pion L1 | 512 KiB | 18,784,921 B | 35.05% | 0.47 s | 0.38 s | 114.0 MB/s | 89.2 MiB |
+| Pion L3 | 2 MiB | 16,837,056 B | 31.42% | 1.30 s | 1.23 s | 41.1 MB/s | 86.9 MiB |
+| Pion L9 | 4 MiB | 15,182,137 B | 28.33% | 10.92 s | 10.75 s | 4.9 MB/s | 94.1 MiB |
+| Pion L10 | 8 MiB | 15,146,093 B | 28.26% | 8.81 s | 8.64 s | 6.1 MB/s | 88.1 MiB |
+| Pion L12 | 32 MiB | 15,145,891 B | 28.26% | 6.57 s | 6.43 s | 8.2 MB/s | 94.1 MiB |
+| Pion L12 streaming, `window_log = 25` | 32 MiB | 15,145,887 B | 28.26% | 9.91 s | 8.81 s | 5.4 MB/s | 137.6 MiB |
+| Pion L15 | 32 MiB | 14,629,147 B | 27.30% | 30.43 s | 26.11 s | 1.8 MB/s | 136.9 MiB |
+| Pion L15 streaming, `window_log = 25` | 32 MiB | 14,629,143 B | 27.30% | 41.10 s | 29.24 s | 1.3 MB/s | 181.0 MiB |
+| Pion L16 | 32 MiB | 13,978,687 B | 26.08% | 58.63 s | 45.76 s | 0.9 MB/s | 127.7 MiB |
+| Pion L19 | 32 MiB | 13,440,547 B | 25.08% | 49.78 s | 48.05 s | 1.1 MB/s | 175.2 MiB |
+| Pion L19, `window_log = 23` | 8 MiB | 13,486,013 B | 25.16% | 34.22 s | 33.46 s | 1.6 MB/s | 175.9 MiB |
+| `zstd -3` | | 16,796,962 B | 31.34% | 0.47 s | 0.47 s | 113.4 MB/s | 10.5 MiB |
+| `zstd -9` | | 15,007,579 B | 28.00% | 1.70 s | 1.66 s | 31.5 MB/s | 18.7 MiB |
+| `zstd -12` | | 14,868,205 B | 27.74% | 3.42 s | 3.41 s | 15.7 MB/s | 48.7 MiB |
+| `zstd -15` | | 14,796,520 B | 27.61% | 8.42 s | 8.33 s | 6.4 MB/s | 72.7 MiB |
+| `zstd -19` | 8 MiB | 13,294,997 B | 24.81% | 18.53 s | 18.53 s | 2.9 MB/s | 93.1 MiB |
+| `zstd -19 --long=25` | 32 MiB | 13,229,367 B | 24.68% | 30.71 s | 30.46 s | 1.7 MB/s | 133.3 MiB |
+| `klauspost/compress` 1.18.0 `SpeedBestCompression`, 32 MiB window | 32 MiB | 15,184,826 B | 28.33% | 2.92 s | 2.86 s | 18.3 MB/s | 91.2 MiB |
+| `klauspost/compress` 1.18.0 `SpeedBetterCompression`, 32 MiB window | 32 MiB | 16,291,211 B | 30.40% | 0.72 s | 0.68 s | 74.1 MB/s | 63.1 MiB |
+
+Lead and lag, as measured: L12 is 0.3% smaller than `klauspost` `SpeedBestCompression` with the same
+32 MiB window but 2.2x slower, and 1.9% larger than `zstd -12` at 1.9x its time. L15 is 1.1% smaller
+than `zstd -15` at 3.6x its time; L19 is 1.1% larger than `zstd -19` (1.6% larger than
+`zstd -19 --long=25`) at 2.7x (1.6x) its time. This corpus has little redundancy past 4 MiB (`--long`
+saves `zstd -19` only 0.5%), so the window adds little here; the unit test with a match 20 MiB back
+shows the reach (`window_log = 25` frames are smaller by the whole repeated 64 KiB). Peak RSS is
+dominated by the input and output buffers (about 54 MiB + 15 MiB) plus the tables of each level.
+
+Compression ratios on the 1 MiB bench corpora (one-shot, bytes):
+
+| Corpus | Encoder | L1 | L3 | L9 | L12 | L15 | L16 | L19 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| web_1m.bin | Pion | 86,099 | 83,768 | 68,832 | 71,083 | 66,359 | 65,608 | 56,463 |
+| web_1m.bin | `zstd` | 76,483 | 83,790 | 64,526 | 65,065 | 64,162 | 65,167 | 55,174 |
+| binlog_1m.bin | Pion | 262,293 | 262,756 | 224,191 | 237,795 | 228,512 | 223,835 | 217,484 |
+| binlog_1m.bin | `zstd` | 269,767 | 262,088 | 243,136 | 231,983 | 231,762 | 219,983 | 221,410 |
+
+Levels 0..=9 produce the same bytes as `v0.2.2` (L1 / L3 / L9 rows unchanged). On 1 MiB inputs the
+4-way dual hash of L10..=12 loses to the 32-candidate hash chains of L9 on Web text (71,083 against
+68,832 B) and to `zstd -12` (+9.2% Web, +2.5% binary log): it trades depth for constant-time
+32 MiB reach. L1 / L3 speed is unchanged: `bench_compare.py` (`--warmup 1 --rounds 9`, 1 MiB x 20)
+`v0.3.0` against `v0.2.2` at 0.95x / 1.04x (Web L1 / L3) and 1.03x / 0.98x (binary log), within
+noise; callgrind instruction counts on Web differ by +0.27% (L1) and +0.24% (L3).
 
 ## `v0.2.1`: head-to-head against C `libzstd` (idle host)
 

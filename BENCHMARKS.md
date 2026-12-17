@@ -5143,6 +5143,24 @@ stdout 79 B，SHA-256 `15c9425ff0699122e752b8361caabefe61c54c5231ee7211ec7ce2ef9
 
 ### zstd
 
+#### `v0.3.0`：高压缩级 `10..=19` 与 32 MiB 窗（53.6 MiB 真实 ELF 语料）
+
+语料为 `libclang-19.so.19` + `pionc2` + `libcrypto.so.3` 拼接的 53,592,624 B x86-64 ELF（临时目录，未入仓），共享 16 核 Linux x86_64 主机单次运行（负载均值 12–22，墙钟有噪声），全部输出经官方 `zstd 1.5.7 -t` 与 `zstd -d --long=31` 还原 SHA-256 一致。明细与 1 MiB 语料各级压缩率见 `packages/zstd/README.md`。
+
+| 编码器 | 体积 | 压缩率 | 墙钟 | 峰值 RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Pion L9（4 MiB 窗） | 15,182,137 B | 28.33% | 10.92 s | 94.1 MiB |
+| Pion L12（32 MiB 窗） | 15,145,891 B | 28.26% | 6.57 s | 94.1 MiB |
+| Pion L15（32 MiB 窗） | 14,629,147 B | 27.30% | 30.43 s | 136.9 MiB |
+| Pion L19（32 MiB 窗） | 13,440,547 B | 25.08% | 49.78 s | 175.2 MiB |
+| `zstd -12` | 14,868,205 B | 27.74% | 3.42 s | 48.7 MiB |
+| `zstd -15` | 14,796,520 B | 27.61% | 8.42 s | 72.7 MiB |
+| `zstd -19` | 13,294,997 B | 24.81% | 18.53 s | 93.1 MiB |
+| `zstd -19 --long=25` | 13,229,367 B | 24.68% | 30.71 s | 133.3 MiB |
+| `klauspost/compress` 1.18.0 `SpeedBestCompression`（32 MiB 窗） | 15,184,826 B | 28.33% | 2.92 s | 91.2 MiB |
+
+如实说明：L12 比 `klauspost` 同 32 MiB 窗小 0.3%、慢 2.2x，比 `zstd -12` 大 1.9%、慢 1.9x；L15 比 `zstd -15` 小 1.1%、慢 3.6x；L19 比 `zstd -19` 大 1.1%、慢 2.7x。L0..=9 输出与 `v0.2.2` 逐字节相同，L1 / L3 速度在噪声内（0.95–1.04x）。
+
 #### `v0.2.1`：以 C `libzstd` 为主基线（空闲机复测）
 
 C `libzstd 1.5.7`（经 Rust `zstd 0.13.3`，即 Rust 应用实际链接的实现）为主基线，纯安全 Rust `ruzstd 0.9.0` 次之，并列出同机 `v0.2.0` 作前后对照。空闲 Linux x86_64 VM（12 vCPU `Intel Xeon @ 2.20GHz`，全程负载均值 0.5–1.3），`pionc` 自 `AFK-surf/pion@974cc451` 种子自举，Rust 1.100 `--release`，`bench_compare.py` `--warmup 1 --rounds 9` 严格交替，各实现与各轮 stdout SHA-256 一致；语料与命令同 `packages/zstd/bench/run_bench.sh`（解压输入为官方 `zstd 1.5.7 -3` 帧）。
