@@ -1,0 +1,1299 @@
+///| Callback-driven `StreamReader` / `StreamWriter` tests:
+///| - `StreamWriter` output is byte-identical to `Writer` / `write_all`;
+///| - `StreamReader` matches `Reader` field-for-field and byte-for-byte under 1/3/7/511/512/513/64 KiB,
+///|   jittered and over-long source chunkings, on every embedded Go testdata archive, truncated variants
+///|   and tightened `Limits`;
+///| - >2 GiB virtual `StreamWriter -> StreamReader` pipelines in constant memory;
+///| - callback I/O error propagation, sticky errors, writer state machine and path filtering.
+///| All assertions use `st_assert`, which stays active under `--release`.
+
+///|
+fn st_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("stream_test: " + msg)
+  }
+}
+
+///| Mutable cursor shared by test source closures.
+struct StCursor {
+  mut pos : Int
+  mut calls : Int
+}
+
+///| Source over `data`: returns `step` bytes per call (`step == 0`: jittered 1..997 bytes),
+///| or `n + over_by` bytes when `over_by > 0` (deliberately longer than requested).
+fn st_src(data : Bytes, step : Int, over_by : Int) -> (Int) -> Result[Bytes, String] {
+  let cur = StCursor::{ pos: 0, calls: 0 }
+  fn(n : Int) -> Result[Bytes, String] {
+    cur.calls = cur.calls + 1
+    let rem = data.length() - cur.pos
+    if rem <= 0 {
+      return Ok(Bytes::new(0))
+    }
+    let mut k = if over_by > 0 {
+      n + over_by
+    } else if step == 0 {
+      1 + (cur.calls * 7919 + 13) % 997
+    } else {
+      step
+    }
+    if k > rem {
+      k = rem
+    }
+    if k <= 0 {
+      k = 1
+    }
+    let out = data.slice(cur.pos, cur.pos + k)
+    cur.pos = cur.pos + k
+    Ok(out)
+  }
+}
+
+///|
+fn st_ts(t : Timestamp) -> String {
+  if t.has_value {
+    t.sec.to_string() + "." + t.nsec.to_string()
+  } else {
+    "-"
+  }
+}
+
+///|
+fn st_kv(a : Array[(String, String)]) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < a.length() {
+    let (k, v) = a[i]
+    sb.write_string("{" + k + "=" + v + "}")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn st_hdr_sig(h : Header) -> String {
+  "tf=" +
+  h.typeflag.to_int().to_string() +
+  " name=" +
+  h.name +
+  " link=" +
+  h.linkname +
+  " size=" +
+  h.size.to_string() +
+  " mode=" +
+  h.mode.to_string() +
+  " uid=" +
+  h.uid.to_string() +
+  " gid=" +
+  h.gid.to_string() +
+  " u=" +
+  h.uname +
+  " g=" +
+  h.gname +
+  " m=" +
+  st_ts(h.mod_time) +
+  " a=" +
+  st_ts(h.access_time) +
+  " c=" +
+  st_ts(h.change_time) +
+  " dev=" +
+  h.devmajor.to_string() +
+  "," +
+  h.devminor.to_string() +
+  " x=" +
+  st_kv(h.xattrs) +
+  " pax=" +
+  st_kv(h.pax_records) +
+  " fmt=" +
+  format_to_string(h.format)
+}
+
+///|
+fn st_sparse_sig(is_sp : Bool, sp : Array[SparseEntry]) -> String {
+  if !is_sp {
+    return ""
+  }
+  let sb = StringBuilder::new()
+  sb.write_string(" sparse[")
+  let mut i = 0
+  while i < sp.length() {
+    sb.write_string(sp[i].offset.to_string() + "+" + sp[i].length.to_string() + ";")
+    i = i + 1
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+///|
+fn st_join(parts : Array[Bytes]) -> Bytes {
+  let mut total = 0
+  let mut i = 0
+  while i < parts.length() {
+    total = total + parts[i].length()
+    i = i + 1
+  }
+  let out = Bytes::new(total)
+  let mut p = 0
+  i = 0
+  while i < parts.length() {
+    let c = parts[i]
+    c.blit_to(out, 0, p, c.length())
+    p = p + c.length()
+    i = i + 1
+  }
+  out
+}
+
+///| Reference trace through the in-memory `Reader` (`skip == true`: never read payloads).
+fn st_trace_reader(data : Bytes, limits : Limits, skip : Bool) -> String {
+  let r = Reader::with_limits(data, limits)
+  let sb = StringBuilder::new()
+  while true {
+    match r.next() {
+      Ok(Some(h)) => {
+        sb.write_string(st_hdr_sig(h) + st_sparse_sig(r.is_sparse(), r.sparse_entries()))
+        if !skip {
+          match r.read_data() {
+            Ok(b) => sb.write_string(" data=" + b.length().to_string() + ":" + crc32_ieee_hex(b))
+            Err(e) => {
+              sb.write_string(" ERR " + error_message(e))
+              return sb.to_string()
+            }
+          }
+        }
+        sb.write_string("\n")
+      }
+      Ok(None) => {
+        sb.write_string("EOF")
+        return sb.to_string()
+      }
+      Err(e) => {
+        sb.write_string("ERR " + error_message(e))
+        return sb.to_string()
+      }
+    }
+  }
+  sb.to_string()
+}
+
+///| Collected-output state for `copy_data` sinks.
+struct StSink {
+  parts : Array[Bytes]
+  mut fail_at : Int
+  mut calls : Int
+}
+
+///| Trace through `StreamReader`; `mode`: 0 = `read_data`, 1 = skip, 2 = `read_chunk(chunk)` loop, 3 = `copy_data`.
+fn st_trace_stream(
+  src : (Int) -> Result[Bytes, String],
+  limits : Limits,
+  mode : Int,
+  chunk : Int,
+) -> String {
+  let r = StreamReader::with_limits(src, limits)
+  let sb = StringBuilder::new()
+  while true {
+    match r.next() {
+      Ok(Some(h)) => {
+        sb.write_string(st_hdr_sig(h) + st_sparse_sig(r.is_sparse(), r.sparse_entries()))
+        if mode != 1 {
+          let got : Result[Bytes, TarError] = if mode == 0 {
+            r.read_data()
+          } else if mode == 2 {
+            let parts : Array[Bytes] = []
+            let mut res : Result[Bytes, TarError] = Ok(Bytes::new(0))
+            while true {
+              match r.read_chunk(chunk) {
+                Ok(c) => {
+                  if c.length() == 0 {
+                    res = Ok(st_join(parts))
+                    break
+                  }
+                  st_assert(c.length() <= chunk, "read_chunk returned more than max_bytes")
+                  parts.push(c)
+                }
+                Err(e) => {
+                  res = Err(e)
+                  break
+                }
+              }
+            }
+            res
+          } else {
+            let sink = StSink::{ parts: [], fail_at: -1, calls: 0 }
+            match
+            r.copy_data(
+              fn(b : Bytes) -> Result[Unit, String] {
+                sink.parts.push(b)
+                Ok(())
+              },
+              chunk,
+            ) {
+              Ok(n) => {
+                let all = st_join(sink.parts)
+                st_assert(n == all.length().to_int64(), "copy_data count")
+                Ok(all)
+              }
+              Err(e) => Err(e)
+            }
+          }
+          match got {
+            Ok(b) => sb.write_string(" data=" + b.length().to_string() + ":" + crc32_ieee_hex(b))
+            Err(e) => {
+              sb.write_string(" ERR " + error_message(e))
+              return sb.to_string()
+            }
+          }
+        }
+        sb.write_string("\n")
+      }
+      Ok(None) => {
+        sb.write_string("EOF")
+        return sb.to_string()
+      }
+      Err(e) => {
+        sb.write_string("ERR " + error_message(e))
+        return sb.to_string()
+      }
+    }
+  }
+  sb.to_string()
+}
+
+///| Every embedded Go `archive/tar` testdata archive.
+fn st_fixtures() -> Array[(String, Bytes)] {
+  [
+    ("gnu", td_gnu_tar()),
+    ("v7", td_v7_tar()),
+    ("ustar", td_ustar_tar()),
+    ("star", td_star_tar()),
+    ("pax", td_pax_tar()),
+    ("pax-records", td_pax_records_tar()),
+    ("pax-global-records", td_pax_global_records_tar()),
+    ("pax-pos-size-file", td_pax_pos_size_file_tar()),
+    ("xattrs", td_xattrs_tar()),
+    ("gnu-multi-hdrs", td_gnu_multi_hdrs_tar()),
+    ("pax-multi-hdrs", td_pax_multi_hdrs_tar()),
+    ("gnu-long-nul", td_gnu_long_nul_tar()),
+    ("gnu-utf8", td_gnu_utf8_tar()),
+    ("sparse-formats", td_sparse_formats_tar()),
+    ("hdr-only", td_hdr_only_tar()),
+    ("trailing-slash", td_trailing_slash_tar()),
+    ("ustar-file-devs", td_ustar_file_devs_tar()),
+    ("nil-uid", td_nil_uid_tar()),
+    ("hardlink", td_hardlink_tar()),
+    ("writer", td_writer_tar()),
+    ("neg-size", td_neg_size_tar()),
+    ("pax-bad-hdr-file", td_pax_bad_hdr_file_tar()),
+    ("pax-bad-mtime-file", td_pax_bad_mtime_file_tar()),
+    ("pax-nul-path", td_pax_nul_path_tar()),
+    ("pax-nul-xattrs", td_pax_nul_xattrs_tar()),
+    ("issue10968", td_issue10968_tar()),
+    ("issue11169", td_issue11169_tar()),
+    ("issue12435", td_issue12435_tar()),
+    ("ustar-file-reg", td_ustar_file_reg_tar()),
+    ("pax-path-hdr", td_pax_path_hdr_tar()),
+    ("gnu-nil-sparse-data", td_gnu_nil_sparse_data_tar()),
+    ("gnu-nil-sparse-hole", td_gnu_nil_sparse_hole_tar()),
+    ("pax-nil-sparse-data", td_pax_nil_sparse_data_tar()),
+    ("pax-nil-sparse-hole", td_pax_nil_sparse_hole_tar()),
+  ]
+}
+
+///| Compare `Reader` and `StreamReader` traces for one archive across all chunkings and read modes.
+fn st_check_parity(label : String, data : Bytes, limits : Limits, full : Bool) -> Unit {
+  let want = st_trace_reader(data, limits, false)
+  let want_skip = st_trace_reader(data, limits, true)
+  let steps = if full { [1, 3, 7, 511, 512, 513, 65536, 0] } else { [1, 7, 512, 0] }
+  let mut si = 0
+  while si < steps.length() {
+    let step = steps[si]
+    let got = st_trace_stream(st_src(data, step, 0), limits, 0, 0)
+    st_assert(
+      got == want,
+      label + " step=" + step.to_string() + " read_data trace\nwant:\n" + want + "\ngot:\n" + got,
+    )
+    let got_skip = st_trace_stream(st_src(data, step, 0), limits, 1, 0)
+    st_assert(
+      got_skip == want_skip,
+      label + " step=" + step.to_string() + " skip trace\nwant:\n" + want_skip + "\ngot:\n" + got_skip,
+    )
+    si = si + 1
+  }
+  // Deliberately over-long source chunks.
+  let got_over = st_trace_stream(st_src(data, 0, 1000), limits, 0, 0)
+  st_assert(got_over == want, label + " over-read trace\nwant:\n" + want + "\ngot:\n" + got_over)
+  let got_over_skip = st_trace_stream(st_src(data, 0, 37), limits, 1, 0)
+  st_assert(got_over_skip == want_skip, label + " over-read skip trace")
+  // read_chunk loops and copy_data with odd chunk sizes.
+  let chunks = if full { [1, 5, 512, 4096] } else { [3, 4096] }
+  let mut ci = 0
+  while ci < chunks.length() {
+    let c = chunks[ci]
+    let got_rc = st_trace_stream(st_src(data, 7, 0), limits, 2, c)
+    st_assert(
+      got_rc == want,
+      label + " read_chunk(" + c.to_string() + ") trace\nwant:\n" + want + "\ngot:\n" + got_rc,
+    )
+    let got_cp = st_trace_stream(st_src(data, 0, 0), limits, 3, c)
+    st_assert(
+      got_cp == want,
+      label + " copy_data(" + c.to_string() + ") trace\nwant:\n" + want + "\ngot:\n" + got_cp,
+    )
+    ci = ci + 1
+  }
+}
+
+///|
+test "stream_reader_matches_reader_on_go_testdata_all_chunkings" {
+  let fx = st_fixtures()
+  let mut i = 0
+  while i < fx.length() {
+    let (name, data) = fx[i]
+    st_check_parity(name, data, Limits::default(), true)
+    i = i + 1
+  }
+}
+
+///|
+test "stream_reader_matches_reader_on_truncated_archives" {
+  let fx = st_fixtures()
+  let mut i = 0
+  while i < fx.length() {
+    let (name, data) = fx[i]
+    let n = data.length()
+    let cuts = [n - 1, n - 511, n - 512, n - 1023, n - 1024, n - 1536, n / 2, 1100, 700, 513, 511, 100, 0]
+    let mut ci = 0
+    while ci < cuts.length() {
+      let c = cuts[ci]
+      if c >= 0 && c < n {
+        st_check_parity(name + " cut=" + c.to_string(), data.slice(0, c), Limits::default(), false)
+      }
+      ci = ci + 1
+    }
+    i = i + 1
+  }
+}
+
+///|
+test "stream_reader_matches_reader_under_tight_limits" {
+  let limit_sets = [
+    Limits::{ ..Limits::default(), max_entries: 1 },
+    Limits::{ ..Limits::default(), max_entries: 3 },
+    Limits::{ ..Limits::default(), max_entry_size: 10L },
+    Limits::{ ..Limits::default(), max_pax_bytes: 30 },
+    Limits::{ ..Limits::default(), max_pax_records: 2 },
+    Limits::{ ..Limits::default(), max_sparse_holes: 1 },
+    Limits::streaming(),
+  ]
+  let fx = st_fixtures()
+  let mut li = 0
+  while li < limit_sets.length() {
+    let mut i = 0
+    while i < fx.length() {
+      let (name, data) = fx[i]
+      st_check_parity(name + " limits#" + li.to_string(), data, limit_sets[li], false)
+      i = i + 1
+    }
+    li = li + 1
+  }
+}
+
+///| Representative headers covering USTAR/PAX/GNU encodings and every non-sparse typeflag.
+fn st_writer_entries() -> Array[Entry] {
+  let long_path = "deep/" + str_repeat("segment_0123456789/", 16) + "target_file.txt"
+  let long_link = "../" + str_repeat("linked_dir/", 14) + "dest.txt"
+  let split_path = str_repeat("p/", 60) + "file_in_prefix.bin"
+  let body = Bytes::new(70000)
+  let mut i = 0
+  while i < body.length() {
+    body[i] = ((i * 131 + 17) & 255).to_byte()
+    i = i + 1
+  }
+  [
+    Entry::new(
+      Header::{
+        ..Header::new("hello.txt", 12L),
+        uid: 1000L,
+        gid: 1000L,
+        uname: "alice",
+        gname: "staff",
+        mod_time: Timestamp::unix(1700000000L, 0L),
+      },
+      "hello world\n".to_bytes(),
+    ),
+    Entry::new(
+      Header::{ ..Header::new("v7ish.txt", 3L), format: TarFormat::Ustar },
+      "abc".to_bytes(),
+    ),
+    Entry::new(Header::{ ..Header::new(split_path, 70000L) }, body),
+    Entry::new(
+      Header::{
+        ..Header::new(long_path, 5L),
+        mode: 493L,
+        uid: 3000000L,
+        gid: 4000000L,
+        uname: "用户",
+        gname: "组名",
+        mod_time: Timestamp::unix(1700000001L, 123456789L),
+        access_time: Timestamp::unix(1700000002L, 987654321L),
+        change_time: Timestamp::unix(1700000003L, 500000000L),
+        xattrs: [("user.mime", "text/plain"), ("user.tag", "stream")],
+        pax_records: [("PION.custom", "wave4")],
+        format: TarFormat::Pax,
+      },
+      "12345".to_bytes(),
+    ),
+    Entry::new(
+      Header::{ ..Header::new("ünïcödé/файл.txt", 2L), mod_time: Timestamp::unix(99999999999L, 0L) },
+      "ok".to_bytes(),
+    ),
+    Entry::new(
+      Header::{
+        ..Header::symlink(long_path + ".lnk", long_link),
+        uid: 5000000L,
+        gid: 6000000L,
+        mod_time: Timestamp::unix(-100000L, 0L),
+        format: TarFormat::Gnu,
+      },
+      Bytes::new(0),
+    ),
+    Entry::new(
+      Header::{ ..Header::new(long_path + ".gnu", 4L), format: TarFormat::Gnu },
+      "gnu!".to_bytes(),
+    ),
+    Entry::new(Header::new("empty.txt", 0L), Bytes::new(0)),
+    Entry::new(Header::dir("sub/dir/"), Bytes::new(0)),
+    Entry::new(
+      Header::{ ..Header::new("dev/null", 0L), typeflag: type_char(), devmajor: 1L, devminor: 3L },
+      Bytes::new(0),
+    ),
+    Entry::new(
+      Header::{ ..Header::new("dev/sda", 0L), typeflag: type_block(), devmajor: 8L, devminor: 0L },
+      Bytes::new(0),
+    ),
+    Entry::new(
+      Header::{ ..Header::new("run/pipe", 0L), typeflag: type_fifo() },
+      Bytes::new(0),
+    ),
+    Entry::new(Header::hardlink("hard_hello.txt", "hello.txt"), Bytes::new(0)),
+    Entry::new(
+      Header::{
+        ..Header::new("global", 0L),
+        typeflag: type_x_global_header(),
+        mode: 0L,
+        pax_records: [("comment", "global record"), ("PION.g", "1")],
+      },
+      Bytes::new(0),
+    ),
+    Entry::new(
+      Header::{ ..Header::new("after-global.txt", 1L), pax_records: [("PION.k", "v")] },
+      "z".to_bytes(),
+    ),
+  ]
+}
+
+///| Stream all entries through `StreamWriter`, splitting payloads into `split` pieces.
+fn st_stream_write_all(entries : Array[Entry], split : Int) -> Result[(Bytes, Int64), TarError] {
+  let sink = StSink::{ parts: [], fail_at: -1, calls: 0 }
+  let w = StreamWriter::new(fn(b : Bytes) -> Result[Unit, String] {
+    sink.parts.push(b)
+    Ok(())
+  })
+  let mut i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    match w.write_header(e.header) {
+      Ok(_) => ()
+      Err(err) => return Err(err)
+    }
+    let n = e.data.length()
+    let mut p = 0
+    let piece = if split <= 1 { if n > 0 { n } else { 1 } } else { n / split + 1 }
+    while p < n {
+      let q = if p + piece < n { p + piece } else { n }
+      match w.write_data(e.data.slice(p, q)) {
+        Ok(_) => ()
+        Err(err) => return Err(err)
+      }
+      p = q
+    }
+    i = i + 1
+  }
+  let total = match w.finish() {
+    Ok(t) => t
+    Err(err) => return Err(err)
+  }
+  st_assert(total == w.bytes_written(), "finish total == bytes_written")
+  Ok((st_join(sink.parts), total))
+}
+
+///|
+test "stream_writer_byte_identical_to_writer" {
+  let entries = st_writer_entries()
+  let want = match write_all(entries) {
+    Ok(b) => b
+    Err(e) => {
+      st_assert(false, "write_all: " + error_message(e))
+      Bytes::new(0)
+    }
+  }
+  let splits = [1, 2, 3, 7]
+  let mut si = 0
+  while si < splits.length() {
+    match st_stream_write_all(entries, splits[si]) {
+      Ok((got, total)) => {
+        st_assert(total == want.length().to_int64(), "stream total bytes == writer length")
+        st_assert(bytes_eq(got, want), "stream bytes == writer bytes split=" + splits[si].to_string())
+      }
+      Err(e) => st_assert(false, "stream write: " + error_message(e))
+    }
+    si = si + 1
+  }
+  // Each entry on its own and the empty archive are byte-identical as well.
+  let mut i = 0
+  while i < entries.length() {
+    let one = [entries[i]]
+    let w1 = match write_all(one) {
+      Ok(b) => b
+      Err(e) => {
+        st_assert(false, "write_all one: " + error_message(e))
+        Bytes::new(0)
+      }
+    }
+    match st_stream_write_all(one, 1) {
+      Ok((got, _)) => st_assert(bytes_eq(got, w1), "single entry parity #" + i.to_string())
+      Err(e) => st_assert(false, "stream one: " + error_message(e))
+    }
+    i = i + 1
+  }
+  match st_stream_write_all([], 1) {
+    Ok((got, total)) => {
+      st_assert(total == 1024L && got.length() == 1024, "empty archive is 1024 zero bytes")
+      match write_all([]) {
+        Ok(b) => st_assert(bytes_eq(got, b), "empty archive parity")
+        Err(_) => st_assert(false, "write_all empty")
+      }
+    }
+    Err(e) => st_assert(false, "stream empty: " + error_message(e))
+  }
+  // Rejected headers report the same errors as `Writer` (e.g. V7 output format, NUL in name).
+  let bad = [
+    Header::{ ..Header::new("v7.txt", 0L), format: TarFormat::V7 },
+    Header::new("nul\u{0}name", 0L),
+    Header::new("trailing/", 1L),
+  ]
+  let mut bi = 0
+  while bi < bad.length() {
+    let w = Writer::new()
+    let sw = StreamWriter::new(fn(_b : Bytes) -> Result[Unit, String] { Ok(()) })
+    let a = match w.write_header(bad[bi]) {
+      Ok(_) => "ok"
+      Err(e) => error_message(e)
+    }
+    let b = match sw.write_header(bad[bi]) {
+      Ok(_) => "ok"
+      Err(e) => error_message(e)
+    }
+    st_assert(a == b && a != "ok", "bad header error parity: " + a + " vs " + b)
+    st_assert(sw.bytes_written() == 0L, "rejected header writes nothing")
+    bi = bi + 1
+  }
+}
+
+///|
+test "stream_writer_then_stream_reader_roundtrip" {
+  let entries = st_writer_entries()
+  let archive = match st_stream_write_all(entries, 3) {
+    Ok((b, _)) => b
+    Err(e) => {
+      st_assert(false, "stream write: " + error_message(e))
+      Bytes::new(0)
+    }
+  }
+  st_check_parity("stream-writer-archive", archive, Limits::default(), true)
+  let r = StreamReader::new(st_src(archive, 0, 0))
+  let mut idx = 0
+  while true {
+    match r.next() {
+      Ok(Some(h)) => {
+        let d = match r.read_data() {
+          Ok(b) => b
+          Err(e) => {
+            st_assert(false, "read_data: " + error_message(e))
+            Bytes::new(0)
+          }
+        }
+        if h.typeflag != type_x_global_header() {
+          st_assert(bytes_eq(d, entries[idx].data), "roundtrip data #" + idx.to_string())
+        }
+        idx = idx + 1
+      }
+      Ok(None) => break
+      Err(e) => {
+        st_assert(false, "next: " + error_message(e))
+        break
+      }
+    }
+  }
+  st_assert(idx == entries.length(), "roundtrip entry count")
+  st_assert(r.bytes_read() == archive.length().to_int64(), "bytes_read == archive length")
+}
+
+///| Linear, chunking-independent 64-bit content hash: `sum_k W_k * (2k + 1)` over little-endian words.
+fn st_hash_feed(h : Int64, b : Bytes, off : Int64) -> Int64 {
+  let n = b.length()
+  let mut acc = h
+  let mut i = 0
+  while i < n && ((off + i.to_int64()) & 7L) != 0L {
+    let pos = off + i.to_int64()
+    acc = acc + (b[i].to_int().to_int64() << ((pos & 7L).to_int() * 8)) * ((pos >> 3) * 2L + 1L)
+    i = i + 1
+  }
+  let mut k = (off + i.to_int64()) >> 3
+  while i + 8 <= n {
+    let w = b.read_i64_le(i)
+    acc = acc + w * (k * 2L + 1L)
+    k = k + 1L
+    i = i + 8
+  }
+  while i < n {
+    let pos = off + i.to_int64()
+    acc = acc + (b[i].to_int().to_int64() << ((pos & 7L).to_int() * 8)) * ((pos >> 3) * 2L + 1L)
+    i = i + 1
+  }
+  acc
+}
+
+///| Size of one synthetic payload block (1 MiB).
+let st_block : Int = 1048576
+
+///| Two alternating 1 MiB payload blocks.
+fn st_blocks() -> (Bytes, Bytes) {
+  let a = Bytes::new(st_block)
+  let b = Bytes::new(st_block)
+  let mut i = 0
+  while i < st_block {
+    a[i] = ((i * 131 + 17) & 255).to_byte()
+    b[i] = ((i * 29 + 101) & 255).to_byte()
+    i = i + 1
+  }
+  (a, b)
+}
+
+///| Expected hash of a `size`-byte payload built from alternating blocks, using per-block word sums.
+fn st_expected_hash(size : Int64, a : Bytes, b : Bytes) -> Int64 {
+  let a0 = st_hash_feed(0L, a, 0L)
+  let b0 = st_hash_feed(0L, b, 0L)
+  // Plain word sums S = sum W_i, so block at word offset k0 contributes H0 + 2*k0*S.
+  let mut sa = 0L
+  let mut sb = 0L
+  let mut i = 0
+  while i < st_block {
+    sa = sa + (a[i].to_int().to_int64() << ((i & 7) * 8))
+    sb = sb + (b[i].to_int().to_int64() << ((i & 7) * 8))
+    i = i + 1
+  }
+  let mut h = 0L
+  let mut off = 0L
+  let mut j = 0L
+  let blk = st_block.to_int64()
+  while off + blk <= size {
+    let k0 = off >> 3
+    if (j & 1L) == 0L {
+      h = h + a0 + 2L * k0 * sa
+    } else {
+      h = h + b0 + 2L * k0 * sb
+    }
+    off = off + blk
+    j = j + 1L
+  }
+  if off < size {
+    let rest = (size - off).to_int()
+    let src = if (j & 1L) == 0L { a } else { b }
+    h = st_hash_feed(h, src.slice(0, rest), off)
+  }
+  h
+}
+
+///| Pull-driven pipeline: the reader's source closure advances a `StreamWriter` one step at a time.
+struct StPipe {
+  q : Array[Bytes]
+  mut qi : Int
+  mut stage : Int
+  mut sent : Int64
+  mut block_no : Int64
+  mut err : String
+}
+
+///| Build a pull source producing `[big (size), tail.txt]` through `StreamWriter` lazily.
+fn st_pipeline(
+  size : Int64,
+  a : Bytes,
+  b : Bytes,
+  big_fmt : TarFormat,
+) -> ((Int) -> Result[Bytes, String], StreamWriter) {
+  let pipe = StPipe::{ q: [], qi: 0, stage: 0, sent: 0L, block_no: 0L, err: "" }
+  let w = StreamWriter::new(fn(c : Bytes) -> Result[Unit, String] {
+    pipe.q.push(c)
+    Ok(())
+  })
+  let blk = st_block.to_int64()
+  let src = fn(_n : Int) -> Result[Bytes, String] {
+    while pipe.qi >= pipe.q.length() && pipe.stage < 5 {
+      if pipe.qi > 0 {
+        pipe.q.clear()
+        pipe.qi = 0
+      }
+      let res : Result[Unit, TarError] = if pipe.stage == 0 {
+        pipe.stage = 1
+        w.write_header(
+          Header::{
+            ..Header::new("big/virtual.bin", size),
+            mod_time: Timestamp::unix(1700000000L, 0L),
+            format: big_fmt,
+          },
+        )
+      } else if pipe.stage == 1 {
+        let rem = size - pipe.sent
+        if rem <= 0L {
+          pipe.stage = 2
+          Ok(())
+        } else {
+          let src_blk = if (pipe.block_no & 1L) == 0L { a } else { b }
+          let piece = if rem < blk { src_blk.slice(0, rem.to_int()) } else { src_blk }
+          pipe.sent = pipe.sent + piece.length().to_int64()
+          pipe.block_no = pipe.block_no + 1L
+          w.write_data(piece)
+        }
+      } else if pipe.stage == 2 {
+        pipe.stage = 3
+        w.write_header(Header::new("tail.txt", 10L))
+      } else if pipe.stage == 3 {
+        pipe.stage = 4
+        w.write_data("tail-data\n".to_bytes())
+      } else {
+        pipe.stage = 5
+        match w.finish() {
+          Ok(_) => Ok(())
+          Err(e) => Err(e)
+        }
+      }
+      match res {
+        Ok(_) => ()
+        Err(e) => return Err("pipeline writer: " + error_message(e))
+      }
+    }
+    if pipe.qi >= pipe.q.length() {
+      return Ok(Bytes::new(0))
+    }
+    let c = pipe.q[pipe.qi]
+    pipe.qi = pipe.qi + 1
+    Ok(c)
+  }
+  (src, w)
+}
+
+///| Hash accumulator for `copy_data` sinks.
+struct StHash {
+  mut h : Int64
+  mut off : Int64
+  mut calls : Int
+}
+
+///| Archive size of `[big(size), tail.txt(10)]` including the EOF trailer.
+fn st_pipeline_archive_size(size : Int64, big_fmt : TarFormat) -> Int64 {
+  // USTAR fits sizes < 8 GiB; Unknown/PAX for >= 8 GiB adds a PAX header (512 + 512 records block);
+  // GNU uses base-256 in a single header block.
+  let big_hdr = if size >= 8589934592L && format_equals(big_fmt, TarFormat::Unknown) {
+    1536L
+  } else {
+    512L
+  }
+  big_hdr + padded_size(size) + 512L + 512L + 1024L
+}
+
+///| Run a full >2 GiB pipeline: copy the big entry through `copy_data` and verify the tail entry.
+fn st_run_big_copy(size : Int64, big_fmt : TarFormat) -> Unit {
+  let (a, b) = st_blocks()
+  let (src, w) = st_pipeline(size, a, b, big_fmt)
+  let r = StreamReader::with_limits(src, Limits::streaming())
+  let h1 = match r.next() {
+    Ok(Some(h)) => h
+    _ => {
+      st_assert(false, "big header")
+      Header::new("", 0L)
+    }
+  }
+  st_assert(h1.name == "big/virtual.bin" && h1.size == size, "big header fields")
+  let acc = StHash::{ h: 0L, off: 0L, calls: 0 }
+  let copied = match
+  r.copy_data(
+    fn(c : Bytes) -> Result[Unit, String] {
+      acc.h = st_hash_feed(acc.h, c, acc.off)
+      acc.off = acc.off + c.length().to_int64()
+      acc.calls = acc.calls + 1
+      Ok(())
+    },
+    st_block,
+  ) {
+    Ok(n) => n
+    Err(e) => {
+      st_assert(false, "copy_data: " + error_message(e))
+      0L
+    }
+  }
+  st_assert(copied == size && acc.off == size, "copy_data byte count == size")
+  st_assert(acc.h == st_expected_hash(size, a, b), "copy_data content hash")
+  match r.next() {
+    Ok(Some(h)) => st_assert(h.name == "tail.txt" && h.size == 10L, "tail header")
+    _ => st_assert(false, "tail header missing")
+  }
+  match r.read_data() {
+    Ok(d) => st_assert(d.to_string() == "tail-data\n", "tail data")
+    Err(e) => st_assert(false, "tail read: " + error_message(e))
+  }
+  match r.next() {
+    Ok(None) => ()
+    _ => st_assert(false, "EOF after tail")
+  }
+  let want_total = st_pipeline_archive_size(size, big_fmt)
+  st_assert(w.bytes_written() == want_total, "bytes_written == " + want_total.to_string())
+  st_assert(r.bytes_read() == want_total, "bytes_read == " + want_total.to_string())
+  st_assert(r.bytes_read() > 2200000000L, "bytes_read > 2.2e9")
+}
+
+///|
+test "stream_over_2gib_virtual_roundtrip_copy_data" {
+  // 2.2 GB + odd tail: non-multiple of 512, 8 and 1 MiB; USTAR octal size field.
+  st_run_big_copy(2200012345L, TarFormat::Unknown)
+}
+
+///|
+test "stream_over_2gib_virtual_roundtrip_skip_to_tail" {
+  let size = 2300000001L
+  let (a, b) = st_blocks()
+  let (src, w) = st_pipeline(size, a, b, TarFormat::Unknown)
+  let r = StreamReader::with_limits(src, Limits::streaming())
+  match r.next() {
+    Ok(Some(h)) => st_assert(h.size == size, "big header size")
+    _ => st_assert(false, "big header")
+  }
+  // Read only a few bytes, then skip the remaining >2 GiB in bounded chunks.
+  match r.read_chunk(100) {
+    Ok(c) => {
+      st_assert(c.length() == 100, "partial read 100")
+      st_assert(bytes_eq(c, a.slice(0, 100)), "partial read content")
+    }
+    Err(e) => st_assert(false, "partial read: " + error_message(e))
+  }
+  match r.next() {
+    Ok(Some(h)) => st_assert(h.name == "tail.txt", "tail after skip")
+    _ => st_assert(false, "tail after skip missing")
+  }
+  match r.read_data() {
+    Ok(d) => st_assert(d.to_string() == "tail-data\n", "tail data after skip")
+    Err(e) => st_assert(false, "tail read: " + error_message(e))
+  }
+  match r.next() {
+    Ok(None) => ()
+    _ => st_assert(false, "EOF after skip")
+  }
+  st_assert(w.bytes_written() > 2200000000L, "bytes_written > 2.2e9")
+  st_assert(r.bytes_read() == w.bytes_written(), "bytes_read == bytes_written after skip")
+}
+
+///|
+test "stream_over_8gib_headers_match_writer_pax_and_gnu" {
+  let size = 9000000000L
+  let fmts = [TarFormat::Unknown, TarFormat::Pax, TarFormat::Gnu]
+  let mut fi = 0
+  while fi < fmts.length() {
+    let hdr = Header::{
+      ..Header::new("huge.bin", size),
+      mod_time: Timestamp::unix(1700000000L, 0L),
+      format: fmts[fi],
+    }
+    let w = Writer::new()
+    match w.write_header(hdr) {
+      Ok(_) => ()
+      Err(e) => st_assert(false, "Writer header: " + error_message(e))
+    }
+    writer_flush_sb(w)
+    let want = st_join(w.chunks)
+    let sink = StSink::{ parts: [], fail_at: -1, calls: 0 }
+    let sw = StreamWriter::new(fn(c : Bytes) -> Result[Unit, String] {
+      sink.parts.push(c)
+      Ok(())
+    })
+    match sw.write_header(hdr) {
+      Ok(_) => ()
+      Err(e) => st_assert(false, "StreamWriter header: " + error_message(e))
+    }
+    let got = st_join(sink.parts)
+    st_assert(bytes_eq(got, want), ">8 GiB header bytes parity fmt=" + format_to_string(fmts[fi]))
+    st_assert(sw.bytes_written() == want.length().to_int64(), "header bytes_written")
+    // finish before the payload is written reports the missing byte count.
+    match sw.finish() {
+      Err(IncompleteWrite(rem)) => st_assert(rem == size, "IncompleteWrite(size)")
+      _ => st_assert(false, "expected IncompleteWrite")
+    }
+    // Header-only stream: StreamReader parses the >8 GiB size, read_data refuses a >2 GiB `Bytes`,
+    // and the missing payload surfaces as UnexpectedEof.
+    let r = StreamReader::with_limits(st_src(got, 5, 0), Limits::streaming())
+    match r.next() {
+      Ok(Some(h)) => st_assert(h.size == size && h.name == "huge.bin", "reader >8 GiB size")
+      _ => st_assert(false, "reader >8 GiB header")
+    }
+    match r.read_data() {
+      Err(LimitExceeded(_)) => ()
+      _ => st_assert(false, "read_data on >2 GiB entry must be LimitExceeded")
+    }
+    let r2 = StreamReader::with_limits(st_src(got, 5, 0), Limits::streaming())
+    let _ = r2.next()
+    match r2.read_chunk(4096) {
+      Err(UnexpectedEof) => ()
+      _ => st_assert(false, "truncated payload must be UnexpectedEof")
+    }
+    match r2.next() {
+      Err(UnexpectedEof) => ()
+      _ => st_assert(false, "UnexpectedEof is sticky")
+    }
+    // Default limits reject the entry at the header.
+    let r3 = StreamReader::new(st_src(got, 512, 0))
+    match r3.next() {
+      Err(LimitExceeded(m)) => st_assert(m == "entry size exceeds max_entry_size", "default limit msg")
+      _ => st_assert(false, "default limits must reject >256 MiB entry")
+    }
+    fi = fi + 1
+  }
+}
+
+///| Source that fails with `msg` on call number `fail_call` (1-based).
+fn st_failing_src(data : Bytes, step : Int, fail_call : Int, msg : String) -> (Int) -> Result[Bytes, String] {
+  let inner = st_src(data, step, 0)
+  let cur = StCursor::{ pos: 0, calls: 0 }
+  fn(n : Int) -> Result[Bytes, String] {
+    cur.calls = cur.calls + 1
+    if cur.calls == fail_call {
+      return Err(msg)
+    }
+    inner(n)
+  }
+}
+
+///|
+fn st_is_io(r : Result[Option[Header], TarError], msg : String) -> Bool {
+  match r {
+    Err(IoError(m)) => m == msg
+    _ => false
+  }
+}
+
+///|
+test "stream_reader_io_errors_are_sticky" {
+  let data = td_gnu_tar()
+  // Failure while reading the first header.
+  let r = StreamReader::new(st_failing_src(data, 100, 2, "disk gone"))
+  st_assert(st_is_io(r.next(), "disk gone"), "first next IoError")
+  st_assert(st_is_io(r.next(), "disk gone"), "sticky next")
+  match r.read_chunk(10) {
+    Err(IoError(m)) => st_assert(m == "disk gone", "sticky read_chunk")
+    _ => st_assert(false, "sticky read_chunk")
+  }
+  match r.read_data() {
+    Err(IoError(_)) => ()
+    _ => st_assert(false, "sticky read_data")
+  }
+  st_assert(error_message(TarError::IoError("x")) == "tar: I/O error: x", "IoError message")
+  // Failure in the middle of a payload, for every failing call index.
+  let mut k = 1
+  while k < 40 {
+    let r2 = StreamReader::new(st_failing_src(data, 64, k, "eio"))
+    let mut saw = false
+    let mut loops = 0
+    while loops < 100 {
+      loops = loops + 1
+      match r2.next() {
+        Ok(Some(_)) =>
+        match r2.read_data() {
+          Ok(_) => ()
+          Err(IoError(m)) => {
+            st_assert(m == "eio", "payload io msg")
+            saw = true
+            break
+          }
+          Err(e) => st_assert(false, "unexpected payload error: " + error_message(e))
+        }
+        Ok(None) => break
+        Err(IoError(_)) => {
+          saw = true
+          break
+        }
+        Err(e) => st_assert(false, "unexpected next error: " + error_message(e))
+      }
+    }
+    if saw {
+      st_assert(st_is_io(r2.next(), "eio"), "sticky after payload failure k=" + k.to_string())
+    }
+    k = k + 1
+  }
+  // copy_data sink failure is sticky as well.
+  let r3 = StreamReader::new(st_src(data, 7, 0))
+  let _ = r3.next()
+  let sink = StSink::{ parts: [], fail_at: 2, calls: 0 }
+  match
+  r3.copy_data(
+    fn(_b : Bytes) -> Result[Unit, String] {
+      sink.calls = sink.calls + 1
+      if sink.calls == sink.fail_at {
+        return Err("sink full")
+      }
+      Ok(())
+    },
+    3,
+  ) {
+    Err(IoError(m)) => st_assert(m == "sink full", "copy_data sink error")
+    _ => st_assert(false, "copy_data must fail")
+  }
+  st_assert(st_is_io(r3.next(), "sink full"), "copy_data error sticky")
+}
+
+///|
+test "stream_writer_state_machine_and_io_errors" {
+  let sink = StSink::{ parts: [], fail_at: -1, calls: 0 }
+  let w = StreamWriter::new(fn(b : Bytes) -> Result[Unit, String] {
+    sink.calls = sink.calls + 1
+    if sink.calls == sink.fail_at {
+      return Err("pipe closed")
+    }
+    sink.parts.push(b)
+    Ok(())
+  })
+  match w.write_header(Header::new("a.txt", 3L)) {
+    Ok(_) => ()
+    Err(e) => st_assert(false, "header: " + error_message(e))
+  }
+  match w.write_data("1234".to_bytes()) {
+    Err(WriteTooLong) => ()
+    _ => st_assert(false, "expected WriteTooLong")
+  }
+  match w.write_data("12".to_bytes()) {
+    Ok(_) => ()
+    Err(e) => st_assert(false, "partial data: " + error_message(e))
+  }
+  match w.write_header(Header::new("b.txt", 0L)) {
+    Err(IncompleteWrite(rem)) => st_assert(rem == 1L, "IncompleteWrite(1)")
+    _ => st_assert(false, "expected IncompleteWrite")
+  }
+  match w.finish() {
+    Err(IncompleteWrite(rem)) => st_assert(rem == 1L, "finish IncompleteWrite(1)")
+    _ => st_assert(false, "expected finish IncompleteWrite")
+  }
+  match w.write_data("3".to_bytes()) {
+    Ok(_) => ()
+    Err(e) => st_assert(false, "last byte: " + error_message(e))
+  }
+  match w.finish() {
+    Ok(n) => st_assert(n == 2048L && w.bytes_written() == 2048L, "finish total 2048")
+    Err(e) => st_assert(false, "finish: " + error_message(e))
+  }
+  match w.write_header(Header::new("c.txt", 0L)) {
+    Err(WriteAfterClose) => ()
+    _ => st_assert(false, "header after close")
+  }
+  match w.write_data(Bytes::new(0)) {
+    Err(WriteAfterClose) => ()
+    _ => st_assert(false, "data after close")
+  }
+  match w.finish() {
+    Err(WriteAfterClose) => ()
+    _ => st_assert(false, "finish after close")
+  }
+  let out = st_join(sink.parts)
+  match read_all(out) {
+    Ok(es) => st_assert(es.length() == 1 && es[0].data.to_string() == "123", "state machine archive")
+    Err(e) => st_assert(false, "read back: " + error_message(e))
+  }
+  // Sink failures surface as sticky IoError at every step.
+  let mut k = 1
+  while k <= 4 {
+    let s2 = StSink::{ parts: [], fail_at: k, calls: 0 }
+    let w2 = StreamWriter::new(fn(b : Bytes) -> Result[Unit, String] {
+      s2.calls = s2.calls + 1
+      if s2.calls == s2.fail_at {
+        return Err("pipe closed")
+      }
+      s2.parts.push(b)
+      Ok(())
+    })
+    let r1 = w2.write_header(Header::new("x.bin", 600L))
+    let r2 = match r1 {
+      Ok(_) => w2.write_data(Bytes::new(600))
+      Err(e) => Err(e)
+    }
+    let r3 = match r2 {
+      Ok(_) => match w2.finish() {
+        Ok(_) => Ok(())
+        Err(e) => Err(e)
+      }
+      Err(e) => Err(e)
+    }
+    match r3 {
+      Err(IoError(m)) => st_assert(m == "pipe closed", "io msg")
+      _ => st_assert(false, "sink failure k=" + k.to_string() + " must surface")
+    }
+    match w2.write_header(Header::new("y", 0L)) {
+      Err(IoError(_)) => ()
+      _ => st_assert(false, "writer IoError sticky (header)")
+    }
+    match w2.write_data(Bytes::new(0)) {
+      Err(IoError(_)) => ()
+      _ => st_assert(false, "writer IoError sticky (data)")
+    }
+    match w2.finish() {
+      Err(IoError(_)) => ()
+      _ => st_assert(false, "writer IoError sticky (finish)")
+    }
+    k = k + 1
+  }
+}
+
+///|
+test "stream_reader_limits_and_unsafe_paths" {
+  // Entry-count bomb: many tiny entries, max_entries = 5.
+  let many : Array[Entry] = []
+  let mut i = 0
+  while i < 20 {
+    many.push(Entry::new(Header::new("f" + i.to_string() + ".txt", 1L), "x".to_bytes()))
+    i = i + 1
+  }
+  let archive = match write_all(many) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+  let r = StreamReader::with_limits(st_src(archive, 1, 0), Limits::{ ..Limits::default(), max_entries: 5 })
+  let mut n = 0
+  while true {
+    match r.next() {
+      Ok(Some(_)) => n = n + 1
+      Ok(None) => {
+        st_assert(false, "must hit max_entries")
+        break
+      }
+      Err(LimitExceeded(m)) => {
+        st_assert(m == "archive exceeds max_entries", "max_entries msg")
+        break
+      }
+      Err(e) => {
+        st_assert(false, "unexpected: " + error_message(e))
+        break
+      }
+    }
+  }
+  st_assert(n == 5, "exactly 5 entries before max_entries")
+  // PAX bomb: a single huge PAX record is rejected before it is buffered.
+  let big_val = str_repeat("A", 70000)
+  let pax_arch = match write_all([
+    Entry::new(Header::{ ..Header::new("p.txt", 0L), pax_records: [("PION.big", big_val)] }, Bytes::new(0)),
+  ]) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+  let rp = StreamReader::with_limits(st_src(pax_arch, 4096, 0), Limits::{ ..Limits::default(), max_pax_bytes: 65536 })
+  match rp.next() {
+    Err(LimitExceeded(m)) => st_assert(m == "PAX header exceeds max_pax_bytes", "pax bomb msg")
+    _ => st_assert(false, "pax bomb must be rejected")
+  }
+  // Sparse-hole limit on the GNU sparse testdata.
+  let rs = StreamReader::with_limits(st_src(td_sparse_formats_tar(), 3, 0), Limits::{ ..Limits::default(), max_sparse_holes: 1 })
+  match rs.next() {
+    Err(LimitExceeded(_)) => ()
+    _ => st_assert(false, "sparse hole limit")
+  }
+  // Unsafe names stream through unchanged and are rejected by `clean_extract_path`.
+  let evil = ["../etc/passwd", "/abs/path", "a/../../b", "C:\\win.ini", "dir/NUL", "ok/file.txt"]
+  let ents : Array[Entry] = []
+  i = 0
+  while i < evil.length() {
+    ents.push(Entry::new(Header::new(evil[i], 0L), Bytes::new(0)))
+    i = i + 1
+  }
+  let ea = match write_all(ents) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+  let re = StreamReader::new(st_src(ea, 13, 0))
+  let mut safe = 0
+  let mut seen = 0
+  while true {
+    match re.next() {
+      Ok(Some(h)) => {
+        st_assert(h.name == evil[seen], "name preserved")
+        match clean_extract_path(h.name) {
+          Ok(p) => {
+            st_assert(p == "ok/file.txt", "only the safe path survives")
+            safe = safe + 1
+          }
+          Err(_) => ()
+        }
+        seen = seen + 1
+      }
+      Ok(None) => break
+      Err(e) => {
+        st_assert(false, "evil stream: " + error_message(e))
+        break
+      }
+    }
+  }
+  st_assert(seen == 6 && safe == 1, "unsafe path filtering")
+}
+
+///|
+test "stream_reader_sparse_read_chunk_matches_reader" {
+  let data = td_sparse_formats_tar()
+  let want = match read_all(data) {
+    Ok(es) => es
+    Err(_) => []
+  }
+  st_assert(want.length() == 5, "sparse-formats has 5 entries")
+  let sizes = [1, 3, 17, 512, 4096, 100000]
+  let mut si = 0
+  while si < sizes.length() {
+    let r = StreamReader::new(st_src(data, 0, 0))
+    let mut idx = 0
+    while true {
+      match r.next() {
+        Ok(Some(h)) => {
+          st_assert(r.is_sparse() == (idx < 4), "is_sparse #" + idx.to_string())
+          let parts : Array[Bytes] = []
+          while true {
+            match r.read_chunk(sizes[si]) {
+              Ok(c) => {
+                if c.length() == 0 {
+                  break
+                }
+                parts.push(c)
+              }
+              Err(e) => {
+                st_assert(false, "sparse read_chunk: " + error_message(e))
+                break
+              }
+            }
+          }
+          let got = st_join(parts)
+          st_assert(got.length().to_int64() == h.size, "sparse logical size")
+          st_assert(bytes_eq(got, want[idx].data), "sparse content #" + idx.to_string())
+          idx = idx + 1
+        }
+        Ok(None) => break
+        Err(e) => {
+          st_assert(false, "sparse next: " + error_message(e))
+          break
+        }
+      }
+    }
+    st_assert(idx == 5, "5 sparse-formats entries")
+    si = si + 1
+  }
+}
