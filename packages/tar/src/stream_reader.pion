@@ -1,0 +1,554 @@
+///| Callback-driven streaming TAR reader with constant memory for payloads of any size.
+///|
+///| Header parsing is delegated verbatim to the in-memory `Reader` (USTAR / PAX `x` + `g` / GNU `L` `K`
+///| base-256 / V7 / STAR / GNU sparse oldgnu, 0.0, 0.1, 1.0) run over a bounded look-ahead window of the
+///| stream: every header, PAX/GNU meta payload, old-GNU sparse extension block and sparse 1.0 map is parsed
+///| by exactly the same code as `Reader`, so field values, `Limits` checks and error messages are identical.
+///| Payload bytes never enter that window beyond the bytes the source already handed over; they are
+///| streamed (or skipped) in bounded chunks with `Int64` accounting, so entries and archives may exceed 2 GiB.
+
+///| Payload bytes skipped per source request when draining unread data and padding.
+let stream_skip_chunk : Int = 65536
+
+///| Largest logical payload `read_data` materializes into one `Bytes` (same cap as `Writer`).
+let stream_max_bytes : Int64 = 2147482624L
+
+///| Callback-driven streaming TAR archive reader (zero `World`).
+///|
+///| `read_chunk(n)` must return the next bytes of the archive: any non-empty length (fewer or more than `n`)
+///| is accepted, an empty `Bytes` means end of stream, and `Err(msg)` is reported as `TarError::IoError(msg)`.
+///| Ownership of returned chunks passes to the reader; payload `Bytes` handed back by
+///| `StreamReader::read_chunk` / `read_data` / `copy_data` may alias them.
+pub struct StreamReader {
+  src : (Int) -> Result[Bytes, String]
+  limits : Limits
+  hdr_limits : Limits
+  hdr_budget : Int
+  mut buf : Bytes
+  mut head : Int
+  mut len : Int
+  mut src_eof : Bool
+  mut consumed : Int64
+  mut entries_read : Int
+  mut eof : Bool
+  mut sticky_err : Option[TarError]
+  mut cur_phys_rem : Int64
+  mut cur_pad : Int64
+  mut cur_logical_size : Int64
+  mut cur_logical_pos : Int64
+  mut cur_is_sparse : Bool
+  mut cur_sparse_datas : Array[SparseEntry]
+  mut cur_sparse_idx : Int
+  mut cur_seg_done : Int64
+  mut cur_data_read : Bool
+  empty_sparse : Array[SparseEntry]
+  empty_bytes : Bytes
+}
+
+///| Create a new `StreamReader` with default security limits (`Limits::default()`).
+pub fn StreamReader::new(read_chunk : (Int) -> Result[Bytes, String]) -> StreamReader {
+  StreamReader::with_limits(read_chunk, Limits::default())
+}
+
+///| Create a new `StreamReader` with explicit resource limits (see `Limits::streaming()` for >256 MiB entries).
+pub fn StreamReader::with_limits(
+  read_chunk : (Int) -> Result[Bytes, String],
+  limits : Limits,
+) -> StreamReader {
+  let empty_sp : Array[SparseEntry] = []
+  // Look-ahead budget for one header chain: up to three meta payloads (`x`, `L`, `K`) plus an old-GNU
+  // sparse extension or sparse 1.0 map (each capped by `max_pax_bytes`), their padding and header blocks.
+  let pax = if limits.max_pax_bytes > 0 { limits.max_pax_bytes.to_int64() } else { 0L }
+  let mut budget = pax * 4L + 8192L
+  if budget > 1073741824L {
+    budget = 1073741824L
+  }
+  StreamReader::{
+    src: read_chunk,
+    limits: limits,
+    // The window parser sees one entry at a time; the archive-wide entry count is enforced here.
+    hdr_limits: Limits::{ ..limits, max_entries: 2147483647 },
+    hdr_budget: budget.to_int(),
+    buf: Bytes::new(0),
+    head: 0,
+    len: 0,
+    src_eof: false,
+    consumed: 0L,
+    entries_read: 0,
+    eof: false,
+    sticky_err: Option::None,
+    cur_phys_rem: 0L,
+    cur_pad: 0L,
+    cur_logical_size: 0L,
+    cur_logical_pos: 0L,
+    cur_is_sparse: false,
+    cur_sparse_datas: empty_sp,
+    cur_sparse_idx: 0,
+    cur_seg_done: 0L,
+    cur_data_read: true,
+    empty_sparse: empty_sp,
+    empty_bytes: Bytes::new(0),
+  }
+}
+
+///| Set the sticky error and return it.
+fn stream_fail(self : StreamReader, err : TarError) -> TarError {
+  self.sticky_err = Option::Some(err)
+  err
+}
+
+///| Returns true if the current entry is a sparse file.
+pub fn StreamReader::is_sparse(self : StreamReader) -> Bool {
+  self.cur_is_sparse
+}
+
+///| Returns the sparse data fragments of the current entry (empty for non-sparse entries).
+pub fn StreamReader::sparse_entries(self : StreamReader) -> Array[SparseEntry] {
+  self.cur_sparse_datas
+}
+
+///| Total archive bytes consumed so far (headers, payloads, padding and EOF blocks).
+pub fn StreamReader::bytes_read(self : StreamReader) -> Int64 {
+  self.consumed
+}
+
+///| Take up to `max` buffered-or-fresh bytes (`max > 0`); empty only at end of stream.
+///| Never copies: returns a slice of the look-ahead buffer or of the source chunk itself.
+fn stream_take(self : StreamReader, max : Int) -> Result[Bytes, TarError] {
+  if self.len > 0 {
+    let n = if self.len < max { self.len } else { max }
+    let out = self.buf.slice(self.head, self.head + n)
+    self.head = self.head + n
+    self.len = self.len - n
+    self.consumed = self.consumed + n.to_int64()
+    if self.len == 0 {
+      // Drop the look-ahead buffer so a large header window is not retained while payloads stream.
+      self.buf = self.empty_bytes
+      self.head = 0
+    }
+    return Ok(out)
+  }
+  if self.src_eof {
+    return Ok(self.empty_bytes)
+  }
+  let c = match self.src(max) {
+    Ok(b) => b
+    Err(msg) => return Err(TarError::IoError(msg))
+  }
+  let cn = c.length()
+  if cn == 0 {
+    self.src_eof = true
+    return Ok(self.empty_bytes)
+  }
+  if cn > max {
+    // Over-long chunk: keep the surplus as the look-ahead buffer (zero copy).
+    self.buf = c
+    self.head = max
+    self.len = cn - max
+    self.consumed = self.consumed + max.to_int64()
+    return Ok(c.slice(0, max))
+  }
+  self.consumed = self.consumed + cn.to_int64()
+  Ok(c)
+}
+
+///| Grow the look-ahead window to at least `target` bytes (or until end of stream).
+///| Always assembles into a fresh buffer so slices handed out earlier are never overwritten.
+fn stream_fill(self : StreamReader, target : Int) -> Result[Unit, TarError] {
+  if self.len >= target || self.src_eof {
+    return Ok(())
+  }
+  let mut nb = Bytes::new(target)
+  if self.len > 0 {
+    self.buf.blit_to(nb, self.head, 0, self.len)
+  }
+  let mut have = self.len
+  while have < target {
+    let c = match self.src(target - have) {
+      Ok(b) => b
+      Err(msg) => {
+        // Keep what was already read so the error is the only observable effect.
+        self.buf = nb
+        self.head = 0
+        self.len = have
+        return Err(TarError::IoError(msg))
+      }
+    }
+    let cn = c.length()
+    if cn == 0 {
+      self.src_eof = true
+      break
+    }
+    if have + cn > nb.length() {
+      let grown = Bytes::new(have + cn)
+      nb.blit_to(grown, 0, 0, have)
+      nb = grown
+    }
+    c.blit_to(nb, 0, have, cn)
+    have = have + cn
+  }
+  self.buf = nb
+  self.head = 0
+  self.len = have
+  Ok(())
+}
+
+///| Drop `n <= self.len` look-ahead bytes as consumed archive bytes.
+fn stream_advance(self : StreamReader, n : Int) -> Unit {
+  self.head = self.head + n
+  self.len = self.len - n
+  self.consumed = self.consumed + n.to_int64()
+  if self.len == 0 {
+    self.buf = self.empty_bytes
+    self.head = 0
+  }
+}
+
+///| Skip `n` physical bytes in bounded chunks. Returns the number of bytes that could not be skipped
+///| because the stream ended (0 on success).
+fn stream_skip(self : StreamReader, n : Int64) -> Result[Int64, TarError] {
+  let mut rem = n
+  while rem > 0L {
+    let want = if rem < stream_skip_chunk.to_int64() { rem.to_int() } else { stream_skip_chunk }
+    let c = match stream_take(self, want) {
+      Ok(b) => b
+      Err(e) => return Err(e)
+    }
+    if c.length() == 0 {
+      return Ok(rem)
+    }
+    rem = rem - c.length().to_int64()
+  }
+  Ok(0L)
+}
+
+///| Advance to the next entry header. Returns `Ok(None)` at normal EOF.
+///| Any unread payload and padding of the previous entry is skipped in bounded chunks.
+pub fn StreamReader::next(self : StreamReader) -> Result[Option[Header], TarError] {
+  match self.sticky_err {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if self.eof {
+    return Ok(Option::None)
+  }
+  // Skip unread payload (a truncated payload is an error, as in `Reader`).
+  if self.cur_phys_rem > 0L {
+    match stream_skip(self, self.cur_phys_rem) {
+      Ok(0L) => ()
+      Ok(_) => return Err(stream_fail(self, TarError::UnexpectedEof))
+      Err(e) => return Err(stream_fail(self, e))
+    }
+    self.cur_phys_rem = 0L
+  }
+  self.cur_data_read = true
+  // Skip padding (an archive ending inside the padding is a normal EOF, as in `Reader`).
+  if self.cur_pad > 0L {
+    let pad = self.cur_pad
+    self.cur_pad = 0L
+    match stream_skip(self, pad) {
+      Ok(0L) => ()
+      Ok(_) => {
+        self.eof = true
+        return Ok(Option::None)
+      }
+      Err(e) => return Err(stream_fail(self, e))
+    }
+  }
+  if self.len < 512 && !self.src_eof {
+    match stream_fill(self, 512) {
+      Ok(_) => ()
+      Err(e) => return Err(stream_fail(self, e))
+    }
+  }
+  while true {
+    let win = self.buf.slice(self.head, self.head + self.len)
+    let r = Reader::with_limits(win, self.hdr_limits)
+    let res = r.next()
+    let pax_need = if self.limits.max_pax_bytes > 512 {
+      self.limits.max_pax_bytes.to_int64()
+    } else {
+      512L
+    }
+    let max_need = pax_need + 1024L
+    let need_more = !self.src_eof &&
+    (match res {
+      // `Reader` stopped before the end of the window only on a genuine double zero-block EOF.
+      // A window that starts with the complete 1024-byte EOF marker is final as well: never pull
+      // (and possibly block on) bytes past the end-of-archive marker of a framed or live stream.
+      Ok(None) =>
+      r.pos >= self.len.to_int64() &&
+      !(
+        r.pos == 1024L &&
+        self.len >= 1024 &&
+        is_zero_block(win, 0) &&
+        is_zero_block(win, 512)
+      )
+      // A `g` header whose payload padding was cut by the window end: `Reader` clamps to the window
+      // end, which leaves its position off the 512-byte grid (a complete, aligned `g` is final).
+      Ok(Some(h)) => h.typeflag == type_x_global_header() && (r.pos & 511L) != 0L
+      // Every look-ahead `Reader` performs past its position is bounded by one meta payload / sparse
+      // map (`max_pax_bytes`) plus a header block; with that much in the window, the EOF is inherent
+      // to the archive (e.g. a sparse 1.0 map longer than the entry) and is reported as is.
+      Err(UnexpectedEof) => self.len.to_int64() - r.pos < max_need
+      _ => false
+    })
+    if need_more {
+      if self.len >= self.hdr_budget {
+        return Err(
+          stream_fail(
+            self,
+            TarError::LimitExceeded("header chain exceeds streaming look-ahead budget"),
+          ),
+        )
+      }
+      let mut target = if self.len < 1024 { 1024 } else { self.len * 2 }
+      if target > self.hdr_budget {
+        target = self.hdr_budget
+      }
+      match stream_fill(self, target) {
+        Ok(_) => ()
+        Err(e) => return Err(stream_fail(self, e))
+      }
+      continue
+    }
+    match res {
+      Ok(Some(hdr)) => {
+        self.entries_read = self.entries_read + 1
+        if self.entries_read > self.limits.max_entries {
+          return Err(stream_fail(self, TarError::LimitExceeded("archive exceeds max_entries")))
+        }
+        let hdr_bytes = r.cur_data_start
+        stream_advance(self, hdr_bytes.to_int())
+        self.cur_is_sparse = r.cur_is_sparse
+        self.cur_sparse_datas = if r.cur_is_sparse {
+          r.cur_sparse_datas
+        } else {
+          self.empty_sparse
+        }
+        self.cur_phys_rem = r.cur_data_len
+        self.cur_pad = r.cur_pad
+        self.cur_logical_size = if r.cur_is_sparse {
+          r.cur_logical_size
+        } else {
+          r.cur_data_len
+        }
+        self.cur_logical_pos = 0L
+        self.cur_sparse_idx = 0
+        self.cur_seg_done = 0L
+        self.cur_data_read = r.cur_data_read
+        return Ok(Option::Some(hdr))
+      }
+      Ok(None) => {
+        let end = if r.pos < self.len.to_int64() { r.pos.to_int() } else { self.len }
+        stream_advance(self, end)
+        self.eof = true
+        return Ok(Option::None)
+      }
+      Err(e) => {
+        // `Reader` counts an entry before checking its size limits; report the entry-count limit first.
+        if r.entries_read > 0 && self.entries_read >= self.limits.max_entries {
+          return Err(stream_fail(self, TarError::LimitExceeded("archive exceeds max_entries")))
+        }
+        return Err(stream_fail(self, e))
+      }
+    }
+  }
+  Ok(Option::None)
+}
+
+///| Read exactly `n` physical payload bytes into `out[dst..dst+n]`.
+fn stream_read_into(self : StreamReader, out : Bytes, dst : Int, n : Int) -> Result[Unit, TarError] {
+  let mut p = 0
+  while p < n {
+    let c = match stream_take(self, n - p) {
+      Ok(b) => b
+      Err(e) => return Err(e)
+    }
+    let cn = c.length()
+    if cn == 0 {
+      return Err(TarError::UnexpectedEof)
+    }
+    c.blit_to(out, 0, dst + p, cn)
+    p = p + cn
+  }
+  self.cur_phys_rem = self.cur_phys_rem - n.to_int64()
+  Ok(())
+}
+
+///| Stream up to `max_bytes` logical bytes of the current entry (empty `Bytes` at entry EOF).
+///| Sparse holes are expanded with zeros; returns exactly `min(max_bytes, remaining)` bytes.
+pub fn StreamReader::read_chunk(self : StreamReader, max_bytes : Int) -> Result[Bytes, TarError] {
+  match self.sticky_err {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if max_bytes <= 0 || self.cur_data_read {
+    return Ok(self.empty_bytes)
+  }
+  let rem = self.cur_logical_size - self.cur_logical_pos
+  if rem <= 0L {
+    self.cur_data_read = true
+    if self.cur_is_sparse && self.cur_phys_rem > 0L {
+      return Err(
+        stream_fail(self, TarError::InvalidSparse("sparse file contains unreferenced data")),
+      )
+    }
+    return Ok(self.empty_bytes)
+  }
+  let want64 = if rem < max_bytes.to_int64() { rem } else { max_bytes.to_int64() }
+  let want = want64.to_int()
+  if !self.cur_is_sparse {
+    let first = match stream_take(self, want) {
+      Ok(b) => b
+      Err(e) => return Err(stream_fail(self, e))
+    }
+    let fl = first.length()
+    if fl == 0 {
+      return Err(stream_fail(self, TarError::UnexpectedEof))
+    }
+    let out = if fl == want {
+      self.cur_phys_rem = self.cur_phys_rem - want64
+      first
+    } else {
+      let o = Bytes::new(want)
+      first.blit_to(o, 0, 0, fl)
+      self.cur_phys_rem = self.cur_phys_rem - fl.to_int64()
+      match stream_read_into(self, o, fl, want - fl) {
+        Ok(_) => ()
+        Err(e) => return Err(stream_fail(self, e))
+      }
+      o
+    }
+    self.cur_logical_pos = self.cur_logical_pos + want64
+    if self.cur_logical_pos >= self.cur_logical_size {
+      self.cur_data_read = true
+    }
+    return Ok(out)
+  }
+  let out = Bytes::new(want)
+  let win_start = self.cur_logical_pos
+  let win_end = win_start + want64
+  while self.cur_sparse_idx < self.cur_sparse_datas.length() {
+    let seg = self.cur_sparse_datas[self.cur_sparse_idx]
+    if seg.length == 0L {
+      self.cur_sparse_idx = self.cur_sparse_idx + 1
+      continue
+    }
+    let seg_end = seg.offset + seg.length
+    if seg.offset >= win_end {
+      break
+    }
+    if seg_end <= win_start {
+      // Fragment entirely before the window: skip its unread physical bytes.
+      let left = seg.length - self.cur_seg_done
+      if left > self.cur_phys_rem {
+        return Err(
+          stream_fail(self, TarError::InvalidSparse("sparse file references non-existent data")),
+        )
+      }
+      match stream_skip(self, left) {
+        Ok(0L) => ()
+        Ok(_) => return Err(stream_fail(self, TarError::UnexpectedEof))
+        Err(e) => return Err(stream_fail(self, e))
+      }
+      self.cur_phys_rem = self.cur_phys_rem - left
+      self.cur_sparse_idx = self.cur_sparse_idx + 1
+      self.cur_seg_done = 0L
+      continue
+    }
+    let ov_start = if win_start > seg.offset { win_start } else { seg.offset }
+    let ov_end = if win_end < seg_end { win_end } else { seg_end }
+    let ov_len = ov_end - ov_start
+    if ov_len > self.cur_phys_rem {
+      return Err(
+        stream_fail(self, TarError::InvalidSparse("sparse file references non-existent data")),
+      )
+    }
+    match stream_read_into(self, out, (ov_start - win_start).to_int(), ov_len.to_int()) {
+      Ok(_) => ()
+      Err(e) => return Err(stream_fail(self, e))
+    }
+    if seg_end <= win_end {
+      self.cur_sparse_idx = self.cur_sparse_idx + 1
+      self.cur_seg_done = 0L
+    } else {
+      self.cur_seg_done = ov_end - seg.offset
+      break
+    }
+  }
+  self.cur_logical_pos = win_end
+  if self.cur_logical_pos >= self.cur_logical_size {
+    if self.cur_phys_rem > 0L {
+      return Err(
+        stream_fail(self, TarError::InvalidSparse("sparse file contains unreferenced data")),
+      )
+    }
+    self.cur_data_read = true
+  }
+  Ok(out)
+}
+
+///| Read the remaining logical data of the current entry into one `Bytes`.
+///| Enforces `limits.max_entry_size` for sparse entries (as `Reader`) and the single-`Bytes` cap
+///| (`2_147_482_624` bytes); use `read_chunk` or `copy_data` for larger entries.
+pub fn StreamReader::read_data(self : StreamReader) -> Result[Bytes, TarError] {
+  match self.sticky_err {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  if self.cur_data_read {
+    return Ok(self.empty_bytes)
+  }
+  if self.cur_is_sparse && self.cur_logical_size > self.limits.max_entry_size {
+    return Err(
+      stream_fail(self, TarError::LimitExceeded("sparse logical size exceeds max_entry_size")),
+    )
+  }
+  let total = self.cur_logical_size - self.cur_logical_pos
+  if total > stream_max_bytes {
+    return Err(
+      stream_fail(
+        self,
+        TarError::LimitExceeded("entry exceeds single Bytes limit; use read_chunk or copy_data"),
+      ),
+    )
+  }
+  if total <= 0L {
+    self.cur_data_read = true
+    if self.cur_is_sparse && self.cur_phys_rem > 0L {
+      return Err(
+        stream_fail(self, TarError::InvalidSparse("sparse file contains unreferenced data")),
+      )
+    }
+    return Ok(self.empty_bytes)
+  }
+  self.read_chunk(total.to_int())
+}
+
+///| Stream the remaining logical bytes of the current entry to `write_chunk` in chunks of at most
+///| `chunk_size` bytes (default 64 KiB when `<= 0`). Returns the number of bytes written.
+///| A `write_chunk` error is reported as sticky `TarError::IoError(msg)`.
+pub fn StreamReader::copy_data(
+  self : StreamReader,
+  write_chunk : (Bytes) -> Result[Unit, String],
+  chunk_size : Int,
+) -> Result[Int64, TarError] {
+  let cs = if chunk_size > 0 { chunk_size } else { stream_skip_chunk }
+  let mut total = 0L
+  while true {
+    let c = match self.read_chunk(cs) {
+      Ok(b) => b
+      Err(e) => return Err(e)
+    }
+    if c.length() == 0 {
+      break
+    }
+    match write_chunk(c) {
+      Ok(_) => ()
+      Err(msg) => return Err(stream_fail(self, TarError::IoError(msg)))
+    }
+    total = total + c.length().to_int64()
+  }
+  Ok(total)
+}
