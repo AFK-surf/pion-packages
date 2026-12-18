@@ -843,6 +843,15 @@ v0.2.0 对照：CommonMark 23.001 ms（0.79x，15.73 MiB）、Mixed GFM 29.847 m
 
 ### texmath
 
+#### 直接写出路径的分配削减（未升版本号）
+
+Apple M5 Pro（`Darwin arm64`），`AFK-surf/pion@496ea976`，Rust math-core 0.9.0，Native release，`--warmup 1 --rounds 7` 严格交替。直接写出路径把 ASCII 字母 / 数字记号写成单个静态字面量，控制词符号文本直接从打包符号表按子串写入（不再切片分配），多位数字按子串写入，非命令记号跳过命令名比较。改前改后原始输出逐字节相同（61 行语料 `db65ff24…`、500 行全量 `7c3c8390…`），与 Rust 的规范化输出仍为 `738416d1…`。托管分配 85.54 → 74.72 MB，分配次数 642,135 → 396,135。
+
+| 语料 | 改前 Median | 改后 Median | Rust math-core Median | 改后 / 改前 | Speedup（改后对 Rust） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 61 行共同语料 × 1,000（规范化对照） | 36.859 ms | 32.695 ms | 92.212 ms | **−11.3%** | **2.82x**（改前 2.50x） |
+| 500 行全量 × 20（原始输出） | 15.327 ms | 14.907 ms | — | −2.7%（噪声带内） | — |
+
 #### v0.3.4 短公式直接写出 MathML
 
 Linux x86_64，Ryzen 7 PRO 8845HS，`pion@4dead7c2`、Rust 1.100.0 / math-core 0.9.0、Node.js 24.22.1 / KaTeX 0.19.1。对照版为 `07ae3ea0` 的 0.3.3。两版均为 release，用同一个编译器。每组用 `flock ~/.cache/shelf/.bench-cpu.lock taskset -c 4`，预热一轮，再逐轮轮换起始顺序。计时包含进程启动、首次输出和 Wasm32 的 Node 宿主。见[复现步骤](packages/texmath/README.md#rust-mathml-comparison)。
@@ -1590,6 +1599,15 @@ SHA-256：Bench 1 `02415012c4d54846f0f03929fdd05e9c9dd375c43dd34f59cd469811933bb
 | 4. 脏输入拒收 | 124.8 ms | 125.5 ms | 152.7 ms | 0.99x（持平） | 9.00 / 9.00 / 8.25 MiB | **1.22x** |
 
 落后项仍是 Bench 1（0.54x）与 Bench 2（0.42x）：剩余差距是每次按值读取数组元素与传参的 RC 增减，以及 `Comparator` 的 `Option[UInt64]` 字段为堆上的盒子，属编译器项。
+
+**库层优化（未升版本号）同机对照**：Apple M5 Pro（`Darwin arm64`），`AFK-surf/pion@496ea976`，Rust `dtolnay/semver =1.0.28`，`bench/run_bench.sh` 默认参数，`--warmup 1 --rounds 7` 严格交替，三方 stdout SHA-256 逐字节一致（Bench 1–4 与上表相同）。`Version::to_string` 在三段均不超过 `Int64::MAX` 时走单条 `+` 拼接（Native 下为一次定长 `String` 分配、整数原地格式化，无中间 `StringBuilder`），更大的分量仍走精确 `u64` 格式化；基准排序的交换改用 `Array::swap`。`version` 托管分配 74.08 → 54.88 MB，backing 36.77 → 11.17 MB。
+
+| Workload | 改前 Median | 改后 Median | `rust_semver` Median | 改后 / 改前 | Speedup（改后对 Rust） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1. 解析 + 全排序 + 输出（400,000 ops） | 76.307 ms | 67.409 ms | 51.144 ms | **−11.7%** | 0.76x（改前 0.67x） |
+| 2. `matches` 矩阵（5,000,000 matches） | 34.498 ms | 34.756 ms | 20.413 ms | +0.7%（持平，未改） | 0.59x |
+| 3. 32-comparator 解析 + 匹配 + 输出 | 99.077 ms | 98.976 ms | 116.588 ms | −0.1%（持平） | **1.18x** |
+| 4. 脏输入拒收 | 55.980 ms | 56.050 ms | 75.778 ms | +0.1%（持平） | **1.35x** |
 
 ### uuid
 
