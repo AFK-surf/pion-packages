@@ -1,6 +1,6 @@
-# `wgsl` (v0.1.0)
+# `wgsl` (v0.2.0)
 
-100% pure Pion W3C WGSL frontend (lexer, recursive-descent parser, AST, static semantic validator, module reflection) and deterministic dual-backend transpiler (**WGSL → Metal Shading Language 2.x** & **WGSL → GLSL ES 3.00 / GLSL 450 Compute**).
+100% pure Pion W3C WGSL frontend (lexer, recursive-descent parser, AST, static semantic validator, module reflection) and deterministic three-backend transpiler (**WGSL → Metal Shading Language 2.x**, **WGSL → GLSL ES 3.00 / GLSL 450 Compute** & **WGSL → Direct3D 11 HLSL `vs_4_0` / `ps_4_0`**).
 
 - **Zero `extern "C"`**, **zero `World`**, **zero external dependencies**, **zero module-level mutable globals** in `src/`.
 - **DoS-hardened** via `ParseLimits` (`max_source_bytes`, `max_tokens`, `max_nesting_depth`) with structured `WgslError` diagnostics carrying 1-based `(line, col)`.
@@ -24,16 +24,42 @@ wgsl::compile_to_msl(source, wgsl::CompileOptions::default())
 // Transpile to GLSL ES 3.00 (vertex/fragment) or GLSL 450 (compute)
 wgsl::compile_to_glsl(source, wgsl::CompileOptions::with_entry_point("vs_main"))
 
+// Transpile to Direct3D 11 HLSL (Shader Model 4.0): every entry point under its WGSL name,
+// for `gpu::HlslShader { source, vertex_entry: "vs_main", fragment_entry: "fs_main" }`
+wgsl::compile_to_hlsl(source, wgsl::CompileOptions::default())
+
 // Entry point lookup
 wgsl::find_entry_point(compiled.reflection, "vs_main")
 ```
+
+## Direct3D 11 HLSL backend (`compile_to_hlsl`, v0.2.0)
+
+The output is one source holding every `@vertex` / `@fragment` (and `@compute`) entry point under its WGSL name, compiled by the pion-native `gpu` v0.4 Direct3D 11 backend as `vs_4_0` / `ps_4_0` with `D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR | D3DCOMPILE_ENABLE_STRICTNESS`:
+
+| WGSL | HLSL |
+| --- | --- |
+| `var<uniform> u : T` | `cbuffer _cb_u : register(b<msl_slot>) { T u; };` (`b0..b13`; a slot above 13 is a `CodegenError`) |
+| `texture_2d<f32>` / `texture_cube<f32>` / `texture_2d_array<f32>` / `texture_3d<f32>` / `texture_depth_2d` | `Texture2D<float4>` / `TextureCube<float4>` / `Texture2DArray<float4>` / `Texture3D<float4>` / `Texture2D<float>` `: register(t<msl_slot>)` |
+| `sampler` / `sampler_comparison` | `SamplerState` / `SamplerComparisonState` `: register(s<msl_slot>)` |
+| vertex `@location(N)` input | `: ATTR<N>` (`SemanticName = "ATTR"`, `SemanticIndex = N`) |
+| `@builtin(vertex_index)` / `instance_index` | `uint : SV_VertexID` / `SV_InstanceID` |
+| vertex output / fragment input `@location(N)` | `: TEXCOORD<N>`: one signature per module (every location any vertex entry writes or fragment entry reads, ascending, then `SV_Position`), so all vertex outputs and fragment inputs share one register layout; `@interpolate(flat)` / integers are `nointerpolation`, `linear` is `noperspective`, `centroid` is `centroid` |
+| `@builtin(position)` / `front_facing` | `float4 : SV_Position` / `bool : SV_IsFrontFace` |
+| fragment `@location(N)` / `@builtin(frag_depth)` output | `: SV_Target<N>` / `float : SV_Depth` (no output: `void`, for depth-only pipelines) |
+
+- **Matrices.** WGSL `matCxR` is HLSL `floatCxR` whose rows are the WGSL columns (`row_major` in structs and constant buffers, so every WGSL column is one 16-byte register as in the WGSL uniform layout). Constructors keep their argument order, `m[i]` is column `i`, `M * v` is `mul(v, M)`, `v * M` is `mul(M, v)`, `A * B` is `mul(B, A)` and `*=` follows.
+- **Uniform layout.** Structs reachable from `var<uniform>` are padded with `uint _padN` members so every member sits at its WGSL offset (`@size`, `@align`, `vec3` + scalar, `mat3x3f`, nested structs, `array<mat3x3f, N>`); a member HLSL packing cannot place there (`matCx2`, `f16`, an array stride that is not a multiple of 16) is a `CodegenError`, never a silent mismatch.
+- **Expressions.** Single-argument vector / matrix constructors are casts (`vec3f(x)` is `((float3)(x))`, evaluated once), zero-argument ones `(T)0`, struct constructors `_wgsl_ctor_<S>(...)`; `select` is `?:`, `mix` `lerp`, `fract` `frac`, `inverseSqrt` `rsqrt`, `dpdx` / `dpdy` `ddx` / `ddy`, `bitcast` `asfloat` / `asint` / `asuint`, float `%` `fmod`; WGSL integer `/` and `%` semantics (`x / 0 == x`, `INT_MIN / -1`), ties-to-even `round`, `sign` keeping the argument type, `modf` / `frexp` / `countLeadingZeros` / `extractBits` / `insertBits` / 4x8 and 2x16 norm packing are small helpers emitted only when used. `loop` / `continuing` / `break if`, `switch`, `for`, pointer parameters (`inout`) and `let p = &x` aliases are supported; HLSL keywords and intrinsic names are escaped as `_h_<name>`.
+- **Not in Shader Model 4.0** (refused with a `CodegenError` and `line:col`): storage buffers, storage textures, atomics, `arrayLength`, multisampled and cube-array textures, `textureGather*`, `@builtin(sample_index)` / `sample_mask`, `sample` interpolation, `pack2x16float` / `unpack2x16float` / `quantizeToF16`, array constructors outside a variable or constant initializer.
+
+Verification (`sh audit/hlsl/run.sh`, see [`audit/hlsl/README.md`](audit/hlsl/README.md)): Microsoft `d3dcompiler_47.dll` compiles all 78 entry points of the 34 modules (21 ThreeP programs incl. PBR + IBL + clearcoat + sheen + normal map + tangents + PCF shadows + skinning + instancing + sprites + depth-only and PMREM, plus every unit-test shader) with 0 errors and 0 warnings; the 21 constant-folded results of `semantic_const_fold.wgsl` (matrix products, column indexing, transpose, `mat2x3`, `*=`, integer division by 0 / `INT_MIN / -1`, rounding, bit builtins, packing, `modf` / `frexp`, `loop` / `continuing`, `switch`, pointers, arrays) equal the values computed independently in Python; and `D3DReflect` of `uniform_layout.wgsl` gives the WGSL offset for all 14 members and the expected size for all 3 cbuffers. All 796 ThreeP programs of the generator's variant sweep (1,592 entry points) also compile with 0 errors and 0 warnings under d3dcompiler_47 and under DXC (`-T vs_6_0` / `ps_6_0 -Zpc -Ges -HV 2018 -WX`).
 
 ## Verification
 
 Measured at release (Wave 21, Apple M5 Max (Darwin arm64), `pionc 0.1.0` self-hosted, warm `PION_CACHE_DIR`):
 
-- **Unit & compliance tests**: `sh scripts/verify.sh packages/wgsl` (20/20 passing).
-- **4-mode Wasm32 + Native determinism** (`packages/wgsl/wasm_smoke`): `native_dbg`, `native_rel`, `wasm_dbg` and `wasm_rel` each print `5,312 B` of byte-identical stdout (`sha256: e6cfe5f0fefe1503c736e7a303b5cf6e436b95d55e603f71bfacfe7a38ff9455`).
+- **Unit & compliance tests**: `sh scripts/verify.sh packages/wgsl` (34/34 passing; 12 HLSL tests added in v0.2.0).
+- **4-mode Wasm32 + Native determinism** (`packages/wgsl/wasm_smoke`): `native_dbg`, `native_rel`, `wasm_dbg` and `wasm_rel` each print `7,836 B` of byte-identical stdout (`sha256: 9056089c4d1f1fd0b8e825dae951880ed544fd7d8926733dd6ea7206acf8e187`, v0.2.0, now including the HLSL output).
 - **Red-team audit** (`sh packages/wgsl/audit/run_audit.sh`, `audit/` unchanged since the independent Opus audit): **exit 0, `AUDIT RESULT: PASS`**. All 4 P0 + 7 P1 + 5 P2 findings in [`audit/AUDIT_REPORT.md`](audit/AUDIT_REPORT.md) are fixed:
   - `build` / `portability`: 0 `extern "C"`, 0 `World`, 0 module-level mutable state in `src/`;
   - `selftest`: 56 cases (7 controls + 49 red-team) × 4 modes; `unit`: package 20/20, audit `control_*` 7/7 and `redteam_*` 49/49;
