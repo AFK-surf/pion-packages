@@ -302,7 +302,7 @@ PACKAGE_META = {
                      ["webpki", "roots", "ca", "trust-anchor", "mozilla", "ccadb", "x509", "tls", "根证书"]),
     "psl": ("web-net", "Mozilla Public Suffix List (ICANN/Private, wildcards, exceptions, UTS #46, same-site) with O(log N) lookup",
             ["psl", "public-suffix", "etld", "domain", "registrable-domain", "same-site", "uts46", "punycode", "域名"]),
-    "qrcode": ("media-graphics", "ISO/IEC 18004 QR code encoder, Reed-Solomon decoder and SVG/RGBA/PGM/ASCII renderers",
+    "qrcode": ("media-graphics", "ISO/IEC 18004 QR code encoder, Reed-Solomon matrix & grayscale luma decoder, and SVG/RGBA/PGM/ASCII renderers",
                ["qrcode", "qr", "barcode", "reed-solomon", "svg", "encoder", "二维码"]),
     "regex": ("query-lang", "Linear-time regex engine (RE2/Rust syntax): Unicode, captures, RegexSet, SIMD prefilters, Bytes ranges",
               ["regex", "regexp", "re2", "pattern", "match", "unicode", "simd", "bytes", "grep", "正则"]),

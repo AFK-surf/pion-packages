@@ -1,6 +1,6 @@
 # `qrcode`
 
-Pure Pion, zero-dependency, `World`-free, Native + Wasm32 dual-target **ISO/IEC 18004 QR Code** encoder, Reed-Solomon matrix decoder, and multi-format renderer.
+Pure Pion, zero-dependency, `World`-free, Native + Wasm32 dual-target **ISO/IEC 18004 QR Code** encoder, Reed-Solomon matrix decoder, grayscale (`Y8`) luma locator/decoder, and multi-format renderer.
 
 ## Features
 
@@ -16,6 +16,11 @@ Pure Pion, zero-dependency, `World`-free, Native + Wasm32 dual-target **ISO/IEC 
   - Format BCH(15,5) and Version BCH(18,6) decoding with minimum Hamming-distance error correction (up to 3 bit errors).
   - Full **Berlekamp-Massey + Chien Search + Forney** Reed-Solomon decoder correcting up to `floor(ec_codewords / 2)` corrupted codewords per block.
   - Reconstructs Numeric, Alphanumeric, Byte, Kanji (with strict Shift-JIS pair validation), ECI (strict `<= 999999`), FNC1 (`0101`/`1001`), and Structured Append (`0011`) headers.
+- **Grayscale (`Y8`) Luma Locator & Decoder (`src/scan.pion`)**
+  - `decode_luma(frame : LumaFrame, opts : LumaOptions = LumaOptions::default()) -> Result[DecodedQr, QrError]` decodes a single QR code directly from a strided 8-bit grayscale buffer (`ImmBytes`), with strict dimension/stride/overflow guards (`width, height <= 8192`, `<= 16 MP`, `data.length() >= (height - 1) * row_stride + width`).
+  - Integral-image local adaptive mean thresholding (with an `O(1)`/pixel large-window fallback `radius = clamp(min_dim / 6, 48, 1024)` reusing the Pass 1 integral image so large modules `>= 33 px/module` decode cleanly even with `second_pass = false`), `1:1:3:1:1` horizontal/vertical/diagonal finder detection and clustering, center-to-center axis module-width measurement (avoiding `sqrt(2)` overestimation at 45°), triplet geometry scoring (V1–V13, with optional `expected_size` hint), 5×5 alignment pattern search, 4-point perspective homography with fixed-pattern coordinate-descent refinement, and single-point / 5-point majority-vote sampling.
+  - When `second_pass = true` (default), retries with 3×3 box smoothing (for low-light/noisy frames) and a tighter-window unsharp-masked pass (for defocused/blurred frames).
+  - Returns `QrError::InvalidLumaFrame` on invalid frame metadata/bounds and `QrError::NotFound` when no valid symbol is present.
 - **Multi-Format Renderers (`src/render.pion`)**
   - **Compact SVG** (`to_svg_default` / `to_svg` / `to_svg_checked`): merges horizontal dark module runs into a single `<path>` (or optional `<rect>` mode), with strict color allowlisting against SVG XSS/attribute injection and 64-bit coordinate arithmetic to prevent `viewBox` overflow.
   - **UTF-8 Terminal Half-Blocks** (`to_terminal` / `to_terminal_checked`): `▀`/`▄`/`█`/` ` (half height, directly scannable in terminal) and plain ASCII (`to_ascii` / `to_ascii_checked`) with safe dimension bounds.
@@ -45,7 +50,7 @@ pub fn example() -> Result[String, qrcode::QrError] {
 
 ### Native Unit, Compliance & Red-Team Suites
 
-- `sh scripts/verify.sh packages/qrcode`: **`20/20`** tests passing (`qrcode_test.pion`, `decode_test.pion`, `render_test.pion`), covering ISO/IEC 18004 Annex I `HELLO WORLD` vectors, all 160 `(version, ec)` capacity & block-division invariants, Numeric/Alphanumeric/Byte/Kanji/ECI modes, exact DP mixed-mode optimization, all 8 masks + 4 exact penalty rules (including N4 at exact 5% band edges and a v2-M auto-mask vector with exactly 60% dark modules), Format/Version BCH distance bounds, Reed-Solomon up-to-`floor(ec/2)` error recovery & `t+1` rejection, multi-version `v1..v40` + 90°/180°/270° rotated + mirror-imaged + bit-flip corrupted matrix decoding, and SVG/Terminal/ASCII/PGM/RGBA renderers with XSS and overflow guards.
+- `sh scripts/verify.sh packages/qrcode`: **`31/31`** tests passing (`qrcode_test.pion`, `decode_test.pion`, `render_test.pion`, `scan_test.pion`, `tables_test.pion`, `into_string_test.pion`), covering ISO/IEC 18004 Annex I `HELLO WORLD` vectors, all 160 `(version, ec)` capacity & block-division invariants, Numeric/Alphanumeric/Byte/Kanji/ECI modes, exact DP mixed-mode optimization, all 8 masks + 4 exact penalty rules, Format/Version BCH distance bounds, Reed-Solomon up-to-`floor(ec/2)` error recovery & `t+1` rejection, multi-version `v1..v40` + 90°/180°/270° rotated + mirror-imaged + bit-flip corrupted matrix decoding, grayscale `decode_luma` (invalid frame/stride/tail-row guards, V1/V2/V6-99B/V7/V10/V13, 0/90/180/270/45° rotation, mirror, strided frames, adversarial fake finder grids, `second_pass` noisy low-contrast recovery, large-module 32/33/36/48 px/module V1 & V6-M 99B all-8-mask decoding, and 36 px/module 60% gradient illumination), and SVG/Terminal/ASCII/PGM/RGBA renderers with XSS and overflow guards.
 - `pionc test --json --only-pkg packages/qrcode/audit`: **`21/21`** red-team audit tests passing (`13/13` remediated findings + `8/8` controls, `0` failures).
 - Differential oracle (`packages/qrcode/audit/run_audit.sh`): `1280/1280` pixel-identical fixed-mask symbols vs `qrcodegen 1.8.0`, `160/160` exact auto-mask match (`0` worse), `0/12000` suboptimal DP segmentations, `2689/2689` + `771/771` mirror cross-decoding with `rqrr 0.11.0`, `0` silent RS miscorrections across 4,688 injections, and byte-identical 4-mode Native/Wasm32 outputs with `0` traps.
 
@@ -60,7 +65,7 @@ pionc run --target wasm32 packages/qrcode/wasm_smoke
 pionc run --target wasm32 --release packages/qrcode/wasm_smoke
 ```
 
-- Verified stdout SHA-256 across all 4 modes: `942df35238cee14406e00bdf7b407e750dd2466bb2de007336bb65a5523aaf47`
+- Verified stdout SHA-256 across all 4 modes (Native debug/release & Wasm32 debug/release, including `decode_luma` and `957×957` 33 px/module smoke checks): `f430f20e0b4732450f565bca64dea229a277f48c4fe98c67eed216b9f8d2e79f`
 
 ## Formal Verification (Lean 4)
 
