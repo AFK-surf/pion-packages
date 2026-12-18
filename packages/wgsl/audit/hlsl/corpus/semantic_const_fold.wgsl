@@ -102,3 +102,34 @@ fn first_m() -> mat4x4f { return mat4x4f(vec4f(1.0, 2.0, 3.0, 4.0), vec4f(5.0, 6
   return vec4f(z[0], z[2], arr[0].y, f32(arrayLength_dummy()));
 }
 fn arrayLength_dummy() -> i32 { return 3; }
+@fragment fn t_loop_scope() -> @location(0) vec4f {
+  var i = 0;
+  var s = 0;
+  loop {
+    let done = i >= 4;
+    var t = i * 2;
+    s += t;
+    continuing { i += 1; break if done; }
+  }
+  var j = 0;
+  var c = 0;
+  loop {
+    let k = j + 1;
+    if k == 3 { j = k; continue; }
+    switch k { case 5: { c += 100; } default: { c += k; } }
+    continuing { j = k; break if k >= 6; }
+  }
+  return vec4f(f32(s), f32(i), f32(j), f32(c));
+}
+@fragment fn t_int_vec_div() -> @location(0) vec4f {
+  var a = vec4i(-7, 7, -2147483647 - 1, 9);
+  var b = vec4i(2, 0, -1, -4);
+  let q = a / b;
+  return vec4f(f32(q.x), f32(q.y), f32(q.z == a.z), f32(q.w));
+}
+@fragment fn t_int_vec_mod() -> @location(0) vec4f {
+  var a = vec4i(-7, 7, -2147483647 - 1, 9);
+  var b = vec4i(2, 0, -1, -4);
+  let r = a % b;
+  return vec4f(r);
+}

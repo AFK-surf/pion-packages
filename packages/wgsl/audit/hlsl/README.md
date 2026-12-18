@@ -19,22 +19,27 @@ D3DCOMPILER_47=/path/to/d3dcompiler_47.dll \
    `corpus/semantic_const_fold.wgsl` that differs from `semantic_const_fold.expected.json`
    (computed independently in Python: matrix products in both orders, column indexing, transpose,
    `mat2x3`, `*=`, integer `/` and `%` by 0 and `INT_MIN / -1`, ties-to-even `round`, bit builtins,
-   norm packing, `modf` / `frexp`, `loop` / `continuing`, `switch`, pointers, arrays), and on any
+   norm packing, `modf` / `frexp`, `loop` / `continuing` / `break if` reading body declarations,
+   `vec4i` division and remainder, `switch`, pointers, arrays), and on any
    cbuffer member offset or size of `corpus/uniform_layout.wgsl` that differs from the WGSL uniform
    layout (`uniform_layout.expected.json`).
 
 `corpus/threep_*.wgsl` are programs of the ThreeP shader generator (`packages/shaders`
 `generate_wgsl`): Basic / Lambert / Phong (256 light slots) / Standard / Physical with maps, IBL
 (PMREM), clearcoat, sheen, normal maps, tangents, basic and PCF shadows, skinning, instancing,
-sprites and depth-only passes, plus the four PMREM programs.
+sprites and depth-only passes, plus the four PMREM programs. `runtime_bit_builtins_fma_int_vectors.wgsl`
+feeds `fma`, the six bit builtins (scalar and vector, `u32` and `i32`) and `vec2i` / `vec4i` `/` `%` from a
+uniform so nothing is constant-folded (FXC lowers `countbits` / `reversebits` / `firstbithigh` /
+`firstbitlow` to Shader Model 4.0 instruction sequences); `loop_continuing_body_scope.wgsl` reads loop-body
+declarations from `continuing` / `break if`, with `continue` and an inner `switch`.
 
 Result at v0.2.0 (Linux x86_64, Wine 10.0, d3dcompiler_47 from Electron 33.2.1):
 
 ```
-compile_to_hlsl: 34 WGSL modules, 1 refused (expected 1)
-d3dcompiler_47: 78 entry points ok, 0 failed, 0 warnings
-semantic (constant-folded results): 21 / 21
-uniform layout (D3DReflect): 17 / 17
+compile_to_hlsl: 38 WGSL modules, 1 refused (expected 1)
+d3dcompiler_47: 86 entry points ok, 0 failed, 0 warnings
+semantic (constant-folded results): 24 / 24
+uniform layout (D3DReflect): 22 / 22
 HLSL AUDIT PASS
 ```
 
