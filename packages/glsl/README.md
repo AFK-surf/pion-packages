@@ -223,10 +223,10 @@ The 21 shader pairs in `program_corpus_test.pion` (PBR with struct-array lights,
 
 ### `compile_program` on the real Direct3D 11 compiler
 
-`sh packages/glsl/audit/hlsl/run.sh` compiles `hlsl_source` of every program the HLSL tests cover (the 21 corpus programs above, the 8 ThreeP `ShaderMaterial` programs of `program_threep_corpus_test.pion` and 9 targeted HLSL programs) with Microsoft's `d3dcompiler_47.dll` (`vs_4_0` and `ps_4_0`, `D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR | D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1`, under Wine in a container), then reads every cbuffer leaf back with `D3DReflect`:
+`sh packages/glsl/audit/hlsl/run.sh` compiles `hlsl_source` of every program the HLSL tests cover (the 21 corpus programs above, the 8 ThreeP `ShaderMaterial` programs of `program_threep_corpus_test.pion` and 10 targeted HLSL programs) with Microsoft's `d3dcompiler_47.dll` (`vs_4_0` and `ps_4_0`, `D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR | D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1`, under Wine in a container), then reads every cbuffer leaf back with `D3DReflect`:
 
-- **38 / 38** programs compile for both stages, with no errors (warnings only: `pow` of a possibly negative base, integer division / modulus speed).
-- **243 / 243** reflected cbuffer leaves (scalars, vectors, array elements, `row_major` matrices, members of padded uniform structs and of struct arrays) sit at exactly their std140 `UniformField.offset`; every reflected cbuffer size is at most `uniform_block_size` (elements past `[0]` of struct arrays nested inside a struct are not reflected per element and are covered by the HLSL test's expected padding instead).
+- **39 / 39** programs compile for both stages, with no errors (warnings only: `pow` of a possibly negative base, integer division / modulus speed).
+- **245 / 245** reflected cbuffer leaves (scalars, vectors, array elements, `row_major` matrices, members of padded uniform structs and of struct arrays) sit at exactly their std140 `UniformField.offset`; every reflected cbuffer size is at most `uniform_block_size` (elements past `[0]` of struct arrays nested inside a struct are not reflected per element and are covered by the HLSL test's expected padding instead).
 
 The `20_side_effects` corpus program now declares `uTaps[3]`: with `uTaps[2]` it read `uTaps[2]` out of bounds, which fxc proves by constant propagation and rejects.
 
