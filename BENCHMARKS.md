@@ -11547,3 +11547,18 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved via `
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `node_ref` | 5k Causal DotStore merge + live projection | 272.710 | 254.103 | 290.828 | 27270.99 | 87.26 MiB | 1.00x |
 | `pion_native` | 5k Causal DotStore merge + live projection | **198.523** | **194.633** | **201.972** | **19852.27** | **17.52 MiB** | **1.37x** |
+
+## rgbe 0.1.0 vs three.js r187 HDRLoader
+
+`sh packages/rgbe/bench/run_bench.sh`: one deterministic 2048 x 1024 `.hdr` file (4.14 MB, adaptive RLE: smooth sky with a sun above the horizon, noisy ground below it) decoded 10 times per process; stdout is the size and FNV-1a-32 of the last decoded buffer, so the float32 and half-float texels are bit-identical between the two implementations. three.js r187 runs on Node.js v24.22.1 (`HDRLoader.parse`, `FloatType` / `HalfFloatType`); its times include Node.js startup and module loading (~40 ms per process). Pion is `pionc build --release`, Linux x86_64.
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved via `scripts/bench_compare.py`) | Input per run: `41421130 B` (10 decodes)
+
+| Implementation | Output | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `three_r187` | half float (`Rgba16Float`) | 1108.883 | 1029.386 | 1673.527 | 37.35 | 190.95 MiB | 1.00x |
+| `pion_native` | half float (`Rgba16Float`) | **311.295** | **287.754** | **324.812** | **133.06** | **45.66 MiB** | **3.56x** |
+| `three_r187` | float32 | 674.437 | 624.768 | 817.229 | 61.42 | 229.66 MiB | 1.00x |
+| `pion_native` | float32 | **311.317** | **297.694** | **384.750** | **133.05** | **77.59 MiB** | **2.17x** |
+
+Stdout SHA-256 verified identical across implementations and rounds: half float `188c6b1447eae7e8...`, float32 `d1c45b2c13e613d8...`. three.js has no RGBE writer, so `encode_rgbe` is not compared.
