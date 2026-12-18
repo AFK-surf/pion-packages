@@ -276,6 +276,8 @@ PACKAGE_META = {
              ["path", "posix", "win32", "filepath", "normalize", "resolve", "relative", "unc", "路径"]),
     "pdf": ("markup-docs", "PDF 1.4 builder with TrueType and CFF CIDFonts, caller-shaped glyph runs, vectors and images",
             ["pdf", "document", "export", "vector", "font", "cidfont", "tounicode", "glyph-run", "flate", "文档生成"]),
+    "rgbe": ("media-graphics", "Radiance RGBE .hdr/.pic codec: flat/old/adaptive RLE, XYZE, 8 orientations, three.js-exact f32/f16, encoder",
+             ["rgbe", "hdr", "radiance", "pic", "xyze", "rle", "half-float", "float16", "ibl", "image", "高动态范围"]),
     "bmp": ("media-graphics", "BMP/DIB decoder with bitfields and RLE, and RGB8/RGBA8 BMP encoder",
             ["bmp", "dib", "rle", "image", "bitmap", "rgba"]),
     "ico": ("media-graphics", "ICO and CUR directories, PNG/DIB and AND mask decoding, and multi-frame PNG encoding",
