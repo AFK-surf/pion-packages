@@ -404,6 +404,8 @@ PACKAGE_META = {
             ["ogg", "rfc3533", "container", "demux", "mux", "crc32", "audio", "音频"]),
     "mp3": ("media-graphics", "MPEG-1/2/2.5 Layer III audio decoder: streaming frames, PCM16/f32 output, ID3 skip, LAME gapless trim",
             ["mp3", "mpeg", "layer3", "audio", "decoder", "pcm", "gapless", "id3", "音频解码"]),
+    "gltf": ("media-graphics", "glTF 2.0 / GLB reader: core model, validated indices, typed accessor decoding (stride, normalized, sparse)",
+             ["gltf", "glb", "khronos", "3d", "mesh", "accessor", "pbr", "skin", "animation", "三维模型"]),
     "webp": ("media-graphics", "WebP static image codec: VP8L lossless encode/decode, VP8 lossy and VP8X alpha",
              ["webp", "image", "vp8", "vp8l", "alpha", "decoder", "encoder", "lossless", "rgba", "图片编解码"]),
     "adb_proto": ("web-net", "Sans-IO ADB: packet codec, AUTH/STLS handshake, stream mux, shell v2, sync, SPAKE2 wireless pairing",
