@@ -11562,3 +11562,17 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved via `
 | `pion_native` | float32 | **311.317** | **297.694** | **384.750** | **133.05** | **77.59 MiB** | **2.17x** |
 
 Stdout SHA-256 verified identical across implementations and rounds: half float `188c6b1447eae7e8...`, float32 `d1c45b2c13e613d8...`. three.js has no RGBE writer, so `encode_rgbe` is not compared.
+
+## mp3
+
+`sh packages/mp3/bench/run_bench.sh`: a 51 s, 48 kHz stereo, 224 kbit/s MP3 (1.43 MB, made by FFmpeg/libmp3lame from tones, a chirp, clicks and noise) decoded 5 times per process with gapless trimming into interleaved s16. stdout is `sample_rate channels samples_per_channel` (`48000 2 2448000`), identical for both. Baseline: Symphonia 0.5.5 (`symphonia-bundle-mp3`, `f32` pipeline), Rust 1.100.0, `opt-level = 3`, `lto = "thin"`. Pion is `pionc build --release` (Pion `7174faf9`), Linux x86_64 (Ryzen 7 PRO 8845HS, shared host under load). The PCM of both decoders agrees with FFmpeg within 1 LSB.
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Ops: `5` decodes
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ms per decode | Realtime factor | Peak RSS | Speedup (vs rust) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rust` (Symphonia 0.5.5) | 327.084 | 242.706 | 365.993 | 65.4 | 780x | 16.29 MiB | 1.00x (baseline) |
+| `pion` | 1354.149 | 1298.418 | 1694.133 | 270.8 | 188x | 22.59 MiB | 0.24x |
+
+Pion is behind: about 4x slower than Symphonia. Profile (`pionc run --profile`): polyphase synthesis 31 %, the 32-point DCT 27 %, the 36-point IMDCT 17 %; the decoder does the same arithmetic as Symphonia (in `Double`), so the gap is per-operation cost (bounds-checked loads, no SIMD). Open items: a fast 9-point IMDCT36 decomposition and an `f32` SIMD synthesis window.
+
