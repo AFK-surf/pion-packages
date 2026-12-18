@@ -108,6 +108,12 @@ RFC 10024 P-384/ML-KEM-1024 interop (`0x11ED`, P-384 first). Both profiles use
 full handshakes without early data. For P-384 alone, select `group_secp384r1`
 in the configured group lists.
 
+The server supports standalone ML-KEM-1024 with `ServerConfig.supported_groups`
+set to `[group_mlkem1024]`. Use `suite_aes_256_gcm_sha384` and an ML-DSA-87
+credential for a `Cnsa2` client. Supply 32 fresh bytes in `ServerEntropy.mlkem_m`.
+The server uses that randomness once for the negotiated ML-KEM group and wipes
+its copy after encapsulation or on handshake failure.
+
 ```pion
 let options = tls13::HandshakeOptions::{
   ..tls13::HandshakeOptions::default(),
@@ -205,7 +211,8 @@ let s = match tls13::TlsServer::new(cfg, ent) { Ok(s) => s; Err(e) => return Err
   none in common); and the first credential whose `names` match SNI (exact or one-label
   `*.` wildcard, without case) and whose scheme the client accepts, falling back to
   credentials without names (`unrecognized_name` when none serves the name).
-- **Groups**: `x25519_mlkem768`, `x25519`, `secp256r1`, `secp384r1`. **Credentials**:
+- **Groups**: `x25519_mlkem768`, `x25519`, `secp256r1`, `secp384r1`, and opt-in
+  `mlkem1024`. **Credentials**:
   Ed25519, ECDSA P-256 and P-384 (DER signatures) and ML-DSA-87 (hedged with
   `signature_rnd`, deterministic when it is empty).
 - **Client authentication** (`client_auth: Some(ClientAuth { .. })`): CertificateRequest with
@@ -420,5 +427,5 @@ and the profile breakdown in [BENCHMARKS.md](BENCHMARKS.md).
 - No P-521 or RSA-PSS-only (`id-RSASSA-PSS`) certificate keys in CertificateVerify yet; such servers fail with `unsupported_certificate`. A P-384 key must sign with `ecdsa_secp384r1_sha384` and a P-256 key with `ecdsa_secp256r1_sha256` (RFC 8446 §4.2.3); any other pairing is `illegal_parameter`.
 - RSA keys below `min_rsa_bits` (default 2048, never below 1024) are refused; the RFC 8448 tests opt into 1024 for the trace key.
 - No session resumption, 0-RTT, post-handshake client authentication or TLS 1.2 fallback.
-- The server signs with Ed25519, ECDSA P-256/P-384 or ML-DSA-87 keys held in the configuration; there are no RSA server keys and no host-owned server signer yet. It issues no session tickets and accepts neither PSK nor 0-RTT (offered early data is skipped). The ML-KEM-1024 and P-384 + ML-KEM-1024 groups are client-only.
+- The server signs with Ed25519, ECDSA P-256/P-384 or ML-DSA-87 keys held in the configuration; there are no RSA server keys and no host-owned server signer yet. It issues no session tickets and accepts neither PSK nor 0-RTT (offered early data is skipped). The P-384 + ML-KEM-1024 group is client-only.
 - `webpki_roots` roots are checked like any configured anchor: no revocation (CRL/OCSP), no CT and no per-root distrust dates beyond the ones applied when the set was generated.
