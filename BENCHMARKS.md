@@ -11591,3 +11591,41 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Op
 Stdout SHA-256 verified identical across implementations and rounds: `42d41c29b16866b1d47696f9f910c044b062b4c83efac4b5a437e06aae5ee743`.
 
 Pion is behind (0.62x). The Rust reader iterates over slices of the borrowed input; `packages/gltf` copies the BIN chunk into an immutable buffer once per parse and returns each accessor as a materialized `Array`, with a bounds-checked load per component. Not yet profiled; candidates are a borrowed BIN view and a caller-supplied output buffer.
+
+
+## obj
+
+`sh packages/obj/bench/run_bench.sh`: a generated 512 x 512 grid OBJ (46.81 MB: `v` / `vt` / `vn`, `f v/vt/vn` quads and negative-index triangles, groups, materials, smoothing groups) parsed with fan triangulation 5 times per process, hashing every triangle corner's position, texture coordinate, and normal (`f32` bits, file order) with FNV-1a 64. stdout is `triangles=524288 fnv=...`, identical for both. Baseline: the Rust `tobj` crate 4.0.3 (`use_f64`, `single_index: false`, `triangulate: true`), Rust `--release` (`opt-level = 3`, `lto = "thin"`). Pion is `pionc build --release`, Linux x86_64 (shared host).
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Input: `234.04 MB` (`46,807,846 B x 5`) | Ops: `5`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ms per pass | Throughput | Peak RSS | Speedup (vs rust) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rust` (`tobj` 4.0.3) | 3794.931 | 3591.033 | 4146.704 | 759.0 | 61.7 MB/s | 131.57 MiB | 1.00x (baseline) |
+| `pion` | 4059.123 | 3911.115 | 4570.395 | 811.8 | 57.7 MB/s | 132.29 MiB | 0.93x |
+
+Stdout SHA-256 verified identical across implementations and rounds: `7cf773e5c548b38ec9e5ce29268ff550f45c22734f9b00b204715f17127fde38`.
+
+Pion is slightly behind (`0.93x`) with nearly identical peak RSS (`132.29 MiB` vs `131.57 MiB`).
+
+
+## stl
+
+`sh packages/stl/bench/run_bench.sh`: two generated STL grids parsed and hashed over every triangle's normal and three vertices (12 `f32` values as LE bits, file order) with FNV-1a 64:
+1. Binary STL: 512 x 512 grid (524,288 triangles, 26.21 MB, 80-byte header starting with `"solid "`) parsed 10 times per process.
+2. ASCII STL: 128 x 128 grid (32,768 triangles, 4.77 MB) parsed 5 times per process.
+
+Baseline: the Rust `stl_io` crate 0.8.6 (`create_stl_reader` streaming iterator, no vertex deduplication), Rust `--release` (`opt-level = 3`, `lto = "thin"`). Pion is `pionc build --release`, Linux x86_64 (shared host).
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved)
+
+| Workload | Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput | Peak RSS | Speedup (vs rust) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Binary (`26.21 MB x 10`) | `rust` (`stl_io` 0.8.6) | 721.050 | 681.657 | 846.339 | 363.56 MB/s | 26.98 MiB | 1.00x (baseline) |
+| Binary (`26.21 MB x 10`) | `pion` | 960.827 | 873.436 | 1024.643 | 272.83 MB/s | 52.23 MiB | 0.75x |
+| ASCII (`4.77 MB x 5`) | `rust` (`stl_io` 0.8.6) | 290.263 | 256.521 | 384.745 | 82.21 MB/s | 6.48 MiB | 1.00x (baseline) |
+| ASCII (`4.77 MB x 5`) | `pion` | **236.805** | **216.628** | **254.466** | **100.76 MB/s** | 13.77 MiB | **1.23x** |
+
+Stdout SHA-256 verified identical across implementations and rounds: binary `ca991b56a4ae1c3620b763cf50b5ec03e29f186d1191b181086c44dab313fa37`, ASCII `598e5562fd1aea7bd11763c223d8532cff0e92898ab3ea35e29033a57600eaec`.
+
+On Binary STL Pion is behind (`0.75x`, higher RSS `52.23 MiB` vs `26.98 MiB`) because `parse_stl` materializes the full `StlMesh` arrays (`normals`, `vertices`, `attributes`) whereas `stl_io::create_stl_reader` streams one triangle at a time. On ASCII STL Pion is ahead (`1.23x`) despite materializing the full mesh.
