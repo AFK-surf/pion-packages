@@ -24,5 +24,8 @@ PION_GLSL_HLSL_DUMP="$OUT/hlsl" ${PIONC:-pionc} test "$PKG" --filter hlsl_dump_f
   cp /opt/t/d3dcompiler_47.dll /tmp/ && cd /tmp && wine hlslc.exe $(ls /w/hlsl/*.hlsl | sed "s#^/w#Z:/w#")' > "$OUT/report.txt" 2>&1 || true
 tr -d '\r' < "$OUT/report.txt" | grep -E "^RESULT FAIL|error X" || true
 tr -d '\r' < "$OUT/report.txt" | tail -1
-python3 -I "$HERE/check_layout.py" "$OUT/report.txt" "$OUT/hlsl" | tail -1
-tr -d '\r' < "$OUT/report.txt" | tail -1 | grep -q "TOTAL bad=0 "
+tr -d '\r' < "$OUT/report.txt" | tail -1 | grep -q "TOTAL bad=0 " || exit 1
+status=0
+python3 -I "$HERE/check_layout.py" "$OUT/report.txt" "$OUT/hlsl" > "$OUT/layout.txt" || status=$?
+tail -1 "$OUT/layout.txt"
+exit $status
