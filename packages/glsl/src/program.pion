@@ -1,0 +1,324 @@
+///| `compile_program`: GLSL ES 1.00 / 3.00 vertex + fragment pair to GLSL ES 3.00 and
+///| Metal MSL 2.x with a merged, deterministic std140 uniform block.
+
+fn link_err(msg : String) -> GlslError {
+  GlslError::StageMismatch(msg)
+}
+
+fn find_global(m : Module, name : String, kind : VarKind) -> Option[GlobalVar] {
+  for g in m.globals {
+    if g.name == name && g.kind == kind {
+      return Some(g)
+    }
+  }
+  None
+}
+
+fn slot_count(t : Ty) -> Int {
+  match t {
+    Ty::TMat(c, _) => c
+    _ => 1
+  }
+}
+
+///| Compile a vertex + fragment pair with `CompileOptions::default()`.
+pub fn compile_program(
+  vertex_source : String,
+  fragment_source : String,
+) -> Result[CompiledProgram, GlslError] {
+  compile_program_with_options(vertex_source, fragment_source, CompileOptions::default())
+}
+
+///| Compile a GLSL ES 1.00 / 3.00 vertex + fragment pair to GLSL ES 3.00 (all non-sampler
+///| uniforms packed into `layout(std140) uniform Uniforms`) and Metal MSL 2.x, with
+///| byte-exact std140 reflection shared by both targets.
+pub fn compile_program_with_options(
+  vertex_source : String,
+  fragment_source : String,
+  opts : CompileOptions,
+) -> Result[CompiledProgram, GlslError] {
+  let vpre = preprocess(vertex_source, opts.defines, opts.limits)?
+  let fpre = preprocess(fragment_source, opts.defines, opts.limits)?
+  let vm = parse_module(vpre, ShaderStage::Vertex, opts.limits)?
+  let fm = parse_module(fpre, ShaderStage::Fragment, opts.limits)?
+  // merged struct table (vertex definitions first)
+  let structs : Array[StructDef] = []
+  let conflicts : Array[String] = []
+  for s in vm.structs {
+    structs.push(s)
+  }
+  for s in fm.structs {
+    match find_struct(structs, s.name) {
+      Some(o) => if !struct_fields_equal(o, s) { conflicts.push(s.name) }
+      None => structs.push(s)
+    }
+  }
+  // one symbol table for every uniform of both stages: same name, same kind and type
+  let usyms : Map[String, Ty] = Map::new()
+  for m in [vm, fm] {
+    for g in m.globals {
+      if g.kind == VarKind::VUniform || g.kind == VarKind::VSampler {
+        match usyms.get(g.name) {
+          Some(t) =>
+          if t != g.ty {
+            return Err(link_err("uniform '" + g.name + "' has different types in the two stages"))
+          }
+          None => usyms.set(g.name, g.ty)
+        }
+      }
+    }
+  }
+  // merged uniforms
+  let uniforms : Array[(String, Ty)] = []
+  for m in [vm, fm] {
+    for g in m.globals {
+      if g.kind == VarKind::VUniform {
+        let mut found = false
+        for u in uniforms {
+          if u.0 == g.name {
+            found = true
+            if u.1 != g.ty {
+              return Err(link_err("uniform '" + g.name + "' has different types in the two stages"))
+            }
+          }
+        }
+        if !found {
+          uniforms.push((g.name, g.ty))
+        }
+      }
+    }
+  }
+  let ustructs : Array[String] = []
+  for u in uniforms {
+    collect_structs(u.1, structs, ustructs)
+  }
+  for c in conflicts {
+    for n in ustructs {
+      if n == c {
+        return Err(link_err("struct '" + c + "' used by a uniform differs between stages"))
+      }
+    }
+  }
+  // samplers
+  let samplers : Array[SamplerBinding] = []
+  let sampler_slot : Map[String, Int] = Map::new()
+  let mut any_2d = false
+  for m in [vm, fm] {
+    for g in m.globals {
+      if g.kind == VarKind::VSampler {
+        let kind = match g.ty {
+          Ty::TSampler(1) => SamplerKind::SamplerCube
+          _ => SamplerKind::Sampler2D
+        }
+        match sampler_slot.get(g.name) {
+          Some(slot) =>
+          if samplers[slot].kind != kind {
+            return Err(link_err("sampler '" + g.name + "' has different types in the two stages"))
+          }
+          None => {
+            let slot = samplers.length()
+            sampler_slot.set(g.name, slot)
+            samplers.push(SamplerBinding::{
+              name: g.name,
+              gl_name: san_ident(g.name),
+              slot: slot,
+              kind: kind,
+            })
+            if kind == SamplerKind::Sampler2D {
+              any_2d = true
+            }
+          }
+        }
+      }
+    }
+  }
+  if samplers.length() > 31 {
+    return Err(GlslError::LimitExceeded("more than 31 samplers"))
+  }
+  let viewport = opts.webgl_frag_coord && fm.uses_frag_coord
+  if viewport {
+    uniforms.push((internal_key("viewport_h"), Ty::TScalar(k_float)))
+  }
+  let flip = opts.dynamic_v_flip && any_2d
+  if flip {
+    uniforms.push((internal_key("v_flip_mask"), Ty::TScalar(k_int)))
+  }
+  // std140 layout and reflection, bounded before any arithmetic can overflow
+  let lay = build_lay(structs, ustructs)?
+  let fields : Array[UniformField] = []
+  let urep : Map[String, Rep] = Map::new()
+  let mut cur = 0L
+  let mut entries = 0L
+  for u in uniforms {
+    let (_, t) = u
+    let (a, s) = std_info64(t, lay)
+    cur = round_up64(cur, a) + s
+    entries = entries + reflect_entries(t, lay)
+    if cur > max_block_bytes() {
+      return Err(GlslError::LimitExceeded("uniform block is larger than 64 MiB"))
+    }
+    if entries > max_reflect_entries() {
+      return Err(GlslError::LimitExceeded("uniforms expand to more than 4096 uniform entries"))
+    }
+  }
+  let mut cur = 0
+  for u in uniforms {
+    let (n, t) = u
+    let (a, s) = std_info(t, lay)
+    let off = round_up(cur, a)
+    let first = fields.length()
+    let internal = is_internal_key(n)
+    flatten_uniform(fields, if internal { uname(n) } else { n }, t, off, lay)
+    if internal {
+      let mut k = first
+      while k < fields.length() {
+        fields[k] = UniformField::{ ..fields[k], internal: true }
+        k = k + 1
+      }
+    }
+    let (_, rep) = msl_storage(t, false)
+    urep.set(n, rep)
+    cur = off + s
+  }
+  let block_size = round_up(cur, 16)
+  let frep : Map[String, Map[String, Rep]] = Map::new()
+  for n in ustructs {
+    match find_struct(structs, n) {
+      Some(sd) => {
+        let fm2 : Map[String, Rep] = Map::new()
+        for f in sd.fields {
+          let (_, rep) = msl_storage(f.1, false)
+          fm2.set(f.0, rep)
+        }
+        frep.set(n, fm2)
+      }
+      None => ()
+    }
+  }
+  // varying linkage
+  for g in fm.globals {
+    if g.kind == VarKind::VVaryIn {
+      match find_global(vm, g.name, VarKind::VVaryOut) {
+        Some(o) =>
+        if o.ty != g.ty {
+          return Err(link_err("varying '" + g.name + "' has different types in the two stages"))
+        }
+        None => return Err(link_err("fragment input '" + g.name + "' is not written by the vertex shader"))
+      }
+    }
+  }
+  // attribute locations: fixed table, then explicit layout(location), then first fit
+  let attr_loc : Map[String, Int] = Map::new()
+  let used : Array[Bool] = []
+  let mut i = 0
+  while i < 64 {
+    used.push(false)
+    i = i + 1
+  }
+  let attrs : Array[GlobalVar] = []
+  for g in vm.globals {
+    if g.kind == VarKind::VAttr {
+      attrs.push(g)
+    }
+  }
+  for g in attrs {
+    let mut loc = -1
+    let mut fixed_loc = false
+    for fixed in opts.attribute_locations {
+      if fixed.0 == g.name {
+        loc = fixed.1
+        fixed_loc = true
+      }
+    }
+    if !fixed_loc && g.location >= 0 {
+      loc = g.location
+      fixed_loc = true
+    }
+    if fixed_loc {
+      let n = slot_count(g.ty)
+      if loc < 0 || n > 64 || loc > 64 - n {
+        return Err(GlslError::LimitExceeded("attribute location out of range for '" + g.name + "'"))
+      }
+      let mut j = 0
+      while j < n {
+        if used[loc + j] {
+          return Err(link_err("attribute location " + (loc + j).to_string() + " assigned twice"))
+        }
+        used[loc + j] = true
+        j = j + 1
+      }
+      attr_loc.set(g.name, loc)
+    }
+  }
+  for g in attrs {
+    if !attr_loc.contains(g.name) {
+      let n = slot_count(g.ty)
+      let mut loc = 0
+      while loc + n <= 64 {
+        let mut free = true
+        let mut j = 0
+        while j < n {
+          if used[loc + j] {
+            free = false
+          }
+          j = j + 1
+        }
+        if free {
+          break
+        }
+        loc = loc + 1
+      }
+      if loc + n > 64 {
+        return Err(GlslError::LimitExceeded("too many vertex attributes"))
+      }
+      let mut j = 0
+      while j < n {
+        used[loc + j] = true
+        j = j + 1
+      }
+      attr_loc.set(g.name, loc)
+    }
+  }
+  let attributes : Array[AttributeBinding] = []
+  for g in attrs {
+    attributes.push(AttributeBinding::{
+      name: g.name,
+      ty: ty_reflect_name(g.ty),
+      location: attr_loc.get(g.name).unwrap_or(0),
+      slot_count: slot_count(g.ty),
+    })
+  }
+  let p = Prog::{
+    opts: opts,
+    uniforms: uniforms,
+    structs: structs,
+    ustructs: ustructs,
+    urep: urep,
+    frep: frep,
+    sampler_slot: sampler_slot,
+    attr_loc: attr_loc,
+    lay: lay,
+    flip: flip,
+    viewport: viewport,
+    block_size: block_size,
+  }
+  let vg = emit_glsl_stage(p, vm)?
+  let fg = emit_glsl_stage(p, fm)?
+  let vmsl = emit_msl_stage(p, vm)?
+  let fmsl = emit_msl_stage(p, fm)?
+  Ok(CompiledProgram::{
+    vertex_glsl: vg,
+    fragment_glsl: fg,
+    vertex_msl: vmsl,
+    fragment_msl: fmsl,
+    uniform_block_size: block_size,
+    uniform_binding: opts.uniform_binding,
+    uniforms: fields,
+    samplers: samplers,
+    attributes: attributes,
+    uses_point_size: vm.uses_point_size,
+    uses_point_coord: fm.uses_point_coord,
+    uses_front_facing: fm.uses_front_facing,
+    uses_frag_coord: fm.uses_frag_coord,
+  })
+}
