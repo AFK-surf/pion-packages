@@ -402,6 +402,8 @@ PACKAGE_META = {
              ["webm", "matroska", "mkv", "ebml", "demux", "mse", "视频"]),
     "ogg": ("media-graphics", "RFC 3533 Ogg container page/packet reader and writer with CRC-32 resync, multi-stream and chained streams",
             ["ogg", "rfc3533", "container", "demux", "mux", "crc32", "audio", "音频"]),
+    "mp3": ("media-graphics", "MPEG-1/2/2.5 Layer III audio decoder: streaming frames, PCM16/f32 output, ID3 skip, LAME gapless trim",
+            ["mp3", "mpeg", "layer3", "audio", "decoder", "pcm", "gapless", "id3", "音频解码"]),
     "webp": ("media-graphics", "WebP static image codec: VP8L lossless encode/decode, VP8 lossy and VP8X alpha",
              ["webp", "image", "vp8", "vp8l", "alpha", "decoder", "encoder", "lossless", "rgba", "图片编解码"]),
     "adb_proto": ("web-net", "Sans-IO ADB: packet codec, AUTH/STLS handshake, stream mux, shell v2, sync, SPAKE2 wireless pairing",
