@@ -548,3 +548,10 @@ granted, provided that this notice is preserved.
 
 - **Upstream**: [quickjs-ng/quickjs](https://github.com/quickjs-ng/quickjs) (`v0.18.0`, MIT License; Copyright (c) 2017-2021 Fabrice Bellard, Charlie Gordon, and QuickJS-ng contributors)
 - **Usage**: Clean-room pure Pion ES5+ES6 bytecode VM (`packages/js/src/`) referencing QuickJS-ng semantics and verified via differential testing and head-to-head benchmarking against `libqjs.a` (`packages/js/audit/` and `packages/js/bench/`).
+
+### Khronos glTF 2.0 sample models (`packages/gltf/testdata/`, `packages/gltf/wasm_smoke/testdata/`)
+
+- **Upstream**: [KhronosGroup/glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets) (`Models/`), used unmodified as test-only fixtures.
+- **CC0-1.0** ([Creative Commons Zero v1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/legalcode)): `Triangle.gltf`, `TriangleWithoutIndices.gltf`, `SimpleSkin.gltf`, `AnimatedTriangle.gltf`, `SimpleMorph.gltf`, `Cameras.gltf`.
+- **CC-BY-4.0** ([Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/legalcode)): `Box.glb` and `BoxInterleaved.glb` (© 2017 Cesium), `SimpleSparseAccessor.gltf` (© 2017 Marco Hutter), `UnlitTest.glb` (© 2019 Analytical Graphics, Inc., model by Ed Mackey).
+- These files are test data only and are not compiled into the library (`packages/gltf/src/`).

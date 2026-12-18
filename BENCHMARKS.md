@@ -11576,3 +11576,18 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Op
 
 Pion is behind: about 4x slower than Symphonia. Profile (`pionc run --profile`): polyphase synthesis 31 %, the 32-point DCT 27 %, the 36-point IMDCT 17 %; the decoder does the same arithmetic as Symphonia (in `Double`), so the gap is per-operation cost (bounds-checked loads, no SIMD). Open items: a fast 9-point IMDCT36 decomposition and an `f32` SIMD synthesis window.
 
+
+## gltf
+
+`sh packages/gltf/bench/run_bench.sh`: a generated 512 x 512 grid GLB (14.66 MB: interleaved POSITION + NORMAL with a 24-byte stride, a separate TEXCOORD_0 view, 1.57 M UNSIGNED_INT indices and a second primitive with UNSIGNED_SHORT indices) parsed and fully decoded 10 times per process: every POSITION / NORMAL / TEXCOORD_0 accessor to `f32` and every index accessor to `u32`. stdout is the component counts and an FNV-1a 64 digest over all decoded float bits and indices (`floats=2097152 indices=1566354 fnv=...`), identical for both. Baseline: the Rust `gltf` crate 1.4.1 (`Gltf::from_slice` + `Primitive::reader`, `read_positions` / `read_normals` / `read_tex_coords(0).into_f32()` / `read_indices().into_u32()`), Rust 1.100.0, `opt-level = 3`, `lto = "thin"`. Pion is `pionc build --release` (Pion `7174faf9`), Linux x86_64 (Ryzen 7 PRO 8845HS, shared host under load, load average ~15 on 16 threads).
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Ops: `10` parse + decode passes
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ms per pass | Throughput | Peak RSS | Speedup (vs rust) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rust` (`gltf` 1.4.1) | 182.667 | 166.875 | 185.397 | 18.3 | 802 MB/s | 30.25 MiB | 1.00x (baseline) |
+| `pion` | 296.079 | 288.503 | 303.816 | 29.6 | 495 MB/s | 38.67 MiB | 0.62x |
+
+Stdout SHA-256 verified identical across implementations and rounds: `42d41c29b16866b1d47696f9f910c044b062b4c83efac4b5a437e06aae5ee743`.
+
+Pion is behind (0.62x). The Rust reader iterates over slices of the borrowed input; `packages/gltf` copies the BIN chunk into an immutable buffer once per parse and returns each accessor as a materialized `Array`, with a bounds-checked load per component. Not yet profiled; candidates are a borrowed BIN view and a caller-supplied output buffer.
