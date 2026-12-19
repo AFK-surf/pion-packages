@@ -1,4 +1,5 @@
 import "base64"
+import "crypto"
 import "dstate_sync"
 
 fn SeepEngine::peer_can_write(self : SeepEngine, conn : PeerConnection) -> Bool {
@@ -188,6 +189,13 @@ fn offered_chunk(offer : StateOffer, chunk : ChunkRequest) -> Bool {
   false
 }
 
+fn followup_key(summary : Bytes, context : dstate_sync::DotContext) -> Result[Bytes, SeepError] {
+  let out = Writer::new(wire_message_limit)
+  out.raw(summary)
+  encode_context(out, context)?
+  Ok(crypto::blake3(out.finish()?))
+}
+
 fn SeepEngine::serve(self : SeepEngine, conn : PeerConnection, id : Int, want : WantBody, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
   guard self.roster.member(self.identity.card.fingerprint) is Some(member) && member.role is ReadWrite &&
   self.can_connect() else { return Err(SeepError::Authentication) }
@@ -198,6 +206,14 @@ fn SeepEngine::serve(self : SeepEngine, conn : PeerConnection, id : Int, want : 
     }
     FollowUpDelta(context) => {
       if conn.outgoing_delta.is_some() { return Err(SeepError::State) }
+      let key = followup_key(self.summary(), context)?
+      if conn.last_followup_key == Some(key) &&
+      self.time >= conn.last_followup_ms &&
+      self.time - conn.last_followup_ms < 1000L {
+        return self.send(conn, WireMessage::Data(id, DataBody::DeltaBatch(dstate_sync::DeltaBatch::empty())), effects)
+      }
+      conn.last_followup_key = Some(key)
+      conn.last_followup_ms = self.time
       let batch = dstate_sync::extract_delta_ctx(self.store, context)
       if delta_fits(batch)? {
         self.send(conn, WireMessage::Data(id, DataBody::DeltaBatch(batch)), effects)?
@@ -312,7 +328,7 @@ fn SeepEngine::schedule_state(self : SeepEngine, conn : PeerConnection, offer : 
     return self.lease(conn, WantBody::Range(missing[0]), effects)
   }
   if !pending_range && self.fence.is_none() {
-    let compared = summary.concat(offer.summary)
+    let compared = owned(offer.summary)
     if conn.attempted_delta != Some(compared) {
       conn.attempted_delta = Some(compared)
       self.lease(conn, WantBody::FollowUpDelta(local_ctx), effects)?
@@ -504,6 +520,56 @@ fn SeepEngine::verify_local_content(self : SeepEngine, batch : dstate_sync::Delt
   Ok(())
 }
 
+fn verify_local_survival(
+  new_store : dstate_sync::SyncStore,
+  batch : dstate_sync::DeltaBatch,
+) -> Result[Unit, SeepError] {
+  if batch.entities.length() == 0 && batch.cells.length() == 0 {
+    return Ok(())
+  }
+  let touched_map : Map[String, Bool] = Map::new()
+  for entry in batch.entities {
+    let (key, _) = entry
+    touched_map.set(key, true)
+  }
+  for cell in batch.cells {
+    touched_map.set(cell.entity_key, true)
+  }
+  let touched : Array[String] = []
+  for key in touched_map.keys() { touched.push(key) }
+  let live = dstate_sync::extract_entities(new_store, touched)
+  let live_births : Map[String, Bool] = Map::new()
+  for entry in live.entities {
+    let (key, lc) = entry
+    let d = lc.birth_ver.dot()
+    live_births.set(key.length().to_string() + ":" + key + "|" + base64::hex_encode(d.actor_id) + ":" + d.seq.to_string(), true)
+  }
+  let live_cells : Map[String, Bool] = Map::new()
+  for cell in live.cells {
+    let d = cell.clock.dot()
+    live_cells.set(
+      cell.entity_key.length().to_string() + ":" + cell.entity_key + "|" +
+      cell.field_key.length().to_string() + ":" + cell.field_key + "|" +
+      base64::hex_encode(d.actor_id) + ":" + d.seq.to_string(),
+      true,
+    )
+  }
+  for entry in batch.entities {
+    let (key, lc) = entry
+    let d = lc.birth_ver.dot()
+    let tag = key.length().to_string() + ":" + key + "|" + base64::hex_encode(d.actor_id) + ":" + d.seq.to_string()
+    if live_births.get(tag).is_none() { return Err(SeepError::State) }
+  }
+  for cell in batch.cells {
+    let d = cell.clock.dot()
+    let tag = cell.entity_key.length().to_string() + ":" + cell.entity_key + "|" +
+    cell.field_key.length().to_string() + ":" + cell.field_key + "|" +
+    base64::hex_encode(d.actor_id) + ":" + d.seq.to_string()
+    if live_cells.get(tag).is_none() { return Err(SeepError::State) }
+  }
+  Ok(())
+}
+
 fn SeepEngine::stage(self : SeepEngine, work : StagedWork, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
   let token = self.allocate_id()?
   if work is RosterUpdate(_, anchor, suffix) {
@@ -525,37 +591,38 @@ fn SeepEngine::stage(self : SeepEngine, work : StagedWork, effects : Array[SeepE
     return Ok(())
   }
   let new_store = self.store.clone()
-  let lease_id = match work {
+  match work {
     Local(batch) => {
       self.verify_local_content(batch)?
       if new_store.apply_batch_checked(batch).is_err() { return Err(SeepError::InvalidFrame) }
-      None
+      verify_local_survival(new_store, batch)?
+      self.fence = Some(DurabilityFence::{token, lease_id: None, value: PendingValue::Store(new_store)})
+      effects.push(SeepEffect::PersistDelta(token, batch))
+      return Ok(())
     }
     Range(id, delta) => {
       if new_store.apply_range_delta_checked(delta).is_err() { return Err(SeepError::InvalidFrame) }
-      Some(id)
+      self.fence = Some(DurabilityFence::{token, lease_id: Some(id), value: PendingValue::Store(new_store)})
+      effects.push(SeepEffect::PersistDelta(token, delta.batch))
+      return Ok(())
     }
     Delta(id, batch, more) => {
-      if more {
-        if new_store.apply_batch_checked(batch).is_err() { return Err(SeepError::InvalidFrame) }
-        self.fence = Some(DurabilityFence::{token, lease_id: Some(id), value: PendingValue::StorePart(new_store)})
-        effects.push(SeepEffect::PersistState(token, new_store.clone()))
-        return Ok(())
-      }
       if new_store.apply_batch_checked(batch).is_err() { return Err(SeepError::InvalidFrame) }
-      Some(id)
+      let value = if more { PendingValue::StorePart(new_store) } else { PendingValue::Store(new_store) }
+      self.fence = Some(DurabilityFence::{token, lease_id: Some(id), value})
+      effects.push(SeepEffect::PersistDelta(token, batch))
+      return Ok(())
     }
     Catalog(id, verified, batch) => {
       if dstate_sync::commit_manifest_sync(new_store, verified, batch).is_err() {
         return Err(SeepError::InvalidFrame)
       }
-      Some(id)
+      self.fence = Some(DurabilityFence::{token, lease_id: Some(id), value: PendingValue::Store(new_store)})
+      effects.push(SeepEffect::PersistState(token, new_store.clone()))
+      return Ok(())
     }
     RosterUpdate(_, _, _) | ChunkPart(_, _, _) | CompleteChunk(_, _, _) => return Err(SeepError::State)
   }
-  self.fence = Some(DurabilityFence::{token, lease_id, value: PendingValue::Store(new_store)})
-  effects.push(SeepEffect::PersistState(token, new_store.clone()))
-  Ok(())
 }
 
 fn SeepEngine::start_persistence(self : SeepEngine, effects : Array[SeepEffect]) -> Unit {

@@ -1,10 +1,10 @@
 # `dstate_sync`
 
-Pure-Pion, zero-`World`, Wasm32-compatible decentralized Causal `DotStore` Delta-State CRDT synchronization core (`v0.2.0`, MIT).
+Pure-Pion, zero-`World`, Wasm32-compatible decentralized Causal `DotStore` Delta-State CRDT synchronization core (`v0.2.1`, MIT).
 
 ## Modules
 
-- **`clock.pion`**: Signed record-domain logical clock (`WriteOrigin`, `Dot`, `RecordClock`, `HlcClock`) with strict total order (`compare_clock`, `#verify` primitives), consecutive per-actor causal dots, isolated per-record advancement preventing skewed peers from poisoning local physical time, and `HlcClock::recover` persisted high-water recovery preventing `dev_seq` reuse across same-ms restarts and backward wall-clock jumps.
+- **`clock.pion`**: Signed record-domain logical clock (`WriteOrigin`, `Dot`, `RecordClock`, `HlcClock`) with strict total order (`compare_clock`, `#verify` primitives), consecutive per-actor causal dots, isolated per-record advancement bounded to `+24h` / `< Int64::MAX` (falling back to local time on extreme/poisoned remote clocks without poisoning local physical time), and `HlcClock::recover` persisted high-water recovery preventing `dev_seq` reuse across same-ms restarts and backward wall-clock jumps.
 - **`crdt.pion`**: Standard Causal `DotStore` Delta-State CRDT (`SyncStore = (entries, ctx : DotContext)`) with mathematically associative/commutative/idempotent `(S1, C1) ⊔ (S2, C2)` join, distinct-dot invariants, zero-tombstone deletion, atomic `apply_ordered_batch`, and defensive `Bytes` copying.
 - **`frontier.pion`**: Per-device single-writer cursor/progress slots (`ProgressSlot`, `ProgressTracker`, `FrontierState`) computing the maximal causal frontier via transitive `seen_map` closure, indirect self-seq validation, and commutative same-`(actor, seq)` merges without wall-clock comparisons.
 - **`roster.pion`**: Decentralized remove-wins membership roster (`Roster`, `RosterEntry`, `MemberRole`, `MemberStatus`) with deterministic `(epoch, issuer, sorted_members)` tie-breaking, deep-copied member accessors, `Int64::MAX` overflow guards, persistent single-use invite redemption (`InviteLedger::restore` / `export_redeemed`), and directed per-epoch envelopes (`EpochEnvelope`).
@@ -25,6 +25,13 @@ removes their copies on other replicas. Concurrent writes absent from that conte
 survive. Persist the updated context whenever `ctx_advanced` is true, including
 when the field is absent. A reused dot leaves both the
 entries and the context unchanged. The legacy `Deleted` value remains available.
+
+`remove_local_entity` is the entity-level counterpart: it consumes a fresh dot and
+removes all observed births and live cells of the entity without writing tombstones
+(including entities with `Int64::MAX` birth clocks or multiple concurrent births).
+All removed births' and cells' dots stay in the causal context so remote replicas
+drop them on join while concurrent unseen births survive. Persist whenever
+`ctx_advanced` is true.
 
 ### Sequence ranges
 
