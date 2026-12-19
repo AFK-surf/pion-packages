@@ -131,7 +131,15 @@ fn SeepEngine::send_offer(self : SeepEngine, conn : PeerConnection, receipts : A
     summary: self.summary(), roster_tip: self.roster.tip(), epoch_id: self.epoch_id,
     ctx: self.store.causal_context(), blobs: self.availability(conn), receipts,
   }
-  self.send(conn, WireMessage::Offer(offer), effects)
+  let msg = WireMessage::Offer(offer)
+  if receipts.length() == 0 {
+    let encoded = encode_message(msg)?
+    if conn.last_sent_offer == Some(encoded) { return Ok(()) }
+    self.send(conn, msg, effects)?
+    conn.last_sent_offer = Some(encoded)
+    return Ok(())
+  }
+  self.send(conn, msg, effects)
 }
 
 fn SeepEngine::broadcast(self : SeepEngine, effects : Array[SeepEffect]) -> Unit {
@@ -280,7 +288,7 @@ fn SeepEngine::chunk_read(self : SeepEngine, token : Int, data : Bytes, effects 
 fn SeepEngine::lease(self : SeepEngine, conn : PeerConnection, body : WantBody, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
   let id = self.allocate_id()?
   self.send(conn, WireMessage::Want(id, body), effects)?
-  self.leases.set(id, WantLease::{conn: conn.id, body, staged: false})
+  self.leases.set(id, WantLease::{conn: conn.id, body, staged: false, committed_part: false})
   Ok(())
 }
 
@@ -306,7 +314,10 @@ fn subtract_range(ranges : Array[DotRange], blocked : DotRange) -> Array[DotRang
 
 fn SeepEngine::schedule_state(self : SeepEngine, conn : PeerConnection, offer : StateOffer, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
   let summary = self.summary()
-  if offer.summary == summary { return Ok(()) }
+  if offer.summary == summary {
+    conn.attempted_delta = Some(owned(summary))
+    return Ok(())
+  }
   let local_ctx = self.store.causal_context()
   let mut missing = context_ranges(offer.ctx)?
   for local in context_ranges(local_ctx)? { missing = subtract_range(missing, local) }
@@ -327,7 +338,7 @@ fn SeepEngine::schedule_state(self : SeepEngine, conn : PeerConnection, offer : 
   if missing.length() > 0 {
     return self.lease(conn, WantBody::Range(missing[0]), effects)
   }
-  if !pending_range && self.fence.is_none() {
+  if !pending_range && self.fence.is_none() && !offer.ctx.is_empty() {
     let compared = owned(offer.summary)
     if conn.attempted_delta != Some(compared) {
       conn.attempted_delta = Some(compared)
@@ -600,6 +611,13 @@ fn SeepEngine::stage(self : SeepEngine, work : StagedWork, effects : Array[SeepE
       effects.push(SeepEffect::PersistDelta(token, batch))
       return Ok(())
     }
+    Blind(batch) => {
+      guard new_store.apply_batch_checked(batch) is Ok(outcome) else { return Err(SeepError::InvalidFrame) }
+      if outcome.entries_changed == 0 && !outcome.ctx_advanced { return Ok(()) }
+      self.fence = Some(DurabilityFence::{token, lease_id: None, value: PendingValue::Store(new_store)})
+      effects.push(SeepEffect::PersistDelta(token, batch))
+      return Ok(())
+    }
     Range(id, delta) => {
       if new_store.apply_range_delta_checked(delta).is_err() { return Err(SeepError::InvalidFrame) }
       self.fence = Some(DurabilityFence::{token, lease_id: Some(id), value: PendingValue::Store(new_store)})
@@ -607,7 +625,24 @@ fn SeepEngine::stage(self : SeepEngine, work : StagedWork, effects : Array[SeepE
       return Ok(())
     }
     Delta(id, batch, more) => {
-      if new_store.apply_batch_checked(batch).is_err() { return Err(SeepError::InvalidFrame) }
+      guard new_store.apply_batch_checked(batch) is Ok(outcome) else { return Err(SeepError::InvalidFrame) }
+      if outcome.entries_changed == 0 && !outcome.ctx_advanced {
+        if more {
+          if self.leases.get(id) is Some(lease) {
+            if self.connections.get(lease.conn) is Some(conn) {
+              lease.staged = false
+              self.send(conn, WireMessage::Want(id, WantBody::ContinueDelta), effects)?
+            } else {
+              self.release_lease(id, false)
+            }
+          }
+        } else {
+          let had_committed = self.leases.get(id) is Some(l) && l.committed_part
+          self.release_lease(id, true)
+          if had_committed { self.broadcast(effects) }
+        }
+        return Ok(())
+      }
       let value = if more { PendingValue::StorePart(new_store) } else { PendingValue::Store(new_store) }
       self.fence = Some(DurabilityFence::{token, lease_id: Some(id), value})
       effects.push(SeepEffect::PersistDelta(token, batch))
@@ -634,7 +669,7 @@ fn SeepEngine::start_persistence(self : SeepEngine, effects : Array[SeepEffect])
     if self.stage(next, effects) is Err(err) {
       let id = match next {
         Range(id, _) | Delta(id, _, _) | Catalog(id, _, _) | ChunkPart(id, _, _) | CompleteChunk(id, _, _) => Some(id)
-        Local(_) | RosterUpdate(_, _, _) => None
+        Local(_) | Blind(_) | RosterUpdate(_, _, _) => None
       }
       let mut failed_peer = None
       if id is Some(token) && self.leases.get(token) is Some(lease) {
@@ -661,6 +696,11 @@ fn SeepEngine::durable_ack(self : SeepEngine, token : Int, ok : Bool, effects : 
       self.epoch_key = roster.open_epoch(self.identity)?
       self.epoch_id = roster.epoch_id()
     }
+    if roster.is_forked() || roster.needs_epoch() || roster.epoch_id() != previous {
+      self.clear_peer_psks()
+    } else {
+      self.prune_peer_psks()
+    }
     effects.push(SeepEffect::RosterUpdated(roster.tip()))
     return Ok(())
   }
@@ -684,6 +724,7 @@ fn SeepEngine::durable_ack(self : SeepEngine, token : Int, ok : Bool, effects : 
     }
     self.store = store
     self.summary_cache = None
+    lease.committed_part = true
     if self.connections.get(lease.conn) is Some(conn) {
       lease.staged = false
       self.send(conn, WireMessage::Want(id, WantBody::ContinueDelta), effects)?
@@ -753,7 +794,7 @@ fn SeepEngine::discard_queued(self : SeepEngine, conn : Int) -> Unit {
   for work in self.queued {
     let lease_id = match work {
       Range(id, _) | Delta(id, _, _) | Catalog(id, _, _) | ChunkPart(id, _, _) | CompleteChunk(id, _, _) => Some(id)
-      Local(_) | RosterUpdate(_, _, _) => None
+      Local(_) | Blind(_) | RosterUpdate(_, _, _) => None
     }
     if work is RosterUpdate(id, _, _) && id == conn { continue }
     if lease_id is Some(id) && self.leases.get(id) is Some(lease) && lease.conn == conn {

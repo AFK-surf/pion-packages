@@ -97,6 +97,12 @@ struct HandshakeCore {
   mut server_cert_type : Int
   /// `client_certificate_type` selected in EncryptedExtensions, `-1` when absent.
   mut client_cert_type : Int
+  /// Offered RFC 8446 PSK credential until consumed or discarded.
+  mut psk : Option[PskCredential]
+  /// Whether the server selected our offered PSK (`psk_dhe_ke`).
+  mut psk_accepted : Bool
+  /// Accepted PSK identity reported in `HandshakeInfo`.
+  mut psk_identity : Option[Bytes]
 }
 
 ///| Validate the RFC 7250 configuration and add the offered certificate type extensions
@@ -139,7 +145,7 @@ fn certificate_type_config(cfg : ClientConfig) -> Result[ClientConfig, TlsError]
 
 ///| Validate the common TLS configuration and own a private copy of the entropy.
 fn HandshakeCore::new(cfg : ClientConfig, ent : ClientEntropy, alpn_mismatch : TlsError, options : HandshakeOptions = HandshakeOptions::default()) -> Result[HandshakeCore, TlsError] {
-  let cfg = certificate_type_config(apply_algorithm_policy(cfg, options.algorithms))?
+  let cfg = certificate_type_config(apply_algorithm_policy(cfg, options.algorithms, options.psk is Some(_)))?
   let kem1024_seed = options.key_share_entropy.mlkem1024_seed
   if ent.random.length() != 32 {
     return Err(TlsError::InvalidState("ClientHello.random must be 32 bytes"))
@@ -201,6 +207,33 @@ fn HandshakeCore::new(cfg : ClientConfig, ent : ClientEntropy, alpn_mismatch : T
     Some(ech) => Some(EchOffer::new(cfg, ent, options, ech)?)
     None => None
   }
+  let psk = match options.psk {
+    Some(p) => {
+      if options.ech is Some(_) {
+        return Err(TlsError::InvalidState("PSK cannot be combined with ECH"))
+      }
+      if p.identity.length() == 0 || p.identity.length() > 65535 {
+        return Err(TlsError::InvalidState("PSK identity must be 1..=65535 bytes"))
+      }
+      if p.secret.length() == 0 {
+        return Err(TlsError::InvalidState("PSK secret must not be empty"))
+      }
+      if suite_info(p.cipher) is None || !int_array_contains(cfg.cipher_suites, p.cipher) {
+        return Err(TlsError::InvalidState("PSK cipher suite is not offered"))
+      }
+      Some(PskCredential::{
+        identity: owned_copy(p.identity),
+        secret: owned_copy(p.secret),
+        cipher: p.cipher,
+        kind: p.kind,
+      })
+    }
+    None => None
+  }
+  let offered = offered_extension_types(cfg)
+  if psk is Some(_) {
+    offered.push(ext_pre_shared_key)
+  }
   let empty = Bytes::new(0)
   Ok(HandshakeCore::{
     cfg: cfg,
@@ -217,7 +250,7 @@ fn HandshakeCore::new(cfg : ClientConfig, ent : ClientEntropy, alpn_mismatch : T
     mlkem_seed: owned_copy(ent.mlkem_seed),
     mlkem1024_seed: owned_copy(kem1024_seed),
     mlkem1024_key: None,
-    offered_exts: offered_extension_types(cfg),
+    offered_exts: offered,
     alpn_mismatch: alpn_mismatch,
     state: st_start,
     transcript: Transcript::with_capacity(2048),
@@ -245,6 +278,9 @@ fn HandshakeCore::new(cfg : ClientConfig, ent : ClientEntropy, alpn_mismatch : T
     ech: ech,
     server_cert_type: cert_type_x509,
     client_cert_type: -1,
+    psk: psk,
+    psk_accepted: false,
+    psk_identity: None,
   })
 }
 
@@ -368,6 +404,27 @@ fn HandshakeCore::on_server_hello(self : HandshakeCore, raw : Bytes, body : Byte
   if !peer_ok {
     return Err(TlsError::IllegalParameter("server key share group was not offered"))
   }
+  if sh.selected_psk >= 0 {
+    match self.psk {
+      Some(p) => {
+        if sh.selected_psk != 0 {
+          return Err(TlsError::IllegalParameter("pre_shared_key selected_identity out of range"))
+        }
+        if p.cipher != sh.cipher_suite {
+          return Err(TlsError::IllegalParameter("pre_shared_key cipher suite mismatch"))
+        }
+        self.psk_accepted = true
+        self.psk_identity = Some(owned_copy(p.identity))
+        self.verify_mode = VerifyMode::Psk
+        self.chain_verified = true
+        self.proof_verified = true
+      }
+      None => return Err(TlsError::IllegalParameter("pre_shared_key without an offered PSK"))
+    }
+  } else {
+    self.psk_accepted = false
+    self.retire_psk()
+  }
   self.suite = suite
   self.group = sh.group
   self.ech_server_hello(raw)?
@@ -432,6 +489,9 @@ fn HandshakeCore::on_hello_retry(
     kept.push(ks.0)
   }
   self.retire_secrets_except(kept)
+  if self.psk is Some(p) && p.cipher != suite.code {
+    self.retire_psk()
+  }
   let ch2 = self.client_hello(sh.cookie)?
   self.append_transcript(ch2)
   Ok(HandshakeAction::Retry(ch2))
@@ -446,23 +506,33 @@ fn HandshakeCore::on_encrypted_extensions(self : HandshakeCore, raw : Bytes, bod
     self.hold_retry_configs(extensions.retry_configs)
   } else {
     self.alpn = extensions.alpn
-    // RFC 7250 §4.2: no `server_certificate_type` means X.509, which must have been offered;
-    // a raw-public-key-only client never falls back to a certificate chain.
-    self.server_cert_type = if extensions.server_cert_type >= 0 { extensions.server_cert_type } else { cert_type_x509 }
-    if !accepts_cert_type(self.cfg.server_certificate_types, self.server_cert_type) {
-      return Err(TlsError::UnsupportedCertificate("server did not select a raw public key"))
+    if !self.psk_accepted {
+      // RFC 7250 §4.2: no `server_certificate_type` means X.509, which must have been offered;
+      // a raw-public-key-only client never falls back to a certificate chain.
+      self.server_cert_type = if extensions.server_cert_type >= 0 { extensions.server_cert_type } else { cert_type_x509 }
+      if !accepts_cert_type(self.cfg.server_certificate_types, self.server_cert_type) {
+        return Err(TlsError::UnsupportedCertificate("server did not select a raw public key"))
+      }
+      self.client_cert_type = extensions.client_cert_type
     }
-    self.client_cert_type = extensions.client_cert_type
   }
   self.append_transcript(raw)
-  self.state = st_wait_cert
+  self.state = if self.psk_accepted { st_wait_finished } else { st_wait_cert }
   Ok(HandshakeAction::Extensions(extensions))
+}
+
+fn HandshakeCore::retire_psk(self : HandshakeCore) -> Unit {
+  if self.psk is Some(p) {
+    wipe_tls_bytes(p.secret)
+    self.psk = None
+  }
 }
 
 ///| Release the private handshake material after cancellation or failure.
 fn HandshakeCore::retire(self : HandshakeCore) -> Unit {
   self.retire_hybrid_key()
   self.retire_secrets_except([])
+  self.retire_psk()
   self.retire_handshake_secrets()
   self.retire_exporter_secret()
   self.pending = None

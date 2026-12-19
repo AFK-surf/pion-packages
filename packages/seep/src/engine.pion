@@ -41,6 +41,7 @@ pub enum SeepEvent {
   RegisterBlob(dstate_sync::BlobManifest, Bytes, Bool)
   RestorePartial(ChunkRequest, Bytes)
   LocalDelta(dstate_sync::DeltaBatch)
+  BlindDelta(dstate_sync::DeltaBatch)
   DurableAck(Int, Bool)
   ChunkRead(Int, Bytes)
   RequestManifest(Int, Bytes)
@@ -75,10 +76,12 @@ struct PeerConnection {
   entropy : Bytes
   decoder : FrameDecoder
   mut fingerprint : Option[Bytes]
+  mut offered_psk : Bool
   mut bound : Bool
   mut opening : Bool
   mut roster_request : Option[Int]
   mut offer : Option[StateOffer]
+  mut last_sent_offer : Option[Bytes]
   mut attempted_delta : Option[Bytes]
   mut outgoing_delta : Option[(Int, DeltaPager)]
   mut last_followup_key : Option[Bytes]
@@ -101,6 +104,7 @@ struct WantLease {
   conn : Int
   body : WantBody
   mut staged : Bool
+  mut committed_part : Bool
 }
 
 struct ServeRead {
@@ -122,6 +126,7 @@ struct ManifestInbox {
 
 enum StagedWork {
   Local(dstate_sync::DeltaBatch)
+  Blind(dstate_sync::DeltaBatch)
   Range(Int, dstate_sync::RangeDelta)
   Delta(Int, dstate_sync::DeltaBatch, Bool)
   Catalog(Int, dstate_sync::VerifiedManifest, dstate_sync::DeltaBatch)
@@ -136,6 +141,14 @@ enum PendingValue {
   Roster(SignedRoster)
   VerifiedChunk(ChunkRequest)
   PartialChunk
+}
+
+struct PeerPskSlot {
+  peer_fp : Bytes
+  group_id : Bytes
+  epoch_id : Bytes
+  mut current : tls13::PskCredential
+  mut previous : Option[tls13::PskCredential]
 }
 
 struct DurabilityFence {
@@ -154,6 +167,7 @@ pub struct SeepEngine {
   priv mut summary_cache : Option[Bytes]
   priv connections : Map[Int, PeerConnection]
   priv winners : Map[String, Int]
+  priv peer_psks : Map[String, PeerPskSlot]
   priv blobs : Map[String, StoredBlob]
   priv leases : Map[Int, WantLease]
   priv buffers : Map[String, PieceBuffer]
@@ -178,7 +192,7 @@ pub fn SeepEngine::new(
   }
   Ok(SeepEngine::{
     domain, identity, roster: roster.copy(), epoch_key: owned(epoch_key), epoch_id: roster.epoch_id(), store: store.clone(), summary_cache: None,
-    connections: Map::new(), winners: Map::new(), blobs: Map::new(), leases: Map::new(),
+    connections: Map::new(), winners: Map::new(), peer_psks: Map::new(), blobs: Map::new(), leases: Map::new(),
     buffers: Map::new(), reads: Map::new(), manifests: Map::new(), queued: [], fence: None, next_id: 1, time: 0L,
   })
 }
@@ -214,6 +228,144 @@ fn SeepEngine::can_authenticate(self : SeepEngine) -> Bool {
   !self.roster.is_forked() && self.roster.member(self.identity.card.fingerprint) is Some(member) && member.active
 }
 
+fn wipe_psk_bytes(bytes : Bytes) -> Unit {
+  for i in 0..<bytes.length() { bytes[i] = 0.to_byte() }
+}
+
+fn wipe_psk_slot(slot : PeerPskSlot) -> Unit {
+  wipe_psk_bytes(slot.current.secret)
+  if slot.previous is Some(prev) { wipe_psk_bytes(prev.secret) }
+}
+
+fn SeepEngine::drop_peer_psk(self : SeepEngine, peer_fp : Bytes) -> Unit {
+  let key = base64::hex_encode(peer_fp)
+  if self.peer_psks.get(key) is Some(slot) {
+    wipe_psk_slot(slot)
+    self.peer_psks.remove(key)
+  }
+}
+
+fn SeepEngine::clear_peer_psks(self : SeepEngine) -> Unit {
+  for key in self.peer_psks.keys() {
+    if self.peer_psks.get(key) is Some(slot) { wipe_psk_slot(slot) }
+    self.peer_psks.remove(key)
+  }
+}
+
+fn SeepEngine::prune_peer_psks(self : SeepEngine) -> Unit {
+  if !self.can_connect() {
+    self.clear_peer_psks()
+    return
+  }
+  for key in self.peer_psks.keys() {
+    if self.peer_psks.get(key) is Some(slot) {
+      let ok = slot.group_id == self.roster.group && slot.epoch_id == self.epoch_id &&
+      self.roster.member(slot.peer_fp) is Some(member) && member.active
+      if !ok {
+        wipe_psk_slot(slot)
+        self.peer_psks.remove(key)
+      }
+    }
+  }
+}
+
+fn SeepEngine::client_psk_for(self : SeepEngine, peer_fp : Bytes) -> Option[tls13::PskCredential] {
+  if !self.can_connect() { return None }
+  guard self.roster.member(peer_fp) is Some(member) && member.active else { return None }
+  guard self.peer_psks.get(base64::hex_encode(peer_fp)) is Some(slot) else { return None }
+  if slot.group_id != self.roster.group || slot.epoch_id != self.epoch_id { return None }
+  Some(slot.current)
+}
+
+fn SeepEngine::active_server_psks(self : SeepEngine) -> Array[tls13::PskCredential] {
+  let out : Array[tls13::PskCredential] = []
+  if !self.can_connect() { return out }
+  for key in self.peer_psks.keys() {
+    if self.peer_psks.get(key) is Some(slot) &&
+    slot.group_id == self.roster.group && slot.epoch_id == self.epoch_id &&
+    self.roster.member(slot.peer_fp) is Some(member) && member.active {
+      out.push(slot.current)
+      if slot.previous is Some(prev) { out.push(prev) }
+    }
+  }
+  out
+}
+
+fn SeepEngine::peer_fp_for_psk(self : SeepEngine, identity : Bytes) -> Option[Bytes] {
+  if !self.can_connect() { return None }
+  for key in self.peer_psks.keys() {
+    if self.peer_psks.get(key) is Some(slot) &&
+    slot.group_id == self.roster.group && slot.epoch_id == self.epoch_id &&
+    self.roster.member(slot.peer_fp) is Some(member) && member.active {
+      if crypto::constant_time_eq(slot.current.identity, identity) {
+        return Some(owned(slot.peer_fp))
+      }
+      if slot.previous is Some(prev) && crypto::constant_time_eq(prev.identity, identity) {
+        return Some(owned(slot.peer_fp))
+      }
+    }
+  }
+  None
+}
+
+fn SeepEngine::export_connection_key(
+  self : SeepEngine,
+  conn : PeerConnection,
+  label : Bytes,
+  context : Bytes,
+  length : Int,
+) -> Option[Bytes] {
+  let res = match conn.tls {
+    Client(client) => client.export_keying_material(label, Some(context), length)
+    Server(server) => server.export_keying_material(label, Some(context), length)
+  }
+  match res {
+    Ok(v) => Some(v)
+    Err(_) => None
+  }
+}
+
+///| Derive and roll the symmetric per-pair PSK from the TLS 1.3 Exporter.
+///| Symmetric PSK self-reflection is prevented by `OfferProof` binding the sender's fingerprint.
+fn SeepEngine::roll_peer_psk(self : SeepEngine, conn : PeerConnection, peer_fp : Bytes) -> Unit {
+  if !self.can_connect() { return }
+  guard self.roster.member(peer_fp) is Some(member) && member.active else { return }
+  let (lo, hi) = if compare_id(self.identity.card.fingerprint, peer_fp) < 0 {
+    (self.identity.card.fingerprint, peer_fp)
+  } else {
+    (peer_fp, self.identity.card.fingerprint)
+  }
+  let ctx = self.roster.group.concat(self.epoch_id).concat(lo).concat(hi)
+  guard self.export_connection_key(conn, self.domain.psk_tag_label(), ctx, 32) is Some(tag) else { return }
+  guard self.export_connection_key(conn, self.domain.psk_secret_label(), ctx, 48) is Some(secret) else { return }
+  let next = tls13::PskCredential::{
+    identity: tag,
+    secret,
+    cipher: tls13::suite_aes_256_gcm_sha384,
+    kind: tls13::PskKind::External,
+  }
+  let key = base64::hex_encode(peer_fp)
+  match self.peer_psks.get(key) {
+    Some(slot) =>
+    if slot.group_id == self.roster.group && slot.epoch_id == self.epoch_id {
+      if slot.previous is Some(old) { wipe_psk_bytes(old.secret) }
+      slot.previous = Some(slot.current)
+      slot.current = next
+    } else {
+      wipe_psk_slot(slot)
+      self.peer_psks.set(key, PeerPskSlot::{
+        peer_fp: owned(peer_fp), group_id: owned(self.roster.group), epoch_id: owned(self.epoch_id),
+        current: next, previous: None,
+      })
+    }
+    None =>
+    self.peer_psks.set(key, PeerPskSlot::{
+      peer_fp: owned(peer_fp), group_id: owned(self.roster.group), epoch_id: owned(self.epoch_id),
+      current: next, previous: None,
+    })
+  }
+}
+
 fn SeepEngine::open_stream(
   self : SeepEngine,
   id : Int,
@@ -231,16 +383,19 @@ fn SeepEngine::open_stream(
     }
   }
   if pending >= 16 { return Err(SeepError::Limit) }
+  let mut offered_psk = false
   let tls = match expected {
     Some(fingerprint) => {
       guard self.roster.member(fingerprint) is Some(member) && member.active else { return Err(SeepError::Authentication) }
-      SecureStream::Client(new_tls_client(self.identity, Some(fingerprint), entropy)?)
+      let psk = self.client_psk_for(fingerprint)
+      offered_psk = psk.is_some()
+      SecureStream::Client(new_tls_client(self.identity, Some(fingerprint), entropy, psk)?)
     }
-    None => SecureStream::Server(new_tls_server(self.identity, entropy)?)
+    None => SecureStream::Server(new_tls_server(self.identity, entropy, self.active_server_psks())?)
   }
   let conn = PeerConnection::{
     id, tls, expected, entropy: owned(entropy.signing_randomness), decoder: FrameDecoder::new(),
-    fingerprint: None, bound: false, opening: true, roster_request: None, offer: None, attempted_delta: None, outgoing_delta: None, last_followup_key: None, last_followup_ms: 0L, last_activity: self.time, opened: self.time, fallback: false,
+    fingerprint: None, offered_psk, bound: false, opening: true, roster_request: None, offer: None, last_sent_offer: None, attempted_delta: None, outgoing_delta: None, last_followup_key: None, last_followup_ms: 0L, last_activity: self.time, opened: self.time, fallback: false,
   }
   self.connections.set(id, conn)
   if tls is Client(client) { self.tls_outputs(conn, client.start(), effects)? }
@@ -295,11 +450,23 @@ fn SeepEngine::authenticate_stream(
   effects : Array[SeepEffect],
 ) -> Result[Unit, SeepError] {
   if info.alpn != Some(seep_alpn) || info.group != tls13::group_mlkem1024 ||
-  info.cipher_suite != tls13::suite_aes_256_gcm_sha384 ||
-  info.peer_certificate_type != tls13::cert_type_raw_public_key || info.peer_certificates.length() != 1 {
+  info.cipher_suite != tls13::suite_aes_256_gcm_sha384 {
     return Err(SeepError::Authentication)
   }
-  let fp = crypto::sha256(info.peer_certificates[0])
+  let fp = if info.verify_mode is tls13::VerifyMode::Psk {
+    guard info.psk_identity is Some(psk_id) && self.peer_fp_for_psk(psk_id) is Some(peer_fp) else {
+      return Err(SeepError::Authentication)
+    }
+    if conn.expected is Some(exp) && exp != peer_fp {
+      return Err(SeepError::Authentication)
+    }
+    peer_fp
+  } else {
+    if info.peer_certificate_type != tls13::cert_type_raw_public_key || info.peer_certificates.length() != 1 {
+      return Err(SeepError::Authentication)
+    }
+    crypto::sha256(info.peer_certificates[0])
+  }
   guard self.roster.member(fp) is Some(member) && member.active && fp != self.identity.card.fingerprint else {
     return Err(SeepError::Authentication)
   }
@@ -363,6 +530,7 @@ fn SeepEngine::bind_stream(
   if conn.tls is Client(_) { self.send_stream_proof(conn, effects)? }
   if !self.can_connect() { return self.request_roster(conn, tip, effects) }
   conn.bound = true
+  self.roll_peer_psk(conn, fp)
   effects.push(SeepEffect::Authenticated(conn.id, owned(fp)))
   if tip != self.roster.tip() {
     self.request_roster(conn, tip, effects)
@@ -402,6 +570,9 @@ fn SeepEngine::send(self : SeepEngine, conn : PeerConnection, message : WireMess
 
 fn SeepEngine::drop_stream(self : SeepEngine, id : Int, effects : Array[SeepEffect]) -> Unit {
   guard self.connections.get(id) is Some(conn) else { return }
+  if conn.offered_psk && conn.fingerprint.is_none() && conn.expected is Some(peer_fp) {
+    self.drop_peer_psk(peer_fp)
+  }
   if conn.fingerprint is Some(peer) {
     let key = base64::hex_encode(peer)
     if self.winners.get(key) == Some(id) { self.winners.remove(key) }
@@ -518,6 +689,12 @@ fn SeepEngine::handle(self : SeepEngine, event : SeepEvent, effects : Array[Seep
       validate_delta_records(batch)?
       self.enqueue(StagedWork::Local(batch))?
     }
+    BlindDelta(batch) => {
+      guard self.roster.member(self.identity.card.fingerprint) is Some(member) && member.active &&
+      self.can_connect() else { return Err(SeepError::Authentication) }
+      validate_delta_records(batch)?
+      self.enqueue(StagedWork::Blind(batch))?
+    }
     DurableAck(token, success) => self.durable_ack(token, success, effects)?
     ChunkRead(token, bytes) => self.chunk_read(token, bytes, effects)?
     RequestManifest(id, root) => {
@@ -535,6 +712,7 @@ fn SeepEngine::handle(self : SeepEngine, event : SeepEvent, effects : Array[Seep
       self.summary_cache = None
       self.epoch_key = owned(epoch_key)
       self.epoch_id = roster.epoch_id()
+      self.clear_peer_psks()
       for id in self.connections.keys() { self.drop_stream(id, effects) }
     }
     Timer => {
