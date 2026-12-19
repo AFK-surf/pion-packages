@@ -16,12 +16,15 @@ Pure-Pion, zero-`World`, Wasm32-compatible decentralized Causal `DotStore` Delta
 `apply_batch_checked` returns an error for invalid batches and reports entry changes
 and context growth independently. An update can advance the context without changing
 entries, for example when it records a deletion before the deleted entry arrives.
+Use `ApplyOutcome.entries_changed` as a zero/nonzero indicator. The legacy
+merge count omits cells removed with their entity's last birth.
 
 `remove_local_field` consumes a fresh dot and removes all observed versions of the
 field. The removed versions' dots remain in the context, so a standard causal join
 removes their copies on other replicas. Concurrent writes absent from that context
-survive. The legacy `Deleted` cell value remains available for callers with existing
-data.
+survive. Persist the updated context whenever `ctx_advanced` is true, including
+when the field is absent. A reused dot leaves both the
+entries and the context unchanged. The legacy `Deleted` value remains available.
 
 ### Sequence ranges
 
@@ -38,9 +41,11 @@ cells. The receiver tests its own entries against `C`.
   distinguish an unseen birth from a known-dead birth. The positive parent
   record may extend the resulting context outside `I`.
 
-A field deletion can remove versions whose dots are in earlier ranges or belong
-to other actors. To reconcile those versions, request their ranges or use
-`extract_delta_ctx` for a full causal delta.
+An overwrite or field deletion can supersede versions whose dots lie outside the
+requested range. Those versions can survive a range join even when both replicas
+have equal causal contexts. Follow up with `extract_delta_ctx` or synchronize the
+ranges containing the superseded dots. Reconciliation digests must cover the
+full live set, including concurrent versions that are hidden in the projection.
 
 ### Blob references
 
