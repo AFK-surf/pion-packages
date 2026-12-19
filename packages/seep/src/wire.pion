@@ -1,0 +1,443 @@
+import "crypto"
+import "dstate_sync"
+
+pub let inline_max_bytes : Int = 16384
+pub let chunk_size : Int = 262144
+pub let pack_chunks : Int = 16
+pub let max_frame_bytes : Int = 65536
+
+pub struct StateSummary {
+  priv digest : Bytes
+}
+
+pub fn StateSummary::compute(
+  store : dstate_sync::SyncStore, epoch_key : Bytes, roster_tip : Bytes, epoch_id : Bytes,
+) -> Result[StateSummary, SeepError] {
+  if epoch_key.length() != 32 || roster_tip.length() != 32 || epoch_id.length() != 32 {
+    return Err(SeepError::InvalidFrame)
+  }
+  Ok(StateSummary::{digest: state_summary(store, epoch_key, roster_tip, epoch_id)})
+}
+
+pub fn StateSummary::bytes(self : StateSummary) -> Bytes { owned(self.digest) }
+
+pub fn state_summary(
+  store : dstate_sync::SyncStore,
+  epoch_key : Bytes,
+  roster_tip : Bytes,
+  epoch_id : Bytes,
+) -> Bytes {
+  let keys = store.sorted_entity_keys()
+  let live = crypto::Blake3Hasher::new()
+  for key in keys {
+    if store.entity_state_digest(key) is Some(digest) {
+      let entry = Writer::new(key.to_bytes().length() + 4)
+      entry.field(key.to_bytes())
+      if entry.finish() is Ok(name) {
+        live.update(name)
+        live.update(digest)
+      }
+    }
+  }
+  let causal = store.causal_context().canonical_bytes()
+  crypto::hmac_sha384(epoch_key, live.finalize().concat(causal).concat(roster_tip).concat(epoch_id)).slice(0, 16)
+}
+
+let state_piece_budget : Int = 4 * 1048576
+
+let wire_message_limit : Int = 16 * 1048576
+pub let blob_piece_max_bytes : Int = 65536 - 4 - 46
+
+pub struct ChunkRequest {
+  digest : Bytes
+  index : Int
+  offset : Int
+}
+
+pub struct Bitfield {
+  digest : Bytes
+  chunks : Int
+  bits : Bytes
+}
+
+pub fn Bitfield::new(digest : Bytes, chunks : Int, bits : Bytes) -> Result[Bitfield, SeepError] {
+  let expected = if chunks == 0 { 0 } else { 1 + (chunks - 1) / 8 }
+  if digest.length() != 32 || chunks < 0 || bits.length() != expected ||
+  chunks % 8 != 0 && (bits[expected - 1].to_int() >> (chunks % 8)) != 0 {
+    return Err(SeepError::InvalidFrame)
+  }
+  Ok(Bitfield::{digest: owned(digest), chunks, bits: owned(bits)})
+}
+
+pub fn Bitfield::has(self : Bitfield, index : Int) -> Bool {
+  index >= 0 && index < self.chunks && (self.bits[index / 8].to_int() & (1 << (index % 8))) != 0
+}
+
+pub struct StateOffer {
+  summary : Bytes
+  roster_tip : Bytes
+  epoch_id : Bytes
+  ctx : dstate_sync::DotContext
+  blobs : Array[Bitfield]
+  receipts : Array[Int]
+}
+
+pub enum WantBody {
+  Range(DotRange)
+  FollowUpDelta(dstate_sync::DotContext)
+  ContinueDelta
+  Chunk(ChunkRequest)
+  Manifest(Bytes)
+  Roster(Bytes)
+}
+
+pub enum DataBody {
+  RangeDelta(dstate_sync::RangeDelta)
+  DeltaBatch(dstate_sync::DeltaBatch)
+  DeltaPart(dstate_sync::DeltaBatch, Bool)
+  BlobPiece(ChunkRequest, Bytes)
+  ManifestPage(dstate_sync::CatalogManifest)
+  ManifestCommit(Bytes, dstate_sync::DeltaBatch)
+  RosterSuffix(Bytes, Array[SignedRosterOp])
+}
+
+pub enum WireMessage {
+  OfferProof(Bytes, Bytes, Bytes)
+  Offer(StateOffer)
+  Want(Int, WantBody)
+  Data(Int, DataBody)
+}
+
+fn encode_chunk(out : Writer, chunk : ChunkRequest) -> Result[Unit, SeepError] {
+  if chunk.digest.length() != 32 || chunk.index < 0 || chunk.offset < 0 || chunk.offset >= chunk_size {
+    return Err(SeepError::InvalidFrame)
+  }
+  out.raw(chunk.digest)
+  out.i32(chunk.index)
+  out.i32(chunk.offset)
+  Ok(())
+}
+
+fn decode_chunk(r : Reader) -> Result[ChunkRequest, SeepError] {
+  let result = ChunkRequest::{digest: r.take(32)?, index: r.i32()?, offset: r.i32()?}
+  if result.index < 0 || result.offset < 0 || result.offset >= chunk_size {
+    return Err(SeepError::InvalidFrame)
+  }
+  Ok(result)
+}
+
+fn encode_fixed(out : Writer, data : Bytes, size : Int) -> Result[Unit, SeepError] {
+  if data.length() != size { return Err(SeepError::InvalidFrame) }
+  out.raw(data)
+  Ok(())
+}
+
+fn encode_offer(out : Writer, offer : StateOffer) -> Result[Unit, SeepError] {
+  encode_fixed(out, offer.summary, 16)?
+  encode_fixed(out, offer.roster_tip, 32)?
+  encode_fixed(out, offer.epoch_id, 32)?
+  encode_context(out, offer.ctx)?
+  out.i32(offer.blobs.length())
+  for blob in offer.blobs {
+    encode_fixed(out, blob.digest, 32)?
+    out.i32(blob.chunks)
+    out.field(blob.bits)
+  }
+  out.i32(offer.receipts.length())
+  for receipt in offer.receipts {
+    if receipt <= 0 { return Err(SeepError::InvalidFrame) }
+    out.i32(receipt)
+  }
+  Ok(())
+}
+
+fn decode_offer(r : Reader) -> Result[StateOffer, SeepError] {
+  let summary = r.take(16)?
+  let roster_tip = r.take(32)?
+  let epoch_id = r.take(32)?
+  let ctx = decode_context(r)?
+  let blobs : Array[Bitfield] = []
+  let count = read_count(r, 40)?
+  for _ in 0..<count {
+    blobs.push(Bitfield::new(r.take(32)?, r.i32()?, r.field(wire_message_limit)?)?)
+  }
+  let receipt_count = read_count(r, 4)?
+  let receipts : Array[Int] = []
+  for _ in 0..<receipt_count {
+    let receipt = r.i32()?
+    if receipt <= 0 { return Err(SeepError::InvalidFrame) }
+    receipts.push(receipt)
+  }
+  Ok(StateOffer::{summary, roster_tip, epoch_id, ctx, blobs, receipts})
+}
+
+fn encode_page(out : Writer, page : dstate_sync::CatalogManifest) -> Result[Unit, SeepError] {
+  encode_fixed(out, page.root_hash, 32)?
+  out.i32(page.total_entities)
+  out.i32(page.total_pages)
+  out.i32(page.page_index)
+  encode_context(out, page.remote_ctx)?
+  if !page.remote_ctx.contiguous_vv().equals(page.remote_vv) { return Err(SeepError::InvalidFrame) }
+  out.i32(page.entries.length())
+  for entry in page.entries {
+    out.field(entry.entity_key.to_bytes())
+    encode_fixed(out, entry.birth_actor, 16)?
+    out.i64(entry.birth_seq)
+    out.byte(if entry.status is dstate_sync::EntityStatus::Live { 1 } else { 0 })
+    encode_fixed(out, entry.state_digest, 32)?
+  }
+  Ok(())
+}
+
+fn decode_page(r : Reader) -> Result[dstate_sync::CatalogManifest, SeepError] {
+  let root_hash = r.take(32)?
+  let total_entities = r.i32()?
+  let total_pages = r.i32()?
+  let page_index = r.i32()?
+  if total_entities < 0 || total_pages <= 0 || page_index < 0 || page_index >= total_pages {
+    return Err(SeepError::InvalidFrame)
+  }
+  let remote_ctx = decode_context(r)?
+  let count = read_count(r, 61)?
+  if count > total_entities { return Err(SeepError::InvalidFrame) }
+  let entries : Array[dstate_sync::ManifestEntry] = []
+  for _ in 0..<count {
+    let entity_key = decode_text(r, wire_message_limit)?
+    let birth_actor = r.take(16)?
+    let birth_seq = r.i64()?
+    let status = match r.byte()? {
+      1 => dstate_sync::EntityStatus::Live
+      0 => dstate_sync::EntityStatus::Dead
+      _ => return Err(SeepError::InvalidFrame)
+    }
+    entries.push(dstate_sync::ManifestEntry::{entity_key, birth_actor, birth_seq, status, state_digest: r.take(32)?})
+  }
+  Ok(dstate_sync::CatalogManifest::{total_entities, total_pages, page_index, entries, root_hash, remote_vv: remote_ctx.contiguous_vv(), remote_ctx})
+}
+
+fn encode_want(out : Writer, want : WantBody) -> Result[Unit, SeepError] {
+  match want {
+    Range(range) => { out.byte(1); encode_range(out, range)? }
+    FollowUpDelta(context) => { out.byte(2); encode_context(out, context)? }
+    Chunk(chunk) => { out.byte(3); encode_chunk(out, chunk)? }
+    Manifest(root) => { out.byte(4); encode_fixed(out, root, 32)? }
+    Roster(tip) => { out.byte(5); encode_fixed(out, tip, 32)? }
+    ContinueDelta => out.byte(6)
+  }
+  Ok(())
+}
+
+fn decode_want(r : Reader) -> Result[WantBody, SeepError] {
+  match r.byte()? {
+    1 => Ok(WantBody::Range(decode_range(r)?))
+    2 => Ok(WantBody::FollowUpDelta(decode_context(r)?))
+    3 => Ok(WantBody::Chunk(decode_chunk(r)?))
+    4 => Ok(WantBody::Manifest(r.take(32)?))
+    5 => Ok(WantBody::Roster(r.take(32)?))
+    6 => Ok(WantBody::ContinueDelta)
+    _ => Err(SeepError::InvalidFrame)
+  }
+}
+
+fn encode_data(out : Writer, data : DataBody) -> Result[Unit, SeepError] {
+  match data {
+    RangeDelta(delta) => {
+      out.byte(1)
+      encode_range(out, DotRange::{actor: delta.actor_id, lo: delta.lo_seq, hi: delta.hi_seq})?
+      encode_delta(out, delta.batch)?
+    }
+    DeltaBatch(batch) => { out.byte(2); encode_delta(out, batch)? }
+    DeltaPart(batch, more) => { out.byte(7); out.byte(if more { 1 } else { 0 }); encode_delta(out, batch)? }
+    BlobPiece(chunk, payload) => {
+      if payload.length() <= 0 || payload.length() > blob_piece_max_bytes || payload.length() > chunk_size - chunk.offset {
+        return Err(SeepError::InvalidFrame)
+      }
+      out.byte(3)
+      encode_chunk(out, chunk)?
+      out.raw(payload)
+    }
+    ManifestPage(page) => { out.byte(4); encode_page(out, page)? }
+    ManifestCommit(root, batch) => { out.byte(5); encode_fixed(out, root, 32)?; encode_delta(out, batch)? }
+    RosterSuffix(anchor, operations) => {
+      out.byte(6)
+      encode_fixed(out, anchor, 32)?
+      out.i32(operations.length())
+      for op in operations { out.field(op.encode()) }
+    }
+  }
+  Ok(())
+}
+
+fn decode_data(r : Reader) -> Result[DataBody, SeepError] {
+  match r.byte()? {
+    1 => {
+      let range = decode_range(r)?
+      Ok(DataBody::RangeDelta(dstate_sync::RangeDelta::{actor_id: range.actor, lo_seq: range.lo, hi_seq: range.hi, batch: decode_delta(r)?}))
+    }
+    2 => Ok(DataBody::DeltaBatch(decode_delta(r)?))
+    7 => {
+      let more = r.byte()?
+      if more > 1 { return Err(SeepError::InvalidFrame) }
+      Ok(DataBody::DeltaPart(decode_delta(r)?, more == 1))
+    }
+    3 => {
+      let chunk = decode_chunk(r)?
+      let n = r.remaining()
+      if n <= 0 || n > blob_piece_max_bytes || n > chunk_size - chunk.offset { return Err(SeepError::InvalidFrame) }
+      Ok(DataBody::BlobPiece(chunk, r.take(n)?))
+    }
+    4 => Ok(DataBody::ManifestPage(decode_page(r)?))
+    5 => Ok(DataBody::ManifestCommit(r.take(32)?, decode_delta(r)?))
+    6 => {
+      let anchor = r.take(32)?
+      let count = read_count(r, 4 + 33 + roster_signature_bytes)?
+      let changes : Array[SignedRosterOp] = []
+      for _ in 0..<count { changes.push(SignedRosterOp::decode(r.field(wire_message_limit)?)?) }
+      Ok(DataBody::RosterSuffix(anchor, changes))
+    }
+    _ => Err(SeepError::InvalidFrame)
+  }
+}
+
+fn encode_message(message : WireMessage) -> Result[Bytes, SeepError] {
+  let out = Writer::new(wire_message_limit)
+  match message {
+    OfferProof(tip, epoch, proof) => {
+      out.byte(1)
+      out.byte(0)
+      encode_fixed(out, tip, 32)?
+      encode_fixed(out, epoch, 32)?
+      encode_fixed(out, proof, 32)?
+    }
+    Offer(offer) => { out.byte(1); out.byte(1); encode_offer(out, offer)? }
+    Want(id, want) => {
+      if id <= 0 { return Err(SeepError::InvalidFrame) }
+      out.byte(2)
+      out.i32(id)
+      encode_want(out, want)?
+    }
+    Data(id, data) => {
+      if id <= 0 { return Err(SeepError::InvalidFrame) }
+      out.byte(3)
+      out.i32(id)
+      encode_data(out, data)?
+    }
+  }
+  if message is Data(_, RangeDelta(_)) || message is Data(_, DeltaBatch(_)) || message is Data(_, DeltaPart(_, _)) {
+    if out.size > state_piece_budget { return Err(SeepError::Limit) }
+  }
+  out.finish()
+}
+
+fn decode_message(data : Bytes) -> Result[WireMessage, SeepError] {
+  let r = Reader::new(data)
+  let tag = r.byte()?
+  let message = if tag == 1 {
+    match r.byte()? {
+      0 => WireMessage::OfferProof(r.take(32)?, r.take(32)?, r.take(32)?)
+      1 => WireMessage::Offer(decode_offer(r)?)
+      _ => return Err(SeepError::InvalidFrame)
+    }
+  } else {
+    let id = r.i32()?
+    if id <= 0 { return Err(SeepError::InvalidFrame) }
+    match tag {
+      2 => WireMessage::Want(id, decode_want(r)?)
+      3 => WireMessage::Data(id, decode_data(r)?)
+      _ => return Err(SeepError::InvalidFrame)
+    }
+  }
+  r.end()?
+  if data.length() > state_piece_budget &&
+  (message is Data(_, RangeDelta(_)) || message is Data(_, DeltaBatch(_)) || message is Data(_, DeltaPart(_, _))) {
+    return Err(SeepError::Limit)
+  }
+  Ok(message)
+}
+
+///| Each frame is four bytes of big-endian length plus its payload. The high bit
+///| means there is a continuation frame in this message.
+pub fn WireMessage::frames(self : WireMessage) -> Result[Array[Bytes], SeepError] {
+  let payload = encode_message(self)?
+  let frames : Array[Bytes] = []
+  let mut first = 0
+  while first < payload.length() {
+    let left = payload.length() - first
+    let length = if left > max_frame_bytes - 4 { max_frame_bytes - 4 } else { left }
+    let frame = Writer::new(max_frame_bytes)
+    frame.i32(if length < left { length | (-2147483647 - 1) } else { length })
+    frame.raw(payload.slice(first, first + length))
+    frames.push(frame.finish()?)
+    first = first + length
+  }
+  Ok(frames)
+}
+
+pub struct FrameDecoder {
+  priv header : Bytes
+  priv mut header_fill : Int
+  priv mut frame_left : Int
+  priv mut continued : Bool
+  priv mut message : Writer
+  priv mut invalid : Bool
+}
+
+pub fn FrameDecoder::new() -> FrameDecoder {
+  FrameDecoder::{header: Bytes::new(4), header_fill: 0, frame_left: 0, continued: false, message: Writer::new(wire_message_limit), invalid: false}
+}
+
+fn FrameDecoder::receive(self : FrameDecoder, data : Bytes) -> Result[Array[WireMessage], SeepError] {
+  let out : Array[WireMessage] = []
+  let mut offset = 0
+  while offset < data.length() {
+    if self.header_fill < 4 {
+      let available = data.length() - offset
+      let need = 4 - self.header_fill
+      let take = if available < need { available } else { need }
+      data.blit_to(self.header, offset, self.header_fill, take)
+      self.header_fill = self.header_fill + take
+      offset = offset + take
+      if self.header_fill < 4 { break }
+      let bits = Reader::new(self.header).i32()?
+      self.continued = bits < 0
+      self.frame_left = bits & 2147483647
+      if self.frame_left <= 0 || self.frame_left > max_frame_bytes - 4 ||
+      self.continued && self.frame_left != max_frame_bytes - 4 {
+        return Err(SeepError::InvalidFrame)
+      }
+    }
+    let available = data.length() - offset
+    let take = if available < self.frame_left { available } else { self.frame_left }
+    self.message.raw(data.slice(offset, offset + take))
+    if self.message.overflow { return Err(SeepError::Limit) }
+    self.frame_left = self.frame_left - take
+    offset = offset + take
+    if self.frame_left == 0 {
+      self.header_fill = 0
+      if !self.continued {
+        out.push(decode_message(self.message.finish()?)?)
+        self.message = Writer::new(wire_message_limit)
+      }
+    }
+  }
+  Ok(out)
+}
+
+pub fn FrameDecoder::push(self : FrameDecoder, data : Bytes) -> Result[Array[WireMessage], SeepError] {
+  if self.invalid || data.length() > max_frame_bytes { return Err(SeepError::InvalidFrame) }
+  match self.receive(data) {
+    Ok(messages) => Ok(messages)
+    Err(e) => { self.invalid = true; Err(e) }
+  }
+}
+
+pub fn build_blob_manifest(bytes : Bytes) -> Result[dstate_sync::BlobManifest, SeepError] {
+  match dstate_sync::BlobManifest::from_bytes(bytes, chunk_size) {
+    Ok(manifest) => Ok(manifest)
+    Err(_) => Err(SeepError::InvalidFrame)
+  }
+}
+
+pub fn blob_pack_count(chunks : Int) -> Int {
+  if chunks <= 0 { 0 } else { 1 + (chunks - 1) / pack_chunks }
+}

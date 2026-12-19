@@ -1,0 +1,500 @@
+import "dstate_sync"
+
+struct ObjectHost {
+  data : Map[String, Bytes]
+  mut creates : Int
+  mut conflicts : Int
+  mut repairs : Int
+  mut requested : Int
+  mut gets : Int
+  mut errors : Int
+  mut permit_fault : Bool
+  mut staging : Option[(BlindKeys, dstate_sync::BlobManifest, Array[Bytes])]
+}
+
+fn ObjectHost::new() -> ObjectHost { ObjectHost::{data: Map::new(), creates: 0, conflicts: 0, repairs: 0, requested: 0, gets: 0, errors: 0, permit_fault: false, staging: None} }
+
+impl BlindStore for ObjectHost {
+  fn list(self : ObjectHost, dir : String, cursor : Option[String], limit : Int) -> Result[BlindPage, SeepError] {
+    let names : Array[String] = []
+    for name in self.data.keys() {
+      if name.starts_with(dir) && (cursor is None || cursor is Some(at) && name > at) {
+        names.push(name)
+      }
+    }
+    names.sort()
+    let page : Array[String] = []
+    let count = if names.length() < limit { names.length() } else { limit }
+    for i in 0..<count { page.push(names[i]) }
+    Ok(BlindPage::{names: page, next: if count < names.length() { Some(page[count - 1]) } else { None }})
+  }
+
+  fn get(self : ObjectHost, name : String) -> Result[Option[Bytes], SeepError] {
+    self.gets = self.gets + 1
+    Ok(self.data.get(name))
+  }
+
+  fn create(self : ObjectHost, name : String, bytes : Bytes) -> Result[BlindCreate, SeepError] {
+    if self.data.get(name).is_some() {
+      self.conflicts = self.conflicts + 1
+      Ok(BlindCreate::Exists)
+    } else {
+      self.data.set(name, owned(bytes))
+      self.creates = self.creates + 1
+      Ok(BlindCreate::Created)
+    }
+  }
+
+  fn delete(self : ObjectHost, name : String) -> Result[Unit, SeepError] {
+    self.data.remove(name)
+    Ok(())
+  }
+}
+
+fn ObjectHost::run(self : ObjectHost, replica : BlindReplica, event : BlindEvent) -> Unit {
+  let mut pending = replica.step(event)
+  let mut loops = 0
+  while pending.length() > 0 {
+    let next : Array[BlindEffect] = []
+    for effect in pending {
+      loops = loops + 1
+      debug_assert(loops < 2000, "bounded replica pump")
+      let events = match effect {
+        List(dir, cursor, limit) => replica.step(BlindEvent::Listed(dir, must(self.list(dir, cursor, limit)))),
+        Get(name) => replica.step(BlindEvent::Got(name, must(self.get(name)))),
+        Create(name, bytes) => replica.step(BlindEvent::Created(name, must(self.create(name, bytes)))),
+        Delete(name) => { must(self.delete(name)); [] }
+        Changed => []
+        NeedBlob(_) => { self.repairs = self.repairs + 1; [] }
+        NeedPack(digest, index) => {
+          guard self.staging is Some((keys, manifest, chunks)) && digest == manifest.digest else { panic("pack source missing") }
+          let first = index * pack_chunks
+          let end = if chunks.length() - first < pack_chunks { chunks.length() } else { first + pack_chunks }
+          let mut length = 0
+          for i in first..<end { length = length + chunks[i].length() }
+          let mut buffer = Bytes::new(length)
+          let mut offset = 0
+          for i in first..<end {
+            chunks[i].blit_to(buffer, 0, offset, chunks[i].length())
+            offset = offset + chunks[i].length()
+          }
+          self.requested = self.requested + 1
+          replica.step(BlindEvent::PackReady(must(keys.seal_pack_buffer(manifest, index, mut buffer))))
+        }
+        Fault(error) => {
+          self.errors = self.errors + 1
+          if !self.permit_fault { panic("blind store: " + error.to_string()) }
+          []
+        }
+      }
+      for item in events { next.push(item) }
+    }
+    pending = next
+  }
+}
+
+fn example_cell(
+  store : dstate_sync::SyncStore, id : DeviceIdentity, seq : Int64, entity : String,
+  field : String, value : dstate_sync::CellValue,
+) -> Unit {
+  let actor = id.card.actor_id()
+  let birth = if store.get_entity(entity) is Some(lifecycle) {
+    lifecycle.birth_ver
+  } else {
+    let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq, seq, actor)
+    let _ = store.apply_local_entity(entity, dstate_sync::EntityLifecycle::live(birth))
+    birth
+  }
+  let clock = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq + 1L, seq + 1L, actor)
+  let _ = store.apply_local_cell(dstate_sync::Cell::new(entity, field, birth, clock, value))
+}
+
+fn ObjectHost::upload(self : ObjectHost, replica : BlindReplica, keys : BlindKeys, manifest : dstate_sync::BlobManifest, chunks : Array[Bytes]) -> Unit {
+  self.staging = Some((keys, manifest, chunks))
+  self.run(replica, BlindEvent::BeginBlob(manifest))
+  self.staging = None
+}
+
+fn ObjectHost::publish(self : ObjectHost, replica : BlindReplica, store : dstate_sync::SyncStore, nonce : Int) -> Unit {
+  self.run(replica, BlindEvent::Publish(store, sample_bytes(12, nonce), sample_bytes(32, nonce + 32)))
+}
+
+fn ObjectHost::scan_writer(self : ObjectHost, replica : BlindReplica, keys : BlindKeys, identity : DeviceIdentity, gen : Int64) -> Unit {
+  let dir = must(keys.writer_generation_dir(identity.card.fingerprint, gen))
+  self.run(replica, BlindEvent::Scan(dir))
+}
+
+test "offline replicas replay cross-writes and pure deletion across an epoch checkpoint" {
+  let domain = test_domain()
+  let a = test_identity(domain, 101)
+  let b = test_identity(domain, 102)
+  let c = test_identity(domain, 103)
+  let d = test_identity(domain, 104)
+  let roster = test_roster(domain, [a, b, c, d])
+  let offline_roster = roster.copy()
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), sample_bytes(32, 121)))
+  let service = ObjectHost::new()
+  let first = must(BlindReplica::new(keys, roster, a))
+  let second = must(BlindReplica::new(keys, roster, b))
+  let third = must(BlindReplica::new(keys, roster, c))
+  let published = dstate_sync::SyncStore::new()
+  example_cell(published, a, 1L, "example-notes", "obsolete", dstate_sync::CellValue::Str("draft"))
+  service.publish(first, published, 1)
+  service.scan_writer(second, keys, a, 1L)
+  service.scan_writer(third, keys, a, 1L)
+  let x = second.snapshot()
+  let y = third.snapshot()
+  example_cell(x, b, 3L, "example-notes", "title", dstate_sync::CellValue::Str("example"))
+  example_cell(y, c, 5L, "example-notes", "detail", dstate_sync::CellValue::Str("text"))
+  service.publish(second, x, 2)
+  service.publish(third, y, 3)
+  let a_deleted = first.snapshot()
+  let _ = a_deleted.remove_local_field("example-notes", "obsolete", dstate_sync::Dot::new(a.card.actor_id(), 5L))
+  let writes_before = service.creates
+  service.publish(first, a_deleted, 4)
+  debug_assert(service.creates == writes_before + 1, "pure deletion published")
+  service.scan_writer(first, keys, b, 1L)
+  service.scan_writer(first, keys, c, 1L)
+  let stable = first.snapshot()
+  debug_assert(stable.get_cell("example-notes", "obsolete").is_none() && stable.all_cells("example-notes").length() == 2, "cross-writes survived")
+
+  let epoch_key = sample_bytes(32, 133)
+  let capsules = must(roster.seal_epoch(epoch_key, [sample_bytes(32, 1), sample_bytes(32, 2), sample_bytes(32, 3), sample_bytes(32, 4)]))
+  let advance = must(roster.sign_change(a, RosterChange::EpochAdvance(capsules), sample_bytes(32, 144)))
+  let change = must(keys.seal_roster_operation(advance, sample_bytes(12, 144)))
+  debug_assert(must(service.create(change.name, change.bytes)) is BlindCreate::Created, "epoch operation uploaded")
+  debug_assert(must(roster.apply(advance)), "epoch committed")
+  let next_keys = must(BlindKeys::new(domain, roster.epoch_id(), must(roster.open_epoch(a))))
+  service.publish(must(BlindReplica::new(next_keys, roster, a)), stable, 5)
+  let roster_objects = must(service.list(keys.roster_dir(), None, blind_list_limit))
+  debug_assert(roster_objects.names.length() == 1, "offline device discovers epoch update in storage")
+  let name = roster_objects.names[0]
+  guard must(service.get(name)) is Some(data) else { panic("stored roster operation missing") }
+  let discovered = must(keys.open_roster_operation(name, data))
+  debug_assert(discovered.predecessor() == offline_roster.tip() && must(offline_roster.apply(discovered)), "replayed signed epoch")
+  let downloaded_keys = must(BlindKeys::new(domain, offline_roster.epoch_id(), must(offline_roster.open_epoch(d))))
+  let restored = must(BlindReplica::new(downloaded_keys, offline_roster, d))
+  service.scan_writer(restored, downloaded_keys, a, 1L)
+  let replay = restored.snapshot()
+  debug_assert(replay.canonical_projection() == stable.canonical_projection() && replay.causal_context().equals(stable.causal_context()), "new device caught up from storage alone")
+}
+
+test "same writer collision reads the existing segment and checkpoints the join at gen plus one" {
+  let domain = test_domain()
+  let id = test_identity(domain, 141)
+  let roster = test_roster(domain, [id])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), sample_bytes(32, 142)))
+  let host = ObjectHost::new()
+  let a = must(BlindReplica::new(keys, roster, id))
+  let cloned = must(BlindReplica::new(keys, roster, id))
+  let original = dstate_sync::SyncStore::new()
+  let other = dstate_sync::SyncStore::new()
+  example_cell(original, id, 1L, "example-notes", "first", dstate_sync::CellValue::Str("one"))
+  example_cell(other, id, 3L, "example-tasks", "second", dstate_sync::CellValue::Str("two"))
+  host.publish(a, original, 1)
+  let name = must(keys.segment_path(id.card.fingerprint, 1L, 1L))
+  let saved = host.data.get(name)
+  host.publish(cloned, other, 2)
+  debug_assert(host.conflicts == 1 && cloned.generation() == 2L && host.data.get(name) == saved, "original immutable slot preserved")
+  let recovered = must(BlindReplica::new(keys, roster, id))
+  host.scan_writer(recovered, keys, id, 2L)
+  debug_assert(recovered.snapshot().live_entity_count() == 2, "checkpoint includes both branches")
+}
+
+test "blind GC observes live-to-dead transitions and repairs concurrent re-adds" {
+  let domain = test_domain()
+  let a = test_identity(domain, 161)
+  let b = test_identity(domain, 163)
+  let roster = test_roster(domain, [a, b])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), sample_bytes(32, 162)))
+  let host = ObjectHost::new()
+  let replica = must(BlindReplica::new(keys, roster, a))
+  let data = sample_bytes(16385, 30)
+  let manifest = must(build_blob_manifest(data))
+  let pack = must(keys.seal_pack(manifest, 0, [data]))
+  let retry = must(keys.seal_pack(manifest, 0, [data]))
+  debug_assert(pack.payload == retry.payload && pack.tags == retry.tags, "deterministic same-generation retry")
+  let blob = manifest.digest
+  let names = [keys.blob_manifest_path(blob), must(keys.blob_pack_path(blob, 0))]
+  host.upload(replica, keys, manifest, [data])
+  let planner = SeepGcPlanner::new(keys)
+  let empty = dstate_sync::SyncStore::new()
+  planner.observe_committed(empty, 0L)
+  debug_assert(planner.sweep(names, 1L, 0L).paths().length() == 0, "race A: upload before publication is protected")
+  guard manifest.blob_ref() is Ok(reference) else { panic("blob reference") }
+  let live = dstate_sync::SyncStore::new()
+  example_cell(live, a, 1L, "example-notes", "blob", dstate_sync::CellValue::BlobRef(reference))
+  host.publish(replica, live, 1)
+  planner.observe_committed(replica.snapshot(), 2L)
+  let offline = must(BlindReplica::new(keys, roster, b))
+  host.scan_writer(offline, keys, a, 1L)
+  host.upload(offline, keys, manifest, [data])
+  let concurrent = offline.snapshot()
+  example_cell(concurrent, b, 4L, "example-notes", "blob", dstate_sync::CellValue::BlobRef(reference))
+  let deleted = replica.snapshot()
+  let _ = deleted.remove_local_field("example-notes", "blob", dstate_sync::Dot::new(a.card.actor_id(), 3L))
+  host.publish(replica, deleted, 2)
+  planner.observe_committed(replica.snapshot(), 3L)
+  let retired = planner.sweep(names, 4L, 0L)
+  debug_assert(retired.paths().length() == 2, "observed dead objects retired")
+  host.run(replica, BlindEvent::Retire(retired))
+  host.publish(offline, concurrent, 3)
+  host.scan_writer(replica, keys, b, 1L)
+  host.run(replica, BlindEvent::BlobMissing(blob))
+  debug_assert(host.repairs == 1, "race B: concurrent live reference requests repair")
+  host.upload(replica, keys, manifest, [data])
+  planner.observe_committed(replica.snapshot(), 5L)
+  debug_assert(planner.sweep(names, 6L, 0L).paths().length() == 0 && host.data.get(names[0]).is_some(), "re-add repaired and protected")
+  debug_assert(SeepGcPlanner::local_candidates(empty, [blob], [blob]).length() == 0, "pinned content retained")
+  debug_assert(SeepGcPlanner::local_candidates(empty, [blob], []).length() == 1, "unreachable unpinned content collected")
+
+  let empty_manifest = must(build_blob_manifest(Bytes::new(0)))
+  let empty_object = must(keys.seal_manifest(empty_manifest, []))
+  let (decoded, tags) = must(keys.open_manifest(empty_manifest.digest, empty_object.bytes))
+  debug_assert(decoded.total_bytes == 0L && tags.length() == 0, "empty manifest valid")
+}
+
+test "sealed generation protects the new checkpoint across ten event orders" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 171)
+  let peer = test_identity(domain, 172)
+  let roster = test_roster(domain, [owner, peer])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), sample_bytes(32, 173)))
+  // Old upload (0), new pack (1), new checkpoint (2), approvals (3 and 4), and sweep (5).
+  let orders = [
+    [0, 1, 2, 3, 4, 5], [1, 0, 2, 4, 3, 5], [1, 2, 0, 3, 4, 5],
+    [1, 2, 4, 0, 3, 5], [1, 2, 3, 4, 0, 5], [1, 2, 3, 4, 5, 0],
+    [5, 0, 1, 2, 3, 4], [0, 1, 5, 2, 4, 3], [0, 1, 2, 5, 3, 4],
+    [0, 1, 2, 4, 5, 3],
+  ]
+  let n = 1L
+  let checkpoint = sample_bytes(32, 180)
+  let old = must(keys.blob_pack_path(sample_bytes(32, 182), 0))
+  let active = must(keys.at_generation(n + 1L))
+  let active_pack = must(active.blob_pack_path(sample_bytes(32, 182), 0))
+  let durable_root = must(active.segment_path(owner.card.fingerprint, 1L, 1L))
+  for order in orders {
+    let host = ObjectHost::new()
+    let approvals : Array[SealApproval] = []
+    for step in order {
+      match step {
+        0 => { let _ = must(host.create(old, sample_bytes(16, 181))) }
+        1 => { let _ = must(host.create(active_pack, sample_bytes(16, 182))) }
+        2 => {
+          debug_assert(host.data.get(active_pack).is_some(), "pack visible before checkpoint")
+          let _ = must(host.create(durable_root, checkpoint))
+        }
+        3 => {
+          guard host.data.get(durable_root) is Some(root) else { panic("owner lacks checkpoint") }
+          approvals.push(must(sign_seal(keys, roster, owner, n, root, sample_bytes(32, 186))))
+        }
+        4 => {
+          guard host.data.get(durable_root) is Some(root) else { panic("peer lacks checkpoint") }
+          approvals.push(must(sign_seal(keys, roster, peer, n, root, sample_bytes(32, 197))))
+        }
+        5 => {
+          if host.data.get(durable_root) is Some(root) && SealedGen::verify(keys, roster, n, root, approvals) is Ok(seal) {
+            for name in seal.retire([old, active_pack, durable_root]).paths() { must(host.delete(name)) }
+          } else if approvals.length() < 2 {
+            debug_assert(SealedGen::verify(keys, roster, n, checkpoint, approvals).is_err(), "early sweep lacks unanimous approval")
+          }
+        }
+        _ => panic("unknown schedule step")
+      }
+    }
+    let seal = must(SealedGen::verify(keys, roster, n, checkpoint, approvals))
+    for name in seal.retire([old, active_pack, durable_root]).paths() { must(host.delete(name)) }
+    debug_assert(host.data.get(old).is_none() && host.data.get(active_pack).is_some() &&
+      host.data.get(durable_root) == Some(checkpoint), "only the certified old namespace was reclaimed")
+  }
+}
+
+test "six restarts preserve writer sequence and incremental scan skips consumed segments" {
+  let domain = test_domain()
+  let device = test_identity(domain, 211)
+  let roster = test_roster(domain, [device])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), sample_bytes(32, 212)))
+  let host = ObjectHost::new()
+  let mut writer = must(BlindReplica::new(keys, roster, device))
+  let snapshot = dstate_sync::SyncStore::new()
+  example_cell(snapshot, device, 1L, "example-notes", "title", dstate_sync::CellValue::Str("original"))
+  host.publish(writer, snapshot, 19)
+  for i in 0..<6 {
+    let saved = must(writer.export_state())
+    let copied = BlindReplicaState::from_pages(saved.header(), saved.known_pages(), saved.published_pages(), saved.authentication())
+    writer = must(BlindReplica::restore(keys, roster, device, copied))
+    let reads = host.gets
+    host.scan_writer(writer, keys, device, 1L)
+    host.publish(writer, snapshot, 20 + i)
+    debug_assert(writer.gen == 1L && writer.seq == 1L && host.creates == 1 && host.gets == reads, "restored publisher and scan cursor do not replay")
+  }
+}
+
+test "blind scan advances past a damaged object and writer auto-advances past corrupt collision (b1)" {
+  let domain = test_domain()
+  let device = test_identity(domain, 213)
+  let roster = test_roster(domain, [device])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), sample_bytes(32, 214)))
+  let host = ObjectHost::new()
+  host.permit_fault = true
+  // b1: without manually deleting corrupt objects, writer auto-advances to gen + 1 and reader converges all cells.
+  let writer = must(BlindReplica::new(keys, roster, device))
+  let s1 = dstate_sync::SyncStore::new()
+  example_cell(s1, device, 1L, "example-notes", "c1", dstate_sync::CellValue::Str("one"))
+  host.publish(writer, s1, 21)
+  debug_assert(writer.generation() == 1L && host.errors == 0, "first publish succeeds on gen 1")
+  // Pre-seed unreadable corrupt bytes at the next target slot (gen 1, seq 2).
+  let corrupt_slot_1 = must(keys.segment_path(device.card.fingerprint, 1L, 2L))
+  let _ = must(host.create(corrupt_slot_1, "corrupt".to_bytes()))
+  let s2 = writer.snapshot()
+  example_cell(s2, device, 3L, "example-notes", "c2", dstate_sync::CellValue::Str("two"))
+  host.publish(writer, s2, 22)
+  debug_assert(writer.publishing.is_none() && writer.generation() == 2L && host.errors == 1, "corrupt collision emitted fault and advanced to gen 2")
+  // Pre-seed corrupt bytes at gen 2, seq 2 and publish again without deleting anything.
+  let corrupt_slot_2 = must(keys.segment_path(device.card.fingerprint, 2L, 2L))
+  let _ = must(host.create(corrupt_slot_2, "bad-bytes".to_bytes()))
+  let s3 = writer.snapshot()
+  example_cell(s3, device, 5L, "example-notes", "c3", dstate_sync::CellValue::Str("three"))
+  host.publish(writer, s3, 23)
+  debug_assert(writer.publishing.is_none() && writer.generation() == 3L && host.errors == 2, "second corrupt collision advanced to gen 3")
+  let converged = must(BlindReplica::new(keys, roster, device))
+  host.scan_writer(converged, keys, device, 3L)
+  debug_assert(converged.snapshot().all_cells("example-notes").length() == 3, "reader converged all cells after auto-advance")
+
+  // Scan test on a fresh host: bad chain and damaged ciphertext do not block scanning.
+  let scan_host = ObjectHost::new()
+  scan_host.permit_fault = true
+  let clean_writer = must(BlindReplica::new(keys, roster, device))
+  scan_host.publish(clean_writer, s1, 24)
+  let second = must(keys.segment_path(device.card.fingerprint, 1L, 2L))
+  let delta = dstate_sync::extract_delta_ctx(s1, dstate_sync::DotContext::new())
+  let bad_chain = must(keys.seal_segment(device, 1L, 2L, Bytes::new(32), delta, sample_bytes(12, 23), sample_bytes(32, 24)))
+  let _ = must(scan_host.create(second, bad_chain.bytes))
+  let third = must(keys.segment_path(device.card.fingerprint, 1L, 3L))
+  let damaged = owned(bad_chain.bytes)
+  damaged[damaged.length() - 1] = (damaged[damaged.length() - 1].to_int() ^ 1).to_byte()
+  let _ = must(scan_host.create(third, damaged))
+  let replica = must(BlindReplica::new(keys, roster, device))
+  scan_host.scan_writer(replica, keys, device, 1L)
+  debug_assert(scan_host.errors == 2 && replica.scan.is_none() && replica.snapshot().is_live("example-notes"), "bad chain and ciphertext rejected without blocking the scan")
+  debug_assert(keys.open_segment(roster, third, bad_chain.bytes).is_err(), "path is authenticated")
+  let plain = must(keys.open_object(second, bad_chain.bytes))
+  plain[plain.length() - 1] = (plain[plain.length() - 1].to_int() ^ 1).to_byte()
+  let tampered_signature = must(keys.seal_object(second, sample_bytes(12, 25), plain))
+  debug_assert(keys.open_segment(roster, second, tampered_signature).is_err(), "segment signature checked even with valid storage envelope")
+}
+
+test "blind upload requests one bounded ciphertext pack at a time and commits manifest last" {
+  let domain = test_domain()
+  let device = test_identity(domain, 215)
+  let roster = test_roster(domain, [device])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), sample_bytes(32, 216)))
+  let host = ObjectHost::new()
+  let writer = must(BlindReplica::new(keys, roster, device))
+  let blob = Bytes::new(4 * 1048576 + 1)
+  for i in 1..=16 {
+    blob[i * chunk_size - 1] = i.to_byte()
+    blob[i * chunk_size] = (i + 16).to_byte()
+  }
+  let manifest = must(build_blob_manifest(blob))
+  let first = keys.blob_manifest_path(manifest.digest)
+  let mut buffer = owned(blob.slice(0, 4 * 1048576))
+  let mut events = writer.step(BlindEvent::BeginBlob(manifest))
+  guard events[0] is NeedPack(_, 0) && events.length() == 1 else { panic("one open pack request") }
+  events = writer.step(BlindEvent::PackReady(must(keys.seal_pack_buffer(manifest, 0, mut buffer))))
+  guard events[0] is Create(path, data) && data.length() == 4 * 1048576 && path != first else { panic("bounded ciphertext pack") }
+  let _ = must(host.create(path, data))
+  events = writer.step(BlindEvent::Created(path, BlindCreate::Created))
+  guard events[0] is NeedPack(_, 1) && events.length() == 1 && host.data.get(first).is_none() else { panic("manifest waits for packs") }
+  let mut tail = owned(blob.slice(4 * 1048576, blob.length()))
+  events = writer.step(BlindEvent::PackReady(must(keys.seal_pack_buffer(manifest, 1, mut tail))))
+  guard events[0] is Create(last, bytes) && bytes.length() == 1 else { panic("final pack") }
+  let _ = must(host.create(last, bytes))
+  events = writer.step(BlindEvent::Created(last, BlindCreate::Created))
+  guard events[0] is Create(name, encoded) && name == first else { panic("manifest follows the final pack") }
+  let (opened, tags) = must(keys.open_manifest(manifest.digest, encoded))
+  debug_assert(opened == manifest && tags.length() == 17, "detached tag per chunk")
+  let pack_tags : Array[Bytes] = []
+  for i in 0..<16 { pack_tags.push(tags[i]) }
+  let recovered = must(keys.open_pack(opened, 0, data, pack_tags))
+  let recovered_tail = must(keys.open_pack(opened, 1, bytes, [tags[16]]))
+  debug_assert(recovered.length() == 16 && recovered_tail[0] == blob.slice(4 * 1048576, blob.length()), "both durable packs authenticate")
+  let _ = must(host.create(name, encoded))
+  let _ = writer.step(BlindEvent::Created(name, BlindCreate::Created))
+  debug_assert(writer.uploading.is_none() && writer.available.get(keys.blob_tag(manifest.digest)).is_some(), "only durable complete blob is available")
+}
+
+test "GC checkpoint keeps retirement time and seal rejects duplicate or unqualified approvals" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 217)
+  let peer = test_identity(domain, 218)
+  let read_only = test_identity(domain, 219)
+  let roster = test_roster(domain, [owner, peer])
+  let admit = must(roster.sign_change(owner, RosterChange::Admit(read_only.card, ReadOnly, sample_bytes(32, 59)), sample_bytes(32, 60)))
+  let _ = must(roster.apply(admit))
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), sample_bytes(32, 61)))
+  let planner = must(SeepGcPlanner::with_grace(keys, 100L))
+  let blob = must(build_blob_manifest("example-chunk".to_bytes()))
+  guard blob.blob_ref() is Ok(reference) else { panic("blob reference") }
+  let marked = dstate_sync::SyncStore::new()
+  example_cell(marked, owner, 1L, "example-notes", "blob", dstate_sync::CellValue::BlobRef(reference))
+  let empty = dstate_sync::SyncStore::new()
+  debug_assert(SeepGcPlanner::local_candidates(marked, [blob.digest], []).length() == 0, "live root kept")
+  planner.observe_committed(marked, 10L)
+  planner.observe_committed(empty, 20L)
+  let restored = must(SeepGcPlanner::restore(keys, must(planner.export_state())))
+  let name = keys.blob_manifest_path(blob.digest)
+  debug_assert(restored.sweep_due([name], 119L).paths().length() == 0 &&
+    restored.sweep_due([name], 120L).paths() == [name], "original retirement deadline retained")
+  let checkpoint = sample_bytes(32, 62)
+  let a = must(sign_seal(keys, roster, owner, 1L, checkpoint, sample_bytes(32, 63)))
+  let b = must(sign_seal(keys, roster, peer, 1L, checkpoint, sample_bytes(32, 64)))
+  let payload = must(seal_payload(keys, roster, 1L, checkpoint))
+  let unqualified = SealApproval::{writer: read_only.card.fingerprint, signature: must(read_only.sign(payload, sample_bytes(32, 65)))}
+  let tampered = owned(b.signature)
+  tampered[0] = (tampered[0].to_int() ^ 1).to_byte()
+  debug_assert(SealedGen::verify(keys, roster, 1L, checkpoint, [a, a]).is_err() &&
+    SealedGen::verify(keys, roster, 1L, checkpoint, [a, unqualified]).is_err() &&
+    SealedGen::verify(keys, roster, 1L, checkpoint, [a, SealApproval::{..b, signature: tampered}]).is_err(), "only distinct active writer signatures accepted")
+  let seal = must(SealedGen::verify(keys, roster, 1L, checkpoint, [a, b]))
+  let active = must(keys.at_generation(2L))
+  let new = active.blob_manifest_path(blob.digest)
+  debug_assert(seal.retire([name, new]).paths() == [name], "only real retired namespace paths are eligible")
+}
+
+test "blind state, GC state, manifest digest, and Retire reject tampering and wrong domain or epoch" {
+  let domain = test_domain()
+  let other_domain = must(AppDomain::new(example_profile("example-tasks")))
+  let owner = test_identity(domain, 241)
+  let roster = test_roster(domain, [owner])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), sample_bytes(32, 242)))
+  let replica = must(BlindReplica::new(keys, roster, owner))
+  // Tampered BlindReplicaState HMAC rejected.
+  let saved = must(replica.export_state())
+  let bad_seal = saved.authentication()
+  bad_seal[0] = (bad_seal[0].to_int() ^ 1).to_byte()
+  let tampered_state = BlindReplicaState::from_pages(saved.header(), saved.known_pages(), saved.published_pages(), bad_seal)
+  debug_assert(BlindReplica::restore(keys, roster, owner, tampered_state) is Err(SeepError::Authentication), "tampered blind_state HMAC rejected")
+  // Tampered SeepGcPlanner HMAC rejected.
+  let planner = must(SeepGcPlanner::with_grace(keys, 100L))
+  let gc_bytes = must(planner.export_state())
+  let bad_gc = owned(gc_bytes)
+  bad_gc[bad_gc.length() - 1] = (bad_gc[bad_gc.length() - 1].to_int() ^ 1).to_byte()
+  debug_assert(SeepGcPlanner::restore(keys, bad_gc) is Err(SeepError::Authentication), "tampered gc HMAC rejected")
+  // open_manifest digest mismatch rejected.
+  let blob = must(build_blob_manifest("example-blob".to_bytes()))
+  let pack = must(keys.seal_pack(blob, 0, ["example-blob".to_bytes()]))
+  let manifest_obj = must(keys.seal_manifest(blob, pack.tags))
+  let wrong_digest = owned(blob.digest)
+  wrong_digest[0] = (wrong_digest[0].to_int() ^ 1).to_byte()
+  debug_assert(keys.open_manifest(wrong_digest, manifest_obj.bytes) is Err(SeepError::Authentication), "open_manifest digest mismatch rejected")
+  // Retire with wrong domain or wrong epoch rejected.
+  let wrong_domain_plan = RetiredObjects::{domain: other_domain.id, epoch: roster.epoch_id(), names: [manifest_obj.name]}
+  let wrong_epoch_plan = RetiredObjects::{domain: domain.id, epoch: sample_bytes(32, 243), names: [manifest_obj.name]}
+  guard replica.step(BlindEvent::Retire(wrong_domain_plan))[0] is BlindEffect::Fault(SeepError::Authentication) else {
+    panic("wrong domain Retire accepted")
+  }
+  guard replica.step(BlindEvent::Retire(wrong_epoch_plan))[0] is BlindEffect::Fault(SeepError::Authentication) else {
+    panic("wrong epoch Retire accepted")
+  }
+}

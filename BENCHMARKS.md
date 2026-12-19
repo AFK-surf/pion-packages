@@ -11686,3 +11686,19 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Op
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `node_ref` | 34.727 | 33.765 | 45.322 | 17363.36 | 50.20 MiB | 1.00x (baseline) |
 | `pion_native` | **22.393** | **21.729** | **23.465** | **11196.28** | **1.88 MiB** | **1.55x** |
+
+## seep
+
+`sh packages/seep/bench/run_bench.sh` runs 100,000 TCP-to-WebSocket
+rendezvous request round trips. Both implementations parse, encode, parse
+again, and check the original binary request, covering both roles and optional MACs.
+Pion uses the CI-pinned compiler at `7174faf9` and a release build. Both ran on
+the same AMD Ryzen 7 8845HS Linux x86_64 host with one warmup and five interleaved rounds.
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Relative speed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Node.js reference | 314.768 | 295.367 | 404.303 | 3147.68 | 61.87 MiB | 1.00× |
+| Pion native | 42.941 | 41.365 | 48.813 | 429.41 | 1.70 MiB | 7.33× |
+
+Every run produced 37,218 stdout bytes with SHA-256
+`850d4fb827ed5497fe3f9a582d71d41c3b1db917172e3e8ece7c913c6ea3b7f9`.

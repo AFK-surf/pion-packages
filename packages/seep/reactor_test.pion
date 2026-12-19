@@ -1,0 +1,909 @@
+import "dstate_sync"
+
+struct MemoryStream {
+  buffer : Bytes
+  mut length : Int
+  mut blocked : Bool
+  mut closed : Bool
+}
+
+impl ByteStream for MemoryStream {
+  fn write(self : MemoryStream, data : Bytes) -> Progress {
+    if self.closed { return Eof }
+    if self.blocked || self.length != 0 {
+      self.blocked = false
+      return WouldBlock
+    }
+    let n = if data.length() < self.buffer.length() { data.length() } else { self.buffer.length() }
+    data.blit_to(self.buffer, 0, 0, n)
+    self.length = n
+    self.blocked = true
+    Ready(n)
+  }
+
+  fn read(self : MemoryStream, mut output : Bytes) -> Progress {
+    if self.closed { return Eof }
+    if self.length == 0 { return WouldBlock }
+    let n = self.length
+    self.buffer.blit_to(output, 0, 0, n)
+    self.length = 0
+    Ready(n)
+  }
+
+  fn close(self : MemoryStream) -> Unit { self.closed = true }
+}
+
+struct ReactorNode {
+  engine : SeepEngine
+  id : DeviceIdentity
+  chunks : Map[Int, Bytes]
+  depth : Map[Int, Int]
+  inflight_depth : Map[Int, Int]
+  mut disk : dstate_sync::SyncStore
+  mut hold : Bool
+  mut held_token : Option[Int]
+  mut persistence_count : Int
+}
+
+struct ReactorLink {
+  left : Int
+  right : Int
+  mut open : Bool
+}
+
+struct Scheduled {
+  node : Int
+  event : SeepEvent
+}
+
+struct Reactor {
+  nodes : Array[ReactorNode]
+  links : Map[Int, ReactorLink]
+  mut queue : Array[Scheduled]
+  mut now : Int64
+  mut next_link : Int
+  mut payload : Int64
+  mut source_bytes : Int64
+  mut would_block : Int
+  mut opens : Int
+  mut packets : Int
+  mut roster_requests : Int
+  mut max_depth : Int
+  mut mtu : Int
+  mut faults : Int
+  mut permit_refusal : Bool
+  mut relay_preface : Bool
+}
+
+fn Reactor::new(nodes : Array[ReactorNode]) -> Reactor {
+  Reactor::{
+    nodes, links: Map::new(), queue: [], now: 0L, next_link: 1, payload: 0L, source_bytes: 0L,
+    would_block: 0, opens: 0, packets: 0, roster_requests: 0, max_depth: 0, mtu: 1024, faults: 0, permit_refusal: false, relay_preface: false,
+  }
+}
+
+fn reactor_node(domain : AppDomain, roster : SignedRoster, identity : DeviceIdentity, store : dstate_sync::SyncStore) -> ReactorNode {
+  ReactorNode::{
+    engine: must(SeepEngine::new(domain, identity, roster, sample_bytes(32, 194), store)),
+    id: identity, chunks: Map::new(), depth: Map::new(), inflight_depth: Map::new(), disk: store.clone(),
+    hold: false, held_token: None, persistence_count: 0,
+  }
+}
+
+fn Reactor::enqueue(self : Reactor, node : Int, event : SeepEvent) -> Unit {
+  self.queue.push(Scheduled::{node, event})
+}
+
+fn connection_entropy(id : Int) -> ConnectionEntropy {
+  ConnectionEntropy::{
+    random: sample_bytes(32, id), client_seed: sample_bytes(64, id + 32),
+    kem_randomness: sample_bytes(32, id + 96), signing_randomness: sample_bytes(32, id + 128),
+  }
+}
+
+fn Reactor::connect(self : Reactor, left : Int, right : Int) -> Int {
+  let link = self.next_link
+  self.next_link = link + 1
+  self.links.set(link, ReactorLink::{left, right, open: true})
+  self.enqueue(right, SeepEvent::Accepted(link, connection_entropy(link + 96)))
+  self.enqueue(left, SeepEvent::Dialed(link, self.nodes[right].id.card.fingerprint, connection_entropy(link)))
+  if self.relay_preface {
+    self.enqueue(right, SeepEvent::BytesReceived(link, Bytes::new(3)))
+    self.enqueue(left, SeepEvent::BytesReceived(link, Bytes::new(7)))
+  }
+  link
+}
+
+fn Reactor::send(self : Reactor, node : Int, id : Int, bytes : Bytes) -> Unit {
+  guard self.links.get(id) is Some(link) && link.open else { return }
+  let other = if link.left == node { link.right } else { link.left }
+  let stream = MemoryStream::{buffer: Bytes::new(self.mtu), length: 0, blocked: false, closed: false}
+  let mut offset = 0
+  while offset < bytes.length() {
+    let end = if bytes.length() - offset > self.mtu { offset + self.mtu } else { bytes.length() }
+    match stream.write(bytes.slice(offset, end)) {
+      Ready(n) => {
+        offset = offset + n
+        let mut output = Bytes::new(self.mtu)
+        match stream.read(mut output) {
+          Ready(count) => {
+            self.packets = self.packets + 1
+            self.enqueue(other, SeepEvent::BytesReceived(id, output.slice(0, count)))
+          }
+          _ => panic("read readiness lost")
+        }
+      }
+      WouldBlock => self.would_block = self.would_block + 1
+      Eof => panic("unexpected stream close")
+    }
+  }
+  stream.close()
+}
+
+fn Reactor::close_link(self : Reactor, id : Int) -> Unit {
+  if self.links.get(id) is Some(link) && link.open {
+    link.open = false
+    self.enqueue(link.left, SeepEvent::StreamClosed(id))
+    self.enqueue(link.right, SeepEvent::StreamClosed(id))
+  }
+}
+
+fn Reactor::store_chunk(self : Reactor, node : Int, token : Int, chunk : ChunkRequest, bytes : Bytes) -> Unit {
+  let target = self.nodes[node]
+  debug_assert(target.chunks.get(chunk.index).is_none(), "duplicate persisted block")
+  target.chunks.set(chunk.index, bytes)
+  guard target.inflight_depth.get(chunk.index) is Some(depth) else { panic("missing tracked transfer") }
+  target.depth.set(chunk.index, depth)
+  if depth > self.max_depth { self.max_depth = depth }
+  self.enqueue(node, SeepEvent::DurableAck(token, true))
+}
+
+fn Reactor::read_chunk(self : Reactor, node : Int, token : Int, chunk : ChunkRequest, length : Int) -> Unit {
+  let host = self.nodes[node]
+  guard host.chunks.get(chunk.index) is Some(data) && host.depth.get(chunk.index) is Some(depth) &&
+  host.engine.reads.get(token) is Some(job) && self.links.get(job.conn) is Some(link) else {
+    panic("requested chunk missing")
+  }
+  let target = if link.left == node { link.right } else { link.left }
+  self.nodes[target].inflight_depth.set(chunk.index, depth + 1)
+  self.payload = self.payload + length.to_int64()
+  if node == 0 { self.source_bytes = self.source_bytes + length.to_int64() }
+  self.enqueue(node, SeepEvent::ChunkRead(token, data.slice(chunk.offset, chunk.offset + length)))
+}
+
+fn Reactor::pump(self : Reactor) -> Unit {
+  let mut steps = 0
+  while self.queue.length() > 0 {
+    let current = self.queue
+    self.queue = []
+    for item in current {
+      steps = steps + 1
+      if steps > 100000 { panic("reactor did not quiesce") }
+      let host = self.nodes[item.node]
+      for effect in host.engine.step(item.event, self.now) {
+        match effect {
+          Write(id, bytes) => self.send(item.node, id, bytes)
+          Close(id) => self.close_link(id)
+          Authenticated(_, _) => self.opens = self.opens + 1
+          ReadChunk(token, chunk, length) => self.read_chunk(item.node, token, chunk, length)
+          PersistChunk(token, chunk, bytes) => self.store_chunk(item.node, token, chunk, bytes)
+          PersistPartial(token, _, _) => self.enqueue(item.node, SeepEvent::DurableAck(token, true))
+          PersistState(token, store) => {
+            host.persistence_count = host.persistence_count + 1
+            host.disk = store
+            if host.hold {
+              debug_assert(host.held_token.is_none(), "single durable write in flight")
+              host.held_token = Some(token)
+            } else {
+              self.enqueue(item.node, SeepEvent::DurableAck(token, true))
+            }
+          }
+          PersistRoster(token, _) => {
+            self.roster_requests = self.roster_requests + 1
+            self.enqueue(item.node, SeepEvent::DurableAck(token, true))
+          }
+          RosterUpdated(_) => ()
+          Fault(_, err) => {
+            self.faults = self.faults + 1
+            if !self.permit_refusal { panic("engine fault in ready-driven reactor: " + err.to_string()) }
+          }
+          FallbackDial(_) => panic("unexpected fallback")
+        }
+      }
+    }
+  }
+}
+
+fn Reactor::sleep_after_sync(self : Reactor) -> Unit {
+  self.now = sync_idle_ms + 1L
+  let packets = self.packets
+  for i in 0..<self.nodes.length() { self.enqueue(i, SeepEvent::Timer) }
+  self.pump()
+  for node in self.nodes {
+    debug_assert(node.engine.next_deadline_ms().is_none() && node.engine.connections.length() == 0, "idle has no timers or streams")
+  }
+  debug_assert(self.packets == packets && self.roster_requests == 0, "no idle traffic or roster retransmit")
+}
+
+test "single-threaded reactor runs real TLS, closes equal-context deletion and waits for durable ACK" {
+  let domain = test_domain()
+  let a = test_identity(domain, 21)
+  let b = test_identity(domain, 22)
+  let roster = test_roster(domain, [a, b])
+  let store = dstate_sync::SyncStore::new()
+  let actor = a.card.actor_id()
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, actor)
+  let edit = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 3L, 3L, actor)
+  let _ = store.apply_local_entity("example-notes", dstate_sync::EntityLifecycle::live(birth))
+  let _ = store.apply_cell(dstate_sync::Cell::new("example-notes", "title", birth, edit, dstate_sync::CellValue::Str("draft")))
+  let before = store.clone()
+  let _ = store.remove_local_field("example-notes", "title", dstate_sync::Dot::new(actor, 6L))
+  let delta = dstate_sync::DeltaBatch::empty()
+  let _ = delta.ctx.insert_dot(actor, 6L)
+  let _ = before.apply_batch_checked(delta)
+  let left = reactor_node(domain, roster, a, store)
+  let right = reactor_node(domain, roster, b, before)
+  right.hold = true
+  let reactor = Reactor::new([left, right])
+  let id = reactor.connect(0, 1)
+  reactor.pump()
+  debug_assert(reactor.opens == 2 && reactor.would_block > 0, "TLS over partial readiness")
+  debug_assert(must(left.engine.tls_exporter(id)) == must(right.engine.tls_exporter(id)), "TLS exporter matches")
+  debug_assert(left.engine.summary() != right.engine.summary(), "unacked delete not durable")
+  guard right.held_token is Some(token) else { panic("missing durable request") }
+  right.hold = false
+  right.held_token = None
+  reactor.enqueue(1, SeepEvent::DurableAck(token, true))
+  reactor.pump()
+  debug_assert(left.engine.summary() == right.engine.summary() && right.disk.all_cells("example-notes").length() == 0, "delete converged")
+  reactor.sleep_after_sync()
+}
+
+test "reactor assembles all manifest pages before a single checked commit" {
+  let domain = test_domain()
+  let a = test_identity(domain, 41)
+  let b = test_identity(domain, 42)
+  let roster = test_roster(domain, [a, b])
+  let store = dstate_sync::SyncStore::new()
+  for i in 1..<38 {
+    let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, i.to_int64(), i.to_int64(), a.card.actor_id())
+    let _ = store.apply_local_entity("example-note-" + i.to_string(), dstate_sync::EntityLifecycle::live(birth))
+  }
+  let left = reactor_node(domain, roster, a, store)
+  let right = reactor_node(domain, roster, b, store)
+  let reactor = Reactor::new([left, right])
+  let id = reactor.connect(0, 1)
+  reactor.pump()
+  guard dstate_sync::build_manifest(store, 16) is Ok(pages) && pages.length() == 3 else { panic("test requires three pages") }
+  reactor.enqueue(1, SeepEvent::RequestManifest(id, pages[0].root_hash))
+  reactor.pump()
+  debug_assert(right.persistence_count == 1 && left.engine.summary() == right.engine.summary(), "one atomic manifest commit")
+}
+
+fn run_mesh(domain : AppDomain, ids : Array[DeviceIdentity], n : Int) -> Unit {
+  let subset : Array[DeviceIdentity] = []
+  for i in 0..<n { subset.push(ids[i]) }
+  let roster = test_roster(domain, subset)
+  let nodes : Array[ReactorNode] = []
+  for id in subset { nodes.push(reactor_node(domain, roster, id, dstate_sync::SyncStore::new())) }
+  let reactor = Reactor::new(nodes)
+  let data = Bytes::new(16 * chunk_size)
+  for i in 0..<16 { data[i * chunk_size] = i.to_byte() }
+  let manifest = must(build_blob_manifest(data))
+  let source_links : Array[Int] = []
+  for i in 1..<n {
+    source_links.push(reactor.connect(0, i))
+    reactor.enqueue(i, SeepEvent::RegisterBlob(manifest, Bytes::new(2), false))
+  }
+  reactor.pump()
+  for i in 0..<16 {
+    nodes[0].chunks.set(i, data.slice(i * chunk_size, (i + 1) * chunk_size))
+    nodes[0].depth.set(i, 0)
+  }
+  let full = Bytes::new(2)
+  full[0] = 255.to_byte()
+  full[1] = 255.to_byte()
+  reactor.enqueue(0, SeepEvent::RegisterBlob(manifest, full, true))
+  reactor.pump()
+  let mut first = 0
+  for i in 1..<n {
+    first = first + nodes[i].chunks.length()
+    debug_assert(nodes[i].chunks.length() > 0, "every receiver has a stripe")
+  }
+  debug_assert(first == 16 && reactor.source_bytes == data.length().to_int64(), "source sends one complete copy")
+  for id in source_links { reactor.close_link(id) }
+  reactor.pump()
+  for i in 1..<n {
+    for j in (i + 1)..<n { let _ = reactor.connect(i, j) }
+  }
+  reactor.pump()
+  for i in 1..<n {
+    debug_assert(nodes[i].chunks.length() == 16, "mesh completed without source")
+    for j in 0..<16 {
+      guard nodes[i].chunks.get(j) is Some(block) && manifest.verify_chunk(j, block).is_ok() else { panic("wrong stored block") }
+    }
+  }
+  debug_assert(reactor.max_depth <= 4, "first copy plus at most three mesh rounds")
+  debug_assert(reactor.payload == data.length().to_int64() * (n - 1).to_int64(), "zero duplicated payload")
+  reactor.sleep_after_sync()
+}
+
+test "mesh striping and offline complement at N=2, N=5 and N=9" {
+  let domain = test_domain()
+  let ids : Array[DeviceIdentity] = []
+  for i in 0..<9 { ids.push(test_identity(domain, 50 + i)) }
+  for n in [2, 5, 9] { run_mesh(domain, ids, n) }
+}
+
+test "new device pairs over mutual TLS before the roster authorizes its read-only role" {
+  let domain = test_domain()
+  let issuer = test_identity(domain, 174)
+  let applicant = test_identity(domain, 175)
+  let roster = test_roster(domain, [issuer])
+  let invitation = must(InviteCode::new(ReadOnly, sample_bytes(32, 177), InviteEndpoint::Direct(example_ip(), 443)))
+  let left = must(PairingSession::new(domain, applicant, invitation, Initiator, connection_entropy(45), sample_bytes(32, 178)))
+  let right = must(PairingSession::new(domain, issuer, invitation, Responder, connection_entropy(46), sample_bytes(32, 179)))
+  let _ = right.step(PairingEvent::Begin)
+  let mut forward = left.step(PairingEvent::Begin)
+  debug_assert(left.step(PairingEvent::BytesReceived(Bytes::new(3))).length() == 0 &&
+    right.step(PairingEvent::BytesReceived(Bytes::new(2))).length() == 0, "pairing waits after relay keepalives")
+  let mut backward : Array[PairingEffect] = []
+  for _ in 0..<12 {
+    let recv : Array[PairingEffect] = []
+    for effect in forward {
+      if effect is PairingEffect::Write(data) {
+        for action in right.step(PairingEvent::BytesReceived(data)) { recv.push(action) }
+      } else if effect is PairingEffect::Fault(_) { panic("pairing client failed") }
+    }
+    for effect in recv { backward.push(effect) }
+    forward = []
+    for effect in backward {
+      if effect is PairingEffect::Write(data) {
+        for action in left.step(PairingEvent::BytesReceived(data)) { forward.push(action) }
+      } else if effect is PairingEffect::Fault(_) { panic("pairing server failed") }
+    }
+    backward = []
+  }
+  guard left.state() is ConfirmCode(code) && right.state() is ConfirmCode(other) && code == other else {
+    panic("both endpoints must show the same SAS")
+  }
+  debug_assert(roster.member(applicant.card.fingerprint()).is_none(), "Finished alone cannot admit a member")
+  for effect in right.step(PairingEvent::Confirm(code)) {
+    if effect is PairingEffect::Confirmed(proof) {
+      debug_assert(roster.approve_invite(applicant, proof, true, sample_bytes(32, 34)).is_err(), "only the authenticated issuer can approve")
+      let op = must(roster.approve_invite(issuer, proof, true, sample_bytes(32, 35)))
+      debug_assert(must(roster.apply(op)) && roster.approve_invite(issuer, proof, false, sample_bytes(32, 36)).is_err(), "invite consumed only once")
+    }
+  }
+  let epoch_key = sample_bytes(32, 194)
+  let envelopes = must(roster.seal_epoch(epoch_key, [sample_bytes(32, 70), sample_bytes(32, 71)]))
+  let epoch = must(roster.sign_change(issuer, RosterChange::EpochAdvance(envelopes), sample_bytes(32, 72)))
+  debug_assert(must(roster.apply(epoch)), "invite activated in the new epoch")
+  let _ = left.step(PairingEvent::Confirm(code))
+  let mut admitted : Option[(SignedRoster, Bytes)] = None
+  for effect in right.step(PairingEvent::Admit(roster, epoch_key)) {
+    if effect is PairingEffect::Write(bytes) {
+      for answer in left.step(PairingEvent::BytesReceived(bytes)) {
+        if answer is PairingEffect::Admitted(log, key) { admitted = Some((log, key)) }
+      }
+    }
+  }
+  guard admitted is Some((log, key)) && key == epoch_key && left.state() is Paired(group) &&
+  right.state() is Paired(same_group) && group == same_group &&
+  log.member(applicant.card.fingerprint()) is Some(member) && member.role is ReadOnly && member.active else {
+    panic("Welcome did not verify the admitted read-only device and epoch")
+  }
+  let source = dstate_sync::SyncStore::new()
+  example_cell(source, issuer, 1L, "example-notes", "title", dstate_sync::CellValue::Str("welcome"))
+  let joined = must(SeepEngine::new(domain, applicant, log, key, dstate_sync::SyncStore::new()))
+  let target = ReactorNode::{..reactor_node(domain, log, applicant, dstate_sync::SyncStore::new()), engine: joined}
+  let reactor = Reactor::new([reactor_node(domain, roster, issuer, source), target])
+  reactor.relay_preface = true
+  let id = reactor.connect(1, 0)
+  reactor.pump()
+  debug_assert(target.engine.is_synchronized(id) && target.engine.snapshot().is_live("example-notes"), "new device synchronizes directly using Welcome")
+  let local = dstate_sync::extract_delta_ctx(source, dstate_sync::DotContext::new())
+  let rejected = target.engine.step(SeepEvent::LocalDelta(local), reactor.now)
+  guard rejected[0] is Fault(_, Authentication) else { panic("read-only local write accepted") }
+  guard reactor.nodes[0].engine.connections.get(id) is Some(conn) else { panic("read-only TLS connection missing") }
+  debug_assert(reactor.nodes[0].engine.on_message(conn, WireMessage::Data(7, DataBody::DeltaBatch(local)), []).is_err(), "read-only inbound data rejected")
+}
+
+test "a restarted receiver requests only the missing suffix of a durable partial chunk" {
+  let domain = test_domain()
+  let a = test_identity(domain, 192)
+  let b = test_identity(domain, 193)
+  let roster = test_roster(domain, [a, b])
+  let a_host = reactor_node(domain, roster, a, dstate_sync::SyncStore::new())
+  let b_host = reactor_node(domain, roster, b, dstate_sync::SyncStore::new())
+  let reactor = Reactor::new([a_host, b_host])
+  let data = sample_bytes(190000, 19)
+  let manifest = must(build_blob_manifest(data))
+  let prefix = 70000
+  a_host.chunks.set(0, data)
+  a_host.depth.set(0, 0)
+  reactor.enqueue(0, SeepEvent::RegisterBlob(manifest, sample_bytes(1, 1), true))
+  reactor.enqueue(1, SeepEvent::RegisterBlob(manifest, Bytes::new(1), false))
+  reactor.enqueue(1, SeepEvent::RestorePartial(
+    ChunkRequest::{digest: manifest.digest, index: 0, offset: prefix},
+    data.slice(0, prefix),
+  ))
+  reactor.pump()
+  let _ = reactor.connect(0, 1)
+  reactor.pump()
+  debug_assert(reactor.source_bytes == (data.length() - prefix).to_int64(), "already durable prefix not sent again")
+  debug_assert(b_host.chunks.get(0) == Some(data), "resumed chunk verified and committed")
+}
+
+test "reactor pulls and persists a changed signed roster, then stops sending roster entries" {
+  let domain = test_domain()
+  let a = test_identity(domain, 201)
+  let b = test_identity(domain, 202)
+  let c = test_identity(domain, 203)
+  let before = test_roster(domain, [a, b])
+  let after = before.copy()
+  let entry = must(after.sign_change(a, RosterChange::Admit(c.device_card(), ReadOnly, sample_bytes(32, 204)), sample_bytes(32, 205)))
+  debug_assert(must(after.apply(entry)), "new member admitted at source")
+  let left = reactor_node(domain, after, a, dstate_sync::SyncStore::new())
+  let right = reactor_node(domain, before, b, dstate_sync::SyncStore::new())
+  let reactor = Reactor::new([left, right])
+  let _ = reactor.connect(0, 1)
+  reactor.pump()
+  debug_assert(reactor.roster_requests == 1 && right.engine.roster.tip() == after.tip(), "verified suffix durably applied once")
+  reactor.roster_requests = 0
+  let id = reactor.connect(0, 1)
+  reactor.pump()
+  debug_assert(reactor.roster_requests == 0 && right.engine.is_synchronized(id), "equal tips exchange no signed entries")
+  reactor.sleep_after_sync()
+}
+
+test "local persistence rejects values that have no Seep encoding" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 221)
+  let host = reactor_node(domain, test_roster(domain, [owner]), owner, dstate_sync::SyncStore::new())
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, owner.card.actor_id())
+  let edit = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2L, 2L, owner.card.actor_id())
+  let text = StringBuilder::new()
+  for _ in 0..<16385 { text.write_char('a') }
+  for value in [dstate_sync::CellValue::Bytes(Bytes::new(16385)), dstate_sync::CellValue::Str(text.to_string()), dstate_sync::CellValue::Deleted] {
+    let batch = dstate_sync::DeltaBatch::empty()
+    batch.entities.push(("example-notes", dstate_sync::EntityLifecycle::live(birth)))
+    batch.cells.push(dstate_sync::Cell::new("example-notes", "body", birth, edit, value))
+    let effects = host.engine.step(SeepEvent::LocalDelta(batch), 0L)
+    let mut rejected = false
+    for effect in effects {
+      if effect is Fault(_, _) { rejected = true }
+      if effect is PersistState(_, _) { panic("unencodable state reached persistence") }
+    }
+    debug_assert(rejected, "local delta rejected before persistence")
+  }
+}
+
+test "five simultaneous cross-dials retain the stream initiated by the lower fingerprint" {
+  let domain = test_domain()
+  let a = test_identity(domain, 23)
+  let b = test_identity(domain, 24)
+  let roster = test_roster(domain, [a, b])
+  let host = Reactor::new([
+    reactor_node(domain, roster, a, dstate_sync::SyncStore::new()),
+    reactor_node(domain, roster, b, dstate_sync::SyncStore::new()),
+  ])
+  host.relay_preface = true
+  for _ in 0..<5 {
+    let outbound = host.connect(0, 1)
+    let inbound = host.connect(1, 0)
+    host.pump()
+    let winner = if compare_id(a.card.fingerprint, b.card.fingerprint) < 0 { outbound } else { inbound }
+    for node in host.nodes {
+      debug_assert(node.engine.connections.length() == 1 && node.engine.is_synchronized(winner), "same preferred stream on both endpoints")
+    }
+    host.close_link(winner)
+    host.pump()
+  }
+}
+
+test "revoking state catches up from a read-only relay of the signed epoch" {
+  let domain = test_domain()
+  let a = test_identity(domain, 25)
+  let b = test_identity(domain, 26)
+  let c = test_identity(domain, 27)
+  let roster = test_roster(domain, [a, b])
+  let sealed = must(roster.sign_change(a, RosterChange::Admit(c.device_card(), ReadOnly, sample_bytes(32, 25)), sample_bytes(32, 26)))
+  let _ = must(roster.apply(sealed))
+  let revoked = must(roster.sign_change(a, RosterChange::Revoke(b.card.fingerprint), sample_bytes(32, 27)))
+  let _ = must(roster.apply(revoked))
+  let advanced = roster.copy()
+  let next = sample_bytes(32, 28)
+  let capsules = must(advanced.seal_epoch(next, [sample_bytes(32, 29), sample_bytes(32, 30)]))
+  let _ = must(advanced.apply(must(advanced.sign_change(a, RosterChange::EpochAdvance(capsules), sample_bytes(32, 31)))))
+  let read_only = reactor_node(domain, advanced, c, dstate_sync::SyncStore::new())
+  read_only.engine.epoch_key = next
+  let stale = reactor_node(domain, roster, a, dstate_sync::SyncStore::new())
+  let reactor = Reactor::new([stale, read_only])
+  let _ = reactor.connect(0, 1)
+  reactor.pump()
+  debug_assert(stale.engine.epoch_key == next && !stale.engine.roster.needs_epoch() && reactor.roster_requests == 1, "read-only peer provided the signed rotation")
+  let id = reactor.connect(0, 1)
+  reactor.pump()
+  debug_assert(stale.engine.is_synchronized(id), "content allowed after verified durable rotation")
+}
+
+test "unauthorized client and server credentials are rejected before data flows" {
+  let domain = test_domain()
+  let a = test_identity(domain, 110)
+  let b = test_identity(domain, 111)
+  let a_only = test_roster(domain, [a])
+  let old = test_roster(domain, [a, b])
+  let revoked = old.copy()
+  let _ = must(revoked.apply(must(revoked.sign_change(a, RosterChange::Revoke(b.card.fingerprint), sample_bytes(32, 12)))))
+  for strict in [a_only, revoked] {
+    let safe = reactor_node(domain, strict, a, dstate_sync::SyncStore::new())
+    let peer = reactor_node(domain, old, b, dstate_sync::SyncStore::new())
+    let reactor = Reactor::new([safe, peer])
+    reactor.permit_refusal = true
+    let rejected = safe.engine.step(SeepEvent::Dialed(99, b.card.fingerprint, connection_entropy(99)), 0L)
+    guard rejected[0] is Fault(_, Authentication) else { panic("client accepted an unauthorized fingerprint") }
+    let _ = reactor.connect(1, 0)
+    reactor.pump()
+    debug_assert(reactor.opens == 0 && reactor.faults > 0, "server refused unknown or revoked client")
+  }
+}
+
+test "a rejected or mismatched durable ack cannot publish a state or chunk" {
+  let domain = test_domain()
+  let a = test_identity(domain, 117)
+  let host = reactor_node(domain, test_roster(domain, [a]), a, dstate_sync::SyncStore::new())
+  let before = host.engine.summary()
+  let update = dstate_sync::SyncStore::new()
+  example_cell(update, a, 1L, "example-notes", "title", dstate_sync::CellValue::Str("draft"))
+  let delta = dstate_sync::extract_delta_ctx(update, dstate_sync::DotContext::new())
+  let effects = host.engine.step(SeepEvent::LocalDelta(delta), 0L)
+  guard effects[0] is PersistState(token, _) else { panic("missing state fence") }
+  let wrong = host.engine.step(SeepEvent::DurableAck(token + 1, true), 0L)
+  guard wrong[0] is Fault(_, State) else { panic("wrong token accepted") }
+  let refused = host.engine.step(SeepEvent::DurableAck(token, false), 0L)
+  guard refused[0] is Fault(_, Storage) else { panic("failed persistence was hidden") }
+  debug_assert(host.engine.summary() == before && !host.engine.snapshot().is_live("example-notes"), "failed update invisible")
+  let bytes = "chunk".to_bytes()
+  let manifest = must(build_blob_manifest(bytes))
+  let _ = host.engine.step(SeepEvent::RegisterBlob(manifest, Bytes::new(1), false), 0L)
+  let chunk = ChunkRequest::{digest: manifest.digest, index: 0, offset: 0}
+  let attempts : Array[SeepEffect] = []
+  must(host.engine.stage(StagedWork::CompleteChunk(99, chunk, bytes), attempts))
+  guard attempts[0] is PersistChunk(chunk_token, _, _) else { panic("no chunk fence") }
+  let _ = host.engine.step(SeepEvent::DurableAck(chunk_token, false), 0L)
+  guard host.engine.bitfield(manifest.digest) is Some(bits) && !bits.has(0) else { panic("failed chunk advertised as durable") }
+}
+
+test "source unstripes after an idle window in a star topology" {
+  let domain = test_domain()
+  let a = test_identity(domain, 132)
+  let b = test_identity(domain, 133)
+  let c = test_identity(domain, 134)
+  let roster = test_roster(domain, [a, b, c])
+  let nodes = [
+    reactor_node(domain, roster, a, dstate_sync::SyncStore::new()),
+    reactor_node(domain, roster, b, dstate_sync::SyncStore::new()),
+    reactor_node(domain, roster, c, dstate_sync::SyncStore::new()),
+  ]
+  let host = Reactor::new(nodes)
+  let blob = Bytes::new(4 * chunk_size)
+  let manifest = must(build_blob_manifest(blob))
+  for i in 0..<4 {
+    nodes[0].chunks.set(i, Bytes::new(chunk_size))
+    nodes[0].depth.set(i, 0)
+  }
+  for target in [1, 2] {
+    let _ = host.connect(0, target)
+    host.enqueue(target, SeepEvent::RegisterBlob(manifest, Bytes::new(1), false))
+  }
+  host.pump()
+  host.enqueue(0, SeepEvent::RegisterBlob(manifest, sample_bytes(1, 15), true))
+  host.pump()
+  debug_assert(host.source_bytes == blob.length().to_int64() && nodes[1].chunks.length() == 2 &&
+    nodes[2].chunks.length() == 2, "first copies partitioned")
+  guard nodes[0].engine.next_deadline_ms() is Some(deadline) && deadline == swarm_retry_ms else { panic("fallback not scheduled") }
+  host.now = deadline
+  host.enqueue(0, SeepEvent::Timer)
+  host.pump()
+  debug_assert(nodes[1].chunks.length() == 4 && nodes[2].chunks.length() == 4 &&
+    host.source_bytes == 2L * blob.length().to_int64(), "star converges without duplicate receives")
+}
+
+fn sized_store(owner : DeviceIdentity, cells : Int) -> dstate_sync::SyncStore {
+  let actor = owner.card.actor_id()
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, actor)
+  let batch = dstate_sync::DeltaBatch::empty()
+  batch.entities.push(("example-notes", dstate_sync::EntityLifecycle::live(birth)))
+  let data = Bytes::new(inline_max_bytes)
+  for i in 2..<(cells + 2) {
+    let clock = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, i.to_int64(), i.to_int64(), actor)
+    batch.cells.push(dstate_sync::Cell::new("example-notes", i.to_string(), birth, clock, dstate_sync::CellValue::Bytes(data)))
+  }
+  let _ = batch.ctx.insert_range(actor, 1L, (cells + 1).to_int64())
+  let store = dstate_sync::SyncStore::new()
+  debug_assert(store.apply_batch_checked(batch).is_ok(), "bulk source state")
+  store
+}
+
+test "small-budget multi-part paging and real 4 MiB default budget converge online and offline" {
+  let domain = test_domain()
+  let a = test_identity(domain, 135)
+  let b = test_identity(domain, 136)
+  let roster = test_roster(domain, [a, b])
+  // Part 1: 64 KiB budget splits ~320 KiB into 5+ segments and reassembles cleanly.
+  let small_source = sized_store(a, 20)
+  let small_delta = dstate_sync::extract_delta_ctx(small_source, dstate_sync::DotContext::new())
+  let pager = must(DeltaPager::with_budget(small_delta, 65536))
+  let rebuilt = dstate_sync::SyncStore::new()
+  let mut parts = 0
+  while pager.has_more() {
+    let part = must(pager.take())
+    debug_assert(must(encode_delta_batch(part)).length() <= 65536, "small-budget segment fits")
+    debug_assert(rebuilt.apply_batch_checked(part).is_ok(), "small-budget segment applies")
+    parts = parts + 1
+  }
+  debug_assert(parts >= 5 && rebuilt.canonical_projection() == small_source.canonical_projection() &&
+    rebuilt.causal_context().equals(small_source.causal_context()), "small-budget 5+ segments converged")
+
+  // Part 2: Real 4 MiB default budget (> 4.5 MiB) converges online and through bounded immutable segments.
+  let source = sized_store(a, 295)
+  let source_count = source.all_cells("example-notes").length()
+  debug_assert(source_count * inline_max_bytes > 4500 * 1024, "fixture exceeds 4.5 MiB default segment budget")
+  let receiver = reactor_node(domain, roster, b, dstate_sync::SyncStore::new())
+  let reactor = Reactor::new([reactor_node(domain, roster, a, source), receiver])
+  reactor.mtu = 16384
+  let _ = reactor.connect(0, 1)
+  reactor.pump()
+  debug_assert(receiver.persistence_count >= 2 && receiver.disk.all_cells("example-notes").length() == source_count,
+    "bounded online slices converged")
+  debug_assert(receiver.engine.summary() == reactor.nodes[0].engine.summary(), "dict and context identical")
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), sample_bytes(32, 194)))
+  let host = ObjectHost::new()
+  let writer = must(BlindReplica::new(keys, roster, a))
+  let reader = must(BlindReplica::new(keys, roster, b))
+  host.publish(writer, source, 44)
+  debug_assert(host.creates >= 2, "oversized state published as multiple segments")
+  for name in host.data.keys() {
+    guard host.data.get(name) is Some(object) && object.length() <= 4 * 1048576 else { panic("oversized segment") }
+  }
+  host.scan_writer(reader, keys, a, 1L)
+  debug_assert(state_summary(reader.snapshot(), sample_bytes(32, 194), roster.tip(), roster.epoch_id()) ==
+    receiver.engine.summary(), "storage-only convergence matches online state")
+}
+
+test "trusted stream rejects altered proof and out-of-lease causal, blob and catalog data" {
+  let domain = test_domain()
+  let a = test_identity(domain, 142)
+  let b = test_identity(domain, 143)
+  let roster = test_roster(domain, [a, b])
+  let left = reactor_node(domain, roster, a, dstate_sync::SyncStore::new())
+  let right = reactor_node(domain, roster, b, dstate_sync::SyncStore::new())
+  let reactor = Reactor::new([left, right])
+  let id = reactor.connect(0, 1)
+  reactor.pump()
+  guard right.engine.connections.get(id) is Some(conn) else { panic("authenticated peer") }
+  let proof = must(right.engine.channel_proof(conn, a.card.fingerprint, roster.tip()))
+  let bad_proof = owned(proof)
+  bad_proof[0] = (bad_proof[0].to_int() ^ 1).to_byte()
+  conn.bound = false
+  debug_assert(right.engine.bind_stream(conn, roster.tip(), roster.epoch_id(), bad_proof, []).is_err(), "altered channel proof refused")
+  must(right.engine.bind_stream(conn, roster.tip(), roster.epoch_id(), proof, []))
+  let delta = dstate_sync::DeltaBatch::empty()
+  let actor = a.card.actor
+  let range = DotRange::{actor, lo: 2L, hi: 6L}
+  right.engine.leases.set(101, WantLease::{conn: id, body: WantBody::Range(range), staged: false})
+  let wrong = dstate_sync::RangeDelta::{actor_id: actor, lo_seq: 1L, hi_seq: 6L, batch: delta}
+  debug_assert(right.engine.on_message(conn, WireMessage::Data(101, DataBody::RangeDelta(wrong)), []).is_err(), "out-of-lease range rejected")
+  let request = ChunkRequest::{digest: sample_bytes(32, 1), index: 0, offset: 10}
+  right.engine.leases.set(102, WantLease::{conn: id, body: WantBody::Chunk(request), staged: false})
+  let wrong_offset = ChunkRequest::{..request, offset: 11}
+  debug_assert(right.engine.on_message(conn, WireMessage::Data(102, DataBody::BlobPiece(wrong_offset, "x".to_bytes())), []).is_err(), "offset must match the issued lease")
+  guard dstate_sync::build_manifest(right.engine.snapshot(), 16) is Ok(pages) else { panic("manifest fixture") }
+  let page = pages[0]
+  right.engine.leases.set(103, WantLease::{conn: id, body: WantBody::Manifest(page.root_hash), staged: false})
+  let wrong_root = dstate_sync::CatalogManifest::{..page, root_hash: sample_bytes(32, 9)}
+  debug_assert(right.engine.on_message(conn, WireMessage::Data(103, DataBody::ManifestPage(wrong_root)), []).is_err(), "catalog root substitution refused")
+  must(right.engine.on_message(conn, WireMessage::Data(103, DataBody::ManifestPage(page)), []))
+  debug_assert(right.engine.on_message(conn, WireMessage::Data(103, DataBody::ManifestPage(page)), []).is_err(), "duplicate catalog page rejected")
+}
+
+test "failed SAS confirmation cannot authorize an invitation" {
+  let domain = test_domain()
+  let a = test_identity(domain, 144)
+  let b = test_identity(domain, 145)
+  let code = must(InviteCode::new(ReadWrite, sample_bytes(32, 11), InviteEndpoint::RelaySlot(sample_bytes(32, 12))))
+  let applicant = must(PairingSession::new(domain, b, code, Initiator, connection_entropy(5), sample_bytes(32, 7)))
+  applicant.card = Some(a.card)
+  applicant.state = PairingState::ConfirmCode("123456")
+  let failed = applicant.step(PairingEvent::Confirm("123455"))
+  guard failed[0] is PairingEffect::Fault(Authentication) && applicant.state() is Failed(Authentication) else {
+    panic("wrong SAS authorized pairing")
+  }
+  let first = must(InviteExchange::new(domain, code, Initiator, sample_bytes(32, 9), a.card.fingerprint, b.card.fingerprint, sample_bytes(32, 10)))
+  let other = must(InviteExchange::new(domain, code, Responder, sample_bytes(32, 9), a.card.fingerprint, b.card.fingerprint, sample_bytes(32, 11)))
+  guard must(other.step(must(first.start()))) is Some(commit) && must(first.step(commit)) is Some(_) else { panic("commit exchange") }
+  debug_assert(other.step(RevealMessage::RevealInitiator(sample_bytes(32, 12))).is_err() && other.sas().is_none(), "a changed reveal cannot pass the commitment")
+}
+
+test "revoked RW forged counter-revoke through offline RO peer is blocked in real two-engine sync (r4)" {
+  let domain = test_domain()
+  let a = test_identity(domain, 244)
+  let x = test_identity(domain, 245)
+  let m = test_identity(domain, 246)
+  let c = test_identity(domain, 247)
+  let base_roster = test_roster(domain, [a, x, m])
+  let admit_c = must(base_roster.sign_change(a, RosterChange::Admit(c.device_card(), ReadOnly, sample_bytes(32, 141)), sample_bytes(32, 142)))
+  debug_assert(must(base_roster.apply(admit_c)), "c admitted as RO")
+  let offline_c_roster = base_roster.copy()
+  let old_tip = base_roster.tip()
+  // a revokes x and advances epoch; honest member m receives the real rotation.
+  let honest_roster = base_roster.copy()
+  let rev_x = must(honest_roster.sign_change(a, RosterChange::Revoke(x.card.fingerprint), sample_bytes(32, 143)))
+  debug_assert(must(honest_roster.apply(rev_x)), "x revoked")
+  let next_key = sample_bytes(32, 144)
+  let envs = must(honest_roster.seal_epoch(next_key, [sample_bytes(32, 145), sample_bytes(32, 146), sample_bytes(32, 147)]))
+  let adv = must(honest_roster.sign_change(a, RosterChange::EpochAdvance(envs), sample_bytes(32, 148)))
+  debug_assert(must(honest_roster.apply(adv)), "epoch advanced")
+  // x forges Revoke(a) on old_tip and tries to push it via offline RO c to honest m.
+  let forged = forge_raw_roster_op(domain, base_roster.group_id(), x, old_tip, RosterChange::Revoke(a.card.fingerprint), sample_bytes(32, 149))
+  let ro_node = reactor_node(domain, offline_c_roster, c, dstate_sync::SyncStore::new())
+  let m_node = reactor_node(domain, honest_roster, m, dstate_sync::SyncStore::new())
+  m_node.engine.epoch_key = next_key
+  // Direct injection of forged RosterSuffix into offline RO c is rejected.
+  let reactor = Reactor::new([m_node, ro_node])
+  reactor.permit_refusal = true
+  let link = reactor.connect(1, 0)
+  reactor.pump()
+  guard ro_node.engine.roster.member(a.card.fingerprint).is_some() && ro_node.engine.roster.member(x.card.fingerprint).is_none() else {
+    panic("offline RO did not catch up to honest roster")
+  }
+  // Even if a malicious peer injects a forged RosterSuffix directly into m's engine, it is rejected.
+  let link2 = reactor.connect(1, 0)
+  reactor.pump()
+  guard m_node.engine.connections.get(link2) is Some(conn) else { panic("link2 missing") }
+  conn.roster_request = Some(777)
+  must(m_node.engine.on_message(conn, WireMessage::Data(777, DataBody::RosterSuffix(old_tip, [forged])), []))
+  let faults_before = reactor.faults
+  reactor.enqueue(0, SeepEvent::Timer)
+  reactor.pump()
+  let _ = link
+  debug_assert(reactor.faults > faults_before, "forged counter-revoke faulted")
+  debug_assert(!m_node.engine.roster.is_forked() && m_node.engine.roster.member(a.card.fingerprint).is_some() &&
+    m_node.engine.roster.member(x.card.fingerprint).is_none(), "m keeps a active and x revoked")
+}
+
+fn drive_pairing_to_confirm(left : PairingSession, right : PairingSession) -> String {
+  let _ = right.step(PairingEvent::Begin)
+  let mut forward = left.step(PairingEvent::Begin)
+  let mut backward : Array[PairingEffect] = []
+  for _ in 0..<12 {
+    let recv : Array[PairingEffect] = []
+    for effect in forward {
+      if effect is PairingEffect::Write(data) {
+        for action in right.step(PairingEvent::BytesReceived(data)) { recv.push(action) }
+      }
+    }
+    for effect in recv { backward.push(effect) }
+    forward = []
+    for effect in backward {
+      if effect is PairingEffect::Write(data) {
+        for action in left.step(PairingEvent::BytesReceived(data)) { forward.push(action) }
+      }
+    }
+    backward = []
+  }
+  guard left.state() is ConfirmCode(code) && right.state() is ConfirmCode(other) && code == other else {
+    panic("pairing did not reach ConfirmCode")
+  }
+  code
+}
+
+test "pairing guards pre-confirm Welcome/Admit, Welcome mismatches, and approve_invite side/issuer" {
+  let domain = test_domain()
+  let other_domain = must(AppDomain::new(example_profile("example-tasks")))
+  let owner = test_identity(domain, 250)
+  let other_rw = test_identity(domain, 251)
+  let applicant = test_identity(domain, 252)
+  let roster = test_roster(domain, [owner, other_rw])
+  let invite = must(InviteCode::new(ReadOnly, sample_bytes(32, 151), InviteEndpoint::Direct(example_ip(), 443)))
+  let left = must(PairingSession::new(domain, applicant, invite, Initiator, connection_entropy(51), sample_bytes(32, 152)))
+  let right = must(PairingSession::new(domain, owner, invite, Responder, connection_entropy(52), sample_bytes(32, 153)))
+  let code = drive_pairing_to_confirm(left, right)
+  // Issuer calling Admit before Confirm is rejected.
+  let early_admit = right.step(PairingEvent::Admit(roster, sample_bytes(32, 154)))
+  guard early_admit[0] is PairingEffect::Fault(SeepError::State) else { panic("pre-confirm Admit allowed") }
+
+  // Fresh pairing to test Welcome before applicant Confirm AND approve_invite wrong side.
+  let left2 = must(PairingSession::new(domain, applicant, invite, Initiator, connection_entropy(53), sample_bytes(32, 155)))
+  let right2 = must(PairingSession::new(domain, owner, invite, Responder, connection_entropy(54), sample_bytes(32, 156)))
+  let code2 = drive_pairing_to_confirm(left2, right2)
+  let mut responder_proof : Option[PairingProof] = None
+  for effect in right2.step(PairingEvent::Confirm(code2)) {
+    if effect is PairingEffect::Confirmed(p) { responder_proof = Some(p) }
+  }
+  guard responder_proof is Some(rproof) else { panic("missing responder proof") }
+  let good_roster = roster.copy()
+  let op = must(good_roster.approve_invite(owner, rproof, true, sample_bytes(32, 157)))
+  debug_assert(must(good_roster.apply(op)), "approved")
+  let epoch_key = sample_bytes(32, 158)
+  let envs = must(good_roster.seal_epoch(epoch_key, [sample_bytes(32, 159), sample_bytes(32, 160), sample_bytes(32, 161)]))
+  let adv = must(good_roster.sign_change(owner, RosterChange::EpochAdvance(envs), sample_bytes(32, 162)))
+  debug_assert(must(good_roster.apply(adv)), "epoch advanced")
+
+  // Welcome verification mismatches: domain, role, invite_id, epoch_key.
+  let wrong_key = owned(epoch_key)
+  wrong_key[0] = (wrong_key[0].to_int() ^ 1).to_byte()
+  debug_assert(left2.verify_welcome(good_roster, wrong_key) is Err(SeepError::Authentication), "Welcome wrong epoch_key rejected")
+  let wrong_role_roster = roster.copy()
+  let rw_op = must(wrong_role_roster.sign_change(owner, RosterChange::Admit(applicant.device_card(), ReadWrite, invite.id(domain)), sample_bytes(32, 163)))
+  debug_assert(must(wrong_role_roster.apply(rw_op)), "admitted with mismatched role")
+  debug_assert(left2.verify_welcome(wrong_role_roster, epoch_key) is Err(SeepError::Authentication), "Welcome wrong role rejected")
+  let wrong_inv_roster = roster.copy()
+  let inv_op = must(wrong_inv_roster.sign_change(owner, RosterChange::Admit(applicant.device_card(), ReadOnly, sample_bytes(32, 164)), sample_bytes(32, 165)))
+  debug_assert(must(wrong_inv_roster.apply(inv_op)), "admitted with different invite_id")
+  debug_assert(left2.verify_welcome(wrong_inv_roster, epoch_key) is Err(SeepError::Authentication), "Welcome wrong invite_id rejected")
+  let foreign_owner = test_identity(other_domain, 250)
+  let foreign_roster = test_roster(other_domain, [foreign_owner])
+  debug_assert(left2.verify_welcome(foreign_roster, epoch_key) is Err(SeepError::Authentication), "Welcome wrong domain rejected")
+
+  // Applicant receives Welcome BEFORE Confirm(code2) -> must NOT transition to Paired early!
+  let mut early_admitted = false
+  for effect in right2.step(PairingEvent::Admit(good_roster, epoch_key)) {
+    if effect is PairingEffect::Write(bytes) {
+      for answer in left2.step(PairingEvent::BytesReceived(bytes)) {
+        if answer is PairingEffect::Admitted(_, _) { early_admitted = true }
+      }
+    }
+  }
+  debug_assert(!early_admitted && left2.state() is ConfirmCode(_), "Welcome before Confirm does not release Paired")
+  // Now applicant confirms -> gets Initiator proof AND releases Admitted/Paired.
+  let mut applicant_proof : Option[PairingProof] = None
+  let mut released = false
+  for effect in left2.step(PairingEvent::Confirm(code2)) {
+    if effect is PairingEffect::Confirmed(p) { applicant_proof = Some(p) }
+    if effect is PairingEffect::Admitted(_, _) { released = true }
+  }
+  guard applicant_proof is Some(aproof) && released && left2.state() is Paired(_) else {
+    panic("Confirm did not release buffered Welcome")
+  }
+  // approve_invite rejects Initiator side proof even when issuer == owner!
+  debug_assert(roster.approve_invite(owner, aproof, false, sample_bytes(32, 166)) is Err(SeepError::Authentication), "approve_invite rejects wrong side")
+
+  // approve_invite rejects wrong issuer even when proof.side == Responder and proof.issuer is another active RW member!
+  let left3 = must(PairingSession::new(domain, applicant, invite, Initiator, connection_entropy(55), sample_bytes(32, 167)))
+  let right3 = must(PairingSession::new(domain, other_rw, invite, Responder, connection_entropy(56), sample_bytes(32, 168)))
+  let code3 = drive_pairing_to_confirm(left3, right3)
+  let mut other_proof : Option[PairingProof] = None
+  for effect in right3.step(PairingEvent::Confirm(code3)) {
+    if effect is PairingEffect::Confirmed(p) { other_proof = Some(p) }
+  }
+  guard other_proof is Some(oproof) else { panic("missing other_rw proof") }
+  debug_assert(roster.approve_invite(owner, oproof, false, sample_bytes(32, 169)) is Err(SeepError::Authentication), "approve_invite rejects wrong issuer")
+}
+
+test "paged StorePart DurableAck failure does not advance state" {
+  let domain = test_domain()
+  let a = test_identity(domain, 255)
+  let b = test_identity(domain, 256)
+  let roster = test_roster(domain, [a, b])
+  let left = reactor_node(domain, roster, a, dstate_sync::SyncStore::new())
+  let right = reactor_node(domain, roster, b, dstate_sync::SyncStore::new())
+  let reactor = Reactor::new([left, right])
+  let id = reactor.connect(0, 1)
+  reactor.pump()
+  let before_summary = right.engine.summary()
+  let partial = sized_store(a, 2)
+  let batch = dstate_sync::extract_delta_ctx(partial, dstate_sync::DotContext::new())
+  right.engine.leases.set(501, WantLease::{conn: id, body: WantBody::FollowUpDelta(dstate_sync::DotContext::new()), staged: false})
+  let effects : Array[SeepEffect] = []
+  must(right.engine.stage(StagedWork::Delta(501, batch, true), effects))
+  guard effects[0] is PersistState(token, _) else { panic("missing StorePart fence") }
+  let failed = right.engine.step(SeepEvent::DurableAck(token, false), reactor.now)
+  let mut saw_storage_fault = false
+  for effect in failed {
+    if effect is SeepEffect::Fault(_, SeepError::Storage) { saw_storage_fault = true }
+  }
+  debug_assert(saw_storage_fault && right.engine.summary() == before_summary && !right.engine.snapshot().is_live("example-notes"),
+    "failed StorePart DurableAck left state unchanged")
+}

@@ -228,6 +228,8 @@ PACKAGE_META = {
             ["lww", "crdt", "register", "map", "tombstone", "lamport", "协同"]),
     "dstate_sync": ("core-utils", "Delta-State CRDT sync core: clocks, birth_ver guards, causal frontiers, rosters, reconcile & BLAKE3 manifests",
                     ["crdt", "sync", "delta-state", "hlc", "frontier", "reconcile", "roster", "blake3", "manifest", "同步"]),
+    "seep": ("web-net", "Sans-IO encrypted mesh synchronization, invitations, rendezvous relay, and passive object-store replication",
+             ["mesh", "sync", "crdt", "tls", "relay", "rendezvous", "offline", "synchronization"]),
     "ansi": ("core-utils", "Terminal styles, color-level detection (NO_COLOR/FORCE_COLOR), escape-aware strip/width/wrap, OSC 8, sanitize",
              ["ansi", "color", "colour", "terminal", "style", "chalk", "strip-ansi", "string-width", "wrap", "truncate", "hyperlink", "sanitize", "颜色", "终端"]),
     "maps": ("core-utils", "Go maps-style helpers for the built-in Map: sorted keys and entries, get_or, merge, filter, invert",

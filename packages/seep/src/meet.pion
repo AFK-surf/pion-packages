@@ -1,0 +1,457 @@
+import "base64"
+import "crypto"
+
+pub enum MeetRole {
+  Listen
+  Dial
+}
+
+pub struct MeetRequest {
+  role : MeetRole
+  slot : Bytes
+  mac : Option[Bytes]
+}
+
+fn meet_role(code : Int) -> Result[MeetRole, SeepError] {
+  match code {
+    108 => Ok(Listen)
+    100 => Ok(Dial)
+    _ => Err(SeepError::InvalidFrame)
+  }
+}
+
+fn meet_role_code(role : MeetRole) -> Int {
+  match role {
+    Listen => 108
+    Dial => 100
+  }
+}
+
+pub fn MeetRequest::decode_tcp(data : Bytes) -> Result[MeetRequest, SeepError] {
+  if data.length() != 40 && data.length() != 56 { return Err(SeepError::InvalidFrame) }
+  if data.slice(0, 4) != "SEEP".to_bytes() || data[4].to_int() != 1 || data[7].to_int() != 0 {
+    return Err(SeepError::InvalidFrame)
+  }
+  let flags = data[6].to_int()
+  if (flags != 0 || data.length() != 40) && (flags != 1 || data.length() != 56) {
+    return Err(SeepError::InvalidFrame)
+  }
+  let role = meet_role(data[5].to_int())?
+  Ok(MeetRequest::{role, slot: data.slice(8, 40), mac: if flags == 1 { Some(data.slice(40, 56)) } else { None }})
+}
+
+pub fn MeetRequest::encode_tcp(self : MeetRequest) -> Result[Bytes, SeepError] {
+  if self.slot.length() != 32 { return Err(SeepError::InvalidFrame) }
+  let tail = match self.mac {
+    None => Bytes::new(0)
+    Some(mac) => {
+      if mac.length() != 16 { return Err(SeepError::InvalidFrame) }
+      mac
+    }
+  }
+  let out = Writer::new(56)
+  out.raw("SEEP".to_bytes())
+  out.byte(1)
+  out.byte(meet_role_code(self.role))
+  out.byte(if tail.length() == 0 { 0 } else { 1 })
+  out.byte(0)
+  out.raw(self.slot)
+  out.raw(tail)
+  out.finish()
+}
+
+pub fn MeetRequest::decode_ws_path(path : String) -> Result[MeetRequest, SeepError] {
+  let data = path.to_bytes()
+  if data.length() != 77 && data.length() != 112 { return Err(SeepError::InvalidFrame) }
+  if data.slice(0, 9) != "/v1/meet/".to_bytes() || data.slice(73, 76) != "?r=".to_bytes() {
+    return Err(SeepError::InvalidFrame)
+  }
+  guard base64::hex_decode_bytes(data.slice(9, 73)) is Ok(slot) else { return Err(SeepError::InvalidFrame) }
+  let role = meet_role(data[76].to_int())?
+  let mac = if data.length() == 112 {
+    if data.slice(77, 80) != "&m=".to_bytes() { return Err(SeepError::InvalidFrame) }
+    guard base64::hex_decode_bytes(data.slice(80, 112)) is Ok(value) else { return Err(SeepError::InvalidFrame) }
+    Some(value)
+  } else { None }
+  Ok(MeetRequest::{role, slot, mac})
+}
+
+pub fn MeetRequest::encode_ws_path(self : MeetRequest) -> Result[String, SeepError] {
+  if self.slot.length() != 32 { return Err(SeepError::InvalidFrame) }
+  let suffix = match self.mac {
+    None => ""
+    Some(mac) => {
+      if mac.length() != 16 { return Err(SeepError::InvalidFrame) }
+      "&m=" + base64::hex_encode(mac)
+    }
+  }
+  let role = if self.role is Listen { "l" } else { "d" }
+  Ok("/v1/meet/" + base64::hex_encode(self.slot) + "?r=" + role + suffix)
+}
+
+pub fn meet_access_mac(key : Bytes, slot : Bytes) -> Bytes {
+  crypto::hmac_sha256(key, "seep/1/meet-mac".to_bytes().concat(one_byte(0)).concat(slot)).slice(0, 16)
+}
+
+///| One-byte binary readiness frame sent to both TCP and WebSocket endpoints on
+///| `RelayAction::Reply(conn, RelayReply::Matched)` before transparent byte forwarding.
+///| Client `meet/1` adapters consume this byte before feeding subsequent bytes to
+///| `SeepEngine` or `PairingSession` (which also strip leading in-flight `0x00` bytes).
+pub let meet_ready_byte : Byte = (0x01).to_byte()
+
+///| One-byte binary keepalive frame. Waiting `r=l` clients must send `[0x00]`
+///| within every 120 s (recommended 45 s) to refresh the listening idle timeout.
+pub let meet_keepalive_byte : Byte = (0x00).to_byte()
+
+/// One connection occupies one slot in the concurrent stream budget.
+pub let meet_max_streams : Int = 256
+pub let meet_listen_idle_ms : Int64 = 120000L
+pub let meet_buffer_bytes : Int = 65536
+pub let meet_rotate_bytes : Int64 = 120L * 1048576L
+pub let meet_max_bytes : Int64 = 128L * 1048576L
+pub let meet_idle_ms : Int64 = 60000L
+pub let meet_keepalive_ms : Int64 = 45000L
+
+let meet_rate_table_limit : Int = 4096
+
+pub enum RelayReply {
+  Matched
+  Absent
+  Forbidden
+  Conflict
+  Limited
+}
+
+pub fn RelayReply::tcp_code(self : RelayReply) -> Int {
+  match self {
+    Matched => 0x01
+    Absent => 0x10
+    Forbidden => 0x11
+    Conflict => 0x12
+    Limited => 0x13
+  }
+}
+
+pub fn RelayReply::http_status(self : RelayReply) -> Int {
+  match self {
+    Matched => 101
+    Absent => 404
+    Forbidden => 403
+    Conflict => 409
+    Limited => 429
+  }
+}
+
+pub enum RelayEvent {
+  /// ip is the canonical source IPv4 or IPv6 address, without port.
+  Open(Int, Bytes, MeetRequest)
+  Received(Int, Bytes)
+  Written(Int, Int)
+  Pong(Int)
+  Closed(Int)
+  Timer
+}
+
+pub enum RelayAction {
+  /// Upgrade a waiting WebSocket immediately. TCP waits for Matched.
+  /// Waiting `r=l` clients send `meet_keepalive_byte` (`0x00`) within `meet_listen_idle_ms` (120 s, recommended 45 s).
+  Listening(Int)
+  /// On `RelayReply::Matched`, both TCP and WebSocket hosts send `meet_ready_byte` (`0x01`)
+  /// to each endpoint before switching to transparent byte forwarding.
+  Reply(Int, RelayReply)
+  /// Stop reading at zero. A reader may consume no more than the available credit.
+  ReadLimit(Int, Int)
+  /// Append to the destination ring. Report positive writes using Written.
+  Forward(Int, Bytes)
+  Keepalive(Int)
+  Rotate(Int)
+  Close(Int)
+}
+
+struct Listener {
+  conn : Int
+  ip : String
+  mut activity : Int64
+  mut pinged : Bool
+}
+
+struct DialQuota {
+  times : Array[Int64]
+}
+
+struct Splice {
+  slot : String
+  left : Int
+  right : Int
+  mut from_left : Int
+  mut from_right : Int
+  mut received : Int64
+  mut activity : Int64
+}
+
+pub struct RelayLimits {
+  max_streams : Int
+  max_dials_per_ip_per_min : Int
+}
+
+pub fn RelayLimits::default() -> RelayLimits {
+  RelayLimits::{max_streams: meet_max_streams, max_dials_per_ip_per_min: 60}
+}
+
+pub struct RelayCore {
+  priv limits : RelayLimits
+  priv active : Map[String, Int]
+  priv key : Option[Bytes]
+  priv listeners : Map[String, Listener]
+  priv slots : Map[Int, String]
+  priv pairs : Map[Int, Splice]
+  priv quota : Map[String, DialQuota]
+  priv mut last_time : Int64
+}
+
+///| A missing access key enables public slots.
+pub fn RelayCore::new(access_key : Option[Bytes]) -> Result[RelayCore, SeepError] {
+  RelayCore::with_limits(access_key, RelayLimits::default())
+}
+
+pub fn RelayCore::with_limits(access_key : Option[Bytes], limits : RelayLimits) -> Result[RelayCore, SeepError] {
+  if access_key is Some(key) && key.length() == 0 { return Err(SeepError::Authentication) }
+  if limits.max_streams <= 0 || limits.max_dials_per_ip_per_min <= 0 { return Err(SeepError::Limit) }
+  let key = match access_key {
+    Some(value) => Some(owned(value))
+    None => None
+  }
+  Ok(RelayCore::{
+    key, limits, active: Map::new(), listeners: Map::new(), slots: Map::new(), pairs: Map::new(), quota: Map::new(), last_time: 0L,
+  })
+}
+
+fn relay_reject(id : Int, reply : RelayReply) -> Array[RelayAction] {
+  [RelayAction::Reply(id, reply), RelayAction::Close(id)]
+}
+
+fn RelayCore::allow_dial(self : RelayCore, address : String, now : Int64) -> Bool {
+  let retained : Array[Int64] = []
+  if self.quota.get(address) is Some(quota) {
+    for t in quota.times {
+      if now - t < meet_idle_ms { retained.push(t) }
+    }
+  } else if self.quota.length() >= meet_rate_table_limit {
+    for existing in self.quota.keys() {
+      if self.quota.get(existing) is Some(item) && now - item.times[item.times.length() - 1] >= meet_idle_ms {
+        self.quota.remove(existing)
+      }
+    }
+    if self.quota.length() >= meet_rate_table_limit { return false }
+  }
+  if retained.length() >= self.limits.max_dials_per_ip_per_min { return false }
+  retained.push(now)
+  self.quota.set(address, DialQuota::{times: retained})
+  true
+}
+
+fn RelayCore::authenticated(self : RelayCore, request : MeetRequest) -> Bool {
+  match self.key {
+    None => request.mac is None || request.mac is Some(mac) && mac.length() == 16
+    Some(key) => match request.mac {
+      Some(mac) => mac.length() == 16 && crypto::ct_eq_slices(mac, 0, meet_access_mac(key, request.slot), 0, 16)
+      None => false
+    }
+  }
+}
+
+fn RelayCore::open(self : RelayCore, id : Int, ip : Bytes, request : MeetRequest, now : Int64) -> Array[RelayAction] {
+  if self.slots.get(id).is_some() || self.pairs.get(id).is_some() {
+    return [RelayAction::Reply(id, RelayReply::Conflict)]
+  }
+  if (ip.length() != 4 && ip.length() != 16) || request.slot.length() != 32 || !self.authenticated(request) {
+    return relay_reject(id, RelayReply::Forbidden)
+  }
+  let address = base64::hex_encode(ip)
+  let slot = base64::hex_encode(request.slot)
+  let existing = self.listeners.get(slot)
+  let streams = self.listeners.length() + self.pairs.length()
+  match request.role {
+    Listen => {
+      let mut count = 0
+      for other in self.listeners.keys() {
+        if other != slot && self.listeners.get(other) is Some(listener) && listener.ip == address {
+          count = count + 1
+        }
+      }
+      if count >= 8 || streams >= self.limits.max_streams && existing.is_none() { return relay_reject(id, RelayReply::Limited) }
+      let actions = match existing {
+        Some(old) => {
+          self.slots.remove(old.conn)
+          [RelayAction::Close(old.conn)]
+        }
+        None => []
+      }
+      self.listeners.set(slot, Listener::{conn: id, ip: address, activity: now, pinged: false})
+      self.slots.set(id, slot)
+      actions.push(RelayAction::Listening(id))
+      actions
+    }
+    Dial => {
+      if !self.allow_dial(address, now) { return relay_reject(id, RelayReply::Limited) }
+      guard existing is Some(listener) else {
+        let reply = if self.active.get(slot).is_some() { RelayReply::Conflict } else { RelayReply::Absent }
+        return relay_reject(id, reply)
+      }
+      if streams >= self.limits.max_streams { return relay_reject(id, RelayReply::Limited) }
+      self.listeners.remove(slot)
+      self.slots.remove(listener.conn)
+      let pair = Splice::{slot, left: listener.conn, right: id, from_left: 0, from_right: 0, received: 0L, activity: now}
+      let count = match self.active.get(slot) { Some(n) => n; None => 0 }
+      self.active.set(slot, count + 1)
+      self.pairs.set(id, pair)
+      self.pairs.set(listener.conn, pair)
+      [
+        RelayAction::Reply(listener.conn, RelayReply::Matched),
+        RelayAction::Reply(id, RelayReply::Matched),
+        RelayAction::ReadLimit(listener.conn, meet_buffer_bytes),
+        RelayAction::ReadLimit(id, meet_buffer_bytes),
+      ]
+    }
+  }
+}
+
+fn RelayCore::close(self : RelayCore, id : Int) -> Array[RelayAction] {
+  if self.slots.get(id) is Some(slot) {
+    self.listeners.remove(slot)
+    self.slots.remove(id)
+    return [RelayAction::Close(id)]
+  }
+  if self.pairs.get(id) is Some(pair) {
+    self.pairs.remove(pair.left)
+    self.pairs.remove(pair.right)
+    if self.active.get(pair.slot) is Some(count) {
+      if count == 1 { self.active.remove(pair.slot) } else { self.active.set(pair.slot, count - 1) }
+    }
+    return [RelayAction::Close(pair.left), RelayAction::Close(pair.right)]
+  }
+  []
+}
+
+fn min_limit(buffer : Int, total : Int64) -> Int {
+  if total < buffer.to_int64() { total.to_int() } else { buffer }
+}
+
+fn Splice::credit(self : Splice, id : Int) -> Int {
+  let queued = if id == self.left { self.from_left } else { self.from_right }
+  min_limit(meet_buffer_bytes - queued, meet_max_bytes - self.received)
+}
+
+fn RelayCore::received(self : RelayCore, id : Int, data : Bytes, now : Int64) -> Array[RelayAction] {
+  if self.slots.get(id) is Some(slot) && self.listeners.get(slot) is Some(listener) {
+    if data.length() == 1 && data[0] == meet_keepalive_byte {
+      listener.activity = now
+      listener.pinged = false
+    }
+    return []
+  }
+  guard self.pairs.get(id) is Some(pair) else { return [] }
+  let size = data.length()
+  if size <= 0 || size > pair.credit(id) { return self.close(id) }
+  let from_left = id == pair.left
+  if from_left {
+    pair.from_left = pair.from_left + size
+  } else {
+    pair.from_right = pair.from_right + size
+  }
+  let rotate = pair.received < meet_rotate_bytes && pair.received + size.to_int64() >= meet_rotate_bytes
+  pair.received = pair.received + size.to_int64()
+  pair.activity = now
+  let peer = if from_left { pair.right } else { pair.left }
+  let actions = [
+    RelayAction::Forward(peer, owned(data)),
+    RelayAction::ReadLimit(id, pair.credit(id)),
+  ]
+  if pair.received > meet_max_bytes - meet_buffer_bytes.to_int64() {
+    actions.push(RelayAction::ReadLimit(peer, pair.credit(peer)))
+  }
+  if rotate {
+    actions.push(RelayAction::Rotate(id))
+    actions.push(RelayAction::Rotate(peer))
+  }
+  actions
+}
+
+fn RelayCore::written(self : RelayCore, id : Int, size : Int, now : Int64) -> Array[RelayAction] {
+  guard self.pairs.get(id) is Some(pair) else { return [] }
+  let to_left = id == pair.left
+  let outstanding = if to_left { pair.from_right } else { pair.from_left }
+  if size <= 0 || size > outstanding { return self.close(id) }
+  if to_left {
+    pair.from_right = outstanding - size
+  } else {
+    pair.from_left = outstanding - size
+  }
+  pair.activity = now
+  if pair.received == meet_max_bytes && pair.from_left == 0 && pair.from_right == 0 {
+    return self.close(id)
+  }
+  let source = if to_left { pair.right } else { pair.left }
+  [RelayAction::ReadLimit(source, pair.credit(source))]
+}
+
+fn RelayCore::expire(self : RelayCore, now : Int64) -> Array[RelayAction] {
+  let actions : Array[RelayAction] = []
+  for conn in self.slots.keys() {
+    if self.slots.get(conn) is Some(slot) && self.listeners.get(slot) is Some(listener) {
+      let elapsed = now - listener.activity
+      if elapsed >= meet_listen_idle_ms {
+        for action in self.close(conn) { actions.push(action) }
+      } else if elapsed >= meet_keepalive_ms && !listener.pinged {
+        listener.pinged = true
+        actions.push(RelayAction::Keepalive(conn))
+      }
+    }
+  }
+  for conn in self.pairs.keys() {
+    if self.pairs.get(conn) is Some(pair) && now - pair.activity >= meet_idle_ms {
+      for action in self.close(conn) { actions.push(action) }
+    }
+  }
+  actions
+}
+
+pub fn RelayCore::step(self : RelayCore, event : RelayEvent, now_ms : Int64) -> Array[RelayAction] {
+  if now_ms < self.last_time { return [] }
+  self.last_time = now_ms
+  let actions = self.expire(now_ms)
+  let next = match event {
+    Open(id, ip, request) => self.open(id, ip, request, now_ms)
+    Received(id, data) => self.received(id, data, now_ms)
+    Written(id, count) => self.written(id, count, now_ms)
+    Closed(id) => self.close(id)
+    Pong(id) => {
+      if self.slots.get(id) is Some(slot) && self.listeners.get(slot) is Some(listener) {
+        listener.activity = now_ms
+        listener.pinged = false
+      }
+      []
+    }
+    Timer => []
+  }
+  for action in next { actions.push(action) }
+  actions
+}
+
+pub fn RelayCore::next_deadline_ms(self : RelayCore) -> Option[Int64] {
+  let mut deadline : Option[Int64] = None
+  for slot in self.listeners.keys() {
+    if self.listeners.get(slot) is Some(listener) {
+      let interval = if listener.pinged { meet_listen_idle_ms } else { meet_keepalive_ms }
+      let candidate = deadline_after(listener.activity, interval)
+      if deadline is None || deadline is Some(existing) && candidate < existing { deadline = Some(candidate) }
+    }
+  }
+  for conn in self.pairs.keys() {
+    if self.pairs.get(conn) is Some(pair) {
+      let candidate = deadline_after(pair.activity, meet_idle_ms)
+      if deadline is None || deadline is Some(existing) && candidate < existing { deadline = Some(candidate) }
+    }
+  }
+  deadline
+}

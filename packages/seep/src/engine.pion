@@ -1,0 +1,561 @@
+import "base64"
+import "crypto"
+import "dstate_sync"
+import "tls13"
+
+pub let swarm_window : Int = 6
+let swarm_retry_ms : Int64 = 1500L
+pub let swarm_credit_bytes : Int = 16 * 1048576
+let sync_idle_ms : Int64 = 10000L
+let candidate_timeout_ms : Int64 = 3000L
+let fallback_delay_ms : Int64 = 350L
+
+pub enum Progress {
+  Ready(Int)
+  WouldBlock
+  Eof
+}
+
+///| The transport port. Ready reports 1..buffer.length() bytes. Write effects are
+///| queued in order by the host, which retains the unsent suffix across WouldBlock.
+pub trait ByteStream {
+  read(self : Self, mut buffer : Bytes) -> Progress
+  write(self : Self, buffer : Bytes) -> Progress
+  close(self : Self) -> Unit
+}
+
+///| The other ports are dialing/listening, monotonic clock, CSPRNG, blind storage and
+///| local durability. All input enters through events and all side effects through outputs.
+pub struct ConnectionEntropy {
+  random : Bytes
+  client_seed : Bytes
+  kem_randomness : Bytes
+  signing_randomness : Bytes
+}
+
+pub enum SeepEvent {
+  Dialed(Int, Bytes, ConnectionEntropy)
+  Accepted(Int, ConnectionEntropy)
+  BytesReceived(Int, Bytes)
+  StreamClosed(Int)
+  RegisterBlob(dstate_sync::BlobManifest, Bytes, Bool)
+  RestorePartial(ChunkRequest, Bytes)
+  LocalDelta(dstate_sync::DeltaBatch)
+  DurableAck(Int, Bool)
+  ChunkRead(Int, Bytes)
+  RequestManifest(Int, Bytes)
+  RosterChanged(SignedRoster, Bytes)
+  Timer
+}
+
+pub enum SeepEffect {
+  Write(Int, Bytes)
+  Close(Int)
+  FallbackDial(Bytes)
+  Authenticated(Int, Bytes)
+  PersistState(Int, dstate_sync::SyncStore)
+  PersistChunk(Int, ChunkRequest, Bytes)
+  PersistPartial(Int, ChunkRequest, Bytes)
+  ReadChunk(Int, ChunkRequest, Int)
+  PersistRoster(Int, SignedRoster)
+  RosterUpdated(Bytes)
+  Fault(Option[Int], SeepError)
+}
+
+enum SecureStream {
+  Client(tls13::TlsClient)
+  Server(tls13::TlsServer)
+}
+
+struct PeerConnection {
+  id : Int
+  tls : SecureStream
+  expected : Option[Bytes]
+  entropy : Bytes
+  decoder : FrameDecoder
+  mut fingerprint : Option[Bytes]
+  mut bound : Bool
+  mut opening : Bool
+  mut roster_request : Option[Int]
+  mut offer : Option[StateOffer]
+  mut attempted_delta : Option[Bytes]
+  mut outgoing_delta : Option[(Int, DeltaPager)]
+  mut last_activity : Int64
+  opened : Int64
+  mut fallback : Bool
+}
+
+struct StoredBlob {
+  manifest : dstate_sync::BlobManifest
+  bits : Bytes
+  originated : Bool
+  seeded : Map[Int, Bytes]
+  mut retry_at : Option[Int64]
+  mut unstriped : Bool
+}
+
+struct WantLease {
+  conn : Int
+  body : WantBody
+  mut staged : Bool
+}
+
+struct ServeRead {
+  conn : Int
+  wire_id : Int
+  chunk : ChunkRequest
+  size : Int
+}
+
+struct PieceBuffer {
+  data : Bytes
+  mut copied : Int
+}
+
+struct ManifestInbox {
+  pages : Map[Int, dstate_sync::CatalogManifest]
+  mut candidate : Option[dstate_sync::DeltaBatch]
+}
+
+enum StagedWork {
+  Local(dstate_sync::DeltaBatch)
+  Range(Int, dstate_sync::RangeDelta)
+  Delta(Int, dstate_sync::DeltaBatch, Bool)
+  Catalog(Int, dstate_sync::VerifiedManifest, dstate_sync::DeltaBatch)
+  RosterUpdate(Int, Bytes, Array[SignedRosterOp])
+  ChunkPart(Int, ChunkRequest, Bytes)
+  CompleteChunk(Int, ChunkRequest, Bytes)
+}
+
+enum PendingValue {
+  Store(dstate_sync::SyncStore)
+  StorePart(dstate_sync::SyncStore)
+  Roster(SignedRoster)
+  VerifiedChunk(ChunkRequest)
+  PartialChunk
+}
+
+struct DurabilityFence {
+  token : Int
+  lease_id : Option[Int]
+  value : PendingValue
+}
+
+pub struct SeepEngine {
+  priv domain : AppDomain
+  priv identity : DeviceIdentity
+  priv mut roster : SignedRoster
+  priv mut epoch_key : Bytes
+  priv mut epoch_id : Bytes
+  priv mut store : dstate_sync::SyncStore
+  priv mut summary_cache : Option[Bytes]
+  priv connections : Map[Int, PeerConnection]
+  priv winners : Map[String, Int]
+  priv blobs : Map[String, StoredBlob]
+  priv leases : Map[Int, WantLease]
+  priv buffers : Map[String, PieceBuffer]
+  priv reads : Map[Int, ServeRead]
+  priv manifests : Map[String, ManifestInbox]
+  priv mut queued : Array[StagedWork]
+  priv mut fence : Option[DurabilityFence]
+  priv mut next_id : Int
+  priv mut time : Int64
+}
+
+pub fn SeepEngine::new(
+  domain : AppDomain,
+  identity : DeviceIdentity,
+  roster : SignedRoster,
+  epoch_key : Bytes,
+  store : dstate_sync::SyncStore,
+) -> Result[SeepEngine, SeepError] {
+  guard epoch_key.length() == 32 && roster.domain.id == domain.id && !roster.is_forked() &&
+  roster.member(identity.card.fingerprint) is Some(member) && member.active else {
+    return Err(SeepError::Authentication)
+  }
+  Ok(SeepEngine::{
+    domain, identity, roster: roster.copy(), epoch_key: owned(epoch_key), epoch_id: roster.epoch_id(), store: store.clone(), summary_cache: None,
+    connections: Map::new(), winners: Map::new(), blobs: Map::new(), leases: Map::new(),
+    buffers: Map::new(), reads: Map::new(), manifests: Map::new(), queued: [], fence: None, next_id: 1, time: 0L,
+  })
+}
+
+pub fn SeepEngine::snapshot(self : SeepEngine) -> dstate_sync::SyncStore { self.store.clone() }
+
+pub fn SeepEngine::summary(self : SeepEngine) -> Bytes {
+  if self.summary_cache is Some(summary) { return owned(summary) }
+  let summary = state_summary(self.store, self.epoch_key, self.roster.tip(), self.epoch_id)
+  self.summary_cache = Some(summary)
+  owned(summary)
+}
+
+pub fn SeepEngine::bitfield(self : SeepEngine, digest : Bytes) -> Option[Bitfield] {
+  match self.blobs.get(base64::hex_encode(digest)) {
+    Some(blob) => Some(Bitfield::{digest: owned(digest), chunks: blob.manifest.chunks.length(), bits: owned(blob.bits)})
+    None => None
+  }
+}
+
+fn SeepEngine::allocate_id(self : SeepEngine) -> Result[Int, SeepError] {
+  if self.next_id == 2147483647 { return Err(SeepError::Limit) }
+  let id = self.next_id
+  self.next_id = id + 1
+  Ok(id)
+}
+
+fn SeepEngine::can_connect(self : SeepEngine) -> Bool {
+  self.can_authenticate() && !self.roster.needs_epoch() && self.roster.epoch_id() == self.epoch_id
+}
+
+fn SeepEngine::can_authenticate(self : SeepEngine) -> Bool {
+  !self.roster.is_forked() && self.roster.member(self.identity.card.fingerprint) is Some(member) && member.active
+}
+
+fn SeepEngine::open_stream(
+  self : SeepEngine,
+  id : Int,
+  expected : Option[Bytes],
+  entropy : ConnectionEntropy,
+  effects : Array[SeepEffect],
+) -> Result[Unit, SeepError] {
+  if !self.can_authenticate() || self.connections.get(id).is_some() { return Err(SeepError::State) }
+  let mut pending = 0
+  for stream in self.connections.keys() {
+    if self.connections.get(stream) is Some(conn) {
+      if conn.fingerprint is None || conn.fingerprint is Some(fp) && self.winners.get(base64::hex_encode(fp)) != Some(stream) {
+        pending = pending + 1
+      }
+    }
+  }
+  if pending >= 16 { return Err(SeepError::Limit) }
+  let tls = match expected {
+    Some(fingerprint) => {
+      guard self.roster.member(fingerprint) is Some(member) && member.active else { return Err(SeepError::Authentication) }
+      SecureStream::Client(new_tls_client(self.identity, Some(fingerprint), entropy)?)
+    }
+    None => SecureStream::Server(new_tls_server(self.identity, entropy)?)
+  }
+  let conn = PeerConnection::{
+    id, tls, expected, entropy: owned(entropy.signing_randomness), decoder: FrameDecoder::new(),
+    fingerprint: None, bound: false, opening: true, roster_request: None, offer: None, attempted_delta: None, outgoing_delta: None, last_activity: self.time, opened: self.time, fallback: false,
+  }
+  self.connections.set(id, conn)
+  if tls is Client(client) { self.tls_outputs(conn, client.start(), effects)? }
+  Ok(())
+}
+
+fn SeepEngine::tls_outputs(
+  self : SeepEngine,
+  conn : PeerConnection,
+  result : Result[Array[tls13::Output], tls13::TlsFailure],
+  effects : Array[SeepEffect],
+) -> Result[Unit, SeepError] {
+  guard result is Ok(outputs) else { return Err(SeepError::Authentication) }
+  for item in outputs {
+    match item {
+      Send(bytes) => effects.push(SeepEffect::Write(conn.id, bytes))
+      VerifyChain(request) => {
+        guard conn.tls is Server(server) else { return Err(SeepError::Authentication) }
+        if request.certificate_type != tls13::cert_type_raw_public_key || request.der_certs.length() != 1 {
+          return Err(SeepError::Authentication)
+        }
+        let fp = crypto::sha256(request.der_certs[0])
+        guard self.roster.member(fp) is Some(member) && member.active else { return Err(SeepError::Authentication) }
+        self.tls_outputs(conn, server.resume_verify(Ok(())), effects)?
+      }
+      SignClientVerify(request) => {
+        guard conn.tls is Client(client) && request.scheme == tls13::sig_ml_dsa_87 else {
+          return Err(SeepError::Authentication)
+        }
+        let signature = self.identity.sign(request.content, conn.entropy)?
+        let reply = tls13::ClientVerifySignature::{
+          generation: request.generation, credential_id: request.credential_id, scheme: request.scheme,
+          token: request.token, signature: Ok(signature),
+        }
+        self.tls_outputs(conn, client.resume_client_signature(reply), effects)?
+      }
+      Connected(info) => self.authenticate_stream(conn, info, effects)?
+      AppData(data) => {
+        if conn.fingerprint.is_none() { return Err(SeepError::Authentication) }
+        for message in conn.decoder.push(data)? { self.on_message(conn, message, effects)? }
+      }
+      PeerClosed => self.drop_stream(conn.id, effects)
+    }
+  }
+  Ok(())
+}
+
+fn SeepEngine::authenticate_stream(
+  self : SeepEngine,
+  conn : PeerConnection,
+  info : tls13::HandshakeInfo,
+  effects : Array[SeepEffect],
+) -> Result[Unit, SeepError] {
+  if info.alpn != Some(seep_alpn) || info.group != tls13::group_mlkem1024 ||
+  info.cipher_suite != tls13::suite_aes_256_gcm_sha384 ||
+  info.peer_certificate_type != tls13::cert_type_raw_public_key || info.peer_certificates.length() != 1 {
+    return Err(SeepError::Authentication)
+  }
+  let fp = crypto::sha256(info.peer_certificates[0])
+  guard self.roster.member(fp) is Some(member) && member.active && fp != self.identity.card.fingerprint else {
+    return Err(SeepError::Authentication)
+  }
+  conn.fingerprint = Some(fp)
+  if conn.tls is Server(_) { return self.send_stream_proof(conn, effects) }
+  Ok(())
+}
+
+fn SeepEngine::send_stream_proof(self : SeepEngine, conn : PeerConnection, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
+  let tip = self.roster.tip()
+  let proof = self.channel_proof(conn, self.identity.card.fingerprint, tip)?
+  self.send(conn, WireMessage::OfferProof(tip, self.epoch_id, proof), effects)
+}
+
+fn SeepEngine::channel_proof(self : SeepEngine, conn : PeerConnection, sender : Bytes, tip : Bytes) -> Result[Bytes, SeepError] {
+  let ekm = self.tls_exporter(conn.id)?
+  let proof = crypto::hmac_sha384(self.epoch_key, "offer-proof".to_bytes().concat(sender).concat(tip).concat(ekm))
+  Ok(proof.slice(0, 32))
+}
+
+fn SeepEngine::select_stream(self : SeepEngine, conn : PeerConnection, fp : Bytes, effects : Array[SeepEffect]) -> Bool {
+  let key = base64::hex_encode(fp)
+  let prefer_client = compare_id(self.identity.card.fingerprint, fp) < 0
+  let is_client = conn.tls is Client(_)
+  if self.winners.get(key) is Some(id) && self.connections.get(id) is Some(previous) && id != conn.id {
+    let previous_is_client = previous.tls is Client(_)
+    if previous_is_client == is_client || previous_is_client == prefer_client {
+      self.drop_stream(conn.id, effects)
+      return false
+    }
+    self.drop_stream(id, effects)
+  } else if self.winners.get(key).is_none() && self.winners.length() >= 32 {
+    self.drop_stream(conn.id, effects)
+    return false
+  }
+  self.winners.set(key, conn.id)
+  for id in self.connections.keys() {
+    if id != conn.id && self.connections.get(id) is Some(other) &&
+    (other.fingerprint == Some(fp) || other.expected == Some(fp)) &&
+    ((other.tls is Client(_)) == is_client || is_client == prefer_client) {
+      self.drop_stream(id, effects)
+    }
+  }
+  true
+}
+
+fn SeepEngine::bind_stream(
+  self : SeepEngine, conn : PeerConnection, tip : Bytes, epoch : Bytes, proof : Bytes,
+  effects : Array[SeepEffect],
+) -> Result[Unit, SeepError] {
+  guard conn.fingerprint is Some(fp) && !conn.bound else { return Err(SeepError::Authentication) }
+  if epoch != self.epoch_id {
+    if !self.select_stream(conn, fp, effects) { return Ok(()) }
+    if conn.tls is Client(_) { self.send_stream_proof(conn, effects)? }
+    return self.request_roster(conn, tip, effects)
+  }
+  if !crypto::ct_eq_slices(self.channel_proof(conn, fp, tip)?, 0, proof, 0, 32) {
+    return Err(SeepError::Authentication)
+  }
+  if !self.select_stream(conn, fp, effects) { return Ok(()) }
+  if conn.tls is Client(_) { self.send_stream_proof(conn, effects)? }
+  if !self.can_connect() { return self.request_roster(conn, tip, effects) }
+  conn.bound = true
+  effects.push(SeepEffect::Authenticated(conn.id, owned(fp)))
+  if tip != self.roster.tip() {
+    self.request_roster(conn, tip, effects)
+  } else {
+    self.send_offer(conn, [], effects)
+  }
+}
+
+pub fn SeepEngine::tls_exporter(self : SeepEngine, id : Int) -> Result[Bytes, SeepError] {
+  guard self.connections.get(id) is Some(conn) && conn.fingerprint.is_some() else { return Err(SeepError::State) }
+  let label = self.domain.exporter_label()
+  let context = Some(self.roster.group.concat(self.epoch_id))
+  let result = match conn.tls {
+    Client(client) => client.export_keying_material(label, context, 32)
+    Server(server) => server.export_keying_material(label, context, 32)
+  }
+  match result {
+    Ok(value) => Ok(value)
+    Err(_) => Err(SeepError::Authentication)
+  }
+}
+
+fn SeepEngine::send(self : SeepEngine, conn : PeerConnection, message : WireMessage, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
+  let roster_frame = message is Want(_, Roster(_)) || message is Data(_, RosterSuffix(_, _))
+  if conn.fingerprint.is_none() || !conn.bound && !roster_frame && !(message is OfferProof(_, _, _)) { return Err(SeepError::Authentication) }
+  for frame in message.frames()? {
+    let encrypted = match conn.tls {
+      Client(client) => client.write(frame)
+      Server(server) => server.write(frame)
+    }
+    guard encrypted is Ok(bytes) else { return Err(SeepError::Authentication) }
+    effects.push(SeepEffect::Write(conn.id, bytes))
+  }
+  conn.last_activity = self.time
+  Ok(())
+}
+
+fn SeepEngine::drop_stream(self : SeepEngine, id : Int, effects : Array[SeepEffect]) -> Unit {
+  guard self.connections.get(id) is Some(conn) else { return }
+  if conn.fingerprint is Some(peer) {
+    let key = base64::hex_encode(peer)
+    if self.winners.get(key) == Some(id) { self.winners.remove(key) }
+  }
+  self.discard_queued(id)
+  self.connections.remove(id)
+  for token in self.leases.keys() {
+    if self.leases.get(token) is Some(lease) && lease.conn == id && !lease.staged {
+      self.release_lease(token, false)
+    }
+  }
+  for token in self.reads.keys() {
+    if self.reads.get(token) is Some(job) && job.conn == id { self.reads.remove(token) }
+  }
+  if conn.fingerprint is Some(peer) {
+    let prefix = base64::hex_encode(peer) + "/"
+    for key in self.manifests.keys() {
+      if key.starts_with(prefix) { self.manifests.remove(key) }
+    }
+  }
+  let _ = self.refresh_swarm()
+  effects.push(SeepEffect::Close(id))
+}
+
+fn deadline_after(now : Int64, interval : Int64) -> Int64 {
+  if now > 9223372036854775807L - interval { 9223372036854775807L } else { now + interval }
+}
+
+pub fn SeepEngine::next_deadline_ms(self : SeepEngine) -> Option[Int64] {
+  let mut nearest : Option[Int64] = None
+  for id in self.connections.keys() {
+    if self.connections.get(id) is Some(conn) {
+      let deadline = if conn.fingerprint.is_some() {
+        deadline_after(conn.last_activity, sync_idle_ms)
+      } else if conn.expected.is_some() && !conn.fallback {
+        deadline_after(conn.opened, fallback_delay_ms)
+      } else {
+        deadline_after(conn.opened, candidate_timeout_ms)
+      }
+      match nearest {
+        None => nearest = Some(deadline)
+        Some(old) => if deadline < old { nearest = Some(deadline) }
+      }
+    }
+  }
+  for key in self.blobs.keys() {
+    if self.blobs.get(key) is Some(blob) && blob.retry_at is Some(deadline) {
+      if nearest is None || nearest is Some(old) && deadline < old { nearest = Some(deadline) }
+    }
+  }
+  nearest
+}
+
+fn SeepEngine::tick(self : SeepEngine, effects : Array[SeepEffect]) -> Unit {
+  for id in self.connections.keys() {
+    if self.connections.get(id) is Some(conn) {
+      if conn.fingerprint.is_some() {
+        if self.time - conn.last_activity >= sync_idle_ms { self.drop_stream(id, effects) }
+      } else if self.time - conn.opened >= candidate_timeout_ms {
+        self.drop_stream(id, effects)
+      } else if conn.expected is Some(peer) && !conn.fallback && self.time - conn.opened >= fallback_delay_ms {
+        conn.fallback = true
+        effects.push(SeepEffect::FallbackDial(owned(peer)))
+      }
+    }
+  }
+}
+
+pub fn SeepEngine::step(self : SeepEngine, event : SeepEvent, now_ms : Int64) -> Array[SeepEffect] {
+  let effects : Array[SeepEffect] = []
+  if now_ms < self.time { return [SeepEffect::Fault(None, SeepError::State)] }
+  self.time = now_ms
+  if self.handle(event, effects) is Err(err) { effects.push(SeepEffect::Fault(None, err)) }
+  self.start_persistence(effects)
+  self.schedule(effects)
+  effects
+}
+
+fn SeepEngine::handle(self : SeepEngine, event : SeepEvent, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
+  match event {
+    Dialed(id, peer, entropy) => self.open_stream(id, Some(owned(peer)), entropy, effects)?
+    Accepted(id, entropy) => self.open_stream(id, None, entropy, effects)?
+    BytesReceived(id, bytes) => {
+      if self.connections.get(id) is Some(conn) {
+        conn.last_activity = self.time
+        if bytes.length() > max_frame_bytes {
+          self.drop_stream(id, effects)
+          return Err(SeepError::Limit)
+        }
+        let offset = if conn.opening { first_tls_offset(bytes) } else { 0 }
+        if offset == bytes.length() { return Ok(()) }
+        conn.opening = false
+        let data = if offset == 0 { bytes } else { bytes.slice(offset, bytes.length()) }
+        let result = match conn.tls {
+          Client(client) => client.feed(data)
+          Server(server) => server.feed(data)
+        }
+        if self.tls_outputs(conn, result, effects) is Err(err) {
+          self.drop_stream(id, effects)
+          effects.push(SeepEffect::Fault(Some(id), err))
+        }
+      }
+    }
+    StreamClosed(id) => self.drop_stream(id, effects)
+    RegisterBlob(manifest, bits, originated) => {
+      self.register_blob(manifest, bits, originated)?
+      let _ = self.refresh_swarm()
+      self.broadcast(effects)
+    }
+    RestorePartial(chunk, partial) => self.restore_partial(chunk, partial)?
+    LocalDelta(batch) => {
+      guard self.roster.member(self.identity.card.fingerprint) is Some(member) && member.active && member.role is ReadWrite &&
+      self.can_connect() else { return Err(SeepError::Authentication) }
+      validate_delta_records(batch)?
+      self.enqueue(StagedWork::Local(batch))?
+    }
+    DurableAck(token, success) => self.durable_ack(token, success, effects)?
+    ChunkRead(token, bytes) => self.chunk_read(token, bytes, effects)?
+    RequestManifest(id, root) => {
+      guard self.connections.get(id) is Some(conn) && self.peer_can_write(conn) && root.length() == 32 else {
+        return Err(SeepError::State)
+      }
+      self.lease(conn, WantBody::Manifest(owned(root)), effects)?
+    }
+    RosterChanged(roster, epoch_key) => {
+      if epoch_key.length() != 32 || roster.domain.id != self.domain.id || roster.group != self.roster.group ||
+      self.roster.is_forked() || !roster.contains_tip(self.roster) {
+        return Err(SeepError::Authentication)
+      }
+      self.roster = roster.copy()
+      self.summary_cache = None
+      self.epoch_key = owned(epoch_key)
+      self.epoch_id = roster.epoch_id()
+      for id in self.connections.keys() { self.drop_stream(id, effects) }
+    }
+    Timer => {
+      self.tick(effects)
+      if self.refresh_swarm() { self.broadcast(effects) }
+    }
+  }
+  Ok(())
+}
+
+pub fn SeepEngine::is_synchronized(self : SeepEngine, stream : Int) -> Bool {
+  self.connections.get(stream) is Some(conn) && conn.bound && conn.offer is Some(offer) &&
+  offer.epoch_id == self.epoch_id && offer.roster_tip == self.roster.tip() && offer.summary == self.summary()
+}
+
+pub struct SessionTicketScope {
+  group_id : Bytes
+  epoch_id : Bytes
+}
+
+pub fn SeepEngine::session_ticket_scope(self : SeepEngine) -> SessionTicketScope {
+  SessionTicketScope::{group_id: self.roster.group_id(), epoch_id: owned(self.epoch_id)}
+}
+
+pub fn SeepEngine::accepts_ticket_scope(self : SeepEngine, ticket : SessionTicketScope) -> Bool {
+  self.can_connect() && ticket.group_id == self.roster.group && ticket.epoch_id == self.epoch_id
+}

@@ -1,0 +1,735 @@
+import "base64"
+import "crypto"
+import "dstate_sync"
+
+pub let blind_list_limit : Int = 256
+pub let blob_pack_max_bytes : Int = 4194304
+
+pub struct BlindPage {
+  names : Array[String]
+  next : Option[String]
+}
+
+pub enum BlindCreate {
+  Created
+  Exists
+}
+
+pub trait BlindStore {
+  list(self : Self, prefix : String, cursor : Option[String], limit : Int) -> Result[BlindPage, SeepError]
+  get(self : Self, name : String) -> Result[Option[Bytes], SeepError]
+  create(self : Self, name : String, data : Bytes) -> Result[BlindCreate, SeepError]
+  delete(self : Self, name : String) -> Result[Unit, SeepError]
+}
+
+pub enum BlindEffect {
+  List(String, Option[String], Int)
+  Get(String)
+  Create(String, Bytes)
+  Delete(String)
+  NeedBlob(Bytes)
+  NeedPack(Bytes, Int)
+  Changed
+  Fault(SeepError)
+}
+
+pub struct BlindKeys {
+  priv domain : AppDomain
+  priv epoch : Bytes
+  priv key : Bytes
+  priv storage_generation : Int64
+  priv prefix : String
+}
+
+pub fn BlindKeys::new(domain : AppDomain, epoch_id : Bytes, epoch_key : Bytes) -> Result[BlindKeys, SeepError] {
+  if epoch_id.length() != 32 || epoch_key.length() != 32 { return Err(SeepError::Authentication) }
+  let keys = BlindKeys::{domain, epoch: owned(epoch_id), key: owned(epoch_key), storage_generation: 1L, prefix: ""}
+  keys.at_generation(1L)
+}
+
+fn BlindKeys::tag(self : BlindKeys, label : String, value : Bytes) -> String {
+  let context = self.domain.id.concat(label.to_bytes()).concat(self.epoch).concat(value)
+  base64::hex_encode(crypto::hmac_sha384(self.key, context).slice(0, 32))
+}
+
+pub fn BlindKeys::at_generation(self : BlindKeys, generation : Int64) -> Result[BlindKeys, SeepError] {
+  Ok(BlindKeys::{..self, storage_generation: generation, prefix: self.generation_root(generation)?})
+}
+
+pub fn BlindKeys::storage_generation(self : BlindKeys) -> Int64 { self.storage_generation }
+
+pub fn BlindKeys::roster_dir(self : BlindKeys) -> String { self.prefix + "r/" }
+
+pub fn BlindKeys::roster_path(self : BlindKeys, op_hash : Bytes) -> String {
+  self.roster_dir() + self.tag("roster-object", op_hash)
+}
+
+///| Publish a change under the preceding epoch so an offline member can discover
+///| and verify the change before it has the next epoch key.
+pub fn BlindKeys::seal_roster_operation(
+  self : BlindKeys, operation : SignedRosterOp, nonce : Bytes,
+) -> Result[BlindObject, SeepError] {
+  let name = self.roster_path(operation.id)
+  Ok(BlindObject::{name, bytes: self.seal_object(name, nonce, operation.encode())?})
+}
+
+pub fn BlindKeys::open_roster_operation(
+  self : BlindKeys, name : String, content : Bytes,
+) -> Result[SignedRosterOp, SeepError] {
+  let op = SignedRosterOp::decode(self.open_object(name, content)?)?
+  if name != self.roster_path(op.id) { return Err(SeepError::Authentication) }
+  Ok(op)
+}
+
+pub fn BlindKeys::writer_dir(self : BlindKeys, fingerprint : Bytes) -> String {
+  self.prefix + "w/" + self.tag("writer-object", fingerprint) + "/"
+}
+
+pub fn BlindKeys::segment_path(self : BlindKeys, fingerprint : Bytes, generation : Int64, sequence : Int64) -> Result[String, SeepError] {
+  if fingerprint.length() != 32 || generation <= 0L || sequence <= 0L { return Err(SeepError::InvalidFrame) }
+  Ok(self.writer_generation_dir(fingerprint, generation)? + fixed_decimal(sequence))
+}
+
+pub fn BlindKeys::writer_generation_dir(self : BlindKeys, fingerprint : Bytes, generation : Int64) -> Result[String, SeepError] {
+  if fingerprint.length() != 32 || generation <= 0L { return Err(SeepError::InvalidFrame) }
+  Ok(self.writer_dir(fingerprint) + fixed_decimal(generation) + "/")
+}
+
+fn fixed_decimal(value : Int64) -> String {
+  let text = value.to_string()
+  "0000000000000000000".slice(0, 19 - text.length()) + text
+}
+
+fn BlindKeys::blob_tag(self : BlindKeys, digest : Bytes) -> String {
+  self.tag("blob-object", digest)
+}
+
+pub fn BlindKeys::blob_dir(self : BlindKeys, digest : Bytes) -> String {
+  let tag = self.blob_tag(digest)
+  self.prefix + "b/" + tag.slice(0, 2) + "/" + tag + "/"
+}
+
+pub fn BlindKeys::blob_manifest_path(self : BlindKeys, digest : Bytes) -> String {
+  self.blob_dir(digest) + "m"
+}
+
+pub fn BlindKeys::blob_pack_path(self : BlindKeys, digest : Bytes, index : Int) -> Result[String, SeepError] {
+  if digest.length() != 32 || index < 0 { return Err(SeepError::InvalidFrame) }
+  Ok(self.blob_dir(digest) + "pack/" + index.to_string())
+}
+
+pub fn BlindKeys::blob_key(self : BlindKeys, digest : Bytes) -> Result[Bytes, SeepError] {
+  if digest.length() != 32 { return Err(SeepError::InvalidFrame) }
+  Ok(self.domain.derive(self.key, "blob-enc".to_bytes(), digest, 32))
+}
+
+pub struct BlindPack {
+  priv payload : Bytes
+  priv tags : Array[Bytes]
+  priv reference : dstate_sync::BlobRef
+  priv scope_id : String
+  priv index : Int
+}
+
+pub fn BlindPack::length(self : BlindPack) -> Int { self.payload.length() }
+
+fn pack_first(manifest : dstate_sync::BlobManifest, pack : Int) -> Result[Int, SeepError] {
+  if manifest.chunk_size != chunk_size || pack < 0 || pack >= blob_pack_count(manifest.chunks.length()) {
+    return Err(SeepError::InvalidFrame)
+  }
+  Ok(pack * pack_chunks)
+}
+
+fn blob_aad(keys : BlindKeys, manifest : dstate_sync::BlobManifest, index : Int) -> Result[Bytes, SeepError] {
+  let out = Writer::new(168)
+  out.raw(keys.domain.id)
+  out.raw(keys.epoch)
+  encode_fixed(out, manifest.digest, 32)?
+  out.i64(manifest.total_bytes)
+  out.i32(index)
+  encode_fixed(out, manifest.chunks[index], 32)?
+  out.finish()
+}
+
+fn blob_nonce(key : Bytes, aad : Bytes) -> Bytes {
+  crypto::hmac_sha384(key, "blob-nonce".to_bytes().concat(aad)).slice(0, 12)
+}
+
+///| Authentication tags are stored alongside chunk hashes in the manifest, leaving the
+///| immutable pack body at exactly the plaintext size.
+pub fn BlindKeys::seal_pack(
+  self : BlindKeys, manifest : dstate_sync::BlobManifest, pack : Int, chunks : Array[Bytes],
+) -> Result[BlindPack, SeepError] {
+  let first = pack_first(manifest, pack)?
+  let (count, size) = pack_shape(manifest, first)?
+  if chunks.length() != count { return Err(SeepError::InvalidFrame) }
+  let mut payload = Bytes::new(size)
+  let mut offset = 0
+  for i, chunk in chunks {
+    if chunk.length() != pack_chunk_bytes(manifest, first + i) { return Err(SeepError::InvalidFrame) }
+    chunk.blit_to(payload, 0, offset, chunk.length())
+    offset = offset + chunk.length()
+  }
+  self.seal_pack_buffer(manifest, pack, mut payload)
+}
+
+fn pack_chunk_bytes(manifest : dstate_sync::BlobManifest, index : Int) -> Int {
+  let left = manifest.total_bytes - index.to_int64() * chunk_size.to_int64()
+  if left > chunk_size.to_int64() { chunk_size } else if left > 0L { left.to_int() } else { 0 }
+}
+
+fn pack_shape(manifest : dstate_sync::BlobManifest, first : Int) -> Result[(Int, Int), SeepError] {
+  let available = manifest.chunks.length() - first
+  let count = if available < pack_chunks { available } else { pack_chunks }
+  let tail = pack_chunk_bytes(manifest, first + count - 1)
+  if count <= 0 || tail == 0 { return Err(SeepError::InvalidFrame) }
+  Ok((count, (count - 1) * chunk_size + tail))
+}
+
+// The existing AEAD interface writes a tag after each chunk. Save the nearby
+// bytes while sealing, using space before the chunk when the pack ends there.
+fn seal_pack_chunk(
+  cipher : crypto::Aes256GcmKey, mut payload : Bytes, offset : Int, length : Int, nonce : Bytes, aad : Bytes,
+) -> Result[Bytes, SeepError] {
+  let end = offset + length
+  if payload.length() - end >= 16 {
+    let saved = payload.slice(end, end + 16)
+    guard cipher.seal_in_place(mut payload, offset, length, nonce, aad) is Ok(_) else { return Err(SeepError::Authentication) }
+    let tag = payload.slice(end, end + 16)
+    saved.blit_to(payload, 0, end, 16)
+    return Ok(tag)
+  }
+  if offset == 0 {
+    // The first chunk has fewer than 16 trailing bytes in this pack.
+    let mut scratch = Bytes::new(length + 16)
+    payload.blit_to(scratch, 0, 0, length)
+    guard cipher.seal_in_place(mut scratch, 0, length, nonce, aad) is Ok(_) else { return Err(SeepError::Authentication) }
+    scratch.blit_to(payload, 0, 0, length)
+    return Ok(scratch.slice(length, length + 16))
+  }
+  let start = offset - 16
+  let saved = payload.slice(start, offset)
+  payload.blit_to(payload, offset, start, length)
+  guard cipher.seal_in_place(mut payload, start, length, nonce, aad) is Ok(_) else { return Err(SeepError::Authentication) }
+  let tag = payload.slice(end - 16, end)
+  payload.blit_to(payload, start, offset, length)
+  saved.blit_to(payload, 0, start, 16)
+  Ok(tag)
+}
+
+///| Seal the host's one-pack buffer with at most one short-lived chunk buffer
+///| for a pack with fewer than 16 bytes after its first chunk.
+pub fn BlindKeys::seal_pack_buffer(
+  self : BlindKeys, manifest : dstate_sync::BlobManifest, pack : Int, mut payload : Bytes,
+) -> Result[BlindPack, SeepError] {
+  let first = pack_first(manifest, pack)?
+  let (count, size) = pack_shape(manifest, first)?
+  if payload.length() != size { return Err(SeepError::InvalidFrame) }
+  guard manifest.blob_ref() is Ok(reference) else { return Err(SeepError::InvalidFrame) }
+  let key = self.blob_key(manifest.digest)?
+  guard crypto::Aes256GcmKey::new(key) is Ok(cipher) else { return Err(SeepError::Authentication) }
+  let tags : Array[Bytes] = []
+  for i in 0..<count {
+    let index = first + i
+    let offset = i * chunk_size
+    let length = pack_chunk_bytes(manifest, index)
+    let h = crypto::Blake3Hasher::new()
+    h.update_slice(payload, offset, offset + length)
+    if h.finalize() != manifest.chunks[index] { return Err(SeepError::Authentication) }
+  }
+  for i in 0..<count {
+    let index = first + i
+    let aad = blob_aad(self, manifest, index)?
+    tags.push(seal_pack_chunk(cipher, mut payload, i * chunk_size, pack_chunk_bytes(manifest, index), blob_nonce(key, aad), aad)?)
+  }
+  Ok(BlindPack::{payload, tags, reference, scope_id: self.prefix, index: pack})
+}
+
+pub fn BlindKeys::open_pack(
+  self : BlindKeys, manifest : dstate_sync::BlobManifest, pack : Int, payload : Bytes, tags : Array[Bytes],
+) -> Result[Array[Bytes], SeepError] {
+  let first = pack_first(manifest, pack)?
+  let left = manifest.chunks.length() - first
+  let count = if left < pack_chunks { left } else { pack_chunks }
+  if tags.length() != count || payload.length() > blob_pack_max_bytes { return Err(SeepError::InvalidFrame) }
+  let key = self.blob_key(manifest.digest)?
+  let source = Reader::new(payload)
+  let result : Array[Bytes] = []
+  for i in 0..<count {
+    let index = first + i
+    let start = index.to_int64() * chunk_size.to_int64()
+    let remain = manifest.total_bytes - start
+    let size = if remain > chunk_size.to_int64() { chunk_size } else { remain.to_int() }
+    if size <= 0 || tags[i].length() != 16 { return Err(SeepError::InvalidFrame) }
+    let aad = blob_aad(self, manifest, index)?
+    let encrypted = source.take(size)?.concat(tags[i])
+    guard crypto::aes256_gcm_open(key, blob_nonce(key, aad), aad, encrypted) is Ok(plain) &&
+    manifest.verify_chunk(index, plain).is_ok() else { return Err(SeepError::Authentication) }
+    result.push(plain)
+  }
+  source.end()?
+  Ok(result)
+}
+
+pub struct BlindObject {
+  name : String
+  bytes : Bytes
+}
+
+pub fn BlindKeys::seal_manifest(
+  self : BlindKeys, manifest : dstate_sync::BlobManifest, tags : Array[Bytes],
+) -> Result[BlindObject, SeepError] {
+  if tags.length() != manifest.chunks.length() || manifest.chunk_size != chunk_size ||
+  dstate_sync::BlobManifest::new(manifest.digest, manifest.total_bytes, chunk_size, manifest.chunks).is_err() {
+    return Err(SeepError::InvalidFrame)
+  }
+  let encoded = Writer::new(wire_message_limit)
+  encode_fixed(encoded, manifest.digest, 32)?
+  encoded.i64(manifest.total_bytes)
+  encoded.i32(manifest.chunks.length())
+  for hash in manifest.chunks { encode_fixed(encoded, hash, 32)? }
+  for tag in tags { encode_fixed(encoded, tag, 16)? }
+  let name = self.blob_manifest_path(manifest.digest)
+  let plain = encoded.finish()?
+  let nonce = crypto::hmac_sha384(self.object_key(name), "manifest-nonce".to_bytes().concat(crypto::sha256(plain))).slice(0, 12)
+  Ok(BlindObject::{name, bytes: self.seal_object(name, nonce, plain)?})
+}
+
+pub fn BlindKeys::open_manifest(
+  self : BlindKeys, digest : Bytes, data : Bytes,
+) -> Result[(dstate_sync::BlobManifest, Array[Bytes]), SeepError] {
+  let name = self.blob_manifest_path(digest)
+  let r = Reader::new(self.open_object(name, data)?)
+  if r.take(32)? != digest { return Err(SeepError::Authentication) }
+  let length = r.i64()?
+  let count = read_count(r, 48)?
+  let hashes : Array[Bytes] = []
+  let tags : Array[Bytes] = []
+  for _ in 0..<count { hashes.push(r.take(32)?) }
+  for _ in 0..<count { tags.push(r.take(16)?) }
+  r.end()?
+  guard dstate_sync::BlobManifest::new(digest, length, chunk_size, hashes) is Ok(manifest) else {
+    return Err(SeepError::InvalidFrame)
+  }
+  Ok((manifest, tags))
+}
+
+fn BlindKeys::object_key(self : BlindKeys, path : String) -> Bytes {
+  self.domain.derive(self.key, "object-seal".to_bytes(), self.epoch.concat(path.to_bytes()), 32)
+}
+
+fn BlindKeys::seal_object(self : BlindKeys, path : String, nonce : Bytes, data : Bytes) -> Result[Bytes, SeepError] {
+  if nonce.length() != 12 { return Err(SeepError::Authentication) }
+  guard crypto::chacha20_poly1305_seal(self.object_key(path), nonce, self.epoch.concat(path.to_bytes()), data) is Ok(encrypted) else {
+    return Err(SeepError::Authentication)
+  }
+  Ok(nonce.concat(encrypted))
+}
+
+fn BlindKeys::open_object(self : BlindKeys, path : String, bytes : Bytes) -> Result[Bytes, SeepError] {
+  if bytes.length() < 28 || bytes.length() > wire_message_limit + 8192 { return Err(SeepError::InvalidFrame) }
+  guard crypto::chacha20_poly1305_open(
+    self.object_key(path), bytes.slice(0, 12), self.epoch.concat(path.to_bytes()), bytes.slice(12, bytes.length()),
+  ) is Ok(plain) else { return Err(SeepError::Authentication) }
+  Ok(plain)
+}
+
+struct Segment {
+  writer : Bytes
+  generation : Int64
+  sequence : Int64
+  previous : Bytes
+  id : Bytes
+  batch : dstate_sync::DeltaBatch
+}
+
+fn BlindKeys::seal_segment(
+  self : BlindKeys, identity : DeviceIdentity, generation : Int64, sequence : Int64, previous : Bytes,
+  batch : dstate_sync::DeltaBatch, nonce : Bytes, randomness : Bytes,
+) -> Result[BlindObject, SeepError] {
+  let writer = identity.card.fingerprint
+  let name = self.segment_path(writer, generation, sequence)?
+  let encoded = encode_delta_batch(batch)?
+  if encoded.length() > delta_payload_budget { return Err(SeepError::Limit) }
+  let out = Writer::new(state_piece_budget - roster_signature_bytes - 28)
+  out.raw(writer)
+  out.i64(generation)
+  out.i64(sequence)
+  encode_fixed(out, previous, 32)?
+  out.raw(encoded)
+  let body = out.finish()?
+  let signature = identity.sign(self.domain.id.concat(self.epoch).concat(name.to_bytes()).concat(body), randomness)?
+  Ok(BlindObject::{name, bytes: self.seal_object(name, nonce, body.concat(signature))?})
+}
+
+fn BlindKeys::open_segment(self : BlindKeys, roster : SignedRoster, name : String, data : Bytes) -> Result[Segment, SeepError] {
+  if data.length() > state_piece_budget { return Err(SeepError::Limit) }
+  let plain = self.open_object(name, data)?
+  if plain.length() < 80 + roster_signature_bytes { return Err(SeepError::InvalidFrame) }
+  let end = plain.length() - roster_signature_bytes
+  let body = plain.slice(0, end)
+  let r = Reader::new(body)
+  let writer = r.take(32)?
+  let generation = r.i64()?
+  let sequence = r.i64()?
+  let previous = r.take(32)?
+  guard roster.member(writer) is Some(member) && member.active && member.role is ReadWrite &&
+  self.segment_path(writer, generation, sequence)? == name &&
+  member.card.verify_signature(self.domain.id.concat(self.epoch).concat(name.to_bytes()).concat(body), plain.slice(end, plain.length())) else {
+    return Err(SeepError::Authentication)
+  }
+  let batch = decode_delta_batch(r.take(r.remaining())?)?
+  Ok(Segment::{writer, generation, sequence, previous, id: crypto::sha256(data), batch})
+}
+
+struct BlindHead {
+  sequence : Int64
+  id : Bytes
+}
+
+struct PublishWork {
+  target : dstate_sync::SyncStore
+  object : BlindObject
+  segment : Segment
+  nonce : Bytes
+  randomness : Bytes
+  pager : Option[DeltaPager]
+}
+
+struct UploadBlob {
+  manifest : dstate_sync::BlobManifest
+  reference : dstate_sync::BlobRef
+  tags : Array[Bytes]
+  mut index : Int
+  mut pending : Option[(String, Bytes)]
+  mut compare_existing : Bool
+}
+
+pub enum BlindEvent {
+  Scan(String)
+  Listed(String, BlindPage)
+  Got(String, Option[Bytes])
+  Created(String, BlindCreate)
+  BeginBlob(dstate_sync::BlobManifest)
+  PackReady(BlindPack)
+  Publish(dstate_sync::SyncStore, Bytes, Bytes)
+  Retire(RetiredObjects)
+  BlobMissing(Bytes)
+}
+
+pub struct BlindReplica {
+  priv keys : BlindKeys
+  priv roster : SignedRoster
+  priv identity : DeviceIdentity
+  priv mut known : dstate_sync::SyncStore
+  priv mut published : dstate_sync::SyncStore
+  priv mut gen : Int64
+  priv mut seq : Int64
+  priv mut prev : Bytes
+  priv heads : Map[String, BlindHead]
+  priv available : Map[String, Bool]
+  priv mut publishing : Option[PublishWork]
+  priv mut uploading : Option[UploadBlob]
+  priv mut listed : Array[String]
+  priv mut list_offset : Int
+  priv mut scan : Option[(String, Option[String])]
+}
+
+pub fn BlindReplica::new(keys : BlindKeys, roster : SignedRoster, identity : DeviceIdentity) -> Result[BlindReplica, SeepError] {
+  guard roster.domain.id == keys.domain.id && roster.epoch_id() == keys.epoch &&
+  !roster.is_forked() && !roster.needs_epoch() &&
+  roster.member(identity.card.fingerprint) is Some(member) && member.active else {
+    return Err(SeepError::Authentication)
+  }
+  Ok(BlindReplica::{
+    keys, roster, identity, known: dstate_sync::SyncStore::new(), published: dstate_sync::SyncStore::new(),
+    gen: 1L, seq: 0L, prev: Bytes::new(32), heads: Map::new(), available: Map::new(),
+    publishing: None, uploading: None, listed: [], list_offset: 0, scan: None,
+  })
+}
+
+pub fn BlindReplica::snapshot(self : BlindReplica) -> dstate_sync::SyncStore { self.known.clone() }
+pub fn BlindReplica::generation(self : BlindReplica) -> Int64 { self.gen }
+
+fn BlindReplica::can_publish(self : BlindReplica) -> Bool {
+  !self.roster.is_forked() && !self.roster.needs_epoch() && self.roster.epoch_id() == self.keys.epoch &&
+  self.roster.member(self.identity.card.fingerprint) is Some(member) && member.active && member.role is ReadWrite
+}
+
+fn BlindReplica::missing(self : BlindReplica, target : dstate_sync::SyncStore, effects : Array[BlindEffect]) -> Bool {
+  let mut missing = false
+  for digest in target.live_blob_digests() {
+    let bytes = digest.to_bytes()
+    if self.available.get(self.keys.blob_tag(bytes)).is_none() {
+      effects.push(BlindEffect::NeedBlob(bytes))
+      missing = true
+    }
+  }
+  missing
+}
+
+fn BlindReplica::publish(
+  self : BlindReplica, snapshot : dstate_sync::SyncStore, nonce : Bytes, randomness : Bytes, effects : Array[BlindEffect],
+) -> Result[Unit, SeepError] {
+  if !self.can_publish() || self.publishing.is_some() || self.uploading.is_some() { return Err(SeepError::State) }
+  let target = self.known.clone()
+  let submitted = dstate_sync::extract_delta_ctx(snapshot, dstate_sync::DotContext::new())
+  if target.apply_batch_checked(submitted).is_err() { return Err(SeepError::InvalidFrame) }
+  if self.missing(target, effects) { return Ok(()) }
+  if self.seq == 9223372036854775807L { return Err(SeepError::Limit) }
+  if self.seq > 0L && state_summary(target, self.keys.key, self.roster.tip(), self.keys.epoch) ==
+  state_summary(self.published, self.keys.key, self.roster.tip(), self.keys.epoch) {
+    return Ok(())
+  }
+  let context = if self.seq == 0L { dstate_sync::DotContext::new() } else { self.published.causal_context() }
+  let delta = dstate_sync::extract_delta_ctx(target, context)
+  if delta_fits(delta)? {
+    return self.publish_piece(target, delta, nonce, randomness, None, effects)
+  }
+  let pager = DeltaPager::new(delta)?
+  self.publish_piece(target, pager.take()?, nonce, randomness, Some(pager), effects)
+}
+
+fn BlindReplica::publish_piece(
+  self : BlindReplica, target : dstate_sync::SyncStore, delta : dstate_sync::DeltaBatch,
+  nonce : Bytes, randomness : Bytes, pager : Option[DeltaPager], effects : Array[BlindEffect],
+) -> Result[Unit, SeepError] {
+  if self.seq == 9223372036854775807L { return Err(SeepError::Limit) }
+  let object = self.keys.seal_segment(self.identity, self.gen, self.seq + 1L, self.prev, delta, nonce, randomness)?
+  let segment = Segment::{
+    writer: self.identity.card.fingerprint, generation: self.gen, sequence: self.seq + 1L,
+    previous: self.prev, id: crypto::sha256(object.bytes), batch: delta,
+  }
+  self.publishing = Some(PublishWork::{target, object, segment, nonce: owned(nonce), randomness: owned(randomness), pager})
+  effects.push(BlindEffect::Create(object.name, owned(object.bytes)))
+  Ok(())
+}
+
+fn BlindReplica::ingest(self : BlindReplica, segment : Segment) -> Result[Bool, SeepError] {
+  let head = self.keys.writer_generation_dir(segment.writer, segment.generation)?
+  let previous = self.heads.get(head)
+  match previous {
+    Some(entry) => {
+      if segment.sequence < entry.sequence { return Ok(false) }
+      if segment.sequence == entry.sequence {
+        if segment.id != entry.id { return Err(SeepError::Authentication) }
+        return Ok(false)
+      }
+      if segment.sequence - 1L != entry.sequence || segment.previous != entry.id { return Err(SeepError::State) }
+    }
+    None => if segment.sequence != 1L || !zero_tail(segment.previous, 0) { return Err(SeepError::State) }
+  }
+  guard self.known.apply_batch_checked(segment.batch) is Ok(outcome) else { return Err(SeepError::InvalidFrame) }
+  self.heads.set(head, BlindHead::{sequence: segment.sequence, id: segment.id})
+  Ok(outcome.entries_changed != 0 || outcome.ctx_advanced)
+}
+
+fn upload_object(upload : UploadBlob, object : BlindObject, effects : Array[BlindEffect]) -> Unit {
+  upload.pending = Some((object.name, crypto::sha256(object.bytes)))
+  upload.compare_existing = false
+  effects.push(BlindEffect::Create(object.name, object.bytes))
+}
+
+fn BlindReplica::next_upload(self : BlindReplica, upload : UploadBlob, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
+  let digest = upload.manifest.digest
+  let count = blob_pack_count(upload.manifest.chunks.length())
+  if upload.index < count {
+    effects.push(BlindEffect::NeedPack(owned(digest), upload.index))
+  } else if upload.index == count {
+    upload_object(upload, self.keys.seal_manifest(upload.manifest, upload.tags)?, effects)
+  } else {
+    self.available.set(self.keys.blob_tag(digest), true)
+    self.uploading = None
+  }
+  Ok(())
+}
+
+fn BlindReplica::advance_upload(self : BlindReplica, upload : UploadBlob, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
+  upload.index = upload.index + 1
+  upload.pending = None
+  upload.compare_existing = false
+  self.next_upload(upload, effects)
+}
+
+fn BlindReplica::advance_generation(
+  self : BlindReplica, work : PublishWork, effects : Array[BlindEffect],
+) -> Result[Unit, SeepError] {
+  if self.gen == 9223372036854775807L { return Err(SeepError::Limit) }
+  self.gen = self.gen + 1L
+  self.seq = 0L
+  self.prev = Bytes::new(32)
+  self.published = dstate_sync::SyncStore::new()
+  self.publish(work.target, work.nonce, work.randomness, effects)
+}
+
+fn BlindReplica::get(self : BlindReplica, name : String, data : Option[Bytes], effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
+  if self.uploading is Some(upload) && upload.compare_existing &&
+  upload.pending is Some((expected, digest)) && expected == name {
+    guard data is Some(bytes) && crypto::sha256(bytes) == digest else {
+      self.uploading = None
+      return Err(SeepError::Storage)
+    }
+    return self.advance_upload(upload, effects)
+  }
+  if self.publishing is Some(work) && work.object.name == name {
+    self.publishing = None
+    guard data is Some(bytes) else {
+      effects.push(BlindEffect::Fault(SeepError::Storage))
+      return self.advance_generation(work, effects)
+    }
+    if bytes == work.object.bytes { return self.commit_publication(work, effects) }
+    let segment = match self.keys.open_segment(self.roster, name, bytes) {
+      Ok(seg) => seg
+      Err(err) => {
+        effects.push(BlindEffect::Fault(err))
+        return self.advance_generation(work, effects)
+      }
+    }
+    if segment.previous == work.segment.previous &&
+    encode_delta_batch(segment.batch)? == encode_delta_batch(work.segment.batch)? {
+      return self.commit_segment(work, segment, effects)
+    }
+    if self.ingest(segment) is Err(err) {
+      effects.push(BlindEffect::Fault(err))
+    }
+    return self.advance_generation(work, effects)
+  }
+  if self.list_offset < self.listed.length() && self.listed[self.list_offset] == name {
+    let result = self.ingest_object(name, data)
+    self.list_offset = self.list_offset + 1
+    match result {
+      Ok(true) => effects.push(BlindEffect::Changed)
+      Ok(false) => ()
+      Err(error) => effects.push(BlindEffect::Fault(error))
+    }
+    self.next_scan(effects)
+    return Ok(())
+  }
+  Err(SeepError::State)
+}
+
+fn BlindReplica::ingest_object(self : BlindReplica, name : String, data : Option[Bytes]) -> Result[Bool, SeepError] {
+  guard data is Some(bytes) else { return Err(SeepError::Storage) }
+  self.ingest(self.keys.open_segment(self.roster, name, bytes)?)
+}
+
+fn BlindReplica::commit_publication(self : BlindReplica, work : PublishWork, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
+  self.commit_segment(work, work.segment, effects)
+}
+
+fn BlindReplica::commit_segment(self : BlindReplica, work : PublishWork, segment : Segment, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
+  let _ = self.ingest(segment)?
+  self.seq = segment.sequence
+  self.prev = segment.id
+  if self.published.apply_batch_checked(segment.batch).is_err() { return Err(SeepError::InvalidFrame) }
+  self.publishing = None
+  effects.push(BlindEffect::Changed)
+  if work.pager is Some(pager) && pager.has_more() {
+    self.publish_piece(work.target, pager.take()?, work.nonce, work.randomness, Some(pager), effects)?
+  } else {
+    self.published = work.target
+  }
+  Ok(())
+}
+
+fn BlindReplica::next_scan(self : BlindReplica, effects : Array[BlindEffect]) -> Unit {
+  if self.list_offset < self.listed.length() {
+    effects.push(BlindEffect::Get(self.listed[self.list_offset]))
+  } else if self.scan is Some((dir, Some(cursor))) {
+    effects.push(BlindEffect::List(dir, Some(cursor), blind_list_limit))
+  } else {
+    self.scan = None
+  }
+}
+
+pub fn BlindReplica::observe_missing_blob(self : BlindReplica, digest : Bytes) -> Array[BlindEffect] {
+  self.available.remove(self.keys.blob_tag(digest))
+  for live in self.known.live_blob_digests() {
+    if live.to_bytes() == digest { return [BlindEffect::NeedBlob(owned(digest))] }
+  }
+  []
+}
+
+pub fn BlindReplica::step(self : BlindReplica, event : BlindEvent) -> Array[BlindEffect] {
+  let effects : Array[BlindEffect] = []
+  if self.handle(event, effects) is Err(err) { effects.push(BlindEffect::Fault(err)) }
+  effects
+}
+
+fn BlindReplica::handle(self : BlindReplica, event : BlindEvent, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
+  match event {
+    Scan(dir) => {
+      if self.scan.is_some() || !dir.starts_with(self.keys.prefix + "w/") || dir.length() != self.keys.prefix.length() + 87 || !dir.ends_with("/") { return Err(SeepError::State) }
+      let cursor = match self.heads.get(dir) {
+        Some(head) => Some(dir + fixed_decimal(head.sequence))
+        None => None
+      }
+      self.scan = Some((dir, cursor))
+      effects.push(BlindEffect::List(dir, cursor, blind_list_limit))
+    }
+    Listed(dir, page) => {
+      guard self.scan is Some((expected, previous)) && expected == dir &&
+      page.names.length() <= blind_list_limit && (page.next.is_none() || page.next != previous) else {
+        return Err(SeepError::InvalidFrame)
+      }
+      let unread : Array[String] = []
+      for name in page.names {
+        if !name.starts_with(dir) || name.length() != dir.length() + 19 ||
+        decimal(name.slice(dir.length(), name.length()).to_bytes()).is_err() { return Err(SeepError::InvalidFrame) }
+        let seq = decimal(name.slice(dir.length(), name.length()).to_bytes())?
+        if self.heads.get(dir) is Some(head) && seq <= head.sequence { continue }
+        unread.push(name)
+      }
+      self.scan = Some((dir, page.next))
+      self.listed = unread
+      self.list_offset = 0
+      self.next_scan(effects)
+    }
+    Got(name, bytes) => self.get(name, bytes, effects)?
+    Created(name, result) => {
+      if self.publishing is Some(work) && work.object.name == name {
+        if result is BlindCreate::Created {
+          self.commit_publication(work, effects)?
+        } else {
+          effects.push(BlindEffect::Get(name))
+        }
+      } else if self.uploading is Some(upload) && upload.pending is Some((expected, _)) && expected == name {
+        if result is BlindCreate::Created {
+          self.advance_upload(upload, effects)?
+        } else {
+          upload.compare_existing = true
+          effects.push(BlindEffect::Get(name))
+        }
+      } else {
+        return Err(SeepError::State)
+      }
+    }
+    BeginBlob(manifest) => {
+      if !self.can_publish() || self.uploading.is_some() || self.publishing.is_some() { return Err(SeepError::State) }
+      guard manifest.chunk_size == chunk_size &&
+      dstate_sync::BlobManifest::new(manifest.digest, manifest.total_bytes, chunk_size, manifest.chunks) is Ok(copy) &&
+      copy.blob_ref() is Ok(reference) else { return Err(SeepError::InvalidFrame) }
+      let upload = UploadBlob::{manifest: copy, reference, tags: [], index: 0, pending: None, compare_existing: false}
+      self.uploading = Some(upload)
+      self.next_upload(upload, effects)?
+    }
+    PackReady(pack) => {
+      guard self.uploading is Some(upload) && upload.pending.is_none() && pack.index == upload.index &&
+      pack.reference == upload.reference && pack.scope_id == self.keys.prefix else { return Err(SeepError::Authentication) }
+      let name = self.keys.blob_pack_path(upload.manifest.digest, upload.index)?
+      for tag in pack.tags { upload.tags.push(tag) }
+      upload_object(upload, BlindObject::{name, bytes: pack.payload}, effects)
+    }
+    Publish(store, nonce, randomness) => self.publish(store, nonce, randomness, effects)?
+    BlobMissing(digest) => {
+      for effect in self.observe_missing_blob(digest) { effects.push(effect) }
+    }
+    Retire(plan) => {
+      if !self.can_publish() || plan.epoch != self.keys.epoch || plan.domain != self.keys.domain.id {
+        return Err(SeepError::Authentication)
+      }
+      for name in plan.names { effects.push(BlindEffect::Delete(name)) }
+    }
+  }
+  Ok(())
+}
