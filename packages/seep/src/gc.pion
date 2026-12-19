@@ -1,0 +1,245 @@
+import "base64"
+import "crypto"
+import "dstate_sync"
+
+pub struct RetiredObjects {
+  priv domain : Bytes
+  priv epoch : Bytes
+  priv names : Array[String]
+}
+
+pub fn RetiredObjects::paths(self : RetiredObjects) -> Array[String] {
+  let copy : Array[String] = []
+  for name in self.names { copy.push(name) }
+  copy
+}
+
+pub struct SeepGcPlanner {
+  priv keys : BlindKeys
+  priv grace_ms : Int64
+  priv mut live : Map[String, Bool]
+  priv retired : Map[String, Int64]
+}
+
+pub fn SeepGcPlanner::new(keys : BlindKeys) -> SeepGcPlanner {
+  SeepGcPlanner::{keys, grace_ms: 86400000L, live: Map::new(), retired: Map::new()}
+}
+
+pub fn SeepGcPlanner::with_grace(keys : BlindKeys, grace_ms : Int64) -> Result[SeepGcPlanner, SeepError] {
+  if grace_ms < 0L { return Err(SeepError::State) }
+  Ok(SeepGcPlanner::{keys, grace_ms, live: Map::new(), retired: Map::new()})
+}
+
+pub fn SeepGcPlanner::sweep_due(self : SeepGcPlanner, observed_paths : Array[String], now_ms : Int64) -> RetiredObjects {
+  self.sweep(observed_paths, now_ms, self.grace_ms)
+}
+
+pub fn SeepGcPlanner::local_candidates(
+  durable : dstate_sync::SyncStore, held : Array[Bytes], pins : Array[Bytes],
+) -> Array[Bytes] {
+  let protected : Map[String, Bool] = Map::new()
+  for digest in durable.live_blob_digests() { protected.set(base64::hex_encode(digest.to_bytes()), true) }
+  for digest in pins { protected.set(base64::hex_encode(digest), true) }
+  let result : Array[Bytes] = []
+  for digest in held {
+    let key = base64::hex_encode(digest)
+    if digest.length() == 32 && protected.get(key).is_none() {
+      result.push(owned(digest))
+      protected.set(key, true)
+    }
+  }
+  result
+}
+
+///| Advance the remote observation only after applying a verified durable publication.
+pub fn SeepGcPlanner::observe_committed(self : SeepGcPlanner, store : dstate_sync::SyncStore, now_ms : Int64) -> Unit {
+  if now_ms < 0L { return }
+  let live : Map[String, Bool] = Map::new()
+  for digest in store.live_blob_digests() {
+    let path = self.keys.blob_dir(digest.to_bytes())
+    live.set(path, true)
+    self.retired.remove(path)
+  }
+  for path in self.live.keys() {
+    if live.get(path).is_none() { self.retired.set(path, now_ms) }
+  }
+  self.live = live
+}
+
+fn safe_leaf(name : String) -> Bool {
+  let text = name.to_bytes()
+  if text.length() == 0 || text.length() > 256 { return false }
+  let mut last_slash = true
+  for i in 0..<text.length() {
+    let c = text[i].to_int()
+    if c == 47 {
+      if last_slash { return false }
+      last_slash = true
+    } else {
+      if !(c >= 97 && c <= 122 || c >= 48 && c <= 57) { return false }
+      last_slash = false
+    }
+  }
+  !last_slash
+}
+
+///| A directory listing is used only to identify the concrete immutable objects
+///| under an already observed retired blob tag.
+pub fn SeepGcPlanner::sweep(
+  self : SeepGcPlanner, observed_paths : Array[String], now_ms : Int64, grace_ms : Int64,
+) -> RetiredObjects {
+  let names : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  let prefix = self.keys.prefix + "b/"
+  let dir_len = self.keys.prefix.length() + 70
+  for name in observed_paths {
+    if !safe_leaf(name) || seen.get(name).is_some() || !name.starts_with(prefix) || name.length() <= dir_len { continue }
+    let dir = name.slice(0, dir_len)
+    if self.retired.get(dir) is Some(time) && self.live.get(dir).is_none() &&
+    grace_ms >= 0L && now_ms >= time && now_ms - time >= grace_ms {
+      let tail = name.slice(dir_len, name.length())
+      if tail == "m" || tail.starts_with("pack/") && decimal(tail.slice(5, tail.length()).to_bytes()).is_ok() {
+        seen.set(name, true)
+        names.push(name)
+      }
+    }
+  }
+  RetiredObjects::{domain: self.keys.domain.id, epoch: self.keys.epoch, names}
+}
+
+pub struct SealApproval {
+  priv writer : Bytes
+  priv signature : Bytes
+}
+
+pub struct SealedGen {
+  priv keys : BlindKeys
+  priv retired_prefix : String
+}
+
+pub fn BlindKeys::generation_root(self : BlindKeys, generation : Int64) -> Result[String, SeepError] {
+  if generation <= 0L { return Err(SeepError::State) }
+  let out = Writer::new(8)
+  out.i64(generation)
+  Ok("g/" + self.tag("generation", out.finish()?) + "/")
+}
+
+fn seal_payload(keys : BlindKeys, roster : SignedRoster, old : Int64, checkpoint : Bytes) -> Result[Bytes, SeepError] {
+  if checkpoint.length() != 32 || old <= 0L || old == 9223372036854775807L {
+    return Err(SeepError::InvalidFrame)
+  }
+  let bytes = Writer::new(256)
+  bytes.raw(keys.domain.id)
+  bytes.raw("seal-generation".to_bytes())
+  bytes.raw(roster.group)
+  bytes.raw(roster.tip())
+  bytes.raw(keys.epoch)
+  bytes.i64(old)
+  bytes.i64(old + 1L)
+  bytes.raw(checkpoint)
+  bytes.finish()
+}
+
+///| A writer approves after stopping writes in the old namespace and verifying that
+///| its full durable view and referenced packs are covered by the new checkpoint.
+pub fn sign_seal(
+  keys : BlindKeys, roster : SignedRoster, writer : DeviceIdentity, old : Int64,
+  durable_checkpoint : Bytes, randomness : Bytes,
+) -> Result[SealApproval, SeepError] {
+  guard roster.member(writer.card.fingerprint) is Some(member) && member.active && member.role is ReadWrite else {
+    return Err(SeepError::Authentication)
+  }
+  let payload = seal_payload(keys, roster, old, durable_checkpoint)?
+  Ok(SealApproval::{writer: writer.card.fingerprint, signature: writer.sign(payload, randomness)?})
+}
+
+///| Certification requires an approval from every active writer in this exact epoch
+///| and roster. The durable root is supplied by the host after reading the checkpoint back.
+pub fn SealedGen::verify(
+  keys : BlindKeys, roster : SignedRoster, old : Int64, durable_checkpoint : Bytes,
+  approvals : Array[SealApproval],
+) -> Result[SealedGen, SeepError] {
+  if keys.epoch != roster.epoch_id() || keys.domain.id != roster.domain.id ||
+  roster.is_forked() || roster.needs_epoch() {
+    return Err(SeepError::State)
+  }
+  let payload = seal_payload(keys, roster, old, durable_checkpoint)?
+  let verified : Map[String, Bool] = Map::new()
+  for approval in approvals {
+    let name = base64::hex_encode(approval.writer)
+    guard roster.member(approval.writer) is Some(member) && member.active && member.role is ReadWrite &&
+    verified.get(name).is_none() && member.card.verify_signature(payload, approval.signature) else {
+      return Err(SeepError::Authentication)
+    }
+    verified.set(name, true)
+  }
+  let state = roster.current()
+  for name in state.members.keys() {
+    if state.members.get(name) is Some(member) && member.active && member.role is ReadWrite &&
+    verified.get(name).is_none() {
+      return Err(SeepError::Authentication)
+    }
+  }
+  Ok(SealedGen::{keys, retired_prefix: keys.generation_root(old)?})
+}
+
+pub fn SealedGen::retire(self : SealedGen, old_objects : Array[String]) -> RetiredObjects {
+  let names : Array[String] = []
+  for name in old_objects {
+    if safe_leaf(name) && name.starts_with(self.retired_prefix) { names.push(name) }
+  }
+  RetiredObjects::{domain: self.keys.domain.id, epoch: self.keys.epoch, names}
+}
+
+pub fn SeepGcPlanner::export_state(self : SeepGcPlanner) -> Result[Bytes, SeepError] {
+  let out = Writer::new(wire_message_limit - 32)
+  out.byte(1)
+  out.i64(self.grace_ms)
+  let live : Array[String] = []
+  let retired : Array[String] = []
+  for name in self.live.keys() { live.push(name) }
+  for name in self.retired.keys() { retired.push(name) }
+  live.sort()
+  retired.sort()
+  out.i32(live.length())
+  for name in live { out.field(name.to_bytes()) }
+  out.i32(retired.length())
+  for name in retired {
+    guard self.retired.get(name) is Some(time) else { return Err(SeepError::State) }
+    out.field(name.to_bytes())
+    out.i64(time)
+  }
+  let data = out.finish()?
+  let check = crypto::hmac_sha256(self.keys.key, "seep/1/gc-state".to_bytes().concat(self.keys.prefix.to_bytes()).concat(data))
+  Ok(data.concat(check))
+}
+
+pub fn SeepGcPlanner::restore(keys : BlindKeys, data : Bytes) -> Result[SeepGcPlanner, SeepError] {
+  let size = data.length()
+  if size < 49 || size > wire_message_limit { return Err(SeepError::InvalidFrame) }
+  let end = size - 32
+  let body = data.slice(0, end)
+  let check = crypto::hmac_sha256(keys.key, "seep/1/gc-state".to_bytes().concat(keys.prefix.to_bytes()).concat(body))
+  if !crypto::ct_eq_slices(check, 0, data, end, 32) { return Err(SeepError::Authentication) }
+  let r = Reader::new(body)
+  if r.byte()? != 1 { return Err(SeepError::InvalidFrame) }
+  let planner = SeepGcPlanner::with_grace(keys, r.i64()?)?
+  let prefix = keys.prefix + "b/"
+  let live = read_count(r, 4)?
+  for _ in 0..<live {
+    let name = decode_text(r, 256)?
+    if !name.starts_with(prefix) || name.length() != keys.prefix.length() + 70 ||
+    planner.live.get(name).is_some() { return Err(SeepError::InvalidFrame) }
+    planner.live.set(name, true)
+  }
+  let retired = read_count(r, 12)?
+  for _ in 0..<retired {
+    let name = decode_text(r, 256)?
+    let time = r.i64()?
+    if !name.starts_with(prefix) || name.length() != keys.prefix.length() + 70 || time < 0L ||
+    planner.live.get(name).is_some() || planner.retired.get(name).is_some() { return Err(SeepError::InvalidFrame) }
+    planner.retired.set(name, time)
+  }
+  r.end()?
+  Ok(planner)
+}

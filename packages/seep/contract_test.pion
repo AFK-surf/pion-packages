@@ -1,0 +1,408 @@
+import "base64"
+import "dstate_sync"
+
+fn must[T](result : Result[T, SeepError]) -> T {
+  match result {
+    Ok(value) => value
+    Err(_) => panic("valid protocol operation rejected")
+  }
+}
+
+fn sample_bytes(size : Int, tag : Int) -> Bytes {
+  let bytes = Bytes::new(size)
+  for i in 0..<size { bytes[i] = ((i + tag) & 255).to_byte() }
+  bytes
+}
+
+fn test_domain() -> AppDomain { must(AppDomain::new(example_profile("example-notes"))) }
+
+fn test_identity(domain : AppDomain, tag : Int) -> DeviceIdentity {
+  must(DeviceIdentity::generate(domain, sample_bytes(32, tag), sample_bytes(64, tag + 32), sample_bytes(32, tag + 64)))
+}
+
+fn test_roster(domain : AppDomain, identities : Array[DeviceIdentity]) -> SignedRoster {
+  let owner = identities[0]
+  let roster = must(SignedRoster::create(domain, sample_bytes(32, 99), owner, sample_bytes(32, 88)))
+  for index in 1..<identities.length() {
+    let member = identities[index]
+    let op = must(roster.sign_change(owner, RosterChange::Admit(member.device_card(), ReadWrite, sample_bytes(32, index)), sample_bytes(32, index + 88)))
+    debug_assert(must(roster.apply(op)), "member admitted")
+  }
+  roster
+}
+
+test "invitation code round trips both endpoints and checks the four-message SAS" {
+  let domain = test_domain()
+  let secret = sample_bytes(32, 2)
+  let direct = must(InviteCode::new(ReadWrite, secret, InviteEndpoint::Direct(example_ip(), 443)))
+  let ro = must(InviteCode::new(ReadOnly, secret, InviteEndpoint::RelaySlot(sample_bytes(32, 35))))
+  let text = direct.encode(domain)
+  debug_assert(text.length() == 99 && ro.encode(domain).length() == 99, "fixed size")
+  let decoded = must(InviteCode::decode(text, domain))
+  guard decoded.endpoint() is Direct(ip, port) && ip == example_ip() && port == 443 else { panic("wrong direct route") }
+  guard must(InviteCode::decode(ro.encode(domain), domain)).endpoint() is RelaySlot(slot) && slot == sample_bytes(32, 35) else {
+    panic("wrong slot")
+  }
+  let ekm = sample_bytes(32, 1)
+  let first = sample_bytes(32, 2)
+  let second = sample_bytes(32, 3)
+  let client = must(InviteExchange::new(domain, decoded, Initiator, ekm, first, second, sample_bytes(32, 4)))
+  let server = must(InviteExchange::new(domain, direct, Responder, ekm, first, second, sample_bytes(32, 5)))
+  guard must(server.step(must(client.start()))) is Some(commit) else { panic("commit") }
+  guard must(client.step(commit)) is Some(reveal) else { panic("first reveal") }
+  guard must(server.step(reveal)) is Some(final_reveal) else { panic("second reveal") }
+  debug_assert(must(client.step(final_reveal)).is_none(), "four messages")
+  guard client.sas() is Some(sas) && sas.length() == 6 && server.sas() == Some(sas) else { panic("SAS mismatch") }
+  let wrong = must(InviteExchange::new(domain, ro, Responder, ekm, first, second, sample_bytes(32, 5)))
+  let again = must(InviteExchange::new(domain, direct, Initiator, ekm, first, second, sample_bytes(32, 4)))
+  guard must(wrong.step(must(again.start()))) is Some(next) && must(again.step(next)) is Some(last) else { panic("wrong role flow") }
+  debug_assert(wrong.step(last).is_err() && wrong.sas().is_none(), "read-only key cannot authorize a write invitation")
+}
+
+fn forge_raw_roster_op(
+  domain : AppDomain, group : Bytes, signer : DeviceIdentity, predecessor : Bytes,
+  change : RosterChange, randomness : Bytes,
+) -> SignedRosterOp {
+  let out = Writer::new(wire_message_limit - roster_signature_bytes)
+  roster_header(out, signer.card.fingerprint, predecessor)
+  match change {
+    Admit(card, role, invite) => must(roster_admit(out, 1, card, role, invite))
+    AdmitAtEpoch(card, role, invite) => must(roster_admit(out, 2, card, role, invite))
+    Revoke(peer) => { out.byte(3); out.raw(peer) }
+    EpochAdvance(envelopes) => {
+      out.byte(4)
+      out.i32(envelopes.length())
+      for e in envelopes { out.raw(e.peer); out.raw(e.encapsulation); out.raw(e.encrypted_key) }
+    }
+    TransferOwner(target) => { out.byte(5); out.raw(target) }
+  }
+  let bytes = must(out.finish())
+  let sig = must(signer.sign(roster_context(domain, group).concat(bytes), randomness))
+  must(roster_op(bytes, sig))
+}
+
+test "roster epoch excludes revoked devices and detects owner equivocation" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 1)
+  let member = test_identity(domain, 2)
+  let joining = test_identity(domain, 3)
+  let roster = test_roster(domain, [owner, member])
+  let base = roster.tip()
+  let invite = sample_bytes(32, 7)
+  let a = must(roster.sign_change(owner, RosterChange::AdmitAtEpoch(joining.device_card(), ReadOnly, invite), sample_bytes(32, 11)))
+  let b = must(roster.sign_change(owner, RosterChange::Revoke(member.card.fingerprint), sample_bytes(32, 12)))
+  debug_assert(must(roster.apply(a)) && roster.invite_used(invite), "invite spent")
+  guard roster.member(joining.card.fingerprint) is Some(pending) && !pending.active else { panic("admission active before epoch") }
+  let new_key = sample_bytes(32, 34)
+  let envelopes = must(roster.seal_epoch(new_key, [sample_bytes(32, 17), sample_bytes(32, 18), sample_bytes(32, 19)]))
+  let rotated = must(roster.sign_change(owner, RosterChange::EpochAdvance(envelopes), sample_bytes(32, 20)))
+  debug_assert(must(roster.apply(rotated)) && must(roster.open_epoch(joining)) == new_key, "new epoch opened")
+  let foreign = must(AppDomain::new(example_profile("example-tasks")))
+  debug_assert(DeviceCard::decode(foreign, joining.card.encode()).is_err(), "device card scope")
+  debug_assert(!must(roster.reconcile(base, [a])), "replay is idempotent")
+  // Same owner signing two distinct valid operations on the same predecessor triggers fail-closed fork.
+  let forked = roster.copy()
+  debug_assert(must(forked.reconcile(base, [b])) && forked.is_forked() && forked.tip() == base, "owner equivocation truncates and freezes")
+  debug_assert(forked.sign_change(owner, RosterChange::Revoke(member.card.fingerprint), sample_bytes(32, 21)).is_err(), "forked roster rejects new ops")
+  debug_assert(forked.open_epoch(owner).is_err(), "forked roster rejects epoch open")
+  let restored_fork = must(SignedRoster::decode(domain, forked.group_id(), must(forked.encode())))
+  debug_assert(restored_fork.is_forked() && restored_fork.tip() == base, "forked bit persists across encode/decode")
+
+  let other = test_roster(domain, [owner, member])
+  debug_assert(must(other.apply(b)) && other.member(member.card.fingerprint).is_none() && other.needs_epoch(), "revoked")
+  debug_assert(other.sign_change(owner, RosterChange::Admit(joining.device_card(), ReadOnly, invite), sample_bytes(32, 29)) is Ok(during_rot) &&
+    other.apply(during_rot).is_err(), "rotating roster rejects Admit")
+  let envelope = must(other.seal_epoch(new_key, [sample_bytes(32, 31)]))
+  let step = must(other.sign_change(owner, RosterChange::EpochAdvance(envelope), sample_bytes(32, 30)))
+  debug_assert(must(other.apply(step)) && other.open_epoch(member).is_err() && must(other.open_epoch(owner)) == new_key, "revoked key excluded")
+}
+
+fn example_ip() -> Bytes {
+  guard base64::hex_decode("c000020a") is Ok(ip) else { panic("example IPv4") }
+  ip
+}
+
+fn meet_request(slot : Int, role : MeetRole) -> MeetRequest {
+  MeetRequest::{slot: sample_bytes(32, slot), role, mac: None}
+}
+
+fn reply(actions : Array[RelayAction], id : Int, http : Int) -> Bool {
+  for action in actions {
+    if action is Reply(conn, code) && conn == id && code.http_status() == http { return true }
+  }
+  false
+}
+
+fn read_limit(actions : Array[RelayAction], id : Int, expected : Int) -> Bool {
+  for action in actions {
+    if action is ReadLimit(conn, credit) && conn == id && credit == expected { return true }
+  }
+  false
+}
+
+test "relay match, replace, missing slot, conflict, rate and access vectors" {
+  let core = must(RelayCore::with_limits(None, RelayLimits::{max_streams: 256, max_dials_per_ip_per_min: 16}))
+  let ip = example_ip()
+  let listener = meet_request(1, Listen)
+  let dialer = meet_request(1, Dial)
+  debug_assert(reply(core.step(RelayEvent::Open(2, ip, dialer), 0L), 2, 404), "no queued dial")
+  guard core.step(RelayEvent::Open(1, ip, listener), 0L)[0] is Listening(1) else { panic("waiting upgrade missing") }
+  guard core.step(RelayEvent::Open(3, ip, listener), 1L)[0] is Close(1) else { panic("waiter not replaced") }
+  let paired = core.step(RelayEvent::Open(2, ip, dialer), 2L)
+  debug_assert(reply(paired, 2, 101) && reply(paired, 3, 101), "binary success pair")
+  debug_assert(reply(core.step(RelayEvent::Open(4, ip, dialer), 3L), 4, 409), "active splice conflicts with a dial")
+  for id in 0..<8 { let _ = core.step(RelayEvent::Open(10 + id, ip, meet_request(90 + id, Listen)), 4L) }
+  debug_assert(reply(core.step(RelayEvent::Open(30, ip, meet_request(110, Listen)), 4L), 30, 429), "listener quota")
+  for id in 0..<13 { let _ = core.step(RelayEvent::Open(31 + id, ip, dialer), 5L) }
+  debug_assert(reply(core.step(RelayEvent::Open(60, ip, dialer), 5L), 60, 429), "rolling dial quota")
+  debug_assert(reply(core.step(RelayEvent::Open(60, ip, dialer), 60006L), 60, 404), "quota rolled")
+
+  let key = sample_bytes(32, 7)
+  let restricted = must(RelayCore::new(Some(key)))
+  debug_assert(meet_ready_byte == (0x01).to_byte() && meet_keepalive_byte == (0x00).to_byte(), "meet framing constants")
+  debug_assert(reply(restricted.step(RelayEvent::Open(2, ip, dialer), 0L), 2, 403), "MAC required")
+  let wrong_mac = owned(meet_access_mac(key, dialer.slot))
+  wrong_mac[0] = (wrong_mac[0].to_int() ^ 1).to_byte()
+  debug_assert(reply(restricted.step(RelayEvent::Open(2, ip, MeetRequest::{..dialer, mac: Some(wrong_mac)}), 0L), 2, 403), "wrong 16B MAC rejected with 403")
+  let allowed = MeetRequest::{..listener, mac: Some(meet_access_mac(key, listener.slot))}
+  let tcp = must(allowed.encode_tcp())
+  let ws = must(allowed.encode_ws_path())
+  debug_assert(tcp.length() == 56 && must(MeetRequest::decode_ws_path(ws)).mac == allowed.mac, "authenticated header")
+  guard restricted.step(RelayEvent::Open(1, ip, allowed), 0L)[0] is Listening(1) else { panic("authorized listener") }
+  debug_assert(restricted.step(RelayEvent::Timer, 45000L).length() == 1, "listener keepalive")
+  let _ = restricted.step(RelayEvent::Pong(1), 45001L)
+  debug_assert(restricted.step(RelayEvent::Timer, 60000L).length() == 0, "keepalive extended deadline")
+}
+
+test "relay suspends reads until write progress and rotates at the byte cap" {
+  let core = must(RelayCore::new(None))
+  let ip = example_ip()
+  let _ = core.step(RelayEvent::Open(1, ip, meet_request(1, Listen)), 0L)
+  let _ = core.step(RelayEvent::Open(2, ip, meet_request(1, Dial)), 0L)
+  let frame = Bytes::new(65536)
+  let mut rotation = 0
+  for n in 1..<2049 {
+    let now = n.to_int64()
+    let result = core.step(RelayEvent::Received(1, frame), now)
+    debug_assert(read_limit(result, 1, 0), "backpressure full")
+    for action in result {
+      if action is Rotate(_) {
+        debug_assert(n == 1920, "rotation at 120 MiB")
+        rotation = rotation + 1
+      }
+    }
+    let drained = core.step(RelayEvent::Written(2, 65536), now)
+    if n == 2048 {
+      debug_assert(drained.length() == 2 && core.pairs.length() == 0, "drain then close at 128 MiB")
+    } else {
+      debug_assert(read_limit(drained, 1, 65536), "resume after write")
+    }
+  }
+  debug_assert(rotation == 2, "one notice per endpoint")
+}
+
+test "wire splits messages over bounded frames and resumes mid-frame" {
+  let actor = sample_bytes(16, 5)
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, actor)
+  let batch = dstate_sync::DeltaBatch::empty()
+  batch.entities.push(("example-notes", dstate_sync::EntityLifecycle::live(birth)))
+  for i in 2..<10 {
+    let clk = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, i.to_int64(), i.to_int64(), actor)
+    batch.cells.push(dstate_sync::Cell::new("example-notes", i.to_string(), birth, clk, dstate_sync::CellValue::Bytes(Bytes::new(16384))))
+  }
+  let _ = batch.ctx.insert_range(actor, 1L, 9L)
+  let _ = batch.ctx.insert_range(actor, 11L, 13L)
+  let encoded = must(WireMessage::Data(1, DataBody::DeltaBatch(batch)).frames())
+  let decoder = FrameDecoder::new()
+  let mut count = 0
+  for frame in encoded {
+    debug_assert(frame.length() <= 65536, "bounded frame")
+    debug_assert(must(decoder.push(frame.slice(0, 2))).length() == 0, "partial header")
+    for message in must(decoder.push(frame.slice(2, frame.length()))) {
+      guard message is Data(1, DeltaBatch(delta)) else { panic("wrong message") }
+      debug_assert(delta.ctx.equals(batch.ctx) && delta.cells.length() == 8, "exact complete delta")
+      count = count + 1
+    }
+  }
+  debug_assert(encoded.length() == 3 && count == 1, "one segmented message")
+}
+
+test "open listener ignores unrelated payload and refreshes on zero keepalive" {
+  let relay = must(RelayCore::new(None))
+  let ip = example_ip()
+  let _ = relay.step(RelayEvent::Open(1, ip, meet_request(23, Listen)), 0L)
+  let _ = relay.step(RelayEvent::Received(1, Bytes::new(1)), 80000L)
+  let _ = relay.step(RelayEvent::Received(1, "x".to_bytes()), 130000L)
+  let result = relay.step(RelayEvent::Open(2, ip, meet_request(23, Dial)), 190000L)
+  debug_assert(reply(result, 2, 101), "listener kept alive by zero byte")
+}
+
+test "relay MAC matches the published fixed vector and public slots accept optional MACs" {
+  let slot = sample_bytes(32, 0)
+  let mac = meet_access_mac("public-example-key".to_bytes(), slot)
+  debug_assert(base64::hex_encode(mac) == "cea3ac219b10b72118cab8e5457868a5", "published SHA-256 request MAC")
+  let public = must(RelayCore::new(None))
+  let request = MeetRequest::{slot, role: Listen, mac: Some(mac)}
+  guard public.step(RelayEvent::Open(1, example_ip(), request), 0L)[0] is Listening(1) else { panic("public listener rejected optional MAC") }
+  guard RelayCore::new(Some("k".to_bytes())) is Ok(_) && RelayCore::new(Some(Bytes::new(0))).is_err() else {
+    panic("key must be nonempty")
+  }
+  let domain = test_domain()
+  let other = must(AppDomain::new(example_profile("example-tasks")))
+  let fp = sample_bytes(32, 8)
+  let group = sample_bytes(32, 9)
+  let epoch = sample_bytes(32, 10)
+  debug_assert(must(domain.inbox_slot(group, epoch, fp)) != must(other.inbox_slot(group, epoch, fp)), "scoped inbox slots")
+}
+
+test "device secret restore preserves the public card byte for byte" {
+  let domain = test_domain()
+  let original = test_identity(domain, 145)
+  let restored = must(DeviceIdentity::decode_secret(domain, original.encode_secret()))
+  debug_assert(restored.card.encode() == original.card.encode() && restored.card.fingerprint == original.card.fingerprint, "card unchanged")
+  let foreign = must(AppDomain::new(example_profile("example-tasks")))
+  debug_assert(DeviceIdentity::decode_secret(foreign, original.encode_secret()).is_err(), "device seed scope")
+}
+
+test "roster enforces single-owner linear chain, rejects malformed ops, and guards rotation" {
+  let domain = test_domain()
+  let a = test_identity(domain, 185)
+  let b = test_identity(domain, 186)
+  let c = test_identity(domain, 187)
+  let d = test_identity(domain, 188)
+  let fresh = test_identity(domain, 190)
+  let x = test_roster(domain, [a, b])
+  let invite = sample_bytes(32, 55)
+  let admit = RosterChange::Admit(c.device_card(), ReadWrite, invite)
+  let first = must(x.sign_change(a, admit, sample_bytes(32, 56)))
+  let again = must(x.sign_change(a, admit, sample_bytes(32, 57)))
+  debug_assert(first.id == again.id && first.signature != again.signature, "randomized signatures do not change operation ID")
+  let malformed = first.encode()
+  malformed[malformed.length() - 1] = (malformed[malformed.length() - 1].to_int() ^ 1).to_byte()
+  debug_assert(x.apply(must(SignedRosterOp::decode(malformed))).is_err(), "invalid signature rejected")
+  let patched_parent = owned(first.bytes)
+  sample_bytes(32, 61).blit_to(patched_parent, 0, 32, 32)
+  let invalid_parent = must(roster_op(patched_parent, must(a.sign(roster_context(domain, x.group).concat(patched_parent), sample_bytes(32, 63)))))
+  debug_assert(x.apply(invalid_parent).is_err(), "signed missing predecessor rejected")
+  // Non-owner RW and RO members cannot sign roster changes.
+  debug_assert(x.sign_change(b, RosterChange::Admit(d.device_card(), ReadOnly, sample_bytes(32, 58)), sample_bytes(32, 59)).is_err(), "non-owner RW rejected by sign_change")
+  let ro_admit = must(x.sign_change(a, RosterChange::Admit(d.device_card(), ReadOnly, sample_bytes(32, 58)), sample_bytes(32, 59)))
+  debug_assert(must(x.apply(first)) && !must(x.apply(again)), "idempotent resign")
+  let ro_admit2 = must(x.sign_change(a, RosterChange::Admit(d.device_card(), ReadOnly, sample_bytes(32, 60)), sample_bytes(32, 61)))
+  debug_assert(must(x.apply(ro_admit2)), "RO admitted")
+  let _ = ro_admit
+  debug_assert(x.sign_change(d, RosterChange::Revoke(b.card.fingerprint), sample_bytes(32, 62)).is_err(), "RO rejected by sign_change")
+  let ro_forged = forge_raw_roster_op(domain, x.group_id(), d, x.tip(), RosterChange::Revoke(b.card.fingerprint), sample_bytes(32, 62))
+  debug_assert(x.apply(ro_forged) is Err(SeepError::Authentication), "RO forged op rejected")
+  debug_assert(must(SignedRoster::decode(domain, x.group_id(), must(x.encode()))).tip() == x.tip(), "full linear roster restore")
+  let duplicate = must(x.sign_change(a, RosterChange::Admit(c.device_card(), ReadWrite, sample_bytes(32, 65)), sample_bytes(32, 66)))
+  let replay = must(x.sign_change(a, RosterChange::Admit(test_identity(domain, 189).card, ReadOnly, invite), sample_bytes(32, 67)))
+  debug_assert(x.apply(duplicate).is_err() && x.apply(replay).is_err(), "duplicate member and invite rejected")
+  // Actor ID collision tested with a distinct new device card (not an existing member's fingerprint).
+  let collision = DeviceCard::{..fresh.card, actor: c.card.actor}
+  debug_assert(x.member(collision.fingerprint).is_none() &&
+    x.current().copy().admit(first, collision, ReadOnly, sample_bytes(32, 69), false) is Err(SeepError::State),
+    "actor collision with new card rejected")
+  let absent = must(x.sign_change(a, RosterChange::Revoke(sample_bytes(32, 70)), sample_bytes(32, 71)))
+  debug_assert(x.apply(absent).is_err(), "missing member cannot be revoked")
+  let self_revoke = must(x.sign_change(a, RosterChange::Revoke(a.card.fingerprint), sample_bytes(32, 75)))
+  debug_assert(x.apply(self_revoke).is_err(), "current owner cannot revoke itself")
+  let envelopes = must(x.seal_epoch(sample_bytes(32, 73), [sample_bytes(32, 74), sample_bytes(32, 75), sample_bytes(32, 76), sample_bytes(32, 77)]))
+  let missing = must(x.sign_change(a, RosterChange::EpochAdvance([envelopes[0]]), sample_bytes(32, 78)))
+  let reversed = [envelopes[3], envelopes[2], envelopes[1], envelopes[0]]
+  let unordered = must(x.sign_change(a, RosterChange::EpochAdvance(reversed), sample_bytes(32, 79)))
+  debug_assert(x.apply(missing).is_err() && x.apply(unordered).is_err(), "missing and unordered recipients rejected")
+  let base = x.copy()
+  let remove = must(base.sign_change(a, RosterChange::Revoke(b.card.fingerprint), sample_bytes(32, 72)))
+  debug_assert(must(base.apply(remove)) && base.needs_epoch(), "revoked member puts roster in rotating state")
+  let old_recipients = must(base.sign_change(a, RosterChange::EpochAdvance(envelopes), sample_bytes(32, 80)))
+  debug_assert(base.apply(old_recipients).is_err() && base.open_epoch(b).is_err(), "revoked device excluded from rotation")
+}
+
+test "revoked RW device cannot back-sign Revoke(owner) or Admit(new) on old predecessors (r1, r2)" {
+  let domain = test_domain()
+  let a = test_identity(domain, 230)
+  let x = test_identity(domain, 231)
+  let m = test_identity(domain, 232)
+  let y = test_identity(domain, 233)
+  let roster = test_roster(domain, [a, x])
+  let early_tip = roster.tip()
+  let admit_m = must(roster.sign_change(a, RosterChange::Admit(m.device_card(), ReadWrite, sample_bytes(32, 91)), sample_bytes(32, 92)))
+  debug_assert(must(roster.apply(admit_m)), "m admitted")
+  let old_tip = roster.tip()
+  let rev_x = must(roster.sign_change(a, RosterChange::Revoke(x.card.fingerprint), sample_bytes(32, 93)))
+  debug_assert(must(roster.apply(rev_x)), "x revoked")
+  let tip_after_revoke = roster.tip()
+  // r1: revoked RW x forges Revoke(a) on old_tip -> rejected, roster untouched.
+  let forged_revoke = forge_raw_roster_op(domain, roster.group_id(), x, old_tip, RosterChange::Revoke(a.card.fingerprint), sample_bytes(32, 94))
+  debug_assert(roster.apply(forged_revoke) is Err(SeepError::Authentication), "r1 apply rejected")
+  debug_assert(roster.reconcile(old_tip, [forged_revoke]) is Err(SeepError::Authentication), "r1 reconcile rejected")
+  debug_assert(!roster.is_forked() && roster.tip() == tip_after_revoke && roster.member(a.card.fingerprint).is_some() && roster.member(x.card.fingerprint).is_none(), "r1 state unchanged")
+  // r2: revoked RW x forges Admit(y) on even earlier early_tip -> rejected, y not admitted.
+  let forged_admit = forge_raw_roster_op(domain, roster.group_id(), x, early_tip, RosterChange::Admit(y.device_card(), ReadWrite, sample_bytes(32, 95)), sample_bytes(32, 96))
+  debug_assert(roster.apply(forged_admit) is Err(SeepError::Authentication), "r2 apply rejected")
+  debug_assert(roster.reconcile(early_tip, [forged_admit]) is Err(SeepError::Authentication), "r2 reconcile rejected")
+  debug_assert(!roster.is_forked() && roster.tip() == tip_after_revoke && roster.member(y.card.fingerprint).is_none(), "r2 y not admitted")
+}
+
+test "TransferOwner hands off authority, rejects old owner continuation, and freezes on back-sign" {
+  let domain = test_domain()
+  let a = test_identity(domain, 234)
+  let b = test_identity(domain, 235)
+  let ro = test_identity(domain, 236)
+  let z = test_identity(domain, 237)
+  let roster = test_roster(domain, [a, b])
+  let admit_ro = must(roster.sign_change(a, RosterChange::Admit(ro.device_card(), ReadOnly, sample_bytes(32, 101)), sample_bytes(32, 102)))
+  debug_assert(must(roster.apply(admit_ro)), "ro admitted")
+  // Cannot transfer to self or to ReadOnly member.
+  let to_self = must(roster.sign_change(a, RosterChange::TransferOwner(a.card.fingerprint), sample_bytes(32, 103)))
+  let to_ro = must(roster.sign_change(a, RosterChange::TransferOwner(ro.card.fingerprint), sample_bytes(32, 104)))
+  debug_assert(roster.apply(to_self).is_err() && roster.apply(to_ro).is_err(), "transfer requires distinct active RW target")
+  let pre_transfer_tip = roster.tip()
+  let transfer = must(roster.sign_change(a, RosterChange::TransferOwner(b.card.fingerprint), sample_bytes(32, 105)))
+  debug_assert(must(roster.apply(transfer)) && roster.owner() == b.card.fingerprint, "ownership transferred to b")
+  // New owner b can revoke old owner a and advance epoch.
+  let rev_a = must(roster.sign_change(b, RosterChange::Revoke(a.card.fingerprint), sample_bytes(32, 106)))
+  debug_assert(must(roster.apply(rev_a)) && roster.member(a.card.fingerprint).is_none(), "b revoked a")
+  let new_key = sample_bytes(32, 107)
+  let envs = must(roster.seal_epoch(new_key, [sample_bytes(32, 108), sample_bytes(32, 109)]))
+  let adv = must(roster.sign_change(b, RosterChange::EpochAdvance(envs), sample_bytes(32, 110)))
+  debug_assert(must(roster.apply(adv)) && must(roster.open_epoch(b)) == new_key && roster.open_epoch(a).is_err(), "epoch advanced without a")
+  // Old owner a trying to extend at current tip is rejected with Authentication.
+  debug_assert(roster.sign_change(a, RosterChange::Admit(z.device_card(), ReadWrite, sample_bytes(32, 111)), sample_bytes(32, 112)) is Err(SeepError::Authentication), "old owner sign_change rejected")
+  let a_extend = forge_raw_roster_op(domain, roster.group_id(), a, roster.tip(), RosterChange::Admit(z.device_card(), ReadWrite, sample_bytes(32, 111)), sample_bytes(32, 112))
+  debug_assert(roster.apply(a_extend) is Err(SeepError::Authentication) && !roster.is_forked(), "old owner continuation rejected without fork")
+  // Old owner a back-signing on pre_transfer_tip triggers fail-closed fork and never takes over.
+  let a_backsign = forge_raw_roster_op(domain, roster.group_id(), a, pre_transfer_tip, RosterChange::Revoke(b.card.fingerprint), sample_bytes(32, 113))
+  debug_assert(must(roster.apply(a_backsign)) && roster.is_forked() && roster.tip() == pre_transfer_tip, "old owner back-sign freezes fail-closed")
+  debug_assert(roster.member(b.card.fingerprint).is_some() && roster.open_epoch(b).is_err() && roster.sign_change(a, RosterChange::Revoke(b.card.fingerprint), sample_bytes(32, 114)).is_err(), "frozen roster blocks takeover")
+}
+
+test "InviteExchange rejects tampered commit and tampered reveal on both sides" {
+  let domain = test_domain()
+  let code = must(InviteCode::new(ReadWrite, sample_bytes(32, 120), InviteEndpoint::RelaySlot(sample_bytes(32, 121))))
+  let ekm = sample_bytes(32, 122)
+  let fp1 = sample_bytes(32, 123)
+  let fp2 = sample_bytes(32, 124)
+  // Tampered commit length rejected immediately.
+  let r1 = must(InviteExchange::new(domain, code, Responder, ekm, fp1, fp2, sample_bytes(32, 125)))
+  debug_assert(r1.step(RevealMessage::CommitInitiator(sample_bytes(16, 1))) is Err(SeepError::Authentication), "short commit rejected")
+  // Tampered commit bytes cause reveal check to fail on responder.
+  let c2 = must(InviteExchange::new(domain, code, Initiator, ekm, fp1, fp2, sample_bytes(32, 126)))
+  let r2 = must(InviteExchange::new(domain, code, Responder, ekm, fp1, fp2, sample_bytes(32, 127)))
+  guard must(c2.start()) is RevealMessage::CommitInitiator(ci) else { panic("commit") }
+  let bad_ci = owned(ci)
+  bad_ci[0] = (bad_ci[0].to_int() ^ 1).to_byte()
+  guard must(r2.step(RevealMessage::CommitInitiator(bad_ci))) is Some(cr) else { panic("responder commit") }
+  guard must(c2.step(cr)) is Some(ri) else { panic("initiator reveal") }
+  debug_assert(r2.step(ri) is Err(SeepError::Authentication) && r2.sas().is_none(), "tampered initiator commit fails reveal")
+  // Tampered responder reveal fails on initiator.
+  let c3 = must(InviteExchange::new(domain, code, Initiator, ekm, fp1, fp2, sample_bytes(32, 128)))
+  let r3 = must(InviteExchange::new(domain, code, Responder, ekm, fp1, fp2, sample_bytes(32, 129)))
+  guard must(r3.step(must(c3.start()))) is Some(cr3) else { panic("cr3") }
+  guard must(c3.step(cr3)) is Some(ri3) else { panic("ri3") }
+  guard must(r3.step(ri3)) is Some(RevealMessage::RevealResponder(rr3)) else { panic("rr3") }
+  let bad_rr = owned(rr3)
+  bad_rr[0] = (bad_rr[0].to_int() ^ 1).to_byte()
+  debug_assert(c3.step(RevealMessage::RevealResponder(bad_rr)) is Err(SeepError::Authentication) && c3.sas().is_none(), "tampered responder reveal rejected")
+}
