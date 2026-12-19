@@ -11566,6 +11566,23 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved via `
 | `node_ref` | 5k Causal DotStore merge + live projection | 272.710 | 254.103 | 290.828 | 27270.99 | 87.26 MiB | 1.00x |
 | `pion_native` | 5k Causal DotStore merge + live projection | **198.523** | **194.633** | **201.972** | **19852.27** | **17.52 MiB** | **1.37x** |
 
+### `dstate_sync` v0.2.0 vs v0.1.0 and Node.js
+
+Linux x86-64 (Ryzen 7 PRO 8845HS), Node.js 24.22.1 and Pion compiler
+`7174faf9`. One warmup and nine rotating rounds of `scripts/bench_compare.py`
+ran the existing 5k DotStore merge and canonical projection workload.
+All 10,000-op runs produced 41 identical stdout bytes
+(SHA-256 `968aee8ea6feb1476de98b321260eecdcad3b4defc99dd4978176599197f7f41`).
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup vs Node.js |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Node.js reference | 78.406 | 72.246 | 109.742 | 7,840.60 | 86.27 MiB | 1.00x |
+| Pion v0.1.0 | 114.780 | 106.744 | 133.457 | 11,478.04 | 17.79 MiB | 0.68x |
+| Pion v0.2.0 | 115.636 | 106.374 | 122.462 | 11,563.63 | 17.78 MiB | 0.68x |
+
+The Pion median rose by 0.856 ms (+0.75%) and its p95 fell by 10.995 ms
+(−8.24%). Node.js was 1.47x faster at the median on this host.
+
 ## rgbe 0.1.0 vs three.js r187 HDRLoader
 
 `sh packages/rgbe/bench/run_bench.sh`: one deterministic 2048 x 1024 `.hdr` file (4.14 MB, adaptive RLE: smooth sky with a sun above the horizon, noisy ground below it) decoded 10 times per process; stdout is the size and FNV-1a-32 of the last decoded buffer, so the float32 and half-float texels are bit-identical between the two implementations. three.js r187 runs on Node.js v24.22.1 (`HDRLoader.parse`, `FloatType` / `HalfFloatType`); its times include Node.js startup and module loading (~40 ms per process). Pion is `pionc build --release`, Linux x86_64.
