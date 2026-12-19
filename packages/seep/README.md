@@ -20,9 +20,15 @@ return effects, and use a host-supplied monotonic clock.
 - **Blob and object storage** — supply the verified manifest, durable chunk bits,
   and reads requested by the engine. Carry out `BlindEffect` operations through
   the four-method `BlindStore` interface.
-- **Local durability** — acknowledge the matching token only after the snapshot,
-  verified chunk, or partial range is durable. At most one write is outstanding. Until the positive ACK,
-  the engine keeps the preceding state and chunk bits in its offers.
+- **Local durability** — incremental state updates (`Local`, `Range`, `Delta`,
+  `DeltaPart`) emit `PersistDelta(token, batch)` for the host to apply in
+  arrival order via `apply_batch_checked` and make durable, while full catalog
+  reconciliation emits `PersistState(token, store)`. Hosts must handle both
+  `PersistDelta` and `PersistState` (as well as `PersistChunk`, `PersistPartial`,
+  and `PersistRoster`) and acknowledge the matching token with `DurableAck`
+  only after the update is durable, otherwise the single durability fence never
+  advances. At most one write is outstanding; until the positive ACK, the engine
+  keeps the preceding state and chunk bits in its offers.
 
 Core source is Pion. Its TLS dependency uses the package registry's native
 acceleration backend on supported hosts and its Pion backend on Wasm32.
@@ -50,6 +56,32 @@ Current connections use full CNSA 2.0 raw-public-key mutual TLS.
   published. During that window raw-key mutual TLS only carries signed roster
   catch-up. Read-only members can relay signed roster operations. Content
   exchange requires proof of the current epoch.
+  - **Retired/former owner key & signing discipline:** Because equivocation
+    detection freezes any node that observes two distinct valid operations by
+    the owner at a given predecessor, an old owner key that already transferred
+    ownership can still cause nodes receiving a conflicting back-signed
+    operation on a historical predecessor to freeze permanently (`forked = true`),
+    preventing silent takeover or split-brain. **Retired devices** must destroy
+    their old signing key; **devices that remain in the group after transferring
+    ownership** (each device holds a single identity key) must never back-sign
+    conflicting operations against historical predecessors. Recovering from a frozen roster
+    requires creating a new group. Likewise, the host must apply and durably
+    persist each locally signed roster change before signing the next one, and
+    must never hand a locally signed roster change to any peer, pairing session,
+    or passive storage before local durability completes.
+  - **Active `ReadWrite` trust boundary:** All active `ReadWrite` members share
+    a common trust boundary over CRDT data writes and causal context
+    (`DotContext`). Enforcing write revocation relies on revoking the member
+    and advancing the epoch (`Revoke` + `EpochAdvance`), not on unsigned causal
+    context validation between active writers. Any compromised active
+    `ReadWrite` member can forge future sequence numbers for another actor,
+    causing the victim device's subsequent local writes to fail loud with
+    `SeepError::State` (note that re-submitting an older `LocalDelta` already
+    superseded by a newer local write also triggers `SeepError::State`, as it
+    is indistinguishable in final state from a future-sequence swallow); even
+    after revoking the compromised member, those forged future sequence numbers
+    remain in the causal context, so full recovery requires the victim device
+    to rejoin with a fresh device identity.
 - **Invitation.** A distinct four-character application prefix identifies the
   role. The remaining 95 characters encode 71 bytes using unpadded base64url.
   The body encodes the endpoint kind, 32-byte secret, and either an IP address
