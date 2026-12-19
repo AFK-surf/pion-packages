@@ -11664,3 +11664,25 @@ Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved)
 Stdout SHA-256 verified identical across implementations and rounds: binary `ca991b56a4ae1c3620b763cf50b5ec03e29f186d1191b181086c44dab313fa37`, ASCII `598e5562fd1aea7bd11763c223d8532cff0e92898ab3ea35e29033a57600eaec`.
 
 On Binary STL Pion is behind (`0.75x`, higher RSS `52.23 MiB` vs `26.98 MiB`) because `parse_stl` materializes the full `StlMesh` arrays (`normals`, `vertices`, `attributes`) whereas `stl_io::create_stl_reader` streams one triangle at a time. On ASCII STL Pion is ahead (`1.23x`) despite materializing the full mesh.
+
+## seep_s3 0.1.0 vs Node.js reference
+
+`sh packages/seep_s3/bench/run_bench.sh`: 2,000 AWS SigV4 `PutObject` request signings + `ListObjectsV2` XML response parses on Linux x86_64 (`pionc build --release` vs Node.js v24.22.1; `pion_native` executes full strict DOM XML validation and endpoint checks while `node_ref` uses lightweight regex XML extraction on the same 3-entry response subset). Stdout SHA-256 verified identical across all implementations and rounds (`307c90a1a56b2bc052636fa716eccbd66c90c3e0d24922feaa9d274d470a43a2`).
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Ops: `2000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs node_ref) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `node_ref` | 76.680 | 69.721 | 87.549 | 38339.96 | 59.34 MiB | 1.00x (baseline) |
+| `pion_native` | **29.635** | **27.568** | **30.938** | **14817.62** | **1.89 MiB** | **2.59x** |
+
+## seep_webdav 0.1.0 vs Node.js reference
+
+`sh packages/seep_webdav/bench/run_bench.sh`: 2,000 RFC 4918 `PROPFIND` `DAV:multistatus` XML parses + atomic `PUT->MOVE` publish plans on Linux x86_64 (`pionc build --release` vs Node.js v24.22.1; `pion_native` runs full namespace-aware DOM XML parsing, strict percent-decoding, direct-child validation, and full `PUT`/`MOVE` request planning while `node_ref` uses lightweight regex extraction and only computes the final destination URL rather than generating complete temporary `PUT`/`MOVE` publish plans — the `1.55x` figure applies strictly to this fixed sample). Stdout SHA-256 verified identical across all implementations and rounds (`1d6b2b22859b0c69ee91a995b9f93ba06689c21c317b5ff89696f6e4faeb59dd`).
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Ops: `2000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs node_ref) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `node_ref` | 34.727 | 33.765 | 45.322 | 17363.36 | 50.20 MiB | 1.00x (baseline) |
+| `pion_native` | **22.393** | **21.729** | **23.465** | **11196.28** | **1.88 MiB** | **1.55x** |

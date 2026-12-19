@@ -1,0 +1,577 @@
+///| Public Sans-IO API for `seep_webdav`.
+
+///| Validate a WebDAV configuration and return its normalized `base_path` (always starts and ends with `/`).
+pub fn validate_config(cfg : WebDavConfig) -> Result[String, WebDavError] {
+  match validate_and_resolve_dav(cfg) {
+    Ok(ep) => Ok(ep.base_path)
+    Err(e) => Err(e)
+  }
+}
+
+///| Strictly percent-encode a relative WebDAV path segment-by-segment.
+pub fn encode_rel_path(rel_path : String) -> Result[String, WebDavError] {
+  encode_rel_path_impl(rel_path, false)
+}
+
+///| Build an `Authorization` header value for `WebDavAuth`, or `None` for `NoAuth`.
+pub fn build_auth_header(auth : WebDavAuth) -> Result[Option[String], WebDavError] {
+  build_auth_header_impl(auth)
+}
+
+///| Evaluate a redirect target (`Location` header) against origin and transport policy.
+///| Cross-origin redirects NEVER carry `Authorization`.
+pub fn evaluate_redirect(
+  cfg : WebDavConfig,
+  original_url : String,
+  location : String,
+) -> RedirectDecision {
+  evaluate_redirect_impl(cfg, original_url, location)
+}
+
+///| Map a blob tag into a 256-bucket two-hex-character subdirectory path (`<prefix>/<2hex>/<blob_tag>[/<leaf>]`).
+///| Uniformly shards entries across 256 subdirectories to reduce per-directory fan-out by ~256x
+///| (not a hard upper bound of <= 256 items per bucket).
+pub fn bucketed_blob_path(
+  prefix : String,
+  blob_tag : String,
+  leaf : Option[String],
+) -> Result[String, WebDavError] {
+  bucketed_blob_path_impl(prefix, blob_tag, leaf)
+}
+
+fn parse_retry_after(header_opt : Option[String]) -> (Option[Int64], Option[String]) {
+  match header_opt {
+    None => (None, None)
+    Some(raw) => {
+      let trimmed = trim_ws(raw)
+      if trimmed.length() == 0 {
+        return (None, None)
+      }
+      match parse_nonneg_i64(trimmed) {
+        Some(secs) => {
+          let ms = if secs > 9223372036854775L {
+            9223372036854775000L
+          } else {
+            secs * 1000L
+          }
+          (Some(ms), Some(trimmed))
+        }
+        None => (None, Some(trimmed))
+      }
+    }
+  }
+}
+
+fn classify_dav_http_error(resp : HttpResponseView) -> WebDavError {
+  let s = resp.status
+  let detail = "HTTP " + s.to_string()
+  if s == 401 || s == 403 {
+    WebDavError::AuthFailed(s, detail)
+  } else if s == 404 || s == 410 {
+    WebDavError::NotFound(s, detail)
+  } else if s == 409 {
+    WebDavError::Conflict(detail)
+  } else if s == 412 {
+    WebDavError::PreconditionFailed(detail)
+  } else if s == 423 {
+    let (retry_ms, retry_raw) = parse_retry_after(resp.header("retry-after"))
+    WebDavError::Locked(retry_ms, retry_raw, detail)
+  } else if s == 507 {
+    WebDavError::QuotaExceeded(detail)
+  } else if s == 429 || (s >= 500 && s <= 599) {
+    let (retry_ms, retry_raw) = parse_retry_after(resp.header("retry-after"))
+    WebDavError::RateLimited(s, retry_ms, retry_raw, detail)
+  } else {
+    WebDavError::InvalidResponse("unexpected status " + s.to_string())
+  }
+}
+
+fn build_dav_request(
+  cfg : WebDavConfig,
+  method : String,
+  rel_path : String,
+  allow_empty_rel : Bool,
+  trailing_slash : Bool,
+  extra_headers : Array[HttpHeader],
+  body : Bytes,
+) -> Result[HttpRequestSpec, WebDavError] {
+  let ep = match validate_and_resolve_dav(cfg) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let auth_opt = match build_auth_header_impl(cfg.auth) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let encoded_rel = match encode_rel_path_impl(rel_path, allow_empty_rel) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let full_path = if encoded_rel.length() == 0 {
+    ep.base_path
+  } else if trailing_slash {
+    ep.base_path + encoded_rel + "/"
+  } else {
+    ep.base_path + encoded_rel
+  }
+  let headers : Array[HttpHeader] = [HttpHeader::new("host", ep.host_header)]
+  match auth_opt {
+    Some(a) => headers.push(HttpHeader::new("authorization", a))
+    None => ()
+  }
+  let mut i = 0
+  while i < extra_headers.length() {
+    headers.push(extra_headers[i])
+    i = i + 1
+  }
+  Ok(
+    HttpRequestSpec::{
+      method: method,
+      url: ep.origin_prefix + full_path,
+      path: full_path,
+      headers: headers,
+      body: body,
+      allow_redirects: false,
+    },
+  )
+}
+
+///| Plan top-down `MKCOL` requests for missing ancestor directories of `object_rel_path`.
+pub fn plan_mkcol_requests(
+  cfg : WebDavConfig,
+  object_rel_path : String,
+  known_dirs : Map[String, Bool],
+) -> Result[Array[(String, HttpRequestSpec)], WebDavError] {
+  let segs = match split_rel_segments(object_rel_path, false) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let result : Array[(String, HttpRequestSpec)] = []
+  if segs.length() <= 1 {
+    return Ok(result)
+  }
+  let dir_sb = StringBuilder::with_capacity(object_rel_path.length())
+  let mut i = 0
+  while i < segs.length() - 1 {
+    if i > 0 {
+      dir_sb.write_byte(b'/')
+    }
+    dir_sb.write_string(segs[i])
+    let dir_path = dir_sb.to_string()
+    let already_known = match known_dirs.get(dir_path) {
+      Some(true) => true
+      _ => false
+    }
+    if !already_known {
+      let req = match build_dav_request(cfg, "MKCOL", dir_path, false, true, [], "".to_bytes()) {
+        Ok(r) => r
+        Err(e) => return Err(e)
+      }
+      result.push((dir_path, req))
+    }
+    i = i + 1
+  }
+  Ok(result)
+}
+
+///| Parse a `MKCOL` response per RFC 4918 §9.3.1:
+///| `201` -> `Ready`; `405` -> `VerifyExisting` (host must verify via `PROPFIND Depth: 0`
+///| that target is a collection, not a plain file); `409` -> `NeedsParent`.
+pub fn parse_mkcol_response(resp : HttpResponseView) -> Result[MkcolOutcome, WebDavError] {
+  if resp.status == 201 {
+    return Ok(MkcolOutcome::Ready)
+  }
+  if resp.status == 405 {
+    return Ok(MkcolOutcome::VerifyExisting)
+  }
+  if resp.status == 409 {
+    return Ok(MkcolOutcome::NeedsParent)
+  }
+  Err(classify_dav_http_error(resp))
+}
+
+///| Verify a `PROPFIND Depth: 0` response after `MKCOL 405 VerifyExisting`.
+///| Returns `Ok(())` only if the unique target has an explicit `2xx` `{DAV:}resourcetype`
+///| confirming `ResourceKind::Collection` (never inferred from a trailing slash).
+pub fn verify_collection_depth0(
+  cfg : WebDavConfig,
+  dir_rel_path : String,
+  resp : HttpResponseView,
+  limits : PropfindLimits,
+) -> Result[Unit, WebDavError] {
+  let parsed = match parse_propfind_response(cfg, dir_rel_path, DavDepth::Zero, resp, limits) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  if parsed.entries.length() != 1 {
+    return Err(
+      WebDavError::InvalidResponse(
+        "PROPFIND Depth: 0 must return exactly one entry for target",
+      ),
+    )
+  }
+  match parsed.entries[0].kind {
+    ResourceKind::Collection =>
+    if parsed.incomplete {
+      Err(WebDavError::InvalidResponse("PROPFIND Depth: 0 response was incomplete"))
+    } else {
+      Ok(())
+    }
+    ResourceKind::File =>
+    Err(
+      WebDavError::Conflict(
+        "existing resource at '" + dir_rel_path + "' is not a collection",
+      ),
+    )
+    ResourceKind::Unknown =>
+    Err(
+      WebDavError::InvalidResponse(
+        "PROPFIND Depth: 0 could not determine DAV:resourcetype for '" + dir_rel_path + "'",
+      ),
+    )
+  }
+}
+
+///| Build a `PROPFIND` request (`Depth: 0` or `Depth: 1`).
+pub fn propfind_request(
+  cfg : WebDavConfig,
+  dir_rel_path : String,
+  depth : DavDepth,
+) -> Result[HttpRequestSpec, WebDavError] {
+  let depth_str = match depth {
+    DavDepth::Zero => "0"
+    DavDepth::One => "1"
+  }
+  let body = propfind_body_xml.to_bytes()
+  let extra : Array[HttpHeader] = [
+    HttpHeader::new("depth", depth_str),
+    HttpHeader::new("content-type", "application/xml; charset=utf-8"),
+    HttpHeader::new("content-length", body.length().to_string()),
+  ]
+  build_dav_request(cfg, "PROPFIND", dir_rel_path, true, true, extra, body)
+}
+
+///| Parse a `207 Multi-Status` `DAV:multistatus` XML response with strict namespace,
+///| depth-scope (`Depth: 0` returns self; `Depth: 1` returns direct children only),
+///| completeness, traversal, and server item limit checks.
+pub fn parse_propfind_response(
+  cfg : WebDavConfig,
+  requested_rel_path : String,
+  depth : DavDepth,
+  resp : HttpResponseView,
+  limits : PropfindLimits,
+) -> Result[PropfindResult, WebDavError] {
+  let ep = match validate_and_resolve_dav(cfg) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if resp.status != 207 {
+    return Err(classify_dav_http_error(resp))
+  }
+  parse_propfind_xml(ep, requested_rel_path, depth, resp.body, limits)
+}
+
+fn validate_token_part(label : String, s : String) -> Result[Unit, WebDavError] {
+  if s.length() == 0 {
+    return Err(WebDavError::InvalidPath(label + " cannot be empty"))
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c == 45 ||
+    c == 46 ||
+    c == 95
+    if !ok {
+      return Err(WebDavError::InvalidPath(label + " contains invalid character"))
+    }
+    i = i + 1
+  }
+  if s == "." || s == ".." {
+    return Err(WebDavError::InvalidPath(label + " cannot be dot segment"))
+  }
+  Ok(())
+}
+
+///| Plan an atomic publish sequence: `PUT <temp_dir>/<tag>-<nonce>.part` followed by `MOVE` to `dest_rel_path`.
+pub fn plan_atomic_publish(
+  cfg : WebDavConfig,
+  temp_dir : String,
+  tag : String,
+  nonce : String,
+  dest_rel_path : String,
+  body : Bytes,
+  overwrite : Bool,
+) -> Result[AtomicPublishPlan, WebDavError] {
+  match validate_token_part("tag", tag) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match validate_token_part("nonce", nonce) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let ep = match validate_and_resolve_dav(cfg) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let effective_tmp = if temp_dir.length() == 0 { "tmp" } else { temp_dir }
+  let temp_rel_path = effective_tmp + "/" + tag + "-" + nonce + ".part"
+  let dest_encoded = match encode_rel_path_impl(dest_rel_path, false) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let dest_url = ep.origin_prefix + ep.base_path + dest_encoded
+  let put_extra : Array[HttpHeader] = [
+    HttpHeader::new("content-type", "application/octet-stream"),
+    HttpHeader::new("content-length", body.length().to_string()),
+  ]
+  let put_req = match build_dav_request(cfg, "PUT", temp_rel_path, false, false, put_extra, body) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  let move_extra : Array[HttpHeader] = [
+    HttpHeader::new("destination", dest_url),
+    HttpHeader::new("overwrite", if overwrite { "T" } else { "F" }),
+  ]
+  let move_req = match
+  build_dav_request(cfg, "MOVE", temp_rel_path, false, false, move_extra, "".to_bytes()) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  Ok(
+    AtomicPublishPlan::{
+      put_request: put_req,
+      move_request: move_req,
+      temp_rel_path: temp_rel_path,
+      dest_rel_path: dest_rel_path,
+    },
+  )
+}
+
+///| Parse a `PUT` response (`200`/`201`/`204`), returning optional `ETag`.
+pub fn parse_put_response(resp : HttpResponseView) -> Result[Option[String], WebDavError] {
+  if resp.status == 200 || resp.status == 201 || resp.status == 204 {
+    return Ok(resp.header("etag"))
+  }
+  Err(classify_dav_http_error(resp))
+}
+
+///| Parse a `MOVE` response (`201`/`204`).
+pub fn parse_move_response(resp : HttpResponseView) -> Result[Unit, WebDavError] {
+  if resp.status == 201 || resp.status == 204 {
+    return Ok(())
+  }
+  Err(classify_dav_http_error(resp))
+}
+
+///| Build a `GET` request with optional byte range.
+pub fn get_request(
+  cfg : WebDavConfig,
+  rel_path : String,
+  range_opt : Option[ByteRange],
+) -> Result[HttpRequestSpec, WebDavError] {
+  let extra : Array[HttpHeader] = []
+  match range_opt {
+    Some(r) => {
+      if r.start < 0L || r.end_inclusive < r.start {
+        return Err(WebDavError::InvalidConfig("invalid byte range"))
+      }
+      extra.push(
+        HttpHeader::new(
+          "range",
+          "bytes=" + r.start.to_string() + "-" + r.end_inclusive.to_string(),
+        ),
+      )
+    }
+    None => ()
+  }
+  build_dav_request(cfg, "GET", rel_path, false, false, extra, "".to_bytes())
+}
+
+fn verify_dav_content_length(resp : HttpResponseView, body_len : Int64) -> Result[Unit, WebDavError] {
+  let cls = resp.headers_named("content-length")
+  let mut i = 0
+  while i < cls.length() {
+    match parse_nonneg_i64(trim_ws(cls[i])) {
+      Some(cl) =>
+      if cl != body_len {
+        return Err(WebDavError::InvalidResponse("Content-Length does not match body length"))
+      }
+      None => return Err(WebDavError::InvalidResponse("invalid Content-Length header"))
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn parse_dav_content_range(header : String) -> Result[(Int64, Int64, Option[Int64]), WebDavError] {
+  let trimmed = trim_ws(header)
+  if !str_starts_with(trimmed, "bytes ") {
+    return Err(WebDavError::InvalidResponse("Content-Range must start with 'bytes '"))
+  }
+  let rest = trimmed.slice(6, trimmed.length())
+  let mut slash = -1
+  let mut dash = -1
+  let mut i = 0
+  while i < rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 45 && dash < 0 {
+      dash = i
+    } else if c == 47 && slash < 0 {
+      slash = i
+    }
+    i = i + 1
+  }
+  if dash <= 0 || slash <= dash + 1 || slash >= rest.length() - 1 {
+    return Err(WebDavError::InvalidResponse("malformed Content-Range: " + header))
+  }
+  let start = match parse_nonneg_i64(rest.slice(0, dash)) {
+    Some(v) => v
+    None => return Err(WebDavError::InvalidResponse("invalid Content-Range start"))
+  }
+  let end_inc = match parse_nonneg_i64(rest.slice(dash + 1, slash)) {
+    Some(v) => v
+    None => return Err(WebDavError::InvalidResponse("invalid Content-Range end"))
+  }
+  if end_inc < start {
+    return Err(WebDavError::InvalidResponse("Content-Range end < start"))
+  }
+  let total_str = rest.slice(slash + 1, rest.length())
+  let total_opt = if total_str == "*" {
+    None
+  } else {
+    match parse_nonneg_i64(total_str) {
+      Some(t) => {
+        if t <= end_inc {
+          return Err(WebDavError::InvalidResponse("Content-Range total <= end"))
+        }
+        Some(t)
+      }
+      None => return Err(WebDavError::InvalidResponse("invalid Content-Range total"))
+    }
+  }
+  Ok((start, end_inc, total_opt))
+}
+
+///| Parse a `GET` response enforcing RFC 9110 §15.3.7 single-range verification,
+///| `Content-Length` consistency on both `200` and `206`, and `max_bytes`.
+pub fn parse_get_response(
+  resp : HttpResponseView,
+  range_opt : Option[ByteRange],
+  max_bytes : Int64,
+) -> Result[GetResult, WebDavError] {
+  if max_bytes < 0L {
+    return Err(WebDavError::InvalidConfig("max_bytes must be non-negative"))
+  }
+  let body_len = resp.body.length().to_int64()
+  match range_opt {
+    None => {
+      if resp.status != 200 {
+        return Err(classify_dav_http_error(resp))
+      }
+      if body_len > max_bytes {
+        return Err(WebDavError::SizeLimitExceeded(body_len, max_bytes))
+      }
+      match verify_dav_content_length(resp, body_len) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      Ok(
+        GetResult::{
+          body: resp.body,
+          etag: resp.header("etag"),
+          content_length: body_len,
+          range_start: None,
+          range_end_inclusive: None,
+          total_size: Some(body_len),
+          satisfaction: RangeSatisfaction::Exact,
+        },
+      )
+    }
+    Some(req_range) => {
+      if req_range.start < 0L || req_range.end_inclusive < req_range.start {
+        return Err(WebDavError::InvalidConfig("invalid byte range"))
+      }
+      if resp.status == 200 {
+        return Err(
+          WebDavError::InvalidResponse("expected 206 Partial Content for ranged GET, got 200"),
+        )
+      }
+      if resp.status != 206 {
+        return Err(classify_dav_http_error(resp))
+      }
+      if body_len > max_bytes {
+        return Err(WebDavError::SizeLimitExceeded(body_len, max_bytes))
+      }
+      match verify_dav_content_length(resp, body_len) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      let cr_headers = resp.headers_named("content-range")
+      if cr_headers.length() == 0 {
+        return Err(WebDavError::InvalidResponse("206 response missing Content-Range header"))
+      }
+      if cr_headers.length() > 1 {
+        return Err(
+          WebDavError::InvalidResponse("206 response contains multiple Content-Range headers"),
+        )
+      }
+      let (r_start, r_end, total_opt) = match parse_dav_content_range(cr_headers[0]) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      if r_start != req_range.start || r_end > req_range.end_inclusive {
+        return Err(
+          WebDavError::InvalidResponse("Content-Range does not match requested byte range"),
+        )
+      }
+      let expected_len = r_end - r_start + 1L
+      if body_len != expected_len {
+        return Err(WebDavError::InvalidResponse("206 body length does not match Content-Range"))
+      }
+      let satisfaction = if r_end == req_range.end_inclusive {
+        RangeSatisfaction::Exact
+      } else {
+        match total_opt {
+          Some(total) =>
+          if r_end + 1L == total {
+            RangeSatisfaction::EofTruncated
+          } else {
+            RangeSatisfaction::Partial
+          }
+          None => RangeSatisfaction::Partial
+        }
+      }
+      Ok(
+        GetResult::{
+          body: resp.body,
+          etag: resp.header("etag"),
+          content_length: body_len,
+          range_start: Some(r_start),
+          range_end_inclusive: Some(r_end),
+          total_size: total_opt,
+          satisfaction: satisfaction,
+        },
+      )
+    }
+  }
+}
+
+///| Build a `DELETE` request.
+pub fn delete_request(cfg : WebDavConfig, rel_path : String) -> Result[HttpRequestSpec, WebDavError] {
+  build_dav_request(cfg, "DELETE", rel_path, false, false, [], "".to_bytes())
+}
+
+///| Parse a `DELETE` response (`200`/`204`/`404` -> `Deleted`; `202` -> `AcceptedPending`).
+pub fn parse_delete_response(resp : HttpResponseView) -> Result[DeleteOutcome, WebDavError] {
+  if resp.status == 200 || resp.status == 204 || resp.status == 404 {
+    return Ok(DeleteOutcome::Deleted)
+  }
+  if resp.status == 202 {
+    return Ok(DeleteOutcome::AcceptedPending)
+  }
+  Err(classify_dav_http_error(resp))
+}
