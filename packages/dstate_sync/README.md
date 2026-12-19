@@ -1,6 +1,6 @@
 # `dstate_sync`
 
-Pure-Pion, zero-`World`, Wasm32-compatible decentralized Causal `DotStore` Delta-State CRDT synchronization core (`v0.1.0`, MIT).
+Pure-Pion, zero-`World`, Wasm32-compatible decentralized Causal `DotStore` Delta-State CRDT synchronization core (`v0.2.0`, MIT).
 
 ## Modules
 
@@ -10,6 +10,48 @@ Pure-Pion, zero-`World`, Wasm32-compatible decentralized Causal `DotStore` Delta
 - **`roster.pion`**: Decentralized remove-wins membership roster (`Roster`, `RosterEntry`, `MemberRole`, `MemberStatus`) with deterministic `(epoch, issuer, sorted_members)` tie-breaking, deep-copied member accessors, `Int64::MAX` overflow guards, persistent single-use invite redemption (`InviteLedger::restore` / `export_redeemed`), and directed per-epoch envelopes (`EpochEnvelope`).
 - **`reconcile.pion`**: Exact interval-based `DotContext` (`floor` + sorted disjoint closed intervals with `O(n + m log m)` `subtract_dots` — linear two-pointer diff and linear normalized writeback after sorting excluded dots — and linear two-pointer `is_subset_of`), exact Causal Delta extraction (`extract_delta_ctx` = `C_src \ ((L_src \ L_carried) ∩ C_dst)`, retaining carried parent `birth_dot`s for outgoing new cells), and atomic two-phase BLAKE3-verified `CatalogManifest` reconciliation (`plan_drawer_reconcile` → `extract_entities` → local-conflict & staging-verified `commit_manifest_sync`) with opaque deep-copying `VerifiedManifest` and full-header/`remote_vv`/`remote_ctx` hashing.
 - **`blob_manifest.pion`**: Pure Sans-IO content-addressed chunk manifest (`BlobManifest`) with overflow-safe chunking, BLAKE3 chunk verification, missing-chunk diffing, deduplication, and completion checks.
+
+## Applying updates
+
+`apply_batch_checked` returns an error for invalid batches and reports entry changes
+and context growth independently. An update can advance the context without changing
+entries, for example when it records a deletion before the deleted entry arrives.
+
+`remove_local_field` consumes a fresh dot and removes all observed versions of the
+field. The removed versions' dots remain in the context, so a standard causal join
+removes their copies on other replicas. Concurrent writes absent from that context
+survive. The legacy `Deleted` cell value remains available for callers with existing
+data.
+
+### Sequence ranges
+
+`extract_range_delta` takes an inclusive range for one actor. If `I` is the set
+of dots in that range, the transmitted causal context is `C = C_src ∩ I`.
+The batch carries every live entry in `I` plus the live parents needed by its
+cells. The receiver tests its own entries against `C`.
+
+- For `d ∉ I`, `d ∉ C`, so omission cannot delete a birth before or after the
+  range. A cell still depends on its parent surviving the join.
+- For `d ∈ C`, omission suppresses the corresponding old entry and future
+  replays, even if the payload has no live entries.
+- For an explicitly carried parent, the receiver uses its own context to
+  distinguish an unseen birth from a known-dead birth. The positive parent
+  record may extend the resulting context outside `I`.
+
+A field deletion can remove versions whose dots are in earlier ranges or belong
+to other actors. To reconcile those versions, request their ranges or use
+`extract_delta_ctx` for a full causal delta.
+
+### Blob references
+
+A `BlobRef` holds the payload digest, byte length, chunk size, and manifest root.
+`BlobManifest::blob_ref` derives the root from the content digest, sizes, and
+ordered chunk digests. Empty payloads have an empty chunk list. The reference
+has a fixed-width encoding via `BlobRef::canonical_bytes` and `BlobRef::decode`.
+
+`live_blob_digests` returns the sorted, deduplicated digests of all surviving
+blob cells, including hidden versions. Callers with exhaustive `CellValue`
+matches need to handle the new `BlobRef` variant.
 
 ## Verification
 
