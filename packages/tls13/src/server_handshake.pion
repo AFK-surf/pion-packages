@@ -98,6 +98,10 @@ struct ServerCore {
   mut echo_server_cert_type : Bool
   mut client_cert_type : Int
   mut echo_client_cert_type : Bool
+  /// Owned copies of configured PSKs until handshake keys are derived.
+  mut psks : Array[PskCredential]
+  /// Selected PSK identity reported in `HandshakeInfo`.
+  mut psk_identity : Option[Bytes]
 }
 
 ///| Validate the configuration and own private copies of the entropy.
@@ -165,6 +169,24 @@ fn ServerCore::new(cfg : ServerConfig, ent : ServerEntropy, quic : Bool, local_p
     None => ()
   }
   validate_server_cert_types(cfg)?
+  let psks : Array[PskCredential] = []
+  for p in cfg.psks {
+    if p.identity.length() == 0 || p.identity.length() > 65535 {
+      return Err(TlsError::InvalidState("PSK identity must be 1..=65535 bytes"))
+    }
+    if p.secret.length() == 0 {
+      return Err(TlsError::InvalidState("PSK secret must not be empty"))
+    }
+    if suite_info(p.cipher) is None {
+      return Err(TlsError::InvalidState("unsupported PSK cipher suite"))
+    }
+    psks.push(PskCredential::{
+      identity: owned_copy(p.identity),
+      secret: owned_copy(p.secret),
+      cipher: p.cipher,
+      kind: p.kind,
+    })
+  }
   let empty = Bytes::new(0)
   Ok(ServerCore::{
     cfg: cfg,
@@ -200,6 +222,8 @@ fn ServerCore::new(cfg : ServerConfig, ent : ServerEntropy, quic : Bool, local_p
     echo_server_cert_type: false,
     client_cert_type: cert_type_x509,
     echo_client_cert_type: false,
+    psks: psks,
+    psk_identity: None,
   })
 }
 
@@ -305,9 +329,17 @@ fn ServerCore::retire_ephemeral(self : ServerCore) -> Unit {
   self.mlkem_m = empty
 }
 
+fn ServerCore::retire_psks(self : ServerCore) -> Unit {
+  for p in self.psks {
+    wipe_tls_bytes(p.secret)
+  }
+  self.psks = []
+}
+
 ///| Release the private handshake material after completion, cancellation or failure.
 fn ServerCore::retire(self : ServerCore) -> Unit {
   self.retire_ephemeral()
+  self.retire_psks()
   // Normally erased right after signing; this covers failure or close before that.
   wipe_tls_bytes(self.signature_rnd)
   self.signature_rnd = Bytes::new(0)
@@ -491,6 +523,45 @@ fn ServerCore::select_alpn(self : ServerCore, hello : ClientHelloMsg) -> Result[
   Err(TlsError::LocalAlert(alert_no_application_protocol, "no application protocol in common"))
 }
 
+///| Match a configured PSK under `psk_dhe_ke` and verify its RFC 8446 §4.2.11.2 binder.
+///| An unknown identity silently returns `None` (1-RTT fallback to full certificate/RPK);
+///| a known identity with a bad binder aborts with `decrypt_error`.
+fn ServerCore::select_psk(
+  self : ServerCore,
+  raw : Bytes,
+  hello : ClientHelloMsg,
+  suite : SuiteInfo,
+) -> Result[Option[(Int, PskCredential)], TlsError] {
+  if self.psks.length() == 0 || hello.psk_identities.length() == 0 {
+    return Ok(None)
+  }
+  // Only `psk_dhe_ke` (0x01) is accepted; bare `psk_ke` (0x00) is never negotiated.
+  if !int_array_contains(hello.psk_modes, 1) {
+    return Ok(None)
+  }
+  if hello.psk_binders_len <= 0 || hello.psk_binders_len > raw.length() {
+    return Err(TlsError::Decode("invalid pre_shared_key binders length"))
+  }
+  let truncated = raw.slice(0, raw.length() - hello.psk_binders_len)
+  let hl = hash_len(suite.hash)
+  for i in 0..<hello.psk_identities.length() {
+    let offered_id = hello.psk_identities[i].0
+    let offered_binder = hello.psk_binders[i]
+    for cred in self.psks {
+      if cred.cipher == suite.code && crypto::constant_time_eq(cred.identity, offered_id) {
+        let expected = compute_psk_binder(cred, self.transcript, truncated)?
+        let ok = offered_binder.length() == hl && crypto::constant_time_eq(expected, offered_binder)
+        wipe_tls_bytes(expected)
+        if !ok {
+          return Err(TlsError::DecryptError("PSK binder mismatch"))
+        }
+        return Ok(Some((i, cred)))
+      }
+    }
+  }
+  Ok(None)
+}
+
 ///|
 fn ServerCore::on_client_hello(self : ServerCore, raw : Bytes, body : Bytes) -> Result[ServerAction, TlsError] {
   let hello = parse_client_hello(body)?
@@ -505,6 +576,9 @@ fn ServerCore::on_client_hello(self : ServerCore, raw : Bytes, body : Bytes) -> 
   }
   if !self.quic && hello.transport_params is Some(_) {
     return Err(TlsError::UnsupportedExtension("quic_transport_parameters over TLS"))
+  }
+  if hello.has(ext_pre_shared_key) && !hello.has(ext_psk_key_exchange_modes) {
+    return Err(TlsError::MissingExtension("psk_key_exchange_modes"))
   }
   if !hello.has(ext_signature_algorithms) {
     return Err(TlsError::MissingExtension("signature_algorithms"))
@@ -534,8 +608,6 @@ fn ServerCore::on_client_hello(self : ServerCore, raw : Bytes, body : Bytes) -> 
     self.check_second_hello(hello, shares, suite)?
   }
   let alpn = self.select_alpn(hello)?
-  let request_client_cert = self.negotiate_cert_types(hello)?
-  let credential = self.select_credential(hello)?
   // Prefer a group the client sent a share for; otherwise ask for one.
   let mut selected = -1
   let mut client_share = Bytes::new(0)
@@ -553,6 +625,10 @@ fn ServerCore::on_client_hello(self : ServerCore, raw : Bytes, body : Bytes) -> 
     if self.retried {
       return Err(TlsError::IllegalParameter("second ClientHello lacks the requested key share"))
     }
+    if self.psks.length() == 0 || !hello.has(ext_pre_shared_key) {
+      let _ = self.negotiate_cert_types(hello)?
+      let _ = self.select_credential(hello)?
+    }
     for g in self.cfg.supported_groups {
       if selected == -1 && int_array_contains(hello.groups, g) {
         selected = g
@@ -563,6 +639,13 @@ fn ServerCore::on_client_hello(self : ServerCore, raw : Bytes, body : Bytes) -> 
     }
     return Ok(self.hello_retry(raw, hello, suite, selected))
   }
+  let selected_psk = self.select_psk(raw, hello, suite)?
+  let mut request_client_cert = false
+  let mut credential : Option[ServerCredential] = None
+  if selected_psk is None {
+    request_client_cert = self.negotiate_cert_types(hello)?
+    credential = Some(self.select_credential(hello)?)
+  }
   self.suite = suite
   self.group = selected
   self.server_name = hello.server_name
@@ -571,8 +654,9 @@ fn ServerCore::on_client_hello(self : ServerCore, raw : Bytes, body : Bytes) -> 
   self.peer_params = hello.transport_params
   let (server_share, shared) = self.key_exchange(selected, client_share)?
   self.retire_ephemeral()
-  let flight = self.build_flight(raw, hello, server_share, shared, credential, request_client_cert)
+  let flight = self.build_flight(raw, hello, server_share, shared, credential, request_client_cert, selected_psk)
   wipe_tls_bytes(shared)
+  self.retire_psks()
   flight
 }
 
@@ -765,8 +849,9 @@ fn ServerCore::build_flight(
   hello : ClientHelloMsg,
   server_share : Bytes,
   shared : Bytes,
-  credential : ServerCredential,
+  credential : Option[ServerCredential],
   request_client_cert : Bool,
+  psk : Option[(Int, PskCredential)],
 ) -> Result[ServerAction, TlsError] {
   let h = self.suite.hash
   let hl = hash_len(h)
@@ -786,12 +871,20 @@ fn ServerCore::build_flight(
   push_u16(ks, self.group)
   push_vec16(ks, server_share)
   ext_block(she, ext_key_share, ks.to_bytes())
+  if psk is Some((idx, _)) {
+    let pske = ByteBuf::with_capacity(2)
+    push_u16(pske, idx)
+    ext_block(she, ext_pre_shared_key, pske.to_bytes())
+  }
   push_vec16(shb, she.to_bytes())
   let sh = handshake_message(hs_server_hello, shb.to_bytes())
   self.transcript.write_bytes(raw)
   self.transcript.write_bytes(sh)
   // Handshake secrets.
-  let early = hkdf_extract(h, empty, Bytes::new(hl))
+  let early = match psk {
+    Some((_, cred)) => hkdf_extract(h, empty, cred.secret)
+    None => hkdf_extract(h, empty, Bytes::new(hl))
+  }
   let derived = derive_secret(h, early, "derived", hash_bytes(h, empty))
   let handshake_secret = hkdf_extract(h, derived, shared)
   wipe_tls_bytes(early)
@@ -826,12 +919,14 @@ fn ServerCore::build_flight(
   if self.quic {
     ext_block(ee, ext_quic_transport_parameters, self.local_params)
   }
-  // RFC 7250 §4.2: one selected type, only in reply to the client's extension.
-  if self.echo_server_cert_type {
-    ext_block(ee, ext_server_certificate_type, one_byte(self.server_cert_type))
-  }
-  if request_client_cert && self.echo_client_cert_type {
-    ext_block(ee, ext_client_certificate_type, one_byte(self.client_cert_type))
+  // RFC 7250 §4.2: one selected type, only in reply to the client's extension (certificate handshakes only).
+  if psk is None {
+    if self.echo_server_cert_type {
+      ext_block(ee, ext_server_certificate_type, one_byte(self.server_cert_type))
+    }
+    if request_client_cert && self.echo_client_cert_type {
+      ext_block(ee, ext_client_certificate_type, one_byte(self.client_cert_type))
+    }
   }
   let eeb = ByteBuf::new()
   push_vec16(eeb, ee.to_bytes())
@@ -839,71 +934,86 @@ fn ServerCore::build_flight(
   let ee_msg = handshake_message(hs_encrypted_extensions, eeb.to_bytes())
   self.transcript.write_bytes(ee_msg)
   flight.write_bytes(ee_msg)
-  // CertificateRequest
-  match self.cfg.client_auth {
-    Some(auth) => if request_client_cert {
-      let crb = ByteBuf::new()
-      push_u8(crb, 0)
-      let ce = ByteBuf::new()
-      let sa = ByteBuf::new()
-      push_vec16(sa, u16_list(auth.signature_schemes))
-      ext_block(ce, ext_signature_algorithms, sa.to_bytes())
-      push_vec16(crb, ce.to_bytes())
-      let cr = handshake_message(hs_certificate_request, crb.to_bytes())
-      self.transcript.write_bytes(cr)
-      flight.write_bytes(cr)
-      self.cert_requested = true
+  match psk {
+    Some((_, cred)) => {
+      self.psk_identity = Some(owned_copy(cred.identity))
+      self.verify_mode = VerifyMode::Psk
+      self.cert_requested = false
+      wipe_tls_bytes(self.signature_rnd)
+      self.signature_rnd = empty
     }
-    None => ()
-  }
-  // Certificate
-  let list = ByteBuf::new()
-  let entries = if self.server_cert_type == cert_type_raw_public_key {
-    match credential_raw_public_key(credential.chain[0]) {
-      Some(k) => [k]
-      None => return Err(TlsError::InternalError("credential has no raw public key"))
+    None => {
+      let credential = match credential {
+        Some(c) => c
+        None => return Err(TlsError::InternalError("missing server credential"))
+      }
+      // CertificateRequest
+      match self.cfg.client_auth {
+        Some(auth) => if request_client_cert {
+          let crb = ByteBuf::new()
+          push_u8(crb, 0)
+          let ce = ByteBuf::new()
+          let sa = ByteBuf::new()
+          push_vec16(sa, u16_list(auth.signature_schemes))
+          ext_block(ce, ext_signature_algorithms, sa.to_bytes())
+          push_vec16(crb, ce.to_bytes())
+          let cr = handshake_message(hs_certificate_request, crb.to_bytes())
+          self.transcript.write_bytes(cr)
+          flight.write_bytes(cr)
+          self.cert_requested = true
+        }
+        None => ()
+      }
+      // Certificate
+      let list = ByteBuf::new()
+      let entries = if self.server_cert_type == cert_type_raw_public_key {
+        match credential_raw_public_key(credential.chain[0]) {
+          Some(k) => [k]
+          None => return Err(TlsError::InternalError("credential has no raw public key"))
+        }
+      } else {
+        credential.chain
+      }
+      // CertificateEntry list in one buffer: `u8 0 (context) || u24 len || entries`.
+      list.write_u8(0)
+      list.write_u8(0)
+      list.write_u16(0)
+      for der in entries {
+        list.write_vec24(der)
+        list.write_u16(0)
+      }
+      let cb = list.to_bytes()
+      let body_len = cb.length() - 4
+      cb[1] = ((body_len >> 16) & 0xFF).to_byte()
+      cb[2] = ((body_len >> 8) & 0xFF).to_byte()
+      cb[3] = (body_len & 0xFF).to_byte()
+      let cert = handshake_message(hs_certificate, cb)
+      self.transcript.write_bytes(cert)
+      flight.write_bytes(cert)
+      // CertificateVerify
+      self.cv_scheme = server_key_scheme(credential.key)
+      let content = certificate_verify_content(self.transcript_hash())
+      let signed = server_sign(credential.key, content, self.signature_rnd)
+      wipe_tls_bytes(self.signature_rnd)
+      self.signature_rnd = empty
+      let sig = match signed {
+        Ok(s) => s
+        Err(e) => {
+          wipe_tls_bytes(handshake_secret)
+          wipe_tls_bytes(c_hs)
+          wipe_tls_bytes(s_hs)
+          wipe_tls_bytes(server_finished_key)
+          return Err(e)
+        }
+      }
+      let cvb = ByteBuf::new()
+      push_u16(cvb, self.cv_scheme)
+      push_vec16(cvb, sig)
+      let cv = handshake_message(hs_certificate_verify, cvb.to_bytes())
+      self.transcript.write_bytes(cv)
+      flight.write_bytes(cv)
     }
-  } else {
-    credential.chain
   }
-  // CertificateEntry list in one buffer: `u8 0 (context) || u24 len || entries`.
-  list.write_u8(0)
-  list.write_u8(0)
-  list.write_u16(0)
-  for der in entries {
-    list.write_vec24(der)
-    list.write_u16(0)
-  }
-  let cb = list.to_bytes()
-  let body_len = cb.length() - 4
-  cb[1] = ((body_len >> 16) & 0xFF).to_byte()
-  cb[2] = ((body_len >> 8) & 0xFF).to_byte()
-  cb[3] = (body_len & 0xFF).to_byte()
-  let cert = handshake_message(hs_certificate, cb)
-  self.transcript.write_bytes(cert)
-  flight.write_bytes(cert)
-  // CertificateVerify
-  self.cv_scheme = server_key_scheme(credential.key)
-  let content = certificate_verify_content(self.transcript_hash())
-  let signed = server_sign(credential.key, content, self.signature_rnd)
-  wipe_tls_bytes(self.signature_rnd)
-  self.signature_rnd = empty
-  let sig = match signed {
-    Ok(s) => s
-    Err(e) => {
-      wipe_tls_bytes(handshake_secret)
-      wipe_tls_bytes(c_hs)
-      wipe_tls_bytes(s_hs)
-      wipe_tls_bytes(server_finished_key)
-      return Err(e)
-    }
-  }
-  let cvb = ByteBuf::new()
-  push_u16(cvb, self.cv_scheme)
-  push_vec16(cvb, sig)
-  let cv = handshake_message(hs_certificate_verify, cvb.to_bytes())
-  self.transcript.write_bytes(cv)
-  flight.write_bytes(cv)
   // Finished
   let fin = handshake_message(hs_finished, hmac(h, server_finished_key, self.transcript_hash()))
   wipe_tls_bytes(server_finished_key)
@@ -1131,6 +1241,7 @@ fn ServerCore::on_client_finished(self : ServerCore, raw : Bytes, body : Bytes) 
       peer_certificates: self.client_certs,
       ech_accepted: false,
       peer_certificate_type: if self.client_certs.length() > 0 { self.client_cert_type } else { cert_type_x509 },
+      psk_identity: self.psk_identity,
     }),
   )
 }

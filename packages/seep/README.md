@@ -10,6 +10,11 @@ return effects, and use a host-supplied monotonic clock.
 - **Byte stream** — `read`, `write`, and `close` with `Ready(n)` for positive byte
   progress, `WouldBlock` for temporary lack of readiness, and `Eof` for closure.
   Preserve write order and keep partial writes until the transport is writable.
+  `SeepEffect::Write` emits opaque TLS byte-stream segments that may exceed
+  `65,536` bytes (e.g., `65,624` bytes for a full encrypted frame); message-oriented
+  hosts (such as WebSocket transports) must split each `Write` into independent
+  binary messages of at most `<= 32 KiB` (recommended `<= 16 KiB`), rather than
+  RFC 6455 continuation fragments.
 - **Dial and listen** — supply a connected stream and unique stream ID. A direct
   client starts with a TLS ClientHello. Candidate streams authenticate inside TLS
   before the engine selects a winner. Relay success only establishes a byte pipe.
@@ -20,20 +25,27 @@ return effects, and use a host-supplied monotonic clock.
 - **Blob and object storage** — supply the verified manifest, durable chunk bits,
   and reads requested by the engine. Carry out `BlindEffect` operations through
   the four-method `BlindStore` interface.
-- **Local durability** — incremental state updates (`Local`, `Range`, `Delta`,
+- **Local durability** — incremental state updates (`Local`, `Blind`, `Range`, `Delta`,
   `DeltaPart`) emit `PersistDelta(token, batch)` for the host to apply in
   arrival order via `apply_batch_checked` and make durable, while full catalog
-  reconciliation emits `PersistState(token, store)`. Hosts must handle both
-  `PersistDelta` and `PersistState` (as well as `PersistChunk`, `PersistPartial`,
-  and `PersistRoster`) and acknowledge the matching token with `DurableAck`
-  only after the update is durable, otherwise the single durability fence never
-  advances. At most one write is outstanding; until the positive ACK, the engine
-  keeps the preceding state and chunk bits in its offers.
+  reconciliation emits `PersistState(token, store)`. Use `SeepEvent::BlindDelta`
+  only for offline batches already authenticated and decrypted via
+  `BlindReplica::pull` (accepted for both active `ReadWrite` and `ReadOnly`
+  members without requiring local blob chunks to be registered first). Hosts
+  must handle both `PersistDelta` and `PersistState` (as well as `PersistChunk`,
+  `PersistPartial`, and `PersistRoster`) and acknowledge the matching token with
+  `DurableAck` only after the update is durable, otherwise the single durability
+  fence never advances. At most one write is outstanding; until the positive
+  ACK, the engine keeps the preceding state and chunk bits in its offers.
 
 Core source is Pion. Its TLS dependency uses the package registry's native
 acceleration backend on supported hosts and its Pion backend on Wasm32.
-`SessionTicketScope` binds a future ticket integration to the group and epoch.
-Current connections use full CNSA 2.0 raw-public-key mutual TLS.
+`SessionTicketScope` binds session resumption to the group and epoch.
+Initial peer connections use full CNSA 2.0 ML-DSA-87 raw-public-key mutual TLS;
+once bound in the current epoch, peers derive in-memory rolling TLS 1.3 External
+PSKs (`psk_dhe_ke` with fresh ML-KEM-1024, no 0-RTT) from the TLS Exporter for
+subsequent same-epoch reconnects and automatically clear them on restart, epoch
+advance, member revocation, or roster freeze.
 
 ## Wire contracts
 

@@ -1,0 +1,528 @@
+import "base64"
+import "dstate_sync"
+import "tls13"
+
+///| Drive two engines directly, measuring pure TLS handshake bytes (exact protocol-phase
+///| tracking before `conn.fingerprint` transitions) and total wire bytes until both sides
+///| are synchronized.
+fn measure_seep_handshake(
+  dialer : SeepEngine,
+  listener : SeepEngine,
+  peer_fp : Bytes,
+  link : Int,
+  now : Int64,
+) -> (Int, Int) {
+  let mut tls_bytes = 0
+  let mut total_bytes = 0
+  let mut to_listener : Array[Bytes] = []
+  let mut to_dialer : Array[Bytes] = []
+
+  let init_l = listener.step(SeepEvent::Accepted(link, connection_entropy(link + 200)), now)
+  for eff in init_l {
+    if eff is SeepEffect::Write(_, b) {
+      total_bytes = total_bytes + b.length()
+      tls_bytes = tls_bytes + b.length()
+      to_dialer.push(b)
+    }
+  }
+  let init_d = dialer.step(SeepEvent::Dialed(link, peer_fp, connection_entropy(link + 100)), now)
+  for eff in init_d {
+    if eff is SeepEffect::Write(_, b) {
+      total_bytes = total_bytes + b.length()
+      tls_bytes = tls_bytes + b.length()
+      to_listener.push(b)
+    }
+  }
+
+  let mut rounds = 0
+  while (!dialer.is_synchronized(link) || !listener.is_synchronized(link)) && rounds < 20 {
+    rounds = rounds + 1
+    let send_l = to_listener
+    to_listener = []
+    for pkt in send_l {
+      let mut off = 0
+      while off < pkt.length() {
+        let end = if off + 16384 < pkt.length() { off + 16384 } else { pkt.length() }
+        let chunk = pkt.slice(off, end)
+        off = end
+        let effs = listener.step(SeepEvent::BytesReceived(link, chunk), now)
+        // Listener emits ServerFlight before TLS finishes (fingerprint is still None);
+        // once fingerprint is set on ClientFinished, all subsequent Writes are OfferProof/Offer.
+        let listener_still_handshaking = listener.connections.get(link) is Some(c) && c.fingerprint.is_none()
+        for eff in effs {
+          match eff {
+            SeepEffect::Write(_, b) => {
+              total_bytes = total_bytes + b.length()
+              if listener_still_handshaking {
+                tls_bytes = tls_bytes + b.length()
+              }
+              to_dialer.push(b)
+            }
+            SeepEffect::Fault(_, err) => panic("listener fault: " + err.to_string())
+            _ => ()
+          }
+        }
+      }
+    }
+    let send_d = to_dialer
+    to_dialer = []
+    for pkt in send_d {
+      let mut off = 0
+      while off < pkt.length() {
+        let end = if off + 16384 < pkt.length() { off + 16384 } else { pkt.length() }
+        let chunk = pkt.slice(off, end)
+        off = end
+        // Dialer emits ClientFinished in the step that transitions fingerprint None -> Some;
+        // OfferProof and Offer are only sent in later steps after receiving Server OfferProof.
+        let dialer_was_handshaking = dialer.connections.get(link) is Some(c) && c.fingerprint.is_none()
+        let effs = dialer.step(SeepEvent::BytesReceived(link, chunk), now)
+        for eff in effs {
+          match eff {
+            SeepEffect::Write(_, b) => {
+              total_bytes = total_bytes + b.length()
+              if dialer_was_handshaking {
+                tls_bytes = tls_bytes + b.length()
+              }
+              to_listener.push(b)
+            }
+            SeepEffect::Fault(_, err) => panic("dialer fault: " + err.to_string())
+            _ => ()
+          }
+        }
+      }
+    }
+  }
+  debug_assert(dialer.is_synchronized(link) && listener.is_synchronized(link), "pair synchronized")
+  (tls_bytes, total_bytes)
+}
+
+test "seep: same-epoch PSK hot reconnect stays under 4.0 KiB TLS and 4.5 KiB total" {
+  let domain = test_domain()
+  let a = test_identity(domain, 101)
+  let b = test_identity(domain, 102)
+  let roster = test_roster(domain, [a, b])
+  let epoch_key = sample_bytes(32, 194)
+  let eng_a = must(SeepEngine::new(domain, a, roster, epoch_key, dstate_sync::SyncStore::new()))
+  let eng_b = must(SeepEngine::new(domain, b, roster, epoch_key, dstate_sync::SyncStore::new()))
+
+  // 1. Cold full ML-DSA-87 RPK handshake (~18 KiB).
+  let (cold_tls, cold_total) = measure_seep_handshake(eng_a, eng_b, b.card.fingerprint, 1, 10L)
+  debug_assert(cold_tls > 15000 && cold_total > 15000, "initial cold handshake is full RPK")
+
+  // Disconnect both sides.
+  let _ = eng_a.step(SeepEvent::StreamClosed(1), 20L)
+  let _ = eng_b.step(SeepEvent::StreamClosed(1), 20L)
+
+  // 2. Hot reconnect A -> B using Exporter-derived rolling PSK.
+  let (hot_tls_ab, hot_total_ab) = measure_seep_handshake(eng_a, eng_b, b.card.fingerprint, 2, 30L)
+  debug_assert(hot_tls_ab <= 4000, "hot TLS handshake A->B=" + hot_tls_ab.to_string() + " must be <= 4000")
+  debug_assert(hot_total_ab <= 4500, "hot total A->B=" + hot_total_ab.to_string() + " must be <= 4500")
+
+  // Disconnect and reconnect in reverse direction B -> A (symmetric PSK + rolled tag).
+  let _ = eng_a.step(SeepEvent::StreamClosed(2), 40L)
+  let _ = eng_b.step(SeepEvent::StreamClosed(2), 40L)
+  let (hot_tls_ba, hot_total_ba) = measure_seep_handshake(eng_b, eng_a, a.card.fingerprint, 3, 50L)
+  debug_assert(hot_tls_ba <= 4000, "hot TLS handshake B->A=" + hot_tls_ba.to_string() + " must be <= 4000")
+  debug_assert(hot_total_ba <= 4500, "hot total B->A=" + hot_total_ba.to_string() + " must be <= 4500")
+}
+
+test "seep: peer restart, epoch advance, and revocation clear or reject PSK" {
+  let domain = test_domain()
+  let a = test_identity(domain, 111)
+  let b = test_identity(domain, 112)
+  let roster = test_roster(domain, [a, b])
+  let epoch_key = sample_bytes(32, 194)
+  let eng_a = must(SeepEngine::new(domain, a, roster, epoch_key, dstate_sync::SyncStore::new()))
+  let eng_b = must(SeepEngine::new(domain, b, roster, epoch_key, dstate_sync::SyncStore::new()))
+
+  // Establish initial PSK.
+  let _ = measure_seep_handshake(eng_a, eng_b, b.card.fingerprint, 1, 10L)
+  let _ = eng_a.step(SeepEvent::StreamClosed(1), 20L)
+  let _ = eng_b.step(SeepEvent::StreamClosed(1), 20L)
+
+  // 1. Peer B restarts (in-memory PSKs lost): A dials with cached PSK -> 1-RTT automatic RPK fallback.
+  let eng_b_restarted = must(SeepEngine::new(domain, b, roster, epoch_key, dstate_sync::SyncStore::new()))
+  let (_fb_tls, fb_total) = measure_seep_handshake(eng_a, eng_b_restarted, b.card.fingerprint, 2, 30L)
+  debug_assert(fb_total > 15000, "restarted peer falls back 1-RTT to full RPK")
+  let _ = eng_a.step(SeepEvent::StreamClosed(2), 40L)
+  let _ = eng_b_restarted.step(SeepEvent::StreamClosed(2), 40L)
+  // Next reconnect after fallback re-established PSK is hot again.
+  let (_hot2_tls, hot2_total) = measure_seep_handshake(eng_a, eng_b_restarted, b.card.fingerprint, 3, 50L)
+  debug_assert(hot2_total <= 4500, "reconnect after fallback reuses new PSK")
+  let _ = eng_a.step(SeepEvent::StreamClosed(3), 60L)
+  let _ = eng_b_restarted.step(SeepEvent::StreamClosed(3), 60L)
+
+  // 2. Epoch advance clears PSK on both sides -> next reconnect uses full RPK.
+  let roster2 = roster.copy()
+  let epoch_key2 = sample_bytes(32, 205)
+  let env2 = must(roster2.seal_epoch(epoch_key2, [sample_bytes(32, 206), sample_bytes(32, 207)]))
+  let _ = must(roster2.apply(must(roster2.sign_change(a, RosterChange::EpochAdvance(env2), sample_bytes(32, 208)))))
+  let _ = eng_a.step(SeepEvent::RosterChanged(roster2, epoch_key2), 70L)
+  let _ = eng_b_restarted.step(SeepEvent::RosterChanged(roster2, epoch_key2), 70L)
+  let (_ep_tls, ep_total) = measure_seep_handshake(eng_a, eng_b_restarted, b.card.fingerprint, 4, 80L)
+  debug_assert(ep_total > 15000, "epoch advance clears PSK and forces full RPK")
+  let _ = eng_a.step(SeepEvent::StreamClosed(4), 90L)
+  let _ = eng_b_restarted.step(SeepEvent::StreamClosed(4), 90L)
+
+  // 3. Revocation: A revokes B and advances epoch; B's old PSK is rejected by A.
+  let roster3 = roster2.copy()
+  let _ = must(roster3.apply(must(roster3.sign_change(a, RosterChange::Revoke(b.card.fingerprint), sample_bytes(32, 209)))))
+  let epoch_key3 = sample_bytes(32, 210)
+  let env3 = must(roster3.seal_epoch(epoch_key3, [sample_bytes(32, 211)]))
+  let _ = must(roster3.apply(must(roster3.sign_change(a, RosterChange::EpochAdvance(env3), sample_bytes(32, 212)))))
+  let _ = eng_a.step(SeepEvent::RosterChanged(roster3, epoch_key3), 100L)
+  debug_assert(eng_a.active_server_psks().length() == 0, "revocation clears server PSKs")
+
+  // B tries to dial A with its stale PSK -> A must reject (Close / Fault, never Authenticated).
+  let mut authed = false
+  let mut to_a : Array[Bytes] = []
+  let mut to_b : Array[Bytes] = []
+  for eff in eng_a.step(SeepEvent::Accepted(5, connection_entropy(500)), 110L) {
+    if eff is SeepEffect::Write(_, x) { to_b.push(x) }
+  }
+  for eff in eng_b_restarted.step(SeepEvent::Dialed(5, a.card.fingerprint, connection_entropy(501)), 110L) {
+    if eff is SeepEffect::Write(_, x) { to_a.push(x) }
+  }
+  for _round in 0..<6 {
+    let sa = to_a
+    to_a = []
+    for pkt in sa {
+      for eff in eng_a.step(SeepEvent::BytesReceived(5, pkt), 110L) {
+        match eff {
+          SeepEffect::Write(_, x) => to_b.push(x)
+          SeepEffect::Authenticated(_, _) => authed = true
+          _ => ()
+        }
+      }
+    }
+    let sb = to_b
+    to_b = []
+    for pkt in sb {
+      for eff in eng_b_restarted.step(SeepEvent::BytesReceived(5, pkt), 110L) {
+        if eff is SeepEffect::Write(_, x) { to_a.push(x) }
+      }
+    }
+  }
+  debug_assert(!authed && !eng_a.is_synchronized(5), "revoked peer cannot authenticate")
+}
+
+test "seep: empty middle paged DeltaPart(more=true) sends ContinueDelta and completes" {
+  let domain = test_domain()
+  let a = test_identity(domain, 121)
+  let b = test_identity(domain, 122)
+  let roster = test_roster(domain, [a, b])
+  let epoch_key = sample_bytes(32, 194)
+  let eng_a = must(SeepEngine::new(domain, a, roster, epoch_key, dstate_sync::SyncStore::new()))
+  let eng_b = must(SeepEngine::new(domain, b, roster, epoch_key, dstate_sync::SyncStore::new()))
+
+  let _ = measure_seep_handshake(eng_a, eng_b, b.card.fingerprint, 1, 10L)
+
+  // Prepare a real non-empty batch authored by B for the final page.
+  let b_store = dstate_sync::SyncStore::new()
+  let b_actor = b.card.actor_id()
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, b_actor)
+  let edit = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2L, 2L, b_actor)
+  let _ = b_store.apply_local_entity("doc-page", dstate_sync::EntityLifecycle::live(birth))
+  let _ = b_store.apply_cell(dstate_sync::Cell::new("doc-page", "title", birth, edit, dstate_sync::CellValue::Str("final")))
+  let final_batch = dstate_sync::extract_delta_ctx(b_store, dstate_sync::DotContext::new())
+
+  // Simulate an active FollowUpDelta lease on A and stage an empty middle page (more=true).
+  let lease_id = 77
+  eng_a.leases.set(lease_id, WantLease::{
+    conn: 1,
+    body: WantBody::FollowUpDelta(dstate_sync::DotContext::new()),
+    staged: false,
+    committed_part: false,
+  })
+  guard eng_a.connections.get(1) is Some(conn_a) else { panic("missing conn_a") }
+  must(eng_a.accept_data(conn_a, lease_id, DataBody::DeltaPart(dstate_sync::DeltaBatch::empty(), true)))
+  let effs1 : Array[SeepEffect] = []
+  eng_a.start_persistence(effs1)
+
+  // Must NOT emit PersistDelta, must NOT set durability fence, must reset lease.staged = false,
+  // and must send ContinueDelta (observed as a Write effect).
+  let mut persisted_empty = false
+  let mut wrote_continue = false
+  for eff in effs1 {
+    if eff is SeepEffect::PersistDelta(_, _) { persisted_empty = true }
+    if eff is SeepEffect::Write(1, _) { wrote_continue = true }
+  }
+  debug_assert(!persisted_empty, "empty middle DeltaPart must not emit PersistDelta")
+  debug_assert(wrote_continue, "empty middle DeltaPart(more=true) must send ContinueDelta")
+  debug_assert(eng_a.fence.is_none(), "no durability fence for empty middle page")
+  debug_assert(eng_a.leases.get(lease_id) is Some(l) && !l.staged, "lease remains open and unstaged")
+
+  // Now deliver the final non-empty page (more=false) and verify it persists and completes.
+  must(eng_a.accept_data(conn_a, lease_id, DataBody::DeltaPart(final_batch, false)))
+  let effs2 : Array[SeepEffect] = []
+  eng_a.start_persistence(effs2)
+  let mut tok = -1
+  for eff in effs2 {
+    if eff is SeepEffect::PersistDelta(t, _) { tok = t }
+  }
+  debug_assert(tok > 0, "final non-empty DeltaPart emits PersistDelta")
+  let _ = eng_a.step(SeepEvent::DurableAck(tok, true), 20L)
+  debug_assert(eng_a.leases.get(lease_id).is_none(), "lease released after final page")
+  debug_assert(eng_a.snapshot().get_cell("doc-page", "title") is Some(_), "final page state applied")
+}
+
+test "seep: full mesh N=5 small write has zero duplicate delta persists and converges" {
+  let domain = test_domain()
+  let ids : Array[DeviceIdentity] = []
+  for i in 0..<5 { ids.push(test_identity(domain, 130 + i)) }
+  let roster = test_roster(domain, ids)
+  let nodes : Array[ReactorNode] = []
+  for id in ids {
+    nodes.push(reactor_node(domain, roster, id, dstate_sync::SyncStore::new()))
+  }
+  let reactor = Reactor::new(nodes)
+  let links : Array[Int] = []
+  for i in 0..<5 {
+    for j in (i + 1)..<5 {
+      links.push(reactor.connect(i, j))
+    }
+  }
+  reactor.pump()
+  for link in links {
+    guard reactor.links.get(link) is Some(pair) else { panic("missing link") }
+    debug_assert(
+      reactor.nodes[pair.left].engine.is_synchronized(link) &&
+      reactor.nodes[pair.right].engine.is_synchronized(link),
+      "initial mesh synchronized",
+    )
+  }
+
+  // Reset persistence counters and perform one small write on node 0.
+  for n in reactor.nodes { n.persistence_count = 0 }
+  let scratch = reactor.nodes[0].engine.snapshot()
+  let actor0 = ids[0].card.actor_id()
+  let birth0 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, actor0)
+  let edit0 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2L, 2L, actor0)
+  let _ = scratch.apply_local_entity("note-mesh", dstate_sync::EntityLifecycle::live(birth0))
+  let _ = scratch.apply_cell(dstate_sync::Cell::new("note-mesh", "body", birth0, edit0, dstate_sync::CellValue::Str("hello-mesh-5")))
+  let batch = dstate_sync::extract_delta_ctx(scratch, reactor.nodes[0].engine.snapshot().causal_context())
+  reactor.enqueue(0, SeepEvent::LocalDelta(batch))
+  reactor.pump()
+
+  let expected = reactor.nodes[0].engine.summary()
+  let mut dup_delta_persists = 0
+  for i in 0..<5 {
+    let count = reactor.nodes[i].persistence_count
+    debug_assert(count >= 1, "node " + i.to_string() + " must persist the delta")
+    if count > 1 { dup_delta_persists = dup_delta_persists + (count - 1) }
+    debug_assert(reactor.nodes[i].engine.summary() == expected, "node " + i.to_string() + " converged")
+  }
+  debug_assert(dup_delta_persists == 0, "dup_delta_persists=" + dup_delta_persists.to_string() + " must be 0")
+  for link in links {
+    guard reactor.links.get(link) is Some(pair) else { panic("missing link") }
+    debug_assert(
+      reactor.nodes[pair.left].engine.is_synchronized(link) &&
+      reactor.nodes[pair.right].engine.is_synchronized(link),
+      "post-write mesh link synchronized",
+    )
+  }
+}
+
+test "seep: paged FollowUpDelta with empty final page broadcasts to chain peer C" {
+  let domain = test_domain()
+  let a = test_identity(domain, 141)
+  let b = test_identity(domain, 142)
+  let c = test_identity(domain, 143)
+  let roster = test_roster(domain, [a, b, c])
+  let reactor = Reactor::new([
+    reactor_node(domain, roster, a, dstate_sync::SyncStore::new()),
+    reactor_node(domain, roster, b, dstate_sync::SyncStore::new()),
+    reactor_node(domain, roster, c, dstate_sync::SyncStore::new()),
+  ])
+  // Chain topology: A -- B -- C (no direct A -- C link).
+  let link_ab = reactor.connect(0, 1)
+  let link_bc = reactor.connect(1, 2)
+  reactor.pump()
+  debug_assert(
+    reactor.nodes[0].engine.is_synchronized(link_ab) &&
+    reactor.nodes[1].engine.is_synchronized(link_ab) &&
+    reactor.nodes[1].engine.is_synchronized(link_bc) &&
+    reactor.nodes[2].engine.is_synchronized(link_bc),
+    "chain A-B-C synchronized",
+  )
+
+  // Prepare a real non-empty page 1 authored by A, followed by an empty final page (more=false).
+  let a_store = dstate_sync::SyncStore::new()
+  let a_actor = a.card.actor_id()
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, a_actor)
+  let edit = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2L, 2L, a_actor)
+  let _ = a_store.apply_local_entity("chain-doc", dstate_sync::EntityLifecycle::live(birth))
+  let _ = a_store.apply_cell(dstate_sync::Cell::new("chain-doc", "k", birth, edit, dstate_sync::CellValue::Str("from-page1")))
+  let page1 = dstate_sync::extract_delta_ctx(a_store, dstate_sync::DotContext::new())
+
+  // Drive a FollowUpDelta lease on B (node 1) over link_ab:
+  // Page 1 (more=true) commits via StorePart; Page 2 (more=false) is empty -> B must broadcast to C!
+  let lease_id = 88
+  let eng_b = reactor.nodes[1].engine
+  eng_b.leases.set(lease_id, WantLease::{
+    conn: link_ab,
+    body: WantBody::FollowUpDelta(dstate_sync::DotContext::new()),
+    staged: false,
+    committed_part: false,
+  })
+  guard eng_b.connections.get(link_ab) is Some(conn_ba) else { panic("missing B->A conn") }
+  must(eng_b.accept_data(conn_ba, lease_id, DataBody::DeltaPart(page1, true)))
+  let effs1 : Array[SeepEffect] = []
+  eng_b.start_persistence(effs1)
+  let mut tok1 = -1
+  for eff in effs1 {
+    if eff is SeepEffect::PersistDelta(t, _) { tok1 = t }
+  }
+  debug_assert(tok1 > 0, "page 1 emits PersistDelta")
+  // Ack page 1 (StorePart): sets committed_part = true, sends ContinueDelta, does NOT broadcast yet.
+  for eff in eng_b.step(SeepEvent::DurableAck(tok1, true), reactor.now) {
+    if eff is SeepEffect::Write(_, _) { () }
+  }
+  debug_assert(eng_b.leases.get(lease_id) is Some(l) && l.committed_part && !l.staged, "StorePart marked committed_part")
+
+  // Deliver empty final page (more=false) on B -> must skip PersistDelta and broadcast Offer to C!
+  must(eng_b.accept_data(conn_ba, lease_id, DataBody::DeltaPart(dstate_sync::DeltaBatch::empty(), false)))
+  let effs2 : Array[SeepEffect] = []
+  eng_b.start_persistence(effs2)
+  let mut persisted_final = false
+  let mut broadcast_to_c = false
+  for eff in effs2 {
+    match eff {
+      SeepEffect::PersistDelta(_, _) => persisted_final = true
+      SeepEffect::Write(id, bytes) =>
+      if id == link_bc {
+        broadcast_to_c = true
+        reactor.send(1, id, bytes)
+      }
+      _ => ()
+    }
+  }
+  debug_assert(!persisted_final, "empty final page skips PersistDelta")
+  debug_assert(broadcast_to_c, "empty final page after committed StorePart broadcasts Offer to C")
+  debug_assert(eng_b.leases.get(lease_id).is_none(), "lease released")
+
+  // Pump reactor so C receives B's Offer, pulls the range from B, and converges!
+  reactor.pump()
+  debug_assert(reactor.nodes[2].engine.summary() == eng_b.summary(), "chain peer C converged after empty final page")
+  debug_assert(reactor.nodes[2].engine.snapshot().get_cell("chain-doc", "k") is Some(_), "C has page 1 cell")
+}
+
+test "seep: BlindDelta accepts active ReadOnly with unlocal BlobRef, skips zero-change, rejects revoked" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 151)
+  let ro = test_identity(domain, 152)
+  let epoch_key = sample_bytes(32, 194)
+  let roster = must(SignedRoster::create(domain, sample_bytes(32, 153), owner, sample_bytes(32, 154)))
+  let admit_ro = must(roster.sign_change(owner, RosterChange::Admit(ro.card, MemberRole::ReadOnly, sample_bytes(32, 155)), sample_bytes(32, 156)))
+  let _ = must(roster.apply(admit_ro))
+  let envs = must(roster.seal_epoch(epoch_key, [sample_bytes(32, 157), sample_bytes(32, 158)]))
+  let _ = must(roster.apply(must(roster.sign_change(owner, RosterChange::EpochAdvance(envs), sample_bytes(32, 159)))))
+
+  // Build an offline batch containing an unregistered BlobRef authored by owner.
+  let src_store = dstate_sync::SyncStore::new()
+  let o_actor = owner.card.actor_id()
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, o_actor)
+  let edit = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2L, 2L, o_actor)
+  let manifest = match dstate_sync::BlobManifest::new(sample_bytes(32, 160), 262144L, chunk_size, [sample_bytes(32, 161)]) {
+    Ok(m) => m
+    Err(_) => panic("manifest")
+  }
+  let blob_ref = match manifest.blob_ref() {
+    Ok(r) => r
+    Err(_) => panic("blob_ref")
+  }
+  let _ = src_store.apply_local_entity("offline-doc", dstate_sync::EntityLifecycle::live(birth))
+  let _ = src_store.apply_cell(dstate_sync::Cell::new("offline-doc", "blob", birth, edit, dstate_sync::CellValue::BlobRef(blob_ref)))
+  let batch = dstate_sync::extract_delta_ctx(src_store, dstate_sync::DotContext::new())
+
+  let eng_ro = must(SeepEngine::new(domain, ro, roster, epoch_key, dstate_sync::SyncStore::new()))
+
+  // 1. Active ReadOnly calling LocalDelta is still rejected with Authentication.
+  let mut local_auth_err = false
+  for eff in eng_ro.step(SeepEvent::LocalDelta(batch), 10L) {
+    if eff is SeepEffect::Fault(_, SeepError::Authentication) { local_auth_err = true }
+  }
+  debug_assert(local_auth_err, "ReadOnly LocalDelta must fail with Authentication")
+
+  // 2. Active ReadOnly calling BlindDelta (with unregistered BlobRef) emits PersistDelta and applies on DurableAck.
+  let mut tok = -1
+  for eff in eng_ro.step(SeepEvent::BlindDelta(batch), 20L) {
+    if eff is SeepEffect::PersistDelta(t, _) { tok = t }
+  }
+  debug_assert(tok > 0, "BlindDelta emits PersistDelta for ReadOnly with unregistered BlobRef")
+  let _ = eng_ro.step(SeepEvent::DurableAck(tok, true), 30L)
+  debug_assert(eng_ro.snapshot().get_cell("offline-doc", "blob") is Some(_), "BlindDelta applied to ReadOnly store")
+
+  // 3. Duplicate / zero-change BlindDelta emits 0 PersistDelta effects.
+  let mut dup_persists = 0
+  for eff in eng_ro.step(SeepEvent::BlindDelta(batch), 40L) {
+    if eff is SeepEffect::PersistDelta(_, _) { dup_persists = dup_persists + 1 }
+  }
+  debug_assert(dup_persists == 0, "duplicate BlindDelta emits zero PersistDelta")
+
+  // 4. Revoked member calling BlindDelta is rejected with Authentication.
+  let roster_rev = roster.copy()
+  let _ = must(roster_rev.apply(must(roster_rev.sign_change(owner, RosterChange::Revoke(ro.card.fingerprint), sample_bytes(32, 162)))))
+  let epoch_key2 = sample_bytes(32, 163)
+  let envs2 = must(roster_rev.seal_epoch(epoch_key2, [sample_bytes(32, 164)]))
+  let _ = must(roster_rev.apply(must(roster_rev.sign_change(owner, RosterChange::EpochAdvance(envs2), sample_bytes(32, 165)))))
+  let _ = eng_ro.step(SeepEvent::RosterChanged(roster_rev, epoch_key2), 50L)
+  let mut rev_auth_err = false
+  for eff in eng_ro.step(SeepEvent::BlindDelta(batch), 60L) {
+    if eff is SeepEffect::Fault(_, SeepError::Authentication) { rev_auth_err = true }
+  }
+  debug_assert(rev_auth_err, "revoked member BlindDelta must fail with Authentication")
+}
+
+test "seep: corrupted cached PSK self-heals on handshake failure and reconnects via full RPK" {
+  let domain = test_domain()
+  let a = test_identity(domain, 171)
+  let b = test_identity(domain, 172)
+  let roster = test_roster(domain, [a, b])
+  let epoch_key = sample_bytes(32, 194)
+  let eng_a = must(SeepEngine::new(domain, a, roster, epoch_key, dstate_sync::SyncStore::new()))
+  let eng_b = must(SeepEngine::new(domain, b, roster, epoch_key, dstate_sync::SyncStore::new()))
+
+  // Establish initial PSK.
+  let _ = measure_seep_handshake(eng_a, eng_b, b.card.fingerprint, 1, 10L)
+  let _ = eng_a.step(SeepEvent::StreamClosed(1), 20L)
+  let _ = eng_b.step(SeepEvent::StreamClosed(1), 20L)
+
+  // Corrupt 1 byte of A's cached PSK secret for B (same identity, wrong secret -> server decrypt_error).
+  let key_b = base64::hex_encode(b.card.fingerprint)
+  guard eng_a.peer_psks.get(key_b) is Some(slot) else { panic("missing cached PSK slot") }
+  slot.current.secret[0] = (slot.current.secret[0].to_int() ^ 0xFF).to_byte()
+
+  // First reconnect fails (server rejects tampered binder with decrypt_error), and A auto-clears cached PSK.
+  let mut to_b : Array[Bytes] = []
+  let mut to_a : Array[Bytes] = []
+  let _ = eng_b.step(SeepEvent::Accepted(2, connection_entropy(202)), 30L)
+  for eff in eng_a.step(SeepEvent::Dialed(2, b.card.fingerprint, connection_entropy(102)), 30L) {
+    if eff is SeepEffect::Write(_, x) { to_b.push(x) }
+  }
+  for _r in 0..<4 {
+    let sb = to_b
+    to_b = []
+    for pkt in sb {
+      for eff in eng_b.step(SeepEvent::BytesReceived(2, pkt), 30L) {
+        if eff is SeepEffect::Write(_, x) { to_a.push(x) }
+      }
+    }
+    let sa = to_a
+    to_a = []
+    for pkt in sa {
+      let _ = eng_a.step(SeepEvent::BytesReceived(2, pkt), 30L)
+    }
+  }
+  let _ = eng_a.step(SeepEvent::StreamClosed(2), 40L)
+  let _ = eng_b.step(SeepEvent::StreamClosed(2), 40L)
+  debug_assert(eng_a.peer_psks.get(key_b).is_none(), "failed PSK handshake auto-cleared cached PSK")
+
+  // Second reconnect automatically succeeds via full ML-DSA-87 RPK and re-establishes fresh PSK!
+  let (_fb_tls, fb_tot) = measure_seep_handshake(eng_a, eng_b, b.card.fingerprint, 3, 50L)
+  debug_assert(fb_tot > 15000, "second reconnect recovered via full RPK")
+  let _ = eng_a.step(SeepEvent::StreamClosed(3), 60L)
+  let _ = eng_b.step(SeepEvent::StreamClosed(3), 60L)
+  let (hot_tls, hot_tot) = measure_seep_handshake(eng_a, eng_b, b.card.fingerprint, 4, 70L)
+  debug_assert(hot_tls <= 4000 && hot_tot <= 4500, "subsequent reconnect uses newly rolled PSK")
+}
