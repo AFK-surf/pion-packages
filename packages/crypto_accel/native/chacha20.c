@@ -29,7 +29,7 @@
 #include <cpuid.h>
 #define CHACHA_AVX2 1
 #define AVX2_TARGET __attribute__((target("avx2")))
-#if defined(__clang__) && __clang_major__ >= 18
+#if defined(__clang__) && __clang_major__ >= 18 && __clang_major__ < 22
 #define AVX512_TARGET __attribute__((target("avx512f,evex512")))
 #else
 #define AVX512_TARGET __attribute__((target("avx512f")))
