@@ -68,7 +68,8 @@ during a commit or checkpoint, close the writer and reopen to recover.
 `commit_wal` and `checkpoint` accept a `sync_mode` of type `WalSyncMode`.
 `Full` is the default and `Extra` has the same WAL behavior. `Normal` omits
 the per-commit sync and retains the WAL header, truncation, and checkpoint
-syncs. `Off` skips those WAL and checkpoint syncs.
+syncs. `Off` skips those WAL and checkpoint syncs and can leave the database
+corrupted after a system crash or power loss.
 
 Acquire `snapshot` and use its `pager` with the usual cursors. Each snapshot
 holds the database size and last visible frame at acquisition. Multiple
