@@ -1,4 +1,4 @@
-# Seep 0.1
+# Seep 0.2
 
 Seep synchronizes causal state and content-addressed blobs across mutually authenticated
 byte streams or through a passive object store. Use `SeepEngine::step` to drive
@@ -30,8 +30,8 @@ return effects, and use a host-supplied monotonic clock.
   arrival order via `apply_batch_checked` and make durable, while full catalog
   reconciliation emits `PersistState(token, store)`. Use `SeepEvent::BlindDelta`
   only for offline batches already authenticated and decrypted via
-  `BlindReplica::pull` (accepted for both active `ReadWrite` and `ReadOnly`
-  members without requiring local blob chunks to be registered first). Hosts
+  `BlindReplica::pull` (accepted for active full members and for legacy v1
+  read-only members without requiring local blob chunks to be registered first). Hosts
   must handle both `PersistDelta` and `PersistState` (as well as `PersistChunk`,
   `PersistPartial`, and `PersistRoster`) and acknowledge the matching token with
   `DurableAck` only after the update is durable, otherwise the single durability
@@ -49,64 +49,113 @@ advance, member revocation, or roster freeze.
 
 ## Wire contracts
 
-- **Application domain.** SHA-256 of the ASCII protocol name `seep/1`, UTF-8
-  application ID, and fixed-width big-endian major version. This domain binds
-  group IDs, invitations, the TLS exporter, device signatures, and offline
-  object names and keys. Every application uses ALPN `seep/1` and SNI `seep.local`.
-- **Membership.** The genesis public key and group ID anchor one linear,
-  single-owner `SignedRoster` hash chain (`predecessor == tip`). Only the
-  current `owner` can sign membership operations; any operation signed by a
-  non-owner (whether read-write or read-only) is rejected with
-  `Authentication`. Ownership moves explicitly via `TransferOwner` to an
-  active read-write member (the current owner cannot revoke itself directly).
-  Operation IDs commit to canonical signed content (`SHA-256(op.bytes)`), so
-  re-signing the same change is idempotent; two distinct valid operations
-  signed by the same owner on the same predecessor trigger equivocation
-  detection, truncating to the common prefix and permanently freezing the
-  roster fail-closed (`forked = true`, persisted by `encode`/`decode`).
-  A revocation suspends use of the current epoch until a new epoch is
-  published. During that window raw-key mutual TLS only carries signed roster
-  catch-up. Read-only members can relay signed roster operations. Content
-  exchange requires proof of the current epoch.
-  - **Retired/former owner key & signing discipline:** Because equivocation
-    detection freezes any node that observes two distinct valid operations by
-    the owner at a given predecessor, an old owner key that already transferred
-    ownership can still cause nodes receiving a conflicting back-signed
-    operation on a historical predecessor to freeze permanently (`forked = true`),
-    preventing silent takeover or split-brain. **Retired devices** must destroy
-    their old signing key; **devices that remain in the group after transferring
-    ownership** (each device holds a single identity key) must never back-sign
-    conflicting operations against historical predecessors. Recovering from a frozen roster
-    requires creating a new group. Likewise, the host must apply and durably
-    persist each locally signed roster change before signing the next one, and
-    must never hand a locally signed roster change to any peer, pairing session,
-    or passive storage before local durability completes.
-  - **Active `ReadWrite` trust boundary:** All active `ReadWrite` members share
-    a common trust boundary over CRDT data writes and causal context
-    (`DotContext`). Enforcing write revocation relies on revoking the member
-    and advancing the epoch (`Revoke` + `EpochAdvance`), not on unsigned causal
-    context validation between active writers. Any compromised active
-    `ReadWrite` member can forge future sequence numbers for another actor,
-    causing the victim device's subsequent local writes to fail loud with
-    `SeepError::State` (note that re-submitting an older `LocalDelta` already
-    superseded by a newer local write also triggers `SeepError::State`, as it
-    is indistinguishable in final state from a future-sequence swallow); even
-    after revoking the compromised member, those forged future sequence numbers
-    remain in the causal context, so full recovery requires the victim device
-    to rejoin with a fresh device identity.
-- **Invitation.** A distinct four-character application prefix identifies the
-  role. The remaining 95 characters encode 71 bytes using unpadded base64url.
-  Byte 0 holds the endpoint kind and bytes 1–32 hold the secret. Kinds 1 and 2
-  carry an IPv4 or IPv6 address followed by a big-endian port. Kind 3 carries a
-  relay slot in bytes 33–64. Unused bytes in kinds 1–3 are zero. Kind 4 carries
-  a relay slot in bytes 33–64, a nonzero IPv4 address in bytes 65–68, and a
-  big-endian port in bytes 69–70. Older decoders reject kind 4. A relay URL is
-  configured separately by the host. `PairingSession` authenticates possession
-  of both raw public keys, exchanges four commit and reveal messages bound to
-  the TLS exporter, then presents a six-digit code. A confirmed issuer sends the
-  signed roster and epoch key in an encrypted Welcome. The applicant verifies
-  the issuer, its invitation redemption and role, and its envelope for a new
-  epoch before opening a sync engine.
+- **Application domain.** SHA-256 of the ASCII string `seep/1`, UTF-8
+  application ID, and fixed-width big-endian major version. These identity
+  bytes are frozen from v1, so existing device cards, fingerprints and group IDs
+  stay valid. Protocol labels are versioned separately: v2 negotiates ALPN
+  `seep/2` (SNI `seep.local`); the online engine also offers `seep/1` only to
+  recognise a v1 peer and stop with `PeerUpgradeRequired`, and pairing offers
+  `seep/2` alone. `ctrl_disc_key(group)` is a group-fixed control discovery key and
+  `ctrl_slot(group, peer_fp)` gives every (historical) member its own control relay
+  slot; neither depends on the epoch.
+- **Membership (v2 equal-member causal roster).** Every active device has the
+  same rights: read, write, invite, remove (including the founder), rotate and
+  manage. There is no owner, transfer or read-only invitation. The roster is a
+  DAG of signed operations
+  `"SRO2" || group || signer_fp || signer_grant || parent_count u16 || sorted parents || kind || payload_len u32 || payload`
+  (`op_id = SHA-256("seep/2/op\0" || domain || body)`, ML-DSA-87 over
+  `"seep/2/sign\0" || domain || body`). Kinds: `0 Genesis` (founder card,
+  first-epoch envelope, `confirm32`; its id is the founder grant and the first
+  epoch), `1 Admit` (carries a Welcome envelope of the current epoch key: the
+  device is active at once, no rotation), `2 Revoke(target_fp, target_grant)`,
+  `3 Leave`, `4 EpochAdvance(envelopes sorted by fp, confirm32)` (recipients are
+  exactly the active full members of the author's `Anc(op)`), `5 Promote`
+  (legacy read-only to full member), `6 KeyShare` (the winning key for a member
+  admitted concurrently with a rotation) and `7 ForkVote`. A tenure is
+  `(fp, grant_id)`; `grant_id` is the admitting operation id.
+  - **Evaluation** (`eval_roster(dag, local_pinned_epoch)`, pure). Rule V: an
+    operation is valid only against its own ancestor closure, evaluated from the
+    author tenure's anchor (the unique latest epoch that delivered a key to that
+    `(fp, grant)`, whether or not its signer was revoked later; lines that lost a
+    resolved dispute, and pending lines the author did not choose, never anchor);
+    the signer must be an active full member there. Rule C: a pinned epoch `E` is
+    a checkpoint. A tenure that existed in `Anc(E)` but is not one of `E`'s
+    recipients stays out for good, and it and any tenure it admitted outside
+    `Anc(E)` are cut off: their operations outside `Anc(E)` are ignored. Tenures admitted after `E` by `E`'s recipients are
+    unaffected, and `E`'s recipients are not voided by a late revocation of
+    their inviter. Stage 1 settles acyclic revocations source to sink: an
+    operation of a removed device stays in force only if every effective
+    revocation of it saw the operation. Stage 2 never picks a mutual-revocation
+    winner by hash: a cycle is a `Dispute`; a party's operations before the fork
+    stay in force, those after wait; pinned sides keep their own group
+    (`MutualRevokeSplit`), an unaligned device sees `PendingDispute` and signs a
+    `ForkVote`. The quorum `M_fork` is read from the DAG (full tenures in the
+    common past of every competing revocation); only alive members of it vote,
+    and a line with strictly more than half wins (`DisputeResolved`; a pin on a
+    losing line moves to the winning epoch, never to no pin). Stage 3 picks the
+    epoch: causally maximal epochs whose signer's operation is in force, smallest
+    op id; with a pin only the pin or its descendants qualify (it stays on the pin
+    with `needs_epoch_for_blind_write` rather than step back); while a dispute is
+    pending the last pre-fork epoch stays. A removed, void or departed tenure that
+    still holds the winning key (envelope, Welcome or KeyShare) sets
+    `needs_epoch_for_blind_write`; members without the key appear in
+    `missing_keyshare_targets`. Concurrent leaves keep the smallest leave op id.
+    Concurrent epochs over the same members that a pin cannot follow merge: the
+    side whose latest epoch has the larger id sets `needs_epoch_for_blind_write`
+    and rotates over both. `MutualRevokeSplit` is a notice for the host (a
+    cut-off device revoked a current member), not a fault.
+  - **Keys.** Every envelope is ML-KEM-1024 + AES-256-GCM with AAD
+    `(domain, group, parents frontier digest, peer fp)`. `confirm32 =
+    HMAC-SHA384(derive(key, "seep/2/epoch-confirm", group), unsigned bytes)[..32]`
+    is checked in constant time before a key is used. `EpochHealer` rate-limits
+    self-healing (one new EpochAdvance per bad epoch, `SuspectEpochSigner` after
+    two consecutive faults by one signer, counted per signer). Removal is `Revoke`
+    followed by `EpochAdvance` in one local transaction. Before any rotation the
+    host calls `reassert_targets` and signs a `Revoke` for each tenure it returns:
+    the local pin may know an exclusion the graph does not prove yet, and
+    `sign_epoch_advance` refuses to seal for a tenure the local view does not
+    count as a member. When it receives history a device moves its pin to its
+    own anchor (`adopt_anchor`): from no pin or the genesis, or forward along its
+    pinned line, never onto an epoch that seals for a tenure its checkpoint excluded.
+  - **v1 migration.** A v1 `roster.bin` (byte 32 is the v1 fork flag) is
+    replayed by the isolated v1 verifier and becomes a zero-signature
+    `MigratedV1Base`: former owner and read-write devices are equal full members,
+    former read-only devices are `LegacyReadOnly` until a `Promote` or the first
+    v2 `EpochAdvance` (which retires them). Forked v1 rosters are not migrated.
+    The root node id is the v1 genesis id, so devices that upgraded at different
+    v1 tips share a root; roster pages carry the missing v1 operations
+    (a `"SRT1"` record with the sender's v1 tip, then `"SRO1"` records) and the
+    longer non-forking v1 prefix is merged; blind handoff records carry them too.
+  - **Storage.** `encode` writes one file:
+    `group_id || 0x02 || base_kind || base || ops || pin`; v1 decoders reject it
+    cleanly. A roster is at most 32 MiB and one operation at most 450,000 bytes;
+    admissions stop locally at 12 MiB so removals always fit.
+  - **Active member trust boundary:** All active members share a common trust
+    boundary over CRDT data writes and causal context (`DotContext`). Enforcing
+    write revocation relies on `Revoke` + `EpochAdvance`, not on unsigned causal
+    context validation between active writers. Any compromised active member can
+    forge future sequence numbers for another actor, causing the victim device's
+    subsequent local writes to fail loud with `SeepError::State`; even after
+    revoking the compromised member, those forged sequence numbers remain in the
+    causal context, so full recovery requires the victim device to rejoin with a
+    fresh device identity. Removal cannot recall plaintext already read, keys
+    already delivered or cloud credentials already obtained.
+- **Invitation.** The profile's four-character `invite_prefix` (for example
+  `EXM2`) starts every v2 code; `legacy_invite_prefixes` (the old read-write and
+  read-only prefixes) are rejected with `LegacyInvite`. The remaining 95
+  characters encode 71 bytes using unpadded base64url. Byte 0 holds the endpoint
+  kind and bytes 1–32 hold the secret. Kinds 1 and 2 carry an IPv4 or IPv6
+  address followed by a big-endian port. Kind 3 carries a relay slot in bytes
+  33–64. Unused bytes in kinds 1–3 are zero. Kind 4 carries a relay slot in bytes
+  33–64, a nonzero IPv4 address in bytes 65–68, and a big-endian port in bytes
+  69–70. `PairingSession` authenticates both raw public keys, then the initiator
+  commits with its card; the responder answers with its commit and the Pre-SAS
+  binding `group_id || issuer_grant`, which is mixed into its commitment and the
+  six-digit code. The invitation id binds domain, group, issuer tenure and
+  ticket. After confirmation the issuer signs an `Admit` and streams the roster
+  as a paged Welcome (`WelcomeStart`, at most 64 pages of at most 1 MiB / 64 records,
+  `WelcomeEnd` digest). No key travels in clear: the applicant opens it from its
+  `Admit` envelope and checks `confirm32`.
 - **Synchronization.** A 16-byte keyed summary covers ordered live-entry
   commitments, the complete causal context (including holes), roster tip, and
   epoch ID. `Offer` advertises what is durable. `Want` requests an exact range,
@@ -116,7 +165,12 @@ advance, member revocation, or roster freeze.
   on their own. A complete-context follow-up removes versions that are outside
   the fetched ranges. Each frame is at most 65,536 bytes including its
   four-byte length and continuation bit. A reassembled message is capped at
-  16 MiB.
+  16 MiB. Rosters never travel whole: `Want 7` (target tip, cursor, known heads)
+  and `Data 8` (target, start, next, more, operations) page the canonical
+  topological diff in pages of at most 1 MiB and 64 operations. A device that
+  is no longer a member may still connect over a `HistoricalRosterOnly` stream:
+  no data frames, a bounded number of pages, and only the history up to the
+  epoch that removed it.
 - **Blobs.** Values through 16 KiB can be inline. Blob manifests use BLAKE3 and
   256 KiB logical chunks, including the empty manifest. Stream pieces can
   resume within a chunk. Peers offer a chunk only after verification and durable
@@ -152,7 +206,9 @@ and `b/<2hex>/<blob_tag>/{m,pack/<index>}`. Generations and segment numbers
 use zero-padded decimal. List a generation directory one level at a time in
 name order, and create immutable names with exclusive semantics. Publish an epoch change
 in the preceding epoch namespace so offline members can authenticate it and open
-their own new epoch envelope.
+their own new epoch envelope: `BlindKeys::seal_handoff` writes every signed
+operation after the old epoch up to the new one (never a key in clear), and
+`SignedRoster::apply_handoff` verifies one hop at a time.
 
 A writer uploads content before publishing a reference. Supply one pack at a
 time when requested by the replica. AES-GCM sealing keeps at most one 4 MiB

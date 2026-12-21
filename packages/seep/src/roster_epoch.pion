@@ -1,59 +1,351 @@
-import "base64"
 import "crypto"
 import "mlkem1024"
 
-fn envelope_context(group : Bytes, tip : Bytes, fp : Bytes) -> Bytes {
-  group.concat(tip).concat(fp)
+let purpose_epoch : String = "seep/2/epoch-envelope"
+let purpose_welcome : String = "seep/2/welcome-envelope"
+let purpose_keyshare : String = "seep/2/keyshare-envelope"
+
+///| AAD of every v2 envelope: `(domain.id, group_id, parents_frontier_digest, peer_fp)`,
+///| plus the epoch id for Welcome and KeyShare envelopes.
+fn envelope_aad(domain : AppDomain, group : Bytes, frontier : Bytes, peer : Bytes, purpose : String, extra : Bytes) -> Bytes {
+  label(purpose).concat(domain.id).concat(group).concat(frontier).concat(peer).concat(extra)
 }
 
-pub fn SignedRoster::seal_epoch(
-  self : SignedRoster,
-  new_key : Bytes,
-  randomness : Array[Bytes],
-) -> Result[Array[EpochEnvelope], SeepError] {
-  let members = self.current().members
-  if new_key.length() != 32 || randomness.length() != members.length() { return Err(SeepError::Authentication) }
-  let ids : Array[String] = []
-  for id in members.keys() { ids.push(id) }
-  ids.sort()
-  let out : Array[EpochEnvelope] = []
-  for i, id in ids {
-    guard members.get(id) is Some(member) &&
-    mlkem1024::encapsulate(member.card.kem_key, randomness[i]) is Ok(kem) else {
-      return Err(SeepError::Authentication)
-    }
-    let peer = member.card.fingerprint
-    let context = envelope_context(self.group, self.tip(), peer)
-    let material = self.domain.derive(kem.shared_secret, "epoch-envelope".to_bytes(), context, 44)
-    guard crypto::aes256_gcm_seal(material.slice(0, 32), material.slice(32, 44), context, new_key) is Ok(wrapped) else {
-      return Err(SeepError::Authentication)
-    }
-    out.push(EpochEnvelope::{peer: owned(peer), encapsulation: kem.ciphertext, encrypted_key: wrapped})
+fn seal_envelope(
+  domain : AppDomain, group : Bytes, frontier : Bytes, card : DeviceCard, key : Bytes, randomness : Bytes,
+  purpose : String, extra : Bytes,
+) -> Result[EpochEnvelope, SeepError] {
+  guard key.length() == 32 && mlkem1024::encapsulate(card.kem_key, randomness) is Ok(kem) else {
+    return Err(SeepError::Authentication)
+  }
+  let aad = envelope_aad(domain, group, frontier, card.fingerprint, purpose, extra)
+  let material = domain.derive(kem.shared_secret, purpose.to_bytes(), aad, 44)
+  guard crypto::aes256_gcm_seal(material.slice(0, 32), material.slice(32, 44), aad, key) is Ok(wrapped) else {
+    return Err(SeepError::Authentication)
+  }
+  Ok(EpochEnvelope::{peer: owned(card.fingerprint), encapsulation: kem.ciphertext, encrypted_key: wrapped})
+}
+
+fn open_envelope(
+  domain : AppDomain, group : Bytes, frontier : Bytes, device : DeviceIdentity, envelope : EpochEnvelope,
+  purpose : String, extra : Bytes,
+) -> Result[Bytes, SeepError] {
+  if envelope.peer != device.card.fingerprint { return Err(SeepError::Authentication) }
+  guard mlkem1024::decapsulate(device.decapsulation_key, envelope.encapsulation) is Ok(secret) else {
+    return Err(SeepError::EpochConfirmation)
+  }
+  let aad = envelope_aad(domain, group, frontier, envelope.peer, purpose, extra)
+  let material = domain.derive(secret, purpose.to_bytes(), aad, 44)
+  guard crypto::aes256_gcm_open(material.slice(0, 32), material.slice(32, 44), aad, envelope.encrypted_key) is Ok(key) &&
+  key.length() == 32 else {
+    return Err(SeepError::EpochConfirmation)
+  }
+  Ok(key)
+}
+
+///| `confirm32 = HMAC-SHA384(derive(epoch_key, "seep/2/epoch-confirm", group_id, 32),
+///| unsigned bytes without confirm32)[0..32]`.
+fn epoch_confirm(domain : AppDomain, group : Bytes, key : Bytes, unsigned : Bytes) -> Bytes {
+  let confirm_key = domain.derive(key, "seep/2/epoch-confirm".to_bytes(), group, 32)
+  crypto::hmac_sha384(confirm_key, unsigned).slice(0, 32)
+}
+
+fn SignedRoster::check_confirm(self : SignedRoster, node : Int, key : Bytes) -> Result[Unit, SeepError] {
+  guard self.nodes[node].op is Some(op) else { return Ok(()) } // v1 base epoch: v1 rules
+  if op.kind != kind_epoch && op.kind != kind_genesis { return Err(SeepError::State) }
+  let n = op.body.length()
+  let expected = epoch_confirm(self.domain, self.group, key, op.body.slice(0, n - 32))
+  if crypto::ct_eq_slices(expected, 0, op.body, n - 32, 32) { Ok(()) } else { Err(SeepError::EpochConfirmation) }
+}
+
+///| Signing context shared by every local operation: parents, the author's view of
+///| `Anc(op)` and the signer's own instance.
+struct SignContext {
+  parents : Array[Bytes]
+  frontier : Bytes
+  view : RosterEval
+  signer : Instance
+}
+
+fn SignedRoster::sign_context(self : SignedRoster, device : DeviceIdentity) -> Result[SignContext, SeepError] {
+  let parents = self.signing_parents()
+  if parents.length() > roster_max_parents { return Err(SeepError::Limit) }
+  let idx : Array[Int] = []
+  for p in parents {
+    guard self.node_of(p) is Some(i) else { return Err(SeepError::State) }
+    idx.push(i)
+  }
+  let fp = device.card.fingerprint
+  guard self.member(fp) is Some(me) else { return Err(SeepError::Authentication) }
+  let set = self.closure(idx)
+  let view = self.evaluate_set(set, self.nodes.length(), self.author_pin(set, self.nodes.length(), fp, me.grant))
+  guard view.instance(fp, me.grant) is Some(inst) && view.can_sign(inst) else { return Err(SeepError::Authentication) }
+  Ok(SignContext::{parents, frontier: frontier_digest(self.domain, self.group, parents), view, signer: inst})
+}
+
+fn SignedRoster::commit(self : SignedRoster, op : RosterOp) -> Result[RosterOp, SeepError] {
+  match self.ingest(op)? {
+    Accepted | Duplicate => Ok(op)
+    Pending => Err(SeepError::State)
+  }
+}
+
+///| Admit a device as an equal full member. The Welcome envelope carries the key
+///| of the current epoch, so admission takes effect at once without a rotation.
+pub fn SignedRoster::sign_admit(
+  self : SignedRoster, device : DeviceIdentity, applicant : DeviceCard, invite_id : Bytes, epoch_key : Bytes,
+  kem_randomness : Bytes, randomness : Bytes,
+) -> Result[RosterOp, SeepError] {
+  if invite_id.length() != 32 { return Err(SeepError::InvalidFrame) }
+  // Local soft gate only (never applied to received operations).
+  if self.bytes_total + 2 * (device_card_bytes + epoch_envelope_bytes + roster_signature_bytes) > roster_admit_soft_limit {
+    return Err(SeepError::Limit)
+  }
+  let c = self.sign_context(device)?
+  let source = c.view.epoch_id()
+  let envelope = seal_envelope(self.domain, self.group, c.frontier, applicant, epoch_key, kem_randomness, purpose_welcome, source)?
+  let payload = owned(invite_id).concat(applicant.encode()).concat(source).concat(envelope.encode())
+  self.commit(build_op(self.domain, self.group, device, c.signer.grant, c.parents, kind_admit, payload, randomness)?)
+}
+
+///| Number of envelopes the next EpochAdvance signed by `device` needs (its
+///| `kem_randomness` length). Call it after the Revoke of a removal transaction.
+pub fn SignedRoster::next_epoch_recipient_count(self : SignedRoster, device : DeviceIdentity) -> Result[Int, SeepError] {
+  Ok(self.sign_context(device)?.view.recipients().length())
+}
+
+///| Tenures the next EpochAdvance would seal for although the local view excludes
+///| them (the local pin knows an exclusion the operation graph does not prove yet).
+///| Before rotating, the host signs a `Revoke` for each so the exclusion is in the
+///| graph for every device.
+pub fn SignedRoster::reassert_targets(self : SignedRoster, device : DeviceIdentity) -> Result[Array[InstanceRef], SeepError] {
+  let c = self.sign_context(device)?
+  let local = self.view()
+  let out : Array[InstanceRef] = []
+  for r in c.view.recipients() {
+    guard local.instance(r.fp, r.grant) is Some(i) && local.can_rotate(i) else { out.push(r); continue }
   }
   Ok(out)
 }
 
-pub fn SignedRoster::open_epoch(self : SignedRoster, device : DeviceIdentity) -> Result[Bytes, SeepError] {
-  if self.forked || self.needs_epoch() || self.current().epoch == self.genesis.id { return Err(SeepError::State) }
-  let peer = device.card.fingerprint
-  guard self.member(peer) is Some(member) && member.active else { return Err(SeepError::Authentication) }
-  for change in self.entries {
-    if change.id != self.current().epoch { continue }
-    let r = Reader::new(change.payload)
-    let parent = change.predecessor
-    if r.byte()? != 4 { return Err(SeepError::State) }
-    for envelope in epoch_recipients(r)? {
-      if envelope.peer != peer { continue }
-      guard mlkem1024::decapsulate(device.decapsulation_key, envelope.encapsulation) is Ok(secret) else {
-        return Err(SeepError::Authentication)
-      }
-      let context = envelope_context(self.group, parent, peer)
-      let material = self.domain.derive(secret, "epoch-envelope".to_bytes(), context, 44)
-      guard crypto::aes256_gcm_open(material.slice(0, 32), material.slice(32, 44), context, envelope.encrypted_key) is Ok(key) else {
-        return Err(SeepError::Authentication)
-      }
-      return Ok(key)
-    }
+///| Remove the current tenure of `target_fp`. Pair it with `sign_epoch_advance` in the
+///| same local transaction so the removed device gets no further key.
+pub fn SignedRoster::sign_revoke(
+  self : SignedRoster, device : DeviceIdentity, target_fp : Bytes, randomness : Bytes,
+) -> Result[RosterOp, SeepError] {
+  let c = self.sign_context(device)?
+  for k in c.view.keys {
+    guard c.view.instances.get(k) is Some(t) && t.fp == target_fp && c.view.is_member(t) else { continue }
+    let payload = owned(t.fp).concat(t.grant)
+    return self.commit(build_op(self.domain, self.group, device, c.signer.grant, c.parents, kind_revoke, payload, randomness)?)
   }
   Err(SeepError::State)
+}
+
+pub fn SignedRoster::sign_leave(self : SignedRoster, device : DeviceIdentity, randomness : Bytes) -> Result[RosterOp, SeepError] {
+  let c = self.sign_context(device)?
+  self.commit(build_op(self.domain, self.group, device, c.signer.grant, c.parents, kind_leave, Bytes::new(0), randomness)?)
+}
+
+///| Rotate to `new_key` for exactly the active full members of the author's view.
+///| The new epoch becomes this device's pinned anchor.
+pub fn SignedRoster::sign_epoch_advance(
+  self : SignedRoster, device : DeviceIdentity, new_key : Bytes, kem_randomness : Array[Bytes], randomness : Bytes,
+) -> Result[RosterOp, SeepError] {
+  let c = self.sign_context(device)?
+  let recipients = c.view.recipients()
+  if kem_randomness.length() != recipients.length() || new_key.length() != 32 { return Err(SeepError::Authentication) }
+  // Never seal for a tenure the local view does not count as a member (the signing
+  // view can differ from it); call `reassert_targets` and revoke those first.
+  let local = self.view()
+  for r in recipients {
+    guard local.instance(r.fp, r.grant) is Some(i) && local.can_rotate(i) else { return Err(SeepError::State) }
+  }
+  let w = Writer::new(recipients.length() * epoch_envelope_bytes + 32)
+  for i, r in recipients {
+    guard c.view.instance(r.fp, r.grant) is Some(inst) else { return Err(SeepError::State) }
+    w.raw(seal_envelope(self.domain, self.group, c.frontier, inst.card, new_key, kem_randomness[i], purpose_epoch, Bytes::new(0))?.encode())
+  }
+  let envelopes = w.finish()?
+  let unsigned = op_body(self.group, device.card.fingerprint, c.signer.grant, c.parents, kind_epoch, envelopes.concat(Bytes::new(32)))?
+  let confirm = epoch_confirm(self.domain, self.group, new_key, unsigned.slice(0, unsigned.length() - 32))
+  let op = self.commit(build_op(self.domain, self.group, device, c.signer.grant, c.parents, kind_epoch, envelopes.concat(confirm), randomness)?)?
+  self.pin_epoch(op.id)?
+  Ok(op)
+}
+
+///| Promote a legacy v1 read-only member to an equal full member (before the first
+///| v2 EpochAdvance only).
+pub fn SignedRoster::sign_promote(
+  self : SignedRoster, device : DeviceIdentity, target_fp : Bytes, randomness : Bytes,
+) -> Result[RosterOp, SeepError] {
+  let c = self.sign_context(device)?
+  for k in c.view.keys {
+    guard c.view.instances.get(k) is Some(t) && t.fp == target_fp && t.legacy_ro && c.view.is_member(t) else { continue }
+    return self.commit(build_op(self.domain, self.group, device, c.signer.grant, c.parents, kind_promote,
+      owned(t.fp).concat(t.grant), randomness)?)
+  }
+  Err(SeepError::State)
+}
+
+///| Share the winning epoch key with a member that missed it (an Admit concurrent
+///| with someone else's EpochAdvance). Never triggers another rotation.
+pub fn SignedRoster::sign_keyshare(
+  self : SignedRoster, device : DeviceIdentity, target_fp : Bytes, epoch_key : Bytes, kem_randomness : Bytes,
+  randomness : Bytes,
+) -> Result[RosterOp, SeepError] {
+  let epoch = self.epoch_id()
+  let v = self.view()
+  let node = v.epoch_node
+  self.check_confirm(node, epoch_key)?
+  let c = self.sign_context(device)?
+  for k in c.view.keys {
+    guard c.view.instances.get(k) is Some(t) && t.fp == target_fp && c.view.is_member(t) else { continue }
+    let envelope = seal_envelope(self.domain, self.group, c.frontier, t.card, epoch_key, kem_randomness, purpose_keyshare, epoch)?
+    let payload = owned(t.fp).concat(t.grant).concat(epoch).concat(envelope.encode())
+    return self.commit(build_op(self.domain, self.group, device, c.signer.grant, c.parents, kind_keyshare, payload, randomness)?)
+  }
+  Err(SeepError::State)
+}
+
+///| A third party picks a side of a mutual-revocation dispute and pins it.
+pub fn SignedRoster::sign_fork_vote(
+  self : SignedRoster, device : DeviceIdentity, dispute_id : Bytes, chosen_epoch : Bytes, randomness : Bytes,
+) -> Result[RosterOp, SeepError] {
+  let c = self.sign_context(device)?
+  let op = self.commit(build_op(self.domain, self.group, device, c.signer.grant, c.parents, kind_fork_vote,
+    owned(dispute_id).concat(chosen_epoch), randomness)?)?
+  self.pin_epoch(chosen_epoch)?
+  Ok(op)
+}
+
+///| Open the winning epoch key for this device from the epoch's envelope, its own
+///| Admit Welcome envelope, or a KeyShare, and verify `confirm32` in constant time.
+pub fn SignedRoster::open_epoch(self : SignedRoster, device : DeviceIdentity) -> Result[Bytes, SeepError] {
+  let v = self.view()
+  let node = v.epoch_node
+  let fp = device.card.fingerprint
+  guard self.member(fp) is Some(me) && !(me.status is Disputed) else { return Err(SeepError::Authentication) }
+  let wnode = self.nodes[node]
+  match (wnode.op, self.base) {
+    (None, Some(v1)) => if v1.open_epoch(device) is Ok(key) { return Ok(key) }
+    (Some(wop), _) => {
+      for i, f in wnode.rec_fps {
+        if f != fp || wnode.rec_grants[i] != me.grant { continue }
+        let offset = if wop.kind == kind_genesis { 32 + device_card_bytes } else { i * epoch_envelope_bytes }
+        let envelope = decode_envelope(wop.payload.slice(offset, offset + epoch_envelope_bytes))?
+        let frontier = frontier_digest(self.domain, self.group, wop.parents)
+        let key = open_envelope(self.domain, self.group, frontier, device, envelope, purpose_epoch, Bytes::new(0))?
+        self.check_confirm(node, key)?
+        return Ok(key)
+      }
+    }
+    _ => ()
+  }
+  if self.operation(me.grant) is Some(admit) && admit.kind == kind_admit &&
+  admit.payload.slice(32 + device_card_bytes, 64 + device_card_bytes) == wnode.epoch_id {
+    let envelope = decode_envelope(admit.payload.slice(64 + device_card_bytes, admit.payload.length()))?
+    let frontier = frontier_digest(self.domain, self.group, admit.parents)
+    let key = open_envelope(self.domain, self.group, frontier, device, envelope, purpose_welcome, wnode.epoch_id)?
+    self.check_confirm(node, key)?
+    return Ok(key)
+  }
+  let mut tried = false
+  for j, n in self.nodes {
+    guard v.keyshares.get(j).is_some() && n.op is Some(op) && op.kind == kind_keyshare else { continue }
+    let p = op.payload
+    if p.slice(0, 32) != fp || p.slice(32, 64) != me.grant || p.slice(64, 96) != wnode.epoch_id { continue }
+    tried = true
+    let envelope = decode_envelope(p.slice(96, p.length()))?
+    let frontier = frontier_digest(self.domain, self.group, op.parents)
+    guard open_envelope(self.domain, self.group, frontier, device, envelope, purpose_keyshare, wnode.epoch_id) is Ok(key) else {
+      continue
+    }
+    if self.check_confirm(node, key).is_ok() { return Ok(key) }
+  }
+  if tried { Err(SeepError::EpochConfirmation) } else { Err(SeepError::State) }
+}
+
+///| Signer of the winning epoch (the device to blame for a bad envelope).
+pub fn SignedRoster::epoch_signer(self : SignedRoster) -> Option[Bytes] {
+  match self.nodes[self.view().epoch_node].op {
+    Some(op) => Some(owned(op.signer))
+    None => None
+  }
+}
+
+pub enum HealAction {
+  ///| Sign a new EpochAdvance over the full frontier (no old key needed).
+  SignNewEpoch
+  ///| This bad epoch was already healed once; do nothing more.
+  AlreadyHealed
+  ///| The same signer produced two bad epochs in a row: stop and warn the user.
+  SuspectEpochSigner
+}
+
+///| Rate limit for self-healing a bad envelope / `confirm32` mismatch: at most one
+///| repair per bad epoch, and stop after two consecutive faults by one signer.
+///| Each signer has its own count; only a good epoch from that signer resets it.
+pub struct EpochHealer {
+  priv healed : Map[String, Bool]
+  priv faults : Map[String, Int]
+}
+
+pub fn EpochHealer::new() -> EpochHealer {
+  EpochHealer::{healed: Map::new(), faults: Map::new()}
+}
+
+pub fn EpochHealer::on_open_failure(self : EpochHealer, epoch_op_id : Bytes, signer_fp : Bytes) -> HealAction {
+  if self.healed.get(hex(epoch_op_id)).is_some() { return HealAction::AlreadyHealed }
+  let count = match self.faults.get(hex(signer_fp)) {
+    Some(n) => n + 1
+    None => 1
+  }
+  self.faults.set(hex(signer_fp), count)
+  self.healed.set(hex(epoch_op_id), true)
+  if count >= 2 { HealAction::SuspectEpochSigner } else { HealAction::SignNewEpoch }
+}
+
+///| A good epoch signed by `signer_fp` resets that signer's fault count only.
+pub fn EpochHealer::on_open_success(self : EpochHealer, signer_fp : Bytes) -> Unit {
+  self.faults.remove(hex(signer_fp))
+}
+
+///| The epoch this device's latest tenure anchors on (the unique latest epoch that
+///| delivered a key to it), if any.
+pub fn SignedRoster::local_anchor(self : SignedRoster, device : DeviceIdentity) -> Option[Bytes] {
+  let fp = device.card.fingerprint
+  let v = self.view()
+  let mut grant : Option[Bytes] = None
+  let mut at = -1
+  for k in v.keys {
+    guard v.instances.get(k) is Some(i) && i.fp == fp else { continue }
+    if i.node >= at { at = i.node; grant = Some(owned(i.grant)) }
+  }
+  guard grant is Some(g) else { return None }
+  let n = self.nodes.length()
+  let all = Bytes::new(n / 8 + 1)
+  for i in 0..<n { bit_put(all, i) }
+  match self.author_pin(all, n, fp, g) {
+    Some(e) => Some(owned(self.nodes[e].id))
+    None => None
+  }
+}
+
+///| The device moves its sticky pin to its own anchor (it holds that key), so its
+///| local view equals the view its signatures are judged in: from no pin (or the
+///| genesis), or forward along the pinned line, never onto an epoch that seals for
+///| a tenure the checkpoint excluded. `true` when the pin changed.
+pub fn SignedRoster::adopt_anchor(self : SignedRoster, device : DeviceIdentity) -> Bool {
+  guard self.local_anchor(device) is Some(e) && self.node_of(e) is Some(a) else { return false }
+  if self.pinned_node() is Some(p) && p > 0 {
+    if p == a || !self.is_ancestor(p, a) { return false }
+    let v = self.view()
+    for x, f in self.nodes[a].rec_fps {
+      if v.cut_by_pin(f, self.nodes[a].rec_grants[x]) { return false }
+    }
+  } else if self.pinned_node() == Some(a) {
+    return false
+  }
+  self.pin_epoch(e).is_ok()
 }

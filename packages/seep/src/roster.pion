@@ -4,447 +4,952 @@ import "crypto"
 let roster_signature_bytes : Int = 4627
 let device_card_bytes : Int = 8809
 let epoch_envelope_bytes : Int = 32 + 1568 + 48
+let roster_body_fixed : Int = 4 + 32 + 32 + 32 + 2 + 1 + 4
+pub let roster_max_parents : Int = 256
+pub let roster_max_members : Int = 256
+///| Local admission soft gate: 4 MiB of the 16 MiB budget stay reserved for
+///| Revoke / EpochAdvance so a full roster can always still remove a device.
+pub let roster_admit_soft_limit : Int = 12 * 1048576
+///| Recoverable roster size, aligned with the runtime's persisted state cap.
+let roster_file_limit : Int = 32 * 1048576
+///| Largest valid operation: EpochAdvance to 256 members with 256 parents.
+let roster_op_limit : Int = 450000
+let roster_pending_limit : Int = 4096
 
+let kind_genesis : Int = 0
+let kind_admit : Int = 1
+let kind_revoke : Int = 2
+let kind_leave : Int = 3
+let kind_epoch : Int = 4
+let kind_promote : Int = 5
+let kind_keyshare : Int = 6
+let kind_fork_vote : Int = 7
+
+///| A sealed key for one device: peer fingerprint, ML-KEM-1024 ciphertext and the
+///| AES-256-GCM wrapped 32-byte key (1,648 bytes).
 pub struct EpochEnvelope {
   peer : Bytes
   encapsulation : Bytes
   encrypted_key : Bytes
 }
 
-pub enum RosterChange {
-  Admit(DeviceCard, MemberRole, Bytes)
-  AdmitAtEpoch(DeviceCard, MemberRole, Bytes)
-  Revoke(Bytes)
-  EpochAdvance(Array[EpochEnvelope])
-  TransferOwner(Bytes)
+fn EpochEnvelope::encode(self : EpochEnvelope) -> Bytes {
+  self.peer.concat(self.encapsulation).concat(self.encrypted_key)
 }
 
-pub struct SignedRosterOp {
-  priv bytes : Bytes
+fn decode_envelope(data : Bytes) -> Result[EpochEnvelope, SeepError] {
+  if data.length() != epoch_envelope_bytes { return Err(SeepError::InvalidFrame) }
+  Ok(EpochEnvelope::{peer: data.slice(0, 32), encapsulation: data.slice(32, 1600), encrypted_key: data.slice(1600, 1648)})
+}
+
+///| One signed v2 roster operation:
+///| `"SRO2" || group || signer_fp || signer_grant || parent_count u16 || parents ||
+///| kind u8 || payload_len u32 || payload`, followed by a 4,627-byte ML-DSA-87 signature.
+pub struct RosterOp {
+  priv body : Bytes
   priv signature : Bytes
   priv id : Bytes
+  priv group : Bytes
   priv signer : Bytes
-  priv predecessor : Bytes
+  priv grant : Bytes
+  priv parents : Array[Bytes]
+  priv kind : Int
   priv payload : Bytes
 }
 
-pub struct RosterMember {
-  card : DeviceCard
-  role : MemberRole
-  active : Bool
+pub fn RosterOp::operation_id(self : RosterOp) -> Bytes { owned(self.id) }
+pub fn RosterOp::signer(self : RosterOp) -> Bytes { owned(self.signer) }
+pub fn RosterOp::signer_grant(self : RosterOp) -> Bytes { owned(self.grant) }
+pub fn RosterOp::kind_code(self : RosterOp) -> Int { self.kind }
+pub fn RosterOp::encode(self : RosterOp) -> Bytes { self.body.concat(self.signature) }
+
+pub fn RosterOp::parents(self : RosterOp) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  for p in self.parents { out.push(owned(p)) }
+  out
 }
 
-struct Redemption {
-  signer : Bytes
-  applicant : Bytes
-  role : MemberRole
-  at_epoch : Bool
+fn op_id_of(domain : AppDomain, body : Bytes) -> Bytes {
+  crypto::sha256("seep/2/op".to_bytes().concat(one_byte(0)).concat(domain.id).concat(body))
 }
 
-pub struct InviteLedger {
-  priv spent : Map[String, Redemption]
+fn op_sign_input(domain : AppDomain, body : Bytes) -> Bytes {
+  "seep/2/sign".to_bytes().concat(one_byte(0)).concat(domain.id).concat(body)
 }
 
-pub fn InviteLedger::contains(self : InviteLedger, invite_id : Bytes) -> Bool {
-  self.spent.get(base64::hex_encode(invite_id)).is_some()
+fn payload_ok(kind : Int, size : Int, parents : Int) -> Bool {
+  match kind {
+    0 => size == 32 + device_card_bytes + epoch_envelope_bytes + 32 && parents == 0
+    1 => size == 32 + device_card_bytes + 32 + epoch_envelope_bytes && parents > 0
+    2 | 5 | 7 => size == 64 && parents > 0
+    3 => size == 0 && parents > 0
+    4 => {
+      let n = (size - 32) / epoch_envelope_bytes
+      size > 32 && (size - 32) % epoch_envelope_bytes == 0 && n <= roster_max_members && parents > 0
+    }
+    6 => size == 96 + epoch_envelope_bytes && parents > 0
+    _ => false
+  }
 }
 
-struct RosterState {
-  members : Map[String, RosterMember]
-  ledger : InviteLedger
-  mut owner : Bytes
-  mut epoch : Bytes
-  mut rotating : Bool
+///| Structural decode only. Authority, signatures and parents are checked when the
+///| operation is ingested into a roster.
+pub fn RosterOp::decode(domain : AppDomain, data : Bytes) -> Result[RosterOp, SeepError] {
+  if data.length() < roster_body_fixed + roster_signature_bytes || data.length() > roster_op_limit {
+    return Err(SeepError::InvalidFrame)
+  }
+  let end = data.length() - roster_signature_bytes
+  let body = data.slice(0, end)
+  let r = Reader::new(body)
+  if r.take(4)? != "SRO2".to_bytes() { return Err(SeepError::InvalidFrame) }
+  let group = r.take(32)?
+  let signer = r.take(32)?
+  let grant = r.take(32)?
+  let count = r.byte()? * 256 + r.byte()?
+  if count > roster_max_parents { return Err(SeepError::Limit) }
+  let parents : Array[Bytes] = []
+  for i in 0..<count {
+    let p = r.take(32)?
+    if i > 0 && compare_id(parents[i - 1], p) >= 0 { return Err(SeepError::InvalidFrame) }
+    parents.push(p)
+  }
+  let kind = r.byte()?
+  let size = r.i32()?
+  if size < 0 || size != r.remaining() || !payload_ok(kind, size, count) { return Err(SeepError::InvalidFrame) }
+  let payload = r.take(size)?
+  if kind == kind_genesis && !zero_tail(grant, 0) { return Err(SeepError::InvalidFrame) }
+  Ok(RosterOp::{
+    body, signature: data.slice(end, data.length()), id: op_id_of(domain, body), group, signer, grant, parents, kind, payload,
+  })
+}
+
+fn build_op(
+  domain : AppDomain, group : Bytes, signer : DeviceIdentity, grant : Bytes, parents : Array[Bytes],
+  kind : Int, payload : Bytes, randomness : Bytes,
+) -> Result[RosterOp, SeepError] {
+  let body = op_body(group, signer.card.fingerprint, grant, parents, kind, payload)?
+  let signature = signer.sign(op_sign_input(domain, body), randomness)?
+  RosterOp::decode(domain, body.concat(signature))
+}
+
+fn op_body(group : Bytes, signer : Bytes, grant : Bytes, parents : Array[Bytes], kind : Int, payload : Bytes) -> Result[Bytes, SeepError] {
+  if parents.length() > roster_max_parents { return Err(SeepError::Limit) }
+  let out = Writer::new(1048576)
+  out.raw("SRO2".to_bytes())
+  out.raw(group)
+  out.raw(signer)
+  out.raw(grant)
+  out.byte(parents.length() >> 8)
+  out.byte(parents.length())
+  for p in parents { out.raw(p) }
+  out.byte(kind)
+  out.i32(payload.length())
+  out.raw(payload)
+  out.finish()
+}
+
+///| Digest of an operation's declared parents: zero for none, the id for one,
+///| `H(label("seep/2/frontier") || domain || group || count || sorted ids)` otherwise.
+fn frontier_digest(domain : AppDomain, group : Bytes, ids : Array[Bytes]) -> Bytes {
+  if ids.length() == 0 { return Bytes::new(32) }
+  if ids.length() == 1 { return owned(ids[0]) }
+  let sorted : Array[Bytes] = []
+  for id in ids { sorted.push(id) }
+  sort_ids(sorted)
+  // Streamed: no fixed buffer that could overflow into a silent all-zero digest.
+  let h = crypto::Sha256::new()
+  h.update(label("seep/2/frontier"))
+  h.update(domain.id)
+  h.update(group)
+  h.update(u32_be(sorted.length()))
+  for id in sorted { h.update(id) }
+  h.finalize()
+}
+
+fn u32_be(n : Int) -> Bytes {
+  let out = Bytes::new(4)
+  for i in 0..<4 { out[i] = ((n >> (8 * (3 - i))) & 255).to_byte() }
+  out
+}
+
+///| A roster node. Index 0 is the root: the Genesis operation of a new group, or
+///| the virtual `MigratedV1Base` whose id is the verified v1 tip.
+struct RosterNode {
+  id : Bytes
+  op : Option[RosterOp]
+  parents : Array[Int]
+  anc : Bytes
+  ///| For epoch-carrying nodes: the recipient fingerprints and the grant each had
+  ///| in the signer's view `Anc(op)`, sorted by fingerprint.
+  rec_fps : Array[Bytes]
+  rec_grants : Array[Bytes]
+  ///| Epoch id this node establishes (its id, or the v1 epoch id for the base).
+  epoch_id : Bytes
+}
+
+fn bit_get(set : Bytes, i : Int) -> Bool {
+  i >= 0 && i / 8 < set.length() && ((set[i / 8].to_int() >> (i % 8)) & 1) == 1
+}
+
+fn bit_put(set : Bytes, i : Int) -> Unit {
+  set[i / 8] = (set[i / 8].to_int() | (1 << (i % 8))).to_byte()
+}
+
+pub enum RosterBaseKind {
+  Fresh
+  MigratedV1
 }
 
 pub struct SignedRoster {
   priv domain : AppDomain
   priv group : Bytes
-  priv genesis : SignedRosterOp
-  priv initial : RosterState
-  priv mut entries : Array[SignedRosterOp]
-  priv mut state : RosterState
-  priv mut forked : Bool
+  priv mut base : Option[V1Roster]
+  priv mut nodes : Array[RosterNode]
+  priv mut index : Map[String, Int]
+  priv mut pending : Map[String, RosterOp]
+  priv mut pinned : Option[Bytes]
+  priv mut bytes_total : Int
+  priv mut cached : Option[(Int, Option[Bytes], RosterEval)]
 }
 
-fn roster_context(domain : AppDomain, group : Bytes) -> Bytes {
-  domain.id.concat("signed-roster".to_bytes()).concat(group)
+fn hex(b : Bytes) -> String { base64::hex_encode(b) }
+
+pub fn SignedRoster::group_id(self : SignedRoster) -> Bytes { owned(self.group) }
+pub fn SignedRoster::base_kind(self : SignedRoster) -> RosterBaseKind {
+  if self.base is Some(_) { RosterBaseKind::MigratedV1 } else { RosterBaseKind::Fresh }
 }
-
-fn roster_op(bytes : Bytes, signature : Bytes) -> Result[SignedRosterOp, SeepError] {
-  let r = Reader::new(bytes)
-  let signer = r.take(32)?
-  let predecessor = r.take(32)?
-  let payload = r.take(r.remaining())?
-  if payload.length() == 0 { return Err(SeepError::InvalidFrame) }
-  Ok(SignedRosterOp::{bytes, signature, id: crypto::sha256(bytes), signer, predecessor, payload})
-}
-
-pub fn SignedRosterOp::encode(self : SignedRosterOp) -> Bytes { self.bytes.concat(self.signature) }
-pub fn SignedRosterOp::operation_id(self : SignedRosterOp) -> Bytes { owned(self.id) }
-pub fn SignedRosterOp::signer(self : SignedRosterOp) -> Bytes { owned(self.signer) }
-pub fn SignedRosterOp::predecessor(self : SignedRosterOp) -> Bytes { owned(self.predecessor) }
-
-pub fn SignedRosterOp::decode(data : Bytes) -> Result[SignedRosterOp, SeepError] {
-  if data.length() < roster_signature_bytes + 65 || data.length() > wire_message_limit {
-    return Err(SeepError::InvalidFrame)
+pub fn SignedRoster::root_id(self : SignedRoster) -> Bytes { owned(self.nodes[0].id) }
+pub fn SignedRoster::operation_count(self : SignedRoster) -> Int { self.nodes.length() }
+pub fn SignedRoster::pending_count(self : SignedRoster) -> Int { self.pending.length() }
+pub fn SignedRoster::pinned_epoch(self : SignedRoster) -> Option[Bytes] {
+  match self.pinned {
+    Some(e) => Some(owned(e))
+    None => None
   }
-  let end = data.length() - roster_signature_bytes
-  roster_op(data.slice(0, end), data.slice(end, data.length()))
+}
+pub fn SignedRoster::encoded_bytes(self : SignedRoster) -> Int { self.bytes_total }
+
+pub fn SignedRoster::has_operation(self : SignedRoster, id : Bytes) -> Bool { self.index.get(hex(id)).is_some() }
+
+pub fn SignedRoster::operation(self : SignedRoster, id : Bytes) -> Option[RosterOp] {
+  match self.index.get(hex(id)) {
+    Some(i) => self.nodes[i].op
+    None => None
+  }
 }
 
-fn roster_header(out : Writer, signer : Bytes, predecessor : Bytes) -> Unit {
-  out.raw(signer)
-  out.raw(predecessor)
+fn SignedRoster::node_of(self : SignedRoster, id : Bytes) -> Option[Int] {
+  self.index.get(hex(id))
 }
 
+fn SignedRoster::is_ancestor(self : SignedRoster, ancestor : Int, node : Int) -> Bool {
+  bit_get(self.nodes[node].anc, ancestor)
+}
+
+fn SignedRoster::empty(domain : AppDomain, group : Bytes, base : Option[V1Roster]) -> SignedRoster {
+  SignedRoster::{
+    domain, group: owned(group), base, nodes: [], index: Map::new(), pending: Map::new(), pinned: None,
+    bytes_total: 0, cached: None,
+  }
+}
+
+fn SignedRoster::push_node(self : SignedRoster, node : RosterNode, size : Int) -> Unit {
+  self.index.set(hex(node.id), self.nodes.length())
+  self.nodes.push(node)
+  self.bytes_total = self.bytes_total + size
+  self.cached = None
+}
+
+fn ancestry(nodes : Array[RosterNode], parents : Array[Int], index : Int) -> Bytes {
+  let set = Bytes::new(index / 8 + 1)
+  for p in parents {
+    let a = nodes[p].anc
+    for i in 0..<a.length() {
+      if i < set.length() { set[i] = (set[i].to_int() | a[i].to_int()).to_byte() }
+    }
+    bit_put(set, p)
+  }
+  set
+}
+
+///| Start a new v2 group. The Genesis carries the founder card, a first-epoch
+///| envelope for the founder and its `confirm32`; its id is both the founder grant
+///| and the first `epoch_id`.
 pub fn SignedRoster::create(
-  domain : AppDomain, group_seed : Bytes, founder : DeviceIdentity, randomness : Bytes,
+  domain : AppDomain, group_seed : Bytes, founder : DeviceIdentity, epoch_key : Bytes,
+  kem_randomness : Bytes, randomness : Bytes,
 ) -> Result[SignedRoster, SeepError] {
+  if epoch_key.length() != 32 { return Err(SeepError::Authentication) }
   let fp = founder.card.fingerprint
   let group = domain.group_id(group_seed, fp)?
-  let out = Writer::new(wire_message_limit)
-  roster_header(out, fp, Bytes::new(32))
-  out.byte(0)
-  out.raw(group)
-  out.raw(group_seed)
-  out.raw(founder.card.encode())
-  let bytes = out.finish()?
-  let sig = founder.sign(roster_context(domain, group).concat(bytes), randomness)?
-  SignedRoster::from_genesis(domain, group, roster_op(bytes, sig)?)
+  let envelope = seal_envelope(domain, group, Bytes::new(32), founder.card, epoch_key, kem_randomness, "seep/2/epoch-envelope", Bytes::new(0))?
+  let partial = owned(group_seed).concat(founder.card.encode()).concat(envelope.encode())
+  let unsigned = op_body(group, fp, Bytes::new(32), [], kind_genesis, partial.concat(Bytes::new(32)))?
+  let confirm = epoch_confirm(domain, group, epoch_key, unsigned.slice(0, unsigned.length() - 32))
+  let genesis = build_op(domain, group, founder, Bytes::new(32), [], kind_genesis, partial.concat(confirm), randomness)?
+  SignedRoster::from_genesis(domain, group, genesis)
 }
 
-pub fn SignedRoster::from_genesis(
-  domain : AppDomain, expected_group_id : Bytes, genesis : SignedRosterOp,
-) -> Result[SignedRoster, SeepError] {
-  let input = Reader::new(genesis.payload)
-  if !zero_tail(genesis.predecessor, 0) || input.byte()? != 0 || input.take(32)? != expected_group_id {
-    return Err(SeepError::InvalidFrame)
-  }
-  let seed = input.take(32)?
-  let founder = DeviceCard::decode(domain, input.take(device_card_bytes)?)?
-  input.end()?
-  if genesis.signer != founder.fingerprint || domain.group_id(seed, founder.fingerprint)? != expected_group_id ||
-  !founder.verify_signature(roster_context(domain, expected_group_id).concat(genesis.bytes), genesis.signature) {
+pub fn SignedRoster::from_genesis(domain : AppDomain, expected_group_id : Bytes, genesis : RosterOp) -> Result[SignedRoster, SeepError] {
+  if genesis.kind != kind_genesis || genesis.group != expected_group_id { return Err(SeepError::InvalidFrame) }
+  let seed = genesis.payload.slice(0, 32)
+  let card = DeviceCard::decode(domain, genesis.payload.slice(32, 32 + device_card_bytes))?
+  let envelope = decode_envelope(genesis.payload.slice(32 + device_card_bytes, 32 + device_card_bytes + epoch_envelope_bytes))?
+  if genesis.signer != card.fingerprint || envelope.peer != card.fingerprint ||
+  domain.group_id(seed, card.fingerprint)? != expected_group_id ||
+  !card.verify_signature(op_sign_input(domain, genesis.body), genesis.signature) {
     return Err(SeepError::Authentication)
   }
-  let members = Map::new()
-  members.set(base64::hex_encode(founder.fingerprint), RosterMember::{card: founder, role: ReadWrite, active: true})
-  let initial = RosterState::{
-    members, ledger: InviteLedger::{spent: Map::new()}, owner: owned(founder.fingerprint), epoch: genesis.id, rotating: false,
-  }
-  Ok(SignedRoster::{
-    domain, group: owned(expected_group_id), genesis, initial: initial.copy(), entries: [], state: initial, forked: false,
-  })
-}
-
-fn SignedRoster::current(self : SignedRoster) -> RosterState { self.state }
-pub fn SignedRoster::group_id(self : SignedRoster) -> Bytes { owned(self.group) }
-pub fn SignedRoster::owner(self : SignedRoster) -> Bytes { owned(self.state.owner) }
-pub fn SignedRoster::epoch_id(self : SignedRoster) -> Bytes { owned(self.state.epoch) }
-pub fn SignedRoster::is_forked(self : SignedRoster) -> Bool { self.forked }
-pub fn SignedRoster::needs_epoch(self : SignedRoster) -> Bool { self.state.rotating }
-pub fn SignedRoster::invite_used(self : SignedRoster, invite_id : Bytes) -> Bool { self.state.ledger.contains(invite_id) }
-pub fn SignedRoster::genesis(self : SignedRoster) -> SignedRosterOp { self.genesis }
-
-pub fn SignedRoster::tip(self : SignedRoster) -> Bytes {
-  if self.entries.length() == 0 {
-    owned(self.genesis.id)
-  } else {
-    owned(self.entries[self.entries.length() - 1].id)
-  }
-}
-
-pub fn SignedRoster::member(self : SignedRoster, fingerprint : Bytes) -> Option[RosterMember] {
-  self.state.members.get(base64::hex_encode(fingerprint))
-}
-
-///| Return all operations strictly after the acknowledged linear operation.
-pub fn SignedRoster::suffix(self : SignedRoster, after : Bytes) -> Option[Array[SignedRosterOp]] {
-  let mut start = -1
-  if after == self.genesis.id {
-    start = 0
-  } else {
-    for i, op in self.entries {
-      if op.id == after { start = i + 1; break }
-    }
-  }
-  if start < 0 { return None }
-  let out : Array[SignedRosterOp] = []
-  for i in start..<self.entries.length() { out.push(self.entries[i]) }
-  Some(out)
-}
-
-fn roster_admit(out : Writer, tag : Int, card : DeviceCard, role : MemberRole, invite_id : Bytes) -> Result[Unit, SeepError] {
-  if invite_id.length() != 32 { return Err(SeepError::InvalidFrame) }
-  out.byte(tag)
-  out.byte(role_byte(role))
-  out.raw(invite_id)
-  out.raw(card.encode())
-  Ok(())
-}
-
-pub fn SignedRoster::sign_change(
-  self : SignedRoster, signer : DeviceIdentity, change : RosterChange, randomness : Bytes,
-) -> Result[SignedRosterOp, SeepError] {
-  if self.forked { return Err(SeepError::State) }
-  let fp = signer.card.fingerprint
-  guard fp == self.state.owner && self.member(fp) is Some(member) && member.active && member.role is ReadWrite else {
-    return Err(SeepError::Authentication)
-  }
-  let out = Writer::new(wire_message_limit - roster_signature_bytes)
-  roster_header(out, fp, self.tip())
-  match change {
-    Admit(card, role, invite) => roster_admit(out, 1, card, role, invite)?
-    AdmitAtEpoch(card, role, invite) => roster_admit(out, 2, card, role, invite)?
-    Revoke(peer) => {
-      if peer.length() != 32 { return Err(SeepError::InvalidFrame) }
-      out.byte(3)
-      out.raw(peer)
-    }
-    EpochAdvance(envelopes) => {
-      out.byte(4)
-      out.i32(envelopes.length())
-      for e in envelopes {
-        if e.peer.length() != 32 || e.encapsulation.length() != 1568 || e.encrypted_key.length() != 48 {
-          return Err(SeepError::InvalidFrame)
-        }
-        out.raw(e.peer)
-        out.raw(e.encapsulation)
-        out.raw(e.encrypted_key)
-      }
-    }
-    TransferOwner(target) => {
-      if target.length() != 32 { return Err(SeepError::InvalidFrame) }
-      out.byte(5)
-      out.raw(target)
-    }
-  }
-  let bytes = out.finish()?
-  roster_op(bytes, signer.sign(roster_context(self.domain, self.group).concat(bytes), randomness)?)
-}
-
-fn RosterState::copy(self : RosterState) -> RosterState {
-  let members = Map::new()
-  for key in self.members.keys() {
-    if self.members.get(key) is Some(member) { members.set(key, member) }
-  }
-  let spent = Map::new()
-  for key in self.ledger.spent.keys() {
-    if self.ledger.spent.get(key) is Some(redemption) { spent.set(key, redemption) }
-  }
-  RosterState::{members, ledger: InviteLedger::{spent}, owner: owned(self.owner), epoch: owned(self.epoch), rotating: self.rotating}
-}
-
-fn epoch_recipients(r : Reader) -> Result[Array[EpochEnvelope], SeepError] {
-  let count = read_count(r, epoch_envelope_bytes)?
-  if count <= 0 { return Err(SeepError::InvalidFrame) }
-  let out : Array[EpochEnvelope] = []
-  for _ in 0..<count {
-    out.push(EpochEnvelope::{peer: r.take(32)?, encapsulation: r.take(1568)?, encrypted_key: r.take(48)?})
-  }
-  r.end()?
-  Ok(out)
-}
-
-fn decode_roster_change(domain : AppDomain, op : SignedRosterOp) -> Result[RosterChange, SeepError] {
-  let r = Reader::new(op.payload)
-  let tag = r.byte()?
-  let change = match tag {
-    1 | 2 => {
-      let role = parse_role(r.byte()?)?
-      let invite = r.take(32)?
-      let card = DeviceCard::decode(domain, r.take(device_card_bytes)?)?
-      if tag == 1 { RosterChange::Admit(card, role, invite) } else { RosterChange::AdmitAtEpoch(card, role, invite) }
-    }
-    3 => RosterChange::Revoke(r.take(32)?)
-    4 => RosterChange::EpochAdvance(epoch_recipients(r)?)
-    5 => RosterChange::TransferOwner(r.take(32)?)
-    _ => return Err(SeepError::InvalidFrame)
-  }
-  r.end()?
-  Ok(change)
-}
-
-fn RosterState::admit(
-  self : RosterState, op : SignedRosterOp, card : DeviceCard, role : MemberRole, invite : Bytes, at_epoch : Bool,
-) -> Result[Unit, SeepError] {
-  let key = base64::hex_encode(card.fingerprint)
-  if self.rotating || self.members.get(key).is_some() || self.ledger.contains(invite) { return Err(SeepError::State) }
-  for id in self.members.keys() {
-    if self.members.get(id) is Some(member) && member.card.actor == card.actor { return Err(SeepError::State) }
-  }
-  self.members.set(key, RosterMember::{card, role, active: !at_epoch})
-  self.ledger.spent.set(base64::hex_encode(invite), Redemption::{signer: op.signer, applicant: card.fingerprint, role, at_epoch})
-  Ok(())
-}
-
-fn RosterState::apply(self : RosterState, op : SignedRosterOp, change : RosterChange) -> Result[Unit, SeepError] {
-  guard op.signer == self.owner &&
-  self.members.get(base64::hex_encode(op.signer)) is Some(signer) && signer.active && signer.role is ReadWrite else {
-    return Err(SeepError::Authentication)
-  }
-  match change {
-    Admit(card, role, invite) => self.admit(op, card, role, invite, false)?
-    AdmitAtEpoch(card, role, invite) => self.admit(op, card, role, invite, true)?
-    Revoke(target) => {
-      let key = base64::hex_encode(target)
-      if target == self.owner || self.members.get(key).is_none() { return Err(SeepError::State) }
-      self.members.remove(key)
-      self.rotating = true
-    }
-    EpochAdvance(envelopes) => {
-      if envelopes.length() != self.members.length() { return Err(SeepError::State) }
-      let mut previous = Bytes::new(0)
-      for envelope in envelopes {
-        if compare_id(previous, envelope.peer) >= 0 || self.members.get(base64::hex_encode(envelope.peer)).is_none() {
-          return Err(SeepError::InvalidFrame)
-        }
-        previous = envelope.peer
-      }
-      for key in self.members.keys() {
-        if self.members.get(key) is Some(member) { self.members.set(key, RosterMember::{..member, active: true}) }
-      }
-      self.epoch = op.id
-      self.rotating = false
-    }
-    TransferOwner(target) => {
-      if target == self.owner { return Err(SeepError::State) }
-      guard self.members.get(base64::hex_encode(target)) is Some(member) && member.active && member.role is ReadWrite else {
-        return Err(SeepError::State)
-      }
-      self.owner = owned(target)
-    }
-  }
-  Ok(())
-}
-
-fn compare_id(a : Bytes, b : Bytes) -> Int {
-  for i in 0..<(if a.length() < b.length() { a.length() } else { b.length() }) {
-    if a[i] != b[i] { return a[i].to_int() - b[i].to_int() }
-  }
-  a.length() - b.length()
-}
-
-fn SignedRoster::verify_owner_signature(self : SignedRoster, state : RosterState, op : SignedRosterOp) -> Result[Unit, SeepError] {
-  guard op.signer == state.owner &&
-  state.members.get(base64::hex_encode(op.signer)) is Some(author) && author.active && author.role is ReadWrite &&
-  author.card.verify_signature(roster_context(self.domain, self.group).concat(op.bytes), op.signature) else {
-    return Err(SeepError::Authentication)
-  }
-  Ok(())
-}
-
-fn SignedRoster::replay_prefix(self : SignedRoster, count : Int) -> Result[RosterState, SeepError] {
-  let state = self.initial.copy()
-  for i in 0..<count {
-    let op = self.entries[i]
-    let change = decode_roster_change(self.domain, op)?
-    state.apply(op, change)?
-  }
-  Ok(state)
-}
-
-///| Verify a linear suffix signed strictly by the current owner. Two distinct valid
-///| operations by the same owner on the same predecessor freeze the roster fail-closed.
-pub fn SignedRoster::reconcile(self : SignedRoster, anchor : Bytes, suffix : Array[SignedRosterOp]) -> Result[Bool, SeepError] {
-  if self.forked { return Err(SeepError::Authentication) }
-  let mut anchor_idx = -1
-  if anchor == self.genesis.id {
-    anchor_idx = 0
-  } else {
-    for i, op in self.entries {
-      if op.id == anchor { anchor_idx = i + 1; break }
-    }
-  }
-  if anchor_idx < 0 { return Err(SeepError::State) }
-  if suffix.length() == 0 { return Ok(false) }
-  let cur_state = self.replay_prefix(anchor_idx)?
-  let extended : Array[SignedRosterOp] = []
-  let mut pos = anchor_idx
-  let mut expected_prev = anchor
-  for op in suffix {
-    if op.predecessor != expected_prev { return Err(SeepError::State) }
-    if pos < self.entries.length() {
-      let existing = self.entries[pos]
-      if op.id == existing.id {
-        if op.signature != existing.signature { self.verify_owner_signature(cur_state, op)? }
-        let change = decode_roster_change(self.domain, existing)?
-        cur_state.apply(existing, change)?
-        pos = pos + 1
-        expected_prev = op.id
-      } else {
-        self.verify_owner_signature(cur_state, op)?
-        let change = decode_roster_change(self.domain, op)?
-        cur_state.copy().apply(op, change)?
-        let prefix : Array[SignedRosterOp] = []
-        for i in 0..<pos { prefix.push(self.entries[i]) }
-        self.entries = prefix
-        self.state = cur_state
-        self.forked = true
-        return Ok(true)
-      }
-    } else {
-      self.verify_owner_signature(cur_state, op)?
-      let change = decode_roster_change(self.domain, op)?
-      cur_state.apply(op, change)?
-      extended.push(op)
-      pos = pos + 1
-      expected_prev = op.id
-    }
-  }
-  if extended.length() == 0 { return Ok(false) }
-  for op in extended { self.entries.push(op) }
-  self.state = cur_state
-  Ok(true)
-}
-
-pub fn SignedRoster::apply(self : SignedRoster, change : SignedRosterOp) -> Result[Bool, SeepError] {
-  self.reconcile(change.predecessor, [change])
-}
-
-pub fn SignedRoster::encode(self : SignedRoster) -> Result[Bytes, SeepError] {
-  let out = Writer::new(wire_message_limit)
-  out.raw(self.group)
-  out.byte(if self.forked { 1 } else { 0 })
-  out.field(self.genesis.encode())
-  out.i32(self.entries.length())
-  for op in self.entries { out.field(op.encode()) }
-  out.finish()
-}
-
-pub fn SignedRoster::decode(domain : AppDomain, expected_group_id : Bytes, bytes : Bytes) -> Result[SignedRoster, SeepError] {
-  if bytes.length() > wire_message_limit { return Err(SeepError::Limit) }
-  let r = Reader::new(bytes)
-  let group = r.take(32)?
-  if group != expected_group_id { return Err(SeepError::Authentication) }
-  let forked_flag = r.byte()?
-  if forked_flag != 0 && forked_flag != 1 { return Err(SeepError::InvalidFrame) }
-  let genesis = SignedRosterOp::decode(r.field(wire_message_limit)?)?
-  let roster = SignedRoster::from_genesis(domain, group, genesis)?
-  let count = read_count(r, roster_signature_bytes + 65)?
-  let ops : Array[SignedRosterOp] = []
-  for _ in 0..<count { ops.push(SignedRosterOp::decode(r.field(wire_message_limit)?)?) }
-  r.end()?
-  let _ = roster.reconcile(genesis.id, ops)?
-  roster.forked = forked_flag == 1
+  let roster = SignedRoster::empty(domain, expected_group_id, None)
+  roster.push_node(RosterNode::{
+    id: owned(genesis.id), op: Some(genesis), parents: [], anc: Bytes::new(1),
+    rec_fps: [owned(card.fingerprint)], rec_grants: [owned(genesis.id)], epoch_id: owned(genesis.id),
+  }, genesis.body.length() + roster_signature_bytes)
   Ok(roster)
 }
 
-fn SignedRoster::copy(self : SignedRoster) -> SignedRoster {
-  let entries : Array[SignedRosterOp] = []
-  for op in self.entries { entries.push(op) }
-  SignedRoster::{
-    domain: self.domain, group: owned(self.group), genesis: self.genesis,
-    initial: self.initial.copy(), entries, state: self.state.copy(), forked: self.forked,
+///| Zero-signature upgrade: the v1 chain is replayed by the isolated v1 verifier and
+///| becomes the root. The root node id is the v1 genesis id, so devices that upgraded
+///| at different v1 tips share one root and merge the longer v1 prefix later; its
+///| `epoch_id` is the v1 epoch. Forked v1 rosters stay isolated.
+pub fn SignedRoster::migrate_v1(domain : AppDomain, v1 : V1Roster) -> Result[SignedRoster, SeepError] {
+  if v1.is_forked() || v1.domain.id != domain.id { return Err(SeepError::State) }
+  let peers = v1.epoch_peers()?
+  let fps : Array[Bytes] = []
+  let grants : Array[Bytes] = []
+  let ordered : Array[Bytes] = []
+  for p in peers { ordered.push(p) }
+  sort_ids(ordered)
+  for fp in ordered {
+    guard v1.member(fp) is Some(_) && v1.admission_id(fp) is Some(grant) else { continue }
+    fps.push(fp)
+    grants.push(grant)
+  }
+  let roster = SignedRoster::empty(domain, v1.group, Some(v1.copy()))
+  roster.push_node(RosterNode::{
+    id: owned(v1.genesis.id), op: None, parents: [], anc: Bytes::new(1), rec_fps: fps, rec_grants: grants,
+    epoch_id: v1.epoch_id(),
+  }, v1.encode()?.length())
+  Ok(roster)
+}
+
+///| The v1 tip of a migrated roster (`None` for a fresh v2 group).
+pub fn SignedRoster::v1_tip(self : SignedRoster) -> Option[Bytes] {
+  match self.base {
+    Some(v1) => Some(v1.tip())
+    None => None
   }
 }
 
-fn SignedRoster::contains_tip(self : SignedRoster, old : SignedRoster) -> Bool {
-  self.group == old.group && !self.forked && self.suffix(old.tip()).is_some()
+fn SignedRoster::v1_has(self : SignedRoster, id : Bytes) -> Bool {
+  guard self.base is Some(v1) else { return false }
+  if v1.genesis.id == id { return true }
+  for op in v1.entries {
+    if op.id == id { return true }
+  }
+  false
 }
 
-///| Decode a durable roster using this roster's verified group and domain.
-pub fn SignedRoster::decode_snapshot(self : SignedRoster, bytes : Bytes) -> Result[SignedRoster, SeepError] {
-  SignedRoster::decode(self.domain, self.group, bytes)
+///| v1 operations after `known` (a v1 op id), or every v1 operation after genesis.
+fn SignedRoster::v1_after(self : SignedRoster, known : Array[Bytes]) -> Array[V1Op] {
+  guard self.base is Some(v1) else { return [] }
+  let mut start = 0
+  for i, op in v1.entries {
+    for k in known {
+      if op.id == k { start = i + 1 }
+    }
+  }
+  let out : Array[V1Op] = []
+  for i in start..<v1.entries.length() { out.push(v1.entries[i]) }
+  out
+}
+
+///| Merge a longer, non-forking v1 prefix received from another migrated device.
+///| The roster is rebuilt on the extended root and every v2 operation re-verified
+///| (an operation invalid under the longer v1 history is dropped). `false` when
+///| nothing was new.
+pub fn SignedRoster::merge_v1(self : SignedRoster, ops : Array[V1Op]) -> Result[Bool, SeepError] {
+  guard self.base is Some(base) else { return Err(SeepError::State) }
+  let v1 = base.copy()
+  let mut changed = false
+  for op in ops {
+    if self.v1_has(op.id) { continue }
+    if !v1.apply(op)? || v1.is_forked() { return Err(SeepError::State) }
+    changed = true
+  }
+  if !changed { return Ok(false) }
+  let rebuilt = SignedRoster::migrate_v1(self.domain, v1)?
+  for op in self.operations() { let _ = rebuilt.ingest(op) }
+  for k in self.pending.keys() {
+    if self.pending.get(k) is Some(op) { let _ = rebuilt.ingest(op) }
+  }
+  self.base = rebuilt.base
+  self.nodes = rebuilt.nodes
+  self.index = rebuilt.index
+  self.pending = rebuilt.pending
+  self.bytes_total = rebuilt.bytes_total
+  self.cached = None
+  if self.pinned is Some(p) && rebuilt.node_of(p).is_none() { self.pinned = None }
+  Ok(true)
+}
+
+pub fn SignedRoster::copy(self : SignedRoster) -> SignedRoster {
+  let index = Map::new()
+  for k in self.index.keys() {
+    if self.index.get(k) is Some(v) { index.set(k, v) }
+  }
+  let pending = Map::new()
+  for k in self.pending.keys() {
+    if self.pending.get(k) is Some(v) { pending.set(k, v) }
+  }
+  let nodes : Array[RosterNode] = []
+  for n in self.nodes { nodes.push(n) }
+  SignedRoster::{
+    domain: self.domain, group: owned(self.group), base: self.base, nodes, index, pending,
+    pinned: self.pinned, bytes_total: self.bytes_total, cached: self.cached,
+  }
+}
+
+pub enum RosterIngest {
+  Accepted
+  Duplicate
+  Pending
+}
+
+///| Verify and add one operation (rule V). Operations with missing parents wait in
+///| a bounded pending set and grant nothing; they are retried as parents arrive.
+pub fn SignedRoster::ingest(self : SignedRoster, op : RosterOp) -> Result[RosterIngest, SeepError] {
+  if op.group != self.group { return Err(SeepError::Authentication) }
+  if self.index.get(hex(op.id)) is Some(i) {
+    guard self.nodes[i].op is Some(existing) else { return Ok(RosterIngest::Duplicate) }
+    if existing.signature != op.signature {
+      guard self.find_signer_card(i, op) is Some(card) &&
+      card.verify_signature(op_sign_input(self.domain, op.body), op.signature) else {
+        return Err(SeepError::Authentication)
+      }
+      // Equal bodies are one operation; keep the byte-wise smallest valid signature.
+      if compare_id(op.signature, existing.signature) < 0 {
+        self.nodes[i] = RosterNode::{..self.nodes[i], op: Some(op)}
+        self.cached = None
+      }
+    }
+    return Ok(RosterIngest::Duplicate)
+  }
+  if op.kind == kind_genesis { return Err(SeepError::State) }
+  for p in op.parents {
+    if self.index.get(hex(p)).is_none() {
+      if self.pending.get(hex(op.id)).is_none() {
+        if self.pending.length() >= roster_pending_limit { return Err(SeepError::Limit) }
+        self.pending.set(hex(op.id), op)
+      }
+      return Ok(RosterIngest::Pending)
+    }
+  }
+  self.verify_and_push(op)?
+  self.drain_pending()
+  Ok(RosterIngest::Accepted)
+}
+
+fn SignedRoster::drain_pending(self : SignedRoster) -> Unit {
+  let mut progress = true
+  while progress {
+    progress = false
+    let keys : Array[String] = []
+    for k in self.pending.keys() { keys.push(k) }
+    keys.sort()
+    for k in keys {
+      guard self.pending.get(k) is Some(op) else { continue }
+      let mut ready = true
+      for p in op.parents {
+        if self.index.get(hex(p)).is_none() { ready = false; break }
+      }
+      if !ready { continue }
+      self.pending.remove(k)
+      if self.index.get(k).is_none() && self.verify_and_push(op).is_ok() { progress = true }
+    }
+  }
+}
+
+///| Convenience wrapper: `true` when a new operation was accepted.
+pub fn SignedRoster::apply(self : SignedRoster, op : RosterOp) -> Result[Bool, SeepError] {
+  match self.ingest(op)? {
+    Accepted => Ok(true)
+    Duplicate => Ok(false)
+    Pending => Err(SeepError::State)
+  }
+}
+
+fn SignedRoster::find_signer_card(self : SignedRoster, node : Int, op : RosterOp) -> Option[DeviceCard] {
+  if node == 0 { return None }
+  let anc = self.nodes[node].anc
+  let view = self.evaluate_set(anc, node, self.author_pin(anc, node, op.signer, op.grant))
+  match view.instance(op.signer, op.grant) {
+    Some(inst) => Some(inst.card)
+    None => None
+  }
+}
+
+fn SignedRoster::verify_and_push(self : SignedRoster, op : RosterOp) -> Result[Unit, SeepError] {
+  let parents : Array[Int] = []
+  for p in op.parents {
+    guard self.index.get(hex(p)) is Some(i) else { return Err(SeepError::State) }
+    parents.push(i)
+  }
+  let at = self.nodes.length()
+  let anc = ancestry(self.nodes, parents, at)
+  // The declared parents must be an antichain: no parent is an ancestor of another.
+  for a in parents {
+    for b in parents {
+      if a != b && bit_get(self.nodes[b].anc, a) { return Err(SeepError::InvalidFrame) }
+    }
+  }
+  let view = self.evaluate_set(anc, at, self.author_pin(anc, at, op.signer, op.grant))
+  let (rec_fps, rec_grants) = self.verify_rule_v(view, op, anc)?
+  if self.bytes_total + op.body.length() + roster_signature_bytes > roster_file_limit { return Err(SeepError::Limit) }
+  let epoch_id = if op.kind == kind_epoch { owned(op.id) } else { Bytes::new(0) }
+  self.push_node(RosterNode::{id: owned(op.id), op: Some(op), parents, anc, rec_fps, rec_grants, epoch_id},
+    op.body.length() + roster_signature_bytes)
+  Ok(())
+}
+
+///| Rule V: the operation is judged only against the evaluation of its strict
+///| ancestor closure. The signer must be an active full member there.
+fn SignedRoster::verify_rule_v(
+  self : SignedRoster, view : RosterEval, op : RosterOp, anc : Bytes,
+) -> Result[(Array[Bytes], Array[Bytes]), SeepError] {
+  guard view.instance(op.signer, op.grant) is Some(signer) && view.can_sign(signer) else {
+    return Err(SeepError::Authentication)
+  }
+  if !signer.card.verify_signature(op_sign_input(self.domain, op.body), op.signature) {
+    return Err(SeepError::Authentication)
+  }
+  let p = op.payload
+  match op.kind {
+    1 => {
+      let invite = p.slice(0, 32)
+      let card = DeviceCard::decode(self.domain, p.slice(32, 32 + device_card_bytes))?
+      let source = p.slice(32 + device_card_bytes, 64 + device_card_bytes)
+      let envelope = decode_envelope(p.slice(64 + device_card_bytes, p.length()))?
+      if view.spent.get(hex(invite)).is_some() || envelope.peer != card.fingerprint || source != view.epoch_id() ||
+      view.live_fp(card.fingerprint) || view.live_actor(card.actor) || view.member_count() >= roster_max_members {
+        return Err(SeepError::State)
+      }
+      Ok(([], []))
+    }
+    2 => {
+      let target = p.slice(0, 32)
+      let grant = p.slice(32, 64)
+      guard view.instance(target, grant) is Some(t) && view.is_member(t) else { return Err(SeepError::State) }
+      if target == op.signer { return Err(SeepError::State) }
+      Ok(([], []))
+    }
+    3 => {
+      if view.full_active_count_except(op.signer) == 0 { return Err(SeepError::State) }
+      Ok(([], []))
+    }
+    4 => {
+      if !view.can_rotate(signer) { return Err(SeepError::State) }
+      let recipients = view.recipients()
+      let n = (p.length() - 32) / epoch_envelope_bytes
+      if n != recipients.length() { return Err(SeepError::State) }
+      let fps : Array[Bytes] = []
+      let grants : Array[Bytes] = []
+      for i in 0..<n {
+        let e = decode_envelope(p.slice(i * epoch_envelope_bytes, (i + 1) * epoch_envelope_bytes))?
+        if e.peer != recipients[i].fp { return Err(SeepError::State) }
+        fps.push(owned(recipients[i].fp))
+        grants.push(owned(recipients[i].grant))
+      }
+      Ok((fps, grants))
+    }
+    5 => {
+      guard view.instance(p.slice(0, 32), p.slice(32, 64)) is Some(t) && view.is_member(t) && t.legacy_ro &&
+      !view.promoted(t) && view.epoch_node == 0 && self.base.is_some() else {
+        return Err(SeepError::State)
+      }
+      Ok(([], []))
+    }
+    6 => {
+      let envelope = decode_envelope(p.slice(96, p.length()))?
+      guard view.instance(p.slice(0, 32), p.slice(32, 64)) is Some(t) && view.is_member(t) &&
+      envelope.peer == t.fp && self.epoch_node_in(anc, p.slice(64, 96)) else {
+        return Err(SeepError::State)
+      }
+      Ok(([], []))
+    }
+    7 => {
+      guard view.dispute(p.slice(0, 32)) is Some(d) && d.has_epoch(p.slice(32, 64)) && !d.is_party(op.signer) &&
+      view.can_rotate(signer) else {
+        return Err(SeepError::State)
+      }
+      Ok(([], []))
+    }
+    _ => Err(SeepError::InvalidFrame)
+  }
+}
+
+fn SignedRoster::epoch_node_in(self : SignedRoster, set : Bytes, epoch_id : Bytes) -> Bool {
+  for i, n in self.nodes {
+    if bit_get(set, i) && n.epoch_id.length() == 32 && n.epoch_id == epoch_id { return true }
+  }
+  false
+}
+
+///| Rule V anchor of an author tenure `(fp, grant)`: the causally latest epoch of
+///| `set` that delivered a key to exactly this tenure (recipient, the tenure's own
+///| Admit source epoch, or an effective KeyShare); `None` when it is not unique.
+///| Whether its signer was later revoked or voided does not matter (rule C keeps
+///| the members it confirmed; the effect of an operation is decided by each
+///| evaluator's own pin). Excluded are only lines that lost a dispute resolved by a
+///| strict majority, and lines of a pending dispute the author did not choose.
+fn SignedRoster::author_pin(self : SignedRoster, set : Bytes, limit : Int, fp : Bytes, grant : Bytes) -> Option[Int] {
+  let free = self.evaluate_set(set, limit, None)
+  let mut source = Bytes::new(0)
+  if self.node_of(grant) is Some(g) && bit_get(set, g) && self.nodes[g].op is Some(gop) && gop.kind == kind_admit {
+    source = gop.payload.slice(32 + device_card_bytes, 64 + device_card_bytes)
+  }
+  // The author's still-meaningful votes: a vote that lost to a strict majority is dropped.
+  let chosen : Array[Int] = []
+  let voted : Array[Bytes] = []
+  for j in 1..<limit {
+    guard bit_get(set, j) && self.nodes[j].op is Some(op) && op.kind == kind_fork_vote && op.signer == fp && op.grant == grant else {
+      continue
+    }
+    let mut lost = false
+    for d in free.disputes {
+      if d.dispute_id == op.payload.slice(0, 32) && d.resolved is Some(win) && win != op.payload.slice(32, 64) { lost = true }
+    }
+    if lost { continue }
+    voted.push(op.payload.slice(0, 32))
+    if self.node_of(op.payload.slice(32, 64)) is Some(c) { chosen.push(c) }
+  }
+  let maximal : Array[Int] = []
+  let src = match self.epoch_node_of(source) {
+    Some(x) => if source.length() == 32 { x } else { -1 }
+    None => -1
+  }
+  for i in 0..<limit {
+    if !bit_get(set, i) || self.nodes[i].epoch_id.length() != 32 || i == 0 && self.base.is_some() { continue }
+    let n = self.nodes[i]
+    let mut delivered = node_has_tenure(n, fp, grant) || source.length() == 32 && source == n.epoch_id
+    if !delivered {
+      for k in free.keyshares.keys() {
+        guard self.nodes[k].op is Some(ks) else { continue }
+        if ks.payload.slice(0, 32) == fp && ks.payload.slice(32, 64) == grant && ks.payload.slice(64, 96) == n.epoch_id {
+          delivered = true
+        }
+      }
+    }
+    if !delivered || self.on_excluded_line(free, i, chosen, voted, fp, src) { continue }
+    let keep : Array[Int] = []
+    let mut dominated = false
+    for m in maximal {
+      if self.is_ancestor(m, i) { continue }
+      if self.is_ancestor(i, m) { dominated = true }
+      keep.push(m)
+    }
+    if !dominated { keep.push(i) }
+    maximal.clear()
+    for k in keep { maximal.push(k) }
+  }
+  if maximal.length() == 1 { Some(maximal[0]) } else { None }
+}
+
+///| Epoch `i` lies on a losing line of a resolved dispute, or on a line of a
+///| pending dispute other than the one the author chose.
+fn SignedRoster::on_excluded_line(
+  self : SignedRoster, free : RosterEval, i : Int, chosen : Array[Int], voted : Array[Bytes], author : Bytes,
+  src : Int,
+) -> Bool {
+  for d in free.disputes {
+    let mut line = -1
+    for e in d.contending_epochs {
+      guard self.node_of(e) is Some(c) else { continue }
+      if c == i || self.is_ancestor(c, i) { line = c }
+    }
+    if line < 0 { continue }
+    match d.resolved {
+      Some(win) => {
+        guard self.node_of(win) is Some(w) else { continue }
+        if !(w == i || self.is_ancestor(w, i)) { return true }
+      }
+      None => {
+        // A party keeps its own line; a device admitted on a line is on that side.
+        if self.nodes[line].op is Some(lop) && lop.signer == author { continue }
+        if src >= 0 && (src == line || self.is_ancestor(line, src)) { continue }
+        if !voted.contains(d.dispute_id) { return true }
+        let mut picked = false
+        for c in chosen {
+          if c == line || self.is_ancestor(c, i) || c == i { picked = true }
+        }
+        if !picked { return true }
+      }
+    }
+  }
+  false
+}
+
+///| All stored head ids, sorted.
+pub fn SignedRoster::frontier(self : SignedRoster) -> Array[Bytes] {
+  let child = Bytes::new(self.nodes.length() / 8 + 1)
+  for n in self.nodes {
+    for p in n.parents { bit_put(child, p) }
+  }
+  let out : Array[Bytes] = []
+  for i, n in self.nodes {
+    if !bit_get(child, i) { out.push(owned(n.id)) }
+  }
+  sort_ids(out)
+  out
+}
+
+///| 32-byte tip: the single head id, or the frontier digest of all heads. A
+///| migrated roster also commits to its v1 tip.
+pub fn SignedRoster::tip(self : SignedRoster) -> Bytes {
+  frontier_digest(self.domain, self.group, self.with_v1_tip(self.frontier()))
+}
+
+fn SignedRoster::with_v1_tip(self : SignedRoster, heads : Array[Bytes]) -> Array[Bytes] {
+  guard self.base is Some(v1) && v1.entries.length() > 0 else { return heads }
+  let out : Array[Bytes] = []
+  for h in heads { out.push(h) }
+  out.push(v1.tip())
+  out
+}
+
+///| Tip of the subgraph closed under the given ids (used to check a paged target).
+pub fn SignedRoster::tip_of(self : SignedRoster, ids : Array[Bytes]) -> Result[Bytes, SeepError] {
+  self.tip_of_at(ids, None)
+}
+
+///| `tip_of` as committed by a peer whose v1 tip is `v1_tip` (a v1 operation this
+///| roster has; the v1 genesis means the peer had no v1 entries).
+pub fn SignedRoster::tip_of_at(self : SignedRoster, ids : Array[Bytes], v1_tip : Option[Bytes]) -> Result[Bytes, SeepError] {
+  if v1_tip is Some(t) && !self.v1_has(t) { return Err(SeepError::State) }
+  let set = Bytes::new(self.nodes.length() / 8 + 1)
+  bit_put(set, 0)
+  for id in ids {
+    if self.v1_has(id) && self.node_of(id).is_none() { continue }
+    guard self.node_of(id) is Some(i) else { return Err(SeepError::State) }
+    bit_put(set, i)
+    let a = self.nodes[i].anc
+    for k in 0..<a.length() { set[k] = (set[k].to_int() | a[k].to_int()).to_byte() }
+  }
+  let heads : Array[Bytes] = []
+  for i in 0..<self.nodes.length() {
+    if !bit_get(set, i) { continue }
+    let mut covered = false
+    for j in 0..<self.nodes.length() {
+      if j != i && bit_get(set, j) && bit_get(self.nodes[j].anc, i) { covered = true; break }
+    }
+    if !covered { heads.push(owned(self.nodes[i].id)) }
+  }
+  match v1_tip {
+    Some(t) => {
+      if t != self.nodes[0].id { heads.push(owned(t)) }
+      Ok(frontier_digest(self.domain, self.group, heads))
+    }
+    None => Ok(frontier_digest(self.domain, self.group, self.with_v1_tip(heads)))
+  }
+}
+
+///| Parents for a new local operation: the heads of the nodes not ignored under the
+///| local pinned epoch (rule C), so a pinned side never builds on rejected history.
+fn SignedRoster::signing_parents(self : SignedRoster) -> Array[Bytes] {
+  let ignored = self.ignored_set(self.pinned_node())
+  let child = Bytes::new(self.nodes.length() / 8 + 1)
+  for i, n in self.nodes {
+    if bit_get(ignored, i) { continue }
+    for p in n.parents { bit_put(child, p) }
+  }
+  let out : Array[Bytes] = []
+  for i, n in self.nodes {
+    if !bit_get(child, i) && !bit_get(ignored, i) { out.push(owned(n.id)) }
+  }
+  sort_ids(out)
+  out
+}
+
+fn SignedRoster::pinned_node(self : SignedRoster) -> Option[Int] {
+  match self.pinned {
+    Some(id) => self.node_of(id)
+    None => None
+  }
+}
+
+///| Persist the local sticky anchor (rule C). The epoch must exist in this roster.
+///| Accepts the epoch operation id or the `epoch_id`. Pinning the v1 base of a
+///| migrated roster keeps no anchor (its linear history needs no cut-off).
+pub fn SignedRoster::pin_epoch(self : SignedRoster, epoch_id : Bytes) -> Result[Unit, SeepError] {
+  guard self.epoch_node_of(epoch_id) is Some(i) else { return Err(SeepError::State) }
+  self.pinned = if i == 0 && self.base.is_some() { None } else { Some(owned(self.nodes[i].id)) }
+  self.cached = None
+  Ok(())
+}
+
+fn SignedRoster::epoch_node_of(self : SignedRoster, id : Bytes) -> Option[Int] {
+  if self.node_of(id) is Some(i) && self.nodes[i].epoch_id.length() == 32 { return Some(i) }
+  for i, n in self.nodes {
+    if n.epoch_id.length() == 32 && n.epoch_id == id { return Some(i) }
+  }
+  None
+}
+
+pub fn SignedRoster::clear_pin(self : SignedRoster) -> Unit {
+  self.pinned = None
+  self.cached = None
+}
+
+///| Every operation in canonical topological order (Kahn, smallest id first).
+pub fn SignedRoster::operations(self : SignedRoster) -> Array[RosterOp] {
+  self.diff([])
+}
+
+///| Operations not in the closure of `known_heads`, in canonical topological order.
+///| Unknown heads fall back to the full history.
+pub fn SignedRoster::diff(self : SignedRoster, known_heads : Array[Bytes]) -> Array[RosterOp] {
+  let skip = Bytes::new(self.nodes.length() / 8 + 1)
+  bit_put(skip, 0)
+  let mut known = true
+  for id in known_heads {
+    if self.v1_has(id) && self.node_of(id).is_none() { continue }
+    match self.node_of(id) {
+      Some(i) => {
+        bit_put(skip, i)
+        let a = self.nodes[i].anc
+        for k in 0..<a.length() { skip[k] = (skip[k].to_int() | a[k].to_int()).to_byte() }
+      }
+      None => known = false
+    }
+  }
+  if !known {
+    for k in 0..<skip.length() { skip[k] = 0.to_byte() }
+    bit_put(skip, 0)
+  }
+  let mut set = Bytes::new(self.nodes.length() / 8 + 1)
+  for i in 0..<self.nodes.length() {
+    if !bit_get(skip, i) { bit_put(set, i) }
+  }
+  let order = self.canonical_order(set)
+  let out : Array[RosterOp] = []
+  for i in order {
+    if self.nodes[i].op is Some(op) { out.push(op) }
+  }
+  set = Bytes::new(0)
+  out
+}
+
+///| Closure (with the nodes themselves) of the given node indexes, as a bitset.
+fn SignedRoster::closure(self : SignedRoster, nodes : Array[Int]) -> Bytes {
+  let set = Bytes::new(self.nodes.length() / 8 + 1)
+  for i in nodes {
+    bit_put(set, i)
+    let a = self.nodes[i].anc
+    for k in 0..<a.length() { set[k] = (set[k].to_int() | a[k].to_int()).to_byte() }
+  }
+  set
+}
+
+fn SignedRoster::canonical_order(self : SignedRoster, set : Bytes) -> Array[Int] {
+  let n = self.nodes.length()
+  let waiting : Array[Int] = []
+  let children : Array[Array[Int]] = []
+  for _ in 0..<n { waiting.push(0); children.push([]) }
+  for i in 0..<n {
+    if !bit_get(set, i) { continue }
+    for p in self.nodes[i].parents {
+      if bit_get(set, p) {
+        waiting[i] = waiting[i] + 1
+        children[p].push(i)
+      }
+    }
+  }
+  let ready : Array[Int] = []
+  for i in 0..<n {
+    if bit_get(set, i) && waiting[i] == 0 { ready.push(i) }
+  }
+  let out : Array[Int] = []
+  while ready.length() > 0 {
+    let mut best = 0
+    for k in 1..<ready.length() {
+      if compare_id(self.nodes[ready[k]].id, self.nodes[ready[best]].id) < 0 { best = k }
+    }
+    let i = ready[best]
+    ready[best] = ready[ready.length() - 1]
+    let _ = ready.pop()
+    out.push(i)
+    for c in children[i] {
+      waiting[c] = waiting[c] - 1
+      if waiting[c] == 0 { ready.push(c) }
+    }
+  }
+  out
+}
+
+///| True when every operation of `other` (same group and root) is in this roster.
+pub fn SignedRoster::contains_all(self : SignedRoster, other : SignedRoster) -> Bool {
+  if self.group != other.group || self.nodes.length() == 0 || other.nodes.length() == 0 ||
+  self.nodes[0].id != other.nodes[0].id {
+    return false
+  }
+  for n in other.nodes {
+    if self.index.get(hex(n.id)).is_none() { return false }
+  }
+  true
+}
+
+///| The historical card of any device that was ever admitted (control channel).
+pub fn SignedRoster::history_card(self : SignedRoster, fingerprint : Bytes) -> Option[DeviceCard] {
+  self.view().history.get(hex(fingerprint))
+}
+
+///| Wire records for a peer that knows `known_heads`: v1 operations it may lack
+///| (prefixed `"SRO1"`, migrated rosters only) followed by the v2 diff.
+pub fn SignedRoster::diff_records(self : SignedRoster, known_heads : Array[Bytes]) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  if self.base is Some(v1) {
+    // The sender's v1 tip first, so the receiver can check the declared target.
+    out.push("SRT1".to_bytes().concat(v1.tip()))
+    for op in self.v1_after(known_heads) { out.push("SRO1".to_bytes().concat(op.encode())) }
+  }
+  for op in self.diff(known_heads) { out.push(op.encode()) }
+  out
+}
+
+///| Apply wire records (the sender's v1 tip and v1 prefix first, then v2
+///| operations in order). Returns the ids of the v2 operations and the sender's
+///| v1 tip (checked to be part of this roster after the merge).
+pub fn SignedRoster::apply_records(self : SignedRoster, records : Array[Bytes]) -> Result[(Array[Bytes], Option[Bytes]), SeepError] {
+  let v1_ops : Array[V1Op] = []
+  let ops : Array[RosterOp] = []
+  let mut peer_v1 : Option[Bytes] = None
+  for raw in records {
+    if raw.length() == 36 && raw.slice(0, 4) == "SRT1".to_bytes() {
+      if self.base.is_none() || peer_v1.is_some() { return Err(SeepError::InvalidFrame) }
+      peer_v1 = Some(raw.slice(4, 36))
+    } else if raw.length() > 4 && raw.slice(0, 4) == "SRO1".to_bytes() {
+      v1_ops.push(V1Op::decode(raw.slice(4, raw.length()))?)
+    } else {
+      ops.push(RosterOp::decode(self.domain, raw)?)
+    }
+  }
+  if v1_ops.length() > 0 {
+    if self.base.is_none() { return Err(SeepError::InvalidFrame) }
+    let _ = self.merge_v1(v1_ops)?
+  }
+  if peer_v1 is Some(t) && !self.v1_has(t) { return Err(SeepError::State) }
+  let ids : Array[Bytes] = []
+  for op in ops {
+    match self.ingest(op)? {
+      Accepted | Duplicate => ids.push(op.operation_id())
+      Pending => return Err(SeepError::InvalidFrame)
+    }
+  }
+  Ok((ids, peer_v1))
+}
+
+///| Whether the local anchor may move to `epoch_id`: only to the epoch the local
+///| view itself selects (forward on the pinned line, or the majority winner).
+pub fn SignedRoster::pin_can_move_to(self : SignedRoster, epoch_id : Bytes) -> Bool {
+  self.epoch_node_of(epoch_id).is_some() && self.view().epoch_id() == epoch_id
 }
