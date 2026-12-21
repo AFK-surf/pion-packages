@@ -1,0 +1,226 @@
+import "sqlite_verify_core"
+
+pub enum JournalMode { Delete, Truncate, Persist }
+
+let journal_magic_hi : UInt = 0xd9d505f9U
+let journal_magic_lo : UInt = 0x20a163d7U
+let journal_header_size : Int = 28
+let journal_sector_size : Int = 4096
+
+fn has_journal_magic(data : Bytes, at : Int) -> Bool {
+  be32(data, at) == journal_magic_hi && be32(data, at + 4) == journal_magic_lo
+}
+
+fn power_of_two(n : UInt, minimum : UInt, maximum : UInt) -> Bool {
+  n >= minimum && n <= maximum && (n & (n - 1U)) == 0U
+}
+
+fn journal_checksum(page : Bytes, nonce : UInt) -> UInt {
+  let mut sum = nonce
+  let mut at = page.length() - 200
+  while at > 0 {
+    sum = sum + page[at].to_int().to_uint()
+    at = at - 200
+  }
+  sum
+}
+
+fn journal_exact(storage : dyn WritableStorage, offset : Int64, length : Int) -> Result[Bytes, StorageError] {
+  let bytes = storage.journal_read(offset, length)?
+  if bytes.length() != length { return Err(Corrupt) }
+  Ok(bytes)
+}
+
+fn journal_header(storage : dyn WritableStorage) -> Result[Option[Bytes], StorageError] {
+  let length = storage.journal_len()?
+  if length < 0L { return Err(Corrupt) }
+  if length < 8L { return Ok(None) }
+  let count = if length < journal_header_size.to_int64() { length.to_int() } else { journal_header_size }
+  let header = journal_exact(storage, 0L, count)?
+  // C may fill the geometry fields before publishing the magic. An absent
+  // or torn magic leaves the main file unchanged and the sidecar cold.
+  if !has_journal_magic(header, 0) { return Ok(None) }
+  // SQLite ignores a first header that could not fill its first sector.
+  if count < journal_header_size { return Ok(None) }
+  let sector = be32(header, 20)
+  if power_of_two(sector, 32U, 65536U) && length < sector.to_int64() { return Ok(None) }
+  Ok(Some(header))
+}
+
+fn finish_journal(storage : dyn WritableStorage, mode : JournalMode) -> Result[Unit, StorageError] {
+  match mode {
+    Delete => return storage.journal_delete()
+    Truncate => storage.journal_truncate(0L)?
+    Persist => storage.journal_write(0L, Bytes::new(journal_header_size))?
+  }
+  storage.journal_sync()
+}
+
+struct JournalRecord {
+  number : UInt
+  data : Bytes
+}
+
+fn journal_records(storage : dyn WritableStorage, length : Int64, first : Bytes, page_size : Int, sector_size : Int, original : UInt, codec : Option[dyn PageCodec]) -> Result[Array[JournalRecord], StorageError] {
+  let records : Array[JournalRecord] = []
+  let seen : Map[UInt, Bool] = Map::new()
+  let unit = page_size + 8
+  let mut at = 0L
+  let mut header = first
+  while true {
+    if length - at < sector_size.to_int64() || be32(header, 16) != original ||
+    be32(header, 20) != sector_size.to_uint() || be32(header, 24) != page_size.to_uint() {
+      return Err(Corrupt)
+    }
+    let nonce = be32(header, 12)
+    let count = be32(header, 8)
+    at = at + sector_size.to_int64()
+    let available = (length - at) / unit.to_int64()
+    // A hot zero-count segment has no published records. Only SQLite's
+    // no-sync/safe-append sentinel consumes records to end of file.
+    let inferred = count == 4294967295U
+    if inferred && at != sector_size.to_int64() { return Err(Corrupt) }
+    let n = if inferred { available } else { count.to_int64() }
+    if n > available || n > original.to_int64() { return Err(Corrupt) }
+    let end = at + n * unit.to_int64()
+    while at < end {
+      let record = journal_exact(storage, at, unit)?
+      let number = be32(record, 0)
+      if !valid_page_number(page_size, number) || number > original || seen.get(number) is Some(_) {
+        return Err(Corrupt)
+      }
+      let data = record.slice(4, 4 + page_size)
+      if be32(record, 4 + page_size) != journal_checksum(data, nonce) { return Err(Corrupt) }
+      seen.set(number, true)
+      records.push(JournalRecord::{ number, data: decode_page(codec, JournalPage(number), data)? })
+      at = at + unit.to_int64()
+    }
+    if inferred { break }
+    let remainder = at % sector_size.to_int64()
+    if remainder != 0L {
+      let padding = sector_size.to_int64() - remainder
+      if length - at < padding { break }
+      at = at + padding
+    }
+    if length - at < journal_header_size.to_int64() { break }
+    header = journal_exact(storage, at, journal_header_size)?
+    // C can leave an incomplete, unpublished header following a synced segment.
+    if !has_journal_magic(header, 0) { break }
+  }
+  Ok(records)
+}
+
+fn recover_journal(storage : dyn WritableStorage) -> Result[Unit, StorageError] {
+  recover_journal_with_codec(storage, None)
+}
+
+fn recover_journal_with_codec(storage : dyn WritableStorage, codec : Option[dyn PageCodec]) -> Result[Unit, StorageError] {
+  guard journal_header(storage)? is Some(header) else { return Ok(()) }
+  let length = storage.journal_len()?
+  let page_size = be32(header, 24)
+  let sector_size = be32(header, 20)
+  let original = be32(header, 16)
+  if !power_of_two(page_size, 512U, 65536U) || !power_of_two(sector_size, 32U, 65536U) ||
+  original > 4294967294U || storage.reader().wal_len() != 0L {
+    return Err(Corrupt)
+  }
+  // A super-journal footer requires an atomic commit decision for multiple
+  // databases. Leave those files for an engine that owns that transaction.
+  if length >= 16L {
+    let footer = journal_exact(storage, length - 16L, 16)?
+    if has_journal_magic(footer, 8) { return Err(Io("SQLite super-journal recovery is unsupported")) }
+  }
+  let size = page_size.to_int()
+  let records = journal_records(storage, length, header, size, sector_size.to_int(), original, codec)?
+  if original != 0U {
+    let mut first_page : Option[Bytes] = None
+    for record in records { if record.number == 1U { first_page = Some(record.data) } }
+    let original_header = match first_page {
+      Some(data) => data
+      None => read_main_prefix(storage.reader(), codec)?
+    }
+    let geometry = checked(sqlite_verify_core::parse_header(original_header))?
+    if geometry.page_size != size || !codec_matches(codec, geometry) { return Err(Corrupt) }
+    let header_pages = be32(original_header, 28)
+    if header_pages != 0U && be32(original_header, 24) == be32(original_header, 92) && header_pages != original {
+      return Err(Corrupt)
+    }
+  }
+  // Validate the complete journal before making any change to the main file.
+  for record in records {
+    write_main_page(storage, codec, record.number, record.data)?
+  }
+  let original_size = original.to_int64() * size.to_int64()
+  let resized = storage.file_len()? != original_size
+  if resized { storage.truncate(original_size)? }
+  storage.sync()?
+  finish_journal(storage, Delete)
+}
+
+// A torn sector can affect untouched neighbors. Include existing pages
+// in every sector a dirty page (including a new page) will write.
+fn journal_before_images(size : Int, original : UInt, dirty : Array[UInt]) -> Array[UInt] {
+  let per_sector = if size < journal_sector_size { (journal_sector_size / size).to_int64() } else { 1L }
+  let visited : Map[Int64, Bool] = Map::new()
+  let pages : Array[UInt] = []
+  for number in dirty {
+    let first = ((number.to_int64() - 1L) / per_sector) * per_sector + 1L
+    if first > original.to_int64() || visited.get(first) is Some(_) { continue }
+    visited.set(first, true)
+    let end = first + per_sector
+    let mut at = first
+    while at < end && at <= original.to_int64() {
+      let page = at.to_int().to_uint()
+      if valid_page_number(size, page) { pages.push(page) }
+      at = at + 1L
+    }
+  }
+  pages
+}
+
+fn write_before_images(storage : dyn WritableStorage, original : UInt, size : Int, dirty : Array[UInt], nonce : UInt, codec : Option[dyn PageCodec]) -> Result[Bytes, StorageError] {
+  let sector = Bytes::new(journal_sector_size)
+  // These fields must already be durable if publication reaches the magic
+  // before a short write stops. The first 12 bytes remain unpublished.
+  put32(sector, 12, nonce)
+  put32(sector, 16, original)
+  put32(sector, 20, journal_sector_size.to_uint())
+  put32(sector, 24, size.to_uint())
+  storage.journal_truncate(0L)?
+  storage.journal_write(0L, sector)?
+  let reader = storage.reader()
+  let mut offset = journal_sector_size.to_int64()
+  let pages = journal_before_images(size, original, dirty)
+  for number in pages {
+    let raw = exact_read(reader, false, page_offset(number, size), size)?
+    let data = encode_page(codec, JournalPage(number), decode_page(codec, MainPage(number), raw)?)?
+    let record = Bytes::new(size + 8)
+    put32(record, 0, number)
+    data.blit_to(record, 0, 4, size)
+    put32(record, size + 4, journal_checksum(data, nonce))
+    storage.journal_write(offset, record)?
+    offset = offset + record.length().to_int64()
+  }
+  let publication = Bytes::new(12)
+  put32(publication, 0, journal_magic_hi)
+  put32(publication, 4, journal_magic_lo)
+  put32(publication, 8, pages.length().to_uint())
+  Ok(publication)
+}
+
+fn sync_before_images(storage : dyn WritableStorage, publication : Bytes) -> Result[Unit, StorageError] {
+  // Publish the magic and count only after every before-image is durable.
+  storage.journal_sync()?
+  storage.journal_write(0L, publication)?
+  storage.journal_sync()
+}
+
+/// Recover a hot journal using the same codec as the writer that created it.
+pub fn recover(storage : dyn WritableStorage, codec : Option[dyn PageCodec]) -> Result[Unit, StorageError] {
+  recover_journal_with_codec(storage, codec)
+}
+
+/// Check for a published rollback journal without changing either file.
+pub fn has_hot_journal(storage : dyn WritableStorage) -> Result[Bool, StorageError] {
+  Ok(journal_header(storage)? is Some(_))
+}

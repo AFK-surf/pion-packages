@@ -1,0 +1,172 @@
+import "sqlite_verify_core"
+
+pub struct Pager {
+  storage : dyn Storage
+  header : sqlite_verify_core::DbHeader
+  page_count : UInt
+  wal_offsets : Map[UInt, Int64]
+  dirty : Option[Map[UInt, Bytes]]
+  lease : Option[WalReadMark]
+  codec : Option[dyn PageCodec]
+}
+
+fn checked[T](result : Result[T, sqlite_verify_core::SqliteError]) -> Result[T, StorageError] {
+  match result { Ok(value) => Ok(value); Err(_) => Err(Corrupt) }
+}
+
+fn be16(data : Bytes, at : Int) -> Int {
+  data[at].to_int() * 256 + data[at + 1].to_int()
+}
+
+fn be32(data : Bytes, at : Int) -> UInt {
+  (be16(data, at).to_uint() << 16) | be16(data, at + 2).to_uint()
+}
+
+fn valid_page_number(size : Int, page : UInt) -> Bool {
+  if page == 0U || page > 4294967294U { return false }
+  match sqlite_verify_core::page_alloc(size, page - 1U) {
+    Ok(allocated) => allocated == page
+    Err(_) => false
+  }
+}
+
+fn exact_read(storage : dyn Storage, wal : Bool, at : Int64, length : Int) -> Result[Bytes, StorageError] {
+  let bytes = if wal { storage.read_wal(at, length)? } else { storage.read_main(at, length)? }
+  if bytes.length() != length { return Err(Corrupt) }
+  Ok(bytes)
+}
+
+/// Open a stable SQLite main file and optional WAL as one read snapshot.
+pub fn Pager::open(storage : dyn Storage) -> Result[Pager, StorageError] {
+  Pager::open_with_codec(storage, None)
+}
+
+/// Open a stable image with optional whole-page decoding.
+pub fn Pager::open_with_codec(storage : dyn Storage, codec : Option[dyn PageCodec]) -> Result[Pager, StorageError] {
+  let main_len = storage.main_len()
+  let wal_len = storage.wal_len()
+  if main_len < 0L || wal_len < 0L { return Err(Corrupt) }
+  if main_len == 0L && wal_len == 0L {
+    let header = sqlite_verify_core::DbHeader::{
+      page_size: 4096, reserved_bytes: 0, usable: 4096, schema_format: 0, encoding: None,
+    }
+    return Ok(Pager::{ storage, header, page_count: 0U, wal_offsets: Map::new(), dirty: None, lease: None, codec })
+  }
+  let (pager, _) = open_image(storage, main_len, wal_len, codec)?
+  Ok(pager)
+}
+
+fn read_main_header(storage : dyn Storage, codec : Option[dyn PageCodec]) -> Result[(Bytes, sqlite_verify_core::DbHeader), StorageError] {
+  let bytes = read_main_prefix(storage, codec)?
+  let geometry = checked(sqlite_verify_core::parse_header(bytes))?
+  if !codec_matches(codec, geometry) { return Err(Corrupt) }
+  Ok((bytes, geometry))
+}
+
+fn open_image(storage : dyn Storage, main_len : Int64, wal_len : Int64, codec : Option[dyn PageCodec]) -> Result[(Pager, WalScan), StorageError] {
+  if main_len < 100L || wal_len < 0L { return Err(Corrupt) }
+  let main = read_main_header(storage, codec)
+  // The encrypted page size is supplied by the already selected codec. A
+  // torn checkpoint may prevent authenticating the rest of main page 1.
+  let size = match codec {
+    Some(transform) => transform.page_size()
+    None => { let (_, header) = main?; header.page_size }
+  }
+  if !power_of_two(size.to_uint(), 512U, 65536U) { return Err(Corrupt) }
+  let scan = scan_wal_frames(storage, size, wal_len, codec)?
+  let count = scan.frames.length()
+  let db_size = if count == 0 { 0U } else { scan.frames[count - 1].db_size }
+  let offsets = wal_offsets(last_frames(scan.frames, size), size)
+  let pager = build_pager(storage, main, main_len, size, db_size, offsets, None, codec)?
+  Ok((pager, scan))
+}
+
+// A committed WAL can cover a torn checkpoint that left its final page
+// incomplete, or pages it never reached. The lock-byte page is never logged.
+fn covered_main_pages[V](length : Int64, page_size : Int, db_size : UInt, latest : Map[UInt, V]) -> Result[Int64, StorageError] {
+  let size = page_size.to_int64()
+  let complete = length / size
+  if length < 0L || complete > 4294967294L { return Err(Corrupt) }
+  if db_size == 0U && length % size != 0L { return Err(Corrupt) }
+  let last = db_size.to_int64()
+  if last <= complete { return Ok(complete) }
+  let lock_page = 1073741824L / size + 1L
+  let mut missing = last - complete
+  if lock_page > complete && lock_page <= last { missing = missing - 1L }
+  for page in latest.keys() {
+    let n = page.to_int64()
+    if n > complete && n <= last && n != lock_page { missing = missing - 1L }
+  }
+  if missing != 0L { return Err(Corrupt) }
+  Ok(complete)
+}
+
+fn build_pager(storage : dyn Storage, main : Result[(Bytes, sqlite_verify_core::DbHeader), StorageError], main_len : Int64, size : Int, wal_count : UInt, wal_offsets : Map[UInt, Int64], lease : Option[WalReadMark], codec : Option[dyn PageCodec]) -> Result[Pager, StorageError] {
+  let complete = covered_main_pages(main_len, size, wal_count, wal_offsets)?
+  let header = match wal_offsets.get(1U) {
+    Some(at) => {
+      let overlay = read_wal_page(storage, codec, at, size)?
+      let parsed = checked(sqlite_verify_core::parse_header(overlay))?
+      if parsed.page_size != size || !codec_matches(codec, parsed) ||
+      overlay[18].to_int() != 2 || overlay[19].to_int() != 2 { return Err(Corrupt) }
+      match main {
+        Ok((_, base)) => if base.page_size != size || parsed.reserved_bytes != base.reserved_bytes { return Err(Corrupt) }
+        Err(Corrupt) if codec is Some(_) => ()
+        Err(error) => return Err(error)
+      }
+      parsed
+    }
+    None => { let (_, base) = main?; if base.page_size != size { return Err(Corrupt) }; base }
+  }
+  let mut page_count = wal_count
+  if page_count == 0U {
+    let (main_header, _) = main?
+    let stored_count = be32(main_header, 28)
+    if stored_count != 0U && be32(main_header, 24) == be32(main_header, 92) {
+      if stored_count.to_int64() > complete { return Err(Corrupt) }
+      page_count = stored_count
+    } else {
+      page_count = complete.to_int().to_uint()
+    }
+  }
+  Ok(Pager::{ storage, header, page_count, wal_offsets, dirty: None, lease, codec })
+}
+
+pub fn Pager::header(self : Pager) -> sqlite_verify_core::DbHeader { self.header }
+
+pub fn Pager::page_count(self : Pager) -> UInt { self.page_count }
+
+pub fn Pager::read_page(self : Pager, page : UInt) -> Result[Bytes, StorageError] {
+  if self.lease is Some(mark) && !mark.open { return Err(Io("SQLite WAL snapshot is closed")) }
+  let size = self.header.page_size
+  if page > self.page_count || !valid_page_number(size, page) { return Err(Corrupt) }
+  if self.dirty is Some(dirty) && dirty.get(page) is Some(data) { return Ok(data.slice(0, size)) }
+  match self.wal_offsets.get(page) {
+    Some(at) => read_wal_page(self.storage, self.codec, at, size)
+    None => {
+      let raw = exact_read(self.storage, false, page_offset(page, size), size)?
+      decode_page(self.codec, MainPage(page), raw)
+    }
+  }
+}
+
+fn put16(data : Bytes, at : Int, value : Int) -> Unit {
+  data[at] = (value >> 8).to_byte()
+  data[at + 1] = value.to_byte()
+}
+
+fn put32(data : Bytes, at : Int, value : UInt) -> Unit {
+  put16(data, at, (value >> 16).to_int())
+  put16(data, at + 2, value.to_int())
+}
+
+fn page_offset(page : UInt, page_size : Int) -> Int64 {
+  (page.to_int64() - 1L) * page_size.to_int64()
+}
+
+fn codec_matches(codec : Option[dyn PageCodec], header : sqlite_verify_core::DbHeader) -> Bool {
+  match codec {
+    None => true
+    Some(codec) => codec.page_size() == header.page_size && codec.reserved_bytes() == header.reserved_bytes
+  }
+}

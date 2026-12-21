@@ -1,0 +1,184 @@
+import "fs"
+
+enum CrashCut { LoseUnsynced, KeepCompleted, TearWrite }
+
+struct WalCrashStorage {
+  live : MemoryStorage
+  mut durable_main : ImmBytes
+  mut durable_wal : ImmBytes
+  mut fail_at : Int
+  mut calls : Int
+  cut : CrashCut
+  trace : Array[String]
+}
+
+fn file_image(file : MemoryFile) -> ImmBytes { file.data.slice(0, file.length).to_imm() }
+
+fn crash_store(main : ImmBytes, wal : ImmBytes, cut : CrashCut, fail_at : Int) -> WalCrashStorage {
+  WalCrashStorage::{
+    live: MemoryStorage::new(main, wal), durable_main: main, durable_wal: wal,
+    fail_at, calls: 0, cut, trace: [],
+  }
+}
+
+fn crash_begin(storage : WalCrashStorage, name : String) -> Result[Bool, StorageError] {
+  storage.trace.push(name)
+  storage.calls = storage.calls + 1
+  if storage.calls != storage.fail_at { return Ok(false) }
+  if storage.cut is LoseUnsynced { return Err(Io("injected WAL crash")) }
+  Ok(true)
+}
+
+fn crash_end(stop : Bool) -> Result[Unit, StorageError] {
+  if stop { Err(Io("injected WAL crash")) } else { Ok(()) }
+}
+
+fn crash_bytes(storage : WalCrashStorage, stop : Bool, data : Bytes) -> Bytes {
+  if stop && storage.cut is TearWrite { data.slice(0, data.length() / 2) } else { data }
+}
+
+impl WritableStorage for WalCrashStorage {
+  fn reader(self : WalCrashStorage) -> dyn Storage { self.live as dyn Storage }
+  fn file_len(self : WalCrashStorage) -> Result[Int64, StorageError] { self.live.file_len() }
+  fn write_at(self : WalCrashStorage, offset : Int64, data : Bytes) -> Result[Unit, StorageError] {
+    let stop = crash_begin(self, "main.write")?
+    self.live.write_at(offset, crash_bytes(self, stop, data))?
+    crash_end(stop)
+  }
+  fn truncate(self : WalCrashStorage, length : Int64) -> Result[Unit, StorageError] {
+    let stop = crash_begin(self, "main.truncate")?
+    self.live.truncate(length)?
+    crash_end(stop)
+  }
+  fn sync(self : WalCrashStorage) -> Result[Unit, StorageError] {
+    let stop = crash_begin(self, "main.sync")?
+    self.durable_main = file_image(self.live.main)
+    crash_end(stop)
+  }
+  fn journal_len(self : WalCrashStorage) -> Result[Int64, StorageError] { self.live.journal_len() }
+  fn journal_read(self : WalCrashStorage, offset : Int64, length : Int) -> Result[Bytes, StorageError] { self.live.journal_read(offset, length) }
+  fn journal_write(self : WalCrashStorage, offset : Int64, data : Bytes) -> Result[Unit, StorageError] { self.live.journal_write(offset, data) }
+  fn journal_truncate(self : WalCrashStorage, length : Int64) -> Result[Unit, StorageError] { self.live.journal_truncate(length) }
+  fn journal_sync(self : WalCrashStorage) -> Result[Unit, StorageError] { self.live.journal_sync() }
+  fn journal_delete(self : WalCrashStorage) -> Result[Unit, StorageError] { self.live.journal_delete() }
+}
+
+impl WalStorage for WalCrashStorage {
+  fn writable(self : WalCrashStorage) -> dyn WritableStorage { self as dyn WritableStorage }
+  fn wal_claim(self : WalCrashStorage) -> Result[Unit, StorageError] { self.live.wal_claim() }
+  fn wal_release(self : WalCrashStorage) -> Unit { self.live.wal_release() }
+  fn wal_random_word(self : WalCrashStorage) -> Result[UInt, StorageError] { self.live.wal_random_word() }
+  fn wal_write(self : WalCrashStorage, offset : Int64, data : Bytes) -> Result[Unit, StorageError] {
+    let stop = crash_begin(self, if offset == 0L { "wal.header" } else { "wal.frame" })?
+    self.live.wal_write(offset, crash_bytes(self, stop, data))?
+    crash_end(stop)
+  }
+  fn wal_truncate(self : WalCrashStorage, length : Int64) -> Result[Unit, StorageError] {
+    let stop = crash_begin(self, "wal.truncate")?
+    self.live.wal_truncate(length)?
+    crash_end(stop)
+  }
+  fn wal_sync(self : WalCrashStorage) -> Result[Unit, StorageError] {
+    let stop = crash_begin(self, "wal.sync")?
+    self.durable_wal = file_image(self.live.wal)
+    crash_end(stop)
+  }
+}
+
+fn wal_stage_rows(writer : WalWriter, first : Int, end : Int) -> WriteTxn {
+  let snap = must_write(writer.snapshot(), "WAL crash: read root")
+  let root = wal_root(snap.pager())
+  snap.close()
+  wal_add_rows(writer, root, first, end)
+}
+
+fn wal_crash_scenario(writer : WalWriter, first : Int, end : Int, checkpoint : Option[CheckpointMode]) -> Result[Unit, StorageError] {
+  if checkpoint is Some(mode) {
+    let (busy, _, _) = writer.checkpoint(mode)?
+    if busy { return Err(Io("unexpected busy WAL checkpoint")) }
+    Ok(())
+  } else {
+    wal_stage_rows(writer, first, end).commit_wal()
+  }
+}
+
+fn wal_count_rows(writer : WalWriter) -> Int {
+  let read = must_write(writer.snapshot(), "open crash-recovered snapshot")
+  let view = read.pager()
+  let cursor = must_write(TableCursor::open(view, wal_root(view)), "open crash-recovered table")
+  let mut count = 0
+  let mut next = must_write(cursor.first(), "read first crash-recovered row")
+  while next is Some(_) {
+    count = count + 1
+    next = must_write(cursor.next(), "read crash-recovered rows")
+  }
+  read.close()
+  count
+}
+
+fn wal_scan_crashes(world : World, dir : String, stats : StringBuilder, name : String, main : ImmBytes, wal : ImmBytes, first : Int, end : Int, checkpoint : Option[CheckpointMode]) -> Int {
+  let baseline = crash_store(main, wal, KeepCompleted, 0)
+  let clean_writer = must_write(WalWriter::open(baseline as dyn WalStorage, 512), "open unfaulted WAL")
+  must_write(wal_crash_scenario(clean_writer, first, end, checkpoint), "run unfaulted WAL")
+  let calls = baseline.calls
+  require_write(calls > 0, "crash scan has work: " + name)
+  let mut total = 0
+  for point in 1..=calls {
+    for cut_index, cut in [LoseUnsynced, KeepCompleted, TearWrite] {
+      let operation = baseline.trace[point - 1]
+      if cut is TearWrite && operation != "wal.header" && operation != "wal.frame" && operation != "main.write" { continue }
+      let fault = crash_store(main, wal, cut, point)
+      let writer = must_write(WalWriter::open(fault as dyn WalStorage, 512), "open faulted WAL")
+      require_write(wal_crash_scenario(writer, first, end, checkpoint) is Err(Io("injected WAL crash")) &&
+        fault.calls == point, "crash at " + name + " " + point.to_string() + " " + operation)
+      require_write(writer.snapshot() is Err(Io("SQLite WAL writer must be reopened")), "failed writer cannot publish a snapshot")
+      let main_after = if cut is LoseUnsynced { fault.durable_main } else { file_image(fault.live.main) }
+      let wal_after = if cut is LoseUnsynced { fault.durable_wal } else { file_image(fault.live.wal) }
+      let restarted = MemoryStorage::new(main_after, wal_after)
+      let reopened = must_write(WalWriter::open(restarted as dyn WalStorage, 512), "reopen WAL after " + operation)
+      let count = wal_count_rows(reopened)
+      require_write(count == first - 1 || count == end - 1, "atomic WAL recovery at " + name + ": " + count.to_string())
+      wal_assert_pion_rows(reopened, count)
+      must_write(reopened.close(), "close recovered WAL")
+
+      let path = fs::join(dir, name + "-" + point.to_string() + "-" + cut_index.to_string() + ".db")
+      require_write(fs::write_file(world, path, main_after.to_bytes()) is Ok(_), "write main crash image")
+      if wal_after.length() != 0 {
+        require_write(fs::write_file(world, path + "-wal", wal_after.to_bytes()) is Ok(_), "write WAL crash image")
+      }
+      // C must recover the same complete state and report integrity_check=ok.
+      wal_assert_c_rows(world, path, count)
+      total = total + 1
+    }
+  }
+  let line = name + " io=" + calls.to_string() + " recovered_by_both=" + total.to_string() + " violations=0\n"
+  stats.write_string(line)
+  total
+}
+
+test "SQLite 3.55 WAL crash scan checks both engines at every write and fence" (world : World) {
+  let dir = write_fixture_dir(world)
+  let source = fs::join(dir, "baseline.db")
+  c_sql(world, source, wal_create_sql())
+  let empty = ImmBytes::from_string("")
+  let memory = MemoryStorage::new(fixture_image(world, source).to_imm(), empty)
+  let writer = must_write(WalWriter::open(memory as dyn WalStorage, 512), "convert crash seed into WAL")
+  let initial = file_image(memory.main)
+  let stats = StringBuilder::new()
+  let first = wal_scan_crashes(world, dir, stats, "first-commit", initial, empty, 1, 77, None)
+  must_write(wal_stage_rows(writer, 1, 77).commit_wal(), "establish first durable WAL")
+  let main = file_image(memory.main)
+  let wal = file_image(memory.wal)
+  let append = wal_scan_crashes(world, dir, stats, "append", main, wal, 77, 121, None)
+  let passive = wal_scan_crashes(world, dir, stats, "passive", main, wal, 77, 77, Some(CheckpointPassive))
+  let full = wal_scan_crashes(world, dir, stats, "full", main, wal, 77, 77, Some(CheckpointFull))
+  let restart = wal_scan_crashes(world, dir, stats, "restart", main, wal, 77, 77, Some(CheckpointRestart))
+  let truncate = wal_scan_crashes(world, dir, stats, "truncate", main, wal, 77, 77, Some(CheckpointTruncate))
+  must_write(writer.checkpoint(CheckpointRestart), "establish a stale WAL tail after reset")
+  let reuse = wal_scan_crashes(world, dir, stats, "append-after-restart", file_image(memory.main), file_image(memory.wal), 77, 121, None)
+  must_write(writer.close(), "close crash seed")
+  require_write(first + append + passive + full + restart + truncate + reuse > 100, "scan count covers all WAL stages")
+  let output = match env_get(world, "SQLITE_WAL_CRASH_STATS") { Some(path) => path; None => fs::join(dir, "summary.stats") }
+  require_write(fs::write_file(world, output, stats.to_string().to_bytes()) is Ok(_), "write WAL crash scan summary")
+  require_write(fs::remove_all(world, dir) is Ok(_), "remove WAL crash fixtures")
+}
