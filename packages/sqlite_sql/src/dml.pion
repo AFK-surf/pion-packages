@@ -4318,6 +4318,41 @@ fn dml_index_prefix(expr : Expr) -> (Option[Expr], Bool) {
   }
 }
 
+fn dml_in_index_prefix(expr : Expr) -> (Option[Expr], Bool) {
+  match expr {
+    Binary(And, left, right) => {
+      let (prefix, complete) = dml_in_index_prefix(left)
+      if !complete { return (prefix, false) }
+      let (suffix, all_safe) = dml_in_index_prefix(right)
+      let combined = match (prefix, suffix) {
+        (Some(a), Some(b)) => Some(Binary(And, a, b))
+        (Some(a), None) => Some(a)
+        (None, Some(b)) => Some(b)
+        (None, None) => None
+      }
+      (combined, all_safe)
+    }
+    Binary(Eq, Column(_, _), value) | Binary(Eq, value, Column(_, _)) =>
+    match value {
+      Param(_) | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) => (Some(expr), true)
+      _ => (None, false)
+    }
+    IsNull(Column(_, _), _) => (Some(expr), true)
+    InList(Column(_, _), items, false) => {
+      for item in items {
+        match item {
+          Param(_) | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | NullLit => ()
+          Unary(Plus, IntLit(_)) | Unary(Minus, IntLit(_)) | Unary(Plus, RealLit(_)) | Unary(Minus, RealLit(_)) => ()
+          _ => return (None, false)
+        }
+      }
+      (Some(expr), true)
+    }
+    InSubquery(Column(_, _), _, false) => (Some(expr), true)
+    _ => (None, false)
+  }
+}
+
 fn cache_where_subqueries[C : ReadCatalog](
   catalog : C, where_clause : Option[Expr], local_scope : OuterMeta, ctx : EvalCtx,
 ) -> (Option[Expr], EvalCtx) {
@@ -4386,12 +4421,40 @@ fn dml_candidate_rows[C : ReadCatalog](
     guard validate_index_hint(catalog, schema, alias, hint, where_clause, cols)? is Some(ix) else {
       return Ok((catalog.scan_table(schema.name)?, false))
     }
-    if where_clause is Some(predicate) && dml_index_prefix(predicate).0 is Some(prefix) &&
-    plan_secondary_index_access(catalog, schema, alias, Some(prefix), cols, params, ctx, forced_index=Some(ix.name)) is Some(plan) &&
-    plan.eq_prefix.length() > 0 {
-      let rows : Array[Row] = []
-      catalog.seek_index(plan.index_name, plan.eq_prefix, fn(row) { rows.push(row); Ok(true) })?
-      return Ok((if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows }, false))
+    if where_clause is Some(predicate) {
+      let sec_plan = match dml_index_prefix(predicate).0 {
+        Some(prefix) => plan_secondary_index_access(catalog, schema, alias, Some(prefix), cols, params, ctx, forced_index=Some(ix.name))
+        None => None
+      }
+      let min_cols = match sec_plan { Some(p) => p.eq_prefix.length(); None => 0 }
+      if dml_in_index_prefix(predicate).0 is Some(in_prefix) &&
+      plan_index_in_access(catalog, schema, alias, Some(in_prefix), cols, params, ctx, forced_index=Some(ix.name), min_cols=min_cols)? is Some(in_plan) {
+        let rows : Array[Row] = []
+        let seen_rids : Map[Int64, Bool] = Map::new()
+        for value in in_plan.in_values {
+          let probe_key : Array[Value] = []
+          for pv in in_plan.eq_prefix { probe_key.push(pv) }
+          probe_key.push(value)
+          for sv in in_plan.eq_suffix { probe_key.push(sv) }
+          catalog.seek_index(in_plan.index_name, probe_key, fn(row) {
+            tick_vm_step(ctx.ext)?
+            if !schema.without_rowid {
+              if row.rowid is Some(rid) {
+                if seen_rids.get(rid) is Some(true) { return Ok(true) }
+                seen_rids.set(rid, true)
+              }
+            }
+            rows.push(row)
+            Ok(true)
+          })?
+        }
+        return Ok((if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows }, false))
+      }
+      if sec_plan is Some(plan) && plan.eq_prefix.length() > 0 {
+        let rows : Array[Row] = []
+        catalog.seek_index(plan.index_name, plan.eq_prefix, fn(row) { rows.push(row); Ok(true) })?
+        return Ok((if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows }, false))
+      }
     }
     let rows : Array[Row] = []
     catalog.seek_index(ix.name, [], fn(row) { rows.push(row); Ok(true) })?
@@ -4407,14 +4470,42 @@ fn dml_candidate_rows[C : ReadCatalog](
     }
     return Ok((rows, false))
   }
-  // Use an equality prefix to collect the original target rows, then recheck
-  // WHERE and apply ORDER BY/LIMIT before any mutation.
-  if where_clause is Some(predicate) && dml_index_prefix(predicate).0 is Some(prefix) &&
-  plan_secondary_index_access(catalog, schema, alias, Some(prefix), cols, params, ctx) is Some(plan) &&
-  plan.eq_prefix.length() > 0 {
-    let rows : Array[Row] = []
-    catalog.seek_index(plan.index_name, plan.eq_prefix, fn(row) { rows.push(row); Ok(true) })?
-    return Ok((if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows }, false))
+  // Use an equality prefix (with optional IN expansion) to collect the original
+  // target rows, then recheck WHERE and apply ORDER BY/LIMIT before any mutation.
+  if where_clause is Some(predicate) {
+    let sec_plan = match dml_index_prefix(predicate).0 {
+      Some(prefix) => plan_secondary_index_access(catalog, schema, alias, Some(prefix), cols, params, ctx)
+      None => None
+    }
+    let min_cols = match sec_plan { Some(p) => p.eq_prefix.length(); None => 0 }
+    if dml_in_index_prefix(predicate).0 is Some(in_prefix) &&
+    plan_index_in_access(catalog, schema, alias, Some(in_prefix), cols, params, ctx, min_cols=min_cols)? is Some(in_plan) {
+      let rows : Array[Row] = []
+      let seen_rids : Map[Int64, Bool] = Map::new()
+      for value in in_plan.in_values {
+        let probe_key : Array[Value] = []
+        for pv in in_plan.eq_prefix { probe_key.push(pv) }
+        probe_key.push(value)
+        for sv in in_plan.eq_suffix { probe_key.push(sv) }
+        catalog.seek_index(in_plan.index_name, probe_key, fn(row) {
+          tick_vm_step(ctx.ext)?
+          if !schema.without_rowid {
+            if row.rowid is Some(rid) {
+              if seen_rids.get(rid) is Some(true) { return Ok(true) }
+              seen_rids.set(rid, true)
+            }
+          }
+          rows.push(row)
+          Ok(true)
+        })?
+      }
+      return Ok((if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows }, false))
+    }
+    if sec_plan is Some(plan) && plan.eq_prefix.length() > 0 {
+      let rows : Array[Row] = []
+      catalog.seek_index(plan.index_name, plan.eq_prefix, fn(row) { rows.push(row); Ok(true) })?
+      return Ok((if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows }, false))
+    }
   }
   // Filtered projected scan: decode only WHERE columns for non-matching rows,
   // avoiding overflow page reads and large TEXT/BLOB allocations on rejected rows.
