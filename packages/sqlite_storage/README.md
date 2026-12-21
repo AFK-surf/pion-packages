@@ -65,6 +65,11 @@ commit when reopening. Use `begin` and the same B-tree edits, then call
 `commit_wal`. Call `rollback` to discard staged edits. After an I/O error
 during a commit or checkpoint, close the writer and reopen to recover.
 
+`commit_wal` and `checkpoint` accept a `sync_mode` of type `WalSyncMode`.
+`Full` is the default and `Extra` has the same WAL behavior. `Normal` omits
+the per-commit sync and retains the WAL header, truncation, and checkpoint
+syncs. `Off` skips those WAL and checkpoint syncs.
+
 Acquire `snapshot` and use its `pager` with the usual cursors. Each snapshot
 holds the database size and last visible frame at acquisition. Multiple
 snapshots may stay open while the writer appends. Use the writer and its

@@ -123,6 +123,10 @@ def main():
                 "SELECT id,value FROM live_item ORDER BY id;"
             )
             assert before == "ok\n102\n3|1|gamma|0102\n8|1|beta|FF\n3|Alpha\n8|beta\n1|pion\nparent|1\n3|gamma\n8|beta\n", before
+            if mode == "wal":
+                reopened = run(exe, "read", db)
+                assert reopened == before, (reopened, before)
+                print("WAL synchronous=NORMAL: Pion and SQLite 3.55.0 read identical checkpointed rows and integrity is ok", flush=True)
             c(
                 (".dbconfig no_ckpt_on_close on\n" if mode == "wal" else "")
                 + f"PRAGMA journal_mode={mode}; PRAGMA foreign_keys=ON;"
