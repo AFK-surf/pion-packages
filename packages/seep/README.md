@@ -96,8 +96,11 @@ advance, member revocation, or roster freeze.
     to rejoin with a fresh device identity.
 - **Invitation.** A distinct four-character application prefix identifies the
   role. The remaining 95 characters encode 71 bytes using unpadded base64url.
-  The body encodes the endpoint kind, 32-byte secret, and either an IP address
-  with port or a 32-byte relay slot. Unused bytes are zero. A relay URL is
+  Byte 0 holds the endpoint kind and bytes 1–32 hold the secret. Kinds 1 and 2
+  carry an IPv4 or IPv6 address followed by a big-endian port. Kind 3 carries a
+  relay slot in bytes 33–64. Unused bytes in kinds 1–3 are zero. Kind 4 carries
+  a relay slot in bytes 33–64, a nonzero IPv4 address in bytes 65–68, and a
+  big-endian port in bytes 69–70. Older decoders reject kind 4. A relay URL is
   configured separately by the host. `PairingSession` authenticates possession
   of both raw public keys, exchanges four commit and reveal messages bound to
   the TLS exporter, then presents a six-digit code. A confirmed issuer sends the
