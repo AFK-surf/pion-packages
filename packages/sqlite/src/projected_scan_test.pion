@@ -1,0 +1,203 @@
+///| End-to-end tests for projected table scan and two-phase WHERE filtering
+///| through `Db` / `StorageCatalog` / `sqlite_storage`.
+
+fn repeat_text(unit : String, count : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<count { sb.write_string(unit) }
+  sb.to_string()
+}
+
+fn proj_query_rows(db : Db, sql : String) -> Result[Array[Array[sqlite_sql::Value]], SqliteError] {
+  let stmt = db.prepare(sql)?
+  let ncols = stmt.column_count()?
+  let rows : Array[Array[sqlite_sql::Value]] = []
+  while true {
+    match stmt.step() {
+      Ok(Row) => {
+        let row : Array[sqlite_sql::Value] = []
+        for i in 0..<ncols {
+          let cell : sqlite_sql::Value = match stmt.column_type(i)? {
+            Null => sqlite_sql::Value::Null
+            Integer => sqlite_sql::Value::Integer(stmt.column_int64(i)?)
+            Float => sqlite_sql::Value::Real(stmt.column_double(i)?)
+            Text => sqlite_sql::Value::Text(stmt.column_text(i)?)
+            Blob => sqlite_sql::Value::Blob(stmt.column_blob(i)?.to_imm())
+          }
+          row.push(cell)
+        }
+        rows.push(row)
+      }
+      Ok(Done) => break
+      Err(err) => {
+        let _ = stmt.finalize()
+        return Err(err)
+      }
+    }
+  }
+  stmt.finalize()?
+  Ok(rows)
+}
+
+test "projected table scan end-to-end on wide rowid table with overflow, defaults, views, and joins" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec(
+      "CREATE TABLE items(" +
+      "id INTEGER PRIMARY KEY, status TEXT, priority INT, weight REAL, " +
+      "title TEXT, body TEXT, meta TEXT, raw BLOB, tag TEXT" +
+      ");",
+    ),
+  )
+  let big_body = repeat_text("{\"chunk\":\"0123456789abcdef\"}", 180) // > 4KB overflow
+  let big_meta = repeat_text("metadata-segment-", 120)
+  for i in 1..<41 {
+    let status = if i % 4 == 0 { "open" } else { "closed" }
+    let prio = (i * 7) % 13
+    let sql = "INSERT INTO items VALUES(" +
+    i.to_string() + ", '" + status + "', " + prio.to_string() + ", " +
+    i.to_string() + ", 'title-" + i.to_string() + "', '" + big_body + "-" + i.to_string() +
+    "', '" + big_meta + "-" + i.to_string() + "', zeroblob(5000), 'tag-" + (i % 5).to_string() + "')"
+    must_db(db.exec(sql))
+  }
+  // Add column with DEFAULT after existing rows (stored.length() < table.columns.length()).
+  must_db(db.exec("ALTER TABLE items ADD COLUMN added_def TEXT DEFAULT 'fallback-val'"))
+
+  // 1. Selective WHERE + ORDER BY + LIMIT/OFFSET selecting narrow + default + REAL affinity column.
+  let r1 = must_db(
+    proj_query_rows(
+      db,
+      "SELECT id, title, typeof(weight), added_def FROM items WHERE status = 'open' ORDER BY priority DESC, id ASC LIMIT 3 OFFSET 2",
+    ),
+  )
+  guard r1.length() == 3 else { panic("expected 3 paged rows") }
+  for row in r1 {
+    guard row[2] is Text("real") else { panic("REAL affinity lost in projected scan") }
+    guard row[3] is Text("fallback-val") else { panic("ALTER TABLE DEFAULT lost in projected scan") }
+  }
+
+  // 2. Two-phase filter on narrow column, reading overflow body only for matching rows.
+  let r2 = must_db(proj_query_rows(db, "SELECT id, length(body), length(raw) FROM items WHERE id = 20 OR (status = 'open' AND priority = 12) ORDER BY id"))
+  guard r2.length() >= 1 else { panic("expected matching overflow rows") }
+  for row in r2 {
+    guard row[1] is Integer(blen) && blen > 4500L else { panic("overflow body truncated") }
+    guard row[2] is Integer(5000L) else { panic("overflow blob truncated") }
+  }
+
+  // 3. View over wide table.
+  must_db(db.exec("CREATE VIEW open_items AS SELECT id, title, priority FROM items WHERE status = 'open'"))
+  let r3 = must_db(proj_query_rows(db, "SELECT count(*), sum(priority) FROM open_items"))
+  guard r3[0][0] is Integer(10L) else { panic("view count mismatch") }
+
+  // 4. JOIN + USING + LEFT JOIN.
+  must_db(db.exec("CREATE TABLE tags(tag TEXT, label TEXT, huge TEXT)"))
+  for t in 0..<5 {
+    must_db(db.exec("INSERT INTO tags VALUES('tag-" + t.to_string() + "', 'L" + t.to_string() + "', '" + big_meta + "')"))
+  }
+  let r4 = must_db(
+    proj_query_rows(db, "SELECT items.id, tags.label FROM items JOIN tags USING(tag) WHERE items.status = 'open' ORDER BY items.id LIMIT 5"),
+  )
+  guard r4.length() == 5 else { panic("expected 5 joined rows") }
+  guard r4[0][0] is Integer(4L) && r4[0][1] is Text("L4") else { panic("wrong join row") }
+
+  // 5. SELECT * and t.* fallback.
+  let r5 = must_db(proj_query_rows(db, "SELECT t.* FROM items t WHERE t.id = 8"))
+  guard r5.length() == 1 && r5[0].length() == 10 else { panic("t.* width mismatch") }
+  guard r5[0][9] is Text("fallback-val") else { panic("t.* default mismatch") }
+
+  // 6. COUNT(*) with all-false projection mask.
+  guard query_int(db, "SELECT count(*) FROM items") == 40L else { panic("count(*) mismatch") }
+
+  must_db(db.close())
+}
+
+test "projected table scan end-to-end on WITHOUT ROWID wide table" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec(
+      "CREATE TABLE kv(k TEXT, v_big TEXT, grp INT, score REAL, PRIMARY KEY(k)) WITHOUT ROWID",
+    ),
+  )
+  let big = repeat_text("payload-block-", 200)
+  for i in 1..<31 {
+    let k = if i < 10 { "k0" + i.to_string() } else { "k" + i.to_string() }
+    must_db(
+      db.exec(
+        "INSERT INTO kv VALUES('" + k + "', '" + big + i.to_string() + "', " +
+        (i % 3).to_string() + ", " + i.to_string() + ")",
+      ),
+    )
+  }
+  let r1 = must_db(proj_query_rows(db, "SELECT k, typeof(score) FROM kv WHERE grp = 1 ORDER BY k DESC LIMIT 4 OFFSET 1"))
+  guard r1.length() == 4 else { panic("expected 4 without-rowid rows") }
+  guard r1[0][0] is Text("k25") && r1[0][1] is Text("real") else { panic("wrong without-rowid row") }
+
+  let r2 = must_db(proj_query_rows(db, "SELECT k, length(v_big) FROM kv WHERE grp = 2 AND score > 25 ORDER BY k"))
+  guard r2.length() == 2 && r2[0][0] is Text("k26") && r2[1][0] is Text("k29") else { panic("wrong without-rowid two-phase row") }
+  guard r2[0][1] is Integer(n) && n > 2800L && r2[1][1] is Integer(n2) && n2 > 2800L else { panic("wrong without-rowid big length") }
+
+  must_db(db.close())
+}
+
+test "projected table scan preserves corrupt database error on unprojected column" {
+  let empty = Bytes::new(0).to_imm()
+  let mem = sqlite_storage::MemoryStorage::new(empty, empty)
+  let db = must_db(Db::from_storage(mem as dyn sqlite_storage::WalStorage, None, None, true, 5000))
+  must_db(db.exec("CREATE TABLE c(id INTEGER PRIMARY KEY, flag INT, payload TEXT)"))
+  let big = repeat_text("corrupt-check-payload-", 250) // forces overflow pages
+  must_db(db.exec("INSERT INTO c VALUES(1, 1, '" + big + "')"))
+  must_db(db.close())
+
+  // Corrupt the overflow page next-pointer into a self-cycle on page 3.
+  let len = match mem.file_len() { Ok(n) => n.to_int(); Err(_) => panic("file_len") }
+  let raw = match mem.reader().read_main(0L, len) { Ok(b) => b; Err(_) => panic("read_main") }
+  let damaged = Bytes::new(len)
+  raw.blit_to(damaged, 0, 0, len)
+  let ovf_off = 2 * 4096 // page 3 (0-indexed page 2)
+  damaged[ovf_off] = 0.to_byte()
+  damaged[ovf_off + 1] = 0.to_byte()
+  damaged[ovf_off + 2] = 0.to_byte()
+  damaged[ovf_off + 3] = 3.to_byte()
+
+  let bad_mem = sqlite_storage::MemoryStorage::new(damaged.to_imm(), empty)
+  let bad_db = must_db(Db::from_storage(bad_mem as dyn sqlite_storage::WalStorage, None, None, true, 5000))
+  // Even though `payload` is NOT referenced in SELECT or WHERE, projected scan MUST still report malformed DB!
+  guard proj_query_rows(bad_db, "SELECT id FROM c WHERE flag = 1") is Err(err) &&
+  err.message == "database disk image is malformed" else {
+    panic("expected malformed database error on projected scan")
+  }
+  guard proj_query_rows(bad_db, "SELECT count(*) FROM c") is Err(err2) &&
+  err2.message == "database disk image is malformed" else {
+    panic("expected malformed database error on count(*) projected scan")
+  }
+  let _ = bad_db.close()
+}
+
+test "duplicate join aliases preserve SQLite WHERE semantics end-to-end" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE a(x TEXT); INSERT INTO a VALUES('ok');" +
+      "CREATE TABLE b(y INTEGER, rowid TEXT); INSERT INTO b VALUES(1, 'right');" +
+      "CREATE TABLE c(z INTEGER); INSERT INTO c VALUES(9);",
+    ),
+  )
+  let queries = [
+    ("join-rowid", "SELECT t.x FROM a AS t JOIN b AS t ON 1 WHERE t.rowid = 'right'"),
+    ("join-right-col", "SELECT t.x FROM a AS t JOIN b AS t ON 1 WHERE t.y = 1"),
+    ("join-case-alias", "SELECT t.x FROM a AS t JOIN b AS T ON 1 WHERE T.rowid = 'right'"),
+    ("join-case-col", "SELECT t.x FROM a AS T JOIN b AS t ON 1 WHERE t.y = 1"),
+    ("comma-join-rowid", "SELECT t.x FROM a AS t, b AS t WHERE t.rowid = 'right'"),
+    ("comma-join-col", "SELECT t.x FROM a AS t, b AS T WHERE T.y = 1"),
+    ("left-join-rowid", "SELECT t.x FROM a AS t LEFT JOIN b AS t ON 1 WHERE t.rowid = 'right'"),
+    ("left-join-col", "SELECT t.x FROM a AS t LEFT JOIN b AS T ON 1 WHERE t.y = 1"),
+    ("nested-join-col", "SELECT t.x FROM (a AS t JOIN c ON 1) JOIN b AS t ON 1 WHERE t.y = 1"),
+  ]
+  for item in queries {
+    let (label, sql) = item
+    let rows = must_db(proj_query_rows(db, sql))
+    guard rows.length() == 1 && rows[0][0] is Text("ok") else {
+      panic("duplicate alias join mismatch (" + label + ")")
+    }
+  }
+  must_db(db.close())
+}
