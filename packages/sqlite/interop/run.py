@@ -5,6 +5,8 @@ import pathlib
 import os
 import subprocess
 import tempfile
+import threading
+import time
 
 
 def run(*args, stdin=None):
@@ -96,6 +98,110 @@ def check_virtual_schema(oracle, exe, directory):
     print("C virtual schema: Pion updates ordinary rows and preserves FTS5/R-Tree contents", flush=True)
 
 
+def check_cross_process_locking(oracle, exe, directory):
+    """Real cross-process mutual exclusion between pinned C SQLite 3.55.0 and Pion."""
+    for mode in ("delete", "wal"):
+        db = str(directory / f"xproc-{mode}.db")
+        ready = directory / f"xproc-{mode}.ready"
+        release = directory / f"xproc-{mode}.release"
+
+        def c_run(sql, timeout_ms=0):
+            return subprocess.run(
+                [oracle, "-batch", "-bail", "-noheader", "-cmd", f".timeout {timeout_ms}", db],
+                input=f"{sql}\n",
+                text=True, capture_output=True,
+            )
+
+        init = c_run(f"PRAGMA journal_mode={mode}; CREATE TABLE t(id INTEGER PRIMARY KEY, who TEXT, val INTEGER);", 5000)
+        assert init.returncode == 0, init.stderr
+
+        # Direction 1: Pion holds write transaction -> C SQLite 3.55.0 must get SQLITE_BUSY.
+        pion_holder = subprocess.Popen(
+            [exe, "hold-tx", db, "INSERT INTO t VALUES(1, 'pion', 1);", str(ready), str(release)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 10.0
+        while not ready.exists():
+            assert time.monotonic() < deadline, f"Pion hold-tx ready timeout ({mode})"
+            time.sleep(0.005)
+        c_try = c_run("INSERT INTO t VALUES(999, 'c', 999);", 0)
+        assert c_try.returncode != 0 and ("locked" in c_try.stderr.lower() or "busy" in c_try.stderr.lower()), (mode, c_try.returncode, c_try.stderr)
+        if mode == "wal":
+            c_read = c_run("SELECT count(*) FROM t;", 0)
+            assert c_read.returncode != 0 and ("locked" in c_read.stderr.lower() or "busy" in c_read.stderr.lower()), (mode, c_read.returncode, c_read.stderr)
+        release.write_text("go\n")
+        p_out, p_err = pion_holder.communicate(timeout=10)
+        assert pion_holder.returncode == 0 and "COMMITTED" in p_out, (p_out, p_err)
+        ready.unlink(missing_ok=True)
+        release.unlink(missing_ok=True)
+
+        # Direction 2: C SQLite 3.55.0 holds write transaction -> Pion must get SQLITE_BUSY.
+        c_holder = subprocess.Popen(
+            [oracle, "-batch", "-bail", "-noheader", "-cmd", ".timeout 5000", db],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+        )
+        try:
+            assert c_holder.stdin is not None and c_holder.stdout is not None
+            c_holder.stdin.write("BEGIN IMMEDIATE;\nINSERT INTO t VALUES(2, 'c', 2);\nSELECT 'C_LOCKED';\n")
+            c_holder.stdin.flush()
+            line = c_holder.stdout.readline().strip()
+            assert line == "C_LOCKED", f"C holder failed to lock ({mode}): {line}"
+            p_try = subprocess.run([exe, "try-exec", db, "0", "INSERT INTO t VALUES(998, 'pion', 998);"], capture_output=True, text=True)
+            assert p_try.returncode == 5 and "BUSY" in p_try.stdout, (mode, p_try.returncode, p_try.stdout, p_try.stderr)
+            if mode == "wal":
+                p_read = subprocess.run([exe, "try-exec", db, "0", "SELECT count(*) FROM t;"], capture_output=True, text=True)
+                assert p_read.returncode == 5 and "BUSY" in p_read.stdout, (mode, p_read.returncode, p_read.stdout, p_read.stderr)
+            c_holder.stdin.write("COMMIT;\n.quit\n")
+            c_holder.stdin.flush()
+            c_out, c_err = c_holder.communicate(timeout=10)
+            assert c_holder.returncode == 0, (c_out, c_err)
+        finally:
+            if c_holder.poll() is None:
+                c_holder.terminate()
+                c_holder.wait(timeout=5)
+
+        # Concurrent 220 cross-process writes (110 Pion + 110 C SQLite 3.55.0) on the same DB.
+        per_side = 110
+        c_busy = [0]
+        c_err_box = []
+
+        def c_worker():
+            for i in range(per_side):
+                row_id = 1000 + i
+                while True:
+                    res = c_run(f"INSERT INTO t(id, who, val) VALUES({row_id}, 'c', {row_id});", 200)
+                    if res.returncode == 0:
+                        break
+                    if "locked" in res.stderr.lower() or "busy" in res.stderr.lower():
+                        c_busy[0] += 1
+                        time.sleep(0.002)
+                        continue
+                    c_err_box.append(res.stderr)
+                    return
+
+        t = threading.Thread(target=c_worker)
+        t.start()
+        pion_worker = subprocess.run(
+            [exe, "interleave-worker", db, "10", str(per_side), "200"],
+            capture_output=True, text=True, check=True,
+        )
+        t.join(timeout=60)
+        assert not t.is_alive(), f"C worker timed out ({mode})"
+        assert not c_err_box, c_err_box
+
+        expected_count = 2 + per_side * 2
+        expected_sum = 3 + sum(range(10, 10 + per_side)) + sum(range(1000, 1000 + per_side))
+        c_verify = c_run("PRAGMA integrity_check; SELECT count(*), sum(val) FROM t;", 5000)
+        assert c_verify.returncode == 0 and c_verify.stdout == f"ok\n{expected_count}|{expected_sum}\n", (mode, c_verify.stdout, c_verify.stderr)
+        p_verify = run(exe, "apply", db, "", "SELECT count(*), sum(val) FROM t;")
+        assert p_verify == f"ok\n{expected_count}|{expected_sum}\n", (mode, p_verify)
+        print(
+            f"cross-process {mode}: 2-way SQLITE_BUSY verified + {per_side*2} concurrent writes "
+            f"(pion={pion_worker.stdout.strip()}, c_busy={c_busy[0]}), both engines integrity_check=ok",
+            flush=True,
+        )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pionc", default="pionc")
@@ -144,6 +250,7 @@ def main():
 
         check_without_rowid(args.oracle, exe, directory)
         check_virtual_schema(args.oracle, exe, directory)
+        check_cross_process_locking(args.oracle, exe, directory)
         # Online backup_from: WAL source -> destination verified by C SQLite 3.55.0
         bsrc = str(directory / "backup-src.db")
         bdst = str(directory / "backup-dst.db")

@@ -18,15 +18,24 @@ start at zero and bind indices start at one.
 Independent plaintext native connections can open the same path. A writer
 holds its reservation through the write transaction or an unfinished
 `RETURNING` statement. Read transactions and active table cursors keep
-their committed snapshot. The persistent `-pion-lock` file coordinates
-write reservations. In WAL mode, `-pion-readers` prevents checkpoints
-from changing main-file pages or recycling frames while a reader holds
-an older snapshot.
-Close all connections before removing or copying a database. Include both
-`<db>-pion-lock` and `<db>-pion-readers` in the corresponding file operation.
-Keep C SQLite connections closed while Pion owns the database. Encrypted
-files and OPFS retain exclusive ownership. `Db::exec` runs complete SQL
-statements in order and stops at the first error.
+their committed snapshot. Native file locking uses SQLite's standard 5-state
+byte-range locking protocol (`PENDING_BYTE` `0x40000000`, `RESERVED_BYTE`
+`0x40000001`, `SHARED_FIRST` `0x40000002..+510`) via OS record locks
+(`fcntl(F_SETLK)` on POSIX, `LockFileEx` on Windows) coordinated with an
+in-process per-inode lock table and deferred descriptor close on POSIX, so
+rollback-journal databases safely interoperate with concurrent C SQLite
+processes (returning `SQLITE_BUSY` on contention). In WAL mode, an in-process
+reader table prevents checkpoints from changing main-file pages or recycling
+frames while a reader holds an older snapshot; active WAL operations (both
+writable and `OPEN_READONLY`) hold an OS `EXCLUSIVE` byte-range lock on the
+main database file while transiently probing `<db>-shm` byte `128`
+(`UNIX_SHM_DMS`), never holding long-lived `-shm` locks and removing any stale
+`-shm` on writable WAL entry so external C SQLite processes immediately receive
+`SQLITE_BUSY` instead of racing on the WAL index or trusting stale `-shm` data.
+Close all connections before removing or copying a database, and include
+`<db>-wal`, `<db>-shm`, and `<db>-journal` in the corresponding file
+operation. Encrypted files and OPFS retain exclusive ownership. `Db::exec`
+runs complete SQL statements in order and stops at the first error.
 
 Native files support DELETE, TRUNCATE, PERSIST, MEMORY, and WAL journal modes.
 WAL starts a passive checkpoint at 1000 frames by default. Use

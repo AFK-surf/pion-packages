@@ -60,7 +60,7 @@ pub struct CheckpointResult {
 pub enum StepResult { Row, Done }
 pub enum ColumnType { Integer, Float, Text, Blob, Null }
 
-enum FileLock { ReserveWriter, ReadMain, WriteMain }
+enum FileLock { ReserveWriter, ReadMain, WriteMain, WalShm }
 
 // The native adapter is installed only by Db::open_with_flags. Memory and
 // OPFS code must not pull native filesystem imports into a Wasm build.
@@ -74,6 +74,8 @@ trait ConnectionFile {
   fn open_wal_readers(self) -> Result[Bool, sqlite_storage::StorageError]
   fn lock_wal_readers(self, exclusive : Bool) -> Result[Bool, sqlite_storage::StorageError]
   fn unlock_wal_readers(self) -> Result[Unit, sqlite_storage::StorageError]
+  fn is_wal_file(self) -> Result[Bool, sqlite_storage::StorageError]
+  fn unlock_wal_shm(self) -> Result[Unit, sqlite_storage::StorageError]
 }
 
 impl ConnectionFile for sqlite_storage::FileStorage {
@@ -84,6 +86,7 @@ impl ConnectionFile for sqlite_storage::FileStorage {
         ReserveWriter => self.try_reserve()
         ReadMain => self.try_lock_main(false)
         WriteMain => self.try_lock_main(true)
+        WalShm => self.try_lock_wal_shm()
       }?
       if acquired || remaining_ms <= 0 { return Ok(acquired) }
       let delay = if remaining_ms < 10 { remaining_ms } else { 10 }
@@ -101,6 +104,8 @@ impl ConnectionFile for sqlite_storage::FileStorage {
   fn open_wal_readers(self : sqlite_storage::FileStorage) -> Result[Bool, sqlite_storage::StorageError] { sqlite_storage::FileStorage::open_wal_readers(self) }
   fn lock_wal_readers(self : sqlite_storage::FileStorage, exclusive : Bool) -> Result[Bool, sqlite_storage::StorageError] { self.try_lock_wal_readers(exclusive) }
   fn unlock_wal_readers(self : sqlite_storage::FileStorage) -> Result[Unit, sqlite_storage::StorageError] { sqlite_storage::FileStorage::unlock_wal_readers(self) }
+  fn is_wal_file(self : sqlite_storage::FileStorage) -> Result[Bool, sqlite_storage::StorageError] { sqlite_storage::FileStorage::is_wal_file(self) }
+  fn unlock_wal_shm(self : sqlite_storage::FileStorage) -> Result[Unit, sqlite_storage::StorageError] { sqlite_storage::FileStorage::unlock_wal_shm(self) }
 
 }
 
@@ -125,6 +130,7 @@ struct FileConnection {
   mut exclusive_tx : Bool
   mut exclusive_lock : Bool
   mut wal_reader : Bool
+  mut wal_shm : Bool
 }
 
 /// A single-owner connection. Finish using its statements before closing it.
@@ -262,13 +268,18 @@ fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, tim
     sql_result(storage_result(storage.recover()))?
     sql_result(storage_result(storage.release_reservation()))?
   }
+  let wal_locked = if sql_result(storage_result(storage.is_wal_file()))? {
+    lock_file(storage, WalShm, timeout_ms)?
+    true
+  } else { false }
   let catalog = sql_result(StorageCatalog::open(file as dyn sqlite_storage::WalStorage, None, false, read_view=true, cache_clean_pages=true))?
   if !readonly && catalog.journal_mode == "wal" { let _ = sql_result(storage_result(storage.open_wal_readers()))? }
   let version = sql_result(storage_result(storage.version()))?
+  if wal_locked { sql_result(storage_result(storage.unlock_wal_shm()))? }
   sql_result(storage_result(storage.unlock_main()))?
   Ok(Db::{
     catalog, close_file: Some(fn() { sql_result(storage_result(file.close())) }), codec: None,
-    file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, exclusive_lock: false, wal_reader: false }),
+    file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, exclusive_lock: false, wal_reader: false, wal_shm: false }),
     filename: file.filename(), readonly, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, progress_n_ops: 0, progress_handler: None, busy_timeout_ms: normalize_timeout(timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, closed: false,
   })
 }
@@ -348,6 +359,8 @@ fn Db::close_file_checkpoint(self : Db, file : FileConnection) -> Result[Unit, S
   let storage = file.storage
   if !file.reserved && !sql_result(storage_result(storage.lock(ReserveWriter, 0)))? { return Ok(()) }
   if !sql_result(storage_result(storage.lock(WriteMain, 0)))? { return Ok(()) }
+  if !file.wal_shm && !sql_result(storage_result(storage.lock(WalShm, 0)))? { return Ok(()) }
+  file.wal_shm = true
   self.refresh_file(file)?
   sql_result(self.catalog.open_file_writer())?
   let gated = sql_result(storage_result(storage.lock_wal_readers(true)))?
@@ -424,7 +437,12 @@ fn Db::release_read_locks(self : Db, file : FileConnection) -> Result[Unit, Sqli
     }
     return Ok(())
   }
-  file.unlock_main_view()
+  file.unlock_main_view()?
+  if file.wal_shm && !file.wal_reader && !file.reserved && !self.catalog.in_transaction() && self.catalog.txn is None {
+    sql_result(storage_result(file.storage.unlock_wal_shm()))?
+    file.wal_shm = false
+  }
+  Ok(())
 }
 
 fn Db::refresh_file(self : Db, file : FileConnection, upgrading : Bool = false) -> Result[Unit, SqliteError] {
@@ -449,6 +467,10 @@ fn Db::with_file_view[T](
   let execute = fn() -> Result[T, SqliteError] {
     if reserve { self.reserve_writer(file)? }
     self.lock_file_view(file, exclusive)?
+    if !file.wal_shm && (self.catalog.journal_mode == "wal" || sql_result(storage_result(storage.is_wal_file()))?) {
+      lock_file(storage, WalShm, self.busy_timeout_ms)?
+      file.wal_shm = true
+    }
     if !self.has_read_snapshot() && sql_result(storage_result(storage.has_hot_journal()))? {
       if self.readonly { return Err(readonly_error()) }
       if !exclusive {
@@ -460,6 +482,10 @@ fn Db::with_file_view[T](
       sql_result(self.catalog.refresh_file_view())?
     }
     self.refresh_file(file, upgrading=reserve)?
+    if !file.wal_shm && self.catalog.journal_mode == "wal" {
+      lock_file(storage, WalShm, self.busy_timeout_ms)?
+      file.wal_shm = true
+    }
     if use_writer { sql_result(self.catalog.open_file_writer())? }
     if exclusive && self.catalog.journal_mode == "wal" && !file.wal_reader {
       checkpoint_locked = sql_result(storage_result(storage.lock_wal_readers(true)))?
@@ -492,10 +518,17 @@ fn Db::with_file_view[T](
     if released is Ok(_) { file.reserved = false }
     released
   } else { Ok(()) }
+  let keeps_wal_shm = file.wal_reader || file.reserved || file.exclusive_tx || file.exclusive_lock || self.catalog.txn is Some(_)
+  let wal_shm_release = if file.wal_shm && !keeps_wal_shm {
+    let released = sql_result(storage_result(storage.unlock_wal_shm()))
+    if released is Ok(_) { file.wal_shm = false }
+    released
+  } else { Ok(()) }
   let value = result?
   checkpoint_release?
   unlock?
   release?
+  wal_shm_release?
   Ok(value)
 }
 
@@ -797,6 +830,9 @@ fn Db::finish_cursor(self : Db, activity : StatementActivity) -> Result[Unit, Sq
     if result is Err(_) && self.catalog.txn is Some(_) {
       let _ = self.catalog.finish_txn(false)
       if sql_result(storage_result(file.storage.release_reservation())) is Ok(_) { file.reserved = false }
+      if file.wal_shm && !file.wal_reader && !file.reserved && !file.exclusive_tx && !file.exclusive_lock {
+        if sql_result(storage_result(file.storage.unlock_wal_shm())) is Ok(_) { file.wal_shm = false }
+      }
     }
     return result
   }
