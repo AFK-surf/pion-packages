@@ -65,8 +65,8 @@ ownership of each frame.
   completely replayable.
 - The raw disk format, hot-journal decoding, and `sqlite_storage` driver
   behavior are covered by differential testing against SQLite, including
-  882 crash points. Wiring the storage driver to `next_tx_journal` is
-  scheduled after Track 3C lands.
+  882 crash points. `sqlite_storage/src/write_pager.pion` now drives rollback
+  journal transitions through `sqlite_verify_core::next_tx_journal`.
 
 ## Tier 2 coverage
 
@@ -115,8 +115,72 @@ The storage driver's SQLite differential fixtures cover page and record
 encoding, WAL checksums, torn or uncommitted WAL tails, and logical database
 shrink. Crash tests exercise rollback-journal recovery. WAL checkpoint I/O,
 locking and restart are outside this proof slice. The SQL driver's execution
-and affinity tests exercise the driver separately. Integrating Tier 2's
-balancing, WAL, index selection and fast decoders remains a driver change.
+and affinity tests exercise the driver separately. `index_usable` is wired into
+the SQL planner (`packages/sqlite_sql/src/planner.pion`); integrating Tier 2's
+balancing, WAL state machine, and fast decoders remains a driver change.
+
+## Public API call-site inventory (`packages/sqlite_verify_core`)
+
+`packages/sqlite_verify_core/src/` defines **24** `pub fn` items (excluding
+`*_test.pion`). Below is their exact production wiring status across
+`packages/sqlite*`.
+
+### Directly called on production paths (10 `pub fn`)
+
+| Function | Source | Production call sites (`packages/sqlite*`) |
+| --- | --- | --- |
+| `encode_varint` | `codec.pion:20` | `packages/sqlite_storage/src/record.pion:465,472,475`; `packages/sqlite_storage/src/write_btree.pion:16,18` |
+| `read_varint` | `codec.pion:45` | `packages/sqlite_storage/src/btree.pion:63,66`; `packages/sqlite_storage/src/ptrmap.pion:71,73,120,122,185,187`; `packages/sqlite_storage/src/record.pion:21`; `packages/sqlite_storage/src/write_btree.pion:53,55`; `packages/sqlite_storage/src/write_node.pion:67,70,72,165,166` |
+| `parse_header` | `codec.pion:77` | `packages/sqlite_storage/src/journal.pion:142`; `packages/sqlite_storage/src/pager.pion:63,111`; `packages/sqlite_storage/src/write_pager.pion:98` |
+| `local_payload` | `codec.pion:113` | `packages/sqlite_storage/src/ptrmap.pion:78,127,192`; `packages/sqlite_storage/src/record.pion:383`; `packages/sqlite_storage/src/write_btree.pion:21,60`; `packages/sqlite_storage/src/write_node.pion:75` |
+| `overflow_pages` | `codec.pion:127` | `packages/sqlite_storage/src/record.pion:384`; `packages/sqlite_storage/src/write_btree.pion:61` |
+| `page_alloc` | `page.pion:11` | `packages/sqlite_storage/src/freelist.pion:55,59`; `packages/sqlite_storage/src/pager.pion:29` |
+| `compare_int_double` | `value_ord.pion:30` | `packages/sqlite_storage/src/record.pion:259,274` |
+| `compare_values` | `value_ord.pion:185` | `packages/sqlite_storage/src/record.pion:227`; `packages/sqlite_storage/src/btree.pion:371`; `packages/sqlite_sql/src/affinity.pion:1427` (wrapped by `sqlite_sql::compare_values` for SQL/extension callers) |
+| `next_tx_journal` | `journal_sm.pion:57` | `packages/sqlite_storage/src/write_pager.pion:363,378,382,427` |
+| `index_usable` | `index_usable.pion:36` | `packages/sqlite_sql/src/planner.pion:436,500,542,543` |
+
+### Standalone specification models and helpers (14 `pub fn`, not called on production hot paths)
+
+| Function | Source | Status |
+| --- | --- | --- |
+| `SqliteError::to_string` | `codec.pion:4` | Error formatting method for public error-string checks; `sqlite_storage` maps errors directly to `StorageError::Corrupt` |
+| `record_spans` | `codec.pion:158` | Called only in test (`packages/sqlite_storage/src/index_compare_test.pion:4`), not on production hot paths |
+| `read_varint_fast` | `fast_path.pion:3` | Standalone specification model (`packages/sqlite_storage/src/record.pion:17` defines a separate package-private `read_varint_fast` falling back to `sqlite_verify_core::read_varint`) |
+| `decode_small_serial_fast` | `fast_path.pion:22` | Standalone specification model |
+| `next_journal` | `journal_sm.pion:7` | Standalone specification model (production uses `next_tx_journal`) |
+| `recover_rollback_journal` | `journal_sm.pion:80` | Standalone specification model |
+| `insert_cell` | `page.pion:185` | Standalone specification model |
+| `balance_siblings` | `page.pion:223` | Standalone specification model |
+| `split_sorted_keys` | `btree_balance.pion:9` | Standalone specification model |
+| `merge_sorted_keys` | `btree_balance.pion:29` | Standalone specification model |
+| `redistribute_sorted_keys` | `btree_balance.pion:40` | Standalone specification model |
+| `wal_append_frame` | `wal_sm.pion:20` | Standalone specification model |
+| `wal_resolve_page` | `wal_sm.pion:32` | Standalone specification model |
+| `next_wal_checkpoint` | `wal_sm.pion:47` | Standalone specification model |
+
+## Theorem inventory
+
+Counts verified against the Lean 4 elaborated environment via `proofs/sqlite/run.sh`
+(0 `sorryAx`; every audited declaration depends only on
+`{propext, Classical.choice, Quot.sound}`):
+
+| Module | Explicit `theorem`/`lemma` | Public (non-`private`) | `private` |
+| --- | ---: | ---: | ---: |
+| `BtreeBalanceProofs.lean` | 7 | 3 | 4 |
+| `CodecProofs.lean` | 9 | 4 | 5 |
+| `FastPathProofs.lean` | 7 | 2 | 5 |
+| `IndexUsableProofs.lean` | 10 | 1 | 9 |
+| `JournalProofs.lean` | 8 | 6 | 2 |
+| `PageProofs.lean` | 77 | 12 | 65 |
+| `ProofSupport.lean` | 13 | 13 | 0 |
+| `ValueOrdProofs.lean` | 45 | 7 | 38 |
+| `VarintProofs.lean` | 29 | 1 | 28 |
+| `WalProofs.lean` | 19 | 10 | 9 |
+| **Total** | **224** | **59** | **165** |
+
+- Explicit public (non-`private`) `theorem`/`lemma` count: **59** (**46** across the 9 proof modules + **13** shared lemmas in `ProofSupport.lean`).
+- Total declarations audited by `AxiomAudit.lean`: **91** (**59** explicit public `theorem`/`lemma` declarations + **32** Lean-generated `Prop`-field projections on `SlottedInput` and `SlottedInsertPost`).
 
 ## M0 slot move probes
 
