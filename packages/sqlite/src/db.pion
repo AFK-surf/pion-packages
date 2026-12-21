@@ -127,6 +127,7 @@ pub struct Db {
   priv close_file : Option[() -> Result[Unit, SqliteError]]
   priv codec : Option[EncryptedStorage]
   priv file : Option[FileConnection]
+  priv filename : String
   priv mut readonly : Bool
   priv mut busy_timeout_ms : Int
   priv mut temp_store : Int64
@@ -187,13 +188,13 @@ fn open_file_retry(world : World, path : String, timeout_ms : Int) -> Result[sql
   }
 }
 
-fn Db::from_storage(storage : dyn sqlite_storage::WalStorage, close_file : Option[() -> Result[Unit, SqliteError]], codec : Option[EncryptedStorage], in_memory : Bool, busy_timeout_ms : Int) -> Result[Db, SqliteError] {
+fn Db::from_storage(storage : dyn sqlite_storage::WalStorage, close_file : Option[() -> Result[Unit, SqliteError]], codec : Option[EncryptedStorage], in_memory : Bool, busy_timeout_ms : Int, filename : String = "") -> Result[Db, SqliteError] {
   let transform = match codec {
     Some(encrypted) => Some(encrypted as dyn sqlite_storage::PageCodec)
     None => None
   }
   match sql_result(StorageCatalog::open(storage, transform, in_memory)) {
-    Ok(catalog) => Ok(Db::{ catalog, close_file, codec, file: None, readonly: false, busy_timeout_ms, temp_store: 0L, active_readers: 0, read_tx: false, pending_writes: 0, write_generation: 0L, closed: false })
+    Ok(catalog) => Ok(Db::{ catalog, close_file, codec, file: None, filename, readonly: false, busy_timeout_ms: normalize_timeout(busy_timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, pending_writes: 0, write_generation: 0L, closed: false })
     Err(error) => {
       if codec is Some(encrypted) { encrypted.erase() }
       if close_file is Some(close) { let _ = close() }
@@ -213,8 +214,8 @@ pub fn Db::open_with_flags(world : World, path : String, flags : Int, busy_timeo
   if !readonly && access != OPEN_READWRITE && access != (OPEN_READWRITE | OPEN_CREATE) {
     return Err(sqlite_error(SQLITE_MISUSE, "bad parameter or other API misuse"))
   }
-  if path == ":memory:" {
-    let db = Db::open_in_memory(busy_timeout_ms=busy_timeout_ms)?
+  if path == ":memory:" || path == "" {
+    let db = open_private_db(path == ":memory:", busy_timeout_ms)?
     db.readonly = readonly
     return Ok(db)
   }
@@ -253,15 +254,19 @@ fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, tim
   sql_result(storage_result(storage.unlock_main()))?
   Ok(Db::{
     catalog, close_file: Some(fn() { sql_result(storage_result(file.close())) }), codec: None,
-    file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, wal_reader: false }), readonly,
-    busy_timeout_ms: timeout_ms, temp_store: 0L, active_readers: 0, read_tx: false, pending_writes: 0, write_generation: 0L, closed: false,
+    file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, wal_reader: false }),
+    filename: file.filename(), readonly, busy_timeout_ms: normalize_timeout(timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, pending_writes: 0, write_generation: 0L, closed: false,
   })
 }
 
 pub fn Db::open_in_memory(busy_timeout_ms : Int = 5000) -> Result[Db, SqliteError] {
+  open_private_db(true, busy_timeout_ms)
+}
+
+fn open_private_db(in_memory : Bool, busy_timeout_ms : Int) -> Result[Db, SqliteError] {
   let empty = ImmBytes::from_string("")
   let memory = sqlite_storage::MemoryStorage::new(empty, empty)
-  Db::from_storage(memory as dyn sqlite_storage::WalStorage, None, None, true, busy_timeout_ms)
+  Db::from_storage(memory as dyn sqlite_storage::WalStorage, None, None, in_memory, busy_timeout_ms)
 }
 
 pub fn Db::open_opfs(
@@ -485,11 +490,67 @@ fn returns_rows(stmt : sqlite_sql::Stmt) -> Bool {
   }
 }
 
+fn conditional_schema_edit(stmt : sqlite_sql::Stmt) -> Option[(String, String, Bool)] {
+  match stmt {
+    CreateTable(table) if table.if_not_exists => Some((table.name, "table", true))
+    CreateView(view) if view.if_not_exists => Some((view.name, "view", true))
+    CreateIndex(index) if index.if_not_exists => Some((index.name, "index", true))
+    DropTable(name, true) => Some((name, "table", false))
+    DropView(name, true) => Some((name, "view", false))
+    DropIndex(name, true) => Some((name, "index", false))
+    _ => None
+  }
+}
+
+fn Db::conditional_schema_noop(self : Db, name : String, kind : String, creates : Bool) -> Result[Bool, SqliteError] {
+  let catalog = self.catalog
+  let existing = match catalog.find_object(name) {
+    Some(entry) => entry.schema.obj_type
+    None => if catalog.get_table(name) is Some(_) || has_virtual_definition(catalog.disk_virtual_tables, name) { "table" } else { "" }
+  }
+  if creates {
+    if sqlite_sql::ascii_lower_string(name).starts_with("sqlite_") { return Ok(false) }
+    return Ok(if kind == "index" { existing == "index" } else { existing == "table" || existing == "view" })
+  }
+  if kind == "table" && existing == "view" {
+    return Err(sqlite_error(SQLITE_ERROR, "use DROP VIEW to delete view " + name))
+  }
+  if kind == "view" && existing == "table" {
+    return Err(sqlite_error(SQLITE_ERROR, "use DROP TABLE to delete table " + name))
+  }
+  Ok(existing != kind)
+}
+
 fn Db::run(
   self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::QueryParams,
   activity : Option[StatementActivity] = None,
 ) -> Result[sqlite_sql::ExecResult, SqliteError] {
   self.require_open()?
+  if conditional_schema_edit(stmt) is Some((name, kind, creates)) {
+    let no_op = match self.file {
+      Some(file) => self.with_file_view(file, false, false, false, fn() {
+        let no_op = self.conditional_schema_noop(name, kind, creates)?
+        if no_op && self.catalog.in_transaction() {
+          self.pin_read(file)?
+          self.read_tx = true
+        }
+        Ok(no_op)
+      })
+      None => self.conditional_schema_noop(name, kind, creates)
+    }?
+    if no_op { return Ok(sqlite_sql::ExecResult::empty(self.catalog.changed, self.catalog.last_rowid)) }
+  }
+  if self.pending_writes > 0 {
+    if stmt is Savepoint(_) {
+      return Err(sqlite_error(SQLITE_BUSY, "cannot open savepoint - SQL statements in progress"))
+    }
+    if stmt is Release(_) {
+      return Err(sqlite_error(SQLITE_BUSY, "cannot release savepoint - SQL statements in progress"))
+    }
+    if stmt is CommitTx {
+      return Err(sqlite_error(SQLITE_BUSY, "cannot commit transaction - SQL statements in progress"))
+    }
+  }
   if stmt is DropTable(name, _) && (self.active_readers > 0 || self.pending_writes > 0) &&
   (self.catalog.get_table(name) is Some(_) || self.catalog.virtual_tables.get(sqlite_sql::ascii_lower_string(name)) is Some(_)) {
     return Err(sqlite_error(SQLITE_LOCKED, "database table is locked"))
@@ -505,7 +566,6 @@ fn Db::run(
   let journal_mode = stmt is Pragma(name, Some(_)) && sqlite_sql::ascii_eq_ignore_case(name, "journal_mode")
   if self.readonly && writes && !journal_mode { return Err(readonly_error()) }
   let commits = stmt is CommitTx || (stmt is Release(name) && self.catalog.would_release_end_tx(name) is Ok(true))
-  if commits && self.pending_writes > 0 { return Err(sqlite_error(SQLITE_BUSY, "cannot commit transaction - SQL statements in progress")) }
   guard self.file is Some(file) else { return self.run_unlocked(stmt, params, activity) }
   let use_writer = writes && !self.readonly
   let staged = self.pending_writes > 0 || (activity is Some(_) && returns_rows(stmt))
@@ -530,7 +590,7 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
   if self.readonly && stmt is Pragma(name, Some(arg)) && sqlite_sql::ascii_eq_ignore_case(name, "journal_mode") {
     if pragma_argument(Some(arg)) is Some(expr) {
       let mode = pragma_text_arg(expr)
-      if !catalog.in_memory && (mode == "wal") != (catalog.journal_mode == "wal") &&
+      if self.filename != "" && (mode == "wal") != (catalog.journal_mode == "wal") &&
       (mode == "wal" || mode == "delete" || mode == "truncate" || mode == "persist" || mode == "memory" || mode == "off") {
         return Err(readonly_error())
       }
@@ -560,22 +620,19 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
     self.write_generation = self.write_generation + 1L
     self.pending_writes = 0
   }
-  if result is Ok(rows) {
-    if activity is Some(state) && returns_rows(stmt) && rows.rows.length() > 0 {
-      state.kind = ReturningCursor(self.write_generation)
-      self.pending_writes = self.pending_writes + 1
-    }
-    if catalog.read_pages && (stmt is Select(_) || stmt is Pragma(_, _)) {
-      let keep_tx = catalog.in_transaction()
-      let keep_cursor = activity is Some(_) && rows.rows.length() > 0
-      if keep_tx || keep_cursor {
-        if self.file is Some(file) { self.pin_read(file)? }
-        if keep_tx { self.read_tx = true }
-        if keep_cursor && activity is Some(state) {
-          state.kind = ReadingCursor
-          self.active_readers = self.active_readers + 1
-        }
-      }
+  let returning = result is Ok(rows) && rows.rows.length() > 0 && activity is Some(_) && returns_rows(stmt)
+  let reads_schema_or_data = catalog.read_pages && (stmt is Select(_) || stmt is Pragma(_, _))
+  let reader_row = result is Ok(rows) && rows.rows.length() > 0 && activity is Some(_) && reads_schema_or_data
+  let takes_transaction_snapshot =
+  (reads_schema_or_data && catalog.in_transaction()) ||
+  (result is Ok(_) && stmt is BeginTx(mode) && (self.active_readers > 0 || (self.readonly && !(mode is Deferred))))
+  if takes_transaction_snapshot || reader_row || returning {
+    if self.file is Some(file) { self.pin_read(file)? }
+    if takes_transaction_snapshot { self.read_tx = true }
+    if activity is Some(state) && (reader_row || returning) {
+      state.kind = if returning { ReturningCursor(self.write_generation) } else { ReadingCursor }
+      self.active_readers = self.active_readers + 1
+      if returning { self.pending_writes = self.pending_writes + 1 }
     }
   }
   if !catalog.in_transaction() {
@@ -600,27 +657,23 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
 fn Db::finish_cursor(self : Db, activity : StatementActivity) -> Result[Unit, SqliteError] {
   let kind = activity.kind
   activity.kind = IdleCursor
-  if self.closed { return Ok(()) }
-  match kind {
-    IdleCursor => Ok(())
-    ReadingCursor => {
-      self.active_readers = self.active_readers - 1
-      if self.file is Some(file) { self.release_read_locks(file) } else { Ok(()) }
-    }
-    ReturningCursor(generation) => {
-      if generation != self.write_generation { return Ok(()) }
-      self.pending_writes = self.pending_writes - 1
-      if self.pending_writes > 0 || self.catalog.in_transaction() { return Ok(()) }
-      if self.file is Some(file) {
-        let result = self.with_file_view(file, true, true, false, fn() { sql_result(self.catalog.finish_txn(true)) })
-        if result is Err(_) && self.catalog.txn is Some(_) {
-          let _ = self.catalog.finish_txn(false)
-          if sql_result(storage_result(file.storage.release_reservation())) is Ok(_) { file.reserved = false }
-        }
-        result
-      } else { sql_result(self.catalog.finish_txn(true)) }
-    }
+  if self.closed || kind is IdleCursor { return Ok(()) }
+  self.active_readers = self.active_readers - 1
+  let mut commit = false
+  if kind is ReturningCursor(generation) && generation == self.write_generation {
+    self.pending_writes = self.pending_writes - 1
+    commit = self.pending_writes == 0 && !self.catalog.in_transaction()
   }
+  if self.file is Some(file) {
+    if !commit { return self.release_read_locks(file) }
+    let result = self.with_file_view(file, true, true, false, fn() { sql_result(self.catalog.finish_txn(true)) })
+    if result is Err(_) && self.catalog.txn is Some(_) {
+      let _ = self.catalog.finish_txn(false)
+      if sql_result(storage_result(file.storage.release_reservation())) is Ok(_) { file.reserved = false }
+    }
+    return result
+  }
+  if commit { sql_result(self.catalog.finish_txn(true)) } else { Ok(()) }
 }
 
 pub fn Db::exec(self : Db, sql : String) -> Result[Unit, SqliteError] {
@@ -648,6 +701,18 @@ pub fn Db::total_changes(self : Db) -> Result[Int64, SqliteError] {
 pub fn Db::last_insert_rowid(self : Db) -> Result[Int64, SqliteError] {
   self.require_open()?
   Ok(self.catalog.last_rowid)
+}
+
+fn normalize_timeout(ms : Int) -> Int { if ms > 0 { ms } else { 0 } }
+
+pub fn Db::set_busy_timeout(self : Db, ms : Int) -> Result[Unit, SqliteError] {
+  self.require_open()?
+  self.busy_timeout_ms = normalize_timeout(ms)
+  Ok(())
+}
+
+pub fn Db::db_filename(self : Db, db_name : String = "main") -> String {
+  if self.closed || !sqlite_sql::ascii_eq_ignore_case(db_name, "main") { "" } else { self.filename }
 }
 
 pub fn Db::autocommit(self : Db) -> Result[Bool, SqliteError] {

@@ -6,8 +6,9 @@ The public interface includes prepared statements, transaction helpers,
 connection PRAGMAs, and per-connection extension registration.
 
 Open a native file with `Db::open(world, path)`, a memory database with
-`Db::open_in_memory()`, or an OPFS database with `Db::open_opfs`. Use
-`Db::open_with_flags` with `OPEN_READONLY` for an existing observer file,
+`Db::open_in_memory()`, or an OPFS database with `Db::open_opfs`.
+An empty path opens private temporary storage that supports WAL and is
+discarded on close. Use `Db::open_with_flags` with `OPEN_READONLY` for an existing observer file,
 or `OPEN_READWRITE | OPEN_CREATE` to create a file. Each connection has
 one owner. `OPEN_FULLMUTEX` is accepted for flag compatibility and the
 connection still belongs to that owner. OPFS handle lifetimes belong to
@@ -21,6 +22,8 @@ their committed snapshot. The persistent `-pion-lock` file coordinates
 write reservations. In WAL mode, `-pion-readers` prevents checkpoints
 from changing main-file pages or recycling frames while a reader holds
 an older snapshot.
+Close all connections before removing or copying a database. Include both
+`<db>-pion-lock` and `<db>-pion-readers` in the corresponding file operation.
 Keep C SQLite connections closed while Pion owns the database. Encrypted
 files and OPFS retain exclusive ownership. `Db::exec` runs complete SQL
 statements in order and stops at the first error.
@@ -31,6 +34,9 @@ WAL starts a passive checkpoint at 1000 frames by default. Use
 zero to disable automatic checkpointing. The connection records and reports
 the `synchronous` setting. Commits use the storage layer's durability fences. The SQL
 grammar and expression support follow the pinned `sqlite_sql` package.
+
+The supported PRAGMA table-valued functions are `pragma_table_info` and
+`pragma_foreign_key_check`.
 
 Connections register JSON5/JSONB functions and the `json_each` and
 `json_tree` table-valued functions. SQL expressions preserve the JSON
