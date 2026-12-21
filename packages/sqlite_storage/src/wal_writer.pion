@@ -29,6 +29,8 @@ struct WalReadMark {
 struct WalIndex {
   frames : Array[WalFrame]
   latest : Map[UInt, Int]
+  mut offsets : Map[UInt, Int64]
+  mut offsets_shared : Bool
   readers : Map[Int64, WalReadMark]
   mut next_reader : Int64
   mut backfilled : Int
@@ -51,6 +53,11 @@ pub struct WalWriter {
   mut changing : Bool
   mut failed : Bool
   mut closed : Bool
+  mut page_cache : FixedArray[Option[(UInt, Bytes)]]
+  mut page_cache_shared : Bool
+  mut covered_main_len : Int64
+  mut covered_frame_count : Int
+  mut covered_complete : Int64
 }
 
 pub struct WalSnapshot {
@@ -108,13 +115,17 @@ fn open_claimed_wal(storage : dyn WalStorage, page_size : Int, codec : Option[dy
       return Err(error)
     }
   }
+  let latest = last_frames(scan.frames, size)
   let index = WalIndex::{
-    frames: scan.frames, latest: last_frames(scan.frames, size), readers: Map::new(), next_reader: 0L, backfilled: 0,
+    frames: scan.frames, latest, offsets: wal_offsets(latest, size), offsets_shared: false, readers: Map::new(), next_reader: 0L, backfilled: 0,
   }
+  let cache_slots = if codec is None { 1048576 / size } else { 0 }
   let writer = WalWriter::{
     storage, main, reader, index, page_size: size, codec, default_encoding: encoding, stamp, has_header: scan.header is Some(_),
     discard_tail: wal_length > wal_frame_offset(scan.frames.length(), size) || (scan.header is None && wal_length != 0L),
     active: false, changing: false, failed: false, closed: false,
+    page_cache: FixedArray::make(cache_slots, None), page_cache_shared: false,
+    covered_main_len: -1L, covered_frame_count: -1, covered_complete: 0L,
   }
   let _ = wal_pager(writer, scan.frames.length() != 0, None)?
   Ok(writer)
@@ -134,9 +145,33 @@ fn wal_pager(writer : WalWriter, use_wal : Bool, lease : Option[WalReadMark]) ->
   let length = writer.main.file_len()?
   let main = read_main_header(writer.reader, writer.codec)
   let count = if use_wal { frames[frames.length() - 1].db_size } else { 0U }
-  let offsets = if use_wal { wal_offsets(writer.index.latest, size) } else { Map::new() }
+  let offsets = if use_wal {
+    writer.index.offsets_shared = true
+    writer.index.offsets
+  } else {
+    Map::new()
+  }
+  let verified_complete = if use_wal {
+    if writer.covered_main_len == length && writer.covered_frame_count == frames.length() {
+      Some(writer.covered_complete)
+    } else {
+      let c = covered_main_pages(length, size, count, offsets)?
+      writer.covered_main_len = length
+      writer.covered_frame_count = frames.length()
+      writer.covered_complete = c
+      Some(c)
+    }
+  } else {
+    None
+  }
+  let shared_cache = if writer.page_cache.length() > 0 {
+    if lease is Some(_) { writer.page_cache_shared = true }
+    Some(writer.page_cache)
+  } else {
+    None
+  }
   let header = if writer.has_header { Some(writer.stamp) } else { None }
-  build_pager(writer.reader, main, length, size, count, offsets, committed_wal_end(header, frames), lease, writer.codec)
+  build_pager(writer.reader, main, length, size, count, offsets, committed_wal_end(header, frames), lease, writer.codec, shared_cache=shared_cache, verified_complete=verified_complete)
 }
 
 pub fn WalWriter::frame_count(self : WalWriter) -> Int { self.index.frames.length() }
@@ -166,7 +201,7 @@ fn WalWriter::begin_internal(self : WalWriter, allow_auto_vacuum : Bool) -> Resu
   require_wal_available(self)?
   if self.active { return Err(Io("SQLite storage is busy")) }
   let base = wal_pager(self, self.index.frames.length() != 0, None)?
-  let page_one = base.read_page(1U)?
+  let page_one = base.read_btree_page(1U)?
   let _ = allow_auto_vacuum
   if page_one[18].to_int() != 2 || page_one[19].to_int() != 2 {
     return Err(Io("SQLite WAL writes require WAL mode"))
@@ -334,10 +369,27 @@ fn append_wal(writer : WalWriter, tx : WriteTxn, pages : Array[UInt], preserve_f
   }
   if sync_mode is Full || sync_mode is Extra { writer.storage.wal_sync()? }
   // Publish the complete commit to readers after the configured sync.
+  if index.offsets_shared && index.readers.keys().length() > 0 {
+    index.offsets = wal_offsets(index.latest, size)
+    index.offsets_shared = false
+  }
+  if writer.page_cache_shared && index.readers.keys().length() > 0 {
+    writer.page_cache = FixedArray::make(if writer.codec is None { 1048576 / size } else { 0 }, None)
+    writer.page_cache_shared = false
+  }
+  let cache_cap = writer.page_cache.length()
   for i, frame in pending {
     index.frames.push(frame)
     index.latest.set(frame.page, start + i)
+    index.offsets.set(frame.page, wal_payload_offset(start + i, size))
+    if cache_cap > 0 {
+      if tx.dirty.get(frame.page) is Some(payload) {
+        let slot = (frame.page & (cache_cap - 1).to_uint()).to_int()
+        writer.page_cache[slot] = Some((frame.page, payload))
+      }
+    }
   }
+  writer.covered_frame_count = -1
   writer.has_header = true
   writer.discard_tail = false
   Ok(())
@@ -412,6 +464,15 @@ fn reset_wal(writer : WalWriter, truncate : Bool, sync_mode : WalSyncMode) -> Re
   let index = writer.index
   index.frames.truncate(0)
   index.latest.clear()
+  if index.offsets_shared && index.readers.keys().length() > 0 {
+    index.offsets = Map::new()
+    index.offsets_shared = false
+  } else {
+    index.offsets.clear()
+  }
+  writer.page_cache = FixedArray::make(if writer.codec is None { 1048576 / writer.page_size } else { 0 }, None)
+  writer.page_cache_shared = false
+  writer.covered_frame_count = -1
   index.backfilled = 0
   for id in index.readers.keys() {
     if index.readers.get(id) is Some(mark) { mark.frame = 0 }
