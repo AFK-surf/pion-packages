@@ -1,0 +1,2187 @@
+///| Pure `#no_io` SQLite 3.55.0 `ALTER TABLE` (RENAME TABLE, RENAME COLUMN, ADD COLUMN, DROP COLUMN),
+///| `ANALYZE` (`sqlite_stat1` collection), and `VACUUM` logic.
+
+import "sqlite_verify_core"
+
+fn expr_references_col(expr : Expr, col_name : String) -> Bool {
+  match expr {
+    Column(_, cn) => ascii_eq_ignore_case(cn, col_name)
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) =>
+    expr_references_col(e, col_name)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) =>
+    expr_references_col(a, col_name) || expr_references_col(b, col_name)
+    Between(a, b, c, _) =>
+    expr_references_col(a, col_name) || expr_references_col(b, col_name) || expr_references_col(c, col_name)
+    Like(a, b, esc, _) =>
+    expr_references_col(a, col_name) || expr_references_col(b, col_name) ||
+    match esc { Some(ee) => expr_references_col(ee, col_name); None => false }
+    InList(e, items, _) => {
+      if expr_references_col(e, col_name) { return true }
+      for it in items { if expr_references_col(it, col_name) { return true } }
+      false
+    }
+    Call(_, _, args, _) | WindowCall(_, _, args, _, _, _) => {
+      for a in args { if expr_references_col(a, col_name) { return true } }
+      false
+    }
+    Case(base_opt, branches, else_opt) => {
+      match base_opt { Some(b) => if expr_references_col(b, col_name) { return true }; None => () }
+      for br in branches {
+        if expr_references_col(br.0, col_name) || expr_references_col(br.1, col_name) { return true }
+      }
+      match else_opt { Some(e) => expr_references_col(e, col_name); None => false }
+    }
+    _ => false
+  }
+}
+
+fn rename_col_in_expr(expr : Expr, old_col : String, new_col : String) -> Expr {
+  match expr {
+    Column(tbl, cn) =>
+    if ascii_eq_ignore_case(cn, old_col) { Column(tbl, new_col) } else { expr }
+    Unary(op, e) => Unary(op, rename_col_in_expr(e, old_col, new_col))
+    Binary(op, a, b) => Binary(op, rename_col_in_expr(a, old_col, new_col), rename_col_in_expr(b, old_col, new_col))
+    IsNull(e, neg) => IsNull(rename_col_in_expr(e, old_col, new_col), neg)
+    IsBool(e, wt, neg) => IsBool(rename_col_in_expr(e, old_col, new_col), wt, neg)
+    Between(a, b, c, neg) => Between(
+      rename_col_in_expr(a, old_col, new_col),
+      rename_col_in_expr(b, old_col, new_col),
+      rename_col_in_expr(c, old_col, new_col),
+      neg,
+    )
+    InList(e, items, neg) => {
+      let nitems : Array[Expr] = []
+      for it in items { nitems.push(rename_col_in_expr(it, old_col, new_col)) }
+      InList(rename_col_in_expr(e, old_col, new_col), nitems, neg)
+    }
+    Like(a, b, esc, neg) => Like(
+      rename_col_in_expr(a, old_col, new_col),
+      rename_col_in_expr(b, old_col, new_col),
+      match esc { Some(ee) => Some(rename_col_in_expr(ee, old_col, new_col)); None => None },
+      neg,
+    )
+    Glob(a, b, neg) => Glob(rename_col_in_expr(a, old_col, new_col), rename_col_in_expr(b, old_col, new_col), neg)
+    Match(a, b, neg) => Match(rename_col_in_expr(a, old_col, new_col), rename_col_in_expr(b, old_col, new_col), neg)
+    Case(base_opt, branches, else_opt) => {
+      let nb = match base_opt { Some(b) => Some(rename_col_in_expr(b, old_col, new_col)); None => None }
+      let nbrs : Array[(Expr, Expr)] = []
+      for br in branches {
+        nbrs.push((rename_col_in_expr(br.0, old_col, new_col), rename_col_in_expr(br.1, old_col, new_col)))
+      }
+      let ne = match else_opt { Some(e) => Some(rename_col_in_expr(e, old_col, new_col)); None => None }
+      Case(nb, nbrs, ne)
+    }
+    Cast(e, tn) => Cast(rename_col_in_expr(e, old_col, new_col), tn)
+    Collate(e, cn) => Collate(rename_col_in_expr(e, old_col, new_col), cn)
+    Call(name, dist, args, is_star) => {
+      let nargs : Array[Expr] = []
+      for a in args { nargs.push(rename_col_in_expr(a, old_col, new_col)) }
+      Call(name, dist, nargs, is_star)
+    }
+    _ => expr
+  }
+}
+
+fn select_references_col_on_table(sel : SelectStmt, table_name : String, col_name : String) -> Bool {
+  let has_tbl = select_references_table(sel, table_name)
+  if !has_tbl { return false }
+  for item in sel.columns {
+    match item {
+      Expr(e, _, _) => if expr_references_col(e, col_name) { return true }
+      _ => ()
+    }
+  }
+  match sel.where_clause { Some(w) => if expr_references_col(w, col_name) { return true }; None => () }
+  for g in sel.group_by { if expr_references_col(g, col_name) { return true } }
+  match sel.having { Some(h) => if expr_references_col(h, col_name) { return true }; None => () }
+  for ob in sel.order_by { if expr_references_col(ob.expr, col_name) { return true } }
+  false
+}
+
+fn hook_update_table_schema[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  ext : CatalogExtHooks,
+  old_name : String,
+  new_schema : TableSchema,
+  new_rows : Option[Array[Row]],
+) -> Result[Unit, SqlError] {
+  match ext.update_table_schema {
+    Some(f) => f(old_name, new_schema, new_rows)
+    None => default_update_table_schema(catalog, old_name, new_schema, new_rows)
+  }
+}
+
+fn hook_replace_index[C : WriteCatalog](
+  catalog : C,
+  ext : CatalogExtHooks,
+  old_name : String,
+  idx : IndexMeta,
+) -> Result[Unit, SqlError] {
+  match ext.replace_index {
+    Some(f) => f(old_name, idx)
+    None => {
+      catalog.drop_index(old_name)?
+      catalog.create_index(idx)
+    }
+  }
+}
+
+fn hook_replace_trigger[C : WriteCatalog](
+  catalog : C,
+  ext : CatalogExtHooks,
+  old_name : String,
+  trig : TriggerSchema,
+) -> Result[Unit, SqlError] {
+  match ext.replace_trigger {
+    Some(f) => f(old_name, trig)
+    None => {
+      catalog.drop_trigger(old_name)?
+      catalog.create_trigger(trig)
+    }
+  }
+}
+
+fn exec_alter_table[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  table_name : String,
+  action : AlterTableAction,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+) -> Result[ExecResult, SqlError] {
+  if ext_is_vtab(ext, table_name) { return Err(Runtime("virtual tables may not be altered")) }
+  let sp = "__sqlite_sql_alter_sp"
+  catalog.savepoint(sp)?
+  match exec_alter_table_inner(catalog, table_name, action, params, ext) {
+    Ok(res) => {
+      catalog.release_savepoint(sp)?
+      Ok(res)
+    }
+    Err(e) => {
+      catalog.rollback_to_savepoint(sp)?
+      catalog.release_savepoint(sp)?
+      Err(e)
+    }
+  }
+}
+
+///| Fail-closed guardrail for `ALTER TABLE RENAME TABLE / RENAME COLUMN`:
+///| lexically scans every view and trigger in the schema (including `main.<old>`,
+///| `INSTEAD OF` view triggers, multi-line bodies, and subqueries). If any view
+///| or trigger references `target_ident` (or is attached to `target_table_opt`),
+///| refuse cleanly and roll back rather than risking corrupt text rewriting.
+fn check_no_view_or_trigger_refs_ident[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  target_ident : String,
+  target_table_opt : Option[String],
+  action_desc : String,
+) -> Result[Unit, SqlError] {
+  for so in catalog.list_schema_objects() {
+    if so.obj_type == "view" {
+      let vsql =
+      match so.sql {
+        Some(s) => s
+        None =>
+        match catalog.get_view(so.name) {
+          Some(vw) => vw.sql
+          None => ""
+        }
+      }
+      if sql_contains_ident(vsql, target_ident) {
+        return Err(Runtime("cannot " + action_desc + ": referenced by view " + so.name + " (view/trigger rewrite disabled)"))
+      }
+      for tr in catalog.list_triggers(so.name) {
+        if sql_contains_ident(tr.sql, target_ident) {
+          return Err(Runtime("cannot " + action_desc + ": referenced by trigger " + tr.name + " (view/trigger rewrite disabled)"))
+        }
+      }
+    } else if so.obj_type == "trigger" {
+      match target_table_opt {
+        Some(tt) =>
+        if ascii_eq_ignore_case(so.tbl_name, tt) {
+          return Err(Runtime("cannot " + action_desc + ": referenced by trigger " + so.name + " (view/trigger rewrite disabled)"))
+        }
+        None => ()
+      }
+      match so.sql {
+        Some(s) =>
+        if sql_contains_ident(s, target_ident) {
+          return Err(Runtime("cannot " + action_desc + ": referenced by trigger " + so.name + " (view/trigger rewrite disabled)"))
+        }
+        None => ()
+      }
+    }
+  }
+  for tbl in catalog.list_tables() {
+    for tr in catalog.list_triggers(tbl.name) {
+      match target_table_opt {
+        Some(tt) =>
+        if ascii_eq_ignore_case(tr.table_name, tt) || ascii_eq_ignore_case(tbl.name, tt) {
+          return Err(Runtime("cannot " + action_desc + ": referenced by trigger " + tr.name + " (view/trigger rewrite disabled)"))
+        }
+        None => ()
+      }
+      if sql_contains_ident(tr.sql, target_ident) {
+        return Err(Runtime("cannot " + action_desc + ": referenced by trigger " + tr.name + " (view/trigger rewrite disabled)"))
+      }
+    }
+  }
+  Ok(())
+}
+
+fn exec_alter_table_inner[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  table_name : String,
+  action : AlterTableAction,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+) -> Result[ExecResult, SqlError] {
+  if has_reserved_sqlite_prefix(table_name) {
+    return Err(Runtime("table " + table_name + " may not be altered"))
+  }
+  let schema =
+  match catalog.get_table(table_name) {
+    Some(s) => s
+    None => return Err(Bind("no such table: " + table_name))
+  }
+  match action {
+    AlterRenameTable(new_name) => {
+      if has_reserved_sqlite_prefix(new_name) {
+        return Err(Runtime("object name reserved for internal use: " + new_name))
+      }
+      if !ascii_eq_ignore_case(table_name, new_name) {
+        if catalog.get_table(new_name) is Some(_) || catalog.get_view(new_name) is Some(_) || catalog.get_index(new_name) is Some(_) {
+          return Err(Runtime("there is already another table or index with this name: " + new_name))
+        }
+      }
+      // Fail-closed if any view or trigger references the old table name.
+      check_no_view_or_trigger_refs_ident(catalog, table_name, Some(table_name), "rename table \"" + table_name + "\"")?
+      let new_sql = sql_rewrite_table_name(schema.sql, table_name, new_name)
+      let reparsed_tbl = parse_table_schema(new_sql)?
+      if !ascii_eq_ignore_case(reparsed_tbl.name, new_name) {
+        return Err(Runtime("error in table " + table_name + " after rename"))
+      }
+      let new_self_fks : Array[ForeignKeyDef] = []
+      for fk in schema.foreign_keys {
+        new_self_fks.push(ForeignKeyDef::{
+          columns: fk.columns,
+          ref_table: if ascii_eq_ignore_case(fk.ref_table, table_name) { new_name } else { fk.ref_table },
+          ref_columns: fk.ref_columns,
+          on_delete: fk.on_delete,
+          on_update: fk.on_update,
+          deferrable_deferred: fk.deferrable_deferred,
+        })
+      }
+      if reparsed_tbl.foreign_keys.length() != new_self_fks.length() {
+        return Err(Runtime("error in table " + table_name + " foreign key after rename"))
+      }
+      let mut sfi = 0
+      while sfi < new_self_fks.length() {
+        if !ascii_eq_ignore_case(reparsed_tbl.foreign_keys[sfi].ref_table, new_self_fks[sfi].ref_table) {
+          return Err(Runtime("error in table " + table_name + " foreign key after rename"))
+        }
+        sfi = sfi + 1
+      }
+      let new_schema = TableSchema::{
+        name: new_name,
+        schema_name: schema.schema_name,
+        temp: schema.temp,
+        if_not_exists: schema.if_not_exists,
+        columns: schema.columns,
+        primary_key_columns: schema.primary_key_columns,
+        pk_collations: schema.pk_collations,
+        pk_conflict: schema.pk_conflict,
+        unique_constraints: schema.unique_constraints,
+        unique_collations: schema.unique_collations,
+        unique_conflicts: schema.unique_conflicts,
+        check_constraints: schema.check_constraints,
+        foreign_keys: new_self_fks,
+        without_rowid: schema.without_rowid,
+        strict: schema.strict,
+        rowid_alias_col: schema.rowid_alias_col,
+        sql: new_sql,
+      }
+      // Capture existing explicit user indexes BEFORE update_table_schema moves/renames the table.
+      let old_indexes = catalog.list_indexes(table_name)
+      hook_update_table_schema(catalog, ext, table_name, new_schema, None)?
+      // Update explicit user indexes on this table (both metadata and SQL), skipping autoindexes.
+      for ix in old_indexes {
+        if ix.origin != "c" { continue }
+        let nsql = if ix.sql.length() > 0 { sql_rewrite_index_table(ix.sql, table_name, "\"" + new_name + "\"") } else { ix.sql }
+        if nsql.length() > 0 {
+          match parse_stmt(nsql) {
+            Ok(CreateIndex(ci)) =>
+            if !ascii_eq_ignore_case(ci.table_name, new_name) {
+              return Err(Runtime("error in index " + ix.name + " after rename"))
+            }
+            _ => return Err(Runtime("error in index " + ix.name + " after rename"))
+          }
+        }
+        let nix = IndexMeta::{
+          name: ix.name,
+          table_name: new_name,
+          unique: ix.unique,
+          columns: ix.columns,
+          where_clause: ix.where_clause,
+          sql: nsql,
+          origin: ix.origin,
+        }
+        hook_replace_index(catalog, ext, ix.name, nix)?
+      }
+      // Update foreign keys on other tables referencing this table.
+      for other in catalog.list_tables() {
+        let mut changed = false
+        let nfks : Array[ForeignKeyDef] = []
+        for fk in other.foreign_keys {
+          if ascii_eq_ignore_case(fk.ref_table, table_name) {
+            changed = true
+            nfks.push(ForeignKeyDef::{
+              columns: fk.columns,
+              ref_table: new_name,
+              ref_columns: fk.ref_columns,
+              on_delete: fk.on_delete,
+              on_update: fk.on_update,
+              deferrable_deferred: fk.deferrable_deferred,
+            })
+          } else {
+            nfks.push(fk)
+          }
+        }
+        if changed {
+          let updated_other_sql = sql_rewrite_references_table(other.sql, table_name, "\"" + new_name + "\"")
+          let reparsed_other = parse_table_schema(updated_other_sql)?
+          let mut fk_recheck_ok = reparsed_other.foreign_keys.length() == nfks.length()
+          if fk_recheck_ok {
+            let mut fi = 0
+            while fi < nfks.length() {
+              if !ascii_eq_ignore_case(reparsed_other.foreign_keys[fi].ref_table, nfks[fi].ref_table) {
+                fk_recheck_ok = false
+                break
+              }
+              fi = fi + 1
+            }
+          }
+          if !fk_recheck_ok {
+            return Err(Runtime("error in table " + other.name + " foreign key after rename"))
+          }
+          let updated_other = TableSchema::{
+            name: other.name,
+            schema_name: other.schema_name,
+            temp: other.temp,
+            if_not_exists: other.if_not_exists,
+            columns: other.columns,
+            primary_key_columns: other.primary_key_columns,
+            pk_collations: other.pk_collations,
+            pk_conflict: other.pk_conflict,
+            unique_constraints: other.unique_constraints,
+            unique_collations: other.unique_collations,
+            unique_conflicts: other.unique_conflicts,
+            check_constraints: other.check_constraints,
+            foreign_keys: nfks,
+            without_rowid: other.without_rowid,
+            strict: other.strict,
+            rowid_alias_col: other.rowid_alias_col,
+            sql: updated_other_sql,
+          }
+          hook_update_table_schema(catalog, ext, other.name, updated_other, None)?
+        }
+      }
+      Ok(ExecResult::empty(catalog.get_changes(), catalog.get_last_insert_rowid()))
+    }
+    AlterRenameColumn(old_col, new_col) => {
+      let col_idx =
+      match schema.find_column(old_col) {
+        Some(i) => i
+        None => return Err(Bind("no such column: " + old_col))
+      }
+      if !ascii_eq_ignore_case(old_col, new_col) && schema.find_column(new_col) is Some(_) {
+        return Err(Runtime("duplicate column name: " + new_col))
+      }
+      // Fail-closed if any view or trigger references the old column name.
+      check_no_view_or_trigger_refs_ident(catalog, old_col, None, "rename column \"" + old_col + "\"")?
+      let new_cols : Array[ColumnSchema] = []
+      let mut i = 0
+      while i < schema.columns.length() {
+        let c = schema.columns[i]
+        let nchk = match c.check_expr { Some(e) => Some(rename_col_in_expr(e, old_col, new_col)); None => None }
+        new_cols.push(ColumnSchema::{
+          name: if i == col_idx { new_col } else { c.name },
+          type_name: c.type_name,
+          affinity: c.affinity,
+          not_null: c.not_null,
+          not_null_conflict: c.not_null_conflict,
+          primary_key: c.primary_key,
+          primary_key_desc: c.primary_key_desc,
+          pk_conflict: c.pk_conflict,
+          autoincrement: c.autoincrement,
+          unique: c.unique,
+          unique_conflict: c.unique_conflict,
+          collation: c.collation,
+          default_expr: c.default_expr,
+          default_sql: c.default_sql,
+          check_expr: nchk,
+          is_rowid_alias: c.is_rowid_alias,
+        })
+        i = i + 1
+      }
+      let new_pk : Array[String] = []
+      for p in schema.primary_key_columns {
+        new_pk.push(if ascii_eq_ignore_case(p, old_col) { new_col } else { p })
+      }
+      let new_uqs : Array[Array[String]] = []
+      for uq in schema.unique_constraints {
+        let nuq : Array[String] = []
+        for u in uq {
+          nuq.push(if ascii_eq_ignore_case(u, old_col) { new_col } else { u })
+        }
+        new_uqs.push(nuq)
+      }
+      let new_chks : Array[Expr] = []
+      for ce in schema.check_constraints {
+        new_chks.push(rename_col_in_expr(ce, old_col, new_col))
+      }
+      let new_fks : Array[ForeignKeyDef] = []
+      for fk in schema.foreign_keys {
+        let nc : Array[String] = []
+        for fc in fk.columns { nc.push(if ascii_eq_ignore_case(fc, old_col) { new_col } else { fc }) }
+        let nrc : Array[String] = []
+        for rc in fk.ref_columns {
+          if ascii_eq_ignore_case(fk.ref_table, table_name) && ascii_eq_ignore_case(rc, old_col) {
+            nrc.push(new_col)
+          } else {
+            nrc.push(rc)
+          }
+        }
+        new_fks.push(ForeignKeyDef::{
+          columns: nc,
+          ref_table: fk.ref_table,
+          ref_columns: nrc,
+          on_delete: fk.on_delete,
+          on_update: fk.on_update,
+          deferrable_deferred: fk.deferrable_deferred,
+        })
+      }
+      let expected_tbl_refs = count_col_refs_in_table_schema(schema, old_col)
+      let (rewritten_tbl_sql, actual_tbl_refs) = sql_rewrite_col_in_create_table(schema.sql, table_name, old_col, new_col)
+      if actual_tbl_refs != expected_tbl_refs {
+        return Err(Runtime("cannot safely rewrite table SQL for column rename \"" + old_col + "\""))
+      }
+      let reparsed_tbl = parse_table_schema(rewritten_tbl_sql)?
+      if reparsed_tbl.columns.length() != new_cols.length() {
+        return Err(Runtime("cannot safely rewrite table SQL for column rename \"" + old_col + "\""))
+      }
+      let mut vci = 0
+      while vci < new_cols.length() {
+        if !ascii_eq_ignore_case(reparsed_tbl.columns[vci].name, new_cols[vci].name) ||
+        !ascii_eq_ignore_case(reparsed_tbl.columns[vci].type_name, new_cols[vci].type_name) {
+          return Err(Runtime("cannot safely rewrite table SQL for column rename \"" + old_col + "\""))
+        }
+        vci = vci + 1
+      }
+      let new_schema = TableSchema::{
+        name: schema.name,
+        schema_name: schema.schema_name,
+        temp: schema.temp,
+        if_not_exists: schema.if_not_exists,
+        columns: new_cols,
+        primary_key_columns: new_pk,
+        pk_collations: schema.pk_collations,
+        pk_conflict: schema.pk_conflict,
+        unique_constraints: new_uqs,
+        unique_collations: schema.unique_collations,
+        unique_conflicts: schema.unique_conflicts,
+        check_constraints: new_chks,
+        foreign_keys: new_fks,
+        without_rowid: schema.without_rowid,
+        strict: schema.strict,
+        rowid_alias_col: schema.rowid_alias_col,
+        sql: rewritten_tbl_sql,
+      }
+      // Prepare updated explicit user indexes (`origin == "c"`) BEFORE updating table schema
+      // and drop them first so `default_update_table_schema` never attempts to rebuild stale-column indexes,
+      // and NEVER touch autoindexes (`sqlite_autoindex_*`, e.g. WITHOUT ROWID PK).
+      let updated_user_indexes : Array[IndexMeta] = []
+      let old_user_index_names : Array[String] = []
+      for ix in catalog.list_indexes(table_name) {
+        if ix.origin != "c" { continue }
+        let nics : Array[IndexColumn] = []
+        let mut expected_ix_refs = 0
+        for ic in ix.columns {
+          expected_ix_refs = expected_ix_refs + count_col_refs_in_expr(ic.expr, old_col)
+          nics.push(IndexColumn::{
+            expr: rename_col_in_expr(ic.expr, old_col, new_col),
+            collation: ic.collation,
+            desc: ic.desc,
+          })
+        }
+        let nw =
+        match ix.where_clause {
+          Some(w) => {
+            expected_ix_refs = expected_ix_refs + count_col_refs_in_expr(w, old_col)
+            Some(rename_col_in_expr(w, old_col, new_col))
+          }
+          None => None
+        }
+        let nsql =
+        if ix.sql.length() > 0 {
+          let (rsql, actual_ix_refs) = sql_rewrite_col_in_body(ix.sql, old_col, new_col)
+          if actual_ix_refs != expected_ix_refs {
+            return Err(Runtime("cannot safely rewrite index " + ix.name + " for column rename \"" + old_col + "\""))
+          }
+          match parse_stmt(rsql) {
+            Ok(CreateIndex(_)) => ()
+            _ => return Err(Runtime("error in index " + ix.name + " after rename"))
+          }
+          rsql
+        } else {
+          ix.sql
+        }
+        old_user_index_names.push(ix.name)
+        updated_user_indexes.push(IndexMeta::{
+          name: ix.name,
+          table_name: ix.table_name,
+          unique: ix.unique,
+          columns: nics,
+          where_clause: nw,
+          sql: nsql,
+          origin: ix.origin,
+        })
+      }
+      for old_ix_name in old_user_index_names {
+        catalog.drop_index(old_ix_name)?
+      }
+      hook_update_table_schema(catalog, ext, table_name, new_schema, None)?
+      for nix in updated_user_indexes {
+        catalog.create_index(nix)?
+      }
+      // Update child tables referencing this column in FKs.
+      for other in catalog.list_tables() {
+        if ascii_eq_ignore_case(other.name, table_name) { continue }
+        let mut changed = false
+        let nfks : Array[ForeignKeyDef] = []
+        for fk in other.foreign_keys {
+          if ascii_eq_ignore_case(fk.ref_table, table_name) {
+            let nrc : Array[String] = []
+            for rc in fk.ref_columns {
+              if ascii_eq_ignore_case(rc, old_col) {
+                changed = true
+                nrc.push(new_col)
+              } else {
+                nrc.push(rc)
+              }
+            }
+            nfks.push(ForeignKeyDef::{
+              columns: fk.columns,
+              ref_table: fk.ref_table,
+              ref_columns: nrc,
+              on_delete: fk.on_delete,
+              on_update: fk.on_update,
+              deferrable_deferred: fk.deferrable_deferred,
+            })
+          } else {
+            nfks.push(fk)
+          }
+        }
+        if changed {
+          hook_update_table_schema(catalog, ext, other.name, TableSchema::{
+            name: other.name,
+            schema_name: other.schema_name,
+            temp: other.temp,
+            if_not_exists: other.if_not_exists,
+            columns: other.columns,
+            primary_key_columns: other.primary_key_columns,
+            pk_collations: other.pk_collations,
+            pk_conflict: other.pk_conflict,
+            unique_constraints: other.unique_constraints,
+            unique_collations: other.unique_collations,
+            unique_conflicts: other.unique_conflicts,
+            check_constraints: other.check_constraints,
+            foreign_keys: nfks,
+            without_rowid: other.without_rowid,
+            strict: other.strict,
+            rowid_alias_col: other.rowid_alias_col,
+            sql: sql_rewrite_references_col(other.sql, table_name, old_col, new_col),
+          }, None)?
+        }
+      }
+      Ok(ExecResult::empty(catalog.get_changes(), catalog.get_last_insert_rowid()))
+    }
+    AlterAddColumn(col_def, raw_col_sql) => {
+      let eval_ctx = EvalCtx::empty().with_ext(ext)
+      if schema.find_column(col_def.name) is Some(_) {
+        return Err(Runtime("duplicate column name: " + col_def.name))
+      }
+      if col_def.primary_key {
+        return Err(Runtime("Cannot add a PRIMARY KEY column"))
+      }
+      if col_def.unique {
+        return Err(Runtime("Cannot add a UNIQUE column"))
+      }
+      let aff = derive_affinity(col_def.type_name)
+      let coll =
+      match col_def.collation_name {
+        Some(cn) => parse_collation(cn)?
+        None => sqlite_verify_core::Collation::Binary
+      }
+      let def_val_raw =
+      match col_def.default_expr {
+        Some(de) => {
+          // SQLite ALTER TABLE ADD COLUMN only allows constant literal defaults (no parenthesized expressions or CURRENT_TIME/random()).
+          if !is_alter_add_literal_default(de, col_def.default_sql) {
+            return Err(Runtime("Cannot add a column with non-constant default"))
+          }
+          eval_expr_ctx(catalog, de, [], EvalRow::empty(), None, params, eval_ctx)?
+        }
+        None => Null
+      }
+      if col_def.foreign_key is Some(_) && !def_val_raw.is_null() {
+        return Err(Runtime("Cannot add a REFERENCES column with non-NULL default value"))
+      }
+      let old_rows = catalog.scan_table(table_name)?
+      if col_def.not_null && def_val_raw.is_null() && old_rows.length() > 0 {
+        return Err(Runtime("Cannot add a NOT NULL column with default value NULL"))
+      }
+      let new_col = ColumnSchema::{
+        name: col_def.name,
+        type_name: col_def.type_name,
+        affinity: aff,
+        not_null: col_def.not_null,
+        not_null_conflict: col_def.not_null_conflict,
+        primary_key: false,
+        primary_key_desc: false,
+        pk_conflict: Abort,
+        autoincrement: false,
+        unique: false,
+        unique_conflict: Abort,
+        collation: coll,
+        default_expr: col_def.default_expr,
+        default_sql: col_def.default_sql,
+        check_expr: col_def.check_expr,
+        is_rowid_alias: false,
+      }
+      let def_val = coerce_column_value(schema, new_col, def_val_raw)?
+      let new_cols : Array[ColumnSchema] = []
+      for c in schema.columns { new_cols.push(c) }
+      new_cols.push(new_col)
+      let new_fks : Array[ForeignKeyDef] = []
+      for fk in schema.foreign_keys { new_fks.push(fk) }
+      match col_def.foreign_key {
+        Some(fk) => new_fks.push(fk)
+        None => ()
+      }
+      let new_schema = TableSchema::{
+        name: schema.name,
+        schema_name: schema.schema_name,
+        temp: schema.temp,
+        if_not_exists: schema.if_not_exists,
+        columns: new_cols,
+        primary_key_columns: schema.primary_key_columns,
+        pk_collations: schema.pk_collations,
+        pk_conflict: schema.pk_conflict,
+        unique_constraints: schema.unique_constraints,
+        unique_collations: schema.unique_collations,
+        unique_conflicts: schema.unique_conflicts,
+        check_constraints: schema.check_constraints,
+        foreign_keys: new_fks,
+        without_rowid: schema.without_rowid,
+        strict: schema.strict,
+        rowid_alias_col: schema.rowid_alias_col,
+        sql: sql_append_column(schema.sql, if raw_col_sql.length() > 0 { raw_col_sql } else { format_added_col_sql(col_def) }),
+      }
+      let new_rows : Array[Row] = []
+      let bcols = table_bound_cols(new_schema, new_schema.name)
+      for r in old_rows {
+        let vals = clone_values(r.values)
+        vals.push(def_val)
+        let nr = Row::{ rowid: r.rowid, values: vals }
+        match col_def.check_expr {
+          Some(ce) => {
+            let erow = EvalRow::{ values: nr.values, table_rowids: [(new_schema.name, !new_schema.without_rowid, nr.rowid)] }
+            if eval_predicate(catalog, ce, bcols, erow, None, params, eval_ctx, false)? {
+              return Err(Constraint("CHECK constraint failed"))
+            }
+          }
+          None => ()
+        }
+        new_rows.push(nr)
+      }
+      hook_update_table_schema(catalog, ext, table_name, new_schema, Some(new_rows))?
+      Ok(ExecResult::empty(catalog.get_changes(), catalog.get_last_insert_rowid()))
+    }
+    AlterDropColumn(col_name) => {
+      let col_idx =
+      match schema.find_column(col_name) {
+        Some(i) => i
+        None => return Err(Bind("no such column: " + col_name))
+      }
+      if schema.columns.length() <= 1 {
+        return Err(Runtime("cannot drop column \"" + col_name + "\": table must have at least one column"))
+      }
+      let col = schema.columns[col_idx]
+      if col.primary_key || col.unique {
+        return Err(Runtime("cannot drop PRIMARY KEY or UNIQUE column: " + col_name))
+      }
+      for p in schema.primary_key_columns {
+        if ascii_eq_ignore_case(p, col_name) {
+          return Err(Runtime("cannot drop PRIMARY KEY column: " + col_name))
+        }
+      }
+      for uq in schema.unique_constraints {
+        for u in uq {
+          if ascii_eq_ignore_case(u, col_name) {
+            return Err(Runtime("cannot drop UNIQUE column: " + col_name))
+          }
+        }
+      }
+      if sql_has_table_level_fk_on_col(schema.sql, col_name) {
+        return Err(Runtime("cannot drop column \"" + col_name + "\": referenced by FOREIGN KEY"))
+      }
+      for ix in catalog.list_indexes(table_name) {
+        for ic in ix.columns {
+          if expr_references_col(ic.expr, col_name) {
+            return Err(Runtime("error in index " + ix.name + " after drop column: no such column: " + col_name))
+          }
+        }
+        match ix.where_clause {
+          Some(w) => if expr_references_col(w, col_name) {
+            return Err(Runtime("error in index " + ix.name + " after drop column: no such column: " + col_name))
+          }
+          None => ()
+        }
+      }
+      for ce in schema.check_constraints {
+        if expr_references_col(ce, col_name) {
+          return Err(Runtime("error in CHECK constraint after drop column: no such column: " + col_name))
+        }
+      }
+      for other in catalog.list_tables() {
+        for fk in other.foreign_keys {
+          if ascii_eq_ignore_case(fk.ref_table, table_name) {
+            for rc in fk.ref_columns {
+              if ascii_eq_ignore_case(rc, col_name) {
+                return Err(Runtime("cannot drop column \"" + col_name + "\": referenced by FOREIGN KEY"))
+              }
+            }
+          }
+        }
+      }
+      for tr in catalog.list_triggers(table_name) {
+        match tr.event {
+          TrigUpdate(uc) => {
+            for u in uc {
+              if ascii_eq_ignore_case(u, col_name) {
+                return Err(Runtime("error in trigger " + tr.name + " after drop column: no such column: " + col_name))
+              }
+            }
+          }
+          _ => ()
+        }
+        match tr.when_clause {
+          Some(w) => if expr_references_col(w, col_name) {
+            return Err(Runtime("error in trigger " + tr.name + " after drop column: no such column: " + col_name))
+          }
+          None => ()
+        }
+        for bs in tr.body {
+          if stmt_references_trigger_col(bs, col_name) {
+            return Err(Runtime("error in trigger " + tr.name + " after drop column: no such column: new." + col_name))
+          }
+        }
+      }
+      // Also check triggers on OTHER tables whose UPDATE/DELETE body targets `table_name` and references `col_name`.
+      for other in catalog.list_tables() {
+        if ascii_eq_ignore_case(other.name, table_name) { continue }
+        for tr in catalog.list_triggers(other.name) {
+          for bs in tr.body {
+            match bs {
+              Update(upd) =>
+              if ascii_eq_ignore_case(upd.table_name, table_name) {
+                for asgn in upd.assignments {
+                  if expr_references_col(asgn.1, col_name) {
+                    return Err(Runtime("error in trigger " + tr.name + " after drop column: no such column: " + col_name))
+                  }
+                }
+                match upd.where_clause {
+                  Some(w) => if expr_references_col(w, col_name) {
+                    return Err(Runtime("error in trigger " + tr.name + " after drop column: no such column: " + col_name))
+                  }
+                  None => ()
+                }
+              }
+              Delete(del) =>
+              if ascii_eq_ignore_case(del.table_name, table_name) {
+                match del.where_clause {
+                  Some(w) => if expr_references_col(w, col_name) {
+                    return Err(Runtime("error in trigger " + tr.name + " after drop column: no such column: " + col_name))
+                  }
+                  None => ()
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+      for so in catalog.list_schema_objects() {
+        if so.obj_type == "view" {
+          match catalog.get_view(so.name) {
+            Some(vw) =>
+            if select_references_col_on_table(vw.select_stmt, table_name, col_name) {
+              return Err(Runtime("error in view " + vw.name + " after drop column: no such column: " + col_name))
+            }
+            None => ()
+          }
+        }
+      }
+      let new_cols : Array[ColumnSchema] = []
+      let mut i = 0
+      while i < schema.columns.length() {
+        if i != col_idx {
+          new_cols.push(schema.columns[i])
+        }
+        i = i + 1
+      }
+      let new_rid_alias =
+      match schema.rowid_alias_col {
+        Some(ri) =>
+        if ri == col_idx { None } else if ri > col_idx { Some(ri - 1) } else { Some(ri) }
+        None => None
+      }
+      let new_fks : Array[ForeignKeyDef] = []
+      for fk in schema.foreign_keys {
+        let mut uses_col = false
+        for fc in fk.columns { if ascii_eq_ignore_case(fc, col_name) { uses_col = true; break } }
+        if !uses_col { new_fks.push(fk) }
+      }
+      let new_schema = TableSchema::{
+        name: schema.name,
+        schema_name: schema.schema_name,
+        temp: schema.temp,
+        if_not_exists: schema.if_not_exists,
+        columns: new_cols,
+        primary_key_columns: schema.primary_key_columns,
+        pk_collations: schema.pk_collations,
+        pk_conflict: schema.pk_conflict,
+        unique_constraints: schema.unique_constraints,
+        unique_collations: schema.unique_collations,
+        unique_conflicts: schema.unique_conflicts,
+        check_constraints: schema.check_constraints,
+        foreign_keys: new_fks,
+        without_rowid: schema.without_rowid,
+        strict: schema.strict,
+        rowid_alias_col: new_rid_alias,
+        sql: sql_drop_column(schema.sql, col_name),
+      }
+      let old_rows = catalog.scan_table(table_name)?
+      let new_rows : Array[Row] = []
+      for r in old_rows {
+        let vals : Array[Value] = []
+        let mut vi = 0
+        while vi < r.values.length() {
+          if vi != col_idx { vals.push(r.values[vi]) }
+          vi = vi + 1
+        }
+        new_rows.push(Row::{ rowid: r.rowid, values: vals })
+      }
+      hook_update_table_schema(catalog, ext, table_name, new_schema, Some(new_rows))?
+      Ok(ExecResult::empty(catalog.get_changes(), catalog.get_last_insert_rowid()))
+    }
+  }
+}
+
+fn ensure_sqlite_stat1[C : ReadCatalog + WriteCatalog](catalog : C) -> Result[Unit, SqlError] {
+  if catalog.get_table("sqlite_stat1") is Some(_) {
+    return Ok(())
+  }
+  let stat1_schema = parse_table_schema("CREATE TABLE sqlite_stat1(tbl,idx,stat)")?
+  catalog.create_table(stat1_schema)
+}
+
+fn exec_analyze[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  target_opt : Option[String],
+  params : QueryParams,
+  eval_ctx : EvalCtx,
+) -> Result[ExecResult, SqlError] {
+  // Validate target BEFORE creating `sqlite_stat1` so `ANALYZE missing` leaves schema untouched!
+  let targets : Array[(TableSchema, Option[String])] = []
+  match target_opt {
+    None => {
+      for t in catalog.list_tables() {
+        if !has_reserved_sqlite_prefix(t.name) {
+          targets.push((t, None))
+        }
+      }
+    }
+    Some(tname) => {
+      if ascii_eq_ignore_case(tname, "main") || ascii_eq_ignore_case(tname, "temp") {
+        for t in catalog.list_tables() {
+          if !has_reserved_sqlite_prefix(t.name) {
+            targets.push((t, None))
+          }
+        }
+      } else {
+        match catalog.get_table(tname) {
+          Some(ts) => targets.push((ts, None))
+          None =>
+          match catalog.get_index(tname) {
+            Some(ix) =>
+            match catalog.get_table(ix.table_name) {
+              Some(ts) => targets.push((ts, Some(ix.name)))
+              None => return Err(Bind("no such table: " + tname))
+            }
+            None => return Err(Bind("no such table: " + tname))
+          }
+        }
+      }
+    }
+  }
+  ensure_sqlite_stat1(catalog)?
+  // Delete existing sqlite_stat1 rows for target tables (or single target index).
+  let existing_stat = catalog.scan_table("sqlite_stat1")?
+  for sr in existing_stat {
+    if sr.values.length() >= 2 {
+      let stbl = value_to_text(sr.values[0])
+      let sidx = match sr.values[1] { Text(s) => Some(s); _ => None }
+      let mut hit = false
+      for pair in targets {
+        let (t, idx_only) = pair
+        if ascii_eq_ignore_case(t.name, stbl) {
+          match idx_only {
+            None => { hit = true; break }
+            Some(iname) =>
+            match sidx {
+              Some(si) => if ascii_eq_ignore_case(si, iname) { hit = true; break }
+              None => ()
+            }
+          }
+        }
+      }
+      if hit {
+        let _ = catalog.delete_row_exact("sqlite_stat1", sr.rowid, sr.values)?
+      }
+    }
+  }
+  // Collect row counts and index prefix average fanouts.
+  for pair in targets {
+    let (tbl, idx_only) = pair
+    let rows = catalog.scan_table(tbl.name)?
+    let n_rows = rows.length()
+    if n_rows == 0 {
+      continue
+    }
+    let all_idxs = catalog.list_indexes(tbl.name)
+    let idxs : Array[IndexMeta] = []
+    match idx_only {
+      None => {
+        for ix in all_idxs { idxs.push(ix) }
+      }
+      Some(iname) => {
+        for ix in all_idxs {
+          if ascii_eq_ignore_case(ix.name, iname) {
+            idxs.push(ix)
+          }
+        }
+      }
+    }
+    if idx_only is None {
+      let mut has_full_idx = false
+      for ix in idxs {
+        if ix.where_clause is None {
+          has_full_idx = true
+          break
+        }
+      }
+      if !has_full_idx {
+        let _ = catalog.insert_row_raw("sqlite_stat1", None, [Text(tbl.name), Null, Text(n_rows.to_string())])?
+      }
+    }
+    if idxs.length() == 0 {
+      continue
+    }
+    let bcols = table_bound_cols(tbl, tbl.name)
+    for ix in idxs {
+      let key_tuples : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+      for r in rows {
+        if eval_index_key(catalog, tbl, ix, r, bcols, params, eval_ctx)? is Some(key) { key_tuples.push(key) }
+      }
+      let m = key_tuples.length()
+      if m == 0 { continue }
+      let sb = StringBuilder::new()
+      sb.write_string(m.to_string())
+      let mut pref_len = 1
+      while pref_len <= ix.columns.length() {
+        let distinct_prefs : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+        for kt in key_tuples {
+          let pref : Array[(Value, sqlite_verify_core::Collation)] = []
+          let mut k = 0
+          while k < pref_len { pref.push(kt[k]); k = k + 1 }
+          let mut seen = false
+          for dp in distinct_prefs {
+            if key_tuples_equal(dp, pref) {
+              seen = true
+              break
+            }
+          }
+          if !seen {
+            distinct_prefs.push(pref)
+          }
+        }
+        let d = distinct_prefs.length()
+        let fanout = if d <= 0 { m } else {
+          let f = (m + d - 1) / d
+          if f < 1 { 1 } else { f }
+        }
+        sb.write_byte(32.to_byte())
+        sb.write_string(fanout.to_string())
+        pref_len = pref_len + 1
+      }
+      let _ = catalog.insert_row_raw("sqlite_stat1", None, [Text(tbl.name), Text(ix.name), Text(sb.to_string())])?
+    }
+  }
+  Ok(ExecResult::empty(catalog.get_changes(), catalog.get_last_insert_rowid()))
+}
+
+fn exec_vacuum[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  target_opt : Option[String],
+  ext : CatalogExtHooks,
+) -> Result[ExecResult, SqlError] {
+  match target_opt {
+    Some(db) =>
+    if !ascii_eq_ignore_case(db, "main") && !ascii_eq_ignore_case(db, "temp") {
+      return Err(Runtime("unknown database " + db))
+    }
+    None => ()
+  }
+  if catalog.in_transaction() {
+    return Err(Runtime("cannot VACUUM from within a transaction"))
+  }
+  match ext.vacuum {
+    Some(f) => f()?
+    None => ()
+  }
+  Ok(ExecResult::empty(catalog.get_changes(), catalog.get_last_insert_rowid()))
+}
+
+// ============================================================================
+// SQL Schema Text Rewriting & Trigger Body Inspection Helpers
+// ============================================================================
+
+fn is_ident_start_ch(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128
+}
+
+fn is_ident_cont_ch(c : Int) -> Bool {
+  is_ident_start_ch(c) || (c >= 48 && c <= 57) || c == 36
+}
+
+fn sql_rewrite_ident(sql : String, old_name : String, replacement : String) -> String {
+  let sb = StringBuilder::new()
+  let n = sql.length()
+  let mut i = 0
+  while i < n {
+    let c = sql.code_unit_at(i)
+    if c == 39 {
+      // Single-quoted string literal: copy verbatim
+      sb.write_byte(39.to_byte())
+      i = i + 1
+      while i < n {
+        let sc = sql.code_unit_at(i)
+        sb.write_byte(sc.to_byte())
+        i = i + 1
+        if sc == 39 {
+          if i < n && sql.code_unit_at(i) == 39 {
+            sb.write_byte(39.to_byte())
+            i = i + 1
+          } else {
+            break
+          }
+        }
+      }
+    } else if c == 34 || c == 96 || c == 91 {
+      // Quoted identifier: `"..."`, `` `...` ``, or `[...]`
+      let close_ch = if c == 91 { 93 } else { c }
+      let start = i
+      i = i + 1
+      let inner = StringBuilder::new()
+      while i < n {
+        let sc = sql.code_unit_at(i)
+        i = i + 1
+        if sc == close_ch {
+          if close_ch != 93 && i < n && sql.code_unit_at(i) == close_ch {
+            inner.write_byte(close_ch.to_byte())
+            i = i + 1
+          } else {
+            break
+          }
+        } else {
+          inner.write_byte(sc.to_byte())
+        }
+      }
+      if ascii_eq_ignore_case(inner.to_string(), old_name) {
+        sb.write_string(replacement)
+      } else {
+        sb.write_string(sql.slice(start, i))
+      }
+    } else if is_ident_start_ch(c) {
+      let start = i
+      while i < n && is_ident_cont_ch(sql.code_unit_at(i)) {
+        i = i + 1
+      }
+      let word = sql.slice(start, i)
+      if ascii_eq_ignore_case(word, old_name) {
+        sb.write_string(replacement)
+      } else {
+        sb.write_string(word)
+      }
+    } else {
+      sb.write_byte(c.to_byte())
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+fn is_sql_keyword_upper(up : String) -> Bool {
+  up == "SELECT" || up == "CHECK" || up == "TABLE" || up == "INDEX" || up == "FROM" ||
+  up == "WHERE" || up == "GROUP" || up == "ORDER" || up == "BY" || up == "AS" ||
+  up == "ON" || up == "IN" || up == "IS" || up == "AND" || up == "OR" || up == "NOT" ||
+  up == "NULL" || up == "PRIMARY" || up == "KEY" || up == "UNIQUE" || up == "FOREIGN" ||
+  up == "REFERENCES" || up == "DEFAULT" || up == "VALUES" || up == "INTO" || up == "SET" ||
+  up == "UPDATE" || up == "DELETE" || up == "INSERT" || up == "CREATE" || up == "DROP" ||
+  up == "ALTER" || up == "VIEW" || up == "TRIGGER" || up == "BEGIN" || up == "END" ||
+  up == "CASE" || up == "WHEN" || up == "THEN" || up == "ELSE" || up == "JOIN" ||
+  up == "LEFT" || up == "INNER" || up == "CROSS" || up == "UNION" || up == "EXCEPT" ||
+  up == "INTERSECT" || up == "LIMIT" || up == "OFFSET" || up == "HAVING" || up == "DISTINCT" ||
+  up == "ALL" || up == "EXISTS" || up == "BETWEEN" || up == "LIKE" || up == "GLOB" ||
+  up == "MATCH" || up == "CAST" || up == "COLLATE" || up == "ASC" || up == "DESC" ||
+  up == "WITH" || up == "RECURSIVE" || up == "WINDOW" || up == "OVER" || up == "PARTITION" ||
+  up == "ROWS" || up == "RANGE" || up == "GROUPS" || up == "FILTER" || up == "CONSTRAINT" ||
+  up == "PRAGMA" || up == "ANALYZE" || up == "VACUUM" || up == "EXPLAIN" || up == "TO" ||
+  up == "RENAME" || up == "ADD" || up == "COLUMN" || up == "TRANSACTION" || up == "COMMIT" ||
+  up == "ROLLBACK" || up == "SAVEPOINT" || up == "RELEASE" || up == "IF" || up == "TEMP" ||
+  up == "TEMPORARY" || up == "WITHOUT" || up == "AUTOINCREMENT"
+}
+
+fn sql_quote_if_needed(name : String) -> String {
+  let n = name.length()
+  let mut need = n == 0 || !is_ident_start_ch(name.code_unit_at(0)) || is_sql_keyword_upper(ascii_upper_string(name))
+  let mut i = 1
+  while i < n && !need {
+    if !is_ident_cont_ch(name.code_unit_at(i)) { need = true }
+    i = i + 1
+  }
+  if need { "\"" + name + "\"" } else { name }
+}
+
+fn sql_rewrite_table_name(sql : String, old_name : String, new_name : String) -> String {
+  // Replace the table name before `(` AND any self-referencing `REFERENCES <old_name>`, never touching column names.
+  let quoted = "\"" + new_name + "\""
+  let lp = sql.index_of("(")
+  if lp < 0 {
+    return sql_rewrite_ident(sql, old_name, quoted)
+  }
+  let head = sql_rewrite_ident(sql.slice(0, lp), old_name, quoted)
+  let tail = sql_rewrite_references_table(sql.slice(lp, sql.length()), old_name, quoted)
+  head + tail
+}
+
+fn sql_rewrite_index_table(sql : String, old_tbl : String, new_tbl_quoted : String) -> String {
+  // Rewrite ONLY the table name immediately after `ON` (before the first `(`).
+  let lp = sql.index_of("(")
+  if lp < 0 { return sql }
+  let head = sql.slice(0, lp)
+  let tail = sql.slice(lp, sql.length())
+  let sb = StringBuilder::new()
+  let n = head.length()
+  let mut i = 0
+  let mut after_on = false
+  while i < n {
+    let c = head.code_unit_at(i)
+    if c == 34 || c == 96 || c == 91 {
+      let close_ch = if c == 91 { 93 } else { c }
+      let start = i
+      i = i + 1
+      let inner = StringBuilder::new()
+      while i < n {
+        let sc = head.code_unit_at(i)
+        i = i + 1
+        if sc == close_ch {
+          if close_ch != 93 && i < n && head.code_unit_at(i) == close_ch { inner.write_byte(close_ch.to_byte()); i = i + 1 } else { break }
+        } else { inner.write_byte(sc.to_byte()) }
+      }
+      if after_on && ascii_eq_ignore_case(inner.to_string(), old_tbl) {
+        sb.write_string(new_tbl_quoted)
+        after_on = false
+      } else {
+        sb.write_string(head.slice(start, i))
+        after_on = false
+      }
+    } else if is_ident_start_ch(c) {
+      let start = i
+      while i < n && is_ident_cont_ch(head.code_unit_at(i)) { i = i + 1 }
+      let word = head.slice(start, i)
+      if after_on && ascii_eq_ignore_case(word, old_tbl) {
+        sb.write_string(new_tbl_quoted)
+        after_on = false
+      } else {
+        sb.write_string(word)
+        after_on = ascii_eq_ignore_case(word, "ON")
+      }
+    } else {
+      sb.write_byte(c.to_byte())
+      i = i + 1
+    }
+  }
+  sb.to_string() + tail
+}
+
+fn sql_rewrite_references_table(sql : String, old_tbl : String, new_tbl_quoted : String) -> String {
+  // Rewrite ONLY the table name immediately after `REFERENCES`, never columns or literals.
+  let sb = StringBuilder::new()
+  let n = sql.length()
+  let mut i = 0
+  let mut after_refs = false
+  while i < n {
+    let c = sql.code_unit_at(i)
+    if c == 39 {
+      sb.write_byte(39.to_byte())
+      i = i + 1
+      while i < n {
+        let sc = sql.code_unit_at(i)
+        sb.write_byte(sc.to_byte())
+        i = i + 1
+        if sc == 39 {
+          if i < n && sql.code_unit_at(i) == 39 { sb.write_byte(39.to_byte()); i = i + 1 } else { break }
+        }
+      }
+      after_refs = false
+    } else if c == 45 && i + 1 < n && sql.code_unit_at(i + 1) == 45 {
+      while i < n && sql.code_unit_at(i) != 10 { sb.write_byte(sql.code_unit_at(i).to_byte()); i = i + 1 }
+    } else if c == 47 && i + 1 < n && sql.code_unit_at(i + 1) == 42 {
+      sb.write_byte(47.to_byte()); sb.write_byte(42.to_byte()); i = i + 2
+      while i + 1 < n && !(sql.code_unit_at(i) == 42 && sql.code_unit_at(i + 1) == 47) {
+        sb.write_byte(sql.code_unit_at(i).to_byte()); i = i + 1
+      }
+      if i + 1 < n { sb.write_byte(42.to_byte()); sb.write_byte(47.to_byte()); i = i + 2 }
+    } else if c == 34 || c == 96 || c == 91 {
+      let close_ch = if c == 91 { 93 } else { c }
+      let start = i
+      i = i + 1
+      let inner = StringBuilder::new()
+      while i < n {
+        let sc = sql.code_unit_at(i)
+        i = i + 1
+        if sc == close_ch {
+          if close_ch != 93 && i < n && sql.code_unit_at(i) == close_ch { inner.write_byte(close_ch.to_byte()); i = i + 1 } else { break }
+        } else { inner.write_byte(sc.to_byte()) }
+      }
+      if after_refs && ascii_eq_ignore_case(inner.to_string(), old_tbl) {
+        sb.write_string(new_tbl_quoted)
+      } else {
+        sb.write_string(sql.slice(start, i))
+      }
+      after_refs = false
+    } else if is_ident_start_ch(c) {
+      let start = i
+      while i < n && is_ident_cont_ch(sql.code_unit_at(i)) { i = i + 1 }
+      let word = sql.slice(start, i)
+      if after_refs && ascii_eq_ignore_case(word, old_tbl) {
+        sb.write_string(new_tbl_quoted)
+        after_refs = false
+      } else {
+        sb.write_string(word)
+        after_refs = ascii_eq_ignore_case(word, "REFERENCES")
+      }
+    } else {
+      sb.write_byte(c.to_byte())
+      if c != 32 && c != 9 && c != 10 && c != 13 { after_refs = false }
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+fn is_alter_add_literal_default(de : Expr, def_sql : Option[String]) -> Bool {
+  match def_sql {
+    Some(ds) => {
+      let t = trim_ascii_ws(ds)
+      if t.length() > 0 && t.code_unit_at(0) == 40 {
+        return false
+      }
+    }
+    None => ()
+  }
+  match de {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) => true
+    Unary(Minus, inner) | Unary(Plus, inner) =>
+    match inner { IntLit(_) | RealLit(_) => true; _ => false }
+    _ => false
+  }
+}
+
+fn sql_contains_ident(sql : String, target : String) -> Bool {
+  match tokenize(sql) {
+    Err(_) => true
+    Ok(tokens) => {
+      for tok in tokens {
+        match tok.kind {
+          TokIdent(s) | TokQuotedIdent(s) | TokString(s) =>
+          if ascii_eq_ignore_case(s, target) {
+            return true
+          }
+          _ => ()
+        }
+      }
+      false
+    }
+  }
+}
+
+fn count_col_refs_in_expr(expr : Expr, col_name : String) -> Int {
+  match expr {
+    Column(_, cn) => if ascii_eq_ignore_case(cn, col_name) { 1 } else { 0 }
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) =>
+    count_col_refs_in_expr(e, col_name)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) =>
+    count_col_refs_in_expr(a, col_name) + count_col_refs_in_expr(b, col_name)
+    Between(a, b, c, _) =>
+    count_col_refs_in_expr(a, col_name) + count_col_refs_in_expr(b, col_name) + count_col_refs_in_expr(c, col_name)
+    Like(a, b, esc, _) =>
+    count_col_refs_in_expr(a, col_name) + count_col_refs_in_expr(b, col_name) +
+    match esc { Some(ee) => count_col_refs_in_expr(ee, col_name); None => 0 }
+    InList(e, items, _) => {
+      let mut cnt = count_col_refs_in_expr(e, col_name)
+      for it in items { cnt = cnt + count_col_refs_in_expr(it, col_name) }
+      cnt
+    }
+    Call(_, _, args, _) | WindowCall(_, _, args, _, _, _) => {
+      let mut cnt = 0
+      for a in args { cnt = cnt + count_col_refs_in_expr(a, col_name) }
+      cnt
+    }
+    Case(base_opt, branches, else_opt) => {
+      let mut cnt = match base_opt { Some(b) => count_col_refs_in_expr(b, col_name); None => 0 }
+      for br in branches {
+        cnt = cnt + count_col_refs_in_expr(br.0, col_name) + count_col_refs_in_expr(br.1, col_name)
+      }
+      cnt + match else_opt { Some(e) => count_col_refs_in_expr(e, col_name); None => 0 }
+    }
+    _ => 0
+  }
+}
+
+fn count_col_refs_in_table_schema(schema : TableSchema, old_col : String) -> Int {
+  match parse_stmt(schema.sql) {
+    Ok(CreateTable(ct)) => {
+      let mut cnt = 0
+      for cd in ct.columns {
+        if ascii_eq_ignore_case(cd.name, old_col) { cnt = cnt + 1 }
+        match cd.check_expr {
+          Some(ce) => cnt = cnt + count_col_refs_in_expr(ce, old_col)
+          None => ()
+        }
+        match cd.foreign_key {
+          Some(fk) =>
+          if ascii_eq_ignore_case(fk.ref_table, schema.name) {
+            for rc in fk.ref_columns {
+              if ascii_eq_ignore_case(rc, old_col) { cnt = cnt + 1 }
+            }
+          }
+          None => ()
+        }
+      }
+      for tc in ct.constraints {
+        match tc {
+          PrimaryKey(pks, _) | Unique(pks, _) => {
+            for p in pks {
+              if ascii_eq_ignore_case(p.0, old_col) { cnt = cnt + 1 }
+            }
+          }
+          Check(ce) => cnt = cnt + count_col_refs_in_expr(ce, old_col)
+          ForeignKey(fk) => {
+            for fc in fk.columns {
+              if ascii_eq_ignore_case(fc, old_col) { cnt = cnt + 1 }
+            }
+            if ascii_eq_ignore_case(fk.ref_table, schema.name) {
+              for rc in fk.ref_columns {
+                if ascii_eq_ignore_case(rc, old_col) { cnt = cnt + 1 }
+              }
+            }
+          }
+        }
+      }
+      cnt
+    }
+    _ => -1
+  }
+}
+
+fn is_col_constraint_kw_upper(up : String) -> Bool {
+  up == "CONSTRAINT" || up == "PRIMARY" || up == "NOT" || up == "NULL" ||
+  up == "UNIQUE" || up == "CHECK" || up == "DEFAULT" || up == "COLLATE" ||
+  up == "REFERENCES" || up == "GENERATED" || up == "AS"
+}
+
+fn sql_rewrite_col_in_item_constraints(
+  seg : String,
+  table_name : String,
+  old_col : String,
+  new_col : String,
+) -> (String, Int) {
+  // Rewrite `old_col` inside table constraints or column constraints (skipping strings, comments,
+  // `COLLATE <name>`, and `REFERENCES <other_table>(...)`).
+  let sb = StringBuilder::new()
+  let n = seg.length()
+  let mut i = 0
+  let mut count = 0
+  let mut after_refs = false
+  let mut after_collate = false
+  let mut skip_next_paren_for_other_ref = false
+  while i < n {
+    let c = seg.code_unit_at(i)
+    if c == 39 {
+      sb.write_byte(39.to_byte())
+      i = i + 1
+      while i < n {
+        let sc = seg.code_unit_at(i)
+        sb.write_byte(sc.to_byte())
+        i = i + 1
+        if sc == 39 {
+          if i < n && seg.code_unit_at(i) == 39 { sb.write_byte(39.to_byte()); i = i + 1 } else { break }
+        }
+      }
+      after_refs = false; after_collate = false; skip_next_paren_for_other_ref = false
+    } else if c == 45 && i + 1 < n && seg.code_unit_at(i + 1) == 45 {
+      while i < n && seg.code_unit_at(i) != 10 { sb.write_byte(seg.code_unit_at(i).to_byte()); i = i + 1 }
+    } else if c == 47 && i + 1 < n && seg.code_unit_at(i + 1) == 42 {
+      sb.write_byte(47.to_byte()); sb.write_byte(42.to_byte()); i = i + 2
+      while i + 1 < n && !(seg.code_unit_at(i) == 42 && seg.code_unit_at(i + 1) == 47) {
+        sb.write_byte(seg.code_unit_at(i).to_byte()); i = i + 1
+      }
+      if i + 1 < n { sb.write_byte(42.to_byte()); sb.write_byte(47.to_byte()); i = i + 2 }
+    } else if c == 40 && skip_next_paren_for_other_ref {
+      let mut depth = 0
+      while i < n {
+        let pc = seg.code_unit_at(i)
+        sb.write_byte(pc.to_byte())
+        i = i + 1
+        if pc == 40 { depth = depth + 1 }
+        else if pc == 41 {
+          depth = depth - 1
+          if depth == 0 { break }
+        }
+      }
+      skip_next_paren_for_other_ref = false
+    } else if c == 34 || c == 96 || c == 91 {
+      let close_ch = if c == 91 { 93 } else { c }
+      let start = i
+      i = i + 1
+      let inner = StringBuilder::new()
+      while i < n {
+        let sc = seg.code_unit_at(i)
+        i = i + 1
+        if sc == close_ch {
+          if close_ch != 93 && i < n && seg.code_unit_at(i) == close_ch { inner.write_byte(close_ch.to_byte()); i = i + 1 } else { break }
+        } else { inner.write_byte(sc.to_byte()) }
+      }
+      let ident = inner.to_string()
+      if after_refs {
+        sb.write_string(seg.slice(start, i))
+        after_refs = false
+        skip_next_paren_for_other_ref = !ascii_eq_ignore_case(ident, table_name)
+      } else if after_collate {
+        sb.write_string(seg.slice(start, i))
+        after_collate = false
+      } else if ascii_eq_ignore_case(ident, old_col) {
+        sb.write_string("\"" + new_col + "\"")
+        count = count + 1
+      } else {
+        sb.write_string(seg.slice(start, i))
+      }
+    } else if is_ident_start_ch(c) {
+      let start = i
+      while i < n && is_ident_cont_ch(seg.code_unit_at(i)) { i = i + 1 }
+      let word = seg.slice(start, i)
+      let up = ascii_upper_string(word)
+      if after_refs {
+        sb.write_string(word)
+        after_refs = false
+        skip_next_paren_for_other_ref = !ascii_eq_ignore_case(word, table_name)
+      } else if after_collate {
+        sb.write_string(word)
+        after_collate = false
+      } else if up == "REFERENCES" {
+        sb.write_string(word)
+        after_refs = true
+        skip_next_paren_for_other_ref = false
+      } else if up == "COLLATE" {
+        sb.write_string(word)
+        after_collate = true
+        skip_next_paren_for_other_ref = false
+      } else if ascii_eq_ignore_case(word, old_col) {
+        sb.write_string(sql_quote_if_needed(new_col))
+        count = count + 1
+        skip_next_paren_for_other_ref = false
+      } else {
+        sb.write_string(word)
+        skip_next_paren_for_other_ref = false
+      }
+    } else {
+      sb.write_byte(c.to_byte())
+      if c != 32 && c != 9 && c != 10 && c != 13 {
+        after_refs = false
+        after_collate = false
+        if c != 40 { skip_next_paren_for_other_ref = false }
+      }
+      i = i + 1
+    }
+  }
+  (sb.to_string(), count)
+}
+
+fn sql_rewrite_col_in_create_table(sql : String, table_name : String, old_col : String, new_col : String) -> (String, Int) {
+  // Scope-safe CREATE TABLE column rewriter:
+  // Splits top-level comma-separated items inside `(...)`. For column definitions, rewrites ONLY
+  // the column name position and constraint clauses (NEVER the column type name, e.g. `text TEXT`).
+  // For table-level constraints, skips `REFERENCES <other>(...)` and `COLLATE <name>`.
+  let lp = sql.index_of("(")
+  if lp < 0 { return (sql, 0) }
+  let n = sql.length()
+  let mut depth = 0
+  let mut close_pos = -1
+  let mut i = lp
+  while i < n {
+    let c = sql.code_unit_at(i)
+    if c == 39 {
+      i = i + 1
+      while i < n {
+        if sql.code_unit_at(i) == 39 {
+          i = i + 1
+          if i < n && sql.code_unit_at(i) == 39 { i = i + 1 } else { break }
+        } else { i = i + 1 }
+      }
+      continue
+    }
+    if c == 45 && i + 1 < n && sql.code_unit_at(i + 1) == 45 {
+      while i < n && sql.code_unit_at(i) != 10 { i = i + 1 }
+      continue
+    }
+    if c == 47 && i + 1 < n && sql.code_unit_at(i + 1) == 42 {
+      i = i + 2
+      while i + 1 < n && !(sql.code_unit_at(i) == 42 && sql.code_unit_at(i + 1) == 47) { i = i + 1 }
+      if i + 1 < n { i = i + 2 } else { i = n }
+      continue
+    }
+    if c == 40 { depth = depth + 1 }
+    else if c == 41 {
+      depth = depth - 1
+      if depth == 0 { close_pos = i; break }
+    }
+    i = i + 1
+  }
+  if close_pos < 0 { return (sql, 0) }
+  let inner = sql.slice(lp + 1, close_pos)
+  let sb = StringBuilder::new()
+  sb.write_string(sql.slice(0, lp + 1))
+  let mut total_count = 0
+  let mut seg_start = 0
+  let mut d = 0
+  let mut j = 0
+  while j <= inner.length() {
+    let at_end = j == inner.length()
+    if !at_end {
+      let c = inner.code_unit_at(j)
+      if c == 39 {
+        j = j + 1
+        while j < inner.length() {
+          if inner.code_unit_at(j) == 39 {
+            j = j + 1
+            if j < inner.length() && inner.code_unit_at(j) == 39 { j = j + 1 } else { break }
+          } else { j = j + 1 }
+        }
+        continue
+      }
+      if c == 45 && j + 1 < inner.length() && inner.code_unit_at(j + 1) == 45 {
+        while j < inner.length() && inner.code_unit_at(j) != 10 { j = j + 1 }
+        continue
+      }
+      if c == 47 && j + 1 < inner.length() && inner.code_unit_at(j + 1) == 42 {
+        j = j + 2
+        while j + 1 < inner.length() && !(inner.code_unit_at(j) == 42 && inner.code_unit_at(j + 1) == 47) { j = j + 1 }
+        if j + 1 < inner.length() { j = j + 2 } else { j = inner.length() }
+        continue
+      }
+      if c == 40 { d = d + 1; j = j + 1; continue }
+      if c == 41 { d = d - 1; j = j + 1; continue }
+    }
+    if at_end || (d == 0 && inner.code_unit_at(j) == 44) {
+      let seg = inner.slice(seg_start, j)
+      let stripped = skip_leading_ws_and_comments(seg)
+      let is_quoted_first = stripped.length() > 0 && (stripped.code_unit_at(0) == 34 || stripped.code_unit_at(0) == 96 || stripped.code_unit_at(0) == 91)
+      let first_tok_up = ascii_upper_string(leading_ident_token(stripped))
+      let is_tbl_constraint = !is_quoted_first && (
+        first_tok_up == "PRIMARY" || first_tok_up == "UNIQUE" || first_tok_up == "CHECK" ||
+        first_tok_up == "FOREIGN" || first_tok_up == "CONSTRAINT"
+      )
+      if is_tbl_constraint {
+        let (rseg, cnt) = sql_rewrite_col_in_item_constraints(seg, table_name, old_col, new_col)
+        sb.write_string(rseg)
+        total_count = total_count + cnt
+      } else {
+        // Column definition: rewrite ONLY the leading column name token, skip the optional type name,
+        // then rewrite any column constraints (CHECK / self-REFERENCES).
+        let sn = seg.length()
+        let lead_len = sn - stripped.length()
+        sb.write_string(seg.slice(0, lead_len))
+        let mut p = lead_len
+        if p < sn {
+          let c0 = seg.code_unit_at(p)
+          if c0 == 34 || c0 == 96 || c0 == 91 {
+            let close_ch = if c0 == 91 { 93 } else { c0 }
+            let start = p
+            p = p + 1
+            let id_sb = StringBuilder::new()
+            while p < sn {
+              let sc = seg.code_unit_at(p)
+              p = p + 1
+              if sc == close_ch {
+                if close_ch != 93 && p < sn && seg.code_unit_at(p) == close_ch { id_sb.write_byte(close_ch.to_byte()); p = p + 1 } else { break }
+              } else { id_sb.write_byte(sc.to_byte()) }
+            }
+            if ascii_eq_ignore_case(id_sb.to_string(), old_col) {
+              sb.write_string("\"" + new_col + "\"")
+              total_count = total_count + 1
+            } else {
+              sb.write_string(seg.slice(start, p))
+            }
+          } else if is_ident_start_ch(c0) {
+            let start = p
+            while p < sn && is_ident_cont_ch(seg.code_unit_at(p)) { p = p + 1 }
+            let col_w = seg.slice(start, p)
+            if ascii_eq_ignore_case(col_w, old_col) {
+              sb.write_string(sql_quote_if_needed(new_col))
+              total_count = total_count + 1
+            } else {
+              sb.write_string(col_w)
+            }
+          }
+        }
+        // Skip optional type name tokens (including parenthesized precision e.g. VARCHAR(255))
+        // until the first column-constraint keyword!
+        let type_start = p
+        let mut tdepth = 0
+        while p < sn {
+          let tc = seg.code_unit_at(p)
+          if tc == 32 || tc == 9 || tc == 10 || tc == 13 { p = p + 1; continue }
+          if tc == 45 && p + 1 < sn && seg.code_unit_at(p + 1) == 45 {
+            while p < sn && seg.code_unit_at(p) != 10 { p = p + 1 }
+            continue
+          }
+          if tc == 47 && p + 1 < sn && seg.code_unit_at(p + 1) == 42 {
+            p = p + 2
+            while p + 1 < sn && !(seg.code_unit_at(p) == 42 && seg.code_unit_at(p + 1) == 47) { p = p + 1 }
+            if p + 1 < sn { p = p + 2 } else { p = sn }
+            continue
+          }
+          if tc == 40 { tdepth = tdepth + 1; p = p + 1; continue }
+          if tc == 41 { if tdepth > 0 { tdepth = tdepth - 1 }; p = p + 1; continue }
+          if tdepth == 0 && is_ident_start_ch(tc) {
+            let ws = p
+            while p < sn && is_ident_cont_ch(seg.code_unit_at(p)) { p = p + 1 }
+            let wup = ascii_upper_string(seg.slice(ws, p))
+            if is_col_constraint_kw_upper(wup) {
+              p = ws
+              break
+            }
+          } else {
+            p = p + 1
+          }
+        }
+        sb.write_string(seg.slice(type_start, p))
+        if p < sn {
+          let (rrest, cnt) = sql_rewrite_col_in_item_constraints(seg.slice(p, sn), table_name, old_col, new_col)
+          sb.write_string(rrest)
+          total_count = total_count + cnt
+        }
+      }
+      if !at_end { sb.write_byte(44.to_byte()) }
+      seg_start = j + 1
+    }
+    j = j + 1
+  }
+  sb.write_string(sql.slice(close_pos, n))
+  (sb.to_string(), total_count)
+}
+
+fn sql_rewrite_col_in_body(sql : String, old_col : String, new_col : String) -> (String, Int) {
+  // For CREATE INDEX: rewrite old_col inside `(...)` + `WHERE ...`, skipping strings, comments, and `COLLATE <name>`.
+  let lp = sql.index_of("(")
+  if lp < 0 { return (sql, 0) }
+  let head = sql.slice(0, lp)
+  let tail = sql.slice(lp, sql.length())
+  let sb = StringBuilder::new()
+  let n = tail.length()
+  let mut i = 0
+  let mut count = 0
+  let mut after_collate = false
+  while i < n {
+    let c = tail.code_unit_at(i)
+    if c == 39 {
+      sb.write_byte(39.to_byte())
+      i = i + 1
+      while i < n {
+        let sc = tail.code_unit_at(i)
+        sb.write_byte(sc.to_byte())
+        i = i + 1
+        if sc == 39 {
+          if i < n && tail.code_unit_at(i) == 39 { sb.write_byte(39.to_byte()); i = i + 1 } else { break }
+        }
+      }
+      after_collate = false
+    } else if c == 45 && i + 1 < n && tail.code_unit_at(i + 1) == 45 {
+      while i < n && tail.code_unit_at(i) != 10 { sb.write_byte(tail.code_unit_at(i).to_byte()); i = i + 1 }
+    } else if c == 47 && i + 1 < n && tail.code_unit_at(i + 1) == 42 {
+      sb.write_byte(47.to_byte()); sb.write_byte(42.to_byte()); i = i + 2
+      while i + 1 < n && !(tail.code_unit_at(i) == 42 && tail.code_unit_at(i + 1) == 47) {
+        sb.write_byte(tail.code_unit_at(i).to_byte()); i = i + 1
+      }
+      if i + 1 < n { sb.write_byte(42.to_byte()); sb.write_byte(47.to_byte()); i = i + 2 }
+    } else if c == 34 || c == 96 || c == 91 {
+      let close_ch = if c == 91 { 93 } else { c }
+      let start = i
+      i = i + 1
+      let inner = StringBuilder::new()
+      while i < n {
+        let sc = tail.code_unit_at(i)
+        i = i + 1
+        if sc == close_ch {
+          if close_ch != 93 && i < n && tail.code_unit_at(i) == close_ch { inner.write_byte(close_ch.to_byte()); i = i + 1 } else { break }
+        } else { inner.write_byte(sc.to_byte()) }
+      }
+      if after_collate {
+        sb.write_string(tail.slice(start, i))
+        after_collate = false
+      } else if ascii_eq_ignore_case(inner.to_string(), old_col) {
+        sb.write_string("\"" + new_col + "\"")
+        count = count + 1
+      } else {
+        sb.write_string(tail.slice(start, i))
+      }
+    } else if is_ident_start_ch(c) {
+      let start = i
+      while i < n && is_ident_cont_ch(tail.code_unit_at(i)) { i = i + 1 }
+      let word = tail.slice(start, i)
+      if after_collate {
+        sb.write_string(word)
+        after_collate = false
+      } else if ascii_eq_ignore_case(word, "COLLATE") {
+        sb.write_string(word)
+        after_collate = true
+      } else if ascii_eq_ignore_case(word, old_col) {
+        sb.write_string(sql_quote_if_needed(new_col))
+        count = count + 1
+      } else {
+        sb.write_string(word)
+      }
+    } else {
+      sb.write_byte(c.to_byte())
+      if c != 32 && c != 9 && c != 10 && c != 13 { after_collate = false }
+      i = i + 1
+    }
+  }
+  (head + sb.to_string(), count)
+}
+
+fn sql_has_table_level_fk_on_col(sql : String, col_name : String) -> Bool {
+  // Detect `FOREIGN KEY (<col_name>, ...)` table-level constraints in CREATE TABLE SQL.
+  let up = ascii_upper_string(sql)
+  let n = sql.length()
+  let mut i = 0
+  while i < n {
+    let fpos = up.slice(i, n).index_of("FOREIGN")
+    if fpos < 0 { break }
+    let mut j = i + fpos + 7
+    while j < n && (sql.code_unit_at(j) == 32 || sql.code_unit_at(j) == 9 || sql.code_unit_at(j) == 10) { j = j + 1 }
+    if j + 3 <= n && ascii_eq_ignore_case(sql.slice(j, j + 3), "KEY") {
+      j = j + 3
+      while j < n && (sql.code_unit_at(j) == 32 || sql.code_unit_at(j) == 9 || sql.code_unit_at(j) == 10) { j = j + 1 }
+      if j < n && sql.code_unit_at(j) == 40 {
+        let lp = j + 1
+        let mut depth = 1
+        j = lp
+        while j < n && depth > 0 {
+          if sql.code_unit_at(j) == 40 { depth = depth + 1 }
+          else if sql.code_unit_at(j) == 41 { depth = depth - 1 }
+          j = j + 1
+        }
+        let cols_str = sql.slice(lp, j - 1)
+        let mut k = 0
+        while k < cols_str.length() {
+          let ch = cols_str.code_unit_at(k)
+          if ch == 34 || ch == 96 || ch == 91 {
+            let close_ch = if ch == 91 { 93 } else { ch }
+            k = k + 1
+            let s0 = k
+            while k < cols_str.length() && cols_str.code_unit_at(k) != close_ch { k = k + 1 }
+            if ascii_eq_ignore_case(cols_str.slice(s0, k), col_name) { return true }
+            if k < cols_str.length() { k = k + 1 }
+          } else if is_ident_start_ch(ch) {
+            let s0 = k
+            while k < cols_str.length() && is_ident_cont_ch(cols_str.code_unit_at(k)) { k = k + 1 }
+            if ascii_eq_ignore_case(cols_str.slice(s0, k), col_name) { return true }
+          } else {
+            k = k + 1
+          }
+        }
+      }
+    }
+    i = j
+  }
+  false
+}
+
+fn sql_rewrite_references_col(sql : String, ref_tbl : String, old_col : String, new_col : String) -> String {
+  // Rewrite `old_col` ONLY inside `REFERENCES <ref_tbl>(...)` column lists, never touching the child table's own columns.
+  let repl = sql_quote_if_needed(new_col)
+  let up = ascii_upper_string(sql)
+  let n = sql.length()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < n {
+    let rpos = up.slice(i, n).index_of("REFERENCES")
+    if rpos < 0 {
+      sb.write_string(sql.slice(i, n))
+      break
+    }
+    let abs_r = i + rpos
+    sb.write_string(sql.slice(i, abs_r + 10))
+    let mut j = abs_r + 10
+    while j < n && (sql.code_unit_at(j) == 32 || sql.code_unit_at(j) == 9 || sql.code_unit_at(j) == 10) {
+      sb.write_byte(sql.code_unit_at(j).to_byte())
+      j = j + 1
+    }
+    // Parse referenced table identifier
+    let tstart = j
+    let tname =
+    if j < n && (sql.code_unit_at(j) == 34 || sql.code_unit_at(j) == 96 || sql.code_unit_at(j) == 91) {
+      let close_ch = if sql.code_unit_at(j) == 91 { 93 } else { sql.code_unit_at(j) }
+      j = j + 1
+      let inner_s = j
+      while j < n && sql.code_unit_at(j) != close_ch { j = j + 1 }
+      let s = sql.slice(inner_s, j)
+      if j < n { j = j + 1 }
+      s
+    } else {
+      while j < n && is_ident_cont_ch(sql.code_unit_at(j)) { j = j + 1 }
+      sql.slice(tstart, j)
+    }
+    sb.write_string(sql.slice(tstart, j))
+    while j < n && (sql.code_unit_at(j) == 32 || sql.code_unit_at(j) == 9) {
+      sb.write_byte(sql.code_unit_at(j).to_byte())
+      j = j + 1
+    }
+    if j < n && sql.code_unit_at(j) == 40 && ascii_eq_ignore_case(tname, ref_tbl) {
+      let lp = j
+      let mut depth = 0
+      while j < n {
+        if sql.code_unit_at(j) == 40 { depth = depth + 1 }
+        else if sql.code_unit_at(j) == 41 {
+          depth = depth - 1
+          if depth == 0 { j = j + 1; break }
+        }
+        j = j + 1
+      }
+      sb.write_string(sql_rewrite_ident(sql.slice(lp, j), old_col, repl))
+    }
+    i = j
+  }
+  sb.to_string()
+}
+
+fn format_added_col_sql(cd : ColumnDef) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(sql_quote_if_needed(cd.name))
+  if cd.type_name.length() > 0 {
+    sb.write_byte(32.to_byte())
+    sb.write_string(cd.type_name)
+  }
+  if cd.not_null {
+    sb.write_string(" NOT NULL")
+  }
+  match cd.default_sql {
+    Some(ds) => {
+      sb.write_string(" DEFAULT ")
+      sb.write_string(ds)
+    }
+    None => ()
+  }
+  match cd.collation_name {
+    Some(cn) => {
+      sb.write_string(" COLLATE ")
+      sb.write_string(cn)
+    }
+    None => ()
+  }
+  sb.to_string()
+}
+
+fn sql_append_column(sql : String, col_sql : String) -> String {
+  // Insert `, <col_sql>` right before trailing table-level constraints (or before closing `)`).
+  let lp = sql.index_of("(")
+  if lp < 0 { return sql }
+  let n = sql.length()
+  let mut depth = 0
+  let mut close_pos = -1
+  let mut i = lp
+  while i < n {
+    let c = sql.code_unit_at(i)
+    if c == 39 {
+      i = i + 1
+      while i < n {
+        if sql.code_unit_at(i) == 39 {
+          i = i + 1
+          if i < n && sql.code_unit_at(i) == 39 { i = i + 1 } else { break }
+        } else { i = i + 1 }
+      }
+      continue
+    }
+    if c == 45 && i + 1 < n && sql.code_unit_at(i + 1) == 45 {
+      while i < n && sql.code_unit_at(i) != 10 { i = i + 1 }
+      continue
+    }
+    if c == 40 { depth = depth + 1 }
+    else if c == 41 {
+      depth = depth - 1
+      if depth == 0 { close_pos = i; break }
+    }
+    i = i + 1
+  }
+  if close_pos < 0 { return sql }
+  let inner = sql.slice(lp + 1, close_pos)
+  let mut d = 0
+  let mut seg_start = 0
+  let mut j = 0
+  while j <= inner.length() {
+    let at_end = j == inner.length()
+    if !at_end {
+      let ch = inner.code_unit_at(j)
+      if ch == 39 {
+        j = j + 1
+        while j < inner.length() {
+          if inner.code_unit_at(j) == 39 {
+            j = j + 1
+            if j < inner.length() && inner.code_unit_at(j) == 39 { j = j + 1 } else { break }
+          } else { j = j + 1 }
+        }
+        continue
+      }
+      if ch == 45 && j + 1 < inner.length() && inner.code_unit_at(j + 1) == 45 {
+        while j < inner.length() && inner.code_unit_at(j) != 10 { j = j + 1 }
+        continue
+      }
+      if ch == 40 { d = d + 1; j = j + 1; continue }
+      if ch == 41 { d = d - 1; j = j + 1; continue }
+    }
+    if at_end || (d == 0 && inner.code_unit_at(j) == 44) {
+      let seg = trim_ascii_ws(inner.slice(seg_start, j))
+      // Quoted identifiers like `"check" INT` are column names, NEVER table constraints!
+      let is_quoted = seg.length() > 0 && (seg.code_unit_at(0) == 34 || seg.code_unit_at(0) == 96 || seg.code_unit_at(0) == 91)
+      if !is_quoted {
+        let first_tok = ascii_upper_string(leading_ident_token(seg))
+        if first_tok == "PRIMARY" || first_tok == "UNIQUE" || first_tok == "CHECK" || first_tok == "FOREIGN" || first_tok == "CONSTRAINT" {
+          let insert_pos = lp + 1 + seg_start
+          return sql.slice(0, insert_pos) + " " + col_sql + "," + sql.slice(insert_pos, n)
+        }
+      }
+      seg_start = j + 1
+    }
+    j = j + 1
+  }
+  sql.slice(0, close_pos) + ", " + col_sql + sql.slice(close_pos, n)
+}
+
+fn sql_drop_column(sql : String, col_name : String) -> String {
+  let lp = sql.index_of("(")
+  if lp < 0 { return sql }
+  let n = sql.length()
+  let mut depth = 0
+  let mut close_pos = -1
+  let mut i = lp
+  while i < n {
+    let c = sql.code_unit_at(i)
+    if c == 39 {
+      i = i + 1
+      while i < n {
+        if sql.code_unit_at(i) == 39 {
+          i = i + 1
+          if i < n && sql.code_unit_at(i) == 39 { i = i + 1 } else { break }
+        } else { i = i + 1 }
+      }
+      continue
+    }
+    if c == 45 && i + 1 < n && sql.code_unit_at(i + 1) == 45 {
+      while i < n && sql.code_unit_at(i) != 10 { i = i + 1 }
+      continue
+    }
+    if c == 47 && i + 1 < n && sql.code_unit_at(i + 1) == 42 {
+      i = i + 2
+      while i + 1 < n && !(sql.code_unit_at(i) == 42 && sql.code_unit_at(i + 1) == 47) { i = i + 1 }
+      if i + 1 < n { i = i + 2 } else { i = n }
+      continue
+    }
+    if c == 40 { depth = depth + 1 }
+    else if c == 41 {
+      depth = depth - 1
+      if depth == 0 { close_pos = i; break }
+    }
+    i = i + 1
+  }
+  if close_pos < 0 { return sql }
+  let inner = sql.slice(lp + 1, close_pos)
+  // Collect (seg_start, seg_end) spans inside `inner`, skipping strings, `-- ...`, and `/* ... */` comments.
+  let spans : Array[(Int, Int)] = []
+  let mut start = 0
+  let mut d = 0
+  let mut j = 0
+  while j < inner.length() {
+    let c = inner.code_unit_at(j)
+    if c == 39 {
+      j = j + 1
+      while j < inner.length() {
+        if inner.code_unit_at(j) == 39 {
+          j = j + 1
+          if j < inner.length() && inner.code_unit_at(j) == 39 { j = j + 1 } else { break }
+        } else { j = j + 1 }
+      }
+      continue
+    }
+    if c == 45 && j + 1 < inner.length() && inner.code_unit_at(j + 1) == 45 {
+      while j < inner.length() && inner.code_unit_at(j) != 10 { j = j + 1 }
+      continue
+    }
+    if c == 47 && j + 1 < inner.length() && inner.code_unit_at(j + 1) == 42 {
+      j = j + 2
+      while j + 1 < inner.length() && !(inner.code_unit_at(j) == 42 && inner.code_unit_at(j + 1) == 47) { j = j + 1 }
+      if j + 1 < inner.length() { j = j + 2 } else { j = inner.length() }
+      continue
+    }
+    if c == 40 { d = d + 1 }
+    else if c == 41 { d = d - 1 }
+    else if c == 44 && d == 0 {
+      spans.push((start, j))
+      start = j + 1
+    }
+    j = j + 1
+  }
+  spans.push((start, inner.length()))
+  let mut drop_idx = -1
+  let mut si = 0
+  while si < spans.length() {
+    let raw_seg = inner.slice(spans[si].0, spans[si].1)
+    let stripped = skip_leading_ws_and_comments(raw_seg)
+    let first_tok = leading_ident_token(stripped)
+    if ascii_eq_ignore_case(first_tok, col_name) {
+      drop_idx = si
+      break
+    }
+    si = si + 1
+  }
+  if drop_idx < 0 { return sql }
+  // Splice out the dropped column span + its comma cleanly (preserving original formatting/whitespace/comments of kept items).
+  let (ds, de) = spans[drop_idx]
+  if drop_idx == 0 {
+    // Drop from start of first item through the comma after it (and any trailing comment on the same line)
+    let mut cut_end = if spans.length() > 1 { spans[1].0 } else { de }
+    // If there is a `-- comment\n` immediately after the comma, skip it too if it's on the same line
+    let mut k = cut_end
+    while k < inner.length() && (inner.code_unit_at(k) == 32 || inner.code_unit_at(k) == 9) { k = k + 1 }
+    if k + 1 < inner.length() && inner.code_unit_at(k) == 45 && inner.code_unit_at(k + 1) == 45 {
+      while k < inner.length() && inner.code_unit_at(k) != 10 { k = k + 1 }
+      if k < inner.length() { k = k + 1 }
+      cut_end = k
+    } else {
+      cut_end = k
+    }
+    return sql.slice(0, lp + 1) + inner.slice(cut_end, inner.length()) + sql.slice(close_pos, n)
+  } else {
+    // Drop from the comma BEFORE `drop_idx` through `de` (trimming trailing whitespace before close_pos if last item)
+    let prev_end = spans[drop_idx - 1].1
+    let new_inner = inner.slice(0, prev_end) + inner.slice(de, inner.length())
+    return sql.slice(0, lp + 1) + new_inner + sql.slice(close_pos, n)
+  }
+}
+
+fn skip_leading_ws_and_comments(s : String) -> String {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      i = i + 1
+    } else if c == 45 && i + 1 < n && s.code_unit_at(i + 1) == 45 {
+      while i < n && s.code_unit_at(i) != 10 { i = i + 1 }
+    } else if c == 47 && i + 1 < n && s.code_unit_at(i + 1) == 42 {
+      i = i + 2
+      while i + 1 < n && !(s.code_unit_at(i) == 42 && s.code_unit_at(i + 1) == 47) { i = i + 1 }
+      if i + 1 < n { i = i + 2 } else { i = n }
+    } else {
+      break
+    }
+  }
+  s.slice(i, n)
+}
+
+fn leading_ident_token(s : String) -> String {
+  let n = s.length()
+  if n == 0 { return "" }
+  let c0 = s.code_unit_at(0)
+  if c0 == 34 || c0 == 96 || c0 == 91 {
+    let close_ch = if c0 == 91 { 93 } else { c0 }
+    let mut i = 1
+    while i < n && s.code_unit_at(i) != close_ch { i = i + 1 }
+    return s.slice(1, i)
+  }
+  let mut i = 0
+  while i < n && is_ident_cont_ch(s.code_unit_at(i)) { i = i + 1 }
+  s.slice(0, i)
+}
+
+fn stmt_references_trigger_col(s : Stmt, col_name : String) -> Bool {
+  match s {
+    Insert(ins) => {
+      match ins.source {
+        Values(rows) => {
+          for r in rows {
+            for e in r { if expr_references_col(e, col_name) { return true } }
+          }
+        }
+        SelectSource(sel) => if select_references_col_any(sel, col_name) { return true }
+        DefaultValues => ()
+      }
+      false
+    }
+    Update(upd) => {
+      for asgn in upd.assignments {
+        if expr_references_col(asgn.1, col_name) { return true }
+      }
+      match upd.where_clause { Some(w) => expr_references_col(w, col_name); None => false }
+    }
+    Delete(del) =>
+    match del.where_clause { Some(w) => expr_references_col(w, col_name); None => false }
+    Select(sel) => select_references_col_any(sel, col_name)
+    _ => false
+  }
+}
+
+fn select_references_col_any(sel : SelectStmt, col_name : String) -> Bool {
+  for it in sel.columns {
+    match it {
+      SelectItem::Expr(e, _, _) => if expr_references_col(e, col_name) { return true }
+      _ => ()
+    }
+  }
+  match sel.where_clause { Some(w) => if expr_references_col(w, col_name) { return true }; None => () }
+  match sel.having { Some(h) => if expr_references_col(h, col_name) { return true }; None => () }
+  false
+}

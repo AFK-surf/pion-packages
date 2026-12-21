@@ -1,0 +1,3005 @@
+///| SQLite expression evaluator: 3-valued logic, affinity-aware comparisons,
+///| collation propagation, lazy COALESCE/IFNULL, LIKE/GLOB/LENGTH NUL-handling,
+///| eager binding validation, and scalar/aggregate functions.
+
+import "sqlite_verify_core"
+
+pub struct BoundCol {
+  table_alias : String
+  col_name : String
+  affinity : Affinity
+  collation : sqlite_verify_core::Collation
+  hidden_unqualified : Bool
+}
+
+pub struct EvalRow {
+  values : Array[Value]
+  ///| `(table_alias, has_rowid, rowid_value)` — `has_rowid=true, rowid_value=None` for unmatched LEFT JOIN.
+  table_rowids : Array[(String, Bool, Option[Int64])]
+}
+
+pub fn EvalRow::empty() -> EvalRow {
+  EvalRow::{ values: [], table_rowids: [] }
+}
+
+///| Materialized CTE table visible to subsequent CTEs and the main query/DML.
+pub struct CteTable {
+  name : String
+  columns : Array[BoundCol]
+  rows : Array[EvalRow]
+  row_subtypes : Array[Array[Int]]
+}
+
+///| Enclosing query row scope for correlated subquery column resolution.
+pub struct OuterScope {
+  cols : Array[BoundCol]
+  row : EvalRow
+  row_subtypes : Array[Int]
+  group_rows : Option[Array[EvalRow]]
+}
+
+enum CachedUpdateQuery {
+  ScalarValue(Value, Int)
+  QueryRows(QueryResult, Array[(Affinity, sqlite_verify_core::Collation)], Array[Array[Int]])
+}
+
+///| Lightweight execution context passed through expression & subquery evaluation.
+pub struct EvalCtx {
+  outer_scopes : Array[OuterScope]
+  ctes : Array[CteTable]
+  row_subtypes : Array[Int]
+  table_aliases : Array[(String, String)]
+  ext : CatalogExtHooks
+  priv update_cache : Option[Array[Option[CachedUpdateQuery]]]
+}
+
+pub fn EvalCtx::empty() -> EvalCtx {
+  EvalCtx::{ update_cache: None, outer_scopes: [], ctes: [], row_subtypes: [], table_aliases: [], ext: CatalogExtHooks::none() }
+}
+
+pub fn EvalCtx::with_ext(self : EvalCtx, ext : CatalogExtHooks) -> EvalCtx {
+  EvalCtx::{
+    outer_scopes: self.outer_scopes,
+    ctes: self.ctes,
+    row_subtypes: self.row_subtypes,
+    table_aliases: self.table_aliases,
+    ext,
+    update_cache: self.update_cache,
+  }
+}
+
+pub fn EvalCtx::with_row_subtypes(self : EvalCtx, subs : Array[Int]) -> EvalCtx {
+  EvalCtx::{
+    outer_scopes: self.outer_scopes,
+    ctes: self.ctes,
+    row_subtypes: subs,
+    table_aliases: self.table_aliases,
+    ext: self.ext,
+    update_cache: self.update_cache,
+  }
+}
+
+pub fn EvalCtx::with_table_aliases(self : EvalCtx, aliases : Array[(String, String)]) -> EvalCtx {
+  EvalCtx::{
+    outer_scopes: self.outer_scopes,
+    ctes: self.ctes,
+    row_subtypes: self.row_subtypes,
+    table_aliases: aliases,
+    ext: self.ext,
+    update_cache: self.update_cache,
+  }
+}
+
+pub fn EvalCtx::push_outer(self : EvalCtx, cols : Array[BoundCol], row : EvalRow) -> EvalCtx {
+  self.push_outer_with_group(cols, row, None)
+}
+
+pub fn EvalCtx::push_outer_with_group(
+  self : EvalCtx,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+) -> EvalCtx {
+  let next : Array[OuterScope] = []
+  for s in self.outer_scopes {
+    next.push(s)
+  }
+  next.push(OuterScope::{ cols, row, row_subtypes: self.row_subtypes, group_rows })
+  EvalCtx::{ ..self, outer_scopes: next, row_subtypes: [], table_aliases: [] }
+}
+
+///| Metadata-only outer scope used during eager binding validation.
+pub struct OuterMeta {
+  cols : Array[BoundCol]
+  rowid_flags : Array[(String, Bool)]
+}
+
+fn is_rowid_name(name : String) -> Bool {
+  ascii_eq_ignore_case(name, "rowid") ||
+  ascii_eq_ignore_case(name, "_rowid_") ||
+  ascii_eq_ignore_case(name, "oid")
+}
+
+///| Resolves a column index in `cols`, respecting `hidden_unqualified` for `USING` join columns.
+pub fn resolve_column_index(
+  cols : Array[BoundCol],
+  tbl : Option[String],
+  col : String,
+) -> Result[Option[Int], SqlError] {
+  let mut found : Option[Int] = None
+  let n = cols.length()
+  let mut i = 0
+  while i < n {
+    let bc = cols[i]
+    let skip =
+    match tbl {
+      None => bc.hidden_unqualified
+      Some(_) => false
+    }
+    if !skip {
+      let tbl_ok =
+      match tbl {
+        Some(t) => ascii_eq_ignore_case(bc.table_alias, t)
+        None => true
+      }
+      if tbl_ok && ascii_eq_ignore_case(bc.col_name, col) {
+        match found {
+          Some(_) => return Err(Bind("ambiguous column name: " + col))
+          None => found = Some(i)
+        }
+      }
+    }
+    i = i + 1
+  }
+  Ok(found)
+}
+
+///| Computes the SQLite expression affinity (SQLite §3.2) with catalog lookup for scalar subqueries.
+pub fn expr_affinity_with_catalog[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+) -> Affinity {
+  match expr {
+    Column(tbl, name) =>
+    match resolve_column_index(cols, tbl, name) {
+      Ok(Some(idx)) => cols[idx].affinity
+      _ => if is_rowid_name(name) { AffInteger } else { AffNone }
+    }
+    Cast(_, type_name) => derive_affinity(type_name)
+    Collate(inner, _) => expr_affinity_with_catalog(catalog, inner, cols)
+    Unary(Plus, _) => AffNone
+    Subquery(sub) => select_first_col_affinity(catalog, sub)
+    _ => AffNone
+  }
+}
+
+///| Computes the SQLite expression affinity (SQLite §3.2) without catalog lookup.
+///| Column refs carry their column affinity; unary `+expr` strips affinity to `AffNone`.
+pub fn expr_affinity(expr : Expr, cols : Array[BoundCol]) -> Affinity {
+  match expr {
+    Column(tbl, name) =>
+    match resolve_column_index(cols, tbl, name) {
+      Ok(Some(idx)) => cols[idx].affinity
+      _ => if is_rowid_name(name) { AffInteger } else { AffNone }
+    }
+    Cast(_, type_name) => derive_affinity(type_name)
+    Collate(inner, _) => expr_affinity(inner, cols)
+    Unary(Plus, _) => AffNone
+    _ => AffNone
+  }
+}
+
+///| Computes the effective SQLite collation for an expression.
+///| Explicit `COLLATE` > column collation; unary `+` and `CAST` preserve collation!
+pub fn expr_collation(
+  expr : Expr,
+  cols : Array[BoundCol],
+) -> Result[Option[sqlite_verify_core::Collation], SqlError] {
+  match expr {
+    Collate(_, cname) => Ok(Some(parse_collation(cname)?))
+    Column(tbl, name) =>
+    match resolve_column_index(cols, tbl, name)? {
+      Some(idx) => Ok(Some(cols[idx].collation))
+      None => Ok(None)
+    }
+    Unary(Plus, inner) | Cast(inner, _) => expr_collation(inner, cols)
+    _ => Ok(None)
+  }
+}
+
+fn has_explicit_collate(expr : Expr) -> Bool {
+  match expr {
+    Collate(_, _) => true
+    Unary(Plus, inner) | Cast(inner, _) => has_explicit_collate(inner)
+    _ => false
+  }
+}
+
+fn pick_comparison_collation(
+  left : Expr,
+  right : Expr,
+  cols : Array[BoundCol],
+) -> Result[sqlite_verify_core::Collation, SqlError] {
+  let left_explicit = has_explicit_collate(left)
+  let right_explicit = has_explicit_collate(right)
+  let lc = expr_collation(left, cols)?
+  let rc = expr_collation(right, cols)?
+  if left_explicit {
+    return Ok(match lc { Some(c) => c; None => sqlite_verify_core::Collation::Binary })
+  }
+  if right_explicit {
+    return Ok(match rc { Some(c) => c; None => sqlite_verify_core::Collation::Binary })
+  }
+  match lc {
+    Some(c) => Ok(c)
+    None =>
+    match rc {
+      Some(c) => Ok(c)
+      None => Ok(sqlite_verify_core::Collation::Binary)
+    }
+  }
+}
+
+///| Converts a SQLite `Value` to 3-valued boolean (`None` = NULL, `Some(true/false)`).
+pub fn value_to_bool(v : Value) -> Option[Bool] {
+  match v {
+    Null => None
+    Integer(i) => Some(i != 0L)
+    Real(d) => Some(d != 0.0)
+    Text(s) =>
+    match parse_prefix_arith_number(s) {
+      Integer(i) => Some(i != 0L)
+      Real(d) => Some(d != 0.0)
+      _ => Some(false)
+    }
+    Blob(b) =>
+    match parse_prefix_arith_number(bytes_to_string_lossy(b)) {
+      Integer(i) => Some(i != 0L)
+      Real(d) => Some(d != 0.0)
+      _ => Some(false)
+    }
+  }
+}
+
+pub fn value_is_truthy(v : Value) -> Bool {
+  match value_to_bool(v) {
+    Some(b) => b
+    None => false
+  }
+}
+
+pub fn bool_to_value(b : Bool) -> Value {
+  Integer(if b { 1L } else { 0L })
+}
+
+///| Returns true if `name` is a built-in SQLite aggregate function (single-arg MIN/MAX are aggregate).
+pub fn is_aggregate_call(name : String, arg_count : Int, is_star : Bool) -> Bool {
+  if ascii_eq_ignore_case(name, "COUNT") {
+    return true
+  }
+  if ascii_eq_ignore_case(name, "SUM") ||
+  ascii_eq_ignore_case(name, "TOTAL") ||
+  ascii_eq_ignore_case(name, "AVG") ||
+  ascii_eq_ignore_case(name, "GROUP_CONCAT") {
+    return true
+  }
+  if (ascii_eq_ignore_case(name, "MIN") || ascii_eq_ignore_case(name, "MAX")) &&
+  !is_star &&
+  arg_count == 1 {
+    return true
+  }
+  false
+}
+
+pub fn is_window_only_call(name : String) -> Bool {
+  let up = ascii_upper_string(name)
+  up == "ROW_NUMBER" || up == "RANK" || up == "DENSE_RANK" || up == "PERCENT_RANK" || up == "CUME_DIST" || up == "NTILE" || up == "LAG" || up == "LEAD" || up == "FIRST_VALUE" || up == "LAST_VALUE" || up == "NTH_VALUE"
+}
+
+///| Validates a built-in or catalog-registered function name and argument count eagerly during binding.
+pub fn validate_function_signature_ctx[C : ReadCatalog](
+  catalog : C,
+  name : String,
+  arg_count : Int,
+  is_star : Bool,
+  has_over : Bool,
+  ext : CatalogExtHooks,
+) -> Result[Unit, SqlError] {
+  let _ = catalog
+  let up = ascii_upper_string(name)
+  if has_over {
+    if up == "ROW_NUMBER" || up == "RANK" || up == "DENSE_RANK" || up == "PERCENT_RANK" || up == "CUME_DIST" {
+      if !is_star && arg_count == 0 { return Ok(()) }
+      return Err(Bind("wrong number of arguments to function " + name + "()"))
+    }
+    if up == "NTILE" || up == "FIRST_VALUE" || up == "LAST_VALUE" {
+      if !is_star && arg_count == 1 { return Ok(()) }
+      return Err(Bind("wrong number of arguments to function " + name + "()"))
+    }
+    if up == "NTH_VALUE" {
+      if !is_star && arg_count == 2 { return Ok(()) }
+      return Err(Bind("wrong number of arguments to function " + name + "()"))
+    }
+    if up == "LAG" || up == "LEAD" {
+      if !is_star && (arg_count >= 1 && arg_count <= 3) { return Ok(()) }
+      return Err(Bind("wrong number of arguments to function " + name + "()"))
+    }
+    if is_aggregate_call(name, arg_count, is_star) {
+      return Ok(())
+    }
+    return Err(Bind(name + "() may not be used as a window function"))
+  }
+  if up == "SUBTYPE" {
+    if !is_star && arg_count == 1 { return Ok(()) }
+    return Err(Bind("wrong number of arguments to function SUBTYPE()"))
+  }
+  match validate_function_signature(name, arg_count, is_star) {
+    Ok(()) => Ok(())
+    Err(e) =>
+    if !is_star && ext_has_scalar(ext, name, arg_count) {
+      Ok(())
+    } else {
+      Err(e)
+    }
+  }
+}
+
+///| Validates a built-in function name and argument count eagerly during binding.
+pub fn validate_function_signature(name : String, arg_count : Int, is_star : Bool) -> Result[Unit, SqlError] {
+  let up = ascii_upper_string(name)
+  if up == "COUNT" {
+    if is_star || arg_count == 1 { return Ok(()) }
+    return Err(Bind("wrong number of arguments to function COUNT()"))
+  }
+  if is_star {
+    return Err(Bind("`*` is only valid inside COUNT(*)"))
+  }
+  if up == "SUM" || up == "TOTAL" || up == "AVG" {
+    if arg_count == 1 { return Ok(()) }
+    return Err(Bind("wrong number of arguments to function " + name + "()"))
+  }
+  if up == "GROUP_CONCAT" {
+    if arg_count == 1 || arg_count == 2 { return Ok(()) }
+    return Err(Bind("wrong number of arguments to function GROUP_CONCAT()"))
+  }
+  if up == "MIN" || up == "MAX" {
+    if arg_count >= 1 { return Ok(()) }
+    return Err(Bind("wrong number of arguments to function " + name + "()"))
+  }
+  if up == "ABS" || up == "LENGTH" || up == "TYPEOF" || up == "UPPER" || up == "LOWER" || up == "HEX" || up == "QUOTE" || up == "ZEROBLOB" || up == "UNICODE" {
+    if arg_count == 1 { return Ok(()) }
+    return Err(Bind("wrong number of arguments to function " + name + "()"))
+  }
+  if up == "COALESCE" {
+    if arg_count >= 2 { return Ok(()) }
+    return Err(Bind("wrong number of arguments to function COALESCE()"))
+  }
+  if up == "IFNULL" || up == "NULLIF" {
+    if arg_count == 2 { return Ok(()) }
+    return Err(Bind("wrong number of arguments to function " + name + "()"))
+  }
+  if up == "SUBSTR" || up == "SUBSTRING" {
+    if arg_count == 2 || arg_count == 3 { return Ok(()) }
+    return Err(Bind("wrong number of arguments to function SUBSTR()"))
+  }
+  if up == "REPLACE" {
+    if arg_count == 3 { return Ok(()) }
+    return Err(Bind("wrong number of arguments to function REPLACE()"))
+  }
+  if up == "PRINTF" || up == "FORMAT" {
+    if arg_count >= 1 { return Ok(()) }
+    return Err(Bind("wrong number of arguments to function " + name + "()"))
+  }
+  if up == "RANDOM" || up == "LAST_INSERT_ROWID" || up == "CHANGES" || up == "TOTAL_CHANGES" {
+    if arg_count == 0 { return Ok(()) }
+    return Err(Bind("wrong number of arguments to function " + name + "()"))
+  }
+  Err(Bind("no such function: " + name))
+}
+
+///| Eagerly validates column references, ambiguities, collations, and function signatures
+///| before scanning rows or applying `LIMIT 0`.
+pub fn validate_expr[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  table_rowid_flags : Array[(String, Bool)],
+  aliases : Array[(String, Expr)],
+) -> Result[Unit, SqlError] {
+  validate_expr_ctx(catalog, expr, cols, table_rowid_flags, aliases, [], [], [], CatalogExtHooks::none())
+}
+
+pub fn validate_expr_ctx[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  table_rowid_flags : Array[(String, Bool)],
+  aliases : Array[(String, Expr)],
+  outer_scopes : Array[OuterMeta],
+  ctes : Array[CteTable],
+  visited_views : Array[String],
+  ext : CatalogExtHooks,
+  table_aliases : Array[(String, String)] = [],
+) -> Result[Unit, SqlError] {
+  match expr {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => Ok(())
+    Column(tbl, name) => {
+      match resolve_column_index(cols, tbl, name)? {
+        Some(_) => Ok(())
+        None => {
+          if tbl is None {
+            for entry in aliases {
+              let (aname, _) = entry
+              if ascii_eq_ignore_case(aname, name) {
+                return Ok(())
+              }
+            }
+          }
+          if is_rowid_name(name) {
+            match validate_rowid_column(table_rowid_flags, tbl, name) {
+              Ok(()) => return Ok(())
+              Err(_) => ()
+            }
+          }
+          // Search enclosing outer scopes (innermost to outermost) for correlated references.
+          let mut oi = outer_scopes.length() - 1
+          while oi >= 0 {
+            let os = outer_scopes[oi]
+            match resolve_column_index(os.cols, tbl, name)? {
+              Some(_) => return Ok(())
+              None => ()
+            }
+            if is_rowid_name(name) {
+              match validate_rowid_column(os.rowid_flags, tbl, name) {
+                Ok(()) => return Ok(())
+                Err(_) => ()
+              }
+            }
+            oi = oi - 1
+          }
+          Err(Bind("no such column: " + name))
+        }
+      }
+    }
+    Collate(inner, cname) => {
+      let _ = parse_collation(cname)?
+      validate_expr_ctx(catalog, inner, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)
+    }
+    Cast(inner, _) | Unary(_, inner) | IsNull(inner, _) | IsBool(inner, _, _) =>
+    validate_expr_ctx(catalog, inner, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)
+    Binary(_, a, b) | Glob(a, b, _) => {
+      validate_expr_ctx(catalog, a, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      validate_expr_ctx(catalog, b, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)
+    }
+    Match(a, b, _) => {
+      if virtual_match_target(a, cols, table_aliases, ext)? is None {
+        validate_expr_ctx(catalog, a, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      }
+      validate_expr_ctx(catalog, b, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)
+    }
+    Between(a, b, c, _) => {
+      validate_expr_ctx(catalog, a, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      validate_expr_ctx(catalog, b, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      validate_expr_ctx(catalog, c, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)
+    }
+    InList(a, items, _) => {
+      validate_expr_ctx(catalog, a, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      for it in items {
+        validate_expr_ctx(catalog, it, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      }
+      Ok(())
+    }
+    InSubquery(a, sub, _) => {
+      validate_expr_ctx(catalog, a, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      let next_outer : Array[OuterMeta] = []
+      for o in outer_scopes { next_outer.push(o) }
+      next_outer.push(OuterMeta::{ cols, rowid_flags: table_rowid_flags })
+      validate_select_ctx(catalog, sub, next_outer, ctes, visited_views, ext)
+    }
+    Like(a, b, esc, _) => {
+      validate_expr_ctx(catalog, a, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      validate_expr_ctx(catalog, b, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      match esc {
+        Some(e) => validate_expr_ctx(catalog, e, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)
+        None => Ok(())
+      }
+    }
+    Case(base, branches, else_e) => {
+      match base {
+        Some(b) => validate_expr_ctx(catalog, b, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+        None => ()
+      }
+      for br in branches {
+        let (w, t) = br
+        validate_expr_ctx(catalog, w, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+        validate_expr_ctx(catalog, t, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      }
+      match else_e {
+        Some(e) => validate_expr_ctx(catalog, e, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)
+        None => Ok(())
+      }
+    }
+    Call(name, _, args, is_star) => {
+      validate_function_signature_ctx(catalog, name, args.length(), is_star, false, ext)?
+      for a in args {
+        validate_expr_ctx(catalog, a, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      }
+      Ok(())
+    }
+    WindowCall(name, _, args, is_star, filter_opt, over_opt) => {
+      let has_over = match over_opt { Some(_) => true; None => false }
+      validate_function_signature_ctx(catalog, name, args.length(), is_star, has_over, ext)?
+      for a in args {
+        validate_expr_ctx(catalog, a, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      }
+      match filter_opt {
+        Some(fe) => validate_expr_ctx(catalog, fe, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+        None => ()
+      }
+      match over_opt {
+        Some(ws) => {
+          for pe in ws.partition_by {
+            validate_expr_ctx(catalog, pe, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+          }
+          for oe in ws.order_by {
+            validate_expr_ctx(catalog, oe.expr, cols, table_rowid_flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+          }
+        }
+        None => ()
+      }
+      Ok(())
+    }
+    Subquery(sub) | Exists(sub, _) => {
+      let next_outer : Array[OuterMeta] = []
+      for o in outer_scopes { next_outer.push(o) }
+      next_outer.push(OuterMeta::{ cols, rowid_flags: table_rowid_flags })
+      validate_select_ctx(catalog, sub, next_outer, ctes, visited_views, ext)
+    }
+    RaiseExpr(_, _) => Ok(())
+  }
+}
+
+fn validate_rowid_column(
+  flags : Array[(String, Bool)],
+  tbl : Option[String],
+  name : String,
+) -> Result[Unit, SqlError] {
+  let mut found = 0
+  for entry in flags {
+    let (alias, has_rid) = entry
+    let ok =
+    match tbl {
+      Some(t) => ascii_eq_ignore_case(alias, t)
+      None => true
+    }
+    if ok && has_rid {
+      found = found + 1
+    }
+  }
+  if found == 1 {
+    Ok(())
+  } else if found > 1 {
+    Err(Bind("ambiguous column name: " + name))
+  } else {
+    Err(Bind("no such column: " + name))
+  }
+}
+
+///| Checks recursively whether an expression contains a window function call (`OVER ...`).
+pub fn expr_contains_window(expr : Expr) -> Bool {
+  match expr {
+    WindowCall(_, _, args, _, filter_opt, over_opt) => {
+      if match over_opt { Some(_) => true; None => false } {
+        return true
+      }
+      for a in args {
+        if expr_contains_window(a) { return true }
+      }
+      match filter_opt { Some(fe) => expr_contains_window(fe); None => false }
+    }
+    Call(_, _, args, _) => {
+      for a in args {
+        if expr_contains_window(a) { return true }
+      }
+      false
+    }
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) =>
+    expr_contains_window(e)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) =>
+    expr_contains_window(a) || expr_contains_window(b)
+    Between(a, b, c, _) =>
+    expr_contains_window(a) || expr_contains_window(b) || expr_contains_window(c)
+    InList(e, items, _) => {
+      if expr_contains_window(e) { return true }
+      for it in items {
+        if expr_contains_window(it) { return true }
+      }
+      false
+    }
+    InSubquery(e, _, _) => expr_contains_window(e)
+    Like(a, b, esc, _) => {
+      if expr_contains_window(a) || expr_contains_window(b) { return true }
+      match esc { Some(e) => expr_contains_window(e); None => false }
+    }
+    Case(base, branches, else_e) => {
+      match base { Some(b) => if expr_contains_window(b) { return true }; None => () }
+      for br in branches {
+        let (w, t) = br
+        if expr_contains_window(w) || expr_contains_window(t) { return true }
+      }
+      match else_e { Some(e) => expr_contains_window(e); None => false }
+    }
+    _ => false
+  }
+}
+
+///| Checks recursively whether an expression contains an aggregate function call (not window).
+pub fn expr_contains_aggregate(expr : Expr) -> Bool {
+  match expr {
+    Call(name, _, args, is_star) => {
+      if is_aggregate_call(name, args.length(), is_star) {
+        return true
+      }
+      for a in args {
+        if expr_contains_aggregate(a) {
+          return true
+        }
+      }
+      false
+    }
+    WindowCall(name, _, args, is_star, filter_opt, over_opt) => {
+      match over_opt {
+        Some(_) => {
+          // A window call itself is NOT a regular aggregate, though its arguments / PARTITION BY / ORDER BY may contain aggregates.
+          for a in args {
+            if expr_contains_aggregate(a) { return true }
+          }
+          match filter_opt { Some(fe) => if expr_contains_aggregate(fe) { return true }; None => () }
+          false
+        }
+        None => {
+          if is_aggregate_call(name, args.length(), is_star) {
+            return true
+          }
+          for a in args {
+            if expr_contains_aggregate(a) { return true }
+          }
+          match filter_opt { Some(fe) => expr_contains_aggregate(fe); None => false }
+        }
+      }
+    }
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) =>
+    expr_contains_aggregate(e)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) =>
+    expr_contains_aggregate(a) || expr_contains_aggregate(b)
+    Between(a, b, c, _) =>
+    expr_contains_aggregate(a) || expr_contains_aggregate(b) || expr_contains_aggregate(c)
+    InList(e, items, _) => {
+      if expr_contains_aggregate(e) { return true }
+      for it in items {
+        if expr_contains_aggregate(it) { return true }
+      }
+      false
+    }
+    InSubquery(e, _, _) => expr_contains_aggregate(e)
+    Like(a, b, esc, _) => {
+      if expr_contains_aggregate(a) || expr_contains_aggregate(b) { return true }
+      match esc { Some(e) => expr_contains_aggregate(e); None => false }
+    }
+    Case(base, branches, else_e) => {
+      match base { Some(b) => if expr_contains_aggregate(b) { return true }; None => () }
+      for br in branches {
+        let (w, t) = br
+        if expr_contains_aggregate(w) || expr_contains_aggregate(t) { return true }
+      }
+      match else_e { Some(e) => expr_contains_aggregate(e); None => false }
+    }
+    _ => false
+  }
+}
+
+///| Evaluates an expression over a single row (or a group of rows when `group_rows` is `Some`).
+pub fn eval_expr[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+) -> Result[Value, SqlError] {
+  let (v, _) = eval_expr_sub(catalog, expr, cols, row, group_rows, params, EvalCtx::empty())?
+  Ok(v)
+}
+
+pub fn eval_expr_ctx[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  let (v, _) = eval_expr_sub(catalog, expr, cols, row, group_rows, params, ctx)?
+  Ok(v)
+}
+
+fn expr_affinity_ctx[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Affinity {
+  match expr {
+    Column(tbl, name) => {
+      match resolve_column_index(cols, tbl, name) {
+        Ok(Some(idx)) => return cols[idx].affinity
+        _ => ()
+      }
+      if is_rowid_name(name) {
+        return AffInteger
+      }
+      let mut oi = ctx.outer_scopes.length() - 1
+      while oi >= 0 {
+        match resolve_column_index(ctx.outer_scopes[oi].cols, tbl, name) {
+          Ok(Some(idx)) => return ctx.outer_scopes[oi].cols[idx].affinity
+          _ => ()
+        }
+        oi = oi - 1
+      }
+      AffNone
+    }
+    Cast(_, type_name) => derive_affinity(type_name)
+    Collate(inner, _) => expr_affinity_ctx(catalog, inner, cols, ctx)
+    Unary(Plus, _) => AffNone
+    Subquery(sub) => select_first_col_affinity_in_ctx(catalog, sub, ctx)
+    _ => AffNone
+  }
+}
+
+fn expr_collation_ctx(
+  expr : Expr,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Result[Option[sqlite_verify_core::Collation], SqlError] {
+  match expr {
+    Collate(_, cname) => Ok(Some(parse_collation(cname)?))
+    Column(tbl, name) => {
+      match resolve_column_index(cols, tbl, name)? {
+        Some(idx) => return Ok(Some(cols[idx].collation))
+        None => ()
+      }
+      let mut oi = ctx.outer_scopes.length() - 1
+      while oi >= 0 {
+        match resolve_column_index(ctx.outer_scopes[oi].cols, tbl, name)? {
+          Some(idx) => return Ok(Some(ctx.outer_scopes[oi].cols[idx].collation))
+          None => ()
+        }
+        oi = oi - 1
+      }
+      Ok(None)
+    }
+    Unary(Plus, inner) | Cast(inner, _) => expr_collation_ctx(inner, cols, ctx)
+    _ => Ok(None)
+  }
+}
+
+fn pick_comparison_collation_ctx(
+  lhs : Expr,
+  rhs : Expr,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Result[sqlite_verify_core::Collation, SqlError] {
+  let lc = expr_collation_ctx(lhs, cols, ctx)?
+  let rc = expr_collation_ctx(rhs, cols, ctx)?
+  let lexp = has_explicit_collate(lhs)
+  let rexp = has_explicit_collate(rhs)
+  if lexp {
+    match lc { Some(c) => return Ok(c); None => () }
+  }
+  if rexp {
+    match rc { Some(c) => return Ok(c); None => () }
+  }
+  match lc {
+    Some(c) => Ok(c)
+    None =>
+    match rc {
+      Some(c) => Ok(c)
+      None => Ok(sqlite_verify_core::Collation::Binary)
+    }
+  }
+}
+
+///| Evaluates an expression returning `(Value, subtype)` with full outer-scope & CTE context.
+pub fn eval_expr_sub[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[(Value, Int), SqlError] {
+  if ctx.update_cache is Some(cache) {
+    let cached = match expr {
+      Subquery(sub) if sub.update_cache_slot is Some(slot) =>
+      Some((slot, Subquery(SelectStmt::{ ..sub, update_cache_slot: None })))
+      Exists(sub, negated) if sub.update_cache_slot is Some(slot) =>
+      Some((slot, Exists(SelectStmt::{ ..sub, update_cache_slot: None }, negated)))
+      _ => None
+    }
+    if cached is Some((slot, query)) {
+      if cache[slot] is Some(ScalarValue(value, subtype)) { return Ok((value, subtype)) }
+      let (value, subtype) = eval_expr_sub(catalog, query, cols, row, group_rows, params, ctx)?
+      cache[slot] = Some(ScalarValue(value, subtype))
+      return Ok((value, subtype))
+    }
+  }
+  match expr {
+    NullLit => Ok((Null, 0))
+    IntLit(i) => Ok((Integer(i), 0))
+    RealLit(d) => Ok((Value::from_double(d), 0))
+    StringLit(s) => Ok((Text(s), 0))
+    BlobLit(b) => Ok((Blob(b), 0))
+    BoolLit(b) => Ok((bool_to_value(b), 0))
+    Param(pref) =>
+    match pref {
+      Anonymous(idx) | Indexed(idx) => Ok((params.get_positional(idx), 0))
+      Named(name) => Ok((params.get_named(name), 0))
+    }
+    Column(tbl, name) => {
+      match resolve_column_index(cols, tbl, name)? {
+        Some(idx) => {
+          let sub = if idx < ctx.row_subtypes.length() { ctx.row_subtypes[idx] } else { 0 }
+          return Ok((row.values[idx], sub))
+        }
+        None => ()
+      }
+      if is_rowid_name(name) {
+        match resolve_rowid_column(row, tbl, name) {
+          Ok(rv) => return Ok((rv, 0))
+          Err(_) => ()
+        }
+      }
+      // Correlated outer scope lookup (innermost to outermost).
+      let mut oi = ctx.outer_scopes.length() - 1
+      while oi >= 0 {
+        let os = ctx.outer_scopes[oi]
+        match resolve_column_index(os.cols, tbl, name)? {
+          Some(idx) => {
+            let sub = if idx < os.row_subtypes.length() { os.row_subtypes[idx] } else { 0 }
+            return Ok((os.row.values[idx], sub))
+          }
+          None => ()
+        }
+        if is_rowid_name(name) {
+          match resolve_rowid_column(os.row, tbl, name) {
+            Ok(rv) => return Ok((rv, 0))
+            Err(_) => ()
+          }
+        }
+        oi = oi - 1
+      }
+      Err(Bind("no such column: " + name))
+    }
+    Collate(inner, _) => eval_expr_sub(catalog, inner, cols, row, group_rows, params, ctx)
+    Cast(inner, type_name) => {
+      let (v, _) = eval_expr_sub(catalog, inner, cols, row, group_rows, params, ctx)?
+      Ok((cast_value(v, derive_affinity(type_name)), 0))
+    }
+    Unary(op, inner) => {
+      let (v, sub) = eval_expr_sub(catalog, inner, cols, row, group_rows, params, ctx)?
+      match op {
+        Plus => Ok((v, sub))
+        Minus => Ok((eval_unary_minus(v)?, 0))
+        BitNot =>
+        match v {
+          Null => Ok((Null, 0))
+          _ => Ok((Integer(value_to_int64_for_bitop(v) ^ -1L), 0))
+        }
+        Not =>
+        match value_to_bool(v) {
+          None => Ok((Null, 0))
+          Some(b) => Ok((bool_to_value(!b), 0))
+        }
+      }
+    }
+    Binary(op, lhs, rhs) => Ok((eval_binary_ctx(catalog, op, lhs, rhs, cols, row, group_rows, params, ctx)?, 0))
+    IsNull(inner, negated) => {
+      let (v, _) = eval_expr_sub(catalog, inner, cols, row, group_rows, params, ctx)?
+      let is_n = v.is_null()
+      Ok((bool_to_value(if negated { !is_n } else { is_n }), 0))
+    }
+    IsBool(inner, want_true, negated) => {
+      let (v, _) = eval_expr_sub(catalog, inner, cols, row, group_rows, params, ctx)?
+      let matched =
+      match value_to_bool(v) {
+        None => false
+        Some(b) => b == want_true
+      }
+      Ok((bool_to_value(if negated { !matched } else { matched }), 0))
+    }
+    Between(val_e, low_e, high_e, negated) => {
+      let ge_v = eval_comparison_ctx(catalog, Ge, val_e, low_e, cols, row, group_rows, params, ctx)?
+      let le_v = eval_comparison_ctx(catalog, Le, val_e, high_e, cols, row, group_rows, params, ctx)?
+      let and_v = eval_three_valued_and(ge_v, le_v)
+      if negated {
+        match value_to_bool(and_v) {
+          None => Ok((Null, 0))
+          Some(b) => Ok((bool_to_value(!b), 0))
+        }
+      } else {
+        Ok((and_v, 0))
+      }
+    }
+    InList(val_e, items, negated) => {
+      let (lv, _) = eval_expr_sub(catalog, val_e, cols, row, group_rows, params, ctx)?
+      if items.length() == 0 {
+        return Ok((bool_to_value(negated), 0))
+      }
+      if lv.is_null() {
+        return Ok((Null, 0))
+      }
+      let laff = expr_affinity_ctx(catalog, val_e, cols, ctx)
+      let lcoll =
+      match expr_collation_ctx(val_e, cols, ctx)? {
+        Some(c) => c
+        None => sqlite_verify_core::Collation::Binary
+      }
+      let mut saw_null = false
+      for it in items {
+        let (rv, _) = eval_expr_sub(catalog, it, cols, row, group_rows, params, ctx)?
+        if rv.is_null() {
+          saw_null = true
+        } else {
+          let ord = compare_with_affinity(lv, laff, rv, AffNone, lcoll)
+          if ord == 0 {
+            return Ok((bool_to_value(!negated), 0))
+          }
+        }
+      }
+      if saw_null {
+        Ok((Null, 0))
+      } else {
+        Ok((bool_to_value(negated), 0))
+      }
+    }
+    InSubquery(val_e, sub, negated) => {
+      let (lv, _) = eval_expr_sub(catalog, val_e, cols, row, group_rows, params, ctx)?
+      let sub_ctx = ctx.push_outer_with_group(cols, row, group_rows)
+      let (res, meta, _) = execute_select_full(catalog, sub, params, sub_ctx, [])?
+      if res.columns.length() != 1 {
+        return Err(Runtime("sub-select returns " + res.columns.length().to_string() + " columns - expected 1"))
+      }
+      if res.rows.length() == 0 {
+        return Ok((bool_to_value(negated), 0))
+      }
+      if lv.is_null() {
+        return Ok((Null, 0))
+      }
+      let laff = expr_affinity_ctx(catalog, val_e, cols, ctx)
+      let (raff, rcoll) =
+      if meta.length() > 0 { meta[0] } else { (AffNone, sqlite_verify_core::Collation::Binary) }
+      let coll =
+      match expr_collation_ctx(val_e, cols, ctx)? {
+        Some(c) => c
+        None => rcoll
+      }
+      let mut saw_null = false
+      for r in res.rows {
+        let rv = r[0]
+        if rv.is_null() {
+          saw_null = true
+        } else {
+          if compare_with_affinity(lv, laff, rv, raff, coll) == 0 {
+            return Ok((bool_to_value(!negated), 0))
+          }
+        }
+      }
+      if saw_null { Ok((Null, 0)) } else { Ok((bool_to_value(negated), 0)) }
+    }
+    Like(val_e, pat_e, esc_e, negated) => {
+      let (lv, _) = eval_expr_sub(catalog, val_e, cols, row, group_rows, params, ctx)?
+      let (pv, _) = eval_expr_sub(catalog, pat_e, cols, row, group_rows, params, ctx)?
+      let esc_cp : Option[Int] =
+      match esc_e {
+        Some(ee) => {
+          let (ev, _) = eval_expr_sub(catalog, ee, cols, row, group_rows, params, ctx)?
+          if ev.is_null() {
+            return Ok((Null, 0))
+          }
+          let es = value_to_text(ev)
+          let cps = utf8_codepoints_cstr(es)
+          if cps.length() != 1 {
+            return Err(Runtime("ESCAPE expression must be a single character"))
+          }
+          Some(cps[0])
+        }
+        None => None
+      }
+      if lv.is_null() || pv.is_null() {
+        return Ok((Null, 0))
+      }
+      let matched = eval_like(value_to_text(lv), value_to_text(pv), esc_cp)
+      Ok((bool_to_value(if negated { !matched } else { matched }), 0))
+    }
+    Glob(val_e, pat_e, negated) => {
+      let (lv, _) = eval_expr_sub(catalog, val_e, cols, row, group_rows, params, ctx)?
+      let (pv, _) = eval_expr_sub(catalog, pat_e, cols, row, group_rows, params, ctx)?
+      if lv.is_null() || pv.is_null() {
+        return Ok((Null, 0))
+      }
+      let matched = eval_glob(value_to_text(lv), value_to_text(pv))
+      Ok((bool_to_value(if negated { !matched } else { matched }), 0))
+    }
+    Match(lhs_e, pat_e, negated) => {
+      let (pv, _) = eval_expr_sub(catalog, pat_e, cols, row, group_rows, params, ctx)?
+      if virtual_match_target(lhs_e, cols, ctx.table_aliases, ctx.ext)? is Some((table, alias, column)) {
+        if ext_match_vtab(ctx.ext, table, column, pv) is Some(result) {
+          let ids = result?
+          for entry in row.table_rowids {
+            if ascii_eq_ignore_case(entry.0, alias) && entry.2 is Some(rowid) {
+              for id in ids {
+                if id == rowid { return Ok((bool_to_value(!negated), 0)) }
+              }
+              break
+            }
+          }
+          return Ok((bool_to_value(negated), 0))
+        }
+      }
+      Err(Runtime("unable to use function MATCH in the requested context"))
+    }
+    Case(base_opt, branches, else_opt) => {
+      match base_opt {
+        Some(base_e) => {
+          let (bv, _) = eval_expr_sub(catalog, base_e, cols, row, group_rows, params, ctx)?
+          let baff = expr_affinity_ctx(catalog, base_e, cols, ctx)
+          for br in branches {
+            let (we, te) = br
+            if !bv.is_null() {
+              let (wv, _) = eval_expr_sub(catalog, we, cols, row, group_rows, params, ctx)?
+              if !wv.is_null() {
+                let waff = expr_affinity_ctx(catalog, we, cols, ctx)
+                let coll = pick_comparison_collation_ctx(base_e, we, cols, ctx)?
+                if compare_with_affinity(bv, baff, wv, waff, coll) == 0 {
+                  return eval_expr_sub(catalog, te, cols, row, group_rows, params, ctx)
+                }
+              }
+            }
+          }
+        }
+        None => {
+          for br in branches {
+            let (we, te) = br
+            if eval_predicate(catalog, we, cols, row, group_rows, params, ctx)? {
+              return eval_expr_sub(catalog, te, cols, row, group_rows, params, ctx)
+            }
+          }
+        }
+      }
+      match else_opt {
+        Some(ee) => eval_expr_sub(catalog, ee, cols, row, group_rows, params, ctx)
+        None => Ok((Null, 0))
+      }
+    }
+    WindowCall(name, distinct, args, is_star, filter_opt, over_opt) => {
+      match over_opt {
+        Some(_) => Err(Runtime("misuse of window function " + name + "()"))
+        None => {
+          if is_aggregate_call(name, args.length(), is_star) {
+            if !is_star && args.length() > 0 && !expr_list_refs_cols(args, cols) {
+              match find_outer_agg_scope(args, ctx) {
+                Some((o_cols, o_rows, o_ctx)) => {
+                  let v = eval_aggregate_ctx(catalog, name, distinct, args, is_star, filter_opt, o_cols, o_rows, params, o_ctx)?
+                  return Ok((v, 0))
+                }
+                None => ()
+              }
+            }
+            let rows_for_agg =
+            match group_rows {
+              Some(gr) => gr
+              None => [row]
+            }
+            let v = eval_aggregate_ctx(catalog, name, distinct, args, is_star, filter_opt, cols, rows_for_agg, params, ctx)?
+            return Ok((v, 0))
+          }
+          Err(Runtime("FILTER clause may only be used with aggregate window functions"))
+        }
+      }
+    }
+    Call(name, distinct, args, is_star) => {
+      if is_aggregate_call(name, args.length(), is_star) {
+        if !is_star && args.length() > 0 && !expr_list_refs_cols(args, cols) {
+          match find_outer_agg_scope(args, ctx) {
+            Some((o_cols, o_rows, o_ctx)) => {
+              let v = eval_aggregate_ctx(catalog, name, distinct, args, is_star, None, o_cols, o_rows, params, o_ctx)?
+              return Ok((v, 0))
+            }
+            None => ()
+          }
+        }
+        let rows_for_agg =
+        match group_rows {
+          Some(gr) => gr
+          None => [row]
+        }
+        let v = eval_aggregate_ctx(catalog, name, distinct, args, is_star, None, cols, rows_for_agg, params, ctx)?
+        return Ok((v, 0))
+      }
+      let up = ascii_upper_string(name)
+      if up == "SUBTYPE" {
+        if args.length() != 1 { return Err(Runtime("SUBTYPE requires 1 argument")) }
+        let (_, sub) = eval_expr_sub(catalog, args[0], cols, row, group_rows, params, ctx)?
+        return Ok((Integer(sub.to_int64()), 0))
+      }
+      if up == "LAST_INSERT_ROWID" {
+        if args.length() != 0 { return Err(Runtime("LAST_INSERT_ROWID takes 0 arguments")) }
+        return Ok((Integer(catalog.get_last_insert_rowid()), 0))
+      }
+      if up == "CHANGES" {
+        if args.length() != 0 { return Err(Runtime("CHANGES takes 0 arguments")) }
+        return Ok((Integer(catalog.get_changes()), 0))
+      }
+      if up == "TOTAL_CHANGES" {
+        if args.length() != 0 { return Err(Runtime("TOTAL_CHANGES takes 0 arguments")) }
+        return Ok((Integer(catalog.get_total_changes()), 0))
+      }
+      // Lazy evaluation for COALESCE and IFNULL (preserving subtype of chosen value)!
+      if up == "COALESCE" {
+        if args.length() < 2 { return Err(Runtime("COALESCE requires at least 2 arguments")) }
+        for a in args {
+          let (v, sub) = eval_expr_sub(catalog, a, cols, row, group_rows, params, ctx)?
+          if !v.is_null() {
+            return Ok((v, sub))
+          }
+        }
+        return Ok((Null, 0))
+      }
+      if up == "IFNULL" {
+        if args.length() != 2 { return Err(Runtime("IFNULL requires 2 arguments")) }
+        let (v0, sub0) = eval_expr_sub(catalog, args[0], cols, row, group_rows, params, ctx)?
+        if !v0.is_null() {
+          return Ok((v0, sub0))
+        }
+        return eval_expr_sub(catalog, args[1], cols, row, group_rows, params, ctx)
+      }
+      if up == "NULLIF" {
+        if args.length() != 2 { return Err(Runtime("NULLIF requires 2 arguments")) }
+        let (v0, sub0) = eval_expr_sub(catalog, args[0], cols, row, group_rows, params, ctx)?
+        let (v1, _) = eval_expr_sub(catalog, args[1], cols, row, group_rows, params, ctx)?
+        if v0.is_null() { return Ok((Null, 0)) }
+        let coll = pick_comparison_collation_ctx(args[0], args[1], cols, ctx)?
+        if !v1.is_null() && compare_values(v0, v1, coll) == 0 {
+          return Ok((Null, 0))
+        }
+        return Ok((v0, sub0))
+      }
+      if up == "MIN" || up == "MAX" {
+        if args.length() < 2 { return Err(Runtime("scalar " + up + " requires at least 2 arguments")) }
+        let mut coll = sqlite_verify_core::Collation::Binary
+        let mut found_explicit = false
+        let mut found_col = false
+        for a in args {
+          let c = expr_collation_ctx(a, cols, ctx)?
+          match c {
+            Some(cc) =>
+            if has_explicit_collate(a) && !found_explicit {
+              coll = cc
+              found_explicit = true
+            } else if !found_explicit && !found_col {
+              coll = cc
+              found_col = true
+            }
+            None => ()
+          }
+        }
+        let eval_args : Array[Value] = []
+        for a in args {
+          let (av, _) = eval_expr_sub(catalog, a, cols, row, group_rows, params, ctx)?
+          eval_args.push(av)
+        }
+        for v in eval_args {
+          if v.is_null() {
+            return Ok((Null, 0))
+          }
+        }
+        let mut best = eval_args[0]
+        let mut i = 1
+        while i < eval_args.length() {
+          let v = eval_args[i]
+          let ord = compare_values(v, best, coll)
+          if (up == "MIN" && ord <= 0) || (up == "MAX" && ord > 0) {
+            best = v
+          }
+          i = i + 1
+        }
+        return Ok((best, 0))
+      }
+      let eval_pairs : Array[(Value, Int)] = []
+      let eval_args : Array[Value] = []
+      for a in args {
+        let pair = eval_expr_sub(catalog, a, cols, row, group_rows, params, ctx)?
+        eval_pairs.push(pair)
+        eval_args.push(pair.0)
+      }
+      match ext_call_scalar(ctx.ext, name, eval_pairs) {
+        Some(res) => return res
+        None => ()
+      }
+      let v = eval_scalar_function(name, eval_args)?
+      Ok((v, 0))
+    }
+    Subquery(sub) => {
+      let sub_ctx = ctx.push_outer_with_group(cols, row, group_rows)
+      // Lazy UNION ALL scalar subquery: if no ORDER BY / OFFSET and all compound ops are UNION ALL,
+      // evaluate branch-by-branch with LIMIT 1 after validating column counts.
+      let mut all_union_all = sub.compound_terms.length() > 0 && sub.order_by.length() == 0 && sub.offset is None
+      for term in sub.compound_terms {
+        match term.0 { UnionAll => (); _ => all_union_all = false }
+      }
+      if all_union_all {
+        let outer_meta : Array[OuterMeta] = []
+        for os in sub_ctx.outer_scopes {
+          let flags : Array[(String, Bool)] = []
+          for tr in os.row.table_rowids { flags.push((tr.0, tr.1)) }
+          outer_meta.push(OuterMeta::{ cols: os.cols, rowid_flags: flags })
+        }
+        let sub_ncols = validate_select_ncols_ctx(catalog, sub, outer_meta, sub_ctx.ctes, [], ctx.ext)?
+        if sub_ncols != 1 {
+          return Err(Bind("sub-select returns " + sub_ncols.to_string() + " columns - expected 1"))
+        }
+        match sub.limit {
+          Some(le) => {
+            let lv = eval_expr_ctx(catalog, le, [], EvalRow::empty(), None, params, sub_ctx)?
+            let lim_n = parse_strict_limit_int(lv)?
+            if lim_n == 0L {
+              return Ok((Null, 0))
+            }
+          }
+          None => ()
+        }
+        let eff_ctx =
+        match sub.with_clause {
+          Some(wc) => {
+            let ctes = eval_with_clause_for_select(catalog, wc, Some(sub), params, sub_ctx, [])?
+            EvalCtx::{ update_cache: sub_ctx.update_cache, outer_scopes: sub_ctx.outer_scopes, ctes, row_subtypes: [], table_aliases: [], ext: ctx.ext }
+          }
+          None => sub_ctx
+        }
+        let first_branch = SelectStmt::{
+          update_cache_slot: None,
+          with_clause: None,
+          distinct: sub.distinct,
+          columns: sub.columns,
+          values_rows: sub.values_rows,
+          from: sub.from,
+          where_clause: sub.where_clause,
+          group_by: sub.group_by,
+          having: sub.having,
+          windows: sub.windows,
+          order_by: [],
+          limit: Some(IntLit(1L)),
+          offset: None,
+          compound_terms: [],
+        }
+        let (r0, _, _) = execute_select_core_full(catalog, first_branch, params, eff_ctx, [])?
+        if r0.columns.length() != 1 {
+          return Err(Runtime("scalar subquery must return exactly 1 column"))
+        }
+        if r0.rows.length() > 0 {
+          return Ok((r0.rows[0][0], 0))
+        }
+        for term in sub.compound_terms {
+          let mut br = term.1
+          if br.limit is None {
+            br = SelectStmt::{
+              update_cache_slot: None,
+              with_clause: br.with_clause,
+              distinct: br.distinct,
+              columns: br.columns,
+              values_rows: br.values_rows,
+              from: br.from,
+              where_clause: br.where_clause,
+              group_by: br.group_by,
+              having: br.having,
+              windows: br.windows,
+              order_by: [],
+              limit: Some(IntLit(1L)),
+              offset: None,
+              compound_terms: [],
+            }
+          }
+          let (rb, _, _) = execute_select_core_full(catalog, br, params, eff_ctx, [])?
+          if rb.columns.length() != 1 {
+            return Err(Runtime("scalar subquery must return exactly 1 column"))
+          }
+          if rb.rows.length() > 0 {
+            return Ok((rb.rows[0][0], 0))
+          }
+        }
+        return Ok((Null, 0))
+      }
+      let (res, _, _) = execute_select_full(catalog, sub, params, sub_ctx, [])?
+      if res.columns.length() != 1 {
+        return Err(Runtime("scalar subquery must return exactly 1 column"))
+      }
+      if res.rows.length() == 0 {
+        Ok((Null, 0))
+      } else {
+        // SQLite strips subtypes across scalar subquery boundaries.
+        Ok((res.rows[0][0], 0))
+      }
+    }
+    Exists(sub, negated) => {
+      let sub_ctx = ctx.push_outer_with_group(cols, row, group_rows)
+      let has_distinct_window = sub.distinct && sub.offset is Some(_)
+      let eval_sub =
+      if !has_distinct_window && sub.compound_terms.length() == 0 && sub.values_rows is None && sub.group_by.length() == 0 && sub.having is None && !select_list_has_agg_or_window(sub.columns) {
+        // Validate original subquery columns first, then substitute any SELECT-list aliases
+        // referenced in WHERE and discard unused projection expressions (e.g. abs(INT64_MIN)).
+        let outer_meta : Array[OuterMeta] = []
+        for os in sub_ctx.outer_scopes {
+          let flags : Array[(String, Bool)] = []
+          for tr in os.row.table_rowids { flags.push((tr.0, tr.1)) }
+          outer_meta.push(OuterMeta::{ cols: os.cols, rowid_flags: flags })
+        }
+        validate_select_ctx(catalog, sub, outer_meta, sub_ctx.ctes, [], ctx.ext)?
+        let rewritten_where : Option[Expr] =
+        match sub.where_clause {
+          Some(we) => {
+            let sub_ctes =
+            match sub.with_clause {
+              Some(wc) => bind_with_cte_stubs(catalog, wc, Some(sub), outer_meta, sub_ctx.ctes, [], ctx.ext)?
+              None => sub_ctx.ctes
+            }
+            let (fcols, _) = bind_from_schema_ctx(catalog, sub.from, outer_meta, sub_ctes, [], ctx.ext)?
+            let (_, _, aliases) = expand_select_list(sub.columns, fcols)?
+            Some(substitute_aliases(we, fcols, aliases))
+          }
+          None => None
+        }
+        SelectStmt::{
+          update_cache_slot: None,
+          with_clause: sub.with_clause,
+          distinct: false,
+          columns: [SelectItem::Expr(IntLit(1L), None, "1")],
+          values_rows: None,
+          from: sub.from,
+          where_clause: rewritten_where,
+          group_by: [],
+          having: None,
+          windows: [],
+          order_by: [],
+          limit: if sub.limit is None && sub.offset is None { Some(IntLit(1L)) } else { sub.limit },
+          offset: sub.offset,
+          compound_terms: [],
+        }
+      } else {
+        sub
+      }
+      let (res, _, _) = execute_select_full(catalog, eval_sub, params, sub_ctx, [])?
+      let exists = res.rows.length() > 0
+      Ok((bool_to_value(if negated { !exists } else { exists }), 0))
+    }
+    RaiseExpr(act, msg_opt) => {
+      let msg = match msg_opt { Some(m) => m; None => "" }
+      Err(TriggerRaise(act, msg))
+    }
+  }
+}
+
+fn resolve_rowid_column(
+  row : EvalRow,
+  tbl : Option[String],
+  name : String,
+) -> Result[Value, SqlError] {
+  let mut found : Option[Option[Int64]] = None
+  for entry in row.table_rowids {
+    let (alias, has_rid, rid) = entry
+    let ok =
+    match tbl {
+      Some(t) => ascii_eq_ignore_case(alias, t)
+      None => true
+    }
+    if ok && has_rid {
+      match found {
+        Some(_) => return Err(Bind("ambiguous column name: " + name))
+        None => found = Some(rid)
+      }
+    }
+  }
+  match found {
+    Some(Some(id)) => Ok(Integer(id))
+    Some(None) => Ok(Null)
+    None => Err(Bind("no such column: " + name))
+  }
+}
+
+fn eval_unary_minus(v : Value) -> Result[Value, SqlError] {
+  match v {
+    Null => Ok(Null)
+    Integer(i) =>
+    if i == i64_min() {
+      Ok(Real(9223372036854775808.0))
+    } else {
+      Ok(Integer(-i))
+    }
+    Real(d) => Ok(Value::from_double(0.0 - d))
+    Text(_) | Blob(_) => {
+      let num = coerce_to_numeric_for_arith(v)
+      eval_unary_minus(num)
+    }
+  }
+}
+
+fn value_to_int64_for_bitop(v : Value) -> Int64 {
+  match v {
+    Null => 0L
+    Integer(i) => i
+    Real(d) => double_to_i64_saturating(d)
+    Text(s) => parse_prefix_int(s)
+    Blob(b) => parse_prefix_int(bytes_to_string_lossy(b))
+  }
+}
+
+fn eval_three_valued_and(lv : Value, rv : Value) -> Value {
+  match (value_to_bool(lv), value_to_bool(rv)) {
+    (Some(false), _) | (_, Some(false)) => Integer(0L)
+    (Some(true), Some(true)) => Integer(1L)
+    _ => Null
+  }
+}
+
+fn eval_three_valued_or(lv : Value, rv : Value) -> Value {
+  match (value_to_bool(lv), value_to_bool(rv)) {
+    (Some(true), _) | (_, Some(true)) => Integer(1L)
+    (Some(false), Some(false)) => Integer(0L)
+    _ => Null
+  }
+}
+
+fn is_false_literal(expr : Expr) -> Bool {
+  expr is BoolLit(false) || expr is IntLit(0L)
+}
+
+fn is_true_literal(expr : Expr) -> Bool {
+  expr is BoolLit(true) || expr is IntLit(1L)
+}
+
+///| Tests for SQL TRUE (or FALSE with want_true=false). NULL matches neither.
+pub fn eval_predicate[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+  want_true : Bool = true,
+) -> Result[Bool, SqlError] {
+  let matches = fn(value : Expr, want : Bool) {
+    eval_predicate(catalog, value, cols, row, group_rows, params, ctx, want)
+  }
+  match expr {
+    Unary(Not, inner) => matches(inner, !want_true)
+    IsBool(inner, target, negated) => Ok((matches(inner, target)? != negated) == want_true)
+    Binary(And, left, right) => {
+      if is_false_literal(left) || is_false_literal(right) { return Ok(!want_true) }
+      if matches(left, want_true)? != want_true { return Ok(!want_true) }
+      matches(right, want_true)
+    }
+    Binary(Or, left, right) => {
+      if is_true_literal(left) || is_true_literal(right) { return Ok(want_true) }
+      if matches(left, want_true)? == want_true { return Ok(want_true) }
+      matches(right, want_true)
+    }
+    _ => {
+      let value = eval_expr_ctx(catalog, expr, cols, row, group_rows, params, ctx)?
+      Ok(value_to_bool(value) is Some(truth) && truth == want_true)
+    }
+  }
+}
+
+fn eval_binary_ctx[C : ReadCatalog](
+  catalog : C,
+  op : BinaryOp,
+  lhs : Expr,
+  rhs : Expr,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  match op {
+    And => {
+      if is_false_literal(lhs) || is_false_literal(rhs) { return Ok(Integer(0L)) }
+      let lv = eval_expr_ctx(catalog, lhs, cols, row, group_rows, params, ctx)?
+      let rv = eval_expr_ctx(catalog, rhs, cols, row, group_rows, params, ctx)?
+      return Ok(eval_three_valued_and(lv, rv))
+    }
+    Or => {
+      if is_true_literal(lhs) || is_true_literal(rhs) { return Ok(Integer(1L)) }
+      let lv = eval_expr_ctx(catalog, lhs, cols, row, group_rows, params, ctx)?
+      let rv = eval_expr_ctx(catalog, rhs, cols, row, group_rows, params, ctx)?
+      return Ok(eval_three_valued_or(lv, rv))
+    }
+    Eq | Neq | Lt | Le | Gt | Ge | Is | IsNot =>
+    return eval_comparison_ctx(catalog, op, lhs, rhs, cols, row, group_rows, params, ctx)
+    Concat => {
+      let lv = eval_expr_ctx(catalog, lhs, cols, row, group_rows, params, ctx)?
+      let rv = eval_expr_ctx(catalog, rhs, cols, row, group_rows, params, ctx)?
+      if lv.is_null() || rv.is_null() {
+        return Ok(Null)
+      }
+      return Ok(Text(value_to_text(lv) + value_to_text(rv)))
+    }
+    BitAnd | BitOr | Shl | Shr => {
+      let lv = eval_expr_ctx(catalog, lhs, cols, row, group_rows, params, ctx)?
+      let rv = eval_expr_ctx(catalog, rhs, cols, row, group_rows, params, ctx)?
+      if lv.is_null() || rv.is_null() {
+        return Ok(Null)
+      }
+      let a = value_to_int64_for_bitop(lv)
+      let b = value_to_int64_for_bitop(rv)
+      match op {
+        BitAnd => return Ok(Integer(a & b))
+        BitOr => return Ok(Integer(a | b))
+        Shl => {
+          if b >= 64L { return Ok(Integer(0L)) }
+          if b <= -64L { return Ok(Integer(if a < 0L { -1L } else { 0L })) }
+          if b < 0L { return Ok(Integer(a >> (-b).to_int())) }
+          return Ok(Integer((a.to_uint64() << b.to_int()).to_int64()))
+        }
+        Shr => {
+          if b >= 64L { return Ok(Integer(if a < 0L { -1L } else { 0L })) }
+          if b <= -64L { return Ok(Integer(0L)) }
+          if b < 0L { return Ok(Integer((a.to_uint64() << (-b).to_int()).to_int64())) }
+          return Ok(Integer(a >> b.to_int()))
+        }
+        _ => return Ok(Null)
+      }
+    }
+    Add | Sub | Mul | Div | Mod => {
+      let lv = eval_expr_ctx(catalog, lhs, cols, row, group_rows, params, ctx)?
+      let rv = eval_expr_ctx(catalog, rhs, cols, row, group_rows, params, ctx)?
+      if lv.is_null() || rv.is_null() {
+        return Ok(Null)
+      }
+      return Ok(eval_arith(op, lv, rv))
+    }
+  }
+}
+
+fn eval_arith(op : BinaryOp, lv : Value, rv : Value) -> Value {
+  let ln = coerce_to_numeric_for_arith(lv)
+  let rn = coerce_to_numeric_for_arith(rv)
+  match op {
+    Mod => {
+      // SQLite OP_Remainder: both operands convert via integer prefix (CAST AS INTEGER),
+      // guard INT64_MIN % -1 -> 0, and return Real if either numeric-coerced operand is Real.
+      let ia = value_to_int64_for_bitop(lv)
+      let ib = value_to_int64_for_bitop(rv)
+      if ib == 0L {
+        return Null
+      }
+      let rem = if ia == i64_min() && ib == -1L { 0L } else { ia % ib }
+      let both_int = (ln is Integer(_)) && (rn is Integer(_))
+      return if both_int { Integer(rem) } else { Real(rem.to_double()) }
+    }
+    _ => ()
+  }
+  match (ln, rn) {
+    (Integer(a), Integer(b)) =>
+    match op {
+      Add => {
+        if (b > 0L && a > i64_max() - b) || (b < 0L && a < i64_min() - b) {
+          Value::from_double(a.to_double() + b.to_double())
+        } else {
+          Integer(a + b)
+        }
+      }
+      Sub => {
+        if (b < 0L && a > i64_max() + b) || (b > 0L && a < i64_min() + b) {
+          Value::from_double(a.to_double() - b.to_double())
+        } else {
+          Integer(a - b)
+        }
+      }
+      Mul => {
+        let fa = a.to_double() * b.to_double()
+        if a == 0L || b == 0L {
+          Integer(0L)
+        } else if (a == i64_min() && b == -1L) || (b == i64_min() && a == -1L) {
+          Value::from_double(fa)
+        } else {
+          let prod = a * b
+          if prod / a != b { Value::from_double(fa) } else { Integer(prod) }
+        }
+      }
+      Div => {
+        if b == 0L {
+          Null
+        } else if a == i64_min() && b == -1L {
+          Real(9223372036854775808.0)
+        } else {
+          Integer(a / b)
+        }
+      }
+      _ => Null
+    }
+    _ => {
+      // Use `value_to_real_for_arith` on original operands so `'-0' * 1e308` preserves `-0.0`!
+      let fa = value_to_real_for_arith(lv)
+      let fb = value_to_real_for_arith(rv)
+      match op {
+        Add => Value::from_double(fa + fb)
+        Sub => Value::from_double(fa - fb)
+        Mul => Value::from_double(fa * fb)
+        Div => if fb == 0.0 { Null } else { Value::from_double(fa / fb) }
+        _ => Null
+      }
+    }
+  }
+}
+
+fn eval_comparison_ctx[C : ReadCatalog](
+  catalog : C,
+  op : BinaryOp,
+  lhs : Expr,
+  rhs : Expr,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  let lv = eval_expr_ctx(catalog, lhs, cols, row, group_rows, params, ctx)?
+  let rv = eval_expr_ctx(catalog, rhs, cols, row, group_rows, params, ctx)?
+  let is_op = match op { Is | IsNot => true; _ => false }
+  if lv.is_null() || rv.is_null() {
+    if is_op {
+      let both_null = lv.is_null() && rv.is_null()
+      return Ok(
+        bool_to_value(
+          match op {
+            Is => both_null
+            _ => !both_null
+          },
+        ),
+      )
+    }
+    return Ok(Null)
+  }
+  let laff = expr_affinity_ctx(catalog, lhs, cols, ctx)
+  let raff = expr_affinity_ctx(catalog, rhs, cols, ctx)
+  let coll = pick_comparison_collation_ctx(lhs, rhs, cols, ctx)?
+  let ord = compare_with_affinity(lv, laff, rv, raff, coll)
+  let res =
+  match op {
+    Eq | Is => ord == 0
+    Neq | IsNot => ord != 0
+    Lt => ord < 0
+    Le => ord <= 0
+    Gt => ord > 0
+    Ge => ord >= 0
+    _ => false
+  }
+  Ok(bool_to_value(res))
+}
+
+// ============================================================================
+// UTF-8 helpers (with NUL-truncation & U+FFFD replacement) + LIKE / GLOB
+// ============================================================================
+
+///| Decodes UTF-8 codepoints stopping at the first embedded `0x00` byte (SQLite C-string
+///| behavior for `length`, `like`, `glob`, `unicode`), replacing invalid UTF-8 bytes with U+FFFD.
+pub fn utf8_codepoints_cstr(s : String) -> Array[Int] {
+  let cps : Array[Int] = []
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b0 = s.code_unit_at(i)
+    if b0 == 0 {
+      break
+    }
+    if b0 < 0x80 {
+      cps.push(b0)
+      i = i + 1
+    } else if (b0 & 0xE0) == 0xC0 && i + 1 < n && (s.code_unit_at(i + 1) & 0xC0) == 0x80 {
+      let cp = ((b0 & 0x1F) << 6) | (s.code_unit_at(i + 1) & 0x3F)
+      cps.push(if cp < 0x80 { 0xFFFD } else { cp })
+      i = i + 2
+    } else if (b0 & 0xF0) == 0xE0 && i + 2 < n && (s.code_unit_at(i + 1) & 0xC0) == 0x80 && (s.code_unit_at(i + 2) & 0xC0) == 0x80 {
+      let cp = ((b0 & 0x0F) << 12) | ((s.code_unit_at(i + 1) & 0x3F) << 6) | (s.code_unit_at(i + 2) & 0x3F)
+      cps.push(if cp < 0x800 { 0xFFFD } else { cp })
+      i = i + 3
+    } else if (b0 & 0xF8) == 0xF0 && i + 3 < n && (s.code_unit_at(i + 1) & 0xC0) == 0x80 && (s.code_unit_at(i + 2) & 0xC0) == 0x80 && (s.code_unit_at(i + 3) & 0xC0) == 0x80 {
+      let cp = ((b0 & 0x07) << 18) | ((s.code_unit_at(i + 1) & 0x3F) << 12) | ((s.code_unit_at(i + 2) & 0x3F) << 6) | (s.code_unit_at(i + 3) & 0x3F)
+      cps.push(if cp < 0x10000 || cp > 0x10FFFF { 0xFFFD } else { cp })
+      i = i + 4
+    } else {
+      cps.push(0xFFFD)
+      i = i + 1
+    }
+  }
+  cps
+}
+
+///| Decodes UTF-8 codepoints preserving embedded `0x00` bytes (for `SUBSTR`).
+pub fn utf8_codepoints(s : String) -> Array[Int] {
+  let cps : Array[Int] = []
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b0 = s.code_unit_at(i)
+    if b0 < 0x80 {
+      cps.push(b0)
+      i = i + 1
+    } else if (b0 & 0xE0) == 0xC0 && i + 1 < n && (s.code_unit_at(i + 1) & 0xC0) == 0x80 {
+      cps.push(((b0 & 0x1F) << 6) | (s.code_unit_at(i + 1) & 0x3F))
+      i = i + 2
+    } else if (b0 & 0xF0) == 0xE0 && i + 2 < n && (s.code_unit_at(i + 1) & 0xC0) == 0x80 && (s.code_unit_at(i + 2) & 0xC0) == 0x80 {
+      cps.push(((b0 & 0x0F) << 12) | ((s.code_unit_at(i + 1) & 0x3F) << 6) | (s.code_unit_at(i + 2) & 0x3F))
+      i = i + 3
+    } else if (b0 & 0xF8) == 0xF0 && i + 3 < n && (s.code_unit_at(i + 1) & 0xC0) == 0x80 && (s.code_unit_at(i + 2) & 0xC0) == 0x80 && (s.code_unit_at(i + 3) & 0xC0) == 0x80 {
+      cps.push(((b0 & 0x07) << 18) | ((s.code_unit_at(i + 1) & 0x3F) << 12) | ((s.code_unit_at(i + 2) & 0x3F) << 6) | (s.code_unit_at(i + 3) & 0x3F))
+      i = i + 4
+    } else {
+      cps.push(0xFFFD)
+      i = i + 1
+    }
+  }
+  cps
+}
+
+fn write_cp(sb : StringBuilder, cp : Int) -> Unit {
+  if cp < 0x80 {
+    sb.write_byte(cp.to_byte())
+  } else if cp < 0x800 {
+    sb.write_byte((0xC0 | (cp >> 6)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else if cp < 0x10000 {
+    sb.write_byte((0xE0 | (cp >> 12)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else {
+    sb.write_byte((0xF0 | (cp >> 18)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 12) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  }
+}
+
+fn ascii_fold_cp(cp : Int) -> Int {
+  if cp >= 65 && cp <= 90 { cp + 32 } else { cp }
+}
+
+///| SQLite `LIKE` matcher (ASCII case-insensitive, `%` and `_`, optional ESCAPE, stops at NUL).
+pub fn eval_like(text : String, pattern : String, escape : Option[Int]) -> Bool {
+  let t = utf8_codepoints_cstr(text)
+  let p = utf8_codepoints_cstr(pattern)
+  like_rec(t, 0, p, 0, escape)
+}
+
+fn like_rec(t : Array[Int], ti_in : Int, p : Array[Int], pi_in : Int, escape : Option[Int]) -> Bool {
+  let mut ti = ti_in
+  let mut pi = pi_in
+  let tlen = t.length()
+  let plen = p.length()
+  while pi < plen {
+    let pc = p[pi]
+    let is_esc =
+    match escape {
+      Some(ec) => pc == ec
+      None => false
+    }
+    if is_esc {
+      pi = pi + 1
+      if pi >= plen {
+        return false
+      }
+      if ti >= tlen || ascii_fold_cp(t[ti]) != ascii_fold_cp(p[pi]) {
+        return false
+      }
+      ti = ti + 1
+      pi = pi + 1
+    } else if pc == 37 {
+      while pi < plen && p[pi] == 37 {
+        pi = pi + 1
+      }
+      if pi == plen {
+        return true
+      }
+      let mut k = ti
+      while k <= tlen {
+        if like_rec(t, k, p, pi, escape) {
+          return true
+        }
+        k = k + 1
+      }
+      return false
+    } else if pc == 95 {
+      if ti >= tlen {
+        return false
+      }
+      ti = ti + 1
+      pi = pi + 1
+    } else {
+      if ti >= tlen || ascii_fold_cp(t[ti]) != ascii_fold_cp(pc) {
+        return false
+      }
+      ti = ti + 1
+      pi = pi + 1
+    }
+  }
+  ti == tlen
+}
+
+///| SQLite `GLOB` matcher (case-sensitive, `*`, `?`, `[...]`, stops at NUL).
+pub fn eval_glob(text : String, pattern : String) -> Bool {
+  let t = utf8_codepoints_cstr(text)
+  let p = utf8_codepoints_cstr(pattern)
+  glob_rec(t, 0, p, 0)
+}
+
+fn glob_rec(t : Array[Int], ti_in : Int, p : Array[Int], pi_in : Int) -> Bool {
+  let mut ti = ti_in
+  let mut pi = pi_in
+  let tlen = t.length()
+  let plen = p.length()
+  while pi < plen {
+    let pc = p[pi]
+    if pc == 42 {
+      while pi < plen && p[pi] == 42 {
+        pi = pi + 1
+      }
+      if pi == plen {
+        return true
+      }
+      let mut k = ti
+      while k <= tlen {
+        if glob_rec(t, k, p, pi) {
+          return true
+        }
+        k = k + 1
+      }
+      return false
+    } else if pc == 63 {
+      if ti >= tlen {
+        return false
+      }
+      ti = ti + 1
+      pi = pi + 1
+    } else if pc == 91 {
+      if ti >= tlen {
+        return false
+      }
+      let ch = t[ti]
+      pi = pi + 1
+      let mut invert = false
+      if pi < plen && p[pi] == 94 {
+        invert = true
+        pi = pi + 1
+      }
+      let mut seen = false
+      let mut first_in_class = true
+      let mut closed = false
+      while pi < plen {
+        if p[pi] == 93 && !first_in_class {
+          pi = pi + 1
+          closed = true
+          break
+        }
+        first_in_class = false
+        let c1 = p[pi]
+        if pi + 2 < plen && p[pi + 1] == 45 && p[pi + 2] != 93 {
+          let c2 = p[pi + 2]
+          if ch >= c1 && ch <= c2 {
+            seen = true
+          }
+          pi = pi + 3
+        } else {
+          if ch == c1 {
+            seen = true
+          }
+          pi = pi + 1
+        }
+      }
+      if !closed {
+        return false
+      }
+      let ok = if invert { !seen } else { seen }
+      if !ok {
+        return false
+      }
+      ti = ti + 1
+    } else {
+      if ti >= tlen || t[ti] != pc {
+        return false
+      }
+      ti = ti + 1
+      pi = pi + 1
+    }
+  }
+  ti == tlen
+}
+
+// ============================================================================
+// Scalar & Aggregate Built-in Functions
+// ============================================================================
+
+fn eval_scalar_function(name : String, args : Array[Value]) -> Result[Value, SqlError] {
+  let up = ascii_upper_string(name)
+  if up == "ABS" {
+    if args.length() != 1 { return Err(Runtime("ABS requires 1 argument")) }
+    let v = args[0]
+    match v {
+      Null => return Ok(Null)
+      Integer(i) =>
+      if i == i64_min() {
+        return Err(Runtime("integer overflow in ABS"))
+      } else {
+        return Ok(Integer(if i < 0L { -i } else { i }))
+      }
+      Real(d) =>
+      return Ok(Value::from_double(if d == 0.0 { 0.0 } else if d < 0.0 { -d } else { d }))
+      Text(s) => {
+        let d = parse_prefix_real(s)
+        return Ok(Value::from_double(if d == 0.0 { 0.0 } else if d < 0.0 { -d } else { d }))
+      }
+      Blob(b) => {
+        let d = parse_prefix_real(bytes_to_string_lossy(b))
+        return Ok(Value::from_double(if d == 0.0 { 0.0 } else if d < 0.0 { -d } else { d }))
+      }
+    }
+  }
+  if up == "LENGTH" {
+    if args.length() != 1 { return Err(Runtime("LENGTH requires 1 argument")) }
+    match args[0] {
+      Null => return Ok(Null)
+      Blob(b) => return Ok(Integer(b.length().to_int64()))
+      Text(s) => return Ok(Integer(utf8_codepoints_cstr(s).length().to_int64()))
+      other => return Ok(Integer(utf8_codepoints_cstr(value_to_text(other)).length().to_int64()))
+    }
+  }
+  if up == "TYPEOF" {
+    if args.length() != 1 { return Err(Runtime("TYPEOF requires 1 argument")) }
+    return Ok(Text(args[0].type_name()))
+  }
+  if up == "UPPER" {
+    if args.length() != 1 { return Err(Runtime("UPPER requires 1 argument")) }
+    if args[0].is_null() { return Ok(Null) }
+    return Ok(Text(ascii_upper_string(value_to_text(args[0]))))
+  }
+  if up == "LOWER" {
+    if args.length() != 1 { return Err(Runtime("LOWER requires 1 argument")) }
+    if args[0].is_null() { return Ok(Null) }
+    return Ok(Text(ascii_lower_string(value_to_text(args[0]))))
+  }
+  if up == "SUBSTR" || up == "SUBSTRING" {
+    if args.length() != 2 && args.length() != 3 {
+      return Err(Runtime("SUBSTR requires 2 or 3 arguments"))
+    }
+    if args[0].is_null() || args[1].is_null() {
+      return Ok(Null)
+    }
+    if args.length() == 3 && args[2].is_null() {
+      return Ok(Null)
+    }
+    let start_arg = value_to_int64_for_bitop(args[1])
+    let has_len = args.length() == 3
+    let len_arg = if has_len { value_to_int64_for_bitop(args[2]) } else { 0L }
+    match args[0] {
+      Blob(b) => {
+        let blen = b.length().to_int64()
+        let (s0, e0) = sqlite_substr_range(blen, start_arg, has_len, len_arg)
+        let out_len = if e0 > s0 { (e0 - s0).to_int() } else { 0 }
+        let out = Bytes::new(out_len)
+        let mut i = 0
+        while i < out_len {
+          out[i] = b[s0.to_int() + i]
+          i = i + 1
+        }
+        return Ok(Blob(out.to_imm()))
+      }
+      other => {
+        let cps = utf8_codepoints(value_to_text(other))
+        let clen = cps.length().to_int64()
+        let (s0, e0) = sqlite_substr_range(clen, start_arg, has_len, len_arg)
+        let sb = StringBuilder::new()
+        let mut i = s0.to_int()
+        let end_i = e0.to_int()
+        while i < end_i {
+          write_cp(sb, cps[i])
+          i = i + 1
+        }
+        return Ok(Text(sb.to_string()))
+      }
+    }
+  }
+  if up == "HEX" {
+    if args.length() != 1 { return Err(Runtime("HEX requires 1 argument")) }
+    let bytes : ImmBytes =
+    match args[0] {
+      Null => return Ok(Text(""))
+      Blob(b) => b
+      other => ImmBytes::from_string(value_to_text(other))
+    }
+    let sb = StringBuilder::new()
+    let hex_chars = "0123456789ABCDEF"
+    let n = bytes.length()
+    let mut i = 0
+    while i < n {
+      let b = bytes[i].to_int()
+      sb.write_byte(hex_chars.code_unit_at((b >> 4) & 15).to_byte())
+      sb.write_byte(hex_chars.code_unit_at(b & 15).to_byte())
+      i = i + 1
+    }
+    return Ok(Text(sb.to_string()))
+  }
+  if up == "QUOTE" {
+    if args.length() != 1 { return Err(Runtime("QUOTE requires 1 argument")) }
+    match args[0] {
+      Null => return Ok(Text("NULL"))
+      Integer(i) => return Ok(Text(i.to_string()))
+      Real(d) => return Ok(Text(format_real_printf_ext(d, 103, 15, false, true, false, false, true)))
+      Text(s) => {
+        let qsb = StringBuilder::new()
+        qsb.write_byte(39.to_byte())
+        let mut qi = 0
+        while qi < s.length() {
+          let qc = s.code_unit_at(qi)
+          qsb.write_byte(qc.to_byte())
+          if qc == 39 { qsb.write_byte(39.to_byte()) }
+          qi = qi + 1
+        }
+        qsb.write_byte(39.to_byte())
+        return Ok(Text(qsb.to_string()))
+      }
+      Blob(b) => {
+        let sb = StringBuilder::new()
+        sb.write_string("X'")
+        let hex_chars = "0123456789ABCDEF"
+        let mut i = 0
+        while i < b.length() {
+          let byte = b[i].to_int()
+          sb.write_byte(hex_chars.code_unit_at((byte >> 4) & 15).to_byte())
+          sb.write_byte(hex_chars.code_unit_at(byte & 15).to_byte())
+          i = i + 1
+        }
+        sb.write_byte(39.to_byte())
+        return Ok(Text(sb.to_string()))
+      }
+    }
+  }
+  if up == "ZEROBLOB" {
+    if args.length() != 1 { return Err(Runtime("ZEROBLOB requires 1 argument")) }
+    let n = value_to_int64_for_bitop(args[0])
+    if n <= 0L {
+      return Ok(Blob(Bytes::new(0).to_imm()))
+    }
+    if n > 100000000L {
+      return Err(Runtime("ZEROBLOB size too large"))
+    }
+    return Ok(Blob(Bytes::new(n.to_int()).to_imm()))
+  }
+  if up == "UNICODE" {
+    if args.length() != 1 { return Err(Runtime("UNICODE requires 1 argument")) }
+    if args[0].is_null() { return Ok(Null) }
+    let cps = utf8_codepoints_cstr(value_to_text(args[0]))
+    return Ok(if cps.length() == 0 { Null } else { Integer(cps[0].to_int64()) })
+  }
+  if up == "REPLACE" {
+    if args.length() != 3 { return Err(Runtime("REPLACE requires 3 arguments")) }
+    if args[0].is_null() || args[1].is_null() || args[2].is_null() { return Ok(Null) }
+    let src = value_to_text(args[0])
+    let pat = value_to_text(args[1])
+    let rep = value_to_text(args[2])
+    if pat.length() == 0 { return Ok(Text(src)) }
+    let sb = StringBuilder::new()
+    let slen = src.length()
+    let plen = pat.length()
+    let mut i = 0
+    while i < slen {
+      let mut hit = i + plen <= slen
+      if hit {
+        let mut j = 0
+        while j < plen {
+          if src.code_unit_at(i + j) != pat.code_unit_at(j) {
+            hit = false
+            break
+          }
+          j = j + 1
+        }
+      }
+      if hit {
+        sb.write_string(rep)
+        i = i + plen
+      } else {
+        sb.write_byte(src.code_unit_at(i).to_byte())
+        i = i + 1
+      }
+    }
+    return Ok(Text(sb.to_string()))
+  }
+  if up == "PRINTF" || up == "FORMAT" {
+    if args.length() < 1 { return Err(Runtime(up + " requires at least 1 argument")) }
+    if args[0].is_null() { return Ok(Null) }
+    return Ok(Text(eval_sqlite_printf(value_to_text(args[0]), args)))
+  }
+  if up == "RANDOM" {
+    if args.length() != 0 { return Err(Runtime("RANDOM requires 0 arguments")) }
+    return Ok(Integer(0L))
+  }
+  Err(Runtime("no such function: " + name))
+}
+
+fn sqlite_substr_range(total : Int64, start_in : Int64, has_len : Bool, len_in : Int64) -> (Int64, Int64) {
+  let mut p1 = start_in
+  // 2-argument SUBSTR(x, start): when start <= 0, SQLite returns from index 0 to total!
+  if !has_len {
+    if p1 < 0L {
+      p1 = p1 + total
+      if p1 < 0L { p1 = 0L }
+    } else if p1 > 0L {
+      p1 = p1 - 1L
+    }
+    if p1 >= total {
+      return (0L, 0L)
+    }
+    return (p1, total)
+  }
+  let mut p2 = len_in
+  let mut neg_len = false
+  if p2 < 0L {
+    p2 = -p2
+    neg_len = true
+  }
+  if p1 < 0L {
+    p1 = p1 + total
+    if p1 < 0L {
+      p2 = p2 + p1
+      if p2 < 0L { p2 = 0L }
+      p1 = 0L
+    }
+  } else if p1 > 0L {
+    p1 = p1 - 1L
+  } else {
+    if !neg_len {
+      p2 = p2 - 1L
+    }
+  }
+  if neg_len {
+    let end_pos = if p1 > total { total } else { p1 }
+    let mut start_pos = p1 - p2
+    if start_pos < 0L { start_pos = 0L }
+    if start_pos > total { start_pos = total }
+    return (start_pos, if end_pos < start_pos { start_pos } else { end_pos })
+  }
+  if p1 >= total || p2 <= 0L {
+    return (0L, 0L)
+  }
+  let mut end_pos = p1 + p2
+  if end_pos > total { end_pos = total }
+  (p1, end_pos)
+}
+
+pub fn eval_aggregate_ctx[C : ReadCatalog](
+  catalog : C,
+  name : String,
+  distinct : Bool,
+  args : Array[Expr],
+  is_star : Bool,
+  filter_opt : Option[Expr],
+  cols : Array[BoundCol],
+  rows_in : Array[EvalRow],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  let rows =
+  match filter_opt {
+    None => rows_in
+    Some(fe) => {
+      let filtered : Array[EvalRow] = []
+      for r in rows_in {
+        if eval_predicate(catalog, fe, cols, r, None, params, ctx)? {
+          filtered.push(r)
+        }
+      }
+      filtered
+    }
+  }
+  let up = ascii_upper_string(name)
+  if up == "COUNT" {
+    if is_star {
+      return Ok(Integer(rows.length().to_int64()))
+    }
+    if args.length() != 1 {
+      return Err(Runtime("COUNT requires 1 argument"))
+    }
+    let coll =
+    match expr_collation_ctx(args[0], cols, ctx)? {
+      Some(c) => c
+      None => sqlite_verify_core::Collation::Binary
+    }
+    let seen : Array[Value] = []
+    let mut cnt = 0L
+    for r in rows {
+      let v = eval_expr_ctx(catalog, args[0], cols, r, None, params, ctx)?
+      if !v.is_null() {
+        if !distinct || !value_in_array(seen, v, coll) {
+          if distinct { seen.push(v) }
+          cnt = cnt + 1L
+        }
+      }
+    }
+    return Ok(Integer(cnt))
+  }
+  if up == "SUM" || up == "TOTAL" || up == "AVG" {
+    if args.length() != 1 {
+      return Err(Runtime(up + " requires 1 argument"))
+    }
+    let coll =
+    match expr_collation_ctx(args[0], cols, ctx)? {
+      Some(c) => c
+      None => sqlite_verify_core::Collation::Binary
+    }
+    let seen : Array[Value] = []
+    let mut count = 0L
+    let mut approx = false
+    let mut saw_real = false
+    let mut int_overflowed = false
+    let mut int_sum = 0L
+    let mut r_sum = 0.0
+    let mut r_err = 0.0
+    for r in rows {
+      let v = eval_expr_ctx(catalog, args[0], cols, r, None, params, ctx)?
+      if v.is_null() {
+        continue
+      }
+      if distinct {
+        if value_in_array(seen, v, coll) {
+          continue
+        }
+        seen.push(v)
+      }
+      count = count + 1L
+      let num_v =
+      match v {
+        Integer(_) | Real(_) => v
+        Text(s) =>
+        match parse_sqlite_number_strict(s) {
+          Some(Integer(i)) => Integer(i)
+          _ => Value::from_double(parse_prefix_real(s))
+        }
+        Blob(b) => Value::from_double(parse_prefix_real(bytes_to_string_lossy(b)))
+        Null => Null
+      }
+      match num_v {
+        Integer(i) => {
+          if !approx {
+            if (i > 0L && int_sum > i64_max() - i) || (i < 0L && int_sum < i64_min() - i) {
+              int_overflowed = true
+              approx = true
+              let (is0, ie0) = kahan_init_int64(int_sum)
+              let (ns, ne) = kahan_add_int64(is0, ie0, i)
+              r_sum = ns
+              r_err = ne
+            } else {
+              int_sum = int_sum + i
+            }
+          } else {
+            let (ns, ne) = kahan_add_int64(r_sum, r_err, i)
+            r_sum = ns
+            r_err = ne
+          }
+        }
+        Real(d) => {
+          saw_real = true
+          if !approx {
+            approx = true
+            let (is0, ie0) = kahan_init_int64(int_sum)
+            r_sum = is0
+            r_err = ie0
+          }
+          let (ns, ne) = kahan_add(r_sum, r_err, d)
+          r_sum = ns
+          r_err = ne
+        }
+        _ => ()
+      }
+    }
+    if count == 0L {
+      return Ok(if up == "TOTAL" { Real(0.0) } else { Null })
+    }
+    if up == "SUM" && int_overflowed && !saw_real {
+      return Err(Runtime("integer overflow"))
+    }
+    if up == "AVG" {
+      let total_f = if !approx { int_sum.to_double() } else { r_sum + r_err }
+      return Ok(Value::from_double(total_f / count.to_double()))
+    }
+    if up == "TOTAL" || approx {
+      let total_f = if !approx { int_sum.to_double() } else { r_sum + r_err }
+      return Ok(Value::from_double(total_f))
+    }
+    return Ok(Integer(int_sum))
+  }
+  if up == "MIN" || up == "MAX" {
+    if args.length() != 1 {
+      return Err(Runtime("aggregate " + up + " requires 1 argument"))
+    }
+    let coll =
+    match expr_collation_ctx(args[0], cols, ctx)? {
+      Some(c) => c
+      None => sqlite_verify_core::Collation::Binary
+    }
+    let mut best : Option[Value] = None
+    for r in rows {
+      let v = eval_expr_ctx(catalog, args[0], cols, r, None, params, ctx)?
+      if v.is_null() {
+        continue
+      }
+      match best {
+        None => best = Some(v)
+        Some(cur) => {
+          let ord = compare_values(v, cur, coll)
+          if (up == "MIN" && ord < 0) || (up == "MAX" && ord > 0) {
+            best = Some(v)
+          }
+        }
+      }
+    }
+    return Ok(match best { Some(v) => v; None => Null })
+  }
+  if up == "GROUP_CONCAT" {
+    if args.length() != 1 && args.length() != 2 {
+      return Err(Runtime("GROUP_CONCAT requires 1 or 2 arguments"))
+    }
+    let coll =
+    match expr_collation_ctx(args[0], cols, ctx)? {
+      Some(c) => c
+      None => sqlite_verify_core::Collation::Binary
+    }
+    let seen : Array[Value] = []
+    let sb = StringBuilder::new()
+    let mut count = 0
+    for r in rows {
+      let v = eval_expr_ctx(catalog, args[0], cols, r, None, params, ctx)?
+      if v.is_null() {
+        continue
+      }
+      if distinct {
+        if value_in_array(seen, v, coll) {
+          continue
+        }
+        seen.push(v)
+      }
+      if count > 0 {
+        let sep =
+        if args.length() == 2 {
+          let sv = eval_expr_ctx(catalog, args[1], cols, r, None, params, ctx)?
+          if sv.is_null() { "" } else { value_to_text(sv) }
+        } else {
+          ","
+        }
+        sb.write_string(sep)
+      }
+      sb.write_string(value_to_text(v))
+      count = count + 1
+    }
+    return Ok(if count == 0 { Null } else { Text(sb.to_string()) })
+  }
+  Err(Runtime("unknown aggregate function: " + name))
+}
+
+fn kahan_add(s : Double, e : Double, x : Double) -> (Double, Double) {
+  let t = s + x
+  if t != t || (t - t) != 0.0 {
+    return (t, 0.0)
+  }
+  let abs_s = if s < 0.0 { -s } else { s }
+  let abs_x = if x < 0.0 { -x } else { x }
+  let ne = if abs_s >= abs_x { e + ((s - t) + x) } else { e + ((x - t) + s) }
+  (t, ne)
+}
+
+fn kahan_init_int64(v : Int64) -> (Double, Double) {
+  if v <= -4503599627370496L || v >= 4503599627370496L {
+    let hi = (v / 16777216L) * 16777216L
+    let lo = v - hi
+    kahan_add(hi.to_double(), 0.0, lo.to_double())
+  } else {
+    (v.to_double(), 0.0)
+  }
+}
+
+fn kahan_add_int64(s : Double, e : Double, v : Int64) -> (Double, Double) {
+  if v <= -4503599627370496L || v >= 4503599627370496L {
+    let hi = (v / 16777216L) * 16777216L
+    let lo = v - hi
+    let (s1, e1) = kahan_add(s, e, hi.to_double())
+    kahan_add(s1, e1, lo.to_double())
+  } else {
+    kahan_add(s, e, v.to_double())
+  }
+}
+
+fn value_in_array(arr : Array[Value], target : Value, coll : sqlite_verify_core::Collation) -> Bool {
+  for v in arr {
+    if compare_values(v, target, coll) == 0 {
+      return true
+    }
+  }
+  false
+}
+
+///| SQLite 3.55.0 `printf(fmt, ...)` / `format(fmt, ...)` implementation.
+fn eval_sqlite_printf(fmt : String, args : Array[Value]) -> String {
+  let sb = StringBuilder::new()
+  let flen = fmt.length()
+  let mut i = 0
+  let mut arg_idx = 1
+  while i < flen {
+    let ch = fmt.code_unit_at(i)
+    if ch != 37 {
+      sb.write_byte(ch.to_byte())
+      i = i + 1
+      continue
+    }
+    i = i + 1
+    if i >= flen {
+      break
+    }
+    if fmt.code_unit_at(i) == 37 {
+      sb.write_byte(37.to_byte())
+      i = i + 1
+      continue
+    }
+    // Parse flags: '-', '+', ' ', '0', '#', '!', ','
+    let mut left_justify = false
+    let mut plus_sign = false
+    let mut space_sign = false
+    let mut zero_pad = false
+    let mut alt_form = false
+    let mut alt_form2 = false
+    let mut comma_sep = false
+    while i < flen {
+      let fc = fmt.code_unit_at(i)
+      if fc == 45 { left_justify = true; i = i + 1 }
+      else if fc == 43 { plus_sign = true; i = i + 1 }
+      else if fc == 32 { space_sign = true; i = i + 1 }
+      else if fc == 48 { zero_pad = true; i = i + 1 }
+      else if fc == 35 { alt_form = true; i = i + 1 }
+      else if fc == 33 { alt_form2 = true; i = i + 1 }
+      else if fc == 44 { comma_sep = true; i = i + 1 }
+      else { break }
+    }
+    // Parse width
+    let mut width = 0
+    if i < flen && fmt.code_unit_at(i) == 42 {
+      i = i + 1
+      let wv = if arg_idx < args.length() { args[arg_idx] } else { Integer(0L) }
+      arg_idx = arg_idx + 1
+      let wi = match cast_value(wv, AffInteger) { Integer(v) => v.to_int(); _ => 0 }
+      if wi < 0 {
+        left_justify = true
+        width = -wi
+      } else {
+        width = wi
+      }
+    } else {
+      while i < flen && fmt.code_unit_at(i) >= 48 && fmt.code_unit_at(i) <= 57 {
+        width = width * 10 + (fmt.code_unit_at(i) - 48)
+        i = i + 1
+      }
+    }
+    // Parse precision
+    let mut prec = -1
+    if i < flen && fmt.code_unit_at(i) == 46 {
+      i = i + 1
+      prec = 0
+      if i < flen && fmt.code_unit_at(i) == 42 {
+        i = i + 1
+        let pv = if arg_idx < args.length() { args[arg_idx] } else { Integer(0L) }
+        arg_idx = arg_idx + 1
+        prec = match cast_value(pv, AffInteger) { Integer(v) => v.to_int(); _ => 0 }
+        if prec < 0 { prec = -prec }
+      } else {
+        while i < flen && fmt.code_unit_at(i) >= 48 && fmt.code_unit_at(i) <= 57 {
+          prec = prec * 10 + (fmt.code_unit_at(i) - 48)
+          i = i + 1
+        }
+      }
+    }
+    // Skip length modifiers ('l', 'h', 'z')
+    while i < flen && (fmt.code_unit_at(i) == 108 || fmt.code_unit_at(i) == 104 || fmt.code_unit_at(i) == 122) {
+      i = i + 1
+    }
+    if i >= flen {
+      break
+    }
+    let spec = fmt.code_unit_at(i)
+    i = i + 1
+    let arg_val = if arg_idx < args.length() { args[arg_idx] } else { Null }
+    arg_idx = arg_idx + 1
+    let is_int_spec = spec == 100 || spec == 105 || spec == 117 || spec == 120 || spec == 88 || spec == 111
+    let mut int_prefix = ""
+    let rendered0 =
+    if spec == 102 || spec == 101 || spec == 69 || spec == 103 || spec == 71 {
+      let dv = match cast_value(arg_val, AffReal) { Real(d) => d; _ => 0.0 }
+      format_real_printf_ext(dv, spec, prec, alt_form, alt_form2, plus_sign, space_sign, zero_pad)
+    } else if spec == 100 || spec == 105 {
+      let iv = match cast_value(arg_val, AffInteger) { Integer(v) => v; _ => 0L }
+      let raw_s = iv.to_string()
+      if iv < 0L {
+        int_prefix = "-"
+        raw_s.slice(1, raw_s.length())
+      } else {
+        if plus_sign { int_prefix = "+" } else if space_sign { int_prefix = " " }
+        raw_s
+      }
+    } else if spec == 117 {
+      let iv = match cast_value(arg_val, AffInteger) { Integer(v) => v.to_uint64(); _ => 0UL }
+      iv.to_string()
+    } else if spec == 120 || spec == 88 {
+      let iv = match cast_value(arg_val, AffInteger) { Integer(v) => v.to_uint64(); _ => 0UL }
+      let hex = format_u64_base(iv, 16UL, spec == 88)
+      if alt_form && iv != 0UL {
+        int_prefix = if spec == 88 { "0X" } else { "0x" }
+      }
+      hex
+    } else if spec == 111 {
+      let iv = match cast_value(arg_val, AffInteger) { Integer(v) => v.to_uint64(); _ => 0UL }
+      let oct = format_u64_base(iv, 8UL, false)
+      if alt_form && iv != 0UL { int_prefix = "0" }
+      oct
+    } else if spec == 115 {
+      let s = value_to_text(arg_val)
+      if prec >= 0 && prec < s.length() {
+        s.slice(0, prec)
+      } else {
+        s
+      }
+    } else if spec == 99 {
+      let s = value_to_text(arg_val)
+      if s.length() > 0 { s.slice(0, 1) } else { "" }
+    } else if spec == 113 || spec == 81 {
+      if arg_val.is_null() {
+        if spec == 81 { "NULL" } else { "(NULL)" }
+      } else {
+        let s = value_to_text(arg_val)
+        let qsb = StringBuilder::new()
+        if spec == 81 { qsb.write_byte(39.to_byte()) }
+        let mut qi = 0
+        while qi < s.length() {
+          let qc = s.code_unit_at(qi)
+          qsb.write_byte(qc.to_byte())
+          if qc == 39 { qsb.write_byte(39.to_byte()) }
+          qi = qi + 1
+        }
+        if spec == 81 { qsb.write_byte(39.to_byte()) }
+        qsb.to_string()
+      }
+    } else {
+      ""
+    }
+    let rendered =
+    if is_int_spec {
+      let mut digits = rendered0
+      if prec > 0 && digits.length() < prec {
+        let zsb = StringBuilder::new()
+        let mut zi = 0
+        while zi < prec - digits.length() { zsb.write_byte(48.to_byte()); zi = zi + 1 }
+        zsb.write_string(digits)
+        digits = zsb.to_string()
+      }
+      if comma_sep && (spec == 100 || spec == 105 || spec == 117) {
+        if zero_pad && !left_justify {
+          let target_d = width - int_prefix.length()
+          if target_d > digits.length() {
+            let zsb = StringBuilder::new()
+            let mut zi = 0
+            while zi < target_d - digits.length() { zsb.write_byte(48.to_byte()); zi = zi + 1 }
+            zsb.write_string(digits)
+            digits = zsb.to_string()
+          }
+        }
+        digits = insert_thousands_commas(digits)
+      } else if zero_pad && !left_justify {
+        let target_d = width - int_prefix.length()
+        if target_d > digits.length() {
+          let zsb = StringBuilder::new()
+          let mut zi = 0
+          while zi < target_d - digits.length() { zsb.write_byte(48.to_byte()); zi = zi + 1 }
+          zsb.write_string(digits)
+          digits = zsb.to_string()
+        }
+      }
+      int_prefix + digits
+    } else if comma_sep && (spec == 102 || spec == 103 || spec == 71) {
+      insert_thousands_commas(rendered0)
+    } else {
+      rendered0
+    }
+    let pad_len = width - rendered.length()
+    let is_num_spec = is_int_spec || spec == 102 || spec == 101 || spec == 69 || spec == 103 || spec == 71
+    if pad_len > 0 && !left_justify {
+      if zero_pad && !is_int_spec && is_num_spec && rendered.length() > 0 && (rendered.code_unit_at(0) == 45 || rendered.code_unit_at(0) == 43 || rendered.code_unit_at(0) == 32) {
+        sb.write_byte(rendered.code_unit_at(0).to_byte())
+        let mut pi = 0
+        while pi < pad_len {
+          sb.write_byte(48.to_byte())
+          pi = pi + 1
+        }
+        sb.write_string(rendered.slice(1, rendered.length()))
+      } else {
+        let pad_ch = if zero_pad && !is_int_spec && is_num_spec { 48 } else { 32 }
+        let mut pi = 0
+        while pi < pad_len {
+          sb.write_byte(pad_ch.to_byte())
+          pi = pi + 1
+        }
+        sb.write_string(rendered)
+      }
+    } else {
+      sb.write_string(rendered)
+      if pad_len > 0 && left_justify {
+        let mut pi = 0
+        while pi < pad_len {
+          sb.write_byte(32.to_byte())
+          pi = pi + 1
+        }
+      }
+    }
+  }
+  sb.to_string()
+}
+
+fn insert_thousands_commas(s : String) -> String {
+  let n = s.length()
+  if n == 0 { return s }
+  let mut start = 0
+  if s.code_unit_at(0) == 45 || s.code_unit_at(0) == 43 || s.code_unit_at(0) == 32 {
+    start = 1
+  }
+  let mut end = start
+  while end < n && s.code_unit_at(end) >= 48 && s.code_unit_at(end) <= 57 {
+    end = end + 1
+  }
+  let digits = end - start
+  if digits <= 3 { return s }
+  let sb = StringBuilder::new()
+  if start > 0 { sb.write_byte(s.code_unit_at(0).to_byte()) }
+  let mut i = 0
+  while i < digits {
+    if i > 0 && (digits - i) % 3 == 0 {
+      sb.write_byte(44.to_byte())
+    }
+    sb.write_byte(s.code_unit_at(start + i).to_byte())
+    i = i + 1
+  }
+  if end < n {
+    sb.write_string(s.slice(end, n))
+  }
+  sb.to_string()
+}
+
+fn expr_refs_cols(e : Expr, cols : Array[BoundCol], shadow : Array[BoundCol] = [], nested : Option[(SelectStmt) -> Bool] = None) -> Bool {
+  match e {
+    Column(tbl, name) =>
+    resolve_column_index(shadow, tbl, name) is Ok(None) && resolve_column_index(cols, tbl, name) is Ok(Some(_))
+    Unary(_, a) | IsNull(a, _) | IsBool(a, _, _) | Cast(a, _) | Collate(a, _) => expr_refs_cols(a, cols, shadow, nested)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) => expr_refs_cols(a, cols, shadow, nested) || expr_refs_cols(b, cols, shadow, nested)
+    Between(a, b, c, _) => expr_refs_cols(a, cols, shadow, nested) || expr_refs_cols(b, cols, shadow, nested) || expr_refs_cols(c, cols, shadow, nested)
+    Subquery(sub) | Exists(sub, _) =>
+    match nested { Some(refers) => refers(sub); None => false }
+    InSubquery(a, sub, _) =>
+    expr_refs_cols(a, cols, shadow, nested) || match nested { Some(refers) => refers(sub); None => false }
+    InList(a, items, _) => {
+      if expr_refs_cols(a, cols, shadow, nested) { return true }
+      for it in items { if expr_refs_cols(it, cols, shadow, nested) { return true } }
+      false
+    }
+    Like(a, b, esc, _) => {
+      if expr_refs_cols(a, cols, shadow, nested) || expr_refs_cols(b, cols, shadow, nested) { return true }
+      match esc { Some(ee) => expr_refs_cols(ee, cols, shadow, nested); None => false }
+    }
+    Case(base_opt, branches, else_opt) => {
+      match base_opt { Some(b) => if expr_refs_cols(b, cols, shadow, nested) { return true }; None => () }
+      for br in branches { if expr_refs_cols(br.0, cols, shadow, nested) || expr_refs_cols(br.1, cols, shadow, nested) { return true } }
+      match else_opt { Some(ee) => expr_refs_cols(ee, cols, shadow, nested); None => false }
+    }
+    Call(_, _, args, _) => expr_list_refs_cols(args, cols, shadow, nested)
+    WindowCall(_, _, args, _, filter, over) => {
+      if expr_list_refs_cols(args, cols, shadow, nested) { return true }
+      let refers = fn(value : Expr) { expr_refs_cols(value, cols, shadow, nested) }
+      (filter is Some(expr) && refers(expr)) || (over is Some(spec) && window_refs_expr(spec, refers))
+    }
+    _ => false
+  }
+}
+
+fn window_refs_expr(spec : WindowSpec, refers : (Expr) -> Bool) -> Bool {
+  for expr in spec.partition_by { if refers(expr) { return true } }
+  for term in spec.order_by { if refers(term.expr) { return true } }
+  if spec.frame is Some(frame) {
+    for bound in [frame.start_bound, frame.end_bound] {
+      match bound {
+        Preceding(expr) | Following(expr) => if refers(expr) { return true }
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+fn expr_list_refs_cols(args : Array[Expr], cols : Array[BoundCol], shadow : Array[BoundCol] = [], nested : Option[(SelectStmt) -> Bool] = None) -> Bool {
+  for a in args {
+    if expr_refs_cols(a, cols, shadow, nested) { return true }
+  }
+  false
+}
+
+fn find_outer_agg_scope(
+  args : Array[Expr],
+  ctx : EvalCtx,
+) -> Option[(Array[BoundCol], Array[EvalRow], EvalCtx)] {
+  let mut oi = ctx.outer_scopes.length() - 1
+  while oi >= 0 {
+    let os = ctx.outer_scopes[oi]
+    if expr_list_refs_cols(args, os.cols) {
+      match os.group_rows {
+        Some(gr) => {
+          let sub_outer : Array[OuterScope] = []
+          let mut k = 0
+          while k < oi {
+            sub_outer.push(ctx.outer_scopes[k])
+            k = k + 1
+          }
+          let o_ctx = EvalCtx::{ update_cache: ctx.update_cache, outer_scopes: sub_outer, ctes: ctx.ctes, row_subtypes: [], table_aliases: [], ext: ctx.ext }
+          return Some((os.cols, gr, o_ctx))
+        }
+        None => ()
+      }
+    }
+    oi = oi - 1
+  }
+  None
+}
+
+fn select_list_has_agg_or_window(items : Array[SelectItem]) -> Bool {
+  for it in items {
+    match it {
+      SelectItem::Expr(e, _, _) => if expr_contains_aggregate(e) || expr_contains_window(e) { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+fn ext_has_scalar(ext : CatalogExtHooks, name : String, arity : Int) -> Bool {
+  match ext.has_scalar_ext { Some(f) => f(name, arity); None => false }
+}
+
+fn ext_call_scalar(ext : CatalogExtHooks, name : String, args : Array[(Value, Int)]) -> Option[Result[(Value, Int), SqlError]] {
+  match ext.call_scalar_ext { Some(f) => f(name, args); None => None }
+}
+
+fn virtual_match_target(lhs : Expr, cols : Array[BoundCol], table_aliases : Array[(String, String)], ext : CatalogExtHooks) -> Result[Option[(String, String, String)], SqlError] {
+  guard lhs is Column(qualifier, column) else { return Ok(None) }
+  let index = resolve_column_index(cols, qualifier, column)?
+  let mut hidden : Option[(String, String, String)] = None
+  for entry in table_aliases {
+    let (alias, table) = entry
+    let in_scope = match qualifier { Some(qualified) => ascii_eq_ignore_case(qualified, alias); None => true }
+    if in_scope && ascii_eq_ignore_case(table, column) && ext_is_vtab(ext, table) {
+      if hidden is Some(_) || (index is Some(i) && !ascii_eq_ignore_case(cols[i].table_alias, alias)) {
+        return Err(Bind("ambiguous column name: " + column))
+      }
+      hidden = Some((table, alias, column))
+    }
+  }
+  if hidden is Some(_) { return Ok(hidden) }
+  if index is Some(i) {
+    let alias = cols[i].table_alias
+    for entry in table_aliases {
+      if ascii_eq_ignore_case(entry.0, alias) && ext_is_vtab(ext, entry.1) {
+        return Ok(Some((entry.1, alias, column)))
+      }
+    }
+  }
+  Ok(None)
+}
+
+// Only evaluate expressions whose value can be determined without a source row.
+fn static_match_expr(expr : Expr) -> Bool {
+  match expr {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
+    Unary(_, inner) | Cast(inner, _) | Collate(inner, _) | IsNull(inner, _) | IsBool(inner, _, _) => static_match_expr(inner)
+    Binary(_, left, right) => static_match_expr(left) && static_match_expr(right)
+    _ => false
+  }
+}
+
+fn prepare_match_predicate[C : ReadCatalog](catalog : C, expr : Expr, cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx) -> Result[Expr, SqlError] {
+  if ctx.ext.match_virtual_table is None { return Ok(expr) }
+  match expr {
+    Binary(And, left, right) => {
+      for operand in [left, right] {
+        if static_match_expr(operand) && !value_is_truthy(eval_expr_ctx(catalog, operand, [], EvalRow::empty(), None, params, ctx)?) {
+          return Ok(BoolLit(false))
+        }
+      }
+      let left = prepare_match_predicate(catalog, left, cols, params, ctx)?
+      let right = prepare_match_predicate(catalog, right, cols, params, ctx)?
+      Ok(Binary(And, left, right))
+    }
+    Binary(Or, left, right) if static_match_expr(left) =>
+    if value_is_truthy(eval_expr_ctx(catalog, left, [], EvalRow::empty(), None, params, ctx)?) {
+      Ok(BoolLit(true))
+    } else {
+      prepare_match_predicate(catalog, right, cols, params, ctx)
+    }
+    Match(lhs, pattern, _) => {
+      if virtual_match_target(lhs, cols, ctx.table_aliases, ctx.ext)? is Some((table, _, column)) && static_match_expr(pattern) {
+        let value = eval_expr_ctx(catalog, pattern, [], EvalRow::empty(), None, params, ctx)?
+        if ext_match_vtab(ctx.ext, table, column, value) is Some(result) { let _ = result? }
+      }
+      Ok(expr)
+    }
+    _ => Ok(expr)
+  }
+}
+
+fn ext_is_vtab(ext : CatalogExtHooks, name : String) -> Bool {
+  match ext.is_virtual_table { Some(f) => f(name); None => false }
+}
+
+fn ext_match_vtab(ext : CatalogExtHooks, table_name : String, col_name : String, pattern : Value) -> Option[Result[Array[Int64], SqlError]] {
+  match ext.match_virtual_table { Some(f) => f(table_name, col_name, pattern); None => None }
+}
+
+fn ext_is_tvf(ext : CatalogExtHooks, name : String) -> Bool {
+  match ext.is_table_valued_ext { Some(f) => f(name); None => false }
+}
+
+fn ext_query_tvf(ext : CatalogExtHooks, name : String, args : Array[(Value, Int)]) -> Result[(Array[String], Array[Array[(Value, Int)]]), SqlError] {
+  match ext.query_table_valued_ext {
+    Some(f) => f(name, args)
+    None => Err(Bind("no such table-valued function: " + name))
+  }
+}
+
+///| Returns true if `e` contains an aggregate that belongs to the current query (`cols`),
+///| including aggregates inside correlated subqueries whose arguments only reference `cols`.
+fn expr_has_owned_aggregate[C : ReadCatalog](
+  catalog : C,
+  e : Expr,
+  cols : Array[BoundCol],
+  outer_scopes : Array[OuterMeta],
+  ctes : Array[CteTable],
+  ext : CatalogExtHooks,
+) -> Bool {
+  match e {
+    Call(name, _, args, is_star) => {
+      if is_aggregate_call(name, args.length(), is_star) {
+        if is_star || args.length() == 0 || expr_list_refs_cols(args, cols) {
+          return true
+        }
+        // If args reference an outer scope and NOT `cols`, this aggregate belongs to the outer query!
+        for om in outer_scopes {
+          if expr_list_refs_cols(args, om.cols) {
+            return false
+          }
+        }
+        return true
+      }
+      for a in args { if expr_has_owned_aggregate(catalog, a, cols, outer_scopes, ctes, ext) { return true } }
+      false
+    }
+    WindowCall(name, _, args, is_star, filter_opt, over_opt) => {
+      if over_opt is None && is_aggregate_call(name, args.length(), is_star) {
+        if is_star || args.length() == 0 || expr_list_refs_cols(args, cols) {
+          return true
+        }
+        for om in outer_scopes {
+          if expr_list_refs_cols(args, om.cols) { return false }
+        }
+        return true
+      }
+      for a in args { if expr_has_owned_aggregate(catalog, a, cols, outer_scopes, ctes, ext) { return true } }
+      match filter_opt { Some(f) => if expr_has_owned_aggregate(catalog, f, cols, outer_scopes, ctes, ext) { return true }; None => () }
+      false
+    }
+    Unary(_, a) | IsNull(a, _) | IsBool(a, _, _) | Cast(a, _) | Collate(a, _) => expr_has_owned_aggregate(catalog, a, cols, outer_scopes, ctes, ext)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) => expr_has_owned_aggregate(catalog, a, cols, outer_scopes, ctes, ext) || expr_has_owned_aggregate(catalog, b, cols, outer_scopes, ctes, ext)
+    Between(a, b, c, _) => expr_has_owned_aggregate(catalog, a, cols, outer_scopes, ctes, ext) || expr_has_owned_aggregate(catalog, b, cols, outer_scopes, ctes, ext) || expr_has_owned_aggregate(catalog, c, cols, outer_scopes, ctes, ext)
+    InList(a, items, _) => {
+      if expr_has_owned_aggregate(catalog, a, cols, outer_scopes, ctes, ext) { return true }
+      for it in items { if expr_has_owned_aggregate(catalog, it, cols, outer_scopes, ctes, ext) { return true } }
+      false
+    }
+    Like(a, b, esc, _) => {
+      if expr_has_owned_aggregate(catalog, a, cols, outer_scopes, ctes, ext) || expr_has_owned_aggregate(catalog, b, cols, outer_scopes, ctes, ext) { return true }
+      match esc { Some(ee) => expr_has_owned_aggregate(catalog, ee, cols, outer_scopes, ctes, ext); None => false }
+    }
+    Case(base_opt, branches, else_opt) => {
+      match base_opt { Some(b) => if expr_has_owned_aggregate(catalog, b, cols, outer_scopes, ctes, ext) { return true }; None => () }
+      for br in branches { if expr_has_owned_aggregate(catalog, br.0, cols, outer_scopes, ctes, ext) || expr_has_owned_aggregate(catalog, br.1, cols, outer_scopes, ctes, ext) { return true } }
+      match else_opt { Some(ee) => expr_has_owned_aggregate(catalog, ee, cols, outer_scopes, ctes, ext); None => false }
+    }
+    Subquery(sub) | Exists(sub, _) => select_has_outer_agg_for_cols(catalog, sub, cols, ctes, ext)
+    InSubquery(a, sub, _) => expr_has_owned_aggregate(catalog, a, cols, outer_scopes, ctes, ext) || select_has_outer_agg_for_cols(catalog, sub, cols, ctes, ext)
+    _ => false
+  }
+}
+
+fn select_has_outer_agg_for_cols[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  outer_cols : Array[BoundCol],
+  ctes : Array[CteTable],
+  ext : CatalogExtHooks,
+) -> Bool {
+  let inner_cols =
+  match bind_from_schema_ctx(catalog, sub.from, [], ctes, [], ext) {
+    Ok((ic, _)) => ic
+    Err(_) => []
+  }
+  for it in sub.columns {
+    match it {
+      SelectItem::Expr(e, _, _) => if expr_has_agg_referencing_outer(e, inner_cols, outer_cols) { return true }
+      _ => ()
+    }
+  }
+  match sub.having { Some(h) => if expr_has_agg_referencing_outer(h, inner_cols, outer_cols) { return true }; None => () }
+  false
+}
+
+fn expr_has_agg_referencing_outer(e : Expr, inner_cols : Array[BoundCol], outer_cols : Array[BoundCol]) -> Bool {
+  match e {
+    Call(name, _, args, is_star) => {
+      if is_aggregate_call(name, args.length(), is_star) && !is_star && args.length() > 0 && !expr_list_refs_cols(args, inner_cols) && expr_list_refs_cols(args, outer_cols) {
+        return true
+      }
+      for a in args { if expr_has_agg_referencing_outer(a, inner_cols, outer_cols) { return true } }
+      false
+    }
+    WindowCall(name, _, args, is_star, _, over_opt) => {
+      if over_opt is None && is_aggregate_call(name, args.length(), is_star) && !is_star && args.length() > 0 && !expr_list_refs_cols(args, inner_cols) && expr_list_refs_cols(args, outer_cols) {
+        return true
+      }
+      for a in args { if expr_has_agg_referencing_outer(a, inner_cols, outer_cols) { return true } }
+      false
+    }
+    Unary(_, a) | IsNull(a, _) | IsBool(a, _, _) | Cast(a, _) | Collate(a, _) => expr_has_agg_referencing_outer(a, inner_cols, outer_cols)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) => expr_has_agg_referencing_outer(a, inner_cols, outer_cols) || expr_has_agg_referencing_outer(b, inner_cols, outer_cols)
+    Between(a, b, c, _) => expr_has_agg_referencing_outer(a, inner_cols, outer_cols) || expr_has_agg_referencing_outer(b, inner_cols, outer_cols) || expr_has_agg_referencing_outer(c, inner_cols, outer_cols)
+    _ => false
+  }
+}
+
+fn format_u64_base(v_in : UInt64, base : UInt64, upper : Bool) -> String {
+  if v_in == 0UL {
+    return "0"
+  }
+  let rev : Array[Int] = []
+  let mut v = v_in
+  while v > 0UL {
+    let d = (v % base).to_int()
+    rev.push(if d < 10 { 48 + d } else { (if upper { 65 } else { 97 }) + (d - 10) })
+    v = v / base
+  }
+  let sb = StringBuilder::new()
+  let mut i = rev.length() - 1
+  while i >= 0 {
+    sb.write_byte(rev[i].to_byte())
+    i = i - 1
+  }
+  sb.to_string()
+}

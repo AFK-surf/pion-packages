@@ -1,0 +1,2195 @@
+///| Decoupled read/write table & catalog traits for Ring 2 `#no_io` SQL execution,
+///| plus a full in-memory reference implementation (`MemoryTable` / `MemoryCatalog`)
+///| with streaming iteration, secondary index seek, views, triggers, `sqlite_schema`,
+///| `sqlite_sequence`, transactions, nested savepoints, and statement-level atomic rollback.
+
+import "sqlite_verify_core"
+
+///| Read-only interface to a single SQLite table (decoupled from storage/B-tree).
+pub trait TableReader {
+  fn schema(self) -> TableSchema
+  fn scan(self) -> Result[Array[Row], SqlError]
+  fn get_by_rowid(self, rowid : Int64) -> Result[Option[Row], SqlError]
+}
+
+///| Read-only catalog interface providing schema lookup, streaming table scan,
+///| rowid point lookup, secondary index metadata & seek, views, `sqlite_schema`,
+///| and connection DML counters.
+pub trait ReadCatalog {
+  fn get_table(self, name : String) -> Option[TableSchema]
+  fn scan_table(self, name : String) -> Result[Array[Row], SqlError]
+  fn scan_table_each(
+    self,
+    name : String,
+    visit : (Row) -> Result[Bool, SqlError],
+  ) -> Result[Unit, SqlError]
+  fn get_row_by_rowid(self, name : String, rowid : Int64) -> Result[Option[Row], SqlError]
+  fn list_indexes(self, table_name : String) -> Array[IndexMeta]
+  fn seek_index(
+    self,
+    index_name : String,
+    key : Array[Value],
+    visit : (Row) -> Result[Bool, SqlError],
+  ) -> Result[Unit, SqlError]
+  fn get_view(self, name : String) -> Option[ViewSchema]
+  fn list_schema_objects(self) -> Array[SchemaObject]
+  fn get_last_insert_rowid(self) -> Int64
+  fn get_changes(self) -> Int64
+  fn get_total_changes(self) -> Int64
+}
+
+///| Optional M3/extension hooks (range index seek, scalar/table-valued extensions,
+///| virtual tables & FTS `MATCH`, atomic `ALTER TABLE` schema updates, `VACUUM`).
+///| Existing M2 `ReadCatalog` / `WriteCatalog` hosts do not need to change at all:
+///| `query` / `execute` use `CatalogExtHooks::none()` with M2-compatible fallbacks,
+///| while extended hosts (e.g. `sqlite_ext` / Track 6A) pass only the hooks they implement.
+pub struct CatalogExtHooks {
+  seek_index_range : Option[
+    (String, Array[Value], Option[(Value, Bool)], Option[(Value, Bool)], (Row) -> Result[Bool, SqlError]) -> Result[Unit, SqlError],
+  ]
+  has_scalar_ext : Option[(String, Int) -> Bool]
+  call_scalar_ext : Option[(String, Array[(Value, Int)]) -> Option[Result[(Value, Int), SqlError]]]
+  is_virtual_table : Option[(String) -> Bool]
+  is_table_valued_ext : Option[(String) -> Bool]
+  ///| Table-valued extension hook returning `(col_names, rows)` where each cell carries `(Value, subtype)`.
+  ///| If `col_names` contains `"__rowid__"` (case-insensitive), that column supplies each row's explicit
+  ///| `Int64` rowid and is excluded from visible columns (`SELECT *`); otherwise rowids default to 0-based
+  ///| traversal order (`0, 1, 2, ...`).
+  query_table_valued_ext : Option[
+    (String, Array[(Value, Int)]) -> Result[(Array[String], Array[Array[(Value, Int)]]), SqlError],
+  ]
+  match_virtual_table : Option[(String, String, Value) -> Option[Result[Array[Int64], SqlError]]]
+  create_virtual_table : Option[(String, Bool, String, Array[String]) -> Result[Unit, SqlError]]
+  update_table_schema : Option[(String, TableSchema, Option[Array[Row]]) -> Result[Unit, SqlError]]
+  replace_index : Option[(String, IndexMeta) -> Result[Unit, SqlError]]
+  replace_trigger : Option[(String, TriggerSchema) -> Result[Unit, SqlError]]
+  vacuum : Option[() -> Result[Unit, SqlError]]
+}
+
+pub fn CatalogExtHooks::none() -> CatalogExtHooks {
+  CatalogExtHooks::{
+    seek_index_range: None,
+    has_scalar_ext: None,
+    call_scalar_ext: None,
+    is_virtual_table: None,
+    is_table_valued_ext: None,
+    query_table_valued_ext: None,
+    match_virtual_table: None,
+    create_virtual_table: None,
+    update_table_schema: None,
+    replace_index: None,
+    replace_trigger: None,
+    vacuum: None,
+  }
+}
+
+fn default_seek_index_range[C : ReadCatalog](
+  catalog : C,
+  index_name : String,
+  prefix : Array[Value],
+  lower : Option[(Value, Bool)],
+  upper : Option[(Value, Bool)],
+  visit : (Row) -> Result[Bool, SqlError],
+  ctx : EvalCtx,
+) -> Result[Unit, SqlError] {
+  if lower is None && upper is None && prefix.length() > 0 {
+    return catalog.seek_index(index_name, prefix, visit)
+  }
+  let mut found : Option[IndexMeta] = None
+  for so in catalog.list_schema_objects() {
+    if so.obj_type == "table" || so.obj_type == "index" {
+      for ix in catalog.list_indexes(so.tbl_name) {
+        if ascii_eq_ignore_case(ix.name, index_name) {
+          found = Some(ix)
+          break
+        }
+      }
+      if found is Some(_) {
+        break
+      }
+    }
+  }
+  let ix =
+  match found {
+    Some(m) => m
+    None => return Err(Bind("no such index: " + index_name))
+  }
+  let schema =
+  match catalog.get_table(ix.table_name) {
+    Some(s) => s
+    None => return Err(Bind("no such table: " + ix.table_name))
+  }
+  let bound_cols : Array[BoundCol] = []
+  for c in schema.columns {
+    bound_cols.push(BoundCol::{
+      table_alias: schema.name,
+      col_name: c.name,
+      affinity: c.affinity,
+      collation: c.collation,
+      hidden_unqualified: false,
+    })
+  }
+  let has_rid = !schema.without_rowid
+  let rows = catalog.scan_table(ix.table_name)?
+  let empty_params = QueryParams::empty()
+  for r in rows {
+    let erow = EvalRow::{ values: r.values, table_rowids: [(schema.name, has_rid, r.rowid)] }
+    match ix.where_clause {
+      Some(wexpr) => {
+        if !eval_predicate(catalog, wexpr, bound_cols, erow, None, empty_params, ctx)? { continue }
+      }
+      None => ()
+    }
+    let mut ok = true
+    let plen = prefix.length()
+    if plen > ix.columns.length() { continue }
+    let mut ki = 0
+    while ki < plen {
+      let ic = ix.columns[ki]
+      let iv = eval_expr_ctx(catalog, ic.expr, bound_cols, erow, None, empty_params, ctx)?
+      let coll =
+      match ic.collation {
+        Some(c) => c
+        None =>
+        match expr_collation(ic.expr, bound_cols)? {
+          Some(c) => c
+          None => sqlite_verify_core::Collation::Binary
+        }
+      }
+      let col_aff = expr_affinity(ic.expr, bound_cols)
+      let kv =
+      match (col_aff, prefix[ki]) {
+        (AffReal, Integer(i)) => if i.to_double().to_int64() != i { prefix[ki] } else { apply_affinity(prefix[ki], col_aff) }
+        _ => apply_affinity(prefix[ki], col_aff)
+      }
+      if compare_values(iv, kv, coll) != 0 { ok = false; break }
+      ki = ki + 1
+    }
+    if !ok { continue }
+    if plen < ix.columns.length() && (match lower { Some(_) => true; None => false } || match upper { Some(_) => true; None => false }) {
+      let ic = ix.columns[plen]
+      let iv = eval_expr_ctx(catalog, ic.expr, bound_cols, erow, None, empty_params, ctx)?
+      if iv.is_null() { continue }
+      let coll =
+      match ic.collation {
+        Some(c) => c
+        None =>
+        match expr_collation(ic.expr, bound_cols)? {
+          Some(c) => c
+          None => sqlite_verify_core::Collation::Binary
+        }
+      }
+      let col_aff = expr_affinity(ic.expr, bound_cols)
+      match lower {
+        Some((lb, incl)) => {
+          let lv =
+          match (col_aff, lb) {
+            (AffReal, Integer(i)) => if i.to_double().to_int64() != i { lb } else { apply_affinity(lb, col_aff) }
+            _ => apply_affinity(lb, col_aff)
+          }
+          let ord = compare_values(iv, lv, coll)
+          if if incl { ord < 0 } else { ord <= 0 } { ok = false }
+        }
+        None => ()
+      }
+      if ok {
+        match upper {
+          Some((ub, incl)) => {
+            let uv =
+            match (col_aff, ub) {
+              (AffReal, Integer(i)) => if i.to_double().to_int64() != i { ub } else { apply_affinity(ub, col_aff) }
+              _ => apply_affinity(ub, col_aff)
+            }
+            let ord = compare_values(iv, uv, coll)
+            if if incl { ord > 0 } else { ord >= 0 } { ok = false }
+          }
+          None => ()
+        }
+      }
+    }
+    if ok {
+      let keep = visit(r)?
+      if !keep { break }
+    }
+  }
+  Ok(())
+}
+
+fn default_update_table_schema[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  old_name : String,
+  new_schema : TableSchema,
+  new_rows : Option[Array[Row]],
+) -> Result[Unit, SqlError] {
+  let saved_rows =
+  match new_rows {
+    Some(rs) => rs
+    None => catalog.scan_table(old_name)?
+  }
+  let saved_indexes : Array[IndexMeta] = []
+  for ix in catalog.list_indexes(old_name) {
+    if ix.origin == "c" {
+      saved_indexes.push(IndexMeta::{
+        name: ix.name,
+        table_name: new_schema.name,
+        unique: ix.unique,
+        columns: ix.columns,
+        where_clause: ix.where_clause,
+        sql: ix.sql,
+        origin: ix.origin,
+      })
+    }
+  }
+  let saved_triggers : Array[TriggerSchema] = []
+  for tr in catalog.list_triggers(old_name) {
+    saved_triggers.push(TriggerSchema::{
+      name: tr.name,
+      table_name: new_schema.name,
+      timing: tr.timing,
+      event: tr.event,
+      when_clause: tr.when_clause,
+      body: tr.body,
+      sql: tr.sql,
+    })
+  }
+  let saved_seq = catalog.get_sqlite_sequence(old_name)
+  catalog.drop_table(old_name)?
+  catalog.create_table(new_schema)?
+  for r in saved_rows {
+    let _ = catalog.insert_row_raw(new_schema.name, r.rowid, r.values)?
+  }
+  if saved_seq > 0L {
+    catalog.set_sqlite_sequence(new_schema.name, saved_seq)
+  }
+  for ix in saved_indexes {
+    catalog.create_index(ix)?
+  }
+  for tr in saved_triggers {
+    catalog.create_trigger(tr)?
+  }
+  Ok(())
+}
+
+///| Standard writable catalog trait designed for zero-overhead integration with
+///| `packages/sqlite_storage/` B-Tree backends (and implemented by `MemoryCatalog`).
+pub trait WriteCatalog {
+  // DDL
+  fn create_table(self, schema : TableSchema) -> Result[Unit, SqlError]
+  fn drop_table(self, name : String) -> Result[Unit, SqlError]
+  fn create_index(self, idx : IndexMeta) -> Result[Unit, SqlError]
+  fn drop_index(self, name : String) -> Result[Unit, SqlError]
+  fn get_index(self, name : String) -> Option[IndexMeta]
+  fn create_view(self, view : ViewSchema) -> Result[Unit, SqlError]
+  fn drop_view(self, name : String) -> Result[Unit, SqlError]
+  fn create_trigger(self, trig : TriggerSchema) -> Result[Unit, SqlError]
+  fn drop_trigger(self, name : String) -> Result[Unit, SqlError]
+  fn list_triggers(self, table_name : String) -> Array[TriggerSchema]
+  fn list_tables(self) -> Array[TableSchema]
+
+  // Row-level DML
+  fn insert_row_raw(
+    self,
+    table_name : String,
+    rowid : Option[Int64],
+    values : Array[Value],
+  ) -> Result[Row, SqlError]
+  fn update_row_exact(
+    self,
+    table_name : String,
+    old_rowid : Option[Int64],
+    old_values : Array[Value],
+    new_rowid : Option[Int64],
+    new_values : Array[Value],
+  ) -> Result[Row, SqlError]
+  fn delete_row_exact(
+    self,
+    table_name : String,
+    rowid : Option[Int64],
+    values : Array[Value],
+  ) -> Result[Bool, SqlError]
+
+  // Transactions & savepoints (including statement-level atomic rollback)
+  fn in_transaction(self) -> Bool
+  fn begin_tx(self, mode : TxMode) -> Result[Unit, SqlError]
+  fn commit_tx(self) -> Result[Unit, SqlError]
+  fn rollback_tx(self) -> Result[Unit, SqlError]
+  fn savepoint(self, name : String) -> Result[Unit, SqlError]
+  fn would_release_end_tx(self, name : String) -> Result[Bool, SqlError]
+  fn release_savepoint(self, name : String) -> Result[Unit, SqlError]
+  fn rollback_to_savepoint(self, name : String) -> Result[Unit, SqlError]
+  fn begin_stmt_savepoint(self) -> Result[Int, SqlError]
+  fn commit_stmt_savepoint(self, token : Int) -> Result[Unit, SqlError]
+  fn rollback_stmt_savepoint(self, token : Int) -> Result[Unit, SqlError]
+  fn next_auto_rowid(self, table_name : String) -> Result[Int64, SqlError]
+
+  // Incremental FK violation counters (statement-level & transaction-level deferred; snapshotted with savepoints)
+  fn get_stmt_fk_count(self) -> Int64
+  fn set_stmt_fk_count(self, n : Int64) -> Unit
+  fn add_stmt_fk_count(self, delta : Int64) -> Unit
+  fn get_deferred_fk_count(self) -> Int64
+  fn set_deferred_fk_count(self, n : Int64) -> Unit
+  fn add_deferred_fk_count(self, delta : Int64) -> Unit
+
+  // Connection metadata & PRAGMAs
+  fn set_last_insert_rowid(self, id : Int64) -> Unit
+  fn set_changes(self, n : Int64) -> Unit
+  fn add_total_changes(self, delta : Int64) -> Unit
+  fn get_foreign_keys(self) -> Bool
+  fn set_foreign_keys(self, on : Bool) -> Unit
+  fn get_recursive_triggers(self) -> Bool
+  fn set_recursive_triggers(self, on : Bool) -> Unit
+  fn get_user_version(self) -> Int64
+  fn set_user_version(self, v : Int64) -> Unit
+  fn get_schema_version(self) -> Int64
+  fn set_schema_version(self, v : Int64) -> Unit
+  fn get_application_id(self) -> Int64
+  fn set_application_id(self, v : Int64) -> Unit
+  fn get_journal_mode(self) -> String
+  fn set_journal_mode(self, mode : String) -> String
+  fn get_synchronous(self) -> Int64
+  fn set_synchronous(self, level : Int64) -> Unit
+  fn get_sqlite_sequence(self, table_name : String) -> Int64
+  fn set_sqlite_sequence(self, table_name : String, seq : Int64) -> Unit
+  fn check_integrity(self, quick : Bool) -> Array[String]
+}
+
+///| In-memory mock table implementing `TableReader`.
+pub struct MemoryTable {
+  schema_def : TableSchema
+  rows : Array[Row]
+  mut next_rowid : Int64
+}
+
+pub fn MemoryTable::new(schema_def : TableSchema) -> MemoryTable {
+  MemoryTable::{ schema_def, rows: [], next_rowid: 1L }
+}
+
+pub fn MemoryTable::from_ddl(ddl : String) -> Result[MemoryTable, SqlError] {
+  let schema_def = parse_table_schema(ddl)?
+  Ok(MemoryTable::new(schema_def))
+}
+
+fn clone_row(r : Row) -> Row {
+  let vals : Array[Value] = []
+  for v in r.values {
+    vals.push(v)
+  }
+  Row::{ rowid: r.rowid, values: vals }
+}
+
+fn MemoryTable::clone_table(self : MemoryTable) -> MemoryTable {
+  let cloned_rows : Array[Row] = []
+  for r in self.rows {
+    cloned_rows.push(clone_row(r))
+  }
+  MemoryTable::{ schema_def: self.schema_def, rows: cloned_rows, next_rowid: self.next_rowid }
+}
+
+fn MemoryTable::has_autoincrement(self : MemoryTable) -> Bool {
+  match self.schema_def.rowid_alias_col {
+    Some(idx) => self.schema_def.columns[idx].autoincrement
+    None => false
+  }
+}
+
+fn MemoryTable::max_existing_rowid(self : MemoryTable) -> Option[Int64] {
+  let mut max_id : Option[Int64] = None
+  for r in self.rows {
+    match r.rowid {
+      Some(id) =>
+      match max_id {
+        None => max_id = Some(id)
+        Some(cur) => if id > cur { max_id = Some(id) }
+      }
+      None => ()
+    }
+  }
+  max_id
+}
+
+fn MemoryTable::has_rowid(self : MemoryTable, id : Int64) -> Bool {
+  for r in self.rows {
+    match r.rowid {
+      Some(rid) => if rid == id { return true }
+      None => ()
+    }
+  }
+  false
+}
+
+fn MemoryTable::pick_free_rowid(self : MemoryTable) -> Result[Int64, SqlError] {
+  match self.max_existing_rowid() {
+    None => Ok(1L)
+    Some(m) =>
+    if m < 9223372036854775807L {
+      Ok(m + 1L)
+    } else {
+      // Non-AUTOINCREMENT table at INT64_MAX: pick an unused large positive rowid (matches SQLite random probe).
+      let mut cand = 1000000000000L + self.rows.length().to_int64() * 2654435761L
+      let mut attempts = 0
+      while attempts < 100000 {
+        if !self.has_rowid(cand) {
+          return Ok(cand)
+        }
+        cand = cand + 1L
+        attempts = attempts + 1
+      }
+      Err(Runtime("database or disk is full"))
+    }
+  }
+}
+
+///| Inserts a row applying SQLite column type affinities and managing rowid / `INTEGER PRIMARY KEY`.
+pub fn MemoryTable::insert(
+  mut self : MemoryTable,
+  rowid : Option[Int64],
+  values : Array[Value],
+) -> Result[Int64, SqlError] {
+  let r = self.insert_returning_row(rowid, values, true)?
+  Ok(match r.rowid { Some(id) => id; None => 0L })
+}
+
+fn MemoryTable::insert_returning_row(
+  self : MemoryTable,
+  rowid : Option[Int64],
+  values : Array[Value],
+  do_affinity : Bool,
+) -> Result[Row, SqlError] {
+  let col_count = self.schema_def.columns.length()
+  if values.length() != col_count {
+    return Err(
+      Runtime(
+        "column count mismatch for table " +
+        self.schema_def.name +
+        ": expected " +
+        col_count.to_string() +
+        ", got " +
+        values.length().to_string(),
+      ),
+    )
+  }
+  let coerced : Array[Value] = []
+  let mut i = 0
+  while i < col_count {
+    if do_affinity {
+      coerced.push(apply_affinity(values[i], self.schema_def.columns[i].affinity))
+    } else {
+      coerced.push(values[i])
+    }
+    i = i + 1
+  }
+  if self.schema_def.without_rowid {
+    let new_row = Row::{ rowid: None, values: coerced }
+    let pk_cols : Array[Int] = []
+    for pname in self.schema_def.primary_key_columns {
+      match self.schema_def.find_column(pname) {
+        Some(idx) => pk_cols.push(idx)
+        None => ()
+      }
+    }
+    if pk_cols.length() > 0 {
+      // Insert in PRIMARY KEY sorted order (matching SQLite WITHOUT ROWID B-tree scan order).
+      let mut pos = self.rows.length()
+      self.rows.push(new_row)
+      while pos > 0 && compare_pk_rows(self.rows[pos - 1], self.rows[pos], pk_cols, self.schema_def.pk_collations, self.schema_def.columns) > 0 {
+        let tmp = self.rows[pos - 1]
+        self.rows[pos - 1] = self.rows[pos]
+        self.rows[pos] = tmp
+        pos = pos - 1
+      }
+    } else {
+      self.rows.push(new_row)
+    }
+    return Ok(new_row)
+  }
+  let assigned_rowid =
+  match self.schema_def.rowid_alias_col {
+    Some(pk_idx) =>
+    match coerced[pk_idx] {
+      Integer(id) => id
+      Null => {
+        let id =
+        match rowid {
+          Some(r) => r
+          None =>
+          if self.has_autoincrement() {
+            self.next_rowid
+          } else {
+            self.pick_free_rowid()?
+          }
+        }
+        coerced[pk_idx] = Integer(id)
+        id
+      }
+      _ => return Err(TypeError("INTEGER PRIMARY KEY must be an integer"))
+    }
+    None =>
+    match rowid {
+      Some(r) => r
+      None => self.pick_free_rowid()?
+    }
+  }
+  if assigned_rowid >= self.next_rowid {
+    if assigned_rowid < 9223372036854775807L {
+      self.next_rowid = assigned_rowid + 1L
+    } else {
+      self.next_rowid = 9223372036854775807L
+    }
+  }
+  let new_row = Row::{ rowid: Some(assigned_rowid), values: coerced }
+  // Maintain ascending rowid order (matching SQLite rowid B-tree scan order).
+  let mut pos = self.rows.length()
+  self.rows.push(new_row)
+  while pos > 0 {
+    let prev_id = match self.rows[pos - 1].rowid { Some(id) => id; None => 0L }
+    if prev_id > assigned_rowid {
+      let tmp = self.rows[pos - 1]
+      self.rows[pos - 1] = self.rows[pos]
+      self.rows[pos] = tmp
+      pos = pos - 1
+    } else {
+      break
+    }
+  }
+  Ok(new_row)
+}
+
+impl TableReader for MemoryTable {
+  fn schema(self) -> TableSchema {
+    self.schema_def
+  }
+
+  fn scan(self) -> Result[Array[Row], SqlError] {
+    let out : Array[Row] = []
+    for r in self.rows {
+      out.push(r)
+    }
+    Ok(out)
+  }
+
+  fn get_by_rowid(self, rowid : Int64) -> Result[Option[Row], SqlError] {
+    if self.schema_def.without_rowid {
+      return Ok(None)
+    }
+    let n = self.rows.length()
+    let mut i = 0
+    while i < n {
+      match self.rows[i].rowid {
+        Some(r) => if r == rowid { return Ok(Some(self.rows[i])) }
+        None => ()
+      }
+      i = i + 1
+    }
+    Ok(None)
+  }
+}
+
+struct CatalogSnapshot {
+  tables : Array[MemoryTable]
+  indexes : Array[IndexMeta]
+  views : Array[ViewSchema]
+  triggers : Array[TriggerSchema]
+  schema_order : Array[SchemaObject]
+  sequences : Array[(Int64, String, Int64)]
+  next_seq_rowid : Int64
+  has_seq_table : Bool
+  schema_version : Int64
+  user_version : Int64
+  application_id : Int64
+  stmt_fk_count : Int64
+  deferred_fk_count : Int64
+}
+
+struct SavepointEntry {
+  name : String
+  snapshot : CatalogSnapshot
+  is_stmt : Bool
+  token : Int
+}
+
+///| In-memory catalog implementing both `ReadCatalog` and `WriteCatalog`.
+///| Pure `#no_io`, supports transactions, nested savepoints, statement rollback,
+///| secondary index seek, views, triggers, `sqlite_schema`, `sqlite_sequence`, and PRAGMAs.
+pub struct MemoryCatalog {
+  mut tables : Array[MemoryTable]
+  mut indexes : Array[IndexMeta]
+  mut views : Array[ViewSchema]
+  mut triggers : Array[TriggerSchema]
+  mut schema_order : Array[SchemaObject]
+  mut sequences : Array[(Int64, String, Int64)]
+  mut next_seq_rowid : Int64
+  mut has_seq_table : Bool
+  mut explicit_tx : Bool
+  mut tx_snapshot : Option[CatalogSnapshot]
+  mut savepoints : Array[SavepointEntry]
+  mut next_stmt_token : Int
+  mut last_insert_rowid : Int64
+  mut changes : Int64
+  mut total_changes : Int64
+  mut foreign_keys : Bool
+  mut recursive_triggers : Bool
+  mut user_version : Int64
+  mut schema_version : Int64
+  mut application_id : Int64
+  mut journal_mode : String
+  mut synchronous : Int64
+  mut stmt_fk_count : Int64
+  mut deferred_fk_count : Int64
+}
+
+pub fn MemoryCatalog::new() -> MemoryCatalog {
+  MemoryCatalog::{
+    tables: [],
+    indexes: [],
+    views: [],
+    triggers: [],
+    schema_order: [],
+    sequences: [],
+    next_seq_rowid: 1L,
+    has_seq_table: false,
+    explicit_tx: false,
+    tx_snapshot: None,
+    savepoints: [],
+    next_stmt_token: 1,
+    last_insert_rowid: 0L,
+    changes: 0L,
+    total_changes: 0L,
+    foreign_keys: false,
+    recursive_triggers: false,
+    user_version: 0L,
+    schema_version: 0L,
+    application_id: 0L,
+    journal_mode: "memory",
+    synchronous: 2L,
+    stmt_fk_count: 0L,
+    deferred_fk_count: 0L,
+  }
+}
+
+fn MemoryCatalog::take_snapshot(self : MemoryCatalog) -> CatalogSnapshot {
+  let t_copy : Array[MemoryTable] = []
+  for t in self.tables {
+    t_copy.push(t.clone_table())
+  }
+  let i_copy : Array[IndexMeta] = []
+  for ix in self.indexes {
+    i_copy.push(ix)
+  }
+  let v_copy : Array[ViewSchema] = []
+  for vw in self.views {
+    v_copy.push(vw)
+  }
+  let tr_copy : Array[TriggerSchema] = []
+  for tr in self.triggers {
+    tr_copy.push(tr)
+  }
+  let so_copy : Array[SchemaObject] = []
+  for so in self.schema_order {
+    so_copy.push(so)
+  }
+  let sq_copy : Array[(Int64, String, Int64)] = []
+  for sq in self.sequences {
+    sq_copy.push(sq)
+  }
+  CatalogSnapshot::{
+    tables: t_copy,
+    indexes: i_copy,
+    views: v_copy,
+    triggers: tr_copy,
+    schema_order: so_copy,
+    sequences: sq_copy,
+    next_seq_rowid: self.next_seq_rowid,
+    has_seq_table: self.has_seq_table,
+    schema_version: self.schema_version,
+    user_version: self.user_version,
+    application_id: self.application_id,
+    stmt_fk_count: self.stmt_fk_count,
+    deferred_fk_count: self.deferred_fk_count,
+  }
+}
+
+fn MemoryCatalog::restore_snapshot(self : MemoryCatalog, snap : CatalogSnapshot) -> Unit {
+  let t_copy : Array[MemoryTable] = []
+  for t in snap.tables {
+    t_copy.push(t.clone_table())
+  }
+  let i_copy : Array[IndexMeta] = []
+  for ix in snap.indexes {
+    i_copy.push(ix)
+  }
+  let v_copy : Array[ViewSchema] = []
+  for vw in snap.views {
+    v_copy.push(vw)
+  }
+  let tr_copy : Array[TriggerSchema] = []
+  for tr in snap.triggers {
+    tr_copy.push(tr)
+  }
+  let so_copy : Array[SchemaObject] = []
+  for so in snap.schema_order {
+    so_copy.push(so)
+  }
+  let sq_copy : Array[(Int64, String, Int64)] = []
+  for sq in snap.sequences {
+    sq_copy.push(sq)
+  }
+  self.tables = t_copy
+  self.indexes = i_copy
+  self.views = v_copy
+  self.triggers = tr_copy
+  self.schema_order = so_copy
+  self.sequences = sq_copy
+  self.next_seq_rowid = snap.next_seq_rowid
+  self.has_seq_table = snap.has_seq_table
+  self.schema_version = snap.schema_version
+  self.user_version = snap.user_version
+  self.application_id = snap.application_id
+  self.stmt_fk_count = snap.stmt_fk_count
+  self.deferred_fk_count = snap.deferred_fk_count
+}
+
+fn MemoryCatalog::remove_schema_object(self : MemoryCatalog, obj_type : String, name : String) -> Unit {
+  let next : Array[SchemaObject] = []
+  for so in self.schema_order {
+    if !(ascii_eq_ignore_case(so.obj_type, obj_type) && ascii_eq_ignore_case(so.name, name)) {
+      next.push(so)
+    }
+  }
+  self.schema_order = next
+}
+
+fn MemoryCatalog::ensure_sqlite_sequence_table(self : MemoryCatalog) -> Unit {
+  if self.has_seq_table {
+    return
+  }
+  self.has_seq_table = true
+  self.schema_order.push(SchemaObject::{
+    obj_type: "table",
+    name: "sqlite_sequence",
+    tbl_name: "sqlite_sequence",
+    rootpage: (self.schema_order.length() + 2).to_int64(),
+    sql: Some("CREATE TABLE sqlite_sequence(name,seq)"),
+  })
+}
+
+fn build_autoindex_metas(schema : TableSchema) -> Array[(IndexMeta, Bool)] {
+  let out : Array[(IndexMeta, Bool)] = []
+  let mut idx_num = 1
+  // 1. Non-rowid-alias PRIMARY KEY creates an autoindex (`origin = "pk"`).
+  if schema.primary_key_columns.length() > 0 && schema.rowid_alias_col is None {
+    let cols : Array[IndexColumn] = []
+    let mut k = 0
+    while k < schema.primary_key_columns.length() {
+      let cname = schema.primary_key_columns[k]
+      let coll =
+      if k < schema.pk_collations.length() {
+        Some(schema.pk_collations[k])
+      } else {
+        None
+      }
+      cols.push(IndexColumn::{ expr: Column(None, cname), collation: coll, desc: false })
+      k = k + 1
+    }
+    let aname = "sqlite_autoindex_" + schema.name + "_" + idx_num.to_string()
+    idx_num = idx_num + 1
+    let meta = IndexMeta::{
+      name: aname,
+      table_name: schema.name,
+      unique: true,
+      columns: cols,
+      where_clause: None,
+      sql: "",
+      origin: "pk",
+    }
+    // WITHOUT ROWID PK is the table B-tree itself (no sqlite_schema index row),
+    // while rowid tables with non-IPK PK get a sqlite_schema index row with sql=NULL.
+    out.push((meta, !schema.without_rowid))
+  }
+  // 2. Column-level UNIQUE constraints create autoindexes (`origin = "u"`).
+  for col in schema.columns {
+    if col.unique {
+      let aname = "sqlite_autoindex_" + schema.name + "_" + idx_num.to_string()
+      idx_num = idx_num + 1
+      let meta = IndexMeta::{
+        name: aname,
+        table_name: schema.name,
+        unique: true,
+        columns: [IndexColumn::{ expr: Column(None, col.name), collation: Some(col.collation), desc: false }],
+        where_clause: None,
+        sql: "",
+        origin: "u",
+      }
+      out.push((meta, true))
+    }
+  }
+  // 3. Table-level UNIQUE constraints create autoindexes (`origin = "u"`).
+  let mut ui = 0
+  while ui < schema.unique_constraints.length() {
+    let ucols = schema.unique_constraints[ui]
+    let ucolls = if ui < schema.unique_collations.length() { schema.unique_collations[ui] } else { [] }
+    let cols : Array[IndexColumn] = []
+    let mut k = 0
+    while k < ucols.length() {
+      let cname = ucols[k]
+      let coll = if k < ucolls.length() { Some(ucolls[k]) } else { None }
+      cols.push(IndexColumn::{ expr: Column(None, cname), collation: coll, desc: false })
+      k = k + 1
+    }
+    let aname = "sqlite_autoindex_" + schema.name + "_" + idx_num.to_string()
+    idx_num = idx_num + 1
+    let meta = IndexMeta::{
+      name: aname,
+      table_name: schema.name,
+      unique: true,
+      columns: cols,
+      where_clause: None,
+      sql: "",
+      origin: "u",
+    }
+    out.push((meta, true))
+    ui = ui + 1
+  }
+  out
+}
+
+fn MemoryCatalog::register_autoindexes(self : MemoryCatalog, schema : TableSchema) -> Unit {
+  for pair in build_autoindex_metas(schema) {
+    let (meta, in_schema) = pair
+    self.indexes.push(meta)
+    if in_schema {
+      self.schema_order.push(SchemaObject::{
+        obj_type: "index",
+        name: meta.name,
+        tbl_name: schema.name,
+        rootpage: (self.schema_order.length() + 2).to_int64(),
+        sql: None,
+      })
+    }
+  }
+}
+
+fn make_sqlite_sequence_schema() -> TableSchema {
+  let c1 = ColumnSchema::{
+    name: "name",
+    type_name: "",
+    affinity: AffBlob,
+    not_null: false,
+    not_null_conflict: Abort,
+    primary_key: false,
+    primary_key_desc: false,
+    pk_conflict: Abort,
+    autoincrement: false,
+    unique: false,
+    unique_conflict: Abort,
+    collation: sqlite_verify_core::Collation::Binary,
+    default_expr: None,
+    default_sql: None,
+    check_expr: None,
+    is_rowid_alias: false,
+  }
+  let c2 = ColumnSchema::{
+    name: "seq",
+    type_name: "",
+    affinity: AffBlob,
+    not_null: false,
+    not_null_conflict: Abort,
+    primary_key: false,
+    primary_key_desc: false,
+    pk_conflict: Abort,
+    autoincrement: false,
+    unique: false,
+    unique_conflict: Abort,
+    collation: sqlite_verify_core::Collation::Binary,
+    default_expr: None,
+    default_sql: None,
+    check_expr: None,
+    is_rowid_alias: false,
+  }
+  TableSchema::{
+    name: "sqlite_sequence",
+    schema_name: None,
+    temp: false,
+    if_not_exists: false,
+    columns: [c1, c2],
+    primary_key_columns: [],
+    pk_collations: [],
+    pk_conflict: Abort,
+    unique_constraints: [],
+    unique_collations: [],
+    unique_conflicts: [],
+    check_constraints: [],
+    foreign_keys: [],
+    without_rowid: false,
+    strict: false,
+    rowid_alias_col: None,
+    sql: "CREATE TABLE sqlite_sequence(name,seq)",
+  }
+}
+
+pub fn MemoryCatalog::add_table(mut self : MemoryCatalog, table : MemoryTable) -> Unit {
+  let n = self.tables.length()
+  let mut i = 0
+  while i < n {
+    if ascii_eq_ignore_case(self.tables[i].schema_def.name, table.schema_def.name) {
+      self.tables[i] = table
+      return
+    }
+    i = i + 1
+  }
+  self.tables.push(table)
+  self.schema_order.push(SchemaObject::{
+    obj_type: "table",
+    name: table.schema_def.name,
+    tbl_name: table.schema_def.name,
+    rootpage: (self.schema_order.length() + 2).to_int64(),
+    sql: Some(table.schema_def.sql),
+  })
+  if table.has_autoincrement() {
+    self.ensure_sqlite_sequence_table()
+  }
+}
+
+pub fn MemoryCatalog::create_table_ddl(mut self : MemoryCatalog, ddl : String) -> Result[Unit, SqlError] {
+  let tbl = MemoryTable::from_ddl(ddl)?
+  self.add_table(tbl)
+  Ok(())
+}
+
+pub fn MemoryCatalog::insert_row(
+  mut self : MemoryCatalog,
+  table_name : String,
+  rowid : Option[Int64],
+  values : Array[Value],
+) -> Result[Int64, SqlError] {
+  let n = self.tables.length()
+  let mut i = 0
+  while i < n {
+    if ascii_eq_ignore_case(self.tables[i].schema_def.name, table_name) {
+      let mut tbl = self.tables[i]
+      let assigned = tbl.insert(rowid, values)?
+      self.tables[i] = tbl
+      return Ok(assigned)
+    }
+    i = i + 1
+  }
+  Err(Bind("no such table: " + table_name))
+}
+
+fn MemoryCatalog::find_table_idx(self : MemoryCatalog, name : String) -> Option[Int] {
+  let n = self.tables.length()
+  let mut i = 0
+  while i < n {
+    if ascii_eq_ignore_case(self.tables[i].schema_def.name, name) {
+      return Some(i)
+    }
+    i = i + 1
+  }
+  None
+}
+
+fn MemoryCatalog::has_any_object(self : MemoryCatalog, name : String) -> Bool {
+  if self.find_table_idx(name) is Some(_) {
+    return true
+  }
+  for vw in self.views {
+    if ascii_eq_ignore_case(vw.name, name) {
+      return true
+    }
+  }
+  false
+}
+
+impl ReadCatalog for MemoryCatalog {
+  fn get_table(self, name : String) -> Option[TableSchema] {
+    if self.has_seq_table && ascii_eq_ignore_case(name, "sqlite_sequence") {
+      return Some(make_sqlite_sequence_schema())
+    }
+    match self.find_table_idx(name) {
+      Some(i) => Some(self.tables[i].schema_def)
+      None => None
+    }
+  }
+
+  fn scan_table(self, name : String) -> Result[Array[Row], SqlError] {
+    if self.has_seq_table && ascii_eq_ignore_case(name, "sqlite_sequence") {
+      let out : Array[Row] = []
+      for entry in self.sequences {
+        let (rid, tname, seq) = entry
+        out.push(Row::{ rowid: Some(rid), values: [Text(tname), Integer(seq)] })
+      }
+      return Ok(out)
+    }
+    match self.find_table_idx(name) {
+      Some(i) => self.tables[i].scan()
+      None => Err(Bind("no such table: " + name))
+    }
+  }
+
+  fn scan_table_each(
+    self,
+    name : String,
+    visit : (Row) -> Result[Bool, SqlError],
+  ) -> Result[Unit, SqlError] {
+    let rows = self.scan_table(name)?
+    for r in rows {
+      let keep = visit(r)?
+      if !keep {
+        break
+      }
+    }
+    Ok(())
+  }
+
+  fn get_row_by_rowid(self, name : String, rowid : Int64) -> Result[Option[Row], SqlError] {
+    if self.has_seq_table && ascii_eq_ignore_case(name, "sqlite_sequence") {
+      for entry in self.sequences {
+        let (rid, tname, seq) = entry
+        if rid == rowid {
+          return Ok(Some(Row::{ rowid: Some(rid), values: [Text(tname), Integer(seq)] }))
+        }
+      }
+      return Ok(None)
+    }
+    match self.find_table_idx(name) {
+      Some(i) => self.tables[i].get_by_rowid(rowid)
+      None => Err(Bind("no such table: " + name))
+    }
+  }
+
+  fn list_indexes(self, table_name : String) -> Array[IndexMeta] {
+    let out : Array[IndexMeta] = []
+    for ix in self.indexes {
+      if ascii_eq_ignore_case(ix.table_name, table_name) {
+        out.push(ix)
+      }
+    }
+    out
+  }
+
+  fn seek_index(
+    self,
+    index_name : String,
+    key : Array[Value],
+    visit : (Row) -> Result[Bool, SqlError],
+  ) -> Result[Unit, SqlError] {
+    let mut found : Option[IndexMeta] = None
+    for ix in self.indexes {
+      if ascii_eq_ignore_case(ix.name, index_name) {
+        found = Some(ix)
+        break
+      }
+    }
+    let ix =
+    match found {
+      Some(m) => m
+      None => return Err(Bind("no such index: " + index_name))
+    }
+    let schema =
+    match self.get_table(ix.table_name) {
+      Some(s) => s
+      None => return Err(Bind("no such table: " + ix.table_name))
+    }
+    let bound_cols : Array[BoundCol] = []
+    for c in schema.columns {
+      bound_cols.push(BoundCol::{
+        table_alias: schema.name,
+        col_name: c.name,
+        affinity: c.affinity,
+        collation: c.collation,
+        hidden_unqualified: false,
+      })
+    }
+    let has_rid = !schema.without_rowid
+    let rows = self.scan_table(ix.table_name)?
+    let empty_params = QueryParams::empty()
+    for r in rows {
+      let erow = EvalRow::{ values: r.values, table_rowids: [(schema.name, has_rid, r.rowid)] }
+      match ix.where_clause {
+        Some(w) => {
+          let wv = eval_expr(self, w, bound_cols, erow, None, empty_params)?
+          if !value_is_truthy(wv) {
+            continue
+          }
+        }
+        None => ()
+      }
+      if key.length() > ix.columns.length() {
+        continue
+      }
+      let mut matched = true
+      let mut k = 0
+      while k < key.length() {
+        let ic = ix.columns[k]
+        let rv = eval_expr(self, ic.expr, bound_cols, erow, None, empty_params)?
+        let coll =
+        match ic.collation {
+          Some(c) => c
+          None =>
+          match expr_collation(ic.expr, bound_cols)? {
+            Some(c) => c
+            None => sqlite_verify_core::Collation::Binary
+          }
+        }
+        let col_aff = expr_affinity(ic.expr, bound_cols)
+        let kv =
+        match (col_aff, key[k]) {
+          (AffReal, Integer(i)) => if i.to_double().to_int64() != i { key[k] } else { apply_affinity(key[k], col_aff) }
+          _ => apply_affinity(key[k], col_aff)
+        }
+        if compare_values(rv, kv, coll) != 0 {
+          matched = false
+          break
+        }
+        k = k + 1
+      }
+      if matched {
+        let keep = visit(r)?
+        if !keep {
+          break
+        }
+      }
+    }
+    Ok(())
+  }
+
+  fn get_view(self, name : String) -> Option[ViewSchema] {
+    for vw in self.views {
+      if ascii_eq_ignore_case(vw.name, name) {
+        return Some(vw)
+      }
+    }
+    None
+  }
+
+  fn list_schema_objects(self) -> Array[SchemaObject] {
+    let out : Array[SchemaObject] = []
+    for so in self.schema_order {
+      out.push(so)
+    }
+    out
+  }
+
+  fn get_last_insert_rowid(self) -> Int64 {
+    self.last_insert_rowid
+  }
+
+  fn get_changes(self) -> Int64 {
+    self.changes
+  }
+
+  fn get_total_changes(self) -> Int64 {
+    self.total_changes
+  }
+}
+
+pub fn MemoryCatalog::seek_index_range(
+  self : MemoryCatalog,
+  index_name : String,
+  prefix : Array[Value],
+  lower : Option[(Value, Bool)],
+  upper : Option[(Value, Bool)],
+  visit : (Row) -> Result[Bool, SqlError],
+) -> Result[Unit, SqlError] {
+  default_seek_index_range(self, index_name, prefix, lower, upper, visit, EvalCtx::empty())
+}
+
+pub fn MemoryCatalog::ext_hooks(self : MemoryCatalog) -> CatalogExtHooks {
+  CatalogExtHooks::{
+    seek_index_range: Some(fn(idx, pref, lo, hi, vis) { self.seek_index_range(idx, pref, lo, hi, vis) }),
+    has_scalar_ext: None,
+    call_scalar_ext: None,
+    is_virtual_table: None,
+    is_table_valued_ext: None,
+    query_table_valued_ext: None,
+    match_virtual_table: None,
+    create_virtual_table: None,
+    update_table_schema: Some(fn(old_n, ns, nr) { self.update_table_schema(old_n, ns, nr) }),
+    replace_index: Some(fn(old_n, ix) { self.replace_index(old_n, ix) }),
+    replace_trigger: Some(fn(old_n, tr) { self.replace_trigger(old_n, tr) }),
+    vacuum: Some(fn() { self.vacuum() }),
+  }
+}
+
+impl WriteCatalog for MemoryCatalog {
+  fn create_table(self, schema : TableSchema) -> Result[Unit, SqlError] {
+    if self.has_any_object(schema.name) {
+      return Err(Runtime("table " + schema.name + " already exists"))
+    }
+    let tbl = MemoryTable::new(schema)
+    self.tables.push(tbl)
+    self.schema_order.push(SchemaObject::{
+      obj_type: "table",
+      name: schema.name,
+      tbl_name: schema.name,
+      rootpage: (self.schema_order.length() + 2).to_int64(),
+      sql: Some(schema.sql),
+    })
+    self.register_autoindexes(schema)
+    if tbl.has_autoincrement() {
+      self.ensure_sqlite_sequence_table()
+    }
+    self.schema_version = self.schema_version + 1L
+    Ok(())
+  }
+
+  fn drop_table(self, name : String) -> Result[Unit, SqlError] {
+    match self.find_table_idx(name) {
+      None => Err(Runtime("no such table: " + name))
+      Some(idx) => {
+        let next_tables : Array[MemoryTable] = []
+        let mut i = 0
+        while i < self.tables.length() {
+          if i != idx {
+            next_tables.push(self.tables[i])
+          }
+          i = i + 1
+        }
+        self.tables = next_tables
+        // Drop associated indexes & triggers.
+        let next_indexes : Array[IndexMeta] = []
+        for ix in self.indexes {
+          if ascii_eq_ignore_case(ix.table_name, name) {
+            self.remove_schema_object("index", ix.name)
+          } else {
+            next_indexes.push(ix)
+          }
+        }
+        self.indexes = next_indexes
+        let next_triggers : Array[TriggerSchema] = []
+        for tr in self.triggers {
+          if ascii_eq_ignore_case(tr.table_name, name) {
+            self.remove_schema_object("trigger", tr.name)
+          } else {
+            next_triggers.push(tr)
+          }
+        }
+        self.triggers = next_triggers
+        // Remove sqlite_sequence entry for this table if present.
+        let next_seq : Array[(Int64, String, Int64)] = []
+        for sq in self.sequences {
+          let (_, tname, _) = sq
+          if !ascii_eq_ignore_case(tname, name) {
+            next_seq.push(sq)
+          }
+        }
+        self.sequences = next_seq
+        self.remove_schema_object("table", name)
+        self.schema_version = self.schema_version + 1L
+        Ok(())
+      }
+    }
+  }
+
+  fn create_index(self, idx : IndexMeta) -> Result[Unit, SqlError] {
+    for ix in self.indexes {
+      if ascii_eq_ignore_case(ix.name, idx.name) {
+        return Err(Runtime("index " + idx.name + " already exists"))
+      }
+    }
+    self.indexes.push(idx)
+    self.schema_order.push(SchemaObject::{
+      obj_type: "index",
+      name: idx.name,
+      tbl_name: idx.table_name,
+      rootpage: (self.schema_order.length() + 2).to_int64(),
+      sql: if idx.sql.length() > 0 { Some(idx.sql) } else { None },
+    })
+    self.schema_version = self.schema_version + 1L
+    Ok(())
+  }
+
+  fn drop_index(self, name : String) -> Result[Unit, SqlError] {
+    let mut found = false
+    let next : Array[IndexMeta] = []
+    for ix in self.indexes {
+      if ascii_eq_ignore_case(ix.name, name) {
+        found = true
+      } else {
+        next.push(ix)
+      }
+    }
+    if !found {
+      return Err(Runtime("no such index: " + name))
+    }
+    self.indexes = next
+    self.remove_schema_object("index", name)
+    self.schema_version = self.schema_version + 1L
+    Ok(())
+  }
+
+  fn get_index(self, name : String) -> Option[IndexMeta] {
+    for ix in self.indexes {
+      if ascii_eq_ignore_case(ix.name, name) {
+        return Some(ix)
+      }
+    }
+    None
+  }
+
+  fn create_view(self, view : ViewSchema) -> Result[Unit, SqlError] {
+    if self.has_any_object(view.name) {
+      return Err(Runtime("view " + view.name + " already exists"))
+    }
+    self.views.push(view)
+    self.schema_order.push(SchemaObject::{
+      obj_type: "view",
+      name: view.name,
+      tbl_name: view.name,
+      rootpage: 0L,
+      sql: Some(view.sql),
+    })
+    self.schema_version = self.schema_version + 1L
+    Ok(())
+  }
+
+  fn drop_view(self, name : String) -> Result[Unit, SqlError] {
+    let mut found = false
+    let next : Array[ViewSchema] = []
+    for vw in self.views {
+      if ascii_eq_ignore_case(vw.name, name) {
+        found = true
+      } else {
+        next.push(vw)
+      }
+    }
+    if !found {
+      return Err(Runtime("no such view: " + name))
+    }
+    self.views = next
+    self.remove_schema_object("view", name)
+    self.schema_version = self.schema_version + 1L
+    Ok(())
+  }
+
+  fn create_trigger(self, trig : TriggerSchema) -> Result[Unit, SqlError] {
+    for tr in self.triggers {
+      if ascii_eq_ignore_case(tr.name, trig.name) {
+        return Err(Runtime("trigger " + trig.name + " already exists"))
+      }
+    }
+    self.triggers.push(trig)
+    self.schema_order.push(SchemaObject::{
+      obj_type: "trigger",
+      name: trig.name,
+      tbl_name: trig.table_name,
+      rootpage: 0L,
+      sql: Some(trig.sql),
+    })
+    self.schema_version = self.schema_version + 1L
+    Ok(())
+  }
+
+  fn drop_trigger(self, name : String) -> Result[Unit, SqlError] {
+    let mut found = false
+    let next : Array[TriggerSchema] = []
+    for tr in self.triggers {
+      if ascii_eq_ignore_case(tr.name, name) {
+        found = true
+      } else {
+        next.push(tr)
+      }
+    }
+    if !found {
+      return Err(Runtime("no such trigger: " + name))
+    }
+    self.triggers = next
+    self.remove_schema_object("trigger", name)
+    self.schema_version = self.schema_version + 1L
+    Ok(())
+  }
+
+  fn list_triggers(self, table_name : String) -> Array[TriggerSchema] {
+    let out : Array[TriggerSchema] = []
+    for tr in self.triggers {
+      if ascii_eq_ignore_case(tr.table_name, table_name) {
+        out.push(tr)
+      }
+    }
+    out
+  }
+
+  fn list_tables(self) -> Array[TableSchema] {
+    let out : Array[TableSchema] = []
+    for t in self.tables {
+      out.push(t.schema_def)
+    }
+    out
+  }
+
+  fn insert_row_raw(
+    self,
+    table_name : String,
+    rowid : Option[Int64],
+    values : Array[Value],
+  ) -> Result[Row, SqlError] {
+    if self.has_seq_table && ascii_eq_ignore_case(table_name, "sqlite_sequence") {
+      if values.length() != 2 {
+        return Err(Runtime("sqlite_sequence requires 2 columns"))
+      }
+      let tname = value_to_text(values[0])
+      let seq_val =
+      match apply_affinity(values[1], AffInteger) {
+        Integer(i) => i
+        _ => 0L
+      }
+      let rid =
+      match rowid {
+        Some(r) => {
+          if r >= self.next_seq_rowid {
+            self.next_seq_rowid = r + 1L
+          }
+          r
+        }
+        None => {
+          let r = self.next_seq_rowid
+          self.next_seq_rowid = r + 1L
+          r
+        }
+      }
+      self.sequences.push((rid, tname, seq_val))
+      return Ok(Row::{ rowid: Some(rid), values: [Text(tname), Integer(seq_val)] })
+    }
+    match self.find_table_idx(table_name) {
+      None => Err(Bind("no such table: " + table_name))
+      Some(idx) => {
+        let tbl = self.tables[idx]
+        if tbl.has_autoincrement() {
+          let cur_seq = self.get_sqlite_sequence(tbl.schema_def.name)
+          if rowid is None {
+            match tbl.schema_def.rowid_alias_col {
+              Some(pk_idx) =>
+              if values[pk_idx].is_null() && cur_seq >= 9223372036854775807L {
+                return Err(Runtime("database or disk is full"))
+              }
+              None => ()
+            }
+          }
+          if cur_seq >= tbl.next_rowid && cur_seq < 9223372036854775807L {
+            tbl.next_rowid = cur_seq + 1L
+          }
+        }
+        let inserted = tbl.insert_returning_row(rowid, values, false)?
+        Ok(inserted)
+      }
+    }
+  }
+
+  fn update_row_exact(
+    self,
+    table_name : String,
+    old_rowid : Option[Int64],
+    old_values : Array[Value],
+    new_rowid : Option[Int64],
+    new_values : Array[Value],
+  ) -> Result[Row, SqlError] {
+    if self.has_seq_table && ascii_eq_ignore_case(table_name, "sqlite_sequence") {
+      let target_rid = match old_rowid { Some(r) => r; None => return Err(Runtime("row not found in sqlite_sequence")) }
+      let mut i = 0
+      while i < self.sequences.length() {
+        let (rid, _, _) = self.sequences[i]
+        if rid == target_rid {
+          let tname = value_to_text(new_values[0])
+          let seq_val =
+          match apply_affinity(new_values[1], AffInteger) {
+            Integer(v) => v
+            _ => 0L
+          }
+          let final_rid = match new_rowid { Some(r) => r; None => rid }
+          if final_rid >= self.next_seq_rowid {
+            self.next_seq_rowid = final_rid + 1L
+          }
+          self.sequences[i] = (final_rid, tname, seq_val)
+          return Ok(Row::{ rowid: Some(final_rid), values: [Text(tname), Integer(seq_val)] })
+        }
+        i = i + 1
+      }
+      return Err(Runtime("row not found in sqlite_sequence"))
+    }
+    let deleted = self.delete_row_exact(table_name, old_rowid, old_values)?
+    if !deleted {
+      return Err(Runtime("row not found during update on " + table_name))
+    }
+    self.insert_row_raw(table_name, new_rowid, new_values)
+  }
+
+  fn delete_row_exact(
+    self,
+    table_name : String,
+    rowid : Option[Int64],
+    values : Array[Value],
+  ) -> Result[Bool, SqlError] {
+    if self.has_seq_table && ascii_eq_ignore_case(table_name, "sqlite_sequence") {
+      let target_rid = match rowid { Some(r) => r; None => return Ok(false) }
+      let next : Array[(Int64, String, Int64)] = []
+      let mut removed = false
+      for entry in self.sequences {
+        let (rid, _, _) = entry
+        if rid == target_rid && !removed {
+          removed = true
+        } else {
+          next.push(entry)
+        }
+      }
+      self.sequences = next
+      return Ok(removed)
+    }
+    match self.find_table_idx(table_name) {
+      None => Err(Bind("no such table: " + table_name))
+      Some(idx) => {
+        let tbl = self.tables[idx]
+        let n = tbl.rows.length()
+        let mut match_pos = -1
+        let mut i = 0
+        while i < n {
+          let r = tbl.rows[i]
+          if !tbl.schema_def.without_rowid {
+            match (r.rowid, rowid) {
+              (Some(a), Some(b)) =>
+              if a == b {
+                match_pos = i
+                break
+              }
+              _ => ()
+            }
+          } else if rows_exact_match(r.values, values, tbl.schema_def.columns) {
+            match_pos = i
+            break
+          }
+          i = i + 1
+        }
+        if match_pos < 0 {
+          return Ok(false)
+        }
+        let mut j = match_pos
+        while j + 1 < n {
+          tbl.rows[j] = tbl.rows[j + 1]
+          j = j + 1
+        }
+        let _ = tbl.rows.pop()
+        Ok(true)
+      }
+    }
+  }
+
+  fn in_transaction(self) -> Bool {
+    if self.explicit_tx {
+      return true
+    }
+    for sp in self.savepoints {
+      if !sp.is_stmt {
+        return true
+      }
+    }
+    false
+  }
+
+  pub fn open_stmt_savepoint_count(self) -> Int {
+    let mut cnt = 0
+    for sp in self.savepoints {
+      if sp.is_stmt {
+        cnt = cnt + 1
+      }
+    }
+    cnt
+  }
+
+  fn begin_tx(self, _mode : TxMode) -> Result[Unit, SqlError] {
+    if self.in_transaction() {
+      return Err(Runtime("cannot start a transaction within a transaction"))
+    }
+    self.explicit_tx = true
+    self.tx_snapshot = Some(self.take_snapshot())
+    Ok(())
+  }
+
+  fn commit_tx(self) -> Result[Unit, SqlError] {
+    if !self.in_transaction() {
+      return Err(Runtime("cannot commit - no transaction is active"))
+    }
+    self.explicit_tx = false
+    self.tx_snapshot = None
+    self.savepoints = []
+    self.stmt_fk_count = 0L
+    self.deferred_fk_count = 0L
+    Ok(())
+  }
+
+  fn rollback_tx(self) -> Result[Unit, SqlError] {
+    if !self.in_transaction() {
+      return Err(Runtime("cannot rollback - no transaction is active"))
+    }
+    match self.tx_snapshot {
+      Some(snap) => self.restore_snapshot(snap)
+      None => {
+        for sp in self.savepoints {
+          if !sp.is_stmt {
+            self.restore_snapshot(sp.snapshot)
+            break
+          }
+        }
+      }
+    }
+    self.explicit_tx = false
+    self.tx_snapshot = None
+    self.savepoints = []
+    self.stmt_fk_count = 0L
+    self.deferred_fk_count = 0L
+    Ok(())
+  }
+
+  fn savepoint(self, name : String) -> Result[Unit, SqlError] {
+    let snap = self.take_snapshot()
+    self.savepoints.push(SavepointEntry::{ name, snapshot: snap, is_stmt: false, token: 0 })
+    Ok(())
+  }
+
+  fn would_release_end_tx(self, name : String) -> Result[Bool, SqlError] {
+    let mut found = -1
+    let mut i = self.savepoints.length() - 1
+    while i >= 0 {
+      if !self.savepoints[i].is_stmt && ascii_eq_ignore_case(self.savepoints[i].name, name) {
+        found = i
+        break
+      }
+      i = i - 1
+    }
+    if found < 0 {
+      return Err(Runtime("no such savepoint: " + name))
+    }
+    if self.explicit_tx {
+      return Ok(false)
+    }
+    let mut k = 0
+    while k < found {
+      if !self.savepoints[k].is_stmt {
+        return Ok(false)
+      }
+      k = k + 1
+    }
+    Ok(true)
+  }
+
+  fn release_savepoint(self, name : String) -> Result[Unit, SqlError] {
+    let mut found = -1
+    let mut i = self.savepoints.length() - 1
+    while i >= 0 {
+      if !self.savepoints[i].is_stmt && ascii_eq_ignore_case(self.savepoints[i].name, name) {
+        found = i
+        break
+      }
+      i = i - 1
+    }
+    if found < 0 {
+      return Err(Runtime("no such savepoint: " + name))
+    }
+    let next : Array[SavepointEntry] = []
+    let mut k = 0
+    while k < found {
+      next.push(self.savepoints[k])
+      k = k + 1
+    }
+    self.savepoints = next
+    if !self.in_transaction() {
+      self.deferred_fk_count = 0L
+    }
+    Ok(())
+  }
+
+  fn rollback_to_savepoint(self, name : String) -> Result[Unit, SqlError] {
+    let mut found = -1
+    let mut i = self.savepoints.length() - 1
+    while i >= 0 {
+      if !self.savepoints[i].is_stmt && ascii_eq_ignore_case(self.savepoints[i].name, name) {
+        found = i
+        break
+      }
+      i = i - 1
+    }
+    if found < 0 {
+      return Err(Runtime("no such savepoint: " + name))
+    }
+    self.restore_snapshot(self.savepoints[found].snapshot)
+    // SQLite semantics: ROLLBACK TO keeps the target savepoint on the stack (re-snapped).
+    let next : Array[SavepointEntry] = []
+    let mut k = 0
+    while k <= found {
+      next.push(self.savepoints[k])
+      k = k + 1
+    }
+    self.savepoints = next
+    Ok(())
+  }
+
+  fn begin_stmt_savepoint(self) -> Result[Int, SqlError] {
+    let tok = self.next_stmt_token
+    self.next_stmt_token = tok + 1
+    let snap = self.take_snapshot()
+    self.savepoints.push(SavepointEntry::{ name: "", snapshot: snap, is_stmt: true, token: tok })
+    Ok(tok)
+  }
+
+  fn commit_stmt_savepoint(self, token : Int) -> Result[Unit, SqlError] {
+    let mut found = -1
+    let mut i = self.savepoints.length() - 1
+    while i >= 0 {
+      if self.savepoints[i].is_stmt && self.savepoints[i].token == token {
+        found = i
+        break
+      }
+      i = i - 1
+    }
+    if found >= 0 {
+      let next : Array[SavepointEntry] = []
+      let mut k = 0
+      while k < self.savepoints.length() {
+        if k != found {
+          next.push(self.savepoints[k])
+        }
+        k = k + 1
+      }
+      self.savepoints = next
+    }
+    Ok(())
+  }
+
+  fn rollback_stmt_savepoint(self, token : Int) -> Result[Unit, SqlError] {
+    let mut found = -1
+    let mut i = self.savepoints.length() - 1
+    while i >= 0 {
+      if self.savepoints[i].is_stmt && self.savepoints[i].token == token {
+        found = i
+        break
+      }
+      i = i - 1
+    }
+    if found >= 0 {
+      self.restore_snapshot(self.savepoints[found].snapshot)
+      let next : Array[SavepointEntry] = []
+      let mut k = 0
+      while k < found {
+        next.push(self.savepoints[k])
+        k = k + 1
+      }
+      self.savepoints = next
+    }
+    Ok(())
+  }
+
+  fn next_auto_rowid(self, table_name : String) -> Result[Int64, SqlError] {
+    if self.has_seq_table && ascii_eq_ignore_case(table_name, "sqlite_sequence") {
+      return Ok(self.next_seq_rowid)
+    }
+    match self.find_table_idx(table_name) {
+      None => Err(Bind("no such table: " + table_name))
+      Some(idx) => {
+        let tbl = self.tables[idx]
+        if tbl.has_autoincrement() {
+          let seq = self.get_sqlite_sequence(tbl.schema_def.name)
+          let max_r = match tbl.max_existing_rowid() { Some(m) => m; None => 0L }
+          let base = if seq > max_r { seq } else { max_r }
+          if base >= 9223372036854775807L {
+            return Err(Runtime("database or disk is full"))
+          }
+          Ok(base + 1L)
+        } else {
+          tbl.pick_free_rowid()
+        }
+      }
+    }
+  }
+
+  fn set_last_insert_rowid(self, id : Int64) -> Unit {
+    self.last_insert_rowid = id
+  }
+
+  fn set_changes(self, n : Int64) -> Unit {
+    self.changes = n
+  }
+
+  fn add_total_changes(self, delta : Int64) -> Unit {
+    self.total_changes = self.total_changes + delta
+  }
+
+  fn get_foreign_keys(self) -> Bool {
+    self.foreign_keys
+  }
+
+  fn set_foreign_keys(self, on : Bool) -> Unit {
+    self.foreign_keys = on
+  }
+
+  fn get_recursive_triggers(self) -> Bool {
+    self.recursive_triggers
+  }
+
+  fn set_recursive_triggers(self, on : Bool) -> Unit {
+    self.recursive_triggers = on
+  }
+
+  fn get_user_version(self) -> Int64 {
+    self.user_version
+  }
+
+  fn set_user_version(self, v : Int64) -> Unit {
+    self.user_version = v
+  }
+
+  fn get_schema_version(self) -> Int64 {
+    self.schema_version
+  }
+
+  fn set_schema_version(self, v : Int64) -> Unit {
+    self.schema_version = v
+  }
+
+  fn get_application_id(self) -> Int64 {
+    self.application_id
+  }
+
+  fn set_application_id(self, v : Int64) -> Unit {
+    self.application_id = v
+  }
+
+  fn get_journal_mode(self) -> String {
+    self.journal_mode
+  }
+
+  fn set_journal_mode(self, mode : String) -> String {
+    let low = ascii_lower_string(mode)
+    if low == "delete" || low == "truncate" || low == "persist" || low == "memory" || low == "wal" || low == "off" {
+      // In-memory DBs in SQLite only allow "memory" or "off" (returning "memory" for disk modes).
+      if low == "off" {
+        self.journal_mode = "off"
+      } else {
+        self.journal_mode = "memory"
+      }
+    }
+    self.journal_mode
+  }
+
+  fn get_synchronous(self) -> Int64 {
+    self.synchronous
+  }
+
+  fn set_synchronous(self, level : Int64) -> Unit {
+    self.synchronous = level
+  }
+
+  fn get_stmt_fk_count(self) -> Int64 {
+    self.stmt_fk_count
+  }
+
+  fn set_stmt_fk_count(self, n : Int64) -> Unit {
+    self.stmt_fk_count = n
+  }
+
+  fn add_stmt_fk_count(self, delta : Int64) -> Unit {
+    self.stmt_fk_count = self.stmt_fk_count + delta
+  }
+
+  fn get_deferred_fk_count(self) -> Int64 {
+    self.deferred_fk_count
+  }
+
+  fn set_deferred_fk_count(self, n : Int64) -> Unit {
+    self.deferred_fk_count = n
+  }
+
+  fn add_deferred_fk_count(self, delta : Int64) -> Unit {
+    self.deferred_fk_count = self.deferred_fk_count + delta
+  }
+
+  fn get_sqlite_sequence(self, table_name : String) -> Int64 {
+    for entry in self.sequences {
+      let (_, tname, seq) = entry
+      if ascii_eq_ignore_case(tname, table_name) {
+        return seq
+      }
+    }
+    0L
+  }
+
+  fn set_sqlite_sequence(self, table_name : String, seq : Int64) -> Unit {
+    let mut i = 0
+    while i < self.sequences.length() {
+      let (rid, tname, _) = self.sequences[i]
+      if ascii_eq_ignore_case(tname, table_name) {
+        self.sequences[i] = (rid, tname, seq)
+        return
+      }
+      i = i + 1
+    }
+    let rid = self.next_seq_rowid
+    self.next_seq_rowid = rid + 1L
+    self.sequences.push((rid, table_name, seq))
+  }
+
+  fn check_integrity(self, quick : Bool) -> Array[String] {
+    let errors : Array[String] = []
+    let empty_p = QueryParams::empty()
+    for tbl in self.tables {
+      let schema = tbl.schema_def
+      let n = tbl.rows.length()
+      let mut i = 0
+      while i < n {
+        let r = tbl.rows[i]
+        if r.values.length() != schema.columns.length() {
+          errors.push("row column count mismatch in table " + schema.name)
+        } else {
+          let mut ci = 0
+          while ci < schema.columns.length() {
+            let col = schema.columns[ci]
+            if col.not_null && r.values[ci].is_null() {
+              errors.push("NULL value in NOT NULL column " + schema.name + "." + col.name)
+            }
+            ci = ci + 1
+          }
+          if !schema.without_rowid && i > 0 {
+            match (tbl.rows[i - 1].rowid, r.rowid) {
+              (Some(prev), Some(cur)) =>
+              if prev >= cur {
+                errors.push("out-of-order or duplicate rowid in table " + schema.name)
+              }
+              _ => ()
+            }
+          }
+        }
+        i = i + 1
+      }
+      if !quick {
+        let idxs = self.list_indexes(schema.name)
+        let bcols = table_bound_cols(schema, schema.name)
+        for ix in idxs {
+          if !ix.unique {
+            continue
+          }
+          let seen : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+          for r in tbl.rows {
+            match eval_index_key(self, schema, ix, r, bcols, empty_p, EvalCtx::empty()) {
+              Ok(Some(key)) =>
+              if !key_has_null(key) {
+                for prev in seen {
+                  if key_tuples_equal(prev, key) {
+                    errors.push("non-unique entry in index " + ix.name)
+                    break
+                  }
+                }
+                seen.push(key)
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+    }
+    if errors.length() == 0 {
+      ["ok"]
+    } else {
+      errors
+    }
+  }
+}
+
+pub fn MemoryCatalog::update_table_schema(
+  self : MemoryCatalog,
+  old_name : String,
+  new_schema : TableSchema,
+  new_rows : Option[Array[Row]],
+) -> Result[Unit, SqlError] {
+  match self.find_table_idx(old_name) {
+    None => Err(Runtime("no such table: " + old_name))
+    Some(idx) => {
+      let old_tbl = self.tables[idx]
+      let updated_rows =
+      match new_rows {
+        Some(rs) => rs
+        None => old_tbl.rows
+      }
+      self.tables[idx] = MemoryTable::{
+        schema_def: new_schema,
+        rows: updated_rows,
+        next_rowid: old_tbl.next_rowid,
+      }
+      let new_autos = build_autoindex_metas(new_schema)
+      let new_schema_autos : Array[IndexMeta] = []
+      for pair in new_autos {
+        if pair.1 {
+          new_schema_autos.push(pair.0)
+        }
+      }
+      let next_schema_order : Array[SchemaObject] = []
+      let mut ai = 0
+      let mut si = 0
+      while si < self.schema_order.length() {
+        let so = self.schema_order[si]
+        if so.obj_type == "index" && so.sql is None && ascii_eq_ignore_case(so.tbl_name, old_name) {
+          // Refresh autoindex in-place, preserving its rootpage and catalog position.
+          if ai < new_schema_autos.length() {
+            next_schema_order.push(SchemaObject::{
+              obj_type: "index",
+              name: new_schema_autos[ai].name,
+              tbl_name: new_schema.name,
+              rootpage: so.rootpage,
+              sql: None,
+            })
+            ai = ai + 1
+          }
+          si = si + 1
+          continue
+        }
+        if so.obj_type == "table" && ascii_eq_ignore_case(so.name, old_name) {
+          next_schema_order.push(SchemaObject::{
+            obj_type: "table",
+            name: new_schema.name,
+            tbl_name: new_schema.name,
+            rootpage: so.rootpage,
+            sql: Some(new_schema.sql),
+          })
+        } else if ascii_eq_ignore_case(so.tbl_name, old_name) && !ascii_eq_ignore_case(old_name, new_schema.name) {
+          next_schema_order.push(SchemaObject::{
+            obj_type: so.obj_type,
+            name: so.name,
+            tbl_name: new_schema.name,
+            rootpage: so.rootpage,
+            sql: so.sql,
+          })
+        } else {
+          next_schema_order.push(so)
+        }
+        si = si + 1
+      }
+      while ai < new_schema_autos.length() {
+        next_schema_order.push(SchemaObject::{
+          obj_type: "index",
+          name: new_schema_autos[ai].name,
+          tbl_name: new_schema.name,
+          rootpage: (next_schema_order.length() + 2).to_int64(),
+          sql: None,
+        })
+        ai = ai + 1
+      }
+      self.schema_order = next_schema_order
+      let next_indexes : Array[IndexMeta] = []
+      let mut ii = 0
+      for ix in self.indexes {
+        if ix.origin != "c" && ascii_eq_ignore_case(ix.table_name, old_name) {
+          if ii < new_autos.length() {
+            next_indexes.push(new_autos[ii].0)
+            ii = ii + 1
+          }
+        } else {
+          next_indexes.push(ix)
+        }
+      }
+      while ii < new_autos.length() {
+        next_indexes.push(new_autos[ii].0)
+        ii = ii + 1
+      }
+      self.indexes = next_indexes
+      if !ascii_eq_ignore_case(old_name, new_schema.name) {
+        let mut qi = 0
+        while qi < self.sequences.length() {
+          let (rid, tname, seq) = self.sequences[qi]
+          if ascii_eq_ignore_case(tname, old_name) {
+            self.sequences[qi] = (rid, new_schema.name, seq)
+          }
+          qi = qi + 1
+        }
+      }
+      self.schema_version = self.schema_version + 1L
+      Ok(())
+    }
+  }
+}
+
+pub fn MemoryCatalog::replace_index(self : MemoryCatalog, old_name : String, idx : IndexMeta) -> Result[Unit, SqlError] {
+  let mut i = 0
+  while i < self.indexes.length() {
+    if ascii_eq_ignore_case(self.indexes[i].name, old_name) {
+      self.indexes[i] = idx
+      break
+    }
+    i = i + 1
+  }
+  let mut si = 0
+  while si < self.schema_order.length() {
+    let so = self.schema_order[si]
+    if so.obj_type == "index" && ascii_eq_ignore_case(so.name, old_name) {
+      self.schema_order[si] = SchemaObject::{
+        obj_type: "index",
+        name: idx.name,
+        tbl_name: idx.table_name,
+        rootpage: so.rootpage,
+        sql: if idx.sql.length() > 0 { Some(idx.sql) } else { None },
+      }
+    }
+    si = si + 1
+  }
+  Ok(())
+}
+
+pub fn MemoryCatalog::replace_trigger(self : MemoryCatalog, old_name : String, trig : TriggerSchema) -> Result[Unit, SqlError] {
+  let mut i = 0
+  while i < self.triggers.length() {
+    if ascii_eq_ignore_case(self.triggers[i].name, old_name) {
+      self.triggers[i] = trig
+      break
+    }
+    i = i + 1
+  }
+  let mut si = 0
+  while si < self.schema_order.length() {
+    let so = self.schema_order[si]
+    if so.obj_type == "trigger" && ascii_eq_ignore_case(so.name, old_name) {
+      self.schema_order[si] = SchemaObject::{
+        obj_type: "trigger",
+        name: trig.name,
+        tbl_name: trig.table_name,
+        rootpage: so.rootpage,
+        sql: Some(trig.sql),
+      }
+    }
+    si = si + 1
+  }
+  Ok(())
+}
+
+pub fn MemoryCatalog::vacuum(self : MemoryCatalog) -> Result[Unit, SqlError] {
+  let _ = self
+  Ok(())
+}
+
+fn rows_exact_match(a : Array[Value], b : Array[Value], cols : Array[ColumnSchema]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    let coll = if i < cols.length() { cols[i].collation } else { sqlite_verify_core::Collation::Binary }
+    if compare_values(a[i], b[i], coll) != 0 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn compare_pk_rows(
+  a : Row,
+  b : Row,
+  pk_cols : Array[Int],
+  pk_colls : Array[sqlite_verify_core::Collation],
+  cols : Array[ColumnSchema],
+) -> Int {
+  let mut k = 0
+  while k < pk_cols.length() {
+    let idx = pk_cols[k]
+    let coll = if k < pk_colls.length() { pk_colls[k] } else { cols[idx].collation }
+    let ord = compare_values(a.values[idx], b.values[idx], coll)
+    if ord != 0 {
+      return ord
+    }
+    k = k + 1
+  }
+  0
+}

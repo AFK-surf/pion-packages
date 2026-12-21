@@ -1,0 +1,3380 @@
+///| Eager binder and read-only SQLite query executor over `ReadCatalog`.
+///| Supports Filter, Project, Inner/Cross/Left Join (ON/USING), Group By + Aggregates + Having,
+///| Distinct, Order By (with COLLATE, alias priority, & NULLS FIRST/LAST), strict Limit/Offset,
+///| bare-column MIN/MAX extreme-row binding, and rowid point lookup.
+
+import "sqlite_verify_core"
+
+struct BoundSource {
+  cols : Array[BoundCol]
+  table_rowid_flags : Array[(String, Bool)]
+  rows : Array[EvalRow]
+  row_subtypes : Array[Array[Int]]
+}
+
+///| Parses and executes a read-only `SELECT` SQL string against any M2 `ReadCatalog`.
+pub fn query[C : ReadCatalog](catalog : C, sql : String) -> Result[QueryResult, SqlError] {
+  query_with_params(catalog, sql, QueryParams::empty())
+}
+
+///| Parses and executes a read-only `SELECT` SQL string with optional M3/extension hooks.
+pub fn query_with_ext[C : ReadCatalog](
+  catalog : C,
+  sql : String,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+) -> Result[QueryResult, SqlError] {
+  let stmt = parse_select(sql)?
+  execute_select_with_ext(catalog, stmt, params, ext)
+}
+
+///| Parses and executes a parameterized `SELECT` SQL string against any M2 `ReadCatalog`.
+pub fn query_with_params[C : ReadCatalog](
+  catalog : C,
+  sql : String,
+  params : QueryParams,
+) -> Result[QueryResult, SqlError] {
+  query_with_ext(catalog, sql, params, CatalogExtHooks::none())
+}
+
+///| Executes a parsed `SelectStmt` against any M2 `ReadCatalog`.
+pub fn execute_select[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  params : QueryParams,
+) -> Result[QueryResult, SqlError] {
+  execute_select_with_ext(catalog, stmt, params, CatalogExtHooks::none())
+}
+
+///| Executes a parsed `SelectStmt` with optional M3/extension hooks.
+pub fn execute_select_with_ext[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+) -> Result[QueryResult, SqlError] {
+  let (res, _, _) = execute_select_full(catalog, stmt, params, EvalCtx::empty().with_ext(ext), [])?
+  Ok(res)
+}
+
+///| Validates a `SelectStmt` eagerly against any M2 `ReadCatalog`.
+pub fn validate_select[C : ReadCatalog](catalog : C, stmt : SelectStmt) -> Result[Unit, SqlError] {
+  validate_select_ctx(catalog, stmt, [], [], [], CatalogExtHooks::none())
+}
+
+fn find_cte_in_list(ctes : Array[CteTable], name : String) -> Option[CteTable] {
+  let mut i = ctes.length() - 1
+  while i >= 0 {
+    if ascii_eq_ignore_case(ctes[i].name, name) {
+      return Some(ctes[i])
+    }
+    i = i - 1
+  }
+  None
+}
+
+fn expr_references_table(e : Expr, name : String) -> Bool {
+  match e {
+    Unary(_, inner) | Cast(inner, _) | Collate(inner, _) | IsNull(inner, _) | IsBool(inner, _, _) =>
+    expr_references_table(inner, name)
+    Binary(_, l, r) => expr_references_table(l, name) || expr_references_table(r, name)
+    Between(v, lo, hi, _) =>
+    expr_references_table(v, name) || expr_references_table(lo, name) || expr_references_table(hi, name)
+    InList(v, items, _) => {
+      if expr_references_table(v, name) { return true }
+      for it in items { if expr_references_table(it, name) { return true } }
+      false
+    }
+    InSubquery(v, sub, _) => expr_references_table(v, name) || select_references_table_any(sub, name)
+    Like(v, p, esc, _) => {
+      if expr_references_table(v, name) || expr_references_table(p, name) { return true }
+      match esc { Some(ee) => expr_references_table(ee, name); None => false }
+    }
+    Glob(v, p, _) | Match(v, p, _) => expr_references_table(v, name) || expr_references_table(p, name)
+    Case(base, whens, els) => {
+      match base { Some(b) => if expr_references_table(b, name) { return true }; None => () }
+      for wp in whens {
+        if expr_references_table(wp.0, name) || expr_references_table(wp.1, name) { return true }
+      }
+      match els { Some(el) => expr_references_table(el, name); None => false }
+    }
+    Call(_, _, args, _) => {
+      for a in args { if expr_references_table(a, name) { return true } }
+      false
+    }
+    WindowCall(_, _, args, _, filter_opt, wspec_opt) => {
+      for a in args { if expr_references_table(a, name) { return true } }
+      match filter_opt { Some(f) => if expr_references_table(f, name) { return true }; None => () }
+      match wspec_opt {
+        Some(wspec) => {
+          for p in wspec.partition_by { if expr_references_table(p, name) { return true } }
+          for ob in wspec.order_by { if expr_references_table(ob.expr, name) { return true } }
+        }
+        None => ()
+      }
+      false
+    }
+    Subquery(sub) | Exists(sub, _) => select_references_table_any(sub, name)
+    _ => false
+  }
+}
+
+fn select_references_table(stmt : SelectStmt, name : String) -> Bool {
+  select_references_table_inner(stmt, name, true)
+}
+
+fn select_body_references_table(stmt : SelectStmt, name : String) -> Bool {
+  if select_references_table_inner(stmt, name, false) { return true }
+  for term in stmt.compound_terms {
+    if select_references_table_inner(term.1, name, true) { return true }
+  }
+  false
+}
+
+fn select_references_table_inner(stmt : SelectStmt, name : String, check_with : Bool) -> Bool {
+  if check_with {
+    match stmt.with_clause {
+      Some(wc) => {
+        // If a nested WITH defines a CTE with the same name, it shadows the outer CTE.
+        let mut shadowed = false
+        for c in wc.ctes {
+          if ascii_eq_ignore_case(c.name, name) {
+            shadowed = true
+          } else if select_references_table_any(c.query, name) {
+            return true
+          }
+        }
+        if shadowed { return false }
+      }
+      None => ()
+    }
+  }
+  match stmt.from {
+    Some(tref) => if table_ref_references_table(tref, name) { return true }
+    None => ()
+  }
+  for item in stmt.columns {
+    match item {
+      SelectItem::Expr(ex, _, _) => if expr_references_table(ex, name) { return true }
+      _ => ()
+    }
+  }
+  match stmt.where_clause {
+    Some(w) => if expr_references_table(w, name) { return true }
+    None => ()
+  }
+  for g in stmt.group_by { if expr_references_table(g, name) { return true } }
+  match stmt.having {
+    Some(h) => if expr_references_table(h, name) { return true }
+    None => ()
+  }
+  for wd in stmt.windows {
+    for p in wd.spec.partition_by { if expr_references_table(p, name) { return true } }
+    for ob in wd.spec.order_by { if expr_references_table(ob.expr, name) { return true } }
+  }
+  for ob in stmt.order_by { if expr_references_table(ob.expr, name) { return true } }
+  match stmt.limit {
+    Some(l) => if expr_references_table(l, name) { return true }
+    None => ()
+  }
+  match stmt.offset {
+    Some(o) => if expr_references_table(o, name) { return true }
+    None => ()
+  }
+  match stmt.values_rows {
+    Some(vrows) => {
+      for vr in vrows {
+        for ve in vr { if expr_references_table(ve, name) { return true } }
+      }
+    }
+    None => ()
+  }
+  false
+}
+
+fn table_ref_references_table(tref : TableRef, name : String) -> Bool {
+  match tref {
+    RefTable(None, tname, _) => ascii_eq_ignore_case(tname, name)
+    RefTable(Some(_), _, _) => false
+    RefTableValued(_, args, _) => {
+      for a in args { if expr_references_table(a, name) { return true } }
+      false
+    }
+    RefSubquery(sub, _) => select_references_table_any(sub, name)
+    RefJoin(l, _, r, cond) => {
+      if table_ref_references_table(l, name) || table_ref_references_table(r, name) {
+        return true
+      }
+      match cond {
+        JoinOn(e) => expr_references_table(e, name)
+        _ => false
+      }
+    }
+  }
+}
+
+fn dml_references_table(stmt : Stmt, name : String) -> Bool {
+  match stmt {
+    Insert(ins) => {
+      match ins.source {
+        Values(vrows) => {
+          for vr in vrows {
+            for ve in vr { if expr_references_table(ve, name) { return true } }
+          }
+        }
+        SelectSource(sel) => if select_references_table_any(sel, name) { return true }
+        DefaultValues => ()
+      }
+      for cl in ins.on_conflict {
+        match cl.target_where { Some(w) => if expr_references_table(w, name) { return true }; None => () }
+        match cl.action {
+          DoNothing => ()
+          DoUpdate(assigns, uw) => {
+            for a in assigns { if expr_references_table(a.1, name) { return true } }
+            match uw { Some(w) => if expr_references_table(w, name) { return true }; None => () }
+          }
+        }
+      }
+      for ri in ins.returning {
+        match ri { SelectItem::Expr(e, _, _) => if expr_references_table(e, name) { return true }; _ => () }
+      }
+      false
+    }
+    Update(upd) => {
+      match upd.from { Some(fr) => if table_ref_references_table(fr, name) { return true }; None => () }
+      for a in upd.assignments { if expr_references_table(a.1, name) { return true } }
+      match upd.where_clause { Some(w) => if expr_references_table(w, name) { return true }; None => () }
+      for ob in upd.order_by { if expr_references_table(ob.expr, name) { return true } }
+      match upd.limit { Some(l) => if expr_references_table(l, name) { return true }; None => () }
+      match upd.offset { Some(o) => if expr_references_table(o, name) { return true }; None => () }
+      for ri in upd.returning {
+        match ri { SelectItem::Expr(e, _, _) => if expr_references_table(e, name) { return true }; _ => () }
+      }
+      false
+    }
+    Delete(del) => {
+      match del.where_clause { Some(w) => if expr_references_table(w, name) { return true }; None => () }
+      for ob in del.order_by { if expr_references_table(ob.expr, name) { return true } }
+      match del.limit { Some(l) => if expr_references_table(l, name) { return true }; None => () }
+      match del.offset { Some(o) => if expr_references_table(o, name) { return true }; None => () }
+      for ri in del.returning {
+        match ri { SelectItem::Expr(e, _, _) => if expr_references_table(e, name) { return true }; _ => () }
+      }
+      false
+    }
+    _ => true
+  }
+}
+
+fn cte_index_by_name(ctes : Array[CteDef], name : String) -> Int {
+  let mut i = 0
+  while i < ctes.length() {
+    if ascii_eq_ignore_case(ctes[i].name, name) {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///| Computes the topological evaluation order of CTEs in `wc` that are referenced
+///| (directly or transitively) by `root_stmt`. Unused CTEs are skipped; forward
+///| references (`WITH a AS (SELECT * FROM b), b AS (...)`) are resolved cleanly.
+fn topo_order_used_ctes(wc : WithClause, root_stmt : Option[SelectStmt]) -> Array[Int] {
+  let n = wc.ctes.length()
+  let used : Array[Bool] = []
+  let visited : Array[Bool] = []
+  let mut i = 0
+  while i < n {
+    used.push(false)
+    visited.push(false)
+    i = i + 1
+  }
+  match root_stmt {
+    Some(st) => {
+      let mut ci = 0
+      while ci < n {
+        if select_body_references_table(st, wc.ctes[ci].name) {
+          used[ci] = true
+        }
+        ci = ci + 1
+      }
+      // Transitive closure over CTE definitions
+      let mut changed = true
+      while changed {
+        changed = false
+        let mut a = 0
+        while a < n {
+          if used[a] {
+            let mut b = 0
+            while b < n {
+              if !used[b] && select_references_table_any(wc.ctes[a].query, wc.ctes[b].name) {
+                used[b] = true
+                changed = true
+              }
+              b = b + 1
+            }
+          }
+          a = a + 1
+        }
+      }
+    }
+    None => {
+      let mut ci = 0
+      while ci < n {
+        used[ci] = true
+        ci = ci + 1
+      }
+    }
+  }
+  let order : Array[Int] = []
+  let in_stack : Array[Bool] = []
+  i = 0
+  while i < n { in_stack.push(false); i = i + 1 }
+  i = 0
+  while i < n {
+    if used[i] && !visited[i] {
+      topo_cte_dfs(i, wc, used, visited, in_stack, order)
+    }
+    i = i + 1
+  }
+  order
+}
+
+fn topo_cte_dfs(
+  idx : Int,
+  wc_in : WithClause,
+  used_in : Array[Bool],
+  vis : Array[Bool],
+  stk : Array[Bool],
+  out : Array[Int],
+) -> Unit {
+  if vis[idx] || stk[idx] { return }
+  stk[idx] = true
+  let mut b = 0
+  while b < wc_in.ctes.length() {
+    if b != idx && used_in[b] && select_references_table_any(wc_in.ctes[idx].query, wc_in.ctes[b].name) {
+      topo_cte_dfs(b, wc_in, used_in, vis, stk, out)
+    }
+    b = b + 1
+  }
+  stk[idx] = false
+  vis[idx] = true
+  out.push(idx)
+}
+
+fn select_references_table_any(stmt : SelectStmt, name : String) -> Bool {
+  if stmt.with_clause is Some(wc) && cte_index_by_name(wc.ctes, name) >= 0 { return false }
+  if select_references_table(stmt, name) { return true }
+  for term in stmt.compound_terms {
+    if select_references_table(term.1, name) { return true }
+  }
+  false
+}
+
+fn bind_with_cte_stubs[C : ReadCatalog](
+  catalog : C,
+  wc : WithClause,
+  root_stmt : Option[SelectStmt],
+  outer_scopes : Array[OuterMeta],
+  ctes_in : Array[CteTable],
+  visited_views : Array[String],
+  ext : CatalogExtHooks,
+) -> Result[Array[CteTable], SqlError] {
+  let ctes : Array[CteTable] = []
+  for c in ctes_in { ctes.push(c) }
+  let order = topo_order_used_ctes(wc, root_stmt)
+  for idx in order {
+    let cte = wc.ctes[idx]
+    let stub_cols : Array[BoundCol] = []
+    if cte.columns.length() > 0 {
+      for cn in cte.columns {
+        stub_cols.push(BoundCol::{
+          table_alias: cte.name,
+          col_name: cn,
+          affinity: AffNone,
+          collation: sqlite_verify_core::Collation::Binary,
+          hidden_unqualified: false,
+        })
+      }
+    } else {
+      let init_core = SelectStmt::{
+        update_cache_slot: None,
+        with_clause: None,
+        distinct: cte.query.distinct,
+        columns: cte.query.columns,
+        values_rows: cte.query.values_rows,
+        from: cte.query.from,
+        where_clause: cte.query.where_clause,
+        group_by: cte.query.group_by,
+        having: cte.query.having,
+        windows: cte.query.windows,
+        compound_terms: [],
+        order_by: [],
+        limit: None,
+        offset: None,
+      }
+      let inner_ctes =
+      match cte.query.with_clause {
+        Some(iwc) => bind_with_cte_stubs(catalog, iwc, Some(init_core), outer_scopes, ctes, visited_views, ext)?
+        None => ctes
+      }
+      match init_core.values_rows {
+        Some(vrows) =>
+        if vrows.length() > 0 {
+          let mut ci = 0
+          while ci < vrows[0].length() {
+            stub_cols.push(BoundCol::{
+              table_alias: cte.name,
+              col_name: "column" + (ci + 1).to_string(),
+              affinity: AffNone,
+              collation: sqlite_verify_core::Collation::Binary,
+              hidden_unqualified: false,
+            })
+            ci = ci + 1
+          }
+        }
+        None => {
+          let (ic_cols, _) = bind_from_schema_ctx(catalog, init_core.from, outer_scopes, inner_ctes, visited_views, ext)?
+          let (ic_names, ic_exprs, _) = expand_select_list(init_core.columns, ic_cols)?
+          let eval_ctx = EvalCtx::{ ..EvalCtx::empty(), ctes: inner_ctes, ext }
+          let mut ci = 0
+          while ci < ic_names.length() {
+            let aff = expr_affinity_ctx(catalog, ic_exprs[ci], ic_cols, eval_ctx)
+            let coll = match expr_collation(ic_exprs[ci], ic_cols)? { Some(cc) => cc; None => sqlite_verify_core::Collation::Binary }
+            stub_cols.push(BoundCol::{
+              table_alias: cte.name,
+              col_name: ic_names[ci],
+              affinity: aff,
+              collation: coll,
+              hidden_unqualified: false,
+            })
+            ci = ci + 1
+          }
+        }
+      }
+    }
+    let mut is_self_rec = false
+    if cte.query.compound_terms.length() > 0 {
+      for term in cte.query.compound_terms {
+        if select_references_table(term.1, cte.name) {
+          is_self_rec = true
+          break
+        }
+      }
+    }
+    if is_self_rec || wc.recursive {
+      ctes.push(CteTable::{ name: cte.name, columns: stub_cols, rows: [], row_subtypes: [] })
+      validate_select_ctx(catalog, cte.query, outer_scopes, ctes, visited_views, ext)?
+    } else {
+      validate_select_ctx(catalog, cte.query, outer_scopes, ctes, visited_views, ext)?
+      ctes.push(CteTable::{ name: cte.name, columns: stub_cols, rows: [], row_subtypes: [] })
+    }
+  }
+  Ok(ctes)
+}
+
+pub fn validate_select_ctx[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  outer_scopes : Array[OuterMeta],
+  ctes_in : Array[CteTable],
+  visited_views : Array[String],
+  ext : CatalogExtHooks,
+) -> Result[Unit, SqlError] {
+  let _ = validate_select_ncols_ctx(catalog, stmt, outer_scopes, ctes_in, visited_views, ext)?
+  Ok(())
+}
+
+pub fn validate_select_ncols_ctx[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  outer_scopes : Array[OuterMeta],
+  ctes_in : Array[CteTable],
+  visited_views : Array[String],
+  ext : CatalogExtHooks,
+) -> Result[Int, SqlError] {
+  let ctes =
+  match stmt.with_clause {
+    Some(wc) => bind_with_cte_stubs(catalog, wc, Some(stmt), outer_scopes, ctes_in, visited_views, ext)?
+    None => ctes_in
+  }
+  let first_ncols = validate_select_core_ctx(catalog, stmt, outer_scopes, ctes, visited_views, stmt.compound_terms.length() == 0, ext)?
+  for term in stmt.compound_terms {
+    let (op, rc) = term
+    let rc_ncols = validate_select_core_ctx(catalog, rc, outer_scopes, ctes, visited_views, false, ext)?
+    if rc_ncols != first_ncols {
+      let op_name =
+      match op {
+        Union => "UNION"
+        UnionAll => "UNION ALL"
+        Intersect => "INTERSECT"
+        Except => "EXCEPT"
+      }
+      return Err(Bind("SELECTs to the left and right of " + op_name + " do not have the same number of result columns"))
+    }
+  }
+  if stmt.compound_terms.length() > 0 {
+    // Validate LIMIT/OFFSET on compound SELECT.
+    match stmt.limit {
+      Some(le) => {
+        validate_expr_ctx(catalog, le, [], [], [], outer_scopes, ctes, visited_views, ext)?
+        if expr_contains_aggregate(le) {
+          return Err(Bind("misuse of aggregate function in LIMIT clause"))
+        }
+      }
+      None => ()
+    }
+    match stmt.offset {
+      Some(oe) => {
+        validate_expr_ctx(catalog, oe, [], [], [], outer_scopes, ctes, visited_views, ext)?
+        if expr_contains_aggregate(oe) {
+          return Err(Bind("misuse of aggregate function in OFFSET clause"))
+        }
+      }
+      None => ()
+    }
+  }
+  Ok(first_ncols)
+}
+
+fn validate_select_core_ctx[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  outer_scopes : Array[OuterMeta],
+  ctes : Array[CteTable],
+  visited_views : Array[String],
+  validate_order_limit : Bool,
+  ext : CatalogExtHooks,
+) -> Result[Int, SqlError] {
+  match stmt.values_rows {
+    Some(vrows) => {
+      if vrows.length() == 0 {
+        return Err(Bind("VALUES clause must have at least one row"))
+      }
+      let expected = vrows[0].length()
+      for vr in vrows {
+        if vr.length() != expected {
+          return Err(Bind("all VALUES must have the same number of terms"))
+        }
+        for ve in vr {
+          validate_expr_ctx(catalog, ve, [], [], [], outer_scopes, ctes, visited_views, ext)?
+        }
+      }
+      return Ok(expected)
+    }
+    None => ()
+  }
+  let (cols, flags) = bind_from_schema_ctx(catalog, stmt.from, outer_scopes, ctes, visited_views, ext)?
+  let table_aliases = collect_from_table_aliases(stmt.from)
+  let (_, proj_exprs, aliases) = expand_select_list(stmt.columns, cols)?
+  let mut has_proj_agg = false
+  for pe in proj_exprs {
+    validate_expr_ctx(catalog, pe, cols, flags, [], outer_scopes, ctes, visited_views, ext, table_aliases)?
+    check_no_nested_aggregate(pe, false)?
+    if expr_contains_aggregate(pe) {
+      has_proj_agg = true
+    }
+  }
+  match stmt.where_clause {
+    Some(w) => {
+      validate_expr_ctx(catalog, w, cols, flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      let rw = substitute_aliases(w, cols, aliases)
+      if expr_contains_aggregate(rw) {
+        return Err(Bind("misuse of aggregate function in WHERE clause"))
+      }
+      if expr_contains_window(rw) {
+        return Err(Bind("misuse of window function in WHERE clause"))
+      }
+    }
+    None => ()
+  }
+  for ge in stmt.group_by {
+    match ge {
+      IntLit(ord) => {
+        if ord < 1L || ord > proj_exprs.length().to_int64() {
+          return Err(Bind("GROUP BY term out of range: " + ord.to_string()))
+        }
+        if expr_contains_aggregate(proj_exprs[ord.to_int() - 1]) {
+          return Err(Bind("misuse of aggregate function in GROUP BY clause"))
+        }
+      }
+      _ => {
+        validate_expr_ctx(catalog, ge, cols, flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+        let rge = substitute_aliases(ge, cols, aliases)
+        if expr_contains_aggregate(rge) {
+          return Err(Bind("misuse of aggregate function in GROUP BY clause"))
+        }
+      }
+    }
+  }
+  let mut has_having_agg = false
+  match stmt.having {
+    Some(h) => {
+      validate_expr_ctx(catalog, h, cols, flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+      let rh = substitute_aliases(h, cols, aliases)
+      check_no_nested_aggregate(rh, false)?
+      if expr_contains_aggregate(rh) {
+        has_having_agg = true
+      }
+      if stmt.group_by.length() == 0 && !has_proj_agg && !has_having_agg {
+        return Err(Bind("HAVING clause on a non-aggregate query"))
+      }
+    }
+    None => ()
+  }
+  if validate_order_limit {
+    let is_agg_query = stmt.group_by.length() > 0 || has_proj_agg || has_having_agg
+    for ob in stmt.order_by {
+      let inner = match ob.expr { Collate(e, cname) => { let _ = parse_collation(cname)?; e }; e => e }
+      match inner {
+        IntLit(ord) =>
+        if ord < 1L || ord > proj_exprs.length().to_int64() {
+          return Err(Bind("ORDER BY term out of range: " + ord.to_string()))
+        }
+        _ => {
+          validate_expr_ctx(catalog, inner, cols, flags, aliases, outer_scopes, ctes, visited_views, ext, table_aliases)?
+          check_no_nested_aggregate(inner, false)?
+          if !is_agg_query && expr_contains_aggregate(inner) {
+            return Err(Bind("misuse of aggregate function in ORDER BY clause"))
+          }
+        }
+      }
+    }
+    match stmt.limit {
+      Some(le) => {
+        validate_expr_ctx(catalog, le, [], [], [], outer_scopes, ctes, visited_views, ext)?
+        if expr_contains_aggregate(le) {
+          return Err(Bind("misuse of aggregate function in LIMIT clause"))
+        }
+      }
+      None => ()
+    }
+    match stmt.offset {
+      Some(oe) => {
+        validate_expr_ctx(catalog, oe, [], [], [], outer_scopes, ctes, visited_views, ext)?
+        if expr_contains_aggregate(oe) {
+          return Err(Bind("misuse of aggregate function in OFFSET clause"))
+        }
+      }
+      None => ()
+    }
+  }
+  Ok(proj_exprs.length())
+}
+
+fn check_no_nested_aggregate(expr : Expr, inside_agg : Bool) -> Result[Unit, SqlError] {
+  match expr {
+    Call(name, _, args, is_star) => {
+      let is_agg = is_aggregate_call(name, args.length(), is_star)
+      if is_agg && inside_agg {
+        return Err(Bind("misuse of aggregate function: " + name))
+      }
+      for a in args {
+        check_no_nested_aggregate(a, inside_agg || is_agg)?
+      }
+      Ok(())
+    }
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) =>
+    check_no_nested_aggregate(e, inside_agg)
+    Binary(_, a, b) | Glob(a, b, _) => {
+      check_no_nested_aggregate(a, inside_agg)?
+      check_no_nested_aggregate(b, inside_agg)
+    }
+    Between(a, b, c, _) => {
+      check_no_nested_aggregate(a, inside_agg)?
+      check_no_nested_aggregate(b, inside_agg)?
+      check_no_nested_aggregate(c, inside_agg)
+    }
+    Like(a, b, esc, _) => {
+      check_no_nested_aggregate(a, inside_agg)?
+      check_no_nested_aggregate(b, inside_agg)?
+      match esc { Some(e) => check_no_nested_aggregate(e, inside_agg); None => Ok(()) }
+    }
+    InList(a, items, _) => {
+      check_no_nested_aggregate(a, inside_agg)?
+      for it in items { check_no_nested_aggregate(it, inside_agg)? }
+      Ok(())
+    }
+    InSubquery(a, _, _) => check_no_nested_aggregate(a, inside_agg)
+    Case(base, branches, else_e) => {
+      match base { Some(b) => check_no_nested_aggregate(b, inside_agg)?; None => () }
+      for br in branches {
+        let (w, t) = br
+        check_no_nested_aggregate(w, inside_agg)?
+        check_no_nested_aggregate(t, inside_agg)?
+      }
+      match else_e { Some(e) => check_no_nested_aggregate(e, inside_agg); None => Ok(()) }
+    }
+    _ => Ok(())
+  }
+}
+
+///| Binds FROM schema without scanning rows (for eager validation and metadata propagation).
+fn bind_from_schema[C : ReadCatalog](
+  catalog : C,
+  from_opt : Option[TableRef],
+) -> Result[(Array[BoundCol], Array[(String, Bool)]), SqlError] {
+  bind_from_schema_ctx(catalog, from_opt, [], [], [], CatalogExtHooks::none())
+}
+
+fn bind_from_schema_ctx[C : ReadCatalog](
+  catalog : C,
+  from_opt : Option[TableRef],
+  outer_scopes : Array[OuterMeta],
+  ctes : Array[CteTable],
+  visited_views : Array[String],
+  ext : CatalogExtHooks,
+) -> Result[(Array[BoundCol], Array[(String, Bool)]), SqlError] {
+  match from_opt {
+    None => Ok(([], []))
+    Some(tref) => bind_table_ref_schema_ctx(catalog, tref, outer_scopes, ctes, visited_views, ext)
+  }
+}
+
+fn is_sqlite_schema_name(name : String) -> Bool {
+  ascii_eq_ignore_case(name, "sqlite_schema") ||
+  ascii_eq_ignore_case(name, "sqlite_master") ||
+  ascii_eq_ignore_case(name, "sqlite_temp_schema") ||
+  ascii_eq_ignore_case(name, "sqlite_temp_master")
+}
+
+fn sqlite_schema_bound_cols(alias : String) -> Array[BoundCol] {
+  let bin = sqlite_verify_core::Collation::Binary
+  [
+    BoundCol::{ table_alias: alias, col_name: "type", affinity: AffText, collation: bin, hidden_unqualified: false },
+    BoundCol::{ table_alias: alias, col_name: "name", affinity: AffText, collation: bin, hidden_unqualified: false },
+    BoundCol::{ table_alias: alias, col_name: "tbl_name", affinity: AffText, collation: bin, hidden_unqualified: false },
+    BoundCol::{ table_alias: alias, col_name: "rootpage", affinity: AffInteger, collation: bin, hidden_unqualified: false },
+    BoundCol::{ table_alias: alias, col_name: "sql", affinity: AffText, collation: bin, hidden_unqualified: false },
+  ]
+}
+
+fn bind_table_ref_schema_ctx[C : ReadCatalog](
+  catalog : C,
+  tref : TableRef,
+  outer_scopes : Array[OuterMeta],
+  ctes : Array[CteTable],
+  visited_views : Array[String],
+  ext : CatalogExtHooks,
+) -> Result[(Array[BoundCol], Array[(String, Bool)]), SqlError] {
+  match tref {
+    RefTable(schema_opt, table_name, alias_opt) => {
+      if schema_opt is None {
+        match find_cte_in_list(ctes, table_name) {
+          Some(cte) => {
+            let alias = match alias_opt { Some(a) => a; None => cte.name }
+            let cols : Array[BoundCol] = []
+            for c in cte.columns {
+              cols.push(BoundCol::{
+                table_alias: alias,
+                col_name: c.col_name,
+                affinity: c.affinity,
+                collation: c.collation,
+                hidden_unqualified: false,
+              })
+            }
+            return Ok((cols, []))
+          }
+          None => ()
+        }
+      }
+      if is_sqlite_schema_name(table_name) {
+        let alias = match alias_opt { Some(a) => a; None => table_name }
+        return Ok((sqlite_schema_bound_cols(alias), [(alias, true)]))
+      }
+      match catalog.get_table(table_name) {
+        Some(schema) => {
+          let alias = match alias_opt { Some(a) => a; None => schema.name }
+          let cols : Array[BoundCol] = []
+          for c in schema.columns {
+            cols.push(BoundCol::{
+              table_alias: alias,
+              col_name: c.name,
+              affinity: c.affinity,
+              collation: c.collation,
+              hidden_unqualified: false,
+            })
+          }
+          Ok((cols, [(alias, !schema.without_rowid)]))
+        }
+        None =>
+        match catalog.get_view(table_name) {
+          Some(vw) => {
+            for vn in visited_views {
+              if ascii_eq_ignore_case(vn, vw.name) {
+                return Err(Bind("view " + vw.name + " is circularly defined"))
+              }
+            }
+            let next_visited : Array[String] = []
+            for vn in visited_views { next_visited.push(vn) }
+            next_visited.push(vw.name)
+            validate_select_ctx(catalog, vw.select_stmt, [], [], next_visited, ext)?
+            let view_ctes = match vw.select_stmt.with_clause {
+              Some(wc) => bind_with_cte_stubs(catalog, wc, Some(vw.select_stmt), [], [], next_visited, ext)?
+              None => []
+            }
+            let (sub_cols, _) = bind_from_schema_ctx(catalog, vw.select_stmt.from, [], view_ctes, next_visited, ext)?
+            let eval_ctx = EvalCtx::{ ..EvalCtx::empty(), ctes: view_ctes, ext }
+            let (sub_names, sub_exprs, _) = expand_select_list(vw.select_stmt.columns, sub_cols)?
+            let alias = match alias_opt { Some(a) => a; None => vw.name }
+            let cols : Array[BoundCol] = []
+            let mut i = 0
+            while i < sub_names.length() {
+              let col_name = if i < vw.columns.length() { vw.columns[i] } else { sub_names[i] }
+              let aff = expr_affinity_ctx(catalog, sub_exprs[i], sub_cols, eval_ctx)
+              let coll =
+              match expr_collation(sub_exprs[i], sub_cols)? {
+                Some(c) => c
+                None => sqlite_verify_core::Collation::Binary
+              }
+              cols.push(BoundCol::{
+                table_alias: alias,
+                col_name,
+                affinity: aff,
+                collation: coll,
+                hidden_unqualified: false,
+              })
+              i = i + 1
+            }
+            Ok((cols, []))
+          }
+          None => Err(Bind("no such table: " + table_name))
+        }
+      }
+    }
+    RefTableValued(fn_name, args, alias_opt) => {
+      if !ext_is_tvf(ext, fn_name) {
+        return Err(Bind("no such table: " + fn_name))
+      }
+      for a in args {
+        validate_expr_ctx(catalog, a, [], [], [], outer_scopes, ctes, visited_views, ext)?
+      }
+      // Probe column names with dummy Null args (catalog TVFs return fixed schema columns).
+      let probe_args : Array[(Value, Int)] = []
+      for _ in args { probe_args.push((Null, 0)) }
+      let (col_names, _) = ext_query_tvf(ext, fn_name, probe_args)?
+      let alias = match alias_opt { Some(a) => a; None => fn_name }
+      let cols : Array[BoundCol] = []
+      for cn in col_names {
+        if ascii_eq_ignore_case(cn, "__rowid__") { continue }
+        cols.push(BoundCol::{
+          table_alias: alias,
+          col_name: cn,
+          affinity: AffNone,
+          collation: sqlite_verify_core::Collation::Binary,
+          hidden_unqualified: false,
+        })
+      }
+      Ok((cols, [(alias, true)]))
+    }
+    RefSubquery(sub, alias_opt) => {
+      validate_select_ctx(catalog, sub, outer_scopes, ctes, visited_views, ext)?
+      let sub_ctes =
+      match sub.with_clause {
+        Some(wc) => bind_with_cte_stubs(catalog, wc, Some(sub), outer_scopes, ctes, visited_views, ext)?
+        None => ctes
+      }
+      let (sub_cols, _) = bind_from_schema_ctx(catalog, sub.from, outer_scopes, sub_ctes, visited_views, ext)?
+      let eval_ctx = EvalCtx::{ ..EvalCtx::empty(), ctes: sub_ctes, ext }
+      let (sub_names, sub_exprs, _) =
+      match sub.values_rows {
+        Some(vrows) => {
+          let ns : Array[String] = []
+          let es : Array[Expr] = []
+          if vrows.length() > 0 {
+            let mut ci = 0
+            while ci < vrows[0].length() {
+              ns.push("column" + (ci + 1).to_string())
+              es.push(vrows[0][ci])
+              ci = ci + 1
+            }
+          }
+          (ns, es, [])
+        }
+        None => expand_select_list(sub.columns, sub_cols)?
+      }
+      let alias = match alias_opt { Some(a) => a; None => "" }
+      let cols : Array[BoundCol] = []
+      let mut i = 0
+      while i < sub_names.length() {
+        let aff = expr_affinity_ctx(catalog, sub_exprs[i], sub_cols, eval_ctx)
+        let coll =
+        match expr_collation(sub_exprs[i], sub_cols)? {
+          Some(c) => c
+          None => sqlite_verify_core::Collation::Binary
+        }
+        cols.push(BoundCol::{
+          table_alias: alias,
+          col_name: sub_names[i],
+          affinity: aff,
+          collation: coll,
+          hidden_unqualified: false,
+        })
+        i = i + 1
+      }
+      Ok((cols, []))
+    }
+    RefJoin(left_ref, _, right_ref, cond) => {
+      let (lcols, lflags) = bind_table_ref_schema_ctx(catalog, left_ref, outer_scopes, ctes, visited_views, ext)?
+      let r_outer =
+      match right_ref {
+        RefTableValued(_, _, _) => {
+          let next : Array[OuterMeta] = []
+          for om in outer_scopes { next.push(om) }
+          next.push(OuterMeta::{ cols: lcols, rowid_flags: lflags })
+          next
+        }
+        _ => outer_scopes
+      }
+      let (rcols, rflags) = bind_table_ref_schema_ctx(catalog, right_ref, r_outer, ctes, visited_views, ext)?
+      let combined : Array[BoundCol] = []
+      for c in lcols { combined.push(c) }
+      match cond {
+        JoinUsing(names) => {
+          for uname in names {
+            if resolve_column_index(lcols, None, uname)? is None {
+              return Err(Bind("cannot join using column " + uname + " - column not present in left table"))
+            }
+            if resolve_column_index(rcols, None, uname)? is None {
+              return Err(Bind("cannot join using column " + uname + " - column not present in right table"))
+            }
+          }
+          for rc in rcols {
+            let mut is_using = false
+            for uname in names {
+              if ascii_eq_ignore_case(rc.col_name, uname) {
+                is_using = true
+                break
+              }
+            }
+            combined.push(BoundCol::{
+              table_alias: rc.table_alias,
+              col_name: rc.col_name,
+              affinity: rc.affinity,
+              collation: rc.collation,
+              hidden_unqualified: rc.hidden_unqualified || is_using,
+            })
+          }
+        }
+        _ => {
+          for rc in rcols { combined.push(rc) }
+        }
+      }
+      let flags : Array[(String, Bool)] = []
+      for f in lflags { flags.push(f) }
+      for f in rflags { flags.push(f) }
+      match cond {
+        JoinOn(on_e) => {
+          let table_aliases : Array[(String, String)] = []
+          collect_table_ref_aliases(left_ref, table_aliases)
+          collect_table_ref_aliases(right_ref, table_aliases)
+          validate_expr_ctx(catalog, on_e, combined, flags, [], outer_scopes, ctes, visited_views, ext, table_aliases)?
+        }
+        _ => ()
+      }
+      Ok((combined, flags))
+    }
+  }
+}
+
+///| Computes the SQLite affinity of the first column of a scalar subquery.
+pub fn select_first_col_affinity[C : ReadCatalog](catalog : C, sub : SelectStmt) -> Affinity {
+  select_first_col_affinity_ctx(catalog, sub, [])
+}
+
+pub fn select_first_col_affinity_ctx[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  ctes : Array[CteTable],
+) -> Affinity {
+  select_first_col_affinity_in_ctx(catalog, sub, EvalCtx::{ ..EvalCtx::empty(), ctes })
+}
+
+fn select_first_col_affinity_in_ctx[C : ReadCatalog](catalog : C, sub : SelectStmt, ctx : EvalCtx) -> Affinity {
+  let ctes = match sub.with_clause {
+    Some(wc) => {
+      guard bind_with_cte_stubs(catalog, wc, Some(sub), [], ctx.ctes, [], ctx.ext) is Ok(stubs) else { return AffNone }
+      stubs
+    }
+    None => ctx.ctes
+  }
+  guard bind_from_schema_ctx(catalog, sub.from, [], ctes, [], ctx.ext) is Ok((sub_cols, _)) else { return AffNone }
+  guard expand_select_list(sub.columns, sub_cols) is Ok((_, sub_exprs, _)) && sub_exprs.length() == 1 else { return AffNone }
+  expr_affinity_ctx(catalog, sub_exprs[0], sub_cols, EvalCtx::{ ..ctx, ctes })
+}
+
+///| Executes a parsed `SelectStmt` and returns both the `QueryResult` and each output
+///| column's `(Affinity, Collation)` metadata for subquery / `IN (SELECT ...)` propagation.
+pub fn execute_select_with_meta[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  params : QueryParams,
+) -> Result[(QueryResult, Array[(Affinity, sqlite_verify_core::Collation)]), SqlError] {
+  let (res, meta, _) = execute_select_full(catalog, stmt, params, EvalCtx::empty(), [])?
+  Ok((res, meta))
+}
+
+///| Materializes a `WITH [RECURSIVE]` clause into `Array[CteTable]` (appended to `base_ctes`).
+pub fn eval_with_clause[C : ReadCatalog](
+  catalog : C,
+  wc : WithClause,
+  params : QueryParams,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+) -> Result[Array[CteTable], SqlError] {
+  eval_with_clause_for_select(catalog, wc, None, params, ctx, visited_views)
+}
+
+fn eval_with_clause_for_dml[C : ReadCatalog](
+  catalog : C,
+  wc : WithClause,
+  dml_stmt : Stmt,
+  params : QueryParams,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+) -> Result[Array[CteTable], SqlError] {
+  let n = wc.ctes.length()
+  let used : Array[Bool] = []
+  let visited : Array[Bool] = []
+  let in_stack : Array[Bool] = []
+  let mut i = 0
+  while i < n {
+    used.push(dml_references_table(dml_stmt, wc.ctes[i].name))
+    visited.push(false)
+    in_stack.push(false)
+    i = i + 1
+  }
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut a = 0
+    while a < n {
+      if used[a] {
+        let mut b = 0
+        while b < n {
+          if !used[b] && select_references_table_any(wc.ctes[a].query, wc.ctes[b].name) {
+            used[b] = true
+            changed = true
+          }
+          b = b + 1
+        }
+      }
+      a = a + 1
+    }
+  }
+  let order : Array[Int] = []
+  i = 0
+  while i < n {
+    if used[i] && !visited[i] {
+      topo_cte_dfs(i, wc, used, visited, in_stack, order)
+    }
+    i = i + 1
+  }
+  eval_with_clause_order(catalog, wc, order, params, ctx, visited_views)
+}
+
+fn eval_with_clause_for_select[C : ReadCatalog](
+  catalog : C,
+  wc : WithClause,
+  root_stmt : Option[SelectStmt],
+  params : QueryParams,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+) -> Result[Array[CteTable], SqlError] {
+  let order = topo_order_used_ctes(wc, root_stmt)
+  eval_with_clause_order(catalog, wc, order, params, ctx, visited_views)
+}
+
+fn eval_with_clause_order[C : ReadCatalog](
+  catalog : C,
+  wc : WithClause,
+  order : Array[Int],
+  params : QueryParams,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+) -> Result[Array[CteTable], SqlError] {
+  let ctes : Array[CteTable] = []
+  for c in ctx.ctes { ctes.push(c) }
+  for idx in order {
+    let cte = wc.ctes[idx]
+    let mut is_self_rec = false
+    if cte.query.compound_terms.length() > 0 {
+      for term in cte.query.compound_terms {
+        let (_, rc) = term
+        if select_references_table_any(rc, cte.name) {
+          is_self_rec = true
+          break
+        }
+      }
+    }
+    if is_self_rec {
+      let rec_tbl = eval_recursive_cte(catalog, cte, params, EvalCtx::{ update_cache: ctx.update_cache, outer_scopes: ctx.outer_scopes, ctes, row_subtypes: [], table_aliases: [], ext: ctx.ext }, visited_views)?
+      ctes.push(rec_tbl)
+    } else {
+      let cur_ctx = EvalCtx::{ update_cache: ctx.update_cache, outer_scopes: ctx.outer_scopes, ctes, row_subtypes: [], table_aliases: [], ext: ctx.ext }
+      let (res, meta, _) = execute_select_full(catalog, cte.query, params, cur_ctx, visited_views)?
+      if cte.columns.length() > 0 && cte.columns.length() != res.columns.length() {
+        return Err(Bind("table " + cte.name + " has " + res.columns.length().to_string() + " values for " + cte.columns.length().to_string() + " columns"))
+      }
+      let bcols : Array[BoundCol] = []
+      let mut ci = 0
+      while ci < res.columns.length() {
+        let cname = if ci < cte.columns.length() { cte.columns[ci] } else { res.columns[ci] }
+        let (aff, coll) = if ci < meta.length() { meta[ci] } else { (AffNone, sqlite_verify_core::Collation::Binary) }
+        bcols.push(BoundCol::{ table_alias: cte.name, col_name: cname, affinity: aff, collation: coll, hidden_unqualified: false })
+        ci = ci + 1
+      }
+      let erows : Array[EvalRow] = []
+      for r in res.rows {
+        erows.push(EvalRow::{ values: r, table_rowids: [] })
+      }
+      // SQLite strips subtypes across materialized CTEs (and subqueries).
+      ctes.push(CteTable::{ name: cte.name, columns: bcols, rows: erows, row_subtypes: [] })
+    }
+  }
+  Ok(ctes)
+}
+
+fn eval_recursive_cte[C : ReadCatalog](
+  catalog : C,
+  cte : CteDef,
+  params : QueryParams,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+) -> Result[CteTable, SqlError] {
+  let init_stmt = SelectStmt::{
+    update_cache_slot: None,
+    with_clause: cte.query.with_clause,
+    distinct: cte.query.distinct,
+    columns: cte.query.columns,
+    values_rows: cte.query.values_rows,
+    from: cte.query.from,
+    where_clause: cte.query.where_clause,
+    group_by: cte.query.group_by,
+    having: cte.query.having,
+    windows: cte.query.windows,
+    compound_terms: [],
+    order_by: [],
+    limit: None,
+    offset: None,
+  }
+  // Locate the first recursive compound term. SQLite requires all non-recursive terms
+  // to form a prefix before the recursive term(s); a non-recursive term after a recursive term is an error.
+  let mut first_rec_idx = -1
+  let mut ti = 0
+  while ti < cte.query.compound_terms.length() {
+    if select_references_table_any(cte.query.compound_terms[ti].1, cte.name) {
+      first_rec_idx = ti
+      break
+    }
+    ti = ti + 1
+  }
+  if first_rec_idx < 0 {
+    return Err(Bind("circular reference: " + cte.name))
+  }
+  let non_rec_terms : Array[(CompoundOp, SelectStmt)] = []
+  let rec_terms : Array[(CompoundOp, SelectStmt)] = []
+  let mut tj = 0
+  while tj < cte.query.compound_terms.length() {
+    if tj < first_rec_idx {
+      non_rec_terms.push(cte.query.compound_terms[tj])
+    } else {
+      let t = cte.query.compound_terms[tj]
+      if !select_references_table_any(t.1, cte.name) {
+        return Err(Bind("circular reference: " + cte.name))
+      }
+      rec_terms.push(t)
+    }
+    tj = tj + 1
+  }
+  let seed_stmt = SelectStmt::{
+    update_cache_slot: None,
+    with_clause: None,
+    distinct: init_stmt.distinct,
+    columns: init_stmt.columns,
+    values_rows: init_stmt.values_rows,
+    from: init_stmt.from,
+    where_clause: init_stmt.where_clause,
+    group_by: init_stmt.group_by,
+    having: init_stmt.having,
+    windows: init_stmt.windows,
+    order_by: [],
+    limit: None,
+    offset: None,
+    compound_terms: non_rec_terms,
+  }
+  let body_ctx =
+  match cte.query.with_clause {
+    Some(wc) => {
+      let local_ctes = eval_with_clause_for_select(catalog, wc, Some(cte.query), params, ctx, visited_views)?
+      EvalCtx::{ update_cache: ctx.update_cache, outer_scopes: ctx.outer_scopes, ctes: local_ctes, row_subtypes: [], table_aliases: [], ext: ctx.ext }
+    }
+    None => ctx
+  }
+  let (init_res, init_meta, _) = execute_select_full(catalog, seed_stmt, params, body_ctx, visited_views)?
+  let ncols = init_res.columns.length()
+  let colls_init : Array[sqlite_verify_core::Collation] = []
+  for m in init_meta { colls_init.push(m.1) }
+  let seed_rows : Array[Array[Value]] = []
+  let first_op = rec_terms[0].0
+  let is_union_distinct = match first_op { Union => true; _ => false }
+  for r in init_res.rows {
+    if !is_union_distinct || find_row_in_list_coll(seed_rows, r, colls_init) < 0 {
+      seed_rows.push(r)
+    }
+  }
+  if cte.columns.length() > 0 && cte.columns.length() != ncols {
+    return Err(Bind("table " + cte.name + " has " + ncols.to_string() + " values for " + cte.columns.length().to_string() + " columns"))
+  }
+  let bcols : Array[BoundCol] = []
+  let col_names : Array[String] = []
+  let mut ci = 0
+  while ci < ncols {
+    let cname = if ci < cte.columns.length() { cte.columns[ci] } else { init_res.columns[ci] }
+    let (aff, coll) = if ci < init_meta.length() { init_meta[ci] } else { (AffNone, sqlite_verify_core::Collation::Binary) }
+    col_names.push(cname)
+    bcols.push(BoundCol::{ table_alias: cte.name, col_name: cname, affinity: aff, collation: coll, hidden_unqualified: false })
+    ci = ci + 1
+  }
+  let limit_opt : Option[Int] =
+  match cte.query.limit {
+    Some(le) => {
+      let lv = eval_expr_ctx(catalog, le, [], EvalRow::empty(), None, params, body_ctx)?
+      let v = parse_strict_limit_int(lv)?
+      if v < 0L { None } else if v > 2147483647L { Some(2147483647) } else { Some(v.to_int()) }
+    }
+    None => None
+  }
+  let offset_n : Int =
+  match cte.query.offset {
+    Some(oe) => {
+      let ov = eval_expr_ctx(catalog, oe, [], EvalRow::empty(), None, params, body_ctx)?
+      let v = parse_strict_limit_int(ov)?
+      if v < 0L { 0 } else if v > 2147483647L { 2147483647 } else { v.to_int() }
+    }
+    None => 0
+  }
+  let colls = colls_init
+  if cte.query.order_by.length() > 0 {
+    // SQLite priority-queue recursive CTE execution when ORDER BY is present:
+    // dequeue the minimum row per ORDER BY, emit it (applying OFFSET/LIMIT),
+    // and enqueue rows produced by running the recursive term on `[best]`.
+    let ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])] = []
+    let mut obi = 0
+    while obi < cte.query.order_by.length() {
+      let (col_idx, coll_ovr) = resolve_compound_order_term(cte.query.order_by[obi].expr, [init_res.columns], [], obi + 1)?
+      ob_indices.push((col_idx, coll_ovr))
+      obi = obi + 1
+    }
+    let queue : Array[Array[Value]] = []
+    let seen : Array[Array[Value]] = []
+    for r in seed_rows {
+      if !is_union_distinct || find_row_in_list_coll(seen, r, colls) < 0 {
+        if is_union_distinct { seen.push(r) }
+        queue.push(r)
+      }
+    }
+    let emitted : Array[Array[Value]] = []
+    let mut skipped = 0
+    let mut iters = 0
+    while queue.length() > 0 {
+      match limit_opt {
+        Some(lim) => if emitted.length() >= lim { break }
+        None => ()
+      }
+      iters = iters + 1
+      if iters > 100000 {
+        return Err(Runtime("recursive CTE exceeded maximum iteration limit"))
+      }
+      // Find best (smallest according to order_by) row in queue.
+      let mut best_qi = 0
+      let mut qi = 1
+      while qi < queue.length() {
+        if compare_compound_rows(queue[qi], queue[best_qi], ob_indices, cte.query.order_by, init_meta) < 0 {
+          best_qi = qi
+        }
+        qi = qi + 1
+      }
+      let best = queue[best_qi]
+      // Remove best_qi preserving FIFO insertion order for equal-priority rows.
+      let mut rk = best_qi
+      while rk + 1 < queue.length() {
+        queue[rk] = queue[rk + 1]
+        rk = rk + 1
+      }
+      let _ = queue.pop()
+      if skipped < offset_n {
+        skipped = skipped + 1
+      } else {
+        emitted.push(best)
+      }
+      match limit_opt {
+        Some(lim) => if emitted.length() >= lim { break }
+        None => ()
+      }
+      let step_ctes : Array[CteTable] = []
+      for c in body_ctx.ctes {
+        if !ascii_eq_ignore_case(c.name, cte.name) { step_ctes.push(c) }
+      }
+      step_ctes.push(CteTable::{ name: cte.name, columns: bcols, rows: [EvalRow::{ values: best, table_rowids: [] }], row_subtypes: [] })
+      let step_ctx = EvalCtx::{ update_cache: body_ctx.update_cache, outer_scopes: body_ctx.outer_scopes, ctes: step_ctes, row_subtypes: [], table_aliases: [], ext: body_ctx.ext }
+      for term in rec_terms {
+        let (op, rec_core) = term
+        let (rres, _, _) = execute_select_core_full(catalog, rec_core, params, step_ctx, visited_views)?
+        if rres.columns.length() != ncols {
+          return Err(Bind("SELECTs to the left and right of compound operator do not have the same number of result columns"))
+        }
+        let distinct_step = match op { Union => true; _ => false }
+        for nr in rres.rows {
+          if !distinct_step || find_row_in_list_coll(seen, nr, colls) < 0 {
+            if distinct_step { seen.push(nr) }
+            queue.push(nr)
+          }
+        }
+      }
+    }
+    let out_erows : Array[EvalRow] = []
+    for r in emitted { out_erows.push(EvalRow::{ values: r, table_rowids: [] }) }
+    return Ok(CteTable::{ name: cte.name, columns: bcols, rows: out_erows, row_subtypes: [] })
+  }
+  let all_rows : Array[Array[Value]] = []
+  let mut working : Array[Array[Value]] = []
+  for r in seed_rows {
+    if !is_union_distinct || find_row_in_list_coll(all_rows, r, colls) < 0 {
+      all_rows.push(r)
+      working.push(r)
+    }
+  }
+  let early_cap : Option[Int] =
+  match limit_opt {
+    Some(lim) => Some(lim + offset_n)
+    None => None
+  }
+  let mut iters = 0
+  while working.length() > 0 {
+    match early_cap {
+      Some(cap) => if all_rows.length() >= cap { break }
+      None => ()
+    }
+    iters = iters + 1
+    if iters > 100000 {
+      return Err(Runtime("recursive CTE exceeded maximum iteration limit"))
+    }
+    let work_erows : Array[EvalRow] = []
+    for r in working {
+      work_erows.push(EvalRow::{ values: r, table_rowids: [] })
+    }
+    let step_ctes : Array[CteTable] = []
+    for c in body_ctx.ctes {
+      if !ascii_eq_ignore_case(c.name, cte.name) {
+        step_ctes.push(c)
+      }
+    }
+    step_ctes.push(CteTable::{ name: cte.name, columns: bcols, rows: work_erows, row_subtypes: [] })
+    let step_ctx = EvalCtx::{ update_cache: ctx.update_cache, outer_scopes: ctx.outer_scopes, ctes: step_ctes, row_subtypes: [], table_aliases: [], ext: ctx.ext }
+    let next_working : Array[Array[Value]] = []
+    for term in rec_terms {
+      let (op, rec_core) = term
+      let (rres, _, _) = execute_select_core_full(catalog, rec_core, params, step_ctx, visited_views)?
+      if rres.columns.length() != ncols {
+        return Err(Bind("SELECTs to the left and right of compound operator do not have the same number of result columns"))
+      }
+      let distinct_step = match op { Union => true; _ => false }
+      for nr in rres.rows {
+        if !distinct_step || find_row_in_list_coll(all_rows, nr, colls) < 0 {
+          all_rows.push(nr)
+          next_working.push(nr)
+        }
+      }
+    }
+    working = next_working
+  }
+  let final_rows = apply_compound_order_limit(catalog, all_rows, [col_names], [], init_meta, cte.query.order_by, limit_opt, offset_n, params, ctx)?
+  let out_erows : Array[EvalRow] = []
+  for r in final_rows {
+    out_erows.push(EvalRow::{ values: r, table_rowids: [] })
+  }
+  Ok(CteTable::{ name: cte.name, columns: bcols, rows: out_erows, row_subtypes: [] })
+}
+
+fn find_row_in_list_coll(
+  rows : Array[Array[Value]],
+  target : Array[Value],
+  colls : Array[sqlite_verify_core::Collation],
+) -> Int {
+  let bin = sqlite_verify_core::Collation::Binary
+  let mut ri = 0
+  while ri < rows.length() {
+    let r = rows[ri]
+    if r.length() == target.length() {
+      let mut eq = true
+      let mut i = 0
+      while i < r.length() {
+        let c = if i < colls.length() { colls[i] } else { bin }
+        if compare_values(r[i], target[i], c) != 0 {
+          eq = false
+          break
+        }
+        i = i + 1
+      }
+      if eq { return ri }
+    }
+    ri = ri + 1
+  }
+  -1
+}
+
+fn resolve_compound_order_term(
+  expr : Expr,
+  branch_names : Array[Array[String]],
+  branch_exprs : Array[Array[Expr]],
+  term_no : Int,
+) -> Result[(Int, Option[sqlite_verify_core::Collation]), SqlError] {
+  let ncols = if branch_names.length() > 0 { branch_names[0].length() } else { 0 }
+  match expr {
+    Collate(inner, cname) => {
+      let coll = parse_collation(cname)?
+      let (idx, _) = resolve_compound_order_term(inner, branch_names, branch_exprs, term_no)?
+      Ok((idx, Some(coll)))
+    }
+    IntLit(n) => {
+      let idx = n.to_int() - 1
+      if idx < 0 || idx >= ncols {
+        Err(Bind(ordinal_label(term_no) + " ORDER BY term out of range - should be between 1 and " + ncols.to_string()))
+      } else {
+        Ok((idx, None))
+      }
+    }
+    Column(None, name) => {
+      let nb = if branch_names.length() > branch_exprs.length() { branch_names.length() } else { branch_exprs.length() }
+      let mut bi = 0
+      while bi < nb {
+        if bi < branch_names.length() {
+          let bnames = branch_names[bi]
+          let mut ci = 0
+          while ci < bnames.length() {
+            if ascii_eq_ignore_case(bnames[ci], name) {
+              return Ok((ci, None))
+            }
+            ci = ci + 1
+          }
+        }
+        if bi < branch_exprs.length() {
+          let bexprs = branch_exprs[bi]
+          let mut ci = 0
+          while ci < bexprs.length() {
+            match bexprs[ci] {
+              Column(_, col_n) =>
+              if ascii_eq_ignore_case(col_n, name) {
+                return Ok((ci, None))
+              }
+              _ =>
+              if exprs_structurally_eq(expr, bexprs[ci]) {
+                return Ok((ci, None))
+              }
+            }
+            ci = ci + 1
+          }
+        }
+        bi = bi + 1
+      }
+      Err(Bind(ordinal_label(term_no) + " ORDER BY term does not match any column in the result set"))
+    }
+    _ => {
+      for bexprs in branch_exprs {
+        let mut ci = 0
+        while ci < bexprs.length() {
+          if exprs_structurally_eq(expr, bexprs[ci]) {
+            return Ok((ci, None))
+          }
+          ci = ci + 1
+        }
+      }
+      Err(Bind(ordinal_label(term_no) + " ORDER BY term does not match any column in the result set"))
+    }
+  }
+}
+
+fn ordinal_label(n : Int) -> String {
+  if n == 1 { "1st" } else if n == 2 { "2nd" } else if n == 3 { "3rd" } else { n.to_string() + "th" }
+}
+
+fn compare_compound_rows(
+  a : Array[Value],
+  b : Array[Value],
+  ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])],
+  order_by : Array[OrderByItem],
+  out_meta : Array[(Affinity, sqlite_verify_core::Collation)],
+) -> Int {
+  let mut k = 0
+  while k < ob_indices.length() {
+    let (ci, coll_ovr) = ob_indices[k]
+    let coll =
+    match coll_ovr {
+      Some(c) => c
+      None => if ci < out_meta.length() { out_meta[ci].1 } else { sqlite_verify_core::Collation::Binary }
+    }
+    let va = a[ci]
+    let vb = b[ci]
+    let ob = order_by[k]
+    let cmp =
+    if va.is_null() && vb.is_null() {
+      0
+    } else if va.is_null() {
+      match ob.nulls {
+        Some(First) => -1
+        Some(Last) => 1
+        None => if ob.desc { 1 } else { -1 }
+      }
+    } else if vb.is_null() {
+      match ob.nulls {
+        Some(First) => 1
+        Some(Last) => -1
+        None => if ob.desc { -1 } else { 1 }
+      }
+    } else {
+      let c = compare_values(va, vb, coll)
+      if ob.desc { -c } else { c }
+    }
+    if cmp != 0 { return cmp }
+    k = k + 1
+  }
+  0
+}
+
+fn apply_compound_order_limit[C : ReadCatalog](
+  catalog : C,
+  rows : Array[Array[Value]],
+  branch_names : Array[Array[String]],
+  branch_exprs : Array[Array[Expr]],
+  out_meta : Array[(Affinity, sqlite_verify_core::Collation)],
+  order_by : Array[OrderByItem],
+  limit_opt : Option[Int],
+  offset_n : Int,
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Array[Array[Value]], SqlError] {
+  let _ = catalog
+  let _ = params
+  let _ = ctx
+  let ordered =
+  if order_by.length() > 0 {
+    let ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])] = []
+    let mut obi = 0
+    while obi < order_by.length() {
+      ob_indices.push(resolve_compound_order_term(order_by[obi].expr, branch_names, branch_exprs, obi + 1)?)
+      obi = obi + 1
+    }
+    let sort_keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+    for r in rows {
+      let row_keys : Array[(Value, sqlite_verify_core::Collation)] = []
+      for pair in ob_indices {
+        let (ci, coll_ovr) = pair
+        let coll =
+        match coll_ovr {
+          Some(c) => c
+          None => if ci < out_meta.length() { out_meta[ci].1 } else { sqlite_verify_core::Collation::Binary }
+        }
+        row_keys.push((r[ci], coll))
+      }
+      sort_keys.push(row_keys)
+    }
+    sort_projected_rows(rows, sort_keys, order_by)
+  } else {
+    rows
+  }
+  let final_rows : Array[Array[Value]] = []
+  let total = ordered.length()
+  let mut idx = offset_n
+  let mut taken = 0
+  while idx < total {
+    match limit_opt {
+      Some(lim) => if taken >= lim { break }
+      None => ()
+    }
+    final_rows.push(ordered[idx])
+    idx = idx + 1
+    taken = taken + 1
+  }
+  Ok(final_rows)
+}
+
+///| Full SELECT execution with outer scopes (correlated subqueries), CTEs, compound ops, and subtype propagation.
+pub fn execute_select_full[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  params : QueryParams,
+  ctx_in : EvalCtx,
+  visited_views : Array[String],
+) -> Result[(QueryResult, Array[(Affinity, sqlite_verify_core::Collation)], Array[Array[Int]]), SqlError] {
+  if stmt.update_cache_slot is Some(slot) && ctx_in.update_cache is Some(cache) {
+    if cache[slot] is Some(QueryRows(rows, meta, subtypes)) { return Ok((rows, meta, subtypes)) }
+    let (rows, meta, subtypes) = execute_select_full(catalog, SelectStmt::{ ..stmt, update_cache_slot: None }, params, ctx_in, visited_views)?
+    cache[slot] = Some(QueryRows(rows, meta, subtypes))
+    return Ok((rows, meta, subtypes))
+  }
+  let ctx =
+  match stmt.with_clause {
+    Some(wc) => {
+      let next_ctes = eval_with_clause_for_select(catalog, wc, Some(stmt), params, ctx_in, visited_views)?
+      EvalCtx::{ update_cache: ctx_in.update_cache, outer_scopes: ctx_in.outer_scopes, ctes: next_ctes, row_subtypes: [], table_aliases: [], ext: ctx_in.ext }
+    }
+    None => ctx_in
+  }
+  if stmt.compound_terms.length() == 0 {
+    return execute_select_core_full(catalog, stmt, params, ctx, visited_views)
+  }
+  let outer_meta : Array[OuterMeta] = []
+  for os in ctx.outer_scopes {
+    let flags : Array[(String, Bool)] = []
+    for tr in os.row.table_rowids {
+      flags.push((tr.0, tr.1))
+    }
+    outer_meta.push(OuterMeta::{ cols: os.cols, rowid_flags: flags })
+  }
+  validate_select_ctx(catalog, SelectStmt::{
+    update_cache_slot: None,
+    with_clause: None,
+    distinct: stmt.distinct,
+    columns: stmt.columns,
+    values_rows: stmt.values_rows,
+    from: stmt.from,
+    where_clause: stmt.where_clause,
+    group_by: stmt.group_by,
+    having: stmt.having,
+    windows: stmt.windows,
+    compound_terms: stmt.compound_terms,
+    order_by: stmt.order_by,
+    limit: stmt.limit,
+    offset: stmt.offset,
+  }, outer_meta, ctx.ctes, visited_views, ctx.ext)?
+  let left_core = SelectStmt::{
+    update_cache_slot: None,
+    with_clause: None,
+    distinct: stmt.distinct,
+    columns: stmt.columns,
+    values_rows: stmt.values_rows,
+    from: stmt.from,
+    where_clause: stmt.where_clause,
+    group_by: stmt.group_by,
+    having: stmt.having,
+    windows: stmt.windows,
+    compound_terms: [],
+    order_by: [],
+    limit: None,
+    offset: None,
+  }
+  let (first_res, first_meta, _) = execute_select_core_full(catalog, left_core, params, ctx, visited_views)?
+  let ncols = first_res.columns.length()
+  let branch_names : Array[Array[String]] = [first_res.columns]
+  let branch_exprs : Array[Array[Expr]] = []
+  let left_bexprs : Array[Expr] = []
+  for item in left_core.columns {
+    match item { SelectItem::Expr(e, _, _) => left_bexprs.push(e); _ => () }
+  }
+  // Track whether each column has an explicit collation (e.g. column/COLLATE vs plain literal `'C'`).
+  let left_explicit_coll : Array[Bool] = []
+  let left_schema_cols =
+  match bind_from_schema_ctx(catalog, left_core.from, outer_meta, ctx.ctes, visited_views, ctx.ext) {
+    Ok((sc, _)) => sc
+    Err(_) => []
+  }
+  match expand_select_list(left_core.columns, left_schema_cols) {
+    Ok((_, lexprs, _)) => {
+      branch_exprs.push(if lexprs.length() == ncols { lexprs } else if left_bexprs.length() == ncols { left_bexprs } else { [] })
+      for le in lexprs {
+        match expr_collation_ctx(le, left_schema_cols, ctx) {
+          Ok(Some(_)) => left_explicit_coll.push(true)
+          _ => left_explicit_coll.push(false)
+        }
+      }
+    }
+    Err(_) => {
+      branch_exprs.push(if left_bexprs.length() == ncols { left_bexprs } else { [] })
+      let mut i = 0
+      while i < ncols { left_explicit_coll.push(false); i = i + 1 }
+    }
+  }
+  let colls : Array[sqlite_verify_core::Collation] = []
+  for m in first_meta { colls.push(m.1) }
+  let mut acc_rows = first_res.rows
+  for term in stmt.compound_terms {
+    let (op, right_core) = term
+    let (rres, rmeta, _) = execute_select_core_full(catalog, right_core, params, ctx, visited_views)?
+    if rres.columns.length() != ncols {
+      return Err(Bind("SELECTs to the left and right of compound operator do not have the same number of result columns"))
+    }
+    let rbexprs : Array[Expr] = []
+    for item in right_core.columns {
+      match item { SelectItem::Expr(e, _, _) => rbexprs.push(e); _ => () }
+    }
+    let right_schema_cols =
+    match bind_from_schema_ctx(catalog, right_core.from, outer_meta, ctx.ctes, visited_views, ctx.ext) {
+      Ok((sc, _)) => sc
+      Err(_) => []
+    }
+    match expand_select_list(right_core.columns, right_schema_cols) {
+      Ok((_, rexprs, _)) =>
+      branch_exprs.push(if rexprs.length() == ncols { rexprs } else if rbexprs.length() == ncols { rbexprs } else { [] })
+      Err(_) => branch_exprs.push(if rbexprs.length() == ncols { rbexprs } else { [] })
+    }
+    // If left column had no explicit collation (e.g. literal `'C'`), adopt right column's explicit collation (SQLite 3.55.0).
+    let mut ci = 0
+    while ci < ncols {
+      if ci < left_explicit_coll.length() && !left_explicit_coll[ci] && ci < rmeta.length() {
+        match rmeta[ci].1 {
+          sqlite_verify_core::Collation::Binary => ()
+          c => {
+            colls[ci] = c
+            left_explicit_coll[ci] = true
+          }
+        }
+      }
+      ci = ci + 1
+    }
+    branch_names.push(rres.columns)
+    match op {
+      UnionAll => {
+        for r in rres.rows { acc_rows.push(r) }
+      }
+      Union => {
+        // SQLite UNION: deduplicate left keeping first, deduplicate right keeping first,
+        // merge right into left (right overwrites matching key), then sort in B-tree key order.
+        let next : Array[Array[Value]] = []
+        for r in acc_rows {
+          if find_row_in_list_coll(next, r, colls) < 0 {
+            next.push(r)
+          }
+        }
+        let rdedup : Array[Array[Value]] = []
+        for r in rres.rows {
+          if find_row_in_list_coll(rdedup, r, colls) < 0 {
+            rdedup.push(r)
+          }
+        }
+        for r in rdedup {
+          let idx = find_row_in_list_coll(next, r, colls)
+          if idx < 0 { next.push(r) } else { next[idx] = r }
+        }
+        // Sort `next` in ascending B-tree order per `colls` so subsequent ORDER BY tie-breaking matches SQLite.
+        let n_next = next.length()
+        let keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+        let idxs : Array[Int] = []
+        let mut ii = 0
+        while ii < n_next {
+          idxs.push(ii)
+          let r = next[ii]
+          let rk : Array[(Value, sqlite_verify_core::Collation)] = []
+          let mut k = 0
+          while k < r.length() {
+            let c = if k < colls.length() { colls[k] } else { sqlite_verify_core::Collation::Binary }
+            rk.push((r[k], c))
+            k = k + 1
+          }
+          keys.push(rk)
+          ii = ii + 1
+        }
+        let asc_obs : Array[OrderByItem] = []
+        let mut k = 0
+        while k < ncols {
+          asc_obs.push(OrderByItem::{ expr: IntLit(1L), desc: false, nulls: None })
+          k = k + 1
+        }
+        let sorted_idxs = merge_sort_indices(idxs, keys, asc_obs)
+        let sorted_next : Array[Array[Value]] = []
+        for si in sorted_idxs { sorted_next.push(next[si]) }
+        acc_rows = sorted_next
+      }
+      Intersect => {
+        let next : Array[Array[Value]] = []
+        for r in acc_rows {
+          if find_row_in_list_coll(rres.rows, r, colls) >= 0 && find_row_in_list_coll(next, r, colls) < 0 {
+            next.push(r)
+          }
+        }
+        acc_rows = next
+      }
+      Except => {
+        let next : Array[Array[Value]] = []
+        for r in acc_rows {
+          if find_row_in_list_coll(rres.rows, r, colls) < 0 && find_row_in_list_coll(next, r, colls) < 0 {
+            next.push(r)
+          }
+        }
+        acc_rows = next
+      }
+    }
+  }
+  let limit_opt : Option[Int] =
+  match stmt.limit {
+    Some(le) => {
+      let lv = eval_expr_ctx(catalog, le, [], EvalRow::empty(), None, params, ctx)?
+      let v = parse_strict_limit_int(lv)?
+      if v < 0L { None } else if v > 2147483647L { Some(2147483647) } else { Some(v.to_int()) }
+    }
+    None => None
+  }
+  let offset_n : Int =
+  match stmt.offset {
+    Some(oe) => {
+      let ov = eval_expr_ctx(catalog, oe, [], EvalRow::empty(), None, params, ctx)?
+      let v = parse_strict_limit_int(ov)?
+      if v < 0L { 0 } else if v > 2147483647L { 2147483647 } else { v.to_int() }
+    }
+    None => 0
+  }
+  let final_rows = apply_compound_order_limit(catalog, acc_rows, branch_names, branch_exprs, first_meta, stmt.order_by, limit_opt, offset_n, params, ctx)?
+  Ok((QueryResult::{ columns: first_res.columns, rows: final_rows }, first_meta, []))
+}
+
+fn execute_select_core_full[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  params : QueryParams,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+) -> Result[(QueryResult, Array[(Affinity, sqlite_verify_core::Collation)], Array[Array[Int]]), SqlError] {
+  match stmt.values_rows {
+    Some(vrows) => {
+      if vrows.length() == 0 {
+        return Err(Bind("VALUES clause must have at least one row"))
+      }
+      let ncols = vrows[0].length()
+      let out_names : Array[String] = []
+      let out_meta : Array[(Affinity, sqlite_verify_core::Collation)] = []
+      let mut ci = 0
+      while ci < ncols {
+        out_names.push("column" + (ci + 1).to_string())
+        out_meta.push((AffNone, sqlite_verify_core::Collation::Binary))
+        ci = ci + 1
+      }
+      let rows : Array[Array[Value]] = []
+      let subs : Array[Array[Int]] = []
+      for vr in vrows {
+        if vr.length() != ncols {
+          return Err(Bind("all VALUES must have the same number of terms"))
+        }
+        let row_vals : Array[Value] = []
+        let row_subs : Array[Int] = []
+        for ve in vr {
+          let (v, s) = eval_expr_sub(catalog, ve, [], EvalRow::empty(), None, params, ctx)?
+          row_vals.push(v)
+          row_subs.push(s)
+        }
+        rows.push(row_vals)
+        subs.push(row_subs)
+      }
+      let limit_opt : Option[Int] =
+      match stmt.limit {
+        Some(le) => {
+          let lv = eval_expr_ctx(catalog, le, [], EvalRow::empty(), None, params, ctx)?
+          let v = parse_strict_limit_int(lv)?
+          if v < 0L { None } else if v > 2147483647L { Some(2147483647) } else { Some(v.to_int()) }
+        }
+        None => None
+      }
+      let offset_n : Int =
+      match stmt.offset {
+        Some(oe) => {
+          let ov = eval_expr_ctx(catalog, oe, [], EvalRow::empty(), None, params, ctx)?
+          let v = parse_strict_limit_int(ov)?
+          if v < 0L { 0 } else if v > 2147483647L { 2147483647 } else { v.to_int() }
+        }
+        None => 0
+      }
+      let final_rows = apply_compound_order_limit(catalog, rows, [out_names], [], out_meta, stmt.order_by, limit_opt, offset_n, params, ctx)?
+      return Ok((QueryResult::{ columns: out_names, rows: final_rows }, out_meta, subs))
+    }
+    None => ()
+  }
+  let outer_meta : Array[OuterMeta] = []
+  for os in ctx.outer_scopes {
+    let flags : Array[(String, Bool)] = []
+    for tr in os.row.table_rowids {
+      flags.push((tr.0, tr.1))
+    }
+    outer_meta.push(OuterMeta::{ cols: os.cols, rowid_flags: flags })
+  }
+  let ctx = ctx.with_table_aliases(collect_from_table_aliases(stmt.from))
+  validate_select_core_ctx(catalog, stmt, outer_meta, ctx.ctes, visited_views, true, ctx.ext)?
+  let (schema_cols, schema_flags) = bind_from_schema_ctx(catalog, stmt.from, outer_meta, ctx.ctes, visited_views, ctx.ext)?
+  let (out_names, proj_exprs, aliases) = expand_select_list(stmt.columns, schema_cols)?
+  let out_meta : Array[(Affinity, sqlite_verify_core::Collation)] = []
+  for pe in proj_exprs {
+    let aff = expr_affinity_ctx(catalog, pe, schema_cols, ctx)
+    let coll =
+    match expr_collation_ctx(pe, schema_cols, ctx)? {
+      Some(c) => c
+      None => sqlite_verify_core::Collation::Binary
+    }
+    out_meta.push((aff, coll))
+  }
+  let limit_opt : Option[Int] =
+  match stmt.limit {
+    Some(le) => {
+      let lv = eval_expr_ctx(catalog, le, [], EvalRow::empty(), None, params, ctx)?
+      let v = parse_strict_limit_int(lv)?
+      if v < 0L { None } else if v > 2147483647L { Some(2147483647) } else { Some(v.to_int()) }
+    }
+    None => None
+  }
+  match limit_opt {
+    Some(0) => return Ok((QueryResult::{ columns: out_names, rows: [] }, out_meta, []))
+    _ => ()
+  }
+  let offset_n : Int =
+  match stmt.offset {
+    Some(oe) => {
+      let ov = eval_expr_ctx(catalog, oe, [], EvalRow::empty(), None, params, ctx)?
+      let v = parse_strict_limit_int(ov)?
+      if v < 0L { 0 } else if v > 2147483647L { 2147483647 } else { v.to_int() }
+    }
+    None => 0
+  }
+  let resolved_where =
+  match stmt.where_clause {
+    Some(w) => Some(prepare_match_predicate(catalog, substitute_aliases(w, schema_cols, aliases), schema_cols, params, ctx)?)
+    None => None
+  }
+  let resolved_group_by : Array[Expr] = []
+  for ge in stmt.group_by {
+    match ge {
+      IntLit(ord) => resolved_group_by.push(proj_exprs[ord.to_int() - 1])
+      _ => resolved_group_by.push(substitute_aliases(ge, schema_cols, aliases))
+    }
+  }
+  let resolved_having =
+  match stmt.having {
+    Some(h) => Some(substitute_aliases(h, schema_cols, aliases))
+    None => None
+  }
+  let mut is_agg = resolved_group_by.length() > 0
+  let mut has_window = false
+  for pe in proj_exprs {
+    if expr_has_owned_aggregate(catalog, pe, schema_cols, outer_meta, ctx.ctes, ctx.ext) { is_agg = true }
+    if expr_contains_window(pe) { has_window = true }
+  }
+  match resolved_having {
+    Some(h) => if expr_has_owned_aggregate(catalog, h, schema_cols, outer_meta, ctx.ctes, ctx.ext) { is_agg = true }
+    None => ()
+  }
+  for ob in stmt.order_by {
+    if expr_contains_window(ob.expr) { has_window = true }
+  }
+  let early_stop_limit : Option[Int64] =
+  if !is_agg && !has_window && !stmt.distinct && stmt.order_by.length() == 0 {
+    match limit_opt {
+      Some(lim) => {
+        let off64 = offset_n.to_int64()
+        let lim64 = lim.to_int64()
+        let cap = if lim64 > 9223372036854775807L - off64 { 9223372036854775807L } else { off64 + lim64 }
+        Some(cap)
+      }
+      None => None
+    }
+  } else {
+    None
+  }
+  let (source, where_already_applied) =
+  if resolved_where is Some(predicate) && is_false_literal(predicate) {
+    (BoundSource::{ cols: schema_cols, table_rowid_flags: schema_flags, rows: [], row_subtypes: [] }, true)
+  } else {
+    match stmt.from {
+      None => (BoundSource::{ cols: [], table_rowid_flags: [], rows: [EvalRow::empty()], row_subtypes: [[]] }, false)
+      Some(tref) => eval_from_ctx(catalog, tref, resolved_where, early_stop_limit, params, ctx, visited_views)?
+    }
+  }
+  let filtered : Array[EvalRow] = []
+  let filtered_subs : Array[Array[Int]] = []
+  if where_already_applied {
+    let mut ri = 0
+    while ri < source.rows.length() {
+      filtered.push(source.rows[ri])
+      filtered_subs.push(if ri < source.row_subtypes.length() { source.row_subtypes[ri] } else { [] })
+      ri = ri + 1
+    }
+  } else {
+    match resolved_where {
+      None => {
+        let mut ri = 0
+        while ri < source.rows.length() {
+          filtered.push(source.rows[ri])
+          filtered_subs.push(if ri < source.row_subtypes.length() { source.row_subtypes[ri] } else { [] })
+          ri = ri + 1
+        }
+      }
+      Some(wexpr) => {
+        let mut ri = 0
+        while ri < source.rows.length() {
+          let r = source.rows[ri]
+          let rsub = if ri < source.row_subtypes.length() { source.row_subtypes[ri] } else { [] }
+          if eval_predicate(catalog, wexpr, source.cols, r, None, params, ctx.with_row_subtypes(rsub))? {
+            filtered.push(r)
+            filtered_subs.push(rsub)
+          }
+          ri = ri + 1
+        }
+      }
+    }
+  }
+  let single_extreme : Option[(Bool, Expr)] =
+  if is_agg { find_single_min_max(proj_exprs, resolved_having) } else { None }
+  let groups : Array[Array[EvalRow]] =
+  if is_agg {
+    if resolved_group_by.length() == 0 {
+      [filtered]
+    } else {
+      build_groups_ctx(catalog, filtered, source.cols, resolved_group_by, params, ctx)?
+    }
+  } else {
+    let singletons : Array[Array[EvalRow]] = []
+    for r in filtered {
+      singletons.push([r])
+    }
+    singletons
+  }
+  let empty_row = make_null_eval_row(source.cols.length(), source.table_rowid_flags)
+  let surviving_rep_rows : Array[EvalRow] = []
+  let surviving_grps : Array[Option[Array[EvalRow]]] = []
+  let surviving_subs : Array[Array[Int]] = []
+  let mut gi = 0
+  while gi < groups.length() {
+    let grp = groups[gi]
+    let rep_row =
+    if grp.length() == 0 {
+      empty_row
+    } else {
+      match single_extreme {
+        Some((is_max, arg_e)) => pick_extreme_row_ctx(catalog, grp, source.cols, arg_e, is_max, params, ctx)?
+        None => grp[0]
+      }
+    }
+    let rsub = if !is_agg && gi < filtered_subs.length() { filtered_subs[gi] } else { [] }
+    let grp_opt : Option[Array[EvalRow]] = if is_agg { Some(grp) } else { None }
+    match resolved_having {
+      Some(hexpr) => {
+        if !eval_predicate(catalog, hexpr, source.cols, rep_row, grp_opt, params, ctx.with_row_subtypes(rsub))? {
+          gi = gi + 1
+          continue
+        }
+      }
+      None => ()
+    }
+    surviving_rep_rows.push(rep_row)
+    surviving_grps.push(grp_opt)
+    surviving_subs.push(rsub)
+    gi = gi + 1
+  }
+  let (eff_cols, eff_rep_rows, eff_proj_exprs, eff_order_by) =
+  if has_window {
+    eval_window_stage(
+      catalog,
+      source.cols,
+      surviving_rep_rows,
+      surviving_grps,
+      proj_exprs,
+      stmt.order_by,
+      stmt.windows,
+      params,
+      ctx,
+    )?
+  } else {
+    (source.cols, surviving_rep_rows, proj_exprs, stmt.order_by)
+  }
+  let projected_rows : Array[Array[Value]] = []
+  let projected_subs : Array[Array[Int]] = []
+  let sort_keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+  let mut si = 0
+  while si < eff_rep_rows.length() {
+    let rep_row = eff_rep_rows[si]
+    let grp_opt = surviving_grps[si]
+    let rsub = surviving_subs[si]
+    let rctx = ctx.with_row_subtypes(rsub)
+    let out_row : Array[Value] = []
+    let out_sub : Array[Int] = []
+    for pe in eff_proj_exprs {
+      let (pv, psub) = eval_expr_sub(catalog, pe, eff_cols, rep_row, grp_opt, params, rctx)?
+      out_row.push(pv)
+      out_sub.push(psub)
+    }
+    let row_keys : Array[(Value, sqlite_verify_core::Collation)] = []
+    for ob in eff_order_by {
+      let (kv, kcoll) = eval_order_by_key_ctx(
+        catalog,
+        ob.expr,
+        out_names,
+        out_row,
+        out_meta,
+        aliases,
+        eff_cols,
+        rep_row,
+        grp_opt,
+        params,
+        rctx,
+      )?
+      row_keys.push((kv, kcoll))
+    }
+    projected_rows.push(out_row)
+    projected_subs.push(out_sub)
+    sort_keys.push(row_keys)
+    si = si + 1
+  }
+  let dedup_rows : Array[Array[Value]] = []
+  let dedup_subs : Array[Array[Int]] = []
+  let dedup_keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+  if stmt.distinct {
+    let n = projected_rows.length()
+    let mut i = 0
+    while i < n {
+      let candidate = projected_rows[i]
+      if !row_in_list_with_meta(dedup_rows, candidate, out_meta) {
+        dedup_rows.push(candidate)
+        dedup_subs.push(projected_subs[i])
+        dedup_keys.push(sort_keys[i])
+      }
+      i = i + 1
+    }
+  } else {
+    let n = projected_rows.length()
+    let mut i = 0
+    while i < n {
+      dedup_rows.push(projected_rows[i])
+      dedup_subs.push(projected_subs[i])
+      dedup_keys.push(sort_keys[i])
+      i = i + 1
+    }
+  }
+  let (ordered_rows, ordered_subs) =
+  if eff_order_by.length() > 0 {
+    sort_projected_rows_with_subs(dedup_rows, dedup_subs, dedup_keys, eff_order_by)
+  } else {
+    (dedup_rows, dedup_subs)
+  }
+  let final_rows : Array[Array[Value]] = []
+  let final_subs : Array[Array[Int]] = []
+  let total = ordered_rows.length()
+  let mut idx = offset_n
+  let mut taken = 0
+  while idx < total {
+    match limit_opt {
+      Some(lim) => if taken >= lim { break }
+      None => ()
+    }
+    final_rows.push(ordered_rows[idx])
+    final_subs.push(if idx < ordered_subs.length() { ordered_subs[idx] } else { [] })
+    idx = idx + 1
+    taken = taken + 1
+  }
+  Ok((QueryResult::{ columns: out_names, rows: final_rows }, out_meta, final_subs))
+}
+
+///| Strict SQLite `LIMIT` / `OFFSET` integer conversion (rejects NULL, non-integer REAL, non-numeric TEXT).
+fn parse_strict_limit_int(v : Value) -> Result[Int64, SqlError] {
+  match v {
+    Integer(i) => Ok(i)
+    Real(d) =>
+    match double_to_exact_i64(d) {
+      Some(i) => Ok(i)
+      None => Err(TypeError("datatype mismatch in LIMIT/OFFSET"))
+    }
+    Text(s) =>
+    match parse_sqlite_number_strict(s) {
+      Some(Integer(i)) => Ok(i)
+      _ => Err(TypeError("datatype mismatch in LIMIT/OFFSET"))
+    }
+    _ => Err(TypeError("datatype mismatch in LIMIT/OFFSET"))
+  }
+}
+
+///| Substitutes unshadowed unqualified SELECT aliases inside `expr` (for WHERE/GROUP BY/HAVING).
+fn substitute_aliases(expr : Expr, cols : Array[BoundCol], aliases : Array[(String, Expr)]) -> Expr {
+  if aliases.length() == 0 {
+    return expr
+  }
+  match expr {
+    Column(None, name) => {
+      match resolve_column_index(cols, None, name) {
+        Ok(Some(_)) => expr
+        _ => {
+          for entry in aliases {
+            let (aname, aexpr) = entry
+            if ascii_eq_ignore_case(aname, name) {
+              return aexpr
+            }
+          }
+          expr
+        }
+      }
+    }
+    Unary(op, e) => Unary(op, substitute_aliases(e, cols, aliases))
+    Binary(op, a, b) =>
+    Binary(op, substitute_aliases(a, cols, aliases), substitute_aliases(b, cols, aliases))
+    IsNull(e, neg) => IsNull(substitute_aliases(e, cols, aliases), neg)
+    IsBool(e, wt, neg) => IsBool(substitute_aliases(e, cols, aliases), wt, neg)
+    Between(a, b, c, neg) =>
+    Between(
+      substitute_aliases(a, cols, aliases),
+      substitute_aliases(b, cols, aliases),
+      substitute_aliases(c, cols, aliases),
+      neg,
+    )
+    InList(e, items, neg) => {
+      let new_items : Array[Expr] = []
+      for it in items { new_items.push(substitute_aliases(it, cols, aliases)) }
+      InList(substitute_aliases(e, cols, aliases), new_items, neg)
+    }
+    InSubquery(e, sub, neg) => InSubquery(substitute_aliases(e, cols, aliases), sub, neg)
+    Like(a, b, esc, neg) =>
+    Like(
+      substitute_aliases(a, cols, aliases),
+      substitute_aliases(b, cols, aliases),
+      match esc { Some(e) => Some(substitute_aliases(e, cols, aliases)); None => None },
+      neg,
+    )
+    Glob(a, b, neg) => Glob(substitute_aliases(a, cols, aliases), substitute_aliases(b, cols, aliases), neg)
+    Case(base, branches, else_e) => {
+      let nb = match base { Some(b) => Some(substitute_aliases(b, cols, aliases)); None => None }
+      let nbr : Array[(Expr, Expr)] = []
+      for br in branches {
+        let (w, t) = br
+        nbr.push((substitute_aliases(w, cols, aliases), substitute_aliases(t, cols, aliases)))
+      }
+      let ne = match else_e { Some(e) => Some(substitute_aliases(e, cols, aliases)); None => None }
+      Case(nb, nbr, ne)
+    }
+    Cast(e, ty) => Cast(substitute_aliases(e, cols, aliases), ty)
+    Collate(e, cn) => Collate(substitute_aliases(e, cols, aliases), cn)
+    Call(name, dist, args, is_star) => {
+      let nargs : Array[Expr] = []
+      for a in args { nargs.push(substitute_aliases(a, cols, aliases)) }
+      Call(name, dist, nargs, is_star)
+    }
+    _ => expr
+  }
+}
+
+///| Finds a built-in `MIN(e)` or `MAX(e)` aggregate call across SELECT list + HAVING
+///| (SQLite bare-column rule: when >= 1 `MIN`/`MAX` aggregate exists, bare columns come from an extreme row).
+fn find_single_min_max(proj_exprs : Array[Expr], having_opt : Option[Expr]) -> Option[(Bool, Expr)] {
+  let found : Array[(Bool, Expr)] = []
+  for pe in proj_exprs {
+    collect_min_max(pe, found)
+  }
+  match having_opt {
+    Some(h) => collect_min_max(h, found)
+    None => ()
+  }
+  if found.length() > 0 {
+    Some(found[0])
+  } else {
+    None
+  }
+}
+
+fn collect_min_max(expr : Expr, out : Array[(Bool, Expr)]) -> Unit {
+  match expr {
+    Call(name, _, args, is_star) => {
+      if !is_star && args.length() == 1 {
+        if ascii_eq_ignore_case(name, "MIN") {
+          out.push((false, args[0]))
+          return
+        }
+        if ascii_eq_ignore_case(name, "MAX") {
+          out.push((true, args[0]))
+          return
+        }
+      }
+      for a in args { collect_min_max(a, out) }
+    }
+    Unary(_, e) | IsNull(e, _) | IsBool(e, _, _) | Cast(e, _) | Collate(e, _) => collect_min_max(e, out)
+    Binary(_, a, b) | Glob(a, b, _) => { collect_min_max(a, out); collect_min_max(b, out) }
+    Between(a, b, c, _) => { collect_min_max(a, out); collect_min_max(b, out); collect_min_max(c, out) }
+    Like(a, b, esc, _) => {
+      collect_min_max(a, out)
+      collect_min_max(b, out)
+      match esc { Some(e) => collect_min_max(e, out); None => () }
+    }
+    InList(a, items, _) => {
+      collect_min_max(a, out)
+      for it in items { collect_min_max(it, out) }
+    }
+    InSubquery(a, _, _) => collect_min_max(a, out)
+    Case(base, branches, else_e) => {
+      match base { Some(b) => collect_min_max(b, out); None => () }
+      for br in branches {
+        let (w, t) = br
+        collect_min_max(w, out)
+        collect_min_max(t, out)
+      }
+      match else_e { Some(e) => collect_min_max(e, out); None => () }
+    }
+    _ => ()
+  }
+}
+
+fn pick_extreme_row_ctx[C : ReadCatalog](
+  catalog : C,
+  grp : Array[EvalRow],
+  cols : Array[BoundCol],
+  arg_e : Expr,
+  is_max : Bool,
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[EvalRow, SqlError] {
+  let coll =
+  match expr_collation(arg_e, cols)? {
+    Some(c) => c
+    None => sqlite_verify_core::Collation::Binary
+  }
+  let mut best_val : Option[Value] = None
+  let mut best_row = grp[0]
+  for r in grp {
+    let v = eval_expr_ctx(catalog, arg_e, cols, r, None, params, ctx)?
+    if v.is_null() {
+      continue
+    }
+    match best_val {
+      None => {
+        best_val = Some(v)
+        best_row = r
+      }
+      Some(cur) => {
+        let ord = compare_values(v, cur, coll)
+        if (is_max && ord > 0) || (!is_max && ord < 0) {
+          best_val = Some(v)
+          best_row = r
+        }
+      }
+    }
+  }
+  Ok(best_row)
+}
+
+fn make_null_eval_row(n : Int, flags : Array[(String, Bool)]) -> EvalRow {
+  let vals : Array[Value] = []
+  let mut i = 0
+  while i < n {
+    vals.push(Null)
+    i = i + 1
+  }
+  let rids : Array[(String, Bool, Option[Int64])] = []
+  for f in flags {
+    let (alias, has_rid) = f
+    rids.push((alias, has_rid, None))
+  }
+  EvalRow::{ values: vals, table_rowids: rids }
+}
+
+fn try_extract_rowid_lookup(
+  schema : TableSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  params : QueryParams,
+) -> Option[Int64] {
+  if schema.without_rowid {
+    return None
+  }
+  match where_clause {
+    Some(Binary(Eq, lhs, rhs)) => {
+      let l_is_rid = is_rowid_target_expr(schema, alias, lhs)
+      let r_is_rid = is_rowid_target_expr(schema, alias, rhs)
+      if l_is_rid {
+        return eval_const_i64(rhs, params)
+      }
+      if r_is_rid {
+        return eval_const_i64(lhs, params)
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn is_rowid_target_expr(schema : TableSchema, alias : String, expr : Expr) -> Bool {
+  match expr {
+    Column(tbl_opt, col_name) => {
+      let tbl_ok =
+      match tbl_opt {
+        Some(t) => ascii_eq_ignore_case(t, alias)
+        None => true
+      }
+      if !tbl_ok {
+        return false
+      }
+      if is_rowid_name(col_name) && schema.find_column(col_name) is None {
+        return true
+      }
+      match schema.rowid_alias_col {
+        Some(idx) => ascii_eq_ignore_case(schema.columns[idx].name, col_name)
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+fn eval_const_i64(expr : Expr, params : QueryParams) -> Option[Int64] {
+  match expr {
+    IntLit(i) => Some(i)
+    Unary(Minus, IntLit(i)) => if i == i64_min() { None } else { Some(-i) }
+    Param(Anonymous(idx)) | Param(Indexed(idx)) =>
+    match params.get_positional(idx) {
+      Integer(i) => Some(i)
+      _ => None
+    }
+    Param(Named(name)) =>
+    match params.get_named(name) {
+      Integer(i) => Some(i)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn eval_from[C : ReadCatalog](
+  catalog : C,
+  tref : TableRef,
+  where_clause : Option[Expr],
+  params : QueryParams,
+) -> Result[BoundSource, SqlError] {
+  let (src, _) = eval_from_ctx(catalog, tref, where_clause, None, params, EvalCtx::empty(), [])?
+  Ok(src)
+}
+
+fn eval_from_ctx[C : ReadCatalog](
+  catalog : C,
+  tref : TableRef,
+  where_clause : Option[Expr],
+  early_stop_limit : Option[Int64],
+  params : QueryParams,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+) -> Result[(BoundSource, Bool), SqlError] {
+  match tref {
+    RefTable(schema_opt, table_name, alias_opt) => {
+      if schema_opt is None {
+        match find_cte_in_list(ctx.ctes, table_name) {
+          Some(cte) => {
+            let alias = match alias_opt { Some(a) => a; None => cte.name }
+            let cols : Array[BoundCol] = []
+            for c in cte.columns {
+              cols.push(BoundCol::{
+                table_alias: alias,
+                col_name: c.col_name,
+                affinity: c.affinity,
+                collation: c.collation,
+                hidden_unqualified: false,
+              })
+            }
+            return Ok((BoundSource::{ cols, table_rowid_flags: [], rows: cte.rows, row_subtypes: cte.row_subtypes }, false))
+          }
+          None => ()
+        }
+      }
+      if is_sqlite_schema_name(table_name) {
+        let alias = match alias_opt { Some(a) => a; None => table_name }
+        let cols = sqlite_schema_bound_cols(alias)
+        let objs = catalog.list_schema_objects()
+        let eval_rows : Array[EvalRow] = []
+        let mut rid = 1L
+        for so in objs {
+          let sql_val = match so.sql { Some(s) => Text(s); None => Null }
+          eval_rows.push(EvalRow::{
+            values: [Text(so.obj_type), Text(so.name), Text(so.tbl_name), Integer(so.rootpage), sql_val],
+            table_rowids: [(alias, true, Some(rid))],
+          })
+          rid = rid + 1L
+        }
+        return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, true)], rows: eval_rows, row_subtypes: [] }, false))
+      }
+      match catalog.get_table(table_name) {
+        Some(schema) => {
+          let alias = match alias_opt { Some(a) => a; None => schema.name }
+          let cols : Array[BoundCol] = []
+          for c in schema.columns {
+            cols.push(BoundCol::{
+              table_alias: alias,
+              col_name: c.name,
+              affinity: c.affinity,
+              collation: c.collation,
+              hidden_unqualified: false,
+            })
+          }
+          let has_rid = !schema.without_rowid
+          let eval_rows : Array[EvalRow] = []
+          match try_extract_rowid_lookup(schema, alias, where_clause, params) {
+            Some(rid) => {
+              match catalog.get_row_by_rowid(table_name, rid)? {
+                Some(r) =>
+                eval_rows.push(EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] })
+                None => ()
+              }
+              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, false))
+            }
+            None => ()
+          }
+          // CBO secondary index selection (using `sqlite_verify_core::index_usable` + `sqlite_stat1`).
+          match plan_secondary_index_access(catalog, schema, alias, where_clause, cols, params, ctx) {
+            Some(plan) => {
+              let mut hit_err : Option[SqlError] = None
+              let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+                match early_stop_limit {
+                  Some(max_n) => if eval_rows.length().to_int64() >= max_n { return Ok(false) }
+                  None => ()
+                }
+                let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+                let keep =
+                match where_clause {
+                  Some(w) => eval_predicate(catalog, w, cols, er, None, params, ctx)?
+                  None => true
+                }
+                if keep {
+                  eval_rows.push(er)
+                }
+                match early_stop_limit {
+                  Some(max_n) => Ok(eval_rows.length().to_int64() < max_n)
+                  None => Ok(true)
+                }
+              }
+              if plan.is_range {
+                let range_res =
+                match ctx.ext.seek_index_range {
+                  Some(f) => f(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, visitor)
+                  None => default_seek_index_range(catalog, plan.index_name, plan.eq_prefix, plan.lower, plan.upper, visitor, ctx)
+                }
+                match range_res {
+                  Ok(()) => ()
+                  Err(e) => hit_err = Some(e)
+                }
+              } else {
+                match catalog.seek_index(plan.index_name, plan.eq_prefix, visitor) {
+                  Ok(()) => ()
+                  Err(e) => hit_err = Some(e)
+                }
+              }
+              match hit_err {
+                Some(e) => return Err(e)
+                None => return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
+              }
+            }
+            None => ()
+          }
+          match early_stop_limit {
+            Some(max_n) => {
+              catalog.scan_table_each(
+                table_name,
+                fn(r) {
+                  if eval_rows.length().to_int64() >= max_n {
+                    return Ok(false)
+                  }
+                  let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+                  let keep =
+                  match where_clause {
+                    Some(w) => eval_predicate(catalog, w, cols, er, None, params, ctx)?
+                    None => true
+                  }
+                  if keep {
+                    eval_rows.push(er)
+                  }
+                  Ok(eval_rows.length().to_int64() < max_n)
+                },
+              )?
+              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
+            }
+            None => {
+              catalog.scan_table_each(
+                table_name,
+                fn(r) {
+                  eval_rows.push(EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] })
+                  Ok(true)
+                },
+              )?
+              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, false))
+            }
+          }
+        }
+        None =>
+        match catalog.get_view(table_name) {
+          Some(vw) => {
+            let next_visited : Array[String] = []
+            for vn in visited_views { next_visited.push(vn) }
+            next_visited.push(vw.name)
+            let (res, meta, subs) = execute_select_full(catalog, vw.select_stmt, params, EvalCtx::empty().with_ext(ctx.ext), next_visited)?
+            let alias = match alias_opt { Some(a) => a; None => vw.name }
+            let cols : Array[BoundCol] = []
+            let mut i = 0
+            while i < res.columns.length() {
+              let col_name = if i < vw.columns.length() { vw.columns[i] } else { res.columns[i] }
+              let (aff, coll) =
+              if i < meta.length() { meta[i] } else { (AffNone, sqlite_verify_core::Collation::Binary) }
+              cols.push(BoundCol::{
+                table_alias: alias,
+                col_name,
+                affinity: aff,
+                collation: coll,
+                hidden_unqualified: false,
+              })
+              i = i + 1
+            }
+            let eval_rows : Array[EvalRow] = []
+            for r in res.rows {
+              eval_rows.push(EvalRow::{ values: r, table_rowids: [] })
+            }
+            Ok((BoundSource::{ cols, table_rowid_flags: [], rows: eval_rows, row_subtypes: subs }, false))
+          }
+          None => Err(Bind("no such table: " + table_name))
+        }
+      }
+    }
+    RefTableValued(fn_name, arg_exprs, alias_opt) => {
+      if !ext_is_tvf(ctx.ext, fn_name) {
+        return Err(Bind("no such table: " + fn_name))
+      }
+      let eval_args : Array[(Value, Int)] = []
+      for ae in arg_exprs {
+        eval_args.push(eval_expr_sub(catalog, ae, [], EvalRow::empty(), None, params, ctx)?)
+      }
+      let (col_names, typed_rows) = ext_query_tvf(ctx.ext, fn_name, eval_args)?
+      let alias = match alias_opt { Some(a) => a; None => fn_name }
+      let cols : Array[BoundCol] = []
+      let mut hidden_rid_idx = -1
+      let mut explicit_rid_idx = -1
+      let mut rci = 0
+      while rci < col_names.length() {
+        if ascii_eq_ignore_case(col_names[rci], "__rowid__") {
+          hidden_rid_idx = rci
+        } else {
+          if ascii_eq_ignore_case(col_names[rci], "rowid") {
+            explicit_rid_idx = rci
+          }
+          cols.push(BoundCol::{
+            table_alias: alias,
+            col_name: col_names[rci],
+            affinity: AffNone,
+            collation: sqlite_verify_core::Collation::Binary,
+            hidden_unqualified: false,
+          })
+        }
+        rci = rci + 1
+      }
+      let eval_rows : Array[EvalRow] = []
+      let row_subs : Array[Array[Int]] = []
+      let mut rid = 0L
+      for tr in typed_rows {
+        let vals : Array[Value] = []
+        let subs : Array[Int] = []
+        let mut eff_rid = rid
+        let mut ci = 0
+        while ci < tr.length() {
+          let pair = tr[ci]
+          if ci == hidden_rid_idx {
+            match pair.0 { Integer(iv) => eff_rid = iv; _ => () }
+          } else {
+            if ci == explicit_rid_idx {
+              match pair.0 { Integer(iv) => eff_rid = iv; _ => () }
+            }
+            vals.push(pair.0)
+            subs.push(pair.1)
+          }
+          ci = ci + 1
+        }
+        eval_rows.push(EvalRow::{ values: vals, table_rowids: [(alias, true, Some(eff_rid))] })
+        row_subs.push(subs)
+        rid = rid + 1L
+      }
+      Ok((BoundSource::{ cols, table_rowid_flags: [(alias, true)], rows: eval_rows, row_subtypes: row_subs }, false))
+    }
+    RefSubquery(sub, alias_opt) => {
+      let (res, meta, subs) = execute_select_full(catalog, sub, params, ctx, visited_views)?
+      let alias = match alias_opt { Some(a) => a; None => "" }
+      let cols : Array[BoundCol] = []
+      let mut i = 0
+      while i < res.columns.length() {
+        let (aff, coll) =
+        if i < meta.length() { meta[i] } else { (AffNone, sqlite_verify_core::Collation::Binary) }
+        cols.push(BoundCol::{
+          table_alias: alias,
+          col_name: res.columns[i],
+          affinity: aff,
+          collation: coll,
+          hidden_unqualified: false,
+        })
+        i = i + 1
+      }
+      let eval_rows : Array[EvalRow] = []
+      for r in res.rows {
+        eval_rows.push(EvalRow::{ values: r, table_rowids: [] })
+      }
+      // SQLite strips subtypes across FROM subquery boundaries.
+      Ok((BoundSource::{ cols, table_rowid_flags: [], rows: eval_rows, row_subtypes: [] }, false))
+    }
+    RefJoin(left_ref, join_type, right_ref, cond) => {
+      let (left, _) = eval_from_ctx(catalog, left_ref, None, None, params, ctx, visited_views)?
+      if join_type is Left && left.rows.length() == 0 {
+        let outer_meta : Array[OuterMeta] = []
+        for enclosing in ctx.outer_scopes {
+          let flags : Array[(String, Bool)] = []
+          for rowid in enclosing.row.table_rowids { flags.push((rowid.0, rowid.1)) }
+          outer_meta.push(OuterMeta::{ cols: enclosing.cols, rowid_flags: flags })
+        }
+        let (cols, flags) = bind_table_ref_schema_ctx(catalog, tref, outer_meta, ctx.ctes, visited_views, ctx.ext)?
+        return Ok((BoundSource::{ cols, table_rowid_flags: flags, rows: [], row_subtypes: [] }, false))
+      }
+      // Lateral table-valued function: `FROM p, json_each(p.x) AS j` evaluates right TVF per left row!
+      match right_ref {
+        RefTableValued(fn_name, arg_exprs, alias_opt) => {
+          if !ext_is_tvf(ctx.ext, fn_name) {
+            return Err(Bind("no such table: " + fn_name))
+          }
+          let probe_args : Array[(Value, Int)] = []
+          for _ in arg_exprs { probe_args.push((Null, 0)) }
+          let (rcol_names, _) = ext_query_tvf(ctx.ext, fn_name, probe_args)?
+          let ralias = match alias_opt { Some(a) => a; None => fn_name }
+          let rcols : Array[BoundCol] = []
+          let mut hidden_rid_idx = -1
+          let mut explicit_rid_idx = -1
+          let mut rci = 0
+          while rci < rcol_names.length() {
+            if ascii_eq_ignore_case(rcol_names[rci], "__rowid__") {
+              hidden_rid_idx = rci
+            } else {
+              if ascii_eq_ignore_case(rcol_names[rci], "rowid") {
+                explicit_rid_idx = rci
+              }
+              rcols.push(BoundCol::{
+                table_alias: ralias,
+                col_name: rcol_names[rci],
+                affinity: AffNone,
+                collation: sqlite_verify_core::Collation::Binary,
+                hidden_unqualified: false,
+              })
+            }
+            rci = rci + 1
+          }
+          let combined_cols : Array[BoundCol] = []
+          for c in left.cols { combined_cols.push(c) }
+          for rc in rcols { combined_cols.push(rc) }
+          let cond = prepare_join_condition(catalog, cond, combined_cols, params, ctx)?
+          let combined_flags : Array[(String, Bool)] = []
+          for f in left.table_rowid_flags { combined_flags.push(f) }
+          combined_flags.push((ralias, true))
+          let right_nulls : Array[Value] = []
+          let right_zero_subs : Array[Int] = []
+          for _ in rcols { right_nulls.push(Null); right_zero_subs.push(0) }
+          let out_rows : Array[EvalRow] = []
+          let out_subs : Array[Array[Int]] = []
+          let mut li = 0
+          while li < left.rows.length() {
+            let lr = left.rows[li]
+            let lsub = if li < left.row_subtypes.length() { left.row_subtypes[li] } else { [] }
+            let lctx = ctx.with_row_subtypes(lsub)
+            let eval_args : Array[(Value, Int)] = []
+            for ae in arg_exprs {
+              eval_args.push(eval_expr_sub(catalog, ae, left.cols, lr, None, params, lctx)?)
+            }
+            let (_, typed_rows) = ext_query_tvf(ctx.ext, fn_name, eval_args)?
+            let mut matched_any = false
+            let mut rid = 0L
+            for tr in typed_rows {
+              let rvals : Array[Value] = []
+              let rsub : Array[Int] = []
+              let mut eff_rid = rid
+              let mut ci = 0
+              while ci < tr.length() {
+                let pair = tr[ci]
+                if ci == hidden_rid_idx {
+                  match pair.0 { Integer(iv) => eff_rid = iv; _ => () }
+                } else {
+                  if ci == explicit_rid_idx {
+                    match pair.0 { Integer(iv) => eff_rid = iv; _ => () }
+                  }
+                  rvals.push(pair.0)
+                  rsub.push(pair.1)
+                }
+                ci = ci + 1
+              }
+              let rr = EvalRow::{ values: rvals, table_rowids: [(ralias, true, Some(eff_rid))] }
+              let merged = merge_eval_rows(lr, rr)
+              let msub : Array[Int] = []
+              let mut si = 0
+              while si < left.cols.length() { msub.push(if si < lsub.length() { lsub[si] } else { 0 }); si = si + 1 }
+              for rs in rsub { msub.push(rs) }
+              let mctx = ctx.with_row_subtypes(msub)
+              let ok = eval_join_cond_ctx(catalog, cond, combined_cols, left.cols, rcols, lr, rr, merged, params, mctx)?
+              if ok {
+                matched_any = true
+                out_rows.push(merged)
+                out_subs.push(msub)
+              }
+              rid = rid + 1L
+            }
+            if !matched_any && match join_type { Left => true; _ => false } {
+              let null_right = EvalRow::{ values: right_nulls, table_rowids: [(ralias, true, None)] }
+              out_rows.push(merge_eval_rows(lr, null_right))
+              let msub : Array[Int] = []
+              let mut si = 0
+              while si < left.cols.length() { msub.push(if si < lsub.length() { lsub[si] } else { 0 }); si = si + 1 }
+              for z in right_zero_subs { msub.push(z) }
+              out_subs.push(msub)
+            }
+            li = li + 1
+          }
+          return Ok((BoundSource::{ cols: combined_cols, table_rowid_flags: combined_flags, rows: out_rows, row_subtypes: out_subs }, false))
+        }
+        _ => ()
+      }
+      let (right, _) = eval_from_ctx(catalog, right_ref, None, None, params, ctx, visited_views)?
+      let combined_cols : Array[BoundCol] = []
+      for c in left.cols { combined_cols.push(c) }
+      match cond {
+        JoinUsing(names) => {
+          for rc in right.cols {
+            let mut is_using = false
+            for uname in names {
+              if ascii_eq_ignore_case(rc.col_name, uname) {
+                is_using = true
+                break
+              }
+            }
+            combined_cols.push(BoundCol::{
+              table_alias: rc.table_alias,
+              col_name: rc.col_name,
+              affinity: rc.affinity,
+              collation: rc.collation,
+              hidden_unqualified: rc.hidden_unqualified || is_using,
+            })
+          }
+        }
+        _ => {
+          for rc in right.cols { combined_cols.push(rc) }
+        }
+      }
+      let cond = prepare_join_condition(catalog, cond, combined_cols, params, ctx)?
+      let combined_flags : Array[(String, Bool)] = []
+      for f in left.table_rowid_flags { combined_flags.push(f) }
+      for f in right.table_rowid_flags { combined_flags.push(f) }
+      let right_nulls : Array[Value] = []
+      let right_zero_subs : Array[Int] = []
+      let mut k = 0
+      while k < right.cols.length() {
+        right_nulls.push(Null)
+        right_zero_subs.push(0)
+        k = k + 1
+      }
+      let right_null_rids : Array[(String, Bool, Option[Int64])] = []
+      for f in right.table_rowid_flags {
+        let (alias, has_rid) = f
+        right_null_rids.push((alias, has_rid, None))
+      }
+      let out_rows : Array[EvalRow] = []
+      let out_subs : Array[Array[Int]] = []
+      let has_any_subs = left.row_subtypes.length() > 0 || right.row_subtypes.length() > 0
+      let mut li = 0
+      while li < left.rows.length() {
+        let lr = left.rows[li]
+        let lsub = if li < left.row_subtypes.length() { left.row_subtypes[li] } else { [] }
+        let mut matched_any = false
+        let mut ri = 0
+        while ri < right.rows.length() {
+          let rr = right.rows[ri]
+          let merged = merge_eval_rows(lr, rr)
+          let ok = eval_join_cond_ctx(catalog, cond, combined_cols, left.cols, right.cols, lr, rr, merged, params, ctx)?
+          if ok {
+            matched_any = true
+            out_rows.push(merged)
+            if has_any_subs {
+              let rsub = if ri < right.row_subtypes.length() { right.row_subtypes[ri] } else { [] }
+              let msub : Array[Int] = []
+              let mut si = 0
+              while si < left.cols.length() { msub.push(if si < lsub.length() { lsub[si] } else { 0 }); si = si + 1 }
+              let mut sj = 0
+              while sj < right.cols.length() { msub.push(if sj < rsub.length() { rsub[sj] } else { 0 }); sj = sj + 1 }
+              out_subs.push(msub)
+            }
+          }
+          ri = ri + 1
+        }
+        if !matched_any && match join_type { Left => true; _ => false } {
+          let null_right = EvalRow::{ values: right_nulls, table_rowids: right_null_rids }
+          out_rows.push(merge_eval_rows(lr, null_right))
+          if has_any_subs {
+            let msub : Array[Int] = []
+            let mut si = 0
+            while si < left.cols.length() { msub.push(if si < lsub.length() { lsub[si] } else { 0 }); si = si + 1 }
+            for z in right_zero_subs { msub.push(z) }
+            out_subs.push(msub)
+          }
+        }
+        li = li + 1
+      }
+      Ok((BoundSource::{ cols: combined_cols, table_rowid_flags: combined_flags, rows: out_rows, row_subtypes: out_subs }, false))
+    }
+  }
+}
+
+fn merge_eval_rows(a : EvalRow, b : EvalRow) -> EvalRow {
+  let vals : Array[Value] = []
+  for v in a.values { vals.push(v) }
+  for v in b.values { vals.push(v) }
+  let rids : Array[(String, Bool, Option[Int64])] = []
+  for r in a.table_rowids { rids.push(r) }
+  for r in b.table_rowids { rids.push(r) }
+  EvalRow::{ values: vals, table_rowids: rids }
+}
+
+fn prepare_join_condition[C : ReadCatalog](catalog : C, cond : JoinCondition, cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx) -> Result[JoinCondition, SqlError] {
+  match cond {
+    JoinOn(expr) => Ok(JoinOn(prepare_match_predicate(catalog, expr, cols, params, ctx)?))
+    _ => Ok(cond)
+  }
+}
+
+fn eval_join_cond_ctx[C : ReadCatalog](
+  catalog : C,
+  cond : JoinCondition,
+  combined_cols : Array[BoundCol],
+  left_cols : Array[BoundCol],
+  right_cols : Array[BoundCol],
+  lr : EvalRow,
+  rr : EvalRow,
+  merged : EvalRow,
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Bool, SqlError] {
+  match cond {
+    NoJoinCond => Ok(true)
+    JoinOn(expr) => eval_predicate(catalog, expr, combined_cols, merged, None, params, ctx)
+    JoinUsing(names) => {
+      for name in names {
+        let lidx =
+        match resolve_column_index(left_cols, None, name)? {
+          Some(i) => i
+          None => return Err(Bind("cannot join using column " + name + " - column not present in left table"))
+        }
+        let ridx =
+        match resolve_column_index(right_cols, None, name)? {
+          Some(i) => i
+          None => return Err(Bind("cannot join using column " + name + " - column not present in right table"))
+        }
+        let lv = lr.values[lidx]
+        let rv = rr.values[ridx]
+        if lv.is_null() || rv.is_null() {
+          return Ok(false)
+        }
+        if compare_with_affinity(lv, left_cols[lidx].affinity, rv, right_cols[ridx].affinity, left_cols[lidx].collation) != 0 {
+          return Ok(false)
+        }
+      }
+      Ok(true)
+    }
+  }
+}
+
+fn expand_select_list(
+  items : Array[SelectItem],
+  cols : Array[BoundCol],
+) -> Result[(Array[String], Array[Expr], Array[(String, Expr)]), SqlError] {
+  let names : Array[String] = []
+  let exprs : Array[Expr] = []
+  let aliases : Array[(String, Expr)] = []
+  for item in items {
+    match item {
+      Star => {
+        if cols.length() == 0 {
+          return Err(Bind("no tables specified for SELECT *"))
+        }
+        for c in cols {
+          if !c.hidden_unqualified {
+            names.push(c.col_name)
+            exprs.push(Column(Some(c.table_alias), c.col_name))
+          }
+        }
+      }
+      TableStar(tbl) => {
+        let mut matched = 0
+        for c in cols {
+          if ascii_eq_ignore_case(c.table_alias, tbl) {
+            names.push(c.col_name)
+            exprs.push(Column(Some(c.table_alias), c.col_name))
+            matched = matched + 1
+          }
+        }
+        if matched == 0 {
+          return Err(Bind("no such table: " + tbl))
+        }
+      }
+      Expr(e, alias_opt, raw_sql) => {
+        let col_name =
+        match alias_opt {
+          Some(a) => {
+            aliases.push((a, e))
+            a
+          }
+          None =>
+          match e {
+            Column(_, cname) => cname
+            _ => raw_sql
+          }
+        }
+        names.push(col_name)
+        exprs.push(e)
+      }
+    }
+  }
+  Ok((names, exprs, aliases))
+}
+
+fn build_groups_ctx[C : ReadCatalog](
+  catalog : C,
+  rows : Array[EvalRow],
+  cols : Array[BoundCol],
+  group_by : Array[Expr],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Array[Array[EvalRow]], SqlError] {
+  let group_keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+  let groups : Array[Array[EvalRow]] = []
+  let colls : Array[sqlite_verify_core::Collation] = []
+  for ge in group_by {
+    let c =
+    match expr_collation(ge, cols)? {
+      Some(cc) => cc
+      None => sqlite_verify_core::Collation::Binary
+    }
+    colls.push(c)
+  }
+  for r in rows {
+    let key : Array[(Value, sqlite_verify_core::Collation)] = []
+    let mut k = 0
+    while k < group_by.length() {
+      let kv = eval_expr_ctx(catalog, group_by[k], cols, r, None, params, ctx)?
+      key.push((kv, colls[k]))
+      k = k + 1
+    }
+    let mut found_idx = -1
+    let gcount = group_keys.length()
+    let mut gi = 0
+    while gi < gcount {
+      if key_tuples_equal(group_keys[gi], key) {
+        found_idx = gi
+        break
+      }
+      gi = gi + 1
+    }
+    if found_idx >= 0 {
+      groups[found_idx].push(r)
+    } else {
+      group_keys.push(key)
+      groups.push([r])
+    }
+  }
+  // Sort groups in GROUP BY key order (matching SQLite's sorted GROUP BY pipeline).
+  let n = groups.length()
+  let mut i = 1
+  while i < n {
+    let cur_k = group_keys[i]
+    let cur_g = groups[i]
+    let mut j = i - 1
+    while j >= 0 && compare_key_tuples(group_keys[j], cur_k) > 0 {
+      group_keys[j + 1] = group_keys[j]
+      groups[j + 1] = groups[j]
+      j = j - 1
+    }
+    group_keys[j + 1] = cur_k
+    groups[j + 1] = cur_g
+    i = i + 1
+  }
+  Ok(groups)
+}
+
+fn compare_key_tuples(
+  a : Array[(Value, sqlite_verify_core::Collation)],
+  b : Array[(Value, sqlite_verify_core::Collation)],
+) -> Int {
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  let mut i = 0
+  while i < n {
+    let (va, ca) = a[i]
+    let (vb, _) = b[i]
+    let ord = compare_values(va, vb, ca)
+    if ord != 0 {
+      return ord
+    }
+    i = i + 1
+  }
+  0
+}
+
+fn key_tuples_equal(
+  a : Array[(Value, sqlite_verify_core::Collation)],
+  b : Array[(Value, sqlite_verify_core::Collation)],
+) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let n = a.length()
+  let mut i = 0
+  while i < n {
+    let (va, ca) = a[i]
+    let (vb, _) = b[i]
+    if compare_values(va, vb, ca) != 0 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn row_in_list_with_meta(
+  rows : Array[Array[Value]],
+  candidate : Array[Value],
+  meta : Array[(Affinity, sqlite_verify_core::Collation)],
+) -> Bool {
+  for r in rows {
+    if r.length() == candidate.length() {
+      let mut eq = true
+      let mut i = 0
+      while i < r.length() {
+        let (_, coll) =
+        if i < meta.length() { meta[i] } else { (AffNone, sqlite_verify_core::Collation::Binary) }
+        if compare_values(r[i], candidate[i], coll) != 0 {
+          eq = false
+          break
+        }
+        i = i + 1
+      }
+      if eq {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn eval_order_by_key_ctx[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  out_names : Array[String],
+  out_row : Array[Value],
+  out_meta : Array[(Affinity, sqlite_verify_core::Collation)],
+  aliases : Array[(String, Expr)],
+  cols : Array[BoundCol],
+  row : EvalRow,
+  grp_opt : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[(Value, sqlite_verify_core::Collation), SqlError] {
+  let (inner_e, explicit_coll) =
+  match expr {
+    Collate(e, cname) => (e, Some(parse_collation(cname)?))
+    _ => (expr, None)
+  }
+  match inner_e {
+    IntLit(ord) => {
+      if ord >= 1L && ord <= out_row.length().to_int64() {
+        let idx = ord.to_int() - 1
+        let (_, col_coll) = out_meta[idx]
+        let coll = match explicit_coll { Some(c) => c; None => col_coll }
+        return Ok((out_row[idx], coll))
+      }
+      return Err(Bind("ORDER BY term out of range: " + ord.to_string()))
+    }
+    Column(None, name) => {
+      let mut is_explicit_alias = false
+      for entry in aliases {
+        let (aname, _) = entry
+        if ascii_eq_ignore_case(aname, name) {
+          is_explicit_alias = true
+          break
+        }
+      }
+      if is_explicit_alias {
+        let mut i = 0
+        while i < out_names.length() {
+          if ascii_eq_ignore_case(out_names[i], name) {
+            let (_, col_coll) = out_meta[i]
+            let coll = match explicit_coll { Some(c) => c; None => col_coll }
+            return Ok((out_row[i], coll))
+          }
+          i = i + 1
+        }
+      }
+      match resolve_column_index(cols, None, name)? {
+        Some(cidx) => {
+          let coll = match explicit_coll { Some(c) => c; None => cols[cidx].collation }
+          return Ok((row.values[cidx], coll))
+        }
+        None => {
+          let mut i = 0
+          while i < out_names.length() {
+            if ascii_eq_ignore_case(out_names[i], name) {
+              let (_, col_coll) = out_meta[i]
+              let coll = match explicit_coll { Some(c) => c; None => col_coll }
+              return Ok((out_row[i], coll))
+            }
+            i = i + 1
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  let resolved_e = substitute_aliases(inner_e, cols, aliases)
+  let v = eval_expr_ctx(catalog, resolved_e, cols, row, grp_opt, params, ctx)?
+  let coll =
+  match explicit_coll {
+    Some(c) => c
+    None =>
+    match expr_collation(resolved_e, cols)? {
+      Some(c) => c
+      None => sqlite_verify_core::Collation::Binary
+    }
+  }
+  Ok((v, coll))
+}
+
+fn compare_order_keys(
+  a : Array[(Value, sqlite_verify_core::Collation)],
+  b : Array[(Value, sqlite_verify_core::Collation)],
+  order_by : Array[OrderByItem],
+) -> Int {
+  let n = order_by.length()
+  let mut i = 0
+  while i < n {
+    let (va, coll) = a[i]
+    let (vb, _) = b[i]
+    let item = order_by[i]
+    let a_null = va.is_null()
+    let b_null = vb.is_null()
+    if a_null && b_null {
+      i = i + 1
+      continue
+    }
+    if a_null || b_null {
+      let nulls_first =
+      match item.nulls {
+        Some(First) => true
+        Some(Last) => false
+        None => !item.desc
+      }
+      if a_null {
+        return if nulls_first { -1 } else { 1 }
+      } else {
+        return if nulls_first { 1 } else { -1 }
+      }
+    }
+    let mut ord = compare_values(va, vb, coll)
+    if item.desc {
+      ord = -ord
+    }
+    if ord != 0 {
+      return ord
+    }
+    i = i + 1
+  }
+  0
+}
+
+fn sort_projected_rows(
+  rows : Array[Array[Value]],
+  keys : Array[Array[(Value, sqlite_verify_core::Collation)]],
+  order_by : Array[OrderByItem],
+) -> Array[Array[Value]] {
+  let (out, _) = sort_projected_rows_with_subs(rows, [], keys, order_by)
+  out
+}
+
+fn sort_projected_rows_with_subs(
+  rows : Array[Array[Value]],
+  subs : Array[Array[Int]],
+  keys : Array[Array[(Value, sqlite_verify_core::Collation)]],
+  order_by : Array[OrderByItem],
+) -> (Array[Array[Value]], Array[Array[Int]]) {
+  let n = rows.length()
+  let indices : Array[Int] = []
+  let mut i = 0
+  while i < n {
+    indices.push(i)
+    i = i + 1
+  }
+  let sorted = merge_sort_indices(indices, keys, order_by)
+  let out : Array[Array[Value]] = []
+  let out_subs : Array[Array[Int]] = []
+  for idx in sorted {
+    out.push(rows[idx])
+    if idx < subs.length() {
+      out_subs.push(subs[idx])
+    }
+  }
+  (out, out_subs)
+}
+
+fn merge_sort_indices(
+  indices : Array[Int],
+  keys : Array[Array[(Value, sqlite_verify_core::Collation)]],
+  order_by : Array[OrderByItem],
+) -> Array[Int] {
+  let n = indices.length()
+  if n <= 1 {
+    return indices
+  }
+  let mid = n / 2
+  let left : Array[Int] = []
+  let right : Array[Int] = []
+  let mut i = 0
+  while i < mid {
+    left.push(indices[i])
+    i = i + 1
+  }
+  while i < n {
+    right.push(indices[i])
+    i = i + 1
+  }
+  let sl = merge_sort_indices(left, keys, order_by)
+  let sr = merge_sort_indices(right, keys, order_by)
+  let merged : Array[Int] = []
+  let mut li = 0
+  let mut ri = 0
+  while li < sl.length() && ri < sr.length() {
+    if compare_order_keys(keys[sl[li]], keys[sr[ri]], order_by) <= 0 {
+      merged.push(sl[li])
+      li = li + 1
+    } else {
+      merged.push(sr[ri])
+      ri = ri + 1
+    }
+  }
+  while li < sl.length() {
+    merged.push(sl[li])
+    li = li + 1
+  }
+  while ri < sr.length() {
+    merged.push(sr[ri])
+    ri = ri + 1
+  }
+  merged
+}
+
+fn collect_from_table_aliases(from_opt : Option[TableRef]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  match from_opt {
+    Some(tr) => collect_table_ref_aliases(tr, out)
+    None => ()
+  }
+  out
+}
+
+fn collect_table_ref_aliases(tr : TableRef, out : Array[(String, String)]) -> Unit {
+  match tr {
+    RefTable(_, name, alias_opt) => {
+      let al = match alias_opt { Some(a) => a; None => name }
+      out.push((al, name))
+    }
+    RefJoin(l, _, r, _) => {
+      collect_table_ref_aliases(l, out)
+      collect_table_ref_aliases(r, out)
+    }
+    _ => ()
+  }
+}
