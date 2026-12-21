@@ -251,6 +251,47 @@ def main():
         check_without_rowid(args.oracle, exe, directory)
         check_virtual_schema(args.oracle, exe, directory)
         check_cross_process_locking(args.oracle, exe, directory)
+        # 3-process cross-engine WAL TRUNCATE visibility:
+        # Pion A reads t (v=10) -> Pion B updates t,u=11 with wal_autocheckpoint=0 (leaves WAL uncheckpointed)
+        # -> external C SQLite 3.55.0 runs PRAGMA wal_checkpoint(TRUNCATE)
+        # -> Pion A must see 11|11 (never torn 10|11) and PRAGMA data_version must advance.
+        peer_db = str(directory / "wal-peer-truncate.db")
+        run(args.oracle, "-batch", "-bail", "-noheader", peer_db, stdin=(
+            "PRAGMA journal_mode=WAL; "
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); "
+            "CREATE TABLE u(id INTEGER PRIMARY KEY, v INT); "
+            "INSERT INTO t VALUES(1, 10); INSERT INTO u VALUES(1, 10); "
+            "PRAGMA wal_checkpoint(TRUNCATE);"
+        ))
+        ready_file = directory / "peer-ready"
+        release_file = directory / "peer-release"
+        peer_proc = subprocess.Popen(
+            [exe, "wal-peer-reader", peer_db, str(ready_file), str(release_file)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready_file.exists():
+                assert time.monotonic() < deadline, "wal-peer-reader did not become ready"
+                time.sleep(0.01)
+            run(exe, "exec-no-ckpt", peer_db,
+                "PRAGMA wal_autocheckpoint=0; BEGIN; UPDATE t SET v = 11 WHERE id = 1; UPDATE u SET v = 11 WHERE id = 1; COMMIT;")
+            run(args.oracle, "-batch", "-bail", "-noheader", peer_db, stdin="PRAGMA wal_checkpoint(TRUNCATE);")
+            release_file.write_text("go\n")
+            out, err = peer_proc.communicate(timeout=15)
+            assert peer_proc.returncode == 0, f"wal-peer-reader failed: {err}"
+            parts = out.strip().split("|")
+            assert len(parts) == 5, f"unexpected wal-peer-reader output: {out!r}"
+            v0, dv0, tv, uv, dv1 = [int(x) for x in parts]
+            assert v0 == 10 and tv == 11 and uv == 11 and dv1 > dv0, (
+                f"3-process WAL TRUNCATE visibility failed: {out!r}"
+            )
+            assert run(args.oracle, "-batch", "-bail", "-noheader", peer_db, stdin="PRAGMA integrity_check;") == "ok\n"
+            print(f"3-process WAL TRUNCATE visibility: Pion A saw {tv}|{uv} and data_version {dv0}->{dv1} after external C checkpoint", flush=True)
+        finally:
+            if peer_proc.poll() is None:
+                peer_proc.kill()
+                peer_proc.wait()
         # Online backup_from: WAL source -> destination verified by C SQLite 3.55.0
         bsrc = str(directory / "backup-src.db")
         bdst = str(directory / "backup-dst.db")
