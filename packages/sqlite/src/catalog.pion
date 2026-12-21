@@ -11,9 +11,93 @@ enum CatalogObject {
   Trigger(sqlite_sql::TriggerSchema)
 }
 
+enum FastPredicate {
+  Always
+  IsNull(Int, Bool)
+  CmpLit(Int, sqlite_sql::BinaryOp, sqlite_sql::Value, sqlite_verify_core::Collation)
+  And(FastPredicate, FastPredicate)
+  Fallback(sqlite_sql::Expr)
+}
+
 struct FastIndexPlan {
   col_slots : Array[Int]
   terms : Array[sqlite_storage::IndexTerm]
+  predicate : FastPredicate
+}
+
+fn compile_fast_predicate(table : sqlite_sql::TableSchema, expr : sqlite_sql::Expr) -> FastPredicate {
+  match expr {
+    IsNull(Column(None, name), negated) => {
+      if table.find_column(name) is Some(slot) {
+        if !(table.rowid_alias_col is Some(alias) && alias == slot) {
+          return FastPredicate::IsNull(slot, negated)
+        }
+      }
+      FastPredicate::Fallback(expr)
+    }
+    Binary(And, lhs, rhs) => {
+      let a = compile_fast_predicate(table, lhs)
+      let b = compile_fast_predicate(table, rhs)
+      if a is Fallback(_) || b is Fallback(_) { FastPredicate::Fallback(expr) }
+      else { FastPredicate::And(a, b) }
+    }
+    Binary(op, Column(None, name), rhs) => {
+      let cmp_op = match op {
+        Eq | Neq | Lt | Le | Gt | Ge => true
+        _ => false
+      }
+      if !cmp_op { return FastPredicate::Fallback(expr) }
+      guard table.find_column(name) is Some(slot) else { return FastPredicate::Fallback(expr) }
+      if table.rowid_alias_col is Some(alias) && alias == slot { return FastPredicate::Fallback(expr) }
+      let lit = match rhs {
+        IntLit(n) => Some(sqlite_sql::Value::Integer(n))
+        RealLit(r) => Some(sqlite_sql::Value::from_double(r))
+        StringLit(s) => Some(sqlite_sql::Value::Text(s))
+        _ => None
+      }
+      match lit {
+        Some(v) => {
+          let col = table.columns[slot]
+          let (_, coerced) = sqlite_sql::apply_comparison_affinities(sqlite_sql::Value::Null, col.affinity, v, sqlite_sql::Affinity::AffNone)
+          FastPredicate::CmpLit(slot, op, coerced, col.collation)
+        }
+        None => FastPredicate::Fallback(expr)
+      }
+    }
+    _ => FastPredicate::Fallback(expr)
+  }
+}
+
+fn eval_fast_predicate(pred : FastPredicate, values : Array[sqlite_sql::Value]) -> Option[Bool] {
+  match pred {
+    Always => Some(true)
+    IsNull(slot, negated) => {
+      let is_null = values[slot].is_null()
+      Some(if negated { !is_null } else { is_null })
+    }
+    CmpLit(slot, op, lit, coll) => {
+      let lhs = values[slot]
+      if lhs.is_null() { return Some(false) }
+      let cmp = sqlite_sql::compare_values(lhs, lit, coll)
+      Some(match op {
+        Eq => cmp == 0
+        Neq => cmp != 0
+        Lt => cmp < 0
+        Le => cmp <= 0
+        Gt => cmp > 0
+        Ge => cmp >= 0
+        _ => false
+      })
+    }
+    And(a, b) => {
+      match eval_fast_predicate(a, values) {
+        Some(false) => Some(false)
+        Some(true) => eval_fast_predicate(b, values)
+        None => None
+      }
+    }
+    Fallback(_) => None
+  }
 }
 
 struct StoredObject {
@@ -32,22 +116,38 @@ struct CatalogObjects {
 }
 
 fn build_fast_index_plan(table : sqlite_sql::TableSchema, index : sqlite_sql::IndexMeta) -> Option[FastIndexPlan] {
-  if table.without_rowid || index.where_clause is Some(_) { return None }
+  if table.without_rowid { return None }
   let col_slots : Array[Int] = []
   let terms : Array[sqlite_storage::IndexTerm] = []
   for col in index.columns {
-    guard col.expr is Column(None, name) else { return None }
+    let (name, expr_coll) = match col.expr {
+      Column(None, n) => (n, None)
+      Collate(Column(None, n), cn) => {
+        match sqlite_sql::parse_collation(cn) {
+          Ok(c) => (n, Some(c))
+          Err(_) => return None
+        }
+      }
+      _ => return None
+    }
     guard table.find_column(name) is Some(slot) else { return None }
     if table.rowid_alias_col is Some(alias) && alias == slot { return None }
     let collation = match col.collation {
       Some(c) => c
-      None => table.columns[slot].collation
+      None => match expr_coll {
+        Some(c) => c
+        None => table.columns[slot].collation
+      }
     }
     col_slots.push(slot)
     terms.push(sqlite_storage::IndexTerm::{ collation, descending: col.desc })
   }
   terms.push(sqlite_storage::IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false })
-  Some(FastIndexPlan::{ col_slots, terms })
+  let predicate = match index.where_clause {
+    Some(where_expr) => compile_fast_predicate(table, where_expr)
+    None => FastPredicate::Always
+  }
+  Some(FastIndexPlan::{ col_slots, terms, predicate })
 }
 
 fn CatalogObjects::new(entries : Array[StoredObject]) -> CatalogObjects {
@@ -179,6 +279,7 @@ pub struct StorageCatalog {
   priv mut max_page_count : Int64
   priv in_memory : Bool
   priv cache_clean_pages : Bool
+  priv mut cache_size : Int64
   priv mut writer : Writer
   priv mut committed : sqlite_storage::Pager
   priv mut snapshot : Option[sqlite_storage::WalSnapshot]
@@ -330,7 +431,7 @@ fn StorageCatalog::open(raw_storage : dyn sqlite_storage::WalStorage, codec : Op
   let extensions = sqlite_ext::ExtensionRegistry::new()
   extensions.register_builtins()
   let catalog = StorageCatalog::{
-    storage, cache_counter, commit_hook: None, codec, page_size, default_encoding: sqlite_verify_core::TextEnc::Utf8, max_page_count: 4294967294L, in_memory, cache_clean_pages, writer, committed: initial, snapshot: None,
+    storage, cache_counter, commit_hook: None, codec, page_size, default_encoding: sqlite_verify_core::TextEnc::Utf8, max_page_count: 4294967294L, in_memory, cache_clean_pages, cache_size: -2000L, writer, committed: initial, snapshot: None,
     txn: None, txn_header_only: false, objects: CatalogObjects::new([]), constraint_cache: sqlite_sql::ConstraintCache::new(), saved_objects: None, savepoints: [], explicit_tx: false,
     next_statement: 0, journal_mode: mode, synchronous: 2L, wal_autocheckpoint: 1000, foreign_keys: false,
     recursive_triggers: false, last_rowid: 0L, changed: 0L, changed_total: 0L,
@@ -372,7 +473,7 @@ fn StorageCatalog::refresh(self : StorageCatalog) -> Result[Unit, sqlite_sql::Sq
       self.committed = snap.pager()
     }
   }
-  if self.cache_clean_pages { self.committed.enable_btree_cache() }
+  if self.cache_clean_pages { self.committed.set_btree_cache_size(self.cache_size) }
   Ok(())
 }
 
@@ -408,7 +509,9 @@ fn StorageCatalog::refresh_file_view(self : StorageCatalog) -> Result[Unit, sqli
 fn StorageCatalog::open_file_writer(self : StorageCatalog) -> Result[Unit, sqlite_sql::SqlError] {
   if !(self.writer is Reader) { return Ok(()) }
   if self.journal_mode == "wal" {
-    self.writer = Wal(storage_result(sqlite_storage::WalWriter::open_with_codec(self.storage, self.page_size, self.codec, encoding=self.default_encoding))?)
+    let wal = storage_result(sqlite_storage::WalWriter::open_with_codec(self.storage, self.page_size, self.codec, encoding=self.default_encoding))?
+    wal.set_cache_size(self.cache_size)
+    self.writer = Wal(wal)
   } else {
     let disk = self.storage.writable()
     let storage = if self.journal_mode == "memory" { sqlite_storage::memory_journal(disk) } else { disk }
@@ -419,9 +522,32 @@ fn StorageCatalog::open_file_writer(self : StorageCatalog) -> Result[Unit, sqlit
   Ok(())
 }
 
+fn StorageCatalog::set_cache_size(self : StorageCatalog, cache_size : Int64) -> Unit {
+  self.cache_size = cache_size
+  if self.writer is Wal(wal) { wal.set_cache_size(cache_size) }
+  if self.cache_clean_pages {
+    self.committed.set_btree_cache_size(cache_size)
+    if self.txn is Some(txn) { txn.set_btree_cache_size(cache_size) }
+  }
+}
+
 fn StorageCatalog::clear_clean_page_cache(self : StorageCatalog) -> Unit {
   self.committed.clear_clean_page_cache()
   if self.txn is Some(txn) { txn.clear_clean_page_cache() }
+  if self.writer is Wal(wal) { wal.clear_page_cache() }
+}
+
+fn StorageCatalog::release_closed_resources(self : StorageCatalog) -> Unit {
+  self.clear_clean_page_cache()
+  self.objects = CatalogObjects::new([])
+  self.saved_objects = None
+  self.savepoints.truncate(0)
+  self.constraint_cache.clear()
+  self.virtual_tables.clear()
+  self.disk_virtual_tables.truncate(0)
+  self.virtual_undo.truncate(0)
+  self.commit_hook = None
+  self.writer = Reader
 }
 
 fn StorageCatalog::encoding_unfixed(self : StorageCatalog) -> Bool {
@@ -493,7 +619,7 @@ fn StorageCatalog::ensure_txn_internal(self : StorageCatalog, header_only : Bool
   })?
   txn.set_max_page_count(self.max_page_count)
   self.txn_header_only = header_only
-  if self.cache_clean_pages { txn.enable_btree_cache() }
+  if self.cache_clean_pages { txn.set_btree_cache_size(self.cache_size) }
   self.saved_objects = Some(self.objects)
   for i in 0..<self.savepoints.length() {
     let saved = self.savepoints[i]
