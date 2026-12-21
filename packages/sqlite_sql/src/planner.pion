@@ -122,6 +122,13 @@ fn expr_structurally_equal_for_table(
   }
 }
 
+fn not_null_operand(predicate : Expr) -> Option[Expr] {
+  match predicate {
+    IsNull(term, true) | Binary(IsNot, term, NullLit) => Some(term)
+    _ => None
+  }
+}
+
 fn partial_where_implied(
   partial_w : Expr,
   conjuncts : Array[Expr],
@@ -133,7 +140,10 @@ fn partial_where_implied(
   for req in reqs {
     let mut hit = false
     for c in conjuncts {
-      if expr_structurally_equal_for_table(req, c, alias, cols) {
+      if expr_structurally_equal_for_table(req, c, alias, cols) ||
+      (not_null_operand(req) is Some(term) && c is Binary(Eq, lhs, rhs) &&
+        (expr_structurally_equal_for_table(term, lhs, alias, cols) ||
+          expr_structurally_equal_for_table(term, rhs, alias, cols))) {
         hit = true
         break
       }
@@ -225,6 +235,119 @@ fn binop_to_index_pred(op : BinaryOp) -> sqlite_verify_core::IndexPredicate {
     Ge => sqlite_verify_core::IndexPredicate::IndexGe
     _ => sqlite_verify_core::IndexPredicate::IndexUnsupported
   }
+}
+
+/// Read a column of a materialized CTE without executing a second SELECT.
+fn in_cte_column(sub : SelectStmt, ctx : EvalCtx) -> Option[(CteTable, Int)] {
+  guard sub.from is Some(RefTable(None, name, alias)) &&
+  find_cte_in_list(ctx.ctes, name) is Some(cte) else { return None }
+  if sub.with_clause is Some(_) || sub.where_clause is Some(_) || sub.group_by.length() != 0 ||
+  sub.having is Some(_) || sub.windows.length() != 0 || sub.compound_terms.length() != 0 ||
+  sub.limit is Some(_) || sub.offset is Some(_) || sub.values_rows is Some(_) ||
+  sub.order_by.length() != 0 || sub.columns.length() != 1 { return None }
+  match sub.columns[0] {
+    Star => if cte.columns.length() == 1 { Some((cte, 0)) } else { None }
+    Expr(Column(qualifier, column), _, _) => {
+      if qualifier is Some(q) && !ascii_eq_ignore_case(q, alias.unwrap_or(name)) { return None }
+      if resolve_column_index(cte.columns, None, column) is Ok(Some(slot)) { Some((cte, slot)) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn distinct_index_keys(values : Array[Value], collation : sqlite_verify_core::Collation) -> Array[Value] {
+  if values.length() < 2 { return values }
+  if values.length() == 2 {
+    let order = compare_values(values[0], values[1], collation)
+    return if order < 0 { values } else if order == 0 { [values[0]] } else { [values[1], values[0]] }
+  }
+  let rows : Array[Int] = []
+  let keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+  for i, value in values {
+    rows.push(i)
+    keys.push([(value, collation)])
+  }
+  let distinct : Array[Value] = []
+  let order = [OrderByItem::{ expr: NullLit, desc: false, nulls: None }]
+  for i in merge_sort_indices(rows, keys, order) {
+    let value = values[i]
+    if distinct.length() == 0 || compare_values(distinct[distinct.length() - 1], value, collation) != 0 {
+      distinct.push(value)
+    }
+  }
+  distinct
+}
+
+/// An IN predicate supplies independent equality probes on the leading index
+/// column when the comparison preserves the stored key's affinity and collation.
+fn plan_index_in_access[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Option[(String, Array[Value])] {
+  guard where_clause is Some(predicate) else { return None }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(predicate, conjuncts)
+  for term in conjuncts {
+    let (column, rhs, rhs_affinity) =
+    match term {
+      InList(Column(qualifier, name), items, false) => {
+        let values : Array[Value] = []
+        let mut eligible = true
+        for item in items {
+          match item {
+            Param(_) | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | NullLit => ()
+            _ => { eligible = false; break }
+          }
+          guard eval_expr_ctx(catalog, item, [], EvalRow::empty(), None, params, ctx) is Ok(value) else {
+            eligible = false
+            break
+          }
+          values.push(value)
+        }
+        if !eligible { continue }
+        ((qualifier, name), values, AffNone)
+      }
+      InSubquery(Column(qualifier, name), sub, false) => {
+        guard in_cte_column(sub, ctx) is Some((cte, slot)) else { continue }
+        let values : Array[Value] = []
+        for row in cte.rows { values.push(row.values[slot]) }
+        ((qualifier, name), values, cte.columns[slot].affinity)
+      }
+      _ => continue
+    }
+    let (qualifier, name) = column
+    guard resolve_column_index(cols, qualifier, name) is Ok(Some(slot)) else { continue }
+    let col = cols[slot]
+    if (rhs_affinity.is_numeric() && !col.affinity.is_numeric()) ||
+    (rhs_affinity is AffText && col.affinity is AffNone) { continue }
+    let keys : Array[Value] = []
+    let mut eligible = true
+    for value in rhs {
+      if value.is_null() { continue }
+      let compared = apply_comparison_affinities(Null, col.affinity, value, rhs_affinity).1
+      if !index_seek_preserves_value(compared, col.affinity, col.collation) {
+        eligible = false
+        break
+      }
+      keys.push(compared)
+    }
+    if !eligible { continue }
+    for index in catalog.list_indexes(schema.name) {
+      if index.columns.length() == 0 { continue }
+      let leading = index.columns[0]
+      if !expr_matches_index_col(Column(qualifier, name), leading.expr, alias) { continue }
+      let collation = leading.collation.unwrap_or(expr_collation(leading.expr, cols).unwrap_or(None).unwrap_or(col.collation))
+      if !collations_equal(collation, col.collation) { continue }
+      if index.where_clause is Some(partial) && !partial_where_implied(partial, conjuncts, alias, cols) { continue }
+      return Some((index.name, distinct_index_keys(keys, collation)))
+    }
+  }
+  None
 }
 
 ///| Plans the best secondary index access for a single table using
