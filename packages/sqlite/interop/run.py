@@ -163,7 +163,18 @@ def main():
             "PRAGMA auto_vacuum = FULL; CREATE TABLE t(x); INSERT INTO t VALUES(1),(2);"
         ))
         assert run(exe, "veto-autovac", avdb) == "19|1|1\n"
-        assert run(exe, "test-autovac-leak", avdb) == "1|1|1\n"
+        # A change of auto_vacuum in a transaction or savepoint that rolls back leaves the file's mode as it was, and
+        # the CREATE TABLEs after it succeed (0|0), as SQLite 3.55.0 does on a file made the same way.
+        leak_c = str(directory / "autovac-leak-c.db")
+        run(args.oracle, "-batch", "-bail", "-noheader", leak_c, stdin=(
+            "PRAGMA auto_vacuum = FULL; CREATE TABLE t(x); INSERT INTO t VALUES(1),(2);"
+        ))
+        assert run(args.oracle, "-batch", "-bail", "-noheader", leak_c, stdin=(
+            "BEGIN; PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE u(x); ROLLBACK;"
+            "SAVEPOINT sp1; PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE u2(x); ROLLBACK TO sp1; RELEASE sp1;"
+            "PRAGMA auto_vacuum;"
+        )) == "1\n"
+        assert run(exe, "test-autovac-leak", avdb) == "0|0|1\n"
         assert run(args.oracle, "-batch", "-bail", "-noheader", avdb, stdin=(
             "PRAGMA integrity_check; PRAGMA auto_vacuum;"
         )) == "ok\n1\n"
