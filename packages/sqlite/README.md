@@ -76,12 +76,12 @@ dropping ordinary tables by name) while keeping ordinary tables available for
 reads and writes. A persisted trigger that references an external C virtual
 table needs that table registered again after reopen.
 JSON operators `->` and `->>` and the `json_group_array` / `json_group_object`
-(plus `jsonb_group_*`) aggregates are supported. `PRAGMA auto_vacuum` always
-reports the on-disk database header state (`0` for empty or `NONE` databases);
-switching `FULL (1)` <-> `INCREMENTAL (2)` updates header offset 64 inside a
-write transaction, while `PRAGMA incremental_vacuum` returns an error when
-`auto_vacuum=2` has non-empty freelist pages because pointer-map page
-relocation is unsupported. `Db::backup_from` takes an in-process snapshot of the source database
+(plus `jsonb_group_*`) aggregates are supported. `PRAGMA auto_vacuum` supports
+`NONE (0)`, `FULL (1)`, and `INCREMENTAL (2)` with SQLite 3.55.0 pointer-map
+(`ptrmap`) pages, automatic shrink on commit in `FULL` mode, stepwise physical
+shrink via `PRAGMA incremental_vacuum(N)` in DELETE and WAL modes, and full
+database rebuilds via `VACUUM` (including switching between `NONE` and
+`FULL`/`INCREMENTAL`). `Db::backup_from` takes an in-process snapshot of the source database
 (allowing committed and read-only transaction sources while rejecting sources
 with uncommitted write transactions) and conservatively returns
 `SQLITE_READONLY` when overwriting a non-empty destination with a different

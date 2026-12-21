@@ -1,0 +1,526 @@
+import "fs"
+
+fn run_c_sqlite_sql(world : World, db_path : String, sql : String, expected : String) -> Unit {
+  let oracle = match env_get(world, "SQLITE_STORAGE_ORACLE") {
+    Some(cli) => cli
+    None => ""
+  }
+  let driver =
+  #|import os, sqlite3, subprocess, sys
+  #|db_path, sql, expected, oracle = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+  #|if oracle:
+  #|    out = subprocess.check_output([oracle, db_path, sql], text=True)
+  #|else:
+  #|    db = sqlite3.connect(db_path)
+  #|    lines = []
+  #|    for stmt in [s.strip() for s in sql.split(";") if s.strip()]:
+  #|        cur = db.execute(stmt)
+  #|        if cur.description is not None:
+  #|            for row in cur.fetchall():
+  #|                lines.append("|".join("" if v is None else str(v) for v in row))
+  #|    db.commit()
+  #|    db.close()
+  #|    out = "".join(line + "\n" for line in lines)
+  #|if expected and out.strip() != expected.strip():
+  #|    raise RuntimeError(f"expected {expected!r}, got {out!r}")
+  if proc_exec(world, ["python3", "-c", driver, db_path, sql, expected, oracle]) != 0 {
+    panic("C SQLite oracle check failed for: " + db_path)
+  }
+}
+
+fn make_av_text(seed : Int, len : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < len {
+    sb.write_byte((65 + ((seed * 7 + i) % 26)).to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "auto_vacuum INCREMENTAL and FULL physical shrink with C SQLite integrity_check in DELETE and WAL" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-av-") is Ok(dir) else { panic("temp dir") }
+
+  // 1. Pion creates INCREMENTAL DB (page_size=512 to cross multiple ptrmap pages),
+  //    inserts multi-level B-tree + overflow + secondary index, drops table (root relocation),
+  //    and shrinks step-by-step via PRAGMA incremental_vacuum(N).
+  let inc_path = dir + "/inc.db"
+  let db = must_db(Db::open(world, inc_path))
+  must_db(db.exec("PRAGMA page_size = 512"))
+  must_db(db.exec("PRAGMA auto_vacuum = INCREMENTAL"))
+  guard query_int(db, "PRAGMA auto_vacuum") == 2L else { panic("expected auto_vacuum=2") }
+  must_db(db.close())
+
+  // Reopen empty INCREMENTAL DB and verify persistence of header mode.
+  let db = must_db(Db::open(world, inc_path))
+  guard query_int(db, "PRAGMA auto_vacuum") == 2L else { panic("reopen empty auto_vacuum=2") }
+  must_db(db.exec("CREATE TABLE a(id INTEGER PRIMARY KEY, k TEXT, body TEXT)"))
+  must_db(db.exec("CREATE INDEX idx_a_k ON a(k)"))
+  must_db(db.exec("CREATE TABLE b(id INTEGER PRIMARY KEY, tag TEXT, payload TEXT)"))
+  must_db(db.exec("CREATE INDEX idx_b_tag ON b(tag)"))
+  must_db(db.exec("BEGIN"))
+  let ins_a = must_db(db.prepare("INSERT INTO a VALUES (?1, ?2, ?3)"))
+  let ins_b = must_db(db.prepare("INSERT INTO b VALUES (?1, ?2, ?3)"))
+  for i in 1..<61 {
+    must_db(ins_a.bind_int64(1, i.to_int64()))
+    must_db(ins_a.bind_text(2, "ka-" + i.to_string()))
+    must_db(ins_a.bind_text(3, make_av_text(i, 1400)))
+    guard must_db(ins_a.step()) is Done else { panic("ins_a") }
+    must_db(ins_a.reset())
+    must_db(ins_b.bind_int64(1, i.to_int64()))
+    must_db(ins_b.bind_text(2, "kb-" + i.to_string()))
+    must_db(ins_b.bind_text(3, make_av_text(i + 100, 1400)))
+    guard must_db(ins_b.step()) is Done else { panic("ins_b") }
+    must_db(ins_b.reset())
+  }
+  must_db(ins_a.finalize())
+  must_db(ins_b.finalize())
+  must_db(db.exec("COMMIT"))
+
+  let pages_peak = query_int(db, "PRAGMA page_count")
+  guard pages_peak > 250L else { panic("expected > 250 pages") }
+
+  // Drop table `a` (forces rootpage relocation of `b` / `idx_b_tag`) and delete most of `b`.
+  must_db(db.exec("DROP TABLE a"))
+  must_db(db.exec("DELETE FROM b WHERE id > 10"))
+  let fl_start = query_int(db, "PRAGMA freelist_count")
+  guard fl_start > 150L else { panic("expected > 150 freelist pages") }
+
+  // Stepwise PRAGMA incremental_vacuum(15)
+  must_db(db.exec("PRAGMA incremental_vacuum(15)"))
+  let fl_step1 = query_int(db, "PRAGMA freelist_count")
+  let pages_step1 = query_int(db, "PRAGMA page_count")
+  guard fl_step1 == fl_start - 15L && pages_step1 < pages_peak else { panic("step 1 shrink mismatch") }
+
+  // Transaction rollback of incremental_vacuum preserves page_count and freelist_count.
+  must_db(db.exec("BEGIN"))
+  must_db(db.exec("PRAGMA incremental_vacuum(20)"))
+  guard query_int(db, "PRAGMA freelist_count") == fl_step1 - 20L else { panic("in-tx shrink") }
+  must_db(db.exec("ROLLBACK"))
+  guard query_int(db, "PRAGMA freelist_count") == fl_step1 && query_int(db, "PRAGMA page_count") == pages_step1 else {
+    panic("rollback must restore freelist and page_count")
+  }
+
+  // Reclaim all remaining freelist pages.
+  must_db(db.exec("PRAGMA incremental_vacuum"))
+  let fl_end = query_int(db, "PRAGMA freelist_count")
+  let pages_end = query_int(db, "PRAGMA page_count")
+  guard fl_end == 0L && pages_end < 70L else { panic("expected complete shrink") }
+  guard query_int(db, "SELECT count(*) FROM b") == 10L else { panic("b row count") }
+  must_db(db.close())
+
+  run_c_sqlite_sql(world, inc_path,
+    "PRAGMA integrity_check; PRAGMA auto_vacuum; PRAGMA freelist_count; SELECT count(*), sum(length(payload)) FROM b;",
+    "ok\n2\n0\n10|14000")
+
+  // 2. FULL auto_vacuum in WAL mode: automatic shrink on commit + physical main file truncation after checkpoint.
+  let wal_path = dir + "/full_wal.db"
+  let wdb = must_db(Db::open(world, wal_path))
+  must_db(wdb.exec("PRAGMA auto_vacuum = FULL"))
+  must_db(wdb.exec("PRAGMA journal_mode = WAL"))
+  must_db(wdb.close())
+
+  let wdb = must_db(Db::open(world, wal_path))
+  guard query_int(wdb, "PRAGMA auto_vacuum") == 1L else { panic("wal reopen auto_vacuum=1") }
+  guard query_text(wdb, "PRAGMA journal_mode") == "wal" else { panic("wal reopen journal_mode") }
+  must_db(wdb.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT)"))
+  must_db(wdb.exec("BEGIN"))
+  let ins_w = must_db(wdb.prepare("INSERT INTO items VALUES (?1, ?2)"))
+  for i in 1..<81 {
+    must_db(ins_w.bind_int64(1, i.to_int64()))
+    must_db(ins_w.bind_text(2, make_av_text(i, 5000)))
+    guard must_db(ins_w.step()) is Done else { panic("ins_w") }
+    must_db(ins_w.reset())
+  }
+  must_db(ins_w.finalize())
+  must_db(wdb.exec("COMMIT"))
+  let _ = must_db(wdb.wal_checkpoint(CKPT_TRUNCATE))
+  let wal_pages_peak = query_int(wdb, "PRAGMA page_count")
+  guard wal_pages_peak > 90L else { panic("expected > 90 wal pages") }
+
+  must_db(wdb.exec("DELETE FROM items WHERE id > 5"))
+  guard query_int(wdb, "PRAGMA freelist_count") == 0L else { panic("FULL auto_vacuum leaves 0 freelist") }
+  let wal_pages_after = query_int(wdb, "PRAGMA page_count")
+  guard wal_pages_after < 20L else { panic("FULL auto_vacuum should shrink page_count") }
+  let _ = must_db(wdb.wal_checkpoint(CKPT_TRUNCATE))
+  must_db(wdb.close())
+
+  guard fs::read_file(world, wal_path) is Ok(wal_main_bytes) else { panic("read wal main") }
+  guard wal_main_bytes.length().to_int64() == wal_pages_after * 4096L else {
+    panic("main file must physically truncate after WAL checkpoint")
+  }
+  run_c_sqlite_sql(world, wal_path,
+    "PRAGMA integrity_check; PRAGMA auto_vacuum; PRAGMA freelist_count; SELECT count(*), sum(length(v)) FROM items;",
+    "ok\n1\n0\n5|25000")
+}
+
+test "bidirectional C SQLite -> Pion -> C SQLite auto_vacuum and VACUUM mode conversion" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-av-bi-") is Ok(dir) else { panic("temp dir") }
+
+  // 1. C SQLite creates INCREMENTAL DB (DELETE mode) -> Pion mutates & incremental_vacuums -> C SQLite verifies.
+  let bi_path = dir + "/from_c.db"
+  run_c_sqlite_sql(world, bi_path,
+    "PRAGMA page_size = 1024; PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE t1(id INTEGER PRIMARY KEY, k TEXT, b BLOB); CREATE INDEX ix1 ON t1(k); CREATE TABLE t2(id INTEGER PRIMARY KEY, b BLOB); WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM c WHERE n<60) INSERT INTO t1 SELECT n, printf('k%03d', n), zeroblob(2200) FROM c; WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM c WHERE n<40) INSERT INTO t2 SELECT n, zeroblob(2200) FROM c;",
+    "")
+
+  let db = must_db(Db::open(world, bi_path))
+  guard query_int(db, "PRAGMA auto_vacuum") == 2L else { panic("from_c auto_vacuum=2") }
+  let before_pages = query_int(db, "PRAGMA page_count")
+  must_db(db.exec("DELETE FROM t1 WHERE id > 10"))
+  must_db(db.exec("DROP TABLE t2"))
+  must_db(db.exec("INSERT INTO t1 VALUES (100, 'k100', 'pion-added')"))
+  let fl_mid = query_int(db, "PRAGMA freelist_count")
+  guard fl_mid > 100L else { panic("from_c freelist") }
+  must_db(db.exec("PRAGMA incremental_vacuum(25)"))
+  guard query_int(db, "PRAGMA freelist_count") == fl_mid - 25L else { panic("from_c partial shrink") }
+  must_db(db.exec("PRAGMA incremental_vacuum(0)"))
+  let after_pages = query_int(db, "PRAGMA page_count")
+  guard query_int(db, "PRAGMA freelist_count") == 0L && after_pages < before_pages / 3L else {
+    panic("from_c full shrink")
+  }
+  must_db(db.close())
+
+  run_c_sqlite_sql(world, bi_path,
+    "PRAGMA integrity_check; PRAGMA auto_vacuum; PRAGMA freelist_count; SELECT count(*) FROM t1; SELECT b FROM t1 WHERE id=100;",
+    "ok\n2\n0\n11\npion-added")
+
+  // 2. C SQLite creates INCREMENTAL DB in WAL mode -> Pion mutates & incremental_vacuums + checkpoint -> C SQLite verifies.
+  let bi_wal_path = dir + "/from_c_wal.db"
+  run_c_sqlite_sql(world, bi_wal_path,
+    "PRAGMA page_size = 1024; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; CREATE TABLE w(id INTEGER PRIMARY KEY, b BLOB); WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM c WHERE n<50) INSERT INTO w SELECT n, zeroblob(2200) FROM c;",
+    "wal")
+
+  let wdb = must_db(Db::open(world, bi_wal_path))
+  guard query_int(wdb, "PRAGMA auto_vacuum") == 2L else { panic("from_c_wal auto_vacuum=2") }
+  let w_before = query_int(wdb, "PRAGMA page_count")
+  must_db(wdb.exec("DELETE FROM w WHERE id > 5"))
+  must_db(wdb.exec("PRAGMA incremental_vacuum"))
+  let w_after = query_int(wdb, "PRAGMA page_count")
+  guard query_int(wdb, "PRAGMA freelist_count") == 0L && w_after < w_before / 3L else {
+    panic("from_c_wal shrink")
+  }
+  let _ = must_db(wdb.wal_checkpoint(CKPT_TRUNCATE))
+  must_db(wdb.close())
+
+  run_c_sqlite_sql(world, bi_wal_path,
+    "PRAGMA integrity_check; PRAGMA auto_vacuum; PRAGMA freelist_count; SELECT count(*) FROM w;",
+    "ok\n2\n0\n5")
+
+  // 3. Existing NONE(0) DB -> PRAGMA auto_vacuum = INCREMENTAL; VACUUM; -> FULL -> NONE; VACUUM;
+  let vac_path = dir + "/vac_switch.db"
+  let vdb = must_db(Db::open(world, vac_path))
+  must_db(vdb.exec("PRAGMA user_version = 77"))
+  must_db(vdb.exec("PRAGMA application_id = 12345"))
+  must_db(vdb.exec("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID"))
+  must_db(vdb.exec("CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT, body TEXT)"))
+  must_db(vdb.exec("CREATE INDEX idx_docs_title ON docs(title)"))
+  must_db(vdb.exec("CREATE VIEW v_docs AS SELECT id, title FROM docs"))
+  must_db(vdb.exec("INSERT INTO kv VALUES ('a', 'alpha'), ('b', 'beta')"))
+  must_db(vdb.exec("BEGIN"))
+  let ins_d = must_db(vdb.prepare("INSERT INTO docs VALUES (?1, ?2, ?3)"))
+  for i in 1..<41 {
+    must_db(ins_d.bind_int64(1, i.to_int64()))
+    must_db(ins_d.bind_text(2, "doc-" + i.to_string()))
+    must_db(ins_d.bind_text(3, make_av_text(i, 3000)))
+    guard must_db(ins_d.step()) is Done else { panic("ins_d") }
+    must_db(ins_d.reset())
+  }
+  must_db(ins_d.finalize())
+  must_db(vdb.exec("COMMIT"))
+  must_db(vdb.exec("DELETE FROM docs WHERE id > 5"))
+  guard query_int(vdb, "PRAGMA freelist_count") > 10L else { panic("expected freelist before VACUUM") }
+  guard query_int(vdb, "PRAGMA auto_vacuum") == 0L else { panic("initial auto_vacuum=0") }
+
+  // Set INCREMENTAL -> stays 0 until VACUUM.
+  must_db(vdb.exec("PRAGMA auto_vacuum = INCREMENTAL"))
+  guard query_int(vdb, "PRAGMA auto_vacuum") == 0L else { panic("pending auto_vacuum stays 0 before VACUUM") }
+  must_db(vdb.exec("VACUUM"))
+  guard query_int(vdb, "PRAGMA auto_vacuum") == 2L else { panic("after VACUUM auto_vacuum=2") }
+  guard query_int(vdb, "PRAGMA freelist_count") == 0L else { panic("after VACUUM freelist=0") }
+  guard query_int(vdb, "PRAGMA user_version") == 77L else { panic("user_version preserved") }
+  guard query_int(vdb, "PRAGMA application_id") == 12345L else { panic("application_id preserved") }
+  guard query_int(vdb, "SELECT count(*) FROM docs") == 5L else { panic("docs count") }
+  guard query_int(vdb, "SELECT count(*) FROM kv") == 2L else { panic("kv count") }
+  must_db(vdb.close())
+
+  run_c_sqlite_sql(world, vac_path,
+    "PRAGMA integrity_check; PRAGMA auto_vacuum; PRAGMA freelist_count; PRAGMA user_version; PRAGMA application_id; SELECT count(*) FROM v_docs; SELECT v FROM kv WHERE k='b';",
+    "ok\n2\n0\n77\n12345\n5\nbeta")
+
+  // Live switch INCREMENTAL -> FULL, then switch FULL -> NONE via VACUUM.
+  let vdb2 = must_db(Db::open(world, vac_path))
+  must_db(vdb2.exec("PRAGMA auto_vacuum = FULL"))
+  guard query_int(vdb2, "PRAGMA auto_vacuum") == 1L else { panic("live switch to FULL") }
+  must_db(vdb2.exec("PRAGMA auto_vacuum = NONE"))
+  guard query_int(vdb2, "PRAGMA auto_vacuum") == 1L else { panic("pending NONE stays 1 before VACUUM") }
+  must_db(vdb2.exec("VACUUM"))
+  guard query_int(vdb2, "PRAGMA auto_vacuum") == 0L else { panic("after VACUUM auto_vacuum=0") }
+  guard query_int(vdb2, "PRAGMA freelist_count") == 0L else { panic("after VACUUM->NONE freelist=0") }
+  must_db(vdb2.close())
+
+  run_c_sqlite_sql(world, vac_path,
+    "PRAGMA integrity_check; PRAGMA auto_vacuum; SELECT count(*) FROM docs;",
+    "ok\n0\n5")
+}
+
+test "auto_vacuum review edge cases: stepwise incremental_vacuum, RETURNING, VACUUM guards, mode semantics, UTF-16" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-av-edge-") is Ok(dir) else { panic("temp dir") }
+
+  // 1. Stepwise Stmt::step() on PRAGMA incremental_vacuum(N) + no premature commit while RETURNING is paused.
+  let step_path = dir + "/stepwise.db"
+  let db = must_db(Db::open(world, step_path))
+  must_db(db.exec("PRAGMA page_size = 512; PRAGMA auto_vacuum = INCREMENTAL"))
+  must_db(db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, b TEXT)"))
+  must_db(db.exec("BEGIN"))
+  let ins = must_db(db.prepare("INSERT INTO t VALUES (?1, ?2)"))
+  for i in 1..<21 {
+    must_db(ins.bind_int64(1, i.to_int64()))
+    must_db(ins.bind_text(2, make_av_text(i, 1200)))
+    guard must_db(ins.step()) is Done else { panic("ins") }
+    must_db(ins.reset())
+  }
+  must_db(ins.finalize())
+  must_db(db.exec("COMMIT"))
+  must_db(db.exec("DELETE FROM t WHERE id > 5"))
+  let fl0 = query_int(db, "PRAGMA freelist_count")
+  guard fl0 >= 20L else { panic("expected >= 20 freelist") }
+
+  // Prepare PRAGMA incremental_vacuum(3): step twice -> Row (0 columns), then reset preserves 2 reclaimed pages.
+  let iv = must_db(db.prepare("PRAGMA incremental_vacuum(3)"))
+  guard must_db(iv.column_count()) == 0 else { panic("incremental_vacuum has 0 columns") }
+  guard must_db(iv.step()) is Row else { panic("iv step 1 must return Row") }
+  guard query_int(db, "PRAGMA freelist_count") == fl0 - 1L else { panic("iv step 1 reclaims 1 page") }
+  guard must_db(iv.step()) is Row else { panic("iv step 2 must return Row") }
+  guard query_int(db, "PRAGMA freelist_count") == fl0 - 2L else { panic("iv step 2 reclaims 2nd page") }
+  must_db(iv.reset())
+  guard query_int(db, "PRAGMA freelist_count") == fl0 - 2L else { panic("reset preserves 2 reclaimed pages") }
+  // Run to completion: 3 Rows then Done.
+  guard must_db(iv.step()) is Row && must_db(iv.step()) is Row && must_db(iv.step()) is Row && must_db(iv.step()) is Done else {
+    panic("iv(3) must return 3 Rows then Done")
+  }
+  must_db(iv.finalize())
+  guard query_int(db, "PRAGMA freelist_count") == fl0 - 5L else { panic("total 5 reclaimed") }
+
+  // Paused INSERT ... RETURNING must NOT be prematurely committed by PRAGMA incremental_vacuum(2) or PRAGMA auto_vacuum = 1.
+  let observer = must_db(Db::open_with_flags(world, step_path, OPEN_READONLY))
+  let ret = must_db(db.prepare("INSERT INTO t VALUES (101, 'r1'), (102, 'r2') RETURNING id"))
+  guard must_db(ret.step()) is Row && must_db(ret.column_int64(0)) == 101L else { panic("returning row 1") }
+  must_db(db.exec("PRAGMA incremental_vacuum(2)"))
+  must_db(db.exec("PRAGMA auto_vacuum = 1"))
+  // Observer must NOT see row 101/102 yet (autocommit txn still open while RETURNING is active).
+  guard query_int(observer, "SELECT count(*) FROM t WHERE id >= 100") == 0L else {
+    panic("PRAGMA must not prematurely commit active RETURNING")
+  }
+  // VACUUM while RETURNING is active must fail with SQLITE_ERROR (1).
+  guard db.exec("VACUUM") is Err(ve1) && ve1.code == SQLITE_ERROR else {
+    panic("VACUUM with active RETURNING must fail with SQLITE_ERROR")
+  }
+  guard must_db(ret.step()) is Row && must_db(ret.column_int64(0)) == 102L else { panic("returning row 2") }
+  guard must_db(ret.step()) is Done else { panic("returning done") }
+  must_db(ret.finalize())
+  guard query_int(observer, "SELECT count(*) FROM t WHERE id >= 100") == 2L else {
+    panic("observer sees committed rows after RETURNING finishes")
+  }
+
+  // VACUUM while SELECT is active must fail with SQLITE_ERROR (1).
+  let sel = must_db(db.prepare("SELECT id FROM t ORDER BY id"))
+  guard must_db(sel.step()) is Row else { panic("sel row") }
+  guard db.exec("VACUUM") is Err(ve2) && ve2.code == SQLITE_ERROR else {
+    panic("VACUUM with active SELECT must fail with SQLITE_ERROR")
+  }
+  must_db(sel.finalize())
+  must_db(observer.close())
+  must_db(db.close())
+
+  // 2. VACUUM temp must NOT rewrite main.
+  let temp_path = dir + "/vac_temp.db"
+  let tdb = must_db(Db::open(world, temp_path))
+  must_db(tdb.exec("CREATE TABLE m(id INTEGER PRIMARY KEY, x TEXT); INSERT INTO m VALUES (1, 'a'); CREATE TABLE d(x); DROP TABLE d;"))
+  let fl_main = query_int(tdb, "PRAGMA freelist_count")
+  let sv_main = query_int(tdb, "PRAGMA schema_version")
+  must_db(tdb.exec("PRAGMA auto_vacuum = INCREMENTAL"))
+  must_db(tdb.exec("VACUUM temp"))
+  guard query_int(tdb, "PRAGMA auto_vacuum") == 0L && query_int(tdb, "PRAGMA freelist_count") == fl_main && query_int(tdb, "PRAGMA schema_version") == sv_main else {
+    panic("VACUUM temp must not mutate main")
+  }
+  must_db(tdb.close())
+
+  // 3. Mode switching semantics aligned with C SQLite 3.55.0:
+  //    a) user_version=42 initializes page 1 -> auto_vacuum=1 stays 0
+  let m1 = must_db(Db::open_in_memory())
+  must_db(m1.exec("PRAGMA user_version = 42"))
+  guard query_int(m1, "PRAGMA page_count") == 1L else { panic("user_version creates page 1") }
+  must_db(m1.exec("PRAGMA auto_vacuum = 1"))
+  guard query_int(m1, "PRAGMA auto_vacuum") == 0L else { panic("1-page db keeps auto_vacuum=0") }
+  must_db(m1.close())
+
+  //    b) 0-page db: set 2, 1, 0 -> stays 1; set 2, 0, CREATE TABLE -> stays 2
+  let m2 = must_db(Db::open_in_memory())
+  must_db(m2.exec("PRAGMA auto_vacuum = 2; PRAGMA auto_vacuum = 1; PRAGMA auto_vacuum = 0"))
+  guard query_int(m2, "PRAGMA auto_vacuum") == 1L else { panic("2,1,0 stays 1") }
+  must_db(m2.close())
+  let m3 = must_db(Db::open_in_memory())
+  must_db(m3.exec("PRAGMA auto_vacuum = 2; PRAGMA auto_vacuum = 0; CREATE TABLE t(x)"))
+  guard query_int(m3, "PRAGMA auto_vacuum") == 2L else { panic("2,0,create stays 2") }
+  must_db(m3.close())
+
+  //    c) 0-page db VACUUM creates 1-page db with schema_version=1
+  let m4 = must_db(Db::open_in_memory())
+  must_db(m4.exec("VACUUM"))
+  guard query_int(m4, "PRAGMA page_count") == 1L && query_int(m4, "PRAGMA schema_version") == 1L && query_int(m4, "PRAGMA auto_vacuum") == 0L else {
+    panic("empty VACUUM must produce 1 page with schema_version=1")
+  }
+  must_db(m4.close())
+
+  //    d) BEGIN; PRAGMA auto_vacuum=2; ROLLBACK; VACUUM; -> 2, and reverse FULL -> 0; commit_hook suppressed during VACUUM
+  let m5 = must_db(Db::open_in_memory())
+  let mut hook_calls = 0
+  m5.set_commit_hook(Some(fn() { hook_calls = hook_calls + 1; false }))
+  must_db(m5.exec("CREATE TABLE t(x); INSERT INTO t VALUES (1)"))
+  let calls_before_vac = hook_calls
+  must_db(m5.exec("BEGIN; PRAGMA auto_vacuum = 2; ROLLBACK"))
+  guard query_int(m5, "PRAGMA auto_vacuum") == 0L else { panic("before VACUUM still 0") }
+  must_db(m5.exec("VACUUM"))
+  guard query_int(m5, "PRAGMA auto_vacuum") == 2L else { panic("ROLLBACK preserves pending auto_vacuum=2 for VACUUM") }
+  guard hook_calls == calls_before_vac else { panic("VACUUM must not invoke user commit_hook") }
+  must_db(m5.exec("PRAGMA auto_vacuum = 1; BEGIN; PRAGMA auto_vacuum = 0; ROLLBACK; VACUUM"))
+  guard query_int(m5, "PRAGMA auto_vacuum") == 0L else { panic("reverse ROLLBACK preserves pending auto_vacuum=0 for VACUUM") }
+  guard hook_calls == calls_before_vac + 1 else { panic("only live 2->1 triggered commit_hook, not VACUUM") }
+  must_db(m5.close())
+
+  //    e) Readonly INCREMENTAL db repeating PRAGMA auto_vacuum=2 returns SQLITE_READONLY (8)
+  let ro_path = dir + "/ro_inc.db"
+  let rw = must_db(Db::open(world, ro_path))
+  must_db(rw.exec("PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE t(x)"))
+  must_db(rw.close())
+  let ro = must_db(Db::open_with_flags(world, ro_path, OPEN_READONLY))
+  guard ro.exec("PRAGMA auto_vacuum = 2") is Err(re) && re.code == SQLITE_READONLY else {
+    panic("readonly INCREMENTAL db setting auto_vacuum=2 must return SQLITE_READONLY")
+  }
+  must_db(ro.close())
+
+  // 4. UTF-16LE and UTF-16BE databases: PRAGMA auto_vacuum=2; VACUUM; + C SQLite integrity_check.
+  for enc in [("UTF-16le", "utf16le.db"), ("UTF-16be", "utf16be.db")] {
+    let (encoding, fname) = enc
+    let upath = dir + "/" + fname
+    run_c_sqlite_sql(world, upath,
+      "PRAGMA encoding = '" + encoding + "'; CREATE TABLE u(id INTEGER PRIMARY KEY, k TEXT, v TEXT); CREATE INDEX iu ON u(k); INSERT INTO u VALUES (1, 'alpha', 'hello-雪'), (2, 'beta', 'world-🌌');",
+      "")
+    let udb = must_db(Db::open(world, upath))
+    must_db(udb.exec("PRAGMA auto_vacuum = 2; VACUUM"))
+    guard query_int(udb, "PRAGMA auto_vacuum") == 2L else { panic("utf16 auto_vacuum=2") }
+    guard query_int(udb, "SELECT count(*) FROM u") == 2L else { panic("utf16 count") }
+    must_db(udb.close())
+    run_c_sqlite_sql(world, upath,
+      "PRAGMA integrity_check; PRAGMA encoding; PRAGMA auto_vacuum; SELECT k, v FROM u ORDER BY id;",
+      "ok\n" + encoding + "\n2\nalpha|hello-雪\nbeta|world-🌌")
+  }
+
+  // 5. Active statement checks for VACUUM / VACUUM main vs VACUUM temp:
+  //    - SELECT 1 and PRAGMA page_count paused at Row block VACUUM / VACUUM main (SQLITE_ERROR).
+  //    - SELECT x FROM t paused at Row blocks VACUUM / VACUUM main, but allows VACUUM temp.
+  let act_path = dir + "/vac_active.db"
+  let adb = must_db(Db::open(world, act_path))
+  must_db(adb.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES (1), (2);"))
+
+  let const_sel = must_db(adb.prepare("SELECT 1"))
+  guard must_db(const_sel.step()) is Row else { panic("SELECT 1 must yield row") }
+  guard adb.exec("VACUUM") is Err(ce1) && ce1.code == SQLITE_ERROR else {
+    panic("SELECT 1 at Row must block VACUUM")
+  }
+  guard adb.exec("VACUUM main") is Err(ce2) && ce2.code == SQLITE_ERROR else {
+    panic("SELECT 1 at Row must block VACUUM main")
+  }
+  must_db(adb.exec("VACUUM temp"))
+  must_db(const_sel.finalize())
+  must_db(adb.exec("VACUUM"))
+
+  let pg_sel = must_db(adb.prepare("PRAGMA page_count"))
+  guard must_db(pg_sel.step()) is Row else { panic("PRAGMA page_count must yield row") }
+  guard adb.exec("VACUUM") is Err(pe1) && pe1.code == SQLITE_ERROR else {
+    panic("PRAGMA page_count at Row must block VACUUM")
+  }
+  must_db(pg_sel.reset())
+  must_db(adb.exec("VACUUM"))
+  must_db(pg_sel.finalize())
+
+  let tbl_sel = must_db(adb.prepare("SELECT x FROM t"))
+  guard must_db(tbl_sel.step()) is Row else { panic("SELECT x FROM t must yield row") }
+  guard adb.exec("VACUUM") is Err(te1) && te1.code == SQLITE_ERROR else {
+    panic("SELECT x FROM t at Row must block VACUUM")
+  }
+  guard adb.exec("VACUUM main") is Err(te2) && te2.code == SQLITE_ERROR else {
+    panic("SELECT x FROM t at Row must block VACUUM main")
+  }
+  must_db(adb.exec("VACUUM temp"))
+  must_db(tbl_sel.finalize())
+  must_db(adb.close())
+
+  // 5b. VACUUM temp inside transactions (DELETE and WAL): succeeds while VACUUM main fails with SQLITE_ERROR.
+  for mode in [("delete", "vac_tx_del.db"), ("wal", "vac_tx_wal.db")] {
+    let (jm, fname) = mode
+    let txp = dir + "/" + fname
+    let txdb = must_db(Db::open(world, txp))
+    must_db(txdb.exec("PRAGMA journal_mode = " + jm + "; CREATE TABLE t(x INT); INSERT INTO t VALUES (1);"))
+    must_db(txdb.exec("BEGIN"))
+    must_db(txdb.exec("VACUUM temp"))
+    guard txdb.exec("VACUUM main") is Err(vme) && vme.code == SQLITE_ERROR else {
+      panic("VACUUM main inside BEGIN must fail with SQLITE_ERROR")
+    }
+    must_db(txdb.exec("ROLLBACK"))
+    must_db(txdb.exec("BEGIN IMMEDIATE; VACUUM temp; SAVEPOINT sp; VACUUM temp; RELEASE sp; COMMIT;"))
+    must_db(txdb.exec("BEGIN; INSERT INTO t VALUES (2); VACUUM temp; COMMIT;"))
+    guard query_int(txdb, "SELECT count(*) FROM t") == 2L else {
+      panic("INSERT + VACUUM temp + COMMIT must commit row")
+    }
+    must_db(txdb.close())
+  }
+
+  // 6. FULL (1) mode allows PRAGMA incremental_vacuum[(N)] inside an explicit transaction,
+  //    returns zero-column Row per step, reduces freelist_count, and rolls back cleanly.
+  let full_inc_path = dir + "/full_incr_vac.db"
+  let fdb = must_db(Db::open(world, full_inc_path))
+  must_db(fdb.exec("PRAGMA page_size = 1024; PRAGMA auto_vacuum = FULL; CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT);"))
+  let mut payload = ""
+  for _ in 0..<240 { payload = payload + "abcd" }
+  must_db(fdb.exec("BEGIN"))
+  for i in 1..<41 {
+    must_db(fdb.exec("INSERT INTO t VALUES (" + i.to_string() + ", '" + payload + "')"))
+  }
+  must_db(fdb.exec("COMMIT"))
+  let pc_orig = query_int(fdb, "PRAGMA page_count")
+  let fl_orig = query_int(fdb, "PRAGMA freelist_count")
+  guard fl_orig == 0L else { panic("expected 0 freelist after FULL commit") }
+
+  must_db(fdb.exec("BEGIN"))
+  must_db(fdb.exec("DELETE FROM t WHERE id <= 25"))
+  let fl_after_del = query_int(fdb, "PRAGMA freelist_count")
+  guard fl_after_del > 5L else { panic("expected > 5 freelist pages after DELETE in FULL tx") }
+
+  let iv3 = must_db(fdb.prepare("PRAGMA incremental_vacuum(3)"))
+  guard must_db(iv3.column_count()) == 0 else { panic("FULL incremental_vacuum(3) must have 0 columns") }
+  let mut steps3 = 0
+  while must_db(iv3.step()) is Row { steps3 = steps3 + 1 }
+  must_db(iv3.finalize())
+  guard steps3 == 3 else { panic("FULL incremental_vacuum(3) expected 3 rows") }
+  let fl_after_3 = query_int(fdb, "PRAGMA freelist_count")
+  guard fl_after_3 < fl_after_del else { panic("FULL incremental_vacuum(3) must reduce freelist_count") }
+
+  let iv_all = must_db(fdb.prepare("PRAGMA incremental_vacuum"))
+  guard must_db(iv_all.column_count()) == 0 else { panic("FULL incremental_vacuum must have 0 columns") }
+  let mut steps_all = 0
+  while must_db(iv_all.step()) is Row { steps_all = steps_all + 1 }
+  must_db(iv_all.finalize())
+  guard steps_all > 0 else { panic("FULL incremental_vacuum must reclaim remaining pages") }
+  let fl_after_all = query_int(fdb, "PRAGMA freelist_count")
+  guard fl_after_all < fl_after_3 else { panic("FULL incremental_vacuum must further reduce freelist_count") }
+
+  must_db(fdb.exec("ROLLBACK"))
+  guard query_int(fdb, "PRAGMA page_count") == pc_orig else { panic("ROLLBACK must restore page_count") }
+  guard query_int(fdb, "PRAGMA freelist_count") == fl_orig else { panic("ROLLBACK must restore freelist_count") }
+  guard query_int(fdb, "SELECT count(*) FROM t") == 40L else { panic("ROLLBACK must restore all 40 rows") }
+  must_db(fdb.close())
+  run_c_sqlite_sql(world, full_inc_path,
+    "PRAGMA integrity_check; PRAGMA auto_vacuum; SELECT count(*) FROM t;",
+    "ok\n1\n40")
+}
