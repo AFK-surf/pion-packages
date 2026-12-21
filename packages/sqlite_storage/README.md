@@ -47,8 +47,10 @@ the caller.
 Use one writer per storage instance and close the file before handing it to
 another engine. The pinned filesystem API coordinates Pion file writers via
 a whole-file lock. The caller provides exclusive file access across Pion
-and C SQLite, including recovery. Auto-vacuum writes and multi-database
-super-journal transactions require additional file protocols.
+and C SQLite, including recovery. Multi-database super-journal transactions
+require additional file protocols. Auto-vacuum databases (`FULL` and
+`INCREMENTAL`) maintain pointer-map pages and support physical page relocation
+and truncation in both rollback and WAL modes.
 The write pager validates a hot journal before restoring any page. Writes
 require schema format 4 (an empty schema is initialized as format 4) and
 a valid usable size accounting for reserved bytes. Empty databases default

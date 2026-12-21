@@ -1,0 +1,112 @@
+fn make_payload_bytes(size : Int, seed : Int) -> Bytes {
+  let out = Bytes::new(size)
+  for i in 0..<size { out[i] = ((seed + i * 31) & 0xFF).to_byte() }
+  out
+}
+
+test "auto_vacuum ptrmap multi-boundary relocation, savepoint rollback, and crash recovery" {
+  // 512-byte pages place ptrmap pages at 2 and 105 (usable/5 + 1 = 103).
+  let mem = MemoryStorage::new(ImmBytes::from_string(""), ImmBytes::from_string(""))
+  let wp = match WritePager::open(mem, 512) { Ok(p) => p; Err(_) => panic("open wp") }
+  let tx = match wp.begin() { Ok(t) => t; Err(_) => panic("begin") }
+  guard tx.set_auto_vacuum_mode(2) is Ok(_) else { panic("set auto_vacuum=2") }
+  let root1 = match tx.allocate_table_btree() { Ok(r) => r; Err(_) => panic("alloc root1") }
+  let root2 = match tx.allocate_table_btree() { Ok(r) => r; Err(_) => panic("alloc root2") }
+  guard root1 == 3U && root2 == 4U else { panic("expected packed roots 3 and 4") }
+  // Insert enough overflow rows to cross the 2nd ptrmap page at 105.
+  for i in 1..<41 {
+    let blob = SqlValue::Blob(ImmBytes::from_bytes(make_payload_bytes(1600, i)))
+    guard tx.insert_row(root1, i.to_int64(), [SqlValue::Int(i.to_int64()), blob], false) is Ok(_) else {
+      panic("insert row")
+    }
+  }
+  guard tx.insert_row(root2, 1L, [SqlValue::Int(42L)], false) is Ok(_) else { panic("insert root2") }
+  guard tx.commit(Delete) is Ok(_) else { panic("commit initial") }
+
+  let p0 = match Pager::open(mem.reader()) { Ok(p) => p; Err(_) => panic("open p0") }
+  let pages_before = p0.page_count()
+  guard pages_before > 120U else { panic("expected > 120 pages crossing 2nd ptrmap") }
+
+  // Delete most rows from root1, then test SAVEPOINT rollback across incremental_vacuum.
+  let tx2 = match wp.begin() { Ok(t) => t; Err(_) => panic("begin tx2") }
+  for i in 1..<36 {
+    guard tx2.delete_row(root1, i.to_int64()) is Ok(true) else { panic("delete row") }
+  }
+  guard tx2.commit(Delete) is Ok(_) else { panic("commit delete") }
+
+  let p1 = match Pager::open(mem.reader()) { Ok(p) => p; Err(_) => panic("open p1") }
+  let fl_before = be32(match p1.read_page(1U) { Ok(b) => b; Err(_) => panic("p1") }, 36)
+  guard fl_before > 100U else { panic("expected > 100 freelist pages") }
+
+  // Savepoint rollback across incremental_vacuum restores page_count and freelist.
+  let tx_sp = match wp.begin() { Ok(t) => t; Err(_) => panic("begin sp") }
+  let sp = tx_sp.savepoint()
+  let moved_sp = match tx_sp.incremental_vacuum(10L) { Ok(n) => n; Err(_) => panic("incr vac sp") }
+  guard moved_sp == 10L else { panic("expected 10 pages moved") }
+  guard tx_sp.view().page_count() < pages_before else { panic("page_count should shrink") }
+  guard tx_sp.rollback_to(sp) is Ok(_) else { panic("rollback_to sp") }
+  guard tx_sp.view().page_count() == pages_before else { panic("page_count restored") }
+  guard tx_sp.rollback() is Ok(_) else { panic("rollback tx_sp") }
+
+  // Inject post-truncate main sync failure during incremental_vacuum commit and verify rollback recovery.
+  let flaky = FailSyncWritable::new(mem)
+  let wp_flaky = match WritePager::open(flaky, 512) { Ok(p) => p; Err(_) => panic("open flaky") }
+  let tx_fail = match wp_flaky.begin() { Ok(t) => t; Err(_) => panic("begin fail") }
+  let moved_fail = match tx_fail.incremental_vacuum(0L) { Ok(n) => n; Err(_) => panic("incr vac fail") }
+  guard moved_fail > 100L else { panic("expected > 100 moved") }
+  flaky.fail_next_sync = true
+  guard tx_fail.commit(Delete) is Err(_) else { panic("expected sync failure") }
+  guard tx_fail.rollback() is Ok(_) else { panic("rollback after sync failure") }
+
+  // Reopen and verify every remaining row in root1 and root2 survived crash recovery intact.
+  let wp_rec = match WritePager::open(mem, 512) { Ok(p) => p; Err(_) => panic("reopen after crash") }
+  let p_rec = match Pager::open(mem.reader()) { Ok(p) => p; Err(_) => panic("pager after crash") }
+  guard p_rec.page_count() == pages_before else { panic("crash recovery must restore page_count") }
+  let cur1 = match TableCursor::open(p_rec, root1) { Ok(c) => c; Err(_) => panic("cursor1") }
+  let mut count1 = 0
+  let mut r = match cur1.first() { Ok(v) => v; Err(_) => panic("first1") }
+  while r is Some(row) {
+    count1 = count1 + 1
+    guard row.rowid == (35 + count1).to_int64() else { panic("unexpected rowid") }
+    r = match cur1.next() { Ok(v) => v; Err(_) => panic("next1") }
+  }
+  guard count1 == 5 else { panic("expected 5 surviving rows") }
+
+  // Now commit full incremental_vacuum cleanly and verify physical shrink below 2nd ptrmap page.
+  let tx_ok = match wp_rec.begin() { Ok(t) => t; Err(_) => panic("begin ok") }
+  let _ = match tx_ok.incremental_vacuum(0L) { Ok(n) => n; Err(_) => panic("incr vac ok") }
+  guard tx_ok.commit(Delete) is Ok(_) else { panic("commit ok") }
+  let p_final = match Pager::open(mem.reader()) { Ok(p) => p; Err(_) => panic("pager final") }
+  guard p_final.page_count() < 40U else { panic("expected physical shrink below 40 pages") }
+  let fl_after = be32(match p_final.read_page(1U) { Ok(b) => b; Err(_) => panic("p1 final") }, 36)
+  guard fl_after == 0U else { panic("expected 0 freelist after full incremental_vacuum") }
+}
+
+struct FailSyncWritable {
+  inner : MemoryStorage
+  mut fail_next_sync : Bool
+}
+
+fn FailSyncWritable::new(inner : MemoryStorage) -> FailSyncWritable {
+  FailSyncWritable::{ inner, fail_next_sync: false }
+}
+
+impl WritableStorage for FailSyncWritable {
+  fn reader(self : FailSyncWritable) -> dyn Storage { self.inner.reader() }
+  fn file_len(self : FailSyncWritable) -> Result[Int64, StorageError] { self.inner.file_len() }
+  fn write_at(self : FailSyncWritable, offset : Int64, data : Bytes) -> Result[Unit, StorageError] { self.inner.write_at(offset, data) }
+  fn truncate(self : FailSyncWritable, length : Int64) -> Result[Unit, StorageError] { self.inner.truncate(length) }
+  fn sync(self : FailSyncWritable) -> Result[Unit, StorageError] {
+    if self.fail_next_sync {
+      self.fail_next_sync = false
+      return Err(Io("injected sync failure"))
+    }
+    self.inner.sync()
+  }
+  fn journal_len(self : FailSyncWritable) -> Result[Int64, StorageError] { self.inner.journal_len() }
+  fn journal_read(self : FailSyncWritable, offset : Int64, length : Int) -> Result[Bytes, StorageError] { self.inner.journal_read(offset, length) }
+  fn journal_write(self : FailSyncWritable, offset : Int64, data : Bytes) -> Result[Unit, StorageError] { self.inner.journal_write(offset, data) }
+  fn journal_truncate(self : FailSyncWritable, length : Int64) -> Result[Unit, StorageError] { self.inner.journal_truncate(length) }
+  fn journal_sync(self : FailSyncWritable) -> Result[Unit, StorageError] { self.inner.journal_sync() }
+  fn journal_delete(self : FailSyncWritable) -> Result[Unit, StorageError] { self.inner.journal_delete() }
+}

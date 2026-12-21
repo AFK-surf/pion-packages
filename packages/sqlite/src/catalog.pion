@@ -165,6 +165,9 @@ pub struct StorageCatalog {
   priv mut error : Option[sqlite_sql::SqlError]
   priv mut failed : Bool
   priv mut wal_checkpoint_allowed : Bool
+  priv mut pending_auto_vacuum : Option[Int64]
+  priv mut suppress_commit_hook : Bool
+  priv mut clear_pending_av_on_commit : Bool
   priv extensions : sqlite_ext::ExtensionRegistry
   priv mut virtual_tables : Map[String, VirtualInstance]
   priv mut disk_virtual_tables : Array[sqlite_sql::SchemaObject]
@@ -292,7 +295,7 @@ fn StorageCatalog::open(raw_storage : dyn sqlite_storage::WalStorage, codec : Op
     txn: None, txn_header_only: false, objects: CatalogObjects::new([]), constraint_cache: sqlite_sql::ConstraintCache::new(), saved_objects: None, savepoints: [], explicit_tx: false,
     next_statement: 0, journal_mode: mode, synchronous: 2L, wal_autocheckpoint: 1000, foreign_keys: false,
     recursive_triggers: false, last_rowid: 0L, changed: 0L, changed_total: 0L,
-    stmt_fk: 0L, deferred_fk: 0L, error: None, failed: false, wal_checkpoint_allowed: !read_view, extensions, virtual_tables: Map::new(), disk_virtual_tables: [], virtual_undo: [], drop_virtual_fault: 0,
+    stmt_fk: 0L, deferred_fk: 0L, error: None, failed: false, wal_checkpoint_allowed: !read_view, pending_auto_vacuum: None, suppress_commit_hook: false, clear_pending_av_on_commit: false, extensions, virtual_tables: Map::new(), disk_virtual_tables: [], virtual_undo: [], drop_virtual_fault: 0,
   }
   let disk_vtabs : Array[DiskVirtualTable] = []
   match load_objects(catalog.committed, disk_vtabs) {
@@ -399,9 +402,7 @@ fn StorageCatalog::ensure_header_txn(self : StorageCatalog) -> Result[sqlite_sto
 fn StorageCatalog::ensure_txn_internal(self : StorageCatalog, header_only : Bool) -> Result[sqlite_storage::WriteTxn, sqlite_sql::SqlError] {
   if self.failed { return Err(sqlite_sql::SqlError::Runtime("SQLite storage must be reopened")) }
   if self.txn is Some(txn) {
-    if !header_only && self.txn_header_only {
-      return Err(sqlite_sql::SqlError::Runtime("SQLite write pager requires rollback mode without auto-vacuum and a complete main image"))
-    }
+    if !header_only { self.txn_header_only = false }
     return Ok(txn)
   }
   let txn = storage_result(match self.writer {
@@ -433,9 +434,13 @@ fn StorageCatalog::wal_sync_mode(self : StorageCatalog) -> sqlite_storage::WalSy
 
 fn StorageCatalog::end_storage_txn(self : StorageCatalog, commit : Bool) -> Result[Unit, sqlite_sql::SqlError] {
   guard self.txn is Some(txn) else { return Ok(()) }
+  let suppress_hook = self.suppress_commit_hook
+  let clear_pending_av = self.clear_pending_av_on_commit
+  self.suppress_commit_hook = false
+  self.clear_pending_av_on_commit = false
   let mut do_commit = commit
   let mut aborted_by_hook = false
-  if do_commit && self.commit_hook is Some(hook) {
+  if do_commit && !suppress_hook && self.commit_hook is Some(hook) {
     if hook() {
       do_commit = false
       aborted_by_hook = true
@@ -468,6 +473,7 @@ fn StorageCatalog::end_storage_txn(self : StorageCatalog, commit : Bool) -> Resu
     return Err(sqlite_sql::SqlError::Constraint("constraint failed"))
   }
   if do_commit {
+    if clear_pending_av { self.pending_auto_vacuum = None }
     if self.wal_checkpoint_allowed && self.writer is Wal(wal) && self.wal_autocheckpoint > 0 && wal.frame_count() >= self.wal_autocheckpoint {
       self.close_snapshot()
       if wal.checkpoint(sqlite_storage::CheckpointMode::CheckpointPassive, sync_mode=self.wal_sync_mode()) is Err(error) {
@@ -538,14 +544,188 @@ fn StorageCatalog::add_object(self : StorageCatalog, object : CatalogObject, roo
 
 fn StorageCatalog::remove_object(self : StorageCatalog, entry : StoredObject) -> Result[Unit, sqlite_sql::SqlError] {
   let txn = self.ensure_txn()?
+  let mut moved_from : Option[UInt] = None
   if entry.root != 0U {
     let rowid_table = match entry.object { Table(table, _) => !table.without_rowid; _ => false }
-    storage_result(txn.drop_btree(entry.root, rowid_table))?
+    moved_from = storage_result(txn.drop_btree_with_move(entry.root, rowid_table))?
   }
   let _ = storage_result(txn.delete_row(1U, entry.id))?
   let objects : Array[StoredObject] = []
-  for object in self.objects.entries { if object.id != entry.id { objects.push(object) } }
+  for object in self.objects.entries {
+    if object.id == entry.id { continue }
+    if moved_from is Some(old_root) && object.root == old_root {
+      let updated_schema = sqlite_sql::SchemaObject::{ ..object.schema, rootpage: entry.root.to_int64() }
+      let enc = page_encoding(txn.view())
+      let definition = match updated_schema.sql {
+        Some(sql) => encode_text(sql, enc)
+        None => sqlite_storage::SqlValue::Null
+      }
+      storage_result(txn.insert_row(1U, object.id, [
+        encode_text(updated_schema.obj_type, enc),
+        encode_text(updated_schema.name, enc),
+        encode_text(updated_schema.tbl_name, enc),
+        sqlite_storage::SqlValue::Int(entry.root.to_int64()),
+        definition,
+      ], true))?
+      objects.push(StoredObject::{ ..object, root: entry.root, schema: updated_schema })
+    } else {
+      objects.push(object)
+    }
+  }
   self.objects = CatalogObjects::new(objects)
+  Ok(())
+}
+
+fn StorageCatalog::vacuum(self : StorageCatalog, target : Option[String] = None) -> Result[Unit, sqlite_sql::SqlError] {
+  if target is Some(db) && sqlite_sql::ascii_eq_ignore_case(db, "temp") {
+    return Ok(())
+  }
+  if self.in_transaction() {
+    return Err(sqlite_sql::SqlError::Runtime("cannot VACUUM from within a transaction"))
+  }
+  let pager = self.pager()
+  let target_av = match self.pending_auto_vacuum {
+    Some(v) => v
+    None => self.get_auto_vacuum()
+  }
+  if pager.page_count() == 0U {
+    let txn = self.ensure_txn()?
+    storage_result(txn.set_auto_vacuum_mode(target_av.to_int()))?
+    storage_result(txn.set_schema_cookie(1U))?
+    self.suppress_commit_hook = true
+    self.clear_pending_av_on_commit = true
+    return Ok(())
+  }
+  let old_p1 = storage_result(pager.read_page(1U))?
+  let page_size = pager.header().page_size
+  let old_cc = u32_at(old_p1, 24)
+  let old_sc = u32_at(old_p1, 40)
+  let old_enc = u32_at(old_p1, 56)
+  let old_uv = u32_at(old_p1, 60)
+  let old_aid = u32_at(old_p1, 68)
+  let is_wal = self.journal_mode == "wal"
+
+  let empty_imm = ImmBytes::from_string("")
+  let temp_mem = sqlite_storage::MemoryStorage::new(empty_imm, empty_imm)
+  let temp_wp = storage_result(sqlite_storage::WritePager::open_with_codec(temp_mem, page_size, self.codec))?
+  let temp_tx = storage_result(temp_wp.begin())?
+  if old_enc >= 1U && old_enc <= 3U {
+    storage_result(temp_tx.set_text_encoding(old_enc))?
+  }
+  storage_result(temp_tx.set_auto_vacuum_mode(target_av.to_int()))?
+  storage_result(temp_tx.set_user_version(old_uv))?
+  storage_result(temp_tx.set_application_id(old_aid))?
+
+  let obj_by_id : Map[Int64, StoredObject] = Map::new()
+  for obj in self.objects.entries { obj_by_id.set(obj.id, obj) }
+
+  let schema_cursor = storage_result(sqlite_storage::TableCursor::open(pager, 1U))?
+  let mut schema_row = storage_result(schema_cursor.first())?
+  while schema_row is Some(row) {
+    if row.values.length() < 5 {
+      let _ = temp_tx.rollback()
+      return corrupt()
+    }
+    let old_root = match row.values[3] {
+      Int(n) if n > 0L => n.to_int().to_uint()
+      _ => 0U
+    }
+    let mut new_root = 0U
+    if old_root != 0U {
+      guard obj_by_id.get(row.rowid) is Some(obj) else {
+        let _ = temp_tx.rollback()
+        return corrupt()
+      }
+      match obj.object {
+        Table(table, _) if !table.without_rowid => {
+          new_root = storage_result(temp_tx.allocate_table_btree())?
+          let cur = storage_result(sqlite_storage::TableCursor::open(pager, old_root))?
+          let mut r = storage_result(cur.first())?
+          while r is Some(trow) {
+            storage_result(temp_tx.insert_row(new_root, trow.rowid, trow.values, false))?
+            r = storage_result(cur.next())?
+          }
+        }
+        Table(table, _) => {
+          new_root = storage_result(temp_tx.allocate_index_btree())?
+          let base_terms = index_terms(self.primary_columns(table)?, bound_columns(table))?
+          let cur = storage_result(sqlite_storage::IndexCursor::open(pager, old_root))?
+          let mut r = storage_result(cur.first())?
+          while r is Some(rec) {
+            let terms : Array[sqlite_storage::IndexTerm] = []
+            for t in base_terms { terms.push(t) }
+            while terms.length() < rec.length() {
+              terms.push(sqlite_storage::IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false })
+            }
+            storage_result(temp_tx.insert_entry(new_root, rec, terms))?
+            r = storage_result(cur.next())?
+          }
+        }
+        Index(index) => {
+          new_root = storage_result(temp_tx.allocate_index_btree())?
+          let (table, _) = self.get_table_entry(index.table_name)?
+          let (cols, _) = self.secondary_columns(table, index)?
+          let terms = index_terms(cols, bound_columns(table))?
+          if !table.without_rowid {
+            terms.push(sqlite_storage::IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false })
+          }
+          let cur = storage_result(sqlite_storage::IndexCursor::open(pager, old_root))?
+          let mut r = storage_result(cur.first())?
+          while r is Some(rec) {
+            storage_result(temp_tx.insert_entry(new_root, rec, terms))?
+            r = storage_result(cur.next())?
+          }
+        }
+        _ => {
+          let _ = temp_tx.rollback()
+          return corrupt()
+        }
+      }
+    }
+    storage_result(temp_tx.insert_row(1U, row.rowid, [
+      row.values[0], row.values[1], row.values[2],
+      sqlite_storage::SqlValue::Int(new_root.to_int64()),
+      row.values[4],
+    ], false))?
+    schema_row = storage_result(schema_cursor.next())?
+  }
+
+  storage_result(temp_tx.set_schema_cookie(old_sc + 1U))?
+  storage_result(temp_tx.commit(sqlite_storage::JournalMode::Delete))?
+
+  let temp_pager = storage_result(sqlite_storage::Pager::open_with_codec(temp_mem.reader(), self.codec))?
+  let temp_count = temp_pager.page_count()
+  let lock_page = (1073741824L / page_size.to_int64() + 1L).to_int().to_uint()
+  let pages : Array[Bytes] = []
+  let mut pno = 1U
+  while pno <= temp_count {
+    if pno == lock_page {
+      pages.push(Bytes::new(0))
+    } else {
+      pages.push(storage_result(temp_pager.read_page(pno))?)
+    }
+    pno = pno + 1U
+  }
+  put32_bytes(pages[0], 24, old_cc)
+  put32_bytes(pages[0], 40, old_sc + 1U)
+  put32_bytes(pages[0], 92, old_cc)
+  put32_bytes(pages[0], 96, 3055000U)
+  if is_wal {
+    pages[0][18] = 2.to_byte()
+    pages[0][19] = 2.to_byte()
+  } else {
+    pages[0][18] = 1.to_byte()
+    pages[0][19] = 1.to_byte()
+  }
+
+  let txn = self.ensure_txn()?
+  storage_result(txn.replace_all_pages(pages))?
+  let disk_vtabs : Array[DiskVirtualTable] = []
+  let rebuilt = load_objects(txn.view(), disk_vtabs)?
+  self.objects = CatalogObjects::new(rebuilt)
+  self.reload_virtual_tables(disk_vtabs)?
+  self.suppress_commit_hook = true
+  self.clear_pending_av_on_commit = true
   Ok(())
 }
 
