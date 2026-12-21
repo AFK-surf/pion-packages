@@ -45,9 +45,17 @@ the caller.
    error, reopen to determine the committed state.
 
 Use one writer per storage instance and close the file before handing it to
-another engine. The pinned filesystem API coordinates Pion file writers via
-a whole-file lock. The caller provides exclusive file access across Pion
-and C SQLite, including recovery. Multi-database super-journal transactions
+another engine. Native file locking uses SQLite's standard 5-state byte-range
+locking protocol (`0x40000000`, `0x40000001`, `0x40000002..+510`) via OS record
+locks (`fs::try_lock_range` / `fs::try_lock_range_shared` / `fs::unlock_range`)
+with an in-process per-inode lock table and POSIX deferred close, coordinating
+cross-process access between Pion and C SQLite (including recovery). In WAL
+mode, active Pion access (both writable and `OPEN_READONLY`) holds an OS
+`EXCLUSIVE` byte-range lock on the main database file and transiently probes
+`<db>-shm` byte `128` (`UNIX_SHM_DMS`), never holding long-lived `-shm` locks
+and clearing any stale `-shm` on writable entry so concurrent C SQLite
+processes immediately receive `SQLITE_BUSY` and cleanly recover from `-wal`
+rather than trusting stale `-shm` state. Multi-database super-journal transactions
 require additional file protocols. Auto-vacuum databases (`FULL` and
 `INCREMENTAL`) maintain pointer-map pages and support physical page relocation
 and truncation in both rollback and WAL modes.
