@@ -14,7 +14,7 @@
 
 - `jsonb_set`, `jsonb_insert`, `jsonb_replace` and `jsonb_patch` produce semantically equivalent JSONB that SQLite can read. Rewritten length headers use the shortest encoding. SQLite's in-place edits may retain wider length headers, so the encoded bytes can differ. Untouched input subtrees can retain their original encoding.
 - `json_each` and `json_tree` normalize the `fullkey` for keys containing JSON escapes or literal control characters. Ordinary keys use the same `fullkey` as SQLite.
-- The top-level aggregate integration owns `json_group_array`, `json_group_object` and their JSONB variants. They are outside this package's current API.
+- `json_group_array`, `json_group_object` and their JSONB variants are provided via `json_aggregate_subtype()` and integrated into `sqlite`'s aggregate execution.
 
 ## Verification
 

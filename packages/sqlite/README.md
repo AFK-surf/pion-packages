@@ -75,9 +75,18 @@ C-created definitions and their backing tables untouched (never claiming or
 dropping ordinary tables by name) while keeping ordinary tables available for
 reads and writes. A persisted trigger that references an external C virtual
 table needs that table registered again after reopen.
-JSON operators `->` and `->>`, `json_group_*`, `iif()`, FTS5
-`ORDER BY rank` and the `porter` tokenizer, and R-Tree auxiliary columns
-are currently unsupported.
+JSON operators `->` and `->>` and the `json_group_array` / `json_group_object`
+(plus `jsonb_group_*`) aggregates are supported. `PRAGMA auto_vacuum` always
+reports the on-disk database header state (`0` for empty or `NONE` databases);
+switching `FULL (1)` <-> `INCREMENTAL (2)` updates header offset 64 inside a
+write transaction, while `PRAGMA incremental_vacuum` returns an error when
+`auto_vacuum=2` has non-empty freelist pages because pointer-map page
+relocation is unsupported. `Db::backup_from` takes an in-process snapshot of the source database
+(allowing committed and read-only transaction sources while rejecting sources
+with uncommitted write transactions) and conservatively returns
+`SQLITE_READONLY` when overwriting a non-empty destination with a different
+page size. `iif()`, FTS5 `ORDER BY rank` and the `porter`
+tokenizer, and R-Tree auxiliary columns are currently unsupported.
 
 `Db::open_encrypted` uses PionSqliteAEAD v1. Keep the KDF profile consistent
 across opens. The OS supplies a fresh salt for a new file and fresh nonces

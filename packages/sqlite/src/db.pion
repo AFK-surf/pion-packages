@@ -112,12 +112,17 @@ struct StatementActivity {
   mut kind : CursorActivity
 }
 
+struct StepCounter {
+  mut steps : Int64
+}
+
 struct FileConnection {
   storage : dyn ConnectionFile
   mut version : sqlite_storage::FileVersion
   mut reserved : Bool
   mut main_lock : MainLock
   mut exclusive_tx : Bool
+  mut exclusive_lock : Bool
   mut wal_reader : Bool
 }
 
@@ -129,10 +134,17 @@ pub struct Db {
   priv file : Option[FileConnection]
   priv filename : String
   priv mut readonly : Bool
+  priv mut query_only : Bool
+  priv mut locking_mode : String
+  priv mut cache_size : Int64
+  priv mut journal_size_limit : Int64
+  priv mut progress_n_ops : Int
+  priv mut progress_handler : Option[() -> Bool]
   priv mut busy_timeout_ms : Int
   priv mut temp_store : Int64
   priv mut active_readers : Int
   priv mut read_tx : Bool
+  priv mut write_tx_reserved : Bool
   priv mut active_returning_stmts : Int
   priv mut closed : Bool
 }
@@ -161,6 +173,7 @@ fn map_sql_error(error : sqlite_sql::SqlError) -> SqliteError {
     Runtime("SQLite storage is busy") => sqlite_error(SQLITE_BUSY, "database is locked")
     Runtime("database disk image is malformed") => sqlite_error(SQLITE_CORRUPT, "database disk image is malformed")
     Runtime("database or disk is full") => sqlite_error(SQLITE_FULL, "database or disk is full")
+    Runtime("interrupted") => sqlite_error(SQLITE_INTERRUPT, "interrupted")
     Syntax(message, _) | Bind(message) | Runtime(message) => sqlite_error(SQLITE_ERROR, message)
   }
 }
@@ -193,7 +206,7 @@ fn Db::from_storage(storage : dyn sqlite_storage::WalStorage, close_file : Optio
     None => None
   }
   match sql_result(StorageCatalog::open(storage, transform, in_memory, cache_clean_pages=cache_clean_pages)) {
-    Ok(catalog) => Ok(Db::{ catalog, close_file, codec, file: None, filename, readonly: false, busy_timeout_ms: normalize_timeout(busy_timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, active_returning_stmts: 0, closed: false })
+    Ok(catalog) => Ok(Db::{ catalog, close_file, codec, file: None, filename, readonly: false, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, progress_n_ops: 0, progress_handler: None, busy_timeout_ms: normalize_timeout(busy_timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, closed: false })
     Err(error) => {
       if codec is Some(encrypted) { encrypted.erase() }
       if close_file is Some(close) { let _ = close() }
@@ -253,8 +266,8 @@ fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, tim
   sql_result(storage_result(storage.unlock_main()))?
   Ok(Db::{
     catalog, close_file: Some(fn() { sql_result(storage_result(file.close())) }), codec: None,
-    file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, wal_reader: false }),
-    filename: file.filename(), readonly, busy_timeout_ms: normalize_timeout(timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, active_returning_stmts: 0, closed: false,
+    file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, exclusive_lock: false, wal_reader: false }),
+    filename: file.filename(), readonly, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, progress_n_ops: 0, progress_handler: None, busy_timeout_ms: normalize_timeout(timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, closed: false,
   })
 }
 
@@ -290,10 +303,14 @@ pub fn Db::close(self : Db) -> Result[Unit, SqliteError] {
   let catalog = self.catalog
   let rollback = catalog.finish_txn(false)
   self.read_tx = false
+  self.write_tx_reserved = false
   self.active_readers = 0
   self.active_returning_stmts = 0
   let release = match self.file {
-    Some(file) => self.release_read_locks(file)
+    Some(file) => {
+      file.exclusive_lock = false
+      self.release_read_locks(file)
+    }
     None => Ok(())
   }
   let checkpoint = if !catalog.failed && catalog.writer is Wal(_) {
@@ -396,7 +413,7 @@ fn Db::release_read_locks(self : Db, file : FileConnection) -> Result[Unit, Sqli
     file.wal_reader = false
   }
   if !self.catalog.in_transaction() { file.exclusive_tx = false }
-  if file.exclusive_tx { return Ok(()) }
+  if file.exclusive_tx || file.exclusive_lock { return Ok(()) }
   if self.has_read_snapshot() && !file.wal_reader {
     if file.main_lock is MainExclusive {
       file.unlock_main_view()?
@@ -451,6 +468,13 @@ fn Db::with_file_view[T](
     if !self.catalog.failed && self.catalog.txn is None && (use_writer || exclusive) {
       if self.catalog.journal_mode == "wal" && !self.readonly { let _ = sql_result(storage_result(storage.open_wal_readers()))? }
       file.version = sql_result(storage_result(storage.version()))?
+      if result is Ok(_) && self.locking_mode == "exclusive" {
+        self.lock_file_view(file, true)?
+        file.exclusive_lock = true
+      }
+    }
+    if self.locking_mode == "normal" && file.exclusive_lock {
+      file.exclusive_lock = false
     }
     result
   }
@@ -458,7 +482,7 @@ fn Db::with_file_view[T](
   self.catalog.wal_checkpoint_allowed = false
   let checkpoint_release = if checkpoint_locked { sql_result(storage_result(storage.unlock_wal_readers())) } else { Ok(()) }
   let unlock = self.release_read_locks(file)
-  let keeps_reservation = self.catalog.txn is Some(_) ||
+  let keeps_reservation = file.exclusive_lock || self.catalog.txn is Some(_) ||
   (self.catalog.in_transaction() && (was_reserved || (reserve && result is Ok(_))))
   let release = if file.reserved && !keeps_reservation {
     let released = sql_result(storage_result(storage.release_reservation()))
@@ -472,12 +496,15 @@ fn Db::with_file_view[T](
   Ok(value)
 }
 
+fn Db::is_readonly(self : Db) -> Bool { self.readonly || self.query_only }
+
 fn writes_file(stmt : sqlite_sql::Stmt) -> Bool {
   match stmt {
     Insert(_) | Update(_) | Delete(_) | AlterTable(_, _, _) | Analyze(_) | Vacuum(_) => true
-    Pragma(name, Some(_)) => {
+    Pragma(name, arg) => {
       let key = sqlite_sql::ascii_lower_string(name)
-      key == "user_version" || key == "schema_version" || key == "application_id" || key == "journal_mode"
+      if key == "incremental_vacuum" { return true }
+      arg is Some(_) && (key == "user_version" || key == "schema_version" || key == "application_id" || key == "journal_mode")
     }
     _ => is_schema_edit(stmt)
   }
@@ -537,6 +564,7 @@ fn Db::conditional_schema_noop(self : Db, stmt : sqlite_sql::Stmt, name : String
 fn Db::run(
   self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::QueryParams,
   activity : Option[StatementActivity] = None,
+  step_counter : Option[StepCounter] = None,
 ) -> Result[sqlite_sql::ExecResult, SqliteError] {
   self.require_open()?
   if conditional_schema_edit(stmt) is Some((name, kind, creates)) {
@@ -574,36 +602,44 @@ fn Db::run(
   }
   if stmt is Pragma(name, arg) {
     match self.connection_pragma(sqlite_sql::ascii_lower_string(name), arg) {
-      Some(result) => return result
+      Some(result) => {
+        if step_counter is Some(sc) { sc.steps = sc.steps + 1L }
+        return result
+      }
       None => ()
     }
   }
-  let starts_write = !self.readonly && (stmt is BeginTx(Immediate) || stmt is BeginTx(Exclusive))
+  if self.query_only && (stmt is BeginTx(Immediate) || stmt is BeginTx(Exclusive)) {
+    return Err(readonly_error())
+  }
+  let starts_write = !self.is_readonly() && (stmt is BeginTx(Immediate) || stmt is BeginTx(Exclusive))
   let writes = writes_file(stmt)
   let journal_mode = stmt is Pragma(name, Some(_)) && sqlite_sql::ascii_eq_ignore_case(name, "journal_mode")
-  if self.readonly && writes && !journal_mode { return Err(readonly_error()) }
+  let auto_vacuum_write = stmt is Pragma(name, Some(arg)) && sqlite_sql::ascii_eq_ignore_case(name, "auto_vacuum") &&
+  self.auto_vacuum_needs_header_write(arg)
+  if self.is_readonly() && (writes || auto_vacuum_write) && !journal_mode { return Err(readonly_error()) }
   let commits = stmt is CommitTx || (stmt is Release(name) && self.catalog.would_release_end_tx(name) is Ok(true))
-  guard self.file is Some(file) else { return self.run_unlocked(stmt, params, activity) }
-  let use_writer = writes && !self.readonly
+  guard self.file is Some(file) else { return self.run_unlocked(stmt, params, activity, step_counter) }
+  let use_writer = (writes || auto_vacuum_write) && !self.is_readonly()
   let staged = self.active_returning_stmts > 0 || (activity is Some(_) && returns_rows(stmt))
-  let exclusive_start = !self.readonly && stmt is BeginTx(Exclusive)
+  let exclusive_start = !self.is_readonly() && stmt is BeginTx(Exclusive)
   let exclusive = (commits && self.catalog.txn is Some(_)) ||
-  (use_writer && !self.catalog.in_transaction() && !staged) || (journal_mode && !self.readonly)
+  (use_writer && !self.catalog.in_transaction() && !staged) || (journal_mode && !self.is_readonly()) || auto_vacuum_write
   // Resolve the current journal mode under the file view before granting a
   // long exclusive lock. WAL uses only the normal writer reservation.
   self.with_file_view(file, use_writer || starts_write, exclusive, use_writer, fn() {
     let keep_exclusive = exclusive_start && self.catalog.journal_mode != "wal"
     if keep_exclusive { self.lock_file_view(file, true)? }
-    let result = self.run_unlocked(stmt, params, activity)
+    let result = self.run_unlocked(stmt, params, activity, step_counter)
     if result is Ok(_) && keep_exclusive { file.exclusive_tx = true }
     result
   })
 }
 
-fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::QueryParams, activity : Option[StatementActivity]) -> Result[sqlite_sql::ExecResult, SqliteError] {
+fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::QueryParams, activity : Option[StatementActivity], step_counter : Option[StepCounter]) -> Result[sqlite_sql::ExecResult, SqliteError] {
   let catalog = self.catalog
   catalog.error = None
-  if self.readonly && stmt is Pragma(name, Some(arg)) && sqlite_sql::ascii_eq_ignore_case(name, "journal_mode") {
+  if self.is_readonly() && stmt is Pragma(name, Some(arg)) && sqlite_sql::ascii_eq_ignore_case(name, "journal_mode") {
     if pragma_argument(Some(arg)) is Some(expr) {
       let mode = pragma_text_arg(expr)
       if self.filename != "" && (mode == "wal") != (catalog.journal_mode == "wal") &&
@@ -612,6 +648,20 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
       }
     }
     return self.pragma_result(["journal_mode"], [[sqlite_sql::Value::Text(catalog.journal_mode)]])
+  }
+  if stmt is Pragma(name, arg) {
+    match self.storage_pragma(sqlite_sql::ascii_lower_string(name), arg) {
+      Some(res) => {
+        if step_counter is Some(sc) { sc.steps = sc.steps + 1L }
+        let key = sqlite_sql::ascii_lower_string(name)
+        if res is Ok(_) && (key == "page_count" || key == "freelist_count") && catalog.in_transaction() {
+          if self.file is Some(file) { self.pin_read(file)? }
+          self.read_tx = true
+        }
+        return res
+      }
+      None => ()
+    }
   }
   let original_marks = catalog.savepoints.length()
   sql_result(catalog.check_shadow_mutation(stmt))?
@@ -622,9 +672,29 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
     _ => stmt
   }
   let mut read_started = false
+  let mut progress_ops = 0
+  let n_ops = self.progress_n_ops
+  let p_handler = self.progress_handler
+  let needs_step_hook = step_counter is Some(_) || (n_ops > 0 && p_handler is Some(_))
+  let step_hook : Option[() -> Result[Unit, sqlite_sql::SqlError]] =
+  if needs_step_hook {
+    Some(fn() {
+      if step_counter is Some(sc) { sc.steps = sc.steps + 1L }
+      if n_ops > 0 && p_handler is Some(cb) {
+        progress_ops = progress_ops + 1
+        if progress_ops >= n_ops {
+          progress_ops = 0
+          if cb() { return Err(sqlite_sql::SqlError::Runtime("interrupted")) }
+        }
+      }
+      Ok(())
+    })
+  } else { None }
   let execution = if bound is Select(_) || bound is Pragma(_, _) {
-    sqlite_sql::CatalogExtHooks::{ ..ext, read_started: Some(fn() { read_started = true }) }
-  } else { ext }
+    sqlite_sql::CatalogExtHooks::{ ..ext, read_started: Some(fn() { read_started = true }), on_vm_step: step_hook }
+  } else {
+    sqlite_sql::CatalogExtHooks::{ ..ext, on_vm_step: step_hook }
+  }
   let mut result = sqlite_sql::execute_stmt_with_ext(catalog, bound, params, execution, constraint_cache=Some(catalog.constraint_cache))
   if catalog.error is Some(error) {
     result = Err(error)
@@ -637,6 +707,14 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
       Ok(_) => sql_result(catalog.commit_stmt_savepoint(token))?
       Err(_) => sql_result(catalog.rollback_stmt_savepoint(token))?
     }
+  }
+  if result is Err(sqlite_sql::SqlError::Runtime("interrupted")) && writes_file(stmt) && catalog.in_transaction() && catalog.txn is Some(_) {
+    let _ = catalog.finish_txn(false)
+    self.read_tx = false
+    self.write_tx_reserved = false
+  }
+  if result is Ok(_) && !self.is_readonly() && (stmt is BeginTx(Immediate) || stmt is BeginTx(Exclusive)) {
+    self.write_tx_reserved = true
   }
   let returning = result is Ok(rows) && rows.rows.length() > 0 && activity is Some(_) && returns_rows(stmt)
   let reader_row = result is Ok(rows) && rows.rows.length() > 0 && activity is Some(_) && read_started
@@ -655,6 +733,7 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
   }
   if !catalog.in_transaction() {
     self.read_tx = false
+    self.write_tx_reserved = false
     if catalog.txn is Some(_) && self.active_returning_stmts == 0 {
       // An empty RETURNING may still have opened a write transaction. In
       // rollback mode, its publication needs the same lock as other commits.
@@ -805,9 +884,161 @@ fn Db::pragma_result(self : Db, columns : Array[String], rows : Array[Array[sqli
   Ok(sqlite_sql::ExecResult::{ columns, rows, changes: self.catalog.changed, last_insert_rowid: self.catalog.last_rowid })
 }
 
+fn parse_auto_vacuum_arg(expr : sqlite_sql::Expr) -> Option[Int64] {
+  match pragma_text_arg(expr) {
+    "none" | "0" => Some(0L)
+    "full" | "1" => Some(1L)
+    "incremental" | "2" => Some(2L)
+    _ => match pragma_int_arg(expr) {
+      Some(v) if v >= 0L && v <= 2L => Some(v)
+      _ => None
+    }
+  }
+}
+
+fn parse_pragma_bool_arg(expr : sqlite_sql::Expr) -> Option[Bool] {
+  match pragma_text_arg(expr) {
+    "on" | "true" | "yes" | "1" => Some(true)
+    "off" | "false" | "no" | "0" => Some(false)
+    _ => match pragma_int_arg(expr) {
+      Some(v) => Some(v != 0L)
+      None => None
+    }
+  }
+}
+
+fn Db::auto_vacuum_needs_header_write(self : Db, arg : sqlite_sql::PragmaArg) -> Bool {
+  guard pragma_argument(Some(arg)) is Some(expr) && parse_auto_vacuum_arg(expr) is Some(target) else { return false }
+  let cur = self.catalog.get_auto_vacuum()
+  self.catalog.pager().page_count() > 0U && ((cur == 1L && target == 2L) || (cur == 2L && target == 1L))
+}
+
+fn Db::storage_pragma(self : Db, name : String, arg : Option[sqlite_sql::PragmaArg]) -> Option[Result[sqlite_sql::ExecResult, SqliteError]] {
+  let expr = pragma_argument(arg)
+  match name {
+    "page_size" => {
+      if expr is Some(value) {
+        if self.catalog.pager().page_count() == 0U && self.codec is None && pragma_int_arg(value) is Some(n) {
+          let sz = n.to_int()
+          if sz >= 512 && sz <= 65536 && (sz & (sz - 1)) == 0 {
+            self.catalog.page_size = sz
+            if self.catalog.writer is Rollback(_) {
+              let disk = self.catalog.storage.writable()
+              let st = if self.catalog.journal_mode == "memory" { sqlite_storage::memory_journal(disk) } else { disk }
+              if sqlite_storage::WritePager::open_with_codec(st, sz, self.catalog.codec) is Ok(wp) {
+                self.catalog.writer = Rollback(wp)
+              }
+            }
+          }
+        }
+        Some(self.pragma_result([], []))
+      } else {
+        let pager = self.catalog.pager()
+        let sz = if pager.page_count() > 0U { pager.header().page_size } else { self.catalog.page_size }
+        Some(self.pragma_result(["page_size"], [[sqlite_sql::Value::Integer(sz.to_int64())]]))
+      }
+    }
+    "page_count" => {
+      let count = self.catalog.pager().page_count().to_int64()
+      Some(self.pragma_result(["page_count"], [[sqlite_sql::Value::Integer(count)]]))
+    }
+    "freelist_count" => {
+      let count = self.catalog.header_value(36)
+      if self.catalog.error is Some(err) {
+        self.catalog.error = None
+        return Some(Err(map_sql_error(err)))
+      }
+      Some(self.pragma_result(["freelist_count"], [[sqlite_sql::Value::Integer(count)]]))
+    }
+    "auto_vacuum" => {
+      match expr {
+        None => {
+          let av = self.catalog.get_auto_vacuum()
+          if self.catalog.error is Some(err) {
+            self.catalog.error = None
+            return Some(Err(map_sql_error(err)))
+          }
+          Some(self.pragma_result(["auto_vacuum"], [[sqlite_sql::Value::Integer(av)]]))
+        }
+        Some(value) => {
+          if parse_auto_vacuum_arg(value) is Some(target) {
+            let pager = self.catalog.pager()
+            if pager.page_count() > 0U {
+              let cur = self.catalog.get_auto_vacuum()
+              if (cur == 1L && target == 2L) || (cur == 2L && target == 1L) {
+                let inc = target == 2L
+                let txn = match sql_result(self.catalog.ensure_header_txn()) {
+                  Ok(t) => t
+                  Err(err) => return Some(Err(err))
+                }
+                if sql_result(storage_result(txn.set_incremental_vacuum_flag(inc))) is Err(err) {
+                  if !self.catalog.in_transaction() { let _ = self.catalog.finish_txn(false) }
+                  return Some(Err(err))
+                }
+                if !self.catalog.in_transaction() {
+                  if sql_result(self.catalog.finish_txn(true)) is Err(err) {
+                    return Some(Err(err))
+                  }
+                }
+              }
+            }
+          }
+          Some(self.pragma_result([], []))
+        }
+      }
+    }
+    "incremental_vacuum" => {
+      if self.is_readonly() { return Some(Err(readonly_error())) }
+      let av = self.catalog.get_auto_vacuum()
+      let fl = self.catalog.header_value(36)
+      if av == 2L && fl > 0L {
+        return Some(Err(sqlite_error(SQLITE_ERROR, "incremental_vacuum with auto_vacuum=2 freelist pages is unsupported")))
+      }
+      Some(self.pragma_result([], []))
+    }
+    _ => None
+  }
+}
+
 fn Db::connection_pragma(self : Db, name : String, arg : Option[sqlite_sql::PragmaArg]) -> Option[Result[sqlite_sql::ExecResult, SqliteError]] {
   let expr = pragma_argument(arg)
   match name {
+    "locking_mode" => {
+      if expr is Some(value) {
+        let mode = pragma_text_arg(value)
+        if mode == "normal" || mode == "exclusive" { self.locking_mode = mode }
+      }
+      Some(self.pragma_result(["locking_mode"], [[sqlite_sql::Value::Text(self.locking_mode)]]))
+    }
+    "cache_size" => {
+      if expr is Some(value) {
+        if pragma_int_arg(value) is Some(sz) { self.cache_size = sz }
+        Some(self.pragma_result([], []))
+      } else {
+        Some(self.pragma_result(["cache_size"], [[sqlite_sql::Value::Integer(self.cache_size)]]))
+      }
+    }
+    "journal_size_limit" => {
+      if expr is Some(value) && pragma_int_arg(value) is Some(lim) {
+        self.journal_size_limit = if lim < -1L { -1L } else { lim }
+      }
+      Some(self.pragma_result(["journal_size_limit"], [[sqlite_sql::Value::Integer(self.journal_size_limit)]]))
+    }
+    "query_only" => {
+      if expr is Some(value) {
+        if parse_pragma_bool_arg(value) is Some(on) { self.query_only = on }
+        Some(self.pragma_result([], []))
+      } else {
+        Some(self.pragma_result(["query_only"], [[sqlite_sql::Value::Integer(if self.query_only { 1L } else { 0L })]]))
+      }
+    }
+    "database_list" => {
+      Some(self.pragma_result(["seq", "name", "file"], [[
+        sqlite_sql::Value::Integer(0L),
+        sqlite_sql::Value::Text("main"),
+        sqlite_sql::Value::Text(self.db_filename("main")),
+      ]]))
+    }
     "busy_timeout" => {
       if expr is Some(value) && pragma_int_arg(value) is Some(ms) {
         self.busy_timeout_ms = if ms < 0L { 0 } else if ms > 2147483647L { 2147483647 } else { ms.to_int() }
@@ -932,4 +1163,183 @@ pub fn Db::register_virtual_table(self : Db, module : dyn sqlite_ext::VirtualTab
   self.require_open()?
   self.catalog.extensions.register_module(module)
   Ok(())
+}
+
+pub fn Db::set_progress_handler(self : Db, n_ops : Int, handler : Option[() -> Bool]) -> Unit {
+  if n_ops <= 0 || handler is None {
+    self.progress_n_ops = 0
+    self.progress_handler = None
+  } else {
+    self.progress_n_ops = n_ops
+    self.progress_handler = handler
+  }
+}
+
+pub fn Db::set_commit_hook(self : Db, hook : Option[() -> Bool]) -> Unit {
+  self.catalog.commit_hook = hook
+}
+
+pub fn Db::cache_misses(self : Db, reset : Bool = false) -> Int64 {
+  let n = self.catalog.cache_counter.misses
+  if reset { self.catalog.cache_counter.misses = 0L }
+  n
+}
+
+fn Db::snapshot_pages(self : Db) -> Result[(Int, Array[Bytes]), SqliteError] {
+  let read_all = fn() -> Result[(Int, Array[Bytes]), SqliteError] {
+    let pager = self.catalog.pager()
+    let count = pager.page_count()
+    let page_size = if count > 0U { pager.header().page_size } else { self.catalog.page_size }
+    let pages : Array[Bytes] = []
+    let mut p = 1U
+    while p <= count {
+      pages.push(sql_result(storage_result(pager.read_page(p)))?)
+      p = p + 1U
+    }
+    Ok((page_size, pages))
+  }
+  match self.file {
+    Some(file) => self.with_file_view(file, false, false, false, read_all)
+    None => read_all()
+  }
+}
+
+fn new_empty_page_one(page_size : Int, reserved : Int, wal : Bool, base_cc : UInt, next_sc : UInt) -> Bytes {
+  let page = Bytes::new(page_size)
+  let magic = ImmBytes::from_string("SQLite format 3")
+  for i in 0..<magic.length() { page[i] = magic[i] }
+  let ps_val = if page_size == 65536 { 1 } else { page_size }
+  page[16] = ((ps_val >> 8) & 0xFF).to_byte()
+  page[17] = (ps_val & 0xFF).to_byte()
+  let ver = if wal { 2.to_byte() } else { 1.to_byte() }
+  page[18] = ver
+  page[19] = ver
+  page[20] = reserved.to_byte()
+  page[21] = 64.to_byte()
+  page[22] = 32.to_byte()
+  page[23] = 32.to_byte()
+  put32_bytes(page, 24, base_cc)
+  put32_bytes(page, 28, 1U)
+  put32_bytes(page, 40, next_sc)
+  put32_bytes(page, 44, 4U)
+  put32_bytes(page, 56, 1U)
+  put32_bytes(page, 92, base_cc)
+  put32_bytes(page, 96, 3055000U)
+  page[100] = 13.to_byte()
+  let usable = page_size - reserved
+  page[105] = ((usable >> 8) & 0xFF).to_byte()
+  page[106] = (usable & 0xFF).to_byte()
+  page
+}
+
+fn Db::restore_snapshot_pages(self : Db, page_size : Int, pages : Array[Bytes]) -> Result[Unit, SqliteError] {
+  let dst_pager = self.catalog.pager()
+  let dst_count = dst_pager.page_count()
+  let dst_page_size = if dst_count > 0U { dst_pager.header().page_size } else { self.catalog.page_size }
+  let dst_is_wal = self.catalog.journal_mode == "wal"
+  // Non-empty destination with different page size: refuse before any write (no non-atomic bare overwrite).
+  if dst_count > 0U && page_size != dst_page_size {
+    return Err(readonly_error())
+  }
+  if self.codec is Some(c) && c.page_size() != page_size {
+    return Err(readonly_error())
+  }
+  if pages.length() == 0 {
+    if dst_count > 0U {
+      let dp1 = sql_result(storage_result(dst_pager.read_page(1U)))?
+      let old_dst_cc = u32_at(dp1, 24)
+      let old_dst_sc = u32_at(dp1, 40)
+      let reserved = match self.codec { Some(c) => c.reserved_bytes(); None => 0 }
+      let empty_p1 = new_empty_page_one(page_size, reserved, dst_is_wal, old_dst_cc, old_dst_sc + 1U)
+      let saved_hook = self.catalog.commit_hook
+      self.catalog.commit_hook = None
+      let txn = match sql_result(self.catalog.ensure_header_txn()) {
+        Ok(t) => t
+        Err(err) => { self.catalog.commit_hook = saved_hook; return Err(err) }
+      }
+      if sql_result(storage_result(txn.replace_all_pages([empty_p1]))) is Err(err) {
+        let _ = self.catalog.finish_txn(false)
+        self.catalog.commit_hook = saved_hook
+        return Err(err)
+      }
+      let commit_res = sql_result(self.catalog.finish_txn(true))
+      self.catalog.commit_hook = saved_hook
+      commit_res?
+      self.catalog.page_size = page_size
+      return sql_result(self.catalog.reload_catalog_objects())
+    }
+    return Ok(())
+  }
+  let (old_dst_cc, old_dst_sc) = if dst_count > 0U {
+    let dp1 = sql_result(storage_result(dst_pager.read_page(1U)))?
+    (u32_at(dp1, 24), u32_at(dp1, 40))
+  } else { (0U, 0U) }
+  let page1 = pages[0].slice(0, page_size)
+  let src_cc = u32_at(page1, 24)
+  let src_sc = u32_at(page1, 40)
+  let base_cc = if src_cc > old_dst_cc { src_cc } else { old_dst_cc }
+  let next_sc = (if src_sc > old_dst_sc { src_sc } else { old_dst_sc }) + 1U
+  put32_bytes(page1, 24, base_cc)
+  put32_bytes(page1, 40, next_sc)
+  put32_bytes(page1, 92, base_cc)
+  put32_bytes(page1, 96, 3055000U)
+  if dst_is_wal {
+    page1[18] = 2.to_byte()
+    page1[19] = 2.to_byte()
+  } else {
+    page1[18] = 1.to_byte()
+    page1[19] = 1.to_byte()
+  }
+  let staged_pages : Array[Bytes] = []
+  staged_pages.push(page1)
+  let mut idx = 1
+  while idx < pages.length() {
+    staged_pages.push(pages[idx])
+    idx = idx + 1
+  }
+  // Empty destination with different page size: switch writer page_size before starting txn.
+  if dst_count == 0U && page_size != dst_page_size && !dst_is_wal {
+    self.catalog.page_size = page_size
+    let disk = self.catalog.storage.writable()
+    let st = if self.catalog.journal_mode == "memory" { sqlite_storage::memory_journal(disk) } else { disk }
+    self.catalog.writer = Rollback(sql_result(storage_result(sqlite_storage::WritePager::open_with_codec(st, page_size, self.catalog.codec)))?)
+  }
+  // Transactional atomic write through destination's own WritePager / WalWriter.
+  let saved_hook = self.catalog.commit_hook
+  self.catalog.commit_hook = None
+  let txn = match sql_result(self.catalog.ensure_header_txn()) {
+    Ok(t) => t
+    Err(err) => { self.catalog.commit_hook = saved_hook; return Err(err) }
+  }
+  let stage_res = sql_result(storage_result(txn.replace_all_pages(staged_pages)))
+  if stage_res is Err(err) {
+    let _ = self.catalog.finish_txn(false)
+    self.catalog.commit_hook = saved_hook
+    return Err(err)
+  }
+  let commit_res = sql_result(self.catalog.finish_txn(true))
+  self.catalog.commit_hook = saved_hook
+  commit_res?
+  self.catalog.page_size = page_size
+  sql_result(self.catalog.reload_catalog_objects())
+}
+
+pub fn Db::backup_from(self : Db, src : Db) -> Result[Unit, SqliteError] {
+  self.require_open()?
+  src.require_open()?
+  if self.is_readonly() { return Err(readonly_error()) }
+  if self.filename != "" && self.filename == src.filename {
+    return Err(sqlite_error(SQLITE_ERROR, "source and destination must be distinct"))
+  }
+  if src.catalog.txn is Some(_) || src.write_tx_reserved {
+    return Err(sqlite_error(SQLITE_BUSY, "database is locked"))
+  }
+  if self.catalog.in_transaction() || self.catalog.txn is Some(_) || self.active_readers > 0 {
+    return Err(sqlite_error(SQLITE_BUSY, "database is locked"))
+  }
+  let (page_size, pages) = src.snapshot_pages()?
+  match self.file {
+    Some(file) => self.with_file_view(file, true, true, true, fn() { self.restore_snapshot_pages(page_size, pages) })
+    None => self.restore_snapshot_pages(page_size, pages)
+  }
 }
