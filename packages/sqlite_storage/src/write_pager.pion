@@ -1,0 +1,308 @@
+import "sqlite_verify_core"
+
+pub struct WritePager {
+  storage : dyn WritableStorage
+  page_size : Int
+  codec : Option[dyn PageCodec]
+  converting_wal : Bool
+  mut active : Bool
+}
+
+enum TxState { Editing, Preparing, Prepared, Done }
+
+enum TxOwner { RollbackWriter(WritePager), WalOwner(WalWriter) }
+
+struct PageSavepoint {
+  page_count : UInt
+  undo : Map[UInt, Option[Bytes]]
+}
+
+pub struct WriteTxn {
+  owner : TxOwner
+  base : Pager
+  base_header : Bytes
+  mut page_count : UInt
+  dirty : Map[UInt, Bytes]
+  mut undo : Option[Map[UInt, Option[Bytes]]]
+  savepoints : Array[PageSavepoint]
+  mut state : TxState
+}
+
+pub fn WritePager::open(storage : dyn WritableStorage, page_size : Int) -> Result[WritePager, StorageError] {
+  WritePager::open_with_codec(storage, page_size, None)
+}
+
+pub fn WritePager::open_with_codec(storage : dyn WritableStorage, page_size : Int, codec : Option[dyn PageCodec]) -> Result[WritePager, StorageError] {
+  if !power_of_two(page_size.to_uint(), 512U, 65536U) { return Err(Corrupt) }
+  if codec is Some(c) && (c.page_size() != page_size || c.reserved_bytes() < 0 || c.reserved_bytes() > 255 || page_size - c.reserved_bytes() < 480) {
+    return Err(Corrupt)
+  }
+  if storage.reader().wal_len() != 0L { return Err(Io("SQLite write pager requires rollback mode without auto-vacuum and a complete main image")) }
+  recover_journal_with_codec(storage, codec)?
+  Ok(WritePager::{ storage, page_size, codec, active: false, converting_wal: false })
+}
+
+fn new_database(page_size : Int, reserved : Int = 0) -> Bytes {
+  let page = Bytes::new(page_size)
+  let magic = ImmBytes::from_string("SQLite format 3")
+  for i in 0..<magic.length() { page[i] = magic[i] }
+  put16(page, 16, if page_size == 65536 { 1 } else { page_size })
+  page[18] = 1.to_byte()
+  page[19] = 1.to_byte()
+  page[20] = reserved.to_byte()
+  page[21] = 64.to_byte()
+  page[22] = 32.to_byte()
+  page[23] = 32.to_byte()
+  put32(page, 28, 1U)
+  put32(page, 44, 4U)
+  put32(page, 56, 1U)
+  page[100] = 13.to_byte()
+  put16(page, 105, page_size - reserved)
+  page
+}
+
+pub fn WritePager::begin(self : WritePager) -> Result[WriteTxn, StorageError] {
+  if self.active { return Err(Io("SQLite storage is busy")) }
+  let storage = self.storage
+  let codec = self.codec
+  recover_journal_with_codec(storage, codec)?
+  let reader = storage.reader()
+  if reader.wal_len() != 0L { return Err(Io("SQLite write pager requires rollback mode without auto-vacuum and a complete main image")) }
+  let size = storage.file_len()?
+  let base = Pager::open_with_codec(reader, codec)?
+  if size != base.page_count.to_int64() * base.header.page_size.to_int64() { return Err(Io("SQLite write pager requires rollback mode without auto-vacuum and a complete main image")) }
+  let original = if size == 0L { Bytes::new(0) } else { read_main_prefix(reader, codec)? }
+  // Pointer-map pages and WAL require different allocation and commit protocols.
+  let version = if self.converting_wal { 2 } else { 1 }
+  if size != 0L && (original[18].to_int() != version || original[19].to_int() != version || be32(original, 52) != 0U) {
+    return Err(Io("SQLite write pager requires rollback mode without auto-vacuum and a complete main image"))
+  }
+  if base.header.schema_format > 0 && base.header.schema_format < 4 {
+    return Err(Io("SQLite writes require schema format 4"))
+  }
+  let dirty : Map[UInt, Bytes] = Map::new()
+  let mut header = base.header
+  let mut page_count = base.page_count
+  if size == 0L {
+    let page = new_database(self.page_size, reserved = match codec { Some(c) => c.reserved_bytes(); None => 0 })
+    header = checked(sqlite_verify_core::parse_header(page))?
+    dirty.set(1U, page)
+    page_count = 1U
+  } else if header.encoding is None {
+    header = sqlite_verify_core::DbHeader::{ ..header, encoding: Some(sqlite_verify_core::TextEnc::Utf8) }
+  }
+  let tx = WriteTxn::{ owner: RollbackWriter(self), base: Pager::{ ..base, header }, base_header: original, page_count, dirty, undo: None, savepoints: [], state: Editing }
+  validate_freelist(tx)?
+  self.active = true
+  Ok(tx)
+}
+
+pub fn WriteTxn::view(self : WriteTxn) -> Pager {
+  Pager::{ ..self.base, dirty: Some(self.dirty), page_count: self.page_count }
+}
+
+fn WriteTxn::read_page(self : WriteTxn, page : UInt) -> Result[Bytes, StorageError] {
+  self.view().read_page(page)
+}
+
+fn WriteTxn::stage(self : WriteTxn, page : UInt, data : Bytes) -> Unit {
+  if self.undo is Some(undo) && undo.get(page) is None {
+    undo.set(page, self.dirty.get(page))
+  }
+  for savepoint in self.savepoints {
+    if savepoint.undo.get(page) is None { savepoint.undo.set(page, self.dirty.get(page)) }
+  }
+  self.dirty.set(page, data)
+}
+
+/// Capture changes at page granularity. Tokens are scoped to this transaction.
+pub fn WriteTxn::savepoint(self : WriteTxn) -> Int {
+  let index = self.savepoints.length()
+  self.savepoints.push(PageSavepoint::{ page_count: self.page_count, undo: Map::new() })
+  index
+}
+
+pub fn WriteTxn::release(self : WriteTxn, mark : Int) -> Result[Unit, StorageError] {
+  if !(self.state is Editing) || mark < 0 || mark >= self.savepoints.length() { return Err(Corrupt) }
+  self.savepoints.truncate(mark)
+  Ok(())
+}
+
+pub fn WriteTxn::rollback_to(self : WriteTxn, mark : Int) -> Result[Unit, StorageError] {
+  if !(self.state is Editing) || mark < 0 || mark >= self.savepoints.length() { return Err(Corrupt) }
+  let savepoint = self.savepoints[mark]
+  self.page_count = savepoint.page_count
+  for page in savepoint.undo.keys() {
+    match savepoint.undo.get(page) {
+      Some(Some(data)) => self.dirty.set(page, data)
+      Some(None) => { let _ = self.dirty.remove(page) }
+      None => ()
+    }
+  }
+  self.savepoints.truncate(mark + 1)
+  savepoint.undo.clear()
+  Ok(())
+}
+
+// Keep earlier edits intact when a single operation discovers corrupt input or
+// fails to allocate. Every mutation stages a fresh page instead of aliasing it.
+fn edit[T](tx : WriteTxn, operation : () -> Result[T, StorageError]) -> Result[T, StorageError] {
+  if !(tx.state is Editing) { return Err(Io("SQLite storage is busy")) }
+  let before = tx.page_count
+  let undo : Map[UInt, Option[Bytes]] = Map::new()
+  tx.undo = Some(undo)
+  let result = operation()
+  tx.undo = None
+  if result is Err(_) {
+    tx.page_count = before
+    for number in undo.keys() {
+      match undo.get(number) {
+        Some(Some(data)) => tx.dirty.set(number, data)
+        Some(None) => { let _ = tx.dirty.remove(number) }
+        None => ()
+      }
+    }
+  }
+  result
+}
+
+fn set_header_field(tx : WriteTxn, field : Int, value : UInt) -> Result[Unit, StorageError] {
+  let page = tx.read_page(1U)?
+  put32(page, field, value)
+  tx.stage(1U, page)
+  Ok(())
+}
+
+pub fn WriteTxn::set_schema_cookie(self : WriteTxn, cookie : UInt) -> Result[Unit, StorageError] {
+  edit(self, fn() { set_header_field(self, 40, cookie) })
+}
+
+pub fn WriteTxn::set_user_version(self : WriteTxn, version : UInt) -> Result[Unit, StorageError] {
+  edit(self, fn() { set_header_field(self, 60, version) })
+}
+
+pub fn WriteTxn::set_application_id(self : WriteTxn, id : UInt) -> Result[Unit, StorageError] {
+  edit(self, fn() { set_header_field(self, 68, id) })
+}
+
+fn same_file(tx : WriteTxn, storage : dyn WritableStorage) -> Result[Bool, StorageError] {
+  let size = tx.base.header.page_size
+  if storage.file_len()? != tx.base.page_count.to_int64() * size.to_int64() { return Ok(false) }
+  if tx.base.page_count == 0U { return Ok(true) }
+  let header = read_main_prefix(storage.reader(), tx.base.codec)?
+  for i in 0..<100 { if header[i] != tx.base_header[i] { return Ok(false) } }
+  Ok(true)
+}
+
+fn stage_commit_header(tx : WriteTxn, wal : Bool) -> Result[Unit, StorageError] {
+  let page = tx.read_page(1U)?
+  let counter = be32(page, 24) + 1U
+  if wal {
+    page[18] = 2.to_byte()
+    page[19] = 2.to_byte()
+  }
+  put32(page, 24, counter)
+  put32(page, 28, tx.page_count)
+  if be32(page, 44) == 0U { put32(page, 44, 4U) }
+  if be32(page, 56) == 0U { put32(page, 56, 1U) }
+  put32(page, 92, counter)
+  put32(page, 96, 3055000U)
+  tx.stage(1U, page)
+  Ok(())
+}
+
+fn core_mode(mode : JournalMode) -> sqlite_verify_core::JournalMode {
+  match mode {
+    Delete => sqlite_verify_core::JournalMode::Delete
+    Truncate => sqlite_verify_core::JournalMode::Truncate
+    Persist => sqlite_verify_core::JournalMode::Persist
+  }
+}
+
+fn start_rollback_commit(tx : WriteTxn, storage : dyn WritableStorage, mode : JournalMode) -> Result[(Array[UInt], sqlite_verify_core::TxJournalSm, Option[sqlite_verify_core::TxIoOp]), StorageError] {
+  if !(tx.state is Editing) { return Err(Io("SQLite storage is busy")) }
+  if !same_file(tx, storage)? || journal_header(storage)? is Some(_) { return Err(Io("SQLite storage is busy")) }
+  let initial = sqlite_verify_core::TxJournalSm::TxClean(core_mode(mode))
+  if tx.dirty.keys().length() == 0 { return Ok(([], initial, None)) }
+  stage_commit_header(tx, false)?
+  let dirty = tx.dirty.keys()
+  guard tx.dirty.get(1U) is Some(page_one) else { return Err(Corrupt) }
+  let (recording, write) = checked(sqlite_verify_core::next_tx_journal(initial, sqlite_verify_core::TxJournalEvent::TxBegin))?
+  guard write is Some(WriteOldImages) else { return Err(Corrupt) }
+  tx.state = Preparing
+  let publication = write_before_images(storage, tx.base.page_count, tx.base.header.page_size, dirty, be32(page_one, 24), tx.base.codec)?
+  let (syncing, sync) = checked(sqlite_verify_core::next_tx_journal(recording, sqlite_verify_core::TxJournalEvent::OldImagesWritten))?
+  guard sync is Some(TxSyncJournal) else { return Err(Corrupt) }
+  sync_before_images(storage, publication)?
+  tx.state = Prepared
+  let (writing, next) = checked(sqlite_verify_core::next_tx_journal(syncing, sqlite_verify_core::TxJournalEvent::TxJournalSynced))?
+  Ok((dirty, writing, next))
+}
+
+fn write_staged(tx : WriteTxn, number : UInt) -> Result[Unit, StorageError] {
+  if !(tx.state is Prepared) { return Err(Io("SQLite storage is busy")) }
+  guard tx.owner is RollbackWriter(writer) && tx.dirty.get(number) is Some(data) else { return Err(Corrupt) }
+  write_main_page(writer.storage, writer.codec, number, data)
+}
+
+pub fn WriteTxn::commit(self : WriteTxn, mode : JournalMode) -> Result[Unit, StorageError] {
+  guard self.owner is RollbackWriter(writer) else { return Err(Io("use commit_wal for a WAL transaction")) }
+  let storage = writer.storage
+  let (dirty, initial, first) = start_rollback_commit(self, storage, mode)?
+  let mut state = initial
+  let mut next = first
+  while next is Some(op) {
+    let event = match op {
+      WriteDirtyPages => {
+        for number in dirty { write_staged(self, number)? }
+        storage.truncate(self.page_count.to_int64() * self.base.header.page_size.to_int64())?
+        sqlite_verify_core::TxJournalEvent::DirtyPagesWritten
+      }
+      SyncMain => {
+        storage.sync()?
+        sqlite_verify_core::TxJournalEvent::MainSynced
+      }
+      FinalizeJournal(final_mode) => {
+        // Once finalization starts, reopen after an error to determine S0/S1.
+        self.state = Done
+        writer.active = false
+        match final_mode {
+          sqlite_verify_core::JournalMode::Delete => storage.journal_delete()?
+          sqlite_verify_core::JournalMode::Truncate => storage.journal_truncate(0L)?
+          sqlite_verify_core::JournalMode::Persist => storage.journal_write(0L, Bytes::new(journal_header_size))?
+        }
+        sqlite_verify_core::TxJournalEvent::JournalFinalized
+      }
+      SyncDirOrJournal(final_mode) => {
+        // WritableStorage::journal_delete includes the directory fence.
+        if !(final_mode is sqlite_verify_core::JournalMode::Delete) { storage.journal_sync()? }
+        sqlite_verify_core::TxJournalEvent::FinalizationSynced
+      }
+      _ => return Err(Corrupt)
+    }
+    let (after, following) = checked(sqlite_verify_core::next_tx_journal(state, event))?
+    state = after
+    next = following
+  }
+  if dirty.length() != 0 && !(state is TxCommitted) { return Err(Corrupt) }
+  self.state = Done
+  writer.active = false
+  Ok(())
+}
+
+pub fn WriteTxn::rollback(self : WriteTxn) -> Result[Unit, StorageError] {
+  guard !(self.state is Done) else { return Err(Io("SQLite storage is busy")) }
+  match self.owner {
+    RollbackWriter(writer) => {
+      match self.state {
+        Preparing => finish_journal(writer.storage, Delete)?
+        Prepared => recover_journal_with_codec(writer.storage, writer.codec)?
+        _ => ()
+      }
+      writer.active = false
+    }
+    WalOwner(writer) => writer.active = false
+  }
+  self.state = Done
+  Ok(())
+}

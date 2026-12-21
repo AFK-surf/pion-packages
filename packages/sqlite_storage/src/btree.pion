@@ -1,0 +1,330 @@
+import "sqlite_verify_core"
+
+enum PageKind { TableLeaf, TableInterior, IndexLeaf, IndexInterior }
+
+struct BtreePage {
+  number : UInt
+  bytes : Bytes
+  kind : PageKind
+  count : Int
+  pointer_start : Int
+  content_start : Int
+  right_child : UInt
+}
+
+fn PageKind::interior(self : PageKind) -> Bool {
+  self is TableInterior || self is IndexInterior
+}
+
+fn read_node(pager : Pager, number : UInt, table : Bool, root : Bool) -> Result[BtreePage, StorageError] {
+  let bytes = pager.read_page(number)?
+  let offset = if number == 1U { 100 } else { 0 }
+  let kind : PageKind = match (bytes[offset].to_int(), table) {
+    (13, true) => TableLeaf
+    (5, true) => TableInterior
+    (10, false) => IndexLeaf
+    (2, false) => IndexInterior
+    _ => return Err(Corrupt)
+  }
+  let count = be16(bytes, offset + 3)
+  let pointers = offset + (if kind.interior() { 12 } else { 8 })
+  let top = be16(bytes, offset + 5)
+  let content = if top == 0 { 65536 } else { top }
+  let usable = pager.header.usable
+  let freeblock = be16(bytes, offset + 1)
+  if content > usable || pointers + 2 * count > content || bytes[offset + 7].to_int() > 60 ||
+  (freeblock != 0 && (freeblock < content || freeblock > usable - 4)) {
+    return Err(Corrupt)
+  }
+  if count == 0 && (!root || (kind.interior() && number != 1U)) { return Err(Corrupt) }
+  let right_child = if kind.interior() { be32(bytes, offset + 8) } else { 0U }
+  Ok(BtreePage::{ number, bytes, kind, count, pointer_start: pointers, content_start: content, right_child })
+}
+
+fn cell_start(page : BtreePage, slot : Int, usable : Int) -> Result[Int, StorageError] {
+  if slot < 0 || slot >= page.count { return Err(Corrupt) }
+  let at = be16(page.bytes, page.pointer_start + 2 * slot)
+  let minimum = if page.kind.interior() { 5 } else { 4 }
+  if at < page.content_start || at > usable - minimum { return Err(Corrupt) }
+  Ok(at)
+}
+
+fn child_at(page : BtreePage, slot : Int, usable : Int) -> Result[UInt, StorageError] {
+  if slot == page.count { return Ok(page.right_child) }
+  let at = cell_start(page, slot, usable)?
+  Ok(be32(page.bytes, at))
+}
+
+fn rowid_at(page : BtreePage, slot : Int, usable : Int) -> Result[Int64, StorageError] {
+  let at = cell_start(page, slot, usable)?
+  let rowid_at = if page.kind is TableInterior {
+    at + 4
+  } else {
+    let (_, next) = checked(sqlite_verify_core::read_varint(page.bytes, at, usable))?
+    next
+  }
+  let (rowid, _) = checked(sqlite_verify_core::read_varint(page.bytes, rowid_at, usable))?
+  Ok(rowid.to_int64())
+}
+
+pub struct TableRow {
+  pub rowid : Int64
+  pub values : Array[SqlValue]
+}
+
+fn table_row_at(pager : Pager, page : BtreePage, slot : Int) -> Result[TableRow, StorageError] {
+  let usable = pager.header.usable
+  let at = cell_start(page, slot, usable)?
+  let (length, rowid_at) = checked(sqlite_verify_core::read_varint(page.bytes, at, usable))?
+  let (rowid, next) = checked(sqlite_verify_core::read_varint(page.bytes, rowid_at, usable))?
+  let payload = assemble_payload(pager, page, next, length)?
+  let values = decode_record(payload, pager.header.encoding)?
+  Ok(TableRow::{ rowid: rowid.to_int64(), values })
+}
+
+fn index_key_at(pager : Pager, page : BtreePage, slot : Int) -> Result[Array[SqlValue], StorageError] {
+  let usable = pager.header.usable
+  let at = cell_start(page, slot, usable)? + (if page.kind.interior() { 4 } else { 0 })
+  let (length, next) = checked(sqlite_verify_core::read_varint(page.bytes, at, usable))?
+  let payload = assemble_payload(pager, page, next, length)?
+  decode_record(payload, pager.header.encoding)
+}
+
+// An interior frame's slot is the child traversed. When the last frame is an
+// index interior page, its slot instead points at the key just returned.
+struct Frame {
+  page : BtreePage
+  slot : Int
+}
+
+struct TreeCursor {
+  pager : Pager
+  root : UInt
+  table : Bool
+  path : Array[Frame]
+}
+
+fn push_node(cursor : TreeCursor, number : UInt) -> Result[BtreePage, StorageError] {
+  for frame in cursor.path {
+    if frame.page.number == number { return Err(Corrupt) }
+  }
+  let page = read_node(cursor.pager, number, cursor.table, cursor.path.length() == 0)?
+  cursor.path.push(Frame::{ page, slot: 0 })
+  Ok(page)
+}
+
+fn root_exists(cursor : TreeCursor) -> Bool {
+  cursor.pager.page_count != 0U || cursor.root != 1U
+}
+
+fn set_slot(cursor : TreeCursor, page : BtreePage, slot : Int) -> Unit {
+  cursor.path[cursor.path.length() - 1] = Frame::{ page, slot }
+}
+
+fn descend(cursor : TreeCursor, start : UInt, reverse : Bool) -> Result[Unit, StorageError] {
+  let mut number = start
+  while true {
+    let page = push_node(cursor, number)?
+    if !page.kind.interior() {
+      if page.count == 0 {
+        let _ = cursor.path.pop()
+      } else if reverse {
+        set_slot(cursor, page, page.count - 1)
+      }
+      return Ok(())
+    }
+    let slot = if reverse { page.count } else { 0 }
+    set_slot(cursor, page, slot)
+    number = child_at(page, slot, cursor.pager.header.usable)?
+  }
+  Ok(())
+}
+
+fn start_at_edge(cursor : TreeCursor, reverse : Bool) -> Result[Unit, StorageError] {
+  cursor.path.truncate(0)
+  if !root_exists(cursor) { return Ok(()) }
+  descend(cursor, cursor.root, reverse)
+}
+
+// On entry the exhausted child frame has been popped. For indexes the parent
+// cell is the successor. For tables only leaves hold rows.
+fn advance_parent(cursor : TreeCursor, reverse : Bool) -> Result[Unit, StorageError] {
+  while cursor.path.length() != 0 {
+    let frame = cursor.path[cursor.path.length() - 1]
+    let page = frame.page
+    if !cursor.table && frame.slot < page.count { return Ok(()) }
+    let sibling = frame.slot + (if reverse { -1 } else { 1 })
+    if cursor.table && sibling >= 0 && sibling <= page.count {
+      set_slot(cursor, page, sibling)
+      let child = child_at(page, sibling, cursor.pager.header.usable)?
+      return descend(cursor, child, reverse)
+    }
+    let _ = cursor.path.pop()
+  }
+  Ok(())
+}
+
+fn step(cursor : TreeCursor, reverse : Bool) -> Result[Unit, StorageError] {
+  if cursor.path.length() == 0 { return Ok(()) }
+  let frame = cursor.path[cursor.path.length() - 1]
+  let page = frame.page
+  let slot = frame.slot + (if reverse { -1 } else { 1 })
+  if page.kind.interior() {
+    set_slot(cursor, page, slot)
+    let child = child_at(page, slot, cursor.pager.header.usable)?
+    return descend(cursor, child, reverse)
+  }
+  if slot >= 0 && slot < page.count {
+    set_slot(cursor, page, slot)
+    return Ok(())
+  }
+  let _ = cursor.path.pop()
+  advance_parent(cursor, reverse)
+}
+
+pub struct TableCursor { tree : TreeCursor }
+pub struct IndexCursor { tree : TreeCursor }
+
+pub fn TableCursor::open(pager : Pager, root : UInt) -> Result[TableCursor, StorageError] {
+  if (pager.page_count != 0U || root != 1U) &&
+  (root > pager.page_count || !valid_page_number(pager.header.page_size, root)) {
+    return Err(Corrupt)
+  }
+  Ok(TableCursor::{ tree: TreeCursor::{ pager, root, table: true, path: [] } })
+}
+
+pub fn IndexCursor::open(pager : Pager, root : UInt) -> Result[IndexCursor, StorageError] {
+  if root > pager.page_count || !valid_page_number(pager.header.page_size, root) { return Err(Corrupt) }
+  Ok(IndexCursor::{ tree: TreeCursor::{ pager, root, table: false, path: [] } })
+}
+
+fn current_row(cursor : TreeCursor) -> Result[Option[TableRow], StorageError] {
+  if cursor.path.length() == 0 { return Ok(None) }
+  let frame = cursor.path[cursor.path.length() - 1]
+  Ok(Some(table_row_at(cursor.pager, frame.page, frame.slot)?))
+}
+
+fn current_key(cursor : TreeCursor) -> Result[Option[Array[SqlValue]], StorageError] {
+  if cursor.path.length() == 0 { return Ok(None) }
+  let frame = cursor.path[cursor.path.length() - 1]
+  Ok(Some(index_key_at(cursor.pager, frame.page, frame.slot)?))
+}
+
+pub fn TableCursor::first(self : TableCursor) -> Result[Option[TableRow], StorageError] {
+  start_at_edge(self.tree, false)?
+  current_row(self.tree)
+}
+
+pub fn TableCursor::last(self : TableCursor) -> Result[Option[TableRow], StorageError] {
+  start_at_edge(self.tree, true)?
+  current_row(self.tree)
+}
+
+pub fn TableCursor::next(self : TableCursor) -> Result[Option[TableRow], StorageError] {
+  step(self.tree, false)?
+  current_row(self.tree)
+}
+
+pub fn TableCursor::prev(self : TableCursor) -> Result[Option[TableRow], StorageError] {
+  step(self.tree, true)?
+  current_row(self.tree)
+}
+
+/// Position at the smallest rowid greater than or equal to rowid.
+pub fn TableCursor::seek_rowid(self : TableCursor, rowid : Int64) -> Result[Option[TableRow], StorageError] {
+  let tree = self.tree
+  tree.path.truncate(0)
+  if !root_exists(tree) { return Ok(None) }
+  let usable = tree.pager.header.usable
+  let mut number = tree.root
+  while true {
+    let page = push_node(tree, number)?
+    let mut low = 0
+    let mut high = page.count
+    while low < high {
+      let mid = low + (high - low) / 2
+      if rowid_at(page, mid, usable)? < rowid { low = mid + 1 } else { high = mid }
+    }
+    set_slot(tree, page, low)
+    if !page.kind.interior() {
+      if low == page.count {
+        let _ = tree.path.pop()
+        advance_parent(tree, false)?
+      }
+      return current_row(tree)
+    }
+    number = child_at(page, low, usable)?
+  }
+  Ok(None)
+}
+
+pub fn IndexCursor::first(self : IndexCursor) -> Result[Option[Array[SqlValue]], StorageError] {
+  start_at_edge(self.tree, false)?
+  current_key(self.tree)
+}
+
+pub fn IndexCursor::next(self : IndexCursor) -> Result[Option[Array[SqlValue]], StorageError] {
+  step(self.tree, false)?
+  current_key(self.tree)
+}
+
+pub struct IndexTerm {
+  pub collation : sqlite_verify_core::Collation
+  pub descending : Bool
+}
+
+fn compare_key(pager : Pager, record : Array[SqlValue], key : Array[SqlValue], terms : Array[IndexTerm]) -> Result[Int, StorageError] {
+  if record.length() < key.length() { return Err(Corrupt) }
+  let encoding = match pager.header.encoding {
+    Some(encoding) => encoding
+    None => sqlite_verify_core::TextEnc::Utf8
+  }
+  for i in 0..<key.length() {
+    let term = terms[i]
+    let order = sqlite_verify_core::compare_values(disk_value(record[i]), disk_value(key[i]), encoding, term.collation)
+    if order != 0 { return Ok(if term.descending { -order } else { order }) }
+  }
+  Ok(0)
+}
+
+/// Lower bound in the index's on-disk order. Pass a term for each supplied
+/// value. A prefix key positions at its first match, or at its successor.
+pub fn IndexCursor::seek_key(self : IndexCursor, key : Array[SqlValue], terms : Array[IndexTerm]) -> Result[Option[Array[SqlValue]], StorageError] {
+  let tree = self.tree
+  if terms.length() != key.length() { return Err(Corrupt) }
+  for value in key {
+    if value is Text(_, encoding) {
+      guard tree.pager.header.encoding is Some(actual) else { return Err(Corrupt) }
+      if encoding_tag(encoding) != encoding_tag(actual) { return Err(Corrupt) }
+    }
+  }
+  tree.path.truncate(0)
+  let mut number = tree.root
+  while true {
+    let page = push_node(tree, number)?
+    let mut low = 0
+    let mut high = page.count
+    while low < high {
+      let mid = low + (high - low) / 2
+      let record = index_key_at(tree.pager, page, mid)?
+      if compare_key(tree.pager, record, key, terms)? < 0 { low = mid + 1 } else { high = mid }
+    }
+    set_slot(tree, page, low)
+    if !page.kind.interior() {
+      if low == page.count {
+        let _ = tree.path.pop()
+        advance_parent(tree, false)?
+      }
+      return current_key(tree)
+    }
+    number = child_at(page, low, tree.pager.header.usable)?
+  }
+  Ok(None)
+}
+
+/// Test equality of a cursor key prefix with the same collation and encoding
+/// used to position the cursor.
+pub fn IndexCursor::matches_prefix(self : IndexCursor, record : Array[SqlValue], key : Array[SqlValue], terms : Array[IndexTerm]) -> Result[Bool, StorageError] {
+  if terms.length() != key.length() { return Err(Corrupt) }
+  Ok(compare_key(self.tree.pager, record, key, terms)? == 0)
+}

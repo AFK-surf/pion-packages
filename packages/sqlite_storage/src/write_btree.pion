@@ -1,0 +1,230 @@
+import "sqlite_verify_core"
+
+enum TreeKey {
+  Row(Int64)
+  IndexValues(Array[SqlValue], Array[IndexTerm])
+}
+
+fn tx_encoding(tx : WriteTxn) -> sqlite_verify_core::TextEnc {
+  match tx.base.header.encoding { Some(encoding) => encoding; None => sqlite_verify_core::TextEnc::Utf8 }
+}
+
+fn payload_cell(tx : WriteTxn, payload : Bytes, key : TreeKey) -> Result[Bytes, StorageError] {
+  let size = tx.base.header.page_size
+  let usable = tx.base.header.usable
+  let length = payload.length().to_int64().to_uint64()
+  let prefix = sqlite_verify_core::encode_varint(length)
+  let rowid = match key {
+    Row(id) => sqlite_verify_core::encode_varint(id.to_uint64())
+    IndexValues(_, _) => Bytes::new(0)
+  }
+  let local = checked(sqlite_verify_core::local_payload(usable, length, key is Row(_)))?
+  let payload_start = prefix.length() + rowid.length()
+  let overflow = local < payload.length()
+  let data = Bytes::new(payload_start + local + (if overflow { 4 } else { 0 }))
+  prefix.blit_to(data, 0, 0, prefix.length())
+  rowid.blit_to(data, 0, prefix.length(), rowid.length())
+  payload.blit_to(data, 0, payload_start, local)
+  if overflow {
+    let mut number = allocate_page(tx)?
+    put32(data, payload_start + local, number)
+    let mut at = local
+    while at < payload.length() {
+      let page = Bytes::new(size)
+      let remaining = payload.length() - at
+      let count = if remaining < usable - 4 { remaining } else { usable - 4 }
+      let next = if count < remaining { allocate_page(tx)? } else { 0U }
+      put32(page, 0, next)
+      payload.blit_to(page, at, 4, count)
+      tx.stage(number, page)
+      number = next
+      at = at + count
+    }
+  }
+  Ok(data)
+}
+
+fn free_payload(tx : WriteTxn, cell : Bytes, owner : UInt, table : Bool) -> Result[Unit, StorageError] {
+  let usable = tx.base.header.usable
+  let (length, prefix) = checked(sqlite_verify_core::read_varint(cell, 0, cell.length()))?
+  let start = if table {
+    let (_, at) = checked(sqlite_verify_core::read_varint(cell, prefix, cell.length()))?
+    at
+  } else {
+    prefix
+  }
+  let local = checked(sqlite_verify_core::local_payload(usable, length, table))?
+  let pages = checked(sqlite_verify_core::overflow_pages(usable, length, table))?
+  if pages == 0UL { return Ok(()) }
+  if start + local > cell.length() - 4 || pages > tx.page_count.to_int64().to_uint64() || pages > 2147483647UL {
+    return Err(Corrupt)
+  }
+  let chain : Array[UInt] = []
+  let seen : Map[UInt, Bool] = Map::new()
+  let mut number = be32(cell, start + local)
+  for _ in 0..<pages.to_int() {
+    if number == owner || !valid_free_page(tx, number) || seen.get(number) is Some(_) { return Err(Corrupt) }
+    seen.set(number, true)
+    chain.push(number)
+    number = be32(tx.read_page(number)?, 0)
+  }
+  if number != 0U { return Err(Corrupt) }
+  for page in chain { free_page(tx, page)? }
+  Ok(())
+}
+
+fn lower_slot(tx : WriteTxn, page : BtreePage, key : TreeKey) -> Result[(Int, Bool), StorageError] {
+  let mut low = 0
+  let mut high = page.count
+  let mut equal = false
+  while low < high {
+    let mid = low + (high - low) / 2
+    let cmp = match key {
+      Row(id) => {
+        let rowid = rowid_at(page, mid, tx.base.header.usable)?
+        if rowid < id { -1 } else if rowid > id { 1 } else { 0 }
+      }
+      IndexValues(values, terms) => {
+        let pager = tx.view()
+        let record = index_key_at(pager, page, mid)?
+        if record.length() != values.length() { return Err(Corrupt) }
+        compare_key(pager, record, values, terms)?
+      }
+    }
+    if cmp < 0 {
+      low = mid + 1
+    } else {
+      high = mid
+      equal = cmp == 0
+    }
+  }
+  Ok((low, equal))
+}
+
+fn insert_node(tx : WriteTxn, number : UInt, key : TreeKey, payload : Bytes, replace : Bool, depth : Int) -> Result[WriteNode, StorageError] {
+  if depth >= 64 { return Err(Corrupt) }
+  let table = key is Row(_)
+  let (page, node) = read_write_node(tx, number, table, depth == 0)?
+  let (slot, found) = lower_slot(tx, page, key)?
+  if node.kind.interior() {
+    if found && !table { return Err(Io("duplicate SQLite key")) }
+    let child = insert_node(tx, node.children[slot], key, payload, replace, depth + 1)?
+    return replace_child(tx, number, node, slot, child, false)
+  }
+  if found {
+    if !replace { return Err(Io("duplicate SQLite key")) }
+    free_payload(tx, node.cells[slot], number, table)?
+  }
+  let cell = payload_cell(tx, payload, key)?
+  Ok(WriteNode::{ ..node, cells: splice(node.cells, slot, if found { 1 } else { 0 }, [cell]) })
+}
+
+fn take_last_index(tx : WriteTxn, number : UInt, depth : Int) -> Result[(WriteNode, Bytes), StorageError] {
+  if depth >= 64 { return Err(Corrupt) }
+  let (_, node) = read_write_node(tx, number, false, false)?
+  let last = node.cells.length()
+  if !node.kind.interior() {
+    return Ok((WriteNode::{ ..node, cells: array_range(node.cells, 0, last - 1) }, node.cells[last - 1]))
+  }
+  let (child, cell) = take_last_index(tx, node.children[last], depth + 1)?
+  let parent = replace_child(tx, number, node, last, child, true)?
+  Ok((parent, cell))
+}
+
+fn delete_node(tx : WriteTxn, number : UInt, key : TreeKey, depth : Int) -> Result[Option[WriteNode], StorageError] {
+  if depth >= 64 { return Err(Corrupt) }
+  let table = key is Row(_)
+  let (page, node) = read_write_node(tx, number, table, depth == 0)?
+  let (slot, found) = lower_slot(tx, page, key)?
+  if !node.kind.interior() {
+    if !found { return Ok(None) }
+    free_payload(tx, node.cells[slot], number, table)?
+    return Ok(Some(WriteNode::{ ..node, cells: splice(node.cells, slot, 1, []) }))
+  }
+  let child_number = node.children[slot]
+  if found && !table {
+    let (child, predecessor) = take_last_index(tx, child_number, depth + 1)?
+    free_payload(tx, node.cells[slot], number, false)?
+    let parent = WriteNode::{ ..node, cells: splice(node.cells, slot, 1, [predecessor]) }
+    return Ok(Some(replace_child(tx, number, parent, slot, child, true)?))
+  }
+  guard delete_node(tx, child_number, key, depth + 1)? is Some(child) else { return Ok(None) }
+  Ok(Some(replace_child(tx, number, node, slot, child, true)?))
+}
+
+fn schema_changed(tx : WriteTxn, root : UInt) -> Result[Unit, StorageError] {
+  if root != 1U { return Ok(()) }
+  let page = tx.read_page(1U)?
+  put32(page, 40, be32(page, 40) + 1U)
+  if be32(page, 44) == 0U { put32(page, 44, 4U) }
+  if be32(page, 56) == 0U { put32(page, 56, 1U) }
+  tx.stage(1U, page)
+  Ok(())
+}
+
+fn insert_record(tx : WriteTxn, root : UInt, key : TreeKey, values : Array[SqlValue], replace : Bool) -> Result[Unit, StorageError] {
+  let payload = encode_record(values, tx_encoding(tx))?
+  let node = insert_node(tx, root, key, payload, replace, 0)?
+  store_root(tx, root, node)?
+  schema_changed(tx, root)
+}
+
+fn delete_record(tx : WriteTxn, root : UInt, key : TreeKey) -> Result[Bool, StorageError] {
+  guard delete_node(tx, root, key, 0)? is Some(node) else { return Ok(false) }
+  store_root(tx, root, node)?
+  schema_changed(tx, root)?
+  Ok(true)
+}
+
+fn allocate_btree(tx : WriteTxn, kind : PageKind) -> Result[UInt, StorageError] {
+  let root = allocate_page(tx)?
+  store_node(tx, root, WriteNode::{ kind, cells: [], children: [] })?
+  Ok(root)
+}
+
+pub fn WriteTxn::allocate_table_btree(self : WriteTxn) -> Result[UInt, StorageError] {
+  edit(self, fn() { allocate_btree(self, TableLeaf) })
+}
+
+pub fn WriteTxn::allocate_index_btree(self : WriteTxn) -> Result[UInt, StorageError] {
+  edit(self, fn() { allocate_btree(self, IndexLeaf) })
+}
+
+/// An INTEGER PRIMARY KEY value belongs in rowid; use Null in that column
+/// of the record. Set replace to upsert an existing rowid.
+pub fn WriteTxn::insert_row(self : WriteTxn, root : UInt, rowid : Int64, values : Array[SqlValue], replace : Bool) -> Result[Unit, StorageError] {
+  edit(self, fn() { insert_record(self, root, Row(rowid), values, replace) })
+}
+
+pub fn WriteTxn::delete_row(self : WriteTxn, root : UInt, rowid : Int64) -> Result[Bool, StorageError] {
+  edit(self, fn() { delete_record(self, root, Row(rowid)) })
+}
+
+/// Pass the complete index key, including the rowid or primary key suffix,
+/// with a matching term for every column.
+pub fn WriteTxn::insert_entry(self : WriteTxn, root : UInt, values : Array[SqlValue], terms : Array[IndexTerm]) -> Result[Unit, StorageError] {
+  if root <= 1U || values.length() == 0 || values.length() != terms.length() { return Err(Corrupt) }
+  edit(self, fn() { insert_record(self, root, IndexValues(values, terms), values, false) })
+}
+
+pub fn WriteTxn::delete_entry(self : WriteTxn, root : UInt, values : Array[SqlValue], terms : Array[IndexTerm]) -> Result[Bool, StorageError] {
+  if root <= 1U || values.length() == 0 || values.length() != terms.length() { return Err(Corrupt) }
+  edit(self, fn() { delete_record(self, root, IndexValues(values, terms)) })
+}
+
+/// Reclaim a dropped root and the pages it owns. Page 1 is never dropped.
+pub fn WriteTxn::drop_btree(self : WriteTxn, root : UInt, table : Bool) -> Result[Unit, StorageError] {
+  if root <= 1U { return Err(Corrupt) }
+  edit(self, fn() { reclaim_tree(self, root, table, Map::new(), 0) })
+}
+
+fn reclaim_tree(tx : WriteTxn, number : UInt, table : Bool, seen : Map[UInt, Bool], depth : Int) -> Result[Unit, StorageError] {
+  if depth >= 64 || seen.get(number) is Some(_) { return Err(Corrupt) }
+  seen.set(number, true)
+  let (_, node) = read_write_node(tx, number, table, depth == 0)?
+  if !(node.kind is TableInterior) {
+    for cell in node.cells { free_payload(tx, cell, number, table)? }
+  }
+  for child in node.children { reclaim_tree(tx, child, table, seen, depth + 1)? }
+  free_page(tx, number)
+}

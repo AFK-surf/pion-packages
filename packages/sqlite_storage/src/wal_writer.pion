@@ -1,0 +1,406 @@
+import "sqlite_verify_core"
+
+/// The caller keeps other engines out until the writer and its snapshots
+/// close. The claim coordinates writers sharing this storage instance.
+/// A positioned write must preserve bytes outside its range. Sync makes
+/// earlier mutations durable, including creation of the WAL sidecar.
+pub trait WalStorage {
+  writable(self : Self) -> dyn WritableStorage
+  wal_claim(self : Self) -> Result[Unit, StorageError]
+  wal_release(self : Self) -> Unit
+  wal_random_word(self : Self) -> Result[UInt, StorageError]
+  wal_write(self : Self, offset : Int64, data : Bytes) -> Result[Unit, StorageError]
+  wal_truncate(self : Self, length : Int64) -> Result[Unit, StorageError]
+  wal_sync(self : Self) -> Result[Unit, StorageError]
+}
+
+pub enum CheckpointMode { CheckpointPassive, CheckpointFull, CheckpointRestart, CheckpointTruncate }
+
+struct WalReadMark {
+  mut open : Bool
+  mut frame : Int
+  uses_wal : Bool
+}
+
+struct WalIndex {
+  frames : Array[WalFrame]
+  latest : Map[UInt, Int]
+  readers : Map[Int64, WalReadMark]
+  mut next_reader : Int64
+  mut backfilled : Int
+}
+
+/// One owner serializes storage calls. Readers can keep independent snapshots
+/// open while the writer commits or checkpoints on that owner.
+pub struct WalWriter {
+  storage : dyn WalStorage
+  main : dyn WritableStorage
+  reader : dyn Storage
+  index : WalIndex
+  page_size : Int
+  codec : Option[dyn PageCodec]
+  mut stamp : WalHeader
+  mut has_header : Bool
+  mut discard_tail : Bool
+  mut active : Bool
+  mut changing : Bool
+  mut failed : Bool
+  mut closed : Bool
+}
+
+pub struct WalSnapshot {
+  index : WalIndex
+  id : Int64
+  max_frame : Int
+  mark : WalReadMark
+  view : Pager
+}
+
+/// Convert a rollback-mode database using the rollback journal itself, then
+/// recover the committed prefix of an existing SQLite WAL.
+pub fn WalWriter::open(storage : dyn WalStorage, page_size : Int) -> Result[WalWriter, StorageError] {
+  WalWriter::open_with_codec(storage, page_size, None)
+}
+
+pub fn WalWriter::open_with_codec(storage : dyn WalStorage, page_size : Int, codec : Option[dyn PageCodec]) -> Result[WalWriter, StorageError] {
+  if !power_of_two(page_size.to_uint(), 512U, 65536U) { return Err(Corrupt) }
+  storage.wal_claim()?
+  let result = open_claimed_wal(storage, page_size, codec)
+  if result is Err(_) { storage.wal_release() }
+  result
+}
+
+fn open_claimed_wal(storage : dyn WalStorage, page_size : Int, codec : Option[dyn PageCodec]) -> Result[WalWriter, StorageError] {
+  let main = storage.writable()
+  let reader = main.reader()
+  recover_journal_with_codec(main, codec)?
+  let length = main.file_len()?
+  if length < 0L || (length > 0L && length < 100L) { return Err(Corrupt) }
+  let wal_length = reader.wal_len()
+  if wal_length < 0L { return Err(Corrupt) }
+  let (size, scan, convert) = if length == 0L {
+    (page_size, WalScan::{ header: None, frames: [] }, true)
+  } else {
+    let (pager, scan) = open_image(reader, length, wal_length, codec)?
+    let header = pager.read_page(1U)?
+    let version = header[18].to_int()
+    if version != header[19].to_int() || (version != 1 && version != 2) { return Err(Corrupt) }
+    (pager.header.page_size, scan, version == 1)
+  }
+  if convert && wal_length != 0L { return Err(Corrupt) }
+  let stamp = match scan.header {
+    Some(existing) => existing
+    None => WalHeader::{
+      little: true, checkpoint_seq: 0U, salt1: storage.wal_random_word()?, salt2: storage.wal_random_word()?,
+    },
+  }
+  if convert {
+    let converter = WritePager::open_with_codec(main, page_size, codec)?
+    let tx = converter.begin()?
+    if convert_to_wal(tx) is Err(error) {
+      let _ = tx.rollback()
+      return Err(error)
+    }
+  }
+  let index = WalIndex::{
+    frames: scan.frames, latest: last_frames(scan.frames, size), readers: Map::new(), next_reader: 0L, backfilled: 0,
+  }
+  let writer = WalWriter::{
+    storage, main, reader, index, page_size: size, codec, stamp, has_header: scan.header is Some(_),
+    discard_tail: wal_length > wal_frame_offset(scan.frames.length(), size) || (scan.header is None && wal_length != 0L),
+    active: false, changing: false, failed: false, closed: false,
+  }
+  let _ = wal_pager(writer, scan.frames.length() != 0, None)?
+  Ok(writer)
+}
+
+fn convert_to_wal(tx : WriteTxn) -> Result[Unit, StorageError] {
+  let page = tx.read_page(1U)?
+  page[18] = 2.to_byte()
+  page[19] = 2.to_byte()
+  tx.stage(1U, page)
+  tx.commit(Delete)
+}
+
+fn wal_pager(writer : WalWriter, use_wal : Bool, lease : Option[WalReadMark]) -> Result[Pager, StorageError] {
+  let size = writer.page_size
+  let frames = writer.index.frames
+  let length = writer.main.file_len()?
+  let main = read_main_header(writer.reader, writer.codec)
+  let count = if use_wal { frames[frames.length() - 1].db_size } else { 0U }
+  let offsets = if use_wal { wal_offsets(writer.index.latest, size) } else { Map::new() }
+  build_pager(writer.reader, main, length, size, count, offsets, lease, writer.codec)
+}
+
+pub fn WalWriter::frame_count(self : WalWriter) -> Int { self.index.frames.length() }
+
+fn require_wal_available(writer : WalWriter) -> Result[Unit, StorageError] {
+  if writer.closed || writer.failed { return Err(Io("SQLite WAL writer must be reopened")) }
+  if writer.changing { return Err(Io("SQLite storage is busy")) }
+  Ok(())
+}
+
+pub fn WalWriter::begin(self : WalWriter) -> Result[WriteTxn, StorageError] {
+  require_wal_available(self)?
+  if self.active { return Err(Io("SQLite storage is busy")) }
+  let base = wal_pager(self, self.index.frames.length() != 0, None)?
+  let page_one = base.read_page(1U)?
+  if page_one[18].to_int() != 2 || page_one[19].to_int() != 2 || be32(page_one, 52) != 0U {
+    return Err(Io("SQLite WAL writes require WAL mode without auto-vacuum"))
+  }
+  if base.header.schema_format > 0 && base.header.schema_format < 4 {
+    return Err(Io("SQLite writes require schema format 4"))
+  }
+  let header = if base.header.encoding is None {
+    sqlite_verify_core::DbHeader::{ ..base.header, encoding: Some(sqlite_verify_core::TextEnc::Utf8) }
+  } else { base.header }
+  let tx = WriteTxn::{
+    owner: WalOwner(self), base: Pager::{ ..base, header }, base_header: Bytes::new(0), page_count: base.page_count,
+    dirty: Map::new(), undo: None, savepoints: [], state: Editing,
+  }
+  validate_freelist(tx)?
+  self.active = true
+  Ok(tx)
+}
+
+pub fn WalWriter::snapshot(self : WalWriter) -> Result[WalSnapshot, StorageError] {
+  require_wal_available(self)?
+  let index = self.index
+  if index.next_reader == 9223372036854775807L { return Err(Io("SQLite WAL snapshot IDs exhausted")) }
+  let frame = index.frames.length()
+  let mark = WalReadMark::{ open: true, frame, uses_wal: frame != index.backfilled }
+  let view = wal_pager(self, mark.uses_wal, Some(mark))?
+  let id = index.next_reader
+  index.next_reader = id + 1L
+  index.readers.set(id, mark)
+  Ok(WalSnapshot::{ index, id, max_frame: frame, mark, view })
+}
+
+pub fn WalSnapshot::pager(self : WalSnapshot) -> Pager { self.view }
+
+/// Index of the last frame visible when this reader started, in its WAL epoch.
+pub fn WalSnapshot::max_frame(self : WalSnapshot) -> Int { self.max_frame }
+
+/// Close after all its cursors are idle. Subsequent page reads through the
+/// snapshot fail, so a stale Pager cannot read pages from a recycled WAL.
+pub fn WalSnapshot::close(self : WalSnapshot) -> Unit {
+  if !self.mark.open { return }
+  self.mark.open = false
+  let _ = self.index.readers.remove(self.id)
+}
+
+pub fn WalWriter::min_reader_mark(self : WalWriter) -> Option[Int] {
+  let mut oldest : Option[Int] = None
+  for id in self.index.readers.keys() {
+    if self.index.readers.get(id) is Some(mark) {
+      if oldest is None || (oldest is Some(frame) && mark.frame < frame) { oldest = Some(mark.frame) }
+    }
+  }
+  oldest
+}
+
+/// The storage handle belongs to the caller and can be closed or handed to
+/// another engine after this writer releases its claim.
+pub fn WalWriter::close(self : WalWriter) -> Result[Unit, StorageError] {
+  if self.closed { return Ok(()) }
+  if self.active || self.changing || self.index.readers.keys().length() != 0 {
+    return Err(Io("SQLite storage is busy"))
+  }
+  self.closed = true
+  self.storage.wal_release()
+  Ok(())
+}
+
+/// Checkpoint and switch page 1 back to rollback-journal format.
+pub fn WalWriter::leave(self : WalWriter) -> Result[Unit, StorageError] {
+  require_wal_available(self)?
+  if self.active || self.index.readers.keys().length() != 0 {
+    return Err(Io("SQLite storage is busy"))
+  }
+  let (busy, _, _) = self.checkpoint(CheckpointTruncate)?
+  if busy { return Err(Io("SQLite storage is busy")) }
+  let rollback = WritePager::{ storage: self.main, page_size: self.page_size, codec: self.codec, active: false, converting_wal: true }
+  let txn = rollback.begin()?
+  let result = set_rollback_version(txn)
+  match result {
+    Ok(_) => self.close()
+    Err(error) => { let _ = txn.rollback(); Err(error) }
+  }
+}
+
+fn set_rollback_version(txn : WriteTxn) -> Result[Unit, StorageError] {
+  let page = txn.read_page(1U)?
+  page[18] = 1.to_byte()
+  page[19] = 1.to_byte()
+  txn.stage(1U, page)
+  txn.commit(Delete)
+}
+
+pub fn WriteTxn::commit_wal(self : WriteTxn) -> Result[Unit, StorageError] {
+  guard self.owner is WalOwner(writer) else { return Err(Io("use commit for a rollback transaction")) }
+  require_wal_available(writer)?
+  if !(self.state is Editing) { return Err(Io("SQLite storage is busy")) }
+  if self.dirty.keys().length() == 0 {
+    self.state = Done
+    writer.active = false
+    return Ok(())
+  }
+  stage_commit_header(self, true)?
+  let pages = self.dirty.keys()
+  self.state = Done
+  writer.active = false
+  writer.changing = true
+  let result = append_wal(writer, self, pages)
+  writer.changing = false
+  if result is Err(_) { writer.failed = true }
+  result
+}
+
+fn append_wal(writer : WalWriter, tx : WriteTxn, pages : Array[UInt]) -> Result[Unit, StorageError] {
+  let index = writer.index
+  if index.frames.length() != 0 && index.backfilled == index.frames.length() && !has_wal_readers(writer) {
+    // A completed checkpoint makes the next writer free to recycle the WAL.
+    reset_wal(writer, false)?
+  }
+  let start = index.frames.length()
+  let size = writer.page_size
+  if pages.length() > 2147483647 - start { return Err(Io("SQLite WAL frame limit reached")) }
+  if writer.discard_tail {
+    writer.storage.wal_truncate(if writer.has_header { wal_frame_offset(start, size) } else { 0L })?
+    writer.storage.wal_sync()?
+  }
+  let header = encode_wal_header(writer.stamp, size)
+  if !writer.has_header {
+    writer.storage.wal_write(0L, header)?
+    // Order publication of a new epoch before any frames can reach disk.
+    writer.storage.wal_sync()?
+  }
+  let mut rolling = if start == 0 { (be32(header, 24), be32(header, 28)) } else { index.frames[start - 1].rolling }
+  let pending : Array[WalFrame] = []
+  for i, page in pages {
+    guard tx.dirty.get(page) is Some(payload) else { return Err(Corrupt) }
+    if !valid_page_number(size, page) || payload.length() != size { return Err(Corrupt) }
+    let db_size = if i == pages.length() - 1 { tx.page_count } else { 0U }
+    let (encoded, next) = match writer.codec {
+      None => encode_wal_frame(writer.stamp, page, db_size, payload, rolling)
+      Some(_) => {
+        let frame = wal_frame_header(writer.stamp, page, db_size, size)
+        let sealed = encode_page(writer.codec, WalPage(frame.slice(0, wal_frame_header_size)), payload)?
+        finish_wal_frame(writer.stamp, frame, sealed, rolling)
+      }
+    }
+    writer.storage.wal_write(wal_frame_offset(start + i, size), encoded)?
+    rolling = next
+    pending.push(WalFrame::{ page, db_size, rolling })
+  }
+  writer.storage.wal_sync()?
+  // The commit marker and every earlier frame are durable before readers
+  // can acquire a view of this commit.
+  for i, frame in pending {
+    index.frames.push(frame)
+    index.latest.set(frame.page, start + i)
+  }
+  writer.has_header = true
+  writer.discard_tail = false
+  Ok(())
+}
+
+pub fn WalWriter::checkpoint(self : WalWriter, mode : CheckpointMode) -> Result[(Bool, Int, Int), StorageError] {
+  require_wal_available(self)?
+  self.changing = true
+  let result = checkpoint_wal(self, mode)
+  self.changing = false
+  if result is Err(_) { self.failed = true }
+  result
+}
+
+fn checkpoint_wal(writer : WalWriter, mode : CheckpointMode) -> Result[(Bool, Int, Int), StorageError] {
+  let index = writer.index
+  let log = index.frames.length()
+  let safe = match writer.min_reader_mark() { Some(frame) => frame; None => log }
+  let pages = if log == 0 { 0U } else { index.frames[log - 1].db_size }
+  let complete = covered_main_pages(writer.main.file_len()?, writer.page_size, pages, index.latest)?
+  if safe > index.backfilled || (log != 0 && safe == log && complete < pages.to_int64()) {
+    backfill_wal(writer, safe, log, pages, complete)?
+  }
+  if mode is CheckpointPassive { return Ok((false, log, index.backfilled)) }
+  if writer.active || index.backfilled < log { return Ok((true, log, index.backfilled)) }
+  if mode is CheckpointFull { return Ok((false, log, index.backfilled)) }
+
+  if has_wal_readers(writer) { return Ok((true, log, index.backfilled)) }
+  let truncate = mode is CheckpointTruncate
+  if writer.has_header || writer.discard_tail { reset_wal(writer, truncate)? }
+  if truncate { Ok((false, 0, 0)) } else { Ok((false, log, log)) }
+}
+
+fn has_wal_readers(writer : WalWriter) -> Bool {
+  for id in writer.index.readers.keys() {
+    if writer.index.readers.get(id) is Some(mark) && mark.uses_wal { return true }
+  }
+  false
+}
+
+fn backfill_wal(writer : WalWriter, safe : Int, log : Int, pages : UInt, complete : Int64) -> Result[Unit, StorageError] {
+  let index = writer.index
+  let size = writer.page_size
+  writer.storage.wal_sync()?
+  for page in index.latest.keys() {
+    guard index.latest.get(page) is Some(i) else { return Err(Corrupt) }
+    if (i < index.backfilled && page.to_int64() <= complete) || i >= safe || page > pages { continue }
+    let data = read_wal_page(writer.reader, writer.codec, wal_payload_offset(i, size), size)?
+    write_main_page(writer.main, writer.codec, page, data)?
+  }
+  // A partial checkpoint must preserve pages used by later snapshots.
+  if safe == log { writer.main.truncate(pages.to_int64() * size.to_int64())? }
+  writer.main.sync()?
+  index.backfilled = safe
+  Ok(())
+}
+
+fn reset_wal(writer : WalWriter, truncate : Bool) -> Result[Unit, StorageError] {
+  let old = writer.stamp
+  let stamp = WalHeader::{
+    ..old, checkpoint_seq: old.checkpoint_seq + 1U, salt1: old.salt1 + 1U, salt2: writer.storage.wal_random_word()?,
+  }
+  if truncate {
+    writer.storage.wal_truncate(0L)?
+  } else {
+    writer.storage.wal_write(0L, encode_wal_header(stamp, writer.page_size))?
+  }
+  writer.storage.wal_sync()?
+  writer.stamp = stamp
+  writer.has_header = !truncate
+  writer.discard_tail = false
+  let index = writer.index
+  index.frames.truncate(0)
+  index.latest.clear()
+  index.backfilled = 0
+  for id in index.readers.keys() {
+    if index.readers.get(id) is Some(mark) { mark.frame = 0 }
+  }
+  Ok(())
+}
+
+impl WalStorage for MemoryStorage {
+  fn writable(self : MemoryStorage) -> dyn WritableStorage { self as dyn WritableStorage }
+  fn wal_claim(self : MemoryStorage) -> Result[Unit, StorageError] {
+    if self.wal_claimed { return Err(Io("SQLite storage is busy")) }
+    self.wal_claimed = true
+    Ok(())
+  }
+  fn wal_release(self : MemoryStorage) -> Unit { self.wal_claimed = false }
+  #no_io
+  fn wal_random_word(self : MemoryStorage) -> Result[UInt, StorageError] {
+    // The in-memory backend uses a repeatable xorshift32 sequence for fixtures.
+    let x = self.wal_random_state ^ (self.wal_random_state << 13)
+    let y = x ^ (x >> 17)
+    let z = y ^ (y << 5)
+    self.wal_random_state = z
+    Ok(z)
+  }
+  fn wal_write(self : MemoryStorage, offset : Int64, data : Bytes) -> Result[Unit, StorageError] {
+    memory_write(self.wal, offset, data)
+  }
+  fn wal_truncate(self : MemoryStorage, length : Int64) -> Result[Unit, StorageError] { memory_resize(self.wal, length) }
+  fn wal_sync(self : MemoryStorage) -> Result[Unit, StorageError] { let _ = self; Ok(()) }
+}

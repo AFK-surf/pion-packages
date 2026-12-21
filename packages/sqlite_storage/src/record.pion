@@ -1,0 +1,168 @@
+import "sqlite_verify_core"
+
+pub enum SqlValue {
+  Null
+  Int(Int64)
+  Real(Double)
+  Text(ImmBytes, sqlite_verify_core::TextEnc)
+  Blob(ImmBytes)
+}
+
+fn record_int(data : Bytes, start : Int, width : Int) -> Int64 {
+  let mut value = if data[start].to_int() >= 128 { -1L } else { 0L }
+  for i in start..<(start + width) { value = (value << 8) | data[i].to_int().to_int64() }
+  value
+}
+
+fn decode_record(data : Bytes, encoding : Option[sqlite_verify_core::TextEnc]) -> Result[Array[SqlValue], StorageError] {
+  let spans = checked(sqlite_verify_core::record_spans(data))?
+  let (header_end, start) = checked(sqlite_verify_core::read_varint(data, 0, data.length()))?
+  let mut at = start
+  let values : Array[SqlValue] = []
+  for span in spans {
+    let (serial, next) = checked(sqlite_verify_core::read_varint(data, at, header_end.to_int()))?
+    let value : SqlValue = match serial {
+      0UL => Null
+      1UL | 2UL | 3UL | 4UL | 5UL | 6UL => Int(record_int(data, span.start, span.length))
+      7UL => {
+        let number = Double::from_bits(record_int(data, span.start, span.length))
+        if number.is_nan() { Null } else { Real(number) }
+      }
+      8UL => Int(0L)
+      9UL => Int(1L)
+      _ => {
+        let bytes = data.slice(span.start, span.start + span.length).to_imm()
+        if (serial & 1UL) == 0UL {
+          Blob(bytes)
+        } else {
+          guard encoding is Some(enc) else { return Err(Corrupt) }
+          Text(bytes, enc)
+        }
+      }
+    }
+    values.push(value)
+    at = next
+  }
+  Ok(values)
+}
+
+fn assemble_payload(pager : Pager, page : BtreePage, start : Int, length : UInt64) -> Result[Bytes, StorageError] {
+  // Bytes lengths are Int. Check before narrowing or allocating.
+  if length > max_bytes_length.to_int64().to_uint64() { return Err(Corrupt) }
+  let usable = pager.header.usable
+  let table_leaf = page.kind is TableLeaf
+  let local = checked(sqlite_verify_core::local_payload(usable, length, table_leaf))?
+  let pages = checked(sqlite_verify_core::overflow_pages(usable, length, table_leaf))?
+  if pages > pager.page_count.to_int64().to_uint64() || start > usable - local {
+    return Err(Corrupt)
+  }
+  if pages == 0UL { return Ok(page.bytes.slice(start, start + local)) }
+  if start + local > usable - 4 { return Err(Corrupt) }
+
+  let chunks : Array[Bytes] = []
+  let seen : Map[UInt, Bool] = Map::new()
+  let mut next = be32(page.bytes, start + local)
+  for _ in 0..<pages.to_int() {
+    if next == page.number || seen.get(next) is Some(_) { return Err(Corrupt) }
+    let chunk = pager.read_page(next)?
+    seen.set(next, true)
+    next = be32(chunk, 0)
+    chunks.push(chunk)
+  }
+  if next != 0U { return Err(Corrupt) }
+
+  let size = length.to_int()
+  let out = Bytes::new(size)
+  page.bytes.blit_to(out, start, 0, local)
+  let mut written = local
+  for chunk in chunks {
+    let count = if size - written < usable - 4 { size - written } else { usable - 4 }
+    chunk.blit_to(out, 4, written, count)
+    written = written + count
+  }
+  Ok(out)
+}
+
+fn disk_value(value : SqlValue) -> sqlite_verify_core::DiskVal {
+  match value {
+    Null => sqlite_verify_core::DiskVal::Null
+    Int(number) => sqlite_verify_core::DiskVal::Integer(number)
+    Real(number) => sqlite_verify_core::DiskVal::Real(number)
+    Text(bytes, _) => sqlite_verify_core::DiskVal::Text(bytes)
+    Blob(bytes) => sqlite_verify_core::DiskVal::Blob(bytes)
+  }
+}
+
+fn encoding_tag(encoding : sqlite_verify_core::TextEnc) -> Int {
+  match encoding { Utf8 => 1; Utf16Le => 2; Utf16Be => 3 }
+}
+
+fn integer_serial(value : Int64) -> (UInt64, Int) {
+  if value == 0L { return (8UL, 0) }
+  if value == 1L { return (9UL, 0) }
+  if value >= -128L && value <= 127L { return (1UL, 1) }
+  if value >= -32768L && value <= 32767L { return (2UL, 2) }
+  if value >= -8388608L && value <= 8388607L { return (3UL, 3) }
+  if value >= -2147483648L && value <= 2147483647L { return (4UL, 4) }
+  if value >= -140737488355328L && value <= 140737488355327L { return (5UL, 6) }
+  (6UL, 8)
+}
+
+fn serial_type(value : SqlValue, encoding : sqlite_verify_core::TextEnc) -> Result[(UInt64, Int), StorageError] {
+  match value {
+    Null => Ok((0UL, 0))
+    Int(number) => Ok(integer_serial(number))
+    Real(number) => Ok(if number.is_nan() { (0UL, 0) } else { (7UL, 8) })
+    Blob(data) => Ok((12UL + 2UL * data.length().to_int64().to_uint64(), data.length()))
+    Text(data, enc) => {
+      if encoding_tag(enc) != encoding_tag(encoding) { return Err(Corrupt) }
+      Ok((13UL + 2UL * data.length().to_int64().to_uint64(), data.length()))
+    }
+  }
+}
+
+fn put_record_int(data : Bytes, at : Int, width : Int, value : Int64) -> Unit {
+  for i in 0..<width { data[at + i] = (value >> (8 * (width - i - 1))).to_int().to_byte() }
+}
+
+/// Encode a record using SQLite's shortest signed integer serial type.
+/// Text is supplied in the database encoding, as it is in decoded records.
+pub fn encode_record(values : Array[SqlValue], encoding : sqlite_verify_core::TextEnc) -> Result[Bytes, StorageError] {
+  let fields : Array[(Bytes, Int)] = []
+  let mut types_size = 0L
+  let mut body_size = 0L
+  for value in values {
+    let (serial, width) = serial_type(value, encoding)?
+    let encoded = sqlite_verify_core::encode_varint(serial)
+    types_size = types_size + encoded.length().to_int64()
+    body_size = body_size + width.to_int64()
+    if types_size + body_size >= max_bytes_length.to_int64() { return Err(Corrupt) }
+    fields.push((encoded, width))
+  }
+  let mut header_size = types_size + 1L
+  let mut size_prefix = sqlite_verify_core::encode_varint(header_size.to_uint64())
+  while header_size != types_size + size_prefix.length().to_int64() {
+    header_size = types_size + size_prefix.length().to_int64()
+    size_prefix = sqlite_verify_core::encode_varint(header_size.to_uint64())
+  }
+  if header_size + body_size > max_bytes_length.to_int64() { return Err(Corrupt) }
+  let out = Bytes::new((header_size + body_size).to_int())
+  size_prefix.blit_to(out, 0, 0, size_prefix.length())
+  let mut at = size_prefix.length()
+  let mut content = header_size.to_int()
+  for i in 0..<fields.length() {
+    let (serial, width) = fields[i]
+    serial.blit_to(out, 0, at, serial.length())
+    at = at + serial.length()
+    match values[i] {
+      Null => ()
+      Int(number) => put_record_int(out, content, width, number)
+      Real(number) => put_record_int(out, content, width, number.to_bits())
+      Text(bytes, _) | Blob(bytes) => {
+        for j in 0..<width { out[content + j] = bytes[j] }
+      }
+    }
+    content = content + width
+  }
+  Ok(out)
+}
