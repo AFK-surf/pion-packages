@@ -6,6 +6,7 @@ import "sqlite_verify_core"
 
 pub struct IndexPlan {
   index_name : String
+  is_primary_key : Bool
   is_range : Bool
   is_covering : Bool
   all_where_consumed : Bool
@@ -16,6 +17,48 @@ pub struct IndexPlan {
   upper : Option[(Value, Bool)]
   pred_desc : String
   est_cost : Double
+}
+
+pub struct IndexInPlan {
+  index_name : String
+  is_primary_key : Bool
+  is_covering : Bool
+  eq_prefix : Array[Value]
+  in_values : Array[Value]
+  eq_suffix : Array[Value]
+  in_conj_idx : Int
+  pred_desc : String
+  total_cols : Int
+  subquery : Option[SelectStmt]
+}
+
+fn is_without_rowid_pk(schema : TableSchema, ix : IndexMeta) -> Bool {
+  schema.without_rowid && ix.origin == "pk"
+}
+
+fn format_eqp_index_access(
+  is_primary_key : Bool,
+  index_name : String,
+  label : String,
+  is_search : Bool,
+  is_covering : Bool,
+  pred_desc : String,
+  lj_suffix : String,
+) -> String {
+  if is_primary_key {
+    if is_search {
+      "SEARCH " + label + " USING PRIMARY KEY (" + pred_desc + ")" + lj_suffix
+    } else {
+      "SCAN " + label + lj_suffix
+    }
+  } else {
+    let using_kw = if is_covering { "USING COVERING INDEX " } else { "USING INDEX " }
+    if is_search {
+      "SEARCH " + label + " " + using_kw + index_name + " (" + pred_desc + ")" + lj_suffix
+    } else {
+      "SCAN " + label + " " + using_kw + index_name + lj_suffix
+    }
+  }
 }
 
 fn expr_is_simple_const_or_param(e : Expr) -> Bool {
@@ -532,10 +575,38 @@ fn distinct_index_keys(values : Array[Value], collation : sqlite_verify_core::Co
   distinct
 }
 
-/// An IN predicate supplies independent equality probes on the leading index
-/// column when the comparison preserves the stored key's affinity and collation.
+fn expr_is_pure_infallible_where_term(expr : Expr) -> Bool {
+  match expr {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_)
+    | Column(_, _) | ColumnSlot(_, _, _) => true
+    Collate(inner, _) => expr_is_pure_infallible_where_term(inner)
+    Unary(Not, inner) | Unary(Plus, inner) | Unary(Minus, inner) => expr_is_pure_infallible_where_term(inner)
+    IsNull(inner, _) | IsBool(inner, _, _) => expr_is_pure_infallible_where_term(inner)
+    Between(v, lo, hi, _) =>
+    expr_is_pure_infallible_where_term(v) &&
+    expr_is_pure_infallible_where_term(lo) &&
+    expr_is_pure_infallible_where_term(hi)
+    InList(e, items, _) => {
+      if !expr_is_pure_infallible_where_term(e) { return false }
+      for it in items {
+        if !expr_is_pure_infallible_where_term(it) { return false }
+      }
+      true
+    }
+    Binary(op, lhs, rhs) =>
+    match op {
+      Eq | Neq | Lt | Le | Gt | Ge | Is | IsNot | And | Or =>
+      expr_is_pure_infallible_where_term(lhs) && expr_is_pure_infallible_where_term(rhs)
+      _ => false
+    }
+    _ => false
+  }
+}
+
+/// An IN predicate (optionally preceded and/or followed by equality predicates
+/// on a composite index) supplies independent equality probes when the
+/// comparison preserves the stored key's affinity and collation.
 /// Statically verifies index eligibility BEFORE evaluating any RHS expressions or subqueries!
-/// Returns `(index_name, distinct_keys, matched_conjunct_idx)`.
 fn plan_index_in_access[C : ReadCatalog](
   catalog : C,
   schema : TableSchema,
@@ -544,181 +615,330 @@ fn plan_index_in_access[C : ReadCatalog](
   cols : Array[BoundCol],
   params : QueryParams,
   ctx : EvalCtx,
-) -> Result[Option[(String, Array[Value], Int)], SqlError] {
+  forced_index : Option[String] = None,
+  select_for_covering : Option[SelectStmt] = None,
+  outer_aliases : Array[String] = [],
+  eqp_mode : Bool = false,
+  min_cols : Int = 0,
+) -> Result[Option[IndexInPlan], SqlError] {
   guard where_clause is Some(predicate) else { return Ok(None) }
   let indexes = catalog.list_indexes(schema.name)
   if indexes.length() == 0 { return Ok(None) }
+  let raw_conjuncts : Array[Expr] = []
+  collect_and_conjuncts(predicate, raw_conjuncts)
+  // Do not extract predicates past a non-deterministic / potentially erroring conjunct.
   let conjuncts : Array[Expr] = []
-  collect_and_conjuncts(predicate, conjuncts)
-  let mut term_idx = 0
-  while term_idx < conjuncts.length() {
-    let term = conjuncts[term_idx]
-    let (qualifier, name, static_rhs_aff) =
-    match term {
-      InList(Column(q, n), items, false) => {
-        let mut eligible = true
-        for item in items {
-          match item {
-            Param(_) | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | NullLit => ()
-            _ => { eligible = false; break }
-          }
-        }
-        if !eligible { term_idx = term_idx + 1; continue }
-        (q, n, AffNone)
-      }
-      InSubquery(Column(q, n), sub, false) => {
-        match in_cte_column(sub, ctx) {
-          Some((cte, slot)) => (q, n, cte.columns[slot].affinity)
-          None => {
-            if ctx.outer_scopes.length() != 0 { term_idx = term_idx + 1; continue }
-            guard validate_select_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) is Ok(()) else {
-              term_idx = term_idx + 1
-              continue
-            }
-            (q, n, select_first_col_affinity_in_ctx(catalog, sub, ctx))
-          }
-        }
-      }
-      _ => { term_idx = term_idx + 1; continue }
-    }
-    guard resolve_column_index(cols, qualifier, name) is Ok(Some(slot)) else {
-      term_idx = term_idx + 1
-      continue
-    }
-    let col = cols[slot]
-    if (static_rhs_aff.is_numeric() && !col.affinity.is_numeric()) ||
-    (static_rhs_aff is AffText && col.affinity is AffNone) {
-      term_idx = term_idx + 1
-      continue
-    }
-    // Statically select a matching index BEFORE evaluating RHS expressions/subqueries.
-    let mut chosen_index : Option[(String, sqlite_verify_core::Collation)] = None
-    for index in indexes {
-      if index.columns.length() == 0 { continue }
-      let leading = index.columns[0]
-      if !expr_matches_index_col(Column(qualifier, name), leading.expr, alias) { continue }
-      let collation = leading.collation.unwrap_or(expr_collation(leading.expr, cols).unwrap_or(None).unwrap_or(col.collation))
-      if !collations_equal(collation, col.collation) { continue }
-      if index.where_clause is Some(partial) && !partial_where_implied(partial, conjuncts, alias, cols) { continue }
-      chosen_index = Some((index.name, collation))
-      break
-    }
-    guard chosen_index is Some((chosen_name, chosen_collation)) else {
-      term_idx = term_idx + 1
-      continue
-    }
-    // Only now materialize the RHS (guaranteed to have a usable index!).
-    let (rhs, rhs_affinity) =
-    match term {
-      InList(_, items, false) => {
-        let values : Array[Value] = []
-        for item in items {
-          let value = eval_expr_ctx(catalog, item, [], EvalRow::empty(), None, params, ctx)?
-          values.push(value)
-        }
-        (values, AffNone)
-      }
-      InSubquery(_, sub, false) => {
-        match in_cte_column(sub, ctx) {
-          Some((cte, cslot)) => {
-            let values : Array[Value] = []
-            for row in cte.rows { values.push(row.values[cslot]) }
-            (values, cte.columns[cslot].affinity)
-          }
-          None => {
-            let (res, meta, _) = execute_select_full(catalog, sub, params, ctx, [])?
-            if res.columns.length() != 1 {
-              return Err(Runtime("sub-select returns " + res.columns.length().to_string() + " columns - expected 1"))
-            }
-            let values : Array[Value] = []
-            for row in res.rows { values.push(row[0]) }
-            let raff = if meta.length() > 0 { meta[0].0 } else { AffNone }
-            (values, raff)
-          }
-        }
-      }
-      _ => { term_idx = term_idx + 1; continue }
-    }
-    if (rhs_affinity.is_numeric() && !col.affinity.is_numeric()) ||
-    (rhs_affinity is AffText && col.affinity is AffNone) {
-      term_idx = term_idx + 1
-      continue
-    }
-    let keys : Array[Value] = []
-    let mut eligible = true
-    for value in rhs {
-      if value.is_null() { continue }
-      let compared = apply_comparison_affinities(Null, col.affinity, value, rhs_affinity).1
-      if !index_seek_preserves_value(compared, col.affinity, col.collation) {
-        eligible = false
+  if eqp_mode {
+    for c in raw_conjuncts { conjuncts.push(c) }
+  } else {
+    for c in raw_conjuncts {
+      if expr_is_pure_infallible_where_term(c) || c is InSubquery(Column(_, _), _, false) {
+        conjuncts.push(c)
+      } else {
         break
       }
-      keys.push(compared)
     }
-    if !eligible {
-      term_idx = term_idx + 1
-      continue
-    }
-    return Ok(Some((chosen_name, distinct_index_keys(keys, chosen_collation), term_idx)))
   }
-  Ok(None)
+  if conjuncts.length() == 0 { return Ok(None) }
+  let mut best_ix : Option[IndexMeta] = None
+  let mut best_prefix_exprs : Array[(Expr, Affinity)] = []
+  let mut best_suffix_exprs : Array[(Expr, Affinity)] = []
+  let mut best_in_match : Option[(Int, Expr, BoundCol, sqlite_verify_core::Collation, Option[SelectStmt])] = None
+  let mut best_desc = ""
+  let mut best_total_cols = 0
+  let mut best_is_cov = false
+  let mut best_full_unique = false
+  for ix in indexes {
+    if forced_index is Some(req) && !ascii_eq_ignore_case(ix.name, req) { continue }
+    if ix.columns.length() == 0 { continue }
+    let is_partial = ix.where_clause is Some(_)
+    let partial_matched = match ix.where_clause {
+      Some(pw) => partial_where_implied(pw, conjuncts, alias, cols)
+      None => true
+    }
+    if is_partial && !partial_matched { continue }
+    let prefix_exprs : Array[(Expr, Affinity)] = []
+    let suffix_exprs : Array[(Expr, Affinity)] = []
+    let mut in_match : Option[(Int, Expr, BoundCol, sqlite_verify_core::Collation, Option[SelectStmt])] = None
+    let desc_parts : Array[String] = []
+    let mut ci = 0
+    while ci < ix.columns.length() {
+      let ic = ix.columns[ci]
+      let col_aff = expr_affinity(ic.expr, cols)
+      let verify_col_aff = affinity_to_verify_index_aff(col_aff)
+      let ix_coll = match ic.collation {
+        Some(c) => c
+        None => match expr_collation(ic.expr, cols) {
+          Ok(Some(c)) => c
+          _ => sqlite_verify_core::Collation::Binary
+        }
+      }
+      let col_label = match ic.expr { Column(_, cn) => cn; _ => "expr" }
+      // 1. Try equality predicate on `ic.expr`.
+      let mut found_eq : Option[Expr] = None
+      for conj in conjuncts {
+        if conj is Binary(Eq, lhs, rhs) {
+          let rhs_opt =
+          if expr_matches_index_col(lhs, ic.expr, alias) &&
+          (if eqp_mode { expr_only_refs_outer_or_const(rhs, cols, outer_aliases) } else { expr_is_simple_const_or_param(rhs) }) {
+            Some(rhs)
+          } else if expr_matches_index_col(rhs, ic.expr, alias) &&
+          (if eqp_mode { expr_only_refs_outer_or_const(lhs, cols, outer_aliases) } else { expr_is_simple_const_or_param(lhs) }) {
+            Some(lhs)
+          } else {
+            None
+          }
+          if rhs_opt is Some(rhs_e) {
+            let qcoll = match pick_comparison_collation_ctx(lhs, rhs, cols, ctx) {
+              Ok(c) => c
+              Err(_) => sqlite_verify_core::Collation::Binary
+            }
+            let rhs_aff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, rhs_e, cols, ctx))
+            let usable = sqlite_verify_core::index_usable(
+              verify_col_aff,
+              ix_coll,
+              qcoll,
+              sqlite_verify_core::IndexPredicate::IndexEq,
+              rhs_aff,
+              is_partial,
+              partial_matched,
+            )
+            if usable {
+              found_eq = Some(rhs_e)
+              break
+            }
+          }
+        }
+      }
+      if found_eq is Some(rhs_e) {
+        if in_match is None { prefix_exprs.push((rhs_e, col_aff)) } else { suffix_exprs.push((rhs_e, col_aff)) }
+        desc_parts.push(col_label + "=?")
+        ci = ci + 1
+        continue
+      }
+      // 2. If no IN matched yet, try IN (list) or IN (SELECT ...) on `ic.expr`.
+      if in_match is None {
+        let mut term_idx = 0
+        while term_idx < conjuncts.length() {
+          let term = conjuncts[term_idx]
+          let parsed : Option[(Option[String], String, Affinity, Option[SelectStmt])] =
+          match term {
+            InList(Column(q, n), items, false) => {
+              let mut eligible = true
+              for item in items {
+                match item {
+                  Param(_) | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | NullLit => ()
+                  Unary(Plus, IntLit(_)) | Unary(Minus, IntLit(_)) | Unary(Plus, RealLit(_)) | Unary(Minus, RealLit(_)) => ()
+                  _ => { eligible = false; break }
+                }
+              }
+              if eligible { Some((q, n, AffNone, None)) } else { None }
+            }
+            InSubquery(Column(q, n), sub, false) => {
+              match in_cte_column(sub, ctx) {
+                Some((cte, slot)) => Some((q, n, cte.columns[slot].affinity, Some(sub)))
+                None => {
+                  if ctx.outer_scopes.length() != 0 {
+                    None
+                  } else if validate_select_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) is Ok(()) {
+                    Some((q, n, select_first_col_affinity_in_ctx(catalog, sub, ctx), Some(sub)))
+                  } else {
+                    None
+                  }
+                }
+              }
+            }
+            _ => None
+          }
+          if parsed is Some((qualifier, name, static_rhs_aff, sub_opt)) {
+            if expr_matches_index_col(Column(qualifier, name), ic.expr, alias) &&
+            resolve_column_index(cols, qualifier, name) is Ok(Some(slot)) {
+              let col = cols[slot]
+              let aff_ok = !((static_rhs_aff.is_numeric() && !col.affinity.is_numeric()) ||
+                (static_rhs_aff is AffText && col.affinity is AffNone))
+              if aff_ok && collations_equal(ix_coll, col.collation) {
+                in_match = Some((term_idx, term, col, ix_coll, sub_opt))
+                desc_parts.push(col_label + "=?")
+                break
+              }
+            }
+          }
+          term_idx = term_idx + 1
+        }
+        if in_match is Some(_) {
+          ci = ci + 1
+          continue
+        }
+      }
+      break
+    }
+    guard in_match is Some(_) else { continue }
+    let total_cols = prefix_exprs.length() + 1 + suffix_exprs.length()
+    if total_cols <= min_cols { continue }
+    let is_cov = match select_for_covering {
+      Some(sel) => {
+        let needed : Array[Bool] = []
+        for _ in cols { needed.push(false) }
+        mark_select_table_cols(sel, alias, cols, needed, ix.where_clause)
+        index_covers_needed_cols(schema, ix, cols, needed)
+      }
+      None => false
+    }
+    let full_unique = ix.unique && total_cols == ix.columns.length()
+    let better = match best_ix {
+      None => true
+      Some(prev) =>
+      if total_cols != best_total_cols { total_cols > best_total_cols }
+      else if full_unique != best_full_unique { full_unique }
+      else if is_cov != best_is_cov { is_cov }
+      else { ix.unique && !prev.unique }
+    }
+    if better {
+      let sb = StringBuilder::new()
+      let mut di = 0
+      while di < desc_parts.length() {
+        if di > 0 { sb.write_string(" AND ") }
+        sb.write_string(desc_parts[di])
+        di = di + 1
+      }
+      best_ix = Some(ix)
+      best_prefix_exprs = prefix_exprs
+      best_suffix_exprs = suffix_exprs
+      best_in_match = in_match
+      best_desc = sb.to_string()
+      best_total_cols = total_cols
+      best_is_cov = is_cov
+      best_full_unique = full_unique
+    }
+  }
+  guard best_ix is Some(chosen_ix) &&
+  best_in_match is Some((in_conj_idx, in_term, in_col, chosen_collation, sub_opt)) else {
+    return Ok(None)
+  }
+  let is_pk = is_without_rowid_pk(schema, chosen_ix)
+  if eqp_mode {
+    return Ok(Some(IndexInPlan::{
+      index_name: chosen_ix.name,
+      is_primary_key: is_pk,
+      is_covering: best_is_cov,
+      eq_prefix: [],
+      in_values: [],
+      eq_suffix: [],
+      in_conj_idx,
+      pred_desc: best_desc,
+      total_cols: best_total_cols,
+      subquery: sub_opt,
+    }))
+  }
+  // 1. Evaluate pure constant/param equality prefix FIRST so any leading NULL
+  // short-circuits to an empty set without executing the IN subquery RHS.
+  let eq_prefix : Array[Value] = []
+  for pair in best_prefix_exprs {
+    let v = eval_expr_ctx(catalog, pair.0, [], EvalRow::empty(), None, params, ctx)?
+    if v.is_null() {
+      return Ok(Some(IndexInPlan::{
+        index_name: chosen_ix.name,
+        is_primary_key: is_pk,
+        is_covering: best_is_cov,
+        eq_prefix: [],
+        in_values: [],
+        eq_suffix: [],
+        in_conj_idx,
+        pred_desc: best_desc,
+        total_cols: best_total_cols,
+        subquery: sub_opt,
+      }))
+    }
+    guard safe_index_seek_value(v, pair.1) is Some(sv) else { return Ok(None) }
+    eq_prefix.push(sv)
+  }
+  // 2. Materialize the IN RHS before checking trailing eq_suffix so SQLite's
+  // eq_prefix -> IN RHS -> eq_suffix evaluation order (errors & side effects) is preserved.
+  let (rhs, rhs_affinity) =
+  match in_term {
+    InList(_, items, false) => {
+      let values : Array[Value] = []
+      for item in items {
+        let value = eval_expr_ctx(catalog, item, [], EvalRow::empty(), None, params, ctx)?
+        values.push(value)
+      }
+      (values, AffNone)
+    }
+    InSubquery(_, sub, false) => {
+      match in_cte_column(sub, ctx) {
+        Some((cte, cslot)) => {
+          let values : Array[Value] = []
+          for row in cte.rows { values.push(row.values[cslot]) }
+          (values, cte.columns[cslot].affinity)
+        }
+        None => {
+          let (res, meta, _) = execute_select_full(catalog, sub, params, ctx, [])?
+          if res.columns.length() != 1 {
+            return Err(Runtime("sub-select returns " + res.columns.length().to_string() + " columns - expected 1"))
+          }
+          let values : Array[Value] = []
+          for row in res.rows { values.push(row[0]) }
+          let raff = if meta.length() > 0 { meta[0].0 } else { AffNone }
+          (values, raff)
+        }
+      }
+    }
+    _ => return Ok(None)
+  }
+  if (rhs_affinity.is_numeric() && !in_col.affinity.is_numeric()) ||
+  (rhs_affinity is AffText && in_col.affinity is AffNone) {
+    return Ok(None)
+  }
+  let keys : Array[Value] = []
+  for value in rhs {
+    if value.is_null() { continue }
+    let compared = apply_comparison_affinities(Null, in_col.affinity, value, rhs_affinity).1
+    if !index_seek_preserves_value(compared, in_col.affinity, in_col.collation) {
+      return Ok(None)
+    }
+    keys.push(compared)
+  }
+  // 3. Evaluate trailing eq_suffix AFTER IN RHS; any NULL yields an empty probe set.
+  let eq_suffix : Array[Value] = []
+  for pair in best_suffix_exprs {
+    let v = eval_expr_ctx(catalog, pair.0, [], EvalRow::empty(), None, params, ctx)?
+    if v.is_null() {
+      return Ok(Some(IndexInPlan::{
+        index_name: chosen_ix.name,
+        is_primary_key: is_pk,
+        is_covering: best_is_cov,
+        eq_prefix: [],
+        in_values: [],
+        eq_suffix: [],
+        in_conj_idx,
+        pred_desc: best_desc,
+        total_cols: best_total_cols,
+        subquery: sub_opt,
+      }))
+    }
+    guard safe_index_seek_value(v, pair.1) is Some(sv) else { return Ok(None) }
+    eq_suffix.push(sv)
+  }
+  Ok(Some(IndexInPlan::{
+    index_name: chosen_ix.name,
+    is_primary_key: is_pk,
+    is_covering: best_is_cov,
+    eq_prefix,
+    in_values: distinct_index_keys(keys, chosen_collation),
+    eq_suffix,
+    in_conj_idx,
+    pred_desc: best_desc,
+    total_cols: best_total_cols,
+    subquery: sub_opt,
+  }))
 }
 
-/// EQP-only version of `plan_index_in_access`: checks index eligibility without executing subqueries.
-fn plan_index_in_access_eqp[C : ReadCatalog](
-  catalog : C,
-  schema : TableSchema,
-  alias : String,
-  where_clause : Option[Expr],
-  cols : Array[BoundCol],
-  ctx : EvalCtx,
-) -> Option[(IndexMeta, String, Option[SelectStmt])] {
-  guard where_clause is Some(predicate) else { return None }
-  let conjuncts : Array[Expr] = []
-  collect_and_conjuncts(predicate, conjuncts)
-  for term in conjuncts {
-    let (qualifier, name, rhs_affinity, sub_opt) =
-    match term {
-      InList(Column(q, n), items, false) => {
-        let mut eligible = true
-        for item in items {
-          match item {
-            Param(_) | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | NullLit => ()
-            _ => { eligible = false; break }
-          }
-        }
-        if !eligible { continue }
-        (q, n, AffNone, None)
-      }
-      InSubquery(Column(q, n), sub, false) => {
-        match in_cte_column(sub, ctx) {
-          Some((cte, slot)) => (q, n, cte.columns[slot].affinity, Some(sub))
-          None => {
-            if ctx.outer_scopes.length() != 0 { continue }
-            guard validate_select_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) is Ok(()) else { continue }
-            let raff = select_first_col_affinity_in_ctx(catalog, sub, ctx)
-            (q, n, raff, Some(sub))
-          }
-        }
-      }
-      _ => continue
-    }
-    guard resolve_column_index(cols, qualifier, name) is Ok(Some(slot)) else { continue }
-    let col = cols[slot]
-    if (rhs_affinity.is_numeric() && !col.affinity.is_numeric()) ||
-    (rhs_affinity is AffText && col.affinity is AffNone) { continue }
-    for index in catalog.list_indexes(schema.name) {
-      if index.columns.length() == 0 { continue }
-      let leading = index.columns[0]
-      if !expr_matches_index_col(Column(qualifier, name), leading.expr, alias) { continue }
-      let collation = leading.collation.unwrap_or(expr_collation(leading.expr, cols).unwrap_or(None).unwrap_or(col.collation))
-      if !collations_equal(collation, col.collation) { continue }
-      if index.where_clause is Some(partial) && !partial_where_implied(partial, conjuncts, alias, cols) { continue }
-      let col_label = match leading.expr { Column(_, cn) => cn; _ => name }
-      return Some((index, col_label, sub_opt))
-    }
+fn in_plan_beats_index_plan(in_p : IndexInPlan, sec_p : IndexPlan, has_limit : Bool) -> Bool {
+  if sec_p.order_by_satisfied && has_limit {
+    return false
   }
-  None
+  let sec_cols = sec_p.eq_prefix.length() + (if sec_p.is_range { 1 } else { 0 })
+  in_p.total_cols > sec_cols
 }
 
 pub fn validate_index_hint[C : ReadCatalog](
@@ -1091,6 +1311,17 @@ fn index_covers_needed_cols(
             break
           }
         }
+        if !found && schema.without_rowid {
+          for pk_col in schema.primary_key_columns {
+            if ascii_eq_ignore_case(pk_col, cols[i].col_name) {
+              found = true
+              break
+            }
+          }
+          if !found && i < schema.columns.length() && schema.columns[i].primary_key {
+            found = true
+          }
+        }
         if !found {
           return false
         }
@@ -1273,7 +1504,7 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
   let conjuncts : Array[Expr] = []
   match where_clause {
     Some(w) => collect_and_conjuncts(w, conjuncts)
-    None => if order_by.length() == 0 || !has_limit { return None }
+    None => if order_by.length() == 0 || (!has_limit && !schema.without_rowid) { return None }
   }
   let indexes = catalog.list_indexes(schema.name)
   if indexes.length() == 0 {
@@ -1531,12 +1762,13 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
         if !c { all_where_consumed = false; break }
       }
     }
+    let is_pk = is_without_rowid_pk(schema, ix)
     let has_range = match lower { Some(_) => true; None => false } || match upper { Some(_) => true; None => false }
     let (order_by_satisfied, reverse) = match index_satisfies_order_by(schema, ix, alias, cols, eq_prefix.length(), eq_colls, order_by) {
       Some(rev) => (true, rev)
       None => (false, false)
     }
-    if eq_prefix.length() == 0 && !has_range && !(order_by_satisfied && has_limit) {
+    if eq_prefix.length() == 0 && !has_range && !(order_by_satisfied && (has_limit || is_pk)) {
       continue
     }
     let is_covering = match select_for_covering {
@@ -1603,6 +1835,7 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
       }
       let cand = IndexPlan::{
         index_name: ix.name,
+        is_primary_key: is_pk,
         is_range: has_range,
         is_covering,
         all_where_consumed,
@@ -1895,12 +2128,16 @@ fn explain_table_ref_plan[C : ReadCatalog](
             ) {
               Some(plan) => {
                 if plan.order_by_satisfied { order_by_satisfied[0] = true }
-                let using_kw = if plan.is_covering { "USING COVERING INDEX " } else { "USING INDEX " }
-                if plan.eq_prefix.length() > 0 || plan.is_range {
-                  let _ = push_eqp_row(rows, next_id, parent, "SEARCH " + label + " " + using_kw + plan.index_name + " (" + plan.pred_desc + ")" + lj_suffix)
-                } else {
-                  let _ = push_eqp_row(rows, next_id, parent, "SCAN " + label + " " + using_kw + plan.index_name + lj_suffix)
-                }
+                let detail = format_eqp_index_access(
+                  plan.is_primary_key,
+                  plan.index_name,
+                  label,
+                  plan.eq_prefix.length() > 0 || plan.is_range,
+                  plan.is_covering,
+                  plan.pred_desc,
+                  lj_suffix,
+                )
+                let _ = push_eqp_row(rows, next_id, parent, detail)
                 return Ok(())
               }
               None => {
@@ -1913,18 +2150,27 @@ fn explain_table_ref_plan[C : ReadCatalog](
                   }
                   None => false
                 }
-                let using_kw = if cov { "USING COVERING INDEX " } else { "USING INDEX " }
-                let _ = push_eqp_row(rows, next_id, parent, "SCAN " + label + " " + using_kw + ix.name + lj_suffix)
+                let detail = format_eqp_index_access(
+                  is_without_rowid_pk(schema, ix),
+                  ix.name,
+                  label,
+                  false,
+                  cov,
+                  "",
+                  lj_suffix,
+                )
+                let _ = push_eqp_row(rows, next_id, parent, detail)
                 return Ok(())
               }
             }
           }
           if try_extract_rowid_lookup(schema, alias, where_clause, params) is Some(_) ||
           has_eqp_rowid_lookup(schema, alias, where_clause, cols, outer_aliases) {
+            order_by_satisfied[0] = true
             let _ = push_eqp_row(rows, next_id, parent, "SEARCH " + label + " USING INTEGER PRIMARY KEY (rowid=?)" + lj_suffix)
             return Ok(())
           }
-          match plan_secondary_index_access(
+          let sec_plan = plan_secondary_index_access(
             catalog,
             schema,
             alias,
@@ -1937,36 +2183,60 @@ fn explain_table_ref_plan[C : ReadCatalog](
             select_for_covering=select_for_covering,
             outer_aliases=outer_aliases,
             eqp_mode=true,
+          )
+          let in_plan = match plan_index_in_access(
+            catalog,
+            schema,
+            alias,
+            where_clause,
+            cols,
+            params,
+            ctx,
+            select_for_covering=select_for_covering,
+            outer_aliases=outer_aliases,
+            eqp_mode=true,
           ) {
+            Ok(p) => p
+            Err(_) => None
+          }
+          let use_in_plan = match (in_plan, sec_plan) {
+            (Some(ip), None) => Some(ip)
+            (Some(ip), Some(sp)) if in_plan_beats_index_plan(ip, sp, has_limit) => Some(ip)
+            _ => None
+          }
+          if use_in_plan is Some(ip) {
+            let detail = format_eqp_index_access(
+              ip.is_primary_key,
+              ip.index_name,
+              label,
+              true,
+              ip.is_covering,
+              ip.pred_desc,
+              lj_suffix,
+            )
+            let _ = push_eqp_row(rows, next_id, parent, detail)
+            if ip.subquery is Some(sub) {
+              let sid = push_eqp_row(rows, next_id, parent, "LIST SUBQUERY 1")
+              explain_select_plan(catalog, sub, sid, next_id, params, ctx, rows)?
+            }
+            return Ok(())
+          }
+          match sec_plan {
             Some(plan) => {
               if plan.order_by_satisfied { order_by_satisfied[0] = true }
-              let using_kw = if plan.is_covering { "USING COVERING INDEX " } else { "USING INDEX " }
-              if plan.eq_prefix.length() > 0 || plan.is_range {
-                let _ = push_eqp_row(rows, next_id, parent, "SEARCH " + label + " " + using_kw + plan.index_name + " (" + plan.pred_desc + ")" + lj_suffix)
-              } else {
-                let _ = push_eqp_row(rows, next_id, parent, "SCAN " + label + " " + using_kw + plan.index_name + lj_suffix)
-              }
+              let detail = format_eqp_index_access(
+                plan.is_primary_key,
+                plan.index_name,
+                label,
+                plan.eq_prefix.length() > 0 || plan.is_range,
+                plan.is_covering,
+                plan.pred_desc,
+                lj_suffix,
+              )
+              let _ = push_eqp_row(rows, next_id, parent, detail)
               return Ok(())
             }
             None => {
-              if plan_index_in_access_eqp(catalog, schema, alias, where_clause, cols, ctx) is Some((ix, col_label, sub_opt)) {
-                let is_cov = match select_for_covering {
-                  Some(sel) => {
-                    let needed : Array[Bool] = []
-                    for _ in cols { needed.push(false) }
-                    mark_select_table_cols(sel, alias, cols, needed, ix.where_clause)
-                    index_covers_needed_cols(schema, ix, cols, needed)
-                  }
-                  None => false
-                }
-                let using_kw = if is_cov { "USING COVERING INDEX " } else { "USING INDEX " }
-                let _ = push_eqp_row(rows, next_id, parent, "SEARCH " + label + " " + using_kw + ix.name + " (" + col_label + "=?)" + lj_suffix)
-                if sub_opt is Some(sub) {
-                  let sid = push_eqp_row(rows, next_id, parent, "LIST SUBQUERY 1")
-                  explain_select_plan(catalog, sub, sid, next_id, params, ctx, rows)?
-                }
-                return Ok(())
-              }
               let _ = push_eqp_row(rows, next_id, parent, "SCAN " + label + lj_suffix)
               return Ok(())
             }
