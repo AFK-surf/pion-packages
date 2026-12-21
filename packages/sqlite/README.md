@@ -1,23 +1,29 @@
 # SQLite
 
 This package connects the pure Pion SQLite SQL engine to the SQLite page
-reader, B-tree writer, rollback journal, and exclusive WAL implementation.
+reader, B-tree writer, rollback journal, and WAL implementation.
 The public interface includes prepared statements, transaction helpers,
 connection PRAGMAs, and per-connection extension registration.
 
 Open a native file with `Db::open(world, path)`, a memory database with
-`Db::open_in_memory()`, or an OPFS database with `Db::open_opfs`. OPFS
-connections take main, WAL, and journal sync handles from their worker. All
-connections have one owner. Keep native C SQLite connections closed while
-Pion owns their files, and close the Pion connection before handing them
-back to C. OPFS handle lifetimes belong to the caller. Column indices start
-at zero and bind indices start at one.
+`Db::open_in_memory()`, or an OPFS database with `Db::open_opfs`. Use
+`Db::open_with_flags` with `OPEN_READONLY` for an existing observer file,
+or `OPEN_READWRITE | OPEN_CREATE` to create a file. Each connection has
+one owner and OPFS handle lifetimes belong to the caller. Column indices
+start at zero and bind indices start at one.
 
-Native SQLite files support DELETE, TRUNCATE, PERSIST, MEMORY, and exclusive
-WAL journal modes. WAL starts a passive checkpoint at 1000 frames by
-default. Use `PRAGMA wal_autocheckpoint` to change the frame threshold or
-set it to zero to disable automatic checkpointing. The `synchronous` setting is recorded and reported by the
-connection. Commits use the storage layer's durability fences. The SQL
+Independent plaintext native connections can open the same path. A writer
+holds its reservation for the write transaction and readers see committed
+rows. The persistent `-pion-lock` file coordinates write reservations.
+Keep C SQLite connections closed while Pion owns the database. Encrypted
+files and OPFS retain exclusive ownership. `Db::exec` runs complete SQL
+statements in order and stops at the first error.
+
+Native files support DELETE, TRUNCATE, PERSIST, MEMORY, and WAL journal modes.
+WAL starts a passive checkpoint at 1000 frames by default. Use
+`PRAGMA wal_autocheckpoint` to change the frame threshold or set it to
+zero to disable automatic checkpointing. The connection records and reports
+the `synchronous` setting. Commits use the storage layer's durability fences. The SQL
 grammar and expression support follow the pinned `sqlite_sql` package.
 
 Connections register JSON5/JSONB functions and the `json_each` and

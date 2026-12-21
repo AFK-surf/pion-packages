@@ -13,13 +13,16 @@ struct ReadFile {
 pub struct FileStorage {
   world : World
   main : ReadFile
-  wal : Option[ReadFile]
+  mut wal : Option[ReadFile]
   wal_path : String
   mut wal_writer : Option[fs::File]
   mut wal_dir_pending : Bool
   mut wal_claimed : Bool
   journal_path : String
   writable : Bool
+  shared : Bool
+  reservation_path : String
+  mut reservation : Option[fs::File]
   mut journal_writer : Option[fs::File]
   mut journal_dir_pending : Bool
 }
@@ -95,11 +98,85 @@ pub fn FileStorage::open_writable_raw(world : World, path : String) -> Result[Fi
   finish_file_open(world, canonical, main, true)
 }
 
+/// Open a connection whose writer reservation and main-file locks are scoped
+/// to transactions and I/O. Separate files make RESERVED compatible with reads
+/// even on platforms where an exclusive lock prevents I/O on other handles.
+pub fn FileStorage::open_shared(world : World, path : String, writable : Bool, create : Bool) -> Result[FileStorage, StorageError] {
+  let options = fs::OpenOptions::{ ..fs::open_options(), write: writable, create }
+  let file = file_io(fs::open(world, path, options))?
+  let main = file_io(checked_file(world, file, path))?
+  let canonical = match file_io(fs::canonicalize(world, path)) {
+    Ok(canonical) => canonical
+    Err(error) => { let _ = fs::close(world, file); return Err(error) }
+  }
+  finish_file_open(world, canonical, main, writable, shared=true)
+}
+
+pub fn FileStorage::try_reserve(self : FileStorage) -> Result[Bool, StorageError] {
+  if !self.writable { return Err(Io("SQLite file was opened read-only")) }
+  if self.reservation is None {
+    let options = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true }
+    let file = file_io(fs::open(self.world, self.reservation_path, options))?
+    let checked = file_io(checked_file(self.world, file, self.reservation_path))?
+    self.reservation = Some(checked.file)
+  }
+  guard self.reservation is Some(file) else { return Err(Corrupt) }
+  file_io(fs::try_lock_whole(self.world, file))
+}
+
+pub fn FileStorage::release_reservation(self : FileStorage) -> Result[Unit, StorageError] {
+  if self.reservation is Some(file) { file_io(fs::unlock(self.world, file)) } else { Ok(()) }
+}
+
+pub fn FileStorage::try_lock_main(self : FileStorage, exclusive : Bool) -> Result[Bool, StorageError] {
+  if exclusive { file_io(fs::try_lock_whole(self.world, self.main.file)) }
+  else { file_io(fs::try_lock_shared(self.world, self.main.file)) }
+}
+
+pub fn FileStorage::unlock_main(self : FileStorage) -> Result[Unit, StorageError] {
+  file_io(fs::unlock(self.world, self.main.file))
+}
+
+pub fn FileStorage::wait_for_lock(self : FileStorage, delay_ms : Int) -> Unit {
+  sleep_ms(self.world, delay_ms)
+}
+
+pub fn FileStorage::has_hot_journal(self : FileStorage) -> Result[Bool, StorageError] {
+  Ok(journal_header(self as dyn WritableStorage)? is Some(_))
+}
+
+pub val struct FileVersion {
+  main_len : Int64
+  change_counter : UInt
+  wal_len : Int64
+  wal_salt : Int64
+}
+
+pub fn FileVersion::matches(self : FileVersion, other : FileVersion) -> Bool {
+  self.main_len == other.main_len && self.change_counter == other.change_counter &&
+  self.wal_len == other.wal_len && self.wal_salt == other.wal_salt
+}
+
+/// Call while holding a main-file lock, so a version and the pages it
+/// describes are observed from the same committed image.
+pub fn FileStorage::version(self : FileStorage) -> Result[FileVersion, StorageError] {
+  let main_len = self.file_len()?
+  let reader = self as dyn Storage
+  let change_counter = if main_len >= 100L { be32(reader.read_main(24L, 4)?, 0) } else { 0U }
+  let wal = current_wal(self)?
+  let wal_len = match wal { Some(file) => file.size; None => 0L }
+  let wal_salt = if wal is Some(file) && wal_len >= 32L {
+    let salt = read_file_at(self.world, file, 16L, 8)?
+    (be32(salt, 0).to_int64() << 32) | be32(salt, 4).to_int64()
+  } else { 0L }
+  Ok(FileVersion::{ main_len, change_counter, wal_len, wal_salt })
+}
+
 fn lock_writer(world : World, file : fs::File) -> Result[Unit, StorageError] {
   if file_io(fs::try_lock_whole(world, file))? { Ok(()) } else { Err(Io("SQLite storage is busy")) }
 }
 
-fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bool) -> Result[FileStorage, StorageError] {
+fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bool, shared : Bool = false) -> Result[FileStorage, StorageError] {
   let wal = match open_file(world, path + "-wal") {
     Ok(file) => Some(file)
     Err(error) => {
@@ -112,7 +189,8 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
   }
   Ok(FileStorage::{
     world, main, wal, wal_path: path + "-wal", wal_writer: None, wal_dir_pending: false, wal_claimed: false,
-    journal_path: path + "-journal", writable, journal_writer: None, journal_dir_pending: false,
+    journal_path: path + "-journal", writable, shared, reservation_path: path + "-pion-lock",
+    reservation: None, journal_writer: None, journal_dir_pending: false,
   })
 }
 
@@ -124,6 +202,11 @@ pub fn FileStorage::close(self : FileStorage) -> Result[Unit, StorageError] {
     None => Ok(())
   }
   self.wal_writer = None
+  let reservation = match self.reservation {
+    Some(file) => file_io(fs::close(self.world, file))
+    None => Ok(())
+  }
+  self.reservation = None
   let main = fs::close(self.world, self.main.file)
   let wal = match self.wal {
     Some(file) => fs::close(self.world, file.file)
@@ -131,6 +214,7 @@ pub fn FileStorage::close(self : FileStorage) -> Result[Unit, StorageError] {
   }
   journal?
   written_wal?
+  reservation?
   match (main, wal) {
     (Err(error), _) | (_, Err(error)) => Err(Io(error.to_string()))
     _ => Ok(())
@@ -160,14 +244,14 @@ fn read_file_at(world : World, file : ReadFile, offset : Int64, length : Int) ->
 
 impl Storage for FileStorage {
   fn main_len(self : FileStorage) -> Int64 {
-    if !self.writable { return self.main.size }
+    if !self.writable && !self.shared { return self.main.size }
     match self.file_len() { Ok(length) => length; Err(_) => -1L }
   }
   fn wal_len(self : FileStorage) -> Int64 {
     match current_wal(self) { Ok(Some(file)) => file.size; Ok(None) => 0L; Err(_) => -1L }
   }
   fn read_main(self : FileStorage, offset : Int64, length : Int) -> Result[Bytes, StorageError] {
-    let file = if self.writable { ReadFile::{ file: self.main.file, size: self.file_len()? } } else { self.main }
+    let file = if self.writable || self.shared { ReadFile::{ file: self.main.file, size: self.file_len()? } } else { self.main }
     read_file_at(self.world, file, offset, length)
   }
   fn read_wal(self : FileStorage, offset : Int64, length : Int) -> Result[Bytes, StorageError] {
@@ -320,9 +404,19 @@ impl WritableStorage for FileStorage {
 }
 
 fn current_wal(storage : FileStorage) -> Result[Option[ReadFile], StorageError] {
-  guard storage.wal_writer is Some(file) else { return Ok(storage.wal) }
-  let meta = file_io(fs::file_metadata(storage.world, file))?
-  Ok(Some(ReadFile::{ file, size: meta.size }))
+  if storage.wal_writer is Some(file) {
+    let meta = file_io(fs::file_metadata(storage.world, file))?
+    return Ok(Some(ReadFile::{ file, size: meta.size }))
+  }
+  if !storage.shared { return Ok(storage.wal) }
+  if storage.wal is Some(prior) {
+    let meta = file_io(fs::file_metadata(storage.world, prior.file))?
+    return Ok(Some(ReadFile::{ file: prior.file, size: meta.size }))
+  }
+  match open_file(storage.world, storage.wal_path) {
+    Ok(file) => { storage.wal = Some(file); Ok(Some(file)) }
+    Err(error) => if ioerr::is_not_found(error) { Ok(None) } else { Err(Io(error.to_string())) }
+  }
 }
 
 fn writable_wal(storage : FileStorage) -> Result[fs::File, StorageError] {
