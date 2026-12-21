@@ -12,7 +12,7 @@ SQLITE_URL="https://sqlite.org/${SQLITE_YEAR}/sqlite-amalgamation-${SQLITE_VER}.
 SQLITE_C_SHA256="d16663a4682aed21b2e595c68d94758b94c1efba655636093cf18f12b4c1df5a"
 SQLITE_H_SHA256="40f64c4288bb9ec835d5f8926bfcbb610e715af625d4041a4d82beaaa3945ed6"
 
-CACHE_DIR="${SQLITE_CACHE_DIR:-$HOME/.cache/shelf/sqlite-amalgamation-${SQLITE_VER}}"
+CACHE_DIR="${SQLITE_CACHE_DIR:-$HOME/.cache/pion-sqlite/sqlite-amalgamation-${SQLITE_VER}}"
 OUT_BIN="${1:-${TMPDIR:-/tmp}/sqlite_oracle_${SQLITE_VER}}"
 CC="${CC:-cc}"
 
