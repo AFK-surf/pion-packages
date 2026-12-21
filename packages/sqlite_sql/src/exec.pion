@@ -2896,8 +2896,17 @@ fn execute_select_core_full[C : ReadCatalog](
   }
   let early_stop_limit : Option[Int64] = if stmt.order_by.length() == 0 { limit_cap } else { None }
   let order_by_satisfied_box : Array[Bool] = [false]
+  let group_by_satisfied_box : Array[Bool] = [false]
+  let plan_group_by : Array[Expr] =
+  if !has_window && resolved_group_by.length() > 0 && stmt.from is Some(RefTable(_, _, _, _)) {
+    resolved_group_by
+  } else {
+    []
+  }
+  let can_plan_order_by = stmt.from is Some(RefTable(_, _, _, _)) || stmt.from is Some(RefJoin(_, _, _, _))
   let plan_order_by : Array[OrderByItem] =
-  if !is_agg && !has_window && !stmt.distinct && stmt.order_by.length() > 0 && stmt.from is Some(RefTable(_, _, _, _)) &&
+  if !has_window && !stmt.distinct && stmt.order_by.length() > 0 && can_plan_order_by &&
+  (!is_agg || plan_group_by.length() > 0) &&
   select_order_by_safe_for_index(stmt.order_by, stmt.columns) {
     stmt.order_by
   } else {
@@ -2943,8 +2952,11 @@ fn execute_select_core_full[C : ReadCatalog](
           proj_map=proj_map,
           order_by=plan_order_by,
           order_by_limit=limit_cap,
+          order_by_has_limit=limit_cap is Some(_),
           order_by_satisfied_out=Some(order_by_satisfied_box),
           join_filter_keys_out=Some(join_filter_keys),
+          group_by=plan_group_by,
+          group_by_satisfied_out=Some(group_by_satisfied_box),
         )?
       }
     }
@@ -2993,6 +3005,8 @@ fn execute_select_core_full[C : ReadCatalog](
   if is_agg {
     if resolved_group_by.length() == 0 {
       [filtered]
+    } else if group_by_satisfied_box[0] {
+      build_groups_presorted_ctx(catalog, filtered, source.cols, resolved_group_by, params, ctx)?
     } else {
       build_groups_ctx(catalog, filtered, source.cols, resolved_group_by, params, ctx)?
     }
@@ -3117,7 +3131,7 @@ fn execute_select_core_full[C : ReadCatalog](
       ctx,
     )?
   } else {
-    (pre_cols, pre_rep_rows, pre_subs, pre_proj_exprs, if order_by_satisfied_box[0] { [] } else { stmt.order_by })
+    (pre_cols, pre_rep_rows, pre_subs, pre_proj_exprs, if order_by_satisfied_box[0] && (!is_agg || group_by_satisfied_box[0]) { [] } else { stmt.order_by })
   }
   let projected_rows : Array[Array[Value]] = []
   let projected_subs : Array[Array[Int]] = []
@@ -3789,8 +3803,11 @@ fn eval_from_ctx[C : ReadCatalog](
   hint_predicates : Option[Expr] = None,
   order_by : Array[OrderByItem] = [],
   order_by_limit : Option[Int64] = None,
+  order_by_has_limit : Bool = false,
   order_by_satisfied_out : Option[Array[Bool]] = None,
   join_filter_keys_out : Option[Array[Option[JoinFilterKeys]]] = None,
+  group_by : Array[Expr] = [],
+  group_by_satisfied_out : Option[Array[Bool]] = None,
 ) -> Result[(BoundSource, Bool), SqlError] {
   match tref {
     RefTable(schema_opt, table_name, alias_opt, hint) => {
@@ -3909,11 +3926,15 @@ fn eval_from_ctx[C : ReadCatalog](
               ctx,
               forced_index=Some(ix.name),
               order_by=order_by,
-              has_limit=order_by_limit is Some(_),
+              group_by=group_by,
+              has_limit=order_by_limit is Some(_) || order_by_has_limit,
             ) {
               Some(plan) => {
                 if plan.order_by_satisfied {
                   if order_by_satisfied_out is Some(box) { box[0] = true }
+                }
+                if plan.group_by_satisfied {
+                  if group_by_satisfied_out is Some(box) { box[0] = true }
                 }
                 let eff_limit = if plan.order_by_satisfied {
                   match early_stop_limit { Some(l) => Some(l); None => order_by_limit }
@@ -3942,7 +3963,17 @@ fn eval_from_ctx[C : ReadCatalog](
                     None => Ok(true)
                   }
                 }
-                let seek_res = if plan.reverse {
+                let seek_res = if (plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)) && ctx.ext.seek_index_tuple_range is Some(tf) {
+                  let eff_lo = match plan.lower_tuple {
+                    Some(t) => Some(t)
+                    None => match plan.lower { Some((v, incl)) => Some(([v], incl)); None => None }
+                  }
+                  let eff_hi = match plan.upper_tuple {
+                    Some(t) => Some(t)
+                    None => match plan.upper { Some((v, incl)) => Some(([v], incl)); None => None }
+                  }
+                  tf(plan.index_name, plan.eq_prefix, eff_lo, eff_hi, plan.reverse, index_needed_mask, visitor)
+                } else if plan.reverse {
                   match ctx.ext.seek_index_range_reverse {
                     Some(rf) => rf(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, index_needed_mask, visitor)
                     None => {
@@ -4036,6 +4067,12 @@ fn eval_from_ctx[C : ReadCatalog](
           if !(hint is NotIndexed) {
             match try_extract_rowid_lookup(schema, alias, where_clause, params) {
               Some(rid) => {
+                if order_by_all_in_table(schema, alias, cols, order_by) {
+                  if order_by_satisfied_out is Some(box) { box[0] = true }
+                }
+                if group_by.length() > 0 {
+                  if group_by_satisfied_out is Some(box) { box[0] = true }
+                }
                 let row_opt = match (ctx.ext.get_row_by_rowid_projected, index_needed_mask) {
                   (Some(pf), Some(mask)) => pf(table_name, rid, mask)?
                   _ => catalog.get_row_by_rowid(table_name, rid)?
@@ -4049,6 +4086,16 @@ fn eval_from_ctx[C : ReadCatalog](
               }
               None => ()
             }
+            let rowid_range_opt = plan_rowid_range_access(
+              catalog,
+              schema,
+              alias,
+              where_clause,
+              cols,
+              params,
+              ctx,
+              order_by=order_by,
+            )
             // CBO secondary index selection (using `sqlite_verify_core::index_usable` + `sqlite_stat1`).
             let sec_plan_opt = plan_secondary_index_access(
               catalog,
@@ -4059,8 +4106,102 @@ fn eval_from_ctx[C : ReadCatalog](
               params,
               ctx,
               order_by=order_by,
-              has_limit=order_by_limit is Some(_),
+              group_by=group_by,
+              has_limit=order_by_limit is Some(_) || order_by_has_limit,
             )
+            if rowid_range_opt is Some(rp) {
+              let sec_beats_rowid = match sec_plan_opt {
+                Some(sp) => sp.eq_prefix.length() > 0 && !rp.order_by_satisfied
+                None => false
+              }
+              if !sec_beats_rowid {
+                if rp.order_by_satisfied {
+                  if order_by_satisfied_out is Some(box) { box[0] = true }
+                }
+                if rp.empty {
+                  return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: [], row_subtypes: [] }, true))
+                }
+                let eff_limit = if rp.order_by_satisfied {
+                  match early_stop_limit { Some(l) => Some(l); None => order_by_limit }
+                } else {
+                  early_stop_limit
+                }
+                let scan_ctx = ctx.with_row_subtypes([])
+                if ctx.ext.scan_table_rowid_range is Some(rf) {
+                  let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+                    if eff_limit is Some(max_n) && eval_rows.length().to_int64() >= max_n {
+                      return Ok(false)
+                    }
+                    tick_vm_step(ctx.ext)?
+                    let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+                    let keep = match where_clause {
+                      Some(w) => eval_predicate(catalog, w, cols, er, None, params, scan_ctx)?
+                      None => true
+                    }
+                    if keep { eval_rows.push(er) }
+                    match eff_limit {
+                      Some(max_n) => Ok(eval_rows.length().to_int64() < max_n)
+                      None => Ok(true)
+                    }
+                  }
+                  rf(table_name, rp.lower, rp.upper, rp.reverse, index_needed_mask, visitor)?
+                  return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
+                }
+                let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+                  if !rp.reverse {
+                    if eff_limit is Some(max_n) && eval_rows.length().to_int64() >= max_n {
+                      return Ok(false)
+                    }
+                  }
+                  if r.rowid is Some(rid) {
+                    let rid_v = Value::Integer(rid)
+                    if rp.lower is Some((lv, incl)) {
+                      let ord = compare_values(rid_v, lv, sqlite_verify_core::Collation::Binary)
+                      if if incl { ord < 0 } else { ord <= 0 } {
+                        return Ok(true)
+                      }
+                    }
+                    if rp.upper is Some((uv, incl)) {
+                      let ord = compare_values(rid_v, uv, sqlite_verify_core::Collation::Binary)
+                      if if incl { ord > 0 } else { ord >= 0 } {
+                        return Ok(false)
+                      }
+                    }
+                  }
+                  tick_vm_step(ctx.ext)?
+                  let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+                  let keep = match where_clause {
+                    Some(w) => eval_predicate(catalog, w, cols, er, None, params, scan_ctx)?
+                    None => true
+                  }
+                  if keep { eval_rows.push(er) }
+                  if !rp.reverse {
+                    match eff_limit {
+                      Some(max_n) => Ok(eval_rows.length().to_int64() < max_n)
+                      None => Ok(true)
+                    }
+                  } else {
+                    Ok(true)
+                  }
+                }
+                match index_needed_mask {
+                  Some(mask) if mask_has_false(mask) =>
+                  scan_table_projected_each_with_ext(catalog, ctx.ext, table_name, mask, visitor)?
+                  _ => catalog.scan_table_each(table_name, visitor)?
+                }
+                if rp.reverse {
+                  let rev_rows : Array[EvalRow] = []
+                  let mut ri = eval_rows.length() - 1
+                  while ri >= 0 {
+                    if eff_limit is Some(max_n) && rev_rows.length().to_int64() >= max_n { break }
+                    rev_rows.push(eval_rows[ri])
+                    ri = ri - 1
+                  }
+                  return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: rev_rows, row_subtypes: [] }, true))
+                }
+                return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
+              }
+            }
             let in_min_cols = match sec_plan_opt {
               Some(sp) =>
               if sp.order_by_satisfied && order_by_limit is Some(_) { 1000000 }
@@ -4119,6 +4260,9 @@ fn eval_from_ctx[C : ReadCatalog](
                 if plan.order_by_satisfied {
                   if order_by_satisfied_out is Some(box) { box[0] = true }
                 }
+                if plan.group_by_satisfied {
+                  if group_by_satisfied_out is Some(box) { box[0] = true }
+                }
                 let eff_limit = if plan.order_by_satisfied {
                   match early_stop_limit { Some(l) => Some(l); None => order_by_limit }
                 } else {
@@ -4146,7 +4290,17 @@ fn eval_from_ctx[C : ReadCatalog](
                     None => Ok(true)
                   }
                 }
-                let seek_res = if plan.reverse {
+                let seek_res = if (plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)) && ctx.ext.seek_index_tuple_range is Some(tf) {
+                  let eff_lo = match plan.lower_tuple {
+                    Some(t) => Some(t)
+                    None => match plan.lower { Some((v, incl)) => Some(([v], incl)); None => None }
+                  }
+                  let eff_hi = match plan.upper_tuple {
+                    Some(t) => Some(t)
+                    None => match plan.upper { Some((v, incl)) => Some(([v], incl)); None => None }
+                  }
+                  tf(plan.index_name, plan.eq_prefix, eff_lo, eff_hi, plan.reverse, index_needed_mask, visitor)
+                } else if plan.reverse {
                   match ctx.ext.seek_index_range_reverse {
                     Some(rf) => rf(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, index_needed_mask, visitor)
                     None => {
@@ -4544,7 +4698,28 @@ fn eval_from_ctx[C : ReadCatalog](
       } else { None }
       let (left, left_where_applied) = if probed_left is Some(source) {
         (source, false)
-      } else { eval_from_ctx(catalog, left_ref, left_where, None, params, ctx, visited_views, proj_map=proj_map, alias_counts=Some(counts), hint_predicates=left_hints)? }
+      } else {
+        let l_order_by = if (join_type is Inner || join_type is Cross || join_type is Left) && order_by_matches_left(catalog, left_ref, right_ref, order_by, ctx) {
+          order_by
+        } else { [] }
+        let l_ob_out = if l_order_by.length() > 0 { order_by_satisfied_out } else { None }
+        eval_from_ctx(
+          catalog,
+          left_ref,
+          left_where,
+          None,
+          params,
+          ctx,
+          visited_views,
+          proj_map=proj_map,
+          alias_counts=Some(counts),
+          hint_predicates=left_hints,
+          order_by=l_order_by,
+          order_by_limit=None,
+          order_by_has_limit=order_by_limit is Some(_) || order_by_has_limit,
+          order_by_satisfied_out=l_ob_out,
+        )?
+      }
       if join_type is Left && left.rows.length() == 0 {
         let outer_meta : Array[OuterMeta] = []
         for enclosing in ctx.outer_scopes {
@@ -5947,6 +6122,42 @@ fn expand_select_list(
     }
   }
   Ok((names, exprs, aliases))
+}
+
+fn build_groups_presorted_ctx[C : ReadCatalog](
+  catalog : C,
+  rows : Array[EvalRow],
+  cols : Array[BoundCol],
+  group_by : Array[Expr],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Array[Array[EvalRow]], SqlError] {
+  let groups : Array[Array[EvalRow]] = []
+  let colls : Array[sqlite_verify_core::Collation] = []
+  for ge in group_by {
+    let c = match expr_collation(ge, cols)? {
+      Some(cc) => cc
+      None => sqlite_verify_core::Collation::Binary
+    }
+    colls.push(c)
+  }
+  let mut prev_key : Option[Array[(Value, sqlite_verify_core::Collation)]] = None
+  for row in rows {
+    let key : Array[(Value, sqlite_verify_core::Collation)] = []
+    for k, expr in group_by {
+      key.push((eval_expr_ctx(catalog, expr, cols, row, None, params, ctx)?, colls[k]))
+    }
+    let same = match prev_key {
+      Some(pk) => key_tuples_equal(pk, key)
+      None => false
+    }
+    if !same {
+      groups.push([])
+      prev_key = Some(key)
+    }
+    groups[groups.length() - 1].push(row)
+  }
+  Ok(groups)
 }
 
 fn build_groups_ctx[C : ReadCatalog](
