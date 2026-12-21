@@ -1,0 +1,80 @@
+# SQLite
+
+This package connects the pure Pion SQLite SQL engine to the SQLite page
+reader, B-tree writer, rollback journal, and exclusive WAL implementation.
+The public interface includes prepared statements, transaction helpers,
+connection PRAGMAs, and per-connection extension registration.
+
+Open a native file with `Db::open(world, path)`, a memory database with
+`Db::open_in_memory()`, or an OPFS database with `Db::open_opfs`. OPFS
+connections take main, WAL, and journal sync handles from their worker. All
+connections have one owner. Keep native C SQLite connections closed while
+Pion owns their files, and close the Pion connection before handing them
+back to C. OPFS handle lifetimes belong to the caller. Column indices start
+at zero and bind indices start at one.
+
+Native SQLite files support DELETE, TRUNCATE, PERSIST, MEMORY, and exclusive
+WAL journal modes. WAL starts a passive checkpoint at 1000 frames by
+default. Use `PRAGMA wal_autocheckpoint` to change the frame threshold or
+set it to zero to disable automatic checkpointing. The `synchronous` setting is recorded and reported by the
+connection. Commits use the storage layer's durability fences. The SQL
+grammar and expression support follow the pinned `sqlite_sql` package.
+
+Connections register JSON5/JSONB functions and the `json_each` and
+`json_tree` table-valued functions. SQL expressions preserve the JSON
+subtype. JSON values stored in ordinary tables persist as text or JSONB
+blobs. Table-valued JSON rows expose their cursor rowids.
+
+`CREATE VIRTUAL TABLE` opens a per-connection FTS5 or R-Tree instance.
+Its definition and contents live in memory for that connection. Recreate
+and repopulate virtual tables on reopen, for both file databases and OPFS.
+SQL writes to those instances participate in transaction and savepoint
+rollback. FTS5 supports `MATCH` and the `bm25`, `highlight`, and `snippet`
+functions in SELECT projections and ordering for a table in that SELECT.
+The auxiliary functions use that table's conjunctive MATCH terms in its
+SELECT scope. Virtual tables reject ALTER TABLE, CREATE TRIGGER, UPSERT,
+and UPDATE or DELETE with RETURNING.
+R-Tree tables support SQL range predicates over their coordinates.
+
+Files created by C SQLite can contain virtual-table definitions. On open,
+Pion skips those definitions and leaves their backing data intact. Ordinary
+tables remain available for reads and writes. A persisted trigger that
+references a virtual table needs that table registered again after reopen.
+JSON operators `->` and `->>`, `json_group_*`, `iif()`, FTS5
+`ORDER BY rank` and the `porter` tokenizer, and R-Tree auxiliary columns
+are currently unsupported.
+
+`Db::open_encrypted` uses PionSqliteAEAD v1. Keep the KDF profile consistent
+across opens. The OS supplies a fresh salt for a new file and fresh nonces
+for page encryption. The WAL writer computes checksums over encrypted
+frames, and the reader verifies the rolling checksum chain before
+decoding frames. A frame with a broken rolling checksum ends the valid WAL
+prefix. Reopening falls back to its last complete commit, as SQLite does.
+Page authentication protects against forged content. Detecting truncation
+or rollback to an earlier valid WAL state requires external trusted state.
+
+`Db::migrate_sqlcipher_v4` takes a closed SQLCipher v4 default-format
+database and its passphrase. It reads and authenticates source pages and
+writes rows to a new plaintext or PionSqliteAEAD database in batches. The
+destination is published once copying finishes and any existing file is
+preserved. A destination with a journal or WAL sidecar is refused. Keep both
+paths under exclusive application control during the migration.
+
+## Verification
+
+```sh
+pionc fmt --check packages/sqlite
+pionc fmt --check packages/sqlite_storage
+pionc check --json --include-tests packages/sqlite
+pionc test --only-pkg --json packages/sqlite
+pionc test --only-pkg --json --target wasm32 packages/sqlite
+pionc run --target wasm32 packages/sqlite/wasm_smoke
+python3 scripts/check_path_deps.py
+```
+
+Build `tools/sqlite_oracle/build.sh` and the SQLite 3.55.0 shell from the same
+amalgamation. Run `python3 packages/sqlite/interop/run.py --oracle /path/to/sqlite3`
+to check both file directions, including an uncheckpointed WAL written by
+the SQLite shell. Supply `--sqlcipher /path/to/sqlcipher` for the SQLCipher
+v4 migration cases. The latter creates a real fixture using a test
+passphrase and verifies both target formats.

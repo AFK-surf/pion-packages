@@ -1,0 +1,412 @@
+import "encoding"
+import "sqlite_ext"
+import "sqlite_sql"
+import "sqlite_storage"
+import "sqlite_verify_core"
+
+enum CatalogObject {
+  Table(sqlite_sql::TableSchema, Array[sqlite_sql::IndexMeta])
+  Index(sqlite_sql::IndexMeta)
+  View(sqlite_sql::ViewSchema)
+  Trigger(sqlite_sql::TriggerSchema)
+}
+
+struct StoredObject {
+  id : Int64
+  root : UInt
+  schema : sqlite_sql::SchemaObject
+  object : CatalogObject
+}
+
+enum Writer {
+  Rollback(sqlite_storage::WritePager)
+  Wal(sqlite_storage::WalWriter)
+}
+
+enum SavepointName {
+  Named(String)
+  Statement(Int)
+}
+
+struct CatalogSavepoint {
+  key : SavepointName
+  mark : Int
+  objects : Array[StoredObject]
+  stmt_fk : Int64
+  deferred_fk : Int64
+  virtual_mark : Int
+}
+
+/// The connection owns the pager. Each cursor is scoped to one catalog call.
+pub struct StorageCatalog {
+  priv storage : dyn sqlite_storage::WalStorage
+  priv codec : Option[dyn sqlite_storage::PageCodec]
+  priv page_size : Int
+  priv in_memory : Bool
+  priv mut writer : Writer
+  priv mut committed : sqlite_storage::Pager
+  priv mut snapshot : Option[sqlite_storage::WalSnapshot]
+  priv mut txn : Option[sqlite_storage::WriteTxn]
+  priv mut objects : Array[StoredObject]
+  priv mut saved_objects : Array[StoredObject]
+  priv savepoints : Array[CatalogSavepoint]
+  priv mut explicit_tx : Bool
+  priv mut next_statement : Int
+  priv mut journal_mode : String
+  priv mut synchronous : Int64
+  priv mut wal_autocheckpoint : Int
+  priv mut foreign_keys : Bool
+  priv mut recursive_triggers : Bool
+  priv mut last_rowid : Int64
+  priv mut changed : Int64
+  priv mut changed_total : Int64
+  priv mut stmt_fk : Int64
+  priv mut deferred_fk : Int64
+  priv mut error : Option[sqlite_sql::SqlError]
+  priv mut failed : Bool
+  priv extensions : sqlite_ext::ExtensionRegistry
+  priv virtual_tables : Map[String, VirtualInstance]
+  priv disk_virtual_tables : Array[sqlite_sql::SchemaObject]
+  priv virtual_undo : Array[VirtualUndo]
+}
+
+fn storage_result[T](result : Result[T, sqlite_storage::StorageError]) -> Result[T, sqlite_sql::SqlError] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(Corrupt) => Err(sqlite_sql::SqlError::Runtime("database disk image is malformed"))
+    Err(Io("SQLite storage is busy")) => Err(sqlite_sql::SqlError::Runtime("SQLite storage is busy"))
+    Err(Io(message)) => Err(sqlite_sql::SqlError::Io(message))
+  }
+}
+
+fn corrupt[T]() -> Result[T, sqlite_sql::SqlError] {
+  storage_result(Err(sqlite_storage::StorageError::Corrupt))
+}
+
+fn CatalogObject::schema(self : CatalogObject, root : UInt) -> sqlite_sql::SchemaObject {
+  let (obj_type, name, tbl_name, sql) = match self {
+    Table(tbl, _) => ("table", tbl.name, tbl.name, Some(tbl.sql))
+    Index(idx) => ("index", idx.name, idx.table_name, if idx.sql == "" { None } else { Some(idx.sql) })
+    View(view) => ("view", view.name, view.name, Some(view.sql))
+    Trigger(trigger) => ("trigger", trigger.name, trigger.table_name, Some(trigger.sql))
+  }
+  sqlite_sql::SchemaObject::{ obj_type, name, tbl_name, rootpage: root.to_int64(), sql }
+}
+
+fn page_encoding(pager : sqlite_storage::Pager) -> sqlite_verify_core::TextEnc {
+  match pager.header().encoding {
+    Some(enc) => enc
+    None => sqlite_verify_core::TextEnc::Utf8
+  }
+}
+
+fn mutable_bytes(bytes : ImmBytes) -> Bytes {
+  let result = Bytes::new(bytes.length())
+  for i in 0..<bytes.length() { result[i] = bytes[i] }
+  result
+}
+
+fn decode_text(bytes : ImmBytes, enc : sqlite_verify_core::TextEnc) -> String {
+  match enc {
+    Utf8 => sqlite_sql::bytes_to_string_lossy(bytes)
+    Utf16Le => decode_unicode(encoding::Encoding::Utf16Le, bytes)
+    Utf16Be => decode_unicode(encoding::Encoding::Utf16Be, bytes)
+  }
+}
+
+fn decode_unicode(enc : encoding::Encoding, bytes : ImmBytes) -> String {
+  match encoding::decode_with_options(enc, mutable_bytes(bytes), encoding::DecodeOptions::new(false, true)) {
+    Ok(text) => text
+    Err(_) => ""
+  }
+}
+
+fn encode_text(text : String, enc : sqlite_verify_core::TextEnc) -> sqlite_storage::SqlValue {
+  let bytes = match enc {
+    Utf8 => ImmBytes::from_string(text)
+    Utf16Le => encoding::encode_utf16le(text).to_imm()
+    Utf16Be => encoding::encode_utf16be(text).to_imm()
+  }
+  sqlite_storage::SqlValue::Text(bytes, enc)
+}
+
+fn from_storage(value : sqlite_storage::SqlValue) -> sqlite_sql::Value {
+  match value {
+    Null => sqlite_sql::Value::Null
+    Int(value) => sqlite_sql::Value::Integer(value)
+    Real(value) => sqlite_sql::Value::from_double(value)
+    Blob(value) => sqlite_sql::Value::Blob(value)
+    Text(bytes, enc) => sqlite_sql::Value::Text(decode_text(bytes, enc))
+  }
+}
+
+fn to_storage(value : sqlite_sql::Value, enc : sqlite_verify_core::TextEnc) -> sqlite_storage::SqlValue {
+  match value {
+    Null => sqlite_storage::SqlValue::Null
+    Integer(value) => sqlite_storage::SqlValue::Int(value)
+    Real(value) => sqlite_storage::SqlValue::Real(value)
+    Text(value) => encode_text(value, enc)
+    Blob(value) => sqlite_storage::SqlValue::Blob(value)
+  }
+}
+
+fn u32_at(bytes : Bytes, offset : Int) -> UInt {
+  (bytes[offset].to_int().to_uint() << 24) |
+  (bytes[offset + 1].to_int().to_uint() << 16) |
+  (bytes[offset + 2].to_int().to_uint() << 8) |
+  bytes[offset + 3].to_int().to_uint()
+}
+
+fn StorageCatalog::open(storage : dyn sqlite_storage::WalStorage, codec : Option[dyn sqlite_storage::PageCodec], in_memory : Bool) -> Result[StorageCatalog, sqlite_sql::SqlError] {
+  let page_size = match codec { Some(c) => c.page_size(); None => 4096 }
+  let writable = storage.writable()
+  storage_result(sqlite_storage::recover(writable, codec))?
+  let initial = storage_result(sqlite_storage::Pager::open_with_codec(writable.reader(), codec))?
+  let wal_mode =
+  if initial.page_count() == 0U { false }
+  else { storage_result(initial.read_page(1U))?[18].to_int() == 2 }
+  let (writer, mode) =
+  if wal_mode {
+    (Writer::Wal(storage_result(sqlite_storage::WalWriter::open_with_codec(storage, page_size, codec))?), "wal")
+  } else {
+    (Writer::Rollback(storage_result(sqlite_storage::WritePager::open_with_codec(writable, page_size, codec))?), if in_memory { "memory" } else { "delete" })
+  }
+  let extensions = sqlite_ext::ExtensionRegistry::new()
+  extensions.register_builtins()
+  let catalog = StorageCatalog::{
+    storage, codec, page_size, in_memory, writer, committed: initial, snapshot: None,
+    txn: None, objects: [], saved_objects: [], savepoints: [], explicit_tx: false,
+    next_statement: 0, journal_mode: mode, synchronous: 2L, wal_autocheckpoint: 1000, foreign_keys: false,
+    recursive_triggers: false, last_rowid: 0L, changed: 0L, changed_total: 0L,
+    stmt_fk: 0L, deferred_fk: 0L, error: None, failed: false, extensions, virtual_tables: Map::new(), disk_virtual_tables: [], virtual_undo: [],
+  }
+  match load_objects(catalog.committed, catalog.disk_virtual_tables) {
+    Ok(objects) => { catalog.objects = objects; Ok(catalog) }
+    Err(error) => {
+      if writer is Wal(wal) { let _ = wal.close() }
+      Err(error)
+    }
+  }
+}
+
+fn StorageCatalog::close_snapshot(self : StorageCatalog) -> Unit {
+  if self.snapshot is Some(snap) { snap.close() }
+  self.snapshot = None
+}
+
+fn StorageCatalog::refresh(self : StorageCatalog) -> Result[Unit, sqlite_sql::SqlError] {
+  self.close_snapshot()
+  match self.writer {
+    Rollback(_) => {
+      self.committed = storage_result(sqlite_storage::Pager::open_with_codec(self.storage.writable().reader(), self.codec))?
+    }
+    Wal(wal) => {
+      let snap = storage_result(wal.snapshot())?
+      self.snapshot = Some(snap)
+      self.committed = snap.pager()
+    }
+  }
+  Ok(())
+}
+
+fn StorageCatalog::refresh_after_write(self : StorageCatalog) -> Result[Unit, sqlite_sql::SqlError] {
+  let result = self.refresh()
+  if result is Err(_) { self.failed = true }
+  result
+}
+
+fn StorageCatalog::pager(self : StorageCatalog) -> sqlite_storage::Pager {
+  match self.txn {
+    Some(txn) => txn.view()
+    None => self.committed
+  }
+}
+
+fn StorageCatalog::ensure_txn(self : StorageCatalog) -> Result[sqlite_storage::WriteTxn, sqlite_sql::SqlError] {
+  if self.failed { return Err(sqlite_sql::SqlError::Runtime("SQLite storage must be reopened")) }
+  if self.txn is Some(txn) { return Ok(txn) }
+  let txn = storage_result(match self.writer {
+    Rollback(writer) => writer.begin()
+    Wal(writer) => writer.begin()
+  })?
+  self.saved_objects = self.objects
+  self.txn = Some(txn)
+  Ok(txn)
+}
+
+fn StorageCatalog::end_storage_txn(self : StorageCatalog, commit : Bool) -> Result[Unit, sqlite_sql::SqlError] {
+  guard self.txn is Some(txn) else { return Ok(()) }
+  let result = if !commit { txn.rollback() }
+  else {
+    match self.writer {
+      Rollback(_) =>
+      txn.commit(match self.journal_mode {
+        "truncate" => sqlite_storage::JournalMode::Truncate
+        "persist" => sqlite_storage::JournalMode::Persist
+        _ => sqlite_storage::JournalMode::Delete
+      })
+      Wal(_) => txn.commit_wal()
+    }
+  }
+  self.txn = None
+  if !commit || result is Err(_) { self.objects = self.saved_objects }
+  self.saved_objects = []
+  if result is Err(_) {
+    let _ = txn.rollback()
+    self.failed = true
+  }
+  if !commit || result is Err(_) { self.undo_virtual_to(0)? }
+  else { self.virtual_undo.truncate(0) }
+  storage_result(result)?
+  if commit {
+    if self.writer is Wal(wal) && self.wal_autocheckpoint > 0 && wal.frame_count() >= self.wal_autocheckpoint {
+      self.close_snapshot()
+      if wal.checkpoint(sqlite_storage::CheckpointMode::CheckpointPassive) is Err(error) {
+        self.failed = true
+        return storage_result(Err(error))
+      }
+    }
+    self.refresh_after_write()?
+  }
+  Ok(())
+}
+
+fn StorageCatalog::find_object(self : StorageCatalog, name : String) -> Option[StoredObject] {
+  for entry in self.objects {
+    if !(entry.object is Trigger(_)) && sqlite_sql::ascii_eq_ignore_case(entry.schema.name, name) { return Some(entry) }
+  }
+  None
+}
+
+fn StorageCatalog::find_trigger(self : StorageCatalog, name : String) -> Option[StoredObject] {
+  for entry in self.objects {
+    if entry.object is Trigger(_) && sqlite_sql::ascii_eq_ignore_case(entry.schema.name, name) {
+      return Some(entry)
+    }
+  }
+  None
+}
+
+fn StorageCatalog::require_object(self : StorageCatalog, name : String) -> Result[StoredObject, sqlite_sql::SqlError] {
+  match self.find_object(name) {
+    Some(entry) => Ok(entry)
+    None => Err(sqlite_sql::SqlError::Bind("no such schema object: " + name))
+  }
+}
+
+fn StorageCatalog::add_object(self : StorageCatalog, object : CatalogObject, root : UInt) -> Result[Unit, sqlite_sql::SqlError] {
+  let source = object.schema(root)
+  let sql = match source.sql {
+    Some(sql) => Some(canonical_schema_sql(source.obj_type, source.name, sql)?)
+    None => None
+  }
+  let schema = sqlite_sql::SchemaObject::{ ..source, sql }
+  let txn = self.ensure_txn()?
+  let pager = txn.view()
+  // The physical schema can also contain virtual-table definitions skipped by this catalog.
+  let rows = storage_result(sqlite_storage::load_schema(pager))?
+  let mut largest = 0L
+  for row in rows {
+    let same_namespace = (row.kind is Trigger) == (object is Trigger(_))
+    if same_namespace && sqlite_sql::ascii_eq_ignore_case(load_text(row.name), schema.name) {
+      return Err(sqlite_sql::SqlError::Runtime("schema object already exists: " + schema.name))
+    }
+    if row.rowid > largest { largest = row.rowid }
+  }
+  if largest == 9223372036854775807L {
+    return Err(sqlite_sql::SqlError::Runtime("database or disk is full"))
+  }
+  let id = largest + 1L
+  let enc = page_encoding(pager)
+  let definition = match schema.sql { Some(sql) => encode_text(sql, enc); None => sqlite_storage::SqlValue::Null }
+  storage_result(txn.insert_row(1U, id, [
+    encode_text(schema.obj_type, enc), encode_text(schema.name, enc), encode_text(schema.tbl_name, enc),
+    sqlite_storage::SqlValue::Int(root.to_int64()), definition,
+  ], false))?
+  let objects : Array[StoredObject] = []
+  for entry in self.objects { objects.push(entry) }
+  objects.push(StoredObject::{ id, root, object, schema })
+  self.objects = objects
+  Ok(())
+}
+
+fn StorageCatalog::remove_object(self : StorageCatalog, entry : StoredObject) -> Result[Unit, sqlite_sql::SqlError] {
+  let txn = self.ensure_txn()?
+  if entry.root != 0U {
+    let rowid_table = match entry.object { Table(table, _) => !table.without_rowid; _ => false }
+    storage_result(txn.drop_btree(entry.root, rowid_table))?
+  }
+  let _ = storage_result(txn.delete_row(1U, entry.id))?
+  let objects : Array[StoredObject] = []
+  for object in self.objects { if object.id != entry.id { objects.push(object) } }
+  self.objects = objects
+  Ok(())
+}
+
+fn load_text(text : sqlite_storage::SqlText) -> String { decode_text(text.bytes, text.encoding) }
+
+fn has_virtual_definition(definitions : Array[sqlite_sql::SchemaObject], name : String) -> Bool {
+  for definition in definitions {
+    if sqlite_sql::ascii_eq_ignore_case(definition.name, name) { return true }
+  }
+  false
+}
+
+fn load_objects(pager : sqlite_storage::Pager, virtual_tables : Array[sqlite_sql::SchemaObject] = []) -> Result[Array[StoredObject], sqlite_sql::SqlError] {
+  let out : Array[StoredObject] = []
+  if pager.page_count() == 0U { return Ok(out) }
+  let rows = storage_result(sqlite_storage::load_schema(pager))?
+  let tables : Map[String, (sqlite_sql::TableSchema, Array[sqlite_sql::IndexMeta])] = Map::new()
+  for row in rows {
+    if row.kind is Table && row.sql is Some(sql) {
+      let ddl = load_text(sql)
+      if row.rootpage == 0U && sqlite_sql::parse_stmt(ddl)? is CreateVirtualTable(_, _, _, _, _) {
+        virtual_tables.push(sqlite_sql::SchemaObject::{
+          obj_type: "table", name: load_text(row.name), tbl_name: load_text(row.tbl_name), rootpage: 0L, sql: Some(ddl),
+        })
+        continue
+      }
+      let table = sqlite_sql::parse_table_schema(ddl)?
+      tables.set(sqlite_sql::ascii_lower_string(table.name), table_index_metadata(table)?)
+    }
+  }
+  for row in rows {
+    let name = load_text(row.name)
+    let owner = load_text(row.tbl_name)
+    let object : CatalogObject = match (row.kind, row.sql) {
+      (Table, _) => {
+        if has_virtual_definition(virtual_tables, name) { continue }
+        guard tables.get(sqlite_sql::ascii_lower_string(name)) is Some((table, indexes)) else { return corrupt() }
+        Table(table, indexes)
+      }
+      (Index, Some(sql)) => {
+        let index = sqlite_sql::parse_index_schema(load_text(sql))?
+        Index(sqlite_sql::IndexMeta::{
+          name, table_name: owner, unique: index.unique, columns: index.columns,
+          where_clause: index.where_clause, sql: index.sql, origin: "c",
+        })
+      }
+      (Index, None) => {
+        guard tables.get(sqlite_sql::ascii_lower_string(owner)) is Some((_, indexes)) else { return corrupt() }
+        let mut found : Option[sqlite_sql::IndexMeta] = None
+        for idx in indexes { if idx.name == name { found = Some(idx) } }
+        guard found is Some(index) else { return corrupt() }
+        Index(index)
+      }
+      (View, Some(sql)) => {
+        guard sqlite_sql::parse_stmt(load_text(sql))? is CreateView(view) else { return corrupt() }
+        View(sqlite_sql::ViewSchema::{ name, columns: view.columns, select_stmt: view.select_stmt, sql: view.raw_sql })
+      }
+      (Trigger, Some(sql)) => {
+        guard sqlite_sql::parse_stmt(load_text(sql))? is CreateTrigger(trig) else { return corrupt() }
+        Trigger(sqlite_sql::TriggerSchema::{
+          name, table_name: owner, timing: trig.timing, event: trig.event,
+          when_clause: trig.when_clause, body: trig.body, sql: trig.raw_sql,
+        })
+      }
+      _ => return corrupt()
+    }
+    out.push(StoredObject::{ id: row.rowid, root: row.rootpage, schema: object.schema(row.rootpage), object })
+  }
+  Ok(out)
+}

@@ -1,0 +1,187 @@
+import "fs"
+import "ioerr"
+import "path"
+import "sqlite_crypto"
+import "sqlite_sql"
+import "sqlite_storage"
+
+pub struct MigrationEncryption {
+  pub password : Bytes
+  pub mode : sqlite_crypto::PageMode
+  pub kdf : sqlite_crypto::KdfParams
+}
+
+struct LegacyCodec { reader : sqlite_crypto::SqlCipherV4Reader }
+
+impl sqlite_storage::PageCodec for LegacyCodec {
+  fn page_size(self : LegacyCodec) -> Int { let _ = self; 4096 }
+  fn reserved_bytes(self : LegacyCodec) -> Int { let _ = self; 80 }
+
+  fn encode(self : LegacyCodec, _at : sqlite_storage::PageLocation, _page : Bytes) -> Result[Bytes, sqlite_storage::StorageError] {
+    let _ = self
+    Err(sqlite_storage::StorageError::Io("SQLCipher migration source is read-only"))
+  }
+
+  fn decode(self : LegacyCodec, at : sqlite_storage::PageLocation, page : Bytes) -> Result[Bytes, sqlite_storage::StorageError] {
+    match at {
+      MainPage(number) => codec_result(self.reader.decrypt_page(number, page))
+      _ => Err(sqlite_storage::StorageError::Corrupt)
+    }
+  }
+}
+
+fn fs_result[T](result : Result[T, ioerr::IoError]) -> Result[T, SqliteError] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(error) => Err(sqlite_error(SQLITE_IOERR, error.to_string()))
+  }
+}
+
+fn copy_schema(dst : StorageCatalog, objects : Array[StoredObject]) -> Result[Unit, sqlite_sql::SqlError] {
+  for entry in objects {
+    if entry.object is Table(table, _) && table.name != "sqlite_sequence" {
+      dst.create_table(table)?
+    }
+  }
+  for entry in objects {
+    match entry.object {
+      Table(table, _) => {
+        if table.name == "sqlite_sequence" && dst.find_object("sqlite_sequence") is None {
+          dst.create_table(table)?
+        }
+      }
+      Index(index) => if index.sql != "" { dst.create_index(index)? }
+      View(view) => dst.create_view(view)?
+      Trigger(trigger) => dst.create_trigger(trigger)?
+    }
+  }
+  Ok(())
+}
+
+fn copy_rows(dst : StorageCatalog, pager : sqlite_storage::Pager, objects : Array[StoredObject]) -> Result[Unit, sqlite_sql::SqlError] {
+  let mut pending = 0
+  for entry in objects {
+    if entry.object is Table(table, _) {
+      let copy = fn(id : Option[Int64], values : Array[sqlite_storage::SqlValue]) -> Result[Unit, sqlite_sql::SqlError] {
+        let row = dst.decode_row(table, id, values)?
+        let _ = dst.insert_row_raw(table.name, row.rowid, row.values)?
+        pending = pending + 1
+        if pending == 256 {
+          dst.finish_txn(true)?
+          pending = 0
+        }
+        Ok(())
+      }
+      if table.without_rowid {
+        let cursor = storage_result(sqlite_storage::IndexCursor::open(pager, entry.root))?
+        let mut row = storage_result(cursor.first())?
+        while row is Some(values) {
+          copy(None, values)?
+          row = storage_result(cursor.next())?
+        }
+      } else {
+        let cursor = storage_result(sqlite_storage::TableCursor::open(pager, entry.root))?
+        let mut row = storage_result(cursor.first())?
+        while row is Some(record) {
+          copy(Some(record.rowid), record.values)?
+          row = storage_result(cursor.next())?
+        }
+      }
+    }
+  }
+  let first = storage_result(pager.read_page(1U))?
+  dst.set_header(60, u32_at(first, 60).to_int().to_int64())?
+  dst.set_header(68, u32_at(first, 68).to_int().to_int64())?
+  dst.finish_txn(true)
+}
+
+fn repack(world : World, pager : sqlite_storage::Pager, temp_path : String, encryption : Option[MigrationEncryption]) -> Result[Unit, SqliteError] {
+  let objects = sql_result(load_objects(pager))?
+  let db = match encryption {
+    Some(opts) => Db::open_encrypted(world, temp_path, opts.password, mode=opts.mode, kdf=opts.kdf)?
+    None => Db::open(world, temp_path)?
+  }
+  let copy = sql_result(copy_schema(db.catalog, objects))
+  let result = match copy {
+    Ok(_) => sql_result(copy_rows(db.catalog, pager, objects))
+    Err(_) => copy
+  }
+  let closed = db.close()
+  result?
+  closed
+}
+
+fn migrate_source(world : World, source : sqlite_storage::FileStorage, source_password : Bytes, dest : String, encryption : Option[MigrationEncryption]) -> Result[Unit, SqliteError] {
+  if source.wal_len() != 0L || sql_result(storage_result(sqlite_storage::has_hot_journal(source as dyn sqlite_storage::WritableStorage)))? {
+    return Err(sqlite_error(SQLITE_BUSY, "checkpoint and close SQLCipher before migration"))
+  }
+  let salt = sql_result(storage_result(source.read_main(0L, 16)))?
+  guard sqlite_crypto::SqlCipherV4Reader::new(source_password, salt) is Ok(reader) else {
+    return Err(sqlite_error(SQLITE_NOTADB, "invalid SQLCipher v4 database"))
+  }
+  let codec = LegacyCodec::{ reader }
+  let result = sql_result(storage_result(sqlite_storage::Pager::open_with_codec(source as dyn sqlite_storage::Storage, Some(codec as dyn sqlite_storage::PageCodec))))
+  let migrated = match result {
+    Ok(pager) => migrate_image(world, pager, dest, encryption)
+    Err(error) => Err(error)
+  }
+  reader.zeroize()
+  migrated
+}
+
+fn reject_destination_sidecars(world : World, dest : String) -> Result[Unit, SqliteError] {
+  for suffix in ["-journal", "-wal"] {
+    match fs::lstat(world, dest + suffix) {
+      Ok(_) => return Err(sqlite_error(SQLITE_CANTOPEN, "migration destination already has a " + suffix + " sidecar"))
+      Err(error) => if !ioerr::is_not_found(error) { return Err(sqlite_error(SQLITE_IOERR, error.to_string())) }
+    }
+  }
+  Ok(())
+}
+
+fn publish_migration(world : World, temporary : String, dest : String) -> Result[Unit, SqliteError] {
+  reject_destination_sidecars(world, dest)?
+  fs_result(fs::rename_noreplace(world, temporary, dest))
+}
+
+fn migrate_image(world : World, pager : sqlite_storage::Pager, dest : String, encryption : Option[MigrationEncryption]) -> Result[Unit, SqliteError] {
+  reject_destination_sidecars(world, dest)?
+  let style = if fs::is_windows() { path::PathStyle::Win32 } else { path::PathStyle::Posix }
+  let parent = path::dirname(style, dest)
+  let staging = fs_result(fs::create_temp_dir(world, parent, ".sqlite-migration-"))?
+  let temporary = fs::join(staging, "database")
+  let copied = repack(world, pager, temporary, encryption)
+  let result = match copied {
+    Ok(_) => publish_migration(world, temporary, dest)
+    Err(_) => copied
+  }
+  let _ = fs::remove_file(world, temporary)
+  let _ = fs::remove_file(world, temporary + "-journal")
+  let _ = fs::remove_dir(world, staging)
+  result?
+  if !fs::is_windows() {
+    let directory = fs_result(fs::open_read(world, parent))?
+    let synced = fs_result(fs::sync(world, directory))
+    let closed = fs_result(fs::close(world, directory))
+    synced?
+    closed?
+  }
+  Ok(())
+}
+
+/// Copy a closed SQLCipher v4 database to a new path using its passphrase.
+/// Pages are authenticated before reading and rows are written incrementally.
+/// The destination is published atomically and an existing file is preserved.
+pub fn Db::migrate_sqlcipher_v4(
+  world : World,
+  source_path : String,
+  source_password : Bytes,
+  destination_path : String,
+  encryption : Option[MigrationEncryption] = None,
+) -> Result[Unit, SqliteError] {
+  let file = sql_result(storage_result(sqlite_storage::FileStorage::open_read_raw(world, source_path)))?
+  let copied = migrate_source(world, file, source_password, destination_path, encryption)
+  let closed = sql_result(storage_result(file.close()))
+  copied?
+  closed
+}
