@@ -1,0 +1,390 @@
+import ProofSupport
+
+open Aeneas Aeneas.Std Result ControlFlow
+open sqlite_verify_core
+
+namespace SqliteProofs
+
+/-- The newest frame for a page in a prefix, independent of the main file. -/
+def walPage (frames : List WalFrame) (page : U32) : Option U64 :=
+  (frames.reverse.find? fun frame => frame.pgno == page).map WalFrame.version
+
+private theorem walPage_snoc (frames : List WalFrame) (frame : WalFrame) (page : U32) :
+    walPage (frames ++ [frame]) page =
+      if frame.pgno = page then some frame.version else walPage frames page := by
+  by_cases h : frame.pgno = page
+  · simp [walPage, List.reverse_append, h]
+  · have hb : (frame.pgno == page) = false := beq_eq_false_iff_ne.mpr h
+    simp [walPage, List.reverse_append, h, hb]
+
+private theorem resolve_loop (frames : Pion.Array WalFrame) (page : U32) (cursor : I32)
+    (hle : cursor.val ≤ frames.val.length) :
+    Spec (wal_resolve_page_loop0 frames page cursor)
+      (fun out => match out with
+        | .inl v => v = walPage (frames.val.take cursor.val.toNat) page ∧ ∃ u, v = some u
+        | .inr _ => walPage (frames.val.take cursor.val.toNat) page = none) := by
+  unfold wal_resolve_page_loop0
+  refine spec_loop _ (fun i : I32 => i.val ≤ frames.val.length ∧
+      walPage (frames.val.take i.val.toNat) page = walPage (frames.val.take cursor.val.toNat) page)
+    (fun i => i.val.toNat) _ ?_ _ ⟨hle, rfl⟩
+  intro i ⟨hi, heq⟩
+  unfold wal_resolve_page_loop0.body
+  by_cases hn : i > 0#i32
+  · rw [ite_eq_left hn]
+    change 0 < i.val at hn
+    let prev := Pion.I32.sub i 1#i32
+    have hm := i32_max i
+    have hp : prev.val = i.val - 1 :=
+      i32_sub _ _ (by change -2147483648 ≤ i.val - 1; omega)
+        (by change i.val - 1 ≤ _; omega)
+    have hpn : prev.val.toNat + 1 = i.val.toNat := by omega
+    have hidx : prev.val.toNat < frames.val.length := by omega
+    dsimp only
+    rw [show frames.get (Pion.I32.sub i 1#i32) = _ from array_get frames prev (by omega) hidx, bind_ok]
+    rw [← hpn, List.take_succ_eq_append_getElem hidx, walPage_snoc] at heq
+    split
+    · rename_i hpg
+      exact ⟨_, rfl, ⟨by simpa [hpg] using heq, _, rfl⟩⟩
+    · rename_i hpg
+      refine ⟨.cont prev, rfl, ⟨by omega, ?_⟩, by omega⟩
+      rw [ite_eq_right hpg] at heq
+      exact heq
+  · rw [ite_eq_right hn]
+    change ¬ 0 < i.val at hn
+    have hz : i.val.toNat = 0 := by omega
+    exact ⟨_, rfl, by simpa [hz, walPage] using heq.symm⟩
+
+/-- Read the newest page in the intersection of the snapshot, committed
+    and physically present prefixes. A missing page falls back to main. -/
+theorem wal_resolve_page_prefix (frames : Pion.Array WalFrame) (mx last : I32)
+    (page : U32) (main : Option U64) (hsize : frames.val.length ≤ 2147483647) :
+    wal_resolve_page frames mx last page main =
+      ok ((walPage (frames.val.take (min mx.val.toNat last.val.toNat)) page).or main) := by
+  unfold wal_resolve_page
+  obtain ⟨count, hc, hcv⟩ := array_length_fits frames hsize
+  rw [hc, bind_ok]
+  let visible := if mx < last then mx else last
+  let cursor := if visible < count then visible else count
+  have hv : visible.val.toNat = min mx.val.toNat last.val.toNat := by
+    unfold visible
+    split
+    · rename_i hl
+      change mx.val < last.val at hl
+      omega
+    · rename_i hl
+      change ¬ mx.val < last.val at hl
+      omega
+  have hcur : cursor.val.toNat = min visible.val.toNat frames.val.length := by
+    unfold cursor
+    split
+    · rename_i hl
+      change visible.val < count.val at hl
+      omega
+    · rename_i hl
+      change ¬ visible.val < count.val at hl
+      omega
+  have hbound : cursor.val ≤ frames.val.length := by
+    unfold cursor
+    split
+    · rename_i hl
+      change visible.val < count.val at hl
+      omega
+    · exact hcv.le
+  have htake : frames.val.take cursor.val.toNat =
+      frames.val.take (min mx.val.toNat last.val.toNat) := by
+    rw [hcur, hv]
+    by_cases hs : min mx.val.toNat last.val.toNat ≤ frames.val.length
+    · rw [Nat.min_eq_left hs]
+    · rw [Nat.min_eq_right (by omega), List.take_of_length_le (by omega), List.take_of_length_le (by omega)]
+  obtain ⟨out, hout, hp⟩ := resolve_loop frames page cursor hbound
+  change (do
+    let r ← wal_resolve_page_loop0 frames page cursor
+    match r with | .inl v => ok v | .inr _ => ok main) = _
+  rw [hout, ← htake]
+  cases out with
+  | inl v =>
+    obtain ⟨u, rfl⟩ := hp.2
+    rw [← hp.1]
+    rw [bind_tc_ok]
+    rfl
+  | inr _ =>
+    change walPage (frames.val.take cursor.val.toNat) page = none at hp
+    rw [hp]
+    rw [bind_tc_ok]
+    rfl
+
+/-- Frame number of the last complete commit, or zero if there was none. -/
+def walLastCommit (frames : List WalFrame) : Nat :=
+  frames.length - (frames.reverse.takeWhile fun frame => !frame.commits).length
+
+private theorem lastCommit_append (frames : List WalFrame) (frame : WalFrame) :
+    walLastCommit (frames ++ [frame]) =
+      if frame.commits then frames.length + 1 else walLastCommit frames := by
+  cases h : frame.commits <;> simp [walLastCommit, List.reverse_append, h]
+
+private theorem lastCommit_le (frames : List WalFrame) : walLastCommit frames ≤ frames.length :=
+  Nat.sub_le _ _
+
+/-- A history starts at the empty WAL and only grows by successful extracted appends. -/
+inductive WalReachable : Pion.Array WalFrame → I32 → Prop where
+  | empty : WalReachable (Pion.Array.ofList []) 0#i32
+  | append : WalReachable frames last →
+      wal_append_frame frames last frame = ok (.Ok (next, nextLast)) →
+      WalReachable next nextLast
+
+private theorem append_properties (frames next : Pion.Array WalFrame) (last nextLast : I32)
+    (frame : WalFrame) (h : wal_append_frame frames last frame = ok (.Ok (next, nextLast))) :
+    next.val = frames.val ++ [frame] ∧ next.val.length ≤ 2147483647 ∧
+      nextLast.val = if frame.commits then (next.val.length : Int) else last.val := by
+  unfold wal_append_frame at h
+  obtain ⟨count, hc, hcv⟩ := array_length_fits frames (by
+    unfold Pion.Array.length Pion.lengthOf at h
+    split at h
+    · assumption
+    · simp at h)
+  rw [hc, bind_ok] at h
+  split at h
+  · simp at h
+  · rename_i hg
+    simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or, not_lt] at hg
+    have hb := i32_max count
+    have hn : count.val < 2147483647 := by
+      by_contra he
+      exact hg.1.2 (IScalar.eq_of_val_eq (by change count.val = 2147483647; omega))
+    have hp : (Pion.I32.add count 1#i32).val = count.val + 1 :=
+      add_i32 _ _ (by change 0 ≤ count.val + 1; omega) (by change count.val + 1 ≤ _; omega)
+    obtain ⟨hnext, hlast⟩ := Prod.mk.inj (Pion.Res.Ok.inj (Result.ok_injective h))
+    rw [← hnext, ← hlast]
+    simp only [Pion.Array.copy, Pion.Array.push, List.length_append, List.length_singleton]
+    refine ⟨trivial, by omega, ?_⟩
+    split <;> omega
+
+theorem wal_reachable_commit_boundary {frames : Pion.Array WalFrame} {last : I32}
+    (h : WalReachable frames last) :
+    frames.val.length ≤ 2147483647 ∧ last.val = walLastCommit frames.val := by
+  induction h with
+  | empty => exact ⟨by decide, rfl⟩
+  | @append frames last frame next nextLast _ hstep ih =>
+    obtain ⟨heq, hsize, hc⟩ := append_properties frames next last nextLast frame hstep
+    refine ⟨hsize, ?_⟩
+    rw [hc, heq, lastCommit_append]
+    split <;> simp [ih.2]
+
+private theorem commit_bounds {frames : Pion.Array WalFrame} {last : I32}
+    (h : WalReachable frames last) : 0 ≤ last.val ∧ last.val ≤ frames.val.length := by
+  rw [(wal_reachable_commit_boundary h).2]
+  exact ⟨by omega, by have := lastCommit_le frames.val; omega⟩
+
+theorem wal_append_preserves_snapshot {frames next : Pion.Array WalFrame} {last nextLast : I32}
+    {frame : WalFrame} (h : WalReachable frames last)
+    (happend : wal_append_frame frames last frame = ok (.Ok (next, nextLast)))
+    (mx : I32) (hmx : mx.val ≤ last.val) (page : U32) (main : Option U64) :
+    wal_resolve_page next mx nextLast page main = wal_resolve_page frames mx last page main := by
+  obtain ⟨heq, hn, hcommit⟩ := append_properties frames next last nextLast frame happend
+  obtain ⟨_, hb⟩ := commit_bounds h
+  have hmx' : mx.val ≤ nextLast.val := by
+    rw [hcommit, heq]
+    simp only [List.length_append, List.length_singleton]
+    split <;> omega
+  rw [wal_resolve_page_prefix _ _ _ _ _ hn,
+    wal_resolve_page_prefix _ _ _ _ _ (wal_reachable_commit_boundary h).1,
+    Nat.min_eq_left (by omega : mx.val.toNat ≤ nextLast.val.toNat),
+    Nat.min_eq_left (by omega : mx.val.toNat ≤ last.val.toNat), heq,
+    List.take_append_of_le_length (by omega)]
+
+theorem wal_uncommitted_tail_hidden {frames : Pion.Array WalFrame} {last : I32}
+    (h : WalReachable frames last) (mx : I32) (hmx : last.val ≤ mx.val)
+    (page : U32) (main : Option U64) :
+    wal_resolve_page frames mx last page main =
+      ok ((walPage (frames.val.take (walLastCommit frames.val)) page).or main) := by
+  obtain ⟨hsize, hc⟩ := wal_reachable_commit_boundary h
+  rw [wal_resolve_page_prefix _ _ _ _ _ hsize, Nat.min_eq_right (by omega)]
+  rw [hc]
+  simp
+
+private theorem wal_prefix_reachable {frames : Pion.Array WalFrame} {last : I32}
+    (h : WalReachable frames last) (cut : Nat) (hc : cut ≤ frames.val.length) :
+    ∃ kept mark, kept.val = frames.val.take cut ∧ WalReachable kept mark := by
+  induction h with
+  | empty =>
+    exact ⟨Pion.Array.ofList [], 0#i32, by simp, .empty⟩
+  | @append frames last frame next nextLast hreach hstep ih =>
+    obtain ⟨heq, _, _⟩ := append_properties frames next last nextLast frame hstep
+    by_cases ht : cut ≤ frames.val.length
+    · rw [heq, List.take_append_of_le_length ht]
+      exact ih ht
+    · have ht' : next.val.length ≤ cut := by simp [heq] at hc ⊢; omega
+      exact ⟨next, nextLast, (List.take_of_length_le ht').symm, .append hreach hstep⟩
+
+/-- Torn or missing WAL suffixes are excluded by the disk decoder. For every
+    possible surviving complete-frame count, every page sees the same complete
+    commit prefix, with its mark derived by replaying the extracted append. -/
+theorem wal_crash_committed_prefix {frames : Pion.Array WalFrame} {last : I32}
+    (h : WalReachable frames last) (cut : Nat) (hc : cut ≤ frames.val.length)
+    (main : U32 → Option U64) :
+    ∃ kept mark, kept.val = frames.val.take cut ∧ WalReachable kept mark ∧
+      ∀ page, wal_resolve_page kept mark mark page (main page) =
+        ok ((walPage (frames.val.take (walLastCommit (frames.val.take cut))) page).or (main page)) := by
+  obtain ⟨kept, mark, heq, hkept⟩ := wal_prefix_reachable h cut hc
+  refine ⟨kept, mark, heq, hkept, fun page => ?_⟩
+  rw [wal_uncommitted_tail_hidden hkept mark (by omega) page (main page), heq,
+    List.take_take, Nat.min_eq_left (by have := lastCommit_le (frames.val.take cut); simp at this; omega)]
+
+theorem wal_checkpoint_write_fenced (state next : WalCheckpoint) (event : WalCheckpointEvent)
+    (durable oldest frame : I32)
+    (h : next_wal_checkpoint state event durable oldest = ok (.Ok (next, some (.WalWriteFrame frame)))) :
+    0 < frame.val ∧ frame.val ≤ durable.val ∧ frame.val ≤ oldest.val := by
+  cases state <;> cases event <;> simp [next_wal_checkpoint] at h
+  case WalReady.WalNext backfilled =>
+    split at h
+    · simp at h
+    · rename_i hstart
+      split at h
+      · simp at h
+      · rename_i hfence
+        simp only [not_or, not_le] at hfence
+        simp only [not_lt] at hstart
+        obtain ⟨_, heq⟩ := Prod.mk.inj (Pion.Res.Ok.inj (Result.ok_injective h))
+        injection heq with heq
+        injection heq with heq
+        subst frame
+        have hm := i32_max durable
+        obtain ⟨hd, ho⟩ := hfence
+        change backfilled.val < durable.val at hd
+        change backfilled.val < oldest.val at ho
+        have he : (backfilled.wrapping_add 1#i32).val = backfilled.val + 1 :=
+          add_i32 backfilled 1#i32 (by change 0 ≤ backfilled.val + 1; omega)
+            (by change backfilled.val + 1 ≤ _; omega)
+        rw [he]
+        omega
+
+/-- The database sync is emitted only after the write completion. -/
+theorem wal_checkpoint_sync_follows_write (state next : WalCheckpoint) (event : WalCheckpointEvent)
+    (durable oldest : I32)
+    (h : next_wal_checkpoint state event durable oldest = ok (.Ok (next, some .WalSyncDatabase))) :
+    ∃ frame, state = .WalWriting frame ∧ event = .WalWritten ∧ next = .WalSyncing frame := by
+  cases state <;> cases event <;> simp [next_wal_checkpoint] at h
+  case WalReady.WalNext backfilled =>
+    split at h
+    · simp at h
+    · split at h <;> simp at h
+  case WalWriting.WalWritten frame => exact ⟨frame, rfl, rfl, h.symm⟩
+
+/-- A successful transition to a different ready cursor acknowledges a sync
+    for precisely that frame. A checkpoint blocked by a mark may stay ready. -/
+theorem wal_checkpoint_advance_follows_sync (state : WalCheckpoint) (event : WalCheckpointEvent)
+    (durable oldest frame : I32)
+    (h : next_wal_checkpoint state event durable oldest = ok (.Ok (.WalReady frame, none)))
+    (hchanged : state ≠ .WalReady frame) :
+    state = .WalSyncing frame ∧ event = .WalSynced := by
+  cases state <;> cases event <;> simp [next_wal_checkpoint] at h
+  case WalReady.WalNext backfilled =>
+    split at h
+    · simp at h
+    · split at h
+      · exact False.elim (hchanged ((Prod.mk.inj (Pion.Res.Ok.inj (Result.ok_injective h))).1))
+      · simp at h
+  case WalSyncing.WalSynced before => exact ⟨congrArg WalCheckpoint.WalSyncing h, rfl⟩
+
+private def CheckpointTouches (frames : Pion.Array WalFrame) (io : Option WalCheckpointIo)
+    (page : U32) : Prop :=
+  ∃ frameNo frame, io = some (.WalWriteFrame frameNo) ∧
+    frames.val[frameNo.val.toNat - 1]? = some frame ∧ frame.pgno = page
+
+/-- An observation may occur immediately after issuing a write, before sync.
+    At that observation its target page may already contain any image. All
+    other pages retain their preceding value. The WAL itself stays intact. -/
+inductive WalCheckpointReach (frames : Pion.Array WalFrame) (durable oldest : I32)
+    (initial : U32 → Option U64) : WalCheckpoint → (U32 → Option U64) → Prop where
+  | start : WalCheckpointReach frames durable oldest initial (.WalReady 0#i32) initial
+  | observe : WalCheckpointReach frames durable oldest initial state oldMain →
+      next_wal_checkpoint state event durable oldest = ok (.Ok (next, io)) →
+      (∀ page, ¬ CheckpointTouches frames io page → newMain page = oldMain page) →
+      WalCheckpointReach frames durable oldest initial next newMain
+
+private theorem walPage_of_mem {frames : List WalFrame} {frame : WalFrame}
+    (hm : frame ∈ frames) : ∃ version, walPage frames frame.pgno = some version := by
+  have hmem : frame ∈ frames.reverse := by simpa using hm
+  unfold walPage
+  cases hfind : frames.reverse.find? (fun f => f.pgno == frame.pgno) with
+  | none =>
+    rw [List.find?_eq_none] at hfind
+    have := hfind frame hmem
+    simp at this
+  | some f => exact ⟨f.version, rfl⟩
+
+/-- Every reachable checkpoint observation, including an issued or torn write,
+    has the same snapshot reads as before the checkpoint. This holds for a
+    reader whose end mark is at or above the oldest protected mark and whose
+    committed prefix is retained. -/
+private theorem checkpoint_preserves_visible {frames : Pion.Array WalFrame} {last : I32}
+    (reachable : WalReachable frames last) {durable oldest : I32}
+    {initial main : U32 → Option U64} {state : WalCheckpoint}
+    (h : WalCheckpointReach frames durable oldest initial state main)
+    (mx : I32) (hmark : oldest.val ≤ mx.val ∨ durable.val ≤ mx.val) (hvisible : mx.val ≤ last.val)
+    (pgno : U32) :
+    wal_resolve_page frames mx last pgno (main pgno) =
+      wal_resolve_page frames mx last pgno (initial pgno) := by
+  have hsize := (wal_reachable_commit_boundary reachable).1
+  induction h with
+  | start => rfl
+  | @observe state oldMain event next io newMain _ hstep hmem ih =>
+    rw [← ih]
+    by_cases ht : CheckpointTouches frames io pgno
+    · obtain ⟨frameNo, frame, rfl, hidx, hpage⟩ := ht
+      have ⟨hpos, hdurable, holdest⟩ := wal_checkpoint_write_fenced _ _ _ _ _ _ hstep
+      have hfence : frameNo.val ≤ mx.val := hmark.elim (holdest.trans) (hdurable.trans)
+      obtain ⟨hbound, hframe⟩ := List.getElem?_eq_some_iff.mp hidx
+      have hx : frameNo.val.toNat - 1 < (frames.val.take mx.val.toNat).length := by
+        rw [List.length_take]
+        omega
+      have hmem : frame ∈ frames.val.take mx.val.toNat := by
+        have hx' := List.getElem_mem (l := frames.val.take mx.val.toNat) (n := frameNo.val.toNat - 1) hx
+        simpa [List.getElem_take, hframe] using hx'
+      obtain ⟨v, hv⟩ := walPage_of_mem hmem
+      rw [hpage] at hv
+      rw [wal_resolve_page_prefix _ _ _ _ _ hsize, wal_resolve_page_prefix _ _ _ _ _ hsize,
+        Nat.min_eq_left (by omega : mx.val.toNat ≤ last.val.toNat), hv]
+      rfl
+    · rw [hmem pgno ht]
+
+theorem wal_checkpoint_preserves_snapshot {frames : Pion.Array WalFrame} {last : I32}
+    (reachable : WalReachable frames last) {durable oldest : I32}
+    {initial main : U32 → Option U64} {state : WalCheckpoint}
+    (h : WalCheckpointReach frames durable oldest initial state main)
+    (mx : I32) (holdest : oldest.val ≤ mx.val) (hvisible : mx.val ≤ last.val) (page : U32) :
+    wal_resolve_page frames mx last page (main page) =
+      wal_resolve_page frames mx last page (initial page) :=
+  checkpoint_preserves_visible reachable h mx (.inl holdest) hvisible page
+
+/-- The durable WAL is retained through checkpoint I/O. If the crash decoder
+    kept a prefix that includes the issued writes' durable commit fence,
+    recovery after any reachable main-file observation returns the same
+    committed snapshot that it would have read from the original main file. -/
+theorem wal_crash_after_checkpoint {frames kept : Pion.Array WalFrame} {last mark durable oldest : I32}
+    (h : WalReachable frames last) (hk : WalReachable kept mark)
+    (cut : Nat) (hcut : kept.val = frames.val.take cut)
+    (hdurable : durable.val ≤ mark.val) (hmark : mark.val ≤ last.val)
+    {initial main : U32 → Option U64} {state : WalCheckpoint}
+    (hcheckpoint : WalCheckpointReach frames durable oldest initial state main) :
+    ∀ page, wal_resolve_page kept mark mark page (main page) =
+      ok ((walPage (frames.val.take (walLastCommit (frames.val.take cut))) page).or (initial page)) := by
+  intro page
+  have hsize := (wal_reachable_commit_boundary h).1
+  obtain ⟨hksize, hkc⟩ := wal_reachable_commit_boundary hk
+  have hb := (commit_bounds hk).2
+  have hview : ∀ file : U32 → Option U64,
+      wal_resolve_page kept mark mark page (file page) =
+        wal_resolve_page frames mark last page (file page) := by
+    intro file
+    rw [wal_resolve_page_prefix _ _ _ _ _ hksize, wal_resolve_page_prefix _ _ _ _ _ hsize,
+      Nat.min_self, Nat.min_eq_left (by omega : mark.val.toNat ≤ last.val.toNat), hcut, List.take_take]
+    have hc : mark.val.toNat ≤ cut := by
+      rw [hcut, List.length_take] at hb
+      omega
+    rw [Nat.min_eq_left hc]
+  rw [hview, checkpoint_preserves_visible h hcheckpoint mark (.inr hdurable) hmark,
+    ← hview, wal_uncommitted_tail_hidden hk mark (by omega), hcut, List.take_take]
+  rw [Nat.min_eq_left (by have := lastCommit_le (frames.val.take cut); simp at this; omega)]
+
+end SqliteProofs
