@@ -119,6 +119,7 @@ python3 scripts/check_path_deps.py
 Build `tools/sqlite_oracle/build.sh` and the SQLite 3.55.0 shell from the same
 amalgamation. Run `python3 packages/sqlite/interop/run.py --oracle /path/to/sqlite3`
 to check both file directions, including an uncheckpointed WAL written by
-the SQLite shell. Supply `--sqlcipher /path/to/sqlcipher` for the SQLCipher
+the SQLite shell. CI runs it in the `sqlite-interop` job (`.github/workflows/ci.yml`)
+on pushes to `main` and on pull requests that touch its packages. Supply `--sqlcipher /path/to/sqlcipher` for the SQLCipher
 v4 migration cases. The latter creates a real fixture using a test
 passphrase and verifies both target formats.
