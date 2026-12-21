@@ -10,7 +10,7 @@ Standalone native C `libsqlite3` reference subprocess and `SimFaultVfs` fault-in
 - **Source**: Official amalgamation `https://sqlite.org/2026/sqlite-amalgamation-3550000.zip`
 - **SHA-256 (`sqlite3.c`)**: `d16663a4682aed21b2e595c68d94758b94c1efba655636093cf18f12b4c1df5a`
 - **Compile flags**: `-O2 -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_DQS=0`
-- The 9.4 MiB `sqlite3.c` amalgamation is cached outside the git worktree (`${SQLITE_CACHE_DIR:-$HOME/.cache/shelf/sqlite-amalgamation-3550000}`) by `build.sh` so the repository stays clean.
+- The 9.4 MiB `sqlite3.c` amalgamation is cached outside the git worktree (`${SQLITE_CACHE_DIR:-$HOME/.cache/pion-sqlite/sqlite-amalgamation-3550000}`) by `build.sh` so the repository stays clean.
 
 ## Build & Self-Test
 

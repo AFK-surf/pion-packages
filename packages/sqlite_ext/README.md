@@ -27,7 +27,7 @@ oracle_dir=$(mktemp -d)
 sh tools/sqlite_oracle/build.sh "$oracle_dir/sqlite-oracle"
 python3 packages/sqlite_ext/tools/gen_oracle_tests.py "$oracle_dir/sqlite-oracle" --check
 python3 packages/sqlite_ext/tools/gen_unicode61.py \
-  "${SQLITE_CACHE_DIR:-$HOME/.cache/shelf/sqlite-amalgamation-3550000}/sqlite3.c" --check
+  "${SQLITE_CACHE_DIR:-$HOME/.cache/pion-sqlite/sqlite-amalgamation-3550000}/sqlite3.c" --check
 pionc test --json packages/sqlite_ext
 pionc test --json --target wasm32 packages/sqlite_ext
 ```

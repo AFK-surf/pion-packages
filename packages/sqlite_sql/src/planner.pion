@@ -57,6 +57,10 @@ fn expr_refs_current_table(expr : Expr, cols : Array[BoundCol]) -> Bool {
       for it in items { if expr_refs_current_table(it, cols) { return true } }
       false
     }
+    RowValue(elems) => {
+      for el in elems { if expr_refs_current_table(el, cols) { return true } }
+      false
+    }
     Call(_, _, args, _) | WindowCall(_, _, args, _, _, _) => {
       for a in args { if expr_refs_current_table(a, cols) { return true } }
       false
@@ -129,6 +133,19 @@ fn not_null_operand(predicate : Expr) -> Option[Expr] {
   }
 }
 
+fn expr_implies_not_null(c : Expr, term : Expr, alias : String, cols : Array[BoundCol]) -> Bool {
+  match c {
+    Binary(op, lhs, rhs) =>
+    (match op { Eq | Neq | Lt | Le | Gt | Ge => true; _ => false }) &&
+    (expr_structurally_equal_for_table(term, lhs, alias, cols) ||
+      expr_structurally_equal_for_table(term, rhs, alias, cols))
+    Between(val_e, _, _, false) => expr_structurally_equal_for_table(term, val_e, alias, cols)
+    InList(val_e, items, _) => items.length() > 0 && expr_structurally_equal_for_table(term, val_e, alias, cols)
+    InSubquery(val_e, _, false) => expr_structurally_equal_for_table(term, val_e, alias, cols)
+    _ => false
+  }
+}
+
 fn partial_where_implied(
   partial_w : Expr,
   conjuncts : Array[Expr],
@@ -141,9 +158,7 @@ fn partial_where_implied(
     let mut hit = false
     for c in conjuncts {
       if expr_structurally_equal_for_table(req, c, alias, cols) ||
-      (not_null_operand(req) is Some(term) && c is Binary(Eq, lhs, rhs) &&
-        (expr_structurally_equal_for_table(term, lhs, alias, cols) ||
-          expr_structurally_equal_for_table(term, rhs, alias, cols))) {
+      (not_null_operand(req) is Some(term) && expr_implies_not_null(c, term, alias, cols)) {
         hit = true
         break
       }
@@ -239,7 +254,7 @@ fn binop_to_index_pred(op : BinaryOp) -> sqlite_verify_core::IndexPredicate {
 
 /// Read a column of a materialized CTE without executing a second SELECT.
 fn in_cte_column(sub : SelectStmt, ctx : EvalCtx) -> Option[(CteTable, Int)] {
-  guard sub.from is Some(RefTable(None, name, alias)) &&
+  guard sub.from is Some(RefTable(None, name, alias, _)) &&
   find_cte_in_list(ctx.ctes, name) is Some(cte) else { return None }
   if sub.with_clause is Some(_) || sub.where_clause is Some(_) || sub.group_by.length() != 0 ||
   sub.having is Some(_) || sub.windows.length() != 0 || sub.compound_terms.length() != 0 ||
@@ -350,6 +365,109 @@ fn plan_index_in_access[C : ReadCatalog](
   None
 }
 
+pub fn validate_index_hint[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  hint : IndexHint,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+) -> Result[Option[IndexMeta], SqlError] {
+  match hint {
+    NoIndexHint | NotIndexed => Ok(None)
+    IndexedBy(req_name) => {
+      let mut found : Option[IndexMeta] = None
+      for ix in catalog.list_indexes(schema.name) {
+        if ascii_eq_ignore_case(ix.name, req_name) {
+          found = Some(ix)
+          break
+        }
+      }
+      guard found is Some(ix) else {
+        return Err(Bind("no such index: " + req_name))
+      }
+      if ix.where_clause is Some(pw) {
+        let conjuncts : Array[Expr] = []
+        if where_clause is Some(w) { collect_and_conjuncts(w, conjuncts) }
+        if !partial_where_implied(pw, conjuncts, alias, cols) {
+          return Err(Bind("no query solution"))
+        }
+      }
+      Ok(Some(ix))
+    }
+  }
+}
+
+pub fn scan_table_via_index[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  ix : IndexMeta,
+  alias : String,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Result[Array[Row], SqlError] {
+  let raw_rows = catalog.scan_table(schema.name)?
+  let has_rid = !schema.without_rowid
+  let empty_params = QueryParams::empty()
+  let keyed : Array[(Array[Value], Row)] = []
+  let colls : Array[sqlite_verify_core::Collation] = []
+  let descs : Array[Bool] = []
+  for ic in ix.columns {
+    let coll = match ic.collation {
+      Some(c) => c
+      None => match expr_collation(ic.expr, cols) {
+        Ok(Some(c)) => c
+        _ => sqlite_verify_core::Collation::Binary
+      }
+    }
+    colls.push(coll)
+    descs.push(ic.desc)
+  }
+  for r in raw_rows {
+    let erow = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+    if ix.where_clause is Some(pw) {
+      if !eval_predicate(catalog, pw, cols, erow, None, empty_params, ctx)? { continue }
+    }
+    let key : Array[Value] = []
+    for ic in ix.columns {
+      key.push(eval_expr_ctx(catalog, ic.expr, cols, erow, None, empty_params, ctx)?)
+    }
+    keyed.push((key, r))
+  }
+  let n = keyed.length()
+  let mut i = 1
+  while i < n {
+    let cur = keyed[i]
+    let mut j = i
+    while j > 0 {
+      let prev = keyed[j - 1]
+      let mut ord = 0
+      let mut k = 0
+      while k < colls.length() {
+        let c = compare_values(prev.0[k], cur.0[k], colls[k])
+        if c != 0 {
+          ord = if descs[k] { -c } else { c }
+          break
+        }
+        k = k + 1
+      }
+      if ord == 0 {
+        let pr = prev.1.rowid.unwrap_or(0L)
+        let cr = cur.1.rowid.unwrap_or(0L)
+        if pr > cr { ord = 1 } else if pr < cr { ord = -1 }
+      }
+      if ord <= 0 { break }
+      keyed[j] = prev
+      j = j - 1
+    }
+    keyed[j] = cur
+    i = i + 1
+  }
+  let out : Array[Row] = []
+  for item in keyed { out.push(item.1) }
+  Ok(out)
+}
+
 ///| Plans the best secondary index access for a single table using
 ///| `sqlite_verify_core::index_usable` and `sqlite_stat1` (or heuristic costs).
 pub fn plan_secondary_index_access[C : ReadCatalog](
@@ -360,6 +478,7 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
   cols : Array[BoundCol],
   params : QueryParams,
   ctx : EvalCtx,
+  forced_index : Option[String] = None,
 ) -> Option[IndexPlan] {
   let wexpr =
   match where_clause {
@@ -379,6 +498,9 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
   }
   let mut best : Option[IndexPlan] = None
   for ix in indexes {
+    if forced_index is Some(req) && !ascii_eq_ignore_case(ix.name, req) {
+      continue
+    }
     if ix.columns.length() == 0 {
       continue
     }
@@ -684,12 +806,12 @@ fn explain_stmt_plan[C : ReadCatalog](
       }
     }
     Update(upd) => {
-      let tbl_ref = RefTable(None, upd.table_name, upd.table_alias)
-      explain_table_ref_plan(catalog, tbl_ref, None, parent, next_id, params, ctx, rows)
+      let tbl_ref = RefTable(None, upd.table_name, upd.table_alias, upd.index_hint)
+      explain_table_ref_plan(catalog, tbl_ref, upd.where_clause, parent, next_id, params, ctx, rows)
     }
     Delete(del) => {
-      let tbl_ref = RefTable(None, del.table_name, del.table_alias)
-      explain_table_ref_plan(catalog, tbl_ref, None, parent, next_id, params, ctx, rows)
+      let tbl_ref = RefTable(None, del.table_name, del.table_alias, del.index_hint)
+      explain_table_ref_plan(catalog, tbl_ref, del.where_clause, parent, next_id, params, ctx, rows)
     }
     _ => Ok(())
   }
@@ -776,7 +898,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
   rows : Array[Array[Value]],
 ) -> Result[Unit, SqlError] {
   match tref {
-    RefTable(_, table_name, alias_opt) => {
+    RefTable(_, table_name, alias_opt, hint) => {
       let label =
       match alias_opt {
         Some(a) => if ascii_eq_ignore_case(a, table_name) { table_name } else { table_name + " AS " + a }
@@ -793,7 +915,27 @@ fn explain_table_ref_plan[C : ReadCatalog](
               affinity: c.affinity,
               collation: c.collation,
               hidden_unqualified: false,
+              hidden_star: false,
             })
+          }
+          if hint is NotIndexed {
+            let _ = push_eqp_row(rows, next_id, parent, "SCAN " + label)
+            return Ok(())
+          }
+          if hint is IndexedBy(_) {
+            guard validate_index_hint(catalog, schema, alias, hint, where_clause, cols)? is Some(ix) else {
+              return Err(Bind("no query solution"))
+            }
+            match plan_secondary_index_access(catalog, schema, alias, where_clause, cols, params, ctx, forced_index=Some(ix.name)) {
+              Some(plan) => {
+                let _ = push_eqp_row(rows, next_id, parent, "SEARCH " + label + " USING INDEX " + plan.index_name + " (" + plan.pred_desc + ")")
+                return Ok(())
+              }
+              None => {
+                let _ = push_eqp_row(rows, next_id, parent, "SCAN " + label + " USING INDEX " + ix.name)
+                return Ok(())
+              }
+            }
           }
           match try_extract_rowid_lookup(schema, alias, where_clause, params) {
             Some(_) => {
@@ -814,6 +956,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
           }
         }
         None => {
+          if hint is IndexedBy(req) { return Err(Bind("no such index: " + req)) }
           let _ = push_eqp_row(rows, next_id, parent, "SCAN " + label)
           Ok(())
         }

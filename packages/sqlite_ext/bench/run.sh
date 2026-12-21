@@ -4,7 +4,7 @@ set -eu
 bench=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo=$(CDPATH='' cd -- "$bench/../../.." && pwd)
 pionc=${PIONC:-pionc}
-cache=${SQLITE_CACHE_DIR:-$HOME/.cache/shelf/sqlite-amalgamation-3550000}
+cache=${SQLITE_CACHE_DIR:-$HOME/.cache/pion-sqlite/sqlite-amalgamation-3550000}
 build=$(mktemp -d "${TMPDIR:-/tmp}/sqlite-ext-bench.XXXXXXXX")
 trap 'rm -f "$build/oracle" "$build/sqlite" "$build/pion"; rmdir "$build"' EXIT
 
