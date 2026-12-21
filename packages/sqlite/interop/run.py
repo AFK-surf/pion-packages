@@ -144,6 +144,34 @@ def main():
 
         check_without_rowid(args.oracle, exe, directory)
         check_virtual_schema(args.oracle, exe, directory)
+        # Online backup_from: WAL source -> destination verified by C SQLite 3.55.0
+        bsrc = str(directory / "backup-src.db")
+        bdst = str(directory / "backup-dst.db")
+        run(exe, "create", bsrc, "wal")
+        run(args.oracle, "-batch", "-bail", "-noheader", bsrc, stdin=(
+            ".dbconfig no_ckpt_on_close on\n"
+            "INSERT INTO parent(tag) VALUES('wal-unckpt'); PRAGMA user_version=204;"
+        ))
+        run(exe, "backup", bsrc, bdst)
+        assert run(args.oracle, "-batch", "-bail", "-noheader", bdst, stdin=(
+            "PRAGMA integrity_check; PRAGMA user_version; SELECT id,tag FROM parent ORDER BY id;"
+        )) == "ok\n204\n1|pion\n2|wal-unckpt\n"
+        print("backup_from: WAL source snapshot -> C SQLite integrity_check = ok and rows match", flush=True)
+        # auto_vacuum FULL(1) -> INCREMENTAL(2) commit_hook veto + in-place update verified by C SQLite 3.55.0
+        avdb = str(directory / "autovac.db")
+        run(args.oracle, "-batch", "-bail", "-noheader", avdb, stdin=(
+            "PRAGMA auto_vacuum = FULL; CREATE TABLE t(x); INSERT INTO t VALUES(1),(2);"
+        ))
+        assert run(exe, "veto-autovac", avdb) == "19|1|1\n"
+        assert run(exe, "test-autovac-leak", avdb) == "1|1|1\n"
+        assert run(args.oracle, "-batch", "-bail", "-noheader", avdb, stdin=(
+            "PRAGMA integrity_check; PRAGMA auto_vacuum;"
+        )) == "ok\n1\n"
+        assert run(exe, "apply", avdb, "PRAGMA auto_vacuum = INCREMENTAL;", "PRAGMA auto_vacuum;") == "ok\n2\n"
+        assert run(args.oracle, "-batch", "-bail", "-noheader", avdb, stdin=(
+            "PRAGMA integrity_check; PRAGMA auto_vacuum; SELECT count(*) FROM t;"
+        )) == "ok\n2\n2\n"
+        print("auto_vacuum FULL -> INCREMENTAL: commit_hook veto (19, stays 1) + in-place update -> C SQLite integrity_check = ok and auto_vacuum = 2", flush=True)
         encrypted = str(directory / "authenticated.db")
         run(exe, "seal-wal", encrypted, "wal")
         wal = pathlib.Path(encrypted + "-wal").read_bytes()
