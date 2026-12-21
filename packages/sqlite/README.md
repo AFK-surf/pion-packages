@@ -43,21 +43,35 @@ Connections register JSON5/JSONB functions and the `json_each` and
 subtype. JSON values stored in ordinary tables persist as text or JSONB
 blobs. Table-valued JSON rows expose their cursor rowids.
 
-`CREATE VIRTUAL TABLE` opens a per-connection FTS5 or R-Tree instance.
-Its definition and contents live in memory for that connection. Recreate
-and repopulate virtual tables on reopen, for both file databases and OPFS.
-SQL writes to those instances participate in transaction and savepoint
-rollback. FTS5 supports `MATCH` and the `bm25`, `highlight`, and `snippet`
-functions in SELECT projections and ordering for a table in that SELECT.
+`CREATE VIRTUAL TABLE` creates a persistent FTS5 or R-Tree (`rtree` / `rtree_i32`)
+instance stored in `sqlite_schema` (under a versioned `pion_<module>_v1` module
+name) with explicit ownership metadata in `__pion_sqlite_vtab_meta` and a
+protected backing row B-Tree table (`__pion_vtab_rows_<id>`). Virtual table
+definitions and contents survive cold `Db::open` / `OPEN_READONLY` reopen,
+OPFS reopen, C SQLite `VACUUM` round-trips, and multi-connection snapshot
+refresh in both DELETE and WAL modes, and participate atomically in
+transactions, savepoints, and `DROP TABLE`. Pion-persisted virtual tables
+preserve C SQLite `PRAGMA integrity_check = ok` and C `VACUUM` compatibility;
+C SQLite does not directly read or write Pion-owned virtual tables (queries
+against them in C SQLite fail explicitly with `no such module` rather than
+silently returning empty results or diverging). In Pion itself, `VACUUM`
+validates transaction state and preserves all ordinary and virtual tables
+without rewriting B-Tree pages. FTS5 supports `MATCH` and the `bm25`,
+`highlight`, and `snippet` functions in SELECT projections and ordering for a
+table in that SELECT, and rejects columns whose name matches the table name.
 The auxiliary functions use that table's conjunctive MATCH terms in its
 SELECT scope. Virtual tables reject ALTER TABLE, CREATE TRIGGER, UPSERT,
-and UPDATE or DELETE with RETURNING.
-R-Tree tables support SQL range predicates over their coordinates.
+and UPDATE or DELETE with RETURNING; their claimed shadow tables and metadata
+table are protected against external DML, DROP, ALTER, CREATE INDEX, and
+CREATE TRIGGER. R-Tree tables support SQL range predicates over their
+coordinates.
 
-Files created by C SQLite can contain virtual-table definitions. On open,
-Pion skips those definitions and leaves their backing data intact. Ordinary
-tables remain available for reads and writes. A persisted trigger that
-references a virtual table needs that table registered again after reopen.
+Files created by C SQLite can contain native `fts5` or `rtree` virtual-table
+definitions without Pion ownership metadata. On open, Pion leaves those
+C-created definitions and their backing tables untouched (never claiming or
+dropping ordinary tables by name) while keeping ordinary tables available for
+reads and writes. A persisted trigger that references an external C virtual
+table needs that table registered again after reopen.
 JSON operators `->` and `->>`, `json_group_*`, `iif()`, FTS5
 `ORDER BY rank` and the `porter` tokenizer, and R-Tree auxiliary columns
 are currently unsupported.
