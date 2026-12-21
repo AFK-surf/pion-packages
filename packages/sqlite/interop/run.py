@@ -13,6 +13,137 @@ def run(*args, stdin=None):
     return subprocess.run(args, input=stdin, text=True, check=True, capture_output=True).stdout
 
 
+def check_wal_peer_same_page_update(oracle, exe, directory):
+    """Pion warms clean_pages via SELECT, external C updates same page + checkpoints, then Pion updates sibling row."""
+    cases = 0
+    for cache_label, cache_pragma in (("default", ""), ("cache64", "PRAGMA cache_size=64;")):
+        for page_size in (512, 4096, 65536):
+            for ckpt_mode in ("truncate", "close-autockpt"):
+                tag = f"{cache_label}-p{page_size}-{ckpt_mode}"
+                db = str(directory / f"peer-upd-{tag}.db")
+                ready = directory / f"peer-upd-{tag}.ready"
+                release = directory / f"peer-upd-{tag}.release"
+                run(
+                    oracle, "-batch", "-bail", "-noheader", db,
+                    stdin=(
+                        f"PRAGMA page_size={page_size}; PRAGMA journal_mode=WAL; "
+                        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); "
+                        "INSERT INTO t VALUES(1, 10), (2, 20);"
+                    ),
+                )
+                proc = subprocess.Popen(
+                    [exe, "wal-peer-read-then-update", db, cache_pragma, str(ready), str(release)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while not ready.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    assert ready.exists(), f"{tag}: Pion did not signal ready"
+                    c_sql = "UPDATE t SET v = 11 WHERE id = 1;"
+                    if ckpt_mode == "truncate":
+                        c_sql += " PRAGMA wal_checkpoint(TRUNCATE);"
+                    run(oracle, "-batch", "-bail", "-noheader", db, stdin=c_sql)
+                    release.write_text("go\n")
+                    out, err = proc.communicate(timeout=15)
+                    assert proc.returncode == 0 and out.strip() == "10", (tag, proc.returncode, out, err)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                got = run(
+                    oracle, "-batch", "-bail", "-noheader", db,
+                    stdin="PRAGMA integrity_check; SELECT id, v FROM t ORDER BY id;",
+                )
+                assert got == "ok\n1|11\n2|21\n", f"{tag}: lost C update or corrupt: {got!r}"
+                cases += 1
+    print(f"WAL peer same-page update after C checkpoint/truncate: {cases}/12 preserved (11, 21) and integrity_check=ok", flush=True)
+
+
+def check_wal_three_process_same_jiffy_rounds(oracle, exe, directory):
+    """3-process (C synchronous=OFF + resident Pion reader + resident Pion writer) 10 consecutive rounds."""
+    rounds = 10
+    total_rounds = 0
+    for ckpt_mode in ("truncate", "close-autockpt"):
+        db = str(directory / f"jiffy-{ckpt_mode}.db")
+        r_pref = str(directory / f"jiffy-{ckpt_mode}-reader")
+        w_pref = str(directory / f"jiffy-{ckpt_mode}-writer")
+        run(
+            oracle, "-batch", "-bail", "-noheader", db,
+            stdin=(
+                "PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; "
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); "
+                "INSERT INTO t VALUES(1, 10), (2, 20);"
+            ),
+        )
+        reader = subprocess.Popen(
+            [exe, "wal-peer-loop", db, "reader", str(rounds), r_pref],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        writer = None
+        try:
+            r_ready = pathlib.Path(r_pref + ".ready")
+            deadline = time.monotonic() + 10.0
+            while not r_ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert r_ready.exists(), f"{ckpt_mode}: reader did not become ready (rc={reader.poll()})"
+            writer = subprocess.Popen(
+                [exe, "wal-peer-loop", db, "writer", str(rounds), w_pref],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            w_ready = pathlib.Path(w_pref + ".ready")
+            deadline = time.monotonic() + 10.0
+            while not w_ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert w_ready.exists(), f"{ckpt_mode}: writer did not become ready (rc={writer.poll()})"
+            for r in range(rounds):
+                c_val = 100 + r
+                w_val = 200 + r
+                c_sql = f"PRAGMA synchronous=OFF; UPDATE t SET v = {c_val} WHERE id = 1;"
+                if ckpt_mode == "truncate":
+                    c_sql += " PRAGMA wal_checkpoint(TRUNCATE);"
+                run(oracle, "-batch", "-bail", "-noheader", db, stdin=c_sql)
+
+                # Resident Pion reader must see c_val (zero stale reads)
+                pathlib.Path(f"{r_pref}.go.{r}").write_text("go\n")
+                r_done = pathlib.Path(f"{r_pref}.done.{r}")
+                deadline = time.monotonic() + 10.0
+                while not r_done.exists() and time.monotonic() < deadline:
+                    time.sleep(0.002)
+                assert r_done.exists(), f"{ckpt_mode} round {r}: reader timed out"
+                seen = r_done.read_text().strip()
+                seen_v1 = int(seen.split("|")[0])
+                assert seen_v1 == c_val, f"{ckpt_mode} round {r}: stale read by Pion reader: got {seen!r}, expected v1={c_val}"
+
+                # Resident Pion writer updates sibling row id=2 on the same page
+                pathlib.Path(f"{w_pref}.go.{r}").write_text("go\n")
+                w_done = pathlib.Path(f"{w_pref}.done.{r}")
+                deadline = time.monotonic() + 10.0
+                while not w_done.exists() and time.monotonic() < deadline:
+                    time.sleep(0.002)
+                assert w_done.exists(), f"{ckpt_mode} round {r}: writer timed out"
+
+                # Independent C reopen verifies zero lost writes + integrity_check=ok
+                got = run(
+                    oracle, "-batch", "-bail", "-noheader", db,
+                    stdin="PRAGMA integrity_check; SELECT id, v FROM t ORDER BY id;",
+                )
+                expected = f"ok\n1|{c_val}\n2|{w_val}\n"
+                assert got == expected, f"{ckpt_mode} round {r}: lost write or corrupt: got {got!r}, expected {expected!r}"
+                total_rounds += 1
+            pathlib.Path(f"{r_pref}.stop").write_text("stop\n")
+            pathlib.Path(f"{w_pref}.stop").write_text("stop\n")
+            for proc, name in ((reader, "reader"), (writer, "writer")):
+                out, err = proc.communicate(timeout=15)
+                assert proc.returncode == 0 and out.strip() == "OK", (ckpt_mode, name, proc.returncode, out, err)
+        finally:
+            for proc in (reader, writer):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+    print(f"3-process same-jiffy WAL rounds (C synchronous=OFF + resident Pion reader/writer): {total_rounds}/{rounds * 2} zero stale reads, zero lost writes, integrity_check=ok", flush=True)
+
+
 def check_without_rowid(oracle, exe, directory):
     fixtures = [
         ("integer-primary", "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE) WITHOUT ROWID;",
@@ -251,6 +382,8 @@ def main():
         check_without_rowid(args.oracle, exe, directory)
         check_virtual_schema(args.oracle, exe, directory)
         check_cross_process_locking(args.oracle, exe, directory)
+        check_wal_peer_same_page_update(args.oracle, exe, directory)
+        check_wal_three_process_same_jiffy_rounds(args.oracle, exe, directory)
         # 3-process cross-engine WAL TRUNCATE visibility:
         # Pion A reads t (v=10) -> Pion B updates t,u=11 with wal_autocheckpoint=0 (leaves WAL uncheckpointed)
         # -> external C SQLite 3.55.0 runs PRAGMA wal_checkpoint(TRUNCATE)
