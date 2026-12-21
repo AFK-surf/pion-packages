@@ -7,25 +7,33 @@
 
 import "sqlite_verify_core"
 
+struct TriggerRows {
+  schema : TableSchema
+  old_row : Option[Row]
+  new_row : Option[Row]
+}
+
 struct ExecCtx {
   trigger_depth : Int
   active_triggers : Array[String]
   inherited_or : Option[ConflictAction]
+  trigger_rows : Option[TriggerRows]
   ext : CatalogExtHooks
 }
 
 fn ExecCtx::root() -> ExecCtx {
-  ExecCtx::{ trigger_depth: 0, active_triggers: [], inherited_or: None, ext: CatalogExtHooks::none() }
+  ExecCtx::{ trigger_depth: 0, active_triggers: [], inherited_or: None, trigger_rows: None, ext: CatalogExtHooks::none() }
 }
 
 fn ExecCtx::root_with_ext(ext : CatalogExtHooks) -> ExecCtx {
-  ExecCtx::{ trigger_depth: 0, active_triggers: [], inherited_or: None, ext }
+  ExecCtx::{ trigger_depth: 0, active_triggers: [], inherited_or: None, trigger_rows: None, ext }
 }
 
 fn ExecCtx::with_trigger(
   self : ExecCtx,
   trig_name : String,
   stmt_or : Option[ConflictAction],
+  rows : TriggerRows,
 ) -> ExecCtx {
   let next_active : Array[String] = []
   for t in self.active_triggers {
@@ -33,7 +41,7 @@ fn ExecCtx::with_trigger(
   }
   next_active.push(trig_name)
   let next_or = match self.inherited_or { Some(a) => Some(a); None => stmt_or }
-  ExecCtx::{ trigger_depth: self.trigger_depth + 1, active_triggers: next_active, inherited_or: next_or, ext: self.ext }
+  ExecCtx::{ trigger_depth: self.trigger_depth + 1, active_triggers: next_active, inherited_or: next_or, trigger_rows: Some(rows), ext: self.ext }
 }
 
 fn ExecCtx::is_trigger_active(self : ExecCtx, trig_name : String) -> Bool {
@@ -804,6 +812,113 @@ fn rows_same_identity(schema : TableSchema, a : Row, b : Row) -> Bool {
   }
 }
 
+struct EqualityTerm {
+  column : Int
+  value : Value
+  collation : sqlite_verify_core::Collation
+}
+
+enum ConstraintProbe {
+  ScanTable
+  SeekRowid(Option[Int64])
+  SeekIndex(String, Array[Value])
+}
+
+///| An equality probe can use any non-partial index whose leading terms match
+///| the comparison. The caller still checks predicates outside that prefix.
+fn equality_probe(
+  schema : TableSchema,
+  indexes : Array[IndexMeta],
+  terms : Array[EqualityTerm],
+) -> ConstraintProbe {
+  if !schema.without_rowid && schema.rowid_alias_col is Some(alias) {
+    for term in terms {
+      if term.column != alias { continue }
+      let id =
+      match term.value {
+        Integer(value) => Some(value)
+        Real(value) => double_to_exact_i64(value)
+        _ => None
+      }
+      return SeekRowid(id)
+    }
+  }
+  if terms.length() == 0 { return ScanTable }
+  let mut best : ConstraintProbe = ScanTable
+  let mut best_length = 0
+  for index in indexes {
+    if index.where_clause is Some(_) { continue }
+    let prefix : Array[Value] = []
+    for column in index.columns {
+      guard column.expr is Column(_, name) && schema.find_column(name) is Some(slot) else { break }
+      let collation = match column.collation { Some(coll) => coll; None => schema.columns[slot].collation }
+      let mut matched = false
+      for term in terms {
+        if term.column == slot && collations_equal(term.collation, collation) &&
+        index_seek_preserves_value(term.value, schema.columns[slot].affinity, collation) {
+          prefix.push(term.value)
+          matched = true
+          break
+        }
+      }
+      if !matched || prefix.length() >= terms.length() { break }
+    }
+    if prefix.length() > best_length {
+      best = SeekIndex(index.name, prefix)
+      best_length = prefix.length()
+      if best_length == terms.length() { break }
+    }
+  }
+  best
+}
+
+///| Catalogs may apply the indexed expression's affinity to a lookup key.
+///| Only probe with values whose equality class survives that conversion.
+fn index_seek_preserves_value(value : Value, affinity : Affinity, collation : sqlite_verify_core::Collation) -> Bool {
+  compare_values(value, apply_affinity(value, affinity), collation) == 0
+}
+
+fn visit_constraint_rows[C : ReadCatalog](
+  catalog : C,
+  table : String,
+  probe : ConstraintProbe,
+  visit : (Row) -> Result[Bool, SqlError],
+) -> Result[Unit, SqlError] {
+  match probe {
+    ScanTable => catalog.scan_table_each(table, visit)
+    SeekIndex(name, prefix) => catalog.seek_index(name, prefix, visit)
+    SeekRowid(Some(id)) => {
+      if catalog.get_row_by_rowid(table, id)? is Some(row) { let _ = visit(row)? }
+      Ok(())
+    }
+    SeekRowid(None) => Ok(())
+  }
+}
+
+fn first_constraint_match[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  probe : ConstraintProbe,
+  ignore_row : Option[Row],
+  matches : (Row) -> Result[Bool, SqlError],
+) -> Result[Option[Row], SqlError] {
+  let found : Array[Row] = []
+  visit_constraint_rows(catalog, schema.name, probe, fn(row) {
+    if ignore_row is Some(ignored) && rows_same_identity(schema, row, ignored) { return Ok(true) }
+    if !matches(row)? { return Ok(true) }
+    found.push(row)
+    Ok(false)
+  })?
+  Ok(if found.length() > 0 { Some(found[0]) } else { None })
+}
+
+fn row_matches_terms(row : Row, terms : Array[EqualityTerm]) -> Bool {
+  for term in terms {
+    if compare_values(row.values[term.column], term.value, term.collation) != 0 { return false }
+  }
+  true
+}
+
 fn find_unique_conflicts[C : ReadCatalog](
   catalog : C,
   schema : TableSchema,
@@ -814,154 +929,94 @@ fn find_unique_conflicts[C : ReadCatalog](
   ctx : EvalCtx,
 ) -> Result[Array[UniqueConflict], SqlError] {
   let conflicts : Array[UniqueConflict] = []
-  let existing_rows = catalog.scan_table(schema.name)?
-  let bcols = table_bound_cols(schema, schema.name)
   // 1. Rowid / INTEGER PRIMARY KEY uniqueness.
-  if !schema.without_rowid {
-    match candidate.rowid {
-      Some(cand_rid) => {
-        for r in existing_rows {
-          let skip =
-          match ignore_row {
-            Some(ig) => rows_same_identity(schema, r, ig)
-            None => false
-          }
-          if skip {
-            continue
-          }
-          match r.rowid {
-            Some(erid) =>
-            if erid == cand_rid {
-              let pk_cols =
-              match schema.rowid_alias_col {
-                Some(idx) => [schema.columns[idx].name]
-                None => ["rowid"]
-              }
-              let act = resolve_conflict_action(stmt_or, schema.pk_conflict)
-              conflicts.push(UniqueConflict::{
-                conflicting_row: r,
-                constraint_cols: pk_cols,
-                action: act,
-                message: "UNIQUE constraint failed: " + schema.name + "." + pk_cols[0],
-                index_name: None,
-                is_rowid_conflict: true,
-                conflict_id: "rowid",
-              })
-              break
-            }
-            None => ()
-          }
-        }
-      }
-      None => ()
+  if !schema.without_rowid && candidate.rowid is Some(cand_rid) &&
+  catalog.get_row_by_rowid(schema.name, cand_rid)? is Some(row) {
+    if !(ignore_row is Some(ignored) && rows_same_identity(schema, row, ignored)) {
+      let pk_cols = match schema.rowid_alias_col { Some(idx) => [schema.columns[idx].name]; None => ["rowid"] }
+      conflicts.push(UniqueConflict::{
+        conflicting_row: row,
+        constraint_cols: pk_cols,
+        action: resolve_conflict_action(stmt_or, schema.pk_conflict),
+        message: "UNIQUE constraint failed: " + schema.name + "." + pk_cols[0],
+        index_name: None,
+        is_rowid_conflict: true,
+        conflict_id: "rowid",
+      })
     }
   }
-  // 2-4. Normalized table autoindexes (PK, column UNIQUE, table UNIQUE) in SQLite pTable->pIndex
-  //      order with equivalent constraints merged (sharing exact ordering & conflict actions with UPSERT).
-  for auto_ix in normalized_autoindexes(schema) {
-    let (kind, ucols, ucolls, uact) = auto_ix
-    let uidxs : Array[Int] = []
-    let mut has_null = false
-    for cname in ucols {
-      match schema.find_column(cname) {
-        Some(idx) => {
-          uidxs.push(idx)
-          if candidate.values[idx].is_null() {
-            has_null = true
-          }
-        }
-        None => ()
-      }
-    }
-    if !has_null && uidxs.length() > 0 {
-      for r in existing_rows {
-        let skip =
-        match ignore_row {
-          Some(ig) => rows_same_identity(schema, r, ig)
-          None => false
-        }
-        if skip {
-          continue
-        }
-        let mut all_eq = true
-        let mut k = 0
-        while k < uidxs.length() {
-          let idx = uidxs[k]
-          let coll = if k < ucolls.length() { ucolls[k] } else { schema.columns[idx].collation }
-          if compare_values(candidate.values[idx], r.values[idx], coll) != 0 {
-            all_eq = false
-            break
-          }
-          k = k + 1
-        }
-        if all_eq {
-          let act = resolve_conflict_action(stmt_or, uact)
-          let (cid, msg) =
-          match kind {
-            PkTarget(_) => ("pk", "UNIQUE constraint failed: PRIMARY KEY on " + schema.name)
-            ColUniqueTarget(cname) => ("col:" + ascii_lower_string(cname), "UNIQUE constraint failed: " + schema.name + "." + cname)
-            TableUniqueTarget(ui) => ("uq:" + ui.to_string(), "UNIQUE constraint failed on " + schema.name)
-            _ => ("", "UNIQUE constraint failed on " + schema.name)
-          }
-          conflicts.push(UniqueConflict::{
-            conflicting_row: r,
-            constraint_cols: ucols,
-            action: act,
-            message: msg,
-            index_name: None,
-            is_rowid_conflict: false,
-            conflict_id: cid,
-          })
-          break
-        }
-      }
-    }
-  }
-  // 5. Explicit `CREATE UNIQUE INDEX` (skip autoindexes already checked in 2/3/4).
   let indexes = catalog.list_indexes(schema.name)
-  for ix in indexes {
-    if !ix.unique || ix.origin != "c" {
-      continue
-    }
-    match eval_index_key(catalog, schema, ix, candidate, bcols, params, ctx)? {
-      Some(cand_key) =>
-      if !key_has_null(cand_key) {
-        let ix_col_names : Array[String] = []
-        for ic in ix.columns {
-          match ic.expr {
-            Column(_, cname) => ix_col_names.push(cname)
-            _ => ()
-          }
-        }
-        for r in existing_rows {
-          let skip =
-          match ignore_row {
-            Some(ig) => rows_same_identity(schema, r, ig)
-            None => false
-          }
-          if skip {
-            continue
-          }
-          match eval_index_key(catalog, schema, ix, r, bcols, params, ctx)? {
-            Some(ex_key) =>
-            if !key_has_null(ex_key) && key_tuples_equal(cand_key, ex_key) {
-              let act = resolve_conflict_action(stmt_or, Abort)
-              conflicts.push(UniqueConflict::{
-                conflicting_row: r,
-                constraint_cols: ix_col_names,
-                action: act,
-                message: "UNIQUE constraint failed: index " + ix.name,
-                index_name: Some(ix.name),
-                is_rowid_conflict: false,
-                conflict_id: "idx:" + ascii_lower_string(ix.name),
-              })
-              break
-            }
-            None => ()
-          }
-        }
+  // 2-4. Keep the normalized constraint order and conflict actions shared with UPSERT.
+  for auto_index in normalized_autoindexes(schema) {
+    let (kind, ucols, ucolls, uact) = auto_index
+    let terms : Array[EqualityTerm] = []
+    let mut has_null = false
+    for k, cname in ucols {
+      if schema.find_column(cname) is Some(idx) {
+        let value = candidate.values[idx]
+        if value.is_null() { has_null = true; break }
+        let collation = if k < ucolls.length() { ucolls[k] } else { schema.columns[idx].collation }
+        terms.push(EqualityTerm::{ column: idx, value, collation })
       }
-      None => ()
+    }
+    if has_null || terms.length() == 0 { continue }
+    let probe = equality_probe(schema, indexes, terms)
+    if first_constraint_match(catalog, schema, probe, ignore_row, fn(row) { Ok(row_matches_terms(row, terms)) })? is Some(row) {
+      let (cid, msg) =
+      match kind {
+        PkTarget(_) => ("pk", "UNIQUE constraint failed: PRIMARY KEY on " + schema.name)
+        ColUniqueTarget(cname) => ("col:" + ascii_lower_string(cname), "UNIQUE constraint failed: " + schema.name + "." + cname)
+        TableUniqueTarget(ui) => ("uq:" + ui.to_string(), "UNIQUE constraint failed on " + schema.name)
+        _ => ("", "UNIQUE constraint failed on " + schema.name)
+      }
+      conflicts.push(UniqueConflict::{
+        conflicting_row: row,
+        constraint_cols: ucols,
+        action: resolve_conflict_action(stmt_or, uact),
+        message: msg,
+        index_name: None,
+        is_rowid_conflict: false,
+        conflict_id: cid,
+      })
+    }
+  }
+  // 5. Explicit indexes already store the evaluated expressions and partial predicate.
+  for ix in indexes {
+    if !ix.unique || ix.origin != "c" { continue }
+    let bcols = table_bound_cols(schema, schema.name)
+    guard eval_index_key(catalog, schema, ix, candidate, bcols, params, ctx)? is Some(key) &&
+    !key_has_null(key) else { continue }
+    let values : Array[Value] = []
+    let mut can_seek = true
+    for i, entry in key {
+      let (value, collation) = entry
+      if !index_seek_preserves_value(value, expr_affinity(ix.columns[i].expr, bcols), collation) {
+        can_seek = false
+        break
+      }
+      values.push(value)
+    }
+    let probe = if can_seek { SeekIndex(ix.name, values) } else { ScanTable }
+    if first_constraint_match(catalog, schema, probe, ignore_row, fn(row) {
+      if can_seek { return Ok(true) }
+      match eval_index_key(catalog, schema, ix, row, bcols, params, ctx)? {
+        Some(existing) => Ok(key_tuples_equal(key, existing))
+        None => Ok(false)
+      }
+    })? is Some(row) {
+      let ix_col_names : Array[String] = []
+      for ic in ix.columns {
+        if ic.expr is Column(_, cname) { ix_col_names.push(cname) }
+      }
+      conflicts.push(UniqueConflict::{
+        conflicting_row: row,
+        constraint_cols: ix_col_names,
+        action: resolve_conflict_action(stmt_or, Abort),
+        message: "UNIQUE constraint failed: index " + ix.name,
+        index_name: Some(ix.name),
+        is_rowid_conflict: false,
+        conflict_id: "idx:" + ascii_lower_string(ix.name),
+      })
     }
   }
   Ok(conflicts)
@@ -1282,29 +1337,8 @@ fn collect_fk_violations[C : ReadCatalog + WriteCatalog](
               return Err(Constraint("foreign key mismatch - \"" + child.name + "\" referencing \"" + parent.name + "\""))
             }
           }
-          let parent_rows = catalog.scan_table(parent.name)?
           for cr in non_null_rows {
-            let mut found = false
-            for pr in parent_rows {
-              let mut all_eq = true
-              let mut k = 0
-              while k < p_idxs.length() {
-                let pi = p_idxs[k]
-                let ci = c_idxs[k]
-                let pcol = parent.columns[pi]
-                let coerced_child = apply_affinity(cr.values[ci], pcol.affinity)
-                if compare_values(pr.values[pi], coerced_child, pcol.collation) != 0 {
-                  all_eq = false
-                  break
-                }
-                k = k + 1
-              }
-              if all_eq {
-                found = true
-                break
-              }
-            }
-            if !found {
+            if !fk_child_row_matches_parent(catalog, parent, c_idxs, p_idxs, cr)? {
               violations.push((child.name, cr.rowid, parent.name, fkid))
             }
           }
@@ -1391,31 +1425,111 @@ fn fk_child_row_matches_parent[C : ReadCatalog](
   p_idxs : Array[Int],
   row : Row,
 ) -> Result[Bool, SqlError] {
-  for ci in c_idxs {
-    if row.values[ci].is_null() {
-      return Ok(true)
-    }
+  let terms : Array[EqualityTerm] = []
+  for k, ci in c_idxs {
+    let value = row.values[ci]
+    if value.is_null() { return Ok(true) }
+    let pi = p_idxs[k]
+    let col = parent.columns[pi]
+    terms.push(EqualityTerm::{ column: pi, value: apply_affinity(value, col.affinity), collation: col.collation })
   }
-  let parent_rows = catalog.scan_table(parent.name)?
-  for pr in parent_rows {
-    let mut all_eq = true
-    let mut m = 0
-    while m < p_idxs.length() {
-      let pi = p_idxs[m]
-      let ci = c_idxs[m]
-      let pcol = parent.columns[pi]
-      let coerced_child = apply_affinity(row.values[ci], pcol.affinity)
-      if compare_values(pr.values[pi], coerced_child, pcol.collation) != 0 {
-        all_eq = false
-        break
+  let probe = equality_probe(parent, catalog.list_indexes(parent.name), terms)
+  Ok(first_constraint_match(catalog, parent, probe, None, fn(pr) { Ok(row_matches_terms(pr, terms)) })? is Some(_))
+}
+
+///| The FK comparison applies parent affinity to the stored child value.
+///| Seek only terms for which this cannot change the child's index key.
+///| For example, a numeric parent key can match both '01' and '1.0' in a TEXT child.
+fn fk_index_affinity_matches(parent : Affinity, child : ColumnSchema, strict : Bool) -> Bool {
+  match parent {
+    AffNone | AffBlob => true
+    AffText => child.affinity is AffText
+    AffInteger | AffNumeric =>
+    child.affinity.is_numeric() && !(strict && ascii_eq_ignore_case(child.type_name, "ANY"))
+    AffReal => child.affinity is AffReal
+  }
+}
+
+///| Cascades visit rows in table order even when a secondary index finds them
+///| in a different order. Trigger bodies can observe the order of those writes.
+fn order_fk_children(child : TableSchema, indexes : Array[IndexMeta], rows : Array[Row]) -> Array[Row] {
+  let slots : Array[(Int, sqlite_verify_core::Collation, Bool)] = []
+  if child.without_rowid {
+    for i, name in child.primary_key_columns {
+      guard child.find_column(name) is Some(slot) else { continue }
+      let collation = if i < child.pk_collations.length() { child.pk_collations[i] } else { child.columns[slot].collation }
+      let mut desc = child.columns[slot].primary_key_desc
+      for index in indexes {
+        if index.origin == "pk" && i < index.columns.length() {
+          desc = index.columns[i].desc
+          break
+        }
       }
-      m = m + 1
+      slots.push((slot, collation, desc))
     }
-    if all_eq {
-      return Ok(true)
+  } else {
+    slots.push((-1, sqlite_verify_core::Collation::Binary, false))
+  }
+  let order : Array[OrderByItem] = []
+  for entry in slots {
+    order.push(OrderByItem::{ expr: NullLit, desc: entry.2, nulls: None })
+  }
+  let indices : Array[Int] = []
+  let keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+  for i, row in rows {
+    indices.push(i)
+    let key : Array[(Value, sqlite_verify_core::Collation)] = []
+    for entry in slots {
+      let (slot, collation, _) = entry
+      let value = if slot >= 0 { row.values[slot] } else { match row.rowid { Some(id) => Integer(id); None => Null } }
+      key.push((value, collation))
+    }
+    keys.push(key)
+  }
+  let sorted : Array[Row] = []
+  for i in merge_sort_indices(indices, keys, order) { sorted.push(rows[i]) }
+  sorted
+}
+
+fn matching_fk_children[C : ReadCatalog](
+  catalog : C,
+  child : TableSchema,
+  parent : TableSchema,
+  c_idxs : Array[Int],
+  p_idxs : Array[Int],
+  parent_row : Row,
+  exclude_row : Option[Row],
+  ordered : Bool,
+) -> Result[Array[Row], SqlError] {
+  let terms : Array[EqualityTerm] = []
+  for k, pi in p_idxs {
+    let value = parent_row.values[pi]
+    if value.is_null() { return Ok([]) }
+    let ci = c_idxs[k]
+    let pcol = parent.columns[pi]
+    if fk_index_affinity_matches(pcol.affinity, child.columns[ci], child.strict) {
+      terms.push(EqualityTerm::{ column: ci, value, collation: pcol.collation })
     }
   }
-  Ok(false)
+  let indexes = catalog.list_indexes(child.name)
+  let probe = equality_probe(child, indexes, terms)
+  let matching : Array[Row] = []
+  visit_constraint_rows(catalog, child.name, probe, fn(row) {
+    if exclude_row is Some(excluded) && rows_same_identity(child, row, excluded) { return Ok(true) }
+    for k, pi in p_idxs {
+      let cv = row.values[c_idxs[k]]
+      let col = parent.columns[pi]
+      if cv.is_null() || compare_values(parent_row.values[pi], apply_affinity(cv, col.affinity), col.collation) != 0 {
+        return Ok(true)
+      }
+    }
+    matching.push(row)
+    Ok(true)
+  })?
+  if ordered && matching.length() > 1 && probe is SeekIndex(_, _) {
+    return Ok(order_fk_children(child, indexes, matching))
+  }
+  Ok(matching)
 }
 
 ///| Action 1 (SQLite fkey.c): Child new row (INSERT, or UPDATE touching FK col).
@@ -1550,47 +1664,9 @@ fn fk_on_parent_insert[C : ReadCatalog + WriteCatalog](
         }
         k = k + 1
       }
-      let mut has_null = false
-      for pi in p_idxs {
-        if new_row.values[pi].is_null() {
-          has_null = true
-          break
-        }
-      }
-      if has_null {
-        continue
-      }
-      let child_rows = catalog.scan_table(child.name)?
-      let mut cnt = 0L
-      let is_self_tbl = ascii_eq_ignore_case(child.name, parent.name)
-      for cr in child_rows {
-        if is_self_tbl {
-          match exclude_self_row {
-            Some(ex) => if rows_same_identity(parent, cr, ex) { continue }
-            None => ()
-          }
-        }
-        let mut all_eq = true
-        let mut m = 0
-        while m < p_idxs.length() {
-          let pi = p_idxs[m]
-          let ci = c_idxs[m]
-          let cv = cr.values[ci]
-          if cv.is_null() {
-            all_eq = false
-            break
-          }
-          let coerced_child = apply_affinity(cv, parent.columns[pi].affinity)
-          if compare_values(new_row.values[pi], coerced_child, parent.columns[pi].collation) != 0 {
-            all_eq = false
-            break
-          }
-          m = m + 1
-        }
-        if all_eq {
-          cnt = cnt + 1L
-        }
-      }
+      let excluded = if ascii_eq_ignore_case(child.name, parent.name) { exclude_self_row } else { None }
+      let matching = matching_fk_children(catalog, child, parent, c_idxs, p_idxs, new_row, excluded, false)?
+      let cnt = matching.length().to_int64()
       if cnt > 0L {
         fk_counter_add(catalog, fk, -cnt)
       }
@@ -1644,40 +1720,8 @@ fn apply_parent_fk_delete[C : ReadCatalog + WriteCatalog](
         }
         k = k + 1
       }
-      let mut parent_has_null = false
-      for pi in p_idxs {
-        if old_row.values[pi].is_null() {
-          parent_has_null = true
-          break
-        }
-      }
-      if parent_has_null {
-        continue
-      }
-      let child_rows = catalog.scan_table(child.name)?
-      let matching : Array[Row] = []
-      for cr in child_rows {
-        let mut all_eq = true
-        let mut m = 0
-        while m < p_idxs.length() {
-          let pi = p_idxs[m]
-          let ci = c_idxs[m]
-          let cv = cr.values[ci]
-          if cv.is_null() {
-            all_eq = false
-            break
-          }
-          let coerced_child = apply_affinity(cv, parent.columns[pi].affinity)
-          if compare_values(old_row.values[pi], coerced_child, parent.columns[pi].collation) != 0 {
-            all_eq = false
-            break
-          }
-          m = m + 1
-        }
-        if all_eq {
-          matching.push(cr)
-        }
-      }
+      let ordered = match fk.on_delete { Cascade | SetNull | SetDefault => true; _ => false }
+      let matching = matching_fk_children(catalog, child, parent, c_idxs, p_idxs, old_row, None, ordered)?
       if matching.length() == 0 {
         continue
       }
@@ -1685,6 +1729,7 @@ fn apply_parent_fk_delete[C : ReadCatalog + WriteCatalog](
         trigger_depth: ctx.trigger_depth + 1,
         active_triggers: ctx.active_triggers,
         inherited_or: None,
+        trigger_rows: None,
         ext: ctx.ext,
       }
       match fk.on_delete {
@@ -1787,89 +1832,27 @@ fn apply_parent_fk_update[C : ReadCatalog + WriteCatalog](
         k = k + 1
       }
       let mut key_changed = false
-      let mut old_has_null = false
-      let mut new_has_null = false
       for pi in p_idxs {
-        if old_row.values[pi].is_null() {
-          old_has_null = true
-        }
-        if new_row.values[pi].is_null() {
-          new_has_null = true
-        }
         if compare_values(old_row.values[pi], new_row.values[pi], parent.columns[pi].collation) != 0 {
           key_changed = true
+          break
         }
       }
-      if !key_changed {
-        continue
-      }
-      // Action 3 (old parent key): count matching children; RESTRICT fails immediately;
-      // ALL other actions uniformly add +cnt to counter before Action 4 and cascades.
-      let matching : Array[Row] = []
-      if !old_has_null {
-        let child_rows = catalog.scan_table(child.name)?
-        for cr in child_rows {
-          let mut all_eq = true
-          let mut m = 0
-          while m < p_idxs.length() {
-            let pi = p_idxs[m]
-            let ci = c_idxs[m]
-            let cv = cr.values[ci]
-            if cv.is_null() {
-              all_eq = false
-              break
-            }
-            let coerced_child = apply_affinity(cv, parent.columns[pi].affinity)
-            if compare_values(old_row.values[pi], coerced_child, parent.columns[pi].collation) != 0 {
-              all_eq = false
-              break
-            }
-            m = m + 1
-          }
-          if all_eq {
-            matching.push(cr)
-          }
-        }
-        if matching.length() > 0 {
-          match fk.on_update {
-            Restrict => return Err(Constraint("FOREIGN KEY constraint failed"))
-            _ => fk_counter_add(catalog, fk, matching.length().to_int64())
-          }
+      if !key_changed { continue }
+      // Action 3: count old matches before checking the new key or cascading.
+      let ordered = match fk.on_update { Cascade | SetNull | SetDefault => true; _ => false }
+      let matching = matching_fk_children(catalog, child, parent, c_idxs, p_idxs, old_row, None, ordered)?
+      if matching.length() > 0 {
+        match fk.on_update {
+          Restrict => return Err(Constraint("FOREIGN KEY constraint failed"))
+          _ => fk_counter_add(catalog, fk, matching.length().to_int64())
         }
       }
-      // Action 4 (new parent key): skip if counter == 0; else decrement by matching children.
-      if !new_has_null && fk_counter_get(catalog, fk) != 0L {
-        let child_rows_new = catalog.scan_table(child.name)?
-        let mut sat_cnt = 0L
-        let is_self_tbl = ascii_eq_ignore_case(child.name, parent.name)
-        for cr in child_rows_new {
-          if is_self_tbl && rows_same_identity(parent, cr, new_row) {
-            continue
-          }
-          let mut all_eq = true
-          let mut m = 0
-          while m < p_idxs.length() {
-            let pi = p_idxs[m]
-            let ci = c_idxs[m]
-            let cv = cr.values[ci]
-            if cv.is_null() {
-              all_eq = false
-              break
-            }
-            let coerced_child = apply_affinity(cv, parent.columns[pi].affinity)
-            if compare_values(new_row.values[pi], coerced_child, parent.columns[pi].collation) != 0 {
-              all_eq = false
-              break
-            }
-            m = m + 1
-          }
-          if all_eq {
-            sat_cnt = sat_cnt + 1L
-          }
-        }
-        if sat_cnt > 0L {
-          fk_counter_add(catalog, fk, -sat_cnt)
-        }
+      // Action 4: skip if the counter is zero.
+      if fk_counter_get(catalog, fk) != 0L {
+        let excluded = if ascii_eq_ignore_case(child.name, parent.name) { Some(new_row) } else { None }
+        let satisfied = matching_fk_children(catalog, child, parent, c_idxs, p_idxs, new_row, excluded, false)?
+        if satisfied.length() > 0 { fk_counter_add(catalog, fk, -satisfied.length().to_int64()) }
       }
       if matching.length() == 0 {
         continue
@@ -1878,6 +1861,7 @@ fn apply_parent_fk_update[C : ReadCatalog + WriteCatalog](
         trigger_depth: ctx.trigger_depth + 1,
         active_triggers: ctx.active_triggers,
         inherited_or: None,
+        trigger_rows: None,
         ext: ctx.ext,
       }
       match fk.on_update {
@@ -2246,7 +2230,7 @@ fn fire_triggers[C : ReadCatalog + WriteCatalog](
         None => ()
       }
       if should_fire {
-        let next_ctx = ctx.with_trigger(tr.name, stmt_or)
+        let next_ctx = ctx.with_trigger(tr.name, stmt_or, TriggerRows::{ schema, old_row, new_row })
         for bstmt in tr.body {
           let sub_stmt = subst_trigger_stmt(bstmt, schema, old_row, new_row)
           match execute_stmt_internal(catalog, sub_stmt, params, next_ctx) {
@@ -2513,6 +2497,42 @@ fn upsert_bound_columns(schema : TableSchema, alias : String) -> Array[BoundCol]
   columns
 }
 
+fn upsert_trigger_context(ctx : EvalCtx, trigger_rows : Option[TriggerRows]) -> EvalCtx {
+  guard trigger_rows is Some(trigger) else { return ctx }
+  let cols : Array[BoundCol] = []
+  let values : Array[Value] = []
+  for entry in [("OLD", trigger.old_row), ("NEW", trigger.new_row)] {
+    let (alias, maybe_row) = entry
+    guard maybe_row is Some(row) else { continue }
+    for i, column in table_bound_cols(trigger.schema, alias) {
+      cols.push(BoundCol::{ ..column, hidden_unqualified: true })
+      values.push(row.values[i])
+    }
+    if !trigger.schema.without_rowid && row.rowid is Some(id) {
+      for name in ["rowid", "_rowid_", "oid"] {
+        if trigger.schema.find_column(name) is Some(_) { continue }
+        cols.push(BoundCol::{
+          table_alias: alias,
+          col_name: name,
+          affinity: AffInteger,
+          collation: sqlite_verify_core::Collation::Binary,
+          hidden_unqualified: true,
+        })
+        values.push(Integer(id))
+      }
+    }
+  }
+  ctx.push_outer(cols, EvalRow::{ values, table_rowids: [] })
+}
+
+fn upsert_outer_meta(ctx : EvalCtx) -> Array[OuterMeta] {
+  let metadata : Array[OuterMeta] = []
+  for outer in ctx.outer_scopes {
+    metadata.push(OuterMeta::{ cols: outer.cols, rowid_flags: [] })
+  }
+  metadata
+}
+
 fn validate_and_bind_upsert_clauses[C : ReadCatalog](
   catalog : C,
   schema : TableSchema,
@@ -2525,6 +2545,7 @@ fn validate_and_bind_upsert_clauses[C : ReadCatalog](
   let bcols = table_bound_cols(schema, alias)
   let bflags = [(alias, !schema.without_rowid)]
   let comb_cols = upsert_bound_columns(schema, alias)
+  let outer = upsert_outer_meta(ctx)
   let bound_targets : Array[UpsertTargetKind] = []
   for cl in clauses {
     // Eagerly bind DO UPDATE target columns, RHS expressions, and WHERE clause even if no conflict occurs!
@@ -2533,7 +2554,7 @@ fn validate_and_bind_upsert_clauses[C : ReadCatalog](
       DoUpdate(assigns, upd_where) => {
         for asgn in assigns {
           let (acols, aexpr) = asgn
-          validate_expr_ctx(catalog, aexpr, comb_cols, bflags, [], [], ctx.ctes, [], ctx.ext)?
+          validate_expr_ctx(catalog, aexpr, comb_cols, bflags, [], outer, ctx.ctes, [], ctx.ext)?
           for ac in acols {
             if schema.find_column(ac) is None {
               return Err(Bind("no such column: " + ac))
@@ -2541,7 +2562,7 @@ fn validate_and_bind_upsert_clauses[C : ReadCatalog](
           }
         }
         match upd_where {
-          Some(we) => validate_expr_ctx(catalog, we, comb_cols, bflags, [], [], ctx.ctes, [], ctx.ext)?
+          Some(we) => validate_expr_ctx(catalog, we, comb_cols, bflags, [], outer, ctx.ctes, [], ctx.ext)?
           None => ()
         }
       }
@@ -3068,7 +3089,7 @@ fn exec_insert[C : ReadCatalog + WriteCatalog](
     }
     None => base_eval_ctx
   }
-  let upsert_targets = validate_and_bind_upsert_clauses(catalog, schema, alias, ins.on_conflict, ins_eval_ctx)?
+  let upsert_targets = validate_and_bind_upsert_clauses(catalog, schema, alias, ins.on_conflict, upsert_trigger_context(ins_eval_ctx, ctx.trigger_rows))?
   // Eagerly validate RETURNING expressions before scanning/mutating.
   let mut ret_cols : Array[String] = []
   if ins.returning.length() > 0 {
@@ -3326,10 +3347,12 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
   let virtual_table = ext_is_vtab(ctx.ext, schema.name)
   let mut last_rid = catalog.get_last_insert_rowid()
   let comb_cols = if ins.on_conflict.length() > 0 { upsert_bound_columns(schema, alias) } else { [] }
-  let outer = OuterMeta::{ cols: comb_cols, rowid_flags: [(alias, !schema.without_rowid)] }
+  let upsert_ctx = if ins.on_conflict.length() > 0 { upsert_trigger_context(ins_eval_ctx, ctx.trigger_rows) } else { ins_eval_ctx }
+  let outer = upsert_outer_meta(upsert_ctx)
+  outer.push(OuterMeta::{ cols: comb_cols, rowid_flags: [(alias, !schema.without_rowid)] })
   let cache : Array[Option[CachedUpdateQuery]] = []
   let actions : Array[UpsertAction] = []
-  let plan = fn(expr : Expr) { plan_update_expr(catalog, expr, [outer], ins_eval_ctx, cache, []) }
+  let plan = fn(expr : Expr) { plan_update_expr(catalog, expr, outer, upsert_ctx, cache, []) }
   for clause in ins.on_conflict {
     match clause.action {
       DoUpdate(assigns, where_clause) => {
@@ -3341,7 +3364,7 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
       DoNothing => actions.push(UpsertAction::DoNothing)
     }
   }
-  let upsert_eval_ctx = EvalCtx::{ ..ins_eval_ctx, update_cache: Some(cache) }
+  let upsert_eval_ctx = EvalCtx::{ ..upsert_ctx, update_cache: Some(cache) }
   let is_default_values = match ins.source { DefaultValues => true; _ => false }
   let supplied : Array[Bool] = []
   for _ in schema.columns { supplied.push(false) }
