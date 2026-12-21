@@ -32,14 +32,35 @@ fn fits_node(tx : WriteTxn, number : UInt, node : WriteNode) -> Bool {
   node_size(node) <= tx.base.header.usable - node_header(node.kind, number)
 }
 
+fn WriteTxn::node_cache_slot(self : WriteTxn, number : UInt) -> Int {
+  (number & (self.write_nodes.length() - 1).to_uint()).to_int()
+}
+
+fn largest_valid_child(tx : WriteTxn, number : UInt, children : Array[UInt]) -> Result[UInt, StorageError] {
+  let mut largest = 0U
+  for child in children {
+    if child <= 1U || child == number || child > tx.page_count || !valid_page_number(tx.base.header.page_size, child) {
+      return Err(Corrupt)
+    }
+    if child > largest { largest = child }
+  }
+  Ok(largest)
+}
+
 fn read_write_node(tx : WriteTxn, number : UInt, table : Bool, root : Bool) -> Result[(BtreePage, WriteNode), StorageError] {
   let page = read_node(tx.view(), number, table, root)?
   let usable = tx.base.header.usable
   let interior = page.kind.interior()
+  let cached_slot = tx.node_cache_slot(number)
+  if tx.write_nodes[cached_slot] is Some((prior, bytes, largest_child, node)) &&
+  prior == number && largest_child <= tx.page_count && physical_equal(bytes, page.bytes) {
+    return Ok((page, node))
+  }
   let cells : Array[Bytes] = []
   let children : Array[UInt] = []
-  let occupied = Bytes::new(usable - page.content_start)
   let child_bytes = if interior { 4 } else { 0 }
+  let mut previous_start = usable
+  let mut ordered_cells = true
   for slot in 0..<page.count {
     let at = cell_start(page, slot, usable)?
     let start = at + child_bytes
@@ -56,22 +77,30 @@ fn read_write_node(tx : WriteTxn, number : UInt, table : Bool, root : Bool) -> R
     }
     let occupied_end = if end - at < 4 { at + 4 } else { end }
     if occupied_end > usable { return Err(Corrupt) }
-    for i in (at - page.content_start)..<(occupied_end - page.content_start) {
-      if occupied[i].to_int() != 0 { return Err(Corrupt) }
-      occupied[i] = 1.to_byte()
-    }
+    ordered_cells = ordered_cells && occupied_end <= previous_start
+    previous_start = at
     cells.push(page.bytes.slice(start, end))
     if interior { children.push(be32(page.bytes, at)) }
   }
-  if interior {
-    children.push(page.right_child)
-    for child in children {
-      if child <= 1U || child == number || child > tx.page_count || !valid_page_number(tx.base.header.page_size, child) {
-        return Err(Corrupt)
+  // Our own pages are packed in descending physical order. Pages from
+  // SQLite may arrange their cells arbitrarily and still require validation.
+  if !ordered_cells {
+    let occupied = Bytes::new(usable - page.content_start)
+    for slot, cell in cells {
+      let at = cell_start(page, slot, usable)? - page.content_start
+      for i in at..<(at + cell_size(page.kind, cell)) {
+        if occupied[i].to_int() != 0 { return Err(Corrupt) }
+        occupied[i] = 1.to_byte()
       }
     }
   }
-  Ok((page, WriteNode::{ kind: page.kind, cells, children }))
+  if interior { children.push(page.right_child) }
+  let largest_child = largest_valid_child(tx, number, children)?
+  let node = WriteNode::{ kind: page.kind, cells, children }
+  // Staging and restoring pages replace their byte buffers. A slot is valid
+  // only for the exact buffer whose encoding and child links were checked.
+  tx.write_nodes[cached_slot] = Some((number, page.bytes, largest_child, node))
+  Ok((page, node))
 }
 
 fn store_node(tx : WriteTxn, number : UInt, node : WriteNode) -> Result[Unit, StorageError] {
@@ -105,6 +134,11 @@ fn store_node(tx : WriteTxn, number : UInt, node : WriteNode) -> Result[Unit, St
   }
   put16(page, offset + 5, top)
   tx.stage(number, page)
+  // The serializer has already packed these cells. Reuse the node on the
+  // next edit as long as its exact staged page is still visible.
+  if largest_valid_child(tx, number, node.children) is Ok(largest) {
+    tx.write_nodes[tx.node_cache_slot(number)] = Some((number, page, largest, node))
+  }
   Ok(())
 }
 
@@ -222,13 +256,14 @@ fn join_nodes(left : WriteNode, divider : Bytes, right : WriteNode) -> Result[Wr
   Ok(WriteNode::{ kind: left.kind, cells, children })
 }
 
-fn replace_child(tx : WriteTxn, number : UInt, parent : WriteNode, slot : Int, child : WriteNode, deleting : Bool) -> Result[WriteNode, StorageError] {
+// A child that still fits its page needs no change to the parent.
+fn replace_child(tx : WriteTxn, number : UInt, parent : WriteNode, slot : Int, child : WriteNode, deleting : Bool) -> Result[Option[WriteNode], StorageError] {
   let child_number = parent.children[slot]
   let capacity = tx.base.header.usable - node_header(child.kind, child_number)
   let small = node_size(child) < capacity / 3
   if parent.cells.length() == 0 && fits_node(tx, number, child) {
     free_page(tx, child_number)?
-    return Ok(child)
+    return Ok(Some(child))
   }
   if deleting && small && parent.children.length() > 1 {
     let left_slot = if slot == 0 { 0 } else { slot - 1 }
@@ -243,20 +278,20 @@ fn replace_child(tx : WriteTxn, number : UInt, parent : WriteNode, slot : Int, c
       join_nodes(sibling, parent.cells[left_slot], child)?
     }
     let split = distribute_node(tx, joined, left_number, Some(right_number))?
-    return Ok(WriteNode::{
+    return Ok(Some(WriteNode::{
       kind: parent.kind,
       cells: splice(parent.cells, left_slot, 1, split.dividers),
       children: splice(parent.children, left_slot, 2, split.children),
-    })
+    }))
   }
   if fits_node(tx, child_number, child) {
     store_node(tx, child_number, child)?
-    return Ok(parent)
+    return Ok(None)
   }
   let split = distribute_node(tx, child, child_number, None)?
-  Ok(WriteNode::{
+  Ok(Some(WriteNode::{
     kind: parent.kind,
     cells: splice(parent.cells, slot, 0, split.dividers),
     children: splice(parent.children, slot, 1, split.children),
-  })
+  }))
 }
