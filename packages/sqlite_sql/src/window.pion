@@ -1,0 +1,1026 @@
+///| Pure `#no_io` SQLite 3.55.0 window function executor:
+///| Supports `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`, `LEAD`,
+///| `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, all aggregate window functions
+///| (`SUM`/`TOTAL`/`AVG`/`COUNT`/`MIN`/`MAX`/`GROUP_CONCAT`), `WINDOW` named specs,
+///| `FILTER (WHERE ...)`, `ROWS`/`RANGE`/`GROUPS` frames, and `EXCLUDE` clauses.
+
+import "sqlite_verify_core"
+
+struct ExtractedWindow {
+  idx : Int
+  name : String
+  distinct : Bool
+  args : Array[Expr]
+  is_star : Bool
+  filter_opt : Option[Expr]
+  spec : WindowSpec
+}
+
+fn collect_and_rewrite_windows(
+  expr : Expr,
+  out : Array[ExtractedWindow],
+) -> Expr {
+  match expr {
+    WindowCall(name, distinct, args, is_star, filter_opt, Some(spec)) => {
+      let id = out.length()
+      out.push(ExtractedWindow::{ idx: id, name, distinct, args, is_star, filter_opt, spec })
+      Column(Some("__win"), "__win_" + id.to_string())
+    }
+    WindowCall(name, distinct, args, is_star, filter_opt, None) => {
+      let nargs : Array[Expr] = []
+      for a in args { nargs.push(collect_and_rewrite_windows(a, out)) }
+      let nf = match filter_opt { Some(fe) => Some(collect_and_rewrite_windows(fe, out)); None => None }
+      WindowCall(name, distinct, nargs, is_star, nf, None)
+    }
+    Call(name, distinct, args, is_star) => {
+      let nargs : Array[Expr] = []
+      for a in args { nargs.push(collect_and_rewrite_windows(a, out)) }
+      Call(name, distinct, nargs, is_star)
+    }
+    Unary(op, e) => Unary(op, collect_and_rewrite_windows(e, out))
+    Binary(op, a, b) => Binary(op, collect_and_rewrite_windows(a, out), collect_and_rewrite_windows(b, out))
+    IsNull(e, neg) => IsNull(collect_and_rewrite_windows(e, out), neg)
+    IsBool(e, wt, neg) => IsBool(collect_and_rewrite_windows(e, out), wt, neg)
+    Between(a, b, c, neg) => Between(
+      collect_and_rewrite_windows(a, out),
+      collect_and_rewrite_windows(b, out),
+      collect_and_rewrite_windows(c, out),
+      neg,
+    )
+    InList(e, items, neg) => {
+      let nitems : Array[Expr] = []
+      for it in items { nitems.push(collect_and_rewrite_windows(it, out)) }
+      InList(collect_and_rewrite_windows(e, out), nitems, neg)
+    }
+    InSubquery(e, sub, neg) => InSubquery(collect_and_rewrite_windows(e, out), sub, neg)
+    Like(a, b, esc, neg) => Like(
+      collect_and_rewrite_windows(a, out),
+      collect_and_rewrite_windows(b, out),
+      match esc { Some(ee) => Some(collect_and_rewrite_windows(ee, out)); None => None },
+      neg,
+    )
+    Glob(a, b, neg) => Glob(collect_and_rewrite_windows(a, out), collect_and_rewrite_windows(b, out), neg)
+    Match(a, b, neg) => Match(collect_and_rewrite_windows(a, out), collect_and_rewrite_windows(b, out), neg)
+    Case(base_opt, branches, else_opt) => {
+      let nb = match base_opt { Some(b) => Some(collect_and_rewrite_windows(b, out)); None => None }
+      let nbrs : Array[(Expr, Expr)] = []
+      for br in branches {
+        nbrs.push((collect_and_rewrite_windows(br.0, out), collect_and_rewrite_windows(br.1, out)))
+      }
+      let ne = match else_opt { Some(e) => Some(collect_and_rewrite_windows(e, out)); None => None }
+      Case(nb, nbrs, ne)
+    }
+    Cast(e, tn) => Cast(collect_and_rewrite_windows(e, out), tn)
+    Collate(e, cn) => Collate(collect_and_rewrite_windows(e, out), cn)
+    _ => expr
+  }
+}
+
+fn resolve_window_spec(
+  spec : WindowSpec,
+  named_windows : Array[WindowDef],
+  depth : Int,
+) -> Result[WindowSpec, SqlError] {
+  if depth > 32 {
+    return Err(Bind("circular WINDOW definition"))
+  }
+  match spec.base_window {
+    None => Ok(spec)
+    Some(bname) => {
+      let mut found : Option[WindowSpec] = None
+      for wd in named_windows {
+        if ascii_eq_ignore_case(wd.name, bname) {
+          found = Some(wd.spec)
+          break
+        }
+      }
+      let base_raw =
+      match found {
+        Some(s) => s
+        None => return Err(Bind("no such window: " + bname))
+      }
+      let base = resolve_window_spec(base_raw, named_windows, depth + 1)?
+      if base.partition_by.length() > 0 && spec.partition_by.length() > 0 {
+        return Err(Bind("cannot override PARTITION BY clause of window: " + bname))
+      }
+      if base.order_by.length() > 0 && spec.order_by.length() > 0 {
+        return Err(Bind("cannot override ORDER BY clause of window: " + bname))
+      }
+      if base.frame is Some(_) && spec.frame is Some(_) {
+        return Err(Bind("cannot override frame specification of window: " + bname))
+      }
+      let part = if spec.partition_by.length() > 0 { spec.partition_by } else { base.partition_by }
+      let ord = if spec.order_by.length() > 0 { spec.order_by } else { base.order_by }
+      let frm = match spec.frame { Some(f) => Some(f); None => base.frame }
+      Ok(WindowSpec::{ base_window: None, partition_by: part, order_by: ord, frame: frm })
+    }
+  }
+}
+
+fn eval_window_stage[C : ReadCatalog](
+  catalog : C,
+  base_cols : Array[BoundCol],
+  rep_rows : Array[EvalRow],
+  grps : Array[Option[Array[EvalRow]]],
+  proj_exprs : Array[Expr],
+  order_by : Array[OrderByItem],
+  named_windows : Array[WindowDef],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[(Array[BoundCol], Array[EvalRow], Array[Expr], Array[OrderByItem]), SqlError] {
+  let extracted : Array[ExtractedWindow] = []
+  let next_proj : Array[Expr] = []
+  for pe in proj_exprs {
+    next_proj.push(collect_and_rewrite_windows(pe, extracted))
+  }
+  let next_ob : Array[OrderByItem] = []
+  for ob in order_by {
+    next_ob.push(OrderByItem::{
+      expr: collect_and_rewrite_windows(ob.expr, extracted),
+      desc: ob.desc,
+      nulls: ob.nulls,
+    })
+  }
+  let nrows = rep_rows.length()
+  let nwins = extracted.length()
+  let win_cols : Array[Array[Value]] = []
+  let mut wi = 0
+  while wi < nwins {
+    let w = extracted[wi]
+    let resolved_spec = resolve_window_spec(w.spec, named_windows, 0)?
+    let col_vals = eval_single_window(catalog, w, resolved_spec, base_cols, rep_rows, grps, params, ctx)?
+    win_cols.push(col_vals)
+    wi = wi + 1
+  }
+  let eff_cols : Array[BoundCol] = []
+  for c in base_cols { eff_cols.push(c) }
+  let mut ci = 0
+  while ci < nwins {
+    eff_cols.push(BoundCol::{
+      table_alias: "__win",
+      col_name: "__win_" + ci.to_string(),
+      affinity: AffNone,
+      collation: sqlite_verify_core::Collation::Binary,
+      hidden_unqualified: true,
+    })
+    ci = ci + 1
+  }
+  let eff_rows : Array[EvalRow] = []
+  let mut ri = 0
+  while ri < nrows {
+    let vals : Array[Value] = []
+    for v in rep_rows[ri].values { vals.push(v) }
+    let mut k = 0
+    while k < nwins {
+      vals.push(win_cols[k][ri])
+      k = k + 1
+    }
+    eff_rows.push(EvalRow::{ values: vals, table_rowids: rep_rows[ri].table_rowids })
+    ri = ri + 1
+  }
+  Ok((eff_cols, eff_rows, next_proj, next_ob))
+}
+
+fn validate_window_frame(frame : WindowFrame, cols : Array[BoundCol]) -> Result[Unit, SqlError] {
+  match frame.start_bound {
+    UnboundedFollowing => return Err(Bind("frame start cannot be UNBOUNDED FOLLOWING"))
+    _ => ()
+  }
+  match frame.end_bound {
+    UnboundedPreceding => return Err(Bind("frame end cannot be UNBOUNDED PRECEDING"))
+    _ => ()
+  }
+  match (frame.start_bound, frame.end_bound) {
+    (CurrentRow, Preceding(_)) | (Following(_), Preceding(_)) | (Following(_), CurrentRow) =>
+    return Err(Bind("frame starting offset must not be after ending offset"))
+    _ => ()
+  }
+  // Offset expressions in frame bounds must not reference table columns.
+  match frame.start_bound {
+    Preceding(e) | Following(e) =>
+    if expr_refs_cols(e, cols) {
+      return Err(Runtime("frame starting offset must be a non-negative integer"))
+    }
+    _ => ()
+  }
+  match frame.end_bound {
+    Preceding(e) | Following(e) =>
+    if expr_refs_cols(e, cols) {
+      return Err(Runtime("frame ending offset must be a non-negative integer"))
+    }
+    _ => ()
+  }
+  Ok(())
+}
+
+fn eval_single_window[C : ReadCatalog](
+  catalog : C,
+  w : ExtractedWindow,
+  spec : WindowSpec,
+  cols : Array[BoundCol],
+  rep_rows : Array[EvalRow],
+  grps : Array[Option[Array[EvalRow]]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Array[Value], SqlError] {
+  if w.distinct {
+    return Err(Bind("DISTINCT is not supported for window functions"))
+  }
+  if w.filter_opt is Some(_) && !is_aggregate_call(w.name, w.args.length(), w.is_star) {
+    return Err(Bind("FILTER clause may only be used with aggregate window functions"))
+  }
+  match spec.frame {
+    Some(f) => {
+      validate_window_frame(f, cols)?
+      match f.mode {
+        FrameRows | FrameGroups => {
+          match f.start_bound {
+            Preceding(e) | Following(e) => { let _ = eval_int_frame_offset(catalog, e, cols, EvalRow::empty(), None, params, ctx, true)? }
+            _ => ()
+          }
+          match f.end_bound {
+            Preceding(e) | Following(e) => { let _ = eval_int_frame_offset(catalog, e, cols, EvalRow::empty(), None, params, ctx, false)? }
+            _ => ()
+          }
+        }
+        FrameRange => {
+          let has_expr_bound =
+          match f.start_bound { Preceding(_) | Following(_) => true; _ => false } ||
+          match f.end_bound { Preceding(_) | Following(_) => true; _ => false }
+          if has_expr_bound && spec.order_by.length() != 1 {
+            return Err(Bind("RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression"))
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  let nrows = rep_rows.length()
+  let out : Array[Value] = []
+  let mut i = 0
+  while i < nrows {
+    out.push(Null)
+    i = i + 1
+  }
+  if nrows == 0 {
+    return Ok(out)
+  }
+  // 1. Partition row indices by PARTITION BY.
+  let part_colls : Array[sqlite_verify_core::Collation] = []
+  for pe in spec.partition_by {
+    let c = match expr_collation(pe, cols)? { Some(cc) => cc; None => sqlite_verify_core::Collation::Binary }
+    part_colls.push(c)
+  }
+  let part_keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+  let partitions : Array[Array[Int]] = []
+  if spec.partition_by.length() == 0 {
+    let all_idx : Array[Int] = []
+    let mut k = 0
+    while k < nrows { all_idx.push(k); k = k + 1 }
+    partitions.push(all_idx)
+  } else {
+    let mut ri = 0
+    while ri < nrows {
+      let key : Array[(Value, sqlite_verify_core::Collation)] = []
+      let mut pi = 0
+      while pi < spec.partition_by.length() {
+        let kv = eval_expr_ctx(catalog, spec.partition_by[pi], cols, rep_rows[ri], grps[ri], params, ctx)?
+        key.push((kv, part_colls[pi]))
+        pi = pi + 1
+      }
+      let mut found = -1
+      let mut gi = 0
+      while gi < part_keys.length() {
+        if key_tuples_equal(part_keys[gi], key) {
+          found = gi
+          break
+        }
+        gi = gi + 1
+      }
+      if found >= 0 {
+        partitions[found].push(ri)
+      } else {
+        part_keys.push(key)
+        partitions.push([ri])
+      }
+      ri = ri + 1
+    }
+  }
+  // 2. For each partition, sort by ORDER BY and compute window values.
+  let ord_colls : Array[sqlite_verify_core::Collation] = []
+  for ob in spec.order_by {
+    let c = match expr_collation(ob.expr, cols)? { Some(cc) => cc; None => sqlite_verify_core::Collation::Binary }
+    ord_colls.push(c)
+  }
+  let up = ascii_upper_string(w.name)
+  for part in partitions {
+    let plen = part.length()
+    // Compute ORDER BY keys for each row in the partition.
+    let p_keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+    let mut pi = 0
+    while pi < plen {
+      let ridx = part[pi]
+      let rk : Array[(Value, sqlite_verify_core::Collation)] = []
+      let mut oi = 0
+      while oi < spec.order_by.length() {
+        let kv = eval_expr_ctx(catalog, spec.order_by[oi].expr, cols, rep_rows[ridx], grps[ridx], params, ctx)?
+        rk.push((kv, ord_colls[oi]))
+        oi = oi + 1
+      }
+      p_keys.push(rk)
+      pi = pi + 1
+    }
+    // Sort local positions 0..plen by ORDER BY.
+    let local_idx : Array[Int] = []
+    let mut li = 0
+    while li < plen { local_idx.push(li); li = li + 1 }
+    let sorted_local =
+    if spec.order_by.length() > 0 {
+      merge_sort_indices(local_idx, p_keys, spec.order_by)
+    } else {
+      local_idx
+    }
+    let sorted_rows : Array[Int] = []
+    let sorted_keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+    for sl in sorted_local {
+      sorted_rows.push(part[sl])
+      sorted_keys.push(p_keys[sl])
+    }
+    // Precompute peer groups (rows with identical ORDER BY keys; if no ORDER BY, all rows are peers).
+    let peer_group_id : Array[Int] = []
+    let peer_starts : Array[Int] = []
+    let peer_ends : Array[Int] = []
+    let mut cur_gid = 0
+    let mut pos = 0
+    while pos < plen {
+      if pos == 0 {
+        peer_starts.push(0)
+        peer_group_id.push(0)
+      } else {
+        let same_peer =
+        if spec.order_by.length() == 0 {
+          true
+        } else {
+          compare_order_keys(sorted_keys[pos - 1], sorted_keys[pos], spec.order_by) == 0
+        }
+        if same_peer {
+          peer_group_id.push(cur_gid)
+        } else {
+          peer_ends.push(pos - 1)
+          cur_gid = cur_gid + 1
+          peer_starts.push(pos)
+          peer_group_id.push(cur_gid)
+        }
+      }
+      pos = pos + 1
+    }
+    peer_ends.push(plen - 1)
+    let ngroups = peer_starts.length()
+    // Determine effective frame.
+    let eff_frame =
+    match spec.frame {
+      Some(f) => f
+      None =>
+      if spec.order_by.length() > 0 {
+        WindowFrame::{
+          mode: FrameRange,
+          start_bound: UnboundedPreceding,
+          end_bound: CurrentRow,
+          exclude: ExcludeNoOthers,
+        }
+      } else {
+        WindowFrame::{
+          mode: FrameRange,
+          start_bound: UnboundedPreceding,
+          end_bound: UnboundedFollowing,
+          exclude: ExcludeNoOthers,
+        }
+      }
+    }
+    // Evaluate each row position `p` in the sorted partition.
+    let mut p = 0
+    while p < plen {
+      let orig_idx = sorted_rows[p]
+      let gid = peer_group_id[p]
+      let wval =
+      if up == "ROW_NUMBER" {
+        Integer((p + 1).to_int64())
+      } else if up == "RANK" {
+        Integer((peer_starts[gid] + 1).to_int64())
+      } else if up == "DENSE_RANK" {
+        Integer((gid + 1).to_int64())
+      } else if up == "PERCENT_RANK" {
+        if plen <= 1 {
+          Real(0.0)
+        } else {
+          Real(peer_starts[gid].to_double() / (plen - 1).to_double())
+        }
+      } else if up == "CUME_DIST" {
+        Real((peer_ends[gid] + 1).to_double() / plen.to_double())
+      } else if up == "NTILE" {
+        // SQLite evaluates NTILE's argument once on the first row of the partition.
+        let first_idx = sorted_rows[0]
+        let nv = eval_expr_ctx(catalog, w.args[0], cols, rep_rows[first_idx], grps[first_idx], params, ctx)?
+        if nv.is_null() {
+          return Err(Runtime("argument of ntile must be a positive integer"))
+        } else {
+          let n_i64 = match cast_value(nv, AffInteger) { Integer(v) => v; _ => 0L }
+          if n_i64 <= 0L {
+            return Err(Runtime("argument of ntile must be a positive integer"))
+          }
+          let total64 = plen.to_int64()
+          let q = total64 / n_i64
+          let rem = total64 % n_i64
+          let p64 = p.to_int64()
+          let bucket =
+          if p64 < rem * (q + 1L) {
+            p64 / (q + 1L) + 1L
+          } else {
+            rem + (p64 - rem * (q + 1L)) / (if q > 0L { q } else { 1L }) + 1L
+          }
+          Integer(bucket)
+        }
+      } else if up == "LAG" || up == "LEAD" {
+        let mut valid_offset = true
+        let offset_i64 =
+        if w.args.length() >= 2 {
+          let ov = eval_expr_ctx(catalog, w.args[1], cols, rep_rows[orig_idx], grps[orig_idx], params, ctx)?
+          match ov {
+            Integer(i) => i
+            Real(d) => {
+              let di = d.to_int64()
+              if di.to_double() == d { di } else { valid_offset = false; 0L }
+            }
+            Null => { valid_offset = false; 0L }
+            _ => match cast_value(ov, AffInteger) { Integer(v) => v; _ => { valid_offset = false; 0L } }
+          }
+        } else {
+          1L
+        }
+        let target_p64 = if up == "LAG" { p.to_int64() - offset_i64 } else { p.to_int64() + offset_i64 }
+        if !valid_offset || target_p64 < 0L || target_p64 >= plen.to_int64() {
+          if w.args.length() >= 3 {
+            eval_expr_ctx(catalog, w.args[2], cols, rep_rows[orig_idx], grps[orig_idx], params, ctx)?
+          } else {
+            Null
+          }
+        } else {
+          let t_orig = sorted_rows[target_p64.to_int()]
+          eval_expr_ctx(catalog, w.args[0], cols, rep_rows[t_orig], grps[t_orig], params, ctx)?
+        }
+      } else {
+        // Frame-based window functions: FIRST_VALUE, LAST_VALUE, NTH_VALUE, and aggregates!
+        let frame_indices = compute_window_frame(
+          catalog,
+          eff_frame,
+          spec.order_by,
+          p,
+          plen,
+          gid,
+          ngroups,
+          peer_group_id,
+          peer_starts,
+          peer_ends,
+          sorted_rows,
+          sorted_keys,
+          cols,
+          rep_rows,
+          grps,
+          params,
+          ctx,
+        )?
+        if up == "FIRST_VALUE" {
+          if frame_indices.length() == 0 {
+            Null
+          } else {
+            let fi = sorted_rows[frame_indices[0]]
+            eval_expr_ctx(catalog, w.args[0], cols, rep_rows[fi], grps[fi], params, ctx)?
+          }
+        } else if up == "LAST_VALUE" {
+          if frame_indices.length() == 0 {
+            Null
+          } else {
+            let li_idx = sorted_rows[frame_indices[frame_indices.length() - 1]]
+            eval_expr_ctx(catalog, w.args[0], cols, rep_rows[li_idx], grps[li_idx], params, ctx)?
+          }
+        } else if up == "NTH_VALUE" {
+          let nv = eval_expr_ctx(catalog, w.args[1], cols, rep_rows[orig_idx], grps[orig_idx], params, ctx)?
+          if nv.is_null() {
+            return Err(Runtime("second argument to nth_value must be a positive integer"))
+          } else {
+            let n_i64 = match cast_value(nv, AffInteger) { Integer(v) => v; _ => 0L }
+            if n_i64 <= 0L {
+              return Err(Runtime("second argument to nth_value must be a positive integer"))
+            } else if n_i64 > frame_indices.length().to_int64() {
+              Null
+            } else {
+              let ti = sorted_rows[frame_indices[n_i64.to_int() - 1]]
+              eval_expr_ctx(catalog, w.args[0], cols, rep_rows[ti], grps[ti], params, ctx)?
+            }
+          }
+        } else {
+          // Aggregate function used as a window function (preserving each row's original `grps` for `sum(count(*)) OVER ()`!).
+          eval_window_aggregate(
+            catalog,
+            w,
+            frame_indices,
+            sorted_rows,
+            cols,
+            rep_rows,
+            grps,
+            params,
+            ctx,
+          )?
+        }
+      }
+      out[orig_idx] = wval
+      p = p + 1
+    }
+  }
+  Ok(out)
+}
+
+fn eval_frame_offset[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  grp_opt : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  let v = eval_expr_ctx(catalog, expr, cols, row, grp_opt, params, ctx)?
+  if v.is_null() {
+    return Err(Runtime("frame offset cannot be NULL"))
+  }
+  match v {
+    Integer(i) => if i < 0L { return Err(Runtime("frame offset must be non-negative")) } else { Ok(v) }
+    Real(d) => if d < 0.0 { return Err(Runtime("frame offset must be non-negative")) } else { Ok(v) }
+    _ => {
+      let num = coerce_to_numeric_for_arith(v)
+      match num {
+        Integer(i) => if i < 0L { Err(Runtime("frame offset must be non-negative")) } else { Ok(num) }
+        Real(d) => if d < 0.0 { Err(Runtime("frame offset must be non-negative")) } else { Ok(num) }
+        _ => Err(Runtime("frame offset must be numeric"))
+      }
+    }
+  }
+}
+
+fn compute_window_frame[C : ReadCatalog](
+  catalog : C,
+  frame : WindowFrame,
+  order_by : Array[OrderByItem],
+  p : Int,
+  plen : Int,
+  gid : Int,
+  ngroups : Int,
+  peer_group_id : Array[Int],
+  peer_starts : Array[Int],
+  peer_ends : Array[Int],
+  sorted_rows : Array[Int],
+  sorted_keys : Array[Array[(Value, sqlite_verify_core::Collation)]],
+  cols : Array[BoundCol],
+  rep_rows : Array[EvalRow],
+  grps : Array[Option[Array[EvalRow]]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Array[Int], SqlError] {
+  let orig_idx = sorted_rows[p]
+  let mut start_pos = 0
+  let mut end_pos = plen - 1
+  match frame.mode {
+    FrameRows => {
+      start_pos =
+      match frame.start_bound {
+        UnboundedPreceding => 0
+        CurrentRow => p
+        UnboundedFollowing => plen - 1
+        Preceding(e) => {
+          let n = eval_int_frame_offset(catalog, e, cols, rep_rows[orig_idx], grps[orig_idx], params, ctx, true)?
+          let t = p.to_int64() - n
+          if t < 0L { 0 } else if t >= plen.to_int64() { plen } else { t.to_int() }
+        }
+        Following(e) => {
+          let n = eval_int_frame_offset(catalog, e, cols, rep_rows[orig_idx], grps[orig_idx], params, ctx, true)?
+          let t = p.to_int64() + n
+          if t < 0L { 0 } else if t >= plen.to_int64() { plen } else { t.to_int() }
+        }
+      }
+      end_pos =
+      match frame.end_bound {
+        UnboundedPreceding => 0
+        CurrentRow => p
+        UnboundedFollowing => plen - 1
+        Preceding(e) => {
+          let n = eval_int_frame_offset(catalog, e, cols, rep_rows[orig_idx], grps[orig_idx], params, ctx, false)?
+          let t = p.to_int64() - n
+          if t < 0L { -1 } else if t >= plen.to_int64() { plen - 1 } else { t.to_int() }
+        }
+        Following(e) => {
+          let n = eval_int_frame_offset(catalog, e, cols, rep_rows[orig_idx], grps[orig_idx], params, ctx, false)?
+          let t = p.to_int64() + n
+          if t < 0L { -1 } else if t >= plen.to_int64() { plen - 1 } else { t.to_int() }
+        }
+      }
+    }
+    FrameGroups => {
+      start_pos =
+      match frame.start_bound {
+        UnboundedPreceding => 0
+        CurrentRow => peer_starts[gid]
+        UnboundedFollowing => peer_starts[ngroups - 1]
+        Preceding(e) => {
+          let n = eval_int_frame_offset(catalog, e, cols, rep_rows[orig_idx], grps[orig_idx], params, ctx, true)?
+          let tg = gid.to_int64() - n
+          if tg <= 0L { 0 } else if tg >= ngroups.to_int64() { plen } else { peer_starts[tg.to_int()] }
+        }
+        Following(e) => {
+          let n = eval_int_frame_offset(catalog, e, cols, rep_rows[orig_idx], grps[orig_idx], params, ctx, true)?
+          let tg = gid.to_int64() + n
+          if tg <= 0L { 0 } else if tg >= ngroups.to_int64() { plen } else { peer_starts[tg.to_int()] }
+        }
+      }
+      end_pos =
+      match frame.end_bound {
+        UnboundedPreceding => peer_ends[0]
+        CurrentRow => peer_ends[gid]
+        UnboundedFollowing => plen - 1
+        Preceding(e) => {
+          let n = eval_int_frame_offset(catalog, e, cols, rep_rows[orig_idx], grps[orig_idx], params, ctx, false)?
+          let tg = gid.to_int64() - n
+          if tg < 0L { -1 } else if tg >= ngroups.to_int64() { plen - 1 } else { peer_ends[tg.to_int()] }
+        }
+        Following(e) => {
+          let n = eval_int_frame_offset(catalog, e, cols, rep_rows[orig_idx], grps[orig_idx], params, ctx, false)?
+          let tg = gid.to_int64() + n
+          if tg < 0L { -1 } else if tg >= ngroups.to_int64() { plen - 1 } else { peer_ends[tg.to_int()] }
+        }
+      }
+    }
+    FrameRange => {
+      let has_expr_bound =
+      match frame.start_bound { Preceding(_) | Following(_) => true; _ => false } ||
+      match frame.end_bound { Preceding(_) | Following(_) => true; _ => false }
+      if has_expr_bound && order_by.length() != 1 {
+        return Err(Bind("RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression"))
+      }
+      let nf =
+      if order_by.length() > 0 {
+        match order_by[0].nulls {
+          Some(First) => true
+          Some(Last) => false
+          None => !order_by[0].desc
+        }
+      } else {
+        true
+      }
+      start_pos =
+      match frame.start_bound {
+        UnboundedPreceding => 0
+        CurrentRow => peer_starts[gid]
+        UnboundedFollowing => plen - 1
+        Preceding(e) => {
+          let ov = eval_frame_offset(catalog, e, cols, rep_rows[orig_idx], grps[orig_idx], params, ctx)?
+          find_range_bound_start(sorted_keys, p, plen, order_by[0].desc, nf, ov, true)
+        }
+        Following(e) => {
+          let ov = eval_frame_offset(catalog, e, cols, rep_rows[orig_idx], grps[orig_idx], params, ctx)?
+          find_range_bound_start(sorted_keys, p, plen, order_by[0].desc, nf, ov, false)
+        }
+      }
+      end_pos =
+      match frame.end_bound {
+        UnboundedPreceding => peer_ends[0]
+        CurrentRow => peer_ends[gid]
+        UnboundedFollowing => plen - 1
+        Preceding(e) => {
+          let ov = eval_frame_offset(catalog, e, cols, rep_rows[orig_idx], grps[orig_idx], params, ctx)?
+          find_range_bound_end(sorted_keys, p, plen, order_by[0].desc, nf, ov, true)
+        }
+        Following(e) => {
+          let ov = eval_frame_offset(catalog, e, cols, rep_rows[orig_idx], grps[orig_idx], params, ctx)?
+          find_range_bound_end(sorted_keys, p, plen, order_by[0].desc, nf, ov, false)
+        }
+      }
+    }
+  }
+  let res : Array[Int] = []
+  if start_pos < 0 { start_pos = 0 }
+  if end_pos >= plen { end_pos = plen - 1 }
+  let mut idx = start_pos
+  while idx <= end_pos {
+    let excluded =
+    match frame.exclude {
+      ExcludeNoOthers => false
+      ExcludeCurrentRow => idx == p
+      ExcludeGroup => peer_group_id[idx] == gid
+      ExcludeTies => peer_group_id[idx] == gid && idx != p
+    }
+    if !excluded {
+      res.push(idx)
+    }
+    idx = idx + 1
+  }
+  Ok(res)
+}
+
+fn range_target_value(cur : Value, offset : Value, desc : Bool, is_preceding : Bool) -> Value {
+  if cur.is_null() {
+    return Null
+  }
+  // In ASC: PRECEDING is cur - offset, FOLLOWING is cur + offset.
+  // In DESC: PRECEDING is cur + offset, FOLLOWING is cur - offset.
+  let sub_op = if desc { !is_preceding } else { is_preceding }
+  match cur {
+    Integer(_) | Real(_) =>
+    if sub_op { eval_arith(Sub, cur, offset) } else { eval_arith(Add, cur, offset) }
+    _ => cur
+  }
+}
+
+fn find_range_bound_start(
+  sorted_keys : Array[Array[(Value, sqlite_verify_core::Collation)]],
+  p : Int,
+  plen : Int,
+  desc : Bool,
+  nulls_first : Bool,
+  offset : Value,
+  is_preceding : Bool,
+) -> Int {
+  let (cur, coll) = sorted_keys[p][0]
+  if cur.is_null() {
+    // NULL only matches NULL peers in RANGE offset.
+    let mut i = 0
+    while i < plen {
+      if sorted_keys[i][0].0.is_null() { return i }
+      i = i + 1
+    }
+    return plen
+  }
+  let target = range_target_value(cur, offset, desc, is_preceding)
+  let mut i = 0
+  while i < plen {
+    let v = sorted_keys[i][0].0
+    let ord_sort =
+    if v.is_null() {
+      if nulls_first { -1 } else { 1 }
+    } else {
+      let c = compare_values(v, target, coll)
+      if desc { -c } else { c }
+    }
+    if ord_sort >= 0 {
+      return i
+    }
+    i = i + 1
+  }
+  plen
+}
+
+fn find_range_bound_end(
+  sorted_keys : Array[Array[(Value, sqlite_verify_core::Collation)]],
+  p : Int,
+  plen : Int,
+  desc : Bool,
+  nulls_first : Bool,
+  offset : Value,
+  is_preceding : Bool,
+) -> Int {
+  let (cur, coll) = sorted_keys[p][0]
+  if cur.is_null() {
+    let mut last = -1
+    let mut i = 0
+    while i < plen {
+      if sorted_keys[i][0].0.is_null() { last = i }
+      i = i + 1
+    }
+    return last
+  }
+  let target = range_target_value(cur, offset, desc, is_preceding)
+  let mut last = -1
+  let mut i = 0
+  while i < plen {
+    let v = sorted_keys[i][0].0
+    let ord_sort =
+    if v.is_null() {
+      if nulls_first { -1 } else { 1 }
+    } else {
+      let c = compare_values(v, target, coll)
+      if desc { -c } else { c }
+    }
+    if ord_sort <= 0 {
+      last = i
+    }
+    i = i + 1
+  }
+  last
+}
+
+fn eval_int_frame_offset[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  grp_opt : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+  is_start : Bool,
+) -> Result[Int64, SqlError] {
+  let msg = if is_start { "frame starting offset must be a non-negative integer" } else { "frame ending offset must be a non-negative integer" }
+  if expr_refs_cols(expr, cols) {
+    return Err(Runtime(msg))
+  }
+  let v = eval_expr_ctx(catalog, expr, cols, row, grp_opt, params, ctx)?
+  match v {
+    Integer(i) =>
+    if i < 0L {
+      Err(Runtime(msg))
+    } else {
+      Ok(i)
+    }
+    Real(d) =>
+    match double_to_exact_i64(d) {
+      Some(i) => if i < 0L { Err(Runtime(msg)) } else { Ok(i) }
+      None => Err(Runtime(msg))
+    }
+    Text(s) =>
+    match parse_sqlite_number_strict(s) {
+      Some(Integer(i)) => if i < 0L { Err(Runtime(msg)) } else { Ok(i) }
+      Some(Real(d)) =>
+      match double_to_exact_i64(d) {
+        Some(i) => if i < 0L { Err(Runtime(msg)) } else { Ok(i) }
+        None => Err(Runtime(msg))
+      }
+      _ => Err(Runtime(msg))
+    }
+    _ => Err(Runtime(msg))
+  }
+}
+
+///| Evaluates an aggregate function used as a window function (`SUM(COUNT(*)) OVER ()`,
+///| `SUM(SUM(x)) OVER (...)`, `AVG(AVG(c)) OVER (...)`, etc.), evaluating each frame
+///| element's arguments and `FILTER` against its original group `grps[orig_i]`.
+fn eval_window_aggregate[C : ReadCatalog](
+  catalog : C,
+  w : ExtractedWindow,
+  frame_indices : Array[Int],
+  sorted_rows : Array[Int],
+  cols : Array[BoundCol],
+  rep_rows : Array[EvalRow],
+  grps : Array[Option[Array[EvalRow]]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  let up = ascii_upper_string(w.name)
+  let vals : Array[Value] = []
+  let seps : Array[Value] = []
+  for fp in frame_indices {
+    let orig_i = sorted_rows[fp]
+    let r = rep_rows[orig_i]
+    let g = grps[orig_i]
+    match w.filter_opt {
+      Some(fe) => {
+        let fv = eval_expr_ctx(catalog, fe, cols, r, g, params, ctx)?
+        if !value_is_truthy(fv) { continue }
+      }
+      None => ()
+    }
+    if w.is_star || w.args.length() == 0 {
+      vals.push(Integer(1L))
+    } else {
+      let v = eval_expr_ctx(catalog, w.args[0], cols, r, g, params, ctx)?
+      vals.push(v)
+      if w.args.length() >= 2 {
+        seps.push(eval_expr_ctx(catalog, w.args[1], cols, r, g, params, ctx)?)
+      }
+    }
+  }
+  if up == "COUNT" {
+    if w.is_star || w.args.length() == 0 {
+      return Ok(Integer(vals.length().to_int64()))
+    }
+    let mut cnt = 0L
+    for v in vals {
+      if !v.is_null() { cnt = cnt + 1L }
+    }
+    return Ok(Integer(cnt))
+  }
+  if up == "SUM" || up == "TOTAL" || up == "AVG" {
+    let mut count = 0L
+    let mut approx = false
+    let mut saw_real = false
+    let mut int_overflowed = false
+    let mut int_sum = 0L
+    let mut r_sum = 0.0
+    let mut r_err = 0.0
+    for v in vals {
+      if v.is_null() { continue }
+      count = count + 1L
+      let num_v =
+      match v {
+        Integer(_) | Real(_) => v
+        Text(s) =>
+        match parse_sqlite_number_strict(s) {
+          Some(Integer(i)) => Integer(i)
+          _ => Value::from_double(parse_prefix_real(s))
+        }
+        Blob(b) => Value::from_double(parse_prefix_real(bytes_to_string_lossy(b)))
+        Null => Null
+      }
+      match num_v {
+        Integer(i) => {
+          if !approx {
+            if (i > 0L && int_sum > i64_max() - i) || (i < 0L && int_sum < i64_min() - i) {
+              int_overflowed = true
+              approx = true
+              let (is0, ie0) = kahan_init_int64(int_sum)
+              let (ns, ne) = kahan_add_int64(is0, ie0, i)
+              r_sum = ns
+              r_err = ne
+            } else {
+              int_sum = int_sum + i
+            }
+          } else {
+            let (ns, ne) = kahan_add_int64(r_sum, r_err, i)
+            r_sum = ns
+            r_err = ne
+          }
+        }
+        Real(d) => {
+          saw_real = true
+          if !approx {
+            approx = true
+            let (is0, ie0) = kahan_init_int64(int_sum)
+            r_sum = is0
+            r_err = ie0
+          }
+          let (ns, ne) = kahan_add(r_sum, r_err, d)
+          r_sum = ns
+          r_err = ne
+        }
+        _ => ()
+      }
+    }
+    if count == 0L {
+      return Ok(if up == "TOTAL" { Real(0.0) } else { Null })
+    }
+    if up == "SUM" && int_overflowed && !saw_real {
+      return Err(Runtime("integer overflow"))
+    }
+    if up == "AVG" {
+      let total_f = if !approx { int_sum.to_double() } else { r_sum + r_err }
+      return Ok(Value::from_double(total_f / count.to_double()))
+    }
+    if up == "TOTAL" || approx {
+      let total_f = if !approx { int_sum.to_double() } else { r_sum + r_err }
+      return Ok(Value::from_double(total_f))
+    }
+    return Ok(Integer(int_sum))
+  }
+  if up == "MIN" || up == "MAX" {
+    let coll =
+    if w.args.length() >= 1 {
+      match expr_collation(w.args[0], cols)? { Some(c) => c; None => sqlite_verify_core::Collation::Binary }
+    } else {
+      sqlite_verify_core::Collation::Binary
+    }
+    let mut best : Option[Value] = None
+    for v in vals {
+      if v.is_null() { continue }
+      match best {
+        None => best = Some(v)
+        Some(b) => {
+          let ord = compare_values(v, b, coll)
+          if (up == "MIN" && ord < 0) || (up == "MAX" && ord > 0) {
+            best = Some(v)
+          }
+        }
+      }
+    }
+    return Ok(match best { Some(b) => b; None => Null })
+  }
+  if up == "GROUP_CONCAT" || up == "STRING_AGG" {
+    let sb = StringBuilder::new()
+    let mut any = false
+    let mut idx = 0
+    while idx < vals.length() {
+      let v = vals[idx]
+      if !v.is_null() {
+        if any {
+          let sep =
+          if idx < seps.length() {
+            if seps[idx].is_null() { "" } else { value_to_text(seps[idx]) }
+          } else {
+            ","
+          }
+          sb.write_string(sep)
+        }
+        sb.write_string(value_to_text(v))
+        any = true
+      }
+      idx = idx + 1
+    }
+    return Ok(if any { Text(sb.to_string()) } else { Null })
+  }
+  Err(Runtime("unsupported window aggregate function: " + w.name))
+}
