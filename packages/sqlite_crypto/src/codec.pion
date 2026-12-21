@@ -1,0 +1,277 @@
+import "crypto"
+
+pub enum CodecError {
+  InvalidInput
+  AuthenticationFailed
+  KeyDerivationFailed
+  KeyErased
+}
+
+#into
+pub fn CodecError::to_string(self : CodecError) -> String {
+  match self {
+    InvalidInput => "invalid SQLite codec input"
+    AuthenticationFailed => "SQLite page authentication failed"
+    KeyDerivationFailed => "SQLite key derivation failed"
+    KeyErased => "SQLite key has been erased"
+  }
+}
+
+pub enum PageMode {
+  Standard
+  IosAligned
+}
+
+pub struct EncryptedPageHeader {
+  pub page_size : Int
+  pub mode : PageMode
+  pub db_salt : Bytes
+}
+
+pub struct PionSqliteAEAD {
+  mode : PageMode
+  salt : Bytes
+  keys : DomainKeys
+}
+
+///| Each operation returns a full page. The plaintext's reserved tail is
+///| discarded on encryption and reconstructed as zeros on decryption.
+pub trait PageCodec {
+  reserved_bytes(self : Self) -> Int
+  encrypt_page(self : Self, page_no : UInt, plaintext : Bytes, nonce_24 : Bytes) -> Result[Bytes, CodecError]
+  decrypt_page(self : Self, page_no : UInt, ciphertext : Bytes) -> Result[Bytes, CodecError]
+  ///| Encrypt using header bytes 0..16. The Pager fills the rolling checksum
+  ///| in bytes 16..24 after it has the complete encrypted page.
+  encrypt_wal_frame(self : Self, frame_hdr_24 : Bytes, plaintext : Bytes, nonce_24 : Bytes) -> Result[Bytes, CodecError]
+  ///| The Pager verifies the checksum chain separately. This authenticates the
+  ///| page number, commit size, and salts in bytes 0..16.
+  decrypt_wal_frame(self : Self, frame_hdr_24 : Bytes, ciphertext : Bytes) -> Result[Bytes, CodecError]
+}
+
+#no_io
+fn sqlite_magic() -> Bytes {
+  let magic = Bytes::new(16)
+  let text = ImmBytes::from_string("SQLite format 3")
+  for i in 0..<text.length() { magic[i] = text[i] }
+  magic
+}
+
+#no_io
+fn mode_reserve(mode : PageMode) -> Int {
+  match mode {
+    Standard => 48
+    IosAligned => 56
+  }
+}
+
+#no_io
+fn valid_page_size(size : Int, reserve : Int) -> Bool {
+  size >= 512 && size <= 65536 && (size & (size - 1)) == 0 && size - reserve >= 480
+}
+
+#no_io
+fn header_page_size(page : Bytes) -> Int {
+  let encoded = page[16].to_int() * 256 + page[17].to_int()
+  if encoded == 1 { 65536 } else { encoded }
+}
+
+#no_io
+fn valid_geometry(page : Bytes, page_size : Int, reserve : Int) -> Bool {
+  let write_version = page[18].to_int()
+  let read_version = page[19].to_int()
+  header_page_size(page) == page_size &&
+  page[20].to_int() == reserve &&
+  write_version >= 1 && write_version <= 2 &&
+  read_version >= 1 && read_version <= 2 &&
+  page[21].to_int() == 64 && page[22].to_int() == 32 && page[23].to_int() == 32
+}
+
+///| Read the untrusted salt and geometry needed to open a codec. Authenticate
+///| the complete Page 1 with decrypt_page before trusting the header.
+#no_io
+pub fn inspect_page1(header : Bytes) -> Result[EncryptedPageHeader, CodecError] {
+  if header.length() < 24 || (header[0].to_int() & 128) == 0 {
+    return Err(InvalidInput)
+  }
+  let reserve = header[20].to_int()
+  let mode = match reserve {
+    48 => Standard
+    56 => IosAligned
+    _ => return Err(InvalidInput)
+  }
+  let page_size = header_page_size(header)
+  if !valid_page_size(page_size, reserve) || !valid_geometry(header, page_size, reserve) {
+    return Err(InvalidInput)
+  }
+  Ok(EncryptedPageHeader::{ page_size, mode, db_salt: header.slice(0, 16) })
+}
+
+#no_io
+fn write_u32_be(bytes : Bytes, at : Int, value : UInt) -> Unit {
+  for i in 0..<4 {
+    bytes[at + i] = ((value >> ((3 - i) * 8).to_uint()) & 255U).to_int().to_byte()
+  }
+}
+
+#no_io
+fn copy_bytes(dst : Bytes, dst_offset : Int, src : Bytes, src_offset : Int, count : Int) -> Unit {
+  for i in 0..<count { dst[dst_offset + i] = src[src_offset + i] }
+}
+
+///| Authenticated with every page and frame, including the reserved flags.
+#no_io
+fn codec_header(mode : PageMode) -> Bytes {
+  let header = Bytes::new(8)
+  let magic = ImmBytes::from_string("PSAE")
+  for i in 0..<4 { header[i] = magic[i] }
+  header[4] = 1.to_byte()
+  header[5] = (if mode is IosAligned { 1 } else { 0 }).to_byte()
+  header
+}
+
+#no_io
+fn aad_prefix(mode : PageMode, page_size : Int, payload_length : Int) -> Bytes {
+  let aad = Bytes::new(13 + payload_length)
+  copy_bytes(aad, 0, codec_header(mode), 0, 8)
+  write_u32_be(aad, 8, page_size.to_uint())
+  aad[12] = mode_reserve(mode).to_byte()
+  aad
+}
+
+#no_io
+fn page_aad(mode : PageMode, page_no : UInt, page : Bytes, geometry : Bool) -> Bytes {
+  let aad = aad_prefix(mode, page.length(), if geometry { 12 } else { 4 })
+  write_u32_be(aad, 13, page_no)
+  if geometry { copy_bytes(aad, 17, page, 16, 8) }
+  aad
+}
+
+#no_io
+fn wal_aad(mode : PageMode, frame_hdr : Bytes, page_size : Int) -> Bytes {
+  let aad = aad_prefix(mode, page_size, 16)
+  copy_bytes(aad, 13, frame_hdr, 0, 16)
+  aad
+}
+
+#no_io
+fn valid_wal_header(frame_hdr : Bytes) -> Bool {
+  frame_hdr.length() == 24 &&
+  (frame_hdr[0].to_int() | frame_hdr[1].to_int() | frame_hdr[2].to_int() | frame_hdr[3].to_int()) != 0
+}
+
+#no_io
+fn seal_payload(key : Bytes, nonce : Bytes, aad : Bytes, page : Bytes, start : Int, reserve : Int) -> Result[Bytes, CodecError] {
+  if nonce.length() != 24 { return Err(InvalidInput) }
+  let usable = page.length() - reserve
+  let payload = page.slice(start, usable)
+  let sealed = crypto::xchacha20_poly1305_seal(key, nonce, aad, payload)
+  wipe(payload)
+  guard sealed is Ok(ct_tag) else { return Err(InvalidInput) }
+  let out = Bytes::new(page.length())
+  copy_bytes(out, start, ct_tag, 0, usable - start)
+  copy_bytes(out, usable, aad, 0, 8)
+  copy_bytes(out, usable + 8, nonce, 0, 24)
+  copy_bytes(out, usable + 32, ct_tag, usable - start, 16)
+  Ok(out)
+}
+
+#no_io
+fn open_payload(key : Bytes, aad : Bytes, page : Bytes, start : Int, reserve : Int) -> Result[Bytes, CodecError] {
+  let usable = page.length() - reserve
+  if !crypto::ct_eq_slices(page, usable, aad, 0, 8) { return Err(AuthenticationFailed) }
+  for i in (usable + 48)..<page.length() {
+    if page[i].to_int() != 0 { return Err(AuthenticationFailed) }
+  }
+  let ct_size = usable - start
+  let ct_tag = Bytes::new(ct_size + 16)
+  copy_bytes(ct_tag, 0, page, start, ct_size)
+  copy_bytes(ct_tag, ct_size, page, usable + 32, 16)
+  let nonce = page.slice(usable + 8, usable + 32)
+  guard crypto::xchacha20_poly1305_open(key, nonce, aad, ct_tag) is Ok(body) else {
+    return Err(AuthenticationFailed)
+  }
+  let out = Bytes::new(page.length())
+  copy_bytes(out, start, body, 0, body.length())
+  wipe(body)
+  Ok(out)
+}
+
+impl PageCodec for PionSqliteAEAD {
+  fn reserved_bytes(self : PionSqliteAEAD) -> Int {
+    mode_reserve(self.mode)
+  }
+
+  fn encrypt_page(self : PionSqliteAEAD, page_no : UInt, plaintext : Bytes, nonce_24 : Bytes) -> Result[Bytes, CodecError] {
+    if self.keys.erased { return Err(KeyErased) }
+    let reserve = self.reserved_bytes()
+    if page_no == 0U || !valid_page_size(plaintext.length(), reserve) { return Err(InvalidInput) }
+    let first = page_no == 1U
+    if first && (!crypto::ct_eq_slices(plaintext, 0, sqlite_magic(), 0, 16) ||
+      !valid_geometry(plaintext, plaintext.length(), reserve)) {
+      return Err(InvalidInput)
+    }
+    let aad = page_aad(self.mode, page_no, plaintext, first)
+    let start = if first { 24 } else { 0 }
+    let out = seal_payload(self.keys.page, nonce_24, aad, plaintext, start, reserve)?
+    if first {
+      copy_bytes(out, 0, self.salt, 0, 16)
+      copy_bytes(out, 16, plaintext, 16, 8)
+    }
+    Ok(out)
+  }
+
+  fn decrypt_page(self : PionSqliteAEAD, page_no : UInt, ciphertext : Bytes) -> Result[Bytes, CodecError] {
+    if self.keys.erased { return Err(KeyErased) }
+    let reserve = self.reserved_bytes()
+    if page_no == 0U || !valid_page_size(ciphertext.length(), reserve) { return Err(AuthenticationFailed) }
+    let first = page_no == 1U
+    if first && (!crypto::ct_eq_slices(ciphertext, 0, self.salt, 0, 16) ||
+      !valid_geometry(ciphertext, ciphertext.length(), reserve)) {
+      return Err(AuthenticationFailed)
+    }
+    let aad = page_aad(self.mode, page_no, ciphertext, first)
+    let start = if first { 24 } else { 0 }
+    let out = open_payload(self.keys.page, aad, ciphertext, start, reserve)?
+    if first {
+      copy_bytes(out, 0, sqlite_magic(), 0, 16)
+      copy_bytes(out, 16, ciphertext, 16, 8)
+    }
+    Ok(out)
+  }
+
+  fn encrypt_wal_frame(self : PionSqliteAEAD, frame_hdr_24 : Bytes, plaintext : Bytes, nonce_24 : Bytes) -> Result[Bytes, CodecError] {
+    if self.keys.erased { return Err(KeyErased) }
+    let reserve = self.reserved_bytes()
+    if !valid_page_size(plaintext.length(), reserve) || !valid_wal_header(frame_hdr_24) { return Err(InvalidInput) }
+    let aad = wal_aad(self.mode, frame_hdr_24, plaintext.length())
+    seal_payload(self.keys.wal, nonce_24, aad, plaintext, 0, reserve)
+  }
+
+  fn decrypt_wal_frame(self : PionSqliteAEAD, frame_hdr_24 : Bytes, ciphertext : Bytes) -> Result[Bytes, CodecError] {
+    if self.keys.erased { return Err(KeyErased) }
+    let reserve = self.reserved_bytes()
+    if !valid_page_size(ciphertext.length(), reserve) || !valid_wal_header(frame_hdr_24) { return Err(AuthenticationFailed) }
+    let aad = wal_aad(self.mode, frame_hdr_24, ciphertext.length())
+    open_payload(self.keys.wal, aad, ciphertext, 0, reserve)
+  }
+}
+
+///| Rollback journal payloads use their own key and authenticate the page number.
+///| The entire usable page, including Page 1's SQLite header, is encrypted.
+#no_io
+pub fn PionSqliteAEAD::encrypt_journal_page(self : PionSqliteAEAD, page_no : UInt, plaintext : Bytes, nonce_24 : Bytes) -> Result[Bytes, CodecError] {
+  if self.keys.erased { return Err(KeyErased) }
+  let reserve = self.reserved_bytes()
+  if page_no == 0U || !valid_page_size(plaintext.length(), reserve) { return Err(InvalidInput) }
+  let aad = page_aad(self.mode, page_no, plaintext, false)
+  seal_payload(self.keys.journal, nonce_24, aad, plaintext, 0, reserve)
+}
+
+#no_io
+pub fn PionSqliteAEAD::decrypt_journal_page(self : PionSqliteAEAD, page_no : UInt, ciphertext : Bytes) -> Result[Bytes, CodecError] {
+  if self.keys.erased { return Err(KeyErased) }
+  let reserve = self.reserved_bytes()
+  if page_no == 0U || !valid_page_size(ciphertext.length(), reserve) { return Err(AuthenticationFailed) }
+  let aad = page_aad(self.mode, page_no, ciphertext, false)
+  open_payload(self.keys.journal, aad, ciphertext, 0, reserve)
+}
