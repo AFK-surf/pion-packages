@@ -303,6 +303,13 @@ provides the local GC roots. Application roster operations never contain share
 heads or expiries. Encrypted peer exchange is limited to 32 addresses per peer
 per 120 seconds, and LAN discovery tags rotate every five minutes.
 
+Hosts use `ShareIdentity::tls_client` and `ShareIdentity::tls_server` with
+`ConnectionEntropy` to negotiate mutual Ed25519 raw public keys on
+`seep/share-1`. Both endpoints check the connected pseudonym and exchange
+capability proofs computed with the TLS exporter before admitting the peer
+to the swarm. A discovered server pseudonym can also be pinned in TLS.
+`ShareCapability::bootstrap_slot` gives the share's independent meet/1 slot.
+
 ## Verification
 
 ```sh
