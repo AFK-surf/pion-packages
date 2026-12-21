@@ -1,0 +1,482 @@
+import "sqlite_sql"
+import "sqlite_storage"
+
+fn StorageCatalog::open_savepoint(self : StorageCatalog, key : SavepointName) -> Result[Unit, sqlite_sql::SqlError] {
+  let txn = self.ensure_txn()?
+  let mark = txn.savepoint()
+  self.savepoints.push(CatalogSavepoint::{ key, mark, objects: self.objects, stmt_fk: self.stmt_fk, deferred_fk: self.deferred_fk, virtual_mark: self.virtual_undo.length() })
+  Ok(())
+}
+
+fn StorageCatalog::find_savepoint(self : StorageCatalog, who : SavepointName) -> Result[Int, sqlite_sql::SqlError] {
+  let mut i = self.savepoints.length() - 1
+  while i >= 0 {
+    match (self.savepoints[i].key, who) {
+      (Named(a), Named(b)) => if sqlite_sql::ascii_eq_ignore_case(a, b) { return Ok(i) }
+      (Statement(a), Statement(b)) => if a == b { return Ok(i) }
+      _ => ()
+    }
+    i = i - 1
+  }
+  Err(sqlite_sql::SqlError::Runtime(match who {
+    Named(name) => "no such savepoint: " + name
+    Statement(_) => "no such statement savepoint"
+  }))
+}
+
+fn StorageCatalog::restore_to(self : StorageCatalog, at : Int, keep : Bool) -> Result[Unit, sqlite_sql::SqlError] {
+  guard self.txn is Some(txn) else { return corrupt() }
+  let saved = self.savepoints[at]
+  storage_result(txn.rollback_to(saved.mark))?
+  if !keep { storage_result(txn.release(saved.mark))? }
+  self.undo_virtual_to(saved.virtual_mark)?
+  self.objects = saved.objects
+  self.stmt_fk = saved.stmt_fk
+  self.deferred_fk = saved.deferred_fk
+  self.savepoints.truncate(if keep { at + 1 } else { at })
+  Ok(())
+}
+
+fn StorageCatalog::release_at(self : StorageCatalog, at : Int) -> Result[Unit, sqlite_sql::SqlError] {
+  guard self.txn is Some(txn) else { return corrupt() }
+  storage_result(txn.release(self.savepoints[at].mark))?
+  self.savepoints.truncate(at)
+  Ok(())
+}
+
+fn StorageCatalog::finish_txn(self : StorageCatalog, commit : Bool) -> Result[Unit, sqlite_sql::SqlError] {
+  let result = self.end_storage_txn(commit)
+  self.explicit_tx = false
+  self.savepoints.truncate(0)
+  self.stmt_fk = 0L
+  self.deferred_fk = 0L
+  result
+}
+
+fn StorageCatalog::allocate_index(self : StorageCatalog, idx : sqlite_sql::IndexMeta) -> Result[Unit, sqlite_sql::SqlError] {
+  let txn = self.ensure_txn()?
+  let (table, root) = self.get_table_entry(idx.table_name)?
+  let index_root = storage_result(txn.allocate_index_btree())?
+  self.scan_rows(table, root, fn(row) {
+    if self.secondary_key(table, idx, row)? is Some((key, terms)) {
+      storage_result(txn.insert_entry(index_root, key, terms))?
+    }
+    Ok(true)
+  })?
+  self.add_object(Index(idx), index_root)
+}
+
+fn StorageCatalog::find_sequence(self : StorageCatalog, table : String) -> Result[Option[(Int64, Int64)], sqlite_sql::SqlError] {
+  if self.find_object("sqlite_sequence") is None { return Ok(None) }
+  let mut row : Option[(Int64, Int64)] = None
+  self.scan_table_each("sqlite_sequence", fn(record) {
+    if record.values[0] is Text(name) && sqlite_sql::ascii_eq_ignore_case(name, table) &&
+    record.rowid is Some(id) {
+      let sequence = match record.values[1] { Integer(n) => n; _ => 0L }
+      row = Some((id, sequence))
+      return Ok(false)
+    }
+    Ok(true)
+  })?
+  Ok(row)
+}
+
+fn StorageCatalog::sequence_update(self : StorageCatalog, table : String, value : Int64) -> Result[Unit, sqlite_sql::SqlError] {
+  let (_, root) = self.get_table_entry("sqlite_sequence")?
+  let prior = self.find_sequence(table)?
+  let id = match prior {
+    Some((id, _)) => id
+    None => self.next_rowid("sqlite_sequence")?
+  }
+  let txn = self.ensure_txn()?
+  storage_result(txn.insert_row(root, id, [
+    encode_text(table, page_encoding(txn.view())), sqlite_storage::SqlValue::Int(value),
+  ], prior is Some(_)))
+}
+
+fn StorageCatalog::header_value(self : StorageCatalog, field : Int) -> Int64 {
+  let pager = self.pager()
+  if pager.page_count() == 0U { return 0L }
+  match storage_result(pager.read_page(1U)) {
+    Ok(page) => u32_at(page, field).to_int().to_int64()
+    Err(error) => { self.error = Some(error); 0L }
+  }
+}
+
+fn StorageCatalog::capture(self : StorageCatalog, result : Result[Unit, sqlite_sql::SqlError]) -> Unit {
+  if result is Err(error) && self.error is None { self.error = Some(error) }
+}
+
+fn StorageCatalog::switch_mode(self : StorageCatalog, mode : String) -> Result[Unit, sqlite_sql::SqlError] {
+  if mode == self.journal_mode { return Ok(()) }
+  let to_wal = mode == "wal"
+  let from_wal = self.writer is Wal(_)
+  if self.in_transaction() || self.txn is Some(_) {
+    if to_wal != from_wal {
+      return Err(sqlite_sql::SqlError::Runtime("cannot change into or out of wal mode from within a transaction"))
+    }
+    return Ok(())
+  }
+  let result = self.change_writer(mode)
+  if result is Err(_) { self.failed = true }
+  result
+}
+
+fn StorageCatalog::change_writer(self : StorageCatalog, mode : String) -> Result[Unit, sqlite_sql::SqlError] {
+  self.close_snapshot()
+  if mode == "wal" {
+    let wal = storage_result(sqlite_storage::WalWriter::open_with_codec(self.storage, self.page_size, self.codec))?
+    self.writer = Wal(wal)
+  } else {
+    if self.writer is Wal(wal) { storage_result(wal.leave())? }
+    let disk = self.storage.writable()
+    let storage = if mode == "memory" { sqlite_storage::memory_journal(disk) } else { disk }
+    self.writer = Rollback(storage_result(sqlite_storage::WritePager::open_with_codec(storage, self.page_size, self.codec))?)
+  }
+  self.journal_mode = mode
+  self.refresh_after_write()
+}
+
+fn StorageCatalog::next_rowid(self : StorageCatalog, name : String) -> Result[Int64, sqlite_sql::SqlError] {
+  let (table, root) = self.get_table_entry(name)?
+  let cursor = storage_result(sqlite_storage::TableCursor::open(self.pager(), root))?
+  let last = storage_result(cursor.last())?
+  let mut max_id = match last { Some(row) => row.rowid; None => 0L }
+  let auto = match table.rowid_alias_col { Some(slot) => table.columns[slot].autoincrement; None => false }
+  if auto {
+    let seq = self.get_sqlite_sequence(name)
+    if seq > max_id { max_id = seq }
+  }
+  if max_id < 9223372036854775807L { return Ok(max_id + 1L) }
+  if !auto {
+    let mut id = 1L
+    let mut row = storage_result(cursor.seek_rowid(id))?
+    while row is Some(value) && id == value.rowid && id < max_id {
+      id = id + 1L
+      row = storage_result(cursor.next())?
+    }
+    if id < max_id { return Ok(id) }
+  }
+  Err(sqlite_sql::SqlError::Runtime("database or disk is full"))
+}
+
+impl sqlite_sql::WriteCatalog for StorageCatalog {
+  fn create_table(self : StorageCatalog, table : sqlite_sql::TableSchema) -> Result[Unit, sqlite_sql::SqlError] {
+    if table.temp { return Err(sqlite_sql::SqlError::Runtime("temporary tables are unsupported")) }
+    let (table, indexes) = table_index_metadata(table)?
+    let txn = self.ensure_txn()?
+    let root = storage_result(if table.without_rowid { txn.allocate_index_btree() } else { txn.allocate_table_btree() })?
+    self.add_object(Table(table, indexes), root)?
+    for idx in indexes {
+      if !(table.without_rowid && idx.origin == "pk") { self.allocate_index(idx)? }
+    }
+    if table.rowid_alias_col is Some(slot) && table.columns[slot].autoincrement && self.find_object("sqlite_sequence") is None {
+      let sequence = sqlite_sql::parse_table_schema("CREATE TABLE sqlite_sequence(name,seq)")?
+      let sequence_root = storage_result(txn.allocate_table_btree())?
+      self.add_object(Table(sequence, []), sequence_root)?
+    }
+    Ok(())
+  }
+
+  fn drop_table(self : StorageCatalog, name : String) -> Result[Unit, sqlite_sql::SqlError] {
+    if self.virtual_extension(name) is Some(instance) { return self.drop_virtual(instance) }
+    let entry = self.require_object(name)?
+    if self.find_sequence(name)? is Some((id, _)) {
+      let (_, root) = self.get_table_entry("sqlite_sequence")?
+      let _ = storage_result(self.ensure_txn()?.delete_row(root, id))?
+    }
+    for child in self.objects {
+      if child.id != entry.id && sqlite_sql::ascii_eq_ignore_case(child.schema.tbl_name, name) { self.remove_object(child)? }
+    }
+    self.remove_object(entry)
+  }
+
+  fn create_index(self : StorageCatalog, index : sqlite_sql::IndexMeta) -> Result[Unit, sqlite_sql::SqlError] {
+    if self.virtual_extension(index.table_name) is Some(_) {
+      return Err(sqlite_sql::SqlError::Runtime("virtual tables may not be indexed"))
+    }
+    self.allocate_index(index)
+  }
+
+  fn drop_index(self : StorageCatalog, name : String) -> Result[Unit, sqlite_sql::SqlError] {
+    self.remove_object(self.require_object(name)?)
+  }
+
+  fn get_index(self : StorageCatalog, name : String) -> Option[sqlite_sql::IndexMeta] {
+    if self.find_object(name) is Some(entry) && entry.object is Index(idx) { Some(idx) } else { None }
+  }
+
+  fn create_view(self : StorageCatalog, view : sqlite_sql::ViewSchema) -> Result[Unit, sqlite_sql::SqlError] {
+    self.add_object(View(view), 0U)
+  }
+
+  fn drop_view(self : StorageCatalog, name : String) -> Result[Unit, sqlite_sql::SqlError] {
+    let entry = self.require_object(name)?
+    for child in self.objects {
+      if child.object is Trigger(_) && sqlite_sql::ascii_eq_ignore_case(child.schema.tbl_name, name) { self.remove_object(child)? }
+    }
+    self.remove_object(entry)
+  }
+
+  fn create_trigger(self : StorageCatalog, trigger : sqlite_sql::TriggerSchema) -> Result[Unit, sqlite_sql::SqlError] {
+    self.add_object(Trigger(trigger), 0U)
+  }
+
+  fn drop_trigger(self : StorageCatalog, name : String) -> Result[Unit, sqlite_sql::SqlError] {
+    guard self.find_trigger(name) is Some(entry) else {
+      return Err(sqlite_sql::SqlError::Bind("no such trigger: " + name))
+    }
+    let result = self.remove_object(entry)
+    // The SQL executor suppresses all DROP TRIGGER errors under IF EXISTS.
+    // Preserve failure to remove a trigger that was found.
+    self.capture(result)
+    result
+  }
+
+  fn list_triggers(self : StorageCatalog, table_name : String) -> Array[sqlite_sql::TriggerSchema] {
+    let triggers : Array[sqlite_sql::TriggerSchema] = []
+    for entry in self.objects {
+      if entry.object is Trigger(trigger) &&
+      sqlite_sql::ascii_eq_ignore_case(trigger.table_name, table_name) { triggers.push(trigger) }
+    }
+    triggers
+  }
+
+  fn list_tables(self : StorageCatalog) -> Array[sqlite_sql::TableSchema] {
+    let tables : Array[sqlite_sql::TableSchema] = []
+    for entry in self.objects { if entry.object is Table(table, _) { tables.push(table) } }
+    for key in self.virtual_tables.keys() {
+      if self.virtual_tables.get(key) is Some(instance) { tables.push(instance.schema) }
+    }
+    tables
+  }
+
+  fn insert_row_raw(self : StorageCatalog, name : String, rowid : Option[Int64], values : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Row, sqlite_sql::SqlError] {
+    if self.virtual_extension(name) is Some(instance) {
+      let id = match rowid { Some(id) => id; None => next_virtual_rowid(instance)? }
+      return self.insert_virtual(instance, id, values)
+    }
+    let (table, root) = self.get_table_entry(name)?
+    let id = if table.without_rowid { None } else {
+      match rowid { Some(_) => rowid; None => Some(self.next_rowid(name)?) }
+    }
+    let row = sqlite_sql::Row::{ rowid: id, values }
+    self.write_row(table, root, row, true)?
+    Ok(row)
+  }
+
+  fn update_row_exact(self : StorageCatalog, name : String, rowid : Option[Int64], values : Array[sqlite_sql::Value], new_id : Option[Int64], new_values : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Row, sqlite_sql::SqlError] {
+    if self.virtual_extension(name) is Some(instance) {
+      guard rowid is Some(old) && new_id is Some(id) else { return corrupt() }
+      return self.update_virtual(instance, old, id, values, new_values)
+    }
+    let (table, root) = self.get_table_entry(name)?
+    let old = sqlite_sql::Row::{ rowid, values }
+    let row = sqlite_sql::Row::{ rowid: new_id, values: new_values }
+    self.write_row(table, root, old, false)?
+    self.write_row(table, root, row, true)?
+    Ok(row)
+  }
+
+  fn delete_row_exact(self : StorageCatalog, name : String, rowid : Option[Int64], values : Array[sqlite_sql::Value]) -> Result[Bool, sqlite_sql::SqlError] {
+    if self.virtual_extension(name) is Some(instance) {
+      guard rowid is Some(id) else { return corrupt() }
+      self.delete_virtual(instance, id, values)?
+      return Ok(true)
+    }
+    let (table, root) = self.get_table_entry(name)?
+    self.write_row(table, root, sqlite_sql::Row::{ rowid, values }, false)?
+    Ok(true)
+  }
+
+  fn in_transaction(self : StorageCatalog) -> Bool {
+    if self.explicit_tx { return true }
+    for mark in self.savepoints { if mark.key is Named(_) { return true } }
+    false
+  }
+
+  fn begin_tx(self : StorageCatalog, _mode : sqlite_sql::TxMode) -> Result[Unit, sqlite_sql::SqlError] {
+    if self.in_transaction() { return Err(sqlite_sql::SqlError::Runtime("cannot start a transaction within a transaction")) }
+    self.explicit_tx = true
+    Ok(())
+  }
+
+  fn commit_tx(self : StorageCatalog) -> Result[Unit, sqlite_sql::SqlError] {
+    if !self.in_transaction() { return Err(sqlite_sql::SqlError::Runtime("cannot commit - no transaction is active")) }
+    self.finish_txn(true)
+  }
+
+  fn rollback_tx(self : StorageCatalog) -> Result[Unit, sqlite_sql::SqlError] {
+    if !self.in_transaction() { return Err(sqlite_sql::SqlError::Runtime("cannot rollback - no transaction is active")) }
+    self.finish_txn(false)
+  }
+
+  fn savepoint(self : StorageCatalog, name : String) -> Result[Unit, sqlite_sql::SqlError] {
+    self.open_savepoint(Named(name))
+  }
+
+  fn would_release_end_tx(self : StorageCatalog, name : String) -> Result[Bool, sqlite_sql::SqlError] {
+    let at = self.find_savepoint(Named(name))?
+    if self.explicit_tx { return Ok(false) }
+    for i in 0..<at { if self.savepoints[i].key is Named(_) { return Ok(false) } }
+    Ok(true)
+  }
+
+  fn release_savepoint(self : StorageCatalog, name : String) -> Result[Unit, sqlite_sql::SqlError] {
+    if self.would_release_end_tx(name)? { self.finish_txn(true) }
+    else { self.release_at(self.find_savepoint(Named(name))?) }
+  }
+
+  fn rollback_to_savepoint(self : StorageCatalog, name : String) -> Result[Unit, sqlite_sql::SqlError] {
+    self.restore_to(self.find_savepoint(Named(name))?, true)
+  }
+
+  fn begin_stmt_savepoint(self : StorageCatalog) -> Result[Int, sqlite_sql::SqlError] {
+    let token = self.next_statement
+    self.next_statement = token + 1
+    self.open_savepoint(Statement(token))?
+    Ok(token)
+  }
+
+  fn commit_stmt_savepoint(self : StorageCatalog, token : Int) -> Result[Unit, sqlite_sql::SqlError] {
+    if self.error is Some(error) { return Err(error) }
+    match self.find_savepoint(Statement(token)) {
+      Ok(at) => self.release_at(at)
+      Err(_) => Ok(())
+    }
+  }
+
+  fn rollback_stmt_savepoint(self : StorageCatalog, token : Int) -> Result[Unit, sqlite_sql::SqlError] {
+    match self.find_savepoint(Statement(token)) {
+      Ok(at) => self.restore_to(at, false)
+      Err(_) => Ok(())
+    }
+  }
+
+  fn next_auto_rowid(self : StorageCatalog, name : String) -> Result[Int64, sqlite_sql::SqlError] {
+    match self.virtual_extension(name) {
+      Some(instance) => next_virtual_rowid(instance)
+      None => self.next_rowid(name)
+    }
+  }
+  fn get_stmt_fk_count(self : StorageCatalog) -> Int64 { self.stmt_fk }
+  fn set_stmt_fk_count(self : StorageCatalog, n : Int64) -> Unit { self.stmt_fk = n }
+  fn add_stmt_fk_count(self : StorageCatalog, delta : Int64) -> Unit { self.stmt_fk = self.stmt_fk + delta }
+  fn get_deferred_fk_count(self : StorageCatalog) -> Int64 { self.deferred_fk }
+  fn set_deferred_fk_count(self : StorageCatalog, n : Int64) -> Unit { self.deferred_fk = n }
+  fn add_deferred_fk_count(self : StorageCatalog, delta : Int64) -> Unit { self.deferred_fk = self.deferred_fk + delta }
+  fn set_last_insert_rowid(self : StorageCatalog, id : Int64) -> Unit { self.last_rowid = id }
+  fn set_changes(self : StorageCatalog, n : Int64) -> Unit { self.changed = n }
+  fn add_total_changes(self : StorageCatalog, delta : Int64) -> Unit { self.changed_total = self.changed_total + delta }
+  fn get_foreign_keys(self : StorageCatalog) -> Bool { self.foreign_keys }
+  fn set_foreign_keys(self : StorageCatalog, on : Bool) -> Unit { self.foreign_keys = on }
+  fn get_recursive_triggers(self : StorageCatalog) -> Bool { self.recursive_triggers }
+  fn set_recursive_triggers(self : StorageCatalog, on : Bool) -> Unit { self.recursive_triggers = on }
+  fn get_user_version(self : StorageCatalog) -> Int64 { self.header_value(60) }
+  fn get_schema_version(self : StorageCatalog) -> Int64 { self.header_value(40) }
+  fn get_application_id(self : StorageCatalog) -> Int64 { self.header_value(68) }
+
+  fn set_user_version(self : StorageCatalog, v : Int64) -> Unit {
+    self.capture(self.set_header(60, v))
+  }
+
+  fn set_schema_version(self : StorageCatalog, v : Int64) -> Unit {
+    self.capture(self.set_header(40, v))
+  }
+
+  fn set_application_id(self : StorageCatalog, v : Int64) -> Unit {
+    self.capture(self.set_header(68, v))
+  }
+
+  fn get_journal_mode(self : StorageCatalog) -> String { self.journal_mode }
+
+  fn set_journal_mode(self : StorageCatalog, mode : String) -> String {
+    let mode = sqlite_sql::ascii_lower_string(mode)
+    if !self.in_memory && (mode == "wal" || mode == "delete" || mode == "truncate" || mode == "persist" || mode == "memory") {
+      self.capture(self.switch_mode(mode))
+    }
+    self.journal_mode
+  }
+
+  fn get_synchronous(self : StorageCatalog) -> Int64 { self.synchronous }
+  fn set_synchronous(self : StorageCatalog, level : Int64) -> Unit {
+    if !self.in_transaction() && level >= 0L && level <= 3L { self.synchronous = level }
+  }
+
+  fn get_sqlite_sequence(self : StorageCatalog, name : String) -> Int64 {
+    match self.find_sequence(name) {
+      Ok(Some((_, seq))) => seq
+      Ok(None) => 0L
+      Err(error) => { self.error = Some(error); 0L }
+    }
+  }
+
+  fn set_sqlite_sequence(self : StorageCatalog, name : String, seq : Int64) -> Unit {
+    self.capture(self.sequence_update(name, seq))
+  }
+
+  fn check_integrity(self : StorageCatalog, quick : Bool) -> Array[String] {
+    match self.verify_trees(quick) {
+      Ok(_) => ["ok"]
+      Err(error) => [error.to_string()]
+    }
+  }
+}
+
+fn StorageCatalog::set_header(self : StorageCatalog, field : Int, value : Int64) -> Result[Unit, sqlite_sql::SqlError] {
+  let txn = self.ensure_txn()?
+  let encoded = if value < -2147483648L || value > 2147483647L { 0U } else { value.to_int().to_uint() }
+  storage_result(match field {
+    40 => txn.set_schema_cookie(encoded)
+    60 => txn.set_user_version(encoded)
+    _ => txn.set_application_id(encoded)
+  })
+}
+
+fn StorageCatalog::verify_trees(self : StorageCatalog, quick : Bool) -> Result[Unit, sqlite_sql::SqlError] {
+  if self.pager().page_count() == 0U { return Ok(()) }
+  let _ = storage_result(sqlite_storage::load_schema(self.pager()))?
+  for entry in self.objects {
+    match entry.object {
+      Table(table, _) => self.scan_rows(table, entry.root, fn(row) {
+        if table.strict {
+          for i, col in table.columns {
+            if col.not_null && row.values[i].is_null() { return corrupt() }
+          }
+        }
+        Ok(true)
+      })?
+      Index(index) => self.verify_secondary_index(index, entry.root, quick)?
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+fn StorageCatalog::verify_secondary_index(self : StorageCatalog, index : sqlite_sql::IndexMeta, root : UInt, quick : Bool) -> Result[Unit, sqlite_sql::SqlError] {
+  let cursor = storage_result(sqlite_storage::IndexCursor::open(self.pager(), root))?
+  let mut current = storage_result(cursor.first())?
+  let mut actual = 0L
+  while current is Some(_) {
+    actual = actual + 1L
+    current = storage_result(cursor.next())?
+  }
+  if quick { return Ok(()) }
+
+  let (table, table_root) = self.get_table_entry(index.table_name)?
+  let mut expected = 0L
+  self.scan_rows(table, table_root, fn(row) {
+    if self.secondary_key(table, index, row)? is Some((key, terms)) {
+      expected = expected + 1L
+      guard storage_result(cursor.seek_key(key, terms))? is Some(record) &&
+      record.length() == key.length() && storage_result(cursor.matches_prefix(record, key, terms))? else {
+        return Err(sqlite_sql::SqlError::Runtime("row missing from index " + index.name))
+      }
+    }
+    Ok(true)
+  })?
+  if actual != expected {
+    return Err(sqlite_sql::SqlError::Runtime("wrong number of entries in index " + index.name))
+  }
+  Ok(())
+}

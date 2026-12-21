@@ -1,0 +1,306 @@
+import "sqlite_sql"
+import "sqlite_storage"
+import "sqlite_verify_core"
+
+fn index_column(name : String, coll : Option[sqlite_verify_core::Collation], desc : Bool) -> sqlite_sql::IndexColumn {
+  sqlite_sql::IndexColumn::{ expr: sqlite_sql::Expr::Column(None, name), collation: coll, desc }
+}
+
+fn bound_columns(table : sqlite_sql::TableSchema) -> Array[sqlite_sql::BoundCol] {
+  let cols : Array[sqlite_sql::BoundCol] = []
+  for column in table.columns {
+    cols.push(sqlite_sql::BoundCol::{
+      table_alias: table.name, col_name: column.name, affinity: column.affinity,
+      collation: column.collation, hidden_unqualified: false,
+    })
+  }
+  cols
+}
+
+fn index_terms(columns : Array[sqlite_sql::IndexColumn], bindings : Array[sqlite_sql::BoundCol]) -> Result[Array[sqlite_storage::IndexTerm], sqlite_sql::SqlError] {
+  let terms : Array[sqlite_storage::IndexTerm] = []
+  for col in columns {
+    let collation = match col.collation {
+      Some(coll) => coll
+      None => match sqlite_sql::expr_collation(col.expr, bindings)? {
+        Some(coll) => coll
+        None => sqlite_verify_core::Collation::Binary
+      }
+    }
+    terms.push(sqlite_storage::IndexTerm::{ collation, descending: col.desc })
+  }
+  Ok(terms)
+}
+
+fn column_slot(table : sqlite_sql::TableSchema, name : String) -> Result[Int, sqlite_sql::SqlError] {
+  match table.find_column(name) { Some(pos) => Ok(pos); None => corrupt() }
+}
+
+fn table_slots(table : sqlite_sql::TableSchema) -> Result[Array[Int], sqlite_sql::SqlError] {
+  let slots : Array[Int] = []
+  let primary : Map[Int, Bool] = Map::new()
+  if table.without_rowid {
+    for name in table.primary_key_columns {
+      let pos = column_slot(table, name)?
+      slots.push(pos)
+      primary.set(pos, true)
+    }
+  }
+  for i in 0..<table.columns.length() { if primary.get(i) is None { slots.push(i) } }
+  Ok(slots)
+}
+
+fn StorageCatalog::decode_row(self : StorageCatalog, table : sqlite_sql::TableSchema, rowid : Option[Int64], stored : Array[sqlite_storage::SqlValue]) -> Result[sqlite_sql::Row, sqlite_sql::SqlError] {
+  let slots = table_slots(table)?
+  if stored.length() > slots.length() { return corrupt() }
+  let values : Array[sqlite_sql::Value] = []
+  for _ in table.columns { values.push(sqlite_sql::Value::Null) }
+  for i, slot in slots {
+    let col = table.columns[slot]
+    let value = if i < stored.length() { from_storage(stored[i]) }
+    else {
+      match col.default_expr {
+        Some(expr) => sqlite_sql::eval_expr_ctx(self, expr, [], sqlite_sql::EvalRow::empty(), None, sqlite_sql::QueryParams::empty(), sqlite_sql::EvalCtx::empty().with_ext(self.ext_hooks()))?
+        None => sqlite_sql::Value::Null
+      }
+    }
+    values[slot] = if col.affinity is AffReal { sqlite_sql::apply_affinity(value, col.affinity) } else { value }
+  }
+  if table.rowid_alias_col is Some(slot) && rowid is Some(id) { values[slot] = sqlite_sql::Value::Integer(id) }
+  Ok(sqlite_sql::Row::{ rowid, values })
+}
+
+fn encode_row(table : sqlite_sql::TableSchema, values : Array[sqlite_sql::Value], enc : sqlite_verify_core::TextEnc) -> Result[Array[sqlite_storage::SqlValue], sqlite_sql::SqlError] {
+  if values.length() != table.columns.length() { return corrupt() }
+  let result : Array[sqlite_storage::SqlValue] = []
+  for slot in table_slots(table)? {
+    if table.rowid_alias_col is Some(alias) && alias == slot { result.push(sqlite_storage::SqlValue::Null) }
+    else { result.push(to_storage(values[slot], enc)) }
+  }
+  Ok(result)
+}
+
+fn StorageCatalog::scan_rows(self : StorageCatalog, table : sqlite_sql::TableSchema, root : UInt, visit : (sqlite_sql::Row) -> Result[Bool, sqlite_sql::SqlError]) -> Result[Unit, sqlite_sql::SqlError] {
+  let pager = self.pager()
+  if table.without_rowid {
+    let cursor = storage_result(sqlite_storage::IndexCursor::open(pager, root))?
+    let mut current = storage_result(cursor.first())?
+    while current is Some(values) {
+      if !visit(self.decode_row(table, None, values)?)? { break }
+      current = storage_result(cursor.next())?
+    }
+  } else {
+    let cursor = storage_result(sqlite_storage::TableCursor::open(pager, root))?
+    let mut current = storage_result(cursor.first())?
+    while current is Some(row) {
+      if !visit(self.decode_row(table, Some(row.rowid), row.values)?)? { break }
+      current = storage_result(cursor.next())?
+    }
+  }
+  Ok(())
+}
+
+fn StorageCatalog::read_rowid(self : StorageCatalog, table : sqlite_sql::TableSchema, root : UInt, id : Int64) -> Result[Option[sqlite_sql::Row], sqlite_sql::SqlError] {
+  if table.without_rowid { return Ok(None) }
+  let cursor = storage_result(sqlite_storage::TableCursor::open(self.pager(), root))?
+  match storage_result(cursor.seek_rowid(id))? {
+    Some(row) => if row.rowid == id { Ok(Some(self.decode_row(table, Some(id), row.values)?)) } else { Ok(None) }
+    None => Ok(None)
+  }
+}
+
+fn StorageCatalog::get_table_entry(self : StorageCatalog, name : String) -> Result[(sqlite_sql::TableSchema, UInt), sqlite_sql::SqlError] {
+  if self.find_object(name) is Some(entry) && entry.object is Table(table, _) { return Ok((table, entry.root)) }
+  Err(sqlite_sql::SqlError::Bind("no such table: " + name))
+}
+
+/// Secondary keys end in the rowid, or in the primary terms missing from
+/// a WITHOUT ROWID secondary key.
+fn StorageCatalog::secondary_columns(self : StorageCatalog, table : sqlite_sql::TableSchema, index : sqlite_sql::IndexMeta) -> Result[(Array[sqlite_sql::IndexColumn], Array[Int]), sqlite_sql::SqlError] {
+  let columns : Array[sqlite_sql::IndexColumn] = []
+  for col in index.columns { columns.push(col) }
+  let pk_slots : Array[Int] = []
+  if !table.without_rowid { return Ok((columns, pk_slots)) }
+  let binding = bound_columns(table)
+  let indexed = index_terms(index.columns, binding)?
+  let primary = self.primary_columns(table)?
+  let terms = index_terms(primary, binding)?
+  for i, pk in primary {
+    guard pk.expr is Column(_, name) else { return corrupt() }
+    let mut slot = -1
+    for j, col in index.columns {
+      if col.expr is Column(_, candidate) && sqlite_sql::ascii_eq_ignore_case(name, candidate) &&
+      same_collation(terms[i].collation, indexed[j].collation) { slot = j; break }
+    }
+    if slot < 0 {
+      slot = columns.length()
+      // CREATE TABLE converts the existing UNIQUE indexes in place. Their
+      // added key columns keep the default ascending direction. CREATE INDEX
+      // runs after conversion and uses the primary key direction.
+      let desc = index.origin != "u" && pk.desc
+      columns.push(sqlite_sql::IndexColumn::{ ..pk, desc })
+    }
+    pk_slots.push(slot)
+  }
+  Ok((columns, pk_slots))
+}
+
+fn StorageCatalog::secondary_key(self : StorageCatalog, table : sqlite_sql::TableSchema, index : sqlite_sql::IndexMeta, row : sqlite_sql::Row) -> Result[Option[(Array[sqlite_storage::SqlValue], Array[sqlite_storage::IndexTerm])], sqlite_sql::SqlError] {
+  let binding = bound_columns(table)
+  let input = sqlite_sql::EvalRow::{ values: row.values, table_rowids: [(table.name, !table.without_rowid, row.rowid)] }
+  let params = sqlite_sql::QueryParams::empty()
+  let ctx = sqlite_sql::EvalCtx::empty().with_ext(self.ext_hooks())
+  if index.where_clause is Some(where) {
+    if !sqlite_sql::eval_predicate(self, where, binding, input, None, params, ctx)? { return Ok(None) }
+  }
+  let (columns, _) = self.secondary_columns(table, index)?
+  let terms = index_terms(columns, binding)?
+  let enc = page_encoding(self.pager())
+  let values : Array[sqlite_storage::SqlValue] = []
+  for col in columns { values.push(to_storage(sqlite_sql::eval_expr_ctx(self, col.expr, binding, input, None, params, ctx)?, enc)) }
+  if !table.without_rowid {
+    guard row.rowid is Some(id) else { return corrupt() }
+    values.push(sqlite_storage::SqlValue::Int(id))
+    terms.push(sqlite_storage::IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false })
+  }
+  Ok(Some((values, terms)))
+}
+
+fn StorageCatalog::seek_rows(self : StorageCatalog, index : sqlite_sql::IndexMeta, root : UInt, key : Array[sqlite_sql::Value], visit : (sqlite_sql::Row) -> Result[Bool, sqlite_sql::SqlError]) -> Result[Unit, sqlite_sql::SqlError] {
+  let (table, table_root) = self.get_table_entry(index.table_name)?
+  let pager = self.pager()
+  let enc = page_encoding(pager)
+  if key.length() > index.columns.length() { return corrupt() }
+  let (columns, pk_slots) = self.secondary_columns(table, index)?
+  let binding = bound_columns(table)
+  let terms = index_terms(columns, binding)?
+  let keys : Array[sqlite_storage::SqlValue] = []
+  let prefix : Array[sqlite_storage::IndexTerm] = []
+  for i, value in key {
+    keys.push(to_storage(value, enc))
+    prefix.push(terms[i])
+  }
+  let cursor = storage_result(sqlite_storage::IndexCursor::open(pager, root))?
+  let mut current = storage_result(cursor.seek_key(keys, prefix))?
+  while current is Some(record) && storage_result(cursor.matches_prefix(record, keys, prefix))? {
+    let row = if !table.without_rowid {
+      guard record.length() > 0 && record[record.length() - 1] is Int(id) else { return corrupt() }
+      guard self.read_rowid(table, table_root, id)? is Some(row) else { return corrupt() }
+      row
+    } else if root == table_root {
+      self.decode_row(table, None, record)?
+    } else {
+      let pk : Array[sqlite_storage::SqlValue] = []
+      for slot in pk_slots {
+        if slot >= record.length() { return corrupt() }
+        pk.push(record[slot])
+      }
+      let primary = storage_result(sqlite_storage::IndexCursor::open(pager, table_root))?
+      let pk_terms = index_terms(self.primary_columns(table)?, binding)?
+      guard storage_result(primary.seek_key(pk, pk_terms))? is Some(values) &&
+      storage_result(primary.matches_prefix(values, pk, pk_terms))? else { return corrupt() }
+      self.decode_row(table, None, values)?
+    }
+    if !visit(row)? { break }
+    current = storage_result(cursor.next())?
+  }
+  Ok(())
+}
+
+fn StorageCatalog::write_row(self : StorageCatalog, table : sqlite_sql::TableSchema, root : UInt, row : sqlite_sql::Row, insert : Bool) -> Result[Unit, sqlite_sql::SqlError] {
+  let txn = self.ensure_txn()?
+  for entry in self.objects {
+    if entry.object is Index(index) && sqlite_sql::ascii_eq_ignore_case(index.table_name, table.name) {
+      if self.secondary_key(table, index, row)? is Some((values, terms)) {
+        if insert { storage_result(txn.insert_entry(entry.root, values, terms))? }
+        else if !storage_result(txn.delete_entry(entry.root, values, terms))? { return corrupt() }
+      }
+    }
+  }
+  if table.without_rowid {
+    let values = encode_row(table, row.values, page_encoding(txn.view()))?
+    let terms = index_terms(self.primary_columns(table)?, bound_columns(table))?
+    for _ in terms.length()..<values.length() {
+      terms.push(sqlite_storage::IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false })
+    }
+    if insert { storage_result(txn.insert_entry(root, values, terms))? }
+    else if !storage_result(txn.delete_entry(root, values, terms))? { return corrupt() }
+  } else {
+    guard row.rowid is Some(id) else { return corrupt() }
+    if insert {
+      storage_result(txn.insert_row(root, id, encode_row(table, row.values, page_encoding(txn.view()))?, false))?
+    } else if !storage_result(txn.delete_row(root, id))? { return corrupt() }
+  }
+  Ok(())
+}
+
+impl sqlite_sql::ReadCatalog for StorageCatalog {
+  fn get_table(self : StorageCatalog, name : String) -> Option[sqlite_sql::TableSchema] {
+    if self.virtual_extension(name) is Some(instance) { return Some(instance.schema) }
+    if self.find_object(name) is Some(entry) && entry.object is Table(table, _) { Some(table) } else { None }
+  }
+
+  fn scan_table(self : StorageCatalog, name : String) -> Result[Array[sqlite_sql::Row], sqlite_sql::SqlError] {
+    let rows : Array[sqlite_sql::Row] = []
+    self.scan_table_each(name, fn(row) { rows.push(row); Ok(true) })?
+    Ok(rows)
+  }
+
+  fn scan_table_each(self : StorageCatalog, name : String, visit : (sqlite_sql::Row) -> Result[Bool, sqlite_sql::SqlError]) -> Result[Unit, sqlite_sql::SqlError] {
+    if self.virtual_extension(name) is Some(instance) { return scan_virtual(instance, visit) }
+    let (table, root) = self.get_table_entry(name)?
+    self.scan_rows(table, root, visit)
+  }
+
+  fn get_row_by_rowid(self : StorageCatalog, name : String, rowid : Int64) -> Result[Option[sqlite_sql::Row], sqlite_sql::SqlError] {
+    if self.virtual_extension(name) is Some(instance) { return read_virtual_row(instance, rowid) }
+    let (table, root) = self.get_table_entry(name)?
+    self.read_rowid(table, root, rowid)
+  }
+
+  fn list_indexes(self : StorageCatalog, table_name : String) -> Array[sqlite_sql::IndexMeta] {
+    let indexes : Array[sqlite_sql::IndexMeta] = []
+    for entry in self.objects {
+      if entry.object is Index(idx) && sqlite_sql::ascii_eq_ignore_case(idx.table_name, table_name) { indexes.push(idx) }
+    }
+    if self.find_object(table_name) is Some(entry) && entry.object is Table(table, auto) && table.without_rowid {
+      for idx in auto { if idx.origin == "pk" { indexes.push(idx) } }
+    }
+    indexes
+  }
+
+  fn seek_index(self : StorageCatalog, index_name : String, key : Array[sqlite_sql::Value], visit : (sqlite_sql::Row) -> Result[Bool, sqlite_sql::SqlError]) -> Result[Unit, sqlite_sql::SqlError] {
+    if self.find_object(index_name) is Some(entry) && entry.object is Index(index) {
+      return self.seek_rows(index, entry.root, key, visit)
+    }
+    for entry in self.objects {
+      if entry.object is Table(table, auto) && table.without_rowid {
+        for idx in auto {
+          if idx.origin == "pk" && sqlite_sql::ascii_eq_ignore_case(idx.name, index_name) {
+            return self.seek_rows(idx, entry.root, key, visit)
+          }
+        }
+      }
+    }
+    Err(sqlite_sql::SqlError::Bind("no such index: " + index_name))
+  }
+
+  fn get_view(self : StorageCatalog, name : String) -> Option[sqlite_sql::ViewSchema] {
+    if self.find_object(name) is Some(entry) && entry.object is View(view) { Some(view) } else { None }
+  }
+
+  fn list_schema_objects(self : StorageCatalog) -> Array[sqlite_sql::SchemaObject] {
+    let out : Array[sqlite_sql::SchemaObject] = []
+    for object in self.objects { out.push(object.schema) }
+    for definition in self.disk_virtual_tables { out.push(definition) }
+    out
+  }
+
+  fn get_last_insert_rowid(self : StorageCatalog) -> Int64 { self.last_rowid }
+  fn get_changes(self : StorageCatalog) -> Int64 { self.changed }
+  fn get_total_changes(self : StorageCatalog) -> Int64 { self.changed_total }
+}
+
+fn same_collation(a : sqlite_verify_core::Collation, b : sqlite_verify_core::Collation) -> Bool {
+  match (a, b) { (Binary, Binary) | (NoCase, NoCase) | (RTrim, RTrim) => true; _ => false }
+}

@@ -1,0 +1,308 @@
+import "sqlite_sql"
+import "utf16"
+
+enum StepState {
+  Ready
+  Running(sqlite_sql::ExecResult, Int)
+  Exhausted
+  Failed(SqliteError)
+  Finalized
+}
+
+pub struct Stmt {
+  priv db : Db
+  priv ast : sqlite_sql::Stmt
+  priv original : sqlite_sql::Stmt
+  priv binds : Array[sqlite_sql::Value]
+  priv mut names : Array[String]
+  priv mut state : StepState
+}
+
+fn max_bind(a : Int, b : Int) -> Int { if a > b { a } else { b } }
+
+// The SQL front end indexes anonymous and explicitly numbered parameters.
+// Rewrite named parameters into that same numbering before parsing.
+fn number_parameters(sql : String) -> Result[(String, Int), SqliteError] {
+  let tokens = sql_result(sqlite_sql::tokenize(sql))?
+  let mut count = 0
+  let mut current = 0
+  let mapping : Map[String, Int] = Map::new()
+  let rewritten = StringBuilder::new()
+  for token in tokens {
+    let slot = match token.kind {
+      TokParamAnon => count + 1
+      TokParamIndexed(id) => id
+      TokParamNamed(name) => {
+        match mapping.get(name) {
+          Some(id) => id
+          None => {
+            mapping.set(name, count + 1)
+            count + 1
+          }
+        }
+      }
+      _ => continue
+    }
+    if slot < 1 || slot > 32766 {
+      return Err(sqlite_error(SQLITE_RANGE, "parameter index out of range"))
+    }
+    count = max_bind(count, slot)
+    rewritten.write_string(sqlite_sql::slice_string(sql, current, token.pos))
+    rewritten.write_string("?" + slot.to_string())
+    current = token.end_pos
+  }
+  rewritten.write_string(sqlite_sql::slice_string(sql, current, sql.length()))
+  Ok((rewritten.to_string(), count))
+}
+
+fn table_projection(db : Db, name : String) -> Array[String] {
+  if sqlite_sql::ascii_eq_ignore_case(name, "sqlite_schema") || sqlite_sql::ascii_eq_ignore_case(name, "sqlite_master") {
+    return ["type", "name", "tbl_name", "rootpage", "sql"]
+  }
+  let columns : Array[String] = []
+  if db.catalog.get_table(name) is Some(table) {
+    for col in table.columns { columns.push(col.name) }
+  } else if db.catalog.get_view(name) is Some(view) { return view.columns }
+  columns
+}
+
+fn list_sources(db : Db, from : sqlite_sql::TableRef, sources : Array[(String, Array[String])]) -> Unit {
+  match from {
+    RefTable(_, name, alias) => sources.push((match alias { Some(a) => a; None => name }, table_projection(db, name)))
+    RefSubquery(select, alias) => sources.push((match alias { Some(a) => a; None => "" }, select_columns(db, select)))
+    RefTableValued(name, _, alias) => {
+      let columns = db.catalog.table_valued_columns(name)
+      sources.push((match alias { Some(a) => a; None => name }, columns))
+    }
+    RefJoin(left, _, right, _) => { list_sources(db, left, sources); list_sources(db, right, sources) }
+  }
+}
+
+fn projection(items : Array[sqlite_sql::SelectItem], sources : Array[(String, Array[String])]) -> Array[String] {
+  let result : Array[String] = []
+  for item in items {
+    match item {
+      Star => { for source in sources { let (_, names) = source; for name in names { result.push(name) } } }
+      TableStar(table) => {
+        for source in sources {
+          let (alias, names) = source
+          if sqlite_sql::ascii_eq_ignore_case(alias, table) { for name in names { result.push(name) } }
+        }
+      }
+      Expr(expr, alias, sql) => result.push(match alias {
+        Some(name) => name
+        None => match expr { Column(_, name) => name; _ => sql }
+      })
+    }
+  }
+  result
+}
+
+fn select_columns(db : Db, select : sqlite_sql::SelectStmt) -> Array[String] {
+  let sources : Array[(String, Array[String])] = []
+  if select.from is Some(from) { list_sources(db, from, sources) }
+  projection(select.columns, sources)
+}
+
+fn prepare_columns(db : Db, ast : sqlite_sql::Stmt) -> Array[String] {
+  match ast {
+    Select(select) => select_columns(db, select)
+    Insert(stmt) => projection(stmt.returning, [(stmt.table_name, table_projection(db, stmt.table_name))])
+    Update(stmt) => projection(stmt.returning, [(stmt.table_name, table_projection(db, stmt.table_name))])
+    Delete(stmt) => projection(stmt.returning, [(stmt.table_name, table_projection(db, stmt.table_name))])
+    Pragma(name, arg) => pragma_columns(sqlite_sql::ascii_lower_string(name), arg)
+    _ => []
+  }
+}
+
+fn pragma_columns(name : String, arg : Option[sqlite_sql::PragmaArg]) -> Array[String] {
+  match name {
+    "table_info" => ["cid", "name", "type", "notnull", "dflt_value", "pk"]
+    "table_xinfo" => ["cid", "name", "type", "notnull", "dflt_value", "pk", "hidden"]
+    "wal_checkpoint" => ["busy", "log", "checkpointed"]
+    "index_list" => ["seq", "name", "unique", "origin", "partial"]
+    "index_info" => ["seqno", "cid", "name"]
+    "index_xinfo" => ["seqno", "cid", "name", "desc", "coll", "key"]
+    "foreign_key_list" => ["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"]
+    "foreign_key_check" => ["table", "rowid", "parent", "fkid"]
+    "database_list" => ["seq", "name", "file"]
+    "table_list" => ["schema", "name", "type", "ncol", "wr", "strict"]
+    "journal_mode" | "busy_timeout" | "wal_autocheckpoint" | "integrity_check" | "quick_check" => [name]
+    _ => if arg is None { [name] } else { [] }
+  }
+}
+
+pub fn Db::prepare(self : Db, sql : String) -> Result[Stmt, SqliteError] {
+  self.require_open()?
+  let original = sql_result(sqlite_sql::parse_stmt(sql))?
+  let (normalized, count) = number_parameters(sql)?
+  let ast = sql_result(sqlite_sql::parse_stmt(normalized))?
+  if ast is Select(select) {
+    let bound = sql_result(self.catalog.bind_extension_select(select))?
+    sql_result(sqlite_sql::validate_select_ctx(self.catalog, bound, [], [], [], self.catalog.ext_hooks()))?
+  }
+  let bindings : Array[sqlite_sql::Value] = []
+  for _ in 0..<count { bindings.push(sqlite_sql::Value::Null) }
+  Ok(Stmt::{ db: self, ast, original, binds: bindings, names: prepare_columns(self, original), state: Ready })
+}
+
+fn Stmt::available(self : Stmt) -> Result[Unit, SqliteError] {
+  self.db.require_open()?
+  if self.state is Finalized { return Err(sqlite_error(SQLITE_MISUSE, "statement is finalized")) }
+  Ok(())
+}
+
+pub fn Stmt::bind_parameter_count(self : Stmt) -> Result[Int, SqliteError] {
+  self.available()?
+  Ok(self.binds.length())
+}
+
+fn Stmt::bind(self : Stmt, index : Int, value : sqlite_sql::Value) -> Result[Unit, SqliteError] {
+  self.available()?
+  if !(self.state is Ready) { return Err(sqlite_error(SQLITE_MISUSE, "reset the statement before binding")) }
+  if index < 1 || index > self.binds.length() { return Err(sqlite_error(SQLITE_RANGE, "parameter index out of range")) }
+  self.binds[index - 1] = value
+  Ok(())
+}
+
+pub fn Stmt::bind_null(self : Stmt, index : Int) -> Result[Unit, SqliteError] {
+  self.bind(index, sqlite_sql::Value::Null)
+}
+
+pub fn Stmt::bind_int64(self : Stmt, index : Int, value : Int64) -> Result[Unit, SqliteError] {
+  self.bind(index, sqlite_sql::Value::Integer(value))
+}
+
+pub fn Stmt::bind_double(self : Stmt, index : Int, value : Double) -> Result[Unit, SqliteError] {
+  self.bind(index, sqlite_sql::Value::from_double(value))
+}
+
+pub fn Stmt::bind_text(self : Stmt, index : Int, value : String) -> Result[Unit, SqliteError] {
+  self.bind(index, sqlite_sql::Value::Text(value))
+}
+
+pub fn Stmt::bind_text_bytes(self : Stmt, index : Int, bytes : Bytes) -> Result[Unit, SqliteError] {
+  self.bind_text(index, sqlite_sql::bytes_to_string_lossy(bytes.to_imm()))
+}
+
+pub fn Stmt::bind_blob(self : Stmt, index : Int, bytes : Bytes) -> Result[Unit, SqliteError] {
+  self.bind(index, sqlite_sql::Value::Blob(bytes.to_imm()))
+}
+
+pub fn Stmt::clear_bindings(self : Stmt) -> Result[Unit, SqliteError] {
+  self.available()?
+  for index in 0..<self.binds.length() { self.binds[index] = sqlite_sql::Value::Null }
+  Ok(())
+}
+
+pub fn Stmt::reset(self : Stmt) -> Result[Unit, SqliteError] {
+  self.available()?
+  let previous = self.state
+  self.state = Ready
+  if previous is Failed(error) { Err(error) } else { Ok(()) }
+}
+
+pub fn Stmt::finalize(self : Stmt) -> Result[Unit, SqliteError] {
+  let previous = self.state
+  self.state = Finalized
+  if previous is Failed(error) { Err(error) } else { Ok(()) }
+}
+
+fn Stmt::advance(self : Stmt, result : sqlite_sql::ExecResult, index : Int) -> Result[StepResult, SqliteError] {
+  if index < result.rows.length() {
+    self.state = Running(result, index)
+    Ok(Row)
+  } else {
+    self.state = Exhausted
+    Ok(Done)
+  }
+}
+
+pub fn Stmt::step(self : Stmt) -> Result[StepResult, SqliteError] {
+  self.available()?
+  match self.state {
+    Ready | Exhausted | Failed(_) => {
+      let params = sqlite_sql::QueryParams::from_positional(self.binds)
+      match self.db.run(self.ast, params) {
+        Err(error) => { self.state = Failed(error); Err(error) }
+        Ok(result) => {
+          let current_names = prepare_columns(self.db, self.original)
+          // Keep original SQL labels for expressions normalized during
+          // parameter numbering. Recompute star labels from the live schema.
+          self.names = if current_names.length() == result.columns.length() { current_names } else { result.columns }
+          self.advance(result, 0)
+        }
+      }
+    }
+    Running(result, pos) => self.advance(result, pos + 1)
+    Finalized => Err(sqlite_error(SQLITE_MISUSE, "statement is finalized"))
+  }
+}
+
+pub fn Stmt::column_count(self : Stmt) -> Result[Int, SqliteError] {
+  self.available()?
+  Ok(self.names.length())
+}
+
+pub fn Stmt::column_name(self : Stmt, index : Int) -> Result[String, SqliteError] {
+  self.available()?
+  if index < 0 || index >= self.names.length() { return Err(sqlite_error(SQLITE_RANGE, "column index out of range")) }
+  Ok(self.names[index])
+}
+
+fn Stmt::value(self : Stmt, index : Int) -> Result[sqlite_sql::Value, SqliteError] {
+  self.available()?
+  guard self.state is Running(result, pos) else { return Err(sqlite_error(SQLITE_MISUSE, "statement has no active row")) }
+  let row = result.rows[pos]
+  if index < 0 || index >= row.length() { return Err(sqlite_error(SQLITE_RANGE, "column index out of range")) }
+  Ok(row[index])
+}
+
+pub fn Stmt::column_type(self : Stmt, index : Int) -> Result[ColumnType, SqliteError] {
+  Ok(match self.value(index)? {
+    Null => ColumnType::Null
+    Integer(_) => ColumnType::Integer
+    Real(_) => ColumnType::Float
+    Text(_) => ColumnType::Text
+    Blob(_) => ColumnType::Blob
+  })
+}
+
+fn as_text(value : sqlite_sql::Value) -> String {
+  if value.is_null() { "" } else { sqlite_sql::value_to_text(value) }
+}
+
+fn as_integer(value : sqlite_sql::Value) -> Int64 {
+  match value {
+    Integer(n) => n
+    Real(n) => sqlite_sql::double_to_i64_saturating(n)
+    _ => sqlite_sql::parse_prefix_int(as_text(value))
+  }
+}
+
+pub fn Stmt::column_int64(self : Stmt, index : Int) -> Result[Int64, SqliteError] {
+  Ok(as_integer(self.value(index)?))
+}
+
+pub fn Stmt::column_double(self : Stmt, index : Int) -> Result[Double, SqliteError] {
+  Ok(match self.value(index)? {
+    Integer(n) => n.to_double()
+    Real(n) => n
+    value => sqlite_sql::parse_prefix_real(as_text(value))
+  })
+}
+
+pub fn Stmt::column_text_bytes(self : Stmt, index : Int) -> Result[Bytes, SqliteError] {
+  match self.value(index)? {
+    Blob(bytes) => Ok(mutable_bytes(bytes))
+    value => Ok(mutable_bytes(ImmBytes::from_string(as_text(value))))
+  }
+}
+
+pub fn Stmt::column_text(self : Stmt, index : Int) -> Result[String, SqliteError] {
+  Ok(utf16::decode_utf8_lossy(self.column_text_bytes(index)?))
+}
+
+pub fn Stmt::column_blob(self : Stmt, index : Int) -> Result[Bytes, SqliteError] {
+  self.column_text_bytes(index)
+}
