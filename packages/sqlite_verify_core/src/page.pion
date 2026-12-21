@@ -1,0 +1,264 @@
+fn write_be16(mut bytes : Bytes, offset : Int, value : Int) -> Unit {
+  bytes[offset] = (value >> 8).to_byte()
+  bytes[offset + 1] = value.to_byte()
+}
+
+fn pending_byte_page(page_size : Int) -> UInt {
+  (1073741824 / page_size).to_uint() + 1U
+}
+
+///| Allocate after the current end, omitting the page that contains byte 1 GiB.
+pub fn page_alloc(page_size : Int, last_page : UInt) -> Result[UInt, SqliteError] {
+  if !page_size_valid(page_size) || last_page >= 4294967294U { return Err(Corrupt) }
+  let next = last_page + 1U
+  let pending = pending_byte_page(page_size)
+  Ok(if next == pending { next + 1U } else { next })
+}
+
+pub val struct PageLayout {
+  header : Int
+  usable : Int
+}
+
+fn mark_extent(mut occupied : Bytes, start : Int, width : Int) -> Bool {
+  if start < 0 || start > occupied.length() || width > occupied.length() - start { return false }
+  for i in start..<(start + width) {
+    if occupied[i].to_int() != 0 { return false }
+    occupied[i] = 1.to_byte()
+  }
+  true
+}
+
+enum FreeSpaceEdit {
+  LowerTop
+  ShrinkBlock(Int, Int)
+  UnlinkBlock(Int, Int, Int)
+}
+
+val struct InsertPlan {
+  pointers : Int
+  count : Int
+  top : Int
+  target : Int
+  edit : FreeSpaceEdit
+}
+
+fn find_freeblock(page : Bytes, width : Int, fragments : Int, usable : Int, occupied : Bytes, top : Int, first : Int, head_link : Int) -> Option[(Int, FreeSpaceEdit)] {
+  let mut block = first
+  let mut link = head_link
+  while block != 0 {
+    let following = read_be16(page, block)
+    let block_width = read_be16(page, block + 2)
+    let remainder = block_width - width
+    if remainder >= 4 {
+      return Some((block + remainder, ShrinkBlock(block, remainder)))
+    }
+    if remainder >= 0 && fragments + remainder <= 60 {
+      let mut tail = block + block_width
+      while tail < usable && occupied[tail - top].to_int() == 0 { tail = tail + 1 }
+      if remainder == 0 || remainder + tail - block - block_width <= 3 {
+        return Some((block, UnlinkBlock(link, following, fragments + remainder)))
+      }
+    }
+    link = block
+    block = following
+  }
+  None
+}
+
+fn validate_page_space(page : Bytes, lengths : Array[Int], header : Int, usable : Int, pointers : Int, count : Int, top : Int, fragments : Int) -> Option[Bytes] {
+  let mut occupied = Bytes::new(usable - top)
+  let mut first_cell = usable
+  for i in 0..<count {
+    let start = read_be16(page, pointers + 2 * i)
+    let width = lengths[i]
+    if width < 4 || !mark_extent(mut occupied, start - top, width) { return None }
+    if start < first_cell { first_cell = start }
+  }
+  let mut block = read_be16(page, header + 1)
+  if block != 0 && first_cell >= block { return None }
+  while block != 0 {
+    if block < top || block > usable - 4 { return None }
+    let following = read_be16(page, block)
+    let width = read_be16(page, block + 2)
+    if width < 4 || (following != 0 && following < block + width + 4) ||
+    !mark_extent(mut occupied, block - top, width) {
+      return None
+    }
+    block = following
+  }
+  let mut run = 0
+  let mut zeroes = 0
+  for i in 0..<occupied.length() {
+    if occupied[i].to_int() == 0 {
+      run = run + 1
+      zeroes = zeroes + 1
+      if run > 3 { return None }
+    } else {
+      run = 0
+    }
+  }
+  if zeroes != fragments { return None }
+  Some(occupied)
+}
+
+fn btree_header_size(kind : Int) -> Int {
+  match kind {
+    13 | 10 => 8
+    5 | 2 => 12
+    _ => 0
+  }
+}
+
+fn plan_insert(page : Bytes, layout : PageLayout, lengths : Array[Int], slot : Int, width : Int) -> Result[InsertPlan, SqliteError] {
+  let header = layout.header
+  let usable = layout.usable
+  if (header != 0 && header != 100) || usable < 480 || usable > 65536 || usable > page.length() {
+    return Err(Corrupt)
+  }
+  let header_size = btree_header_size(page[header].to_int())
+  if header_size == 0 { return Err(Corrupt) }
+  let pointers = header + header_size
+  let count = read_be16(page, header + 3)
+  let pointer_end = pointers + 2 * count
+  let encoded_top = read_be16(page, header + 5)
+  let top = if encoded_top == 0 { 65536 } else { encoded_top }
+  let fragments = page[header + 7].to_int()
+  if count != lengths.length() || slot < 0 || slot > count || top > usable || pointer_end > top ||
+  fragments > 60 || width < 4 {
+    return Err(Corrupt)
+  }
+  guard validate_page_space(page, lengths, header, usable, pointers, count, top, fragments) is Some(occupied) else {
+    return Err(Corrupt)
+  }
+  let gap = top - pointer_end
+  if gap < 2 { return Err(NoSpace) }
+  if width <= gap - 2 {
+    let target = top - width
+    return Ok(InsertPlan::{ pointers, count, top: target, target, edit: LowerTop })
+  }
+  let link = header + 1
+  let first = read_be16(page, link)
+  match find_freeblock(page, width, fragments, usable, occupied, top, first, link) {
+    Some((target, edit)) => Ok(InsertPlan::{ pointers, count, top, target, edit })
+    None => Err(NoSpace)
+  }
+}
+
+// Validate the allocation against the usable region before any page writes.
+fn insert_plan_fits(plan : InsertPlan, usable : Int, width : Int) -> Bool {
+  if usable > 65536 || width < 4 || width > usable ||
+  plan.count < 0 || plan.count >= 32768 || plan.pointers < 0 || plan.pointers > usable {
+    return false
+  }
+  plan.pointers + 2 * (plan.count + 1) <= plan.top &&
+  plan.top <= plan.target && plan.target <= usable - width
+}
+
+fn apply_insert(mut page : Bytes, header : Int, plan : InsertPlan, slot : Int, cell : Bytes) -> Unit {
+  match plan.edit {
+    LowerTop => ()
+    ShrinkBlock(block, remainder) => write_be16(mut page, block + 2, remainder)
+    UnlinkBlock(link, following, fragments) => {
+      write_be16(mut page, link, following)
+      page[header + 7] = fragments.to_byte()
+    }
+  }
+  let pointers = plan.pointers
+  let count = plan.count
+  let target = plan.target
+  let mut i = count
+  while i > slot {
+    let old = read_be16(page, pointers + 2 * (i - 1))
+    write_be16(mut page, pointers + 2 * i, old)
+    i = i - 1
+  }
+  for j in 0..<cell.length() { page[target + j] = cell[j] }
+  write_be16(mut page, pointers + 2 * slot, target)
+  write_be16(mut page, header + 5, plan.top)
+  write_be16(mut page, header + 3, count + 1)
+}
+
+///| Inserts an already encoded cell into a b-tree page. The caller supplies
+///| the sizes of the existing cells in pointer order, decoded for the page type.
+///| Supports both the contiguous gap and first-fit freeblock allocation.
+pub fn insert_cell(mut page : Bytes, layout : PageLayout, lengths : Array[Int], slot : Int, cell : Bytes) -> Result[Unit, SqliteError] {
+  let width = cell.length()
+  match plan_insert(page, layout, lengths, slot, width) {
+    Err(error) => Err(error)
+    Ok(plan) => {
+      if !insert_plan_fits(plan, layout.usable, width) { return Err(Corrupt) }
+      apply_insert(mut page, layout.header, plan, slot, cell)
+      Ok(())
+    }
+  }
+}
+
+fn packed_cell_offset(index : Int) -> Int { 2 + 64 * index }
+
+// Move a suffix cell from the left to the front of the right sibling.
+fn move_right(left : Bytes, left_count : Int, mut right : Bytes, right_count : Int) -> Unit {
+  let mut pos = packed_cell_offset(right_count) - 1
+  while pos >= 2 {
+    right[pos + 64] = right[pos]
+    pos = pos - 1
+  }
+  let start = packed_cell_offset(left_count - 1)
+  for i in 0..<64 { right[2 + i] = left[start + i] }
+}
+
+// Move the first cell from right to the back of left, then close the gap.
+fn move_left(mut left : Bytes, left_count : Int, mut right : Bytes, right_count : Int, mut scratch : Bytes) -> Unit {
+  for i in 0..<64 { scratch[i] = right[2 + i] }
+  let stop = packed_cell_offset(right_count - 1)
+  for pos in 2..<stop { right[pos] = right[pos + 64] }
+  let dest = packed_cell_offset(left_count)
+  for i in 0..<64 { left[dest + i] = scratch[i] }
+}
+
+///| Ownership and extraction prototype over three fixed-capacity packed pages.
+///| Each sibling begins with a 16-bit count followed by 64-byte cells in key
+///| order. The first byte of each cell is its key. The caller supplies a parent
+///| with two writable divider bytes and a scratch buffer of at least one cell.
+pub fn balance_siblings(mut parent : Bytes, mut first : Bytes, mut second : Bytes, mut third : Bytes, mut scratch : Bytes) -> Result[Unit, SqliteError] {
+  let size = first.length()
+  if size < 66 || size > 65536 || second.length() != size || third.length() != size ||
+  parent.length() < 2 || scratch.length() < 64 {
+    return Err(Corrupt)
+  }
+  let capacity = (size - 2) / 64
+  let mut a = read_be16(first, 0)
+  let mut b = read_be16(second, 0)
+  let mut c = read_be16(third, 0)
+  let total = a + b + c
+  if a > capacity || b > capacity || c > capacity || total < 3 { return Err(Corrupt) }
+  let left_target = (total + 2) / 3
+  let right_target = total / 3
+  while a != left_target || c != right_target {
+    if a > left_target && b < capacity {
+      move_right(first, a, mut second, b)
+      a = a - 1
+      b = b + 1
+    } else if c > right_target && b < capacity {
+      move_left(mut second, b, mut third, c, mut scratch)
+      b = b + 1
+      c = c - 1
+    } else if a < left_target && b > 0 {
+      move_left(mut first, a, mut second, b, mut scratch)
+      a = a + 1
+      b = b - 1
+    } else if c < right_target && b > 0 {
+      move_right(second, b, mut third, c)
+      b = b - 1
+      c = c + 1
+    } else {
+      return Err(Corrupt)
+    }
+  }
+  write_be16(mut first, 0, a)
+  write_be16(mut second, 0, b)
+  write_be16(mut third, 0, c)
+  parent[0] = first[packed_cell_offset(a - 1)]
+  parent[1] = second[packed_cell_offset(b - 1)]
+  Ok(())
+}
