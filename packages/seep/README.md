@@ -43,8 +43,12 @@ measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95 for 32 B to
   invitations, roster signatures and per-recipient envelopes.
 - **Keys** — `SignedRoster::open_epoch` returns `EpochKeys`. A read-write member holds
   `K_rw`; everyone derives `K_read` from it. Give the engine the opened keys and
-  replace them with `SeepEvent::RosterChanged`. Seal writable cloud credentials
-  under `EpochKeys::rw_secret`, which a reader cannot compute.
+  replace them with `SeepEvent::RosterChanged`. Persist the ID from
+  `SeepEngine::keys_epoch_id` with the keys and restore it using `new_with_epoch`.
+  If the roster knows a newer epoch, the engine pulls roster records over a
+  control stream. After persisting the matching KeyShare and checkpoint, it
+  can synchronize data on the next connection. Seal writable cloud credentials
+  with `BlindKeys::seal_write_credential`, which uses `EpochKeys::rw_secret`.
 - **Blob and object storage** — supply the verified manifest, durable chunk bits,
   and reads requested by the engine. Carry out `BlindEffect` operations through
   the four-method `BlindStore` interface.
@@ -92,7 +96,7 @@ handshake is a few kilobytes).
   (`op_id = BLAKE3-derive_key("seep/3 roster op", domain || body)`). Kinds:
   `0 Genesis` (founder card, first-epoch envelope, `confirm32`; its id is the founder
   grant and the first epoch), `1 Admit(invite, role, card, Welcome envelope)` (the
-  device is active at once, no rotation), `2 Revoke(target_fp, target_grant)`,
+  device is active at once, no rotation), `2 Revoke(target_fp, target_grant[, checkpoint])`,
   `3 Leave`, `4 EpochAdvance(count u16, role bitmap, envelopes sorted by fp,
   confirm32)` (recipients are exactly the alive members of the anchored view, both
   roles), `5 Promote(target_fp, target_grant, K_rw envelope)` and
@@ -136,9 +140,10 @@ handshake is a few kilobytes).
     `missing_keyshare_targets`. Concurrent leaves keep the smallest leave op id.
     Concurrent epochs over the same members that a pin cannot follow merge: the side
     whose latest epoch has the larger id sets `needs_epoch_for_blind_write`. Before
-    any rotation the host calls `reassert_targets` and signs a `Revoke` for each
-    tenure it returns (an exclusion only the local pin enforces);
-    `sign_epoch_advance` refuses until none remains. Concurrent admissions of one
+    any rotation the host calls `reassert_targets` and uses `sign_reassert` for
+    the returned tenures. A reassertion can cite a checkpoint that kept the
+    base tenure but cut its promotion, so it excludes only the promotion.
+    `sign_epoch_advance` refuses while any exclusion needs reassertion. Concurrent admissions of one
     invitation, fingerprint or actor settle in op id order. Cards are decoded and
     signatures verified once, when an operation is ingested.
   - **Keys.** Every rotation samples `K_rw`; `K_read = BLAKE3-derive_key(
@@ -185,8 +190,9 @@ handshake is a few kilobytes).
   into its commitment and the six-digit code. The invitation id binds domain,
   group, issuer tenure and ticket. After confirmation a read-write issuer signs an
   `Admit` with the role it chooses and streams the roster as a paged Welcome
-  (`WelcomeStart`, at most 64 pages of at most 1 MiB / 64 records, `WelcomeEnd`
-  digest). No key travels in clear: the applicant opens its key from its `Admit`
+  (`WelcomeStart` binds the target tip and epoch, then `RosterPage` carries
+  canonical signed operations starting with Genesis). No key travels in clear:
+  the applicant opens its key from its `Admit`
   envelope and checks `confirm32`.
 - **Synchronization.** A 16-byte keyed summary (BLAKE3 under `K_read`) covers
   ordered live-entry commitments, the complete causal context (including holes),
@@ -199,10 +205,11 @@ handshake is a few kilobytes).
   continuation bit. A reassembled message is capped at 16 MiB. Rosters never travel
   whole: `Want 7` (target tip, cursor, known heads) and `Data 8` (target, start,
   next, more, operations) page the canonical topological diff in pages of at most
-  1 MiB and 64 operations; only the operations of a page are encoded. A device that
-  is no longer a member may still connect over a `HistoricalRosterOnly` stream: no
-  data frames, a bounded number of pages, and only the history up to the epoch
-  that removed it.
+  1 MiB and 64 operations. Pairing and sync share the same cursor and progress
+  checks, with cumulative limits of 32 MiB and 8,192 operations per transfer.
+  A control stream for a removed member carries only the history through its
+  removal. A control stream for a current member waiting for keys carries
+  its roster diff, including any signed KeyShare.
 - **Blobs.** Values through 16 KiB can be inline. Blob manifests use BLAKE3 and
   256 KiB logical chunks, including the empty manifest. Stream pieces can
   resume within a chunk. Peers offer a chunk only after verification and durable
@@ -239,14 +246,17 @@ handshake is a few kilobytes).
 passive store; only active read-write members sign segments, and a reader's
 segment is refused. Blob manifests and packs are authenticated by `K_read` only,
 which every reader also holds; writer signatures on manifests are part of the
-next storage revision. Within each authenticated storage generation prefix, the host uses paths `r/<op_tag>`, `w/<wtag>/<gen>/<seq>`,
-and `b/<2hex>/<blob_tag>/{m,pack/<index>}`. Generations and segment numbers
+next storage revision. Within each authenticated storage generation prefix,
+the host uses `r/<op_tag>`, `w/<wtag>/<gen>/<seq>`, `c/<wtag>/<seq>`,
+`c/credentials/<slot_tag>`, and `b/<2hex>/<blob_tag>/{m,pack/<index>}`.
+Generations and segment numbers
 use zero-padded decimal. List a generation directory one level at a time in
 name order, and create immutable names with exclusive semantics. Publish an epoch change
 in the preceding epoch namespace so offline members can authenticate it and open
-their own new epoch envelope: `BlindKeys::seal_handoff` writes every signed
-operation after the old epoch up to the new one (never a key in clear), and
-`SignedRoster::apply_handoff` verifies one hop at a time.
+their own new epoch envelope. `BlindKeys::seal_handoff` returns one object per
+operation to create in the preceding namespace. `BlindKeys::catch_up` lists
+those objects through `BlindStore`, verifies the signed graph and opens each
+new epoch before following its prefix.
 
 A writer uploads content before publishing a reference. Supply one pack at a
 time when requested by the replica. ChaCha20-Poly1305 sealing keeps at most one
@@ -268,7 +278,30 @@ sweep eligibility requires an observed live-to-dead transition in verified,
 durable remote state. Unknown listed objects remain protected. A missing
 object referenced by a live state triggers a repair request. Whole-namespace
 retirement requires a durable checkpoint in the next namespace and an Ed25519
-approval from every active read-write member.
+approval from every active read-write member. Retirement keeps the roster
+handoff objects discoverable in the preceding namespace.
+
+## Sharing
+
+The transport-independent `seep/share-1` protocol uses one frame format for
+main-group and guest peers. The host classifies peers after authenticating their
+per-share Ed25519 pseudonyms. The 97-byte capability contains a version byte,
+32-byte share ID, 32-byte bearer secret, and the publisher's 32-byte public key.
+Share writers keep the matching signing seed in their protected credentials.
+Each 157-byte `ShareHead` contains `SSH1`, flags, version, soft expiry in Unix
+milliseconds, share ID, table size, BLAKE3 table digest and Ed25519 signature.
+Integers are big-endian. Flag bit 0 indicates an expiry, and bit 1 is reserved.
+The highest `(version, head digest)` wins. The table gives the length and all
+256 KiB block digests for each object, sorted by object digest.
+
+`ShareSwarm` reserves incoming guest data before requesting it, with an 8 MiB
+pool and four blocks per guest. The host releases a reservation after storing or
+discarding the verified block. Corruption disconnects and blacklists the sending
+pseudonym. An incoming guest block on a main-group peer must match the host's
+authenticated application root and block hash. The current unexpired head
+provides the local GC roots. Application roster operations never contain share
+heads or expiries. Encrypted peer exchange is limited to 32 addresses per peer
+per 120 seconds, and LAN discovery tags rotate every five minutes.
 
 ## Verification
 

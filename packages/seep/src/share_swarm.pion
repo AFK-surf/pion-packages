@@ -1,0 +1,345 @@
+import "crypto"
+import "dstate_sync"
+
+pub let share_guest_pool_bytes : Int = 8 * 1048576
+pub let share_guest_block_window : Int = 4
+let share_block_header_bytes : Int = 37
+let share_cancelled_window : Int = 64
+
+pub struct ShareBlockRef {
+  digest : Bytes
+  index : Int
+}
+
+pub enum ShareFrame {
+  Request(ShareBlockRef)
+  Block(ShareBlockRef, Bytes)
+  PeerExchange(Bytes)
+}
+
+fn encode_share_ref(out : Writer, block : ShareBlockRef) -> Result[Unit, SeepError] {
+  if block.index < 0 { return Err(SeepError::InvalidFrame) }
+  encode_fixed(out, block.digest, 32)?
+  out.i32(block.index)
+  Ok(())
+}
+
+fn decode_share_ref(reader : Reader) -> Result[ShareBlockRef, SeepError] {
+  let digest = reader.take(32)?
+  let index = reader.i32()?
+  if index < 0 { return Err(SeepError::InvalidFrame) }
+  Ok(ShareBlockRef::{digest, index})
+}
+
+pub fn ShareFrame::encode(self : ShareFrame) -> Result[Bytes, SeepError] {
+  let writer = Writer::new(share_block_header_bytes + share_block_bytes)
+  match self {
+    Request(block) => {
+      writer.byte(1)
+      encode_share_ref(writer, block)?
+    }
+    Block(block, bytes) => {
+      if bytes.length() == 0 || bytes.length() > share_block_bytes { return Err(SeepError::InvalidFrame) }
+      writer.byte(2)
+      encode_share_ref(writer, block)?
+      writer.raw(bytes)
+    }
+    PeerExchange(bytes) => {
+      if !share_pex_size_ok(bytes.length()) { return Err(SeepError::InvalidFrame) }
+      writer.byte(3)
+      writer.raw(bytes)
+    }
+  }
+  writer.finish()
+}
+
+pub fn ShareFrame::decode(wire : Bytes) -> Result[ShareFrame, SeepError] {
+  if wire.length() > share_block_header_bytes + share_block_bytes { return Err(SeepError::Limit) }
+  let reader = Reader::new(wire)
+  match reader.byte()? {
+    1 => {
+      let block = decode_share_ref(reader)?
+      reader.end()?
+      Ok(ShareFrame::Request(block))
+    }
+    2 => {
+      let block = decode_share_ref(reader)?
+      if reader.remaining() == 0 { return Err(SeepError::InvalidFrame) }
+      Ok(ShareFrame::Block(block, reader.take(reader.remaining())?))
+    }
+    3 => {
+      if !share_pex_size_ok(reader.remaining()) { return Err(SeepError::InvalidFrame) }
+      Ok(ShareFrame::PeerExchange(reader.take(reader.remaining())?))
+    }
+    _ => Err(SeepError::InvalidFrame)
+  }
+}
+
+#derive(Eq)
+pub enum SharePeerRole {
+  Main
+  Guest
+}
+
+pub enum ShareEffect {
+  ///| Read and send the indicated locally available block to the calling peer.
+  ServeBlock(ShareBlockRef)
+  ///| The host may store this verified block, then release its reservation.
+  VerifiedBlock(ShareBlockRef, Bytes)
+  ///| A verified reply to a reservation cancelled by a head update.
+  IgnoredBlock
+  DiscoveredPeers(Array[SharePexEntry])
+  ///| Close the peer's transport and discard any unfinished blocks from it.
+  Disconnect
+}
+
+struct ShareReservation {
+  block : ShareBlockRef
+  hash : Bytes
+  size : Int
+  mut delivered : Bool
+}
+
+struct SharePeer {
+  role : SharePeerRole
+  pending : Map[String, ShareReservation]
+  cancelled : Array[Option[(String, ShareReservation)]]
+  mut cancel_slot : Int
+  mut guest_bytes : Int
+  mut sent_pex_at : Option[Int64]
+  mut received_pex_at : Option[Int64]
+}
+
+pub struct ShareSwarm {
+  priv capability : ShareCapability
+  priv identity : ShareIdentity
+  priv role : SharePeerRole
+  priv business_root : Option[(Bytes, Int64, Int, Bytes) -> Bool]
+  priv mut head : ShareHead
+  priv mut table : ShareTable
+  priv peers : Map[String, SharePeer]
+  priv blocked : Map[String, Bool]
+  priv mut guest_bytes : Int
+}
+
+///| The main host's business-root callback verifies the object, length, block
+///| index and hash against its authenticated local application state. A main
+///| host with no callback cannot download blocks from guests.
+pub fn ShareSwarm::new(
+  capability : ShareCapability, identity : ShareIdentity, role : SharePeerRole, head : ShareHead, table : ShareTable,
+  unix_ms : Int64, business_root : Option[(Bytes, Int64, Int, Bytes) -> Bool] = None,
+) -> Result[ShareSwarm, SeepError] {
+  let verified = ShareHead::decode(capability, head.wire, table)?
+  if !verified.active_at(unix_ms) || identity.share != capability.derive("identity scope", Bytes::new(0), 32) {
+    return Err(SeepError::Authentication)
+  }
+  Ok(ShareSwarm::{capability, identity, role, business_root, head: verified, table, peers: Map::new(), blocked: Map::new(), guest_bytes: 0})
+}
+
+pub fn ShareSwarm::head(self : ShareSwarm) -> ShareHead { self.head }
+
+pub fn ShareSwarm::install_head(
+  self : ShareSwarm, candidate : ShareHead, table : ShareTable, unix_ms : Int64,
+) -> Result[Bool, SeepError] {
+  let verified = ShareHead::decode(self.capability, candidate.wire, table)?
+  if unix_ms < 0L { return Err(SeepError::InvalidFrame) }
+  if !verified.supersedes(self.head) { return Ok(false) }
+  self.head = verified
+  self.table = table
+  for key in self.peers.keys() {
+    guard self.peers.get(key) is Some(peer) else { continue }
+    let obsolete : Array[String] = []
+    for pending in peer.pending.keys() {
+      guard peer.pending.get(pending) is Some(reservation) && !reservation.delivered else { continue }
+      if verified.active_at(unix_ms) && self.manifest(reservation.block) is Ok(manifest) &&
+      manifest.chunks[reservation.block.index] == reservation.hash && share_block_length(manifest, reservation.block.index) == reservation.size {
+        continue
+      }
+      obsolete.push(pending)
+    }
+    for pending in obsolete {
+      guard peer.pending.get(pending) is Some(reservation) else { continue }
+      self.release(peer, pending, reservation)
+      peer.remember_cancelled(pending, reservation)
+    }
+  }
+  Ok(true)
+}
+
+///| The live local GC roots are solely those committed by the active head.
+pub fn ShareSwarm::pinned_roots(self : ShareSwarm, unix_ms : Int64) -> Array[Bytes] {
+  let roots : Array[Bytes] = []
+  if self.head.active_at(unix_ms) {
+    for root in self.table.roots { roots.push(owned(root)) }
+  }
+  roots
+}
+
+///| Register a pseudonym and role established by the host's authenticated
+///| transport. Repeated registration cannot reset an active peer's quota.
+pub fn ShareSwarm::attach_peer(
+  self : ShareSwarm, public_key : Bytes, role : SharePeerRole, unix_ms : Int64,
+) -> Result[Unit, SeepError] {
+  if !self.head.active_at(unix_ms) || public_key.length() != 32 || zero_tail(public_key, 0) ||
+  public_key == self.identity.key || self.is_blacklisted(public_key) { return Err(SeepError::Authentication) }
+  let peer = hex(public_key)
+  if self.peers.get(peer).is_some() { return Err(SeepError::State) }
+  self.peers.set(peer, SharePeer::{role, pending: Map::new(), cancelled: [], cancel_slot: 0, guest_bytes: 0,
+    sent_pex_at: None, received_pex_at: None})
+  Ok(())
+}
+
+pub fn ShareSwarm::close_peer(self : ShareSwarm, public_key : Bytes) -> Unit {
+  let key = hex(public_key)
+  if self.peers.get(key) is Some(peer) {
+    self.guest_bytes = self.guest_bytes - peer.guest_bytes
+    self.peers.remove(key)
+  }
+}
+
+pub fn ShareSwarm::is_blacklisted(self : ShareSwarm, public_key : Bytes) -> Bool {
+  self.blocked.get(hex(public_key)).is_some()
+}
+
+pub fn ShareSwarm::guest_bytes_in_flight(self : ShareSwarm) -> Int { self.guest_bytes }
+
+fn ShareSwarm::peer_at(self : ShareSwarm, public_key : Bytes, unix_ms : Int64) -> Result[SharePeer, SeepError] {
+  guard self.head.active_at(unix_ms) && self.peers.get(hex(public_key)) is Some(peer) else {
+    return Err(SeepError::Authentication)
+  }
+  Ok(peer)
+}
+
+fn ShareSwarm::manifest(self : ShareSwarm, block : ShareBlockRef) -> Result[dstate_sync::BlobManifest, SeepError] {
+  guard block.digest.length() == 32 && self.table.entries.get(hex(block.digest)) is Some(manifest) &&
+  block.index >= 0 && block.index < manifest.chunks.length() else { return Err(SeepError::InvalidFrame) }
+  Ok(manifest)
+}
+
+fn ShareSwarm::business_allows(self : ShareSwarm, peer : SharePeer, manifest : dstate_sync::BlobManifest, index : Int) -> Bool {
+  if !(self.role is Main && peer.role is Guest) { return true }
+  guard self.business_root is Some(verify) else { return false }
+  verify(owned(manifest.digest), manifest.total_bytes, index, owned(manifest.chunks[index]))
+}
+
+fn ShareBlockRef::key(self : ShareBlockRef) -> String { hex(self.digest) + "/" + self.index.to_string() }
+
+fn share_block_length(manifest : dstate_sync::BlobManifest, index : Int) -> Int {
+  if index + 1 < manifest.chunks.length() {
+    share_block_bytes
+  } else {
+    (manifest.total_bytes - index.to_int64() * share_block_bytes.to_int64()).to_int()
+  }
+}
+
+fn SharePeer::remember_cancelled(self : SharePeer, key : String, reservation : ShareReservation) -> Unit {
+  if self.cancelled.length() < share_cancelled_window {
+    self.cancelled.push(Some((key, reservation)))
+  } else {
+    self.cancelled[self.cancel_slot] = Some((key, reservation))
+    self.cancel_slot = (self.cancel_slot + 1) % share_cancelled_window
+  }
+}
+
+fn SharePeer::cancelled_reply(self : SharePeer, key : String, data : Bytes) -> Bool {
+  for i, entry in self.cancelled {
+    guard entry is Some((cancelled_key, reservation)) && cancelled_key == key && reservation.size == data.length() else { continue }
+    if reservation.hash != crypto::blake3(data) { return false }
+    self.cancelled[i] = None
+    return true
+  }
+  false
+}
+
+///| Reserve the incoming block before asking the peer to send it.
+pub fn ShareSwarm::request_block(
+  self : ShareSwarm, public_key : Bytes, block : ShareBlockRef, unix_ms : Int64,
+) -> Result[Bytes, SeepError] {
+  let peer = self.peer_at(public_key, unix_ms)?
+  let manifest = self.manifest(block)?
+  if !self.business_allows(peer, manifest, block.index) { return Err(SeepError::Authentication) }
+  let key = block.key()
+  if peer.pending.get(key).is_some() { return Err(SeepError::State) }
+  let size = share_block_length(manifest, block.index)
+  if peer.role is Guest && (peer.pending.length() >= share_guest_block_window || size > share_guest_pool_bytes - self.guest_bytes) {
+    return Err(SeepError::Limit)
+  }
+  let frame = ShareFrame::Request(block).encode()?
+  let reference = ShareBlockRef::{digest: owned(block.digest), index: block.index}
+  peer.pending.set(key, ShareReservation::{block: reference, hash: manifest.chunks[block.index], size, delivered: false})
+  if peer.role is Guest {
+    self.guest_bytes = self.guest_bytes + size
+    peer.guest_bytes = peer.guest_bytes + size
+  }
+  Ok(frame)
+}
+
+///| Return a block to a peer after the host receives a ServeBlock effect.
+pub fn ShareSwarm::send_block(
+  self : ShareSwarm, public_key : Bytes, block : ShareBlockRef, data : Bytes, unix_ms : Int64,
+) -> Result[Bytes, SeepError] {
+  let _ = self.peer_at(public_key, unix_ms)?
+  if self.manifest(block)?.verify_chunk(block.index, data).is_err() { return Err(SeepError::Authentication) }
+  ShareFrame::Block(block, data).encode()
+}
+
+fn ShareSwarm::release(self : ShareSwarm, peer : SharePeer, key : String, reservation : ShareReservation) -> Unit {
+  peer.pending.remove(key)
+  if peer.role is Guest {
+    self.guest_bytes = self.guest_bytes - reservation.size
+    peer.guest_bytes = peer.guest_bytes - reservation.size
+  }
+}
+
+///| Release the quota after the host has stored or discarded a verified block.
+pub fn ShareSwarm::complete_block(self : ShareSwarm, public_key : Bytes, block : ShareBlockRef) -> Result[Unit, SeepError] {
+  let key = block.key()
+  guard self.peers.get(hex(public_key)) is Some(peer) && peer.pending.get(key) is Some(reservation) &&
+  reservation.delivered else { return Err(SeepError::State) }
+  self.release(peer, key, reservation)
+  Ok(())
+}
+
+fn ShareSwarm::ban(self : ShareSwarm, public_key : Bytes) -> ShareEffect {
+  self.close_peer(public_key)
+  self.blocked.set(hex(public_key), true)
+  ShareEffect::Disconnect
+}
+
+pub fn ShareSwarm::receive(self : ShareSwarm, public_key : Bytes, wire : Bytes, unix_ms : Int64) -> Result[ShareEffect, SeepError] {
+  let peer = self.peer_at(public_key, unix_ms)?
+  let frame = match ShareFrame::decode(wire) {
+    Ok(frame) => frame
+    Err(err) => {
+      if wire.length() > 0 && wire[0].to_int() == 2 { return Ok(self.ban(public_key)) }
+      return Err(err)
+    }
+  }
+  match frame {
+    Request(block) => {
+      let _ = self.manifest(block)?
+      Ok(ShareEffect::ServeBlock(block))
+    }
+    Block(block, data) => {
+      let key = block.key()
+      guard peer.pending.get(key) is Some(reservation) && !reservation.delivered &&
+      reservation.size == data.length() && reservation.hash == crypto::blake3(data) else {
+        if peer.cancelled_reply(key, data) { return Ok(ShareEffect::IgnoredBlock) }
+        return Ok(self.ban(public_key))
+      }
+      let manifest = self.manifest(block)?
+      if !self.business_allows(peer, manifest, block.index) {
+        self.release(peer, key, reservation)
+        return Err(SeepError::Authentication)
+      }
+      reservation.delivered = true
+      Ok(ShareEffect::VerifiedBlock(block, data))
+    }
+    PeerExchange(bytes) => {
+      if !share_pex_due(peer.received_pex_at, unix_ms) { return Err(SeepError::Limit) }
+      let entries = self.capability.open_share_pex(public_key, bytes)?
+      peer.received_pex_at = Some(unix_ms)
+      Ok(ShareEffect::DiscoveredPeers(entries))
+    }
+  }
+}

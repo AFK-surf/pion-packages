@@ -82,7 +82,8 @@ struct PeerConnection {
   ///| `HistoricalRosterOnly`: the peer (or this device) is not a current reader, so the
   ///| stream carries only roster paging and never data frames.
   mut control : Bool
-  mut served_pages : Int
+  mut served_roster_ops : Int
+  mut served_roster_bytes : Int
   mut offer : Option[StateOffer]
   mut last_sent_offer : Option[Bytes]
   mut attempted_delta : Option[Bytes]
@@ -96,11 +97,8 @@ struct PeerConnection {
 
 struct RosterPull {
   id : Int
-  mut target : Bytes
   known : Array[Bytes]
-  mut next : Int64
-  mut ops : Array[Bytes]
-  mut bytes : Int
+  pages : RosterPages
 }
 
 struct StoredBlob {
@@ -144,8 +142,8 @@ enum StagedWork {
 enum PendingValue {
   Store(dstate_sync::SyncStore)
   StorePart(dstate_sync::SyncStore)
-  ///| The new roster and the epoch key opened (and pinned) before persisting.
-  Roster(SignedRoster, Option[EpochKeys])
+  ///| The new roster, held keys and their epoch, and current delivery readiness.
+  Roster(SignedRoster, EpochKeys, Bytes, Bool)
   VerifiedChunk(ChunkRequest)
   PartialChunk
 }
@@ -162,6 +160,7 @@ pub struct SeepEngine {
   priv mut roster : SignedRoster
   priv mut keys : EpochKeys
   priv mut epoch_id : Bytes
+  priv mut keys_ready : Bool
   priv mut store : dstate_sync::SyncStore
   priv mut summary_cache : Option[Bytes]
   priv connections : Map[Int, PeerConnection]
@@ -183,12 +182,38 @@ pub fn SeepEngine::new(
   keys : EpochKeys,
   store : dstate_sync::SyncStore,
 ) -> Result[SeepEngine, SeepError] {
-  guard keys.read.length() == 32 && roster.domain.id == domain.id &&
-  roster.history_card(identity.card.fingerprint).is_some() else {
+  let current = roster.view().epoch_node
+  if roster.check_confirm(current, keys).is_ok() {
+    return SeepEngine::new_with_epoch(domain, identity, roster, roster.nodes[current].id, keys, store)
+  }
+  // Older callers persist the roster and keys separately. Identify a stale
+  // key by its confirmation rather than treating it as the roster winner.
+  let mut i = roster.nodes.length()
+  while i > 0 {
+    i = i - 1
+    let node = roster.nodes[i]
+    if i != current && node.epoch_id.length() == 32 && roster.check_confirm(i, keys).is_ok() {
+      return SeepEngine::new_with_epoch(domain, identity, roster, node.epoch_id, keys, store)
+    }
+  }
+  Err(SeepError::Authentication)
+}
+
+///| Restore keys with their persisted epoch ID. Recover newer keys from the
+///| durable roster when possible, otherwise keep the connection roster-only.
+///| Persist `roster`, `epoch_keys`, and `keys_epoch_id` together after restoration.
+pub fn SeepEngine::new_with_epoch(
+  domain : AppDomain, identity : DeviceIdentity, roster : SignedRoster, keys_epoch_id : Bytes,
+  keys : EpochKeys, store : dstate_sync::SyncStore,
+) -> Result[SeepEngine, SeepError] {
+  guard roster.domain.id == domain.id && roster.history_card(identity.card.fingerprint).is_some() &&
+  roster.epoch_node_of(keys_epoch_id) is Some(epoch) && roster.check_confirm(epoch, keys).is_ok() else {
     return Err(SeepError::Authentication)
   }
+  let restored = roster.copy()
+  let (held, held_epoch, ready, _) = restored.check_key_delivery(identity, keys_epoch_id, keys)?
   Ok(SeepEngine::{
-    domain, identity, roster: roster.copy(), keys, epoch_id: roster.epoch_id(), store: store.clone(), summary_cache: None,
+    domain, identity, roster: restored, keys: held, epoch_id: held_epoch, keys_ready: ready, store: store.clone(), summary_cache: None,
     connections: Map::new(), winners: Map::new(), blobs: Map::new(), leases: Map::new(),
     buffers: Map::new(), reads: Map::new(), queued: [], fence: None, next_id: 1, time: 0L,
   })
@@ -218,7 +243,41 @@ fn SeepEngine::allocate_id(self : SeepEngine) -> Result[Int, SeepError] {
 }
 
 fn SeepEngine::can_connect(self : SeepEngine) -> Bool {
-  self.can_authenticate() && self.roster.is_reader(self.identity.card.fingerprint) && self.roster.epoch_id() == self.epoch_id
+  self.keys_ready && self.can_authenticate() && self.roster.is_reader(self.identity.card.fingerprint) &&
+  self.roster.epoch_id() == self.epoch_id
+}
+
+///| Check delivery to the active tenure even when the winning epoch is unchanged.
+fn SignedRoster::check_key_delivery(
+  self : SignedRoster, identity : DeviceIdentity, held_epoch : Bytes, held : EpochKeys,
+) -> Result[(EpochKeys, Bytes, Bool, Option[SeepError]), SeepError] {
+  let fp = identity.card.fingerprint
+  let restricted = if held.can_write() { EpochKeys::from_read(held.read) } else { held }
+  if !self.is_reader(fp) { return Ok((restricted, owned(held_epoch), false, None)) }
+  // With the winning epoch already held, verify delivery in that view before
+  // pinning. An alternate anchor could hide a same-epoch tenure replacement.
+  if held_epoch != self.epoch_id() && !(self.outcome() is PendingDispute) {
+    let _ = self.adopt_anchor(identity)
+  }
+  let current = self.epoch_id()
+  match self.open_epoch(identity) {
+    Ok(opened) => {
+      if !(self.outcome() is PendingDispute) && self.pin_can_move_to(current) { self.pin_epoch(current)? }
+      Ok((opened, current, true, None))
+    }
+    Err(error) => Ok((restricted, owned(held_epoch), false, Some(error)))
+  }
+}
+
+fn SeepEngine::install_roster(
+  self : SeepEngine, roster : SignedRoster, keys : EpochKeys, epoch : Bytes, ready : Bool, effects : Array[SeepEffect],
+) -> Unit {
+  self.roster = roster
+  self.keys = keys
+  self.epoch_id = epoch
+  self.keys_ready = ready
+  self.summary_cache = None
+  for id in self.connections.keys() { self.drop_stream(id, effects) }
 }
 
 fn SeepEngine::can_authenticate(self : SeepEngine) -> Bool {
@@ -251,7 +310,9 @@ fn SeepEngine::open_stream(
   }
   let conn = PeerConnection::{
     id, tls, expected, decoder: FrameDecoder::new(),
-    fingerprint: None, bound: false, opening: true, roster_pull: None, last_pulled: None, control: false, served_pages: 0, offer: None, last_sent_offer: None, attempted_delta: None, outgoing_delta: None, last_followup_key: None, last_followup_ms: 0L, last_activity: self.time, opened: self.time, fallback: false,
+    fingerprint: None, bound: false, opening: true, roster_pull: None, last_pulled: None, control: false, served_roster_ops: 0,
+    served_roster_bytes: 0, offer: None, last_sent_offer: None, attempted_delta: None, outgoing_delta: None, last_followup_key: None,
+    last_followup_ms: 0L, last_activity: self.time, opened: self.time, fallback: false,
   }
   self.connections.set(id, conn)
   if tls is Client(client) { self.tls_outputs(conn, client.start(), effects)? }
@@ -307,6 +368,12 @@ fn SeepEngine::authenticate_stream(
 
 fn SeepEngine::send_stream_proof(self : SeepEngine, conn : PeerConnection, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
   let tip = self.roster.tip()
+  if !self.keys_ready && self.roster.is_reader(self.identity.card.fingerprint) {
+    // The held epoch may match the peer's even though this tenure has no key.
+    // An unset epoch uses the existing roster-only path on the other end.
+    let unset = Bytes::new(32)
+    return self.send(conn, WireMessage::OfferProof(tip, unset, unset), effects)
+  }
   let proof = self.channel_proof(conn, self.identity.card.fingerprint, tip)?
   self.send(conn, WireMessage::OfferProof(tip, self.epoch_id, proof), effects)
 }
@@ -348,6 +415,7 @@ fn SeepEngine::bind_stream(
 ) -> Result[Unit, SeepError] {
   guard conn.fingerprint is Some(fp) && !conn.bound else { return Err(SeepError::Authentication) }
   if conn.control || epoch != self.epoch_id {
+    conn.control = true
     if !self.select_stream(conn, fp, effects) { return Ok(()) }
     if conn.tls is Client(_) { self.send_stream_proof(conn, effects)? }
     return self.request_roster(conn, tip, effects)
@@ -519,14 +587,12 @@ fn SeepEngine::handle(self : SeepEngine, event : SeepEvent, effects : Array[Seep
     ChunkRead(token, bytes) => self.chunk_read(token, bytes, effects)?
     RosterChanged(roster, keys) => {
       if keys.read.length() != 32 || roster.domain.id != self.domain.id || roster.group != self.roster.group ||
-      !roster.contains_all(self.roster) {
+      !roster.contains_all(self.roster) || roster.check_confirm(roster.view().epoch_node, keys).is_err() {
         return Err(SeepError::Authentication)
       }
-      self.roster = roster.copy()
-      self.summary_cache = None
-      self.keys = keys
-      self.epoch_id = roster.epoch_id()
-      for id in self.connections.keys() { self.drop_stream(id, effects) }
+      let updated = roster.copy()
+      let (held, epoch, ready, _) = updated.check_key_delivery(self.identity, updated.epoch_id(), keys)?
+      self.install_roster(updated, held, epoch, ready, effects)
     }
     Timer => {
       self.tick(effects)
@@ -542,6 +608,13 @@ pub fn SeepEngine::is_control_only(self : SeepEngine, stream : Int) -> Bool {
 }
 
 pub fn SeepEngine::roster(self : SeepEngine) -> SignedRoster { self.roster.copy() }
+
+///| Epoch of the keys the engine holds, which can lag behind its signed roster.
+pub fn SeepEngine::keys_epoch_id(self : SeepEngine) -> Bytes { owned(self.epoch_id) }
+
+pub fn SeepEngine::epoch_keys(self : SeepEngine) -> EpochKeys {
+  EpochKeys::{rw: owned(self.keys.rw), read: owned(self.keys.read)}
+}
 
 pub fn SeepEngine::is_synchronized(self : SeepEngine, stream : Int) -> Bool {
   self.connections.get(stream) is Some(conn) && conn.bound && conn.offer is Some(offer) &&
