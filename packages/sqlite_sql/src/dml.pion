@@ -3917,7 +3917,12 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
   if !is_default_values {
     for slot in target_col_idxs { if slot >= 0 { supplied[slot] = true } }
   }
-  for raw_in in input_rows {
+  let has_table_triggers = catalog.list_triggers(schema.name).length() > 0
+  let mut ri = 0
+  while ri < input_rows.length() {
+    let raw_in = input_rows[ri]
+    input_rows[ri] = []
+    ri = ri + 1
     let vals : Array[Value] = []
     for ci, column in schema.columns {
       vals.push(if supplied[ci] || column.is_rowid_alias { Null } else { eval_default_value(catalog, column, params, ins_eval_ctx)? })
@@ -3957,18 +3962,20 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
       }
     }
     // In SQLite BEFORE INSERT triggers, unallocated INTEGER PRIMARY KEY / rowid sees -1!
-    let before_vals = clone_values(vals)
-    match schema.rowid_alias_col {
-      Some(pk_idx) =>
-      if before_vals[pk_idx].is_null() {
-        before_vals[pk_idx] = Integer(-1L)
+    if has_table_triggers {
+      let before_vals = clone_values(vals)
+      match schema.rowid_alias_col {
+        Some(pk_idx) =>
+        if before_vals[pk_idx].is_null() {
+          before_vals[pk_idx] = Integer(-1L)
+        }
+        None => ()
       }
-      None => ()
-    }
-    let before_row = Row::{ rowid: match cand_rowid { Some(id) => Some(id); None => Some(-1L) }, values: before_vals }
-    let keep = fire_triggers(catalog, schema, 0, 0, [], None, Some(before_row), eff_or, params, ctx)?
-    if !keep {
-      continue
+      let before_row = Row::{ rowid: match cand_rowid { Some(id) => Some(id); None => Some(-1L) }, values: before_vals }
+      let keep = fire_triggers(catalog, schema, 0, 0, [], None, Some(before_row), eff_or, params, ctx)?
+      if !keep {
+        continue
+      }
     }
     // Pre-allocate automatic INTEGER PRIMARY KEY / rowid BEFORE CHECK, NOT NULL, and UPSERT `excluded`!
     let mut final_rowid = cand_rowid
@@ -4371,34 +4378,34 @@ fn dml_candidate_rows[C : ReadCatalog](
   cols : Array[BoundCol],
   params : QueryParams,
   ctx : EvalCtx,
-) -> Result[Array[Row], SqlError] {
+) -> Result[(Array[Row], Bool), SqlError] {
   if hint is NotIndexed {
-    return catalog.scan_table(schema.name)
+    return Ok((catalog.scan_table(schema.name)?, false))
   }
   if hint is IndexedBy(_) {
     guard validate_index_hint(catalog, schema, alias, hint, where_clause, cols)? is Some(ix) else {
-      return catalog.scan_table(schema.name)
+      return Ok((catalog.scan_table(schema.name)?, false))
     }
     if where_clause is Some(predicate) && dml_index_prefix(predicate).0 is Some(prefix) &&
     plan_secondary_index_access(catalog, schema, alias, Some(prefix), cols, params, ctx, forced_index=Some(ix.name)) is Some(plan) &&
     plan.eq_prefix.length() > 0 {
       let rows : Array[Row] = []
       catalog.seek_index(plan.index_name, plan.eq_prefix, fn(row) { rows.push(row); Ok(true) })?
-      return Ok(if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows })
+      return Ok((if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows }, false))
     }
     let rows : Array[Row] = []
     catalog.seek_index(ix.name, [], fn(row) { rows.push(row); Ok(true) })?
-    return Ok(if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows })
+    return Ok((if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows }, false))
   }
   if try_extract_rowid_lookup(schema, alias, where_clause, params) is Some(id) {
-    return Ok(match catalog.get_row_by_rowid(schema.name, id)? { Some(row) => [row]; None => [] })
+    return Ok((match catalog.get_row_by_rowid(schema.name, id)? { Some(row) => [row]; None => [] }, false))
   }
   if dml_subquery_rowids(catalog, schema, alias, where_clause, params, ctx) is Some(rowids) {
     let rows : Array[Row] = []
     for value in rowids {
       if value is Integer(id) && catalog.get_row_by_rowid(schema.name, id)? is Some(row) { rows.push(row) }
     }
-    return Ok(rows)
+    return Ok((rows, false))
   }
   // Use an equality prefix to collect the original target rows, then recheck
   // WHERE and apply ORDER BY/LIMIT before any mutation.
@@ -4407,9 +4414,38 @@ fn dml_candidate_rows[C : ReadCatalog](
   plan.eq_prefix.length() > 0 {
     let rows : Array[Row] = []
     catalog.seek_index(plan.index_name, plan.eq_prefix, fn(row) { rows.push(row); Ok(true) })?
-    return Ok(if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows })
+    return Ok((if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows }, false))
   }
-  catalog.scan_table(schema.name)
+  // Filtered projected scan: decode only WHERE columns for non-matching rows,
+  // avoiding overflow page reads and large TEXT/BLOB allocations on rejected rows.
+  if where_clause is Some(w) && !ext_is_vtab(ctx.ext, schema.name) &&
+  ctx.ext.scan_table_filtered_projected_each is Some(filtered_scan) &&
+  collect_where_needed_cols(cols, w) is Some(filter_mask) &&
+  filter_mask.length() == cols.length() {
+    let mut all_needed = true
+    for b in filter_mask { if !b { all_needed = false; break } }
+    if !all_needed {
+      let all_cols : Array[Bool] = []
+      for _ in cols { all_cols.push(true) }
+      let rows : Array[Row] = []
+      let has_rid = !schema.without_rowid
+      filtered_scan(
+        schema.name,
+        filter_mask,
+        all_cols,
+        fn(r) {
+          let erow = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+          eval_predicate(catalog, w, cols, erow, None, params, ctx)
+        },
+        fn(r) {
+          rows.push(r)
+          Ok(true)
+        },
+      )?
+      return Ok((rows, true))
+    }
+  }
+  Ok((catalog.scan_table(schema.name)?, false))
 }
 
 fn exec_update[C : ReadCatalog + WriteCatalog](
@@ -4539,11 +4575,11 @@ fn exec_update[C : ReadCatalog + WriteCatalog](
     }
     ret_cols = names
   }
-  let target_rows =
+  let (target_rows, where_already_filtered) =
   if upd.from is None { dml_candidate_rows(catalog, schema, alias, upd.index_hint, where_clause, target_cols, params, upd_eval_ctx)? }
   else {
     let _ = validate_index_hint(catalog, schema, alias, upd.index_hint, where_clause, target_cols)?
-    catalog.scan_table(schema.name)?
+    (catalog.scan_table(schema.name)?, false)
   }
   let matched_targets : Array[(Row, EvalRow)] = []
   match upd.from {
@@ -4551,9 +4587,12 @@ fn exec_update[C : ReadCatalog + WriteCatalog](
       for r in target_rows {
         let erow = EvalRow::{ values: r.values, table_rowids: [(alias, !schema.without_rowid, r.rowid)] }
         let keep =
-        match where_clause {
-          Some(w) => eval_predicate(catalog, w, eval_cols, erow, None, params, upd_eval_ctx)?
-          None => true
+        if where_already_filtered { true }
+        else {
+          match where_clause {
+            Some(w) => eval_predicate(catalog, w, eval_cols, erow, None, params, upd_eval_ctx)?
+            None => true
+          }
         }
         if keep {
           matched_targets.push((r, erow))
@@ -4917,14 +4956,17 @@ fn exec_delete[C : ReadCatalog + WriteCatalog](
     }
     ret_cols = names
   }
-  let all_rows = dml_candidate_rows(catalog, schema, alias, del.index_hint, where_clause, bcols, params, del_eval_ctx)?
+  let (all_rows, where_already_filtered) = dml_candidate_rows(catalog, schema, alias, del.index_hint, where_clause, bcols, params, del_eval_ctx)?
   let matched : Array[(Row, EvalRow)] = []
   for r in all_rows {
     let erow = EvalRow::{ values: r.values, table_rowids: [(alias, !schema.without_rowid, r.rowid)] }
     let keep =
-    match where_clause {
-      Some(w) => eval_predicate(catalog, w, bcols, erow, None, params, del_eval_ctx)?
-      None => true
+    if where_already_filtered { true }
+    else {
+      match where_clause {
+        Some(w) => eval_predicate(catalog, w, bcols, erow, None, params, del_eval_ctx)?
+        None => true
+      }
     }
     if keep {
       matched.push((r, erow))

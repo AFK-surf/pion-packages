@@ -292,6 +292,65 @@ def main():
             if peer_proc.poll() is None:
                 peer_proc.kill()
                 peer_proc.wait()
+        # 3-process WAL TRUNCATE visibility when C leaves a non-page-1 frame first:
+        # Pion A warms t (v=10) -> C updates unrelated z with no_ckpt_on_close (leaves WAL without page 1)
+        # -> Pion B updates t,u=11 with wal_autocheckpoint=0 (must still emit page 1!)
+        # -> C runs PRAGMA wal_checkpoint(TRUNCATE) -> Pion A must see 11|11 and advance data_version.
+        peer_db2 = str(directory / "wal-peer-truncate-c-first.db")
+        run(args.oracle, "-batch", "-bail", "-noheader", peer_db2, stdin=(
+            "PRAGMA journal_mode=WAL; "
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); "
+            "CREATE TABLE u(id INTEGER PRIMARY KEY, v INT); "
+            "CREATE TABLE z(id INTEGER PRIMARY KEY, v INT); "
+            "INSERT INTO t VALUES(1, 10); INSERT INTO u VALUES(1, 10); INSERT INTO z VALUES(1, 1); "
+            "PRAGMA wal_checkpoint(TRUNCATE);"
+        ))
+        ready_file2 = directory / "peer-ready2"
+        release_file2 = directory / "peer-release2"
+        peer_proc2 = subprocess.Popen(
+            [exe, "wal-peer-reader", peer_db2, str(ready_file2), str(release_file2)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready_file2.exists():
+                assert time.monotonic() < deadline, "wal-peer-reader2 did not become ready"
+                time.sleep(0.01)
+            run(args.oracle, "-batch", "-bail", "-noheader", peer_db2, stdin=(
+                ".dbconfig no_ckpt_on_close on\n"
+                "UPDATE z SET v = 2 WHERE id = 1;\n"
+            ))
+            run(exe, "exec-no-ckpt", peer_db2,
+                "PRAGMA wal_autocheckpoint=0; BEGIN; UPDATE t SET v = 11 WHERE id = 1; UPDATE u SET v = 11 WHERE id = 1; COMMIT;")
+            run(args.oracle, "-batch", "-bail", "-noheader", peer_db2, stdin="PRAGMA wal_checkpoint(TRUNCATE);")
+            release_file2.write_text("go\n")
+            out2, err2 = peer_proc2.communicate(timeout=15)
+            assert peer_proc2.returncode == 0, f"wal-peer-reader2 failed: {err2}"
+            parts2 = out2.strip().split("|")
+            assert len(parts2) == 5, f"unexpected wal-peer-reader2 output: {out2!r}"
+            v0, dv0, tv, uv, dv1 = [int(x) for x in parts2]
+            assert v0 == 10 and tv == 11 and uv == 11 and dv1 > dv0, (
+                f"3-process C-first WAL TRUNCATE visibility failed: {out2!r}"
+            )
+            assert run(args.oracle, "-batch", "-bail", "-noheader", peer_db2, stdin="PRAGMA integrity_check;") == "ok\n"
+            print(f"3-process C-first WAL TRUNCATE visibility: Pion A saw {tv}|{uv} and data_version {dv0}->{dv1}", flush=True)
+        finally:
+            if peer_proc2.poll() is None:
+                peer_proc2.kill()
+                peer_proc2.wait()
+        # Recursive UNION NOCASE with embedded NUL (DELETE and WAL modes + C SQLite 3.55.0 reopen)
+        for jmode in ("delete", "wal"):
+            ndb = str(directory / f"rec-union-nul-{jmode}.db")
+            run(exe, "exec-no-ckpt", ndb, (
+                f"PRAGMA journal_mode={jmode}; "
+                "CREATE TABLE out(h TEXT); "
+                "WITH RECURSIVE r(x) AS (SELECT CAST(x'610078' AS TEXT) COLLATE NOCASE "
+                "UNION SELECT CAST(x'410079' AS TEXT) FROM r) "
+                "INSERT INTO out SELECT hex(CAST(x AS BLOB)) FROM r;"
+            ))
+            got = run(args.oracle, "-batch", "-bail", "-noheader", ndb, stdin="PRAGMA integrity_check; SELECT h FROM out;")
+            assert got == "ok\n610078\n", f"recursive UNION NOCASE NUL ({jmode}) mismatch: {got!r}"
+        print("recursive UNION NOCASE embedded NUL: DELETE and WAL agree with C SQLite 3.55.0", flush=True)
         # Online backup_from: WAL source -> destination verified by C SQLite 3.55.0
         bsrc = str(directory / "backup-src.db")
         bdst = str(directory / "backup-dst.db")
