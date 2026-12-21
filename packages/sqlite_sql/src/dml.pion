@@ -842,8 +842,20 @@ enum ConstraintProbe {
   SeekIndex(String, Array[Value])
 }
 
-///| An equality probe can use any non-partial index whose leading terms match
-///| the comparison. The caller still checks predicates outside that prefix.
+fn equality_terms_imply_partial(schema : TableSchema, predicate : Expr, terms : Array[EqualityTerm]) -> Bool {
+  if predicate is Binary(And, lhs, rhs) {
+    return equality_terms_imply_partial(schema, lhs, terms) && equality_terms_imply_partial(schema, rhs, terms)
+  }
+  guard not_null_operand(predicate) is Some(Column(_, name)) &&
+  schema.find_column(name) is Some(slot) else { return false }
+  for term in terms {
+    if term.column == slot && !term.value.is_null() { return true }
+  }
+  false
+}
+
+///| An equality probe uses an index when its leading terms match the comparison
+///| and its partial predicate is implied. The caller still checks the full key.
 fn equality_probe(
   schema : TableSchema,
   indexes : Array[IndexMeta],
@@ -865,7 +877,7 @@ fn equality_probe(
   let mut best : ConstraintProbe = ScanTable
   let mut best_length = 0
   for index in indexes {
-    if index.where_clause is Some(_) { continue }
+    if index.where_clause is Some(predicate) && !equality_terms_imply_partial(schema, predicate, terms) { continue }
     let prefix : Array[Value] = []
     for column in index.columns {
       guard column.expr is Column(_, name) && schema.find_column(name) is Some(slot) else { break }
@@ -3323,7 +3335,7 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
   outer.push(OuterMeta::{ cols: comb_cols, rowid_flags: [(alias, !schema.without_rowid)] })
   let cache : Array[Option[CachedUpdateQuery]] = []
   let actions : Array[UpsertAction] = []
-  let plan = fn(expr : Expr) { plan_update_expr(catalog, expr, outer, upsert_ctx, cache, []) }
+  let plan = fn(expr : Expr) { plan_cached_expr(catalog, expr, outer, upsert_ctx, cache, []) }
   for clause in ins.on_conflict {
     match clause.action {
       DoUpdate(assigns, where_clause) => {
@@ -3723,6 +3735,57 @@ fn dml_equality_predicate(expr : Expr) -> Bool {
   }
 }
 
+fn cache_where_subqueries[C : ReadCatalog](
+  catalog : C, where_clause : Option[Expr], local_scope : OuterMeta, ctx : EvalCtx,
+) -> (Option[Expr], EvalCtx) {
+  // A caller may already have assigned cache slots in an enclosing query.
+  if ctx.update_cache is None && where_clause is Some(predicate) && expr_has_subquery(predicate) {
+    let cache : Array[Option[CachedUpdateQuery]] = []
+    let planned = plan_cached_expr(catalog, predicate, [local_scope], ctx, cache, [])
+    (Some(planned), EvalCtx::{ ..ctx, update_cache: Some(cache) })
+  } else {
+    (where_clause, ctx)
+  }
+}
+
+/// Seek the target rowids when equality or positive IN has an independent,
+/// eligible subquery. Returning None leaves per-row predicate evaluation in charge.
+fn dml_subquery_rowids[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, where_clause : Option[Expr],
+  params : QueryParams, ctx : EvalCtx,
+) -> Option[Array[Value]] {
+  if schema.without_rowid || ctx.update_cache is None { return None }
+  match where_clause {
+    Some(Binary(Eq, target, Subquery(sub))) | Some(Binary(Eq, Subquery(sub), target)) if
+    sub.update_cache_slot is Some(_) && is_rowid_target_expr(schema, alias, target) => {
+      let rhs = Subquery(sub)
+      guard eval_expr_ctx(catalog, rhs, [], EvalRow::empty(), None, params, ctx) is Ok(value) else { return None }
+      let affinity = expr_affinity_ctx(catalog, rhs, [], ctx)
+      Some(match rowid_subquery_key(value, affinity) { Some(id) => [Integer(id)]; None => [] })
+    }
+    Some(InSubquery(target, sub, false)) if
+    sub.update_cache_slot is Some(_) && is_rowid_target_expr(schema, alias, target) => {
+      guard execute_select_full(catalog, sub, params, ctx, []) is Ok((result, meta, _)) &&
+      result.columns.length() == 1 else { return None }
+      let affinity = if meta.length() == 0 { AffNone } else { meta[0].0 }
+      let rowids : Array[Value] = []
+      for row in result.rows {
+        if rowid_subquery_key(row[0], affinity) is Some(id) { rowids.push(Integer(id)) }
+      }
+      Some(distinct_index_keys(rowids, sqlite_verify_core::Collation::Binary))
+    }
+    _ => None
+  }
+}
+
+fn rowid_subquery_key(value : Value, affinity : Affinity) -> Option[Int64] {
+  match apply_comparison_affinities(Null, AffInteger, value, affinity).1 {
+    Integer(id) => Some(id)
+    Real(number) => double_to_exact_i64(number)
+    _ => None
+  }
+}
+
 fn dml_candidate_rows[C : ReadCatalog](
   catalog : C,
   schema : TableSchema,
@@ -3734,6 +3797,13 @@ fn dml_candidate_rows[C : ReadCatalog](
 ) -> Result[Array[Row], SqlError] {
   if try_extract_rowid_lookup(schema, alias, where_clause, params) is Some(id) {
     return Ok(match catalog.get_row_by_rowid(schema.name, id)? { Some(row) => [row]; None => [] })
+  }
+  if dml_subquery_rowids(catalog, schema, alias, where_clause, params, ctx) is Some(rowids) {
+    let rows : Array[Row] = []
+    for value in rowids {
+      if value is Integer(id) && catalog.get_row_by_rowid(schema.name, id)? is Some(row) { rows.push(row) }
+    }
+    return Ok(rows)
   }
   // Use an equality prefix to collect the original target rows, then recheck
   // WHERE and apply ORDER BY/LIMIT before any mutation.
@@ -3855,10 +3925,17 @@ fn exec_update[C : ReadCatalog + WriteCatalog](
   let where_clause = match upd.where_clause {
     Some(w) => {
       validate_expr_ctx(catalog, w, eval_cols, eval_flags, [], [], upd_eval_ctx.ctes, [], ctx.ext, source_aliases)?
-      Some(prepare_match_predicate(catalog, w, eval_cols, params, upd_eval_ctx)?)
+      let cache_rowids = match upd.from {
+        Some(source) => match_cache_allowed_in_source(source)
+        None => true
+      }
+      Some(prepare_match_predicate(catalog, w, eval_cols, params, upd_eval_ctx, cache_rowids)?)
     }
     None => None
   }
+  let (where_clause, upd_eval_ctx) = cache_where_subqueries(
+    catalog, where_clause, OuterMeta::{ cols: eval_cols, rowid_flags: eval_flags }, upd_eval_ctx,
+  )
   let mut ret_cols : Array[String] = []
   if upd.returning.length() > 0 {
     let (names, rexprs, _) = expand_select_list(upd.returning, target_cols)?
@@ -4059,7 +4136,7 @@ fn exec_update_rows[C : ReadCatalog + WriteCatalog](
   let cache : Array[Option[CachedUpdateQuery]] = []
   let assignments : Array[(Array[String], Expr)] = []
   for asgn in upd.assignments {
-    assignments.push((asgn.0, plan_update_expr(catalog, asgn.1, [outer], upd_eval_ctx, cache, [])))
+    assignments.push((asgn.0, plan_cached_expr(catalog, asgn.1, [outer], upd_eval_ctx, cache, [])))
   }
   let eval_ctx = EvalCtx::{ ..upd_eval_ctx, update_cache: Some(cache) }
   let apply = fn(old_row : Row, new_rid : Option[Int64], new_vals : Array[Value], upd_col_names : Array[String]) -> Result[Unit, SqlError] {
@@ -4231,6 +4308,9 @@ fn exec_delete[C : ReadCatalog + WriteCatalog](
     }
     None => None
   }
+  let (where_clause, del_eval_ctx) = cache_where_subqueries(
+    catalog, where_clause, OuterMeta::{ cols: bcols, rowid_flags: flags }, del_eval_ctx,
+  )
   let mut ret_cols : Array[String] = []
   if del.returning.length() > 0 {
     let (names, rexprs, _) = expand_select_list(del.returning, bcols)?
@@ -4489,15 +4569,20 @@ fn parse_pragma_int(e : Expr) -> Option[Int64] {
 
 fn source_has_reference(
   source : TableRef, refers : (Expr) -> Bool, nested : (SelectStmt) -> Bool,
+  tvf_refers : Option[(String, Array[Expr], Option[String], Option[TableRef]) -> Bool] = None,
+  lateral_left : Option[TableRef] = None,
 ) -> Bool {
   match source {
     RefSubquery(sub, _) => nested(sub)
-    RefTableValued(_, args, _) => {
+    RefTableValued(name, args, alias) => {
+      if tvf_refers is Some(check) { return check(name, args, alias, lateral_left) }
       for expr in args { if refers(expr) { return true } }
       false
     }
     RefJoin(left, _, right, cond) =>
-    (cond is JoinOn(expr) && refers(expr)) || source_has_reference(left, refers, nested) || source_has_reference(right, refers, nested)
+    (cond is JoinOn(expr) && refers(expr)) ||
+    source_has_reference(left, refers, nested, tvf_refers) ||
+    source_has_reference(right, refers, nested, tvf_refers, Some(left))
     _ => false
   }
 }
@@ -4505,6 +4590,7 @@ fn source_has_reference(
 fn select_refs_outer_cols[C : ReadCatalog](
   catalog : C, sub : SelectStmt, outer : OuterMeta, ctx : EvalCtx, between : Array[OuterMeta] = [],
   before : Array[OuterMeta] = [], on_bind_error : Bool = true,
+  target_matches : Option[(Option[String], String) -> Bool] = None,
 ) -> Bool {
   let binding_scopes : Array[OuterMeta] = []
   for level in before { binding_scopes.push(level) }
@@ -4516,7 +4602,7 @@ fn select_refs_outer_cols[C : ReadCatalog](
     guard bind_with_cte_stubs(catalog, wc, Some(sub), binding_scopes, ctx.ctes, [], ctx.ext, Some(order)) is Ok(stubs) else { return on_bind_error }
     let cte_ctx = EvalCtx::{ ..ctx, ctes: stubs }
     for index in order {
-      if select_refs_outer_cols(catalog, wc.ctes[index].query, outer, cte_ctx, between, before, on_bind_error) { return true }
+      if select_refs_outer_cols(catalog, wc.ctes[index].query, outer, cte_ctx, between, before, on_bind_error, target_matches) { return true }
     }
     stubs
   } else { ctx.ctes }
@@ -4526,12 +4612,39 @@ fn select_refs_outer_cols[C : ReadCatalog](
   let nested_scopes : Array[OuterMeta] = []
   for level in between { nested_scopes.push(level) }
   nested_scopes.push(current)
-  binding_scopes.push(current)
-  let column_matches = fn(table : Option[String], name : String) { column_reference_scope(binding_scopes, table, name) == before.length() }
-  let nested = fn(query : SelectStmt) { select_refs_outer_cols(catalog, query, outer, cte_ctx, nested_scopes, before, on_bind_error) }
-  let nested_from = fn(query : SelectStmt) { select_refs_outer_cols(catalog, query, outer, cte_ctx, between, before, on_bind_error) }
+  let current_scopes : Array[OuterMeta] = []
+  for level in binding_scopes { current_scopes.push(level) }
+  current_scopes.push(current)
+  let matches_target = fn(scopes : Array[OuterMeta], table : Option[String], name : String) {
+    column_reference_scope(scopes, table, name) == before.length() &&
+    (match target_matches { Some(matches) => matches(table, name); None => true })
+  }
+  let column_matches = fn(table : Option[String], name : String) { matches_target(current_scopes, table, name) }
+  let nested = fn(query : SelectStmt) { select_refs_outer_cols(catalog, query, outer, cte_ctx, nested_scopes, before, on_bind_error, target_matches) }
+  let nested_from = fn(query : SelectStmt) { select_refs_outer_cols(catalog, query, outer, cte_ctx, between, before, on_bind_error, target_matches) }
   let refers = fn(expr : Expr) { expr_refs_column(expr, column_matches, Some(nested)) }
-  if sub.from is Some(source) && source_has_reference(source, refers, nested_from) { return true }
+  let tvf_refers = fn(name : String, args : Array[Expr], alias : Option[String], lateral_left : Option[TableRef]) -> Bool {
+    guard tvf_output_scope(ctx.ext, name, alias, args.length()) is Ok(output) else { return on_bind_error }
+    let left = if lateral_left is Some(ref) {
+      guard bind_table_ref_schema_ctx(catalog, ref, binding_scopes, ctes, [], ctx.ext) is Ok((cols, flags)) else { return on_bind_error }
+      OuterMeta::{ cols, rowid_flags: flags }
+    } else { OuterMeta::{ cols: [], rowid_flags: [] } }
+    let arg_scope = tvf_argument_scope(left, output)
+    let arg_scopes : Array[OuterMeta] = []
+    for level in binding_scopes { arg_scopes.push(level) }
+    arg_scopes.push(arg_scope)
+    let arg_nested_scopes : Array[OuterMeta] = []
+    for level in between { arg_nested_scopes.push(level) }
+    arg_nested_scopes.push(arg_scope)
+    let arg_matches = fn(table : Option[String], column : String) {
+      matches_target(arg_scopes, table, column)
+    }
+    let arg_nested = fn(query : SelectStmt) {
+      select_refs_outer_cols(catalog, query, outer, cte_ctx, arg_nested_scopes, before, on_bind_error, target_matches)
+    }
+    expr_list_refs_column(args, arg_matches, Some(arg_nested))
+  }
+  if sub.from is Some(source) && source_has_reference(source, refers, nested_from, Some(tvf_refers)) { return true }
   if sub.where_clause is Some(w) && refers(w) { return true }
   if sub.having is Some(h) && refers(h) { return true }
   if sub.limit is Some(lim) && refers(lim) { return true }
@@ -4628,7 +4741,7 @@ fn plan_nested_update_queries[C : ReadCatalog](
   } else {
     for name in changing_ctes { visible_ctes.push(name) }
   }
-  let plan = fn(expr : Expr) { plan_update_expr(catalog, expr, local_scopes, local_ctx, cache, visible_ctes) }
+  let plan = fn(expr : Expr) { plan_cached_expr(catalog, expr, local_scopes, local_ctx, cache, visible_ctes) }
   let optional = fn(expr : Option[Expr]) {
     match expr { Some(value) => Some(plan(value)); None => None }
   }
@@ -4673,8 +4786,8 @@ fn plan_nested_update_queries[C : ReadCatalog](
   }
 }
 
-fn plan_update_expr[C : ReadCatalog](catalog : C, expr : Expr, outer : Array[OuterMeta], ctx : EvalCtx, cache : Array[Option[CachedUpdateQuery]], changing_ctes : Array[String]) -> Expr {
-  let plan = fn(inner : Expr) { plan_update_expr(catalog, inner, outer, ctx, cache, changing_ctes) }
+fn plan_cached_expr[C : ReadCatalog](catalog : C, expr : Expr, outer : Array[OuterMeta], ctx : EvalCtx, cache : Array[Option[CachedUpdateQuery]], changing_ctes : Array[String]) -> Expr {
+  let plan = fn(inner : Expr) { plan_cached_expr(catalog, inner, outer, ctx, cache, changing_ctes) }
   let plan_optional = fn(inner : Option[Expr]) {
     match inner { Some(value) => Some(plan(value)); None => None }
   }

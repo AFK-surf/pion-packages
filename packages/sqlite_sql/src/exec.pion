@@ -787,6 +787,65 @@ fn table_function_rows[C : ReadCatalog](
   Ok((result_cols, rows))
 }
 
+fn tvf_output_scope(ext : CatalogExtHooks, name : String, alias : Option[String], arity : Int) -> Result[OuterMeta, SqlError] {
+  let names = table_function_columns(ext, name, arity)?
+  let alias = alias.unwrap_or(name)
+  let cols : Array[BoundCol] = []
+  for column in names {
+    if ascii_eq_ignore_case(column, "__rowid__") { continue }
+    cols.push(BoundCol::{
+      table_alias: alias, col_name: column, affinity: AffNone,
+      collation: sqlite_verify_core::Collation::Binary, hidden_unqualified: false,
+    })
+  }
+  Ok(OuterMeta::{ cols, rowid_flags: [(alias, true)] })
+}
+
+/// The TVF's own columns participate in name resolution in its arguments.
+fn tvf_argument_scope(left : OuterMeta, output : OuterMeta) -> OuterMeta {
+  let cols : Array[BoundCol] = []
+  let rowid_flags : Array[(String, Bool)] = []
+  for source in [left, output] {
+    for col in source.cols { cols.push(col) }
+    for flag in source.rowid_flags { rowid_flags.push(flag) }
+  }
+  OuterMeta::{ cols, rowid_flags }
+}
+
+/// A constraint that needs the TVF's own row cannot provide a cursor input.
+fn tvf_arguments_reference_output[C : ReadCatalog](
+  catalog : C, args : Array[Expr], left : OuterMeta, output : OuterMeta, ctx : EvalCtx,
+) -> Bool {
+  let arguments = tvf_argument_scope(left, output)
+  let matches_output = fn(table : Option[String], name : String) {
+    match resolve_column_index(arguments.cols, table, name) {
+      Ok(Some(index)) => index >= left.cols.length()
+      Ok(None) => is_rowid_name(name) &&
+      validate_rowid_column(arguments.rowid_flags, table, name) is Ok(()) &&
+      validate_rowid_column(output.rowid_flags, table, name) is Ok(())
+      Err(_) => false
+    }
+  }
+  let nested = fn(query : SelectStmt) {
+    let outer : Array[OuterMeta] = []
+    for enclosing in ctx.outer_scopes { outer.push(eval_scope_meta(enclosing.cols, enclosing.row)) }
+    select_refs_outer_cols(catalog, query, arguments, ctx, [], outer, true, Some(matches_output))
+  }
+  expr_list_refs_column(args, matches_output, Some(nested))
+}
+
+fn bind_tvf_with_arguments[C : ReadCatalog](
+  catalog : C, name : String, args : Array[Expr], alias : Option[String], left : OuterMeta,
+  outer_scopes : Array[OuterMeta], ctes : Array[CteTable], visited_views : Array[String], ext : CatalogExtHooks,
+) -> Result[(Array[BoundCol], Array[(String, Bool)]), SqlError] {
+  let output = tvf_output_scope(ext, name, alias, args.length())?
+  let arg_scope = tvf_argument_scope(left, output)
+  for arg in args {
+    validate_expr_ctx(catalog, arg, arg_scope.cols, arg_scope.rowid_flags, [], outer_scopes, ctes, visited_views, ext)?
+  }
+  Ok((output.cols, output.rowid_flags))
+}
+
 fn bind_table_ref_schema_ctx[C : ReadCatalog](
   catalog : C,
   tref : TableRef,
@@ -884,25 +943,8 @@ fn bind_table_ref_schema_ctx[C : ReadCatalog](
         }
       }
     }
-    RefTableValued(fn_name, args, alias_opt) => {
-      let col_names = table_function_columns(ext, fn_name, args.length())?
-      for a in args {
-        validate_expr_ctx(catalog, a, [], [], [], outer_scopes, ctes, visited_views, ext)?
-      }
-      let alias = match alias_opt { Some(a) => a; None => fn_name }
-      let cols : Array[BoundCol] = []
-      for cn in col_names {
-        if ascii_eq_ignore_case(cn, "__rowid__") { continue }
-        cols.push(BoundCol::{
-          table_alias: alias,
-          col_name: cn,
-          affinity: AffNone,
-          collation: sqlite_verify_core::Collation::Binary,
-          hidden_unqualified: false,
-        })
-      }
-      Ok((cols, [(alias, true)]))
-    }
+    RefTableValued(name, args, alias) =>
+    bind_tvf_with_arguments(catalog, name, args, alias, OuterMeta::{ cols: [], rowid_flags: [] }, outer_scopes, ctes, visited_views, ext)
     RefSubquery(sub, alias_opt) => {
       validate_select_ctx(catalog, sub, outer_scopes, ctes, visited_views, ext)?
       let sub_ctes =
@@ -952,17 +994,12 @@ fn bind_table_ref_schema_ctx[C : ReadCatalog](
     }
     RefJoin(left_ref, _, right_ref, cond) => {
       let (lcols, lflags) = bind_table_ref_schema_ctx(catalog, left_ref, outer_scopes, ctes, visited_views, ext)?
-      let r_outer =
+      let (rcols, rflags) =
       match right_ref {
-        RefTableValued(_, _, _) => {
-          let next : Array[OuterMeta] = []
-          for om in outer_scopes { next.push(om) }
-          next.push(OuterMeta::{ cols: lcols, rowid_flags: lflags })
-          next
-        }
-        _ => outer_scopes
+        RefTableValued(name, args, alias) =>
+        bind_tvf_with_arguments(catalog, name, args, alias, OuterMeta::{ cols: lcols, rowid_flags: lflags }, outer_scopes, ctes, visited_views, ext)?
+        _ => bind_table_ref_schema_ctx(catalog, right_ref, outer_scopes, ctes, visited_views, ext)?
       }
-      let (rcols, rflags) = bind_table_ref_schema_ctx(catalog, right_ref, r_outer, ctes, visited_views, ext)?
       let combined : Array[BoundCol] = []
       for c in lcols { combined.push(c) }
       match cond {
@@ -1941,9 +1978,15 @@ fn execute_select_core_full[C : ReadCatalog](
   }
   let resolved_where =
   match stmt.where_clause {
-    Some(w) => Some(prepare_match_predicate(catalog, substitute_aliases(w, schema_cols, aliases), schema_cols, params, ctx)?)
+    Some(w) => {
+      let predicate = substitute_aliases(w, schema_cols, aliases)
+      let cache_rowids = stmt.from is Some(source) && match_cache_allowed_in_source(source)
+      Some(prepare_match_predicate(catalog, predicate, schema_cols, params, ctx, cache_rowids)?)
+    }
     None => None
   }
+  let local_scope = OuterMeta::{ cols: schema_cols, rowid_flags: schema_flags }
+  let (resolved_where, ctx) = cache_where_subqueries(catalog, resolved_where, local_scope, ctx)
   let resolved_group_by : Array[Expr] = []
   for ge in stmt.group_by {
     match ge {
@@ -1958,7 +2001,6 @@ fn execute_select_core_full[C : ReadCatalog](
   }
   let mut is_agg = resolved_group_by.length() > 0
   let mut has_window = false
-  let local_scope = OuterMeta::{ cols: schema_cols, rowid_flags: schema_flags }
   for pe in proj_exprs {
     if expr_has_owned_aggregate(catalog, pe, local_scope, outer_meta, ctx) { is_agg = true }
     if expr_contains_window(pe) { has_window = true }
@@ -2511,6 +2553,18 @@ fn eval_from_ctx[C : ReadCatalog](
           }
           let has_rid = !schema.without_rowid
           let eval_rows : Array[EvalRow] = []
+          if has_rid && ext_is_vtab(ctx.ext, table_name) && where_clause is Some(MatchRowids(target, ids, false)) &&
+          ascii_eq_ignore_case(target, alias) {
+            let keys : Array[Value] = []
+            for id in ids.keys() { keys.push(Integer(id)) }
+            for key in distinct_index_keys(keys, sqlite_verify_core::Collation::Binary) {
+              guard key is Integer(id) else { continue }
+              if catalog.get_row_by_rowid(table_name, id)? is Some(row) {
+                eval_rows.push(EvalRow::{ values: row.values, table_rowids: [(alias, true, row.rowid)] })
+              }
+            }
+            return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, false))
+          }
           match try_extract_rowid_lookup(schema, alias, where_clause, params) {
             Some(rid) => {
               match catalog.get_row_by_rowid(table_name, rid)? {
@@ -2567,6 +2621,17 @@ fn eval_from_ctx[C : ReadCatalog](
               }
             }
             None => ()
+          }
+          if plan_index_in_access(catalog, schema, alias, where_clause, cols, params, ctx) is Some((index, values)) {
+            let hits : Array[Row] = []
+            for value in values {
+              catalog.seek_index(index, [value], fn(row) { hits.push(row); Ok(true) })?
+            }
+            let ordered = if hits.length() > 1 { rows_in_table_order(schema, hits) } else { hits }
+            for row in ordered {
+              eval_rows.push(EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] })
+            }
+            return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, false))
           }
           match early_stop_limit {
             Some(max_n) => {
@@ -2640,9 +2705,14 @@ fn eval_from_ctx[C : ReadCatalog](
       }
     }
     RefTableValued(fn_name, arg_exprs, alias_opt) => {
+      let output = tvf_output_scope(ctx.ext, fn_name, alias_opt, arg_exprs.length())?
+      let left = OuterMeta::{ cols: [], rowid_flags: [] }
+      if tvf_arguments_reference_output(catalog, arg_exprs, left, output, ctx) {
+        return Ok((BoundSource::{ cols: output.cols, table_rowid_flags: output.rowid_flags, rows: [], row_subtypes: [] }, false))
+      }
       let eval_args : Array[(Value, Int)] = []
       for ae in arg_exprs {
-        eval_args.push(eval_expr_sub(catalog, ae, [], EvalRow::empty(), None, params, ctx)?)
+        eval_args.push(eval_expr_sub(catalog, ae, [], EvalRow::empty(), None, params, ctx.with_row_subtypes([]))?)
       }
       let (col_names, typed_rows) = table_function_rows(catalog, ctx.ext, fn_name, eval_args)?
       let alias = match alias_opt { Some(a) => a; None => fn_name }
@@ -2719,8 +2789,29 @@ fn eval_from_ctx[C : ReadCatalog](
       Ok((BoundSource::{ cols, table_rowid_flags: [], rows: eval_rows, row_subtypes: [] }, false))
     }
     RefJoin(left_ref, join_type, right_ref, cond) => {
-      let left_where = join_left_equality(left_ref, right_ref, where_clause, ctx)
-      let (left, _) = eval_from_ctx(catalog, left_ref, left_where, None, params, ctx, visited_views)?
+      let left_where =
+      if right_ref is RefTableValued(_, _, _) && where_clause is Some(predicate) {
+        let terms : Array[Expr] = []
+        collect_and_conjuncts(predicate, terms)
+        let mut pushed : Option[Expr] = None
+        for term in terms {
+          if join_left_predicate(left_ref, right_ref, Some(term), ctx) is Some(eligible) {
+            pushed = Some(match pushed { Some(prior) => Binary(And, prior, eligible); None => eligible })
+          }
+        }
+        pushed
+      } else { join_left_predicate(left_ref, right_ref, where_clause, ctx) }
+      let right_where = if join_type is Left { None } else { join_source_where(right_ref, where_clause, ctx) }
+      let right_first : Option[BoundSource] = if left_where is None && right_where is Some(_) {
+        let (source, _) = eval_from_ctx(catalog, right_ref, right_where, None, params, ctx, visited_views)?
+        Some(source)
+      } else { None }
+      let probed_left = if right_first is Some(source) {
+        probe_join_input(catalog, left_ref, source, cond, ctx)?
+      } else { None }
+      let (left, left_where_applied) = if probed_left is Some(source) {
+        (source, false)
+      } else { eval_from_ctx(catalog, left_ref, left_where, None, params, ctx, visited_views)? }
       if join_type is Left && left.rows.length() == 0 {
         let outer_meta : Array[OuterMeta] = []
         for enclosing in ctx.outer_scopes {
@@ -2760,10 +2851,14 @@ fn eval_from_ctx[C : ReadCatalog](
           let combined_cols : Array[BoundCol] = []
           for c in left.cols { combined_cols.push(c) }
           for rc in rcols { combined_cols.push(rc) }
-          let cond = prepare_join_condition(catalog, cond, combined_cols, params, ctx)?
+          let cond = prepare_join_condition(catalog, cond, combined_cols, params, ctx, match_cache_allowed_in_source(tref))?
           let combined_flags : Array[(String, Bool)] = []
           for f in left.table_rowid_flags { combined_flags.push(f) }
           combined_flags.push((ralias, true))
+          let references_output = tvf_arguments_reference_output(
+            catalog, arg_exprs, OuterMeta::{ cols: left.cols, rowid_flags: left.table_rowid_flags },
+            OuterMeta::{ cols: rcols, rowid_flags: [(ralias, true)] }, ctx,
+          )
           let right_nulls : Array[Value] = []
           let right_zero_subs : Array[Int] = []
           for _ in rcols { right_nulls.push(Null); right_zero_subs.push(0) }
@@ -2774,11 +2869,19 @@ fn eval_from_ctx[C : ReadCatalog](
             let lr = left.rows[li]
             let lsub = if li < left.row_subtypes.length() { left.row_subtypes[li] } else { [] }
             let lctx = ctx.with_row_subtypes(lsub)
-            let eval_args : Array[(Value, Int)] = []
-            for ae in arg_exprs {
-              eval_args.push(eval_expr_sub(catalog, ae, left.cols, lr, None, params, lctx)?)
+            if !left_where_applied && left_where is Some(predicate) &&
+            !eval_predicate(catalog, predicate, left.cols, lr, None, params, lctx)? {
+              li = li + 1
+              continue
             }
-            let (_, typed_rows) = table_function_rows(catalog, ctx.ext, fn_name, eval_args)?
+            let typed_rows = if references_output { [] } else {
+              let eval_args : Array[(Value, Int)] = []
+              for ae in arg_exprs {
+                eval_args.push(eval_expr_sub(catalog, ae, left.cols, lr, None, params, lctx)?)
+              }
+              let (_, rows) = table_function_rows(catalog, ctx.ext, fn_name, eval_args)?
+              rows
+            }
             let mut matched_any = false
             let mut rid = 0L
             for tr in typed_rows {
@@ -2829,7 +2932,13 @@ fn eval_from_ctx[C : ReadCatalog](
         }
         _ => ()
       }
-      let (right, _) = eval_from_ctx(catalog, right_ref, None, None, params, ctx, visited_views)?
+      let right =
+      if right_first is Some(source) { source }
+      else if probe_join_input(catalog, right_ref, left, cond, ctx)? is Some(source) { source }
+      else {
+        let (source, _) = eval_from_ctx(catalog, right_ref, right_where, None, params, ctx, visited_views)?
+        source
+      }
       let combined_cols : Array[BoundCol] = []
       for c in left.cols { combined_cols.push(c) }
       match cond {
@@ -2855,7 +2964,7 @@ fn eval_from_ctx[C : ReadCatalog](
           for rc in right.cols { combined_cols.push(rc) }
         }
       }
-      let cond = prepare_join_condition(catalog, cond, combined_cols, params, ctx)?
+      let cond = prepare_join_condition(catalog, cond, combined_cols, params, ctx, match_cache_allowed_in_source(tref))?
       let equality = plan_equality_join(cond, left, right, combined_cols, ctx)?
       let combined_flags : Array[(String, Bool)] = []
       for f in left.table_rowid_flags { combined_flags.push(f) }
@@ -2922,12 +3031,49 @@ fn eval_from_ctx[C : ReadCatalog](
   }
 }
 
+/// Push terms that constrain just one input. LEFT JOIN never uses a WHERE
+/// predicate to restrict its nullable input.
+fn join_source_where(source : TableRef, where_clause : Option[Expr], ctx : EvalCtx) -> Option[Expr] {
+  guard where_clause is Some(predicate) else { return None }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(predicate, conjuncts)
+  for term in conjuncts {
+    let alias = match term {
+      MatchRowids(alias, _, false) => alias
+      InSubquery(Column(Some(alias), _), sub, false) if in_cte_column(sub, ctx) is Some(_) => alias
+      Binary(Eq, Column(Some(alias), _), value) | Binary(Eq, value, Column(Some(alias), _)) if static_match_expr(value) => alias
+      _ => continue
+    }
+    if join_source_has_alias(source, alias) { return Some(term) }
+  }
+  None
+}
+
+fn join_source_has_alias(source : TableRef, alias : String) -> Bool {
+  match source {
+    RefTable(_, name, named) => ascii_eq_ignore_case(named.unwrap_or(name), alias)
+    RefJoin(left, join_type, right, _) =>
+    join_source_has_alias(left, alias) || (!(join_type is Left) && join_source_has_alias(right, alias))
+    _ => false
+  }
+}
+
+fn join_left_predicate(left : TableRef, right : TableRef, where_clause : Option[Expr], ctx : EvalCtx) -> Option[Expr] {
+  match join_source_where(left, where_clause, ctx) {
+    Some(predicate) => Some(predicate)
+    None => join_left_equality(left, right, where_clause, ctx)
+  }
+}
+
 ///| Push a left-table equality with a constant or correlated outer column
 ///| into that table's ordinary access planner. The caller still checks WHERE.
 fn join_left_equality(left : TableRef, right : TableRef, where_clause : Option[Expr], ctx : EvalCtx) -> Option[Expr] {
-  guard left is RefTable(_, lt, la) && right is RefTable(_, rt, ra) && where_clause is Some(where) else { return None }
+  guard left is RefTable(_, lt, la) && where_clause is Some(where) else { return None }
   let left_alias = la.unwrap_or(lt)
-  let right_alias = ra.unwrap_or(rt)
+  let right_alias = match right {
+    RefTable(_, name, alias) | RefTableValued(name, _, alias) => alias.unwrap_or(name)
+    _ => return None
+  }
   if ascii_eq_ignore_case(left_alias, right_alias) { return None }
   let conjuncts : Array[Expr] = []
   collect_and_conjuncts(where, conjuncts)
@@ -2938,7 +3084,7 @@ fn join_left_equality(left : TableRef, right : TableRef, where_clause : Option[E
     else if rhs is Column(Some(qualifier), _) && ascii_eq_ignore_case(qualifier, left_alias) { lhs }
     else { continue }
     match other {
-      Param(_) | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) => return Some(expr)
+      Param(_) | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | NullLit => return Some(expr)
       Column(Some(qualifier), name) => {
         if ascii_eq_ignore_case(qualifier, left_alias) || ascii_eq_ignore_case(qualifier, right_alias) { continue }
         for enclosing in ctx.outer_scopes {
@@ -2993,6 +3139,61 @@ fn resolve_join_key(
     return Ok(found)
   }
   Ok(None)
+}
+
+/// Restrict the indexed side to keys from a small driver, then keep the regular
+/// JOIN evaluator for residual comparisons and NULL extension.
+fn probe_join_input[C : ReadCatalog](
+  catalog : C, target : TableRef, driver : BoundSource, cond : JoinCondition, ctx : EvalCtx,
+) -> Result[Option[BoundSource], SqlError] {
+  guard target is RefTable(schema_name, name, alias_opt) &&
+  cond is JoinOn(Binary(Eq, Column(Some(lt), lc), Column(Some(rt), rc))) &&
+  !ascii_eq_ignore_case(lt, rt) && catalog.get_table(name) is Some(schema) &&
+  !ext_is_vtab(ctx.ext, name) else { return Ok(None) }
+  if schema_name is None && find_cte_in_list(ctx.ctes, name) is Some(_) { return Ok(None) }
+  let alias = alias_opt.unwrap_or(schema.name)
+  let cols = table_bound_cols(schema, alias)
+  let flags = [(alias, !schema.without_rowid)]
+  let empty = BoundSource::{ cols, table_rowid_flags: flags, rows: [], row_subtypes: [] }
+  let combined : Array[BoundCol] = []
+  for col in driver.cols { combined.push(col) }
+  for col in cols { combined.push(col) }
+  let lhs = Column(Some(lt), lc)
+  let rhs = Column(Some(rt), rc)
+  guard resolve_join_key(lhs, driver, empty, combined)? is Some(a) &&
+  resolve_join_key(rhs, driver, empty, combined)? is Some(b) && a.0 != b.0 else { return Ok(None) }
+  let (_, source_key, source_aff) = if a.0 { a } else { b }
+  let (_, target_key, target_aff) = if a.0 { b } else { a }
+  if (source_aff.is_numeric() && !target_aff.is_numeric()) ||
+  (source_aff is AffText && target_aff is AffNone) { return Ok(None) }
+  // Without statistics, use the same default full-scan cost as the index planner.
+  let scan_cost = match read_stat1_for_index(catalog, schema.name, "") {
+    Some(stats) if stats.length() > 0 && stats[0] > 0L => stats[0]
+    _ => 1000L
+  }
+  if driver.rows.length().to_int64() >= scan_cost { return Ok(None) }
+  let coll = pick_comparison_collation_ctx(lhs, rhs, combined, ctx)?
+  let keys : Array[Value] = []
+  for row in driver.rows {
+    let value = apply_comparison_affinities(Null, target_aff, source_key.value(row), source_aff).1
+    if !value.is_null() { keys.push(value) }
+  }
+  let indexes = catalog.list_indexes(name)
+  let candidates : Array[Row] = []
+  for key in distinct_index_keys(keys, coll) {
+    let probe = match target_key {
+      JoinColumn(slot) => equality_probe(schema, indexes, [EqualityTerm::{ column: slot, value: key, collation: coll }])
+      JoinRowid(_) => SeekRowid(match key { Integer(id) => Some(id); Real(value) => double_to_exact_i64(value); _ => None })
+    }
+    if probe is ScanTable { return Ok(None) }
+    visit_constraint_rows(catalog, name, probe, fn(row) { candidates.push(row); Ok(true) })?
+  }
+  let ordered = if candidates.length() > 1 { rows_in_table_order(schema, candidates) } else { candidates }
+  let rows : Array[EvalRow] = []
+  for row in ordered {
+    rows.push(EvalRow::{ values: row.values, table_rowids: [(alias, !schema.without_rowid, row.rowid)] })
+  }
+  Ok(Some(BoundSource::{ ..empty, rows }))
 }
 
 struct EqualityJoin {
@@ -3064,9 +3265,19 @@ fn merge_eval_rows(a : EvalRow, b : EvalRow) -> EvalRow {
   EvalRow::{ values: vals, table_rowids: rids }
 }
 
-fn prepare_join_condition[C : ReadCatalog](catalog : C, cond : JoinCondition, cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx) -> Result[JoinCondition, SqlError] {
+fn match_cache_allowed_in_source(source : TableRef) -> Bool {
+  match source {
+    RefJoin(left, kind, right, _) =>
+    kind is Inner && match_cache_allowed_in_source(left) && match_cache_allowed_in_source(right)
+    _ => true
+  }
+}
+
+fn prepare_join_condition[C : ReadCatalog](
+  catalog : C, cond : JoinCondition, cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx, cache_rowids : Bool,
+) -> Result[JoinCondition, SqlError] {
   match cond {
-    JoinOn(expr) => Ok(JoinOn(prepare_match_predicate(catalog, expr, cols, params, ctx)?))
+    JoinOn(expr) => Ok(JoinOn(prepare_match_predicate(catalog, expr, cols, params, ctx, cache_rowids)?))
     _ => Ok(cond)
   }
 }
