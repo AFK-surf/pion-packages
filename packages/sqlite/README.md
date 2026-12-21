@@ -34,8 +34,9 @@ WAL starts a passive checkpoint at 1000 frames by default. Use
 zero to disable automatic checkpointing. In WAL mode, `PRAGMA synchronous`
 defaults to FULL. FULL and EXTRA sync each commit. NORMAL syncs new WAL
 headers and checkpoints, so ordinary commits may be lost on system crash
-or power loss. OFF skips WAL and checkpoint syncs. The SQL grammar and
-expression support follow the pinned `sqlite_sql` package.
+or power loss. OFF skips WAL and checkpoint syncs and can leave the
+database corrupted after a system crash or power loss. The SQL grammar
+and expression support follow the pinned `sqlite_sql` package.
 
 The supported PRAGMA table-valued functions are `pragma_table_info` and
 `pragma_foreign_key_check`.
