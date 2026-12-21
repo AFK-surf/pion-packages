@@ -9,12 +9,18 @@ Open a native file with `Db::open(world, path)`, a memory database with
 `Db::open_in_memory()`, or an OPFS database with `Db::open_opfs`. Use
 `Db::open_with_flags` with `OPEN_READONLY` for an existing observer file,
 or `OPEN_READWRITE | OPEN_CREATE` to create a file. Each connection has
-one owner and OPFS handle lifetimes belong to the caller. Column indices
+one owner. `OPEN_FULLMUTEX` is accepted for flag compatibility and the
+connection still belongs to that owner. OPFS handle lifetimes belong to
+the caller. Column indices
 start at zero and bind indices start at one.
 
 Independent plaintext native connections can open the same path. A writer
-holds its reservation for the write transaction and readers see committed
-rows. The persistent `-pion-lock` file coordinates write reservations.
+holds its reservation through the write transaction or an unfinished
+`RETURNING` statement. Read transactions and active table cursors keep
+their committed snapshot. The persistent `-pion-lock` file coordinates
+write reservations. In WAL mode, `-pion-readers` prevents checkpoints
+from changing main-file pages or recycling frames while a reader holds
+an older snapshot.
 Keep C SQLite connections closed while Pion owns the database. Encrypted
 files and OPFS retain exclusive ownership. `Db::exec` runs complete SQL
 statements in order and stops at the first error.
