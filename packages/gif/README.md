@@ -1,4 +1,4 @@
-# `gif` (`v0.2.0`)
+# `gif` (`v0.3.0`)
 
 Pure Pion GIF87a / GIF89a decoder and GIF89a encoder for still images and animation.
 
@@ -10,6 +10,7 @@ Pure Pion GIF87a / GIF89a decoder and GIF89a encoder for still images and animat
   - Image Descriptor (Local Color Table, sub-rectangles with clipping, 4-pass Interlaced de-interlacing).
   - High-speed variable-width LSB-first LZW decoder (`min_code_size` 2..8, 12-bit 4096-entry flat tables, 64-bit bit buffer with 48-bit batch refill, stackless backward write, Deferred Clear Code, KwKwK, malformed-code guards).
   - Full-canvas RGBA8888 animation compositor (`decode`, `decode_first_frame`) and raw de-interlaced palette-indexed decoding (`decode_indexed`).
+  - Frame-by-frame decoding of long animations without keeping every RGBA frame (`scan_frames`, `GifFrameDecoder`). It uses one canvas, or two once a `RestoreToPrevious` frame appears.
   - `DecodeLimits` bomb guard (canvas dimensions, pixel count, sub-rect pixels, frame count, total output bytes).
 
 ## Quick Usage
@@ -21,6 +22,41 @@ let img = gif::decode(raw_bytes)
 let first = gif::decode_first_frame(raw_bytes)
 let hdr = gif::probe_header(raw_bytes)
 ```
+
+## Long animations
+
+`decode` returns every composited frame, so its memory grows with the frame count. To play or
+seek a long animation, index it once and composite one frame at a time into a buffer you reuse:
+
+```pion
+import "gif"
+
+fn play(data : ImmBytes, show : (Bytes, Int) -> Unit) -> Result[Unit, String] {
+  let index = gif::scan_frames(data)?
+  let decoder = gif::GifFrameDecoder::new(index)
+  let rgba = Bytes::new(decoder.frame_bytes())
+  while decoder.next_frame_into(rgba)? is Some(k) {
+    show(rgba, index.frames[k].delay_cs)
+  }
+  Ok(())
+}
+```
+
+- **Index.** `scan_frames` reads block lengths and metadata without decompressing pixels. The
+  resulting `GifFrameIndex` is immutable and `Send`. It holds the encoded bytes, which stay
+  file-backed when they come from `fs_mmap_ro(path)` and `to_imm()`. Threads can share an index.
+  A `GifFrameDecoder` is mutable and belongs to one thread.
+- **Memory.** A decoder keeps one RGBA canvas, one frame of palette indices and one frame of
+  encoded bytes. The first `RestoreToPrevious` frame adds a second canvas.
+- **Seeking.** `decode_frame_into(k, rgba)` composites every frame between the current one and `k`,
+  because GIF frames build on each other. Moving backward starts over from frame 0 and costs `k + 1`
+  frame decodes. Pixels always equal those from `decode`.
+- **Damaged files.** `decode` rejects them as a whole. `scan_frames` lists the complete frames before
+  the damage and reports the cause in `index.damage`, so check that field when a partial animation
+  is not acceptable. A frame with corrupt pixel data has an intact container and surfaces as
+  `GifFrameError::Decode(k, cause)`. Frames before `k` remain available, later ones do not.
+- **Limits.** `scan_frames_with_limits` applies `max_total_bytes` to the RGBA size of a single
+  canvas or frame rectangle. `decode_with_limits` applies it to the sum over all frames.
 
 ## Encoding
 
@@ -68,5 +104,6 @@ pionc run --target wasm32 packages/gif/wasm_smoke
 pionc run --release --target wasm32 packages/gif/wasm_smoke
 pionc run --release packages/gif/thread_smoke
 python3 -B packages/gif/bench/bench_compare.py --out "$(mktemp -d)"
+python3 -B packages/gif/bench/bench_compare.py --play --out "$(mktemp -d)"
 sh packages/gif/bench/run_bench.sh
 ```

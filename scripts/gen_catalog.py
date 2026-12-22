@@ -154,7 +154,7 @@ PACKAGE_META = {
                ["pinyin", "hanzi", "cjk", "transliteration", "heteronyms", "拼音", "多音字", "基本区"]),
     "geodata": ("web-net", "Zero-expansion GeoIP/GeoSite binary pack, Mihomo MRS v1 rule-set decoder and Clash provider parser",
                 ["geodata", "geoip", "geosite", "mrs", "cidr", "ruleset", "clash", "mihomo", "routing", "分流"]),
-    "gif": ("media-graphics", "GIF87a/GIF89a decoding and streaming GIF89a encoding with LZW and palette quantization",
+    "gif": ("media-graphics", "GIF decoding, bounded-memory frame-by-frame playback, streaming GIF89a encoding and palette quantization",
             ["gif", "image", "animation", "lzw", "decoder", "encoder", "quantization", "frames", "动图"]),
     "git": ("core-utils", "Git plumbing: SHA-1/SHA-256 objects, trees, commits, packfiles, index and ref handling",
             ["git", "packfile", "oid", "commit", "tree", "blob", "plumbing", "版本控制"]),

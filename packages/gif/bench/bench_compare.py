@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark indexed GIF encoding and verify Go/Pion interoperability."""
+"""Benchmark GIF encoding or frame-by-frame decoding and verify Go/Pion interoperability."""
 
 import argparse
 import hashlib
@@ -19,6 +19,9 @@ CASES = (
     ("hd", 1920, 1080, 1, 4),
     ("animation", 640, 360, 24, 2),
 )
+# 960x540 inputs from `go_gif gen_<kind>`: kind and frame count.
+PLAY_CASES = (("delta", 30), ("delta", 300), ("full", 30), ("full", 300))
+PLAY_ROUNDS = 9
 
 
 def run(*args, **kwargs):
@@ -69,11 +72,64 @@ def verify_interop(pion, go, tmp):
               f"SHA-256 {hashlib.sha256(expected).hexdigest()}", flush=True)
 
 
+def stream_frames(binary, mode, path):
+    """Digest every composited frame and sample the anonymous memory of the process.
+
+    Peak RSS also counts the pages of the mapped input, which the kernel can drop."""
+    digest, anonymous = hashlib.sha256(), 0
+    with subprocess.Popen([binary, mode, path, "1"], stdout=subprocess.PIPE) as process:
+        while chunk := process.stdout.read(960 * 540 * 4):
+            digest.update(chunk)
+            status = Path(f"/proc/{process.pid}/status").read_text()
+            if "RssAnon:" in status:
+                anonymous = max(anonymous, int(status.split("RssAnon:")[1].split()[0]) * 1024)
+    if process.returncode:
+        raise SystemExit(f"{path.name}: {mode} failed")
+    return digest.hexdigest(), anonymous
+
+
+def bench_play(pion, go, tmp, out_dir):
+    cases = []
+    for kind, frames in PLAY_CASES:
+        path = tmp / f"{kind}_{frames}.gif"
+        run(go, f"gen_{kind}", path, str(frames))
+        # Every composited frame must match, not only the last one the timed runs print.
+        digest, _ = stream_frames(go, "decode_all", path)
+        whole_digest, _ = stream_frames(pion, "whole_all", path)
+        frames_digest, anonymous = stream_frames(pion, "frames_all", path)
+        if not digest == whole_digest == frames_digest:
+            raise SystemExit(f"{path.name}: composited frames differ")
+        seek = run(pion, "seek", path, str(frames - 2), stdout=subprocess.PIPE, text=True).stdout
+        report_path = out_dir / f"play_{kind}_{frames}.json"
+        run(
+            sys.executable, "-B", ROOT / "scripts/bench_compare.py",
+            "--title", f"GIF playback {kind} (960×540 × {frames} frames)",
+            "--impl", f"pion_frames={shlex.join([str(pion), 'play', str(path), '1'])}",
+            "--impl", f"pion_decode={shlex.join([str(pion), 'play_whole', str(path), '1'])}",
+            "--impl", f"go={shlex.join([str(go), 'play', str(path), '1'])}",
+            "--baseline", "go", "--bytes", str(960 * 540 * 4 * frames),
+            "--warmup", "1", "--rounds", str(PLAY_ROUNDS), "--json-out", report_path,
+        )
+        report = json.loads(report_path.read_text())
+        cases.append({
+            "kind": kind, "width": 960, "height": 540, "frames": frames,
+            "gif_bytes": path.stat().st_size,
+            "input_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "all_frames_sha256": digest,
+            "pion_frames_anonymous_bytes": anonymous,
+            "step_back_ms": int(seek.strip().removeprefix("seek_us=")) / 1000,
+            "stdout_sha256": report["sha256"],
+            "results": report["results"],
+        })
+    (out_dir / "play_results.json").write_text(json.dumps(cases, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pionc", default=os.environ.get("PIONC", "pionc"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--interop-only", action="store_true")
+    parser.add_argument("--play", action="store_true", help="benchmark decoding instead of encoding (needs Linux /proc)")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="gif-encode-") as directory:
@@ -84,6 +140,9 @@ def main():
         run("go", "build", "-o", go, ".", cwd=HERE / "go")
         verify_interop(pion, go, tmp)
         if args.interop_only:
+            return
+        if args.play:
+            bench_play(pion, go, tmp, args.out)
             return
 
         cases = []

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 func buildPalette256() color.Palette {
@@ -132,13 +133,13 @@ func generateCorpora(outDir string) error {
 	return nil
 }
 
-// Composite decoded Go gif.GIF into full-canvas RGBA8888 frames matching GIF89a / browser semantics.
-func compositeGoGif(g *gif.GIF) [][]byte {
+// Composite decoded Go gif.GIF frames on one RGBA8888 canvas matching GIF89a / browser
+// semantics. show sees the canvas after each frame and must copy what it keeps.
+func compositeGoGif(g *gif.GIF, show func(canvas []byte)) {
 	cw := g.Config.Width
 	ch := g.Config.Height
 	canvasBytes := cw * ch * 4
 	canvas := make([]byte, canvasBytes)
-	out := make([][]byte, len(g.Image))
 
 	for fi, palImg := range g.Image {
 		b := palImg.Bounds()
@@ -200,9 +201,7 @@ func compositeGoGif(g *gif.GIF) [][]byte {
 			}
 		}
 
-		snap := make([]byte, canvasBytes)
-		copy(snap, canvas)
-		out[fi] = snap
+		show(canvas)
 
 		if disp == gif.DisposalBackground && x1 > x0 && y1 > y0 {
 			rowBytes := (x1 - x0) * 4
@@ -218,17 +217,28 @@ func compositeGoGif(g *gif.GIF) [][]byte {
 			}
 		}
 	}
-	return out
 }
 
 func main() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: go_gif_bench gen <out_dir> | <decode_all|decode_first|encode_raw> <input_file> <iters>")
+		fmt.Fprintln(os.Stderr, "usage: go_gif_bench gen <out_dir> | <gen_delta|gen_full> <out_file> <frames> | <decode_all|decode_first|play|encode_raw> <input_file> <iters>")
 		os.Exit(1)
 	}
 	mode := os.Args[1]
 	if mode == "gen" {
 		if err := generateCorpora(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if strings.HasPrefix(mode, "gen_") && len(os.Args) == 4 {
+		count, err := strconv.Atoi(os.Args[3])
+		if err != nil || count < 1 {
+			fmt.Fprintln(os.Stderr, "invalid frame count")
+			os.Exit(1)
+		}
+		if err := generateLong(os.Args[2], count, mode == "gen_full"); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -305,11 +315,29 @@ func main() {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
-			lastFrames = compositeGoGif(g)
+			lastFrames = lastFrames[:0]
+			compositeGoGif(g, func(canvas []byte) {
+				lastFrames = append(lastFrames, bytes.Clone(canvas))
+			})
 		}
 		for _, f := range lastFrames {
 			_, _ = os.Stdout.Write(f)
 		}
+		return
+	}
+
+	if mode == "play" {
+		var shown []byte
+		for i := 0; i < iters; i++ {
+			g, err := gif.DecodeAll(bytes.NewReader(data))
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			shown = make([]byte, g.Config.Width*g.Config.Height*4)
+			compositeGoGif(g, func(canvas []byte) { copy(shown, canvas) })
+		}
+		_, _ = os.Stdout.Write(shown)
 		return
 	}
 
