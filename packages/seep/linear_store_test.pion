@@ -1,0 +1,316 @@
+import "crypto"
+import "dstate_sync"
+import "tls13"
+
+fn reference_state_summary(
+  store : dstate_sync::SyncStore, keys : Array[String], epoch_key : Bytes, tip : Bytes, epoch : Bytes,
+) -> Bytes {
+  // Preserve the old unsigned UTF-8 order independently of the store's cache.
+  for i in 1..<keys.length() {
+    let key = keys[i]
+    let bytes = key.to_bytes()
+    let mut j = i
+    while j > 0 && dstate_sync::compare_bytes(keys[j - 1].to_bytes(), bytes) > 0 {
+      keys[j] = keys[j - 1]
+      j = j - 1
+    }
+    keys[j] = key
+  }
+  let live = crypto::Blake3Hasher::new()
+  for key in keys {
+    if store.entity_state_digest(key) is Some(digest) {
+      let name = key.to_bytes()
+      let record = Writer::new(name.length() + 4)
+      record.field(name)
+      live.update(must(record.finish()))
+      live.update(digest)
+    }
+  }
+  let input = live.finalize().concat(store.causal_context().canonical_bytes()).concat(tip).concat(epoch)
+  mac32(crypto::blake3_derive_key("seep/3 state summary", epoch_key), input).slice(0, 16)
+}
+
+test "an older peer's pure deletion reaches the leading peer before it receives its missing range" {
+  let domain = test_domain()
+  let a = test_identity(domain, 815)
+  let b = test_identity(domain, 816)
+  let roster = test_roster(domain, [a, b])
+  let actor = a.card.actor_id()
+  let older = dstate_sync::SyncStore::new()
+  if older.apply_batch_checked(new_item_delta(actor, 1)).is_err() { panic("seed rejected") }
+  let ahead = older.clone()
+  if ahead.apply_batch_checked(new_item_delta(actor, 2)).is_err() { panic("second item rejected") }
+  let deletion = dstate_sync::DeltaBatch::empty()
+  let _ = deletion.ctx.insert_range(actor, 1L, 2L)
+  guard older.apply_batch_checked(deletion) is Ok(outcome) && outcome.entries_changed > 0 && !outcome.ctx_advanced else {
+    panic("expected a pure deletion at unchanged coverage")
+  }
+  let left = reactor_node(domain, roster, a, ahead)
+  let right = reactor_node(domain, roster, b, older)
+  right.hold = true
+  let reactor = Reactor::new([left, right])
+  let link = reactor.connect(0, 1)
+  reactor.pump()
+  if left.engine.store.is_live("item-1") || !left.engine.store.is_live("item-2") ||
+  right.engine.store.is_live("item-2") {
+    panic("the lagging peer's deletion must arrive before its pending range commits")
+  }
+  guard right.held_token is Some(token) else { panic("missing receiver durability fence") }
+  right.hold = false
+  reactor.enqueue(1, SeepEvent::DurableAck(token, true))
+  reactor.pump()
+  if !left.engine.is_synchronized(link) || !right.engine.is_synchronized(link) ||
+  left.engine.summary() != right.engine.summary() { panic("peers failed to converge") }
+}
+
+test "cell-only preparation preserves cached summary through rejection and matches durable replay" {
+  let domain = test_domain()
+  let a = test_identity(domain, 817)
+  let roster = test_roster(domain, [a])
+  let keys = must(roster.open_epoch(a))
+  let actor = a.card.actor_id()
+  let store = dstate_sync::SyncStore::new()
+  let seed = new_item_delta(actor, 1)
+  if store.apply_batch_checked(seed).is_err() { panic("seed rejected") }
+  let engine = must(SeepEngine::new(domain, a, roster, keys, store))
+  let before = engine.summary()
+  let projection = engine.snapshot().canonical_projection()
+  let edit = dstate_sync::DeltaBatch::empty()
+  let _ = edit.ctx.insert_range(actor, 2L, 3L)
+  let birth = seed.entities[0].1.birth_ver
+  let clock = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 3L, 3L, actor)
+  edit.cells.push(dstate_sync::Cell::new("item-1", "label", birth, clock, dstate_sync::CellValue::Str("updated")))
+  let staged = engine.step(SeepEvent::LocalDelta(edit), 1L)
+  guard staged.length() == 1 && staged[0] is SeepEffect::PersistDelta(token, _) else { panic("edit did not stage") }
+  if engine.summary() != before || engine.snapshot().canonical_projection() != projection {
+    panic("preparation changed the visible snapshot")
+  }
+  let failed = engine.step(SeepEvent::DurableAck(token, false), 1L)
+  guard failed.length() == 1 && failed[0] is SeepEffect::Fault(None, SeepError::Storage) else { panic("missing persistence failure") }
+  if engine.summary() != before || engine.snapshot().canonical_projection() != projection {
+    panic("failed edit changed the visible snapshot")
+  }
+  let retry = engine.step(SeepEvent::LocalDelta(edit), 2L)
+  guard retry.length() == 1 && retry[0] is SeepEffect::PersistDelta(token, durable) else { panic("retry rejected") }
+  let _ = engine.step(SeepEvent::DurableAck(token, true), 2L)
+  let bytes = must(encode_delta_batch(durable))
+  if store.apply_batch_checked(must(decode_delta_batch(bytes))).is_err() { panic("replay rejected") }
+  let reopened = must(SeepEngine::new(domain, a, roster, keys, store))
+  if engine.summary() == before || engine.summary() != reopened.summary() ||
+  engine.summary() != reference_state_summary(store, ["item-1"], keys.read, roster.tip(), roster.epoch_id()) {
+    panic("locally committed, reopened, and reference summaries differ")
+  }
+
+  let unknown = dstate_sync::DeltaBatch::empty()
+  let _ = unknown.ctx.insert_dot(actor, 4L)
+  let context_only = engine.step(SeepEvent::LocalDelta(unknown), 3L)
+  guard context_only.length() == 1 && context_only[0] is SeepEffect::PersistDelta(context_token, _) else {
+    panic("unseen dots without entries still require persistence")
+  }
+  if engine.store.causal_context().contains(actor, 4L) {
+    panic("context-only change leaked before acknowledgement")
+  }
+  let _ = engine.step(SeepEvent::DurableAck(context_token, true), 3L)
+  if !engine.store.causal_context().contains(actor, 4L) {
+    panic("acknowledged context-only change was lost")
+  }
+}
+
+test "slow local waves retain an in-flight offer and a blob registration can join it" {
+  let domain = test_domain()
+  let a = test_identity(domain, 818)
+  let b = test_identity(domain, 819)
+  let roster = test_roster(domain, [a, b])
+  let seeded = dstate_sync::SyncStore::new()
+  for i in 1..<9 {
+    if seeded.apply_batch_checked(new_item_delta(a.card.actor_id(), i)).is_err() { panic("seed rejected") }
+  }
+  let left = reactor_node(domain, roster, a, seeded)
+  let right = reactor_node(domain, roster, b, seeded)
+  let reactor = Reactor::new([left, right])
+  let link = reactor.connect(0, 1)
+  reactor.pump()
+  for i in 9..<12 {
+    reactor.enqueue(0, SeepEvent::LocalDelta(new_item_delta(a.card.actor_id(), i)))
+    reactor.pump()
+  }
+  guard left.engine.offer_deadline is Some(pending) else { panic("offer not deferred") }
+  let latest = pending.latest
+  reactor.now = 60L
+  reactor.enqueue(0, SeepEvent::LocalDelta(new_item_delta(a.card.actor_id(), 12)))
+  reactor.pump()
+  guard left.engine.offer_deadline is Some(pending) && pending.latest == latest &&
+  pending.due == 100L && left.engine.summary_cache.is_none() else { panic("slow wave reset the burst") }
+  let blob = must(build_blob_manifest("blob".to_bytes()))
+  reactor.enqueue(0, SeepEvent::RegisterBlob(blob, "\x01".to_bytes(), false))
+  reactor.pump()
+  if left.engine.offer_deadline.is_none() || left.engine.summary_cache.is_some() {
+    panic("blob registration published the dirty summary early")
+  }
+  reactor.now = pending.due
+  reactor.enqueue(0, SeepEvent::Timer)
+  reactor.pump()
+  if !left.engine.is_synchronized(link) || !right.engine.is_synchronized(link) {
+    panic("the retained offer did not flush")
+  }
+}
+
+test "summary uses the original byte order across non-ASCII keys" {
+  let store = dstate_sync::SyncStore::new()
+  let keys = ["😀", "é", "az", "Ω", "à", "a"]
+  for i in 0..<keys.length() {
+    let seq = i.to_int64() + 1L
+    let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq, seq, sample_bytes(16, 1))
+    let _ = store.apply_local_entity(keys[i], dstate_sync::EntityLifecycle::live(birth))
+  }
+  let epoch_key = sample_bytes(32, 4)
+  let tip = sample_bytes(32, 5)
+  let epoch = sample_bytes(32, 6)
+  if state_summary(store, epoch_key, tip, epoch) != reference_state_summary(store, keys, epoch_key, tip, epoch) {
+    panic("cached summary differs from the original byte order")
+  }
+}
+
+fn assert_local_rejected(effects : Array[SeepEffect]) -> Unit {
+  let mut denied = false
+  for effect in effects {
+    if effect is SeepEffect::Fault(None, SeepError::Authentication) { denied = true }
+    if effect is SeepEffect::PersistDelta(_, _) { panic("unauthorized local change reached persistence") }
+  }
+  if !denied { panic("missing local authorization rejection") }
+}
+
+test "local writer cannot persist causal coverage from a read-only member" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 821)
+  let reader = test_identity(domain, 822)
+  let roster = test_roster(domain, [owner])
+  let _ = must(roster.sign_admit(owner, reader.device_card(), rnd(823), sample_bytes(32, 194), rnd(824), rnd(825), MemberRole::ReadOnly))
+  let engine = must(SeepEngine::new(domain, owner, roster, must(roster.open_epoch(owner)), dstate_sync::SyncStore::new()))
+  let before = engine.summary()
+  let batch = dstate_sync::DeltaBatch::empty()
+  let _ = batch.ctx.insert_dot(reader.card.actor_id(), 1L)
+  assert_local_rejected(engine.step(SeepEvent::LocalDelta(batch), 0L))
+  if engine.summary() != before || !engine.store.causal_context().is_empty() { panic("unauthorized coverage changed state") }
+}
+
+test "queued local write is rechecked after roster revocation" {
+  let domain = test_domain()
+  let owner = test_identity(domain, 826)
+  let writer = test_identity(domain, 827)
+  let roster = test_roster(domain, [owner, writer])
+  let keys = must(roster.open_epoch(writer))
+  let engine = must(SeepEngine::new(domain, writer, roster, keys, dstate_sync::SyncStore::new()))
+  let first = engine.step(SeepEvent::LocalDelta(new_item_delta(writer.card.actor_id(), 1)), 0L)
+  guard first.length() == 1 && first[0] is SeepEffect::PersistDelta(token, _) else { panic("missing initial persistence") }
+  let delayed = engine.step(SeepEvent::LocalDelta(new_item_delta(writer.card.actor_id(), 2)), 1L)
+  if delayed.length() != 0 || engine.queued.length() != 1 { panic("second write should queue") }
+  let revoked = roster.copy()
+  let _ = must(revoked.sign_revoke(owner, writer.card.fingerprint, rnd(828)))
+  let _ = engine.step(SeepEvent::RosterChanged(revoked, keys), 2L)
+  if engine.roster.can_write(writer.card.fingerprint) { panic("revocation was not installed") }
+  assert_local_rejected(engine.step(SeepEvent::DurableAck(token, true), 3L))
+  if !engine.store.is_live("item-1") || engine.store.is_live("item-2") { panic("wrong durable state after revocation") }
+}
+
+enum PageInterruption { BeforeAck; AfterAck; FailedLastPage }
+
+fn page_token(effects : Array[SeepEffect]) -> Int {
+  for effect in effects {
+    if effect is SeepEffect::PersistDelta(token, _) { return token }
+  }
+  panic("page did not stage")
+}
+
+fn check_interrupted_page(interruption : PageInterruption) -> Unit {
+  let domain = test_domain()
+  let a = test_identity(domain, 829)
+  let b = test_identity(domain, 830)
+  let c = test_identity(domain, 831)
+  let roster = test_roster(domain, [a, b, c])
+  let reactor = Reactor::new([
+    reactor_node(domain, roster, a, dstate_sync::SyncStore::new()),
+    reactor_node(domain, roster, b, dstate_sync::SyncStore::new()),
+    reactor_node(domain, roster, c, dstate_sync::SyncStore::new()),
+  ])
+  let ab = reactor.connect(0, 1)
+  let bc = reactor.connect(1, 2)
+  reactor.pump()
+  let relay = reactor.nodes[1].engine
+  let observer = reactor.nodes[2].engine
+  guard relay.connections.get(ab) is Some(source) && observer.connections.get(bc) is Some(receiver) else {
+    panic("chain streams did not bind")
+  }
+  let id = 88
+  relay.leases.set(id, WantLease::{ conn: ab, body: WantBody::FollowUpDelta(dstate_sync::DotContext::new()), staged: false, committed_part: false })
+  must(relay.accept_data(source, id, DataBody::DeltaPart(new_item_delta(a.card.actor_id(), 1), true)))
+  let staged : Array[SeepEffect] = []
+  relay.start_persistence(staged)
+  let token = page_token(staged)
+  if relay.store.is_live("item-1") || observer.store.is_live("item-1") { panic("uncommitted page escaped its fence") }
+  let mut publication : Array[SeepEffect] = []
+  match interruption {
+    BeforeAck => {
+      let close = relay.step(SeepEvent::StreamClosed(ab), 0L)
+      for effect in close {
+        if effect is SeepEffect::Write(stream, _) && stream == bc { panic("stream close advertised a pending page") }
+      }
+      publication = relay.step(SeepEvent::DurableAck(token, true), 0L)
+    }
+    AfterAck => {
+      let _ = relay.step(SeepEvent::DurableAck(token, true), 0L)
+      publication = relay.step(SeepEvent::StreamClosed(ab), 0L)
+    }
+    FailedLastPage => {
+      let _ = relay.step(SeepEvent::DurableAck(token, true), 0L)
+      must(relay.accept_data(source, id, DataBody::DeltaPart(new_item_delta(a.card.actor_id(), 2), false)))
+      let last : Array[SeepEffect] = []
+      relay.start_persistence(last)
+      publication = relay.step(SeepEvent::DurableAck(page_token(last), false), 0L)
+    }
+  }
+  let responses : Array[SeepEffect] = []
+  let mut announced = false
+  for effect in publication {
+    if effect is SeepEffect::Write(stream, bytes) {
+      if stream != bc { panic("wrote to the abandoned stream") }
+      let decoded = match receiver.tls {
+        Client(client) => client.feed(bytes)
+        Server(server) => server.feed(bytes)
+      }
+      guard decoded is Ok(outputs) else { panic("invalid publication frame") }
+      for output in outputs {
+        if output is tls13::Output::AppData(data) {
+          for message in must(receiver.decoder.push(data)) {
+            guard message is WireMessage::Offer(offer) && offer.receipts.length() == 0 &&
+            offer.ctx.equals(relay.store.causal_context()) else { panic("unexpected publication or receipt") }
+            must(observer.on_message(receiver, message, responses))
+            announced = true
+          }
+        }
+      }
+    }
+  }
+  if !announced { panic("surviving peer did not receive the committed page offer") }
+  observer.schedule(responses)
+  for effect in responses {
+    if effect is SeepEffect::Write(stream, bytes) { reactor.send(2, stream, bytes) }
+  }
+  reactor.pump()
+  if !observer.store.is_live("item-1") || observer.store.is_live("item-2") ||
+  relay.leases.get(id).is_some() || !observer.is_synchronized(bc) {
+    panic("surviving peer did not converge to the committed prefix")
+  }
+}
+
+test "interrupted paging publishes the committed prefix after a pre-ACK disconnect" {
+  check_interrupted_page(BeforeAck)
+}
+
+test "interrupted paging publishes the committed prefix after a post-ACK disconnect" {
+  check_interrupted_page(AfterAck)
+}
+
+test "interrupted paging publishes the committed prefix after a failed final page" {
+  check_interrupted_page(FailedLastPage)
+}
