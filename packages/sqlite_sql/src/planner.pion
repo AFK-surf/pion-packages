@@ -13,6 +13,7 @@ pub struct IndexPlan {
   order_by_satisfied : Bool
   order_by_prefix : Int
   group_by_satisfied : Bool
+  distinct_ordered : Bool
   reverse : Bool
   eq_prefix : Array[Value]
   lower : Option[(Value, Bool)]
@@ -2154,6 +2155,8 @@ fn plan_rowid_range_access[C : ReadCatalog](
   let mut empty = false
   let _ = outer_aliases
   for conj in conjuncts {
+    // A later bound could skip rows that would evaluate this predicate.
+    if !expr_is_pure_infallible_where_term(conj, ctx.ext) { break }
     match conj {
       Binary(op, lhs, rhs) => {
         let (matched_op, rhs_e) =
@@ -2273,8 +2276,12 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
   let conjuncts : Array[Expr] = []
   match where_clause {
     Some(w) => collect_and_conjuncts(w, conjuncts)
-    None => if forced_index is None && order_by.length() == 0 && group_by.length() == 0 { return None }
+    None => ()
   }
+  let covering_scan = where_clause is None && select_for_covering is Some(sel) &&
+  covering_scan_select(sel, schema, cols, ctx)
+  if where_clause is None && forced_index is None && order_by.length() == 0 &&
+  group_by.length() == 0 && !covering_scan { return None }
   // A full index scan chosen for sorting can reorder residual WHERE evaluation.
   let mut safe_to_reorder_where = true
   if order_by.length() > 0 && !has_limit && forced_index is None {
@@ -2738,7 +2745,9 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
     let reverse = order_by_satisfied && prefix_reverse
     let group_by_satisfied = index_satisfies_group_by(schema, ix, alias, cols, eq_prefix.length(), eq_colls, group_by)
     let full_scan_for_order = order_by_satisfied && (has_limit || is_pk || safe_to_reorder_where)
-    if eq_prefix.length() == 0 && !has_range && forced_index is None && !full_scan_for_order && !group_by_satisfied && !(is_partial && partial_matched && !has_null_eq) {
+    let full_covering_candidate = covering_scan && !is_partial && !is_pk
+    if eq_prefix.length() == 0 && !has_range && forced_index is None && !full_scan_for_order && !group_by_satisfied &&
+    !full_covering_candidate && !(is_partial && partial_matched && !has_null_eq) {
       continue
     }
     let is_covering = match select_for_covering {
@@ -2756,6 +2765,12 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
         None => false
       }
     }
+    let distinct_ordered = is_covering && full_covering_candidate && select_for_covering is Some(sel) &&
+    sel.distinct && index_distinct_prefix(sel, ix, cols)
+    let full_covering_scan = full_covering_candidate && is_covering &&
+    (distinct_ordered || ix.columns.length() < cols.length())
+    if eq_prefix.length() == 0 && !has_range && forced_index is None && !full_scan_for_order && !group_by_satisfied &&
+    !full_covering_scan && !(is_partial && partial_matched && !has_null_eq) { continue }
     // Estimate cost using `sqlite_stat1` if available, else heuristic.
     let mut est_cost =
     match read_stat1_for_index(catalog, schema.name, ix.name) {
@@ -2803,6 +2818,10 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
         est_cost = est_cost * 0.5
       }
     }
+    if full_covering_scan {
+      let width = (ix.columns.length() + 1).to_double() / (cols.length() + 1).to_double()
+      est_cost = est_cost * width * (if distinct_ordered { 0.5 } else { 1.0 })
+    }
     // Only use an index if strictly cheaper than full table scan!
     let cost_against_scan = if is_covering { est_cost * 0.9 } else { est_cost }
     if cost_against_scan < base_scan_cost || forced_index is Some(_) {
@@ -2822,6 +2841,7 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
         order_by_satisfied,
         order_by_prefix,
         group_by_satisfied,
+        distinct_ordered,
         reverse,
         eq_prefix,
         lower,
@@ -2887,13 +2907,19 @@ fn plan_index_or_access[C : ReadCatalog](
   select_for_covering : Option[SelectStmt] = None,
   needed_for_covering : Option[Array[Bool]] = None,
   eqp_mode : Bool = false,
-) -> Option[(Expr, IndexPlan, IndexPlan)] {
+) -> Option[IndexOrAccess] {
   guard where_clause is Some(predicate) && !ext_is_vtab(ctx.ext, schema.name) else { return None }
   let conjuncts : Array[Expr] = []
   collect_and_conjuncts(predicate, conjuncts)
-  for term in conjuncts {
-    guard term is Binary(Or, lhs, rhs) &&
-    or_range_branch(lhs, cols) is Some((left, left_lower, left_upper)) &&
+  for i, term in conjuncts {
+    guard term is Binary(Or, lhs, rhs) else { continue }
+    let extra_terms : Array[Expr] = []
+    for j, extra in conjuncts { if i != j { extra_terms.push(extra) } }
+    if lhs is Binary(And, _, _) || rhs is Binary(And, _, _) {
+      if plan_compound_or_seeks(catalog, schema, alias, lhs, rhs, cols, params, ctx, extra_terms,
+        select_for_covering, needed_for_covering, eqp_mode) is Some(plan) { return Some(plan) }
+    }
+    guard or_range_branch(lhs, cols) is Some((left, left_lower, left_upper)) &&
     or_range_branch(rhs, cols) is Some((right, right_lower, right_upper)) &&
     exprs_same_in_scope(left, right, cols) else { continue }
     let paired = left_lower is Some(_) && left_upper is Some(_) && right_lower is Some(_) && right_upper is Some(_)
@@ -2925,7 +2951,7 @@ fn plan_index_or_access[C : ReadCatalog](
     let first = plan_branch(lhs, left_lower, left_upper)
     let second = plan_branch(rhs, right_lower, right_upper)
     if first is Some(a) && second is Some(b) && a.is_range && b.is_range && a.index_name == b.index_name {
-      return Some((lhs, a, b))
+      return Some(IndexOrAccess::{ lhs, rhs, residual: extra_terms, first: a, second: b })
     }
   }
   None
@@ -3056,7 +3082,7 @@ fn explain_stmt_plan[C : ReadCatalog](
     Select(sel) => explain_select_plan(catalog, sel, parent, eqp, params, ctx, rows)
     Insert(ins) =>
     match ins.source {
-      SelectSource(sel) => explain_select_plan(catalog, sel, parent, eqp, params, ctx, rows)
+      SelectSource(sel) => explain_select_plan(catalog, sel, parent, eqp, params, ctx, rows, tuple_lists=true)
       _ => {
         let _ = push_eqp_row(rows, eqp, parent, "SCAN CONSTANT ROW")
         Ok(())
@@ -3147,7 +3173,7 @@ fn eqp_select_number(sub : SelectStmt, eqp : ExplainPlanState) -> Int {
   0
 }
 
-fn explain_scalar_subqueries[C : ReadCatalog](
+fn explain_nested_subqueries[C : ReadCatalog](
   catalog : C,
   source : Option[TableRef],
   subqueries : Array[SelectStmt],
@@ -3156,6 +3182,7 @@ fn explain_scalar_subqueries[C : ReadCatalog](
   params : QueryParams,
   ctx : EvalCtx,
   rows : Array[Array[Value]],
+  list_subqueries : Bool = false,
 ) -> Result[Unit, SqlError] {
   if subqueries.length() == 0 { return Ok(()) }
   let outer = execution_outer_meta(ctx)
@@ -3166,10 +3193,11 @@ fn explain_scalar_subqueries[C : ReadCatalog](
   for sub in subqueries {
     let uncorrelated = validate_select_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) is Ok(())
     if !uncorrelated && validate_select_ctx(catalog, sub, outer, ctx.ctes, [], ctx.ext) is Err(_) { continue }
-    let detail = (if uncorrelated { "SCALAR SUBQUERY " } else { "CORRELATED SCALAR SUBQUERY " }) +
-    eqp_select_number(sub, eqp).to_string()
-    let id = push_eqp_row(rows, eqp, parent, detail)
-    explain_select_plan(catalog, sub, id, ExplainPlanState::{ ..eqp, scalar_context: true }, params, sub_ctx, rows)?
+    let prefix = if uncorrelated { "" } else { "CORRELATED " }
+    let kind = if list_subqueries { "LIST SUBQUERY " } else { "SCALAR SUBQUERY " }
+    let id = push_eqp_row(rows, eqp, parent, prefix + kind + eqp_select_number(sub, eqp).to_string())
+    let nested_eqp = if list_subqueries { eqp } else { ExplainPlanState::{ ..eqp, scalar_context: true } }
+    explain_select_plan(catalog, sub, id, nested_eqp, params, sub_ctx, rows)?
   }
   Ok(())
 }
@@ -3182,6 +3210,7 @@ fn explain_select_plan[C : ReadCatalog](
   params : QueryParams,
   ctx_in : EvalCtx,
   rows : Array[Array[Value]],
+  tuple_lists : Bool = false,
 ) -> Result[Unit, SqlError] {
   let outer = execution_outer_meta(ctx_in)
   let ctx = if sel.with_clause is Some(wc) {
@@ -3240,6 +3269,7 @@ fn explain_select_plan[C : ReadCatalog](
   } else { sel }
   let order_by_prefix : Array[Int] = [0]
   let group_by_satisfied : Array[Bool] = [false]
+  let distinct_ordered = [false]
   let is_single_table = match sel.from { Some(RefTable(_, _, _, _)) => true; _ => false }
   let can_plan_order_by = match sel.from {
     Some(RefTable(_, _, _, _)) | Some(RefJoin(_, _, _, _)) | Some(RefTableValued(_, _, _)) => true
@@ -3284,12 +3314,18 @@ fn explain_select_plan[C : ReadCatalog](
       has_limit=has_limit,
       order_by_prefix=order_by_prefix,
       group_by_satisfied=group_by_satisfied,
+      distinct_ordered=distinct_ordered,
       outer_aliases=outer_aliases,
     )?
   }
   let filters : Array[SelectStmt] = []
   visit_optional_expr(sel.where_clause, fn(e) { visit_expr_subqueries(e, fn(sub) { filters.push(sub) }) })
-  explain_scalar_subqueries(catalog, sel.from, filters, parent, eqp, params, ctx, rows)?
+  explain_nested_subqueries(catalog, sel.from, filters, parent, eqp, params, ctx, rows)?
+  if tuple_lists && sel.where_clause is Some(predicate) {
+    let lists : Array[SelectStmt] = []
+    collect_tuple_list_filters(predicate, lists)
+    explain_nested_subqueries(catalog, sel.from, lists, parent, eqp, params, ctx, rows, list_subqueries=true)?
+  }
   if sel.group_by.length() > 0 && !group_by_satisfied[0] {
     let _ = push_eqp_row(rows, eqp, parent, "USE TEMP B-TREE FOR GROUP BY")
   }
@@ -3298,8 +3334,8 @@ fn explain_select_plan[C : ReadCatalog](
   visit_optional_expr(sel.having, visit)
   collect_select_items(sel.columns, visit)
   for ob in sel.order_by { visit(ob.expr) }
-  explain_scalar_subqueries(catalog, sel.from, output, parent, eqp, params, ctx, rows)?
-  if sel.distinct {
+  explain_nested_subqueries(catalog, sel.from, output, parent, eqp, params, ctx, rows)?
+  if sel.distinct && !distinct_ordered[0] {
     let _ = push_eqp_row(rows, eqp, parent, "USE TEMP B-TREE FOR DISTINCT")
   }
   let remaining = sel.order_by.length() - order_by_prefix[0]
@@ -3383,6 +3419,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
   is_left_join_right : Bool = false,
   join_on : Option[Expr] = None,
   join_input : Bool = false,
+  distinct_ordered : Array[Bool] = [false],
 ) -> Result[Unit, SqlError] {
   let lj_suffix = if is_left_join_right { " LEFT-JOIN" } else { "" }
   match tref {
@@ -3396,11 +3433,6 @@ fn explain_table_ref_plan[C : ReadCatalog](
             if eqp.vdbe is Some(trace) {
               trace.push(vdbe_access(catalog, schema, alias, cols, select_for_covering, index, covering, seek, reverse, ordered))
             }
-          }
-          if hint is NotIndexed {
-            access(None, false, Scan, false, false)
-            let _ = push_eqp_row(rows, eqp, parent, "SCAN " + label + lj_suffix)
-            return Ok(())
           }
           let forced = validate_index_hint(catalog, schema, alias, hint, combine_opt_and(where_clause, hint_predicates), cols)?
           let forced_name = match forced { Some(ix) => Some(ix.name); None => None }
@@ -3434,7 +3466,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
             outer_aliases=outer_aliases,
             eqp_mode=true,
           ) } else { None }
-          let sec_plan = plan_secondary_index_access(
+          let sec_plan = if hint is NotIndexed { None } else { plan_secondary_index_access(
             catalog,
             schema,
             alias,
@@ -3450,7 +3482,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
             outer_aliases=outer_aliases,
             eqp_mode=true,
             eqp_join_input=join_input,
-          )
+          ) }
           if rowid_range_plan is Some(rp) {
             let sec_beats_rowid = match sec_plan {
               Some(sp) => sp.eq_prefix.length() > 0 && !rp.order_by_satisfied
@@ -3464,6 +3496,13 @@ fn explain_table_ref_plan[C : ReadCatalog](
               let _ = push_eqp_row(rows, eqp, parent, "SEARCH " + label + " USING INTEGER PRIMARY KEY (" + rp.pred_desc + ")" + lj_suffix)
               return Ok(())
             }
+          }
+          if hint is NotIndexed {
+            let direction = if ext_is_vtab(ctx.ext, schema.name) { None } else { rowid_satisfies_order_by(schema, alias, cols, order_by) }
+            if direction is Some(_) { order_by_prefix[0] = order_by.length() }
+            access(None, false, Scan, direction.unwrap_or(false), direction is Some(_))
+            let _ = push_eqp_row(rows, eqp, parent, "SCAN " + label + lj_suffix)
+            return Ok(())
           }
           let in_plan = match plan_index_in_access(
             catalog,
@@ -3512,9 +3551,9 @@ fn explain_table_ref_plan[C : ReadCatalog](
             return Ok(())
           }
           if forced is None && sec_plan is None &&
-          plan_index_or_access(catalog, schema, alias, where_clause, cols, params, ctx, select_for_covering=select_for_covering, eqp_mode=true) is Some((_, first, second)) {
+          plan_index_or_access(catalog, schema, alias, where_clause, cols, params, ctx, select_for_covering=select_for_covering, eqp_mode=true) is Some(or_plan) {
             let root = push_eqp_row(rows, eqp, parent, "MULTI-INDEX OR")
-            for branch, plan in [first, second] {
+            for branch, plan in [or_plan.first, or_plan.second] {
               if eqp.vdbe is Some(_) {
                 access(Some(plan.index_name), plan.is_covering, vdbe_index_seek(catalog, schema, plan), plan.reverse, false)
               }
@@ -3530,6 +3569,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
                 access(Some(plan.index_name), plan.is_covering, vdbe_index_seek(catalog, schema, plan), plan.reverse, plan.order_by_satisfied)
               }
               order_by_prefix[0] = plan.order_by_prefix
+              if plan.distinct_ordered { distinct_ordered[0] = true }
               if plan.group_by_satisfied { group_by_satisfied[0] = true }
               let detail = format_eqp_index_access(
                 plan.is_primary_key,
@@ -3570,6 +3610,9 @@ fn explain_table_ref_plan[C : ReadCatalog](
         }
         None => {
           if hint is IndexedBy(req) { return Err(Bind("no such index: " + req)) }
+          if is_sqlite_schema_name(table_name) && schema_rowid_order(label, order_by) is Some(_) {
+            order_by_prefix[0] = order_by.length()
+          }
           let _ = push_eqp_row(rows, eqp, parent, "SCAN " + label + lj_suffix)
           Ok(())
         }

@@ -2911,6 +2911,7 @@ fn execute_select_core_full[C : ReadCatalog](
   let early_stop_limit : Option[Int64] = if stmt.order_by.length() == 0 { limit_cap } else { None }
   let order_by_satisfied_box : Array[Bool] = [false]
   let group_by_satisfied_box : Array[Bool] = [false]
+  let distinct_ordered = [false]
   let plan_group_by : Array[Expr] =
   if !has_window && resolved_group_by.length() > 0 && stmt.from is Some(RefTable(_, _, _, _)) {
     resolved_group_by
@@ -2991,6 +2992,8 @@ fn execute_select_core_full[C : ReadCatalog](
             group_by=plan_group_by,
             group_by_satisfied_out=Some(group_by_satisfied_box),
             expression_covering=if !is_agg && !has_window && tref is RefTable(_, _, _, _) { Some((stmt, covering_expressions)) } else { None },
+            aggregate_covering_select=if is_agg && !has_window { Some(stmt) } else { None },
+            distinct_ordered=distinct_ordered,
           )?
         }
       }
@@ -3222,6 +3225,11 @@ fn execute_select_core_full[C : ReadCatalog](
       )?
       row_keys.push((kv, kcoll))
     }
+    if distinct_ordered[0] && projected_rows.length() > 0 &&
+    distinct_adjacent_equal(projected_rows[projected_rows.length() - 1], out_row, out_meta) {
+      si = si + 1
+      continue
+    }
     projected_rows.push(out_row)
     projected_subs.push(out_sub)
     sort_keys.push(row_keys)
@@ -3230,7 +3238,7 @@ fn execute_select_core_full[C : ReadCatalog](
   let dedup_rows : Array[Array[Value]] = []
   let dedup_subs : Array[Array[Int]] = []
   let dedup_keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
-  if stmt.distinct {
+  if stmt.distinct && !distinct_ordered[0] {
     let first = distinct_first_rows(projected_rows, out_meta)
     for i in 0..<projected_rows.length() {
       if first[i] {
@@ -3868,6 +3876,8 @@ fn eval_from_ctx[C : ReadCatalog](
   probe_projection : Option[JoinProbeProjection] = None,
   driver_coverage : Option[IndexDriverProjection] = None,
   expression_covering : Option[(SelectStmt, Array[Option[CoveringExpressions]])] = None,
+  aggregate_covering_select : Option[SelectStmt] = None,
+  distinct_ordered : Array[Bool] = [false],
 ) -> Result[(BoundSource, Bool), SqlError] {
   match tref {
     RefTable(schema_opt, table_name, alias_opt, hint) => {
@@ -3898,14 +3908,17 @@ fn eval_from_ctx[C : ReadCatalog](
         let cols = sqlite_schema_bound_cols(alias)
         let objs = catalog.list_schema_objects()
         let eval_rows : Array[EvalRow] = []
-        let mut rid = 1L
-        for so in objs {
+        let direction = schema_rowid_order(alias, order_by)
+        if direction is Some(_) && order_by_satisfied_out is Some(box) { box[0] = true }
+        for i in 0..<objs.length() {
+          let slot = if direction is Some(true) { objs.length() - i - 1 } else { i }
+          let so = objs[slot]
+          let rid = slot.to_int64() + 1L
           let sql_val = match so.sql { Some(s) => Text(s); None => Null }
           eval_rows.push(EvalRow::{
             values: [Text(so.obj_type), Text(so.name), Text(so.tbl_name), Integer(so.rootpage), sql_val],
             table_rowids: [(alias, true, Some(rid))],
           })
-          rid = rid + 1L
         }
         return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, true)], rows: eval_rows, row_subtypes: [] }, false))
       }
@@ -4138,7 +4151,8 @@ fn eval_from_ctx[C : ReadCatalog](
               }
             }
           }
-          if !(hint is NotIndexed) {
+          let use_secondary_index = !(hint is NotIndexed)
+          if use_secondary_index || has_rid {
             match try_extract_rowid_lookup(schema, alias, where_clause, params) {
               Some(rid) => {
                 if order_by_all_in_table(schema, alias, cols, order_by) {
@@ -4171,7 +4185,7 @@ fn eval_from_ctx[C : ReadCatalog](
               order_by=order_by,
             )
             // CBO secondary index selection (using `sqlite_verify_core::index_usable` + `sqlite_stat1`).
-            let sec_plan_opt = plan_secondary_index_access(
+            let sec_plan_opt = if hint is NotIndexed { None } else { plan_secondary_index_access(
               catalog,
               schema,
               alias,
@@ -4182,9 +4196,9 @@ fn eval_from_ctx[C : ReadCatalog](
               order_by=order_by,
               group_by=group_by,
               has_limit=order_by_limit is Some(_) || order_by_has_limit,
-              select_for_covering=covering_select(expression_covering),
+              select_for_covering=if aggregate_covering_select is Some(_) { aggregate_covering_select } else { covering_select(expression_covering) },
               needed_for_covering=index_needed_mask,
-            )
+            ) }
             if rowid_range_opt is Some(rp) {
               let sec_beats_rowid = match sec_plan_opt {
                 Some(sp) => sp.eq_prefix.length() > 0 && !rp.order_by_satisfied
@@ -4202,112 +4216,32 @@ fn eval_from_ctx[C : ReadCatalog](
                 } else {
                   early_stop_limit
                 }
-                let scan_ctx = ctx.with_row_subtypes([])
-                if ctx.ext.scan_table_rowid_range is Some(rf) {
-                  let visitor = fn(r : Row) -> Result[Bool, SqlError] {
-                    if eff_limit is Some(max_n) && eval_rows.length().to_int64() >= max_n {
-                      return Ok(false)
-                    }
-                    tick_vm_step(ctx.ext)?
-                    let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
-                    let keep = match where_clause {
-                      Some(w) => eval_predicate(catalog, w, cols, er, None, params, scan_ctx)?
-                      None => true
-                    }
-                    if keep { eval_rows.push(er) }
-                    match eff_limit {
-                      Some(max_n) => Ok(eval_rows.length().to_int64() < max_n)
-                      None => Ok(true)
-                    }
-                  }
-                  rf(table_name, rp.lower, rp.upper, rp.reverse, index_needed_mask, visitor)?
-                  return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
-                }
-                let visitor = fn(r : Row) -> Result[Bool, SqlError] {
-                  if !rp.reverse {
-                    if eff_limit is Some(max_n) && eval_rows.length().to_int64() >= max_n {
-                      return Ok(false)
-                    }
-                  }
-                  if r.rowid is Some(rid) {
-                    let rid_v = Value::Integer(rid)
-                    if rp.lower is Some((lv, incl)) {
-                      let ord = compare_values(rid_v, lv, sqlite_verify_core::Collation::Binary)
-                      if if incl { ord < 0 } else { ord <= 0 } {
-                        return Ok(true)
-                      }
-                    }
-                    if rp.upper is Some((uv, incl)) {
-                      let ord = compare_values(rid_v, uv, sqlite_verify_core::Collation::Binary)
-                      if if incl { ord > 0 } else { ord >= 0 } {
-                        return Ok(false)
-                      }
-                    }
-                  }
-                  tick_vm_step(ctx.ext)?
-                  let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
-                  let keep = match where_clause {
-                    Some(w) => eval_predicate(catalog, w, cols, er, None, params, scan_ctx)?
-                    None => true
-                  }
-                  if keep { eval_rows.push(er) }
-                  if !rp.reverse {
-                    match eff_limit {
-                      Some(max_n) => Ok(eval_rows.length().to_int64() < max_n)
-                      None => Ok(true)
-                    }
-                  } else {
-                    Ok(true)
-                  }
-                }
-                match index_needed_mask {
-                  Some(mask) if mask_has_false(mask) =>
-                  scan_table_projected_each_with_ext(catalog, ctx.ext, table_name, mask, visitor)?
-                  _ => catalog.scan_table_each(table_name, visitor)?
-                }
-                if rp.reverse {
-                  let rev_rows : Array[EvalRow] = []
-                  let mut ri = eval_rows.length() - 1
-                  while ri >= 0 {
-                    if eff_limit is Some(max_n) && rev_rows.length().to_int64() >= max_n { break }
-                    rev_rows.push(eval_rows[ri])
-                    ri = ri - 1
-                  }
-                  return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: rev_rows, row_subtypes: [] }, true))
-                }
-                return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
+                let rows = scan_ordered_rowid_rows(catalog, table_name, alias, cols, rp, where_clause, eff_limit, index_needed_mask, params, ctx)?
+                return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
               }
             }
-            if select_index_in_rows(
+            if hint is NotIndexed && !ext_is_vtab(ctx.ext, table_name) &&
+            rowid_satisfies_order_by(schema, alias, cols, order_by) is Some(reverse) {
+              if order_by_satisfied_out is Some(box) { box[0] = true }
+              let plan = RowidRangePlan::{ lower: None, upper: None, pred_desc: "", order_by_satisfied: true, reverse, empty: false }
+              let rows = scan_ordered_rowid_rows(catalog, table_name, alias, cols, plan, where_clause, order_by_limit, index_needed_mask, params, ctx)?
+              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
+            }
+            if use_secondary_index && select_index_in_rows(
               catalog, schema, alias, cols, where_clause, params, ctx, sec_plan_opt,
               index_needed_mask, group_by, group_by_satisfied_out, order_by, order_by_limit,
               order_by_limit is Some(_) || order_by_has_limit, order_by_satisfied_out, early_stop_limit,
             )? is Some(rows) {
               return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
             }
-            if sec_plan_opt is None && where_clause is Some(predicate) &&
-            plan_index_or_access(catalog, schema, alias, where_clause, cols, params, ctx, needed_for_covering=index_needed_mask) is Some((first_predicate, first, second)) {
-              for branch, plan in [first, second] {
-                if early_stop_limit is Some(cap) && eval_rows.length().to_int64() >= cap { break }
-                seek_scalar_index_plan(catalog, plan, index_needed_mask, ctx, fn(row) {
-                  tick_vm_step(ctx.ext)?
-                  let er = EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] }
-                  // A row occurs at most once within an index scan. The
-                  // second scan can omit any hit already in the first range.
-                  if !(branch == 1 && eval_predicate(catalog, first_predicate, cols, er, None, params, ctx)?) &&
-                  eval_predicate(catalog, predicate, cols, er, None, params, ctx)? {
-                    eval_rows.push(er)
-                  }
-                  match early_stop_limit {
-                    Some(cap) => Ok(eval_rows.length().to_int64() < cap)
-                    None => Ok(true)
-                  }
-                })?
-              }
-              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
+            if use_secondary_index && sec_plan_opt is None &&
+            plan_index_or_access(catalog, schema, alias, where_clause, cols, params, ctx, needed_for_covering=index_needed_mask) is Some(or_plan) {
+              let rows = scan_index_or_rows(catalog, alias, has_rid, cols, or_plan, index_needed_mask, early_stop_limit, params, ctx)?
+              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
             }
             match sec_plan_opt {
               Some(plan) => {
+                if plan.distinct_ordered { distinct_ordered[0] = true }
                 if plan.order_by_satisfied {
                   if order_by_satisfied_out is Some(box) { box[0] = true }
                 }
