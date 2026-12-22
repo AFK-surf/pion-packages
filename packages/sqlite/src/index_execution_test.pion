@@ -1,3 +1,4 @@
+import "fs"
 import "sqlite_sql"
 
 test "Expression keys drive indexed joins from json_each" {
@@ -591,4 +592,364 @@ test "R2 non-deterministic tick() falls back on UNION ALL MERGE and short-circui
   }
   must_db(s2.finalize())
   must_db(db.close())
+}
+
+test "JOIN covering reads avoid table and overflow pages" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-join-") is Ok(dir) else { panic("create temporary directory") }
+  let path = dir + "/join.db"
+  for suffix in ["", " WITHOUT ROWID"] {
+    let writer = must_db(Db::open(world, path))
+    must_db(writer.exec_all(
+      "CREATE TABLE nodes(addr TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, rev INTEGER, PRIMARY KEY(addr, kind))" + suffix + ";" +
+      "CREATE INDEX idx_nodes_kind ON nodes(kind);" +
+      "CREATE INDEX idx_nodes_ka ON nodes(kind, addr, rev);" +
+      "CREATE TABLE node_parts(addr TEXT PRIMARY KEY, brief TEXT, rev INTEGER);" +
+      "INSERT INTO nodes VALUES ('a', 'main', CAST(zeroblob(122880) AS TEXT), 7);" +
+      "INSERT INTO nodes VALUES ('b', 'main', CAST(zeroblob(122880) AS TEXT), 8);" +
+      "INSERT INTO node_parts VALUES ('a', 'part', 2);"
+    ))
+    must_db(writer.close())
+
+    let db = must_db(Db::open(world, path))
+    let from = " FROM nodes s LEFT JOIN node_parts p ON p.addr = s.addr WHERE s.kind = 'main' ORDER BY s.addr, s.rev"
+    let sql = "SELECT s.addr, s.rev, CASE WHEN p.brief IS NOT NULL THEN p.brief END" + from
+    let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+    debug_assert(plan[0] == "SEARCH s USING COVERING INDEX idx_nodes_ka (kind=?)", plan.join(" | "))
+    let right_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN SELECT s.addr, p.addr" + from)
+    debug_assert(right_plan[1] == "SEARCH p USING COVERING INDEX sqlite_autoindex_node_parts_1 (addr=?) LEFT-JOIN", right_plan.join(" | "))
+
+    must_db(db.exec("PRAGMA shrink_memory"))
+    let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(1U))))
+    guard db.catalog.find_index_root("idx_nodes_ka") is Some((_, left_root)) else { panic("missing driver index") }
+    guard db.catalog.find_index_root("sqlite_autoindex_node_parts_1") is Some((_, right_root)) else { panic("missing lookup index") }
+    // Warm only the schema and index leaves, then verify neither table is read.
+    for root in [left_root, right_root] {
+      let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(root))))
+    }
+    let _ = db.cache_misses(reset=true)
+    let both = must_db(db.prepare("SELECT s.addr, p.addr" + from))
+    debug_assert(must_db(both.step()) is Row && must_db(both.column_text(1)) == "a", "expected covered right probe")
+    debug_assert(must_db(both.step()) is Row && must_db(both.column_type(1)) is Null &&
+      must_db(both.step()) is Done, "expected null extension after a covered probe")
+    must_db(both.finalize())
+    debug_assert(db.cache_misses() == 0L, "both covering indexes must avoid cold table pages")
+
+    // The CASE needs a right-table column. Keep that leaf warm to isolate the left input.
+    let (_, parts_root) = must_db(sql_result(db.catalog.get_table_entry("node_parts")))
+    let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(parts_root))))
+    let _ = db.cache_misses(reset=true)
+    let stmt = must_db(db.prepare(sql))
+    debug_assert(must_db(stmt.step()) is Row && must_db(stmt.column_text(0)) == "a" &&
+      must_db(stmt.column_int64(1)) == 7L && must_db(stmt.column_text(2)) == "part", "expected matched row")
+    debug_assert(must_db(stmt.step()) is Row && must_db(stmt.column_text(0)) == "b" &&
+      must_db(stmt.column_int64(1)) == 8L && must_db(stmt.column_type(2)) is Null, "expected unmatched row")
+    debug_assert(must_db(stmt.step()) is Done, "unexpected third row")
+    must_db(stmt.finalize())
+    let misses = db.cache_misses()
+    debug_assert(misses == 0L, "JOIN accessed cold pages: " + misses.to_string())
+    debug_assert(query_int(db, "SELECT s.rev FROM nodes s JOIN node_parts p ON p.addr = s.addr WHERE s.kind = 'main'") == 7L,
+      "expected covered result without ORDER BY")
+    debug_assert(db.cache_misses() == 0L, "JOIN chose the non-covering index")
+    let reverse = "SELECT s.addr, s.rev FROM nodes s INNER JOIN node_parts p ON p.addr = s.addr" +
+    " WHERE s.kind = 'main' AND (s.addr, s.rev) >= ('a', 7) ORDER BY s.addr DESC, s.rev DESC LIMIT 2"
+    let rev = must_db(db.prepare(reverse))
+    debug_assert(must_db(rev.step()) is Row && must_db(rev.column_text(0)) == "a" &&
+      must_db(rev.column_int64(1)) == 7L && must_db(rev.step()) is Done, "expected reverse tuple match")
+    must_db(rev.finalize())
+    debug_assert(db.cache_misses() == 0L, "reverse tuple JOIN accessed cold pages")
+
+    let non_covering = must_db(db.prepare("SELECT length(CAST(s.body AS BLOB))" + from))
+    debug_assert(must_db(non_covering.step()) is Row && must_db(non_covering.column_int64(0)) == 122880L, "expected payload")
+    must_db(non_covering.finalize())
+    debug_assert(db.cache_misses() >= 30L, "control query should read overflow pages")
+    must_db(db.close())
+    let _ = fs::remove_file(world, path)
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "compound derived tables share SQLite's subquery numbering" {
+  let db = must_db(Db::open_in_memory())
+  let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN SELECT * FROM (SELECT 1) UNION ALL SELECT * FROM (SELECT 2)")
+  debug_assert(plan == [
+    "COMPOUND QUERY", "LEFT-MOST SUBQUERY", "CO-ROUTINE (subquery-1)", "SCAN CONSTANT ROW",
+    "SCAN (subquery-1)", "UNION ALL", "CO-ROUTINE (subquery-3)", "SCAN CONSTANT ROW", "SCAN (subquery-3)",
+  ], plan.join(" | "))
+  must_db(db.close())
+}
+
+test "EXPLAIN shows actual covering reads and does not execute writes" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE docs(id INTEGER PRIMARY KEY, kind TEXT, body TEXT);" +
+    "CREATE INDEX idx_docs_kind ON docs(kind);" +
+    "INSERT INTO docs VALUES (1, 'draft', 'body');" +
+    "CREATE TABLE events(id INT PRIMARY KEY, code INT, payload TEXT) WITHOUT ROWID;" +
+    "CREATE INDEX idx_events_abs ON events(abs(code));" +
+    "INSERT INTO events VALUES (1, -2, 'event');"
+  ))
+  for case in [
+    ("SELECT kind FROM docs WHERE kind = 'draft'", false),
+    ("SELECT body FROM docs WHERE kind = 'draft'", true),
+    ("SELECT abs(code) FROM events WHERE abs(code) = 2", false),
+    ("SELECT payload FROM events WHERE abs(code) = 2", true),
+  ] {
+    let stmt = must_db(db.prepare("EXPLAIN " + case.0))
+    let names = ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
+    debug_assert(must_db(stmt.column_count()) == names.length(), "expected prepared column metadata")
+    for i, name in names { debug_assert(must_db(stmt.column_name(i)) == name, "unexpected column name") }
+    let mut table_open = false
+    let mut table_column = false
+    let mut index_column = false
+    let mut saw_seek = false
+    let mut addr = 0L
+    while must_db(stmt.step()) is Row {
+      debug_assert(must_db(stmt.column_count()) == 8, "expected eight columns")
+      debug_assert(must_db(stmt.column_int64(0)) == addr, "expected sequential addresses")
+      addr = addr + 1L
+      let opcode = must_db(stmt.column_text(1))
+      let cursor = must_db(stmt.column_int64(2))
+      if opcode == "OpenRead" && cursor == 0L { table_open = true }
+      if opcode == "Column" && cursor == 0L { table_column = true }
+      if opcode == "Column" && cursor == 1L { index_column = true }
+      if opcode == "SeekGE" && cursor == 1L { saw_seek = true }
+    }
+    debug_assert(saw_seek && addr > 0L && table_open == case.1 && table_column == case.1 &&
+      (case.1 || index_column), "wrong EXPLAIN cursor use: " + case.0)
+    must_db(stmt.finalize())
+  }
+  for sql in [
+    "INSERT INTO docs VALUES (2, 'draft', 'new')",
+    "UPDATE docs SET body = 'edited' WHERE kind = 'draft'",
+    "DELETE FROM docs WHERE kind = 'draft'",
+  ] {
+    let stmt = must_db(db.prepare("EXPLAIN " + sql))
+    let mut write_cursor = false
+    while must_db(stmt.step()) is Row {
+      if must_db(stmt.column_text(1)) == "OpenWrite" { write_cursor = true }
+    }
+    debug_assert(write_cursor, "missing write cursor " + sql)
+    must_db(stmt.finalize())
+  }
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  let _ = collect_eqp_details(db, "EXPLAIN QUERY PLAN SELECT kind FROM docs WHERE kind > tick(0)")
+  must_db(db.exec("EXPLAIN SELECT tick(id) FROM docs WHERE kind > tick(0)"))
+  debug_assert(calls[0] == 0, "EXPLAIN must not evaluate user functions")
+  debug_assert(query_int(db, "SELECT count(*) FROM docs") == 1L && query_text(db, "SELECT body FROM docs") == "body", "EXPLAIN changed stored rows")
+  must_db(db.close())
+}
+
+test "partial JOIN indexes omit guaranteed overflow predicates on both inputs" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-partial-join-") is Ok(dir) else { panic("create temporary directory") }
+  let path = dir + "/join.db"
+  let writer = must_db(Db::open(world, path))
+  must_db(writer.exec_all(
+    "CREATE TABLE nodes(addr TEXT PRIMARY KEY, kind TEXT, body BLOB);" +
+    "CREATE INDEX idx_nodes_kind ON nodes(kind, addr) WHERE body IS NOT NULL;" +
+    "CREATE TABLE node_parts(id INT PRIMARY KEY, addr TEXT, body BLOB) WITHOUT ROWID;" +
+    "CREATE INDEX idx_parts_addr ON node_parts(addr) WHERE body IS NOT NULL;" +
+    "INSERT INTO nodes VALUES ('a','main',zeroblob(122880)), ('b','main',zeroblob(122880)), ('c','main',NULL);" +
+    "INSERT INTO node_parts VALUES (1,'a',zeroblob(122880)), (2,'a',NULL), (3,'b',NULL);"
+  ))
+  must_db(writer.close())
+  let db = must_db(Db::open(world, path))
+  let query = "SELECT n.addr, p.id FROM nodes n LEFT JOIN node_parts p ON p.addr = n.addr AND p.body IS NOT NULL" +
+  " WHERE n.kind = 'main' AND n.body IS NOT NULL ORDER BY n.addr"
+  let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + query)
+  debug_assert(plan[0] == "SEARCH n USING COVERING INDEX idx_nodes_kind (kind=?)" &&
+    plan[1] == "SEARCH p USING COVERING INDEX idx_parts_addr (addr=?) LEFT-JOIN", plan.join(" | "))
+  must_db(db.exec("PRAGMA shrink_memory"))
+  let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(1U))))
+  for name in ["idx_nodes_kind", "idx_parts_addr"] {
+    guard db.catalog.find_index_root(name) is Some((_, root)) else { panic("missing index " + name) }
+    let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(root))))
+  }
+  for tail in ["", " LIMIT 2"] {
+    let _ = db.cache_misses(reset=true)
+    let stmt = must_db(db.prepare(query + tail))
+    debug_assert(must_db(stmt.step()) is Row && must_db(stmt.column_text(0)) == "a" &&
+      must_db(stmt.column_int64(1)) == 1L, "expected indexed match")
+    debug_assert(must_db(stmt.step()) is Row && must_db(stmt.column_text(0)) == "b" &&
+      must_db(stmt.column_type(1)) is Null, "expected null extension")
+    debug_assert(must_db(stmt.step()) is Done, "partial index omitted an extra row")
+    must_db(stmt.finalize())
+    debug_assert(db.cache_misses() == 0L, "partial JOIN read cold pages")
+  }
+  must_db(db.close())
+  remove_compat_file(world, dir, path)
+}
+
+test "covering JOIN preserves collation, effect order and correlated name resolution" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE lhs(addr TEXT COLLATE NOCASE, n INT);" +
+    "CREATE INDEX idx_lhs_addr ON lhs(addr,n);" +
+    "CREATE TABLE rhs(addr TEXT, n INT, payload TEXT);" +
+    "CREATE INDEX idx_rhs_binary ON rhs(addr,n);" +
+    "CREATE INDEX idx_rhs_nocase ON rhs(addr COLLATE NOCASE,n);" +
+    "INSERT INTO lhs VALUES ('a', -9223372036854775808);" +
+    "INSERT INTO rhs VALUES ('A', 4, 'match'), ('b', 5, 'other');"
+  ))
+  let join = "SELECT r.n FROM lhs l LEFT JOIN rhs r ON l.addr = r.addr WHERE l.addr = 'a' ORDER BY l.addr"
+  debug_assert(query_int(db, join) == 4L, "JOIN used the wrong collation")
+  let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + join)
+  debug_assert(plan[1] == "SEARCH r USING COVERING INDEX idx_rhs_nocase (addr=?) LEFT-JOIN", plan.join(" | "))
+
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  let suffix = " WHERE l.addr = 'a' ORDER BY l.addr LIMIT 1"
+  let tick = "SELECT count(*) FROM lhs l JOIN rhs r ON tick(r.n) AND l.addr = r.addr" + suffix
+  debug_assert(query_int(db, tick) == 1L && calls[0] == 2, "an index probe skipped or repeated tick")
+  let overflow = "SELECT r.n FROM lhs l JOIN rhs r ON abs(l.n) AND r.addr = 'missing'" + suffix
+  guard db.exec(overflow) is Err(err) && err.message.contains("integer overflow") else {
+    panic("an index probe skipped integer overflow")
+  }
+  let scoped = "SELECT (SELECT n FROM rhs r WHERE addr = l.addr COLLATE NOCASE) FROM lhs l WHERE l.addr = 'a'"
+  debug_assert(query_int(db, scoped) == 4L, "inner addr/n references must resolve before outer columns")
+  must_db(db.close())
+}
+
+test "EXPLAIN binds DML sources and expands returning without running them" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT,v TEXT); CREATE TABLE s(k INT, v TEXT); INSERT INTO t VALUES(1,2,'old');" +
+    "CREATE TABLE audit(event TEXT); CREATE TRIGGER audit_update AFTER UPDATE ON t BEGIN INSERT INTO audit VALUES('update'); END;"
+  ))
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  for sql in [
+    "INSERT INTO missing VALUES(1)",
+    "INSERT INTO t(bad) VALUES(1)",
+    "INSERT INTO t VALUES(1)",
+    "INSERT INTO t(k) VALUES(1,2)",
+    "INSERT INTO t(k) VALUES(bad)",
+    "INSERT INTO t(k) SELECT 1, 2",
+    "INSERT INTO t(k) SELECT bad FROM s",
+    "UPDATE t SET bad=1",
+    "UPDATE t SET k=bad",
+    "UPDATE t SET k=1 WHERE bad=1",
+    "DELETE FROM t WHERE bad=1",
+    "DELETE FROM t RETURNING bad",
+  ] {
+    let result = db.exec("EXPLAIN " + sql)
+    debug_assert(result is Err(_), "expected binding error for " + sql)
+  }
+  must_db(db.exec("EXPLAIN WITH c AS (SELECT tick(1) x) INSERT INTO t(k) SELECT x FROM c"))
+  must_db(db.exec("EXPLAIN WITH c AS (SELECT 1 x) UPDATE t SET k=c.x FROM c WHERE t.id=c.x"))
+  must_db(db.exec("EXPLAIN WITH c AS (SELECT 1 x) DELETE FROM t WHERE k IN (SELECT x FROM c)"))
+  for case in [
+    ("INSERT INTO t(k) VALUES(tick(1)) RETURNING *", 3L),
+    ("UPDATE t SET k=tick(1) RETURNING *", 3L),
+    ("DELETE FROM t RETURNING t.*", 3L),
+    ("UPDATE s SET k=1 RETURNING *", 2L),
+  ] {
+    let stmt = must_db(db.prepare("EXPLAIN " + case.0))
+    let mut width = 0L
+    while must_db(stmt.step()) is Row {
+      if must_db(stmt.column_text(1)) == "ResultRow" { width = must_db(stmt.column_int64(3)) }
+    }
+    debug_assert(width == case.1, "expected the full RETURNING width for " + case.0)
+    must_db(stmt.finalize())
+  }
+  debug_assert(calls[0] == 0 && query_int(db, "SELECT k FROM t") == 2L && query_int(db, "SELECT count(*) FROM t") == 1L &&
+    query_int(db, "SELECT count(*) FROM audit") == 0L, "EXPLAIN evaluated or changed data")
+  must_db(db.close())
+}
+
+test "EXPLAIN uses the physical WITHOUT ROWID key slot under mixed collations" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE w(a TEXT,b TEXT,k INT,v TEXT,PRIMARY KEY(a COLLATE NOCASE,b)) WITHOUT ROWID;" +
+    "CREATE INDEX wi ON w(k,a COLLATE BINARY);"
+  ))
+  let stmt = must_db(db.prepare("EXPLAIN SELECT b FROM w WHERE k=2"))
+  let index_slots : Array[Int64] = []
+  while must_db(stmt.step()) is Row {
+    if must_db(stmt.column_text(1)) == "Column" {
+      debug_assert(must_db(stmt.column_int64(2)) == 1L, "expected index cursor")
+      index_slots.push(must_db(stmt.column_int64(3)))
+    }
+  }
+  debug_assert(index_slots == [3L, 0L], "unexpected physical index fields")
+  must_db(stmt.finalize())
+  must_db(db.close())
+}
+
+test "partial indexes cover a single table and a LEFT JOIN with mixed ordering" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-partial-reads-") is Ok(dir) else { panic("create temporary directory") }
+  let path = dir + "/join.db"
+  let writer = must_db(Db::open(world, path))
+  must_db(writer.exec_all(
+    "CREATE TABLE lhs(a INT PRIMARY KEY,g INT,k INT,n INT,body BLOB) WITHOUT ROWID;" +
+    "CREATE INDEX ix_lhs ON lhs(g,a,n,k) WHERE body IS NOT NULL;" +
+    "CREATE TABLE rhs(a INT,n INT,k INT,body BLOB,PRIMARY KEY(a,n)) WITHOUT ROWID;" +
+    "CREATE INDEX ix_rhs ON rhs(a,k,n) WHERE body IS NOT NULL;" +
+    "INSERT INTO lhs VALUES (1,1,8,3,zeroblob(122880)), (2,1,9,4,zeroblob(122880)), (3,1,10,5,NULL);" +
+    "INSERT INTO rhs VALUES (1,6,11,zeroblob(122880)), (1,7,12,NULL);"
+  ))
+  must_db(writer.close())
+
+  for case in [
+    ("SELECT l.k FROM lhs l WHERE l.g=1 AND l.body IS NOT NULL ORDER BY l.a,l.n", ["ix_lhs"], [8L,9L]),
+    ("SELECT l.k FROM lhs l WHERE g=1 AND body IS NOT NULL ORDER BY l.a,l.n", ["ix_lhs"], [8L,9L]),
+    ("SELECT l.k,r.k FROM lhs l LEFT JOIN rhs r ON l.a=r.a AND r.body IS NOT NULL WHERE l.g=1 AND l.body IS NOT NULL",
+      ["ix_lhs","ix_rhs"],[8L,9L]),
+    ("SELECT l.k,r.k,l.n,r.n FROM lhs l LEFT JOIN rhs r ON l.a=r.a AND r.body IS NOT NULL WHERE l.g=1 AND l.body IS NOT NULL ORDER BY l.a,l.n,r.k",
+      ["ix_lhs","ix_rhs"],[8L,9L]),
+    ("SELECT l.k,r.k FROM lhs l LEFT JOIN rhs r ON l.a=r.a AND r.body IS NOT NULL WHERE l.g=1 AND l.body IS NOT NULL ORDER BY l.a,l.n LIMIT 2",
+      ["ix_lhs","ix_rhs"],[8L,9L]),
+  ] {
+    let db = must_db(Db::open(world, path))
+    let details = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + case.0).join(" | ")
+    for index in case.1 {
+      debug_assert(details.contains("USING COVERING INDEX " + index), details)
+    }
+    must_db(db.exec("PRAGMA shrink_memory"))
+    let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(1U))))
+    for name in case.1 {
+      guard db.catalog.find_index_root(name) is Some((_, root)) else { panic("missing index") }
+      let _ = must_db(sql_result(storage_result(db.catalog.pager().read_page(root))))
+    }
+    let _ = db.cache_misses(reset=true)
+    let stmt = must_db(db.prepare(case.0))
+    let keys : Array[Int64] = []
+    while must_db(stmt.step()) is Row {
+      if case.1.length() == 2 {
+        debug_assert(if keys.length() == 0 { must_db(stmt.column_int64(1)) == 11L } else { must_db(stmt.column_type(1)) is Null },
+          "expected the matched and null-extended right values")
+      }
+      keys.push(must_db(stmt.column_int64(0)))
+    }
+    must_db(stmt.finalize())
+    debug_assert(keys == case.2, "wrong rows for " + case.0)
+    let misses = db.cache_misses()
+    debug_assert(misses == 0L, "unexpected cold pages " + misses.to_string() + " in " + case.0)
+    must_db(db.close())
+  }
+  remove_compat_file(world, dir, path)
+}
+
+test "one-row partial LEFT JOIN avoids the driving table without ORDER BY" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-partial-driver-") is Ok(dir) else { panic("create temporary directory") }
+  let path = dir + "/join.db"
+  let writer = must_db(Db::open(world, path))
+  must_db(writer.exec_all(
+    "CREATE TABLE lhs(a TEXT PRIMARY KEY,g INT,body BLOB) WITHOUT ROWID;" +
+    "CREATE TABLE rhs(k INT PRIMARY KEY,a TEXT,body BLOB) WITHOUT ROWID;" +
+    "CREATE INDEX li ON lhs(g,a) WHERE body IS NOT NULL;" +
+    "CREATE INDEX ri ON rhs(a) WHERE body IS NOT NULL;" +
+    "INSERT INTO lhs VALUES('a',1,zeroblob(122880)); INSERT INTO rhs VALUES(1,'a',X'00');"
+  ))
+  must_db(writer.close())
+  let db = must_db(Db::open(world, path))
+  let _ = db.cache_misses(reset=true)
+  let stmt = must_db(db.prepare("SELECT l.a,r.k FROM lhs l LEFT JOIN rhs r ON l.a=r.a AND r.body IS NOT NULL WHERE l.g=1 AND l.body IS NOT NULL"))
+  debug_assert(must_db(stmt.step()) is Row && must_db(stmt.column_text(0)) == "a" &&
+    must_db(stmt.column_int64(1)) == 1L && must_db(stmt.step()) is Done, "expected one joined row")
+  must_db(stmt.finalize())
+  let misses = db.cache_misses()
+  debug_assert(misses == 2L, "expected only the two index leaves, got " + misses.to_string())
+  must_db(db.close())
+  remove_compat_file(world, dir, path)
 }
