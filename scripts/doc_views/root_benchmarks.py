@@ -7,7 +7,7 @@ import re
 import statistics
 
 from doc_lib.schema import DocError, finite_number, json_text, key_order, object_fields, read_csv, read_json, schema_version
-from doc_views import crypto_sha1, dtls, folio_reports, folio_text_gate, pkg_benchmarks, png, tiff
+from doc_views import crypto_sha1, dtls, folio_reports, folio_text_gate, pkg_benchmarks, png, sctp, tiff
 
 OUTPUTS = ("BENCHMARKS.md",)
 HISTORY = "docs/data/history/root"
@@ -19,7 +19,7 @@ RETEST = f"{HISTORY}/retest.json"
 TURN = "docs/data/turn_bench.json"
 SOURCES = (RANGES, RETEST, GIF, GIF_PLAY, TURN, ZSTD, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES,
            *folio_text_gate.SOURCES, *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES,
-           *dtls.SOURCES)
+           *dtls.SOURCES, *sctp.SOURCES)
 
 SOURCE_COMMIT = "0e40f34d99e9774099fbc039245088ba772cdb44"
 SOURCE_BLOB = "bc75a15ed2836d0fbe69c2c5e3c0148f967b861a"
@@ -412,6 +412,29 @@ def render_zstd(root):
     return lines
 
 
+def render_sctp(root):
+    data = sctp.load(root)
+    lines = [
+        "### SCTP 与 WebRTC 数据通道",
+        "",
+        f"{data['host']}，sctp 0.1.0，Pion `{data['pionc'][:8]}` release 对 sctp-proto "
+        f"{data['sctp_proto']}（webrtc-rs/sctp 的 Sans-IO 分支）。"
+        f"同进程两端互传并逐条比对内容，预热 {data['warmup']} 轮，交替采样 {data['rounds']} 轮，输出逐字节一致。"
+        f"倍率为 sctp-proto 中位数 ÷ Pion 中位数，附 95% 置信区间。[完整指标]({sctp.OUTPUTS[0]}#benchmark) · "
+        f"[数据]({sctp.SOURCES[0]})",
+        "",
+        "| 负载 | Pion (ms) | sctp-proto (ms) | 倍率 | 95% 区间 | 判读 |",
+        "| --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for name in sctp.WORKLOADS:
+        pion, other = data["workloads"][name]["runs"]
+        low, high = other["pion_speedup_ci95"]
+        verdict = "持平" if low <= 1 <= high else direction(other["pion_speedup"])
+        lines.append(f"| `{name}` | {pion['median_ms']:.1f} | {other['median_ms']:.1f} | "
+                     f"{other['pion_speedup']:.2f}× | {low:.2f}–{high:.2f} | {verdict} |")
+    return lines
+
+
 def render(root):
     ranges, retest = load_history(root)
     lines = [
@@ -445,6 +468,8 @@ def render(root):
         *render_dtls(root),
         "",
         *render_zstd(root),
+        "",
+        *render_sctp(root),
         "",
         *render_retest(retest),
         "",

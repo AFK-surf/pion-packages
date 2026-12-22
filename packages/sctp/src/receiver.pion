@@ -1,0 +1,268 @@
+///| Receive side: TSN tracking, SACK contents, reassembly and the receive window.
+
+val struct TsnRange {
+  first : UInt
+  last : UInt
+}
+
+///| Verdict on a DATA chunk.
+enum Accept {
+  ///| Recorded.
+  Taken
+  Duplicate
+  ///| Not recorded; the peer will send it again.
+  Dropped
+  ///| The peer broke the protocol or a limit.
+  Broken(String)
+}
+
+///| Highest TSN accepted ahead of the cumulative TSN: gap blocks have 16-bit offsets.
+let max_tsn_ahead : Int = 65535
+let max_ranges : Int = 1024
+let max_duplicates : Int = 32
+
+struct Receiver {
+  limit : Int
+  max_message : Int
+  max_streams : Int
+  ///| I-DATA was negotiated.
+  wide : Bool
+  ///| Every TSN up to here has arrived or was skipped.
+  mut cum : UInt
+  ///| TSNs received beyond `cum + 1`, ascending.
+  mut ranges : Array[TsnRange]
+  duplicates : Array[UInt]
+  streams : Map[Int, InStream]
+  ///| Those of them with unordered DATA fragments: the only ones a FORWARD-TSN has to search.
+  loose : Map[Int, InStream]
+  ///| Streams searched for abandoned fragments so far: what FORWARD-TSN chunks have cost.
+  mut searched : Int
+  ///| Memory of fragments and messages that cannot be delivered yet.
+  mut buffered : Int
+  ///| Memory of delivered messages the application has not polled.
+  mut queued : Int
+  ///| Messages completed by the last call, for the association to announce.
+  ready : Array[Message]
+  mut last_window : Int
+}
+
+fn Receiver::new(config : SctpConfig, initial_tsn : UInt, wide : Bool) -> Receiver {
+  Receiver::{
+    limit: config.receive_buffer, max_message: config.max_receive_message_size, max_streams: config.inbound_streams,
+    wide: wide, cum: initial_tsn - 1U, ranges: [], duplicates: [], streams: Map::new(), loose: Map::new(), searched: 0,
+    buffered: 0, queued: 0, ready: [], last_window: config.receive_buffer,
+  }
+}
+
+fn Receiver::window(self : Receiver) -> Int {
+  max_int(0, self.limit - self.buffered - self.queued)
+}
+
+///| 0: new and next in order. 1: new, out of order. 2: already received. 3: refused, too many gaps.
+fn Receiver::record(self : Receiver, tsn : UInt) -> Int {
+  if tsn == self.cum + 1U {
+    self.cum = tsn
+    self.absorb()
+    return 0
+  }
+  if serial_le(tsn, self.cum) { return 2 }
+  let ranges = self.ranges
+  let mut k = ranges.length() - 1
+  while k >= 0 && serial_lt(tsn, ranges[k].first) {
+    k = k - 1
+  }
+  if k >= 0 && serial_le(tsn, ranges[k].last) { return 2 }
+  let left = k >= 0 && ranges[k].last + 1U == tsn
+  let right = k + 1 < ranges.length() && tsn + 1U == ranges[k + 1].first
+  if left && right {
+    ranges[k] = TsnRange::{ first: ranges[k].first, last: ranges[k + 1].last }
+    let _ = ranges.remove(k + 1)
+  } else if left {
+    ranges[k] = TsnRange::{ first: ranges[k].first, last: tsn }
+  } else if right {
+    ranges[k + 1] = TsnRange::{ first: tsn, last: ranges[k + 1].last }
+  } else {
+    if ranges.length() >= max_ranges { return 3 }
+    ranges.insert(k + 1, TsnRange::{ first: tsn, last: tsn })
+  }
+  1
+}
+
+///| Advance `cum` over ranges it has reached.
+fn Receiver::absorb(self : Receiver) -> Unit {
+  let ranges = self.ranges
+  let mut n = 0
+  while n < ranges.length() && serial_le(ranges[n].first, self.cum + 1U) {
+    if serial_lt(self.cum, ranges[n].last) { self.cum = ranges[n].last }
+    n = n + 1
+  }
+  if n > 0 {
+    let rest : Array[TsnRange] = []
+    for i in n..<ranges.length() {
+      rest.push(ranges[i])
+    }
+    self.ranges = rest
+  }
+}
+
+fn Receiver::highest(self : Receiver) -> UInt {
+  let n = self.ranges.length()
+  if n == 0 { self.cum } else { self.ranges[n - 1].last }
+}
+
+fn Receiver::stream(self : Receiver, id : Int) -> InStream {
+  match self.streams.get(id) {
+    Some(s) => s
+    None => {
+      let s = InStream::new(id)
+      self.streams.set(id, s)
+      s
+    }
+  }
+}
+
+fn Receiver::deliver(self : Receiver, message : Message) -> Unit {
+  self.queued = self.queued + message.data.length() + fragment_overhead
+  self.ready.push(message)
+}
+
+///| Take one DATA or I-DATA chunk: `buf[start, end)` is its payload, `word` its PPID or fragment number.
+fn Receiver::data(
+  self : Receiver, tsn : UInt, stream_id : Int, flags : Int, seq : UInt, word : UInt, buf : Bytes, start : Int, end : Int,
+) -> Accept {
+  if serial_diff(tsn, self.cum) > max_tsn_ahead { return Accept::Dropped }
+  // A full buffer refuses new data, but not what fills a gap: the messages behind it wait for that.
+  if self.window() < end - start && tsn != self.cum + 1U && serial_lt(self.highest(), tsn) { return Accept::Dropped }
+  // Filling gaps may pass the limit, but not without bound.
+  if self.buffered + self.queued + (end - start) + fragment_overhead > 2 * self.limit {
+    if self.buffered > self.limit { return Accept::Broken("reassembly memory exhausted") }
+    return Accept::Dropped
+  }
+  let order = self.record(tsn)
+  if order == 3 { return Accept::Dropped }
+  if order == 2 {
+    if self.duplicates.length() < max_duplicates { self.duplicates.push(tsn) }
+    return Accept::Duplicate
+  }
+  let begin = (flags & flag_begin) != 0
+  let last = (flags & flag_end) != 0
+  let unordered = (flags & flag_unordered) != 0
+  let stream = self.stream(stream_id)
+  if begin && last && (unordered || (seq == stream.next_seq && stream.ordered.length() == 0)) {
+    if end - start > self.max_message { return Accept::Broken("message over the size limit") }
+    if !unordered { stream.next_seq = seq_next(seq, self.wide) }
+    self.deliver(Message::{
+      stream_id: stream_id, ppid: word, unordered: unordered, data: imm_slice(buf, start, end),
+    })
+    return Accept::Taken
+  }
+  // Sequence numbers already delivered or skipped: nothing can be done with the chunk.
+  if !unordered && seq_lt(seq, stream.next_seq, self.wide) { return Accept::Taken }
+  let part = buf.slice(start, end)
+  let index = if !self.wide { tsn } else if begin { 0U } else { word }
+  if self.wide && !begin && index == 0U { return Accept::Broken("fragment number 0 without a first fragment") }
+  let list = if unordered { stream.unordered } else { stream.ordered }
+  let at = if unordered && !self.wide { -1 } else { partial_at(list, seq, self.wide) }
+  let runs = if at < 0 { stream.loose } else { list[at].runs }
+  let k = insert_fragment(runs, index, begin, last, word, part)
+  if k < 0 { return Accept::Broken("inconsistent fragments") }
+  self.buffered = self.buffered + part.length() + fragment_overhead
+  if at < 0 && stream.loose.length() == 1 { self.loose.set(stream_id, stream) }
+  let run = runs[k]
+  if run.bytes > self.max_message { return Accept::Broken("message over the size limit") }
+  if run.complete() {
+    if at >= 0 && runs.length() > 1 { return Accept::Broken("sequence number used twice") }
+    if unordered {
+      self.buffered = self.buffered - run.cost()
+      self.deliver(Message::{ stream_id: stream_id, ppid: run.ppid, unordered: true, data: run.join() })
+      if at < 0 {
+        let _ = runs.remove(k)
+        if runs.length() == 0 { let _ = self.loose.remove(stream_id) }
+      } else {
+        let _ = list.remove(at)
+      }
+    } else {
+      self.release(stream)
+    }
+  }
+  Accept::Taken
+}
+
+fn Receiver::release(self : Receiver, stream : InStream) -> Unit {
+  let out : Array[Message] = []
+  self.buffered = self.buffered - stream.release(self.wide, out)
+  for m in out {
+    self.deliver(m)
+  }
+}
+
+///| FORWARD-TSN: false when it brings nothing new.
+fn Receiver::forward(self : Receiver, chunk : ForwardTsnChunk) -> Bool {
+  let tsn = chunk.new_cumulative_tsn
+  if serial_le(tsn, self.cum) { return false }
+  self.cum = tsn
+  self.absorb()
+  let out : Array[Message] = []
+  if !self.wide {
+    for id in self.loose.keys() {
+      if self.loose.get(id) is Some(stream) {
+        self.searched = self.searched + 1
+        self.buffered = self.buffered - stream.skip_loose(tsn)
+        if stream.loose.length() == 0 { let _ = self.loose.remove(id) }
+      }
+    }
+  }
+  for s in chunk.streams {
+    // Data on such a stream would have been refused.
+    if s.stream_id >= self.max_streams { continue }
+    let stream = self.stream(s.stream_id)
+    self.buffered = self.buffered - (if s.unordered { stream.skip_unordered(s.seq) } else { stream.skip_ordered(s.seq, self.wide, out) })
+  }
+  for m in out {
+    self.deliver(m)
+  }
+  true
+}
+
+///| Start the given incoming streams over at sequence number 0; all of them if the list is empty.
+fn Receiver::reset_streams(self : Receiver, ids : ImmArray[Int]) -> Unit {
+  let list = if ids.length() > 0 { ids } else { self.streams.keys().take_imm() }
+  for id in list {
+    if self.streams.get(id) is Some(stream) {
+      self.buffered = self.buffered - stream.reset()
+      let _ = self.streams.remove(id)
+      let _ = self.loose.remove(id)
+    }
+  }
+}
+
+///| Length of a SACK chunk with as many gap blocks and duplicates as fit in `room` bytes.
+fn Receiver::sack_len(self : Receiver, room : Int) -> Int {
+  let gaps = min_int(self.ranges.length(), (room - 16) / 4)
+  16 + 4 * (gaps + min_int(self.duplicates.length(), (room - 16) / 4 - gaps))
+}
+
+///| Write the SACK chunk of `len` bytes (from `sack_len`) and forget the reported duplicates.
+fn Receiver::write_sack(self : Receiver, out : Bytes, at : Int, len : Int) -> Unit {
+  let gaps = min_int(self.ranges.length(), (len - 16) / 4)
+  let dups = (len - 16) / 4 - gaps
+  self.last_window = self.window()
+  out.write_u8(at, ct_sack)
+  out.write_u8(at + 1, 0)
+  out.write_u16_be(at + 2, len)
+  out.write_u32_be(at + 4, self.cum)
+  out.write_u32_be(at + 8, self.last_window.to_uint())
+  out.write_u16_be(at + 12, gaps)
+  out.write_u16_be(at + 14, dups)
+  let mut p = at + 16
+  for i in 0..<gaps {
+    out.write_u16_be(p, serial_diff(self.ranges[i].first, self.cum))
+    out.write_u16_be(p + 2, serial_diff(self.ranges[i].last, self.cum))
+    p = p + 4
+  }
+  for i in 0..<dups {
+    out.write_u32_be(p, self.duplicates[i])
+    p = p + 4
+  }
+  self.duplicates.clear()
+}

@@ -137,6 +137,17 @@ AMD Ryzen 7 7745HX, Debian 13，Pion `062d379d` release 对 OpenSSL 3.5.10 和 w
 | arm64 | 流式 L3 压缩网页 | 1069 | 1.19× [1.17, 1.20] | 0.72× [0.71, 0.74] | 7.34 → 7.47 | 慢 |
 | arm64 | 流式 L3 压缩二进制日志 | 510 | 1.53× [1.51, 1.54] | 0.75× [0.75, 0.75] | 8.44 → 8.38 | 慢 |
 
+### SCTP 与 WebRTC 数据通道
+
+Linux x86_64, AMD Ryzen 7 7745HX，sctp 0.1.0，Pion `ad7ef8e3` release 对 sctp-proto 0.11.0（webrtc-rs/sctp 的 Sans-IO 分支）。同进程两端互传并逐条比对内容，预热 1 轮，交替采样 11 轮，输出逐字节一致。倍率为 sctp-proto 中位数 ÷ Pion 中位数，附 95% 置信区间。[完整指标](packages/sctp/README.md#benchmark) · [数据](docs/data/sctp_bench.json)
+
+| 负载 | Pion (ms) | sctp-proto (ms) | 倍率 | 95% 区间 | 判读 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `crc` | 625.5 | 491.9 | 0.79× | 0.77–0.86 | 慢 |
+| `bulk` | 918.1 | 1389.1 | 1.51× | 1.26–1.58 | 快 |
+| `small` | 815.6 | 3124.7 | 3.83× | 3.66–4.34 | 快 |
+| `lossy` | 247.0 | 362.0 | 1.47× | 1.39–1.58 | 快 |
+
 ## 独立复测
 
 Intel Xeon 2.20 GHz, 12 vCPU, Linux 6.6 x86_64（1-minute load 0.5–2.0, no other workload）。包源码 `e8df8d0`，Pion 编译器 `558855c`，Rust 1.100.0, Go 1.27.3, GCC 13.3.0。预热 1 轮，交替采样 9 轮。倍率为参考中位数 ÷ Pion 中位数，保留两位小数。[复测口径与原文](https://github.com/AFK-surf/pion-packages/blob/0e40f34d99e9774099fbc039245088ba772cdb44/BENCHMARKS.md?plain=1#L33-L78)

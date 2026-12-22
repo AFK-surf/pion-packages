@@ -581,3 +581,10 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+### SCTP packets and test cases (`packages/sctp/`)
+
+- **Upstream**: [pion/sctp](https://github.com/pion/sctp/tree/7f97184a) (the Go project, unrelated to the Pion language), Copyright (c) 2026 The Pion community; [sctp-proto 0.11.0](https://github.com/algesten/sctp-proto) (Sans-IO fork of [webrtc-rs/sctp](https://github.com/webrtc-rs/sctp)), Copyright (c) 2021–2026 WebRTC.rs, Copyright (c) 2026 Martin Algesten.
+- **License**: MIT (sctp-proto is dual-licensed MIT OR Apache-2.0).
+- **Use**: `packages/sctp/codec_test.pion` contains packets of their test suites, and `packages/sctp/*_test.pion` restate test cases of both. The implementation in `packages/sctp/src/` is written from the RFCs.
+- **Not included in this repository**: the benchmark and the interoperability check link sctp-proto and [dcsctp 0.1.18](https://github.com/webrtc/dcsctp) (Apache-2.0) from crates.io; `packages/sctp/interop/usrsctp/peer.c` calls [usrsctp](https://github.com/sctplab/usrsctp) (BSD-3-Clause) built from a separate checkout.

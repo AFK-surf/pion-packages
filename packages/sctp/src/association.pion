@@ -1,0 +1,1165 @@
+///| One SCTP association over a datagram transport that already protects it, such as DTLS (RFC 8261).
+///|
+///| No I/O, no clock, no randomness of its own. The caller passes the time in milliseconds and loops:
+///|
+///| 1. `handle_packet` for each datagram, `handle_timeout` when `next_timeout` has passed, and calls such as `send`;
+///| 2. `poll_event` until `None`;
+///| 3. `poll_transmit` until `None`, sending each packet;
+///| 4. wait until `next_timeout` or the next datagram.
+
+import "crypto"
+
+///| An outgoing stream reset on its way (RFC 6525). A peer that is still behind is asked again under a new number: some
+///| peers answer a repeated number from memory. Only the answer to the latest number counts, so that the peer is done
+///| with every number used when the streams go on.
+struct ResetRequest {
+  mut number : UInt
+  last_tsn : UInt
+  streams : ImmArray[Int]
+  ///| The peer answered "in progress".
+  mut behind : Bool
+}
+
+pub struct Association {
+  config : SctpConfig
+  entropy : Bytes
+  cookie_key : Bytes
+  mut draws : Int
+  mut state : AssociationState
+  ///| `Event::Closed` was raised; the object cannot be used again.
+  mut ended : Bool
+  mut local_tag : UInt
+  mut initial_tsn : UInt
+  mut peer_tag : UInt
+  mut cookie : ImmBytes
+  mut reconfig : Bool
+  mut stream_limit : Int
+  mut tx : Sender
+  mut rx : Receiver
+  events : Queue[Event]
+  ///| Finished packets.
+  packets : Queue[Bytes]
+  ///| The latest INIT ACK. One slot, whatever the number of INITs.
+  mut init_reply : Option[Bytes]
+  ///| Encoded chunks to put in the next packets.
+  mut control : Array[Bytes]
+  plan : Array[TxChunk]
+  mut t1 : Int64
+  mut t2 : Int64
+  mut sack_at : Int64
+  mut heartbeat_at : Int64
+  mut reset_at : Int64
+  mut attempts : Int
+  mut errors : Int
+  mut sack_now : Bool
+  ///| The packet being read has had its FORWARD-TSN.
+  mut forwarded : Bool
+  ///| Packets with DATA since the last SACK.
+  mut unsacked : Int
+  mut heartbeat_open : Bool
+  mut heartbeat_nonce : UInt
+  mut draining : Array[Int]
+  mut reset_request : Option[ResetRequest]
+  mut next_request : UInt
+  ///| Next request number expected from the peer, and the answer to the one before.
+  mut peer_request : UInt
+  mut last_result : UInt
+  ///| A reset by the peer that waits for data still missing.
+  mut deferred : Option[OutgoingReset]
+  ///| The last one that waited, once performed.
+  mut waited : Option[OutgoingReset]
+  mut packets_sent : Int64
+  mut packets_received : Int64
+  mut packets_dropped : Int64
+}
+
+let result_nothing : UInt = 0U
+let result_performed : UInt = 1U
+let result_denied : UInt = 2U
+let result_wrong_stream : UInt = 3U
+let result_busy : UInt = 4U
+let result_bad_number : UInt = 5U
+let result_in_progress : UInt = 6U
+
+let max_control : Int = 64
+
+///| `entropy` is at least 32 bytes from a cryptographic random generator, fresh for each association. Tags, initial
+///| TSNs and the cookie key are derived from it.
+pub fn Association::new(config : SctpConfig, entropy : Bytes) -> Result[Association, SctpError] {
+  if config.problem() is Some(what) { return Err(SctpError::InvalidConfig(what)) }
+  if entropy.length() < 32 { return Err(SctpError::InvalidConfig("entropy")) }
+  let events : Queue[Event] = Queue::new()
+  let seed = entropy.slice(0, entropy.length())
+  let first = derive(seed, 1, 0)
+  let tag = first.read_u32_be(0)
+  let tsn = first.read_u32_be(4)
+  Ok(Association::{
+    config: config, entropy: seed, cookie_key: derive(seed, 2, 0), draws: 0,
+    state: AssociationState::Closed, ended: false,
+    local_tag: if tag == 0U { 1U } else { tag }, initial_tsn: tsn, peer_tag: 0U, cookie: ImmBytes::new(),
+    reconfig: false, stream_limit: config.outbound_streams,
+    tx: Sender::new(config, tsn, events), rx: Receiver::new(config, 0U, false), events: events,
+    packets: Queue::new(), init_reply: None, control: [], plan: [],
+    t1: no_time, t2: no_time, sack_at: no_time, heartbeat_at: no_time, reset_at: no_time,
+    attempts: 0, errors: 0, sack_now: false, forwarded: false, unsacked: 0, heartbeat_open: false, heartbeat_nonce: 0U,
+    draining: [], reset_request: None, next_request: tsn, peer_request: 0U, last_result: 0U, deferred: None, waited: None,
+    packets_sent: 0L, packets_received: 0L, packets_dropped: 0L,
+  })
+}
+
+fn derive(seed : Bytes, label : Int, n : Int) -> Bytes {
+  let info = Bytes::new(8)
+  info.write_u32_be(0, label.to_uint())
+  info.write_u32_be(4, n.to_uint())
+  crypto::hmac_sha256(seed, info)
+}
+
+///| A fresh non-zero random number.
+fn Association::draw(self : Association) -> UInt {
+  self.draws = self.draws + 1
+  let v = derive(self.entropy, 3, self.draws).read_u32_be(0)
+  if v == 0U { 1U } else { v }
+}
+
+pub fn Association::state(self : Association) -> AssociationState { self.state }
+
+pub fn Association::stats(self : Association) -> AssociationStats {
+  let tx = self.tx
+  AssociationStats::{
+    packets_sent: self.packets_sent, packets_received: self.packets_received, packets_dropped: self.packets_dropped,
+    chunks_sent: tx.chunks_sent, chunks_retransmitted: tx.chunks_retransmitted, fast_retransmits: tx.fast_retransmits,
+    timeouts: tx.timeouts, messages_abandoned: tx.messages_abandoned,
+    smoothed_rtt_us: max_time(tx.srtt_us, 0L), rto: tx.rto, cwnd: tx.cwnd, ssthresh: tx.ssthresh,
+    bytes_in_flight: tx.flight, peer_window: tx.peer_window,
+  }
+}
+
+///| Whether FORWARD-TSN was negotiated: without it `max_retransmits` and `max_lifetime` only drop unsent messages.
+pub fn Association::partial_reliability(self : Association) -> Bool { self.tx.forward_tsn }
+
+///| Whether RE-CONFIG was negotiated, which `reset_stream` needs.
+pub fn Association::can_reset(self : Association) -> Bool { self.reconfig }
+
+///| Outgoing streams available: IDs below this number.
+pub fn Association::stream_limit(self : Association) -> Int { self.stream_limit }
+
+///| Start the handshake. With WebRTC both sides may; a side that does not answers the peer's INIT.
+pub fn Association::connect(self : Association, now : Int64) -> Result[Unit, SctpError] {
+  if self.ended || !(self.state is AssociationState::Closed) { return Err(SctpError::InvalidState) }
+  self.state = AssociationState::CookieWait
+  self.attempts = 0
+  self.send_init(now)
+  Ok(())
+}
+
+fn Association::own_params(self : Association) -> Array[Param] {
+  let chunks = [ct_reconfig]
+  let params : Array[Param] = []
+  if self.config.partial_reliability {
+    params.push(Param::{ kind: pt_forward_tsn, value: ImmBytes::new() })
+    chunks.push(ct_forward_tsn)
+  }
+  if self.config.interleaving {
+    chunks.push(ct_i_data)
+    if self.config.partial_reliability { chunks.push(ct_i_forward_tsn) }
+  }
+  let list = Bytes::new(chunks.length())
+  for i in 0..<chunks.length() {
+    list[i] = chunks[i].to_byte()
+  }
+  params.push(Param::{ kind: pt_extensions, value: list.take_imm() })
+  params
+}
+
+fn Association::own_init(self : Association, tag : UInt, tsn : UInt, params : Array[Param]) -> InitChunk {
+  InitChunk::{
+    initiate_tag: tag, a_rwnd: self.config.receive_buffer.to_uint(),
+    outbound_streams: self.config.outbound_streams, inbound_streams: self.config.inbound_streams,
+    initial_tsn: tsn, params: params.take_imm(),
+  }
+}
+
+fn Association::packet(self : Association, tag : UInt, chunks : Array[Bytes]) -> Bytes {
+  assemble(self.config.local_port, self.config.remote_port, tag, chunks)
+}
+
+fn Association::send_init(self : Association, now : Int64) -> Unit {
+  let init = self.own_init(self.local_tag, self.initial_tsn, self.own_params())
+  self.packets.push(self.packet(0U, [write_init(ct_init, init)]))
+  self.t1 = now + self.tx.rto
+}
+
+fn Association::send_cookie(self : Association, now : Int64) -> Unit {
+  self.packets.push(self.packet(self.peer_tag, [write_raw(ct_cookie_echo, 0, self.cookie)]))
+  self.t1 = now + self.tx.rto
+}
+
+///| Queue a chunk for the next packet. A peer that provokes answers faster than they leave loses some.
+fn Association::push_control(self : Association, chunk : Bytes) -> Unit {
+  if self.control.length() < max_control { self.control.push(chunk) }
+}
+
+///| Queue one user message. It is sent once the association is up. The ID of a stream is below `stream_limit`.
+pub fn Association::send(
+  self : Association, now : Int64, stream_id : Int, ppid : UInt, data : ImmBytes, options : SendOptions,
+) -> Result[Unit, SctpError] {
+  if self.tx.streams.get(stream_id) is Some(stream) && stream.reset != 0 { return Err(SctpError::Closing) }
+  self.push_checked(now, stream_id, ppid, data, options)
+}
+
+///| `send`, also on a stream paused for its reset: the message goes first once the stream starts over.
+fn Association::push_checked(
+  self : Association, now : Int64, stream_id : Int, ppid : UInt, data : ImmBytes, options : SendOptions,
+) -> Result[Unit, SctpError] {
+  let len = data.length()
+  if len == 0 { return Err(SctpError::EmptyMessage) }
+  if self.tx.held > 0 && len > self.config.send_buffer - self.tx.held {
+    self.tx.want_write = true
+    return Err(SctpError::WouldBlock)
+  }
+  self.push_message(now, stream_id, ppid, data, options)
+}
+
+///| Queue a message whatever the send buffer holds.
+fn Association::push_message(
+  self : Association, now : Int64, stream_id : Int, ppid : UInt, data : ImmBytes, options : SendOptions,
+) -> Result[Unit, SctpError] {
+  let sending = match self.state {
+    AssociationState::Closed | AssociationState::CookieWait | AssociationState::CookieEchoed |
+    AssociationState::Established => !self.ended
+    _ => false
+  }
+  if !sending { return Err(SctpError::InvalidState) }
+  if stream_id < 0 || stream_id >= self.stream_limit { return Err(SctpError::InvalidStream) }
+  if data.length() > self.config.max_message_size { return Err(SctpError::MessageTooLarge) }
+  self.tx.enqueue(now, self.tx.stream(stream_id), ppid, data, options)
+  Ok(())
+}
+
+///| The outgoing stream is being reset.
+fn Association::resetting(self : Association, stream_id : Int) -> Bool {
+  self.tx.streams.get(stream_id) is Some(stream) && stream.reset != 0
+}
+
+///| The reset was asked for and nothing is sent until it is answered.
+fn Association::paused(self : Association, stream_id : Int) -> Bool {
+  self.tx.streams.get(stream_id) is Some(stream) && stream.reset == 2
+}
+
+///| Bytes queued on a stream and not yet sent for the first time.
+pub fn Association::buffered_amount(self : Association, stream_id : Int) -> Int {
+  match self.tx.streams.get(stream_id) {
+    Some(s) => s.buffered
+    None => 0
+  }
+}
+
+///| Raise `Event::BufferedAmountLow` when `buffered_amount` falls to `bytes` from above.
+pub fn Association::set_buffered_amount_low_threshold(self : Association, stream_id : Int, bytes : Int) -> Unit {
+  if stream_id >= 0 && stream_id < self.stream_limit { self.tx.stream(stream_id).low = max_int(0, bytes) }
+}
+
+///| Reset an outgoing stream (RFC 6525) after the messages queued on it: numbering starts over and the ID can be used
+///| again after `Event::OutgoingReset`.
+pub fn Association::reset_stream(self : Association, stream_id : Int) -> Result[Unit, SctpError] {
+  if self.ended { return Err(SctpError::InvalidState) }
+  if stream_id < 0 || stream_id >= self.stream_limit { return Err(SctpError::InvalidStream) }
+  if !(self.state is AssociationState::Established) { return Err(SctpError::InvalidState) }
+  if !self.reconfig { return Err(SctpError::Unsupported) }
+  let stream = self.tx.stream(stream_id)
+  if stream.reset != 0 { return Err(SctpError::Closing) }
+  stream.reset = 1
+  self.draining.push(stream_id)
+  Ok(())
+}
+
+///| Close gracefully once everything queued is acknowledged (RFC 9260 §9.2).
+pub fn Association::shutdown(self : Association) -> Result[Unit, SctpError] {
+  if self.state is AssociationState::Established {
+    self.state = AssociationState::ShutdownPending
+    return Ok(())
+  }
+  Err(SctpError::InvalidState)
+}
+
+///| Close at once and tell the peer why.
+pub fn Association::abort(self : Association, reason : String) -> Unit {
+  if self.ended { return }
+  self.end_with_abort(cause_user_abort, ImmBytes::from_string(reason), CloseReason::Aborted)
+}
+
+fn Association::end_with_abort(self : Association, code : Int, value : ImmBytes, reason : CloseReason) -> Unit {
+  if self.ended { return }
+  if self.peer_tag != 0U {
+    let clipped = if value.length() > 256 { value.slice(0, 256) } else { value }
+    self.packets.clear()
+    self.packets.push(self.packet(self.peer_tag, [
+      write_chunk(Chunk::Abort(false, [ErrorCause::{ code: code, value: clipped }])),
+    ]))
+  }
+  self.finish(reason)
+}
+
+fn Association::violate(self : Association, why : String) -> Unit {
+  self.end_with_abort(cause_protocol_violation, ImmBytes::from_string(why), CloseReason::Violation(why))
+}
+
+fn Association::finish(self : Association, reason : CloseReason) -> Unit {
+  if self.ended { return }
+  self.flush_messages()
+  self.ended = true
+  self.state = AssociationState::Closed
+  self.t1 = no_time
+  self.t2 = no_time
+  self.sack_at = no_time
+  self.heartbeat_at = no_time
+  self.reset_at = no_time
+  self.init_reply = None
+  self.control = []
+  self.draining = []
+  self.reset_request = None
+  self.deferred = None
+  self.tx = Sender::new(self.config, self.initial_tsn, self.events)
+  self.events.push(Event::Closed(reason))
+}
+
+///| Adopt the peer's parameters.
+fn Association::set_peer(self : Association, peer : PeerInit) -> Unit {
+  self.peer_tag = peer.tag
+  self.stream_limit = min_int(self.config.outbound_streams, peer.inbound_streams)
+  self.reconfig = (peer.caps & cap_reconfig) != 0
+  let wide = (peer.caps & cap_interleaving) != 0
+  self.tx.forward_tsn = (peer.caps & cap_forward_tsn) != 0
+  self.tx.wide = wide
+  self.tx.header = if wide { 20 } else { 16 }
+  self.tx.peer_window = window_int(peer.a_rwnd)
+  for id in self.tx.streams.keys() {
+    if id >= self.stream_limit { self.tx.drop_stream(id) }
+  }
+  let queued = self.rx.queued
+  self.rx = Receiver::new(self.config, peer.initial_tsn, wide)
+  self.rx.queued = queued
+  self.peer_request = peer.initial_tsn
+}
+
+fn window_int(v : UInt) -> Int {
+  if v > 1073741824U { 1073741824 } else { v.to_int() }
+}
+
+fn Association::establish(self : Association, now : Int64) -> Unit {
+  self.state = AssociationState::Established
+  self.t1 = no_time
+  self.errors = 0
+  self.tx.rto = self.tx.base_rto
+  if self.config.heartbeat_interval > 0 { self.heartbeat_at = now + self.config.heartbeat_interval.to_int64() }
+  self.events.push(Event::Connected)
+}
+
+///| Extensions in `params` that this side offers too, and the unknown parameters to report.
+fn Association::read_offer(self : Association, params : ImmArray[Param], unknown : Array[Param]) -> Int {
+  let mut caps = 0
+  let mut data = false
+  let mut forward = false
+  let mut reported = 0
+  for p in params {
+    if p.kind == pt_forward_tsn {
+      if self.config.partial_reliability { caps = caps | cap_forward_tsn }
+    } else if p.kind == pt_extensions {
+      for i in 0..<p.value.length() {
+        let c = p.value.read_u8(i)
+        if c == ct_reconfig { caps = caps | cap_reconfig }
+        if c == ct_forward_tsn && self.config.partial_reliability { caps = caps | cap_forward_tsn }
+        if c == ct_i_data { data = true }
+        if c == ct_i_forward_tsn { forward = true }
+      }
+    } else if p.kind == 5 || p.kind == 6 || p.kind == pt_state_cookie || p.kind == pt_unrecognized || p.kind == 9 ||
+    p.kind == 11 || p.kind == 12 || p.kind == 0xC006 {
+      // Addresses, the cookie, reports and the adaptation layer indication: nothing to do over DTLS.
+      ()
+    } else {
+      // The two high bits say what to do with a parameter nobody told us about.
+      let size = 4 + p.value.length()
+      if (p.kind & 0x4000) != 0 && reported + size <= 256 {
+        unknown.push(p)
+        reported = reported + pad4(size)
+      }
+      if (p.kind & 0x8000) == 0 { break }
+    }
+  }
+  // With partial reliability I-DATA also needs I-FORWARD-TSN (RFC 8260 §2.2.1).
+  if self.config.interleaving && data && (forward || (caps & cap_forward_tsn) == 0) { caps = caps | cap_interleaving }
+  caps
+}
+
+fn raw_param(p : Param) -> ImmBytes {
+  let out = new_chunk(0, 0, p.value.length())
+  out.write_u16_be(0, p.kind)
+  p.value.blit_to(out, 0, 4, p.value.length())
+  out.take_imm()
+}
+
+fn join_params(params : Array[Param]) -> ImmBytes {
+  let chunk = with_params(new_chunk(0, 0, 0), params.take_imm())
+  imm_slice(chunk, 4, chunk.length())
+}
+
+fn PeerInit::of(init : InitChunk, caps : Int) -> PeerInit {
+  PeerInit::{
+    tag: init.initiate_tag, initial_tsn: init.initial_tsn, a_rwnd: init.a_rwnd,
+    outbound_streams: init.outbound_streams, inbound_streams: init.inbound_streams, caps: caps,
+  }
+}
+
+///| Answer an INIT, keeping nothing: the cookie carries the state (RFC 9260 §5.1, §5.2.1, §5.2.2).
+fn Association::on_init(self : Association, now : Int64, init : InitChunk) -> Unit {
+  if self.ended || init.initiate_tag == 0U { return }
+  if init.outbound_streams == 0 || init.inbound_streams == 0 {
+    self.init_reply = Some(self.packet(init.initiate_tag, [
+      write_chunk(Chunk::Abort(false, [ErrorCause::{ code: cause_invalid_parameter, value: ImmBytes::new() }])),
+    ]))
+    return
+  }
+  let mut tag = self.local_tag
+  let mut tsn = self.initial_tsn
+  let mut tie_local = 0U
+  let mut tie_peer = 0U
+  match self.state {
+    // The INIT crossed ours, or comes before any: same tag and TSN as in our own INIT.
+    AssociationState::Closed | AssociationState::CookieWait => ()
+    AssociationState::CookieEchoed => {
+      tie_local = self.local_tag
+      tie_peer = self.peer_tag
+    }
+    AssociationState::ShutdownAckSent => {
+      self.push_control(new_chunk(ct_shutdown_ack, 0, 0))
+      return
+    }
+    _ => {
+      tie_local = self.local_tag
+      tie_peer = self.peer_tag
+      tag = self.draw()
+      tsn = self.draw()
+    }
+  }
+  let unknown : Array[Param] = []
+  let caps = self.read_offer(init.params, unknown)
+  let cookie = Cookie::{
+    created: now, local_tag: tag, local_tsn: tsn, peer: PeerInit::of(init, caps), tie_local: tie_local, tie_peer: tie_peer,
+  }
+  let params = self.own_params()
+  params.push(Param::{ kind: pt_state_cookie, value: cookie.seal(self.cookie_key).take_imm() })
+  for p in unknown {
+    params.push(Param::{ kind: pt_unrecognized, value: raw_param(p) })
+  }
+  self.init_reply = Some(self.packet(init.initiate_tag, [write_init(ct_init_ack, self.own_init(tag, tsn, params))]))
+}
+
+fn Association::on_init_ack(self : Association, now : Int64, init : InitChunk) -> Unit {
+  if !(self.state is AssociationState::CookieWait) { return }
+  if init.initiate_tag == 0U || init.outbound_streams == 0 || init.inbound_streams == 0 {
+    self.peer_tag = init.initiate_tag
+    self.end_with_abort(cause_invalid_parameter, ImmBytes::new(), CloseReason::Violation("invalid INIT ACK"))
+    return
+  }
+  let mut cookie : Option[ImmBytes] = None
+  for p in init.params {
+    if p.kind == pt_state_cookie && p.value.length() > 0 { cookie = Some(p.value) }
+  }
+  match cookie {
+    None => {
+      self.peer_tag = init.initiate_tag
+      let missing = Bytes::new(6)
+      missing.write_u32_be(0, 1U)
+      missing.write_u16_be(4, pt_state_cookie)
+      self.end_with_abort(cause_missing_parameter, missing.take_imm(), CloseReason::Violation("INIT ACK without a cookie"))
+    }
+    Some(value) => {
+      let unknown : Array[Param] = []
+      let caps = self.read_offer(init.params, unknown)
+      self.set_peer(PeerInit::of(init, caps))
+      self.cookie = value
+      self.state = AssociationState::CookieEchoed
+      self.attempts = 0
+      self.tx.rto = self.tx.base_rto
+      self.send_cookie(now)
+      if unknown.length() > 0 {
+        let report = write_chunk(Chunk::Error([
+          ErrorCause::{
+            code: cause_unrecognized_parameters, value: join_params(unknown),
+          },
+        ]))
+        self.push_control(report)
+      }
+    }
+  }
+}
+
+///| Handle a COOKIE ECHO (RFC 9260 §5.1.5, §5.2.4). False if the packet must be dropped.
+fn Association::on_cookie_echo(self : Association, now : Int64, raw : ImmBytes, tag : UInt) -> Bool {
+  let cookie = match Cookie::open(raw, self.cookie_key) {
+    Some(c) => c
+    None => return false
+  }
+  if self.ended || cookie.local_tag != tag { return false }
+  let known = !(self.state is AssociationState::Closed)
+  let same_local = known && cookie.local_tag == self.local_tag
+  let same_peer = known && cookie.peer.tag == self.peer_tag
+  let age = now - cookie.created
+  if !(same_local && same_peer) && (age > self.config.cookie_lifetime.to_int64() || age < 0L) {
+    let staleness = Bytes::new(4)
+    let over = max_time(age - self.config.cookie_lifetime.to_int64(), 0L)
+    staleness.write_u32_be(0, min_time(over, 4000000L).to_int().to_uint() * 1000U)
+    self.init_reply = Some(self.packet(cookie.peer.tag, [
+      write_chunk(Chunk::Error([ErrorCause::{ code: cause_stale_cookie, value: staleness.take_imm() }])),
+    ]))
+    return false
+  }
+  let handshaking = match self.state {
+    AssociationState::Closed | AssociationState::CookieWait | AssociationState::CookieEchoed => true
+    _ => false
+  }
+  if handshaking {
+    // C: a late answer to an earlier attempt of ours. With the state closed our tag is the one in the cookie.
+    if cookie.local_tag != self.local_tag { return false }
+    self.set_peer(cookie.peer)
+    self.establish(now)
+  } else if same_local && same_peer {
+    // D: our COOKIE ACK was lost.
+    ()
+  } else if same_local {
+    // B: the peer picked a new tag before it saw our answer.
+    self.peer_tag = cookie.peer.tag
+  } else if !same_peer && cookie.tie_local == self.local_tag && cookie.tie_peer == self.peer_tag {
+    // A: the peer restarted.
+    if self.state is AssociationState::ShutdownAckSent {
+      self.push_control(new_chunk(ct_shutdown_ack, 0, 0))
+      self.push_control(write_chunk(Chunk::Error([ErrorCause::{ code: cause_cookie_in_shutdown, value: ImmBytes::new() }])))
+      return false
+    }
+    self.restart(now, cookie)
+  } else {
+    return false
+  }
+  self.push_control(new_chunk(ct_cookie_ack, 0, 0))
+  true
+}
+
+fn Association::restart(self : Association, now : Int64, cookie : Cookie) -> Unit {
+  self.flush_messages()
+  self.local_tag = cookie.local_tag
+  self.initial_tsn = cookie.local_tsn
+  self.tx = Sender::new(self.config, cookie.local_tsn, self.events)
+  self.set_peer(cookie.peer)
+  self.control = []
+  self.t2 = no_time
+  self.sack_at = no_time
+  self.sack_now = false
+  self.unsacked = 0
+  self.reset_at = no_time
+  self.draining = []
+  self.reset_request = None
+  self.deferred = None
+  self.waited = None
+  self.next_request = cookie.local_tsn
+  self.heartbeat_open = false
+  self.state = AssociationState::Established
+  self.errors = 0
+  if self.config.heartbeat_interval > 0 { self.heartbeat_at = now + self.config.heartbeat_interval.to_int64() }
+  self.events.push(Event::Restarted)
+}
+
+///| Process one received packet. Packets that fail the checks of RFC 9260 §6.8 and §8.5 are dropped silently and
+///| counted.
+pub fn Association::handle_packet(self : Association, now : Int64, data : Bytes) -> Unit {
+  self.packets_received = self.packets_received + 1L
+  self.forwarded = false
+  if !self.receive(now, data) { self.packets_dropped = self.packets_dropped + 1L }
+}
+
+fn Association::receive(self : Association, now : Int64, data : Bytes) -> Bool {
+  if data.length() < header_len + 4 { return false }
+  if data.read_u16_be(0) != self.config.remote_port || data.read_u16_be(2) != self.config.local_port { return false }
+  let first = chunk_len(data, header_len)
+  if first < 0 || data.read_u32_le(8) != packet_crc(data) { return false }
+  let tag = data.read_u32_be(4)
+  let kind = data.read_u8(header_len)
+  if self.ended {
+    // The peer missed our SHUTDOWN COMPLETE (RFC 9260 §8.4 rule 5).
+    if kind == ct_shutdown_ack && self.packets.length() == 0 {
+      self.packets.push(self.packet(tag, [new_chunk(ct_shutdown_complete, 1, 0)]))
+    }
+    return false
+  }
+  let reflected = (data.read_u8(header_len + 1) & 1) != 0
+  if kind == ct_init {
+    // INIT travels alone and with a zero tag.
+    if tag != 0U || header_len + pad4(first) < data.length() { return false }
+  } else if kind == ct_abort || kind == ct_shutdown_complete {
+    if tag == 0U || tag != (if reflected { self.peer_tag } else { self.local_tag }) { return false }
+  } else if kind != ct_cookie_echo && (tag != self.local_tag || self.state is AssociationState::Closed) {
+    return false
+  }
+  let mut at = header_len
+  let mut had_data = false
+  while at < data.length() && !self.ended {
+    let len = chunk_len(data, at)
+    if len < 0 { break }
+    let kind = data.read_u8(at)
+    if kind == ct_data || kind == ct_i_data {
+      had_data = self.on_data(data, at, len, kind == ct_i_data) || had_data
+    } else if kind == ct_sack {
+      self.on_sack(now, data, at, len)
+    } else if !self.on_control(now, data, at, len, tag) {
+      if kind == ct_cookie_echo { return false }
+      break
+    }
+    at = at + pad4(len)
+  }
+  if had_data && !self.ended { self.after_data(now) }
+  true
+}
+
+fn Association::receiving(self : Association) -> Bool {
+  match self.state {
+    AssociationState::Established | AssociationState::ShutdownPending | AssociationState::ShutdownSent => true
+    _ => false
+  }
+}
+
+///| Returns whether the chunk calls for a SACK.
+fn Association::on_data(self : Association, data : Bytes, at : Int, len : Int, interleaved : Bool) -> Bool {
+  if !self.receiving() { return false }
+  let rx = self.rx
+  let head = if interleaved { 20 } else { 16 }
+  if interleaved != rx.wide {
+    self.violate(if interleaved { "I-DATA without negotiation" } else { "DATA after I-DATA was negotiated" })
+    return false
+  }
+  if len < head {
+    self.violate("short DATA chunk")
+    return false
+  }
+  let tsn = data.read_u32_be(at + 4)
+  if len == head {
+    self.end_with_abort(cause_no_user_data, imm_slice(data, at + 4, at + 8), CloseReason::Violation("DATA without user data"))
+    return false
+  }
+  let flags = data.read_u8(at + 1)
+  let stream_id = data.read_u16_be(at + 8)
+  // Data sent after a reset that is still waiting: refused now, sent again later.
+  if self.deferred is Some(d) && serial_lt(d.last_tsn, tsn) && (d.streams.length() == 0 || d.streams.contains(stream_id)) {
+    self.sack_now = true
+    return true
+  }
+  if stream_id >= self.config.inbound_streams {
+    self.refuse_stream(tsn, stream_id)
+    return true
+  }
+  let seq = if interleaved { data.read_u32_be(at + 12) } else { data.read_u16_be(at + 10).to_uint() }
+  let word = data.read_u32_be(at + head - 4)
+  let gaps = rx.ranges.length()
+  match rx.data(tsn, stream_id, flags, seq, word, data, at + head, at + len) {
+    // At once while there is a gap, when one closes, and on request (RFC 9260 §6.7, RFC 7053).
+    Accept::Taken => if gaps > 0 || rx.ranges.length() > 0 || (flags & flag_immediate) != 0 { self.sack_now = true }
+    Accept::Duplicate | Accept::Dropped => self.sack_now = true
+    Accept::Broken(why) => {
+      self.violate(why)
+      return false
+    }
+  }
+  if rx.ready.length() > 0 { self.flush_messages() }
+  true
+}
+
+///| Data on a stream we did not offer is acknowledged, dropped and reported (RFC 9260 §6.5).
+fn Association::refuse_stream(self : Association, tsn : UInt, stream_id : Int) -> Unit {
+  self.sack_now = true
+  if serial_diff(tsn, self.rx.cum) <= max_tsn_ahead && self.rx.record(tsn) < 2 {
+    let value = Bytes::new(4)
+    value.write_u16_be(0, stream_id)
+    self.push_control(write_chunk(Chunk::Error([ErrorCause::{ code: cause_invalid_stream, value: value.take_imm() }])))
+  }
+}
+
+fn Association::flush_messages(self : Association) -> Unit {
+  for m in self.rx.ready {
+    self.events.push(Event::Message(m))
+  }
+  self.rx.ready.clear()
+}
+
+fn Association::after_data(self : Association, now : Int64) -> Unit {
+  self.unsacked = self.unsacked + 1
+  if self.unsacked >= 2 || self.config.sack_delay == 0 {
+    self.sack_now = true
+  } else if self.sack_at == no_time {
+    self.sack_at = now + self.config.sack_delay.to_int64()
+  }
+  if self.state is AssociationState::ShutdownSent {
+    self.sack_now = true
+    self.push_shutdown(now)
+  }
+  self.finish_deferred()
+}
+
+fn Association::on_sack(self : Association, now : Int64, data : Bytes, at : Int, len : Int) -> Unit {
+  match self.state {
+    AssociationState::Established | AssociationState::ShutdownPending | AssociationState::ShutdownReceived => ()
+    _ => return
+  }
+  if len < 16 { return }
+  let gaps = data.read_u16_be(at + 12)
+  if len != 16 + 4 * (gaps + data.read_u16_be(at + 14)) { return }
+  let tx = self.tx
+  let cum = tx.cum
+  let acked = tx.gap_acked
+  let window = window_int(data.read_u32_be(at + 8))
+  if !tx.sack(now, data.read_u32_be(at + 4), window, data, at + 16, gaps) { return }
+  // A peer that answers with a closed window is alive (RFC 9260 §6.1).
+  if tx.cum != cum || tx.gap_acked > acked || window == 0 { self.errors = 0 }
+}
+
+///| Any chunk but DATA and SACK. False stops the packet.
+fn Association::on_control(self : Association, now : Int64, data : Bytes, at : Int, len : Int, tag : UInt) -> Bool {
+  let chunk = match read_chunk(data, at, len) {
+    Ok(c) => c
+    Err(_) => return data.read_u8(at) != ct_cookie_echo
+  }
+  match chunk {
+    Chunk::Init(init) => if at == header_len { self.on_init(now, init) }
+    Chunk::InitAck(init) => self.on_init_ack(now, init)
+    Chunk::CookieEcho(cookie) => return self.on_cookie_echo(now, cookie, tag)
+    Chunk::CookieAck => if self.state is AssociationState::CookieEchoed { self.establish(now) }
+    Chunk::Heartbeat(info) => {
+      // Not before the association exists, and never larger than what came in.
+      if self.peer_tag != 0U && info.length() + 8 <= self.tx.room { self.push_control(write_chunk(Chunk::HeartbeatAck(info))) }
+    }
+    Chunk::HeartbeatAck(info) => {
+      if self.heartbeat_open && info.length() == 12 && info.read_u32_be(8) == self.heartbeat_nonce {
+        self.heartbeat_open = false
+        self.errors = 0
+        self.tx.sample_rtt(now - info.read_i64_be(0))
+      }
+    }
+    Chunk::Abort(_, causes) => self.finish(CloseReason::PeerAborted(causes))
+    Chunk::Error(causes) => {
+      if self.state is AssociationState::CookieEchoed {
+        for c in causes {
+          if c.code == cause_stale_cookie {
+            // Too slow for the cookie: start over (RFC 9260 §5.2.6).
+            self.state = AssociationState::CookieWait
+            self.retry_handshake(now)
+            return false
+          }
+        }
+      }
+    }
+    Chunk::Shutdown(cum) => self.on_shutdown(now, cum)
+    Chunk::ShutdownAck => {
+      match self.state {
+        AssociationState::ShutdownSent | AssociationState::ShutdownAckSent => {
+          self.packets.push(self.packet(self.peer_tag, [new_chunk(ct_shutdown_complete, 0, 0)]))
+          self.finish(CloseReason::Shutdown)
+        }
+        _ => ()
+      }
+    }
+    Chunk::ShutdownComplete(_) =>
+    if self.state is AssociationState::ShutdownAckSent { self.finish(CloseReason::Shutdown) }
+    Chunk::Reconfig(params) => if self.reconfig && self.peer_tag != 0U { self.on_reconfig(params) }
+    Chunk::ForwardTsn(forward) => {
+      if !self.tx.forward_tsn { return self.on_unknown(data, at, len) }
+      if self.receiving() {
+        if forward.interleaved != self.rx.wide {
+          self.violate("wrong kind of FORWARD-TSN")
+          return false
+        }
+        self.sack_now = true
+        // Peers send one a packet, and again if it is not acknowledged. More would only multiply the work.
+        if self.forwarded { return true }
+        self.forwarded = true
+        let _ = self.rx.forward(forward)
+        self.flush_messages()
+        self.finish_deferred()
+      }
+    }
+    _ => return self.on_unknown(data, at, len)
+  }
+  true
+}
+
+///| The high bits of an unknown chunk type say whether to go on and whether to report it (RFC 9260 §3.2).
+fn Association::on_unknown(self : Association, data : Bytes, at : Int, len : Int) -> Bool {
+  let kind = data.read_u8(at)
+  if (kind & 0x40) != 0 && self.peer_tag != 0U {
+    let clip = min_int(len, 256)
+    self.push_control(write_chunk(Chunk::Error([
+      ErrorCause::{ code: cause_unrecognized_chunk, value: imm_slice(data, at, at + clip) },
+    ])))
+  }
+  (kind & 0x80) != 0
+}
+
+fn Association::push_shutdown(self : Association, now : Int64) -> Unit {
+  let out = new_chunk(ct_shutdown, 0, 4)
+  out.write_u32_be(4, self.rx.cum)
+  self.push_control(out)
+  self.t2 = now + self.tx.rto
+}
+
+fn Association::push_shutdown_ack(self : Association, now : Int64) -> Unit {
+  self.state = AssociationState::ShutdownAckSent
+  self.push_control(new_chunk(ct_shutdown_ack, 0, 0))
+  self.t2 = now + self.tx.rto
+}
+
+fn Association::on_shutdown(self : Association, now : Int64, cum : UInt) -> Unit {
+  match self.state {
+    AssociationState::Established | AssociationState::ShutdownPending | AssociationState::ShutdownReceived => {
+      self.state = AssociationState::ShutdownReceived
+      if self.tx.sack(now, cum, self.tx.peer_window, Bytes::new(0), 0, 0) { self.errors = 0 }
+    }
+    AssociationState::ShutdownSent | AssociationState::ShutdownAckSent => self.push_shutdown_ack(now)
+    _ => ()
+  }
+}
+
+///| Move a shutdown on once nothing is outstanding.
+fn Association::step_shutdown(self : Association, now : Int64) -> Unit {
+  match self.state {
+    AssociationState::ShutdownPending => {
+      if self.tx.idle() && self.reset_request.is_none() && self.draining.length() == 0 {
+        self.state = AssociationState::ShutdownSent
+        self.push_shutdown(now)
+      }
+    }
+    AssociationState::ShutdownReceived => if self.tx.idle() { self.push_shutdown_ack(now) }
+    _ => ()
+  }
+}
+
+///| 0: the request expected next. 1: the one before, again. 2: neither.
+fn Association::check_request(self : Association, number : UInt) -> Int {
+  if number == self.peer_request { 0 } else if number + 1U == self.peer_request { 1 } else { 2 }
+}
+
+fn Association::on_reconfig(self : Association, params : ImmArray[ReconfigParam]) -> Unit {
+  let answers : Array[ReconfigParam] = []
+  for p in params {
+    match p {
+      ReconfigParam::Response(number, result) => self.on_reset_response(number, result)
+      ReconfigParam::OutgoingReset(r) => answers.push(ReconfigParam::Response(r.request, self.on_peer_reset(r)))
+      ReconfigParam::IncomingReset(number, _) => answers.push(ReconfigParam::Response(number, self.refuse_request(number)))
+      ReconfigParam::Other(raw) => {
+        // SSN/TSN reset and stream addition: not used by WebRTC.
+        if raw.value.length() >= 4 {
+          let number = raw.value.read_u32_be(0)
+          answers.push(ReconfigParam::Response(number, self.refuse_request(number)))
+        }
+      }
+    }
+  }
+  if answers.length() > 0 {
+    self.push_control(write_chunk(Chunk::Reconfig(answers.take_imm())))
+    self.sack_now = true
+  }
+}
+
+fn Association::refuse_request(self : Association, number : UInt) -> UInt {
+  match self.check_request(number) {
+    0 => {
+      self.peer_request = self.peer_request + 1U
+      self.last_result = result_denied
+      result_denied
+    }
+    1 => self.last_result
+    _ => result_bad_number
+  }
+}
+
+///| The peer resets streams it sends on (RFC 6525 §5.2.2).
+fn Association::on_peer_reset(self : Association, r : OutgoingReset) -> UInt {
+  match self.check_request(r.request) {
+    0 => {
+      self.peer_request = self.peer_request + 1U
+      if serial_lt(self.rx.cum, r.last_tsn) {
+        self.deferred = Some(r)
+        self.last_result = result_in_progress
+      } else {
+        self.deferred = None
+        // Asked again under a new number while our answer was on its way: the streams may be in use again.
+        let again = self.waited is Some(w) && w.request + 1U == r.request && w.last_tsn == r.last_tsn && w.streams == r.streams
+        if again { self.last_result = result_performed } else { self.perform_reset(r.streams) }
+      }
+      self.waited = None
+      self.last_result
+    }
+    1 => self.last_result
+    _ => result_bad_number
+  }
+}
+
+fn Association::perform_reset(self : Association, ids : ImmArray[Int]) -> Unit {
+  self.flush_messages()
+  let list = if ids.length() > 0 { ids } else { sorted(self.rx.streams.keys()) }
+  self.rx.reset_streams(ids)
+  self.last_result = result_performed
+  self.events.push(Event::IncomingReset(list))
+}
+
+///| Perform a deferred reset once the data before it is in, and say so without waiting to be asked again.
+fn Association::finish_deferred(self : Association) -> Unit {
+  if self.deferred is Some(r) && !serial_lt(self.rx.cum, r.last_tsn) {
+    self.deferred = None
+    self.waited = Some(r)
+    self.perform_reset(r.streams)
+    self.push_control(write_chunk(Chunk::Reconfig([ReconfigParam::Response(r.request, result_performed)])))
+  }
+}
+
+fn Association::on_reset_response(self : Association, number : UInt, result : UInt) -> Unit {
+  let r = match self.reset_request {
+    Some(r) => r
+    None => return
+  }
+  if number != r.number { return }
+  self.errors = 0
+  if result == result_in_progress || result == result_busy {
+    r.behind = true
+    return
+  }
+  let done = result == result_performed || result == result_nothing
+  self.reset_request = None
+  self.reset_at = no_time
+  self.tx.rto = self.tx.base_rto
+  for id in r.streams {
+    if self.tx.streams.get(id) is Some(stream) {
+      stream.reset = 0
+      if done {
+        stream.next_seq = 0U
+        stream.next_unordered = 0U
+      }
+      if stream.queue.length() > 0 {
+        self.tx.schedule(stream)
+      } else if done {
+        let _ = self.tx.streams.remove(id)
+      }
+    }
+  }
+  self.events.push(if done { Event::OutgoingReset(r.streams) } else { Event::ResetFailed(r.streams) })
+}
+
+///| Ask for the reset of the streams that have sent everything, one request at a time.
+fn Association::start_reset(self : Association, now : Int64) -> Unit {
+  if self.draining.length() == 0 || !self.reset_request.is_none() { return }
+  let ready : Array[Int] = []
+  let rest : Array[Int] = []
+  let most = (self.tx.room - 20) / 2
+  for id in self.draining {
+    let stream = self.tx.stream(id)
+    if stream.queue.length() == 0 && ready.length() < most {
+      stream.reset = 2
+      ready.push(id)
+    } else {
+      rest.push(id)
+    }
+  }
+  if ready.length() == 0 { return }
+  self.draining = rest
+  let number = self.next_request
+  self.next_request = number + 1U
+  self.reset_request = Some(ResetRequest::{
+    number: number, last_tsn: self.tx.next_tsn - 1U, streams: ready.take_imm(), behind: false,
+  })
+  self.push_reset(now)
+}
+
+fn Association::push_reset(self : Association, now : Int64) -> Unit {
+  if self.reset_request is Some(r) {
+    self.push_control(write_chunk(Chunk::Reconfig([ReconfigParam::OutgoingReset(OutgoingReset::{
+      request: r.number, response: self.peer_request - 1U, last_tsn: r.last_tsn, streams: r.streams,
+    })])))
+    self.reset_at = now + self.tx.rto
+  }
+}
+
+///| The next event. Call until `None` before `poll_transmit`: taking messages reopens the receive window.
+pub fn Association::poll_event(self : Association) -> Option[Event] {
+  if self.events.length() == 0 { return None }
+  let event = self.events.at(0)
+  self.events.drop_front()
+  if event is Event::Message(m) {
+    let rx = self.rx
+    rx.queued = rx.queued - m.data.length() - fragment_overhead
+    // Reopen a window the peer last saw nearly shut.
+    if rx.last_window < rx.limit / 4 && rx.window() >= rx.limit / 2 && self.receiving() { self.sack_now = true }
+  }
+  Some(event)
+}
+
+///| The next packet to send, or `None` when there is nothing to do before the next packet, timeout or call.
+pub fn Association::poll_transmit(self : Association, now : Int64) -> Option[Bytes] {
+  let out = self.next_packet(now)
+  if out is Some(_) { self.packets_sent = self.packets_sent + 1L }
+  out
+}
+
+fn Association::next_packet(self : Association, now : Int64) -> Option[Bytes] {
+  if self.packets.length() > 0 {
+    let packet = self.packets.at(0)
+    self.packets.drop_front()
+    return Some(packet)
+  }
+  if self.init_reply is Some(packet) {
+    self.init_reply = None
+    return Some(packet)
+  }
+  let sending = match self.state {
+    AssociationState::Closed | AssociationState::CookieWait | AssociationState::CookieEchoed => return None
+    AssociationState::ShutdownSent | AssociationState::ShutdownAckSent => false
+    _ => true
+  }
+  let tx = self.tx
+  if sending {
+    self.start_reset(now)
+    self.step_shutdown(now)
+  }
+  let mut room = tx.room
+  let sack = if self.sack_now || self.unsacked > 0 { self.rx.sack_len(room / 2) } else { 0 }
+  room = room - sack
+  // Control chunks in order, as many as fit.
+  let mut controls = 0
+  let mut control_len = 0
+  while controls < self.control.length() {
+    let size = pad4(self.control[controls].length())
+    // Nothing queued is larger than a packet; one that is goes alone.
+    if size > room - control_len && (controls > 0 || sack > 0) { break }
+    control_len = control_len + size
+    controls = controls + 1
+  }
+  room = room - control_len
+  let mut forward = Bytes::new(0)
+  if sending && tx.forward_pending && tx.forward_tsn && room >= 64 {
+    forward = write_chunk(Chunk::ForwardTsn(tx.forward_chunk(room)))
+    room = room - forward.length()
+    tx.forward_pending = false
+    tx.forward_sent_at = now
+    if tx.t3 == no_time { tx.t3 = now + tx.rto }
+  }
+  let plan = self.plan
+  let used = if sending && room > tx.header { tx.fill(now, room, plan) } else { 0 }
+  // `fill` may have given up messages; the FORWARD-TSN for them goes with the next packet.
+  if used == 0 && controls == 0 && forward.length() == 0 && !self.sack_now {
+    if sending && tx.forward_pending && tx.forward_tsn { return self.next_packet(now) }
+    return None
+  }
+  let packet = Bytes::new(header_len + sack + control_len + forward.length() + used)
+  write_header(packet, self.config.local_port, self.config.remote_port, self.peer_tag)
+  let mut at = header_len
+  if sack > 0 {
+    self.rx.write_sack(packet, at, sack)
+    at = at + sack
+    self.sack_now = false
+    self.unsacked = 0
+    self.sack_at = no_time
+  }
+  if controls > 0 {
+    let rest : Array[Bytes] = []
+    for i in 0..<self.control.length() {
+      let c = self.control[i]
+      if i < controls {
+        c.blit_to(packet, 0, at, c.length())
+        at = at + pad4(c.length())
+      } else {
+        rest.push(c)
+      }
+    }
+    self.control = rest
+  }
+  if forward.length() > 0 {
+    forward.blit_to(packet, 0, at, forward.length())
+    at = at + forward.length()
+  }
+  for c in plan {
+    let m = c.message
+    let word = if tx.wide && (c.flags & flag_begin) == 0 { c.fragment } else { m.ppid }
+    write_data_header(packet, at, tx.wide, c.flags, c.tsn, m.stream.id, m.seq, word, c.len)
+    m.data.blit_to(packet, c.start, at + tx.header, c.len)
+    at = at + tx.header + pad4(c.len)
+  }
+  plan.clear()
+  seal_packet(packet)
+  Some(packet)
+}
+
+///| When `handle_timeout` is due, if ever.
+pub fn Association::next_timeout(self : Association) -> Option[Int64] {
+  let t = min_time(
+    min_time(min_time(self.t1, self.t2), min_time(self.tx.t3, self.sack_at)), min_time(self.heartbeat_at, self.reset_at),
+  )
+  if t == no_time { None } else { Some(t) }
+}
+
+///| Another timeout without a sign of life. True if that was the last one allowed.
+fn Association::count_error(self : Association) -> Bool {
+  self.errors = self.errors + 1
+  if self.errors <= self.config.max_retransmits { return false }
+  self.end_with_abort(cause_protocol_violation, ImmBytes::from_string("too many retransmissions"), CloseReason::TimedOut)
+  true
+}
+
+fn Association::retry_handshake(self : Association, now : Int64) -> Unit {
+  self.attempts = self.attempts + 1
+  if self.attempts > self.config.max_init_retransmits {
+    self.finish(CloseReason::ConnectFailed)
+    return
+  }
+  self.tx.rto = min_time(self.tx.rto * 2L, self.config.rto_max.to_int64())
+  if self.state is AssociationState::CookieWait { self.send_init(now) } else { self.send_cookie(now) }
+}
+
+///| Run the timers that have expired by `now`. Calling early or late is harmless.
+pub fn Association::handle_timeout(self : Association, now : Int64) -> Unit {
+  if self.t1 <= now { self.retry_handshake(now) }
+  if self.sack_at <= now {
+    self.sack_at = no_time
+    self.sack_now = true
+  }
+  if self.tx.t3 <= now {
+    self.tx.timeout(now)
+    if self.count_error() { return }
+  }
+  if self.t2 <= now {
+    if self.count_error() { return }
+    self.tx.rto = min_time(self.tx.rto * 2L, self.config.rto_max.to_int64())
+    if self.state is AssociationState::ShutdownSent { self.push_shutdown(now) } else { self.push_shutdown_ack(now) }
+  }
+  if self.reset_at <= now && self.reset_request is Some(r) {
+    if r.behind {
+      // Waiting for the peer to catch up is no error.
+      r.behind = false
+      r.number = self.next_request
+      self.next_request = self.next_request + 1U
+    } else if self.tx.window.length() == 0 {
+      // With data outstanding T3 does the counting: one lost packet is one error.
+      if self.count_error() { return }
+      self.tx.rto = min_time(self.tx.rto * 2L, self.config.rto_max.to_int64())
+    }
+    self.push_reset(now)
+  }
+  if self.heartbeat_at <= now {
+    if self.heartbeat_open && self.count_error() { return }
+    self.heartbeat_at = now + self.config.heartbeat_interval.to_int64() + self.tx.rto
+    // Outstanding data already probes the path.
+    if self.tx.window.length() == 0 {
+      self.heartbeat_open = true
+      self.heartbeat_nonce = self.draw()
+      let info = Bytes::new(12)
+      info.write_i64_be(0, now)
+      info.write_u32_be(8, self.heartbeat_nonce)
+      self.push_control(write_chunk(Chunk::Heartbeat(info.take_imm())))
+    } else {
+      self.heartbeat_open = false
+    }
+  }
+}
