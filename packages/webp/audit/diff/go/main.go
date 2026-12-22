@@ -2,13 +2,13 @@
 //
 //	webpdiff digest <file>...               one line per file: "<file> OK <w> <h> <sha256(RGBA8888)>" | "<file> ERR <msg>"
 //	webpdiff dwebp <file>...                same format, decoded by libwebp's `dwebp -pam` (third opinion)
-//	webpdiff ref <file>...                  libwebp adjudication: -pam verdict/alpha, lossy RGB via -yuv + Go conversion
+//	webpdiff ref <file>...                  libwebp adjudication: -pam verdict and RGBA pixels
 //	webpdiff dwebp-yuv <file>...            lossy only: libwebp's raw YUV through Go's YCbCrToRGB (alpha = 255)
 //	webpdiff gen <dir> <seed> <n_random>    deterministic corpus: cwebp matrix + VP8X/ALPH composites +
 //	                                        random syntax-valid VP8 keyframes + random syntax-valid VP8L streams
 //	webpdiff mutate <corpus> <out> <seed> <n>  deterministic byte-level mutants of every corpus file
 //
-// The oracle is golang.org/x/image/webp (the implementation packages/webp says it is byte-identical to).
+// Go provides an independent decode verdict and libwebp provides the VP8 RGB reference.
 // Before decoding, DecodeConfig is checked against packages/webp's DecodeLimits::default() so that
 // mutated headers announcing 16k x 16k images do not make the oracle allocate gigabytes; those lines
 // read "ERR limit" and are compared with Pion's LimitExceeded.
@@ -95,9 +95,7 @@ func goDigest(data []byte) (line string) {
 	return fmt.Sprintf("OK %d %d %s", w, h, hex.EncodeToString(s[:]))
 }
 
-// dwebpYUVDigest decodes a lossy file with libwebp (`dwebp -yuv`: raw Y, U, V planes, no colour conversion)
-// and converts it with Go's color.YCbCrToRGB, so libwebp's reconstruction is comparable byte for byte with
-// x/image/webp and packages/webp (which both use that conversion). Alpha (if any) is not included: 255.
+// dwebpYUVDigest is a diagnostic for comparing reconstructed YUV planes in Go's RGB space.
 func dwebpYUVDigest(path string) string {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -136,29 +134,6 @@ func dwebpYUVDigest(path string) string {
 	}
 	s := sha256.Sum256(px)
 	return fmt.Sprintf("OK %d %d %s", w, h, hex.EncodeToString(s[:]))
-}
-
-// refDigest is libwebp's verdict and pixels in the oracle's colour conversion: `dwebp -pam` gives the
-// verdict, the alpha channel and (lossless) the RGB; for files carrying a "VP8 " chunk the RGB comes from
-// `dwebp -yuv` through Go's YCbCrToRGB instead (libwebp's own YUV->RGB differs from x/image/webp's).
-func refDigest(path string) string {
-	pam := dwebpPAM(path)
-	if pam == nil {
-		return "ERR dwebp"
-	}
-	b, _ := os.ReadFile(path)
-	if bytes.Contains(b, []byte("VP8 ")) {
-		y := dwebpYUV(path, pam.w, pam.h)
-		if y == nil {
-			return "ERR dwebp-yuv"
-		}
-		for i := 0; i < pam.w*pam.h; i++ {
-			y[4*i+3] = pam.px[4*i+3]
-		}
-		pam.px = y
-	}
-	s := sha256.Sum256(pam.px)
-	return fmt.Sprintf("OK %d %d %s", pam.w, pam.h, hex.EncodeToString(s[:]))
 }
 
 type pamImg struct {
@@ -201,69 +176,13 @@ func dwebpPAM(path string) *pamImg {
 	return m
 }
 
-func dwebpYUV(path string, w, h int) []byte {
-	tmp, err := os.CreateTemp("", "webpdiff-*.yuv")
-	if err != nil {
-		return nil
-	}
-	tmp.Close()
-	defer os.Remove(tmp.Name())
-	if exec.Command("dwebp", "-quiet", "-yuv", path, "-o", tmp.Name()).Run() != nil {
-		return nil
-	}
-	raw, err := os.ReadFile(tmp.Name())
-	if err != nil {
-		return nil
-	}
-	cw, ch := (w+1)/2, (h+1)/2
-	if len(raw) < w*h+2*cw*ch {
-		return nil
-	}
-	Y, U, V := raw[:w*h], raw[w*h:w*h+cw*ch], raw[w*h+cw*ch:w*h+2*cw*ch]
-	px := make([]byte, 4*w*h)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			r, g, bl := color.YCbCrToRGB(Y[y*w+x], U[(y/2)*cw+x/2], V[(y/2)*cw+x/2])
-			i := 4 * (y*w + x)
-			px[i], px[i+1], px[i+2], px[i+3] = r, g, bl, 255
-		}
-	}
-	return px
-}
-
 func dwebpDigest(path string) string {
-	tmp, err := os.CreateTemp("", "webpdiff-*.pam")
-	if err != nil {
-		return "ERR tmp"
-	}
-	tmp.Close()
-	defer os.Remove(tmp.Name())
-	cmd := exec.Command("dwebp", "-quiet", "-pam", path, "-o", tmp.Name())
-	if err := cmd.Run(); err != nil {
+	pam := dwebpPAM(path)
+	if pam == nil {
 		return "ERR dwebp"
 	}
-	b, err := os.ReadFile(tmp.Name())
-	if err != nil {
-		return "ERR read"
-	}
-	// PAM: header lines until ENDHDR
-	idx := bytes.Index(b, []byte("ENDHDR\n"))
-	if idx < 0 {
-		return "ERR pam"
-	}
-	var w, h int
-	for _, ln := range strings.Split(string(b[:idx]), "\n") {
-		f := strings.Fields(ln)
-		if len(f) == 2 && f[0] == "WIDTH" {
-			w, _ = strconv.Atoi(f[1])
-		}
-		if len(f) == 2 && f[0] == "HEIGHT" {
-			h, _ = strconv.Atoi(f[1])
-		}
-	}
-	px := b[idx+7:]
-	s := sha256.Sum256(px)
-	return fmt.Sprintf("OK %d %d %s", w, h, hex.EncodeToString(s[:]))
+	sum := sha256.Sum256(pam.px)
+	return fmt.Sprintf("OK %d %d %s", pam.w, pam.h, hex.EncodeToString(sum[:]))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1478,7 +1397,7 @@ func main() {
 		}
 	case "ref":
 		for _, f := range os.Args[2:] {
-			fmt.Println(f, refDigest(f))
+			fmt.Println(f, dwebpDigest(f))
 		}
 	case "dwebp-yuv":
 		for _, f := range os.Args[2:] {
