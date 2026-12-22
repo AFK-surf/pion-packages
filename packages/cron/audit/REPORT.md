@@ -1,32 +1,18 @@
 # Red-team audit: `packages/cron` @ `2eac9b1` (`feat/pkg-cron`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/cron/audit/REPORT.md) · [Scope](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/cron/audit/REPORT.md#L3) · Audited revision: `2eac9b1`
+
+- Findings by severity: p1: 4, p2: 3. Recorded status: unspecified: 7.
+- Disposition: no later disposition recorded for 7 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Scope: the pure-Pion cron engine (`src/parse.pion`, `src/schedule.pion`, `src/types.pion`,
 `src/describe.pion`), `wasm_smoke`, and `bench/`. References: Rust **croner 2.1.0**
 (+ chrono 0.4.39), Go **robfig/cron/v3 v3.0.1**, Java **Quartz 2.3.2** `org.quartz.CronExpression`
 (the only reference that defines the 7th "year" field, `L-n` and `LW`), plus Vixie cron source
 semantics where they decide a question.
-
-## Reproduce
-
-```sh
-sh packages/cron/audit/run_audit.sh            # full run, ~85 s on an M-series Mac
-QUICK=1 sh packages/cron/audit/run_audit.sh    # 3k-case corpus, no benchmarks, ~25 s
-pionc test --json packages/cron/audit          # red-team unit tests only (fix-phase gate)
-```
-
-Needs `pionc` (`$HOME/.pion/bin`, tested with `AFK-surf/pion@bee7628`), node, go, cargo, java/javac,
-python3. The first run downloads `quartz-2.3.2.jar` from Maven Central (sha256-checked). Everything
-is built and written under `$AUDIT_OUT` (default `/private/tmp/pion-cron-audit`); the worktree stays
-clean.
-
-| File | Purpose |
-| --- | --- |
-| `redteam_test.pion` | 9 failing `redteam_*` tests (findings F1–F3, F5, F6) + 9 passing `control_*` tests |
-| `probe/` | Pion driver: `diff` (next/prev chains), `inv` (invariants), `unix`, `time`, `bench-*` |
-| `rust/`, `go/`, `java/QuartzProbe.java` | croner / robfig / Quartz drivers, same input/output format |
-| `gen_corpus.py` | deterministic corpora (seed 20261123): 20k std, 5k 6-field, 20k Quartz-legal, 143 hand-written, 180k invariant cases |
-| `compare.py`, `triage.py` | bucket every mismatch and prove its root cause by rewriting the expression |
-| `gen_bench.py` | adversarial benchmark inputs A1–A6 |
 
 ## Summary
 

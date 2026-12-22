@@ -1,5 +1,13 @@
 # Red-team audit: `packages/url/src/data.pion` (RFC 2397 / Fetch §6 `data:` URLs)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/url/audit_data/REPORT.md) · Audited revision: `67385f72`
+
+- Findings by severity: p1: 1, p2: 1. Recorded status: unspecified: 2.
+- Disposition: no later disposition recorded for 2 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - Target: `origin/feat/enrich-url-html` @ `67385f72` — `parse_data_url`, `parse_data_url_with_limit`.
 - Oracle: Node.js v24 `fetch()` (undici), i.e. WHATWG URL parser → Fetch Standard §6 *data: URL
   processor* → WHATWG Infra §4.5 *forgiving-base64 decode*. 122 handpicked cases

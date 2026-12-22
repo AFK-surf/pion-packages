@@ -1,14 +1,18 @@
 # Red-team audit: `packages/json` v0.1.0 (`feat/pkg-json` @ `44160880`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/json/audit/REPORT.md) · Audited revision: `44160880`
+
+- Findings by severity: p0: 2, p1: 5, p2: 5. Recorded status: unspecified: 12.
+- Disposition: no later disposition recorded for 12 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Auditor: `RT-json`. Toolchain: `pionc 0.1.0` (`AFK-surf/pion@66d2b4b`), `cargo 1.100.0`, Node `v24.22.2`, Darwin arm64.
 References: RFC 8259, RFC 8785 (JCS), RFC 6901, nst/JSONTestSuite @ `1ef36fa`, Rust `serde_json =1.0.145`
 (`arbitrary_precision` + `preserve_order`, `Cargo.lock`, `--locked`), Rust std `f64` parsing, Node.js `JSON` +
 the RFC 8785 Appendix canonicalizer, Go `encoding/json` (bench only).
 
-```sh
-sh packages/json/audit/run_audit.sh            # all stages, ~2 min; exit 1 while any defect below is present
-sh packages/json/audit/run_audit.sh tests jcs  # selected stages
-```
 
 `audit/` only adds files; nothing outside `packages/json/audit/` is touched. All builds and outputs go to
 `$OUT` (default `/private/tmp/rt-json-audit`). Every check accepts every correct fix (for example "return `Err`"

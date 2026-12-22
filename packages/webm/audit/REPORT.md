@@ -1,7 +1,14 @@
 # Red-team audit: `packages/webm` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/webm/audit/REPORT.md) · Audited revision: `2b37d0b0b521b272e619a5564b24add75fa39ef1`
+
+- Findings by severity: p0: 1, p1: 2, p2: 11. Recorded status: unspecified: 14.
+- Disposition: no later disposition recorded for 14 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 * Target: `origin/feat/pkg-webm` @ `2b37d0b0b521b272e619a5564b24add75fa39ef1` (`src/types.pion`, `src/ebml.pion`, `src/webm.pion`, read in full).
-* Toolchain: `pionc 0.1.0 (arm64_apple, self-hosted)`, Native `--release` and Wasm32 `--release` (node + `~/.pion/share/pion/pion_wasm_rt.mjs`).
 * Oracles: Rust `matroska-demuxer =0.6.1` and `symphonia-format-mkv =0.5.5` (both `--release`, `diff/rust`), `ffprobe` 9.0.2 (`/opt/homebrew/bin`), and libwebm `mkvparser/mkvparser.cc` @ `1f795141` for the lacing rules quoted below.
 * Reproduce everything: `sh packages/webm/audit/run_audit.sh all` (about 12 min on the Tokyo Mac Studio under load). Sections: `build unit diff vectors bombs fuzz perf`. All artifacts go to `/private/tmp/pion-webm-audit`; the repository stays clean (`git status --ignored` is empty apart from this directory).
 * Every number below comes from that script. Wall-clock times are from a shared, loaded machine (load average 12–20 on 18 cores), so treat them as ratios, not absolutes.

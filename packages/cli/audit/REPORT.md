@@ -1,7 +1,14 @@
 # Red-team audit: `packages/cli` (`feat/pkg-cli` @ `d65ed21`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/cli/audit/REPORT.md) · Audited revision: `d65ed21`
+
+- Findings by severity: p0: 9, p1: 9, p2: 9. Recorded status: unspecified: 27.
+- Disposition: no later disposition recorded for 27 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 **Compared against:** Rust `clap =4.5.32` (main reference), Go `spf13/pflag v1.0.6`, and the real `bash 5.3.20` / `zsh 5.9` completion runtimes. `fish` is not installed on the audit host, so the fish findings are static.
-**Toolchain:** `pionc 0.1.0` (`AFK-surf/pion@81b8fb0`), cargo 1.100, go 1.27.3, node 24.22.2, macOS arm64.
 **Reproduce:** `sh packages/cli/audit/run_audit.sh [tests diff typed shell wasm dos bench]`. Everything is written to `/private/tmp/pion-cli-audit`. The script exits 1 while the defects below exist.
 
 ## Verdict

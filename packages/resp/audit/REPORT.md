@@ -1,5 +1,13 @@
 # `packages/resp` red-team audit
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/resp/audit/REPORT.md) · Audited revision: `1afa56a`
+
+- Findings by severity: p1: 3, p2: 9. Recorded status: unspecified: 12.
+- Disposition: no later disposition recorded for 12 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 | | |
 | --- | --- |
 | Target | `AFK-surf/pion-packages` `packages/resp` @ `origin/feat/pkg-resp` `1afa56a` |

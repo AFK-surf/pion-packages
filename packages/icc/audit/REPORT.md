@@ -1,5 +1,13 @@
 # Red-team audit: `packages/icc` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/icc/audit/REPORT.md) · Audited revision: `04ba43cfa66cde100dc2114ad74559f909bee9c7`
+
+- Findings by severity: p0: 1, p1: 3, p2: 6. Recorded status: unspecified: 10.
+- Disposition: no later disposition recorded for 10 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Target**: `origin/feat/pkg-icc` @ `04ba43cfa66cde100dc2114ad74559f909bee9c7`. Audited in full: `packages/icc/src/{types,math,parser,container,transform,srgb_lut,icc_test}.pion`, `bench/` (`run_bench.sh`, `gen_corpus.py`, `pion_bench`, `rust_bench`), `wasm_smoke/` and `README.md`.
 - **Deliverable**: `packages/icc/audit/` only (branch `audit/pkg-icc`). No file outside `audit/` was changed.
 - **Reproduce**: `sh packages/icc/audit/run_audit.sh`. Sections: `build cases unit diff adv trunc fuzz dos portability smoke bench`. A full run takes about 8 minutes warm, of which `dos` is about 1 minute and `bench` about 3. It needs no network once the cargo registry holds `qcms 0.3.0` and `moxcms 0.9.2`.
@@ -13,7 +21,6 @@
     - `wasm_smoke` output that differs between the 4 modes;
     - shipped bench output that is not byte-identical.
   - The fixes must make the `redteam_*` cases pass **without editing `audit/`**.
-- **Toolchain**: pionc 0.1.0 (arm64_apple, self-hosted), node v24.22.2 (`pion_wasm_rt.mjs`), cargo 1.100.0 with `qcms =0.3.0` and `moxcms =0.9.2` (locked `Cargo.lock`), python3 stdlib, macOS arm64 (Apple M5 Max (Darwin arm64), load about 6–8).
 - **Proprietary profiles**: the 11 matrix/TRC and GRAY profiles in `/System/Library/ColorSync/Profiles` are read in place when present, and never copied into the tree (the `portability` gate checks that 0 `.icc`/`.icm` files are in git). Every other profile is synthesised by `diff/gen.py`.
 
 ## Verdict
@@ -25,91 +32,6 @@
 | P2 | 6 | **P2-1**: `is_srgb_like` says true for profiles whose transform moves pixels by up to 12–15 LSB, and the README idiom skips the transform. **P2-2**: the `is_identity` fast path tolerates a 0.002 matrix error, which is 6 LSB. **P2-3**: an AToB0 LUT is silently ignored (qcms and moxcms honour it). **P2-4**: WebP `ICCP` is returned without the VP8X ICC flag (libwebp ignores it). **P2-5**: the bench SHA-256 gate is identical with and without colour work. **P2-6**: nits (module-level `FixedArray` LUTs vs the README claim, non-`Send` results, raw high bytes in `desc`, no version check, uncommitted accuracy harness). |
 
 `run_audit.sh` exit status on the baseline: **1** (`AUDIT FAIL`, P0-1). Open lines: P0-1, P1-1, P1-2, P1-3, P2-1 … P2-6.
-
-### What holds (measured in all 4 modes: native debug / native release / wasm32 debug / wasm32 release)
-
-- **Memory safety and robustness: 0 crash, 0 trap, 0 hang.**
-  - Inputs: 149 adversarial files, the 3 system LUT profiles (CMYK, Lab, XYZ), 2 464 truncations (every prefix of a v4 P3 profile, a v2 sRGB `curv` profile, a GRAY `mluc` profile, a 3-chunk JPEG and a VP8X WebP) and 10 000 LCG mutants.
-  - All 4 modes produce byte-identical records on every input: verdicts, header and tag fields, IEEE-754 bits of every decoded number, and an FNV-64 of the transform output over 1 753 probe pixels.
-  - Every byte offset and integer operation of `parser.pion` / `container.pion` was read by hand:
-    - tag bounds are checked in 64 bits (`off >= 128`, `size > 0`, `off <= profile_size`, `size <= profile_size - off`);
-    - every type reader checks its own minimum size before reading (`XYZ` 20, `sf32` 44, `curv` 12/14/12+2n, `para` 16/24/28/32/40, `desc` 12 + count, `mluc` 16 + n·rsize with per-record `off/len` checks);
-    - `read_u32_be` returns `Int64`, so nothing wraps in 32 bits.
-- **Adversarial expectations: 145/149 as a correct implementation must.** The other 4 are P0-1, P2-3 and P2-4 (twice). Covered:
-  - **Header**:
-    - declared size 0/127/128/131, `size > len`, `0xFFFFFFFF` and trailing garbage (accepted);
-    - bad `acsp`;
-    - intent 4/`0x10000`/`0xFFFFFFFF` (rejected, as in qcms).
-  - **Tag table**:
-    - `tag_count` 0, 4096 distinct (accepted), and 4097/`0x15555556`/`0x7FFFFFFF`/`0x80000000`/`0xFFFFFFFF`;
-    - `offset` 0/127 and `size` 0;
-    - `off == size`, `off > size`, `end == size` (accepted) and `end == size + 1`;
-    - 32-bit wraps `0xFFFFFFF0 + 0x20`, `144 + 0xFFFFFFFF`, `0x80000000 × 2`;
-    - an out-of-bounds unknown tag (rejected), and a tag overlapping the table (accepted).
-  - **XYZ / sf32**: short, wrong type; `s15Fixed16` `0x80000000` (−32768.0) and `0x7FFFFFFF`. These decode exactly, then are rejected by the 7.5 matrix-gain guard.
-  - **curv**: `count` `0x40000000`/`0x80000000`/`0xFFFFFFFF`/65537 (rejected before any allocation); 65536 (accepted); a table short by 1 byte; a gamma with tag size 12; gamma 0 and `0xFFFF`.
-  - **para**:
-    - types 5 and 65535 rejected; types 0/1/4 short by one byte rejected;
-    - `g = −32768`, `g = 0`, `a = 0` for types 1 and 2 (no division by zero reaches the LUT);
-    - negative base in type 3, `pow(neg, frac)`, and all 7 parameters at `0x7FFFFFFF`/`0x80000000`.
-  - **desc**: count 0, missing NUL, count past the tag, count `0xFFFFFFFF`, size < 12, size < 4, `text` type, inner NUL, high bytes.
-  - **mluc**:
-    - 0 records, 4097 records and count `0xFFFFFFFF`;
-    - record size 11 and `0xFFFFFFFF`; the table past the tag;
-    - string offset or length past the tag, and offset `0xFFFFFFFF`;
-    - odd byte length; surrogate pair → 4-byte UTF-8;
-    - unpaired high, high at end, unpaired low and reversed pair → U+FFFD;
-    - trailing NULs, enUS > en* > first preference, BMP non-ASCII.
-  - **JPEG**:
-    - 1/3/255 chunks in order, out of order and reversed;
-    - `seq 0`, `total 0`, `seq > total`, duplicate seq, total mismatch, missing chunk, two complete sets;
-    - an empty chunk, and APP2 after SOS / after EOI (ignored);
-    - a chunk split across SOS (rejected, not merged);
-    - 1 000 fill bytes, RST/TEM, stray bytes (resynced);
-    - MPF APP2, `ICC_PROFILE` without NUL, 13-byte payload;
-    - segment length 0/1/past EOF, marker or length at EOF, no SOI, length 0/1, SOI only.
-  - **WebP**:
-    - VP8X+ICCP; odd chunk padded and unpadded at EOF; duplicate ICCP (first wins); no ICCP; ICCP past the RIFF size;
-    - RIFF size `0xFFFFFFFF`/3/4; chunk size `0xFFFFFFFF` and `0xFFFFFFF7` (no wrap);
-    - truncated ICCP, header only, 11 bytes, `RIFX`, `WAVE`, a partial chunk header.
-  - **Transform preconditions**: GRAY with Lab PCS, GRAY without `kTRC`, RGB without `gXYZ`/`bTRC`, RGB with Lab PCS, CMYK, and the 3 system LUT profiles all return `UnsupportedProfile`.
-- **Colour accuracy: ≤ 1 LSB of the exact ICC math on every well-formed profile except P2-2.** The input is 40 033 pixels: 4 × 256 ramps, a 33³ grid and 4 096 random pixels.
-  - **Profiles**: 37 synthetic profiles (2 of them are the P2-2 cases) and 11 macOS ColorSync profiles.
-    - sRGB `para3` / `curv[1024]` / `curv[4096]`, P3, AdobeRGB, ProPhoto, Rec.2020 (709 TRC), linear Rec.709, ACES AP0 with negative XYZ;
-    - `para` 0–4, including type 1 black crush, type 2 offset and negative `b`, type 3 with `d = 0`/`1`, type 4 flare and discontinuous at `d`;
-    - `curv` 2-entry linear/inverted/half, monotone 256, gamma 0.5/1/3, mixed TRCs per channel;
-    - zero and singular matrices;
-    - GRAY gamma / sRGB para / table / identity / para0 1.8 / para4 flare;
-    - system ACEScg, AdobeRGB, DCI-P3, Display P3, both Generic Gray, Generic RGB, ITU-2020, ITU-709, ROMM, sRGB.
-  - **Reference**: `compare.py` has its own ICC reader. It applies the ICC.1:2022 curve definitions with output clipping, an independently derived Bradford D50→sRGB matrix, per-channel clipping and the IEC 61966-2-1 OETF.
-  - **Result**: packages/icc is at most 1 LSB from the reference on all of them, with 95.2–100 % exact and 100 % ≤ 1.
-    - It is closer to the reference than either oracle: qcms 0.3.0 and moxcms 0.9.2 are each up to 2 LSB from the same reference.
-    - Against the oracles directly, the max is 1 LSB vs qcms and 2 LSB vs moxcms, which reproduces the README accuracy table.
-    - GRAY profiles are exact (0 LSB).
-  - **Other numeric checks**:
-    - The pure-Pion `pow`/`exp`/`ln` (math.pion) reproduce gamma 1.8 / 2.2 GRAY ramps exactly.
-    - The hard-coded `xyz_d50_to_srgb_linear()` matrix is within 3.7e-4 of the exact Bradford inverse. It is the inverse of the s15Fixed16-rounded colorants of real sRGB profiles, so real sRGB profiles hit the identity path.
-    - P3 primaries and secondaries clip exactly like the reference (`control_p3_out_of_gamut_clipping`).
-- **Integer safety of the pixel loop**: `check_matrix_valid` bounds every row's L1 norm at 7.5. The Q14 accumulator is therefore at most 7.5 · 16384 · 16384 + 16384 = 2 013 282 304 < 2³¹. The output index is clamped to `[0, 8192]` before the 8193-entry LUT. Gains above 7.5 are rejected (`matrix_gain_over_limit`).
-- **Buffer API** (`control_buffer_api_and_alpha`, on P3, identity sRGB and GRAY transforms):
-  - every alpha value 0..255 is preserved;
-  - the in-place result equals the per-pixel API over 17³ + 256 pixels;
-  - `transform_gray_pixel` equals `rgb(v,v,v).r`;
-  - lengths 0..8 are accepted or rejected exactly by `% 3` / `% 4`, and a rejected buffer is untouched.
-- **DoS outside P0-1**: everything that is not a duplicate-tag bomb stays linear.
-  - A 16 MiB `desc` parses in 34 ms. A 4096-record table with 4096 records per `mluc` parses in 49 ms.
-  - 4096 distinct tags over a 1 MiB blob take 2.2 ms.
-  - A 255 × 65 519-byte JPEG reassembles in 8.7 ms (34 MiB RSS).
-  - 4 MiB of fill bytes, 4 MiB of stray bytes, 1 M empty JPEG segments and 1 M empty WebP chunks each take ≤ 1.2 ms.
-- **Portability**:
-  - 0 `extern "C"`, 0 `World`, 0 `import`, 0 `[dependencies]` in `packages/icc`, and 0 module-level `let mut`;
-  - 0 `.icc` files in git; commit `04ba43c` touches only `packages/icc/**`;
-  - `pionc fmt --check`, `pionc check` and `pionc test` (9/9) pass;
-  - `wasm_smoke` prints the same line in all 4 modes (but see P1-3).
-- **Bench mechanics**:
-  - Both Scenario B workloads do real, non-identity work. Pion wall time scales with the frame count (5 → 25 frames: 36 → 139 ms, i.e. no dead-code elimination of the pixel loop).
-  - The 1-frame accuracy check in `run_bench.sh` covers the full frame, including alpha.
-  - `run_bench.sh` runs as shipped, and its stdout is byte-identical across implementations. The problems are what the numbers are compared against (P1-1, P1-2) and what the hash covers (P2-5).
 
 ## Findings
 

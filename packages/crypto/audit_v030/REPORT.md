@@ -1,5 +1,13 @@
 # RT-crypto-v030: red-team audit of `packages/crypto` v0.3.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/crypto/audit_v030/REPORT.md) · Audited revision: `fc168c0`
+
+- Findings by severity: info: 3, p2: 1, unspecified: 10. Recorded status: unspecified: 14.
+- Disposition: no later disposition recorded for 14 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 | | |
 | --- | --- |
 | Target | `origin/feat/crypto-v030` @ `fc168c0` (`src/aes_gcm.pion`, the v0.3.0 additions to `src/p256.pion`, the new benchmarks and README claims) |

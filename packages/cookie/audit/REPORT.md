@@ -1,9 +1,15 @@
-# Red-team audit: `packages/cookie` v0.1.0 (Wave 26)
+# Red-team audit: `packages/cookie` v0.1.0
+
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/cookie/audit/REPORT.md) · Audited revision: `083024a1c6697606d66d7b38ee597b084b60f223`
+
+- Findings by severity: p1: 6, p2: 12. Recorded status: fixed: 18.
+- Open: 0
+- Recorded review rounds: 4 (signed off at `df670114`)
+<!-- docs:end:audit_reports -->
 
 - Target: `origin/feat/pkg-cookie` @ `083024a1c6697606d66d7b38ee597b084b60f223` (`packages/cookie/src/**`, `bench/**`,
   `wasm_smoke/**`, `README.md`). This branch only adds `packages/cookie/audit/**`.
-- Toolchain: `pionc 0.1.0 (arm64_apple, self-hosted)` (Pion Wave H-1 `1e609a5`), node v24.22.2 (wasm32 runtime),
-  cargo 1.100.0, Darwin arm64.
 - References: draft-ietf-httpbis-rfc6265bis-22 (Dec 2025; "draft-22" below), CHIPS (partition key = schemeful site of
   the top-level), WHATWG URL Standard, Mozilla PSL @ `763a4c200052` (2026-11-23) and `tests/test_psl.txt` @ `6ca11f5`
   (pinned in `psl/`, sha256 in `psl/PINNED`), Rust `cookie =0.18.3` and `psl =2.1.261` (locked `diff/oracle/Cargo.lock`).
@@ -50,107 +56,6 @@ http://, a sibling subdomain, a cross-site page, or a caller passing through unt
 without a direct security consequence, robustness, performance or documentation.
 Trigger tiers (security-audit convention): ① default configuration, no special input; ② specific but legitimate
 configuration / timing; ③ attacker-controlled input across a trust boundary.
-
-## SIGN-OFF: `origin/feat/pkg-cookie-fix` @ `df670114` (audit `29e39a60`)
-
-`df670114` changes only `scripts/gen_unicode_noncanon.py` and the regenerated `src/unicode_noncanon.pion` relative to
-`755d2d7f`: the hard-coded whitelist is gone and only trailing code points of canonical primary composites plus Hangul
-V/T jamo are refused (P2-12 closed: `www.ร้าน.ไทย` → `ร้าน.ไทย`, `Domain=ร้าน.ไทย` stored; `x.ČÁHCESUOLO.NO`, NFD
-spellings, U+0958, conjoining jamo still refused). `audit/` is byte-identical to `29e39a60`; both generators pass
-`--check`.
-
-`STRICT=1 sh packages/cookie/audit/run_audit.sh` on `df670114`: **`EXIT=0`, `RESULT: clean`, 0 P0, 0 OPEN** — 28/28
-cases in native debug / release and wasm32 debug / release, package tests 15/15, all corpora 4-mode byte-identical,
-reference model 0 divergences on parse / date / match / jar (psl: 8 accepted fail-closed refusals), test_psl 77/77,
-`psl 2.1.261` differences only the 3 newer rules, its nested-wildcard bug and refused over-long names, every DoS bomb
-< 0.33 s native / < 0.51 s wasm32, shipped bench SHA-256 identical (Set-Cookie 0.49x, PSL 0.20x of Rust), wasm_smoke
-SHA-256 `0769a814…` in 4 modes, harness 5/5. Baseline `083024a1` with the same audit: `EXIT=0`, `STRICT=1` → `EXIT=1`,
-all 16 original findings reproduce, harness 5/5.
-
-**Signed off for release as `cookie` v0.1.0.** Non-blocking notes: (1) `gen_unicode_noncanon.py` reflects the Unicode
-version of the Python that runs it (the committed table is Unicode 13.0 from Python 3.9); characters added later are
-treated as stable and `--check` fails on a Python with a different Unicode version — pin the version in the script's
-docstring when it is next touched. (2) Binary sizes measured 512 / 658 / 457 / 457 KiB vs README 496 / 625 / 448 / 448
-KiB (within the 10 % gate).
-
-## Re-audit 3: `origin/feat/pkg-cookie-fix` @ `755d2d7f`
-
-`755d2d7f` adds `scripts/gen_unicode_noncanon.py` (`--check` passes) and `src/unicode_noncanon.pion` (980 ranges); the
-IDN path now returns None for any code point in the table, and `store_cookie` / `import_text` refuse a Domain whose
-PSL lookup is None. `audit/` is byte-identical to `031ea974`; with it `STRICT=1` reports `RESULT: clean` (re-run here:
-`EXIT=0`, harness 5/5). P2-8 is closed: `x.ČÁHCESUOLO.NO`, the NFD spelling and `x.𝐞xample.com` are refused, and
-`Domain=ČÁHCESUOLO.NO` is no longer stored.
-
-New regression (**P2-12**, gate added): the table marks *every* code point with a non-zero combining class as
-non-canonical, except four hand-picked marks that occur in PSL rules (U+094D, U+0BCD, U+0C4D, U+0E38). Marks that never
-compose under NFC are canonical and IDNA2008-valid, so canonical Unicode hosts now resolve to None:
-`registrable_domain("www.ร้าน.ไทย")` = None (v0.1.0: `ร้าน.ไทย`; U+0E49 THAI MAI THO has ccc 107 and composes with
-nothing), and `Domain=ร้าน.ไทย` from `https://www.ร้าน.ไทย/` is refused with a misleading `PublicSuffixRejected`.
-Fail-closed (no bypass), but a functional regression for every label with a Thai / Lao tone mark, Arabic harakat,
-Hebrew points, etc., and the whitelist breaks as soon as a PSL refresh adds a rule with another mark. Fix (verified on
-a scratch copy, which then passes every gate with `STRICT=1`): in the generator, replace the `combining(ch) != 0`
-clause and the whitelist by the set of marks that are the second element of a canonical primary composite
-(`unicodedata.decomposition` two-element canonical mappings that `NFC` recomposes) plus the Hangul V/T jamo
-(U+1161..U+1175, U+11A8..U+11C2). That still refuses every NFD spelling of a precomposed character (U+030C, U+0301,
-U+030A, …) and keeps U+093C refused (it composes with U+0928), which the gate accepts.
-
-Gate changes in this round: `redteam_p2_12_canonical_combining_marks`; model flag `reject_all_combining` (P2-12) and
-corpus inputs `ร้าน.ไทย`, `www.ร้าน.ไทย`, `x.ธุรกิจ.ไทย`; the attribution now tries accepted-alternative flags first, so a
-conforming fail-closed output is never charged to a finding.
-
-## Re-audit 2: `origin/feat/pkg-cookie-fix` @ `e4dbe752`
-
-`e4dbe752` adds, on top of `eaeb5880`: `import_text` rejects a non-host-only cookie on a public suffix and
-`matching_cookies` no longer sends one (P2-5 closed); `packages/cookie/scripts/gen_psl_index.py` regenerates
-`src/psl_index.pion` byte for byte (`--check` passes; P2-11 closed); UTS #46 folding extended to basic Greek / Cyrillic
-upper case and fullwidth ASCII, other U+FF00..U+FFEF forms refused; README notes `with_domain` without a leading dot.
-`audit/` is byte-identical to `422a9e70`; with it, `STRICT=1` reports `RESULT: clean`.
-
-Residual found by this review, gate extended (P2-8 stays OPEN): the fold is still a hand-written subset, so 10 of the
-412 non-ASCII characters used by PSL rules have upper-case forms it leaves alone (Ā Č Ŋ Š Қ Ա Հ Յ Გ Ე) and decomposed
-(NFD) input is not composed (114 rules contain a precomposed character). Neither is mapped nor refused, which makes a
-non-canonical spelling of a public suffix pass the jar's PSL check: `Domain=ČÁHCESUOLO.NO` from
-`https://x.ČÁHCESUOLO.NO/` is **stored** (the canonical `čáhcesuolo.no` is rejected), and
-`registrable_domain("x.ČÁHCESUOLO.NO")` = `Čáhcesuolo.no`, `registrable_domain("x.c\u030Ca\u0301hcesuolo.no")` =
-`čáhcesuolo.no` (both are public suffixes), `x.𝐞xample.com` → `𝐞xample.com`. Trigger tier ③ and only for hosts that
-reach the jar un-canonicalised (a WHATWG URL parser would have produced Punycode), hence P2. Two ways that pass the
-extended case and the model (which accepts mapping or refusing per input):
-(a) generate the full mapping into a literal with `gen_psl_index.py`-style tooling from Python's `unicodedata`
-(NFKC + lower case for every BMP / SMP code point that changes, plus canonical composition pairs), or
-(b) fail closed: generate the set of code points that are not stable under NFKC + lower case, plus the combining marks
-that take part in canonical composition, and return None when the input contains one the fold does not handle.
-
-## Re-audit of `origin/feat/pkg-cookie-fix` @ `eaeb5880` (E-cookie-Fix-1)
-
-Every changed file was reviewed (`parse.pion`, `date.pion`, `jar.pion`, `psl.pion`, new `psl_index.pion`, README) and
-this suite was run on the merged tree (`audit/` from this branch on top of `eaeb5880`).
-
-Audit-side correction found while running the fix: the model's `format_set_cookie` wrote a nameless value containing
-`=` without the leading `=` that `redteam_p2_4_format_date_range` requires, so the fixed formatter showed up as 21
-unexplained parse divergences. The model now writes `=<value>` (the conforming behaviour); the v0.1.0 behaviour is the
-P2-4 emulation flag `format_nameless_raw`, and "always `=`" / "refuse" are accepted alternatives. On `083024a1` the run
-is unchanged: `EXIT=0`, `STRICT=1` → `EXIT=1`, the same 16 findings, harness 5/5.
-
-Verified fixed on `eaeb5880`: P1-1 … P1-6, P2-1, P2-2, P2-3, P2-4, P2-6 (all bombs < 0.35 s native, < 0.52 s wasm32),
-P2-7, P2-9 (0.20x of `psl 2.1.261`, 6x faster; the node-flag index was decoded independently: 10,923 nodes,
-byte-sorted, 0 disagreements with the rule table — gate `compare.py pslindex`), P2-10. Model divergences: parse / date /
-match / jar 0; psl only P2-8 and accepted alternatives. No new P0 / P1. Residual, kept OPEN (gates extended):
-
-- **P2-5 (reopened, pre-existing gap missed in round 1)**: `import_text` accepts a domain cookie on a public suffix
-  (`sid evil co.uk host_only=0`) and `matching_cookies` sends it to every `*.co.uk` site; §5.7 step 9 never creates such
-  a cookie and §5.8.3 step 3 excludes it at retrieval. `redteam_p2_5_export_import` now also asserts that an imported
-  `Domain=co.uk` cookie is not sent to https://victim.co.uk/ (rejecting the record, dropping it, or filtering at
-  retrieval all pass).
-- **P2-8 (partially fixed)**: UTS #46 folding covers ASCII and Latin-1 only (`uts46_fold_codepoint`), so
-  `registrable_domain("x.ПР.СРБ")` = `ПР.СРБ` (the public suffix `пр.срб` in upper case) and `www.ＥＸＡＭＰＬＥ.com` →
-  `ＥＸＡＭＰＬＥ.com`. The case now also covers Cyrillic upper case and fullwidth Latin; mapping them (NFKC + lower
-  case) or refusing non-canonical input (None) both pass.
-- **P2-11 (new)**: `src/psl_index.pion` (194 KB of generated literals) has no generator in the repository, so a PSL
-  refresh cannot rebuild it and nothing but this audit ties it to `psl_data.pion`. Gate: a non-documentation file
-  outside `src/` / `audit/` (package or `scripts/`) that produces `psl_node_data`.
-- Information (not gated): `store_cookie(Cookie::new(..).with_domain(".example.com"))` is now refused
-  (`DomainMismatch`) because the store no longer strips a second dot (the P2-3 fix); worth a line in the README that
-  `with_domain` takes the domain without a leading dot.
 
 ## P1 findings
 
@@ -301,74 +206,6 @@ Gate: `redteam_p1_6_url_host_confusion`; model flag `url_backslash` (alternative
   accepts `a=b; Partitioned` (only the jar validates). Verified true: 10,472 / 6,950 / 3,522 rules, 15 test groups,
   200/200 and 106/106 shipped differential corpora, wasm_smoke stdout + SHA-256 `0769a814…`, binary sizes
   269/349/236/236 KiB, benchmark medians and speedups (0.49x / 0.03x measured vs 0.50x / 0.03x claimed).
-
-## What holds (control cases, all pass in 4 modes)
-
-- **Static red lines**: `pion.toml` has 0 dependencies; `src/` has 0 `extern "C"`, 0 `World`, 0 imports, 0
-  module-level `let` (mutable or not); every public value type is `Send` (probe in `portability`).
-- **4-mode determinism**: every corpus (parse 3,922, date 4,027, psl 31,486, match 2,032, jar 9,849 lines in 450
-  scenario blocks, test_psl 77), 15 DoS bombs and the API sweep are byte-identical in native debug / release and
-  wasm32 debug / release; `wasm_smoke` prints the README's two lines (SHA-256 `0769a814…`) in all 4 modes.
-- **PSL data**: the embedded table equals the official list @ `763a4c200052` rule for rule, ICANN/Private sections
-  included, strictly byte-sorted (the binary-search precondition); every rule is probed as itself, one and two labels
-  deeper (31k inputs), plus first/last/neighbour/prefix keys, empty labels, IPs, IDN / invalid UTF-8: the package
-  equals the independent PSL algorithm in `diff/spec_ref.py` everywhere except P2-8's 5 inputs; Mozilla
-  `test_psl.txt` 77/77 (IDN and Punycode). `psl 2.1.261` agrees on 31,426 of 31,455 ASCII inputs; the rest are 7 inputs
-  under the 3 rules newer than the crate (`*.airoapp.ai`, `*.host.cloud`, `sites.aspirethemes.com`) and 22 inputs where
-  **the crate** is wrong (a wildcard nested under a wildcard, e.g. `ap-north-1.r.cloud.int.apple` → crate `int.apple`,
-  PSL algorithm and Pion `ap-north-1.r.cloud.int.apple`).
-- **PSL bypass attempts rejected**: `Domain=co.uk` / `CO.UK` / `co.uk.` / `.co.uk` / `com` / `github.io` (Private) /
-  `foo.ck` (`*.ck`) / `x.kawasaki.jp`; exceptions `www.ck`, `city.kawasaki.jp` allowed; host == public suffix becomes
-  host-only (§5.7 step 9); IPs never suffix-match (`1.0.0.1` vs `0.0.1`, `127.0.0.1` vs `0.0.1` / `0.1`).
-- **Prefixes**: `__Host-` / `__HOST-` / `__host-` (Path, Domain, Secure, origin), `__sEcUrE-`, whitespace-padded names,
-  `__Http-` and `__Host-Http-` (HttpOnly, HTTP API only).
-- **CTL / CRLF**: `parse_set_cookie` and `parse_cookie_header` reject `%x00-08 / %x0A-1F / %x7F` anywhere, keep HTAB;
-  `format_set_cookie` / `format_cookie_header` reject CR/LF/`;` (and `=` in names).
-- **CHIPS**: Partitioned without Secure rejected; key = scheme + registrable domain of the top-level (port and
-  subdomain ignored, scheme kept); a.com and b.com partitions are isolated and do not overwrite each other.
-- **SameSite / HttpOnly / Secure at retrieval**; `SameSite=None` without Secure rejected.
-- **Dates (§5.1.1)**: 4,027 generated / adversarial dates agree with the model exactly (2-digit years 00..69 / 70..99,
-  1900 / 2000 / 2024 leap rules, Feb 30, 24:00:00, 23:59:60, < 1601, 5-digit years, tokens in any order, noise).
-- **Max-Age**: `+5`, `5x`, `-`, `1.5`, `0x10` ignored; `-5` / `0` expire; 20-digit values clamp to ±(2⁶³−1) without
-  wrapping; precedence over Expires; 400-day cap (Max-Age and Expires).
-- **Limits**: 4,096-octet name+value (4,096 ok, 4,097 rejected), 1,024-octet attribute values (1,025 ignored), `=`,
-  `; Secure`, ` = ` rejected, quoted values kept verbatim, last attribute wins.
-- **Jar**: §5.8.3 order (longer path, then earlier creation), creation-time kept on update, non-HTTP API cannot set,
-  overwrite or read HttpOnly, http cannot set or overwrite Secure; per-domain eviction expired → non-Secure → LRU;
-  10k inserts on 10k hosts 0.28 s, 10k on one host 0.03 s, 2,720 cookies matching one request × 50 requests 0.06 s.
-- **Linear parsers**: 1 MiB values, 1 MiB of `;` / `=`, 100k attributes, 1 MiB dates, 1 MiB URL, 100k-pair Cookie
-  header all < 0.03 s.
-
-## Differential oracles
-
-- **Reference model** (`diff/spec_ref.py`, draft-22 transcription + CHIPS + PSL algorithm + WHATWG split): the Pion
-  output must equal the model byte for byte; a divergence is attributed to the smallest set of finding-emulation
-  flags that reproduces it exactly (`diff/compare.py spec`), otherwise it is an unexplained P0. Current tree: parse
-  789 / 3,922 lines attributed to P2-1 / P2-2; psl 5 / 31,486 to P2-8; match 4 / 2,032 to P1-6; jar 184 / 450 blocks
-  to P1-1, P1-2, P1-3, P1-4, P1-6, P2-1, P2-2, P2-3 (alone or combined); date 0 / 4,027; **0 unexplained**.
-  Fail-closed alternatives a fix may choose (refuse `\` URLs, refuse non-UTS #46 hosts, refuse > 253 / > 63-octet
-  names) are flagged "OK" and count as conforming. Self-check: a scratch copy with quick fixes for P1-1/2/3/4/6 and
-  P2-1/2/3/8 (never committed) gives 0 divergences on parse / date / match / jar, only "accepted alternative" on psl,
-  flips exactly those red-team cases to PASS, and the harness still catches 5/5 — the gates do not over-specify.
-- **Rust `cookie =0.18.3`** is not an RFC 6265bis parser; on the parse corpus 2,421 lines are identical and every
-  line where it differs while Pion equals the model is classified (cookie-rs keeps any Path, has no 4096 limit,
-  accepts CTL bytes, rejects nameless cookies, keeps leading dots, clamps negative Max-Age to 0 and reads an empty
-  Max-Age as `i64::MAX`, parses only 4 fixed date formats and years < 1601, ignores invalid SameSite). The shipped
-  200-line bench corpus is curated to avoid these, which is why it shows 0 divergences.
-- **Rust `psl =2.1.261`**: see "PSL data" above.
-
-## Harness (`run_audit.sh harness`)
-
-Each bug is injected into a copy of the package in `$AUDIT_OUT` (alternatives keep it injectable into a rewritten
-tree; a tree with no injection point left reports SKIP):
-
-| injected bug | caught by |
-| --- | --- |
-| `date_two_digit_year` (69 → 1969) | `control_dates`, model:date, model:parse |
-| `psl_exception` (exception rules never match) | `control_psl_domain_rejection`, `control_psl_vectors`, model:psl, model:jar, test_psl |
-| `prefix_host_path` (`__Host-` without `Path=/`) | `control_prefixes`, model:jar |
-| `path_match_boundary` (`/ab` path-matches `/a`) | model:jar, model:match |
-| `ctl_allows_lf` (LF accepted) | `control_ctl_injection`, model:parse |
 
 ## Running
 

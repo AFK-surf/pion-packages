@@ -1,5 +1,13 @@
 # Red-team audit: `packages/css` vs Rust `cssparser` / `lightningcss` and Node `css-tree`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/css/audit/REPORT.md) · Audited revision: `7d19ec4`
+
+- Findings by severity: p0: 2, p1: 10, p2: 11. Recorded status: unspecified: 23.
+- Disposition: no later disposition recorded for 23 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `packages/css` at `7d19ec4` (branch `feat/pkg-css`), Pion `pionc 0.1.0` (`AFK-surf/pion@81b8fb0`), Darwin arm64.
 
 Oracles, pinned in `rust/Cargo.lock` and `node/package.json`:
@@ -11,11 +19,7 @@ Oracles, pinned in `rust/Cargo.lock` and `node/package.json`:
 | Rust `lightningcss` | `=1.0.0-alpha.72` (`parcel_selectors`, a fork of Servo `selectors`) | specificity, media queries, semantic normal form for minify, full AST and real minifier timings |
 | Node `css-tree` | `3.1.0` | second token oracle, AST timings |
 
-Reproduce everything with one command (about 2 minutes). All build outputs go to `/private/tmp/redteam-css`, and `git status --porcelain --ignored` stays empty:
 
-```sh
-sh packages/css/audit/run_audit.sh            # QUICK=1 for a smaller run
-```
 
 | Part | Contents |
 |---|---|

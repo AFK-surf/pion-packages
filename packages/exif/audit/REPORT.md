@@ -1,5 +1,13 @@
 # Red-team audit: `packages/exif` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/exif/audit/REPORT.md) · Audited revision: `3408202f7b80c74af31a42c51db0a1bc0ac47930`
+
+- Findings by severity: p1: 2, p2: 6. Recorded status: unspecified: 8.
+- Disposition: no later disposition recorded for 8 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Target**: `origin/feat/pkg-exif` @ `3408202f7b80c74af31a42c51db0a1bc0ac47930`. Audited: `packages/exif/src/{types,container,tiff,tags,exif_test}.pion`, `bench/`, `wasm_smoke/`, `README.md`.
 - **Deliverable**: `packages/exif/audit/` only (branch `audit/pkg-exif`). No file outside `audit/` was changed.
 - **Reproduce**: `sh packages/exif/audit/run_audit.sh`. It takes about 30 s warm and needs no network once the cargo registry holds `kamadak-exif 0.6.2`. Sections: `build cases unit diff adv trunc fuzz dos portability smoke bench harness`.

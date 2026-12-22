@@ -1,13 +1,16 @@
 # Red-team audit: `packages/sse` v0.1.0 (`feat/pkg-sse` @ `5a09109`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/sse/audit/REPORT.md) · Audited revision: `5a09109`
+
+- Findings by severity: p1: 3, p2: 5. Recorded status: unspecified: 8.
+- Disposition: no later disposition recorded for 8 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Auditor: RT-sse (independent adversarial review). Reference: WHATWG HTML Living Standard §9.2.6
 "Interpreting an event stream", WHATWG Encoding §4 (UTF-8 decode), Rust `eventsource-stream =0.2.3`.
-Toolchain: `pionc 0.1.0` (`AFK-surf/pion@66d2b4b`), arm64 macOS.
 
-```sh
-sh packages/sse/audit/run_audit.sh          # full (~1 min + bench), exit 1 while any finding reproduces
-QUICK=1 sh packages/sse/audit/run_audit.sh  # 500 random cases, small DoS sizes, no bench
-```
 
 Nothing in `packages/sse` outside `audit/` was changed. All builds, corpora and logs go to
 `$AUDIT_OUT` (default `/private/tmp/rt-sse-audit-$USER`); the Rust oracle builds `--locked`.

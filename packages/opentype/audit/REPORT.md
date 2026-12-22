@@ -1,5 +1,13 @@
 # Red-team audit: `packages/opentype` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/opentype/audit/REPORT.md) · Audited revision: `8f9e048`
+
+- Findings by severity: p1: 2, p2: 12. Recorded status: fixed: 14.
+- Open: 0
+- Recorded review rounds: 2 (signed off at `69560174`)
+<!-- docs:end:audit_reports -->
+
 Audited commit: `origin/feat/pkg-opentype @ 8f9e048` (pure Pion OpenType / TrueType SFNT + TTC parser).
 Auditor: RT-opentype (independent, adversarial; nothing outside `packages/opentype/audit/` was changed).
 
@@ -11,11 +19,6 @@ mutation of real fonts, and 16 DoS bombs ran cleanly and byte-identically in all
 The two P1s are silent wrong answers on real-world font structures (lost kerning pairs, wrong glyphs from a
 Mac Roman `cmap`).
 
-```sh
-sh packages/opentype/audit/run_audit.sh            # EXIT=0 while there is no P0; open P1/P2 are printed as OPEN
-STRICT=1 sh packages/opentype/audit/run_audit.sh   # EXIT=1 until every P1/P2 below is fixed
-sh packages/opentype/audit/run_audit.sh cases      # single sections: build cases unit diff system fuzz dos ...
-```
 
 Every red-team case asserts observable behaviour only (no source text), and every README number is parsed from
 `README.md` at run time, so a fix branch turns `STRICT=1` green without touching `audit/`.
@@ -226,59 +229,3 @@ Each rule is in `diff/compare.py` and is applied only when the other oracle agre
   and per-font queries (kern pairs, UVS, variation coordinates read from each font).
 * `diff/oracle/`: ttf-parser 0.25.1 + skrifa 0.44.0 oracle (`Cargo.lock` committed, built `--locked`).
 * `diff/compare.py`, `diff/dos.py`, `diff/claims.py`: attribution, DoS gate, README claim checks.
-
-## Re-review: `feat/pkg-opentype-fix @ e88e6f09`
-
-Base: `41e8570` (this audit, unchanged: `git diff 41e8570..e88e6f09 -- packages/opentype/audit/` is empty).
-7 files changed, all under `packages/opentype/` (README, `bench/rust_bench`, `src/{cmap,face,glyf,kern_var}`,
-33 tests); no repository root file, no font binary.
-
-Independent run of the 41e8570 gate on e88e6f09: `STRICT=1 sh packages/opentype/audit/run_audit.sh` ->
-**EXIT=0, 0 OPEN** (16/16 cases in 4 modes, 33/33 package tests, 0 unexplained divergences on 152 synthesized
-fonts and 553 system faces, P2-2 43/252 -> 0/252, 20,000 + 1,600 fuzz inputs clean, 5/5 injections caught).
-
-Every changed function was then read line by line, with these extra probes against the fixed code:
-
-| Finding | Verdict on e88e6f09 |
-| --- | --- |
-| P1-1 kern | fixed: the last OpenType subtable is read to the end of the table (HarfBuzz / read-fonts rule) |
-| P1-2 Mac Roman | fixed: (1,0) is no longer a `glyph_index` candidate |
-| P2-1 OOB record | fixed: invalid records are skipped; `head`/`maxp` still required |
-| P2-2 normalization | fixed: 16.16 `fixed_div` / `fixed_mul_div`, skrifa-compatible `avar` mapping, `(v + 2) >> 2`; NaN / ±inf / ±1e300 inputs give the same clamped results in all 4 modes (no wasm trap) |
-| P2-3, P2-4, P2-8, P2-11 | fixed as specified |
-| P2-5 composites | fixed: points are collected per glyph, child transform then point-matching / scaled offset (FreeType's `hypot` scaling), out-of-range point numbers fall back to offset 0; total work stays bounded by `max_glyph_points` x depth |
-| P2-6 rollback, P2-7 copy | fixed |
-| P2-10 docs | fixed (whole-file MB/s column removed, oracle caps stated, 33 tests incl. ported ttf-parser vectors) |
-| **P2-9 lookup cost** | **partly fixed**: aliasing records are de-duplicated, but every *distinct* candidate subtable is still kept and tried on every miss. `bombs/cmap_distinct_records` (64 KiB, 8,000 self-referencing records): 20,000 + 20,000 lookups take 0.40-0.56 s (~21 µs per `glyph_index`, a full code-point sweep ~24 s); `bombs/uvs_distinct_records` (65,535 format 14 candidates, 513 KiB): 5.0-5.5 s (~250 µs per UVS lookup). 8f9e048 takes 1.9-2.1 s / 14-18 s on the same inputs, so this is an improvement, not a regression. Budget 100 ms per 40,000 lookups. |
-| **P2-12 parse cost (new)** | **open**: O(n²) de-duplication in `Face::parse`: 0.69-0.97 s for `bombs/cmap_records_parse` (513 KiB; 8f9e048: 0 ms) |
-
-Suggested fix for both: keep the best subtable plus at most a small constant number of distinct fallbacks
-(e.g. the best per encoding class: Unicode full, Unicode BMP, Symbol), and at most one format 14 subtable (the
-spec allows exactly one). With a bounded list the de-duplication is O(n) and every lookup costs O(1) subtables,
-as in HarfBuzz and skrifa.
-
-Gate update (this commit): `dos` now also runs the three size-amplification bombs above (< 1 MiB, budgets
-100 ms); on e88e6f09 `STRICT=1` exits 1 with `OPEN: P2-9` and `OPEN: P2-12`, on 8f9e048 the same bombs report
-P2-9 (P2-12 does not exist there). **Not signed off** until both are closed; everything else is verified.
-
-## Final review and sign-off: `feat/pkg-opentype-fix @ 69560174`
-
-* `git diff 6f96b41..69560174 -- packages/opentype/audit/` is empty; `e88e6f09..69560174` touches only
-  `src/cmap.pion` and the README wasm32 sizes.
-* `cmap_parse_subtables` is now one O(n) pass that keeps at most one subtable per class (Unicode full
-  repertoire, Unicode BMP format 4, other Unicode formats, Windows Symbol) and at most one format 14 subtable
-  (preferring 0/5): no de-duplication loop, at most 4 subtables (+ the Symbol U+F0xx retry) per lookup.
-  Priority order is unchanged; a second subtable of the same class is no longer a fallback (HarfBuzz and skrifa
-  use a single subtable too, and 553 system faces show 0 unexplained divergences).
-* Independent `STRICT=1 sh packages/opentype/audit/run_audit.sh` at 6f96b41's gate: **EXIT=0, AUDIT PASS (0 P0),
-  0 OPEN**: 16/16 cases in all 4 modes, 33/33 package tests, 152 synthesized fonts and 553 system faces with
-  0 unexplained divergences (1,986,378 code points, 667,765 outlines, 57,736 kern pairs, 5,759 UVS,
-  252 variation coordinates), 20,000 + 1,600 fuzz inputs clean and 4-mode identical, all 19 bombs within budget
-  (`cmap_distinct_records` 0 ms, `uvs_distinct_records` 0-1 ms, `cmap_records_parse` 0-3 ms; were
-  0.4-5.7 s / 0.75 s on e88e6f09), wasm_smoke hash = README, bench ratios reproduced, 5/5 injected bugs caught,
-  all README / process checks pass (root `BENCHMARKS.md` section: INFO, added at release merge).
-
-**SIGN-OFF (RT-opentype): `packages/opentype` at `feat/pkg-opentype-fix @ 69560174838e18adc10e4079bee8af49fc316ba5`
-is approved for release as `opentype-v0.1.0`.** Findings P1-1, P1-2 and P2-1 .. P2-12 are closed; no P0 was
-ever found. Release integration still has to add the root `BENCHMARKS.md` section, `index/opentype.toml` and
-`catalog.json` (AGENTS.md 1.3 / 1.4); those are outside this package audit.

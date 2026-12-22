@@ -1,47 +1,25 @@
 # Red-team audit: `packages/zstd` v0.1.0 (RFC 8878 Zstandard + xxHash64)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/zstd/audit/REPORT.md) · Audited revision: `2f0490f`
+
+- Findings by severity: info: 9. Recorded status: informational: 8, open: 1.
+- Open (1): `I-5`
+- Recorded review rounds: 1 (signed off at `2f0490f`)
+<!-- docs:end:audit_reports -->
+
 Auditor: independent red team (`RT-zstd`), 2026-11-24. Audited commit: `2f0490f` (`origin/feat/pkg-zstd`).
 Nothing under `packages/zstd/src`, the package tests, `pion.toml`, the package `README.md`, `bench/`, `wasm_smoke/`
 or any repository-root file is changed by the audit; everything lives in `packages/zstd/audit/`.
 
-```sh
-sh packages/zstd/audit/run_audit.sh            # exit 1 while any P0 condition reproduces
-STRICT=1 sh packages/zstd/audit/run_audit.sh   # exit 1 while any P0 / P1 / P2 finding is open
-```
 
-Requirements: `pionc`, `node` (wasm32 runtime), the official `zstd` CLI (v1.5.7 was used), `cargo` (oracle crates
 `ruzstd =0.9.0`, `zstd =0.13.3` / libzstd 1.5.7, `twox-hash =2.1.5`, `--locked`, offline from the crate cache when
 possible) and `python3` (stdlib only, always run as `python3 -I -B`). Artifacts go to `$AUDIT_OUT` (default
 `/private/tmp/pion-zstd-audit`, or `/tmp/pion-zstd-audit` where `/private/tmp` does not exist); nothing is written
 into the repository and no `__pycache__` is left (both are checked by the summary step).
 
-## SIGN-OFF: `2f0490f` (`origin/feat/pkg-zstd`)
-
-**`packages/zstd` v0.1.0 at `2f0490f` is signed off by the independent red team (`RT-zstd`), 2026-11-24.**
-
-No P0, P1 or P2 finding was opened. All seven dimensions of the brief were checked and hold; the differences to
-the official decoders that remain are all on the RFC side (Pion is stricter than libzstd where libzstd tolerates
-malformed input, and agrees with the independent RFC model everywhere) and are listed as INFO below.
-
-**Final run (see "Run record" at the end):** `STRICT=1 sh packages/zstd/audit/run_audit.sh` → `EXIT=0`, 0 P0,
-0 OPEN; `sh packages/zstd/audit/run_audit.sh` → `EXIT=0`.
-
-| ID | Sev | Status | Summary |
-| --- | --- | --- | --- |
-| — | — | — | no P0 / P1 / P2 finding |
-| I-1 | INFO | documented | default `ZstdLimits` (8 MiB window) reject valid frames that need a larger window; libzstd defaults to 128 MiB |
-| I-2 | INFO | by design | an offset larger than `Window_Size` is rejected (RFC 8878); libzstd and ruzstd accept it |
-| I-3 | INFO | by design | Pion rejects malformed Huffman streams / an empty `Compressed_Block` that libzstd 1.5.7 tolerates |
-| I-4 | INFO | by design | 4-stream literals with `Regenerated_Size` 3 or 4 are accepted (RFC allows); libzstd requires ≥ 6 |
-| I-5 | INFO | open question for the author | compressor ratio is below `zstd -1` at every level (only Predefined / RLE sequence codes, Direct Huffman weights) |
-| I-6 | INFO | README | benchmark section omits min / p95 / peak RSS (AGENTS.md §1.3); measured values below |
-| I-7 | INFO | memory profile | peak RSS ≈ 1.8–2.4 × the decompressed size, bounded by `max_output_bytes` |
-| I-8 | INFO | release integration | root `catalog.json`, `README.md`, `BENCHMARKS.md`, `THIRD_PARTY_NOTICES.md`, `index/zstd.toml` do not list `zstd` yet |
-| I-9 | INFO | oracle note | `ruzstd 0.9.0` accepts many malformed frames (reserved bit, FCS / checksum mismatch, …); its "agree" counts are not a correctness bar |
-
 ## Gate results
 
-Machine: `Linux x86_64` (8 vCPU shared box), `pionc 0.1.0` (abi `pionc-v0.19`), node v24.22.1, zstd CLI v1.5.7,
 cargo / rustc stable, Python 3.13.5. The first full run was repeated on a second, idle `Linux x86_64` box for the
 benchmark numbers; every gate gave the same result on both.
 
@@ -237,54 +215,3 @@ consumed, `max_frames` off by one, and a compressor bug (repeat code 2 instead o
   and checksum mismatches, oversized blocks and literals, reserved mode bits and offsets beyond the window (40 of the
   209 default-limit crafted cases), and its encoder implements only `Uncompressed` and `Fastest`. It is used for
   content comparison, not as the bar for rejections; libzstd and the RFC model are.
-
-## Layout of `audit/`
-
-| Path | Purpose |
-| --- | --- |
-| `run_audit.sh` | one-shot gate runner (sections `build static unit cases xxhash valid crafted fuzz determinism encoder dos smoke bench inject`) |
-| `src/main.pion` | harness: `dec` / `enc` / `xxh` over record containers, `bomb` / `cbomb` with in-process µs, `list` / `case` |
-| `src/cases.pion`, `src/vectors.pion`, `control_test.pion` | 16 control cases (13 vector groups, official frames, xxHash64, compressor) |
-| `diff/zmodel.py` | independent RFC 8878 model: strict decoder with feature tracing + frame writer for any field value |
-| `diff/gen.py` | corpora: raw inputs, official encoders, 222 crafted frames, random valid frames, mutations |
-| `diff/compare.py` | Pion vs RFC expectation vs model vs libzstd vs ruzstd, with the INFO classes |
-| `diff/encoder.py` | Pion compressor → `zstd -t` / `-d`, libzstd, ruzstd, strict model, frame rules |
-| `diff/dos.py`, `diff/rss.py` | bombs, scaling and compressor complexity; peak-RSS measurement |
-| `diff/inject.py` | mutation proof |
-| `diff/mkcases.py` | regenerates `src/vectors.pion` from a corpus |
-| `diff/readme.py` | README.md claims parsed at run time |
-| `diff/rust/` | oracle (`ruzstd =0.9.0`, `zstd =0.13.3`, `twox-hash =2.1.5`, `Cargo.lock` committed) |
-
-## Run record
-
-Final run on the committed audit tree (this commit), `Linux x86_64`, 8 vCPU, idle at start (load 2.3 → 12 by the
-end, the box had just rebooted), `pionc 0.1.0` (amd64_sysv), node v24.22.1, zstd CLI v1.5.7, cargo 1.100, Python
-3.13.5, `FUZZ_N=6000`:
-
-```text
-==> build      corpus: 48 raw 1159 valid 222 crafted 7000 fuzz
-==> static     internal machine names / paths: 0 (package), 0 (audit/); Send table = README.md
-==> unit       packages/zstd 8/8; audit 16 pass, 0 red-team open, 0 control failing; scripts/verify.sh --allow-dirty packages/zstd: exit 0
-==> cases      16/16 in native_dbg, native_rel, wasm_dbg, wasm_rel
-==> xxhash     2268 Pion comparisons + 567 model-vs-twox-hash, 0 mismatching
-==> valid      Pion 1159/1159 byte-exact
-==> crafted    Pion 222/222 as the RFC requires
-==> fuzz       7000 inputs, Pion == model 7000/7000, Pion == libzstd 6966/7000 (29 I-3, 3 I-1, 2 I-2)
-==> determinism valid / crafted / fuzz results byte-identical in 4 modes
-==> encoder    960 frames 4-mode identical; libzstd + ruzstd + Pion 960/960; zstd -t / -d 960/960; model 920/920; rules 960/960
-==> dos        27 bombs + 3 scaling pairs + 35 compressor cases, 0 problems
-==> smoke      4 x f0c876d54108186eaaf54a5145f74b569db0d110e91656ba5d44707b49903acd = README.md
-==> bench      193 parity cross-checks; 1 MiB sizes reproduced exactly
-==> inject     injected bugs caught: 25/25
-==> summary    P0 conditions: none   OPEN: 0   STRICT=1   EXIT=0
-```
-
-Follow-up (same day): the host-name scan of the `static` gate no longer spells any host name in this public
-repository; it checks this machine's own `hostname -s` / `hostname`, personal home-directory paths and an optional
-`$AUDIT_FORBIDDEN_NAMES` regex. `STRICT=1 sh packages/zstd/audit/run_audit.sh static` on the committed tree →
-`EXIT=0`; the other gates are unchanged.
-
-Default mode differs from `STRICT=1` only in how OPEN findings count; with 0 OPEN and no P0 condition it exits 0
-as well (its `static` section was re-run separately on the same tree: `EXIT=0`). `scripts/verify.sh` ran with
-`--allow-dirty` because the run directory is a synced copy without git metadata; in this git checkout the audit
-tree is committed and `git status --porcelain --ignored` is clean.

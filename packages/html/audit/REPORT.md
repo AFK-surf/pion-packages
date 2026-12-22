@@ -1,4 +1,12 @@
-# Red-team audit: `packages/html` (Wave 7) vs html5ever / ammonia / Go x/net/html
+# Red-team audit: `packages/html`  vs html5ever / ammonia / Go x/net/html
+
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/html/audit/REPORT.md) · Audited revision: `0df3d6c`
+
+- Findings by severity: p1: 9, p2: 3. Recorded status: unspecified: 12.
+- Disposition: no later disposition recorded for 12 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
 
 - Target: `origin/feat/pkg-html` @ `0df3d6c` (html src last changed in `a1f4d91`), Pion `bee7628`, Darwin arm64.
 - References: Rust `scraper =0.22.0` (`html5ever 0.29.1`, `selectors 0.26`), `ammonia =4.0.0`, Go `golang.org/x/net v0.35.0`, html5lib-tests `9329e64` (last commit with `tree-construction/`), WHATWG entity table (2,231 entries, from `markup5ever 0.14.1`).

@@ -1,17 +1,18 @@
 # Red-team audit: `packages/hyphenation` vs Rust `hyphenation =0.8.4`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/hyphenation/audit/REPORT.md) · Audited revision: `62b43a6`
+
+- Findings by severity: p1: 4, p2: 8. Recorded status: unspecified: 12.
+- Disposition: no later disposition recorded for 12 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `packages/hyphenation` v0.1.0 at `62b43a6` (branch `feat/pkg-hyphenation`), `pionc 0.1.0` (self-hosted), Darwin arm64 (Apple M5 Max).
 
 Oracle: Rust `hyphenation =0.8.4` + `hyphenation_commons =0.8.4`, pinned in `rust/Cargo.lock`. The oracle uses `Standard::from_embedded(Language::EnglishUS)`, the crate's own bincode with 4,938 patterns and 1,441 exceptions. It can also load any `.pat.txt`/`.hyp.txt` through the crate's own `Parse::pair` + `Builder`, the same path as its `build.rs`, with `minima` overridden.
 
-Reproduce everything with one command. All outputs go to `/private/tmp/redteam-hyph`, and `git status --porcelain --ignored` stays empty:
 
-```sh
-sh packages/hyphenation/audit/run_audit.sh          # QUICK=1 smaller; HUGE=1 adds the 2 x 1.1 GB limit-wrap probe
-python3 packages/hyphenation/audit/scripts/one.py --dict en_us WORD...            # one-off: Pion vs Rust
-python3 packages/hyphenation/audit/scripts/one.py --dict PATS:HYP:LMIN:RMIN WORD... # custom tables on both sides
-python3 packages/hyphenation/audit/scripts/one.py --text - "computer—typography"   # hyphenate_text
-```
 
 (`one.py` needs the binaries from step 1 of `run_audit.sh`.)
 

@@ -1,10 +1,17 @@
-# Red-team audit: `packages/http2` (Wave 10 · RT-http2)
+# Red-team audit: `packages/http2` ( · RT-http2)
+
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/http2/audit/REDTEAM_REPORT.md) · Audited revision: `10811e1`
+
+- Findings by severity: p0: 1, p1: 10, p2: 12. Recorded status: unspecified: 23.
+- Disposition: no later disposition recorded for 23 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
 
 - **Target**: `origin/feat/pkg-http2` @ `10811e1` (`src/{hpack,huffman,frame,headers,connection,types}.pion`), read-only.
 - **References**: Go 1.27.3 `golang.org/x/net` **v0.62.0** (`http2.Framer`, `http2.Server`, `http2/hpack`) and
   Rust **h2 0.4.20** (its own `src/hpack` engine, vendored verbatim at build time, plus `h2::Codec` through the
   `unstable` feature). The shipped bench's `hpack-patched 0.3.0` and x/net v0.34.0 are re-measured for the fairness review.
-- **Toolchain**: `pionc 0.1.0` (AFK-surf/pion@c375cee), go 1.27.3, cargo 1.100.0, node v24.22.2, Darwin arm64.
 - **Reproduce everything**: `sh packages/http2/audit/run_audit.sh` (sub-steps: `build tests hpack frames conn wasm probe bench`).
   All artefacts go to `$AUDIT_OUT` (default `/private/tmp/rt-http2`); the worktree stays clean.
 
@@ -171,104 +178,6 @@ strings, entry sizes stay in sync (`control_obs_text_byte_exact_and_size_sync`);
 
 ---
 
-## Controls (Pion correct; several equal to or stronger than the references)
-
-| control | what it shows |
-|---|---|
-| `control_hpack_compression_bomb_cut_off_in_flight` | 4 KB entry × 10,000 refs (10 KB block → 40 MB) rejected after the 17th reference, in-flight, no allocation of the expansion. Go answers 431 + RST. |
-| `control_continuation_zero_length_flood` | 10,000 zero-length CONTINUATIONs → ENHANCE_YOUR_CALM after 8. **Pion stronger**: Go's server reads them all without error (conn diff `ctl_continuation_flood_zero_len`). |
-| `control_huffman_padding_and_eos` + HPACK diff `huff_*`/`hpad_*` | all 256 symbols, 1-7 bit all-1 padding accepted; non-1 padding, ≥8 bit padding, explicit EOS at every bit offset, truncated 28/30-bit codes rejected — **318/318 identical to Go**; h2 agrees except where it refuses the decoded CTL byte as a header value (HTTP semantics, not HPACK). |
-| `control_hpack_index_zero_rejected`, `control_hpack_index_out_of_range_rejected` | index 0 and 61+len+1 rejected |
-| `control_hpack_size_update_rules` | size update after a field / above SETTINGS rejected; `0` then `4096` evicts (index 62 invalid afterwards) |
-| `control_hpack_integer_overflow_rejected` | 2^84 and endless `0x80` continuations rejected (no OOM, no hang) |
-| `control_sensitive_never_indexed` | sensitive fields emitted as `0001xxxx`, never enter either dynamic table; flag survives decode |
-| `control_dynamic_table_hash_collision_safe` | two values with identical 31-bit `str_hash` (`v-i6pf`/`v-uIta`, `diff/fnv_collide.py`) stay distinct: the hash is only a prefilter before a full compare, and the table is a ≤128-entry linear ring, so HashDoS has nothing to degrade |
-| `control_settings_unknown_duplicates_negative_window` | unknown ids ignored, duplicates applied in order, INITIAL_WINDOW_SIZE drives a send window to −59,000 (legal), WINDOW_UPDATE past 2^31−1 → FLOW_CONTROL_ERROR |
-| `control_settings_initial_window_too_large` | INITIAL_WINDOW_SIZE > 2^31−1 → FLOW_CONTROL_ERROR |
-| `control_header_block_interleaving` | PING / DATA / other-stream CONTINUATION inside a header block and orphan CONTINUATION rejected |
-| `control_frame_padding_priority_bounds` | pad_len ≥ len, PADDED with empty payload, PRIORITY < 5, PADDED+PRIORITY overflow, > MAX_FRAME_SIZE rejected |
-| `control_idle_and_closed_stream_frames` | DATA/RST_STREAM/WINDOW_UPDATE on idle, DATA/HEADERS on half-closed(remote) rejected |
-| `control_pseudo_header_rules` | `:status` in requests, `:method` in responses, CONNECT rules (§8.5), empty `:path`, pseudo in trailers, bad names, `te: trailers, chunked` rejected |
-| `control_obs_text_byte_exact_and_size_sync`, `control_encoder_output_not_aliased` | see "withdrawn" above |
-| `control_drip_feed_equals_bulk` + `probe drip 60` | 1-byte drip with caller-kept tail == bulk (61/61 events, 0 leftover); `feed` keeps no internal receive buffer, so there is nothing to leak or compact |
-
-Also better than Go: oversize frames are reported as `FRAME_SIZE_ERROR` (RFC 9113 §4.2) where Go's server sends
-`PROTOCOL_ERROR`; Pion rejects self-dependent PRIORITY/HEADERS and PUSH_PROMISE with promised id 0 at frame level.
-
----
-
-## Differential evidence
-
-### HPACK: 5,382 cases, Pion vs Go x/net v0.62.0 `hpack` vs Rust h2 0.4.20 `hpack`
-
-Corpus (`diff/gen_hpack_corpus.py`, seed fixed): 3,000 random legal multi-block cases from an independent Python
-encoder (all representations, Huffman on/off, eviction, size updates, overlong-but-legal integers), 2,000 mutations,
-257 Huffman symbol cases, 61 padding/EOS cases, 46 integer edge cases, 10 size-update attacks.
-
-| class | cases |
-|---|---:|
-| Pion == Go (byte-identical header lists or both error) | **5,069** |
-| Pion aborts (P0-1) | 8 |
-| Pion accepts, Go rejects | 291 |
-| Pion rejects, Go accepts | 14 |
-| both OK, different headers | **0** |
-
-Every divergence is explained by a root-cause cluster (`reports/hpack_diff.md`):
-
-| cases | cause | verdict |
-|---:|---|---|
-| 272 | Go rejects a *second* dynamic table size update in one block when the table is non-empty (`hpack.go:414`, `!firstField && size > 0`); RFC 7541 §4.2 explicitly allows "smallest, then final". h2 agrees with Pion whenever h2 has no unrelated semantic objection (119 cases P=H≠G) | Go non-RFC; Pion correct |
-| 11 | Go *accepts* a size update after a field when the table happens to be empty; Pion and h2 reject (RFC 7541 §4.2: must be at block start) | Go lax; Pion correct |
-| 8 + 8 | index ≥ 2^31: abort (P0-1) / alias (P1-1) | **Pion defect** |
-| 11 + 3 | both reject, but in different blocks, because of the two size-update rules above | follows from the rows above |
-
-Pion == Go but h2 differs (1,714): all are h2 fusing HTTP semantics into HPACK (`InvalidStatusCode` 1,275,
-`InvalidUtf8` in pseudo-headers 439) — not HPACK disagreements. (h2 also does not report the never-indexed flag on
-decode; it is ignored for the 3-way comparison.)
-
-### Frames: 3,119 single frames, Pion `decode_frame` vs Go `Framer.ReadFrame` (+ `Setting.Valid`)
-
-3,007 identical (type, stream id, flags, payload after padding, settings list); 0 value mismatches. Divergences:
-66 orphan CONTINUATION (Go's Framer enforces frame order; Pion leaves it to `Connection`, which rejects — control),
-19 + 4 self-dependency and 17 promised-id-0 (Pion rejects at frame level; RFC-correct), 6 `ENABLE_CONNECT_PROTOCOL=2`
-(P2-12).
-
-### Connection: 27 scenarios vs a live Go `http2.Server` (MaxConcurrentStreams = 4)
-
-`conn/gen_scenarios.py` → same bytes to Pion `Connection::feed` and to Go over `net.Pipe` (chunks 20 ms apart).
-
-| scenario | Pion | Go x/net/http2 Server |
-|---|---|---|
-| even_client_stream_id | ACCEPTED (HEADERS 2) | GOAWAY(PROTOCOL_ERROR) |
-| decreasing_stream_id | ACCEPTED (5 then 3) | GOAWAY(PROTOCOL_ERROR) |
-| max_concurrent_6_of_4 | ACCEPTED 6 streams | RST(9) RST(11) PROTOCOL_ERROR |
-| second_request_headers_same_stream | ACCEPTED 2 requests on stream 1 | RST(1:PROTOCOL_ERROR) |
-| push_promise_to_server | ACCEPTED (PUSH 2) | GOAWAY(PROTOCOL_ERROR) |
-| content_length_mismatch / conflicting_content_length | ACCEPTED | RST(1:PROTOCOL_ERROR) |
-| path_not_origin_form / path_relative | ACCEPTED | RST(1:PROTOCOL_ERROR) |
-| ctl_byte_in_value / del_byte_in_value | ACCEPTED | RST(1:PROTOCOL_ERROR) |
-| protocol_on_get | ACCEPTED | RST(1:PROTOCOL_ERROR) |
-| settings_enable_connect_protocol_2 | ACCEPTED | GOAWAY(PROTOCOL_ERROR) |
-| hpack_index_2pow32_plus2_alias | ACCEPTED (aliased GET) | GOAWAY(COMPRESSION_ERROR) |
-| hpack_index_2pow32_minus1_abort | **process abort** | GOAWAY(COMPRESSION_ERROR) |
-| malformed_stream3_keeps_stream1 | CONN_ERROR (whole connection) | RST(3) + 200 on stream 1 |
-| sequential_cancel_x150 | CONN_ERROR ENHANCE_YOUR_CALM | serves all |
-| path_asterisk_get / leading_space_value / padding_only_data_76800B / settings_unknown_id_ignored | ACCEPTED | ACCEPTED (Go refunds padding at once) |
-| ctl_continuation_flood_zero_len | ENHANCE_YOUR_CALM | accepted (Pion stronger) |
-| ctl_hpack_bomb_4k_x10000 | ENHANCE_YOUR_CALM | 431 + RST |
-| ctl_data_on_idle_stream / ctl_ping_inside_header_block / ctl_conn_window_overflow / ctl_oversize_frame | CONN_ERROR (correct codes) | GOAWAY |
-
-### 4-mode Wasm32 consistency
-
-`diff/four_modes.py`: the probe built as native debug, native release, wasm32 debug, wasm32 release (node) over all
-three corpora (8,528 cases) — per-case output SHA-256 identical in all four modes (hpack `7d743527…`, frames
-`cb5d32d5…`, conn `9b16d352…`), and the **same 9 inputs abort in every mode** (native `pion panic`, wasm32
-`pion_panic_oob`). So: 0 behavioural differences, but not "0 traps" — the 9 traps are P0-1.
-(Harness note: an aborting node process can lose buffered stdout under heavy load; `compare.run_pion` therefore
-re-runs the suspected case alone before recording an abort.)
-
----
-
 ## Benchmark fairness and real performance
 
 ### Problems in `packages/http2/bench/` and the README/BENCHMARKS claims
@@ -317,26 +226,3 @@ Pion leads nothing but is level with Go on the frame engine (0.84× vs 0.82×) a
   validation).
 
 ---
-
-## Reproduction
-
-```sh
-sh packages/http2/audit/run_audit.sh            # everything (a few minutes), reports in /private/tmp/rt-http2/reports
-sh packages/http2/audit/run_audit.sh tests      # 50 audit unit tests (32 FAIL = findings, 18 control PASS)
-sh packages/http2/audit/run_audit.sh hpack      # 3-way HPACK differential (+ root-cause clusters)
-sh packages/http2/audit/run_audit.sh frames     # frame differential vs Go Framer
-sh packages/http2/audit/run_audit.sh conn       # 27 scenarios vs live Go http2.Server
-sh packages/http2/audit/run_audit.sh wasm       # 4-mode consistency
-sh packages/http2/audit/run_audit.sh probe      # stream-table memory/CPU, drip feed
-sh packages/http2/audit/run_audit.sh bench      # B1-B4 (BENCH_ROUNDS=7 default)
-```
-
-| path | content |
-|---|---|
-| `pion.toml`, `redteam_test.pion` | audit package: p0_/p1_/p2_ (FAIL) and control_ (PASS) tests |
-| `probe/` | Pion probe: `hpack`, `frames`, `conn` differential output, `streams`, `drip` |
-| `diff/gen_hpack_corpus.py`, `diff/gen_frame_corpus.py`, `diff/compare.py`, `diff/four_modes.py`, `diff/fnv_collide.py` | corpora, 3-way comparison with abort isolation and root-cause clustering, 4-mode check |
-| `diff/go/` | Go x/net v0.62.0 HPACK/frame runner |
-| `diff/rust/` (+ `vendor_h2_hpack.sh`) | h2 0.4.20 HPACK runner and HPACK bench (h2's private `src/hpack` copied at build time into `$AUDIT_OUT`) |
-| `conn/gen_scenarios.py`, `conn/go/`, `conn/compare_conn.py` | connection scenarios, live Go `http2.Server` harness, side-by-side table |
-| `bench/pion_fair/`, `bench/go/`, `bench/rust_h2codec/` | fair benches (identical corpora, rounds and checksums) |

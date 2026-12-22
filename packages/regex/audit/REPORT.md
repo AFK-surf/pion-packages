@@ -1,8 +1,15 @@
 # `packages/regex` 红队审计报告
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/regex/audit/REPORT.md) · Audited revision: `434b412`
+
+- Findings by severity: p0: 3, p1: 12, p2: 7. Recorded status: unspecified: 22.
+- Disposition: no later disposition recorded for 22 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - 被审版本：`origin/feat/pkg-regex` `434b412`（只读，未改 `src/`、测试、`bench/`）
 - 对照：Rust `regex =1.11.1`（`--release`；`Cargo.lock` 锁定 `regex-automata 0.4.19` / `regex-syntax 0.8.12`）
-- 工具链：`pionc 0.1.0 (arm64_apple, self-hosted)`，Darwin arm64；Wasm32 经 `pionc run --target wasm32`（Node）
 - 一键复现：`sh packages/regex/audit/run_audit.sh`（全量约 8 分钟；`--quick` 约 2 分钟）。产物全部写到 `$AUDIT_OUT`（默认 `/private/tmp/pion-regex-audit`），工作树保持干净
 - 单跑红队测试：`pionc test -p regex_audit packages/regex/audit`（16 个红测试当前全部 FAIL，5 个对照测试全部 PASS）
 
@@ -178,119 +185,6 @@ Rust 对 `&str` 拒绝任何可能匹配非法 UTF-8 的模式（`(?-u).`、`(?-
 
 ### 已验证无问题（对照测试，`control_test.pion`）
 左优先交替与非贪婪、`(?U)`、One-Pass 多字节捕获、`""` 按码点前进、`RegexSet` 匹配（3,022 例零分歧）、重复计数炸弹立即 `CompiledTooBig`、`(` 嵌套 20 万层立即 `NestLimitExceeded`、ReDoS 经典模式线性。
-
-## 2. 构建模式一致性（Native vs Wasm32）
-
-`diff/cmp_builds.py` 以原生 debug 为基准逐块比较驱动输出：
-
-| 构建 | curated 8,783 | fuzz 20,000 |
-|---|---|---|
-| wasm32 debug | 8,783 逐字节一致 | 20,000 逐字节一致 |
-| wasm32 `--release` | 3,799 不一致（全是 P0-1 的 `captures=`） | 7,585 不一致（同上） |
-| native `--release` | 4,984 一致，3,799 SIGSEGV | 12,415 一致，7,585 SIGSEGV |
-
-栈深度：默认 `nest_limit=250` 下四种构建都安全。`nest_limit` 调大后 wasm32 `--release` 在 600 层 `(` 处 `RangeError: Maximum call stack size exceeded`（400 层正常），原生 2 万层正常、20 万层 SIGSEGV（Rust 20 万层也 abort）。Rust 的解析器用堆栈，wasm32 上同样 2 万层正常。
-
-## 3. 安全与 DoS
-
-`run_audit.sh` 第 6 步的完整记录（单次运行，墙钟，`/usr/bin/time -l` 峰值 RSS，超时 60 s；共享机有波动，倍率量级可复现）：
-
-| scenario | pion status | pion ms | pion RSS | rust status | rust ms | rust RSS | pion/rust time | stdout identical |
-| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | :---: |
-| `compile: rep a{1000000000}` | ok | 10.3 | 1.8 MiB | ok | 19.0 | 14.6 MiB | 0.54x | yes |
-| `compile: rep a{0,1000000}` | ok | 24.9 | 74.9 MiB | ok | 11.1 | 15.7 MiB | 2.25x | yes |
-| `compile: rep ((a{100}){100}){100}` | ok | 31.0 | 94.0 MiB | ok | 9.7 | 14.6 MiB | 3.21x | yes |
-| `compile: rep (?:a{1000}){1000}` | ok | 26.6 | 94.0 MiB | ok | 11.2 | 14.6 MiB | 2.37x | yes |
-| `compile: rep \w{1000}` | ok | 29.6 | 48.3 MiB | ok | 38.9 | 16.3 MiB | 0.76x | **NO** |
-| `compile: rep \p{L}{200}` | ok | 9.0 | 8.8 MiB | ok | 33.0 | 29.1 MiB | 0.27x | yes |
-| `compile: rep [\s\S]{20000}` | ok | 75.0 | 126.2 MiB | ok | 39.2 | 25.9 MiB | 1.91x | **NO** |
-| `compile: rep (?i)\w{100}` | ok | 7.5 | 6.6 MiB | ok | 20.1 | 19.9 MiB | 0.37x | yes |
-| `compile: rep .{65536}` | ok | 50.6 | 90.7 MiB | ok | 43.1 | 16.7 MiB | 1.17x | yes |
-| `compile: rep a{4294967296}` | ok | 14.3 | 1.8 MiB | ok | 15.7 | 2.4 MiB | 0.91x | yes |
-| `compile: rep a{2147483648}` | ok | 7.8 | 1.8 MiB | ok | 11.5 | 14.6 MiB | 0.68x | yes |
-| `compile: rep a{99999999999999999999}` | ok | 6.4 | 1.8 MiB | ok | 6.4 | 2.4 MiB | 0.99x | yes |
-| `nest: ( x300` | ok | 7.1 | 1.9 MiB | ok | 5.9 | 2.7 MiB | 1.21x | yes |
-| `nest: (?: x300` | ok | 4.5 | 1.9 MiB | ok | 5.6 | 2.7 MiB | 0.81x | yes |
-| `nest: [ x300` | ok | 5.5 | 2.0 MiB | ok | 5.7 | 2.7 MiB | 0.97x | **NO** |
-| `nest: (?i: x300` | ok | 5.0 | 1.9 MiB | ok | 4.9 | 2.8 MiB | 1.01x | yes |
-| `nest: unclosed ( x300` | ok | 4.3 | 1.9 MiB | ok | 4.5 | 2.6 MiB | 0.95x | yes |
-| `nest-nl: ( x300 nest_limit=1e6` | ok | 5.9 | 2.1 MiB | ok | 5.9 | 3.3 MiB | 1.00x | yes |
-| `nest-nl: a** x300 nest_limit=1e6` | ok | 7.2 | 2.1 MiB | ok | 6.3 | 3.5 MiB | 1.15x | yes |
-| `wide: a\|...\|a x300` | ok | 5.4 | 2.0 MiB | ok | 6.0 | 2.8 MiB | 0.89x | yes |
-| `wide: (a)(a).. x300` | ok | 5.4 | 2.1 MiB | ok | 6.9 | 3.2 MiB | 0.78x | yes |
-| `chain: a?a?.. x300` | ok | 5.3 | 2.0 MiB | ok | 6.3 | 3.5 MiB | 0.85x | yes |
-| `chain: (?:a*)* nested x300` | ok | 5.3 | 1.9 MiB | ok | 6.3 | 2.7 MiB | 0.84x | yes |
-| `nest: ( x5000` | ok | 4.9 | 1.9 MiB | ok | 7.1 | 4.9 MiB | 0.69x | yes |
-| `nest: (?: x5000` | ok | 4.7 | 2.0 MiB | ok | 6.7 | 4.8 MiB | 0.71x | yes |
-| `nest: [ x5000` | ok | 124.7 | 3.4 MiB | ok | 7.3 | 6.0 MiB | 17.01x | **NO** |
-| `nest: (?i: x5000` | ok | 6.3 | 2.0 MiB | ok | 7.2 | 6.0 MiB | 0.87x | yes |
-| `nest: unclosed ( x5000` | ok | 5.0 | 1.9 MiB | ok | 7.1 | 3.9 MiB | 0.71x | yes |
-| `nest-nl: ( x5000 nest_limit=1e6` | ok | 6.7 | 5.9 MiB | ok | 7.5 | 7.2 MiB | 0.89x | yes |
-| `nest-nl: a** x5000 nest_limit=1e6` | ok | 6.9 | 5.5 MiB | ok | 10.1 | 9.0 MiB | 0.68x | yes |
-| `wide: a\|...\|a x5000` | ok | 5.8 | 4.3 MiB | ok | 7.7 | 4.6 MiB | 0.75x | yes |
-| `wide: (a)(a).. x5000` | ok | 6.4 | 4.9 MiB | ok | 8.4 | 6.9 MiB | 0.77x | yes |
-| `chain: a?a?.. x5000` | ok | 6.1 | 4.4 MiB | ok | 33.2 | 7.8 MiB | 0.18x | yes |
-| `chain: (?:a*)* nested x5000` | ok | 6.3 | 2.0 MiB | ok | 8.0 | 5.5 MiB | 0.78x | yes |
-| `nest: ( x20000` | ok | 5.9 | 2.0 MiB | ok | 9.7 | 13.2 MiB | 0.60x | yes |
-| `nest: (?: x20000` | ok | 7.2 | 2.0 MiB | ok | 11.5 | 12.9 MiB | 0.62x | yes |
-| `nest: [ x20000` | ok | 1989.9 | 7.8 MiB | ok | 10.2 | 13.4 MiB | 194.80x | **NO** |
-| `nest: (?i: x20000` | ok | 5.2 | 2.1 MiB | ok | 11.0 | 17.3 MiB | 0.47x | yes |
-| `nest: unclosed ( x20000` | ok | 5.4 | 2.0 MiB | ok | 7.1 | 9.7 MiB | 0.76x | yes |
-| `nest-nl: ( x20000 nest_limit=1e6` | ok | 10.0 | 17.7 MiB | ok | 13.4 | 18.5 MiB | 0.75x | yes |
-| `nest-nl: a** x20000 nest_limit=1e6` | ok | 10.8 | 16.3 MiB | ok | 23.0 | 26.4 MiB | 0.47x | yes |
-| `wide: a\|...\|a x20000` | ok | 8.7 | 11.3 MiB | ok | 9.7 | 10.6 MiB | 0.90x | yes |
-| `wide: (a)(a).. x20000` | ok | 10.6 | 13.5 MiB | ok | 15.5 | 18.9 MiB | 0.69x | yes |
-| `chain: a?a?.. x20000` | ok | 9.4 | 11.9 MiB | ok | 112.0 | 22.8 MiB | 0.08x | yes |
-| `chain: (?:a*)* nested x20000` | ok | 6.2 | 2.1 MiB | ok | 11.8 | 15.8 MiB | 0.52x | yes |
-| `nest: ( x200000` | ok | 5.3 | 2.7 MiB | ok | 48.0 | 94.2 MiB | 0.11x | yes |
-| `nest: (?: x200000` | ok | 6.5 | 3.4 MiB | ok | 50.7 | 96.2 MiB | 0.13x | yes |
-| `nest: [ x200000` | TIMEOUT>60s | 60000.0 | - | ok | 52.2 | 102.6 MiB | 1150.50x | **NO** |
-| `nest: (?i: x200000` | ok | 6.4 | 3.8 MiB | ok | 66.1 | 136.8 MiB | 0.10x | yes |
-| `nest: unclosed ( x200000` | ok | 6.0 | 2.3 MiB | ok | 25.8 | 59.7 MiB | 0.23x | yes |
-| `nest-nl: ( x200000 nest_limit=1e6` | CRASH(rc=-11) | 6.6 | 14.8 MiB | CRASH(rc=-6) | 60.4 | 101.8 MiB | 0.11x | **NO** |
-| `nest-nl: a** x200000 nest_limit=1e6` | CRASH(rc=-11) | 9.9 | 15.1 MiB | CRASH(rc=-6) | 113.0 | 138.0 MiB | 0.09x | **NO** |
-| `wide: a\|...\|a x200000` | ok | 36.6 | 88.8 MiB | ok | 54.3 | 76.1 MiB | 0.67x | yes |
-| `wide: (a)(a).. x200000` | ok | 61.7 | 113.2 MiB | ok | 98.9 | 126.0 MiB | 0.62x | **NO** |
-| `chain: a?a?.. x200000` | ok | 39.9 | 99.1 MiB | ok | 962.1 | 119.1 MiB | 0.04x | **NO** |
-| `chain: (?:a*)* nested x200000` | ok | 5.4 | 3.8 MiB | ok | 63.2 | 124.5 MiB | 0.08x | yes |
-| `class: [a x5000] (duplicate class items)` | ok | 121.3 | 2.1 MiB | ok | 6.5 | 4.1 MiB | 18.55x | yes |
-| `class: [a x20000] (duplicate class items)` | ok | 1994.5 | 2.4 MiB | ok | 8.2 | 10.0 MiB | 242.36x | yes |
-| `class: [a x40000] (duplicate class items)` | ok | 7343.2 | 2.8 MiB | ok | 8.8 | 16.2 MiB | 830.15x | yes |
-| `class: [ab..] 20000 distinct-ish items` | ok | 894.5 | 2.4 MiB | ok | 8.1 | 10.0 MiB | 110.11x | yes |
-| `literal: 1 MiB literal pattern` | ok | 82.1 | 193.4 MiB | ok | 58.4 | 106.4 MiB | 1.41x | yes |
-| `dfa-thrash: .*[01]{20} find` | ok | 11.0 | 4.0 MiB | ok | 9.1 | 4.4 MiB | 1.22x | yes |
-| `dfa-thrash: [01]*1[01]{20} find` | ok | 291.2 | 7.4 MiB | ok | 101.9 | 8.5 MiB | 2.86x | yes |
-| `dfa-thrash: [a-z]*a[a-z]{18} find` | ok | 12.2 | 5.6 MiB | ok | 11.2 | 4.9 MiB | 1.09x | yes |
-| `dfa-thrash: [a-q][^u-z]{13}x is_match` | ok | 20.0 | 10.5 MiB | ok | 11.1 | 4.9 MiB | 1.80x | yes |
-| `dfa-thrash: (?s).*1[01]{12} is_match` | ok | 98.2 | 11.1 MiB | ok | 5.6 | 4.1 MiB | 17.43x | yes |
-| `perf: high-entropy literal miss 'zqxjk'` | ok | 17.5 | 9.4 MiB | ok | 6.2 | 6.4 MiB | 2.83x | yes |
-| `perf: high-entropy alt miss` | ok | 19.7 | 9.4 MiB | ok | 7.2 | 6.5 MiB | 2.74x | yes |
-| `perf: prefix literal + class 'Sherlock [A-Z]\w+'` | ok | 13.2 | 6.5 MiB | ok | 9.7 | 5.8 MiB | 1.36x | yes |
-| `perf: \p{L}+ on Unicode` | ok | 54.5 | 6.8 MiB | ok | 38.0 | 5.6 MiB | 1.44x | yes |
-| `perf: \w+ on Unicode` | ok | 52.4 | 6.7 MiB | ok | 40.3 | 5.6 MiB | 1.30x | yes |
-| `perf: \bword\b (PikeVM in Pion)` | ok | 14106.9 | 6.5 MiB | ok | 22.2 | 5.4 MiB | 636.83x | yes |
-| `perf: \b\w+\b (PikeVM in Pion)` | ok | 14419.1 | 17.3 MiB | ok | 65.5 | 6.2 MiB | 220.06x | yes |
-| `perf: (?i)sherlock\|holmes` | ok | 19.9 | 6.5 MiB | ok | 14.8 | 5.8 MiB | 1.34x | yes |
-| `perf: non-one-pass captures (a\|ab)(c\|bcd)?` | ok | 2188.1 | 6.5 MiB | ok | 25.4 | 6.0 MiB | 86.13x | yes |
-| `perf: one-pass captures (\w+) (\w+)` | ok | 25.0 | 6.5 MiB | ok | 21.6 | 5.1 MiB | 1.16x | yes |
-| `perf: captures with \b (PikeVM)` | ok | 17226.7 | 6.5 MiB | ok | 104.1 | 6.0 MiB | 165.52x | yes |
-| `redos: (x+x+)+y on x*20000` | ok | 6.7 | 2.0 MiB | ok | 4.9 | 2.7 MiB | 1.35x | yes |
-| `redos: (x*)*$ captures on x*20000` | ok | 4.5 | 2.0 MiB | ok | 5.9 | 2.7 MiB | 0.77x | yes |
-| `redos: (?:x\|x)*y on x*20000` | ok | 4.5 | 2.0 MiB | ok | 5.1 | 2.7 MiB | 0.89x | yes |
-| `redos: \b(x+)+\b! on x*20000` | ok | 10.4 | 2.0 MiB | ok | 5.6 | 2.7 MiB | 1.87x | yes |
-| `empty-match iteration: '' on Unicode` | ok | 48.2 | 26.6 MiB | ok | 46.6 | 4.7 MiB | 1.03x | yes |
-| `set: 16 rules (incl. \b) x 40k lines` | ok | 15296.5 | 9.0 MiB | ok | 109.6 | 7.3 MiB | 139.54x | yes |
-| `set: 13 rules (no \b) x 40k lines` | ok | 15.2 | 8.9 MiB | ok | 12.6 | 6.3 MiB | 1.20x | yes |
-| `set: 200 rules (incl. \b) x 40k lines` | TIMEOUT>60s | 60000.0 | - | ok | 2045.9 | 13.8 MiB | 29.33x | **NO** |
-| `set: 160 rules (no \b) x 40k lines` | ok | 56.2 | 19.8 MiB | ok | 36.8 | 9.4 MiB | 1.53x | yes |
-| `set: 500 rules (incl. \b) x 40k lines` | TIMEOUT>60s | 60000.0 | - | ok | 6779.8 | 23.3 MiB | 8.85x | **NO** |
-| `set: 400 rules (no \b) x 40k lines` | ok | 5049.1 | 34.9 MiB | ok | 2487.3 | 10.5 MiB | 2.03x | yes |
-
-要点：
-- 重复计数炸弹（`a{1000000000}`、`((a{100}){100}){100}`、`a{0,1000000}`、`.{65536}`）全部快速拒绝，但 Pion 先展开再判大小，峰值 RSS 75–94 MiB（Rust 15 MiB）；1 MiB 字面量模式 193 MiB（Rust 106 MiB）。
-- `\w{1000}` 与 `[\s\S]{20000}`：Rust 超出 10 MiB 编译上限拒绝，Pion 接受（后者 126 MiB）。Pion 的 `size_limit` 与 Rust 的单位不同，记录不判错。
-- Lazy DFA 状态爆炸（`.*[01]{20}`、`[01]*1[01]{20}`、`[a-z]*a[a-z]{18}`、`[a-q][^u-z]{13}x`、`[01]*1[01]{25}2`、`1[01]{25}0` 在 1–2 MB 输入上）：结果与 Rust 100% 一致，没有错匹配或卡死；最差 2.9×（`[01]*1[01]{20}`）与 17×（`(?s).*1[01]{12}$`）。
-- 经典 ReDoS（`(x+x+)+y`、`(x*)*y`、`(?:x|xx)*y`、`\b(x+)+\b!` on `x`×20000）：全部线性，与 Rust 同量级。
 
 ## 4. 性能弱项与基准公平性
 

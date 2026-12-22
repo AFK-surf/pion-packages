@@ -1,17 +1,17 @@
 # Red-team audit: `packages/stun` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/stun/audit/README.md) · [Scope](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/stun/audit/README.md#L4) · Audited revision: `d31e5fd`
+
+- Findings by severity: p1: 5, p2: 12. Recorded status: unspecified: 17.
+- Disposition: no later disposition recorded for 17 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Baseline: `origin/feat/pkg-stun` @ `d31e5fd` (`packages/stun/src/{types,crypto_helpers,stun,ice}.pion`, 2,006 lines, all read in full).
 Scope: RFC 8489 STUN codec and integrity, RFC 5769 vectors, RFC 8445 Sans-IO `IceAgent`, RFC 7983 demux, constant-time comparison, fuzzing, DoS, cross-implementation parity, benchmark honesty.
 This directory only adds audit code. `src/` and `stun_test.pion` are untouched.
 
-```sh
-sh packages/stun/audit/run_audit.sh all       # build + unit + compare + fuzz + dos   (~2 min, Apple M-series)
-sh packages/stun/audit/run_audit.sh unit      # control_* must PASS, p1_*/p2_* FAIL = finding reproduced
-sh packages/stun/audit/run_audit.sh compare   # Pion vs webrtc-rs stun 0.8.0 vs stdlib-only RFC reference
-sh packages/stun/audit/run_audit.sh fuzz      # 3 seeds x 20,000 packets x native/wasm32 x debug/release
-sh packages/stun/audit/run_audit.sh dos       # /usr/bin/time -l measurements
-sh packages/stun/audit/run_audit.sh bench     # re-run packages/stun/bench and check README numbers
-```
 
 Artefacts go to `$AUDIT_OUT` (default `/private/tmp/rt_stun_work`) and nothing is written to the worktree. Requirements: `pionc`, `node` (the wasm32 runtime), `cargo`, `python3`.
 

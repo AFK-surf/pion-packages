@@ -1,5 +1,13 @@
 # Red-team audit: `packages/glsl` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/glsl/audit/REPORT.md) · Audited revision: `b9d10d7ab5946fa7a0d0b0c64a37ef3d54e536d0`
+
+- Findings by severity: p0: 1, p1: 8, p2: 9. Recorded status: unspecified: 18.
+- Disposition: no later disposition recorded for 18 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - Target: `origin/feat/pkg-glsl` @ `b9d10d7ab5946fa7a0d0b0c64a37ef3d54e536d0` (`src/{types,lexer,glsl}.pion`, 1,720 lines, read in full)
 - Ground truth: macOS `OpenGL.framework`, CGL 4.1 Core profile (`4.1 Metal - 91.7`, GLSL 4.10, Apple M5 Max, `GL_MAX_DRAW_BUFFERS` 8), real `glCompileShader` on both stages plus `glLinkProgram` of the vertex/fragment pair
 - Reproduce everything: `sh packages/glsl/audit/run_audit.sh all` (about 25 s; all artifacts go to `/private/tmp/pion-glsl-audit`)
@@ -207,21 +215,3 @@ These functions are common in WebGL2 deferred and GPGPU code. Fix: emit GLSL pol
   - `precision` for `sampler2DArray` / `isampler2D` / `usampler3D` and multi-line precision statements;
   - `#version` after comments, `#ver\⏎sion 300 es`, `frag\⏎Color`, and both array spellings.
 - **Reflection**: `uniform vec3 a, b[2], c;`, `uniform struct M {…} mat;`, blocks, `layout(location = 3)`, and function-local variables (not reflected) are all correct.
-
-## How the evidence is produced
-
-| File | Role |
-| --- | --- |
-| `src/main.pion` + `pion.toml` | audit driver (`tr`, `batch`, `time`, `rtime`), built for native `--release` and wasm32 `--release` from the same source |
-| `oracle/gl41_oracle.c` | CGL 4.1 Core judge: compile both stages, link, report `glGetFragDataLocation("_fv_gl_FragColor")` |
-| `corpus.py` | 75 cases: 74 valid WebGL1/WebGL2 pairs (Three.js, Shadertoy-style, post-processing, MRT, glslify-style polyfills) + 1 must-reject control. Fragment-only ES 1.00 cases get an auto-generated vertex partner that writes every varying |
-| `gl_judge.py` | ES → Pion → `glCompileShader` + `glLinkProgram`, per-case verdict |
-| `dos_gen.py` | 41 DoS, limit, overflow and hostile-byte probes (`run_audit.sh dos` / `wasm_dos`) |
-| `fuzz.py` | structure-aware mutation fuzzer (GLSL token, directive, continuation, NUL and UTF-8 insertion; line ops; cross-seed splice; truncation; raw random), native vs wasm32 |
-| `redteam_test.pion` | 18 `redteam_*` (fail until fixed) + 8 `control_*` (pass) |
-
-Last full run (`run_audit.sh all`, FUZZ_N=12000) plus an extra `fuzz.py 40000 7`:
-
-- 52,000 fuzz cases, 0 crash, 0 hang, 0 native/wasm32 difference, 0 reflect/translate difference. 15,927 of the 104,000 per-stage translations were accepted, so the accepting paths are exercised too.
-- `glsl_test.pion` 16/16 pass.
-- `git status --ignored` clean.

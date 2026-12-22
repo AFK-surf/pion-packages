@@ -1,10 +1,17 @@
 # RT-crypto-v040: red-team audit of `packages/crypto` v0.4.0 (PBKDF2 / scrypt)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/crypto/audit_v040/REPORT.md) · Audited revision: `8775804`
+
+- Findings by severity: p1: 1, p2: 3. Recorded status: unspecified: 4.
+- Disposition: no later disposition recorded for 4 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Target**: `origin/feat/crypto-v040` @ `8775804` (`src/pbkdf2.pion`, `src/scrypt.pion`, the
   `CryptoError::{InvalidParam, MemoryLimitExceeded}` additions, `kdf_test.pion`, BENCH 13/14).
 - **References**: RFC 8018 §5.2, RFC 7914 §2–§6/§11/§12, `golang.org/x/crypto/{pbkdf2,scrypt}` v0.58.0,
   Node.js 24.22.2 `crypto.pbkdf2Sync` / `crypto.scryptSync` (OpenSSL 4.1.0) + `aes-256-gcm`.
-- **Toolchain**: `pionc` 0.1.0 (`AFK-surf/pion@66d2b4b`), Go 1.27.3, Darwin arm64.
 - **Reproduce**: `sh packages/crypto/audit_v040/run_audit.sh` (all artefacts in `/private/tmp/rt-crypto-v040-*`).
   It exits **1** on `8775804` (gates `tests`, `diff` and `probes` fail on the findings below; `ct`,
   `mutants` and `bench` pass) and is written so that a fix branch reruns it unchanged, without

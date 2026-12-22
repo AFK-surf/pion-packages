@@ -1,31 +1,14 @@
 # 红队审计报告：Pion `packages/decimal` @ `9128ea9`（`feat/pkg-decimal`）
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/decimal/audit/REPORT.md) · Audited revision: `9128ea9`
+
+- Findings by severity: info: 1, p0: 1, p1: 4, p2: 6. Recorded status: unspecified: 12.
+- Disposition: no later disposition recorded for 12 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 对照实现：Rust [`rust_decimal`](https://github.com/paupino/rust-decimal) **=1.37.2**（`features = ["maths"]`，`--release`，与 `bench/rust` 同版本）。
-环境：Apple M5 Max (Darwin arm64，`pionc 0.1.0`，`rustc 1.100.0`，node 运行 wasm32），2026-11-23。整机同时有其他负载，时间以同一轮交替运行的**倍率**为准。
-
-## 一键复现
-
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-sh packages/decimal/audit/run_audit.sh            # 全量约 6 分钟（含 ~100 s 纯 Python 生成 50k 快排杀手序列）
-QUICK=1 sh packages/decimal/audit/run_audit.sh    # 杀手序列缩到 16k
-BIG=1   sh packages/decimal/audit/run_audit.sh    # 另跑 1,107,139 条（100 万随机）差分
-cd packages/decimal && pionc test --json audit    # 只跑红队单测：12 个 redteam_* FAIL = 12 条铁证，4 个 control_* PASS
-```
-
-所有构建产物、语料、输出都写到 `$AUDIT_OUT`（默认 `/private/tmp/pion-decimal-audit`，wasm32 运行时按 realpath 解析参数，所以用真实路径），不写进 worktree；`pionc test packages/decimal`（原有 14 个测试）不受影响。
-
-| 文件 | 作用 |
-|---|---|
-| `redteam_test.pion` · `src/lib.pion` | 12 个 `redteam_*`（期望值全部由 Rust 预言机实跑得出；FAIL 即铁证，修好变绿）+ 4 个 `control_*`（Pion 扛住且与 Rust 逐位一致的攻击，必须保持绿色） |
-| `oracle/src/main.rs` · `probe/src/main.pion` | 差分双端：同一协议 `OP<TAB>args` → `D <flags lo mid hi> <to_string>` / `E <类>` / `NONE` / `PANIC`，逐行逐字节比对（值、scale、符号位、字符串、错误类） |
-| `gen_corpus.py` · `diff_corpus.py` | 107,139 条确定性边界矩阵 + N 条随机（默认 60,000，seed 1372），33 种操作；分类汇总并解码反例 |
-| `judge_exact.py` | 值不一致时用 Python `fractions`/120 位 `decimal` 精确值仲裁谁更准 |
-| `gen_dos.py` | 20 个恶意输入（200k 前导零、1M 位尾数、`1e99999999999999999`、`powi(1e9)`、`MAX % 1e-28` …） |
-| `gen_qsort_killer.py` | McIlroy “A Killer Adversary for Quicksort” 针对 `Decimal::sort` 的精确移植，生成 Θ(n²) 输入 |
-| `advbench/` · `oracle/src/advbench.rs` · `gen_bench_inputs.py` | 6 组对抗 benchmark 双端实现，stdout 逐字节一致（`scripts/bench_compare.py` SHA-256 校验） |
-
----
 
 ## 结论速览
 

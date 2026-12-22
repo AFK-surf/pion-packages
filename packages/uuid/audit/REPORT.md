@@ -1,32 +1,18 @@
 # Red-Team Audit: `packages/uuid` @ `ffba5a1` vs Rust `uuid 1.29.3` + `ulid 1.2.1`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/uuid/audit/REPORT.md) · [Scope](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/uuid/audit/REPORT.md#L3) · Audited revision: `ffba5a1`
+
+- Findings by severity: p1: 3, p2: 9. Recorded status: unspecified: 12.
+- Disposition: no later disposition recorded for 12 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Scope: correctness, RFC 9562 / ULID compliance, safety, API completeness and performance of the pure-Pion
 `packages/uuid`, measured against the exact upstream crates it claims parity with (`uuid =1.29.3`, `ulid =1.2.1`,
 pinned in `audit/oracle/Cargo.lock`). Only `packages/uuid/audit/**` was written; the audited sources are untouched.
 
-Host: `Darwin arm64` (Mac Studio, shared; load average ~15 during the benchmark run), `pionc 0.1.0 (arm64_apple, self-hosted)`,
 `cargo 1.100.0`, Node `v24.22.2` for wasm32.
-
-## How to reproduce
-
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-sh packages/uuid/audit/run_audit.sh             # tests + native/wasm32 differential + all benchmarks (~3 min)
-sh packages/uuid/audit/run_audit.sh --no-bench  # tests + differential only (~2 s)
-pionc test --json packages/uuid/audit           # red-team tests only
-```
-
-Artifacts go to `$AUDIT_OUT` (default `/tmp/pion-uuid-audit`); the worktree stays clean. The script exits non-zero while
-any `DEFECT` exists.
-
-| Path | What it is |
-| --- | --- |
-| `redteam_test.pion` | 21 Pion tests. `p1_*`/`p2_*` assert the correct behaviour (FAIL now, PASS after a fix); `div_*` assert Rust's behaviour where Pion diverges; `ctl_*` are controls for suspected weak spots that turned out correct (must PASS). |
-| `oracle/` | Rust oracle (`oracle`), adversarial sort bench (`sort_adv`), `ContextV7` burst probe (`v7ctx`). |
-| `driver/` | Pion driver that runs the same corpus and prints the same format; also cross-checks typed vs raw entry points (`INTERNAL_MISMATCH`). |
-| `gen_corpus.py` / `diff.py` | Deterministic 8,594-case corpus; classifier: `DEFECT` / `UNEXPECTED` (fail) vs `DIVERGENCE` / `POLICY` (reported). |
-| `bench/idiom_*` | The three upstream benches rewritten with the idiomatic typed API (`Uuid::parse_slice`, `Uuid::sort`, `Uuid::new_v5`, `Uuid::new_v7`, `Ulid::parse_slice`, `Ulid::sort`, `encode_*` / `to_string`), with stdout byte-identical to the Rust benches. |
-| `bench/sort_adv` | All four sort APIs on adversarial distributions, stdout byte-identical to Rust `sort_unstable`. |
 
 ## Results at a glance
 

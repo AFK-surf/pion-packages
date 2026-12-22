@@ -1,14 +1,17 @@
 # RT-proxy: red-team audit of `packages/proxy` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/proxy/audit/REPORT.md) · Audited revision: `d4fb097`
+
+- Findings by severity: p0: 2, p1: 2, p2: 11. Recorded status: unspecified: 15.
+- Disposition: no later disposition recorded for 15 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Baseline:** `origin/feat/pkg-proxy` @ `d4fb097` (`src/` 3 110 lines: `proxy_url.pion`, `socks5.pion`, `http_proxy.pion`, `types.pion`)
 - **References:** RFC 1928, RFC 1929, RFC 9110, RFC 9112; Go `golang.org/x/net/http/httpproxy` v0.62.0 (Go's `ProxyFromEnvironment`)
-- **Toolchain:** `pionc` 0.1.0 (`AFK-surf/pion@66d2b4b`), Go 1.27.3, Node 24.22, macOS arm64
 - **Scope rule:** this branch only adds files under `packages/proxy/audit/`. Nothing else in the package changes.
 
-```sh
-sh packages/proxy/audit/run_audit.sh            # all: build, tests, fuzz, diff, dos, bench (about 35 s)
-sh packages/proxy/audit/run_audit.sh tests      # just the red-team unit tests
-```
 
 `run_audit.sh` exits **1** while any `p0_`/`p1_`/`p2_` test fails, any `control_` test fails, the fuzzer reports a violation, or the four build modes disagree. It exits **0** once a fix branch closes every finding, with no change to `audit/`. Each assertion accepts any reasonable fix: rejecting the input or producing the safe result both pass. To check that the suite is satisfiable, I applied `audit/reference_fix.patch` (+142/−22 in `src/` plus one line of `proxy_url_test.pion`; a sketch, not a required design) to a scratch copy. With it applied, all 15 findings close, the 10 controls and the 13 package tests still pass, the fuzzer reports `violations=0` and the 4-mode SHA-256 values still match.
 

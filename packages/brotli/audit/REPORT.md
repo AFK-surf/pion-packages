@@ -1,8 +1,15 @@
 # `packages/brotli` red-team audit
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/brotli/audit/REPORT.md) · Audited revision: `71bb340`
+
+- Findings by severity: p1: 2, p2: 4. Recorded status: unspecified: 6.
+- Disposition: no later disposition recorded for 6 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `origin/feat/pkg-brotli` @ `71bb340` (pure Pion RFC 7932 decoder, `v0.1.0`).
 References: Google C `libbrotlidec`/`libbrotlienc` **1.2.1** (Homebrew; the oracle) and Rust `brotli-decompressor 4.0.3` (the decoder inside `brotli 7.0.0`; second opinion).
-Machine: Apple M5 Max (Darwin arm64), `pionc 0.1.0`, node v24.22.2, cargo 1.100.0.
 Reproduce everything with `sh packages/brotli/audit/run_audit.sh all` (about 3 min). Artifacts go to `$AUDIT_OUT`, which defaults to `/private/tmp/pion-brotli-audit`. Nothing is written inside the repository.
 
 ## Verdict
@@ -135,27 +142,6 @@ Suggested optimisations for the next round, in order of payoff:
 4. Speed up IMTF (P2-1).
 
 ---
-
-## Reproduction commands
-
-```sh
-sh packages/brotli/audit/run_audit.sh build      # Pion native + wasm32, C harness (libbrotli 1.2.1), Rust harness (/tmp)
-sh packages/brotli/audit/run_audit.sh unit       # redteam_* (2 FAIL = P1-1, P1-2) / control_* (4 PASS) + upstream 10/10
-sh packages/brotli/audit/run_audit.sh vectors    # 2,190 vectors + 28 malformed, four-way diff
-FUZZ_N=200000 sh packages/brotli/audit/run_audit.sh fuzz   # mutation fuzz (default 24,000)
-sh packages/brotli/audit/run_audit.sh dos        # bombs / floods / 512 MiB input (native, three implementations)
-sh packages/brotli/audit/run_audit.sh wasm_dos   # same probes under wasm32
-sh packages/brotli/audit/run_audit.sh perf       # per-path hot-spot benchmarks
-```
-
-Single-case repros (after `build` and `dos`, in `$AUDIT_OUT`):
-
-```sh
-bin/pion_audit file input_512MiB_meta.br 268435456        # P1-1: pion panic: negative bytes length
-bin/pion_audit file bomb_4GiB_hand.br 2147483647           # P1-2: container length exceeds maximum
-node ~/.pion/share/pion/pion_wasm_rt.mjs bin/pion_audit.wasm file bomb_4GiB_hand.br 1342177280   # P1-2 wasm trap
-time bin/pion_audit file maxtrees_flood.br 268435456       # P2-1: ~2.5 s vs C 0.17 s (bin/c_audit file ...)
-```
 
 ## Files
 

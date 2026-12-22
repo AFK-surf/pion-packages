@@ -1,13 +1,17 @@
 # Red-team audit: `packages/csp` v0.1.0 (`feat/pkg-csp` @ `65d3864`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/csp/audit/README.md) · [Scope](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/csp/audit/README.md#L3) · Audited revision: `65d3864`
+
+- Findings by severity: p0: 2, p1: 6, p2: 10. Recorded status: unspecified: 18.
+- Disposition: no later disposition recorded for 18 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Scope: all of `packages/csp/src/{types,csp,cors}.pion` (2064 lines, read in full), `csp_test.pion`,
 `wasm_smoke/`, `bench/` and the README claims. Audit code lives only in this directory; nothing in
 `src/` or `csp_test.pion` was changed.
 
-```sh
-sh packages/csp/audit/run_audit.sh all     # build + unit + compare + fuzz + dos   (~6 s)
-sh packages/csp/audit/run_audit.sh bench   # re-run packages/csp/bench             (~3 s)
-```
 
 All artefacts go to `$AUDIT_OUT` (default `/private/tmp/rt_csp_work`); `git status --ignored` stays clean.
 
@@ -209,34 +213,6 @@ host- or port-confusion rows. The API documents neither contract.
   CSP **0.81x** (Pion 63.1 ms vs Rust 51.0 ms), CORS **0.59x** (41.6 ms vs 24.4 ms), against the
   README's 0.99x / 1.02x (whose own min/p95 spread of 63–92 ms shows a loaded machine).
   The README and `BENCHMARKS.md` numbers should be replaced, and the "reference" relabelled as a mirror.
-
-## Checked and holding (control tests, differential `agree` rows, code reading)
-
-- `ParseLimits`: negative → `InvalidLimits`; 0 / exact / exact+1 for every field, duplicates count toward
-  the directive limit, total bytes across headers, empty list members.
-- CR/LF/NUL/VT/DEL rejected in `parse_csp` and `parse_csp_list` (no header injection from parsed input).
-- `*.example.com` rejects `example.com`, `evilexample.com`, `a.example.com.evil.com`; `*` rejects
-  `data: blob: filesystem: javascript: about:`; `https:` never matches `http:`, `wss` never `ws`;
-  default ports (`http`/`ws` 80, `https`/`wss` 443) and `http:80 → https:443`; `:*`; IPv6; case.
-- Single-`@` userinfo spoof (`https://trusted.com@evil.com`), `#@` / `?@`, `..` / `%2e%2e` / `.%2E` /
-  `%2f` / `\` in paths, exact-file vs prefix paths.
-- Nonce and digest case-sensitive, `'SHA256-'` prefix case-insensitive, empty `'nonce-'` / `'sha256-'`
-  ignored; `'unsafe-inline'` ignored with nonce/hash/`'strict-dynamic'`; nonces never on attributes;
-  hashes on attributes only with `'unsafe-hashes'`; `'strict-dynamic'` drops host/`'self'` allowlists for
-  parser-inserted scripts and is ignored for `style-src` URL checks.
-- `'none'` with other sources is ignored, alone or empty list blocks (CSP3 and all engines).
-- Fallback chains; `base-uri` / `form-action` / `frame-ancestors` never fall back; first directive
-  wins (case-insensitive); `parse_csp_list` intersection; `report-uri` commas split exactly as CSP3 does.
-- CORS: `*` + include rejected; `TRUE`, missing or listed ACAC rejected; multi-value / leading-comma /
-  case-different / path-carrying ACAO rejected; `Expose-Headers: *` not expanded with include;
-  `Allow-Headers: *` never covers `Authorization`, and is literal with include (as `Allow-Methods: *`);
-  methods byte-case-sensitive; negative / overflowing / non-numeric max-age → 0 without overflow;
-  safelisted headers: 128/129 B, C0/DEL/`"` bytes, JSON and two-type content types.
-- Not findings: `Origin: null` with `Access-Control-Allow-Origin: null` **passes** — that is Fetch §4.10
-  (byte comparison of the serialised origin), the package follows it while `origin_equals` keeps
-  opaque ≠ opaque. Nonce comparison is not constant-time, which is not exploitable (the nonce is in
-  the page). Non-ASCII hosts are compared as UTF-8 bytes (no truncation in `csp_ascii_lower`: Pion
-  strings are UTF-8, verified), which can only over-block.
 
 ## Files
 

@@ -1,5 +1,13 @@
 # Red-team audit: `packages/fts` @ `88bf6e4` (`feat/pkg-fts`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/fts/audit/REDTEAM_AUDIT.md) · [Scope](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/fts/audit/REDTEAM_AUDIT.md#L3) · Audited revision: `88bf6e4`
+
+- Findings by severity: p1: 2, p2: 4, p3: 2. Recorded status: fixed: 6, unspecified: 2.
+- Disposition: no later disposition recorded for 2 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Scope: every line of `src/{utf8,tokenizer,index,snippet}.pion`, the existing tests, the 4-mode `wasm_smoke` entry
 and the SQLite FTS5 benchmark contract (`fts5_index_text` + `fts5_match_expr` fed to
 `fts5(body, tokenize="unicode61 tokenchars '_'")`).

@@ -1,12 +1,17 @@
 # `http_cache` v0.1.0 — independent red-team audit
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/http_cache/audit/README.md) · Audited revision: `124e712`
+
+- Findings by severity: p0: 2, p1: 6, p2: 9, unspecified: 2. Recorded status: unspecified: 19.
+- Disposition: no later disposition recorded for 19 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `AFK-surf/pion-packages` `origin/feat/pkg-http-cache` @ `124e712`
 (`packages/http_cache/src/**`, 2,542 lines, read in full). Nothing under `src/` or
 `http_cache_test.pion` was modified; everything here is audit-only code.
 
-```sh
-sh packages/http_cache/audit/run_audit.sh all        # or: unit | compare | fuzz | dos | bench
-```
 
 All builds go to `/tmp/rt_http_cache_work` (override with `RT_WORK`); the bench mode also
 uses the package's own `/tmp/pion-http-cache-bench`. The worktree stays clean.

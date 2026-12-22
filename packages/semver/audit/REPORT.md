@@ -1,8 +1,15 @@
 # `packages/semver` 红队审计报告（对标 `dtolnay/semver` `=1.0.28`）
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/semver/audit/REPORT.md) · Audited revision: `390a500`
+
+- Findings by severity: p0: 1, p1: 3, p2: 6. Recorded status: unspecified: 10.
+- Disposition: no later disposition recorded for 10 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - 被审对象：`origin/feat/pkg-semver` @ `390a500`（`packages/semver/src/**`，只读）
 - 参照实现：Rust `semver = "=1.0.28"`（`audit/oracle_rust`，`--release`，`Cargo.lock` 生成在 `$AUDIT_OUT` 并核对为 `1.0.28`）
-- 环境：`Darwin arm64`、`pionc 0.1.0 (arm64_apple, self-hosted)`、`rustc` stable
 - 一键复现：`sh packages/semver/audit/run_audit.sh`（产物全部写在 `${AUDIT_OUT:-/tmp/pion-semver-audit}`，worktree 保持干净；`SKIP_PERF=1` 跳过性能段）。所有发现修好之前退出码为 `1`，修好后为 `0`。
 
 ## 总览

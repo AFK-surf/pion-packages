@@ -1,5 +1,13 @@
 # Red-team audit: `packages/kdl` v0.1.0 (`feat/pkg-kdl` @ `0616f30`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/kdl/audit/REPORT.md) · Audited revision: `0616f30`
+
+- Findings by severity: p0: 1, p1: 4, p2: 10. Recorded status: unspecified: 15.
+- Disposition: no later disposition recorded for 15 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Auditor: `RT-kdl` (independent adversarial review). Toolchain: `pionc 0.1.0` (`AFK-surf/pion@66d2b4b`),
 node v24.22.2 (wasm32 runner), Rust 1.100.0. Machine: Darwin arm64.
 

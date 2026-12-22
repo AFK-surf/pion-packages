@@ -1,31 +1,14 @@
 # 红队审计报告：Pion `packages/cbor` @ `60080f3`（`feat/opt-cbor`）
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/cbor/audit/REPORT.md) · Audited revision: `60080f3`
+
+- Findings by severity: p0: 2, p1: 3, p2: 5. Recorded status: unspecified: 10.
+- Disposition: no later disposition recorded for 10 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 对照实现：Go [`fxamacker/cbor/v2`](https://github.com/fxamacker/cbor) **v2.9.0**（与 `bench/go` 相同）、Rust [`ciborium`](https://github.com/enarx/ciborium) **0.2.2**（`--release`）。
-环境：Apple M5 Max (Darwin arm64，`pionc 0.1.0`），2026-11-23。整机同时有其他负载，时间数字以同一轮交替运行的**倍率**为准。
-
-## 一键复现
-
-```sh
-export PATH="$HOME/.pion/bin:$PATH"
-sh packages/cbor/audit/run_audit.sh             # 全量，约 10 分钟（第 5 节的二次方用例单个最长约 70 s）
-QUICK=1 sh packages/cbor/audit/run_audit.sh     # 跳过第 5 节 131072 对的一次性 DoS 用例
-cd packages/cbor && pionc test --json audit     # 只跑红队单测：13 个 redteam_* FAIL = 13 条铁证，5 个 control_* PASS
-```
-
-所有构建产物、输入和日志都写到 `$AUDIT_OUT`（默认 `/tmp/pion-cbor-audit-$USER`），不会写进 git worktree。`pionc test packages/cbor`（原有 209 个测试）不受影响。
-
-| 文件 | 作用 |
-|---|---|
-| `redteam_test.pion` | 13 个 `redteam_*`（FAIL 即铁证，断言按原版 / RFC 行为写）+ 5 个 `control_*`（Pion 扛住的攻击，必须保持绿色） |
-| `probe/` · `go/cmd/probe` · `rust/src/main.rs` | 三方差分探针，协议相同：`<mode> <hex 行文件>` → `OK <重编码>` / `ERR <消息>` |
-| `gen_vectors.py` · `diff_vectors.py` | 126 个 RFC 8949 / CTAP2 定向向量及三方判定差分表 |
-| `fuzz_diff.py` | 10,000 个变异输入（seed 8949）：崩溃会二分定位到具体输入，并做判定差分和重编码值差分 |
-| `gen_adversarial.py` | 对抗负载：Shell 排序杀手键序、131072 对 map、64 MiB 串、1M 分片不定长串 |
-| `go/cmd/bench` · `rust/src/bench.rs` · `probe bench` | 对抗 benchmark 三方实现，stdout 逐字节一致（`scripts/bench_compare.py` 做 SHA-256 校验） |
-| `go/cmd/bench_{encode,decode}_struct` | 公平性复核：用地道的 Go 写法（typed struct）跑官方 workload，输出与官方 bench 逐字节一致 |
-| `go/cmd/deepenc` · `oneshot.py` | 深层编码探针；单次运行计时、退出码 / 信号与峰值 RSS 统计 |
-
----
 
 ## 结论速览
 

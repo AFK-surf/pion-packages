@@ -1,28 +1,16 @@
 # 红队审计报告：Pion `packages/avro` v0.1.0 @ `79be97f`（`feat/pkg-avro`）
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/avro/audit/REPORT.md) · Audited revision: `79be97f`
+
+- Findings by severity: p0: 2, p1: 3, p2: 9. Recorded status: unspecified: 14.
+- Disposition: no later disposition recorded for 14 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 对照基准：Apache Avro **1.11.1** 规范（Java 参考实现的行为作为规范歧义处的裁决）、Go [`github.com/hamba/avro/v2`](https://github.com/hamba/avro) **v2.28.0**（与 `bench/go` 相同，`go.sum` 锁定、`-mod=readonly`）。
-环境：Apple M5 Max (Darwin arm64，`pionc 0.1.0` / `AFK-surf/pion@66d2b4b`，Go 1.27.3，Node 24），2026-11-24。整机同时有其他负载，计时以同一轮的**倍率**为准。
 
-## 一键复现
-
-```sh
-export PATH="$HOME/.pion/bin:$PATH"
-sh packages/avro/audit/run_audit.sh              # 全量，约 1.5–2 分钟（含 4 GB 的 wasm32 OOM 探针与 bench 重跑）
-QUICK=1 sh packages/avro/audit/run_audit.sh      # 2,000 个 fuzz 用例，跳过 wasm32 OOM 探针和 bench
-cd packages/avro && pionc test --json audit      # 只跑红队单测：16 个 redteam_* FAIL = 16 条铁证，9 个 control_* PASS
-```
-
-退出码：红队单测全绿、hamba 差分没有 `FINDING` 桶、所有 DoS / 崩溃探针都在阈值内、4 模一致、worktree 干净时才是 0。当前 **exit 1，7 道闸门失败**。修复分支不改 `audit/` 一个字节即可重跑。所有构建产物、输入和日志写到 `$AUDIT_OUT`（默认 `/private/tmp/rt-avro-audit-$USER`），不进 git worktree；`pionc test packages/avro`（原有 16 个测试）不受影响。
-
-| 文件 | 作用 |
-|---|---|
-| `redteam_test.pion` | 16 个 `redteam_*`（FAIL 即铁证，断言按规范 / Java / hamba 行为写）+ 9 个 `control_*`（Pion 扛住的攻击，必须保持绿色） |
-| `src/lib.pion` | 单测辅助：hex、varint、OCF 头 / 块构造 |
-| `probe/`（Pion）· `go/main.go`（hamba） | 同协议差分探针：`S`（解析 + PCF + CRC-64-AVRO）、`D`（二进制解码）、`R`（演进解析），输出按 schema 规范化的文本；另有 OCF / 深递归 / 4 模 `smoke` 模式 |
-| `diff_oracle.py` | 53 个手写规范用例 + N 个随机 schema / 合法与变异数据 / 随机演进（seed 1111），按 `FINDING` / `spec-ambiguity` / `pion-stricter` / `hamba-deviation` 分桶 |
-| `gen_ocf.py` · `measure.py` | 对抗 `.avro` 生成（元素放大、deflate 炸弹、超大 enum 头）；单次运行的退出码 / 信号 / 墙钟 / 峰值 RSS |
-
----
+审计时 **exit 1，7 道闸门失败**。退出码为 0 要求红队单测通过、hamba 差分没有 `FINDING` 桶、资源探针通过、四种运行模式一致且工作区干净。原有 16 个包单测不受影响。
 
 ## 结论速览
 

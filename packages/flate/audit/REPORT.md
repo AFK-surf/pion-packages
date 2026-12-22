@@ -1,8 +1,15 @@
 # `packages/flate` red-team audit
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/flate/audit/REPORT.md) · Audited revision: `ad6f6b9`
+
+- Findings by severity: p1: 3, p2: 7. Recorded status: unspecified: 10.
+- Disposition: no later disposition recorded for 10 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `origin/feat/pkg-flate` @ `ad6f6b9` (pure Pion RFC 1951 / 1950 / 1952, CRC-32, Adler-32).
 References: Rust `flate2 1.1.11` with the `rust_backend` (`miniz_oxide`), Go `go1.27.3` `compress/{flate,zlib,gzip}`, and CPython `zlib`.
-Machine: Apple M5 Max (Darwin arm64). Every result below can be reproduced with `sh packages/flate/audit/run_audit.sh all`. All artifacts are written to `$AUDIT_OUT`, which defaults to `/private/tmp/pion-flate-audit`. That is the real path of `/tmp`, so wasm32 runs see the same paths as native runs.
 
 ## Verdict
 

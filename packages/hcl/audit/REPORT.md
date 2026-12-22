@@ -1,5 +1,13 @@
 # Red-team audit: `packages/hcl` (`feat/pkg-hcl` @ `2d86c20`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/hcl/audit/REPORT.md) · Audited revision: `2d86c20`
+
+- Findings by severity: p0: 3, p1: 9, p2: 24. Recorded status: unspecified: 36.
+- Disposition: no later disposition recorded for 36 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: pure-Pion `packages/hcl` (HCL2 lexer/parser, evaluator, built-ins, JSON syntax,
 `format_hcl`). Reference: official Go **`github.com/hashicorp/hcl/v2 v2.23.0`** with
 **`github.com/zclconf/go-cty v1.16.2`** (the versions `bench/go_bench` pins), Go 1.27.
@@ -8,9 +16,6 @@ Platform: Darwin arm64, `pionc 0.1.0`, node 24 + `pion_wasm_rt.mjs` for wasm32.
 `src/`, `tests`, `bench/`, `pion.toml` and `README.md` were only read. Everything here lives in
 `packages/hcl/audit/` and runs with one command:
 
-```sh
-sh packages/hcl/audit/run_audit.sh     # ~35 s; exit 0 only when every check below PASSes
-```
 
 Artefacts go to `$AUDIT_OUT` (default `${TMPDIR:-/tmp}/pion-hcl-audit`); the worktree stays clean.
 

@@ -1,13 +1,19 @@
 # Red-team audit: `packages/sdp` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/sdp/audit/REPORT.md) · Audited revision: `7a4994824efcacbc8aef1b912a91d533a26ed162`
+
+- Findings by severity: p0: 1, p1: 3, p2: 18. Recorded status: unspecified: 22.
+- Disposition: no later disposition recorded for 22 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Target**: `origin/feat/pkg-sdp` @ `7a4994824efcacbc8aef1b912a91d533a26ed162`
   (`packages/sdp/src/{types,sdp,jsep}.pion`, 287 + 745 + 879 lines, all read in full).
 - **Branch**: `audit/redteam-sdp`. Only `packages/sdp/audit/` was added; `src/`, `sdp_test.pion`
   and the rest of the repository are untouched.
 - **Oracles** (`--release`, exact pins): webrtc-rs [`sdp` =0.9.0](https://crates.io/crates/sdp)
   and Mozilla/Firefox [`webrtc-sdp` =0.3.17](https://crates.io/crates/webrtc-sdp).
-- **Toolchain**: `pionc 0.1.0 (arm64_apple, self-hosted)`, cargo 1.100.0, node v24.22.2, macOS
-  arm64 (Apple M5 Max (Darwin arm64)).
 - **Reproduce**: `sh packages/sdp/audit/run_audit.sh all` (about 30 s; everything is written to
   `/private/tmp/pion-sdp-audit`, and `git status --porcelain --ignored` stays empty).
 
@@ -195,39 +201,6 @@ Report only (no test, because the API cannot express the fix without a design de
   - Mozilla-only policies: it requires `c=` (`m_port_count_2`, `legacy_sctpmap`), it validates
     the `o=` address (the `x` address in `t_start_gt_stop`), it refuses `k=`, and it accepts an
     upper-case `A=` with a warning.
-
-## Fuzz and Native ↔ Wasm32 parity (`run_audit.sh fuzz`, `run_audit.sh diff`)
-
-- **Structure-aware mutation fuzz**: 3 seeds × 6,000 = **18,000 cases per target** on both
-  Native `--release` and Wasm32 `--release` (node), so 36,000 runs in total.
-  - **Mutation sources**: Chrome/Meet, Firefox and Safari seeds; replacing one digit run with
-    an extreme value (0, −1, 127, 128, 255, 256, 4095, 4096, 65535, 65536, 2³¹, 2³², 2⁶³,
-    10²⁰ and others); inserting, replacing or deleting control and delimiter bytes
-    (`\0 \t \r \n : / ; , ~ = *`, DEL and bytes ≥ 0x80); inserting, duplicating, deleting or
-    swapping lines; a dictionary of 70 adversarial lines; random printable lines; LF-only line
-    ends; truncation; and 1/16 raw random bytes after `v=0`.
-  - **Invariant checked for every accepted input**: `serialize(parse(x))` re-parses, `serialize`
-    is idempotent, and the structure digest and the summary digest are both preserved.
-  - **Result** for seeds 1, 2 and 3 (parse ok / summary ok): 2946/2237, 2935/2294 and
-    3010/2296. **0 round-trip violations, 0 panics, 0 traps, 0 hangs** (each run is capped at
-    600 s, and a full run takes under 3 s).
-  - **Parity**: the Native and Wasm32 outputs are byte-identical, including the per-seed FNV-64
-    over all verdict strings (`03348e2155753a93`, `f02b159f7e7ffde4`, `957980bfc4af35f4`).
-- **Differential verdicts in 4 modes** (native release and debug, wasm32 release and debug):
-  all four produce the same SHA-256 (`cc154f25…9dfd`).
-
-## Complexity (`run_audit.sh perf`, 5 repetitions per phase, ms)
-
-| shape | n | parse | summary | serialize |
-|---|---|---|---|---|
-| `a=rtcp-fb` × n in one m-line | 16k / 64k / 256k | 4 / 15 / 62 | 8 / 31 / 135 | 1 / 5 / 20 |
-| m-lines × n | 16k / 64k / 256k | 22 / 81 / 336 | 46 / 181 / 726 | 5 / 18 / 67 |
-| `a=candidate` × n | 16k / 64k / 256k | 6 / 27 / 112 | 23 / 97 / 425 | 3 / 9 / 37 |
-| `a=group:BUNDLE` with n mids | 16k / 64k / 256k | 1 / 2 / 7 | 1 / 4 / 19 | 0 / 1 / 2 |
-
-Every phase grows by about 4× for each 4× step in n, so parsing, the summary and `serialize`
-(which uses a `StringBuilder`) are linear. There is no O(n²) path. The only super-linear
-behaviour is the **cross-term** of session-level attributes × m-lines (P0-1, P1-1).
 
 ## Controls (attack surface probed and found sound)
 

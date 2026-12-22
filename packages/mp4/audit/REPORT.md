@@ -1,7 +1,14 @@
 # RT-mp4 red-team audit: `packages/mp4` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/mp4/audit/REPORT.md) · Audited revision: `a0084452d9fc56b55b6d7ec7f786c993ece87e32`
+
+- Findings by severity: p1: 4, p2: 9. Recorded status: unspecified: 13.
+- Disposition: no later disposition recorded for 13 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Target**: `origin/feat/pkg-mp4` @ `a0084452d9fc56b55b6d7ec7f786c993ece87e32` (`src/types.pion` 235 lines, `src/mp4.pion` 2240 lines, read in full).
-- **Toolchain**: `pionc 0.1.0 (arm64_apple, self-hosted)`, Node v24.22.2 (wasm32 runner), FFmpeg/ffprobe 9.0.2, Python 3.9.6, Apple M5 Max (Darwin arm64).
 - **Reproduce**: `sh packages/mp4/audit/run_audit.sh all` (sections: `build corpus unit compare seek fuzz dos prof`). Every artifact goes to `/private/tmp/pion-mp4-audit`; `git status --ignored` stays clean.
 - **Files**: `redteam_test.pion` (13 `redteam_*` + 9 `control_*`), `src/main.pion` (dump / batch / seek / prof harness), `vectors.py` (crafted inputs; it also generates the hex block in the test), `corpus.py` + `bmff.py` (FFmpeg corpus and BMFF rewrites), `difftest.py` (ffprobe diff, fuzz, DoS), `perf.py` (patched-copy timing experiments).
 
@@ -162,15 +169,3 @@ What the numbers show:
 2. The media segment costs about 15 ns per sample. **The MSE timeline loop (2 Int64 divisions per sample, `:2106-2124`) is 4 to 10% of it**, and computing it per fragment removes most of that at no semantic cost.
    - The rest goes to the `Array[Sample]` growth (no preallocation, although `sc` is known at `:1937`; use `Array::make(sc, …)` once P1-1's budget is in place), the 4 separately bounds-checked byte loads per `read_u32_be` (`:106-112`), and `find_trex`, a linear scan per `traf`.
 3. **No O(n²) behaviour found.** The `stsc`, `stts` and `ctts` cursors are single-pass; the `stss` bitmap is O(n). 4,194,304 samples expand in 65 to 90 ms native (P1 vectors), about 16 to 21 ns per sample. `find_sync_sample_at` costs O(log n) plus a backward scan that is O(n) in the worst case per call (P2-6). 65,000 empty boxes parse in 1 ms.
-
-## Reproduction commands
-
-```sh
-sh packages/mp4/audit/run_audit.sh all                  # everything below, ~1 min
-sh packages/mp4/audit/run_audit.sh unit                 # 13 RED fail, 9 CTRL pass, upstream 8/8
-sh packages/mp4/audit/run_audit.sh compare              # 37/37 vs ffprobe
-FUZZ_N=40000 FUZZ_SEED=7 sh packages/mp4/audit/run_audit.sh fuzz
-sh packages/mp4/audit/run_audit.sh dos                  # P1-1/P1-2 RSS + wall
-sh packages/mp4/audit/run_audit.sh prof                 # init/media split + variants
-/private/tmp/pion-mp4-audit/bin/mp4_audit file 1 /private/tmp/pion-mp4-audit/vectors/dos_trun_zero_byte_samples.bin
-```

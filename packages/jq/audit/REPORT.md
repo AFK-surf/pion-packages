@@ -1,27 +1,16 @@
 # RT-jq: red-team audit of `packages/jq`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/jq/audit/REPORT.md) · Audited revision: `35ff1bb`
+
+- Findings by severity: p0: 8, p1: 12, p2: 11. Recorded status: unspecified: 31.
+- Disposition: no later disposition recorded for 31 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Target**: `origin/feat/pkg-jq` @ `35ff1bb` (`packages/jq/src/*`, 7.4 kLoC Pion), toolchain `pionc` @ `AFK-surf/pion@79d1fbd`.
 - **References**: Go `github.com/itchyny/gojq v0.12.17` (used as a library, `audit/diff/go`) and the system `jq 1.7.1` as the tie-breaker.
-- **Machine**: Apple M5 Max (Darwin arm64), node v24.22.2 for wasm32.
 - **Scope rule**: this audit adds files under `packages/jq/audit/` only. `sh scripts/verify.sh packages/jq` still passes 38/38 (`jq`), 376/376 total, worktree clean.
-
-## How to reproduce
-
-```sh
-sh packages/jq/audit/run_audit.sh            # all: build, tests, expect, diff, dos, wasm, bench
-sh packages/jq/audit/run_audit.sh tests      # only the redteam_test.pion verdicts
-AUDIT_OUT=/tmp/x sh packages/jq/audit/run_audit.sh diff
-```
-
-| Piece | What it does |
-| --- | --- |
-| `redteam_test.pion` (+ `pion.toml`) | 28 evidence tests `p0_*`/`p1_*`/`p2_*` (all FAIL on 35ff1bb) + 7 `control_*` tests (all PASS) |
-| `diff/check_expectations.py` | Re-runs all 111 `expect()` calls of the test file on Pion, gojq and jq: every evidence expectation is met by gojq **and** jq and missed by Pion; every control is met by all three (0 violations) |
-| `diff/gen_corpus.py` | Deterministic corpus, 9,021 cases: 72 builtins x 26 inputs, 99 parametrised builtins x 26 inputs, 387 syntax/stream/path vectors x 3 inputs, 82 regex/format filters x 16 strings, 26 number filters x 23 numbers, 1,500 seeded grammar-fuzz programs, 498 cases from gojq's own `cli/test.yaml` |
-| `diff/pion_runner`, `diff/go` | Same-schema runners (one JSON line per case) for Pion and gojq; the Pion runner builds for native and wasm32 |
-| `diff/run_diff.py` | 3-way verdicts (match / fmt / bug / gojq-only / split / errmsg), crash-restart, 4-mode consistency |
-| `dos/run_dos.py` | 69 isolated DoS / complexity / bomb / deep-nesting cases, RSS-capped (3 GiB) and timed, any number of Pion modes vs gojq |
-| `bench/run_blindspots.sh` | Slow paths missing from `bench/`, through `scripts/bench_compare.py` with SHA-256 checks |
 
 ## Summary
 

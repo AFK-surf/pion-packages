@@ -1,5 +1,13 @@
 # Red-team audit: `packages/mermaid` vs official `mermaid` + `@dagrejs/dagre`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/mermaid/audit/REPORT.md) · Audited revision: `7a40e8f`
+
+- Findings by severity: p0: 11, p1: 14. Recorded status: unspecified: 25.
+- Disposition: no later disposition recorded for 25 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target `AFK-surf/pion-packages@7a40e8f`, branch `audit/redteam-mermaid`. References are
 **mermaid 12.3.0** (parsed through `mermaid.mermaidAPI.getDiagramFromText` under `linkedom`, the
 same entry point as `bench/bench_node_parse.mjs`) and **@dagrejs/dagre 3.1.3**. Toolchain:
@@ -8,12 +16,6 @@ same entry point as `bench/bench_node_parse.mjs`) and **@dagrejs/dagre 3.1.3**. 
 Everything below is reproduced by one command, and no file outside `packages/mermaid/audit/` is
 touched:
 
-```sh
-export PATH="$HOME/.pion/bin:$PATH"
-sh packages/mermaid/audit/run_audit.sh          # all 6 steps, ~5-8 min, artefacts in $TMPDIR/mermaid-redteam
-pionc test packages/mermaid/audit                # step 1 alone (red-team suite)
-STEPS="2 3" sh packages/mermaid/audit/run_audit.sh   # parse differential + geometry only
-```
 
 ## Bottom line
 

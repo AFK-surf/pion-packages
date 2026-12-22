@@ -1,15 +1,16 @@
 # Red-team audit: `packages/rtp` v0.1.0 (`origin/feat/pkg-rtp` @ `dfd410cd`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/rtp/audit/README.md) · [Scope](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/rtp/audit/README.md#L3) · Audited revision: `dfd410cd`
+
+- Findings by severity: p1: 2, p2: 8. Recorded status: unspecified: 10.
+- Disposition: no later disposition recorded for 10 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Scope: `packages/rtp/src/{types,crypto_prim,rtp,rtcp,srtp}.pion` (2,685 lines, read in full), the
 package README claims and `bench/`. Nothing outside `packages/rtp/audit/` was modified.
 
-```sh
-sh packages/rtp/audit/run_audit.sh            # all (≈20 s on an M-series Mac, + first cargo build)
-sh packages/rtp/audit/run_audit.sh unit       # control_test (must pass) + redteam_test + whitebox
-sh packages/rtp/audit/run_audit.sh compare    # bidirectional interop vs Rust webrtc-rs
-sh packages/rtp/audit/run_audit.sh fuzz       # 12,000 inputs, Native --release vs wasm32 --release vs webrtc-rs
-sh packages/rtp/audit/run_audit.sh dos        # /usr/bin/time -l state-growth / amplification probes
-```
 
 All builds, corpora and logs go to `$RT_RTP_WORK` (default `/tmp/rt_rtp_work`); the worktree stays
 clean. Needs `pionc`, `cargo`, `python3`, `node`. The script exits 0 only when every control passes
@@ -206,20 +207,6 @@ Upstream notes found by the oracle (not Pion defects; Pion behaves correctly in 
   3,000 fuzzed SRTCP inputs hit this; Pion rejects all of them.
 - webrtc-rs `Packet::unmarshal` panics on 50 RTP/SRTP and 148 RTCP/SRTCP inputs (`copy_to_bytes`
   past the end); does not check RTP version; writes the pad count into SDES chunk padding.
-
-## Fuzz (`fuzz`)
-
-12,000 deterministic inputs (`tools/gen_corpus.py`, seed 3711; 3,000 each of RTP / RTCP / SRTP /
-SRTCP, mutated from the interop packets: bit flips, boundary bytes, truncation, extension,
-length-field tampering, V/P/X/CC, PT, forced extension blocks, padding, splicing, 1% random).
-
-- Native `--release`: exit 0, 0 panics; wasm32 `--release` (node): exit 0, 0 traps;
-  verdict files **byte-identical** (sha256 `773ab22cbae648a9…`).
-- vs webrtc-rs: every disagreement is classified by `tools/fuzz_compare.py` (the script fails on an
-  unexplained one): Pion stricter on RFC 3550 padding / version, RFC 8285 element overruns and RTCP
-  padding; Pion parses two-byte appbits `0x1001..0x100F` (RFC 8285 §4.3) where webrtc-rs treats them
-  as raw; webrtc-rs maps unknown RTCP PT to 0; webrtc-rs panics; webrtc-srtp E=0 bypass. No input
-  is accepted by Pion and rejected for an authentication reason by webrtc-rs.
 
 ## DoS (`dos`, `/usr/bin/time -l`)
 

@@ -1,17 +1,18 @@
 # Red-Team Audit: `packages/websocket` vs `coder/websocket` and `tungstenite`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/websocket/audit/REPORT.md) · Audited revision: `7a40e8f`
+
+- Findings by severity: p0: 2, p1: 3, p2: 3, unspecified: 2. Recorded status: unspecified: 10.
+- Disposition: no later disposition recorded for 10 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `AFK-surf/pion-packages` `origin/main` `7a40e8f`, `packages/websocket` (unchanged by this audit).
 References: Rust `tungstenite` **0.26.2** (`--release`, LTO) and Go `coder/websocket` **v1.8.14** (Go 1.27.3, arm64 NEON mask asm).
 Platform: Darwin arm64 (Apple M5 Max, 18 cores), `pionc 0.1.0`. **The host was busy during the run (load average 46–50).** Timings are therefore noisy, but each benchmark interleaves all three implementations, and the gaps reported below (10–30×) are far larger than the noise.
 
-Reproduce everything:
 
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-sh packages/websocket/audit/run_audit.sh            # all targets
-sh packages/websocket/audit/run_audit.sh tests      # or: diff | handshake | probe | fuzz | bench
-pionc test --json -p websocket_redteam_audit packages/websocket/audit
-```
 
 Artefacts go to `$AUDIT_OUT` (default `$TMPDIR/pion-ws-audit`). The git tree stays clean.
 

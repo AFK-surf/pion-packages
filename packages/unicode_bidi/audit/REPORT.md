@@ -1,11 +1,18 @@
 # Red-team audit — `packages/unicode_bidi` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/unicode_bidi/audit/REPORT.md) · Audited revision: `a14e5a742d`
+
+- Findings by severity: p1: 3, p2: 7. Recorded status: unspecified: 10.
+- Disposition: no later disposition recorded for 10 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - Target: `origin/feat/pkg-unicode-bidi` @ `a14e5a742d` (`packages/unicode_bidi/src/**` untouched by this audit).
 - Oracles: Rust `unicode-bidi =0.3.18` + `unicode-bidi-mirroring =0.4.0` (`audit/rust`, `--release`),
   Unicode 16.0.0 UCD (`DerivedBidiClass.txt`, `BidiBrackets.txt`, `BidiMirroring.txt`,
   `BidiCharacterTest.txt`, `BidiTest.txt`), UAX #9 revision 50 text, and ICU4C `ubidi`
   (macOS `libicucore`, `scripts/icu_oracle.py`) as a tie-breaker when Pion and Rust disagree.
-- Machine: Mac Studio (arm64), `pionc 0.1.0`, `cargo 1.100.0`, node 24.22.2.
 - Reproduce everything: `sh packages/unicode_bidi/audit/run_audit.sh` (≈4 min; `QUICK=1` for a smaller run).
   All artefacts go to `$AUDIT_TMP` (default `/private/tmp/redteam-bidi`); `git status --ignored` stays clean.
 
@@ -237,23 +244,3 @@ distinct levels.
 `bidi_test.pion` has 10 hand-written tests; the upstream conformance suites (BidiCharacterTest /
 BidiTest, both 100 % green per §3 above) are not ported. `unicode_bidi` is not yet in `index/`,
 README's package list or `BENCHMARKS.md`.
-
-## Performance clues for the fix wave (Bench 2/4 at 0.52×–0.55× of Rust)
-
-Static reading plus the phase probes above (`sample` was unavailable on the shared host):
-
-1. **Five per-byte 8-byte arrays** built per `BidiInfo::new` (Rust: three `u8` vectors): Pass 1
-   `orig_tags.push` per byte, Pass 2 `level_ints.push` per byte, a full `proc_tags` copy as soon as one
-   paragraph is not pure LTR, then `bidi_class_from_int` + `Level` materialisation per byte. Memory
-   traffic ~10× Rust; see P1-3.
-2. **Per-line full-text copy** (P1-2) — Bench 4 calls `visual_runs` and `reorder_line`, i.e. three
-   `reordered_levels` per line with element-wise `push`.
-3. **Allocation churn per paragraph / isolating run sequence**: fast-path `IsoRunSeq` allocates two
-   arrays per level run; `resolve_weak` / `resolve_neutral` / `identify_bracket_pairs` allocate ~10
-   arrays per sequence (`et_run_indices`, `bn_run_indices`, `bp_*`×4, bracket stacks×3, `ni_run`) and
-   the explicit stack per paragraph — reuse scratch buffers across paragraphs.
-4. **Non-ASCII class lookup**: binary search over two parallel ~1,500-entry arrays (`bidi_range_lo`,
-   `bidi_range_hi_tag`) per char; a two-level page table (or a BMP 64 K byte table) removes it; Hebrew/Arabic
-   text hits it on every letter.
-5. **`reorder_line_from_runs`** decodes each RTL run into a `cps` array and re-encodes; reversing by
-   UTF-8 char boundaries with byte copies avoids decode/encode.

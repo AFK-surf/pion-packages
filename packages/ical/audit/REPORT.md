@@ -1,5 +1,13 @@
 # RT-ical — red-team audit of `packages/ical` @ `df1908b`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/ical/audit/REPORT.md) · [Scope](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/ical/audit/REPORT.md#L3) · Audited revision: `df1908b`
+
+- Findings by severity: p0: 2, p1: 8, p2: 9, unspecified: 10. Recorded status: unspecified: 29.
+- Disposition: no later disposition recorded for 29 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Scope: `packages/ical/src/**` (parser, serializer, types, rrule, rruleset, vtimezone) on
 `origin/feat/pkg-ical` `df1908b`. Nothing outside `packages/ical/audit/**` was modified.
 
@@ -213,24 +221,6 @@ only usable through `offset_at` (feature gap, Rust `rrule` has none either).
 Other positives: 0 rules where Pion errors while both references expand; 4-mode byte-identical output;
 parser is linear (D4: 0.5 MB → 8 MB, 2k → 32k events, 0.00 s → 0.06 s, RSS 4 → 38 MiB). In the
 `ref_split` bucket Pion sides with dateutil 249× and with Rust 129×.
-
-## Benchmark fairness (README W1–W3)
-
-The numbers are reproducible and SHA-checked, but the workloads are not representative of the
-failure surface found here:
-1. **Corpus selection**: W2 is 8 hand-picked rules repeated 10× (`bench/gen_corpus.py:49-61`); W3 is
-   one rule pair repeated 200×. None of RC1/RC2/RC3 or P0-1 appear — they *could not*, because the
-   SHA-256 gate would fail. "1.37× faster" is measured only on the subset Pion gets right.
-2. **All UTC**: every W2/W3 DTSTART/RDATE/EXDATE is `…Z` with a UTC set, so DST resolution, zoned
-   `UNTIL` and the P0-1 cost of a correct UTC comparison are never exercised.
-3. **Work asymmetry in W1**: Pion keeps values raw and the bench unescapes only SUMMARY/DESCRIPTION;
-   Rust `icalendar` parses every property into its typed model. A fair W1 would either unescape all
-   TEXT values or compare against Rust's raw-line parser.
-4. **Process-level timing**: medians include process start-up (~1–2 ms) and file read; fine for
-   ratios ≥ 1.3× but the W2 gap (27 ms vs 37 ms) is within 2× start-up variance across machines.
-5. **Missing worst-case rows**: no sub-daily rule, no large timeset, no `between()` far in the future,
-   no `VTIMEZONE` evaluation — exactly where P1-2/P1-7/P1-8 show orders-of-magnitude regressions
-   (D1a: 4,107 MiB vs 8.6 MiB).
 
 ## Files
 

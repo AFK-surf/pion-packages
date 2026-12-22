@@ -1,5 +1,13 @@
 # Red-team audit: `packages/xml` (Pion) vs Rust `roxmltree` / `quick-xml`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/xml/audit/REPORT.md) · Audited revision: `98b613c`
+
+- Findings by severity: p0: 1, p1: 6, p2: 12. Recorded status: unspecified: 19.
+- Disposition: no later disposition recorded for 19 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `AFK-surf/pion-packages` `origin/feat/pkg-xml` @ `98b613c`, branch `audit/redteam-xml`.
 Nothing outside `packages/xml/audit/` was changed.
 
@@ -10,23 +18,9 @@ Nothing outside `packages/xml/audit/` was changed.
 | W3C XML Conformance Test Suite | `xmlts20130923` | 1,662 XML 1.0 5th-ed. + Namespaces 1.0 cases (`ENTITIES="none"`, UTF-8 only) |
 | roxmltree's own `tests/files` | 0.21.2 | 92 upstream oracle documents |
 
-Machine: Apple M5 Max (18 cores, Darwin arm64), pionc 0.1.0, cargo 1.100, node 24.22.
 The machine was shared (load average 12-16). Benchmarks are interleaved `scripts/bench_compare.py`
 runs (warmup 1, 5 rounds, stdout SHA-256 identical across implementations). Conclusions rely only on
 gaps far larger than run-to-run spread.
-
-## Reproduce
-
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-sh packages/xml/audit/run_audit.sh           # build, tests, differential, wasm32, scaling, bench (~1 min)
-sh packages/xml/audit/run_audit.sh --quick   # without the head-to-head bench section (~15 s)
-SECTIONS="build diff" sh packages/xml/audit/run_audit.sh
-pionc test --json packages/xml/audit         # only the red-team tests (~1 s)
-```
-
-All builds, the W3C download, corpora and logs go to `$AUDIT_OUT` (default `/tmp/pion-xml-audit`);
-`git status --porcelain --ignored` stays clean.
 
 ## What is in `packages/xml/audit/`
 
@@ -222,61 +216,6 @@ Behavioural differences that are **not** pion bugs (documented for API users): e
 `<![CDATA[]]>` yields no Text node (roxmltree yields an empty one); `<xml:a/>` is accepted (the `xml`
 prefix is pre-bound; roxmltree rejects); comments and PIs are EOL-normalised (roxmltree keeps CR);
 `&#13;` from an entity stays CR in text (W3C valid-sa-068; roxmltree turns it into LF).
-
-## Performance and benchmark fairness
-
-`perf/run_bench.sh` (bench_compare, warmup 1, 5 rounds, SHA-256 verified). Baseline = Rust.
-A second full `run_audit.sh` on a fresh `$AUDIT_OUT` reproduced every ratio within the load spread
-(e.g. public API 0.64x, cycling prefixes 0.18x, Reader attributes 0.13x, 20k entities 0.30x,
-deep scopes 77.7x, P0-1 0.04x / 1,814 MiB).
-
-| workload | pion median | pion RSS | Rust median | Rust RSS | pion vs Rust |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| mixed corpus x10, DOM, indexed accessors (what `bench/` measures) | 25.72 ms | 6.92 MiB | 22.72 ms (roxmltree) | 5.00 MiB | 0.88x |
-| mixed corpus x10, DOM, **public Node API** (`descendants`/`attributes`/`text`) | 36.16 ms | 7.30 MiB | 22.49 ms (roxmltree) | 5.00 MiB | **0.62x** |
-| mixed corpus x10, Reader (quick-xml with `check_end_names`) | 26.36 ms | 3.11 MiB | 18.04 ms | 2.59 MiB | 0.68x |
-| P0-1 Text/CDATA x20,000 (DOM) | 245.98 ms | 1,814 MiB | 9.80 ms | 3.42 MiB | **0.04x** |
-| 1,000 prefixes, 200k elements cycling prefixes (DOM) | 798.54 ms | 36.80 MiB | 152.02 ms | 17.47 MiB | **0.19x** |
-| 2,000-deep scopes, leaf uses outermost prefix (DOM) | 15.88 ms | 3.17 MiB | 1,482.63 ms | 8.56 MiB | **93.39x (pion wins)** |
-| 200 elements x 1,000 attributes (DOM) | 180.40 ms | 21.16 MiB | 146.19 ms | 17.86 MiB | 0.81x |
-| 200 elements x 1,000 attributes (**Reader**) | 155.03 ms | 5.86 MiB | 19.19 ms | 4.23 MiB | **0.12x** |
-| 20,000 internal entities + 20,000 refs (DOM, `allow_dtd`) | 1,253.09 ms | 5.41 MiB | 394.53 ms | 4.19 MiB | **0.31x** |
-| 16 MiB text dense in refs (DOM) | 62.55 ms | 35.95 MiB | 51.18 ms | 38.02 MiB | 0.82x |
-| 16 MiB text dense in refs (Reader) | 62.93 ms | 35.84 MiB | 43.67 ms | 18.56 MiB | 0.69x |
-| 16 MiB single text node (DOM) | 15.22 ms | 33.77 MiB | 24.59 ms | 17.95 MiB | 1.61x (pion wins) |
-| 100k siblings (DOM) | 12.13 ms | 19.08 MiB | 9.34 ms | 9.16 MiB | 0.77x |
-| 50,000-deep nesting (DOM, limits raised) | 11.49 ms | 13.61 MiB | 9.07 ms | 6.75 MiB | 0.79x |
-
-Root causes of the large gaps:
-
-- **1,000 cycling prefixes (0.19x)**: the 1-entry cache (`dom.pion:1200`) misses on every element and
-  `resolve_ns_prefix` (`dom.pion:31`) scans the whole active-namespace stack with byte compares.
-- **Reader with wide attribute lists (0.12x)**: `reader.pion:379-384` allocates each attribute name
-  (`src.slice`) and compares it as a `String` against every previous one; the DOM path (0.81x) uses
-  length/first-byte prefilters on spans.
-- **20k entities (0.31x)**: `parse_doctype` checks "first definition wins" against all earlier
-  entities (`prolog.pion:512`, O(n²)), and `lookup_custom_entity` (`entities.pion:136`) is a linear
-  scan per reference; a hash map makes both O(1).
-- **RSS** is ~2x roxmltree / quick-xml on node-heavy inputs (14-int `NodeData` of 64-bit `Int`s, as
-  the README already notes) and on the 16 MiB inputs (input string + an unescaped copy).
-
-Fairness review of `packages/xml/bench/`:
-
-1. Bench 1 walks the pion DOM through `Document::node_kind_at` / `attrs_range_at` /
-   `attr_value_len_raw` / `text_len_at` (zero-allocation internal indices), while roxmltree is
-   walked through its normal public API. Through pion's public API (`descendants()`,
-   `attributes()`, `text()`, which allocate `Array`s and `String`s) the same work is **0.62x**, not
-   0.88x. The README should report the public-API number or say which API was measured.
-2. The only corpus is one 645 KB synthetic ASCII document with few attributes and namespaces; none of
-   the adversarial shapes above (alternating CDATA, many prefixes, wide attribute lists, DTD entities)
-   are exercised, so the README's "within ~3-12% of roxmltree" does not carry over to them.
-3. The README text "Bench 2 ... 0.77x" reproduces here as 0.68x against quick-xml with
-   `check_end_names = true` (pion always checks end names); both sides unescape attributes and
-   normalise text, so this comparison is otherwise fair.
-4. `Limits::default().max_depth = 256` is a pion-only cap; benches and comparisons that go deeper must
-   raise it (the audit tools do), roxmltree has no such limit.
-5. wasm32: all four parse modes over all 2,748 documents are byte-identical to native; the only
-   wasm-specific failure is the P0-1 crash at 640 KB.
 
 ## Log index (after `run_audit.sh`)
 

@@ -1,35 +1,19 @@
 # Red-team audit: `packages/yaml` @ `00b956c` (`feat/opt-yaml`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/yaml/audit/REPORT.md) · Audited revision: `00b956c`
+
+- Findings by severity: p0: 3, p1: 9, p2: 7. Recorded status: unspecified: 19.
+- Disposition: no later disposition recorded for 19 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Prosecution brief against the Pion YAML 1.2 package. It is compared with **Rust `yaml-rust2 0.10.4`** and
 **Go `gopkg.in/yaml.v3 v3.0.1`**, all run on the same bytes and the same machine
 (`Darwin arm64`, Apple M-series, Apple M5 Max (Darwin arm64), 2026-11-23).
 
 Nothing under `packages/yaml/src/**`, the existing tests or the repository root was modified. Everything
 lives in `packages/yaml/audit/`.
-
-## How to reproduce
-
-```sh
-export PATH="$HOME/.pion/bin:$PATH"
-pionc test packages/yaml/audit                  # 26 exhibits, every FAIL is evidence (upstream 381 still pass)
-sh packages/yaml/audit/run_audit.sh             # all stages (~10 min): tests yts probes fuzz dos bench
-sh packages/yaml/audit/run_audit.sh probes dos  # selected stages only
-```
-
-All builds, corpora and the `yaml-test-suite` checkout go to `$OUT` (default `$TMPDIR/pion-yaml-audit`).
-The worktree stays clean.
-
-| file | purpose |
-|---|---|
-| `redteam_test.pion` | 26 failing tests, one per exhibit. They are in the package root because `pionc test` does not discover `tests/`. |
-| `harness/pion_driver`, `harness/rust_driver`, `harness/go_driver` | The same CLI for all 3 impls: `json`, `rt` (type-aware round trip), `rtjson` (emit benchmark); Pion also has `typed` and `emit`. |
-| `harness/yts_run.py` | Runs the full official yaml-test-suite (all 402 cases) through all 3 impls. |
-| `harness/yts_events.py` | Strict oracle: rebuilds every valid case's typed value tree from `test.event` (Core Schema) and compares it with Pion. |
-| `harness/probes.py` | Targeted differential probes plus an emitter round-trip table. |
-| `harness/dos.py` | Bombs, depth, merge-key quadratic, budget false positives and emit amplification, with wall time and peak RSS. |
-| `harness/regress_fuzz.py` | Mutation fuzz of `00b956c` against its parent `09ca291` (regression hunt). |
-| `harness/fuzz_vs_rust.py` | Mutation fuzz of Pion against yaml-rust2. |
-| `harness/gen_corpora.py` | 9 adversarial benchmark corpora (SHA-identical output across the 3 impls). |
 
 ## Verdict in one paragraph
 
