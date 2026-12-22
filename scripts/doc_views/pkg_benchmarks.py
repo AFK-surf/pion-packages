@@ -9,7 +9,7 @@ from statistics import median
 from bench_compare import percentile
 
 from doc_lib.schema import (
-    DocError, finite_number, key_order, object_fields, read_csv, read_json,
+    DocError, finite_number, json_text, key_order, object_fields, read_csv, read_json,
     repo_path, schema_version, unit, validate_head_to_head,
 )
 
@@ -22,6 +22,15 @@ BENCH_SOURCES = ()
 SOURCES = (*HISTORY.values(), *BENCH_SOURCES)
 SNAPSHOT = "f7b653e7dd65509cd56ee07775a5babf2a252b54"
 SNAPSHOT_LINES = dict(zip(PACKAGES, (260, 317, 298, 671, 100, 26)))
+# SHA-256 of the parsed snapshot rows in primary-key order, serialized with json_text.
+SNAPSHOT_DIGESTS = {
+    "email": "2f6ef0c99f71c06da7206072bb1c43192647e78e923be8799275b8fbfa10adf7",
+    "iroh_endpoint": "0922649242d49a01ebaaabf1e4a22f0686d86fa8ab8e0fa2279ce4a67cb1357c",
+    "mime": "9ccd1a4b0e93160a285fc1cb8b54e32929f6a6e25f2984505440c3eba752fbb1",
+    "quic": "9e18786725ee2f534c69136f1021875ce3a4a22968b04010a3659ea66e51134c",
+    "tls13": "4aa962c9e2b9f531a2e3d4644efb1b2b3bdc947f8c26ed2465b13ac7b5ff2f62",
+    "wireguard": "a6f89d98da0653f1532ce24339b9c7f27bb7be3176fe119c9e6e4cbadc53ba2d",
+}
 KEY = ("run_id", "scenario", "impl", "metric")
 UNITS = {
     "wall_median": "ms", "wall_min": "ms", "wall_p95": "ms",
@@ -179,9 +188,15 @@ def validate_report(root, pkg, path, run):
     if sha256(artifact.read_bytes()).hexdigest() != digest(evidence["sha256"]):
         raise DocError("mismatched original comparison artifact digest")
     original = read_json(artifact)
-    evidence_fields = ("host", "input_sha256", "warmup", "rounds", "sha256", "stdout_bytes")
-    if not isinstance(original, dict) or any(original.get(key) != run[key] for key in evidence_fields):
-        raise DocError("original artifact does not match comparison metadata")
+    evidence_fields = (
+        "package", "scenario", "source_rev", "compiler_rev",
+        "host", "input_sha256", "warmup", "rounds", "sha256", "stdout_bytes",
+    )
+    if not isinstance(original, dict):
+        raise DocError("original comparison artifact must be a JSON object")
+    for field in evidence_fields:
+        if original.get(field) != run[field]:
+            raise DocError(f"original artifact does not match comparison metadata for {field}")
     if not isinstance(original.get("results"), list):
         raise DocError("original artifact must contain the per-implementation evidence")
     original_results = key_order(original["results"], "name")
@@ -316,7 +331,10 @@ def render_package(pkg, reports, rows, archive):
 
 def validate(root):
     for pkg in PACKAGES:
-        load_history(root, pkg)
+        rows, _ = load_history(root, pkg)
+        fixed = [row for row in rows if row["source_commit"] == SNAPSHOT]
+        if sha256(json_text(fixed).encode("utf-8")).hexdigest() != SNAPSHOT_DIGESTS[pkg]:
+            raise DocError(f"{HISTORY[pkg]}: historical snapshot digest mismatch")
         load_reports(root, pkg)
 
 
