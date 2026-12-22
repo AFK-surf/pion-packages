@@ -40,16 +40,9 @@ JOURNAL = re.compile(
 BENCH_VERSION = re.compile(r"^\W*v?\d+\.\d+\.\d+\b", re.IGNORECASE)
 PACKAGE_VERSION = re.compile(r"^\W*[\w.-]+[`*]*[ \t]+[`*]*v\d+\.\d+\.\d+\b", re.IGNORECASE)
 BENCHMARK_DOC = re.compile(r"^(?:packages/[^/]+/)?BENCHMARKS\.md$")
-TABLE_RULE = re.compile(r"^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?$")
-RESULT_METRIC = re.compile(
-    r"\b(?:median|min(?:imum)?|(?:p|P)[0-9]{2}|throughput|latency|speedup|ratio|RSS|"
-    r"wins|timing|time|allocations|ops/s|ns/op|ms|[µμ]s|MiB/s|MB/s)\b|中位|耗时|吞吐|峰值|倍率|提速",
-    re.IGNORECASE,
-)
-RESULT_VALUE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ns\b|[µμ]s\b|ms\b|ops/s\b|MiB/s\b|MB/s\b)")
-RESULT_CONTEXT = re.compile(r"\b(?:benchmark|workload|implementation|pion|reference)\b|场景|实现",
-                            re.IGNORECASE)
-NUMERIC_CELL = re.compile(r"[~≈<>±*\s-]*\d[\d,.]*[%*\s]*")
+FOLIO_MEASUREMENT_DOC = re.compile(r"^packages/(?:folio/bench/reports/[^/]+\.md|folio_text/bench/GATE\.md)$")
+TABLE_RULE = re.compile(r"^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?$")
+TABLE_END = re.compile(r"^(?:$|#{1,6}(?:[ \t]|$)|(?:[-+*]|\d{1,9}[.)])[ \t]|([-*_])(?:[ \t]*\1){2,}$)")
 SCOPE = r"[a-z][a-z0-9_-]*"
 MARKER = re.compile(r"<!-- docs:(begin|end):([a-zA-Z0-9_-]+) -->")
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
@@ -135,31 +128,29 @@ def generation_markers(text):
                     yield number, match[1], match[2]
 
 
+def table_columns(line):
+    unescaped = re.sub(r"\\.", "x", line)
+    return unescaped.removeprefix("|").removesuffix("|").count("|") + 1
+
+
 def result_tables(lines):
-    """Fingerprint complete metric tables so adding rows changes the allowance key."""
+    """Fingerprint every table, including empty bodies and rows with omitted cells."""
     table = []
     previous = (0, "")
     for number, line in lines + [(0, "")]:
+        line = line.strip()
         if table:
-            if "|" in line:
-                table.append(line.strip())
+            if not TABLE_END.match(line):
+                table.append(line)
                 continue
-            if len(table) > 2 and has_results(table[0], table[2:]):
-                fingerprint = sha256("\n".join(table).encode("utf-8")).hexdigest()
-                yield start, fingerprint
+            fingerprint = sha256("\n".join(table).encode("utf-8")).hexdigest()
+            yield start, fingerprint
             table = []
-        if "|" in previous[1] and TABLE_RULE.fullmatch(line.strip()):
-            start, header = previous
-            table = [header.strip(), line.strip()]
+        start, header = previous
+        if (not TABLE_END.match(header) and ("|" in header or "|" in line)
+                and TABLE_RULE.fullmatch(line) and table_columns(header) == table_columns(line)):
+            table = [header, line]
         previous = number, line
-
-
-def has_results(header, rows):
-    if RESULT_METRIC.search(header) or any(RESULT_VALUE.search(row) for row in rows):
-        return True
-    return bool(RESULT_CONTEXT.search(header)) and any(
-        sum(bool(NUMERIC_CELL.fullmatch(cell)) for cell in row.split("|")) >= 2 for row in rows
-    )
 
 
 def slug(heading):
@@ -305,7 +296,7 @@ def inspect_markdown(root, baseline, owners):
                                                     or benchmark and PACKAGE_VERSION.match(title)))
                 ):
                     journals.append((line, title))
-            if benchmark:
+            if benchmark or FOLIO_MEASUREMENT_DOC.fullmatch(path):
                 outside = [(line, "" if begin <= line <= end else content)
                            for line, content in prose(text)]
                 tables = result_tables(outside)
