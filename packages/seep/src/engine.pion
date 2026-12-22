@@ -44,6 +44,8 @@ pub enum SeepEvent {
   LocalDelta(dstate_sync::DeltaBatch)
   BlindDelta(dstate_sync::DeltaBatch)
   DurableAck(Int, Bool)
+  ///| The host discarded an obsolete PersistRoster token before writing it.
+  RejectStaleRoster(Int)
   ChunkRead(Int, Bytes)
   RosterChanged(SignedRoster, EpochKeys)
   Timer
@@ -82,6 +84,8 @@ struct PeerConnection {
   ///| `HistoricalRosterOnly`: the peer (or this device) is not a current reader, so the
   ///| stream carries only roster paging and never data frames.
   mut control : Bool
+  ///| Roster tip from OfferProof on a control stream, which never receives a StateOffer.
+  mut peer_roster_tip : Option[Bytes]
   mut served_roster_ops : Int
   mut served_roster_bytes : Int
   mut offer : Option[StateOffer]
@@ -327,7 +331,9 @@ fn SeepEngine::install_roster(
     self.keys_ready = ready
   }
   self.summary_cache = None
-  for id in self.connections.keys() { self.drop_stream(id, effects) }
+  // All streams are closing, so none should receive a new offer under this roster.
+  for id in self.connections.keys() { let _ = self.remove_stream(id, effects) }
+  let _ = self.refresh_swarm()
 }
 
 fn SeepEngine::can_authenticate(self : SeepEngine) -> Bool {
@@ -360,8 +366,9 @@ fn SeepEngine::open_stream(
   }
   let conn = PeerConnection::{
     id, tls, expected, decoder: FrameDecoder::new(),
-    fingerprint: None, bound: false, opening: true, roster_pull: None, last_pulled: None, control: false, served_roster_ops: 0,
-    served_roster_bytes: 0, offer: None, last_sent_offer: None, attempted_delta: None, outgoing_delta: None, last_followup: None,
+    fingerprint: None, bound: false, opening: true, roster_pull: None, last_pulled: None,
+    control: false, peer_roster_tip: None, served_roster_ops: 0, served_roster_bytes: 0,
+    offer: None, last_sent_offer: None, attempted_delta: None, outgoing_delta: None, last_followup: None,
     last_activity: self.time, opened: self.time, fallback: false,
   }
   self.connections.set(id, conn)
@@ -411,7 +418,8 @@ fn SeepEngine::authenticate_stream(
   effects : Array[SeepEffect],
 ) -> Result[Unit, SeepError] {
   let fp = handshake_fp(info)?
-  guard self.roster.history_card(fp).is_some() && fp != self.identity.card.fingerprint else {
+  if fp == self.identity.card.fingerprint { return Err(SeepError::SelfIdentity) }
+  guard self.roster.history_card(fp).is_some() else {
     return Err(SeepError::Authentication)
   }
   conn.fingerprint = Some(fp)
@@ -471,6 +479,7 @@ fn SeepEngine::bind_stream(
   if conn.control || epoch != self.epoch_id {
     conn.control = true
     if !self.select_stream(conn, fp, effects) { return Ok(()) }
+    conn.peer_roster_tip = Some(owned(tip))
     if conn.tls is Client(_) { self.send_stream_proof(conn, effects)? }
     return self.request_roster(conn, tip, effects)
   }
@@ -518,11 +527,15 @@ fn SeepEngine::send(self : SeepEngine, conn : PeerConnection, message : WireMess
   Ok(())
 }
 
-fn SeepEngine::drop_stream(self : SeepEngine, id : Int, effects : Array[SeepEffect]) -> Unit {
-  guard self.connections.get(id) is Some(conn) else { return }
+fn SeepEngine::remove_stream(self : SeepEngine, id : Int, effects : Array[SeepEffect]) -> Bool {
+  guard self.connections.get(id) is Some(conn) else { return false }
+  let mut removed_winner = false
   if conn.fingerprint is Some(peer) {
     let key = base64::hex_encode(peer)
-    if self.winners.get(key) == Some(id) { self.winners.remove(key) }
+    if self.winners.get(key) == Some(id) {
+      self.winners.remove(key)
+      removed_winner = true
+    }
   }
   self.discard_queued(id)
   self.connections.remove(id)
@@ -538,8 +551,14 @@ fn SeepEngine::drop_stream(self : SeepEngine, id : Int, effects : Array[SeepEffe
   for token in self.reads.keys() {
     if self.reads.get(token) is Some(job) && job.conn == id { self.reads.remove(token) }
   }
-  let _ = self.refresh_swarm()
   effects.push(SeepEffect::Close(id))
+  removed_winner
+}
+
+fn SeepEngine::drop_stream(self : SeepEngine, id : Int, effects : Array[SeepEffect]) -> Unit {
+  if self.remove_stream(id, effects) && (self.refresh_swarm() || self.has_active_striped_seed_target()) {
+    self.broadcast(effects)
+  }
 }
 
 fn deadline_after(now : Int64, interval : Int64) -> Int64 {
@@ -574,19 +593,23 @@ pub fn SeepEngine::next_deadline_ms(self : SeepEngine) -> Option[Int64] {
   nearest
 }
 
-fn SeepEngine::tick(self : SeepEngine, effects : Array[SeepEffect]) -> Unit {
+fn SeepEngine::tick(self : SeepEngine, effects : Array[SeepEffect]) -> Bool {
+  let mut removed_winner = false
   for id in self.connections.keys() {
     if self.connections.get(id) is Some(conn) {
       if conn.fingerprint.is_some() {
-        if self.time - conn.last_activity >= sync_idle_ms { self.drop_stream(id, effects) }
+        if self.time - conn.last_activity >= sync_idle_ms {
+          removed_winner = self.remove_stream(id, effects) || removed_winner
+        }
       } else if self.time - conn.opened >= candidate_timeout_ms {
-        self.drop_stream(id, effects)
+        let _ = self.remove_stream(id, effects)
       } else if conn.expected is Some(peer) && !conn.fallback && self.time - conn.opened >= fallback_delay_ms {
         conn.fallback = true
         effects.push(SeepEffect::FallbackDial(owned(peer)))
       }
     }
   }
+  removed_winner
 }
 
 pub fn SeepEngine::step(self : SeepEngine, event : SeepEvent, now_ms : Int64) -> Array[SeepEffect] {
@@ -645,6 +668,7 @@ fn SeepEngine::handle(self : SeepEngine, event : SeepEvent, effects : Array[Seep
       self.enqueue(StagedWork::Blind(batch))?
     }
     DurableAck(token, success) => self.durable_ack(token, success, effects)?
+    RejectStaleRoster(token) => self.reject_stale_roster(token)?
     ChunkRead(token, bytes) => self.chunk_read(token, bytes, effects)?
     RosterChanged(roster, keys) => {
       if keys.read.length() != 32 || roster.domain.id != self.domain.id || roster.group != self.roster.group ||
@@ -658,8 +682,9 @@ fn SeepEngine::handle(self : SeepEngine, event : SeepEvent, effects : Array[Seep
     Timer => {
       // An overdue offer can refresh the stream before its idle timeout.
       if self.offer_deadline is Some(offer) && self.time >= offer.due { self.broadcast(effects) }
-      self.tick(effects)
-      if self.refresh_swarm() { self.broadcast(effects) }
+      let removed_winner = self.tick(effects)
+      // Remove every expired stream before a new offer can refresh activity.
+      if self.refresh_swarm() || removed_winner && self.has_active_striped_seed_target() { self.broadcast(effects) }
     }
   }
   Ok(())
@@ -682,4 +707,54 @@ pub fn SeepEngine::epoch_keys(self : SeepEngine) -> EpochKeys {
 pub fn SeepEngine::is_synchronized(self : SeepEngine, stream : Int) -> Bool {
   self.connections.get(stream) is Some(conn) && conn.bound && conn.offer is Some(offer) &&
   offer.epoch_id == self.epoch_id && offer.roster_tip == self.roster.tip() && self.matches_offer(offer)
+}
+
+///| Whether the engine has active protocol or durability work, including chunks
+///| a connected peer still needs. The host tracks transport writes it owns.
+pub fn SeepEngine::has_pending_work(self : SeepEngine) -> Bool {
+  if self.fence.is_some() || self.queued.length() > 0 || self.leases.length() > 0 ||
+  self.reads.length() > 0 || self.offer_deadline.is_some() {
+    return true
+  }
+  for id in self.connections.keys() {
+    if self.connections.get(id) is Some(conn) {
+      let waiting_for_offer = if conn.control { conn.peer_roster_tip.is_none() } else { conn.offer.is_none() }
+      if waiting_for_offer || conn.roster_pull.is_some() || conn.outgoing_delta.is_some() || self.conn_needs_our_chunks(conn) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///| Whether a registered blob needs local chunks or has a pending swarm retry.
+pub fn SeepEngine::has_missing_chunks(self : SeepEngine) -> Bool {
+  for key in self.blobs.keys() {
+    if self.blobs.get(key) is Some(blob) && (blob.retry_at.is_some() || !blob.is_complete()) { return true }
+  }
+  false
+}
+
+///| A roster-only stream has advertised the local tip during binding and has no
+///| roster pull in progress. A removed peer can retain a different history tip.
+pub fn SeepEngine::is_control_synchronized(self : SeepEngine, stream : Int) -> Bool {
+  self.connections.get(stream) is Some(conn) && conn.control &&
+  conn.peer_roster_tip is Some(tip) && tip == self.roster.tip() && conn.roster_pull.is_none()
+}
+
+///| Whether this synchronized stream has drained its protocol work and the
+///| engine has drained local durability. The host checks its own write queue.
+pub fn SeepEngine::is_stream_quiescent(self : SeepEngine, stream : Int) -> Bool {
+  guard self.fence.is_none() && self.queued.length() == 0 && self.connections.get(stream) is Some(conn) &&
+  conn.roster_pull.is_none() && conn.outgoing_delta.is_none() &&
+  (conn.control || self.offer_deadline.is_none()) && (self.is_synchronized(stream) || self.is_control_synchronized(stream)) && !self.conn_needs_our_chunks(conn) else {
+    return false
+  }
+  for token in self.leases.keys() {
+    if self.leases.get(token) is Some(lease) && lease.conn == stream { return false }
+  }
+  for token in self.reads.keys() {
+    if self.reads.get(token) is Some(read) && read.conn == stream { return false }
+  }
+  true
 }

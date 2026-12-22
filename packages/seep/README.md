@@ -35,7 +35,9 @@ measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95 for 32 B to
   `<= 16 KiB`), rather than RFC 6455 continuation fragments.
 - **Dial and listen** — supply a connected stream and unique stream ID. A direct
   client starts with a TLS ClientHello. Candidate streams authenticate inside TLS
-  before the engine selects a winner. Relay success only establishes a byte pipe.
+  before the engine selects a winner. A peer presenting the local identity is
+  closed before `Authenticated` and reports `SeepError::SelfIdentity`. Relay
+  success only establishes a byte pipe.
 - **Clock** — call `step(event, now_ms)` on readiness or when the deadline expires.
   An empty `next_deadline_ms()` lets the host wait indefinitely.
 - **Randomness** — supply fresh CSPRNG output for identity creation (a 32-byte
@@ -49,6 +51,8 @@ measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95 for 32 B to
   control stream. After persisting the matching KeyShare and checkpoint, it
   can synchronize data on the next connection. Seal writable cloud credentials
   with `BlindKeys::seal_write_credential`, which uses `EpochKeys::rw_secret`.
+  `SignedRoster::confirms_epoch_keys` checks `K_read` for the specified current or
+  retained epoch. Current tenure and write authority require separate checks.
 - **Blob and object storage** — supply the verified manifest, durable chunk bits,
   and reads requested by the engine. Carry out `BlindEffect` operations through
   the four-method `BlindStore` interface.
@@ -64,7 +68,24 @@ measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95 for 32 B to
   acknowledge the matching token with `DurableAck` only after the update is
   durable, otherwise the single durability fence never advances. At most one
   write is outstanding; until the positive ACK, the engine keeps the preceding
-  state and chunk bits in its offers.
+  state and chunk bits in its offers. For `PersistRoster` alone, use
+  `RejectStaleRoster(token)` when the host discards an obsolete candidate before
+  writing it. This clears the fence and lets queued persistence advance without
+  changing the installed roster, keys or streams. Report storage failures with
+  `DurableAck(token, false)`.
+
+For idle decisions, `has_pending_work()` reports queued or active protocol and
+durability work, including chunks a connected peer still needs. Use
+`has_missing_chunks()` to check for locally missing registered chunks or a
+scheduled swarm retry and decide when to reconnect independently.
+`is_control_synchronized(stream)` checks that the peer's roster tip recorded at
+binding matches the local tip and there is no outstanding roster pull. A removed
+member can keep a different tip after receiving only its permitted history.
+`is_stream_quiescent(stream)` checks that the stream is synchronized and its known
+protocol work and local durability have drained. A quiescent stream can still
+have a peer with missing blobs while blob offers are in flight, so the host also
+checks `has_missing_chunks()`, its transport write queue, and its reconnect
+policy before closing the stream.
 
 Initial and later connections use full mutual Ed25519 raw-public-key TLS 1.3
 with `X25519MLKEM768`; there is no session resumption or external PSK (a full
