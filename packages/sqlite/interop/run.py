@@ -33,15 +33,18 @@ def check_unix_excl(oracle, exe, directory):
                 print(f"unix-excl {phase}, C {sql}: {probe.stderr.strip()}", flush=True)
             holder.stdin.write("close\n")
             holder.stdin.flush()
-        out, err = holder.communicate(timeout=10)
+        assert select.select([holder.stdout], [], [], 10)[0], "holder did not close both connections"
+        assert holder.stdout.readline().strip() == "both closed"
+        output = run(*commands, stdin="SELECT n FROM t ORDER BY n; INSERT INTO t VALUES(4); PRAGMA integrity_check;")
+        assert output == "1\n2\n3\nok\n", output
+        out, err = holder.communicate(input="reopen\n", timeout=10)
         assert holder.returncode == 0, (out, err)
+        assert out == "1\n2\n3\n4\nok\n", (out, err)
     finally:
         if holder.poll() is None:
             holder.kill()
             holder.wait()
-    output = run(*commands, stdin="SELECT n FROM t ORDER BY n; INSERT INTO t VALUES(4); PRAGMA integrity_check;")
-    assert output == "1\n2\n3\nok\n", output
-    print(f"unix-excl after last close: C read {output.splitlines()[:3]}, write succeeded, integrity_check=ok", flush=True)
+    print("unix-excl reopened in the same process after C committed: rows 1 through 4, integrity_check=ok", flush=True)
 
 
 def check_wal_peer_same_page_update(oracle, exe, directory):

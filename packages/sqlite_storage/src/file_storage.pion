@@ -54,6 +54,8 @@ struct InodeLock {
   // unix-excl pins the POSIX write lock on SHARED_FIRST..SHARED_SIZE
   // until the last connection referencing this inode closes.
   mut process_lock_fd : Option[fs::File]
+  mut process_generation : Int64
+  mut process_version : Option[(String, FileVersion)]
   mut backfill : Option[WalBackfill]
   // On POSIX, closing any fd for an inode drops all fcntl locks for the
   // process on that inode; on Windows, closing the lock-owning handle drops
@@ -86,7 +88,8 @@ fn InodeLock::new() -> InodeLock {
   InodeLock::{
     n_open: 0, n_shared: 0, reserved_owner: 0L, pending_owner: 0L, exclusive_owner: 0L,
     os_level: 0, os_has_pending: false, os_has_reserved: false, os_shared_mode: 0,
-    os_lock_fd: None, process_lock_fd: None, backfill: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
+    os_lock_fd: None, process_lock_fd: None, process_generation: 0L, process_version: None,
+    backfill: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
     wal_shm_users: 0, wal_shm_exclusive: false, wal_guard_fd: None,
     os_open_lock: false, os_open_fd: None, last_shm_hdr: None, last_shm_gen: 0L,
   }
@@ -94,10 +97,27 @@ fn InodeLock::new() -> InodeLock {
 
 struct LockRegistry {
   mut next_id : Int64
+  mut next_version : Int64
   inodes : Map[String, InodeLock]
 }
 
-let LOCK_REGISTRY : Mutex[LockRegistry] = Mutex::new(LockRegistry::{ next_id: 1L, inodes: Map::new() })
+let LOCK_REGISTRY : Mutex[LockRegistry] = Mutex::new(LockRegistry::{ next_id: 1L, next_version: 1L, inodes: Map::new() })
+
+fn LockRegistry::invalidate_process_version(self : LockRegistry, inode : InodeLock) -> Unit {
+  inode.process_version = None
+  inode.process_generation = self.next_version
+  self.next_version = self.next_version + 1L
+}
+
+// The caller's main-file write view excludes version sampling until the write
+// finishes. Invalidate before I/O so short writes and failed truncates are covered.
+fn FileStorage::invalidate_process_version(self : FileStorage) -> Unit {
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(self.inode_key) is Some(inode) && inode.process_lock_fd is Some(_) {
+      reg.invalidate_process_version(inode)
+    }
+  })
+}
 
 fn inode_key_for_readfile(rf : ReadFile, path : String) -> String {
   if !fs::is_windows() && (rf.dev != 0L || rf.ino != 0L) {
@@ -172,6 +192,7 @@ fn safe_close_main_fd(world : World, key : String, file : fs::File, writable : B
       Some(inode) => {
         if decrement_open && inode.n_open > 0 { inode.n_open = inode.n_open - 1 }
         if inode.n_open == 0 && inode.process_lock_fd is Some(fd) {
+          inode.process_version = None
           close_result = fs::unlock_range(world, fd, SHARED_FIRST, SHARED_SIZE)
           inode.process_lock_fd = None
           inode.os_level = 0
@@ -674,6 +695,7 @@ fn record_shm_header(inode : InodeLock, hdr : Option[ShmHeader]) -> Unit {
       None => false
     }
     if !same {
+      inode.process_version = None
       inode.last_shm_hdr = Some(h)
       inode.last_shm_gen = inode.last_shm_gen + 1L
     }
@@ -894,12 +916,13 @@ pub fn FileStorage::unlock_wal_readers(self : FileStorage) -> Result[Unit, Stora
   Ok(())
 }
 
-fn FileStorage::lock_process_exclusive(self : FileStorage, inode : InodeLock) -> Result[Bool, StorageError] {
+fn FileStorage::lock_process_exclusive(self : FileStorage, reg : LockRegistry, inode : InodeLock) -> Result[Bool, StorageError] {
   if inode.process_lock_fd is Some(_) { return Ok(true) }
   if inode.reserved_owner != 0L || inode.wal_shm_users != 0 { return Ok(false) }
   let fd = self.main.file
   if !file_io(fs::try_lock_range(self.world, fd, SHARED_FIRST, SHARED_SIZE))? { return Ok(false) }
   inode.process_lock_fd = Some(fd)
+  reg.invalidate_process_version(inode)
   inode.os_level = 4
   inode.os_shared_mode = 2
   Ok(true)
@@ -918,6 +941,7 @@ pub fn FileStorage::record_wal_backfill(self : FileStorage, wal : WalWriter) -> 
   LOCK_REGISTRY.with_lock(fn(reg) {
     if reg.inodes.get(self.inode_key) is Some(inode) && inode.process_lock_fd is Some(_) {
       inode.backfill = wal.backfill_position()
+      inode.process_version = None
     }
   })
 }
@@ -934,7 +958,7 @@ pub fn FileStorage::try_lock_main(self : FileStorage, exclusive : Bool) -> Resul
         result = Ok(false)
         return
       }
-      let lock = if self.unix_excl && self.writable { self.lock_process_exclusive(inode) }
+      let lock = if self.unix_excl && self.writable { self.lock_process_exclusive(reg, inode) }
       else { os_acquire_shared(self.world, self.main.file, inode) }
       match lock {
         Ok(true) => {
@@ -1075,13 +1099,22 @@ pub val struct FileVersion {
   wal_salt : Int64
   shm_gen : Int64
   shm_hdr : Option[ShmHeader]
+  process_generation : Option[Int64]
 }
 
 pub fn FileVersion::wal_len(self : FileVersion) -> Int64 {
   self.wal_len
 }
 
+/// Whether the physical version is backed by the process-exclusive write generation.
+pub fn FileVersion::is_process_local(self : FileVersion) -> Bool {
+  self.process_generation is Some(_)
+}
+
 pub fn FileVersion::matches(self : FileVersion, other : FileVersion) -> Bool {
+  if self.process_generation is Some(current) && other.process_generation is Some(prior) && current != prior {
+    return false
+  }
   self.main_len == other.main_len &&
   self.main_mtime_ms == other.main_mtime_ms &&
   self.main_mtime_nsec == other.main_mtime_nsec &&
@@ -1099,12 +1132,46 @@ pub fn FileVersion::matches(self : FileVersion, other : FileVersion) -> Bool {
 /// obtain the current physical version.
 pub fn FileVersion::matches_snapshot(self : FileVersion, prior : FileVersion, pager : Pager) -> Result[Bool, StorageError] {
   if !self.matches(prior) { return Ok(false) }
+  if self.is_process_local() && prior.is_process_local() { return Ok(true) }
   Ok(!pager.wal_has_new_commit(self.wal_len)?)
 }
 
 /// Call while holding a main-file lock, so a version and the pages it
 /// describes are observed from the same committed image.
 pub fn FileStorage::version(self : FileStorage) -> Result[FileVersion, StorageError] {
+  let mut process_version : Option[Result[FileVersion, StorageError]] = None
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(self.inode_key) is Some(inode) && inode.process_lock_fd is Some(_) {
+      process_version = Some(self.version_under_process_lock(inode))
+    }
+  })
+  if process_version is Some(result) { return result }
+
+  let sampled = self.sample_version()?
+  let mut version = sampled
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    let inode = get_or_create_inode(reg, self.inode_key)
+    version = record_version_shm(inode, sampled)
+  })
+  Ok(version)
+}
+
+// Called with LOCK_REGISTRY held. Hard-link aliases can share a main inode
+// while resolving different WAL paths.
+fn FileStorage::version_under_process_lock(self : FileStorage, inode : InodeLock) -> Result[FileVersion, StorageError] {
+  if inode.process_version is Some((wal_path, version)) && wal_path == self.wal_path { return Ok(version) }
+  let sampled = self.sample_version()?
+  let version = FileVersion::{ ..record_version_shm(inode, sampled), process_generation: Some(inode.process_generation) }
+  inode.process_version = Some((self.wal_path, version))
+  Ok(version)
+}
+
+fn record_version_shm(inode : InodeLock, version : FileVersion) -> FileVersion {
+  record_shm_header(inode, version.shm_hdr)
+  FileVersion::{ ..version, shm_gen: inode.last_shm_gen, shm_hdr: inode.last_shm_hdr }
+}
+
+fn FileStorage::sample_version(self : FileStorage) -> Result[FileVersion, StorageError] {
   let main_meta = file_io(fs::file_metadata(self.world, self.main.file))?
   let main_len = main_meta.size
   let wal = current_wal(self)?
@@ -1132,17 +1199,6 @@ pub fn FileStorage::version(self : FileStorage) -> Result[FileVersion, StorageEr
   // Guard entry samples DMS and records its header before any stale sidecar
   // is removed. C cannot change the index while the guard remains in force.
   let on_disk_shm = if self.wal_shm_acquired { None } else { read_shm_header_path(self) }
-  let mut shm_gen = 0L
-  let mut shm_hdr : Option[ShmHeader] = None
-  LOCK_REGISTRY.with_lock(fn(reg) {
-    let inode = get_or_create_inode(reg, self.inode_key)
-    record_shm_header(inode, on_disk_shm)
-    shm_gen = inode.last_shm_gen
-    shm_hdr = match on_disk_shm {
-      Some(h) => Some(h)
-      None => inode.last_shm_hdr
-    }
-  })
   Ok(FileVersion::{
     main_len,
     main_mtime_ms: main_meta.mtime_ms,
@@ -1153,8 +1209,9 @@ pub fn FileStorage::version(self : FileStorage) -> Result[FileVersion, StorageEr
     version_valid_for,
     wal_len,
     wal_salt,
-    shm_gen,
-    shm_hdr,
+    shm_gen: 0L,
+    shm_hdr: on_disk_shm,
+    process_generation: None,
   })
 }
 
@@ -1265,6 +1322,7 @@ pub fn FileStorage::try_claim_last_open(self : FileStorage) -> Result[Bool, Stor
 pub fn FileStorage::remove_wal_sidecars(self : FileStorage) -> Result[Unit, StorageError] {
   if !self.writable { return Err(Io("SQLite file was opened read-only")) }
   if self.wal_claimed { return Err(Io("SQLite storage is busy")) }
+  self.invalidate_process_version()
   self.wal_header = None
   if self.wal_writer is Some(file) {
     self.wal_writer = None
@@ -1475,12 +1533,14 @@ impl WritableStorage for FileStorage {
 
   fn write_at(self : FileStorage, offset : Int64, data : Bytes) -> Result[Unit, StorageError] {
     if !self.writable { return Err(Io("SQLite file was opened read-only")) }
+    self.invalidate_process_version()
     if self.main_prefix is Some(prefix) && offset < prefix.length().to_int64() { self.main_prefix = None }
     write_file_at(self, self.main.file, offset, data)
   }
 
   fn truncate(self : FileStorage, length : Int64) -> Result[Unit, StorageError] {
     if !self.writable { return Err(Io("SQLite file was opened read-only")) }
+    self.invalidate_process_version()
     if self.main_prefix is Some(prefix) && length < prefix.length().to_int64() { self.main_prefix = None }
     file_io(fs::set_len(self.world, self.main.file, length))
   }
@@ -1644,6 +1704,7 @@ impl WalStorage for FileStorage {
   }
 
   fn wal_write(self : FileStorage, offset : Int64, data : Bytes) -> Result[Unit, StorageError] {
+    self.invalidate_process_version()
     if offset < 32L { self.wal_header = None }
     write_file_at(self, writable_wal(self)?, offset, data)?
     self.io_counter.complete_wal_write(offset, data)
@@ -1651,6 +1712,7 @@ impl WalStorage for FileStorage {
   }
 
   fn wal_truncate(self : FileStorage, length : Int64) -> Result[Unit, StorageError] {
+    self.invalidate_process_version()
     if length < 32L { self.wal_header = None }
     let file = writable_wal(self)?
     file_io(fs::set_len(self.world, file, length))
