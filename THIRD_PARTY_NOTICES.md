@@ -555,3 +555,8 @@ granted, provided that this notice is preserved.
 - **CC0-1.0** ([Creative Commons Zero v1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/legalcode)): `Triangle.gltf`, `TriangleWithoutIndices.gltf`, `SimpleSkin.gltf`, `AnimatedTriangle.gltf`, `SimpleMorph.gltf`, `Cameras.gltf`.
 - **CC-BY-4.0** ([Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/legalcode)): `Box.glb` and `BoxInterleaved.glb` (© 2017 Cesium), `SimpleSparseAccessor.gltf` (© 2017 Marco Hutter), `UnlitTest.glb` (© 2019 Analytical Graphics, Inc., model by Ed Mackey).
 - These files are test data only and are not compiled into the library (`packages/gltf/src/`).
+
+### Unicode 17 and Test262 (`packages/ecma_string/`)
+
+- **Unicode data**. Lossless XZ snapshots of `UnicodeData.txt`, `SpecialCasing.txt` and `DerivedCoreProperties.txt` from the [Unicode 17.0.0 UCD](https://www.unicode.org/Public/17.0.0/ucd/) generate the lowercase and casing property tables. Copyright © 1991–2026 Unicode, Inc. [Unicode License v3 (Unicode-3.0)](LICENSES/Unicode-3.0.txt).
+- **Test vectors**. `src/test262_test.pion` adapts string inputs and results from [Test262](https://github.com/tc39/test262/tree/3bdf15a6e251c469fea90cc613486b84272785a7/test/built-ins/String/prototype). Copyright © 2009 the Sputnik authors, 2012 Ecma International, 2015–2016 André Bargull, 2016 Mathias Bynens and 2017 Valerie Young. [BSD-3-Clause](packages/ecma_string/tools/LICENSE-Test262.txt).

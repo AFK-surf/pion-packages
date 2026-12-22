@@ -67,6 +67,8 @@ pionc add strs --registry https://github.com/AFK-surf/pion-packages.git
 | `scalar_slice(s, from, to)` | Rust `chars().skip(from).take(to - from)` | Scalar indices, clamped |
 | `byte_slice(s, from, to)` | Rust `s.get(from..to)` without the `None` | Byte offsets, clamped, aligned down to scalar boundaries |
 | `floor_char_boundary(s, i)`, `is_char_boundary(s, i)` | Rust `floor_char_boundary` / `is_char_boundary` | |
+| `floor_utf8_bytes_end(b, start, max_end)` | — | Greatest end offset at or below the clamped limit that avoids splitting a UTF-8 scalar. If none is available in the bounded range, returns the clamped start |
+| `truncate_utf8(s, max_bytes)` | — | Longest prefix within the byte budget, rounded down to a scalar boundary. Returns the original string if it fits |
 | `decode_scalar(s, i) -> (Char, Int)`, `is_valid_utf8(s)`, `from_scalars(cs)` | Go `utf8.DecodeRuneInString` / `utf8.ValidString`; Rust `String::from_iter` | |
 | `parse_int(s, radix) -> Result[Int, ParseIntError]`, `parse_int64` | Rust `i32::from_str_radix` / `i64::from_str_radix`; Go `strconv.ParseInt` | `radix` 2..=36 uses Rust's rules; `radix == 0` uses Go's prefixes (`0x`/`0o`/`0b`/`0`) and `_` between digits. Errors follow Rust: overflow is reported at the digit that causes it, before any later bad byte (`"2147483648x"` is `PosOverflow`; Go says syntax error). No white space is skipped |
 | `ParseIntError::{Empty, InvalidDigit(byte_offset), PosOverflow, NegOverflow, InvalidRadix}`, `.message()` | Rust `IntErrorKind` | |
