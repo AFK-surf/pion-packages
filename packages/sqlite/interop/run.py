@@ -3,6 +3,7 @@
 import argparse
 import pathlib
 import os
+import resource
 import subprocess
 import tempfile
 import threading
@@ -58,6 +59,121 @@ def check_wal_peer_same_page_update(oracle, exe, directory):
                 assert got == "ok\n1|11\n2|21\n", f"{tag}: lost C update or corrupt: {got!r}"
                 cases += 1
     print(f"WAL peer same-page update after C checkpoint/truncate: {cases}/12 preserved (11, 21) and integrity_check=ok", flush=True)
+
+
+def check_wal_cross_process_idle_close(oracle, exe, directory):
+    """Cross-process Pion idle connections (rw, rw+ro, pure OPEN_READONLY) must prevent peer close() from unlinking -wal."""
+    for scenario, mode, init_sql, after_query, after_exec, expected_after, expected_final, needs_final_rw_close in (
+        (
+            "write-read-idle",
+            "rw",
+            "UPDATE t SET v = 10 WHERE id = 1; SELECT v FROM t WHERE id = 1;",
+            "SELECT v FROM t WHERE id = 1;",
+            "UPDATE t SET v = 12 WHERE id = 1;",
+            "11\n",
+            "ok\n12\n",
+            False,
+        ),
+        (
+            "readonly-query-idle",
+            "rw",
+            "SELECT v FROM t WHERE id = 1;",
+            "SELECT v FROM t WHERE id = 1;",
+            "",
+            "11\n",
+            "ok\n11\n",
+            False,
+        ),
+        (
+            "rw-plus-ro-idle",
+            "rw+ro",
+            "SELECT v FROM t WHERE id = 1;",
+            "SELECT v FROM t WHERE id = 1;",
+            "",
+            "11\n11\n",
+            "ok\n11\n",
+            False,
+        ),
+        (
+            "pure-open-readonly-idle",
+            "ro",
+            "SELECT v FROM t WHERE id = 1;",
+            "SELECT v FROM t WHERE id = 1;",
+            "",
+            "11\n",
+            "ok\n11\n",
+            True,
+        ),
+    ):
+        sub_dir = directory / f"idle-close-{scenario}"
+        sub_dir.mkdir()
+        db = str(sub_dir / "peer.db")
+        ready = directory / f"idle-close-{scenario}.ready"
+        release = directory / f"idle-close-{scenario}.release"
+        run(
+            oracle, "-batch", "-bail", "-noheader", db,
+            stdin="PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);",
+        )
+        holder = subprocess.Popen(
+            [exe, "wal-idle-holder", db, mode, init_sql, after_query, after_exec, str(ready), str(release)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), f"{scenario}: holder did not become ready"
+            # Process B updates and closes while Process A is open and idle.
+            out_b = run(exe, "apply", db, "UPDATE t SET v = 11 WHERE id = 1;")
+            assert out_b == "ok\n", f"{scenario}: writer B failed: {out_b!r}"
+            assert pathlib.Path(db + "-wal").exists(), f"{scenario}: -wal was unlinked while cross-process Pion peer was idle"
+            release.write_text("go\n")
+            out_a, err_a = holder.communicate(timeout=15)
+            assert holder.returncode == 0 and out_a == expected_after, (scenario, holder.returncode, out_a, err_a)
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait()
+        if needs_final_rw_close:
+            # OPEN_READONLY does not unlink -wal on close (matching C SQLite 3.55.0);
+            # a subsequent last writable close() cleans up -wal and -shm.
+            out_c = run(exe, "apply", db, "SELECT v FROM t WHERE id = 1;")
+            assert out_c == "ok\n", f"{scenario}: final rw close failed: {out_c!r}"
+        # After the last writable Pion connection closes, -wal and -shm must be unlinked.
+        assert not pathlib.Path(db + "-wal").exists(), f"{scenario}: -wal remained after last connection closed"
+        assert not pathlib.Path(db + "-shm").exists(), f"{scenario}: -shm remained after last connection closed"
+        assert [p.name for p in sub_dir.iterdir()] == ["peer.db"], f"{scenario}: leftover files: {[p.name for p in sub_dir.iterdir()]}"
+        got = run(
+            oracle, "-readonly", "-batch", "-bail", "-noheader", f"file:{db}?immutable=1",
+            stdin="PRAGMA integrity_check; SELECT v FROM t WHERE id = 1;",
+        )
+        assert got == expected_final, f"{scenario}: C SQLite 3.55.0 readonly check failed: {got!r}"
+        os.remove(db)
+        os.rmdir(sub_dir)
+    print("WAL cross-process idle close: rw, rw+ro, and pure OPEN_READONLY preserved -wal until last close(), then unlinked and rmdir ok", flush=True)
+
+
+def check_fd_reuse_under_nofile_64(oracle, exe, directory):
+    """Resident 1 connection + 128 sequential open/close short connections (WAL/DELETE x rw/ro) must succeed under NOFILE=64."""
+    def limit_nofile():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+
+    cases = 0
+    for jmode in ("WAL", "DELETE"):
+        db = str(directory / f"fd-reuse-{jmode.lower()}.db")
+        run(
+            oracle, "-batch", "-bail", "-noheader", db,
+            stdin=f"PRAGMA journal_mode={jmode}; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 42);",
+        )
+        for resident_mode in ("rw", "ro"):
+            for short_mode in ("rw", "ro"):
+                proc = subprocess.run(
+                    [exe, "fd-reuse-stress", db, resident_mode, short_mode, "128"],
+                    capture_output=True, text=True, check=True, preexec_fn=limit_nofile,
+                )
+                assert proc.stdout == "OK:128\n", (jmode, resident_mode, short_mode, proc.stdout, proc.stderr)
+                cases += 1
+    print(f"FD reuse pool under NOFILE=64: {cases}/8 combinations (WAL/DELETE x rw/ro x 128 sequential open/close) passed", flush=True)
 
 
 def check_wal_three_process_same_jiffy_rounds(oracle, exe, directory):
@@ -350,6 +466,11 @@ def main():
         for mode in ("delete", "truncate", "persist", "wal"):
             db = str(directory / (mode + ".db"))
             run(exe, "create", db, mode)
+            if mode == "wal":
+                assert not pathlib.Path(db + "-wal").exists(), "expected -wal unlinked after WAL close"
+                assert not pathlib.Path(db + "-shm").exists(), "expected -shm unlinked after WAL close"
+                ro_check = run(args.oracle, "-readonly", "-batch", "-bail", "-noheader", db, stdin="PRAGMA integrity_check;")
+                assert ro_check == "ok\n", f"C SQLite 3.55.0 readonly reopen failed: {ro_check!r}"
             c = lambda sql: run(args.oracle, "-batch", "-bail", "-noheader", db, stdin=sql)
             before = c(
                 "PRAGMA integrity_check; PRAGMA user_version; "
@@ -383,6 +504,8 @@ def main():
         check_virtual_schema(args.oracle, exe, directory)
         check_cross_process_locking(args.oracle, exe, directory)
         check_wal_peer_same_page_update(args.oracle, exe, directory)
+        check_wal_cross_process_idle_close(args.oracle, exe, directory)
+        check_fd_reuse_under_nofile_64(args.oracle, exe, directory)
         check_wal_three_process_same_jiffy_rounds(args.oracle, exe, directory)
         # 3-process cross-engine WAL TRUNCATE visibility:
         # Pion A reads t (v=10) -> Pion B updates t,u=11 with wal_autocheckpoint=0 (leaves WAL uncheckpointed)

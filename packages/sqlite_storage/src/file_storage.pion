@@ -9,6 +9,12 @@ let RESERVED_BYTE : Int64 = 0x40000001L
 let SHARED_FIRST : Int64 = 0x40000002L
 let SHARED_SIZE : Int64 = 510L
 
+// Cross-process open-connection liveness byte (past SQLite's 0x40000000..0x400001FF
+// range so C SQLite 3.55.0 never contends on it). Each open Pion connection holds
+// SHARED via InodeLock; only the last in-process connection attempts non-blocking
+// EXCLUSIVE upgrade on close() before unlinking -wal/-shm.
+let PION_OPEN_BYTE : Int64 = 0x40000200L
+
 // SQLite WAL-index (-shm) Dead Man Switch byte (128 = UNIX_SHM_DMS).
 // Pion never holds long-lived locks on -shm; it only probes byte 128 transiently.
 let WAL_SHM_DMS_BYTE : Int64 = 128L
@@ -47,8 +53,10 @@ struct InodeLock {
   mut os_lock_fd : Option[fs::File]
   // On POSIX, closing any fd for an inode drops all fcntl locks for the
   // process on that inode; on Windows, closing the lock-owning handle drops
-  // its LockFileEx locks. Defer closes inside LOCK_REGISTRY until os_level == 0.
-  pending_close : Array[fs::File]
+  // its LockFileEx locks. Pool idle main-file fds by access mode (like SQLite's
+  // unixInodeInfo.pUnused) for reuse until all handles and locks drop to 0.
+  idle_rw_fds : Array[fs::File]
+  idle_ro_fds : Array[fs::File]
   // In-process WAL reader / checkpoint coordination.
   mut n_wal_readers : Int
   mut wal_exclusive_owner : Int64
@@ -60,14 +68,20 @@ struct InodeLock {
   mut wal_shm_users : Int
   mut wal_shm_exclusive : Bool
   mut wal_guard_fd : Option[fs::File]
+  // Cross-process open-connection liveness lock on PION_OPEN_BYTE.
+  // Held SHARED while n_open > 0; upgraded to EXCLUSIVE only when n_open == 1
+  // during close() before unlinking WAL sidecars.
+  mut os_open_lock : Bool
+  mut os_open_fd : Option[fs::File]
 }
 
 fn InodeLock::new() -> InodeLock {
   InodeLock::{
     n_open: 0, n_shared: 0, reserved_owner: 0L, pending_owner: 0L, exclusive_owner: 0L,
     os_level: 0, os_has_pending: false, os_has_reserved: false, os_shared_mode: 0,
-    os_lock_fd: None, pending_close: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
+    os_lock_fd: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
     wal_shm_users: 0, wal_shm_exclusive: false, wal_guard_fd: None,
+    os_open_lock: false, os_open_fd: None,
   }
 }
 
@@ -117,22 +131,45 @@ fn lock_fd_for(inode : InodeLock, fallback : fs::File) -> fs::File {
   }
 }
 
-fn safe_close_main_fd(world : World, key : String, file : fs::File, decrement_open : Bool) -> Result[Unit, ioerr::IoError] {
+fn release_open_lock_if_idle(world : World, inode : InodeLock, fallback : fs::File) -> Unit {
+  if inode.os_open_lock && inode.n_open <= 0 {
+    let ofd = match inode.os_open_fd { Some(f) => f; None => fallback }
+    let _ = fs::unlock_range(world, ofd, PION_OPEN_BYTE, 1L)
+    inode.os_open_lock = false
+    inode.os_open_fd = None
+  }
+}
+
+fn drain_idle_fds(world : World, inode : InodeLock) -> Unit {
+  drain_pending_files(world, inode.idle_rw_fds)
+  drain_pending_files(world, inode.idle_ro_fds)
+}
+
+fn release_wal_guard_fd(world : World, inode : InodeLock) -> Unit {
+  if inode.wal_shm_users <= 0 {
+    if inode.wal_guard_fd is Some(g) {
+      inode.wal_guard_fd = None
+      if inode.os_level > 0 || (inode.os_open_lock && inode.n_open > 0) {
+        inode.idle_rw_fds.push(g)
+      } else {
+        let _ = fs::close(world, g)
+      }
+    }
+  }
+}
+
+fn safe_close_main_fd(world : World, key : String, file : fs::File, writable : Bool, decrement_open : Bool) -> Result[Unit, ioerr::IoError] {
   let mut close_result : Result[Unit, ioerr::IoError] = Ok(())
   LOCK_REGISTRY.with_lock(fn(reg) {
     match reg.inodes.get(key) {
       Some(inode) => {
         if decrement_open && inode.n_open > 0 { inode.n_open = inode.n_open - 1 }
-        if inode.os_level > 0 {
-          inode.pending_close.push(file)
+        if inode.os_level > 0 || (inode.os_open_lock && inode.n_open > 0) {
+          if writable { inode.idle_rw_fds.push(file) } else { inode.idle_ro_fds.push(file) }
         } else {
-          if inode.wal_shm_users <= 0 {
-            if inode.wal_guard_fd is Some(g) {
-              inode.wal_guard_fd = None
-              let _ = fs::close(world, g)
-            }
-          }
-          drain_pending_files(world, inode.pending_close)
+          release_open_lock_if_idle(world, inode, file)
+          release_wal_guard_fd(world, inode)
+          drain_idle_fds(world, inode)
           close_result = fs::close(world, file)
           if inode.n_open <= 0 && inode.wal_shm_users <= 0 {
             let _ = reg.inodes.remove(key)
@@ -293,13 +330,11 @@ fn os_downgrade(world : World, fd : fs::File, inode : InodeLock, target : Int) -
     inode.os_has_reserved = false
     inode.os_level = 0
     inode.os_lock_fd = None
-    if inode.wal_shm_users == 0 {
-      if inode.wal_guard_fd is Some(g) {
-        inode.wal_guard_fd = None
-        let _ = fs::close(world, g)
-      }
+    release_open_lock_if_idle(world, inode, lfd)
+    release_wal_guard_fd(world, inode)
+    if !inode.os_open_lock || inode.n_open <= 0 {
+      drain_idle_fds(world, inode)
     }
-    drain_pending_files(world, inode.pending_close)
     return Ok(())
   }
   if target <= 3 && inode.os_shared_mode == 2 {
@@ -393,11 +428,49 @@ pub fn FileStorage::open(world : World, path : String) -> Result[FileStorage, St
   }
 }
 
+fn open_pooled_main_file(world : World, path : String, writable : Bool, create : Bool) -> Result[(String, ReadFile), StorageError] {
+  if fs::canonicalize(world, path) is Ok(canonical) {
+    if fs::lstat(world, canonical) is Ok(meta) && meta.kind is File && meta.size >= 0L {
+      let key = if !fs::is_windows() && (meta.dev != 0L || meta.ino != 0L) {
+        meta.dev.to_string() + ":" + meta.ino.to_string()
+      } else {
+        canonical
+      }
+      let mut reused : Option[fs::File] = None
+      LOCK_REGISTRY.with_lock(fn(reg) {
+        if reg.inodes.get(key) is Some(inode) {
+          reused = if writable { inode.idle_rw_fds.pop() } else { inode.idle_ro_fds.pop() }
+        }
+      })
+      if reused is Some(file) {
+        match fs::file_metadata(world, file) {
+          Ok(fmeta) if fmeta.kind is File && fmeta.size >= 0L => {
+            return Ok((canonical, ReadFile::{ file, size: fmeta.size, dev: fmeta.dev, ino: fmeta.ino }))
+          }
+          _ => {
+            let _ = safe_close_main_fd(world, key, file, writable, false)
+          }
+        }
+      }
+    }
+  }
+  let options = fs::OpenOptions::{ ..fs::open_options(), write: writable, create }
+  let file = file_io(fs::open(world, path, options))?
+  let main = file_io(checked_file(world, file, path))?
+  let canonical = match file_io(fs::canonicalize(world, path)) {
+    Ok(canonical) => canonical
+    Err(error) => {
+      let _ = safe_close_main_fd(world, inode_key_for_readfile(main, path), main.file, writable, false)
+      return Err(error)
+    }
+  }
+  Ok((canonical, main))
+}
+
 /// Read a stable, externally owned image without running journal recovery.
 pub fn FileStorage::open_read_raw(world : World, path : String) -> Result[FileStorage, StorageError] {
-  let path = file_io(fs::canonicalize(world, path))?
-  let main = file_io(open_file(world, path))?
-  finish_file_open(world, path, main, false)
+  let (canonical, main) = open_pooled_main_file(world, path, false, false)?
+  finish_file_open(world, canonical, main, false)
 }
 
 /// Open or create a writable main file and recover an interrupted transaction.
@@ -415,15 +488,7 @@ pub fn FileStorage::open_writable(world : World, path : String) -> Result[FileSt
 /// Claim the raw file before choosing its codec. Open the writer with the
 /// selected codec before accessing or recovering the database contents.
 pub fn FileStorage::open_writable_raw(world : World, path : String) -> Result[FileStorage, StorageError] {
-  let file = file_io(fs::open(world, path, fs::OpenOptions::{ ..fs::open_options(), write: true, create: true }))?
-  let main = file_io(checked_file(world, file, path))?
-  let canonical = match file_io(fs::canonicalize(world, path)) {
-    Ok(canonical) => canonical
-    Err(error) => {
-      let _ = safe_close_main_fd(world, inode_key_for_readfile(main, path), main.file, false)
-      return Err(error)
-    }
-  }
+  let (canonical, main) = open_pooled_main_file(world, path, true, true)?
   let storage = finish_file_open(world, canonical, main, true)?
   match storage.try_reserve() {
     Ok(true) => ()
@@ -452,16 +517,7 @@ pub fn FileStorage::open_writable_raw(world : World, path : String) -> Result[Fi
 /// Open a connection whose writer reservation and main-file locks are scoped
 /// to transactions and I/O using SQLite's 5-state byte-range locking protocol.
 pub fn FileStorage::open_shared(world : World, path : String, writable : Bool, create : Bool) -> Result[FileStorage, StorageError] {
-  let options = fs::OpenOptions::{ ..fs::open_options(), write: writable, create }
-  let file = file_io(fs::open(world, path, options))?
-  let main = file_io(checked_file(world, file, path))?
-  let canonical = match file_io(fs::canonicalize(world, path)) {
-    Ok(canonical) => canonical
-    Err(error) => {
-      let _ = safe_close_main_fd(world, inode_key_for_readfile(main, path), main.file, false)
-      return Err(error)
-    }
-  }
+  let (canonical, main) = open_pooled_main_file(world, path, writable, create)?
   finish_file_open(world, canonical, main, writable, shared=true)
 }
 
@@ -593,17 +649,25 @@ pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, Storage
       match inode.wal_guard_fd {
         Some(existing) => existing
         None => {
-          match fs::open(self.world, self.main_path, fs::OpenOptions::{ ..fs::open_options(), write: true, create: false }) {
-            Ok(raw) => {
-              match file_io(checked_file(self.world, raw, self.main_path)) {
-                Ok(checked) => {
-                  inode.wal_guard_fd = Some(checked.file)
-                  checked.file
+          match inode.idle_rw_fds.pop() {
+            Some(pooled) => {
+              inode.wal_guard_fd = Some(pooled)
+              pooled
+            }
+            None => {
+              match fs::open(self.world, self.main_path, fs::OpenOptions::{ ..fs::open_options(), write: true, create: false }) {
+                Ok(raw) => {
+                  match file_io(checked_file(self.world, raw, self.main_path)) {
+                    Ok(checked) => {
+                      inode.wal_guard_fd = Some(checked.file)
+                      checked.file
+                    }
+                    Err(err) => { result = Err(err); return }
+                  }
                 }
-                Err(err) => { result = Err(err); return }
+                Err(_) => { result = Ok(false); return }
               }
             }
-            Err(_) => { result = Ok(false); return }
           }
         }
       }
@@ -611,12 +675,7 @@ pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, Storage
     match os_acquire_exclusive(self.world, lock_fd, inode, false) {
       Ok(true) => ()
       other => {
-        if inode.os_level == 0 && inode.wal_shm_users == 0 {
-          if inode.wal_guard_fd is Some(g) {
-            inode.wal_guard_fd = None
-            let _ = fs::close(self.world, g)
-          }
-        }
+        if inode.os_level == 0 { release_wal_guard_fd(self.world, inode) }
         result = other
         return
       }
@@ -633,12 +692,7 @@ pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, Storage
       }
       other => {
         let _ = os_downgrade(self.world, lock_fd, inode, desired_os_level(inode))
-        if inode.os_level == 0 && inode.wal_shm_users == 0 {
-          if inode.wal_guard_fd is Some(g) {
-            inode.wal_guard_fd = None
-            let _ = fs::close(self.world, g)
-          }
-        }
+        if inode.os_level == 0 { release_wal_guard_fd(self.world, inode) }
         result = other
       }
     }
@@ -662,11 +716,11 @@ pub fn FileStorage::unlock_wal_shm(self : FileStorage) -> Result[Unit, StorageEr
       let target = desired_os_level(inode)
       let main_err = os_downgrade(self.world, unlock_fd, inode, target)
       if inode.os_level == 0 {
-        if inode.wal_guard_fd is Some(g) {
-          inode.wal_guard_fd = None
-          let _ = fs::close(self.world, g)
+        release_open_lock_if_idle(self.world, inode, unlock_fd)
+        release_wal_guard_fd(self.world, inode)
+        if !inode.os_open_lock || inode.n_open <= 0 {
+          drain_idle_fds(self.world, inode)
         }
-        drain_pending_files(self.world, inode.pending_close)
       }
       if inode.os_level == 0 && inode.n_open <= 0 {
         let _ = reg.inodes.remove(self.inode_key)
@@ -918,7 +972,7 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
     Ok(file) => Some(file)
     Err(error) => {
       if !ioerr::is_not_found(error) {
-        let _ = safe_close_main_fd(world, key, main.file, false)
+        let _ = safe_close_main_fd(world, key, main.file, writable, false)
         return Err(Io(error.to_string()))
       }
       None
@@ -930,6 +984,12 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
     reg.next_id = reg.next_id + 1L
     let inode = get_or_create_inode(reg, key)
     inode.n_open = inode.n_open + 1
+    if !inode.os_open_lock {
+      if fs::try_lock_range_shared(world, main.file, PION_OPEN_BYTE, 1L) is Ok(true) {
+        inode.os_open_lock = true
+        inode.os_open_fd = Some(main.file)
+      }
+    }
   })
   Ok(FileStorage::{
     world, main, main_path: path, inode_key: key, handle_id, wal, wal_path: path + "-wal",
@@ -942,6 +1002,98 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
 }
 
 pub fn FileStorage::filename(self : FileStorage) -> String { self.main_path }
+
+/// Ensure this process holds the shared cross-process open-connection liveness
+/// lock on PION_OPEN_BYTE (retries via caller's busy_timeout if another process
+/// is mid-unlink in close()).
+pub fn FileStorage::try_acquire_open_lock(self : FileStorage) -> Result[Bool, StorageError] {
+  let mut result : Result[Bool, StorageError] = Ok(true)
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    let inode = get_or_create_inode(reg, self.inode_key)
+    if inode.os_open_lock {
+      result = Ok(true)
+      return
+    }
+    match file_io(fs::try_lock_range_shared(self.world, self.main.file, PION_OPEN_BYTE, 1L)) {
+      Ok(true) => {
+        inode.os_open_lock = true
+        inode.os_open_fd = Some(self.main.file)
+        result = Ok(true)
+      }
+      other => { result = other }
+    }
+  })
+  result
+}
+
+/// True when this handle is the only open FileStorage for this database in the
+/// current process AND no other Pion process holds the cross-process open-connection
+/// liveness lock (atomically upgrades PION_OPEN_BYTE to EXCLUSIVE on success).
+pub fn FileStorage::try_claim_last_open(self : FileStorage) -> Result[Bool, StorageError] {
+  if !self.writable { return Ok(false) }
+  let mut result : Result[Bool, StorageError] = Ok(false)
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    let inode = get_or_create_inode(reg, self.inode_key)
+    if inode.n_open > 1 {
+      result = Ok(false)
+      return
+    }
+    if fs::is_windows() && inode.os_open_lock {
+      let ofd = match inode.os_open_fd { Some(f) => f; None => self.main.file }
+      let _ = fs::unlock_range(self.world, ofd, PION_OPEN_BYTE, 1L)
+      inode.os_open_lock = false
+      inode.os_open_fd = None
+    }
+    match file_io(fs::try_lock_range(self.world, self.main.file, PION_OPEN_BYTE, 1L)) {
+      Ok(true) => {
+        inode.os_open_lock = true
+        inode.os_open_fd = Some(self.main.file)
+        result = Ok(true)
+      }
+      Ok(false) => {
+        if fs::is_windows() {
+          if fs::try_lock_range_shared(self.world, self.main.file, PION_OPEN_BYTE, 1L) is Ok(true) {
+            inode.os_open_lock = true
+            inode.os_open_fd = Some(self.main.file)
+          }
+        }
+        result = Ok(false)
+      }
+      Err(error) => { result = Err(error) }
+    }
+  })
+  result
+}
+
+/// Close any open WAL descriptors and unlink -wal and -shm sidecars.
+/// Caller must hold an exclusive lock on the main database file and ensure no
+/// WalWriter claim or other connection is active.
+pub fn FileStorage::remove_wal_sidecars(self : FileStorage) -> Result[Unit, StorageError] {
+  if !self.writable { return Err(Io("SQLite file was opened read-only")) }
+  if self.wal_claimed { return Err(Io("SQLite storage is busy")) }
+  if self.wal_writer is Some(file) {
+    self.wal_writer = None
+    self.wal_dir_pending = false
+    file_io(fs::close(self.world, file.file))?
+  }
+  if self.wal is Some(file) {
+    self.wal = None
+    file_io(fs::close(self.world, file.file))?
+  }
+  let mut removed = false
+  match fs::remove_file(self.world, self.wal_path) {
+    Ok(_) => { removed = true }
+    Err(error) => if !ioerr::is_not_found(error) { return Err(Io(error.to_string())) }
+  }
+  match fs::remove_file(self.world, self.shm_path) {
+    Ok(_) => { removed = true }
+    Err(error) => if !ioerr::is_not_found(error) { return Err(Io(error.to_string())) }
+  }
+  if removed {
+    sync_sidecar_directory(self, self.wal_path)?
+  }
+  Ok(())
+}
 
 pub fn FileStorage::close(self : FileStorage) -> Result[Unit, StorageError] {
   if self.closed { return Ok(()) }
@@ -957,7 +1109,7 @@ pub fn FileStorage::close(self : FileStorage) -> Result[Unit, StorageError] {
   let wal_shm_unlock = self.unlock_wal_shm()
   let main_unlock = self.unlock_main()
   let res_unlock = self.release_reservation()
-  let main = safe_close_main_fd(self.world, self.inode_key, self.main.file, true)
+  let main = safe_close_main_fd(self.world, self.inode_key, self.main.file, self.writable, true)
   let wal = match self.wal {
     Some(file) => fs::close(self.world, file.file)
     None => Ok(())
