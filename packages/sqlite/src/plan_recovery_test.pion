@@ -1,0 +1,243 @@
+import "sqlite_ext"
+import "sqlite_sql"
+
+test "TVF joins seek CAST and char expression keys" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE items(a TEXT, b INT, c INT, payload TEXT);" +
+    "CREATE INDEX ix ON items(a,b);" +
+    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)" +
+    " INSERT INTO items SELECT 'key',i,0,'row' FROM n;",
+  ))
+  let from = " FROM json_each(?1) AS j "
+  let keys = " ON k.a=substr(j.value,1,instr(j.value,char(1))-1)" +
+  " AND k.b=CAST(substr(j.value,instr(j.value,char(1))+1) AS INTEGER) AND +k.c=0"
+  let joined = "SELECT k.b" + from + "JOIN items AS k" + keys
+  let forced = "SELECT k.b" + from + "CROSS JOIN items AS k INDEXED BY ix" + keys
+  for pair in [(joined, [12L,37L]), (forced, [12L,37L]), (joined + " UNION ALL " + forced, [12L,37L,12L,37L])] {
+    let stmt = must_db(db.prepare(pair.0))
+    must_db(stmt.bind_text(1, "[\"key\\u000112\",\"key\\u000137\",\"other\\u000112\"]"))
+    let values : Array[Int64] = []
+    while must_db(stmt.step()) is Row { values.push(must_db(stmt.column_int64(0))) }
+    let steps = stmt.vm_steps()
+    must_db(stmt.finalize())
+    let detail = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + pair.0).join(" | ")
+    guard values == pair.1 && steps < 160L else { panic("unexpected join rows or steps: " + steps.to_string()) }
+    guard detail.contains("SEARCH k USING INDEX ix (a=? AND b=?)") && !detail.contains("SCAN k") else { panic(detail) }
+  }
+  must_db(db.close())
+}
+
+test "TVF EXISTS uses correlated JSON keys and an IN key" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE items(a TEXT COLLATE NOCASE,b INT,c INT,payload TEXT);" +
+    "CREATE INDEX ix ON items(a,b,c);" +
+    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)" +
+    " INSERT INTO items SELECT 'key',i%2,i,'row' FROM n;",
+  ))
+  let exists_sql = "SELECT j.key FROM json_each(?1) AS j WHERE EXISTS" +
+  " (SELECT 1 FROM items WHERE a=json_extract(j.value,'$[0]') AND b=(j.value->>1) AND c=json_extract(j.value,'$[2]'))"
+  let missing_sql = "SELECT j.key FROM json_each(?1) AS j WHERE NOT EXISTS" +
+  " (SELECT 1 FROM items WHERE a=json_extract(j.value,'$[0]') AND b IN (0,1) AND c=json_extract(j.value,'$[2]'))"
+  for pair in [(exists_sql, [0L,1L]), (missing_sql, [2L])] {
+    let stmt = must_db(db.prepare(pair.0))
+    must_db(stmt.bind_text(1, "[[\"KEY\",0,12],[\"Key\",1,37],[\"key\",0,1001]]"))
+    let values : Array[Int64] = []
+    while must_db(stmt.step()) is Row { values.push(must_db(stmt.column_int64(0))) }
+    let steps = stmt.vm_steps()
+    must_db(stmt.finalize())
+    let detail = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + pair.0).join(" | ")
+    guard detail.contains("SEARCH items USING COVERING INDEX ix (a=? AND b=? AND c=?)") else { panic(detail) }
+    guard values == pair.1 && steps < 180L else { panic("unexpected EXISTS rows or steps: " + steps.to_string()) }
+  }
+  must_db(db.close())
+}
+
+test "Speculative JSON and CAST probes preserve errors and binding" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all("CREATE TABLE items(a INT,value INT); CREATE INDEX ix ON items(a); INSERT INTO items VALUES(1,1),(2,9);"))
+  let outer = " FROM json_each('[\"bad\"]') AS j WHERE EXISTS (SELECT 1 FROM items WHERE "
+  guard db.exec("SELECT 1" + outer + "a=json_extract(j.value,'$'))") is Err(_) else { panic("malformed JSON") }
+  guard db.exec("SELECT 1" + outer + "a=abs(CASE WHEN j.value='bad' THEN -9223372036854775808 ELSE 0 END))") is Err(_) else { panic("overflow") }
+  guard query_int(db, "SELECT count(*)" + outer + "0 AND a=json_extract(j.value,'$'))") == 0L else { panic("unreached JSON probe") }
+  guard query_int(db, "SELECT count(*)" + outer + "a=CAST(value AS INTEGER))") == 1L else { panic("local unqualified value") }
+  guard query_int(db, "SELECT count(*) FROM json_each('[\"bad\"]') AS j WHERE EXISTS" +
+    " (SELECT 1 FROM items AS j WHERE a=CAST(j.value AS INTEGER))") == 1L else { panic("local alias") }
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  let _ = collect_eqp_details(db, "EXPLAIN QUERY PLAN SELECT 1" + outer + "a=tick(j.value))")
+  guard calls[0] == 0 else { panic("EXPLAIN called tick") }
+  let safe_input = "SELECT count(*) FROM json_each('[0]') AS j WHERE EXISTS (SELECT 1 FROM items WHERE "
+  guard query_int(db, safe_input + "tick(j.value) AND a=json_extract(j.value,'$'))") == 0L &&
+  calls[0] == 2 else { panic("JSON probe skipped the preceding predicate") }
+  for function in [("char", 1, "CAST(j.value AS INT)+CAST(char(1) AS INT)"),
+    ("json_extract", 2, "json_extract(j.value,'$')")] {
+    let overrides = [0]
+    must_db(db.register_scalar(ProbeOverride::{ name: function.0, arity: function.1, calls: overrides }))
+    let sql = safe_input + "a=" + function.2 + ")"
+    let detail = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql).join(" | ")
+    guard detail.contains("SCAN items") && overrides[0] == 0 else { panic(detail) }
+    guard query_int(db, sql) == 1L && overrides[0] == 1 else { panic("overridden function did not run as a row filter") }
+  }
+  must_db(db.close())
+}
+
+test "New correlated seek keys keep preceding predicates reachable" {
+  let db = must_db(Db::open_in_memory())
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  for composite in [false, true] {
+    must_db(db.exec_all("CREATE TABLE t(a INT,b INT); INSERT INTO t VALUES(1,1);"))
+    must_db(db.exec(if composite { "CREATE INDEX ix ON t(a,b)" } else { "CREATE INDEX ix ON t(a)" }))
+    let cases = if composite {
+      [
+        ("[0]", "abs(-9223372036854775808)", "CAST(j.value AS INT)", "", true),
+        ("[0]", "abs(-9223372036854775808)", "CAST(j.value AS INT)", " AND b IN (1,2)", true),
+        ("[0,1]", "tick(j.value)", "CAST(j.value AS INT)", "", false),
+        ("[0,1]", "tick(j.value)", "CAST(j.value AS INT)", " AND b IN (1,2)", false),
+        ("[0]", "json_extract('x','$')", "CAST(j.value AS INT)", "", true),
+        ("[0]", "json_extract('x','$')", "CAST(j.value AS INT)", " AND b IN (1,2)", true),
+      ]
+    } else {
+      [
+        ("[0,1]", "abs(-9223372036854775808)", "char(j.value)", "", true),
+        ("[0,1]", "tick(j.value)", "CAST(j.value AS INT)", "", false),
+      ]
+    }
+    for case in cases {
+      let sql = "SELECT j.key FROM json_each('" + case.0 + "') AS j WHERE EXISTS" +
+      " (SELECT 1 FROM t WHERE " + case.1 + " AND a=" + case.2 + case.3 + ")"
+      calls[0] = 0
+      if case.4 {
+        guard db.exec(sql) is Err(_) else { panic("preceding predicate must raise: " + sql) }
+      } else {
+        let stmt = must_db(db.prepare(sql))
+        guard must_db(stmt.step()) is Done && calls[0] == 2 else { panic("tick must visit both outer rows: " + sql) }
+        must_db(stmt.finalize())
+      }
+      calls[0] = 0
+      let detail = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql).join(" | ")
+      guard detail.contains("SCAN t") && calls[0] == 0 else { panic(detail) }
+    }
+    must_db(db.exec("DROP TABLE t"))
+  }
+  must_db(db.close())
+}
+
+struct ProbeOverride {
+  name : String
+  arity : Int
+  calls : Array[Int]
+}
+
+impl sqlite_ext::ScalarFunction for ProbeOverride {
+  fn name(self : Self) -> String { self.name }
+  fn arity(self : Self) -> Int { self.arity }
+  fn deterministic(self : Self) -> Bool { let _ = self; false }
+  fn call(self : Self, _args : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    self.calls[0] = self.calls[0] + 1
+    Ok(sqlite_sql::Value::Integer(1L))
+  }
+  fn call_subtype(self : Self, args : Array[sqlite_ext::JsonArgument]) -> Result[sqlite_ext::JsonResult, sqlite_sql::SqlError] {
+    let values : Array[sqlite_sql::Value] = []
+    for arg in args { values.push(arg.value) }
+    Ok(sqlite_ext::JsonResult::{ value: self.call(values)?, json_subtype: false })
+  }
+}
+
+test "Bound OR ranges seek both branches, handle NULL, and deduplicate" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE items(k TEXT COLLATE NOCASE);" +
+    "CREATE INDEX ix ON items(k);" +
+    "INSERT INTO items VALUES('PFX/A'),('pfx/b'),('pfx/c'),('pfx0'),('other'),(NULL);" +
+    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)" +
+    " INSERT INTO items SELECT 'other' FROM n;",
+  ))
+  let clause = " FROM items WHERE (k >= 'pfx/' AND k < ?1) OR (k >= ?2 AND k < 'pfx0')"
+  let detail = collect_eqp_details(db, "EXPLAIN QUERY PLAN SELECT 1" + clause + " LIMIT 1")
+  let search = "SEARCH items USING COVERING INDEX ix (k>? AND k<?)"
+  guard detail == ["MULTI-INDEX OR","INDEX 1",search,"INDEX 2",search] else { panic(detail.join(" | ")) }
+  for entry in [(Some("PFX/C"), Some("pfx/b"), 3L), (None, Some("PFX/B"), 2L),
+    (Some("pfx/b"), None, 1L), (Some("a"), Some("z"), 0L), (None, None, 0L)] {
+    let stmt = must_db(db.prepare("SELECT k" + clause))
+    match entry.0 { Some(v) => must_db(stmt.bind_text(1,v)); None => must_db(stmt.bind_null(1)) }
+    match entry.1 { Some(v) => must_db(stmt.bind_text(2,v)); None => must_db(stmt.bind_null(2)) }
+    let mut count = 0L
+    while must_db(stmt.step()) is Row { count = count + 1L }
+    let steps = stmt.vm_steps()
+    must_db(stmt.finalize())
+    guard count == entry.2 && steps < 95L else { panic("unexpected OR rows or steps: " + count.to_string() + "/" + steps.to_string()) }
+  }
+  must_db(db.close())
+}
+
+test "Equivalent compound ranges prefer a covering index" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE t(id TEXT PRIMARY KEY, kind TEXT, flag INT, payload TEXT);" +
+    "CREATE INDEX ix_wide ON t(kind,id,flag); CREATE INDEX ix_narrow ON t(kind,id);" +
+    "CREATE INDEX ix_nocase ON t(kind,id COLLATE NOCASE,flag);" +
+    "INSERT INTO t VALUES('a','record',1,'one'),('b','record',2,'two'),('c','other',3,'three');",
+  ))
+  let clause = " FROM t WHERE kind=?1 AND id>?2 AND id<?3"
+  let covering = collect_eqp_details(db, "EXPLAIN QUERY PLAN SELECT id,flag" + clause)
+  guard covering == ["SEARCH t USING COVERING INDEX ix_wide (kind=? AND id>? AND id<?)"] else { panic(covering.join(" | ")) }
+  let ordered = collect_eqp_details(db, "EXPLAIN QUERY PLAN SELECT id,flag" + clause + " ORDER BY id DESC")
+  guard ordered == covering else { panic(ordered.join(" | ")) }
+  let stmt = must_db(db.prepare("SELECT id,flag" + clause))
+  must_db(stmt.bind_text(1,"record"))
+  must_db(stmt.bind_text(2,"a"))
+  must_db(stmt.bind_text(3,"c"))
+  guard must_db(stmt.step()) is Row && must_db(stmt.column_text(0)) == "b" &&
+  must_db(stmt.column_int64(1)) == 2L && must_db(stmt.step()) is Done else { panic("covering query result") }
+  must_db(stmt.finalize())
+  must_db(db.close())
+}
+
+test "AFTER DELETE trigger probes a covering key from OLD" {
+  let steps : Array[Int64] = []
+  for size in [200,2000] {
+    let db = must_db(Db::open_in_memory())
+    must_db(db.exec_all(
+      "CREATE TABLE items(id INTEGER PRIMARY KEY,a INT,b INT,c INT,batch INT,payload TEXT);" +
+      "CREATE INDEX ix ON items(a,b,c); CREATE INDEX ix_batch ON items(batch);" +
+      "CREATE TABLE audit(hits INT);" +
+      "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<" + size.to_string() + ")" +
+      " INSERT INTO items SELECT i,i/2,i/2+1,i/2+2,i<=20,'row' FROM n;" +
+      "CREATE TRIGGER record_after AFTER DELETE ON items BEGIN " +
+      " INSERT INTO audit SELECT EXISTS(SELECT 1 FROM items WHERE a=old.a AND b=old.b AND c=old.c); END;",
+    ))
+    let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN SELECT EXISTS(SELECT 1 FROM items WHERE a=5 AND b=6 AND c=7)").join(" | ")
+    guard plan.contains("SEARCH items USING COVERING INDEX ix (a=? AND b=? AND c=?)") else { panic(plan) }
+    let ticks = [0L]
+    let seeks = [0]
+    let base = db.catalog.ext_hooks()
+    let hooks = sqlite_sql::CatalogExtHooks::{
+      ..base,
+      on_vm_step: Some(fn() { ticks[0] = ticks[0] + 1L; Ok(()) }),
+      seek_index_covering: Some(fn(name, key, lower, upper, mask, visit) {
+        if name == "ix" {
+          guard key.length() == 3 && lower is None && upper is None && mask.length() == 6 &&
+          !mask[4] && !mask[5] else { panic("trigger must use a covering three-column point seek") }
+          seeks[0] = seeks[0] + 1
+        }
+        guard base.seek_index_covering is Some(seek) else { panic("missing covering hook") }
+        seek(name, key, lower, upper, mask, visit)
+      }),
+    }
+    // Keep the DELETE's own target selection indexed to measure the trigger.
+    guard sqlite_sql::execute_with_ext(db.catalog, "DELETE FROM items WHERE batch=1",
+      sqlite_sql::QueryParams::empty(), hooks) is Ok(_) && seeks[0] == 20 else {
+      panic("expected 20 covering trigger probes: " + seeks[0].to_string())
+    }
+    steps.push(ticks[0])
+    guard query_int(db, "SELECT count(*) FROM audit") == 20L &&
+    query_int(db, "SELECT sum(hits) FROM audit") == 10L else { panic("trigger results") }
+    must_db(db.close())
+  }
+  guard steps[0] > 0L && steps[1] < steps[0]*2L && steps[1] < 1000L else {
+    panic("trigger steps: " + steps[0].to_string() + "/" + steps[1].to_string())
+  }
+}
