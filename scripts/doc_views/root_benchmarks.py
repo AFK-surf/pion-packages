@@ -5,14 +5,14 @@ from html import escape
 import re
 
 from doc_lib.schema import DocError, finite_number, json_text, key_order, object_fields, read_csv, read_json, schema_version
-from doc_views import folio_reports, folio_text_gate, pkg_benchmarks, tiff
+from doc_views import crypto_sha1, folio_reports, folio_text_gate, pkg_benchmarks, png, tiff
 
 OUTPUTS = ("BENCHMARKS.md",)
 HISTORY = "docs/data/history/root"
 RANGES = f"{HISTORY}/ranges.csv"
 RETEST = f"{HISTORY}/retest.json"
 SOURCES = (RANGES, RETEST, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES,
-           *folio_text_gate.SOURCES, *tiff.SOURCES)
+           *folio_text_gate.SOURCES, *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES)
 
 SOURCE_COMMIT = "0e40f34d99e9774099fbc039245088ba772cdb44"
 SOURCE_BLOB = "bc75a15ed2836d0fbe69c2c5e3c0148f967b861a"
@@ -145,6 +145,71 @@ def render_tiff(root):
     return lines
 
 
+def render_png(root):
+    data = png.load(root)
+    whole, rows = (data[side] for side in png.SIDES)
+    ratio = whole["median_ms"] / rows["median_ms"]
+    growth = 100 * (rows["encoded_bytes"] / whole["encoded_bytes"] - 1)
+    return [
+        "### PNG 按行编码",
+        "",
+        f"{data['host']}，png 0.1.4（`{data['source_rev'][:8]}`），Pion `{data['pionc'][:8]}` release。"
+        f"生成并编码 {data['width']}×{data['height']} RGBA，`PngRowWriter` 每批 {data['batch_rows']} 行，"
+        f"`encode_rgba` 一次整图。预热 {data['warmup']} 轮，交替采样 {data['rounds']} 轮。"
+        "两个文件字节不同，计时前各自解码并与源像素逐字节比对。"
+        f"[完整指标]({png.OUTPUTS[0]}) · [数据]({png.SOURCES[0]})",
+        "",
+        "| 指标 | `PngRowWriter` | `encode_rgba` | 判读 |",
+        "| --- | ---: | ---: | --- |",
+        f"| 中位数 (ms) | {rows['median_ms']:.3f} | {whole['median_ms']:.3f} | "
+        f"{ratio:.2f}×，{direction(ratio)} |",
+        f"| 文件 (B) | {rows['encoded_bytes']:,} | {whole['encoded_bytes']:,} | {growth:+.1f}% |",
+        f"| 峰值 RSS (MiB) | {rows['peak_rss_mib']:.2f} | {whole['peak_rss_mib']:.2f} | "
+        f"{100 * (rows['peak_rss_mib'] / whole['peak_rss_mib'] - 1):+.1f}% |",
+    ]
+
+
+def render_sha1(root):
+    data = crypto_sha1.load(root)
+    runs = {(run["target"], run["impl"]): run for run in data["runs"]}
+    record = data["pr_record"]
+    go = record["go"]
+    lines = [
+        "### SHA-1",
+        "",
+        f"{data['host']}，crypto 0.8.8（`{data['source_revs']['0.8.8'][:8]}`）对 0.8.7 内核"
+        f"（`{data['source_revs']['0.8.7'][:8]}`）和 Go {data['go']}，Pion `{data['pionc'][:8]}` release。"
+        f"流式哈希 {data['input_bytes'] // 2**20} MiB，预热 {data['warmup']} 轮，"
+        f"交替采样 {data['rounds']} 轮，输出逐字节一致。Wasm32 用 Node {data['node']}，"
+        "未经 `wasm-opt`。时间含进程启动，Node 启动会压低 Wasm32 倍率。"
+        f"倍率为对照中位数 ÷ 0.8.8 中位数。[数据]({crypto_sha1.SOURCES[0]})",
+        "",
+        "| 目标 | 对照 | 0.8.8 (ms) | 对照 (ms) | 倍率 | 判读 |",
+        "| --- | --- | ---: | ---: | ---: | --- |",
+    ]
+    for target, impl in crypto_sha1.RUNS:
+        if impl != "0.8.8":
+            new, other = runs[target, "0.8.8"]["median_ms"], runs[target, impl]["median_ms"]
+            name = "Go" if impl == "go" else impl
+            lines.append(f"| {target} | {name} | {new:.3f} | {other:.3f} | {other/new:.2f}× | "
+                         f"{direction(other/new)} |")
+    lines += [
+        "",
+        f"[PR #515]({record['url']}) 另记录了各消息长度的新旧内核对比：{record['rounds']} 轮交替，"
+        "单核，每轮摘要一致，未记录 CPU 型号和 stdout SHA-256，仓内基准不含这些负载。"
+        f"同一记录中 {go['input_bytes'] // 2**20} MiB 流式哈希对 {go['version']} 为 {go['new_ms']} 对 "
+        f"{go['go_ms']} ms（{go['go_ms'] / go['new_ms']:.2f}×）。",
+        "",
+        "| 负载 | Native 旧 → 新 (ms) | 倍率 | Wasm32 旧 → 新 (ms) | 倍率 |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for row in record["workloads"]:
+        old, new, wasm_old, wasm_new = (row[field] for field in crypto_sha1.RECORDED)
+        lines.append(f"| {row['name']} | {old} → {new} | {old/new:.2f}× | "
+                     f"{wasm_old} → {wasm_new} | {wasm_old/wasm_new:.2f}× |")
+    return lines
+
+
 def render(root):
     ranges, retest = load_history(root)
     lines = [
@@ -164,6 +229,10 @@ def render(root):
         f"  [Folio Text 门禁]({REPORTS['folio_text']}) · [数据索引]({folio_text_gate.SOURCES[0]})",
         "",
         *render_tiff(root),
+        "",
+        *render_png(root),
+        "",
+        *render_sha1(root),
         "",
         *render_retest(retest),
         "",
