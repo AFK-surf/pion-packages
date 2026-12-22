@@ -49,6 +49,8 @@ OTHER = "other"
 PACKAGE_META = {
     "argon2": ("crypto-auth", "RFC 9106 Argon2id/Argon2i/Argon2d password hashing, PHC string codec and DoS limits",
                ["argon2", "argon2id", "argon2i", "argon2d", "kdf", "phc", "password", "rfc9106", "密码哈希"]),
+    "audio_dsp": ("media-graphics", "Radix-2 FFT, 48k/16k sinc resamplers, partitioned NLMS AEC, adaptive RTP jitter buffer and PCM16 helpers",
+                  ["audio", "dsp", "fft", "aec", "nlms", "resampler", "jitter-buffer", "pcm16", "echo-cancellation", "音频"]),
     "argp": ("core-utils", "Split words: cli_lex; fixed options + 1 level of subcommands: argp; nesting/constraints/completion/docs: cli",
              ["cli", "args", "argv", "flags", "subcommand", "options", "help", "parser", "命令行"]),
     "asn1": ("data-formats", "Strict X.690 DER, PEM, X.509 v1/v3 certificates, hostname checks and PKCS#8 key encoding",
@@ -164,6 +166,8 @@ PACKAGE_META = {
               ["graph", "dijkstra", "bfs", "dfs", "scc", "toposort", "dominator", "petgraph", "图算法"]),
     "graphql": ("query-lang", "GraphQL lexer, AST parser (queries + SDL), formatter, minifier and validation rules",
                 ["graphql", "query", "sdl", "schema", "parser", "minify", "查询"]),
+    "h264": ("media-graphics", "ITU-T H.264 EPB codec, Annex-B/AVCC NAL parsing, insert_before_vcl, extended SEI & user_data_unregistered",
+             ["h264", "avc", "annexb", "avcc", "nal", "epb", "sei", "video", "bitstream", "视频"]),
     "hcl": ("data-formats", "HashiCorp HCL2 parser, evaluator with built-in functions and hclwrite-style formatter",
             ["hcl", "hcl2", "terraform", "config", "hashicorp", "cty", "配置"]),
     "highlight": ("markup-docs", "Incremental line-state syntax highlighter for 35 languages with HTML/ANSI output",
