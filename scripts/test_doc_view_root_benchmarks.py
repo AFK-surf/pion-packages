@@ -1,15 +1,14 @@
 """Regression tests for the root benchmark archive and report links."""
 
 import csv
-import posixpath
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from urllib.parse import unquote, urlsplit
 
 from doc_lib.markdown import markdown_content
 from doc_lib.schema import DocError, json_text, read_json
 from doc_views import folio_reports, root_benchmarks as view
+from doc_views.pkg_readmes import retired_folio_link
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -63,19 +62,32 @@ class RootBenchmarksTest(unittest.TestCase):
         with self.assertRaisesRegex(DocError, "snapshot digest mismatch"):
             view.validate(self.root)
 
+    def test_folio_text_source_is_mapped_to_pdf_measurements(self):
+        ranges, _ = view.load_history(self.root)
+        mapped = [(row["line_start"], row["line_end"], row["data_sources"])
+                  for row in ranges if "folio_text" in row["data_sources"].split()]
+        self.assertEqual(mapped, [(9856, 9906, "folio folio_text")])
+
     def test_old_folio_paths_are_safe_after_report_retirement(self):
-        retired_runs = set(folio_reports.RUNS) - {"native-render-020", "w0-cross-target-diffs"}
-        self.assertEqual(len(retired_runs), 23)
-        retired_paths = {f"{folio_reports.REPORTS}/{run}.md" for run in retired_runs}
-        document = view.render(ROOT)[view.OUTPUTS[0]]
+        source = view.OUTPUTS[0]
+        runs = set(folio_reports.RUNS) - {"native-render-020", "w0-cross-target-diffs"}
+        retired_paths = {
+            report["path"]
+            for run in runs
+            for report in read_json(ROOT / folio_reports.DATA / f"{run}.json")["reports"]
+            if report["path"].startswith(f"{folio_reports.REPORTS}/")
+        }
+        self.assertEqual(len(retired_paths), 23)
+        for destination in sorted(retired_paths):
+            with self.subTest(destination=destination):
+                self.assertTrue(retired_folio_link(source, destination))
+        current = f"{folio_reports.REPORTS}/native-render-020.md"
+        self.assertFalse(retired_folio_link(source, current))
+
+        document = (ROOT / source).read_text(encoding="utf-8")
         _, links, _ = markdown_content(document)
-        relative = set()
-        for _, url in links:
-            target = urlsplit(url)
-            if not (target.scheme or target.netloc):
-                relative.add(posixpath.normpath(unquote(target.path).lstrip("/")))
-        self.assertIn(folio_reports.README, relative)
-        self.assertTrue(retired_paths.isdisjoint(relative))
+        self.assertIn(folio_reports.README, {url for _, url in links})
+        self.assertEqual([(line, url) for line, url in links if retired_folio_link(source, url)], [])
 
 
 if __name__ == "__main__":
