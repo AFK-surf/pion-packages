@@ -2,6 +2,9 @@ import "base64"
 import "crypto"
 import "dstate_sync"
 
+let offer_quiet_ms : Int64 = 40L
+let offer_max_delay_ms : Int64 = 1000L
+
 ///| The peer is an active member of either role: it seeds BLAKE3-verified chunks
 ///| in both directions.
 fn SeepEngine::peer_is_reader(self : SeepEngine, conn : PeerConnection) -> Bool {
@@ -176,11 +179,54 @@ fn SeepEngine::send_offer(self : SeepEngine, conn : PeerConnection, receipts : A
 }
 
 fn SeepEngine::broadcast(self : SeepEngine, effects : Array[SeepEffect]) -> Unit {
+  self.announce(None, effects)
+}
+
+fn SeepEngine::announce(
+  self : SeepEngine, ack_to : Option[(Int, Int)], effects : Array[SeepEffect],
+) -> Unit {
+  self.offer_deadline = None
   for id in self.connections.keys() {
     if self.connections.get(id) is Some(conn) && conn.bound {
-      if self.send_offer(conn, [], effects) is Err(err) { effects.push(SeepEffect::Fault(Some(id), err)) }
+      let receipts = if ack_to is Some((peer, receipt)) && peer == id { [receipt] } else { [] }
+      if self.send_offer(conn, receipts, effects) is Err(err) { effects.push(SeepEffect::Fault(Some(id), err)) }
     }
   }
+}
+
+fn SeepEngine::announce_append(self : SeepEngine, added : Int, effects : Array[SeepEffect]) -> Unit {
+  for id in self.connections.keys() {
+    if self.connections.get(id) is Some(conn) && conn.bound {
+      let recent = self.last_append_at is Some(last) && self.time >= last && self.time - last < offer_quiet_ms
+      self.last_append_at = Some(self.time)
+      if !recent {
+        self.burst_appends = added.to_int64()
+        let existing = (self.store.entity_count() - added).to_int64()
+        self.next_append_offer = if existing > self.burst_appends { existing } else { self.burst_appends }
+      } else {
+        self.burst_appends = self.burst_appends + added.to_int64()
+      }
+      // Replies publish current state without moving the writer's next
+      // checkpoint. A timer publishes after a quiet interval or at the limit.
+      if !recent || self.burst_appends >= self.next_append_offer {
+        let threshold = if self.burst_appends > self.next_append_offer { self.burst_appends } else { self.next_append_offer }
+        self.next_append_offer = 2L * threshold
+        self.broadcast(effects)
+      } else {
+        let quiet = deadline_after(self.time, offer_quiet_ms)
+        if self.offer_deadline is Some(offer) {
+          offer.due = if quiet < offer.latest { quiet } else { offer.latest }
+        } else {
+          self.offer_deadline = Some(OfferDeadline::{due: quiet, latest: deadline_after(self.time, offer_max_delay_ms)})
+        }
+      }
+      return
+    }
+  }
+}
+
+fn SeepEngine::matches_offer(self : SeepEngine, offer : StateOffer) -> Bool {
+  self.store.has_causal_context(offer.ctx) && offer.summary == self.summary()
 }
 
 fn SeepEngine::on_message(self : SeepEngine, conn : PeerConnection, message : WireMessage, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
@@ -227,9 +273,8 @@ fn offered_chunk(offer : StateOffer, chunk : ChunkRequest) -> Bool {
   false
 }
 
-fn followup_key(summary : Bytes, context : dstate_sync::DotContext) -> Result[Bytes, SeepError] {
-  let out = Writer::new(wire_message_limit)
-  out.raw(summary)
+fn followup_context_key(context : dstate_sync::DotContext) -> Result[Bytes, SeepError] {
+  let out = Writer::new(wire_message_limit - 16)
   encode_context(out, context)?
   Ok(crypto::blake3(out.finish()?))
 }
@@ -244,14 +289,13 @@ fn SeepEngine::serve(self : SeepEngine, conn : PeerConnection, id : Int, want : 
     }
     FollowUpDelta(context) => {
       if conn.outgoing_delta.is_some() { return Err(SeepError::State) }
-      let key = followup_key(self.summary(), context)?
-      if conn.last_followup_key == Some(key) &&
-      self.time >= conn.last_followup_ms &&
-      self.time - conn.last_followup_ms < 1000L {
+      let key = followup_context_key(context)?
+      if conn.last_followup is Some((revision, last_key, sent_at)) &&
+      revision == self.state_revision && last_key == key && self.time >= sent_at &&
+      self.time - sent_at < 1000L {
         return self.send(conn, WireMessage::Data(id, DataBody::DeltaBatch(dstate_sync::DeltaBatch::empty())), effects)
       }
-      conn.last_followup_key = Some(key)
-      conn.last_followup_ms = self.time
+      conn.last_followup = Some((self.state_revision, key, self.time))
       let batch = dstate_sync::extract_delta_ctx(self.store, context)
       if delta_fits(batch)? {
         self.send(conn, WireMessage::Data(id, DataBody::DeltaBatch(batch)), effects)?
@@ -334,9 +378,8 @@ fn subtract_range(ranges : Array[DotRange], blocked : DotRange) -> Array[DotRang
 }
 
 fn SeepEngine::schedule_state(self : SeepEngine, conn : PeerConnection, offer : StateOffer, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
-  let summary = self.summary()
-  if offer.summary == summary {
-    conn.attempted_delta = Some(owned(summary))
+  if self.matches_offer(offer) {
+    conn.attempted_delta = Some(owned(offer.summary))
     return Ok(())
   }
   let local_ctx = self.store.causal_context()
@@ -589,13 +632,39 @@ fn SeepEngine::stage(self : SeepEngine, work : StagedWork, effects : Array[SeepE
     effects.push(SeepEffect::PersistChunk(token, chunk, owned(data)))
     return Ok(())
   }
+  if work is Local(batch) {
+    self.verify_local_content(batch)?
+    guard self.store.prepare_append(batch) is Ok(append) else { return Err(SeepError::InvalidFrame) }
+    if append is Some(prepared) {
+      // Every validated dot survives a pure insertion into disjoint keys.
+      self.fence = Some(DurabilityFence::{token, lease_id: None, value: PendingValue::Append(prepared)})
+      effects.push(SeepEffect::PersistDelta(token, batch))
+      return Ok(())
+    }
+  }
+  if work is Range(id, delta) {
+    if !self.roster.actor_ever_writer(delta.actor_id) { return Err(SeepError::Authentication) }
+    self.check_writers(delta.batch)?
+    guard self.store.prepare_range_append(delta) is Ok(append) else { return Err(SeepError::InvalidFrame) }
+    if append is Some(prepared) {
+      self.fence = Some(DurabilityFence::{token, lease_id: Some(id), value: PendingValue::Append(prepared)})
+      effects.push(SeepEffect::PersistDelta(token, delta.batch))
+      return Ok(())
+    }
+  }
+  if work is Delta(id, batch, more) {
+    self.check_writers(batch)?
+    if batch.entities.length() == 0 && batch.cells.length() == 0 && batch.ctx.is_empty() {
+      return self.finish_unchanged_delta(id, more, effects)
+    }
+  }
   let new_store = self.store.clone()
   match work {
     Local(batch) => {
-      self.verify_local_content(batch)?
-      if new_store.apply_batch_checked(batch).is_err() { return Err(SeepError::InvalidFrame) }
+      guard new_store.apply_batch_checked(batch) is Ok(outcome) else { return Err(SeepError::InvalidFrame) }
       verify_local_survival(new_store, batch)?
-      self.fence = Some(DurabilityFence::{token, lease_id: None, value: PendingValue::Store(new_store)})
+      let changed = outcome.entries_changed != 0 || outcome.ctx_advanced
+      self.fence = Some(DurabilityFence::{token, lease_id: None, value: PendingValue::Store(new_store, changed)})
       effects.push(SeepEffect::PersistDelta(token, batch))
       return Ok(())
     }
@@ -603,45 +672,45 @@ fn SeepEngine::stage(self : SeepEngine, work : StagedWork, effects : Array[SeepE
       self.check_writers(batch)?
       guard new_store.apply_batch_checked(batch) is Ok(outcome) else { return Err(SeepError::InvalidFrame) }
       if outcome.entries_changed == 0 && !outcome.ctx_advanced { return Ok(()) }
-      self.fence = Some(DurabilityFence::{token, lease_id: None, value: PendingValue::Store(new_store)})
+      self.fence = Some(DurabilityFence::{token, lease_id: None, value: PendingValue::Store(new_store, true)})
       effects.push(SeepEffect::PersistDelta(token, batch))
       return Ok(())
     }
     Range(id, delta) => {
-      if !self.roster.actor_ever_writer(delta.actor_id) { return Err(SeepError::Authentication) }
-      self.check_writers(delta.batch)?
-      if new_store.apply_range_delta_checked(delta).is_err() { return Err(SeepError::InvalidFrame) }
-      self.fence = Some(DurabilityFence::{token, lease_id: Some(id), value: PendingValue::Store(new_store)})
+      guard new_store.apply_range_delta_checked(delta) is Ok(outcome) else { return Err(SeepError::InvalidFrame) }
+      let changed = outcome.entries_changed != 0 || outcome.ctx_advanced
+      self.fence = Some(DurabilityFence::{token, lease_id: Some(id), value: PendingValue::Store(new_store, changed)})
       effects.push(SeepEffect::PersistDelta(token, delta.batch))
       return Ok(())
     }
     Delta(id, batch, more) => {
-      self.check_writers(batch)?
       guard new_store.apply_batch_checked(batch) is Ok(outcome) else { return Err(SeepError::InvalidFrame) }
       if outcome.entries_changed == 0 && !outcome.ctx_advanced {
-        if more {
-          if self.leases.get(id) is Some(lease) {
-            if self.connections.get(lease.conn) is Some(conn) {
-              lease.staged = false
-              self.send(conn, WireMessage::Want(id, WantBody::ContinueDelta), effects)?
-            } else {
-              self.release_lease(id, false)
-            }
-          }
-        } else {
-          let had_committed = self.leases.get(id) is Some(l) && l.committed_part
-          self.release_lease(id, true)
-          if had_committed { self.broadcast(effects) }
-        }
-        return Ok(())
+        return self.finish_unchanged_delta(id, more, effects)
       }
-      let value = if more { PendingValue::StorePart(new_store) } else { PendingValue::Store(new_store) }
+      let value = if more { PendingValue::StorePart(new_store) } else { PendingValue::Store(new_store, true) }
       self.fence = Some(DurabilityFence::{token, lease_id: Some(id), value})
       effects.push(SeepEffect::PersistDelta(token, batch))
       return Ok(())
     }
     RosterUpdate(_, _, _, _) | ChunkPart(_, _, _) | CompleteChunk(_, _, _) => return Err(SeepError::State)
   }
+}
+
+fn SeepEngine::finish_unchanged_delta(
+  self : SeepEngine, id : Int, more : Bool, effects : Array[SeepEffect],
+) -> Result[Unit, SeepError] {
+  guard self.leases.get(id) is Some(lease) else { return Ok(()) }
+  if !more {
+    self.release_lease(id, true)
+    if lease.committed_part { self.broadcast(effects) }
+  } else if self.connections.get(lease.conn) is Some(conn) {
+    lease.staged = false
+    self.send(conn, WireMessage::Want(id, WantBody::ContinueDelta), effects)?
+  } else {
+    self.release_lease(id, false)
+  }
+  Ok(())
 }
 
 fn SeepEngine::start_persistence(self : SeepEngine, effects : Array[SeepEffect]) -> Unit {
@@ -694,7 +763,7 @@ fn SeepEngine::durable_ack(self : SeepEngine, token : Int, ok : Bool, effects : 
       return Err(SeepError::Storage)
     }
     self.store = store
-    self.summary_cache = None
+    self.state_committed(token)
     lease.committed_part = true
     if self.connections.get(lease.conn) is Some(conn) {
       lease.staged = false
@@ -714,7 +783,19 @@ fn SeepEngine::durable_ack(self : SeepEngine, token : Int, ok : Bool, effects : 
     return Err(SeepError::Storage)
   }
   match fence.value {
-    Store(store) => { self.store = store; self.summary_cache = None }
+    Append(append) => {
+      let previous_count = self.store.entity_count()
+      if self.store.commit_append(append).is_err() { return Err(SeepError::State) }
+      self.state_committed(token)
+      if fence.lease_id.is_none() {
+        self.announce_append(self.store.entity_count() - previous_count, effects)
+        return Ok(())
+      }
+    }
+    Store(store, changed) => {
+      self.store = store
+      if changed { self.state_committed(token) }
+    }
     Roster(_, _, _, _) | PartialChunk | StorePart(_) => return Err(SeepError::State)
     VerifiedChunk(chunk) => {
       guard self.blobs.get(base64::hex_encode(chunk.digest)) is Some(blob) &&
@@ -723,14 +804,7 @@ fn SeepEngine::durable_ack(self : SeepEngine, token : Int, ok : Bool, effects : 
       blob.bits[index] = (blob.bits[index].to_int() | (1 << (chunk.index % 8))).to_byte()
     }
   }
-  for id in self.connections.keys() {
-    if self.connections.get(id) is Some(conn) && conn.bound {
-      let receipts = if ack_to is Some((peer, receipt)) && peer == id { [receipt] } else { [] }
-      if self.send_offer(conn, receipts, effects) is Err(err) {
-        effects.push(SeepEffect::Fault(Some(id), err))
-      }
-    }
-  }
+  self.announce(ack_to, effects)
   Ok(())
 }
 

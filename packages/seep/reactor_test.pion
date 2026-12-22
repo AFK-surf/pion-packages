@@ -962,7 +962,7 @@ fn decode_sent_delta(
   batch
 }
 
-test "FollowUpDelta same-summary repeat within 1000ms returns empty delta without rescanning or dropping stream" {
+test "FollowUpDelta deduplicates unchanged state without materializing its summary" {
   let domain = test_domain()
   let a = test_identity(domain, 262)
   let b = test_identity(domain, 263)
@@ -979,12 +979,14 @@ test "FollowUpDelta same-summary repeat within 1000ms returns empty delta withou
   }
 
   left.engine.time = 100L
+  left.engine.summary_cache = None
   let first_out : Array[SeepEffect] = []
   must(left.engine.serve(conn, 801, WantBody::FollowUpDelta(dstate_sync::DotContext::new()), first_out))
   let first_batch = decode_sent_delta(peer_conn, first_out, 801)
   debug_assert(first_batch.entities.length() > 0 && first_batch.cells.length() > 0, "first FollowUpDelta served non-empty")
+  if left.engine.summary_cache.is_some() { panic("FollowUpDelta materialized a state summary") }
 
-  // Same (summary, context) within 1000ms (at 100ms and 1099ms) returns empty DeltaBatch without rescanning or dropping stream.
+  // Same state and context within 1000ms returns an empty delta without dropping the stream.
   let dup1 : Array[SeepEffect] = []
   must(left.engine.serve(conn, 802, WantBody::FollowUpDelta(dstate_sync::DotContext::new()), dup1))
   let dup1_batch = decode_sent_delta(peer_conn, dup1, 802)
@@ -997,7 +999,7 @@ test "FollowUpDelta same-summary repeat within 1000ms returns empty delta withou
   debug_assert(dup2_batch.entities.length() == 0 && dup2_batch.cells.length() == 0 && left.engine.connections.length() == 1,
     "sub-1000ms duplicate FollowUpDelta returned empty batch without disconnect")
 
-  // Different request context within 1000ms (same server summary) returns full non-empty delta.
+  // Different request context within 1000ms returns a non-empty delta.
   let fresh_ctx = dstate_sync::DotContext::new()
   let _ = fresh_ctx.insert_dot(b.card.actor_id(), 1L)
   let diff_ctx_out : Array[SeepEffect] = []
@@ -1005,21 +1007,23 @@ test "FollowUpDelta same-summary repeat within 1000ms returns empty delta withou
   let diff_batch = decode_sent_delta(peer_conn, diff_ctx_out, 806)
   debug_assert(diff_batch.entities.length() > 0 && diff_batch.cells.length() > 0, "FollowUpDelta with new context returned non-empty delta")
 
-  // At >= 1000ms after last_followup_ms (2099ms), same (summary, fresh_ctx) returns non-empty delta again.
+  // Once the 1000ms window expires, the same request returns a non-empty delta.
   left.engine.time = 2099L
   let after_window : Array[SeepEffect] = []
   must(left.engine.serve(conn, 804, WantBody::FollowUpDelta(fresh_ctx), after_window))
   let after_window_batch = decode_sent_delta(peer_conn, after_window, 804)
   debug_assert(after_window_batch.entities.length() > 0 && after_window_batch.cells.length() > 0, "FollowUpDelta after 1000ms window returned non-empty delta")
 
-  // If local state commits (summary changes), serving returns non-empty delta immediately even within 1000ms.
-  example_cell(left.engine.store, a, 10L, "example-notes-2", "title", dstate_sync::CellValue::Str("v2"))
-  left.engine.summary_cache = None
-  left.engine.time = 2200L
-  let after_commit : Array[SeepEffect] = []
+  // A durable state change ends the deduplication window immediately.
+  let update = new_item_delta(a.card.actor_id(), 2)
+  let staged = left.engine.step(SeepEvent::LocalDelta(update), 2200L)
+  guard staged.length() > 0 && staged[0] is SeepEffect::PersistDelta(token, _) else { panic("missing local write") }
+  let after_commit = left.engine.step(SeepEvent::DurableAck(token, true), 2200L)
   must(left.engine.serve(conn, 805, WantBody::FollowUpDelta(fresh_ctx), after_commit))
   let after_commit_batch = decode_sent_delta(peer_conn, after_commit, 805)
-  debug_assert(after_commit_batch.entities.length() >= 2 && after_commit_batch.cells.length() >= 2, "FollowUpDelta after summary change returned non-empty delta")
+  if after_commit_batch.entities.length() < 2 || after_commit_batch.cells.length() < 2 {
+    panic("FollowUpDelta after a durable change omitted new state")
+  }
 }
 
 test "FollowUpDelta crossing with peer Offer and delayed DurableAck converges with zero faults or disconnects" {
@@ -1206,4 +1210,165 @@ test "LocalDelta survival check: idempotent replay succeeds, full and partial fu
   }
   debug_assert(saw_state_fault && host.engine.summary() == before_summary && !host.engine.snapshot().is_live("swallowed-note"),
     "future-seq poisoned LocalDelta must fail loud with Fault(State)")
+}
+
+fn new_item_delta(actor : Bytes, index : Int, prefix : String = "item-") -> dstate_sync::DeltaBatch {
+  let seq = index.to_int64() * 2L - 1L
+  let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq, seq, actor)
+  let edit = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq + 1L, seq + 1L, actor)
+  let key = prefix + index.to_string()
+  let ctx = dstate_sync::DotContext::new()
+  let _ = ctx.insert_range(actor, seq, seq + 1L)
+  dstate_sync::DeltaBatch::{
+    entities: [(key, dstate_sync::EntityLifecycle::live(birth))],
+    cells: [dstate_sync::Cell::new(key, "label", birth, edit, dstate_sync::CellValue::Str("sample"))],
+    ctx,
+  }
+}
+
+test "rapid new item commits announce growth and flush the last offer at the deadline" {
+  let domain = test_domain()
+  let a = test_identity(domain, 31)
+  let b = test_identity(domain, 32)
+  let roster = test_roster(domain, [a, b])
+  let left = reactor_node(domain, roster, a, dstate_sync::SyncStore::new())
+  let right = reactor_node(domain, roster, b, dstate_sync::SyncStore::new())
+  let reactor = Reactor::new([left, right])
+  let link = reactor.connect(0, 1)
+  reactor.pump()
+
+  for i in 1..<4 {
+    reactor.enqueue(0, SeepEvent::LocalDelta(new_item_delta(a.card.actor_id(), i)))
+    reactor.pump()
+  }
+  if left.engine.snapshot().entity_count() != 3 || right.engine.snapshot().entity_count() != 2 {
+    panic("rapid writes did not coalesce their proactive offers")
+  }
+  if left.engine.is_synchronized(link) || left.engine.summary_cache.is_some() {
+    panic("checking a peer with older coverage materialized the local summary")
+  }
+
+  guard left.engine.next_deadline_ms() is Some(deadline) && deadline < sync_idle_ms else {
+    panic("the last offer has no deadline")
+  }
+  reactor.now = deadline
+  reactor.enqueue(0, SeepEvent::Timer)
+  reactor.pump()
+  let left_state = left.engine.snapshot()
+  let right_state = right.engine.snapshot()
+  if !left.engine.is_synchronized(link) || !right.engine.is_synchronized(link) ||
+  left_state.canonical_projection() != right_state.canonical_projection() ||
+  !left_state.causal_context().equals(right_state.causal_context()) {
+    panic("the timer did not flush the last offer")
+  }
+}
+
+test "a failed new item durability fence stays invisible and can be replayed" {
+  let domain = test_domain()
+  let a = test_identity(domain, 33)
+  let roster = test_roster(domain, [a])
+  let store = dstate_sync::SyncStore::new()
+  let keys = must(roster.open_epoch(a))
+  let engine = must(SeepEngine::new(domain, a, roster, keys, store))
+  let batch = new_item_delta(a.card.actor_id(), 1)
+  let before = engine.summary()
+
+  let staged = engine.step(SeepEvent::LocalDelta(batch), 0L)
+  guard staged.length() == 1 && staged[0] is SeepEffect::PersistDelta(token, durable) else { panic("missing staged write") }
+  if engine.summary() != before || engine.snapshot().entity_count() != 0 {
+    panic("pending changes leaked before durability")
+  }
+  let failed = engine.step(SeepEvent::DurableAck(token, false), 0L)
+  guard failed.length() == 1 && failed[0] is SeepEffect::Fault(None, SeepError::Storage) else { panic("missing durability failure") }
+  if engine.summary() != before || !engine.snapshot().causal_context().is_empty() {
+    panic("failed durability write changed the store")
+  }
+
+  let retry = engine.step(SeepEvent::LocalDelta(batch), 0L)
+  guard retry.length() == 1 && retry[0] is SeepEffect::PersistDelta(retry_token, _) else { panic("retry was not staged") }
+  let ack = engine.step(SeepEvent::DurableAck(retry_token, true), 0L)
+  if ack.length() != 0 || store.apply_batch_checked(durable).is_err() {
+    panic("could not commit and replay the durable delta")
+  }
+  let reopened = must(SeepEngine::new(domain, a, roster, keys, store))
+  if reopened.summary() != engine.summary() ||
+  reopened.snapshot().canonical_projection() != engine.snapshot().canonical_projection() {
+    panic("durable replay and acknowledged store differ")
+  }
+}
+
+test "a peer receipt does not move the writer's next proactive offer" {
+  let domain = test_domain()
+  let a = test_identity(domain, 34)
+  let b = test_identity(domain, 35)
+  let roster = test_roster(domain, [a, b])
+  let left = reactor_node(domain, roster, a, dstate_sync::SyncStore::new())
+  let right = reactor_node(domain, roster, b, dstate_sync::SyncStore::new())
+  let reactor = Reactor::new([left, right])
+  let link = reactor.connect(0, 1)
+  reactor.pump()
+
+  reactor.enqueue(0, SeepEvent::LocalDelta(new_item_delta(a.card.actor_id(), 1)))
+  reactor.pump()
+  reactor.enqueue(1, SeepEvent::LocalDelta(new_item_delta(b.card.actor_id(), 1, "peer-item-")))
+  reactor.pump()
+  if !left.engine.is_synchronized(link) || !right.engine.is_synchronized(link) {
+    panic("peer's receipt was not exchanged")
+  }
+
+  reactor.enqueue(0, SeepEvent::LocalDelta(new_item_delta(a.card.actor_id(), 2)))
+  reactor.pump()
+  if !right.engine.snapshot().is_live("item-2") {
+    panic("the receipt moved the next proactive offer")
+  }
+}
+
+test "continuous appends keep an established stream alive" {
+  let domain = test_domain()
+  let a = test_identity(domain, 36)
+  let b = test_identity(domain, 37)
+  let roster = test_roster(domain, [a, b])
+  let actor = a.card.actor_id()
+  let seeded = dstate_sync::SyncStore::new()
+  for i in 1..<1001 {
+    if seeded.apply_batch_checked(new_item_delta(actor, i)).is_err() { panic("could not seed store") }
+  }
+  let left = reactor_node(domain, roster, a, seeded)
+  let right = reactor_node(domain, roster, b, seeded)
+  let reactor = Reactor::new([left, right])
+  let link = reactor.connect(0, 1)
+  reactor.pump()
+  reactor.enqueue(0, SeepEvent::LocalDelta(new_item_delta(actor, 1001)))
+  reactor.pump()
+  if !left.engine.is_synchronized(link) || !right.engine.is_synchronized(link) {
+    panic("the first append did not synchronize")
+  }
+
+  for i in 1..<422 {
+    reactor.now = i.to_int64() * 25L
+    reactor.enqueue(0, SeepEvent::LocalDelta(new_item_delta(actor, 1001 + i)))
+    reactor.pump()
+    reactor.enqueue(0, SeepEvent::Timer)
+    reactor.enqueue(1, SeepEvent::Timer)
+    reactor.pump()
+    if !reactor.links.get(link).is_some() || left.engine.connections.get(link).is_none() ||
+    right.engine.connections.get(link).is_none() || reactor.faults != 0 {
+      panic("continuous appends lost the established stream")
+    }
+  }
+
+  // Deliver the writer's last timer late, before the reader runs its timer.
+  reactor.now = reactor.now + sync_idle_ms
+  reactor.enqueue(0, SeepEvent::Timer)
+  reactor.pump()
+  reactor.enqueue(1, SeepEvent::Timer)
+  reactor.pump()
+  let expected = left.engine.snapshot()
+  let actual = right.engine.snapshot()
+  if reactor.faults != 0 || expected.entity_count() != 1422 ||
+  !left.engine.is_synchronized(link) || !right.engine.is_synchronized(link) ||
+  expected.canonical_projection() != actual.canonical_projection() ||
+  !expected.causal_context().equals(actual.causal_context()) {
+    panic("the late timer did not flush and converge over the same stream")
+  }
 }
