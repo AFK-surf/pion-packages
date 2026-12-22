@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Differential driver: Pion `webp_audit digest` vs Go `webpdiff digest` (golang.org/x/image/webp), with
-libwebp (`webpdiff ref`: dwebp verdict/alpha, lossy RGB through Go's YCbCr->RGB) as the tie-breaker.
+libwebp (`webpdiff ref`: dwebp verdict and default RGBA output) as the tie-breaker.
 
 usage: compare.py <strict|fuzz> <dir> <webpdiff> <pion_cmd...>
 

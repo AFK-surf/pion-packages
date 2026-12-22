@@ -1,6 +1,6 @@
 #!/bin/sh
 # Head-to-head benchmark runner for packages/webp:
-# Pion Native (--release) vs Go golang.org/x/image/webp (decode) and in-process C libwebp (lossless encode).
+# Pion native vs Go x/image/webp for lossless decode and libwebp for lossy decode and lossless encode.
 # All build artifacts and generated WebP corpora are isolated in /tmp/pion-webp-bench.
 set -eu
 
@@ -64,8 +64,8 @@ echo "=== BENCH 2: VP8 Lossy 512x512 -> RGBA8888 (x$ITERS = 30 MiB RGBA) ==="
 python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --title "WebP VP8 Lossy 512x512 -> RGBA8888 (x$ITERS)" \
   --impl "pion=$BIN_DIR/pion_webp_bench $VP8_FILE $ITERS" \
-  --impl "go_x_image_webp=$BIN_DIR/go_webp_bench decode $VP8_FILE $ITERS" \
-  --baseline go_x_image_webp \
+  --impl "libwebp=python3 $BENCH_DIR/libwebp_decode.py $VP8_FILE $ITERS" \
+  --baseline libwebp \
   --warmup 1 --rounds 5 --bytes "$RGBA_BYTES" \
   --md-out "$OUT_DIR/bench_vp8.md" --json-out "$OUT_DIR/bench_vp8.json"
 
@@ -74,8 +74,8 @@ echo "=== BENCH 3: VP8X + ALPH (VP8L Alpha + VP8 Lossy) 512x512 -> RGBA8888 (x$I
 python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --title "WebP VP8X+ALPH 512x512 -> RGBA8888 (x$ITERS)" \
   --impl "pion=$BIN_DIR/pion_webp_bench $VP8X_FILE $ITERS" \
-  --impl "go_x_image_webp=$BIN_DIR/go_webp_bench decode $VP8X_FILE $ITERS" \
-  --baseline go_x_image_webp \
+  --impl "libwebp=python3 $BENCH_DIR/libwebp_decode.py $VP8X_FILE $ITERS" \
+  --baseline libwebp \
   --warmup 1 --rounds 5 --bytes "$RGBA_BYTES" \
   --md-out "$OUT_DIR/bench_vp8x_alph.md" --json-out "$OUT_DIR/bench_vp8x_alph.json"
 

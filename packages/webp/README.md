@@ -24,7 +24,7 @@ Pure Pion RFC 9649 WebP codec (`RIFF/WEBP` + `VP8L` lossless decoder & encoder +
   - Frame header, quantization, segmentation, loop filter parameters, token probability updates, 1..8 partitions
   - Intra 16×16 (4+3 DC modes), Intra 4×4 (10 modes), Chroma 8×8 (4+3 DC modes), WHT16, 4×4 IDCT (zero-column fast path) & DC-only IDCT
   - Specialized H/V macroblock & subblock Normal and Simple Loop Filters on `FixedArray[Byte]` planes (zero COW, unsigned range flatness checks)
-  - BT.601 YUV420→RGBA8888 conversion (100% byte-identical to `golang.org/x/image/webp`)
+  - BT.601 limited-range YUV420→RGBA8888 conversion with libwebp-compatible fancy chroma upsampling
 - **VP8X + ALPH Alpha Channel**: Raw uncompressed & VP8L-compressed alpha planes, all 4 inverse filters (None / Horizontal / Vertical / Gradient), composited into RGBA8888.
 - **`DecodeLimits` Security Guard**: enforces `max_width` (16384), `max_height` (16384), `max_pixels` (16M), `max_output_bytes` (64 MiB), and `max_transform_depth` (4) before allocation.
 
@@ -60,7 +60,7 @@ sh packages/webp/bench/run_bench.sh
 
 > **Independent re-measure (2026-12-10)**: decoding against Go `x/image/webp` is **0.90×** (VP8L), **0.92×** (VP8) and **1.05×** (VP8X + ALPH); against C `libwebp 1.3.2` Pion takes 2.1× as long on VP8L (identical pixels) and 4.1× / 2.8× on VP8 / VP8X + ALPH (libwebp's pixels differ there). Lossless encoding is a time-for-size trade, not a like-for-like speedup: Pion 438.51 ms and 191,658 B for 10 images, `libwebp -z 0` 209.91 ms and 318,536 B, `-z 4` 2,438.80 ms and 169,396 B. Method: the packages' own `bench/` programs run from `AFK-surf/pion` `scripts/bench-packages.sh` on an idle Linux x86_64 host, 9 interleaved rounds, runs scaled to at least 100 ms; see the root [`BENCHMARKS.md`](../../BENCHMARKS.md), 「独立复测」.
 
-Head-to-head against Go `golang.org/x/image/webp` (`go1.24.4`) and in-process C `libwebp 1.5.0` (`-O2 -lwebp`), measured on Linux x86_64 with `scripts/bench_compare.py` (`warmup=1`, `rounds=5`, strictly interleaved). Each decode workload decodes a deterministic 512×512 WebP 30 times to RGBA8888 (30 MiB of RGBA; MB/s is RGBA output throughput). All implementations emit identical 1,048,576 B RGBA8888 output verified by SHA-256 on every round.
+The decode results below were collected before the VP8 color correction. Head-to-head against Go `golang.org/x/image/webp` (`go1.24.4`) and in-process C `libwebp 1.5.0` (`-O2 -lwebp`), measured on Linux x86_64 with `scripts/bench_compare.py` (`warmup=1`, `rounds=5`, strictly interleaved). Each decode workload decodes a deterministic 512×512 WebP 30 times to RGBA8888 (30 MiB of RGBA; MB/s is RGBA output throughput). All implementations emit identical 1,048,576 B RGBA8888 output verified by SHA-256 on every round.
 
 ### Decode (Linux x86_64, strictly interleaved 3-way vs prior `01ef1b7e` & Go `x/image/webp`)
 
