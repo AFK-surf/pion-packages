@@ -12,14 +12,15 @@ from doc_views import crypto_sha1, dtls, folio_reports, folio_text_gate, pkg_ben
 OUTPUTS = ("BENCHMARKS.md",)
 HISTORY = "docs/data/history/root"
 GIF = "docs/data/gif_encode_bench.json"
+GIF_LZW_FAST_PATH = "docs/data/gif_lzw_fast_path.json"
 GIF_PLAY = "docs/data/gif_play_bench.json"
 ZSTD = "docs/data/zstd_bench.json"
 RANGES = f"{HISTORY}/ranges.csv"
 RETEST = f"{HISTORY}/retest.json"
 TURN = "docs/data/turn_bench.json"
-SOURCES = (RANGES, RETEST, GIF, GIF_PLAY, TURN, ZSTD, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES,
-           *folio_text_gate.SOURCES, *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES,
-           *dtls.SOURCES, *sctp.SOURCES)
+SOURCES = (RANGES, RETEST, GIF, GIF_LZW_FAST_PATH, GIF_PLAY, TURN, ZSTD,
+           *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES, *folio_text_gate.SOURCES,
+           *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES, *dtls.SOURCES, *sctp.SOURCES)
 
 SOURCE_COMMIT = "0e40f34d99e9774099fbc039245088ba772cdb44"
 SOURCE_BLOB = "bc75a15ed2836d0fbe69c2c5e3c0148f967b861a"
@@ -90,6 +91,7 @@ def load_history(root):
 def validate(root):
     load_history(root)
     render_gif(root)
+    render_gif_lzw_fast_path(root)
     render_gif_play(root)
     render_turn(root)
 
@@ -196,6 +198,36 @@ def render_gif(root):
             f"{pion['peak_rss_bytes'] / 2**20:.2f} / {go['peak_rss_bytes'] / 2**20:.2f} | {ratio:.2f}× |"
         )
     return lines
+
+
+def render_gif_lzw_fast_path(root):
+    data = object_fields(read_json(root / GIF_LZW_FAST_PATH), (
+        "schema_version", "compiler_rev", "fixture", "baseline_version", "candidate_version", "arm", "linux",
+    ))
+    schema_version(data["schema_version"], 1)
+    arm = object_fields(data["arm"], ("host", "baseline_ms", "candidate_ms"))
+    linux = object_fields(data["linux"], ("host", "baseline_ir", "candidate_ir"))
+    times = [arm["baseline_ms"], arm["candidate_ms"]]
+    if any(len(samples) != 9 or min(map(finite_number, samples)) <= 0 for samples in times):
+        raise DocError(f"{GIF_LZW_FAST_PATH}: expected nine positive samples per encoder")
+    old_ir, new_ir = (finite_number(linux[key]) for key in ("baseline_ir", "candidate_ir"))
+    if min(old_ir, new_ir) <= 0:
+        raise DocError(f"{GIF_LZW_FAST_PATH}: expected positive instruction counts")
+    change = 100 * (statistics.median(new / old for old, new in zip(*times)) - 1)
+    return [
+        "### GIF LZW 编码热路径",
+        "",
+        f"{data['fixture']}，Pion `{data['compiler_rev'][:8]}` release。"
+        f"对照 `{data['baseline_version']}` 与 `{data['candidate_version']}` 的同一编码入口，"
+        f"九轮配对墙钟取每轮比值的中位数。[测量数据]({GIF_LZW_FAST_PATH})",
+        "",
+        "| 指标 | 基线 | 新版 | 变化 |",
+        "| --- | ---: | ---: | ---: |",
+        f"| {arm['host']} 墙钟中位数（ms） | {statistics.median(times[0]):.3f} | "
+        f"{statistics.median(times[1]):.3f} | {change:+.1f}%（配对） |",
+        f"| {linux['host']} Callgrind 指令数 | {old_ir:,.0f} | "
+        f"{new_ir:,.0f} | {100 * (new_ir / old_ir - 1):+.2f}% |",
+    ]
 
 
 def paired_ratio(reference, measured):
@@ -458,6 +490,8 @@ def render(root):
         *render_tiff(root),
         "",
         *render_gif(root),
+        "",
+        *render_gif_lzw_fast_path(root),
         "",
         *render_gif_play(root),
         "",
