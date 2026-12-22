@@ -11744,3 +11744,42 @@ pack loading. One warm-up and five interleaved rounds.
 Both outputs were 503,808 bytes per run with SHA-256
 `c47b5a00ca491965dfe6f8b25c2b3737500a3a137aff9aef218c120cb9c0d676`.
 See the [OpenCC benchmark instructions](packages/opencc/README.md#benchmark).
+
+## image_probe
+
+`sh packages/image_probe/bench/run_bench.sh`: the size of 8 in-memory files (PNG, GIF, three WebP layouts, a JPEG with a 24 KB EXIF segment, a 48-tile HEIC with a thumbnail, an AVIF with an alpha item; 61,108 B from `bench/gen_corpus.py`), 200,000 times each. stdout is the size of every file and a checksum over all rounds. Baseline: the Rust `imagesize` crate 0.14.0, Rust `--release` (`opt-level = 3`, `lto = "thin"`). Pion is `pionc build --release` with the compiler CI pins (`062d379d`), on a shared Xeon Platinum 8581C host.
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Ops: `1600000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rust` (`imagesize` 0.14.0) | **101.129** | 97.234 | 112.770 | **63.21** | 2.20 MiB | 1.00x (baseline) |
+| `pion` | 338.405 | 314.876 | 375.661 | 211.50 | **1.67 MiB** | 0.30x |
+
+Stdout SHA-256 verified identical across implementations and rounds: `19772e5579de2d97440d47af3e507cd48e068205f958babe5369258ac2ece1e8`.
+
+Pion is behind (`0.30x`). The two do not do the same work: `imagesize` takes the largest `ispe` of a HEIF file without looking up the primary item and does not read EXIF, while `image_probe` resolves `pitm` / `ipma` (50 entries in the HEIC) and the JPEG orientation. The HEIC and the AVIF take most of the Pion time (about 0.8 and 0.4 us each); the other files take about 0.1 us or less. These files are generated: real header layouts, with filler in place of the compressed pixels.
+
+### image_probe, encoded images
+
+The same drivers, compiler, crate, host and round count on 8 really encoded files (2,935,060 B) from `bench/gen_real_corpus.py`, 200,000 times each. Sources: libheif's example photos at commit `12a259a5882dd99d45ec5fc77e296a3b620d1e2e` (downloaded and checked by SHA-256, not stored in this repository), encoded in the other formats by ffmpeg `7.1.6-0+deb13u1` (Debian 13, one thread, bit-exact flags). Two runs of the script gave the same bytes; another ffmpeg version may not, and the script says so.
+
+| Input | Encoder | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| `a.png` | ffmpeg `png`, RGB | 960,706 | `4272336394facb0dc7f1405eaafe82f47ccefa6241a7841840b474f86d6a8e41` |
+| `b.gif` | ffmpeg `gif` | 193,538 | `74e7834e6cb70bee1e1d9e11112b3ec142f7e64538ebc8366c49ec80f32209fe` |
+| `c_vp8x.webp` | ffmpeg `libwebp`, quality 80, with an alpha plane | 118,910 | `1af37f7b5a38139d26dbd1281881988b1ee6f7d65d62d033c8ecec067f390fd0` |
+| `d_vp8l.webp` | ffmpeg `libwebp`, lossless | 554,326 | `3cc29bd234b736a2fab58eb5eb11fb6e41c7ff817e9cc5e693b4767fc6faf146` |
+| `e_vp8.webp` | ffmpeg `libwebp`, quality 80 | 120,642 | `f51bf56009f19d81fa50b172296ae5350bb3007250baf251dbdd17bfd0a7b641` |
+| `f.jpg` | ffmpeg `mjpeg`, `-q:v 3` | 155,220 | `2d3cc06430f86dfe7397472ac70b4d573967abd2d757b67a3b13ec37b21b93e7` |
+| `g.heic` | libheif `examples/example.heic` as is (thumbnail item included) | 718,114 | `7f8b363e4936c0666a25f64f3a92fda10bd8e5453be4592530b65a55dd98f3f2` |
+| `h.avif` | libheif `examples/example.avif` as is; the photo the others are encoded from | 113,604 | `54a0dc31d02b6f5d9d4b66027d4787861b7af15ffd8fab8eab963d10c5411469` |
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rust` (`imagesize` 0.14.0) | **95.531** | 75.740 | 132.951 | **59.71** | 4.76 MiB | 1.00x (baseline) |
+| `pion` | 216.059 | 174.621 | 238.172 | 135.04 | **4.30 MiB** | 0.44x |
+
+Stdout SHA-256 verified identical across implementations and rounds: `1a67ce407596aa2c864a1d828eed3229fcc86da2e55986cf628e0453d7d1560f` (800x533 for every file but the HEIC, 1280x854).
+
+Pion is behind here too (`0.44x`). The host is shared and the ratio moves between runs: the generated corpus, recorded above at `0.30x`, measured `0.50x` in the run that gave this table, so the two ratios do not show that real files are relatively faster.

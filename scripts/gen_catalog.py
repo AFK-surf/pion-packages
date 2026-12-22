@@ -418,6 +418,8 @@ PACKAGE_META = {
              ["gltf", "glb", "khronos", "3d", "mesh", "accessor", "pbr", "skin", "animation", "三维模型"]),
     "obj": ("media-graphics", "Wavefront OBJ and MTL reader: v/vt/vn/f/l, negative indices, N-gon triangulation, non-indexed mesh export",
             ["obj", "mtl", "wavefront", "3d", "mesh", "geometry", "material", "三维模型"]),
+    "image_probe": ("media-graphics", "Image header probe: format, size, orientation of PNG, JPEG, GIF, WebP, HEIF, AVIF; pixel limit",
+                    ["image", "probe", "dimensions", "size", "exif", "orientation", "heic", "avif", "pixel-bomb", "图片尺寸"]),
     "stl": ("media-graphics", "Binary and ASCII STL reader/writer: solid-header auto-detect, 64-bit checks, multi-solid ASCII, buffers",
             ["stl", "3d", "mesh", "cad", "binary", "ascii", "triangle", "三维模型"]),
     "webp": ("media-graphics", "WebP static image codec: VP8L lossless encode/decode, VP8 lossy and VP8X alpha",
