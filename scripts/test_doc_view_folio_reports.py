@@ -115,12 +115,29 @@ class FolioReportsTest(unittest.TestCase):
                 path.write_text(original)
 
     def test_quoted_values_must_be_on_the_cited_lines(self):
-        self.edit(LATER, lambda record: self.check(record, "steady_geomean").update(actual=0.7))
-        self.refuse("not on the cited lines")
+        record = json.loads((self.root / view.DATA / f"{LATER}.json").read_text())
+        check = self.check(record, "steady_geomean")
+        report, = record["reports"]
+        data = f"| Exact steady ratio | {check['actual']}x |\n".encode()
+        (self.root / report["path"]).write_bytes(data)
+        report["blob"] = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        check["source"].update(line_start=1, line_end=1)
+        record["checks"] = [check]
+        view.validate_record(self.root, record, LATER)
 
-    def test_records_survive_removal_of_the_old_reports(self):
-        (self.root / view.REPORTS / "w4-pion-rev-5b57c979-gate.md").unlink()
-        view.validate(self.root)
+        check["actual"] = 0.7
+        with self.assertRaisesRegex(DocError, "not on the cited lines"):
+            view.validate_record(self.root, record, LATER)
+
+    def test_retired_reports_stay_archived(self):
+        records = view.load(self.root)
+        for run, record in records.items():
+            if record["kind"] == "method" or run == "native-render-020":
+                continue
+            for report in record["reports"]:
+                path = Path(report["path"])
+                if path.parent == Path(view.REPORTS):
+                    self.assertFalse((self.root / path).exists(), path)
 
     def test_mirror_digests_are_frozen(self):
         path = self.root / view.MIRROR
@@ -138,14 +155,11 @@ class FolioReportsTest(unittest.TestCase):
         self.refuse("report-only checks differ from the frozen history")
 
     def test_quoted_values_are_frozen_after_their_report_moves(self):
-        (self.root / view.REPORTS / "w4-pion-rev-5b57c979-gate.md").unlink()
         self.edit(LATER, lambda record: self.check(record, "steady_geomean").update(actual=0.7))
         self.refuse("report-only checks differ from the frozen history")
 
     def test_superseded_report_values_are_frozen_after_their_report_moves(self):
         run = "w4-gate-f6e58b89"
-        record = json.loads((self.root / view.DATA / f"{run}.json").read_text())
-        (self.root / record["reports"][0]["path"]).unlink()
         self.edit(run, lambda record: next(
             check for check in record["checks"] if "reported" in check).update(reported=1.5))
         self.refuse("superseded report values differ from the frozen history")
