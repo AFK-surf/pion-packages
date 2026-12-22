@@ -34,7 +34,7 @@ CT_FUNCS = [
     "p384_scalar_valid_ct", "p384_be48_to_limbs_ct", "p384_limbs_to_be48_ct",
     "p384_limbs_is_zero_ct", "p384_add", "p384_scalarmult_ct", "p384_from_m", "p384_fmul",
     "ge_select_base", "p256_select_base",
-    "fe_cswap_pair", "poly1305_block", "blake3_g", "b3_compress",
+    "fe51_cswap_pair", "fe51_mul_121665", "poly1305_block", "blake3_g", "b3_compress",
     # ristretto255 (RFC 9496): secret scalars, secret-derived points and hashed (possibly password) input
     "r255_fe_is_zero_ct", "r255_fe_is_negative_ct", "r255_sqrt_ratio_m1", "r255_ge_cmov",
     "r255_scalarmult_ct", "r255_encode_ct", "r255_elligator_ct", "r255_sc_lt_l_ct", "r255_sc_mul_ct",
@@ -64,6 +64,8 @@ WIPE_FUNCS = {
 # Weighted call checks: inlining `p384_wipe_point` expands to 3 `wipe_u64_arr` calls.
 REQUIRED_WIPE_CHECKS = {
     "ge51_scalarmult_base": [("digits", {"wipe_int_arr": 1, "wipe_u32_arr": 1}, 1)],
+    "x25519_raw": [("scalar", {"wipe_int_arr": 1, "wipe_u32_arr": 1}, 1)],
+    "x25519_public_key": [("scalar", {"wipe_int_arr": 1, "wipe_u32_arr": 1}, 1)],
     "p384_ecdh": [
         ("wipe_u64_arr", {"wipe_u64_arr": 1}, 5),
         ("p384_wipe_point|inlined", {"p384_wipe_point": 3, "wipe_u64_arr": 1}, 11),
