@@ -376,6 +376,8 @@ PACKAGE_META = {
                           ["http", "structured-fields", "sfv", "rfc9651", "rfc8941", "headers", "priority", "permissions-policy", "结构化字段"]),
     "sparse_strip": ("media-graphics", "Antialiased sparse-strip path rasterizer with fills, strokes, clips and layers",
                      ["graphics", "rasterizer", "vello", "kurbo", "path", "clip"]),
+    "turn": ("web-net", "Sans-IO TURN client, ChannelData framing, and long-term authentication",
+             ["turn", "stun", "relay", "nat", "webrtc", "rfc8656"]),
     "stun": ("web-net", "RFC 8489 STUN codec with integrity/fingerprint and Sans-IO ICE state machine",
              ["stun", "ice", "webrtc", "nat", "turn", "fingerprint", "穿透"]),
     "svg": ("markup-docs", "SVG path parsing, transforms, exact geometry, DOM, shape-to-path and SVGO-style optimizer",
