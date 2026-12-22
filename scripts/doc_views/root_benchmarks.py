@@ -17,7 +17,7 @@ SOURCES = (RANGES, RETEST, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOUR
 SOURCE_COMMIT = "0e40f34d99e9774099fbc039245088ba772cdb44"
 SOURCE_BLOB = "bc75a15ed2836d0fbe69c2c5e3c0148f967b861a"
 SOURCE_LINES = 11894
-SOURCE_URL = f"https://github.com/AFK-surf/pion-packages/blob/{SOURCE_COMMIT}/BENCHMARKS.md"
+SOURCE_URL = f"https://github.com/AFK-surf/pion-packages/blob/{SOURCE_COMMIT}/BENCHMARKS.md?plain=1"
 SNAPSHOT_DIGEST = "be5660088065029a39be8ce600dff239b73147f2b375c3800686cb70cbf68a79"
 RANGE_COLUMNS = {
     "line_start": int, "line_end": int, "source_commit": str, "source_blob": str,
