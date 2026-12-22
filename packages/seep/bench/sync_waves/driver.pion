@@ -1,0 +1,169 @@
+import "base64"
+import "dstate_sync"
+
+fn wave_ok[T](result : Result[T, SeepError]) -> T {
+  match result {
+    Ok(value) => value
+    Err(error) => panic("sync wave failed: " + error.to_string())
+  }
+}
+
+fn wave_bytes(size : Int, seed : Int) -> Bytes {
+  let bytes = Bytes::new(size)
+  for i in 0..<size { bytes[i] = ((i + seed) & 255).to_byte() }
+  bytes
+}
+
+fn wave_entropy(seed : Int) -> ConnectionEntropy {
+  ConnectionEntropy::{
+    random: wave_bytes(32, seed),
+    client_seed: wave_bytes(64, seed + 32),
+    kem_randomness: wave_bytes(32, seed + 96),
+    ephemeral_randomness: wave_bytes(32, seed + 128),
+  }
+}
+
+struct WavePeer {
+  engine : SeepEngine
+  journal : dstate_sync::SyncStore
+}
+
+struct WaveLink {
+  peers : Array[WavePeer]
+  mut events : Array[(Int, SeepEvent)]
+  mut now : Int64
+}
+
+fn WaveLink::write(self : WaveLink, node : Int, id : Int, bytes : Bytes) -> Unit {
+  let mut offset = 0
+  while offset < bytes.length() {
+    let end = if bytes.length() - offset > 1024 { offset + 1024 } else { bytes.length() }
+    self.events.push((1 - node, SeepEvent::BytesReceived(id, bytes.slice(offset, end))))
+    offset = end
+  }
+}
+
+fn WaveLink::pump(self : WaveLink) -> Unit {
+  let mut steps = 0
+  while self.events.length() > 0 {
+    let events = self.events
+    self.events = []
+    for delivery in events {
+      let (node, event) = delivery
+      let peer = self.peers[node]
+      steps = steps + 1
+      if steps > 100000 { panic("sync wave did not quiesce") }
+      for effect in peer.engine.step(event, self.now) {
+        match effect {
+          Write(id, bytes) => self.write(node, id, bytes)
+          PersistDelta(token, batch) => {
+            if peer.journal.apply_batch_checked(batch).is_err() { panic("journal rejected delta") }
+            self.events.push((node, SeepEvent::DurableAck(token, true)))
+          }
+          Authenticated(_, _) => ()
+          Fault(_, error) => panic("sync wave engine fault: " + error.to_string())
+          _ => panic("unexpected effect in sync wave")
+        }
+      }
+    }
+  }
+}
+
+fn wave_record(actor : Bytes, seq : Int64) -> dstate_sync::RecordClock {
+  dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq, seq, actor)
+}
+
+fn wave_batch(actor : Bytes, lo : Int, hi : Int) -> dstate_sync::DeltaBatch {
+  let batch = dstate_sync::DeltaBatch::empty()
+  for i in lo..<hi {
+    let index = i + 1
+    let seq = index.to_int64() * 2L - 1L
+    let birth = wave_record(actor, seq)
+    let edit = wave_record(actor, seq + 1L)
+    let key = "item-" + index.to_string()
+    batch.entities.push((key, dstate_sync::EntityLifecycle::live(birth)))
+    batch.cells.push(dstate_sync::Cell::new(key, "label", birth, edit, dstate_sync::CellValue::Str("sample")))
+  }
+  let _ = batch.ctx.insert_range(actor, 2L * lo.to_int64() + 1L, 2L * hi.to_int64())
+  batch
+}
+
+pub fn sync_wave_benchmark(groups : Int, metrics : Bool) -> String {
+  let domain = wave_ok(AppDomain::new(SeepAppProfile::{
+    app_id: "example-notes", major_version: 1, invite_prefix: "EXM3", legacy_invite_prefixes: [],
+  }))
+  let a = wave_ok(DeviceIdentity::generate(domain, wave_bytes(32, 801), wave_bytes(32, 833), wave_bytes(64, 865)))
+  let b = wave_ok(DeviceIdentity::generate(domain, wave_bytes(32, 802), wave_bytes(32, 834), wave_bytes(64, 866)))
+  let key = wave_bytes(32, 194)
+  let roster = wave_ok(SignedRoster::create(domain, wave_bytes(32, 99), a, key, wave_bytes(32, 87), wave_bytes(32, 88)))
+  let _ = wave_ok(roster.sign_admit(a, b.device_card(), wave_bytes(32, 1), key, wave_bytes(32, 301), wave_bytes(32, 89)))
+  let peers : Array[WavePeer] = []
+  for identity in [a, b] {
+    let journal = dstate_sync::SyncStore::new()
+    let retired = dstate_sync::DeltaBatch::empty()
+    let dead = b.device_card().actor_id()
+    let _ = retired.ctx.insert_dot(dead, 1L)
+    if journal.apply_batch_checked(retired).is_err() { panic("retired seed rejected") }
+    let engine = wave_ok(SeepEngine::new(domain, identity, roster, wave_ok(roster.open_epoch(identity)), journal))
+    peers.push(WavePeer::{ engine, journal })
+  }
+  let left = peers[0]
+  let right = peers[1]
+  let id = 1
+  let link = WaveLink::{
+    peers, now: 0L, events: [
+      (1, SeepEvent::Accepted(id, wave_entropy(97))),
+      (0, SeepEvent::Dialed(id, b.device_card().fingerprint(), wave_entropy(1))),
+    ],
+  }
+  link.pump()
+  let actor = a.device_card().actor_id()
+  let size = groups * 9
+  let mut lo = 0
+  let mut wave = 0
+  while lo < size {
+    let hi = if lo + 185 < size { lo + 185 } else { size }
+    link.now = link.now + 35L
+    link.events.push((0, SeepEvent::LocalDelta(wave_batch(actor, lo, hi))))
+    link.pump()
+    guard right.engine.connections.get(id) is Some(conn) else { panic("missing benchmark connection") }
+    let effects : Array[SeepEffect] = []
+    // Receipt offers are sent even when the sender's last summary is unchanged.
+    wave_ok(right.engine.send_offer(conn, [hi], effects))
+    for effect in effects {
+      if effect is SeepEffect::Write(stream, bytes) { link.write(1, stream, bytes) }
+    }
+    link.pump()
+    // Sample a first follow-up every four waves, independent of the
+    // connection's duplicate-offer suppression. Both peers know the
+    // retired seed; it is a non-empty context with zero receiving-side gain.
+    let ahead = left.engine.store.causal_context()
+    if wave % 4 == 0 && !right.engine.store.has_causal_context(ahead) {
+      guard left.engine.connections.get(id) is Some(peer) else { panic("missing benchmark connection") }
+      let request : Array[SeepEffect] = []
+      wave_ok(left.engine.lease(peer, WantBody::FollowUpDelta(ahead), request))
+      for effect in request {
+        if effect is SeepEffect::Write(stream, bytes) { link.write(0, stream, bytes) }
+      }
+      link.pump()
+    }
+    lo = hi
+    wave = wave + 1
+  }
+  let tail = dstate_sync::DeltaBatch::empty()
+  let seq = size.to_int64() * 2L + 1L
+  tail.cells.push(dstate_sync::Cell::new("item-1", "tail", wave_record(actor, 1L), wave_record(actor, seq), dstate_sync::CellValue::Str("tail")))
+  let _ = tail.ctx.insert_dot(actor, seq)
+  link.events.push((0, SeepEvent::LocalDelta(tail)))
+  link.pump()
+  link.now = link.now + 1001L
+  link.events.push((0, SeepEvent::Timer))
+  link.events.push((1, SeepEvent::Timer))
+  link.pump()
+  if left.journal.entity_count() != size || right.journal.entity_count() != size ||
+  left.journal.canonical_projection() != right.journal.canonical_projection() ||
+  !left.journal.causal_context().equals(right.journal.causal_context()) ||
+  left.engine.summary() != right.engine.summary() { panic("sync wave did not converge") }
+  let digest = base64::hex_encode(left.engine.summary())
+  if metrics { digest + " " + wave_metrics(left.engine, right.engine) } else { digest }
+}

@@ -11703,6 +11703,30 @@ the same AMD Ryzen 7 8845HS Linux x86_64 host with one warmup and five interleav
 Every run produced 37,218 stdout bytes with SHA-256
 `850d4fb827ed5497fe3f9a582d71d41c3b1db917172e3e8ece7c913c6ea3b7f9`.
 
+### Seep sync waves
+
+`python3 packages/seep/bench/sync_waves/run.py` drives two engines over
+TLS with up to 185 entities per wave, lagging offers, sampled retired-context
+follow-ups, and a cell-only tail. Each group contains nine entities.
+The baseline (`457fccec`) and indexed paths share one release executable
+built with Pion `062d379d`. The same verified ELF ran in all three environments.
+The table reports all five measured pairs after one warmup on a low-load
+Linux x86-64 KVM guest with an AMD Ryzen 7 7745HX.
+
+| Groups | Variant | Median (ms) | Min (ms) | P95 (ms) | Entities/s | Peak RSS (MB) |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | Baseline | 1454.4 | 1420.1 | 1534.2 | 6,188 | 97.4 |
+| 1,000 | Indexed | 337.6 | 333.4 | 346.5 | 26,659 | 84.5 |
+| 2,000 | Baseline | 5169.7 | 5099.2 | 5530.5 | 3,482 | 190.8 |
+| 2,000 | Indexed | 754.4 | 708.3 | 761.0 | 23,859 | 165.9 |
+| 4,000 | Baseline | 19341.8 | 19275.9 | 19504.0 | 1,861 | 378.0 |
+| 4,000 | Indexed | 1637.0 | 1594.6 | 1691.1 | 21,991 | 326.9 |
+
+The 2,000-to-4,000-group wall-time ratio fell from **3.741×**
+to **2.170×**. The indexed process CPU ratio was **2.198×**.
+The initial shared-host and independent Intel VM retests measured
+indexed wall ratios of 2.474× and 2.361×, respectively.
+
 ## par
 
 `sh packages/par/bench/run_bench.sh`: `N` items of `K` xorshift32 steps each, on 4 workers, against a Go goroutine pool that claims items from the same kind of atomic counter (Go 1.24.4). `map` keeps input order and folds the results into a hash; `pipe` sends each result through a queue of 8 to one consumer. `pion_1_worker` is `packages/par` with one worker (for `pipe`, one producer thread and the consumer). `pionc build --release`, compiler `062d379d`.
