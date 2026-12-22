@@ -1,0 +1,467 @@
+///| Correlated `JOIN tbl AS c ON c.rowid IN (<subquery>)` execution and EQP support:
+///| evaluates the `IN` subquery once per outer row, deduplicates exact `Int64` rowids,
+///| and probes `c` directly via `INTEGER PRIMARY KEY` (`get_row_by_rowid`).
+
+fn value_to_exact_rowid(v : Value) -> Option[Int64] {
+  match v {
+    Integer(i) => Some(i)
+    Null | Blob(_) => None
+    Real(f) => {
+      if f != f { return None }
+      if f < -9223372036854775808.0 || f >= 9223372036854775808.0 { return None }
+      let iv = f.to_int64()
+      if compare_values(Integer(iv), Real(f), sqlite_verify_core::Collation::Binary) == 0 {
+        Some(iv)
+      } else {
+        None
+      }
+    }
+    Text(_) =>
+    match apply_affinity(v, AffInteger) {
+      Integer(i) => Some(i)
+      Real(f) => value_to_exact_rowid(Real(f))
+      _ => None
+    }
+  }
+}
+
+fn is_join_right_rowid_expr(
+  schema : TableSchema,
+  ralias : String,
+  expr : Expr,
+  left_cols : Array[BoundCol],
+) -> Bool {
+  match expr {
+    Column(tbl_opt, col_name) => {
+      match tbl_opt {
+        Some(t) => if !ascii_eq_ignore_case(t, ralias) { return false }
+        None => {
+          for lc in left_cols {
+            if ascii_eq_ignore_case(lc.col_name, col_name) {
+              return false
+            }
+          }
+        }
+      }
+      if is_rowid_name(col_name) && schema.find_column(col_name) is None {
+        return true
+      }
+      match schema.rowid_alias_col {
+        Some(idx) => ascii_eq_ignore_case(schema.columns[idx].name, col_name)
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+fn join_cond_has_rowid_in_subquery[C : ReadCatalog](
+  catalog : C,
+  right_ref : TableRef,
+  cond : JoinCondition,
+  ctx : EvalCtx,
+) -> Bool {
+  let (table_name, alias_opt) = match right_ref {
+    RefTable(_, tn, al, NoIndexHint) => (tn, al)
+    _ => return false
+  }
+  if find_cte_in_list(ctx.ctes, table_name) is Some(_) || is_sqlite_schema_name(table_name) {
+    return false
+  }
+  let schema = match catalog.get_table(table_name) {
+    Some(s) if !s.without_rowid => s
+    _ => return false
+  }
+  let ralias = match alias_opt { Some(a) => a; None => schema.name }
+  let on_expr = match cond { JoinOn(e) => e; _ => return false }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(on_expr, conjuncts)
+  conjuncts.length() > 0 && conjuncts[0] is InSubquery(lhs, _, false) && is_rowid_target_expr(schema, ralias, lhs)
+}
+
+fn sort_i64_asc(arr : Array[Int64]) -> Unit {
+  let n = arr.length()
+  let mut i = 1
+  while i < n {
+    let key = arr[i]
+    let mut j = i - 1
+    while j >= 0 && arr[j] > key {
+      arr[j + 1] = arr[j]
+      j = j - 1
+    }
+    arr[j + 1] = key
+    i = i + 1
+  }
+}
+
+fn try_exec_join_rowid_in_subquery[C : ReadCatalog](
+  catalog : C,
+  join_type : JoinType,
+  left : BoundSource,
+  right_ref : TableRef,
+  cond : JoinCondition,
+  params : QueryParams,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+  proj_map : Option[Map[String, Array[Bool]]],
+) -> Result[Option[BoundSource], SqlError] {
+  match join_type {
+    Inner | Cross | Left => ()
+    _ => return Ok(None)
+  }
+  let (table_name, alias_opt) = match right_ref {
+    RefTable(_, tn, al, NoIndexHint) => (tn, al)
+    _ => return Ok(None)
+  }
+  if find_cte_in_list(ctx.ctes, table_name) is Some(_) || is_sqlite_schema_name(table_name) {
+    return Ok(None)
+  }
+  let schema = match catalog.get_table(table_name) {
+    Some(s) if !s.without_rowid => s
+    _ => return Ok(None)
+  }
+  let on_expr = match cond { JoinOn(e) => e; _ => return Ok(None) }
+  let ralias = match alias_opt { Some(a) => a; None => schema.name }
+  let rcols : Array[BoundCol] = []
+  for c in schema.columns {
+    rcols.push(BoundCol::{
+      table_alias: ralias,
+      col_name: c.name,
+      affinity: c.affinity,
+      collation: c.collation,
+      hidden_unqualified: false,
+      hidden_star: false,
+    })
+  }
+  let combined_cols : Array[BoundCol] = []
+  for lc in left.cols { combined_cols.push(lc) }
+  for rc in rcols { combined_cols.push(rc) }
+  let combined_flags : Array[(String, Bool)] = []
+  for f in left.table_rowid_flags { combined_flags.push(f) }
+  combined_flags.push((ralias, true))
+  let outer_plus_left = execution_outer_meta(ctx)
+  outer_plus_left.push(OuterMeta::{ cols: left.cols, rowid_flags: left.table_rowid_flags })
+  let outer_plus_both = execution_outer_meta(ctx)
+  outer_plus_both.push(OuterMeta::{ cols: combined_cols, rowid_flags: combined_flags })
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(on_expr, conjuncts)
+  // Only allow c.rowid IN (<subquery>) as the leading ON conjunct so preceding
+  // conjuncts keep exact left-to-right short-circuiting and never evaluate IN early.
+  let sub = match (if conjuncts.length() > 0 { Some(conjuncts[0]) } else { None }) {
+    Some(InSubquery(lhs, s, false)) if is_join_right_rowid_expr(schema, ralias, lhs, left.cols) => {
+      if select_refs_right_table(catalog, s, ralias, rcols, ctx, visited_views) {
+        return Ok(None)
+      }
+      if validate_select_ctx(catalog, s, outer_plus_left, ctx.ctes, visited_views, ctx.ext) is Ok(()) &&
+      validate_select_ctx(catalog, s, outer_plus_both, ctx.ctes, visited_views, ctx.ext) is Ok(()) {
+        s
+      } else {
+        return Ok(None)
+      }
+    }
+    _ => return Ok(None)
+  }
+  let mut residual_on : Option[Expr] = None
+  let mut ci = 1
+  while ci < conjuncts.length() {
+    residual_on = Some(match residual_on {
+      Some(prev) => Binary(And, prev, conjuncts[ci])
+      None => conjuncts[ci]
+    })
+    ci = ci + 1
+  }
+  let bound_residual = match residual_on {
+    Some(e) => Some(prebind_expr_slots(e, combined_cols))
+    None => None
+  }
+  let right_needed_mask : Option[Array[Bool]] = match proj_map {
+    Some(pm) => pm.get(ascii_lower_string(ralias))
+    None => None
+  }
+  let right_nulls : Array[Value] = []
+  let right_zero_subs : Array[Int] = []
+  for _ in rcols {
+    right_nulls.push(Null)
+    right_zero_subs.push(0)
+  }
+  let null_right = EvalRow::{ values: right_nulls, table_rowids: [(ralias, true, None)] }
+  let out_rows : Array[EvalRow] = []
+  let out_subs : Array[Array[Int]] = []
+  let has_left_subs = left.row_subtypes.length() > 0
+  let mut li = 0
+  while li < left.rows.length() {
+    let lr = left.rows[li]
+    let lsub = if li < left.row_subtypes.length() { left.row_subtypes[li] } else { [] }
+    let sub_ctx = ctx.push_outer(left.cols, lr).with_row_subtypes([])
+    let (sub_res, _, _) = execute_select_full(catalog, sub, params, sub_ctx, visited_views)?
+    if sub_res.columns.length() != 1 {
+      return Err(Bind("sub-select returns " + sub_res.columns.length().to_string() + " columns - expected 1"))
+    }
+    let seen : Map[Int64, Bool] = Map::new()
+    let rowids : Array[Int64] = []
+    for sr in sub_res.rows {
+      if sr.length() > 0 {
+        match value_to_exact_rowid(sr[0]) {
+          Some(rid) =>
+          if seen.get(rid) is None {
+            seen.set(rid, true)
+            rowids.push(rid)
+          }
+          None => ()
+        }
+      }
+    }
+    sort_i64_asc(rowids)
+    let mut matched_any = false
+    for rid in rowids {
+      tick_vm_step(ctx.ext)?
+      let row_opt = match (ctx.ext.get_row_by_rowid_projected, right_needed_mask) {
+        (Some(f), Some(mask)) => f(table_name, rid, mask)?
+        _ => catalog.get_row_by_rowid(table_name, rid)?
+      }
+      match row_opt {
+        Some(row) => {
+          let rr = EvalRow::{ values: row.values, table_rowids: [(ralias, true, row.rowid)] }
+          let merged = merge_eval_rows(lr, rr)
+          let msub : Array[Int] = []
+          if has_left_subs {
+            let mut si = 0
+            while si < left.cols.length() {
+              msub.push(if si < lsub.length() { lsub[si] } else { 0 })
+              si = si + 1
+            }
+            for z in right_zero_subs { msub.push(z) }
+          }
+          let res_ctx = if has_left_subs { ctx.with_row_subtypes(msub) } else { ctx }
+          let ok = match bound_residual {
+            None => true
+            Some(res_expr) => eval_predicate(catalog, res_expr, combined_cols, merged, None, params, res_ctx)?
+          }
+          if ok {
+            matched_any = true
+            out_rows.push(merged)
+            if has_left_subs {
+              out_subs.push(msub)
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    if !matched_any && join_type is Left {
+      out_rows.push(merge_eval_rows(lr, null_right))
+      if has_left_subs {
+        let msub : Array[Int] = []
+        let mut si = 0
+        while si < left.cols.length() {
+          msub.push(if si < lsub.length() { lsub[si] } else { 0 })
+          si = si + 1
+        }
+        for z in right_zero_subs { msub.push(z) }
+        out_subs.push(msub)
+      }
+    }
+    li = li + 1
+  }
+  Ok(Some(BoundSource::{ cols: combined_cols, table_rowid_flags: combined_flags, rows: out_rows, row_subtypes: out_subs }))
+}
+
+fn bound_cols_has_name(cols : Array[BoundCol], name : String) -> Bool {
+  for c in cols {
+    if ascii_eq_ignore_case(c.col_name, name) { return true }
+  }
+  false
+}
+
+fn expr_refs_right_table[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  ralias : String,
+  rcols : Array[BoundCol],
+  local_aliases : Array[String],
+  local_cols : Array[BoundCol],
+  local_has_single_rowid : Bool,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+) -> Bool {
+  let found = [false]
+  match expr {
+    Column(Some(q), _) =>
+    if !str_array_contains_icase(local_aliases, q) && ascii_eq_ignore_case(q, ralias) {
+      return true
+    }
+    Column(None, col_name) => {
+      let locally_bound = bound_cols_has_name(local_cols, col_name) ||
+      (local_has_single_rowid && is_rowid_name(col_name))
+      if !locally_bound && (bound_cols_has_name(rcols, col_name) || is_rowid_name(col_name)) {
+        return true
+      }
+    }
+    _ => visit_expr_parts(
+      expr,
+      fn(child) {
+        if !found[0] &&
+        expr_refs_right_table(catalog, child, ralias, rcols, local_aliases, local_cols, local_has_single_rowid, ctx, visited_views) {
+          found[0] = true
+        }
+      },
+      fn(s) {
+        if !found[0] && select_refs_right_table(catalog, s, ralias, rcols, ctx, visited_views) {
+          found[0] = true
+        }
+      },
+      fn(s) {
+        if !found[0] && select_refs_right_table(catalog, s, ralias, rcols, ctx, visited_views) {
+          found[0] = true
+        }
+      },
+    )
+  }
+  found[0]
+}
+
+fn tref_refs_right_table[C : ReadCatalog](
+  catalog : C,
+  tref : TableRef,
+  ralias : String,
+  rcols : Array[BoundCol],
+  local_aliases : Array[String],
+  local_cols : Array[BoundCol],
+  local_has_single_rowid : Bool,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+) -> Bool {
+  match tref {
+    RefTable(_, _, _, _) => false
+    RefSubquery(sub, _) => select_refs_right_table(catalog, sub, ralias, rcols, ctx, visited_views)
+    RefTableValued(_, args, _) => {
+      for arg in args {
+        if expr_refs_right_table(catalog, arg, ralias, rcols, local_aliases, local_cols, local_has_single_rowid, ctx, visited_views) {
+          return true
+        }
+      }
+      false
+    }
+    RefJoin(l, _, r, cond) => {
+      if tref_refs_right_table(catalog, l, ralias, rcols, local_aliases, local_cols, local_has_single_rowid, ctx, visited_views) ||
+      tref_refs_right_table(catalog, r, ralias, rcols, local_aliases, local_cols, local_has_single_rowid, ctx, visited_views) {
+        return true
+      }
+      match cond {
+        JoinOn(e) => expr_refs_right_table(catalog, e, ralias, rcols, local_aliases, local_cols, local_has_single_rowid, ctx, visited_views)
+        _ => false
+      }
+    }
+  }
+}
+
+fn select_refs_right_table[C : ReadCatalog](
+  catalog : C,
+  sel : SelectStmt,
+  ralias : String,
+  rcols : Array[BoundCol],
+  ctx : EvalCtx,
+  visited_views : Array[String],
+) -> Bool {
+  if sel.with_clause is Some(wc) {
+    for cte in wc.ctes {
+      if select_refs_right_table(catalog, cte.query, ralias, rcols, ctx, visited_views) { return true }
+    }
+  }
+  let local_aliases : Array[String] = []
+  if sel.from is Some(tref) {
+    collect_tref_aliases(tref, local_aliases)
+  }
+  let (local_cols, local_flags) = match bind_from_schema_ctx(catalog, sel.from, [], ctx.ctes, visited_views, ctx.ext) {
+    Ok(pair) => pair
+    Err(_) => ([], [])
+  }
+  let mut rowid_count = 0
+  for f in local_flags {
+    if f.1 { rowid_count = rowid_count + 1 }
+  }
+  let local_has_single_rowid = rowid_count == 1
+  let check = fn(e : Expr) -> Bool {
+    expr_refs_right_table(catalog, e, ralias, rcols, local_aliases, local_cols, local_has_single_rowid, ctx, visited_views)
+  }
+  if sel.from is Some(tref) &&
+  tref_refs_right_table(catalog, tref, ralias, rcols, local_aliases, local_cols, local_has_single_rowid, ctx, visited_views) {
+    return true
+  }
+  if sel.where_clause is Some(w) && check(w) { return true }
+  for item in sel.columns {
+    if item is SelectItem::Expr(e, _, _) && check(e) { return true }
+  }
+  if sel.values_rows is Some(vrows) {
+    for vrow in vrows {
+      for ve in vrow {
+        if check(ve) { return true }
+      }
+    }
+  }
+  for g in sel.group_by {
+    if check(g) { return true }
+  }
+  if sel.having is Some(h) && check(h) { return true }
+  for ob in sel.order_by {
+    if check(ob.expr) { return true }
+  }
+  if sel.limit is Some(le) && check(le) { return true }
+  if sel.offset is Some(oe) && check(oe) { return true }
+  for term in sel.compound_terms {
+    if select_refs_right_table(catalog, term.1, ralias, rcols, ctx, visited_views) { return true }
+  }
+  false
+}
+
+fn find_eqp_rowid_in_subquery[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  rcols : Array[BoundCol],
+  where_clause : Option[Expr],
+  join_on : Option[Expr],
+  outer_aliases : Array[String],
+  ctx : EvalCtx,
+) -> Option[(SelectStmt, Bool)] {
+  if schema.without_rowid { return None }
+  let pred = match join_on {
+    Some(oe) => oe
+    None => match where_clause { Some(w) => w; None => return None }
+  }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(pred, conjuncts)
+  if conjuncts.length() == 0 { return None }
+  // When in a JOIN ON clause, only match the leading conjunct to stay aligned
+  // with left-to-right short-circuiting in execution.
+  let limit_n = if join_on is Some(_) { 1 } else { conjuncts.length() }
+  let mut ci = 0
+  while ci < limit_n {
+    if conjuncts[ci] is InSubquery(lhs, sub, false) && is_rowid_target_expr(schema, alias, lhs) {
+      if select_refs_right_table(catalog, sub, alias, rcols, ctx, []) {
+        ci = ci + 1
+        continue
+      }
+      let self_valid = validate_select_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) is Ok(())
+      if !self_valid && outer_aliases.length() == 0 {
+        ci = ci + 1
+        continue
+      }
+      let is_correlated = !self_valid
+      return Some((sub, is_correlated))
+    }
+    ci = ci + 1
+  }
+  None
+}
+
+fn make_eqp_outer_ctx(ctx : EvalCtx, outer_aliases : Array[String]) -> EvalCtx {
+  if outer_aliases.length() == 0 {
+    return ctx
+  }
+  let rowids : Array[(String, Bool, Option[Int64])] = []
+  for a in outer_aliases {
+    rowids.push((a, true, None))
+  }
+  ctx.push_outer([], EvalRow::{ values: [], table_rowids: rowids })
+}
