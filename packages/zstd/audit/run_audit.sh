@@ -1,6 +1,6 @@
 #!/bin/sh
 # One-shot red-team audit for packages/zstd (RT-zstd, see REPORT.md).
-#   sh packages/zstd/audit/run_audit.sh [all|quick|build|static|unit|cases|xxhash|valid|crafted|fuzz|determinism|encoder|dos|smoke|bench|inject]
+#   sh packages/zstd/audit/run_audit.sh [all|quick|build|static|unit|cases|xxhash|valid|crafted|fuzz|determinism|encoder|dos|smoke|bench|inject|reads]
 # (single sections need a previous `build`)
 # Requires: pionc (~/.pion/bin), node (wasm32 runtime), the official zstd CLI (v1.5.7 was used), cargo (oracle:
 # pure safe Rust ruzstd =0.9.0 + C libzstd 1.5.7 through zstd =0.13.3, --locked; crate cache when offline),
@@ -104,10 +104,10 @@ static() {
   echo "  module-level let mut: $n"; [ "$n" = 0 ] || fail "module-level let mut"
   m=$(grep -hE '^(pub )?let [a-zA-Z_0-9]+ *(: *[A-Za-z]|=)' "$PKG_DIR"/src/*.pion)
   nm=$(printf '%s\n' "$m" | grep -c .)
-  # Only integer constants and the eight immutable codec tables are allowed (length codes, the
-  # baked predefined decoding tables, the fixed-point log2 mantissas). The spawn probe below
+  # Only integer constants and the eleven immutable codec tables are allowed (length codes,
+  # what symbols add to decoding tables, the baked predefined tables, the fixed-point log2 mantissas). The spawn probe below
   # also checks transitive access to these tables.
-  ns=$(printf '%s\n' "$m" | grep -cvE ': (Int|UInt|UInt64|Int64) = -?(0x)?[0-9A-Fa-f]+(U|UL|L)?$|^let (ll|ml)_(base|bits) : ImmArray\[Int\] = \[$|^let predef_(ll|of|ml)_entries : ImmArray\[Int64\] = predef_seq_entries\($|^let log2_mant : ImmArray\[Int\] = build_log2_mant\(\)$')
+  ns=$(printf '%s\n' "$m" | grep -cvE ': (Int|UInt|UInt64|Int64) = -?(0x)?[0-9A-Fa-f]+(U|UL|L)?$|^let (ll|ml)_(base|bits) : ImmArray\[Int\] = \[$|^let predef_(ll|of|ml)_entries : ImmArray\[Int64\] = predef_seq_entries\($|^let (ll|ml)_symbols : ImmArray\[Int64\] = seq_symbols\(|^let of_symbols : ImmArray\[Int64\] = offset_symbols\(\)$|^let log2_mant : ImmArray\[Int\] = build_log2_mant\(\)$')
   echo "  module-level lets: $nm ($ns unexpected)"; [ "$ns" = 0 ] || fail "unexpected module-level binding"
   n=$(printf '%s\n' "$SRC" | grep -cE 'Double|Float|to_double|\.to_float')
   echo "  Double / Float: $n"; [ "$n" = 0 ] || fail "floating point in src"
@@ -368,6 +368,11 @@ inject() {
   $PY "$AUDIT_DIR/diff/inject.py" "$PKG_DIR" "$AUDIT_OUT/inject" || fail "an injected bug was not caught"
 }
 
+reads() {
+  echo "==> reads: every read of the sequences bitstream stays inside its buffer (checked in an isolated copy)"
+  $PY "$AUDIT_DIR/diff/reads.py" "$PKG_DIR" "$AUDIT_OUT/reads" || fail "a bitstream read left its buffer, or the check missed one"
+}
+
 summary() {
   echo "==> summary"
   [ -n "$INFO" ] && echo "  INFO (not blocking):$INFO"
@@ -383,9 +388,9 @@ summary() {
 }
 
 case "$SECTION" in
-  all) build; static; unit; cases; xxhash; valid; crafted; fuzz; determinism; encoder; dos; smoke; bench; inject; summary ;;
+  all) build; static; unit; cases; xxhash; valid; crafted; fuzz; determinism; encoder; dos; smoke; bench; inject; reads; summary ;;
   quick) build; unit; cases; xxhash; valid; crafted; fuzz; encoder; summary ;;
-  build | static | unit | cases | xxhash | valid | crafted | fuzz | determinism | encoder | dos | smoke | bench | inject) "$SECTION"; summary ;;
+  build | static | unit | cases | xxhash | valid | crafted | fuzz | determinism | encoder | dos | smoke | bench | inject | reads) "$SECTION"; summary ;;
   *) echo "unknown section $SECTION"; exit 2 ;;
 esac
 exit $RC

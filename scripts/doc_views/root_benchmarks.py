@@ -13,10 +13,11 @@ OUTPUTS = ("BENCHMARKS.md",)
 HISTORY = "docs/data/history/root"
 GIF = "docs/data/gif_encode_bench.json"
 GIF_PLAY = "docs/data/gif_play_bench.json"
+ZSTD = "docs/data/zstd_bench.json"
 RANGES = f"{HISTORY}/ranges.csv"
 RETEST = f"{HISTORY}/retest.json"
 TURN = "docs/data/turn_bench.json"
-SOURCES = (RANGES, RETEST, GIF, GIF_PLAY, TURN, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES,
+SOURCES = (RANGES, RETEST, GIF, GIF_PLAY, TURN, ZSTD, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES,
            *folio_text_gate.SOURCES, *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES,
            *dtls.SOURCES)
 
@@ -376,6 +377,41 @@ def render_dtls(root):
     return lines
 
 
+def render_zstd(root):
+    data = object_fields(read_json(root / ZSTD), (
+        "schema_version", "pionc", "old", "libzstd", "warmup", "rounds", "hosts", "cases",
+    ))
+    schema_version(data["schema_version"], 1)
+    lines = [
+        "### Zstandard 解码与压缩热循环",
+        "",
+        f"同一编译器 Pion `{data['pionc'][:8]}` release 构建本版与 {data['old']}，对照 {data['libzstd']}。"
+        f"1 MiB 语料，预热 {data['warmup']} 轮，交替采样 {data['rounds']} 轮，stdout 逐字节一致。"
+        "倍率为逐轮配对比值的中位数与自助法 95% 区间，含进程启动。"
+        f"[复现脚本](packages/zstd/bench/run_bench.sh) · [原始采样、RSS 与 SHA-256]({ZSTD})",
+        "",
+        *(f"- {host}：{about}" for host, about in data["hosts"].items()),
+        "",
+        "| 主机 | 负载 | 本版 (MB/s) | 相对旧版 | 相对 libzstd | 峰值 RSS 旧 → 新 (MiB) | 对 libzstd |",
+        "| --- | --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for case in data["cases"]:
+        object_fields(case, ("host", "name", "stdout_sha256", "mb_per_run", "samples_ms",
+                             "vs_old", "vs_libzstd", "peak_rss_mib"))
+        if case["host"] not in data["hosts"] or not re.fullmatch(r"[0-9a-f]{64}", case["stdout_sha256"]):
+            raise DocError(f"{ZSTD}: invalid host or SHA-256")
+        for impl in ("old", "new", "libzstd"):
+            if len(case["samples_ms"][impl]) != data["rounds"] or min(
+                    map(finite_number, case["samples_ms"][impl])) <= 0:
+                raise DocError(f"{ZSTD}: invalid samples")
+        speed = case["mb_per_run"] * 1000 / statistics.median(case["samples_ms"]["new"])
+        old, ref = ("{:.2f}× [{:.2f}, {:.2f}]".format(*case[key]) for key in ("vs_old", "vs_libzstd"))
+        rss = case["peak_rss_mib"]
+        lines.append(f"| {case['host']} | {case['name']} | {speed:.0f} | {old} | {ref} | "
+                     f"{rss['old']:.2f} → {rss['new']:.2f} | {direction(case['vs_libzstd'][0])} |")
+    return lines
+
+
 def render(root):
     ranges, retest = load_history(root)
     lines = [
@@ -407,6 +443,8 @@ def render(root):
         *render_sha1(root),
         "",
         *render_dtls(root),
+        "",
+        *render_zstd(root),
         "",
         *render_retest(retest),
         "",
