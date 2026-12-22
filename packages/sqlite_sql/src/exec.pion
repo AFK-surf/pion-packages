@@ -102,14 +102,27 @@ fn TableReferences::new(prune_short_circuits : Bool = false) -> TableReferences 
 
 fn collect_expr_tables(e : Expr, refs : TableReferences, visits : Option[Array[Int]]) -> Unit {
   if refs.prune_short_circuits && fold_boolean_short_circuit(e) is Some(_) { return }
-  let visit = fn(expr : Expr) { collect_expr_tables(expr, refs, visits) }
+  visit_expr_parts(
+    e,
+    fn(expr) { collect_expr_tables(expr, refs, visits) },
+    fn(sub) { collect_select_tables(sub, refs, visits) },
+    fn(sub) { collect_select_tables(sub, refs, visits) },
+  )
+}
+
+fn visit_expr_parts(
+  e : Expr,
+  visit : (Expr) -> Unit,
+  scalar_subquery : (SelectStmt) -> Unit,
+  in_subquery : (SelectStmt) -> Unit,
+) -> Unit {
   match e {
     Unary(_, inner) | Cast(inner, _) | Collate(inner, _) | IsNull(inner, _) | IsBool(inner, _, _) => visit(inner)
     Binary(_, l, r) | Glob(l, r, _) | Match(l, r, _) => { visit(l); visit(r) }
     Between(v, lo, hi, _) => { visit(v); visit(lo); visit(hi) }
     InList(v, items, _) => { visit(v); for item in items { visit(item) } }
     RowValue(elems) => { for el in elems { visit(el) } }
-    InSubquery(v, sub, _) => { visit(v); collect_select_tables(sub, refs, visits) }
+    InSubquery(v, sub, _) => { visit(v); in_subquery(sub) }
     Like(v, p, esc, _) => { visit(v); visit_optional_expr(esc, visit) }
     Case(base, whens, els) => {
       visit_optional_expr(base, visit)
@@ -123,7 +136,7 @@ fn collect_expr_tables(e : Expr, refs : TableReferences, visits : Option[Array[I
       visit_optional_expr(filter, visit)
       if over is Some(spec) { collect_window_tables(spec, visit) }
     }
-    Subquery(sub) | Exists(sub, _) => collect_select_tables(sub, refs, visits)
+    Subquery(sub) | Exists(sub, _) => scalar_subquery(sub)
     _ => ()
   }
 }
@@ -2456,7 +2469,7 @@ fn try_exec_streaming_agg[C : ReadCatalog](
   let alias = match alias_opt { Some(a) => a; None => table_name }
   let has_rid = !schema.without_rowid
   let proj_map = build_select_table_projections(
-    stmt, tref, schema_cols, proj_exprs, aliases, resolved_where, [], None,
+    catalog, stmt, tref, schema_cols, proj_exprs, aliases, resolved_where, [], None,
   )
   let output_mask : Option[Array[Bool]] = match proj_map {
     Some(pm) => match pm.get(ascii_lower_string(alias)) {
@@ -2932,6 +2945,7 @@ fn execute_select_core_full[C : ReadCatalog](
       None => (BoundSource::{ cols: [], table_rowid_flags: [], rows: [EvalRow::empty()], row_subtypes: [[]] }, false)
       Some(tref) => {
         let proj_map = build_select_table_projections(
+          catalog,
           stmt,
           tref,
           schema_cols,
@@ -3790,6 +3804,98 @@ fn where_rejects_null_right[C : ReadCatalog](
   where_rejects_null_right_static(catalog, where_expr, left_ref, right_ref, execution_outer_meta(ctx), ctx.ctes, visited_views, ctx.ext)
 }
 
+fn select_index_in_rows[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  cols : Array[BoundCol],
+  where_clause : Option[Expr],
+  params : QueryParams,
+  ctx : EvalCtx,
+  sec_plan : Option[IndexPlan],
+  index_needed_mask : Option[Array[Bool]],
+  group_by : Array[Expr],
+  group_by_satisfied_out : Option[Array[Bool]],
+  order_by_has_limit : Bool,
+  early_stop_limit : Option[Int64],
+  forced_index : Option[String] = None,
+) -> Result[Option[Array[EvalRow]], SqlError] {
+  let min_cols = match sec_plan {
+    Some(p) => {
+      if p.order_by_satisfied && order_by_has_limit { return Ok(None) }
+      p.eq_prefix.length() + (if p.is_range { 1 } else { 0 })
+    }
+    None => 0
+  }
+  guard plan_index_in_access(
+    catalog, schema, alias, where_clause, cols, params, ctx,
+    min_cols=min_cols, forced_index=forced_index, group_by=group_by,
+    require_group_by=(sec_plan is Some(p) && p.group_by_satisfied),
+    preserve_index_order=forced_index is Some(_),
+  )? is Some(in_plan) else { return Ok(None) }
+  let has_rid = !schema.without_rowid
+  let eval_rows : Array[EvalRow] = []
+  if in_plan.group_by_satisfied {
+    if group_by_satisfied_out is Some(box) { box[0] = true }
+  }
+  // INDEXED BY promises the forced index traversal. Unhinted IN searches
+  // keep their existing table order unless the index supplies grouping order.
+  let index_order = forced_index is Some(_) || in_plan.group_by_satisfied
+  let rem_where : Option[Expr] = match where_clause {
+    Some(w) => {
+      let conjs : Array[Expr] = []
+      collect_and_conjuncts(w, conjs)
+      let mut rem : Option[Expr] = None
+      let mut ci = 0
+      while ci < conjs.length() {
+        if ci != in_plan.in_conj_idx {
+          rem = combine_opt_and(rem, Some(conjs[ci]))
+        }
+        ci = ci + 1
+      }
+      rem
+    }
+    None => None
+  }
+  let reached_limit = fn() {
+    early_stop_limit is Some(cap) && eval_rows.length().to_int64() >= cap
+  }
+  let filter_row = fn(row : Row) -> Result[Unit, SqlError] {
+    let er = EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] }
+    let keep = match rem_where {
+      Some(rw) => eval_predicate(catalog, rw, cols, er, None, params, ctx)?
+      None => true
+    }
+    if keep { eval_rows.push(er) }
+    Ok(())
+  }
+  let hits : Array[Row] = []
+  let visit_in = fn(row : Row) -> Result[Bool, SqlError] {
+    tick_vm_step(ctx.ext)?
+    if index_order { filter_row(row)? } else { hits.push(row) }
+    Ok(!reached_limit())
+  }
+  for value in in_plan.in_values {
+    if reached_limit() { break }
+    let probe_key : Array[Value] = []
+    for pv in in_plan.eq_prefix { probe_key.push(pv) }
+    probe_key.push(value)
+    for sv in in_plan.eq_suffix { probe_key.push(sv) }
+    match (ctx.ext.seek_index_covering, index_needed_mask) {
+      (Some(cf), Some(mask)) => cf(in_plan.index_name, probe_key, None, None, mask, visit_in)?
+      _ => catalog.seek_index(in_plan.index_name, probe_key, visit_in)?
+    }
+  }
+  if !index_order {
+    let ordered = if hits.length() > 1 { rows_in_table_order(schema, hits) } else { hits }
+    for row in ordered {
+      if reached_limit() { break }
+      filter_row(row)?
+    }
+  }
+  Ok(Some(eval_rows))
+}
+
 fn eval_from_ctx[C : ReadCatalog](
   catalog : C,
   tref : TableRef,
@@ -3916,7 +4022,7 @@ fn eval_from_ctx[C : ReadCatalog](
             if where_rejects_null_outer_key(where_clause, cols, ctx) {
               return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: [], row_subtypes: [] }, true))
             }
-            match plan_secondary_index_access(
+            let sec_plan = plan_secondary_index_access(
               catalog,
               schema,
               alias,
@@ -3928,7 +4034,15 @@ fn eval_from_ctx[C : ReadCatalog](
               order_by=order_by,
               group_by=group_by,
               has_limit=order_by_limit is Some(_) || order_by_has_limit,
-            ) {
+            )
+            if select_index_in_rows(
+              catalog, schema, alias, cols, where_clause, params, ctx, sec_plan,
+              index_needed_mask, group_by, group_by_satisfied_out, order_by_limit is Some(_) || order_by_has_limit, early_stop_limit,
+              forced_index=Some(ix.name),
+            )? is Some(rows) {
+              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
+            }
+            match sec_plan {
               Some(plan) => {
                 if plan.order_by_satisfied {
                   if order_by_satisfied_out is Some(box) { box[0] = true }
@@ -4202,58 +4316,11 @@ fn eval_from_ctx[C : ReadCatalog](
                 return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
               }
             }
-            let in_min_cols = match sec_plan_opt {
-              Some(sp) =>
-              if sp.order_by_satisfied && order_by_limit is Some(_) { 1000000 }
-              else { sp.eq_prefix.length() + (if sp.is_range { 1 } else { 0 }) }
-              None => 0
-            }
-            let in_plan_opt = if in_min_cols < 1000000 {
-              plan_index_in_access(catalog, schema, alias, where_clause, cols, params, ctx, min_cols=in_min_cols)?
-            } else { None }
-            if in_plan_opt is Some(in_plan) {
-              let hits : Array[Row] = []
-              for value in in_plan.in_values {
-                let probe_key : Array[Value] = []
-                for pv in in_plan.eq_prefix { probe_key.push(pv) }
-                probe_key.push(value)
-                for sv in in_plan.eq_suffix { probe_key.push(sv) }
-                let visit_in = fn(row : Row) -> Result[Bool, SqlError] {
-                  tick_vm_step(ctx.ext)?
-                  hits.push(row)
-                  Ok(true)
-                }
-                match (ctx.ext.seek_index_covering, index_needed_mask) {
-                  (Some(cf), Some(mask)) => cf(in_plan.index_name, probe_key, None, None, mask, visit_in)?
-                  _ => catalog.seek_index(in_plan.index_name, probe_key, visit_in)?
-                }
-              }
-              let ordered = if hits.length() > 1 { rows_in_table_order(schema, hits) } else { hits }
-              let rem_where : Option[Expr] = match where_clause {
-                Some(w) => {
-                  let conjs : Array[Expr] = []
-                  collect_and_conjuncts(w, conjs)
-                  let mut rem : Option[Expr] = None
-                  let mut ci = 0
-                  while ci < conjs.length() {
-                    if ci != in_plan.in_conj_idx {
-                      rem = combine_opt_and(rem, Some(conjs[ci]))
-                    }
-                    ci = ci + 1
-                  }
-                  rem
-                }
-                None => None
-              }
-              for row in ordered {
-                let er = EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] }
-                let keep = match rem_where {
-                  Some(rw) => eval_predicate(catalog, rw, cols, er, None, params, ctx)?
-                  None => true
-                }
-                if keep { eval_rows.push(er) }
-              }
-              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
+            if select_index_in_rows(
+              catalog, schema, alias, cols, where_clause, params, ctx, sec_plan_opt,
+              index_needed_mask, group_by, group_by_satisfied_out, order_by_limit is Some(_) || order_by_has_limit, early_stop_limit,
+            )? is Some(rows) {
+              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
             }
             match sec_plan_opt {
               Some(plan) => {
@@ -5002,7 +5069,8 @@ fn eval_from_ctx[C : ReadCatalog](
           for rc in right.cols { combined_cols.push(rc) }
         }
       }
-      let cond = prepare_join_condition(catalog, cond, combined_cols, params, ctx, match_cache_allowed_in_source(tref), bind_slots=false)?
+      let remaining = partial_index_join_condition(catalog, right_ref, cond)
+      let cond = prepare_join_condition(catalog, remaining, combined_cols, params, ctx, match_cache_allowed_in_source(tref), bind_slots=false)?
       let equality = plan_equality_join(catalog, cond, left, right, combined_cols, params, ctx, left_keys, extra_where=if join_type is Left { None } else { where_clause })?
       let has_key_cache = left_keys.length() > 0 || right_keys.length() > 0
       let equality =
