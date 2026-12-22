@@ -1,0 +1,689 @@
+///| Multi-column tuple `RowValue IN (SELECT ...)` point-lookup planning,
+///| execution, and `EXPLAIN QUERY PLAN` support for `DELETE` and `UPDATE`,
+///| plus safe constant-expression equality checks for DML index probes.
+
+import "sqlite_verify_core"
+
+enum TupleKeySource {
+  TupleSlot(Int)
+  ConstExpr(Expr)
+}
+
+struct TupleInKeyCol {
+  source : TupleKeySource
+  col_aff : Affinity
+  ix_coll : sqlite_verify_core::Collation
+  lhs_coll : Option[sqlite_verify_core::Collation]
+  lhs_explicit_collate : Bool
+  label : String
+}
+
+struct DmlTupleInPlan {
+  index_name : String
+  is_primary_key : Bool
+  is_unique_full : Bool
+  subquery : SelectStmt
+  tuple_width : Int
+  key_cols : Array[TupleInKeyCol]
+  pred_desc : String
+}
+
+///| Returns true when `value` is a column-free constant expression safe to
+///| speculatively evaluate as a DML equality seek key without raising errors.
+fn dml_safe_eq_value[C : ReadCatalog](
+  catalog : C,
+  value : Expr,
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Bool {
+  match value {
+    Param(_) | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) => true
+    Unary(Plus, IntLit(_)) | Unary(Minus, IntLit(_)) | Unary(Plus, RealLit(_)) | Unary(Minus, RealLit(_)) => true
+    _ => {
+      if !index_probe_expr_safe(value, ctx.ext, fn(_) { false }, allow_fallible=true) {
+        return false
+      }
+      eval_index_probe(catalog, value, params, ctx) is Ok(_)
+    }
+  }
+}
+
+///| Computes static `(Affinity, Collation)` metadata for all output columns of
+///| an uncorrelated subquery. Returns `None` if column count does not match.
+fn select_col_meta_in_ctx[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  expected_width : Int,
+  ctx : EvalCtx,
+) -> Option[Array[(Affinity, sqlite_verify_core::Collation)]] {
+  if sub.compound_terms.length() > 0 {
+    let out : Array[(Affinity, sqlite_verify_core::Collation)] = []
+    for _ in 0..<expected_width {
+      out.push((AffNone, sqlite_verify_core::Collation::Binary))
+    }
+    return Some(out)
+  }
+  if sub.values_rows is Some(rows) {
+    if rows.length() == 0 || rows[0].length() != expected_width {
+      return None
+    }
+    let out : Array[(Affinity, sqlite_verify_core::Collation)] = []
+    for _ in 0..<expected_width {
+      out.push((AffNone, sqlite_verify_core::Collation::Binary))
+    }
+    return Some(out)
+  }
+  let ctes = match sub.with_clause {
+    Some(wc) => {
+      guard bind_with_cte_stubs(catalog, wc, Some(sub), [], ctx.ctes, [], ctx.ext) is Ok(stubs) else {
+        return None
+      }
+      stubs
+    }
+    None => ctx.ctes
+  }
+  guard bind_from_schema_ctx(catalog, sub.from, [], ctes, [], ctx.ext) is Ok((sub_cols, _)) else {
+    return None
+  }
+  guard expand_select_list(sub.columns, sub_cols) is Ok((_, sub_exprs, _)) &&
+  sub_exprs.length() == expected_width else {
+    return None
+  }
+  let sub_ctx = EvalCtx::{ ..ctx, ctes }
+  let out : Array[(Affinity, sqlite_verify_core::Collation)] = []
+  for e in sub_exprs {
+    let aff = expr_affinity_ctx(catalog, e, sub_cols, sub_ctx)
+    let coll = match expr_collation_ctx(e, sub_cols, sub_ctx) {
+      Ok(Some(c)) => c
+      _ => sqlite_verify_core::Collation::Binary
+    }
+    out.push((aff, coll))
+  }
+  Some(out)
+}
+
+fn dml_tuple_in_aff_compatible(col_aff : Affinity, rhs_aff : Affinity) -> Bool {
+  !((rhs_aff.is_numeric() && !col_aff.is_numeric()) ||
+    (rhs_aff is AffText && col_aff is AffNone))
+}
+
+///| Collects leading AND conjuncts safe to consider for tuple-IN index planning.
+///| In runtime mode, stops before any fallible, user-defined, or constant-only
+///| predicate so short-circuiting and error ordering are preserved.
+fn collect_dml_tuple_in_conjuncts[C : ReadCatalog](
+  catalog : C,
+  predicate : Expr,
+  params : QueryParams,
+  ctx : EvalCtx,
+  eqp_mode : Bool,
+) -> Array[Expr] {
+  let raw : Array[Expr] = []
+  collect_and_conjuncts(predicate, raw)
+  if eqp_mode {
+    return raw
+  }
+  let safe : Array[Expr] = []
+  for c in raw {
+    match c {
+      InSubquery(RowValue(elems), _, false) if elems.length() >= 2 => safe.push(c)
+      Binary(Eq, Column(_, _), value) | Binary(Eq, value, Column(_, _)) => {
+        if dml_safe_eq_value(catalog, value, params, ctx) {
+          safe.push(c)
+        } else {
+          break
+        }
+      }
+      IsNull(Column(_, _), _) => safe.push(c)
+      _ => {
+        if expr_is_pure_infallible_where_term(c) && expr_refs_column(c, fn(_, _) { true }) {
+          safe.push(c)
+        } else {
+          break
+        }
+      }
+    }
+  }
+  safe
+}
+
+fn dml_tuple_in_plan_better(cand : DmlTupleInPlan, best : DmlTupleInPlan) -> Bool {
+  if cand.is_unique_full != best.is_unique_full {
+    return cand.is_unique_full
+  }
+  if cand.is_primary_key != best.is_primary_key {
+    return cand.is_primary_key
+  }
+  cand.key_cols.length() > best.key_cols.length()
+}
+
+///| Plans an index/PK point lookup for `WHERE (c1, ..., ck) IN (SELECT ...)`
+///| (optionally combined with equality conjuncts on other index columns).
+fn plan_dml_tuple_in_access[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  predicate : Expr,
+  cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+  forced_index : Option[String] = None,
+  min_cols : Int = 0,
+  eqp_mode : Bool = false,
+) -> Option[DmlTupleInPlan] {
+  let indexes = catalog.list_indexes(schema.name)
+  if indexes.length() == 0 {
+    return None
+  }
+  let conjuncts = collect_dml_tuple_in_conjuncts(catalog, predicate, params, ctx, eqp_mode)
+  if conjuncts.length() == 0 {
+    return None
+  }
+  // Only allow RowValue IN (SELECT ...) at conjunct index 0 so preceding
+  // predicates (e.g. `a IS NULL`) preserve short-circuiting and never
+  // speculatively execute a trailing subquery on an empty prefix.
+  guard conjuncts[0] is InSubquery(RowValue(lhs_elems), sub, false) && lhs_elems.length() >= 2 else {
+    return None
+  }
+  // Require every LHS tuple element to be a pure column reference so
+  // side-effecting or fallible expressions (e.g. tick(a), abs(...)) are
+  // never bypassed or reordered by index lookup.
+  for el in lhs_elems {
+    if !(strip_outer_collate(el) is Column(q, n) && resolve_column_index(cols, q, n) is Ok(Some(_))) {
+      return None
+    }
+  }
+  let width = lhs_elems.length()
+  if validate_select_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) is Err(_) {
+    return None
+  }
+  guard select_col_meta_in_ctx(catalog, sub, width, ctx) is Some(sub_meta) else {
+    return None
+  }
+  let rexps = subquery_explicit_collates(sub, width)
+  let mut best : Option[DmlTupleInPlan] = None
+  for ix in indexes {
+    if forced_index is Some(req) && !ascii_eq_ignore_case(ix.name, req) {
+      continue
+    }
+    if ix.columns.length() == 0 {
+      continue
+    }
+    let is_partial = ix.where_clause is Some(_)
+    let partial_matched = match ix.where_clause {
+      Some(pw) => partial_where_implied(pw, conjuncts, alias, cols)
+      None => true
+    }
+    if is_partial && !partial_matched {
+      continue
+    }
+    let key_cols : Array[TupleInKeyCol] = []
+    let desc_parts : Array[String] = []
+    let mut used_tuple_col = false
+    let mut ci = 0
+    while ci < ix.columns.length() {
+      let ic = ix.columns[ci]
+      let col_aff = expr_affinity(ic.expr, cols)
+      let verify_col_aff = affinity_to_verify_index_aff(col_aff)
+      guard index_order_collation(ic, cols) is Some(ix_coll) else { break }
+      let key_expr = strip_outer_collate(ic.expr)
+      let col_label = match key_expr {
+        Column(_, cn) => cn
+        _ => "<expr>"
+      }
+      // 1. Try matching one of the RowValue tuple elements.
+      let mut matched_slot : Option[(Int, Option[sqlite_verify_core::Collation], Bool)] = None
+      let mut j = 0
+      while j < width {
+        let el = lhs_elems[j]
+        if strip_outer_collate(el) is Column(q, n) &&
+        expr_matches_index_col(Column(q, n), ic.expr, alias) &&
+        resolve_column_index(cols, q, n) is Ok(Some(slot)) {
+          let col = cols[slot]
+          let static_rhs_aff = sub_meta[j].0
+          if dml_tuple_in_aff_compatible(col.affinity, static_rhs_aff) {
+            let lhs_exp = has_explicit_collate(el)
+            let lhs_coll = match expr_collation_ctx(el, cols, ctx) {
+              Ok(c) => c
+              Err(_) => None
+            }
+            let rhs_exp = j < rexps.length() && rexps[j]
+            let rhs_coll = Some(sub_meta[j].1)
+            let qcoll = pick_tuple_collation(lhs_coll, lhs_exp, rhs_coll, rhs_exp)
+            if collations_equal(ix_coll, qcoll) {
+              matched_slot = Some((j, lhs_coll, lhs_exp))
+              break
+            }
+          }
+        }
+        j = j + 1
+      }
+      if matched_slot is Some((slot_idx, lhs_coll, lhs_exp)) {
+        key_cols.push(TupleInKeyCol::{
+          source: TupleSlot(slot_idx),
+          col_aff,
+          ix_coll,
+          lhs_coll,
+          lhs_explicit_collate: lhs_exp,
+          label: col_label,
+        })
+        desc_parts.push(col_label + "=?")
+        used_tuple_col = true
+        ci = ci + 1
+        continue
+      }
+      // 2. Otherwise try a constant/param equality conjunct on this index column.
+      let mut found_eq : Option[Expr] = None
+      for conj in conjuncts {
+        if conj is Binary(Eq, lhs, rhs) {
+          let rhs_opt =
+          if expr_matches_index_col(lhs, ic.expr, alias) &&
+          (if eqp_mode { expr_is_simple_const_or_param(rhs) || index_probe_expr_safe(rhs, ctx.ext, fn(_) { false }, allow_fallible=true) }
+            else { dml_safe_eq_value(catalog, rhs, params, ctx) }) {
+            Some(rhs)
+          } else if expr_matches_index_col(rhs, ic.expr, alias) &&
+          (if eqp_mode { expr_is_simple_const_or_param(lhs) || index_probe_expr_safe(lhs, ctx.ext, fn(_) { false }, allow_fallible=true) }
+            else { dml_safe_eq_value(catalog, lhs, params, ctx) }) {
+            Some(lhs)
+          } else {
+            None
+          }
+          if rhs_opt is Some(rhs_e) {
+            let qcoll = match pick_comparison_collation_ctx(lhs, rhs, cols, ctx) {
+              Ok(c) => c
+              Err(_) => sqlite_verify_core::Collation::Binary
+            }
+            let rhs_aff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, rhs_e, cols, ctx))
+            if sqlite_verify_core::index_usable(
+              verify_col_aff,
+              ix_coll,
+              qcoll,
+              sqlite_verify_core::IndexPredicate::IndexEq,
+              rhs_aff,
+              is_partial,
+              partial_matched,
+            ) {
+              found_eq = Some(rhs_e)
+              break
+            }
+          }
+        }
+      }
+      if found_eq is Some(rhs_e) {
+        key_cols.push(TupleInKeyCol::{
+          source: ConstExpr(rhs_e),
+          col_aff,
+          ix_coll,
+          lhs_coll: None,
+          lhs_explicit_collate: false,
+          label: col_label,
+        })
+        desc_parts.push(col_label + "=?")
+        ci = ci + 1
+        continue
+      }
+      break
+    }
+    if !used_tuple_col || key_cols.length() <= min_cols {
+      continue
+    }
+    let is_pk = is_without_rowid_pk(schema, ix)
+    let is_unique_full = (ix.unique || is_pk) && key_cols.length() == ix.columns.length()
+    let cand = DmlTupleInPlan::{
+      index_name: ix.name,
+      is_primary_key: is_pk,
+      is_unique_full,
+      subquery: sub,
+      tuple_width: width,
+      key_cols,
+      pred_desc: desc_parts.join(" AND "),
+    }
+    let replace = match best {
+      None => true
+      Some(prev) => dml_tuple_in_plan_better(cand, prev)
+    }
+    if replace {
+      best = Some(cand)
+    }
+  }
+  best
+}
+
+fn tuple_probe_bucket_key(key : Array[Value], key_cols : Array[TupleInKeyCol]) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < key.length() {
+    if i > 0 {
+      sb.write_string("\u{0}")
+    }
+    match key[i] {
+      Null => sb.write_string("N")
+      Integer(v) => {
+        sb.write_string("n:")
+        sb.write_string(v.to_double().to_bits().to_string())
+      }
+      Real(d) => {
+        sb.write_string("n:")
+        let norm = if d == 0.0 { 0.0 } else { d }
+        sb.write_string(norm.to_bits().to_string())
+      }
+      Text(s) => {
+        sb.write_string("t:")
+        let norm = match key_cols[i].ix_coll {
+          sqlite_verify_core::Collation::NoCase => ascii_lower_string(s)
+          sqlite_verify_core::Collation::RTrim => {
+            let mut end = s.length()
+            while end > 0 && s.code_unit_at(end - 1) == 32 {
+              end = end - 1
+            }
+            slice_string(s, 0, end)
+          }
+          _ => s
+        }
+        sb.write_string(norm)
+      }
+      Blob(b) => {
+        sb.write_string("b:")
+        sb.write_string(b.length().to_string())
+      }
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn tuple_probe_keys_equal(
+  a : Array[Value],
+  b : Array[Value],
+  key_cols : Array[TupleInKeyCol],
+) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if compare_values(a[i], b[i], key_cols[i].ix_coll) != 0 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///| Materializes the subquery tuple set and probes the chosen index/PK per
+///| deduplicated non-NULL tuple. Returns `Ok(None)` if runtime metadata requires
+///| falling back to the standard scan path.
+fn exec_dml_tuple_in_seek[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  plan : DmlTupleInPlan,
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Option[Array[Row]], SqlError] {
+  // 1. Execute the uncorrelated subquery first (populates ctx.update_cache) so
+  //    any subquery error is reported before trailing equality conjuncts (e.g.
+  //    `AND c = NULL`) can short-circuit to an empty result set.
+  let (res, meta, _) = execute_select_full(catalog, plan.subquery, params, ctx, [])?
+  if res.columns.length() != plan.tuple_width {
+    return Err(
+      Runtime(
+        "sub-select returns " +
+        res.columns.length().to_string() +
+        " columns - expected " +
+        plan.tuple_width.to_string(),
+      ),
+    )
+  }
+  if res.rows.length() == 0 {
+    return Ok(Some([]))
+  }
+  // 2. Evaluate any trailing constant equality key columns.
+  let const_vals : Array[Option[Value]] = []
+  for kc in plan.key_cols {
+    match kc.source {
+      ConstExpr(e) => {
+        let v = eval_expr_ctx(catalog, e, [], EvalRow::empty(), None, params, ctx)?
+        if v.is_null() {
+          return Ok(Some([]))
+        }
+        guard safe_index_seek_value(v, kc.col_aff) is Some(sv) else {
+          return Ok(None)
+        }
+        const_vals.push(Some(sv))
+      }
+      TupleSlot(_) => const_vals.push(None)
+    }
+  }
+  // 3. Re-verify runtime affinity & collation compatibility for every tuple key.
+  let rexps = subquery_explicit_collates(plan.subquery, plan.tuple_width)
+  for kc in plan.key_cols {
+    if kc.source is TupleSlot(j) {
+      let (raff, rcoll) = if j < meta.length() {
+        meta[j]
+      } else {
+        (AffNone, sqlite_verify_core::Collation::Binary)
+      }
+      if !dml_tuple_in_aff_compatible(kc.col_aff, raff) {
+        return Ok(None)
+      }
+      let re = j < rexps.length() && rexps[j]
+      let qcoll = pick_tuple_collation(kc.lhs_coll, kc.lhs_explicit_collate, Some(rcoll), re)
+      if !collations_equal(kc.ix_coll, qcoll) {
+        return Ok(None)
+      }
+    }
+  }
+  // 4. Build deduplicated probe keys, skipping any tuple containing NULL.
+  let probe_keys : Array[Array[Value]] = []
+  let buckets : Map[String, Array[Array[Value]]] = Map::new()
+  for srow in res.rows {
+    let mut has_null = false
+    for v in srow {
+      if v.is_null() {
+        has_null = true
+        break
+      }
+    }
+    if has_null {
+      continue
+    }
+    let key : Array[Value] = []
+    let mut ki = 0
+    while ki < plan.key_cols.length() {
+      let kc = plan.key_cols[ki]
+      match kc.source {
+        ConstExpr(_) => {
+          guard const_vals[ki] is Some(cv) else { return Ok(None) }
+          key.push(cv)
+        }
+        TupleSlot(j) => {
+          let raff = if j < meta.length() { meta[j].0 } else { AffNone }
+          let coerced = apply_comparison_affinities(Null, kc.col_aff, srow[j], raff).1
+          guard safe_index_seek_value(coerced, kc.col_aff) is Some(sv) else {
+            return Ok(None)
+          }
+          key.push(sv)
+        }
+      }
+      ki = ki + 1
+    }
+    let bkey = tuple_probe_bucket_key(key, plan.key_cols)
+    let mut dup = false
+    match buckets.get(bkey) {
+      Some(existing) => {
+        for prev in existing {
+          if tuple_probe_keys_equal(prev, key, plan.key_cols) {
+            dup = true
+            break
+          }
+        }
+        if !dup {
+          existing.push(key)
+        }
+      }
+      None => buckets.set(bkey, [key])
+    }
+    if !dup {
+      probe_keys.push(key)
+    }
+  }
+  // 5. Probe the index for each distinct tuple key.
+  let rows : Array[Row] = []
+  let seen_rids : Map[Int64, Bool] = Map::new()
+  for key in probe_keys {
+    catalog.seek_index(plan.index_name, key, fn(row) {
+      tick_vm_step(ctx.ext)?
+      if !schema.without_rowid {
+        if row.rowid is Some(rid) {
+          if seen_rids.get(rid) is Some(true) {
+            return Ok(true)
+          }
+          seen_rids.set(rid, true)
+        }
+      }
+      rows.push(row)
+      Ok(true)
+    })?
+  }
+  Ok(Some(if rows.length() > 1 { rows_in_table_order(schema, rows) } else { rows }))
+}
+
+fn try_dml_tuple_in_rows[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  predicate : Expr,
+  cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+  forced_index : Option[String] = None,
+  min_cols : Int = 0,
+) -> Result[Option[Array[Row]], SqlError] {
+  guard plan_dml_tuple_in_access(
+    catalog,
+    schema,
+    alias,
+    predicate,
+    cols,
+    params,
+    ctx,
+    forced_index=forced_index,
+    min_cols=min_cols,
+    eqp_mode=false,
+  ) is Some(plan) else {
+    return Ok(None)
+  }
+  exec_dml_tuple_in_seek(catalog, schema, plan, params, ctx)
+}
+
+///| Intercepts `EXPLAIN QUERY PLAN` for `DELETE` / `UPDATE` when a multi-column
+///| `RowValue IN (SELECT ...)` index/PK lookup plan applies, delegating all
+///| other statements to `explain_query_plan_for_exec`.
+fn explain_dml_query_plan[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  stmt : Stmt,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+) -> Result[QueryResult, SqlError] {
+  let target : Option[(String, Option[String], IndexHint, Option[Expr], Option[WithClause], Array[(Array[String], Expr)])] =
+  match stmt {
+    Delete(del) if del.where_clause is Some(_) && !(del.index_hint is NotIndexed) =>
+    Some((del.table_name, del.table_alias, del.index_hint, del.where_clause, del.with_clause, []))
+    Update(upd) if upd.from is None && upd.where_clause is Some(_) && !(upd.index_hint is NotIndexed) =>
+    Some((upd.table_name, upd.table_alias, upd.index_hint, upd.where_clause, upd.with_clause, upd.assignments))
+    _ => None
+  }
+  if target is Some((table_name, table_alias, hint, Some(predicate), with_clause, assignments)) {
+    if catalog.get_table(table_name) is Some(schema) {
+      let alias = match table_alias { Some(a) => a; None => schema.name }
+      let cols = table_bound_cols(schema, alias)
+      let base_ctx = EvalCtx::empty().with_ext(ext)
+      let ctx = match with_clause {
+        Some(wc) =>
+        match bind_with_cte_stubs(catalog, wc, None, [], [], [], ext) {
+          Ok(stubs) => EvalCtx::{ ..base_ctx, ctes: stubs }
+          Err(_) => base_ctx
+        }
+        None => base_ctx
+      }
+      if validate_index_hint(catalog, schema, alias, hint, Some(predicate), cols) is Ok(forced) {
+        let forced_name = match forced { Some(ix) => Some(ix.name); None => None }
+        let rowid_hit = forced is None && (
+          try_extract_rowid_lookup(schema, alias, Some(predicate), params) is Some(_) ||
+          has_eqp_rowid_lookup(schema, alias, Some(predicate), cols, []))
+        if !rowid_hit {
+          let sec_plan = plan_secondary_index_access(
+            catalog,
+            schema,
+            alias,
+            Some(predicate),
+            cols,
+            params,
+            ctx,
+            forced_index=forced_name,
+            eqp_mode=true,
+          )
+          let min_cols = match sec_plan { Some(p) => p.eq_prefix.length(); None => 0 }
+          if plan_dml_tuple_in_access(
+            catalog,
+            schema,
+            alias,
+            predicate,
+            cols,
+            params,
+            ctx,
+            forced_index=forced_name,
+            min_cols=min_cols,
+            eqp_mode=true,
+          ) is Some(plan) {
+            let rows : Array[Array[Value]] = []
+            let selects : Array[SelectStmt] = []
+            let nested = fn(sub : SelectStmt) { collect_eqp_selects(sub, selects) }
+            let visit = fn(expr : Expr) { visit_expr_subqueries(expr, nested, visit_in=nested) }
+            collect_eqp_with_selects(with_clause, nested)
+            for assignment in assignments { visit(assignment.1) }
+            visit(predicate)
+            let eqp = ExplainPlanState::{
+              next_id: [1L],
+              selects,
+              scalar_context: false,
+              compound_context: false,
+              vdbe: None,
+            }
+            if with_clause is Some(wc) {
+              for cte in wc.ctes {
+                let cte_id = push_eqp_row(rows, eqp, 0L, "MATERIALIZE " + cte.name)
+                explain_select_plan(catalog, cte.query, cte_id, eqp, params, ctx, rows)?
+              }
+            }
+            let label = match table_alias {
+              Some(a) if !ascii_eq_ignore_case(a, schema.name) => schema.name + " AS " + a
+              _ => schema.name
+            }
+            let detail = format_eqp_index_access(
+              plan.is_primary_key,
+              plan.index_name,
+              label,
+              true,
+              false,
+              plan.pred_desc,
+              "",
+            )
+            let _ = push_eqp_row(rows, eqp, 0L, detail)
+            let sid = push_eqp_row(
+              rows,
+              eqp,
+              0L,
+              "LIST SUBQUERY " + eqp_select_number(plan.subquery, eqp).to_string(),
+            )
+            explain_select_plan(catalog, plan.subquery, sid, eqp, params, ctx, rows)?
+            return Ok(QueryResult::{
+              columns: ["id", "parent", "notused", "detail"],
+              rows,
+            })
+          }
+        }
+      }
+    }
+  }
+  explain_query_plan_for_exec(catalog, stmt, params, ext)
+}
