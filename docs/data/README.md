@@ -12,6 +12,8 @@ Add `scripts/doc_views/<scope>.py` for each independent scope. Declare
 return a mapping from each output path to its Markdown body. Sort records by
 their primary keys. Shared validators live in `scripts/doc_lib/schema.py`.
 Views run in both modes and must stay offline and read-only.
+Every JSON or CSV file under this directory must appear in at least one scope's
+`SOURCES`. Scopes can share sources.
 
 Put a single marker pair in each owned Markdown file, on lines of its own.
 
@@ -23,8 +25,9 @@ Put a single marker pair in each owned Markdown file, on lines of its own.
 - `python3 -B scripts/docs.py --write --scope <scope>` updates that scope's blocks.
 - `python3 -B scripts/docs.py --check` checks all scopes and Markdown policy.
   Owned documents use the target size limits. Existing oversize paths and
-  existing heading and link occurrences are recorded in
-  `scripts/doc_lib/markdown_baseline.json`. Remove allowances as debt is fixed.
+  existing heading, result table and link occurrences are recorded in
+  `scripts/doc_lib/markdown_baseline.json`. A table allowance identifies the
+  complete table. Reduce or remove allowances in the same change as the fix.
 - `python3 -B scripts/docs.py import --report report.json --metadata metadata.json`
   accepts two JSON objects and emits a versioned envelope to stdout. Each
   scope defines how accepted records map to its data files.

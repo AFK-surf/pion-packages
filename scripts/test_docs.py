@@ -37,14 +37,48 @@ class DocsTests(unittest.TestCase):
             status = docs.run(self.root, list(args))
         return status, out.getvalue(), err.getvalue()
 
-    def make_view(self, scope, path, body="fresh\n"):
+    def make_view(self, scope, path, body="fresh\n", sources=()):
         self.put(f"scripts/doc_views/{scope}.py",
-                 f"OUTPUTS = ({path!r},)\nSOURCES = ()\n"
+                 f"OUTPUTS = ({path!r},)\nSOURCES = {sources!r}\n"
                  "def validate(root):\n    pass\n"
                  f"def render(root):\n    return {{{path!r}: {body!r}}}\n")
 
     def test_empty_scope_discovery(self):
         self.assertEqual(self.invoke("--check"), (0, "", ""))
+
+    def test_unowned_json_and_csv(self):
+        self.put("docs/data/nested/demo.json", '{"n": NaN}')
+        self.put("docs/data/demo.csv", "id,value\none,1\n")
+        status, _, errors = self.invoke("--check")
+        self.assertEqual(status, 1)
+        self.assertIn("docs/data/nested/demo.json: unowned data file", errors)
+        self.assertIn("docs/data/demo.csv: unowned data file", errors)
+
+    def test_sources_can_be_shared(self):
+        source = "docs/data/example.json"
+        self.put(source, '{"schema_version": 1}')
+        for scope in ("one", "two"):
+            path = f"{scope}.md"
+            self.make_view(scope, path, sources=(source,))
+            self.put(path, f"<!-- docs:begin:{scope} -->\nfresh\n<!-- docs:end:{scope} -->\n")
+        self.assertEqual(self.invoke("--check"), (0, "", ""))
+
+    def test_orphan_markers_and_removed_owner(self):
+        self.put("example.md", "```html\n<!-- docs:begin:example -->\n"
+                 "<!-- docs:end:example -->\n```\n")
+        self.assertEqual(self.invoke("--check"), (0, "", ""))
+        self.put("demo.md", "<!-- docs:begin:demo -->\nfresh\n<!-- docs:end:demo -->\n")
+        status, _, errors = self.invoke("--check")
+        self.assertEqual(status, 1)
+        self.assertIn("demo.md:1: unowned generation marker docs:begin:demo", errors)
+        self.make_view("demo", "demo.md")
+        self.assertEqual(self.invoke("--check"), (0, "", ""))
+        self.put(".github/undeclared.md", "<!-- docs:end:demo -->\n")
+        self.assertIn(".github/undeclared.md:1: unowned generation marker", self.invoke("--check")[2])
+        (self.root / ".github/undeclared.md").unlink()
+        (self.root / "scripts/doc_views/demo.py").unlink()
+        self.assertEqual(self.invoke("--check")[0], 1)
+        self.assertIn("docs:end:demo", self.invoke("--check")[2])
 
     def test_duplicate_output_ownership(self):
         self.make_view("one", "demo.md")
@@ -104,13 +138,56 @@ class DocsTests(unittest.TestCase):
     def test_frozen_baseline_and_migrated_target(self):
         old = "## Track A\n" + "\n" * 185 + "[stale](old.md)\n"
         self.put("README.md", old)
-        _, allowances = inspect_markdown(self.root, {}, set())
+        _, allowances = inspect_markdown(self.root, {}, {})
         self.put(BASELINE, json_text({"schema_version": 1, "paths": allowances}))
         self.assertEqual(check_markdown(self.root), [])
-        self.assertEqual(len(check_markdown(self.root, {"README.md"})), 2)
+        self.assertEqual(len(check_markdown(self.root, {"README.md": "one"})), 2)
         self.put("README.md", old + "## Track A\n[again](old.md)\n")
         errors = check_markdown(self.root)
         self.assertEqual(len(errors), 3, errors)
+
+    def test_repaired_allowances_must_be_removed(self):
+        self.put("README.md", "## Track A\n" + "\n" * 185 + "[stale](old.md)\n")
+        _, allowances = inspect_markdown(self.root, {}, {})
+        self.put(BASELINE, json_text({"schema_version": 1, "paths": allowances}))
+        self.put("README.md", "[repaired](old.md)\n")
+        self.put("old.md", "# Exists now\n")
+        errors = check_markdown(self.root)
+        self.assertEqual(len(errors), 3, errors)
+        for kind in ("lines", "journal heading", "broken link"):
+            self.assertTrue(any(f"tighten {BASELINE}: stale {kind}" in error for error in errors))
+
+    def test_baseline_rejects_unknown_fields(self):
+        self.put(BASELINE, json_text({"schema_version": 1, "paths": {"README.md": {"rows": 6}}}))
+        with self.assertRaisesRegex(DocError, "unknown fields.*rows"):
+            check_markdown(self.root)
+
+    def test_benchmark_sections_and_tables_outside_generated_blocks(self):
+        table = "| Implementation | Median (ms) |\n| --- | ---: |\n| Pion | 12 |\n"
+        body = "## WireGuard v0.2.4\n\n" + table
+        self.make_view("demo", "BENCHMARKS.md", body)
+        self.put("BENCHMARKS.md", "<!-- docs:begin:demo -->\n" + body + "<!-- docs:end:demo -->\n")
+        self.assertEqual(self.invoke("--check"), (0, "", ""))
+        path = "packages/quic/BENCHMARKS.md"
+        table = "| Workload | Pion | Ref |\n| --- | ---: | ---: |\n| Parse | 12 | 14 |\n"
+        self.put(path, "## quic v0.1.0\n\n" + table)
+        errors = self.invoke("--check")[2]
+        self.assertIn(f"{path}:1: journal heading: quic v0.1.0", errors)
+        self.assertIn(f"{path}:3: benchmark result table", errors)
+        _, allowances = inspect_markdown(self.root, {}, {"BENCHMARKS.md": "demo"})
+        self.put(BASELINE, json_text({"schema_version": 1, "paths": allowances}))
+        self.assertEqual(self.invoke("--check"), (0, "", ""))
+        self.put(path, "## quic v0.1.0\n\n" + table + "| Compare | 13 | 15 |\n")
+        errors = self.invoke("--check")[2]
+        self.assertIn(f"{path}:3: benchmark result table", errors)
+        self.assertIn("stale benchmark result table", errors)
+
+    def test_audit_track_usage_is_not_a_journal(self):
+        self.put("packages/mp4/audit/REPORT.md",
+                 "### P2-4: `traf` for a track the init segment does not declare is accepted silently\n")
+        self.put("packages/webvtt/audit/AUDIT_REPORT.md",
+                 '#### F14 — active cues are not returned in "text track cue order"\n')
+        self.assertEqual(self.invoke("--check"), (0, "", ""))
 
     def test_new_relative_link_and_anchor_failures(self):
         self.put("Target (A).md", "# Hello, 世界!\n## Repeat\n## Repeat\n"
@@ -127,6 +204,20 @@ class DocsTests(unittest.TestCase):
         self.assertTrue(any("#absent" in error for error in errors))
         self.assertTrue(any("missing.md" in error for error in errors))
         self.assertTrue(any("other.md" in error for error in errors))
+
+    def test_root_relative_and_changelog_links(self):
+        self.put("README.md", "# Home\n")
+        self.put("present.md", "# Present\n")
+        self.put("packages/demo/CHANGELOG.md",
+                 "[home](/) [home heading](/#home) [working](/present.md#present)\n"
+                 "[root](/missing.md) [relative](missing.md)\n")
+        self.put("THIRD_PARTY_NOTICES.md", "[notice](/missing-notice.md)\n")
+        self.put("tests/sqlite_fixtures/README.md", "[example](/fixture.md)\n")
+        errors = check_markdown(self.root)
+        self.assertEqual(len(errors), 3, errors)
+        self.assertIn("packages/demo/CHANGELOG.md:2: broken link: /missing.md", errors)
+        self.assertIn("packages/demo/CHANGELOG.md:2: broken link: missing.md", errors)
+        self.assertIn("THIRD_PARTY_NOTICES.md:1: broken link: /missing-notice.md", errors)
 
     def test_import_emits_envelope_without_writing(self):
         report = self.put("report.json", '{"b": 1, "a": 2}')
@@ -154,7 +245,7 @@ class DocsTests(unittest.TestCase):
             key_order([{"id": "one"}, {"id": "one"}], "id")
 
     def test_csv_validation_and_sorting(self):
-        columns = {"id": str, "value": lambda value: finite_number(float(value)),
+        columns = {"id": str, "value": float,
                    "unit": lambda value: unit(value, {"ms"}), "path": repo_path}
         path = self.put("observations.csv", "id,value,unit,path\nb,2,ms,docs/a\na,1,ms,docs/b\n")
         self.assertEqual([row["id"] for row in read_csv(path, columns, primary_key=("id",))],

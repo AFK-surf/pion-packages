@@ -98,8 +98,12 @@ def read_csv(path, columns, *, primary_key):
                 if len(row) != len(columns):
                     raise DocError(f"line {reader.line_num}: wrong number of columns")
                 try:
-                    rows.append({name: convert(value)
-                                 for (name, convert), value in zip(columns.items(), row)})
+                    fields = {name: convert(value)
+                              for (name, convert), value in zip(columns.items(), row)}
+                    for value in fields.values():
+                        if isinstance(value, float):
+                            finite_number(value)
+                    rows.append(fields)
                 except ValueError as error:
                     raise DocError(f"line {reader.line_num}: {error}") from error
         return key_order(rows, *primary_key)

@@ -15,12 +15,10 @@ from tempfile import NamedTemporaryFile
 # Direct invocation without -B must leave the working tree clean too.
 sys.dont_write_bytecode = True
 
-from doc_lib.markdown import check_markdown
+from doc_lib.markdown import MARKER, SCOPE, check_markdown, generation_markers
 from doc_lib.schema import DocError, json_text, object_fields, read_json, repo_path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCOPE = r"[a-z][a-z0-9_-]*"
-MARKER = re.compile(rb"^<!-- docs:(begin|end):(" + SCOPE.encode() + rb") -->\r?$", re.MULTILINE)
 
 
 @dataclass
@@ -63,20 +61,31 @@ def discover(root):
 
 
 def replace_block(original, scope, body):
-    markers = [(entry[1], entry[2]) for entry in MARKER.finditer(original)]
-    name = scope.encode()
-    if markers != [(b"begin", name), (b"end", name)]:
+    markers = list(generation_markers(original.decode("utf-8")))
+    if [(kind, name) for _, kind, name in markers] != [("begin", scope), ("end", scope)]:
         raise DocError(f"expected exactly one ordered docs:begin:{scope} / docs:end:{scope} pair")
+    begin, end = (entry[0] - 1 for entry in markers)
+    lines = original.split(b"\n")
+    for index in (begin, end):
+        lines[index] = lines[index].removesuffix(b"\r")
+        if not MARKER.fullmatch(lines[index].decode("utf-8")):
+            raise DocError("generation markers must be on their own lines")
     if not isinstance(body, str):
         raise DocError("renderer must return Markdown text")
-    rendered = body.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
-    if MARKER.search(rendered):
+    rendered = body.replace("\r\n", "\n").replace("\r", "\n")
+    if any(generation_markers(rendered)):
         raise DocError("rendered content must not include generation markers")
-    begin, end = MARKER.finditer(original)
-    body = rendered if not rendered or rendered.endswith(b"\n") else rendered + b"\n"
-    start = original[:begin.end()].removesuffix(b"\r")
-    end_marker = end[0].removesuffix(b"\r")
-    return start + b"\n" + body + end_marker + original[end.end():]
+    body = rendered.removesuffix("\n").encode("utf-8").split(b"\n") if rendered else []
+    return b"\n".join(lines[:begin + 1] + body + lines[end:])
+
+
+def unowned_data(root, views):
+    sources = {source for view in views.values() for source in view.sources}
+    for file in sorted((root / "docs/data").rglob("*")):
+        if file.suffix.lower() in {".json", ".csv"} and file.is_file():
+            path = file.relative_to(root).as_posix()
+            if path not in sources:
+                yield f"{path}: unowned data file, declare it in a doc view's SOURCES"
 
 
 def render_view(root, view):
@@ -157,7 +166,7 @@ def run(root, argv):
         return 0
     for file, original, expected in changes:
         print(drift_diff(file.relative_to(root), original, expected), end="")
-    errors = check_markdown(root, owners)
+    errors = list(unowned_data(root, views)) + check_markdown(root, owners)
     for error in errors:
         print(error, file=sys.stderr)
     return int(bool(changes or errors))
