@@ -423,3 +423,172 @@ test "EQP reports scalar subqueries in SELECT clauses and materialized CTEs" {
   debug_assert(collect_eqp_details(db, prefix + having) == having_plan, having)
   must_db(db.close())
 }
+
+test "UNION ALL ORDER BY LIMIT 10 on 10,000 rows streams MERGE in O(limit) steps" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(grp TEXT, flag INT, p INT, t INT, ord INT, id TEXT, label TEXT);
+    #|CREATE INDEX idx_items_vis ON items(grp, (flag=1), p DESC, t DESC, ord, id, label);
+    #|WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+    #|INSERT INTO items SELECT 'g', i%2, i/10, i, i%5, printf('id%05d', i), 'L' || i FROM n;
+  ))
+  let sql =
+  "SELECT p, t, ord, id, label FROM items WHERE grp=?1 AND (flag=1)=1 " +
+  "UNION ALL " +
+  "SELECT p, t, ord, id, label FROM items WHERE grp=?1 AND (flag=1)=0 " +
+  "ORDER BY p DESC, t DESC, ord, id LIMIT ?2 OFFSET ?3"
+  let eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+  guard eqp.length() == 5 && eqp[0] == "MERGE (UNION ALL)" &&
+  eqp[2] == "SEARCH items USING COVERING INDEX idx_items_vis (grp=? AND <expr>=?)" &&
+  eqp[4] == "SEARCH items USING COVERING INDEX idx_items_vis (grp=? AND <expr>=?)" else {
+    panic("unexpected MERGE EQP: " + eqp.join(" | "))
+  }
+  let stmt = must_db(db.prepare(sql))
+  must_db(stmt.bind_text(1, "g"))
+  must_db(stmt.bind_int64(2, 10L))
+  must_db(stmt.bind_int64(3, 5L))
+  let ts : Array[Int64] = []
+  while must_db(stmt.step()) is Row { ts.push(must_db(stmt.column_int64(1))) }
+  debug_assert(ts == [9995L, 9994L, 9993L, 9992L, 9991L, 9990L, 9989L, 9988L, 9987L, 9986L], "unexpected top rows")
+  debug_assert(stmt.vm_steps() < 500L, "MERGE vm_steps too high: " + stmt.vm_steps().to_string())
+  must_db(stmt.finalize())
+
+  let visited = [0]
+  let base_hooks = db.catalog.ext_hooks()
+  let hooks = sqlite_sql::CatalogExtHooks::{
+    ..base_hooks,
+    seek_index_covering: Some(fn(name, prefix, lo, hi, mask, visit) {
+      db.catalog.seek_index_covering(name, prefix, lo, hi, mask, fn(row) {
+        visited[0] = visited[0] + 1
+        visit(row)
+      })
+    }),
+  }
+  let params = sqlite_sql::QueryParams::{
+    positional: [sqlite_sql::Value::Text("g"), sqlite_sql::Value::Integer(10L), sqlite_sql::Value::Integer(5L)],
+    named: [],
+  }
+  guard sqlite_sql::query_with_ext(db.catalog, sql, params, hooks) is Ok(res) && res.rows.length() == 10 else {
+    panic("merge query_with_ext failed")
+  }
+  // At most offset + limit = 15 rows per branch = 30 rows total (not 10,000!).
+  debug_assert(visited[0] <= 30, "MERGE visited too many index rows: " + visited[0].to_string())
+  must_db(db.close())
+}
+
+test "json_each JOIN items ON c.rowid IN correlated subquery runs |g| subqueries and probes rowid" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(archived INT, grp TEXT, p INT, t INT, ord INT, id TEXT, a TEXT, b TEXT);
+    #|CREATE INDEX idx_items_grp ON items(archived, grp, p DESC, t DESC, ord, id);
+    #|WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+    #|INSERT INTO items SELECT CASE WHEN i%7=0 THEN 1 ELSE 0 END, 'g' || (i%20), i, i, i%3, 'id' || i, 'a' || i, 'b' || i FROM n;
+  ))
+  let groups_json = "[\"g0\",\"g1\",\"g2\",\"g3\",\"g4\",\"g5\",\"g6\",\"g7\",\"g8\",\"g9\",\"empty\"]"
+  let sql =
+  "SELECT c.a, c.b, g.key FROM json_each(?1) AS g " +
+  "JOIN items AS c ON c.rowid IN (" +
+  "  SELECT k.rowid FROM items AS k INDEXED BY idx_items_grp " +
+  "  WHERE k.archived = 0 AND k.grp IS g.value " +
+  "  ORDER BY k.p DESC, k.t DESC, k.ord, k.id LIMIT ?2" +
+  ") ORDER BY g.key, c.p DESC"
+  let eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+  guard eqp.length() >= 4 &&
+  eqp[1] == "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)" &&
+  eqp[2] == "CORRELATED LIST SUBQUERY 1" &&
+  eqp[3] == "SEARCH k USING COVERING INDEX idx_items_grp (archived=? AND grp=?)" else {
+    panic("unexpected JOIN rowid IN EQP: " + eqp.join(" | "))
+  }
+  let stmt = must_db(db.prepare(sql))
+  must_db(stmt.bind_text(1, groups_json))
+  must_db(stmt.bind_int64(2, 5L))
+  let mut count = 0
+  while must_db(stmt.step()) is Row { count = count + 1 }
+  debug_assert(count == 50, "expected 10 non-empty groups * 5 items = 50, got " + count.to_string())
+  debug_assert(stmt.vm_steps() < 600L, "JOIN rowid IN vm_steps too high: " + stmt.vm_steps().to_string())
+  must_db(stmt.finalize())
+
+  // Count how many times the correlated index seek runs (must equal |g| = 11, NOT |g| * |items|!).
+  let sub_seeks = [0]
+  let rowid_probes = [0]
+  let base_hooks = db.catalog.ext_hooks()
+  let hooks = sqlite_sql::CatalogExtHooks::{
+    ..base_hooks,
+    seek_index_covering: Some(fn(name, prefix, lo, hi, mask, visit) {
+      if name == "idx_items_grp" { sub_seeks[0] = sub_seeks[0] + 1 }
+      db.catalog.seek_index_covering(name, prefix, lo, hi, mask, visit)
+    }),
+    get_row_by_rowid_projected: Some(fn(tname, rid, mask) {
+      if tname == "items" { rowid_probes[0] = rowid_probes[0] + 1 }
+      match base_hooks.get_row_by_rowid_projected {
+        Some(f) => f(tname, rid, mask)
+        None => db.catalog.get_row_by_rowid(tname, rid)
+      }
+    }),
+  }
+  let params = sqlite_sql::QueryParams::{
+    positional: [sqlite_sql::Value::Text(groups_json), sqlite_sql::Value::Integer(5L)],
+    named: [],
+  }
+  guard sqlite_sql::query_with_ext(db.catalog, sql, params, hooks) is Ok(res) && res.rows.length() == 50 else {
+    panic("join rowid IN query_with_ext failed")
+  }
+  debug_assert(sub_seeks[0] == 11, "expected exactly 11 subquery seeks (|g|), got " + sub_seeks[0].to_string())
+  debug_assert(rowid_probes[0] == 50, "expected exactly 50 rowid probes, got " + rowid_probes[0].to_string())
+
+  // LEFT JOIN keeps the 'empty' group with NULL right columns
+  let left_sql =
+  "SELECT g.value, c.a FROM json_each(?1) AS g " +
+  "LEFT JOIN items AS c ON c.rowid IN (" +
+  "  SELECT k.rowid FROM items AS k INDEXED BY idx_items_grp " +
+  "  WHERE k.archived = 0 AND k.grp IS g.value " +
+  "  ORDER BY k.p DESC, k.t DESC, k.ord, k.id LIMIT ?2" +
+  ")"
+  let lstmt = must_db(db.prepare(left_sql))
+  must_db(lstmt.bind_text(1, "[\"g0\",\"empty\"]"))
+  must_db(lstmt.bind_int64(2, 2L))
+  let mut lcount = 0
+  let mut null_rows = 0
+  while must_db(lstmt.step()) is Row {
+    lcount = lcount + 1
+    if must_db(lstmt.column_type(1)) is Null { null_rows = null_rows + 1 }
+  }
+  debug_assert(lcount == 3 && null_rows == 1, "LEFT JOIN expected 3 rows with 1 NULL")
+  must_db(lstmt.finalize())
+  must_db(db.close())
+}
+
+test "R2 non-deterministic tick() falls back on UNION ALL MERGE and short-circuited CROSS JOIN ON" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE l(id INTEGER PRIMARY KEY);
+    #|CREATE TABLE r(id INTEGER PRIMARY KEY);
+    #|INSERT INTO l VALUES (1),(2);
+    #|INSERT INTO r VALUES (2),(3);
+  ))
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  let q = "SELECT id, tick(id) FROM l WHERE id>0 UNION ALL SELECT id, tick(id) FROM r WHERE id>0 ORDER BY 1 LIMIT 2"
+  let eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + q)
+  guard eqp.length() >= 1 && eqp[0] == "COMPOUND QUERY" else {
+    panic("expected COMPOUND QUERY fallback for tick(): " + eqp.join(" | "))
+  }
+  let s = must_db(db.prepare(q))
+  let pairs : Array[(Int64, Int64)] = []
+  while must_db(s.step()) is Row {
+    pairs.push((must_db(s.column_int64(0)), must_db(s.column_int64(1))))
+  }
+  must_db(s.finalize())
+  // Branch l runs (1,1),(2,0), branch r runs (2,1),(3,0) (calls=4); sorted LIMIT 2 yields (1,1),(2,0)
+  debug_assert(pairs == [(1L, 1L), (2L, 0L)] && calls[0] == 4, "tick() order mismatch")
+
+  // Short-circuited preceding ON conjunct must not invoke tick() in IN subquery
+  calls[0] = 0
+  let sc = "SELECT l.id, r.id FROM l CROSS JOIN r ON l.id=9 AND r.rowid IN (SELECT tick(l.id) WHERE l.id>0)"
+  let s2 = must_db(db.prepare(sc))
+  guard must_db(s2.step()) is Done && calls[0] == 0 else {
+    panic("preceding ON conjunct must short-circuit tick(): calls=" + calls[0].to_string())
+  }
+  must_db(s2.finalize())
+  must_db(db.close())
+}
