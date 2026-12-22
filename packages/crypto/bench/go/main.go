@@ -12,6 +12,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
@@ -43,6 +44,16 @@ func benchSha256() int {
 		h.Write(chunk)
 	}
 	fmt.Printf("sha256=%s\n", hex.EncodeToString(h.Sum(nil)))
+	return 0
+}
+
+func benchSha1() int {
+	chunk := makeBuf(65536)
+	h := sha1.New()
+	for i := 0; i < 256; i++ {
+		h.Write(chunk)
+	}
+	fmt.Printf("sha1=%s\n", hex.EncodeToString(h.Sum(nil)))
 	return 0
 }
 
@@ -618,6 +629,8 @@ func main() {
 	switch mode {
 	case "sha256":
 		os.Exit(benchSha256())
+	case "sha1":
+		os.Exit(benchSha1())
 	case "sha512":
 		os.Exit(benchSha512())
 	case "hmac256":
