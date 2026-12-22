@@ -11798,3 +11798,47 @@ WireGuard-go fixture and a 32-byte destination.
 
 Stdout SHA-256 matched in every round
 (`8fa43da871e90c923350c5490fd19d02c99eaf4089c2d9d4b725a4e5d5c5bb36`).
+
+## audio_dsp
+
+`sh packages/audio_dsp/bench/run_bench.sh`: 300 frames (6 s at 48 kHz mono PCM16, 20 ms per frame)
+of uniform partitioned overlap-save NLMS acoustic echo cancellation (`B=64`, `N=128`, `P=40`,
+8192-point GCC-PHAT delay search, 3-point fractional drift tracking, polyphase synthesis) combined
+with adaptive RTP jitter buffering (every 10th packet dropped, ±4 ms arrival jitter).
+Baseline: standalone Rust (`--release`, `opt-level = 3`, zero external crates). Pion is
+`pionc build --release` with the CI-pinned compiler (`062d379d`).
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `109 B` | Ops: `300`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rust` | **42.149** | 41.604 | 43.793 | **140495.85** | **3.58 MiB** | 1.00x (baseline) |
+| `pion` | 69.652 | 66.945 | 77.538 | 232172.87 | 6.03 MiB | 0.61x |
+
+Stdout SHA-256 verified identical across all implementations and rounds:
+`bee78baf61d401f79bcdeb8bf4ccd11323fe0f7d117a5c60f2a27ab4139e1ecb`
+(`delay=960`, `relocks=0`, `converged=1`, `erle_tenths_db=255`, `tail_sum=60`, `jb decode=269 fec=30 plc=0 extra=1`).
+
+Pure Pion (no C kernels, no mutable globals) runs at `0.61x` of Rust `--release` (0.232 ms per 20 ms frame, ~86x faster than real time).
+
+## h264
+
+`sh packages/h264/bench/run_bench.sh`: 20,000 iterations over a 1,049-byte synthetic Annex-B IDR frame
+(SPS + PPS + 1,024-byte IDR slice with periodic `00 00 03` EPB sequences), running
+`build_user_data_unregistered_nal`, `insert_before_vcl`, `scan_annexb`, `find_user_data_unregistered`,
+`strip_epb`, `add_epb`, `annexb_to_avcc`, and `avcc_to_annexb`.
+Baseline: standalone Rust (`--release`, `opt-level = 3`, zero external crates). Pion is
+`pionc build --release` with the CI-pinned compiler (`062d379d`).
+
+Platform: `Linux x86_64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `47 B` | Ops: `20000`
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rust` | **80.163** | 79.758 | 84.686 | **4008.15** | 2.09 MiB | 1.00x (baseline) |
+| `pion` | 119.615 | 117.112 | 135.455 | 5980.75 | **1.65 MiB** | 0.67x |
+
+Stdout SHA-256 verified identical across all implementations and rounds:
+`b6ede5ae420ee4552b76af369d3e213c6515020ca6bde43059543e04b87a26a2`
+(`iters=20000 frame_bytes=1049 checksum=62620000`).
+
+Pure Pion runs at `0.67x` of Rust `--release` with lower peak RSS (`1.65 MiB` vs `2.09 MiB`).
