@@ -35,9 +35,18 @@ holds two rows, the DEFLATE window and the compressed output, never the whole
 picture. The file does not depend on how the rows are batched. A batch that is
 not whole rows, or more rows than the height, is refused; `finish` needs every
 row. Passing `max_output_bytes` is `LimitExceeded`, and every later call fails.
-A 4096×4096 picture made and written 64 rows at a time peaks at 4.5 MiB against
-131.5 MiB for making it whole and calling `encode_rgba`, at 0.85× the speed
-(`bench/run_bench.sh`, BENCH 7, Linux x86-64).
+
+<!-- docs:begin:png -->
+A 4096×4096 picture made and encoded, whole or 64 rows at a time (`bench/run_bench.sh`, BENCH 7). AMD Ryzen 7 7745HX, Linux x86_64, one logical CPU; png 0.1.4 at `c4a94afd`, `pionc build --release` at `062d379d`; 1 warmup and 11 interleaved rounds.
+
+| | Median (ms) | Min (ms) | P95 (ms) | Peak RSS (MiB) | File (bytes) | Speed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `encode_rgba` | 281.469 | 280.402 | 288.350 | 131.39 | 273,926 | 1.00× |
+| `PngRowWriter` | 321.693 | 321.093 | 380.282 | 4.52 | 296,047 | 0.87× |
+
+The row writer is slower and its file is 8.1% larger. The two files differ, so before timing the script decodes each and stops unless it gives the source pixels. The timed runs print only the picture size.
+[PR #515](https://github.com/AFK-surf/pion-packages/pull/515) recorded 285 and 327 ms (0.87×) with the same file sizes, on a machine it does not name.
+<!-- docs:end:png -->
 
 ## Decode and encode performance in 0.1.3
 

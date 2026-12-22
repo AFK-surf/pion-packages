@@ -25,6 +25,36 @@ AMD Ryzen 7 7745HX, Linux x86_64，Pion `062d379d` release 对 golang.org/x/imag
 | `rgb8_deflate_predictor` | 107.300 | 219.151 | 2.04× | 快 |
 | `gray16_lzw` | 163.545 | 541.406 | 3.31× | 快 |
 
+### PNG 按行编码
+
+AMD Ryzen 7 7745HX, Linux x86_64，png 0.1.4（`c4a94afd`），Pion `062d379d` release。生成并编码 4096×4096 RGBA，`PngRowWriter` 每批 64 行，`encode_rgba` 一次整图。预热 1 轮，交替采样 11 轮。两个文件字节不同，计时前各自解码并与源像素逐字节比对。[完整指标](packages/png/README.md) · [数据](docs/data/png_rows_bench.json)
+
+| 指标 | `PngRowWriter` | `encode_rgba` | 判读 |
+| --- | ---: | ---: | --- |
+| 中位数 (ms) | 321.693 | 281.469 | 0.87×，慢 |
+| 文件 (B) | 296,047 | 273,926 | +8.1% |
+| 峰值 RSS (MiB) | 4.52 | 131.39 | -96.6% |
+
+### SHA-1
+
+AMD Ryzen 7 7745HX, Linux x86_64，crypto 0.8.8（`c4a94afd`）对 0.8.7 内核（`a107ff51`）和 Go crypto/sha1, go1.26.0，Pion `062d379d` release。流式哈希 16 MiB，预热 1 轮，交替采样 11 轮，输出逐字节一致。Wasm32 用 Node v24.22.1，未经 `wasm-opt`。时间含进程启动，Node 启动会压低 Wasm32 倍率。倍率为对照中位数 ÷ 0.8.8 中位数。[数据](docs/data/crypto_sha1_bench.json)
+
+| 目标 | 对照 | 0.8.8 (ms) | 对照 (ms) | 倍率 | 判读 |
+| --- | --- | ---: | ---: | ---: | --- |
+| native | 0.8.7 | 25.291 | 45.693 | 1.81× | 快 |
+| native | Go | 25.291 | 9.075 | 0.36× | 慢 |
+| wasm32 | 0.8.7 | 58.430 | 225.238 | 3.85× | 快 |
+
+[PR #515](https://github.com/AFK-surf/pion-packages/pull/515) 另记录了各消息长度的新旧内核对比：7 轮交替，单核，每轮摘要一致，未记录 CPU 型号和 stdout SHA-256，仓内基准不含这些负载。同一记录中 16 MiB 流式哈希对 go1.24.4 为 24.2 对 11.8 ms（0.49×）。
+
+| 负载 | Native 旧 → 新 (ms) | 倍率 | Wasm32 旧 → 新 (ms) | 倍率 |
+| --- | ---: | ---: | ---: | ---: |
+| 64 KiB updates, 128 MiB | 344 → 179 | 1.92× | 1522 → 203 | 7.50× |
+| one-shot 4 KiB × 20,000 | 214 → 113 | 1.89× | 954 → 134 | 7.12× |
+| one-shot 64 B × 500,000 | 208 → 129 | 1.61× | 926 → 183 | 5.06× |
+| one-shot 20 B × 1,000,000 | 270 → 170 | 1.59× | 1251 → 263 | 4.76× |
+| HMAC-SHA1 20 B × 300,000 | 130 → 89 | 1.46× | 542 → 151 | 3.59× |
+
 ## 独立复测
 
 Intel Xeon 2.20 GHz, 12 vCPU, Linux 6.6 x86_64（1-minute load 0.5–2.0, no other workload）。包源码 `e8df8d0`，Pion 编译器 `558855c`，Rust 1.100.0, Go 1.27.3, GCC 13.3.0。预热 1 轮，交替采样 9 轮。倍率为参考中位数 ÷ Pion 中位数，保留两位小数。[复测口径与原文](https://github.com/AFK-surf/pion-packages/blob/0e40f34d99e9774099fbc039245088ba772cdb44/BENCHMARKS.md?plain=1#L33-L78)

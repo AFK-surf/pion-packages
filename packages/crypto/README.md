@@ -135,7 +135,7 @@ See [`audit/REDTEAM_AUDIT.md`](audit/REDTEAM_AUDIT.md) and `redteam_test.pion`.
 ## Benchmarks
 
 Run `sh packages/crypto/bench/run_bench.sh` to check four-mode stdout parity
-and compare the pure Pion implementations with the Go references. See the
+and compare with Go. See [SHA-1](../../BENCHMARKS.md#sha-1), the
 [benchmark ledger](../../BENCHMARKS.md#crypto) and [recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/crypto/README.md#head-to-head-benchmarks) for the historical results.
 
 ## Formal Verification (Lean 4)
