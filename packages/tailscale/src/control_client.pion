@@ -1,0 +1,463 @@
+///| Sans-IO control client: `/key` fetch, TS2021 upgrade, register/followup and the streamed
+///| map session. The host owns sockets and feeds bytes; this type emits socket actions and
+///| lifecycle updates.
+
+import "json"
+import "zstd"
+
+pub let conn_key : Int = 1
+pub let conn_noise : Int = 2
+
+pub enum ControlAction {
+  Connect(Int)
+  Send(Int, Bytes)
+  Close(Int)
+  Failed(TsError)
+  ///| Call `retry_register` after this many milliseconds (pending approval or auth wait).
+  RetryRegisterAfter(Int64)
+}
+
+pub enum ControlUpdate {
+  Authenticating(String)
+  AuthPathCleared
+  PendingApproval
+  KeyExpired
+  ControlError(String)
+  Rejected(String)
+  NetMapChanged
+}
+
+pub struct ControlOutput {
+  pub actions : Array[ControlAction]
+  pub updates : Array[ControlUpdate]
+}
+
+pub struct ControlConfig {
+  pub host : String
+  pub auth_key : String
+  pub hostname : String
+}
+
+let phase_idle : Int = 0
+let phase_key : Int = 1
+let phase_upgrade : Int = 2
+let phase_handshake : Int = 3
+let phase_session : Int = 4
+
+pub struct ControlClient {
+  cfg : ControlConfig
+  version : ClientVersion
+  identity : NodeIdentity
+  netmap : NetMap
+  mut endpoints : Array[(String, Int)]
+  mut home_derp : Int
+  mut net_info : NetInfo
+  mut control_key : Option[Bytes]
+  mut phase : Int
+  mut reader : HttpResponseReader
+  wire_rx : ByteQueue
+  plain_rx : ByteQueue
+  mut handshake : Option[ControlHandshake]
+  mut noise : Option[ControlNoise]
+  mut h2 : H2Client
+  mut early_checked : Bool
+  mut tried_auth_key : Bool
+  mut sent_auth_key : Bool
+  mut register_sid : Int
+  register_body : ByteQueue
+  mut register_status : Int
+  mut map_sid : Int
+  map_rx : ByteQueue
+  mut followup : String
+  mut followup_410s : Int
+  mut last_gone_followup : String
+  mut register_backoff_ms : Int64
+  mut map_fresh : Bool
+  mut taildrop_enabled : Bool
+  mut inbound_enabled : Bool
+}
+
+pub fn ControlClient::new(cfg : ControlConfig, identity : NodeIdentity, netmap : NetMap, version~ : ClientVersion = ClientVersion::default()) -> ControlClient {
+  ControlClient::{
+    cfg, version, identity, netmap, endpoints: [], home_derp: 0, net_info: NetInfo::empty(), control_key: None, phase: phase_idle, reader: HttpResponseReader::new(),
+    wire_rx: ByteQueue::new(), plain_rx: ByteQueue::new(), handshake: None, noise: None,
+    h2: H2Client::new(), early_checked: false, tried_auth_key: false, sent_auth_key: false, register_sid: 0, register_body: ByteQueue::new(),
+    register_status: 0, map_sid: 0, map_rx: ByteQueue::new(), followup: "", followup_410s: 0, last_gone_followup: "", register_backoff_ms: 2000L, map_fresh: false,
+    taildrop_enabled: false, inbound_enabled: false,
+  }
+}
+
+pub fn ControlClient::set_taildrop_enabled(self : ControlClient, enabled : Bool) -> Unit {
+  self.taildrop_enabled = enabled
+}
+
+pub fn ControlClient::set_inbound_enabled(self : ControlClient, enabled : Bool) -> Unit {
+  self.inbound_enabled = enabled
+}
+
+///| Path hints reported to peers through control: direct UDP endpoints and the home DERP region.
+pub fn ControlClient::set_paths(self : ControlClient, endpoints : Array[String], home_derp : Int) -> Unit {
+  let paths : Array[(String, Int)] = []
+  for e in endpoints { paths.push((e, 1)) }
+  self.set_typed_paths(paths, home_derp)
+}
+
+pub fn ControlClient::set_typed_paths(self : ControlClient, endpoints : Array[(String, Int)], home_derp : Int, net_info~ : NetInfo = NetInfo::empty()) -> Unit {
+  self.endpoints = endpoints
+  self.home_derp = home_derp
+  self.net_info = net_info
+}
+
+fn ControlOutput::new() -> ControlOutput {
+  ControlOutput::{ actions: [], updates: [] }
+}
+
+///| Begin (or restart) a session from the `/key` fetch.
+pub fn ControlClient::start(self : ControlClient) -> ControlOutput {
+  self.phase = phase_key
+  self.reader = HttpResponseReader::new()
+  self.wire_rx.skip(self.wire_rx.length())
+  self.plain_rx.skip(self.plain_rx.length())
+  self.handshake = None
+  self.noise = None
+  self.h2 = H2Client::new()
+  self.early_checked = false
+  self.register_sid = 0
+  self.tried_auth_key = false
+  self.sent_auth_key = false
+  self.map_sid = 0
+  self.map_rx.skip(self.map_rx.length())
+  self.followup = ""
+  self.followup_410s = 0
+  self.last_gone_followup = ""
+  self.register_backoff_ms = 2000L
+  let out = ControlOutput::new()
+  out.actions.push(ControlAction::Connect(conn_key))
+  out
+}
+
+///| The socket for `conn` finished connecting (TLS included). `ephemeral` is 32 random bytes.
+pub fn ControlClient::on_connected(self : ControlClient, conn : Int, ephemeral : Bytes) -> Result[ControlOutput, TsError] {
+  let out = ControlOutput::new()
+  if conn == conn_key && self.phase == phase_key {
+    out.actions.push(ControlAction::Send(conn_key, key_request(self.cfg.host, control_capver)?))
+  } else if conn == conn_noise && self.phase == phase_upgrade {
+    let key = match self.control_key { Some(k) => k; None => return Err(TsError::Protocol("control key missing")) }
+    let hs = ControlHandshake::new(self.identity.machine, key, ephemeral, control_capver)?
+    self.handshake = Some(hs)
+    self.reader = HttpResponseReader::new()
+    out.actions.push(ControlAction::Send(conn_noise, upgrade_request(self.cfg.host, hs.initiation)?))
+  }
+  Ok(out)
+}
+
+pub fn ControlClient::on_data(self : ControlClient, conn : Int, data : Bytes, eof : Bool) -> Result[ControlOutput, TsError] {
+  let out = ControlOutput::new()
+  self.wire_rx.push_all(data)
+  if conn == conn_key && self.phase == phase_key {
+    match self.reader.feed(self.wire_rx, eof, false)? {
+      HttpRead::Complete(status, body) => {
+        if status != 200 { return Err(TsError::Http("/key status " + status.to_string())) }
+        self.control_key = Some(parse_control_key(body)?)
+        self.phase = phase_upgrade
+        self.wire_rx.skip(self.wire_rx.length())
+        out.actions.push(ControlAction::Close(conn_key))
+        out.actions.push(ControlAction::Connect(conn_noise))
+      }
+      _ => ()
+    }
+    return Ok(out)
+  }
+  if conn != conn_noise { return Ok(out) }
+  if self.phase == phase_upgrade {
+    match self.reader.feed(self.wire_rx, eof, true)? {
+      HttpRead::Head(101) => self.phase = phase_handshake
+      HttpRead::Head(status) => return Err(TsError::Http("/ts2021 status " + status.to_string()))
+      _ => return Ok(out)
+    }
+  }
+  if self.phase == phase_handshake {
+    let hs = match self.handshake { Some(h) => h; None => return Err(TsError::Protocol("no handshake")) }
+    match hs.finish(self.wire_rx)? {
+      None => return Ok(out)
+      Some(noise) => {
+        self.noise = Some(noise)
+        self.handshake = None
+        self.phase = phase_session
+        let preface = self.h2.preface()?
+        let wire = ByteQueue::new()
+        wire.push_all(preface)
+        self.post_register(wire, "")?
+        out.actions.push(ControlAction::Send(conn_noise, noise.seal(wire.take_all())?))
+      }
+    }
+  }
+  if self.phase == phase_session {
+    match self.session_input(out) {
+      Ok(_) => ()
+      Err(e) => return out.disconnected(e)
+    }
+  }
+  if eof { return out.disconnected(TsError::Io("control connection closed")) }
+  Ok(out)
+}
+
+fn ControlOutput::disconnected(self : ControlOutput, error : TsError) -> Result[ControlOutput, TsError] {
+  if self.updates.length() == 0 { return Err(error) }
+  self.actions.clear()
+  self.actions.push(ControlAction::Failed(error))
+  Ok(self)
+}
+
+fn ControlClient::seal(self : ControlClient, plain : Bytes) -> Result[Bytes, TsError] {
+  match self.noise {
+    Some(n) => n.seal(plain)
+    None => Err(TsError::Protocol("no transport"))
+  }
+}
+
+let max_early_payload : Int64 = 1048576L
+
+///| Bytes the early payload occupies (header + JSON): 0 while incomplete, -1 when the
+///| declared length is outside `0..=1 MiB`.
+#verify
+fn early_payload_total(avail : Int, len : Int64) -> Int {
+  if len < 0L || len > max_early_payload { return -1 }
+  let total = 9 + len.to_int()
+  if avail < total { 0 } else { total }
+}
+
+///| Strip the optional early payload: `\xff\xff\xffTS` + big-endian u32 length + JSON.
+///| `Ok(false)` waits for more bytes; `Ok(true)` once the HTTP/2 stream starts at the head.
+fn strip_early_payload(rx : ByteQueue) -> Result[Bool, TsError] {
+  if rx.length() < 9 { return Ok(false) }
+  let magic = rx.at(0) == 255 && rx.at(1) == 255 && rx.at(2) == 255 && rx.at(3) == 84 && rx.at(4) == 83
+  if !magic { return Ok(true) }
+  let total = early_payload_total(rx.length(), be32(rx.peek(9), 5))
+  if total < 0 { return Err(TsError::Protocol("early payload too large")) }
+  if total == 0 { return Ok(false) }
+  rx.skip(total)
+  Ok(true)
+}
+
+fn ControlClient::session_input(self : ControlClient, out : ControlOutput) -> Result[Unit, TsError] {
+  let noise = match self.noise { Some(n) => n; None => return Ok(()) }
+  self.plain_rx.push_all(noise.open(self.wire_rx)?)
+  if !self.early_checked {
+    if !strip_early_payload(self.plain_rx)? { return Ok(()) }
+    self.early_checked = true
+  }
+  let replies = ByteQueue::new()
+  let events = self.h2.feed(self.plain_rx, replies)?
+  for ev in events {
+    match ev {
+      H2Event::Response(sid, status) => if sid == self.register_sid { self.register_status = status }
+      H2Event::Body(sid, data) => {
+        if sid == self.register_sid {
+          self.register_body.push_all(data)
+        } else if sid == self.map_sid {
+          self.map_rx.push_all(data)
+          self.drain_map(out)?
+        }
+      }
+      H2Event::End(sid) => {
+        if sid == self.register_sid {
+          self.register_sid = 0
+          self.on_register(parse_register_response(self.register_status, self.register_body.take_all()), replies, out)?
+        } else if sid == self.map_sid {
+          return Err(TsError::Server("map stream ended"))
+        }
+      }
+      H2Event::Reset(sid) => if sid == self.map_sid || sid == self.register_sid { return Err(TsError::Server("stream reset")) }
+      H2Event::GoAway => return Err(TsError::Server("goaway"))
+    }
+  }
+  if replies.length() > 0 {
+    out.actions.push(ControlAction::Send(conn_noise, noise.seal(replies.take_all())?))
+  }
+  Ok(())
+}
+
+fn ControlClient::on_register(self : ControlClient, outcome : RegisterOutcome, replies : ByteQueue, out : ControlOutput) -> Result[Unit, TsError] {
+  let keyed_attempt = self.sent_auth_key
+  self.sent_auth_key = false
+  match outcome {
+    RegisterOutcome::Authorized => {
+      if keyed_attempt { self.tried_auth_key = true }
+      self.register_backoff_ms = 2000L
+      self.followup = ""
+      self.followup_410s = 0
+      self.last_gone_followup = ""
+      self.map_fresh = true
+      let body = map_body(self.identity.node.public_key, self.identity.disco.public_key, self.cfg.hostname, self.home_derp, self.endpoints, true, taildrop_enabled=self.taildrop_enabled, inbound_enabled=self.inbound_enabled, net_info=self.net_info, version=self.version)
+      let (sid, req) = self.h2.post("/machine/map", body)?
+      self.map_sid = sid
+      replies.push_all(req)
+    }
+    RegisterOutcome::NeedsAuth(url) => {
+      if keyed_attempt { self.tried_auth_key = true }
+      let use_key = !self.tried_auth_key && self.cfg.auth_key.length() > 0
+      if self.followup_410s > 0 && url == self.last_gone_followup {
+        // Same URL that already returned 410: never republish consumed AuthURL to UI.
+        self.followup = ""
+        if use_key { out.actions.push(ControlAction::RetryRegisterAfter(0L)) } else { self.schedule_retry(out) }
+      } else {
+        out.updates.push(ControlUpdate::Authenticating(url))
+        if use_key {
+          out.actions.push(ControlAction::RetryRegisterAfter(0L))
+        } else if self.followup_410s > 0 {
+          // After a 410 in this auth cycle, never immediately zero-delay hammer followup again.
+          self.followup = url
+          self.schedule_retry(out)
+        } else if url != self.followup {
+          // First sight of this URL: long-poll the followup right away.
+          self.followup = url
+          self.post_register(replies, "")?
+        } else {
+          self.schedule_retry(out)
+        }
+      }
+    }
+    RegisterOutcome::PendingApproval => {
+      if keyed_attempt { self.tried_auth_key = true }
+      let use_key = !self.tried_auth_key && self.cfg.auth_key.length() > 0
+      self.followup = ""
+      self.followup_410s = 0
+      self.last_gone_followup = ""
+      out.updates.push(ControlUpdate::PendingApproval)
+      if use_key { out.actions.push(ControlAction::RetryRegisterAfter(0L)) } else { self.schedule_retry(out) }
+    }
+    RegisterOutcome::KeyExpired => {
+      if keyed_attempt { self.tried_auth_key = true }
+      let use_key = !self.tried_auth_key && self.cfg.auth_key.length() > 0
+      self.followup = ""
+      self.followup_410s = 0
+      self.last_gone_followup = ""
+      out.updates.push(ControlUpdate::KeyExpired)
+      if use_key { out.actions.push(ControlAction::RetryRegisterAfter(0L)) }
+    }
+    RegisterOutcome::AuthPathGone(reason) => {
+      let use_key = !self.tried_auth_key && self.cfg.auth_key.length() > 0
+      let gone = self.followup
+      let had_followup = gone.length() > 0
+      self.followup = ""
+      if had_followup { self.last_gone_followup = gone }
+      let first_gone = had_followup && self.followup_410s == 0
+      self.followup_410s = self.followup_410s + 1
+      if first_gone && !use_key {
+        // First consumed or expired auth path: drop dead AuthURL and immediately re-check `/machine/register` once.
+        out.updates.push(ControlUpdate::AuthPathCleared)
+        self.post_register(replies, "")?
+      } else if first_gone && use_key {
+        out.updates.push(ControlUpdate::AuthPathCleared)
+        out.actions.push(ControlAction::RetryRegisterAfter(0L))
+      } else {
+        out.updates.push(ControlUpdate::ControlError(reason))
+        self.schedule_retry(out)
+      }
+    }
+    RegisterOutcome::ControlError(reason) => {
+      // Transient 408/429/5xx must back off via `schedule_retry` and preserve `tried_auth_key`.
+      out.updates.push(ControlUpdate::ControlError(reason))
+      self.schedule_retry(out)
+    }
+    RegisterOutcome::Rejected(reason) => {
+      if keyed_attempt { self.tried_auth_key = true }
+      self.followup = ""
+      self.followup_410s = 0
+      self.last_gone_followup = ""
+      out.updates.push(ControlUpdate::Rejected(reason))
+    }
+  }
+  Ok(())
+}
+
+fn ControlClient::schedule_retry(self : ControlClient, out : ControlOutput) -> Unit {
+  out.actions.push(ControlAction::RetryRegisterAfter(self.register_backoff_ms))
+  self.register_backoff_ms = if self.register_backoff_ms * 2L > 60000L { 60000L } else { self.register_backoff_ms * 2L }
+}
+
+fn ControlClient::post_register(self : ControlClient, wire : ByteQueue, auth : String) -> Result[Unit, TsError] {
+  self.sent_auth_key = auth.length() > 0
+  let (sid, req) = self.h2.post("/machine/register", register_body(self.identity.node.public_key, self.cfg.hostname, auth, self.followup, self.home_derp, taildrop_enabled=self.taildrop_enabled, inbound_enabled=self.inbound_enabled, net_info=self.net_info, version=self.version))?
+  self.register_sid = sid
+  self.register_body.skip(self.register_body.length())
+  wire.push_all(req)
+  Ok(())
+}
+
+///| Re-send register (followup when an auth URL is pending); one request in flight at most.
+pub fn ControlClient::retry_register(self : ControlClient) -> Result[ControlOutput, TsError] {
+  let out = ControlOutput::new()
+  if self.phase != phase_session || self.register_sid != 0 || self.map_sid != 0 { return Ok(out) }
+  let wire = ByteQueue::new()
+  let auth = if !self.tried_auth_key && self.followup == "" { self.cfg.auth_key } else { "" }
+  self.post_register(wire, auth)?
+  out.actions.push(ControlAction::Send(conn_noise, self.seal(wire.take_all())?))
+  Ok(out)
+}
+
+let max_map_message : Int = 16777216
+
+///| Next `MapResponse` JSON from the stream: a little-endian u32 length, then a zstd frame
+///| or plain JSON. `Ok(None)` waits for more bytes.
+fn next_map_message(rx : ByteQueue) -> Result[Option[Bytes], TsError] {
+  if rx.length() < 4 { return Ok(None) }
+  let len = le32(rx.peek(4), 0)
+  if len > max_map_message.to_int64() { return Err(TsError::Protocol("map response too large")) }
+  if rx.length().to_int64() < 4L + len { return Ok(None) }
+  rx.skip(4)
+  let frame = rx.take(len.to_int())
+  let zstd_magic = frame.length() >= 4 && frame[0].to_int() == 0x28 && frame[1].to_int() == 0xb5 &&
+  frame[2].to_int() == 0x2f && frame[3].to_int() == 0xfd
+  if !zstd_magic { return Ok(Some(frame)) }
+  match zstd::decompress_with_limits(frame, zstd::ZstdLimits::new(max_map_message, max_map_message, 8388608, 16)) {
+    Ok(b) => Ok(Some(b))
+    Err(e) => Err(TsError::Protocol("zstd: " + e.to_string()))
+  }
+}
+
+fn ControlClient::drain_map(self : ControlClient, out : ControlOutput) -> Result[Unit, TsError] {
+  while true {
+    let raw = match next_map_message(self.map_rx)? { Some(b) => b; None => break }
+    let doc = match json::parse_bytes(raw) {
+      Ok(d) => d
+      Err(_) => return Err(TsError::Protocol("map response JSON"))
+    }
+    let delta = parse_map_response(doc)
+    if self.map_fresh {
+      if delta.keep_alive && delta.self_node.is_none() { continue }
+      // The first response of a new stream is a full baseline; nothing from the old stream survives.
+      self.netmap.reset()
+      self.map_fresh = false
+    }
+    if self.netmap.merge(delta) {
+      out.updates.push(ControlUpdate::NetMapChanged)
+    }
+  }
+  Ok(())
+}
+
+///| Lightweight endpoint update on the live session (non-streaming, peers omitted).
+pub fn ControlClient::push_endpoints(self : ControlClient) -> Result[ControlOutput, TsError] {
+  let out = ControlOutput::new()
+  if self.phase != phase_session || self.map_sid == 0 { return Ok(out) }
+  let body = map_body(self.identity.node.public_key, self.identity.disco.public_key, self.cfg.hostname, self.home_derp, self.endpoints, false, taildrop_enabled=self.taildrop_enabled, inbound_enabled=self.inbound_enabled, net_info=self.net_info, version=self.version)
+  let (_, req) = self.h2.post("/machine/map", body)?
+  out.actions.push(ControlAction::Send(conn_noise, self.seal(req)?))
+  Ok(out)
+}
+
+///| Whether the transport has established the encrypted control session.
+pub fn ControlClient::is_session(self : ControlClient) -> Bool {
+  self.phase == phase_session
+}
+
+pub fn ControlClient::followup_url(self : ControlClient) -> String {
+  self.followup
+}
+
+///| Whether a path update would change the advertised addresses or NAT facts.
+pub fn ControlClient::paths_changed(self : ControlClient, endpoints : Array[(String, Int)], net_info : NetInfo) -> Bool {
+  self.endpoints != endpoints || !net_info_eq(self.net_info, net_info)
+}

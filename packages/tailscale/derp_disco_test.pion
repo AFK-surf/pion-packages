@@ -1,0 +1,131 @@
+///| Deterministic protocol tests and in-memory fixtures.
+
+import "crypto"
+import "json"
+import "wireguard"
+
+test "derp handshake boxes ClientInfo, relays packets and answers pings" {
+  let me = identity(7).node
+  let server = identity(8).node
+  let c = DerpClient::new(me, seed_bytes(24, 9))
+  let rx = ByteQueue::new()
+  let out = ByteQueue::new()
+  rx.push_all(derp_frame(derp_server_key, concat(derp_magic(), server.public_key)))
+  let _ = c.feed(rx, out)
+  let info = out.take_all()
+  require(info[0].to_int() == derp_client_info, "client info frame")
+  let body = info.slice(5, info.length())
+  require(bytes_eq(body.slice(0, 32), me.public_key), "client key first")
+  let opened = match crypto::nacl_box_open(me.public_key, server.private_key, body.slice(32, 56), body.slice(56, body.length())) {
+    Ok(b) => b
+    Err(_) => panic("server cannot open ClientInfo")
+  }
+  match json::parse_bytes(opened) {
+    Ok(doc) => require(doc.get_i64("version") == Some(2L) && doc.get_bool("CanAckPings") == Some(true), "client info JSON")
+    Err(_) => panic("client info is JSON")
+  }
+  let peer = identity(10).node.public_key
+  rx.push_all(derp_frame(derp_server_info, "forged".to_bytes()))
+  match c.feed(rx, out) {
+    Err(_) => ()
+    Ok(_) => panic("unauthenticated ServerInfo accepted")
+  }
+  require(!c.is_ready(), "not ready after forged ServerInfo")
+  let sinonce = seed_bytes(24, 30)
+  let sealed = match crypto::nacl_box_seal(me.public_key, server.private_key, sinonce, "{\"tokenBucketBytesPerSecond\":0}".to_bytes()) {
+    Ok(b) => b
+    Err(_) => panic("seal server info")
+  }
+  rx.push_all(derp_frame(derp_server_info, concat(sinonce, sealed)))
+  rx.push_all(derp_frame(derp_recv_packet, concat(peer, "wg".to_bytes())))
+  rx.push_all(derp_frame(derp_ping, "12345678".to_bytes()))
+  rx.push_all(derp_frame(derp_peer_gone, peer).slice(0, 10))
+  let events = match c.feed(rx, out) { Ok(e) => e; Err(e) => panic(e.message()) }
+  require(c.is_ready() && events.length() == 2, "ready + packet, partial frame held")
+  match events[1] {
+    DerpEvent::Packet(src, payload) => require(bytes_eq(src, peer) && payload.to_string() == "wg", "recv packet")
+    _ => panic("expected packet")
+  }
+  let pong = out.take_all()
+  require(pong[0].to_int() == derp_pong && pong.slice(5, 13).to_string() == "12345678", "pong echoes payload")
+  let send = c.send_packet(peer, "data".to_bytes())
+  require(send[0].to_int() == derp_send_packet && be32(send, 1) == 36L, "send frame")
+  require(derp_frame_total(5, 70000L) == -1, "oversize frame rejected")
+}
+
+// ---- MapResponse ----
+
+test "Disco cache tracks only the current peer keys" {
+  let me = identity(95)
+  let remote = identity(96)
+  let new_disco = identity(97).disco
+  let e = engine_for(me, 1, "100.64.0.1", remote, 2, "100.64.0.2", "[]")
+  let original = hex_lower(remote.disco.public_key)
+  require(e.disco_keys.length() == 1 && e.disco_keys.get(original).is_some(), "initial shared key cached")
+  e.apply_netmap(map_of("{\"Peers\":[" + node_json(2, "peer", remote.node.public_key, new_disco.public_key, "100.64.0.2") + "]}"), 1L)
+  require(e.disco_keys.length() == 1 && e.disco_keys.get(original).is_none() && e.disco_keys.get(hex_lower(new_disco.public_key)).is_some(), "rotated key replaced")
+  e.revoke_all()
+  require(e.disco_keys.length() == 0, "revocation clears cache")
+}
+
+test "a retried handshake on a direct path is marked and mirrored over DERP; first attempts and data stay direct" {
+  let ia = identity(140)
+  let ib = identity(141)
+  let a_addr = sock("192.0.2.1:41641")
+  let b_addr = sock("192.0.2.2:41641")
+  let (a, b, start) = direct_pair(ia, ib, a_addr, b_addr)
+  let mut now = start
+  a.send_ip(icmp4_echo(0x64400001U, 0x64400002U, 5, 1, "mtu".to_bytes()), now)
+  let (first_udp, first_derp) = handshakes(a.take_effects())
+  require(first_udp.length() == 1 && first_udp[0].length() == 1348 && !retry_marked(first_udp[0]), "first initiation: one unmarked UDP copy")
+  require(first_derp.length() == 0, "first initiation is not mirrored")
+  now += 5100L
+  a.tick(now)
+  let (retry_udp, retry_derp) = handshakes(a.take_effects())
+  require(retry_udp.length() == 1 && retry_derp.length() == 1, "retry goes direct and through the relay")
+  require(retry_marked(retry_udp[0]) && bytes_eq(retry_udp[0], retry_derp[0]) && retry_udp[0].length() == 1348, "same marked 1348-byte retry")
+  b.on_derp(1, ia.node.public_key, retry_derp[0], now)
+  let (resp_udp, resp_derp) = handshakes(b.take_effects())
+  require(resp_udp.length() == 1 && resp_derp.length() == 1 && retry_marked(resp_udp[0]) && resp_udp[0].length() == 1196, "marked 1196-byte response, mirrored")
+  a.on_derp(1, ib.node.public_key, resp_derp[0], now)
+  let mut data_derp = 0
+  let mut data_udp = 0
+  for e in a.take_effects() {
+    match e {
+      EngineEffect::SendUdp(_, p) => { if !is_handshake(p) { data_udp += 1 }; b.on_udp(a_addr, p, now) }
+      EngineEffect::SendDerp(_, _, p) => if !is_handshake(p) { data_derp += 1 }
+      _ => ()
+    }
+  }
+  require(data_udp >= 1 && data_derp == 0, "transport data only takes the direct path")
+  let mut delivered = 0
+  for e in b.take_effects() {
+    match e { EngineEffect::Deliver(_, _, _, _) => delivered += 1; _ => () }
+  }
+  require(delivered == 1 && a.counters().wg_errors == 0L && b.counters().wg_errors == 0L, "the queued packet crossed the mirrored handshake")
+}
+
+test "the resend a CookieReply triggers keeps the retry mark and is mirrored over DERP too" {
+  let ia = identity(142)
+  let ib = identity(143)
+  let a_addr = sock("192.0.2.1:41641")
+  let b_addr = sock("192.0.2.2:41641")
+  let (a, _, start) = direct_pair(ia, ib, a_addr, b_addr)
+  let mut now = start
+  a.send_ip(icmp4_echo(0x64400001U, 0x64400002U, 5, 1, "mtu".to_bytes()), now)
+  let _ = a.take_effects()
+  now += 5100L
+  a.tick(now)
+  let (retry_udp, _) = handshakes(a.take_effects())
+  require(retry_udp.length() == 1 && retry_marked(retry_udp[0]), "a marked retry")
+  // The peer is under load: it answers the retry (which reached it through the relay) with a cookie instead.
+  let challenge = wireguard::CookieChallenge::{ secret: Bytes::new(32), nonce: Bytes::new(24) }
+  let cookie = match wireguard::inspect_initiation(ib.node.private_key, ib.node.public_key, retry_udp[0], a_addr, Some(challenge)) {
+    Ok(wireguard::InitiationInspection::Reply(c)) => c
+    _ => panic("cookie reply")
+  }
+  a.on_derp(1, ib.node.public_key, cookie, now)
+  let (resend_udp, resend_derp) = handshakes(a.take_effects())
+  require(resend_udp.length() == 1 && resend_derp.length() == 1, "the resend goes direct and through the relay")
+  require(retry_marked(resend_udp[0]) && bytes_eq(resend_udp[0], resend_derp[0]) && !bytes_eq(resend_udp[0], retry_udp[0]), "same marked resend, now with MAC2")
+}
