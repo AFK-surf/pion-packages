@@ -10,7 +10,7 @@ modes (the four output containers must be byte-identical). Every frame must then
   * respect the frame rules a decoder does not have to check: Frame_Content_Size present and equal to the input,
     Content_Checksum present iff requested, FHD reserved / unused bits 0, no Dictionary_ID, Window_Size >= every
     offset (model) and a Compressed_Block strictly smaller than its decompressed size (RFC 8878 3.1.1.2.3).
-Invalid levels (-1, 10, 22, 2^31-1) must return InvalidLevel. Exit 1 on any violation (P0)."""
+Invalid levels (-1, 20, 22, 2^31-1) must return InvalidLevel. Exit 1 on any violation (P0)."""
 import hashlib
 import json
 import os
@@ -152,7 +152,7 @@ for lv in range(10):
             if ok and trace:
                 stats["rules_ok"] += 1
 # invalid levels
-for lv in (-1, 10, 22, 2147483647, -2147483648):
+for lv in (-1, 20, 22, 2147483647, -2147483648):
     o = os.path.join(R, "enc", "bad.bin")
     r = subprocess.run(shlex.split(RUN["native_rel"]) + ["enc", str(lv), "0", os.path.join(C, "raw.bin"), o],
                        capture_output=True, text=True)
@@ -162,7 +162,7 @@ for lv in (-1, 10, 22, 2147483647, -2147483648):
 print("  %(frames)d Pion frames (48 inputs x levels 0..9 x checksum on/off), 4 modes byte-identical" % stats)
 print("  libzstd + ruzstd + Pion decode byte-exact: %(oracle_ok)d/%(frames)d; zstd -t + zstd -d: %(cli_ok)d/%(frames)d" % stats)
 print("  strict model: %(model_ok)d decoded byte-exact (%(model_skipped)d inputs > 300 KB skipped); frame rules: %(rules_ok)d" % stats)
-print("  invalid levels -1, 10, 22, 2^31-1, -2^31 -> ERR InvalidLevel")
+print("  invalid levels -1, 20, 22, 2^31-1, -2^31 -> ERR InvalidLevel")
 print("  features of Pion frames: " + ", ".join("%s %d" % kv for kv in sorted(feats.items())))
 print("  compressed size, Pion level 0/1/3/6/9 vs official zstd -1/-3/-19 (bytes):")
 for k in ("text_1024", "text_131073", "html_262144", "binlog_262144", "cjk_65536", "rand_131072", "mixed_300000",

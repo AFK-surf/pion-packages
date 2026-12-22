@@ -17,18 +17,18 @@ M = [
     ("I-3 FHD Reserved_bit accepted", D, [("if (fhd & 0x08) != 0 {", "if false {")]),
     ("I-4 Block_Type 3 (Reserved) decoded as Raw", D, [("if block_type == 3 {", "if false {")]),
     ("I-5 offset > Window_Size accepted", D,
-     [("if offset > d - lo || offset > window {", "if offset > d - lo {")]),
+     [("      if rep1 > win {", "      if false {")]),
     ("I-6 offset > decoded history accepted (reads stale buffer)", D,
-     [("if offset > d - lo || offset > window {", "if offset > d || offset > window {")]),
+     [("    if rep1 > d {", "    if rep1 > d + lo.to_int64() {")]),
     ("I-7 Treeless literals without a previous table use a default tree", D,
      [("  } else if !core.huff_valid {", "  } else if false {")]),
     ("I-8 Repeat_Mode without a previous table uses Predefined", D,
      [("  } else if slot.valid {\n    Ok(pos)", "  } else if true {\n    Ok(pos)")]),
     ("I-9 tables / repeat offsets carried across frames", D,
      [("    core.reset_frame()\n    let mut last_block = false", "    let mut last_block = false")]),
-    ("I-10 LL == 0 repeat-offset shift ignored", D, [("    } else if lit_count == 0 {", "    } else if false {")]),
+    ("I-10 LL == 0 repeat-offset shift ignored", D, [("let k = if ll == 0L { ov + 1L } else { ov }", "let k = ov")]),
     ("I-11 offset 0 (rep1 - 1 == 0) accepted", D,
-     [("        let off = rep1 - 1\n        if off <= 0 {", "        let off = rep1 - 1\n        if off < 0 {")]),
+     [("        if off <= 0L {", "        if off < 0L {")]),
     ("I-12 max_output_bytes not enforced", D, [("if needed > self.max_output.to_int64() {", "if false {")]),
     ("I-13 4-stream Huffman segment size rounds down", D,
      [("let seg = (regen_size + 3) >> 2", "let seg = regen_size >> 2")]),
@@ -47,19 +47,42 @@ M = [
      [("window = window_base + (window_base >> 3) * (wd & 7).to_int64()", "window = window_base")]),
     ("I-21 Block_Size off by one", D, [("      if block_size > block_max {", "      if block_size > block_max + 1 {")]),
     ("I-22 sequence bitstream not required to be consumed", D,
-     [("  if ptr != start || bc != 64 {\n    return e_not_exhausted", "  if false {\n    return e_not_exhausted")]),
+     [("  if used < 0L {\n    return e_not_exhausted", "  if false {\n    return e_not_exhausted")]),
     ("I-23 Huffman stream not required to be consumed", D,
      [("  if ptr != start || bc != 64 {\n    return e_huff_not_exhausted", "  if false {\n    return e_huff_not_exhausted")]),
     ("I-24 max_frames off by one", D, [("if frame_count > limits.max_frames {", "if frame_count > limits.max_frames + 1 {")]),
     ("I-25 compressor emits repeat code 2 for rep2 at LL == 0", E,
-     [("    if off == self.rep2 {\n      self.rep2 = self.rep1\n      self.rep1 = off\n      1",
-       "    if off == self.rep2 {\n      self.rep2 = self.rep1\n      self.rep1 = off\n      2")]),
+     [("      2 - shift\n", "      2\n")]),
 ]
-caught = 0
-for title, f, edits in M:
+
+
+def failing_controls(d):
+    """Names of the control tests failing in the package copy `d`, or None if they did not run."""
+    r = subprocess.run(["pionc", "test", "--json", os.path.join(d, "audit")], capture_output=True, text=True)
+    try:
+        tests = [t for t in json.loads(r.stdout)["tests"] if t["name"].startswith("control_")]
+    except (ValueError, KeyError):
+        tests = []
+    if not tests:
+        print("  " + (r.stdout + r.stderr)[-200:].strip())
+        return None
+    return [t["name"] for t in tests if not t["ok"]]
+
+
+def copy_package():
     d = os.path.join(WORK, "pkg")
     shutil.rmtree(d, ignore_errors=True)
     shutil.copytree(PKG, d, ignore=shutil.ignore_patterns("bench", "wasm_smoke", "rust", "*.md", "__pycache__"))
+    return d
+
+
+# A control test failing on the unmodified package would "catch" every bug below.
+clean = failing_controls(copy_package())
+if clean is None or clean:
+    sys.exit("  control tests fail on the unmodified package: %s" % (clean or "build failed"))
+caught = 0
+for title, f, edits in M:
+    d = copy_package()
     p = os.path.join(d, f)
     s = open(p).read()
     skipped = False
@@ -72,12 +95,10 @@ for title, f, edits in M:
     if skipped:
         continue
     open(p, "w").write(s)
-    r = subprocess.run(["pionc", "test", "--json", os.path.join(d, "audit")], capture_output=True, text=True)
-    try:
-        tests = json.loads(r.stdout)["tests"]
-        failed = [t["name"] for t in tests if not t["ok"] and t["name"].startswith("control_")]
-    except (ValueError, KeyError):
-        failed = ["<build failed: %s>" % (r.stdout + r.stderr)[-200:]]
+    failed = failing_controls(d)
+    if failed is None:
+        print("  %-62s BUILD FAILED: proves nothing" % title)
+        continue
     if failed:
         caught += 1
     print("  %-62s %s" % (title, ("CAUGHT by " + ", ".join(failed)) if failed else "MISSED"))
