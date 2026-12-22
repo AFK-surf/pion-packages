@@ -1,0 +1,191 @@
+import "sqlite_verify_core"
+
+fn schema_rowid_order(alias : String, order_by : Array[OrderByItem]) -> Option[Bool] {
+  guard order_by.length() == 1 &&
+  strip_outer_collate(order_by[0].expr) is Column(qualifier, name) && is_rowid_name(name) else { return None }
+  if qualifier is Some(table) && !ascii_eq_ignore_case(alias, table) { return None }
+  Some(order_by[0].desc)
+}
+
+fn scan_ordered_rowid_rows[C : ReadCatalog](
+  catalog : C, name : String, alias : String, cols : Array[BoundCol], plan : RowidRangePlan,
+  where_clause : Option[Expr], limit : Option[Int64], needed : Option[Array[Bool]], params : QueryParams, ctx : EvalCtx,
+) -> Result[Array[EvalRow], SqlError] {
+  let rows : Array[EvalRow] = []
+  if limit is Some(cap) && cap <= 0L { return Ok(rows) }
+  let scan_ctx = ctx.with_row_subtypes([])
+  let visit = fn(row : Row) -> Result[Bool, SqlError] {
+    tick_vm_step(ctx.ext)?
+    let candidate = EvalRow::{ values: row.values, table_rowids: [(alias, true, row.rowid)] }
+    if where_clause is None ||
+    (where_clause is Some(expr) && eval_predicate(catalog, expr, cols, candidate, None, params, scan_ctx)?) {
+      rows.push(candidate)
+    }
+    Ok(!(limit is Some(cap) && rows.length().to_int64() >= cap))
+  }
+  if ctx.ext.scan_table_rowid_range is Some(scan) {
+    scan(name, plan.lower, plan.upper, plan.reverse, needed, visit)?
+    return Ok(rows)
+  }
+  let reverse_rows : Array[Row] = []
+  let fallback = fn(row : Row) -> Result[Bool, SqlError] {
+    if row.rowid is Some(rid) {
+      let value = Value::Integer(rid)
+      if plan.lower is Some((lo, inclusive)) {
+        let order = compare_values(value, lo, sqlite_verify_core::Collation::Binary)
+        if order < 0 || (order == 0 && !inclusive) { return Ok(true) }
+      }
+      if plan.upper is Some((hi, inclusive)) {
+        let order = compare_values(value, hi, sqlite_verify_core::Collation::Binary)
+        if order > 0 || (order == 0 && !inclusive) { return Ok(false) }
+      }
+    }
+    if plan.reverse {
+      reverse_rows.push(row)
+      return Ok(true)
+    }
+    visit(row)
+  }
+  match needed {
+    Some(mask) if mask_has_false(mask) => scan_table_projected_each_with_ext(catalog, ctx.ext, name, mask, fallback)?
+    _ => catalog.scan_table_each(name, fallback)?
+  }
+  let mut i = reverse_rows.length() - 1
+  while i >= 0 {
+    if !visit(reverse_rows[i])? { break }
+    i = i - 1
+  }
+  Ok(rows)
+}
+
+fn covering_aggregate_expr(expr : Expr, ctx : EvalCtx) -> Bool {
+  guard expr is Call(name, false, args, star) && !ext_has_scalar(ctx.ext, name, args.length()) &&
+  !ext_has_aggregate(ctx.ext, name, args.length()) else { return false }
+  match ascii_lower_string(name) {
+    "count" if star => true
+    "count" | "sum" | "total" | "avg" => !star && args.length() == 1 && args[0] is Column(_, _)
+    "coalesce" | "ifnull" if !star => {
+      let mut aggregation = false
+      for arg in args {
+        if expr_is_simple_const_or_param(arg) { continue }
+        if !covering_aggregate_expr(arg, ctx) { return false }
+        aggregation = true
+      }
+      aggregation
+    }
+    _ => false
+  }
+}
+
+fn covering_scan_select(
+  sel : SelectStmt, schema : TableSchema, cols : Array[BoundCol], ctx : EvalCtx,
+) -> Bool {
+  guard !schema.without_rowid && sel.from is Some(RefTable(_, name, _, _)) &&
+  ascii_eq_ignore_case(schema.name, name) && sel.order_by.length() == 0 && sel.group_by.length() == 0 &&
+  sel.having is None && sel.windows.length() == 0 && sel.columns.length() > 0 &&
+  !ext_is_vtab(ctx.ext, schema.name) else { return false }
+  if sel.distinct {
+    for item in sel.columns {
+      guard item is Expr(expr, _, _) && strip_outer_collate(expr) is Column(table, column) &&
+      resolve_column_index(cols, table, column) is Ok(Some(_)) else { return false }
+    }
+    return true
+  }
+  for item in sel.columns {
+    guard item is Expr(expr, _, _) && covering_aggregate_expr(expr, ctx) else { return false }
+  }
+  true
+}
+
+// Every leading key must occur in the projection with the same collation.
+// The projection may permute the keys without separating equal tuples.
+fn index_distinct_prefix(sel : SelectStmt, index : IndexMeta, cols : Array[BoundCol]) -> Bool {
+  if index.columns.length() < sel.columns.length() { return false }
+  let matched : Array[Bool] = []
+  for _ in sel.columns { matched.push(false) }
+  for i in 0..<sel.columns.length() {
+    let key = index.columns[i]
+    guard strip_outer_collate(key.expr) is Column(_, _) && index_order_collation(key, cols) is Some(index_coll) else { return false }
+    let mut found = false
+    for j, item in sel.columns {
+      guard !matched[j] && item is Expr(expr, _, _) && exprs_same_in_scope(strip_outer_collate(expr), strip_outer_collate(key.expr), cols) &&
+      expr_collation(expr, cols) is Ok(coll) && collations_equal(index_coll, coll.unwrap_or(sqlite_verify_core::Collation::Binary))
+      else { continue }
+      matched[j] = true
+      found = true
+      break
+    }
+    if !found { return false }
+  }
+  true
+}
+
+fn distinct_adjacent_equal(
+  previous : Array[Value], current : Array[Value], meta : Array[(Affinity, sqlite_verify_core::Collation)],
+) -> Bool {
+  for i, value in current {
+    if compare_values(previous[i], value, meta[i].1) != 0 { return false }
+  }
+  true
+}
+
+fn collect_tuple_list_filters(expr : Expr, lists : Array[SelectStmt]) -> Unit {
+  if expr is InSubquery(RowValue(_), sub, _) { lists.push(sub) }
+  visit_expr_parts(expr, fn(child) { collect_tuple_list_filters(child, lists) }, fn(_) { () }, fn(_) { () })
+}
+
+struct IndexOrAccess {
+  lhs : Expr
+  rhs : Expr
+  residual : Array[Expr]
+  first : IndexPlan
+  second : IndexPlan
+}
+
+fn plan_compound_or_seeks[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, lhs : Expr, rhs : Expr,
+  cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx, residual : Array[Expr],
+  covering : Option[SelectStmt], needed : Option[Array[Bool]], eqp_mode : Bool,
+) -> Option[IndexOrAccess] {
+  guard expr_is_pure_infallible_join_filter(lhs) && expr_is_pure_infallible_join_filter(rhs) else { return None }
+  for term in residual {
+    if expr_is_pure_infallible_join_filter(term) { continue }
+    // SQLite's OR loops apply a volatile scalar predicate only after a branch
+    // matches. Keep potentially hoisted, fallible constant expressions on
+    // their existing evaluation path.
+    guard term is Call(name, false, args, false) && args.length() == 0 && ext_has_scalar(ctx.ext, name, 0) &&
+    !(ctx.ext.scalar_ext_deterministic is Some(deterministic) && deterministic(name, 0)) else { return None }
+  }
+  let plan = fn(branch : Expr) {
+    plan_secondary_index_access(catalog, schema, alias, Some(branch), cols, params, ctx,
+      select_for_covering=covering, needed_for_covering=needed, eqp_mode=eqp_mode)
+  }
+  guard plan(lhs) is Some(first) && plan(rhs) is Some(second) &&
+  first.eq_prefix.length() > 0 && !first.is_range && second.eq_prefix.length() > 0 && !second.is_range else { return None }
+  Some(IndexOrAccess::{ lhs, rhs, residual, first, second })
+}
+
+fn scan_index_or_rows[C : ReadCatalog](
+  catalog : C, alias : String, has_rowid : Bool, cols : Array[BoundCol], access : IndexOrAccess,
+  needed : Option[Array[Bool]], limit : Option[Int64], params : QueryParams, ctx : EvalCtx,
+) -> Result[Array[EvalRow], SqlError] {
+  let rows : Array[EvalRow] = []
+  for branch, entry in [(access.first, access.lhs), (access.second, access.rhs)] {
+    if limit is Some(cap) && rows.length().to_int64() >= cap { break }
+    let (plan, predicate) = entry
+    seek_scalar_index_plan(catalog, plan, needed, ctx, fn(row) {
+      tick_vm_step(ctx.ext)?
+      let candidate = EvalRow::{ values: row.values, table_rowids: [(alias, has_rowid, row.rowid)] }
+      if !eval_predicate(catalog, predicate, cols, candidate, None, params, ctx)? ||
+      (branch == 1 && eval_predicate(catalog, access.lhs, cols, candidate, None, params, ctx)?) {
+        return Ok(true)
+      }
+      for residual in access.residual {
+        if !eval_predicate(catalog, residual, cols, candidate, None, params, ctx)? { return Ok(true) }
+      }
+      rows.push(candidate)
+      Ok(!(limit is Some(cap) && rows.length().to_int64() >= cap))
+    })?
+  }
+  Ok(rows)
+}
