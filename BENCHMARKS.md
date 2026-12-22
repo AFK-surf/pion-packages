@@ -11702,3 +11702,28 @@ the same AMD Ryzen 7 8845HS Linux x86_64 host with one warmup and five interleav
 
 Every run produced 37,218 stdout bytes with SHA-256
 `850d4fb827ed5497fe3f9a582d71d41c3b1db917172e3e8ece7c913c6ea3b7f9`.
+
+## par
+
+`sh packages/par/bench/run_bench.sh`: `N` items of `K` xorshift32 steps each, on 4 workers, against a Go goroutine pool that claims items from the same kind of atomic counter (Go 1.24.4). `map` keeps input order and folds the results into a hash; `pipe` sends each result through a queue of 8 to one consumer. `pion_1_worker` is `packages/par` with one worker (for `pipe`, one producer thread and the consumer). `pionc build --release`, compiler `062d379d`.
+
+Platform: `Linux x86_64` (Intel Xeon Platinum 8581C, 8 vCPUs, shared host) | Warmup: `1` | Rounds: `5` (strictly interleaved)
+
+| Workload | Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs go) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| map, coarse (2,000 x 100,000) | `go` | 122.658 | 104.523 | 148.992 | 61328.91 | 5.51 MiB | 1.00x (baseline) |
+| map, coarse (2,000 x 100,000) | `pion` | 103.935 | 103.011 | 111.746 | 51967.55 | 1.95 MiB | 1.18x |
+| map, coarse (2,000 x 100,000) | `pion_1_worker` | 389.956 | 382.839 | 436.622 | 194977.81 | 1.75 MiB | 0.31x |
+| map, fine (50,000 x 100) | `go` | 8.808 | 7.981 | 25.323 | 176.16 | 3.50 MiB | 1.00x (baseline) |
+| map, fine (50,000 x 100) | `pion` | 9.468 | 8.687 | 15.606 | 189.35 | 3.77 MiB | 0.93x |
+| map, fine (50,000 x 100) | `pion_1_worker` | 17.636 | 14.681 | 20.527 | 352.72 | 3.15 MiB | 0.50x |
+| pipe, coarse (2,000 x 100,000) | `go` | 164.096 | 152.766 | 185.980 | 82048.23 | 5.55 MiB | 1.00x (baseline) |
+| pipe, coarse (2,000 x 100,000) | `pion` | 123.080 | 109.194 | 194.423 | 61540.06 | 1.88 MiB | 1.33x |
+| pipe, coarse (2,000 x 100,000) | `pion_1_worker` | 431.144 | 417.331 | 490.443 | 215571.89 | 1.94 MiB | 0.38x |
+| pipe, fine (50,000 x 100) | `go` | 21.719 | 19.988 | 22.594 | 434.38 | 5.51 MiB | 1.00x (baseline) |
+| pipe, fine (50,000 x 100) | `pion` | 755.704 | 748.907 | 812.261 | 15114.07 | 2.40 MiB | 0.03x |
+| pipe, fine (50,000 x 100) | `pion_1_worker` | 893.184 | 781.446 | 948.891 | 17863.67 | 2.40 MiB | 0.02x |
+
+Stdout SHA-256 verified identical across implementations and rounds, in table order: `efb91a68b934e0c797e25931f236b1c1fa4f81dc1245c50dd7b4d95b32e35639`, `1d0a21988fad1b2b093ee807228ae711ee83fe6bbac049d77dc64ae2ec28d3cc`, `170f848d53dd986d5b74d5d5cfc27e21b1e714bb0c3824c77a5c905d5cae8061`, `bfea762be5c7995271ff25c1b50ccbeee88ff72bc33b7f601e08db73f544c2ae`.
+
+With 100,000 steps per item the work dominates: 4 workers are 3.5-3.8x as fast as one, and the lead over Go is within what a shared host can add. With 100 steps the map is slightly behind Go (0.93x). The fine pipeline is far behind (0.03x, about 15 us per item): every value crosses a bounded queue between OS threads, while Go switches goroutines in user space. Use `Pipe` for items that take longer than that.
