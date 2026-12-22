@@ -1,0 +1,497 @@
+///| Inbound `PacketFilter`: default-deny rule matching (pure `#verify` core) plus a bounded
+///| flow table that admits replies to flows this node opened or already accepted.
+
+pub let proto_icmp4 : Int = 1
+pub let proto_tcp : Int = 6
+pub let proto_udp : Int = 17
+pub let proto_icmp6 : Int = 58
+
+///| Inclusive address range. IPv4 keeps `hi = 0` and the address in the low 32 bits of `lo`.
+pub val struct IpRange {
+  pub v6 : Bool
+  pub start_hi : UInt64
+  pub start_lo : UInt64
+  pub end_hi : UInt64
+  pub end_lo : UInt64
+}
+
+pub val struct DstPorts {
+  pub ip : IpRange
+  pub first : Int
+  pub last : Int
+}
+
+///| An empty `protos` list means TCP, UDP, ICMPv4 and ICMPv6.
+pub struct FilterRule {
+  pub srcs : Array[IpRange]
+  pub dsts : Array[DstPorts]
+  pub protos : Array[Int]
+}
+
+///| Transport identity of one packet as seen on the wire (`src` is the sender).
+#derive(Eq)
+pub val struct FlowKey {
+  pub v6 : Bool
+  pub src_hi : UInt64
+  pub src_lo : UInt64
+  pub dst_hi : UInt64
+  pub dst_lo : UInt64
+  pub proto : Int
+  pub src_port : Int
+  pub dst_port : Int
+}
+
+#verify
+fn addr_le(a_hi : UInt64, a_lo : UInt64, b_hi : UInt64, b_lo : UInt64) -> Bool {
+  a_hi < b_hi || (a_hi == b_hi && a_lo <= b_lo)
+}
+
+#verify
+pub fn range_contains(r : IpRange, v6 : Bool, hi : UInt64, lo : UInt64) -> Bool {
+  r.v6 == v6 && addr_le(r.start_hi, r.start_lo, hi, lo) && addr_le(hi, lo, r.end_hi, r.end_lo)
+}
+
+#verify
+fn proto_allowed(protos : Array[Int], proto : Int) -> Bool {
+  if protos.length() == 0 {
+    return proto == proto_tcp || proto == proto_udp || proto == proto_icmp4 || proto == proto_icmp6
+  }
+  let mut i = 0
+  while i < protos.length() {
+    if protos[i] == proto { return true }
+    i += 1
+  }
+  false
+}
+
+///| Ports only constrain TCP and UDP; other protocols match on addresses alone.
+#verify
+pub fn rule_allows(rule : FilterRule, k : FlowKey) -> Bool {
+  if !proto_allowed(rule.protos, k.proto) { return false }
+  let mut src_ok = false
+  let mut i = 0
+  while i < rule.srcs.length() {
+    if range_contains(rule.srcs[i], k.v6, k.src_hi, k.src_lo) { src_ok = true }
+    i += 1
+  }
+  if !src_ok { return false }
+  let ported = k.proto == proto_tcp || k.proto == proto_udp
+  let mut j = 0
+  while j < rule.dsts.length() {
+    let d = rule.dsts[j]
+    if range_contains(d.ip, k.v6, k.dst_hi, k.dst_lo) && (!ported || (k.dst_port >= d.first && k.dst_port <= d.last)) {
+      return true
+    }
+    j += 1
+  }
+  false
+}
+
+#verify
+pub fn filter_allows(rules : Array[FilterRule], k : FlowKey) -> Bool {
+  let mut i = 0
+  while i < rules.length() {
+    if rule_allows(rules[i], k) { return true }
+    i += 1
+  }
+  false
+}
+
+///| What the inbound check concluded for one decrypted packet.
+#derive(Eq)
+pub enum Verdict {
+  AcceptFlow
+  AcceptRule
+  Drop
+}
+
+///| Sink fixed when the firewall admits a flow.
+#derive(Eq)
+pub enum DeliverTo {
+  Local
+  PeerApi
+  Loopback
+  Service
+  Host
+}
+
+///| One flow removed from the table by `Firewall::cut` / `Engine::cut`.
+pub val struct CutFlow {
+  pub key : FlowKey
+  pub peer : Int64
+  pub deliver : DeliverTo
+  pub host_gen : UInt64
+  pub instance : UInt64
+}
+
+fn reversed(k : FlowKey) -> FlowKey {
+  FlowKey::{
+    v6: k.v6, src_hi: k.dst_hi, src_lo: k.dst_lo, dst_hi: k.src_hi, dst_lo: k.src_lo,
+    proto: k.proto, src_port: k.dst_port, dst_port: k.src_port,
+  }
+}
+
+pub let inbound_capacity : Int = 2048
+let peer_capacity : Int = 256
+let peer_handshake_capacity : Int = 32
+let lease_close_ms : Int64 = 20000L
+
+///| Compact map key for a `FlowKey` (Map keys hold at most six scalar fields).
+pub val struct FlowId {
+  src_hi : UInt64
+  src_lo : UInt64
+  dst_hi : UInt64
+  dst_lo : UInt64
+  meta : UInt64
+}
+
+pub fn flow_id(k : FlowKey) -> FlowId {
+  let meta = ((if k.v6 { 1UL } else { 0UL }) << 48) | ((k.proto & 255).to_int64().to_uint64() << 32) |
+  ((k.src_port & 65535).to_int64().to_uint64() << 16) | (k.dst_port & 65535).to_int64().to_uint64()
+  FlowId::{ src_hi: k.src_hi, src_lo: k.src_lo, dst_hi: k.dst_hi, dst_lo: k.dst_lo, meta }
+}
+
+fn flow_key(id : FlowId) -> FlowKey {
+  FlowKey::{
+    v6: ((id.meta >> 48) & 1UL) == 1UL, src_hi: id.src_hi, src_lo: id.src_lo, dst_hi: id.dst_hi, dst_lo: id.dst_lo,
+    proto: ((id.meta >> 32) & 255UL).to_int(), src_port: ((id.meta >> 16) & 65535UL).to_int(), dst_port: (id.meta & 65535UL).to_int(),
+  }
+}
+
+#derive(Eq)
+enum FlowPhase {
+  Datagram
+  SynSent
+  SynAckSeen
+  Established
+  LocalFin
+  RemoteFin
+  FinClosed
+  LeaseClosed
+  ResetClosed
+}
+
+fn FlowPhase::handshaking(self : FlowPhase) -> Bool {
+  self == FlowPhase::SynSent || self == FlowPhase::SynAckSeen
+}
+
+pub val struct FlowState {
+  ///| Last activity, or the first entry into a fixed closing phase.
+  pub at_ms : Int64
+  phase : FlowPhase
+  pub inbound_peer : Option[Int64]
+  pub deliver : DeliverTo
+  pub host_gen : UInt64
+  pub instance : UInt64
+}
+
+fn FlowState::expired(self : FlowState, now_ms : Int64) -> Bool {
+  let age = now_ms - self.at_ms
+  match self.phase {
+    FlowPhase::Datagram => age > 120000L
+    FlowPhase::SynSent | FlowPhase::SynAckSeen => age >= 60000L
+    FlowPhase::Established | FlowPhase::LocalFin | FlowPhase::RemoteFin => age >= 7440000L
+    FlowPhase::FinClosed => age >= 60000L
+    FlowPhase::LeaseClosed => age >= lease_close_ms
+    FlowPhase::ResetClosed => age >= 10000L
+  }
+}
+
+fn FlowPhase::after_tcp(self : FlowPhase, tcp : TcpSegmentInfo, local : Bool, initiator : Bool) -> FlowPhase {
+  if tcp.rst { return FlowPhase::ResetClosed }
+  if self == FlowPhase::SynSent && !initiator && tcp.syn && tcp.ack && !tcp.fin {
+    return FlowPhase::SynAckSeen
+  }
+  let phase = if self == FlowPhase::SynAckSeen && initiator && tcp.ack && !tcp.syn {
+    FlowPhase::Established
+  } else { self }
+  if !tcp.fin { return phase }
+  match phase {
+    FlowPhase::Established => if local { FlowPhase::LocalFin } else { FlowPhase::RemoteFin }
+    FlowPhase::LocalFin if !local => FlowPhase::FinClosed
+    FlowPhase::RemoteFin if local => FlowPhase::FinClosed
+    _ => phase
+  }
+}
+
+val struct PeerFlowCount {
+  total : Int
+  handshakes : Int
+}
+
+enum QuotaScope {
+  Table
+  Inbound
+  Peer(Int64)
+  PeerHandshakes(Int64)
+}
+
+fn QuotaScope::includes(self : QuotaScope, st : FlowState) -> Bool {
+  match self {
+    QuotaScope::Table => true
+    QuotaScope::Inbound => st.inbound_peer.is_some()
+    QuotaScope::Peer(peer) => st.inbound_peer == Some(peer)
+    QuotaScope::PeerHandshakes(peer) => st.inbound_peer == Some(peer) && st.phase.handshaking()
+  }
+}
+
+///| Stateful firewall. Flows are keyed in the outbound direction (local -> remote).
+pub struct Firewall {
+  mut rules : Array[FilterRule]
+  flows : Map[FlowId, FlowState]
+  capacity : Int
+  mut inbound_count : Int
+  peer_counts : Map[Int64, PeerFlowCount]
+  mut dropped : Int64
+  mut next_instance : UInt64
+}
+
+pub fn Firewall::new(max_flows~ : Int = 8192) -> Firewall {
+  Firewall::{ rules: [], flows: Map::new(), capacity: max_flows, inbound_count: 0, peer_counts: Map::new(), dropped: 0L, next_instance: 0UL }
+}
+
+fn Firewall::peer_count(self : Firewall, peer : Int64) -> PeerFlowCount {
+  self.peer_counts.get(peer).unwrap_or(PeerFlowCount::{ total: 0, handshakes: 0 })
+}
+
+fn Firewall::count_inbound(self : Firewall, peer : Int64, total_delta : Int, handshake_delta : Int) -> Unit {
+  self.inbound_count += total_delta
+  let count = self.peer_count(peer)
+  let total = count.total + total_delta
+  if total == 0 {
+    let _ = self.peer_counts.remove(peer)
+  } else {
+    self.peer_counts.set(peer, PeerFlowCount::{ total, handshakes: count.handshakes + handshake_delta })
+  }
+}
+
+fn Firewall::forget(self : Firewall, key : FlowId, st : FlowState) -> Unit {
+  let _ = self.flows.remove(key)
+  if st.inbound_peer is Some(peer) {
+    self.count_inbound(peer, -1, if st.phase.handshaking() { -1 } else { 0 })
+  }
+}
+
+///| Release an outbound lease, returning the deadline of any remaining TCP close exchange.
+fn Firewall::retire_outbound(self : Firewall, key : FlowKey, now_ms : Int64) -> Option[Int64] {
+  let id = flow_id(key)
+  guard self.flows.get(id) is Some(st) && st.inbound_peer.is_none() else { return None }
+  match st.phase {
+    FlowPhase::Datagram => { self.forget(id, st); None }
+    FlowPhase::ResetClosed => None
+    FlowPhase::LeaseClosed => Some(st.at_ms + lease_close_ms)
+    _ => {
+      self.flows.set(id, FlowState::{ ..st, at_ms: now_ms, phase: FlowPhase::LeaseClosed })
+      Some(now_ms + lease_close_ms)
+    }
+  }
+}
+
+///| Remove every flow matching `pred` and return the cut list.
+pub fn Firewall::cut(self : Firewall, pred : (FlowKey, FlowState) -> Bool) -> Array[CutFlow] {
+  let out : Array[CutFlow] = []
+  for id in self.flows.keys() {
+    match self.flows.get(id) {
+      Some(st) => {
+        let key = flow_key(id)
+        if pred(key, st) {
+          self.forget(id, st)
+          out.push(CutFlow::{
+            key,
+            peer: st.inbound_peer.unwrap_or(0L),
+            deliver: st.deliver,
+            host_gen: st.host_gen,
+            instance: st.instance,
+          })
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+///| Live flow state for an outbound key (`local -> remote`), or `None` if missing or expired.
+pub fn Firewall::flow_state(self : Firewall, outbound_key : FlowKey, now_ms : Int64) -> Option[FlowState] {
+  match self.flows.get(flow_id(outbound_key)) {
+    Some(st) if !st.expired(now_ms) => Some(st)
+    _ => None
+  }
+}
+
+///| Result of one `Firewall::admit_inbound` decision.
+enum AdmitOutcome {
+  Admitted(Verdict, FlowState)
+  Dropped
+  DroppedCut(CutFlow)
+}
+
+///| New rules also re-judge flows the peer opened: revoking an ACL cuts them.
+pub fn Firewall::set_rules(self : Firewall, rules : Array[FilterRule], exempt~ : Option[(FlowKey, Int64) -> Bool] = None) -> Array[CutFlow] {
+  self.rules = rules
+  self.cut(fn(key, st) {
+    let owner = match st.inbound_peer { Some(pid) => pid; None => return false }
+    let rev = reversed(key)
+    let allow_exempt = match exempt { Some(f) => f(rev, owner); None => false }
+    if st.deliver == DeliverTo::PeerApi && exempt.is_some() {
+      !allow_exempt
+    } else {
+      !allow_exempt && !filter_allows(rules, rev)
+    }
+  })
+}
+
+pub fn Firewall::dropped(self : Firewall) -> Int64 {
+  self.dropped
+}
+
+fn Firewall::record_drop(self : Firewall) -> Unit {
+  self.dropped += 1L
+}
+
+fn Firewall::live_flow(self : Firewall, key : FlowId, info : PacketInfo, now_ms : Int64) -> Option[FlowState] {
+  match self.flows.get(key) {
+    Some(st) if st.expired(now_ms) ||
+    (info.opens_flow && info.tcp.is_some() && (st.phase == FlowPhase::FinClosed || st.phase == FlowPhase::LeaseClosed || st.phase == FlowPhase::ResetClosed)) => {
+      self.forget(key, st)
+      None
+    }
+    st => st
+  }
+}
+
+fn Firewall::advance(self : Firewall, key : FlowId, st : FlowState, info : PacketInfo, local : Bool, now_ms : Int64) -> Bool {
+  let phase = match info.tcp {
+    Some(tcp) => {
+      if st.phase == FlowPhase::ResetClosed { return tcp.rst }
+      if (st.phase == FlowPhase::FinClosed || st.phase == FlowPhase::LeaseClosed) && !tcp.rst { return true }
+      st.phase.after_tcp(tcp, local, local == st.inbound_peer.is_none())
+    }
+    None => st.phase
+  }
+  if st.phase.handshaking() && !phase.handshaking() {
+    if st.inbound_peer is Some(peer) { self.count_inbound(peer, 0, -1) }
+  }
+  self.flows.set(key, FlowState::{ ..st, at_ms: now_ms, phase })
+  true
+}
+
+///| Free one slot in the narrowest saturated quota: that also frees one in every wider quota.
+fn Firewall::reclaim(self : Firewall, quota : QuotaScope, now_ms : Int64) -> Bool {
+  let mut reset : Option[(FlowId, FlowState)] = None
+  for key in self.flows.keys() {
+    if self.flows.get(key) is Some(st) && quota.includes(st) {
+      if st.expired(now_ms) {
+        self.forget(key, st)
+        return true
+      }
+      if st.phase == FlowPhase::ResetClosed && reset.is_none() { reset = Some((key, st)) }
+    }
+  }
+  if reset is Some((key, st)) {
+    self.forget(key, st)
+    return true
+  }
+  false
+}
+
+fn Firewall::saturated_quota(self : Firewall, inbound_peer : Option[Int64], phase : FlowPhase) -> Option[QuotaScope] {
+  if inbound_peer is Some(peer) {
+    let count = self.peer_count(peer)
+    if phase.handshaking() && count.handshakes >= peer_handshake_capacity { return Some(QuotaScope::PeerHandshakes(peer)) }
+    if count.total >= peer_capacity { return Some(QuotaScope::Peer(peer)) }
+    if self.inbound_count >= inbound_capacity { return Some(QuotaScope::Inbound) }
+  }
+  if self.flows.length() >= self.capacity { Some(QuotaScope::Table) } else { None }
+}
+
+fn Firewall::remember(
+  self : Firewall,
+  key : FlowId,
+  info : PacketInfo,
+  inbound_peer : Option[Int64],
+  deliver : DeliverTo,
+  host_gen : UInt64,
+  now_ms : Int64,
+) -> Option[FlowState] {
+  let phase = if info.tcp.is_some() { FlowPhase::SynSent } else { FlowPhase::Datagram }
+  if self.saturated_quota(inbound_peer, phase) is Some(quota) && !self.reclaim(quota, now_ms) { return None }
+  self.next_instance += 1UL
+  let st = FlowState::{ at_ms: now_ms, inbound_peer, phase, deliver, host_gen, instance: self.next_instance }
+  self.flows.set(key, st)
+  if inbound_peer is Some(peer) {
+    self.count_inbound(peer, 1, if phase.handshaking() { 1 } else { 0 })
+  }
+  Some(st)
+}
+
+///| Late non-opening packets can still leave (for example, a stack-generated RST).
+pub fn Firewall::outbound(self : Firewall, info : PacketInfo, now_ms : Int64) -> Bool {
+  let key = flow_id(info.key)
+  match self.live_flow(key, info, now_ms) {
+    Some(st) => self.advance(key, st, info, true, now_ms)
+    None => !info.opens_flow || self.remember(key, info, None, DeliverTo::Local, 0UL, now_ms).is_some()
+  }
+}
+
+fn Firewall::admit_inbound(
+  self : Firewall,
+  info : PacketInfo,
+  peer : Int64,
+  sender_may_open : Bool,
+  now_ms : Int64,
+  new_sink : Option[(DeliverTo, UInt64, Bool)],
+) -> AdmitOutcome {
+  let out_key = reversed(info.key)
+  let key = flow_id(out_key)
+  match self.live_flow(key, info, now_ms) {
+    Some(st) => {
+      if st.inbound_peer is Some(owner) && (owner != peer || !sender_may_open) {
+        self.forget(key, st)
+        self.dropped += 1L
+        return AdmitOutcome::DroppedCut(CutFlow::{
+          key: out_key,
+          peer: owner,
+          deliver: st.deliver,
+          host_gen: st.host_gen,
+          instance: st.instance,
+        })
+      }
+      if self.advance(key, st, info, false, now_ms) {
+        return AdmitOutcome::Admitted(Verdict::AcceptFlow, self.flows.get(key).unwrap_or(st))
+      }
+      self.dropped += 1L
+      return AdmitOutcome::Dropped
+    }
+    None => ()
+  }
+  if info.opens_flow && sender_may_open {
+    match new_sink {
+      Some((deliver, host_gen, rule_override)) if rule_override || filter_allows(self.rules, info.key) => {
+        if self.remember(key, info, Some(peer), deliver, host_gen, now_ms) is Some(st) {
+          return AdmitOutcome::Admitted(Verdict::AcceptRule, st)
+        }
+      }
+      _ => ()
+    }
+  }
+  self.dropped += 1L
+  AdmitOutcome::Dropped
+}
+
+///| The peer ID comes from the authenticated tunnel. A jailed peer can only reply to our flows.
+fn Firewall::inbound_from(
+  self : Firewall,
+  info : PacketInfo,
+  peer : Int64,
+  sender_may_open : Bool,
+  now_ms : Int64,
+  rule_override~ : Bool = false,
+  deliver~ : DeliverTo = DeliverTo::Local,
+  host_gen~ : UInt64 = 0UL,
+) -> Verdict {
+  match self.admit_inbound(info, peer, sender_may_open, now_ms, Some((deliver, host_gen, rule_override))) {
+    AdmitOutcome::Admitted(verdict, _) => verdict
+    AdmitOutcome::Dropped | AdmitOutcome::DroppedCut(_) => Verdict::Drop
+  }
+}

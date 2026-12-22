@@ -1,0 +1,150 @@
+///| TS2021 control transport: Noise_IK_25519_ChaChaPoly_BLAKE2s handshake carried in the
+///| HTTP upgrade, then length-prefixed AEAD records with big-endian 64-bit nonces.
+
+import "crypto"
+import "noise"
+
+let msg_initiation : Int = 1
+let msg_response : Int = 2
+let msg_error : Int = 3
+let msg_record : Int = 4
+let max_frame : Int = 4096
+let max_plaintext : Int = 4077
+
+///| Prologue mixed into the handshake hash: "Tailscale Control Protocol v<capver>".
+pub fn control_prologue(capver : Int) -> Bytes {
+  ("Tailscale Control Protocol v" + capver.to_string()).to_bytes()
+}
+
+///| Total length of the record frame at the head of the stream, 0 when more bytes are
+///| needed, or -1 when the header is invalid.
+#verify
+fn record_frame_len(avail : Int, kind : Int, len_hi : Int, len_lo : Int) -> Int {
+  if avail < 3 { return 0 }
+  let total = 3 + len_hi * 256 + len_lo
+  if total > max_frame || (kind != msg_record && kind != msg_error) { return -1 }
+  if avail < total { 0 } else { total }
+}
+
+///| Counters stop one short of 2^64 - 1, the value Tailscale reserves as invalid.
+#verify
+fn control_nonce_next(n : UInt64) -> Option[UInt64] {
+  if n >= 0xfffffffffffffffeUL { None } else { Some(n + 1UL) }
+}
+
+fn control_nonce(n : UInt64) -> Bytes {
+  let out = Bytes::new(12)
+  let mut i = 0
+  while i < 8 {
+    out[11 - i] = ((n >> (8 * i)) & 255UL).to_int().to_byte()
+    i += 1
+  }
+  out
+}
+
+///| Initiator state between sending the upgrade request and reading the response.
+pub struct ControlHandshake {
+  mut state : noise::HandshakeState
+  pub initiation : Bytes
+}
+
+pub fn ControlHandshake::new(machine : KeyPair, control_public : Bytes, ephemeral : Bytes, capver : Int) -> Result[ControlHandshake, TsError] {
+  let mut state = match noise::HandshakeState::initiator(machine.private_key, ephemeral, control_public, control_prologue(capver), None) {
+    Ok(s) => s
+    Err(_) => return Err(TsError::Crypto("bad control key"))
+  }
+  let body = match state.write(Bytes::new(0)) {
+    Ok(b) => b
+    Err(_) => return Err(TsError::Crypto("initiation"))
+  }
+  let header = Bytes::new(5)
+  put_be16(header, 0, capver)
+  header[2] = msg_initiation.to_byte()
+  put_be16(header, 3, body.length())
+  Ok(ControlHandshake::{ state, initiation: concat(header, body) })
+}
+
+///| Consume the 51-byte response (or an error frame). `Ok(None)` asks for more bytes.
+pub fn ControlHandshake::finish(self : ControlHandshake, rx : ByteQueue) -> Result[Option[ControlNoise], TsError] {
+  if rx.length() < 3 { return Ok(None) }
+  let kind = rx.at(0)
+  let len = rx.at(1) * 256 + rx.at(2)
+  if kind == msg_error {
+    if rx.length() < 3 + len { return Ok(None) }
+    let frame = rx.take(3 + len)
+    return Err(TsError::Server(frame.slice(3, frame.length()).to_string()))
+  }
+  if kind != msg_response || len != 48 { return Err(TsError::Protocol("handshake response header")) }
+  if rx.length() < 51 { return Ok(None) }
+  let frame = rx.take(51)
+  let mut state = self.state
+  match state.read(frame.slice(3, 51)) {
+    Ok(_) => ()
+    Err(_) => return Err(TsError::Crypto("handshake response"))
+  }
+  let (send, receive) = match state.split_keys() {
+    Ok(keys) => keys
+    Err(_) => return Err(TsError::Crypto("split"))
+  }
+  match (crypto::ChaCha20Poly1305Key::new(send), crypto::ChaCha20Poly1305Key::new(receive)) {
+    (Ok(tx), Ok(rx_key)) => Ok(Some(ControlNoise::{ tx, rx: rx_key, tx_nonce: 0UL, rx_nonce: 0UL }))
+    _ => Err(TsError::Crypto("transport keys"))
+  }
+}
+
+///| Established duplex transport. Plaintext is an opaque byte stream (early payload + H2).
+pub struct ControlNoise {
+  tx : crypto::ChaCha20Poly1305Key
+  rx : crypto::ChaCha20Poly1305Key
+  mut tx_nonce : UInt64
+  mut rx_nonce : UInt64
+}
+
+///| Encrypt `plaintext` into as many records as needed.
+pub fn ControlNoise::seal(self : ControlNoise, plaintext : Bytes) -> Result[Bytes, TsError] {
+  let frames : Array[Bytes] = []
+  let mut at = 0
+  while at < plaintext.length() {
+    let n = if plaintext.length() - at > max_plaintext { max_plaintext } else { plaintext.length() - at }
+    let next = match control_nonce_next(self.tx_nonce) {
+      Some(v) => v
+      None => return Err(TsError::Crypto("send nonce exhausted"))
+    }
+    let mut frame = Bytes::new(3 + n + 16)
+    frame[0] = msg_record.to_byte()
+    put_be16(frame, 1, n + 16)
+    plaintext.blit_to(frame, at, 3, n)
+    if self.tx.seal_in_place_fast(mut frame, 3, n, control_nonce(self.tx_nonce), Bytes::new(0)) < 0 {
+      return Err(TsError::Crypto("seal"))
+    }
+    self.tx_nonce = next
+    frames.push(frame)
+    at += n
+  }
+  Ok(concat_all(frames))
+}
+
+///| Decrypt every complete record at the head of `rx`.
+pub fn ControlNoise::open(self : ControlNoise, rx : ByteQueue) -> Result[Bytes, TsError] {
+  let out = ByteQueue::new()
+  while true {
+    let avail = rx.length()
+    let total = if avail < 3 { 0 } else { record_frame_len(avail, rx.at(0), rx.at(1), rx.at(2)) }
+    if total < 0 { return Err(TsError::Protocol("record header")) }
+    if total == 0 { break }
+    if rx.at(0) == msg_error {
+      let frame = rx.take(total)
+      return Err(TsError::Server(frame.slice(3, total).to_string()))
+    }
+    let mut frame = rx.take(total)
+    let next = match control_nonce_next(self.rx_nonce) {
+      Some(v) => v
+      None => return Err(TsError::Crypto("receive nonce exhausted"))
+    }
+    let n = self.rx.open_in_place_fast(mut frame, 3, total - 3, control_nonce(self.rx_nonce), Bytes::new(0))
+    if n < 0 { return Err(TsError::Crypto("record authentication")) }
+    self.rx_nonce = next
+    out.push(frame, 3, n)
+  }
+  Ok(out.take_all())
+}

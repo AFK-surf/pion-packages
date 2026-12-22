@@ -11783,3 +11783,18 @@ The same drivers, compiler, crate, host and round count on 8 really encoded file
 Stdout SHA-256 verified identical across implementations and rounds: `1a67ce407596aa2c864a1d828eed3229fcc86da2e55986cf628e0453d7d1560f` (800x533 for every file but the HEIC, 1280x854).
 
 Pion is behind here too (`0.44x`). The host is shared and the ratio moves between runs: the generated corpus, recorded above at `0.30x`, measured `0.50x` in the run that gave this table, so the two ratios do not show that real files are relatively faster.
+
+## Tailscale DERP SendPacket framing
+
+Linux x86_64 (AMD Ryzen 7 PRO 8845HS), Pion `062d379dab`, and
+Tailscale v1.106.3 with Go 1.27.4. One warmup, five interleaved
+rounds, and one million frames per process. Each frame wraps a 64-byte
+WireGuard-go fixture and a 32-byte destination.
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Input throughput (MB/s) | ns/op | Peak RSS | Speedup vs. Go |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pion | 35.080 | 32.111 | 37.749 | 2736.59 | 35.08 | 1.62 MiB | 0.70× |
+| Go | 24.427 | 22.545 | 28.308 | 3930.15 | 24.43 | 6.10 MiB | 1.00× |
+
+Stdout SHA-256 matched in every round
+(`8fa43da871e90c923350c5490fd19d02c99eaf4089c2d9d4b725a4e5d5c5bb36`).

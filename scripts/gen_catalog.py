@@ -432,6 +432,8 @@ PACKAGE_META = {
                ["webvtt", "vtt", "subtitle", "caption", "cue", "video", "字幕"]),
     "wgsl": ("media-graphics", "WGSL frontend (parse, validate, reflect) and WGSL to MSL/GLSL/D3D11 HLSL transpiler",
              ["wgsl", "webgpu", "shader", "msl", "metal", "glsl", "hlsl", "direct3d", "gpu", "着色器"]),
+    "tailscale": ("web-net", "Sans-IO Tailscale control, DERP, MagicDNS, WireGuard routing, and Taildrop PeerAPI",
+                  ["tailscale", "tailnet", "derp", "wireguard", "magicdns", "taildrop", "sans-io"]),
     "wireguard": ("web-net", "Sans-IO WireGuard: optional hybrid post-quantum handshake, cookies, in-place transport, timers, AllowedIPs",
                   ["wireguard", "vpn", "replay", "cookie", "allowedips", "tunnel", "transport", "ml-kem", "post-quantum"]),
     "woff2": ("media-graphics", "WOFF 2.0 and WOFF 1.0 web font decoders to TrueType/OpenType SFNT",
