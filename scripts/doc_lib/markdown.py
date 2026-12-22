@@ -2,6 +2,7 @@
 
 from collections import Counter
 from functools import lru_cache
+from hashlib import sha256
 import html
 import os
 import posixpath
@@ -9,7 +10,7 @@ import re
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
-from doc_lib.schema import object_fields, read_json, schema_version
+from doc_lib.schema import DocError, object_fields, read_json, repo_path, schema_version
 
 
 BASELINE = "scripts/doc_lib/markdown_baseline.json"
@@ -20,9 +21,11 @@ LIMITS = {
     "packages/folio_text/bench/GATE.md": (120, 13_000),
 }
 # Keep exceptions specific to the purpose of the document.
-EXEMPT = re.compile(
+SIZE_HEADING_EXEMPT = re.compile(
     r"(?:^|/)(?:CHANGELOG|LICENSE(?:[-_][^/]*)?|THIRD_PARTY_NOTICES)\.md$"
-    r"|^packages/(?:png/tests|wasm_vm/tests/(?:e2e|spec|units))/[^/]+\.md$"
+)
+TEST_INPUT = re.compile(
+    r"^packages/(?:png/tests|wasm_vm/tests/(?:e2e|spec|units))/[^/]+\.md$"
     r"|^tests/sqlite_fixtures/README\.md$"
 )
 HEADING_EXEMPT = {
@@ -30,11 +33,25 @@ HEADING_EXEMPT = {
 }
 SECTION = re.compile(r"^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
 JOURNAL = re.compile(
-    r"(?i)^\W*(?:wave|track)(?=\b|\d)"
-    r"|\b[Ww]ave[ -]*\d+\b|\bTrack[ -]+[A-Z]{1,3}\b"
+    r"(?i)^\W*wave(?=\b|\d)"
+    r"|\bwave[ -]*\d+\b|\b(?-i:Track[ -]+[A-Z]{1,3})\b|\btrack[ -]*\d+\b"
     r"|(?<!\d)20\d{2}(?:[-./]\d{1,2}[-./]\d{1,2}|年\d{1,2}月\d{1,2}日?)(?!\d)"
 )
 BENCH_VERSION = re.compile(r"^\W*v?\d+\.\d+\.\d+\b", re.IGNORECASE)
+PACKAGE_VERSION = re.compile(r"^\W*[\w.-]+[`*]*[ \t]+[`*]*v\d+\.\d+\.\d+\b", re.IGNORECASE)
+BENCHMARK_DOC = re.compile(r"^(?:packages/[^/]+/)?BENCHMARKS\.md$")
+TABLE_RULE = re.compile(r"^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?$")
+RESULT_METRIC = re.compile(
+    r"\b(?:median|min(?:imum)?|(?:p|P)[0-9]{2}|throughput|latency|speedup|ratio|RSS|"
+    r"wins|timing|time|allocations|ops/s|ns/op|ms|[µμ]s|MiB/s|MB/s)\b|中位|耗时|吞吐|峰值|倍率|提速",
+    re.IGNORECASE,
+)
+RESULT_VALUE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ns\b|[µμ]s\b|ms\b|ops/s\b|MiB/s\b|MB/s\b)")
+RESULT_CONTEXT = re.compile(r"\b(?:benchmark|workload|implementation|pion|reference)\b|场景|实现",
+                            re.IGNORECASE)
+NUMERIC_CELL = re.compile(r"[~≈<>±*\s-]*\d[\d,.]*[%*\s]*")
+SCOPE = r"[a-z][a-z0-9_-]*"
+MARKER = re.compile(r"<!-- docs:(begin|end):([a-zA-Z0-9_-]+) -->")
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 CODE_OR_COMMENT = re.compile(CODE.pattern + r"|(?P<comment><!--.*?(?:-->|$))")
@@ -52,12 +69,13 @@ HTML_ATTRIBUTE = re.compile(
 )
 HTML_TAG = re.compile(r"""<[a-zA-Z][\w:-]*(?:[^<>"']|"[^"]*"|'[^']*')*>""")
 SETEXT = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-SKIP_DIRS = {"node_modules", "target", "_build", "__pycache__"}
+SKIP_DIRS = {".git", ".venv", "node_modules", "target", "_build", "__pycache__"}
+COUNT_FIELDS = ("journal heading", "benchmark result table", "broken link")
 
 
 def markdown_files(root):
     for directory, dirs, files in os.walk(root):
-        dirs[:] = sorted(name for name in dirs if not name.startswith(".") and name not in SKIP_DIRS)
+        dirs[:] = sorted(name for name in dirs if name not in SKIP_DIRS)
         for name in sorted(files):
             if name.lower().endswith(".md"):
                 path = root.joinpath(directory, name)
@@ -65,7 +83,7 @@ def markdown_files(root):
                     yield path.relative_to(root).as_posix(), path.read_bytes()
 
 
-def prose(text):
+def prose(text, *, keep_markers=False):
     """Yield prose lines with their original line numbers and fence boundaries."""
     fence = None
     in_comment = False
@@ -74,10 +92,13 @@ def prose(text):
         nonlocal in_comment
         if match["comment"] is None:
             return match[0]
+        if keep_markers and MARKER.fullmatch(match[0]):
+            return match[0]
         in_comment = not match[0].endswith("-->")
         return ""
 
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(text.split("\n"), 1):
+        line = line.removesuffix("\r")
         line = re.sub(r"^(?: {0,3}>[ \t]?)+", "", line)
         if fence:
             marker = FENCE.match(line)
@@ -103,6 +124,42 @@ def prose(text):
         if line.startswith(("    ", "\t")):
             line = ""
         yield number, line
+
+
+def generation_markers(text):
+    if "<!-- docs:" in text:
+        for number, line in prose(text, keep_markers=True):
+            if "<!-- docs:" in line:
+                line = CODE.sub("", line)
+                for match in MARKER.finditer(line):
+                    yield number, match[1], match[2]
+
+
+def result_tables(lines):
+    """Fingerprint complete metric tables so adding rows changes the allowance key."""
+    table = []
+    previous = (0, "")
+    for number, line in lines + [(0, "")]:
+        if table:
+            if "|" in line:
+                table.append(line.strip())
+                continue
+            if len(table) > 2 and has_results(table[0], table[2:]):
+                fingerprint = sha256("\n".join(table).encode("utf-8")).hexdigest()
+                yield start, fingerprint
+            table = []
+        if "|" in previous[1] and TABLE_RULE.fullmatch(line.strip()):
+            start, header = previous
+            table = [header.strip(), line.strip()]
+        previous = number, line
+
+
+def has_results(header, rows):
+    if RESULT_METRIC.search(header) or any(RESULT_VALUE.search(row) for row in rows):
+        return True
+    return bool(RESULT_CONTEXT.search(header)) and any(
+        sum(bool(NUMERIC_CELL.fullmatch(cell)) for cell in row.split("|")) >= 2 for row in rows
+    )
 
 
 def slug(heading):
@@ -146,20 +203,59 @@ def markdown_content(text):
     return headings, links, used_slugs | anchors
 
 
-def check_markdown(root, migrated=()):
-    """Compare to the frozen allowances and return human-readable violations."""
+def load_baseline(root):
     baseline_file = root / BASELINE
-    baseline = read_json(baseline_file) if baseline_file.is_file() else {"schema_version": 1, "paths": {}}
+    if not baseline_file.is_file():
+        return {}
+    baseline = read_json(baseline_file)
     object_fields(baseline, ("schema_version", "paths"))
     schema_version(baseline["schema_version"], 1)
-    errors, _ = inspect_markdown(root, baseline["paths"], set(migrated))
-    return errors
+    paths = baseline["paths"]
+    if not isinstance(paths, dict):
+        raise DocError(f"{BASELINE}: paths must be an object")
+    for path, allowances in paths.items():
+        repo_path(path)
+        try:
+            object_fields(allowances, (), ("lines", "bytes", *COUNT_FIELDS))
+        except DocError as error:
+            raise DocError(f"{BASELINE}: {path}: {error}") from error
+        for kind, entries in allowances.items():
+            if kind in COUNT_FIELDS:
+                if not isinstance(entries, dict):
+                    raise DocError(f"{BASELINE}: {path}: {kind} must be an object")
+                counts = entries.values()
+            else:
+                counts = (entries,)
+            if any(type(count) is not int or count < 1 for count in counts):
+                raise DocError(f"{BASELINE}: {path}: {kind} needs positive integer allowances")
+    return paths
 
 
-def inspect_markdown(root, baseline, migrated):
+def stale_allowances(baseline, current):
+    for path, allowances in baseline.items():
+        observed = current.get(path, {})
+        for kind, previous in allowances.items():
+            if kind in COUNT_FIELDS:
+                counts = observed.get(kind, {})
+                stale = [key for key, count in previous.items() if counts.get(key, 0) < count]
+                if stale:
+                    yield f"{path}: tighten {BASELINE}: stale {kind}: {', '.join(stale)}"
+            elif observed.get(kind, 0) < previous:
+                new = observed.get(kind, 0)
+                yield f"{path}: tighten {BASELINE}: stale {kind} allowance {previous}, now {new}"
+
+
+def check_markdown(root, owners=None):
+    """Compare to the frozen allowances and return human-readable violations."""
+    baseline = load_baseline(root)
+    errors, current = inspect_markdown(root, baseline, owners or {})
+    return errors + list(stale_allowances(baseline, current))
+
+
+def inspect_markdown(root, baseline, owners):
     """Inspect the tree with path-specific allowances and collect current debt."""
-    docs = dict(markdown_files(root))
-    parsed = {path: markdown_content(data.decode("utf-8")) for path, data in docs.items()}
+    docs = {path: (data, data.decode("utf-8")) for path, data in markdown_files(root)}
+    parsed = {path: markdown_content(text) for path, (_, text) in docs.items()}
 
     @lru_cache(maxsize=None)
     def exists(path):
@@ -171,33 +267,56 @@ def inspect_markdown(root, baseline, migrated):
             return False
 
     errors, current = [], {}
-    for path, data in docs.items():
-        if EXEMPT.search(path):
+    for path, (data, text) in docs.items():
+        owner = owners.get(path)
+        markers = list(generation_markers(text))
+        for number, kind, scope in markers:
+            if owner != scope:
+                errors.append(f"{path}:{number}: unowned generation marker docs:{kind}:{scope}")
+
+        if TEST_INPUT.search(path):
             continue
         allowance = baseline.get(path, {})
         debt = {}
-        target = LIMITS.get(path, DEFAULT_LIMIT)
-        size = (data.count(b"\n") + bool(data and not data.endswith(b"\n")), len(data))
-        for label, actual, limit in zip(("lines", "bytes"), size, target):
-            ceiling = limit if path in migrated else max(limit, allowance.get(label, 0))
-            if actual > ceiling:
-                errors.append(f"{path}: {actual} {label} exceeds limit {ceiling}")
-            if actual > limit:
-                debt[label] = actual
-
         headings, links, _ = parsed[path]
-        benchmark = path.endswith(("BENCHMARKS.md", "/bench/GATE.md")) or "/bench/reports/" in path
-        exemption = HEADING_EXEMPT.get(path)
-        journals = ((line, title) for line, title in headings
-                    if (JOURNAL.search(title) or (benchmark and BENCH_VERSION.match(title)))
-                    and not (exemption and exemption.match(title)))
+        journals, tables = [], []
+        if not SIZE_HEADING_EXEMPT.search(path):
+            target = LIMITS.get(path, DEFAULT_LIMIT)
+            size = (data.count(b"\n") + bool(data and not data.endswith(b"\n")), len(data))
+            for label, actual, limit in zip(("lines", "bytes"), size, target):
+                ceiling = limit if owner else max(limit, allowance.get(label, 0))
+                if actual > ceiling:
+                    errors.append(f"{path}: {actual} {label} exceeds limit {ceiling}")
+                if actual > limit:
+                    debt[label] = actual
+
+            benchmark = BENCHMARK_DOC.fullmatch(path)
+            versioned = benchmark or path.endswith("/bench/GATE.md") or "/bench/reports/" in path
+            exemption = HEADING_EXEMPT.get(path)
+            begin, end = 0, 0
+            if owner and [(kind, scope) for _, kind, scope in markers] == [
+                ("begin", owner), ("end", owner)
+            ]:
+                begin, end = markers[0][0], markers[1][0]
+            for line, title in headings:
+                if not (exemption and exemption.match(title)) and (
+                    JOURNAL.search(title)
+                    or (not begin < line < end and (versioned and BENCH_VERSION.match(title)
+                                                    or benchmark and PACKAGE_VERSION.match(title)))
+                ):
+                    journals.append((line, title))
+            if benchmark:
+                outside = [(line, "" if begin <= line <= end else content)
+                           for line, content in prose(text)]
+                tables = result_tables(outside)
+
         broken = ((line, url) for line, url in links if broken_link(path, url, parsed, exists))
-        for kind, items in (("journal heading", journals), ("broken link", broken)):
+        for kind, items in zip(COUNT_FIELDS, (journals, tables, broken)):
             counts = Counter()
             for line, value in items:
                 counts[value] += 1
                 allowed = allowance.get(kind, {}).get(value, 0)
-                if kind == "journal heading" and path in migrated:
+                if kind in {"journal heading", "benchmark result table"} and owner:
                     allowed = 0
                 if counts[value] > allowed:
                     errors.append(f"{path}:{line}: {kind}: {value}")
@@ -214,10 +333,13 @@ def broken_link(source, url, parsed, exists):
         parts = urlsplit(url)
     except ValueError:
         return True
-    if parts.scheme or parts.netloc or url.startswith("/"):
+    if parts.scheme or parts.netloc:
         return False
     relative = unquote(parts.path)
-    target = posixpath.normpath(posixpath.join(posixpath.dirname(source), relative)) if relative else source
+    if parts.path.startswith("/"):
+        target = posixpath.normpath(relative.lstrip("/") or ".")
+    else:
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(source), relative)) if relative else source
     if target == ".." or target.startswith(("../", "/")) or not exists(target):
         return True
     fragment = unquote(parts.fragment)
@@ -225,6 +347,7 @@ def broken_link(source, url, parsed, exists):
         return False
     if target in parsed:
         return fragment not in parsed[target][2]
-    if not relative or not exists(posixpath.join(target, "README.md")):
+    readme = posixpath.normpath(posixpath.join(target, "README.md"))
+    if not relative or readme not in parsed:
         return False
-    return fragment not in parsed.get(posixpath.join(target, "README.md"), ((), (), ()))[2]
+    return fragment not in parsed[readme][2]
