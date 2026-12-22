@@ -7,7 +7,7 @@ import re
 import statistics
 
 from doc_lib.schema import DocError, finite_number, json_text, key_order, object_fields, read_csv, read_json, schema_version
-from doc_views import crypto_sha1, folio_reports, folio_text_gate, pkg_benchmarks, png, tiff
+from doc_views import crypto_sha1, dtls, folio_reports, folio_text_gate, pkg_benchmarks, png, tiff
 
 OUTPUTS = ("BENCHMARKS.md",)
 HISTORY = "docs/data/history/root"
@@ -17,7 +17,8 @@ RANGES = f"{HISTORY}/ranges.csv"
 RETEST = f"{HISTORY}/retest.json"
 TURN = "docs/data/turn_bench.json"
 SOURCES = (RANGES, RETEST, GIF, GIF_PLAY, TURN, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES,
-           *folio_text_gate.SOURCES, *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES)
+           *folio_text_gate.SOURCES, *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES,
+           *dtls.SOURCES)
 
 SOURCE_COMMIT = "0e40f34d99e9774099fbc039245088ba772cdb44"
 SOURCE_BLOB = "bc75a15ed2836d0fbe69c2c5e3c0148f967b861a"
@@ -350,6 +351,31 @@ def render_turn(root):
     return lines
 
 
+def render_dtls(root):
+    data = dtls.load(root)
+    lines = [
+        "### DTLS 1.2",
+        "",
+        f"{data['host']}，Pion `{data['pionc'][:8]}` release 对 {data['openssl']} 和 webrtc-rs "
+        f"{data['webrtc_rs']}。客户端与服务端同进程、单核，握手为 P-256 证书双向认证加 X25519，"
+        f"记录为 {dtls.RECORD_BYTES:,} 字节明文封装后解开。预热 {data['warmup']} 轮，交替采样 "
+        f"{data['rounds']} 轮，输出逐字节一致，计时含进程启动。倍率为参考中位数 ÷ Pion 中位数。"
+        f"[完整指标与置信区间]({dtls.OUTPUTS[0]}) · [数据]({dtls.SOURCES[0]})",
+        "",
+        "| 负载 | 对照 | Pion (ms) | 对照 (ms) | Pion / 对照 | 倍率 | 判读 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for work in data["workloads"]:
+        name = f"{work['count']:,} " + ("次握手" if work["mode"] == "hs" else "条记录")
+        pion = work["results"]["pion"]["median_ms"]
+        for key in ("openssl", "webrtc_rs"):
+            other = work["results"][key]["median_ms"]
+            lines.append(f"| {name} | {dtls.IMPLS[key]} | {pion:.1f} | {other:.1f} | "
+                         f"{dtls.rate(work, pion)} / {dtls.rate(work, other)} | {other / pion:.2f}× | "
+                         f"{direction(other / pion)} |")
+    return lines
+
+
 def render(root):
     ranges, retest = load_history(root)
     lines = [
@@ -379,6 +405,8 @@ def render(root):
         *render_png(root),
         "",
         *render_sha1(root),
+        "",
+        *render_dtls(root),
         "",
         *render_retest(retest),
         "",

@@ -318,6 +318,8 @@ PACKAGE_META = {
                ["qrcode", "qr", "barcode", "reed-solomon", "svg", "encoder", "二维码"]),
     "regex": ("query-lang", "Linear-time regex engine (RE2/Rust syntax): Unicode, captures, RegexSet, SIMD prefilters, Bytes ranges",
               ["regex", "regexp", "re2", "pattern", "match", "unicode", "simd", "bytes", "grep", "正则"]),
+    "dtls": ("web-net", "Sans-IO DTLS 1.2 client and server for WebRTC: SDP fingerprints, use_srtp key export, cookies",
+             ["dtls", "dtls12", "webrtc", "rfc6347", "rfc5764", "use_srtp", "srtp", "fingerprint", "handshake", "sans-io", "加密传输"]),
     "ecma_regex": ("query-lang", "ECMA-262 backtracking regex engine: lookaround, backreferences, named groups, Unicode properties, fuel",
                    ["regex", "regexp", "ecma", "ecmascript", "lookbehind", "lookahead", "backreference", "unicode", "utf16", "正则"]),
     "js": ("query-lang", "Sandboxed ES5+ES6 bytecode JS VM: NaN-boxing, Arena GC, JSShape IC, fuel and memory quotas",

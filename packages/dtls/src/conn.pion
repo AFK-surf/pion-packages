@@ -1,0 +1,859 @@
+///| The Sans-IO DTLS 1.2 association: record dispatch, flights and their retransmission timer,
+///| application data and teardown. The two handshakes live in `client.pion` and `server.pion`.
+
+import "crypto"
+import "crypto_accel"
+import "tls13"
+
+///| Records kept while they cannot be used yet: early epoch 1 records, or application data that
+///| arrives before the association may release it.
+let max_held_records : Int = 16
+
+///| Handshake bytes that fit one record of 2^14 plaintext bytes.
+let max_fragment_body : Int = 16384 - 12
+
+///| Highest message_seq a first accepted ClientHello may carry: each HelloVerifyRequest answered
+///| by someone else raised it by one.
+let max_first_message_seq : Int = 8
+
+///| Flight datagrams fall back to this size after repeated loss: 576-byte IPv4 packets.
+let fallback_mtu : Int = 548
+
+///| Handshake progress: the message the endpoint waits for.
+enum Phase {
+  Idle
+  AwaitClientHello
+  AwaitServerHello
+  AwaitServerCertificate
+  AwaitServerKeyExchange
+  AwaitServerHelloDone
+  AwaitClientCertificate
+  AwaitClientKeyExchange
+  AwaitCertificateVerify
+  AwaitFinished
+  Connected
+  Closed
+  Dead
+}
+
+///| One message of a flight. ChangeCipherSpec is a record type of its own.
+enum FlightItem {
+  Handshake(HandshakeMessage)
+  ChangeCipherSpec
+}
+
+///| One DTLS 1.2 association. It performs no I/O and reads no clock: the host passes datagrams
+///| and a monotonic millisecond clock in and acts on the returned `Output`s in order.
+pub struct DtlsConn {
+  priv cfg : DtlsConfig
+  priv peer_addr : Bytes
+  /// `cfg.peer_auth`, or the fingerprints given to `confirm_peer` since.
+  priv mut peer_auth : PeerAuth
+  priv mut phase : Phase
+  priv mut now : Int64
+  priv local_random : Bytes
+  priv ecdhe_secret : Bytes
+  priv mut peer_random : Bytes
+  priv mut peer_public : Bytes
+  priv mut master : Bytes
+  priv mut transcript : Buf
+  priv reassembler : Reassembler
+  /// Whether state may exist: always for a client; for a server once a ClientHello (with a valid
+  /// cookie, when one is demanded) arrived.
+  priv mut hello_accepted : Bool
+  priv mut flight : Array[FlightItem]
+  /// Sequence number of the peer message that `flight` answers. Seeing it again means the peer
+  /// has not received `flight`. `-1` when nothing is answered.
+  priv mut answered_seq : Int
+  priv mut next_message_seq : Int
+  priv mut write_seq0 : Int64
+  priv mut write_seq1 : Int64
+  priv mut write_epoch : Int
+  priv mut write_key : Option[RecordKey]
+  /// Installed by the peer's ChangeCipherSpec. Until then epoch 1 records wait in `early`.
+  priv mut read_key : Option[RecordKey]
+  /// Derived with `write_key`, not in use before the peer switches.
+  priv mut next_read_key : Option[RecordKey]
+  /// Whether the ChangeCipherSpec of the peer's last flight arrived, possibly ahead of the
+  /// handshake messages that precede it.
+  priv mut peer_changed_cipher : Bool
+  priv replay : ReplayWindow
+  priv mut early : Array[Bytes]
+  priv mut pending_data : Array[Bytes]
+  priv mut deadline : Option[Int64]
+  priv mut rto_ms : Int64
+  priv mut timeouts : Int
+  priv mut last_sent : Int64
+  priv mut verify_requests : Int
+  priv mut suite : Int
+  priv mut group : Int
+  priv mut srtp : Option[SrtpProfile]
+  priv mut ems : Bool
+  priv mut certificate_requested : Bool
+  priv mut can_sign : Bool
+  priv mut peer_certificate : Bytes
+  priv mut peer_key : Option[tls13::PeerKey]
+  priv mut peer_verified : Bool
+}
+
+///| An association that has sent and received nothing. `peer_addr` (any stable encoding of the
+///| peer's address and port) only binds the server's HelloVerifyRequest cookies.
+pub fn DtlsConn::new(cfg : DtlsConfig, entropy : DtlsEntropy, peer_addr~ : Bytes = Bytes::new(0)) -> Result[DtlsConn, DtlsError] {
+  if entropy.random.length() != 32 || entropy.ecdhe_secret.length() != 32 {
+    return Err(DtlsError::InvalidConfig("entropy fields must be 32 bytes"))
+  }
+  if cfg.mtu < 256 || cfg.mtu > 65507 {
+    return Err(DtlsError::InvalidConfig("mtu must be 256 to 65507 bytes"))
+  }
+  if cfg.initial_rto_ms < 1L || cfg.max_rto_ms < cfg.initial_rto_ms || cfg.max_retransmits < 0 {
+    return Err(DtlsError::InvalidConfig("retransmission timer out of range"))
+  }
+  if cfg.max_handshake_message < 1024 || cfg.max_handshake_message > 0xFFFFFF {
+    return Err(DtlsError::InvalidConfig("max_handshake_message must be 1024 to 16777215 bytes"))
+  }
+  if cfg.peer_auth is PeerAuth::Fingerprints(fps) && fps.length() == 0 {
+    return Err(DtlsError::InvalidConfig("no peer fingerprint"))
+  }
+  Ok(
+    DtlsConn::{
+      cfg,
+      peer_addr: peer_addr.slice(0, peer_addr.length()),
+      peer_auth: cfg.peer_auth,
+      phase: match cfg.role {
+        Role::Client => Phase::Idle
+        Role::Server => Phase::AwaitClientHello
+      },
+      now: 0L,
+      local_random: entropy.random.slice(0, 32),
+      ecdhe_secret: entropy.ecdhe_secret.slice(0, 32),
+      peer_random: Bytes::new(0),
+      peer_public: Bytes::new(0),
+      master: Bytes::new(0),
+      transcript: Buf::new(0),
+      reassembler: Reassembler::new(cfg.max_handshake_message),
+      hello_accepted: cfg.role is Role::Client,
+      flight: [],
+      answered_seq: -1,
+      next_message_seq: 0,
+      write_seq0: 0L,
+      write_seq1: 0L,
+      write_epoch: 0,
+      write_key: None,
+      read_key: None,
+      next_read_key: None,
+      peer_changed_cipher: false,
+      replay: ReplayWindow::new(),
+      early: [],
+      pending_data: [],
+      deadline: None,
+      rto_ms: cfg.initial_rto_ms,
+      timeouts: 0,
+      last_sent: 0L,
+      verify_requests: 0,
+      suite: 0,
+      group: 0,
+      srtp: None,
+      ems: false,
+      certificate_requested: false,
+      can_sign: false,
+      peer_certificate: Bytes::new(0),
+      peer_key: None,
+      peer_verified: false,
+    },
+  )
+}
+
+///| Start the handshake: a client returns its ClientHello, a server waits for one.
+pub fn DtlsConn::start(self : DtlsConn, now_ms : Int64) -> Array[Output] {
+  let out : Array[Output] = []
+  if self.phase is Phase::Idle {
+    self.now = now_ms
+    self.phase = Phase::AwaitServerHello
+    self.send_client_hello(Bytes::new(0), out)
+  }
+  out
+}
+
+///| Take in one UDP payload.
+pub fn DtlsConn::handle_datagram(self : DtlsConn, now_ms : Int64, data : Bytes) -> Array[Output] {
+  let out : Array[Output] = []
+  if !self.is_live() {
+    return out
+  }
+  self.now = now_ms
+  self.handle_records(data, out)
+  // Records that overtook the key exchange or ChangeCipherSpec are readable after the switch.
+  if self.early.length() > 0 && self.read_key is Some(_) {
+    let early = self.early
+    self.early = []
+    for rec in early {
+      self.handle_records(rec, out)
+    }
+  }
+  out
+}
+
+///| When `handle_timeout` is due next; `None` when no timer runs.
+pub fn DtlsConn::poll_timeout(self : DtlsConn) -> Option[Int64] {
+  self.deadline
+}
+
+///| Retransmit the current flight if its timer expired by `now_ms`; safe to call early.
+pub fn DtlsConn::handle_timeout(self : DtlsConn, now_ms : Int64) -> Array[Output] {
+  let out : Array[Output] = []
+  match self.deadline {
+    Some(t) if now_ms >= t => {
+      self.now = now_ms
+      if self.timeouts >= self.cfg.max_retransmits {
+        self.fail(DtlsError::HandshakeTimeout, out)
+        return out
+      }
+      self.timeouts = self.timeouts + 1
+      self.rto_ms = if self.rto_ms * 2L > self.cfg.max_rto_ms { self.cfg.max_rto_ms } else { self.rto_ms * 2L }
+      self.transmit_flight(out)
+      self.deadline = Some(now_ms + self.rto_ms)
+    }
+    _ => ()
+  }
+  out
+}
+
+///| Protect one application record; returns the UDP payload to send.
+pub fn DtlsConn::send(self : DtlsConn, data : Bytes) -> Result[Bytes, DtlsError] {
+  self.require_open()?
+  let n = data.length()
+  if n > self.max_payload() {
+    return Err(DtlsError::PayloadTooLarge(self.max_payload()))
+  }
+  let buf = Bytes::new(record_header_len + gcm_overhead + n)
+  data.blit_to(buf, 0, record_header_len + 8, n)
+  self.seal_record(buf, 0, tls13::content_application_data, n)?
+  Ok(buf)
+}
+
+///| The largest payload `send` accepts under the configured MTU.
+pub fn DtlsConn::max_payload(self : DtlsConn) -> Int {
+  let n = self.cfg.mtu - record_header_len - gcm_overhead
+  if n > tls13::max_plaintext_len { tls13::max_plaintext_len } else { n }
+}
+
+///| Close the association: returns the `close_notify` to send and erases all key material.
+pub fn DtlsConn::close(self : DtlsConn) -> Array[Output] {
+  let out : Array[Output] = []
+  if self.is_live() {
+    if self.is_connected() || self.flight.length() > 0 {
+      self.push_alert(1, tls13::alert_close_notify, out)
+    }
+    self.phase = Phase::Closed
+    self.erase()
+  }
+  out
+}
+
+///| Authenticate the peer of a `Deferred` association against the fingerprints of the SDP that has
+///| now arrived; before the certificate does, it is checked during the handshake instead. On
+///| success the application data held back so far is returned, otherwise the association fails with
+///| `FingerprintMismatch`.
+pub fn DtlsConn::confirm_peer(self : DtlsConn, fingerprints : Array[Fingerprint]) -> Array[Output] {
+  let out : Array[Output] = []
+  if !self.is_live() || !(self.peer_auth is PeerAuth::Deferred) {
+    return out
+  }
+  if self.peer_certificate.length() > 0 && !matches_any(fingerprints, self.peer_certificate) {
+    self.fail(DtlsError::FingerprintMismatch, out)
+    return out
+  }
+  self.peer_auth = PeerAuth::Fingerprints(fingerprints)
+  self.peer_verified = self.peer_certificate.length() > 0
+  if self.is_connected() {
+    self.release_data(out)
+  }
+  out
+}
+
+///| RFC 5705 exporter. Requires an authenticated peer and extended master secret (RFC 7627 §5.4).
+pub fn DtlsConn::export_keying_material(self : DtlsConn, label : String, context : Option[Bytes], n : Int) -> Result[Bytes, DtlsError] {
+  self.require_open()?
+  if !self.ems {
+    return Err(DtlsError::InvalidState("exporters need extended master secret"))
+  }
+  if n < 0 || n > 65535 || (context is Some(c) && c.length() > 65535) {
+    return Err(DtlsError::InvalidConfig("exporter length out of range"))
+  }
+  for reserved in ["client finished", "server finished", "master secret", "extended master secret", "key expansion"] {
+    if label == reserved {
+      return Err(DtlsError::InvalidConfig("reserved exporter label"))
+    }
+  }
+  let (client_random, server_random) = self.hello_randoms()
+  Ok(export_with_master(self.master, client_random, server_random, label, context, n))
+}
+
+///| The SRTP master keys and salts of the negotiated profile (RFC 5764 §4.2).
+pub fn DtlsConn::srtp_keys(self : DtlsConn) -> Result[SrtpKeys, DtlsError] {
+  let profile = match self.srtp {
+    Some(p) => p
+    None => return Err(DtlsError::InvalidState("no SRTP profile was negotiated"))
+  }
+  let material = self.export_keying_material("EXTRACTOR-dtls_srtp", None, 2 * (profile.key_len() + profile.salt_len()))?
+  let keys = split_srtp_keys(profile, self.cfg.role, material)
+  wipe(material)
+  match keys {
+    Some(k) => Ok(k)
+    None => Err(DtlsError::InvalidState("SRTP keying material length"))
+  }
+}
+
+///| Whether the handshake is complete and the association still open.
+pub fn DtlsConn::is_connected(self : DtlsConn) -> Bool {
+  self.phase is Phase::Connected
+}
+
+///| The negotiated parameters, once connected.
+pub fn DtlsConn::info(self : DtlsConn) -> Option[HandshakeInfo] {
+  if !self.is_connected() {
+    return None
+  }
+  Some(
+    HandshakeInfo::{
+      cipher_suite: self.suite,
+      group: self.group,
+      srtp_profile: self.srtp,
+      extended_master_secret: self.ems,
+      peer_certificate: self.peer_certificate,
+      peer_verified: self.peer_verified,
+    },
+  )
+}
+
+///|
+fn DtlsConn::is_live(self : DtlsConn) -> Bool {
+  match self.phase {
+    Phase::Idle | Phase::Closed | Phase::Dead => false
+    _ => true
+  }
+}
+
+///|
+fn DtlsConn::is_locked(self : DtlsConn) -> Bool {
+  self.peer_auth is PeerAuth::Deferred
+}
+
+///|
+fn DtlsConn::require_open(self : DtlsConn) -> Result[Unit, DtlsError] {
+  if !self.is_connected() {
+    return Err(DtlsError::InvalidState("not connected"))
+  }
+  if self.is_locked() {
+    return Err(DtlsError::InvalidState("the peer certificate is not confirmed"))
+  }
+  Ok(())
+}
+
+///| `(client_random, server_random)`.
+fn DtlsConn::hello_randoms(self : DtlsConn) -> (Bytes, Bytes) {
+  match self.cfg.role {
+    Role::Client => (self.local_random, self.peer_random)
+    Role::Server => (self.peer_random, self.local_random)
+  }
+}
+
+///| Every complete record of a datagram. Malformed, unauthenticated and unexpected records are
+///| dropped without an answer (RFC 6347 §4.1.2.7).
+fn DtlsConn::handle_records(self : DtlsConn, data : Bytes, out : Array[Output]) -> Unit {
+  let mut pos = 0
+  while self.is_live() {
+    match read_record_header(data, pos) {
+      Some(h) => {
+        pos = h.body + h.len
+        if h.version >> 8 == 0xFE && h.len <= max_record_body {
+          if h.epoch == 0 {
+            self.handle_plain_record(data, h, out)
+          } else if h.epoch == 1 && h.version == version_dtls12 {
+            self.handle_sealed_record(data, h, out)
+          }
+        }
+      }
+      None => return
+    }
+  }
+}
+
+///|
+fn DtlsConn::handle_plain_record(self : DtlsConn, data : Bytes, h : RecordHeader, out : Array[Output]) -> Unit {
+  if self.is_connected() {
+    return
+  }
+  if h.ctype == tls13::content_handshake {
+    self.handle_fragments(data, h.body, h.body + h.len, 0, h.seq, out)
+  } else if h.ctype == tls13::content_alert && h.len == 2 && !(self.phase is Phase::AwaitClientHello) {
+    self.handle_alert(data[h.body].to_int(), data[h.body + 1].to_int(), out)
+  } else if h.ctype == tls13::content_change_cipher_spec && h.len == 1 && data[h.body].to_int() == 1 && self.expects_change_cipher_spec() {
+    self.peer_changed_cipher = true
+    self.switch_read_key()
+  }
+}
+
+///| Whether this side's flight is out that the peer answers with its ChangeCipherSpec. A server
+///| may see it before the messages it follows; UDP keeps no order.
+fn DtlsConn::expects_change_cipher_spec(self : DtlsConn) -> Bool {
+  match self.phase {
+    Phase::AwaitClientCertificate | Phase::AwaitClientKeyExchange | Phase::AwaitCertificateVerify | Phase::AwaitFinished => true
+    _ => false
+  }
+}
+
+///| RFC 5246 §7.1: the peer's ChangeCipherSpec, not the key derivation, puts the pending read key
+///| to use, and only where Finished is the next message.
+fn DtlsConn::switch_read_key(self : DtlsConn) -> Unit {
+  if self.peer_changed_cipher && self.phase is Phase::AwaitFinished && self.next_read_key is Some(_) {
+    self.read_key = self.next_read_key
+    self.next_read_key = None
+  }
+}
+
+///|
+fn DtlsConn::handle_sealed_record(self : DtlsConn, data : Bytes, h : RecordHeader, out : Array[Output]) -> Unit {
+  let key = match self.read_key {
+    Some(k) => k
+    None => {
+      if self.hello_accepted && self.early.length() < max_held_records {
+        self.early.push(data.slice(h.body - record_header_len, h.body + h.len))
+      }
+      return
+    }
+  }
+  if !self.replay.accepts(h.seq) {
+    return
+  }
+  let plain = match key.open(data, h) {
+    Some(p) => p
+    None => return
+  }
+  self.replay.mark(h.seq)
+  if h.ctype == tls13::content_application_data {
+    if self.is_connected() && !self.is_locked() {
+      out.push(Output::AppData(plain))
+    } else if self.pending_data.length() < max_held_records {
+      self.pending_data.push(plain)
+    }
+  } else if h.ctype == tls13::content_handshake {
+    self.handle_fragments(plain, 0, plain.length(), 1, h.seq, out)
+  } else if h.ctype == tls13::content_alert && plain.length() == 2 {
+    self.handle_alert(plain[0].to_int(), plain[1].to_int(), out)
+  }
+}
+
+///| Warnings other than `close_notify` are ignored.
+fn DtlsConn::handle_alert(self : DtlsConn, level : Int, code : Int, out : Array[Output]) -> Unit {
+  if self.is_connected() && code == tls13::alert_close_notify {
+    self.push_alert(1, tls13::alert_close_notify, out)
+    self.phase = Phase::Closed
+    self.erase()
+    out.push(Output::PeerClosed)
+  } else if level == 2 || code == tls13::alert_close_notify {
+    self.fail(DtlsError::Tls(tls13::TlsError::PeerAlert(code)), out)
+  }
+}
+
+///| The handshake fragments `data[start, end)` of one record.
+fn DtlsConn::handle_fragments(self : DtlsConn, data : Bytes, start : Int, end : Int, epoch : Int, record_seq : Int64, out : Array[Output]) -> Unit {
+  let mut pos = start
+  while pos < end {
+    let f = match read_fragment_header(data, pos, end) {
+      Some(f) => f
+      None => return
+    }
+    pos = f.body + f.len
+    if !self.hello_accepted && !self.accept_hello(data, f, record_seq, out) {
+      return
+    }
+    match self.reassembler.push(epoch, data, f) {
+      FragmentFate::Old => if f.seq == self.answered_seq && f.offset + f.len == f.total { self.repeat_flight(epoch, out) }
+      _ => ()
+    }
+    while self.reassembler.pop() is Some(m) {
+      match self.handle_message(m, out) {
+        Ok(_) => self.switch_read_key()
+        Err(e) => self.fail(e, out)
+      }
+      if !self.is_live() {
+        return
+      }
+    }
+  }
+}
+
+///| Server: whether the fragment may create state. Demands the cookie when so configured.
+fn DtlsConn::accept_hello(self : DtlsConn, data : Bytes, f : FragmentHeader, record_seq : Int64, out : Array[Output]) -> Bool {
+  if f.msg_type != hs_client_hello || record_seq >> 40L != 0L {
+    return false
+  }
+  match self.cfg.cookie {
+    Some(secret) =>
+    match secret.check_fragment(data, f, record_seq, self.peer_addr) {
+      HelloCheck::Verified => ()
+      HelloCheck::Respond(answer) => {
+        out.push(Output::Send(answer))
+        return false
+      }
+      HelloCheck::Ignore => return false
+    }
+    None => ()
+  }
+  if f.seq > max_first_message_seq {
+    return false
+  }
+  // Continue the numbering of whoever answered the first ClientHello without keeping state.
+  self.hello_accepted = true
+  self.reassembler.next_seq = f.seq
+  self.next_message_seq = f.seq
+  self.write_seq0 = record_seq
+  true
+}
+
+///|
+fn DtlsConn::handle_message(self : DtlsConn, m : HandshakeMessage, out : Array[Output]) -> Result[Unit, DtlsError] {
+  if self.is_connected() {
+    // Renegotiation is not supported; HelloRequest and ClientHello are ignored.
+    return Ok(())
+  }
+  if (m.msg_type == hs_finished) != (m.epoch == 1) {
+    return Err(DtlsError::Tls(tls13::TlsError::UnexpectedMessage("handshake message in the wrong epoch")))
+  }
+  match self.cfg.role {
+    Role::Client => self.client_message(m, out)
+    Role::Server => self.server_message(m, out)
+  }
+}
+
+///| Append a message to the transcript as if it had been sent in one fragment (RFC 6347 §4.2.6).
+fn DtlsConn::record_message(self : DtlsConn, m : HandshakeMessage) -> Unit {
+  put_fragment_header(self.transcript, m.msg_type, m.body.length(), m.seq, 0, m.body.length())
+  self.transcript.bytes(m.body)
+}
+
+///| Start building the flight that answers peer message `answered_seq`. A timeout that had to back
+///| off stays backed off until a flight gets through at once (RFC 6347 §4.2.4.1).
+fn DtlsConn::begin_flight(self : DtlsConn, answered_seq : Int) -> Unit {
+  self.flight = []
+  self.answered_seq = answered_seq
+  if self.timeouts == 0 {
+    self.rto_ms = self.cfg.initial_rto_ms
+  }
+  self.timeouts = 0
+}
+
+///| Append a handshake message to the flight being built and to the transcript.
+fn DtlsConn::queue_message(self : DtlsConn, msg_type : Int, body : Bytes) -> Unit {
+  let m = HandshakeMessage::{ msg_type, seq: self.next_message_seq, epoch: self.write_epoch, body }
+  self.next_message_seq = self.next_message_seq + 1
+  self.record_message(m)
+  self.flight.push(FlightItem::Handshake(m))
+}
+
+///| Send the finished flight, and arm the timer when the peer has to answer it.
+fn DtlsConn::send_flight(self : DtlsConn, expects_answer : Bool, out : Array[Output]) -> Unit {
+  self.transmit_flight(out)
+  self.deadline = if expects_answer { Some(self.now + self.rto_ms) } else { None }
+}
+
+///| The peer repeats the end of its flight: ours was lost. Unauthenticated repeats are answered at
+///| most four times per timeout, so that a replayed datagram does not multiply traffic.
+fn DtlsConn::repeat_flight(self : DtlsConn, epoch : Int, out : Array[Output]) -> Unit {
+  if epoch == 1 || self.now - self.last_sent >= self.cfg.initial_rto_ms / 4L {
+    self.transmit_flight(out)
+  }
+}
+
+///| Send the whole current flight, packing records into datagrams and fragmenting messages so that
+///| no datagram exceeds the MTU. Records get fresh sequence numbers every time.
+fn DtlsConn::transmit_flight(self : DtlsConn, out : Array[Output]) -> Unit {
+  self.last_sent = self.now
+  let limit = if self.timeouts >= 2 && self.cfg.mtu > fallback_mtu { fallback_mtu } else { self.cfg.mtu }
+  let dg = Buf::new(limit)
+  for item in self.flight {
+    match item {
+      FlightItem::ChangeCipherSpec => {
+        if dg.len + record_header_len + 1 > limit {
+          flush_datagram(dg, out)
+        }
+        self.put_plain_header(dg, tls13::content_change_cipher_spec, version_dtls12, 1)
+        dg.u8(1)
+      }
+      FlightItem::Handshake(m) => self.pack_message(m, dg, limit, out)
+    }
+  }
+  flush_datagram(dg, out)
+}
+
+///|
+fn flush_datagram(dg : Buf, out : Array[Output]) -> Unit {
+  if dg.len > 0 {
+    out.push(Output::Send(dg.take()))
+    dg.len = 0
+  }
+}
+
+///|
+fn DtlsConn::put_plain_header(self : DtlsConn, dg : Buf, ctype : Int, version : Int, len : Int) -> Unit {
+  let at = dg.len
+  dg.reserve(record_header_len)
+  dg.len = at + record_header_len
+  put_record_header(dg.data, at, ctype, version, 0, self.write_seq0, len)
+  self.write_seq0 = self.write_seq0 + 1L
+}
+
+///| One record per fragment of `m`, filling the current datagram before starting another.
+fn DtlsConn::pack_message(self : DtlsConn, m : HandshakeMessage, dg : Buf, limit : Int, out : Array[Output]) -> Unit {
+  let sealed = m.epoch == 1
+  let overhead = record_header_len + handshake_header_len + (if sealed { gcm_overhead } else { 0 })
+  let total = m.body.length()
+  let mut offset = 0
+  while true {
+    let room = limit - dg.len - overhead
+    let left = total - offset
+    if room < left && room < 64 && dg.len > 0 {
+      flush_datagram(dg, out)
+      continue
+    }
+    let most = if room < max_fragment_body { room } else { max_fragment_body }
+    let n = if left < most { left } else { most }
+    if sealed {
+      let at = dg.len
+      dg.reserve(overhead + n)
+      dg.len = at + record_header_len + 8
+      put_fragment_header(dg, m.msg_type, total, m.seq, offset, n)
+      dg.slice(m.body, offset, n)
+      match self.seal_record(dg.data, at, tls13::content_handshake, handshake_header_len + n) {
+        Ok(_) => dg.len = at + overhead + n
+        Err(_) => dg.len = at
+      }
+    } else {
+      // Servers that predate DTLS 1.2 only read a DTLS 1.0 header (RFC 5246 appendix E.1).
+      let version = if m.msg_type == hs_client_hello { version_dtls10 } else { version_dtls12 }
+      self.put_plain_header(dg, tls13::content_handshake, version, handshake_header_len + n)
+      put_fragment_header(dg, m.msg_type, total, m.seq, offset, n)
+      dg.slice(m.body, offset, n)
+    }
+    offset = offset + n
+    if offset >= total {
+      return
+    }
+  }
+}
+
+///| Seal the epoch 1 record at `at` of `buf` under the next sequence number.
+fn DtlsConn::seal_record(self : DtlsConn, buf : Bytes, at : Int, ctype : Int, n : Int) -> Result[Unit, DtlsError] {
+  let key = match self.write_key {
+    Some(k) => k
+    None => return Err(DtlsError::InvalidState("no write key"))
+  }
+  let seq = self.write_seq1
+  if seq > max_record_seq {
+    return Err(DtlsError::SequenceExhausted)
+  }
+  self.write_seq1 = seq + 1L
+  if key.seal(buf, at, ctype, 1, seq, n) < 0 {
+    return Err(DtlsError::Tls(tls13::TlsError::InternalError("record sealing failed")))
+  }
+  Ok(())
+}
+
+///|
+fn DtlsConn::push_alert(self : DtlsConn, level : Int, code : Int, out : Array[Output]) -> Unit {
+  let sealed = self.write_epoch == 1
+  let dg = Buf::new(record_header_len + gcm_overhead + 2)
+  if sealed {
+    dg.len = record_header_len + 8
+  } else {
+    self.put_plain_header(dg, tls13::content_alert, version_dtls12, 2)
+  }
+  dg.u8(level)
+  dg.u8(code)
+  if sealed {
+    match self.seal_record(dg.data, 0, tls13::content_alert, 2) {
+      Ok(_) => dg.len = record_header_len + gcm_overhead + 2
+      Err(_) => return
+    }
+  }
+  flush_datagram(dg, out)
+}
+
+///| End the association with `e`: tell the peer, erase the secrets, report.
+fn DtlsConn::fail(self : DtlsConn, e : DtlsError, out : Array[Output]) -> Unit {
+  let alert = error_alert(e)
+  if alert >= 0 {
+    self.push_alert(2, alert, out)
+  }
+  self.phase = Phase::Dead
+  self.erase()
+  out.push(Output::Failed(e))
+}
+
+///| Zero every secret and stop the timer.
+fn DtlsConn::erase(self : DtlsConn) -> Unit {
+  self.erase_handshake()
+  wipe(self.master)
+  for key in [self.write_key, self.read_key, self.next_read_key] {
+    match key {
+      Some(k) => k.wipe()
+      None => ()
+    }
+  }
+  self.write_key = None
+  self.read_key = None
+  self.next_read_key = None
+  for d in self.pending_data {
+    wipe(d)
+  }
+  self.pending_data = []
+  self.early = []
+  self.flight = []
+  self.deadline = None
+}
+
+///| Zero what only the handshake needed.
+fn DtlsConn::erase_handshake(self : DtlsConn) -> Unit {
+  wipe(self.ecdhe_secret)
+  self.transcript = Buf::new(0)
+  self.peer_key = None
+}
+
+///| The handshake is done: report it and release held application data.
+fn DtlsConn::complete(self : DtlsConn, out : Array[Output]) -> Unit {
+  self.phase = Phase::Connected
+  self.deadline = None
+  self.erase_handshake()
+  match self.info() {
+    Some(i) => out.push(Output::Connected(i))
+    None => ()
+  }
+  if !self.is_locked() {
+    self.release_data(out)
+  }
+}
+
+///|
+fn DtlsConn::release_data(self : DtlsConn, out : Array[Output]) -> Unit {
+  for d in self.pending_data {
+    out.push(Output::AppData(d))
+  }
+  self.pending_data = []
+}
+
+///| This side's ephemeral public key in `group`.
+fn DtlsConn::ephemeral_public(self : DtlsConn, group : Int) -> Result[Bytes, DtlsError] {
+  if group == tls13::group_x25519 {
+    return match crypto::x25519_public_key(self.ecdhe_secret) {
+      Ok(p) => Ok(p)
+      Err(_) => Err(DtlsError::Tls(tls13::TlsError::InternalError("X25519 key generation failed")))
+    }
+  }
+  // Random bytes miss the P-256 scalar range once in 2^32 draws; derive the next candidate.
+  for _ in 0..<4 {
+    match crypto::p256_public_key(self.ecdhe_secret) {
+      Ok(p) => return Ok(p)
+      Err(_) => {
+        let next = crypto_accel::sha256(self.ecdhe_secret)
+        next.blit_to(self.ecdhe_secret, 0, 0, 32)
+        wipe(next)
+      }
+    }
+  }
+  Err(DtlsError::Tls(tls13::TlsError::InternalError("P-256 key generation failed")))
+}
+
+///| ECDHE with the peer's point, then the master secret (over the transcript up to and including
+///| ClientKeyExchange with extended master secret) and both record keys. Spends the ephemeral key.
+fn DtlsConn::derive_keys(self : DtlsConn, peer_public : Bytes) -> Result[Unit, DtlsError] {
+  let shared = if self.group == tls13::group_x25519 {
+    crypto::x25519(self.ecdhe_secret, peer_public)
+  } else if peer_public.length() == 65 {
+    crypto::p256_ecdh(self.ecdhe_secret, peer_public)
+  } else {
+    Err(crypto::CryptoError::InvalidPoint)
+  }
+  wipe(self.ecdhe_secret)
+  let pre_master = match shared {
+    Ok(s) => s
+    Err(_) => return Err(DtlsError::Tls(tls13::TlsError::IllegalParameter("invalid ECDHE public key")))
+  }
+  let (client_random, server_random) = self.hello_randoms()
+  self.master = if self.ems {
+    extended_master_secret(pre_master, crypto_accel::sha256(self.transcript.take()))
+  } else {
+    master_secret(pre_master, client_random, server_random)
+  }
+  wipe(pre_master)
+  let block = gcm_key_block(self.master, client_random, server_random)
+  // Each slice is a copy that `RecordKey::new` takes over and zeroes.
+  let client_key = RecordKey::new(block.slice(0, 16), block.slice(32, 36))
+  let server_key = RecordKey::new(block.slice(16, 32), block.slice(36, 40))
+  wipe(block)
+  match both_directions(client_key, server_key) {
+    Ok((c, s)) =>
+    match self.cfg.role {
+      Role::Client => {
+        self.write_key = Some(c)
+        self.next_read_key = Some(s)
+      }
+      Role::Server => {
+        self.write_key = Some(s)
+        self.next_read_key = Some(c)
+      }
+    }
+    Err(_) => return Err(DtlsError::Tls(tls13::TlsError::InternalError("record key setup failed")))
+  }
+  Ok(())
+}
+
+///| ChangeCipherSpec and Finished end each side's last flight.
+fn DtlsConn::queue_finished(self : DtlsConn) -> Unit {
+  let verify_data = finished_verify_data(self.master, self.cfg.role is Role::Client, self.transcript.take())
+  self.flight.push(FlightItem::ChangeCipherSpec)
+  self.write_epoch = 1
+  self.queue_message(hs_finished, verify_data)
+}
+
+///|
+fn DtlsConn::check_finished(self : DtlsConn, m : HandshakeMessage) -> Result[Unit, DtlsError] {
+  let want = finished_verify_data(self.master, self.cfg.role is Role::Server, self.transcript.take())
+  if !crypto::constant_time_eq(m.body, want) {
+    return Err(DtlsError::Tls(tls13::TlsError::DecryptError("Finished mismatch")))
+  }
+  self.record_message(m)
+  Ok(())
+}
+
+///| Authenticate the peer's leaf certificate as configured and keep its key.
+fn DtlsConn::accept_certificate(self : DtlsConn, der : Bytes) -> Result[tls13::PeerKey, DtlsError] {
+  match self.peer_auth {
+    PeerAuth::Fingerprints(fps) => {
+      if !matches_any(fps, der) {
+        return Err(DtlsError::FingerprintMismatch)
+      }
+      self.peer_verified = true
+    }
+    _ => ()
+  }
+  let key = leaf_key(der)?
+  self.peer_certificate = der
+  self.peer_key = Some(key)
+  Ok(key)
+}
+
+///|
+fn unexpected(what : String) -> DtlsError {
+  DtlsError::Tls(tls13::TlsError::UnexpectedMessage(what))
+}
+
+///|
+fn illegal(what : String) -> DtlsError {
+  DtlsError::Tls(tls13::TlsError::IllegalParameter(what))
+}
+
+///|
+fn no_agreement(what : String) -> DtlsError {
+  DtlsError::Tls(tls13::TlsError::HandshakeFailure(what))
+}
