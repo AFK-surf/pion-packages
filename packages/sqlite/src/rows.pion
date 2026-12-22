@@ -1629,6 +1629,255 @@ pub fn StorageCatalog::seek_index_range_reverse(
   self.seek_rows_range_reverse_impl(index, root, key, lower, upper, covering_needed, visit)
 }
 
+pub fn StorageCatalog::seek_index_deferred(
+  self : StorageCatalog,
+  index_name : String,
+  key : Array[sqlite_sql::Value],
+  lower_tuple : Option[(Array[sqlite_sql::Value], Bool)],
+  upper_tuple : Option[(Array[sqlite_sql::Value], Bool)],
+  reverse : Bool,
+  needed : Array[Bool],
+  visit : (sqlite_sql::Row, Array[Bool], () -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError]) -> Result[Bool, sqlite_sql::SqlError],
+) -> Result[Unit, sqlite_sql::SqlError] {
+  let (ns, bare) = split_qualified_name(index_name)
+  if ns == 1 || (ns == 0 && self.temp_db.get_index(bare) is Some(_)) {
+    let all_cov : Array[Bool] = []
+    for _ in needed { all_cov.push(true) }
+    let wrapped = fn(row : sqlite_sql::Row) -> Result[Bool, sqlite_sql::SqlError] {
+      visit(row, all_cov, fn() { Ok(row.values) })
+    }
+    if lower_tuple is Some(_) || upper_tuple is Some(_) {
+      return self.temp_seek_index_tuple_range(bare, key, lower_tuple, upper_tuple, reverse, wrapped)
+    }
+    if reverse {
+      return self.temp_db.seek_index_range_reverse(bare, key, None, None, wrapped)
+    }
+    return self.temp_db.seek_index_range(bare, key, None, None, wrapped)
+  }
+  guard self.find_index_root(bare) is Some((index, root)) else {
+    return Err(sqlite_sql::SqlError::Bind("no such index: " + bare))
+  }
+  let (table, table_root) = self.get_table_entry(index.table_name)?
+  let pager = self.pager()
+  let enc = page_encoding(pager)
+  let plen = key.length()
+  if plen > index.columns.length() { return corrupt() }
+  let has_range = plen < index.columns.length() && (lower_tuple is Some(_) || upper_tuple is Some(_))
+  let (columns, pk_slots) = self.secondary_columns(table, index)?
+  let binding = bound_columns(table)
+  let terms = index_terms(columns, binding)?
+  let range_desc = if has_range { index.columns[plen].desc } else { false }
+  let norm_lower = if has_range { normalize_tuple_bound(index, binding, plen, lower_tuple) } else { None }
+  let norm_upper = if has_range { normalize_tuple_bound(index, binding, plen, upper_tuple) } else { None }
+  let is_primary_btree = table.without_rowid && root == table_root
+  let partial_map : Array[Int] = []
+  let covered : Array[Bool] = []
+  let missing_mask : Array[Bool] = []
+  let mut has_missing = false
+  if is_primary_btree {
+    for _ in table.columns {
+      covered.push(true)
+      missing_mask.push(false)
+    }
+  } else {
+    let mut ci = 0
+    while ci < table.columns.length() {
+      if !table.without_rowid && (match table.rowid_alias_col { Some(rc) => rc == ci; None => false }) {
+        partial_map.push(-2)
+        covered.push(true)
+        missing_mask.push(false)
+      } else {
+        let cname = table.columns[ci].name
+        let mut found = -1
+        let mut ji = 0
+        while ji < columns.length() {
+          let matched = match columns[ji].expr {
+            Column(_, cn) => sqlite_sql::ascii_eq_ignore_case(cn, cname)
+            Collate(Column(_, cn), _) => sqlite_sql::ascii_eq_ignore_case(cn, cname)
+            _ => false
+          }
+          if matched { found = ji; break }
+          ji = ji + 1
+        }
+        if found >= 0 {
+          partial_map.push(found)
+          covered.push(true)
+          missing_mask.push(false)
+        } else if ci < needed.length() && !needed[ci] {
+          partial_map.push(-1)
+          covered.push(true)
+          missing_mask.push(false)
+        } else {
+          partial_map.push(-1)
+          covered.push(false)
+          missing_mask.push(true)
+          has_missing = true
+        }
+      }
+      ci = ci + 1
+    }
+  }
+  let pk_terms_opt : Option[Array[sqlite_storage::IndexTerm]] = if table.without_rowid && !is_primary_btree && has_missing {
+    Some(index_terms(self.primary_columns(table)?, binding)?)
+  } else {
+    None
+  }
+  let emit_record = fn(record : Array[sqlite_storage::SqlValue]) -> Result[Bool, sqlite_sql::SqlError] {
+    if is_primary_btree {
+      let row = self.decode_row(table, None, record)?
+      return visit(row, covered, fn() { Ok(row.values) })
+    }
+    let row = decode_covering_index_row(table, record, partial_map)?
+    if !has_missing {
+      return visit(row, covered, fn() { Ok(row.values) })
+    }
+    if !table.without_rowid {
+      guard row.rowid is Some(id) else { return corrupt() }
+      let load = fn() -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError] {
+        match self.read_rowid_projected(table, table_root, id, missing_mask)? {
+          Some(full) => Ok(full.values)
+          None => corrupt()
+        }
+      }
+      return visit(row, covered, load)
+    }
+    let pk : Array[sqlite_storage::SqlValue] = []
+    for slot in pk_slots {
+      if slot >= record.length() { return corrupt() }
+      pk.push(record[slot])
+    }
+    guard pk_terms_opt is Some(pk_terms) else { return corrupt() }
+    let load = fn() -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError] {
+      let primary = storage_result(sqlite_storage::IndexCursor::open(self.pager(), table_root))?
+      guard storage_result(primary.seek_key(pk, pk_terms))? is Some(values) &&
+      storage_result(primary.matches_prefix(values, pk, pk_terms))? else { return corrupt() }
+      let full = self.decode_row(table, None, values)?
+      Ok(full.values)
+    }
+    visit(row, covered, load)
+  }
+  if !reverse {
+    let keys : Array[sqlite_storage::SqlValue] = []
+    let prefix : Array[sqlite_storage::IndexTerm] = []
+    for i, value in key {
+      keys.push(to_storage(value, enc))
+      prefix.push(terms[i])
+    }
+    let seek_keys : Array[sqlite_storage::SqlValue] = []
+    let seek_terms : Array[sqlite_storage::IndexTerm] = []
+    for v in keys { seek_keys.push(v) }
+    for t in prefix { seek_terms.push(t) }
+    if has_range {
+      let start_bound = if range_desc { norm_upper } else { norm_lower }
+      if start_bound is Some((svs, _)) {
+        for i, sv in svs {
+          seek_keys.push(to_storage(sv, enc))
+          seek_terms.push(terms[plen + i])
+        }
+      }
+    }
+    let cursor = storage_result(sqlite_storage::IndexCursor::open(pager, root))?
+    let mut current = if seek_keys.length() == 0 {
+      storage_result(cursor.first())?
+    } else if !has_range {
+      storage_result(cursor.seek_prefix(keys, prefix))?
+    } else {
+      storage_result(cursor.seek_key(seek_keys, seek_terms))?
+    }
+    while current is Some(record) && (keys.length() == 0 || storage_result(cursor.matches_prefix(record, keys, prefix))?) {
+      if norm_lower is Some((lvs, incl)) {
+        match compare_record_tuple(record, plen, lvs, terms)? {
+          None => {
+            current = storage_result(cursor.next())?
+            continue
+          }
+          Some(ord) =>
+          if if incl { ord < 0 } else { ord <= 0 } {
+            if range_desc { break }
+            current = storage_result(cursor.next())?
+            continue
+          }
+        }
+      }
+      if norm_upper is Some((uvs, incl)) {
+        match compare_record_tuple(record, plen, uvs, terms)? {
+          None => {
+            current = storage_result(cursor.next())?
+            continue
+          }
+          Some(ord) =>
+          if if incl { ord > 0 } else { ord >= 0 } {
+            if !range_desc { break }
+            current = storage_result(cursor.next())?
+            continue
+          }
+        }
+      }
+      if !emit_record(record)? { break }
+      current = storage_result(cursor.next())?
+    }
+  } else {
+    let prefix_terms : Array[sqlite_storage::IndexTerm] = []
+    for i in 0..<plen { prefix_terms.push(terms[i]) }
+    let seek_keys : Array[sqlite_sql::Value] = []
+    let seek_terms : Array[sqlite_storage::IndexTerm] = []
+    for i in 0..<plen {
+      seek_keys.push(key[i])
+      seek_terms.push(terms[i])
+    }
+    let mut seek_strict = false
+    if has_range {
+      let start_bound = if range_desc { norm_lower } else { norm_upper }
+      if start_bound is Some((svs, incl)) {
+        for i, sv in svs {
+          seek_keys.push(sv)
+          seek_terms.push(terms[plen + i])
+        }
+        seek_strict = !incl
+      }
+    }
+    let cursor = RevIndexCursor::{ pager, root, usable: pager.header().usable, encoding: enc, path: [] }
+    let mut current = if seek_keys.length() == 0 {
+      cursor.last()?
+    } else {
+      cursor.seek_upper_bound(seek_keys, seek_terms, seek_strict)?
+    }
+    while current is Some(record) && (plen == 0 || rev_compare_key(record, key, prefix_terms)? == 0) {
+      if norm_lower is Some((lvs, incl)) {
+        match compare_record_tuple(record, plen, lvs, terms)? {
+          None => {
+            current = cursor.prev()?
+            continue
+          }
+          Some(ord) =>
+          if if incl { ord < 0 } else { ord <= 0 } {
+            if !range_desc { break }
+            current = cursor.prev()?
+            continue
+          }
+        }
+      }
+      if norm_upper is Some((uvs, incl)) {
+        match compare_record_tuple(record, plen, uvs, terms)? {
+          None => {
+            current = cursor.prev()?
+            continue
+          }
+          Some(ord) =>
+          if if incl { ord > 0 } else { ord >= 0 } {
+            if range_desc { break }
+            current = cursor.prev()?
+            continue
+          }
+        }
+      }
+      if !emit_record(record)? { break }
+      current = cursor.prev()?
+    }
+  }
+  Ok(())
+}
+
 fn StorageCatalog::seek_rows(
   self : StorageCatalog,
   index : sqlite_sql::IndexMeta,
