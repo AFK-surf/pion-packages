@@ -72,6 +72,22 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(DocError, "artifact digest"):
             self.validate(self.run_data)
 
+    def test_report_identity_must_match_original_artifact(self):
+        for field, value in (
+            ("package", "mime"),
+            ("scenario", "Different workload"),
+            ("source_rev", "c" * 40),
+            ("compiler_rev", "d" * 40),
+        ):
+            with self.subTest(field=field):
+                original = dict(self.run_data, **{field: value})
+                del original["evidence_ref"]
+                saved = json_text(original).encode()
+                (self.root / "evidence.json").write_bytes(saved)
+                ref = dict(self.run_data["evidence_ref"], sha256=sha256(saved).hexdigest())
+                with self.assertRaisesRegex(DocError, f"comparison metadata for {field}"):
+                    self.validate(dict(self.run_data, evidence_ref=ref))
+
     def test_result_failures(self):
         for field, value, message in (
             ("raw_stdout_sha256", ["0" * 64] * 6, "matching raw stdout"),
@@ -105,6 +121,8 @@ class HistoryTests(unittest.TestCase):
         self.history = (docs.ROOT / self.relative).read_text()
         self.file = self.root / self.relative
         self.file.parent.mkdir(parents=True)
+        for path in view.HISTORY.values():
+            (self.root / path).write_bytes((docs.ROOT / path).read_bytes())
 
     def test_history_checks(self):
         for old, new, message in (
@@ -127,9 +145,29 @@ class HistoryTests(unittest.TestCase):
         rows, _ = view.load_history(self.root, "email")
         keys = [tuple(row[key] for key in view.KEY) for row in rows]
         self.assertEqual(keys, sorted(keys))
+        view.validate(self.root)
         self.file.write_text("\n".join([header, *(line for line in lines if "dkim-086," not in line)]) + "\n")
         with self.assertRaisesRegex(DocError, "cover each line once"):
             view.load_history(self.root, "email")
+
+    def test_snapshot_rejects_deleted_slowdown_observation(self):
+        path = self.root / view.HISTORY["quic"]
+        lines = path.read_text().splitlines(keepends=True)
+        remaining = [line for line in lines if not line.startswith(
+            "quic-0314,packets,Pion,median_ratio,0.65398,")]
+        self.assertEqual(len(remaining), len(lines) - 1)
+        path.write_text("".join(remaining))
+        with self.assertRaisesRegex(DocError, "quic.csv: historical snapshot digest mismatch"):
+            view.validate(self.root)
+
+    def test_snapshot_rejects_changed_source_blob(self):
+        # WireGuard has one archive row, so a different valid blob cannot be
+        # caught by checking whether its archive ranges agree with each other.
+        path = self.root / view.HISTORY["wireguard"]
+        _, (archive,) = view.load_history(self.root, "wireguard")
+        path.write_text(path.read_text().replace(archive["source_blob"], "a" * 40))
+        with self.assertRaisesRegex(DocError, "wireguard.csv: historical snapshot digest mismatch"):
+            view.validate(self.root)
 
     def test_all_package_views_match_tracked_generated_blocks(self):
         views, _ = docs.discover(docs.ROOT)
