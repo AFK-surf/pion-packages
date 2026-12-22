@@ -11727,3 +11727,20 @@ Platform: `Linux x86_64` (Intel Xeon Platinum 8581C, 8 vCPUs, shared host) | War
 Stdout SHA-256 verified identical across implementations and rounds, in table order: `efb91a68b934e0c797e25931f236b1c1fa4f81dc1245c50dd7b4d95b32e35639`, `1d0a21988fad1b2b093ee807228ae711ee83fe6bbac049d77dc64ae2ec28d3cc`, `170f848d53dd986d5b74d5d5cfc27e21b1e714bb0c3824c77a5c905d5cae8061`, `bfea762be5c7995271ff25c1b50ccbeee88ff72bc33b7f601e08db73f544c2ae`.
 
 With 100,000 steps per item the work dominates: 4 workers are 3.5-3.8x as fast as one, and the lead over Go is within what a shared host can add. With 100 steps the map is slightly behind Go (0.93x). The fine pipeline is far behind (0.03x, about 15 us per item): every value crosses a bounded queue between OS threads, while Go switches goroutines in user space. Use `Pipe` for items that take longer than that.
+
+## OpenCC v0.1.0
+
+Linux x86_64, Pion `7c33bc45` release build and the Reading Steiner Python
+reference. Both processes load the same `s2twp` pack generated from OpenCC
+`ver.1.1.9` and convert its upstream test input repeated 2,048 times with a
+newline separator (485,376 input bytes). Timing includes process startup and
+pack loading. One warm-up and five interleaved rounds.
+
+| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS (MB) | Speedup vs Python |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pion | 151.110 | 129.205 | 206.622 | 3.21 | 8.89 | 7.20× |
+| Python | 1087.671 | 984.058 | 1249.079 | 0.45 | 46.78 | 1.00× |
+
+Both outputs were 503,808 bytes per run with SHA-256
+`c47b5a00ca491965dfe6f8b25c2b3737500a3a137aff9aef218c120cb9c0d676`.
+See the [OpenCC benchmark instructions](packages/opencc/README.md#benchmark).

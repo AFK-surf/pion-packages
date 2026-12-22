@@ -272,6 +272,8 @@ PACKAGE_META = {
                     ["font", "subset", "opentype", "truetype", "cff", "cff2", "hvar", "cidfont", "pdf", "cmap", "字体"]),
     "katex_fonts": ("media-graphics", "Twenty original KaTeX TrueType math fonts with per-face link-time stripping",
                     ["katex", "fonts", "truetype", "ttf", "math", "ofl", "字体"]),
+    "opencc": ("markup-docs", "OpenCC dictionary packs and staged longest-prefix Chinese text conversion with UTF-8 byte edits",
+               ["opencc", "chinese", "simplified", "traditional", "简繁转换"]),
     "opentype": ("media-graphics", "OpenType/TrueType (SFNT + TTC) binary font parser: cmap, hmtx/vmtx, kern, fvar/avar & glyf outlines",
                  ["opentype", "truetype", "font", "sfnt", "ttc", "cmap", "glyf", "fvar", "variable-font", "字体"]),
     "ordered_collections": ("core-utils", "OrderedMap/OrderedSet, LruCache (entry/weight), Deque, FifoQueue, BoundedFifoMap, Iter & seq",
