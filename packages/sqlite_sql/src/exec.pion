@@ -1458,7 +1458,7 @@ fn eval_recursive_cte[C : ReadCatalog](
         None => ()
       }
       iters = iters + 1
-      if iters > 100000 {
+      if iters > max_recursive_cte_iterations {
         return Err(Runtime("recursive CTE exceeded maximum iteration limit"))
       }
       // Find best (smallest according to order_by) row in queue.
@@ -1602,7 +1602,7 @@ fn eval_recursive_cte[C : ReadCatalog](
           None => ()
         }
         iters = iters + 1
-        if iters > 100000 {
+        if iters > max_recursive_cte_iterations {
           return Err(Runtime("recursive CTE exceeded maximum iteration limit"))
         }
         let next_working : Array[Array[Value]] = []
@@ -1633,7 +1633,7 @@ fn eval_recursive_cte[C : ReadCatalog](
           None => ()
         }
         iters = iters + 1
-        if iters > 100000 {
+        if iters > max_recursive_cte_iterations {
           return Err(Runtime("recursive CTE exceeded maximum iteration limit"))
         }
         let work_erows : Array[EvalRow] = []
@@ -1719,6 +1719,10 @@ fn recursive_row_bucket_key(row : Array[Value], colls : Array[sqlite_verify_core
   }
   sb.to_string()
 }
+
+// Keep a safety ceiling for non-terminating recursion while allowing large
+// finite sequences. Recursive rows can be materialized by the enclosing query.
+let max_recursive_cte_iterations : Int = 1_000_000
 
 fn recursive_seen_or_insert(
   all_rows : Array[Array[Value]],
@@ -2944,34 +2948,44 @@ fn execute_select_core_full[C : ReadCatalog](
     match stmt.from {
       None => (BoundSource::{ cols: [], table_rowid_flags: [], rows: [EvalRow::empty()], row_subtypes: [[]] }, false)
       Some(tref) => {
-        let proj_map = build_select_table_projections(
-          catalog,
-          stmt,
-          tref,
-          schema_cols,
-          proj_exprs,
-          aliases,
-          resolved_where,
-          resolved_group_by,
-          resolved_having,
-        )
-        eval_from_ctx(
-          catalog,
-          tref,
-          resolved_where,
-          early_stop_limit,
-          params,
-          ctx,
-          visited_views,
-          proj_map=proj_map,
-          order_by=plan_order_by,
-          order_by_limit=limit_cap,
-          order_by_has_limit=limit_cap is Some(_),
-          order_by_satisfied_out=Some(order_by_satisfied_box),
-          join_filter_keys_out=Some(join_filter_keys),
-          group_by=plan_group_by,
-          group_by_satisfied_out=Some(group_by_satisfied_box),
-        )?
+        if limit_cap is Some(cap) && plan_order_by.length() > 0 &&
+        stream_ordered_join(
+          catalog, stmt, tref, resolved_where, plan_order_by, cap, params, ctx, visited_views, proj_exprs, aliases,
+          BoundSource::{ cols: schema_cols, table_rowid_flags: schema_flags, rows: [], row_subtypes: [] },
+        )? is Some(joined) {
+          order_by_satisfied_box[0] = true
+          (joined, true)
+        } else {
+          let proj_map = build_select_table_projections(
+            catalog,
+            stmt,
+            tref,
+            schema_cols,
+            proj_exprs,
+            aliases,
+            resolved_where,
+            resolved_group_by,
+            resolved_having,
+          )
+          eval_from_ctx(
+            catalog,
+            tref,
+            resolved_where,
+            early_stop_limit,
+            params,
+            ctx,
+            visited_views,
+            proj_map=proj_map,
+            order_by=plan_order_by,
+            order_by_limit=limit_cap,
+            order_by_has_limit=limit_cap is Some(_),
+            order_by_satisfied_out=Some(order_by_satisfied_box),
+            ordered_join_scope=if tref is RefJoin(_, _, _, _) && plan_order_by.length() > 0 { Some((schema_cols, resolved_where)) } else { None },
+            join_filter_keys_out=Some(join_filter_keys),
+            group_by=plan_group_by,
+            group_by_satisfied_out=Some(group_by_satisfied_box),
+          )?
+        }
       }
     }
   }
@@ -3896,6 +3910,23 @@ fn select_index_in_rows[C : ReadCatalog](
   Ok(Some(eval_rows))
 }
 
+fn seek_scalar_index_plan[C : ReadCatalog](
+  catalog : C, plan : IndexPlan, needed : Option[Array[Bool]], ctx : EvalCtx,
+  visit : (Row) -> Result[Bool, SqlError],
+) -> Result[Unit, SqlError] {
+  if plan.reverse && ctx.ext.seek_index_range_reverse is Some(seek) {
+    return seek(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, needed, visit)
+  }
+  match (ctx.ext.seek_index_covering, needed) {
+    (Some(seek), Some(mask)) => seek(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, mask, visit)
+    _ if !plan.is_range => catalog.seek_index(plan.index_name, plan.eq_prefix, visit)
+    _ => match ctx.ext.seek_index_range {
+      Some(seek) => seek(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, visit)
+      None => default_seek_index_range(catalog, plan.index_name, plan.eq_prefix, plan.lower, plan.upper, visit, ctx)
+    }
+  }
+}
+
 fn eval_from_ctx[C : ReadCatalog](
   catalog : C,
   tref : TableRef,
@@ -3914,9 +3945,12 @@ fn eval_from_ctx[C : ReadCatalog](
   join_filter_keys_out : Option[Array[Option[JoinFilterKeys]]] = None,
   group_by : Array[Expr] = [],
   group_by_satisfied_out : Option[Array[Bool]] = None,
+  ordered_join_input : Option[OrderedJoinInput] = None,
+  ordered_join_scope : Option[(Array[BoundCol], Option[Expr])] = None,
 ) -> Result[(BoundSource, Bool), SqlError] {
   match tref {
     RefTable(schema_opt, table_name, alias_opt, hint) => {
+      if ordered_join_input is Some(input) { return Ok((input.driver, false)) }
       if schema_opt is None {
         match find_cte_in_list(ctx.ctes, table_name) {
           Some(cte) => {
@@ -3968,6 +4002,11 @@ fn eval_from_ctx[C : ReadCatalog](
               hidden_star: false,
             })
           }
+          let where_clause = if order_by.length() > 0 && ordered_join_scope is Some((join_cols, original)) {
+            if alias_counts is Some(counts) && counts.get(ascii_lower_string(alias)) is Some(1) {
+              ordered_join_predicate(original, alias, join_cols, ctx)
+            } else { None }
+          } else { where_clause }
           let has_rid = !schema.without_rowid
           let eval_rows : Array[EvalRow] = []
           if has_rid && !(hint is NotIndexed) && !(hint is IndexedBy(_)) && ext_is_vtab(ctx.ext, table_name) && where_clause is Some(MatchRowids(target, ids, false)) &&
@@ -4122,18 +4161,7 @@ fn eval_from_ctx[C : ReadCatalog](
                     }
                   }
                 } else {
-                  match (ctx.ext.seek_index_covering, index_needed_mask) {
-                    (Some(cf), Some(mask)) => cf(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, mask, visitor)
-                    _ =>
-                    if plan.is_range {
-                      match ctx.ext.seek_index_range {
-                        Some(f) => f(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, visitor)
-                        None => default_seek_index_range(catalog, plan.index_name, plan.eq_prefix, plan.lower, plan.upper, visitor, ctx)
-                      }
-                    } else {
-                      catalog.seek_index(plan.index_name, plan.eq_prefix, visitor)
-                    }
-                  }
+                  seek_scalar_index_plan(catalog, plan, index_needed_mask, ctx, visitor)
                 }
                 match seek_res {
                   Ok(()) => ()
@@ -4322,6 +4350,27 @@ fn eval_from_ctx[C : ReadCatalog](
             )? is Some(rows) {
               return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
             }
+            if sec_plan_opt is None && where_clause is Some(predicate) &&
+            plan_index_or_access(catalog, schema, alias, where_clause, cols, params, ctx) is Some((first_predicate, first, second)) {
+              for branch, plan in [first, second] {
+                if early_stop_limit is Some(cap) && eval_rows.length().to_int64() >= cap { break }
+                seek_scalar_index_plan(catalog, plan, index_needed_mask, ctx, fn(row) {
+                  tick_vm_step(ctx.ext)?
+                  let er = EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] }
+                  // A row occurs at most once within an index scan. The
+                  // second scan can omit any hit already in the first range.
+                  if !(branch == 1 && eval_predicate(catalog, first_predicate, cols, er, None, params, ctx)?) &&
+                  eval_predicate(catalog, predicate, cols, er, None, params, ctx)? {
+                    eval_rows.push(er)
+                  }
+                  match early_stop_limit {
+                    Some(cap) => Ok(eval_rows.length().to_int64() < cap)
+                    None => Ok(true)
+                  }
+                })?
+              }
+              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
+            }
             match sec_plan_opt {
               Some(plan) => {
                 if plan.order_by_satisfied {
@@ -4402,18 +4451,7 @@ fn eval_from_ctx[C : ReadCatalog](
                     }
                   }
                 } else {
-                  match (ctx.ext.seek_index_covering, index_needed_mask) {
-                    (Some(cf), Some(mask)) => cf(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, mask, visitor)
-                    _ =>
-                    if plan.is_range {
-                      match ctx.ext.seek_index_range {
-                        Some(f) => f(plan.index_name, plan.eq_prefix, plan.lower, plan.upper, visitor)
-                        None => default_seek_index_range(catalog, plan.index_name, plan.eq_prefix, plan.lower, plan.upper, visitor, ctx)
-                      }
-                    } else {
-                      catalog.seek_index(plan.index_name, plan.eq_prefix, visitor)
-                    }
-                  }
+                  seek_scalar_index_plan(catalog, plan, index_needed_mask, ctx, visitor)
                 }
                 match seek_res {
                   Ok(()) => ()
@@ -4737,12 +4775,13 @@ fn eval_from_ctx[C : ReadCatalog](
         collect_and_conjuncts(predicate, terms)
         let mut pushed : Option[Expr] = None
         for term in terms {
-          if join_left_predicate(left_ref, right_ref, Some(term), ctx, counts) is Some(eligible) {
+          if (!(term is Binary(Or, _, _)) || expr_is_pure_infallible_join_filter(predicate)) &&
+          join_left_predicate(catalog, left_ref, right_ref, Some(term), ctx, counts) is Some(eligible) {
             pushed = Some(match pushed { Some(prior) => Binary(And, prior, eligible); None => eligible })
           }
         }
         pushed
-      } else { join_left_predicate(left_ref, right_ref, where_clause, ctx, counts) }
+      } else { join_left_predicate(catalog, left_ref, right_ref, where_clause, ctx, counts) }
       let right_where = if join_type is Left { None } else { join_source_where(right_ref, where_clause, ctx, counts) }
       let on_expr = match cond { JoinOn(e) => Some(e); _ => None }
       let base_hints = combine_opt_and(where_clause, hint_predicates)
@@ -4755,7 +4794,7 @@ fn eval_from_ctx[C : ReadCatalog](
       } else {
         combine_opt_and(base_hints, on_expr)
       }
-      let right_first : Option[BoundSource] = if !(join_type is Cross) && left_where is None && right_where is Some(_) {
+      let right_first : Option[BoundSource] = if ordered_join_input is None && !(join_type is Cross) && left_where is None && right_where is Some(_) {
         let (source, _) = eval_from_ctx(catalog, right_ref, right_where, None, params, ctx, visited_views, proj_map=proj_map, alias_counts=Some(counts), hint_predicates=right_hints)?
         Some(source)
       } else { None }
@@ -4785,6 +4824,8 @@ fn eval_from_ctx[C : ReadCatalog](
           order_by_limit=None,
           order_by_has_limit=order_by_limit is Some(_) || order_by_has_limit,
           order_by_satisfied_out=l_ob_out,
+          ordered_join_input=ordered_join_input,
+          ordered_join_scope=ordered_join_scope,
         )?
       }
       if join_type is Left && left.rows.length() == 0 {
@@ -5040,8 +5081,21 @@ fn eval_from_ctx[C : ReadCatalog](
       if right_first is Some(source) { source }
       else if !skip_right_probe && probe_join_input(catalog, right_ref, left, cond, params, ctx, left_keys, hint_predicates=right_hints, extra_where=if join_type is Left { None } else { where_clause }, proj_map=proj_map)? is Some(source) { source }
       else {
-        let (source, _) = eval_from_ctx(catalog, right_ref, right_where, None, params, ctx, visited_views, proj_map=proj_map, alias_counts=Some(counts), hint_predicates=right_hints)?
-        source
+        let scan = fn() { eval_from_ctx(catalog, right_ref, right_where, None, params, ctx, visited_views, proj_map=proj_map, alias_counts=Some(counts), hint_predicates=right_hints) }
+        if ordered_join_input is Some(input) && right_ref is RefTable(_, name, alias, _) {
+          let key = ascii_lower_string(alias.unwrap_or(name))
+          match input.right_scans.get(key) {
+            Some(source) => source
+            None => {
+              let (source, _) = scan()?
+              input.right_scans.set(key, source)
+              source
+            }
+          }
+        } else {
+          let (source, _) = scan()?
+          source
+        }
       }
       let combined_cols : Array[BoundCol] = []
       for c in left.cols { combined_cols.push(c) }
@@ -5179,6 +5233,10 @@ fn join_source_where(source : TableRef, where_clause : Option[Expr], ctx : EvalC
       InSubquery(Column(Some(alias), _), sub, false) if in_cte_column(sub, ctx) is Some(_) => alias
       Binary(op, Column(Some(alias), _), value)
       | Binary(op, value, Column(Some(alias), _)) if (match op { Eq | Lt | Le | Gt | Ge => true; _ => false }) && static_match_expr(value) => alias
+      Binary(Or, lhs, rhs) if
+      or_range_operand(lhs) is Some((Column(Some(alias), _), _)) &&
+      or_range_operand(rhs) is Some((Column(Some(other), _), _)) &&
+      ascii_eq_ignore_case(alias, other) && expr_is_pure_infallible_join_filter(predicate) => alias
       Between(Column(Some(alias), _), lo, hi, false) if static_match_expr(lo) && static_match_expr(hi) => alias
       _ => continue
     }
@@ -5209,13 +5267,21 @@ fn join_source_has_alias(source : TableRef, alias : String) -> Bool {
   }
 }
 
-fn join_left_predicate(
+fn join_left_predicate[C : ReadCatalog](
+  catalog : C,
   left : TableRef,
   right : TableRef,
   where_clause : Option[Expr],
   ctx : EvalCtx,
   alias_counts : Map[String, Int],
 ) -> Option[Expr] {
+  if where_clause is Some(Binary(Or, lhs, rhs)) &&
+  or_range_operand(lhs) is Some((Column(None, name), _)) &&
+  or_range_operand(rhs) is Some((Column(None, other), _)) && ascii_eq_ignore_case(name, other) &&
+  tref_has_column(catalog, left, name, ctx) is Some(true) &&
+  tref_has_column(catalog, right, name, ctx) is Some(false) {
+    return where_clause
+  }
   match join_source_where(left, where_clause, ctx, alias_counts) {
     Some(predicate) => Some(predicate)
     None => join_left_equality(left, right, where_clause, ctx, alias_counts)

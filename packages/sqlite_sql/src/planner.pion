@@ -1725,17 +1725,14 @@ fn order_by_matches_left[C : ReadCatalog](
   collect_tref_aliases(left_ref, l_aliases)
   collect_tref_aliases(right_ref, r_aliases)
   for ob in order_by {
-    match strip_outer_collate(ob.expr) {
-      Column(Some(t), _) =>
-      if !str_array_contains_icase(l_aliases, t) || str_array_contains_icase(r_aliases, t) {
-        return false
+    if expr_refs_column(ob.expr, fn(qualifier, name) {
+      match qualifier {
+        Some(t) => !str_array_contains_icase(l_aliases, t) || str_array_contains_icase(r_aliases, t)
+        None => !(tref_has_column(catalog, left_ref, name, ctx) is Some(true)) ||
+        !(tref_has_column(catalog, right_ref, name, ctx) is Some(false))
       }
-      Column(None, cn) =>
-      if !(tref_has_column(catalog, left_ref, cn, ctx) is Some(true)) ||
-      !(tref_has_column(catalog, right_ref, cn, ctx) is Some(false)) {
-        return false
-      }
-      _ => return false
+    }, nested=Some(fn(_) { true })) {
+      return false
     }
   }
   true
@@ -2049,7 +2046,7 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
   let conjuncts : Array[Expr] = []
   match where_clause {
     Some(w) => collect_and_conjuncts(w, conjuncts)
-    None => if (order_by.length() == 0 || (!has_limit && !schema.without_rowid)) && group_by.length() == 0 { return None }
+    None => if (order_by.length() == 0 || (!has_limit && !schema.without_rowid && forced_index is None)) && group_by.length() == 0 { return None }
   }
   let indexes = catalog.list_indexes(schema.name)
   if indexes.length() == 0 {
@@ -2474,14 +2471,15 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
       None => (false, false)
     }
     let group_by_satisfied = index_satisfies_group_by(schema, ix, alias, cols, eq_prefix.length(), eq_colls, group_by)
-    if eq_prefix.length() == 0 && !has_range && !(order_by_satisfied && (has_limit || is_pk)) && !group_by_satisfied && !(is_partial && partial_matched && !has_null_eq) {
+    if eq_prefix.length() == 0 && !has_range && !(order_by_satisfied && (has_limit || is_pk || forced_index is Some(_))) && !group_by_satisfied && !(is_partial && partial_matched && !has_null_eq) {
       continue
     }
     let is_covering = match select_for_covering {
       Some(sel) => {
         let needed : Array[Bool] = []
         for _ in cols { needed.push(false) }
-        mark_select_table_cols(catalog, sel, alias, cols, needed, ix.where_clause)
+        let required = if order_by_satisfied { SelectStmt::{ ..sel, order_by: [] } } else { sel }
+        mark_select_table_cols(catalog, required, alias, cols, needed, ix.where_clause)
         index_covers_needed_cols(schema, ix, cols, needed)
       }
       None => false
@@ -2573,6 +2571,44 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
     }
   }
   best
+}
+
+// Recognize two range comparisons with static bounds on the same column.
+fn or_range_operand(expr : Expr) -> Option[(Expr, Bool)] {
+  guard expr is Binary(op, lhs, rhs) && (op is Lt || op is Le || op is Gt || op is Ge) else { return None }
+  let upper = op is Lt || op is Le
+  if strip_outer_collate(lhs) is Column(_, _) && expr_is_simple_const_or_param(rhs) {
+    Some((strip_outer_collate(lhs), upper))
+  } else if strip_outer_collate(rhs) is Column(_, _) && expr_is_simple_const_or_param(lhs) {
+    Some((strip_outer_collate(rhs), !upper))
+  } else {
+    None
+  }
+}
+
+fn plan_index_or_access[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, where_clause : Option[Expr],
+  cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx,
+  select_for_covering : Option[SelectStmt] = None,
+  eqp_mode : Bool = false,
+) -> Option[(Expr, IndexPlan, IndexPlan)] {
+  guard where_clause is Some(predicate) && !ext_is_vtab(ctx.ext, schema.name) else { return None }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(predicate, conjuncts)
+  for term in conjuncts {
+    guard term is Binary(Or, lhs, rhs) &&
+    or_range_operand(lhs) is Some((left, left_upper)) &&
+    or_range_operand(rhs) is Some((right, right_upper)) && left_upper != right_upper &&
+    exprs_same_in_scope(left, right, cols) else { continue }
+    // An index union can change both which rows are visited and their order.
+    if !expr_is_pure_infallible_join_filter(predicate) { return None }
+    let first = plan_secondary_index_access(catalog, schema, alias, Some(lhs), cols, params, ctx, select_for_covering=select_for_covering, eqp_mode=eqp_mode)
+    let second = plan_secondary_index_access(catalog, schema, alias, Some(rhs), cols, params, ctx, select_for_covering=select_for_covering, eqp_mode=eqp_mode)
+    if first is Some(a) && second is Some(b) && a.is_range && b.is_range && a.index_name == b.index_name {
+      return Some((lhs, a, b))
+    }
+  }
+  None
 }
 
 ///| Generates standard SQLite 4-column `EXPLAIN QUERY PLAN` output.
@@ -3013,6 +3049,16 @@ fn explain_table_ref_plan[C : ReadCatalog](
             if ip.subquery is Some(sub) {
               let sid = push_eqp_row(rows, next_id, parent, "LIST SUBQUERY 1")
               explain_select_plan(catalog, sub, sid, next_id, params, ctx, rows)?
+            }
+            return Ok(())
+          }
+          if forced is None && sec_plan is None &&
+          plan_index_or_access(catalog, schema, alias, where_clause, cols, params, ctx, select_for_covering=select_for_covering, eqp_mode=true) is Some((_, first, second)) {
+            let root = push_eqp_row(rows, next_id, parent, "MULTI-INDEX OR")
+            for branch, plan in [first, second] {
+              let branch_id = push_eqp_row(rows, next_id, root, "INDEX " + (branch + 1).to_string())
+              let detail = format_eqp_index_access(plan.is_primary_key, plan.index_name, label, true, plan.is_covering, plan.pred_desc, lj_suffix)
+              let _ = push_eqp_row(rows, next_id, branch_id, detail)
             }
             return Ok(())
           }

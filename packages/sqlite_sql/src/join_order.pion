@@ -1,0 +1,109 @@
+///| Index-ordered JOIN execution and driver predicate selection.
+
+// Resolve references before narrowing to the driver's columns. A name bound
+// to a sibling table must never become an outer-scope lookup during planning.
+fn ordered_join_predicate(where_clause : Option[Expr], alias : String, join_cols : Array[BoundCol], ctx : EvalCtx) -> Option[Expr] {
+  guard where_clause is Some(predicate) else { return None }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(predicate, conjuncts)
+  let mut driver : Option[Expr] = None
+  for term in conjuncts {
+    if !expr_is_pure_infallible_join_filter(term) {
+      // COALESCE on simple inputs is infallible and can be required to prove a partial index.
+      guard term is Binary(Eq, Call(name, false, args, false), bound) &&
+      ascii_eq_ignore_case(name, "coalesce") && args.length() == 2 &&
+      !is_aggregate_call_ctx(name, args.length(), false, ctx.ext) &&
+      expr_is_simple_const_or_param(bound) &&
+      expr_is_pure_infallible_join_filter(args[0]) && expr_is_pure_infallible_join_filter(args[1]) else { break }
+    }
+    if term is Binary(Or, _, _) && !expr_is_pure_infallible_join_filter(predicate) { continue }
+    if !expr_refs_column(term, fn(qualifier, name) {
+      match resolve_column_index(join_cols, qualifier, name) {
+        Ok(Some(slot)) => !ascii_eq_ignore_case(join_cols[slot].table_alias, alias)
+        _ => true
+      }
+    }) {
+      driver = combine_opt_and(driver, Some(term))
+    }
+  }
+  driver
+}
+
+struct OrderedJoinInput {
+  driver : BoundSource
+  right_scans : Map[String, BoundSource]
+}
+
+// Feed the normal join executor one ordered driver row at a time. Stop only
+// after filtering the joined rows, since a driver row can produce any number of hits.
+fn stream_ordered_join[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, tref : TableRef, where_clause : Option[Expr], order_by : Array[OrderByItem],
+  cap : Int64, params : QueryParams, ctx : EvalCtx, visited_views : Array[String],
+  proj_exprs : Array[Expr], aliases : Array[(String, Expr)], output : BoundSource,
+) -> Result[Option[BoundSource], SqlError] {
+  guard tref is RefJoin(_, _, _, _) else { return Ok(None) }
+  let mut driver = tref
+  while driver is RefJoin(left, kind, right, cond) {
+    guard (kind is Inner || kind is Cross || kind is Left) &&
+    right is RefTable(right_db, right_name, _, _) && catalog.get_table(right_name) is Some(_) &&
+    !ext_is_vtab(ctx.ext, right_name) && !(right_db is None && find_cte_in_list(ctx.ctes, right_name) is Some(_)) &&
+    order_by_matches_left(catalog, left, right, order_by, ctx) else { return Ok(None) }
+    if cond is JoinOn(on) && !expr_is_pure_infallible_join_filter(on) { return Ok(None) }
+    driver = left
+  }
+  guard driver is RefTable(db, name, alias_opt, hint) && !(hint is NotIndexed) &&
+  catalog.get_table(name) is Some(schema) && !ext_is_vtab(ctx.ext, name) &&
+  !(db is None && find_cte_in_list(ctx.ctes, name) is Some(_)) else { return Ok(None) }
+  let counts : Map[String, Int] = Map::new()
+  count_from_aliases(tref, counts)
+  for key in counts.keys() {
+    if !(counts.get(key) is Some(1)) { return Ok(None) }
+  }
+  let alias = alias_opt.unwrap_or(schema.name)
+  let cols = table_bound_cols(schema, alias)
+  let seek_where = ordered_join_predicate(where_clause, alias, output.cols, ctx)
+  guard validate_index_hint(catalog, schema, alias, hint, seek_where, cols) is Ok(forced) else { return Ok(None) }
+  let name_hint = match forced { Some(ix) => Some(ix.name); None => None }
+  guard plan_secondary_index_access(catalog, schema, alias, seek_where, cols, params, ctx,
+    forced_index=name_hint, order_by=order_by, has_limit=true) is Some(plan) &&
+  plan.order_by_satisfied && !(plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)) &&
+  (!plan.reverse || ctx.ext.seek_index_range_reverse is Some(_)) else { return Ok(None) }
+
+  let scan_ref = RefTable(db, name, alias_opt, IndexedBy(plan.index_name))
+  let residual = if where_clause is Some(expr) {
+    match partial_index_join_condition(catalog, scan_ref, JoinOn(expr)) {
+      JoinOn(e) => Some(e)
+      _ => where_clause
+    }
+  } else { None }
+  let proj_map = build_select_table_projections(catalog, SelectStmt::{ ..stmt, order_by: [] }, tref,
+    output.cols, proj_exprs, aliases, residual, [], None)
+  let needed = match proj_map { Some(map) => map.get(ascii_lower_string(alias)); None => None }
+  let right_scans : Map[String, BoundSource] = Map::new()
+  let has_rid = !schema.without_rowid
+  let predicate = match residual {
+    Some(expr) => Some(prebind_expr_slots(expr, output.cols))
+    None => None
+  }
+  if cap > 0L {
+    seek_scalar_index_plan(catalog, plan, needed, ctx, fn(row) {
+      tick_vm_step(ctx.ext)?
+      let er = EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] }
+      let left = BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: [er], row_subtypes: [] }
+      let input = OrderedJoinInput::{ driver: left, right_scans }
+      let (joined, _) = eval_from_ctx(catalog, tref, where_clause, None, params, ctx, visited_views,
+        proj_map=proj_map, alias_counts=Some(counts), ordered_join_input=Some(input))?
+      for i, result in joined.rows {
+        let subtypes = if i < joined.row_subtypes.length() { joined.row_subtypes[i] } else { [] }
+        if predicate is Some(expr) && !eval_predicate(catalog, expr, joined.cols, result, None, params, ctx.with_row_subtypes(subtypes))? {
+          continue
+        }
+        output.rows.push(result)
+        output.row_subtypes.push(subtypes)
+        if output.rows.length().to_int64() >= cap { return Ok(false) }
+      }
+      Ok(true)
+    })?
+  }
+  Ok(Some(output))
+}
