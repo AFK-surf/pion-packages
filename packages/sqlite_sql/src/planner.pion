@@ -35,6 +35,8 @@ pub struct IndexInPlan {
   total_cols : Int
   subquery : Option[SelectStmt]
   group_by_satisfied : Bool
+  order_by_satisfied : Bool
+  reverse : Bool
 }
 
 fn is_without_rowid_pk(schema : TableSchema, ix : IndexMeta) -> Bool {
@@ -591,28 +593,35 @@ fn distinct_index_keys(values : Array[Value], collation : sqlite_verify_core::Co
   distinct
 }
 
-fn expr_is_pure_infallible_where_term(expr : Expr) -> Bool {
+fn expr_is_pure_infallible_where_term(expr : Expr, ext : CatalogExtHooks) -> Bool {
+  let safe = fn(term : Expr) { expr_is_pure_infallible_where_term(term, ext) }
   match expr {
     NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_)
     | Column(_, _) | ColumnSlot(_, _, _) => true
-    Collate(inner, _) => expr_is_pure_infallible_where_term(inner)
-    Unary(Not, inner) | Unary(Plus, inner) | Unary(Minus, inner) => expr_is_pure_infallible_where_term(inner)
-    IsNull(inner, _) | IsBool(inner, _, _) => expr_is_pure_infallible_where_term(inner)
+    Collate(inner, _) => safe(inner)
+    Unary(Not, inner) | Unary(Plus, inner) | Unary(Minus, inner) => safe(inner)
+    IsNull(inner, _) | IsBool(inner, _, _) => safe(inner)
     Between(v, lo, hi, _) =>
-    expr_is_pure_infallible_where_term(v) &&
-    expr_is_pure_infallible_where_term(lo) &&
-    expr_is_pure_infallible_where_term(hi)
+    safe(v) &&
+    safe(lo) &&
+    safe(hi)
     InList(e, items, _) => {
-      if !expr_is_pure_infallible_where_term(e) { return false }
+      if !safe(e) { return false }
       for it in items {
-        if !expr_is_pure_infallible_where_term(it) { return false }
+        if !safe(it) { return false }
       }
+      true
+    }
+    Call(name, false, args, false) if args.length() >= 2 && ascii_eq_ignore_case(name, "coalesce") => {
+      if ext_has_scalar(ext, name, args.length()) || ext_has_aggregate(ext, name, args.length()) ||
+      (ext.call_scalar_ext is Some(_) && ext.has_scalar_ext is None) { return false }
+      for arg in args { if !safe(arg) { return false } }
       true
     }
     Binary(op, lhs, rhs) =>
     match op {
       Eq | Neq | Lt | Le | Gt | Ge | Is | IsNot | And | Or =>
-      expr_is_pure_infallible_where_term(lhs) && expr_is_pure_infallible_where_term(rhs)
+      safe(lhs) && safe(rhs)
       _ => false
     }
     _ => false
@@ -640,6 +649,8 @@ fn plan_index_in_access[C : ReadCatalog](
   min_cols : Int = 0,
   group_by : Array[Expr] = [],
   require_group_by : Bool = false,
+  order_by : Array[OrderByItem] = [],
+  require_order_by : Bool = false,
   preserve_index_order : Bool = false,
 ) -> Result[Option[IndexInPlan], SqlError] {
   guard where_clause is Some(predicate) else { return Ok(None) }
@@ -658,20 +669,20 @@ fn plan_index_in_access[C : ReadCatalog](
   // Do not extract predicates past a non-deterministic / potentially erroring conjunct.
   let conjuncts : Array[Expr] = []
   let correlated_keys : Array[(Expr, Value)] = []
-  if eqp_mode {
-    for c in raw_conjuncts { conjuncts.push(c) }
-  } else {
-    for c in raw_conjuncts {
-      if expr_is_pure_infallible_where_term(c) || c is InSubquery(Column(_, _), _, false) {
+  for c in raw_conjuncts {
+    if !expr_is_pure_infallible_where_term(c, ctx.ext) && !(c is InSubquery(Column(_, _), _, false)) {
+      // JOIN probes check driver-only equalities before visiting the indexed input.
+      if eqp_mode && eqp_join_input && c is Binary(Eq, _, _) && eqp_join_driver_expr(c, cols, ctx) {
         conjuncts.push(c)
-      } else if correlated_in_list && outer_index_equality_key(c, cols, ctx) is Some(key) {
+        continue
+      }
+      guard correlated_in_list && outer_index_equality_key(c, cols, ctx) is Some(key) else { break }
+      if !eqp_mode {
         guard eval_index_probe(catalog, key, params, ctx) is Ok(value) else { return Ok(None) }
         correlated_keys.push((key, value))
-        conjuncts.push(c)
-      } else {
-        break
       }
     }
+    conjuncts.push(c)
   }
   if conjuncts.length() == 0 { return Ok(None) }
   let correlated_value = fn(expr : Expr) {
@@ -703,6 +714,8 @@ fn plan_index_in_access[C : ReadCatalog](
   let mut best_is_cov = false
   let mut best_full_unique = false
   let mut best_groups = false
+  let mut best_orders = false
+  let mut best_reverse = false
   for ix in indexes {
     if forced_index is Some(req) && !ascii_eq_ignore_case(ix.name, req) { continue }
     if ix.columns.length() == 0 { continue }
@@ -714,6 +727,7 @@ fn plan_index_in_access[C : ReadCatalog](
     if is_partial && !partial_matched { continue }
     let prefix_exprs : Array[(Expr, Affinity)] = []
     let suffix_exprs : Array[(Expr, Affinity)] = []
+    let eq_colls : Array[sqlite_verify_core::Collation] = []
     let mut in_match : Option[(Int, Expr, BoundCol, sqlite_verify_core::Collation, Option[SelectStmt])] = None
     let desc_parts : Array[String] = []
     let mut ci = 0
@@ -773,6 +787,7 @@ fn plan_index_in_access[C : ReadCatalog](
       }
       if found_eq is Some(rhs_e) {
         if in_match is None { prefix_exprs.push((rhs_e, col_aff)) } else { suffix_exprs.push((rhs_e, col_aff)) }
+        eq_colls.push(ix_coll)
         desc_parts.push(col_label + "=?")
         ci = ci + 1
         continue
@@ -845,11 +860,19 @@ fn plan_index_in_access[C : ReadCatalog](
     guard in_match is Some(_) else { continue }
     let total_cols = prefix_exprs.length() + 1 + suffix_exprs.length()
     if total_cols <= min_cols { continue }
+    // The IN column varies across probes. Each probe fixes the other equality
+    // columns, including any between the IN column and the next sort key.
+    let (order_prefix, reverse) = index_order_by_prefix(
+      schema, ix, alias, cols, prefix_exprs.length(), eq_colls, order_by, eq_suffix_len=suffix_exprs.length(),
+    )
+    let orders = order_by.length() > 0 && order_prefix == order_by.length()
+    if require_order_by && !orders { continue }
     let is_cov = match select_for_covering {
       Some(sel) => {
         let needed : Array[Bool] = []
         for _ in cols { needed.push(false) }
-        mark_select_table_cols(catalog, sel, alias, cols, needed, ix.where_clause)
+        let required = if orders { SelectStmt::{ ..sel, order_by: [] } } else { sel }
+        mark_select_table_cols(catalog, required, alias, cols, needed, ix.where_clause)
         index_covers_needed_cols(schema, ix, cols, needed)
       }
       None => match needed_for_covering {
@@ -859,7 +882,7 @@ fn plan_index_in_access[C : ReadCatalog](
     }
     // Everything except the IN key is fixed across probes. Each IN key is
     // visited once, and each seek produces its remaining keys in index order.
-    let groups = index_satisfies_group_by(schema, ix, alias, cols, prefix_exprs.length(), [], group_by, eq_suffix_len=suffix_exprs.length())
+    let groups = index_satisfies_group_by(schema, ix, alias, cols, prefix_exprs.length(), eq_colls, group_by, eq_suffix_len=suffix_exprs.length())
     if require_group_by && !groups { continue }
     let full_unique = ix.unique && total_cols == ix.columns.length()
     let better = match best_ix {
@@ -868,6 +891,7 @@ fn plan_index_in_access[C : ReadCatalog](
       if total_cols != best_total_cols { total_cols > best_total_cols }
       else if full_unique != best_full_unique { full_unique }
       else if groups != best_groups { groups }
+      else if orders != best_orders { orders }
       else if is_cov != best_is_cov { is_cov }
       else { ix.unique && !prev.unique }
     }
@@ -888,6 +912,8 @@ fn plan_index_in_access[C : ReadCatalog](
       best_is_cov = is_cov
       best_full_unique = full_unique
       best_groups = groups
+      best_orders = orders
+      best_reverse = orders && reverse
     }
   }
   guard best_ix is Some(chosen_ix) &&
@@ -907,6 +933,8 @@ fn plan_index_in_access[C : ReadCatalog](
     total_cols: best_total_cols,
     subquery: sub_opt,
     group_by_satisfied: best_groups,
+    order_by_satisfied: best_orders,
+    reverse: best_reverse,
   }
   if eqp_mode { return Ok(Some(plan)) }
   // 1. Evaluate pure constant/param equality prefix FIRST so any leading NULL
@@ -962,7 +990,7 @@ fn plan_index_in_access[C : ReadCatalog](
   for value in rhs {
     if value.is_null() { continue }
     let compared = apply_comparison_affinities(Null, in_col.affinity, value, rhs_affinity).1
-    if !index_seek_preserves_value(compared, in_col.affinity, in_col.collation) {
+    if !index_seek_preserves_value(compared, in_col.affinity, chosen_collation) {
       return Ok(None)
     }
     keys.push(compared)
@@ -979,7 +1007,8 @@ fn plan_index_in_access[C : ReadCatalog](
     eq_suffix.push(sv)
   }
   let distinct = distinct_index_keys(keys, chosen_collation)
-  let in_values = if (best_groups || preserve_index_order) && chosen_ix.columns[eq_prefix.length()].desc {
+  let key_desc = chosen_ix.columns[eq_prefix.length()].desc != best_reverse
+  let in_values = if (best_orders || best_groups || preserve_index_order) && key_desc {
     let reversed : Array[Value] = []
     let mut i = distinct.length() - 1
     while i >= 0 {
@@ -992,7 +1021,7 @@ fn plan_index_in_access[C : ReadCatalog](
 }
 
 fn in_plan_beats_index_plan(in_p : IndexInPlan, sec_p : IndexPlan, has_limit : Bool) -> Bool {
-  if (sec_p.order_by_satisfied && has_limit) || (sec_p.group_by_satisfied && !in_p.group_by_satisfied) {
+  if (sec_p.order_by_satisfied && has_limit && !in_p.order_by_satisfied) || (sec_p.group_by_satisfied && !in_p.group_by_satisfied) {
     return false
   }
   let sec_cols = sec_p.eq_prefix.length() + (if sec_p.is_range { 1 } else { 0 })
@@ -1760,7 +1789,10 @@ fn index_order_by_prefix_dir(
   eq_colls : Array[sqlite_verify_core::Collation],
   order_by : Array[OrderByItem],
   reverse : Bool,
+  eq_suffix_len : Int,
 ) -> Int {
+  let suffix_start = eq_prefix_len + 1
+  let suffix_end = suffix_start + eq_suffix_len
   let mut k = eq_prefix_len
   let mut used_rowid = false
   for i, ob in order_by {
@@ -1769,13 +1801,14 @@ fn index_order_by_prefix_dir(
       Ok(None) => sqlite_verify_core::Collation::Binary
       Err(_) => return i
     }
-    // Check if ob.expr is fixed by an equality prefix column (constant in scan).
+    // Check if ob.expr is fixed by an equality column (constant across scans).
     // Skipping is only valid when WHERE collation == index collation == ORDER BY collation!
     let mut is_eq_fixed = false
     let mut ei = 0
-    while ei < eq_prefix_len && ei < ix.columns.length() && ei < eq_colls.length() {
-      if expr_matches_index_key(ob.expr, ix.columns[ei].expr, alias, cols) {
-        if index_order_collation(ix.columns[ei], cols) is Some(eq_ix_coll) &&
+    while ei < eq_colls.length() {
+      let col_idx = if ei < eq_prefix_len { ei } else { ei + 1 }
+      if expr_matches_index_key(ob.expr, ix.columns[col_idx].expr, alias, cols) {
+        if index_order_collation(ix.columns[col_idx], cols) is Some(eq_ix_coll) &&
         collations_equal(eq_colls[ei], eq_ix_coll) && collations_equal(eq_ix_coll, ob_coll) {
           is_eq_fixed = true
         }
@@ -1796,6 +1829,7 @@ fn index_order_by_prefix_dir(
     if !nulls_ok {
       return i
     }
+    if k == suffix_start && eq_suffix_len > 0 { k = suffix_end }
     if k < ix.columns.length() {
       let ic = ix.columns[k]
       let eff_desc = if reverse { !ic.desc } else { ic.desc }
@@ -1840,10 +1874,11 @@ fn index_order_by_prefix(
   eq_prefix_len : Int,
   eq_colls : Array[sqlite_verify_core::Collation],
   order_by : Array[OrderByItem],
+  eq_suffix_len : Int = 0,
 ) -> (Int, Bool) {
-  let forward = index_order_by_prefix_dir(schema, ix, alias, cols, eq_prefix_len, eq_colls, order_by, false)
+  let forward = index_order_by_prefix_dir(schema, ix, alias, cols, eq_prefix_len, eq_colls, order_by, false, eq_suffix_len)
   if forward == order_by.length() { return (forward, false) }
-  let reverse = index_order_by_prefix_dir(schema, ix, alias, cols, eq_prefix_len, eq_colls, order_by, true)
+  let reverse = index_order_by_prefix_dir(schema, ix, alias, cols, eq_prefix_len, eq_colls, order_by, true, eq_suffix_len)
   if reverse > forward { (reverse, true) } else { (forward, false) }
 }
 
@@ -2238,7 +2273,17 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
   let conjuncts : Array[Expr] = []
   match where_clause {
     Some(w) => collect_and_conjuncts(w, conjuncts)
-    None => if forced_index is None && (order_by.length() == 0 || (!has_limit && !schema.without_rowid)) && group_by.length() == 0 { return None }
+    None => if forced_index is None && order_by.length() == 0 && group_by.length() == 0 { return None }
+  }
+  // A full index scan chosen for sorting can reorder residual WHERE evaluation.
+  let mut safe_to_reorder_where = true
+  if order_by.length() > 0 && !has_limit && forced_index is None {
+    for conjunct in conjuncts {
+      if !expr_is_pure_infallible_where_term(conjunct, ctx.ext) {
+        safe_to_reorder_where = false
+        break
+      }
+    }
   }
   let is_join_bound = fn(expr : Expr) { eqp_join_input && eqp_join_driver_expr(expr, cols, ctx) }
   let can_reference_outer = fn(expr : Expr) {
@@ -2692,7 +2737,8 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
     let order_by_satisfied = order_by.length() > 0 && order_by_prefix == order_by.length()
     let reverse = order_by_satisfied && prefix_reverse
     let group_by_satisfied = index_satisfies_group_by(schema, ix, alias, cols, eq_prefix.length(), eq_colls, group_by)
-    if eq_prefix.length() == 0 && !has_range && forced_index is None && !(order_by_satisfied && (has_limit || is_pk)) && !group_by_satisfied && !(is_partial && partial_matched && !has_null_eq) {
+    let full_scan_for_order = order_by_satisfied && (has_limit || is_pk || safe_to_reorder_where)
+    if eq_prefix.length() == 0 && !has_range && forced_index is None && !full_scan_for_order && !group_by_satisfied && !(is_partial && partial_matched && !has_null_eq) {
       continue
     }
     let is_covering = match select_for_covering {
@@ -3434,6 +3480,8 @@ fn explain_table_ref_plan[C : ReadCatalog](
             eqp_join_input=join_input,
             group_by=group_by,
             require_group_by=(sec_plan is Some(p) && p.group_by_satisfied),
+            order_by=order_by,
+            require_order_by=(has_limit && sec_plan is Some(p) && p.order_by_satisfied),
           ) {
             Ok(p) => p
             Err(_) => None
@@ -3444,7 +3492,8 @@ fn explain_table_ref_plan[C : ReadCatalog](
             _ => None
           }
           if use_in_plan is Some(ip) {
-            access(Some(ip.index_name), ip.is_covering, IndexSeek(Some(true), Some(true)), false, false)
+            access(Some(ip.index_name), ip.is_covering, IndexSeek(Some(true), Some(true)), ip.reverse, ip.order_by_satisfied)
+            if ip.order_by_satisfied { order_by_prefix[0] = order_by.length() }
             if ip.group_by_satisfied { group_by_satisfied[0] = true }
             let detail = format_eqp_index_access(
               ip.is_primary_key,
