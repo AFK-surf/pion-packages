@@ -1,8 +1,15 @@
 # RT-zip — Red-Team Audit of `packages/zip`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/zip/audit/REPORT.md) · Audited revision: `2598d1c`
+
+- Findings by severity: p0: 3, p1: 7, p2: 5. Recorded status: unspecified: 15.
+- Disposition: no later disposition recorded for 15 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Target**: `AFK-surf/pion-packages` `feat/pkg-zip` @ `2598d1c` (`packages/zip/src/{reader,writer,types,path}.pion`, `bench/`).
 - **References**: Go `go1.27.3` `archive/zip`, Rust `1.100.0` `zip =2.2.3` (`default-features = false, features = ["deflate"]`, locked via `diff/rust/Cargo.lock`), CPython `3.9.6` `zipfile`.
-- **Toolchain**: `pionc 0.1.0 (arm64_apple, self-hosted)`, `node v24.22.2` (`pion_wasm_rt.mjs`), Darwin arm64 (Apple M5 Max (Darwin arm64), shared machine, load 20–35 during timing runs — timings are given as ratios against a same-run control).
 - **Reproduce**: `sh packages/zip/audit/run_audit.sh` (sections: `build unit writer vectors paths fuzz modes dos prof`). All artifacts land in `/private/tmp/pion-zip-audit`; the worktree stays clean (`git status --porcelain --ignored` is checked at the end).
 
 | File | Purpose |

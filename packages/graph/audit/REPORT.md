@@ -1,16 +1,17 @@
 # Red-team audit — `packages/graph` vs Rust `petgraph =0.8.3`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/graph/audit/REPORT.md) · Audited revision: `a38f2c2`
+
+- Findings by severity: p1: 4, p2: 4, unspecified: 3. Recorded status: unspecified: 11.
+- Disposition: no later disposition recorded for 11 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `feat/pkg-graph` @ `a38f2c2` (Wave 8). Branch `audit/redteam-graph` only adds `packages/graph/audit/**`;
 `packages/graph/src/**` and the package's own tests are untouched.
 
-Machine: Darwin arm64 (Apple Silicon), `pionc 0.1.0` (AFK-surf/pion@81b8fb0), `cargo 1.100.0`, node v24.22.2.
-Reproduce everything with:
 
-```sh
-sh packages/graph/audit/run_audit.sh            # ~1 min; outputs under /private/tmp/graph-redteam
-sh packages/graph/audit/run_audit.sh --quick    # 2 seeds x 300 cases, no benchmarks
-pionc test packages/graph/audit                 # 10 p1_/p2_ FAIL (= evidence), 11 ctl_ pass
-```
 
 ## How the evidence was produced
 

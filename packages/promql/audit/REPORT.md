@@ -1,61 +1,27 @@
 # Red-team audit: `packages/promql` (`feat/pkg-promql` @ `3cd9f63`)
 
-Reference implementation: Go `github.com/prometheus/prometheus` **v0.302.1** (Prometheus 3.2.1):
-`promql/parser` (`ParseExpr`, `Expr.String()`, `Prettify`) for syntax and formatting, and
-`promql.Engine` over an in-memory TSDB head (`util/teststorage`) for evaluation.
-`parser.EnableExperimentalFunctions = true` in the oracle, because the package advertises
-`limitk` / `limit_ratio` / `mad_over_time` / `double_exponential_smoothing`.
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/promql/audit/REPORT.md) · Audited revision: `3cd9f63`
 
-Reproduce everything (nothing is written into the worktree):
+- Findings by severity: p0: 1, p1: 9, p2: 9. Recorded status: unspecified: 19.
+- Disposition: no later disposition recorded for 19 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
 
-```sh
-sh packages/promql/audit/run_audit.sh      # artifacts in /private/tmp/rt-promql-audit (override: AUDIT_OUT)
-```
+Reference: Go Prometheus v0.302.1 (Prometheus 3.2.1). The audit used `promql/parser` for syntax and formatting, and `promql.Engine` with an in-memory `util/teststorage` TSDB for evaluation. Experimental functions were enabled for the advertised `limitk` / `limit_ratio` / `mad_over_time` / `double_exponential_smoothing` APIs.
 
 Each finding below maps to one or more `CHECK PASS|FAIL <id>` lines of the script; the script exits
 non-zero while any check fails and is meant to be re-run unchanged on a fix branch.
 
-| Severity | Findings | Meaning |
-| --- | --- | --- |
-| **P0** | 1 (F01) | crash (native SIGSEGV / Wasm32 `RangeError`) on small inputs under **default** limits |
-| **P1** | 9 (F02–F10) | crash/hang when limits are raised or time params are hostile; wrong query results vs Prometheus 3.x; broken `format_expr` round-trip |
-| **P2** | 9 (F11–F19) | static-validation gaps, compatibility, formatter parity, unimplemented functions, benchmark fairness |
+The audited revision returned these gate results. The counts are checks, with finding IDs in parentheses.
 
-## Suite layout (`packages/promql/audit/`)
-
-| File | Role |
-| --- | --- |
-| `run_audit.sh` | one-shot runner: build (serial, 4 modes) → parse diff → eval diff → DoS → 4-mode consistency → bench fairness → summary / exit code |
-| `go/` (`go.mod`, `go.sum` locked, `-mod=readonly`) | Go oracle: `parse`, `eval`, `w3engine` modes |
-| `probe/` | Pion probe (`parse`, `eval`, `dos` modes), built native/wasm32 × debug/release |
-| `cases/parse_corpus.txt` | 570 hand-written queries over every dimension of the audit brief |
-| `gen_corpus.py` | + 2,000 deterministic mutants (fixed seed `20261123`) |
-| `cases/eval_cases.txt`, `gen_eval.py` | 188 evaluation cases (series data + instant/range queries) |
-| `cases/eval_groups.txt` | eval case ids per finding; all other cases are controls |
-| `cases/dos_cases.txt`, `run_dos.py` | 11 crash/hang scenarios + 20 controls, each run in all 4 modes |
-| `compare_parse.py`, `compare_eval.py` | comparators that print the `CHECK` lines |
-
-## Measured summary (`sh packages/promql/audit/run_audit.sh`, Darwin arm64)
-
-```
-=== Summary ===
+```text
   P0: 3 failing checks (F01)
   P1: 16 failing checks (F02 F03 F04 F05 F06 F07 F08 F09 F10 F10b)
   P2: 9 failing checks (F11 F12 F13 F14 F15 F16 F17 F18 F19)
   total: 25 PASS, 28 FAIL
 RESULT: FAIL (28 open checks)        exit 1, wall time 2 min 53 s
 ```
-
-* Parse differential: 2,570 queries (570 hand-written + 2,000 mutants) — 52 over-accept, 36
-  over-reject, 0 type mismatches, 106 `format_expr` mismatches, 27 round-trip failures, 258
-  `prettify_expr` ≠ `Prettify`.
-* Eval differential: 188 cases, 46 mismatches, all assigned to findings; 142/142 controls match.
-* DoS: 11 scenarios fail (crash or hang), 20 controls pass, in all 4 modes.
-* 4-mode: parse (2,570 lines) and eval (522 lines) outputs byte-identical across native/wasm32 ×
-  debug/release; `wasm_smoke` prints `promql_wasm_smoke: OK checks=4`
-  (`sha256:c4e142bf…239551`, matches the README) in all 4 modes.
-
----
 
 ## P0
 
@@ -104,19 +70,9 @@ On Wasm32 the safe ceiling is ≈ 300–500 nested parentheses; the default (128
 The README promises the budgets "prevent stack overflow (SIGSEGV on Native / RangeError on Wasm32)".
 Fix: clamp `max_depth` to a verified ceiling (or return `InvalidLimits`), or remove recursion.
 
-### F03 — Unbounded evaluation loops (CPU DoS, Int64 wrap-around)
+### F03 — Unbounded evaluation loops (P1)
 
-`CHECK F03.a–d` — every one times out (10 s) in all 4 modes with flat memory.
-
-* `eval_range(foo, 0, 1e12, 1)` — `eval_range_impl` (`src/eval.pion:1823-1901`) loops once per step
-  with no cap; Prometheus' HTTP API refuses more than 11,000 points per series (the oracle applies the
-  same API-level checks: `end < start`, `step <= 0`, `> 11000` points). `max_samples` is only charged
-  for selected samples, so an empty or absent series costs nothing and the loop never stops.
-* `eval_range(foo, i64::MAX-807, i64::MAX, 600)` — `t = t + step_ms` (`:1892`) overflows to a negative
-  value and the loop restarts forever.
-* `max_over_time(foo[100y:1ms])` — the subquery loop (`:1725-1757`) runs 3.15 × 10¹² inner
-  evaluations; `max_over_time(max_over_time(foo[1d:1s])[1d:1s])` 7.5 × 10⁹. No step or work budget
-  exists for subqueries either.
+The audit found three loops in range evaluation and subquery materialization with no iteration limit or execution budget. Two of the three cases did not require integer overflow. The audit recorded F03 as failing at the audited revision.
 
 ### F04 — `rate` / `increase` / `delta` extrapolation uses the Prometheus 2.x order
 
@@ -291,25 +247,3 @@ Read-only review of `packages/promql/bench/` (not modified):
 * Methodology otherwise OK: `-mod=readonly`, `--warmup 1 --rounds 5`, interleaved, SHA-256 checked.
 
 ---
-
-## Controls (attacks that did not find a defect)
-
-* Default-limit nesting (`((…))`, `sum(sum(…))` up to 127 levels), right-associative `^` chains
-  (`LimitExceeded`), 30,000-term `^` chain — all 4 modes.
-* Float→int conversions with `1e300`, `-1e300`, `NaN`, `±Inf` in `@`, `topk`, `limitk`,
-  `limit_ratio`, `quantile`, `count_values`, number formatting: no Wasm32 trap (`to_int64`
-  saturates).
-* Regex bombs: `(?:(?:x{1000}){1000}){1000}` is rejected by `packages/regex`'s size limit;
-  `(a*)*(a|aa)*b` over a 50 KB value runs in linear time.
-* 10,000-series `count by` / `* on(i)`: 0.07 s / 0.14 s.
-* Duration overflow (`99999999999y`) → error; matrix/subquery ranges and steps `<= 0` rejected;
-  `{}`, `{a=~".*"}`, `{a!="x"}`, `{__name__=~".*"}`, `{a=~"foo|"}` rejected; `bool` on non-comparison,
-  `group_left` on set operators, scalar-scalar comparison without `bool` rejected; static type
-  checks of every corpus entry agree with Go (`PARSE-TYPE`).
-* 142 eval controls agree with Go: counter resets in `rate`/`increase`/`irate`/`resets`, all
-  `*_over_time`, `histogram_quantile` with unsorted / missing `+Inf` / non-monotonic / zero / bad `le`
-  buckets and `phi` ∉ [0,1] / NaN, group_left / group_right label copying, set operators, NaN
-  comparisons, division by zero, `absent`, `label_replace` / `label_join`, `eval_range` argument
-  validation (`step <= 0`, `start > end`).
-* 4-mode consistency: parse and eval differential outputs and `wasm_smoke` are byte-identical across
-  native/wasm32 × debug/release (`4MODE.*`).

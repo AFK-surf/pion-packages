@@ -1,5 +1,13 @@
 # Red-team audit: `packages/graphql` vs graphql-js and apollo-parser
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/graphql/audit/REPORT.md) · Audited revision: `5378e21`
+
+- Findings by severity: p0: 2, p1: 4, p2: 9. Recorded status: unspecified: 15.
+- Disposition: no later disposition recorded for 15 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `packages/graphql` at `5378e21` (branch `feat/pkg-graphql`), `pionc 0.1.0`, Darwin arm64 (Apple M-series).
 
 Oracles:
@@ -10,11 +18,7 @@ Oracles:
 | Rust `apollo-parser` | `=0.8.4` (`rust/Cargo.lock`) | accept/reject and token boundaries (it is a lossless CST parser and never decodes strings); timings |
 | GraphQL spec, October 2021 edition | spec.graphql.org/October2021 | where the oracles disagree with the spec |
 
-Reproduce everything with one command (about 10 minutes, perf included). All build output goes to `/private/tmp/rt-graphql`, and `git status --porcelain --ignored` stays empty:
 
-```sh
-sh packages/graphql/audit/run_audit.sh            # QUICK=1 for a ~3 minute run
-```
 
 | Part | Contents |
 |---|---|

@@ -1,8 +1,15 @@
 # `packages/wgsl` red-team audit (RT-wgsl)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/wgsl/audit/AUDIT_REPORT.md) · Audited revision: `f1bb2c4`
+
+- Findings by severity: p0: 4, p1: 7, p2: 5. Recorded status: unspecified: 16.
+- Disposition: no later disposition recorded for 16 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `origin/feat/pkg-wgsl` @ `f1bb2c4` (pure Pion WGSL lexer / parser / validator / reflection, MSL 2.x and GLSL ES 3.00 / 450 backends, `v0.1.0`): `src/{types,lexer,parser,validate,msl,glsl,lib}.pion`, `bench/`, `wasm_smoke/`.
 Judges: Rust `naga =24.0.0` (`diff/naga`, same version the package bench pins) for WGSL validity; Apple `xcrun -sdk macosx metal -std=macos-metal2.4` (metalfe-32023.921.6) for MSL; `glslangValidator` 16.6.0 for GLSL; and the **local Metal GPU** (Apple M5 Max, `gpu/gpurun.swift`) for runtime semantics, where every compute case runs twice, once from packages/wgsl's MSL and once from naga's MSL with the same slot map, against the result the WGSL spec requires.
-Machine: Apple M5 Max (Darwin arm64), `pionc 0.1.0`, node v24.22.2, cargo 1.100.0.
 
 Reproduce: `sh packages/wgsl/audit/run_audit.sh` (about 25 s hot, first run adds the cargo build and the glslang download; sections `build portability selftest unit judge gpu dos fuzz bench`, e.g. `run_audit.sh gpu` after one `build`). Artifacts go to `$AUDIT_OUT` (default `/private/tmp/pion-wgsl-audit`); nothing is written inside the repository. **The script exits non-zero while any finding below is open.** A fix is complete when `run_audit.sh` prints `AUDIT RESULT: PASS` with `audit/` byte-for-byte unchanged.
 
@@ -153,17 +160,3 @@ The bench counts each of these as `glsl_ok` because it only checks for a `#versi
 * **P2-4 Diagnostics.** Columns count UTF-8 bytes; several parse errors at EOF print `got ''`.
 * **P2-5 Benchmark fairness** (`bench/`). Reproduced as shipped (`run_audit.sh bench`): pion 83.9 ms vs naga 167.0 ms median, SHA-256 equal. But: (a) the compared stdout is six counters (`entries`, `bindings`, `wg_x_sum`, `msl_ok`, `glsl_ok`), so the SHA gate proves nothing about the generated code; (b) `glsl_ok` is "starts with `#version `" (`pion_bench/src/main.pion`), and glslang rejects packages/wgsl's GLSL for all three bench shaders (P1-6), whereas naga's passes; (c) the two pipelines do different work: naga resolves names, infers and checks types, lowers to IR and runs uniformity/control-flow validation (`ValidationFlags::all()`); packages/wgsl does none of that (P1-1). Stage split on the same corpus, 200 x 3 shaders: packages/wgsl parse 27 ms, parse+validate 33 ms; naga parse (includes name resolution and lowering) 49.9 ms, parse+validate 50.4 ms. The `1.88x` headline therefore compares a syntax-directed transpiler with a full compiler and should say so next to the number; a fair gate would hash the emitted MSL/GLSL after checking it compiles.
 * **Info.** Integer `/` and `%` by zero and `INT_MIN / -1` are UB in the emitted MSL (`v40`), where WGSL defines them; naga 24 behaves the same (−1 and 7 on the M5 Max), so it is not counted.
-
-## Corpus and tools (`audit/`)
-
-| Path | What |
-| --- | --- |
-| `run_audit.sh` | one-shot runner; exit 1 while any gate fails |
-| `src/main.pion`, `src/cases.pion`, `src/dos.pion`, `redteam_test.pion` | Pion driver (`selftest`, `digest`, `msl`, `glsl`, `reflect`, `time`, `stages`, `gen_dos`), 56 cases (7 controls + 49 red), 22 DoS generators |
-| `corpus/valid/*.wgsl` (44) | valid WGSL, each pinning one feature; naga accepts all |
-| `corpus/invalid/*.wgsl` (49) | invalid WGSL, each pinning one rule; naga rejects all |
-| `diff/naga/` | Rust `naga =24.0.0` oracle: `classify`, `msl` (slot map `group*8+binding`, sizes buffer 30), `glsl`, `stages` |
-| `diff/judge.py` | corpus differential with Metal + glslang verdicts |
-| `diff/fuzz.py` | deterministic mutation fuzz, 4 modes, naga agreement |
-| `diff/dos.py` | per-process DoS probes with a 2 s budget |
-| `gpu/gpurun.swift`, `gpu/gpu_judge.py` | Metal runtime judge (packages/wgsl vs naga vs spec) |

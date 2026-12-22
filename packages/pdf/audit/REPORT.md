@@ -1,14 +1,18 @@
 # Red-team audit: `packages/pdf` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/pdf/audit/REPORT.md) · Audited revision: `08cad25`
+
+- Findings by severity: p0: 2, p1: 9, p2: 14. Recorded status: unspecified: 25.
+- Disposition: no later disposition recorded for 25 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `packages/pdf` at `08cad25` (branch `feat/pkg-pdf`), `pionc 0.1.0`, Darwin arm64. Production code (`packages/pdf/src/`) is untouched; this directory only adds evidence.
 
 Oracle: Rust `lopdf =0.35.0` + `flate2 =1.1.11` (`rust/`, pinned in `rust/Cargo.lock`). lopdf repairs broken files quietly, so the oracle also checks the raw bytes itself: xref offsets, 20-byte entries and every `/Length`. It also decodes RunLength streams itself, because lopdf has no RunLength decoder.
 
-Reproduce everything with one command (about 3 minutes). Build output goes to `/private/tmp/redteam-pdf`, and `git status --porcelain --ignored` stays empty afterwards:
 
-```sh
-sh packages/pdf/audit/run_audit.sh            # QUICK=1: skip hang probes + bench; HEAVY=1: add the 3.4 GB xref probe
-```
 
 | Part | Contents |
 |---|---|

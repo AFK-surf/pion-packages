@@ -1,5 +1,13 @@
 # Red-team audit: `packages/jwt` (`feat/pkg-jwt` @ `e1ed360`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/jwt/audit/REPORT.md) · Audited revision: `e1ed360`
+
+- Findings by severity: p1: 3, p2: 6. Recorded status: unspecified: 9.
+- Disposition: no later disposition recorded for 9 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: pure-Pion `packages/jwt` (HS256/384/512 JWS, JWT validation, `oct` JWK, SHA-2,
 HMAC, Base64URL, strict JSON). References: Rust `jsonwebtoken` **12.0.0** (RustCrypto
 `sha2` 0.11.1 / `hmac` 0.13.0 / `base64` 0.23.1 / `serde_json` 1.0.154, `--release`) and
@@ -8,10 +16,6 @@ Go `golang-jwt/jwt/v5` **v5.3.1** (Go 1.27 stdlib `crypto/*`, `encoding/base64`,
 
 Main source was only read. Everything below sits in `packages/jwt/audit/` and runs with:
 
-```sh
-sh packages/jwt/audit/run_audit.sh            # all: build, tests, diff, interop, wasm, probe, bench
-sh packages/jwt/audit/run_audit.sh tests      # just the Pion red-team suite
-```
 
 (artefacts go to `$AUDIT_OUT`, default `${TMPDIR:-/tmp}/pion-jwt-audit`; the worktree stays clean.)
 
@@ -209,136 +213,3 @@ cap (≤ 128 is plenty for JWT) inside `json_parse` / `parse_*_json`, and/or mak
 - At `exp == now`, Pion rejects the token. That is RFC 7519 §4.1.4 ("MUST be before"), and Go
   does the same; jsonwebtoken accepts it (`exp < now - leeway`). Pion is right here; this
   is noted so nobody "fixes" it.
-
-## Controls: attacked and held
-
-All 17 `control_*` tests PASS. The differential adds these facts:
-
-- **Unicode-escape duplicate-key smuggling** (the focus of this audit). The fast path
-  (`scan_std_key` + `seen_std` bitmask) handles only raw 3/4-letter keys. Escaped
-  spellings (`"sub"`, `"sub"`, `"exp"`, `"alg"`, `"crit"`,
-  …) fall back to `parse_string`, which decodes them, maps them to the same claim id and
-  hits the same bitmask. Raw+escaped, escaped+raw, header members, custom claims, nested
-  objects, `\/` vs `/` and surrogate-pair vs raw-UTF-8 keys are all rejected as duplicates.
-  `"Sub"` (`Sub`) correctly stays a separate custom claim. golang-jwt accepts the
-  duplicated `sub` / `exp` / `aud` / header members with last-wins (`dup/*`: go=OK
-  sub=admin). Pion and jsonwebtoken reject them, and Pion also rejects duplicates in
-  custom and nested claims, which jsonwebtoken (`serde_json::Value`, last-wins) accepts.
-- **alg**: `none`/`None`/`NONE`/`nOnE`, with an empty or a real signature, missing, number,
-  null, array, `hs256`, `"HS256 "`, `"HS256\u0000"`, `RS256`, and an HS512 token against an
-  HS256 allowlist are all rejected.
-- **crit**: `[]`, `["exp"]`, `["alg"]`, unknown, non-array, `null` and `[1]` are all rejected.
-  golang-jwt ignores `crit` entirely (go=OK).
-- **RFC 8259**: trailing commas, leading zeros, `+1`, `.5`, `1.`, `1e`, hex, NaN/Infinity,
-  single quotes, comments, trailing data, two objects, non-object top level, bad escapes,
-  short `\u`, lone/reversed surrogates, raw control bytes, overlong/CESU/truncated/F4 90+
-  UTF-8 and a BOM are all rejected. Surrogate-pair emoji, raw emoji, DEL and all JSON
-  whitespace are accepted. golang-jwt maps invalid UTF-8 and lone surrogates to U+FFFD
-  and accepts them.
-- **NumericDate edges**: `i64::MAX` is accepted; `i64::MAX+1`, `u64::MAX`, `1e23`-digits,
-  `i64::MIN-1`, string, null, bool and array are rejected without wrapping. `exp: 0` /
-  `exp: -0` are rejected as expired; **golang-jwt `MapClaims` treats `exp: 0` as absent and
-  accepts the token** (`time/exp_zero`, `time/exp_neg_zero`: go=OK).
-- **Signature/structure**: every character of the token substituted (several replacement
-  values per position), the three non-canonical tails of the 43-char HS256 signature
-  (malleability), truncation, extension, `=`, surrounding whitespace/newline, 2 or 4
-  segments and foreign keys are all rejected. golang-jwt accepts the non-canonical
-  signature tails and a trailing `\n` (`sig/noncanonical_tail_*`, `fmt/trailing_newline`:
-  go=OK).
-- **Base64URL**: all 4,096 two-char and 262,144 three-char tails were checked exhaustively.
-  A tail is accepted iff it re-encodes identically (exactly 256 / 65,536 accepted). Every
-  byte value 0..255 was tried in every quad position: the LUT has 256 entries, nothing
-  ≥ 0x80 aliases to a valid digit, and nothing reads out of bounds. Results are
-  byte-identical to `base64` 0.23 `URL_SAFE_NO_PAD`. Go `RawURLEncoding.Strict()` silently
-  skips `\r`/`\n` (3 GO_ONLY_DEVIATION rows).
-- **SHA-256/384/512 and HMAC**: lengths 0..300 plus 383/384/447/448/511/512/1000/1023/1024/
-  4095/4096/4097/65535/65536/1 MiB; HMAC key lengths {0,1,20,31,32,48,63,64,65,111,112,127,
-  128,129,131,200,256,1000} × 17 data lengths. All 270,128 crypto/Base64 vectors are
-  **identical to RustCrypto and to Go** (`total=270128 identical=270125`; the 3 others are
-  the Go CR/LF quirk above).
-- **`constant_time_eq`**: by code review, it returns early only on unequal *length* (public
-  information; `hmac.Equal` and `subtle` do the same). The loop ORs every byte XOR with no
-  data-dependent branch or early exit. A single-bit difference in any position of 64 bytes
-  is detected.
-- **JWK**: non-`oct` kty (case-sensitive), missing/non-string `k`, non-canonical, padded or
-  standard-alphabet `k`, raw and escaped duplicate `k`, mistyped `kid`/`use` and a top-level
-  array are all rejected. Unknown members are ignored (RFC 7517 §4).
-- **Serializer round-trip**: hostile strings (CJK, emoji, `"`, `\`, all C0 controls incl.
-  NUL, U+2028/2029, U+FFFF, U+10FFFF, empty) in `sub`, `aud[]`, a custom key/value and
-  `kid` survive `encode` → `decode` for HS512. Rich Pion-signed tokens (unicode, `aud`
-  array, nested custom objects, a 300-byte key above the SHA-512 block size, header `kid` +
-  extra member) verify under jsonwebtoken and golang-jwt, and their rich tokens verify
-  under Pion (`interop`: 77/82 identical; the 5 differences are F1, F6 and F7).
-- **wasm32**: the same oracle compiled with `--target wasm32` and run under
-  `pion_wasm_rt.mjs` produces byte-identical output to native on all three corpora
-  (270,128 + 184 + 82 lines).
-
-## Performance
-
-### Fairness review of `packages/jwt/bench/`
-
-- Outputs are byte-identical (stdout SHA-256 is checked) and the runs are strictly
-  interleaved. The setup is fair as far as it goes.
-- jsonwebtoken reads the system clock in every `decode` (`get_current_timestamp()`), while
-  Pion and Go get a fixed `now`. This gives a small, conservative handicap **against Rust**.
-- jsonwebtoken deserializes into a typed struct; Pion builds `Claims` plus a `Map` and Go
-  decodes into a typed `BenchClaims` struct. These are comparable.
-- **Blind spot**: the corpus has a single shape, ~250-byte tokens with 7 registered claims.
-  It never exercises large payloads, many custom claims, deep nesting or escapes, so the
-  README numbers say nothing about them. The table below covers them.
-- The README's "hardware SHA-2" explanation is correct, and the `parse` rows (HMAC removed)
-  below confirm that it explains most of the gap.
-
-### Adversarial shapes (`run_audit.sh bench`; median of 5 interleaved rounds, stdout SHA-256 verified)
-
-`bench` = full `decode` (HMAC-SHA256 + Base64URL + JSON + validation). `parse` = Base64URL +
-generic JSON parse of the payload only (Pion `json_parse`, `serde_json::Value`, Go `any`),
-which isolates the parser from the SHA-2 hardware gap.
-
-| Shape | Mode | ops | Pion median ms (ns/op) | Rust median ms (ns/op) | Go median ms (ns/op) | Pion vs Rust | Pion vs Go | Peak RSS P / R / G |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `baseline_small` | verify | 64000 | 226.5 (3539) | 85.2 (1331) | 182.5 (2851) | **0.38x** | 0.81x | 2.1 / 2.5 / 16.9 MiB |
-| `baseline_small` | parse | 64000 | 70.1 (1095) | 43.8 (684) | 100.5 (1570) | **0.62x** | 1.43x | 2.0 / 2.2 / 16.6 MiB |
-| `long_ascii_string_11k` | verify | 3200 | 379.9 (118723) | 67.9 (21214) | 99.9 (31221) | **0.18x** | 0.26x | 2.6 / 2.6 / 21.0 MiB |
-| `long_ascii_string_11k` | parse | 3200 | 100.5 (31402) | 37.9 (11846) | 65.9 (20580) | **0.38x** | 0.66x | 2.5 / 2.5 / 16.0 MiB |
-| `escape_heavy_string` | verify | 3200 | 306.8 (95861) | 94.8 (29628) | 145.6 (45507) | **0.31x** | 0.47x | 2.5 / 2.7 / 17.2 MiB |
-| `escape_heavy_string` | parse | 3200 | 96.2 (30055) | 56.3 (17601) | 121.3 (37906) | **0.59x** | 1.26x | 2.4 / 2.6 / 16.4 MiB |
-| `unicode_raw_3k` | verify | 3200 | 328.4 (102621) | 82.3 (25724) | 115.3 (36039) | **0.25x** | 0.35x | 2.5 / 2.6 / 16.6 MiB |
-| `unicode_raw_3k` | parse | 3200 | 91.7 (28645) | 50.4 (15740) | 96.1 (30031) | **0.55x** | 1.05x | 2.4 / 2.5 / 16.0 MiB |
-| `many_custom_claims_700` | verify | 3200 | 444.1 (138796) | 315.5 (98601) | 437.1 (136578) | **0.71x** | 0.98x | 2.6 / 2.7 / 17.5 MiB |
-| `many_custom_claims_700` | parse | 3200 | 236.0 (73750) | 264.5 (82655) | 425.4 (132949) | **1.12x** | 1.80x | 2.5 / 2.5 / 17.6 MiB |
-| `float_array_700` | verify | 3200 | 530.2 (165675) | 130.3 (40733) | 301.4 (94198) | **0.25x** | 0.57x | 2.6 / 2.8 / 17.4 MiB |
-| `float_array_700` | parse | 3200 | 247.3 (77269) | 83.0 (25946) | 264.6 (82687) | **0.34x** | 1.07x | 2.5 / 2.6 / 17.6 MiB |
-| `deep_nesting_30x150` | verify | 800 | 302.0 (377441) | 192.9 (241163) | 442.8 (553488) | **0.64x** | 1.47x | 2.8 / 3.2 / 17.3 MiB |
-| `deep_nesting_30x150` | parse | 800 | 245.8 (307268) | 177.3 (221623) | 415.0 (518763) | **0.72x** | 1.69x | 2.7 / 3.1 / 17.5 MiB |
-
-`Pion vs X` = X median / Pion median (> 1.00x means Pion is faster). Stdout SHA-256 identical across all three implementations in every row.
-
-Reading the table honestly:
-
-- **Pion loses every verify row to Rust** (0.18x–0.71x). The cause is mostly SHA-2: the
-  difference *verify − parse* (≈ HMAC-SHA256 cost) on `long_ascii_string_11k` is
-  ≈ 87 µs/token for Pion against ≈ 9.4 µs for jsonwebtoken (~15 KB token: ≈ 170 MB/s
-  scalar against ≈ 1.6 GB/s ARMv8 SHA2). Rust's SHA-2 uses the hardware instructions;
-  Pion's is portable scalar code.
-- **Pion also loses parse-only rows to Rust**, except `many_custom_claims_700` (1.12x
-  faster). The parser itself has hot spots: string slices go through
-  `slice_bytes_to_string` (byte loop + `to_string`), giving 0.38x on a long ASCII string.
-  Floats are re-sliced into a `String` and parsed by `parse_double_simple`, giving 0.34x;
-  that function is also the source of F5.
-- Against Go, Pion's JSON parser **wins or ties 6 of 7 parse rows** (1.05x–1.80x;
-  `long_ascii_string_11k` 0.66x is the exception). In full verify it loses wherever large
-  payloads make SHA-2 dominate.
-- Peak RSS: Pion ≈ Rust (2–3 MiB) and ≈ 7x below Go (16–21 MiB) in every row.
-- No input shape produced super-linear behaviour in any implementation (all three scale
-  linearly with payload size; the deep-nesting rows stay within 32 levels).
-
-## Reproduce single items
-
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-pionc test --json -p jwt_redteam_audit packages/jwt/audit/tests          # 15 FAIL = findings, 17 PASS = controls
-pionc test --json -p jwt_redteam_audit --filter p1_empty_hmac_key_must_be_rejected_by_decode packages/jwt/audit/tests
-sh packages/jwt/audit/run_audit.sh build && sh packages/jwt/audit/run_audit.sh probe   # F9 crash table
-sh packages/jwt/audit/run_audit.sh diff && sh packages/jwt/audit/run_audit.sh interop  # three-way verdict tables
-```

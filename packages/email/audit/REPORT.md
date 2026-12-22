@@ -1,5 +1,13 @@
 # `packages/email` red-team audit
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/email/audit/REPORT.md) · Audited revision: `9be68ec`
+
+- Findings by severity: p0: 2, p1: 6, p2: 16. Recorded status: unspecified: 24.
+- Disposition: no later disposition recorded for 24 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `origin/feat/pkg-email` @ `9be68ec` (RFC 5322/6532/2045/2047 email parsing and building, RFC 6376/8463 DKIM, mbox; `v0.1.0`).
 References:
 - Rust `mail-parser 0.9.4` (pinned by `oracle/rust/Cargo.lock`), for headers, addresses, dates, RFC 2047 and MIME.
@@ -7,11 +15,22 @@ References:
 - `github.com/emersion/go-msgauth v0.7.0` (pinned by `oracle/go/go.sum`). It is an independent RFC 6376/8463 DKIM implementation built on Go `crypto/ed25519` and `crypto/rsa`, and it signs and verifies the DKIM fixtures.
 - The RFC 8463 Appendix A test message, verbatim.
 
-Machine: Apple M5 Max (Darwin arm64), `pionc 0.1.0`, node v24.22.2, go1.27.3, cargo 1.100.0.
 
 Reproduce: `sh packages/email/audit/run_audit.sh`. It takes about 10 s and writes all artifacts to a fresh `$AUDIT_OUT` under `/private/tmp`. Nothing is written inside the repository.
 
 Exit status: `0` when every check passes, `1` when any check fails, and `2` on a harness or toolchain error. The expected values are RFC behaviour and live in `cases/*.tsv` and in `src/main.pion`, never in Pion's current output. A fix branch should therefore turn the run green without changing a byte under `audit/`.
+
+## Audit gate result
+
+The audited revision returned the following counts. The 44 failures are checks across the 24 finding IDs listed in the report.
+
+```text
+P0: 2 FAIL
+P1: 10 FAIL
+P2: 32 FAIL
+TOTAL: 128 PASS, 44 FAIL, 5 INFO
+RESULT: FAIL (exit 1)
+```
 
 ## Verdict
 
@@ -148,106 +167,6 @@ Root cause: `parse_dkim_signature` (`src/dkim.pion:397`) only checks that `h=` i
 | 4-mode consistency | 2 | suite stdout SHA-256, and SHA-256 of the DKIM-signed bytes, across the four modes |
 
 ---
-
-## Benchmark fairness (`bench/`, `README.md`)
-
-### W1 (Pion 0.46x of mail-parser)
-
-Fair:
-- Pion and mail-parser parse the same 250 synthetic messages 20 times each.
-- Both run the same FNV-style checksum over the subject, text, HTML and attachment bytes.
-- The stdout SHA-256 values match, and `--locked` is used.
-
-Caveats:
-- The corpus is homogeneous: UTF-8 or ASCII only, every message follows one template, and the inputs are cache-warm.
-- On any non-UTF-8 corpus the checksums would diverge (P1-1), because mail-parser does charset conversion and Pion does not. W1 therefore measures a path on which Pion does less work.
-
-### W2 (Pion 1.76x of Go `net/mail`)
-
-Fair:
-- The input and the checksum (address strings plus Unix timestamps) are the same for both.
-
-Caveats:
-- Pion's addr-spec validation is laxer than Go's (P2-1), so the two do not do identical work.
-- Go's `ParseDate` tries several `time.Parse` layouts in turn, which inflates its cost on this data.
-
-### W3 (Pion 0.15x of Go): not like-for-like
-
-The two sides do not do the same work:
-
-| Step | Pion | Go side |
-| --- | --- | --- |
-| Building the message | builds MIME through `EmailBuilder` | concatenates fixed strings |
-| Signing | parses headers generically, then signs | canonicalizes 4 hard-coded header values |
-| Verifying | re-parses the whole message and re-canonicalizes | takes `b=` out with `strings.Index`, reuses the digest computed while signing, and never re-canonicalizes the headers |
-
-The stdout check only hashes `bh=`, so it does not prove that the two signatures are equivalent.
-
-The cost is dominated by Ed25519. Pion runs portable pure-Pion curve arithmetic; Go uses assembly. The ratio is a crypto comparison more than an email comparison.
-
-A fair W3 would:
-- use go-msgauth `dkim.Sign` and `dkim.Verify` (the oracle in this suite);
-- hash the full signed message into the checksum.
-
-### Process
-
-`BENCHMARKS.md` at the repository root and `index/email.toml` have no `email` entry yet, which AGENTS.md §1.3 and §1.4 require.
-
-### W1 bottleneck analysis (for the fix phase)
-
-Method: native `--release`, the bench corpus parsed 25,000 times, user time measured for each stage.
-
-| Stage | Time | Share |
-| --- | ---: | ---: |
-| `parse_headers` (top level) | 0.03 s | ~16% |
-| Top-level `MultipartReader::read_all` | +0.04 s | ~20% |
-| The rest of `parse_message` | +0.12 s | ~63% |
-| Extractors (`subject`, `text_body`, `html_body`, `attachments`) | 0.02 s | ~10% |
-
-"The rest of `parse_message`" covers the nested `multipart/alternative` split, per-part metadata and decoding.
-
-Hot spots:
-1. **Multipart bodies are scanned and copied once per nesting level.**
-   - Each level builds a new `MultipartReader` with a new two-way searcher over a copied `Bytes` slice of the parent part.
-   - Fix: pass `(offset, len)` views into the original buffer and reuse the searcher.
-2. **Per-part header work is duplicated.**
-   - `Header::new` re-runs `unfold_header` on values that `mime` has already unfolded, allocating a `StringBuilder` per header even when there is nothing to fold (`src/message.pion:191-195`, `src/header.pion:83-118`).
-   - `headers_get` is a linear, case-insensitive scan run 4 times per part.
-   - `msg_ascii_lower_str` allocates for `charset` and `Content-Transfer-Encoding`.
-   - `msg_safe_filename_from_raw` re-formats the header and re-parses `Content-Disposition`.
-   - Fix: borrow raw values, fast-path headers that contain no CR/LF, and pick the 4 MIME headers in one pass.
-3. **Decoding and extraction copy too much.**
-   - `base64::decode_loose_bytes` makes two passes.
-   - Each of `text_body`, `html_body` and `attachments` runs `collect_parts_dfs` again and copies the body (`p.body.to_string()`).
-   - Fix: walk the tree once and cache the leaf list.
-
-Items 1 and 2 account for most of the time that is not spent in the top-level header parse, so they are where to start.
-
----
-
-## Reproduction output (`sh packages/email/audit/run_audit.sh`, this commit, exit 1)
-
-```
-  native_dbg rc=0   0.29s sha256=3d757ea342d17095 lines=247
-  native_rel rc=0   0.30s sha256=3d757ea342d17095 lines=247
-  wasm_dbg   rc=0   0.22s sha256=3d757ea342d17095 lines=247
-  wasm_rel   rc=0   0.22s sha256=3d757ea342d17095 lines=247
-  PASS wasm4_suite_stdout_identical P1 suite stdout byte-identical across native_dbg/native_rel/wasm_dbg/wasm_rel
-  PASS wasm4_signed_bytes_identical P1 DKIM-signed output bytes identical across the 4 modes
-  PASS dkim_interop_pion_to_go P0 go-msgauth verifies all 48 Pion-signed messages (ed25519 + rsa-2048, 4 canon x 6 bodies)
-  INFO go-msgauth on pion_atk_dup_from: PASS
-  INFO go-msgauth on pion_atk_h_without_from: FAIL dkim: From field not signed
-  [addr] matches RFC expectation: pion 25/30, go net/mail 25/30, rust mail-parser 14/30
-  [date] matches RFC expectation: pion 19/19, go net/mail 13/19, rust mail-parser 12/19
-  [rfc2047] matches RFC expectation: pion 10/15, rust mail-parser 14/15
-  [mime] matches RFC expectation: pion 9/16, rust mail-parser 10/16
-  PASS mbox_linear_scaling P1 mbox 50k->500k messages scales linearly (0.015s -> 0.130s, x8.4)
-P0: 2 FAIL
-P1: 10 FAIL
-P2: 32 FAIL
-TOTAL: 128 PASS, 44 FAIL, 5 INFO
-RESULT: FAIL (exit 1)
-```
 
 ## Layout
 

@@ -1,5 +1,13 @@
 # Red-team audit — `packages/wasm` @ `origin/feat/pkg-wasm` `34c0e6e`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/wasm/audit/REPORT.md) · Audited revision: `34c0e6e`
+
+- Findings by severity: p0: 7, p1: 10, p2: 8. Recorded status: unspecified: 25.
+- Disposition: no later disposition recorded for 25 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Auditor: `RT-wasm` · Date: 2026-11-23 · Host: Darwin arm64 (`pionc 0.1.0`, `cargo 1.100.0`, `node v24.22.2`)
 
 References (the "original"): Rust `wasmparser 0.221.3` with `WasmFeatures::WASM2` (strict 2.0 baseline) and
@@ -7,13 +15,7 @@ with crate-default features, `wasmprinter 0.221.3`, `wat 1.221.3`, Node v24 V8 `
 WebAssembly 2.0 specification. Every source file under `packages/wasm/src/**` (decode, validate, encode, wat,
 leb128, types — 6,824 lines) was read in full before the attack vectors were written.
 
-Reproduce everything (nothing is written inside the repository; artifacts go to `/tmp/rt-wasm-*`):
 
-```sh
-sh packages/wasm/audit/run_audit.sh          # unit tests + 3-way diff + 20k fuzz + 4-mode Wasm32 + DoS
-pionc test --json --only-pkg packages/wasm/audit
-sh packages/wasm/bench/run_bench.sh          # W1-W3 (existing harness)
-```
 
 ## Summary
 

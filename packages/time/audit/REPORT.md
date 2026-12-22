@@ -1,20 +1,16 @@
 # 红队审计报告：`packages/time` @ `b423882`（`feat/opt-time`）
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/time/audit/REPORT.md) · Audited revision: `b423882`
+
+- Findings by severity: p0: 2, p1: 4. Recorded status: unspecified: 6.
+- Disposition: no later disposition recorded for 6 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - 审计对象：`AFK-surf/pion-packages` `packages/time`，commit `b423882`（`perf(time): zero-alloc RFC 3339 slice/bytes & packed civil calendar optimizations`）
 - 参照实现：Rust `jiff 0.2.46`（`rust/Cargo.lock` 锁定，rustc 1.100.0，`--release` + LTO）、Go 1.27.3 标准库（`time`、`net/http`、`net/mail`）
-- 环境：Apple M5 Max，macOS（Darwin arm64），`pionc 0.1.0 (arm64_apple, self-hosted)`
 - 审计没有改动 `packages/time/src/**`、原有测试和仓库根目录，新增文件全部在 `packages/time/audit/` 下。
-
-## 一键复现
-
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-sh packages/time/audit/run_audit.sh                 # 全部：断言 + 差分 + 穷举 + 鲁棒性 + 功能鸿沟 + 公平基准 + 分配普查
-SKIP_BENCH=1 sh packages/time/audit/run_audit.sh    # 只跑正确性部分（约 20 s）
-pionc test --json -p time_redteam_audit packages/time/audit   # 只跑 28 条红队断言
-```
-
-构建产物与数据统一写到 `$OUT_DIR`（默认 `/tmp/pion-time-redteam`），worktree 保持干净。
 
 ## 结论摘要
 

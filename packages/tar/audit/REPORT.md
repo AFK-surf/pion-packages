@@ -1,13 +1,15 @@
 # `packages/tar` red-team audit
 
-Target: `origin/feat/pkg-tar` @ `1e62c30` (Pion `tar` 0.1.0). References: Go 1.27.3 `archive/tar`, Rust `tar` 0.4.46.
-Machine: Darwin arm64 (M-series Mac Studio, 64 GB). Every number below comes from:
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/tar/audit/REPORT.md) · Audited revision: `1e62c30`
 
-```sh
-sh packages/tar/audit/run_audit.sh            # full run, ~15 min, needs ~8 GB free RAM for the heavy probes
-sh packages/tar/audit/run_audit.sh --quick    # no multi-GiB probes, smaller fuzz
-SECTIONS="tests diff" sh packages/tar/audit/run_audit.sh   # individual sections
-```
+- Findings by severity: p0: 2, p1: 8, p2: 8. Recorded status: unspecified: 18.
+- Disposition: no later disposition recorded for 18 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
+Target: `origin/feat/pkg-tar` @ `1e62c30` (Pion `tar` 0.1.0). References: Go 1.27.3 `archive/tar`, Rust `tar` 0.4.46.
+
 
 All generated corpora, binaries and logs go to `$AUDIT_OUT` (default `/tmp/pion-tar-audit`); the worktree stays clean.
 

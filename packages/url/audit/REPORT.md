@@ -1,18 +1,20 @@
 # Red-team audit: `packages/url` (Pion) vs Rust `url v2.5.9`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/url/audit/REPORT.md) · Audited revision: `fb85513`
+
+- Findings by severity: p0: 6, p1: 5, p2: 2. Recorded status: unspecified: 13.
+- Disposition: no later disposition recorded for 13 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Target**: `AFK-surf/pion-packages` `feat/pkg-url` @ `fb85513` (`packages/url/src/**`, read-only)
 - **Reference**: Rust `url = "=2.5.9"` + `idna = "=1.1.0"` (pinned, `diff/rust/Cargo.lock`), `--release`, LTO
 - **Tie-breakers**: Node.js v24.22.2 `URL` (Ada 4.0.0) for WHATWG parsing/setters/URLSearchParams;
   Unicode `IdnaTestV2.txt` (shipped with `idna 1.1.0`) for UTS #46
-- **Machine**: Darwin arm64 (Apple Silicon), `pionc 0.1.0`, rustc stable
 - **Everything reproduces with one command** (≈ 2 min; builds and outputs go to `$AUDIT_OUT`,
   default `${TMPDIR:-/tmp}/pion-url-audit`; the worktree is never written to):
 
-```sh
-sh packages/url/audit/run_audit.sh            # full
-QUICK=1 sh packages/url/audit/run_audit.sh    # skip the throughput benchmarks
-cd packages/url && pionc test --json audit    # just the red-team unit tests
-```
 
 ## Verdict
 
@@ -35,46 +37,6 @@ The README's claims (100 % WPT, "UTS #46 non-transitional IDNA", "O(N) 10K `@` f
 
 Controls Pion **survived** (and where it is *more* correct than rust-url) are listed in §7 —
 they are part of the honest picture.
-
----
-
-## 1. Method
-
-| Layer | Tool (in this directory) | What it proves |
-|---|---|---|
-| Unit evidence | `redteam_test.pion` (+ `src/lib.pion` helpers) | 31 tests: **24 `redteam_*` FAIL** (each = one reproducible defect, asserting rust-url's output), **7 `control_*` pass** |
-| 3-way differential | `diff/{pion,rust,node}` drivers + `diff/gen_cases.py` + `diff/compare.py` | 110,754 cases (IdnaTestV2, real IDNs, all WPT inputs, grammar+mutation fuzz, fast-path fuzz, 7,416 setter chains, percent-decoding, 3,025 URLSearchParams scripts, 60,000 random crash-hunt cases). Every Pion≠Rust case is triaged with Node/Ada |
-| UTS #46 oracle | `diff/idna_conformance.py` | WHATWG `domainToASCII` vs IdnaTestV2 expectations (WHATWG flags applied) |
-| Property | `diff/roundtrip.py` | `parse(u.href()) == u` over 19,857 parses/joins |
-| DoS | `perf/dos_scaling.py` | median-of-3 wall time at n and 4n, growth exponent, ratio vs rust |
-| Throughput | `perf/run_adversarial_bench.sh` (`scripts/bench_compare.py`, SHA-256 gated) | 8 adversarial corpora + matching no-op corpora to subtract driver overhead |
-
-Triage labels (`compare.py`): **PION_BUG** = Rust == Node ≠ Pion; **RUST_DEVIATION** = Pion == Node ≠ Rust
-(Pion is right); **STATUS** = same resulting URL, only the setter's Ok/Err differs; **NATIVE_API** =
-rust-url-only API (no WHATWG oracle); **THREE_WAY** = all differ. For IDNA the Node tie-breaker is
-*not* authoritative (Ada 4.0.0 does not enforce CheckBidi: it accepts `àא` that IdnaTestV2 marks
-B1–B6), so IDNA verdicts come from `idna_conformance.py`, where rust-url scores 99.86 %.
-
-### Differential results (`run_audit.sh` §2)
-
-| suite | cases | Pion≠Rust | PION_BUG | RUST_DEVIATION | other |
-|---|---:|---:|---:|---:|---|
-| `idna` (IdnaTestV2 sources × A/U/P) | 19,161 | 16,220 | 9,828 | 4,272¹ | 2,120 THREE_WAY |
-| `idnareal` (121 real-world IDNs) | 484 | 152 | 140 | 6 | 6 THREE_WAY |
-| `fastpath` (dot-segment look-alikes) | 8,000 | 296 | **295** | 1 | — |
-| `fuzz` (grammar + mutation) | 10,988 | 316 | **77** | **238** | 1 THREE_WAY |
-| `setters` (7,416 single/chained) | 7,416 | 1,180 | 0 | 14 | 272 STATUS, 894 NATIVE_API |
-| `wpt` (all urltestdata/setters inputs) | 1,143 | 83 | 0 | **66** | 17 STATUS |
-| `query` (URLSearchParams scripts) | 3,025 | 1 | 0 | 1 | — |
-| `pct` (malformed UTF-8 decode) | 537 | 0 | 0 | 0 | — |
-| `random` (crash hunt, every op/setter) | 60,000 | 2,094 | 961⁴ | 187 | 919 NATIVE_API, 26 STATUS, 1 THREE_WAY |
-
-¹ Node/Ada also skips CheckBidi; IdnaTestV2 sides with rust-url on these (see F-4).
-⁴ All 961 fall into F-1/F-2/F-3/F-4 (every PION_BUG without non-ASCII input or `.%2e` is an F-2 join).
-
-**No crash, hang or panic in Pion** across all 110,754 cases. rust-url 2.5.9 itself panics on
-`Url::parse("foo://@h/")` → `set_port(Some(80))` → `set_host(Some(""))` (`byte range starts at 7
-but ends at 5`, `url-2.5.9/src/lib.rs:2880`; the driver records it as `RUST-PANIC`).
 
 ---
 
@@ -283,43 +245,3 @@ equal to another opaque origin; Pion's `Origin::Opaque` carries no identity and 
 `AsciiSet` (Pion exposes a closed `EncodeSet` enum), `form_urlencoded::byte_serialize` /
 `Serializer`, `ParseError` variants with Display parity (Pion's `ParseError::eq` compares only
 the message string).
-
-## 7. Controls — attacks Pion survived
-
-- **No crash / hang / panic** in 110,754 differential cases incl. 60,000 random ones over every op
-  and setter (rust-url 2.5.9 panics on one setter chain, §1).
-- `percent_decode_str`: 537 malformed-UTF-8 cases (overlong, surrogates `ED A0 80`, truncated,
-  > U+10FFFF) — **0 mismatches**, WHATWG U+FFFD replacement exact (`control_percent_decode_invalid_utf8`).
-- URLSearchParams: 3,025 random mutate/sort scripts incl. astral vs BMP keys — **0 PION_BUG**; UTF-16
-  ordering correct on both sort branches (`control_queryparams_utf16_sort_large`).
-- WHATWG quirks setters: **0 PION_BUG** over 7,416 cases.
-- IPv4 (all radices, overflow, trailing dot) and IPv6 (compression, embedded IPv4, RFC 5952) — no
-  PION_BUG in fuzz (`control_ipv4_ipv6_edge`).
-- C0 / TAB / LF / CR / DEL inputs (in the fuzz and random alphabets): no PION_BUG outside F-1..F-4,
-  tab/newline stripping and C0 percent-encoding match rust-url.
-- Linear and within 1.5x of rust: 80 K `../`, `%2e%2e/`, `a/../`, 80 K labels, 300 KB encoded paths.
-- **Pion is more spec-correct than rust-url** in 66/1,143 WPT cases (exactly rust-url's own
-  `expected_failures.txt`: `non-special:opaque  ?hi`, `file:\\\\//`, `file:///w|/m`, …) and in 238
-  fuzz cases (`control_spec_cases_where_rust_url_deviates`).
-
-## 8. Files
-
-```
-audit/
-  REPORT.md                 this report
-  run_audit.sh              one-shot reproduction (sections 0-6)
-  pion.toml, src/lib.pion   audit package (helpers only; depends on ../ by path)
-  redteam_test.pion         24 failing redteam_* + 7 passing control_* tests
-  data/                     IdnaTestV2.txt (Unicode, via idna 1.1.0), urltestdata.json and
-                            setters_tests.json (WPT, via url 2.5.9) — verbatim copies
-  diff/pion/                Pion differential driver (hex/TAB line protocol)
-  diff/rust/                Rust driver, url =2.5.9 / idna =1.1.0, Cargo.lock committed
-  diff/node/driver.mjs      Node.js URL (Ada) tie-breaker driver
-  diff/gen_cases.py         deterministic corpus generator (seeded; 10 suites)
-  diff/compare.py           3-way differential + triage
-  diff/idna_conformance.py  IdnaTestV2 scoring under WHATWG flags
-  diff/roundtrip.py         serialization idempotency property
-  perf/dos_scaling.py       n vs 4n adversarial scaling
-  perf/gen_adversarial.py   adversarial throughput corpora (+ no-op twins)
-  perf/run_adversarial_bench.sh  bench_compare.py runner + net-of-overhead table
-```

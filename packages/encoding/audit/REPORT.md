@@ -1,12 +1,19 @@
 # Red-team audit: `packages/encoding` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/encoding/audit/REPORT.md) · Audited revision: `8beb28157aac663bd88a9de5419ebd6c9c5b8c69`
+
+- Findings by severity: p1: 2, p2: 5. Recorded status: unspecified: 7.
+- Disposition: no later disposition recorded for 7 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Target**: `origin/feat/pkg-encoding` @ `8beb28157aac663bd88a9de5419ebd6c9c5b8c69`. Audited: `packages/encoding/src/{types,labels,decoder,buf,utf,single_byte,cjk,tables,encoding_test}.pion`, `bench/`, `wasm_smoke/`, `README.md`.
 - **Deliverable**: `packages/encoding/audit/` only (branch `audit/pkg-encoding`). No file outside `audit/` was changed.
 - **Reproduce**: `sh packages/encoding/audit/run_audit.sh` (about 95 s warm, no network once the cargo registry holds `encoding_rs 0.8.44`). Sections: `build cases unit diff dos portability smoke bench harness docs`.
 - **Exit status**: `1` while any P0 condition reproduces, `0` otherwise. Open P1/P2 findings are printed as `OPEN` and fail the run only with `STRICT=1`.
   - P0 conditions: a crash, trap or hang on any input; any divergence from `encoding_rs` that is not an open finding; any native/wasm32 or debug/release divergence; a failing `control_*` case; a P0 DoS budget breach; a `wasm_smoke` hash that differs from `README.md`; bench output that is not byte-identical; or a gate that misses an injected bug (`harness`).
   - The fixes for P1/P2 must make the `redteam_*` cases and the `dos` / `portability` / `docs` gates pass **without editing `audit/`**.
-- **Toolchain**: pionc 0.1.0 (arm64_apple, self-hosted), node v24.22.2 (`pion_wasm_rt.mjs`), cargo 1.100.0 + `encoding_rs` 0.8.44 (locked `Cargo.lock`, default features), python3 stdlib, macOS arm64.
 
 ## Verdict
 

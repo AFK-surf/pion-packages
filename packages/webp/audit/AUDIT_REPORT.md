@@ -1,5 +1,13 @@
 # Red-team audit: `packages/webp` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/webp/audit/AUDIT_REPORT.md) · Audited revision: `97d38ff`
+
+- Findings by severity: p0: 1, p2: 5. Recorded status: unspecified: 6.
+- Disposition: no later disposition recorded for 6 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Target**: `origin/feat/pkg-webp` @ `97d38ff`, `packages/webp/src/{types,riff,decoder,vp8l,vp8l_huffman,vp8,vp8_bool,vp8_pred,vp8_filter,vp8_tables}.pion`, plus `bench/` and `wasm_smoke/`.
 - **Deliverable**: `packages/webp/audit/` only (branch `audit/pkg-webp`). Nothing outside `audit/` was changed.
 - **Reproduce**: `sh packages/webp/audit/run_audit.sh` (about 30 s warm; sections: `build cases unit vectors diff fuzz dos wasm_dos portability bench`). It exits non-zero while any finding below is present. Fixes must make it pass **without editing `audit/`**.

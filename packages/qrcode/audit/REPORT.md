@@ -1,5 +1,13 @@
 # RT-qrcode red-team audit of `packages/qrcode`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/qrcode/audit/REPORT.md) · Audited revision: `e05329a`
+
+- Findings by severity: p1: 2, p2: 8. Recorded status: unspecified: 10.
+- Disposition: no later disposition recorded for 10 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Baseline: `origin/feat/pkg-qrcode` @ `e05329a` (toolchain `AFK-surf/pion@79d1fbd`).
 Only `packages/qrcode/audit/**` is added; the package itself is unchanged
 (`sh scripts/verify.sh packages/qrcode` stays 15/15).

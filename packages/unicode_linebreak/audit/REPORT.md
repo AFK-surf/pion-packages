@@ -1,122 +1,15 @@
 # Red-team audit: `packages/unicode_linebreak` v0.1.0 (RT-unicode-linebreak)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/unicode_linebreak/audit/REPORT.md) · Audited revision: `c79ed32e76553ba53b6e58b08904c01ff4207613`
+
+- Findings by severity: info: 5, p1: 1, p2: 5. Recorded status: fixed: 5, informational: 5, unspecified: 1.
+- Disposition: no later disposition recorded for 1 findings at the audited revision (see body)
+- Recorded review rounds: 2 (signed off at `b84c35e83a4daa84cc708b540880775c0a26fae3`)
+<!-- docs:end:audit_reports -->
+
 > **SIGNED OFF** at `b84c35e83a4daa84cc708b540880775c0a26fae3` (next section). Re-audit 1 of `585254aa` and the
 > first audit of `c79ed32` follow.
-
-## SIGN-OFF — `packages/unicode_linebreak` v0.1.0 at `origin/feat/pkg-unicode-linebreak` @ `b84c35e83a4daa84cc708b540880775c0a26fae3`
-
-**Signed off by RT-unicode-linebreak (independent red-team audit), 2026-11-24.** The 1 P1 and 4 P2 findings of the
-first audit are closed and verified; no new defect found. `STRICT=1 sh packages/unicode_linebreak/audit/run_audit.sh`
-exits 0 (0 P0, 0 OPEN) and `sh scripts/verify.sh packages/unicode_linebreak` passes in a git checkout with a
-clean worktree, both on Linux x86_64. The audit branch is a fast-forward of `b84c35e8` that only adds
-`packages/unicode_linebreak/audit/**`.
-
-Re-audit 2 reviewed `585254aa..b84c35e8` (README.md, src/linebreak.pion, src/linebreak_test.pion):
-
-- **P1-1 closed.** `is_reset_anchor` now accepts every resolved class except the 12 whose post-state depends on
-  left context (CM, ZWJ, SP, QU, HY, BA incl. U+2010, VI, SY, IS, CL, CP, RI); checked against the state-update
-  code (U+25CC and ExtPict&Cn anchors are exact because the sot initialisation sets those flags).
-  `find_backward_anchor` treats every non-continuation byte as a decoder boundary and resolves continuation runs
-  by maximal subpart (a run of 4 continuation bytes, or one its lead does not consume, is a standalone U+FFFD = AL
-  anchor). Iterating `next_break_opportunity` is now linear on every script measured (final run, 4n/n native /
-  wasm32, gate < 8): d25 Latin 3.8x / 2.2x, d26 Korean 4.2x / 1.8x, d27 Hebrew 4.2x / 2.0x, d28 `"\xff "`
-  4.1x / 1.4x, d29 small kana 4.2x / 3.4x, d30 CJK 4.0x / 1.7x, d31 mixed news text 4.2x / 1.4x (64-224 KB at 4n,
-  5-14 ms). (These bombs were enlarged 4x for the final run: at < 1 ms per run, wasm32 JIT tiering made one d31
-  measurement read 14.9x; at the new size it is 1.4-2.6x.)
-  For text made only of the 12 non-anchor classes the per-call cost is O(distance to the nearest anchor), as
-  README.md now documents (d32-d35 `"- "`, RI SP, VI SP, U+2010 SP stay quadratic through
-  `next_break_opportunity` and are reported as *documented*), and the new **`LineBreakIter`**
-  (`line_break_iter(s)` / `next()`) is the O(n) way: d36-d41 (`"- "`, RI SP, VI SP, U+2010 SP, Korean, a + CM x
-  250k, up to 2.5 MB) 3.0-8.0x (all < 8), 30-123 ms at 4n.
-- **`LineBreakIter` == `line_breaks`** on all 72,217 inputs (official vectors, named incl. 32 anchor seams, pairs,
-  fastpath, fuzz, long), native and wasm32, and stays exhausted (3 extra `next()` calls return `None`).
-  `next_break_opportunity` == `line_breaks` at every byte offset plus 8 hostile offsets: 1,380,777 calls on 55,893
-  inputs, 0 inconsistencies.
-- **Everything from the first audit still holds:** all 1,114,112 code points match the independent loader (0
-  mismatches incl. the 6 flag bits); 16,672/16,672 official vectors with Mandatory / Allowed kinds; model and Rust
-  `icu_segmenter 2.4.0` 0 unexplained divergences on every corpus (Pion == model on 72,217/72,217); 4 modes
-  byte-identical; 24 linear `line_breaks` / limits / single-call bombs up to 3 MB; `gen_tables.py --check` OK; no internal
-  names, no `__pycache__`, clean `git status --ignored`.
-- **README claims reproduced:** unit tests 21/21; `Send`: LineBreakClass, BreakKind, BreakOpportunity,
-  LineBreakError, LineBreakLimits, String; `!Send` (`E_NOT_SEND`): `Array[BreakOpportunity]`, `LineBreakIter`;
-  `wasm_smoke` stdout and SHA-256 `5b5e94c5…8b70` in 4 modes, wasm32 81,346 B; benchmark differential 123/123,
-  both stdout SHA-256 equal README, speed 0.14x / 0.27x of Rust on a loaded machine (README 0.16x / 0.14x; earlier run 0.17x / 0.17x).
-- **Mutation proof:** 32/32 injected bugs caught, incl. the regressions of every fix (LB21a EA exclusion, LB10
-  flags, SP / RI / QU accepted as anchors, anchor search past the target, a 4-byte sequence's continuation taken
-  as standalone) and 5 mutants of the `LineBreakIter` copy of the engine (LB21a, LB10, LB30a, eot kind, sot
-  LB15a). `np <= saved` -> `np < saved` was tried and dropped: it only moves the anchor back to an earlier valid
-  boundary, an equivalent mutant.
-- **Remaining INFO (not blocking):** INFO-1 root `THIRD_PARTY_NOTICES.md` (release integration); INFO-2 single
-  Red-stage commit; INFO-4 Pion is about 6x slower than ICU; INFO-5 U+FFFD runs; the engine now exists twice
-  (`run_linebreak`, `LineBreakIter::next`), so every future rule change has to be made in both: this gate's
-  `LineBreakIter` equivalence sweep and mutants 29-33 cover that.
-
-## Re-audit 1 (`origin/feat/pkg-unicode-linebreak` @ `585254aa04e8bdabdba7918fb565f618edf30f58`) — not signed off (superseded)
-
-The audit branch is rebased onto `585254aa` (fast-forward, `audit/**` only). Re-run on Linux x86_64:
-
-- **Closed:** P2-1 (all 1,114,112 code points now match the independent loader, 0 mismatches; U+1F80C.. are XX),
-  P2-2 (`redteam_p2_2` passes; LB21a now `cur == cls_BA && !cur_ea`), P2-3 (`redteam_p2_3` passes; LB10 clears
-  every flag of a remaining CM / ZWJ, also at sot), P2-4 (`gen_tables.py --check` OK, output byte-identical to
-  the committed 42,100 B file). README now says 19/19 unit tests (measured 19/19), wasm32 81,146 B (measured)
-  and lists the ICU 2.4.0 deviations this audit measured (INFO-3 closed).
-- **Still conforming everywhere:** 16,672/16,672 official vectors with kinds; model and ICU: 0 unexplained over
-  72,217 inputs incl. the new 1,000-input `long` corpus (40-200 code points, ill-formed bytes) and 32 new
-  backward-anchor seams (ZWJ before the anchor, truncated / ill-formed / `EF`-prefixed bytes, 4+ continuation
-  bytes, CR LF across the anchor, AL / ID / NU anchors with CM, fullwidth EA=W digits, U+25CC, ExtPict&Cn, U+FFFD,
-  OP SP*, Pi SP*, RI parity, NU chains, PR OP, HL HY, HY AL, B2, CL NS, EB EM, AK VI, Korean, BK / NL / LF CM);
-  `next_break_opportunity` == `line_breaks` at every byte offset of every input (0 inconsistencies):
-  the anchor search is *correct*.
-- **P1-1 partly fixed:** `find_backward_anchor` only accepts AL / ID / NU / BK / CR / LF / NL, walks back to byte 0
-  when there is none, and gives up (byte 0) at any ill-formed byte or > 3 continuation bytes. Iterating
-  `next_break_opportunity` is now linear for Latin and CJK text but still quadratic for whole scripts
-  (median of 3 self-timed runs, native `--release`, 4n bytes):
-
-  | bomb | n -> 4n | 4n time |
-  | --- | --- | ---: |
-  | d25 `"a "` | 3.9x (fixed) | 2.6 ms |
-  | d30 `"一"` | 2.9x (fixed) | 5.6 ms |
-  | d26 Korean `"가각 "` (H2 / H3) | 22.1x | **33.5 s** (56 KB) |
-  | d27 Hebrew `"אב "` (HL) | 15.2x | **14.3 s** (40 KB) |
-  | d29 small kana `"ぁ "` (CJ -> NS) | 16.3x | **6.7 s** (32 KB) |
-  | d28 ill-formed `"\xff "` | 14.5x | **6.4 s** (16 KB) |
-  | d32 `"- "` (HY SP) | 13.6x | **5.6 s** (16 KB) |
-  | d31 mixed news text x 160 | 17.0x | 0.30 s (13 KB) |
-
-  `line_breaks` on the same inputs takes 0.3-9 ms.
-- **Fix direction (handed to the package author):** after processing c, the state machine's state depends on the
-  context before c only for CM / ZWJ (LB9), SP (keeps the `after_*` flags), QU (`qu_after_non_ea`, LB15a), HY / BA
-  incl. U+2010 (LB20a / LB21a), VI (LB28a), SY / IS / CL / CP (`nu_state`) and RI (parity); every other class is an
-  exact reset anchor. Non-continuation bytes are always decoder boundaries, so ill-formed input needs no fallback
-  to byte 0. Text made only of the 12 non-anchor classes (`"- "`, RI SP, VI SP, U+2010 SP: bombs d32-d35) needs a
-  resumable iterator, or the per-call cost has to be documented.
-- **Gate changes in this re-audit:** inject mutant 18 retargeted to the new LB21a line, 5 new regression mutants
-  (LB21a EA exclusion, LB10 EA, SP / RI accepted as anchors, anchor search past the target) and red-team cases
-  that pass on the audited build are part of the gate: 25/25 caught. 11 new iteration bombs (d26-d35, 3 rounds
-  each, no re-measure when 5x over the absolute budget). DoS gate: 4n/n < 8.
-
-- **Audited commit:** `origin/feat/pkg-unicode-linebreak` @ `c79ed32e76553ba53b6e58b08904c01ff4207613`
-- **Scope:** Unicode 16.0.0 UAX #14 (revision 53) rules LB1-LB31 incl. Mandatory / Allowed kinds, the
-  generated `Line_Break` / East_Asian_Width / General_Category / Extended_Pictographic tables over all
-  1,114,112 code points, `tools/gen_tables.py`, UTF-8 handling, `next_break_opportunity`,
-  `line_breaks_with_limits` / `LineBreakLimits`, the inlined ASCII `AL x AL` fast path, DoS behaviour,
-  `Send` claims, determinism across native / wasm32 x debug / release, `wasm_smoke`, benchmarks and every
-  number in `README.md`.
-- **Method:** an independent red-team package (`audit/`, public API only) plus a white-box dump of the shipped
-  tables; an independent UCD loader (`diff/ucd.py`) cross-checked against Unicode's own `extracted/Derived*.txt`
-  files on every code point; an independent UAX #14 16.0.0 model written rule by rule from tr14-53
-  (`diff/model.py`, stdlib only, unit-list design unlike the package's streaming state machine, 16,672/16,672 on
-  the official vectors); Rust `icu_segmenter =2.4.0` (`diff/rust`, `--locked`); 71,185 inputs (official vectors,
-  hand-written adversarial cases, all ordered pairs of the 68 property combinations, an exhaustive ASCII
-  fast-path corpus, 20,000 seeded fuzz strings with ill-formed UTF-8, ICU probes); 25 DoS bombs at n and 4n,
-  self-timed in process; 20 injected bugs.
-- **Re-run:** `sh packages/unicode_linebreak/audit/run_audit.sh` (~3.5 min on an 8-core Linux x86_64 box; heavy:
-  run it on a build machine). Exit status 1 only for P0 conditions; with `STRICT=1` every open finding below
-  also fails the run. Every README number is parsed from `README.md` at run time (`diff/readme.py`); the
-  red-team cases use only the public API and accept any correct fix, so the gate runs unmodified on a fix branch.
-  All Python runs as `python3 -I -B` (no `__pycache__`), all artifacts go to `$AUDIT_OUT` (default
-  `/tmp/pion-unicode-linebreak-audit`), and the run ends by checking that `git status --porcelain --ignored`
-  shows nothing under `packages/unicode_linebreak` except the new `audit/`.
 
 ## First audit (`c79ed32`) — summary
 

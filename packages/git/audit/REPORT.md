@@ -1,5 +1,13 @@
 # RT-git: adversarial audit of `packages/git` @ `4eab80e`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/git/audit/REPORT.md) · Audited revision: `4eab80e`
+
+- Findings by severity: p0: 2, p1: 11, p2: 16. Recorded status: unspecified: 29.
+- Disposition: no later disposition recorded for 29 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Auditor: independent red team `RT-git`. Target: `origin/feat/pkg-git` (`4eab80e`). The audit only adds files under `packages/git/audit/**`; `src/`, `*_test.pion`, `bench/` and `README.md` are unchanged.
 References: real `git 2.54.0` (Apple Git-157) and Rust `gix` (`gix-object 0.46.1`, `gix-pack 0.56.0`, `gix-index 0.37.0`, `gix-packetline 0.18.4`, `gix-validate 0.9.4`). Toolchain: `pionc 0.1.0` (`AFK-surf/pion@79d1fbd`), Darwin arm64.
 
@@ -172,24 +180,6 @@ The gix oracle uses `cache::Never`, so its 25 s at OFS depth 5000 is an oracle a
 Total records replayed per mode: 2038
 
 Every vector (including the DoS packs: depth-5000 chains, 4 × 64 MiB zlib bombs, 4 × 63 MiB delta amplification) yields byte-identical result lines in all four modes. **0 diff**. The only traps are the two P0 vectors, and they trap identically in every mode (native `SIGABRT`; wasm `pion panic: index out of bounds: idx=2147483647, len=1024` / `negative bytes length`).
-
-## 6. Benchmark fairness (`bench/`)
-
-Upstream numbers reproduce. Fairness checks:
-
-| Workload | Pion median ms | gix median ms | Pion/gix | Pion RSS | gix RSS | Note |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| W1 upstream (32 KB synthetic pack ×5) | 41.1 | 22.9 | 0.56× | 4.30 MiB | 4.48 MiB | reproduces README (0.58×) |
-| W2 upstream | 70.5 | 22.0 | 0.31× | 5.67 MiB | 4.02 MiB | reproduces README (0.30×) |
-| W3 upstream | 17.2 | 7.1 | 0.41× | 5.23 MiB | 3.38 MiB | README 0.46× |
-| W1 on real pion-packages pack (6.1 MB) | 234.0 | 164.1 | 0.70× | 49.3 MiB | 24.2 MiB | SHA-256 verified |
-| W1 on real 33 MB monorepo pack | 3168.2 | 1618.9 | 0.51× | **802.7 MiB** | 152.0 MiB | SHA-256 verified |
-| W2 trees: `Tree::encode` vs zero-alloc comparator (Pion vs Pion) | 64.7 | 32.7 (noalloc) | **1.98×** speed-up | 5.36 MiB | 5.34 MiB | byte-identical output, SHA-256 verified |
-
-1. **W1 input is not representative.** It is a 32 KB synthetic pack × 5 iterations. On real packs Pion is 0.70× (6 MB) and 0.51× (33 MB), with 2.0× / 5.3× gix's peak RSS (P1-10). README reports 4.33 vs 4.48 MiB RSS, which hides the eager-materialisation cost.
-2. **W1 handicaps gix.** `rust/src/main.rs` iterates `pack.streaming_iter()` (`Mode::Verify`, `KeepAndCrc32`: inflates every entry into a sink) and then `decode_entry` inflates it again. gix therefore inflates twice and Pion once, which biases W1 *toward* Pion. A fair harness drops the streaming pass, or uses `index::File::write_data_iter_to_stream` / `traverse` once.
-3. **W2 comparator allocates.** `tree_entry_compare` calls `name.to_bytes()` on both sides of every comparison inside the merge sort. An audit-local zero-alloc comparator with byte-identical output (`bench_fair`, SHA-256 verified) runs **1.95–1.98× faster** on the same W2 tree bundle. W2's 0.30× is therefore partly self-inflicted. Also: parse could detect already-sorted input and skip the sort.
-4. **O(D²) concern.** The worry was that `PackReader::resolve_object` re-inflates bases with no cache. It does not: `open()` resolves each object exactly once (memoised), so there is no O(D²) with depth. The cost is paid in memory (P1-10) instead. The remaining super-linear path is the REF_DELTA fixed-point loop (§2 report-only).
 
 ## 7. Files
 

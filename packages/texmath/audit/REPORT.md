@@ -1,31 +1,16 @@
 # Red-team audit: Pion `texmath` vs real KaTeX
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/texmath/audit/REPORT.md) · Audited revision: `7a40e8f`
+
+- Findings by severity: p0: 5, p1: 4, p2: 4. Recorded status: unspecified: 13.
+- Disposition: no later disposition recorded for 13 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Target**: `AFK-surf/pion-packages` `origin/main` `7a40e8f`, `packages/texmath` (`src/**` and the existing tests are unchanged).
 - **Reference**: npm `katex@latest` = **0.19.1** (the same version the README names), Node v24.22.2.
-- **Host**: Apple M5 Max (Darwin arm64), `pionc 0.1.0 (arm64_apple, self-hosted)`.
 - **Scope**: everything below comes from running both implementations on the same input. No claim rests on reading code alone. Where code is quoted, it only explains a behaviour that was already measured.
-
-## How to reproduce
-
-```sh
-export PATH="$HOME/.pion/bin:$PATH"
-sh packages/texmath/audit/run_audit.sh            # everything; installs katex@latest into a temp dir; exit 1 = defects found
-AUDIT_OUT=/tmp/texmath-audit sh packages/texmath/audit/run_audit.sh   # keep raw outputs (per-case diffs, stderr)
-pionc test packages/texmath/audit                 # evidence tests only (texmath's own 180 tests run too; filter with -p texmath_redteam)
-KATEX_PATH=/path/to/node_modules/katex sh packages/texmath/audit/repro.sh '\overrightarrow{AB}'       # one formula, both engines
-KATEX_PATH=/path/to/node_modules/katex sh packages/texmath/audit/repro.sh '\hat{x}' I layout          # one formula, box height/depth
-```
-
-| File | Purpose |
-| --- | --- |
-| `pion.toml`, `tests/pion.toml`, `tests/redteam_test.pion` | Evidence suite: 168 tests. Each one asserts what real KaTeX does, so **a failing test is a defect.** |
-| `redteam_prelude.pion.in`, `redteam_cases.tsv`, `cases_layout.txt`, `gen_tests.mjs` | Source of the suite. `KATEX_PATH=… node gen_tests.mjs && pionc fmt tests` regenerates `tests/redteam_test.pion`, using real KaTeX output as the expected values. |
-| `diff_driver/` | Pion CLI: one formula per line, `OK <mathml>` / `ERR <msg>`, or `OK <height> <depth>` with `layout`. |
-| `katex_diff.mjs`, `katex_layout.mjs` | The same output from real KaTeX (`renderToString(…, {output:"mathml"})` and `__renderToHTMLTree` box height/depth). |
-| `diff_compare.py` | Classifies each line: identical / `PION_REJECTS_VALID` / `PION_ACCEPTS_INVALID` / `MATHML_DIFFERS` / error text differs. |
-| `cases_targeted.txt` | 285 targeted attack inputs, covering every attack surface in the brief. |
-| `corpus_katex_screenshotter.txt` | KaTeX v0.19.1's own `test/screenshotter/ss_data.yaml` (MIT): all 127 entries that need no custom `macros` option, newlines folded. |
-| `dos_probe.py` | Runs each pathological input in its own process group under both engines, records peak RSS, and kills the run at a timeout or RSS cap. |
 
 ## Headline numbers (from one `run_audit.sh` run)
 

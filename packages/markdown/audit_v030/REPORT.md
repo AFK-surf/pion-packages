@@ -1,5 +1,13 @@
 # 红队审计：`packages/markdown` v0.3.0（`5e9cca5`）——`Document` AST 与 `plain_text`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/markdown/audit_v030/REPORT.md) · Audited revision: `5e9cca5`
+
+- Findings by severity: p0: 1, p1: 3, p2: 6. Recorded status: unspecified: 10.
+- Disposition: no later disposition recorded for 10 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 审计对象：`origin/feat/markdown-v030` @ `5e9cca5`，新增的 `src/ast.pion`（树状 `Document` AST）与
 `src/plain_text.pion`（可配置纯文本提取）。工具链 `pionc 0.1.0`（`AFK-surf/pion@66d2b4b`），Darwin arm64。
 本目录只新增文件，`src/`、`*_test.pion`、`pion.toml`、`README.md`、`audit/` 0 字节改动。
@@ -20,23 +28,6 @@
 构建模式下都不爆栈。`max_chars` 在 241,608 份输出上全是合法 UTF-8，从不切开码点，截断结果总是完整结果的前缀。
 问题集中在两处：HTML 剥离器 `pt_write_html_stripped`（P1-1、P1-2、P2-1..3），以及 Text 合并时的字符串拼接
 （P1-3）。
-
-## 复现
-
-```sh
-sh packages/markdown/audit_v030/run_audit.sh           # 全量，约 30 s；有未修缺陷时 exit 1
-QUICK=1 sh packages/markdown/audit_v030/run_audit.sh   # 模糊用例缩到 3000
-```
-
-| 步骤 | 内容 | 门禁 |
-| --- | --- | --- |
-| 2 | `tests/redteam_v030_test.pion`：26 个测试（7 p1、7 p2、1 gap、1 pre、10 ok） | 所有 `p*_` 与 `ok_` 通过 |
-| 3 | `scripts/ast_diff.py`：AST → 事件回降（`harness lower_blocks`）后与原事件流各自渲染，逐字节比较，含 front matter | 0 处 AST 侧不一致 |
-| 4 | `scripts/pt_check.py`：6 组选项 × 40k 用例，检查 UTF-8 合法、码点数 ≤ `max_chars`、截断是前缀、折叠模式没有首空格/换行/双空格 | 0 违例 |
-| 5 | `scripts/dos_scale.py`：N 与 4N 下 AST 路径对比扁平 `parse()` | 4N 时 AST ≤ 10× 事件路径（或 < 0.25 s） |
-| 6 | `scripts/four_mode.py`：`native_dbg`/`native_rel`/`wasm_dbg`/`wasm_rel` 跑 19 个探针 | 4 模退出码全为 0，stdout SHA-256 一致 |
-
-期望写的是修复后必须满足的性质，不是某一份具体输出，所以修复分支不改 `audit_v030/` 一个字节也能重跑到 `exit 0`。
 
 ## P1
 

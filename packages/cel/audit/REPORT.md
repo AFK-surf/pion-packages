@@ -1,5 +1,13 @@
 # Red-team audit: `packages/cel` vs Go `google/cel-go v0.24.1`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/cel/audit/REPORT.md) · Audited revision: `a34957e`
+
+- Findings by severity: p0: 3, p1: 11, p2: 9. Recorded status: unspecified: 23.
+- Disposition: no later disposition recorded for 23 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `origin/feat/pkg-cel` @ `a34957e` (`packages/cel/src/**`, 4,448 lines read in full).
 Reference: Go `github.com/google/cel-go v0.24.1` with a default `cel.NewEnv()` (same pin as
 `bench/go_bench`), `cel-spec` where cel-go is silent. Toolchain: `pionc 0.1.0`, `go1.27.3`,
@@ -8,11 +16,6 @@ Darwin arm64 (M-series, shared machine, load average 29–51 during the runs).
 Everything here is reproducible with one command (artifacts go to `/private/tmp/rt-cel-audit`,
 the git worktree stays clean):
 
-```sh
-sh packages/cel/audit/run_audit.sh          # full run
-sh packages/cel/audit/run_audit.sh --quick  # smaller fuzz / DoS subset
-pionc test --json -p cel_audit packages/cel/audit   # just the red/control tests
-```
 
 | Layout | Purpose |
 | --- | --- |

@@ -1,15 +1,18 @@
 # Red-team audit: `packages/ssh` @ `81a2816` (`feat/pkg-ssh`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/ssh/audit/REPORT.md) · Audited revision: `81a2816`
+
+- Findings by severity: p0: 2, p1: 6, p2: 9. Recorded status: unspecified: 17.
+- Disposition: no later disposition recorded for 17 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Auditor: RT-ssh. Scope: all of `packages/ssh/src/**` (2,699 lines, read in full) plus `bench/` and
 `wasm_smoke/`. References: a real **OpenSSH_10.3p1** (`sshd(8)` run unprivileged on 127.0.0.1, `ssh-keygen(1)`),
 and **Go `golang.org/x/crypto/ssh` v0.38.0** (go1.27.3).
 
-Reproduce everything with one command (about a minute; all artefacts go to `$AUDIT_OUT`, default `/tmp/rt-ssh-audit`):
 
-```sh
-sh packages/ssh/audit/run_audit.sh            # build tests diff wasm interop sshd dos bench
-sh packages/ssh/audit/run_audit.sh sshd       # one step
-```
 
 | File | Purpose |
 | --- | --- |

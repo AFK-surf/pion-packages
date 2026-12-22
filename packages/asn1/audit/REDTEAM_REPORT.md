@@ -1,4 +1,12 @@
-# `packages/asn1` red-team audit (Wave 10 · RT-asn1)
+# `packages/asn1` red-team audit ( · RT-asn1)
+
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/asn1/audit/REDTEAM_REPORT.md) · Audited revision: `f3ea1ff`
+
+- Findings by severity: p1: 4, p2: 17. Recorded status: unspecified: 21.
+- Disposition: no later disposition recorded for 21 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
 
 Baseline: `origin/feat/pkg-asn1` @ `f3ea1ff` (package untouched; everything lives in `packages/asn1/audit/`).
 References: Go 1.27.3 `crypto/x509` + `encoding/asn1` + `encoding/pem` + `x/crypto/cryptobyte` v0.58.0 ·

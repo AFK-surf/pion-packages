@@ -1,5 +1,13 @@
 # Red-team audit (RT-xpath): `packages/xpath` v0.1.0 (Pion W3C XPath 1.0)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/xpath/audit/REPORT.md) · Audited revision: `d017c40`
+
+- Findings by severity: p1: 8, p2: 4. Recorded status: unspecified: 12.
+- Disposition: no later disposition recorded for 12 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `AFK-surf/pion-packages` `origin/feat/pkg-xpath` @ `d017c40`, branch `audit/redteam-xpath`.
 Nothing outside `packages/xpath/audit/` was changed (`src/`, `*_test.pion`, `bench/`, `pion.toml`,
 `README.md`: 0 bytes).
@@ -11,23 +19,8 @@ Nothing outside `packages/xpath/audit/` was changed (`src/`, `*_test.pion`, `ben
 | libxml2 (system, `XML_PARSE_NOCDATA`) | 2.9.13 | second differential oracle, extra bench baseline |
 | Python model of XPath §3.5/§4.2/§4.4 | `diff/gen_corpus.py` (`xp_number`, `xp_string`, `xp_round`, `math.fmod`) | ground truth for 2,700 number-fuzz queries |
 
-Machine: Apple M5 Max (Darwin arm64), Apple Silicon arm64 Darwin, `pionc 0.1.0` (`AFK-surf/pion@66d2b4b`),
 node 24.22 (wasm32 runtime), shared machine. Benchmarks are interleaved `scripts/bench_compare.py`
 runs (warmup 1, 5 rounds, stdout SHA-256 identical across implementations).
-
-## Reproduce
-
-```sh
-sh packages/xpath/audit/run_audit.sh                         # build, tests, diff, wasm, dos (gating, ~4 min)
-SECTIONS="build bench" sh packages/xpath/audit/run_audit.sh  # benchmark fairness review (~4 min)
-pionc test --json packages/xpath/audit                       # only the red-team tests (~5 s)
-```
-
-Everything built or generated goes to `$AUDIT_OUT` (default `/private/tmp/rt-xpath-audit`); the
-worktree stays clean (`git status --porcelain --ignored` empty). **`run_audit.sh` exits 1 while any
-defect below is present and 0 once all are fixed** — it gates on: every audit test passing,
-native_rel matching the spec model on every number-fuzz query, 4-mode byte identity, and every
-`dos/run_dos.py` verdict. A fixing branch re-runs it without editing `audit/`.
 
 ## Result summary
 
@@ -240,99 +233,3 @@ DTD — including an internal-subset-free `<!DOCTYPE r>` that XHTML, DocBook and
 Not filed (documented scope): `id()` indexing unprefixed `id` attributes without a DTD is an
 extension (README "Known Scope Boundaries"); unknown functions and arity errors are raised at
 evaluation, not compile time (allowed by §4, same as libxml2).
-
-## Oracle disagreements where pion is right
-
-All ~215 "pion alone" rows of `diff/odd_one_out.txt` were inspected. Besides P1-1..P1-3 and P2-1 they
-are oracle bugs or implementation-defined orders:
-
-- `following::` from an attribute or namespace node: pion includes the owner element's descendants
-  (§2.2: they follow the attribute in document order); sxd-xpath 0.4.2 and libxml2 2.9.13 return
-  nothing (most of the cross-product rows).
-- Positional predicates on `namespace::` (`namespace::*[2]`): namespace-node order is
-  implementation-defined (§5).
-- `number('1e5')`, `number('+1')`, `number('Infinity')`, `1e5`: sxd and/or libxml2 accept forms the
-  XPath 1.0 grammar forbids; pion correctly gives NaN / a syntax error.
-- sxd-xpath: does not merge CDATA/entity text into one text node (6 text nodes vs 1), drops the
-  default namespace node, wrong existential `!=` (`//a != 2` false), `string(-0)` = `-0`, no `lang()`
-  / `id()`, and it **crashes** (stack overflow, no output) on 100,000 unary minus signs where pion
-  returns a clean `LimitExceeded`.
-- libxml2 2.9.13: reports an `xmlns=""` undeclaration as a namespace node, orders attributes before
-  namespace nodes and before their element in unions, prints numbers with `%g`-style exponents.
-
-Every one of these pion behaviours is pinned by a `control_` test (`redteam_model_test.pion`,
-`redteam_lexer_test.pion`, `redteam_numbers_test.pion`).
-
-## Coverage of the brief (what was attacked and held)
-
-- §3.7 disambiguation: `div/div`, `and/or`, `mod mod mod`, `*/@*`, `a * *`, `child :: r`, `@mod`,
-  `node/node()`, `text/text`, `comment`, `processing-instruction`, `a-b` vs `a - b`, `.5`, `5.`,
-  `1e5` rejected, both quote styles, `//a[1]` vs `/descendant::a[1]` vs `(//a)[1]`, `(a|b)[2]/c`,
-  `$var/a`, `---1`, 22 malformed expressions — all correct (`control_operator_name_disambiguation`,
-  `control_abbreviations_and_filters`, `control_syntax_errors`).
-- 13 axes, reverse-axis proximity inside the step and document order outside, multi-predicate
-  reverse positions, `following`/`preceding` exclusions, parents of attribute/namespace nodes,
-  namespace inheritance / override / `xmlns=""`, text merging, `name()`/`local-name()`/
-  `namespace-uri()` on every node kind, unbound prefixes, default namespace not applying to name
-  tests — correct (9,000-query cross product + controls).
-- Comparisons and conversions: existential node-set rules incl. node-set vs boolean, `substring()`
-  (all §4.2 examples + NaN/±Inf + emoji), `translate()`, `normalize-space()` (NBSP kept), `lang()`,
-  `round(-0.5)` = -0, `round(2^70)` without Int64 overflow, no float-to-int trap in any of the 4 modes.
-- Stack: 120 nested parens, 60 nested predicates, 255-deep XML string-values, 100,000 unary minus,
-  10,000 `/..` steps, 60 nested `concat` — clean result or `LimitExceeded` in all 4 modes
-  (`stack_*`), 5,000 nested parens rejected cleanly (`control_deep_parens_rejected_cleanly`).
-  Because `max_depth` is clamped to 128 (P1-4) native SIGSEGV / wasm `RangeError` are not reachable.
-
-## Benchmark fairness (`bench/`)
-
-Shipped bench re-run (`bench/run_blindspots.sh` section 1, unchanged `bench/run_bench.sh`):
-
-| workload | README | re-run (pion / sxd median ms) | re-run speedup |
-| --- | ---: | ---: | ---: |
-| W1 10 precompiled queries x5, 866 KB | 3.62x | 90.2 / 309.4 | 3.43x |
-| W2 compile+eval x20,000 | 1.50x | 272.4 / 414.7 | 1.52x |
-| W3 deep axes x5, 157 KB | 1.52x | 35.5 / 51.0 | 1.44x |
-
-Verdict: **the shipped numbers reproduce and the harness is symmetric** (same queries, same compile
-counts, same doc parse, identical stdout, `Cargo.lock` pinned). XML parsing is a small share
-(W1 parse-only 11.8 ms vs 15.3 ms, W3 8.3 vs 9.1 ms), so the gains are in XPath evaluation. But the
-comparison is selective:
-
-1. **Weak baseline.** sxd-xpath 0.4.2 (2019, unmaintained) is the only baseline. Against libxml2
-   2.9 (C, `-O2`) through the same audit runners pion is at parity or behind:
-
-   | workload (x5 rounds, compile+eval) | pion | sxd-xpath | libxml2 |
-   | --- | ---: | ---: | ---: |
-   | `parse_only_w1` | 13.0 ms | 16.0 ms | 10.6 ms |
-   | `b1_string_values` (element string-values) | 55.9 ms | 171.1 ms | 53.5 ms |
-   | `b2_reverse_axes` (`preceding::`, `ancestor::`, `preceding-sibling::`) | 59.5 ms | 188.8 ms | 61.8 ms |
-   | `b3_general_descendant` (`//@id`, `//text()`, `//node()`) | 47.1 ms | 155.4 ms | **24.0 ms** |
-   | `b4_nodeset_compare` (`//a = //b`, 8k x 8k) | **4,210 ms** | 114 ms | 247 ms |
-   | `b5_namespaces` (prefixed tests, 20k items) | 179.7 ms | 559.8 ms | 165.3 ms |
-
-2. **Blind spot hides a 37x loss.** No shipped workload compares two large node-sets; there pion
-   is 37x slower than sxd and 17x slower than libxml2 (P1-6).
-3. **Workloads stay under the default limits.** All shipped inputs are < 1 MB; the same queries on
-   a 1.2–4.6 MB document return `LimitExceeded` (P1-5), which no table mentions.
-4. Nits: `bench/run_bench.sh` builds Rust without `--locked`; W1's sxd timings vary 3.4–6.9x
-   between runs on a loaded machine (README should state load/spread).
-
-Recommendation: keep the sxd table but add libxml2 as a second baseline, add a node-set comparison
-workload and a > 1 MB input, and report the losses next to the wins (AGENTS.md 1.3).
-
-## Files
-
-```
-audit/run_audit.sh            one-shot runner (exit 0 only when every defect above is fixed)
-audit/pion.toml, src/lib.pion test-only package `xpath_audit` and helpers
-audit/redteam_numbers_test.pion  P1-1/2/3 + number controls
-audit/redteam_limits_test.pion   P1-4/5 + limit controls
-audit/redteam_model_test.pion    P2-1..4 + axes / data-model / comparison / string controls
-audit/redteam_lexer_test.pion    §3.7 and grammar controls
-audit/tools/pion_runner/      PACK runner (built 4 ways), `default` arg = XPathLimits::default()
-audit/tools/rust_oracle/      sxd-xpath =0.4.2 runner (Cargo.lock)
-audit/tools/c_oracle/         libxml2 runner
-audit/diff/                   corpus generator (+ Python spec model), differential runner
-audit/dos/run_dos.py          DoS / false-rejection / stack battery with verdicts
-audit/bench/                  fairness review: shipped re-run, parse share, blind-spot packs
-```

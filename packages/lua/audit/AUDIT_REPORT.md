@@ -1,5 +1,13 @@
 # RT-lua red-team audit — `packages/lua` v0.1.0 (`origin/feat/pkg-lua` @ `89f41b6`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/lua/audit/AUDIT_REPORT.md) · Audited revision: `89f41b6`
+
+- Findings by severity: p0: 11, p1: 21, p2: 10. Recorded status: unspecified: 42.
+- Disposition: no later disposition recorded for 42 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Auditor: RT-lua (independent, adversarial). Toolchain: `AFK-surf/pion@66d2b4b` (`pionc 0.1.0`), Darwin arm64.
 Oracles: **PUC-Rio Lua 5.4.7** built from the official tarball (sha256 `9fbf5e28…1e30`) — the semantic
 reference; **Go `github.com/yuin/gopher-lua` v1.1.1** — the benchmark baseline (it implements Lua 5.1
@@ -184,44 +192,6 @@ instance.
 
 ---
 
-## Benchmark fairness audit (`packages/lua/bench`, Go gopher-lua v1.1.1)
-
-`bench/run_bench.sh` via `scripts/bench_compare.py --warmup 1 --rounds 5` (strictly interleaved), SHA-256 of stdout
-verified identical for every pair and round; Pion `--release`, Go `-mod=readonly`. Same machine, run while idle.
-
-| workload | Pion median (min / p95) ms | gopher-lua median ms | Pion speed vs Go | Pion peak RSS | Go peak RSS | stdout SHA-256 |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| W3 as shipped (Go `NewState()` = all libs: os/io/channel/coroutine/debug/package…) | 40.7 (37.8 / 44.3) | 104.1 | **2.56x** | 2.5 MiB | 14.3 MiB | `4ca1abc0c6fb1a09…` |
-| **W3 fair**: Go `SkipOpenLibs` + base/table/string/math (= Pion's library set) | 40.7 (38.4 / 41.2) | 71.7 | **1.76x** | 2.5 MiB | 13.3 MiB | `4ca1abc0c6fb1a09…` |
-| W3 floor: Go `SkipOpenLibs` + base only | 40.3 (38.8 / 41.1) | 54.6 | **1.36x** | 2.5 MiB | 12.7 MiB | `4ca1abc0c6fb1a09…` |
-| W3 precompiled: Pion `compile` once + `exec_chunk` vs Go `Compile` once + `NewFunctionFromProto` | 29.7 (29.4 / 31.4) | 52.8 | **1.78x** | 2.5 MiB | 12.8 MiB | `4ca1abc0c6fb1a09…` |
-| W3-heavier per request (200-iter loop + `format`/`concat`), fair lean Go | 79.5 (78.9 / 90.2) | 50.2 | 0.63x | 2.8 MiB | 12.8 MiB | `3bdcd3b8a24d3e52…` |
-| A1 200k string keys insert/lookup/pairs | 189.6 (171.9 / 194.6) | 150.4 | 0.79x | 44.4 MiB | 53.9 MiB | `01b1dd8624f0d65f…` |
-| A2 200k int keys with stride 1024 (sparse) | 139.7 (137.6 / 152.0) | 1571.5 | **11.25x** | 36.4 MiB | 4561.6 MiB | `40859fddbc15dbb4…` |
-| A3 closure calls + 150-deep non-tail recursion | 231.7 (228.6 / 236.5) | 56.7 | 0.24x | 2.8 MiB | 10.3 MiB | `801dbc4161b1f997…` |
-| A4 `gsub`/`gmatch` over a 108 KB line ×10 | 5566.4 (5465.9 / 5646.3) | 3190.0 | 0.57x | 3.3 MiB | 132.8 MiB | `deb6465fbd97bcd8…` |
-| A5 `table.sort` asc/desc/equal/sawtooth 50k + Lua comparator 20k | 208.7 (207.4 / 212.5) | 50.5 | 0.24x | 14.0 MiB | 18.7 MiB | `f2fdaa7f569a5bc6…` |
-| A6 `table.concat` 100×1000 parts + 3000 `..` appends | 40.5 (39.3 / 42.2) | 25.6 | 0.63x | 11.3 MiB | 12.1 MiB | `72885efe86bade26…` |
-| A7 `s:byte(i)` scan of a 50 KB string | 1053.9 (1026.2 / 1087.2) | 13.5 | 0.01x | 2.8 MiB | 7.1 MiB | `e9d0508853d49c32…` |
-| A8 200k metatable method calls + allocations | 631.6 (616.4 / 653.0) | 275.0 | 0.44x | 205.2 MiB | 13.4 MiB | `93fdf2bfc210928d…` |
-
-Findings on fairness:
-
-- **W3's published 2.81x is inflated by library loading, not VM work.** `lua.NewState()` opens every gopher-lua
-  library (os, io, channel, coroutine, debug, package, …) per request, while `LuaVm::new()` registers a much smaller
-  set. Opening only the same subset (base/table/string/math) drops the margin to **1.76x**; base-only gives **1.36x**.
-  The honest headline for "fresh sandbox per request" is ~1.4–1.8x, still a real Pion win (plus 5x lower RSS).
-- Pre-compiled reuse keeps the win (1.78x): Pion's `Chunk` reuse is legitimately cheap.
-- As soon as a request does real work (W3-heavier: a 200-iteration loop plus `format`/`concat`), Pion is **0.63x**:
-  the W3 script is so small that interpreter speed does not matter there.
-- Adversarial workloads: Pion loses on calls/closures (0.24x), sort (0.24x), OOP method calls (0.44x, and **205 MiB
-  RSS vs 13 MiB** because nothing is reclaimed, P1-15), pattern work (0.57x) and `s:byte(i)` scans (**0.01x**, P1-20).
-  Pion wins big on sparse integer keys (**11.25x**; gopher-lua grows its array part to 4.5 GiB RSS on that input) and
-  on start-up / RSS everywhere.
-- Shipped W1/W2 run Pion with raised limits (`max_fuel 5e8`, 64 MiB) — fair for a throughput test, but note that the
-  default 32 MiB budget is exhausted by allocation churn alone (P1-15), so W1/W2-style scripts at production
-  defaults may fail rather than run slower.
-
 ## What `packages/lua` gets right (honest credit)
 
 - **Limits are not catchable**: `pcall`/`xpcall`/sort comparators/`gsub` callbacks/`xpcall` handlers that loop or
@@ -241,17 +211,3 @@ Findings on fairness:
 - **Hash tables** handle stride/collision-prone int, float and string keys in linear time.
 - **4-mode determinism**: every non-crashing case of the 434-case corpus is byte-identical across native
   debug/release and wasm32 debug/release.
-
-## Reproduction
-
-```sh
-sh packages/lua/audit/run_audit.sh            # build + tests + diff + dos + bench
-sh packages/lua/audit/run_audit.sh tests      # 45 red-team/control tests
-sh packages/lua/audit/run_audit.sh diff       # 434-case differential vs Lua 5.4.7 (4 modes)
-sh packages/lua/audit/run_audit.sh dos        # crash / DoS / limit-bypass probes (4 modes, RSS + time)
-sh packages/lua/audit/run_audit.sh bench      # fairness + adversarial benchmarks
-```
-
-Layout: `driver/` (Pion protocol driver for diff + probes), `diff/` (`cases.py` corpus, `oracle.lua`,
-`compare.py`), `dos/probes.py`, `bench/` (`pion/`, `go/` with locked `go.mod`/`go.sum`, `scripts/*.lua`,
-`run_bench.sh`), `redteam_test.pion`.

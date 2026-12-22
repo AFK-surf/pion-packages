@@ -1,39 +1,18 @@
 # Red-team audit: `packages/template` vs Rust `minijinja =3.1.0`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/template/audit/REPORT.md) · Audited revision: `e7d8411`
+
+- Findings by severity: p0: 5, p1: 13. Recorded status: unspecified: 18.
+- Disposition: no later disposition recorded for 18 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Branch `audit/redteam-template`, forked from `origin/feat/pkg-template` @ `e7d8411`. Only
 `packages/template/audit/**` is added; the package source is untouched.
 
-Machine: Apple M5 Max (Darwin arm64), `pionc 0.1.0`, rustc stable, node (wasm32 runner
 `~/.pion/share/pion/pion_wasm_rt.mjs`). Reference: `minijinja = "=3.1.0"` with features
 `builtins json preserve_order urlencode loop_controls fuel` (`audit/diff/rust`).
-
-## How to reproduce
-
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-sh packages/template/audit/run_audit.sh            # everything (≈15 min, most of it the DoS watchdogs)
-sh packages/template/audit/run_audit.sh tests      # 29 red-team unit tests
-sh packages/template/audit/run_audit.sh diff       # 283-case differential vs minijinja 3.1.0
-sh packages/template/audit/run_audit.sh wasm       # wasm32 vs native, one process per case
-sh packages/template/audit/run_audit.sh dos        # 62 DoS cases × {pion native, pion wasm32, rust}
-sh packages/template/audit/run_audit.sh bench      # 8 adversarial head-to-head benchmarks
-```
-
-Artefacts go to `$AUDIT_OUT` (default `/private/tmp/pion-template-audit`). After the run,
-`git status --porcelain --ignored` is clean apart from the committed `audit/` files.
-
-| Piece | Path |
-| --- | --- |
-| Red-team unit tests (FAIL = defect, `control_*` must PASS) | `audit/tests/redteam_test.pion` |
-| Pion probe (`diff <corpus>` / `one <corpus> <case>`) | `audit/probe/src/main.pion` |
-| Rust minijinja 3.1.0 mirror (same corpus format and context) | `audit/diff/rust/src/main.rs` |
-| Corpus generator (semantic, DoS, bench) | `audit/diff/gen_corpus.py` |
-| Comparator (pion vs rust, native vs wasm32) | `audit/diff/compare.py` |
-| Process-isolated runner (timeout + RSS watchdog, crash/trap capture) | `audit/diff/run_isolated.py` |
-
-Both engines render every case with the same fixed context (`xss`, `close`, `attr`, `uni`,
-`imax`/`imin`, `users`, `m`, `safe_html` …) in an `Environment` configured from the case
-flags. A case agrees when both return OK with byte-identical output, or both return an error.
 
 ## Results at a glance
 
@@ -171,42 +150,6 @@ macro recursion limit; deep nesting of parens / lists / dicts / `if` / `for` / t
 (`RecursionLimit` on both targets); string `*` repetition, `range()` materialization,
 `join`, nested loops (`FuelExhausted` at 10 M steps where minijinja runs 3.8 s), wide macro
 recursion, include fan-out (10 MB), 10 MB literal text.
-
-## Performance
-
-### Original `bench/` (re-run, same machine)
-
-| Bench | pion median | rust median | pion vs rust |
-| --- | ---: | ---: | ---: |
-| 1 HTML SSR | 162.1 ms | 133.8 ms | 0.83× |
-| 2 Prompt (`tojson(indent=2)`) | 66.7 ms | 102.5 ms | 1.54× |
-| 3 compile + render | 28.6 ms | 49.1 ms | 1.72× |
-
-Reproduces the README within noise; SHA-256 identical. Fairness notes:
-
-- The inputs avoid every divergence above (no booleans/none printed, no `<>&'` inside `tojson`,
-  ASCII only). Bench 2's lead partly comes from skipping the HTML-safe `<…` pass that is
-  the P0-1 bug.
-- The Rust side is built without minijinja's `speedups` feature (SIMD `v_htmlescape`), which
-  understates Rust on Bench 1 — the 0.83× gap is a lower bound.
-
-### Adversarial head-to-head (`run_audit.sh bench`, `scripts/bench_compare.py --warmup 1 --rounds 5`, SHA-256 verified; one process per run including compile)
-
-| Workload | pion median | rust median | pion vs rust |
-| --- | ---: | ---: | ---: |
-| `bench_sort_20k` reversed `\|sort` | 1 757.8 ms | 9.5 ms | **0.005×** (O(n²) insertion sort) |
-| `bench_unique_20k` | 738.4 ms | 19.0 ms | **0.026×** (O(n²) scan) |
-| `bench_attr_lookup_100k` `users[i % 3].name` | 54.0 ms | 29.0 ms | 0.54× |
-| `bench_loop_200k` nested `for` | 35.3 ms | 24.5 ms | 0.69× |
-| `bench_html_escape_50k` | 29.4 ms | 24.4 ms | 0.83× |
-| `bench_filters_50k` `upper\|replace\|trim\|title`, `join` | 45.9 ms | 41.6 ms | 0.91× |
-| `bench_macro_50k` | 29.4 ms | 29.8 ms | 1.02× |
-| `bench_set_concat_20k` `ns.s ~ 'x'` | 22.1 ms | 70.2 ms | 3.18× |
-
-Hot-path observations (source): filters are dispatched through a chain of ~50 string
-comparisons (`eval_filter`, `filters.pion:748+`) after a linear scan of custom filters;
-`Environment` lookups (templates, globals, filters) are linear arrays; `value_to_items`
-copies the whole sequence for every list filter.
 
 ## Suggested fix order
 

@@ -1,9 +1,16 @@
 # `packages/dns` red-team audit (target `45399ac`, branch `feat/pkg-dns`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/dns/audit/REPORT.md) · [Scope](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/dns/audit/REPORT.md#L3) · Audited revision: `45399ac`
+
+- Findings by severity: p0: 5, p1: 15, p2: 12. Recorded status: unspecified: 32.
+- Disposition: no later disposition recorded for 32 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Scope: black-box + source audit of the pure-Pion DNS codec against Go 1.27.3
 `github.com/miekg/dns v1.1.63` and Rust `hickory-proto =0.24.2`
 (`default-features = false`, the same feature set as `packages/dns/bench/rust`).
-Pion toolchain: `pionc 0.1.0` from `~/.pion` (`AFK-surf/pion@8d110a3`), Darwin arm64.
 
 Every finding below is backed by an executable artefact in this directory. No file
 outside `packages/dns/audit/**` was changed.

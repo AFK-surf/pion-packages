@@ -1,5 +1,13 @@
 # `packages/crdt` 红队审计报告（vs 官方 Node.js `yjs` / Rust `yrs`）
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/crdt/audit/REPORT.md) · Audited revision: `7a40e8f`
+
+- Findings by severity: p0: 5, p1: 7, p2: 5. Recorded status: unspecified: 17.
+- Disposition: no later disposition recorded for 17 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - 审计对象：`AFK-surf/pion-packages` `origin/main` `7a40e8f`，`packages/crdt/src/**`（未改动任何源码与原有测试）。
 - 参照实现：Node.js `yjs@13.6.33`（`lib0` 随附，`node v24.22.2`）；Rust `yrs =0.28.2`（`cargo build --release`，`lto=thin`，`OffsetKind::Utf16`，与 JS 索引一致）。`y-octo =0.3.0` 已锁进 `rust/Cargo.lock`，本轮未单独出数。
 - 机器：`Darwin arm64`（Apple M5 Max (Darwin arm64)）。**跑 bench 时同机还有别的会话在跑审计，load average ≈ 42**，绝对毫秒数有噪声；三个实现严格交替轮转，倍率可比。
@@ -113,21 +121,3 @@ yjs (gc=true) update = 25 B，不含 "SECRET"      Pion update 含明文 "SECRET
 | 其余 11 个 + 300 个随机变异 | 无崩溃、无挂起 | — | — |
 
 P0-5 根因：`Decoder::read_bytes`（`src/lib0.pion:701`）里的 `self.pos + len` 在 32 位 `Int` 下溢出成负数，越过了边界检查，随后 `slice` panic。只要服务端对不受信的 update 调 `apply_update`，任何对端都能用 15 个字节让它整个进程退出。`read_any`（`src/lib0.pion:768`）递归没有深度上限。
-
-## 5. 复现命令
-
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-pionc test --json -p crdt_redteam_audit packages/crdt/audit      # 13 FAIL = 13 条证据，3 个 control PASS
-sh packages/crdt/audit/run_audit.sh                               # 全部：tests fuzz yrs malformed size bench
-SECTIONS=fuzz SEEDS=200 sh packages/crdt/audit/run_audit.sh       # 加大 fuzz
-node packages/crdt/audit/node/minimize.mjs ~/.cache/pion-crdt-audit/bin/harness <失败脚本>   # 最小化
-```
-
-文件：
-- `redteam_test.pion`：证据单测（夹具是官方 yjs 原样输出的 hex，生成器是 `node/gen_fixtures.mjs`）。
-- `harness/`：Pion 脚本解释器；`node/interp.mjs`（yjs）和 `rust/src/bin/yrs_interp.rs`（yrs）用的是同一门脚本语言、输出同样的 stdout。
-- `node/fuzz.mjs`、`node/check.mjs`、`node/minimize.mjs`：多端差分 fuzz、交叉解码校验和最小化工具。
-- `node/fuzz_merge.mjs`：`merge_updates` / `diff_update` 差分。
-- `node/fuzz_malformed.mjs`：畸形包。
-- `bench/pion_bench`、`bench/node_bench.mjs`、`rust/src/bin/yrs_bench.rs`、`bench/make_update.mjs`：三语言基准。

@@ -1,33 +1,14 @@
 # 红队审计报告：Pion `packages/msgpack` @ `ef53ce0`（`feat/pkg-msgpack`）
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/msgpack/audit/REPORT.md) · Audited revision: `ef53ce0`
+
+- Findings by severity: p0: 2, p1: 3, p2: 4. Recorded status: unspecified: 9.
+- Disposition: no later disposition recorded for 9 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 对照实现：Rust [`rmpv`](https://github.com/3Hren/msgpack-rust) **=1.3.1**（`--release`，与 `bench/rust` 相同）、Go [`vmihailenco/msgpack/v5`](https://github.com/vmihailenco/msgpack) **v5.4.1**（与 `bench/go` 相同）、MessagePack 规范（含 Timestamp ext `-1`）。
-环境：Apple M5 Max (Darwin arm64，`pionc 0.1.0` = `AFK-surf/pion@bee7628`，node v24.22.2），2026-11-23。整机同时有其他负载，时间数字以同一轮交替运行的**倍率**为准。
-
-## 一键复现
-
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-sh packages/msgpack/audit/run_audit.sh           # 全量，约 8 分钟（F-2 的 2 MiB 用例单个约 70 s）
-QUICK=1 sh packages/msgpack/audit/run_audit.sh   # 跳过 262144 键 HashDoS 和 2 MiB 流
-cd packages/msgpack && pionc test --json audit   # 只跑红队单测：5 个 redteam_* FAIL = 5 条铁证，6 个 control_* PASS
-```
-
-所有构建产物、输入和日志写到 `$AUDIT_OUT`（默认 `/private/tmp/pion-msgpack-audit-$USER`），不写进 git worktree。`pionc test packages/msgpack` 原有 27 个测试不受影响（全过）。
-
-| 文件 | 作用 |
-|---|---|
-| `redteam_test.pion` · `src/lib.pion` | 5 个 `redteam_*`（FAIL 即铁证）+ 6 个 `control_*`（Pion 扛住的攻击，必须保持绿色） |
-| `probe/` · `rust/src/main.rs` · `go/cmd/probe` | 三方差分探针，同一协议：`tree <opts> <hex 行文件>` → `OK <树> <重编码>` / `ERR <消息>`；另含 `bench` / `deep` / `bigenc` / `deepdrop` 模式 |
-| `gen_vectors.py` · `diff_vectors.py` | 592 个定向向量（全部 256 个首字节完整/截断、整数各宽度边界、IEEE-754 位模式、Timestamp 32/64/96 与非规范容器、canonical、UTF-8、重复键、深度 63–129）三方差分 + Pion 4 模式逐字节一致 + canonical 自检 |
-| `fuzz_diff.py` | 30,000 个结构化 + 变异输入（seed 1795）：Pion 4 模式 × 4 组选项、三方判定 / 树 / 重编码差分 |
-| `gen_adversarial.py` | 对抗负载：HashDoS 碰撞键 map、`decode_prefix` 帧流、1M 整数/f32/f64 数组、含非 UTF-8 bin 的 1 MiB RPC 包、深度 100 ×1 万、1 万键 str map |
-| `go/cmd/bench` · `rust` `bench` · `probe bench` | 对抗 benchmark 三方实现，stdout 逐字节一致（`scripts/bench_compare.py` 做 SHA-256 校验） |
-| `go/cmd/bench_struct` | 公平性复核：地道 Go 写法（typed struct + msgpack tag）跑官方 workload 1/2，stdout 与官方 bench 逐字节一致 |
-| `oneshot.py` | 单次运行计时、退出码 / 信号与峰值 RSS |
-
-“Pion 4 模式”= native debug、native `--release`、wasm32 debug、wasm32 `--release`（后两者用 `node pion_wasm_rt.mjs` 实际运行）。
-
----
 
 ## 结论速览
 

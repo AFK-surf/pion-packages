@@ -1,5 +1,13 @@
 # Red-team audit: `packages/html/src/srcset.pion` (WHATWG HTML §4.8.4.3 `srcset` / `<picture>`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/html/audit_srcset/REPORT.md) · Audited revision: `67385f72`
+
+- Findings by severity: p1: 2, p2: 1. Recorded status: unspecified: 3.
+- Disposition: no later disposition recorded for 3 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - Target: `origin/feat/enrich-url-html` @ `67385f72` — `parse_srcset`, `select_srcset_candidate`,
   `select_picture_source`, `is_supported_image_mime`.
 - Oracle: `diff/ref/srcset_ref.py`, a line-by-line port of "parse a srcset attribute"

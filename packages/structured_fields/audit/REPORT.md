@@ -1,57 +1,17 @@
 # Red-team audit: `packages/structured_fields` v0.1.0 (RFC 9651 Structured Field Values)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/structured_fields/audit/REPORT.md) · Audited revision: `fc9180d`
+
+- Findings by severity: p2: 2. Recorded status: fixed: 2.
+- Open: 0
+- Recorded review rounds: 1 (signed off at `aae61ca`)
+<!-- docs:end:audit_reports -->
+
 Auditor: independent red team (`RT-sfv`), 2026-11-24. Audited commit: `fc9180d` (`origin/feat/pkg-structured-fields`).
 Nothing under `packages/structured_fields/src`, the package tests, `pion.toml`, the package `README.md` or any
 repository-root file is changed by the audit; everything lives in `packages/structured_fields/audit/`.
 
-```sh
-sh packages/structured_fields/audit/run_audit.sh            # exit 1 while any P0 condition reproduces
-STRICT=1 sh packages/structured_fields/audit/run_audit.sh   # exit 1 while any P0 / P1 / P2 finding is open
-```
-
-## SIGN-OFF: `aae61ca` (`origin/feat/pkg-structured-fields-fix`)
-
-**`packages/structured_fields` v0.1.0 at `aae61ca` is signed off by the independent red team (`RT-sfv`),
-2026-11-24.**
-
-- **Diff reviewed:** `4b6fb16..aae61ca`, every line. It touches only `README.md`, `src/parser.pion`,
-  `src/serializer.pion` and `structured_fields_test.pion`. `audit/` is unchanged, byte for byte.
-  - **P2-1, closed.** The two trailing-HTAB checks at the end of `parse_list_with_limits` and
-    `parse_dictionary_with_limits` are removed. Item parsing is unchanged, so `"1\t"` and `"\t1"` still fail, as
-    do leading HTABs on every type.
-  - **P2-2, closed.** `write_params` and `serialize_dictionary_with_limits` now return
-    `SfvError::InvalidKey("duplicate ... key")` for a repeated key. Up to 8 keys are compared pairwise; above that a
-    `Map` is used, so the check is O(n). `write_params` also covers item parameters, inner-list parameters and
-    parameters on inner-list items, because all of them go through `write_params`. A new key can only make
-    serialization fail, never produce different output, and the duplicate check runs before any byte is written.
-  - **README.md** now states the corrected whitespace rule and the duplicate-key rejection. It also covers I-2
-    (callers must validate origins) and I-3 (an empty List / Dictionary means leaving the header out). The
-    `wasm_smoke` sizes were updated and reproduce exactly.
-  - **Package tests.** Three old `expect_*_fail(".. \t")` assertions now assert the RFC behaviour. The two new
-    regression tests cover both fixes: small and large (> 8) dictionaries and parameter lists, inner lists, and an
-    Item with a trailing HTAB. No other assertion was removed or weakened.
-- **Closed findings:** P2-1 and P2-2, the only ones this audit opened. INFO items I-2 and I-3 are now documented in
-  README.md. I-1 (root files, release integration), I-4, I-5, I-6 and I-7 remain INFO and do not block.
-- **Independent re-run** on `aae61ca` with the audit tree of this commit. Machine: Linux x86_64, `pvg`-class shared
-  box (load 12–16 / 16). Toolchain: `pionc 0.1.0` (abi `pionc-v0.19`), node v24.22.1, cargo 1.100.0, Rust `sfv
-  =0.16.1` (`--locked`), Python 3.13.5.
-  **`STRICT=1 sh packages/structured_fields/audit/run_audit.sh` → `EXIT=0`, 0 P0, 0 OPEN.**
-  `sh packages/structured_fields/audit/run_audit.sh` → `EXIT=0`.
-  `sh scripts/verify.sh packages/structured_fields` passes `fmt --check`, `check` and `test` (30/30), with the
-  clean-worktree check run in a git checkout.
-
-| Gate | Result on `aae61ca` |
-| --- | --- |
-| static | all checks 0; `Send` probe: 4 `Send` / 7 `!Send`, the same as the README.md table |
-| unit | package 30/30 (README.md: 30); audit `pionc test`: 14/14 (12 control + 2 red-team, which now pass) |
-| cases | 14/14 in native debug / release and wasm32 debug / release |
-| official | all 20 files of httpwg/structured-field-tests @ `4a4782f`: Pion 1,607/1,607 parsing + 553/553 serialisation |
-| determinism | 30,151 inputs and vectors (official, named, fuzz, helpers, official serialisation, serializer ASTs): the 4 modes are byte-identical |
-| oracles | Pion = independent model on 24,857 / 24,857 parse inputs and 5,254 / 5,254 serializer ASTs: 0 explained, 0 unexplained. Pion = Rust `sfv` on every parse input. The only serializer differences are `sfv`'s own: duplicate collapsing (6) and f64 rounding (9) |
-| dos | 30/30 bombs within budget, native = wasm32. 1 M distinct dictionary keys: 0.99 s / 367 MiB native, 1.75 s wasm32. 4 M duplicate keys: 0.94 s native, 2.55 s wasm32. 4× input → 3.98× / 4.15× time (linear) |
-| smoke | 4 × `f8311f93...` (271 B) = README.md; sizes 140,656 / 238,960 / 74,994 / 72,929 B = README.md |
-| bench | stdout SHA-256 `02d5fdad...` / `3debee67...` reproduce. Ratios 0.29x / 0.33x on a box at load 16, where both medians were 2–4× the idle values. Earlier, less-loaded runs gave 0.30–0.38x / 0.44–0.52x; README.md says 0.39x / 0.44x. Peak RSS: pion 1.96–1.97 MiB, rust_sfv 2.18–2.20 MiB |
-| inject | 15/15 injected bugs caught by control tests |
 
 ## Original audit of `fc9180d`: NOT SIGNED (2 open P2, 0 P0, 0 P1). Both were fixed in `aae61ca`, see above
 
@@ -132,67 +92,6 @@ Everything else the brief asked for was checked and holds; see the gate table an
   `Map[String, Unit]` once a member or parameter count passes a small threshold, as the parser already does.
   Collapsing last-wins at the first position, like Rust `sfv`, is also acceptable, but then `get_*` must agree.
   Document the rule in README.md.
-
-## Dimension 1: RFC 9651 clause-by-clause adversarial testing
-
-The checks run against three things. First, `src/cases.pion`, 12 control cases run in 4 modes. Second, the
-`named` corpus of 17,250 inputs. Third, an **independent Python reference model** (`diff/model.py`). The model is
-written step by step from RFC 9651 §4.1 and §4.2, cites the step numbers, and was not derived from Pion or `sfv`.
-It passes all 1,607 official parsing vectors and all 553 official serialisation vectors on its own, which the build
-checks every run.
-
-- **Integer / Decimal.** These inputs were checked:
-  - 1–17 digits, with and without `-`, with leading zeros. `0000000000000001` (16 characters) fails and
-    `000000000000001` (15) is `1`, so leading zeros count, as §4.2.4 requires. `+1`, `-`, `--1`, `- 1` and `1e5`
-    fail.
-  - Every split of 0–14 integer digits by 0–4 fraction digits, with digits `9`, `0` and `1`/`5`, both signs.
-  - `1.`, `.5`, `-.5`, `1..2` and `1.2345` fail. `-0.0` serializes as `0.0` and `-0.001` as `-0.001`.
-  - The 12-digit integer part bound and the 15-digit Integer / Date bounds.
-
-  `Decimal::from_scaled_rounded` was checked against exact `Fraction` round-half-to-even. Cases: ties at
-  ±0.0005 and ±0.0015, `INT64_MIN` / `INT64_MAX` at shifts 16, 19 and 20, and overflow after rounding (`9999…9.5`
-  is refused). The 9 official rounding vectors (`ser-number#6..14`: `0.0015`, `-0.0025`, `9.9995`, `0.5015`, …)
-  pass through it. Rust `sfv` misses all 9 through its `f64` `Decimal::try_from`; that is `sfv`'s problem, not
-  Pion's. Static: there is no `Double` / `Float` anywhere in `src/`. All arithmetic is `Int64`, and every
-  multiplication is bounded before it happens (15 digits, ×1000, `10^18` at most).
-- **String / Token / Key.** For every byte 0x00..0xFF the corpus puts it in these positions: string body,
-  escaped string character, token first / middle / end, key first / middle / single in a dictionary, and parameter
-  key first / middle. Result: 0 divergences from the ABNF model. Only `\"` and `\\` are escapes. `\t`, `\'` and
-  `A` fail. Keys reject uppercase, `_` / `-` / `.` / digits as the first character, and HTAB after `;`.
-- **Byte Sequence.** Checks:
-  - Every alphabet byte as the last sextet, with and without padding. Non-zero pad bits are accepted (RFC: SHOULD
-    NOT fail; `sfv` and the official `can_fail` vector agree).
-  - Every length 0–9 with 0–4 `=`. Partial padding is accepted. Padding beyond the 4-character quantum, `=` inside
-    the data, length mod 4 = 1, whitespace, LF, base64url `_-`, and a missing closing `:` all fail.
-  - Every byte 0x00..0xFF inside the data.
-
-  Re-serialization is canonical (`:aZ==:` → `:aQ==:`).
-- **Boolean / Date / Display String.**
-  - `?` followed by every byte, and `@` followed by every byte. `@1.0`, `@-`, `@+1`, `@ 1` and `@1000000000000000`
-    fail.
-  - Display String: every `%xx` in lowercase and uppercase (uppercase always fails), `%a` + every byte, every raw
-    byte, and a UTF-8 structure sweep. The sweep covers every lead byte 0x80..0xFF × 8 boundary continuations ×
-    2/3/4-byte forms (overlongs, `U+D800..DFFF`, above `U+10FFFF`, `F5..FF`, and every truncation of 14 boundary
-    code points). The model's decoder is CPython's strict UTF-8 codec.
-  - The serializer escapes `%`, `"`, 0x00–0x1F, 0x7F and every non-ASCII byte as lowercase `%xx`.
-- **List / Inner List / Dictionary / Parameters / multi-line.**
-  - Every byte before and after `,` in a List and a Dictionary, before `=`, inside `( )`, around `;`, and leading /
-    trailing on all three top-level types (with and without an extra SP).
-  - Leading HTAB fails on every type. A trailing HTAB fails for an Item, as it must; a List / Dictionary is P2-1.
-  - `\r \n \v \f` fail anywhere outside a string.
-  - Inner lists need SP between items (HTAB fails). `()` is a valid empty inner list. `(1)(2)`, `((1))`, `,1`,
-    `1,,2` and a trailing comma fail.
-  - Duplicate dictionary and parameter keys overwrite in place: first position, last value. This holds below and
-    above the 8-entry lazy `Map` threshold, matching §4.2.2 / §4.2.3.2 and `sfv`'s `IndexMap`.
-  - `parse_*_fields` joins lines with `", "`. 22 line combinations × 3 types: empty, whitespace-only, comma-only,
-    CR / LF / NUL injection, a token or string split over two lines. The model and `sfv` agree with Pion on each.
-    An empty line next to a non-empty one makes a trailing or leading comma, so the whole field fails, as in `sfv`
-    (I-4).
-- **Serializer header injection.** 4,701 hand-built ASTs with no validation on the Pion side. They include every
-  byte in strings / tokens / keys / display strings, `\r\n` in strings, tokens and keys, NUL, uppercase and empty
-  keys, empty tokens, ±10^15, `INT64_MIN` / `INT64_MAX` for Integer, Decimal and Date, 13 kinds of invalid UTF-8,
-  and duplicate keys, plus 2,838 random valid ASTs. No output contains a byte outside 0x20..0x7E. Every invalid
-  value gives `Err`. The only divergence from the model is P2-2.
 
 ## Dimension 2: independent differential testing
 

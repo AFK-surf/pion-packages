@@ -1,31 +1,16 @@
 # 红队审计报告：Pion `packages/diff`（`281f5c1`） vs Rust `imara-diff v0.2.0`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/diff/audit/REPORT.md) · Audited revision: `281f5c1`
+
+- Findings by severity: p0: 3, p1: 3, p2: 3. Recorded status: unspecified: 9.
+- Disposition: no later disposition recorded for 9 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - 被审对象：`origin/feat/opt-diff` @ `281f5c1`（`perf(diff): optimize interner, histogram, myers, and unified formatting`），只读，未改 `src/**`、原有测试或仓库根文件。
 - 参照实现：crates.io `imara-diff = "=0.2.0"`（`harness/rust_oracle`，`--release`，`lto = true`，`codegen-units = 1`）。所有“期望值”都由这个真实 Rust 程序在同一输入上打印出来，没有手写期望。
 - 机器：Apple M5 Max (Darwin arm64)，Darwin arm64（Apple M5 Max，18 核），跟 README 基准同一平台。**跑基准时机器负载 39–48**（别的会话在用），所以下面的倍率是严格交替测出来的相对值，绝对毫秒数有噪声。
-
-## 一键复现
-
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-pionc test packages/diff/audit            # 18 个测试：13 个 p0_/p1_/p2_ 预期 FAIL（就是证据），5 个 ok_ 对照组预期 PASS
-sh packages/diff/audit/run_audit.sh       # 构建 + 用 oracle 重新推一遍期望值 + 测试 + 5000 组差分 fuzz + merge3 对照 + 探针 + 对抗基准（约 3 分钟）
-sh packages/diff/audit/run_audit.sh --quick   # 不跑基准，每族 200 组
-```
-
-结果写到 `/tmp/diff-redteam`（可传入其他目录），worktree 保持干净。
-
-| 文件 | 作用 |
-| --- | --- |
-| `src/redteam_test.pion` | `pionc test packages/diff/audit` 的测试，由 `gen_redteam_tests.py` 从 oracle 生成（`run_audit.sh` 第 2 步会重新生成并逐字节比对） |
-| `harness/rust_oracle` | 真实 `imara-diff 0.2.0`：`cases` / `bench` / `multi`（`InternedInput::update_after` 复用） |
-| `harness/pion_runner` | 同一输出格式的 Pion 端：`cases` / `bench` / `multi` / `merge` |
-| `fuzz.py` | 差分 fuzz：5 族 × 1000 组 × {Histogram, Myers} × {后处理 hunks `P`、原始 hunks `R`、Pion 非窗口 `diff_slices` 的 `S`、unified ctx 0/1/3/25}，并给 unified 不一致做归因 |
-| `shrink.py` | 行级 delta-debugging 缩小器 |
-| `merge_fuzz.py` | `merge3` vs `git merge-file -p`（imara-diff 没有三方合并） |
-| `gen_adversarial.py` / `gen_hash_flood.py` / `bench_adversarial.sh` | 对抗语料与 `scripts/bench_compare.py` 头对头基准（`--warmup 1 --rounds 5`，强制 SHA-256 一致） |
-
-> 偏离任务书的地方：任务书写的是 `audit/tests/redteam_test.pion`，但 `pionc 0.1.0` 只收集包根目录和 `src/` 里的 `*_test.pion`。实测放在 `tests/` 时 `pionc test packages/diff/audit` 一个审计测试都不跑，所以文件放在 `audit/src/redteam_test.pion`。另外确认过：`pionc test packages/diff`（136/136）、`sh scripts/verify.sh packages/diff`、全仓 `pionc test`（2716/2716）都不会扫进 `audit/`，结果不受影响。
 
 ## 总览
 

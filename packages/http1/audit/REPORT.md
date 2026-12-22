@@ -1,37 +1,17 @@
 # Red-team audit: `packages/http1`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/http1/audit/REPORT.md) · Audited revision: `cde5f71`
+
+- Findings by severity: p1: 3, p2: 12. Recorded status: unspecified: 15.
+- Disposition: no later disposition recorded for 15 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `origin/feat/pkg-http1` @ `cde5f71` (the pure-Pion Sans-IO HTTP/1.1, chunked and WHATWG SSE engine).
 References: Rust `httparse` 1.10.1 (`--release`), Go `net/http` (go1.27.3), RFC 9110 / RFC 9112, and WHATWG HTML §9.2.6.
-Machine: Apple M5 Max (`Darwin arm64`).
 
 I only read `packages/http1/src/**`. Everything in this audit lives in `packages/http1/audit/`.
-
-## How to reproduce
-
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-sh packages/http1/audit/run_audit.sh            # everything (about 20 s plus builds)
-sh packages/http1/audit/run_audit.sh tests      # pionc test of audit/tests (FAIL = evidence)
-sh packages/http1/audit/run_audit.sh diff       # 101-case three-way differential
-sh packages/http1/audit/run_audit.sh probe      # queue / drip / O(n^2) probes
-sh packages/http1/audit/run_audit.sh fuzz       # 200k-case mutation fuzz
-sh packages/http1/audit/run_audit.sh bench      # adversarial head-to-head (scripts/bench_compare.py)
-# A single test, directly:
-pionc test --json -p http1_redteam_audit packages/http1/audit
-```
-
-Build output, Cargo lockfiles, corpora and logs go to `$AUDIT_OUT` (default `$TMPDIR/pion-http1-audit`). `git status --porcelain --ignored` stays clean.
-
-| Path | What it is |
-|---|---|
-| `tests/redteam_test.pion` | 33 tests. 21 `p1_*`/`p2_*` tests assert the correct behaviour and **currently FAIL**. 12 `control_*` tests must PASS. |
-| `diff/` | Corpus generator plus Go and Rust runners. The Pion runner is `probe diff`. `compare.py` joins the three outputs. |
-| `probe/` | Mutation fuzz, `ChunkedDecoder` queue retention, 1-byte drip cost, and Sans-IO O(n²) re-parse. |
-| `bench/` | Adversarial corpora and three runners for `scripts/bench_compare.py`. SHA-256 is verified identical across implementations. |
-
-**Current result:** `total=33 passed=12 failed=21`. The 21 failures are the findings below. All 12 controls pass. The differential shows Pion disagreeing with at least one reference on 56 of 101 cases. Most of those are Pion being deliberately stricter; the table under "Differential summary" separates the defects from that.
-
----
 
 ## P0
 

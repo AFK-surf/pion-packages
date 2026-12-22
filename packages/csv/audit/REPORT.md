@@ -1,5 +1,13 @@
 # Red-team audit: `packages/csv` (Pion) vs Rust `csv =1.4.0` / Go `encoding/csv`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/csv/audit/REPORT.md) · Audited revision: `dab6e75`
+
+- Findings by severity: p1: 4, p2: 5, unspecified: 7. Recorded status: unspecified: 16.
+- Disposition: no later disposition recorded for 16 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `AFK-surf/pion-packages` `origin/feat/pkg-csv` @ `dab6e75`, branch `audit/redteam-csv`.
 Nothing outside `packages/csv/audit/` was changed.
 
@@ -8,39 +16,9 @@ Nothing outside `packages/csv/audit/` was changed.
 | Rust `csv` | **1.4.0** (resolves `csv-core` **0.1.13**, pinned in `tools/rust_ref/Cargo.lock`) | every behaviour claim (reader + writer), benchmarks |
 | Go `encoding/csv` | go 1.27.3 stdlib | benchmarks |
 
-Machine: Apple M5 Max (18 cores, Darwin arm64), pionc 0.1.0, cargo 1.100, go 1.27.3,
 node 24.22. The machine is shared (load average 14-17 during the runs). Benchmarks are interleaved
 `scripts/bench_compare.py` runs (warmup 1, 5 rounds, stdout SHA-256 identical across all implementations);
 conclusions only rely on gaps far larger than the run-to-run spread (~5-10 %).
-
-## Reproduce
-
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-sh packages/csv/audit/run_audit.sh                 # everything, ~5 min; logs in /tmp/pion-csv-audit/logs
-sh packages/csv/audit/run_audit.sh --quick         # smaller fuzz, 3 bench rounds
-SECTIONS="build tests" sh packages/csv/audit/run_audit.sh   # sections: build tests probes fuzz dos bench clean
-pionc test --json -p csv_redteam_audit packages/csv/audit   # failing-test evidence alone (~2 s)
-python3 packages/csv/audit/diff/probes.py         # hand-written probes, both outputs side by side (needs `build`)
-```
-
-`run_audit.sh` exits 1 while any `fN_*` test fails. `pionc test packages/csv` (the package's own suite,
-24 tests) is unaffected by `audit/` and still passes.
-
-Result of `pionc test -p csv_redteam_audit packages/csv/audit` today: **18 tests, 11 failed (every failure
-is a finding below), 7 passed (controls / pinned divergences)**.
-
-## Layout
-
-| path | what |
-| --- | --- |
-| `redteam_test.pion` | `fN_*` tests assert the correct / Rust behaviour (FAIL now, PASS once fixed); `control_*`, `dN_*` pass and pin parity |
-| `tools/rust_ref/` | Rust `csv =1.4.0` driver (`rust_ref`: differential; `rust_bench`: benchmarks) |
-| `tools/pion_cli/` | Pion driver, same case/output format; 5 variants: `read-string` (fast path), `read-bytes`, `read-fresh` (`next_record`), `write`, `write-rec` |
-| `diff/fuzz_diff.py` | differential fuzz over the full config matrix, batched greedy minimizer, automatic root-cause mapping, residual check, writer round trip, wasm32-vs-native |
-| `diff/probes.py` | the brief's hand-written attack list, Pion vs Rust side by side |
-| `dos/dos_probe.py` | O(n^2) scaling probe |
-| `bench/` | adversarial corpora (`gen_adversarial.py`), Pion / Go benchmark drivers (Rust one is `tools/rust_ref/src/bench.rs`) |
 
 ## Summary
 
@@ -66,37 +44,6 @@ lone continuation, truncation, 4-byte window edge, exact `field` / `valid_up_to`
 errors (no stale spans), the writer's quoting rules (comment char, custom escape, `Terminator::Any`),
 round trip (6,400 written outputs re-read by both libraries: 0 lossy), wasm32 (133,816 differential runs
 byte-identical to native), and DoS scaling (every adversarial pattern linear).
-
----
-
-## Differential fuzz (what was run)
-
-`diff/fuzz_diff.py 40000 10000 4180` (seeded, reproducible). Config matrix per case: `delimiter`
-`, ; \t |`, `quote` `" '`, `double_quote`, `escape` None/`\`, `comment` None/`#`, `quoting`, `trim`
-None/Headers/Fields/All, `terminator` CRLF / LF / Any(`\n`) / Any(`\r`) / Any(`0x1E`), `has_headers`,
-`flexible`; 30 % of cases forced to the default config so the `read_record_fast` path is hit. Inputs mix
-the config's special bytes, `\r`, `\n`, `\r\n`, ` \t\x0B\x0C`, doubled quotes, BOMs, multibyte and
-Unicode-space text, and (15 % of cases) invalid UTF-8 (`FF`, `C0 AF`, `ED A0 80`, `F4 90 80 80`, truncations).
-Every case runs through Rust and three Pion reader variants (`from_bytes`, `from_string` = fast path,
-`next_record` = fresh records), and every divergence is classified:
-
-```
-reader: 40000 cases, 23594 divergent (positions account for most: D1)
-  residual content divergences after neutralizing trim/comment/LF/has_headers: 252 of 12475
-     127  F9-header-error-drops-length-check
-     125  D7-error-precedence-UnequalLengths-vs-InvalidUtf8
-  root causes of the minimized sample (fuzz hits):
-     120  D1-position-semantics          60  F1-hdr0-first-row-error-dropped
-      43  F5-line-numbers-from_string-vs-from_bytes   33  F6/D4-trim-semantics
-      20  D3-comment-termination         7  D2-terminator-LF-is-CRLF
-writer: 10000 cases: 505 F7-nonnumeric-nan-inf, 174 F8-never-single-empty-field, nothing else
-round trip (Necessary/Always): 6400 outputs re-read: 0 lossy in all four writer x reader pairs
-wasm32: read-bytes 40000 / read-string 36908 / read-fresh 36908 / write 10000 / write-rec 10000: identical to native
-```
-
-The residual check re-runs **every** content-divergent case with the known root-cause features switched
-off; everything left is classified (F9, D7) and **0 are unexplained**. Zero-field writer records are
-excluded from the writer fuzz because they always hit F4.
 
 ---
 
@@ -284,32 +231,3 @@ d. **Per-record overhead**: 1M one-byte records take 3.5x Rust (dos probe), `rea
 
 (D6 is from reading `csv-1.4.0/src/writer.rs:918-927, 1128-1129`; the differential driver stops at the first writer error so it
 does not compare partial output.)
-
-## DoS / complexity (`dos/dos_probe.py`)
-
-t(4N)/t(N), best of 3, includes process start-up; ~4 = linear, ~16 = quadratic.
-
-| pattern | N | Pion t(N) / t(4N) ms | ratio | Rust t(N) / t(4N) ms | ratio |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| one 8 MB quoted field of `""` | 1M | 11.8 / 41.2 | 3.48 | 6.7 / 18.2 | 2.73 |
-| 10k-column rows | 100 | 12.9 / 41.7 | 3.24 | 6.5 / 18.2 | 2.79 |
-| comment-line flood (`Trim::All` + `#`) | 1M | 8.9 / 23.1 | 2.61 | 14.5 / 47.9 | 3.30 |
-| blank-line flood | 4M | 6.9 / 19.5 | 2.84 | 8.0 / 21.1 | 2.65 |
-| escape flood in one field | 1M | 10.7 / 35.8 | 3.36 | 6.7 / 17.7 | 2.65 |
-| text after closing quote, every field | 100 | 5.6 / 13.8 | 2.48 | 4.3 / 8.0 | 1.89 |
-| 1M one-byte records | 1M | 32.6 / 120.4 | 3.69 | 11.1 / 34.1 | 3.08 |
-
-No super-linear pattern found. The real DoS surface is F2 (infinite loop on a recoverable error), not
-complexity. `read_all` has no total-size limit (neither has Rust's `records().collect()`); memory is
-bounded by input size x the 1.65x overhead above, plus a fast-path `Record` keeps the whole input
-`String` alive (its `backing_string()` is the input).
-
-## Benchmark fairness notes (`packages/csv/bench/`)
-
-- `pion_read` reads fields via `field_start` / `field_end` spans on the backing string; `rust_read` uses
-  `StringRecord::get` (also zero-copy) and `go_read` gets allocated strings. The access pattern is fair;
-  the UTF-8 validation is not (Pion none, Rust every record, Go none) — see P1-perf.
-- Both rounds parse the same in-memory `String`; with one pass the fixed start-up share grows and Pion
-  falls behind Go too (51.7 vs 48.4 ms on the same 15 MB corpus).
-- The write benchmark only covers `QuoteStyle::Necessary` with the default delimiter, the one inlined hot
-  path in `Writer::write_record`; other styles/delimiters go through `write_field_span`.

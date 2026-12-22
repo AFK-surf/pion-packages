@@ -1,5 +1,13 @@
 # Red-team audit: `packages/json5` @ `b9f6a1f` (`feat/pkg-json5`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/json5/audit/REPORT.md) · Audited revision: `b9f6a1f`
+
+- Findings by severity: p0: 2, p1: 2. Recorded status: unspecified: 4.
+- Disposition: no later disposition recorded for 4 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 This is the case against the pure Pion JSON5 v2.0 / JSONC / RFC 6901 / RFC 6902 package. Each finding was run on the
 same bytes, on the same machine (Apple M5 Max (Darwin arm64), macOS 27.0.1, 2026-11-23), against:
 
@@ -12,31 +20,6 @@ same bytes, on the same machine (Apple M5 Max (Darwin arm64), macOS 27.0.1, 2026
 
 The audit modified nothing under `packages/json5/src/**`, the package's `*_test.pion`, or anything outside
 `packages/json5/audit/`.
-
-## How to reproduce
-
-```sh
-export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
-pionc test packages/json5/audit                       # 10 p*_ exhibits FAIL, 5 ctl_* controls pass; package's own 241 still pass
-sh packages/json5/audit/run_audit.sh                  # every stage (~25 min, the depth bisection is most of it)
-sh packages/json5/audit/run_audit.sh ident bench      # selected stages
-```
-
-Every build, corpus and result goes to `$OUT` (default `/private/tmp/pion-json5-audit`). The worktree stays clean.
-
-| file | purpose |
-|---|---|
-| `redteam_test.pion` | 10 failing exhibits (`p1_*`, `p2_*`) and 5 passing controls (`ctl_*`). |
-| `driver/` | Pion differential driver with modes `parse`, `idscan`, `numfmt`, `ptr`, `patch`, `diffrt`, `deep`, `wide` and `adv`. |
-| `oracle/node/oracle.mjs` | The same CLI over json5@2.2.3 and fast-json-patch@3.1.1. |
-| `oracle/rust/` | The same CLI over json5 1.3.8, serde_json 1.0.140 and json-patch 4.2.0. A custom value type keeps ±Infinity, NaN and key order. |
-| `tools/gen_cases.py` | Deterministic corpora: 60,000 doubles, 37,995 numeric literals, 142 JSON5 and 163 strict-JSON syntax vectors, pointer and patch vectors, 2,000 random diff pairs. |
-| `tools/compare.py`, `tools/compare_idscan.py` | Line-by-line differential reports. The idscan report groups disagreements by Unicode range. |
-| `tools/depth_bisect.py` | Finds the nesting depth at which each probe first crashes, in all 4 build modes. |
-| `tools/gen_bench.py` | Adversarial benchmark corpora (A1–A8). |
-| `run_audit.sh` | One command for every stage. |
-
-Every number below comes from a fresh `run_audit.sh` run, except the depth table. That table comes from `tools/depth_bisect.py` on the same driver source.
 
 ## Verdict
 

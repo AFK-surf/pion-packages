@@ -1,8 +1,15 @@
 # `packages/glob` 红队审计报告
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/glob/audit/REPORT.md) · Audited revision: `7a40e8f`
+
+- Findings by severity: p0: 4, p1: 4, p2: 3. Recorded status: unspecified: 11.
+- Disposition: no later disposition recorded for 11 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - 被审版本：`origin/main` `7a40e8f`（含性能提交 `d12eead`）
 - 对照：Rust `globset 0.4.21`、`ignore 0.4.34`（`--release`，`oracle/Cargo.lock` 锁定）、`git 2.54.0 check-ignore`
-- 环境：Darwin arm64（共享机，负载高），所以基准用 **user+sys CPU 时间**，不用墙钟
 - 一键复现：`sh packages/glob/audit/run_audit.sh`（`--quick` 跑小基准）；单跑失败测试：`pionc test packages/glob/audit`
 
 ## 结论

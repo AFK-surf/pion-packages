@@ -1,9 +1,16 @@
-# Red-team audit: `packages/openapi` v0.1.0 (RT-openapi, Wave 15)
+# Red-team audit: `packages/openapi` v0.1.0 (RT-openapi, )
+
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/openapi/audit/REPORT.md) · Audited revision: `ad06774`
+
+- Findings by severity: p0: 1, p1: 12, p2: 11. Recorded status: unspecified: 24.
+- Disposition: no later disposition recorded for 24 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
 
 - **Target**: `origin/feat/pkg-openapi` @ `ad06774` (source untouched; this branch only adds `packages/openapi/audit/**`).
 - **References**: OpenAPI 3.0.3 / 3.1.0, JSON Schema 2020-12, RFC 3986 / 6901 / 9110, Go `github.com/getkin/kin-openapi v0.131.0`
   (`openapi3` loader + `doc.Validate`, `routers/gorillamux`, `openapi3filter` with `NoopAuthenticationFunc`, `IncludeResponseStatus`).
-- **Toolchain**: `pionc` from `AFK-surf/pion@66d2b4b`, `go1.27.3 darwin/arm64` (`-mod=readonly`, modules pinned by `go.sum`), Darwin arm64.
 - **Reproduce**: `sh packages/openapi/audit/run_audit.sh` (sections `unit | diff | modes | dos | bench`). Exits **1** today (open defects);
   a fix branch that leaves `audit/` byte-identical exits **0** once every `p*_` test passes, the differential has `PION-WRONG=0`,
   the 4 modes agree and no DoS probe crashes, traps, times out or exceeds 1 GiB RSS. Artifacts go to `/private/tmp/rt-openapi`.

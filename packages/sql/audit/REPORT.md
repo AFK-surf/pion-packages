@@ -1,5 +1,13 @@
 # Red-team audit: `packages/sql` @ `1425a54` (`feat/pkg-sql`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/sql/audit/REPORT.md) · Audited revision: `1425a54`
+
+- Findings by severity: p0: 5, p1: 6. Recorded status: unspecified: 11.
+- Disposition: no later disposition recorded for 11 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Auditor's brief: find reproducible evidence that the pure-Pion SQL package is worse than the reference it
 models (Rust `sqlparser =0.53.0`) and than the real SQL semantics it claims (PostgreSQL / SQLite).
 Every claim below comes from one command, `sh packages/sql/audit/run_audit.sh` (about 25 minutes; stages
@@ -11,7 +19,6 @@ can be run alone), and every verdict is made by a real engine or by upstream, ne
 | SQLite 3.54.0 (`python3 -m sqlite3`, `executescript` = SQLite's own splitter) | statement smuggling, validity of 47 statements |
 | Rust `sqlparser =0.53.0` (`audit/rust`, `PostgreSqlDialect` / `SQLiteDialect`) | AST equality (`==`, spans ignored) of the input vs Pion's `to_sql()` output; acceptance differential; same deep inputs; benchmark baseline |
 
-Environment: Darwin arm64 (Apple M-series), `pionc 0.1.0` (`AFK-surf/pion@81b8fb0`), cargo 1.100.0,
 node v24.22.2. Build products live in `/private/tmp/pion-sql-audit`; the worktree stays clean.
 
 ## Scoreboard
@@ -207,46 +214,6 @@ case-sensitive consumers and differs from upstream, which keeps `key`. Test: `p1
 - **F16 over-acceptance**: `SELECT $1a$` (PostgreSQL: trailing junk) is accepted as `$1 AS a$`; in the
   SQLite dialect `$a$ x $a$` and `e'\''` are accepted (SQLite: syntax error) — the root of F3.
 
-## Benchmark fairness (`packages/sql/bench`, README W1–W3)
-
-Verdict: **the speed claim survives, but it is inflated about 1.7× by the Rust allocator, and the corpus
-and the SHA gate are weaker than they look.** Pion wins every workload below; it loses none.
-
-1. **Allocator.** The Rust baseline runs on the macOS system allocator. The same oracle rebuilt with
-   `mimalloc` (`audit/rust`, feature `mimalloc`, identical code) is 1.5–2.1× faster. Against that baseline the
-   README's W1 / W3 "4.83× / 4.40×" becomes **2.55× / 2.67×** (re-measured on the package's own `gen_data.py`
-   corpus, same round counts).
-2. **Corpus selection.** The 10 W1–W3 queries all fall inside the subset Pion parses. On a 156-statement
-   PostgreSQL corpus Pion rejects 58 statements, 48 of which upstream parses (F12), so those inputs could not
-   be benchmarked at all. That is not a lie, but it is the "favourable input selection" AGENTS.md §1.3 forbids,
-   unless the README states the subset next to the numbers.
-3. **The SHA-256 gate checks almost nothing.** W1 / W3 print only statement counts and a statement-kind sum.
-   Pion's wrong trees (F6 `'a' || 1 + 2`, F7 `E'\x41'`, F1 `- -1`) produce the same digest as upstream, so a
-   parser that builds wrong ASTs passes the gate. W2 compares token counts only.
-4. **Unequal work.** sqlparser builds per-token spans, keeps whitespace / comment tokens and allocates
-   a far larger AST (15+ dialects). The README says so; with point 1 it explains the gap.
-
-Adversarial workloads (`run_audit.sh bench`, `bench_compare.py`, warmup 1, 5 interleaved rounds, stdout
-SHA-256 identical across all three implementations; median ms, × = speed-up vs system-allocator Rust):
-
-| Workload (input × rounds) | Pion | sqlparser | sqlparser + mimalloc | Pion vs mimalloc |
-|---|---:|---:|---:|---:|
-| package W1 corpus, parse (10 queries × 2000) | 92.3 | 411.5 | 234.8 | **2.55×** |
-| package W3 corpus, parse → to_sql → reparse (× 1000) | 95.6 | 423.3 | 255.1 | **2.67×** |
-| 200 × (400-term `+` chain + 400-term `OR` chain), parse (1.26 MB × 5) | 199.0 | 923.4 | 602.0 | 3.03× |
-| same, round trip | 355.0 | 1688.3 | 1077.5 | 3.04× |
-| 20 × `IN (10,000 numbers)`, parse (1.18 MB × 5) | 88.6 | 434.8 | 265.7 | 3.00× |
-| same, round trip | 191.4 | 951.6 | 574.1 | 3.00× |
-| quote-heavy literals (`''`, `E'\''`, `$q$`, `""`), parse (1.68 MB × 5) | 30.0 | 66.5 | 31.9 | **1.07×** |
-| same, round trip | 49.3 | 126.4 | 74.9 | 1.52× |
-| 30,000 malformed statements, error path (× 20) | 268.5 | 1078.3 | 695.5 | 2.59× |
-| `split_statements` of a 1.45 MB script (× 10) | 88.3 | 275.7 | 181.3 | 2.05× |
-| whole-script parse, 18,000 statements (× 5) | 169.0 | 547.6 | 349.5 | 2.07× |
-
-Peak RSS: Pion is lower everywhere except the quote-heavy literal file (6.3 MiB vs 4.7 MiB) and the
-operator chains (6.4 MiB vs 5.3 MiB, system allocator). The Rust "split" baseline is an emulation
-(tokenize + depth-0 `;`), since upstream has no splitter.
-
 ## Controls (attacks the package survives)
 
 - Quoted identifiers / strings / dollar bodies with `"`, `'`, `\`, `;`, `--`, `/*`, keywords as quoted
@@ -260,15 +227,3 @@ operator chains (6.4 MiB vs 5.3 MiB, system allocator). The Rust "split" baselin
 - Depth guard: 400 parentheses / 200 subqueries are rejected cleanly; with `max_depth = 128` all 9 guarded
   shapes survive all stages in all 4 build modes (`ctl_depth_guard_rejects_deep_parens_and_subqueries`, deep Part 2).
 - Native and wasm32 (debug / release) produce byte-identical results on all differential inputs.
-
-## Reproduce
-
-```sh
-sh packages/sql/audit/run_audit.sh                          # all stages
-sh packages/sql/audit/run_audit.sh tests security diff      # the fast part (~1 min)
-OUT=/some/tmp PG_PORT=55440 sh packages/sql/audit/run_audit.sh deep
-```
-
-Layout: `redteam_test.pion` (exhibits + controls), `driver/` (Pion probe / pexpr / split / deep / adv
-driver, 4 build modes), `rust/` (sqlparser 0.53 oracle, optional `mimalloc` feature), `scripts/`
-(`security.py`, `differential.py`, `wasm4.py`, `depth.py`, `scale.py`, `gen_adv.py`, `common.py`).

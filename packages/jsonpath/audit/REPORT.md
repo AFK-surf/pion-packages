@@ -1,7 +1,14 @@
 # `packages/jsonpath` red-team audit
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/jsonpath/audit/REPORT.md) · Audited revision: `2cadac9856c1dabe3d0ae4dfb5cc97218887b9a8`
+
+- Findings by severity: p0: 2, p1: 2, p2: 5. Recorded status: unspecified: 9.
+- Disposition: no later disposition recorded for 9 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - **Target**: `packages/jsonpath` at `origin/feat/pkg-jsonpath` @ `2cadac9856c1dabe3d0ae4dfb5cc97218887b9a8`
-- **Toolchain**: `pionc 0.1.0 (arm64_apple, self-hosted)`, Node.js wasm runtime `~/.pion/share/pion/pion_wasm_rt.mjs`, Darwin arm64
 - **Oracles**: official [`jsonpath-compliance-test-suite`](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite) `cts.json` vendored at commit `20ebdcce5008c8a777ee9c80ad853ecf606950b5` (sha256 `f4ab5e3d…1d36`, 715 cases); Rust `serde_json_path 0.7.2` + `json-patch 4.2.0` + `jsonptr 0.7.1` + `serde_json 1.0.154` (`preserve_order`), locked by `audit/rust_oracle/Cargo.lock` and built with `--locked`.
 - **Reproduce**: `sh packages/jsonpath/audit/run_audit.sh` (add `--bench` for the benchmark fairness split). Artifacts go to `/private/tmp/rt-jsonpath-audit`. The script exits non-zero while any finding below is unfixed. A fix branch should pass with exit 0 without changing anything under `audit/`.
 

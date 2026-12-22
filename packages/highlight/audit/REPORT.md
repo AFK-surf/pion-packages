@@ -1,18 +1,14 @@
 # Red-team audit: `packages/highlight` vs prismjs / shiki
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/highlight/audit/REPORT.md) · Audited revision: `7a40e8f`
+
+- Findings by severity: p0: 12. Recorded status: unspecified: 12.
+- Disposition: no later disposition recorded for 12 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `AFK-surf/pion-packages` `origin/main` `7a40e8f`, `packages/highlight` (untouched). Machine: Apple M5 Max (Darwin arm64), `pionc 0.1.0`, Node v24.22.2, reference engines **prismjs 1.30.0** and **shiki 3.23.0** (TextMate grammars, the same ones VS Code uses). Rust `syntect` / tree-sitter were not run: this machine has no `cargo`.
-
-## Reproduce
-
-```sh
-export PATH="$HOME/.pion/bin:$PATH"
-pionc test --json packages/highlight/audit         # 35 red-team tests, all 35 FAIL (the shipped 204 still pass)
-sh packages/highlight/audit/run_audit.sh            # everything below (~4 min); AUDIT_QUICK=1 skips the 1 MiB sweep
-```
-
-`run_audit.sh` installs prismjs and shiki once into `~/.cache/hl-audit-ref` (override with `HL_AUDIT_REF`) and writes its build and inputs to a temp dir, so the worktree stays clean.
-
-Layout: `redteam_test.pion` holds the failing tests. `probe/` is a CLI that dumps spans, incremental spans, HTML and timed loops. `bench/` holds the differential, incremental, UTF-8/XSS and benchmark drivers. `cases/` holds the tricky fixtures. The test file is at `audit/redteam_test.pion` rather than `audit/tests/`, because `pionc test` only finds `*_test.pion` at the package root and under `src/`. A file in `tests/` is silently never run.
 
 ## Verdict
 

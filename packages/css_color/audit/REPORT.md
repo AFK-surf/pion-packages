@@ -1,12 +1,19 @@
 # Red-team audit: `packages/css_color` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/css_color/audit/REPORT.md) · Audited revision: `7e78a4b8ba71cb7c2170877559dbc59daa5d5e01`
+
+- Findings by severity: p1: 2, p2: 14. Recorded status: fixed: 16.
+- Open: 0
+- Recorded review rounds: 1 (verified at `576f406`)
+<!-- docs:end:audit_reports -->
+
 - **Target**: `origin/feat/pkg-css-color` @ `7e78a4b8ba71cb7c2170877559dbc59daa5d5e01`. Read in full: `src/{types,named,math,space,parser,mix,format,css_color_test}.pion`, `bench/`, `wasm_smoke/`, `README.md`, `pion.toml`.
 - **Deliverable**: `packages/css_color/audit/` only (branch `audit/pkg-css-color`). No file outside `audit/` was changed.
 - **Reproduce**: `sh packages/css_color/audit/run_audit.sh` (about 25 s warm, offline once the cargo registry holds `color 0.3.3`). Sections: `build cases unit determinism oracles gamut dos api portability smoke bench harness docs`.
 - **Exit status**: `1` while any P0 condition reproduces, `0` otherwise. Open P1/P2 findings are printed as `OPEN` and fail the run only with `STRICT=1`.
   - P0 conditions: a crash, trap or timeout on any input; a native-vs-wasm32 or debug-vs-release byte difference; a divergence from WPT, Chrome, `color 0.3.3` or `spec_ref.py` that no open finding explains; software math error > 1e-9 of the range; a failing `control_*` case; a DoS budget breach; a gamut-mapping invariant violation; a `wasm_smoke` output or SHA-256 that differs from `README.md`; bench output that is not byte-identical; a gate that misses an injected bug.
   - `README.md` numbers (smoke SHA-256 and output line, wasm sizes, differential case counts, bench medians and speed-ups) are parsed from `README.md` at run time by `diff/readme.py`; `run_audit.sh` contains none of them. A fix branch can therefore make `STRICT=1` pass **without editing `audit/`**.
-- **Toolchain**: pionc 0.1.0 (arm64_apple, self-hosted), node v24.22.2 (`pion_wasm_rt.mjs`), cargo 1.100.0 + `color =0.3.3` (locked `Cargo.lock`), python3 3.9 stdlib, macOS arm64. Oracles: WPT `css/css-color/parsing` @ `6a5adcd6` (2026-11-24), Google Chrome for Testing 159.0.8154.6 headless shell (golden files), CSS Color 4 / 5 Editor's Drafts retrieved 2026-11-24.
 
 ## Verdict
 
@@ -19,79 +26,6 @@
 `run_audit.sh` exits **0** on the baseline (`AUDIT PASS (0 P0)`, with OPEN lines for P1-1, P1-2 and P2-1…P2-14). `STRICT=1 sh packages/css_color/audit/run_audit.sh` exits **1**.
 
 **Contradiction with the brief.** The brief says `0% + 0%` "必须报错". The CSS Color 5 ED changes list says *"Remove the 'invalid if sum to zero' wording for color-mix(), per WG resolution"* and *"if the percentages sum to zero, return transparent"*. The pinned WPT vectors expect, for example, `color-mix(in srgb, color(srgb .1 .2 .3) 0%, color(srgb .5 .6 .7) 0%)` → `color(srgb 0.3 0.4 0.5 / 0)`, and Chrome 159 accepts it. css_color still rejects it, as its own test `src/css_color_test.pion:473` requires. The audit therefore reports the rejection as non-conformant (P2-6) rather than as a control. The brief's other syntax expectations all match the package and WPT: comma/space mixing, `rgb(255, 50%, 0)` rejected, `rgb(255 50% 0)` accepted, non-ASCII whitespace, `>100%` / negative mix percentages, and invalid channel names.
-
-### What holds (measured, all 4 modes)
-
-- **Static red lines** (`portability`): 0 `extern "C"`, 0 `World`, 0 imports, 0 `[dependencies]`, 0 module-level `let mut`, 0 module-level containers. The 10 module-level `let`s are all `Double`/`Int` scalars. `parse(..)`'s `Result`, `Color`, `ColorSpace` and `HueInterpolation` all compile across a `spawn` boundary (`Send`).
-- **Determinism** (`determinism`): every corpus, gamut mapping, DoS bomb and the API sweep is byte-identical across the 4 modes. Doubles are compared as IEEE-754 bits (see toolchain note T-1). `wasm_smoke` prints the README line in all 4 modes, with SHA-256 `74a74237…` = README.
-- **Named colors**: all 148 + `transparent` are correct in lower, UPPER and mIxEd case, with leading/trailing `\t\n\r\f` and space. NBSP, `\v`, U+3000, U+FEFF, U+2028, U+0085 and NUL are rejected anywhere (Chrome agrees, 796/796). `currentcolor`, system colors and CSS-wide keywords are rejected by design (out of scope).
-- **Syntax matrix** vs Chrome (`syntax` 1 117 inputs):
-  - Legacy/modern separation is exact: `rgb(255, 0 0)`, `rgb(255, 0, 0 / 0.5)`, `rgb(255 0 0, 0.5)`, `rgb(255, 50%, 0)`, `hsl(120, 100, 50)`, `none` in legacy, wrong arity, units, trailing garbage, `rgb (`.
-  - Every angle unit, with negative and large (< 2^52 turns) angles, normalises like Chrome.
-  - All 9 `color()` spaces with `%`, `none` and alpha forms are accepted; unknown spaces are rejected.
-  - The only divergences are P2-4/P2-5 (`calc()`), P2-12 (1e300rad, ill-conditioned) and unclosed `(` at EOF. CSS auto-closes the latter; rejecting it is a reasonable library choice.
-- **Numeric accuracy**:
-  - `color =0.3.3` (f32): 6 000/6 000 random colors in 14 source forms × 14 target spaces agree to 3.1e-5 of the range; named and hex agree to 1e-7.
-  - Chrome: 6 000/6 000 within its float32 tolerance.
-  - `spec_ref.py` (`compare.py spec … auto`): **every target ≤ 1e-9** (sRGB/P3/a98/rec2020/XYZ/Oklab ≈ 1e-13; Lab/LCh ≈ 1e-12). The gate first uses the ED's constants; if they fail, it retries with css_color 0.1.0's pre-2023 Bradford and/or ProPhoto constants and routing. Passing only with old constants means P2-2; failing with every set is a P0 math error. It also accepts an origin normalised the ED's powerless way, which is what a P2-8 fix does, and reports P2-8 while a build does not do it.
-  - The sRGB, Display-P3, A98, Rec.2020 and Oklab matrices equal the ED's rational matrices to ≤ 2.2e-16.
-- **`color-mix()`**:
-  - All 14 spaces and 4 hue modes are covered, crossing 0/360, exactly 180° apart (shorter goes increasing, as the ED specifies), one or both hues `none`, alpha `0`/`none`, and percentage normalisation (`< 100%` alpha multiplier, `> 100%` scaling, one or both omitted, `-10%` / `150%` rejected).
-  - Every divergence from Chrome/WPT is P2-6/7/8/11 or Chrome noise (below).
-  - Versus `color 0.3.3`, 685/752 mixes agree to 2e-3. The rest are P2-11 or `color`'s own gaps: no `none`-alpha carry and f32 powerless thresholds. This comparison is informational.
-- **Relative colors / `calc()`**:
-  - Channel keywords work in any case (`R G B`).
-  - Invalid channel sets (`rgb(from red l c h)`) are rejected.
-  - Precedence and parentheses are correct: `2 + 3 * 4`, `(2 + 3) * 4`, `64 / 4 / 2`.
-  - Unbalanced parentheses and empty `calc()` are rejected.
-  - Division by zero and NaN never reach a color: they are rejected (P2-5 describes what CSS does instead).
-  - `calc()` results that overflow are rejected as `NonFiniteValue`.
-- **DoS** (`dos`, 228 bombs + all 145 prefixes of a nested expression, native and wasm32): no crash; worst 0.27 ms natively.
-  - Nesting: `color-mix` 32 levels OK, 33/64/600 levels `MaxDepthExceeded`. Full binary `color-mix` trees of depth 1–9 grow linearly in time per byte; depth 10 exceeds 16 KiB.
-  - `calc()`: parenthesis/`calc()`/unary bombs up to 5 000 deep; 4 000 terms.
-  - Numbers and length: 10 000 / 16 000 × `9`, `0.(10 000 zeros)1`, `1e9999`, `1e-9999`, a 5 000-digit exponent; 16 384 B accepted, 16 385 B and 1 MiB rejected.
-  - Garbage and extremes: NUL, invalid UTF-8, lone-surrogate bytes, overlong NUL; gamut mapping of `oklch(0.5 1e300 30)`, `lab(50 1e300 0)` and `color(xyz 1e300 …)`.
-- **API sweep** (`api`): `Color::new` in all 14 spaces with {0, −0, ±1e-12, 5e-324, 0.5, 1, 100, ±360, ±1e6, ±1e300, NaN, ±Inf} in every channel goes through `convert` × 14, `to_gamut` (sRGB, P3), `to_rgba8`, `to_rgba8_clamped`, `to_css`, `to_hex`, `relative_luminance`, `contrast_ratio` and `mix` × 14 (32 368 calls).
-  - No hang, no trap. Every `to_rgba8` value is within 0..255, and no `nan`/`inf` text appears in `to_css`.
-  - Non-finite coordinates come only from overflowing inputs (|v| ≥ 1e300; 664 calls); none come from |v| ≤ 1e6.
-- **Gamut mapping** (`gamut`, 1 424 origins → sRGB, P3, rec2020, a98, ProPhoto, sRGB-linear, hsl, hwb):
-  - Every result is in gamut, and in-gamut origins come back bit-identical.
-  - L ≤ 0 maps to black and L ≥ 1 to white; chroma never increases.
-  - The brief's cases `oklch(0.7 0.4 150)`, `color(rec2020 1 0 0)` and `color(display-p3 0 1 0)` are mapped.
-  - ΔE_OK to the ED algorithm (float64) is ≤ 0.0005 for 1 423/1 424 cases. The exception is P2-10.
-- **WCAG**: `relative_luminance` matches the WCAG 2.1 formula to 1e-12 for 2 024 in-gamut sRGB colors; contrast(white, black) = 21, contrast(white, `#767676`) = 4.54.
-- **Bench** (`bench`, shipped `run_bench.sh` re-run):
-  - stdout SHA-256 is identical across implementations and rounds, with warmup 1 and 5 rounds.
-  - Measured speed-ups 0.44x (README 0.46x) and 0.28x (README 0.28x), so the README's statement that Pion is 2.2x / 3.6x **slower** than `color 0.3.3` is honest.
-  - Both sides do the same work (parse + sRGB convert + clamp), and an accumulator printed to stdout prevents dead-code elimination. Pion computes in f64 and `color` in f32, as the README states.
-  - The shipped differential oracle reproduces its README numbers (2 562 = 2 042 + 360 + 160 cases).
-- **Harness** (`harness`): 5 bugs injected into copies of the package are each caught.
-  - `coral` 80 → 81: caught by Chrome named, relative and WPT.
-  - Shorter-hue branches swapped: caught by Chrome mix and WPT.
-  - Depth guard ×1000: caught by the DoS verdicts and `control_dos_guards`.
-  - sRGB matrix coefficient +1e-6: caught by WPT and the `spec_ref` math gate.
-  - Legacy number/percentage mixing allowed: caught by WPT.
-
-### Oracles and how divergences are attributed
-
-- **WPT** (`diff/wpt/`, `PINNED`): `extract.mjs` evaluates the inline scripts of 29 `css/css-color/parsing/*.html` files at the pinned commit with recording stubs. This expands the template loops into 11 654 (kind, specified, expected) vectors. Expected serializations are compared with WPT's own fuzzy epsilon (0.01, or the test's) after converting css_color's result into the expected color space. `none` must match when the spaces are equal.
-- **Headless Chrome 159** (`diff/chrome/*.txt`, recorded with `REFRESH_CHROME=1`; `*.sha256` pins the corpus each golden file belongs to): validity comes from `CSS.supports('color', x)` and the value from computed `color`. The tolerance is 2e-3 of the range (0.02% for 0..100/360 ranges), relative 0.3% outside the reference range, and ±0.5/255 for legacy `rgb()`.
-  - Chrome itself disagrees with **625 of the 11 654** WPT vectors (powerless 251/570, none 251/678; `compare.py chromewpt`).
-  - Two Chrome-side effects are therefore classed as oracle noise and listed, not hidden:
-    - `ORACLE-chrome-powerless` (82): polar mixes or relative colors of near-achromatic inputs, where Chrome keeps float32 noise hues that the ED makes powerless;
-    - `ORACLE-chrome-a98` (52): Chrome's a98-rgb path is off by up to 0.0064. `color(from red a98-rgb r g b)` gives `g = −0.0064` in Chrome, while the exact answer is 0 because red is an a98 primary; css_color matches `spec_ref` to 1e-15.
-  - `ORACLE-ill-conditioned` (9): angles of 1e300rad/grad, where the double rounding of the unit conversion exceeds 360°.
-  - `ORACLE-chrome-color-mix-arity` (0 on the baseline): well-formed single-colour and N > 2 `color-mix()`, which the CSS Color 5 ED grammar (`[ <color> && <percentage>? ]#`) and the pinned WPT vectors accept. WPT also gives their computed values, e.g. `color-mix(in srgb, red, green, blue)` → `color(srgb 0.333333 0.16732 0.333333)`. Chrome 159 rejects them; it still implements exactly two colors.
-  - `ORACLE-wpt-rec2020` (2 WPT vectors): the 2025 ED and WPT moved rec2020 to BT.1886 gamma 2.4. Chrome 159, `color 0.3.3`, `spec_ref.py` and css_color keep the BT.2020 piecewise OETF, so this is an oracle disagreement, not a finding. It is explained by the last fix-model stage. `ORACLE-chrome-rec2020-pre-ED` (0 on the baseline) covers the opposite choice against the Chrome golden.
-- **Rust `color =0.3.3`** (`diff/oracle`, locked): a parse + convert oracle in f32. It parses neither `color-mix()`, relative colors nor `calc()`, and lacks the 7 `grey` aliases.
-- **`diff/spec_ref.py`**: a float64 port of the ED sample code. Matrices are derived from the primaries and white points with rational arithmetic, and match the ED's printed values. It also contains the ED gamut-mapping algorithm and the WCAG formula.
-- **Fix model** (`diff/fixmodel.py`): 8 cumulative candidate fixes applied to copies of `src/`, one per value finding (P1-1, P2-8, P1-2, P2-7, P2-11, P2-12, P2-9, P2-2), plus the oracle stage `ORACLE-wpt-rec2020`.
-  - On a tree that is already (partly) fixed, a patch whose original snippet is gone is skipped. A stage that then fails to compile is reverted to the previous stage's source and binary, so the fix model never causes a P0. The `build` section prints `patches applied / reverted` per stage.
-  - The harness has alternative injection points for each bug. It needs at least 3 of the 5 to be injectable.
-  - A value divergence is attributed to the first stage that makes css_color agree with the oracle, and only if the audited build's output equals the fix model's base output (so an injected bug cannot be "explained" away).
-  - Acceptance divergences are attributed by narrow patterns (`compare.py classify_accept`).
-  - Applying all 8 stages: WPT passes go from 9 849 to 10 349, the package's own 32 tests still pass, and red-team cases P1-1, P1-2, P2-2, P2-7, P2-8, P2-9, P2-11 and P2-12 flip to PASS. The remaining WPT gaps are the acceptance findings P2-4/5/6 and out of scope.
-- **Out of scope** (counted, not findings): `currentcolor` (44 WPT), system colors, CSS-wide keywords, `var()`/`env()` (28), `light-dark()`/`contrast-color()`/`alpha()` (2), math functions other than `calc()` (`sign`, `abs`, `min`, …, 168), length units inside `calc()`, CSS comments/escapes (5), and an unclosed `(` at end of input. The README documents `calc()` as `+ - * /` with parentheses.
 
 ## Findings
 
@@ -247,15 +181,3 @@ The ED clamps only a negative saturation. css_color also clamps S to ≤ 100%. F
 | `diff/spec_ref.py` | float64 ED reference (conversions, gamut mapping, WCAG) |
 | `diff/compare.py`, `diff/gamut.py`, `diff/dos.py`, `diff/readme.py` | comparators and budgets, README claim parser |
 | `diff/fixmodel.py` | the 8 candidate fixes used for attribution; a starting point for the fix branch |
-
-## Re-audit of the fix branch `feat/pkg-css-color-fix` @ `576f406`
-
-- I read the whole `576f406` diff (`src/{format,math,mix,parser,space,types}.pion`, `wpt_test.pion`, README) and found no new P0, P1 or P2.
-- Run on the merged tree (fix sources + this `audit/`): `STRICT=1 sh packages/css_color/audit/run_audit.sh` → `AUDIT PASS (0 P0)`, 0 `OPEN`, exit 0.
-  - WPT: 11 405 pass, 247 out of scope, 2 `ORACLE-wpt-rec2020`, 0 unexplained.
-  - Chrome golden: 0 unexplained. The 5 accepted single-colour / N-ary `color-mix()` inputs are `ORACLE-chrome-color-mix-arity`, confirmed against the WPT expectations above.
-  - The 5 injected bugs are all caught.
-- Behaviour differences that remain, all non-blocking and spec-permitted:
-  1. Infinite results are kept as such. `rgb(from red calc(r / 0) g b)` stores +∞ (`to_css` → `color(srgb calc(infinity) 0 0)`), and a literal `1e400` becomes ∞. Chrome clamps these two to float max (`1.33444e+36` / `3.40282e+38`), but Chrome itself keeps `oklch(0.5 calc(infinity) 30)` and gives `oklab(calc(NaN) …)` for `color-mix(in oklab, lab(50 1e400 0), blue)`. No trap, `to_rgba8` stays within 0..255, and `to_css` re-parses.
-  2. Modern `hsl()` no longer clamps L, which follows the ED text. Chrome 159 clamps L, and no WPT vector covers it.
-  3. `src/wpt_test.pion` ports 8 selected WPT-derived tests rather than all 11 654 vectors. The full pinned suite runs in `audit/`.

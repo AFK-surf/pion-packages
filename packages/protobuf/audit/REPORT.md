@@ -1,33 +1,18 @@
 # 红队审计报告：Pion `packages/protobuf` @ `8df2404`（`feat/pkg-protobuf`）
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/protobuf/audit/REPORT.md) · Audited revision: `8df2404`
+
+- Findings by severity: p0: 4, p1: 7, p2: 5. Recorded status: unspecified: 16.
+- Disposition: no later disposition recorded for 16 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 对照实现：
 
 - Go [`google.golang.org/protobuf`](https://pkg.go.dev/google.golang.org/protobuf) **v1.36.6**：`protowire`、`dynamicpb`、`protojson`。`.proto` 编译用 [`bufbuild/protocompile`](https://github.com/bufbuild/protocompile) **v0.14.1**，它的检查规则与 protoc 一致。
 - Rust [`prost`](https://crates.io/crates/prost) **=0.13.5**（`--release`）。prost 没有动态反射，所以只参与线格式三方对拍。
 
-环境：Apple M5 Max (Darwin arm64，`pionc 0.1.0` @ `AFK-surf/pion@8d110a3`，node 跑 wasm32），2026-11-23。整机同时有其他负载，时间请看同一轮交替运行得出的**倍率**，绝对值仅作参考。
-
-## 一键复现
-
-```sh
-export PATH="$HOME/.pion/bin:$PATH"
-sh packages/protobuf/audit/run_audit.sh          # 全量，约 2 分钟
-QUICK=1 sh packages/protobuf/audit/run_audit.sh  # 跳过 250 KB 默认参数合并 DoS（单次约 13 s）
-cd packages/protobuf && pionc test --json audit  # 只跑红队单测：31 个 redteam_* FAIL = 31 条证据，13 个 control_* PASS
-```
-
-构建产物、Go/Cargo 缓存、输入和日志全部写到 `$AUDIT_OUT`（默认 `/private/tmp/rt-protobuf`），不写进 git worktree。原有的 `pionc test packages/protobuf`（26 个测试）不受影响，仍然全部通过。
-
-| 文件 | 作用 |
-|---|---|
-| `redteam_test.pion` | 31 个 `redteam_*`：按 Go/protoc 的实际行为写断言，FAIL 即证据。期望值全部由 `go/cmd/oracle` 实测得出，不是凭记忆写的。另有 13 个 `control_*`：Pion 扛住的攻击，必须保持绿色 |
-| `probe/` · `go/cmd/oracle` · `rust/src/main.rs` | 三方差分探针，协议相同：`<mode> … <hex 行文件>`，每行输出 `OK …` 或 `ERR …`。模式有 `varint` / `tag` / `wire` / `dyn` / `dynall` / `canon` / `schema` / `schemahex` / `deep*` / `bench` |
-| `diff_vectors.py` · `pbvec.py` | 212 个定向向量：A 线格式三方；B DynamicMessage 解码 + JSON + 重编码，对照 dynamicpb/protojson；C `.proto` 解析，对照 protocompile |
-| `fuzz_diff.py` | 6,006 个线格式变异输入 + 2,000 个 `.proto` 变异输入（seed 20261123）。Native、Wasm32、Go 三方都跑：统计崩溃，逐行比 native 与 wasm32 输出，并把每个与 Go 的差异归到具体条目 |
-| `gen_adversarial.py` · `oneshot.py` | 对抗负载（合并炸弹、大 schema、宽消息、5 万条 map、5 万未知字段）；单次运行计时，记录退出码 / 信号与峰值 RSS |
-| `go/go.sum` · `rust/Cargo.lock` | 锁死对照实现的依赖，审计结果可逐字节复现（官方 `bench/` 缺这两个文件，见 F-16） |
-
----
 
 ## 结论速览
 
@@ -202,40 +187,9 @@ cd packages/protobuf && pionc test --json audit  # 只跑红队单测：31 个 r
 - 6,006 个线格式输入 + 2,000 个 `.proto` 输入：两端输出**逐行完全一致**，0 次 trap。`pion_double_to_str` 在 native 端是 `%.15g…%.17g`，在 wasm32 端是 JS 的 `formatG`，fuzz 和 B 节的所有浮点向量结果一致，包括 `-0`、次正规数、`1e+21`。
 - 差异只出现在**栈深度**：wasm32 的极限比 native 低约 10 倍（解码约 500 层 vs 约 5,000 层；构造后释放约 1,000 层 vs 约 25,000 层），见 F-4。默认 `max_depth = 100` 在两端都安全。
 
-## 基准与公平性
-
-### 补上的 DynamicMessage 头对头（Pion `decode_dynamic` vs Go `dynamicpb`，同一份 `.proto`、同一份输入，SHA-256 一致）
-
-| 负载 | Pion 中位数 | Go 中位数 | Pion 倍率 | 峰值 RSS（Pion / Go） |
-|---|---:|---:|---:|---:|
-| 2,000 个 OTel span × 20：解码 | 189.1 ms | 270.6 ms | **1.43x** | 3.75 / 18.14 MiB |
-| 同上：解码 + Proto3 JSON | 230.0 ms | 446.5 ms | **1.94x** | 3.88 / 16.97 MiB |
-| 同上：解码 + 重编码 | 207.8 ms | 358.0 ms | **1.72x** | 3.83 / 17.22 MiB |
-| 5 万条 map × 5：解码 + JSON | 70.5 ms | 211.7 ms | **3.00x** | 13.8 / 40.1 MiB |
-| 5 万条 map × 5：解码 + 重编码 | 97.2 ms | 127.8 ms | **1.32x** | 14.6 / 26.9 MiB |
-| merge_unknown_10000（F-3） | 559.6 ms | 11.0 ms | 0.02x | |
-| bigschema_2000（F-10） | 3,390 ms | 34.9 ms | 0.01x | |
-
-结论：在正常输入上，**Pion 的动态反射路径明显快于 Go dynamicpb**，这一点应该写进 README；落后只出现在 F-3 和 F-10 两种对抗输入上。
-
-### 官方 `bench/` 复测（本机重跑，基线 rust）
-
-| 负载 | Pion | Rust prost | Go | Pion 倍率 |
-|---|---:|---:|---:|---:|
-| decode_spans | 129.3 ms | 61.4 ms | 55.9 ms | 0.48x（README 0.47x） |
-| encode_spans | 51.2 ms | 20.6 ms | 26.1 ms | 0.40x（README 0.43x） |
-| packed_numeric | 28.6 ms | 25.5 ms | 24.1 ms | 0.89x（README 0.94x） |
-
-README 的数字可以复现，误差在噪声以内。
-
 ### F-16 公平性和可复现性问题
 
-1. **缺 `Cargo.lock` / `go.sum`**：`bench/rust` 只钉了 `prost = "=0.13.5"`，传递依赖（`bytes` 本次解析为 1.12.2 等）随时间漂移；`bench/go` 只有 `go.mod`，每次运行都要联网 `go mod tidy`。本审计的 `audit/rust/Cargo.lock` 和 `audit/go/go.sum` 已提交，构建时用 `--locked`。
-2. **三方写法不对等，但方向对 Pion 有利**：Pion 和 Go 都是手写解码（`WireReader::slice_with_str` / `protowire.Consume*`），Rust 是 `#[derive(Message)]` 生成代码。各自都是最快的写法，基本公平。不过 Go 的手写 protowire 比 Go 用户实际常用的 `proto.Unmarshal` 生成代码路径更快，所以 0.47x 这个数对 Pion 偏严，并没有偏袒 Pion。
-3. **旗舰 API 没有基准**：README 主推的 `decode_dynamic`、`to_proto3_json` 没有任何对比数据，而这恰恰是 Pion 领先的地方（见上表）。
-4. **Span 0.43x–0.47x 的瓶颈**（来自代码阅读，**未做采样剖析**：本机 `sample` 在 100 ms 级别的短进程上没能挂上）：(a) `WireWriter::ensure_cap`、`write_raw_bytes`、`write_string_field`、`write_subwriter_field` 都是逐字节循环拷贝（`src/wire.pion:780-1013`），Rust 和 Go 这里是 `memcpy`；`write_string_field` 还要按 `code_unit_at` 逐个取字节。(b) 编码嵌套消息时先写进子 writer 再整体拷回（两遍）；prost 是先算 `encoded_len`，然后一遍写完。(c) 解码时每个 `string` 都要切片出一个新 `String`，每个 `bytes` 都要 `slice` 复制，同时还有 `Span` / `KeyValue` / `SpanEvent` 的堆分配和 `Array::push` 扩容。packed 数值负载用的是专门的快速路径（`read_packed_sint64` / `read_packed_double`），所以能到 0.89x。
-
----
+基准未提交 `Cargo.lock` / `go.sum`，传递依赖可能漂移。审计用的 Rust 和 Go 对照已提交锁文件。Pion 和 Go 使用手写解码，Rust 使用生成代码。Go 手写路径比常用的 `proto.Unmarshal` 更快，0.47× 的对比对 Pion 偏严。README 主推的 `decode_dynamic` 与 `to_proto3_json` 缺少基准。代码阅读提示逐字节拷贝、嵌套 writer 回拷及字符串分配可能影响 Span 的 0.43×–0.47× 结果，原审计未取得采样剖析证据。
 
 ## 修复建议（按优先级）
 

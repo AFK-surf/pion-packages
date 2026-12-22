@@ -1,5 +1,13 @@
 # Red-team audit: `packages/svg` (`feat/pkg-svg` @ `4f97bad`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/svg/audit/REPORT.md) · [Scope](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/svg/audit/REPORT.md#L3) · Audited revision: `4f97bad`
+
+- Findings by severity: p1: 6, p2: 21. Recorded status: unspecified: 27.
+- Disposition: no later disposition recorded for 27 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Scope: `packages/svg/src/**` (path, math, geometry, transform, color, dom, optimize), the 4-mode `wasm_smoke`, and `packages/svg/bench/**`.
 References: Rust `svgtypes =0.15.3`, `roxmltree =0.20.0`, `kurbo =0.11.3` (pinned in `oracle/Cargo.lock`, built with `--locked`), platform libm, independent Python references (W3C SVG 1.1 F.6.5/F.6.6 arc parameterisation, exact cubic extrema, dense Gauss-Legendre arc length, CSS Color 4 `hslToRgb`, SVG 2 §8.2 viewBox equations), CPython expat for optimizer output, and `svgo@3.3.2` (bench lockfile) for optimizer semantics.
 

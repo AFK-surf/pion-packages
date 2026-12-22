@@ -1,80 +1,18 @@
 # Red-team audit: `packages/hls` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/hls/audit/REPORT.md) · Audited revision: `37d0821098dfed86313b82307a9d750552712e5c`
+
+- Findings by severity: p0: 1, p1: 6, p2: 14. Recorded status: fixed: 21.
+- Open: 0
+- Recorded review rounds: 2 (signed off at `5a090a583b098e6f826634232cbfaf20fcacdcbb`)
+<!-- docs:end:audit_reports -->
+
 Target: `origin/feat/pkg-hls @ 37d0821098dfed86313b82307a9d750552712e5c` (pure Pion RFC 8216 + LL-HLS parser,
 validator, resolver and formatter). Specification used: RFC 8216 and its successor draft
 `draft-pantos-hls-rfc8216bis-17` (cited as "bis §x"). Everything in this directory is new; nothing outside
 `packages/hls/audit/` was changed.
 
-```sh
-sh packages/hls/audit/run_audit.sh            # exit 1 while a P0 reproduces, OPEN P1/P2 listed
-STRICT=1 sh packages/hls/audit/run_audit.sh   # exit 1 while anything is OPEN
-sh packages/hls/audit/run_audit.sh <section>  # build static unit cases determinism oracles dos smoke bench inject
-```
-
-## SIGN-OFF: `feat/pkg-hls-fix @ 5a090a583b098e6f826634232cbfaf20fcacdcbb` (2026-11-24)
-
-**Signed off: 0 P0, 0 P1, 0 P2 open.** `5a090a58` changes nothing under `audit/` (`git diff 3b5575e7..5a090a58 --
-packages/hls/audit/` empty) and nothing outside `packages/hls/`. Its diff (`src/parser.pion`, `src/types.pion`,
-`src/utils.pion`, README.md, `hls_security_test.pion`) was read line by line; the four items left open by the
-re-audit below are closed:
-
-| id | fix in 5a090a58 | verified with |
-| --- | --- | --- |
-| P2-6 | unknown tags before the first segment stay in `custom_tags` and are written before the first segment; tags after the last segment go to the new `trailing_custom_tags` (written last); `MediaSegment.keys_before_map : Int` records how many keys precede the MAP | `redteam_p2_6`; extra probes: `CUE-OUT a b CUE-IN c` keeps both positions, `KEY k1, MAP, KEY k2` → `k1, MAP, k2`, `MAP i1, KEY k1, seg, KEY k2, MAP i2, KEY NONE, seg` written in source order |
-| P2-11 | `prev_part_uri` / `prev_part_br_end` reset at every Parent Segment boundary | `redteam_p2_11`: the first part of a new segment with `BYTERANGE="100"` is rejected (`InvalidByteRange`) |
-| P2-12 | README.md line 3: `!Send` AST types "can be handed to a `spawn` closure only by ownership transfer (`move`), or serialized with `format_playlist` and sent as a `String`" | `static` probe: the 5 `Send` types are `Send`, the 5 listed `!Send` types are `!Send`, `move` into `spawn` compiles for each (and runs, native + wasm32); no `Mutex` claim left |
-| P2-14 | `validate_define_value`: IMPORT / QUERYPARAM values longer than `max_line_bytes` or containing `"`, CR/LF/NUL, ASCII or C1 controls are rejected | `redteam_p2_14`; probes with `x\n#EXT-X-ENDLIST` and `k",IV=0x1` → `InvalidVariable` |
-
-Independent run of `STRICT=1 sh packages/hls/audit/run_audit.sh` on `5a090a58` (separate worktree):
-**`no open findings`, `EXIT=0`** — static red lines clean; packages/hls tests 13/13; audit tests 28/28; red-team +
-control cases 28/28 in all 4 modes; 4,280 corpus inputs + API sweep + 14 bombs + wasm_smoke byte-identical in all
-4 modes (wasm_smoke SHA-256 `ccb40399…` = README.md); reference model 0 unexplained divergences (named 236/260
-identical, fuzz 3,678/4,020); 18/18 DoS bombs within budget on native and wasm32 `--release` (P0-1 / P1-3 bombs now
-`LimitExceeded` in ≤ 0.07 s, ≤ 79 MiB); bench 1.39x / 209 MB/s (README 1.35x), second corpus 0.89x (README 0.84x,
-documented); 5/5 injected bugs caught. `sh scripts/verify.sh packages/hls`: PASS, worktree clean.
-
-Notes (not findings): the wasm32 sizes in README.md (237,697 / 235,971 B) predate 5a090a58; measured here
-239,479 / 237,749 B (+0.75 %, inside the 1 % path-dependence tolerance) — refresh them at release. The m3u8-rs
-oracle remains informational.
-
-## Re-audit of `feat/pkg-hls-fix @ 58a5430b` (2026-11-24): not signed off (superseded by the sign-off above)
-
-`58a5430b` changes nothing under `audit/` and nothing outside `packages/hls/` (verified). The full diff
-(`d4f3d1e2..58a5430b`, +1,589 / −362 in `src/`, README, tests, bench, wasm_smoke) was read line by line and the
-whole audit re-run on a separate worktree (`STRICT=1`, the first run below was made before the gates were tightened):
-
-| check | result on 58a5430b |
-| --- | --- |
-| red-team / control cases, 4 modes | 27/27 pass in all 4 modes (all 18 original red-team cases closed) |
-| pionc test (package / audit) | 13/13 · 27/27 |
-| determinism | 4,280 corpus inputs, API sweep, 14 bombs, wasm_smoke: 4 modes byte-identical |
-| reference model | 0 unexplained divergences (named 236/260 identical, fuzz 3,682/4,020) |
-| DoS bombs (native / wasm32 `--release`) | all 18 within budget, 0 crash / 0 OOM / 0 trap: b00/b01 (P0-1) now `LimitExceeded` in 0.02 s / 0.05 s, 19-78 MiB |
-| P1-3 at the new limit | 16,384 defines + 1.4 M references (13.2 MB): 0.06 s native, 0.17 s wasm32 (was 38.7 s). Pion's `Map` uses a per-process random hash seed (native and wasm32, verified with key order across runs), so crafted collisions are not a practical attack; `src/` never iterates a `Map`, so output stays deterministic |
-| bench | 1.40x / 217 MB/s (README 1.35x), second corpus 0.88x (README 0.84x, now documented) |
-| bug injection | 5/5 caught |
-
-Verified closed: P0-1 (aggregate `max_expanded_bytes`, per-kind limits), P1-1 (checked add), P1-2 (parse-time
-overflow rejection + saturating resolver), P1-3 (`Map` + `max_defines`), P1-4 (`keys`, per-KEYFORMAT resolver,
-all keys written), P1-5 (`media_sequence + SKIPPED-SEGMENTS`), P1-6 (custom tag names `#EXT[A-Z0-9-]*`, reserved
-tags refused, client keys `X-[A-Z0-9-]+`), P2-1, P2-2, P2-3, P2-4 (NAME/VALUE DEFINEs no longer written), P2-5,
-P2-7, P2-8, P2-9, P2-10, P2-13 (benchmarks re-measured; second corpus documented).
-
-Not closed (gates added in this commit; `STRICT=1` fails on them):
-
-| id | what is still wrong | repro (input → result on 58a5430b) | where |
-| --- | --- | --- | --- |
-| P2-6 (residual) | unknown tags are kept with their segment only after the first EXTINF / first segment; a tag before the **first** segment is still moved to the end, and KEY / MAP order is kept only as one flag | `#EXT-X-CUE-OUT:30` then segments `a.ts b.ts #EXT-X-CUE-IN c.ts` → formatted `… c.ts\n#EXT-X-CUE-OUT:30` (the ad break now starts after the last segment); `KEY k1, MAP, KEY k2, EXTINF` → written `KEY k1, KEY k2, MAP` (the init section becomes encrypted with k2) | `src/parser.pion` `in_segment_body` (custom tags before the first EXTINF go to the playlist list), `pending_key_before_map` (one Bool for N keys) |
-| P2-11 (residual) | the implicit EXT-X-PART offset chain is not reset at a segment boundary | part `BYTERANGE="100@0"` of `s1.mp4`, then the first part of `s2.mp4` with `BYTERANGE="100"` → accepted as `100@100` (bis §4.4.4.9: "previous Partial Segment belonging to the same Parent Segment"; there is none) | `src/parser.pion` `prev_part_uri` / `prev_part_br_end` not cleared in `handle_uri_line` |
-| P2-12 | README.md line 3 says the `!Send` AST types "should be wrapped in `Mutex` or transferred via `move` across `spawn`". `pionc check` (Wave H-1 `1e609a5`): `Mutex::new(playlist)` compiles but the `Mutex[Playlist]` itself is `E_NOT_SEND` inside `spawn` (SPEC: `Mutex[T]` needs `T: Send` or a shareable `Array`/`Map` container, a struct with `Array` fields is neither). `move` into a `spawn` closure compiles and runs (native + wasm32). The 5 `Send` types are correct. | probe in `run_audit.sh static` | README.md line 3: drop the `Mutex` claim, e.g. "can be handed to a `spawn` closure only by ownership transfer (`move`), or serialized with `format_playlist` and sent as a `String`" (gate verified to close with that wording) |
-| P2-14 (new) | `parse_playlist_with_context` does not validate IMPORT / QUERYPARAM values | QUERYPARAM `t = "x\n#EXT-X-ENDLIST"` → accepted, segment URI contains LF; IMPORT `t = "k\",IV=0x1"` → accepted into the quoted KEY URI (the formatter refuses both, the parse result carries them to the application) | `src/parser.pion` `parse_define_attrs` (`lookup_kv` results); bis §4.4.2.3: the value "MUST NOT contain any of the characters disallowed in quoted-strings" |
-
-Gate changes (`audit/` only): `redteam_p2_6` and `redteam_p2_11` gained the two residual checks, new
-`redteam_p2_14_context_values`; the `static` Send probe now reads the README.md claim sentence (`diff/readme.py
-send_claims`) and checks each claim with `pionc check` (types said to be `Send` are `Send`; `!Send` types are
-listed; a claimed `move` / `Mutex` transfer compiles); the wasm32 size check tolerates 1 % because the binary embeds
-the absolute source path (+196 B for a 69-character longer checkout path), which made the exact-size gate fail for
-reasons outside the package.
 
 ## Summary
 
@@ -95,38 +33,6 @@ inputs, the API sweep, 14 DoS bombs and `wasm_smoke` (SHA-256 matches README.md)
 
 Static red lines: `license = "MIT"`, 0 dependencies, 0 `extern "C"`, 0 `World`, 0 imports, 0 module-level
 bindings (`let`/`let mut`), 0 `Double`/`Float` (so no `Double::to_string`), no internal machine names in README.md.
-
-## Method
-
-* **Canonical dump** (`src/dump.pion`): every field of the public data model, the resolved timeline
-  (`resolve_media_sequence`, `total_duration_*`) and a formatter line (`format_playlist` → `parse_playlist` →
-  same dump?) per input, escaped to printable ASCII.
-* **Independent reference model** (`diff/model.py`, ~900 lines of Python written from the RFC text, not from the Pion
-  sources) prints the same dump. Where the specification leaves a representation choice open it follows the
-  behaviour the package documents (list under "Accepted design choices"); everywhere else it follows the
-  specification. Every rule where the specification and the package differ is tagged with a finding id; when such
-  a rule fires the model prints `FLAGS|<id>`, and `diff/compare.py` attributes a divergence on that input to it.
-  A divergence without a flag is a P0 failure of the run. Result on the current code: **0 unexplained divergences**
-  on 260 named edge cases and 4,020 seeded mutations (20 seeds + 4,000 structural / semantic mutations); 240
-  inputs diverge, each on an input where a finding's rule fires. Inputs on which a *fix* would legitimately
-  change the dump are flagged too (several keys P1-4, per-segment unknown tags P2-6, part offsets P2-11;
-  formatter-only ids on an `FFLAGS` line for P1-6 / P2-4 / P2-5), so a fix branch does not trip the gate; whether
-  a finding is still open is decided by its red-team case, not by the model diff.
-* **Rust `m3u8-rs =6.0.1`** (`diff/rust`, `cargo --locked`): accept sets and the field subset m3u8-rs exposes.
-  m3u8-rs is a lenient parser, not a validator, so this oracle is informational (see "m3u8-rs differential").
-* **Red-team cases** (`src/cases.pion`, `redteam_test.pion`): one per finding, through the public API only. Each
-  accepts every reasonable fix (reject the input, or return a correct value) and builds values with record-update
-  syntax from parsed playlists, so a fix that adds fields to public types still compiles. They decide whether a
-  finding is OPEN. **Control cases** (`control_test.pion`, 9 cases) cover what the package gets right and must
-  keep passing.
-* **Bug injection** (`diff/inject.py`): 5 real bug classes are injected into a copy of `src/` (duplicate-attribute
-  check removed; implicit BYTERANGE same-URI rule removed; formatter quote guard dropped; 400-year leap rule
-  broken; codec prefix match without `.` boundary); the control cases catch **5/5**. A mutation whose target text
-  no longer exists (code rewritten by a fix) is reported SKIP, never failed: nothing asserts the pre-fix source.
-* **DoS bombs** (`diff/dos.py`, 18 bombs, default `HlsLimits`), native `--release` and wasm32 `--release`, with
-  time budgets (2 s native, 3 s wasm32), a 1 GiB RSS budget and a native == wasm32 output check.
-* **README numbers** (`diff/readme.py`) are parsed at run time: wasm_smoke SHA-256 and sizes, differential
-  counts, benchmark SHA-256, speedup, throughput. Nothing is hard-coded in `run_audit.sh`.
 
 ## P0
 
@@ -285,6 +191,10 @@ re-parse has the original shape).
 Re-run of the package's own benchmark (machine load ≈ 8-11): 1.63x-1.69x, 230-268 MB/s, stdout SHA-256
 `79b0e9cd…` identical to README.md, so the headline numbers are real for that corpus (not skipped parsing: both
 programs parse every playlist each iteration and their totals match).
+
+### P2-14 — Validate externally supplied variables
+
+The intermediate re-audit found that `parse_playlist_with_context` skipped value validation on IMPORT and QUERYPARAM context values. The sign-off at `5a090a58` verified that these values follow the parser's line-length and character constraints. The archived sign-off records the regression case.
 
 ## m3u8-rs 6.0.1 differential (informational)
 

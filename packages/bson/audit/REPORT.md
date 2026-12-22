@@ -1,5 +1,13 @@
 # Red-team audit: `packages/bson` @ `341de2d` (`feat/pkg-bson`)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/bson/audit/REPORT.md) · Audited revision: `341de2d`
+
+- Findings by severity: p0: 1, p1: 5, p2: 5. Recorded status: unspecified: 11.
+- Disposition: no later disposition recorded for 11 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Auditor: RT-bson (independent adversarial review). Scope: BSON 1.1 binary codec, IEEE 754-2008 BID
 `Decimal128`, Extended JSON v2 (Canonical & Relaxed), DoS / stack safety, 4-mode Native/Wasm32
 consistency, and fairness of `bench/` (W1/W2/W3).
@@ -157,37 +165,6 @@ Controls that **passed** (Pion better than at least one reference):
 Observation (not a finding): memory amplification ≈ 20–50× (1M-entry document of 12.9 MB → 260 MiB
 RSS; 1M-deep nesting of 8 MB → 393 MiB). Under the default limits (16 MiB / 1M elements / depth 128)
 this bounds a single decode to a few hundred MiB, comparable to Rust's `Document`.
-
-## 6. Benchmark fairness (`bench/`, W1/W2/W3)
-
-Same machine, same `bench/gen_corpus.py` corpus, `scripts/bench_compare.py --warmup 1 --rounds 7`,
-stdout SHA-256 identical across all implementations in every table.
-
-**W1 decode + walk (50,000 docs)**
-
-| Implementation | Median (ms) | vs Pion |
-| --- | ---: | ---: |
-| `pion` (official) | 59.9 | 1.00× |
-| `rust_official` (`bench/rust_bench`) | 129.3 | Pion 2.16× faster |
-| `rust_ref`: same decode, walk by reference (no `doc.clone()`, no per-node `Vec` of owned values) | 98.9 | Pion 1.65× faster |
-| `rust_raw`: `RawDocument::from_bytes` + walk over `RawBsonRef` (bson's documented zero-copy path) | **31.1** | **Rust 1.93× faster** |
-
-The official Rust walker starts with `Bson::Document(doc.clone())` and turns every node into owned
-values (`d.into_iter().collect()`), i.e. it deep-copies each decoded document once more inside the
-timed region; Pion's walker shares the tree. That accounts for ~30 ms of Rust's 129 ms. A reader
-choosing the idiomatic Rust API for "decode and look at everything" would use `RawDocument`, which
-validates every element it yields (UTF-8 included) and is twice as fast as Pion.
-
-**W2 encode** — fair: `rust_to_vec` 45.8 ms vs official 47.1 ms; Pion 42.6 ms (1.07–1.11×).
-
-**W3 ExtJSON** — Pion 1.77× (150.8 vs 266.5 ms). Rust's only public ExtJSON API goes through
-`serde_json::Value` (IndexMap with `preserve_order`) and `into_*_extjson(self)` consumes its input, so
-the per-document `clone()` is API-imposed; we report the number as-is, with that caveat. The corpus
-has no escapes, no non-ASCII and only `x.5` doubles, so the formatting paths most likely to be slow
-(escaping, shortest double) are not exercised.
-
-Recommendation: report W1 against `rust_raw` and `rust_ref` as well, and add a W1 variant whose walk
-only touches part of each document (where lazy raw decoding is expected to win even more).
 
 ## 7. Details for P1/P2
 

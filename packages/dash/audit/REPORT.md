@@ -1,186 +1,16 @@
 # Red-team audit: `packages/dash` v0.1.0 (ISO/IEC 23009-1 MPEG-DASH)
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/dash/audit/REPORT.md) · Audited revision: unspecified in the report
+
+- Findings by severity: p0: 1, p1: 6, p2: 11. Recorded status: fixed: 18.
+- Open: 0
+- Recorded review rounds: 4 (signed off at `c320b86`)
+<!-- docs:end:audit_reports -->
+
 Auditor: independent red team (`RT-dash`). Nothing under `packages/dash/src`, the package tests, the package
 `README.md` or any repository-root file is changed by the audit; everything lives in `packages/dash/audit/`.
 
-```sh
-sh packages/dash/audit/run_audit.sh            # exit 1 while any P0 reproduces
-STRICT=1 sh packages/dash/audit/run_audit.sh   # exit 1 while any finding is open
-```
-
-## SIGN-OFF: `c320b86` (`origin/feat/pkg-dash-fix`)
-
-**`packages/dash` v0.1.0 at `c320b86` is signed off by the independent red team (`RT-dash`), 2026-11-24.**
-
-- Reviewed `a799893..c320b86` (P2-11, `src/resolve.pion` +7 / -2, `src/dash_test.pion` +11): `emptied_tail`
-  adds the RFC 3986 rule C `/` when a reference segment of its own is cancelled and nothing of the base directory
-  remains (`prefix_end == 0`, base not rootless). Checked by hand against 5.2.4 for `a/../b`, `a/..`, `../a/../b`,
-  `../b`, `a//..`, `x/..` and the directory case `urn:a/b`; the reference model agrees on all 225 named cases.
-- All 18 findings of this audit are closed: P0-1, P1-1 ... P1-6, P2-1 ... P2-11 (P2-12 never opened: README.md
-  claims reproduce).
-- Independent run on `c320b86` with the audit tree of this commit, Darwin arm64, `pionc` Wave H-1 `1e609a5`:
-  **`STRICT=1 sh packages/dash/audit/run_audit.sh` -> `EXIT=0`, 0 P0, 0 OPEN.**
-
-| Gate | Result on `c320b86` |
-| --- | --- |
-| static | all grep gates 0; `Send` probe 10 `Send` / 8 `!Send` = README.md per-type list |
-| unit | package 26/26 (README.md: 26); audit `pionc test` 27 pass, 0 open, 0 control failing |
-| cases | 28/28 (15 red-team + 13 control) in each of native debug / release, wasm32 debug / release |
-| determinism | named 225, fuzz 2,000, API 387, `format_mpd` output, 26 bombs: 4 modes byte-identical |
-| reference model | named 225/225, fuzz 2,000/2,000, API 387/387 conforming; 0 explained, 0 unexplained |
-| XML layer vs pyexpat | 2,208 agree, 2 known expat leniencies (`VersionNum`), 0 disagree |
-| `format_mpd` output | 719/719 accepted documents well-formed (pyexpat), DASH element names only |
-| dash-mpd-core =0.1.0 | every accept-set / field difference classified as dash-mpd-core leniency, 0 unexplained |
-| dos | 36/36 bombs within 20 s / 1 GiB on native and wasm32 (slowest `b33` ns-lookup 15 MB) |
-| smoke | 4 x `2ce81a01...` = README.md; wasm32 220 / 214 KiB = README.md |
-| bench | 1.39x / 129.3 MB/s, stdout SHA-256 `a3b2d125...` identical (README.md 1.31x / 131.13 MB/s); alt corpus 1.96x |
-| inject | 5/5 injected bugs caught by control cases |
-
-Not blocking, left as INFO for the release integration and later versions: I-1 ... I-11 below (first BaseURL
-only, `$SubNumber$`, ABR preference order, design choices of the model, negative-value padding, bench parity is a
-summary, dash-mpd-core leniency, repository-root `README.md` / `BENCHMARKS.md` / `catalog.json` not updated on the
-feature branch, undeclared prefixes accepted, `max_output_bytes` missing from the README.md `DashLimits` list,
-constructed text values with surrounding whitespace come back trimmed).
-
-## Re-audit 3 of `57ecbbd` (`origin/feat/pkg-dash-fix`, P1-6 relative `../` variant)
-
-**Verdict: NOT SIGNED (one P2 left).** P1-6 is closed: `resolve_relative_path_parsed` splits the normalised base
-directory once per track and drops directory segments per leading `..`, so `b34` / `b35` / `b36` take 0.04 / 0.04 /
-0.09 s native and 0.17 / 0.16 / 0.33 s wasm32 (were 27 / 56 / 27 s). Re-checking the new fast path against RFC 3986
-with 108 new base x reference combinations (`refbase_*` named cases: rooted, authority-only, empty segments,
-rootless with leading `..`, path without `/`, `urn:` bases, query bases) finds one divergence, now P2-11.
-`STRICT=1 sh packages/dash/audit/run_audit.sh`: `EXIT=1`, 1 OPEN (P2-11), 0 P0; everything else passes (27/28 cases
-in 4 modes, model named 224/225 conforming + 1 explained by P2-11, fuzz 2,000/2,000, API 387/387, 4-mode
-determinism, 36 bombs: all in budget, smoke = README.md, bench 1.38x at load 41, 5/5 injections).
-
-### P2-11 (new, from the P1-6 fix) segment URL fast path differs from RFC 3986 / `resolve_url` for bases without `/`
-
-For a base whose path has no leading `/` (non-hierarchical, e.g. `urn:x`), RFC 3986 5.2.4 rule C leaves a leading
-`/` as soon as a segment is removed, including a segment of the reference itself. `resolve_relative_path_parsed`
-adds that `/` only when a *directory* segment is popped (`pops > 0 && poppable > 0`):
-
-| base | media | segment URL (fast path) | `resolve_url` / RFC 3986 |
-| --- | --- | --- | --- |
-| `urn:x` | `s$Number$/..` | `urn:` | `urn:/` |
-| `urn:x` | `../x$Number$/..` | `urn:` | `urn:/` |
-| `urn:x` | `a/../b$Number$` | `urn:b1` | `urn:/b1` |
-
-Hierarchical (`http`, `https`, `file`, relative) bases are not affected. Fix direction: also emit the `/` when a
-segment of `tail` was popped and nothing of the base directory remains (`prefix_end == 0`, base not rootless).
-`redteam_p2_11_fast_path_rfc_corner` compares the track URL with `resolve_url` for 4 bases x 4 references.
-
-## Re-audit 2 of `3e43ddc` (`origin/feat/pkg-dash-fix`, "P1-5 O(1) namespace lookup and P1-6 pre-parsed BaseURL")
-
-**Verdict: NOT SIGNED.** P1-5 is closed (`xp_ns_lookup` now uses a prefix -> binding-stack `Map`; `b33`
-0.71 s native / 1.03 s wasm32, was 65 s). P1-6 is closed only for absolute references (`b31` 0.03 s, `b32` 0.07 s);
-a second variant still reproduces. `STRICT=1 sh packages/dash/audit/run_audit.sh`: `EXIT=1`, 1 OPEN (P1-6), 0 P0;
-everything else as in re-audit 1 (27/27 cases in 4 modes, model 2,216/2,216 + API 387/387 conforming, 4-mode
-determinism, smoke = README.md, bench 1.29x at load 9.5, 5/5 injections).
-
-**P1-6, relative variant.** `resolve_url_parsed` (`src/resolve.pion`) builds `pb.dir + r.path` and runs
-`remove_dot_segments` (or `rootless_norm`) over it for every segment. A reference that climbs out of the directory
-(`../s$Number$`, `SegmentURL media="../s"`) produces a short URL, so the 64 MiB output budget never triggers, while
-each segment costs O(|BaseURL directory|):
-
-| Bomb | Input | native `--release` |
-| --- | ---: | --- |
-| `b34` 1 MB absolute BaseURL directory, `media="../s$Number$"`, 99,999 segments | 976 KB | 27 s (> 20 s budget, also wasm32) |
-| `b35` the same with a relative BaseURL `rel/aaa.../` | 976 KB | 56 s |
-| `b36` 1 MB BaseURL directory, 99,999 `SegmentURL@media="../s"` | 3 MB | 27 s |
-
-Fix direction: split the (already normalised) base directory into segments once per track and, per reference,
-drop as many trailing segments as it has leading `../` before appending the rest; or charge the length of the
-merged path, not only the output, to `max_output_bytes`.
-
-## Re-audit of `b9cd082` (`origin/feat/pkg-dash-fix`, "resolve all 15 red-team audit findings")
-
-**Verdict: NOT SIGNED.** All 15 original findings are closed, but the fix leaves one CPU amplification of the
-P0-1 class open (P1-6) and introduces a new one (P1-5). `STRICT=1 sh packages/dash/audit/run_audit.sh`:
-`EXIT=1`, 2 OPEN (P1-5, P1-6), 0 P0.
-
-| Status | Findings |
-| --- | --- |
-| Closed (red-team case passes in 4 modes, model / dos gates agree) | P0-1, P1-1, P1-2, P1-3, P1-4, P2-1 ... P2-10 |
-| **Open, new** | **P1-5** (introduced by the P2-9 fix), **P1-6** (CPU part of P0-1 not covered by the output budget) |
-
-Review of the full diff `cc29e80..b9cd082` (9 files, +2,240 / -960), file by file:
-
-- `xml_lexer.pion`: strict UTF-8 + `Char` pre-validation of the whole input (overlong, surrogates, > U+10FFFF,
-  U+FFFE / U+FFFF), global end-of-line handling, XML 1.0 5th-edition `Name` tables, `XMLDecl` only at offset 0 /
-  after the BOM with `VersionNum`, `EncodingDecl` (UTF-8 only), `SDDecl`, reserved `xml` PI targets, `]]>` in
-  character data, lower-case `&#x` only, references of any length, attribute-value normalisation, an explicit
-  heap stack instead of recursion (P1-4: 20,000 levels with `max_xml_depth = 1,000,000` now 0.02 s), Namespaces
-  in XML resolution with duplicate expanded-attribute detection. Correct; see P1-5 for the lookup cost.
-- `mpd.pion`: every element / attribute lookup is now namespace-qualified against the namespace of the root
-  `<MPD>`; `S@r < -1` rejected; `width` / `height` accept 0; `mspr:pro` collected. Correct.
-- `time.pion`: `+` on unsigned integers, no-zone date-times, `24:00:00` (only with zero minutes / seconds /
-  fraction), offsets up to `+-14:00`, `.` only in durations, `T` / `Z` upper case, unsigned rationals. Correct.
-- `resolve.pion`: RFC 3986 5.2 resolver (`split_uri_ref`, O(n) `remove_dot_segments`, rootless chains keep
-  leading `..`), `max_output_bytes` (64 MiB) checked before each segment and bounded template expansion, checked
-  segment numbers (an `Int64::MAX` last segment is now accepted), PTO in the `r="-1"` Period end, exact fractional
-  ticks, Period@start inference. Correct, except P1-6.
-- `format.pion`: values are validated (UTF-8 / `Char`, positive / non-negative integers, durations, rationals,
-  date-time strings, `S@d`, `S@r`) and CR is written as `&#13;`; `mspr:pro` written with its namespace. Correct.
-- `abr.pion`: every codec of a comma-separated `@codecs` list is matched. Correct.
-- `types.pion` / `README.md`: `max_output_bytes`, `ContentProtection.pro`; the per-type `Send` list in README.md
-  equals the `pionc check` probe (10 `Send`, 8 `!Send`, `move` into `spawn` works).
-
-Audit-side changes in this commit (the fix did not touch `audit/`, as required):
-
-- `diff/model.py` now resolves namespaces (Namespaces in XML 1.0) and models the P2-9 behaviour: DASH elements
-  are those in the namespace of the root `<MPD>`; elements with an undeclared prefix are foreign; DASH attributes
-  are unqualified (or qualified with the MPD namespace); `pssh` / `default_KID` in the cenc namespace or with the
-  conventional `cenc` prefix; `pro` in the PlayReady namespace or with the `mspr` prefix; duplicate expanded
-  attribute names are errors. It also dumps `PRO|` records; `compare.py` allows `mspr:pro` in `format_mpd` output.
-  Both points reported by the fixer were audit-side gaps, not package bugs.
-- 16 new named cases (namespaces, PlayReady PRO, `24:00` at a year end); random DRM now includes `mspr:pro`.
-- 3 new bombs: `b31` / `b32` (P1-6), `b33` (P1-5).
-
-Re-audit run (Darwin arm64, `pionc` Wave H-1 `1e609a5`):
-
-| Gate | Result |
-| --- | --- |
-| static | all 0; `Send` probe 10 / 8 = README.md |
-| unit | package 26/26 (README.md: 26); audit 26 pass, 0 open, 0 control failing |
-| cases | 27/27 in each of the 4 modes |
-| determinism | named 216, fuzz 2,000, API 387, `format_mpd` output, 26 bombs: 4 modes byte-identical |
-| model | named 216/216 and fuzz 2,000/2,000 conforming, API 387/387 conforming: 0 unexplained |
-| XML layer vs pyexpat | 2,193 agree, 2 known expat leniencies, 0 disagree |
-| `format_mpd` output | 742/742 accepted documents well-formed, DASH element names only |
-| dash-mpd-core | 725 both accept with identical shared fields; every other difference is dash-mpd-core leniency |
-| dos | 30 bombs in budget (P0-1 `b27` / `b28` / `b29` now 0.02-0.13 s, <= 183 MB; P1-4 `b30` 0.02 s); `b31` / `b32` / `b33` > 20 s (P1-5, P1-6) |
-| smoke | 4 x `2ce81a01...` = README.md; wasm32 213 / 206 KiB = README.md |
-| bench | 1.33x / 133.7 MB/s, SHA-256 `a3b2d125...` identical; alt corpus 1.34x (was 1.59x-1.67x before the fix) |
-| inject | 5/5 |
-
-### P1-5 (new, introduced by the P2-9 fix) namespace prefix lookup is linear in the number of in-scope bindings
-
-`xp_ns_lookup` (`src/xml_lexer.pion`) scans `ns_prefixes` backwards for every prefixed element and attribute.
-Within default limits a document can keep 62 levels x 255 `xmlns:` bindings = 15,810 bindings in scope and then
-use 1.5 M prefixed (unbound) attribute names: `b33` (15 MB) takes 65 s native `--release` (> 20 s budget in both
-native and wasm32); before the fix the same input parsed in 0.03 s. Fix direction: a map from prefix to its
-binding stack (O(1) lookup), or count `xmlns` declarations against a small budget.
-
-### P1-6 (residual of P0-1) `resolve_url` re-scans the whole BaseURL for every segment
-
-The output budget bounds bytes written, but `resolve_url(base, rel)` calls `split_uri_ref(base)` (a scan plus
-slices of the base) before it looks at `rel`, also when `rel` is absolute, so a long BaseURL costs O(|BaseURL|)
-per segment while each segment URL stays short: 1 MB BaseURL + `media="http://c/$Number$"` + 99,999 timeline
-segments (`b31`, 1 MB) takes 49 s native; the same with 99,999 absolute `SegmentURL@media` (`b32`, 4 MB) 48 s.
-Fix direction: split / normalise the base once per track (`pre_normalize_base_url` already exists) and resolve
-each segment against the parsed base, returning absolute references without touching the base.
-
-### INFO added by the re-audit
-
-- I-9 Undeclared prefixes are accepted (not namespace-well-formed): elements with them are ignored, `cenc:` /
-  `mspr:` are recognised by prefix even when undeclared or bound to another URI, the root namespace is not checked
-  against `urn:mpeg:dash:schema:mpd:2011`. Lenient and harmless for real manifests.
-- I-10 `README.md` does not list `max_output_bytes` among the `DashLimits` fields; the budget is per
-  `resolve_segments` call (per track), not per MPD.
-- I-11 `format_mpd` writes text values verbatim, so constructed `BaseURL` / `pssh` / `pro` values with leading or
-  trailing whitespace come back trimmed (values from `parse` are already trimmed).
-
----
 
 # Original audit of `65e82e3` (`origin/feat/pkg-dash`)
 
@@ -217,54 +47,6 @@ What holds (control cases, all 4 modes, and every one of them catches an injecte
   `bench/run_bench.sh` reproduces: 60/60 parity, stdout SHA-256 `a3b2d125...` identical, 1.31x-1.33x and
   125-146 MB/s over four runs at load 7-21 (README.md: 1.31x / 131.13 MB/s, RSS 2.86 vs 2.88 MiB). The second
   corpus (`diff/altbench.py`) is not less favourable: 1.59x-1.67x, so README.md does not show a cherry-picked input.
-
-## Method
-
-| Gate (`run_audit.sh` section) | What it does |
-| --- | --- |
-| `static` | grep gates, plus a real `pionc check --json` probe that moves each of 18 public types across `spawn` |
-| `unit` | `pionc fmt / check / test` of the package; `pionc test` of this audit package (`control_*` must pass) |
-| `cases` | 14 red-team cases (fail while their finding is open) + 13 control cases, one process per case, 4 modes |
-| `determinism` | corpora, API sweep, `format_mpd` output, DoS bombs: 4 modes byte-identical |
-| `oracles` | independent Python reference model (`diff/model.py`), pyexpat cross-check of its XML layer, `urllib.parse.urljoin` cross-check of its RFC 3986 resolver, Rust `dash-mpd-core =0.1.0` (`diff/rust`, `--locked`) |
-| `dos` | 30 bombs, native `--release` + wasm32 `--release`, 20 s / 1 GiB budget each, own process group |
-| `smoke` | `wasm_smoke` in 4 modes vs the SHA-256 and sizes in `README.md` |
-| `bench` | `bench/run_bench.sh` re-run, `README.md` claims, second corpus (`diff/altbench.py`) |
-| `inject` | 5 real bug classes injected into a copy of `src/`; each must be caught by a control case |
-
-Every number taken from `README.md` (SHA-256 values, speedup, throughput, test count, wasm sizes, the `Send` claim)
-is parsed at run time (`diff/readme.py`). Red-team cases use only the public API and accept every reasonable fix
-(reject the input, or produce the correct value; URLs are compared by what they resolve to). An injection whose
-target text a fix rewrote is reported as SKIP.
-
-### Reference model and canonical dump
-
-`src/dump.pion` writes one line per record: `MPD`, `BU`/`LOC`/`UTC`, `P`, `A`, `ROLE`/`CP`/`PSSH`/`ACC`/`ACH`/
-`SUPP`/`ESS`, `SB`/`LIST`/`SU`/`TPL`/`S`, `R`, then the resolved track of every Representation (`TRK` + the first 6
-and last 3 `SEG`), the ABR choice for every AdaptationSet over a grid of 6 budgets x 6 codec preferences (`ABR`), and
-the `format_mpd -> parse` round trip (`FMT`). Strings are `"` + `%XX`-escaped bytes, absent values `-`.
-
-`diff/model.py` produces the same dump from the specifications: its own XML 1.0 parser (strict UTF-8 / `Char`,
-XML 1.0 5th-edition `Name` tables, end-of-line handling, attribute-value normalisation, `XMLDecl` / `PITarget`,
-`]]>`, character references; no DTD), xs: lexical spaces, ISO/IEC 23009-1 5.3.2 Period timing, 5.3.9 segment
-addressing (with `presentationTimeOffset`), RFC 3986 5.2 reference resolution, RFC 6381 codec lists. Each document
-is evaluated in two modes:
-
-- **spec**: what a conforming implementation outputs (a set of alternatives where a fix may choose, e.g. reject
-  `S@r="-5"` at parse time or at resolution time);
-- **emu**: spec + the behaviour of each open finding switched on (`FLAGS`).
-
-A Pion dump that equals a spec alternative is conforming; one that equals emu is explained, and is attributed to
-the findings whose flag is needed to reproduce it; anything else is an unexplained divergence and fails the run.
-
-The model's XML layer is itself checked against pyexpat (tree structure and every attribute / text value):
-2,183 / 2,183 documents agree (plus 1 document where expat accepts `version="9.0"`, which XML 1.0 5th ed. and
-quick-xml reject; 16 skipped because of the DOCTYPE policy / limits). Its RFC 3986 resolver agrees with
-`urllib.parse.urljoin` on every vector except those where `urljoin` drops empty path segments (not RFC 3986).
-
-Corpora (`diff/gen.py`, deterministic): 200 named cases, 2,000 generated documents (1/3 structured random MPDs
-with multi-Period, multi-DRM, timelines with `t` / `r = -1` / PTO, duration templates, lists, bases, relative and
-absolute BaseURL chains; 2/3 byte and token mutations of them), 387 API vectors.
 
 ## Results
 
@@ -419,6 +201,18 @@ accepted.
 Only `cenc:pssh` children of `ContentProtection` are kept. PlayReady signals its header either as a `pssh` box or
 as `<mspr:pro>` (the common form in PlayReady / Smooth-derived manifests); the latter disappears from the model and
 from `format_mpd` output. `@robustness`, `@ref` / `@refId` (5th edition) are dropped as well.
+
+### P1-5 — Namespace lookup cost
+
+Namespace lookup scaled linearly with the in-scope bindings. The fix moved prefix lookup to a binding-stack map. The follow-up verified P1-5 as closed and retained the regression as a release gate.
+
+### P1-6 — Repeated BaseURL processing
+
+Segment URL resolution repeatedly processed the same BaseURL. Pre-parsing and reusing the base closed the initial performance finding, and the next review verified relative bases as well.
+
+### P2-11 — Segment URL fast-path conformance
+
+The P1-6 optimization introduced an RFC 3986 mismatch for a base without a slash. The final review verified the normalization change and closed P2-11 at `c320b86`.
 
 ## INFO (not gated)
 

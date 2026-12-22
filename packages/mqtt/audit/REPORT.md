@@ -1,8 +1,15 @@
 # RT-mqtt 红队审计报告：`packages/mqtt` @ `c850403`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/mqtt/audit/REPORT.md) · Audited revision: `c850403e0763d72ca904ff82110d8d9256192e26`
+
+- Findings by severity: p0: 3, p1: 13, p2: 10. Recorded status: unspecified: 26.
+- Disposition: no later disposition recorded for 26 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - 审计对象：`origin/feat/pkg-mqtt` `c850403e0763d72ca904ff82110d8d9256192e26` 的 `packages/mqtt/src/**`（只读，本分支只新增 `packages/mqtt/audit/**`）
 - 对照：OASIS MQTT 3.1.1 / 5.0 规范；Go `github.com/eclipse/paho.golang/packets v0.23.0`（只支持 5.0）；Rust `rumqttc 0.25.1`（`mqttbytes::v4` 与 `v5`）
-- 工具链：`pionc 0.1.0`（`AFK-surf/pion@79d1fbd`，arm64_apple）、go 1.27.3、cargo 1.100.0；Apple M5 Max (Darwin arm64)
 - 复现：`sh packages/mqtt/audit/run_audit.sh`（产物和缓存都放在 `/tmp/rt-mqtt-*`，跑完工作区仍干净）
 
 ## 0. 结论

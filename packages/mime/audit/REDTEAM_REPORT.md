@@ -1,14 +1,18 @@
-# `packages/mime` red-team audit (Wave 10 · RT-mime)
+# `packages/mime` red-team audit ( · RT-mime)
+
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/mime/audit/REDTEAM_REPORT.md) · Audited revision: `7663d14`
+
+- Findings by severity: p0: 1, p1: 6, p2: 12. Recorded status: unspecified: 19.
+- Disposition: no later disposition recorded for 19 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
 
 Baseline: `origin/feat/pkg-mime` @ `7663d14`. References: Go 1.27.3 `mime`, `mime/multipart`,
 `mime/quotedprintable`, `net/http.DetectContentType`; Rust `mime 0.3.18`, `infer 0.16.0`; RFC 2045/2046/2047/2231/
 5987/6266/7578/9110 and WHATWG MIME Sniffing. Toolchain: `pionc 0.1.0` (AFK-surf/pion `c375cee`), Darwin arm64.
 
-Reproduce everything (artifacts go to `/private/tmp/rt-mime`, nothing is written into the repo):
 
-```sh
-sh packages/mime/audit/run_audit.sh all     # build | unit | diff | perf
-```
 
 | Piece | What it does |
 |---|---|

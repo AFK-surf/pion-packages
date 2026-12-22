@@ -1,5 +1,13 @@
 # Red-team audit: `packages/toml` (Pion) vs Rust `toml` / Go `BurntSushi/toml`
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/toml/audit/REPORT.md) · Audited revision: `7a40e8f`
+
+- Findings by severity: p0: 4, p1: 5, p2: 4. Recorded status: unspecified: 13.
+- Disposition: no later disposition recorded for 13 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 Target: `AFK-surf/pion-packages` `origin/main` @ `7a40e8f`, branch `audit/redteam-toml`.
 Nothing outside `packages/toml/audit/` was changed.
 
@@ -12,31 +20,6 @@ References used for every claim:
 | Go `BurntSushi/toml` | v1.6.0 | the toml-test authors' own implementation |
 | `toml-lang/toml-test` | **v2.2.0** (latest tag) | official compliance suite, run with its own harness (decoder **and** encoder) |
 
-Machine: Apple M5 Max (18 cores, Darwin arm64), pionc 0.1.0, cargo 1.100, go 1.27.3.
-The machine was shared with other jobs (load average 30-45). All benchmarks are interleaved
-`scripts/bench_compare.py` runs (warmup 1, 5 rounds, stdout SHA-256 identical across implementations);
-numbers are from the final clean `run_audit.sh` run, with the earlier exploratory run in brackets
-where load changed them noticeably. Conclusions only rely on gaps far larger than that spread.
-
-## Reproduce
-
-```sh
-export PATH="$HOME/.pion/bin:$PATH"
-sh packages/toml/audit/run_audit.sh            # everything, ~15-25 min; logs in /tmp/pion-toml-audit
-sh packages/toml/audit/run_audit.sh --quick    # smaller sizes
-SECTIONS="build dos" sh packages/toml/audit/run_audit.sh   # a subset
-pionc test --json -p toml_redteam_audit packages/toml/audit # the failing-test evidence alone (~1 s)
-```
-
-`pionc test packages/toml/audit` (without `-p`) also runs the 722 tests of the `toml` dependency; they
-still pass. **Note on layout:** the brief asked for `audit/tests/redteam_test.pion`, but `pionc test`
-only discovers `*_test.pion` in the package root (a file under `tests/` is silently not run), so the
-tests are `audit/redteam_test.pion` and `audit/crash_test.pion`.
-
-Result of `pionc test --json -p toml_redteam_audit packages/toml/audit` today: **32 tests, 1 passed
-(the control), 31 failed** — every failure is a finding below.
-
----
 
 ## Verdict in one paragraph
 
@@ -262,178 +245,3 @@ Rust gives `toml::value::Datetime {date, time, offset}`, Go gives `time.Time`. T
   205 + 474 for TOML 1.0.0 and Pion passes all of them, so the compliance claim itself holds.
 
 ---
-
-## Appendix A — what each file does
-
-| path | purpose |
-| --- | --- |
-| `pion.toml`, `redteam_test.pion` | 27 failing tests (F1-F7), assert reference behaviour |
-| `crash_test.pion` | F8 crash tests (each dies with SIGSEGV) + 1 passing control |
-| `run_audit.sh` | one-shot build + every section below |
-| `tools/pion_cli` | Pion CLI: `decode` / `encode` (toml-test), `errpos`, `roundtrip`, `bench-*` |
-| `tools/rust_ref` | same CLI on Rust toml 1.2.2 and (prefix `v08-`) 0.8.23 |
-| `tools/go_ref` | decode / errpos / bench on Go BurntSushi v1.6.0 |
-| `scripts/pion_stdin.sh` | toml-test adapter (the CLIs read files, toml-test writes stdin) |
-| `diff/probes.py`, `diff/diff_probe.py` | 132 hand-written edge cases × 4 implementations |
-| `diff/fuzz_diff.py` | mutational differential fuzzer seeded by toml-test |
-| `diff/float_fuzz.py` | F1 statistics |
-| `diff/roundtrip_corpus.py` | stringify fidelity on the toml-test valid corpus (Pion 205/205, Rust 205/205) |
-| `diff/errpos_corpus.py` | F5 statistics |
-| `dos/dos_probe.py`, `dos/hashdos_gen.c` | F8-F11 and large-input memory |
-| `bench/gen_adversarial.py`, `bench/steady_state.py` | B1/B2 workloads |
-
-## Appendix B — benchmark tables
-
-Verbatim `bench_compare.py` output of the final `run_audit.sh` run (`$AUDIT_OUT/bench/ALL.md`); baseline = Rust toml 1.2.2; stdout SHA-256 verified identical for every table.
-
-## parse: packages/toml/bench corpus (150 KB) x50 -- the README's own workload
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `203 B` (`sha256:96cf0bf395d107be...`) | Input: `7526500 B` | Ops: `50`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 128.144 | 106.700 | 156.122 | 58.73 | 2562872.50 | 4.62 MiB | 0.77x |
-| `rust_toml_1.2` | 98.417 | 93.567 | 103.273 | 76.48 | 1968345.84 | 7.06 MiB | 1.00x (baseline) |
-| `rust_toml_0.8` | 185.355 | 173.115 | 194.333 | 40.61 | 3707096.66 | 7.59 MiB | 0.53x |
-| `go_burntsushi` | 308.142 | 287.969 | 355.447 | 24.43 | 6162839.16 | 14.30 MiB | 0.32x |
-
-_SHA-256 verified identical across all implementations and rounds: `96cf0bf395d107be36971cbfc72ed7e4f72ed4dfb5d7bcebb3c3b0076b10a67f`._
-## parse: Cargo.lock-like, 30k [[package]] (7.5 MB) x10
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `183 B` (`sha256:739ed4aa3d7f2f35...`) | Input: `78624230 B` | Ops: `10`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 2150.722 | 2118.026 | 2191.779 | 36.56 | 215072158.40 | 88.20 MiB | 0.35x |
-| `rust_toml_1.2` | 744.489 | 696.898 | 765.343 | 105.61 | 74448912.50 | 147.83 MiB | 1.00x (baseline) |
-| `rust_toml_0.8` | 1076.633 | 1072.351 | 1160.972 | 73.03 | 107663325.00 | 153.14 MiB | 0.69x |
-| `go_burntsushi` | 1332.647 | 1310.282 | 1348.409 | 59.00 | 133264662.50 | 127.73 MiB | 0.56x |
-
-_SHA-256 verified identical across all implementations and rounds: `739ed4aa3d7f2f354a9e1672fb8a1b888af249108b22656b4fe7ff26819dd8b2`._
-## parse: 50k inline-table rows (2.8 MB) x10
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `203 B` (`sha256:8f2decf2aadcb9b3...`) | Input: `29416810 B` | Ops: `10`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 1629.843 | 1502.811 | 1704.360 | 18.05 | 162984333.40 | 85.81 MiB | 0.36x |
-| `rust_toml_1.2` | 591.198 | 548.805 | 1247.494 | 49.76 | 59119816.70 | 188.06 MiB | 1.00x (baseline) |
-| `rust_toml_0.8` | 1079.128 | 1039.029 | 1093.644 | 27.26 | 107912808.40 | 188.12 MiB | 0.55x |
-| `go_burntsushi` | 1183.451 | 1117.366 | 1203.404 | 24.86 | 118345141.60 | 129.22 MiB | 0.50x |
-
-_SHA-256 verified identical across all implementations and rounds: `8f2decf2aadcb9b347922c88c8dadef94a1d4d8a2a986b976d150ee9650b55fe`._
-## parse: 200k program-written doubles (3.8 MB) x10
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `159 B` (`sha256:8c827a116624ce30...`) | Input: `39613330 B` | Ops: `10`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 735.553 | 716.968 | 827.058 | 53.86 | 73555266.70 | 25.80 MiB | 0.44x |
-| `rust_toml_1.2` | 324.645 | 307.126 | 403.797 | 122.02 | 32464479.20 | 65.67 MiB | 1.00x (baseline) |
-| `rust_toml_0.8` | 710.570 | 683.861 | 844.725 | 55.75 | 71057000.00 | 62.80 MiB | 0.46x |
-| `go_burntsushi` | 710.471 | 699.248 | 760.909 | 55.76 | 71047095.80 | 51.64 MiB | 0.46x |
-
-_SHA-256 verified identical across all implementations and rounds: `8c827a116624ce30d427f4b590f4e094ee962b5c032e444c58a38048fe8e1045`._
-## parse: 20k escape-heavy basic strings (2.3 MB) x10
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `170 B` (`sha256:c8f5b2feac3ffb3a...`) | Input: `24111520 B` | Ops: `10`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 283.373 | 256.876 | 303.562 | 85.09 | 28337258.30 | 12.16 MiB | 1.14x |
-| `rust_toml_1.2` | 324.438 | 294.772 | 410.789 | 74.32 | 32443787.50 | 18.55 MiB | 1.00x (baseline) |
-| `rust_toml_0.8` | 453.326 | 370.485 | 895.014 | 53.19 | 45332620.80 | 16.97 MiB | 0.72x |
-| `go_burntsushi` | 586.580 | 523.632 | 613.749 | 41.11 | 58657979.20 | 44.72 MiB | 0.55x |
-
-_SHA-256 verified identical across all implementations and rounds: `c8f5b2feac3ffb3adaf399ed4c104aebabba3f2a63fbee38d020fbf5a748a060`._
-## parse: 400 multi-line doc strings (3.9 MB) x10
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `168 B` (`sha256:9536cf33fc03d3a0...`) | Input: `40558890 B` | Ops: `10`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 294.620 | 282.393 | 415.211 | 137.66 | 29462045.90 | 12.80 MiB | 0.85x |
-| `rust_toml_1.2` | 251.054 | 249.018 | 257.319 | 161.55 | 25105433.40 | 11.42 MiB | 1.00x (baseline) |
-| `rust_toml_0.8` | 258.114 | 248.078 | 262.006 | 157.14 | 25811391.70 | 12.14 MiB | 0.97x |
-| `go_burntsushi` | 462.924 | 443.268 | 471.863 | 87.61 | 46292408.40 | 51.56 MiB | 0.54x |
-
-_SHA-256 verified identical across all implementations and rounds: `9536cf33fc03d3a0fc4fc5e1ce0459418576809062a92cf58e24faddada0cf44`._
-## parse: wide table, 100k keys (2.9 MB) x10
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `165 B` (`sha256:52f12ee020e8efd7...`) | Input: `30888380 B` | Ops: `10`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 640.354 | 610.810 | 661.534 | 48.24 | 64035400.00 | 41.81 MiB | 0.71x |
-| `rust_toml_1.2` | 452.835 | 410.760 | 459.541 | 68.21 | 45283512.50 | 68.11 MiB | 1.00x (baseline) |
-| `rust_toml_0.8` | 722.761 | 713.054 | 817.737 | 42.74 | 72276133.30 | 52.66 MiB | 0.63x |
-| `go_burntsushi` | 1516.729 | 1435.998 | 1575.033 | 20.37 | 151672937.50 | 95.28 MiB | 0.30x |
-
-_SHA-256 verified identical across all implementations and rounds: `52f12ee020e8efd7908e061af6c4bf4babdf51ed4baee0c1c6426b7998847627`._
-## parse: 3000 dotted headers up to 60 deep (0.4 MB) x30
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `165 B` (`sha256:063fbb2e014e98e8...`) | Input: `11970870 B` | Ops: `30`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 230.672 | 216.501 | 245.078 | 51.90 | 7689069.47 | 6.38 MiB | 0.89x |
-| `rust_toml_1.2` | 205.480 | 198.102 | 223.102 | 58.26 | 6849327.77 | 19.30 MiB | 1.00x (baseline) |
-| `rust_toml_0.8` | 504.830 | 482.023 | 523.105 | 23.71 | 16827684.73 | 10.78 MiB | 0.41x |
-| `go_burntsushi` | 696.855 | 670.634 | 754.176 | 17.18 | 23228504.17 | 37.12 MiB | 0.29x |
-
-_SHA-256 verified identical across all implementations and rounds: `063fbb2e014e98e8fe44e4ca2de0686896e8ea1cf5efc8b8a03ccd03eb85f2cd`._
-## parse: 5000 small Cargo-style manifests
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `175 B` (`sha256:b0bb2ecff2769e47...`) | Ops: `5000`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 94.414 | 92.224 | 101.622 | 18882.73 | 2.47 MiB | 0.98x |
-| `rust_toml_1.2` | 92.773 | 91.586 | 106.752 | 18554.60 | 2.78 MiB | 1.00x (baseline) |
-| `rust_toml_0.8` | 105.480 | 101.737 | 111.254 | 21095.89 | 2.67 MiB | 0.88x |
-| `go_burntsushi` | 151.909 | 148.968 | 157.020 | 30381.82 | 15.11 MiB | 0.61x |
-
-_SHA-256 verified identical across all implementations and rounds: `b0bb2ecff2769e479648025604da757837d88198b75da8decdd1170d88589a5a`._
-## stringify: corpus x50
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `17 B` (`sha256:5995d50f0f647109...`) | Ops: `50`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 28.142 | 26.226 | 29.478 | 562830.00 | 4.91 MiB | 1.50x |
-| `rust_toml_1.2` | 42.275 | 41.358 | 44.259 | 845501.68 | 7.28 MiB | 1.00x (baseline) |
-| `rust_toml_0.8` | 145.067 | 142.521 | 146.353 | 2901332.50 | 10.33 MiB | 0.29x |
-
-_SHA-256 verified identical across all implementations and rounds: `5995d50f0f64710902fffbf613406799084ac689294a71ad1d849a483f644960`._
-## stringify: Cargo.lock-like (7.5 MB)
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `16 B` (`sha256:60b9c9cbef18db36...`) | Ops: `3`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 87.825 | 86.126 | 92.062 | 29275111.00 | 98.83 MiB | 1.05x |
-| `rust_toml_1.2` | 92.199 | 90.763 | 95.991 | 30732958.33 | 115.73 MiB | 1.00x (baseline) |
-| `rust_toml_0.8` | 363.278 | 354.250 | 372.143 | 121092597.33 | 259.69 MiB | 0.25x |
-
-_SHA-256 verified identical across all implementations and rounds: `60b9c9cbef18db3662e8f7129e2709ce8639367b008bcf2c55115c9a525c343c`._
-## stringify: 200k doubles
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `5` (strictly interleaved) | Stdout: `16 B` (`sha256:60b9c9cbef18db36...`) | Ops: `3`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 286.933 | 278.244 | 290.279 | 95644375.00 | 31.89 MiB | 0.25x |
-| `rust_toml_1.2` | 70.350 | 68.522 | 78.426 | 23450041.67 | 57.31 MiB | 1.00x (baseline) |
-| `rust_toml_0.8` | 172.407 | 169.240 | 172.877 | 57469166.67 | 110.62 MiB | 0.41x |
-
-_SHA-256 verified identical across all implementations and rounds: `60b9c9cbef18db3662e8f7129e2709ce8639367b008bcf2c55115c9a525c343c`._
-## lookup: get() each key of a 30k-key table
-
-Platform: `Darwin arm64` | Warmup: `1` | Rounds: `3` (strictly interleaved) | Stdout: `34 B` (`sha256:70992ec5c46cce7f...`) | Ops: `30000`
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs rust_toml_1.2) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 1982.047 | 1893.255 | 2038.569 | 66068.24 | 11.12 MiB | 0.01x |
-| `rust_toml_1.2` | 23.044 | 21.922 | 32.955 | 768.14 | 16.81 MiB | 1.00x (baseline) |
-
-_SHA-256 verified identical across all implementations and rounds: `70992ec5c46cce7f4a9ab5e152721dd42a0e44a8579916295c66a1d407385399`._

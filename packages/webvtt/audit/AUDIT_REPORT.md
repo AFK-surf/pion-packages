@@ -1,5 +1,13 @@
 # Red-team audit: `packages/webvtt` v0.1.0
 
+<!-- docs:begin:audit_reports -->
+**Historical audit** · [Report at the source commit](https://github.com/AFK-surf/pion-packages/blob/8bcc1542de1d596eb613f1315722947586a76b39/packages/webvtt/audit/AUDIT_REPORT.md) · Audited revision: `3a49f9a`
+
+- Findings by severity: p1: 13, p2: 7. Recorded status: unspecified: 20.
+- Disposition: no later disposition recorded for 20 findings at the audited revision (see body)
+- Recorded review rounds: 0
+<!-- docs:end:audit_reports -->
+
 - Audited revision: `origin/feat/pkg-webvtt` @ `3a49f9a` (Red phase `fc2aac1`)
 - Audit branch: `audit/pkg-webvtt`; deliverables live only in `packages/webvtt/audit/`. Nothing in `src/`, the
   package's own tests, benches or the repository root was modified.
@@ -221,45 +229,9 @@ Pion is at 0.97x of the tuned mirror (other runs on the same machine: 0.92x-1.03
 the baseline's allocation idioms. The package passes its own gates (identical SHA-256, 97.8 ms >= 40 ms, >= 1.0x vs
 `go_ref`); `BENCHMARKS.md` should state the go_tuned comparison and the timeline worst case (F17) honestly.
 
-## Probed and found correct (controls, all PASS)
-
-- Signature: empty, BOM only, `WEBVTTX`, `WEBVTT-`, two BOMs, lower case, `WEBVTT\tTitle`, lone `\r`, mixed
-  `\r`/`\r\n`/`\n` normalisation (`ctl_signature_edges`; WPT signature-* pass).
-- `NOTES` is a cue id, `NOTE\t…` inline, bare `NOTE` (`ctl_note_variants`); STYLE/REGION after the first cue ignored.
-- Malformed REGION parameters (`lines:-1`, `lines:1.5`, `width:150%`, `width:-1%`, `scroll:down`, anchors > 100% or
-  without comma) keep defaults; duplicate id: last wins (`ctl_region_malformed_parameters_keep_defaults`).
-- Timestamps: minutes/seconds = 60, 2/4-digit ms, `000:00.000`, signs, surrounding whitespace, trailing garbage,
-  hours beyond `Int64` (`99999999999999999999:…`, `2562047788016:…`) rejected without overflow; 2.5M hours exact;
-  `format_timestamp` of negative clamps (`ctl_timestamp_edges`). Zero-duration cues, `-->` without spaces, header and
-  cues without blank lines (`ctl_timing_lines_strict_and_lenient`).
-- Cue settings: all valid values, signed line numbers, invalid line forms (`1.`, `.5`, `--`, `1-2`), bad alignments,
-  case sensitivity, empty keys/values, duplicate keys (last valid wins); `position:9…9%` (350 digits) rejected by the
-  0..100 range (`ctl_cue_settings_values`).
-- Payload: unclosed `<` (rest dropped, as §6.4 tag state to EOF), `<c.a<b>`, unknown tags, annotation entities,
-  truncated/unknown entities, CJK/emoji, inline timestamp tags, auto-close (`ctl_payload_hostile_markup`); 4000
-  random markup strings: `plain_text == nodes_to_plain_text(parse_payload)` always (`ctl_plain_text_matches_ast_fuzz`).
-- 5000-deep `<b>` bomb -> `LimitExceeded` with the default limit, `plain_text` linear; negative `ParseLimits`
-  (`max_input_bytes`, `max_cues`, `max_notes`, `max_tag_depth = -1`) fail closed.
-- 16 MB adversarial payloads (`<`×N, `&am`×N, `<c.....>`, 63 open + 4M unmatched close tags, `<i>a</b>`×N) all
-  parse in <= 0.22 s (linear).
-- Timeline: 60 random unsorted tracks with long and zero-length cues, 80 queries each incl. `t < 0`, `t == start`,
-  `t == end`, `Int64::max`: index sets equal brute force (`ctl_timeline_matches_bruteforce_fuzz`).
-- wasm32: the full WPT run on wasm32 is byte-identical to native; `wasm_smoke` passes in 4 modes.
-
 ## Other divergences (not gated)
 
 - `LineAlign::Auto` is reported where VTTCue's default is `start` (the WPT runner maps it).
 - Duplicate REGION ids replace in place; §6.1 appends (cue lookup is identical, `regions` order differs); a REGION
   without `id` is dropped (spec keeps an unreferenceable region).
 - `00:01.000 --> 00:02.000align:start` (settings glued to the end timestamp) is rejected; §6.3 accepts it.
-
-## Layout of `audit/`
-
-| Path | Purpose |
-| --- | --- |
-| `run_audit.sh` | one-shot runner, all gates |
-| `redteam_test.pion`, `pion.toml` | `p1_*`/`p2_*` defect tests + `ctl_*` controls (package `webvtt_audit`) |
-| `probe/` | driver: VTTCue-shaped JSON, WPT tree serialisation, timing/stack probes |
-| `mutation/` | F4 probe (separate package so an immutability fix cannot break the test build) |
-| `wpt/` | vendored WPT suites + runners (`README.md`, `LICENSE.md`) |
-| `bench/go_tuned/` | F20 tuned Go baseline |
