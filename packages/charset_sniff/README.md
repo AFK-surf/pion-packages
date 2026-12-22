@@ -22,6 +22,26 @@ Pure-Pion five-level character encoding detection and decoding pipeline built on
 - `decode_with_detection(data, explicit_hint, http_content_type) -> (String, DetectedCharset)`
 - `can_decode_losslessly(encoding, data) -> Bool`
 
+## Optional declaration verification
+
+Use `detect_charset_verified(data, explicit_hint, http_content_type)` to verify source hints,
+HTTP headers and HTML meta declarations against the bytes. A BOM takes priority, including
+the UTF-32LE ambiguity flag. Verification locates the first non-ASCII byte within 64 KiB
+and scores a window of up to 16 KiB near it. Decoders handle sample boundaries without
+reporting a partial character as malformed.
+
+Strong UTF-8 evidence can override mislabeled CJK or Windows-1252, including the WHATWG
+Latin1 aliases. Strong CJK evidence can correct a UTF-8 declaration. If a lossy HTML
+declaration is GBK, GB18030, Big5 or Shift_JIS, detection falls back to scoring. Other
+lossy HTML declarations retain their encoding and report decoding errors.
+When no declaration applies and strict UTF-8 validation fails, UTF-8 competes with
+GB18030, Big5 and Shift_JIS, so a few malformed bytes need not change the encoding of
+otherwise UTF-8 text. The chosen encoding is checked against the full input for confidence.
+
+Use `decode_with_report_verified(data, explicit_hint, http_content_type)` to decode the
+full input and get `had_errors` and the detection report. The original APIs keep the
+priority order above.
+
 ## Scope & Limitations
 
 - The HTML `<meta>` scanner is a lightweight pre-scanner (comments, non-`<meta>` tag skipping with quoted values, exact `<meta` tag and full attribute name boundaries, 4 KiB truncation guard), not a full HTML5 parser.
