@@ -632,7 +632,7 @@ func run(pion string, s scenario) {
 
 func main() {
 	pion := flag.String("pion", "", "path to the Pion interop driver")
-	only := flag.String("scenario", "", "run one of classic, hybrid, loss, retry")
+	only := flag.String("scenario", "", "comma-separated scenario names (datagram_mtu selects the group, empty runs all)")
 	flag.Parse()
 	if *pion == "" {
 		flag.Usage()
@@ -647,15 +647,25 @@ func main() {
 		{name: "datagram_mtu_clamped", group: tls.X25519, length: 16384, initialPacket: 1452, sendUDP: 1500},
 		{name: "datagram_mtu_1360", group: tls.X25519, length: 16384, initialPacket: 1452, sendUDP: 1360},
 	}
-	ran := false
-	for _, s := range scenarios {
-		if *only == "" || *only == s.name || (*only == "datagram_mtu" && strings.HasPrefix(s.name, "datagram_mtu")) {
-			run(*pion, s)
-			ran = true
+	selected := make(map[string]bool)
+	if *only != "" {
+		for _, name := range strings.Split(*only, ",") {
+			found := false
+			for _, s := range scenarios {
+				if name == s.name || (name == "datagram_mtu" && strings.HasPrefix(s.name, name)) {
+					selected[s.name] = true
+					found = true
+				}
+			}
+			if !found {
+				fmt.Fprintln(os.Stderr, "unknown scenario:", name)
+				os.Exit(2)
+			}
 		}
 	}
-	if !ran {
-		fmt.Fprintln(os.Stderr, "unknown scenario:", *only)
-		os.Exit(2)
+	for _, s := range scenarios {
+		if *only == "" || selected[s.name] {
+			run(*pion, s)
+		}
 	}
 }
