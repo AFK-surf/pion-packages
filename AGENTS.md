@@ -92,3 +92,9 @@ python3 scripts/check_folio_deps.py      # Folio 包组依赖方向检查
 sh scripts/check_folio_red.sh            # Folio red 测试门禁（需 PIONC 或 PATH 中的 pionc）
 python3 scripts/test_folio_checks.py     # 上述两个门禁判定逻辑的回归测试
 ```
+
+## 4. 文档与数据化维护约束
+
+- 需要新增的结构化文档数据统一放在 `docs/data/`。已有目录和原始报告直接引用，同一事实只录入一次。
+- 各域在 `scripts/doc_views/<scope>.py` 声明数据源、校验、渲染及独占输出。用 `python3 -B scripts/docs.py --write --scope <scope>` 更新生成区，再运行 `python3 -B scripts/docs.py --check` 离线快检。
+- 基准、验证和审计更新写入数据源，禁止手写追加 Wave、Track 或按日期排列的跑分流水。保留复现入口、失败项和原始证据。
