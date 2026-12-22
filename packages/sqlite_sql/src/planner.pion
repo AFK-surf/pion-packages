@@ -1532,6 +1532,19 @@ fn expr_matches_index_key(expr : Expr, key : Expr, alias : String, cols : Array[
   }
 }
 
+fn indexed_column_can_be_null(schema : TableSchema, name : String) -> Bool {
+  guard schema.find_column(name) is Some(slot) else { return false }
+  if schema.columns[slot].not_null || (schema.rowid_alias_col is Some(rid) && rid == slot) {
+    return false
+  }
+  if schema.without_rowid {
+    for pk in schema.primary_key_columns {
+      if ascii_eq_ignore_case(pk, name) { return false }
+    }
+  }
+  true
+}
+
 fn index_order_collation(key : IndexColumn, cols : Array[BoundCol]) -> Option[sqlite_verify_core::Collation] {
   if key.collation is Some(_) { return key.collation }
   match expr_collation(key.expr, cols) {
@@ -2176,6 +2189,7 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
         None => ()
       }
       // 2. No equality on column `ci`: try range predicates (`>`, `>=`, `<`, `<=`, row values) on `ic.expr`!
+      let range_desc_start = desc_parts.length()
       for cidx, conj in conjuncts {
         match conj {
           Binary(op, RowValue(l_elems), RowValue(r_elems)) if l_elems.length() == r_elems.length() && l_elems.length() >= 2 => {
@@ -2428,6 +2442,23 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
           _ => ()
         }
       }
+      // SQLite adds a virtual strict lower bound for a plain nullable column.
+      // An explicit lower bound takes precedence over this synthetic bound.
+      if lower is None && key_expr is Column(_, name) && indexed_column_can_be_null(schema, name) {
+        for cidx, conj in conjuncts {
+          let operand = match conj {
+            IsNull(e, true) | Binary(IsNot, e, NullLit) => e
+            _ => continue
+          }
+          if operand is Column(_, _) && expr_matches_index_col(operand, key_expr, alias) &&
+          expr_collation(operand, cols) is Ok(Some(col_coll)) && collations_equal(col_coll, ix_coll) {
+            lower = Some((Null, false))
+            desc_parts.insert(range_desc_start, col_label + ">?")
+            consumed[cidx] = true
+            break
+          }
+        }
+      }
       break
     }
     let mut all_where_consumed = !is_partial && !multi_bound
@@ -2544,7 +2575,7 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
   best
 }
 
-///| Generates standard SQLite 4-column `EXPLAIN QUERY PLAN` output against any M2 `ReadCatalog`.
+///| Generates standard SQLite 4-column `EXPLAIN QUERY PLAN` output.
 pub fn explain_query_plan[C : ReadCatalog](
   catalog : C,
   stmt : Stmt,
@@ -2554,15 +2585,36 @@ pub fn explain_query_plan[C : ReadCatalog](
 }
 
 ///| Generates standard SQLite 4-column `EXPLAIN QUERY PLAN` output with optional extension hooks.
+///| A read-only catalog lacks the connection metadata needed to omit a DELETE scan.
 pub fn explain_query_plan_with_ext[C : ReadCatalog](
   catalog : C,
   stmt : Stmt,
   params : QueryParams,
   ext : CatalogExtHooks,
 ) -> Result[QueryResult, SqlError] {
+  explain_query_plan_impl(catalog, stmt, params, ext, false)
+}
+
+fn explain_query_plan_for_exec[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  stmt : Stmt,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+) -> Result[QueryResult, SqlError] {
+  let truncate_delete = stmt is Delete(del) && delete_eqp_uses_truncate(catalog, del, ext)
+  explain_query_plan_impl(catalog, stmt, params, ext, truncate_delete)
+}
+
+fn explain_query_plan_impl[C : ReadCatalog](
+  catalog : C,
+  stmt : Stmt,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+  truncate_delete : Bool,
+) -> Result[QueryResult, SqlError] {
   let rows : Array[Array[Value]] = []
   let next_id : Array[Int64] = [1L]
-  explain_stmt_plan(catalog, stmt, 0L, next_id, params, EvalCtx::empty().with_ext(ext), rows)?
+  explain_stmt_plan(catalog, stmt, 0L, next_id, params, EvalCtx::empty().with_ext(ext), rows, truncate_delete)?
   Ok(QueryResult::{
     columns: ["id", "parent", "notused", "detail"],
     rows,
@@ -2576,6 +2628,32 @@ fn push_eqp_row(rows : Array[Array[Value]], next_id : Array[Int64], parent : Int
   id
 }
 
+// SQLite clears ordinary table and index trees directly for this plan.
+fn delete_eqp_uses_truncate[C : ReadCatalog + WriteCatalog](catalog : C, del : DeleteStmt, ext : CatalogExtHooks) -> Bool {
+  if del.where_clause is Some(_) || del.returning.length() > 0 || del.order_by.length() > 0 ||
+  del.limit is Some(_) || del.offset is Some(_) || ext_is_vtab(ext, del.table_name) ||
+  has_reserved_sqlite_prefix(del.table_name) {
+    return false
+  }
+  guard catalog.get_table(del.table_name) is Some(schema) else { return false }
+  if del.index_hint is IndexedBy(name) {
+    guard catalog.get_index(name) is Some(ix) && ascii_eq_ignore_case(ix.table_name, schema.name) &&
+    ix.where_clause is None else { return false }
+  }
+  for trigger in catalog.list_triggers(schema.name) {
+    if trigger.event is TrigDelete { return false }
+  }
+  if catalog.get_foreign_keys() {
+    if schema.foreign_keys.length() > 0 { return false }
+    for child in catalog.list_tables() {
+      for fk in child.foreign_keys {
+        if ascii_eq_ignore_case(fk.ref_table, schema.name) { return false }
+      }
+    }
+  }
+  true
+}
+
 fn explain_stmt_plan[C : ReadCatalog](
   catalog : C,
   stmt : Stmt,
@@ -2584,6 +2662,7 @@ fn explain_stmt_plan[C : ReadCatalog](
   params : QueryParams,
   ctx : EvalCtx,
   rows : Array[Array[Value]],
+  truncate_delete : Bool,
 ) -> Result[Unit, SqlError] {
   match stmt {
     Select(sel) => explain_select_plan(catalog, sel, parent, next_id, params, ctx, rows)
@@ -2600,6 +2679,7 @@ fn explain_stmt_plan[C : ReadCatalog](
       explain_table_ref_plan(catalog, tbl_ref, upd.where_clause, parent, next_id, params, ctx, rows)
     }
     Delete(del) => {
+      if truncate_delete { return Ok(()) }
       let tbl_ref = RefTable(None, del.table_name, del.table_alias, del.index_hint)
       explain_table_ref_plan(catalog, tbl_ref, del.where_clause, parent, next_id, params, ctx, rows)
     }
