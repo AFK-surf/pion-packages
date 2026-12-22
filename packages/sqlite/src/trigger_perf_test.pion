@@ -1,0 +1,317 @@
+///| Comprehensive tests for zero-clone templated trigger execution across DELETE and WAL modes:
+///| OLD/NEW shadowing, CTE shadowing, nested/recursive trigger param isolation, WITHOUT ROWID,
+///| RAISE(IGNORE/ABORT/ROLLBACK/FAIL), UPDATE OF, BEFORE/AFTER/INSTEAD OF, and cache invalidation.
+
+import "fs"
+import "sqlite_sql"
+
+fn tp_with_modes(world : World, prefix : String, body : (Db, String) -> Unit) -> Unit {
+  for mode in ["DELETE", "WAL"] {
+    guard fs::create_temp_dir(world, fs::temp_dir(world), prefix + "-" + mode + "-") is Ok(dir) else {
+      panic("create temp dir failed")
+    }
+    let path = dir + "/trig.db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec("PRAGMA journal_mode=" + mode))
+    body(db, mode)
+    must_db(db.close())
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+      let _ = fs::remove_file(world, path + suffix)
+    }
+    let _ = fs::remove_dir(world, dir)
+  }
+}
+
+fn tp_rows(db : Db, sql : String) -> Array[String] {
+  let stmt = must_db(db.prepare(sql))
+  let ncols = must_db(stmt.column_count())
+  let out : Array[String] = []
+  while must_db(stmt.step()) is Row {
+    let sb = StringBuilder::new()
+    for i in 0..<ncols {
+      if i > 0 { sb.write_string("|") }
+      match must_db(stmt.column_type(i)) {
+        Null => sb.write_string("NULL")
+        _ => sb.write_string(must_db(stmt.column_text(i)))
+      }
+    }
+    out.push(sb.to_string())
+  }
+  must_db(stmt.finalize())
+  out
+}
+
+test "trigger templates: OLD/NEW shadowing, CTE shadowing, and catalog-dependent invalidation (DELETE + WAL)" (world : World) {
+  tp_with_modes(world, "pion-tp-shadow", fn(db, mode) {
+    must_db(
+      db.exec_all(
+        "CREATE TABLE src(id INTEGER PRIMARY KEY, a TEXT, b TEXT, lim INTEGER);" +
+        "CREATE TABLE aux(a TEXT);" +
+        "INSERT INTO aux VALUES ('aux_a');" +
+        "CREATE TABLE log(tag TEXT, val TEXT);" +
+        "CREATE TRIGGER tr_sh AFTER INSERT ON src BEGIN " +
+        "INSERT INTO log SELECT 'from_sh', new.a FROM aux AS new; " +
+        "INSERT INTO log SELECT 'from_miss', new.b FROM aux AS new; " +
+        "INSERT INTO log SELECT 'sub_unsh', (SELECT new.a) FROM aux AS new; " +
+        "INSERT INTO log WITH new(a) AS (SELECT 'cte_a') SELECT 'cte_sh', new.a FROM new; " +
+        "INSERT INTO log WITH new(a) AS (SELECT 'cte_a') SELECT 'cte_miss', new.b FROM new; " +
+        "INSERT INTO log SELECT 'lim', new.a FROM (SELECT 'r1' AS a UNION ALL SELECT 'r2' UNION ALL SELECT 'r3') AS new LIMIT new.lim; " +
+        "END;",
+      ),
+    )
+    must_db(db.exec("INSERT INTO src VALUES (1, 's1', 'b1', 2)"))
+    must_db(db.exec("INSERT INTO src VALUES (2, 's2', 'b2', 1)"))
+    // Now alter `aux` to add column `b`: `from_miss` must now be shadowed by `aux.b` (no stale cache!).
+    must_db(db.exec("ALTER TABLE aux ADD COLUMN b TEXT DEFAULT 'aux_b'"))
+    must_db(db.exec("INSERT INTO src VALUES (3, 's3', 'b3', 1)"))
+
+    let got = tp_rows(db, "SELECT tag || '=' || val FROM log ORDER BY rowid")
+    let want = [
+      "from_sh=aux_a",
+      "from_miss=b1",
+      "sub_unsh=s1",
+      "cte_sh=cte_a",
+      "cte_miss=b1",
+      "lim=r1",
+      "lim=r2",
+      "from_sh=aux_a",
+      "from_miss=b2",
+      "sub_unsh=s2",
+      "cte_sh=cte_a",
+      "cte_miss=b2",
+      "lim=r1",
+      "from_sh=aux_a",
+      "from_miss=aux_b",
+      "sub_unsh=s3",
+      "cte_sh=cte_a",
+      "cte_miss=b3",
+      "lim=r1",
+    ]
+    guard got == want else {
+      panic("shadow mismatch (" + mode + "): got=" + got.join(",") + " want=" + want.join(","))
+    }
+  })
+}
+
+test "trigger templates: nested and recursive trigger parameter isolation and depth cap (DELETE + WAL)" (world : World) {
+  tp_with_modes(world, "pion-tp-rec", fn(db, mode) {
+    must_db(
+      db.exec_all(
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT);" +
+        "CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT);" +
+        "CREATE TABLE trace(step TEXT);" +
+        // Multi-statement trigger on `a` fires trigger on `b` in the middle;
+        // the statement AFTER the nested insert must still see `a`'s NEW.v (no param crosstalk!).
+        "CREATE TRIGGER tr_a AFTER INSERT ON a BEGIN " +
+        "INSERT INTO trace VALUES ('a_pre:' || NEW.id || ':' || NEW.v); " +
+        "INSERT INTO b VALUES (NEW.id * 10, 'from_' || NEW.v); " +
+        "INSERT INTO trace VALUES ('a_post:' || NEW.id || ':' || NEW.v); " +
+        "END;" +
+        "CREATE TRIGGER tr_b AFTER INSERT ON b BEGIN " +
+        "INSERT INTO trace VALUES ('b:' || NEW.id || ':' || NEW.v); " +
+        "END;",
+      ),
+    )
+    must_db(db.exec("INSERT INTO a VALUES (1, 'alpha'), (2, 'beta')"))
+    let got_nest = tp_rows(db, "SELECT step FROM trace ORDER BY rowid")
+    let want_nest = [
+      "a_pre:1:alpha",
+      "b:10:from_alpha",
+      "a_post:1:alpha",
+      "a_pre:2:beta",
+      "b:20:from_beta",
+      "a_post:2:beta",
+    ]
+    guard got_nest == want_nest else {
+      panic("nested param isolation mismatch (" + mode + "): got=" + got_nest.join(","))
+    }
+
+    // Recursive triggers: OFF skips re-entry; ON recurses with isolated params per depth!
+    must_db(
+      db.exec_all(
+        "CREATE TABLE cnt(n INTEGER);" +
+        "CREATE TABLE rec_log(phase TEXT, n INTEGER);" +
+        "CREATE TRIGGER tr_rec AFTER INSERT ON cnt WHEN NEW.n > 0 BEGIN " +
+        "INSERT INTO rec_log VALUES ('enter', NEW.n); " +
+        "INSERT INTO cnt VALUES (NEW.n - 1); " +
+        "INSERT INTO rec_log VALUES ('exit', NEW.n); " +
+        "END;",
+      ),
+    )
+    must_db(db.exec("PRAGMA recursive_triggers = OFF"))
+    must_db(db.exec("INSERT INTO cnt VALUES (3)"))
+    let got_off = tp_rows(db, "SELECT phase || ':' || n FROM rec_log ORDER BY rowid")
+    guard got_off == ["enter:3", "exit:3"] else {
+      panic("recursive OFF mismatch (" + mode + "): got=" + got_off.join(","))
+    }
+
+    must_db(db.exec("DELETE FROM rec_log; DELETE FROM cnt; PRAGMA recursive_triggers = ON"))
+    must_db(db.exec("INSERT INTO cnt VALUES (3)"))
+    let got_on = tp_rows(db, "SELECT phase || ':' || n FROM rec_log ORDER BY rowid")
+    let want_on = ["enter:3", "enter:2", "enter:1", "exit:1", "exit:2", "exit:3"]
+    guard got_on == want_on else {
+      panic("recursive ON mismatch (" + mode + "): got=" + got_on.join(","))
+    }
+
+    // Depth limit > 64 must error cleanly.
+    let deep_res = db.exec("INSERT INTO cnt VALUES (80)")
+    guard deep_res is Err(_) else {
+      panic("expected recursion depth error (" + mode + ")")
+    }
+  })
+}
+
+test "trigger templates: WITHOUT ROWID, UPDATE OF, BEFORE/AFTER/INSTEAD OF, RAISE, and cache invalidation (DELETE + WAL)" (world : World) {
+  tp_with_modes(world, "pion-tp-full", fn(db, mode) {
+    // 1. WITHOUT ROWID table triggers + UPDATE OF
+    must_db(
+      db.exec_all(
+        "CREATE TABLE wr(k TEXT PRIMARY KEY, v INTEGER, note TEXT) WITHOUT ROWID;" +
+        "CREATE TABLE wr_log(ev TEXT);" +
+        "CREATE TRIGGER wr_ins AFTER INSERT ON wr BEGIN INSERT INTO wr_log VALUES ('ins:' || NEW.k || '=' || NEW.v); END;" +
+        "CREATE TRIGGER wr_upd AFTER UPDATE OF v ON wr WHEN NEW.v != OLD.v BEGIN " +
+        "INSERT INTO wr_log VALUES ('upd:' || OLD.k || ':' || OLD.v || '->' || NEW.v); END;" +
+        "CREATE TRIGGER wr_del AFTER DELETE ON wr BEGIN INSERT INTO wr_log VALUES ('del:' || OLD.k || '=' || OLD.v); END;",
+      ),
+    )
+    must_db(db.exec("INSERT INTO wr VALUES ('a', 10, 'n1'), ('b', 20, 'n2')"))
+    // Updating `note` only should NOT fire `UPDATE OF v`
+    must_db(db.exec("UPDATE wr SET note = 'n1x' WHERE k = 'a'"))
+    // Updating `v` with same value should NOT fire `WHEN NEW.v != OLD.v`
+    must_db(db.exec("UPDATE wr SET v = 10 WHERE k = 'a'"))
+    // Updating `v` with new value SHOULD fire
+    must_db(db.exec("UPDATE wr SET v = 15 WHERE k = 'a'"))
+    must_db(db.exec("DELETE FROM wr WHERE k = 'b'"))
+    let got_wr = tp_rows(db, "SELECT ev FROM wr_log ORDER BY rowid")
+    guard got_wr == ["ins:a=10", "ins:b=20", "upd:a:10->15", "del:b=20"] else {
+      panic("WITHOUT ROWID trigger mismatch (" + mode + "): got=" + got_wr.join(","))
+    }
+
+    // 2. RAISE(IGNORE / ABORT / FAIL / ROLLBACK) + BEFORE trigger
+    must_db(
+      db.exec_all(
+        "CREATE TABLE guard_t(id INTEGER PRIMARY KEY, cmd TEXT);" +
+        "CREATE TRIGGER guard_tr BEFORE INSERT ON guard_t BEGIN " +
+        "SELECT CASE " +
+        "  WHEN NEW.cmd = 'ignore' THEN RAISE(IGNORE) " +
+        "  WHEN NEW.cmd = 'abort' THEN RAISE(ABORT, 'aborted_row') " +
+        "  WHEN NEW.cmd = 'fail' THEN RAISE(FAIL, 'failed_row') " +
+        "  WHEN NEW.cmd = 'rollback' THEN RAISE(ROLLBACK, 'rolled_back') " +
+        "END; END;",
+      ),
+    )
+    must_db(db.exec("INSERT INTO guard_t VALUES (1, 'ok'), (2, 'ignore'), (3, 'ok')"))
+    guard tp_rows(db, "SELECT id || ':' || cmd FROM guard_t ORDER BY id") == ["1:ok", "3:ok"] else {
+      panic("RAISE(IGNORE) mismatch (" + mode + ")")
+    }
+    // ABORT rolls back only the failing statement
+    must_db(db.exec("BEGIN"))
+    must_db(db.exec("INSERT INTO guard_t VALUES (4, 'ok')"))
+    guard db.exec("INSERT INTO guard_t VALUES (5, 'ok'), (6, 'abort')") is Err(_) else {
+      panic("expected RAISE(ABORT) error")
+    }
+    must_db(db.exec("COMMIT"))
+    guard tp_rows(db, "SELECT id FROM guard_t ORDER BY id") == ["1", "3", "4"] else {
+      panic("RAISE(ABORT) state mismatch (" + mode + ")")
+    }
+    // FAIL keeps earlier rows of the same statement
+    guard db.exec("INSERT INTO guard_t VALUES (7, 'ok'), (8, 'fail'), (9, 'ok')") is Err(_) else {
+      panic("expected RAISE(FAIL) error")
+    }
+    guard tp_rows(db, "SELECT id FROM guard_t ORDER BY id") == ["1", "3", "4", "7"] else {
+      panic("RAISE(FAIL) state mismatch (" + mode + ")")
+    }
+    // ROLLBACK aborts the enclosing transaction
+    must_db(db.exec("BEGIN"))
+    must_db(db.exec("INSERT INTO guard_t VALUES (10, 'ok')"))
+    guard db.exec("INSERT INTO guard_t VALUES (11, 'rollback')") is Err(_) else {
+      panic("expected RAISE(ROLLBACK) error")
+    }
+    guard must_db(db.autocommit()) else {
+      panic("RAISE(ROLLBACK) must end transaction (" + mode + ")")
+    }
+    guard tp_rows(db, "SELECT id FROM guard_t ORDER BY id") == ["1", "3", "4", "7"] else {
+      panic("RAISE(ROLLBACK) state mismatch (" + mode + ")")
+    }
+
+    // 3. INSTEAD OF trigger on view
+    must_db(
+      db.exec_all(
+        "CREATE TABLE backing(id INTEGER PRIMARY KEY, label TEXT);" +
+        "CREATE VIEW v_back AS SELECT id, label FROM backing;" +
+        "CREATE TRIGGER v_ins INSTEAD OF INSERT ON v_back BEGIN " +
+        "INSERT INTO backing VALUES (NEW.id, 'v:' || NEW.label); END;" +
+        "CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v_back BEGIN " +
+        "UPDATE backing SET label = OLD.label || '=>' || NEW.label WHERE id = OLD.id; END;" +
+        "CREATE TRIGGER v_del INSTEAD OF DELETE ON v_back BEGIN " +
+        "DELETE FROM backing WHERE id = OLD.id; END;",
+      ),
+    )
+    must_db(db.exec("INSERT INTO v_back VALUES (1, 'x'), (2, 'y')"))
+    must_db(db.exec("UPDATE v_back SET label = 'z' WHERE id = 1"))
+    must_db(db.exec("DELETE FROM v_back WHERE id = 2"))
+    guard tp_rows(db, "SELECT id || '=' || label FROM backing ORDER BY id") == ["1=v:x=>z"] else {
+      panic("INSTEAD OF mismatch (" + mode + ")")
+    }
+
+    // 4. DROP TRIGGER + recreate same name with different body must not hit stale template cache
+    must_db(
+      db.exec_all(
+        "CREATE TABLE ev(id INTEGER PRIMARY KEY, x INTEGER);" +
+        "CREATE TABLE ev_out(val INTEGER);" +
+        "CREATE TRIGGER tr_ev AFTER INSERT ON ev BEGIN INSERT INTO ev_out VALUES (NEW.x + 1); END;",
+      ),
+    )
+    must_db(db.exec("INSERT INTO ev VALUES (1, 10)"))
+    must_db(db.exec("DROP TRIGGER tr_ev"))
+    must_db(db.exec("CREATE TRIGGER tr_ev AFTER INSERT ON ev BEGIN INSERT INTO ev_out VALUES (NEW.x * 10); END;"))
+    must_db(db.exec("INSERT INTO ev VALUES (2, 10)"))
+    guard tp_rows(db, "SELECT val FROM ev_out ORDER BY rowid") == ["11", "100"] else {
+      panic("trigger recreate cache invalidation mismatch (" + mode + ")")
+    }
+  })
+}
+
+test "trigger templates: nested trigger param isolation with bind params (named->named and indexed->named, DELETE + WAL)" (world : World) {
+  tp_with_modes(world, "pion-tp-nested-params", fn(db, mode) {
+    // 1. named -> named: outer trigger with ?2 triggers inner trigger with ?2;
+    //    inner NEW.x must not see outer's \u{0}tr0 slot.
+    must_db(
+      db.exec_all(
+        "CREATE TABLE a(x INTEGER);" +
+        "CREATE TABLE b(x INTEGER);" +
+        "CREATE TABLE l(x INTEGER, y TEXT);" +
+        "CREATE TRIGGER ta AFTER INSERT ON a BEGIN SELECT ?2; INSERT INTO b VALUES (NEW.x + 10); END;" +
+        "CREATE TRIGGER tb AFTER INSERT ON b BEGIN INSERT INTO l VALUES (NEW.x, ?2); END;",
+      ),
+    )
+    must_db(db.exec("INSERT INTO a VALUES (1), (2)"))
+    let got_nn = tp_rows(db, "SELECT x, y FROM l ORDER BY rowid")
+    guard got_nn == ["11|NULL", "12|NULL"] else {
+      panic("named->named mismatch (" + mode + "): got=" + got_nn.join(","))
+    }
+
+    // 2. indexed -> named: outer trigger has no bind params (uses indexed slots for NEW.x, NEW.y),
+    //    inner trigger has ?2; inner ?2 must see root statement's ?2 (not outer's NEW.y!).
+    must_db(
+      db.exec_all(
+        "CREATE TABLE a2(x INTEGER, y TEXT);" +
+        "CREATE TABLE b2(x INTEGER);" +
+        "CREATE TABLE l2(x INTEGER, y TEXT);" +
+        "CREATE TRIGGER ta2 AFTER INSERT ON a2 WHEN NEW.y != '' BEGIN INSERT INTO b2 VALUES (NEW.x + 100); END;" +
+        "CREATE TRIGGER tb2 AFTER INSERT ON b2 BEGIN INSERT INTO l2 VALUES (NEW.x, ?2); END;",
+      ),
+    )
+    let st = must_db(db.prepare("INSERT INTO a2 VALUES (?1, ?2)"))
+    must_db(st.bind_int64(1, 5L))
+    must_db(st.bind_text(2, "root_p2"))
+    let _ = must_db(st.step())
+    must_db(st.finalize())
+    // Also test with unparameterized root statement (inner ?2 must be NULL, not outer's NEW.y!)
+    must_db(db.exec("INSERT INTO a2 VALUES (6, 'outer_y_leak')"))
+    let got_in = tp_rows(db, "SELECT x, y FROM l2 ORDER BY rowid")
+    guard got_in == ["105|root_p2", "106|NULL"] else {
+      panic("indexed->named mismatch (" + mode + "): got=" + got_in.join(","))
+    }
+  })
+}
