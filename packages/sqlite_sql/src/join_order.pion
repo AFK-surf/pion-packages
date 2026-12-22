@@ -29,6 +29,117 @@ fn ordered_join_predicate(where_clause : Option[Expr], alias : String, join_cols
   driver
 }
 
+// Recompute a probe's mask only once the index and its ON guarantees are known.
+struct JoinProbeProjection {
+  needed : (String, IndexMeta) -> Option[Array[Bool]]
+}
+
+fn join_probe_projection[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, tref : TableRef, cols : Array[BoundCol], proj_exprs : Array[Expr],
+  aliases : Array[(String, Expr)], where_clause : Option[Expr], group_by : Array[Expr], having : Option[Expr],
+) -> JoinProbeProjection {
+  JoinProbeProjection::{ needed: fn(alias, ix) {
+    match build_select_table_projections(catalog, stmt, tref, cols, proj_exprs, aliases, where_clause,
+      group_by, having, selected=Some((alias, ix))) {
+      Some(map) => map.get(ascii_lower_string(alias))
+      None => None
+    }
+  } }
+}
+
+fn leftmost_join_table(tref : TableRef) -> TableRef {
+  match tref {
+    RefJoin(left, _, _, _) => leftmost_join_table(left)
+    _ => tref
+  }
+}
+
+struct IndexDriverProjection {
+  alias : String
+  bound_cols : Array[BoundCol]
+  where_clause : Expr
+  needed : (Option[Expr]) -> Option[Array[Bool]]
+  residual : Array[Option[Expr]]
+}
+
+fn index_driver_projection[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, tref : TableRef, cols : Array[BoundCol], proj_exprs : Array[Expr], aliases : Array[(String, Expr)],
+  where_clause : Option[Expr], group_by : Array[Expr], having : Option[Expr], residual : Array[Option[Expr]],
+) -> Option[IndexDriverProjection] {
+  guard leftmost_join_table(tref) is RefTable(_, name, alias_opt, _) && where_clause is Some(predicate) else { return None }
+  if tref is RefJoin(_, _, _, _) && !expr_is_pure_infallible_join_filter(predicate) { return None }
+  let alias = alias_opt.unwrap_or(name)
+  let needed = fn(filtered : Option[Expr]) {
+    match build_select_table_projections(catalog, stmt, tref, cols, proj_exprs, aliases, filtered, group_by, having) {
+      Some(map) => map.get(ascii_lower_string(alias))
+      None => None
+    }
+  }
+  Some(IndexDriverProjection::{ alias, bound_cols: cols, where_clause: predicate, needed, residual })
+}
+
+fn project_partial_driver[C : ReadCatalog](
+  coverage : Option[IndexDriverProjection], catalog : C, schema : TableSchema, alias : String, cols : Array[BoundCol],
+  index_name : String, where_clause : Option[Expr], needed : Option[Array[Bool]],
+) -> (Option[Expr], Option[Array[Bool]]) {
+  guard coverage is Some(driver) && needed is Some(_) && ascii_eq_ignore_case(driver.alias, alias) &&
+  where_clause is Some(_) && selected_partial_predicate(catalog, schema, index_name) is Some(partial) else {
+    return (where_clause, needed)
+  }
+  let residual = residual_index_where(Some(driver.where_clause), Some(partial), alias, cols, join_scope=Some(driver.bound_cols))
+  let local_residual = residual_index_where(where_clause, Some(partial), alias, cols, join_scope=Some(driver.bound_cols))
+  guard driver.needed(residual) is Some(mask) && mask.length() == cols.length() else { return (where_clause, needed) }
+  driver.residual[0] = residual
+  (local_residual, Some(mask))
+}
+
+fn join_left_predicate[C : ReadCatalog](
+  catalog : C,
+  left : TableRef,
+  right : TableRef,
+  where_clause : Option[Expr],
+  ctx : EvalCtx,
+  alias_counts : Map[String, Int],
+  projection : Option[IndexDriverProjection] = None,
+) -> Option[Expr] {
+  if where_clause is Some(Binary(Or, lhs, rhs)) &&
+  or_range_operand(lhs) is Some((Column(None, name), _)) &&
+  or_range_operand(rhs) is Some((Column(None, other), _)) && ascii_eq_ignore_case(name, other) &&
+  tref_has_column(catalog, left, name, ctx) is Some(true) &&
+  tref_has_column(catalog, right, name, ctx) is Some(false) {
+    return where_clause
+  }
+  // A local partial-index proof can use predicates omitted by the ordinary
+  // JOIN search-key extractor, even when the ORDER BY cannot use this input.
+  if projection is Some(driver) && left is RefTable(_, name, alias, hint) && !(hint is NotIndexed) &&
+  ascii_eq_ignore_case(driver.alias, alias.unwrap_or(name)) &&
+  alias_counts.get(ascii_lower_string(driver.alias)) is Some(1) &&
+  catalog.get_table(name) is Some(schema) {
+    let local = ordered_join_predicate(Some(driver.where_clause), driver.alias, driver.bound_cols, ctx)
+    if local is Some(pred) {
+      let terms : Array[Expr] = []
+      collect_and_conjuncts(pred, terms)
+      let cols = table_bound_cols(schema, driver.alias)
+      for ix in catalog.list_indexes(name) {
+        if ix.where_clause is Some(partial) && partial_where_implied(partial, terms, driver.alias, cols) {
+          return local
+        }
+      }
+    }
+  }
+  match join_source_where(left, where_clause, ctx, alias_counts) {
+    Some(predicate) => Some(predicate)
+    None => join_left_equality(left, right, where_clause, ctx, alias_counts)
+  }
+}
+
+fn selected_partial_predicate[C : ReadCatalog](catalog : C, schema : TableSchema, index_name : String) -> Option[Expr] {
+  for ix in catalog.list_indexes(schema.name) {
+    if ascii_eq_ignore_case(ix.name, index_name) { return ix.where_clause }
+  }
+  None
+}
+
 struct OrderedJoinInput {
   driver : BoundSource
   right_scans : Map[String, BoundSource]
@@ -65,19 +176,16 @@ fn stream_ordered_join[C : ReadCatalog](
   guard validate_index_hint(catalog, schema, alias, hint, seek_where, cols) is Ok(forced) else { return Ok(None) }
   let name_hint = match forced { Some(ix) => Some(ix.name); None => None }
   guard plan_secondary_index_access(catalog, schema, alias, seek_where, cols, params, ctx,
-    forced_index=name_hint, order_by=order_by, has_limit=true) is Some(plan) &&
+    forced_index=name_hint, order_by=order_by, has_limit=true, select_for_covering=Some(stmt)) is Some(plan) &&
   plan.order_by_satisfied && !(plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)) &&
   (!plan.reverse || ctx.ext.seek_index_range_reverse is Some(_)) else { return Ok(None) }
 
-  let scan_ref = RefTable(db, name, alias_opt, IndexedBy(plan.index_name))
-  let residual = if where_clause is Some(expr) {
-    match partial_index_join_condition(catalog, scan_ref, JoinOn(expr)) {
-      JoinOn(e) => Some(e)
-      _ => where_clause
-    }
-  } else { None }
+  let partial = selected_partial_predicate(catalog, schema, plan.index_name)
+  let residual = residual_index_where(where_clause, partial, alias, cols, join_scope=Some(output.cols))
   let proj_map = build_select_table_projections(catalog, SelectStmt::{ ..stmt, order_by: [] }, tref,
     output.cols, proj_exprs, aliases, residual, [], None)
+  let project_probe = join_probe_projection(catalog, SelectStmt::{ ..stmt, order_by: [] }, tref, output.cols,
+    proj_exprs, aliases, residual, [], None)
   let needed = match proj_map { Some(map) => map.get(ascii_lower_string(alias)); None => None }
   let right_scans : Map[String, BoundSource] = Map::new()
   let has_rid = !schema.without_rowid
@@ -91,8 +199,8 @@ fn stream_ordered_join[C : ReadCatalog](
       let er = EvalRow::{ values: row.values, table_rowids: [(alias, has_rid, row.rowid)] }
       let left = BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: [er], row_subtypes: [] }
       let input = OrderedJoinInput::{ driver: left, right_scans }
-      let (joined, _) = eval_from_ctx(catalog, tref, where_clause, None, params, ctx, visited_views,
-        proj_map=proj_map, alias_counts=Some(counts), ordered_join_input=Some(input))?
+      let (joined, _) = eval_from_ctx(catalog, tref, residual, None, params, ctx, visited_views,
+        proj_map=proj_map, alias_counts=Some(counts), ordered_join_input=Some(input), probe_projection=Some(project_probe))?
       for i, result in joined.rows {
         let subtypes = if i < joined.row_subtypes.length() { joined.row_subtypes[i] } else { [] }
         if predicate is Some(expr) && !eval_predicate(catalog, expr, joined.cols, result, None, params, ctx.with_row_subtypes(subtypes))? {

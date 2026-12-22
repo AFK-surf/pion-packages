@@ -183,6 +183,10 @@ fn execute_stmt_internal[C : ReadCatalog + WriteCatalog](
     DropTrigger(name, if_exists) => exec_drop_trigger(catalog, name, if_exists)
     Analyze(target) => exec_analyze(catalog, target, params, EvalCtx::empty().with_ext(ctx.ext))
     Vacuum(target, into) => exec_vacuum(catalog, target, into, params, EvalCtx::empty().with_ext(ctx.ext))
+    Explain(inner) => {
+      let qres = explain_vdbe(catalog, inner, params, ctx.ext)?
+      Ok(ExecResult::from_query(qres, catalog.get_changes(), catalog.get_last_insert_rowid()))
+    }
     ExplainQueryPlan(inner) => {
       let qres = explain_query_plan_for_exec(catalog, inner, params, ctx.ext)?
       Ok(ExecResult::from_query(qres, catalog.get_changes(), catalog.get_last_insert_rowid()))
@@ -3523,6 +3527,40 @@ fn has_instead_of_trigger[C : ReadCatalog + WriteCatalog](
 // INSERT Execution
 // ============================================================================
 
+fn bind_insert_columns(schema : TableSchema, columns : Option[Array[String]]) -> Result[Array[Int], SqlError] {
+  let target_col_idxs : Array[Int] = []
+  match columns {
+    None => {
+      let mut i = 0
+      while i < schema.columns.length() {
+        target_col_idxs.push(i)
+        i = i + 1
+      }
+    }
+    Some(cnames) => {
+      for cn in cnames {
+        match schema.find_column(cn) {
+          Some(idx) => target_col_idxs.push(idx)
+          None =>
+          if !schema.without_rowid && is_rowid_name(cn) {
+            target_col_idxs.push(-1)
+          } else {
+            return Err(Bind("table " + schema.name + " has no column named " + cn))
+          }
+        }
+      }
+    }
+  }
+  Ok(target_col_idxs)
+}
+
+fn check_insert_width(actual : Int, expected : Int) -> Result[Unit, SqlError] {
+  if actual != expected {
+    return Err(Bind(actual.to_string() + " values for " + expected.to_string() + " columns"))
+  }
+  Ok(())
+}
+
 fn bind_insert_values[C : ReadCatalog](catalog : C, rows : Array[Array[Expr]], ctx : EvalCtx) -> Result[Unit, SqlError] {
   for row in rows {
     for expr in row {
@@ -3593,30 +3631,7 @@ fn exec_insert[C : ReadCatalog + WriteCatalog](
   if ins.on_conflict.length() > 0 && ext_is_vtab(ctx.ext, schema.name) {
     return Err(Runtime("UPSERT not implemented for virtual table \"" + schema.name + "\""))
   }
-  // Resolve target column indices.
-  let target_col_idxs : Array[Int] = []
-  match ins.columns {
-    None => {
-      let mut i = 0
-      while i < schema.columns.length() {
-        target_col_idxs.push(i)
-        i = i + 1
-      }
-    }
-    Some(cnames) => {
-      for cn in cnames {
-        match schema.find_column(cn) {
-          Some(idx) => target_col_idxs.push(idx)
-          None =>
-          if !schema.without_rowid && is_rowid_name(cn) {
-            target_col_idxs.push(-1)
-          } else {
-            return Err(Bind("table " + schema.name + " has no column named " + cn))
-          }
-        }
-      }
-    }
-  }
+  let target_col_idxs = bind_insert_columns(schema, ins.columns)?
   // Materialize optional WITH clause CTEs for INSERT before RETURNING validation.
   let base_eval_ctx = EvalCtx::empty().with_ext(ctx.ext)
   let ins_eval_ctx =
@@ -3682,16 +3697,7 @@ fn exec_insert[C : ReadCatalog + WriteCatalog](
     Values(vrows) => {
       bind_insert_values(catalog, vrows, ins_eval_ctx)?
       for vr in vrows {
-        if vr.length() != target_col_idxs.length() {
-          return Err(
-            Bind(
-              vr.length().to_string() +
-              " values for " +
-              target_col_idxs.length().to_string() +
-              " columns",
-            ),
-          )
-        }
+        check_insert_width(vr.length(), target_col_idxs.length())?
         let vals : Array[Value] = []
         for e in vr {
           vals.push(eval_expr_ctx(catalog, e, [], EvalRow::empty(), None, params, ins_eval_ctx)?)
@@ -3701,16 +3707,7 @@ fn exec_insert[C : ReadCatalog + WriteCatalog](
     }
     SelectSource(sel) => {
       let (qres, _, _) = execute_select_full(catalog, sel, params, ins_eval_ctx, [])?
-      if qres.columns.length() != target_col_idxs.length() {
-        return Err(
-          Bind(
-            qres.columns.length().to_string() +
-            " values for " +
-            target_col_idxs.length().to_string() +
-            " columns",
-          ),
-        )
-      }
+      check_insert_width(qres.columns.length(), target_col_idxs.length())?
       for r in qres.rows {
         input_rows.push(r)
       }
@@ -4569,6 +4566,40 @@ fn dml_candidate_rows[C : ReadCatalog](
   Ok((catalog.scan_table(schema.name)?, false))
 }
 
+fn bind_update_scope[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, upd : UpdateStmt, target_cols : Array[BoundCol],
+  target_flags : Array[(String, Bool)], ctes : Array[CteTable], ext : CatalogExtHooks,
+) -> Result[(Array[BoundCol], Array[(String, Bool)], Array[(String, String)]), SqlError] {
+  let source_aliases = collect_from_table_aliases(upd.from)
+  source_aliases.push((alias, schema.name))
+  let mut eval_cols = target_cols
+  let mut eval_flags = target_flags
+  match upd.from {
+    Some(from_ref) => {
+      let (fcols, fflags) = bind_from_schema_ctx(catalog, Some(from_ref), [], ctes, [], ext)?
+      let cc : Array[BoundCol] = []
+      for c in target_cols { cc.push(c) }
+      for c in fcols { cc.push(c) }
+      eval_cols = cc
+      let cf : Array[(String, Bool)] = []
+      for f in target_flags { cf.push(f) }
+      for f in fflags { cf.push(f) }
+      eval_flags = cf
+    }
+    None => ()
+  }
+  for asgn in upd.assignments {
+    let (acols, aexpr) = asgn
+    validate_expr_ctx(catalog, aexpr, eval_cols, eval_flags, [], [], ctes, [], ext, source_aliases)?
+    for ac in acols {
+      if schema.find_column(ac) is None && !(!schema.without_rowid && is_rowid_name(ac)) {
+        return Err(Bind("no such column: " + ac))
+      }
+    }
+  }
+  Ok((eval_cols, eval_flags, source_aliases))
+}
+
 fn exec_update[C : ReadCatalog + WriteCatalog](
   catalog : C,
   upd : UpdateStmt,
@@ -4646,34 +4677,9 @@ fn exec_update[C : ReadCatalog + WriteCatalog](
     }
     None => base_eval_ctx
   }
-  let source_aliases = collect_from_table_aliases(upd.from)
-  source_aliases.push((alias, schema.name))
+  let (eval_cols, eval_flags, source_aliases) =
+  bind_update_scope(catalog, schema, alias, upd, target_cols, target_flags, upd_eval_ctx.ctes, ctx.ext)?
   let upd_eval_ctx = upd_eval_ctx.with_table_aliases(source_aliases)
-  let mut eval_cols = target_cols
-  let mut eval_flags = target_flags
-  match upd.from {
-    Some(from_ref) => {
-      let (fcols, fflags) = bind_from_schema_ctx(catalog, Some(from_ref), [], upd_eval_ctx.ctes, [], ctx.ext)?
-      let cc : Array[BoundCol] = []
-      for c in target_cols { cc.push(c) }
-      for c in fcols { cc.push(c) }
-      eval_cols = cc
-      let cf : Array[(String, Bool)] = []
-      for f in target_flags { cf.push(f) }
-      for f in fflags { cf.push(f) }
-      eval_flags = cf
-    }
-    None => ()
-  }
-  for asgn in upd.assignments {
-    let (acols, aexpr) = asgn
-    validate_expr_ctx(catalog, aexpr, eval_cols, eval_flags, [], [], upd_eval_ctx.ctes, [], ctx.ext, source_aliases)?
-    for ac in acols {
-      if schema.find_column(ac) is None && !(!schema.without_rowid && is_rowid_name(ac)) {
-        return Err(Bind("no such column: " + ac))
-      }
-    }
-  }
   let where_clause = match upd.where_clause {
     Some(w) => {
       validate_expr_ctx(catalog, w, eval_cols, eval_flags, [], [], upd_eval_ctx.ctes, [], ctx.ext, source_aliases)?
