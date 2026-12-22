@@ -1,92 +1,200 @@
-# Folio W0 Baseline Reports (the archived Rust reference)
+# Folio render reports
 
-This directory archives the reproducible W0 baseline closure artifacts generated against the archived Rust reference and the expanded `manifest.json` corpus (56 documents / 67 entries / 201 size×page scenarios):
+Results from comparing Folio with the frozen Rust stack (hayro and vello_cpu), and how to
+check them. The tables come from [`docs/data/folio`](../../../../docs/data/folio). Edit the
+data, then run `python3 -B scripts/docs.py --write --scope folio_reports`.
 
-- [`lto-wasm-ledger.md`](./lto-wasm-ledger.md): Authoritative main CI `pdf-worker.wasm` closed section ledger (`3,101,793 B` raw, `1,489,246 B` GNU `gzip -9`, `1,243,890 B` `brotli -11`, SHA-256 `2a1daba9167998e79edbedc02dc53acd63093d1f48f012d578f2de1e0c004e80`, `Code` `1,916,695 B` / `4,084` functions, `Data` `1,178,033 B`), exact section SHA-256s, matched-body attribution against `pdf-worker.opt-named.wasm` (`wasm-opt -Oz -g`), and pre-`wasm-opt` `4,207,993 B` ELF/DWARF reference via `wasm_ledger.py`.
-- [`v8-cpu-profile.md`](./v8-cpu-profile.md): Named V8 CPU profiles across 12 representative buckets (`pdf-worker.opt-named.wasm` compiled with `wasm-opt -Oz -g`, `3,500,807 B`, `Code` `1,916,695 B` vs local stripped `1,916,951 B`, Node `v24.22.1`, `--px 1024`, `--cpu-prof-interval=200`).
-- [`aa-baseline.md`](./aa-baseline.md): Strictly serial A/A repeatability (`Wasm32` on Ryzen 7 PRO 8845HS, `Native -Oz` and `-O3` on Intel Xeon 2.20 GHz), `-Oz` vs `-O3` paired comparison (`1.4426×` CPU ratio at 1024 px), Peak RSS (`--rss-only` on both Xeon and Ryzen hosts), and strict `≤ 3%` qualifying vs unfrozen `ε` cell classification across `256 / 1024 / 4096 px`. Raw compressed `.tsv.gz` archives (`5–476 KiB`, exceeding `scripts/check_fixture_budget.py`'s 64 KiB cap) are stored in the corpus mirror (`sha256/<hash>`) with exact hashes and `aa_stats.py` verification commands.
-- [`cross-target-diffs.md`](./cross-target-diffs.md), [`diff-stages-57.tsv`](./diff-stages-57.tsv), and [`../stage_probe/`](../stage_probe/README.md): Reproducible 5-stage FNV-1a pipeline probe localization (0 probe perturbation) and raw RGBA diff quantification for all `57/201` cross-target hash differences (`native-x86_64` vs `wasm32-simd128`), plus source audit of `mul_add` and non-`mul_add` divergence points (`f32_to_u8`, `to_int`, `max_precise`/`min`/`max` NaN/`-0`, and `kurbo 0.13.1` `std`/libm usage) mapped to Folio pipeline stages.
+## Methods and the Rust baseline
 
-## Folio W4 Track BS Quiet M5 Max Report (`main@37576d44`, `pion@5b57c979`)
+- [Rust worker size ledger](lto-wasm-ledger.md) breaks down the locked `pdf-worker.wasm`.
+- [V8 CPU profiles](v8-cpu-profile.md) cover the Rust worker in 12 representative buckets.
+- [A/A baseline](aa-baseline.md) measures repeatability and which cells can resolve 3%.
+- [Cross-target pixel differences](cross-target-diffs.md) locates each native and Wasm
+  difference with the [stage probe](../stage_probe/README.md). [Per-page data](diff-stages-57.tsv).
 
-- [Track BS M5 Max report](./w4-track-bs-37576d44-mac-gate.md) re-measures the Native `-O3` 46+1 matrix and the nine-cell profile on a quiet Apple M5 Max (load1 4.15–5.10, CPU÷wall ≥ 0.976). All 46 is 1.0208× [1.0092, 1.0324], with 18/46 cells at UB95 ≤ 1.00×, so M5 Max parity is not reached. Exact 34 is 1.0039× [0.9924, 1.0155]: no significant difference from Rust (both runs' two-sided 95% intervals contain 1.00×; primary one-sided UB95 1.0128). A replicate run gave 1.0081× and 0.9900×. The raw samples are in the corpus mirror (+0 B of in-repository fixtures).
+<!-- docs:begin:folio_reports -->
+## Reading the tables
 
-## Folio W4 Track BO Gate Report (`main@ad4975b3`, `pion@5b57c979`)
+- W4 ratios are Folio time ÷ Rust time, so lower is better. Native release ratios are Hayro or Vello time ÷ Folio time, so higher is better.
+- **Exact** pages have equal geometry and equal RGBA SHA-256. Only they count. A lead is a median at or ahead of the reference. A win also clears the one-sided 95% bound.
+- Pages whose pixels differ are **diagnostic** and never count, however fast they are.
+- Bold values meet their target. `?` marks an interval that crosses parity or a loaded host. `—` means the report has no such value.
+- 133 values are recomputed from the 52 archives in this directory. The 299 marked † are quoted from the linked report at a fixed commit, because their samples are not in this repository.
+- The [f6e58b89][w4-gate-f6e58b89] report states 5.28× for `steady_geomean` (linux-x86_64, exact) where its archive gives 5.2164×, 4.84× for `steady_geomean` (linux-x86_64, mixed) where its archive gives 4.7615×, 4.13× for `w1_default_geomean` (wasm32, exact) where its archive gives 3.4623×. The tables use the archive.
 
-- [Track BO gate report](./w4-track-bo-ad4975b3-gate.md) covers the optimized Wasm worker, three-target Manifest and Custom parity, isolated Linux Native and Wasm timing, and the M5 Max profile. M5 Max parity remains unconfirmed under the sampled load.
+## Current native release
 
-## Folio W4 Track BI Gate Report (`main@a8e8089a`, `pion@5b57c979`)
+[Folio 0.1.9](native-render-020.md) is the latest release measurement. Source `3f84d02d`, Pion `7174faf9`. Pages use the numbering of the [shared matrix](native-render-012.tsv).
 
-- [`w4-pion-rev-5b57c979-gate.md`](./w4-pion-rev-5b57c979-gate.md): W4 Track BI full dual-architecture (`linux-x86_64` + `macos-arm64`) & `wasm32` gate re-verification on `origin/main` @ `a8e8089a` (`#187`+`#188`+`#190`+`#191`+`#193`+`#194`+`#196`, `PION_REV = AFK-surf/pion@5b57c979bbd0374030ba2ed26d90630dcdf38d3a`):
-  - **Correctness**: Native `159` pkgs / `9,010/9,010` PASS on both `linux-x86_64` and `macos-arm64` (`0` failed, `0` `deps_skipped`), True No-Slab ASan+LSan (`-DPION_USE_SLAB=0 -fsanitize=address,leak`, **`886/886`** across 9 Folio/image pkgs), Python checks + unittests PASS, `fmt --check` PASS, `check` `0` diags, `extract-lean 58/58`, `thread_smoke 17/17` (Linux & Mac), `wasm_smoke` PASS, `pionc test --target wasm32` `9,008/9,009` (`886/886` Folio/image in 9 pkgs; sole pre-existing failure `texmath: security: deep nesting depth guard`), `ct_ssa_check.py` PASS, `check_folio_red.sh` PASS (`0` red), `test_abi.mjs` PASS (raw & `-Oz`), `9/9` SIMD symbols and `0` FMA across Native (`x86_64` `270` AVX2 `%ymm`, `arm64` `1,095` NEON) & `wasm32`.
-  - **Parity & Size (`pdf-worker.wasm` via `sh packages/folio/worker/build.sh` vs locked Rust `2a1daba9…`)**: `201/201` manifest (`0` diff across Folio Linux Native, Mac Native, and Wasm32 vs `goldens/wasm32-simd128.tsv`; pre-existing `57/201` Rust Native vs Wasm diff unchanged), `638/638` custom (`0/638` Folio Linux vs Mac diff; Wasm `616/616` match; Linux Native `502` Exact / `114` Diff; Mac Native `501` Exact / `115` Diff; `10` partial + `12` expected decryption errors); `pdf-worker.wasm` (`build.sh`, Binaryen `125 -Oz`, `--skip-pass=memory-packing`, raw SHA `b06ba590…` identical Linux & Mac) **`2,056,506 B`** (`66.30%` of Rust raw, SHA `6bbdedd1…`, `-22,984 B` vs `#185`) / **`1,048,116 B`** GNU `gzip -9nc` (`70.38%` of Rust `1,489,246 B`) / `1,048,440 B` Node `gzip-9` / **`911,080 B`** `brotli -11` (`73.24%` of Rust `1,243,890 B`, `Code 1,032,045 B / 1,528 fns`, `Data 1,019,610 B / 103 segs`, `0` imports, `11` exports).
-  - **Wasm32 & Dual-Arch Native `-O3` Perf**: Startup (`n=20`) `compile 0.6388x`, `cold0 0.4876x`, `steady 0.7850x` (`default`) / `0.5925x` (`--no-liftoff`); W1 18-cell `default` per-round med geo `0.4520x` (`17/18 < 1.0` & `1s UB95 < 1.0`, `16/18 2s CI < 1.0`, `ALL all` steady `0.6353x`), `--no-liftoff` per-round med geo **`0.3589x`** (`18/18` `1s UB95 < 1.0` & `2s CI < 1.0`, `ALL all` steady `0.5646x`); `313` Custom Linear Mem `@256px p0` `311/313 <= Rust` (`13,602p / 850.1 MiB`), **`@1024px p0` `313/313 <= Rust` (`30,400p / 1,900.0 MiB`)**, `@1024px --all-pages` `312/313` (`31,053p / 1,940.8 MiB`); `308 ok` `--no-liftoff` steady `@256px` **`0.7259x`** mean (`248/308` faster), `@1024px` **`0.5183x`** mean (`31,622.5 vs 44,179.9 ms = 0.7158x`, `279/308` faster); `linux-x86_64` Native `-O3` 46 geomean **`0.7975x`** (`34/46 <= 1.0`, Exact 34 **`0.7321x`**, `image_ccit_4` `2.0696x`); `macos-arm64` Native `-O3` 46 geomean **`1.0610x`** (`18/46 <= 1.0`, Exact 34 `1.0278x`, `image_ccit_4` `0.9466x [0.8693, 1.0309]`, point estimate faster, 95% CI spans 1, non-significant).
-  - **Fresh Apple M5 Max 9-cell `folio_prof`**: `4,608` CPU samples; `font_type1_10` allocs/run `46,054 -> 11,161` (`-75.8%`) and `rc_ops/run` `435.7k -> 244.3k` (`-43.9%`); `corpus_0004641` peak reserved `39.37 -> 18.88 MiB` (`-52.0%`). All `14` raw archives (`397,132 B`) are stored in the corpus mirror (`sha256/<sha256>`, `bench-artifacts.tsv`), `+0 B` fixtures in this repo.
+| Case | Measure | Ratio | 95% interval | Status |
+| --- | ---: | ---: | ---: | ---: |
+| #4 | Hayro ÷ Folio, steady | 0.8177×† | 0.7654 to 0.8736 | fail |
+| #7 | Hayro ÷ Folio, steady | 0.6544×† | 0.6126 to 0.6991 | fail |
+| #18 | Hayro ÷ Folio, steady | 1.034×?† | 0.9760 to 1.0954 | unresolved |
+| #31 | Hayro ÷ Folio, steady | 0.9922×?† | 0.8629 to 1.1408 | unresolved |
+| #32 | Hayro ÷ Folio, steady | 1.0652×?† | 0.9474 to 1.1977 | unresolved |
+| #33 | Hayro ÷ Folio, steady | **2.1114×**† | 1.6266 to 2.7406 | pass |
+| #39 | Hayro ÷ Folio, steady | **1.5519×**† | 1.3310 to 1.8094 | pass |
+| #42 | Hayro ÷ Folio, steady | **1.3676×**† | 1.2926 to 1.4469 | pass |
+| #66 | Hayro ÷ Folio, steady | 1.1041×?† | 0.9741 to 1.2515 | unresolved |
+| #67 | Hayro ÷ Folio, steady | 1.031×?† | 0.8439 to 1.2596 | unresolved |
+| #68 | Hayro ÷ Folio, steady | **1.1403×**† | 1.0023 to 1.2972 | pass |
+| affine | Vello ÷ strip, wall | 0.6883×† | 0.5641 to 0.8399 | fail |
+| cold | Vello ÷ strip, wall | 0.6657×† | 0.5990 to 0.7398 | fail |
+| long4098Off | Vello ÷ strip, wall | 0.8444×?† | 0.6882 to 1.0361 | unresolved |
+| moving | Vello ÷ strip, wall | 0.6895×† | 0.6214 to 0.7652 | fail |
 
-## Folio W4 Track AY Gate Report (`main@e855b8ae`, `pion@38caa7f2`)
+## W4 gates: correctness, size and memory
 
-- [`w4-pion-rev-38caa7f2-gate.md`](./w4-pion-rev-38caa7f2-gate.md): W4 Track AY full dual-architecture (`linux-x86_64` + `macos-arm64`) & `wasm32` gate re-verification on `origin/main` @ `e855b8ae` (`#167`/`#168`/`#169`/`#175`/`#177`/`#178`/`#179` + `#182` `89704ae0` bumping `PION_REV` to `AFK-surf/pion@38caa7f2d9f37575ba2c9fc0bd6abe768ee045cd`):
-  - **Correctness**: Native `154` pkgs / `8,599/8,599` PASS on both `linux-x86_64` and `macos-arm64` (`0` failed, `0` `deps_skipped`), True No-Slab ASan+LSan (`-DPION_USE_SLAB=0 -fsanitize=address,leak`, **`865/865`** across 9 Folio/image pkgs), Python checks + unittests **`154/154`** OK (`27` in `test_folio_checks` + `88+15+20+31`), `fmt --check` PASS, `check` `0` diags, `extract-lean 58/58`, `thread_smoke 17/17` (Linux & Mac), `wasm_smoke 153/153`, `pionc test --target wasm32` `8,597/8,598` (`865/865` Folio/image in 9 pkgs; sole pre-existing failure `texmath: security: deep nesting depth guard`), `ct_ssa_check.py` PASS, `check_folio_red.sh` PASS, `test_abi.mjs` PASS (raw & `-Oz`), `7/7` SIMD symbols and `0` FMA across Native (`x86_64` `235` AVX2 `%ymm`, `arm64` `822` NEON) & `wasm32`.
-  - **Parity & Size (`pdf-worker.wasm` vs locked Rust `2a1daba9…`)**: `201/201` manifest (`0` diff across Folio Linux Native, Mac Native, and Wasm32 vs `goldens/wasm32-simd128.tsv`; pre-existing `57/201` Rust Native vs Wasm diff unchanged), `638/638` custom (`0/638` Folio Linux vs Mac diff; Wasm `616/616` match; Linux Native `502` Exact / `114` Diff; Mac Native `501` Exact / `115` Diff; `18/638` Rust cross-arch diffs; `10` partial + `12` expected decryption errors); `pdf-worker.wasm` (`Binaryen 125 -Oz`, raw SHA `68e31589…` identical Linux & Mac) **`2,079,490 B`** (`67.04%` of Rust raw, SHA `ae8ce359…`, `-830 B` vs `#159`) / `1,052,778 B` GNU `gzip -9nc` (`70.69%` of Rust `1,489,246 B`) / `1,050,463 B` Node `gzip-9` / **`913,107 B`** CLI `brotli -q 11` (`912,901 B` Node `brotli-11`, `Code 1,012,997 B / 1,496 fns`, `Data 1,061,860 B / 94 segs`, `0` imports, `11` exports).
-  - **Wasm32 & Dual-Arch Native `-O3` Perf**: Startup (`n=20`) `compile 0.6392x`, `cold0 0.4599x`, `steady 0.7211x` (`default`) / `0.5749x` (`--no-liftoff`); W1 18-cell `default` per-round med geo **`0.4126x`** (`18/18 < 1.0`, `17/18` `1s UB95 < 1.0`, `ALL all` sum `0.6305x`), `--no-liftoff` per-round med geo **`0.3441x`** (**`18/18` `1s UB95 < 1.0` & `2s CI < 1.0`**, `ALL all` sum `0.5281x`); `313` Custom Linear Mem `@256px p0` `309/313 <= Rust` (`14,177p / 886.1 MiB`), **`@1024px p0` `313/313 <= Rust` (`31,080p / 1,942.5 MiB`, `fireworks` `277 -> 253p <= 261p`)**, `@1024px --all-pages` `312/313` (`31,733p / 1,983.3 MiB`); `308 ok` `--no-liftoff` steady `@256px` **`0.7596x`** mean (`212/308` faster), `@1024px` **`0.5486x`** mean (`13,557.7 vs 16,080.1 ms = 0.8431x`, `266/308` faster); `linux-x86_64` Native `-O3` 46 geomean **`0.8386x`** (`27/46 <= 1.0`, Exact 34 **`0.8025x`**, `image_ccit_4` `1.1922x`); `macos-arm64` Native `-O3` 46 geomean **`1.0654x`** (`18/46 <= 1.0`, Exact 34 **`1.0155x`**, `image_ccit_4` `1.0415x`).
-  - **Fresh Apple M5 Max 9-cell `folio_prof`**: `4,750` CPU samples (`0` `H_LOW_SAMPLES`); `strip_render` **`#11` (`2.19%`, `6/9`)**, `ContentParser::read_instruction` replaced by bitmask-classified `ContentParser::next_op` (`#8`, `2.79%`, `4/9`). All `14` raw archives are stored in the corpus mirror (`sha256/<sha256>`, `bench-artifacts.tsv`), `+0 B` fixtures in this repo.
+Newest first. Sizes are the optimized worker. Memory counts custom PDFs whose Wasm peak is at or below Rust. Gates that only timed native code are left out.
 
-## Folio W4 Track AQ Gate Report (`pion@cd90f684`)
+| Gate | Pion | Native tests | Wasm tests | Manifest | Partial PDFs | Worker vs Rust | Memory @256 | Memory @1024 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [ad4975b3][w4-gate-ad4975b3] | `5b57c979` | — | — | **201/201**† | — | 2,070.4 KB (-33.3%)† | 311/313† | **313/313**† |
+| [5b57c979][w4-gate-5b57c979] | `5b57c979` | **9,010/9,010**† | 9,008/9,009† | **201/201**† | 5† | 2,056.5 KB (-33.7%)† | 311/313† | **313/313**† |
+| [38caa7f2][w4-gate-38caa7f2] | `38caa7f2` | **8,599/8,599**† | 8,597/8,598† | **201/201**† | 5† | 2,079.5 KB (-33.0%)† | 309/313† | **313/313**† |
+| [cd90f684][w4-gate-cd90f684] | `cd90f684` | **8,115/8,115**† | 8,113/8,114† | **201/201**† | 5† | 2,080.3 KB (-32.9%)† | 309/313† | 312/313† |
+| [ef54fc95][w4-gate-ef54fc95] | `ef54fc95` | **8,095/8,095**† | 8,093/8,094† | **201/201**† | 5† | 2,056.4 KB (-33.7%)† | — | — |
+| [fbab9744][w4-gate-fbab9744] | `fbab9744` | **8,089/8,089**† | 8,087/8,088† | **201/201**† | 5† | 2,048.3 KB (-34.0%)† | 292/313† | 310/313† |
+| [6057c1ee][w4-gate-6057c1ee] | `6057c1ee` | **7,976/7,976**† | — | **201/201**† | 5 | 2,037.2 KB (-34.3%)† | 291/313 | 303/313 |
+| [74ca0674][w4-gate-74ca0674] | `74ca0674` | **7,971/7,971**† | — | **201/201**† | 5 | 2,022.2 KB (-34.8%)† | 291/313 | 303/313 |
+| [a2532568][w4-gate-a2532568] | `a2532568` | **7,869/7,869**† | — | **201/201**† | 5 | 2,028.6 KB (-34.6%)† | 266/313 | 301/313 |
+| [7a164387][w4-gate-7a164387] | `7a164387` | **7,553/7,553**† | — | **201/201**† | 5 | 1,997.8 KB (-35.6%)† | 227/313 | 299/313 |
+| [5222e4f0][w4-gate-5222e4f0] | `5222e4f0` | **7,534/7,534**† | — | **201/201**† | 5 | 2,000.2 KB (-35.5%)† | 202/313 | 294/313 |
+| [f6e58b89][w4-gate-f6e58b89] | `f6e58b89` | **7,518/7,518**† | — | **201/201**† | 7 | 1,978.0 KB (-36.2%)† | 5/313 | 260/313 |
 
-- [`w4-pion-rev-cd90f684-gate.md`](./w4-pion-rev-cd90f684-gate.md): W4 Track AQ `PION_REV` upgrade (`AFK-surf/pion@cd90f684cfbd4507f3016b6e83ae2e01a9d06b86`, `#554` Wasm32 Frontier/Sub-Arena tail-pinning removal + 32-page speculative over-growth removal + best-fit lowest-address front-splitting, **ABI v5** `__pion_rt_abi_v5`), based on `origin/main` @ `91952178` (`#150–#154`), plus Astra `#150` non-blocking P2 count typo fix (`16/18` -> `17/18` on line 109 of `w4-pion-rev-ef54fc95-gate.md`):
-  - **Correctness**: Native `151` pkgs / `8,115/8,115` PASS on both `linux-x86_64` and `macos-arm64` (`0` failed, `0` `deps_skipped`), True No-Slab ASan+LSan PASS (`-DPION_USE_SLAB=0 -fsanitize=address,leak`, **`827/827`** across 9 Folio/image pkgs), Python `unittest` **`154/154`**, `extract-lean 58/58`, `thread_smoke 12/12`, `wasm_smoke 150/150` compile, `pionc test --target wasm32` `8,113/8,114` (`460/460` Folio/image in 9 pkgs; sole fail pre-existing `texmath security: deep nesting depth guard`), `ct_ssa_check.py` PASS (`native` + `wasm32`), `check_folio_red.sh 0`, `test_abi.mjs` PASS (`abi_version()==1`, `0` imports, raw & `-Oz`) and runtime **ABI v5** (`__pion_wasm_rt_abi.value==5`) PASS via `pion_wasm_rt.mjs`; `7/7` SIMD symbols and `0` FMA across Native & Wasm32.
-  - **Parity & Size (`packages/folio/worker/build.sh` `8cb30c10…` vs locked Rust `2a1daba9…`)**: `201/201` manifest (`0` diff), `638/638` custom (Linux vs Mac Folio `0/638` diffs; on `616 ok`: Linux **`502 Exact / 114 Diff`**, Mac **`501 Exact / 115 Diff`**, sole class change `stream_jpx_6.pdf p0@256`; plus `10` partial = Native `partial:unsupported`, release worker `error:other`, Rust `ok`, and `12` expected decryption errors); `pdf-worker.wasm` (`Binaryen 125 -Oz`) **`2,080,320 B`** raw (`0.6707x`) / `1,049,592 B` GNU `gzip -9nc` / `1,048,737 B` `node gzip-9` / **`909,865 B`** `brotli -11` (`Code` `1,014,130 B` / `1,485` fns, `Data` `1,061,590 B` / `92` segs, `0` imports, `11` exports).
-  - **Wasm32 & Native Perf (`iter=2..7` W1 window, `8cb30c10` vs `2a1daba9`)**: Startup `compile 0.6017x`, `instantiate 0.8683x`, `compile+instantiate 0.6241x`, `cold0 0.4493x`, whole-process CPU `0.8412x` (`default`); `--no-liftoff` W1 geomean **`0.37692x`** per-round mean / **`0.37904x`** per-round median (**`18/18 < 1.0x`, `18/18` 1s `UB95 < 1.0` & `18/18` 2s CI `< 1.0`**; `134.066 vs 247.660 ms = 0.5413x`); `default` W1 geomean **`0.81322x`** per-round mean (`12/18 < 1.0x`, `160.600 vs 227.383 ms = 0.7063x`) / **`0.58565x`** per-round median (`17/18 < 1.0x`, `142.674 vs 211.200 ms = 0.6755x`, `-5.58%` vs Track AK `0.62028x`); `313` Custom Linear Mem (first-page `--pages 0`, `91952178` same-codebase pre-`#554` `ef54` -> `cd90` vs Rust `2a1daba9`): `@256px` **`309/313 <= Rust`** (`14,222p / 888.9 MiB` vs `ef54` `15,616p / 976.0 MiB` vs Rust `18,527p / 1,157.9 MiB`, `0.7770x` vs Rust / `0.9299x` vs `ef54`), `@1024px` **`312/313 <= Rust`** (`31,171p / 1,948.2 MiB` vs `ef54` `32,204p / 2,012.8 MiB` vs Rust `55,915p / 3,494.7 MiB`, `0.6101x` vs Rust / `0.9770x` vs `ef54`; `--all-pages` peak `@1024px` similarly **`312/313 <= Rust`** `31,779p` vs `ef54` `32,945p` vs Rust `56,751p`, same-file `flate_predictor_bpc_1` `1,084 vs 1,142p`, Rust corpus max `pattern_shading_type6_2` `6,591p` vs Folio `235p`); `--no-liftoff` `308 ok` steady `@256px` **`0.8514x`** mean geo (`0.8606x` med geo), `@1024px` **`0.6303x`** mean geo (`0.6124x` med geo, sum `16,215.9 vs 22,456.4 ms = 0.7221x`, `235/308` faster); `linux-x86_64` Native 46 geomean **`0.9399x`** (All 46 sum `1262.02/2741.29 ms = 0.4604x`, `Exact 34` geomean **`0.9140x`** / sum `0.9579x`); `macos-arm64` Native 46 geomean **`1.1759x`** (All 46 sum `699.60/692.70 ms = 1.0100x`, `Exact 34` geomean **`1.1477x`**); `image_ccit_4 p0@1024` exact SHA `22eb3678…` across all 4 binaries.
-  - **`folio_prof` (Apple M5 Max)**: Fresh 9-cell profile (`7,999` CPU samples at pre/post load `{ 31.48 }` -> `{ 44.89 }`, `0` `H_LOW_SAMPLES` warnings): Track AK-comparable **User-Only ex-`sha_block`** unweighted mean has `strip_render` at **`2.51%`** (`7/9` cells, max `16.07%` in `integration_coat_of_arms p0@4096`); clean `--repeat 5` RC totals: `37.93 MB` managed / `1,246.25 MB` backing allocs, `2,504,520` inc / `3,075,361` dec / `570,886` destroy / `9` atomic.
-  - All 14 raw `.tsv` / `.tsv.gz` / `.json.gz` archives (`395,840 B` total) are archived in the corpus mirror (`ce13536b` + `659f5ee1`, `sha256/<sha256>`, indexed in `bench-artifacts.tsv`), keeping `packages/folio` in-repo fixtures at `+0 B`.
+## W4 gates: steady time on exact output
 
-## Folio W4 Track AK Gate Report (`pion@ef54fc95`)
+W1 is the Wasm worker, with V8's default tiers and with `--no-liftoff`. Native columns cover the 34 exact pages. CCITT is one further exact page.
 
-- [`w4-pion-rev-ef54fc95-gate.md`](./w4-pion-rev-ef54fc95-gate.md): W4 Track AK `PION_REV` upgrade (`AFK-surf/pion@ef54fc95954638c42afe78b2afb64ce9aa32cca4`, `#539` `simd_strip_line4` + `simd_strip_flush16`, `#537` Apple 16 MiB LVM, `#535` 16 KiB Apple slab refill, `#540` arm64 Mach-O fix, `#541`) + `packages/sparse_strip/src/strip.pion` safe builtin integration (`-337` lines net, `+51/-388`, replacing scalar `strip_accum_row_finite` / `strip_accum_line_nonfinite` / `strip_tile_flush` / `strip_pack_col_alphas` + local caching of `alphas.data`) + `strip_test.pion` (`3` registered tests covering `6` boundary categories) gate report vs `fbab9744` (`7e696765`) and Track AC (`2faf2bf3 @ 6057c1ee`):
-  - **Correctness**: Native `151` pkgs / `8,095/8,095` PASS on both `linux-x86_64` and `macos-arm64` (`0` failed, `0` `deps_skipped`), True No-Slab ASan+LSan PASS on all 4 Folio pkgs (`430/430`), `extract-lean 58/58`, `thread_smoke 12/12`, `wasm_smoke 150/150` compile, `pionc test --target wasm32` `8,093/8,094` (sole failure `texmath` `security: deep nesting depth guard` confirmed pre-existing on `6057c1ee` & `fbab9744`; 4 Folio pkgs `430/430` Wasm32 PASS), `ct_ssa_check.py` PASS (`native` + `wasm32`), `check_folio_red.sh 0`, `test_abi.mjs` PASS; `7/7` SIMD symbols and `0` FMA across Native & Wasm32.
-  - **Parity & Size (`packages/folio/worker/build.sh` `8b3e4359…` vs locked Rust `2a1daba9…`)**: `201/201` manifest (`0` diff), `638/638` custom (`616` RGBA-identical + `12` expected decryption errors + `10` expected `partial:unsupported` via `run_wasm.mjs` `error:other`, `0` unexpected/bad, `0/638` Linux vs Mac diffs); `pdf-worker.wasm` (`build.sh`, `Binaryen 125 -Oz`) **`2,056,414 B`** raw (`0.6630x`) / `1,041,620 B` GNU `gzip -9nc` / `1,040,424 B` `node gzip-9` / **`902,008 B`** `node brotli-11` (`Code` `990,466 B` / `1,463` fns, `Data` `1,061,508 B` / `92` segs, `0` imports, `11` exports).
-  - **Wasm32 & Native Perf (`iter=2..7` W1 window, `8b3e4359` vs `2a1daba9`)**: `--no-liftoff` W1 geomean **`0.37133x`** per-round mean (`-8.40%` vs AF `0.40539x`; `120.125 vs 227.494 ms = 0.5280x`, `18/18 < 1.0x`, `17/18` 1-sided `UB95 < 1.0`, independent Astra verification `0.36608x` `18/18 UB95 < 1.0`) / **`0.36655x`** per-round median (`-8.35%` vs AF `0.39996x`); `default` W1 geomean **`0.66505x`** per-round mean (`-14.58%` vs AF `0.77860x`, `168.951 vs 241.012 ms = 0.7010x`, `integration_coat_of_arms p0@4096` **`0.7477x`**, 1s `UB95=0.7893`, 2s `[0.6968, 0.8024]`) / **`0.62028x`** per-round median (`-1.81%` vs AF `0.63170x`); Linux `linux-x86_64` Native 46 geomean **`0.9882x`** (All 46 sum `881.75/1512.02 ms = 0.5832x`, `Exact 34` geomean **`0.9667x`**); Mac `macos-arm64` Native 46 geomean **`1.1891x`** (All 46 sum `718.72/741.79 ms = 0.9689x`, `Exact 34` geomean **`1.1729x`**); `image_ccit_4 p0@1024` exact SHA `22eb3678…` across all 4 binaries.
-  - **`folio_prof` (M5 Max)**: `strip_accum_row_finite` & `strip_tile_flush` **0 samples (ABSENT)**, `strip_render` CPU mean **`1.34%`** (outside Top 15, down from `3.16%` pre-cache), caching `alphas.data` cut `integration_coat_of_arms p0@4096` sampled RC ops from `3,760k/3,871k` to `1,634k/1,745k`.
-  - All 10 raw `.tsv` / `.tsv.gz` archives (`6` Native + `2` R2 `build.sh` vs `2a1daba9` W1 Wasm32 + `2` R1 provenance W1 Wasm32) are archived in the corpus mirror (`a2b3e3a5`, `sha256/<sha256>`, indexed in `bench-artifacts.tsv`), keeping `packages/folio` in-repo fixtures at `+0 B`.
+| Gate | W1 default | W1 no-liftoff | Linux | Leads | Wins | CCITT | macOS | Leads | Wins | CCITT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [37576d44][w4-gate-37576d44] | — | — | — | — | — | — | 1.0039×?† | 14/34† | 14/34† | 1.0222×?† |
+| [ad4975b3][w4-gate-ad4975b3] | **0.4571×**† | **0.328×**† | **0.7659×**† | 27/34† | — | 2.7061×† | 0.9532×?† | 14/34?† | — | 0.9929×?† |
+| [5b57c979][w4-gate-5b57c979] | **0.452×**† | **0.3589×**† | **0.7321×**† | 27/34† | — | 2.0696×† | 1.0278×† | 14/34† | — | 0.9466×?† |
+| [38caa7f2][w4-gate-38caa7f2] | **0.4126×**† | **0.3441×**† | **0.8025×**† | 21/34† | — | 1.1922×† | 1.0155×† | 14/34† | — | 1.0415×† |
+| [cd90f684][w4-gate-cd90f684] | **0.5857×**† | **0.379×**† | **0.914×**† | 19/34† | — | 1.6894×† | 1.1477×† | 11/34† | — | 1.5957×† |
+| [ef54fc95][w4-gate-ef54fc95] | **0.6203×**† | **0.3665×**† | **0.9667×**† | 17/34† | — | 2.3112×† | 1.1729×† | 10/34† | — | 1.729×† |
+| [fbab9744][w4-gate-fbab9744] | **0.6317×**† | **0.40×**† | **0.98×**† | 16/34† | — | 2.0363×† | 1.2028×?† | 11/34?† | — | 1.3991×?† |
+| [6057c1ee][w4-gate-6057c1ee] | **0.6235×** | **0.5328×** | 1.0838× | 15/34 | 11/34 | 2.2742× | 1.4344× | 9/34 | 8/34 | 2.0243× |
+| [74ca0674][w4-gate-74ca0674] | **0.6805×** | **0.5299×** | 1.2106× | 12/34 | 12/34 | 2.6971× | 1.7398× | 6/34 | 5/34 | 3.2526× |
+| [a2532568][w4-gate-a2532568] | **0.7207×** | **0.4954×** | 1.3734× | 9/34 | 9/34 | 3.0912× | 1.918× | 5/34 | 5/34 | 3.3292× |
+| [7a164387][w4-gate-7a164387] | **0.7185×** | — | 1.837× | 8/34 | 7/34 | — | 2.8529× | 4/34 | 3/34 | — |
+| [5222e4f0][w4-gate-5222e4f0] | **0.8107×** | — | 2.1442× | 8/34 | 7/34 | — | 3.4514× | 4/34 | 3/34 | — |
+| [f6e58b89][w4-gate-f6e58b89] | 3.4623× | — | 5.2164× | 2/34 | 2/34 | — | — | — | — | — |
 
-## Folio W4 Track AF Gate Report (`pion@fbab9744`)
+## W4 gates: diagnostics
 
-- [`w4-pion-rev-fbab9744-gate.md`](./w4-pion-rev-fbab9744-gate.md): W4 Track AF `PION_REV` upgrade (`AFK-surf/pion@fbab97443320ee0460e0c863b85a2e84b4666155`, `#536` QBE ARM64 `Oswap(reg, slot)` fix, rebased onto `origin/main` @ `7e696765` with full benchmark/profile suites sampled on `73bf9db3`) dual-architecture (`linux-x86_64` + `macos-arm64`) & `wasm32` parity, size, startup, W1 18-cell (`iter=2..7`), 313 custom memory/`--no-liftoff`, Native 46 (`+ image_ccit_4`), and M5 Max `folio_prof` 9-cell gate report vs `6057c1ee` (`262cc9ea`) and Track AC (`2faf2bf3 @ 6057c1ee`):
-  - **Correctness**: Native `151` pkgs / `8,089/8,089` PASS on both arches (including `ccitt 68/68` & `jbig2 203/203` on `macos-arm64` with `0` SIGSEGV), `extract-lean 58/58`, `thread_smoke 12/12`, `wasm_smoke 150/150` compile, `pionc test --target wasm32` `8,087/8,088` (sole failure `texmath` `security: deep nesting depth guard` confirmed pre-existing on `6057c1ee`), `ct_ssa_check.py` PASS (`pion#533`), `check_folio_red.sh 0`, `test_abi.mjs` PASS; `0` FMA across Native & Wasm32.
-  - **Parity & Size**: `201/201` manifest (`0` diff), `638/638` custom (`616` RGBA-identical + `12` expected decryption errors + `10` `partial:unsupported`, `0/638` Linux vs Mac diffs); `pdf-worker.wasm` (`Binaryen 125 -Oz`) `2,048,336 B` raw / `1,038,852 B` GNU `gzip -9nc` / `900,526 B` CLI `brotli -q 11` (`0` imports, `11` exports).
-  - **Wasm32 & Native Perf (`iter=2..7` W1 window)**: W1 18-cell steady geomean `0.6317x` (`default`, `163.076 vs 215.113 ms`, Track AC `0.6691x`) / `0.4000x` (`--no-liftoff`, `154.725 vs 248.280 ms`, Track AC `0.4009x`); 313 custom `@1024px` mem `0.6196x` (`310/313 <= Rust`) & `--no-liftoff` steady `0.5910x` (`@256px` `0.8508x`); Linux Native 46 geomean `1.0079x` (`Exact 34` `0.9800x`, `<= 1.00x` `20/46`, All 46 sum `0.5255x`, vs Track AC `1.0845x`); Mac Native 46 (under load) `1.2530x` (`<= 1.00x` `14/46`, All 46 sum `0.8115x`, vs Track AC `1.3762x`); `image_ccit_4 p0@1024` exact SHA `22eb3678…` across all 4 binaries.
-  - All 10 raw `.tsv` / `.tsv.gz` archives (`177,077 B` total) are archived in the corpus mirror under `sha256/<sha256>` (listed in §7 of `w4-pion-rev-fbab9744-gate.md` and in the corpus mirror index), keeping `packages/folio` in-repo fixtures at `+0 B`.
+The 12 pages here differ in pixels because the Rust build uses fused multiply-add. The combined 46-page mean includes them and is not a result either.
 
-## Folio W4 Track V Gate Report (`pion@6057c1ee`)
+| Gate | Linux, 12 differing | Linux, all 46 | macOS, 12 differing | macOS, all 46 |
+| --- | ---: | ---: | ---: | ---: |
+| [37576d44][w4-gate-37576d44] | — | — | — | 1.0208×† |
+| [ad4975b3][w4-gate-ad4975b3] | — | 0.828×† | — | 0.9797×† |
+| [5b57c979][w4-gate-5b57c979] | 1.0162×† | 0.7975×† | 1.1611×† | 1.061×† |
+| [38caa7f2][w4-gate-38caa7f2] | 0.9497×† | 0.8386×† | 1.2204×† | 1.0654×† |
+| [cd90f684][w4-gate-cd90f684] | 1.0174×† | 0.9399×† | 1.2598×† | 1.1759×† |
+| [ef54fc95][w4-gate-ef54fc95] | 1.0517×† | 0.9882×† | 1.2364×† | 1.1891×† |
+| [fbab9744][w4-gate-fbab9744] | 1.0913×† | 1.0079×† | 1.4068×† | 1.253×† |
+| [6057c1ee][w4-gate-6057c1ee] | 1.4507× | 1.1695× | 1.6014× | 1.4762× |
+| [74ca0674][w4-gate-74ca0674] | 1.3805× | 1.2528× | 1.7888× | 1.7524× |
+| [a2532568][w4-gate-a2532568] | 1.5227× | 1.4109× | 1.8693× | 1.9052× |
+| [7a164387][w4-gate-7a164387] | 1.7955× | 1.8261× | 2.2721× | 2.6884× |
+| [5222e4f0][w4-gate-5222e4f0] | 2.1102× | 2.1353× | 2.8101× | 3.2712× |
+| [f6e58b89][w4-gate-f6e58b89] | 3.6766× | 4.7615× | — | — |
 
-- [`w4-pion-rev-6057c1ee-gate.md`](./w4-pion-rev-6057c1ee-gate.md): W4 Track V `PION_REV` upgrade (`AFK-surf/pion@6057c1ee34623ec2b2481f5cd394e39e7f1fb3f6`, `#522` `Bytes::copy_from_fixed_array` / `FixedArray::blit_to` / `simd_fill_rgba8_bytes`) + `packages/sparse_strip` bulk integration + `#119` P2 cleanup gate report — CI gates (`151` packages / `7,976` tests / `355` ASan / `0` FMA on `x86_64`, `arm64`, and `wasm32`), `pdf-worker.wasm` binary size (`Binaryen 125` `107aacc5…`: `2,037,202 B` raw / `1,029,810 B` GNU `gzip -9nc` / `893,421 B` `brotli -11`, `-34.32%` raw & `-28.18%` `brotli -11` vs Rust, `1,392` fn, `90` active segs), fresh-process startup (`compile` `0.5713x`, `Instantiate` `0.9187x`, `abi_version` `0.1437x`, `cold0` `0.6027x`), `201/201` manifest + `638/638` custom parity, W1 Wasm32 `default` (`0.8833x [0.8678, 0.8991]` bucket sum, `0.6235x` 18-cell geo) & `--wasm-tier steady` (`0.8174x [0.7560, 0.8837]`, `0.5328x` 18-cell geo), `313` custom Wasm32 memory (`@256px` `291/313`, `@1024px` `303/313`, `-41.38%` total pages) & `--no-liftoff` steady (`@256px` **`0.9923x`**, `@1024px` **`0.6936x`** `200/308 < Rust`), `linux-x86_64` (`46`-cell geo **`1.1695x`** `-6.65%`, **`34/46` same-output sum `284.1/257.1 ms = 1.1049x`**) / `macos-arm64` (`46`-cell geo **`1.4762x`** `-15.76%`, **`34/46` same-output sum `106.0/56.9 ms = 1.8638x`**) Native 46 + `image_ccit_4` paired gates (`0` Folio pixel diffs), and `apple-m5-max` `folio_prof` 9-cell hotspot attribution (`copy_words` and `fill_words` eliminated from Top 20).
-  - Raw reproducible archives: [`w4-6057c1ee-w1-wasm-default.tsv.gz`](./w4-6057c1ee-w1-wasm-default.tsv.gz), [`w4-6057c1ee-w1-wasm-steady.tsv.gz`](./w4-6057c1ee-w1-wasm-steady.tsv.gz), [`w4-6057c1ee-custom-mem.tsv.gz`](./w4-6057c1ee-custom-mem.tsv.gz), [`w4-6057c1ee-custom-steady.tsv.gz`](./w4-6057c1ee-custom-steady.tsv.gz), [`w4-6057c1ee-linux-samples.tsv.gz`](./w4-6057c1ee-linux-samples.tsv.gz), [`w4-6057c1ee-linux-native46.tsv`](./w4-6057c1ee-linux-native46.tsv), [`w4-6057c1ee-linux-ccit4.tsv.gz`](./w4-6057c1ee-linux-ccit4.tsv.gz), [`w4-6057c1ee-mac-samples.tsv.gz`](./w4-6057c1ee-mac-samples.tsv.gz), [`w4-6057c1ee-mac-native46.tsv`](./w4-6057c1ee-mac-native46.tsv), [`w4-6057c1ee-mac-ccit4.tsv.gz`](./w4-6057c1ee-mac-ccit4.tsv.gz).
+## Native releases
 
-## Folio W4 Track R Gate Report (`pion@74ca0674` -> `b712be1f`)
+Folio against Hayro on Linux x86-64. Page sets differ between releases, so compare counts with their totals.
 
-- [`w4-pion-rev-74ca0674-gate.md`](./w4-pion-rev-74ca0674-gate.md): W4 Track R `PION_REV` upgrade (`AFK-surf/pion@b712be1f3bde6b507dd1f546fab1026274ce736f`, with full benchmark suite collected on `74ca067445630877c3e4d005068b6a59c2dd4d6a` before upstream `#518`/`#519`/`#520` Lean proof & diagnostic/stdlib additions; `#506` SIMD Wave A / `#509` zero-page + memset / `#513` static `.rodata` `ImmArray`/`ImmBytes` + pure `init_consts` elision) and `packages/brotli` staticization (`packages/brotli/scripts/gen_tables.py --check` wired into CI; 512 small-packet 3-way attribution: `control/base` `1.0279x` / `1.0256x`, `head/control` `0.9899x` / `1.0026x`, combined `head/base` `1.0186x [1.0138, 1.0228]` / `1.0283x [1.0258, 1.0306]` accepted as quantified trade-off, plus `0.900x–0.999x` across cold/Web/WOFF2) gate report — CI gates (`151` packages / `7,971` tests / `0` FMA on `x86_64`, `arm64`, and `wasm32`), `pdf-worker.wasm` binary size (`Binaryen 123` `a6cebd44…`: `2,022,448 B` raw / `1,024,170 B` GNU `gzip -9n` / `888,548 B` `brotli -11`, `-34.80%` raw & **`-26,614 B`** `brotli -11` vs `a253` / **`-30,454 B`** same-toolchain static-table swap, `1,386` fn, `90` active segs; `Binaryen 125` `49224295…` byte-identical on `74ca0674` & `b712be1f`: `2,022,201 B` / `1,023,450 B` / `888,716 B`, `1,385` fn, `90` segs), fresh-process startup (`compile` `0.5625x`, `Instance` `0.9313x`, `abi_version` `0.2283x`, `cold0` `0.7176x`), `201/201` manifest + `638/638` custom parity, W1 Wasm32 `default` (`0.9236x [0.9039, 0.9438]` bucket total, `Instance+ABI` `0.8546x` down from `8.6305x` `-90.10%` vs Rust / Folio `114.596 -> 13.305 ms` `-88.39%`, cold `render0` `0.8100x` / full cold phase sum `0.8275x`, `0.7810x` 18-cell geo) & `--wasm-tier steady` (`0.7956x [0.7773, 0.8144]`, cold `render0` `0.7039x` / full cold `0.8215x`, `0.5261x` 18-cell geo), `313` custom Wasm32 memory (`@256px` `291/313`, `@1024px` `303/313`, corpus max `72.31 vs 411.94 MiB`) & `--no-liftoff` steady (`@256px` `1.1469x`, `@1024px` `0.8877x`), `linux-x86_64` (`46`-cell geo `1.2528x`, `46` sum `0.5921x`, **`34/46` same-output sum `337.4/270.0 ms = 1.2496x`**) / `macos-arm64` (`46`-cell geo `1.7524x` `-8.02%` vs `a253`, **`46` total time `-23.75%` / `0.7625x`**, **`34/46` same-output sum `127.6/56.4 ms = 2.2637x`**) Native 46 + `image_ccit_4` paired gates (`0` Folio pixel diffs vs `a253`), and `apple-m5-max` `folio_prof` 9-cell hotspot attribution.
-  - Raw reproducible archives: [`w4-74ca0674-w1-wasm-default.tsv.gz`](./w4-74ca0674-w1-wasm-default.tsv.gz), [`w4-74ca0674-w1-wasm-steady.tsv.gz`](./w4-74ca0674-w1-wasm-steady.tsv.gz), [`w4-74ca0674-custom-mem.tsv.gz`](./w4-74ca0674-custom-mem.tsv.gz), [`w4-74ca0674-custom-steady.tsv.gz`](./w4-74ca0674-custom-steady.tsv.gz), [`w4-74ca0674-linux-samples.tsv.gz`](./w4-74ca0674-linux-samples.tsv.gz), [`w4-74ca0674-linux-native46.tsv`](./w4-74ca0674-linux-native46.tsv), [`w4-74ca0674-linux-ccit4.tsv.gz`](./w4-74ca0674-linux-ccit4.tsv.gz), [`w4-74ca0674-mac-samples.tsv.gz`](./w4-74ca0674-mac-samples.tsv.gz), [`w4-74ca0674-mac-native46.tsv`](./w4-74ca0674-mac-native46.tsv), [`w4-74ca0674-mac-ccit4.tsv.gz`](./w4-74ca0674-mac-ccit4.tsv.gz).
+| Release | Pion | Exact leads | Exact wins | Differing, faster | Strip wins vs Vello | Tests |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Folio 0.1.9][native-render-020] | `7174faf9` | — | — | — | — | **859/859**† |
+| [Folio 0.1.8 experiments][native-render-019] | `eddb5a0e` | — | — | — | — | **778/778**† |
+| [Folio 0.1.8][native-render-018] | `eddb5a0e` | 6/11† | 5/11† | — | 7/9† | **778/778**† |
+| [Folio 0.1.7][native-render-017] | `eddb5a0e` | 8/11† | 7/11† | — | 7/9† | **774/774**† |
+| [Folio 0.1.6][native-render-016] | `eddb5a0e` | 7/11† | 6/11† | — | 7/9† | **771/771**† |
+| [Folio 0.1.5][native-render-015] | `d599b924` | 50/54† | 40/54† | 17† | — | **766/766**† |
+| [Folio 0.1.4][native-render-014] | `ecd99e6d` | 51/54 | 47/54 | 18 | — | — |
+| [Folio 0.1.3][native-render-013] | `1c9c44f7` | 52/54† | 45/54† | 18† | — | — |
+| [Folio 0.1.2][native-render-012] | `1c9c44f7` | 52/54† | 49/54† | 18† | — | — |
+| [Folio 0.1.1][native-render-011] | `1c9c44f7` | 46/54† | — | — | — | — |
 
-## Folio W4 Track L Gate Report (`pion@a2532568`)
+## Render allocation
 
-- [`w4-pion-rev-a2532568-gate.md`](./w4-pion-rev-a2532568-gate.md): W4 Track L `PION_REV` upgrade (`AFK-surf/pion@a25325684aebd1ab04cb6e12a65493d43df45d75` + `#83/#85/#86/#93/#98/#101` on baseline `903f3f3a` + `aa_timing.py`/`aa_stats.py` Wasm32 `--wasm-tier`, `repeat>=8` `iterations 2..` steady methodology & `.gz` support) gate report — CI gates (`151` packages / `7,869` tests / `0` FMA on x86_64 & arm64), `pdf-worker.wasm` binary size (`2,028,597 B` raw / `1,032,359 B` `gzip -9n` / `915,162 B` `brotli -11`, `-34.60%` vs Rust), `201/201` manifest + `638/638` custom parity, isolated `ce0d4edd -> a2532568` pure-toolchain delta (Linux `@4096` `0.8674x`, `-13.3%`), W1 Wasm32 `default` (`0.9304x [0.8914, 0.9712]` bucket total; startup `compile` `0.5442x` / `instantiate` `8.63x` / `Open` `1.54x`) & `--wasm-tier steady` (`0.7787x [0.7131, 0.8505]`), `313` custom Wasm32 memory (`@256px` `266/313`, `@1024px` `301/313`, corpus max `72.56 vs 411.94 MiB`) & `--no-liftoff` true steady latency (`@256px` `1.246x`, `@1024px` `0.964x`), `linux-x86_64` (`1.4109x`, total `0.5972x`) / `macos-arm64` (`1.9052x`) Native 46 + `image_ccit_4` paired gates (`0` Folio pixel diffs vs `7a16`), and `apple-m5-max` `folio_prof` W3A+W3B hotspot attribution.
-  - Raw reproducible archives: [`w4-a2532568-linux-samples.tsv.gz`](./w4-a2532568-linux-samples.tsv.gz), [`w4-a2532568-linux-native46.tsv`](./w4-a2532568-linux-native46.tsv), [`w4-a2532568-linux-ccit4.tsv.gz`](./w4-a2532568-linux-ccit4.tsv.gz), [`w4-a2532568-mac-samples.tsv.gz`](./w4-a2532568-mac-samples.tsv.gz), [`w4-a2532568-mac-native46.tsv`](./w4-a2532568-mac-native46.tsv), [`w4-a2532568-mac-ccit4.tsv.gz`](./w4-a2532568-mac-ccit4.tsv.gz), [`w4-a2532568-custom-mem.tsv.gz`](./w4-a2532568-custom-mem.tsv.gz), [`w4-a2532568-custom-steady.tsv.gz`](./w4-a2532568-custom-steady.tsv.gz), [`w4-a253-toolchain-linux-samples.tsv.gz`](./w4-a253-toolchain-linux-samples.tsv.gz), [`w4-a253-toolchain-mac-samples.tsv.gz`](./w4-a253-toolchain-mac-samples.tsv.gz), [`w4-a2532568-w1-wasm-default.tsv.gz`](./w4-a2532568-w1-wasm-default.tsv.gz), [`w4-a2532568-w1-wasm-steady.tsv.gz`](./w4-a2532568-w1-wasm-steady.tsv.gz), [`w4-a253-toolchain-w1-wasm.tsv.gz`](./w4-a253-toolchain-w1-wasm.tsv.gz).
+The [per-pixel allocation change][w4-render-alloc] on `4f449c86`. Managed memory is per render. Wasm pages are against Rust.
 
-## Folio W4 Track F Gate Report (`pion@7a164387`)
+| Page | Managed memory | Wasm pages | Wasm ÷ Rust | Native ÷ Rust |
+| --- | ---: | ---: | ---: | ---: |
+| `corpus_0004641` | 172.82 → 4.37 MB† | 689 vs 590† | 3.28×† | 4.35×† |
+| `fireworks` | 7,707.72 → 30.27 MB† | **301 vs 304**† | **0.84×**† | 1.86×† |
+| `font_type1_10` | 21.61 → 16.93 MB† | **178 vs 193**† | 3.27×† | 5.67×† |
+| `font_type3_filled_glyphs` | 41.31 → 6.42 MB† | **58 vs 84**† | **0.64×**† | 1.54×† |
+| `image_jbig2_2` | 590.76 → 0.49 MB† | 313 vs 184† | 7.49×† | 22.44×† |
+| `image_jbig2_crash` | 358.44 → 1.36 MB† | 254 vs 179† | 2.16×† | 10.79×† |
+| `pattern_shading_type1_transform` | — | **160 vs 166**† | 1.59×† | 1.08×† |
+| `pdfjs_cmykjpeg` | 11.27 → 4.19 MB† | **155 vs 184**† | 4.86×† | 9.57×† |
+| `pdftc_900k_0907` | 2,349.27 → 28.02 MB† | 501 vs 238† | 5.08×† | 9.19×† |
 
-- [`w4-pion-rev-7a164387-gate.md`](./w4-pion-rev-7a164387-gate.md): W4 Track F `PION_REV` upgrade (`AFK-surf/pion@7a16438725ff5dcdc053e1236133aa3a1817337c` + `#79..#82` + 4 P2 hygiene items) gate report — tightened `0-FMA` CI gate (`132` packages / `7,553` tests), isolated same-source `5222e4f0 -> 7a164387` pure-toolchain delta (Wasm32 size `1,997,757 B` / `-35.59%`, Linux Native `TOTAL 0.9744x [0.9569, 0.9923]`, W3A+W3B arm64 RC ops `-25.1%`..`-82.4%` & CPU `-17.7%`..`-39.9%`), `201/201` manifest + `638/638` custom parity, `313` custom Wasm32 linear memory (`@256px` `-5.87%`, `@1024px` `-38.35%` vs Rust), W1 Wasm32 (`0.9294x [0.8638, 1.0000]`), and Native `x86_64` / `arm64` 46-scenario paired gates.
-  - Raw reproducible archives: [`w4-7a164387-linux-samples.tsv.gz`](./w4-7a164387-linux-samples.tsv.gz), [`w4-7a164387-linux-native46.tsv`](./w4-7a164387-linux-native46.tsv), [`w4-7a164387-custom-mem.tsv.gz`](./w4-7a164387-custom-mem.tsv.gz), [`w4-7a164387-mac-samples.tsv.gz`](./w4-7a164387-mac-samples.tsv.gz), [`w4-7a164387-mac-native46.tsv`](./w4-7a164387-mac-native46.tsv), [`w4-toolchain-linux-samples.tsv.gz`](./w4-toolchain-linux-samples.tsv.gz), [`w4-toolchain-mac-samples.tsv.gz`](./w4-toolchain-mac-samples.tsv.gz).
+## Regressions
 
-## Folio W4 Track B Gate Report (`pion@5222e4f0`)
+Slowdowns and growth against an earlier Folio build, with the disposition at the time of that report. A later release may have changed it. A `not_repeated` signal did not recur, which does not prove equivalence.
 
-- [`w4-pion-rev-5222e4f0-gate.md`](./w4-pion-rev-5222e4f0-gate.md): W4 Track B `PION_REV` upgrade (`AFK-surf/pion@5222e4f0d37bb08a10cec1530e5efcd9962065ac`, `#456`–`#460` + `#75/#76/#77/#78`) gate report — CI SIMD/0-FMA gates (`132` packages / `7,534` tests), `pdf-worker.wasm` binary size (`2,000,179 B` raw / `-35.52%`), `201/201` manifest + `638/638` custom PDF parity, Wasm32 linear memory (W1 `-42.72%`, `313` custom `@1024px` `-35.91%`), paired Wasm32 (`0.811x` steady) & Native `x86_64` / `arm64` 46-scenario tables (`34` same-output gate + `12` Rust FMA diagnostics), and `apple-m5-max` `--profile=cpu,alloc` + `--profile=rc` hotspot attribution.
-  - Raw reproducible archives: [`w4-5222e4f0-linux-samples.tsv.gz`](./w4-5222e4f0-linux-samples.tsv.gz), [`w4-5222e4f0-linux-native46.tsv`](./w4-5222e4f0-linux-native46.tsv), [`w4-5222e4f0-custom-mem.tsv.gz`](./w4-5222e4f0-custom-mem.tsv.gz), [`w4-5222e4f0-mac-samples.tsv.gz`](./w4-5222e4f0-mac-samples.tsv.gz), [`w4-5222e4f0-mac-native46.tsv`](./w4-5222e4f0-mac-native46.tsv).
+| Report | Case | Metric | Platform | Actual | Limit | Disposition |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Folio 0.1.9][native-render-020] | only #72 CPU repeated | `adverse_guard_pages` | linux-x86_64 | 17† | 0 | open |
+| [Folio 0.1.9][native-render-020] | #72 recheck | `candidate_over_baseline_cpu_lb95` | linux-x86_64 | 1.0061×† | 1 | open |
+| [Folio 0.1.8][native-render-018] | #44 | `candidate_over_baseline_steady_lb95` | linux-x86_64 | 1.0086×† | 1 | not_repeated |
+| [Folio 0.1.7][native-render-017] | affine | `candidate_over_baseline_steady_lb95` | linux-x86_64 | 1.0143×† | 1 | not_repeated |
+| [Folio 0.1.6][native-render-016] | #41 | `candidate_over_baseline_cpu_lb95` | linux-x86_64 | 1.0025×† | 1 | open |
+| [Folio 0.1.6][native-render-016] | #70 | `candidate_over_baseline_steady_lb95` | linux-x86_64 | 1.0032×† | 1 | open |
+| [Folio 0.1.5][native-render-015] | #41 | `candidate_over_baseline_steady_lb95` | linux-x86_64 | 1.0132×† | 1 | open |
+| [Folio 0.1.5][native-render-015] | #68 | `candidate_over_baseline_steady_lb95` | linux-x86_64 | 1.0081×† | 1 | open |
+| [Folio 0.1.5][native-render-015] | #7 | `candidate_over_baseline_steady_lb95` | linux-x86_64 | 1.004×† | 1 | not_repeated |
+| [Folio 0.1.4][native-render-014] | #47 | `candidate_over_baseline_steady_lb95` | linux-x86_64 | 1.0003×† | 1 | open |
+| [Folio 0.1.4][native-render-014] | #53 | `candidate_over_baseline_steady_lb95` | linux-x86_64 | 1.0058×† | 1 | not_repeated |
+| [5b57c979][w4-gate-5b57c979] | image_ccit_4@1024 | `previous_ratio` | linux-x86_64 | 2.0696×† | 1.1922 | open |
+| [74ca0674][w4-gate-74ca0674] | 10 batches | `brotli_package_ratio` | linux-x86_64 | 1.0186×† | 1 | accepted |
+| [74ca0674][w4-gate-74ca0674] | 90 batches | `brotli_package_ratio` | linux-x86_64 | 1.0283×† | 1 | accepted |
+| [a2532568][w4-gate-a2532568] | integration_coat_of_arms@4096 | `steady_ms` | linux-x86_64 | 121.95† | 90.4 | open |
+| [a2532568][w4-gate-a2532568] | path_rendering_16@4096 | `steady_ms` | linux-x86_64 | 26.55† | 14.83 | open |
+| [a2532568][w4-gate-a2532568] | vector_paths@4096 | `steady_ms` | linux-x86_64 | 13.49† | 9.64 | open |
+| [a2532568][w4-gate-a2532568] | path_rendering_16@4096 | `steady_ms` | macos-arm64 | 8.15† | 6.37 | open |
+| [a2532568][w4-gate-a2532568] | pattern_shading_type6_2@1024 | `steady_ms` | macos-arm64 | 672.59† | 508.38 | open |
+| [a2532568][w4-gate-a2532568] | vector_paths@4096 | `steady_ms` | macos-arm64 | 3.52† | 1.96 | open |
+| [w4-render-alloc][w4-render-alloc] | font_type1_10 | `steady_ms` | linux-x86_64 | 55.24† | 44.03 | not_repeated |
+| [w4-render-alloc][w4-render-alloc] | pdfjs_cmykjpeg | `steady_ms` | linux-x86_64 | 45.2† | 27.08 | not_repeated |
+| [w4-render-alloc][w4-render-alloc] | corpus_0004641 | `wasm_pages` | wasm32 | 689† | 658 | open |
 
-## Folio W4 Gate Report (`pion@f6e58b89`)
+## Data and verification
 
-- [`w4-pion-rev-f6e58b89-gate.md`](./w4-pion-rev-f6e58b89-gate.md): W4 `PION_REV` upgrade (`AFK-surf/pion@f6e58b89b9b37f135fb1562fc6134193d285dbaa`, Track 2A Wasm32 4 KiB coalescing huge-block allocator + Track 2B Native `libpionrt_simd.a` / 0-FMA) gate report — CI gates (`132` packages / `7,518` tests), `pdf-worker.wasm` binary size (`1,977,996 B` raw / `-36.23%`), `201/201` manifest + `638/638` custom PDF parity, Wasm32 linear memory (W1 + `313` custom PDFs), paired `aa_stats.paired` Wasm32 latency, Native `-O3` throughput (`34` same-output gate + `12` Rust FMA diagnostics), and `--profile=cpu,alloc` hotspot attribution.
-  - Raw reproducible archives: [`w4-f6e58b89-samples.tsv.gz`](./w4-f6e58b89-samples.tsv.gz), [`w4-f6e58b89-native46.tsv`](./w4-f6e58b89-native46.tsv), [`w4-f6e58b89-custom-mem.tsv.gz`](./w4-f6e58b89-custom-mem.tsv.gz).
+- [`native-pages.csv`](../../../../docs/data/folio/native-pages.csv) has 583 page comparisons: 119 wins, 284 losses, 25 unresolved and 155 excluded for differing pixels.
+- [`mirror-artifacts.csv`](../../../../docs/data/folio/mirror-artifacts.csv) lists the 93 archives of later gates, kept in the private corpus mirror, by size and SHA-256.
+- [`docs/data/folio`](../../../../docs/data/folio) has one record per report with its revisions, archive digests, checks and source lines.
+- `python3 -B scripts/docs.py --check` hashes every archive, recomputes the raw values and fails if a record, a page or a digest disagrees.
 
-## Folio W4 #2: render pipeline without per-pixel allocation
-
-- [`w4-render-alloc.md`](./w4-render-alloc.md): Type 4 bytecode, allocation-free function/shading/colour/image conversion, gray image planes and hayro's soft mask cache — per-render managed/backing allocation, Wasm32 pages and Wasm32/Native steady time for base `4f449c86`, the change and the Rust oracle on `fireworks`, `pdftc_900k_0907`, `image_jbig2_2`, `image_jbig2_crash`, `pdfjs_cmykjpeg`, `font_type3_filled_glyphs`, `corpus_0004641`, `font_type1_10` and `pattern_shading_type1_transform`, plus the Type 4 unknown-operator and ICC-Lab `/Matte` fixes.
+[native-render-020]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/native-render-020.md
+[native-render-019]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/native-render-019.md
+[native-render-018]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/native-render-018.md
+[native-render-017]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/native-render-017.md
+[native-render-016]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/native-render-016.md
+[native-render-015]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/native-render-015.md
+[native-render-014]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/native-render-014.md
+[native-render-013]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/native-render-013.md
+[native-render-012]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/native-render-012.md
+[native-render-011]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/native-render-011.md
+[w4-gate-37576d44]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-track-bs-37576d44-mac-gate.md
+[w4-gate-ad4975b3]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-track-bo-ad4975b3-gate.md
+[w4-gate-5b57c979]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-pion-rev-5b57c979-gate.md
+[w4-gate-38caa7f2]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-pion-rev-38caa7f2-gate.md
+[w4-gate-cd90f684]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-pion-rev-cd90f684-gate.md
+[w4-gate-ef54fc95]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-pion-rev-ef54fc95-gate.md
+[w4-gate-fbab9744]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-pion-rev-fbab9744-gate.md
+[w4-gate-6057c1ee]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-pion-rev-6057c1ee-gate.md
+[w4-gate-74ca0674]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-pion-rev-74ca0674-gate.md
+[w4-gate-a2532568]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-pion-rev-a2532568-gate.md
+[w4-gate-7a164387]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-pion-rev-7a164387-gate.md
+[w4-gate-5222e4f0]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-pion-rev-5222e4f0-gate.md
+[w4-gate-f6e58b89]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-pion-rev-f6e58b89-gate.md
+[w4-render-alloc]: https://github.com/AFK-surf/pion-packages/blob/f7b653e7dd65509cd56ee07775a5babf2a252b54/packages/folio/bench/reports/w4-render-alloc.md
+<!-- docs:end:folio_reports -->
