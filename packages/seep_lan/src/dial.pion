@@ -1,0 +1,309 @@
+///| Fixed order in which a device looks for its peer. Pairing and everyday sync share it.
+#derive(Eq)
+pub enum DialTier {
+  LanDirectPeer
+  LanDiscoveredRelay
+  ///| Supplied by the application, such as an overlay network address.
+  AppCandidate
+  DefaultPublicRelay
+  ManualCustomRelay
+}
+
+let tier_count : Int = 5
+
+fn DialTier::rank(self : DialTier) -> Int {
+  match self {
+    LanDirectPeer => 0
+    LanDiscoveredRelay => 1
+    AppCandidate => 2
+    DefaultPublicRelay => 3
+    ManualCustomRelay => 4
+  }
+}
+
+///| Local discovery is unauthenticated, so what it can queue and open is bounded.
+let tier_candidates : Int = 16
+let tier_parallel : Int = 4
+let endpoint_limit : Int = 2048
+
+pub struct DialConfig {
+  ///| Never use the default public relay.
+  pub custom_exclusive : Bool
+  ///| Head start of a tier before the next one joins it.
+  pub grace_ms : Int64
+  pub connect_timeout_ms : Int64
+  ///| Time from `relay_connected` to `peer_authenticated`.
+  pub auth_timeout_ms : Int64
+}
+
+pub fn DialConfig::default() -> DialConfig {
+  DialConfig::{custom_exclusive: false, grace_ms: 2000L, connect_timeout_ms: 10000L, auth_timeout_ms: 5000L}
+}
+
+#derive(Eq)
+pub enum DialAction {
+  Dial(Int, DialTier, String)
+  ///| Close this attempt. Reports about it are ignored from now on.
+  Cancel(Int)
+  Won(Int, DialTier, String)
+  ///| Every candidate failed. A new candidate, a network change or `start` resumes.
+  Exhausted
+}
+
+#derive(Eq)
+enum CandidateState {
+  Idle
+  Dialing
+  RelayConnected
+  Failed
+}
+
+struct Candidate {
+  tier : DialTier
+  endpoint : String
+  mut state : CandidateState
+  mut attempt : Int
+  mut deadline_ms : Int64
+  ///| Removed by the host while in flight: gone as soon as the attempt ends.
+  mut retired : Bool
+}
+
+fn Candidate::in_flight(self : Candidate) -> Bool { self.state == CandidateState::Dialing || self.state == CandidateState::RelayConnected }
+
+#derive(Eq)
+enum DialPhase {
+  Stopped
+  Running
+  Exhausted
+  Settled
+}
+
+///| Staggered dialer over the five tiers. A tier with no candidates is skipped,
+///| a tier whose candidates all failed hands over at once, and otherwise the
+///| next tier joins after the grace period while earlier attempts go on.
+///|
+///| Reaching a relay proves nothing: anyone on the network can run one. Only
+///| `peer_authenticated`, the end of mutual TLS with the expected peer, wins
+///| and cancels the rest. A relay that connects but does not get that far within
+///| `auth_timeout_ms` counts as failed.
+pub struct DialPlanner {
+  priv config : DialConfig
+  priv mut list : Array[Candidate]
+  priv mut actions : Array[DialAction]
+  priv mut phase : DialPhase
+  ///| Rank of the last tier launched, -1 before the first.
+  priv mut tier : Int
+  priv mut advance_ms : Int64
+  priv mut attempts : Int
+}
+
+pub fn DialPlanner::new(config : DialConfig) -> Result[DialPlanner, LanError] {
+  if config.grace_ms < 0L || config.connect_timeout_ms <= 0L || config.auth_timeout_ms <= 0L { return Err(LanError::InvalidArgument) }
+  Ok(DialPlanner::{config, list: [], actions: [], phase: DialPhase::Stopped, tier: -1, advance_ms: 0L, attempts: 0})
+}
+
+///| Remember an endpoint. While the plan runs, one for a tier already reached is
+///| dialed at once. One removed while its attempt still runs is kept again. `false`
+///| when it is a duplicate, over the tier's bound, or excluded by private mode.
+pub fn DialPlanner::add_candidate(self : DialPlanner, now_ms : Int64, tier : DialTier, endpoint : String) -> Bool {
+  if endpoint.length() == 0 || endpoint.length() > endpoint_limit || tier == DialTier::DefaultPublicRelay && self.config.custom_exclusive {
+    return false
+  }
+  let mut count = 0
+  let mut leaving : Option[Candidate] = None
+  for item in self.list {
+    if item.tier != tier { continue }
+    if item.retired {
+      if item.endpoint == endpoint { leaving = Some(item) }
+      continue
+    }
+    if item.endpoint == endpoint { return false }
+    count = count + 1
+  }
+  if count >= tier_candidates { return false }
+  if leaving is Some(item) {
+    item.retired = false
+    return true
+  }
+  self.list.push(Candidate::{tier, endpoint, state: CandidateState::Idle, attempt: 0, deadline_ms: 0L, retired: false})
+  if self.phase == DialPhase::Exhausted { self.phase = DialPhase::Running }
+  self.progress(now_ms)
+  true
+}
+
+///| Forget an endpoint, for example one whose beacon expired. A running attempt
+///| goes on and may still win, but the endpoint is not dialed again.
+pub fn DialPlanner::remove_candidate(self : DialPlanner, tier : DialTier, endpoint : String) -> Unit {
+  for item in self.list {
+    if item.tier == tier && item.endpoint == endpoint { item.retired = true }
+  }
+  self.drop_retired()
+}
+
+///| Drop removed endpoints whose attempt is over.
+fn DialPlanner::drop_retired(self : DialPlanner) -> Unit {
+  let kept : Array[Candidate] = []
+  for item in self.list {
+    if !item.retired || item.in_flight() { kept.push(item) }
+  }
+  self.list = kept
+}
+
+///| Endpoints known for a tier, without removed ones.
+pub fn DialPlanner::candidates(self : DialPlanner, tier : DialTier) -> Array[String] {
+  let out : Array[String] = []
+  for item in self.list {
+    if item.tier == tier && !item.retired { out.push(item.endpoint) }
+  }
+  out
+}
+
+fn DialPlanner::cancel_attempts(self : DialPlanner) -> Unit {
+  for item in self.list {
+    if item.in_flight() { self.actions.push(DialAction::Cancel(item.attempt)) }
+    item.state = CandidateState::Idle
+  }
+  self.drop_retired()
+}
+
+///| Run the plan from the top, also after it settled or was exhausted.
+pub fn DialPlanner::start(self : DialPlanner, now_ms : Int64) -> Unit {
+  self.cancel_attempts()
+  self.phase = DialPhase::Running
+  self.tier = -1
+  self.progress(now_ms)
+}
+
+pub fn DialPlanner::stop(self : DialPlanner) -> Unit {
+  self.cancel_attempts()
+  self.phase = DialPhase::Stopped
+}
+
+fn DialPlanner::find(self : DialPlanner, attempt : Int) -> Option[Candidate] {
+  if self.phase != DialPhase::Running { return None }
+  for item in self.list {
+    if item.attempt == attempt && item.in_flight() { return Some(item) }
+  }
+  None
+}
+
+///| The transport to a relay is up. This starts the authentication deadline and nothing else.
+pub fn DialPlanner::relay_connected(self : DialPlanner, now_ms : Int64, attempt : Int) -> Unit {
+  guard self.find(attempt) is Some(item) && item.state == CandidateState::Dialing else { return }
+  item.state = CandidateState::RelayConnected
+  item.deadline_ms = now_ms + self.config.auth_timeout_ms
+}
+
+///| Mutual TLS with the expected peer finished. `false` when this attempt had
+///| already lost, failed or been cancelled: close it.
+pub fn DialPlanner::peer_authenticated(self : DialPlanner, attempt : Int) -> Bool {
+  guard self.find(attempt) is Some(winner) else { return false }
+  winner.state = CandidateState::Idle
+  self.cancel_attempts()
+  self.actions.push(DialAction::Won(attempt, winner.tier, winner.endpoint))
+  self.phase = DialPhase::Settled
+  true
+}
+
+pub fn DialPlanner::attempt_failed(self : DialPlanner, now_ms : Int64, attempt : Int) -> Unit {
+  guard self.find(attempt) is Some(item) else { return }
+  item.state = CandidateState::Failed
+  self.drop_retired()
+  self.progress(now_ms)
+}
+
+///| The device joined, left or switched a network. Endpoints found on the old one
+///| are dropped with their attempts, as are removed ones. An unsettled plan
+///| starts over from the top: other attempts keep running and failed endpoints get another try.
+pub fn DialPlanner::network_changed(self : DialPlanner, now_ms : Int64) -> Unit {
+  let kept : Array[Candidate] = []
+  for item in self.list {
+    if item.tier.rank() > 1 && !item.retired {
+      if item.state == CandidateState::Failed { item.state = CandidateState::Idle }
+      kept.push(item)
+    } else if item.in_flight() {
+      self.actions.push(DialAction::Cancel(item.attempt))
+    }
+  }
+  self.list = kept
+  if self.phase == DialPhase::Running || self.phase == DialPhase::Exhausted {
+    self.phase = DialPhase::Running
+    self.tier = -1
+    self.progress(now_ms)
+  }
+}
+
+pub fn DialPlanner::handle_timeout(self : DialPlanner, now_ms : Int64) -> Unit {
+  if self.phase != DialPhase::Running { return }
+  for item in self.list {
+    if item.in_flight() && now_ms >= item.deadline_ms {
+      item.state = CandidateState::Failed
+      self.actions.push(DialAction::Cancel(item.attempt))
+    }
+  }
+  self.drop_retired()
+  self.progress(now_ms)
+}
+
+///| Fill the free slots of a tier; reports whether the tier has an attempt in flight.
+fn DialPlanner::launch(self : DialPlanner, tier : Int, now_ms : Int64) -> Bool {
+  let mut active = 0
+  for item in self.list {
+    if item.tier.rank() == tier && item.in_flight() { active = active + 1 }
+  }
+  for item in self.list {
+    if active >= tier_parallel { break }
+    if item.tier.rank() != tier || item.state != CandidateState::Idle { continue }
+    self.attempts = self.attempts + 1
+    item.attempt = self.attempts
+    item.state = CandidateState::Dialing
+    item.deadline_ms = now_ms + self.config.connect_timeout_ms
+    self.actions.push(DialAction::Dial(item.attempt, item.tier, item.endpoint))
+    active = active + 1
+  }
+  active > 0
+}
+
+fn DialPlanner::next_tier(self : DialPlanner) -> Option[Int] {
+  let mut best = tier_count
+  for item in self.list {
+    let rank = item.tier.rank()
+    if rank > self.tier && rank < best && item.state != CandidateState::Failed { best = rank }
+  }
+  if best < tier_count { Some(best) } else { None }
+}
+
+fn DialPlanner::progress(self : DialPlanner, now_ms : Int64) -> Unit {
+  if self.phase != DialPhase::Running { return }
+  let mut any = false
+  let mut current = false
+  for rank in 0..=self.tier {
+    current = self.launch(rank, now_ms)
+    any = any || current
+  }
+  while !current || now_ms >= self.advance_ms {
+    guard self.next_tier() is Some(next) else { break }
+    self.tier = next
+    self.advance_ms = now_ms + self.config.grace_ms
+    current = self.launch(next, now_ms)
+    any = any || current
+  }
+  if !any {
+    self.phase = DialPhase::Exhausted
+    self.actions.push(DialAction::Exhausted)
+  }
+}
+
+pub fn DialPlanner::poll_timeout(self : DialPlanner) -> Option[Int64] {
+  if self.phase != DialPhase::Running { return None }
+  let mut next : Option[Int64] = if self.next_tier().is_some() { Some(self.advance_ms) } else { None }
+  for item in self.list {
+    if item.in_flight() && (next is None || next is Some(at) && item.deadline_ms < at) { next = Some(item.deadline_ms) }
+  }
+  next
+}
+
+///| Next instruction, in order. Drain after every call that takes a time or a report.
+pub fn DialPlanner::poll_action(self : DialPlanner) -> Option[DialAction] {
+  if self.actions.is_empty() { None } else { Some(self.actions.remove(0)) }
+}

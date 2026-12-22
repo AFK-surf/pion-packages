@@ -59,6 +59,12 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 ### 基础算法、时间、版本与工程工具（37）
 
 [`ansi`](packages/ansi) · [`argp`](packages/argp) · [`bigint`](packages/bigint) · [`cellbuf`](packages/cellbuf) · [`cli`](packages/cli) · [`cli_lex`](packages/cli_lex) · [`crdt`](packages/crdt) · [`cron`](packages/cron) · [`decimal`](packages/decimal) · [`diff`](packages/diff) · [`dmath`](packages/dmath) · [`dstate_sync`](packages/dstate_sync) · [`ecma_string`](packages/ecma_string) · [`effect`](packages/effect) · [`frac_index`](packages/frac_index) · [`git`](packages/git) · [`graph`](packages/graph) · [`lww`](packages/lww) · [`maps`](packages/maps) · [`openapi`](packages/openapi) · [`ordered_collections`](packages/ordered_collections) · [`par`](packages/par) · [`path`](packages/path) · [`progress`](packages/progress) · [`prompt`](packages/prompt) · [`roaring`](packages/roaring) · [`rtree`](packages/rtree) · [`semver`](packages/semver) · [`slices`](packages/slices) · [`strs`](packages/strs) · [`strsim`](packages/strsim) · [`table`](packages/table) · [`time`](packages/time) · [`tzdb`](packages/tzdb) · [`updater`](packages/updater) · [`utf16`](packages/utf16) · [`vt100`](packages/vt100)
+
+### 未注册（2）
+
+以下目录尚未进入 Registry，不能用 `pionc add` 安装。
+
+[`seep_lan`](packages/seep_lan) · [`seep_mailbox`](packages/seep_mailbox)
 <!-- docs:end:readme -->
 
 ## 基准
