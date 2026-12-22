@@ -1,17 +1,19 @@
 import "fs"
 
-fn run_c_sqlite_sql(world : World, db_path : String, sql : String, expected : String) -> Unit {
+fn run_c_sqlite_sql(world : World, db_path : String, sql : String, expected : String, readonly : Bool = false) -> Unit {
   let oracle = match env_get(world, "SQLITE_STORAGE_ORACLE") {
     Some(cli) => cli
     None => ""
   }
   let driver =
-  #|import os, sqlite3, subprocess, sys
-  #|db_path, sql, expected, oracle = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+  #|import sqlite3, subprocess, sys
+  #|from pathlib import Path
+  #|db_path, sql, expected, oracle, readonly = sys.argv[1:]
   #|if oracle:
-  #|    out = subprocess.check_output([oracle, db_path, sql], text=True)
+  #|    flags = ["-readonly"] if readonly == "1" else []
+  #|    out = subprocess.check_output([oracle, "-batch", "-bail", *flags, db_path, sql], text=True)
   #|else:
-  #|    db = sqlite3.connect(db_path)
+  #|    db = sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True) if readonly == "1" else sqlite3.connect(db_path)
   #|    lines = []
   #|    for stmt in [s.strip() for s in sql.split(";") if s.strip()]:
   #|        cur = db.execute(stmt)
@@ -23,8 +25,180 @@ fn run_c_sqlite_sql(world : World, db_path : String, sql : String, expected : St
   #|    out = "".join(line + "\n" for line in lines)
   #|if expected and out.strip() != expected.strip():
   #|    raise RuntimeError(f"expected {expected!r}, got {out!r}")
-  if proc_exec(world, ["python3", "-c", driver, db_path, sql, expected, oracle]) != 0 {
+  if proc_exec(world, ["python3", "-c", driver, db_path, sql, expected, oracle, if readonly { "1" } else { "0" }]) != 0 {
     panic("C SQLite oracle check failed for: " + db_path)
+  }
+}
+
+fn vacuum_test_fixture(world : World, path : String, mode : String) -> Db {
+  let db = must_db(Db::open(world, path))
+  must_db(db.exec("PRAGMA page_size = 512"))
+  must_db(db.exec("PRAGMA journal_mode = " + mode))
+  guard query_text(db, "PRAGMA journal_mode") == mode else { panic("wrong journal mode") }
+  must_db(db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, tag TEXT, body BLOB)"))
+  must_db(db.exec("CREATE INDEX by_tag ON items(tag)"))
+  must_db(db.exec("WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<60) INSERT INTO items SELECT i, 'row-' || i, CAST(printf('%0900d', i) AS BLOB) FROM seq"))
+  db
+}
+
+fn vacuum_test_check_c(world : World, path : String, mode : String, av : Int64, pages : Int64, free : Int64, last_id : Int) -> Unit {
+  let expected = StringBuilder::new()
+  expected.write_string("ok\n" + mode + "\n" + av.to_string() + "\n" + pages.to_string() + "\n" + free.to_string() + "\n")
+  expected.write_string("index|by_tag|items\ntable|items|items\n")
+  for i in 1..<(last_id + 1) { expected.write_string(i.to_string() + "|row-" + i.to_string() + "|1\n") }
+  let sql = "PRAGMA integrity_check; PRAGMA journal_mode; PRAGMA auto_vacuum; PRAGMA page_count; PRAGMA freelist_count; " +
+  "SELECT type,name,tbl_name FROM sqlite_schema ORDER BY name; " +
+  "SELECT id,tag,body=CAST(printf('%0900d',id) AS BLOB) FROM items ORDER BY id;"
+  let output = expected.to_string()
+  run_c_sqlite_sql(world, path, sql, output, readonly=true)
+  run_c_sqlite_sql(world, path, sql, output)
+}
+
+test "VACUUM progress interruption preserves data, schema and freelist in DELETE and WAL" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-vac-int-") is Ok(dir) else { panic("temp dir") }
+  for mode in ["delete", "wal"] {
+    let path = dir + "/" + mode + ".db"
+    let db = vacuum_test_fixture(world, path, mode)
+    must_db(db.exec("DELETE FROM items WHERE id > 40"))
+    let pages = query_int(db, "PRAGMA page_count")
+    let free = query_int(db, "PRAGMA freelist_count")
+    guard free > 0L else { panic("expected freelist before VACUUM") }
+    must_db(db.exec("PRAGMA auto_vacuum = INCREMENTAL"))
+    let output = dir + "/" + mode + "-into.db"
+    for sql in ["VACUUM", "VACUUM INTO '" + output + "'"] {
+      let mut calls = 0
+      db.set_progress_handler(5, Some(fn() { calls = calls + 1; calls == 3 }))
+      let res = db.exec(sql)
+      db.set_progress_handler(0, None)
+      guard res is Err(error) && error.code == SQLITE_INTERRUPT && calls == 3 else { panic(sql + " failed to interrupt in " + mode) }
+      guard must_db(db.autocommit()) else { panic("VACUUM left a transaction open") }
+      guard query_int(db, "PRAGMA page_count") == pages && query_int(db, "PRAGMA freelist_count") == free else { panic("interrupted VACUUM changed page counts") }
+    }
+    guard fs::stat(world, output) is Err(_) else { panic("interrupted VACUUM INTO left a new file") }
+    guard query_int(db, "SELECT count(*) FROM items") == 40L else { panic("connection unusable after VACUUM") }
+    must_db(db.close())
+    vacuum_test_check_c(world, path, mode, 0L, pages, free, 40)
+  }
+}
+
+test "incremental_vacuum progress interruption rolls back reclaimed pages in DELETE and WAL" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-incr-int-") is Ok(dir) else { panic("temp dir") }
+  for mode in ["delete", "wal"] {
+    let path = dir + "/" + mode + ".db"
+    let db = vacuum_test_fixture(world, path, mode)
+    must_db(db.exec("DELETE FROM items WHERE id > 50"))
+    let none_pages = query_int(db, "PRAGMA page_count")
+    let none_free = query_int(db, "PRAGMA freelist_count")
+    must_db(db.exec("PRAGMA incremental_vacuum(4)"))
+    let noop = must_db(db.prepare("PRAGMA incremental_vacuum(4)"))
+    guard must_db(noop.step()) is Done else { panic("incremental_vacuum in NONE produced a row") }
+    must_db(noop.finalize())
+    guard query_int(db, "PRAGMA page_count") == none_pages && query_int(db, "PRAGMA freelist_count") == none_free else { panic("NONE must preserve pages") }
+    must_db(db.close())
+    vacuum_test_check_c(world, path, mode, 0L, none_pages, none_free, 50)
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec("PRAGMA auto_vacuum = 2; VACUUM; DELETE FROM items WHERE id > 8"))
+    guard query_int(db, "PRAGMA auto_vacuum") == 2L else { panic("VACUUM failed to apply INCREMENTAL") }
+    let pages = query_int(db, "PRAGMA page_count")
+    let free = query_int(db, "PRAGMA freelist_count")
+    guard free > 4L else { panic("expected pages to reclaim") }
+    let mut calls = 0
+    db.set_progress_handler(2, Some(fn() { calls = calls + 1; calls == 3 }))
+    let res = db.exec("PRAGMA incremental_vacuum")
+    db.set_progress_handler(0, None)
+    guard res is Err(error) && error.code == SQLITE_INTERRUPT && calls == 3 else { panic("bulk incremental_vacuum failed to interrupt in " + mode) }
+    guard query_int(db, "PRAGMA page_count") == pages && query_int(db, "PRAGMA freelist_count") == free else { panic("interrupted bulk vacuum changed page counts") }
+    let stmt = must_db(db.prepare("PRAGMA incremental_vacuum"))
+    guard must_db(stmt.step()) is Row else { panic("expected a reclaimed page") }
+    db.set_progress_handler(1, Some(fn() { true }))
+    let step = stmt.step()
+    db.set_progress_handler(0, None)
+    guard step is Err(error) && error.code == SQLITE_INTERRUPT else { panic("stepped incremental_vacuum failed to interrupt in " + mode) }
+    let _ = stmt.finalize()
+    guard must_db(db.autocommit()) else { panic("incremental_vacuum left a transaction open") }
+    guard query_int(db, "PRAGMA page_count") == pages && query_int(db, "PRAGMA freelist_count") == free else { panic("interrupted stepped vacuum changed page counts") }
+
+    must_db(db.exec("BEGIN; INSERT INTO items VALUES (99, 'temporary', zeroblob(900))"))
+    db.set_progress_handler(2, Some(fn() { true }))
+    let res = db.exec("PRAGMA incremental_vacuum(4)")
+    db.set_progress_handler(0, None)
+    guard res is Err(error) && error.code == SQLITE_INTERRUPT && must_db(db.autocommit()) else { panic("interrupt must abort the explicit write transaction") }
+    guard query_int(db, "SELECT count(*) FROM items") == 8L else { panic("interrupted transaction kept an earlier write") }
+    guard query_int(db, "PRAGMA page_count") == pages && query_int(db, "PRAGMA freelist_count") == free else { panic("interrupted transaction changed page counts") }
+
+    db.set_progress_handler(2, Some(fn() { false }))
+    must_db(db.exec("PRAGMA incremental_vacuum(4)"))
+    db.set_progress_handler(0, None)
+    let partial = query_int(db, "PRAGMA page_count")
+    guard partial <= pages - 4L && query_int(db, "PRAGMA freelist_count") == free - 4L else { panic("bounded incremental_vacuum did not reclaim four pages") }
+    if mode == "wal" { let _ = must_db(db.wal_checkpoint(CKPT_TRUNCATE)) }
+    must_db(db.close())
+    guard fs::stat(world, path) is Ok(stat) && stat.size == partial * 512L else { panic("bounded vacuum did not truncate the file") }
+    vacuum_test_check_c(world, path, mode, 2L, partial, free - 4L, 8)
+
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec("PRAGMA incremental_vacuum"))
+    let final_pages = query_int(db, "PRAGMA page_count")
+    guard final_pages < partial && query_int(db, "PRAGMA freelist_count") == 0L else { panic("unbounded incremental_vacuum did not finish") }
+    if mode == "wal" { let _ = must_db(db.wal_checkpoint(CKPT_TRUNCATE)) }
+    must_db(db.close())
+    guard fs::stat(world, path) is Ok(stat) && stat.size == final_pages * 512L else { panic("file did not truncate") }
+    vacuum_test_check_c(world, path, mode, 2L, final_pages, 0L, 8)
+  }
+}
+
+fn incremental_interrupt_fixture(world : World, path : String, mode : String) -> Db {
+  let db = must_db(Db::open(world, path))
+  must_db(db.exec("PRAGMA page_size=512; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=" + mode))
+  must_db(db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, body BLOB); INSERT INTO t VALUES(1,NULL),(8,zeroblob(4000)); DELETE FROM t WHERE id=8"))
+  guard query_int(db, "PRAGMA freelist_count") > 0L else { panic("expected reclaimable pages") }
+  must_db(db.close())
+  must_db(Db::open(world, path))
+}
+
+test "incremental_vacuum first progress interrupt releases a pre-existing transaction and writer lock" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-incr-lock-") is Ok(dir) else { panic("temp dir") }
+  for mode in ["delete", "wal"] {
+    for i, begin in ["BEGIN; DELETE FROM t WHERE id=8", "BEGIN IMMEDIATE", "BEGIN"] {
+      let path = dir + "/" + mode + "-" + i.to_string() + ".db"
+      let db = incremental_interrupt_fixture(world, path, mode)
+      must_db(db.exec("SELECT * FROM t; PRAGMA freelist_count"))
+      must_db(db.exec(begin))
+      let mut calls = 0
+      db.set_progress_handler(1, Some(fn() { calls = calls + 1; true }))
+      let stmt = must_db(db.prepare("PRAGMA incremental_vacuum(1)"))
+      let step = stmt.step()
+      let finalized = stmt.finalize()
+      db.set_progress_handler(0, None)
+      guard step is Err(error) && error.code == SQLITE_INTERRUPT && calls == 1 else { panic("expected first step interrupt for " + mode + " " + begin) }
+      guard finalized is Err(error) && error.code == SQLITE_INTERRUPT else { panic("finalize must return SQLITE_INTERRUPT") }
+      guard must_db(db.autocommit()) else { panic("interrupted step left a transaction open for " + mode + " " + begin) }
+      run_c_sqlite_sql(world, path, "BEGIN IMMEDIATE; INSERT INTO t VALUES(3,NULL); ROLLBACK; SELECT count(*) FROM t;", "1")
+      must_db(db.exec("INSERT INTO t VALUES(2,NULL)"))
+      guard db.exec("ROLLBACK") is Err(error) && error.code == SQLITE_ERROR else { panic("ROLLBACK must find no transaction") }
+      must_db(db.close())
+      run_c_sqlite_sql(world, path, "PRAGMA integrity_check; SELECT id FROM t ORDER BY id;", "ok\n1\n2")
+    }
+  }
+}
+
+test "incremental_vacuum first progress interrupt on cold exec preserves the transaction" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-incr-prepare-") is Ok(dir) else { panic("temp dir") }
+  for mode in ["delete", "wal"] {
+    for i, begin in ["BEGIN", "BEGIN IMMEDIATE"] {
+      let path = dir + "/" + mode + "-" + i.to_string() + ".db"
+      let db = incremental_interrupt_fixture(world, path, mode)
+      must_db(db.exec(begin))
+      let mut calls = 0
+      db.set_progress_handler(1, Some(fn() { calls = calls + 1; true }))
+      let res = db.exec("PRAGMA incremental_vacuum(1)")
+      db.set_progress_handler(0, None)
+      guard res is Err(error) && error.code == SQLITE_INTERRUPT && calls == 1 else { panic("expected cold prepare interrupt") }
+      guard !must_db(db.autocommit()) else { panic("cold prepare interruption ended " + mode + " " + begin) }
+      must_db(db.exec("INSERT INTO t VALUES(2,NULL); ROLLBACK"))
+      must_db(db.close())
+      run_c_sqlite_sql(world, path, "PRAGMA integrity_check; SELECT id FROM t ORDER BY id;", "ok\n1")
+    }
   }
 }
 

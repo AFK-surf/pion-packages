@@ -161,6 +161,7 @@ pub struct Db {
   priv mut data_version : Int64
   priv mut progress_n_ops : Int
   priv mut progress_handler : Option[() -> Bool]
+  priv mut schema_used : Bool
   priv mut busy_timeout_ms : Int
   priv mut temp_store : Int64
   priv mut active_readers : Int
@@ -228,7 +229,7 @@ fn Db::from_storage(storage : dyn sqlite_storage::WalStorage, close_file : Optio
     None => None
   }
   match sql_result(StorageCatalog::open(storage, transform, in_memory, cache_clean_pages=cache_clean_pages)) {
-    Ok(catalog) => Ok(Db::{ catalog, physical_io, close_file, codec, file: None, filename, readonly: false, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, busy_timeout_ms: normalize_timeout(busy_timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, closed: false })
+    Ok(catalog) => Ok(Db::{ catalog, physical_io, close_file, codec, file: None, filename, readonly: false, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, schema_used: true, busy_timeout_ms: normalize_timeout(busy_timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, closed: false })
     Err(error) => {
       if codec is Some(encrypted) { encrypted.erase() }
       if close_file is Some(close) { let _ = close(false) }
@@ -350,7 +351,7 @@ fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, tim
   Ok(Db::{
     catalog, physical_io: Some(fn(reset) { file.io_stats(reset=reset) }), close_file: Some(fn(_unlink_wal) { sql_result(storage_result(file.close())) }), codec: None,
     file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, exclusive_lock: false, wal_reader: false, wal_shm: false, unix_excl: if unix_excl { Some(file) } else { None } }),
-    filename: file.filename(), readonly, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, busy_timeout_ms: normalize_timeout(timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, closed: false,
+    filename: file.filename(), readonly, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, schema_used: false, busy_timeout_ms: normalize_timeout(timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, closed: false,
   })
 }
 
@@ -467,6 +468,21 @@ fn is_schema_edit(stmt : sqlite_sql::Stmt) -> Bool {
     CreateTable(_) | CreateVirtualTable(_, _, _, _, _) | DropTable(_, _) | CreateIndex(_) | DropIndex(_, _) |
     CreateView(_) | DropView(_, _) | CreateTrigger(_) | DropTrigger(_, _) => true
     _ => false
+  }
+}
+
+fn statement_uses_schema(stmt : sqlite_sql::Stmt) -> Bool {
+  match stmt {
+    BeginTx(_) | CommitTx | RollbackTx(_) | Savepoint(_) | Release(_) => false
+    Explain(inner) | ExplainQueryPlan(inner) => statement_uses_schema(inner)
+    Pragma(name, _) => match sqlite_sql::ascii_lower_string(name) {
+      "auto_vacuum" | "cache_size" | "default_cache_size" | "foreign_key_check" | "foreign_key_list" |
+      "incremental_vacuum" | "index_info" | "index_list" | "index_xinfo" | "integrity_check" |
+      "journal_mode" | "max_page_count" | "optimize" | "page_count" | "quick_check" | "stats" |
+      "synchronous" | "table_info" | "table_list" | "table_xinfo" | "wal_checkpoint" => true
+      _ => false
+    }
+    _ => true
   }
 }
 
@@ -833,6 +849,12 @@ fn Db::run_statement(
   if stmt is CreateIndex(ci) && has_temp_keyword_before_index(ci.raw_sql) {
     return Err(sqlite_error(SQLITE_ERROR, "near \"INDEX\": syntax error"))
   }
+  if !self.schema_used {
+    if activity is None && stmt is Pragma(name, _) && sqlite_sql::ascii_eq_ignore_case(name, "incremental_vacuum") {
+      self.prepare_incremental_vacuum_exec()?
+    }
+    self.schema_used = statement_uses_schema(stmt)
+  }
   if conditional_schema_edit(stmt) is Some((name, kind, creates)) {
     let no_op = match self.file {
       Some(file) => self.with_file_view(file, false, false, false, fn() {
@@ -865,6 +887,7 @@ fn Db::run_statement(
   if stmt is Vacuum(target, into) {
     if into is None && target is Some(name) && sqlite_sql::ascii_eq_ignore_case(name, "temp") {
       if step_counter is Some(sc) { sc.steps = sc.steps + 1L }
+      if self.progress_interrupted(1L) { return Err(sqlite_error(SQLITE_INTERRUPT, "interrupted")) }
       return Ok(sqlite_sql::ExecResult::empty(self.catalog.changed, self.catalog.last_rowid))
     }
     if self.active_stmts > 0 || self.active_readers > 0 || self.active_returning_stmts > 0 {
@@ -1240,10 +1263,52 @@ fn Db::auto_vacuum_needs_header_write(self : Db, arg : sqlite_sql::PragmaArg) ->
   }
 }
 
-fn Db::step_one_incremental_vacuum(self : Db, activity : StatementActivity) -> Result[Bool, SqliteError] {
+fn incremental_vacuum_limit(arg : Option[sqlite_sql::PragmaArg]) -> Int64 {
+  if pragma_argument(arg) is Some(expr) && pragma_int_arg(expr) is Some(n) && n > 0L && n <= 2147483647L { n }
+  else { 0L }
+}
+
+fn Db::progress_interrupted(self : Db, ops : Int64) -> Bool {
+  self.progress_n_ops > 0 && ops % self.progress_n_ops.to_int64() == 0L &&
+  self.progress_handler is Some(callback) && callback()
+}
+
+fn Db::prepare_incremental_vacuum_exec(self : Db) -> Result[Unit, SqliteError] {
+  guard self.file is Some(file) && self.progress_handler is Some(callback) && self.progress_n_ops > 0 else { return Ok(()) }
+  // SQLite's first schema-dependent prepare runs a read-only sqlite_schema
+  // scan. Pion has loaded the schema at open, so account for that scan here,
+  // before taking a writer reservation or starting the pragma's write VM.
+  self.with_file_view(file, false, false, false, fn() {
+    if self.catalog.pager().page_count() == 0U { return Ok(()) }
+    let rows = self.catalog.objects.entries.length().to_int64() + self.catalog.disk_virtual_tables.length().to_int64()
+    // The SQLite schema SELECT has seven fixed instructions and seven per row.
+    let budget = self.progress_n_ops.to_int64()
+    let mut calls = (7L + 7L * rows) / budget
+    while calls > 0L {
+      if callback() { return Err(sqlite_error(SQLITE_INTERRUPT, "interrupted")) }
+      calls = calls - 1L
+    }
+    Ok(())
+  })
+}
+
+fn Db::check_incremental_vacuum_progress(self : Db, ops : Int64) -> Result[Unit, SqliteError] {
+  if !self.progress_interrupted(ops) { return Ok(()) }
+  // Like an interrupted write VM, abort the entire write transaction.
+  if self.catalog.in_transaction() || self.catalog.txn is Some(_) {
+    let _ = self.catalog.finish_txn(false)
+    self.read_tx = false
+    self.write_tx_reserved = false
+  }
+  Err(sqlite_error(SQLITE_INTERRUPT, "interrupted"))
+}
+
+fn Db::step_one_incremental_vacuum(self : Db, activity : StatementActivity, ops : Int64) -> Result[Bool, SqliteError] {
   self.require_open()?
   if self.is_readonly() { return Err(readonly_error()) }
   let run_step = fn() -> Result[Bool, SqliteError] {
+    self.schema_used = true
+    self.check_incremental_vacuum_progress(ops)?
     let av = self.catalog.get_auto_vacuum()
     let fl = self.catalog.header_value(36)
     if (av != 1L && av != 2L) || fl <= 0L { return Ok(false) }
@@ -1262,6 +1327,31 @@ fn Db::step_one_incremental_vacuum(self : Db, activity : StatementActivity) -> R
     Some(file) => self.with_file_view(file, true, false, true, run_step)
     None => run_step()
   }
+}
+
+fn Db::incremental_vacuum_pages(self : Db, txn : sqlite_storage::WriteTxn, limit : Int64) -> Result[Unit, SqliteError] {
+  if self.progress_handler is None {
+    let _ = sql_result(storage_result(txn.incremental_vacuum(limit)))?
+    return Ok(())
+  }
+  // Keep all pages reclaimed by this statement in one edit, including when
+  // a later page relocation fails inside an explicit transaction.
+  let mark = txn.savepoint()
+  let mut moved = 0L
+  while limit <= 0L || moved < limit {
+    // An interrupt rolls back the transaction, including the savepoint.
+    self.check_incremental_vacuum_progress(moved + 1L)?
+    match sql_result(storage_result(txn.incremental_vacuum(1L))) {
+      Ok(0L) => break
+      Ok(_) => moved = moved + 1L
+      Err(error) => {
+        let _ = txn.rollback_to(mark)
+        let _ = txn.release(mark)
+        return Err(error)
+      }
+    }
+  }
+  sql_result(storage_result(txn.release(mark)))
 }
 
 fn Db::storage_pragma(self : Db, name : String, arg : Option[sqlite_sql::PragmaArg]) -> Option[Result[sqlite_sql::ExecResult, SqliteError]] {
@@ -1357,19 +1447,14 @@ fn Db::storage_pragma(self : Db, name : String, arg : Option[sqlite_sql::PragmaA
       let av = self.catalog.get_auto_vacuum()
       let fl = self.catalog.header_value(36)
       if (av == 1L || av == 2L) && fl > 0L {
-        let max_pages = match expr {
-          Some(value) => match pragma_int_arg(value) {
-            Some(n) if n > 0L => n
-            _ => 0L
-          }
-          None => 0L
-        }
         let txn = match sql_result(self.catalog.ensure_txn()) {
           Ok(t) => t
           Err(err) => return Some(Err(err))
         }
-        if sql_result(storage_result(txn.incremental_vacuum(max_pages))) is Err(err) {
-          if !self.catalog.in_transaction() && self.active_returning_stmts == 0 { let _ = self.catalog.finish_txn(false) }
+        if self.incremental_vacuum_pages(txn, incremental_vacuum_limit(arg)) is Err(err) {
+          if self.catalog.txn is Some(_) && !self.catalog.in_transaction() && self.active_returning_stmts == 0 {
+            let _ = self.catalog.finish_txn(false)
+          }
           return Some(Err(err))
         }
         if !self.catalog.in_transaction() && self.active_returning_stmts == 0 {
@@ -1377,6 +1462,8 @@ fn Db::storage_pragma(self : Db, name : String, arg : Option[sqlite_sql::PragmaA
             return Some(Err(err))
           }
         }
+      } else if self.check_incremental_vacuum_progress(1L) is Err(err) {
+        return Some(Err(err))
       }
       Some(self.pragma_result([], []))
     }
