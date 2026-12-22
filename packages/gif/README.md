@@ -51,6 +51,10 @@ fn play(data : ImmBytes, show : (Bytes, Int) -> Unit) -> Result[Unit, String] {
 - **Seeking.** `decode_frame_into(k, rgba)` composites every frame between the current one and `k`,
   because GIF frames build on each other. Moving backward starts over from frame 0 and costs `k + 1`
   frame decodes. Pixels always equal those from `decode`.
+- **Snapshots.** `GifFrameDecoder::with_snapshot_budget(index, max_bytes)` keeps copies of the canvas
+  while it advances and resumes seeking at the nearest one, which suits players that scrub backward.
+  The copies are spread evenly over the animation and never exceed `max_bytes` in total. The budget
+  does not cover the one or two working canvases. `new` keeps no snapshots.
 - **Damaged files.** `decode` rejects them as a whole. `scan_frames` lists the complete frames before
   the damage and reports the cause in `index.damage`, so check that field when a partial animation
   is not acceptable. A frame with corrupt pixel data has an intact container and surfaces as
