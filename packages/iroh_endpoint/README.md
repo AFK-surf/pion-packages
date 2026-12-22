@@ -159,6 +159,25 @@ path, and on a multipath connection custom paths run next to relay and direct pa
 to a direct UDP path once NAT traversal finds one and back to the custom transport when it dies.
 Datagrams from unregistered transports or with oversized addresses are counted as invalid.
 
+### Transfer settings (0.3.9)
+
+These `EndpointConfig` fields apply to dialed and accepted connections alike. The
+defaults keep the behaviour of 0.3.8. Requires `quic` 0.3.16.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `initial_cwnd` | `0`: RFC 9002, about ten packets | starting congestion window of every path, in bytes |
+| `send_buffer_limit` | `0`: 256 KiB | unacknowledged stream bytes a connection may buffer, 1100..=67108864; it bounds throughput to that many bytes per round trip |
+| `mtu_discovery_limit` | `0`: off, 1200-byte packets | largest UDP payload path MTU discovery tries, 1200..=1500 |
+| `defer_receive_credit` | `false` | the peer may send more only as the application releases what it read |
+
+With `defer_receive_credit`, call `release_stream_credit(handle, stream, count)` for
+every delivered byte once the application is done with it, also for bytes it
+discards, then `flush`. A reader that stops then holds at most the receive
+windows of `transport`, and the sender blocks. `set_send_buffer_limit` changes the
+limit of one connection. `reset_stream` and `stop_sending` abandon one direction of
+a stream; the other side gets `Event::StreamReset` or `Event::StopSending`.
+
 ## Circuit mesh router
 
 `CircuitRouter` is a sans-IO source-routed mesh over authenticated neighbor links: a bounded
@@ -188,19 +207,9 @@ never a panic. No top-level state is mutable: every value is `Send` (`thread_smo
 
 ## Multipath batch handling (0.3.7)
 
-Requires `quic` 0.3.14 or later. Stable data batches skip primary path
-queries. Status changes, validation, abandonment and time-dependent
-failover still trigger path checks. Pending path opens and scheduled
-NAT traversal keep their previous deadlines.
+Stable data batches skip primary path queries. Status changes, validation,
+abandonment and time-dependent failover still trigger path checks.
 See the [batch and immediate driver results](BENCHMARKS.md#iroh_endpoint-v037).
-
-## QUIC output reuse (0.3.6)
-
-This release requires `quic` 0.3.13 or later. Batched receives, flushes and
-timer polls reuse QUIC output storage. A nested call gets separate storage
-while the outer events are being handled. The same path selection, queue
-limits and drop counters apply. Existing host APIs are unchanged.
-See the [batch and immediate driver measurements](BENCHMARKS.md#iroh_endpoint-v036).
 
 ## Batched UDP and output (0.3.5)
 
@@ -230,7 +239,7 @@ and now gives that buffer to QUIC for in-place decryption. Custom transports kee
 
 ## Tests
 
-113 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
+119 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
 
 - `key_test.pion`: public keys, X25519 scalars, Montgomery forms and signatures of three seeds
   produced by `ed25519-dalek` 2.2; the `iroh::tls::name` snapshot and round trip; refused names,
@@ -264,6 +273,8 @@ and now gives that buffer to QUIC for in-place decryption. Custom transports kee
   transport; custom transport limits and encoding (a custom remote never parses as an IP address,
   a 9-byte address never leaves as UDP, empty addresses are refused); the timer settings and their bounds; a peer without
   multipath (Disco migration); a short path idle timeout.
+- `transfer_test.pion`: the transfer settings and their bounds on both sides, a stopped reader in
+  each direction (blocked at the window, resumed by released credit), stream resets and stops.
 - `security_test.pion`: forged and invalid Disco senders, unknown-sender caps and rate limits
   (also for a sender that already has state from its own pings: no pong per flooded ping),
   addresses shared by two sources and repeated addresses against the per-peer cap,
@@ -282,20 +293,8 @@ not a browser end-to-end test.
 `thread_smoke` shares ids, certificates and route frames with 8 threads that each run their own
 sessions and must reproduce the main thread's transcripts.
 
-## Migrating to 0.3.2
-
-No API change. Built on `quic` 0.3.4. The circuit router keeps the bootstrap circuit id from
-creation, memoizes circuit ids and accepted paths (at most 256 each; accepted paths are forgotten
-whenever the directory changes), checks a path with one role lookup per hop and writes its map keys in place instead of boxing
-tuple keys on its packet paths: `mesh` time −36.1 %, 19 % fewer heap objects. The endpoint looks up
-connections without boxed tuples or `Option[UInt64]` per packet (`endpoint`: 21 % fewer heap
-objects). See [`BENCHMARKS.md`](../../BENCHMARKS.md#quic-v034--iroh_endpoint-v032).
-
-## Migrating to 0.3.1
-
-No API change. Built on `quic` 0.3.3 (ACKs visit only the packets they can acknowledge; fewer
-heap objects per packet); an endpoint event no longer goes through a one-element array, and a
-received QUIC packet's connection ID is looked up without an `Option` per packet.
+The [0.3.8 README](https://github.com/AFK-surf/pion-packages/blob/fda4fa7441b0b7949fc4cb8fd784f6617b744865/packages/iroh_endpoint/README.md#quic-output-reuse-036)
+also has the notes on 0.3.1, 0.3.2, 0.3.6 and 0.3.8, none with an API change.
 
 ## Migrating to 0.3.0
 
@@ -363,10 +362,3 @@ and [recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2c
 - The relay connection itself (HTTP upgrade, WebSocket, `RelayClient`) is the host's: the endpoint
   consumes `iroh_relay::ClientEvent`s and asks for sends.
 - STUN is a client for reflexive addresses; the endpoint answers no STUN requests.
-
-## Certificate serials (0.3.8)
-
-Certificate generation uses `crypto_accel::sha256` for the deterministic serial
-number, with the same input bytes and portable fallback. The
-[transfer benchmarks](../../BENCHMARKS.md#ml-kem-768-and-endpoint-benchmarks-crypto_accel-0116-quic-0315-iroh_endpoint-038)
-cover both single-path and multipath connections.

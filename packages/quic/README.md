@@ -51,7 +51,8 @@ datagrams to its connections.
   `write_stream_slice(id, data, start, length, fin)` does the same for
   `data[start, start + length)` and copies only the accepted bytes.
   Receiving `StreamData` releases receive credit as the bytes are handed to the
-  application, unless `defer_receive_credit` was called before `start`: then the
+  application, unless `defer_receive_credit` was called before the first datagram
+  arrived (accepted connections: `EndpointConfig.defer_receive_credit`): then the
   stream and connection windows reopen only as `release_stream_credit` returns
   delivered bytes, so a slow reader bounds what the peer may send (release every
   delivered byte, also those discarded after a reset). Set nonzero initial receive windows and stream counts in the
@@ -261,10 +262,9 @@ path-bound address reports, NAT traversal round limits and more than 64 path IDs
 changes) and which restart it (a new IP, a new CID on path 0 or on a multipath path, a new local
 address, opaque remotes of other lengths), consecutive rebindings that fall back, a spoofed port
 on the client's IP, and a DATAGRAM echo on a 200 µs virtual-clock loopback that rebinds halfway
-without stalling. 216 tests in all.
+without stalling. `transfer_limits_test.pion` checks the transfer limits. 225 tests in all.
 
-Three independent QUIC implementations serve as interoperability peers over real
-localhost UDP on Linux, with `pionc` on PATH:
+Interoperability peers over real localhost UDP on Linux, with `pionc` on PATH:
 
 - `sh packages/quic/interop/noq/run.sh` (needs `cargo`) runs both directions against Rust
   noq 1.7: the Pion client against a noq echo server (1 MiB stream echo, eight DATAGRAM echoes,
@@ -273,12 +273,10 @@ localhost UDP on Linux, with `pionc` on PATH:
   a NAT rebinding of the client's socket, `MIGRATED` + `VALIDATED` on the server, then another
   256 KiB echo), also with mandatory Retry. `--scenario pion-client|pion-server|retry` runs one.
 - `sh packages/quic/interop/run.sh` runs against quic-go v0.54.1, built with the Go
-  1.24.4 toolchain (selected through `GOTOOLCHAIN`). It also compares exporter
-  output byte for byte with `ConnectionState().TLS.ExportKeyingMaterial`
+  1.24.4 toolchain (selected through `GOTOOLCHAIN`), and compares exporter output
   for absent, empty and nonempty contexts at lengths 0, 32 and 64 bytes.
 - `sh packages/quic/interop/run_aioquic.sh` (Python 3.10+) runs against aioquic
-  1.9.2. Set `PYTHON` to an interpreter that already has `aioquic` installed to
-  skip the temporary virtual environment.
+  1.9.2, in a temporary virtual environment unless `PYTHON` already has it.
 
 The quic-go and aioquic harnesses drive the same Pion client and check X25519 and X25519MLKEM768 with
 ALPN, concurrent byte-exact echoes of 1 MiB per stream, flow control,
@@ -299,9 +297,6 @@ path for the flat event array. It stays true while selection depends on
 time after repeated PTOs. Process server `endpoint` events independently.
 `clear()` resets the flag. Use `OutputBatch::new()` to initialize a batch.
 
-A first short header can reuse the destination CID matched during routing.
-Held and coalesced packets still check the wire bytes. A standalone 1-RTT
-packet goes straight to the output queue.
 See the [transport measurements](BENCHMARKS.md#quic-v0314).
 
 ## Changes in 0.3.13
@@ -337,22 +332,26 @@ It validates the new port with PATH_CHALLENGE under the 3× amplification limit.
 Failed validation returns to the last validated path and restarts congestion
 control. A new destination CID restarts congestion control on that path.
 
-See the [package benchmark report](BENCHMARKS.md) and the
+See the [package benchmark report](BENCHMARKS.md), the
+[notes on 0.3.15 and earlier](https://github.com/AFK-surf/pion-packages/blob/fda4fa7441b0b7949fc4cb8fd784f6617b744865/packages/quic/README.md#migrating-to-032) and the
 [prior transport notes](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/quic/README.md#changes-in-0312)
 for historical results and profiling details.
 
-## Migrating to 0.3.2
+## Transfer limits (0.3.16)
 
-`QuicEvent` has the new variant `Path(PathEvent)` (only produced with `TransportExtensions`):
-exhaustive matches on `QuicEvent` need an arm for it. `EndpointConfig` has the new field
-`extensions`; literals built with `..EndpointConfig::new(..)` are unchanged. `QuicClient::new`,
-`with_congestion_control`, `with_bbr`, `QuicServer::new` and `with_bbr` take an optional last
-argument `extensions`.
+One round trip carries at most the smaller of the congestion window, the send
+buffer and the peer's receive windows. Defaults are unchanged; `EndpointConfig`
+sets accepted connections, the methods a dialed one before `start`.
 
-## Endpoint key derivation (0.3.15)
+| `EndpointConfig` | Method | Default |
+| --- | --- | --- |
+| `initial_cwnd` | `set_initial_cwnd(bytes)` | `0`: RFC 9002, about ten packets |
+| `send_buffer_limit` | `set_send_buffer_limit(bytes)` | `0`: 256 KiB, BBR 2 MiB |
+| `defer_receive_credit` | `defer_receive_credit()` | off |
 
-Server endpoints use the TLS 1.3 HKDF-SHA256 implementation for the address
-token, stateless reset and routing keys. Address tokens use the AES-128-GCM
-backend selected by `crypto_accel`. The labels and token format are unchanged.
-The [handshake benchmark](../../BENCHMARKS.md#ml-kem-768-and-endpoint-benchmarks-crypto_accel-0116-quic-0315-iroh_endpoint-038)
-reuses the endpoint across all connections.
+The starting window (at least two datagrams; also
+`Cubic::with_initial_window` and `Bbr::with_initial_window`) applies to every
+migrated or additional path. It is sent before any feedback, so raise it only
+where the network can carry it. Fixed: accepted
+connections honour deferred credit, and with MTU discovery each additional path
+searches from 1200 bytes.

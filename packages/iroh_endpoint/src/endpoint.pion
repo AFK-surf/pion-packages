@@ -58,6 +58,16 @@ pub struct EndpointConfig {
   /// Speak Disco (path discovery between endpoints of this package and Tailscale-era iroh).
   /// Off, the endpoint behaves like iroh 1.x: NAT traversal happens inside multipath QUIC.
   pub disco : Bool
+  /// Starting congestion window of every path in bytes (0: the RFC 9002 default, about ten packets).
+  pub initial_cwnd : Int64
+  /// Unacknowledged stream bytes a connection may buffer (0: the 256 KiB of `quic`; else
+  /// 1100..=67108864). It bounds throughput to this many bytes per round trip.
+  pub send_buffer_limit : Int
+  /// Path MTU discovery up to this UDP payload size (0: off, 1200-byte packets; else 1200..=1500).
+  pub mtu_discovery_limit : Int
+  /// Let the peer send more only as `release_stream_credit` returns delivered bytes, so a slow
+  /// reader holds at most the receive windows of `transport`. Every delivered byte must be released.
+  pub defer_receive_credit : Bool
 }
 
 ///| Defaults: post-quantum key exchange, iroh-like transport parameters
@@ -83,6 +93,10 @@ pub fn EndpointConfig::new(secret : SecretKey, alpns : Array[String]) -> Endpoin
     connection_idle_timeout_ms: 30000L,
     holepunch_interval_ms: 5000L,
     disco: true,
+    initial_cwnd: 0L,
+    send_buffer_limit: 0,
+    mtu_discovery_limit: 0,
+    defer_receive_credit: false,
   }
 }
 
@@ -100,6 +114,28 @@ pub fn EndpointConfig::extensions(self : EndpointConfig) -> quic::TransportExten
 ///| The transport parameters of `config` with its connection idle timeout.
 fn EndpointConfig::transport_params(self : EndpointConfig) -> quic::TransportParams {
   quic::TransportParams::{ ..self.transport, max_idle_timeout: self.connection_idle_timeout_ms.to_uint64() }
+}
+
+fn EndpointConfig::check_transfer(self : EndpointConfig) -> Result[Unit, EndpointError] {
+  if self.initial_cwnd < 0L {
+    return Err(EndpointError::InvalidConfig("initial_cwnd"))
+  }
+  if self.send_buffer_limit != 0 && !quic::valid_send_buffer_limit(self.send_buffer_limit) {
+    return Err(EndpointError::InvalidConfig("send_buffer_limit"))
+  }
+  if self.mtu_discovery_limit != 0 && (self.mtu_discovery_limit < 1200 || self.mtu_discovery_limit > 1500) {
+    return Err(EndpointError::InvalidConfig("mtu_discovery_limit"))
+  }
+  Ok(())
+}
+
+///| Gives a dialed connection what `quic::EndpointConfig` gives an accepted one.
+fn EndpointConfig::tune_client(self : EndpointConfig, client : quic::QuicClient) -> Result[Unit, quic::QuicClientError] {
+  if self.initial_cwnd > 0L { client.set_initial_cwnd(self.initial_cwnd)? }
+  if self.send_buffer_limit > 0 { client.set_send_buffer_limit(self.send_buffer_limit)? }
+  if self.mtu_discovery_limit > 0 { client.enable_mtu_discovery(self.mtu_discovery_limit)? }
+  if self.defer_receive_credit { client.defer_receive_credit() }
+  Ok(())
 }
 
 fn EndpointConfig::check_timeouts(self : EndpointConfig) -> Result[Unit, EndpointError] {
@@ -281,6 +317,7 @@ pub fn IrohEndpoint::new(config : EndpointConfig, entropy : dyn quic::EntropySou
     return Err(EndpointError::InvalidConfig("limits"))
   }
   config.check_timeouts()?
+  config.check_transfer()?
   let cert = self_signed_certificate(config.secret)?
   let groups = if config.post_quantum { [tls13::group_x25519_mlkem768, tls13::group_x25519] } else { [tls13::group_x25519] }
   let cred = tls13::ServerCredential::{ chain: [cert], key: tls13::ServerKey::Ed25519(config.secret.seed()), names: [] }
@@ -300,6 +337,10 @@ pub fn IrohEndpoint::new(config : EndpointConfig, entropy : dyn quic::EntropySou
     cid_length: cid_len,
     max_connections: l.max_connections,
     extensions: config.extensions(),
+    initial_cwnd: config.initial_cwnd,
+    send_buffer_limit: config.send_buffer_limit,
+    mtu_discovery_limit: config.mtu_discovery_limit,
+    defer_receive_credit: config.defer_receive_credit,
   }
   let server = match quic::QuicEndpoint::new(ecfg, entropy) {
     Ok(s) => s
@@ -1249,6 +1290,7 @@ pub fn IrohEndpoint::connect(self : IrohEndpoint, now_us : Int64, addr : Endpoin
     Ok(c) => c
     Err(_) => return Err(EndpointError::Quic("client configuration"))
   }
+  if self.config.tune_client(client) is Err(e) { return Err(quic_err(e)) }
   let key = get_u64(scid, 0)
   let c = Conn::{
     handle: handle, client: Some(client), server: 0UL, expected: Some(addr.id.compact()), peer: None, alpn: alpn, connected: false, group: 0, identity: IdentityMode::X509SelfSigned, initial: initial,
@@ -1541,6 +1583,57 @@ pub fn IrohEndpoint::write_stream_slice(self : IrohEndpoint, handle : UInt64, st
   }
   match e.write_stream_slice(stream, data, start, length, fin) {
     Ok(n) => Ok(n)
+    Err(x) => Err(quic_err(x))
+  }
+}
+
+///| Returns `count` delivered bytes of a stream to the peer's send windows, with
+///| `EndpointConfig.defer_receive_credit`. A release past what was delivered stops there, and one for a
+///| stream already finished and released does nothing. `flush` sends the new limits.
+pub fn IrohEndpoint::release_stream_credit(self : IrohEndpoint, handle : UInt64, stream : UInt64, count : Int) -> Result[Unit, EndpointError] {
+  let e = match self.engine_of(handle) {
+    Some(e) => e
+    None => return Err(EndpointError::UnknownConnection)
+  }
+  if count < 0 { return Err(quic_err(quic::QuicClientError::InvalidConfig)) }
+  if !self.config.defer_receive_credit { return Err(quic_err(quic::QuicClientError::InvalidState)) }
+  e.release_stream_credit(stream, count)
+  Ok(())
+}
+
+///| Changes how many unacknowledged stream bytes a connection may buffer (1100..=67108864).
+pub fn IrohEndpoint::set_send_buffer_limit(self : IrohEndpoint, handle : UInt64, bytes : Int) -> Result[Unit, EndpointError] {
+  let e = match self.engine_of(handle) {
+    Some(e) => e
+    None => return Err(EndpointError::UnknownConnection)
+  }
+  match e.set_send_buffer_limit(bytes) {
+    Ok(_) => Ok(())
+    Err(x) => Err(quic_err(x))
+  }
+}
+
+///| Abandons the sending side of a stream (RESET_STREAM); the peer gets `Event::StreamReset`.
+pub fn IrohEndpoint::reset_stream(self : IrohEndpoint, handle : UInt64, stream : UInt64, code : UInt64) -> Result[Unit, EndpointError] {
+  let e = match self.engine_of(handle) {
+    Some(e) => e
+    None => return Err(EndpointError::UnknownConnection)
+  }
+  match e.reset_stream(stream, code) {
+    Ok(_) => Ok(())
+    Err(x) => Err(quic_err(x))
+  }
+}
+
+///| Asks the peer to stop sending on a stream (STOP_SENDING); it gets `Event::StopSending` and its sending
+///| side is reset.
+pub fn IrohEndpoint::stop_sending(self : IrohEndpoint, handle : UInt64, stream : UInt64, code : UInt64) -> Result[Unit, EndpointError] {
+  let e = match self.engine_of(handle) {
+    Some(e) => e
+    None => return Err(EndpointError::UnknownConnection)
+  }
+  match e.stop_sending(stream, code) {
+    Ok(_) => Ok(())
     Err(x) => Err(quic_err(x))
   }
 }
