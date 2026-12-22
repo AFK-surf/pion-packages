@@ -1,0 +1,313 @@
+///| Static column-slot pre-binding for expressions, ORDER BY keys, UPDATE targets, and RETURNING projections.
+///| Eliminates per-row `resolve_column_index` and case-insensitive column name scans in hot loops
+///| while preserving SQLite subquery isolation, outer-scope resolution, rowid aliases, and error semantics.
+
+import "sqlite_verify_core"
+
+///| Rewrites column references resolvable in `cols` into O(1) `BoundColumn(idx)` lookups.
+///| Leaves rowid aliases, correlated outer columns, ambiguous columns, and subqueries untouched.
+pub fn bind_expr_columns(expr : Expr, cols : Array[BoundCol]) -> Expr {
+  if cols.length() == 0 {
+    return expr
+  }
+  match expr {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_)
+    | Param(_) | BoundColumn(_) | ColumnSlot(_, _, _) | MatchRowids(_, _, _)
+    | RaiseExpr(_, _) | Subquery(_) | Exists(_, _) => expr
+    Column(tbl, name) => {
+      if is_synthetic_extreme_col(tbl, name) {
+        return expr
+      }
+      match resolve_column_index(cols, tbl, name) {
+        Ok(Some(idx)) => BoundColumn(idx)
+        _ => expr
+      }
+    }
+    Unary(op, inner) => Unary(op, bind_expr_columns(inner, cols))
+    Binary(op, lhs, rhs) => Binary(op, bind_expr_columns(lhs, cols), bind_expr_columns(rhs, cols))
+    IsNull(inner, neg) => IsNull(bind_expr_columns(inner, cols), neg)
+    IsBool(inner, want, neg) => IsBool(bind_expr_columns(inner, cols), want, neg)
+    Between(val_e, low_e, high_e, neg) =>
+    Between(
+      bind_expr_columns(val_e, cols),
+      bind_expr_columns(low_e, cols),
+      bind_expr_columns(high_e, cols),
+      neg,
+    )
+    InList(lhs, items, neg) =>
+    InList(bind_expr_columns(lhs, cols), bind_expr_list(items, cols), neg)
+    // Subquery isolation: only bind outer LHS, never descend into `sub`.
+    InSubquery(lhs, sub, neg) => InSubquery(bind_expr_columns(lhs, cols), sub, neg)
+    Like(lhs, rhs, esc, neg) =>
+    Like(
+      bind_expr_columns(lhs, cols),
+      bind_expr_columns(rhs, cols),
+      bind_opt_expr(esc, cols),
+      neg,
+    )
+    Glob(lhs, rhs, neg) => Glob(bind_expr_columns(lhs, cols), bind_expr_columns(rhs, cols), neg)
+    // Preserve MATCH LHS column metadata for virtual-table (e.g. FTS5) target resolution.
+    Match(lhs, rhs, neg) => Match(lhs, bind_expr_columns(rhs, cols), neg)
+    Case(base, whens, else_e) => {
+      let bwhens : Array[(Expr, Expr)] = []
+      for pair in whens {
+        bwhens.push((bind_expr_columns(pair.0, cols), bind_expr_columns(pair.1, cols)))
+      }
+      Case(bind_opt_expr(base, cols), bwhens, bind_opt_expr(else_e, cols))
+    }
+    Cast(inner, ty) => Cast(bind_expr_columns(inner, cols), ty)
+    Collate(inner, coll) => Collate(bind_expr_columns(inner, cols), coll)
+    Call(name, dist, args, is_star) => Call(name, dist, bind_expr_list(args, cols), is_star)
+    WindowCall(name, dist, args, is_star, order_by, filter_opt, over_opt) =>
+    WindowCall(
+      name,
+      dist,
+      bind_expr_list(args, cols),
+      is_star,
+      bind_order_by_items(order_by, cols),
+      bind_opt_expr(filter_opt, cols),
+      match over_opt {
+        Some(spec) => Some(bind_window_spec(spec, cols))
+        None => None
+      },
+    )
+    RowValue(items) => RowValue(bind_expr_list(items, cols))
+  }
+}
+
+pub fn bind_expr_list(exprs : Array[Expr], cols : Array[BoundCol]) -> Array[Expr] {
+  if cols.length() == 0 || exprs.length() == 0 {
+    return exprs
+  }
+  let out : Array[Expr] = []
+  for e in exprs {
+    out.push(bind_expr_columns(e, cols))
+  }
+  out
+}
+
+pub fn bind_opt_expr(expr : Option[Expr], cols : Array[BoundCol]) -> Option[Expr] {
+  match expr {
+    Some(e) => Some(bind_expr_columns(e, cols))
+    None => None
+  }
+}
+
+fn bind_order_by_items(items : Array[OrderByItem], cols : Array[BoundCol]) -> Array[OrderByItem] {
+  if items.length() == 0 {
+    return items
+  }
+  let out : Array[OrderByItem] = []
+  for item in items {
+    out.push(OrderByItem::{ ..item, expr: bind_expr_columns(item.expr, cols) })
+  }
+  out
+}
+
+fn bind_frame_bound(bound : FrameBound, cols : Array[BoundCol]) -> FrameBound {
+  match bound {
+    Preceding(e) => Preceding(bind_expr_columns(e, cols))
+    Following(e) => Following(bind_expr_columns(e, cols))
+    _ => bound
+  }
+}
+
+fn bind_window_spec(spec : WindowSpec, cols : Array[BoundCol]) -> WindowSpec {
+  let frame = match spec.frame {
+    Some(f) =>
+    Some(WindowFrame::{
+      ..f,
+      start_bound: bind_frame_bound(f.start_bound, cols),
+      end_bound: bind_frame_bound(f.end_bound, cols),
+    })
+    None => None
+  }
+  WindowSpec::{
+    ..spec,
+    partition_by: bind_expr_list(spec.partition_by, cols),
+    order_by: bind_order_by_items(spec.order_by, cols),
+    frame,
+  }
+}
+
+pub fn is_simple_lit_or_param(expr : Expr) -> Bool {
+  match expr {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
+    _ => false
+  }
+}
+
+///| Pre-bound ORDER BY key resolved once per SELECT before the per-row projection loop.
+pub enum BoundOrderByKey {
+  OrderOrdinal(Int, sqlite_verify_core::Collation)
+  OrderOutputCol(Int, sqlite_verify_core::Collation)
+  OrderInputSlot(Int, sqlite_verify_core::Collation)
+  OrderExpr(Expr, sqlite_verify_core::Collation)
+}
+
+pub fn bind_order_by_keys(
+  order_by : Array[OrderByItem],
+  out_names : Array[String],
+  out_meta : Array[(Affinity, sqlite_verify_core::Collation)],
+  aliases : Array[(String, Expr)],
+  cols : Array[BoundCol],
+) -> Result[Array[BoundOrderByKey], SqlError] {
+  let out : Array[BoundOrderByKey] = []
+  for ob in order_by {
+    let (inner_e, explicit_coll) = match ob.expr {
+      Collate(e, cname) => (e, Some(parse_collation(cname)?))
+      _ => (ob.expr, None)
+    }
+    let mut bound : Option[BoundOrderByKey] = None
+    match inner_e {
+      IntLit(ord) => {
+        if ord >= 1L && ord <= out_names.length().to_int64() {
+          let idx = ord.to_int() - 1
+          let coll = match explicit_coll { Some(c) => c; None => out_meta[idx].1 }
+          bound = Some(OrderOrdinal(idx, coll))
+        } else {
+          return Err(Bind("ORDER BY term out of range: " + ord.to_string()))
+        }
+      }
+      Column(None, name) => {
+        let mut is_explicit_alias = false
+        for entry in aliases {
+          if ascii_eq_ignore_case(entry.0, name) {
+            is_explicit_alias = true
+            break
+          }
+        }
+        if is_explicit_alias {
+          let mut i = 0
+          while i < out_names.length() {
+            if ascii_eq_ignore_case(out_names[i], name) {
+              let coll = match explicit_coll { Some(c) => c; None => out_meta[i].1 }
+              bound = Some(OrderOutputCol(i, coll))
+              break
+            }
+            i = i + 1
+          }
+        }
+        if bound is None {
+          match resolve_column_index(cols, None, name)? {
+            Some(cidx) => {
+              let coll = match explicit_coll { Some(c) => c; None => cols[cidx].collation }
+              bound = Some(OrderInputSlot(cidx, coll))
+            }
+            None => {
+              let mut i = 0
+              while i < out_names.length() {
+                if ascii_eq_ignore_case(out_names[i], name) {
+                  let coll = match explicit_coll { Some(c) => c; None => out_meta[i].1 }
+                  bound = Some(OrderOutputCol(i, coll))
+                  break
+                }
+                i = i + 1
+              }
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+    match bound {
+      Some(k) => out.push(k)
+      None => {
+        let resolved_e = bind_expr_columns(substitute_aliases(inner_e, cols, aliases), cols)
+        let coll = match explicit_coll {
+          Some(c) => c
+          None =>
+          match expr_collation(resolved_e, cols)? {
+            Some(c) => c
+            None => sqlite_verify_core::Collation::Binary
+          }
+        }
+        out.push(OrderExpr(resolved_e, coll))
+      }
+    }
+  }
+  Ok(out)
+}
+
+pub fn eval_bound_order_by_key[C : ReadCatalog](
+  catalog : C,
+  key : BoundOrderByKey,
+  out_row : Array[Value],
+  cols : Array[BoundCol],
+  row : EvalRow,
+  grp_opt : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[(Value, sqlite_verify_core::Collation), SqlError] {
+  match key {
+    OrderOrdinal(idx, coll) | OrderOutputCol(idx, coll) => Ok((out_row[idx], coll))
+    OrderInputSlot(cidx, coll) => Ok((deferred_get_value(ctx.deferred_rows, cols, row, cidx)?, coll))
+    OrderExpr(expr, coll) => Ok((eval_expr_ctx(catalog, expr, cols, row, grp_opt, params, ctx)?, coll))
+  }
+}
+
+///| Pre-bound UPDATE SET target slot resolved once per UPDATE statement.
+pub enum BoundUpdateTarget {
+  UpdateCol(Int)
+  UpdateRowid
+  UpdateMissing(String)
+}
+
+pub fn bind_update_targets(
+  schema : TableSchema,
+  assignments : Array[(Array[String], Expr)],
+) -> (Array[Array[BoundUpdateTarget]], Array[String]) {
+  let targets : Array[Array[BoundUpdateTarget]] = []
+  let upd_col_names : Array[String] = []
+  for asgn in assignments {
+    let row_targets : Array[BoundUpdateTarget] = []
+    for ac in asgn.0 {
+      upd_col_names.push(ac)
+      match schema.find_column(ac) {
+        Some(idx) => row_targets.push(UpdateCol(idx))
+        None =>
+        if !schema.without_rowid && is_rowid_name(ac) {
+          row_targets.push(UpdateRowid)
+        } else {
+          row_targets.push(UpdateMissing(ac))
+        }
+      }
+    }
+    targets.push(row_targets)
+  }
+  (targets, upd_col_names)
+}
+
+///| Pre-bound RETURNING projection resolved once per DML statement.
+pub struct BoundReturning {
+  cols : Array[BoundCol]
+  exprs : Array[Expr]
+  has_rid : Bool
+  alias : String
+}
+
+pub fn bind_returning(
+  schema : TableSchema,
+  alias : String,
+  returning : Array[SelectItem],
+) -> Result[BoundReturning, SqlError] {
+  let cols = table_bound_cols(schema, alias)
+  let (_, raw_exprs, _) = expand_select_list(returning, cols)?
+  let exprs = bind_expr_list(raw_exprs, cols)
+  Ok(BoundReturning::{ cols, exprs, has_rid: !schema.without_rowid, alias })
+}
+
+pub fn eval_bound_returning_row[C : ReadCatalog](
+  catalog : C,
+  bound : BoundReturning,
+  row : Row,
+  params : QueryParams,
+  eval_ctx : EvalCtx,
+) -> Result[Array[Value], SqlError] {
+  let erow = EvalRow::{ values: row.values, table_rowids: [(bound.alias, bound.has_rid, row.rowid)] }
+  let out : Array[Value] = []
+  for e in bound.exprs {
+    out.push(eval_expr_ctx(catalog, e, bound.cols, erow, None, params, eval_ctx)?)
+  }
+  Ok(out)
+}
