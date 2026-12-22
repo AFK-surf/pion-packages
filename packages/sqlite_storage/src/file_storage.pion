@@ -73,6 +73,9 @@ struct InodeLock {
   // during close() before unlinking WAL sidecars.
   mut os_open_lock : Bool
   mut os_open_fd : Option[fs::File]
+  // Last external C SQLite -shm WalIndexHdr observed before stale -shm cleanup.
+  mut last_shm_hdr : Option[ShmHeader]
+  mut last_shm_gen : Int64
 }
 
 fn InodeLock::new() -> InodeLock {
@@ -81,7 +84,7 @@ fn InodeLock::new() -> InodeLock {
     os_level: 0, os_has_pending: false, os_has_reserved: false, os_shared_mode: 0,
     os_lock_fd: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
     wal_shm_users: 0, wal_shm_exclusive: false, wal_guard_fd: None,
-    os_open_lock: false, os_open_fd: None,
+    os_open_lock: false, os_open_fd: None, last_shm_hdr: None, last_shm_gen: 0L,
   }
 }
 
@@ -596,22 +599,77 @@ pub fn FileStorage::is_wal_file(self : FileStorage) -> Result[Bool, StorageError
   }
 }
 
-fn probe_external_wal_shm_dms(world : World, shm_path : String) -> Result[Bool, StorageError] {
-  let options = fs::OpenOptions::{ ..fs::open_options(), write: true, create: false }
+fn parse_shm_header(bytes : Bytes) -> Option[ShmHeader] {
+  if bytes.length() < 96 || bytes[12].to_int() == 0 { return None }
+  let mut i = 0
+  while i < 48 {
+    if bytes[i] != bytes[48 + i] { return None }
+    i = i + 1
+  }
+  Some(ShmHeader::{
+    i_change: be32(bytes, 8),
+    mx_frame: be32(bytes, 16),
+    frame_cksum: (be32(bytes, 24).to_int64() << 32) | be32(bytes, 28).to_int64(),
+    salt: (be32(bytes, 32).to_int64() << 32) | be32(bytes, 36).to_int64(),
+  })
+}
+
+fn read_shm_header_from_fd(world : World, file : fs::File) -> Option[ShmHeader] {
+  let buf = Bytes::new(96)
+  match fs::read_at(world, file, 0L, buf) {
+    Ok(n) if n >= 96 => parse_shm_header(buf)
+    _ => None
+  }
+}
+
+fn read_shm_header_path(world : World, shm_path : String) -> Option[ShmHeader] {
+  let options = fs::OpenOptions::{ ..fs::open_options(), read: true, write: false, create: false }
+  match fs::open(world, shm_path, options) {
+    Ok(file) => {
+      let hdr = read_shm_header_from_fd(world, file)
+      let _ = fs::close(world, file)
+      hdr
+    }
+    Err(_) => None
+  }
+}
+
+fn record_shm_header(inode : InodeLock, hdr : Option[ShmHeader]) -> Unit {
+  if hdr is Some(h) {
+    let same = match inode.last_shm_hdr {
+      Some(prev) => prev.matches(h)
+      None => false
+    }
+    if !same {
+      inode.last_shm_hdr = Some(h)
+      inode.last_shm_gen = inode.last_shm_gen + 1L
+    }
+  }
+}
+
+fn probe_external_wal_shm_dms(world : World, shm_path : String) -> Result[(Bool, Option[ShmHeader]), StorageError] {
+  let options = fs::OpenOptions::{ ..fs::open_options(), read: true, write: true, create: false }
   let opened = match fs::open(world, shm_path, options) {
     Ok(f) => f
     Err(error) => {
-      if ioerr::is_not_found(error) { return Ok(true) }
+      if ioerr::is_not_found(error) { return Ok((true, None)) }
       // If -shm exists but cannot be opened writable (e.g. permissions),
       // conservatively refuse entry with SQLITE_BUSY rather than bypassing DMS.
-      return Ok(false)
+      return Ok((false, None))
     }
   }
   let checked = file_io(checked_file(world, opened, shm_path))?.file
   let locked = file_io(fs::try_lock_range(world, checked, WAL_SHM_DMS_BYTE, 1L))
-  if locked is Ok(true) { let _ = fs::unlock_range(world, checked, WAL_SHM_DMS_BYTE, 1L) }
+  let hdr = if locked is Ok(true) {
+    let h = read_shm_header_from_fd(world, checked)
+    let _ = fs::unlock_range(world, checked, WAL_SHM_DMS_BYTE, 1L)
+    h
+  } else { None }
   let _ = fs::close(world, checked)
-  locked
+  match locked {
+    Ok(ok) => Ok((ok, hdr))
+    Err(err) => Err(err)
+  }
 }
 
 /// Protect WAL access across processes:
@@ -681,7 +739,8 @@ pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, Storage
       }
     }
     match probe_external_wal_shm_dms(self.world, self.shm_path) {
-      Ok(true) => {
+      Ok((true, shm_hdr)) => {
+        record_shm_header(inode, shm_hdr)
         if self.writable {
           let _ = fs::remove_file(self.world, self.shm_path)
         }
@@ -690,10 +749,15 @@ pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, Storage
         self.wal_shm_acquired = true
         result = Ok(true)
       }
-      other => {
+      Ok((false, _)) => {
         let _ = os_downgrade(self.world, lock_fd, inode, desired_os_level(inode))
         if inode.os_level == 0 { release_wal_guard_fd(self.world, inode) }
-        result = other
+        result = Ok(false)
+      }
+      Err(err) => {
+        let _ = os_downgrade(self.world, lock_fd, inode, desired_os_level(inode))
+        if inode.os_level == 0 { release_wal_guard_fd(self.world, inode) }
+        result = Err(err)
       }
     }
   })
@@ -908,6 +972,28 @@ pub fn FileStorage::has_hot_journal(self : FileStorage) -> Result[Bool, StorageE
   Ok(journal_header(self as dyn WritableStorage)? is Some(_))
 }
 
+pub val struct ShmHeader {
+  i_change : UInt
+  mx_frame : UInt
+  frame_cksum : Int64
+  salt : Int64
+}
+
+fn ShmHeader::matches(self : ShmHeader, other : ShmHeader) -> Bool {
+  self.i_change == other.i_change &&
+  self.mx_frame == other.mx_frame &&
+  self.frame_cksum == other.frame_cksum &&
+  self.salt == other.salt
+}
+
+fn shm_header_opt_matches(a : Option[ShmHeader], b : Option[ShmHeader]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => x.matches(y)
+    _ => false
+  }
+}
+
 pub val struct FileVersion {
   main_len : Int64
   main_mtime_ms : Int64
@@ -915,8 +1001,11 @@ pub val struct FileVersion {
   main_ctime_ms : Int64
   main_ctime_nsec : Int
   change_counter : UInt
+  version_valid_for : UInt
   wal_len : Int64
   wal_salt : Int64
+  shm_gen : Int64
+  shm_hdr : Option[ShmHeader]
 }
 
 pub fn FileVersion::wal_len(self : FileVersion) -> Int64 {
@@ -930,8 +1019,11 @@ pub fn FileVersion::matches(self : FileVersion, other : FileVersion) -> Bool {
   self.main_ctime_ms == other.main_ctime_ms &&
   self.main_ctime_nsec == other.main_ctime_nsec &&
   self.change_counter == other.change_counter &&
+  self.version_valid_for == other.version_valid_for &&
   self.wal_len == other.wal_len &&
-  self.wal_salt == other.wal_salt
+  self.wal_salt == other.wal_salt &&
+  self.shm_gen == other.shm_gen &&
+  shm_header_opt_matches(self.shm_hdr, other.shm_hdr)
 }
 
 /// Compare a committed snapshot while holding the same file lock used to
@@ -947,13 +1039,30 @@ pub fn FileStorage::version(self : FileStorage) -> Result[FileVersion, StorageEr
   let main_meta = file_io(fs::file_metadata(self.world, self.main.file))?
   let main_len = main_meta.size
   let reader = self as dyn Storage
-  let change_counter = if main_len >= 100L { be32(reader.read_main(24L, 4)?, 0) } else { 0U }
+  let (change_counter, version_valid_for) = if main_len >= 100L {
+    let hdr = reader.read_main(24L, 72)?
+    (be32(hdr, 0), be32(hdr, 68))
+  } else {
+    (0U, 0U)
+  }
   let wal = current_wal(self)?
   let wal_len = match wal { Some(file) => file.size; None => 0L }
   let wal_salt = if wal is Some(file) && wal_len >= 32L {
     let salt = read_file_at(self.world, file, 16L, 8)?
     (be32(salt, 0).to_int64() << 32) | be32(salt, 4).to_int64()
   } else { 0L }
+  let on_disk_shm = read_shm_header_path(self.world, self.shm_path)
+  let mut shm_gen = 0L
+  let mut shm_hdr : Option[ShmHeader] = None
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    let inode = get_or_create_inode(reg, self.inode_key)
+    record_shm_header(inode, on_disk_shm)
+    shm_gen = inode.last_shm_gen
+    shm_hdr = match on_disk_shm {
+      Some(h) => Some(h)
+      None => inode.last_shm_hdr
+    }
+  })
   Ok(FileVersion::{
     main_len,
     main_mtime_ms: main_meta.mtime_ms,
@@ -961,8 +1070,11 @@ pub fn FileStorage::version(self : FileStorage) -> Result[FileVersion, StorageEr
     main_ctime_ms: main_meta.ctime_ms,
     main_ctime_nsec: main_meta.ctime_nsec,
     change_counter,
+    version_valid_for,
     wal_len,
     wal_salt,
+    shm_gen,
+    shm_hdr,
   })
 }
 
