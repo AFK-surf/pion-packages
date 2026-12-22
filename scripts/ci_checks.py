@@ -12,6 +12,7 @@ CHECKS = [
     "python3 -B scripts/check_path_deps.py --self-test",
     "python3 -B scripts/check_path_deps.py",
     "python3 -B scripts/gen_catalog.py --check",
+    "python3 -B packages/ecma_string/tools/gen_tables.py --check",
     "python3 -B scripts/check_index_compat.py --self-test",
     "python3 -B scripts/check_index_compat.py",
     "python3 -B scripts/check_fixture_budget.py",

@@ -11866,3 +11866,29 @@ Stdout SHA-256 verified identical across all implementations and rounds:
 (`iters=20000 frame_bytes=1049 checksum=62620000`).
 
 Pure Pion runs at `0.67x` of Rust `--release` with lower peak RSS (`1.65 MiB` vs `2.09 MiB`).
+
+## `ecma_string` v0.1.0 and `strs` v0.1.2
+
+Measured on the same Linux x86-64 AMD Ryzen 7 7745HX with the CI-pinned
+Pion compiler at `062d379dab58` in Release, Node.js 24.22.1 with Unicode 17.0,
+and Go 1.24.4. The harness measures process wall time, including startup,
+input reading and output writing. The trim workload runs all three trim
+operations on each line. The UTF-8 workload computes the truncated string and
+the byte end independently for each line. Each workload uses one warmup and
+five interleaved rounds. Every stdout SHA-256 matched across implementations
+and rounds.
+
+| Workload | Runtime | Median / min / p95 (ms) | MB/s | Peak RSS (MiB) | Pion speedup |
+| --- | --- | ---: | ---: | ---: | ---: |
+| ECMAScript lowercase, 1,125,298 B | Node | 37.462 / 36.693 / 38.507 | 30.04 | 60.45 | |
+| ECMAScript lowercase, 1,125,298 B | Pion | 12.011 / 11.625 / 12.241 | 93.69 | 6.73 | 3.12× |
+| ECMAScript trim, 1,125,298 B | Node | 46.792 / 41.576 / 57.676 | 24.05 | 78.76 | |
+| ECMAScript trim, 1,125,298 B | Pion | 9.591 / 8.711 / 10.143 | 117.33 | 15.55 | 4.88× |
+| UTF-8 byte truncation, 1,051,484 B | Go | 4.285 / 3.973 / 6.989 | 245.40 | 9.61 | |
+| UTF-8 byte truncation, 1,051,484 B | Pion | 5.367 / 5.001 / 7.512 | 195.91 | 7.23 | 0.80× |
+
+Stdout digests in workload order:
+
+- `c2dd22d9a60cbe74b03d6ad8c51e3aa6cfb2446dae7d3c5e0895e90258e4b67e`
+- `1240c3a6457b7743a0243de346cbd97b0e68d8d5817cfb25ea8be5faa3d7dd4b`
+- `628c7a2c957a10bcbb26a66b48f49f2f4bb39c556d5a59bcbbe39c8a8f3b3be5`
