@@ -1,0 +1,179 @@
+///| Server side of the DTLS 1.2 ECDHE handshake (RFC 5246 §7.4, RFC 6347 §4.2).
+
+import "tls13"
+
+///|
+fn DtlsConn::server_message(self : DtlsConn, m : HandshakeMessage, out : Array[Output]) -> Result[Unit, DtlsError] {
+  match self.phase {
+    Phase::AwaitClientHello if m.msg_type == hs_client_hello => {
+      let hello = parse_client_hello(m.body)?
+      self.transcript = Buf::new(4096)
+      self.record_message(m)
+      self.on_client_hello(hello, m.seq, out)
+    }
+    Phase::AwaitClientCertificate if m.msg_type == hs_certificate => {
+      let chain = parse_certificate(m.body)?
+      if chain.length() > 0 {
+        let _ = self.accept_certificate(chain[0])?
+      } else if !(self.peer_auth is PeerAuth::InsecureAcceptAny) {
+        return Err(no_agreement("the client sent no certificate"))
+      }
+      self.record_message(m)
+      self.phase = Phase::AwaitClientKeyExchange
+      Ok(())
+    }
+    Phase::AwaitClientKeyExchange if m.msg_type == hs_client_key_exchange => {
+      let point = parse_client_key_exchange(m.body)?
+      self.record_message(m)
+      self.derive_keys(point)?
+      self.phase = if self.peer_key is Some(_) { Phase::AwaitCertificateVerify } else { Phase::AwaitFinished }
+      Ok(())
+    }
+    Phase::AwaitCertificateVerify if m.msg_type == hs_certificate_verify => {
+      let (scheme, signature) = parse_certificate_verify(m.body)?
+      match self.peer_key {
+        Some(key) => verify_signature(scheme, key, self.transcript.take(), signature)?
+        None => return Err(unexpected("CertificateVerify without a certificate"))
+      }
+      self.record_message(m)
+      self.phase = Phase::AwaitFinished
+      Ok(())
+    }
+    Phase::AwaitFinished if m.msg_type == hs_finished => {
+      self.check_finished(m)?
+      self.begin_flight(m.seq)
+      self.queue_finished()
+      self.send_flight(false, out)
+      self.complete(out)
+      Ok(())
+    }
+    _ => Err(unexpected("client handshake message out of order"))
+  }
+}
+
+///| Whether the client accepts DTLS 1.2: `supported_versions` decides when present (RFC 8446
+///| §4.2.1), otherwise the highest version it names. DTLS minor versions count downwards.
+fn offers_dtls12(h : ClientHello) -> Result[Bool, DtlsError] {
+  match find_extension(h.extensions, tls13::ext_supported_versions) {
+    Some(data) => {
+      let r = tls13::Reader::new(data)
+      let versions = read_u16_list(r.vec8()?)?
+      r.expect_end("supported_versions")?
+      Ok(has_int(versions, version_dtls12))
+    }
+    None => Ok(h.version >> 8 == 0xFE && (h.version & 0xFF) <= 0xFD)
+  }
+}
+
+///|
+fn list_extension(h : ClientHello, kind : Int) -> Result[Option[Array[Int]], DtlsError] {
+  match find_extension(h.extensions, kind) {
+    Some(data) => Ok(Some(read_code_points(data)?))
+    None => Ok(None)
+  }
+}
+
+///| Negotiate, then answer with ServerHello, Certificate, ServerKeyExchange, CertificateRequest
+///| and ServerHelloDone.
+fn DtlsConn::on_client_hello(self : DtlsConn, h : ClientHello, seq : Int, out : Array[Output]) -> Result[Unit, DtlsError] {
+  let id = self.cfg.identity
+  if !offers_dtls12(h)? {
+    return Err(DtlsError::Tls(tls13::TlsError::ProtocolVersion))
+  }
+  let mut null_compression = false
+  for i in 0..<h.compression.length() {
+    if h.compression[i].to_int() == 0 {
+      null_compression = true
+    }
+  }
+  if !null_compression {
+    return Err(illegal("null compression is not offered"))
+  }
+  if !has_int(h.suites, id.suite()) {
+    return Err(no_agreement("no common cipher suite"))
+  }
+  // Without signature_algorithms the client only takes SHA-1 (RFC 5246 §7.4.1.4.1).
+  match list_extension(h, tls13::ext_signature_algorithms)? {
+    Some(schemes) if has_int(schemes, id.scheme()) => ()
+    _ => return Err(no_agreement("no common signature scheme"))
+  }
+  let group = match list_extension(h, tls13::ext_supported_groups)? {
+    Some(groups) => if has_int(groups, tls13::group_x25519) {
+      tls13::group_x25519
+    } else if has_int(groups, tls13::group_secp256r1) {
+      tls13::group_secp256r1
+    } else {
+      return Err(no_agreement("no common group"))
+    }
+    None => tls13::group_secp256r1
+  }
+  let extensions : Array[Extension] = []
+  match find_extension(h.extensions, tls13::ext_renegotiation_info) {
+    Some(data) => {
+      if data.length() != 1 || data[0].to_int() != 0 {
+        return Err(no_agreement("renegotiation_info of a renegotiation"))
+      }
+      extensions.push(Extension::{ kind: tls13::ext_renegotiation_info, data: empty_renegotiation_info() })
+    }
+    None => if has_int(h.suites, scsv_renegotiation_info) {
+      extensions.push(Extension::{ kind: tls13::ext_renegotiation_info, data: empty_renegotiation_info() })
+    }
+  }
+  match find_extension(h.extensions, tls13::ext_extended_master_secret) {
+    Some(data) => {
+      if data.length() != 0 {
+        return Err(DtlsError::Tls(tls13::TlsError::Decode("extended_master_secret is not empty")))
+      }
+      self.ems = true
+      extensions.push(Extension::{ kind: tls13::ext_extended_master_secret, data })
+    }
+    None => if self.cfg.require_extended_master_secret {
+      return Err(no_agreement("no extended master secret"))
+    }
+  }
+  match find_extension(h.extensions, tls13::ext_ec_point_formats) {
+    Some(data) => {
+      if !has_uncompressed(data)? {
+        return Err(illegal("uncompressed points are not supported"))
+      }
+      extensions.push(Extension::{ kind: tls13::ext_ec_point_formats, data: uncompressed_points() })
+    }
+    None => ()
+  }
+  match find_extension(h.extensions, ext_use_srtp) {
+    Some(data) => {
+      let offer = parse_use_srtp(data)?
+      for p in self.cfg.srtp_profiles {
+        if has_int(offer.profiles, p.code()) {
+          self.srtp = Some(p)
+          extensions.push(Extension::{ kind: ext_use_srtp, data: encode_use_srtp([p.code()]) })
+          break
+        }
+      }
+    }
+    None => ()
+  }
+  self.peer_random = h.random
+  self.suite = id.suite()
+  self.group = group
+  self.begin_flight(seq)
+  self.queue_message(
+    hs_server_hello,
+    encode_server_hello(
+      ServerHello::{ version: version_dtls12, random: self.local_random, session_id: Bytes::new(0), suite: self.suite, compression: 0, extensions },
+    ),
+  )
+  self.queue_message(hs_certificate, encode_certificate(id.certificate))
+  let params = ecdhe_params(group, self.ephemeral_public(group)?)
+  let signature = id.sign(tls13::concat_all([self.peer_random, self.local_random, params]))?
+  self.queue_message(hs_server_key_exchange, encode_signed(params, id.scheme(), signature))
+  // ecdsa_sign(64), rsa_sign(1); any issuer.
+  let types = Bytes::new(2)
+  types[0] = (64).to_byte()
+  types[1] = (1).to_byte()
+  self.queue_message(hs_certificate_request, encode_certificate_request(CertificateRequest::{ types, schemes: accepted_schemes(), authorities: Bytes::new(0) }))
+  self.queue_message(hs_server_hello_done, Bytes::new(0))
+  self.phase = Phase::AwaitClientCertificate
+  self.send_flight(true, out)
+  Ok(())
+}

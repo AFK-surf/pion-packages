@@ -92,6 +92,17 @@ AMD Ryzen 7 7745HX, Linux x86_64，crypto 0.8.8（`c4a94afd`）对 0.8.7 内核�
 | one-shot 20 B × 1,000,000 | 270 → 170 | 1.59× | 1251 → 263 | 4.76× |
 | HMAC-SHA1 20 B × 300,000 | 130 → 89 | 1.46× | 542 → 151 | 3.59× |
 
+### DTLS 1.2
+
+AMD Ryzen 7 7745HX, Debian 13，Pion `062d379d` release 对 OpenSSL 3.5.10 和 webrtc-rs 0.17.4。客户端与服务端同进程、单核，握手为 P-256 证书双向认证加 X25519，记录为 1,163 字节明文封装后解开。预热 1 轮，交替采样 15 轮，输出逐字节一致，计时含进程启动。倍率为参考中位数 ÷ Pion 中位数。[完整指标与置信区间](packages/dtls/README.md) · [数据](docs/data/dtls_bench.json)
+
+| 负载 | 对照 | Pion (ms) | 对照 (ms) | Pion / 对照 | 倍率 | 判读 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 400 次握手 | OpenSSL | 474.9 | 172.8 | 1187 µs / 432 µs | 0.36× | 慢 |
+| 400 次握手 | webrtc-rs | 474.9 | 325.1 | 1187 µs / 813 µs | 0.68× | 慢 |
+| 250,000 条记录 | OpenSSL | 138.5 | 237.0 | 2100 MB/s / 1227 MB/s | 1.71× | 快 |
+| 250,000 条记录 | webrtc-rs | 138.5 | 791.2 | 2100 MB/s / 368 MB/s | 5.71× | 快 |
+
 ## 独立复测
 
 Intel Xeon 2.20 GHz, 12 vCPU, Linux 6.6 x86_64（1-minute load 0.5–2.0, no other workload）。包源码 `e8df8d0`，Pion 编译器 `558855c`，Rust 1.100.0, Go 1.27.3, GCC 13.3.0。预热 1 轮，交替采样 9 轮。倍率为参考中位数 ÷ Pion 中位数，保留两位小数。[复测口径与原文](https://github.com/AFK-surf/pion-packages/blob/0e40f34d99e9774099fbc039245088ba772cdb44/BENCHMARKS.md?plain=1#L33-L78)

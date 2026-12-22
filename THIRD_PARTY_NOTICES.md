@@ -564,3 +564,20 @@ granted, provided that this notice is preserved.
 
 - **Unicode data**. Lossless XZ snapshots of `UnicodeData.txt`, `SpecialCasing.txt` and `DerivedCoreProperties.txt` from the [Unicode 17.0.0 UCD](https://www.unicode.org/Public/17.0.0/ucd/) generate the lowercase and casing property tables. Copyright © 1991–2026 Unicode, Inc. [Unicode License v3 (Unicode-3.0)](LICENSES/Unicode-3.0.txt).
 - **Test vectors**. `src/test262_test.pion` adapts string inputs and results from [Test262](https://github.com/tc39/test262/tree/3bdf15a6e251c469fea90cc613486b84272785a7/test/built-ins/String/prototype). Copyright © 2009 the Sputnik authors, 2012 Ecma International, 2015–2016 André Bargull, 2016 Mathias Bynens and 2017 Valerie Young. [BSD-3-Clause](packages/ecma_string/tools/LICENSE-Test262.txt).
+
+### `pion/dtls` (Go) test vectors (`packages/dtls/`)
+
+- **Upstream**: [pion/dtls](https://github.com/pion/dtls), Copyright (c) 2026 The Pion community. MIT License. `packages/dtls` is written in the Pion language and is not related to that project.
+- **Test vectors**. `packages/dtls/vectors_test.pion` and `packages/dtls/wire_test.pion` adapt handshake message bodies, record headers, fragment buffer cases, the PRF, key schedule and Finished vectors, a fingerprint vector and an RSA signature vector with its published test key. No implementation code is copied.
+
+```text
+MIT License
+
+Copyright (c) 2026 The Pion community <https://pion.ly>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
