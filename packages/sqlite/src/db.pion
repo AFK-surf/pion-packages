@@ -60,7 +60,7 @@ pub struct CheckpointResult {
 pub enum StepResult { Row, Done }
 pub enum ColumnType { Integer, Float, Text, Blob, Null }
 
-enum FileLock { ReserveWriter, ReadMain, WriteMain, WalShm }
+enum FileLock { ReserveWriter, ReadMain, WriteMain, WalShm, OpenLiveness }
 
 // The native adapter is installed only by Db::open_with_flags. Memory and
 // OPFS code must not pull native filesystem imports into a Wasm build.
@@ -76,6 +76,8 @@ trait ConnectionFile {
   fn unlock_wal_readers(self) -> Result[Unit, sqlite_storage::StorageError]
   fn is_wal_file(self) -> Result[Bool, sqlite_storage::StorageError]
   fn unlock_wal_shm(self) -> Result[Unit, sqlite_storage::StorageError]
+  fn try_claim_last_open(self) -> Result[Bool, sqlite_storage::StorageError]
+  fn remove_wal_sidecars(self) -> Result[Unit, sqlite_storage::StorageError]
 }
 
 impl ConnectionFile for sqlite_storage::FileStorage {
@@ -87,6 +89,7 @@ impl ConnectionFile for sqlite_storage::FileStorage {
         ReadMain => self.try_lock_main(false)
         WriteMain => self.try_lock_main(true)
         WalShm => self.try_lock_wal_shm()
+        OpenLiveness => self.try_acquire_open_lock()
       }?
       if acquired || remaining_ms <= 0 { return Ok(acquired) }
       let delay = if remaining_ms < 10 { remaining_ms } else { 10 }
@@ -106,6 +109,8 @@ impl ConnectionFile for sqlite_storage::FileStorage {
   fn unlock_wal_readers(self : sqlite_storage::FileStorage) -> Result[Unit, sqlite_storage::StorageError] { sqlite_storage::FileStorage::unlock_wal_readers(self) }
   fn is_wal_file(self : sqlite_storage::FileStorage) -> Result[Bool, sqlite_storage::StorageError] { sqlite_storage::FileStorage::is_wal_file(self) }
   fn unlock_wal_shm(self : sqlite_storage::FileStorage) -> Result[Unit, sqlite_storage::StorageError] { sqlite_storage::FileStorage::unlock_wal_shm(self) }
+  fn try_claim_last_open(self : sqlite_storage::FileStorage) -> Result[Bool, sqlite_storage::StorageError] { sqlite_storage::FileStorage::try_claim_last_open(self) }
+  fn remove_wal_sidecars(self : sqlite_storage::FileStorage) -> Result[Unit, sqlite_storage::StorageError] { sqlite_storage::FileStorage::remove_wal_sidecars(self) }
 
 }
 
@@ -136,7 +141,7 @@ struct FileConnection {
 /// A single-owner connection. Finish using its statements before closing it.
 pub struct Db {
   priv catalog : StorageCatalog
-  priv mut close_file : Option[() -> Result[Unit, SqliteError]]
+  priv mut close_file : Option[(Bool) -> Result[Unit, SqliteError]]
   priv codec : Option[EncryptedStorage]
   priv file : Option[FileConnection]
   priv filename : String
@@ -210,7 +215,7 @@ fn open_file_retry(world : World, path : String, timeout_ms : Int) -> Result[sql
   }
 }
 
-fn Db::from_storage(storage : dyn sqlite_storage::WalStorage, close_file : Option[() -> Result[Unit, SqliteError]], codec : Option[EncryptedStorage], in_memory : Bool, busy_timeout_ms : Int, filename : String = "", cache_clean_pages : Bool = false) -> Result[Db, SqliteError] {
+fn Db::from_storage(storage : dyn sqlite_storage::WalStorage, close_file : Option[(Bool) -> Result[Unit, SqliteError]], codec : Option[EncryptedStorage], in_memory : Bool, busy_timeout_ms : Int, filename : String = "", cache_clean_pages : Bool = false) -> Result[Db, SqliteError] {
   let transform = match codec {
     Some(encrypted) => Some(encrypted as dyn sqlite_storage::PageCodec)
     None => None
@@ -219,7 +224,7 @@ fn Db::from_storage(storage : dyn sqlite_storage::WalStorage, close_file : Optio
     Ok(catalog) => Ok(Db::{ catalog, close_file, codec, file: None, filename, readonly: false, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, busy_timeout_ms: normalize_timeout(busy_timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, closed: false })
     Err(error) => {
       if codec is Some(encrypted) { encrypted.erase() }
-      if close_file is Some(close) { let _ = close() }
+      if close_file is Some(close) { let _ = close(false) }
       Err(error)
     }
   }
@@ -265,6 +270,7 @@ fn readonly_error() -> SqliteError { sqlite_error(SQLITE_READONLY, "attempt to w
 fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, timeout_ms : Int) -> Result[Db, SqliteError] {
   let storage = file as dyn ConnectionFile
   lock_file(storage, ReadMain, timeout_ms)?
+  lock_file(storage, OpenLiveness, timeout_ms)?
   let hot = sql_result(storage_result(storage.has_hot_journal()))?
   if hot {
     sql_result(storage_result(storage.unlock_main()))?
@@ -284,7 +290,7 @@ fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, tim
   if wal_locked { sql_result(storage_result(storage.unlock_wal_shm()))? }
   sql_result(storage_result(storage.unlock_main()))?
   Ok(Db::{
-    catalog, close_file: Some(fn() { sql_result(storage_result(file.close())) }), codec: None,
+    catalog, close_file: Some(fn(_unlink_wal) { sql_result(storage_result(file.close())) }), codec: None,
     file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, exclusive_lock: false, wal_reader: false, wal_shm: false }),
     filename: file.filename(), readonly, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, busy_timeout_ms: normalize_timeout(timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, closed: false,
   })
@@ -333,23 +339,27 @@ pub fn Db::close(self : Db) -> Result[Unit, SqliteError] {
     }
     None => Ok(())
   }
-  let checkpoint = if !catalog.failed && catalog.writer is Wal(_) {
+  let checkpoint = if !catalog.failed && !self.readonly && (catalog.writer is Wal(_) || catalog.journal_mode == "wal") {
     match self.file {
       Some(file) => self.close_file_checkpoint(file)
       None => Ok(())
     }
   } else { Ok(()) }
   catalog.close_snapshot()
+  let mut unlink_nonfile_wal = false
   let wal_status = match catalog.writer {
     Wal(wal) => {
       let checkpoint = if catalog.failed || self.file is Some(_) { Ok((false, 0, 0)) }
       else { wal.checkpoint(sqlite_storage::CheckpointMode::CheckpointTruncate, sync_mode=catalog.wal_sync_mode()) }
+      if checkpoint is Ok((false, _, _)) && self.file is None && !catalog.failed && !self.readonly {
+        unlink_nonfile_wal = true
+      }
       let close = wal.close()
       match checkpoint { Ok(_) => close; Err(error) => Err(error) }
     }
     Reader | Rollback(_) => Ok(())
   }
-  let file_status = match self.close_file { Some(close) => close(); None => Ok(()) }
+  let file_status = match self.close_file { Some(close) => close(unlink_nonfile_wal && wal_status is Ok(_)); None => Ok(()) }
   self.close_file = None
   self.progress_handler = None
   catalog.release_closed_resources()
@@ -364,18 +374,31 @@ pub fn Db::close(self : Db) -> Result[Unit, SqliteError] {
 
 // Closing a file connection may checkpoint as before, provided no other
 // connection owns the writer reservation or is reading the main file.
+// When this is the last open connection and checkpoint completes cleanly,
+// unlink -wal and -shm while holding the exclusive lock (matching SQLite 3.55.0).
 fn Db::close_file_checkpoint(self : Db, file : FileConnection) -> Result[Unit, SqliteError] {
   let storage = file.storage
   if !file.reserved && !sql_result(storage_result(storage.lock(ReserveWriter, 0)))? { return Ok(()) }
   if !sql_result(storage_result(storage.lock(WriteMain, 0)))? { return Ok(()) }
   if !file.wal_shm && !sql_result(storage_result(storage.lock(WalShm, 0)))? { return Ok(()) }
   file.wal_shm = true
-  self.refresh_file(file)?
-  sql_result(self.catalog.open_file_writer())?
   let gated = sql_result(storage_result(storage.lock_wal_readers(true)))?
-  if gated {
+  if !gated { return Ok(()) }
+  let has_wal_work = self.catalog.writer is Wal(_) || self.catalog.storage.writable().reader().wal_len() > 0L
+  if has_wal_work {
+    self.refresh_file(file)?
+    sql_result(self.catalog.open_file_writer())?
     self.catalog.wal_checkpoint_allowed = true
-    let _ = self.checkpoint_unlocked(sqlite_storage::CheckpointMode::CheckpointTruncate)?
+    let ckpt = self.checkpoint_unlocked(sqlite_storage::CheckpointMode::CheckpointTruncate)?
+    if ckpt.busy != 0 { return Ok(()) }
+  }
+  self.catalog.close_snapshot()
+  if self.catalog.writer is Wal(wal) {
+    sql_result(storage_result(wal.close()))?
+    self.catalog.writer = Reader
+  }
+  if sql_result(storage_result(storage.try_claim_last_open()))? {
+    sql_result(storage_result(storage.remove_wal_sidecars()))?
   }
   Ok(())
 }
@@ -665,12 +688,16 @@ fn Db::run(
     return Err(sqlite_error(SQLITE_LOCKED, "database table is locked"))
   }
   if stmt is Pragma(name, arg) {
-    match self.connection_pragma(sqlite_sql::ascii_lower_string(name), arg) {
+    let key = sqlite_sql::ascii_lower_string(name)
+    match self.connection_pragma(key, arg) {
       Some(result) => {
         if step_counter is Some(sc) { sc.steps = sc.steps + 1L }
         return result
       }
       None => ()
+    }
+    if key == "foreign_keys" || key == "recursive_triggers" || key == "synchronous" {
+      return self.run_unlocked(stmt, params, activity, step_counter)
     }
   }
   if self.query_only && (stmt is BeginTx(Immediate) || stmt is BeginTx(Exclusive)) {
