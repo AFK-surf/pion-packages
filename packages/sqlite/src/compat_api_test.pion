@@ -1453,3 +1453,153 @@ test "forced IN keeps index traversal order for grouping and explains volatile b
   must_db(volatile_stmt.finalize())
   must_db(db.close())
 }
+
+test "constant trigger predicates preserve composite UPDATE seeks" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE idx_t(k1 TEXT NOT NULL, k2 TEXT NOT NULL, val INT, PRIMARY KEY(k1, k2));
+    #|CREATE TABLE src(flag INT, k1 TEXT NOT NULL, k2 TEXT NOT NULL, ts INT);
+    #|CREATE TRIGGER tr AFTER INSERT ON src BEGIN
+    #|  UPDATE idx_t SET val = coalesce(new.ts, 0)
+    #|  WHERE new.flag = 0 AND k1 = new.k1 AND k2 = new.k2;
+    #|END;
+    #|WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<6000)
+    #|INSERT INTO idx_t SELECT 'a', printf('%05d', i), -1 FROM n;
+  ))
+  let calls = [0]
+  db.set_progress_handler(1000, Some(fn() {
+    calls[0] = calls[0] + 1
+    calls[0] > 500
+  }))
+  must_db(db.exec("INSERT INTO src SELECT 0, k1, k2, CASE WHEN CAST(k2 AS INT)%2=0 THEN CAST(k2 AS INT) END FROM idx_t"))
+  db.set_progress_handler(0, None)
+  guard query_int(db, "SELECT count(*) FROM idx_t WHERE val=CASE WHEN CAST(k2 AS INT)%2=0 THEN CAST(k2 AS INT) ELSE 0 END") == 6000L else {
+    panic("each trigger must update the row with the matching composite key")
+  }
+  must_db(db.exec("INSERT INTO src VALUES (1, 'a', '00001', 9), (NULL, 'a', '00002', 9)"))
+  guard query_int(db, "SELECT sum(val) FROM idx_t WHERE k2 IN ('00001','00002')") == 2L else {
+    panic("false and NULL comparisons must reject the indexed candidate")
+  }
+  must_db(db.close())
+}
+
+test "constant DML comparisons preserve IN filters and volatile evaluation" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE data(k INT NOT NULL, v INT);
+    #|CREATE INDEX data_k ON data(k);
+    #|INSERT INTO data VALUES (1,10),(2,20),(3,30),(4,40);
+  ))
+  let calls = [0]
+  must_db(db.register_scalar(TickFunc::{ calls }))
+  must_db(db.exec("UPDATE data SET v=-1 WHERE 0=0 AND tick(0)=1 AND k=2"))
+  guard calls[0] == 4 && query_int(db, "SELECT v FROM data WHERE k=2") == 20L else {
+    panic("an earlier volatile predicate must be visited for every row")
+  }
+  guard db.exec("UPDATE data SET v=-1 WHERE 0=0 AND abs(-9223372036854775808)>0 AND k=99") is Err(e) &&
+  e.message == "integer overflow" else { panic("an earlier erroring predicate must still run") }
+  // Pin the parent Pion behavior on empty tables. C SQLite may materialize the IN subquery.
+  must_db(db.exec_all("CREATE TABLE empty_data(k INT); CREATE INDEX empty_data_k ON empty_data(k);"))
+  must_db(db.exec("DELETE FROM empty_data WHERE 0=0 AND k IN (SELECT tick(0))"))
+  guard calls[0] == 4 else { panic("an empty DML scan must leave the IN subquery unevaluated") }
+  must_db(db.exec("DELETE FROM empty_data WHERE 0=0 AND k IN (SELECT abs(-9223372036854775808))"))
+  let del = must_db(db.prepare("DELETE FROM data WHERE ?1 IS NOT NULL AND k IN (1,3)"))
+  must_db(del.bind_null(1))
+  guard must_db(del.step()) is Done && query_int(db, "SELECT count(*) FROM data") == 4L else {
+    panic("NULL binding must reject all IN candidates")
+  }
+  must_db(del.reset())
+  must_db(del.bind_int64(1, 0L))
+  guard must_db(del.step()) is Done && query_int(db, "SELECT sum(k) FROM data") == 6L else {
+    panic("true binding must delete the two IN candidates")
+  }
+  must_db(del.finalize())
+  must_db(db.close())
+}
+
+test "partial expression index satisfies exact ORDER BY and bounds LIMIT work" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(grp TEXT NOT NULL, flag INT NOT NULL, mark INT NOT NULL,
+    #|  ts INT, ord INT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(grp,id));
+    #|CREATE INDEX idx_items_arch ON items(grp,flag,mark,coalesce(ts,0) DESC,ord,id)
+    #|  WHERE flag=1 AND mark=1;
+    #|INSERT INTO items VALUES ('g',1,1,5,0,'top'), ('g',1,1,NULL,0,'null'),
+    #|  ('g',1,1,0,0,'zero'), ('g',1,1,-1,0,'low'), ('g',0,1,10,0,'out');
+  ))
+  let head = "SELECT id FROM items WHERE grp=?1 AND flag=1 AND mark=1 ORDER BY "
+  let query = head + "coalesce(ts,0) DESC,ord,id LIMIT 10"
+  let fill = "WITH RECURSIVE n(i) AS (VALUES(?1) UNION ALL SELECT i+1 FROM n WHERE i<?2) " +
+  "INSERT INTO items SELECT 'g',1,1,3,i/2,printf('%04d',i) FROM n"
+  let ins = must_db(db.prepare(fill))
+  let mut first_steps = 0L
+  for interval in [(1L, 996L), (997L, 1996L)] {
+    let (first, last) = interval
+    must_db(ins.bind_int64(1, first))
+    must_db(ins.bind_int64(2, last))
+    guard must_db(ins.step()) is Done else { panic("populate equal timestamps") }
+    must_db(ins.reset())
+    let page = must_db(db.prepare(query))
+    must_db(page.bind_text(1, "g"))
+    let ids : Array[String] = []
+    while must_db(page.step()) is Row { ids.push(must_db(page.column_text(0))) }
+    guard ids == ["top","0001","0002","0003","0004","0005","0006","0007","0008","0009"] else {
+      panic("unexpected indexed order among equal timestamps")
+    }
+    let steps = page.vm_steps()
+    if first_steps == 0L { first_steps = steps }
+    guard steps > 0L && steps <= first_steps && steps < 200L else {
+      panic("LIMIT 10 must bound VM steps: " + steps.to_string())
+    }
+    must_db(page.finalize())
+  }
+  must_db(ins.finalize())
+  let eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + query)
+  guard eqp == ["SEARCH items USING INDEX idx_items_arch (grp=? AND flag=? AND mark=?)"] ||
+  eqp == ["SEARCH items USING COVERING INDEX idx_items_arch (grp=? AND flag=? AND mark=?)"] else {
+    panic("expected the expression index to supply ordering")
+  }
+  for keys in ["coalesce(ts,0) ASC,ord,id", "coalesce(ts,-1) DESC,ord,id", "coalesce(ts,0) COLLATE nocase DESC,ord,id"] {
+    let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + head + keys + " LIMIT 10")
+    guard plan[plan.length() - 1] == "USE TEMP B-TREE FOR ORDER BY" else { panic("expected a sort for " + keys) }
+  }
+  let reverse = "SELECT id FROM items AS i WHERE grp='g' AND flag=1 AND mark=1 " +
+  "ORDER BY coalesce(i.ts,0),ord DESC,id DESC LIMIT 3"
+  let reverse_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + reverse)
+  guard reverse_plan.length() == 1 else { panic("qualified expression must match the reverse index order") }
+  guard query_text(db, "SELECT group_concat(id) FROM (" + reverse + ")") == "low,zero,null" else {
+    panic("reverse expression order must preserve NULL handling and reversed ties")
+  }
+  must_db(db.close())
+}
+
+test "expression index ORDER BY respects inherited collation" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE t(g INT, ts TEXT COLLATE NOCASE, id INTEGER PRIMARY KEY);
+    #|INSERT INTO t VALUES (1,'Z',1),(1,'a',2);
+  ))
+  for expr in ["CAST(ts AS TEXT)", "+ts"] {
+    let index = "CREATE INDEX ix ON t(g,(" + expr + ")"
+    let query = "SELECT id FROM t WHERE g=1 ORDER BY (" + expr + ")"
+    must_db(db.exec(index + " DESC,id) WHERE g=1"))
+    for expected in [(" DESC,id", 1L), (" ASC,id DESC", 2L), (" COLLATE BINARY DESC,id", 2L)] {
+      let (keys, id) = expected
+      let sql = query + keys + " LIMIT 1"
+      let details = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+      guard details[details.length() - 1] == "USE TEMP B-TREE FOR ORDER BY" else {
+        panic("implicit expression index collation requires sorting: " + sql)
+      }
+      guard query_int(db, sql) == id else { panic("wrong row for " + sql) }
+    }
+    must_db(db.exec("DROP INDEX ix"))
+    must_db(db.exec(index + " COLLATE NOCASE DESC,id) WHERE g=1"))
+    let sql = query + " DESC,id LIMIT 1"
+    let details = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+    guard details.length() == 1 && query_int(db, sql) == 1L else {
+      panic("explicit matching index collation must supply the order: " + sql)
+    }
+    must_db(db.exec("DROP INDEX ix"))
+  }
+  must_db(db.close())
+}
