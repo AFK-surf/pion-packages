@@ -97,6 +97,7 @@ fn collect_and_conjuncts(expr : Expr, out : Array[Expr]) -> Unit {
 
 fn expr_refs_current_table(expr : Expr, cols : Array[BoundCol]) -> Bool {
   match expr {
+    ColumnSlot(_, _, _) => true
     Column(tbl, name) =>
     match resolve_column_index(cols, tbl, name) {
       Ok(Some(_)) => true
@@ -635,6 +636,7 @@ fn plan_index_in_access[C : ReadCatalog](
   needed_for_covering : Option[Array[Bool]] = None,
   outer_aliases : Array[String] = [],
   eqp_mode : Bool = false,
+  eqp_join_input : Bool = false,
   min_cols : Int = 0,
   group_by : Array[Expr] = [],
   require_group_by : Bool = false,
@@ -664,8 +666,9 @@ fn plan_index_in_access[C : ReadCatalog](
     // Only the same constants and parameters used by SELECT execution can
     // prove that an index column is fixed for GROUP BY.
     expr_is_simple_const_or_param(expr) ||
-    (eqp_mode && group_by.length() == 0 && expr is Column(Some(_), _) &&
-      expr_only_refs_outer_or_const(expr, cols, outer_aliases))
+    (eqp_mode && group_by.length() == 0 &&
+      ((expr is Column(Some(_), _) && expr_only_refs_outer_or_const(expr, cols, outer_aliases)) ||
+        (eqp_join_input && eqp_join_driver_expr(expr, cols, ctx))))
   }
   let mut best_ix : Option[IndexMeta] = None
   let mut best_prefix_exprs : Array[(Expr, Affinity)] = []
@@ -751,7 +754,7 @@ fn plan_index_in_access[C : ReadCatalog](
           let term = conjuncts[term_idx]
           let parsed : Option[(Option[String], String, Affinity, Option[SelectStmt])] =
           match term {
-            InList(Column(q, n), items, false) => {
+            InList(lhs, items, false) if strip_outer_collate(lhs) is Column(q, n) => {
               let mut eligible = true
               for item in items {
                 match item {
@@ -784,7 +787,16 @@ fn plan_index_in_access[C : ReadCatalog](
               let col = cols[slot]
               let aff_ok = !((static_rhs_aff.is_numeric() && !col.affinity.is_numeric()) ||
                 (static_rhs_aff is AffText && col.affinity is AffNone))
-              if aff_ok && collations_equal(ix_coll, col.collation) {
+              let coll = match term {
+                InList(lhs, _, _) => pick_comparison_collation_ctx(lhs, NullLit, cols, ctx)
+                _ => Ok(col.collation)
+              }
+              let bounded = match term {
+                InList(_, items, _) if eqp_join_input =>
+                join_probe_in_keys(catalog, items, col.affinity, ix_coll, params, ctx) is Some(_)
+                _ => true
+              }
+              if aff_ok && bounded && coll is Ok(qcoll) && collations_equal(ix_coll, qcoll) {
                 in_match = Some((term_idx, term, col, ix_coll, sub_opt))
                 desc_parts.push(col_label + "=?")
                 break
@@ -1060,6 +1072,7 @@ fn expr_only_refs_outer_or_const(
   outer_aliases : Array[String],
 ) -> Bool {
   match expr {
+    ColumnSlot(_, _, _) => false
     Column(tbl_opt, name) => {
       if resolve_column_index(cols, tbl_opt, name) is Ok(Some(_)) {
         return false
@@ -1527,17 +1540,64 @@ fn bound_outer_column_value(expr : Expr, cols : Array[BoundCol], ctx : EvalCtx) 
   None
 }
 
-fn where_rejects_null_outer_key(where_clause : Option[Expr], cols : Array[BoundCol], ctx : EvalCtx) -> Bool {
+// Check an expression before binding it without a row from the indexed table.
+fn index_probe_expr_infallible(expr : Expr, ext : CatalogExtHooks, column_ok : (Expr) -> Bool) -> Bool {
+  let safe = fn(e : Expr) { index_probe_expr_infallible(e, ext, column_ok) }
+  match expr {
+    Column(_, _) | ColumnSlot(_, _, _) => column_ok(expr)
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
+    Unary(Plus, e) | Unary(Not, e) | IsNull(e, _) | IsBool(e, _, _) | Collate(e, _) => safe(e)
+    Binary(_, a, b) => safe(a) && safe(b)
+    Case(base, branches, fallback) => {
+      if base is Some(value) && !safe(value) { return false }
+      for branch in branches { if !safe(branch.0) || !safe(branch.1) { return false } }
+      match fallback { Some(value) => safe(value); None => true }
+    }
+    Call(name, false, args, false) => {
+      match ascii_lower_string(name) {
+        "coalesce" | "ifnull" | "substr" | "substring" | "instr" => ()
+        _ => return false
+      }
+      if ext_has_scalar(ext, name, args.length()) || ext_has_aggregate(ext, name, args.length()) ||
+      (ext.call_scalar_ext is Some(_) && ext.has_scalar_ext is None) { return false }
+      for arg in args { if !safe(arg) { return false } }
+      true
+    }
+    _ => false
+  }
+}
+
+fn outer_index_probe_expr(expr : Expr, cols : Array[BoundCol], ctx : EvalCtx) -> Bool {
+  ctx.outer_scopes.length() > 0 && expr_refs_column(expr, fn(_, _) { true }) &&
+  index_probe_expr_infallible(expr, ctx.ext, fn(col) { bound_outer_column_value(col, cols, ctx) is Some(_) })
+}
+
+fn eval_outer_index_probe[C : ReadCatalog](
+  catalog : C, expr : Expr, params : QueryParams, ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  // This is speculative planning work. The row path owns interrupts.
+  let probe_ctx = ctx.with_ext(CatalogExtHooks::{ ..ctx.ext, on_vm_step: None })
+  eval_expr_ctx(catalog, expr, [], EvalRow::empty(), None, params, probe_ctx)
+}
+
+fn where_rejects_null_outer_key[C : ReadCatalog](
+  catalog : C, where_clause : Option[Expr], cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx,
+) -> Bool {
   guard ctx.outer_scopes.length() > 0 && where_clause is Some(predicate) else { return false }
   let conjuncts : Array[Expr] = []
   collect_and_conjuncts(predicate, conjuncts)
+  let eval_outer = fn(expr : Expr) {
+    let inner = strip_outer_collate(expr)
+    if inner is Column(_, _) { return bound_outer_column_value(inner, cols, ctx) is Some(Null) }
+    if !outer_index_probe_expr(expr, cols, ctx) { return false }
+    eval_outer_index_probe(catalog, expr, params, ctx) is Ok(Null)
+  }
   for conjunct in conjuncts {
-    if !expr_is_pure_infallible_join_filter(conjunct) { break }
-    if conjunct is Binary(Eq, Column(table, name), Column(other_table, other_name)) {
-      if resolve_column_index(cols, table, name) is Ok(Some(_)) &&
-      bound_outer_column_value(Column(other_table, other_name), cols, ctx) is Some(Null) { return true }
-      if resolve_column_index(cols, other_table, other_name) is Ok(Some(_)) &&
-      bound_outer_column_value(Column(table, name), cols, ctx) is Some(Null) { return true }
+    if !expr_is_pure_infallible_join_filter(conjunct) &&
+    !index_probe_expr_infallible(conjunct, ctx.ext, fn(_) { true }) { break }
+    if conjunct is Binary(Eq, lhs, rhs) {
+      if (expr_refs_current_table(lhs, cols) && eval_outer(rhs)) ||
+      (expr_refs_current_table(rhs, cols) && eval_outer(lhs)) { return true }
     }
   }
   false
@@ -2059,11 +2119,21 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
   needed_for_covering : Option[Array[Bool]] = None,
   outer_aliases : Array[String] = [],
   eqp_mode : Bool = false,
+  eqp_join_input : Bool = false,
 ) -> Option[IndexPlan] {
   let conjuncts : Array[Expr] = []
   match where_clause {
     Some(w) => collect_and_conjuncts(w, conjuncts)
     None => if forced_index is None && (order_by.length() == 0 || (!has_limit && !schema.without_rowid)) && group_by.length() == 0 { return None }
+  }
+  let is_join_bound = fn(expr : Expr) { eqp_join_input && eqp_join_driver_expr(expr, cols, ctx) }
+  let can_reference_outer = fn(expr : Expr) {
+    if eqp_mode {
+      expr_only_refs_outer_or_const(expr, cols, outer_aliases) ||
+      outer_index_probe_expr(expr, cols, ctx) || is_join_bound(expr)
+    } else {
+      !expr_refs_current_table(expr, cols)
+    }
   }
   let indexes = catalog.list_indexes(schema.name)
   if indexes.length() == 0 {
@@ -2133,11 +2203,9 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
           }
           Binary(op, lhs, rhs) if op is Eq || op is Is => {
             let rhs_e =
-            if expr_matches_index_key(lhs, ic.expr, alias, cols) &&
-            (if eqp_mode { expr_only_refs_outer_or_const(rhs, cols, outer_aliases) } else { !expr_refs_current_table(rhs, cols) }) {
+            if expr_matches_index_key(lhs, ic.expr, alias, cols) && can_reference_outer(rhs) {
               rhs
-            } else if expr_matches_index_key(rhs, ic.expr, alias, cols) &&
-            (if eqp_mode { expr_only_refs_outer_or_const(lhs, cols, outer_aliases) } else { !expr_refs_current_table(lhs, cols) }) {
+            } else if expr_matches_index_key(rhs, ic.expr, alias, cols) && can_reference_outer(lhs) {
               lhs
             } else {
               continue
@@ -2145,9 +2213,13 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
             let rhs_inner = strip_outer_collate(rhs_e)
             let simple = expr_is_simple_const_or_param(rhs_inner)
             let is_outer_col = rhs_inner is Column(_, _)
-            // Only bind literals, parameters, and outer columns for expression keys and IS.
-            // A call on the other side can change between rows.
-            if !simple && !is_outer_col && (!(key_expr is Column(_, _)) || op is Is) {
+            let compound_outer = !simple && !is_outer_col && expr_refs_column(rhs_e, fn(_, _) { true })
+            // The seek restricts inner rows before their predicates are evaluated.
+            let outer_expr = compound_outer && outer_index_probe_expr(rhs_e, cols, ctx)
+            let join_expr = compound_outer && is_join_bound(rhs_e)
+            if compound_outer {
+              if !outer_expr && !join_expr { continue }
+            } else if !simple && !is_outer_col && (!(key_expr is Column(_, _)) || op is Is) {
               continue
             }
             guard pick_comparison_collation_ctx(lhs, rhs, cols, ctx) is Ok(qcoll) else { continue }
@@ -2167,9 +2239,10 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
               found_eq = Some((Integer(0L), qcoll, cidx, false))
               break
             }
-            let outer_value = bound_outer_column_value(rhs_e, cols, ctx)
+            let outer_value = bound_outer_column_value(rhs_inner, cols, ctx)
             let bound_value = match outer_value {
               Some(value) => Ok(value)
+              None if outer_expr => eval_outer_index_probe(catalog, rhs_e, params, ctx)
               None => eval_expr_ctx(catalog, rhs_e, [], EvalRow::empty(), None, params, ctx)
             }
             if bound_value is Ok(v) {
@@ -2178,12 +2251,13 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
               } else if safe_index_seek_value(v, col_aff) is Some(sv) {
                 // A compound outer source can yield a value whose storage
                 // class differs from its declared affinity.
-                let outer_exact = if outer_value is Some(_) {
+                let outer_bound = outer_value is Some(_) || outer_expr
+                let outer_exact = if outer_bound {
                   let rhs_aff = expr_affinity_ctx(catalog, rhs_e, cols, ctx)
                   let compared = apply_comparison_affinities(Null, col_aff, v, rhs_aff).1
                   compare_values(sv, compared, qcoll) == 0
                 } else { false }
-                if outer_value is None || outer_exact {
+                if !outer_bound || outer_exact {
                   found_eq = Some((sv, qcoll, cidx, simple || outer_exact))
                   break
                 }
@@ -3090,6 +3164,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
   hint_predicates : Option[Expr] = None,
   is_left_join_right : Bool = false,
   join_on : Option[Expr] = None,
+  join_input : Bool = false,
 ) -> Result[Unit, SqlError] {
   let lj_suffix = if is_left_join_right { " LEFT-JOIN" } else { "" }
   match tref {
@@ -3156,6 +3231,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
             select_for_covering=select_for_covering,
             outer_aliases=outer_aliases,
             eqp_mode=true,
+            eqp_join_input=join_input,
           )
           if rowid_range_plan is Some(rp) {
             let sec_beats_rowid = match sec_plan {
@@ -3183,6 +3259,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
             select_for_covering=select_for_covering,
             outer_aliases=outer_aliases,
             eqp_mode=true,
+            eqp_join_input=join_input,
             group_by=group_by,
             require_group_by=(sec_plan is Some(p) && p.group_by_satisfied),
           ) {
@@ -3348,6 +3425,7 @@ fn explain_table_ref_plan[C : ReadCatalog](
         hint_predicates=r_hints,
         is_left_join_right=join_type is Left,
         join_on=on_expr,
+        join_input=true,
       )
     }
   }
