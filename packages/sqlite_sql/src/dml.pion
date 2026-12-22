@@ -3055,7 +3055,7 @@ fn validate_and_bind_upsert_clauses[C : ReadCatalog](
       DoUpdate(assigns, upd_where) => {
         for asgn in assigns {
           let (acols, aexpr) = asgn
-          validate_expr_ctx(catalog, aexpr, comb_cols, bflags, [], outer, ctx.ctes, [], ctx.ext)?
+          validate_set_assignment_ctx(catalog, acols, aexpr, comb_cols, bflags, outer, ctx.ctes, [], ctx.ext, [])?
           for ac in acols {
             if schema.find_column(ac) is None {
               return Err(Bind("no such column: " + ac))
@@ -3900,7 +3900,9 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
     match clause.action {
       DoUpdate(assigns, where_clause) => {
         let planned : Array[(Array[String], Expr)] = []
-        for assignment in assigns { planned.push((assignment.0, plan(assignment.1))) }
+        for assignment in assigns {
+          planned.push((assignment.0, plan_set_assignment_expr(catalog, assignment.0, assignment.1, outer, upsert_ctx, cache)))
+        }
         let predicate = if where_clause is Some(expr) { Some(plan(expr)) } else { None }
         actions.push(UpsertAction::DoUpdate(planned, predicate))
       }
@@ -4065,11 +4067,21 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
                     let new_vals = clone_values(target_row.values)
                     let mut new_rid = target_row.rowid
                     let upd_col_names : Array[String] = []
-                    for asgn in assigns {
-                      let (acols, aexpr) = asgn
-                      let ev = eval_expr_ctx(catalog, aexpr, comb_cols, comb_erow, None, params, upsert_eval_ctx)?
-                      for ac in acols {
+                    let live_masks = compute_live_assignment_mask(schema, assigns)
+                    let mut asi = 0
+                    while asi < assigns.length() {
+                      let (acols, aexpr) = assigns[asi]
+                      let mask = live_masks[asi]
+                      let vals_out = eval_set_assignment_values(catalog, acols, aexpr, comb_cols, comb_erow, params, upsert_eval_ctx, mask)?
+                      let mut ai = 0
+                      while ai < acols.length() {
+                        let ac = acols[ai]
                         upd_col_names.push(ac)
+                        if !mask[ai] {
+                          ai = ai + 1
+                          continue
+                        }
+                        let ev = vals_out[ai]
                         match schema.find_column(ac) {
                           Some(idx) => {
                             let coerced = coerce_column_value(schema, schema.columns[idx], ev)?
@@ -4083,7 +4095,9 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
                           }
                           None => return Err(Bind("no such column: " + ac))
                         }
+                        ai = ai + 1
                       }
+                      asi = asi + 1
                     }
                     // SQLite: DO UPDATE always enforces ABORT (never inherits outer OR REPLACE / OR IGNORE)!
                     match update_single_row(
@@ -4482,6 +4496,198 @@ fn dml_candidate_rows[C : ReadCatalog](
   Ok((catalog.scan_table(schema.name)?, false))
 }
 
+fn validate_set_assignment_ctx[C : ReadCatalog](
+  catalog : C,
+  acols : Array[String],
+  aexpr : Expr,
+  eval_cols : Array[BoundCol],
+  eval_flags : Array[(String, Bool)],
+  outer_scopes : Array[OuterMeta],
+  ctes : Array[CteTable],
+  visited_views : Array[String],
+  ext : CatalogExtHooks,
+  source_aliases : Array[(String, String)],
+) -> Result[Unit, SqlError] {
+  if acols.length() <= 1 {
+    if aexpr is Subquery(sub) {
+      let next_outer : Array[OuterMeta] = []
+      for o in outer_scopes { next_outer.push(o) }
+      next_outer.push(OuterMeta::{ cols: eval_cols, rowid_flags: eval_flags })
+      let ncols = validate_select_ncols_ctx(catalog, sub, next_outer, ctes, visited_views, ext)?
+      if ncols != 1 {
+        return Err(Bind("sub-select returns " + ncols.to_string() + " columns - expected 1"))
+      }
+      return Ok(())
+    }
+    return validate_expr_ctx(catalog, aexpr, eval_cols, eval_flags, [], outer_scopes, ctes, visited_views, ext, source_aliases)
+  }
+  match aexpr {
+    RowValue(elems) => {
+      if elems.length() != acols.length() {
+        return Err(Bind(acols.length().to_string() + " columns assigned " + elems.length().to_string() + " values"))
+      }
+      for el in elems {
+        validate_expr_ctx(catalog, el, eval_cols, eval_flags, [], outer_scopes, ctes, visited_views, ext, source_aliases)?
+      }
+      Ok(())
+    }
+    Subquery(sub) => {
+      let next_outer : Array[OuterMeta] = []
+      for o in outer_scopes { next_outer.push(o) }
+      next_outer.push(OuterMeta::{ cols: eval_cols, rowid_flags: eval_flags })
+      let ncols = validate_select_ncols_ctx(catalog, sub, next_outer, ctes, visited_views, ext)?
+      if ncols != acols.length() {
+        return Err(Bind(acols.length().to_string() + " columns assigned " + ncols.to_string() + " values"))
+      }
+      Ok(())
+    }
+    _ => Err(Bind(acols.length().to_string() + " columns assigned 1 values"))
+  }
+}
+
+fn plan_set_assignment_expr[C : ReadCatalog](
+  catalog : C,
+  _acols : Array[String],
+  aexpr : Expr,
+  outer : Array[OuterMeta],
+  ctx : EvalCtx,
+  cache : Array[Option[CachedUpdateQuery]],
+) -> Expr {
+  plan_cached_expr(catalog, aexpr, outer, ctx, cache, [])
+}
+
+fn canonical_set_col_slot(schema : TableSchema, col_name : String) -> Int {
+  match schema.find_column(col_name) {
+    Some(idx) => idx
+    None =>
+    if !schema.without_rowid && is_rowid_name(col_name) {
+      match schema.rowid_alias_col {
+        Some(pk) => pk
+        None => -1
+      }
+    } else {
+      -2
+    }
+  }
+}
+
+///| Computes which `(asgn_idx, col_pos)` entries are the final writer for their
+///| target column. Earlier overwritten assignments are skipped (matching C SQLite).
+fn compute_live_assignment_mask(
+  schema : TableSchema,
+  assignments : Array[(Array[String], Expr)],
+) -> Array[Array[Bool]] {
+  let last_asgn : Map[Int, Int] = Map::new()
+  let last_pos : Map[Int, Int] = Map::new()
+  let mut asi = 0
+  while asi < assignments.length() {
+    let acols = assignments[asi].0
+    let mut ci = 0
+    while ci < acols.length() {
+      let slot = canonical_set_col_slot(schema, acols[ci])
+      if slot != -2 {
+        last_asgn.set(slot, asi)
+        last_pos.set(slot, ci)
+      }
+      ci = ci + 1
+    }
+    asi = asi + 1
+  }
+  let masks : Array[Array[Bool]] = []
+  asi = 0
+  while asi < assignments.length() {
+    let acols = assignments[asi].0
+    let row_mask : Array[Bool] = []
+    let mut ci = 0
+    while ci < acols.length() {
+      let slot = canonical_set_col_slot(schema, acols[ci])
+      let is_live =
+      if slot == -2 {
+        true
+      } else {
+        last_asgn.get(slot) is Some(la) && la == asi && last_pos.get(slot) is Some(lp) && lp == ci
+      }
+      row_mask.push(is_live)
+      ci = ci + 1
+    }
+    masks.push(row_mask)
+    asi = asi + 1
+  }
+  masks
+}
+
+fn eval_set_assignment_values[C : ReadCatalog](
+  catalog : C,
+  acols : Array[String],
+  aexpr : Expr,
+  eval_cols : Array[BoundCol],
+  erow : EvalRow,
+  params : QueryParams,
+  eval_ctx : EvalCtx,
+  live_mask : Array[Bool],
+) -> Result[Array[Value], SqlError] {
+  if acols.length() <= 1 {
+    if live_mask.length() > 0 && !live_mask[0] {
+      return Ok([Null])
+    }
+    let ev = eval_expr_ctx(catalog, aexpr, eval_cols, erow, None, params, eval_ctx)?
+    return Ok([ev])
+  }
+  match aexpr {
+    RowValue(elems) => {
+      if elems.length() != acols.length() {
+        return Err(Bind(acols.length().to_string() + " columns assigned " + elems.length().to_string() + " values"))
+      }
+      let out : Array[Value] = []
+      let mut ei = 0
+      while ei < elems.length() {
+        if ei < live_mask.length() && !live_mask[ei] {
+          out.push(Null)
+        } else {
+          out.push(eval_expr_ctx(catalog, elems[ei], eval_cols, erow, None, params, eval_ctx)?)
+        }
+        ei = ei + 1
+      }
+      Ok(out)
+    }
+    Subquery(sub) => {
+      let mut any_live = false
+      for live in live_mask {
+        if live { any_live = true; break }
+      }
+      if !any_live {
+        return Ok(Array::make(acols.length(), Null))
+      }
+      let res =
+      match (sub.update_cache_slot, eval_ctx.update_cache) {
+        (Some(slot), Some(cache)) if slot < cache.length() =>
+        match cache[slot] {
+          Some(QueryRows(cached_res, _, _, _)) => cached_res
+          _ => {
+            let (fresh_res, meta, sub_types) = execute_select_full(catalog, sub, params, eval_ctx, [], max_rows=Some(1))?
+            cache[slot] = Some(QueryRows(fresh_res, meta, sub_types, []))
+            fresh_res
+          }
+        }
+        _ => {
+          let sub_ctx = eval_ctx.push_outer_with_group(eval_cols, erow, None)
+          let (fresh_res, _, _) = execute_select_full(catalog, sub, params, sub_ctx, [], max_rows=Some(1))?
+          fresh_res
+        }
+      }
+      if res.columns.length() != acols.length() {
+        return Err(Bind(acols.length().to_string() + " columns assigned " + res.columns.length().to_string() + " values"))
+      }
+      if res.rows.length() > 0 {
+        Ok(res.rows[0])
+      } else {
+        Ok(Array::make(acols.length(), Null))
+      }
+    }
+    _ => Err(Bind(acols.length().to_string() + " columns assigned 1 values"))
+  }
+}
+
 fn bind_update_scope[C : ReadCatalog](
   catalog : C, schema : TableSchema, alias : String, upd : UpdateStmt, target_cols : Array[BoundCol],
   target_flags : Array[(String, Bool)], ctes : Array[CteTable], ext : CatalogExtHooks,
@@ -4506,7 +4712,7 @@ fn bind_update_scope[C : ReadCatalog](
   }
   for asgn in upd.assignments {
     let (acols, aexpr) = asgn
-    validate_expr_ctx(catalog, aexpr, eval_cols, eval_flags, [], [], ctes, [], ext, source_aliases)?
+    validate_set_assignment_ctx(catalog, acols, aexpr, eval_cols, eval_flags, [], ctes, [], ext, source_aliases)?
     for ac in acols {
       if schema.find_column(ac) is None && !(!schema.without_rowid && is_rowid_name(ac)) {
         return Err(Bind("no such column: " + ac))
@@ -4735,7 +4941,7 @@ fn exec_view_update[C : ReadCatalog + WriteCatalog](
   let vflags = [(alias, false)]
   for asgn in upd.assignments {
     let (acols, aexpr) = asgn
-    validate_expr_ctx(catalog, aexpr, bcols, vflags, [], [], [], [], ctx.ext)?
+    validate_set_assignment_ctx(catalog, acols, aexpr, bcols, vflags, [], [], [], ctx.ext, [])?
     for ac in acols {
       if vschema.find_column(ac) is None {
         return Err(Bind("no such column: " + ac))
@@ -4754,6 +4960,14 @@ fn exec_view_update[C : ReadCatalog + WriteCatalog](
     }
     ret_cols = names
   }
+  let view_outer = OuterMeta::{ cols: bcols, rowid_flags: vflags }
+  let view_cache : Array[Option[CachedUpdateQuery]] = []
+  let planned_view_assignments : Array[(Array[String], Expr)] = []
+  for asgn in upd.assignments {
+    planned_view_assignments.push((asgn.0, plan_set_assignment_expr(catalog, asgn.0, asgn.1, [view_outer], eval_ctx, view_cache)))
+  }
+  let view_eval_ctx = EvalCtx::{ ..eval_ctx, update_cache: Some(view_cache) }
+  let view_live_masks = compute_live_assignment_mask(vschema, planned_view_assignments)
   let qres = execute_select_with_ext(catalog, vw.select_stmt, params, ctx.ext)?
   let eff_or = match ctx.inherited_or { Some(a) => Some(a); None => upd.or_action }
   let ret_rows : Array[Array[Value]] = []
@@ -4768,15 +4982,24 @@ fn exec_view_update[C : ReadCatalog + WriteCatalog](
     }
     if !keep { continue }
     let new_vals = clone_values(rvals)
-    for asgn in upd.assignments {
-      let (acols, aexpr) = asgn
-      let ev = eval_expr_ctx(catalog, aexpr, bcols, erow, None, params, eval_ctx)?
-      for ac in acols {
-        match vschema.find_column(ac) {
-          Some(idx) => new_vals[idx] = ev
-          None => return Err(Bind("no such column: " + ac))
+    let mut asi = 0
+    while asi < planned_view_assignments.length() {
+      let (acols, aexpr) = planned_view_assignments[asi]
+      let mask = view_live_masks[asi]
+      let vals_out = eval_set_assignment_values(catalog, acols, aexpr, bcols, erow, params, view_eval_ctx, mask)?
+      let mut ai = 0
+      while ai < acols.length() {
+        let ac = acols[ai]
+        if mask[ai] {
+          let ev = vals_out[ai]
+          match vschema.find_column(ac) {
+            Some(idx) => new_vals[idx] = ev
+            None => return Err(Bind("no such column: " + ac))
+          }
         }
+        ai = ai + 1
       }
+      asi = asi + 1
     }
     let new_row = Row::{ rowid: None, values: new_vals }
     let fired = fire_triggers(catalog, vschema, 2, 2, upd_cols, Some(old_row), Some(new_row), eff_or, params, ctx)?
@@ -4816,7 +5039,7 @@ fn exec_update_rows[C : ReadCatalog + WriteCatalog](
   let cache : Array[Option[CachedUpdateQuery]] = []
   let assignments : Array[(Array[String], Expr)] = []
   for asgn in upd.assignments {
-    assignments.push((asgn.0, plan_cached_expr(catalog, asgn.1, [outer], upd_eval_ctx, cache, [])))
+    assignments.push((asgn.0, plan_set_assignment_expr(catalog, asgn.0, asgn.1, [outer], upd_eval_ctx, cache)))
   }
   let eval_ctx = EvalCtx::{ ..upd_eval_ctx, update_cache: Some(cache) }
   let apply = fn(old_row : Row, new_rid : Option[Int64], new_vals : Array[Value], upd_col_names : Array[String]) -> Result[Unit, SqlError] {
@@ -4866,11 +5089,21 @@ fn compute_updated_row[C : ReadCatalog](
   let new_vals = clone_values(old_row.values)
   let mut new_rid = old_row.rowid
   let upd_col_names : Array[String] = []
-  for asgn in assignments {
-    let (acols, aexpr) = asgn
-    let ev = eval_expr_ctx(catalog, aexpr, eval_cols, erow, None, params, eval_ctx)?
-    for ac in acols {
+  let live_masks = compute_live_assignment_mask(schema, assignments)
+  let mut asi = 0
+  while asi < assignments.length() {
+    let (acols, aexpr) = assignments[asi]
+    let mask = live_masks[asi]
+    let vals_out = eval_set_assignment_values(catalog, acols, aexpr, eval_cols, erow, params, eval_ctx, mask)?
+    let mut ai = 0
+    while ai < acols.length() {
+      let ac = acols[ai]
       upd_col_names.push(ac)
+      if !mask[ai] {
+        ai = ai + 1
+        continue
+      }
+      let ev = vals_out[ai]
       match schema.find_column(ac) {
         Some(idx) => {
           let cv = coerce_column_value(schema, schema.columns[idx], ev)?
@@ -4900,7 +5133,9 @@ fn compute_updated_row[C : ReadCatalog](
           return Err(Bind("no such column: " + ac))
         }
       }
+      ai = ai + 1
     }
+    asi = asi + 1
   }
   Ok((new_rid, new_vals, upd_col_names))
 }
@@ -6068,6 +6303,24 @@ fn exec_pragma[C : ReadCatalog + WriteCatalog](
       Some(PragmaSet(e)) | Some(PragmaCall(e)) => {
         match parse_pragma_bool(e) {
           Some(b) => catalog.set_recursive_triggers(b)
+          None => ()
+        }
+        return Ok(ExecResult::empty(ch, rid))
+      }
+    }
+  }
+  if up == "LEGACY_ALTER_TABLE" {
+    match arg {
+      None =>
+      return Ok(ExecResult::{
+        columns: ["legacy_alter_table"],
+        rows: [[Integer(if catalog.get_legacy_alter_table() { 1L } else { 0L })]],
+        changes: ch,
+        last_insert_rowid: rid,
+      })
+      Some(PragmaSet(e)) | Some(PragmaCall(e)) => {
+        match parse_pragma_bool(e) {
+          Some(b) => catalog.set_legacy_alter_table(b)
           None => ()
         }
         return Ok(ExecResult::empty(ch, rid))
