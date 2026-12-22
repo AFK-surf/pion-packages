@@ -223,7 +223,7 @@ func compositeGoGif(g *gif.GIF) [][]byte {
 
 func main() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: go_gif_bench gen <out_dir> | decode_all <gif_file> <iters> | decode_first <gif_file> <iters>")
+		fmt.Fprintln(os.Stderr, "usage: go_gif_bench gen <out_dir> | <decode_all|decode_first|encode_raw> <input_file> <iters>")
 		os.Exit(1)
 	}
 	mode := os.Args[1]
@@ -247,6 +247,14 @@ func main() {
 	if err != nil || iters < 1 {
 		fmt.Fprintln(os.Stderr, "invalid iters")
 		os.Exit(1)
+	}
+
+	if mode == "encode_raw" {
+		if err := encodeRaw(data, iters); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	if mode == "decode_first" {

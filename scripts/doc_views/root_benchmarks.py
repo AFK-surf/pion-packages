@@ -9,9 +9,10 @@ from doc_views import crypto_sha1, folio_reports, folio_text_gate, pkg_benchmark
 
 OUTPUTS = ("BENCHMARKS.md",)
 HISTORY = "docs/data/history/root"
+GIF = "docs/data/gif_encode_bench.json"
 RANGES = f"{HISTORY}/ranges.csv"
 RETEST = f"{HISTORY}/retest.json"
-SOURCES = (RANGES, RETEST, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES,
+SOURCES = (RANGES, RETEST, GIF, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES,
            *folio_text_gate.SOURCES, *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES)
 
 SOURCE_COMMIT = "0e40f34d99e9774099fbc039245088ba772cdb44"
@@ -82,6 +83,7 @@ def load_history(root):
 
 def validate(root):
     load_history(root)
+    render_gif(root)
 
 
 def source_link(start, end=None, label=None):
@@ -142,6 +144,49 @@ def render_tiff(root):
     for row in data["inputs"]:
         pion, go = row["pion"]["median_ms"], row["go"]["median_ms"]
         lines.append(f"| `{row['name']}` | {pion:.3f} | {go:.3f} | {go/pion:.2f}× | {direction(go/pion)} |")
+    return lines
+
+
+def render_gif(root):
+    data = object_fields(read_json(root / GIF), (
+        "schema_version", "host", "pionc", "go", "cc", "warmup", "rounds", "cases",
+    ))
+    schema_version(data["schema_version"], 1)
+    lines = [
+        "### GIF89a 索引帧编码",
+        "",
+        f"{data['host']}，Pion `{data['pionc'][:8]}` release、Go {data['go']} `image/gif`，"
+        f"{data['cc']}。预热 {data['warmup']} 轮，交替采样 {data['rounds']} 轮。"
+        "两端输出的 GIF 逐字节一致。计时含进程启动与输入读取，"
+        "RSS 含基准预载的输入帧。",
+        f"[复现脚本](packages/gif/bench/bench_compare.py) · [采样与 SHA-256]({GIF})",
+        "",
+        "| 输入 | Pion / Go 中位数 (ms) | Pion / Go 吞吐 (MB/s) | Pion / Go 峰值 RSS (MiB) | 倍率 |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for case in data["cases"]:
+        object_fields(case, ("width", "height", "frames", "iterations", "input_sha256",
+                             "stdout_sha256", "stdout_bytes", "results"))
+        pion, go = case["results"]
+        if (pion["name"], go["name"]) != ("pion", "go"):
+            raise DocError(f"{GIF}: expected Pion and Go results")
+        for digest in (case["input_sha256"], case["stdout_sha256"]):
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise DocError(f"{GIF}: invalid SHA-256")
+        for result in (pion, go):
+            if len(result["samples_ms"]) != data["rounds"] or min(
+                finite_number(result[field]) for field in (
+                    "median_ms", "throughput_mb_s", "peak_rss_bytes",
+                )
+            ) <= 0:
+                raise DocError(f"{GIF}: invalid measurement")
+        ratio = go["median_ms"] / pion["median_ms"]
+        lines.append(
+            f"| {case['width']}×{case['height']} × {case['frames']} 帧，重复 {case['iterations']} 次 | "
+            f"{pion['median_ms']:.3f} / {go['median_ms']:.3f} | "
+            f"{pion['throughput_mb_s']:.2f} / {go['throughput_mb_s']:.2f} | "
+            f"{pion['peak_rss_bytes'] / 2**20:.2f} / {go['peak_rss_bytes'] / 2**20:.2f} | {ratio:.2f}× |"
+        )
     return lines
 
 
@@ -229,6 +274,8 @@ def render(root):
         f"  [Folio Text 门禁]({REPORTS['folio_text']}) · [数据索引]({folio_text_gate.SOURCES[0]})",
         "",
         *render_tiff(root),
+        "",
+        *render_gif(root),
         "",
         *render_png(root),
         "",

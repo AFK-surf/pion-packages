@@ -25,6 +25,17 @@ AMD Ryzen 7 7745HX, Linux x86_64，Pion `062d379d` release 对 golang.org/x/imag
 | `rgb8_deflate_predictor` | 107.300 | 219.151 | 2.04× | 快 |
 | `gray16_lzw` | 163.545 | 541.406 | 3.31× | 快 |
 
+### GIF89a 索引帧编码
+
+AMD Ryzen 7 7745HX, Linux 6.12.122 x86_64, CPU 0 affinity，Pion `062d379d` release、Go 1.24.4 `image/gif`，GCC 14.2.0。预热 1 轮，交替采样 5 轮。两端输出的 GIF 逐字节一致。计时含进程启动与输入读取，RSS 含基准预载的输入帧。
+[复现脚本](packages/gif/bench/bench_compare.py) · [采样与 SHA-256](docs/data/gif_encode_bench.json)
+
+| 输入 | Pion / Go 中位数 (ms) | Pion / Go 吞吐 (MB/s) | Pion / Go 峰值 RSS (MiB) | 倍率 |
+| --- | ---: | ---: | ---: | ---: |
+| 64×64 × 1 帧，重复 800 次 | 28.618 / 27.631 | 114.50 / 118.59 | 1.73 / 8.26 | 0.97× |
+| 1920×1080 × 1 帧，重复 4 次 | 105.773 / 82.607 | 78.42 / 100.41 | 5.68 / 5.73 | 0.78× |
+| 640×360 × 24 帧，重复 2 次 | 108.564 / 96.825 | 101.87 / 114.22 | 12.24 / 11.95 | 0.89× |
+
 ### PNG 按行编码
 
 AMD Ryzen 7 7745HX, Linux x86_64，png 0.1.4（`c4a94afd`），Pion `062d379d` release。生成并编码 4096×4096 RGBA，`PngRowWriter` 每批 64 行，`encode_rgba` 一次整图。预热 1 轮，交替采样 11 轮。两个文件字节不同，计时前各自解码并与源像素逐字节比对。[完整指标](packages/png/README.md) · [数据](docs/data/png_rows_bench.json)
