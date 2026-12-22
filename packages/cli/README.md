@@ -38,12 +38,11 @@ Accepts `args : Array[String]` and an optional environment (`Map[String, String]
 
 ## What's new in 0.3.1
 
-- **One copy of the token rules.** How a token splits (`--name=value`, `-abc`, `-ovalue` / `-o=value`, code points of a short cluster, negative numbers) now comes from the new package [`cli_lex`](../cli_lex), the lexopt-style lexer for programs that parse arguments by hand; `cli` builds on its token functions. The leading-dash classification stays inline in the parser's token loop (a call per token cost W1 / W2 about 0.3% of their instructions), pinned to `cli_lex::token_kind` by a test.
-- A value given to a switch now names the switch as written in the compact report (`'--no-verbose' does not take a value (got '1')`, `'--verb' ...` for a long alias; 0.3.0 named `'--verbose'`). The clap report keeps naming the long flag. Size: `cli` + `cli_lex` code is 64 B smaller than `cli` 0.3.0 in `size/app` (48,308 B on macOS ARM64 with `pion@4dccb291`); `size/check_size.py` counts the two together. Speed: W1 / W2 / W3 retired instructions −0.05% / +0.09% / +0.01% (median of 11, within run-to-run noise; reference-count operations and allocations unchanged).
+- **One copy of the token rules.** How a token splits (`--name=value`, `-abc`, `-ovalue` / `-o=value`, code points of a short cluster, negative numbers) now comes from the new package [`cli_lex`](../cli_lex), the lexopt-style lexer for programs that parse arguments by hand; `cli` builds on its token functions. The leading-dash classification stays inline in the parser's token loop, with a test against `cli_lex::token_kind`.
+- A value given to a switch now names the switch as written in the compact report (`'--no-verbose' does not take a value (got '1')`, `'--verb' ...` for a long alias; 0.3.0 named `'--verbose'`). The clap report keeps naming the long flag.
 - **Fixed:** a byte that is not valid UTF-8 in a short cluster is U+FFFD; 0.3.0 took the byte's value as the code point, so `-\xC3` matched a short option `Ã` (U+00C3).
 - **Fixed:** the error report recognizes a value given to a switch (`--json=1`, `--help=x`) from a mark the parser sets, not from the message text, so a `value_parser` message that reads `unexpected value for flag` is reported as an invalid value.
 - With `help_style`, the compact report's code is still in the binary (it is the default path of `CliFailure::render`, so the linker cannot drop it): about 4–5 KB of code and data in a program that uses `help_style`.
-
 
 - **Compact error reports by default; `help_style` turns on the clap layout for help and errors together.** Without `Command::help_style`, `CliFailure::message(style)` / `render(style)` print one `error:` line, an optional `tip:`, one `Usage:` line in the 0.1 help layout that built-in `-h` uses, and `For more information, try '--help'.` (when the command has a help flag), with no color. Calling `help_style(...)` registers the clap 4.5 layout for built-in help *and* error reports, which are byte-identical to 0.2.1 (`golden_test.pion` replays 109 failing command lines of five commands and 12 definition errors with `help_style` against the 0.2.1 output). Subcommands inherit it, as before. For `relman-min api` (a required positional missing):
 
@@ -63,38 +62,16 @@ Accepts `args : Array[String]` and an optional environment (`Map[String, String]
 - **Builder-only fields are private.** A builder registers the parse-time handler of its feature, so a field written without the builder would be ignored. Those fields are now `priv` (Pion `E_PRIVATE_FIELD` outside the package): `Arg`'s `conflicts`, `requires_ids` and `allow_hyphen_values_flag`; `ArgExt`'s alias lists and `requires_if` / `required_if_eq` / `required_unless_present` lists; `CommandExt::groups_list`; the registered handlers; and the internals of `CompiledCommand`. A struct with a private field cannot be built or updated with a struct literal outside the package either, so `Arg`, `ArgExt`, `CommandExt` and `CompiledCommand` come only from their builders (`Arg::{ ..a, xflags: ... }`, which silently skipped `num_args` in 0.2.1, no longer compiles). Read them with `Arg::get_conflicts`, `get_requires`, `is_allow_hyphen_values_set`, `get_aliases`, `get_short_aliases`, `get_deprecated_aliases`, `get_requires_if`, `get_required_if`, `get_required_unless` and `Command::get_groups`; these return copies, so changing the returned array does not change the definition. `audit/check_private_fields.py` (CI) checks 18 such writes fail to compile.
 - **Builders have value semantics.** Every builder of `Arg`, `ArgExt`, `ArgGroup`, `Command` and the typed keys returns a new value and changes nothing its receiver holds, and arrays passed to a builder are copied; a key reused in several subcommands can be refined per subcommand (`base.conflicts_with("b")` in one, `base.alias("x")` in another) without touching `base`. In 0.2.x, `conflicts_with`, `requires`, aliases, the conditional requirements, `group`, `arg(s)`, `subcommand(s)` and `alias(es)` appended to arrays the receiver shared, so a variant leaked into its base (`v030_value_test.pion` checks every builder). A builder call whose result is dropped therefore no longer changes anything: write `cmd = cmd.arg(a)`, not `cmd.arg(a)`. `pionc lint` will report such a statement as `L_UNUSED_RESULT` (coming: it covers every dropped non-`Unit` expression statement). Adding arguments one at a time copies the list each time (a 4,000-argument command builds in O(n²) copies, about 8 million element copies); `Command::args([...])` adds a list in one copy. `Command` keeps its public fields: none of them depends on a handler, and `subcommands_list` filled without `Command::subcommand(s)` is still an `InvalidDefinition`.
 - **More features cost nothing until used.** Besides 0.2.1's list, these are now registered by their builders: the clap error report and usage line (`help_style`), subcommand setting inheritance (`help_style`, `env_prefix`), external subcommands, long / short / deprecated aliases, positional `allow_hyphen_values`, `conflicts_with` / `requires` checks, and deprecated subcommands. The variadic last positional is recorded in the compiled command instead of a copied `Arg`.
-- **Size.** `size/app` is the argument handling of a real small CLI (`relman-min`: three subcommands, a global switch, indexed positionals, an env fallback, a `last(true)` tail, `try_parse_argv_with`); `size/check_size.py` pins the `cli` code bytes of all four programs and prints each program's read-only data (whole program: it cannot be attributed to a package):
-
-  | `cli` code bytes, `--release` | 0.2.1 macOS ARM64 | 0.3.0 macOS ARM64 | 0.2.1 Linux x86-64 | 0.3.0 Linux x86-64 |
-  | --- | ---: | ---: | ---: | ---: |
-  | `size/app` (`relman-min` arguments) | 56,412 | 50,684 (−10.2%) | 61,653 | 54,315 (−11.9%) |
-  | `size/min` (two options) | 46,552 | 42,636 (−8.4%) | 49,861 | 44,862 (−10.0%) |
-  | `size/medium` (subcommands, env, typed values, `help_style`) | 75,456 | 78,892 (+4.6%) | 82,224 | 85,463 (+3.9%) |
-  | `size/full` (medium + completion, man, Markdown) | 131,464 | 134,932 (+2.6%) | 143,065 | 146,449 (+2.4%) |
-  | read-only data of `size/app` (whole program) | 7,879 | 8,007 | 8,736 | 8,864 |
-
-  Those numbers are with `AFK-surf/pion@38caa7f`. With `pion@4dccb291` (struct updates copy the base as one block and overwrite only the changed fields) the same 0.3.0 code is `size/app` 48,372 / 50,174, `size/min` 41,544 / 42,926, `size/medium` 74,852 / 78,218 and `size/full` 129,444 / 136,717 bytes (macOS / Linux, −2.6% to −8.5%); `budget.json` pins those plus about 2%.
-
-  The 0.3.0 goal for `size/app` was 41 KB on macOS and 44 KB on Linux; it is 50.7 KB and 54.3 KB. Two later changes cost about 4.7 KB of that and were taken on purpose: error reports that name arguments as the user writes them, list possible values and subcommands, and put required options and `--` in the usage line (about 3.1 KB of code and 0.8 KB of read-only data, linked by every program, also those with `help_style`), and builders with value semantics (about 1.6 KB: every builder now copies the array it extends instead of appending to the one its receiver shares; see below). Before them it was 46.0 KB and 49.4 KB. What `size/app` still holds is behavior every such program gets by default: subcommands (parsing a subcommand chain, global values passed down and back, the built-in `help` subcommand) about 5.5 KB, built-in `-h` help 4.5 KB, typo suggestions 2.7 KB, the error text 1.5 KB, and builders about 7 KB (each `Arg::{ ..self, x }` copies all fields). Table-driven name registration and lazily computed help / version lookups were tried and saved almost nothing: the compiler inlines the shared helpers back. The rest is on the compiler side (struct updates copy every field; element loads through field chains take reference counts). Programs that enable `help_style` keep the clap report and also link the compact one (it is the default path of `CliFailure::render`, so the linker cannot drop it), so they are 2.4–4.6% larger than with 0.2.1 (`size/medium`, `size/full`).
-- **Speed** is unchanged: retired instructions of the three workloads below (median of 11 runs, run-to-run spread about ±0.2%), 0.2.1 → 0.3.0: W1 4,259.8 M → 4,247.0 M (−0.30%), W2 82.51 M → 82.27 M (−0.30%), W3 1,132.8 M → 1,134.1 M (+0.12%, within the spread). The deterministic counts agree: reference-count operations and allocations are the same on W1 and W2 and 10k fewer on W3. The usage line's required options and `--` cost nothing unless a command has them.
+- Run `python3 packages/cli/size/check_size.py` for the code-size probes. The
+  [recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/cli/README.md#whats-new-in-031) include
+  the small, medium and full configurations on macOS and Linux.
 
 ## What's new in 0.2.1
 
-- **Smaller binaries; unused features cost nothing.** Optional features are registered as function values by the builder that turns them on, so a program that never calls the builder links none of their code: subcommands (`Command::subcommand(s)`), the clap help layout (`Command::help_style`), value checks (`value_parser`, `range_int64`, `Opt::int` & co.), `requires_if` / `required_if_eq` / `required_unless_present`, `num_args` / `default_missing_value`, groups, `infer_*`, `env_prefix`, deprecations and the `requires` cycle check. Completion, man and Markdown were already linked only when called. `size/check_size.py` (run by CI) pins the `cli` code bytes of three programs and checks that each links none of the features it does not enable:
+- Optional commands and value features register their handlers through the
+  builders that enable them. Help, error messages and parsed values have golden
+  coverage in `golden_test.pion`.
 
-  | `cli` code bytes, `--release` | 0.2.0 macOS ARM64 | 0.2.1 macOS ARM64 | 0.2.0 Linux x86-64 | 0.2.1 Linux x86-64 |
-  | --- | ---: | ---: | ---: | ---: |
-  | (a) two options, `try_parse_argv` + error report (= `size/min`) | 88,872 | 46,552 (−48%) | 101,831 | 49,861 (−51%) |
-  | (b) two subcommands, env fallback, `Int` / `Double` / possible values, global counter, `help_style` | 96,260 | 75,272 (−22%) | 110,044 | 81,851 (−26%) |
-  | (c) (b) + 5-shell static and dynamic completion, man, Markdown | 148,668 | 130,980 (−12%) | 167,097 | 142,249 (−15%) |
-
-  The whole (a) binary went from 196,768 to 130,536 bytes on macOS (`__const` 38,455 → 7,167: the 29 KB `unicode_width` table now comes only with `help_style`) and from 197,344 to 105,432 bytes on Linux. `size/medium` and `size/full` are (b) and (c) written with top-level key constants, a range check and the lookup-function entry point.
-
-  The 0.2.1 goal was at most 30 KB of `cli` code for (a) and 45 KB for (b); it is 47 KB and 75 KB. What (a) still holds is all published behavior: parsing (tokens, values, env and default fallbacks, validation, matches) 18.2 KB, definition checks and flag tables 9.4 KB, the clap error report and usage line 7.6 KB, the built-in 0.1-layout help 5.1 KB, builders and accessors 3.9 KB (each `Arg::{ ..self, x }` copies 22 fields), typo suggestions (banded DP) 2.4 KB. The rest of the gap is on the compiler side (reference counting on element loads through field chains, struct-update copies).
-
-  These are lower bounds: a real 9-subcommand program that uses completion, `help_style`, `possible_values`, `range_int64`, custom parsers, env fallbacks, `last` and `global` went from 113.6 to 92.5 KB of `cli` code on macOS ARM64 (−19%) and from 131.0 to 101.4 KB on Linux x86-64 (−23%); the whole binary shrank by 1.8% / 6.0%. The more features a program enables, the closer it gets to the 0.2.0 size, by design: those features now cost only where they are used.
-
-  Built-in help, error reports and parse results are unchanged: `golden020_test.pion` (since 0.3.0 `golden_test.pion`) replays 175 command lines and the default help of five commands, including a real multi-subcommand shape (typed keys shared across subcommands with `index`, several positionals, a `last(true)` tail, global and per-subcommand options), against the exact 0.2.0 output.
 - **Environment lookup function.** `Command::try_parse_argv_with(argv, env)` and `Command::parse_from_argv_with(argv, env)` take `env : (String) -> Option[String]` and ask it only for the variables of options that are absent from the command line, so `app.try_parse_argv_with(world_args(w), fn(k) { env_get(w, k) })` replaces a hand-maintained list of variable names. `env_keys(cmd)` lists every variable the command tree reads (explicit `env` names and `env_prefix` names, sorted, without duplicates). The `Map` entry points stay.
 - **The last `Multi` positional is variadic.** When it is the command's last positional, `Multi::string("command").index(1).last(true)` takes every value after `--`, like clap's `ArgAction::Append` positionals; `.positional()` is no longer required (and still accepted). The same holds for an `Arg` positional with `ArgAction::Append` or an unbounded `num_args`. An earlier one keeps taking one value, as in 0.2.0.
 - **`Command::check()`**, the counterpart of clap's `Command::debug_assert`: it reports definitions that parse, but not the way they read (an `index` that differs from the definition order, positional-only settings on an option, a bounded `num_args` on a positional, a repeatable positional that is not the last, `value_delimiter` on a single-value option), each with its subcommand path. Parsing never calls it, so such a definition does not stop a shipped program: call it in a unit test (see *Wiring it into a program*). Definition errors that `compile` does reject now name the subcommand they come from (`relman bg start: duplicate short flag '-a'`).
@@ -311,82 +288,13 @@ node "$HOME/.pion/share/pion/pion_wasm_rt.mjs" /private/tmp/cli-smoke/smoke_debu
 node "$HOME/.pion/share/pion/pion_wasm_rt.mjs" /private/tmp/cli-smoke/smoke_release.wasm
 ```
 
-## Head-to-Head Benchmarks (`Darwin arm64`, `--warmup 1 --rounds 5`)
+## Benchmarks
 
-Measured via `sh packages/cli/bench/run_bench.sh` using `scripts/bench_compare.py` (strictly interleaved rounds, mandatory byte-identical stdout SHA-256 verification across all implementations). Re-run for 0.2.0 on 2026-12-10 with `pionc` from `AFK-surf/pion@6d396f1`, cargo 1.100.1 and Go 1.27.3 on a shared host (load average 7–11 on 18 cores during the runs).
-
-- **Pion**: `packages/cli` 0.2.0 (`pionc build --release`, precompiled `CompiledCommand`)
-- **Rust**: `clap = "=4.5.32"` (`features = ["suggestions", "usage", "help", "error-context"]`, `cargo build --release`, using `try_get_matches_from_mut(&mut cmd)` with zero per-parse `Command::clone()` and structured `ContextKind::SuggestedArg` matching)
-- **Go**: `github.com/spf13/pflag v1.0.6` (`go build`)
-
-### W1: Complex CLI (30 Options + 5-Level Subcommand) × 50,000 Parses
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `rust_clap`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 163.891 | 160.962 | 166.064 | 3277.82 | 2.20 MiB | 5.14x |
-| `rust_clap` | 841.633 | 834.939 | 867.350 | 16832.66 | 3.25 MiB | 1.00x (baseline) |
-| `go_pflag` | 201.497 | 194.599 | 202.902 | 4029.94 | 12.62 MiB | 4.18x |
-
-_SHA-256 verified identical across all implementations and rounds: `77494c5de5dede8eafd6b0d39b6df2500dea64184b2685fb02b72be7c4ddeb36`._
-
-### W2: 100k-Arg Batch (Short Clustering + Repeated Append + `--` Terminator)
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `rust_clap`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 8.896 | 8.686 | 9.390 | 88.96 | 5.47 MiB | 3.47x |
-| `rust_clap` | 30.847 | 30.336 | 34.007 | 308.47 | 45.89 MiB | 1.00x (baseline) |
-| `go_pflag` | 9.707 | 9.161 | 10.017 | 97.07 | 10.45 MiB | 3.18x |
-
-_SHA-256 verified identical across all implementations and rounds: `b83a9179ea608dbf1a8cfaab9274634be69bc0249e0da4a65b327edb524699c9`._
-
-### W3: Typo Suggestion + Help Rendering (20,000 ops, Pion vs Rust `clap`)
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | ns/op | Peak RSS | Speedup (vs `rust_clap`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pion` | 51.241 | 50.887 | 51.735 | 2562.06 | 2.16 MiB | 5.92x |
-| `rust_clap` | 303.399 | 302.635 | 325.149 | 15169.94 | 3.41 MiB | 1.00x (baseline) |
-
-_SHA-256 verified identical across all implementations and rounds: `27bb597df1373cec45fce02623cc473dd3417a75b082e219db750b1b25dd96e4`._
-
-### 0.2.0 → 0.2.1 on the same machine (Pion only)
-
-`bench_compare.py --warmup 2 --rounds 21` (cold start: `--warmup 1 --rounds 9`), both versions built with `pionc build --release` from `AFK-surf/pion@d55096a`; retired instructions from `/usr/bin/time -l` (best of 3). Stdout SHA-256 is identical between versions on every workload.
-
-| Workload | 0.2.0 median (ms) | 0.2.1 median (ms) | Wall time (+ = slower) | Instructions (+ = more) |
-| --- | ---: | ---: | ---: | ---: |
-| W1 complex CLI × 50k | 288.610 | 301.254 | +4.4% | +5.8% |
-| W2 100k-arg batch | 15.354 | 15.401 | +0.3% | +0.5% |
-| W3 typo + help × 20k | 69.506 | 66.592 | −4.2% | −11.2% |
-| W1 cold (build + parse per op × 50k) | 1015.631 | 978.381 | −3.7% | −5.8% |
-
-Wall times were taken on a loaded shared host and vary by ±20% between runs; the instruction counts are stable to about ±1%.
-
-0.2.1 trades parse speed for size: the parser is split into small functions so that the optional features can be left out, and at each boundary loading an argument from the parse state costs a reference-count increment and decrement that the single 0.2.0 function did not pay (about 100 per W1 parse of six command levels). Calls through a registered handler return an `Int` and leave the error in the parse state, because a function value returning a `Result` allocates on every call.
-
-### 0.1.0 → 0.2.0 on the same machine (Pion only)
-
-`bench_compare.py --warmup 2 --rounds 21` (cold start: `--warmup 1 --rounds 9`), both versions built with `pionc build --release` from `AFK-surf/pion@6d396f1`. Retired instructions come from `/usr/bin/time -l` and are stable to ±0.3% across repeats, unlike wall time on the shared host.
-
-| Workload | 0.1.0 median (ms) | 0.2.0 median (ms) | Wall time (+ = slower) | Instructions (+ = more) |
-| --- | ---: | ---: | ---: | ---: |
-| W1 complex CLI × 50k | 168.594 | 174.200 | +3.3% | +3.7% |
-| W2 100k-arg batch | 10.159 | 10.747 | +5.8% | +3.2% |
-| W3 typo + help × 20k | 53.443 | 53.583 | +0.3% | +0.2% |
-| W1 cold (build + parse per op × 50k) | 704.664 | 738.034 | +4.7% | +6.9% |
-
-Stdout SHA-256 is identical between versions on every workload. The cost comes from (a) larger `Arg` / `ArgMatches` / `CompiledCommand` values (the stub-only Red commit, with no new logic, already cost +1.8% instructions on W1; every `Arg` builder copy now carries two more words, which is most of the cold-start cost), (b) the clap-style definition check on accessor misses (+0.3%), and (c) branch checks for the new settings in the token loop. 0.2 keeps rarely used settings in optional extension blocks, compiles commands without allocating empty ones, and runs the new per-argument checks in a separate loop only when a command uses them. Two earlier drafts were measurably worse and were reworked: calling those checks inside the validation loop cost +11.9% instructions on W1, and allocating empty extension blocks while compiling cost +27% on cold start.
-
-### Cold-Start & Adversarial Complexity Benchmarks (`run_audit.sh bench`, `--warmup 1 --rounds 5`, SHA-256 gated)
-
-| Workload | Pion 0.2.0 | Rust `clap` (fair) | Speedup (vs `rust_clap`) |
-| --- | ---: | ---: | ---: |
-| W1 cold (build + parse × 50k) | 706.580 ms | 1727.509 ms | **2.44x** |
-| ADV 16k chained `.arg()` | 8.410 ms | 9.081 ms | **1.08x** |
-| ADV 16k chained `.subcommand()` | 7.522 ms | 8.998 ms | **1.20x** |
-| ADV 16k `.args(list)` + parse | 10.279 ms | 10.738 ms | **1.04x** |
-| ADV 3k options × 1k typos | 194.483 ms | 1212.328 ms | **6.23x** |
-| ADV 1 MB unknown flag | 13.680 ms | 126.341 ms | **9.24x** |
-| ADV 4 KB-name typo suggestion | 9.962 ms | 167.776 ms | **16.84x** |
+Run `sh packages/cli/bench/run_bench.sh` for the parse, typo suggestion and help
+workloads against Rust clap 4.5.32 and Go pflag 1.0.6. Run
+`sh packages/cli/audit/run_audit.sh bench` for cold-start and complexity workloads.
+Both use interleaved sampling and verify byte-identical stdout. See the
+[benchmark ledger](../../BENCHMARKS.md#cli) and [recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/cli/README.md) for the historical results.
 
 ### Semantic Divergences from `clap 4.5.32`
 
@@ -404,15 +312,12 @@ Stdout SHA-256 is identical between versions on every workload. The cost comes f
 | `value_delimiter` on a single-value `Set` option | Splits the value | n/a | Not split (splitting applies to `Append` / multi-value arguments; `Command::check` reports it) | Reported by `Command::check()`; parsing keeps this meaning |
 | `get_double` for `inf` / `-inf` / `infinity` / `NaN` | Accepted (IEEE-754) | Accepted | Aligned with Rust `f64::from_str` (exact IEEE-754 rounding + `inf`/`NaN`) | 0/54 differences vs Rust `str::parse` |
 
-### Honest Benchmark Notes & Scope Boundaries
+### Runtime boundaries
 
-- **Why Pion is faster on W1–W3**: `CompiledCommand` precompiles the command tree once into O(1) ASCII short-flag `FixedArray[Int]` lookup tables and `Map` indices, and parses into flat per-argument state arrays. Even after removing `Command::clone()` from `clap` (`try_get_matches_from_mut`) and using structured `ContextKind::SuggestedArg`, Pion 0.2.0 remains 5.14x faster on W1 and 5.92x faster on W3 (`run_bench.sh` tables above), and 2.44x faster on W1 cold start (`run_audit.sh bench`).
-- **Builder & Typo Complexity**: Builders (`Command::arg`, `subcommand`, `alias`, `Arg::conflicts_with`, `requires`) append in amortized O(1) (16k chained `.arg()` calls take 8.4 ms), and typo suggestions use banded Damerau-Levenshtein DP (`O(n * max_dist)`) with length-difference pruning.
-- **Methodology parity notes**:
-  - **W1 (`go_pflag`)**: `spf13/pflag` is a flag parser without a built-in subcommand router, so the Go harness uses a thin 5-level subcommand dispatch paired with two `pflag.FlagSet` instances (root + leaf).
-  - **W2 (`rust_clap`)**: `clap::ArgAction::Count` stores a saturating `u8` (capped at 255), so to match the exact `30,000` `-v` count across 10,000 `-vvv` tokens, the Rust harness uses `ArgAction::Append` with `num_args(0).default_missing_value("1")` and `args_override_self(true)`.
-  - **W3 (2-way)**: `spf13/pflag` does not provide built-in typo suggestions, so W3 compares Pion directly against Rust `clap` (`suggestions` + `help` features enabled).
-- **Scope**: `packages/cli` intentionally has zero `World` / OS / TTY dependencies (no ANSI terminal width probing or automatic `std::process::exit`); callers pass `world_args(world)` / env maps explicitly and decide how to print or exit on `DisplayHelp` / `DisplayVersion`.
+The parser has no `World`, OS or TTY dependency. The caller supplies arguments
+and environment values and handles `DisplayHelp` and `DisplayVersion`. Go pflag
+has no subcommand router or typo suggestions. Its nested-command benchmark uses
+a thin dispatch harness, and the typo/help workload compares with clap only.
 
 ## Using it together with the other terminal packages
 

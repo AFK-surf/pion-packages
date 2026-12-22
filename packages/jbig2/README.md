@@ -21,7 +21,7 @@ python3 packages/jbig2/bench/compare.py /path/to/hayro/hayro-jbig2/tests/streams
 MQ contexts carry the probability estimate, transitions and most probable symbol
 in one word. The nominal template 0 loop decodes 32 white pixels together only
 when both prior rows, the label and the interval guarantee that no state changes.
-The [rendering report](../folio/bench/reports/native-render-012.md) covers four scanned pages.
+The [rendering report](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/folio/bench/reports/native-render-012.md) covers four scanned pages.
 The standalone upstream comparison still has 183 exact cases and one tolerance check.
 
 ## 0.1.1 performance

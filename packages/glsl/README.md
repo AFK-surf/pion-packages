@@ -240,14 +240,9 @@ The `20_side_effects` corpus program now declares `uTaps[3]`: with `uTaps[2]` it
   - `shadertoy_es300.frag` → `352746bb46231aa2...` (`glCompileShader` PASS)
   - `postprocess_2d_es100.frag` → `759174813b31928f...` (`glCompileShader` PASS)
 
-## Head-to-Head Parse + Reflect Benchmarks (`Darwin arm64`, `warmup=1`, `rounds=5`)
+## Benchmarks
 
-Run via `sh packages/glsl/bench/run_bench.sh` against Rust **`glsl 7.0.0` (`--release`, LTO)** on real Three.js PBR (ES 1.00), WebGL2 Shadertoy raymarching (ES 3.00), and 2D post-process (ES 1.00) fragment shaders. Both implementations emit canonical reflection summaries (stage, version, attributes, uniforms, varyings, outputs, samplers, extensions, `gl_FragColor`/`gl_FragData`) verified **100% byte-for-byte identical via SHA-256**.
-
-> **Scope & methodology**: This benchmark compares **parse + reflect** throughput (plus Pion's ES→410 token translation, validated separately via `glCompileShader`). Rust `glsl 7.0.0` constructs a full recursive-descent expression AST via `nom` and pretty-prints the original ES dialect without performing ES→410 translation; `packages/glsl` uses a single-pass lexer + top-level declaration parser + flat token-level GLSL 410 Core translator (and additionally supports `#ifdef`/`#if` inside function bodies, which `glsl 7.0.0` does not).
-
-| Workload | `pion` Median (Throughput) | `rust_glsl` Median (Throughput) | `pion` Peak RSS | `rust_glsl` Peak RSS | `pion` vs `rust_glsl` | Reflection SHA-256 (identical) |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Three.js PBR ES 1.00 Frag (`4.77 KB × 500`) | 63.358 ms (37.61 MB/s) | 1505.716 ms (1.58 MB/s) | 2.25 MiB | 2.75 MiB | **23.77x** | `a1a0175c13201ce9...` |
-| WebGL2 Shadertoy ES 3.00 Frag (`2.88 KB × 500`) | 38.506 ms (37.33 MB/s) | 1502.805 ms (0.96 MB/s) | 2.12 MiB | 2.67 MiB | **39.03x** | `f848fbeb2be7e14d...` |
-| 2D Post-Process ES 1.00 Frag (`1.44 KB × 500`) | 35.911 ms (20.08 MB/s) | 910.515 ms (0.79 MB/s) | 2.05 MiB | 2.56 MiB | **25.35x** | `6afda6cb4886d4b6...` |
+Run `sh packages/glsl/bench/run_bench.sh` against Rust `glsl` 7.0.0 for
+byte-identical shader reflection summaries. The comparison measures parse
+and reflection, including Pion's ES-to-410 translation. See the
+[benchmark ledger](../../BENCHMARKS.md#glsl) for datasets and results.

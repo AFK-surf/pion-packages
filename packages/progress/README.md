@@ -249,52 +249,15 @@ debug and Wasm32 release (`1935 B`, `sha256
 
 ## Size
 
-`size_bar/` redraws a default `Bar::new` in a `Frame`, `size_spinner/` a
-default `Bar::spinner`.
-
-| Probe | Platform | `.text` | read-only data | file |
-| --- | --- | ---: | ---: | ---: |
-| default bar + `Frame` | macOS arm64 | 37,736 | 14,158 | 109,704 |
-| default spinner + `Frame` | macOS arm64 | 41,896 | 14,382 | 110,176 |
-| default bar + `Frame` | Linux x86-64 | 51,268 | 14,784 | 97,496 |
-| default spinner + `Frame` | Linux x86-64 | 54,148 | 15,040 | 100,984 |
-
-Release builds with the pinned compiler (`pion@4dccb291`); `.text` is code,
-read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
-is the whole executable. An empty `hello` program is 6,076 / 652 / 51,784
-bytes on macOS arm64. The Linux numbers are from a Debian 13 x86-64 host;
-the GitHub `ubuntu-latest` runner, where CI builds the probes and fails
-when `.text` exceeds its bound, links 0.5–1.6 KB more (its sizes are in
-the CI log; bounds and where they were measured are in
-`scripts/check_text_size.py`).
-
-A preset template links only its own value functions; the template parser,
-style painting, `!` cuts and `{wide_msg}` fitting come in with
-`Template::parse` / `must`, the escape-aware painter and slicer with
-`message_styled` / `prefix_styled`. The probes draw with
-`Frame::redraw_bars` / `finish_bars`, which take the bars' own lines as
-they are; `Frame::redraw` / `finish` on arbitrary text add the line
-splitter (`ansi::split_lines`, with `sanitize`: about 3.6 KB). Keeping every
-line within `width` (cutting between grapheme clusters) costs about 3.6 KB
-of the macOS `.text`. The read-only data is mostly the `unicode_segment`
-and `unicode_width` tables for grapheme clusters and widths of messages and
-frame rows (multi-level tries since #186; about 87 KB before).
+The repository [size check](../../scripts/check_text_size.py) builds this
+package's small example programs and checks linked code size. See the
+[recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/progress/README.md#size) for the
+macOS and Linux breakdowns.
 
 ## Benchmarks
 
-`sh packages/progress/bench/run_bench.sh` (Apple M5 Max `Darwin arm64`,
-shared machine under heavy load (1-minute load average about 48–65 on 18 cores), so absolute times are noisy; Rust indicatif rev `e946637` `--release` LTO;
-200,000 pseudo-random values × 7 formatters; 1 warm-up, 5 interleaved
-rounds; stdout SHA-256 identical):
-
-| Workload | Rust (ms) | Pion (ms) | ns/op Rust / Pion | Pion vs Rust | Peak RSS Rust / Pion |
-| --- | ---: | ---: | ---: | ---: | --- |
-| 7 formatters × 200,000 values | **206.7** | 240.0 | 147.6 / 171.5 | 0.86× | 2.14 / 1.95 MiB |
-
-Pion formats `{:.N}` exactly with a small big integer (`src/fixed.pion`);
-Rust uses its own float formatting. indicatif renders bars only through its
-clock-driven draw target, so bar rendering is compared by the 400 rendered
-states above rather than timed.
+Run `sh packages/progress/bench/run_bench.sh` for the comparison against
+Rust indicatif. The benchmark times the formatters. Rendered bars are checked separately against indicatif. See the [recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/progress/README.md#benchmarks).
 
 ## Using it together with the other terminal packages
 
