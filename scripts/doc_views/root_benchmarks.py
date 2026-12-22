@@ -2,7 +2,9 @@
 
 from hashlib import sha256
 from html import escape
+import math
 import re
+import statistics
 
 from doc_lib.schema import DocError, finite_number, json_text, key_order, object_fields, read_csv, read_json, schema_version
 from doc_views import crypto_sha1, folio_reports, folio_text_gate, pkg_benchmarks, png, tiff
@@ -10,9 +12,10 @@ from doc_views import crypto_sha1, folio_reports, folio_text_gate, pkg_benchmark
 OUTPUTS = ("BENCHMARKS.md",)
 HISTORY = "docs/data/history/root"
 GIF = "docs/data/gif_encode_bench.json"
+GIF_PLAY = "docs/data/gif_play_bench.json"
 RANGES = f"{HISTORY}/ranges.csv"
 RETEST = f"{HISTORY}/retest.json"
-SOURCES = (RANGES, RETEST, GIF, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES,
+SOURCES = (RANGES, RETEST, GIF, GIF_PLAY, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES,
            *folio_text_gate.SOURCES, *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES)
 
 SOURCE_COMMIT = "0e40f34d99e9774099fbc039245088ba772cdb44"
@@ -84,6 +87,7 @@ def load_history(root):
 def validate(root):
     load_history(root)
     render_gif(root)
+    render_gif_play(root)
 
 
 def source_link(start, end=None, label=None):
@@ -190,6 +194,62 @@ def render_gif(root):
     return lines
 
 
+def paired_ratio(reference, measured):
+    """Geometric mean and 95% confidence interval of nine paired speed ratios."""
+    logs = [math.log(a / b) for a, b in zip(reference, measured, strict=True)]
+    if len(logs) != 9:
+        raise DocError("paired ratios need nine rounds")
+    margin = 2.306 * statistics.stdev(logs) / 3  # Student t, 8 degrees of freedom
+    mean = statistics.fmean(logs)
+    return tuple(math.exp(value) for value in (mean, mean - margin, mean + margin))
+
+
+def render_gif_play(root):
+    data = object_fields(read_json(root / GIF_PLAY), (
+        "schema_version", "host", "pionc", "go", "cc", "warmup", "rounds", "cases",
+    ))
+    schema_version(data["schema_version"], 1)
+    lines = [
+        "### GIF 逐帧解码",
+        "",
+        f"{data['host']}，Pion `{data['pionc'][:8]}` release、Go {data['go']} `image/gif`，"
+        f"{data['cc']}。预热 {data['warmup']} 轮，交替采样 {data['rounds']} 轮。"
+        "960×540 动画依次合成每一帧。三路实现全部合成帧的 SHA-256 一致，计时轮次比较末帧。"
+        "逐帧接口通过 mmap 读取输入，峰值 RSS 含已映射的文件页，匿名内存不含。",
+        f"[复现脚本](packages/gif/bench/bench_compare.py) · [采样与 SHA-256]({GIF_PLAY})",
+        "",
+        "| 输入 | 逐帧 / `decode` / Go 中位数 (ms) | 逐帧 / `decode` / Go 峰值 RSS (MiB) | "
+        "逐帧匿名内存 (MiB) | 对 Go 配对倍率 [95% 区间] |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    kinds = {"delta": "局部更新", "full": "整帧重绘"}
+    for case in data["cases"]:
+        object_fields(case, ("kind", "width", "height", "frames", "gif_bytes", "input_sha256",
+                             "all_frames_sha256", "pion_frames_anonymous_bytes", "step_back_ms",
+                             "stdout_sha256", "results"))
+        if [row["name"] for row in case["results"]] != ["pion_frames", "pion_decode", "go"]:
+            raise DocError(f"{GIF_PLAY}: unexpected implementations")
+        for digest in (case["input_sha256"], case["all_frames_sha256"], case["stdout_sha256"]):
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise DocError(f"{GIF_PLAY}: invalid SHA-256")
+        for result in case["results"]:
+            if len(result["samples_ms"]) != data["rounds"] or min(
+                finite_number(result["median_ms"]), finite_number(result["peak_rss_bytes"]),
+            ) <= 0:
+                raise DocError(f"{GIF_PLAY}: invalid measurement")
+        times = " / ".join(f"{row['median_ms']:.1f}" for row in case["results"])
+        memory = " / ".join(f"{row['peak_rss_bytes'] / 2**20:.1f}" for row in case["results"])
+        ratio, low, high = paired_ratio(
+            case["results"][2]["samples_ms"], case["results"][0]["samples_ms"],
+        )
+        lines.append(
+            f"| {kinds[case['kind']]} × {case['frames']} 帧（{case['gif_bytes'] / 1e6:.1f} MB） | {times} | "
+            f"{memory} | {finite_number(case['pion_frames_anonymous_bytes']) / 2**20:.1f} | "
+            f"{ratio:.4f} [{low:.4f}, {high:.4f}] |"
+        )
+    return lines
+
+
 def render_png(root):
     data = png.load(root)
     whole, rows = (data[side] for side in png.SIDES)
@@ -276,6 +336,8 @@ def render(root):
         *render_tiff(root),
         "",
         *render_gif(root),
+        "",
+        *render_gif_play(root),
         "",
         *render_png(root),
         "",
