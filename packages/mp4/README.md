@@ -72,11 +72,16 @@ pub fn parse_init_segment(data : Bytes, limits : DecodeLimits) -> Result[InitSeg
 pub fn parse_media_segment(init : InitSegment, data : Bytes, limits : DecodeLimits) -> Result[MediaSegment, Mp4Error]
 pub fn probe_codec_string(track : Track) -> String
 pub fn find_sync_sample_at(samples : Array[Sample], target_pts : Int64) -> Option[Int]
+pub fn probe_mp4_range(file_size : Int64, read_range : (Int64, Int) -> Option[Bytes]) -> Result[Mp4ProbeMeta, Mp4Error]
 ```
+
+### Range probe (since 0.1.2)
+
+`probe_mp4_range` reads the facts of the first video track through a random-access callback, without loading the file: display `width` / `height`, clockwise `rotation` (0, 90, 180, 270) with the stored `matrix`, `duration_ms` and `frame_count`. Boxes are walked by their headers, so `mdat` is skipped and `moov` may be at either end; 64-bit box sizes are supported. One probe asks for at most 4 MiB in reads of at most 16 KiB and visits at most 1024 boxes, else it returns `LimitExceeded`. `duration_ms` and `frame_count` are `None` where the file does not state them, as in fragmented files. Edit lists are not applied to the duration.
 
 ## Verification
 
-- **Unit & Spec Suite**: `sh scripts/verify.sh packages/mp4` — **8 / 8 passing**, 0 diagnostics, `pionc fmt --check` clean.
+- **Unit & Spec Suite**: `sh scripts/verify.sh packages/mp4` — **18 / 18 passing**, 0 diagnostics, `pionc fmt --check` clean.
 - **Red-Team Audit Suite (`packages/mp4/audit/`)**:
   - `unit`: **22 / 22 passing** (13/13 `redteam_*` + 9/9 `control_*` + 8/8 upstream).
   - `compare`: **37 / 37** real FFmpeg MP4/fMP4/DASH & BMFF-rewritten inputs match `ffprobe` exactly on `pos`, `size`, `keyframe`, `duration`, `dts`/`pts` (with `elst` applied), and RFC 6381 codec strings.
@@ -86,7 +91,7 @@ pub fn find_sync_sample_at(samples : Array[Sample], target_pts : Int64) -> Optio
 
 ### 4-Mode `wasm_smoke` Verification
 
-All four modes (`native debug`, `native --release`, `wasm32 debug`, `wasm32 --release`) exit `0` with byte-identical stdout SHA-256 (`4c1fad121164cefcae71cda368642c00f1e899fabe5a490a18cda450c8869d58`):
+All four modes (`native debug`, `native --release`, `wasm32 debug`, `wasm32 --release`) exit `0` with byte-identical stdout SHA-256 (`db4ad4dae72a8cea47b0960626f362b856bbbb966c23afeeb9b14dec0887edd1`):
 
 ```sh
 pionc run packages/mp4/wasm_smoke

@@ -82,3 +82,15 @@ python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --impl "go_image_png=$BIN_DIR/go_png_bench encode $DATA_DIR/rgba_512x512.png 10" \
   --baseline go_image_png \
   --warmup 1 --rounds 5 --bytes "$BYTES_10"
+
+echo ""
+echo "=== BENCH 7: 4096x4096 RGBA8 made and written 64 rows at a time vs made and encoded whole ==="
+# Untimed: each file must decode to the source pixels, or the script stops here.
+"$BIN_DIR/pion_png_bench" synth_whole 4096 4096 check
+"$BIN_DIR/pion_png_bench" synth_rows 4096 4096 check
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "PNG Encode 4096x4096 RGBA8 from rows" \
+  --impl "row_writer=$BIN_DIR/pion_png_bench synth_rows 4096 4096" \
+  --impl "encode_rgba=$BIN_DIR/pion_png_bench synth_whole 4096 4096" \
+  --baseline encode_rgba \
+  --warmup 1 --rounds 5 --bytes $((4096 * 4096 * 4))

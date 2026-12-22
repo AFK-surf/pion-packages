@@ -61,6 +61,14 @@ returns the complete output bytes produced so far, which may be empty.
   straight to a stream decoder, which checks CRC-32 and the wrapped ISIZE.
   Peak RSS stays under 9 MB.
 
+## Bounded prefix since 0.1.14
+
+`deflate_decompress_prefix(data, max_bytes)` returns `(bytes, truncated)`: the
+first `max_bytes` bytes of a raw DEFLATE stream, and whether the stream goes on.
+Decoding stops at the budget, so the rest of the stream is neither read nor
+checked. Damage or the end of input before that point is an error.
+`deflate_decompress_prefix_slice(data, start, end, max_bytes)` reads a range.
+
 ## Streaming decode in 0.1.12
 
 Use `DeflateStreamDecoder::new()` for raw DEFLATE or `GzipStreamDecoder::new()`

@@ -63,6 +63,16 @@ python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --md-out "$OUT_DIR/bench_sha256.md" --json-out "$OUT_DIR/bench_sha256.json"
 
 echo ""
+echo "=== BENCH 1b: SHA-1 (16 MiB streaming) ==="
+python3 "$ROOT_DIR/scripts/bench_compare.py" \
+  --title "Crypto Bench 1b: SHA-1 (16 MiB streaming)" \
+  --impl "pion=$BIN_DIR/pion_crypto_bench sha1" \
+  --impl "go_stdlib=$BIN_DIR/go_crypto_bench sha1" \
+  --baseline go_stdlib \
+  --warmup 1 --rounds 5 --bytes 16777216 \
+  --md-out "$OUT_DIR/bench_sha1.md" --json-out "$OUT_DIR/bench_sha1.json"
+
+echo ""
 echo "=== BENCH 2: SHA-512 (16 MiB streaming) ==="
 python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --title "Crypto Bench 2: SHA-512 (16 MiB streaming)" \

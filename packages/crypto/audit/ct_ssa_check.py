@@ -75,7 +75,7 @@ REQUIRED_WIPE_CHECKS = {
         ("wipe_u64_arr", {"wipe_u64_arr": 1}, 3),
     ],
     # One-shot hashes pre-hash long HMAC / PBKDF2 keys: digest state and schedule are erased on return.
-    "sha1": [("wipe_u32_arr", {"wipe_u32_arr": 1}, 2)],
+    "sha1": [("wipe_u32_arr", {"wipe_u32_arr": 1}, 1), ("wipe_bytes", {"wipe_bytes": 1}, 1)],
     "sha256": [("wipe_u32_arr", {"wipe_u32_arr": 1}, 2)],
     "sha384": [("wipe_u64_arr", {"wipe_u64_arr": 1}, 2)],
     "sha512": [("wipe_u64_arr", {"wipe_u64_arr": 1}, 2)],

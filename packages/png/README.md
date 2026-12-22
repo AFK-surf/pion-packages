@@ -23,6 +23,21 @@ Pure-Pion RFC 2083 PNG codec built on `flate` (reusing its Slice-by-16 CRC-32 an
 - `encode_rgb(width : Int, height : Int, rgb : Bytes) -> Result[Bytes, PngError]`
 - `encode_grayscale(width : Int, height : Int, gray : Bytes) -> Result[Bytes, PngError]`
 - `encode_indexed(width : Int, height : Int, bit_depth : Int, palette : Bytes, trns : Bytes, indices : Bytes) -> Result[Bytes, PngError]`
+- `PngRowWriter::new(width : Int, height : Int, opts : EncodeOptions, max_output_bytes : Int) -> Result[PngRowWriter, PngError]`
+- `PngRowWriter::write_rows(self, rgba : Bytes) -> Result[Unit, PngError]`
+- `PngRowWriter::rows_written(self) -> Int`
+- `PngRowWriter::finish(self) -> Result[Bytes, PngError]`
+
+## Row writer since 0.1.4
+
+`PngRowWriter` takes 8-bit RGBA rows from the top in batches of any size and
+holds two rows, the DEFLATE window and the compressed output, never the whole
+picture. The file does not depend on how the rows are batched. A batch that is
+not whole rows, or more rows than the height, is refused; `finish` needs every
+row. Passing `max_output_bytes` is `LimitExceeded`, and every later call fails.
+A 4096×4096 picture made and written 64 rows at a time peaks at 4.5 MiB against
+131.5 MiB for making it whole and calling `encode_rgba`, at 0.85× the speed
+(`bench/run_bench.sh`, BENCH 7, Linux x86-64).
 
 ## Decode and encode performance in 0.1.3
 
