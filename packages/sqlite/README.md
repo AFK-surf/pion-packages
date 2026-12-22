@@ -66,9 +66,7 @@ transactions, savepoints, and `DROP TABLE`. Pion-persisted virtual tables
 preserve C SQLite `PRAGMA integrity_check = ok` and C `VACUUM` compatibility;
 C SQLite does not directly read or write Pion-owned virtual tables (queries
 against them in C SQLite fail explicitly with `no such module` rather than
-silently returning empty results or diverging). In Pion itself, `VACUUM`
-validates transaction state and preserves all ordinary and virtual tables
-without rewriting B-Tree pages. FTS5 supports `MATCH` and the `bm25`,
+silently returning empty results or diverging). FTS5 supports `MATCH` and the `bm25`,
 `highlight`, and `snippet` functions in SELECT projections and ordering for a
 table in that SELECT, and rejects columns whose name matches the table name.
 The auxiliary functions use that table's conjunctive MATCH terms in its

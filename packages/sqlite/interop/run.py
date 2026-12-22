@@ -180,14 +180,15 @@ def check_wal_three_process_same_jiffy_rounds(oracle, exe, directory):
     """3-process (C synchronous=OFF + resident Pion reader + resident Pion writer) 10 consecutive rounds."""
     rounds = 10
     total_rounds = 0
-    for ckpt_mode in ("truncate", "close-autockpt"):
+    for ckpt_mode in ("delete", "truncate", "close-autockpt"):
         db = str(directory / f"jiffy-{ckpt_mode}.db")
         r_pref = str(directory / f"jiffy-{ckpt_mode}-reader")
         w_pref = str(directory / f"jiffy-{ckpt_mode}-writer")
+        jmode = "DELETE" if ckpt_mode == "delete" else "WAL"
         run(
             oracle, "-batch", "-bail", "-noheader", db,
             stdin=(
-                "PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; "
+                f"PRAGMA page_size=4096; PRAGMA journal_mode={jmode}; PRAGMA synchronous=OFF; "
                 "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); "
                 "INSERT INTO t VALUES(1, 10), (2, 20);"
             ),
@@ -212,6 +213,7 @@ def check_wal_three_process_same_jiffy_rounds(oracle, exe, directory):
             while not w_ready.exists() and time.monotonic() < deadline:
                 time.sleep(0.005)
             assert w_ready.exists(), f"{ckpt_mode}: writer did not become ready (rc={writer.poll()})"
+            prev_dv = 1
             for r in range(rounds):
                 c_val = 100 + r
                 w_val = 200 + r
@@ -220,7 +222,7 @@ def check_wal_three_process_same_jiffy_rounds(oracle, exe, directory):
                     c_sql += " PRAGMA wal_checkpoint(TRUNCATE);"
                 run(oracle, "-batch", "-bail", "-noheader", db, stdin=c_sql)
 
-                # Resident Pion reader must see c_val (zero stale reads)
+                # Resident Pion reader must see c_val (zero stale reads) and advance PRAGMA data_version
                 pathlib.Path(f"{r_pref}.go.{r}").write_text("go\n")
                 r_done = pathlib.Path(f"{r_pref}.done.{r}")
                 deadline = time.monotonic() + 10.0
@@ -228,8 +230,16 @@ def check_wal_three_process_same_jiffy_rounds(oracle, exe, directory):
                     time.sleep(0.002)
                 assert r_done.exists(), f"{ckpt_mode} round {r}: reader timed out"
                 seen = r_done.read_text().strip()
-                seen_v1 = int(seen.split("|")[0])
+                parts = [int(x) for x in seen.split("|")]
+                assert len(parts) == 4, (ckpt_mode, r, seen)
+                seen_v1, _seen_v2, dv1, dv2 = parts
                 assert seen_v1 == c_val, f"{ckpt_mode} round {r}: stale read by Pion reader: got {seen!r}, expected v1={c_val}"
+                if ckpt_mode == "delete":
+                    assert dv1 > prev_dv, f"{ckpt_mode} round {r}: PRAGMA data_version did not advance ({prev_dv} -> {dv1})"
+                else:
+                    assert dv1 >= prev_dv, f"{ckpt_mode} round {r}: PRAGMA data_version regressed ({prev_dv} -> {dv1})"
+                assert dv2 == dv1, f"{ckpt_mode} round {r}: idle PRAGMA data_version drifted ({dv1} -> {dv2})"
+                prev_dv = dv1
 
                 # Resident Pion writer updates sibling row id=2 on the same page
                 pathlib.Path(f"{w_pref}.go.{r}").write_text("go\n")
@@ -257,7 +267,70 @@ def check_wal_three_process_same_jiffy_rounds(oracle, exe, directory):
                 if proc is not None and proc.poll() is None:
                     proc.kill()
                     proc.wait()
-    print(f"3-process same-jiffy WAL rounds (C synchronous=OFF + resident Pion reader/writer): {total_rounds}/{rounds * 2} zero stale reads, zero lost writes, integrity_check=ok", flush=True)
+    print(f"3-process same-jiffy DELETE+WAL rounds (C synchronous=OFF + resident Pion reader/writer): {total_rounds}/{rounds * 3} zero stale reads, zero lost writes, data_version advanced, integrity_check=ok", flush=True)
+
+
+def check_large_wal_same_tick_data_version(oracle, exe, directory):
+    """Verify >16 MiB WAL DB advances PRAGMA data_version in O(1) on external C WAL writes."""
+    db = str(directory / "large18-wal.db")
+    r_pref = str(directory / "large18-reader")
+    run(
+        oracle, "-batch", "-bail", "-noheader", db,
+        stdin=(
+            "PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; "
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); "
+            "INSERT INTO t VALUES(1, 10), (2, 20); "
+            "CREATE TABLE pad(b BLOB); "
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 225) "
+            "INSERT INTO pad SELECT zeroblob(80000) FROM cnt; "
+            "PRAGMA wal_checkpoint(TRUNCATE);"
+        ),
+    )
+    db_size = pathlib.Path(db).stat().st_size
+    assert db_size > 16 * 1024 * 1024, f"expected >16 MiB DB, got {db_size}"
+    rounds = 20
+    reader = subprocess.Popen(
+        [exe, "wal-peer-loop", db, "reader", str(rounds), r_pref],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        r_ready = pathlib.Path(r_pref + ".ready")
+        deadline = time.monotonic() + 10.0
+        while not r_ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert r_ready.exists(), f"large18 reader did not become ready (rc={reader.poll()})"
+        prev_dv = 1
+        for r in range(rounds):
+            c_val = 500 + r
+            run(
+                oracle, "-batch", "-bail", "-noheader", db,
+                stdin=(
+                    ".dbconfig no_ckpt_on_close on\n"
+                    f"PRAGMA synchronous=OFF; UPDATE t SET v = {c_val} WHERE id = 1;\n"
+                ),
+            )
+            pathlib.Path(f"{r_pref}.go.{r}").write_text("go\n")
+            r_done = pathlib.Path(f"{r_pref}.done.{r}")
+            deadline = time.monotonic() + 10.0
+            while not r_done.exists() and time.monotonic() < deadline:
+                time.sleep(0.002)
+            assert r_done.exists(), f"large18 round {r}: reader timed out"
+            seen = r_done.read_text().strip()
+            parts = [int(x) for x in seen.split("|")]
+            assert len(parts) == 4, (r, seen)
+            seen_v1, _seen_v2, dv1, dv2 = parts
+            assert seen_v1 == c_val, f"large18 round {r}: stale read {seen_v1} != {c_val}"
+            assert dv1 > prev_dv, f"large18 round {r}: PRAGMA data_version did not advance ({prev_dv} -> {dv1})"
+            assert dv2 == dv1, f"large18 round {r}: idle PRAGMA data_version drifted ({dv1} -> {dv2})"
+            prev_dv = dv1
+        pathlib.Path(f"{r_pref}.stop").write_text("stop\n")
+        out, err = reader.communicate(timeout=15)
+        assert reader.returncode == 0 and out.strip() == "OK", (reader.returncode, out, err)
+    finally:
+        if reader.poll() is None:
+            reader.kill()
+            reader.wait()
+    print(f">16 MiB WAL ({db_size // (1024 * 1024)} MiB) external C WAL writes: {rounds}/{rounds} data_version advanced, zero stale reads", flush=True)
 
 
 def check_without_rowid(oracle, exe, directory):
@@ -407,8 +480,8 @@ def check_cross_process_locking(oracle, exe, directory):
                 c_holder.terminate()
                 c_holder.wait(timeout=5)
 
-        # Concurrent 220 cross-process writes (110 Pion + 110 C SQLite 3.55.0) on the same DB.
-        per_side = 110
+        # Concurrent 500 cross-process writes (250 Pion + 250 C SQLite 3.55.0) on the same DB.
+        per_side = 250
         c_busy = [0]
         c_err_box = []
 
@@ -507,6 +580,7 @@ def main():
         check_wal_cross_process_idle_close(args.oracle, exe, directory)
         check_fd_reuse_under_nofile_64(args.oracle, exe, directory)
         check_wal_three_process_same_jiffy_rounds(args.oracle, exe, directory)
+        check_large_wal_same_tick_data_version(args.oracle, exe, directory)
         # 3-process cross-engine WAL TRUNCATE visibility:
         # Pion A reads t (v=10) -> Pion B updates t,u=11 with wal_autocheckpoint=0 (leaves WAL uncheckpointed)
         # -> external C SQLite 3.55.0 runs PRAGMA wal_checkpoint(TRUNCATE)
