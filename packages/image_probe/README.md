@@ -1,7 +1,7 @@
 # image_probe
 
 Reads the format, size and orientation of an image from its first bytes: PNG, JPEG,
-GIF, WebP, HEIF (HEIC) and AVIF. Pure Pion with no dependencies, no native code and no
+GIF, WebP, HEIF (HEIC), AVIF, BMP, ICO and TIFF. Pure Pion with no dependencies, no native code and no
 `World`; Native and Wasm32. It decodes no pixels and never panics.
 
 ```pion
@@ -34,7 +34,7 @@ match image_probe::probe_prefix(head, truncated=true) {
   - `raw_width` / `raw_height`: the size as stored, before any rotation.
   - `orientation`: EXIF values 1..8 for every format, 1 when nothing is stated.
   - `displayed_size()`: width and height swapped for orientations 5..8.
-- `ImageFormat`: `Png`, `Jpeg`, `Gif`, `Webp`, `Heif`, `Avif`.
+- `ImageFormat`: `Png`, `Jpeg`, `Gif`, `Webp`, `Heif`, `Avif`, `Bmp`, `Ico`, `Tiff`.
 
 A longer prefix never contradicts a shorter one: `Truncated` turns into one of the other
 three, and those stay.
@@ -48,6 +48,9 @@ three, and those stay.
 | WebP | `VP8X` canvas, `VP8L` or `VP8 ` frame | 1 |
 | JPEG | first frame header (all SOF types) | IFD0 `Orientation` of the EXIF APP1 segment |
 | HEIF, AVIF | `ispe` of the primary item | `irot` and `imir` of the primary item |
+| BMP | DIB header | 1 |
+| ICO | largest entry of the directory | 1 |
+| TIFF | `ImageWidth`, `ImageLength` of the first directory | `Orientation` of the first directory |
 
 - JPEG segments are skipped by length, so the thumbnail inside APP1 is never taken for
   the picture, and the orientation in IFD1 (the thumbnail's) is ignored.
@@ -59,6 +62,16 @@ three, and those stay.
 - WebP: the declared RIFF and chunk sizes must hold the header read here (RFC 9649).
 - `Avif` or `Heif` follows the major brand, else the first compatible brand that names a
   codec. Files with only generic image brands (`mif1`, `miaf`, ...) are `Heif`.
+- BMP: DIB headers of 12, 40, 52, 56, 64, 108 and 124 bytes, which must be there whole. A
+  negative height (rows stored top down) is reported as positive.
+- ICO: the size is that of the entry with the largest area, the first of equal ones, which
+  is the size `ico::decode` returns. A stored side of 0 is 256. Only the directory is read,
+  not the images, and an entry without bytes or inside the directory makes the file
+  `Unsupported`. Cursors (`.cur`) are `Unsupported`.
+- TIFF: both byte orders. The directory often follows the pixels, so a prefix is `Truncated`
+  until it reaches the directory's end. A first directory marked as a reduced-size version
+  of another picture (`NewSubfileType` bit 0, as in DNG) is `Unsupported`: its size is a
+  thumbnail's. An orientation outside 1..8 is 1. BigTIFF is `Unsupported`.
 
 ## Limits
 
@@ -69,8 +82,8 @@ three, and those stay.
 
 ## Tests
 
-`pionc test packages/image_probe`: 23 tests, among them every prefix length of nine files,
-malformed boxes, and 56,000 mutated, random and generated inputs checked for panics and
+`pionc test packages/image_probe`: 26 tests, among them every prefix length of fourteen files,
+malformed boxes, and 84,000 mutated, random and generated inputs checked for panics and
 for agreement between a prefix and the whole file. The basic HEIF / AVIF cases follow the
 tests of invar's `pixels` package.
 
@@ -79,7 +92,7 @@ tests of invar's `pixels` package.
 ## Benchmark
 
 `sh packages/image_probe/bench/run_bench.sh` compares with the Rust `imagesize` crate
-0.14.0 on two corpora. On Linux x86_64 Pion is behind on both:
+0.14.0 on two corpora of the first six formats. On Linux x86_64 Pion is behind on both:
 
 | Corpus | Pion | `imagesize` | |
 | --- | ---: | ---: | ---: |
@@ -89,3 +102,6 @@ tests of invar's `pixels` package.
 Sources, encoder versions and SHA-256 are in [`BENCHMARKS.md`](../../BENCHMARKS.md#image_probe).
 The encoded images come from libheif's example photos and ffmpeg; the script downloads
 them, and none are stored here.
+
+Version 0.2.0 adds BMP, ICO and TIFF. `ImageFormat` has three more cases, so an exhaustive
+`match` on it needs them too; results for the first six formats are unchanged.

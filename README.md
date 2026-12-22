@@ -26,7 +26,7 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 处理 PDF 时，安装 `folio` 可使用打开、查询、文本提取和渲染的完整接口。只提取文本的项目可以直接安装 `folio_text`。
 
 <!-- docs:begin:readme -->
-共 209 个注册包。
+共 210 个注册包。
 
 ### 结构化数据与序列化（18）
 
@@ -48,9 +48,9 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 
 [`cjk_typeset`](packages/cjk_typeset) · [`css`](packages/css) · [`docx`](packages/docx) · [`folio`](packages/folio) · [`folio_cmaps`](packages/folio_cmaps) · [`folio_font`](packages/folio_font) · [`folio_interpret`](packages/folio_interpret) · [`folio_render`](packages/folio_render) · [`folio_std14`](packages/folio_std14) · [`folio_syntax`](packages/folio_syntax) · [`folio_text`](packages/folio_text) · [`highlight`](packages/highlight) · [`html`](packages/html) · [`html_to_markdown`](packages/html_to_markdown) · [`hyphenation`](packages/hyphenation) · [`ical`](packages/ical) · [`markdown`](packages/markdown) · [`mermaid`](packages/mermaid) · [`opencc`](packages/opencc) · [`pdf`](packages/pdf) · [`svg`](packages/svg) · [`template`](packages/template) · [`texmath`](packages/texmath) · [`texmath_outline`](packages/texmath_outline) · [`unicode_bidi`](packages/unicode_bidi) · [`unicode_linebreak`](packages/unicode_linebreak) · [`unicode_norm`](packages/unicode_norm) · [`unicode_props`](packages/unicode_props) · [`unicode_segment`](packages/unicode_segment) · [`unicode_width`](packages/unicode_width) · [`webvtt`](packages/webvtt)
 
-### 图像、音视频、字体与 GPU（37）
+### 图像、音视频、字体与 GPU（38）
 
-[`audio_dsp`](packages/audio_dsp) · [`bmp`](packages/bmp) · [`ccitt`](packages/ccitt) · [`css_color`](packages/css_color) · [`dash`](packages/dash) · [`exif`](packages/exif) · [`font_subset`](packages/font_subset) · [`gif`](packages/gif) · [`glsl`](packages/glsl) · [`gltf`](packages/gltf) · [`h264`](packages/h264) · [`hls`](packages/hls) · [`icc`](packages/icc) · [`ico`](packages/ico) · [`image_probe`](packages/image_probe) · [`image_resize`](packages/image_resize) · [`jbig2`](packages/jbig2) · [`jpeg`](packages/jpeg) · [`jpeg2000`](packages/jpeg2000) · [`katex_fonts`](packages/katex_fonts) · [`lepton`](packages/lepton) · [`mp3`](packages/mp3) · [`mp4`](packages/mp4) · [`obj`](packages/obj) · [`ogg`](packages/ogg) · [`opentype`](packages/opentype) · [`png`](packages/png) · [`qrcode`](packages/qrcode) · [`rgbe`](packages/rgbe) · [`rough`](packages/rough) · [`sparse_strip`](packages/sparse_strip) · [`stl`](packages/stl) · [`thumbhash`](packages/thumbhash) · [`webm`](packages/webm) · [`webp`](packages/webp) · [`wgsl`](packages/wgsl) · [`woff2`](packages/woff2)
+[`audio_dsp`](packages/audio_dsp) · [`bmp`](packages/bmp) · [`ccitt`](packages/ccitt) · [`css_color`](packages/css_color) · [`dash`](packages/dash) · [`exif`](packages/exif) · [`font_subset`](packages/font_subset) · [`gif`](packages/gif) · [`glsl`](packages/glsl) · [`gltf`](packages/gltf) · [`h264`](packages/h264) · [`hls`](packages/hls) · [`icc`](packages/icc) · [`ico`](packages/ico) · [`image_probe`](packages/image_probe) · [`image_resize`](packages/image_resize) · [`jbig2`](packages/jbig2) · [`jpeg`](packages/jpeg) · [`jpeg2000`](packages/jpeg2000) · [`katex_fonts`](packages/katex_fonts) · [`lepton`](packages/lepton) · [`mp3`](packages/mp3) · [`mp4`](packages/mp4) · [`obj`](packages/obj) · [`ogg`](packages/ogg) · [`opentype`](packages/opentype) · [`png`](packages/png) · [`qrcode`](packages/qrcode) · [`rgbe`](packages/rgbe) · [`rough`](packages/rough) · [`sparse_strip`](packages/sparse_strip) · [`stl`](packages/stl) · [`thumbhash`](packages/thumbhash) · [`tiff`](packages/tiff) · [`webm`](packages/webm) · [`webp`](packages/webp) · [`wgsl`](packages/wgsl) · [`woff2`](packages/woff2)
 
 ### 查询、正则、脚本与表达式（20）
 
