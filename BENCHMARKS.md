@@ -13,6 +13,20 @@
 - Folio Text 覆盖文本提取、选区和输出一致性，按各自语料和参考实现查看。
   [Folio Text 门禁](packages/folio_text/bench/GATE.md) · [数据索引](docs/data/text/index.json)
 
+### TURN
+
+Linux x86-64, AMD Ryzen 7 7745HX，固定 Pion 工具链 `ad7ef8e3`，对照 go1.24.4, Pion TURN v4.1.4。每项热身 1 次，交替测量 9 轮，每轮校验完整 stdout。
+[复现命令](packages/turn/bench/README.md) · [原始样本与 SHA-256](docs/data/turn_bench.json)
+
+| 负载 | 实现 | 中位数 (ms) | Min (ms) | P95 (ms) | MB/s | ns/包 | 峰值 RSS (MB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ChannelData | Pion | 7.580 | 7.264 | 8.494 | 3430.29 | 75.80 | 1.74 |
+| ChannelData | Go (pion/turn) | 21.803 | 18.730 | 24.581 | 1192.49 | 218.03 | 19.94 |
+| Send/Data | Pion | 199.576 | 165.630 | 279.945 | 300.64 | 997.88 | 1.79 |
+| Send/Data | Go (pion/turn) | 230.602 | 188.570 | 497.880 | 260.19 | 1153.01 | 43.98 |
+| Allocate | Pion | 323.132 | 222.714 | 346.541 | 33.42 | 3231.32 | 1.79 |
+| Allocate | Go (pion/turn) | 407.982 | 334.384 | 534.322 | 26.47 | 4079.82 | 26.91 |
+
 ### TIFF 解码
 
 AMD Ryzen 7 7745HX, Linux x86_64，Pion `062d379d` release 对 golang.org/x/image/tiff v0.48.0, go1.27.4。每轮解码 20 次，预热 1 轮，交替采样 5 轮，各输入的输出逐字节一致。[完整指标](packages/tiff/README.md) · [数据](docs/data/tiff_bench.json)

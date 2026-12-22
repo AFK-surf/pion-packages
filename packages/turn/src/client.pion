@@ -1,0 +1,503 @@
+import "stun"
+import "crypto"
+
+///|
+let password_algorithm : Int = 0x001D
+
+///|
+let password_algorithms : Int = 0x8002
+
+///|
+let transaction_timeout_ms : Int64 = 39500L
+
+///|
+let channel_lifetime_ms : Int64 = 600000L
+
+///|
+let max_clock_ms : Int64 = 9223367741887480000L
+
+///|
+struct Credentials {
+  realm : String
+  nonce : String
+  algorithm : Int
+  offered : Option[ImmBytes]
+  key : ImmBytes
+  user_hash : Option[ImmBytes]
+}
+
+///|
+struct Pending {
+  request : TurnRequest
+  tx : ImmBytes
+  wire : ImmBytes
+  expires_at : Int64
+  next_send : Int64
+  interval : Int64
+  retries : Int
+}
+
+///|
+struct Binding {
+  channel : Int
+  peer : PeerAddress
+  expires_at : Int64
+}
+
+///|
+struct ClientState {
+  mut credentials : Option[Credentials]
+  mut pending : Option[Pending]
+  mut allocation_expires : Int64
+  mut bindings : Array[Binding]
+}
+
+///| A client bound by its caller to one TURN server and transport connection.
+///| One control transaction is in flight at a time.
+pub struct TurnClient {
+  transport : Transport
+  username : String
+  password : String
+  state : Mutex[ClientState]
+}
+
+///|
+pub fn TurnClient::new(transport : Transport, username : String, password : String) -> TurnClient {
+  TurnClient::{
+    transport: transport,
+    username: username,
+    password: password,
+    state: Mutex::new(ClientState::{ credentials: None, pending: None, allocation_expires: 0L, bindings: [] }),
+  }
+}
+
+///|
+fn request_method(request : TurnRequest) -> stun::MessageMethod {
+  match request {
+    TurnRequest::Allocate(_, _, _, _) => stun::MessageMethod::Allocate
+    TurnRequest::Refresh(_) => stun::MessageMethod::Refresh
+    TurnRequest::CreatePermission(_) => stun::MessageMethod::CreatePermission
+    TurnRequest::ChannelBind(_, _) => stun::MessageMethod::ChannelBind
+  }
+}
+
+///|
+fn fill_request(msg : stun::Message, request : TurnRequest) -> Result[Unit, TurnError] {
+  match request {
+    TurnRequest::Allocate(family, df, even, token) => {
+      if even is Some(_) && token is Some(_) {
+        return Err(TurnError::InvalidAttribute)
+      }
+      add_turn_attribute(msg, TurnAttribute::RequestedTransport(17))?
+      if family is Some(family) {
+        add_turn_attribute(msg, TurnAttribute::RequestedAddressFamily(family))?
+      }
+      if df { add_turn_attribute(msg, TurnAttribute::DontFragment)? }
+      if even is Some(reserve) { add_turn_attribute(msg, TurnAttribute::EvenPort(reserve))? }
+      if token is Some(token) { add_turn_attribute(msg, TurnAttribute::ReservationToken(token))? }
+    }
+    TurnRequest::Refresh(seconds) => add_turn_attribute(msg, TurnAttribute::Lifetime(seconds))?
+    TurnRequest::CreatePermission(peer) => add_turn_attribute(msg, TurnAttribute::XorPeerAddress(peer))?
+    TurnRequest::ChannelBind(channel, peer) => {
+      add_turn_attribute(msg, TurnAttribute::ChannelNumber(channel))?
+      add_turn_attribute(msg, TurnAttribute::XorPeerAddress(peer))?
+    }
+  }
+  Ok(())
+}
+
+///|
+fn make_pending(
+  client : TurnClient,
+  request : TurnRequest,
+  tx : Bytes,
+  auth : Option[Credentials],
+  now_ms : Int64,
+  retries : Int,
+) -> Result[Pending, TurnError] {
+  let msg = stun::Message::new(stun::MessageClass::Request, request_method(request), tx)
+  fill_request(msg, request)?
+  let (key, sha256) = match auth {
+    None => (None, false)
+    Some(credentials) => {
+      match credentials.user_hash {
+        Some(hash) => msg.add(stun::Attribute::Unknown(0x001E, hash.to_bytes()))
+        None => msg.add(stun::Attribute::Username(client.username))
+      }
+      msg.add(stun::Attribute::Realm(credentials.realm))
+      msg.add(stun::Attribute::Nonce(credentials.nonce))
+      if credentials.offered is Some(list) {
+        msg.add(stun::Attribute::Unknown(password_algorithms, list.to_bytes()))
+        let choice = Bytes::new(4)
+        choice.write_u16_be(0, credentials.algorithm)
+        msg.add(stun::Attribute::Unknown(password_algorithm, choice))
+      }
+      (Some(credentials.key.to_bytes()), credentials.offered is Some(_))
+    }
+  }
+  let wire = turn_stun(stun::encode_message_signed(msg, key, sha256, true))?
+  let stream = is_stream(client.transport)
+  Ok(Pending::{
+    request: request,
+    tx: tx.to_imm(),
+    wire: wire.take_imm(),
+    expires_at: now_ms + transaction_timeout_ms,
+    next_send: now_ms + (if stream { transaction_timeout_ms } else { 500L }),
+    interval: 500L,
+    retries: retries,
+  })
+}
+
+///|
+fn valid_now(now_ms : Int64) -> Bool {
+  now_ms >= 0L && now_ms <= max_clock_ms
+}
+
+///| Start one request with a fresh, unpredictable 96-bit STUN transaction ID.
+pub fn TurnClient::start(self : TurnClient, request : TurnRequest, tx : Bytes, now_ms : Int64) -> Result[TurnAction, TurnError] {
+  if !valid_now(now_ms) { return Err(TurnError::InvalidState) }
+  self.state.with_lock(fn(s) {
+    if s.pending is Some(_) { return Err(TurnError::InvalidState) }
+    let active = now_ms < s.allocation_expires
+    if (request is TurnRequest::Allocate(_, _, _, _)) == active {
+      return Err(TurnError::InvalidState)
+    }
+    let pending = make_pending(self, request, tx, s.credentials, now_ms, 0)?
+    s.pending = Some(pending)
+    Ok(TurnAction::Send(pending.wire))
+  })
+}
+
+///|
+fn chosen_algorithm(list : ImmBytes) -> Result[Int, TurnError] {
+  let mut offset = 0
+  let mut chosen = 0
+  while offset < list.length() {
+    if list.length() - offset < 4 { return Err(TurnError::InvalidAttribute) }
+    let id = list.read_u16_be(offset)
+    let n = list.read_u16_be(offset + 2)
+    if list.length() - offset - 4 < align4(n) { return Err(TurnError::InvalidAttribute) }
+    if id == 1 || id == 2 {
+      if n != 0 { return Err(TurnError::InvalidAttribute) }
+      if chosen == 0 { chosen = id }
+    }
+    offset = offset + 4 + align4(n)
+  }
+  if chosen == 0 { return Err(TurnError::InvalidAttribute) }
+  Ok(chosen)
+}
+
+///| RFC 8489 puts the two currently assigned security flags in the first
+///| two bits of the nonce cookie's four-character Base64 feature field.
+fn nonce_flags(nonce : String) -> Result[Int, TurnError] {
+  if !nonce.starts_with("obMatJos2") { return Ok(0) }
+  if nonce.length() < 13 { return Err(TurnError::InvalidAttribute) }
+  let mut flags = 0
+  let mut i = 9
+  while i < 13 {
+    let c = nonce.code_unit_at(i)
+    let value = if c >= 65 && c <= 90 { c - 65 }
+    else if c >= 97 && c <= 122 { c - 71 }
+    else if c >= 48 && c <= 57 { c + 4 }
+    else if c == 43 { 62 }
+    else if c == 47 { 63 }
+    else { return Err(TurnError::InvalidAttribute) }
+    if i == 9 { flags = value >> 4 }
+    i = i + 1
+  }
+  Ok(flags)
+}
+
+///|
+fn response_error(msg : stun::Message) -> Result[Int, TurnError] {
+  let mut code = 0
+  for attr in msg.attributes {
+    if attr is stun::Attribute::ErrorCode(e) {
+      if code != 0 { return Err(TurnError::InvalidAttribute) }
+      code = e.code
+    }
+  }
+  if code == 0 { return Err(TurnError::InvalidAttribute) }
+  Ok(code)
+}
+
+///|
+fn get_challenge(client : TurnClient, msg : stun::Message, previous : Option[Credentials]) -> Result[Credentials, TurnError] {
+  let mut realm : Option[String] = None
+  let mut nonce : Option[String] = None
+  let mut offered : Option[ImmBytes] = None
+  for attr in msg.attributes {
+    match attr {
+      stun::Attribute::Realm(value) => {
+        if realm is Some(_) { return Err(TurnError::InvalidAttribute) }
+        realm = Some(value)
+      }
+      stun::Attribute::Nonce(value) => {
+        if nonce is Some(_) { return Err(TurnError::InvalidAttribute) }
+        nonce = Some(value)
+      }
+      stun::Attribute::Unknown(0x8002, value) => {
+        if offered is Some(_) { return Err(TurnError::InvalidAttribute) }
+        offered = Some(value.to_imm())
+      }
+      _ => ()
+    }
+  }
+  let (realm, nonce) = match (realm, nonce) {
+    (Some(r), Some(n)) => (r, n)
+    _ => return Err(TurnError::InvalidAttribute)
+  }
+  if realm.length() == 0 || nonce.length() == 0 {
+    return Err(TurnError::InvalidAttribute)
+  }
+  let flags = nonce_flags(nonce)?
+  if ((flags & 2) != 0 && offered is None) {
+    return Err(TurnError::Integrity)
+  }
+  if previous is Some(auth) {
+    // 438 refreshes the nonce of the existing credential context.
+    if auth.realm != realm || auth.nonce == nonce || auth.offered != offered || nonce_flags(auth.nonce)? != flags {
+      return Err(TurnError::Integrity)
+    }
+    return Ok(Credentials::{ realm: auth.realm, nonce: nonce, algorithm: auth.algorithm, offered: auth.offered, key: auth.key, user_hash: auth.user_hash })
+  }
+  let algorithm = match offered {
+    Some(list) => chosen_algorithm(list)?
+    None => 1
+  }
+  let key = if algorithm == 2 { stun::long_term_key_sha256(client.username, realm, client.password) }
+  else { stun::long_term_key_md5(client.username, realm, client.password) }
+  let user_hash = if (flags & 1) != 0 {
+    Some(crypto::sha256(stun::string_to_utf8_bytes(client.username + ":" + realm)).take_imm())
+  } else {
+    None
+  }
+  Ok(Credentials::{ realm: realm, nonce: nonce, algorithm: algorithm, offered: offered, key: key.take_imm(), user_hash: user_hash })
+}
+
+///|
+fn verify_response(wire : Bytes, msg : stun::Message, auth : Option[Credentials], code : Int) -> Result[Unit, TurnError] {
+  let mut sha1 = false
+  let mut sha256 = false
+  for attr in msg.attributes {
+    match attr {
+      stun::Attribute::MessageIntegrity(_) => sha1 = true
+      stun::Attribute::MessageIntegritySha256(_) => sha256 = true
+      _ => ()
+    }
+  }
+  match auth {
+    None => {
+      if code != 401 || sha1 || sha256 { return Err(TurnError::Integrity) }
+    }
+    Some(auth) => {
+      if (code == 401 || code == 438) && !sha1 && !sha256 { return Ok(()) }
+      let key = auth.key.to_bytes()
+      let valid = if auth.offered is Some(_) {
+        sha256 && turn_stun(stun::verify_message_integrity_sha256(wire, key))?
+      } else {
+        sha1 && turn_stun(stun::verify_message_integrity(wire, key))?
+      }
+      if !valid { return Err(TurnError::Integrity) }
+    }
+  }
+  Ok(())
+}
+
+///|
+fn allocation_result(msg : stun::Message) -> Result[Allocation, TurnError] {
+  let mut relay : Option[PeerAddress] = None
+  let mut mapped : Option[PeerAddress] = None
+  let mut token : Option[ImmBytes] = None
+  for attr in msg.attributes {
+    if attr is stun::Attribute::XorMappedAddress(addr) {
+      if mapped is Some(_) { return Err(TurnError::InvalidAttribute) }
+      mapped = Some(match addr {
+        stun::SocketAddr::Ipv4(ip, port) => PeerAddress::Ipv4(ip, port)
+        stun::SocketAddr::Ipv6(ip, port) => PeerAddress::Ipv6(ip.to_imm(), port)
+      })
+    }
+    match decode_attribute(attr, msg.transaction_id)? {
+      Some(TurnAttribute::XorRelayedAddress(peer)) => {
+        if relay is Some(_) { return Err(TurnError::InvalidAttribute) }
+        relay = Some(peer)
+      }
+      Some(TurnAttribute::ReservationToken(bytes)) => {
+        if token is Some(_) { return Err(TurnError::InvalidAttribute) }
+        token = Some(bytes)
+      }
+      _ => ()
+    }
+  }
+  let seconds = response_lifetime(msg)?
+  match (relay, mapped) {
+    (Some(relay), Some(mapped)) => {
+      if seconds == 0U { return Err(TurnError::InvalidAttribute) }
+      Ok(Allocation::{ relay: relay, mapped: mapped, lifetime_seconds: seconds, reservation_token: token })
+    }
+    _ => Err(TurnError::InvalidAttribute)
+  }
+}
+
+///|
+fn response_lifetime(msg : stun::Message) -> Result[UInt, TurnError] {
+  let mut lifetime : Option[UInt] = None
+  for attr in msg.attributes {
+    if attr is stun::Attribute::Unknown(0x000D, raw) {
+      if lifetime is Some(_) || raw.length() != 4 { return Err(TurnError::InvalidAttribute) }
+      lifetime = Some(raw.read_u32_be(0))
+    }
+  }
+  match lifetime {
+    Some(seconds) => Ok(seconds)
+    None => Err(TurnError::InvalidAttribute)
+  }
+}
+
+///|
+fn update_binding(s : ClientState, channel : Int, peer : PeerAddress, now_ms : Int64) -> Unit {
+  let retained : Array[Binding] = []
+  for binding in s.bindings {
+    if binding.channel != channel && now_ms < binding.expires_at {
+      retained.push(binding)
+    }
+  }
+  retained.push(Binding::{ channel: channel, peer: peer, expires_at: now_ms + channel_lifetime_ms })
+  s.bindings = retained
+}
+
+///|
+fn successful(
+  s : ClientState,
+  msg : stun::Message,
+  request : TurnRequest,
+  now_ms : Int64,
+) -> Result[TurnEvent, TurnError] {
+  match request {
+    TurnRequest::Allocate(_, _, _, _) => {
+      let allocation = allocation_result(msg)?
+      s.allocation_expires = now_ms + allocation.lifetime_seconds.to_int64() * 1000L
+      s.bindings = []
+      Ok(TurnEvent::Allocated(allocation))
+    }
+    TurnRequest::Refresh(_) => {
+      let seconds = response_lifetime(msg)?
+      s.allocation_expires = now_ms + seconds.to_int64() * 1000L
+      if seconds == 0U { s.bindings = [] }
+      Ok(TurnEvent::Refreshed(seconds))
+    }
+    TurnRequest::CreatePermission(peer) => Ok(TurnEvent::PermissionCreated(peer))
+    TurnRequest::ChannelBind(channel, peer) => {
+      update_binding(s, channel, peer, now_ms)
+      Ok(TurnEvent::ChannelBound(channel, peer))
+    }
+  }
+}
+
+///| Process exactly one frame from the configured server. Supply a fresh
+///| transaction ID in retry_tx for an authentication retry; other frames ignore it.
+pub fn TurnClient::receive(self : TurnClient, wire : Bytes, retry_tx : Bytes, now_ms : Int64) -> Result[TurnAction, TurnError] {
+  if !valid_now(now_ms) { return Err(TurnError::InvalidState) }
+  self.state.with_lock(fn(s) {
+    if wire.length() >= 2 && valid_channel(wire.read_u16_be(0)) {
+      if now_ms >= s.allocation_expires { return Ok(TurnAction::Ignore) }
+      let data = decode_channel_data(wire, self.transport)?
+      for binding in s.bindings {
+        if binding.channel == data.channel && now_ms < binding.expires_at {
+          return Ok(TurnAction::Event(TurnEvent::PeerData(binding.peer, data.payload)))
+        }
+      }
+      return Ok(TurnAction::Ignore)
+    }
+    let msg = decode_turn_message(wire)?
+    if stun::message_class_eq(msg.msg_class, stun::MessageClass::Indication) &&
+    stun::message_method_eq(msg.method, stun::MessageMethod::Data) {
+      if now_ms >= s.allocation_expires { return Ok(TurnAction::Ignore) }
+      check_fingerprint(wire, msg)?
+      let (peer, payload) = decode_indication_attributes(msg)?
+      return Ok(TurnAction::Event(TurnEvent::PeerData(peer, payload)))
+    }
+    let pending = match s.pending {
+      Some(pending) => pending
+      None => return Ok(TurnAction::Ignore)
+    }
+    if now_ms >= pending.expires_at {
+      s.pending = None
+      return Ok(TurnAction::Event(TurnEvent::TimedOut))
+    }
+    if msg.transaction_id.to_imm() != pending.tx ||
+    !stun::message_method_eq(msg.method, request_method(pending.request)) {
+      return Ok(TurnAction::Ignore)
+    }
+    let code = match msg.msg_class {
+      stun::MessageClass::SuccessResponse => 0
+      stun::MessageClass::ErrorResponse => response_error(msg)?
+      _ => return Ok(TurnAction::Ignore)
+    }
+    check_fingerprint(wire, msg)?
+    verify_response(wire, msg, s.credentials, code)?
+    if code == 401 || code == 438 {
+      if (code == 401 && s.credentials is Some(_)) ||
+      (code == 438 && s.credentials is None) || pending.retries >= 3 {
+        s.pending = None
+        return Ok(TurnAction::Event(TurnEvent::AuthenticationExhausted))
+      }
+      if retry_tx.length() != 12 || retry_tx.to_imm() == pending.tx {
+        return Err(TurnError::InvalidState)
+      }
+      let auth = get_challenge(self, msg, s.credentials)?
+      let next = make_pending(self, pending.request, retry_tx, Some(auth), now_ms, pending.retries + 1)?
+      s.credentials = Some(auth)
+      s.pending = Some(next)
+      return Ok(TurnAction::Send(next.wire))
+    }
+    if code != 0 {
+      s.pending = None
+      if code == 437 {
+        s.allocation_expires = 0L
+        s.bindings = []
+      }
+      return Ok(TurnAction::Event(TurnEvent::Rejected(code)))
+    }
+    let event = successful(s, msg, pending.request, now_ms)?
+    s.pending = None
+    Ok(TurnAction::Event(event))
+  })
+}
+
+///| Advance the transaction timer. Stream connections time out without retransmitting.
+pub fn TurnClient::tick(self : TurnClient, now_ms : Int64) -> TurnAction {
+  self.state.with_lock(fn(s) {
+    let pending = match s.pending {
+      Some(pending) => pending
+      None => return TurnAction::Ignore
+    }
+    if now_ms >= pending.expires_at {
+      s.pending = None
+      return TurnAction::Event(TurnEvent::TimedOut)
+    }
+    if now_ms < pending.next_send { return TurnAction::Ignore }
+    let interval = pending.interval * 2L
+    let next = now_ms + interval
+    s.pending = Some(Pending::{
+      request: pending.request,
+      tx: pending.tx,
+      wire: pending.wire,
+      expires_at: pending.expires_at,
+      next_send: if next < pending.expires_at { next } else { pending.expires_at },
+      interval: interval,
+      retries: pending.retries,
+    })
+    TurnAction::Send(pending.wire)
+  })
+}
+
+///| Absolute time at which the caller should next call tick.
+pub fn TurnClient::deadline(self : TurnClient) -> Option[Int64] {
+  self.state.with_lock(fn(s) {
+    match s.pending {
+      Some(pending) => Some(pending.next_send)
+      None => None
+    }
+  })
+}

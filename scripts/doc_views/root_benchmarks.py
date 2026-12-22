@@ -15,7 +15,8 @@ GIF = "docs/data/gif_encode_bench.json"
 GIF_PLAY = "docs/data/gif_play_bench.json"
 RANGES = f"{HISTORY}/ranges.csv"
 RETEST = f"{HISTORY}/retest.json"
-SOURCES = (RANGES, RETEST, GIF, GIF_PLAY, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES,
+TURN = "docs/data/turn_bench.json"
+SOURCES = (RANGES, RETEST, GIF, GIF_PLAY, TURN, *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES,
            *folio_text_gate.SOURCES, *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES)
 
 SOURCE_COMMIT = "0e40f34d99e9774099fbc039245088ba772cdb44"
@@ -88,6 +89,7 @@ def validate(root):
     load_history(root)
     render_gif(root)
     render_gif_play(root)
+    render_turn(root)
 
 
 def source_link(start, end=None, label=None):
@@ -315,6 +317,39 @@ def render_sha1(root):
     return lines
 
 
+def render_turn(root):
+    data = read_json(root / TURN)
+    schema_version(data["schema_version"], 1)
+    lines = [
+        "### TURN",
+        "",
+        f"{data['host']}，固定 Pion 工具链 `{data['pionc'][:8]}`，对照 {data['go']}。"
+        "每项热身 1 次，交替测量 9 轮，每轮校验完整 stdout。",
+        f"[复现命令](packages/turn/bench/README.md) · [原始样本与 SHA-256]({TURN})",
+        "",
+        "| 负载 | 实现 | 中位数 (ms) | Min (ms) | P95 (ms) | MB/s | ns/包 | 峰值 RSS (MB) |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    names = {"channel": "ChannelData", "indication": "Send/Data", "allocate": "Allocate"}
+    for mode, label in names.items():
+        run = data["workloads"][mode]
+        if run["rounds"] != 9 or run["warmup"] != 1 or not re.fullmatch(r"[0-9a-f]{64}", run["sha256"]):
+            raise DocError(f"{TURN}: invalid {mode} run")
+        if [row["name"] for row in run["results"]] != ["Pion", "Go"]:
+            raise DocError(f"{TURN}: expected Pion and Go for {mode}")
+        for row in run["results"]:
+            if len(row["samples_ms"]) != run["rounds"]:
+                raise DocError(f"{TURN}: missing {mode} samples")
+            median, low, p95, throughput, ns, rss = (
+                finite_number(row[key]) for key in
+                ("median_ms", "min_ms", "p95_ms", "throughput_mb_s", "ns_per_op", "peak_rss_bytes")
+            )
+            name = "Go (pion/turn)" if row["name"] == "Go" else row["name"]
+            lines.append(f"| {label} | {name} | {median:.3f} | {low:.3f} | "
+                         f"{p95:.3f} | {throughput:.2f} | {ns:.2f} | {rss / 1e6:.2f} |")
+    return lines
+
+
 def render(root):
     ranges, retest = load_history(root)
     lines = [
@@ -332,6 +367,8 @@ def render(root):
         f"  [Folio 报告索引]({REPORTS['folio']})",
         "- Folio Text 覆盖文本提取、选区和输出一致性，按各自语料和参考实现查看。",
         f"  [Folio Text 门禁]({REPORTS['folio_text']}) · [数据索引]({folio_text_gate.SOURCES[0]})",
+        "",
+        *render_turn(root),
         "",
         *render_tiff(root),
         "",

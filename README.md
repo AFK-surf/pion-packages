@@ -26,7 +26,7 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 处理 PDF 时，安装 `folio` 可使用打开、查询、文本提取和渲染的完整接口。只提取文本的项目可以直接安装 `folio_text`。
 
 <!-- docs:begin:readme -->
-共 210 个注册包。
+共 211 个注册包。
 
 ### 结构化数据与序列化（18）
 
@@ -40,9 +40,9 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 
 [`argon2`](packages/argon2) · [`base64`](packages/base64) · [`crypto`](packages/crypto) · [`crypto_accel`](packages/crypto_accel) · [`hpke`](packages/hpke) · [`jwt`](packages/jwt) · [`mldsa87`](packages/mldsa87) · [`mlkem1024`](packages/mlkem1024) · [`mlkem768`](packages/mlkem768) · [`mlkem_core`](packages/mlkem_core) · [`noise`](packages/noise) · [`sha3`](packages/sha3) · [`sqlite_crypto`](packages/sqlite_crypto) · [`ssh`](packages/ssh) · [`totp`](packages/totp) · [`uuid`](packages/uuid)
 
-### 网络、HTTP、实时通信与代理（43）
+### 网络、HTTP、实时通信与代理（44）
 
-[`adb_proto`](packages/adb_proto) · [`cookie`](packages/cookie) · [`csp`](packages/csp) · [`disco`](packages/disco) · [`dns`](packages/dns) · [`email`](packages/email) · [`geodata`](packages/geodata) · [`http1`](packages/http1) · [`http2`](packages/http2) · [`http3`](packages/http3) · [`http_cache`](packages/http_cache) · [`http_client`](packages/http_client) · [`huffman`](packages/huffman) · [`idna`](packages/idna) · [`iroh_endpoint`](packages/iroh_endpoint) · [`iroh_relay`](packages/iroh_relay) · [`mainline_dht`](packages/mainline_dht) · [`masque`](packages/masque) · [`mdns`](packages/mdns) · [`mime`](packages/mime) · [`mqtt`](packages/mqtt) · [`netaddr`](packages/netaddr) · [`netstack`](packages/netstack) · [`portmapper`](packages/portmapper) · [`proxy`](packages/proxy) · [`psl`](packages/psl) · [`quic`](packages/quic) · [`resp`](packages/resp) · [`rtp`](packages/rtp) · [`sdp`](packages/sdp) · [`seep`](packages/seep) · [`seep_s3`](packages/seep_s3) · [`seep_webdav`](packages/seep_webdav) · [`sse`](packages/sse) · [`structured_fields`](packages/structured_fields) · [`stun`](packages/stun) · [`tailscale`](packages/tailscale) · [`tls13`](packages/tls13) · [`url`](packages/url) · [`webpki_roots`](packages/webpki_roots) · [`websocket`](packages/websocket) · [`wireguard`](packages/wireguard) · [`y_protocols`](packages/y_protocols)
+[`adb_proto`](packages/adb_proto) · [`cookie`](packages/cookie) · [`csp`](packages/csp) · [`disco`](packages/disco) · [`dns`](packages/dns) · [`email`](packages/email) · [`geodata`](packages/geodata) · [`http1`](packages/http1) · [`http2`](packages/http2) · [`http3`](packages/http3) · [`http_cache`](packages/http_cache) · [`http_client`](packages/http_client) · [`huffman`](packages/huffman) · [`idna`](packages/idna) · [`iroh_endpoint`](packages/iroh_endpoint) · [`iroh_relay`](packages/iroh_relay) · [`mainline_dht`](packages/mainline_dht) · [`masque`](packages/masque) · [`mdns`](packages/mdns) · [`mime`](packages/mime) · [`mqtt`](packages/mqtt) · [`netaddr`](packages/netaddr) · [`netstack`](packages/netstack) · [`portmapper`](packages/portmapper) · [`proxy`](packages/proxy) · [`psl`](packages/psl) · [`quic`](packages/quic) · [`resp`](packages/resp) · [`rtp`](packages/rtp) · [`sdp`](packages/sdp) · [`seep`](packages/seep) · [`seep_s3`](packages/seep_s3) · [`seep_webdav`](packages/seep_webdav) · [`sse`](packages/sse) · [`structured_fields`](packages/structured_fields) · [`stun`](packages/stun) · [`tailscale`](packages/tailscale) · [`tls13`](packages/tls13) · [`turn`](packages/turn) · [`url`](packages/url) · [`webpki_roots`](packages/webpki_roots) · [`websocket`](packages/websocket) · [`wireguard`](packages/wireguard) · [`y_protocols`](packages/y_protocols)
 
 ### 文档、富文本与排版（31）
 
