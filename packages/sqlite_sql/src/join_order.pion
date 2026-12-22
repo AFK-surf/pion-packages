@@ -26,6 +26,7 @@ fn ordered_join_predicate(where_clause : Option[Expr], alias : String, join_cols
 
 // Recompute a probe's mask only once the index and its ON guarantees are known.
 struct JoinProbeProjection {
+  has_order_by : Bool
   needed : (String, IndexMeta) -> Option[Array[Bool]]
 }
 
@@ -33,7 +34,7 @@ fn join_probe_projection[C : ReadCatalog](
   catalog : C, stmt : SelectStmt, tref : TableRef, cols : Array[BoundCol], proj_exprs : Array[Expr],
   aliases : Array[(String, Expr)], where_clause : Option[Expr], group_by : Array[Expr], having : Option[Expr],
 ) -> JoinProbeProjection {
-  JoinProbeProjection::{ needed: fn(alias, ix) {
+  JoinProbeProjection::{ has_order_by: stmt.order_by.length() > 0, needed: fn(alias, ix) {
     match build_select_table_projections(catalog, stmt, tref, cols, proj_exprs, aliases, where_clause,
       group_by, having, selected=Some((alias, ix))) {
       Some(map) => map.get(ascii_lower_string(alias))
@@ -418,4 +419,123 @@ fn join_probe_in_keys[C : ReadCatalog](
   }
   let distinct = distinct_index_keys(keys, coll)
   if distinct.length() <= 32 { Some(distinct) } else { None }
+}
+
+struct JoinScalarBound {
+  expr : Expr
+  affinity : Affinity
+  rhs_affinity : Affinity
+  coll : sqlite_verify_core::Collation
+  lower : Bool
+  inclusive : Bool
+}
+
+fn join_scalar_index_bound[C : ReadCatalog](
+  catalog : C, range : Option[(BinaryOp, Expr, Expr)], key : IndexColumn,
+  alias : String, cols : Array[BoundCol], ctx : EvalCtx,
+) -> Option[JoinScalarBound] {
+  guard range is Some((cmp, lhs, rhs)) && index_order_collation(key, cols) is Some(coll) &&
+  pick_comparison_collation_ctx(lhs, rhs, cols, ctx) is Ok(qcoll) else { return None }
+  let (op, expr) = if expr_matches_index_col(lhs, key.expr, alias) {
+    (cmp, rhs)
+  } else {
+    guard expr_matches_index_col(rhs, key.expr, alias) && flip_cmp_op(cmp) is Some(flipped) else { return None }
+    (flipped, lhs)
+  }
+  let affinity = expr_affinity(key.expr, cols)
+  let rhs_affinity = expr_affinity_ctx(catalog, expr, cols, ctx)
+  if !sqlite_verify_core::index_usable(
+    affinity_to_verify_index_aff(affinity), coll, qcoll, binop_to_index_pred(op),
+    affinity_to_verify_index_aff(rhs_affinity), false, true,
+  ) { return None }
+  Some(JoinScalarBound::{ expr, affinity, rhs_affinity, coll, lower: op is Gt || op is Ge, inclusive: op is Ge || op is Le })
+}
+
+// A one-sided range is the union of probes with the same prefix. Evaluate
+// every driver row first, then keep the widest bound for each equal prefix.
+fn probe_join_scalar_ranges[C : ReadCatalog](
+  catalog : C, schema : TableSchema, ix : IndexMeta, empty : BoundSource,
+  driver : BoundSource, tuples : Array[Array[Value]], sources : Array[Int],
+  key_colls : Array[sqlite_verify_core::Collation], bound : JoinScalarBound,
+  needed : Option[Array[Bool]], params : QueryParams, ctx : EvalCtx,
+) -> Result[Option[BoundSource], SqlError] {
+  let covering = match (needed, ctx.ext.seek_index_covering) {
+    (Some(mask), Some(seek)) if index_covers_needed_cols(schema, ix, empty.cols, mask) => Some((mask, seek))
+    _ => None
+  }
+  if covering is None && ctx.ext.seek_index_range is None { return Ok(None) }
+  let bounds : Array[Value] = []
+  let indices : Array[Int] = []
+  let probe_ctx = ctx.with_ext(CatalogExtHooks::{ ..ctx.ext, on_vm_step: None })
+  let mut previous = -1
+  let mut value = Value::Null
+  for i, source in sources {
+    if source != previous {
+      tick_vm_step(ctx.ext)?
+      let row = driver.rows[source]
+      let subs = if source < driver.row_subtypes.length() { driver.row_subtypes[source] } else { [] }
+      guard eval_expr_ctx(catalog, bound.expr, driver.cols, row, None, params, probe_ctx.with_row_subtypes(subs)) is Ok(raw) &&
+      safe_index_seek_value(raw, bound.affinity) is Some(key) else { return Ok(None) }
+      let compared = apply_comparison_affinities(Null, bound.affinity, raw, bound.rhs_affinity).1
+      if compare_values(key, compared, bound.coll) != 0 { return Ok(None) }
+      value = key
+      previous = source
+    }
+    bounds.push(value)
+    if !value.is_null() { indices.push(i) }
+  }
+  let sorted = merge_sort_by_index(indices, fn(a, b) { compare_value_tuples(tuples[a], tuples[b], key_colls) })
+  let candidates : Array[Row] = []
+  let mut pos = 0
+  while pos < sorted.length() {
+    let i = sorted[pos]
+    let mut widest = bounds[i]
+    pos = pos + 1
+    while pos < sorted.length() && compare_value_tuples(tuples[i], tuples[sorted[pos]], key_colls) == 0 {
+      let other = bounds[sorted[pos]]
+      let order = compare_values(other, widest, bound.coll)
+      if (bound.lower && order < 0) || (!bound.lower && order > 0) { widest = other }
+      pos = pos + 1
+    }
+    let limit = Some((widest, bound.inclusive))
+    let lo = if bound.lower { limit } else { None }
+    let hi = if bound.lower { None } else { limit }
+    let visit = fn(row : Row) -> Result[Bool, SqlError] {
+      tick_vm_step(ctx.ext)?
+      candidates.push(row)
+      Ok(true)
+    }
+    match covering {
+      Some((mask, seek)) => seek(ix.name, tuples[i], lo, hi, mask, visit)?
+      None => {
+        guard ctx.ext.seek_index_range is Some(seek) else { return Ok(None) }
+        seek(ix.name, tuples[i], lo, hi, visit)?
+      }
+    }
+  }
+  let has_rid = !schema.without_rowid
+  let rows : Array[EvalRow] = []
+  for row in rows_in_table_order(schema, candidates) {
+    rows.push(EvalRow::{ values: row.values, table_rowids: [(empty.cols[0].table_alias, has_rid, row.rowid)] })
+  }
+  Ok(Some(BoundSource::{ ..empty, rows }))
+}
+
+fn join_probe_covering_tie[C : ReadCatalog](
+  catalog : C, schema : TableSchema, ix : IndexMeta, prev : IndexMeta,
+  keys : Array[JoinProbeCol], prev_keys : Array[JoinProbeCol], covering : Bool, prev_covering : Bool,
+) -> Bool {
+  if schema.without_rowid || covering == prev_covering || keys.length() != prev_keys.length() { return false }
+  for probe in [keys, prev_keys] {
+    let mut has_in = false
+    for key in probe {
+      if key is ProbeIn(values, _) {
+        if values.length() != 1 { return false }
+        has_in = true
+      }
+    }
+    if !has_in { return false }
+  }
+  read_stat1_for_index(catalog, schema.name, ix.name) is None &&
+  read_stat1_for_index(catalog, schema.name, prev.name) is None
 }
