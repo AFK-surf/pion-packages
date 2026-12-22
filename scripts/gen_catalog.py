@@ -236,6 +236,8 @@ PACKAGE_META = {
              ["map", "maps", "hashmap", "dictionary", "entries", "merge", "invert", "go-maps", "映射"]),
     "portmapper": ("web-net", "Sans-IO NAT-PMP (RFC 6886), PCP (RFC 6887), UPnP IGD codecs and a renewing port mapper state machine",
                    ["portmapper", "nat-pmp", "pcp", "upnp", "igd", "ssdp", "soap", "port-forwarding", "端口映射"]),
+    "par": ("core-utils", "Data parallelism on scoped threads: ordered map, fallible map with stable errors, bounded producer pipeline",
+            ["parallel", "threads", "map", "pipeline", "workers", "backpressure", "concurrency", "scope"]),
     "progress": ("core-utils", "Sans-IO progress bars and spinners: indicatif templates, rate/ETA, human bytes/durations, redraw and log mode",
                  ["progress", "progress-bar", "bar", "spinner", "indicatif", "eta", "bytes", "duration", "throttle", "terminal", "进度条"]),
     "markdown": ("markup-docs", "CommonMark + GFM Markdown parser, stream parser, AST serializer, HTML renderer, plain-text preview and math",
