@@ -530,7 +530,7 @@ pub struct Segment {
 
 fn BlindKeys::seal_segment(
   self : BlindKeys, identity : DeviceIdentity, generation : Int64, sequence : Int64, previous : Bytes,
-  batch : dstate_sync::DeltaBatch, nonce : Bytes, randomness : Bytes, catalog : Bool = false,
+  batch : dstate_sync::DeltaBatch, nonce : Bytes, randomness : Bytes, catalog : Bool = false, checkpoint_more : Bool = false,
 ) -> Result[BlindObject, SeepError] {
   let writer = identity.card.fingerprint
   let name = if catalog { self.catalog_segment_path(writer, sequence)? } else { self.segment_path(writer, generation, sequence)? }
@@ -539,7 +539,9 @@ fn BlindKeys::seal_segment(
   let out = Writer::new(state_piece_budget - segment_signature_bytes - 28)
   out.raw(writer)
   out.i64(generation)
-  out.i64(sequence)
+  // In a forced checkpoint, a negative wire sequence marks an initial piece
+  // that requires a later piece. The object name always uses the positive number.
+  out.i64(if checkpoint_more { -sequence } else { sequence })
   encode_fixed(out, previous, 32)?
   out.raw(encoded)
   let body = out.finish()?
@@ -552,6 +554,13 @@ fn BlindKeys::seal_segment(
 fn BlindKeys::open_segment(
   self : BlindKeys, roster : SignedRoster, name : String, data : Bytes, catalog : Bool = false,
 ) -> Result[Segment, SeepError] {
+  let (segment, _) = self.read_segment(roster, name, data, catalog=catalog)?
+  Ok(segment)
+}
+
+fn BlindKeys::read_segment(
+  self : BlindKeys, roster : SignedRoster, name : String, data : Bytes, catalog : Bool = false,
+) -> Result[(Segment, Bool), SeepError] {
   if roster.domain.id != self.domain.id || roster.epoch_id() != self.epoch { return Err(SeepError::Authentication) }
   if data.length() > state_piece_budget { return Err(SeepError::Limit) }
   let plain = self.open_object(name, data)?
@@ -561,7 +570,10 @@ fn BlindKeys::open_segment(
   let r = Reader::new(body)
   let writer = r.take(32)?
   let generation = r.i64()?
-  let sequence = r.i64()?
+  let wire_sequence = r.i64()?
+  if wire_sequence == -9223372036854775807L - 1L || catalog && wire_sequence < 0L { return Err(SeepError::InvalidFrame) }
+  let checkpoint_more = wire_sequence < 0L
+  let sequence = if checkpoint_more { -wire_sequence } else { wire_sequence }
   let previous = r.take(32)?
   let expected = if catalog { self.catalog_segment_path(writer, sequence)? } else { self.segment_path(writer, generation, sequence)? }
   guard roster.member(writer) is Some(member) && member.can_write() &&
@@ -570,7 +582,7 @@ fn BlindKeys::open_segment(
     return Err(SeepError::Authentication)
   }
   let batch = decode_delta_batch(r.take(r.remaining())?)?
-  Ok(Segment::{writer, generation, sequence, previous, id: crypto::blake3(data), batch})
+  Ok((Segment::{writer, generation, sequence, previous, id: crypto::blake3(data), batch}, checkpoint_more))
 }
 
 ///| Seal one piece of a catalog checkpoint in the current storage generation.
@@ -593,6 +605,12 @@ struct BlindHead {
   id : Bytes
 }
 
+struct CheckpointCollision {
+  generation : Int64
+  sequence : Int64
+  observed_id : Option[Bytes]
+}
+
 struct PublishWork {
   target : dstate_sync::SyncStore
   object : BlindObject
@@ -600,6 +618,8 @@ struct PublishWork {
   nonce : Bytes
   randomness : Bytes
   pager : Option[DeltaPager]
+  checkpoint : Bool
+  checkpoint_more : Bool
 }
 
 struct UploadBlob {
@@ -635,10 +655,12 @@ pub struct BlindReplica {
   priv heads : Map[String, BlindHead]
   priv available : Map[String, Bool]
   priv mut publishing : Option[PublishWork]
+  priv mut recovery : Option[CheckpointCollision]
   priv mut uploading : Option[UploadBlob]
   priv mut listed : Array[String]
   priv mut list_offset : Int
   priv mut scan : Option[(String, Option[String])]
+  priv mut scan_checkpoint : Option[(BlindHead, dstate_sync::SyncStore)]
 }
 
 pub fn BlindReplica::new(keys : BlindKeys, roster : SignedRoster, identity : DeviceIdentity) -> Result[BlindReplica, SeepError] {
@@ -649,7 +671,7 @@ pub fn BlindReplica::new(keys : BlindKeys, roster : SignedRoster, identity : Dev
   Ok(BlindReplica::{
     keys, roster, identity, known: dstate_sync::SyncStore::new(), published: dstate_sync::SyncStore::new(),
     gen: 1L, seq: 0L, prev: Bytes::new(32), heads: Map::new(), available: Map::new(),
-    publishing: None, uploading: None, listed: [], list_offset: 0, scan: None,
+    publishing: None, recovery: None, uploading: None, listed: [], list_offset: 0, scan: None, scan_checkpoint: None,
   })
 }
 
@@ -677,58 +699,75 @@ fn BlindReplica::missing(self : BlindReplica, target : dstate_sync::SyncStore, e
 
 fn BlindReplica::publish(
   self : BlindReplica, snapshot : dstate_sync::SyncStore, nonce : Bytes, randomness : Bytes, effects : Array[BlindEffect],
+  new_generation : Option[Int64] = None,
 ) -> Result[Unit, SeepError] {
+  if self.recovery.is_some() { return Err(SeepError::BlindRescanRequired) }
   if !self.can_publish() || self.publishing.is_some() || self.uploading.is_some() { return Err(SeepError::State) }
   let target = self.known.clone()
   let submitted = dstate_sync::extract_delta_ctx(snapshot, dstate_sync::DotContext::new())
   if target.apply_batch_checked(submitted).is_err() { return Err(SeepError::InvalidFrame) }
   if self.missing(target, effects) { return Ok(()) }
-  if self.seq == 9223372036854775807L { return Err(SeepError::Limit) }
-  if self.seq > 0L && state_summary(target, self.keys.key, self.roster.tip(), self.keys.epoch) ==
+  let (generation, head) = match new_generation {
+    Some(generation) => (generation, empty_blind_head())
+    None => (self.gen, BlindHead::{sequence: self.seq, id: self.prev})
+  }
+  if head.sequence == 9223372036854775807L { return Err(SeepError::Limit) }
+  if head.sequence > 0L && state_summary(target, self.keys.key, self.roster.tip(), self.keys.epoch) ==
   state_summary(self.published, self.keys.key, self.roster.tip(), self.keys.epoch) {
     return Ok(())
   }
-  let context = if self.seq == 0L { dstate_sync::DotContext::new() } else { self.published.causal_context() }
+  let context = if head.sequence == 0L { dstate_sync::DotContext::new() } else { self.published.causal_context() }
   let delta = dstate_sync::extract_delta_ctx(target, context)
+  let checkpoint = generation > 1L && head.sequence == 0L
   if delta_fits(delta)? {
-    return self.publish_piece(target, delta, nonce, randomness, None, effects)
+    return self.publish_piece(target, delta, nonce, randomness, None, generation, head, checkpoint, effects)
   }
   let pager = DeltaPager::new(delta)?
-  self.publish_piece(target, pager.take()?, nonce, randomness, Some(pager), effects)
+  self.publish_piece(target, pager.take()?, nonce, randomness, Some(pager), generation, head, checkpoint, effects)
 }
+
+fn empty_blind_head() -> BlindHead { BlindHead::{sequence: 0L, id: Bytes::new(32)} }
 
 fn BlindReplica::publish_piece(
   self : BlindReplica, target : dstate_sync::SyncStore, delta : dstate_sync::DeltaBatch,
-  nonce : Bytes, randomness : Bytes, pager : Option[DeltaPager], effects : Array[BlindEffect],
+  nonce : Bytes, randomness : Bytes, pager : Option[DeltaPager], generation : Int64, head : BlindHead,
+  checkpoint : Bool, effects : Array[BlindEffect],
 ) -> Result[Unit, SeepError] {
-  if self.seq == 9223372036854775807L { return Err(SeepError::Limit) }
-  let object = self.keys.seal_segment(self.identity, self.gen, self.seq + 1L, self.prev, delta, nonce, randomness)?
+  if head.sequence == 9223372036854775807L { return Err(SeepError::Limit) }
+  let sequence = head.sequence + 1L
+  let checkpoint_more = checkpoint && pager is Some(rest) && rest.has_more()
+  let object = self.keys.seal_segment(self.identity, generation, sequence, head.id, delta, nonce, randomness, checkpoint_more=checkpoint_more)?
   let segment = Segment::{
-    writer: self.identity.card.fingerprint, generation: self.gen, sequence: self.seq + 1L,
-    previous: self.prev, id: crypto::blake3(object.bytes), batch: delta,
+    writer: self.identity.card.fingerprint, generation, sequence,
+    previous: head.id, id: crypto::blake3(object.bytes), batch: delta,
   }
-  self.publishing = Some(PublishWork::{target, object, segment, nonce: owned(nonce), randomness: owned(randomness), pager})
+  self.publishing = Some(PublishWork::{target, object, segment, nonce: owned(nonce), randomness: owned(randomness), pager, checkpoint, checkpoint_more})
   effects.push(BlindEffect::Create(object.name, owned(object.bytes)))
   Ok(())
 }
 
-fn BlindReplica::ingest(self : BlindReplica, segment : Segment) -> Result[Bool, SeepError] {
-  let head = self.keys.writer_generation_dir(segment.writer, segment.generation)?
-  let previous = self.heads.get(head)
-  match previous {
-    Some(entry) => {
-      if segment.sequence < entry.sequence { return Ok(false) }
-      if segment.sequence == entry.sequence {
-        if segment.id != entry.id { return Err(SeepError::Authentication) }
-        return Ok(false)
-      }
-      if segment.sequence - 1L != entry.sequence || segment.previous != entry.id { return Err(SeepError::State) }
-    }
-    None => if segment.sequence != 1L || !zero_tail(segment.previous, 0) { return Err(SeepError::State) }
-  }
-  guard self.known.apply_batch_checked(segment.batch) is Ok(outcome) else { return Err(SeepError::InvalidFrame) }
-  self.heads.set(head, BlindHead::{sequence: segment.sequence, id: segment.id})
+fn Segment::head(self : Segment) -> BlindHead { BlindHead::{sequence: self.sequence, id: self.id} }
+
+fn Segment::follows(self : Segment, head : BlindHead) -> Bool {
+  self.sequence - 1L == head.sequence && self.previous == head.id
+}
+
+fn apply_blind_batch(store : dstate_sync::SyncStore, batch : dstate_sync::DeltaBatch) -> Result[Bool, SeepError] {
+  guard store.apply_batch_checked(batch) is Ok(outcome) else { return Err(SeepError::InvalidFrame) }
   Ok(outcome.entries_changed != 0 || outcome.ctx_advanced)
+}
+
+fn BlindReplica::ingest(self : BlindReplica, segment : Segment) -> Result[Bool, SeepError] {
+  let dir = self.keys.writer_generation_dir(segment.writer, segment.generation)?
+  let head = self.heads.get(dir).unwrap_or(empty_blind_head())
+  if segment.sequence < head.sequence { return Ok(false) }
+  if segment.sequence == head.sequence {
+    return if segment.id == head.id { Ok(false) } else { Err(SeepError::Authentication) }
+  }
+  if !segment.follows(head) { return Err(SeepError::State) }
+  let changed = apply_blind_batch(self.known, segment.batch)?
+  self.heads.set(dir, segment.head())
+  Ok(changed)
 }
 
 fn upload_object(upload : UploadBlob, object : BlindObject, effects : Array[BlindEffect]) -> Unit {
@@ -758,15 +797,11 @@ fn BlindReplica::advance_upload(self : BlindReplica, upload : UploadBlob, effect
   self.next_upload(upload, effects)
 }
 
-fn BlindReplica::advance_generation(
-  self : BlindReplica, work : PublishWork, effects : Array[BlindEffect],
+fn BlindReplica::require_collision_rescan(
+  self : BlindReplica, segment : Segment, observed_id : Option[Bytes],
 ) -> Result[Unit, SeepError] {
-  if self.gen == 9223372036854775807L { return Err(SeepError::Limit) }
-  self.gen = self.gen + 1L
-  self.seq = 0L
-  self.prev = Bytes::new(32)
-  self.published = dstate_sync::SyncStore::new()
-  self.publish(work.target, work.nonce, work.randomness, effects)
+  self.recovery = Some(CheckpointCollision::{generation: segment.generation, sequence: segment.sequence, observed_id})
+  Err(SeepError::BlindRescanRequired)
 }
 
 fn BlindReplica::get(self : BlindReplica, name : String, data : Option[Bytes], effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
@@ -780,26 +815,16 @@ fn BlindReplica::get(self : BlindReplica, name : String, data : Option[Bytes], e
   }
   if self.publishing is Some(work) && work.object.name == name {
     self.publishing = None
-    guard data is Some(bytes) else {
-      effects.push(BlindEffect::Fault(SeepError::Storage))
-      return self.advance_generation(work, effects)
-    }
+    guard data is Some(bytes) else { return self.require_collision_rescan(work.segment, None) }
     if bytes == work.object.bytes { return self.commit_publication(work, effects) }
-    let segment = match self.keys.open_segment(self.roster, name, bytes) {
-      Ok(seg) => seg
-      Err(err) => {
-        effects.push(BlindEffect::Fault(err))
-        return self.advance_generation(work, effects)
-      }
+    guard self.keys.read_segment(self.roster, name, bytes) is Ok((segment, checkpoint_more)) else {
+      return self.require_collision_rescan(work.segment, None)
     }
-    if segment.previous == work.segment.previous &&
+    if segment.previous == work.segment.previous && checkpoint_more == work.checkpoint_more &&
     encode_delta_batch(segment.batch)? == encode_delta_batch(work.segment.batch)? {
       return self.commit_segment(work, segment, effects)
     }
-    if self.ingest(segment) is Err(err) {
-      effects.push(BlindEffect::Fault(err))
-    }
-    return self.advance_generation(work, effects)
+    return self.require_collision_rescan(segment, Some(segment.id))
   }
   if self.list_offset < self.listed.length() && self.listed[self.list_offset] == name {
     let result = self.ingest_object(name, data)
@@ -807,7 +832,10 @@ fn BlindReplica::get(self : BlindReplica, name : String, data : Option[Bytes], e
     match result {
       Ok(true) => effects.push(BlindEffect::Changed)
       Ok(false) => ()
-      Err(error) => effects.push(BlindEffect::Fault(error))
+      Err(error) => {
+        self.scan_checkpoint = None
+        effects.push(BlindEffect::Fault(error))
+      }
     }
     self.next_scan(effects)
     return Ok(())
@@ -817,7 +845,20 @@ fn BlindReplica::get(self : BlindReplica, name : String, data : Option[Bytes], e
 
 fn BlindReplica::ingest_object(self : BlindReplica, name : String, data : Option[Bytes]) -> Result[Bool, SeepError] {
   guard data is Some(bytes) else { return Err(SeepError::Storage) }
-  self.ingest(self.keys.open_segment(self.roster, name, bytes)?)
+  let (segment, checkpoint_more) = self.keys.read_segment(self.roster, name, bytes)?
+  if self.scan_checkpoint.is_none() && !checkpoint_more { return self.ingest(segment) }
+  let (head, staged) = self.scan_checkpoint.unwrap_or((empty_blind_head(), dstate_sync::SyncStore::new()))
+  if !segment.follows(head) { return Err(SeepError::State) }
+  let _ = apply_blind_batch(staged, segment.batch)?
+  if checkpoint_more {
+    self.scan_checkpoint = Some((segment.head(), staged))
+    return Ok(false)
+  }
+  let dir = self.keys.writer_generation_dir(segment.writer, segment.generation)?
+  let changed = apply_blind_batch(self.known, dstate_sync::extract_delta_ctx(staged, dstate_sync::DotContext::new()))?
+  self.heads.set(dir, segment.head())
+  self.scan_checkpoint = None
+  Ok(changed)
 }
 
 fn BlindReplica::commit_publication(self : BlindReplica, work : PublishWork, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
@@ -825,14 +866,27 @@ fn BlindReplica::commit_publication(self : BlindReplica, work : PublishWork, eff
 }
 
 fn BlindReplica::commit_segment(self : BlindReplica, work : PublishWork, segment : Segment, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
-  let _ = self.ingest(segment)?
+  self.publishing = None
+  if work.checkpoint {
+    if work.pager is Some(pager) && pager.has_more() {
+      return self.publish_piece(work.target, pager.take()?, work.nonce, work.randomness, Some(pager),
+        segment.generation, segment.head(), true, effects)
+    }
+    let dir = self.keys.writer_generation_dir(segment.writer, segment.generation)?
+    let _ = apply_blind_batch(self.known, dstate_sync::extract_delta_ctx(work.target, dstate_sync::DotContext::new()))?
+    self.heads.set(dir, segment.head())
+    self.published = work.target
+  } else {
+    let _ = self.ingest(segment)?
+    let _ = apply_blind_batch(self.published, segment.batch)?
+  }
+  self.gen = segment.generation
   self.seq = segment.sequence
   self.prev = segment.id
-  if self.published.apply_batch_checked(segment.batch).is_err() { return Err(SeepError::InvalidFrame) }
-  self.publishing = None
   effects.push(BlindEffect::Changed)
   if work.pager is Some(pager) && pager.has_more() {
-    self.publish_piece(work.target, pager.take()?, work.nonce, work.randomness, Some(pager), effects)?
+    self.publish_piece(work.target, pager.take()?, work.nonce, work.randomness, Some(pager),
+      segment.generation, segment.head(), false, effects)?
   } else {
     self.published = work.target
   }
@@ -846,6 +900,7 @@ fn BlindReplica::next_scan(self : BlindReplica, effects : Array[BlindEffect]) ->
     effects.push(BlindEffect::List(dir, Some(cursor), blind_list_limit))
   } else {
     self.scan = None
+    self.scan_checkpoint = None
   }
 }
 
@@ -938,5 +993,192 @@ fn BlindReplica::handle(self : BlindReplica, event : BlindEvent, effects : Array
       for name in plan.names { effects.push(BlindEffect::Delete(name)) }
     }
   }
+  Ok(())
+}
+
+///| Start a new per-writer generation with a compact snapshot, even if the
+///| submitted store has no changes. A checkpoint is committed only after the
+///| shelf acknowledges every piece. Handle returned effects just as for Publish.
+///| On `BlindRescanRequired`, call `scan_writer` with the local fingerprint and
+///| retry with the original submitted store after recovering the winning chain.
+pub fn BlindReplica::force_new_generation(
+  self : BlindReplica, snapshot : dstate_sync::SyncStore, nonce : Bytes, randomness : Bytes,
+) -> Array[BlindEffect] {
+  let reserved = self.gen > 1L && self.seq == 0L
+  if !reserved && self.gen == 9223372036854775807L { return [BlindEffect::Fault(SeepError::Limit)] }
+  let generation = if reserved { self.gen } else { self.gen + 1L }
+  let effects : Array[BlindEffect] = []
+  if self.publish(snapshot, nonce, randomness, effects, new_generation=Some(generation)) is Err(err) {
+    effects.push(BlindEffect::Fault(err))
+  }
+  effects
+}
+
+fn blind_list_names[S : BlindStore](store : S, dir : String) -> Result[Array[String], SeepError] {
+  let names : Array[String] = []
+  let cursors : Map[String, Bool] = Map::new()
+  let mut cursor : Option[String] = None
+  while true {
+    let page = store.list(dir, cursor, blind_list_limit)?
+    if page.names.length() > blind_list_limit || page.names.length() == 0 && page.next.is_some() {
+      return Err(SeepError::Storage)
+    }
+    for name in page.names {
+      if !name.starts_with(dir) || name.length() != dir.length() + 39 ||
+      name.slice(dir.length() + 19, dir.length() + 20) != "/" {
+        return Err(SeepError::InvalidFrame)
+      }
+      names.push(name)
+    }
+    guard page.next is Some(next) else { break }
+    if cursors.get(next).is_some() { return Err(SeepError::Storage) }
+    cursors.set(next, true)
+    cursor = Some(next)
+  }
+  names.sort()
+  Ok(names)
+}
+
+fn blind_generation_number(dir : String, name : String) -> Result[Int64, SeepError] {
+  let generation = decimal(name.slice(dir.length(), dir.length() + 19).to_bytes())?
+  if generation <= 0L { return Err(SeepError::InvalidFrame) }
+  Ok(generation)
+}
+
+fn blind_sequence_number(dir : String, name : String) -> Result[Int64, SeepError] {
+  let sequence = decimal(name.slice(dir.length(), name.length()).to_bytes())?
+  if sequence <= 0L { return Err(SeepError::InvalidFrame) }
+  Ok(sequence)
+}
+
+fn BlindReplica::scan_generation[S : BlindStore](
+  self : BlindReplica, store : S, dir : String, names : Array[String], start : Int, end : Int, saved : BlindHead,
+  own_generation : Option[Int64], collision : Option[CheckpointCollision] = None,
+) -> Result[Option[Bool], SeepError] {
+  let mut head = saved
+  let mut staged : Option[dstate_sync::SyncStore] = None
+  let mut changed = false
+  let mut incomplete_checkpoint = false
+  let mut previous = 0L
+  for index in start..<end {
+    let name = names[index]
+    let sequence = blind_sequence_number(dir, name)?
+    if sequence == previous { return Err(SeepError::Storage) }
+    previous = sequence
+    if sequence <= head.sequence { continue }
+    if sequence - 1L != head.sequence { return Err(SeepError::State) }
+    guard store.get(name)? is Some(bytes) else { return Err(SeepError::Storage) }
+    let (segment, checkpoint_more) = self.keys.read_segment(self.roster, name, bytes)?
+    if collision is Some(required) && sequence == required.sequence &&
+    required.observed_id is Some(id) && segment.id != id {
+      return Err(SeepError::Authentication)
+    }
+    if !segment.follows(head) || checkpoint_more && head.sequence > 0L && !incomplete_checkpoint {
+      return Err(SeepError::State)
+    }
+    let target = match staged {
+      Some(target) => target
+      None => match own_generation {
+        Some(generation) =>
+        if generation == self.gen && saved.sequence > 0L { self.published.clone() } else { dstate_sync::SyncStore::new() }
+        None => self.known.clone()
+      }
+    }
+    if apply_blind_batch(target, segment.batch)? { changed = true }
+    head = segment.head()
+    staged = Some(target)
+    incomplete_checkpoint = checkpoint_more
+  }
+  if incomplete_checkpoint || collision is Some(required) && head.sequence < required.sequence { return Ok(None) }
+  if staged is Some(target) {
+    if own_generation is Some(generation) {
+      let delta = dstate_sync::extract_delta_ctx(target, dstate_sync::DotContext::new())
+      changed = apply_blind_batch(self.known, delta)?
+      self.published = target
+      self.gen = generation
+      self.seq = head.sequence
+      self.prev = head.id
+    } else {
+      self.known = target
+    }
+    self.heads.set(dir, head)
+  }
+  Ok(Some(changed))
+}
+
+///| Restore a writer from the newest complete generation. A missing prefix of
+///| an unobserved generation cannot seed a scan. Once a chain starts, every
+///| subsequent segment must extend it without gaps, and incomplete checkpoints
+///| are discarded without publishing partial state. Scanning the local writer
+///| also restores its publication cursor and incremental baseline.
+pub fn BlindReplica::scan_writer[S : BlindStore](self : BlindReplica, store : S, fingerprint : Bytes) -> Result[Bool, SeepError] {
+  if self.scan.is_some() || self.publishing.is_some() || !self.roster.can_write(fingerprint) { return Err(SeepError::State) }
+  let prefix = self.keys.writer_dir(fingerprint)
+  let names = blind_list_names(store, prefix)?
+  let own_writer = fingerprint == self.identity.card.fingerprint
+  let mut recovered = false
+  if own_writer && self.recovery is Some(collision) {
+    let dir = self.keys.writer_generation_dir(fingerprint, collision.generation)?
+    let matched : Array[String] = []
+    for name in names { if name.starts_with(dir) { matched.push(name) } }
+    if matched.length() == 0 || blind_sequence_number(dir, matched[0])? != 1L { return Err(SeepError::BlindRescanRequired) }
+    guard self.scan_generation(store, dir, matched, 0, matched.length(), empty_blind_head(),
+      Some(collision.generation), collision=Some(collision))? is Some(changed) else {
+      return Err(SeepError::BlindRescanRequired)
+    }
+    recovered = changed
+  }
+  let mut floor = if own_writer { self.gen } else { 0L }
+  for known in self.heads.keys() {
+    if known.starts_with(prefix) {
+      let number = blind_generation_number(prefix, known)?
+      if number > floor { floor = number }
+    }
+  }
+  let mut end = names.length()
+  let mut missing_prefix = false
+  while end > 0 {
+    let last = names[end - 1]
+    let generation = blind_generation_number(prefix, last)?
+    if generation < floor { break }
+    let dir = last.slice(0, prefix.length() + 20)
+    let mut start = end - 1
+    while start > 0 && names[start - 1].starts_with(dir) { start = start - 1 }
+    let head = if own_writer {
+      if generation == self.gen { BlindHead::{sequence: self.seq, id: self.prev} } else { empty_blind_head() }
+    } else {
+      self.heads.get(dir).unwrap_or(empty_blind_head())
+    }
+    if head.sequence == 0L && blind_sequence_number(dir, names[start])? != 1L {
+      missing_prefix = true
+    } else if self.scan_generation(store, dir, names, start, end, head, if own_writer { Some(generation) } else { None })? is Some(changed) {
+      if own_writer { self.recovery = None }
+      return Ok(recovered || changed)
+    }
+    end = start
+  }
+  if own_writer && self.recovery.is_some() { return Err(SeepError::BlindRescanRequired) }
+  if missing_prefix { return Err(SeepError::State) }
+  Ok(false)
+}
+
+///| Explicitly recover from a collision whose winning chain cannot be read.
+///| Call only after confirming locally that the upload never completed, or
+///| after obtaining the complete recovered snapshot from a trusted online
+///| peer. A shelf's listing alone cannot establish either condition. Back off
+///| between failed recovery attempts. The next publish starts a full
+///| checkpoint beyond both the current and blocked generations.
+pub fn BlindReplica::abandon_unreachable_generation(
+  self : BlindReplica, snapshot : dstate_sync::SyncStore,
+) -> Result[Unit, SeepError] {
+  guard self.recovery is Some(collision) && self.can_publish() && self.scan.is_none() &&
+  self.publishing.is_none() && self.uploading.is_none() else { return Err(SeepError::State) }
+  let last = if self.gen > collision.generation { self.gen } else { collision.generation }
+  if last == 9223372036854775807L { return Err(SeepError::Limit) }
+  let _ = apply_blind_batch(self.known, dstate_sync::extract_delta_ctx(snapshot, dstate_sync::DotContext::new()))?
+  self.gen = last + 1L
+  self.seq = 0L
+  self.prev = Bytes::new(32)
+  self.recovery = None
   Ok(())
 }
