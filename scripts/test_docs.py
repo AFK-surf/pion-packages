@@ -182,6 +182,57 @@ class DocsTests(unittest.TestCase):
         self.assertIn(f"{path}:3: benchmark result table", errors)
         self.assertIn("stale benchmark result table", errors)
 
+    def test_measurement_tables_are_frozen_outside_generated_blocks(self):
+        wireguard = (
+            "| Metric | Before | After | Change |\n"
+            "| --- | ---: | ---: | ---: |\n"
+            "| Heap bytes allocated per TransportScratch pair | 0 | 0 | 0 |\n"
+            "| Heap bytes allocated per Peer event pair | 5,056 | 4,896 | −160 (−3.16%) |\n"
+            "| Release Wasm smoke build | 86,673 B | 85,965 B | −708 B (−0.82%) |\n"
+        )
+        folio = (
+            "| Comparison | Differences |\n"
+            "|---|---|\n"
+            "| Manifest Linux Native / macOS Native / Wasm vs golden | 0 / 201 each |\n"
+            "| Custom Folio Linux vs macOS Native | 0 / 638 |\n"
+            "| Custom Folio Wasm vs either Native (supported or expected errors) | 0 / 628 |\n"
+            "| Custom Folio Wasm vs locked Rust Wasm (supported or expected errors) | 0 / 628 |\n"
+            "| Custom Folio vs Rust Linux Native, supported | 114 / 616 |\n"
+            "| Custom Folio vs Rust macOS Native, supported | 115 / 616 |\n"
+        )
+        cases = (
+            ("wireguard", "packages/wireguard/BENCHMARKS.md", wireguard,
+             "| Another Wasm build | 82,000 B | 81,000 B | −1,000 B |\n"),
+            ("folio", "packages/folio/bench/reports/w4-track-bo-ad4975b3-gate.md", folio,
+             "| Another comparison | 0 / 12 |\n"),
+            ("gate", "packages/folio_text/bench/GATE.md",
+             "| Stage | Size |\n|---|---:|\n| A | 512 B |\n",
+             "| B | 768 B |\n"),
+            ("root", "BENCHMARKS.md", "| Clock |\n|---:|\n", "1.5 s\n"),
+        )
+        for _, path, table, _ in cases:
+            self.put(path, table)
+        _, allowances = inspect_markdown(self.root, {}, {})
+        for _, path, _, _ in cases:
+            self.assertEqual(sum(allowances[path]["benchmark result table"].values()), 1)
+        self.put(BASELINE, json_text({"schema_version": 1, "paths": allowances}))
+        self.assertEqual(self.invoke("--check"), (0, "", ""))
+
+        for scope, path, table, row in cases:
+            with self.subTest(path=path):
+                changed = table + row
+                self.put(path, changed)
+                status, _, errors = self.invoke("--check")
+                self.assertEqual(status, 1)
+                self.assertIn(f"{path}:1: benchmark result table", errors)
+                self.assertIn("stale benchmark result table", errors)
+
+                self.make_view(scope, path, changed)
+                self.put(path, f"<!-- docs:begin:{scope} -->\n{changed}<!-- docs:end:{scope} -->\n")
+                del allowances[path]
+                self.put(BASELINE, json_text({"schema_version": 1, "paths": allowances}))
+                self.assertEqual(self.invoke("--check"), (0, "", ""))
+
     def test_audit_track_usage_is_not_a_journal(self):
         self.put("packages/mp4/audit/REPORT.md",
                  "### P2-4: `traf` for a track the init segment does not declare is accepted silently\n")
