@@ -1,0 +1,617 @@
+///| Send side: message queues, fragmentation, retransmission, partial reliability and congestion control
+///| (RFC 9260 §6 and §7, RFC 3758). Sizes count user data.
+
+///| One queued user message.
+struct OutMessage {
+  stream : OutStream
+  ppid : UInt
+  data : ImmBytes
+  unordered : Bool
+  max_retransmits : Int
+  expires_at : Int64
+  ///| SSN or MID, assigned with the first fragment so that a message dropped before leaves no hole.
+  mut seq : UInt
+  ///| Bytes already turned into chunks.
+  mut offset : Int
+  mut fragments : UInt
+  mut first_tsn : UInt
+  mut last_tsn : UInt
+  mut abandoned : Bool
+}
+
+///| 0: usable. 1: draining before a reset. 2: reset requested, paused.
+struct OutStream {
+  id : Int
+  queue : Queue[OutMessage]
+  mut next_seq : UInt
+  ///| MIDs of unordered I-DATA messages count apart.
+  mut next_unordered : UInt
+  ///| Unsent user data. DCEP messages do not count.
+  mut buffered : Int
+  mut low : Int
+  mut scheduled : Bool
+  mut reset : Int
+}
+
+let tx_flying : Int = 0
+let tx_lost : Int = 1
+let tx_acked : Int = 2
+let tx_abandoned : Int = 3
+
+///| One DATA chunk with an assigned TSN.
+struct TxChunk {
+  tsn : UInt
+  message : OutMessage
+  start : Int
+  len : Int
+  flags : Int
+  fragment : UInt
+  mut state : Int
+  mut sent_at : Int64
+  mut sends : Int
+  mut misses : Int
+  mut fast_done : Bool
+}
+
+struct Sender {
+  config : SctpConfig
+  ///| Room for chunks in a packet, a multiple of four.
+  room : Int
+  ///| 16 for DATA, 20 for I-DATA.
+  mut header : Int
+  mut wide : Bool
+  mut forward_tsn : Bool
+  streams : Map[Int, OutStream]
+  ///| Streams with something to send, served round robin.
+  ring : Queue[OutStream]
+  ///| Chunks from `cum + 1` on, one per TSN.
+  window : Queue[TxChunk]
+  mut next_tsn : UInt
+  ///| Cumulative TSN acknowledged by the peer.
+  mut cum : UInt
+  ///| `cum`, or further over abandoned chunks (RFC 3758 `Advanced.Peer.Ack.Point`).
+  mut advanced : UInt
+  mut forward_pending : Bool
+  mut forward_sent_at : Int64
+  ///| Bytes not yet sent, and bytes accepted and not yet acknowledged or abandoned.
+  mut unsent : Int
+  mut held : Int
+  mut want_write : Bool
+  mut flight : Int
+  mut lost : Int
+  ///| Chunks acknowledged by gap blocks.
+  mut gap_acked : Int
+  mut peer_window : Int
+  mut cwnd : Int
+  mut ssthresh : Int
+  mut partial_acked : Int
+  mut recovering : Bool
+  mut recovery_exit : UInt
+  ///| One packet of fast retransmission may ignore the congestion window.
+  mut fast_burst : Bool
+  mut burst : Int
+  mut last_send : Int64
+  // RTO estimation in microseconds; -1 before the first sample.
+  mut srtt_us : Int64
+  mut rttvar_us : Int64
+  ///| RTO of the last estimate, and the one in use after backing off.
+  mut base_rto : Int64
+  mut rto : Int64
+  mut t3 : Int64
+  mut chunks_sent : Int64
+  mut chunks_retransmitted : Int64
+  mut fast_retransmits : Int64
+  mut timeouts : Int64
+  mut messages_abandoned : Int64
+  events : Queue[Event]
+}
+
+fn OutStream::new(id : Int) -> OutStream {
+  OutStream::{
+    id: id, queue: Queue::new(), next_seq: 0U, next_unordered: 0U, buffered: 0, low: 0, scheduled: false, reset: 0,
+  }
+}
+
+fn Sender::new(config : SctpConfig, initial_tsn : UInt, events : Queue[Event]) -> Sender {
+  let room = ((config.mtu - header_len) & -4)
+  Sender::{
+    config: config, room: room, header: 16, wide: false, forward_tsn: false,
+    streams: Map::new(), ring: Queue::new(), window: Queue::new(),
+    next_tsn: initial_tsn, cum: initial_tsn - 1U, advanced: initial_tsn - 1U, forward_pending: false, forward_sent_at: 0L,
+    unsent: 0, held: 0, want_write: false, flight: 0, lost: 0, gap_acked: 0,
+    peer_window: 0, cwnd: config.initial_window * (room - 16), ssthresh: 1073741824, partial_acked: 0,
+    recovering: false, recovery_exit: 0U, fast_burst: false, burst: config.max_burst, last_send: 0L,
+    srtt_us: -1L, rttvar_us: 0L, base_rto: config.rto_initial.to_int64(), rto: config.rto_initial.to_int64(), t3: no_time,
+    chunks_sent: 0L, chunks_retransmitted: 0L, fast_retransmits: 0L, timeouts: 0L, messages_abandoned: 0L, events: events,
+  }
+}
+
+///| Largest payload of a chunk alone in a packet.
+fn Sender::max_payload(self : Sender) -> Int { self.room - self.header }
+
+fn Sender::stream(self : Sender, id : Int) -> OutStream {
+  match self.streams.get(id) {
+    Some(s) => s
+    None => {
+      let s = OutStream::new(id)
+      self.streams.set(id, s)
+      s
+    }
+  }
+}
+
+fn Sender::schedule(self : Sender, stream : OutStream) -> Unit {
+  if !stream.scheduled && stream.reset != 2 && stream.queue.length() > 0 {
+    stream.scheduled = true
+    self.ring.push(stream)
+  }
+}
+
+fn Sender::enqueue(self : Sender, now : Int64, stream : OutStream, ppid : UInt, data : ImmBytes, options : SendOptions) -> Unit {
+  stream.queue.push(OutMessage::{
+    stream: stream, ppid: ppid, data: data, unordered: options.unordered,
+    max_retransmits: options.max_retransmits,
+    expires_at: if options.max_lifetime >= 0 { now + options.max_lifetime.to_int64() } else { no_time },
+    seq: 0U, offset: 0, fragments: 0U, first_tsn: 0U, last_tsn: 0U, abandoned: false,
+  })
+  if ppid != ppid_dcep { stream.buffered = stream.buffered + data.length() }
+  self.unsent = self.unsent + data.length()
+  self.held = self.held + data.length()
+  self.schedule(stream)
+}
+
+///| Forget a stream nothing was sent on yet.
+fn Sender::drop_stream(self : Sender, id : Int) -> Unit {
+  if self.streams.get(id) is Some(stream) {
+    while stream.queue.length() > 0 {
+      self.abandon(stream.queue.at(0))
+    }
+    let _ = self.streams.remove(id)
+  }
+}
+
+///| Bytes of a message leave the unsent queue.
+fn Sender::unbuffer(self : Sender, message : OutMessage, n : Int) -> Unit {
+  self.unsent = self.unsent - n
+  if message.ppid == ppid_dcep { return }
+  let stream = message.stream
+  let before = stream.buffered
+  stream.buffered = before - n
+  if before > stream.low && stream.buffered <= stream.low { self.events.push(Event::BufferedAmountLow(stream.id)) }
+}
+
+///| Bytes are acknowledged or given up.
+fn Sender::let_go(self : Sender, n : Int) -> Unit {
+  self.held = self.held - n
+  if self.want_write && self.held <= self.config.send_buffer / 2 {
+    self.want_write = false
+    self.events.push(Event::Writable)
+  }
+}
+
+///| The message to send from next, after dropping expired ones; its stream is at the front of the ring.
+fn Sender::next_message(self : Sender, now : Int64) -> Option[OutMessage] {
+  while self.ring.length() > 0 {
+    let stream = self.ring.at(0)
+    if stream.queue.length() == 0 || stream.reset == 2 {
+      stream.scheduled = false
+      self.ring.drop_front()
+      continue
+    }
+    let message = stream.queue.at(0)
+    // What the peer has seen part of can only be taken back with FORWARD-TSN.
+    if message.expires_at > now || (message.offset > 0 && !self.forward_tsn) { return Some(message) }
+    self.abandon(message)
+  }
+  None
+}
+
+///| Give up a message (RFC 3758 §3.5): drop what was not sent and mark what was.
+fn Sender::abandon(self : Sender, message : OutMessage) -> Unit {
+  if message.abandoned { return }
+  message.abandoned = true
+  self.messages_abandoned = self.messages_abandoned + 1L
+  let rest = message.data.length() - message.offset
+  if rest > 0 {
+    // Unfinished messages are at the front of their stream's queue.
+    let stream = message.stream
+    stream.queue.drop_front()
+    if message.offset > 0 {
+      // A TSN for the end that is never sent. Without it a peer that has every fragment sent so far would be
+      // up to date, ignore the FORWARD-TSN and wait for the rest.
+      self.window.push(TxChunk::{
+        tsn: self.next_tsn, message: message, start: message.offset, len: 0, flags: flag_end, fragment: message.fragments,
+        state: tx_abandoned, sent_at: 0L, sends: 0, misses: 0, fast_done: true,
+      })
+      message.last_tsn = self.next_tsn
+      self.next_tsn = self.next_tsn + 1U
+    }
+    message.offset = message.data.length()
+    self.unbuffer(message, rest)
+    self.let_go(rest)
+  }
+  if message.fragments > 0U {
+    let from = max_int(0, serial_diff(message.first_tsn, self.cum + 1U))
+    let to = serial_diff(message.last_tsn, self.cum + 1U)
+    for i in from..=to {
+      let c = self.window.at(i)
+      if physical_equal(c.message, message) {
+        if c.state == tx_flying { self.flight = self.flight - c.len }
+        else if c.state == tx_lost { self.lost = self.lost - 1 }
+        else if c.state == tx_acked { self.gap_acked = self.gap_acked - 1 }
+        if c.state == tx_flying || c.state == tx_lost { self.let_go(c.len) }
+        c.state = tx_abandoned
+      }
+    }
+    self.advance()
+  }
+}
+
+///| Move the advanced ack point over abandoned chunks.
+fn Sender::advance(self : Sender) -> Unit {
+  if serial_lt(self.advanced, self.cum) { self.advanced = self.cum }
+  let before = self.advanced
+  let mut i = serial_diff(self.advanced, self.cum)
+  while i < self.window.length() && self.window.at(i).state == tx_abandoned {
+    i = i + 1
+    self.advanced = self.advanced + 1U
+  }
+  if self.advanced != before { self.forward_pending = true }
+  if self.advanced == self.cum { self.forward_pending = false }
+}
+
+///| The FORWARD-TSN for the current advanced ack point, with the highest skipped number of each stream, in at most
+///| `room` bytes.
+fn Sender::forward_chunk(self : Sender, room : Int) -> ForwardTsnChunk {
+  let skipped : Array[SkippedStream] = []
+  let at : Map[(Int, Bool), Int] = Map::new()
+  let most = (room - 8) / (if self.wide { 8 } else { 4 })
+  let mut tsn = self.advanced
+  for i in 0..<serial_diff(self.advanced, self.cum) {
+    let m = self.window.at(i).message
+    // DATA has no sequence number for unordered messages.
+    if m.unordered && !self.wide { continue }
+    let entry = SkippedStream::{ stream_id: m.stream.id, unordered: m.unordered, seq: m.seq }
+    // TSN order is sequence order within a stream.
+    match at.get((m.stream.id, m.unordered)) {
+      Some(k) => { skipped[k] = entry }
+      None => {
+        if skipped.length() == most {
+          // The rest follows once the peer has moved up to here.
+          tsn = self.cum + i.to_uint()
+          break
+        }
+        at.set((m.stream.id, m.unordered), skipped.length())
+        skipped.push(entry)
+      }
+    }
+  }
+  ForwardTsnChunk::{ new_cumulative_tsn: tsn, interleaved: self.wide, streams: skipped.take_imm() }
+}
+
+///| Cut the next chunk of at most `room` bytes including its header, or None if it is not worth it.
+fn Sender::cut(self : Sender, now : Int64, message : OutMessage, room : Int) -> Option[TxChunk] {
+  let rest = message.data.length() - message.offset
+  let space = room - self.header
+  // Splitting to fill the tail of a packet pays only for a fair piece.
+  if space < rest && space < self.max_payload() / 4 { return None }
+  let len = min_int(rest, space)
+  // Below the peer's window, except for one chunk that probes a full one.
+  if self.flight > 0 && len > self.peer_window - self.flight { return None }
+  let stream = message.stream
+  let first = message.offset == 0
+  if first {
+    message.first_tsn = self.next_tsn
+    if message.unordered {
+      message.seq = stream.next_unordered
+      if self.wide { stream.next_unordered = stream.next_unordered + 1U }
+    } else {
+      message.seq = stream.next_seq
+      stream.next_seq = seq_next(stream.next_seq, self.wide)
+    }
+  }
+  let last = len == rest
+  let chunk = TxChunk::{
+    tsn: self.next_tsn, message: message, start: message.offset, len: len,
+    flags: flag(first, flag_begin) | flag(last, flag_end) | flag(message.unordered, flag_unordered),
+    fragment: message.fragments, state: tx_flying, sent_at: now, sends: 1, misses: 0, fast_done: false,
+  }
+  message.last_tsn = self.next_tsn
+  message.fragments = message.fragments + 1U
+  message.offset = message.offset + len
+  self.next_tsn = self.next_tsn + 1U
+  self.window.push(chunk)
+  self.flight = self.flight + len
+  self.chunks_sent = self.chunks_sent + 1L
+  if last { stream.queue.drop_front() }
+  if last || self.wide {
+    // Next stream. Without I-DATA the fragments of a message must have consecutive TSNs.
+    self.ring.drop_front()
+    if stream.queue.length() > 0 { self.ring.push(stream) } else { stream.scheduled = false }
+  }
+  self.unbuffer(message, len)
+  Some(chunk)
+}
+
+///| Choose the DATA chunks of the next packet, with `room` bytes left in it. Returns the bytes used.
+fn Sender::fill(self : Sender, now : Int64, room : Int, out : Array[TxChunk]) -> Int {
+  let idle = self.flight == 0
+  if idle && self.last_send > 0L && self.unsent > 0 { self.decay(now) }
+  // Packets allowed per SACK; without anything in flight no SACK will come.
+  if self.burst <= 0 {
+    if !idle { return 0 }
+    self.burst = self.config.max_burst
+  }
+  let open = self.flight < self.cwnd
+  let mut left = room
+  if self.lost > 0 && (open || self.fast_burst) {
+    let mut i = 0
+    let count = self.window.length()
+    while i < count && self.lost > 0 {
+      let c = self.window.at(i)
+      i = i + 1
+      if c.state != tx_lost { continue }
+      if self.abandon_due(now, c) { continue }
+      let size = self.header + pad4(c.len)
+      if size > left { break }
+      if self.flight > 0 && c.len > self.peer_window - self.flight { break }
+      c.state = tx_flying
+      c.sent_at = now
+      c.sends = c.sends + 1
+      c.misses = 0
+      self.lost = self.lost - 1
+      self.flight = self.flight + c.len
+      self.chunks_retransmitted = self.chunks_retransmitted + 1L
+      out.push(c)
+      left = left - size
+      // Resending the oldest chunk restarts the timer (RFC 9260 §7.2.4 step 4).
+      if i == 1 { self.t3 = no_time }
+    }
+    self.fast_burst = false
+  }
+  if open && self.lost == 0 {
+    while left > self.header {
+      let message = match self.next_message(now) {
+        Some(m) => m
+        None => break
+      }
+      match self.cut(now, message, left) {
+        Some(c) => {
+          out.push(c)
+          left = left - self.header - pad4(c.len)
+        }
+        None => break
+      }
+    }
+  }
+  if out.length() > 0 {
+    self.burst = self.burst - 1
+    self.last_send = now
+  }
+  if self.t3 == no_time && self.window.length() > 0 { self.t3 = now + self.rto }
+  room - left
+}
+
+///| RFC 9260 §7.2.1: halve the window for each RTO without sending.
+fn Sender::decay(self : Sender, now : Int64) -> Unit {
+  let floor = min_int(self.cwnd, max_int(4 * self.max_payload(), self.config.initial_window * self.max_payload()))
+  let mut idle = now - self.last_send
+  while idle > self.rto && self.cwnd > floor {
+    self.cwnd = max_int(self.cwnd / 2, floor)
+    idle = idle - self.rto
+  }
+}
+
+///| A lost chunk out of retransmissions or time takes its message with it.
+fn Sender::abandon_due(self : Sender, now : Int64, chunk : TxChunk) -> Bool {
+  let m = chunk.message
+  if !self.forward_tsn { return false }
+  if m.expires_at > now && (m.max_retransmits < 0 || chunk.sends <= m.max_retransmits) { return false }
+  self.abandon(m)
+  true
+}
+
+fn Sender::lose(self : Sender, now : Int64, chunk : TxChunk) -> Unit {
+  if chunk.state != tx_flying || self.abandon_due(now, chunk) { return }
+  chunk.state = tx_lost
+  self.flight = self.flight - chunk.len
+  self.lost = self.lost + 1
+}
+
+fn Sender::sample_rtt(self : Sender, ms : Int64) -> Unit {
+  let r = (if ms < 0L { 0L } else { ms }) * 1000L
+  if self.srtt_us < 0L {
+    self.srtt_us = r
+    self.rttvar_us = r / 2L
+  } else {
+    let d = if r > self.srtt_us { r - self.srtt_us } else { self.srtt_us - r }
+    self.rttvar_us = (3L * self.rttvar_us + d) / 4L
+    self.srtt_us = (7L * self.srtt_us + r) / 8L
+  }
+  // The clock ticks in milliseconds.
+  if self.rttvar_us < 1000L { self.rttvar_us = 1000L }
+  self.base_rto = ((self.srtt_us + 4L * self.rttvar_us + 999L) / 1000L).clamp(
+    self.config.rto_min.to_int64(), self.config.rto_max.to_int64(),
+  )
+  self.rto = self.base_rto
+}
+
+///| Apply the cumulative ack of a SACK or SHUTDOWN. Returns the bytes newly acknowledged; `sample[0]` is set to the send
+///| time of the newest chunk that can give a sample.
+fn Sender::ack_through(self : Sender, cum : UInt, sample : Array[Int64]) -> Int {
+  let mut bytes = 0
+  while serial_lt(self.cum, cum) {
+    let c = self.window.at(0)
+    if c.state == tx_flying {
+      self.flight = self.flight - c.len
+      bytes = bytes + c.len
+      if c.sends == 1 { sample[0] = c.sent_at }
+    } else if c.state == tx_lost {
+      self.lost = self.lost - 1
+      bytes = bytes + c.len
+    } else if c.state == tx_acked {
+      self.gap_acked = self.gap_acked - 1
+    }
+    if c.state == tx_flying || c.state == tx_lost { self.let_go(c.len) }
+    self.window.drop_front()
+    self.cum = self.cum + 1U
+  }
+  bytes
+}
+
+///| Whether the gap blocks at `buf[at]` are ascending, disjoint and within what was sent.
+fn Sender::gaps_valid(self : Sender, cum : UInt, buf : Bytes, at : Int, count : Int) -> Bool {
+  let most = serial_diff(self.next_tsn - 1U, cum)
+  let mut previous = 0
+  for i in 0..<count {
+    let start = buf.read_u16_be(at + 4 * i)
+    let end = buf.read_u16_be(at + 4 * i + 2)
+    if start <= previous || end < start || end > most { return false }
+    previous = end
+  }
+  true
+}
+
+///| Process a SACK (RFC 9260 §6.2.1): `buf[at]` holds `count` gap blocks. False if it acknowledges what was never sent
+///| or its gap blocks make no sense.
+fn Sender::sack(self : Sender, now : Int64, cum : UInt, window : Int, buf : Bytes, at : Int, count : Int) -> Bool {
+  // An older SACK overtaken by a newer one.
+  if serial_lt(cum, self.cum) { return true }
+  if !serial_lt(cum, self.next_tsn) || !self.gaps_valid(cum, buf, at, count) { return false }
+  let before = self.flight
+  let limited = before + self.max_payload() > self.cwnd
+  let moved = cum != self.cum
+  let sample = [no_time]
+  let mut bytes = self.ack_through(cum, sample)
+  let mut newest = -1
+  if count > 0 || self.gap_acked > 0 {
+    let mut i = 0
+    let mut block = 0
+    let mut known = self.gap_acked
+    let len = self.window.length()
+    while i < len && (block < count || known > 0) {
+      let c = self.window.at(i)
+      let offset = i + 1
+      while block < count && offset > buf.read_u16_be(at + 4 * block + 2) {
+        block = block + 1
+      }
+      let reported = block < count && offset >= buf.read_u16_be(at + 4 * block)
+      if c.state == tx_acked {
+        known = known - 1
+        if !reported {
+          // The peer took it back.
+          c.state = tx_flying
+          self.gap_acked = self.gap_acked - 1
+          self.flight = self.flight + c.len
+          self.held = self.held + c.len
+        }
+      } else if reported && (c.state == tx_flying || c.state == tx_lost) {
+        if c.state == tx_flying {
+          self.flight = self.flight - c.len
+          if c.sends == 1 { sample[0] = c.sent_at }
+        } else {
+          self.lost = self.lost - 1
+        }
+        c.state = tx_acked
+        self.gap_acked = self.gap_acked + 1
+        self.let_go(c.len)
+        bytes = bytes + c.len
+        newest = i
+      }
+      i = i + 1
+    }
+  }
+  if sample[0] != no_time { self.sample_rtt(now - sample[0]) }
+  // Progress ends the backoff, sample or not: with losses on every round there may be none for long.
+  if bytes > 0 { self.rto = self.base_rto }
+  self.peer_window = window
+  if self.recovering && serial_le(self.recovery_exit, self.cum) { self.recovering = false }
+  if moved && !self.recovering { self.grow(bytes, limited) }
+  self.count_misses(now, newest, moved, buf, at, count)
+  self.advance()
+  if self.advanced != self.cum && now - self.forward_sent_at >= max_time(self.srtt_us / 1000L, 100L) { self.forward_pending = true }
+  if self.window.length() == 0 {
+    self.t3 = no_time
+    self.partial_acked = 0
+  } else if moved || self.t3 == no_time {
+    self.t3 = now + self.rto
+  }
+  self.burst = max_int(self.config.max_burst, min_int(self.burst + self.config.max_burst, self.cwnd / self.max_payload()))
+  true
+}
+
+fn max_time(a : Int64, b : Int64) -> Int64 { if a > b { a } else { b } }
+
+///| Slow start and congestion avoidance (RFC 9260 §7.2.1, §7.2.2).
+fn Sender::grow(self : Sender, bytes : Int, limited : Bool) -> Unit {
+  let mtu = self.max_payload()
+  if self.cwnd <= self.ssthresh {
+    if limited { self.cwnd = min_int(self.cwnd + min_int(bytes, mtu), 1073741824) }
+    return
+  }
+  self.partial_acked = self.partial_acked + bytes
+  if self.partial_acked >= self.cwnd {
+    if limited {
+      self.partial_acked = self.partial_acked - self.cwnd
+      self.cwnd = min_int(self.cwnd + mtu, 1073741824)
+    } else {
+      self.partial_acked = self.cwnd
+    }
+  }
+}
+
+///| Miss indications by highest TSN newly acknowledged, and fast retransmit on the third (RFC 9260 §7.2.4).
+fn Sender::count_misses(self : Sender, now : Int64, newest : Int, moved : Bool, buf : Bytes, at : Int, count : Int) -> Unit {
+  if count == 0 { return }
+  // In fast recovery an advancing SACK counts for everything it reports missing.
+  let end = if self.recovering && moved { buf.read_u16_be(at + 4 * (count - 1) + 2) - 1 } else { newest }
+  let mut fast = false
+  let mut i = 0
+  while i < end && i < self.window.length() {
+    let c = self.window.at(i)
+    if c.state == tx_flying {
+      c.misses = c.misses + 1
+      if c.misses >= 3 && !c.fast_done {
+        c.fast_done = true
+        self.lose(now, c)
+        fast = true
+      }
+    }
+    i = i + 1
+  }
+  if fast {
+    self.fast_retransmits = self.fast_retransmits + 1L
+    if !self.recovering {
+      self.ssthresh = max_int(self.cwnd / 2, 4 * self.max_payload())
+      self.cwnd = self.ssthresh
+      self.partial_acked = 0
+      self.recovering = true
+      self.recovery_exit = self.next_tsn - 1U
+      self.fast_burst = true
+    }
+  }
+}
+
+///| T3-rtx expired (RFC 9260 §6.3.3).
+fn Sender::timeout(self : Sender, now : Int64) -> Unit {
+  self.timeouts = self.timeouts + 1L
+  self.rto = min_time(self.rto * 2L, self.config.rto_max.to_int64())
+  self.ssthresh = max_int(self.cwnd / 2, 4 * self.max_payload())
+  self.cwnd = self.max_payload()
+  self.partial_acked = 0
+  self.recovering = false
+  self.fast_burst = false
+  let mut i = 0
+  while i < self.window.length() {
+    self.lose(now, self.window.at(i))
+    i = i + 1
+  }
+  self.advance()
+  if self.advanced != self.cum { self.forward_pending = true }
+  self.burst = self.config.max_burst
+  self.t3 = if self.window.length() > 0 { now + self.rto } else { no_time }
+}
+
+fn Sender::idle(self : Sender) -> Bool {
+  self.unsent == 0 && self.window.length() == 0
+}

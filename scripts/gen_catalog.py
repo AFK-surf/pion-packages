@@ -240,6 +240,8 @@ PACKAGE_META = {
              ["map", "maps", "hashmap", "dictionary", "entries", "merge", "invert", "go-maps", "映射"]),
     "portmapper": ("web-net", "Sans-IO NAT-PMP (RFC 6886), PCP (RFC 6887), UPnP IGD codecs and a renewing port mapper state machine",
                    ["portmapper", "nat-pmp", "pcp", "upnp", "igd", "ssdp", "soap", "port-forwarding", "端口映射"]),
+    "sctp": ("web-net", "Sans-IO SCTP (RFC 9260) for WebRTC data channels with DCEP, partial reliability, stream reset and interleaving",
+             ["sctp", "webrtc", "datachannel", "data-channel", "dcep", "dtls", "sans-io", "rfc9260", "rfc8831", "crc32c", "数据通道"]),
     "par": ("core-utils", "Data parallelism on scoped threads: ordered map, fallible map with stable errors, bounded producer pipeline",
             ["parallel", "threads", "map", "pipeline", "workers", "backpressure", "concurrency", "scope"]),
     "progress": ("core-utils", "Sans-IO progress bars and spinners: indicatif templates, rate/ETA, human bytes/durations, redraw and log mode",
