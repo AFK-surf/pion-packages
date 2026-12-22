@@ -1,0 +1,135 @@
+import "base64"
+import "json"
+import "url"
+
+let route_root : String = "/v1/mailbox/"
+
+fn plain(status : Int) -> MailboxResponse { MailboxResponse::{status, headers: [], body: Bytes::new(0)} }
+
+fn status_of(error : MailboxError) -> Int {
+  match error {
+    InvalidRequest => 400
+    TooLarge => 413
+    Forbidden | ReadOnly => 403
+    StorageFull => 507
+    RateLimited => 429
+    InvalidConfig | InvalidResponse | UnexpectedStatus(_) => 500
+  }
+}
+
+///| A page size: any decimal integer, clamped to the served range.
+fn parse_limit(text : String) -> Option[Int] {
+  let negative = text.starts_with("-")
+  let start = if negative { 1 } else { 0 }
+  if text.length() == start { return None }
+  let mut value = 0
+  for i in start..<text.length() {
+    let c = text.code_unit_at(i)
+    if c < 48 || c > 57 { return None }
+    if value < mailbox_page_limit { value = value * 10 + c - 48 }
+  }
+  if negative || value < 1 { return Some(1) }
+  Some(if value > mailbox_page_limit { mailbox_page_limit } else { value })
+}
+
+///| Canonical decimal of at most 16 digits.
+fn parse_decimal(text : String) -> Option[Int64] {
+  let n = text.length()
+  if n == 0 || n > 16 || n > 1 && text.code_unit_at(0) == 48 { return None }
+  let mut value = 0L
+  for i in 0..<n {
+    let c = text.code_unit_at(i)
+    if c < 48 || c > 57 { return None }
+    value = value * 10L + (c - 48).to_int64()
+  }
+  Some(value)
+}
+
+fn lower_hex(text : String, size : Int) -> Option[Bytes] {
+  if text.length() != size * 2 || text != lower_ascii(text) { return None }
+  match base64::hex_decode(text) {
+    Ok(value) => Some(value)
+    Err(_) => None
+  }
+}
+
+fn request_auth(request : MailboxRequest) -> Option[MailboxAuth] {
+  guard request.header("X-Seep-Write-Pub") is Some(key_text) && lower_hex(key_text, 32) is Some(write_pub) &&
+  request.header("X-Seep-Write-Sig") is Some(sig_text) && lower_hex(sig_text, 64) is Some(signature) &&
+  request.header("X-Seep-Timestamp") is Some(time_text) && parse_decimal(time_text) is Some(timestamp_ms) else { return None }
+  Some(MailboxAuth::{write_pub, signature, timestamp_ms})
+}
+
+fn page_body(page : MailboxPage) -> Bytes {
+  let names : Array[json::Json] = []
+  for name in page.names { names.push(json::Json::str(name)) }
+  let next = match page.next {
+    Some(cursor) => json::Json::str(cursor)
+    None => json::Json::null()
+  }
+  match json::stringify(json::Json::obj([("names", json::Json::arr(names)), ("next", next)])) {
+    Ok(text) => text.to_bytes()
+    Err(_) => panic("mailbox names are plain ASCII")
+  }
+}
+
+fn MailboxShelf::list_route(self : MailboxShelf, ns : String, query : String, now_ms : Int64) -> Result[MailboxPage, MailboxError] {
+  let params = url::QueryParams::parse(query)
+  let limit = match params.get("limit") {
+    Some(text) => {
+      guard parse_limit(text) is Some(value) else { return Err(MailboxError::InvalidRequest) }
+      value
+    }
+    None => mailbox_page_limit
+  }
+  self.list(ns, params.get("prefix").unwrap_or(""), params.get("cursor"), limit, now_ms)
+}
+
+fn MailboxShelf::route(
+  self : MailboxShelf, request : MailboxRequest, evicted : Array[MailboxEviction], now_ms : Int64,
+) -> Result[MailboxResponse, MailboxError] {
+  let target = request.target
+  let mark = target.index_of("?")
+  let (path, query) = if mark < 0 { (target, "") } else { (target.slice(0, mark), target.slice(mark + 1, target.length())) }
+  if !path.starts_with(route_root) { return Ok(plain(404)) }
+  let rest = path.slice(route_root.length(), path.length())
+  let slash = rest.index_of("/")
+  let (ns, key) = if slash < 0 { (rest, None) } else { (rest.slice(0, slash), Some(rest.slice(slash + 1, rest.length()))) }
+  if !valid_mailbox_namespace(ns) { return Err(MailboxError::InvalidRequest) }
+  guard key is Some(name) else {
+    if request.method != "GET" { return Ok(MailboxResponse::{..plain(405), headers: [("Allow", "GET")]}) }
+    let page = self.list_route(ns, query, now_ms)?
+    return Ok(MailboxResponse::{status: 200, headers: [("Content-Type", "application/json")], body: page_body(page)})
+  }
+  // Decoded exactly once: an escaped escape stays an invalid key.
+  guard url::decode_uri_component_strict(name) is Some(name) && valid_mailbox_key(name) else { return Err(MailboxError::InvalidRequest) }
+  if request.method != "GET" && request.method != "PUT" {
+    return Ok(MailboxResponse::{..plain(405), headers: [("Allow", "GET, PUT")]})
+  }
+  if request.method == "GET" {
+    guard self.get(ns, name, now_ms)? is Some(body) else { return Ok(plain(404)) }
+    return Ok(MailboxResponse::{status: 200, headers: [("Content-Type", "application/octet-stream")], body})
+  }
+  guard request_auth(request) is Some(auth) else { return Err(MailboxError::InvalidRequest) }
+  match self.put(ns, name, request.body, auth, now_ms)? {
+    Exists => Ok(plain(409))
+    Created(list) => {
+      for item in list { evicted.push(item) }
+      Ok(plain(201))
+    }
+  }
+}
+
+///| Serve one parsed HTTP request. The host frames it, stops reading a body
+///| past `mailbox_object_limit`, adds rate limits and access control, and drops
+///| the returned evictions from its own storage.
+pub fn MailboxShelf::handle(self : MailboxShelf, request : MailboxRequest, now_ms : Int64) -> (MailboxResponse, Array[MailboxEviction]) {
+  let evicted : Array[MailboxEviction] = []
+  let response = match self.route(request, evicted, now_ms) {
+    Ok(value) => value
+    Err(error) => plain(status_of(error))
+  }
+  // Also on refusals: an intermediary must not answer for the shelf.
+  response.headers.push(("Cache-Control", "no-store"))
+  (response, evicted)
+}

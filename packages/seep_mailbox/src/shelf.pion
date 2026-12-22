@@ -1,0 +1,269 @@
+import "crypto"
+
+///| Objects of one namespace. It holds at least one object for as long as it exists.
+struct Space {
+  write_pub : Bytes
+  objects : Map[String, Bytes]
+  ///| Sorted by bytes, for listing.
+  names : Array[String]
+  ///| Write order; entries before `head` are gone.
+  mut order : Array[String]
+  mut head : Int
+  mut bytes : Int64
+  mut last_write_ms : Int64
+  ///| Position in the shelf's write order.
+  mut stamp : Int64
+}
+
+fn Space::new(write_pub : Bytes) -> Space {
+  Space::{
+    write_pub: write_pub.slice(0, 32), objects: Map::new(), names: [], order: [], head: 0, bytes: 0L, last_write_ms: 0L, stamp: 0L,
+  }
+}
+
+///| Quota charge of a body. Empty ones are not free.
+fn charge_of(body : Bytes) -> Int64 { if body.length() == 0 { 1L } else { body.length().to_int64() } }
+
+///| Index of the first name that is not below `key`.
+fn lower_bound(names : Array[String], key : String) -> Int {
+  let mut low = 0
+  let mut high = names.length()
+  while low < high {
+    let mid = low + (high - low) / 2
+    if names[mid] < key { low = mid + 1 } else { high = mid }
+  }
+  low
+}
+
+fn Space::add(self : Space, key : String, body : Bytes) -> Unit {
+  self.names.insert(lower_bound(self.names, key), key)
+  self.objects.set(key, body.slice(0, body.length()))
+  self.order.push(key)
+  self.bytes = self.bytes + charge_of(body)
+}
+
+fn Space::pop_oldest(self : Space) -> String {
+  let key = self.order[self.head]
+  self.head = self.head + 1
+  if self.head >= 64 && self.head * 2 >= self.order.length() {
+    let rest : Array[String] = []
+    for i in self.head..<self.order.length() { rest.push(self.order[i]) }
+    self.order = rest
+    self.head = 0
+  }
+  if self.objects.get(key) is Some(body) { self.bytes = self.bytes - charge_of(body) }
+  self.objects.remove(key)
+  let _ = self.names.remove(lower_bound(self.names, key))
+  key
+}
+
+///| Number of oldest objects to drop before one more of `charge` bytes fits, with the bytes then left.
+fn Space::overflow(self : Space, charge : Int64, config : MailboxConfig) -> (Int, Int64) {
+  let mut drop = 0
+  let mut left = self.bytes
+  let count = self.objects.length()
+  while drop < count && (left + charge > config.namespace_bytes || count - drop >= config.namespace_objects) {
+    if self.objects.get(self.order[self.head + drop]) is Some(body) { left = left - charge_of(body) }
+    drop = drop + 1
+  }
+  (drop, left)
+}
+
+///| Bounded in-memory object store of a blind mailbox server. Clients cannot
+///| delete: quotas and expiry alone retire data. A host that also keeps objects
+///| on disk mirrors `MailboxPut::Created` and the reported evictions, and calls
+///| `restore` for each namespace after a restart.
+pub struct MailboxShelf {
+  priv config : MailboxConfig
+  priv spaces : Map[String, Space]
+  ///| Namespaces by last write. An entry is current while its stamp matches.
+  priv mut queue : Array[(String, Int64)]
+  priv mut head : Int
+  priv mut bytes : Int64
+  priv mut stamp : Int64
+}
+
+pub fn MailboxShelf::new(config : MailboxConfig) -> Result[MailboxShelf, MailboxError] {
+  if !config.is_valid() { return Err(MailboxError::InvalidConfig) }
+  Ok(MailboxShelf::{config, spaces: Map::new(), queue: [], head: 0, bytes: 0L, stamp: 0L})
+}
+
+///| Bytes charged to the global quota, expired namespaces included until they are swept.
+pub fn MailboxShelf::stored_bytes(self : MailboxShelf) -> Int64 { self.bytes }
+
+pub fn MailboxShelf::namespace_count(self : MailboxShelf) -> Int { self.spaces.length() }
+
+///| Write key bound to a namespace; hosts persist it next to the objects.
+pub fn MailboxShelf::write_pub(self : MailboxShelf, ns : String) -> Option[Bytes] {
+  match self.spaces.get(ns) {
+    Some(space) => Some(space.write_pub.slice(0, 32))
+    None => None
+  }
+}
+
+fn MailboxShelf::expired(self : MailboxShelf, space : Space, now_ms : Int64) -> Bool {
+  now_ms - space.last_write_ms >= self.config.namespace_ttl_ms
+}
+
+fn MailboxShelf::live(self : MailboxShelf, ns : String, now_ms : Int64) -> Option[Space] {
+  guard self.spaces.get(ns) is Some(space) && !self.expired(space, now_ms) else { return None }
+  Some(space)
+}
+
+///| Make this namespace the most recently written one.
+fn MailboxShelf::touch(self : MailboxShelf, ns : String, space : Space) -> Unit {
+  self.stamp = self.stamp + 1L
+  space.stamp = self.stamp
+  self.queue.push((ns, self.stamp))
+  if self.queue.length() > 64 + 2 * self.spaces.length() {
+    let current : Array[(String, Int64)] = []
+    for i in self.head..<self.queue.length() {
+      if self.is_current(self.queue[i]) { current.push(self.queue[i]) }
+    }
+    self.queue = current
+    self.head = 0
+  }
+}
+
+fn MailboxShelf::is_current(self : MailboxShelf, entry : (String, Int64)) -> Bool {
+  self.spaces.get(entry.0) is Some(space) && space.stamp == entry.1
+}
+
+fn MailboxShelf::longest_idle(self : MailboxShelf) -> Option[String] {
+  while self.head < self.queue.length() {
+    let entry = self.queue[self.head]
+    if self.is_current(entry) { return Some(entry.0) }
+    self.head = self.head + 1
+  }
+  None
+}
+
+fn MailboxShelf::drop_space(self : MailboxShelf, ns : String, evicted : Array[MailboxEviction]) -> Unit {
+  guard self.spaces.get(ns) is Some(space) else { return }
+  self.bytes = self.bytes - space.bytes
+  self.spaces.remove(ns)
+  evicted.push(MailboxEviction::Namespace(ns))
+}
+
+fn MailboxShelf::check_auth(self : MailboxShelf, ns : String, key : String, body : Bytes, auth : MailboxAuth, now_ms : Int64) -> Bool {
+  let skew = now_ms - auth.timestamp_ms
+  if skew > mailbox_clock_skew_ms || skew < -mailbox_clock_skew_ms { return false }
+  // The cheap comparison first; both failures look the same to the client.
+  if self.live(ns, now_ms) is Some(space) && space.write_pub != auth.write_pub { return false }
+  crypto::ed25519_verify(auth.write_pub, mailbox_put_message(ns, key, body, auth.timestamp_ms), auth.signature)
+}
+
+///| Create one object. The first write binds the namespace to its key; an
+///| existing object is never replaced. An error or `Exists` changes nothing.
+pub fn MailboxShelf::put(
+  self : MailboxShelf, ns : String, key : String, body : Bytes, auth : MailboxAuth, now_ms : Int64,
+) -> Result[MailboxPut, MailboxError] {
+  if !valid_mailbox_namespace(ns) || !valid_mailbox_key(key) || auth.write_pub.length() != 32 || auth.signature.length() != 64 ||
+  !valid_timestamp(auth.timestamp_ms) || !valid_timestamp(now_ms) {
+    return Err(MailboxError::InvalidRequest)
+  }
+  if body.length() > mailbox_object_limit { return Err(MailboxError::TooLarge) }
+  if !self.check_auth(ns, key, body, auth, now_ms) { return Err(MailboxError::Forbidden) }
+  let current = self.live(ns, now_ms)
+  if current is Some(space) && space.objects.get(key).is_some() { return Ok(MailboxPut::Exists) }
+  let charge = charge_of(body)
+  if charge > self.config.namespace_bytes { return Err(MailboxError::StorageFull) }
+  let (drop, left) = match current {
+    Some(space) => space.overflow(charge, self.config)
+    None => (0, 0L)
+  }
+  // Decide before evicting anything: other namespaces can all go, this one's remainder cannot.
+  if left + charge > self.config.total_bytes { return Err(MailboxError::StorageFull) }
+  let evicted : Array[MailboxEviction] = []
+  let space = match current {
+    Some(space) => space
+    None => {
+      self.drop_space(ns, evicted)
+      while self.spaces.length() >= self.config.namespaces && self.longest_idle() is Some(idle) { self.drop_space(idle, evicted) }
+      let created = Space::new(auth.write_pub)
+      self.spaces.set(ns, created)
+      created
+    }
+  }
+  self.touch(ns, space)
+  self.bytes = self.bytes - (space.bytes - left)
+  for _ in 0..<drop { evicted.push(MailboxEviction::Object(ns, space.pop_oldest())) }
+  space.last_write_ms = now_ms
+  while self.bytes + charge > self.config.total_bytes && self.longest_idle() is Some(idle) { self.drop_space(idle, evicted) }
+  space.add(key, body)
+  self.bytes = self.bytes + charge
+  Ok(MailboxPut::Created(evicted))
+}
+
+pub fn MailboxShelf::get(self : MailboxShelf, ns : String, key : String, now_ms : Int64) -> Result[Option[Bytes], MailboxError] {
+  if !valid_mailbox_namespace(ns) || !valid_mailbox_key(key) { return Err(MailboxError::InvalidRequest) }
+  guard self.live(ns, now_ms) is Some(space) && space.objects.get(key) is Some(body) else { return Ok(None) }
+  Ok(Some(body.slice(0, body.length())))
+}
+
+///| Names below `prefix` in byte order, strictly after `cursor`. The cursor is
+///| the last returned name and stays valid after that object is evicted.
+pub fn MailboxShelf::list(
+  self : MailboxShelf, ns : String, prefix : String, cursor : Option[String], limit : Int, now_ms : Int64,
+) -> Result[MailboxPage, MailboxError] {
+  if !valid_mailbox_namespace(ns) || !valid_prefix(prefix) || limit < 1 || limit > mailbox_page_limit {
+    return Err(MailboxError::InvalidRequest)
+  }
+  if cursor is Some(after) && !valid_mailbox_key(after) { return Err(MailboxError::InvalidRequest) }
+  let page : Array[String] = []
+  guard self.live(ns, now_ms) is Some(space) else { return Ok(MailboxPage::{names: page, next: None}) }
+  let names = space.names
+  let mut at = lower_bound(names, prefix)
+  if cursor is Some(after) {
+    let resume = lower_bound(names, after)
+    let resume = if resume < names.length() && names[resume] == after { resume + 1 } else { resume }
+    if resume > at { at = resume }
+  }
+  while at < names.length() && names[at].starts_with(prefix) {
+    if page.length() == limit { return Ok(MailboxPage::{names: page, next: Some(page[limit - 1])}) }
+    page.push(names[at])
+    at = at + 1
+  }
+  Ok(MailboxPage::{names: page, next: None})
+}
+
+///| Drop every expired namespace. Expired data is already unreadable without it.
+pub fn MailboxShelf::sweep(self : MailboxShelf, now_ms : Int64) -> Array[MailboxEviction] {
+  let evicted : Array[MailboxEviction] = []
+  while self.longest_idle() is Some(ns) && self.spaces.get(ns) is Some(space) && self.expired(space, now_ms) {
+    self.drop_space(ns, evicted)
+  }
+  evicted
+}
+
+///| When the next `sweep` has work.
+pub fn MailboxShelf::next_expiry(self : MailboxShelf) -> Option[Int64] {
+  guard self.longest_idle() is Some(ns) && self.spaces.get(ns) is Some(space) else { return None }
+  Some(space.last_write_ms + self.config.namespace_ttl_ms)
+}
+
+///| Load one namespace from the host's own storage, objects oldest first. Load
+///| namespaces in the order of their last writes. Nothing is evicted here:
+///| data over a quota is an error and leaves the shelf unchanged.
+pub fn MailboxShelf::restore(
+  self : MailboxShelf, ns : String, write_pub : Bytes, objects : Array[(String, Bytes)], last_write_ms : Int64,
+) -> Result[Unit, MailboxError] {
+  if !valid_mailbox_namespace(ns) || write_pub.length() != 32 || objects.length() == 0 || !valid_timestamp(last_write_ms) ||
+  self.spaces.get(ns).is_some() {
+    return Err(MailboxError::InvalidRequest)
+  }
+  if objects.length() > self.config.namespace_objects || self.spaces.length() >= self.config.namespaces { return Err(MailboxError::StorageFull) }
+  let space = Space::new(write_pub)
+  for item in objects {
+    let (key, body) = item
+    if !valid_mailbox_key(key) || space.objects.get(key).is_some() { return Err(MailboxError::InvalidRequest) }
+    if body.length() > mailbox_object_limit { return Err(MailboxError::TooLarge) }
+    space.add(key, body)
+    if space.bytes > self.config.namespace_bytes || self.bytes + space.bytes > self.config.total_bytes { return Err(MailboxError::StorageFull) }
+  }
+  space.last_write_ms = last_write_ms
+  self.spaces.set(ns, space)
+  self.bytes = self.bytes + space.bytes
+  self.touch(ns, space)
+  Ok(())
+}
