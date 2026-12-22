@@ -2197,6 +2197,7 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
     None => 1000.0
   }
   let mut best : Option[IndexPlan] = None
+  let mut best_ncols = 0
   for ix in indexes {
     if forced_index is Some(req) && !ascii_eq_ignore_case(ix.name, req) {
       continue
@@ -2343,6 +2344,71 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
         }
         None => ()
       }
+      // 1b. Try row-value equality `(col1, col2, ...) = (SELECT ...)` matching a prefix starting at `ci`.
+      let mut rv_eq_advanced = false
+      for cidx, conj in conjuncts {
+        guard cidx == 0 && extract_row_value_eq_subquery(conj) is Some((rv, sub)) &&
+        predicate_is_pure_infallible(rv[0], ctx.ext) &&
+        predicate_row_value_eq_subquery_safe(catalog, sub, rv.length(), cols, ctx, eqp_join_input) else { continue }
+        let mut rv_vals_opt : Option[(Array[Value], Array[Affinity], Array[Option[sqlite_verify_core::Collation]], Array[Bool])] = None
+        if !eqp_mode {
+          guard predicate_row_value_subquery_safe(catalog, sub, rv.length(), ctx) else { continue }
+          let probe_ctx = EvalCtx::{ ..ctx, outer_scopes: [], ext: CatalogExtHooks::{ ..ctx.ext, on_vm_step: None } }
+          match eval_row_value_tuple(catalog, Subquery(sub), rv.length(), [], EvalRow::empty(), None, params, probe_ctx) {
+            Ok(tuple) => rv_vals_opt = Some(tuple)
+            Err(_) => continue
+          }
+        }
+        let used : Array[Bool] = Array::make(rv.length(), false)
+        let mut k = ci
+        while k < ix.columns.length() {
+          let kic = ix.columns[k]
+          let kaff = expr_affinity(kic.expr, cols)
+          guard index_order_collation(kic, cols) is Some(kcoll) else { break }
+          let klabel = match strip_outer_collate(kic.expr) { Column(_, cn) => cn; _ => "<expr>" }
+          let mut matched_j = -1
+          let mut matched_val = Value::Integer(0L)
+          let mut matched_qcoll = kcoll
+          for j, elem in rv {
+            if !predicate_is_pure_infallible(elem, ctx.ext) { break }
+            if used[j] || !expr_matches_index_key(elem, kic.expr, alias, cols) { continue }
+            guard expr_collation_ctx(elem, cols, ctx) is Ok(lcoll) else { continue }
+            let (qcoll, rhs_aff) = match rv_vals_opt {
+              Some((_, raffs, rcolls, rexps)) => (
+                pick_tuple_collation(lcoll, has_explicit_collate(elem), rcolls[j], rexps[j]),
+                raffs[j],
+              )
+              None => (lcoll.unwrap_or(sqlite_verify_core::Collation::Binary), AffNone)
+            }
+            if !sqlite_verify_core::index_usable(
+              affinity_to_verify_index_aff(kaff), kcoll, qcoll,
+              sqlite_verify_core::IndexPredicate::IndexEq,
+              affinity_to_verify_index_aff(rhs_aff), is_partial, partial_matched,
+            ) { continue }
+            match rv_vals_opt {
+              None => { matched_j = j; matched_qcoll = qcoll; break }
+              Some((rvals, _, _, _)) => {
+                if rvals[j].is_null() { has_null_eq = true; break }
+                if safe_index_seek_value(rvals[j], kaff) is Some(sv) {
+                  matched_j = j; matched_val = sv; matched_qcoll = qcoll; break
+                }
+              }
+            }
+          }
+          if matched_j < 0 { break }
+          used[matched_j] = true
+          eq_prefix.push(matched_val)
+          eq_colls.push(matched_qcoll)
+          desc_parts.push(klabel + "=?")
+          k = k + 1
+          rv_eq_advanced = true
+        }
+        if rv_eq_advanced {
+          ci = k
+          break
+        }
+      }
+      if rv_eq_advanced { continue }
       // 2. No equality on column `ci`: try range predicates (`>`, `>=`, `<`, `<=`, row values) on `ic.expr`!
       let range_desc_start = desc_parts.length()
       for cidx, conj in conjuncts {
@@ -2350,6 +2416,27 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
           Binary(op, RowValue(lhs), RowValue(rhs)) if lhs.length() == rhs.length() && lhs.length() >= 2 => {
             let can_skip_prefix = predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode)
             if plan_row_value_seek(catalog, op, lhs, rhs, ix, ci, alias, cols, params, ctx, eqp_mode, can_skip_prefix) is Some(seek) {
+              let use_tuple = seek.values.length() > 1 || seek.exact
+              let tuple = if use_tuple { Some((seek.values, seek.inclusive)) } else { None }
+              let scalar = (seek.values[0], true)
+              if seek.lower {
+                if lower is Some(_) { multi_bound = true }
+                lower = Some(scalar)
+                if tuple is Some(_) { lower_tuple = tuple }
+              } else {
+                if upper is Some(_) { multi_bound = true }
+                upper = Some(scalar)
+                if tuple is Some(_) { upper_tuple = tuple }
+              }
+              consumed[cidx] = seek.exact
+              desc_parts.push(seek.description)
+            }
+          }
+          Binary(op, RowValue(rv), Subquery(sub)) | Binary(op, Subquery(sub), RowValue(rv)) if rv.length() >= 2 &&
+          (op is Gt || op is Ge || op is Lt || op is Le) => {
+            let flipped = conj is Binary(_, Subquery(_), RowValue(_))
+            let can_skip_prefix = predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode)
+            if plan_row_value_subquery_seek(catalog, op, rv, sub, flipped, ix, ci, alias, cols, params, ctx, eqp_mode, can_skip_prefix) is Some(seek) {
               let use_tuple = seek.values.length() > 1 || seek.exact
               let tuple = if use_tuple { Some((seek.values, seek.inclusive)) } else { None }
               let scalar = (seek.values[0], true)
@@ -2575,7 +2662,7 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
     let distinct_ordered = is_covering && full_covering_candidate && select_for_covering is Some(sel) &&
     sel.distinct && index_distinct_prefix(sel, ix, cols)
     let full_covering_scan = full_covering_candidate && is_covering &&
-    (distinct_ordered || ix.columns.length() < cols.length())
+    ((distinct_ordered && !schema.without_rowid) || ix.columns.length() < cols.length())
     if eq_prefix.length() == 0 && !has_range && forced_index is None && !full_scan_for_order && !group_by_satisfied &&
     !full_covering_scan && !(is_partial && partial_matched && !has_null_eq) { continue }
     // Estimate cost using `sqlite_stat1` if available, else heuristic.
@@ -2660,12 +2747,20 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
         est_cost,
       }
       match best {
-        None => best = Some(cand)
+        None => { best = Some(cand); best_ncols = ix.columns.length() }
         Some(prev) => {
           let cost = index_cost_against(cand, prev)
           let prev_cost = index_cost_against(prev, cand)
-          if cost < prev_cost || (cost == prev_cost && cand.eq_prefix.length() > prev.eq_prefix.length()) {
+          let tie_prefers_cand = cost == prev_cost &&
+          cand.eq_prefix.length() == prev.eq_prefix.length() &&
+          cand.is_covering == prev.is_covering &&
+          cand.order_by_satisfied == prev.order_by_satisfied &&
+          cand.group_by_satisfied == prev.group_by_satisfied &&
+          cand.distinct_ordered == prev.distinct_ordered &&
+          (ix.columns.length() < best_ncols || (ix.columns.length() == best_ncols && !cand.is_primary_key))
+          if cost < prev_cost || (cost == prev_cost && cand.eq_prefix.length() > prev.eq_prefix.length()) || tie_prefers_cand {
             best = Some(cand)
+            best_ncols = ix.columns.length()
           }
         }
       }

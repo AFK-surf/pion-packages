@@ -510,6 +510,119 @@ fn predicate_blocks_secondary_index_seek(
   }
 }
 
+///| Returns true when `expr` or any nested subquery calls a non-deterministic function.
+fn expr_has_volatile_call(expr : Expr, ext : CatalogExtHooks) -> Bool {
+  let volatile = [false]
+  let rec_expr = fn(e : Expr) -> Unit {
+    if volatile[0] { return }
+    if expr_has_volatile_call(e, ext) { volatile[0] = true }
+  }
+  let rec_sel = fn(s : SelectStmt) -> Unit {
+    if volatile[0] { return }
+    if select_has_volatile_call(s, ext) { volatile[0] = true }
+  }
+  match expr {
+    Call(name, _, args, _) => {
+      let arity = args.length()
+      if ext_has_scalar(ext, name, arity) {
+        if !(ext.scalar_ext_deterministic is Some(det) && det(name, arity)) { return true }
+      } else if ext.call_scalar_ext is Some(_) && ext.has_scalar_ext is None {
+        return true
+      } else {
+        match ascii_lower_string(name) {
+          "random" | "randomblob" | "changes" | "total_changes" | "last_insert_rowid" | "sqlite_offset" => return true
+          _ => ()
+        }
+      }
+      for arg in args { if expr_has_volatile_call(arg, ext) { return true } }
+      false
+    }
+    _ => {
+      visit_expr_parts(expr, rec_expr, rec_sel, fn(_) { () })
+      volatile[0]
+    }
+  }
+}
+
+fn select_has_volatile_call(sel : SelectStmt, ext : CatalogExtHooks) -> Bool {
+  if sel.with_clause is Some(wc) {
+    for cte in wc.ctes { if select_has_volatile_call(cte.query, ext) { return true } }
+  }
+  let volatile = [false]
+  let check = fn(e : Expr) -> Unit {
+    if !volatile[0] && expr_has_volatile_call(e, ext) { volatile[0] = true }
+  }
+  let rec_sel = fn(s : SelectStmt) -> Unit {
+    if !volatile[0] && select_has_volatile_call(s, ext) { volatile[0] = true }
+  }
+  if sel.from is Some(tref) {
+    collect_eqp_source_selects(tref, check, rec_sel)
+    if volatile[0] { return true }
+  }
+  if sel.where_clause is Some(w) && expr_has_volatile_call(w, ext) { return true }
+  for item in sel.columns {
+    if item is SelectItem::Expr(e, _, _) && expr_has_volatile_call(e, ext) { return true }
+  }
+  if sel.values_rows is Some(vrows) {
+    for vrow in vrows {
+      for ve in vrow { if expr_has_volatile_call(ve, ext) { return true } }
+    }
+  }
+  for g in sel.group_by { if expr_has_volatile_call(g, ext) { return true } }
+  if sel.having is Some(h) && expr_has_volatile_call(h, ext) { return true }
+  for ob in sel.order_by { if expr_has_volatile_call(ob.expr, ext) { return true } }
+  if sel.limit is Some(le) && expr_has_volatile_call(le, ext) { return true }
+  if sel.offset is Some(oe) && expr_has_volatile_call(oe, ext) { return true }
+  for term in sel.compound_terms { if select_has_volatile_call(term.1, ext) { return true } }
+  false
+}
+
+///| Returns true iff every element of a row-value LHS is pure, deterministic,
+///| and infallible so skipping non-matching or NULL-short-circuited rows cannot
+///| suppress errors or volatile function calls.
+fn predicate_row_value_lhs_safe(rv : Array[Expr], ext : CatalogExtHooks) -> Bool {
+  for elem in rv {
+    if !predicate_is_pure_infallible(elem, ext) { return false }
+  }
+  true
+}
+
+///| Returns true iff `sub` is a non-correlated, non-volatile scalar row-value
+///| subquery with `expected_width` result columns safe to evaluate once for seek.
+fn predicate_row_value_subquery_safe[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  expected_width : Int,
+  ctx : EvalCtx,
+) -> Bool {
+  guard expected_width >= 2 && !select_has_volatile_call(sub, ctx.ext) else { return false }
+  match validate_select_ncols_ctx(catalog, sub, [], ctx.ctes, [], ctx.ext) {
+    Ok(ncols) => ncols == expected_width
+    Err(_) => false
+  }
+}
+
+///| Returns true iff `sub` is a non-volatile scalar row-value equality subquery
+///| with `expected_width` columns that does not reference the current table.
+fn predicate_row_value_eq_subquery_safe[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  expected_width : Int,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+  eqp_join_input : Bool,
+) -> Bool {
+  guard expected_width >= 2 && !select_has_volatile_call(sub, ctx.ext) else { return false }
+  let outer = if eqp_join_input || ctx.outer_scopes.length() > 0 { execution_outer_meta(ctx) } else { [] }
+  guard validate_select_ncols_ctx(catalog, sub, outer, ctx.ctes, [], ctx.ext) is Ok(ncols) &&
+  ncols == expected_width else { return false }
+  if cols.length() > 0 {
+    let alias = cols[0].table_alias
+    if select_refs_right_table(catalog, sub, alias, cols, ctx, []) { return false }
+  }
+  true
+}
+
 ///| Extracts the leading prefix of AND conjuncts safe for secondary index
 ///| planning. Returns `(safe_conjuncts, all_safe)` where `all_safe` is true iff
 ///| every conjunct in `where_clause` was pure, deterministic, and infallible.
@@ -593,6 +706,25 @@ fn predicate_safe_index_prefix[C : ReadCatalog](
         }
         return (out, false)
       }
+    }
+    let rv_sub_range : Option[(Array[Expr], SelectStmt)] = match c {
+      Binary(op, RowValue(rv), Subquery(sub)) | Binary(op, Subquery(sub), RowValue(rv)) if op is Gt || op is Ge || op is Lt || op is Le => Some((rv, sub))
+      _ => None
+    }
+    if rv_sub_range is Some((rv, sub)) &&
+    predicate_row_value_lhs_safe(rv, ctx.ext) &&
+    predicate_row_value_subquery_safe(catalog, sub, rv.length(), ctx) &&
+    predicate_can_seek_after_prefix(catalog, out, out.length(), cols, params, ctx, eqp_mode) {
+      all_safe = false
+      out.push(c)
+      continue
+    }
+    if out.length() == 0 && extract_row_value_eq_subquery(c) is Some((rv, sub)) &&
+    predicate_is_pure_infallible(rv[0], ctx.ext) &&
+    predicate_row_value_eq_subquery_safe(catalog, sub, rv.length(), cols, ctx, eqp_join_input) {
+      all_safe = false
+      out.push(c)
+      continue
     }
     all_safe = false
     if predicate_blocks_secondary_index_seek(c, cols, ctx.ext) {

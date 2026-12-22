@@ -1,0 +1,251 @@
+///| Row-value equality `JOIN t ON (t.a, t.b, ...) = (SELECT ...)` execution
+///| via secondary/primary index seek (including correlated subqueries and
+///| recursive CTEs). Evaluates the scalar row-value subquery once per driver
+///| row, short-circuits on empty result or NULL tuple elements (SQL three-valued
+///| logic), and probes `t` directly via index seek.
+
+import "sqlite_verify_core"
+
+fn extract_row_value_eq_subquery(expr : Expr) -> Option[(Array[Expr], SelectStmt)] {
+  match expr {
+    Binary(Eq, RowValue(rv), Subquery(sub)) | Binary(Eq, Subquery(sub), RowValue(rv)) if rv.length() >= 2 =>
+    Some((rv, sub))
+    _ => None
+  }
+}
+
+fn match_row_value_eq_index(
+  ix : IndexMeta,
+  rv : Array[Expr],
+  alias : String,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Array[Int] {
+  let rv_map : Array[Int] = []
+  let used : Array[Bool] = Array::make(rv.length(), false)
+  let mut ci = 0
+  while ci < ix.columns.length() {
+    let ic = ix.columns[ci]
+    guard index_order_collation(ic, cols) is Some(ix_coll) else { break }
+    let mut found = -1
+    for j, elem in rv {
+      if !predicate_is_pure_infallible(elem, ctx.ext) { break }
+      if used[j] { continue }
+      if !expr_matches_index_key(elem, ic.expr, alias, cols) { continue }
+      guard expr_collation_ctx(elem, cols, ctx) is Ok(lhs_coll) else { continue }
+      let qcoll = lhs_coll.unwrap_or(sqlite_verify_core::Collation::Binary)
+      if !collations_equal(ix_coll, qcoll) { continue }
+      found = j
+      break
+    }
+    if found < 0 { break }
+    used[found] = true
+    rv_map.push(found)
+    ci = ci + 1
+  }
+  rv_map
+}
+
+fn eval_row_value_eq_against_tuple[C : ReadCatalog](
+  catalog : C,
+  rv : Array[Expr],
+  rhs_vals : Array[Value],
+  rhs_affs : Array[Affinity],
+  rhs_colls : Array[Option[sqlite_verify_core::Collation]],
+  rhs_exps : Array[Bool],
+  combined_cols : Array[BoundCol],
+  merged : EvalRow,
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Bool, SqlError] {
+  for i, elem in rv {
+    let (lv, _) = eval_expr_sub(catalog, elem, combined_cols, merged, None, params, ctx)?
+    let rv_val = rhs_vals[i]
+    if lv.is_null() || rv_val.is_null() { return Ok(false) }
+    let laff = expr_affinity_ctx(catalog, elem, combined_cols, ctx)
+    let lcoll = expr_collation_ctx(elem, combined_cols, ctx)?
+    let coll = pick_tuple_collation(lcoll, has_explicit_collate(elem), rhs_colls[i], rhs_exps[i])
+    let (cl, cr) = apply_comparison_affinities(lv, laff, rv_val, rhs_affs[i])
+    if compare_values(cl, cr, coll) != 0 { return Ok(false) }
+  }
+  Ok(true)
+}
+
+fn try_exec_join_row_value_eq_subquery[C : ReadCatalog](
+  catalog : C,
+  join_type : JoinType,
+  left : BoundSource,
+  right_ref : TableRef,
+  cond : JoinCondition,
+  params : QueryParams,
+  ctx : EvalCtx,
+  visited_views : Array[String],
+  proj_map : Option[Map[String, Array[Bool]]],
+) -> Result[Option[BoundSource], SqlError] {
+  match join_type {
+    Inner | Cross | Left => ()
+    _ => return Ok(None)
+  }
+  let (table_name, alias_opt) = match right_ref {
+    RefTable(_, tn, al, NoIndexHint) => (tn, al)
+    _ => return Ok(None)
+  }
+  if find_cte_in_list(ctx.ctes, table_name) is Some(_) || is_sqlite_schema_name(table_name) ||
+  ext_is_vtab(ctx.ext, table_name) {
+    return Ok(None)
+  }
+  let schema = match catalog.get_table(table_name) {
+    Some(s) => s
+    None => return Ok(None)
+  }
+  let on_expr = match cond { JoinOn(e) => e; _ => return Ok(None) }
+  let ralias = match alias_opt { Some(a) => a; None => schema.name }
+  let rcols = table_bound_cols(schema, ralias)
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(on_expr, conjuncts)
+  let outer_plus_left = execution_outer_meta(ctx)
+  outer_plus_left.push(OuterMeta::{ cols: left.cols, rowid_flags: left.table_rowid_flags })
+  // Only allow `(t.a, ...) = (SELECT ...)` as the leading ON conjunct so any
+  // preceding short-circuiting conjunct (e.g. `0 AND ...`, `p.k = 1 AND ...`)
+  // is evaluated before the RHS subquery. Safe prefix columns are sought first,
+  // and any remaining LHS expressions are evaluated on candidate rows.
+  guard conjuncts.length() > 0 &&
+  extract_row_value_eq_subquery(conjuncts[0]) is Some((matched_rv, sub)) &&
+  predicate_is_pure_infallible(matched_rv[0], ctx.ext) &&
+  !select_has_volatile_call(sub, ctx.ext) &&
+  !select_refs_right_table(catalog, sub, ralias, rcols, ctx, visited_views) &&
+  validate_select_ncols_ctx(catalog, sub, outer_plus_left, ctx.ctes, visited_views, ctx.ext) is Ok(ncols) &&
+  ncols == matched_rv.length() else {
+    return Ok(None)
+  }
+  let match_idx = 0
+  let needed_mask = match proj_map { Some(pm) => pm.get(ascii_lower_string(ralias)); None => None }
+  let indexes = catalog.list_indexes(schema.name)
+  let mut best_ix : Option[IndexMeta] = None
+  let mut best_map : Array[Int] = []
+  let mut best_covering = false
+  for ix in indexes {
+    if ix.columns.length() == 0 { continue }
+    if ix.where_clause is Some(pw) && !partial_where_implied(pw, conjuncts, ralias, rcols) { continue }
+    let rv_map = match_row_value_eq_index(ix, matched_rv, ralias, rcols, ctx)
+    if rv_map.length() == 0 { continue }
+    let cov = match needed_mask {
+      Some(mask) => index_covers_needed_cols(schema, ix, rcols, mask)
+      None => false
+    }
+    let better = match best_ix {
+      None => true
+      Some(prev) =>
+      rv_map.length() > best_map.length() ||
+      (rv_map.length() == best_map.length() && ((cov && !best_covering) ||
+        (cov == best_covering && !is_without_rowid_pk(schema, ix))))
+    }
+    let _ = best_ix
+    if better {
+      best_ix = Some(ix)
+      best_map = rv_map
+      best_covering = cov
+    }
+  }
+  guard best_ix is Some(chosen_ix) else { return Ok(None) }
+  let has_rid = !schema.without_rowid
+  let combined_cols : Array[BoundCol] = []
+  for lc in left.cols { combined_cols.push(lc) }
+  for rc in rcols { combined_cols.push(rc) }
+  let combined_flags : Array[(String, Bool)] = []
+  for f in left.table_rowid_flags { combined_flags.push(f) }
+  combined_flags.push((ralias, has_rid))
+  let mut extra_on : Option[Expr] = None
+  for idx, conj in conjuncts {
+    if idx != match_idx {
+      extra_on = combine_opt_and(extra_on, Some(conj))
+    }
+  }
+  let right_nulls : Array[Value] = Array::make(rcols.length(), Null)
+  let right_zero_subs : Array[Int] = Array::make(rcols.length(), 0)
+  let out_rows : Array[EvalRow] = []
+  let out_subs : Array[Array[Int]] = []
+  let has_left_subs = left.row_subtypes.length() > 0
+  for li, lr in left.rows {
+    tick_vm_step(ctx.ext)?
+    let lsub = if li < left.row_subtypes.length() { left.row_subtypes[li] } else { [] }
+    let (rhs_vals, rhs_affs, rhs_colls, rhs_exps) = eval_row_value_tuple(
+      catalog, Subquery(sub), matched_rv.length(), left.cols, lr, None, params, ctx.with_row_subtypes(lsub),
+    )?
+    // Only short-circuit when a probed index prefix column is NULL (e.g. empty
+    // subquery yields NULL at col 0 -> 0 index candidates). If all probed prefix
+    // columns are non-NULL (e.g. explicit `(1, NULL)`), seek candidate rows and
+    // evaluate the full LHS tuple so errors/volatile calls in later positions fire.
+    let mut has_probe_null = false
+    for j in best_map {
+      if rhs_vals[j].is_null() { has_probe_null = true; break }
+    }
+    let mut matched_any = false
+    if !has_probe_null {
+      let probe_key : Array[Value] = []
+      let mut key_ok = true
+      for k, j in best_map {
+        let ic = chosen_ix.columns[k]
+        let col_aff = expr_affinity(ic.expr, rcols)
+        guard index_order_collation(ic, rcols) is Some(ix_coll) &&
+        expr_collation_ctx(matched_rv[j], rcols, ctx) is Ok(lcoll) else { key_ok = false; break }
+        let qcoll = pick_tuple_collation(lcoll, has_explicit_collate(matched_rv[j]), rhs_colls[j], rhs_exps[j])
+        let usable = sqlite_verify_core::index_usable(
+          affinity_to_verify_index_aff(col_aff),
+          ix_coll,
+          qcoll,
+          sqlite_verify_core::IndexPredicate::IndexEq,
+          affinity_to_verify_index_aff(rhs_affs[j]),
+          chosen_ix.where_clause is Some(_),
+          true,
+        )
+        if !usable { key_ok = false; break }
+        match safe_index_seek_value(rhs_vals[j], col_aff) {
+          Some(sv) => probe_key.push(sv)
+          None => { key_ok = false; break }
+        }
+      }
+      let visit_row = fn(r : Row) -> Result[Bool, SqlError] {
+        tick_vm_step(ctx.ext)?
+        let rr = EvalRow::{ values: r.values, table_rowids: [(ralias, has_rid, r.rowid)] }
+        let merged = merge_eval_rows(lr, rr)
+        if !eval_row_value_eq_against_tuple(
+          catalog, matched_rv, rhs_vals, rhs_affs, rhs_colls, rhs_exps, combined_cols, merged, params, ctx,
+        )? {
+          return Ok(true)
+        }
+        if extra_on is Some(rem) && !eval_predicate(catalog, rem, combined_cols, merged, None, params, ctx)? {
+          return Ok(true)
+        }
+        matched_any = true
+        out_rows.push(merged)
+        if has_left_subs {
+          let msub : Array[Int] = []
+          for si in 0..<left.cols.length() { msub.push(if si < lsub.length() { lsub[si] } else { 0 }) }
+          for _ in 0..<rcols.length() { msub.push(0) }
+          out_subs.push(msub)
+        }
+        Ok(true)
+      }
+      if key_ok {
+        match (ctx.ext.seek_index_covering, needed_mask) {
+          (Some(cf), Some(mask)) if best_covering => cf(chosen_ix.name, probe_key, None, None, mask, visit_row)?
+          _ => catalog.seek_index(chosen_ix.name, probe_key, visit_row)?
+        }
+      } else {
+        catalog.scan_table_each(schema.name, visit_row)?
+      }
+    }
+    if !matched_any && join_type is Left {
+      let null_right = EvalRow::{ values: right_nulls, table_rowids: [(ralias, has_rid, None)] }
+      out_rows.push(merge_eval_rows(lr, null_right))
+      if has_left_subs {
+        let msub : Array[Int] = []
+        for si in 0..<left.cols.length() { msub.push(if si < lsub.length() { lsub[si] } else { 0 }) }
+        for z in right_zero_subs { msub.push(z) }
+        out_subs.push(msub)
+      }
+    }
+  }
+  Ok(Some(BoundSource::{ cols: combined_cols, table_rowid_flags: combined_flags, rows: out_rows, row_subtypes: out_subs }))
+}
