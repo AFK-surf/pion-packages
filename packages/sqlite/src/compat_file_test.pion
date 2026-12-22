@@ -50,6 +50,97 @@ fn remove_compat_file(world : World, dir : String, path : String) -> Unit {
   let _ = fs::remove_dir(world, dir)
 }
 
+test "WAL read statements and cache resize keep clean pages until invalidation" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-wal-cache-") is Ok(dir) else { panic("create database directory") }
+  let path = dir + "/cache.db"
+  let writer = must_db(Db::open(world, path))
+  must_db(writer.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE docs(id INTEGER PRIMARY KEY, label TEXT, score INT); CREATE INDEX docs_score ON docs(score); INSERT INTO docs VALUES(1, 'first', 1);"))
+  let _ = must_db(writer.wal_checkpoint(mode=CKPT_TRUNCATE))
+  let reader = must_db(Db::open(world, path))
+  let query = "SELECT label FROM docs INDEXED BY docs_score WHERE score = 1"
+
+  // Empty WAL: inside a read transaction, resizing the page cache keeps clean pages.
+  must_db(reader.exec("PRAGMA cache_size = -2000"))
+  must_db(reader.exec("BEGIN"))
+  let warm_tx = must_db(proj_query_rows(reader, query))
+  guard warm_tx.length() == 1 && warm_tx[0][0] is Text("first") else { panic("stale row") }
+  let _ = must_db(sql_result(storage_result(reader.catalog.pager().read_page(1U))))
+  let _ = reader.cache_misses(reset=true)
+  for pragma in ["PRAGMA cache_size = -16000", "PRAGMA cache_size = -16000", "PRAGMA user_version"] {
+    must_db(reader.exec(pragma))
+    let rows = must_db(proj_query_rows(reader, query))
+    guard rows.length() == 1 && rows[0][0] is Text("first") else { panic("wrong cached row") }
+    let _ = must_db(sql_result(storage_result(reader.catalog.pager().read_page(1U))))
+    let misses = reader.cache_misses(reset=true)
+    guard misses == 0L else { panic(pragma + " reread " + misses.to_string() + " clean pages in read tx") }
+  }
+  must_db(reader.exec("COMMIT"))
+
+  // Non-empty WAL: external write invalidates prior snapshot, then autocommit reads
+  // and PRAGMA cache_size resize retain clean pages with zero rereads.
+  must_db(writer.exec("UPDATE docs SET label = 'second' WHERE id = 1"))
+  must_db(reader.exec("PRAGMA cache_size = -2000"))
+  let warm_wal = must_db(proj_query_rows(reader, query))
+  guard warm_wal.length() == 1 && warm_wal[0][0] is Text("second") else { panic("stale row") }
+  let _ = must_db(sql_result(storage_result(reader.catalog.pager().read_page(1U))))
+  let _ = reader.cache_misses(reset=true)
+  for pragma in ["PRAGMA cache_size = -16000", "PRAGMA cache_size = -16000", "PRAGMA user_version"] {
+    must_db(reader.exec(pragma))
+    let rows = must_db(proj_query_rows(reader, query))
+    guard rows.length() == 1 && rows[0][0] is Text("second") else { panic("wrong cached row") }
+    let _ = must_db(sql_result(storage_result(reader.catalog.pager().read_page(1U))))
+    let misses = reader.cache_misses(reset=true)
+    guard misses == 0L else { panic(pragma + " reread " + misses.to_string() + " clean pages for second") }
+  }
+
+  must_db(reader.exec("PRAGMA shrink_memory"))
+  let _ = reader.cache_misses(reset=true)
+  let _ = must_db(proj_query_rows(reader, query))
+  guard reader.cache_misses(reset=true) > 0L else { panic("shrink_memory kept clean pages") }
+  must_db(writer.exec("UPDATE docs SET label = 'third' WHERE id = 1"))
+  let checkpoint = must_db(writer.wal_checkpoint(mode=CKPT_TRUNCATE))
+  guard checkpoint.busy == 0 else { panic("checkpoint did not truncate") }
+  let rows = must_db(proj_query_rows(reader, query))
+  guard rows.length() == 1 && rows[0][0] is Text("third") else { panic("stale checkpointed row") }
+
+  must_db(reader.close())
+  must_db(writer.close())
+  remove_compat_file(world, dir, path)
+}
+
+test "narrow projection skips all overflow pages of a 64 KiB column" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-projection-") is Ok(dir) else { panic("create database directory") }
+  let path = dir + "/projection.db"
+  let writer = must_db(Db::open(world, path))
+  must_db(writer.exec("CREATE TABLE docs(id INTEGER PRIMARY KEY, label TEXT, big_body TEXT)"))
+  let body = repeat_text("0123456789abcdef", 4096)
+  let insert = must_db(writer.prepare("INSERT INTO docs VALUES(1, 'local', ?)"))
+  must_db(insert.bind_text(1, body))
+  guard must_db(insert.step()) is Done else { panic("expected insert completion") }
+  must_db(insert.finalize())
+  must_db(writer.close())
+
+  let reader = must_db(Db::open(world, path))
+  for point_lookup in [false, true] {
+    must_db(reader.exec("PRAGMA shrink_memory"))
+    let _ = reader.cache_misses(reset=true)
+    let stmt = must_db(reader.prepare("SELECT id, label FROM docs" + if point_lookup { " WHERE id = ?" } else { "" }))
+    if point_lookup { must_db(stmt.bind_int64(1, 1L)) }
+    guard must_db(stmt.step()) is Row && must_db(stmt.column_int64(0)) == 1L && must_db(stmt.column_text(1)) == "local" else { panic("wrong projected row") }
+    guard must_db(stmt.step()) is Done else { panic("unexpected second row") }
+    must_db(stmt.finalize())
+    let misses = reader.cache_misses(reset=true)
+    guard misses == 1L else { panic("expected one table leaf read, got " + misses.to_string()) }
+  }
+  must_db(reader.exec("PRAGMA shrink_memory"))
+  let _ = reader.cache_misses(reset=true)
+  let rows = must_db(proj_query_rows(reader, "SELECT id, big_body FROM docs"))
+  guard rows.length() == 1 && rows[0][0] is Integer(1L) && rows[0][1] is Text(value) && value == body else { panic("wrong overflow value") }
+  guard reader.cache_misses() == 17L else { panic("expected one leaf and sixteen overflow reads") }
+  must_db(reader.close())
+  remove_compat_file(world, dir, path)
+}
+
 test "cached B-tree pages follow transactions, competing connections and checkpoints" (world : World) {
   guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-cache-") is Ok(dir) else { panic("create database directory") }
   let path = dir + "/test.db"

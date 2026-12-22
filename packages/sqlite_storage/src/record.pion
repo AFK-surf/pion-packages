@@ -135,30 +135,37 @@ fn decode_record(data : Bytes, encoding : Option[sqlite_verify_core::TextEnc]) -
   decode_record_range(data, 0, data.length(), encoding)
 }
 
+// For an overflow prefix, validate serial widths against the full record
+// length and read selected values only within the bytes supplied.
 fn decode_record_projected_range(
   data : Bytes,
   start : Int,
-  end : Int,
+  available_end : Int,
   encoding : Option[sqlite_verify_core::TextEnc],
   needed_cols : Array[Bool],
+  record_length : Option[Int] = None,
 ) -> Result[Array[SqlValue], StorageError] {
-  let (header_size, first_type) = read_varint_fast(data, start, end)?
-  let payload_len = (end - start).to_int64().to_uint64()
-  if header_size < (first_type - start).to_int64().to_uint64() || header_size > payload_len {
+  let available = available_end - start
+  let record_len = match record_length { Some(n) => n; None => available }
+  let (header_size, first_type) = read_varint_fast(data, start, available_end)?
+  if header_size < (first_type - start).to_int64().to_uint64() ||
+  header_size > record_len.to_int64().to_uint64() || header_size > available.to_int64().to_uint64() {
     return Err(Corrupt)
   }
   let header_end = start + header_size.to_int()
   let mut offset = first_type
-  let mut body = header_end
+  let mut body_offset = header_size.to_int()
   let needed_len = needed_cols.length()
   let values : Array[SqlValue] = []
   let mut col = 0
   while offset < header_end {
     let (serial, next) = read_varint_fast(data, offset, header_end)?
     let length = serial_body_length(serial)?
-    if length > (end - body).to_int64().to_uint64() { return Err(Corrupt) }
+    if length > (record_len - body_offset).to_int64().to_uint64() { return Err(Corrupt) }
     let width = length.to_int()
     let value : SqlValue = if col < needed_len && needed_cols[col] {
+      if width > available - body_offset { return Err(Corrupt) }
+      let body = start + body_offset
       match serial {
         0UL => Null
         1UL | 2UL | 3UL | 4UL | 5UL | 6UL => Int(record_int(data, body, width))
@@ -185,10 +192,10 @@ fn decode_record_projected_range(
     }
     values.push(value)
     offset = next
-    body = body + width
+    body_offset = body_offset + width
     col = col + 1
   }
-  if body != end { return Err(Corrupt) }
+  if body_offset != record_len { return Err(Corrupt) }
   Ok(values)
 }
 
@@ -459,45 +466,135 @@ fn decode_cell_record_projected(
     if start < 0 || start > usable - local { return Err(Corrupt) }
     return decode_record_projected_range(page.bytes, start, start + local, pager.header.encoding, needed_cols)
   }
-  let payload = assemble_payload(pager, page, start, length)?
-  decode_record_projected_range(payload, 0, payload.length(), pager.header.encoding, needed_cols)
+  let (size, local) = cell_payload_layout(pager, page, start, length)?
+  let first_page = be32(page.bytes, start + local)
+  check_overflow_link(pager, page.number, first_page)?
+
+  // The minimum local payload on an overflow cell fits a header-size varint.
+  let (header_size, first_type) = read_varint_fast(page.bytes, start, start + local)?
+  if header_size < (first_type - start).to_int64().to_uint64() || header_size > length {
+    return Err(Corrupt)
+  }
+  let header_len = header_size.to_int()
+  let encoding = pager.header.encoding
+  if header_len <= local {
+    let prefix_len = projected_payload_length(page.bytes, start, first_type, header_len, size, needed_cols)?
+    if prefix_len <= local {
+      return decode_record_projected_range(page.bytes, start, start + local, encoding, needed_cols, record_length=Some(size))
+    }
+    let overflow = OverflowPayload::new(pager, page, start, local, size, first_page)
+    let prefix = overflow.read_prefix(prefix_len)?
+    return decode_record_projected_range(prefix, 0, prefix_len, encoding, needed_cols, record_length=Some(size))
+  }
+
+  let overflow = OverflowPayload::new(pager, page, start, local, size, first_page)
+  let header = overflow.read_prefix(header_len)?
+  let prefix_len = projected_payload_length(header, 0, first_type - start, header_len, size, needed_cols)?
+  let prefix = if prefix_len == header_len { header } else { overflow.read_prefix(prefix_len)? }
+  decode_record_projected_range(prefix, 0, prefix_len, encoding, needed_cols, record_length=Some(size))
 }
 
-fn assemble_payload(pager : Pager, page : BtreePage, start : Int, length : UInt64) -> Result[Bytes, StorageError] {
+fn projected_payload_length(
+  header : Bytes,
+  start : Int,
+  first_type : Int,
+  header_len : Int,
+  record_len : Int,
+  needed_cols : Array[Bool],
+) -> Result[Int, StorageError] {
+  let header_end = start + header_len
+  let mut offset = first_type
+  let mut body_end = header_len
+  let mut needed_end = header_len
+  let needed_len = needed_cols.length()
+  let mut col = 0
+  while offset < header_end {
+    let (serial, next) = read_varint_fast(header, offset, header_end)?
+    let width = serial_body_length(serial)?
+    if width > (record_len - body_end).to_int64().to_uint64() { return Err(Corrupt) }
+    body_end = body_end + width.to_int()
+    if col < needed_len && needed_cols[col] { needed_end = body_end }
+    col = col + 1
+    offset = next
+  }
+  if body_end != record_len { return Err(Corrupt) }
+  Ok(needed_end)
+}
+
+fn cell_payload_layout(pager : Pager, page : BtreePage, start : Int, length : UInt64) -> Result[(Int, Int), StorageError] {
   // Bytes lengths are Int. Check before narrowing or allocating.
   if length > max_bytes_length.to_int64().to_uint64() { return Err(Corrupt) }
   let usable = pager.header.usable
   let table_leaf = page.kind is TableLeaf
   let local = checked(sqlite_verify_core::local_payload(usable, length, table_leaf))?
   let pages = checked(sqlite_verify_core::overflow_pages(usable, length, table_leaf))?
-  if pages > pager.page_count.to_int64().to_uint64() || start > usable - local {
+  let pointer_len = if pages == 0UL { 0 } else { 4 }
+  if pages > pager.page_count.to_int64().to_uint64() ||
+  start < 0 || start > usable - local - pointer_len {
     return Err(Corrupt)
   }
-  if pages == 0UL { return Ok(page.bytes.slice(start, start + local)) }
-  if start + local > usable - 4 { return Err(Corrupt) }
+  Ok((length.to_int(), local))
+}
 
-  let chunks : Array[Bytes] = []
-  let seen : Map[UInt, Bool] = Map::new()
-  let mut next = be32(page.bytes, start + local)
-  for _ in 0..<pages.to_int() {
-    if next == page.number || seen.get(next) is Some(_) { return Err(Corrupt) }
-    let chunk = pager.read_btree_page(next)?
-    seen.set(next, true)
-    next = be32(chunk, 0)
-    chunks.push(chunk)
+fn check_overflow_link(pager : Pager, owner : UInt, next : UInt) -> Result[Unit, StorageError] {
+  if next <= 1U || next == owner || next > pager.page_count || !valid_page_number(pager.header.page_size, next) {
+    return Err(Corrupt)
   }
-  if next != 0U { return Err(Corrupt) }
+  Ok(())
+}
 
-  let size = length.to_int()
-  let out = Bytes::new(size)
-  page.bytes.blit_to(out, start, 0, local)
-  let mut written = local
-  for chunk in chunks {
-    let count = if size - written < usable - 4 { size - written } else { usable - 4 }
+struct OverflowPayload {
+  pager : Pager
+  page : BtreePage
+  start : Int
+  local : Int
+  size : Int
+  mut next : UInt
+  mut loaded : Int
+  chunks : Array[Bytes]
+  seen : Map[UInt, Bool]
+}
+
+fn OverflowPayload::new(pager : Pager, page : BtreePage, start : Int, local : Int, size : Int, next : UInt) -> OverflowPayload {
+  OverflowPayload::{ pager, page, start, local, size, next, loaded: local, chunks: [], seen: Map::new() }
+}
+
+fn OverflowPayload::read_prefix(self : OverflowPayload, end : Int) -> Result[Bytes, StorageError] {
+  let capacity = self.pager.header.usable - 4
+  while self.loaded < end {
+    let page = self.next
+    let chunk = self.pager.read_btree_page(page)?
+    self.seen.set(page, true)
+    self.chunks.push(chunk)
+    let remaining = self.size - self.loaded
+    self.loaded = self.loaded + (if remaining < capacity { remaining } else { capacity })
+    self.next = be32(chunk, 0)
+    if self.loaded < self.size {
+      check_overflow_link(self.pager, self.page.number, self.next)?
+      if self.seen.contains(self.next) { return Err(Corrupt) }
+    } else if self.next != 0U {
+      return Err(Corrupt)
+    }
+  }
+
+  let out = Bytes::new(end)
+  self.page.bytes.blit_to(out, self.start, 0, self.local)
+  let mut written = self.local
+  for chunk in self.chunks {
+    let remaining = end - written
+    let count = if remaining < capacity { remaining } else { capacity }
     chunk.blit_to(out, 4, written, count)
     written = written + count
   }
   Ok(out)
+}
+
+fn assemble_payload(pager : Pager, page : BtreePage, start : Int, length : UInt64) -> Result[Bytes, StorageError] {
+  let (size, local) = cell_payload_layout(pager, page, start, length)?
+  if size == local { return Ok(page.bytes.slice(start, start + local)) }
+  let next = be32(page.bytes, start + local)
+  check_overflow_link(pager, page.number, next)?
+  OverflowPayload::new(pager, page, start, local, size, next).read_prefix(size)
 }
 
 fn disk_value(value : SqlValue) -> sqlite_verify_core::DiskVal {
