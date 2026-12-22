@@ -2,11 +2,15 @@ import "sqlite_sql"
 import "sqlite_storage"
 
 fn StorageCatalog::open_savepoint(self : StorageCatalog, key : SavepointName) -> Result[Unit, sqlite_sql::SqlError] {
-  let mark = match key {
-    Named(_) => match self.txn { Some(txn) => txn.savepoint(); None => -1 }
-    Statement(_) => self.ensure_txn()?.savepoint()
+  let mark = match self.txn { Some(txn) => txn.savepoint(); None => -1 }
+  let temp_stmt_token = match key {
+    Named(name) => {
+      self.temp_db.savepoint(name)?
+      -1
+    }
+    Statement(_) => self.temp_db.begin_stmt_savepoint()?
   }
-  self.savepoints.push(CatalogSavepoint::{ key, mark, objects: self.objects, stmt_fk: self.stmt_fk, deferred_fk: self.deferred_fk, virtual_mark: self.virtual_undo.length() })
+  self.savepoints.push(CatalogSavepoint::{ key, mark, objects: self.objects, stmt_fk: self.stmt_fk, deferred_fk: self.deferred_fk, virtual_mark: self.virtual_undo.length(), temp_stmt_token })
   Ok(())
 }
 
@@ -33,6 +37,20 @@ fn StorageCatalog::restore_to(self : StorageCatalog, at : Int, keep : Bool) -> R
     storage_result(txn.rollback_to(saved.mark))?
     if !keep { storage_result(txn.release(saved.mark))? }
     self.objects = saved.objects
+  } else if self.txn is Some(_) {
+    self.end_storage_txn(false)?
+    self.objects = saved.objects
+  }
+  match saved.key {
+    Named(name) => {
+      self.temp_db.rollback_to_savepoint(name)?
+      if !keep { self.temp_db.release_savepoint(name)? }
+    }
+    Statement(_) => {
+      if saved.temp_stmt_token >= 0 {
+        self.temp_db.rollback_stmt_savepoint(saved.temp_stmt_token)?
+      }
+    }
   }
   self.undo_virtual_to(saved.virtual_mark)?
   self.stmt_fk = saved.stmt_fk
@@ -42,10 +60,19 @@ fn StorageCatalog::restore_to(self : StorageCatalog, at : Int, keep : Bool) -> R
 }
 
 fn StorageCatalog::release_at(self : StorageCatalog, at : Int) -> Result[Unit, sqlite_sql::SqlError] {
-  let mark = self.savepoints[at].mark
+  let saved = self.savepoints[at]
+  let mark = saved.mark
   if mark >= 0 {
     guard self.txn is Some(txn) else { return corrupt() }
     storage_result(txn.release(mark))?
+  }
+  match saved.key {
+    Named(name) => self.temp_db.release_savepoint(name)?
+    Statement(_) => {
+      if saved.temp_stmt_token >= 0 {
+        self.temp_db.commit_stmt_savepoint(saved.temp_stmt_token)?
+      }
+    }
   }
   self.savepoints.truncate(at)
   Ok(())
@@ -53,6 +80,14 @@ fn StorageCatalog::release_at(self : StorageCatalog, at : Int) -> Result[Unit, s
 
 fn StorageCatalog::finish_txn(self : StorageCatalog, commit : Bool) -> Result[Unit, sqlite_sql::SqlError] {
   let result = self.end_storage_txn(commit)
+  let temp_commit = commit && result is Ok(_)
+  if self.temp_db.in_transaction() {
+    if temp_commit {
+      let _ = self.temp_db.commit_tx()
+    } else {
+      let _ = self.temp_db.rollback_tx()
+    }
+  }
   self.explicit_tx = false
   self.savepoints.truncate(0)
   self.stmt_fk = 0L
@@ -175,7 +210,10 @@ fn StorageCatalog::next_rowid(self : StorageCatalog, name : String) -> Result[In
 
 impl sqlite_sql::WriteCatalog for StorageCatalog {
   fn create_table(self : StorageCatalog, table : sqlite_sql::TableSchema) -> Result[Unit, sqlite_sql::SqlError] {
-    if table.temp { return Err(sqlite_sql::SqlError::Runtime("temporary tables are unsupported")) }
+    if table.temp || is_temp_schema_opt(table.schema_name) {
+      let sql = canonical_schema_sql("table", table.name, table.sql, allow_temp=true)?
+      return self.temp_db.create_table(sqlite_sql::TableSchema::{ ..table, temp: true, schema_name: Some("temp"), sql })
+    }
     let (table, indexes) = table_index_metadata(table)?
     let txn = self.ensure_txn()?
     let root = storage_result(if table.without_rowid { txn.allocate_index_btree() } else { txn.allocate_table_btree() })?
@@ -192,18 +230,25 @@ impl sqlite_sql::WriteCatalog for StorageCatalog {
   }
 
   fn drop_table(self : StorageCatalog, name : String) -> Result[Unit, sqlite_sql::SqlError] {
-    if self.is_protected_shadow(name) {
-      return Err(sqlite_sql::SqlError::Runtime("table " + name + " may not be dropped"))
+    let (ns, bare) = split_qualified_name(name)
+    if ns == 1 {
+      return self.temp_db.drop_table(bare)
     }
-    if self.virtual_extension(name) is Some(instance) { return self.drop_virtual(instance) }
-    let entry = self.require_object(name)?
-    if self.find_sequence(name)? is Some((id, _)) {
+    if ns == 0 && self.temp_db.get_table(bare) is Some(_) {
+      return self.temp_db.drop_table(bare)
+    }
+    if self.is_protected_shadow(bare) {
+      return Err(sqlite_sql::SqlError::Runtime("table " + bare + " may not be dropped"))
+    }
+    if self.virtual_extension(bare) is Some(instance) { return self.drop_virtual(instance) }
+    let entry = self.require_object(bare)?
+    if self.find_sequence(bare)? is Some((id, _)) {
       let (_, root) = self.get_table_entry("sqlite_sequence")?
       let _ = storage_result(self.ensure_txn()?.delete_row(root, id))?
     }
     let child_ids : Array[Int64] = []
     for child in self.objects.entries {
-      if child.id != entry.id && sqlite_sql::ascii_eq_ignore_case(child.schema.tbl_name, name) {
+      if child.id != entry.id && sqlite_sql::ascii_eq_ignore_case(child.schema.tbl_name, bare) {
         child_ids.push(child.id)
       }
     }
@@ -214,49 +259,101 @@ impl sqlite_sql::WriteCatalog for StorageCatalog {
       }
       if found is Some(fresh) { self.remove_object(fresh)? }
     }
-    self.remove_object(self.require_object(name)?)
+    self.remove_object(self.require_object(bare)?)?
+    self.drop_temp_triggers_for_target(bare, true)?
+    Ok(())
   }
 
   fn create_index(self : StorageCatalog, index : sqlite_sql::IndexMeta) -> Result[Unit, sqlite_sql::SqlError] {
-    if self.is_protected_shadow(index.table_name) {
-      return Err(sqlite_sql::SqlError::Runtime("table " + index.table_name + " may not be indexed"))
+    let (ns, bare_tbl) = split_qualified_name(index.table_name)
+    if ns == 1 || (ns == 0 && self.temp_db.get_table(bare_tbl) is Some(_)) {
+      let sql = if index.sql == "" { "" } else { canonical_schema_sql("index", index.name, index.sql, allow_temp=true)? }
+      return self.temp_db.create_index(sqlite_sql::IndexMeta::{ ..index, table_name: bare_tbl, sql })
     }
-    if self.virtual_extension(index.table_name) is Some(_) {
+    if self.is_protected_shadow(bare_tbl) {
+      return Err(sqlite_sql::SqlError::Runtime("table " + bare_tbl + " may not be indexed"))
+    }
+    if self.virtual_extension(bare_tbl) is Some(_) {
       return Err(sqlite_sql::SqlError::Runtime("virtual tables may not be indexed"))
     }
     self.allocate_index(index)
   }
 
   fn drop_index(self : StorageCatalog, name : String) -> Result[Unit, sqlite_sql::SqlError] {
-    self.remove_object(self.require_object(name)?)
+    let (ns, bare) = split_qualified_name(name)
+    if ns == 1 {
+      return self.temp_db.drop_index(bare)
+    }
+    if ns == 0 && self.temp_db.get_index(bare) is Some(_) {
+      return self.temp_db.drop_index(bare)
+    }
+    self.remove_object(self.require_object(bare)?)
   }
 
   fn get_index(self : StorageCatalog, name : String) -> Option[sqlite_sql::IndexMeta] {
-    if self.find_object(name) is Some(entry) && entry.object is Index(idx) { Some(idx) } else { None }
+    let (ns, bare) = split_qualified_name(name)
+    if ns == 1 {
+      return self.temp_db.get_index(bare)
+    }
+    if ns == 0 {
+      if self.temp_db.get_index(bare) is Some(idx) { return Some(idx) }
+    }
+    if self.find_object(bare) is Some(entry) && entry.object is Index(idx) { Some(idx) } else { None }
   }
 
   fn create_view(self : StorageCatalog, view : sqlite_sql::ViewSchema) -> Result[Unit, sqlite_sql::SqlError] {
+    if is_temp_create_sql(view.sql) {
+      let sql = canonical_schema_sql("view", view.name, view.sql, allow_temp=true)?
+      return self.temp_db.create_view(sqlite_sql::ViewSchema::{ ..view, sql })
+    }
     self.add_object(View(view), 0U)
   }
 
   fn drop_view(self : StorageCatalog, name : String) -> Result[Unit, sqlite_sql::SqlError] {
-    let entry = self.require_object(name)?
-    for child in self.objects.entries {
-      if child.object is Trigger(_) && sqlite_sql::ascii_eq_ignore_case(child.schema.tbl_name, name) { self.remove_object(child)? }
+    let (ns, bare) = split_qualified_name(name)
+    if ns == 1 {
+      self.temp_db.drop_view(bare)?
+      self.drop_temp_triggers_for_target(bare, false)?
+      return Ok(())
     }
-    self.remove_object(entry)
+    if ns == 0 && self.temp_db.get_view(bare) is Some(_) {
+      self.temp_db.drop_view(bare)?
+      self.drop_temp_triggers_for_target(bare, false)?
+      return Ok(())
+    }
+    let entry = self.require_object(bare)?
+    for child in self.objects.entries {
+      if child.object is Trigger(_) && sqlite_sql::ascii_eq_ignore_case(child.schema.tbl_name, bare) { self.remove_object(child)? }
+    }
+    self.remove_object(entry)?
+    self.drop_temp_triggers_for_target(bare, true)?
+    Ok(())
   }
 
   fn create_trigger(self : StorageCatalog, trigger : sqlite_sql::TriggerSchema) -> Result[Unit, sqlite_sql::SqlError] {
-    if self.is_protected_shadow(trigger.table_name) {
-      return Err(sqlite_sql::SqlError::Runtime("cannot create triggers on shadow table: " + trigger.table_name))
+    let (ns, bare_tbl) = split_qualified_name(trigger.table_name)
+    let target_is_temp = if ns == 1 { true } else if ns == 2 { false } else { self.has_temp_table_or_view(bare_tbl) }
+    if is_temp_create_sql(trigger.sql) || target_is_temp {
+      let sql = canonical_schema_sql("trigger", trigger.name, trigger.sql, allow_temp=true)?
+      let stored_target = if target_is_temp { bare_tbl } else { main_name_prefix + bare_tbl }
+      return self.temp_db.create_trigger(sqlite_sql::TriggerSchema::{ ..trigger, table_name: stored_target, sql })
+    }
+    if self.is_protected_shadow(bare_tbl) {
+      return Err(sqlite_sql::SqlError::Runtime("cannot create triggers on shadow table: " + bare_tbl))
     }
     self.add_object(Trigger(trigger), 0U)
   }
 
   fn drop_trigger(self : StorageCatalog, name : String) -> Result[Unit, sqlite_sql::SqlError] {
-    guard self.find_trigger(name) is Some(entry) else {
-      return Err(sqlite_sql::SqlError::Bind("no such trigger: " + name))
+    let (ns, bare) = split_qualified_name(name)
+    if ns == 1 {
+      return self.temp_db.drop_trigger(bare)
+    }
+    if ns == 0 && self.has_temp_trigger(bare) {
+      return self.temp_db.drop_trigger(bare)
+    }
+    guard self.find_trigger(bare) is Some(entry) else {
+      return Err(sqlite_sql::SqlError::Bind("no such trigger: " + bare))
     }
     let result = self.remove_object(entry)
     // The SQL executor suppresses all DROP TRIGGER errors under IF EXISTS.
@@ -266,15 +363,29 @@ impl sqlite_sql::WriteCatalog for StorageCatalog {
   }
 
   fn list_triggers(self : StorageCatalog, table_name : String) -> Array[sqlite_sql::TriggerSchema] {
+    let (ns, bare) = split_qualified_name(table_name)
     let triggers : Array[sqlite_sql::TriggerSchema] = []
-    if self.objects.triggers.get(sqlite_sql::ascii_lower_string(table_name)) is Some(found) {
-      for trigger in found { triggers.push(trigger) }
+    let target_is_temp = if ns == 1 {
+      true
+    } else if ns == 2 {
+      false
+    } else {
+      self.temp_db.get_table(bare) is Some(_) || self.temp_db.get_view(bare) is Some(_)
+    }
+    if target_is_temp {
+      for trigger in self.temp_db.list_triggers(bare) { triggers.push(trigger) }
+    } else {
+      for trigger in self.temp_db.list_triggers(main_name_prefix + bare) { triggers.push(trigger) }
+      if self.objects.triggers.get(sqlite_sql::ascii_lower_string(bare)) is Some(found) {
+        for trigger in found { triggers.push(self.qualify_trigger_for_main(trigger)) }
+      }
     }
     triggers
   }
 
   fn list_tables(self : StorageCatalog) -> Array[sqlite_sql::TableSchema] {
     let tables : Array[sqlite_sql::TableSchema] = []
+    for table in self.temp_db.list_tables() { tables.push(table) }
     for entry in self.objects.entries { if entry.object is Table(table, _) { tables.push(table) } }
     for key in self.virtual_tables.keys() {
       if self.virtual_tables.get(key) is Some(instance) { tables.push(instance.schema) }
@@ -283,16 +394,20 @@ impl sqlite_sql::WriteCatalog for StorageCatalog {
   }
 
   fn insert_row_raw(self : StorageCatalog, name : String, rowid : Option[Int64], values : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Row, sqlite_sql::SqlError] {
-    if self.is_protected_shadow(name) {
-      return Err(sqlite_sql::SqlError::Runtime("table " + name + " may not be modified"))
+    let (ns, bare) = split_qualified_name(name)
+    if ns == 1 || (ns == 0 && self.temp_db.get_table(bare) is Some(_)) {
+      return self.temp_db.insert_row_raw(bare, rowid, values)
     }
-    if self.virtual_extension(name) is Some(instance) {
+    if self.is_protected_shadow(bare) {
+      return Err(sqlite_sql::SqlError::Runtime("table " + bare + " may not be modified"))
+    }
+    if self.virtual_extension(bare) is Some(instance) {
       let id = match rowid { Some(id) => id; None => self.next_virtual_rowid(instance)? }
       return self.insert_virtual(instance, id, values)
     }
-    let (table, root) = self.get_table_entry(name)?
+    let (table, root) = self.get_table_entry(bare)?
     let id = if table.without_rowid { None } else {
-      match rowid { Some(_) => rowid; None => Some(self.next_rowid(name)?) }
+      match rowid { Some(_) => rowid; None => Some(self.next_rowid(bare)?) }
     }
     let row = sqlite_sql::Row::{ rowid: id, values }
     self.write_row(table, root, row, true)?
@@ -300,14 +415,18 @@ impl sqlite_sql::WriteCatalog for StorageCatalog {
   }
 
   fn update_row_exact(self : StorageCatalog, name : String, rowid : Option[Int64], values : Array[sqlite_sql::Value], new_id : Option[Int64], new_values : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Row, sqlite_sql::SqlError] {
-    if self.is_protected_shadow(name) {
-      return Err(sqlite_sql::SqlError::Runtime("table " + name + " may not be modified"))
+    let (ns, bare) = split_qualified_name(name)
+    if ns == 1 || (ns == 0 && self.temp_db.get_table(bare) is Some(_)) {
+      return self.temp_db.update_row_exact(bare, rowid, values, new_id, new_values)
     }
-    if self.virtual_extension(name) is Some(instance) {
+    if self.is_protected_shadow(bare) {
+      return Err(sqlite_sql::SqlError::Runtime("table " + bare + " may not be modified"))
+    }
+    if self.virtual_extension(bare) is Some(instance) {
       guard rowid is Some(old) && new_id is Some(id) else { return corrupt() }
       return self.update_virtual(instance, old, id, values, new_values)
     }
-    let (table, root) = self.get_table_entry(name)?
+    let (table, root) = self.get_table_entry(bare)?
     let old = sqlite_sql::Row::{ rowid, values }
     let row = sqlite_sql::Row::{ rowid: new_id, values: new_values }
     self.update_row(table, root, old, row)?
@@ -315,15 +434,19 @@ impl sqlite_sql::WriteCatalog for StorageCatalog {
   }
 
   fn delete_row_exact(self : StorageCatalog, name : String, rowid : Option[Int64], values : Array[sqlite_sql::Value]) -> Result[Bool, sqlite_sql::SqlError] {
-    if self.is_protected_shadow(name) {
-      return Err(sqlite_sql::SqlError::Runtime("table " + name + " may not be modified"))
+    let (ns, bare) = split_qualified_name(name)
+    if ns == 1 || (ns == 0 && self.temp_db.get_table(bare) is Some(_)) {
+      return self.temp_db.delete_row_exact(bare, rowid, values)
     }
-    if self.virtual_extension(name) is Some(instance) {
+    if self.is_protected_shadow(bare) {
+      return Err(sqlite_sql::SqlError::Runtime("table " + bare + " may not be modified"))
+    }
+    if self.virtual_extension(bare) is Some(instance) {
       guard rowid is Some(id) else { return corrupt() }
       self.delete_virtual(instance, id, values)?
       return Ok(true)
     }
-    let (table, root) = self.get_table_entry(name)?
+    let (table, root) = self.get_table_entry(bare)?
     self.write_row(table, root, sqlite_sql::Row::{ rowid, values }, false)?
     Ok(true)
   }
@@ -334,8 +457,9 @@ impl sqlite_sql::WriteCatalog for StorageCatalog {
     false
   }
 
-  fn begin_tx(self : StorageCatalog, _mode : sqlite_sql::TxMode) -> Result[Unit, sqlite_sql::SqlError] {
+  fn begin_tx(self : StorageCatalog, mode : sqlite_sql::TxMode) -> Result[Unit, sqlite_sql::SqlError] {
     if self.in_transaction() { return Err(sqlite_sql::SqlError::Runtime("cannot start a transaction within a transaction")) }
+    self.temp_db.begin_tx(mode)?
     self.explicit_tx = true
     Ok(())
   }
@@ -393,9 +517,13 @@ impl sqlite_sql::WriteCatalog for StorageCatalog {
   }
 
   fn next_auto_rowid(self : StorageCatalog, name : String) -> Result[Int64, sqlite_sql::SqlError] {
-    match self.virtual_extension(name) {
+    let (ns, bare) = split_qualified_name(name)
+    if ns == 1 || (ns == 0 && self.temp_db.get_table(bare) is Some(_)) {
+      return self.temp_db.next_auto_rowid(bare)
+    }
+    match self.virtual_extension(bare) {
       Some(instance) => self.next_virtual_rowid(instance)
-      None => self.next_rowid(name)
+      None => self.next_rowid(bare)
     }
   }
   fn get_stmt_fk_count(self : StorageCatalog) -> Int64 { self.stmt_fk }
@@ -444,7 +572,11 @@ impl sqlite_sql::WriteCatalog for StorageCatalog {
   }
 
   fn get_sqlite_sequence(self : StorageCatalog, name : String) -> Int64 {
-    match self.find_sequence(name) {
+    let (ns, bare) = split_qualified_name(name)
+    if ns == 1 || (ns == 0 && self.temp_db.get_table(bare) is Some(_)) {
+      return self.temp_db.get_sqlite_sequence(bare)
+    }
+    match self.find_sequence(bare) {
       Ok(Some((_, seq))) => seq
       Ok(None) => 0L
       Err(error) => { self.error = Some(error); 0L }
@@ -452,7 +584,12 @@ impl sqlite_sql::WriteCatalog for StorageCatalog {
   }
 
   fn set_sqlite_sequence(self : StorageCatalog, name : String, seq : Int64) -> Unit {
-    self.capture(self.sequence_update(name, seq))
+    let (ns, bare) = split_qualified_name(name)
+    if ns == 1 || (ns == 0 && self.temp_db.get_table(bare) is Some(_)) {
+      self.temp_db.set_sqlite_sequence(bare, seq)
+      return
+    }
+    self.capture(self.sequence_update(bare, seq))
   }
 
   fn check_integrity(self : StorageCatalog, quick : Bool) -> Array[String] {
