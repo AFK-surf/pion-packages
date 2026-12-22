@@ -1013,6 +1013,101 @@ fn index_cost_against(plan : IndexPlan, other : IndexPlan) -> Double {
   }
 }
 
+// SQLite stores width and seek costs as integer approximations of 10*log2.
+fn index_log_estimate(value : Int64) -> Int {
+  if value < 2L { return 0 }
+  let mut scaled = value
+  let mut exponent = 30
+  while scaled < 8L { scaled = scaled << 1; exponent = exponent - 10 }
+  while scaled > 15L { scaled = scaled >> 1; exponent = exponent + 10 }
+  exponent + [0, 2, 3, 5, 6, 7, 8, 9][scaled.to_int() & 7]
+}
+
+fn index_log_sum(a : Int, b : Int) -> Int {
+  let (large, small) = if a > b { (a, b) } else { (b, a) }
+  let delta = large - small
+  if delta > 49 { return large }
+  if delta > 31 { return large + 1 }
+  large + [10, 10, 9, 9, 8, 8, 7, 7, 7, 6, 6, 6, 5, 5, 5, 4,
+    4, 4, 4, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2][delta]
+}
+
+// Declared widths use units of four bytes, including SQLite's one-unit
+// estimate for expression keys and the trailing rowid.
+fn index_column_width(col : ColumnSchema) -> Int {
+  let declared = ascii_lower_string(col.type_name)
+  if declared == "" || (col.affinity != AffText && col.affinity != AffBlob) { return 1 }
+  if !declared.contains("char") && !declared.contains("blob(") { return 5 }
+  for i in 0..<declared.length() {
+    if is_digit(declared.code_unit_at(i)) {
+      let length = parse_prefix_int(slice_string(declared, i, declared.length()))
+      return if length >= 1016L { 255 } else { length.to_int() / 4 + 1 }
+    }
+  }
+  1
+}
+
+fn index_record_width(schema : TableSchema, ix : IndexMeta, cols : Array[BoundCol]) -> Int {
+  let mut units = if schema.without_rowid { 0 } else { 1 }
+  let stored : Array[(Int, sqlite_verify_core::Collation)] = []
+  for key in ix.columns {
+    if strip_outer_collate(key.expr) is Column(_, name) && schema.find_column(name) is Some(slot) {
+      units = units + index_column_width(schema.columns[slot])
+      if schema.without_rowid && index_order_collation(key, cols) is Some(collation) {
+        stored.push((slot, collation))
+      }
+    } else {
+      units = units + 1
+    }
+  }
+  if !schema.without_rowid { return units }
+  // A primary-key term is stored only once per column and collation.
+  for i, name in schema.primary_key_columns {
+    guard schema.find_column(name) is Some(slot) else { continue }
+    let col = schema.columns[slot]
+    let collation = if i < schema.pk_collations.length() { schema.pk_collations[i] } else { col.collation }
+    let mut present = false
+    for term in stored {
+      if term.0 == slot && collations_equal(term.1, collation) { present = true; break }
+    }
+    if !present {
+      units = units + index_column_width(col)
+      stored.push((slot, collation))
+    }
+  }
+  units
+}
+
+fn covering_search_rank(
+  schema : TableSchema, ix : IndexMeta, cols : Array[BoundCol], plan : IndexPlan, stat : Option[Array[Int64]], table_rows : Option[Int64],
+) -> (Int, Int) {
+  let mut table_units = if schema.rowid_alias_col is Some(_) { 0 } else { 1 }
+  for col in schema.columns { table_units = table_units + index_column_width(col) }
+  let width = index_log_estimate(index_record_width(schema, ix, cols).to_int64() * 4L)
+  let table_width = index_log_estimate(table_units.to_int64() * 4L)
+  let count = plan.eq_prefix.length()
+  let (total, matching) = match stat {
+    Some(st) if st.length() > 0 && st[0] > 0L => {
+      let i = if count < st.length() { count } else { st.length() - 1 }
+      (index_log_estimate(st[0]), index_log_estimate(st[i]))
+    }
+    _ => {
+      let total = if table_rows is Some(n) { index_log_estimate(n) } else { 200 }
+      let rows = if ix.where_clause is Some(_) { total - 10 } else { total }
+      let matches = if count == 0 { rows } else if count <= 5 { [33, 32, 30, 28, 26][count - 1] } else { 23 }
+      (rows, matches)
+    }
+  }
+  let output = if plan.is_range {
+    let bounds = (if plan.lower is Some(_) { 1 } else { 0 }) + (if plan.upper is Some(_) { 1 } else { 0 })
+    let reduced = matching - (if bounds == 2 { 60 } else { 20 })
+    let estimate = if reduced > 10 { reduced } else { 10 }
+    if matching - bounds < estimate { matching - bounds } else { estimate }
+  } else if ix.unique && count == ix.columns.length() { 0 } else { matching }
+  let seek = if total > 10 { index_log_estimate(total.to_int64()) - 33 } else { 0 }
+  (index_log_sum(seek, output + 1 + 15 * width / table_width), width)
+}
+
 pub fn validate_index_hint[C : ReadCatalog](
   catalog : C,
   schema : TableSchema,
@@ -2222,13 +2317,13 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
   if indexes.length() == 0 {
     return None
   }
-  let base_scan_cost =
-  match read_stat1_for_index(catalog, schema.name, "") {
-    Some(st) => if st.length() > 0 && st[0] > 0L { st[0].to_double() } else { 1000.0 }
-    None => 1000.0
+  let table_rows = match read_stat1_for_index(catalog, schema.name, "") {
+    Some(st) if st.length() > 0 && st[0] > 0L => Some(st[0])
+    _ => None
   }
+  let base_scan_cost = if table_rows is Some(n) { n.to_double() } else { 1000.0 }
   let mut best : Option[IndexPlan] = None
-  let mut best_ncols = 0
+  let mut best_index : Option[(IndexMeta, Option[Array[Int64]])] = None
   for ix in indexes {
     if forced_index is Some(req) && !ascii_eq_ignore_case(ix.name, req) {
       continue
@@ -2521,10 +2616,10 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
                   bound_outer_column_value(rhs_inner, cols, ctx) is Some(_)
                   let safe_const_probe = !simple_or_outer_col &&
                   predicate_probe_expr_safe(rhs_e, ctx.ext, fn(_) { false }, allow_fallible=false)
-                  let outer_json_probe = !simple_or_outer_col && !safe_const_probe &&
+                  let outer_probe = !simple_or_outer_col && !safe_const_probe &&
                   predicate_is_safe_outer_probe(rhs_e, cols, ctx) &&
                   predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode)
-                  if usable && (simple_or_outer_col || safe_const_probe || outer_json_probe) {
+                  if usable && (simple_or_outer_col || safe_const_probe || outer_probe) {
                     if eqp_mode && (!expr_is_simple_const_or_param(rhs_inner) || expr_contains_param_or_column(rhs_e)) {
                       match mop {
                         Gt => { lower = Some((Integer(0L), false)); desc_parts.push(col_label + ">?") }
@@ -2534,12 +2629,12 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
                         _ => ()
                       }
                     } else {
-                      let bound_val = if outer_json_probe {
+                      let bound_val = if outer_probe {
                         eval_index_probe(catalog, rhs_e, params, ctx)
                       } else {
                         eval_expr_ctx(catalog, rhs_e, [], EvalRow::empty(), None, params, ctx)
                       }
-                      if outer_json_probe && bound_val is Err(_) { return None }
+                      if outer_probe && bound_val is Err(_) { return None }
                       match bound_val {
                         Ok(v) =>
                         if !v.is_null() {
@@ -2788,23 +2883,34 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
         pred_desc: sb.to_string(),
         est_cost,
       }
-      match best {
-        None => { best = Some(cand); best_ncols = ix.columns.length() }
-        Some(prev) => {
+      let better = match (best, best_index) {
+        (Some(prev), Some((prev_ix, prev_stat))) => {
           let cost = index_cost_against(cand, prev)
           let prev_cost = index_cost_against(prev, cand)
-          let tie_prefers_cand = cost == prev_cost &&
+          let same_cost = cost == prev_cost &&
           cand.eq_prefix.length() == prev.eq_prefix.length() &&
           cand.is_covering == prev.is_covering &&
           cand.order_by_satisfied == prev.order_by_satisfied &&
           cand.group_by_satisfied == prev.group_by_satisfied &&
-          cand.distinct_ordered == prev.distinct_ordered &&
-          (ix.columns.length() < best_ncols || (ix.columns.length() == best_ncols && !cand.is_primary_key))
-          if cost < prev_cost || (cost == prev_cost && cand.eq_prefix.length() > prev.eq_prefix.length()) || tie_prefers_cand {
-            best = Some(cand)
-            best_ncols = ix.columns.length()
+          cand.distinct_ordered == prev.distinct_ordered
+          let tie_prefers_cand = if !same_cost { false } else if !cand.is_primary_key && !prev.is_primary_key &&
+          cand.is_covering && cand.pred_desc != "" && cand.pred_desc == prev.pred_desc {
+            let (run, width) = covering_search_rank(schema, ix, cols, cand, stat, table_rows)
+            let (prev_run, prev_width) = covering_search_rank(schema, prev_ix, cols, prev, prev_stat, table_rows)
+            // Catalog iteration is in creation order. Equal loops keep SQLite's
+            // first entry, which is the newest in its index list.
+            run < prev_run || (run == prev_run && (!cand.order_by_satisfied || width <= prev_width))
+          } else {
+            ix.columns.length() < prev_ix.columns.length() ||
+            (ix.columns.length() == prev_ix.columns.length() && !cand.is_primary_key)
           }
+          cost < prev_cost || (cost == prev_cost && cand.eq_prefix.length() > prev.eq_prefix.length()) || tie_prefers_cand
         }
+        _ => true
+      }
+      if better {
+        best = Some(cand)
+        best_index = Some((ix, stat))
       }
     }
   }
