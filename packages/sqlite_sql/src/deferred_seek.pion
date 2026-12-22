@@ -1,0 +1,284 @@
+///| DeferredSeek (lazy table-lookup backing) for secondary index scans.
+///| When a secondary index scan decodes indexed columns + primary key/rowid
+///| without touching the table B-tree, non-covered columns are backed by a
+///| per-row loader in `DeferredRowStore` (scoped to a single `SELECT` core).
+///| Reading an uncovered column triggers the table lookup at most once per row;
+///| if short-circuit evaluation (`coalesce`, `ifnull`, `CASE WHEN`, `OR`, `AND`)
+///| never reads an uncovered column, zero table B-tree pages are visited.
+
+struct DeferredRowEntry {
+  cached : Array[Option[Array[Value]]]
+  load : () -> Result[Array[Value], SqlError]
+}
+
+struct DeferredTable {
+  alias : String
+  col_names : Array[String]
+  covered : Array[Bool]
+  loaders : Map[Int64, DeferredRowEntry]
+}
+
+struct DeferredRowStore {
+  tables : Array[DeferredTable]
+  next_token : Array[Int64]
+}
+
+fn DeferredRowStore::new() -> DeferredRowStore {
+  DeferredRowStore::{ tables: [], next_token: [1L] }
+}
+
+fn DeferredRowStore::next_key(self : DeferredRowStore) -> Int64 {
+  let id = self.next_token[0]
+  self.next_token[0] = id + 1L
+  id
+}
+
+fn DeferredRowStore::register_table(
+  self : DeferredRowStore,
+  alias : String,
+  cols : Array[BoundCol],
+  covered : Array[Bool],
+) -> DeferredTable {
+  let col_names : Array[String] = []
+  for c in cols { col_names.push(c.col_name) }
+  let tbl = DeferredTable::{ alias, col_names, covered, loaders: Map::new() }
+  self.tables.push(tbl)
+  tbl
+}
+
+fn DeferredRowStore::find_table(self : DeferredRowStore, alias : String) -> Option[DeferredTable] {
+  for tbl in self.tables {
+    if ascii_eq_ignore_case(tbl.alias, alias) {
+      return Some(tbl)
+    }
+  }
+  None
+}
+
+fn DeferredTable::find_col(self : DeferredTable, name : String) -> Option[Int] {
+  let n = self.col_names.length()
+  let mut i = 0
+  while i < n {
+    if ascii_eq_ignore_case(self.col_names[i], name) {
+      return Some(i)
+    }
+    i = i + 1
+  }
+  None
+}
+
+fn DeferredTable::register_row(
+  self : DeferredTable,
+  key : Int64,
+  load : () -> Result[Array[Value], SqlError],
+) -> Unit {
+  self.loaders.set(key, DeferredRowEntry::{ cached: [None], load })
+}
+
+fn deferred_get_value(
+  store_opt : Option[DeferredRowStore],
+  cols : Array[BoundCol],
+  row : EvalRow,
+  idx : Int,
+) -> Result[Value, SqlError] {
+  guard store_opt is Some(store) && store.tables.length() > 0 && idx >= 0 && idx < cols.length() else {
+    return Ok(row.values[idx])
+  }
+  let col = cols[idx]
+  guard store.find_table(col.table_alias) is Some(dtable) else {
+    return Ok(row.values[idx])
+  }
+  guard dtable.find_col(col.col_name) is Some(local_idx) else {
+    return Ok(row.values[idx])
+  }
+  if local_idx < dtable.covered.length() && dtable.covered[local_idx] {
+    return Ok(row.values[idx])
+  }
+  let mut key_opt : Option[Int64] = None
+  for entry in row.table_rowids {
+    if ascii_eq_ignore_case(entry.0, dtable.alias) {
+      key_opt = entry.2
+      break
+    }
+  }
+  guard key_opt is Some(key) else {
+    return Ok(row.values[idx])
+  }
+  guard dtable.loaders.get(key) is Some(loader) else {
+    return Ok(row.values[idx])
+  }
+  let full_vals = match loader.cached[0] {
+    Some(vals) => vals
+    None => {
+      let vals = (loader.load)()?
+      loader.cached[0] = Some(vals)
+      vals
+    }
+  }
+  if local_idx < full_vals.length() {
+    Ok(full_vals[local_idx])
+  } else {
+    Ok(row.values[idx])
+  }
+}
+
+fn dval(ctx : EvalCtx, cols : Array[BoundCol], row : EvalRow, idx : Int) -> Result[Value, SqlError] {
+  deferred_get_value(ctx.deferred_rows, cols, row, idx)
+}
+
+fn deferred_materialize_slot(
+  store_opt : Option[DeferredRowStore],
+  cols : Array[BoundCol],
+  rows : Array[EvalRow],
+  slot : Int,
+) -> Result[Unit, SqlError] {
+  guard store_opt is Some(store) && store.tables.length() > 0 && slot >= 0 && slot < cols.length() else {
+    return Ok(())
+  }
+  let col = cols[slot]
+  guard store.find_table(col.table_alias) is Some(dtable) else { return Ok(()) }
+  guard dtable.find_col(col.col_name) is Some(local_idx) else { return Ok(()) }
+  if local_idx < dtable.covered.length() && dtable.covered[local_idx] {
+    return Ok(())
+  }
+  for row in rows {
+    row.values[slot] = deferred_get_value(store_opt, cols, row, slot)?
+  }
+  Ok(())
+}
+
+fn deferred_materialize_join_keys(
+  ctx : EvalCtx,
+  left : BoundSource,
+  right : BoundSource,
+  key_specs : Array[EqualityJoinKey],
+  right_keys : Array[JoinKey],
+) -> Result[Unit, SqlError] {
+  guard ctx.deferred_rows is Some(store) && store.tables.length() > 0 else { return Ok(()) }
+  for spec in key_specs {
+    if spec.left_key is JoinColumn(slot) {
+      deferred_materialize_slot(ctx.deferred_rows, left.cols, left.rows, slot)?
+    }
+  }
+  for rk in right_keys {
+    if rk is JoinColumn(slot) {
+      deferred_materialize_slot(ctx.deferred_rows, right.cols, right.rows, slot)?
+    }
+  }
+  Ok(())
+}
+
+fn seek_index_with_deferred[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  cols : Array[BoundCol],
+  plan : IndexPlan,
+  index_needed_mask : Option[Array[Bool]],
+  alias_counts : Option[Map[String, Int]],
+  eff_limit : Option[Int64],
+  scan_where : Option[Expr],
+  params : QueryParams,
+  ctx : EvalCtx,
+  eval_rows : Array[EvalRow],
+) -> Result[Bool, SqlError] {
+  guard ctx.deferred_rows is Some(store) && ctx.ext.seek_index_deferred is Some(seek_def) else {
+    return Ok(false)
+  }
+  if alias_counts is Some(counts) {
+    match counts.get(ascii_lower_string(alias)) {
+      Some(1) => ()
+      _ => return Ok(false)
+    }
+  }
+  // Do not collide if this alias is already registered in the current SELECT store.
+  if store.find_table(alias) is Some(_) { return Ok(false) }
+  let needed : Array[Bool] = match index_needed_mask {
+    Some(mask) if mask.length() == cols.length() => mask
+    _ => {
+      let all : Array[Bool] = []
+      for _ in cols { all.push(true) }
+      all
+    }
+  }
+  // If the index already covers every needed column, use the zero-overhead covering scan path.
+  for ix in catalog.list_indexes(schema.name) {
+    if ascii_eq_ignore_case(ix.name, plan.index_name) {
+      if index_covers_needed_cols(schema, ix, cols, needed) {
+        return Ok(false)
+      }
+      break
+    }
+  }
+  let eff_lo : Option[(Array[Value], Bool)] = match plan.lower_tuple {
+    Some(t) => Some(t)
+    None => match plan.lower { Some((v, incl)) => Some(([v], incl)); None => None }
+  }
+  let eff_hi : Option[(Array[Value], Bool)] = match plan.upper_tuple {
+    Some(t) => Some(t)
+    None => match plan.upper { Some((v, incl)) => Some(([v], incl)); None => None }
+  }
+  let has_rid = !schema.without_rowid
+  let dtable_box : Array[Option[DeferredTable]] = [None]
+  let has_uncovered_box = [false]
+  let visit = fn(
+    r : Row,
+    covered : Array[Bool],
+    load : () -> Result[Array[Value], SqlError],
+  ) -> Result[Bool, SqlError] {
+    if eff_limit is Some(max_n) && eval_rows.length().to_int64() >= max_n {
+      return Ok(false)
+    }
+    tick_vm_step(ctx.ext)?
+    let dtable = match dtable_box[0] {
+      Some(dt) => dt
+      None => {
+        let mut any_uncovered = false
+        for b in covered {
+          if !b { any_uncovered = true; break }
+        }
+        has_uncovered_box[0] = any_uncovered
+        let dt = if any_uncovered {
+          store.register_table(alias, cols, covered)
+        } else {
+          DeferredTable::{ alias, col_names: [], covered, loaders: Map::new() }
+        }
+        dtable_box[0] = Some(dt)
+        dt
+      }
+    }
+    let row_key : Option[Int64] = if has_uncovered_box[0] {
+      if has_rid {
+        match r.rowid {
+          Some(id) => {
+            dtable.register_row(id, load)
+            Some(id)
+          }
+          None => None
+        }
+      } else {
+        let tok = store.next_key()
+        dtable.register_row(tok, load)
+        Some(tok)
+      }
+    } else if has_rid {
+      r.rowid
+    } else {
+      None
+    }
+    let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, row_key)] }
+    let keep = match scan_where {
+      Some(w) => eval_predicate(catalog, w, cols, er, None, params, ctx)?
+      None => true
+    }
+    if keep {
+      eval_rows.push(er)
+    }
+    match eff_limit {
+      Some(max_n) => Ok(eval_rows.length().to_int64() < max_n)
+      None => Ok(true)
+    }
+  }
+  seek_def(plan.index_name, plan.eq_prefix, eff_lo, eff_hi, plan.reverse, needed, visit)?
+  Ok(true)
+}
