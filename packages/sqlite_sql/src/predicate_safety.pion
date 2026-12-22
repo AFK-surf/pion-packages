@@ -156,6 +156,220 @@ fn predicate_probe_expr_safe(
   }
 }
 
+///| Validates a SQLite JSON path literal (`$`, `$.a`, `$.a[0]`, `$[#-1]`, `."k"`).
+///| Conservative: returns false on any malformed or unrecognized path syntax.
+fn predicate_is_valid_json_path_literal(path : String) -> Bool {
+  let bytes = path.to_bytes()
+  let n = bytes.length()
+  if n == 0 || bytes[0] != b'$' { return false }
+  let mut i = 1
+  while i < n {
+    let b = bytes[i]
+    if b == b'.' {
+      i = i + 1
+      if i >= n { return false }
+      if bytes[i] == b'"' {
+        i = i + 1
+        let mut closed = false
+        while i < n {
+          let c = bytes[i]
+          if c == b'\\' {
+            i = i + 2
+            continue
+          }
+          if c == b'"' {
+            i = i + 1
+            closed = true
+            break
+          }
+          i = i + 1
+        }
+        if !closed { return false }
+      } else {
+        let start = i
+        while i < n {
+          let c = bytes[i]
+          if c == b'.' || c == b'[' { break }
+          if c == b']' || c == b'"' || c < b' ' { return false }
+          i = i + 1
+        }
+        if i == start { return false }
+      }
+    } else if b == b'[' {
+      i = i + 1
+      if i >= n { return false }
+      if bytes[i] == b'#' {
+        i = i + 1
+        if i < n && bytes[i] == b'-' {
+          i = i + 1
+          let start = i
+          while i < n && bytes[i] >= b'0' && bytes[i] <= b'9' { i = i + 1 }
+          if i == start { return false }
+        } else {
+          return false
+        }
+      } else {
+        let start = i
+        while i < n && bytes[i] >= b'0' && bytes[i] <= b'9' { i = i + 1 }
+        if i == start { return false }
+      }
+      if i >= n || bytes[i] != b']' { return false }
+      i = i + 1
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+///| Checks that a path/label argument to `->`, `->>`, or `json_extract` is a
+///| valid constant path. For `->`/`->>`, integer indices and non-`$` string
+///| labels are always valid paths; `$`-prefixed strings must be valid JSON paths.
+fn predicate_is_valid_json_path_arg(func_lower : String, arg : Expr) -> Bool {
+  match func_lower {
+    "->" | "->>" =>
+    match arg {
+      IntLit(_) | Unary(Plus, IntLit(_)) | Unary(Minus, IntLit(_)) => true
+      StringLit(s) => {
+        let bs = s.to_bytes()
+        if bs.length() > 0 && bs[0] == b'$' {
+          predicate_is_valid_json_path_literal(s)
+        } else {
+          true
+        }
+      }
+      _ => false
+    }
+    "json_extract" =>
+    match arg {
+      StringLit(s) => predicate_is_valid_json_path_literal(s)
+      _ => false
+    }
+    _ => false
+  }
+}
+
+fn predicate_is_safe_outer_probe_core(
+  expr : Expr,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+  uses_outer : Array[Bool],
+) -> Bool {
+  let check = fn(e : Expr) { predicate_is_safe_outer_probe_core(e, cols, ctx, uses_outer) }
+  match expr {
+    Column(_, _) =>
+    if bound_outer_column_value(expr, cols, ctx) is Some(_) {
+      uses_outer[0] = true
+      true
+    } else {
+      false
+    }
+    ColumnSlot(_, _, _) => false
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
+    Collate(e, _) | Unary(Plus, e) | Unary(Not, e) | IsNull(e, _) | IsBool(e, _, _) => check(e)
+    Between(v, lo, hi, _) => check(v) && check(lo) && check(hi)
+    Binary(op, lhs, rhs) =>
+    match op {
+      Eq | Neq | Lt | Le | Gt | Ge | Is | IsNot | And | Or => check(lhs) && check(rhs)
+      _ => false
+    }
+    Call(name, false, args, false) => {
+      let arity = args.length()
+      if ext_has_aggregate(ctx.ext, name, arity) ||
+      (ctx.ext.call_scalar_ext is Some(_) && ctx.ext.has_scalar_ext is None) {
+        return false
+      }
+      let registered = ext_has_scalar(ctx.ext, name, arity)
+      let lower = ascii_lower_string(name)
+      match lower {
+        "coalesce" => {
+          if registered || arity < 2 { return false }
+          for arg in args { if !check(arg) { return false } }
+          true
+        }
+        "ifnull" | "instr" => {
+          if registered || arity != 2 { return false }
+          check(args[0]) && check(args[1])
+        }
+        "substr" | "substring" => {
+          if registered || (arity != 2 && arity != 3) { return false }
+          for arg in args { if !check(arg) { return false } }
+          true
+        }
+        "->" | "->>" | "json_extract" => {
+          let valid_arity = if lower == "json_extract" { arity >= 2 } else { arity == 2 }
+          guard valid_arity && registered &&
+          ctx.ext.scalar_ext_deterministic is Some(deterministic) &&
+          deterministic(name, arity) else { return false }
+          // Require the JSON document operand to reference a known outer column
+          // so column-free invalid JSON constants like `'bad' ->> '$'` are
+          // never allowed through.
+          let arg0_outer = [false]
+          if !predicate_is_safe_outer_probe_core(args[0], cols, ctx, arg0_outer) || !arg0_outer[0] {
+            return false
+          }
+          for i in 1..<arity {
+            if !predicate_is_valid_json_path_arg(lower, args[i]) { return false }
+          }
+          uses_outer[0] = true
+          true
+        }
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+///| Returns true iff `expr` references at least one known outer/driver column,
+///| references no current-table columns, contains no volatile or column-free
+///| fallible subexpressions, and only uses deterministic JSON extraction
+///| (`->`, `->>`, `json_extract`) with valid constant paths on outer columns.
+fn predicate_is_safe_outer_probe(
+  expr : Expr,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Bool {
+  guard ctx.outer_scopes.length() > 0 else { return false }
+  let uses_outer = [false]
+  predicate_is_safe_outer_probe_core(expr, cols, ctx, uses_outer) && uses_outer[0]
+}
+
+///| Extracts outer-column range probe expressions from `col <op> outer_expr`
+///| or `col BETWEEN lo AND hi` when at least one bound uses `predicate_is_safe_outer_probe`.
+fn predicate_outer_range_probe_keys(
+  conjunct : Expr,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Option[Array[Expr]] {
+  match conjunct {
+    Binary(op, lhs, rhs) if op is Gt || op is Ge || op is Lt || op is Le =>
+    if expr_refs_current_table(lhs, cols) && predicate_is_safe_outer_probe(rhs, cols, ctx) {
+      Some([rhs])
+    } else if expr_refs_current_table(rhs, cols) && predicate_is_safe_outer_probe(lhs, cols, ctx) {
+      Some([lhs])
+    } else {
+      None
+    }
+    Between(val_e, lo, hi, false) if expr_refs_current_table(val_e, cols) => {
+      let lo_probe = predicate_is_safe_outer_probe(lo, cols, ctx)
+      let hi_probe = predicate_is_safe_outer_probe(hi, cols, ctx)
+      if !lo_probe && !hi_probe { return None }
+      let ok_bound = fn(b : Expr, is_probe : Bool) {
+        is_probe ||
+        expr_is_simple_const_or_param(strip_outer_collate(b)) ||
+        bound_outer_column_value(strip_outer_collate(b), cols, ctx) is Some(_)
+      }
+      if !ok_bound(lo, lo_probe) || !ok_bound(hi, hi_probe) { return None }
+      let keys : Array[Expr] = []
+      if lo_probe { keys.push(lo) }
+      if hi_probe { keys.push(hi) }
+      Some(keys)
+    }
+    _ => None
+  }
+}
+
 ///| Returns true when `value` is a column-free constant expression safe to use
 ///| as a DML equality seek key without raising errors or invoking volatile UDFs.
 fn predicate_is_safe_dml_eq_value[C : ReadCatalog](
@@ -331,6 +545,33 @@ fn predicate_safe_index_prefix[C : ReadCatalog](
       }
       return (out, false)
     }
+    if allow_outer_eq && predicate_outer_range_probe_keys(c, cols, ctx) is Some(keys) &&
+    predicate_can_seek_after_prefix(catalog, out, out.length(), cols, params, ctx, eqp_mode) {
+      all_safe = false
+      let mut ok = true
+      if !eqp_mode {
+        for key in keys {
+          if eval_index_probe(catalog, key, params, ctx) is Err(_) {
+            ok = false
+            break
+          }
+        }
+      }
+      if ok {
+        out.push(c)
+        continue
+      }
+      return (out, false)
+    }
+    if predicate_is_safe_outer_probe(c, cols, ctx) &&
+    predicate_can_seek_after_prefix(catalog, out, out.length(), cols, params, ctx, eqp_mode) {
+      all_safe = false
+      if eqp_mode || eval_index_probe(catalog, c, params, ctx) is Ok(_) {
+        out.push(c)
+        continue
+      }
+      return (out, false)
+    }
     if allow_const_eq && c is Binary(op, lhs, rhs) && (op is Eq || op is Is) {
       let const_rhs : Option[Expr] =
       if expr_refs_current_table(lhs, cols) && !expr_refs_column(rhs, fn(_, _) { true }) &&
@@ -383,8 +624,23 @@ fn predicate_can_seek_after_prefix[C : ReadCatalog](
     predicate_probe_expr_safe(prior, ctx.ext, fn(_) { true }) {
       continue
     }
-    guard outer_index_equality_key(prior, cols, ctx) is Some(key) else { return false }
-    if !eqp_mode && eval_index_probe(catalog, key, params, ctx) is Err(_) { return false }
+    if outer_index_equality_key(prior, cols, ctx) is Some(key) {
+      if !eqp_mode && eval_index_probe(catalog, key, params, ctx) is Err(_) { return false }
+      continue
+    }
+    if predicate_outer_range_probe_keys(prior, cols, ctx) is Some(keys) {
+      if !eqp_mode {
+        for key in keys {
+          if eval_index_probe(catalog, key, params, ctx) is Err(_) { return false }
+        }
+      }
+      continue
+    }
+    if predicate_is_safe_outer_probe(prior, cols, ctx) {
+      if !eqp_mode && eval_index_probe(catalog, prior, params, ctx) is Err(_) { return false }
+      continue
+    }
+    return false
   }
   true
 }
