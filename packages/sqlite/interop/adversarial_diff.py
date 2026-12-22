@@ -32,9 +32,10 @@ KNOWN_DIVERGENCES = {
     # C evaluates the suffix once per IN probe. Pion evaluates it per candidate.
     "tick-index-suffix": ([0, 1, 0, [["i1"]]], [0, 2, 0, []]),
     "tick-index-suffix-plus": ([0, 1, 0, []], [0, 2, 0, [["i1"]]]),
-    # C uses a single prefix seek key. Pion reevaluates the volatile expression in its scan.
-    "tick-index-prefix": ([0, 1, 0, [["i1"]]], [0, 4, 0, [["i1"]]]),
-    "tick-index-prefix-plus": ([0, 1, 0, [["i4"]]], [0, 2, 0, []]),
+    # C uses a single prefix seek key. Pion falls back to scanning the index and
+    # evaluates the volatile expression once per row (zero speculative planning calls).
+    "tick-index-prefix": ([0, 1, 0, [["i1"]]], [0, 5, 0, [["i1"]]]),
+    "tick-index-prefix-plus": ([0, 1, 0, [["i4"]]], [0, 5, 0, [["i4"]]]),
     # C evaluates the equality bound per a value. Pion evaluates it per index row.
     "group-index-tick": ([0, 2, 0, [["i1"]]], [0, 4, 0, [["i1"]]]),
     "group-index-tick-multiple-candidates": (
@@ -258,6 +259,167 @@ def fixed_cases():
     yield Case("trigger-effects", "SELECT v FROM audit ORDER BY rowid")
 
 
+def predicate_mutation_cases():
+    """Automated predicate-safety mutation suite across index/rowid/IN/DML tuple-IN.
+
+    Uses 100% synthetic table/column names and wraps fast-path predicates before
+    and after with non-deterministic `tick(0)`, `abs(-9223372036854775808)`, and
+    `json_extract('bad', '$')` across ordinary and WITHOUT ROWID tables,
+    including DML with RETURNING.
+    """
+    yield Case("mut-create-ord", "CREATE TABLE mut_ord(id INTEGER PRIMARY KEY, k1 INT, k2 INT, val INT)")
+    yield Case("mut-idx-ord", "CREATE INDEX idx_mut_ord ON mut_ord(k1, k2)")
+    yield Case("mut-pop-ord", "INSERT INTO mut_ord VALUES (1,1,1,10),(2,1,2,20),(3,2,1,30),(4,2,2,40)")
+    yield Case("mut-create-wr", "CREATE TABLE mut_wr(k1 INT, k2 INT, val INT, PRIMARY KEY(k1, k2)) WITHOUT ROWID")
+    yield Case("mut-pop-wr", "INSERT INTO mut_wr VALUES (1,1,10),(1,2,20),(2,1,30),(2,2,40)")
+    yield Case("mut-create-tick", "CREATE TABLE mut_tick_ord(id INTEGER PRIMARY KEY, k1 INT, k2 INT)")
+    yield Case("mut-idx-tick", "CREATE INDEX idx_mut_tick_ord ON mut_tick_ord(k1, k2)")
+    yield Case("mut-pop-tick", "INSERT INTO mut_tick_ord VALUES (1,1,1),(2,1,2),(3,1,3)")
+    yield Case("mut-create-sel-ord", "CREATE TABLE mut_sel_ord(k1 INT, k2 INT)")
+    yield Case("mut-idx-sel-ord", "CREATE INDEX idx_mut_sel_ord ON mut_sel_ord(k1, k2)")
+    yield Case("mut-pop-sel-ord", "INSERT INTO mut_sel_ord VALUES (1,2),(2,1)")
+    yield Case("mut-create-sel-wr", "CREATE TABLE mut_sel_wr(k1 INT, k2 INT, PRIMARY KEY(k1, k2)) WITHOUT ROWID")
+    yield Case("mut-pop-sel-wr", "INSERT INTO mut_sel_wr VALUES (1,2),(2,1)")
+    yield Case("mut-create-sink", "CREATE TABLE mut_sink(src TEXT, k2 INT)")
+    yield Case("mut-create-dml-ord", "CREATE TABLE mut_dml_ord(id INTEGER PRIMARY KEY, k1 INT, k2 INT, val INT)")
+    yield Case("mut-idx-dml-ord", "CREATE UNIQUE INDEX idx_mut_dml_ord ON mut_dml_ord(k1, k2)")
+    yield Case("mut-pop-dml-ord", "INSERT INTO mut_dml_ord VALUES (1,1,1,10),(2,1,2,20),(3,2,1,30),(4,2,2,40)")
+    yield Case("mut-create-dml-wr", "CREATE TABLE mut_dml_wr(k1 INT, k2 INT, val INT, PRIMARY KEY(k1, k2)) WITHOUT ROWID")
+    yield Case("mut-pop-dml-wr", "INSERT INTO mut_dml_wr VALUES (1,1,10),(1,2,20),(2,1,30),(2,2,40)")
+
+    err_wrappers = (
+        ("overflow", "abs(-9223372036854775808)"),
+        ("badjson", "json_extract('bad', '$')"),
+    )
+
+    select_targets = (
+        ("ord-idx-eq-hit", "mut_ord", "k1, k2, val", "k1 = 1", "k1, k2", True),
+        ("ord-idx-eq-miss", "mut_ord", "k1, k2, val", "k1 = 99", "k1, k2", False),
+        ("ord-idx-rng-hit", "mut_ord", "k1, k2, val", "k1 = 1 AND k2 >= 1", "k1, k2", True),
+        ("ord-idx-rng-miss", "mut_ord", "k1, k2, val", "k1 = 1 AND k2 > 99", "k1, k2", False),
+        ("ord-rowid-gt-hit", "mut_ord", "id, val", "id > 1", "id", True),
+        ("ord-rowid-btw-hit", "mut_ord", "id, val", "id BETWEEN 1 AND 3", "id", True),
+        ("ord-rowid-gt-miss", "mut_ord", "id, val", "id > 99", "id", False),
+        ("ord-in-list-hit", "mut_ord", "k1, k2, val", "k1 IN (1, 2)", "k1, k2", True),
+        ("ord-in-list-miss", "mut_ord", "k1, k2, val", "k1 IN (98, 99)", "k1, k2", False),
+        ("ord-in-sub-hit", "mut_ord", "k1, k2, val", "k1 IN (SELECT 1 UNION ALL SELECT 2)", "k1, k2", True),
+        ("ord-in-sub-miss", "mut_ord", "k1, k2, val", "k1 IN (SELECT 99)", "k1, k2", False),
+        ("wr-pk-eq-hit", "mut_wr", "k1, k2, val", "k1 = 1", "k1, k2", True),
+        ("wr-pk-eq-miss", "mut_wr", "k1, k2, val", "k1 = 99", "k1, k2", False),
+        ("wr-pk-rng-hit", "mut_wr", "k1, k2, val", "k1 = 1 AND k2 >= 1", "k1, k2", True),
+        ("wr-pk-rng-miss", "mut_wr", "k1, k2, val", "k1 = 1 AND k2 > 99", "k1, k2", False),
+        ("wr-in-list-hit", "mut_wr", "k1, k2, val", "k1 IN (1, 2)", "k1, k2", True),
+        ("wr-in-sub-hit", "mut_wr", "k1, k2, val", "k1 IN (SELECT 1 UNION ALL SELECT 2)", "k1, k2", True),
+    )
+
+    for label, table, proj, pred, order_by, has_match in select_targets:
+        for wname, wexpr in err_wrappers:
+            yield Case(
+                f"mut-sel-pre/{label}/{wname}",
+                f"SELECT {proj} FROM {table} WHERE {wexpr} AND {pred} ORDER BY {order_by}",
+                code=1,
+            )
+            if has_match:
+                yield Case(
+                    f"mut-sel-post/{label}/{wname}",
+                    f"SELECT {proj} FROM {table} WHERE {pred} AND {wexpr} ORDER BY {order_by}",
+                    code=1,
+                )
+        yield Case(
+            f"mut-sel-post/{label}/tick",
+            f"SELECT {proj} FROM {table} WHERE {pred} AND tick(0) ORDER BY {order_by}",
+        )
+
+    # Selective index seek / covering GROUP BY parity with C SQLite 3.55.0:
+    # per-row guarded CASE errors, leading tick(0), and scalar-subquery GROUP BY.
+    for tlabel, table in (("ord", "mut_sel_ord"), ("wr", "mut_sel_wr")):
+        for wname, wexpr in err_wrappers:
+            yield Case(
+                f"mut-sel-case/{tlabel}/{wname}",
+                f"SELECT k2 FROM {table} WHERE CASE WHEN k1=2 THEN {wexpr} ELSE 1 END AND k1=1",
+            )
+        yield Case(
+            f"mut-sel-tick-eq/{tlabel}",
+            f"SELECT k2 FROM {table} WHERE tick(0) AND k1=1",
+        )
+        yield Case(
+            f"mut-sel-tick-insert/{tlabel}",
+            f"INSERT INTO mut_sink SELECT '{tlabel}', k2 FROM {table} WHERE tick(0) AND k1=1",
+        )
+        yield Case(
+            f"mut-sel-tick-group/{tlabel}",
+            f"SELECT k1 FROM {table} WHERE tick(0) GROUP BY k1",
+        )
+        yield Case(
+            f"mut-sel-subq-group/{tlabel}",
+            f"SELECT k1 FROM {table} WHERE k1=(SELECT coalesce(?1,'')) GROUP BY k1 ORDER BY k1",
+            params=(1,),
+        )
+    yield Case("mut-sel-sink-verify", "SELECT src, k2 FROM mut_sink ORDER BY src, k2")
+
+    # Prefix and suffix tick(0) where every row satisfies the base fast-path predicate.
+    for label, pred in (
+        ("idx-eq", "k1 = 1"),
+        ("idx-rng", "k1 = 1 AND k2 >= 1"),
+        ("rowid-rng", "id > 0"),
+        ("in-list", "k1 IN (1, 9)"),
+        ("in-sub", "k1 IN (SELECT 1)"),
+    ):
+        yield Case(
+            f"mut-tick-pre/{label}",
+            f"SELECT id, k1, k2 FROM mut_tick_ord WHERE tick(0) AND {pred} ORDER BY id",
+        )
+        yield Case(
+            f"mut-tick-post/{label}",
+            f"SELECT id, k1, k2 FROM mut_tick_ord WHERE {pred} AND tick(0) ORDER BY id",
+        )
+
+    # DML (UPDATE / DELETE with RETURNING) on ordinary and WITHOUT ROWID tables.
+    dml_preds = (
+        ("idx-eq-hit", "k1 = 1 AND k2 = 1", True),
+        ("idx-eq-miss", "k1 = 9 AND k2 = 9", False),
+        ("in-list-hit", "k1 IN (1, 2)", True),
+        ("in-list-miss", "k1 IN (98, 99)", False),
+        ("tuple-in-hit", "(k1, k2) IN (VALUES (1, 1), (2, 1))", True),
+        ("tuple-in-miss", "(k1, k2) IN (VALUES (9, 9))", False),
+    )
+    for tlabel, table in (("ord", "mut_dml_ord"), ("wr", "mut_dml_wr")):
+        for plabel, pred, has_match in dml_preds:
+            for dml_kind, head in (
+                ("upd", f"UPDATE {table} SET val = val + 1 WHERE"),
+                ("del", f"DELETE FROM {table} WHERE"),
+            ):
+                for wname, wexpr in err_wrappers:
+                    yield Case(
+                        f"mut-dml-pre/{tlabel}/{dml_kind}/{plabel}/{wname}",
+                        f"{head} {wexpr} AND {pred} RETURNING k1, k2, val",
+                        code=1,
+                    )
+                    if has_match:
+                        yield Case(
+                            f"mut-dml-post/{tlabel}/{dml_kind}/{plabel}/{wname}",
+                            f"{head} {pred} AND {wexpr} RETURNING k1, k2, val",
+                            code=1,
+                        )
+        # Non-erroring DML with tick(0) suffix + RETURNING on tuple-IN and index seek.
+        yield Case(
+            f"mut-dml-post/{tlabel}/upd/tuple-in/tick",
+            f"UPDATE {table} SET val = val + 100 WHERE (k1, k2) IN (VALUES (1, 1), (1, 2)) AND tick(0) RETURNING k1, k2, val",
+        )
+        yield Case(
+            f"mut-dml-post/{tlabel}/del/tuple-in/tick",
+            f"DELETE FROM {table} WHERE (k1, k2) IN (VALUES (2, 1), (2, 2)) AND tick(0) RETURNING k1, k2, val",
+        )
+        yield Case(
+            f"mut-dml-post/{tlabel}/del/idx-eq/tick",
+            f"DELETE FROM {table} WHERE k1 = 9 AND k2 = 9 AND tick(0) RETURNING k1, k2, val",
+        )
+        yield Case(
+            f"mut-dml-verify/{tlabel}",
+            f"SELECT k1, k2, val FROM {table} ORDER BY k1, k2",
+        )
+
+
 def generated_cases(seed, count):
     rng = random.Random(seed)
     yield Case("create-generated-left", "CREATE TABLE l(id INTEGER PRIMARY KEY,a INT,b INT,c INT)")
@@ -313,6 +475,9 @@ def verify_reopen(oracle, path, mode):
         "PRAGMA journal_mode": [["t" + mode.encode().hex()]],
         "SELECT v FROM audit ORDER BY rowid": [["i6"], ["i42"], ["i99"]],
         "SELECT (SELECT count(*) FROM l), (SELECT count(*) FROM r)": [["i30", "i30"]],
+        "SELECT count(*), sum(val) FROM mut_dml_ord": [["i3", "i170"]],
+        "SELECT count(*), sum(val) FROM mut_dml_wr": [["i3", "i170"]],
+        "SELECT src, k2 FROM mut_sink ORDER BY src, k2": [["t6f7264", "i2"], ["t7772", "i2"]],
     }
     with oracle.connection(path, flags=OPEN_READONLY) as db:
         for sql, rows in checks.items():
@@ -409,7 +574,7 @@ def main():
         if args.driver is None:
             source = Path(__file__).resolve().parent / "adversarial_driver"
             subprocess.run([args.pionc, "build", "-o", driver, source], check=True, timeout=120)
-        cases = [*fixed_cases(), *generated_cases(args.seed, count)]
+        cases = [*fixed_cases(), *predicate_mutation_cases(), *generated_cases(args.seed, count)]
         total = xfails = xpasses = 0
         failures = []
         for mode in ("delete", "wal"):

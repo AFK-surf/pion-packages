@@ -1,0 +1,550 @@
+///| Single source of truth for WHERE/ON predicate purity, infallibility,
+///| non-volatility, probe-expression safety, and safe leading conjunct prefix
+///| extraction across all access fast paths (rowid range, secondary index
+///| seek/range, ordered full index scan, IN probes, OR index unions, and DML
+///| index / tuple-IN lookups).
+///|
+///| Any predicate that cannot be proven pure, infallible, and non-volatile
+///| stops fast-path extraction conservatively so general scan / residual WHERE
+///| evaluation preserves left-to-right short-circuiting, error propagation, and
+///| volatile function call counts.
+
+fn predicate_is_pure_infallible_core(expr : Expr, ext : Option[CatalogExtHooks]) -> Bool {
+  let safe = fn(term : Expr) { predicate_is_pure_infallible_core(term, ext) }
+  match expr {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_)
+    | Column(_, _) | ColumnSlot(_, _, _) => true
+    Collate(inner, _) => safe(inner)
+    Unary(Not, inner) | Unary(Plus, inner) => safe(inner)
+    Unary(Minus, inner) => ext is Some(_) && safe(inner)
+    IsNull(inner, _) | IsBool(inner, _, _) => safe(inner)
+    Between(v, lo, hi, _) => safe(v) && safe(lo) && safe(hi)
+    RowValue(elems) => {
+      for el in elems {
+        if !safe(el) { return false }
+      }
+      true
+    }
+    InList(e, items, _) => {
+      if !safe(e) { return false }
+      for it in items {
+        if !safe(it) { return false }
+      }
+      true
+    }
+    Call(name, false, args, false) => {
+      guard ext is Some(hooks) else { return false }
+      let arity = args.length()
+      if ext_has_scalar(hooks, name, arity) || ext_has_aggregate(hooks, name, arity) ||
+      (hooks.call_scalar_ext is Some(_) && hooks.has_scalar_ext is None) {
+        return false
+      }
+      let pure_builtin = match ascii_lower_string(name) {
+        "coalesce" => arity >= 2
+        "ifnull" => arity == 2
+        "substr" | "substring" => arity == 2 || arity == 3
+        "instr" => arity == 2
+        _ => false
+      }
+      if !pure_builtin { return false }
+      for arg in args {
+        if !safe(arg) { return false }
+      }
+      true
+    }
+    Binary(op, lhs, rhs) =>
+    match op {
+      Eq | Neq | Lt | Le | Gt | Ge | Is | IsNot | And | Or => safe(lhs) && safe(rhs)
+      _ => false
+    }
+    _ => false
+  }
+}
+
+///| Returns true iff `expr` is pure, deterministic, and infallible given `ext`.
+fn predicate_is_pure_infallible(expr : Expr, ext : CatalogExtHooks) -> Bool {
+  predicate_is_pure_infallible_core(expr, Some(ext))
+}
+
+///| Conservative syntax-only purity/infallibility check when no extension hooks
+///| are available (disallows all function calls).
+fn predicate_is_pure_infallible_no_ext(expr : Expr) -> Bool {
+  predicate_is_pure_infallible_core(expr, None)
+}
+
+///| Returns true iff every conjunct in `conjuncts` is pure, deterministic, and
+///| infallible, so reordering evaluation order (e.g. full index scan for
+///| ORDER BY / GROUP BY) cannot change error or volatile-call behavior.
+fn predicate_all_pure_infallible(conjuncts : Array[Expr], ext : CatalogExtHooks) -> Bool {
+  for c in conjuncts {
+    if !predicate_is_pure_infallible(c, ext) {
+      return false
+    }
+  }
+  true
+}
+
+fn predicate_is_literal_or_param(expr : Expr) -> Bool {
+  match expr {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
+    _ => false
+  }
+}
+
+fn predicate_is_simple_in_list_item(expr : Expr) -> Bool {
+  match expr {
+    Param(_) | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | NullLit => true
+    Unary(Plus, IntLit(_)) | Unary(Minus, IntLit(_)) | Unary(Plus, RealLit(_)) | Unary(Minus, RealLit(_)) => true
+    _ => false
+  }
+}
+
+///| Checks whether a seek-key / probe expression is deterministic and safe to
+///| evaluate during planning. A fallible probe (`allow_fallible=true`) may only
+///| be evaluated speculatively by callers that fall back to the original row
+///| filter when speculative evaluation returns `Err`.
+fn predicate_probe_expr_safe(
+  expr : Expr,
+  ext : CatalogExtHooks,
+  column_ok : (Expr) -> Bool,
+  allow_fallible : Bool = false,
+  allow_cast_char : Bool = true,
+) -> Bool {
+  let safe = fn(e : Expr) {
+    predicate_probe_expr_safe(e, ext, column_ok, allow_fallible=allow_fallible, allow_cast_char=allow_cast_char)
+  }
+  match expr {
+    Column(_, _) | ColumnSlot(_, _, _) => column_ok(expr)
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
+    Unary(Plus, e) | Unary(Not, e) | IsNull(e, _) | IsBool(e, _, _) | Collate(e, _) => safe(e)
+    Cast(e, _) => allow_cast_char && safe(e)
+    Binary(_, a, b) => safe(a) && safe(b)
+    Case(base, branches, fallback) => {
+      if base is Some(value) && !safe(value) { return false }
+      for branch in branches {
+        if !safe(branch.0) || !safe(branch.1) { return false }
+      }
+      match fallback {
+        Some(value) => safe(value)
+        None => true
+      }
+    }
+    Call(name, false, args, false) => {
+      let arity = args.length()
+      if ext_has_aggregate(ext, name, arity) ||
+      (ext.call_scalar_ext is Some(_) && ext.has_scalar_ext is None) {
+        return false
+      }
+      let registered = ext_has_scalar(ext, name, arity)
+      match ascii_lower_string(name) {
+        "coalesce" | "ifnull" | "substr" | "substring" | "instr" =>
+        if registered { return false }
+        "char" => if registered || !allow_cast_char { return false }
+        "json_extract" | "->" | "->>" => {
+          // JSON functions are installed through the extension registry.
+          guard allow_fallible && registered && ext.scalar_ext_deterministic is Some(deterministic) &&
+          deterministic(name, arity) else { return false }
+        }
+        _ => return false
+      }
+      for arg in args {
+        if !safe(arg) { return false }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///| Returns true when `value` is a column-free constant expression safe to use
+///| as a DML equality seek key without raising errors or invoking volatile UDFs.
+fn predicate_is_safe_dml_eq_value[C : ReadCatalog](
+  catalog : C,
+  value : Expr,
+  params : QueryParams,
+  ctx : EvalCtx,
+  eqp_mode : Bool = false,
+) -> Bool {
+  match value {
+    Param(_) | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) => true
+    Unary(Plus, IntLit(_)) | Unary(Minus, IntLit(_)) | Unary(Plus, RealLit(_)) | Unary(Minus, RealLit(_)) => true
+    _ => {
+      if !predicate_probe_expr_safe(value, ctx.ext, fn(_) { false }, allow_fallible=true) {
+        return false
+      }
+      eqp_mode || eval_index_probe(catalog, value, params, ctx) is Ok(_)
+    }
+  }
+}
+
+///| Checks whether a compound OR access plan (two branches + residual AND terms)
+///| is safe to execute via MULTI-INDEX OR without breaking error or volatile
+///| evaluation order.
+fn predicate_compound_or_safe(
+  lhs : Expr,
+  rhs : Expr,
+  residual : Array[Expr],
+  ext : CatalogExtHooks,
+) -> Bool {
+  guard predicate_is_pure_infallible_no_ext(lhs) && predicate_is_pure_infallible_no_ext(rhs) else {
+    return false
+  }
+  for term in residual {
+    if predicate_is_pure_infallible_no_ext(term) { continue }
+    // SQLite's OR loops apply a zero-arg volatile scalar predicate only after a
+    // branch matches. Keep potentially hoisted, fallible constant expressions
+    // on their existing evaluation path.
+    guard term is Call(name, false, args, false) && args.length() == 0 &&
+    ext_has_scalar(ext, name, 0) &&
+    !(ext.scalar_ext_deterministic is Some(deterministic) && deterministic(name, 0)) else {
+      return false
+    }
+  }
+  true
+}
+
+///| Extracts the leading prefix of AND conjuncts from `where_clause` that are
+///| pure, deterministic, and infallible. Stops at the first unsafe conjunct.
+fn predicate_safe_where_prefix(
+  where_clause : Option[Expr],
+  ext : CatalogExtHooks,
+) -> Array[Expr] {
+  let out : Array[Expr] = []
+  guard where_clause is Some(w) else { return out }
+  let raw : Array[Expr] = []
+  collect_and_conjuncts(w, raw)
+  for c in raw {
+    if !predicate_is_pure_infallible(c, ext) { break }
+    out.push(c)
+  }
+  out
+}
+
+///| Returns true when `expr` is a column-free non-deterministic scalar UDF call
+///| (such as `tick(0)` or `tick()`) whose arguments are pure and infallible.
+///| C SQLite still uses a secondary index seek when such a volatile filter
+///| precedes an indexed equality/range and evaluates it as a residual filter.
+fn predicate_is_column_free_volatile_scalar(expr : Expr, ext : CatalogExtHooks) -> Bool {
+  guard expr is Call(name, false, args, false) && !expr_refs_column(expr, fn(_, _) { true }) else {
+    return false
+  }
+  let arity = args.length()
+  if !ext_has_scalar(ext, name, arity) || ext_has_aggregate(ext, name, arity) {
+    return false
+  }
+  if ext.scalar_ext_deterministic is Some(deterministic) && deterministic(name, arity) {
+    return false
+  }
+  for arg in args {
+    if !predicate_is_pure_infallible(arg, ext) {
+      return false
+    }
+  }
+  true
+}
+
+///| Returns true when `expr` contains an unconditionally evaluated, table-free
+///| non-pure/fallible subexpression (for example `abs(-9223372036854775808)`,
+///| `json_extract('bad', '$')`, `boom(0)`, or `c.id = abs(-9223372036854775808)`).
+///| Per-row conditional `CASE` branches and column-free volatile scalar filters
+///| (like `tick(0)`) do NOT block a subsequent secondary index seek, matching
+///| SQLite 3.55.0's seek + residual evaluation order.
+fn predicate_blocks_secondary_index_seek(
+  expr : Expr,
+  cols : Array[BoundCol],
+  ext : CatalogExtHooks,
+) -> Bool {
+  if predicate_is_pure_infallible(expr, ext) || predicate_is_column_free_volatile_scalar(expr, ext) {
+    return false
+  }
+  if !expr_refs_current_table(expr, cols) {
+    return true
+  }
+  let check = fn(child : Expr) { predicate_blocks_secondary_index_seek(child, cols, ext) }
+  match expr {
+    Collate(e, _) | Unary(_, e) | Cast(e, _) | IsNull(e, _) | IsBool(e, _, _) => check(e)
+    Binary(And, a, _) | Binary(Or, a, _) => check(a)
+    Binary(_, a, b) => check(a) || check(b)
+    Between(a, b, c, _) => check(a) || check(b) || check(c)
+    RowValue(elems) => {
+      for el in elems {
+        if check(el) { return true }
+      }
+      false
+    }
+    InList(e, items, _) => {
+      if check(e) { return true }
+      for it in items {
+        if check(it) { return true }
+      }
+      false
+    }
+    Call(_, false, args, false) => {
+      for arg in args {
+        if check(arg) { return true }
+      }
+      false
+    }
+    // When CASE references the current table, only the optional base expression
+    // is unconditionally evaluated; WHEN/THEN/ELSE branches are per-row guarded.
+    Case(base, _, _) =>
+    match base {
+      Some(b) => check(b)
+      None => false
+    }
+    _ => false
+  }
+}
+
+///| Extracts the leading prefix of AND conjuncts safe for secondary index
+///| planning. Returns `(safe_conjuncts, all_safe)` where `all_safe` is true iff
+///| every conjunct in `where_clause` was pure, deterministic, and infallible.
+fn predicate_safe_index_prefix[C : ReadCatalog](
+  catalog : C,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+  eqp_mode : Bool = false,
+  eqp_join_input : Bool = false,
+  allow_outer_eq : Bool = true,
+  allow_const_eq : Bool = true,
+) -> (Array[Expr], Bool) {
+  let out : Array[Expr] = []
+  guard where_clause is Some(w) else { return (out, true) }
+  let raw : Array[Expr] = []
+  collect_and_conjuncts(w, raw)
+  let mut all_safe = true
+  for c in raw {
+    if predicate_is_pure_infallible(c, ctx.ext) {
+      out.push(c)
+      continue
+    }
+    if eqp_mode && eqp_join_input && c is Binary(Eq, _, _) && eqp_join_driver_expr(c, cols, ctx) {
+      out.push(c)
+      continue
+    }
+    if allow_outer_eq && outer_index_equality_key(c, cols, ctx, allow_is=true, allow_expr_lhs=true) is Some(key) {
+      if eqp_mode || eval_index_probe(catalog, key, params, ctx) is Ok(_) {
+        out.push(c)
+        continue
+      }
+      return (out, false)
+    }
+    if allow_const_eq && c is Binary(op, lhs, rhs) && (op is Eq || op is Is) {
+      let const_rhs : Option[Expr] =
+      if expr_refs_current_table(lhs, cols) && !expr_refs_column(rhs, fn(_, _) { true }) &&
+      (expr_is_simple_const_or_param(strip_outer_collate(rhs)) ||
+        (op is Eq && predicate_probe_expr_safe(rhs, ctx.ext, fn(_) { false }, allow_fallible=true))) {
+        Some(rhs)
+      } else if expr_refs_current_table(rhs, cols) && !expr_refs_column(lhs, fn(_, _) { true }) &&
+      (expr_is_simple_const_or_param(strip_outer_collate(lhs)) ||
+        (op is Eq && predicate_probe_expr_safe(lhs, ctx.ext, fn(_) { false }, allow_fallible=true))) {
+        Some(lhs)
+      } else {
+        None
+      }
+      if const_rhs is Some(key) {
+        if eqp_mode || expr_is_simple_const_or_param(strip_outer_collate(key)) ||
+        eval_index_probe(catalog, key, params, ctx) is Ok(_) {
+          out.push(c)
+          continue
+        }
+        return (out, false)
+      }
+    }
+    all_safe = false
+    if predicate_blocks_secondary_index_seek(c, cols, ctx.ext) {
+      return (out, false)
+    }
+    // Current-table-dependent row filter (e.g. `tick(t.ts)`, `CASE WHEN a=2 THEN ...`)
+    // or standalone volatile scalar (`tick(0)`): keep in `out` so
+    // `predicate_can_seek_after_prefix` still sees it for fallible probes, while
+    // allowing infallible index seeks to run before per-row residual filtering.
+    out.push(c)
+  }
+  (out, all_safe)
+}
+
+///| Checks whether seeking on conjunct `end` can safely skip rows rejected by
+///| preceding conjuncts `0..<end`.
+fn predicate_can_seek_after_prefix[C : ReadCatalog](
+  catalog : C,
+  conjuncts : Array[Expr],
+  end : Int,
+  cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+  eqp_mode : Bool,
+) -> Bool {
+  for i in 0..<end {
+    let prior = conjuncts[i]
+    if predicate_is_pure_infallible_no_ext(prior) ||
+    predicate_probe_expr_safe(prior, ctx.ext, fn(_) { true }) {
+      continue
+    }
+    guard outer_index_equality_key(prior, cols, ctx) is Some(key) else { return false }
+    if !eqp_mode && eval_index_probe(catalog, key, params, ctx) is Err(_) { return false }
+  }
+  true
+}
+
+///| Returns true when a safe leading conjunct equates a local column to a NULL
+///| outer expression, guaranteeing an empty result without executing later terms.
+fn predicate_where_rejects_null_outer_key[C : ReadCatalog](
+  catalog : C,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Bool {
+  guard ctx.outer_scopes.length() > 0 && where_clause is Some(predicate) else { return false }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(predicate, conjuncts)
+  let eval_outer = fn(expr : Expr) {
+    let inner = strip_outer_collate(expr)
+    if inner is Column(_, _) { return bound_outer_column_value(inner, cols, ctx) is Some(Null) }
+    if !outer_index_probe_expr(expr, cols, ctx) { return false }
+    eval_index_probe(catalog, expr, params, ctx) is Ok(Null)
+  }
+  for conjunct in conjuncts {
+    if !predicate_is_pure_infallible_no_ext(conjunct) &&
+    !predicate_probe_expr_safe(conjunct, ctx.ext, fn(_) { true }) {
+      break
+    }
+    if conjunct is Binary(Eq, lhs, rhs) {
+      if (expr_refs_current_table(lhs, cols) && eval_outer(rhs)) ||
+      (expr_refs_current_table(rhs, cols) && eval_outer(lhs)) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///| Constant comparisons that cannot call user code or raise a runtime error.
+fn predicate_safe_dml_constant_comparison(expr : Expr) -> Bool {
+  match expr {
+    Binary(op, left, right) if binary_op_is_comparison(op) =>
+    predicate_is_literal_or_param(left) && predicate_is_literal_or_param(right)
+    IsNull(value, _) => predicate_is_literal_or_param(value)
+    _ => false
+  }
+}
+
+///| Extracts the leading safe AND prefix for DML secondary-index equality lookup.
+fn predicate_safe_dml_index_prefix[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> (Option[Expr], Bool) {
+  // The WHERE evaluator visits AND terms from left to right. Stop at the
+  // first term that could report an error or call user code, so a later
+  // equality cannot suppress evaluation on rows the index would skip.
+  match expr {
+    Binary(And, left, right) => {
+      let (prefix, complete) = predicate_safe_dml_index_prefix(catalog, left, params, ctx)
+      if !complete { return (prefix, false) }
+      let (suffix, all_safe) = predicate_safe_dml_index_prefix(catalog, right, params, ctx)
+      let combined = match (prefix, suffix) {
+        (Some(a), Some(b)) => Some(Binary(And, a, b))
+        (None, Some(b)) => Some(b)
+        _ => prefix
+      }
+      (combined, all_safe)
+    }
+    Binary(Eq, Column(_, _), value) | Binary(Eq, value, Column(_, _)) =>
+    if predicate_is_safe_dml_eq_value(catalog, value, params, ctx) { (Some(expr), true) } else { (None, false) }
+    IsNull(Column(_, _), _) => (Some(expr), true)
+    _ => (None, predicate_safe_dml_constant_comparison(expr))
+  }
+}
+
+///| Extracts the leading safe AND prefix for DML IN-list / IN-subquery index lookup.
+fn predicate_safe_dml_in_index_prefix[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  params : QueryParams,
+  ctx : EvalCtx,
+  skip_constants : Bool = true,
+) -> (Option[Expr], Bool) {
+  match expr {
+    Binary(And, left, right) => {
+      let (prefix, complete) = predicate_safe_dml_in_index_prefix(catalog, left, params, ctx, skip_constants=skip_constants)
+      if !complete { return (prefix, false) }
+      let (suffix, all_safe) = predicate_safe_dml_in_index_prefix(catalog, right, params, ctx, skip_constants=skip_constants)
+      let combined = match (prefix, suffix) {
+        (Some(a), Some(b)) => Some(Binary(And, a, b))
+        (Some(a), None) => Some(a)
+        (None, Some(b)) => Some(b)
+        (None, None) => None
+      }
+      (combined, all_safe)
+    }
+    Binary(Eq, Column(_, _), value) | Binary(Eq, value, Column(_, _)) =>
+    if predicate_is_safe_dml_eq_value(catalog, value, params, ctx) { (Some(expr), true) } else { (None, false) }
+    IsNull(Column(_, _), _) => (Some(expr), true)
+    InList(Column(_, _), items, false) => {
+      for item in items {
+        if !predicate_is_simple_in_list_item(item) { return (None, false) }
+      }
+      (Some(expr), true)
+    }
+    InSubquery(Column(_, _), _, false) => (Some(expr), true)
+    _ => (None, skip_constants && predicate_safe_dml_constant_comparison(expr))
+  }
+}
+
+///| Extracts the safe prefix for DML IN seeks, keeping constant-comparison
+///| boundaries intact when a subquery is present.
+fn predicate_safe_dml_in_seek_prefix[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Option[Expr] {
+  let prefix = predicate_safe_dml_in_index_prefix(catalog, expr, params, ctx).0
+  // An IN seek can execute a subquery before the residual WHERE runs.
+  // Keep the original prefix boundary for such probes to preserve evaluation.
+  if prefix is Some(p) && expr_has_subquery(p) {
+    predicate_safe_dml_in_index_prefix(catalog, expr, params, ctx, skip_constants=false).0
+  } else {
+    prefix
+  }
+}
+
+///| Extracts the leading safe AND conjuncts for DML multi-column tuple-IN
+///| (`RowValue IN (SELECT ...)`) index planning in both runtime and EQP modes.
+fn predicate_safe_dml_tuple_in_conjuncts[C : ReadCatalog](
+  catalog : C,
+  predicate : Expr,
+  params : QueryParams,
+  ctx : EvalCtx,
+  eqp_mode : Bool,
+) -> Array[Expr] {
+  let raw : Array[Expr] = []
+  collect_and_conjuncts(predicate, raw)
+  let safe : Array[Expr] = []
+  for c in raw {
+    match c {
+      InSubquery(RowValue(elems), _, false) if elems.length() >= 2 => safe.push(c)
+      Binary(Eq, Column(_, _), value) | Binary(Eq, value, Column(_, _)) => {
+        if predicate_is_safe_dml_eq_value(catalog, value, params, ctx, eqp_mode=eqp_mode) {
+          safe.push(c)
+        } else {
+          break
+        }
+      }
+      IsNull(Column(_, _), _) => safe.push(c)
+      _ => {
+        if predicate_is_pure_infallible(c, ctx.ext) && expr_refs_column(c, fn(_, _) { true }) {
+          safe.push(c)
+        } else {
+          break
+        }
+      }
+    }
+  }
+  safe
+}

@@ -1,0 +1,264 @@
+///| End-to-end predicate safety tests covering all fast paths (secondary index
+///| seek/range, rowid range, ordered full index scan, GROUP BY index scan,
+///| IN probes, and DML tuple-IN) on file-backed databases under DELETE and WAL,
+///| across ordinary and WITHOUT ROWID tables.
+
+import "fs"
+
+fn pred_safety_rows(db : Db, sql : String) -> Array[String] {
+  let stmt = must_db(db.prepare(sql))
+  let out : Array[String] = []
+  while must_db(stmt.step()) is Row {
+    out.push(must_db(stmt.column_text(0)))
+  }
+  must_db(stmt.finalize())
+  out
+}
+
+fn pred_safety_run_file_modes(world : World, body : (Db, String) -> Unit) -> Unit {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-pred-") is Ok(dir) else {
+    panic("create temp dir failed")
+  }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/" + mode + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec_all("PRAGMA journal_mode=" + mode + ";"))
+    body(db, mode)
+    must_db(db.close())
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+      let _ = fs::remove_file(world, path + suffix)
+    }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "predicate safety: secondary index seek, guarded CASE, volatile tick, and covering GROUP BY" (world : World) {
+  pred_safety_run_file_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      "CREATE TABLE items(id INTEGER PRIMARY KEY, a INT, b INT, v TEXT);" +
+      "CREATE INDEX idx_ab ON items(a, b);" +
+      "INSERT INTO items VALUES (1,1,1,'x'),(2,1,2,'y'),(3,2,1,'z'),(4,2,2,'w');" +
+      "CREATE TABLE wr(a INT, b INT, v TEXT, PRIMARY KEY(a, b)) WITHOUT ROWID;" +
+      "INSERT INTO wr VALUES (1,1,'x'),(1,2,'y'),(2,1,'z'),(2,2,'w');" +
+      "CREATE TABLE sel_ord(a INT, b INT);" +
+      "CREATE INDEX idx_sel_ord ON sel_ord(a, b);" +
+      "INSERT INTO sel_ord VALUES (1,2),(2,1);" +
+      "CREATE TABLE sel_wr(a INT, b INT, PRIMARY KEY(a, b)) WITHOUT ROWID;" +
+      "INSERT INTO sel_wr VALUES (1,2),(2,1);",
+    ))
+    let calls = [0]
+    must_db(db.register_scalar(TickFunc::{ calls }))
+
+    for tbl in ["items", "wr"] {
+      // 1. Leading unconditional constant fallible predicates must NOT be
+      //    skipped even when the trailing index key matches 0 rows.
+      for err_pred in ["abs(-9223372036854775808)", "json_extract('bad','$')"] {
+        for tail in ["a = 999", "a > 999", "a BETWEEN 100 AND 200"] {
+          let sql = "SELECT v FROM " + tbl + " WHERE " + err_pred + " AND " + tail
+          guard db.exec(sql) is Err(_) else {
+            panic(mode + " " + sql + ": expected error, not empty seek")
+          }
+          let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+          guard plan == ["SCAN " + tbl] else {
+            panic(mode + " " + sql + ": expected SCAN, got " + plan.join(" | "))
+          }
+        }
+      }
+
+      // 2. Volatile RHS inside equality/range key must never be evaluated during
+      //    planning (zero speculative ticks; once per scanned row).
+      for rhs_sql in [
+        "SELECT v FROM " + tbl + " WHERE a = tick(0)",
+        "SELECT v FROM " + tbl + " WHERE a > tick(0)",
+      ] {
+        calls[0] = 0
+        let _ = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + rhs_sql)
+        guard calls[0] == 0 else { panic(mode + " EXPLAIN evaluated volatile RHS: " + rhs_sql) }
+        let _ = pred_safety_rows(db, rhs_sql)
+        guard calls[0] == 4 else {
+          panic(mode + " expected 4 ticks for " + rhs_sql + ", got " + calls[0].to_string())
+        }
+      }
+
+      // 3. Positive plan preserved when pure index key precedes volatile/fallible
+      //    residual; residual is never dropped even with ORDER BY!
+      let pos_tick = "SELECT v FROM " + tbl + " WHERE a = 1 AND tick(0) ORDER BY b"
+      let pos_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + pos_tick)
+      guard pos_plan.length() == 1 && pos_plan[0].contains("SEARCH " + tbl) && pos_plan[0].contains("(a=?)") else {
+        panic(mode + " pos_tick plan: " + pos_plan.join(" | "))
+      }
+      calls[0] = 0
+      let got = pred_safety_rows(db, pos_tick)
+      guard got == ["x"] && calls[0] == 2 else {
+        panic(mode + " pos_tick got=" + got.join(",") + " calls=" + calls[0].to_string())
+      }
+      for err_pred in ["abs(-9223372036854775808)", "json_extract('bad','$')"] {
+        let pos_err = "SELECT v FROM " + tbl + " WHERE a = 1 AND " + err_pred + " ORDER BY b"
+        guard db.exec(pos_err) is Err(_) else {
+          panic(mode + " pos_err did not propagate: " + pos_err)
+        }
+      }
+    }
+
+    // 4. SQLite 3.55.0 parity on selective secondary index seek & covering GROUP BY:
+    //    - per-row guarded CASE errors must NOT fall back to SCAN
+    //    - leading tick(0) AND a=1 must seek on a=1 (1 tick, returns [2])
+    //    - WHERE tick(0) GROUP BY a must use covering index (returns [1])
+    //    - WHERE a=(SELECT coalesce(?1,'')) GROUP BY a ORDER BY a must use covering index
+    for tbl in ["sel_ord", "sel_wr"] {
+      for err_expr in ["abs(-9223372036854775808)", "json_extract('bad','$')"] {
+        let case_sql = "SELECT b FROM " + tbl + " WHERE CASE WHEN a=2 THEN " + err_expr + " ELSE 1 END AND a=1"
+        let case_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + case_sql)
+        guard case_plan.length() == 1 && case_plan[0].contains("SEARCH " + tbl) && case_plan[0].contains("(a=?)") else {
+          panic(mode + " " + tbl + " case_plan: " + case_plan.join(" | "))
+        }
+        guard pred_safety_rows(db, case_sql) == ["2"] else {
+          panic(mode + " " + tbl + " case_sql failed")
+        }
+      }
+
+      calls[0] = 0
+      let tick_eq = "SELECT b FROM " + tbl + " WHERE tick(0) AND a=1"
+      let tick_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + tick_eq)
+      guard tick_plan.length() == 1 && tick_plan[0].contains("SEARCH " + tbl) && tick_plan[0].contains("(a=?)") else {
+        panic(mode + " " + tbl + " tick_plan: " + tick_plan.join(" | "))
+      }
+      guard pred_safety_rows(db, tick_eq) == ["2"] && calls[0] == 1 else {
+        panic(mode + " " + tbl + " tick_eq calls=" + calls[0].to_string())
+      }
+
+      calls[0] = 0
+      let tick_gb = "SELECT a FROM " + tbl + " WHERE tick(0) GROUP BY a"
+      let gb_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + tick_gb)
+      guard gb_plan.length() == 1 && !gb_plan[0].contains("TEMP B-TREE") else {
+        panic(mode + " " + tbl + " gb_plan: " + gb_plan.join(" | "))
+      }
+      guard pred_safety_rows(db, tick_gb) == ["1"] && calls[0] == 2 else {
+        panic(mode + " " + tbl + " tick_gb calls=" + calls[0].to_string())
+      }
+
+      let subq_gb = "SELECT a FROM " + tbl + " WHERE a=(SELECT coalesce(?1,'')) GROUP BY a ORDER BY a"
+      let subq_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + subq_gb)
+      let joined = subq_plan.join(" | ")
+      guard !joined.contains("TEMP B-TREE") else {
+        panic(mode + " " + tbl + " subq_gb used TEMP B-TREE: " + joined)
+      }
+      let stmt = must_db(db.prepare(subq_gb))
+      must_db(stmt.bind_int64(1, 1L))
+      let subq_rows : Array[Int64] = []
+      while must_db(stmt.step()) is Row { subq_rows.push(must_db(stmt.column_int64(0))) }
+      must_db(stmt.finalize())
+      guard subq_rows == [1L] else { panic(mode + " " + tbl + " subq_gb rows") }
+    }
+  })
+}
+
+test "predicate safety: rowid range, ordered full scan, and IN probes respect safe prefix" (world : World) {
+  pred_safety_run_file_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);" +
+      "CREATE INDEX idx_ab ON t(a, b);" +
+      "INSERT INTO t VALUES (1,2,10),(2,1,20),(3,2,30),(4,1,40);",
+    ))
+    let calls = [0]
+    must_db(db.register_scalar(TickFunc::{ calls }))
+
+    // 1. Rowid range stops before volatile / fallible predicates.
+    for lead in ["abs(-9223372036854775808)", "json_extract('bad','$')"] {
+      let sql = "SELECT id FROM t WHERE " + lead + " AND id > 100"
+      guard db.exec(sql) is Err(_) else { panic(mode + " rowid range hid error: " + sql) }
+      let plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + sql)
+      guard plan == ["SCAN t"] else { panic(mode + " rowid range plan: " + plan.join(" | ")) }
+    }
+    calls[0] = 0
+    let rid_tick = "SELECT id FROM t WHERE tick(0) AND id > 100"
+    guard pred_safety_rows(db, rid_tick).length() == 0 && calls[0] == 4 else {
+      panic(mode + " rid_tick calls=" + calls[0].to_string())
+    }
+
+    // 2. Unhinted full index scan for ORDER BY (no LIMIT) must not reorder
+    //    volatile WHERE evaluation.
+    calls[0] = 0
+    let ob_sql = "SELECT id FROM t WHERE tick(0) ORDER BY a, b"
+    let ob_plan = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + ob_sql)
+    guard ob_plan == ["SCAN t", "USE TEMP B-TREE FOR ORDER BY"] else {
+      panic(mode + " ob_plan: " + ob_plan.join(" | "))
+    }
+    guard pred_safety_rows(db, ob_sql) == ["1", "3"] && calls[0] == 4 else {
+      panic(mode + " ob_sql wrong order/ticks: " + calls[0].to_string())
+    }
+
+    // 3. IN list and IN subquery stop before leading errors and volatile ticks.
+    for in_pred in ["a IN (98, 99)", "a IN (SELECT 99)"] {
+      for lead in ["abs(-9223372036854775808)", "json_extract('bad','$')"] {
+        let sql = "SELECT id FROM t WHERE " + lead + " AND " + in_pred
+        guard db.exec(sql) is Err(_) else { panic(mode + " IN hid error: " + sql) }
+      }
+      calls[0] = 0
+      let sql = "SELECT id FROM t WHERE tick(0) AND " + in_pred
+      guard pred_safety_rows(db, sql).length() == 0 && calls[0] == 4 else {
+        panic(mode + " IN tick calls=" + calls[0].to_string())
+      }
+    }
+  })
+}
+
+test "predicate safety: DML index seek, IN, and tuple-IN preserve errors, ticks, RETURNING, and EQP" (world : World) {
+  pred_safety_run_file_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      "CREATE TABLE d_ord(id INTEGER PRIMARY KEY, a INT, b INT, c INT, v INT);" +
+      "CREATE UNIQUE INDEX idx_d_ord ON d_ord(a, b, c);" +
+      "INSERT INTO d_ord VALUES (1,1,1,1,10),(2,1,2,1,20),(3,2,1,1,30),(4,2,2,1,40);" +
+      "CREATE TABLE d_wr(a INT, b INT, c INT, v INT, PRIMARY KEY(a, b, c)) WITHOUT ROWID;" +
+      "INSERT INTO d_wr VALUES (1,1,1,10),(1,2,1,20),(2,1,1,30),(2,2,1,40);",
+    ))
+    let calls = [0]
+    must_db(db.register_scalar(TickFunc::{ calls }))
+
+    for tbl in ["d_ord", "d_wr"] {
+      // 1. EQP consistency: trailing `AND c = 1` past an unsafe predicate must
+      //    NOT appear in the DML tuple-IN index search description.
+      let eqp_sql = "DELETE FROM " + tbl + " WHERE (a, b) IN (VALUES (1, 1)) AND abs(-9223372036854775808) AND c = 1"
+      let eqp = collect_eqp_details(db, "EXPLAIN QUERY PLAN " + eqp_sql)
+      guard eqp.length() >= 1 && eqp[0].contains("(a=? AND b=?)") && !eqp[0].contains("c=?") else {
+        panic(mode + " " + tbl + " EQP leaked unsafe suffix c=?: " + eqp.join(" | "))
+      }
+
+      // 2. Leading erroring predicates fail atomically with 0 mutations across
+      //    index seek, IN probe, and tuple-IN (both DELETE and UPDATE RETURNING).
+      for err_pred in ["abs(-9223372036854775808)", "json_extract('bad','$')"] {
+        for base in [
+          "a = 9 AND b = 9",
+          "a IN (98, 99)",
+          "(a, b) IN (VALUES (9, 9))",
+        ] {
+          let del_sql = "DELETE FROM " + tbl + " WHERE " + err_pred + " AND " + base + " RETURNING a, b"
+          let upd_sql = "UPDATE " + tbl + " SET v = v + 1 WHERE " + err_pred + " AND " + base + " RETURNING a, b"
+          guard db.exec(del_sql) is Err(_) else { panic(mode + " " + del_sql) }
+          guard db.exec(upd_sql) is Err(_) else { panic(mode + " " + upd_sql) }
+        }
+        // Trailing error after matching tuple-IN also fails atomically.
+        let post_del = "DELETE FROM " + tbl + " WHERE (a, b) IN (VALUES (1, 1)) AND " + err_pred + " RETURNING a, b"
+        guard db.exec(post_del) is Err(_) else { panic(mode + " " + post_del) }
+      }
+      guard query_int(db, "SELECT count(*) FROM " + tbl) == 4L &&
+      query_int(db, "SELECT sum(v) FROM " + tbl) == 100L else {
+        panic(mode + " " + tbl + " mutated on erroring DML")
+      }
+
+      // 3. Leading tick(0) on miss visits all 4 rows; trailing tick(0) on
+      //    matching tuple-IN visits only the 2 matched rows and updates 1.
+      calls[0] = 0
+      let miss_del = "DELETE FROM " + tbl + " WHERE tick(0) AND (a, b) IN (VALUES (9, 9)) RETURNING a"
+      guard pred_safety_rows(db, miss_del).length() == 0 && calls[0] == 4 else {
+        panic(mode + " " + tbl + " miss_del calls=" + calls[0].to_string())
+      }
+      calls[0] = 0
+      let hit_upd = "UPDATE " + tbl + " SET v = v + 100 WHERE (a, b) IN (VALUES (1, 1), (1, 2)) AND tick(0) RETURNING v"
+      let ret = pred_safety_rows(db, hit_upd)
+      guard ret == ["110"] && calls[0] == 2 else {
+        panic(mode + " " + tbl + " hit_upd ret=" + ret.join(",") + " calls=" + calls[0].to_string())
+      }
+    }
+  })
+}
