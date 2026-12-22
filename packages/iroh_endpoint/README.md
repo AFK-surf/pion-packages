@@ -346,35 +346,11 @@ real `iroh-relay` 1.5.0 server started in-process:
   finishes on the relay without losing a byte (SHA-256 both ways), both sides select the relay
   and DATAGRAMs keep flowing.
 
-## Benchmark
+## Benchmarks
 
-`python3 bench/bench_compare.py`: Pion `--release` against Rust `--release` (fat LTO), 1 warmup and
-9 strictly alternating rounds, identical stdout SHA-256 required. `endpoint_single_*` runs the
-Pion endpoints with `multipath: false`, the single-path work of the Rust program; `endpoint_*`
-keeps the default multipath setup. The 0.3.5 driver drains each side in one pass and
-flushes the destination once per UDP batch. The [0.3.5 results](../../BENCHMARKS.md#iroh_endpoint-v035)
-compare the original driver, the batch driver and Rust. [Measurements and profiles](BENCHMARKS.md)
-include the individual changes.
-
-The 0.3.4 driver hands each UDP output to `handle_udp_owned`
-once. See the [0.3.4 results](../../BENCHMARKS.md#iroh_endpoint-v034) for the borrowed control,
-the 0.3.3 baseline and Rust. See the [0.3.3 results](../../BENCHMARKS.md#iroh_endpoint-v033)
-for both transfer sizes, paired comparisons against 0.3.2 and Rust, and allocation profiles.
-
-0.3.1 on an idle Xeon VM, against 0.3.0 in the same rounds:
-`endpoint_single` 0.42× (0.34×), `endpoint` 0.37× (0.31×), `demux` 0.38×, `mesh` 0.81×; see
-[`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v031). 0.3.0 on an idle Xeon VM
-(same run as 0.2.1): `demux` 0.41× (0.2.1: 0.38×), `endpoint` 0.31× (0.35×; the Pion endpoints now
-keep a multipath relay backup path, the Rust baseline migrates one path), `mesh` 0.81× (0.80×); see
-[`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v030). 0.2.1 on an idle AMD EPYC 9B45
-VM: `demux` 0.48× of Rust (0.2.0: 0.31×), `demux_slab` (`classify_batch`) 0.61×, `endpoint` 0.35×,
-`mesh` 0.95× (0.2.0: 1.00× in the same rounds; see the note there). See
-[`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v021) and, for 0.1.0,
-[`BENCHMARKS.md`](../../BENCHMARKS.md#iroh_endpoint-v010). The Rust side runs the
-same classification rules (`demux`), two `noq-proto` 1.7 endpoints in memory with rustls, the same
-Ed25519 certificates and X25519MLKEM768 and a server-side migration from the relay-side address
-(`endpoint`), and a Rust implementation of the same router (`mesh`, `bench/rust/src/router.rs`,
-whose output equals the Pion router's bit for bit).
+Run `python3 packages/iroh_endpoint/bench/bench_compare.py` for the endpoint
+and mesh router comparisons against Rust. See the [benchmark ledger](../../BENCHMARKS.md#iroh_endpoint-v037)
+and [recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/iroh_endpoint/README.md#benchmark) for workload, version and allocation details.
 
 ## Scope
 

@@ -132,89 +132,11 @@ Native debug, Native release, Wasm32 debug, and Wasm32 release all produce byte-
 
 See [`audit/REDTEAM_AUDIT.md`](audit/REDTEAM_AUDIT.md) and `redteam_test.pion`.
 
-## Head-to-Head Benchmarks
+## Benchmarks
 
-Measured on `Darwin arm64` with `scripts/bench_compare.py --warmup 1 --rounds 5` (strictly interleaved, stdout SHA-256 verified byte-for-byte identical between Pion and Go on every benchmark):
-
-| Workload | Pion Median (ms) | Go Median (ms) | Pion Throughput / Rate | Pion Peak RSS | Go Peak RSS | Speedup vs Go |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| SHA-256 (16 MiB streaming) | 94.222 | 17.716 | 178.06 MB/s | 1.84 MiB | 5.02 MiB | 0.19x |
-| SHA-512 (16 MiB streaming) | 63.312 | 21.785 | 264.99 MB/s | 1.84 MiB | 5.05 MiB | 0.34x |
-| HMAC-SHA256 (50,000 × 256 B) | 140.606 | 32.078 | 2,812.11 ns/op | 1.80 MiB | 11.41 MiB | 0.23x |
-| Ed25519 (200 sign + 200 verify) | 60.823 | 24.094 | 152.06 µs/op | 1.89 MiB | 5.03 MiB | 0.40x |
-| X25519 (200 key exchanges) | 30.242 | 28.051 | 151.21 µs/op | 1.83 MiB | 4.95 MiB | 0.93x |
-| HKDF-SHA256 (20,000 × 64 B) | 102.889 | 31.297 | 5,144.44 ns/op | 1.83 MiB | 12.28 MiB | 0.30x |
-| ChaCha20-Poly1305 (4 MiB seal + open) | 73.418 | 20.921 | 114.26 MB/s | 2.05 MiB | 10.80 MiB | 0.28x |
-| AES-256-GCM (1,000 × 64 KiB seal + open) | 2033.434 | 55.673 | 64.46 MB/s | 2.05 MiB | 14.75 MiB | 0.03x |
-| AES-256-GCM Small (150,000 × 256 B seal + open) | 2315.511 | 46.906 | 7.72 µs/op | 1.88 MiB | 11.84 MiB | 0.02x |
-| NIST P-256 ES256 (50 sign + 50 verify) | 121.651 | 14.271 | 1.22 ms/op | 1.97 MiB | 5.81 MiB | 0.12x |
-| NIST P-256 ECDH (2,000 key exchanges) | 1402.492 | 69.888 | 701.25 µs/op | 1.89 MiB | 7.09 MiB | 0.05x |
-| NIST P-256 Pubkey Validate (20,000 uncomp + 20,000 comp) | 828.830 | 81.086 | 20.72 µs/op | 1.81 MiB | 11.11 MiB | 0.10x |
-| PBKDF2-HMAC-SHA256 (500,000 iters, 32 B) | 175.074 | 55.964 | 350.15 ns/op | 1.81 MiB | 4.97 MiB | 0.32x |
-| scrypt (N=16384, r=8, p=1, 32 B × 4) | 101.280 | 83.341 | 25.32 ms/op | 17.80 MiB | 39.38 MiB | 0.82x |
-
-**Honest hardware & runtime gap note**:
-- On `Darwin arm64`, Go stdlib / `golang.org/x/crypto` accelerates SHA-256/SHA-512 via ARMv8 Cryptography Extensions (`SHA256H`/`SHA512H`), AES-GCM via ARMv8 AES+PMULL hardware instructions, ChaCha20/Poly1305 via NEON/ARM64 assembly, and Ed25519/P-256 via hand-tuned ARM64 assembly + precomputed tables, whereas `packages/crypto` is 100% pure-Pion portable constant-time scalar code (zero C FFI / zero assembly, identical on Native and `wasm32`).
-- Pure Pion reaches **0.93× of Go stdlib on X25519** and **0.82× of Go `golang.org/x/crypto/scrypt`** (25.32 ms/op vs 20.84 ms/op at `N=16384, r=8, p=1`, with **2.21× lower Peak RSS**: `17.80 MiB` vs `39.38 MiB`), sustains **114.3 MB/s** ChaCha20-Poly1305 AEAD, **178.1 MB/s** SHA-256, and **265.0 MB/s** SHA-512 while using **2.6×–7.2× lower Peak RSS** on non-memory-hard workloads (1.78–2.05 MiB vs 4.95–14.75 MiB).
-- For v0.4.0 KDFs (sized so Go runs ≥ 50 ms):
-  - **PBKDF2-HMAC-SHA256** (dedicated fully-unrolled 32-byte single-block SHA-256 compression in the inner loop) reaches **350 ns/op (0.32×** of Go's ARMv8 `SHA256H`-accelerated path at 112 ns/op, and **0.95×** of Go `-tags purego` pure-scalar SHA-256 at 320 ns/op on the same machine, confirming that the remaining gap to default Go is the ~3.1× ARMv8 `SHA256H` hardware instruction advantage).
-  - **scrypt** (packed `FixedArray[UInt64]` `V`/`xy`, direct Phase-1 `V` writes, fused Phase-2 `BlockMix(X ^ V[j])`) reaches **0.82×** of Go `x/crypto` with **17.80 MiB** Peak RSS (down from 33.78 MiB). Disassembly shows the remaining ~18–19 ms gap over 2.1M Salsa20/8 calls matches QBE emitting 3-instruction `lsl`/`lsr`/`orr` (2-cycle critical path) instead of single-instruction ARM64 `ror` (1 cycle) for each of the 268.4M quarter-round rotations.
-- The v0.3.0 rows (AES-256-GCM, P-256 ECDH, P-256 pubkey validation) are sized so Go's side runs ≥ 45 ms of real work (process start-up ≈ 3 ms, < 7% of the Go median), so their ratios reflect steady-state throughput. They are Pion's weakest rows: the constant-time bitsliced software AES-256-GCM reaches **64.5 MB/s** (**0.03×** of Go's ARMv8 AES+PMULL path at ≈ 2.35 GB/s; **0.02×** on 256 B packets), P-256 ECDH runs at **701 µs/op (0.05×** of Go's ARM64-assembly `crypto/ecdh` at 35 µs/op), and P-256 public-key validation at **20.7 µs/op (0.10×)**. The earlier 64–400-iteration rows (0.10×–0.65×) were dominated by process start-up and overstated these ratios (see [`audit_v030/REPORT.md`](audit_v030/REPORT.md) P2-1).
-- The older v0.2.0 rows keep their original sizes; the shortest of them (X25519, Go ≈ 28 ms) still include ≈ 3 ms of process start-up per side, so the ratio is approximate.
-
-### v0.5.0 primitives (`Linux x86_64`)
-
-Measured with `sh packages/crypto/bench/run_bench.sh` benches 15–20 (`scripts/bench_compare.py --warmup 1 --rounds 5`, strictly interleaved, stdout SHA-256 identical for every workload) on a 2-vCPU `Linux x86_64` sandbox, `AFK-surf/pion@56d114a` `--release` vs Go `go1.26.0` + `golang.org/x/crypto v0.58.0` (peak RSS was not sampled there):
-
-| Workload | Pion median | Go median | Pion per op / throughput | Pion vs Go |
-| --- | ---: | ---: | ---: | ---: |
-| BLAKE2s-256 (16 MiB streaming) | 385.158 ms | 53.929 ms | 43.56 MB/s | 0.14x |
-| XSalsa20-Poly1305 secretbox (150,000 × 256 B seal + open) | 2,661.524 ms | 677.150 ms | 8.87 µs/op | 0.25x |
-| NaCl `crypto_box` (500 seal + 500 open, one X25519 each) | 509.270 ms | 208.862 ms | 509.27 µs/op | 0.41x |
-| XChaCha20-Poly1305 (150,000 × 256 B seal + open) | 2,865.135 ms | 449.293 ms | 9.55 µs/op | 0.16x |
-| AES-256-GCM cached key, in place (150,000 × 256 B) | 5,876.639 ms | 289.415 ms | 19.59 µs/op | 0.05x |
-| AES-256-GCM one-shot (same workload, same machine) | 7,971.676 ms | 337.161 ms | 26.57 µs/op | 0.04x |
-| RSASSA-PSS SHA-256 verify (2,000 × 2048-bit) | 2,430.381 ms | 162.012 ms | 1.22 ms/op | 0.07x |
-
-All rows trail Go, which uses AES-NI / PCLMULQDQ and AVX2 / SSSE3 assembly on x86_64; this package is portable constant-time scalar Pion shared with `wasm32`. On the same workload the cached-key in-place AES-256-GCM path is **1.36×** faster than the one-shot API (no per-packet key expansion, `H` computation or output allocation). BLAKE2s currently trails the package's own SHA-256 and is a candidate for a later optimization pass.
-
-### Scalar Optimization Results (`Linux x86_64`)
-
-Measured on `Linux x86_64` with `scripts/bench_compare.py --warmup 1 --rounds 5` (strictly interleaved against Go stdlib / `golang.org/x/crypto`, stdout SHA-256 verified byte-for-byte identical across all 14 benchmarks and 4-mode `wasm_smoke`):
-
-| Workload | Baseline vs Go | Optimized vs Go | Relative Gain | Key Optimization |
-| --- | ---: | ---: | ---: | --- |
-| NIST P-256 ES256 (50 sign + 50 verify) | 0.03x | 0.15x | **5.00x** | `val struct Fp` zero-alloc Montgomery CIOS + 4-table fixed-base comb + `p-2` addition chain |
-| NIST P-256 ECDH (2,000 key exchanges) | 0.03x | 0.11x–0.12x | **3.67x–4.35x** | `val struct Fp` + Jacobian 3M+5S doubling + multiplication-free P-256 reduction |
-| NIST P-256 Pubkey Validate (40,000 ops) | 0.09x | 0.29x–0.44x | **3.22x–4.88x** | Module-cached `P256Ctx`, direct `Fp` parsing, `(p+1)/4` 253S+7M addition chain |
-| ChaCha20-Poly1305 (4 MiB seal + open) | 0.44x | 0.88x | **2.00x** | Inlined quarter-round rotates & byte XOR, register-hoisted Poly1305 loop |
-| Ed25519 (200 sign + 200 strict verify) | 0.16x | 0.28x | **1.75x** | Constant-time 4-table fixed-base comb (`B, 2^64 B, 2^128 B, 2^192 B`) |
-| AES-256-GCM (1,000 × 64 KiB seal + open) | 0.12x | 0.17x | **1.42x–1.60x** | Inlined `aes_delta_swap` & GHASH Karatsuba (zero tuple boxing), reused `q` scratch |
-| AES-256-GCM Small (150,000 × 256 B) | 0.06x | 0.09x | **1.50x–1.63x** | Transpose-based `aes_pack_round_key`, reused key-schedule scratch, zero tuple boxing |
-
-- **Hardware instruction ceiling (`objdump -d`)**: On `Linux x86_64`, `go_crypto_bench` executes `sha256rnds2` / `sha256msg1` / `sha256msg2` (SHA-NI) for SHA-256 and `aesenc` / `pclmulqdq` (AES-NI + CLMUL) for AES-GCM, whereas pure-Pion QBE emits 0 hardware crypto/SIMD instructions (`sha256_compress_w` is already 8-way unrolled with hoisted `sha256_k` and zero helper calls). All constant-time QBE SSA gates (`audit/ct_ssa_check.py`, `audit_v030/ct_ssa_check_v030.py`, `audit_v040/ct_ssa_check_v040.py`) pass with zero secret-dependent branches or table lookups.
-
-### v0.6.9 P-384 ECDH (`Linux x86_64`)
-
-Measured on `Linux x86_64` with `scripts/bench_compare.py --warmup 1 --rounds 5` (strictly interleaved against Go `go1.24.4` `crypto/ecdh.P384()`, stdout SHA-256 `48843e4cb6176ad3e4eb9e3aca907b2fce0de47386851b79dc7f6456adfd5c30` verified identical across all rounds):
-
-| Workload | Pion Median (ms) | Go Median (ms) | Pion Rate | Pion Peak RSS | Go Peak RSS | Speedup vs Go |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| NIST P-384 ECDH (200 key exchanges) | 3068.959 | 458.561 | 15.34 ms/op | 2.00 MiB | 3.82 MiB | 0.15x |
-
-Pion uses portable constant-time 12-limb CIOS Montgomery arithmetic and complete projective addition (shared with `wasm32`) while keeping Peak RSS `1.91x` lower than Go (`2.00 MiB` vs `3.82 MiB`).
-
-### v0.8.0 ristretto255 (`Linux x86_64`)
-
-Measured on `Linux x86_64` (AMD Ryzen 7 PRO 8845HS, shared and loaded host) with `scripts/bench_compare.py --warmup 2 --rounds 10` (strictly interleaved, stdout SHA-256 `91f5186b779fcb69d1f998fd87be291a8db4bcc7d8cceb80ea01ada327c38bc1` identical across all rounds), `AFK-surf/pion@ce0d4ed` `--release` vs Go `go1.26.0` + [`github.com/gtank/ristretto255`](https://github.com/gtank/ristretto255) `v0.2.0` (`filippo.io/edwards25519` `v1.1.0`, with a hand-written RFC 9380 `expand_message_xmd`). One op is a CPace-shaped round: `hash_to_ristretto255` + `scalar_reduce_64` + constant-time `[k]P` + `[k]B` + `encode` + `decode` + `add` + two `encode`s.
-
-| Workload | Pion Median (ms) | Go Median (ms) | Pion per op | Pion Peak RSS | Go Peak RSS | Speedup vs Go |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| ristretto255 round (200 ops) | 91.789 | 21.300 | 458.94 µs/op | 2.31 MiB | 6.96 MiB | 0.23x |
-
-Pion trails: `filippo.io/edwards25519` multiplies 5 × 51-bit limbs through 128-bit products (`bits.Mul64`) and uses a signed 4-bit window for `[k]P` and a precomputed affine table for `[k]B`, while this package keeps the portable 10 × 25.5-bit Ref10 field shared with `wasm32` and a 256-step ladder for `[k]P`. Peak RSS is 3.0x lower.
-
-Existing primitives are unchanged (only `sc_reduce_64` gained 64 scratch stores). Same host, same binary flags, `crypto` `0.7.1` (`origin/main` `2cacda63`) against this version, `--warmup 2 --rounds 10`, stdout identical: Ed25519 1.03x, X25519 0.99x, P-256 ES256 1.01x, P-256 ECDH 0.97x, P-384 ECDH 1.14x, SHA-512 1.00x (all within the run-to-run noise of the loaded host). The release `wasm32` build of the v0.7.1 `wasm_smoke` program grows from 242,737 to 242,770 bytes (+33 B) and its Native build shrinks by 688 B: callers that do not use ristretto255 do not pay for it.
+Run `sh packages/crypto/bench/run_bench.sh` to check four-mode stdout parity
+and compare the pure Pion implementations with the Go references. See the
+[benchmark ledger](../../BENCHMARKS.md#crypto) and [recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/crypto/README.md#head-to-head-benchmarks) for the historical results.
 
 ## Formal Verification (Lean 4)
 

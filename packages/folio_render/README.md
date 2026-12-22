@@ -26,14 +26,14 @@ reproduced with
 
 RGB resampling checks individual tap sums only when needed. The ICC binding
 and packed-mask retry tests now exercise those operations in release builds.
-See the [native rendering report](../folio/bench/reports/native-render-013.md).
+See the [native rendering report](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/folio/bench/reports/native-render-013.md).
 
 ## 0.1.2
 
 The ICC conversion loop uses packed RGB reads and writes with a separate
 last-pixel path. Mask processing groups eight transparent or opaque pixels.
 Nonnegative horizontal RGB filters with an exact Q15 sum accumulate red and
-blue in separate lanes of one integer. See the [per-page rendering measurements](../folio/bench/reports/native-render-012.md).
+blue in separate lanes of one integer. See the [per-page rendering measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/folio/bench/reports/native-render-012.md).
 
 ## 0.1.1
 

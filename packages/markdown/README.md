@@ -271,88 +271,11 @@ rule pays it only where its `start` answers.
 
 The package ships no rules of its own.
 
-## HTML benchmarks for v0.5.1
+## Benchmarks
 
-On Linux x86-64, all three implementations produced byte-identical HTML in 31 interleaved rounds. Times are medians in ms. The [full results](../../BENCHMARKS.md#markdown) include min, p95, throughput, RSS and SHA-256.
-
-| Corpus | 0.5.0 | 0.5.1 | Rust pulldown-cmark 0.13.6 | Rust time / 0.5.1 time | Pion peak RSS (MiB) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| CommonMark 0.31.2 `spec.txt` × 12 | 15.296 | 14.656 | 15.994 | 1.09× | 13.40 → 13.46 |
-| Mixed GFM | 24.174 | 23.374 | 27.216 | 1.16× | 24.21 → 19.78 |
-| Math + GFM | 270.106 | 112.984 | 129.203 | 1.14× | 236.50 → 119.12 |
-
-With math enabled and footnotes, both frontmatter formats and autolinks disabled, `to_html_pulldown_extended` writes directly from block and inline spans. Other extended configurations keep the event renderer. The scanner reuses a per-document index of math delimiters. Both renderers share the same math matching rules.
-
-## Head-to-Head Benchmarks (`Darwin arm64`, `warmup=1`, `rounds=5`, SHA-256 Verified)
-
-Run via `scripts/bench_compare.py` with mandatory stdout SHA-256 byte-for-byte verification against Rust `pulldown-cmark 0.13.6` (`cargo build --release`, `opt-level = 3`, `lto = "thin"`), built with `pionc` (`AFK-surf/pion@a62689d5`).
-
-### 1. CommonMark 0.31.2 `spec.txt` × 12 (`2,458,295 B` input → `2,690,436 B` HTML)
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs `rust_pulldown_cmark`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `rust_pulldown_cmark` | 16.869 | 15.778 | 18.345 | 145.73 | 13.03 MiB | 1.00x (baseline) |
-| `pion_markdown` (`to_html_pulldown`) | 20.201 | 18.211 | 21.171 | 121.69 | 12.30 MiB | 0.84x |
-| `pion_events` (`parse` + `render_html_pulldown`) | 23.980 | 22.771 | 25.473 | 102.52 | 19.31 MiB | 0.70x |
-
-- SHA-256 (identical across all implementations and rounds): `a72cc1c4e54ce0990a10f277818f85a5e87db112e86b0bc84844b3c0ec54620a`
-
-### 2. Mixed GFM Corpus (`2,503,227 B` input → `4,976,832 B` HTML)
-
-| Implementation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS | Speedup (vs `rust_pulldown_cmark`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `rust_pulldown_cmark` | 19.904 | 19.675 | 20.742 | 125.76 | 24.36 MiB | 1.00x (baseline) |
-| `pion_markdown` (`to_html_pulldown`) | 23.326 | 22.677 | 23.943 | 107.31 | 18.44 MiB | 0.85x |
-| `pion_events` (`parse` + `render_html_pulldown`) | 29.139 | 28.466 | 29.598 | 85.91 | 35.86 MiB | 0.68x |
-
-- SHA-256 (identical across all implementations and rounds): `eb0ade9169dfd54fc25a08adb046413fa61bfb44182c6fd0a7310bb8aaf7eba3`
-
-### 3. `v0.3.0` Tree AST & Plain-Text Throughput (Mixed GFM Corpus, `2,503,227 B`, `Darwin arm64`, `warmup=1`, `rounds=5`)
-
-| Operation | Median (ms) | Min (ms) | P95 (ms) | Throughput (MB/s) | Peak RSS |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `to_html_pulldown` (regression check vs Rust `0.91x`, `21.543 ms`) | 23.704 | 21.792 | 24.299 | 105.60 | 18.44 MiB |
-| `parse_document` (full tree `Document` AST) | 35.851 | 34.484 | 36.133 | 69.82 | 33.84 MiB |
-| `to_plain_text` (full document, `collapse_whitespace: true`) | 41.174 | 39.394 | 43.375 | 60.80 | 34.88 MiB |
-| `to_plain_text` (`max_chars: 120` preview with placeholders) | 34.076 | 30.610 | 36.293 | 73.46 | 33.86 MiB |
-
-### `v0.6.0` Direct Plain Text and `StreamParser` (`Linux x86_64`, `warmup=1`, `rounds=21`, SHA-256 Verified)
-
-`sh packages/markdown/bench/run_stream_bench.sh` on a generated `20,716 B` technical document (72 top-level blocks:
-headings, mixed English / CJK paragraphs with links and code spans, Rust code blocks, aligned tables), one release
-binary (`AFK-surf/pion@1c9c44f7`) in two modes per row pair, Intel Xeon Platinum 8581C pinned to one CPU on a lightly loaded host (load 3.4–3.9).
-The baselines are what v0.5.1 did: `to_plain_text` was `parse_document(...).plain_text(...)` (still there,
-unchanged), and a streamed reply was parsed whole at every step.
-
-| Workload | Implementation | Median (ms) | Min (ms) | P95 (ms) | Per call | Peak RSS | Speedup |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `to_plain_text`, `max_chars: 120` + placeholders, 200 calls | tree, then text | 64.145 | 58.312 | 72.818 | 320.7 µs | 3.84 MiB | 1.00x |
-| | direct (no AST, stops at `max_chars`) | 15.409 | 14.190 | 19.560 | 77.0 µs | 3.86 MiB | **4.16x** |
-| `to_plain_text`, whole document, 200 calls | tree, then text | 92.271 | 79.353 | 106.260 | 461.4 µs | 3.75 MiB | 1.00x |
-| | direct (no AST) | 83.805 | 67.488 | 97.712 | 419.0 µs | 4.07 MiB | **1.10x** |
-| a reply streamed in 150 steps (~138 B each), 20 times | `parse_document_extended` per step | 487.423 | 430.464 | 637.154 | 24.4 ms / stream | 4.12 MiB | 1.00x |
-| | `StreamParser` | 50.558 | 42.783 | 60.215 | 2.5 ms / stream | 2.42 MiB | **9.64x** |
-
-In one process, alternating A B B A for 9 rounds: one 150-step stream takes 19.474 ms parsed whole and 1.973 ms with
-`StreamParser` (9.9x); each of the last 20 steps 221.75 µs and 12.30 µs (18.0x); of the 5,421 blocks the previous steps
-returned, 5,220 (96.3%) came back as the same objects in the next step. The whole-document plain text still parses every segment's inline
-text, so only the tree is saved there (1.10x). On a loaded shared AMD Ryzen 7 PRO 8845HS an earlier build of this change measured
-3.58x / 3.65x (preview), 1.48x / 1.31x (whole text) and 13.50x / 12.20x (stream) in two runs.
-
-### 4. O(N²) DoS Elimination (`sh packages/markdown/audit/run_audit.sh`)
-
-| Pathological input | v0.1.0 | P49 (current) | Interleaved vs `pulldown-cmark` |
-| --- | ---: | ---: | ---: |
-| `nested_strong_emph` (224 KB) | 6,019 ms | **8.4 ms** | **1.01x** (56 KB) |
-| `smart_quotes_nested` (64 KB) | 1,039 ms | **5.7 ms** | 1.1x |
-| `unclosed_comments` (64 KB) | 280 ms | **3.5 ms** | **1.04x** (128 KB) |
-
-50k nested `>` blockquotes and 32k nested lists run with 0 SIGSEGV; 3-way differential across 85,152 cases has `0` `direct != events` divergences.
-
-### Historical Darwin arm64 bottleneck analysis
-
-With `StringBuilder::with_capacity` + `StringBuilder::write_substring` (`pion_strbuf_push_slice`), 4×-unrolled 256-byte LUT HTML escaping, zero-allocation `val struct LinkInfo` span links, zero-tuple ref-def/fence scanners, top-level block & simple inline fast paths, and reduced RC traffic in `scan_inlines_to_ctx` / `process_emphasis`, `pion_markdown` reaches **84%–85%** of Rust `pulldown-cmark --release` end-to-end (**121.7 MB/s** CommonMark, **107.3 MB/s** Mixed GFM; in-process compute `9.16 ms` vs Rust `5.82 ms` on CommonMark and `12.11 ms` vs Rust `9.01 ms` on Mixed GFM) while using **6%–24% less Peak RSS than Rust** (`12.30 MiB vs 13.03 MiB` on CommonMark, `18.44 MiB vs 24.36 MiB` on Mixed GFM).
-
-The remaining **~3.1–3.3 ms** compute gap is attributable to two `pionc` / QBE codegen limits verified via ARM64 disassembly:
-1. **SIMD byte scanning (`v0.4.2`)**: Phase 1 line-end scanning (`simd_find_ascii_special2_str` / `simd_find_byte_str`), backslash/entity unescape scanning (`simd_find_any2_str`), and HTML escaping (`simd_find_any3_str` / `simd_find_any4_str` for spans `>= 16 B`) now use on-demand SIMD primitives (AVX2/SSE2/NEON on Native, `simd128` on Wasm32), improving Mixed GFM -> HTML throughput by ~5% on Linux x86_64 while preserving 100% CommonMark 0.31.2 + GFM compliance.
-2. **`[0, 255]` LUT BCE does not propagate across function parameters**: `FixedArray::make(256, ...)` created locally triggers LUT BCE, but `Array[Byte]` / `FixedArray[Byte]` passed as a parameter (even with `if tbl.length() != 256`) still emits `cmp; b.hs _pion_panic_oob` on every byte lookup in `write_html_escaped_span_lut` and `skip_plain_inline`.
+Run `sh packages/markdown/bench/run_bench.sh` for byte-exact HTML parity and
+throughput against Rust pulldown-cmark, or
+`sh packages/markdown/bench/run_stream_bench.sh` for plain text and stream
+preview. The [benchmark ledger](../../BENCHMARKS.md#markdown) covers those
+workloads. Run `sh packages/markdown/audit/run_audit.sh` for deeply nested
+and malformed inputs. See the [recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/markdown/README.md) for prior profiles.

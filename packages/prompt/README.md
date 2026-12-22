@@ -231,22 +231,12 @@ Every byte offset the editor keeps between events (cursor, window start, yank sp
 
 Screens are otherwise the same: `golden_test.pion` replays ten sessions and compares every frame's text, cell styles and cursor on `vt100` with what 0.1.0 showed. The bytes differ only in how styles are closed (`ESC[22m ESC[39m` per attribute instead of one `ESC[0m`).
 
-## Binary size
+## Size
 
-`size_confirm/`, `size_input/` and `size_lists/` run one `Confirm`, one `Input`, and a `Select` plus a `MultiSelect` through `run` with the default theme; `scripts/check_text_size.py` (run by CI) bounds their `.text` and fails if `size_confirm` links the line editor or the list widgets, `size_input` the list widgets, or any of them the 256-color / RGB quantization or `vt100`'s decoding of capability-probe replies.
-
-| Probe | Platform | `.text` (0.1.0) | read-only data | file |
-| --- | --- | ---: | ---: | ---: |
-| `Confirm` | macOS arm64 | 37,748 (39,568) | 14,166 | 110,832 |
-| `Input` | macOS arm64 | 52,720 (53,256) | 14,078 | 131,176 |
-| `Select` + `MultiSelect` | macOS arm64 | 66,816 (65,940) | 14,638 | 150,920 |
-| `Confirm` | Linux x86-64 | 42,227 | 14,592 | 79,664 |
-| `Input` | Linux x86-64 | 56,691 | 14,528 | 97,128 |
-| `Select` + `MultiSelect` | Linux x86-64 | 70,515 | 15,072 | 114,392 |
-
-Release builds with the pinned compiler (`pion@4dccb291`; the 0.1.0 column is the same programs built with 0.1.0 and the same compiler). `.text` is code, read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file is the whole executable; an empty `hello` program is 6,076 / 652 / 51,784 bytes on macOS arm64. The Linux numbers are from a Debian 13 x86-64 host; the GitHub runner links up to about 1.6 KB more.
-
-Where it goes: the read-only data is almost all `unicode_segment` and `unicode_width` tables (every drawn line is measured and cut by grapheme). `vt100` contributes only its input decoder (`InputParser`): no `Terminal` symbol is linked, and the decoding of capability-probe replies comes in only with `InputParser::probe` (3.3 KB). Styles are `ansi::Style` values turned into escape sequences once per prompt by `Style::prefix` / `suffix` (about 3 KB with the theme). Against 0.1.0, `Confirm` and `Input` are smaller (−1.8 KB, −0.5 KB) and the list program is 0.9 KB larger (+876 B): the filter leaves SGR and OSC 8 sequences out of the match with `ansi::strip_styles` (about 1.7 KB with its scanner; 0.1.0 had its own, larger escape skipper), and labels keep their tabs (`safe_keep_tabs`, 0.8 KB).
+The repository [size check](../../scripts/check_text_size.py) builds this
+package's small example programs and checks linked code size. See the
+[recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/prompt/README.md#binary-size) for the
+macOS and Linux breakdowns.
 
 ## Benchmark
 

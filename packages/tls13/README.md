@@ -391,36 +391,10 @@ Run the post-quantum TCP and UDP reference matrix on Linux with OpenSSL
 It builds one executable containing both clients and replays their live
 commands through the same combined Wasm32 entry point.
 
-## Head-to-head benchmark
+## Benchmarks
 
-`sh packages/tls13/bench/run_bench.sh` (`CPU=<n>` pins every run) compares Pion
-(`TlsClient` <-> `TlsServer`, `QuicTlsClient` <-> `QuicTlsServer`) with rustls 0.23.49
-(aws-lc-rs) and Go `crypto/tls`, all `--release`, client and server in one process over
-memory, Ed25519 leaf pinned by SHA-256. 0.6.5 on an idle Xeon VM without SHA extensions
-(pinned core, 1 warmup + 9 rounds, 0.6.4 in the same rounds): X25519 handshake 0.67× of rustls
-(0.63×), X25519MLKEM768 0.65× (0.53×), QUIC handshake 0.80× (0.75×), AES-128-GCM records 1.24×
-(1.23×), ChaCha20-Poly1305 records 1.64× (1.64×); the running transcript hash makes handshakes
-5–18 % faster there (1.3–4.1 % fewer instructions on Apple M5 Max, which has SHA-256 instructions); see
-[BENCHMARKS.md](../../BENCHMARKS.md#tls13-v065-running-transcript-hash).
-Previous run (0.6.4), same VM type, 0.6.3 in the same rounds:
-X25519 handshake 0.63× of rustls (0.62×), X25519MLKEM768 0.53× (0.50×), QUIC handshake 0.75×
-(0.74×), AES-128-GCM records 1.23×, ChaCha20-Poly1305 records 1.64× (this host has no VAES); see
-[BENCHMARKS.md](../../BENCHMARKS.md#tls13-v064-block-copies-for-handshake-encoding-and-the-transcript).
-Previous run (0.6.3), 2026-12-14, one pinned core of an idle
-AMD EPYC 9B45 VM, Rust with fat LTO, 1 warmup + 9 interleaved rounds, identical stdout
-SHA-256, 0.6.2 in the same rounds:
-
-| Workload | Pion 0.6.3 | Pion 0.6.2 | rustls | 0.6.3 vs rustls |
-| --- | ---: | ---: | ---: | ---: |
-| Full handshake X25519 + Ed25519 + 4 B ping | 185 µs | 194 µs | 112 µs | 0.61× |
-| Full handshake X25519MLKEM768 | 273 µs | 519 µs | 158 µs | 0.58× |
-| QUIC v1 TLS handshake | 175 µs | 183 µs | 120 µs | 0.68× |
-| 256 MiB as 16 KiB records, AES-128-GCM | 2,603 MB/s | 2,601 MB/s | 4,245 MB/s | 0.61× |
-| 256 MiB as 16 KiB records, ChaCha20-Poly1305 | 1,265 MB/s | 788 MB/s | 1,126 MB/s | 1.12× |
-
-ChaCha20-Poly1305 records are now ahead of rustls; the other rows are behind. Details and
-history: [BENCHMARKS.md](../../BENCHMARKS.md#tls13-v063-ml-kem-768-and-chacha20-poly1305-on-crypto_accel-015)
-and the profile breakdown in [BENCHMARKS.md](BENCHMARKS.md).
+Run `sh packages/tls13/bench/run_bench.sh` for the comparisons documented in
+[the package benchmark report](BENCHMARKS.md).
 
 ## Limits
 

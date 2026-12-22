@@ -7,19 +7,19 @@ The facade of Folio, a pure Pion PDF engine: `open`, `page_info`, `render`, `pag
 ## 0.1.8
 
 The interpreter streamlines path bounds and the rasterizer reuses cubic
-offset scratch. The [native rendering report](bench/reports/native-render-018.md)
+offset scratch. The [native rendering report](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/folio/bench/reports/native-render-018.md)
 compares 77 complete PDF records and separates cache hits from changing geometry.
 
 ## 0.1.3
 
-All 77 [native rendering scenarios](bench/reports/native-render-013.md) retain their
+All 77 [native rendering scenarios](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/folio/bench/reports/native-render-013.md) retain their
 previous geometry and pixel digests. The report includes direct paired checks
 of four timing changes from the preceding release.
 
 ## 0.1.2
 
 The renderer processes RGB masks and image filters in blocks and the JBIG2
-decoder packs probability transitions into each context. The [77-scenario comparison](bench/reports/native-render-012.md)
+decoder packs probability transitions into each context. The [77-scenario comparison](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/folio/bench/reports/native-render-012.md)
 separates exact-output wins from timings for different pixels.
 
 ## 0.1.1

@@ -59,14 +59,14 @@ holds a few of those scenes with the Rust hashes.
 The frame cache admits snapshots by payload size. Up to 128 slots share
 433,152 bytes for path data, strip keys and coverage. A path with more
 than 4,096 elements can now qualify. Reuse still requires a full match.
-The [measurements](../folio/bench/reports/native-render-018.md) include
+The [measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/folio/bench/reports/native-render-018.md) include
 moving paths, three competing draws and a run with caching disabled.
 
 ## 0.1.3
 
 Consecutive line segments share one output reservation. Single-row tiles use
 the original segment endpoints, and single-strip intersections bypass the gap
-iterator. The [measurements](../folio/bench/reports/native-render-013.md#sparse-strip)
+iterator. The [measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/folio/bench/reports/native-render-013.md#sparse-strip)
 include cold paths, changing transforms and a 4,096-point path.
 
 ## 0.1.2

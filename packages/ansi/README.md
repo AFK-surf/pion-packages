@@ -274,38 +274,10 @@ Native release, Wasm32 debug and Wasm32 release (`752 B`, `sha256
 
 ## Size
 
-`size/` is the smallest real use: `detect_level` plus one `paint`; `size_paint16/` is one
-`paint` with a 16-color style at a fixed level (no detection).
-
-| Probe | Platform | `.text` | read-only data | file |
-| --- | --- | ---: | ---: | ---: |
-| `paint` + `detect_level` | macOS arm64 | 25,088 (0.1.0: 27,280) | 4,086 | 73,088 |
-| `paint` + `detect_level` | Linux x86-64 | 36,996 (0.1.0: 39,412) | 4,640 | 68,208 |
-| `paint`, 16 colors | macOS arm64 | 18,272 (0.1.0: 20,456) | 1,446 | 71,656 |
-| `paint`, 16 colors | Linux x86-64 | 23,603 (0.1.0: 25,955) | 1,888 | 42,616 |
-
-Release builds with the pinned compiler (`pion@4dccb291`); `.text` is code,
-read-only data is `__const` + `__cstring` (macOS) / `.rodata` (Linux), file
-is the whole executable. An empty `hello` program is 6,076 / 652 / 51,784
-bytes on macOS arm64. The Linux numbers are from a Debian 13 x86-64 host;
-the GitHub `ubuntu-latest` runner, where CI builds the probes and fails
-when `.text` exceeds its bound, links 0.5–1.6 KB more (its sizes are in
-the CI log; bounds and where they were measured are in
-`scripts/check_text_size.py`). The gate also fails if `size_paint16` links
-any of the quantization functions. The 0.1.0 numbers are with `pion@38caa7f`;
-that compiler links 0.2.0 to 24,960 / 36,916 (`paint` + `detect_level`) and
-18,136 / 23,459 (16 colors) bytes of `.text` (macOS / Linux).
-
-`paint` takes plain text, so it links no escape parser: on macOS the
-`paint` + `detect_level` probe is 1,332 bytes of `sanitize` (plus 850 for
-its UTF-8 and Default_Ignorable checks), about 5.6 KB of color detection,
-about 3.0 KB of style rendering (`Style::prefix` / `suffix`, which write the
-escape bytes directly, and `paint`), 0.6 KB for the shared line iterator, and the runtime
-and `main` (6,076 bytes for `hello`). Color quantization (about 1.8 KB) is
-linked only by `Color::indexed` / `Color::rgb`. `paint_styled` brings in the
-SGR / OSC 8 state machine (about 10 KB) only for programs that call it;
-`wrap`, `slice`, `truncate`, `link` and the full escape grammar are likewise
-linked only when used.
+The repository [size check](../../scripts/check_text_size.py) builds this
+package's small example programs and checks linked code size. See the
+[recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/ansi/README.md#size) for the
+macOS and Linux breakdowns.
 
 ## From 0.1.0 to 0.2.0
 
@@ -331,24 +303,8 @@ gives the columns the text takes on a terminal; text whose clusters join across 
 
 ## Benchmarks
 
-`sh packages/ansi/bench/run_bench.sh` (Apple M5 Max `Darwin arm64`, shared
-machine under heavy load (1-minute load average about 48–65 on 18 cores), so absolute times are noisy; Node v24.22.2, Rust `console` 0.16.1 `--release` LTO; 1 MiB
-colored-log corpus from `bench/gen_corpus.py`, SGR only because `console`
-does not recognize OSC; 1 warm-up, 5 interleaved rounds; stdout SHA-256
-identical):
-
-| Workload | Node (ms) | Rust (ms) | Pion (ms) | Pion vs Node | Pion vs Rust | Peak RSS Node / Rust / Pion |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `strip` ×20 | 4160.4 | 693.9 | **328.9** | **12.65×** | **2.11×** | 62.5 / 3.7 / 4.7 MiB |
-| `width` ×20 | 23998.1 | **648.7** | 678.8 | **35.36×** | 0.96× | 72.3 / 3.2 / 4.8 MiB |
-| `truncate` to 40 ×10 | 10889.9 | **290.1** | 692.7 | **15.72×** | 0.42× | 84.1 / 3.7 / 4.8 MiB |
-| `wrap` hard to 32 ×5 | 2504.7 | — | **218.3** | **11.47×** | — | 80.3 / — / 4.8 MiB |
-
-An earlier run on the same machine under lighter load (load average about
-24–30) gave `strip` 1.99×, `width` 1.09× and `truncate` 0.48× vs Rust: the
-`width` row is within noise of parity. `truncate` builds the grapheme /
-escape pieces of the whole line before cutting it; `console` stops at the
-cut. `console` has no wrapper.
+Run `sh packages/ansi/bench/run_bench.sh` for the comparison against
+Node and Rust console. The corpus contains SGR escapes. Rust console's benchmark has no OSC or wrapping workload. See the [recorded measurements](https://github.com/AFK-surf/pion-packages/blob/d2b2ce33593b9c8884b9c0f1fb563e88930afbf9/packages/ansi/README.md#benchmarks).
 
 ## Using it together with the other terminal packages
 
