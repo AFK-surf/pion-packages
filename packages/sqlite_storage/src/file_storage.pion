@@ -51,6 +51,10 @@ struct InodeLock {
   // On Windows, LockFileEx/UnlockFileEx belong to the specific handle that
   // acquired the lock. Pin that handle until os_level drops back to 0.
   mut os_lock_fd : Option[fs::File]
+  // unix-excl pins the POSIX write lock on SHARED_FIRST..SHARED_SIZE
+  // until the last connection referencing this inode closes.
+  mut process_lock_fd : Option[fs::File]
+  mut backfill : Option[WalBackfill]
   // On POSIX, closing any fd for an inode drops all fcntl locks for the
   // process on that inode; on Windows, closing the lock-owning handle drops
   // its LockFileEx locks. Pool idle main-file fds by access mode (like SQLite's
@@ -82,7 +86,7 @@ fn InodeLock::new() -> InodeLock {
   InodeLock::{
     n_open: 0, n_shared: 0, reserved_owner: 0L, pending_owner: 0L, exclusive_owner: 0L,
     os_level: 0, os_has_pending: false, os_has_reserved: false, os_shared_mode: 0,
-    os_lock_fd: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
+    os_lock_fd: None, process_lock_fd: None, backfill: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
     wal_shm_users: 0, wal_shm_exclusive: false, wal_guard_fd: None,
     os_open_lock: false, os_open_fd: None, last_shm_hdr: None, last_shm_gen: 0L,
   }
@@ -167,13 +171,19 @@ fn safe_close_main_fd(world : World, key : String, file : fs::File, writable : B
     match reg.inodes.get(key) {
       Some(inode) => {
         if decrement_open && inode.n_open > 0 { inode.n_open = inode.n_open - 1 }
+        if inode.n_open == 0 && inode.process_lock_fd is Some(fd) {
+          close_result = fs::unlock_range(world, fd, SHARED_FIRST, SHARED_SIZE)
+          inode.process_lock_fd = None
+          inode.os_level = 0
+        }
         if inode.os_level > 0 || (inode.os_open_lock && inode.n_open > 0) {
           if writable { inode.idle_rw_fds.push(file) } else { inode.idle_ro_fds.push(file) }
         } else {
           release_open_lock_if_idle(world, inode, file)
           release_wal_guard_fd(world, inode)
           drain_idle_fds(world, inode)
-          close_result = fs::close(world, file)
+          let closed = fs::close(world, file)
+          if close_result is Ok(_) { close_result = closed }
           if inode.n_open <= 0 && inode.wal_shm_users <= 0 {
             let _ = reg.inodes.remove(key)
           }
@@ -212,6 +222,7 @@ fn os_acquire_shared(world : World, fd : fs::File, inode : InodeLock) -> Result[
 }
 
 fn os_acquire_reserved(world : World, fd : fs::File, inode : InodeLock) -> Result[Bool, StorageError] {
+  if inode.process_lock_fd is Some(_) { return Ok(true) }
   let had_shared = inode.os_shared_mode >= 1
   if !had_shared {
     if !os_acquire_shared(world, fd, inode)? { return Ok(false) }
@@ -250,6 +261,7 @@ fn os_acquire_reserved(world : World, fd : fs::File, inode : InodeLock) -> Resul
 }
 
 fn os_acquire_exclusive(world : World, fd : fs::File, inode : InodeLock, retain_pending_on_busy : Bool) -> Result[Bool, StorageError] {
+  if inode.process_lock_fd is Some(_) { return Ok(true) }
   if inode.os_level == 4 && inode.os_has_pending && inode.os_shared_mode == 2 {
     return Ok(true)
   }
@@ -312,7 +324,7 @@ fn desired_os_level(inode : InodeLock) -> Int {
 }
 
 fn os_downgrade(world : World, fd : fs::File, inode : InodeLock, target : Int) -> Result[Unit, StorageError] {
-  if target >= inode.os_level { return Ok(()) }
+  if inode.process_lock_fd is Some(_) || target >= inode.os_level { return Ok(()) }
   let lfd = lock_fd_for(inode, fd)
   if target == 0 {
     if !fs::is_windows() {
@@ -384,6 +396,7 @@ pub struct FileStorage {
   journal_path : String
   writable : Bool
   shared : Bool
+  unix_excl : Bool
   mut main_lock_level : LockLevel
   mut main_view_level : Int // 0 = unlocked, 1 = shared, 2 = exclusive
   // Header copies belong to the current main-file view. WAL header reuse also
@@ -524,9 +537,10 @@ pub fn FileStorage::open_writable_raw(world : World, path : String) -> Result[Fi
 
 /// Open a connection whose writer reservation and main-file locks are scoped
 /// to transactions and I/O using SQLite's 5-state byte-range locking protocol.
-pub fn FileStorage::open_shared(world : World, path : String, writable : Bool, create : Bool) -> Result[FileStorage, StorageError] {
+/// On POSIX, a writable unix_excl handle pins the process lock on its first read view.
+pub fn FileStorage::open_shared(world : World, path : String, writable : Bool, create : Bool, unix_excl : Bool = false) -> Result[FileStorage, StorageError] {
   let (canonical, main) = open_pooled_main_file(world, path, writable, create)?
-  finish_file_open(world, canonical, main, writable, shared=true)
+  finish_file_open(world, canonical, main, writable, shared=true, unix_excl=unix_excl)
 }
 
 /// Current SQLite 5-state lock level held by this storage handle.
@@ -717,7 +731,7 @@ pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, Storage
       result = Ok(true)
       return
     }
-    let lock_fd = if self.writable {
+    let lock_fd = if self.writable || inode.process_lock_fd is Some(_) {
       self.main.file
     } else {
       // OPEN_READONLY in WAL mode: reuse a single O_RDWR guard descriptor on
@@ -880,6 +894,34 @@ pub fn FileStorage::unlock_wal_readers(self : FileStorage) -> Result[Unit, Stora
   Ok(())
 }
 
+fn FileStorage::lock_process_exclusive(self : FileStorage, inode : InodeLock) -> Result[Bool, StorageError] {
+  if inode.process_lock_fd is Some(_) { return Ok(true) }
+  if inode.reserved_owner != 0L || inode.wal_shm_users != 0 { return Ok(false) }
+  let fd = self.main.file
+  if !file_io(fs::try_lock_range(self.world, fd, SHARED_FIRST, SHARED_SIZE))? { return Ok(false) }
+  inode.process_lock_fd = Some(fd)
+  inode.os_level = 4
+  inode.os_shared_mode = 2
+  Ok(true)
+}
+
+/// Transfer only checkpoint metadata. Each connection owns its pager and WAL index.
+pub fn FileStorage::restore_wal_backfill(self : FileStorage, wal : WalWriter) -> Unit {
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(self.inode_key) is Some(inode) && inode.backfill is Some(position) {
+      wal.restore_backfill(position)
+    }
+  })
+}
+
+pub fn FileStorage::record_wal_backfill(self : FileStorage, wal : WalWriter) -> Unit {
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(self.inode_key) is Some(inode) && inode.process_lock_fd is Some(_) {
+      inode.backfill = wal.backfill_position()
+    }
+  })
+}
+
 pub fn FileStorage::try_lock_main(self : FileStorage, exclusive : Bool) -> Result[Bool, StorageError] {
   if !exclusive {
     if self.main_view_level >= 1 { return Ok(true) }
@@ -892,7 +934,9 @@ pub fn FileStorage::try_lock_main(self : FileStorage, exclusive : Bool) -> Resul
         result = Ok(false)
         return
       }
-      match os_acquire_shared(self.world, self.main.file, inode) {
+      let lock = if self.unix_excl && self.writable { self.lock_process_exclusive(inode) }
+      else { os_acquire_shared(self.world, self.main.file, inode) }
+      match lock {
         Ok(true) => {
           if self.main_lock_level is LockNone {
             inode.n_shared = inode.n_shared + 1
@@ -923,7 +967,7 @@ pub fn FileStorage::try_lock_main(self : FileStorage, exclusive : Bool) -> Resul
     if other_shared > 0 {
       // Acquire and retain PENDING when another in-process reader holds SHARED
       // so new external/in-process readers cannot starve this writer.
-      if !inode.os_has_pending {
+      if !inode.os_has_pending && inode.process_lock_fd is None {
         let lfd = lock_fd_for(inode, self.main.file)
         match file_io(fs::try_lock_range(self.world, lfd, PENDING_BYTE, 1L)) {
           Ok(true) => {
@@ -1114,7 +1158,7 @@ pub fn FileStorage::version(self : FileStorage) -> Result[FileVersion, StorageEr
   })
 }
 
-fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bool, shared : Bool = false) -> Result[FileStorage, StorageError] {
+fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bool, shared : Bool = false, unix_excl : Bool = false) -> Result[FileStorage, StorageError] {
   let key = inode_key_for_readfile(main, path)
   let wal = match open_file(world, path + "-wal") {
     Ok(file) => Some(file)
@@ -1142,7 +1186,7 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
   Ok(FileStorage::{
     world, io_counter: IoCounter::new(), main, main_path: path, inode_key: key, handle_id, wal, wal_path: path + "-wal",
     shm_path: path + "-shm", wal_writer: None, wal_dir_pending: false, wal_claimed: false,
-    journal_path: path + "-journal", writable, shared,
+    journal_path: path + "-journal", writable, shared, unix_excl,
     main_lock_level: LockNone, main_view_level: 0, main_prefix: None, wal_header: None, has_reservation: false,
     wal_reader_locked: false, wal_exclusive_locked: false, wal_shm_acquired: false,
     closed: false, journal_writer: None, journal_dir_pending: false,

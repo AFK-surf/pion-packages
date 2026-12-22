@@ -4,6 +4,7 @@ import argparse
 import pathlib
 import os
 import resource
+import select
 import subprocess
 import tempfile
 import threading
@@ -12,6 +13,35 @@ import time
 
 def run(*args, stdin=None):
     return subprocess.run(args, input=stdin, text=True, check=True, capture_output=True).stdout
+
+
+def check_unix_excl(oracle, exe, directory):
+    db = directory / "unix-excl.db"
+    commands = [oracle, "-batch", "-bail", "-noheader", str(db)]
+    holder = subprocess.Popen(
+        [exe, "unix-excl-holder", str(db)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        for phase in ("both open", "read-only peer open"):
+            assert select.select([holder.stdout], [], [], 10)[0], f"{phase}: holder did not signal"
+            assert holder.stdout.readline().strip() == phase, f"{phase}: unexpected holder output"
+            assert not db.with_name(db.name + "-shm").exists(), f"{phase}: unexpected SHM file"
+            for sql in ("SELECT n FROM t", "INSERT INTO t VALUES(4)"):
+                probe = subprocess.run(commands + [sql], capture_output=True, text=True, timeout=10)
+                assert probe.returncode and "database is locked (5)" in probe.stderr, (phase, sql, probe)
+                print(f"unix-excl {phase}, C {sql}: {probe.stderr.strip()}", flush=True)
+            holder.stdin.write("close\n")
+            holder.stdin.flush()
+        out, err = holder.communicate(timeout=10)
+        assert holder.returncode == 0, (out, err)
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait()
+    output = run(*commands, stdin="SELECT n FROM t ORDER BY n; INSERT INTO t VALUES(4); PRAGMA integrity_check;")
+    assert output == "1\n2\n3\nok\n", output
+    print(f"unix-excl after last close: C read {output.splitlines()[:3]}, write succeeded, integrity_check=ok", flush=True)
 
 
 def check_wal_peer_same_page_update(oracle, exe, directory):
@@ -576,6 +606,7 @@ def main():
         check_without_rowid(args.oracle, exe, directory)
         check_virtual_schema(args.oracle, exe, directory)
         check_cross_process_locking(args.oracle, exe, directory)
+        check_unix_excl(args.oracle, exe, directory)
         check_wal_peer_same_page_update(args.oracle, exe, directory)
         check_wal_cross_process_idle_close(args.oracle, exe, directory)
         check_fd_reuse_under_nofile_64(args.oracle, exe, directory)
