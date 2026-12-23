@@ -1,4 +1,4 @@
-# `rtp` (`v0.1.0`)
+# `rtp` (`v0.1.2`)
 
 100% pure-Pion implementation of **RFC 3550 RTP / RTCP**, **RFC 5285 RTP Header Extensions**, **RFC 4585 / RFC 5104 / REMB RTCP Feedback**, **RFC 3711 SRTP / SRTCP**, **RFC 7714 AEAD-AES-128-GCM**, and **RFC 7983 RTP/RTCP Demux** — zero `extern "C"`, zero `World`, portable across Native and `wasm32`.
 
@@ -24,7 +24,7 @@
     - `ProtectionProfile::AeadAes128Gcm` (RFC 7714, Chrome / Google Meet preferred suite, 12-byte IV, header AAD, 16-byte GCM tag); verified against **RFC 7714 §16.1.1** official test vector.
   - **Per-SSRC ROC, Replay Protection & Re-Key Barriers**:
     - O(1) open-addressed SSRC state table (capped at 4,096 authenticated SSRCs). `decrypt_rtp` and `decrypt_rtcp` perform read-only lookup and constant-time tag verification (`crypto::constant_time_eq`) **before** allocating or mutating any per-SSRC state, defeating unauthenticated SSRC-flood DoS.
-    - Per-SSRC 48-bit packet index estimation (RFC 3711 Appendix A) across 16-bit sequence wraparound and per-SSRC 64-packet sliding replay windows for **both** SRTP and SRTCP (with independent per-SSRC SRTCP send counters).
+    - Per-SSRC 48-bit packet index estimation (RFC 3711 Appendix A) across 16-bit sequence wraparound and per-SSRC sliding replay windows for **both** SRTP (1024 packets, so that a retransmission requested by NACK is still accepted) and SRTCP (64) (with independent per-SSRC SRTCP send counters).
     - Send-side replay/nonce-reuse guard (`encrypt_rtp` refuses re-encrypting an already-used `(SSRC, ROC, seq)`) and hard re-key barriers when 32-bit SRTP ROC (`0xFFFFFFFF`) or 31-bit SRTCP index (`0x7FFFFFFF`) is exhausted.
 
 ### Cryptographic Dependencies & Side-Channel Note

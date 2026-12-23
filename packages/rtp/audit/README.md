@@ -168,6 +168,7 @@ Black-box `control_test.pion`:
   does **not** underflow to `0xFFFFFFFF` (`src/srtp.pion:212-216` clamps; analysed as benign: the
   accepted packet must still authenticate under ROC 0); jumps of exactly 32767 / 32768.
 - **Replay window**: delta 0 (dup), age 63 accepted, 64 / 65 rejected; per-SSRC isolation for SRTP.
+  Since `rtp` 0.1.2 the SRTP window is 1024 packets and the control checks 1023 / 1024 / 1025; SRTCP keeps 64.
 - **SRTCP**: E-flag and index are authenticated (flip → `AuthenticationFailed`), all truncations
   `0 .. len-1` rejected without trap, replay rejected; RFC 3711 §3.4 **E=0** (unencrypted,
   authenticated) built independently with an audit-side HMAC-SHA1 is accepted and a forged E=0 is
