@@ -1,0 +1,304 @@
+import "sqlite_crypto"
+import "sqlite_storage"
+
+fn make_200k_json_payload(idx : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"id\":")
+  sb.write_string(idx.to_string())
+  sb.write_string(",\"blob\":\"")
+  let chunk = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_" // 64 bytes
+  let mut i = 0
+  while i < 3200 {
+    sb.write_string(chunk)
+    i = i + 1
+  }
+  sb.write_string("\"}")
+  sb.to_string()
+}
+
+fn pad_key(i : Int) -> String {
+  let pad = if i < 10 { "00" } else if i < 100 { "0" } else { "" }
+  "item-" + pad + i.to_string()
+}
+
+fn build_key_in_list(n : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < n {
+    if i > 0 { sb.write_string(", ") }
+    sb.write_string("'")
+    sb.write_string(pad_key(i))
+    sb.write_string("'")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn build_large_payload_source_db(row_count : Int) -> Db {
+  let src = must_db(Db::open_in_memory())
+  must_db(src.exec_all(
+    "CREATE TABLE items (" +
+    "  k TEXT NOT NULL, state TEXT NOT NULL, payload_json TEXT NOT NULL, score INTEGER," +
+    "  PRIMARY KEY (k, state)" +
+    ");" +
+    "CREATE INDEX items_state_k_score ON items (state, k, score);" +
+    "CREATE TABLE item_meta (k TEXT PRIMARY KEY, tag TEXT, attrs TEXT);" +
+    "CREATE TABLE item_summary (k TEXT PRIMARY KEY, rev INTEGER, body TEXT);",
+  ))
+  must_db(src.exec("BEGIN"))
+  let mut i = 0
+  while i < row_count {
+    let k = pad_key(i)
+    let payload = make_200k_json_payload(i)
+    must_db(src.exec(
+      "INSERT INTO items VALUES ('" + k + "', 'open', '" + payload + "', " + (i % 5).to_string() + ")",
+    ))
+    must_db(src.exec(
+      "INSERT INTO item_meta VALUES ('" + k + "', 't-" + i.to_string() + "', '{\"v\":1}')",
+    ))
+    must_db(src.exec(
+      "INSERT INTO item_summary VALUES ('" + k + "', 1, 'sum-" + i.to_string() + "')",
+    ))
+    i = i + 1
+  }
+  must_db(src.exec("COMMIT"))
+  src
+}
+
+test "in-memory backup_from cold covering LEFT JOIN + CASE reuses B-tree page cache" {
+  let row_count = 40
+  let src = build_large_payload_source_db(row_count)
+
+  // Copy into a fresh cold in-memory connection via backup_from.
+  let cold = must_db(Db::open_in_memory())
+  guard cold.catalog.cache_clean_pages else { panic("in-memory connection must enable clean page cache") }
+  must_db(cold.backup_from(src))
+
+  let in_list = build_key_in_list(row_count)
+  let covering_join_sql =
+  "SELECT i.k, i.score, " +
+  "CASE " +
+  "WHEN s.rev IS NOT NULL AND m.tag IS NOT NULL THEN NULL " +
+  "WHEN m.k IS NULL THEN i.payload_json " +
+  "ELSE substr(i.payload_json, 1, 16) " +
+  "END, " +
+  "m.attrs, s.body " +
+  "FROM items i " +
+  "LEFT JOIN item_meta m ON m.k = i.k " +
+  "LEFT JOIN item_summary s ON s.k = i.k " +
+  "WHERE i.state = 'open' AND i.k IN (" + in_list + ") " +
+  "ORDER BY i.k"
+
+  // Cold covering LEFT JOIN + CASE short-circuit: each index/table leaf page is read at most once.
+  let _ = cold.cache_misses(reset=true)
+  let rows = must_db(proj_query_rows(cold, covering_join_sql))
+  let cold_cached_misses = cold.cache_misses()
+  guard rows.length() == row_count else { panic("expected 40 rows, got " + rows.length().to_string()) }
+  for ri in 0..<row_count {
+    guard rows[ri][0] is Text(k) && k == pad_key(ri) else { panic("key mismatch at " + ri.to_string()) }
+    guard rows[ri][1] is Integer(sc) && sc == (ri % 5).to_int64() else { panic("score mismatch") }
+    guard rows[ri][2] is Null else { panic("expected CASE short-circuit NULL") }
+    guard rows[ri][3] is Text("{\"v\":1}") else { panic("attrs mismatch") }
+    guard rows[ri][4] is Text(b) && b == "sum-" + ri.to_string() else { panic("summary mismatch") }
+  }
+  guard cold_cached_misses > 0L && cold_cached_misses < 40L else {
+    panic("expected cold cached LEFT JOIN cache_misses in (0, 40), got " + cold_cached_misses.to_string())
+  }
+
+  // Second run on the same connection hits the warm B-tree cache completely.
+  let _ = cold.cache_misses(reset=true)
+  let warm_rows = must_db(proj_query_rows(cold, covering_join_sql))
+  let warm_misses = cold.cache_misses()
+  guard warm_rows.length() == row_count && warm_misses == 0L else {
+    panic("expected warm LEFT JOIN cache_misses == 0, got " + warm_misses.to_string())
+  }
+
+  // Disabling cache via PRAGMA cache_size = 0 forces repeated leaf reads on every JOIN probe.
+  must_db(cold.exec("PRAGMA cache_size = 0"))
+  let _ = cold.cache_misses(reset=true)
+  let uncached_rows = must_db(proj_query_rows(cold, covering_join_sql))
+  let uncached_misses = cold.cache_misses()
+  guard uncached_rows.length() == row_count && uncached_misses >= 100L else {
+    panic("expected uncached LEFT JOIN cache_misses >= 100, got " + uncached_misses.to_string())
+  }
+  guard cold_cached_misses * 4L < uncached_misses else {
+    panic("expected cached misses << uncached misses: cached=" + cold_cached_misses.to_string() + " uncached=" + uncached_misses.to_string())
+  }
+
+  // Control query reading full 200 KiB overflow payloads (no covering short-circuit).
+  let overflow_db = must_db(Db::open_in_memory())
+  must_db(overflow_db.backup_from(src))
+  let _ = overflow_db.cache_misses(reset=true)
+  let total_len = query_int(overflow_db, "SELECT sum(length(payload_json)) FROM items WHERE state = 'open'")
+  let overflow_misses = overflow_db.cache_misses()
+  guard total_len > 8000000L else { panic("unexpected total payload length: " + total_len.to_string()) }
+  guard overflow_misses >= 1000L && cold_cached_misses * 20L < overflow_misses else {
+    panic("expected cached misses < overflow/20: cached=" + cold_cached_misses.to_string() + " overflow=" + overflow_misses.to_string())
+  }
+
+  must_db(overflow_db.close())
+  must_db(cold.close())
+  must_db(src.close())
+}
+
+test "in-memory B-tree cache honors cache_size, shrink_memory, savepoint, rollback, vacuum, and backup_from" (world : World) {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);" +
+    "CREATE INDEX kv_v ON kv (v);",
+  ))
+  must_db(db.exec("BEGIN"))
+  let mut i = 0
+  while i < 60 {
+    must_db(db.exec("INSERT INTO kv VALUES ('" + pad_key(i) + "', 'val-" + i.to_string() + "')"))
+    i = i + 1
+  }
+  must_db(db.exec("COMMIT"))
+
+  // Cold read populates cache; repeated read hits cache with 0 misses.
+  let _ = db.cache_misses(reset=true)
+  guard query_int(db, "SELECT count(*) FROM kv") == 60L else { panic("initial count") }
+  let cold_misses = db.cache_misses()
+  guard cold_misses > 0L else { panic("expected cold misses > 0") }
+
+  let _ = db.cache_misses(reset=true)
+  guard query_int(db, "SELECT count(*) FROM kv") == 60L else { panic("warm count") }
+  guard db.cache_misses() == 0L else { panic("expected warm cache_misses == 0") }
+
+  // PRAGMA shrink_memory evicts cached clean pages; next read reloads and subsequent read hits again.
+  must_db(db.exec("PRAGMA shrink_memory"))
+  let _ = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "val-10" else { panic("read after shrink_memory") }
+  guard db.cache_misses() > 0L else { panic("shrink_memory must evict clean pages") }
+  let _ = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "val-10" else { panic("warm read after shrink_memory") }
+  guard db.cache_misses() == 0L else { panic("cache must repopulate after shrink_memory") }
+
+  // PRAGMA cache_size = 0 disables cache; restoring cache_size = -2000 re-enables it.
+  must_db(db.exec("PRAGMA cache_size = 0"))
+  let _ = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "val-10" else { panic("read with cache_size=0") }
+  let zero_m1 = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "val-10" else { panic("second read with cache_size=0") }
+  let zero_m2 = db.cache_misses()
+  guard zero_m1 > 0L && zero_m2 > 0L else {
+    panic("cache_size=0 must bypass cache on every read: m1=" + zero_m1.to_string() + " m2=" + zero_m2.to_string())
+  }
+  must_db(db.exec("PRAGMA cache_size = -2000"))
+  let _ = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "val-10" else { panic("re-warm read") }
+  let _ = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "val-10" else { panic("re-enabled warm read") }
+  guard db.cache_misses() == 0L else { panic("restoring cache_size=-2000 must re-enable cache") }
+
+  // SAVEPOINT / ROLLBACK TO / full ROLLBACK never serve stale cached pages or leak dirty writes.
+  must_db(db.exec("BEGIN"))
+  must_db(db.exec("UPDATE kv SET v = 'outer-tx' WHERE k = 'item-010'"))
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "outer-tx" else { panic("outer tx read") }
+  must_db(db.exec("SAVEPOINT sp1"))
+  must_db(db.exec("UPDATE kv SET v = 'inner-sp' WHERE k = 'item-010'"))
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "inner-sp" else { panic("inner sp read") }
+  must_db(db.exec("ROLLBACK TO sp1"))
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "outer-tx" else { panic("after rollback to sp1") }
+  must_db(db.exec("RELEASE sp1"))
+  must_db(db.exec("ROLLBACK"))
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "val-10" else { panic("after full rollback") }
+
+  // DELETE + VACUUM invalidates all old pages and preserves integrity.
+  must_db(db.exec("DELETE FROM kv WHERE k >= 'item-020'"))
+  must_db(db.exec("VACUUM"))
+  guard query_int(db, "SELECT count(*) FROM kv") == 20L else { panic("count after VACUUM") }
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-019'") == "val-19" else { panic("surviving row after VACUUM") }
+  guard query_text(db, "PRAGMA integrity_check") == "ok" else { panic("integrity_check after VACUUM") }
+
+  // backup_from overwriting a warm non-empty in-memory DB leaves 0 stale cached pages.
+  let replacement = must_db(Db::open_in_memory())
+  must_db(replacement.exec_all(
+    "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);" +
+    "INSERT INTO kv VALUES ('item-010', 'from-backup'), ('item-099', 'brand-new');",
+  ))
+  // Warm destination cache before overwriting.
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "val-10" else { panic("pre-backup warm read") }
+  must_db(db.backup_from(replacement))
+  guard query_int(db, "SELECT count(*) FROM kv") == 2L else { panic("count after backup_from overwrite") }
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "from-backup" else { panic("stale cache after backup_from") }
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-099'") == "brand-new" else { panic("new row after backup_from") }
+  // Cache remains active after backup_from.
+  let _ = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM kv WHERE k = 'item-010'") == "from-backup" else { panic("warm read after backup_from") }
+  guard db.cache_misses() == 0L else { panic("cache must remain active after backup_from") }
+
+  // Empty-path temporary DB ("") and ":memory:" opened via Db::open_with_flags also enable B-tree cache.
+  for path in ["", ":memory:"] {
+    let tmp = must_db(Db::open_with_flags(world, path, OPEN_READWRITE | OPEN_CREATE))
+    guard tmp.catalog.cache_clean_pages else { panic("open_with_flags(" + path + ") must enable clean page cache") }
+    must_db(tmp.exec_all("CREATE TABLE t(k TEXT PRIMARY KEY, v TEXT); INSERT INTO t VALUES('a','1'),('b','2');"))
+    guard query_text(tmp, "SELECT v FROM t WHERE k = 'a'") == "1" else { panic("cold read on " + path) }
+    let _ = tmp.cache_misses(reset=true)
+    guard query_text(tmp, "SELECT v FROM t WHERE k = 'a'") == "1" else { panic("warm read on " + path) }
+    guard tmp.cache_misses() == 0L else { panic("expected 0 warm misses on " + path) }
+    must_db(tmp.close())
+  }
+
+  must_db(replacement.close())
+  must_db(db.close())
+}
+
+test "OPFS connection enables B-tree page cache and honors shrink_memory and cache_size" {
+  let empty = ImmBytes::from_string("")
+  let main = sqlite_storage::MemorySyncAccessHandle::new(empty) as dyn sqlite_storage::SyncAccessHandle
+  let wal = sqlite_storage::MemorySyncAccessHandle::new(empty) as dyn sqlite_storage::SyncAccessHandle
+  let journal = sqlite_storage::MemorySyncAccessHandle::new(empty) as dyn sqlite_storage::SyncAccessHandle
+  let db = must_db(Db::open_opfs(main, wal, journal, fn() { Ok(1U) }))
+  guard db.catalog.cache_clean_pages else { panic("OPFS connection must enable clean page cache") }
+  must_db(db.exec_all(
+    "CREATE TABLE t(k TEXT PRIMARY KEY, v TEXT);" +
+    "INSERT INTO t VALUES ('k1','v1'),('k2','v2'),('k3','v3');",
+  ))
+  let _ = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM t WHERE k = 'k2'") == "v2" else { panic("OPFS cold read") }
+  guard db.cache_misses() > 0L else { panic("OPFS cold read must miss cache") }
+
+  let _ = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM t WHERE k = 'k2'") == "v2" else { panic("OPFS warm read") }
+  guard db.cache_misses() == 0L else { panic("OPFS warm read must hit B-tree cache") }
+
+  must_db(db.exec("PRAGMA shrink_memory"))
+  let _ = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM t WHERE k = 'k2'") == "v2" else { panic("OPFS read after shrink_memory") }
+  guard db.cache_misses() > 0L else { panic("OPFS shrink_memory must clear clean pages") }
+
+  must_db(db.exec("PRAGMA cache_size = 0"))
+  let _ = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM t WHERE k = 'k2'") == "v2" else { panic("OPFS read with cache_size=0") }
+  let m1 = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM t WHERE k = 'k2'") == "v2" else { panic("OPFS second read with cache_size=0") }
+  let m2 = db.cache_misses()
+  guard m1 > 0L && m2 > 0L else { panic("OPFS cache_size=0 must bypass cache") }
+  must_db(db.close())
+}
+
+test "encrypted connection wires cache_clean_pages while Pager codec guard prevents plaintext page caching" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/enc-cache.db"
+  let db = must_db(Db::open_encrypted(world, path, "test password".to_bytes(), kdf=sqlite_crypto::KdfParams::testing()))
+  guard db.catalog.cache_clean_pages else { panic("encrypted connection must wire cache_clean_pages=true") }
+  must_db(db.exec_all(
+    "CREATE TABLE t(k TEXT PRIMARY KEY, v TEXT);" +
+    "INSERT INTO t VALUES ('k1','v1'),('k2','v2');",
+  ))
+  let _ = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM t WHERE k = 'k1'") == "v1" else { panic("encrypted cold read") }
+  let cold_misses = db.cache_misses(reset=true)
+  guard query_text(db, "SELECT v FROM t WHERE k = 'k1'") == "v1" else { panic("encrypted repeat read") }
+  let repeat_misses = db.cache_misses()
+  // Pager::set_btree_cache_size intentionally keeps clean_pages disabled when a PageCodec is attached.
+  guard cold_misses > 0L && repeat_misses == cold_misses else {
+    panic("expected encrypted codec guard to avoid plaintext clean-page caching: cold=" + cold_misses.to_string() + " repeat=" + repeat_misses.to_string())
+  }
+  must_db(db.exec("PRAGMA cache_size = 0"))
+  must_db(db.exec("PRAGMA shrink_memory"))
+  guard query_text(db, "SELECT v FROM t WHERE k = 'k2'") == "v2" else { panic("encrypted read after pragmas") }
+  must_db(db.close())
+  io_test_cleanup(world, dir, path)
+}
