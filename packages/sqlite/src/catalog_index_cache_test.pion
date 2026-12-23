@@ -1,4 +1,5 @@
 import "fs"
+import "sqlite_ext"
 import "sqlite_sql"
 
 fn index_cache_expect(db : Db, sql : String, expected : Int64) -> Unit {
@@ -86,4 +87,215 @@ test "index catalog cache follows peer DDL and VACUUM roots in DELETE and WAL" (
     for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
   }
   let _ = fs::remove_dir(world, dir)
+}
+
+test "prepared static index plan invalidates on DDL, TEMP shadow, VACUUM, ROLLBACK and peer DDL (DELETE + WAL)" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-static-plan-") is Ok(dir) else { panic("temp dir") }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/" + mode + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec("PRAGMA journal_mode=" + mode + "; CREATE TABLE filler(x TEXT); CREATE TABLE items(pk INTEGER PRIMARY KEY, grp TEXT NOT NULL, archived INT NOT NULL, id TEXT NOT NULL, val INT, ts INT); CREATE INDEX idx_lookup ON items(grp, archived, id); CREATE INDEX idx_range ON items(grp, ts); INSERT INTO items(grp, archived, id, val, ts) VALUES('g1',0,'i1',10,100),('g1',0,'i2',20,200),('g1',1,'i3',30,300),('g2',0,'i1',40,150);"))
+
+    // Reuse prepared point SELECT, range+ORDER BY SELECT, UPDATE, and DELETE across schema mutations.
+    let sel_pt = must_db(db.prepare("SELECT val FROM items WHERE grp = ?1 AND archived = 0 AND id = ?2"))
+    let sel_rng = must_db(db.prepare("SELECT id, val FROM items WHERE grp = ?1 AND ts >= ?2 AND ts < ?3 ORDER BY ts"))
+    let upd = must_db(db.prepare("UPDATE items SET val = ?1 WHERE grp = ?2 AND archived = 0 AND id = ?3"))
+    let del = must_db(db.prepare("DELETE FROM items WHERE grp = ?1 AND archived = 0 AND id = ?2"))
+
+    // 1. Baseline hits + NULL parameter empty short-circuit
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 10L else { panic(mode + " initial point") }
+    must_db(sel_pt.reset())
+    must_db(sel_pt.bind_null(1))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Done else { panic(mode + " null eq must return empty") }
+    must_db(sel_pt.reset())
+
+    must_db(sel_rng.bind_text(1, "g1"))
+    must_db(sel_rng.bind_int64(2, 100L))
+    must_db(sel_rng.bind_int64(3, 250L))
+    let rids : Array[String] = []
+    while must_db(sel_rng.step()) is Row { rids.push(must_db(sel_rng.column_text(0))) }
+    guard rids == ["i1", "i2"] else { panic(mode + " initial range") }
+    must_db(sel_rng.reset())
+
+    // 2. Prepared UPDATE via static index
+    must_db(upd.bind_int64(1, 15L))
+    must_db(upd.bind_text(2, "g1"))
+    must_db(upd.bind_text(3, "i1"))
+    guard must_db(upd.step()) is Done else { panic(mode + " initial upd") }
+    must_db(upd.reset())
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 15L else { panic(mode + " post-upd point") }
+    must_db(sel_pt.reset())
+
+    // 3. DROP INDEX + ROLLBACK must restore index plan; permanent DROP INDEX must fall back cleanly
+    must_db(db.exec("BEGIN; DROP INDEX idx_lookup;"))
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 15L else { panic(mode + " after drop in tx") }
+    must_db(sel_pt.reset())
+    must_db(db.exec("ROLLBACK;"))
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 15L else { panic(mode + " after rollback") }
+    must_db(sel_pt.reset())
+
+    // 4. TEMP table + TEMP index shadowing main table, then DROP TEMP restores main
+    must_db(db.exec("CREATE TEMP TABLE items(pk INTEGER PRIMARY KEY, grp TEXT NOT NULL, archived INT NOT NULL, id TEXT NOT NULL, val INT, ts INT); CREATE INDEX temp.idx_lookup ON items(grp, archived, id); INSERT INTO temp.items(grp, archived, id, val, ts) VALUES('g1',0,'i1',999,120);"))
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 999L else { panic(mode + " temp shadow") }
+    must_db(sel_pt.reset())
+    must_db(db.exec("DROP TABLE temp.items;"))
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 15L else { panic(mode + " post temp drop") }
+    must_db(sel_pt.reset())
+
+    // 5. ALTER TABLE ADD COLUMN invalidates prepared plans
+    must_db(db.exec("ALTER TABLE items ADD COLUMN extra INT DEFAULT 7;"))
+    must_db(upd.bind_int64(1, 18L))
+    must_db(upd.bind_text(2, "g1"))
+    must_db(upd.bind_text(3, "i1"))
+    guard must_db(upd.step()) is Done else { panic(mode + " post alter upd") }
+    must_db(upd.reset())
+
+    // 6. Cross-connection DROP TABLE filler + VACUUM (moves index rootpage!) + DROP/CREATE INDEX
+    let peer = must_db(Db::open(world, path))
+    let root_before = query_int(peer, "SELECT rootpage FROM sqlite_schema WHERE name='idx_lookup'")
+    must_db(peer.exec("DROP TABLE filler; VACUUM;"))
+    let root_after = query_int(peer, "SELECT rootpage FROM sqlite_schema WHERE name='idx_lookup'")
+    guard root_before != root_after else { panic(mode + " vacuum did not move rootpage") }
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 18L else { panic(mode + " post peer vacuum point") }
+    must_db(sel_pt.reset())
+
+    // 7. Prepared DELETE via static index + peer DROP+CREATE table
+    must_db(del.bind_text(1, "g1"))
+    must_db(del.bind_text(2, "i2"))
+    guard must_db(del.step()) is Done else { panic(mode + " del") }
+    must_db(del.reset())
+    guard query_int(db, "SELECT count(*) FROM items WHERE grp='g1' AND archived=0") == 1L else { panic(mode + " post del count") }
+
+    must_db(peer.exec("DROP TABLE items; CREATE TABLE items(pk INTEGER PRIMARY KEY, grp TEXT NOT NULL, archived INT NOT NULL, id TEXT NOT NULL, val INT, ts INT); CREATE INDEX idx_lookup ON items(grp, archived, id); INSERT INTO items(grp, archived, id, val, ts) VALUES('g1',0,'i1',77,50);"))
+    must_db(sel_pt.bind_text(1, "g1"))
+    must_db(sel_pt.bind_text(2, "i1"))
+    guard must_db(sel_pt.step()) is Row && must_db(sel_pt.column_int64(0)) == 77L else { panic(mode + " post peer drop+create") }
+    must_db(sel_pt.reset())
+
+    must_db(sel_pt.finalize())
+    must_db(sel_rng.finalize())
+    must_db(upd.finalize())
+    must_db(del.finalize())
+    must_db(peer.close())
+    must_db(db.close())
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+struct LimitTickFunc {
+  calls : Array[Int]
+}
+
+impl sqlite_ext::ScalarFunction for LimitTickFunc {
+  fn name(self : LimitTickFunc) -> String { let _ = self; "limit_tick" }
+  fn arity(self : LimitTickFunc) -> Int { let _ = self; 1 }
+  fn deterministic(self : LimitTickFunc) -> Bool { let _ = self; false }
+  fn call(self : LimitTickFunc, _args : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    self.calls[0] = self.calls[0] + 1
+    Ok(sqlite_sql::Value::Integer(if (self.calls[0] % 2) == 1 { 1L } else { 0L }))
+  }
+  fn call_subtype(self : LimitTickFunc, _args : Array[sqlite_ext::JsonArgument]) -> Result[sqlite_ext::JsonResult, sqlite_sql::SqlError] {
+    self.calls[0] = self.calls[0] + 1
+    Ok(sqlite_ext::JsonResult::{ value: sqlite_sql::Value::Integer(if (self.calls[0] % 2) == 1 { 1L } else { 0L }), json_subtype: false })
+  }
+}
+
+test "prepared static index plan preserves ORDER BY alias shadowing and single LIMIT evaluation (DELETE + WAL)" (world : World) {
+  pred_safety_run_file_modes(world, fn(db, mode) {
+    // 1. ORDER BY projection alias shadowing must not be bypassed by static index order_by_satisfied.
+    must_db(db.exec("CREATE TABLE t(k INT); CREATE INDEX ix ON t(k); INSERT INTO t VALUES(1),(2);"))
+    let asc_stmt = must_db(db.prepare("SELECT -k AS k FROM t WHERE k>=?1 ORDER BY k LIMIT 1"))
+    let desc_stmt = must_db(db.prepare("SELECT -k AS k FROM t WHERE k>=?1 ORDER BY k DESC LIMIT 1"))
+    for _ in 0..<2 {
+      must_db(asc_stmt.bind_int64(1, 1L))
+      guard must_db(asc_stmt.step()) is Row && must_db(asc_stmt.column_int64(0)) == -2L else {
+        panic(mode + " ORDER BY alias ASC must yield -2")
+      }
+      must_db(asc_stmt.reset())
+
+      must_db(desc_stmt.bind_int64(1, 1L))
+      guard must_db(desc_stmt.step()) is Row && must_db(desc_stmt.column_int64(0)) == -1L else {
+        panic(mode + " ORDER BY alias DESC must yield -1")
+      }
+      must_db(desc_stmt.reset())
+    }
+    must_db(asc_stmt.finalize())
+    must_db(desc_stmt.finalize())
+
+    // 2. Fallback on non-exact REAL/INT coercion must not evaluate LIMIT UDF twice,
+    //    and StaticEmpty (NULL bound) must still evaluate LIMIT and preserve errors.
+    let calls : Array[Int] = [0]
+    must_db(db.register_scalar(LimitTickFunc::{ calls }))
+    must_db(db.register_scalar(BoomFunc::{}))
+    must_db(db.exec("CREATE TABLE u(r REAL); CREATE INDEX ir ON u(r); INSERT INTO u VALUES(1.0);"))
+    let stmt = must_db(db.prepare("SELECT r FROM u WHERE r<?1 LIMIT limit_tick(1)"))
+
+    calls[0] = 0
+    must_db(stmt.bind_int64(1, 2L))
+    guard must_db(stmt.step()) is Row && must_db(stmt.column_double(0)) == 1.0 && calls[0] == 1 else {
+      panic(mode + " normal bound expected 1.0 and 1 tick")
+    }
+    must_db(stmt.reset())
+
+    calls[0] = 0
+    must_db(stmt.bind_int64(1, 9007199254740993L))
+    guard must_db(stmt.step()) is Row && must_db(stmt.column_double(0)) == 1.0 && calls[0] == 1 else {
+      panic(mode + " first large-int fallback expected 1.0 and 1 tick, got calls=" + calls[0].to_string())
+    }
+    must_db(stmt.reset())
+
+    calls[0] = 0
+    must_db(stmt.bind_null(1))
+    guard must_db(stmt.step()) is Done && calls[0] == 1 else {
+      panic(mode + " NULL bound expected Done and 1 tick, got calls=" + calls[0].to_string())
+    }
+    must_db(stmt.reset())
+
+    calls[0] = 0
+    must_db(stmt.bind_int64(1, 9007199254740993L))
+    guard must_db(stmt.step()) is Row && must_db(stmt.column_double(0)) == 1.0 && calls[0] == 1 else {
+      panic(mode + " second large-int fallback expected 1.0 and 1 tick, got calls=" + calls[0].to_string())
+    }
+    must_db(stmt.finalize())
+
+    // StaticEmpty must still evaluate LIMIT and propagate errors.
+    let boom_stmt = must_db(db.prepare("SELECT r FROM u WHERE r<?1 LIMIT boom(1)"))
+    must_db(boom_stmt.bind_null(1))
+    guard boom_stmt.step() is Err(_) else { panic(mode + " StaticEmpty must still raise LIMIT UDF error") }
+    let _ = boom_stmt.finalize()
+
+    // 3. Progress handler (n_ops=1) must interrupt on hit (1), 0-row miss (42), and StaticEmpty (NULL).
+    let int_stmt = must_db(db.prepare("SELECT k FROM t WHERE k=?1"))
+    db.set_progress_handler(1, Some(fn() { true }))
+    for probe in [Some(1L), Some(42L), None, Some(1L), Some(42L)] {
+      match probe {
+        Some(v) => must_db(int_stmt.bind_int64(1, v))
+        None => must_db(int_stmt.bind_null(1))
+      }
+      match int_stmt.step() {
+        Err(err) if err.code == SQLITE_INTERRUPT => ()
+        Ok(_) => panic(mode + " progress handler failed to interrupt static index select")
+        Err(err) => panic(mode + " expected SQLITE_INTERRUPT (9), got " + err.code.to_string() + ": " + err.message)
+      }
+      let _ = int_stmt.reset()
+    }
+    db.set_progress_handler(0, None)
+    let _ = int_stmt.finalize()
+  })
 }

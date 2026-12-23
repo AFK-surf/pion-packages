@@ -22,6 +22,212 @@ pub struct PreparedSelectCore {
   is_agg : Bool
   has_window : Bool
   bound_order_by : Array[BoundOrderByKey]
+  fast_index : Option[PreparedSelectFastIndex]
+}
+
+struct StaticIndexPlan {
+  index_name : String
+  is_primary_key : Bool
+  is_range : Bool
+  reverse : Bool
+  all_where_consumed : Bool
+  eq_exprs : Array[(Expr, Affinity)]
+  lower_expr : Option[(Expr, Affinity, Bool)]
+  upper_expr : Option[(Expr, Affinity, Bool)]
+}
+
+enum StaticIndexEval {
+  StaticEmpty
+  StaticFallback
+  StaticReady(Array[Value], Option[(Value, Bool)], Option[(Value, Bool)])
+}
+
+struct PreparedSelectFastIndex {
+  alias : String
+  has_rid : Bool
+  plan : StaticIndexPlan
+  bound_residual : Option[Expr]
+  needed_mask : Option[Array[Bool]]
+  all_bound_cols : Bool
+  proj_slots : Array[Int]
+}
+
+fn eval_static_const_or_param(expr : Expr, params : QueryParams) -> Option[Value] {
+  match strip_outer_collate(expr) {
+    NullLit => Some(Null)
+    IntLit(i) => Some(Integer(i))
+    RealLit(d) => Some(Value::from_double(d))
+    StringLit(s) => Some(Text(s))
+    BlobLit(b) => Some(Blob(b))
+    BoolLit(b) => Some(bool_to_value(b))
+    Unary(Minus, IntLit(i)) if i != -9223372036854775807L - 1L => Some(Integer(-i))
+    Unary(Minus, RealLit(d)) => Some(Value::from_double(-d))
+    Param(Anonymous(idx)) | Param(Indexed(idx)) => Some(params.get_positional(idx))
+    Param(Named(name)) => Some(params.get_named(name))
+    _ => None
+  }
+}
+
+fn is_static_const_or_param(expr : Expr) -> Bool {
+  match strip_outer_collate(expr) {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
+    Unary(Minus, IntLit(i)) => i != -9223372036854775807L - 1L
+    Unary(Minus, RealLit(_)) => true
+    _ => false
+  }
+}
+
+fn build_static_index_plan[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  ext : CatalogExtHooks,
+  order_by : Array[OrderByItem] = [],
+  has_limit : Bool = false,
+  needed_cols : Option[Array[Bool]] = None,
+) -> Option[StaticIndexPlan] {
+  guard where_clause is Some(w) else { return None }
+  if ext_is_vtab(ext, schema.name) || expr_has_subquery(w) || where_needs_match_prep(w) { return None }
+  if !schema.without_rowid {
+    if w is Binary(Eq, lhs, rhs) && (is_rowid_target_expr(schema, alias, lhs) || is_rowid_target_expr(schema, alias, rhs)) {
+      return None
+    }
+  }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(w, conjuncts)
+  if !predicate_all_pure_infallible(conjuncts, ext) { return None }
+  for conj in conjuncts {
+    match conj {
+      Binary(Or, _, _) | InList(_, _, _) | InSubquery(_, _, _) | Between(_, _, _, _) => return None
+      Binary(_, RowValue(_), _) | Binary(_, _, RowValue(_)) => return None
+      _ => ()
+    }
+  }
+  let plan_ext = CatalogExtHooks::{ ..ext, on_vm_step: None }
+  let ctx = EvalCtx::empty().with_ext(plan_ext).with_table_aliases([(alias, schema.name)])
+  guard plan_secondary_index_access(
+    catalog, schema, alias, where_clause, cols, QueryParams::empty(), ctx,
+    order_by=order_by, has_limit=has_limit, needed_for_covering=needed_cols, eqp_mode=true,
+  ) is Some(plan) else { return None }
+  if plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_) { return None }
+  if plan.eq_prefix.length() == 0 && !plan.is_range { return None }
+  if order_by.length() > 0 && !plan.order_by_satisfied { return None }
+  let mut matched_ix : Option[IndexMeta] = None
+  for ix in catalog.list_indexes(schema.name) {
+    if ascii_eq_ignore_case(ix.name, plan.index_name) {
+      matched_ix = Some(ix)
+      break
+    }
+  }
+  guard matched_ix is Some(ix) else { return None }
+  if ix.where_clause is Some(_) { return None }
+  for ic in ix.columns {
+    if !(strip_outer_collate(ic.expr) is Column(_, _)) { return None }
+  }
+  let is_partial = false
+  let partial_matched = true
+  let eq_exprs : Array[(Expr, Affinity)] = []
+  let mut lower_expr : Option[(Expr, Affinity, Bool)] = None
+  let mut upper_expr : Option[(Expr, Affinity, Bool)] = None
+  let mut ci = 0
+  while ci < ix.columns.length() {
+    let ic = ix.columns[ci]
+    let col_aff = expr_affinity(ic.expr, cols)
+    let verify_col_aff = affinity_to_verify_index_aff(col_aff)
+    guard index_order_collation(ic, cols) is Some(ix_coll) else { break }
+    let mut found_eq : Option[Expr] = None
+    for conj in conjuncts {
+      if conj is Binary(Eq, lhs, rhs) {
+        let rhs_e = if expr_matches_index_key(lhs, ic.expr, alias, cols) && is_static_const_or_param(rhs) {
+          rhs
+        } else if expr_matches_index_key(rhs, ic.expr, alias, cols) && is_static_const_or_param(lhs) {
+          lhs
+        } else { continue }
+        guard pick_comparison_collation_ctx(lhs, rhs, cols, ctx) is Ok(qcoll) else { continue }
+        let rhs_aff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, rhs_e, cols, ctx))
+        if sqlite_verify_core::index_usable(
+          verify_col_aff, ix_coll, qcoll,
+          sqlite_verify_core::IndexPredicate::IndexEq, rhs_aff, is_partial, partial_matched,
+        ) {
+          found_eq = Some(rhs_e)
+          break
+        }
+      }
+    }
+    if found_eq is Some(re) {
+      eq_exprs.push((re, col_aff))
+      ci = ci + 1
+      continue
+    }
+    for conj in conjuncts {
+      if conj is Binary(op, lhs, rhs) {
+        let (mop_opt, rhs_e) = if expr_matches_index_col(lhs, ic.expr, alias) && is_static_const_or_param(rhs) {
+          (Some(op), rhs)
+        } else if expr_matches_index_col(rhs, ic.expr, alias) && is_static_const_or_param(lhs) {
+          (flip_cmp_op(op), lhs)
+        } else { (None, rhs) }
+        if mop_opt is Some(mop) && (mop is Gt || mop is Ge || mop is Lt || mop is Le) {
+          guard pick_comparison_collation_ctx(lhs, rhs, cols, ctx) is Ok(qcoll) else { continue }
+          let rhs_aff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, rhs_e, cols, ctx))
+          if !sqlite_verify_core::index_usable(
+            verify_col_aff, ix_coll, qcoll, binop_to_index_pred(mop), rhs_aff, is_partial, partial_matched,
+          ) { continue }
+          match mop {
+            Gt => { if lower_expr is Some(_) { return None }; lower_expr = Some((rhs_e, col_aff, false)) }
+            Ge => { if lower_expr is Some(_) { return None }; lower_expr = Some((rhs_e, col_aff, true)) }
+            Lt => { if upper_expr is Some(_) { return None }; upper_expr = Some((rhs_e, col_aff, false)) }
+            Le => { if upper_expr is Some(_) { return None }; upper_expr = Some((rhs_e, col_aff, true)) }
+            _ => ()
+          }
+        }
+      }
+    }
+    break
+  }
+  if eq_exprs.length() != plan.eq_prefix.length() { return None }
+  if (lower_expr is Some(_)) != (plan.lower is Some(_)) { return None }
+  if (upper_expr is Some(_)) != (plan.upper is Some(_)) { return None }
+  Some(StaticIndexPlan::{
+    index_name: plan.index_name,
+    is_primary_key: plan.is_primary_key,
+    is_range: plan.is_range,
+    reverse: plan.reverse,
+    all_where_consumed: plan.all_where_consumed,
+    eq_exprs,
+    lower_expr,
+    upper_expr,
+  })
+}
+
+fn materialize_static_index_plan(plan : StaticIndexPlan, params : QueryParams) -> StaticIndexEval {
+  let eq_prefix : Array[Value] = Array::with_capacity(plan.eq_exprs.length())
+  for pair in plan.eq_exprs {
+    guard eval_static_const_or_param(pair.0, params) is Some(v) else { return StaticFallback }
+    if v.is_null() { return StaticEmpty }
+    guard safe_index_seek_value(v, pair.1) is Some(sv) else { return StaticFallback }
+    eq_prefix.push(sv)
+  }
+  let lower = match plan.lower_expr {
+    Some((e, aff, incl)) => {
+      guard eval_static_const_or_param(e, params) is Some(v) else { return StaticFallback }
+      if v.is_null() { return StaticEmpty }
+      guard safe_index_seek_value(v, aff) is Some(sv) else { return StaticFallback }
+      Some((sv, incl))
+    }
+    None => None
+  }
+  let upper = match plan.upper_expr {
+    Some((e, aff, incl)) => {
+      guard eval_static_const_or_param(e, params) is Some(v) else { return StaticFallback }
+      if v.is_null() { return StaticEmpty }
+      guard safe_index_seek_value(v, aff) is Some(sv) else { return StaticFallback }
+      Some((sv, incl))
+    }
+    None => None
+  }
+  StaticReady(eq_prefix, lower, upper)
 }
 
 pub struct PreparedSelectPlan {
@@ -141,6 +347,10 @@ fn build_prepared_select_core[C : ReadCatalog](
   } else {
     []
   }
+  let fast_index = build_prepared_select_fast_index(
+    catalog, stmt, schema_cols, s.proj_exprs, bound_proj_exprs, s.resolved_where_base, bound_where,
+    s.is_agg, s.has_window, ext,
+  )
   Ok(PreparedSelectCore::{
     table_aliases,
     schema_cols,
@@ -159,7 +369,163 @@ fn build_prepared_select_core[C : ReadCatalog](
     is_agg: s.is_agg,
     has_window: s.has_window,
     bound_order_by,
+    fast_index,
   })
+}
+
+fn build_prepared_select_fast_index[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  schema_cols : Array[BoundCol],
+  proj_exprs : Array[Expr],
+  bound_proj_exprs : Array[Expr],
+  resolved_where : Option[Expr],
+  bound_where : Option[Expr],
+  is_agg : Bool,
+  has_window : Bool,
+  ext : CatalogExtHooks,
+) -> Option[PreparedSelectFastIndex] {
+  if is_agg || has_window || stmt.distinct || stmt.group_by.length() > 0 || stmt.having is Some(_) || stmt.offset is Some(_) {
+    return None
+  }
+  if stmt.order_by.length() > 0 && !select_order_by_safe_for_index(stmt.order_by, stmt.columns) {
+    return None
+  }
+  guard stmt.from is Some(RefTable(None, table_name, alias_opt, NoIndexHint)) else { return None }
+  if catalog.get_view(table_name) is Some(_) { return None }
+  guard catalog.get_table(table_name) is Some(schema) else { return None }
+  let alias = match alias_opt { Some(a) => a; None => schema.name }
+  let proj = ColumnProjection::new(schema_cols)
+  for pe in proj_exprs { proj.collect_expr(pe) }
+  let proj_only_mask = if mask_has_false(proj.needed) { Some(proj.needed) } else { None }
+  let full_proj = ColumnProjection::new(schema_cols)
+  for pe in proj_exprs { full_proj.collect_expr(pe) }
+  if resolved_where is Some(rw) { full_proj.collect_expr(rw) }
+  let full_needed_mask = if mask_has_false(full_proj.needed) { Some(full_proj.needed) } else { None }
+  guard build_static_index_plan(
+    catalog, schema, alias, resolved_where, schema_cols, ext,
+    order_by=stmt.order_by, has_limit=stmt.limit is Some(_), needed_cols=full_needed_mask,
+  ) is Some(plan) else { return None }
+  let bound_residual = if plan.all_where_consumed { None } else { bound_where }
+  let needed_mask = if plan.all_where_consumed { proj_only_mask } else { full_needed_mask }
+  let proj_slots : Array[Int] = []
+  let mut all_bound_cols = true
+  for pe in bound_proj_exprs {
+    match pe {
+      BoundColumn(idx) => proj_slots.push(idx)
+      _ => { all_bound_cols = false; break }
+    }
+  }
+  Some(PreparedSelectFastIndex::{
+    alias,
+    has_rid: !schema.without_rowid,
+    plan,
+    bound_residual,
+    needed_mask,
+    all_bound_cols,
+    proj_slots,
+  })
+}
+
+fn try_execute_fast_select[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+  core : PreparedSelectCore,
+  fi : PreparedSelectFastIndex,
+) -> Result[Option[QueryResult], SqlError] {
+  if fi.plan.reverse && ext.seek_index_range_reverse is None {
+    return Ok(None)
+  }
+  let eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(core.table_aliases)
+  let eval_limit = fn() -> Result[Option[Int], SqlError] {
+    match stmt.limit {
+      Some(le) => {
+        let lv = eval_expr_ctx(catalog, le, [], EvalRow::empty(), None, params, eval_ctx)?
+        let v = parse_strict_limit_int(lv)?
+        Ok(if v < 0L { None } else if v > 2147483647L { Some(2147483647) } else { Some(v.to_int()) })
+      }
+      None => Ok(None)
+    }
+  }
+  let (eq_prefix, lower, upper) = match materialize_static_index_plan(fi.plan, params) {
+    StaticFallback => return Ok(None)
+    StaticEmpty => {
+      tick_vm_step(ext)?
+      let _ = eval_limit()?
+      return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] }))
+    }
+    StaticReady(eq, lo, hi) => (eq, lo, hi)
+  }
+  tick_vm_step(ext)?
+  let limit_opt = eval_limit()?
+  if limit_opt is Some(0) {
+    return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] }))
+  }
+  let out_rows : Array[Array[Value]] = []
+  let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+    if limit_opt is Some(max_n) && out_rows.length() >= max_n { return Ok(false) }
+    tick_vm_step(ext)?
+    let mut er_opt : Option[EvalRow] = None
+    if fi.bound_residual is Some(rw) {
+      let er = EvalRow::{ values: r.values, table_rowids: [(fi.alias, fi.has_rid, r.rowid)] }
+      if !eval_predicate(catalog, rw, core.schema_cols, er, None, params, eval_ctx)? {
+        return Ok(true)
+      }
+      er_opt = Some(er)
+    }
+    if fi.all_bound_cols {
+      tick_vm_step(ext)?
+      let proj_row : Array[Value] = Array::with_capacity(fi.proj_slots.length())
+      for slot in fi.proj_slots {
+        tick_vm_step(ext)?
+        proj_row.push(r.values[slot])
+      }
+      out_rows.push(proj_row)
+    } else {
+      tick_vm_step(ext)?
+      let er = match er_opt {
+        Some(e) => e
+        None => EvalRow::{ values: r.values, table_rowids: [(fi.alias, fi.has_rid, r.rowid)] }
+      }
+      let proj_row : Array[Value] = Array::with_capacity(core.bound_proj_exprs.length())
+      for pe in core.bound_proj_exprs {
+        match pe {
+          BoundColumn(idx) => {
+            tick_vm_step(ext)?
+            proj_row.push(r.values[idx])
+          }
+          _ => proj_row.push(eval_expr_ctx(catalog, pe, core.schema_cols, er, None, params, eval_ctx)?)
+        }
+      }
+      out_rows.push(proj_row)
+    }
+    match limit_opt {
+      Some(max_n) => Ok(out_rows.length() < max_n)
+      None => Ok(true)
+    }
+  }
+  if fi.plan.reverse {
+    match ext.seek_index_range_reverse {
+      Some(rf) => rf(fi.plan.index_name, eq_prefix, lower, upper, fi.needed_mask, visitor)?
+      None => return Ok(None)
+    }
+  } else {
+    match (ext.seek_index_covering, fi.needed_mask) {
+      (Some(cf), Some(mask)) => cf(fi.plan.index_name, eq_prefix, lower, upper, mask, visitor)?
+      _ =>
+      if fi.plan.is_range {
+        match ext.seek_index_range {
+          Some(f) => f(fi.plan.index_name, eq_prefix, lower, upper, visitor)?
+          None => default_seek_index_range(catalog, fi.plan.index_name, eq_prefix, lower, upper, visitor, eval_ctx)?
+        }
+      } else {
+        catalog.seek_index(fi.plan.index_name, eq_prefix, visitor)?
+      }
+    }
+  }
+  Ok(Some(QueryResult::{ columns: core.out_names, rows: out_rows }))
 }
 
 ///| Validates a top-level `SELECT` statement and pre-computes static column bindings
@@ -192,6 +558,11 @@ pub fn execute_select_with_plan[C : ReadCatalog](
   plan : PreparedSelectPlan,
 ) -> Result[QueryResult, SqlError] {
   if ext.read_started is Some(started) && plan.has_read_source { started() }
+  if plan.core is Some(core) && core.fast_index is Some(fi) {
+    if try_execute_fast_select(catalog, stmt, params, ext, core, fi)? is Some(res) {
+      return Ok(res)
+    }
+  }
   let ctx = EvalCtx::empty().with_ext(ext).with_prepared_plan(plan)
   let (res, _, _) = execute_select_full(catalog, stmt, params, ctx, [])?
   Ok(res)
