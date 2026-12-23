@@ -1,0 +1,366 @@
+import "fs"
+import "sqlite_ext"
+import "sqlite_sql"
+
+struct CteProbeFn {
+  name : String
+  calls : Array[Int]
+  fails : Bool
+}
+
+impl sqlite_ext::ScalarFunction for CteProbeFn {
+  fn name(self : CteProbeFn) -> String { self.name }
+  fn arity(self : CteProbeFn) -> Int { let _ = self; 1 }
+  fn deterministic(self : CteProbeFn) -> Bool { self.fails }
+  fn call(
+    self : CteProbeFn,
+    _args : Array[sqlite_sql::Value],
+  ) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    self.calls[0] = self.calls[0] + 1
+    if self.fails { return Err(sqlite_sql::SqlError::Runtime("boom")) }
+    Ok(sqlite_sql::Value::Integer(self.calls[0].to_int64()))
+  }
+  fn call_subtype(
+    self : CteProbeFn,
+    args : Array[sqlite_ext::JsonArgument],
+  ) -> Result[sqlite_ext::JsonResult, sqlite_sql::SqlError] {
+    let values : Array[sqlite_sql::Value] = []
+    for arg in args { values.push(arg.value) }
+    Ok(sqlite_ext::JsonResult::{ value: self.call(values)?, json_subtype: false })
+  }
+}
+
+fn cte_eqp_details(db : Db, sql : String) -> Array[String] {
+  let st = must_db(db.prepare("EXPLAIN QUERY PLAN " + sql))
+  let out : Array[String] = []
+  while must_db(st.step()) is Row {
+    out.push(must_db(st.column_text(3)))
+  }
+  must_db(st.finalize())
+  out
+}
+
+fn verify_cte_inline_and_rec_eqp(world : World, journal_mode : String) -> Unit {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-cte-inline-" + journal_mode + "-") is Ok(dir) else {
+    panic("temp dir")
+  }
+  let path = dir + "/test.db"
+  for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  let db = must_db(Db::open(world, path))
+  must_db(db.exec("PRAGMA journal_mode = " + journal_mode))
+
+  let tick_calls = [0]
+  let boom_calls = [0]
+  must_db(db.register_scalar(CteProbeFn::{ name: "tick", calls: tick_calls, fails: false }))
+  must_db(db.register_scalar(CteProbeFn::{ name: "boom", calls: boom_calls, fails: true }))
+
+  must_db(db.exec_all(
+    "CREATE TABLE item (" +
+    "  scope TEXT NOT NULL, id TEXT NOT NULL, archived INTEGER NOT NULL, ord REAL NOT NULL," +
+    "  grp INTEGER, payload TEXT NOT NULL," +
+    "  PRIMARY KEY (scope, archived, id)" +
+    ");" +
+    "CREATE INDEX item_grp ON item (scope, grp, archived, ord, id) WHERE grp IS NOT NULL;" +
+    "CREATE TABLE grp_meta (scope TEXT NOT NULL, grp INTEGER NOT NULL, title TEXT, PRIMARY KEY (scope, grp));" +
+    "CREATE TABLE node (address TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (address, kind));" +
+    "CREATE TABLE node_part (address TEXT PRIMARY KEY, body TEXT);" +
+    "CREATE TABLE moved (origin TEXT NOT NULL, sess TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY (origin, sess));" +
+    "CREATE TABLE empty_t (id INT);" +
+    "INSERT INTO grp_meta VALUES ('s1', 7, 'Alpha');" +
+    "INSERT INTO item VALUES ('s1', 'i2', 0, 2.0, 7, 'second'), ('s1', 'i1', 0, 1.0, 7, 'first'), ('s1', 'i0', 1, 0.5, 7, 'arch');" +
+    "INSERT INTO node_part VALUES ('a1', 'raw-body'), ('a2', NULL);" +
+    "INSERT INTO node VALUES ('a1', 'overview', 'ov-1'), ('a1', 'other', 'x'), ('a2', 'overview', 'ov-2');" +
+    "INSERT INTO moved VALUES ('n1', 'k1', 'n2'), ('n2', 'k1', 'n3'), ('n3', 'k1', 'n1'), ('n1', 'k2', 'n4');",
+  ))
+
+  // 1A: single-ref non-recursive CTE in scalar subquery (no MATERIALIZE listed)
+  let sql_1a =
+  "WITH listed AS (" +
+  "  SELECT id FROM item INDEXED BY item_grp " +
+  "  WHERE scope = ?1 AND archived = 0 AND grp = ?2 " +
+  "  ORDER BY ord, id LIMIT 1" +
+  ") " +
+  "SELECT t.title, c.payload " +
+  "FROM (SELECT 1) AS seed " +
+  "LEFT JOIN grp_meta t ON t.scope = ?1 AND t.grp = ?2 " +
+  "LEFT JOIN item c ON c.scope = ?1 AND c.archived = 0 AND c.id = (SELECT id FROM listed)"
+  let eqp_1a = cte_eqp_details(db, sql_1a)
+  let joined_1a = eqp_1a.join(" | ")
+  guard !joined_1a.contains("MATERIALIZE listed") && !joined_1a.contains("SUBQUERY 0") &&
+  joined_1a.contains("CO-ROUTINE listed") &&
+  joined_1a.contains("SEARCH item USING COVERING INDEX item_grp") &&
+  joined_1a.contains("SEARCH c USING INDEX sqlite_autoindex_item_1") else {
+    panic(journal_mode + " 1A EQP mismatch: " + joined_1a)
+  }
+  let st_1a = must_db(db.prepare(sql_1a))
+  must_db(st_1a.bind_text(1, "s1"))
+  must_db(st_1a.bind_int64(2, 7L))
+  guard must_db(st_1a.step()) is Row else { panic(journal_mode + " 1A expected row") }
+  guard must_db(st_1a.column_text(0)) == "Alpha" && must_db(st_1a.column_text(1)) == "first" else {
+    panic(journal_mode + " 1A result mismatch")
+  }
+  guard must_db(st_1a.step()) is Done else { panic(journal_mode + " 1A expected 1 row") }
+  must_db(st_1a.finalize())
+
+  // 1B: single-ref non-recursive CTE in main FROM flattens directly to SEARCH p + SEARCH s
+  let sql_1b =
+  "WITH profile AS (" +
+  "  SELECT p.body AS raw, s.payload AS ov " +
+  "  FROM node_part p " +
+  "  JOIN node s ON s.address = p.address AND s.kind = 'overview' " +
+  "  WHERE p.address = ?1" +
+  ") " +
+  "SELECT json_object('raw', raw, 'ov', ov) FROM profile WHERE raw IS NOT NULL"
+  let eqp_1b = cte_eqp_details(db, sql_1b)
+  let joined_1b = eqp_1b.join(" | ")
+  guard !joined_1b.contains("MATERIALIZE") && !joined_1b.contains("SCAN profile") &&
+  !joined_1b.contains("CO-ROUTINE") &&
+  eqp_1b == [
+    "SEARCH p USING INDEX sqlite_autoindex_node_part_1 (address=?)",
+    "SEARCH s USING INDEX sqlite_autoindex_node_1 (address=? AND kind=?)",
+  ] else {
+    panic(journal_mode + " 1B EQP mismatch: " + joined_1b)
+  }
+  let st_1b = must_db(db.prepare(sql_1b))
+  must_db(st_1b.bind_text(1, "a1"))
+  guard must_db(st_1b.step()) is Row else { panic(journal_mode + " 1B expected row") }
+  guard must_db(st_1b.column_text(0)) == "{\"raw\":\"raw-body\",\"ov\":\"ov-1\"}" else {
+    panic(journal_mode + " 1B value mismatch")
+  }
+  must_db(st_1b.reset())
+  must_db(st_1b.bind_text(1, "a2"))
+  guard must_db(st_1b.step()) is Done else { panic(journal_mode + " 1B NULL raw must filter out") }
+  must_db(st_1b.finalize())
+
+  // 1B with column alias list WITH profile(a, b) AS (...)
+  let sql_1b_cols =
+  "WITH profile(a, b) AS (" +
+  "  SELECT p.body, s.payload " +
+  "  FROM node_part p " +
+  "  JOIN node s ON s.address = p.address AND s.kind = 'overview' " +
+  "  WHERE p.address = ?1" +
+  ") " +
+  "SELECT a, b FROM profile WHERE a IS NOT NULL"
+  let eqp_1b_cols = cte_eqp_details(db, sql_1b_cols)
+  guard eqp_1b_cols == [
+    "SEARCH p USING INDEX sqlite_autoindex_node_part_1 (address=?)",
+    "SEARCH s USING INDEX sqlite_autoindex_node_1 (address=? AND kind=?)",
+  ] else {
+    panic(journal_mode + " 1B col-alias EQP mismatch: " + eqp_1b_cols.join(" | "))
+  }
+  let st_cols = must_db(db.prepare(sql_1b_cols))
+  must_db(st_cols.bind_text(1, "a1"))
+  guard must_db(st_cols.step()) is Row else { panic(journal_mode + " 1B col-alias row") }
+  guard must_db(st_cols.column_name(0)) == "a" && must_db(st_cols.column_name(1)) == "b" &&
+  must_db(st_cols.column_text(0)) == "raw-body" && must_db(st_cols.column_text(1)) == "ov-1" else {
+    panic(journal_mode + " 1B col-alias names/values mismatch")
+  }
+  must_db(st_cols.finalize())
+
+  // Scenario 2: recursive CTE UNION EQP matches SQLite 3.55.0 (no UNION USING TEMP B-TREE) + cycle termination
+  let sql_2 =
+  "WITH RECURSIVE opened_path(origin, sess, target) AS (" +
+  "  SELECT origin, sess, target FROM moved WHERE origin = ?1 " +
+  "  UNION " +
+  "  SELECT p.origin, p.sess, m.target " +
+  "  FROM opened_path p " +
+  "  JOIN moved m ON m.origin = p.target AND m.sess = p.sess" +
+  ") " +
+  "SELECT DISTINCT target FROM opened_path WHERE origin <> target"
+  let eqp_2 = cte_eqp_details(db, sql_2)
+  let joined_2 = eqp_2.join(" | ")
+  guard !joined_2.contains("UNION USING TEMP B-TREE") && !joined_2.contains("COMPOUND QUERY") &&
+  eqp_2 == [
+    "CO-ROUTINE opened_path",
+    "SETUP",
+    "SEARCH moved USING INDEX sqlite_autoindex_moved_1 (origin=?)",
+    "RECURSIVE STEP",
+    "SCAN p",
+    "SEARCH m USING INDEX sqlite_autoindex_moved_1 (origin=? AND sess=?)",
+    "SCAN opened_path",
+    "USE TEMP B-TREE FOR DISTINCT",
+  ] else {
+    panic(journal_mode + " Scenario 2 EQP mismatch: " + joined_2)
+  }
+  let st_2 = must_db(db.prepare(sql_2 + " ORDER BY target"))
+  must_db(st_2.bind_text(1, "n1"))
+  let got_2 : Array[String] = []
+  while must_db(st_2.step()) is Row { got_2.push(must_db(st_2.column_text(0))) }
+  must_db(st_2.finalize())
+  guard got_2 == ["n2", "n3", "n4"] else {
+    panic(journal_mode + " Scenario 2 cycle result mismatch: " + got_2.join(","))
+  }
+
+  // Multi-ref recursive CTE uses MATERIALIZE + SETUP + RECURSIVE STEP (no UNION USING TEMP B-TREE)
+  let sql_2_multi =
+  "WITH RECURSIVE opened_path(origin, sess, target) AS (" +
+  "  SELECT origin, sess, target FROM moved WHERE origin = ?1 " +
+  "  UNION " +
+  "  SELECT p.origin, p.sess, m.target FROM opened_path p JOIN moved m ON m.origin = p.target AND m.sess = p.sess" +
+  ") " +
+  "SELECT a.target, b.target FROM opened_path a JOIN opened_path b ON a.target = b.target"
+  let eqp_2m = cte_eqp_details(db, sql_2_multi)
+  let joined_2m = eqp_2m.join(" | ")
+  guard eqp_2m.length() >= 6 && eqp_2m[0] == "MATERIALIZE opened_path" && eqp_2m[1] == "SETUP" &&
+  eqp_2m[3] == "RECURSIVE STEP" && !joined_2m.contains("UNION USING TEMP B-TREE") else {
+    panic(journal_mode + " multi-ref rec EQP mismatch: " + joined_2m)
+  }
+
+  // AS MATERIALIZED must still materialize
+  let sql_mat =
+  "WITH profile AS MATERIALIZED (" +
+  "  SELECT p.body AS raw, s.payload AS ov FROM node_part p " +
+  "  JOIN node s ON s.address = p.address AND s.kind = 'overview' WHERE p.address = ?1" +
+  ") SELECT raw, ov FROM profile WHERE raw IS NOT NULL"
+  let eqp_mat = cte_eqp_details(db, sql_mat)
+  let joined_mat = eqp_mat.join(" | ")
+  guard joined_mat.contains("MATERIALIZE profile") && joined_mat.contains("SCAN profile") else {
+    panic(journal_mode + " AS MATERIALIZED must not inline: " + joined_mat)
+  }
+
+  // Multi-ref CTE (>= 2 refs) must remain materialized and evaluate tick() exactly once
+  tick_calls[0] = 0
+  let sql_multi = "WITH c AS (SELECT tick(1) AS x) SELECT a.x, b.x FROM c a JOIN c b"
+  let eqp_multi = cte_eqp_details(db, sql_multi)
+  guard eqp_multi.join(" | ").contains("MATERIALIZE c") else {
+    panic(journal_mode + " multi-ref CTE must materialize: " + eqp_multi.join(" | "))
+  }
+  let st_m = must_db(db.prepare(sql_multi))
+  guard must_db(st_m.step()) is Row && must_db(st_m.column_int64(0)) == 1L &&
+  must_db(st_m.column_int64(1)) == 1L && tick_calls[0] == 1 else {
+    panic(journal_mode + " multi-ref CTE tick evaluated more than once: calls=" + tick_calls[0].to_string())
+  }
+  must_db(st_m.finalize())
+
+  // 0-row outer + boom() / tick() in scalar subquery referencing single-ref CTE
+  boom_calls[0] = 0
+  let st_b = must_db(db.prepare("WITH a AS (SELECT boom(1) AS x) SELECT (SELECT x FROM a) FROM empty_t"))
+  guard must_db(st_b.step()) is Done && boom_calls[0] == 0 else {
+    panic(journal_mode + " 0-row outer + boom() must not evaluate")
+  }
+  must_db(st_b.finalize())
+
+  tick_calls[0] = 0
+  let st_t = must_db(db.prepare("WITH a AS (SELECT tick(1) AS x) SELECT (SELECT x FROM a) FROM empty_t"))
+  guard must_db(st_t.step()) is Done && tick_calls[0] == 0 else {
+    panic(journal_mode + " 0-row outer + tick() must not evaluate")
+  }
+  must_db(st_t.finalize())
+
+  // Subtype stripping across single-ref CTE matches SQLite 3.55.0
+  let st_sub = must_db(db.prepare("WITH c AS (SELECT json('[1]') AS v FROM node_part WHERE address = 'a1') SELECT subtype(v), json_array(v) FROM c"))
+  guard must_db(st_sub.step()) is Row && must_db(st_sub.column_int64(0)) == 0L &&
+  must_db(st_sub.column_text(1)) == "[\"[1]\"]" else {
+    panic(journal_mode + " CTE subtype stripping mismatch")
+  }
+  must_db(st_sub.finalize())
+
+  // Nested WITH shadowing must not capture table reference of outer single-ref CTE
+  let st_cap = must_db(db.prepare(
+    "WITH a AS (SELECT body FROM node_part WHERE address = 'a1') " +
+    "SELECT body FROM (WITH node_part AS (SELECT 'shadow' AS body) SELECT body FROM a)",
+  ))
+  guard must_db(st_cap.step()) is Row && must_db(st_cap.column_text(0)) == "raw-body" else {
+    panic(journal_mode + " nested WITH variable capture regression")
+  }
+  must_db(st_cap.finalize())
+
+  // R2 regressions: IntLit in GROUP BY/ORDER BY, ORDER BY alias priority & capture, CTE column alias inner refs, EQP subquery numbering
+  must_db(db.exec_all("CREATE TABLE r2_t (a INT, b INT); INSERT INTO r2_t VALUES (1, 10), (2, 20), (3, 30);"))
+
+  // R2-1 [P0]: projected IntLit(99 / 0 / 2) in GROUP BY / ORDER BY must not be treated as 1-based ordinal
+  for lit in ["99", "0", "2"] {
+    let st_g = must_db(db.prepare("WITH c AS (SELECT " + lit + " AS x, a, b FROM r2_t) SELECT sum(b) FROM c GROUP BY x"))
+    guard must_db(st_g.step()) is Row && must_db(st_g.column_int64(0)) == 60L && must_db(st_g.step()) is Done else {
+      panic(journal_mode + " R2-1 GROUP BY IntLit(" + lit + ") mismatch")
+    }
+    must_db(st_g.finalize())
+  }
+  let st_o = must_db(db.prepare("WITH c AS (SELECT 2 AS x, a, b FROM r2_t) SELECT a, b FROM c ORDER BY x, a DESC, b DESC"))
+  let got_o : Array[Int64] = []
+  while must_db(st_o.step()) is Row { got_o.push(must_db(st_o.column_int64(0))) }
+  must_db(st_o.finalize())
+  guard got_o == [3L, 2L, 1L] else { panic(journal_mode + " R2-1 ORDER BY IntLit(2) mismatch") }
+
+  // R2-2 [P1]: ORDER BY outer alias priority (-y AS x ... ORDER BY x) and reverse-capture hygiene (b AS a, -a AS b ORDER BY a)
+  let st_sh = must_db(db.prepare("WITH c AS (SELECT a AS x, b AS y FROM r2_t) SELECT -y AS x, x AS orig_x FROM c ORDER BY x"))
+  let got_sh : Array[Int64] = []
+  while must_db(st_sh.step()) is Row { got_sh.push(must_db(st_sh.column_int64(0))) }
+  must_db(st_sh.finalize())
+  guard got_sh == [-30L, -20L, -10L] else { panic(journal_mode + " R2-2 outer alias priority mismatch") }
+
+  let st_rc = must_db(db.prepare("WITH c AS (SELECT b AS a FROM r2_t) SELECT -a AS b, a FROM c ORDER BY a ASC"))
+  let got_rc : Array[Int64] = []
+  while must_db(st_rc.step()) is Row { got_rc.push(must_db(st_rc.column_int64(1))) }
+  must_db(st_rc.finalize())
+  guard got_rc == [10L, 20L, 30L] else { panic(journal_mode + " R2-2 reverse capture hygiene mismatch") }
+
+  // R3: single-layer COLLATE in ORDER BY (IntLit 99/2 + outer alias priority)
+  for lit in ["99", "2"] {
+    let st_oc = must_db(db.prepare("WITH c AS (SELECT " + lit + " AS x, a, b FROM r2_t) SELECT a, b FROM c ORDER BY x COLLATE NOCASE, a DESC, b DESC"))
+    let got_oc : Array[Int64] = []
+    while must_db(st_oc.step()) is Row { got_oc.push(must_db(st_oc.column_int64(0))) }
+    must_db(st_oc.finalize())
+    guard got_oc == [3L, 2L, 1L] else { panic(journal_mode + " R3 ORDER BY IntLit(" + lit + ") COLLATE NOCASE mismatch") }
+  }
+  must_db(db.exec_all("CREATE TABLE r3_t (a TEXT, b TEXT); INSERT INTO r3_t VALUES ('z', 'b'), ('a', 'A'), ('m', 'c');"))
+  let st_sc = must_db(db.prepare("WITH c AS (SELECT a AS x, b AS y FROM r3_t) SELECT y AS x, x AS orig_x FROM c ORDER BY x COLLATE NOCASE ASC"))
+  let got_sc : Array[String] = []
+  while must_db(st_sc.step()) is Row { got_sc.push(must_db(st_sc.column_text(0))) }
+  must_db(st_sc.finalize())
+  guard got_sc == ["A", "b", "c"] else { panic(journal_mode + " R3 ORDER BY alias COLLATE NOCASE mismatch: " + got_sc.join(",")) }
+
+  // R2-3 [P1]: apply_cte_column_aliases preserves inner WHERE / GROUP BY / HAVING alias refs
+  let st_gh = must_db(db.prepare(
+    "WITH c(col1, col2) AS (SELECT a AS g, sum(b) AS s FROM r2_t GROUP BY g HAVING s > 15) SELECT col1, col2 FROM c ORDER BY col1",
+  ))
+  let got_gh : Array[String] = []
+  while must_db(st_gh.step()) is Row {
+    got_gh.push(must_db(st_gh.column_int64(0)).to_string() + ":" + must_db(st_gh.column_int64(1)).to_string())
+  }
+  must_db(st_gh.finalize())
+  guard got_gh == ["2:20", "3:30"] else { panic(journal_mode + " R2-3 GROUP BY/HAVING alias mismatch: " + got_gh.join(",")) }
+
+  let st_wh = must_db(db.prepare(
+    "WITH c(u, v) AS (SELECT a + 1 AS k, b AS m FROM r2_t WHERE k >= 2) SELECT u, v FROM c ORDER BY u, v",
+  ))
+  let got_wh : Array[String] = []
+  while must_db(st_wh.step()) is Row {
+    got_wh.push(must_db(st_wh.column_int64(0)).to_string() + ":" + must_db(st_wh.column_int64(1)).to_string())
+  }
+  must_db(st_wh.finalize())
+  guard got_wh == ["2:10", "3:20", "4:30"] else { panic(journal_mode + " R2-3 WHERE alias mismatch: " + got_wh.join(",")) }
+
+  // R2-4 [P1]: EQP single-pass CTE inlining preserves positive physical_equal subquery numbering (no SCALAR SUBQUERY 0, both emitted)
+  let eqp_r2_4 = cte_eqp_details(db, "WITH c AS (SELECT a FROM r2_t WHERE a = 1) SELECT (SELECT a FROM c LIMIT 1), (SELECT max(b) FROM r2_t)")
+  let joined_r2_4 = eqp_r2_4.join(" | ")
+  let mut scalar_sub_cnt = 0
+  for row in eqp_r2_4 {
+    if row.starts_with("SCALAR SUBQUERY ") { scalar_sub_cnt = scalar_sub_cnt + 1 }
+  }
+  guard !joined_r2_4.contains("SCALAR SUBQUERY 0") && scalar_sub_cnt == 2 else {
+    panic(journal_mode + " R2-4 EQP subquery numbering mismatch: " + joined_r2_4)
+  }
+
+  // n_ops=1 progress handler interrupts cleanly on flattened 1B and recursive Scenario 2
+  for q in [sql_1b, sql_2] {
+    let ist = must_db(db.prepare(q))
+    must_db(ist.bind_text(1, if q == sql_1b { "a1" } else { "n1" }))
+    let mut hits = 0
+    db.set_progress_handler(1, Some(fn() { hits = hits + 1; hits >= 1 }))
+    guard ist.step() is Err(err) && err.code == SQLITE_INTERRUPT else {
+      panic(journal_mode + " expected SQLITE_INTERRUPT with n_ops=1")
+    }
+    db.set_progress_handler(0, None)
+    let _ = ist.finalize()
+  }
+
+  must_db(db.close())
+  for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "single-ref CTE inlining and recursive CTE UNION EQP match SQLite 3.55.0 (DELETE + WAL)" (world : World) {
+  verify_cte_inline_and_rec_eqp(world, "DELETE")
+  verify_cte_inline_and_rec_eqp(world, "WAL")
+}
