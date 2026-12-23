@@ -1,0 +1,163 @@
+///| Regression tests for versioned prepared SELECT validation/prebind caching
+///| and multi-table JOIN / USING / correlated subquery / ORDER BY prebinding.
+
+fn collect_stmt_rows(stmt : Stmt) -> Array[Array[String]] {
+  let out : Array[Array[String]] = []
+  while true {
+    match must_db(stmt.step()) {
+      Row => {
+        let ncols = must_db(stmt.column_count())
+        let r : Array[String] = []
+        for i in 0..<ncols {
+          r.push(must_db(stmt.column_text(i)))
+        }
+        out.push(r)
+      }
+      Done => break
+    }
+  }
+  must_db(stmt.reset())
+  out
+}
+
+fn rows_to_csv(rows : Array[Array[String]]) -> String {
+  let sb = StringBuilder::new()
+  for ri, r in rows {
+    if ri > 0 { sb.write_string(";") }
+    for ci, v in r {
+      if ci > 0 { sb.write_string(",") }
+      sb.write_string(v)
+    }
+  }
+  sb.to_string()
+}
+
+test "prepared SELECT cache invalidates on ALTER TABLE ADD COLUMN, DROP+CREATE, TEMP shadow, and VIEW change" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(id INTEGER PRIMARY KEY, a INT, b TEXT);
+    #|INSERT INTO items VALUES (1, 10, 'alpha'), (2, 20, 'beta'), (3, 30, 'gamma');
+  ))
+
+  // 1. Repeated execution hits cache and reflects live bind parameters.
+  let s_expr = must_db(db.prepare("SELECT id, a * 2 + ?1, b FROM items WHERE a >= ?2 ORDER BY id DESC"))
+  must_db(s_expr.bind_int64(1, 5L))
+  must_db(s_expr.bind_int64(2, 20L))
+  guard rows_to_csv(collect_stmt_rows(s_expr)) == "3,65,gamma;2,45,beta" else {
+    panic("initial prepared SELECT mismatch")
+  }
+  must_db(s_expr.bind_int64(1, 1L))
+  must_db(s_expr.bind_int64(2, 10L))
+  guard rows_to_csv(collect_stmt_rows(s_expr)) == "3,61,gamma;2,41,beta;1,21,alpha" else {
+    panic("re-bound prepared SELECT mismatch")
+  }
+
+  // 2. ALTER TABLE ADD COLUMN invalidates SELECT * cached plan and column names.
+  let s_star = must_db(db.prepare("SELECT * FROM items WHERE id = ?1"))
+  must_db(s_star.bind_int64(1, 2L))
+  guard must_db(s_star.column_count()) == 3 else { panic("expected 3 cols before ALTER") }
+  guard rows_to_csv(collect_stmt_rows(s_star)) == "2,20,beta" else { panic("before ALTER mismatch") }
+
+  must_db(db.exec("ALTER TABLE items ADD COLUMN c INT DEFAULT 99"))
+  must_db(s_star.bind_int64(1, 2L))
+  guard rows_to_csv(collect_stmt_rows(s_star)) == "2,20,beta,99" else { panic("after ALTER mismatch") }
+  guard must_db(s_star.column_count()) == 4 && must_db(s_star.column_name(3)) == "c" else {
+    panic("expected 4 cols with c after ALTER")
+  }
+
+  // 3. DROP + CREATE TABLE with reordered/renamed columns invalidates cached slots.
+  let s_col = must_db(db.prepare("SELECT b, a FROM items WHERE a > ?1 ORDER BY a ASC"))
+  must_db(s_col.bind_int64(1, 15L))
+  guard rows_to_csv(collect_stmt_rows(s_col)) == "beta,20;gamma,30" else { panic("before DROP+CREATE mismatch") }
+
+  must_db(db.exec("DROP TABLE items"))
+  // Stepping while table is missing must fail rather than using stale cached plan.
+  guard s_col.step() is Err(_) else { panic("expected error after DROP TABLE") }
+  let _ = s_col.reset()
+
+  must_db(db.exec_all(
+    #|CREATE TABLE items(extra TEXT, b TEXT, a INT);
+    #|INSERT INTO items VALUES ('x', 'new1', 50), ('y', 'new2', 40);
+  ))
+  must_db(s_col.bind_int64(1, 30L))
+  guard rows_to_csv(collect_stmt_rows(s_col)) == "new2,40;new1,50" else {
+    panic("after DROP+CREATE reordered columns mismatch")
+  }
+
+  // 4. CREATE TEMP TABLE shadowing main table invalidates cache, DROP TEMP restores main.
+  must_db(db.exec_all(
+    #|CREATE TEMP TABLE items(a INT, b TEXT);
+    #|INSERT INTO temp.items VALUES (100, 'shadow');
+  ))
+  must_db(s_col.bind_int64(1, 30L))
+  guard rows_to_csv(collect_stmt_rows(s_col)) == "shadow,100" else {
+    panic("TEMP TABLE shadow mismatch")
+  }
+  must_db(db.exec("DROP TABLE temp.items"))
+  must_db(s_col.bind_int64(1, 30L))
+  guard rows_to_csv(collect_stmt_rows(s_col)) == "new2,40;new1,50" else {
+    panic("after DROP TEMP TABLE mismatch")
+  }
+
+  // 5. CREATE/DROP VIEW change invalidates prepared SELECT on view.
+  must_db(db.exec("CREATE VIEW v_items AS SELECT b AS label, a AS score FROM items"))
+  let s_view = must_db(db.prepare("SELECT label, score FROM v_items ORDER BY score ASC"))
+  guard rows_to_csv(collect_stmt_rows(s_view)) == "new2,40;new1,50" else { panic("initial view mismatch") }
+  must_db(db.exec("DROP VIEW v_items"))
+  must_db(db.exec("CREATE VIEW v_items AS SELECT extra AS label, a * 10 AS score FROM items"))
+  guard rows_to_csv(collect_stmt_rows(s_view)) == "y,400;x,500" else { panic("recreated view mismatch") }
+
+  must_db(s_view.finalize())
+  must_db(s_col.finalize())
+  must_db(s_star.finalize())
+  must_db(s_expr.finalize())
+  must_db(db.close())
+}
+
+test "prepared SELECT prebinding preserves JOIN, USING, correlated subquery, rowid alias, and ORDER BY" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE users(id INT, name TEXT, score INT);
+    #|CREATE TABLE orders(id INT, amount INT, tag TEXT);
+    #|INSERT INTO users VALUES (1, 'alice', 10), (2, 'bob', 25), (3, 'carol', 15);
+    #|INSERT INTO orders VALUES (1, 100, 'x'), (1, 50, 'y'), (2, 200, 'z');
+  ))
+
+  // Multi-table JOIN USING + ORDER BY expression + parameter
+  let s_using = must_db(db.prepare(
+    "SELECT id, name, amount + score AS total FROM users JOIN orders USING (id) WHERE amount >= ?1 ORDER BY total DESC, tag ASC",
+  ))
+  must_db(s_using.bind_int64(1, 50L))
+  guard rows_to_csv(collect_stmt_rows(s_using)) == "2,bob,225;1,alice,110;1,alice,60" else {
+    panic("JOIN USING prepared SELECT mismatch")
+  }
+  must_db(s_using.bind_int64(1, 100L))
+  guard rows_to_csv(collect_stmt_rows(s_using)) == "2,bob,225;1,alice,110" else {
+    panic("JOIN USING re-exec mismatch")
+  }
+
+  // Correlated subquery referencing outer column + rowid alias
+  let s_corr = must_db(db.prepare(
+    "SELECT u.rowid, u.name, (SELECT COALESCE(SUM(o.amount), 0) FROM orders o WHERE o.id = u.id AND o.amount >= ?1) AS s FROM users u ORDER BY u.rowid ASC",
+  ))
+  must_db(s_corr.bind_int64(1, 60L))
+  guard rows_to_csv(collect_stmt_rows(s_corr)) == "1,alice,100;2,bob,200;3,carol,0" else {
+    panic("correlated subquery prepared SELECT mismatch")
+  }
+  must_db(s_corr.bind_int64(1, 150L))
+  guard rows_to_csv(collect_stmt_rows(s_corr)) == "1,alice,0;2,bob,200;3,carol,0" else {
+    panic("correlated subquery re-exec mismatch")
+  }
+
+  // Streaming aggregate with bound expression and WHERE
+  let s_agg = must_db(db.prepare("SELECT COUNT(*), SUM(amount + id), MAX(amount) FROM orders WHERE amount >= ?1"))
+  must_db(s_agg.bind_int64(1, 100L))
+  guard rows_to_csv(collect_stmt_rows(s_agg)) == "2,303,200" else {
+    panic("streaming agg prepared SELECT mismatch")
+  }
+
+  must_db(s_agg.finalize())
+  must_db(s_corr.finalize())
+  must_db(s_using.finalize())
+  must_db(db.close())
+}
