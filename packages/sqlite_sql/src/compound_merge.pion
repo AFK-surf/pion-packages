@@ -5,6 +5,7 @@
 struct CompoundMergePlan {
   branches : Array[SelectStmt]
   branch_order_bys : Array[Array[OrderByItem]]
+  branch_limits : Array[Option[Expr]]
   ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])]
   first_cols : Array[String]
   first_meta : Array[(Affinity, sqlite_verify_core::Collation)]
@@ -237,15 +238,22 @@ fn plan_compound_merge_union_all[C : ReadCatalog](
       }
     }
   }
-  let branch_names : Array[Array[String]] = []
+  let orig_branch_names : Array[Array[String]] = []
+  let orig_branch_exprs : Array[Array[Expr]] = []
   let branch_exprs : Array[Array[Expr]] = []
   let branch_schemas : Array[(TableSchema, String, IndexHint, Array[BoundCol])] = []
+  let branch_limits : Array[Option[Expr]] = []
+  let branch_inner_obs : Array[Option[(Array[OrderByItem], Array[String], Array[Expr], Array[(String, Expr)])]] = []
   let mut ncols = -1
   let mut first_cols : Array[String] = []
   let first_meta : Array[(Affinity, sqlite_verify_core::Collation)] = []
   let mut bi = 0
   while bi < branches.length() {
-    let b = branches[bi]
+    guard unwrap_simple_merge_branch(catalog, branches[bi], outer_meta, ctx.ctes, visited_views, ctx.ext)
+    is Some((b, orig_sel, inner_ob_check, b_lim)) else { return Ok(None) }
+    branches[bi] = b
+    branch_limits.push(b_lim)
+    branch_inner_obs.push(inner_ob_check)
     let (table_name, alias_opt, hint) = match b.from {
       Some(RefTable(_, tn, al, h)) => (tn, al, h)
       _ => return Ok(None)
@@ -284,7 +292,16 @@ fn plan_compound_merge_union_all[C : ReadCatalog](
     } else if bnames.length() != ncols {
       return Ok(None)
     }
-    branch_names.push(bnames)
+    match orig_sel {
+      Some((obn, obe)) => {
+        orig_branch_names.push(obn)
+        orig_branch_exprs.push(obe)
+      }
+      None => {
+        orig_branch_names.push(bnames)
+        orig_branch_exprs.push(bexprs)
+      }
+    }
     branch_exprs.push(bexprs)
     branch_schemas.push((schema, alias, hint, b_schema_cols))
     bi = bi + 1
@@ -292,7 +309,7 @@ fn plan_compound_merge_union_all[C : ReadCatalog](
   let ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])] = []
   let mut obi = 0
   while obi < stmt.order_by.length() {
-    match resolve_compound_order_term(stmt.order_by[obi].expr, branch_names, branch_exprs, obi + 1) {
+    match resolve_compound_order_term(stmt.order_by[obi].expr, orig_branch_names, orig_branch_exprs, obi + 1) {
       Ok(pair) => ob_indices.push(pair)
       Err(_) => return Ok(None)
     }
@@ -306,6 +323,11 @@ fn plan_compound_merge_union_all[C : ReadCatalog](
       Some(items) => items
       None => return Ok(None)
     }
+    if branch_inner_obs[bi] is Some((inner_ob, sub_names, sub_exprs, sub_aliases)) {
+      if !inner_order_by_matches_branch(catalog, inner_ob, b_ob, b_schema_cols, sub_names, sub_exprs, sub_aliases, ctx) {
+        return Ok(None)
+      }
+    }
     if !branch_plan_satisfies_order(
       catalog,
       branches[bi],
@@ -314,7 +336,7 @@ fn plan_compound_merge_union_all[C : ReadCatalog](
       hint,
       b_schema_cols,
       b_ob,
-      has_limit,
+      has_limit || branch_limits[bi] is Some(_),
       outer_aliases,
       params,
       ctx,
@@ -325,7 +347,7 @@ fn plan_compound_merge_union_all[C : ReadCatalog](
     branch_order_bys.push(b_ob)
     bi = bi + 1
   }
-  Ok(Some(CompoundMergePlan::{ branches, branch_order_bys, ob_indices, first_cols, first_meta }))
+  Ok(Some(CompoundMergePlan::{ branches, branch_order_bys, branch_limits, ob_indices, first_cols, first_meta }))
 }
 
 // Keep every inner column available to the merge, including sort keys absent
@@ -401,27 +423,21 @@ fn execute_compound_merge_union_all[C : ReadCatalog](
   Ok(Some((QueryResult::{ columns: plan.first_cols, rows }, plan.first_meta, [])))
 }
 
-fn run_compound_merge[C : ReadCatalog](
-  catalog : C, stmt : SelectStmt, plan : CompoundMergePlan, limit_opt : Option[Int], offset_n : Int,
-  params : QueryParams, ctx : EvalCtx, visited_views : Array[String], projection : Option[Array[Int]] = None,
+fn merge_sorted_compound_branches(
+  branch_rows : Array[Array[Array[Value]]],
+  ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])],
+  order_by : Array[OrderByItem],
+  first_meta : Array[(Affinity, sqlite_verify_core::Collation)],
+  limit_opt : Option[Int],
+  offset_n : Int,
+  projection : Option[Array[Int]],
+  ext : CatalogExtHooks,
 ) -> Result[Array[Array[Value]], SqlError] {
-  let branch_cap : Option[Int] = match limit_opt {
-    Some(lim) => Some(saturating_add_limit_offset(offset_n, lim))
-    None => None
-  }
-  let branch_rows : Array[Array[Array[Value]]] = []
-  let cursors : Array[Int] = []
-  let mut bi = 0
-  while bi < plan.branches.length() {
-    let b_stmt = SelectStmt::{ ..plan.branches[bi], order_by: plan.branch_order_bys[bi] }
-    let (bres, _, _) = execute_select_core_full(catalog, b_stmt, params, ctx, visited_views, max_rows=branch_cap)?
-    branch_rows.push(bres.rows)
-    cursors.push(0)
-    bi = bi + 1
-  }
+  let k = branch_rows.length()
+  let cursors : Array[Int] = Array::with_capacity(k)
+  for _ in 0..<k { cursors.push(0) }
   let final_rows : Array[Array[Value]] = []
   let mut skipped = 0
-  let k = branch_rows.length()
   while true {
     match limit_opt {
       Some(lim) if final_rows.length() >= lim => break
@@ -431,42 +447,60 @@ fn run_compound_merge[C : ReadCatalog](
     let mut i = 0
     while i < k {
       if cursors[i] < branch_rows[i].length() {
-        if best_bi < 0 {
+        if best_bi < 0 || compare_compound_rows(
+          branch_rows[i][cursors[i]],
+          branch_rows[best_bi][cursors[best_bi]],
+          ob_indices,
+          order_by,
+          first_meta,
+        ) < 0 {
           best_bi = i
-        } else {
-          let cmp = compare_compound_rows(
-            branch_rows[i][cursors[i]],
-            branch_rows[best_bi][cursors[best_bi]],
-            plan.ob_indices,
-            stmt.order_by,
-            plan.first_meta,
-          )
-          if cmp < 0 {
-            best_bi = i
-          }
         }
       }
       i = i + 1
     }
-    if best_bi < 0 {
-      break
-    }
+    if best_bi < 0 { break }
     let row = branch_rows[best_bi][cursors[best_bi]]
     cursors[best_bi] = cursors[best_bi] + 1
-    tick_vm_step(ctx.ext)?
+    tick_vm_step(ext)?
     if skipped < offset_n {
       skipped = skipped + 1
+    } else if projection is Some(slots) {
+      let projected : Array[Value] = Array::with_capacity(slots.length())
+      for slot in slots { projected.push(row[slot]) }
+      final_rows.push(projected)
     } else {
-      if projection is Some(slots) {
-        let projected : Array[Value] = []
-        for slot in slots { projected.push(row[slot]) }
-        final_rows.push(projected)
-      } else {
-        final_rows.push(row)
-      }
+      final_rows.push(row)
     }
   }
   Ok(final_rows)
+}
+
+fn run_compound_merge[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, plan : CompoundMergePlan, limit_opt : Option[Int], offset_n : Int,
+  params : QueryParams, ctx : EvalCtx, visited_views : Array[String], projection : Option[Array[Int]] = None,
+) -> Result[Array[Array[Value]], SqlError] {
+  let branch_cap : Option[Int] = match limit_opt {
+    Some(lim) => Some(saturating_add_limit_offset(offset_n, lim))
+    None => None
+  }
+  let branch_rows : Array[Array[Array[Value]]] = []
+  let mut bi = 0
+  while bi < plan.branches.length() {
+    let b_lim = eval_prepared_limit_opt(catalog, plan.branch_limits[bi], params, ctx)?
+    let eff_cap = clamp_prepared_cap(branch_cap, b_lim)
+    if eff_cap is Some(0) {
+      branch_rows.push([])
+    } else {
+      let b_stmt = SelectStmt::{ ..plan.branches[bi], order_by: plan.branch_order_bys[bi] }
+      let (bres, _, _) = execute_select_core_full(catalog, b_stmt, params, ctx, visited_views, max_rows=eff_cap)?
+      branch_rows.push(bres.rows)
+    }
+    bi = bi + 1
+  }
+  merge_sorted_compound_branches(
+    branch_rows, plan.ob_indices, stmt.order_by, plan.first_meta, limit_opt, offset_n, projection, ctx.ext,
+  )
 }
 
 fn explain_compound_merge_subtree[C : ReadCatalog](
