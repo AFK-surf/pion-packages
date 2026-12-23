@@ -1,4 +1,4 @@
-# `rtp` (`v0.1.2`)
+# `rtp` (`v0.1.3`)
 
 100% pure-Pion implementation of **RFC 3550 RTP / RTCP**, **RFC 5285 RTP Header Extensions**, **RFC 4585 / RFC 5104 / REMB RTCP Feedback**, **RFC 3711 SRTP / SRTCP**, **RFC 7714 AEAD-AES-128-GCM**, and **RFC 7983 RTP/RTCP Demux** — zero `extern "C"`, zero `World`, portable across Native and `wasm32`.
 
@@ -23,15 +23,14 @@
     - `ProtectionProfile::Aes128CmHmacSha1_32` (RFC 3711, 4-byte RTP auth tag / 10-byte RTCP auth tag).
     - `ProtectionProfile::AeadAes128Gcm` (RFC 7714, Chrome / Google Meet preferred suite, 12-byte IV, header AAD, 16-byte GCM tag); verified against **RFC 7714 §16.1.1** official test vector.
   - **Per-SSRC ROC, Replay Protection & Re-Key Barriers**:
-    - O(1) open-addressed SSRC state table (capped at 4,096 authenticated SSRCs). `decrypt_rtp` and `decrypt_rtcp` perform read-only lookup and constant-time tag verification (`crypto::constant_time_eq`) **before** allocating or mutating any per-SSRC state, defeating unauthenticated SSRC-flood DoS.
+    - O(1) open-addressed SSRC state table (capped at 4,096 authenticated SSRCs). `decrypt_rtp` and `decrypt_rtcp` perform read-only lookup and tag verification **before** allocating or mutating any per-SSRC state, defeating unauthenticated SSRC-flood DoS.
     - Per-SSRC 48-bit packet index estimation (RFC 3711 Appendix A) across 16-bit sequence wraparound and per-SSRC sliding replay windows for **both** SRTP (1024 packets, so that a retransmission requested by NACK is still accepted) and SRTCP (64) (with independent per-SSRC SRTCP send counters).
     - Send-side replay/nonce-reuse guard (`encrypt_rtp` refuses re-encrypting an already-used `(SSRC, ROC, seq)`) and hard re-key barriers when 32-bit SRTP ROC (`0xFFFFFFFF`) or 31-bit SRTCP index (`0x7FFFFFFF`) is exhausted.
 
-### Cryptographic Dependencies & Side-Channel Note
+### Cryptographic dependencies
 
-- Reuses `packages/crypto` (`v0.2.0`): `crypto::Sha1`, `crypto::sha1`, `crypto::constant_time_eq`, `crypto::bytes_to_hex`, `crypto::hex_to_bytes`.
-- Because `packages/crypto` `v0.2.0` does not yet expose AES-128, AES-128-CTR, AES-128-GCM, or HMAC-SHA1, `packages/rtp/src/crypto_prim.pion` provides 100% pure-Pion implementations of FIPS 197 AES-128 (T-table accelerated), AES-128-CTR, NIST SP 800-38D AES-128-GCM (with a per-context 8-bit Shoup GHASH table), and RFC 2104 HMAC-SHA1 (built on `crypto::Sha1` with precomputed pads).
-- **Side-channel disclosure**: AES-128 T-table/S-box lookups and the 8-bit GHASH Shoup table are pure-software table-driven implementations (no hardware AES-NI / PMULL intrinsics). While MAC/tag comparison is constant-time (`crypto::constant_time_eq`), table-indexed AES/GHASH is subject to local cache-timing side channels against a co-resident attacker sharing the same CPU cache; hardware-backed or bitsliced primitives should be substituted if co-resident cache adversaries are in scope.
+- `crypto_accel` v0.1.16 provides AEAD-AES-128-GCM for SRTP and SRTCP on native targets and Wasm32. It also supplies the hardware AES block backend for AES-CM and key derivation where available.
+- AES-CM retains the portable AES block fallback. HMAC-SHA1 uses `crypto::Sha1` with precomputed pads and verifies tags with `crypto::constant_time_eq`.
 
 ### `DecodeLimits` Semantics
 
@@ -77,10 +76,10 @@ pub fn SrtpContext::decrypt_rtcp(self : SrtpContext, srtcp_packet : Bytes) -> Re
 
 ## Verification
 
-- **Unit & Official RFC Vectors**: `sh scripts/verify.sh packages/rtp` — **10 / 10 `rtp` tests** (+ 69 / 69 `crypto` tests = **79 / 79 passing**), 0 diagnostics, `pionc fmt --check` clean.
+- **Unit and RFC vector tests** use `pionc test --only-pkg packages/rtp`. Run with `--target wasm32` for Wasm32 and `--release` for release mode.
   - RFC 3711 Appendix B.3 key derivation vector: **exact match** (`c61e7a93...`, `30cbbc08...`, `cebe321f...`).
   - RFC 7714 §16.1.1 `AEAD_AES_128_GCM` SRTP vector: **exact match** (ciphertext + 16-byte GCM tag).
-- **Red-Team Audit Suite (`sh packages/rtp/audit/run_audit.sh all`)**:
+- **Historical audit results** for the implementation preceding v0.1.3:
   - `unit`: **22 / 22 passing** (14 / 14 controls + 8 / 8 red-team regressions P1-1, P1-2, P2-1..P2-6 all fixed).
   - `compare`: bidirectional interop with Rust `webrtc-rs` (`rtp 0.12.0`, `rtcp 0.12.0`, `webrtc-srtp 0.14.0`) — **282 / 282** Pion → Rust and **492 / 492** Rust → Pion OK.
   - `fuzz`: **12,000** malformed inputs (seed 3711) on Native `--release` and Wasm32 `--release` — **0** crashes, **0** traps, byte-identical verdicts (`sha256: 773ab22cbae648a9`).
@@ -97,7 +96,9 @@ pionc run --target wasm32 packages/rtp/wasm_smoke
 pionc run --target wasm32 --release packages/rtp/wasm_smoke
 ```
 
-## Head-to-Head Benchmarks (`Linux x86_64`, `warmup=1`, `rounds=5`)
+## Historical Benchmarks (`Linux x86_64`, `warmup=1`, `rounds=5`)
+
+These measurements predate the v0.1.3 backend change.
 
 Run via `sh packages/rtp/bench/run_bench.sh` against Rust **`webrtc-rs`** (`rtp 0.12.0`, `rtcp 0.12.0`, `webrtc-srtp 0.14.0`, `--release`), strictly interleaved with mandatory byte-for-byte stdout SHA-256 verification across all rounds (proving exact wire and cryptographic interoperability):
 
@@ -111,4 +112,4 @@ Run via `sh packages/rtp/bench/run_bench.sh` against Rust **`webrtc-rs`** (`rtp 
 **Honest runtime & hardware notes**:
 - On RTCP compound parse + marshal, pure Pion reaches **0.97×** of Rust `webrtc-rs/rtcp` (down from `123.6 ms` to `45.4 ms`, **2.72×** faster via single-buffer length-prefixed marshaling and pre-sized arrays).
 - On RTP 1,200 B parse + marshal, replacing byte-by-byte COW loops with native `Bytes::slice` + two-pass zero-alloc header assembly + `Bytes::concat` speeds Pion up **2.82×** (`131.2 ms` → `46.6 ms`, `0.18×` → **0.77×** vs Rust `webrtc-rs/rtp`, which uses reference-counted zero-copy `bytes::Bytes::slice()`).
-- On SRTP `AES128_CM_HMAC_SHA1_80` (`29.60 MB/s`, **2.36×** faster than baseline) and `AEAD_AES_128_GCM` (`28.18 MB/s`, **2.80×** faster than baseline), Rust `webrtc-srtp` uses hardware x86_64 AES-NI / PCLMULQDQ / SHA-NI intrinsics and runs without replay protection (`None`), whereas `packages/rtp` runs 100% pure-Pion portable scalar code (T-table AES-128 + 8-bit Shoup GHASH) with full send/receive replay protection enabled.
+- On SRTP `AES128_CM_HMAC_SHA1_80` (`29.60 MB/s`, **2.36×** faster than baseline) and `AEAD_AES_128_GCM` (`28.18 MB/s`, **2.80×** faster than baseline), Rust `webrtc-srtp` uses hardware x86_64 AES-NI / PCLMULQDQ / SHA-NI intrinsics and runs without replay protection (`None`), and the measured Pion implementation used portable scalar AES and GHASH with send and receive replay protection enabled.
