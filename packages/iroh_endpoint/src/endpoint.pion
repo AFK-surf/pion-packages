@@ -71,6 +71,8 @@ pub struct EndpointConfig {
   /// Without a direct path, prefer a registered custom transport to the relay, both for the first
   /// packet of a dial and between validated paths. Off, the relay comes before custom transports.
   pub custom_before_relay : Bool
+  /// Congestion control of every connection: BBRv3 with these settings, or CUBIC (`None`).
+  pub bbr3 : Option[quic::Bbr3Config]
 }
 
 ///| Defaults: post-quantum key exchange, iroh-like transport parameters
@@ -101,7 +103,13 @@ pub fn EndpointConfig::new(secret : SecretKey, alpns : Array[String]) -> Endpoin
     mtu_discovery_limit: 0,
     defer_receive_credit: false,
     custom_before_relay: true,
+    bbr3: None,
   }
+}
+
+///| `self` with BBRv3 for every connection.
+pub fn EndpointConfig::with_bbr3(self : EndpointConfig, bbr3 : quic::Bbr3Config) -> EndpointConfig {
+  EndpointConfig::{ ..self, bbr3: Some(bbr3) }
 }
 
 ///| The QUIC extension parameters of `config`.
@@ -277,6 +285,11 @@ pub struct IrohEndpoint {
   priv server : quic::QuicEndpoint
   priv batch : quic::OutputBatch
   priv mut batch_busy : Bool
+  /// Events are being handled: those that this brings forth wait in `queued` for their turn.
+  priv mut dispatching : Bool
+  priv mut queued : Array[LaterEvent]
+  /// The multipath connections whose paths are looked at once the events are handled.
+  priv mut touched : Array[Conn]
   priv cert : Bytes
   priv x_secret : Bytes
   priv mut out_items : Array[Output]
@@ -294,6 +307,9 @@ pub struct IrohEndpoint {
   priv mut mapped : Option[netaddr::SocketAddr]
   priv mut announced : Array[netaddr::SocketAddr]
   priv mut generation : Int
+  /// Accepted connections (`server` handles) on a UDP path whose handshake went on when the generation last rose.
+  /// One leaves with its confirmation or its end.
+  priv mut unmoved : Map[UInt64, Bool]
   priv mut stun_inflight : Array[StunTx]
   priv mut next_stun_us : Int64
   priv mut tokens : Int
@@ -313,6 +329,11 @@ pub struct IrohEndpoint {
 
 ///| Builds an endpoint; `entropy` must be a CSPRNG.
 pub fn IrohEndpoint::new(config : EndpointConfig, entropy : dyn quic::EntropySource) -> Result[IrohEndpoint, EndpointError] {
+  IrohEndpoint::with_extensions(config, entropy, config.extensions())
+}
+
+///| `new`, accepting connections with `extensions`.
+fn IrohEndpoint::with_extensions(config : EndpointConfig, entropy : dyn quic::EntropySource, extensions : quic::TransportExtensions) -> Result[IrohEndpoint, EndpointError] {
   if config.alpns.length() == 0 {
     return Err(EndpointError::InvalidConfig("no ALPN"))
   }
@@ -340,13 +361,17 @@ pub fn IrohEndpoint::new(config : EndpointConfig, entropy : dyn quic::EntropySou
     ..quic::EndpointConfig::new(tls, config.transport_params(), entropy.random_bytes(32)),
     cid_length: cid_len,
     max_connections: l.max_connections,
-    extensions: config.extensions(),
+    extensions: extensions,
     initial_cwnd: config.initial_cwnd,
     send_buffer_limit: config.send_buffer_limit,
     mtu_discovery_limit: config.mtu_discovery_limit,
     defer_receive_credit: config.defer_receive_credit,
   }
-  let server = match quic::QuicEndpoint::new(ecfg, entropy) {
+  let made = match config.bbr3 {
+    Some(bbr3) => quic::QuicEndpoint::with_bbr3(ecfg, entropy, bbr3)
+    None => quic::QuicEndpoint::new(ecfg, entropy)
+  }
+  let server = match made {
     Ok(s) => s
     Err(e) => return Err(EndpointError::Quic(e.to_string()))
   }
@@ -361,9 +386,9 @@ pub fn IrohEndpoint::new(config : EndpointConfig, entropy : dyn quic::EntropySou
     None => ()
   }
   Ok(IrohEndpoint::{
-    config: config, stats: Stats::new(), entropy: entropy, server: server, batch: quic::OutputBatch::new(), batch_busy: false, cert: cert, x_secret: config.secret.x25519_secret(), out_items: [], out_head: 0,
+    config: config, stats: Stats::new(), entropy: entropy, server: server, batch: quic::OutputBatch::new(), batch_busy: false, dispatching: false, queued: [], touched: [], cert: cert, x_secret: config.secret.x25519_secret(), out_items: [], out_head: 0,
     conns: Map::new(), server_handles: Map::new(), client_cids: Map::new(), last_rx_cid: 0UL, last_rx_conn: None, next_client: 0UL, peers: Map::new(), relays: relays, bound: [],
-    stun_addrs: [], mapped: None, announced: [], generation: 1, stun_inflight: [], next_stun_us: -1L, tokens: l.unknown_disco_per_second,
+    stun_addrs: [], mapped: None, announced: [], generation: 1, unmoved: Map::new(), stun_inflight: [], next_stun_us: -1L, tokens: l.unknown_disco_per_second,
     tokens_at_us: 0L, now: 0L, rx_src: None, rx_path: quic::PathAddr::unspecified(), tx_remote: Bytes::new(0), tx_addr: None,
     qad_addrs: [], custom_transports: [],
   })
@@ -414,6 +439,27 @@ fn IrohEndpoint::rx_udp_path(self : IrohEndpoint, src : netaddr::SocketAddr) -> 
   self.rx_src = Some(src)
   self.rx_path = p
   p
+}
+
+///| `path` under the name its connection has for it. A new socket generation renames the paths of a socket that is still
+///| the same one, but a connection takes the new name only by moving to it, which it cannot before its handshake is
+///| confirmed: until then its peer's packets keep the name they had.
+fn name_of(active : quic::PathAddr, path : quic::PathAddr) -> quic::PathAddr {
+  if path_transport(path) == 0 && path_transport(active) == 0 && same_bytes(active.remote, path.remote) { active } else { path }
+}
+
+///| `name_of` for a dialed connection. It moves once confirmed, or when it gets the connection ID that takes
+///| (`try_migrate`; `want_path` is kept until then).
+fn IrohEndpoint::dialed_path(self : IrohEndpoint, c : Conn, client : quic::QuicClient, path : quic::PathAddr) -> quic::PathAddr {
+  if self.generation == 1 || (client.is_confirmed() && c.want_path is None) { return path }
+  name_of(client.active_path(), path)
+}
+
+///| `name_of` for an accepted connection: after the confirmation the server follows the new name by itself.
+fn IrohEndpoint::accepted_path(self : IrohEndpoint, pkt : Bytes, path : quic::PathAddr) -> quic::PathAddr {
+  if self.unmoved.length() == 0 || path_transport(path) != 0 { return path }
+  let h = self.server.connection_of(pkt).unwrap_or(0UL)
+  if self.unmoved.contains(h) && self.server.connection(h) is Some(s) && !s.is_confirmed() { name_of(s.active_path(), path) } else { path }
 }
 
 fn same_bytes(a : Bytes, b : Bytes) -> Bool {
@@ -1297,7 +1343,12 @@ pub fn IrohEndpoint::connect(self : IrohEndpoint, now_us : Int64, addr : Endpoin
     }),
   }
   let scid = self.fresh_cid()
-  let client = match quic::QuicClient::new(tls, ent, self.config.transport_params(), scid, self.entropy.random_bytes(cid_len), options, self.config.extensions()) {
+  let dcid = self.entropy.random_bytes(cid_len)
+  let made = match self.config.bbr3 {
+    Some(bbr3) => quic::QuicClient::with_bbr3(tls, ent, self.config.transport_params(), scid, dcid, bbr3, options, self.config.extensions())
+    None => quic::QuicClient::new(tls, ent, self.config.transport_params(), scid, dcid, options, self.config.extensions())
+  }
+  let client = match made {
     Ok(c) => c
     Err(_) => return Err(EndpointError::Quic("client configuration"))
   }
@@ -1336,6 +1387,7 @@ fn IrohEndpoint::drop_conn(self : IrohEndpoint, c : Conn) -> Unit {
   }
   if c.client is None {
     self.server_handles.remove(c.server)
+    self.unmoved.remove(c.server)
   }
 }
 
@@ -1343,41 +1395,79 @@ fn close_reason(f : quic::ConnectionCloseFrame) -> String {
   f.reason_phrase.to_string()
 }
 
+///| An event that came forth while others were handled.
+enum LaterEvent {
+  Conn(Conn, quic::QuicEvent)
+  Server(quic::EndpointEvent)
+}
+
 ///| Handles the events of one connection, then keeps its paths (multipath).
 fn IrohEndpoint::conn_events(self : IrohEndpoint, c : Conn, evs : Array[quic::QuicEvent]) -> Unit {
+  self.touch(c)
   self.conn_events_inner(c, evs)
-  if c.multipath {
-    self.mp_after_events(c)
-  }
 }
 
+///| The packets among them go first: an event may send at once (the certificate check finishes the handshake), and a
+///| peer that has the Finished drops the keys of the ACKs built before it. The rest is handled in the order it came
+///| forth, whatever handling it brings forth after it.
 fn IrohEndpoint::conn_events_inner(self : IrohEndpoint, c : Conn, evs : Array[quic::QuicEvent]) -> Unit {
-  for ev in evs {
-    self.conn_event_inner(c, ev)
+  for ev in evs { self.conn_packet(c, ev) }
+  if self.dispatching {
+    for ev in evs {
+      if !(ev is quic::QuicEvent::Transmit(_) || ev is quic::QuicEvent::SendDatagram(_)) { self.queued.push(LaterEvent::Conn(c, ev)) }
+    }
+    return
+  }
+  self.dispatching = true
+  for ev in evs { self.conn_event(c, ev) }
+  self.end_dispatch()
+}
+
+///| Has the paths of `c` looked at when the events at hand are handled: once, however many they are.
+fn IrohEndpoint::touch(self : IrohEndpoint, c : Conn) -> Unit {
+  if !c.multipath { return }
+  for t in self.touched { if t.handle == c.handle { return } }
+  self.touched.push(c)
+}
+
+///| Handles what the events brought forth, then the paths of the connections they touched.
+fn IrohEndpoint::end_dispatch(self : IrohEndpoint) -> Unit {
+  while self.queued.length() > 0 {
+    let next = self.queued
+    self.queued = []
+    for q in next {
+      match q {
+        LaterEvent::Conn(c, ev) => if self.conns.contains(c.handle) { self.conn_event(c, ev) }
+        LaterEvent::Server(ev) => self.endpoint_event(ev)
+      }
+    }
+  }
+  self.dispatching = false
+  if self.touched.length() == 0 { return }
+  let touched = self.touched
+  self.touched = []
+  for c in touched {
+    if self.conns.contains(c.handle) { self.mp_after_events(c) }
   }
 }
 
-///| One event of a connection, then its paths (multipath): `conn_events` without a one-element
-///| array per event.
+///| Sends `ev` if it is a packet.
+fn IrohEndpoint::conn_packet(self : IrohEndpoint, c : Conn, ev : quic::QuicEvent) -> Unit {
+  match ev {
+    quic::QuicEvent::SendDatagram(d) => self.send_path(c.initial, 0, d)
+    quic::QuicEvent::Transmit(t) => self.send_path(if t.path.remote.length() == 0 { c.initial } else { t.path }, t.ecn.bits(), t.data)
+    _ => ()
+  }
+}
+
+///| One event of a connection.
 fn IrohEndpoint::conn_event(self : IrohEndpoint, c : Conn, ev : quic::QuicEvent) -> Unit {
-  self.conn_event_inner(c, ev)
-  if c.multipath {
-    self.mp_after_events(c)
-  }
-}
-
-fn IrohEndpoint::conn_event_inner(self : IrohEndpoint, c : Conn, ev : quic::QuicEvent) -> Unit {
   {
     match ev {
-      quic::QuicEvent::SendDatagram(d) => self.send_path(c.initial, 0, d)
+      // Sent by `conn_packet`.
+      quic::QuicEvent::SendDatagram(_) => ()
+      quic::QuicEvent::Transmit(_) => ()
       quic::QuicEvent::Path(pe) => self.path_event(c, pe)
-      quic::QuicEvent::Transmit(t) => {
-        if t.path.remote.length() == 0 {
-          self.send_path(c.initial, t.ecn.bits(), t.data)
-        } else {
-          self.send_path(t.path, t.ecn.bits(), t.data)
-        }
-      }
       quic::QuicEvent::VerifyChain(effect) => {
         let checked = if effect.certificate_type == tls13::cert_type_raw_public_key {
           verify_raw_public_key(effect.der_certs, c.expected)
@@ -1430,8 +1520,10 @@ fn IrohEndpoint::conn_event_inner(self : IrohEndpoint, c : Conn, ev : quic::Quic
         }
       }
       quic::QuicEvent::HandshakeConfirmed => {
+        if c.client is None { self.unmoved.remove(c.server) }
         self.add_spare_cids(c)
         self.mp_setup(c)
+        self.touch(c)
         self.try_migrate(c)
       }
       quic::QuicEvent::VersionNegotiationFailed => {
@@ -1741,69 +1833,75 @@ pub fn IrohEndpoint::connection_stats(self : IrohEndpoint, handle : UInt64) -> O
   }
 }
 
-///| Handles server endpoint events.
+///| Handles server endpoint events, their packets first (see `conn_events_inner`). What was just accepted comes in its
+///| place among them: refusing it must reach the dialer before the answer that would complete its handshake.
 fn IrohEndpoint::endpoint_events(self : IrohEndpoint, evs : Array[quic::EndpointEvent]) -> Unit {
-  let mut previous : Option[Conn] = None
   for ev in evs {
     match ev {
       quic::EndpointEvent::Transmit(t) => self.send_path(t.path, t.ecn.bits(), t.data)
-      quic::EndpointEvent::Accepted(h) => {
-        previous = None
-        let handle = h * 2UL
-        if self.conns.length() >= self.config.limits.max_connections || self.pending_handshakes() >= self.config.limits.max_pending_handshakes {
-          self.stats.handshakes_refused = self.stats.handshakes_refused + 1L
-          let more = self.server.close_connection(h, 0x2UL, "busy".to_bytes(), self.now / 1000L)
-          self.endpoint_events(more)
-          continue
-        }
-        let path = match self.server.connection(h) {
-          Some(s) => s.active_path()
-          None => quic::PathAddr::unspecified()
-        }
-        let c = Conn::{
-          handle: handle, client: None, server: h, expected: None, peer: None, alpn: "", connected: false, group: 0, identity: IdentityMode::X509SelfSigned, initial: path, cids: [],
-          generation: 0UL, fail_reason: None, extra_cids: true, want_path: None, multipath: false, want_paths: [], primary: None, next_punch_us: -1L,
-        }
-        self.conns.set(handle, c)
-        self.server_handles.set(h, handle)
+      quic::EndpointEvent::Accepted(h) => self.accept(h)
+      _ => ()
+    }
+  }
+  if self.dispatching {
+    for ev in evs {
+      if !(ev is quic::EndpointEvent::Transmit(_) || ev is quic::EndpointEvent::Accepted(_)) { self.queued.push(LaterEvent::Server(ev)) }
+    }
+    return
+  }
+  self.dispatching = true
+  for ev in evs { self.endpoint_event(ev) }
+  self.end_dispatch()
+}
+
+///| A connection the server took up: refused beyond the limits.
+fn IrohEndpoint::accept(self : IrohEndpoint, h : UInt64) -> Unit {
+  let handle = h * 2UL
+  if self.conns.length() >= self.config.limits.max_connections || self.pending_handshakes() >= self.config.limits.max_pending_handshakes {
+    self.stats.handshakes_refused = self.stats.handshakes_refused + 1L
+    self.endpoint_events(self.server.close_connection(h, 0x2UL, "busy".to_bytes(), self.now / 1000L))
+    return
+  }
+  let path = match self.server.connection(h) {
+    Some(s) => s.active_path()
+    None => quic::PathAddr::unspecified()
+  }
+  let c = Conn::{
+    handle: handle, client: None, server: h, expected: None, peer: None, alpn: "", connected: false, group: 0, identity: IdentityMode::X509SelfSigned, initial: path, cids: [],
+    generation: 0UL, fail_reason: None, extra_cids: true, want_path: None, multipath: false, want_paths: [], primary: None, next_punch_us: -1L,
+  }
+  self.conns.set(handle, c)
+  self.server_handles.set(h, handle)
+}
+
+fn IrohEndpoint::endpoint_event(self : IrohEndpoint, ev : quic::EndpointEvent) -> Unit {
+  match ev {
+    // Handled by `endpoint_events`.
+    quic::EndpointEvent::Transmit(_) => ()
+    quic::EndpointEvent::Accepted(_) => ()
+    quic::EndpointEvent::Connection(h, e) => match self.conns.get(h * 2UL) {
+      Some(c) => {
+        self.conn_packet(c, e)
+        self.conn_event(c, e)
+        self.touch(c)
       }
-      quic::EndpointEvent::Connection(h, e) => {
-        let route = match previous {
-          Some(c) => if c.server == h { previous } else { self.conns.get(h * 2UL) }
-          None => self.conns.get(h * 2UL)
-        }
-        match route {
+      None => ()
+    }
+    quic::EndpointEvent::Drained(h) => {
+      self.unmoved.remove(h)
+      match self.server_handles.get(h) {
+        Some(handle) => match self.conns.get(handle) {
           Some(c) => {
-            // Only keep a route across events that cannot close the connection
-            // or re-enter endpoint_events during verification.
-            previous = match e {
-              quic::QuicEvent::StreamData(_, _, _) => route
-              quic::QuicEvent::Datagram(_) => route
-              quic::QuicEvent::Writable => route
-              quic::QuicEvent::Transmit(_) => route
-              _ => None
+            if c.connected {
+              self.emit(Event::Closed(handle, 0UL, "drained"))
+            } else {
+              self.emit(Event::ConnectFailed(handle, "handshake abandoned"))
             }
-            self.conn_event(c, e)
+            self.drop_conn(c)
           }
-          None => previous = None
+          None => self.server_handles.remove(h)
         }
-      }
-      quic::EndpointEvent::Drained(h) => {
-        previous = None
-        match self.server_handles.get(h) {
-          Some(handle) => match self.conns.get(handle) {
-            Some(c) => {
-              if c.connected {
-                self.emit(Event::Closed(handle, 0UL, "drained"))
-              } else {
-                self.emit(Event::ConnectFailed(handle, "handshake abandoned"))
-              }
-              self.drop_conn(c)
-            }
-            None => self.server_handles.remove(h)
-          }
-          None => ()
-        }
+        None => ()
       }
     }
   }
@@ -1854,7 +1952,7 @@ fn IrohEndpoint::handle_quic(self : IrohEndpoint, pkt : Bytes, path : quic::Path
       match self.conns.get(handle) {
         Some(c) => match c.client {
           Some(cl) => {
-            let evs = cl.receive_with_meta_us(pkt, path, code, self.now)
+            let evs = cl.receive_with_meta_us(pkt, self.dialed_path(c, cl, path), code, self.now)
             self.conn_events(c, evs)
             return
           }
@@ -1864,7 +1962,7 @@ fn IrohEndpoint::handle_quic(self : IrohEndpoint, pkt : Bytes, path : quic::Path
       }
     }
   }
-  let evs = self.server.receive_us(pkt, path, code, self.now)
+  let evs = self.server.receive_us(pkt, self.accepted_path(pkt, path), code, self.now)
   self.endpoint_events(evs)
 }
 
@@ -1894,7 +1992,7 @@ fn IrohEndpoint::handle_quic_owned(self : IrohEndpoint, pkt : Bytes, path : quic
       match self.conns.get(handle) {
         Some(c) => match c.client {
           Some(cl) => {
-            let evs = cl.receive_owned_with_meta_us(pkt, path, code, self.now)
+            let evs = cl.receive_owned_with_meta_us(pkt, self.dialed_path(c, cl, path), code, self.now)
             self.conn_events(c, evs)
             return
           }
@@ -1904,7 +2002,7 @@ fn IrohEndpoint::handle_quic_owned(self : IrohEndpoint, pkt : Bytes, path : quic
       }
     }
   }
-  let evs = self.server.receive_owned_us(pkt, path, code, self.now)
+  let evs = self.server.receive_owned_us(pkt, self.accepted_path(pkt, path), code, self.now)
   self.endpoint_events(evs)
 }
 
@@ -1931,7 +2029,7 @@ fn IrohEndpoint::ingest_quic_owned(self : IrohEndpoint, pkt : Bytes, path : quic
         Some(cl) => {
           let nested = self.batch_busy
           let batch = self.take_batch()
-          cl.ingest_into(pkt, path, code, self.now, batch)
+          cl.ingest_into(pkt, self.dialed_path(c, cl, path), code, self.now, batch)
           self.finish_client(c, batch, nested)
           return
         }
@@ -1942,7 +2040,7 @@ fn IrohEndpoint::ingest_quic_owned(self : IrohEndpoint, pkt : Bytes, path : quic
   }
   let nested = self.batch_busy
   let batch = self.take_batch()
-  self.server.ingest_into(pkt, path, code, self.now, batch)
+  self.server.ingest_into(pkt, self.accepted_path(pkt, path), code, self.now, batch)
   self.finish_server(batch, nested)
 }
 
@@ -1960,6 +2058,16 @@ pub fn IrohEndpoint::ingest_udp_owned(self : IrohEndpoint, now_us : Int64, src :
   }
 }
 
+///| The connection, dialed or accepted, that a QUIC packet belongs to.
+fn IrohEndpoint::conn_of(self : IrohEndpoint, pkt : Bytes) -> Option[Conn] {
+  let at = quic_dcid_at(pkt)
+  if at >= 0 && self.rx_client(get_u64(pkt, at)) is Some(c) { return Some(c) }
+  match self.server.connection_of(pkt) {
+    Some(h) => self.conns.get(h * 2UL)
+    None => None
+  }
+}
+
 ///| An event of the relay client of `relay_url`: datagrams (Disco envelopes or
 ///| QUIC packets), peers gone, connection state.
 pub fn IrohEndpoint::handle_relay(self : IrohEndpoint, now_us : Int64, relay_url : String, event : iroh_relay::ClientEvent) -> Unit {
@@ -1973,13 +2081,35 @@ pub fn IrohEndpoint::handle_relay(self : IrohEndpoint, now_us : Int64, relay_url
           return
         }
       }
+      // The frame's QUIC packets are answered together, by the connections they were for.
+      let answering : Array[Conn] = []
+      let path = relay_path(relay, src.compact())
       for i in 0..<d.segment_count() {
         self.stats.relay_rx = self.stats.relay_rx + 1L
         let pkt = d.segment(i).to_bytes()
         match classify(pkt) {
           PacketKind::Disco => self.handle_disco(pkt, derp_magic(relay + 1), relay, Some(src))
-          PacketKind::Quic => self.handle_quic_owned(pkt, relay_path(relay, src.compact()), d.ecn_bits)
+          PacketKind::Quic => {
+            let before = self.conn_of(pkt)
+            self.ingest_quic_owned(pkt, path, d.ecn_bits)
+            // (a first Initial has its connection only now; `pkt` is used up)
+            match if before is None { self.conn_of(d.segment(i).to_bytes()) } else { before } {
+              Some(c) => {
+                let mut known = false
+                for k in answering { if k.handle == c.handle { known = true } }
+                if !known { answering.push(c) }
+              }
+              None => ()
+            }
+          }
           _ => self.stats.invalid_rx = self.stats.invalid_rx + 1L
+        }
+      }
+      for c in answering {
+        if !self.conns.contains(c.handle) { continue }
+        match c.client {
+          Some(cl) => self.poll_client(c, cl, now_us)
+          None => self.endpoint_events(self.server.poll_connection_us(c.server, now_us))
         }
       }
     }
@@ -2005,22 +2135,31 @@ pub fn IrohEndpoint::on_network_change(self : IrohEndpoint, now_us : Int64) -> U
       None => ()
     }
   }
+  self.unmoved = Map::new()
+  for h in self.server_handles.keys() {
+    if self.server.connection(h) is Some(s) && !s.is_confirmed() && path_transport(s.active_path()) == 0 { self.unmoved.set(h, true) }
+  }
   // Dialed connections on a direct path move to the new socket generation.
+  // One whose handshake goes on moves once it is confirmed (`try_migrate`).
   for h in self.conns.keys() {
     match self.conns.get(h) {
-      Some(c) => match c.client {
-        Some(cl) => if c.connected {
-          let active = cl.active_path()
-          let eff = if active.remote.length() == 0 { c.initial } else { active }
-          match if path_transport(eff) == 0 { udp_remote_addr(eff.remote) } else { None } {
-            Some(a) => {
-              c.want_path = Some(udp_path(self.generation, a))
-              self.try_migrate(c)
+      Some(c) => if c.multipath {
+        self.mp_network_change(c)
+      } else {
+        match c.client {
+          Some(cl) => {
+            let active = cl.active_path()
+            let eff = if active.remote.length() == 0 { c.initial } else { active }
+            match if path_transport(eff) == 0 { udp_remote_addr(eff.remote) } else { None } {
+              Some(a) => {
+                c.want_path = Some(udp_path(self.generation, a))
+                self.try_migrate(c)
+              }
+              None => ()
             }
-            None => ()
           }
+          None => ()
         }
-        None => ()
       }
       None => ()
     }
@@ -2220,8 +2359,8 @@ fn IrohEndpoint::check_batch_paths(self : IrohEndpoint, c : Conn, batch : quic::
 
 fn IrohEndpoint::finish_client(self : IrohEndpoint, c : Conn, batch : quic::OutputBatch, nested : Bool) -> Unit {
   self.send_batch(batch)
+  if c.multipath && self.check_batch_paths(c, batch) { self.touch(c) }
   self.conn_events_inner(c, batch.events)
-  if c.multipath && self.check_batch_paths(c, batch) { self.mp_after_events(c) }
   batch.clear()
   self.batch_busy = nested
 }
@@ -2229,13 +2368,8 @@ fn IrohEndpoint::finish_client(self : IrohEndpoint, c : Conn, batch : quic::Outp
 fn IrohEndpoint::finish_server(self : IrohEndpoint, batch : quic::OutputBatch, nested : Bool) -> Unit {
   self.send_batch(batch)
   if (batch.events.length() > 0 || (batch.path_dirty && batch.handle != 0UL)) && self.conns.get(batch.handle * 2UL) is Some(c) {
-    if c.multipath && self.check_batch_paths(c, batch) {
-      // Keep the original ordering between data and path notifications.
-      if batch.events.length() == 0 { self.mp_after_events(c) }
-      for e in batch.events { self.conn_event(c, e) }
-    } else {
-      self.conn_events_inner(c, batch.events)
-    }
+    if c.multipath && self.check_batch_paths(c, batch) { self.touch(c) }
+    self.conn_events_inner(c, batch.events)
   }
   self.endpoint_events(batch.endpoint)
   batch.clear()
