@@ -1,0 +1,586 @@
+// Pure-Pion deterministic crash/durability filesystem model and full cut-point
+// sweep (`CrashFs`, `cut_sweep`, `cut_sweep_from`). Zero `World` dependency,
+// zero `@pion-mut-global`, 100% Native and `wasm32` compatible.
+
+///| Copies `src` into an independent `Bytes` buffer so caller mutations cannot alias FS state.
+fn crash_copy_bytes(src : Bytes) -> Bytes {
+  let len = src.length()
+  if len == 0 {
+    return Bytes::new(0)
+  }
+  let out = Bytes::new(len)
+  src.blit_to(out, 0, 0, len)
+  out
+}
+
+///| Copies the first `prefix_len` bytes of `src` (clamped to `0..=src.length()`).
+fn crash_prefix_bytes(src : Bytes, prefix_len : Int) -> Bytes {
+  let len = src.length()
+  let n = if prefix_len <= 0 {
+    0
+  } else if prefix_len >= len {
+    len
+  } else {
+    prefix_len
+  }
+  if n == 0 {
+    return Bytes::new(0)
+  }
+  let out = Bytes::new(n)
+  src.blit_to(out, 0, 0, n)
+  out
+}
+
+///| Concatenates `a` and `b` into a fresh `Bytes` buffer.
+fn crash_concat_bytes(a : Bytes, b : Bytes) -> Bytes {
+  let la = a.length()
+  let lb = b.length()
+  let total = la + lb
+  if total == 0 {
+    return Bytes::new(0)
+  }
+  let out = Bytes::new(total)
+  if la > 0 {
+    a.blit_to(out, 0, 0, la)
+  }
+  if lb > 0 {
+    b.blit_to(out, 0, la, lb)
+  }
+  out
+}
+
+///| Clones a directory map (`path -> inode_id`).
+fn crash_copy_dir(src : Map[String, Int]) -> Map[String, Int] {
+  let out : Map[String, Int] = Map::new()
+  for k in src.keys() {
+    match src.get(k) {
+      Some(id) => out.set(k, id)
+      None => ()
+    }
+  }
+  out
+}
+
+///| Clones an inode map (`inode_id -> bytes`) with independent byte copies.
+fn crash_copy_inodes(src : Map[Int, Bytes]) -> Map[Int, Bytes] {
+  let out : Map[Int, Bytes] = Map::new()
+  for id in src.keys() {
+    match src.get(id) {
+      Some(bs) => out.set(id, crash_copy_bytes(bs))
+      None => ()
+    }
+  }
+  out
+}
+
+///| Materializes a `(dir, inodes)` pair into a standalone `Map[String, Bytes]` snapshot.
+fn crash_materialize(dir : Map[String, Int], inodes : Map[Int, Bytes]) -> Map[String, Bytes] {
+  let out : Map[String, Bytes] = Map::new()
+  for k in dir.keys() {
+    match dir.get(k) {
+      Some(id) =>
+      match inodes.get(id) {
+        Some(bs) => out.set(k, crash_copy_bytes(bs))
+        None => ()
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+///| Returns deduplicated torn prefix lengths (`0`, `len / 2`, `len - 1`) strictly below `len`.
+fn crash_torn_prefixes(len : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  if len <= 0 {
+    return out
+  }
+  let candidates = [0, len / 2, len - 1]
+  for c in candidates {
+    if c >= 0 && c < len {
+      let mut seen = false
+      for prev in out {
+        if prev == c {
+          seen = true
+          break
+        }
+      }
+      if !seen {
+        out.push(c)
+      }
+    }
+  }
+  out
+}
+
+///| Operation kind recorded in the `CrashFs` operation log.
+#derive(Eq)
+pub enum CrashOpKind {
+  Write
+  Append
+  Remove
+  Rename
+  SyncFile
+  SyncAll
+}
+
+///| Returns a stable lowercase label for `self`.
+pub fn CrashOpKind::to_string(self : CrashOpKind) -> String {
+  match self {
+    CrashOpKind::Write => "write"
+    CrashOpKind::Append => "append"
+    CrashOpKind::Remove => "remove"
+    CrashOpKind::Rename => "rename"
+    CrashOpKind::SyncFile => "sync_file"
+    CrashOpKind::SyncAll => "sync_all"
+  }
+}
+
+///| One recorded filesystem operation.
+pub struct CrashOp {
+  pub index : Int
+  pub kind : CrashOpKind
+  pub path : String
+  pub to_path : String
+  pub data : Bytes
+}
+
+///| Crash reconstruction mode evaluated at a cut point.
+#derive(Eq)
+pub enum CutMode {
+  DropUnsynced
+  PrefixApply
+  TornWrite(Int)
+}
+
+///| Returns a human-readable label for `self`.
+pub fn CutMode::to_string(self : CutMode) -> String {
+  match self {
+    CutMode::DropUnsynced => "drop_unsynced"
+    CutMode::PrefixApply => "prefix_apply"
+    CutMode::TornWrite(n) => "torn_write(" + n.to_string() + ")"
+  }
+}
+
+///| Identifies one evaluated crash cut in `cut_sweep`.
+pub struct CutPoint {
+  pub cut_index : Int
+  pub op_kind : Option[CrashOpKind]
+  pub path : String
+  pub mode : CutMode
+}
+
+///| Returns a concise description of `self`.
+pub fn CutPoint::to_string(self : CutPoint) -> String {
+  let op_label = match self.op_kind {
+    Some(k) => k.to_string()
+    None => "initial"
+  }
+  let path_label = if self.path.length() > 0 { " " + self.path } else { "" }
+  "cut#" + self.cut_index.to_string() + " " + op_label + path_label + " [" + self.mode.to_string() + "]"
+}
+
+///| Summary statistics returned when all cut points pass recovery verification.
+pub struct CutSweepReport {
+  pub total_ops : Int
+  pub cuts_tested : Int
+  pub torn_cuts_tested : Int
+  pub sync_points : Int
+}
+
+///| Failure detail returned on the first cut point that violates `check_recovery`.
+pub struct CutSweepFailure {
+  pub cut_index : Int
+  pub op_kind : Option[CrashOpKind]
+  pub path : String
+  pub mode : CutMode
+  pub reason : String
+}
+
+///| Formats a `CutSweepFailure` for diagnostics.
+#into
+pub fn CutSweepFailure::to_string(self : CutSweepFailure) -> String {
+  let pt = CutPoint::{
+    cut_index: self.cut_index,
+    op_kind: self.op_kind,
+    path: self.path,
+    mode: self.mode,
+  }
+  pt.to_string() + ": " + self.reason
+}
+
+///| Internal dual-layer inode state used for both live execution and cut replay.
+struct CrashFsState {
+  mut next_inode : Int
+  live_dir : Map[String, Int]
+  live_inodes : Map[Int, Bytes]
+  mut durable_dir : Map[String, Int]
+  mut durable_inodes : Map[Int, Bytes]
+}
+
+fn CrashFsState::empty() -> CrashFsState {
+  CrashFsState::{
+    next_inode: 1,
+    live_dir: Map::new(),
+    live_inodes: Map::new(),
+    durable_dir: Map::new(),
+    durable_inodes: Map::new(),
+  }
+}
+
+fn CrashFsState::from_snapshot(initial : Map[String, Bytes]) -> CrashFsState {
+  let st = CrashFsState::empty()
+  // Sort keys so inode numbering is deterministic across Native and Wasm32.
+  let keys : Array[String] = []
+  for k in initial.keys() {
+    keys.push(k)
+  }
+  keys.sort()
+  for k in keys {
+    match initial.get(k) {
+      Some(bs) => {
+        let id = st.next_inode
+        st.next_inode = st.next_inode + 1
+        st.live_inodes.set(id, crash_copy_bytes(bs))
+        st.live_dir.set(k, id)
+        st.durable_inodes.set(id, crash_copy_bytes(bs))
+        st.durable_dir.set(k, id)
+      }
+      None => ()
+    }
+  }
+  st
+}
+
+fn CrashFsState::apply_op(self : CrashFsState, op : CrashOp, torn_len : Option[Int]) -> Unit {
+  match op.kind {
+    CrashOpKind::Write => {
+      let bytes = match torn_len {
+        Some(n) => crash_prefix_bytes(op.data, n)
+        None => crash_copy_bytes(op.data)
+      }
+      let id = self.next_inode
+      self.next_inode = self.next_inode + 1
+      self.live_inodes.set(id, bytes)
+      self.live_dir.set(op.path, id)
+    }
+    CrashOpKind::Append => {
+      let chunk = match torn_len {
+        Some(n) => crash_prefix_bytes(op.data, n)
+        None => crash_copy_bytes(op.data)
+      }
+      let merged = match self.live_dir.get(op.path) {
+        Some(old_id) =>
+        match self.live_inodes.get(old_id) {
+          Some(old_bytes) => crash_concat_bytes(old_bytes, chunk)
+          None => chunk
+        }
+        None => chunk
+      }
+      let id = self.next_inode
+      self.next_inode = self.next_inode + 1
+      self.live_inodes.set(id, merged)
+      self.live_dir.set(op.path, id)
+    }
+    CrashOpKind::Remove => {
+      self.live_dir.remove(op.path)
+    }
+    CrashOpKind::Rename => {
+      match self.live_dir.get(op.path) {
+        Some(id) => {
+          self.live_dir.remove(op.path)
+          self.live_dir.set(op.to_path, id)
+        }
+        None => ()
+      }
+    }
+    CrashOpKind::SyncFile => {
+      match self.live_dir.get(op.path) {
+        Some(id) => {
+          match self.live_inodes.get(id) {
+            Some(bs) => self.durable_inodes.set(id, crash_copy_bytes(bs))
+            None => ()
+          }
+          self.durable_dir.set(op.path, id)
+        }
+        None => {
+          self.durable_dir.remove(op.path)
+        }
+      }
+    }
+    CrashOpKind::SyncAll => {
+      self.durable_dir = crash_copy_dir(self.live_dir)
+      self.durable_inodes = crash_copy_inodes(self.live_inodes)
+    }
+  }
+}
+
+///| Deterministic in-memory filesystem separating durable (synced) state from
+///| pending (unsynced) operations for crash-consistency and torn-write testing.
+pub struct CrashFs {
+  initial : Map[String, Bytes]
+  state : CrashFsState
+  log : Array[CrashOp]
+}
+
+///| Creates an empty `CrashFs`.
+pub fn CrashFs::new() -> CrashFs {
+  CrashFs::{
+    initial: Map::new(),
+    state: CrashFsState::empty(),
+    log: [],
+  }
+}
+
+///| Creates a `CrashFs` pre-populated with `initial` treated as already durable.
+pub fn CrashFs::from_snapshot(initial : Map[String, Bytes]) -> CrashFs {
+  let saved : Map[String, Bytes] = Map::new()
+  for k in initial.keys() {
+    match initial.get(k) {
+      Some(bs) => saved.set(k, crash_copy_bytes(bs))
+      None => ()
+    }
+  }
+  CrashFs::{
+    initial: saved,
+    state: CrashFsState::from_snapshot(saved),
+    log: [],
+  }
+}
+
+fn CrashFs::record(
+  self : CrashFs,
+  kind : CrashOpKind,
+  path : String,
+  to_path : String,
+  data : Bytes,
+) -> Unit {
+  let op = CrashOp::{
+    index: self.log.length(),
+    kind,
+    path,
+    to_path,
+    data: crash_copy_bytes(data),
+  }
+  self.state.apply_op(op, None)
+  self.log.push(op)
+}
+
+///| Writes `bytes` to `path` (unsynced until `sync_file(path)` or `sync_all()`).
+pub fn CrashFs::write_file(self : CrashFs, path : String, bytes : Bytes) -> Unit {
+  self.record(CrashOpKind::Write, path, "", bytes)
+}
+
+///| Appends `bytes` to `path` (creating it if absent; unsynced until synced).
+pub fn CrashFs::append_file(self : CrashFs, path : String, bytes : Bytes) -> Unit {
+  self.record(CrashOpKind::Append, path, "", bytes)
+}
+
+///| Removes `path` from the live directory (unsynced until `sync_file(path)` or `sync_all()`).
+pub fn CrashFs::remove_file(self : CrashFs, path : String) -> Unit {
+  self.record(CrashOpKind::Remove, path, "", Bytes::new(0))
+}
+
+///| Renames `from` to `to` in the live directory (no-op if `from` is absent; unsynced until `sync_all()`).
+pub fn CrashFs::rename(self : CrashFs, from : String, to : String) -> Unit {
+  self.record(CrashOpKind::Rename, from, to, Bytes::new(0))
+}
+
+///| Persists the live directory entry and inode contents of `path` (without flushing unrelated entries).
+pub fn CrashFs::sync_file(self : CrashFs, path : String) -> Unit {
+  self.record(CrashOpKind::SyncFile, path, "", Bytes::new(0))
+}
+
+///| Persists all pending file writes, removals, and directory renames.
+pub fn CrashFs::sync_all(self : CrashFs) -> Unit {
+  self.record(CrashOpKind::SyncAll, "", "", Bytes::new(0))
+}
+
+///| Reads an independent copy of `path` from live state, or `None` if absent.
+pub fn CrashFs::read_file(self : CrashFs, path : String) -> Option[Bytes] {
+  match self.state.live_dir.get(path) {
+    Some(id) =>
+    match self.state.live_inodes.get(id) {
+      Some(bs) => Some(crash_copy_bytes(bs))
+      None => None
+    }
+    None => None
+  }
+}
+
+///| Lists all live paths in sorted lexicographical order.
+pub fn CrashFs::list_paths(self : CrashFs) -> Array[String] {
+  let out : Array[String] = []
+  for k in self.state.live_dir.keys() {
+    out.push(k)
+  }
+  out.sort()
+  out
+}
+
+///| Returns a standalone copy of the current live filesystem state.
+pub fn CrashFs::snapshot(self : CrashFs) -> Map[String, Bytes] {
+  crash_materialize(self.state.live_dir, self.state.live_inodes)
+}
+
+///| Returns a standalone copy of the currently durable (synced) filesystem state.
+pub fn CrashFs::durable_snapshot(self : CrashFs) -> Map[String, Bytes] {
+  crash_materialize(self.state.durable_dir, self.state.durable_inodes)
+}
+
+///| Returns a copy of the recorded operation log.
+pub fn CrashFs::ops(self : CrashFs) -> Array[CrashOp] {
+  let out : Array[CrashOp] = []
+  for op in self.log {
+    out.push(CrashOp::{
+      index: op.index,
+      kind: op.kind,
+      path: op.path,
+      to_path: op.to_path,
+      data: crash_copy_bytes(op.data),
+    })
+  }
+  out
+}
+
+///| Returns the number of recorded operations.
+pub fn CrashFs::op_count(self : CrashFs) -> Int {
+  self.log.length()
+}
+
+///| Returns the number of recorded sync operations (`sync_file` + `sync_all`).
+pub fn CrashFs::sync_point_count(self : CrashFs) -> Int {
+  let mut count = 0
+  for op in self.log {
+    match op.kind {
+      CrashOpKind::SyncFile | CrashOpKind::SyncAll => count = count + 1
+      _ => ()
+    }
+  }
+  count
+}
+
+///| Reconstructs the post-crash filesystem snapshot after the first `cut_idx`
+///| operations under `mode`. `cut_idx` is clamped to `0..=self.log.length()`.
+pub fn CrashFs::snapshot_at_cut(self : CrashFs, cut_idx : Int, mode : CutMode) -> Map[String, Bytes] {
+  let total = self.log.length()
+  let cut = if cut_idx <= 0 {
+    0
+  } else if cut_idx >= total {
+    total
+  } else {
+    cut_idx
+  }
+  let replay = CrashFsState::from_snapshot(self.initial)
+  match mode {
+    CutMode::DropUnsynced => {
+      for i in 0..<cut {
+        replay.apply_op(self.log[i], None)
+      }
+      crash_materialize(replay.durable_dir, replay.durable_inodes)
+    }
+    CutMode::PrefixApply => {
+      for i in 0..<cut {
+        replay.apply_op(self.log[i], None)
+      }
+      crash_materialize(replay.live_dir, replay.live_inodes)
+    }
+    CutMode::TornWrite(prefix_len) => {
+      if cut == 0 {
+        return crash_materialize(replay.live_dir, replay.live_inodes)
+      }
+      for i in 0..<(cut - 1) {
+        replay.apply_op(self.log[i], None)
+      }
+      let last = self.log[cut - 1]
+      match last.kind {
+        CrashOpKind::Write | CrashOpKind::Append => replay.apply_op(last, Some(prefix_len))
+        _ => replay.apply_op(last, None)
+      }
+      crash_materialize(replay.live_dir, replay.live_inodes)
+    }
+  }
+}
+
+///| Records `workload` on a `CrashFs` starting from `initial`, then checks
+///| `check_recovery` against every cut point in `0..=ops.length()` under
+///| `DropUnsynced`, `PrefixApply`, and boundary `TornWrite` cuts (`0`, `len / 2`,
+///| `len - 1`) for every unsynced `Write` / `Append`.
+pub fn cut_sweep_from(
+  initial : Map[String, Bytes],
+  workload : (CrashFs) -> Unit,
+  check_recovery : (Map[String, Bytes], CutPoint) -> Result[Unit, String],
+) -> Result[CutSweepReport, CutSweepFailure] {
+  let fs = CrashFs::from_snapshot(initial)
+  workload(fs)
+  let total_ops = fs.log.length()
+  let sync_points = fs.sync_point_count()
+  let mut cuts_tested = 0
+  let mut torn_cuts_tested = 0
+  for cut_idx in 0..=total_ops {
+    let op_kind : Option[CrashOpKind] = if cut_idx == 0 {
+      None
+    } else {
+      Some(fs.log[cut_idx - 1].kind)
+    }
+    let path = if cut_idx == 0 { "" } else { fs.log[cut_idx - 1].path }
+    let base_modes = [CutMode::DropUnsynced, CutMode::PrefixApply]
+    for mode in base_modes {
+      let snap = fs.snapshot_at_cut(cut_idx, mode)
+      let pt = CutPoint::{ cut_index: cut_idx, op_kind, path, mode }
+      cuts_tested = cuts_tested + 1
+      match check_recovery(snap, pt) {
+        Ok(_) => ()
+        Err(reason) =>
+        return Err(CutSweepFailure::{
+          cut_index: cut_idx,
+          op_kind,
+          path,
+          mode,
+          reason,
+        })
+      }
+    }
+    if cut_idx > 0 {
+      let op = fs.log[cut_idx - 1]
+      match op.kind {
+        CrashOpKind::Write | CrashOpKind::Append => {
+          let prefixes = crash_torn_prefixes(op.data.length())
+          for p in prefixes {
+            let mode = CutMode::TornWrite(p)
+            let snap = fs.snapshot_at_cut(cut_idx, mode)
+            let pt = CutPoint::{ cut_index: cut_idx, op_kind, path, mode }
+            cuts_tested = cuts_tested + 1
+            torn_cuts_tested = torn_cuts_tested + 1
+            match check_recovery(snap, pt) {
+              Ok(_) => ()
+              Err(reason) =>
+              return Err(CutSweepFailure::{
+                cut_index: cut_idx,
+                op_kind,
+                path,
+                mode,
+                reason,
+              })
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  Ok(CutSweepReport::{
+    total_ops,
+    cuts_tested,
+    torn_cuts_tested,
+    sync_points,
+  })
+}
+
+///| Records `workload` on an empty `CrashFs` and exhaustively sweeps all cut points.
+pub fn cut_sweep(
+  workload : (CrashFs) -> Unit,
+  check_recovery : (Map[String, Bytes], CutPoint) -> Result[Unit, String],
+) -> Result[CutSweepReport, CutSweepFailure] {
+  cut_sweep_from(Map::new(), workload, check_recovery)
+}
