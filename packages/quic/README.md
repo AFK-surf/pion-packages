@@ -43,6 +43,8 @@ datagrams to its connections.
   `HandshakeOptions` used by `TlsClient`. Answer `SignClientVerify` through
   `resume_client_signature` after the configured host signer responds.
   The transport sends the client authentication flight at the Handshake level.
+  While that signature is pending, `resume_verify` sends nothing: the ACKs leave with
+  the client's flight, or at the next `poll`, which is due at once.
   A Version Negotiation packet with
   matching connection IDs and no supported version can end the attempt with
   `VersionNegotiationFailed` before the server handshake starts.
@@ -122,6 +124,8 @@ connection reports the client chain as `VerifyChain`: answer it with
 `resume_verify_us`, so that the completed handshake goes through the endpoint, which then issues
 the spare connection IDs and the NEW_TOKEN. `QuicServer::new` builds a server
 connection directly from a `ServerHandshake` for hosts with their own routing.
+`connection_of(datagram)` tells which connection a received datagram is routed to, without
+processing or authenticating it (since 0.3.22).
 
 Before the client's address is validated (a Handshake packet, a token, or PATH_RESPONSE) a
 server sends at most three times the bytes it received on that path (RFC 9000 §8.1). It
