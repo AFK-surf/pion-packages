@@ -112,7 +112,11 @@ ep.flush(now_us)                                                  // after queui
   the new local path. A connection whose handshake goes on, or that has no spare connection ID yet,
   keeps the generation it has: packets from the same remote address still reach it on that path,
   and it moves once it can. The dialing side of a multipath connection opens each of its direct
-  paths anew, also while the relay is the selected one; the accepting side opens none. The NAT
+  paths anew, also while the relay is the selected one; the accepting side opens none. Until such a
+  path can open, packets from its remote address reach the connection on the old one. A direct
+  path of an older generation ranks behind the relay and custom transports, and the dialing side
+  closes it as soon as another validated path can carry the data (one never validated: once a new
+  direct path is validated). The NAT
   probes of both leave from the new generation. NAT rebinding needs nothing: the accepting side
   follows the new source.
 - **Discovery**: `add_peer_addr(addr, source)` keeps each source's addresses apart (an mDNS expiry,
