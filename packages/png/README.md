@@ -17,6 +17,8 @@ Pure-Pion RFC 2083 PNG codec built on `flate` (reusing its Slice-by-16 CRC-32 an
 - `probe_header(data : Bytes) -> Result[PngInfo, PngError]`
 - `decode(data : Bytes) -> Result[DecodedPng, PngError]`
 - `decode_with_limits(data : Bytes, limits : DecodeLimits) -> Result[DecodedPng, PngError]`
+- `validate(data : Bytes) -> Result[PngInfo, PngError]`
+- `validate_with_limits(data : Bytes, limits : DecodeLimits) -> Result[PngInfo, PngError]`
 - `decode_raw(data : Bytes, limits : DecodeLimits) -> Result[RawPng, PngError]`
 - `encode_rgba(width : Int, height : Int, rgba : Bytes) -> Result[Bytes, PngError]`
 - `encode_rgba_with_options(width : Int, height : Int, rgba : Bytes, opts : EncodeOptions) -> Result[Bytes, PngError]`
@@ -27,6 +29,19 @@ Pure-Pion RFC 2083 PNG codec built on `flate` (reusing its Slice-by-16 CRC-32 an
 - `PngRowWriter::write_rows(self, rgba : Bytes) -> Result[Unit, PngError]`
 - `PngRowWriter::rows_written(self) -> Int`
 - `PngRowWriter::finish(self) -> Result[Bytes, PngError]`
+
+## Validation since 0.1.5
+
+`validate` and `validate_with_limits` check a file without producing pixels.
+They accept and reject exactly what `decode` and `decode_with_limits` do, for
+every color type, bit depth and Adam7, with the same `PngInfo` or `PngError`:
+chunk order and CRCs, limits, the zlib stream, the exact scanline length and
+the filter byte of every row. The scanlines are still inflated into memory; no
+RGBA buffer is allocated and no filter is undone. `probe_header` is cheaper but
+does not look inside `IDAT`.
+
+RGB8 files without interlacing or a `tRNS` color key now unfilter straight into
+the RGBA output, one pixel at a time, with no row buffers in between.
 
 ## Row writer since 0.1.4
 
