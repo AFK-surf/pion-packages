@@ -1,0 +1,300 @@
+///| Pre-compiled prepared-statement cache for `UNION ALL ... ORDER BY ... [LIMIT ... OFFSET ...]`
+///| merge queries (direct, outer-wrapped, and subquery-wrapped ordered-limit branches).
+///| Eliminates per-step re-planning, schema re-binding, and per-row AST projection by reusing
+///| each branch's `PreparedSelectCore` and `PreparedSelectFastIndex` directly.
+
+import "sqlite_verify_core"
+
+struct PreparedCompoundMergeBranch {
+  core : PreparedSelectCore
+  fast_index : PreparedSelectFastIndex
+  branch_limit : Option[Expr]
+}
+
+struct PreparedCompoundMerge {
+  branches : Array[PreparedCompoundMergeBranch]
+  ob_indices : Array[(Int, Option[sqlite_verify_core::Collation])]
+  order_by : Array[OrderByItem]
+  out_cols : Array[String]
+  first_meta : Array[(Affinity, sqlite_verify_core::Collation)]
+  outer_projection : Option[Array[Int]]
+  limit_expr : Option[Expr]
+  offset_expr : Option[Expr]
+}
+
+fn eval_prepared_limit_opt[C : ReadCatalog](
+  catalog : C,
+  expr_opt : Option[Expr],
+  params : QueryParams,
+  eval_ctx : EvalCtx,
+) -> Result[Option[Int], SqlError] {
+  match expr_opt {
+    Some(le) => {
+      let lv = eval_expr_ctx(catalog, le, [], EvalRow::empty(), None, params, eval_ctx)?
+      let v = parse_strict_limit_int(lv)?
+      Ok(if v < 0L { None } else if v > 2147483647L { Some(2147483647) } else { Some(v.to_int()) })
+    }
+    None => Ok(None)
+  }
+}
+
+fn eval_prepared_offset[C : ReadCatalog](
+  catalog : C,
+  expr_opt : Option[Expr],
+  params : QueryParams,
+  eval_ctx : EvalCtx,
+) -> Result[Int, SqlError] {
+  match expr_opt {
+    Some(oe) => {
+      let ov = eval_expr_ctx(catalog, oe, [], EvalRow::empty(), None, params, eval_ctx)?
+      let v = parse_strict_limit_int(ov)?
+      Ok(if v < 0L { 0 } else if v > 2147483647L { 2147483647 } else { v.to_int() })
+    }
+    None => Ok(0)
+  }
+}
+
+fn clamp_prepared_cap(a : Option[Int], b : Option[Int]) -> Option[Int] {
+  match (a, b) {
+    (Some(x), Some(y)) => Some(if x < y { x } else { y })
+    (Some(x), None) => Some(x)
+    (None, Some(y)) => Some(y)
+    (None, None) => None
+  }
+}
+
+fn resolve_order_by_slot_sig(
+  ob : OrderByItem,
+  schema_cols : Array[BoundCol],
+  out_names : Array[String],
+  out_meta : Array[(Affinity, sqlite_verify_core::Collation)],
+  aliases : Array[(String, Expr)],
+  out_exprs : Array[Expr],
+) -> Option[(Int, sqlite_verify_core::Collation, Bool, Option[NullsOrder])] {
+  guard bind_order_by_keys([ob], out_names, out_meta, aliases, schema_cols) is Ok(keys) &&
+  keys.length() == 1 else { return None }
+  let (slot, coll) = match keys[0] {
+    OrderInputSlot(j, c) | OrderExpr(BoundColumn(j), c) => (j, c)
+    OrderOrdinal(j, c) | OrderOutputCol(j, c) =>
+    if j >= 0 && j < out_exprs.length() && out_exprs[j] is Column(t, n) &&
+    resolve_column_index(schema_cols, t, n) is Ok(Some(idx)) {
+      (idx, c)
+    } else { return None }
+    _ => return None
+  }
+  Some((slot, coll, ob.desc, ob.nulls))
+}
+
+fn nulls_order_equal(a : Option[NullsOrder], b : Option[NullsOrder]) -> Bool {
+  match (a, b) {
+    (None, None) | (Some(First), Some(First)) | (Some(Last), Some(Last)) => true
+    _ => false
+  }
+}
+
+///| Checks whether a wrapped subquery's `ORDER BY` produces the exact same ordering as
+///| the branch's required merge `ORDER BY` (same columns, direction, collation, and NULLS order).
+fn inner_order_by_matches_branch[C : ReadCatalog](
+  catalog : C,
+  inner_ob : Array[OrderByItem],
+  branch_ob : Array[OrderByItem],
+  inner_cols : Array[BoundCol],
+  sub_names : Array[String],
+  sub_exprs : Array[Expr],
+  sub_aliases : Array[(String, Expr)],
+  ctx : EvalCtx,
+) -> Bool {
+  if inner_ob.length() != branch_ob.length() || inner_ob.length() == 0 {
+    return false
+  }
+  let sub_meta : Array[(Affinity, sqlite_verify_core::Collation)] = []
+  for se in sub_exprs {
+    let aff = expr_affinity_ctx(catalog, se, inner_cols, ctx)
+    let coll = match expr_collation_ctx(se, inner_cols, ctx) {
+      Ok(Some(c)) => c
+      Ok(None) => sqlite_verify_core::Collation::Binary
+      Err(_) => return false
+    }
+    sub_meta.push((aff, coll))
+  }
+  let mut k = 0
+  while k < inner_ob.length() {
+    guard resolve_order_by_slot_sig(inner_ob[k], inner_cols, sub_names, sub_meta, sub_aliases, sub_exprs)
+    is Some((s1, c1, d1, n1)) else { return false }
+    guard resolve_order_by_slot_sig(branch_ob[k], inner_cols, [], [], [], [])
+    is Some((s2, c2, d2, n2)) else { return false }
+    if s1 != s2 || d1 != d2 || !collations_equal(c1, c2) || !nulls_order_equal(n1, n2) {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+///| Unwraps a `UNION ALL` branch of the form `SELECT cols FROM (SELECT ... FROM tbl WHERE ... [ORDER BY ... LIMIT k])`
+///| into a direct single-table `SelectStmt` plus optional original outer `(bnames, bexprs)`,
+///| `(inner_order_by, sub_names, sub_exprs, sub_aliases)`, and `branch_limit`.
+fn unwrap_simple_merge_branch[C : ReadCatalog](
+  catalog : C,
+  b : SelectStmt,
+  outer_meta : Array[OuterMeta],
+  ctes : Array[CteTable],
+  visited_views : Array[String],
+  ext : CatalogExtHooks,
+) -> Option[(
+  SelectStmt,
+  Option[(Array[String], Array[Expr])],
+  Option[(Array[OrderByItem], Array[String], Array[Expr], Array[(String, Expr)])],
+  Option[Expr],
+)] {
+  if b.from is Some(RefTable(_, _, _, _)) { return Some((b, None, None, None)) }
+  guard b.from is Some(RefSubquery(sub, _)) &&
+  b.with_clause is None && !b.distinct && b.values_rows is None && b.where_clause is None &&
+  b.group_by.length() == 0 && b.having is None && b.windows.length() == 0 &&
+  b.compound_terms.length() == 0 && b.order_by.length() == 0 && b.limit is None && b.offset is None &&
+  sub.from is Some(RefTable(_, _, _, _)) &&
+  sub.with_clause is None && !sub.distinct && sub.values_rows is None &&
+  sub.group_by.length() == 0 && sub.having is None && sub.windows.length() == 0 &&
+  sub.compound_terms.length() == 0 && sub.offset is None &&
+  !(sub.limit is Some(_) && sub.order_by.length() == 0) else { return None }
+  guard bind_from_schema_ctx(catalog, b.from, outer_meta, ctes, visited_views, ext) is Ok((sub_out_cols, _)) &&
+  expand_select_list(b.columns, sub_out_cols, from_ref=b.from) is Ok((bnames, bexprs, _)) &&
+  bind_from_schema_ctx(catalog, sub.from, outer_meta, ctes, visited_views, ext) is Ok((inner_cols, _)) &&
+  expand_select_list(sub.columns, inner_cols, from_ref=sub.from) is Ok((sub_names, sub_exprs, sub_aliases)) else {
+    return None
+  }
+  for se in sub_exprs {
+    if expr_contains_aggregate_ctx(se, ext) || expr_contains_window(se) { return None }
+  }
+  let mapped_cols : Array[SelectItem] = []
+  for k, be in bexprs {
+    guard be is Column(t, n) && resolve_column_index(sub_out_cols, t, n) is Ok(Some(slot)) &&
+    slot >= 0 && slot < sub_exprs.length() else { return None }
+    mapped_cols.push(SelectItem::Expr(sub_exprs[slot], Some(bnames[k]), bnames[k]))
+  }
+  let unwrapped_where = match sub.where_clause {
+    Some(w) => {
+      let resolved = substitute_aliases(w, inner_cols, sub_aliases)
+      if expr_refs_column(resolved, fn(t, n) {
+        t is None && !(resolve_column_index(inner_cols, None, n) is Ok(Some(_))) && str_array_contains_icase(bnames, n)
+      }) {
+        return None
+      }
+      Some(resolved)
+    }
+    None => None
+  }
+  let unwrapped = SelectStmt::{
+    ..sub,
+    columns: mapped_cols,
+    where_clause: unwrapped_where,
+    order_by: [],
+    limit: None,
+    offset: None,
+  }
+  let inner_ob_check = if sub.limit is Some(_) {
+    Some((sub.order_by, sub_names, sub_exprs, sub_aliases))
+  } else {
+    None
+  }
+  Some((unwrapped, Some((bnames, bexprs)), inner_ob_check, sub.limit))
+}
+
+fn build_prepared_compound_merge[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  ext : CatalogExtHooks,
+) -> Result[Option[PreparedCompoundMerge], SqlError] {
+  let plan_ext = CatalogExtHooks::{ ..ext, on_vm_step: None }
+  let plan_ctx = EvalCtx::empty().with_ext(plan_ext)
+  let (merged, plan, outer_projection, out_cols) = if stmt.compound_terms.length() > 0 {
+    match plan_compound_merge_union_all(catalog, stmt, stmt.limit is Some(_), QueryParams::empty(), plan_ctx, [], eqp_mode=true)? {
+      Some(p) => (stmt, p, None, p.first_cols)
+      None => return Ok(None)
+    }
+  } else {
+    match plan_wrapped_compound_merge(catalog, stmt, stmt.limit is Some(_), QueryParams::empty(), plan_ctx, [], eqp_mode=true)? {
+      Some((m, p, proj)) => {
+        guard bind_from_schema_ctx(catalog, stmt.from, [], [], [], plan_ext) is Ok((wcols, _)) &&
+        expand_select_list(stmt.columns, wcols, from_ref=stmt.from) is Ok((wnames, _, _)) else {
+          return Ok(None)
+        }
+        (m, p, Some(proj), wnames)
+      }
+      None => return Ok(None)
+    }
+  }
+  let branches : Array[PreparedCompoundMergeBranch] = []
+  for bi, br in plan.branches {
+    let hint_limit = match merged.limit { Some(_) => merged.limit; None => plan.branch_limits[bi] }
+    let b_stmt = SelectStmt::{ ..br, order_by: plan.branch_order_bys[bi], limit: hint_limit }
+    if select_core_needs_subquery_cache(b_stmt) { return Ok(None) }
+    let core = build_prepared_select_core(catalog, b_stmt, ext)?
+    guard core.fast_index is Some(fi) else { return Ok(None) }
+    branches.push(PreparedCompoundMergeBranch::{
+      core,
+      fast_index: fi,
+      branch_limit: plan.branch_limits[bi],
+    })
+  }
+  Ok(Some(PreparedCompoundMerge::{
+    branches,
+    ob_indices: plan.ob_indices,
+    order_by: merged.order_by,
+    out_cols,
+    first_meta: plan.first_meta,
+    outer_projection,
+    limit_expr: merged.limit,
+    offset_expr: merged.offset,
+  }))
+}
+
+fn try_execute_prepared_compound_merge[C : ReadCatalog](
+  catalog : C,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+  cm : PreparedCompoundMerge,
+) -> Result[Option[QueryResult], SqlError] {
+  let pre_evals : Array[StaticIndexEval] = Array::with_capacity(cm.branches.length())
+  for br in cm.branches {
+    let fi = br.fast_index
+    if fi.plan.has_tuple {
+      if ext.seek_index_tuple_range is None { return Ok(None) }
+    } else if fi.plan.reverse && ext.seek_index_range_reverse is None {
+      return Ok(None)
+    }
+    let ev = materialize_static_index_plan(fi.plan, params)
+    if ev is StaticFallback { return Ok(None) }
+    pre_evals.push(ev)
+  }
+  let eval_ctx = EvalCtx::empty().with_ext(ext)
+  let limit_opt = eval_prepared_limit_opt(catalog, cm.limit_expr, params, eval_ctx)?
+  let offset_n = eval_prepared_offset(catalog, cm.offset_expr, params, eval_ctx)?
+  let outer_cap : Option[Int] = match limit_opt {
+    Some(lim) => Some(saturating_add_limit_offset(offset_n, lim))
+    None => None
+  }
+  let branch_rows : Array[Array[Array[Value]]] = Array::with_capacity(cm.branches.length())
+  for bi, br in cm.branches {
+    let b_lim = eval_prepared_limit_opt(catalog, br.branch_limit, params, eval_ctx)?
+    let b_cap = clamp_prepared_cap(outer_cap, b_lim)
+    let rows = if limit_opt is Some(0) || b_cap is Some(0) {
+      []
+    } else {
+      match try_execute_fast_select_rows(
+        catalog, None, b_cap, params, ext, br.core, br.fast_index, pre_eval=Some(pre_evals[bi]),
+      )? {
+        Some(r) => r
+        None => return Ok(None)
+      }
+    }
+    branch_rows.push(rows)
+  }
+  if limit_opt is Some(0) {
+    return Ok(Some(QueryResult::{ columns: cm.out_cols, rows: [] }))
+  }
+  let final_rows = merge_sorted_compound_branches(
+    branch_rows, cm.ob_indices, cm.order_by, cm.first_meta, limit_opt, offset_n, cm.outer_projection, ext,
+  )?
+  Ok(Some(QueryResult::{ columns: cm.out_cols, rows: final_rows }))
+}
