@@ -682,6 +682,125 @@ fn writes_file(stmt : sqlite_sql::Stmt) -> Bool {
   }
 }
 
+fn has_trigger_event(catalog : StorageCatalog, table_name : String, want : Int) -> Bool {
+  for trig in catalog.list_triggers(table_name) {
+    match (want, trig.event) {
+      (0, TrigInsert) | (1, TrigDelete) | (2, TrigUpdate(_)) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn table_has_secondary_indexes(catalog : StorageCatalog, table_name : String) -> Bool {
+  let without_rowid = match catalog.get_table(table_name) { Some(t) => t.without_rowid; None => false }
+  for idx in catalog.list_indexes(table_name) {
+    if !(without_rowid && idx.origin == "pk") { return true }
+  }
+  false
+}
+
+fn table_has_replace_conflict(catalog : StorageCatalog, table_name : String) -> Bool {
+  guard catalog.get_table(table_name) is Some(table) else { return false }
+  if table.pk_conflict is Replace { return true }
+  for action in table.unique_conflicts { if action is Replace { return true } }
+  for col in table.columns { if col.pk_conflict is Replace || col.unique_conflict is Replace { return true } }
+  false
+}
+
+fn table_has_fk_write(catalog : StorageCatalog, table_name : String, is_update : Bool, include_child : Bool) -> Bool {
+  if !catalog.get_foreign_keys() { return false }
+  if include_child && catalog.get_table(table_name) is Some(t) && t.foreign_keys.length() > 0 { return true }
+  let (_, bare) = split_qualified_name(table_name)
+  for child in catalog.list_tables() {
+    let self_ref = sqlite_sql::ascii_eq_ignore_case(child.name, bare)
+    for fk in child.foreign_keys {
+      if sqlite_sql::ascii_eq_ignore_case(fk.ref_table, bare) {
+        if include_child || self_ref { return true }
+        let act = if is_update { fk.on_update } else { fk.on_delete }
+        if act is Cascade || act is SetNull || act is SetDefault { return true }
+      }
+    }
+  }
+  false
+}
+
+fn expr_references_column(expr : sqlite_sql::Expr) -> Bool {
+  match expr {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) | RaiseExpr(_, _) => false
+    Column(_, _) | BoundColumn(_) | ColumnSlot(_, _, _) | Subquery(_) | Exists(_, _) | InSubquery(_, _, _) => true
+    Unary(_, a) | IsNull(a, _) | IsBool(a, _, _) | Cast(a, _) | Collate(a, _) => expr_references_column(a)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) => expr_references_column(a) || expr_references_column(b)
+    Between(a, b, c, _) => expr_references_column(a) || expr_references_column(b) || expr_references_column(c)
+    Like(a, b, esc, _) => expr_references_column(a) || expr_references_column(b) || (esc is Some(e) && expr_references_column(e))
+    InList(a, items, _) => {
+      if expr_references_column(a) { return true }
+      for item in items { if expr_references_column(item) { return true } }
+      false
+    }
+    Case(base, whens, els) => {
+      if base is Some(b) && expr_references_column(b) { return true }
+      for pair in whens { if expr_references_column(pair.0) || expr_references_column(pair.1) { return true } }
+      els is Some(e) && expr_references_column(e)
+    }
+    Call(_, _, args, _) | RowValue(args) | WindowCall(_, _, args, _, _, _, _) => {
+      for arg in args { if expr_references_column(arg) { return true } }
+      false
+    }
+    MatchRowids(_, _, _) => true
+  }
+}
+
+fn is_single_row_pk_where(catalog : StorageCatalog, table_name : String, index_hint : sqlite_sql::IndexHint, where_clause : Option[sqlite_sql::Expr]) -> Bool {
+  if index_hint is NotIndexed { return false }
+  guard where_clause is Some(expr) else { return false }
+  guard catalog.get_table(table_name) is Some(table) else { return false }
+  let col_name = match expr {
+    Binary(Eq, Column(_, c), rhs) if !expr_references_column(rhs) => Some(c)
+    Binary(Eq, lhs, Column(_, c)) if !expr_references_column(lhs) => Some(c)
+    _ => None
+  }
+  guard col_name is Some(c) else { return false }
+  if !table.without_rowid && (sqlite_sql::ascii_eq_ignore_case(c, "rowid") || sqlite_sql::ascii_eq_ignore_case(c, "_rowid_") || sqlite_sql::ascii_eq_ignore_case(c, "oid")) {
+    return true
+  }
+  table.primary_key_columns.length() == 1 && sqlite_sql::ascii_eq_ignore_case(table.primary_key_columns[0], c)
+}
+
+// Match C SQLite's sqlite3VdbeHalt rule: on SQLITE_FULL, roll back only the
+// statement savepoint (keeping an explicit outer transaction open) when the
+// statement uses a statement journal; otherwise roll back the outer tx.
+fn stmt_uses_statement_journal(catalog : StorageCatalog, stmt : sqlite_sql::Stmt, analyze_had_stat1 : Bool) -> Bool {
+  if is_schema_edit(stmt) || stmt is AlterTable(_, _, _) { return true }
+  match stmt {
+    Analyze(_) => !analyze_had_stat1
+    Insert(ins) => {
+      if ins.source is SelectSource(_) || (ins.source is Values(rows) && rows.length() > 1) { return true }
+      if catalog.get_view(ins.table_name) is Some(_) || has_trigger_event(catalog, ins.table_name, 0) { return true }
+      let mut has_do_update = false
+      for clause in ins.on_conflict { if clause.action is DoUpdate(_, _) { has_do_update = true; break } }
+      if has_do_update && (has_trigger_event(catalog, ins.table_name, 2) || table_has_secondary_indexes(catalog, ins.table_name) || table_has_fk_write(catalog, ins.table_name, true, true)) {
+        return true
+      }
+      let has_replace = ins.or_action is Some(Replace) || table_has_replace_conflict(catalog, ins.table_name)
+      has_replace && (has_trigger_event(catalog, ins.table_name, 1) || table_has_secondary_indexes(catalog, ins.table_name))
+    }
+    Update(upd) => {
+      if upd.from is Some(_) || catalog.get_view(upd.table_name) is Some(_) || has_trigger_event(catalog, upd.table_name, 2) { return true }
+      if table_has_fk_write(catalog, upd.table_name, true, false) { return true }
+      let has_replace = upd.or_action is Some(Replace) || table_has_replace_conflict(catalog, upd.table_name)
+      if has_replace && (has_trigger_event(catalog, upd.table_name, 1) || table_has_secondary_indexes(catalog, upd.table_name)) { return true }
+      !is_single_row_pk_where(catalog, upd.table_name, upd.index_hint, upd.where_clause)
+    }
+    Delete(del) => {
+      if catalog.get_view(del.table_name) is Some(_) || has_trigger_event(catalog, del.table_name, 1) { return true }
+      if table_has_fk_write(catalog, del.table_name, false, false) { return true }
+      !is_single_row_pk_where(catalog, del.table_name, del.index_hint, del.where_clause)
+    }
+    _ => false
+  }
+}
+
 fn returns_rows(stmt : sqlite_sql::Stmt) -> Bool {
   match stmt {
     Insert(insert) => insert.returning.length() > 0
@@ -999,7 +1118,8 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
   if sql_result(catalog.validate_qualified_dml_or_drop(stmt))? is Some(done) {
     return Ok(done)
   }
-  let outer = if is_schema_edit(stmt) { Some(sql_result(catalog.begin_stmt_savepoint())?) } else { None }
+  let analyze_had_stat1 = stmt is Analyze(_) && catalog.get_table("sqlite_stat1") is Some(_)
+  let outer = if is_schema_edit(stmt) || stmt is Analyze(_) { Some(sql_result(catalog.begin_stmt_savepoint())?) } else { None }
   let ext = catalog.ext_hooks()
   let mut read_started = false
   let mut progress_ops = 0
@@ -1109,7 +1229,12 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
       Err(_) => sql_result(catalog.rollback_stmt_savepoint(token))?
     }
   }
-  if (result is Err(sqlite_sql::SqlError::Runtime("interrupted")) || result is Err(sqlite_sql::SqlError::Runtime("database or disk is full"))) && writes_file(stmt) && catalog.in_transaction() && catalog.txn is Some(_) {
+  let rollback_outer_on_error = match result {
+    Err(sqlite_sql::SqlError::Runtime("interrupted")) => true
+    Err(sqlite_sql::SqlError::Runtime("database or disk is full")) => !stmt_uses_statement_journal(catalog, stmt, analyze_had_stat1)
+    _ => false
+  }
+  if rollback_outer_on_error && writes_file(stmt) && catalog.in_transaction() && catalog.txn is Some(_) {
     let _ = catalog.finish_txn(false)
     self.read_tx = false
     self.write_tx_reserved = false
