@@ -99,8 +99,8 @@ ep.flush(now_us)                                                  // after queui
   (`recvmmsg`, UDP GRO); both compare the magics as single little-endian loads.
 - **Paths**: QUIC sees real transport paths. A UDP path is the socket generation and the remote IP
   and port (so QUIC address tokens bind to the IP); a relay path is the relay and the peer id.
-  A dial starts on the peer's best known path — the Disco-validated direct address, else its
-  relay, else its first direct address.
+  A dial starts on the peer's Disco-validated direct address, else on its first registered custom
+  transport, its relay or its first direct address (see `custom_before_relay`).
 - **Disco**: one `disco::PeerPathState` per peer. Envelopes are NaCl boxes between the X25519
   forms of the two endpoint ids, so an envelope authenticates its claimed sender; relayed
   envelopes must also come from that sender. Pings, pongs and CallMeMaybe (honoured only through
@@ -135,8 +135,9 @@ example 600000 for long-lived connections). With a peer that negotiates multipat
   `holepunch_interval_ms` (5000) while no direct path works. The accepting side advertises its
   candidates (bound, STUN, port-mapped and QUIC-observed addresses) with ADD_ADDRESS.
 - Both sides mark the best validated path available — the lowest-RTT direct path, else a custom
-  transport, else the relay — and the others backup; QUIC sends on the available path and moves
-  to a backup path as soon as it fails, so streams and DATAGRAMs continue across the switch.
+  transport, else the relay (`custom_before_relay: false` swaps the last two) — and the others
+  backup; QUIC moves to a backup path as soon as the available one fails, so streams and
+  DATAGRAMs continue across the switch.
   `Event::ConnectionPath` reports the path data goes on, `connection_path(handle)` returns it and
   `connection_paths(handle)` lists every path (kind, validated, status, RTT). A dead path is
   abandoned after the path idle timeout; the relay stays as the fallback.
@@ -159,10 +160,15 @@ path, and on a multipath connection custom paths run next to relay and direct pa
 to a direct UDP path once NAT traversal finds one and back to the custom transport when it dies.
 Datagrams from unregistered transports or with oversized addresses are counted as invalid.
 
+`custom_before_relay` (0.3.10) sets the order while no direct path is validated. `true` (default): a dial
+starts on custom, relay, then an unvalidated direct address, and custom outranks the relay. `false`:
+relay, unvalidated direct address, then custom (the dial order of 0.3.9), and the relay outranks
+custom. Set both peers alike.
+
 ### Transfer settings (0.3.9)
 
 These `EndpointConfig` fields apply to dialed and accepted connections alike. The
-defaults keep the behaviour of 0.3.8. Requires `quic` 0.3.16.
+defaults keep the behaviour of 0.3.8. Requires `quic` 0.3.19.
 
 | Field | Default | Effect |
 | --- | --- | --- |
@@ -205,12 +211,6 @@ with addresses of at most 255 bytes, QUIC-observed addresses (4) and paths a dia
 QUIC bounds paths, connection IDs per path and NAT traversal addresses itself. Malformed input of any kind is counted and dropped,
 never a panic. No top-level state is mutable: every value is `Send` (`thread_smoke`).
 
-## Multipath batch handling (0.3.7)
-
-Stable data batches skip primary path queries. Status changes, validation,
-abandonment and time-dependent failover still trigger path checks.
-See the [batch and immediate driver results](BENCHMARKS.md#iroh_endpoint-v037).
-
 ## Batched UDP and output (0.3.5)
 
 With `quic` 0.3.11 or later, transfer each exclusive UDP buffer to
@@ -239,7 +239,7 @@ and now gives that buffer to QUIC for in-place decryption. Custom transports kee
 
 ## Tests
 
-119 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
+126 tests (`pionc test packages/iroh_endpoint`, also under `--target wasm32`):
 
 - `key_test.pion`: public keys, X25519 scalars, Montgomery forms and signatures of three seeds
   produced by `ed25519-dalek` 2.2; the `iroh::tls::name` snapshot and round trip; refused names,
@@ -269,10 +269,11 @@ and now gives that buffer to QUIC for in-place decryption. Custom transports kee
   keeps alive; the direct path dies mid-transfer (both directions intact, no reconnect) and comes
   back; known direct addresses opening a path once UDP works; a direct dial keeping the relay as
   a validated backup and failing over to it; QUIC address discovery reporting the NAT mapping as
-  a candidate; a custom transport dial upgraded to direct UDP and falling back to the custom
-  transport; custom transport limits and encoding (a custom remote never parses as an IP address,
-  a 9-byte address never leaves as UDP, empty addresses are refused); the timer settings and their bounds; a peer without
-  multipath (Disco migration); a short path idle timeout.
+  a candidate; a custom transport dial upgraded to direct UDP and falling back; both
+  `custom_before_relay` orders (first packets, backup, failover, late relay); custom transport limits
+  and encoding (a custom remote never parses as an IP address, a 9-byte address never leaves as
+  UDP, empty addresses are refused); the timer settings and their bounds; a peer without multipath
+  (Disco migration, relay fallback); a short path idle timeout.
 - `transfer_test.pion`: the transfer settings and their bounds on both sides, a stopped reader in
   each direction (blocked at the window, resumed by released credit), stream resets and stops.
 - `security_test.pion`: forged and invalid Disco senders, unknown-sender caps and rate limits
@@ -294,7 +295,7 @@ not a browser end-to-end test.
 sessions and must reproduce the main thread's transcripts.
 
 The [0.3.8 README](https://github.com/AFK-surf/pion-packages/blob/fda4fa7441b0b7949fc4cb8fd784f6617b744865/packages/iroh_endpoint/README.md#quic-output-reuse-036)
-also has the notes on 0.3.1, 0.3.2, 0.3.6 and 0.3.8, none with an API change.
+also has the notes on 0.2.0 (the new `identity_mode` field), 0.3.1, 0.3.2, 0.3.6 to 0.3.8.
 
 ## Migrating to 0.3.0
 
@@ -309,12 +310,6 @@ also has the notes on 0.3.1, 0.3.2, 0.3.6 and 0.3.8, none with an API change.
   unchanged); `PathKind::Custom`, `Output::Custom`, `AddrSource::Qad` / `Nat`, `Limits.max_custom_transports`
   and `Stats.custom_rx` / `custom_tx` are new: exhaustive matches on `PathKind`, `Output` and
   `AddrSource` need arms for them.
-
-## Migrating to 0.2.0
-
-`EndpointConfig` has the new field `identity_mode` (default `X509SelfSigned`, the 0.1.0 behavior);
-literals built with `..EndpointConfig::new(..)` are unchanged. Accepting endpoints now also accept
-RFC 7250 raw public key clients.
 
 ## Real-network interop
 
