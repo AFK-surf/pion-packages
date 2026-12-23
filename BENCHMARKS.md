@@ -159,7 +159,7 @@ Linux x86_64, AMD Ryzen 7 7745HX，sctp 0.1.0，Pion `ad7ef8e3` release 对 sctp
 
 ### prop
 
-Linux x86_64 (8 vCPU paravirtual VM)，`prop` `0.1.1`，Pion `a20749c6` release 对 Node.js v24.22.1。工作负载：`100k tape draws + 256-step ddmin shrink + 501-state BFS`（100,501 ops）。预热 1 轮，交替采样 5 轮，stdout（56 B）逐字节一致。共享宿主采集（采样前 1 分钟负载 7.86），计时含进程启动，Node.js 基线含 BigInt 运算与运行时启动开销。[复现脚本](packages/prop/bench/run_bench.sh) · [原始样本与 SHA-256](docs/data/prop_bench.json)
+Linux x86_64 (8 vCPU paravirtual VM)，`prop` `0.1.2`，Pion `a20749c6` release 对 Node.js v24.22.1。工作负载：`100k tape draws + 256-step ddmin shrink + 501-state BFS`（100,501 ops）。预热 1 轮，交替采样 5 轮，stdout（56 B）逐字节一致。共享宿主采集（采样前 1 分钟负载 7.86），计时含进程启动，Node.js 基线含 BigInt 运算与运行时启动开销。[复现脚本](packages/prop/bench/run_bench.sh) · [原始样本与 SHA-256](docs/data/prop_bench.json)
 
 | 实现 | 中位数 (ms) | Min (ms) | P95 (ms) | ns/op | 峰值 RSS (MiB) | 倍率 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
