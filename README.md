@@ -2,7 +2,7 @@
 
 Pion 生态包仓库与内置 Git-Index Registry（`AFK-surf/pion-packages`）。
 
-各包的可移植路径以 Pion 实现，测试移植自上游官方套件，并与上游参考实现做同机基准对比。[`crypto_accel`](packages/crypto_accel) 在支持的原生目标调用 AES-GCM 硬件指令，其余目标由纯 Pion `crypto` 提供同一套 AEAD 行为。
+各包的可移植路径以 Pion 实现，测试依据许可兼容的上游套件、公开标准或洁净室规格编写，并与参考实现做同机对比。[`crypto_accel`](packages/crypto_accel) 在支持的原生目标调用 AES-GCM 硬件指令，其余目标由纯 Pion `crypto` 提供同一套 AEAD 行为。
 
 ## 安装
 
@@ -87,9 +87,9 @@ sh scripts/verify-lean.sh <package-name>
 
 移植、验收和发布规则见 [`AGENTS.md`](AGENTS.md)。主要步骤：
 
-1. **Red**：移植上游测试套件与测试向量，加上 API 桩代码，确认编译通过且测试失败。
+1. **Red**：按仓规准备许可兼容的上游测试、公开标准向量或合成夹具，加上 API 桩代码，确认编译通过且测试失败。
 2. **Green**：完成实现，通过 Native 格式化、检查和测试，以及 Wasm32 编译。
-3. **基准**：在 `packages/<name>/bench/` 与上游参考实现做同输入对比，结果同步到 `BENCHMARKS.md`。
+3. **基准**：在 `packages/<name>/bench/` 与参考实现做同输入对比。存在协议或许可证冲突时仅调用外部独立二进制做黑盒对比。结果同步到 `BENCHMARKS.md`。
 4. **注册**：添加 `index/<name>.toml` 并更新 `pion.toml`，在 `scripts/gen_catalog.py` 补齐元数据，然后重新生成目录与本页：
 
    ```sh
