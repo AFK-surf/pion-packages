@@ -1,0 +1,120 @@
+///| Record-header metadata length fast path for `SUM`/`TOTAL(LENGTH(col))`.
+
+pub fn value_length(v : Value) -> Option[Int64] {
+  match v {
+    Null => None
+    Blob(b) => Some(b.length().to_int64())
+    Text(s) => Some(utf8_codepoints_cstr(s).length().to_int64())
+    other => Some(utf8_codepoints_cstr(value_to_text(other)).length().to_int64())
+  }
+}
+
+struct LengthAggProj {
+  col_idx : Int
+  is_total : Bool
+  fallbacks : Array[Expr]
+}
+
+fn is_const_fallback_expr(e : Expr) -> Bool {
+  match e {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true
+    Unary(_, inner) | Cast(inner, _) | Collate(inner, _) => is_const_fallback_expr(inner)
+    _ => false
+  }
+}
+
+fn unwrap_coalesce_fallback(expr : Expr) -> Option[(Expr, Array[Expr], Option[(String, Int)])] {
+  guard expr is Call(name, false, args, false) else { return Some((expr, [], None)) }
+  let up = ascii_upper_string(name)
+  if !((up == "COALESCE" && args.length() >= 2) || (up == "IFNULL" && args.length() == 2)) { return Some((expr, [], None)) }
+  let fallbacks : Array[Expr] = []
+  for i in 1..<args.length() {
+    if !is_const_fallback_expr(args[i]) { return None }
+    fallbacks.push(args[i])
+  }
+  Some((args[0], fallbacks, Some((name, args.length()))))
+}
+
+fn match_length_agg_expr(expr : Expr, schema : TableSchema, schema_cols : Array[BoundCol], ctx : EvalCtx) -> Option[LengthAggProj] {
+  guard unwrap_coalesce_fallback(expr) is Some((inner, fallbacks, wrapper)) else { return None }
+  if wrapper is Some((wname, warity)) && ext_has_scalar(ctx.ext, wname, warity) { return None }
+  let (agg_name, agg_args) = match inner {
+    Call(n, false, a, false) => (n, a)
+    WindowCall(n, false, a, false, ob, None, None) if ob.length() == 0 => (n, a)
+    _ => return None
+  }
+  if agg_args.length() != 1 || ext_has_aggregate(ctx.ext, agg_name, 1) { return None }
+  let agg_up = ascii_upper_string(agg_name)
+  let is_total = if agg_up == "SUM" { false } else if agg_up == "TOTAL" { true } else { return None }
+  guard agg_args[0] is Call(fn_name, false, fn_args, false) && fn_args.length() == 1 &&
+  ascii_eq_ignore_case(fn_name, "LENGTH") && !ext_has_scalar(ctx.ext, fn_name, 1) else { return None }
+  let col_idx = match fn_args[0] {
+    ColumnSlot(ci, _, _) | BoundColumn(ci) if ci >= 0 && ci < schema.columns.length() => ci
+    Column(q, cn) => match resolve_column_index(schema_cols, q, cn) {
+      Ok(Some(ci)) if ci >= 0 && ci < schema.columns.length() => ci
+      _ => return None
+    }
+    _ => return None
+  }
+  if !schema.without_rowid && (match schema.rowid_alias_col { Some(alias) => alias == col_idx; None => false }) { return None }
+  Some(LengthAggProj::{ col_idx, is_total, fallbacks })
+}
+
+fn try_exec_length_agg_fast[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, schema_cols : Array[BoundCol], out_names : Array[String],
+  proj_exprs : Array[Expr], out_meta : Array[(Affinity, sqlite_verify_core::Collation)],
+  resolved_where : Option[Expr], limit_opt : Option[Int], eff_offset_n : Int,
+  skip_offset : Option[Array[Int]], params : QueryParams, ctx : EvalCtx,
+) -> Result[Option[(QueryResult, Array[(Affinity, sqlite_verify_core::Collation)], Array[Array[Int]])], SqlError] {
+  guard resolved_where is None && ctx.ext.scan_table_col_length_each is Some(scan_fn) else { return Ok(None) }
+  guard stmt.from is Some(RefTable(None, table_name, _, hint)) && !(hint is IndexedBy(_)) && !(hint is NotIndexed) else { return Ok(None) }
+  if find_cte_in_list(ctx.ctes, table_name) is Some(_) || catalog.get_view(table_name) is Some(_) || ext_is_vtab(ctx.ext, table_name) { return Ok(None) }
+  guard catalog.get_table(table_name) is Some(schema) && proj_exprs.length() > 0 else { return Ok(None) }
+  let projs : Array[LengthAggProj] = []
+  let mut target_col = -1
+  for pe in proj_exprs {
+    guard match_length_agg_expr(pe, schema, schema_cols, ctx) is Some(p) else { return Ok(None) }
+    if target_col < 0 { target_col = p.col_idx } else if target_col != p.col_idx { return Ok(None) }
+    projs.push(p)
+  }
+  let mut count = 0L
+  let mut int_sum = 0L
+  let mut overflowed = false
+  let mut r_sum = 0.0
+  let mut r_err = 0.0
+  let ran = scan_fn(table_name, target_col, fn(len_opt) {
+    tick_vm_step(ctx.ext)?
+    if len_opt is Some(n) {
+      count = count + 1L
+      if !overflowed && !((n > 0L && int_sum > i64_max() - n) || (n < 0L && int_sum < i64_min() - n)) {
+        int_sum = int_sum + n
+      } else {
+        let (s0, e0) = if !overflowed { overflowed = true; kahan_init_int64(int_sum) } else { (r_sum, r_err) }
+        let (ns, ne) = kahan_add_int64(s0, e0, n)
+        r_sum = ns; r_err = ne
+      }
+    }
+    Ok(true)
+  })?
+  if !ran { return Ok(None) }
+  let out_row : Array[Value] = []
+  let out_sub : Array[Int] = []
+  for p in projs {
+    let mut v : Value = if p.is_total {
+      if count == 0L { Real(0.0) } else if !overflowed { Real(int_sum.to_double()) } else { Value::from_double(r_sum + r_err) }
+    } else if count == 0L { Null }
+    else if !overflowed { Integer(int_sum) }
+    else { return Err(Runtime("integer overflow")) }
+    if v.is_null() {
+      for fb in p.fallbacks {
+        let fv = eval_expr_ctx(catalog, fb, schema_cols, EvalRow::empty(), None, params, ctx)?
+        if !fv.is_null() { v = fv; break }
+      }
+    }
+    out_row.push(v)
+    out_sub.push(0)
+  }
+  if skip_offset is Some(box) && box[0] > 0 { box[0] = box[0] - 1; return Ok(Some((QueryResult::{ columns: out_names, rows: [] }, out_meta, []))) }
+  if eff_offset_n > 0 || limit_opt is Some(0) { return Ok(Some((QueryResult::{ columns: out_names, rows: [] }, out_meta, []))) }
+  Ok(Some((QueryResult::{ columns: out_names, rows: [out_row] }, out_meta, [out_sub])))
+}
