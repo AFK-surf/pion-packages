@@ -163,8 +163,8 @@ three as iroh 1.x does. Codepoints are those of noq-proto 1.7, the QUIC core of 
   (`multipath_nonce`). `open_path_us(path, status, now_us)` opens and validates a path
   (`PathEvent::Opened`); a path the peer opens is created by its first packet and validated with
   PATH_CHALLENGE (3× anti-amplification on the server). `set_path_status`, `close_path`,
-  `paths()`, `primary_path()`: stream data and DATAGRAMs go on the validated path both sides
-  mark available, and move to another path as soon as it fails (two unanswered PTOs and 200 ms of
+  `paths()`, `primary_path()`: data goes on the best validated path (our status first, the peer's
+  breaks ties) and moves to another as soon as it fails (two unanswered PTOs and 200 ms of
   silence); frames in flight on an abandoned path are retransmitted on the others, so streams and
   DATAGRAMs continue. Connection IDs per path are requested with `PathEvent::IdsNeeded` and
   issued with `add_path_connection_id` (`QuicEndpoint` does both itself). Abandoning a path
@@ -253,16 +253,16 @@ failure, a black-holed path failing over mid-transfer in both directions, remote
 MAX_PATH_ID after an abandon, per-path observed addresses and their deduplication and roles,
 NAT traversal rounds that open a path or not, keep-alives and the path idle timeout,
 anti-amplification on a new path, bounds of `open_path`, DATAGRAM and streams across a path
-switch, and a key update with two paths. `multipath_hardening_test.pion` (11 tests) adds
+switch, and a key update with two paths. `multipath_hardening_test.pion` (19 tests) adds
 adversarial regressions: forged packets on new paths (no path, no reply, no 60× amplification),
 3× anti-amplification on paths the peer opens, forged packets that must not keep a dead path
 alive, PTO probes on a backup path, per-path CID retirement, key update across paths,
-path-bound address reports, NAT traversal round limits and more than 64 path IDs.
+path-bound address reports, NAT round limits, path status order and 64+ path IDs.
 `migration_test.pion` checks which rebindings keep congestion and RTT state (IPv4 and IPv6 port
 changes) and which restart it (a new IP, a new CID on path 0 or on a multipath path, a new local
 address, opaque remotes of other lengths), consecutive rebindings that fall back, a spoofed port
 on the client's IP, and a DATAGRAM echo on a 200 µs virtual-clock loopback that rebinds halfway
-without stalling. `transfer_limits_test.pion` checks the transfer limits. 225 tests in all.
+without stalling. `transfer_limits_test.pion` checks the transfer limits. 250 tests in all.
 
 Interoperability peers over real localhost UDP on Linux, with `pionc` on PATH:
 
