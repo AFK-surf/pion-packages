@@ -1,0 +1,494 @@
+///| Single-reference non-recursive CTE inlining, simple FROM-subquery flattening,
+///| and recursive CTE EXPLAIN QUERY PLAN alignment with SQLite 3.55.0.
+
+fn cte_is_self_recursive(cte : CteDef) -> Bool {
+  for term in cte.query.compound_terms {
+    if select_references_table_any(term.1, cte.name) { return true }
+  }
+  false
+}
+
+///| Prepares a `SELECT` statement's `WITH` clause for execution: validates
+///| short-circuited predicates before pruning, inlines single-reference
+///| non-recursive CTEs, and materializes any remaining CTEs.
+fn prepare_select_with_ctes[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  params : QueryParams,
+  ctx_in : EvalCtx,
+  visited_views : Array[String],
+) -> Result[(SelectStmt, EvalCtx), SqlError] {
+  let stmt = if stmt.with_clause is Some(_) && stmt.where_clause is Some(where_clause) &&
+  fold_boolean_short_circuit(where_clause) is Some(predicate) {
+    validate_select_ctx(catalog, stmt, execution_outer_meta(ctx_in), ctx_in.ctes, visited_views, ctx_in.ext)?
+    SelectStmt::{ ..stmt, where_clause: Some(predicate) }
+  } else { stmt }
+  let stmt = inline_single_ref_ctes(stmt)
+  let ctx = match stmt.with_clause {
+    Some(wc) => ctx_in.with_ctes(eval_with_clause_for_select(catalog, wc, Some(stmt), params, ctx_in, visited_views)?)
+    None => ctx_in
+  }
+  Ok((stmt, ctx))
+}
+
+///| Inlines non-recursive CTEs referenced exactly once (unless `AS MATERIALIZED`).
+fn inline_single_ref_ctes(stmt : SelectStmt) -> SelectStmt {
+  guard stmt.with_clause is Some(wc) else { return stmt }
+  let seen : Map[String, Bool] = Map::new()
+  let ctes : Array[Option[CteDef]] = []
+  for cte in wc.ctes {
+    let key = ascii_lower_string(cte.name)
+    if seen.get(key) is Some(_) { return stmt }
+    seen.set(key, true)
+    ctes.push(Some(cte))
+  }
+  let mut body = SelectStmt::{ ..stmt, with_clause: None }
+  for i in 0..<ctes.length() {
+    guard ctes[i] is Some(cte) && !(cte.materialized is CteMaterialized) &&
+    !cte_is_self_recursive(cte) && !select_references_table_any(cte.query, cte.name) else { continue }
+    let (body_refs, body_blocked) = count_cte_refs_select(body, cte.name, false)
+    let mut total_refs = body_refs
+    let mut blocked = body_blocked
+    let mut target_cte = -1
+    for j in 0..<ctes.length() {
+      if j != i && ctes[j] is Some(other) {
+        let (refs, b) = count_cte_refs_select(other.query, cte.name, false)
+        if refs > 0 {
+          total_refs = total_refs + refs
+          target_cte = j
+          if cte_is_self_recursive(other) {
+            for t in other.query.compound_terms {
+              if select_references_table_any(t.1, other.name) && count_cte_refs_select(t.1, cte.name, false).0 > 0 { blocked = true }
+            }
+          }
+        }
+        if b { blocked = true }
+      }
+    }
+    if total_refs == 1 && !blocked {
+      let inlined_query = inline_single_ref_ctes(cte.query)
+      if apply_cte_column_aliases(CteDef::{ ..cte, query: inlined_query }) is Some(rep) {
+        if body_refs == 1 {
+          body = subst_cte_in_select(body, cte.name, rep)
+        } else if target_cte >= 0 && ctes[target_cte] is Some(other) {
+          ctes[target_cte] = Some(CteDef::{ ..other, query: subst_cte_in_select(other.query, cte.name, rep) })
+        }
+        ctes[i] = None
+      }
+    }
+  }
+  let kept : Array[CteDef] = []
+  for item in ctes { if item is Some(cte) { kept.push(cte) } }
+  let next_wc = if kept.length() > 0 { Some(WithClause::{ recursive: wc.recursive, ctes: kept }) } else { None }
+  SelectStmt::{ ..body, with_clause: next_wc }
+}
+
+fn count_cte_refs_select(sel : SelectStmt, name : String, in_nested_with : Bool) -> (Int, Bool) {
+  let count = [0]
+  let blocked = [false]
+  let rec = fn(sub : SelectStmt, nested_w : Bool) {
+    let (c, b) = count_cte_refs_select(sub, name, nested_w)
+    count[0] = count[0] + c
+    if b { blocked[0] = true }
+  }
+  let next_nested = match sel.with_clause {
+    Some(wc) => {
+      for cte in wc.ctes { if ascii_eq_ignore_case(cte.name, name) { return (0, false) } }
+      for cte in wc.ctes { rec(cte.query, true) }
+      true
+    }
+    None => in_nested_with
+  }
+  let sub_visit = fn(sub : SelectStmt) { rec(sub, next_nested) }
+  let expr_visit = fn(e : Expr) { visit_expr_subqueries(e, sub_visit, visit_in=sub_visit) }
+  if sel.from is Some(tref) { count_cte_refs_tref(tref, name, next_nested, count, blocked, expr_visit, sub_visit) }
+  collect_select_items(sel.columns, expr_visit)
+  if sel.values_rows is Some(vrows) { for row in vrows { for e in row { expr_visit(e) } } }
+  visit_optional_expr(sel.where_clause, expr_visit)
+  for g in sel.group_by { expr_visit(g) }
+  visit_optional_expr(sel.having, expr_visit)
+  for wd in sel.windows { collect_window_tables(wd.spec, expr_visit) }
+  for ob in sel.order_by { expr_visit(ob.expr) }
+  visit_optional_expr(sel.limit, expr_visit)
+  visit_optional_expr(sel.offset, expr_visit)
+  for term in sel.compound_terms { rec(term.1, next_nested) }
+  (count[0], blocked[0])
+}
+
+fn count_cte_refs_tref(tref : TableRef, name : String, next_nested : Bool, count : Array[Int], blocked : Array[Bool], expr_visit : (Expr) -> Unit, sub_visit : (SelectStmt) -> Unit) -> Unit {
+  match tref {
+    RefTable(None, tbl, _, hint) if ascii_eq_ignore_case(tbl, name) => {
+      count[0] = count[0] + 1
+      if next_nested || !(hint is NoIndexHint) { blocked[0] = true }
+    }
+    RefTableValued(_, args, _) => { for arg in args { expr_visit(arg) } }
+    RefSubquery(sub, _) => sub_visit(sub)
+    RefJoin(l, _, r, cond) => {
+      count_cte_refs_tref(l, name, next_nested, count, blocked, expr_visit, sub_visit)
+      count_cte_refs_tref(r, name, next_nested, count, blocked, expr_visit, sub_visit)
+      if cond is JoinOn(e) { expr_visit(e) }
+    }
+    _ => ()
+  }
+}
+
+fn expr_refs_unqualified_any(e : Expr, names : Map[String, Bool]) -> Bool {
+  let hit = [false]
+  let visit = fn(cur : Expr) {
+    if !hit[0] && expr_refs_unqualified_any(cur, names) { hit[0] = true }
+  }
+  match e {
+    Column(None, c) if names.get(ascii_lower_string(c)) is Some(_) => return true
+    _ => visit_expr_parts(e, visit, fn(_) { () }, fn(_) { () })
+  }
+  hit[0]
+}
+
+fn apply_cte_column_aliases(cte : CteDef) -> Option[SelectStmt] {
+  if cte.columns.length() == 0 { return Some(cte.query) }
+  if cte.query.values_rows is Some(_) || cte.query.compound_terms.length() > 0 ||
+  cte.query.order_by.length() > 0 || cte.query.columns.length() != cte.columns.length() {
+    return None
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let changed : Map[String, Bool] = Map::new()
+  let renamed : Array[SelectItem] = []
+  for i, cname in cte.columns {
+    let key = ascii_lower_string(cname)
+    if seen.get(key) is Some(_) { return None }
+    seen.set(key, true)
+    guard cte.query.columns[i] is Expr(e, old_alias, raw) else { return None }
+    let differs = match old_alias {
+      Some(oa) => !ascii_eq_ignore_case(oa, cname)
+      None => true
+    }
+    if differs {
+      changed.set(key, true)
+      if old_alias is Some(oa) { changed.set(ascii_lower_string(oa), true) }
+    }
+    renamed.push(Expr(e, Some(cname), raw))
+  }
+  if changed.length() > 0 {
+    let hit = [false]
+    let check = fn(e : Expr) { if !hit[0] && expr_refs_unqualified_any(e, changed) { hit[0] = true } }
+    visit_optional_expr(cte.query.where_clause, check)
+    for g in cte.query.group_by { check(g) }
+    visit_optional_expr(cte.query.having, check)
+    for wd in cte.query.windows { collect_window_tables(wd.spec, check) }
+    if hit[0] { return None }
+  }
+  Some(SelectStmt::{ ..cte.query, columns: renamed })
+}
+
+fn map_expr_list(es : Array[Expr], rw : (Expr) -> Expr) -> Array[Expr] {
+  let out : Array[Expr] = []
+  for e in es { out.push(rw(e)) }
+  out
+}
+
+fn map_window_spec(spec : WindowSpec, rw : (Expr) -> Expr) -> WindowSpec {
+  let bound = fn(b : FrameBound) { match b { Preceding(e) => Preceding(rw(e)); Following(e) => Following(rw(e)); _ => b } }
+  let frame = match spec.frame {
+    Some(f) => Some(WindowFrame::{ ..f, start_bound: bound(f.start_bound), end_bound: bound(f.end_bound) })
+    None => None
+  }
+  let obs : Array[OrderByItem] = []
+  for ob in spec.order_by { obs.push(OrderByItem::{ ..ob, expr: rw(ob.expr) }) }
+  WindowSpec::{ ..spec, partition_by: map_expr_list(spec.partition_by, rw), order_by: obs, frame }
+}
+
+fn map_expr(expr : Expr, on_col : (Option[String], String) -> Expr, on_sub : (SelectStmt) -> SelectStmt) -> Expr {
+  let rw = fn(e : Expr) { map_expr(e, on_col, on_sub) }
+  let opt = fn(oe : Option[Expr]) { match oe { Some(e) => Some(rw(e)); None => None } }
+  match expr {
+    Column(tbl, name) => on_col(tbl, name)
+    Unary(op, inner) => Unary(op, rw(inner))
+    Binary(op, l, r) => Binary(op, rw(l), rw(r))
+    IsNull(inner, neg) => IsNull(rw(inner), neg)
+    IsBool(inner, want, neg) => IsBool(rw(inner), want, neg)
+    Between(v, lo, hi, neg) => Between(rw(v), rw(lo), rw(hi), neg)
+    InList(v, items, neg) => InList(rw(v), map_expr_list(items, rw), neg)
+    InSubquery(v, sub, neg) => InSubquery(rw(v), on_sub(sub), neg)
+    Like(v, p, esc, neg) => Like(rw(v), rw(p), opt(esc), neg)
+    Glob(a, b, neg) => Glob(rw(a), rw(b), neg)
+    Match(a, b, neg) => Match(rw(a), rw(b), neg)
+    Case(base, whens, els) => {
+      let nw : Array[(Expr, Expr)] = []
+      for br in whens { nw.push((rw(br.0), rw(br.1))) }
+      Case(opt(base), nw, opt(els))
+    }
+    Cast(inner, ty) => Cast(rw(inner), ty)
+    Collate(inner, coll) => Collate(rw(inner), coll)
+    Call(fn_name, dist, args, is_star) => Call(fn_name, dist, map_expr_list(args, rw), is_star)
+    WindowCall(fn_name, dist, args, is_star, ob, flt, over) => {
+      let obs : Array[OrderByItem] = []
+      for o in ob { obs.push(OrderByItem::{ ..o, expr: rw(o.expr) }) }
+      WindowCall(fn_name, dist, map_expr_list(args, rw), is_star, obs, opt(flt), match over { Some(s) => Some(map_window_spec(s, rw)); None => None })
+    }
+    Subquery(sub) => Subquery(on_sub(sub))
+    Exists(sub, neg) => Exists(on_sub(sub), neg)
+    RowValue(items) => RowValue(map_expr_list(items, rw))
+    _ => expr
+  }
+}
+
+fn map_select_clauses(sel : SelectStmt, rw : (Expr) -> Expr) -> SelectStmt {
+  let opt = fn(oe : Option[Expr]) { match oe { Some(e) => Some(rw(e)); None => None } }
+  let wins : Array[WindowDef] = []
+  for wd in sel.windows { wins.push(WindowDef::{ ..wd, spec: map_window_spec(wd.spec, rw) }) }
+  let obs : Array[OrderByItem] = []
+  for ob in sel.order_by { obs.push(OrderByItem::{ ..ob, expr: rw(ob.expr) }) }
+  SelectStmt::{ ..sel, where_clause: opt(sel.where_clause), group_by: map_expr_list(sel.group_by, rw), having: opt(sel.having), windows: wins, order_by: obs, limit: opt(sel.limit), offset: opt(sel.offset) }
+}
+
+fn subst_cte_in_select(sel : SelectStmt, name : String, rep : SelectStmt) -> SelectStmt {
+  if sel.with_clause is Some(_) { return sel }
+  let on_sub = fn(sub : SelectStmt) { subst_cte_in_select(sub, name, rep) }
+  let rw = fn(e : Expr) { map_expr(e, fn(t, c) { Column(t, c) }, on_sub) }
+  let cols : Array[SelectItem] = []
+  for item in sel.columns { cols.push(match item { Expr(e, a, r) => Expr(rw(e), a, r); x => x }) }
+  let vrows = match sel.values_rows {
+    Some(rows) => { let o : Array[Array[Expr]] = []; for r in rows { o.push(map_expr_list(r, rw)) }; Some(o) }
+    None => None
+  }
+  let terms : Array[(CompoundOp, SelectStmt)] = []
+  for t in sel.compound_terms { terms.push((t.0, on_sub(t.1))) }
+  let mapped = map_select_clauses(sel, rw)
+  try_flatten_from_subquery(SelectStmt::{ ..mapped, columns: cols, values_rows: vrows, from: match sel.from { Some(t) => Some(subst_cte_in_tref(t, name, rep, rw, on_sub)); None => None }, compound_terms: terms })
+}
+
+fn subst_cte_in_tref(tref : TableRef, name : String, rep : SelectStmt, rw : (Expr) -> Expr, on_sub : (SelectStmt) -> SelectStmt) -> TableRef {
+  match tref {
+    RefTable(None, tbl, alias_opt, NoIndexHint) if ascii_eq_ignore_case(tbl, name) =>
+    RefSubquery(rep, Some(alias_opt.unwrap_or(name)))
+    RefTableValued(fn_name, args, alias_opt) => RefTableValued(fn_name, map_expr_list(args, rw), alias_opt)
+    RefSubquery(sub, alias_opt) => RefSubquery(on_sub(sub), alias_opt)
+    RefJoin(l, jt, r, cond) =>
+    RefJoin(subst_cte_in_tref(l, name, rep, rw, on_sub), jt, subst_cte_in_tref(r, name, rep, rw, on_sub), match cond { JoinOn(e) => JoinOn(rw(e)); c => c })
+    _ => tref
+  }
+}
+
+///| Flattens `SELECT ... FROM (<simple inner>) [AS alias] ...` into a single SELECT
+///| when every projected inner column is a pure column/literal/param reference and
+///| all outer column references resolve unambiguously to the inner projection.
+fn try_flatten_from_subquery(outer : SelectStmt) -> SelectStmt {
+  guard outer.values_rows is None && outer.compound_terms.length() == 0 else { return outer }
+  guard outer.from is Some(RefSubquery(inner, sub_alias_opt)) else { return outer }
+  if inner.with_clause is Some(_) || inner.values_rows is Some(_) || inner.compound_terms.length() > 0 ||
+  inner.distinct || inner.from is None || inner.group_by.length() > 0 || inner.having is Some(_) ||
+  inner.windows.length() > 0 || inner.order_by.length() > 0 || inner.limit is Some(_) || inner.offset is Some(_) {
+    return outer
+  }
+  let col_map : Map[String, Expr] = Map::new()
+  let col_list : Array[(String, Expr)] = []
+  for item in inner.columns {
+    guard item is Expr(e, alias_opt, raw_sql) &&
+    (match e { Column(_, _) | NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => true; _ => false }) else { return outer }
+    let cname = match alias_opt { Some(a) => a; None => match e { Column(_, c) => c; _ => raw_sql } }
+    let key = ascii_lower_string(cname)
+    if col_map.get(key) is Some(_) { return outer }
+    col_map.set(key, e)
+    col_list.push((cname, e))
+  }
+  let ok = [true]
+  let on_col = fn(tbl_opt : Option[String], cname : String) -> Expr {
+    if tbl_opt is Some(t) && !(sub_alias_opt is Some(sa) && ascii_eq_ignore_case(t, sa)) { ok[0] = false; return Column(tbl_opt, cname) }
+    match col_map.get(ascii_lower_string(cname)) { Some(rep) => rep; None => { ok[0] = false; Column(tbl_opt, cname) } }
+  }
+  let rw = fn(e : Expr) { map_expr(e, on_col, fn(sub) { ok[0] = false; sub }) }
+  let outer_aliases : Map[String, Bool] = Map::new()
+  for item in outer.columns {
+    if item is Expr(_, Some(a), _) { outer_aliases.set(ascii_lower_string(a), true) }
+  }
+  let new_cols : Array[SelectItem] = []
+  let new_aliases : Map[String, Bool] = Map::new()
+  for item in outer.columns {
+    match item {
+      Star => {
+        for pair in col_list {
+          new_cols.push(Expr(pair.1, Some(pair.0), pair.0))
+          new_aliases.set(ascii_lower_string(pair.0), true)
+        }
+      }
+      TableStar(t) if sub_alias_opt is Some(sa) && ascii_eq_ignore_case(t, sa) => {
+        for pair in col_list {
+          new_cols.push(Expr(pair.1, Some(pair.0), pair.0))
+          new_aliases.set(ascii_lower_string(pair.0), true)
+        }
+      }
+      TableStar(_) => return outer
+      Expr(e, alias_opt, raw_sql) => {
+        let e2 = rw(e)
+        let next_alias = match (alias_opt, e, e2) {
+          (Some(a), _, _) => Some(a)
+          (None, Column(_, orig_c), Column(_, new_c)) if new_c == orig_c => None
+          (None, Column(_, orig_c), _) => Some(orig_c)
+          _ => None
+        }
+        if next_alias is Some(a) { new_aliases.set(ascii_lower_string(a), true) }
+        new_cols.push(Expr(e2, next_alias, raw_sql))
+      }
+    }
+  }
+  let check_capture = fn(e : Expr) -> Unit {
+    if new_aliases.length() > 0 && expr_refs_unqualified_any(e, new_aliases) { ok[0] = false }
+  }
+  let guard_pos_int = fn(orig : Expr, mapped_e : Expr) -> Expr {
+    match (orig, mapped_e) {
+      (IntLit(_), _) | (Collate(IntLit(_), _), _) => mapped_e
+      (_, IntLit(k)) => Unary(Plus, IntLit(k))
+      (_, Collate(IntLit(k), cname)) => Collate(Unary(Plus, IntLit(k)), cname)
+      _ => mapped_e
+    }
+  }
+  let new_gb : Array[Expr] = []
+  for g in outer.group_by {
+    let g2 = rw(g)
+    check_capture(g2)
+    new_gb.push(guard_pos_int(g, g2))
+  }
+  let new_having = match outer.having {
+    Some(h) => {
+      let h2 = rw(h)
+      check_capture(h2)
+      Some(h2)
+    }
+    None => None
+  }
+  let new_ob : Array[OrderByItem] = []
+  for ob in outer.order_by {
+    let ob_e = match ob.expr {
+      Column(None, ident) | Collate(Column(None, ident), _)
+      if outer_aliases.get(ascii_lower_string(ident)) is Some(_) => ob.expr
+      _ => {
+        let e2 = rw(ob.expr)
+        check_capture(e2)
+        guard_pos_int(ob.expr, e2)
+      }
+    }
+    new_ob.push(OrderByItem::{ ..ob, expr: ob_e })
+  }
+  let opt = fn(oe : Option[Expr]) { match oe { Some(e) => Some(rw(e)); None => None } }
+  let wins : Array[WindowDef] = []
+  for wd in outer.windows { wins.push(WindowDef::{ ..wd, spec: map_window_spec(wd.spec, rw) }) }
+  if !ok[0] { return outer }
+  SelectStmt::{
+    ..outer,
+    from: inner.from,
+    columns: new_cols,
+    where_clause: combine_opt_and(inner.where_clause, opt(outer.where_clause)),
+    group_by: new_gb,
+    having: new_having,
+    windows: wins,
+    order_by: new_ob,
+    limit: opt(outer.limit),
+    offset: opt(outer.offset),
+  }
+}
+
+///| Recursively inlines single-ref CTEs across an entire `SelectStmt` tree once
+///| so `EXPLAIN QUERY PLAN` preserves `physical_equal` subquery numbering.
+fn inline_single_ref_ctes_tree(sel : SelectStmt) -> SelectStmt {
+  let s = inline_single_ref_ctes(sel)
+  let on_sub = fn(sub : SelectStmt) { inline_single_ref_ctes_tree(sub) }
+  let rw = fn(e : Expr) { map_expr(e, fn(t, c) { Column(t, c) }, on_sub) }
+  let next_wc = match s.with_clause {
+    Some(wc) => {
+      let nctes : Array[CteDef] = []
+      for cte in wc.ctes { nctes.push(CteDef::{ ..cte, query: inline_single_ref_ctes_tree(cte.query) }) }
+      Some(WithClause::{ ..wc, ctes: nctes })
+    }
+    None => None
+  }
+  let cols : Array[SelectItem] = []
+  for item in s.columns { cols.push(match item { Expr(e, a, r) => Expr(rw(e), a, r); x => x }) }
+  let vrows = match s.values_rows {
+    Some(rows) => { let o : Array[Array[Expr]] = []; for r in rows { o.push(map_expr_list(r, rw)) }; Some(o) }
+    None => None
+  }
+  let terms : Array[(CompoundOp, SelectStmt)] = []
+  for t in s.compound_terms { terms.push((t.0, inline_single_ref_ctes_tree(t.1))) }
+  let mapped = map_select_clauses(s, rw)
+  SelectStmt::{
+    ..mapped,
+    with_clause: next_wc,
+    columns: cols,
+    values_rows: vrows,
+    from: match s.from { Some(t) => Some(map_tref_subqueries(t, rw, on_sub)); None => None },
+    compound_terms: terms,
+  }
+}
+
+fn map_tref_subqueries(tref : TableRef, rw : (Expr) -> Expr, on_sub : (SelectStmt) -> SelectStmt) -> TableRef {
+  match tref {
+    RefTableValued(fn_name, args, alias_opt) => RefTableValued(fn_name, map_expr_list(args, rw), alias_opt)
+    RefSubquery(sub, alias_opt) => RefSubquery(on_sub(sub), alias_opt)
+    RefJoin(l, jt, r, cond) =>
+    RefJoin(map_tref_subqueries(l, rw, on_sub), jt, map_tref_subqueries(r, rw, on_sub), match cond { JoinOn(e) => JoinOn(rw(e)); c => c })
+    _ => tref
+  }
+}
+
+fn inline_stmt_ctes(stmt : Stmt) -> Stmt {
+  match stmt {
+    Select(sel) => Select(inline_single_ref_ctes_tree(sel))
+    Insert(ins) if ins.source is SelectSource(sel) =>
+    Insert(InsertStmt::{ ..ins, source: SelectSource(inline_single_ref_ctes_tree(sel)) })
+    _ => stmt
+  }
+}
+
+fn collect_join_on_subqueries(tref : TableRef, out : Array[SelectStmt]) -> Unit {
+  if tref is RefJoin(l, _, r, cond) {
+    collect_join_on_subqueries(l, out)
+    collect_join_on_subqueries(r, out)
+    if cond is JoinOn(e) { visit_expr_subqueries(e, fn(sub) { out.push(sub) }) }
+  }
+}
+
+fn eqp_has_subquery_detail(rows : Array[Array[Value]], suffix : String) -> Bool {
+  for row in rows {
+    if row.length() >= 4 && row[3] is Text(d) && (d == suffix || d == "CORRELATED " + suffix) { return true }
+  }
+  false
+}
+
+///| Emits EXPLAIN QUERY PLAN rows for CTEs in `wc`, aligning recursive CTEs
+///| with SQLite 3.55.0 (`CO-ROUTINE` / `MATERIALIZE` + `SETUP` + `RECURSIVE STEP`).
+fn explain_with_clause_ctes[C : ReadCatalog](
+  catalog : C,
+  wc : WithClause,
+  sel : SelectStmt,
+  parent : Int64,
+  eqp : ExplainPlanState,
+  params : QueryParams,
+  scoped : EvalCtx,
+  rows : Array[Array[Value]],
+) -> Result[Unit, SqlError] {
+  let body = SelectStmt::{ ..sel, with_clause: None }
+  for i, cte in wc.ctes {
+    if !cte_is_self_recursive(cte) {
+      let cte_id = push_eqp_row(rows, eqp, parent, "MATERIALIZE " + cte.name)
+      explain_select_plan(catalog, cte.query, cte_id, eqp, params, scoped, rows)?
+      continue
+    }
+    let mut refs = count_cte_refs_select(body, cte.name, false).0
+    for j, other in wc.ctes { if j != i { refs = refs + count_cte_refs_select(other.query, cte.name, false).0 } }
+    let header = if !(cte.materialized is CteMaterialized) && refs <= 1 { "CO-ROUTINE " + cte.name } else { "MATERIALIZE " + cte.name }
+    let cte_id = push_eqp_row(rows, eqp, parent, header)
+    let mut first_rec = 0
+    while first_rec < cte.query.compound_terms.length() && !select_references_table_any(cte.query.compound_terms[first_rec].1, cte.name) {
+      first_rec = first_rec + 1
+    }
+    let non_rec : Array[(CompoundOp, SelectStmt)] = []
+    let rec_terms : Array[SelectStmt] = []
+    for ti, term in cte.query.compound_terms { if ti < first_rec { non_rec.push(term) } else { rec_terms.push(term.1) } }
+    let seed_stmt = SelectStmt::{ ..cte.query, compound_terms: non_rec, order_by: [], limit: None, offset: None }
+    explain_select_plan(catalog, seed_stmt, push_eqp_row(rows, eqp, cte_id, "SETUP"), eqp, params, scoped, rows)?
+    for rc in rec_terms {
+      explain_select_plan(catalog, rc, push_eqp_row(rows, eqp, cte_id, "RECURSIVE STEP"), eqp, params, scoped, rows)?
+    }
+  }
+  Ok(())
+}
