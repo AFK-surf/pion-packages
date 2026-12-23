@@ -34,6 +34,9 @@ Designed with a **Sans-IO** architecture: no `World` dependency, no C/FFI bindin
 `GzipStreamEncoder::with_header(level, header)`) compress input as it is
 written, with no `World`. Each `write(data)` or `write_slice(data, start, end)`
 returns the complete output bytes produced so far, which may be empty.
+In 0.1.16, both encoders use a dedicated level-1 match loop and preserve
+the same 32 KiB history, hash chains, and output bytes for the same writes
+and flushes.
 
 - `flush()` is a sync flush (zlib `Z_SYNC_FLUSH`). It codes all buffered
   input into non-final blocks and appends an empty stored block
