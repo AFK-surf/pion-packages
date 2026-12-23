@@ -1,0 +1,158 @@
+///| Regression tests for FTS5 inverted index acceleration, prefix dictionary invalidation,
+///| transaction / savepoint rollback, and cross-connection WAL checkpoint(TRUNCATE) visibility.
+
+import "fs"
+import "sqlite_sql"
+
+fn fts_query_keys(db : Db, sql : String, param : String) -> Array[String] {
+  let st = must_db(db.prepare(sql))
+  must_db(st.bind_text(1, param))
+  let out : Array[String] = []
+  while must_db(st.step()) is Row {
+    out.push(must_db(st.column_text(0)))
+  }
+  must_db(st.finalize())
+  out
+}
+
+test "FTS5 cross-connection WAL checkpoint TRUNCATE invalidates cached index (DELETE + WAL)" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-fts5-xconn-") is Ok(dir) else {
+    panic("create temp dir")
+  }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/xconn-" + mode + ".db"
+    let conn_a = must_db(Db::open(world, path, busy_timeout_ms=500))
+    must_db(conn_a.exec_all(
+      "PRAGMA journal_mode=" + mode + ";" +
+      "CREATE VIRTUAL TABLE t_docs_fts USING fts5(doc_key UNINDEXED, title, tags, summary);" +
+      "INSERT INTO t_docs_fts VALUES('d1','Alpha Architecture','core','initial summary one');" +
+      "INSERT INTO t_docs_fts VALUES('d2','Beta Compiler','infra','initial summary two');",
+    ))
+    if mode == "WAL" {
+      let _ = must_db(conn_a.exec("PRAGMA wal_checkpoint(TRUNCATE)"))
+    }
+
+    // Warm connection A's in-memory FTS5 index while wal_len == 0.
+    let before = fts_query_keys(conn_a, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid LIMIT 20", "alpha")
+    debug_assert(before.length() == 1 && before[0] == "d1", mode + " warm match alpha")
+
+    // Repeat query on unchanged DB before peer mutations.
+    let repeat = fts_query_keys(conn_a, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid LIMIT 20", "arch*")
+    debug_assert(repeat.length() == 1 && repeat[0] == "d1", mode + " warm prefix match arch*")
+
+    // Connection B writes INSERT + UPDATE + DELETE and truncates WAL back to 0 bytes.
+    let conn_b = must_db(Db::open(world, path, busy_timeout_ms=500))
+    must_db(conn_b.exec_all(
+      "BEGIN IMMEDIATE;" +
+      "INSERT INTO t_docs_fts VALUES('d3','Gamma Distributed','edge','fresh quorum consensus');" +
+      "UPDATE t_docs_fts SET title='Alpha Updated', summary='replaced omega payload' WHERE rowid=1;" +
+      "DELETE FROM t_docs_fts WHERE rowid=2;" +
+      "COMMIT;",
+    ))
+    if mode == "WAL" {
+      let _ = must_db(conn_b.exec("PRAGMA wal_checkpoint(TRUNCATE)"))
+    }
+    must_db(conn_b.close())
+
+    // Connection A MUST observe all mutations even though -wal is back to 0 bytes!
+    let hit_new = fts_query_keys(conn_a, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid LIMIT 20", "quorum")
+    debug_assert(hit_new.length() == 1 && hit_new[0] == "d3", mode + " conn_a sees new insert after truncate")
+    let hit_upd = fts_query_keys(conn_a, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid LIMIT 20", "omega")
+    debug_assert(hit_upd.length() == 1 && hit_upd[0] == "d1", mode + " conn_a sees updated term after truncate")
+    let stale_old = fts_query_keys(conn_a, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid LIMIT 20", "architecture")
+    debug_assert(stale_old.length() == 0, mode + " conn_a no longer sees replaced term")
+    let stale_del = fts_query_keys(conn_a, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid LIMIT 20", "compiler")
+    debug_assert(stale_del.length() == 0, mode + " conn_a no longer sees deleted row")
+    let prefix_after = fts_query_keys(conn_a, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid LIMIT 20", "dist*")
+    debug_assert(prefix_after.length() == 1 && prefix_after[0] == "d3", mode + " conn_a prefix sees new term")
+    must_db(conn_a.close())
+
+    // Read-only reopen + PRAGMA integrity_check = ok
+    let ro = must_db(Db::open_with_flags(world, path, OPEN_READONLY, busy_timeout_ms=500))
+    let ro_hit = fts_query_keys(ro, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid LIMIT 20", "quorum")
+    debug_assert(ro_hit.length() == 1 && ro_hit[0] == "d3", mode + " ro reopen sees quorum")
+    debug_assert(must_db(ro.pragma_text("integrity_check")) == "ok", mode + " integrity_check ok")
+    must_db(ro.close())
+
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "FTS5 ROLLBACK, SAVEPOINT, DELETE/UPDATE term eviction, and full query semantics (DELETE + WAL)" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-fts5-tx-") is Ok(dir) else {
+    panic("create temp dir")
+  }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/tx-" + mode + ".db"
+    let db = must_db(Db::open(world, path, busy_timeout_ms=500))
+    must_db(db.exec_all(
+      "PRAGMA journal_mode=" + mode + ";" +
+      "CREATE VIRTUAL TABLE t_docs_fts USING fts5(doc_key UNINDEXED, title, author, summary);" +
+      "INSERT INTO t_docs_fts VALUES('k1','Café Optimization','Alice','fast index lookup');" +
+      "INSERT INTO t_docs_fts VALUES('k2','Storage Compaction','Bob','btree page layout');" +
+      "INSERT INTO t_docs_fts VALUES('k3','Query Planner','Alice','fast cost estimation');",
+    ))
+
+    // Full ROLLBACK reverts INSERT, UPDATE, DELETE
+    must_db(db.exec_all(
+      "BEGIN;" +
+      "INSERT INTO t_docs_fts VALUES('k4','Ephemeral Vector','Eve','ephemeral token');" +
+      "UPDATE t_docs_fts SET summary='mutated text' WHERE rowid=1;" +
+      "DELETE FROM t_docs_fts WHERE rowid=2;" +
+      "ROLLBACK;",
+    ))
+    debug_assert(fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "ephemeral").length() == 0, mode + " rollback insert")
+    debug_assert(fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "mutated").length() == 0, mode + " rollback update")
+    debug_assert(fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "compaction").length() == 1, mode + " rollback delete")
+
+    // SAVEPOINT ROLLBACK TO preserves outer writes and reverts inner writes
+    must_db(db.exec_all(
+      "BEGIN;" +
+      "INSERT INTO t_docs_fts VALUES('k5','Outer Keep','Carol','persistent outer term');" +
+      "SAVEPOINT sp1;" +
+      "INSERT INTO t_docs_fts VALUES('k6','Inner Drop','Dave','reverted inner term');" +
+      "DELETE FROM t_docs_fts WHERE rowid=3;" +
+      "ROLLBACK TO sp1;" +
+      "RELEASE sp1;" +
+      "COMMIT;",
+    ))
+    debug_assert(fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "persistent").length() == 1, mode + " outer kept")
+    debug_assert(fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "reverted").length() == 0, mode + " inner reverted")
+    debug_assert(fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "planner").length() == 1, mode + " inner delete reverted")
+
+    // Semantics: AND, OR, NOT, phrase, prefix, column filter, Unicode folding, LIMIT
+    let q_and = fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "alice fast")
+    debug_assert(q_and.length() == 2 && q_and[0] == "k1" && q_and[1] == "k3", mode + " AND")
+    let q_not = fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "fast NOT planner")
+    debug_assert(q_not.length() == 1 && q_not[0] == "k1", mode + " NOT")
+    let q_or = fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "compaction OR persistent")
+    debug_assert(q_or.length() == 2 && q_or[0] == "k2" && q_or[1] == "k5", mode + " OR")
+    let q_phrase = fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "\"index lookup\"")
+    debug_assert(q_phrase.length() == 1 && q_phrase[0] == "k1", mode + " phrase")
+    let q_col = fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "title:cafe")
+    debug_assert(q_col.length() == 1 && q_col[0] == "k1", mode + " unicode folding + col filter")
+    let q_pref = fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "opt*")
+    debug_assert(q_pref.length() == 1 && q_pref[0] == "k1", mode + " prefix")
+    let q_lim = fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid LIMIT 1", "fast")
+    debug_assert(q_lim.length() == 1 && q_lim[0] == "k1", mode + " LIMIT 1")
+
+    // Aux functions bm25 / highlight / snippet still work with lazy hit calculation
+    let aux = must_db(db.prepare("SELECT doc_key, bm25(t_docs_fts), highlight(t_docs_fts, 3, '[', ']') FROM t_docs_fts WHERE t_docs_fts MATCH 'lookup'"))
+    guard must_db(aux.step()) is Row else { panic(mode + " aux row") }
+    debug_assert(must_db(aux.column_text(0)) == "k1", mode + " aux key")
+    debug_assert(must_db(aux.column_double(1)) < 0.0, mode + " aux bm25")
+    debug_assert(must_db(aux.column_text(2)) == "fast index [lookup]", mode + " aux highlight")
+    must_db(aux.finalize())
+
+    // UPDATE & DELETE evict old terms including prefix index
+    must_db(db.exec_all("UPDATE t_docs_fts SET title='Renamed' WHERE rowid=1; DELETE FROM t_docs_fts WHERE rowid=2;"))
+    debug_assert(fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "opt*").length() == 0, mode + " prefix evicted after update")
+    debug_assert(fts_query_keys(db, "SELECT doc_key FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "comp*").length() == 0, mode + " prefix evicted after delete")
+    debug_assert(must_db(db.pragma_text("integrity_check")) == "ok", mode + " integrity_check ok")
+    must_db(db.close())
+
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
