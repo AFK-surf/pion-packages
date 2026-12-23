@@ -19,6 +19,7 @@ Deterministic, single-threaded cooperative structured-concurrency runtime, virtu
 - **Deterministic Simulation Services**:
   - `SimNet` (`Packet`, `Net`) with configurable latency, jitter, and packet loss.
   - `SimFiles` (`Files`) in-memory virtual-clock filesystem with fault injection.
+  - `CrashFs` (`CrashOp`, `CrashOpKind`, `CutMode`, `CutPoint`, `CutSweepReport`, `CutSweepFailure`, `cut_sweep`, `cut_sweep_from`) deterministic durable-vs-pending filesystem model and exhaustive cut-point / torn-write scanner.
   - `host_call_k` callback bridge with cancellation hook and `for_seeds` / `for_seeds_with` deterministic replay runner.
 
 ## Threads

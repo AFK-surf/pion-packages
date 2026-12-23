@@ -1,0 +1,399 @@
+///| Deterministic crash-point and torn-write sweep tests for `seep` `BlindStore` persistence.
+
+import "dstate_sync"
+import "effect"
+import "prop"
+
+enum CrashObjKind {
+  Segment(BlindKeys, SignedRoster)
+  RosterOp(BlindKeys)
+  Manifest(BlindKeys, Bytes)
+  Pack(BlindKeys, dstate_sync::BlobManifest, Int, Array[Bytes])
+}
+
+struct CrashObjRecord {
+  name : String
+  kind : CrashObjKind
+  full_bytes : Bytes
+  synced_after_op : Int
+  mut deleted_at_op : Int
+}
+
+struct CrashBlindHost {
+  fs : effect::CrashFs
+  records : Array[CrashObjRecord]
+  by_name : Map[String, Int]
+  mut creates : Int
+  mut conflicts : Int
+  mut deletes : Int
+  mut staging : Option[(BlindKeys, dstate_sync::BlobManifest, Array[Bytes])]
+}
+
+fn CrashBlindHost::new(fs : effect::CrashFs) -> CrashBlindHost {
+  CrashBlindHost::{
+    fs,
+    records: [],
+    by_name: Map::new(),
+    creates: 0,
+    conflicts: 0,
+    deletes: 0,
+    staging: None,
+  }
+}
+
+fn CrashBlindHost::record_object(self : CrashBlindHost, name : String, kind : CrashObjKind, full_bytes : Bytes, synced_after_op : Int) -> Unit {
+  let idx = self.records.length()
+  self.records.push(CrashObjRecord::{
+    name,
+    kind,
+    full_bytes: owned(full_bytes),
+    synced_after_op,
+    deleted_at_op: -1,
+  })
+  self.by_name.set(name, idx)
+}
+
+impl BlindStore for CrashBlindHost {
+  fn list(self : CrashBlindHost, dir : String, cursor : Option[String], limit : Int) -> Result[BlindPage, SeepError] {
+    let names = self.fs.list_paths()
+    let matched : Array[String] = []
+    for name in names {
+      if name.starts_with(dir) && (cursor is None || cursor is Some(at) && name > at) {
+        matched.push(name)
+      }
+    }
+    let page : Array[String] = []
+    let count = if matched.length() < limit { matched.length() } else { limit }
+    for i in 0..<count {
+      page.push(matched[i])
+    }
+    Ok(BlindPage::{
+      names: page,
+      next: if count < matched.length() { Some(page[count - 1]) } else { None },
+    })
+  }
+
+  fn get(self : CrashBlindHost, name : String) -> Result[Option[Bytes], SeepError] {
+    Ok(self.fs.read_file(name))
+  }
+
+  fn create(self : CrashBlindHost, name : String, bytes : Bytes) -> Result[BlindCreate, SeepError] {
+    if self.fs.read_file(name).is_some() {
+      self.conflicts = self.conflicts + 1
+      Ok(BlindCreate::Exists)
+    } else {
+      self.fs.write_file(name, bytes)
+      self.fs.sync_file(name)
+      self.creates = self.creates + 1
+      Ok(BlindCreate::Created)
+    }
+  }
+
+  fn delete(self : CrashBlindHost, name : String) -> Result[Unit, SeepError] {
+    self.fs.remove_file(name)
+    self.fs.sync_all()
+    self.deletes = self.deletes + 1
+    match self.by_name.get(name) {
+      Some(idx) => self.records[idx].deleted_at_op = self.fs.op_count()
+      None => ()
+    }
+    Ok(())
+  }
+}
+
+fn CrashBlindHost::run(self : CrashBlindHost, replica : BlindReplica, event : BlindEvent, record_keys : BlindKeys, record_roster : SignedRoster) -> Unit {
+  let mut pending = replica.step(event)
+  let mut loops = 0
+  while pending.length() > 0 {
+    let next : Array[BlindEffect] = []
+    for eff in pending {
+      loops = loops + 1
+      debug_assert(loops < 2000, "bounded crash replica pump")
+      let events = match eff {
+        List(dir, cursor, limit) => replica.step(BlindEvent::Listed(dir, must(self.list(dir, cursor, limit)))),
+        Get(name) => replica.step(BlindEvent::Got(name, must(self.get(name)))),
+        Create(name, bytes) => {
+          let outcome = must(self.create(name, bytes))
+          if outcome is BlindCreate::Created {
+            self.record_object(name, CrashObjKind::Segment(record_keys, record_roster.copy()), bytes, self.fs.op_count())
+          }
+          replica.step(BlindEvent::Created(name, outcome))
+        }
+        Delete(name) => {
+          must(self.delete(name))
+          []
+        }
+        Changed => []
+        NeedBlob(_) => []
+        NeedPack(digest, index) => {
+          guard self.staging is Some((keys, manifest, chunks)) && digest == manifest.digest else {
+            panic("crash pack source missing")
+          }
+          let first = index * pack_chunks
+          let end = if chunks.length() - first < pack_chunks { chunks.length() } else { first + pack_chunks }
+          let mut length = 0
+          for i in first..<end {
+            length = length + chunks[i].length()
+          }
+          let mut buffer = Bytes::new(length)
+          let mut offset = 0
+          for i in first..<end {
+            chunks[i].blit_to(buffer, 0, offset, chunks[i].length())
+            offset = offset + chunks[i].length()
+          }
+          replica.step(BlindEvent::PackReady(must(keys.seal_pack_buffer(manifest, index, mut buffer))))
+        }
+        Fault(error) => panic("crash blind store fault: " + error.to_string())
+      }
+      for item in events {
+        next.push(item)
+      }
+    }
+    pending = next
+  }
+}
+
+fn crash_cell(
+  store : dstate_sync::SyncStore,
+  id : DeviceIdentity,
+  seq : Int64,
+  entity : String,
+  field : String,
+  value : dstate_sync::CellValue,
+) -> Unit {
+  let actor = id.card.actor_id()
+  let birth = if store.get_entity(entity) is Some(lifecycle) {
+    lifecycle.birth_ver
+  } else {
+    let b = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq, seq, actor)
+    let _ = store.apply_local_entity(entity, dstate_sync::EntityLifecycle::live(b))
+    b
+  }
+  let clock = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq + 1L, seq + 1L, actor)
+  let _ = store.apply_local_cell(dstate_sync::Cell::new(entity, field, birth, clock, value))
+}
+
+fn crash_open_ok(rec : CrashObjRecord, bytes : Bytes) -> Result[Unit, String] {
+  match rec.kind {
+    CrashObjKind::Segment(keys, roster) =>
+    match keys.open_segment(roster, rec.name, bytes) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.to_string())
+    }
+    CrashObjKind::RosterOp(keys) =>
+    match keys.open_roster_operation(rec.name, bytes) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.to_string())
+    }
+    CrashObjKind::Manifest(keys, digest) =>
+    match keys.open_manifest(digest, bytes) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.to_string())
+    }
+    CrashObjKind::Pack(keys, manifest, idx, tags) =>
+    match keys.open_pack(manifest, idx, bytes, tags) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.to_string())
+    }
+  }
+}
+
+fn crash_rotate_op(roster : SignedRoster, signer : DeviceIdentity, key : Bytes, rng : prop::Rng) -> RosterOp {
+  let n = must(roster.sign_context(signer)).view.recipients().length()
+  let shares : Array[Bytes] = []
+  for _ in 0..<n {
+    shares.push(crash_rng_bytes(rng, 32))
+  }
+  must(roster.sign_epoch_advance(signer, key, shares, crash_rng_bytes(rng, 32)))
+}
+
+fn crash_rng_bytes(rng : prop::Rng, len : Int) -> Bytes {
+  let out = Bytes::new(len)
+  for i in 0..<len {
+    out[i] = rng.below(256).to_byte()
+  }
+  out
+}
+
+fn crash_assert(ok : Bool, msg : String) -> Unit {
+  if !ok {
+    panic(msg)
+  }
+}
+
+fn crash_check_snapshot(
+  snap : Map[String, Bytes],
+  pt : effect::CutPoint,
+  records : Array[CrashObjRecord],
+  by_name : Map[String, Int],
+) -> Result[Unit, String] {
+  // 1. Every present object must be known, and either pass auth (full) or fail auth (torn).
+  for name in snap.keys() {
+    let idx = match by_name.get(name) {
+      Some(i) => i
+      None => return Err("unexpected unknown object " + name + " at " + pt.to_string())
+    }
+    let rec = records[idx]
+    let bytes = match snap.get(name) {
+      Some(b) => b
+      None => return Err("snapshot key vanished: " + name)
+    }
+    if bytes == rec.full_bytes {
+      match crash_open_ok(rec, bytes) {
+        Ok(_) => ()
+        Err(e) => return Err("valid object failed auth at " + pt.to_string() + " (" + name + "): " + e)
+      }
+    } else {
+      match crash_open_ok(rec, bytes) {
+        Ok(_) => return Err("SECURITY: torn/truncated object silently accepted at " + pt.to_string() + " (" + name + ", len=" + bytes.length().to_string() + "/" + rec.full_bytes.length().to_string() + ")")
+        Err(_) => ()
+      }
+    }
+  }
+  // 2. Every object synced before this cut and not yet deleted must exist intact and authenticate.
+  for rec in records {
+    let synced = pt.cut_index >= rec.synced_after_op
+    let delete_started = rec.deleted_at_op > 0 && pt.cut_index >= (rec.deleted_at_op - 1)
+    if synced && !delete_started {
+      match snap.get(rec.name) {
+        Some(bytes) => {
+          if bytes != rec.full_bytes {
+            return Err("synced object mutated at " + pt.to_string() + " (" + rec.name + ")")
+          }
+          match crash_open_ok(rec, bytes) {
+            Ok(_) => ()
+            Err(e) => return Err("synced object failed decode at " + pt.to_string() + " (" + rec.name + "): " + e)
+          }
+        }
+        None => return Err("synced object missing at " + pt.to_string() + " (" + rec.name + ")")
+      }
+    }
+  }
+  Ok(())
+}
+
+test "cut_sweep BlindStore create, delete, blob, and epoch rotation authenticate at every cut" {
+  let rng = prop::Rng::new(20261223)
+  let domain = test_domain()
+  let a = test_identity(domain, 301)
+  let b = test_identity(domain, 302)
+  let roster = test_roster(domain, [a, b])
+  let initial_roster = roster.copy()
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), EpochKeys::from_rw(roster.group_id(), sample_bytes(32, 311))))
+
+  // Build deterministic artifacts once and capture recorded CrashFs ops inside cut_sweep.
+  let next_epoch_key = crash_rng_bytes(rng, 32)
+  let advance = crash_rotate_op(roster, a, next_epoch_key, rng)
+  let change = must(keys.seal_roster_operation(advance, crash_rng_bytes(rng, 12)))
+  let _ = must(roster.apply(advance))
+  let next_roster = roster.copy()
+  let next_keys = must(BlindKeys::new(domain, roster.epoch_id(), must(roster.open_epoch(a))))
+
+  let blob_data = crash_rng_bytes(rng, 128)
+  let manifest = must(build_blob_manifest(blob_data))
+  let pack = must(keys.seal_pack(manifest, 0, [blob_data]))
+  let pack_path = must(keys.blob_pack_path(manifest.digest, 0))
+  let manifest_obj = must(keys.seal_manifest(manifest, pack.tags))
+
+  let records : Array[CrashObjRecord] = []
+  let by_name : Map[String, Int] = Map::new()
+  let seg1_nonce = crash_rng_bytes(rng, 12)
+  let seg1_pad = crash_rng_bytes(rng, 32)
+  let seg2_nonce = crash_rng_bytes(rng, 12)
+  let seg2_pad = crash_rng_bytes(rng, 32)
+  let seg3_nonce = crash_rng_bytes(rng, 12)
+  let seg3_pad = crash_rng_bytes(rng, 32)
+
+  let res = effect::cut_sweep(
+    fn(fs : effect::CrashFs) -> Unit {
+      let host = CrashBlindHost::new(fs)
+      let replica = must(BlindReplica::new(keys, initial_roster, a))
+      let s1 = dstate_sync::SyncStore::new()
+      crash_cell(s1, a, 1L, "notes", "title", dstate_sync::CellValue::Str("first"))
+      host.run(replica, BlindEvent::Publish(s1, seg1_nonce, seg1_pad), keys, initial_roster)
+
+      // Upload authenticated blob pack followed by its manifest.
+      crash_assert(must(host.create(pack_path, pack.payload)) is BlindCreate::Created, "pack created")
+      host.record_object(pack_path, CrashObjKind::Pack(keys, manifest, 0, pack.tags), pack.payload, fs.op_count())
+      crash_assert(must(host.create(manifest_obj.name, manifest_obj.bytes)) is BlindCreate::Created, "manifest created")
+      host.record_object(manifest_obj.name, CrashObjKind::Manifest(keys, manifest.digest), manifest_obj.bytes, fs.op_count())
+
+      // Delete obsolete manifest after sync (pack remains valid).
+      must(host.delete(manifest_obj.name))
+
+      // Publish a second segment (pure field update) on the same writer.
+      let s2 = replica.snapshot()
+      crash_cell(s2, a, 3L, "notes", "body", dstate_sync::CellValue::Str("updated"))
+      host.run(replica, BlindEvent::Publish(s2, seg2_nonce, seg2_pad), keys, initial_roster)
+
+      // Epoch rotation handoff object + segment published under the new epoch.
+      crash_assert(must(host.create(change.name, change.bytes)) is BlindCreate::Created, "epoch op created")
+      host.record_object(change.name, CrashObjKind::RosterOp(keys), change.bytes, fs.op_count())
+      let next_replica = must(BlindReplica::new(next_keys, next_roster, a))
+      host.run(next_replica, BlindEvent::Publish(s2, seg3_nonce, seg3_pad), next_keys, next_roster)
+
+      for rec in host.records {
+        records.push(rec)
+      }
+      for k in host.by_name.keys() {
+        match host.by_name.get(k) {
+          Some(v) => by_name.set(k, v)
+          None => ()
+        }
+      }
+      crash_assert(host.creates == 6 && host.deletes == 1, "expected 6 creates and 1 delete")
+    },
+    fn(snap : Map[String, Bytes], pt : effect::CutPoint) -> Result[Unit, String] {
+      crash_check_snapshot(snap, pt, records, by_name)
+    },
+  )
+
+  match res {
+    Ok(report) => {
+      // 6 creates * (write + sync_file) + 1 delete * (remove + sync_all) = 14 ops, 7 sync points.
+      crash_assert(report.total_ops == 14, "expected 14 fs ops, got " + report.total_ops.to_string())
+      crash_assert(report.sync_points == 7, "expected 7 sync points, got " + report.sync_points.to_string())
+      // 6 non-empty writes * 3 torn prefixes (0, len/2, len-1) = 18 torn cuts.
+      crash_assert(report.torn_cuts_tested == 18, "expected 18 torn cuts, got " + report.torn_cuts_tested.to_string())
+      crash_assert(report.cuts_tested == 48, "expected 48 total cuts, got " + report.cuts_tested.to_string())
+    }
+    Err(f) => panic("BlindStore cut_sweep failed: " + f.to_string())
+  }
+}
+
+test "cut_sweep detects torn BlindStore segment when caller expects unconditional decode" {
+  let domain = test_domain()
+  let a = test_identity(domain, 321)
+  let roster = test_roster(domain, [a])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), EpochKeys::from_rw(roster.group_id(), sample_bytes(32, 322))))
+  let store = dstate_sync::SyncStore::new()
+  crash_cell(store, a, 1L, "notes", "k", dstate_sync::CellValue::Str("v"))
+  let delta = dstate_sync::extract_delta_ctx(store, dstate_sync::DotContext::new())
+  let seg = must(keys.seal_segment(a, 1L, 1L, Bytes::new(32), delta, sample_bytes(12, 323), sample_bytes(32, 324)))
+
+  let res = effect::cut_sweep(
+    fn(fs : effect::CrashFs) -> Unit {
+      fs.write_file(seg.name, seg.bytes)
+      fs.sync_file(seg.name)
+    },
+    fn(snap : Map[String, Bytes], _pt : effect::CutPoint) -> Result[Unit, String] {
+      match snap.get(seg.name) {
+        None => Ok(())
+        Some(raw) =>
+        match keys.open_segment(roster, seg.name, raw) {
+          Ok(_) => Ok(())
+          Err(e) => Err("rejected torn ciphertext: " + e.to_string())
+        }
+      }
+    },
+  )
+  match res {
+    Ok(_) => panic("expected torn segment to fail open_segment")
+    Err(f) => {
+      crash_assert(f.cut_index == 1, "caught at write cut 1")
+      crash_assert(f.op_kind == Some(effect::CrashOpKind::Write), "op_kind Write")
+      crash_assert(f.path == seg.name, "path matches segment")
+      crash_assert(f.mode is effect::CutMode::TornWrite(_), "caught at TornWrite cut")
+    }
+  }
+}
