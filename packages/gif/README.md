@@ -1,4 +1,4 @@
-# `gif` (`v0.3.3`)
+# `gif` (`v0.3.4`)
 
 Pure Pion GIF87a / GIF89a decoder and GIF89a encoder for still images and animation.
 
