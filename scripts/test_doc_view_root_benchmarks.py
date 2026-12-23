@@ -89,6 +89,41 @@ class RootBenchmarksTest(unittest.TestCase):
         self.assertIn(folio_reports.README, {url for _, url in links})
         self.assertEqual([(line, url) for line, url in links if retired_folio_link(source, url)], [])
 
+    def test_prop_rejects_single_side_evidence_tampering(self):
+        prop_path = self.root / view.PROP
+        prop_path.parent.mkdir(parents=True, exist_ok=True)
+        prop_path.write_bytes((ROOT / view.PROP).read_bytes())
+        # Baseline valid prop benchmark renders cleanly.
+        self.assertTrue(view.render_prop(self.root))
+
+        base = read_json(prop_path)
+        for idx in (0, 1):
+            for field, bad_value, message in (
+                ("raw_stdout_sha256", "0" * 64, "must share one machine, input and raw stdout SHA-256"),
+                ("input_sha256", "1" * 64, "must share one machine, input and raw stdout SHA-256"),
+                ("host", "other-host", "must share one machine, input and raw stdout SHA-256"),
+            ):
+                with self.subTest(idx=idx, field=field):
+                    tampered = read_json(ROOT / view.PROP)
+                    tampered["results"][idx][field] = bad_value
+                    prop_path.write_text(json_text(tampered), encoding="utf-8")
+                    with self.assertRaisesRegex(DocError, message):
+                        view.render_prop(self.root)
+
+        # Spoofing both input_sha256 values with raw_stdout_sha256 must also fail.
+        spoofed = read_json(ROOT / view.PROP)
+        for row in spoofed["results"]:
+            row["input_sha256"] = row["raw_stdout_sha256"]
+        prop_path.write_text(json_text(spoofed), encoding="utf-8")
+        with self.assertRaisesRegex(DocError, "input_sha256"):
+            view.render_prop(self.root)
+
+        # Restore baseline top-level host mismatch check.
+        host_drift = dict(base, host="different-top-level-host")
+        prop_path.write_text(json_text(host_drift), encoding="utf-8")
+        with self.assertRaisesRegex(DocError, "does not match top-level host"):
+            view.render_prop(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()

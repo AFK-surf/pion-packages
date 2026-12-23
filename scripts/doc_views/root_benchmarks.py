@@ -357,23 +357,35 @@ def render_sha1(root):
 def render_prop(root):
     data = object_fields(read_json(root / PROP), (
         "schema_version", "package_version", "host", "load_note", "pionc", "node",
-        "warmup", "rounds", "ops", "workload", "reproduce", "stdout_bytes",
-        "stdout_sha256", "results",
+        "warmup", "rounds", "ops", "workload", "workload_spec", "reproduce",
+        "stdout_bytes", "results",
     ))
     schema_version(data["schema_version"], 1)
+    if not isinstance(data["workload_spec"], str) or not data["workload_spec"].strip():
+        raise DocError(f"{PROP}: workload_spec must be a non-empty string")
+    spec_sha256 = sha256(data["workload_spec"].encode("utf-8")).hexdigest()
     if [row["name"] for row in data["results"]] != ["node_ref", "pion_native"]:
         raise DocError(f"{PROP}: expected node_ref and pion_native results")
-    evidence = {
-        "host": data["host"],
-        "input_sha256": data["stdout_sha256"],
-        "raw_stdout_sha256": data["stdout_sha256"],
-    }
-    validate_head_to_head(warmup=data["warmup"], rounds=data["rounds"], runs=[evidence] * len(data["results"]))
+    evidence_runs = []
     for row in data["results"]:
         object_fields(row, (
-            "name", "samples_ms", "median_ms", "min_ms", "p95_ms",
+            "name", "host", "input_sha256", "raw_stdout_sha256",
+            "samples_ms", "median_ms", "min_ms", "p95_ms",
             "ns_per_op", "peak_rss_bytes", "speedup_vs_baseline",
         ))
+        evidence_runs.append({
+            "host": row["host"],
+            "input_sha256": row["input_sha256"],
+            "raw_stdout_sha256": row["raw_stdout_sha256"],
+        })
+    validate_head_to_head(warmup=data["warmup"], rounds=data["rounds"], runs=evidence_runs)
+    for row in data["results"]:
+        if row["host"] != data["host"]:
+            raise DocError(f"{PROP}: {row['name']} host does not match top-level host")
+        if row["input_sha256"] != spec_sha256:
+            raise DocError(f"{PROP}: {row['name']} input_sha256 does not match workload_spec SHA-256")
+        if row["input_sha256"] == row["raw_stdout_sha256"]:
+            raise DocError(f"{PROP}: {row['name']} input_sha256 must not reuse raw_stdout_sha256")
         if len(row["samples_ms"]) != data["rounds"] or min(
             finite_number(value) for value in (
                 *row["samples_ms"], row["median_ms"], row["min_ms"], row["p95_ms"],
