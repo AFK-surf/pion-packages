@@ -157,6 +157,15 @@ Linux x86_64, AMD Ryzen 7 7745HX，sctp 0.1.0，Pion `ad7ef8e3` release 对 sctp
 | `small` | 815.6 | 3124.7 | 3.83× | 3.66–4.34 | 快 |
 | `lossy` | 247.0 | 362.0 | 1.47× | 1.39–1.58 | 快 |
 
+### prop
+
+Linux x86_64 (8 vCPU paravirtual VM)，`prop` `0.1.1`，Pion `a20749c6` release 对 Node.js v24.22.1。工作负载：`100k tape draws + 256-step ddmin shrink + 501-state BFS`（100,501 ops）。预热 1 轮，交替采样 5 轮，stdout（56 B）逐字节一致。共享宿主采集（采样前 1 分钟负载 7.86），计时含进程启动，Node.js 基线含 BigInt 运算与运行时启动开销。[复现脚本](packages/prop/bench/run_bench.sh) · [原始样本与 SHA-256](docs/data/prop_bench.json)
+
+| 实现 | 中位数 (ms) | Min (ms) | P95 (ms) | ns/op | 峰值 RSS (MiB) | 倍率 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `node_ref` | 167.916 | 139.036 | 201.063 | 1670.79 | 57.94 | 1.00× |
+| `pion_native` | 17.916 | 17.125 | 24.760 | 178.27 | 3.40 | 9.37× |
+
 ## 独立复测
 
 Intel Xeon 2.20 GHz, 12 vCPU, Linux 6.6 x86_64（1-minute load 0.5–2.0, no other workload）。包源码 `e8df8d0`，Pion 编译器 `558855c`，Rust 1.100.0, Go 1.27.3, GCC 13.3.0。预热 1 轮，交替采样 9 轮。倍率为参考中位数 ÷ Pion 中位数，保留两位小数。[复测口径与原文](https://github.com/AFK-surf/pion-packages/blob/0e40f34d99e9774099fbc039245088ba772cdb44/BENCHMARKS.md?plain=1#L33-L78)

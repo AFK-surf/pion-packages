@@ -6,7 +6,8 @@ import math
 import re
 import statistics
 
-from doc_lib.schema import DocError, finite_number, json_text, key_order, object_fields, read_csv, read_json, schema_version
+from doc_lib.schema import (DocError, finite_number, json_text, key_order, object_fields, read_csv,
+                            read_json, schema_version, validate_head_to_head)
 from doc_views import crypto_sha1, dtls, folio_reports, folio_text_gate, pkg_benchmarks, png, sctp, tiff
 
 OUTPUTS = ("BENCHMARKS.md",)
@@ -14,11 +15,12 @@ HISTORY = "docs/data/history/root"
 GIF = "docs/data/gif_encode_bench.json"
 GIF_LZW_FAST_PATH = "docs/data/gif_lzw_fast_path.json"
 GIF_PLAY = "docs/data/gif_play_bench.json"
+PROP = "docs/data/prop_bench.json"
 ZSTD = "docs/data/zstd_bench.json"
 RANGES = f"{HISTORY}/ranges.csv"
 RETEST = f"{HISTORY}/retest.json"
 TURN = "docs/data/turn_bench.json"
-SOURCES = (RANGES, RETEST, GIF, GIF_LZW_FAST_PATH, GIF_PLAY, TURN, ZSTD,
+SOURCES = (RANGES, RETEST, GIF, GIF_LZW_FAST_PATH, GIF_PLAY, PROP, TURN, ZSTD,
            *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES, *folio_text_gate.SOURCES,
            *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES, *dtls.SOURCES, *sctp.SOURCES)
 
@@ -93,6 +95,7 @@ def validate(root):
     render_gif(root)
     render_gif_lzw_fast_path(root)
     render_gif_play(root)
+    render_prop(root)
     render_turn(root)
 
 
@@ -351,6 +354,53 @@ def render_sha1(root):
     return lines
 
 
+def render_prop(root):
+    data = object_fields(read_json(root / PROP), (
+        "schema_version", "package_version", "host", "load_note", "pionc", "node",
+        "warmup", "rounds", "ops", "workload", "reproduce", "stdout_bytes",
+        "stdout_sha256", "results",
+    ))
+    schema_version(data["schema_version"], 1)
+    if [row["name"] for row in data["results"]] != ["node_ref", "pion_native"]:
+        raise DocError(f"{PROP}: expected node_ref and pion_native results")
+    evidence = {
+        "host": data["host"],
+        "input_sha256": data["stdout_sha256"],
+        "raw_stdout_sha256": data["stdout_sha256"],
+    }
+    validate_head_to_head(warmup=data["warmup"], rounds=data["rounds"], runs=[evidence] * len(data["results"]))
+    for row in data["results"]:
+        object_fields(row, (
+            "name", "samples_ms", "median_ms", "min_ms", "p95_ms",
+            "ns_per_op", "peak_rss_bytes", "speedup_vs_baseline",
+        ))
+        if len(row["samples_ms"]) != data["rounds"] or min(
+            finite_number(value) for value in (
+                *row["samples_ms"], row["median_ms"], row["min_ms"], row["p95_ms"],
+                row["ns_per_op"], row["peak_rss_bytes"], row["speedup_vs_baseline"],
+            )
+        ) <= 0:
+            raise DocError(f"{PROP}: invalid measurement for {row['name']}")
+    lines = [
+        "### prop",
+        "",
+        f"{data['host']}，`prop` `{data['package_version']}`，Pion `{data['pionc'][:8]}` release 对 Node.js {data['node']}。"
+        f"工作负载：`{data['workload']}`（{data['ops']:,} ops）。"
+        f"预热 {data['warmup']} 轮，交替采样 {data['rounds']} 轮，stdout（{data['stdout_bytes']} B）逐字节一致。"
+        f"{data['load_note']}。"
+        f"[复现脚本]({data['reproduce']}) · [原始样本与 SHA-256]({PROP})",
+        "",
+        "| 实现 | 中位数 (ms) | Min (ms) | P95 (ms) | ns/op | 峰值 RSS (MiB) | 倍率 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in data["results"]:
+        lines.append(
+            f"| `{row['name']}` | {row['median_ms']:.3f} | {row['min_ms']:.3f} | {row['p95_ms']:.3f} | "
+            f"{row['ns_per_op']:.2f} | {row['peak_rss_bytes'] / 2**20:.2f} | {row['speedup_vs_baseline']:.2f}× |"
+        )
+    return lines
+
+
 def render_turn(root):
     data = read_json(root / TURN)
     schema_version(data["schema_version"], 1)
@@ -504,6 +554,8 @@ def render(root):
         *render_zstd(root),
         "",
         *render_sctp(root),
+        "",
+        *render_prop(root),
         "",
         *render_retest(retest),
         "",
