@@ -21,10 +21,48 @@ struct DeferredTable {
 struct DeferredRowStore {
   tables : Array[DeferredTable]
   next_token : Array[Int64]
+  rowid_alias_counts : Array[Option[Map[String, Int]]]
 }
 
 fn DeferredRowStore::new() -> DeferredRowStore {
-  DeferredRowStore::{ tables: [], next_token: [1L] }
+  DeferredRowStore::{ tables: [], next_token: [1L], rowid_alias_counts: [None] }
+}
+
+fn count_rowid_from_aliases(tref : TableRef, ctes : Array[CteTable], counts : Map[String, Int]) -> Unit {
+  match tref {
+    RefTable(db, name, alias_opt, _) =>
+    if !(db is None && find_cte_in_list(ctes, name) is Some(_)) {
+      let key = ascii_lower_string(alias_opt.unwrap_or(name))
+      counts.set(key, counts.get(key).unwrap_or(0) + 1)
+    }
+    RefTableValued(name, _, alias_opt) => {
+      let key = ascii_lower_string(alias_opt.unwrap_or(name))
+      counts.set(key, counts.get(key).unwrap_or(0) + 1)
+    }
+    RefJoin(left, _, right, _) => {
+      count_rowid_from_aliases(left, ctes, counts)
+      count_rowid_from_aliases(right, ctes, counts)
+    }
+    RefSubquery(_, _) => ()
+  }
+}
+
+fn DeferredRowStore::init_from_tref(
+  self : DeferredRowStore,
+  tref : TableRef,
+  ctes : Array[CteTable],
+) -> Unit {
+  if self.rowid_alias_counts[0] is Some(_) { return }
+  let counts : Map[String, Int] = Map::new()
+  count_rowid_from_aliases(tref, ctes, counts)
+  self.rowid_alias_counts[0] = Some(counts)
+}
+
+fn DeferredRowStore::can_register_alias(self : DeferredRowStore, alias : String) -> Bool {
+  match self.rowid_alias_counts[0] {
+    Some(counts) => counts.get(ascii_lower_string(alias)) is Some(1)
+    None => true
+  }
 }
 
 fn DeferredRowStore::next_key(self : DeferredRowStore) -> Int64 {
@@ -93,6 +131,22 @@ fn deferred_get_value(
   }
   if local_idx < dtable.covered.length() && dtable.covered[local_idx] {
     return Ok(row.values[idx])
+  }
+  // Verify `cols[idx]` belongs to `dtable`'s contiguous column block, avoiding
+  // alias collisions with a same-named subquery or table of different schema.
+  let block_start = idx - local_idx
+  let block_len = dtable.col_names.length()
+  if block_start < 0 || block_start + block_len > cols.length() {
+    return Ok(row.values[idx])
+  }
+  let mut bi = 0
+  while bi < block_len {
+    let bc = cols[block_start + bi]
+    if !ascii_eq_ignore_case(bc.table_alias, dtable.alias) ||
+    !ascii_eq_ignore_case(bc.col_name, dtable.col_names[bi]) {
+      return Ok(row.values[idx])
+    }
+    bi = bi + 1
   }
   let mut key_opt : Option[Int64] = None
   for entry in row.table_rowids {
@@ -185,9 +239,12 @@ fn seek_index_with_deferred[C : ReadCatalog](
   guard ctx.deferred_rows is Some(store) && ctx.ext.seek_index_deferred is Some(seek_def) else {
     return Ok(false)
   }
-  let can_register = match alias_counts {
-    Some(counts) => counts.get(ascii_lower_string(alias)) is Some(1)
-    None => true
+  let can_register = match store.rowid_alias_counts[0] {
+    Some(_) => store.can_register_alias(alias)
+    None => match alias_counts {
+      Some(counts) => counts.get(ascii_lower_string(alias)) is Some(1)
+      None => true
+    }
   }
   if !can_register || store.find_table(alias) is Some(_) {
     let eff_lo : Option[(Array[Value], Bool)] = match plan.lower_tuple {
@@ -309,4 +366,222 @@ fn seek_index_with_deferred[C : ReadCatalog](
   }
   seek_def(plan.index_name, plan.eq_prefix, eff_lo, eff_hi, plan.reverse, needed, visit)?
   Ok(true)
+}
+
+fn deferred_bool_arrays_eq(a : Array[Bool], b : Array[Bool]) -> Bool {
+  if a.length() != b.length() { return false }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn deferred_cols_match(names : Array[String], cols : Array[BoundCol]) -> Bool {
+  if names.length() != cols.length() { return false }
+  let mut i = 0
+  while i < names.length() {
+    if !ascii_eq_ignore_case(names[i], cols[i].col_name) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn deferred_needed_mask(needed_opt : Option[Array[Bool]], width : Int) -> Array[Bool] {
+  match needed_opt {
+    Some(mask) if mask.length() == width => mask
+    _ => {
+      let all : Array[Bool] = []
+      let mut i = 0
+      while i < width { all.push(true); i = i + 1 }
+      all
+    }
+  }
+}
+
+fn deferred_index_already_covering[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  index_name : String,
+  cols : Array[BoundCol],
+  needed : Array[Bool],
+) -> Bool {
+  for ix in catalog.list_indexes(schema.name) {
+    if ascii_eq_ignore_case(ix.name, index_name) {
+      return index_covers_needed_cols(schema, ix, cols, needed)
+    }
+  }
+  false
+}
+
+struct DeferredScanState {
+  store : DeferredRowStore
+  alias : String
+  cols : Array[BoundCol]
+  has_rid : Bool
+  reuse_existing : Bool
+  dtable_box : Array[Option[DeferredTable]]
+  has_uncovered_box : Array[Bool]
+}
+
+fn DeferredScanState::new(
+  store : DeferredRowStore,
+  alias : String,
+  cols : Array[BoundCol],
+  has_rid : Bool,
+  reuse_existing : Bool = false,
+) -> DeferredScanState {
+  DeferredScanState::{
+    store,
+    alias,
+    cols,
+    has_rid,
+    reuse_existing,
+    dtable_box: [None],
+    has_uncovered_box: [false],
+  }
+}
+
+fn DeferredScanState::bind_row(
+  self : DeferredScanState,
+  r : Row,
+  covered : Array[Bool],
+  load : () -> Result[Array[Value], SqlError],
+) -> Result[EvalRow, SqlError] {
+  let dtable = match self.dtable_box[0] {
+    Some(dt) => dt
+    None => {
+      let mut any_uncovered = false
+      for b in covered {
+        if !b { any_uncovered = true; break }
+      }
+      self.has_uncovered_box[0] = any_uncovered
+      let dt = if any_uncovered {
+        match self.store.find_table(self.alias) {
+          Some(existing) if self.reuse_existing &&
+          deferred_bool_arrays_eq(existing.covered, covered) &&
+          deferred_cols_match(existing.col_names, self.cols) => existing
+          Some(_) => {
+            // Alias already registered with incompatible layout; materialize eagerly.
+            self.has_uncovered_box[0] = false
+            DeferredTable::{ alias: self.alias, col_names: [], covered, loaders: Map::new() }
+          }
+          None => self.store.register_table(self.alias, self.cols, covered)
+        }
+      } else {
+        DeferredTable::{ alias: self.alias, col_names: [], covered, loaders: Map::new() }
+      }
+      self.dtable_box[0] = Some(dt)
+      dt
+    }
+  }
+  if self.has_uncovered_box[0] {
+    let row_key : Option[Int64] = if self.has_rid {
+      match r.rowid {
+        Some(id) => {
+          dtable.register_row(id, load)
+          Some(id)
+        }
+        None => None
+      }
+    } else {
+      let tok = self.store.next_key()
+      dtable.register_row(tok, load)
+      Some(tok)
+    }
+    return Ok(EvalRow::{ values: r.values, table_rowids: [(self.alias, self.has_rid, row_key)] })
+  }
+  // If any column is uncovered but registration was skipped, materialize now.
+  let mut need_load = false
+  for b in covered {
+    if !b { need_load = true; break }
+  }
+  if need_load {
+    let full = materialize_deferred_row(r, covered, load)?
+    Ok(EvalRow::{ values: full.values, table_rowids: [(self.alias, self.has_rid, if self.has_rid { full.rowid } else { None })] })
+  } else {
+    Ok(EvalRow::{ values: r.values, table_rowids: [(self.alias, self.has_rid, if self.has_rid { r.rowid } else { None })] })
+  }
+}
+
+fn eval_rows_in_table_order(
+  schema : TableSchema,
+  cols : Array[BoundCol],
+  rows : Array[EvalRow],
+  store_opt : Option[DeferredRowStore],
+) -> Result[Array[EvalRow], SqlError] {
+  if rows.length() <= 1 { return Ok(rows) }
+  if !schema.without_rowid {
+    let indices : Array[Int] = []
+    for i in 0..<rows.length() { indices.push(i) }
+    let sorted = merge_sort_by_index(indices, fn(a, b) {
+      let ra = if rows[a].table_rowids.length() > 0 { rows[a].table_rowids[0].2 } else { None }
+      let rb = if rows[b].table_rowids.length() > 0 { rows[b].table_rowids[0].2 } else { None }
+      match (ra, rb) {
+        (Some(x), Some(y)) => x.compare(y)
+        (None, Some(_)) => -1
+        (Some(_), None) => 1
+        (None, None) => 0
+      }
+    })
+    let out : Array[EvalRow] = []
+    for idx in sorted { out.push(rows[idx]) }
+    return Ok(out)
+  }
+  let slots : Array[(Int, sqlite_verify_core::Collation, Bool)] = []
+  for i, name in schema.primary_key_columns {
+    guard schema.find_column(name) is Some(slot) else { continue }
+    let coll = if i < schema.pk_collations.length() { schema.pk_collations[i] } else { schema.columns[slot].collation }
+    slots.push((slot, coll, schema.pk_descending[i]))
+  }
+  let order : Array[OrderByItem] = []
+  for entry in slots {
+    order.push(OrderByItem::{ expr: NullLit, desc: entry.2, nulls: None })
+  }
+  let indices : Array[Int] = []
+  let keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+  for i, row in rows {
+    indices.push(i)
+    let key : Array[(Value, sqlite_verify_core::Collation)] = []
+    for entry in slots {
+      let (slot, coll, _) = entry
+      let v = deferred_get_value(store_opt, cols, row, slot)?
+      key.push((v, coll))
+    }
+    keys.push(key)
+  }
+  let sorted = merge_sort_by_index(indices, fn(a, b) { compare_order_keys(keys[a], keys[b], order) })
+  let out : Array[EvalRow] = []
+  for idx in sorted { out.push(rows[idx]) }
+  Ok(out)
+}
+
+fn index_in_matches_unique(
+  indexes : Array[IndexMeta],
+  ix : IndexMeta,
+  matched_count : Int,
+) -> Bool {
+  if ix.unique && matched_count == ix.columns.length() { return true }
+  for u in indexes {
+    if !u.unique || u.where_clause is Some(_) || u.columns.length() == 0 || u.columns.length() > matched_count {
+      continue
+    }
+    let mut all_in = true
+    for uc in u.columns {
+      guard strip_outer_collate(uc.expr) is Column(_, uname) else { all_in = false; break }
+      let mut found = false
+      let mut j = 0
+      while j < matched_count {
+        if strip_outer_collate(ix.columns[j].expr) is Column(_, cname) && ascii_eq_ignore_case(cname, uname) {
+          found = true
+          break
+        }
+        j = j + 1
+      }
+      if !found { all_in = false; break }
+    }
+    if all_in { return true }
+  }
+  false
 }
