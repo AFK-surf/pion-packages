@@ -3,7 +3,7 @@
 A pure-Pion, Sans-IO QUIC v1 implementation for clients and servers. The package implements
 packet protection and TLS 1.3 integration (RFC 9001), connection and stream state (RFC 9000),
 loss recovery (RFC 9002), CUBIC congestion control (RFC 9438, the default; RFC 9002 NewReno and
-integer BBRv1 with batch delivery-rate sampling are also available), unreliable datagrams
+integer BBRv1 and opt-in BBRv3 are also available), unreliable datagrams
 (RFC 9221), path validation, connection migration and NAT rebinding (RFC 9000 §8–§9), ECN
 (RFC 9000 §13.4) and packetization-layer path MTU discovery (RFC 8899, RFC 9000 §14.3).
 Loss-based controllers grow the window only while it limits sending (RFC 9002 §7.8), BBRv1
@@ -28,6 +28,14 @@ datagrams to its connections.
   the BBRv1 controller with batch delivery-rate sampling (defaulting the stream
   send buffer to 2 MiB; `set_send_buffer_limit` adjusts it for any controller),
   or pass a fresh `dyn CongestionControl` to `with_congestion_control`.
+- Since 0.3.21, `QuicClient::with_bbr3`, `QuicServer::with_bbr3` and
+  `QuicEndpoint::with_bbr3` opt in to BBRv3. Use `Bbr3Config::default()` for a
+  2% loss threshold or `Bbr3Config::new(loss_threshold_bps, gate_lower_bounds_on_loss_thresh)`
+  to choose a threshold from 0 to 10,000 basis points and whether it also gates
+  the short-term bandwidth and in-flight bounds. Read the settings with
+  `loss_threshold_bps()` and `gate_lower_bounds_on_loss_thresh()`. The endpoint
+  constructor takes precedence over `EndpointConfig.use_bbr` and applies the
+  other endpoint settings to each accepted connection.
 - Call `start(now_ms)` and send each `SendDatagram` over the existing UDP path.
   Pass each received UDP payload to `receive(data, now_ms)`. Answer
   `VerifyChain` via `resume_verify` when the TLS configuration delegates
