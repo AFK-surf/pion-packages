@@ -13,6 +13,7 @@ pub struct PreparedInsertPlan {
   has_after_ins : Bool
   ret_cols : Array[String]
   bound_ret : Option[BoundReturning]
+  unique_probe : UniqueProbePlan
 }
 
 pub struct PreparedUpdatePlan {
@@ -28,6 +29,10 @@ pub struct PreparedUpdatePlan {
   ret_cols : Array[String]
   bound_ret : Option[BoundReturning]
   static_index : Option[StaticIndexPlan]
+  table_triggers : Array[TriggerSchema]
+  has_before_upd : Bool
+  has_after_upd : Bool
+  unique_probe : UniqueProbePlan
 }
 
 pub struct PreparedDeletePlan {
@@ -39,6 +44,9 @@ pub struct PreparedDeletePlan {
   ret_cols : Array[String]
   bound_ret : Option[BoundReturning]
   static_index : Option[StaticIndexPlan]
+  table_triggers : Array[TriggerSchema]
+  has_before_del : Bool
+  has_after_del : Bool
 }
 
 pub enum PreparedDmlPlan {
@@ -121,13 +129,14 @@ fn prepare_insert_plan[C : ReadCatalog + WriteCatalog](
       match tr.timing { Before => has_before_ins = true; After => has_after_ins = true; InsteadOf => () }
     }
   }
+  let unique_probe = compile_unique_probe_plan(schema, catalog.list_indexes(schema.name), None)
   Ok(Some(DmlInsert(PreparedInsertPlan::{
     schema, alias, target_col_idxs, supplied, table_triggers,
-    has_insert_trigger, has_before_ins, has_after_ins, ret_cols, bound_ret,
+    has_insert_trigger, has_before_ins, has_after_ins, ret_cols, bound_ret, unique_probe,
   })))
 }
 
-fn prepare_update_plan[C : ReadCatalog](
+fn prepare_update_plan[C : ReadCatalog + WriteCatalog](
   catalog : C,
   upd : UpdateStmt,
   ext : CatalogExtHooks,
@@ -174,13 +183,17 @@ fn prepare_update_plan[C : ReadCatalog](
   let static_index = if upd.index_hint is NoIndexHint {
     build_static_index_plan(catalog, schema, alias, upd.where_clause, eval_cols, ext)
   } else { None }
+  let table_triggers = catalog.list_triggers(schema.name)
+  let (has_before_upd, has_after_upd) = classify_table_triggers(table_triggers, 2, upd_col_names)
+  let unique_probe = compile_unique_probe_plan(schema, catalog.list_indexes(schema.name), None)
   Ok(Some(DmlUpdate(PreparedUpdatePlan::{
     schema, alias, target_cols: eval_cols, source_aliases, bound_where,
     bound_assignments, live_masks, target_slots, upd_col_names, ret_cols, bound_ret, static_index,
+    table_triggers, has_before_upd, has_after_upd, unique_probe,
   })))
 }
 
-fn prepare_delete_plan[C : ReadCatalog](
+fn prepare_delete_plan[C : ReadCatalog + WriteCatalog](
   catalog : C,
   del : DeleteStmt,
   ext : CatalogExtHooks,
@@ -217,8 +230,11 @@ fn prepare_delete_plan[C : ReadCatalog](
   let static_index = if del.index_hint is NoIndexHint {
     build_static_index_plan(catalog, schema, alias, del.where_clause, bcols, ext)
   } else { None }
+  let table_triggers = catalog.list_triggers(schema.name)
+  let (has_before_del, has_after_del) = classify_table_triggers(table_triggers, 1, [])
   Ok(Some(DmlDelete(PreparedDeletePlan::{
     schema, alias, bcols, table_aliases, bound_where, ret_cols, bound_ret, static_index,
+    table_triggers, has_before_del, has_after_del,
   })))
 }
 
@@ -259,8 +275,22 @@ fn finish_prepared_dml[C : ReadCatalog + WriteCatalog](
       catalog.add_total_changes(stmt_changes)
       Ok(ExecResult::{ columns: ret_cols, rows: ret_rows, changes: stmt_changes, last_insert_rowid: last_rid })
     }
-    Err(error) if dml_conflict(error) is Some((ract, cause)) =>
-    finish_dml_failure(catalog, sp, map_raise_to_conflict(ract), cause, stmt_changes, ctx)
+    Err(error) if dml_conflict(error) is Some((ract, cause)) => {
+      if ctx.trigger_depth > 0 {
+        match ract {
+          RaiseFail => {
+            catalog.commit_stmt_savepoint(sp)?
+            catalog.add_total_changes(stmt_changes)
+            return Err(error)
+          }
+          _ => {
+            catalog.rollback_stmt_savepoint(sp)?
+            return Err(error)
+          }
+        }
+      }
+      finish_dml_failure(catalog, sp, map_raise_to_conflict(ract), cause, stmt_changes, ctx)
+    }
     Err(e) => finish_dml_failure(catalog, sp, Abort, e, stmt_changes, ctx)
   }
 }
@@ -305,10 +335,22 @@ pub fn execute_dml_with_plan[C : ReadCatalog + WriteCatalog](
   tick_vm_step(ext)?
   let ccache = match constraint_cache { Some(_) => constraint_cache; None => Some(ConstraintCache::new()) }
   let ctx = ExecCtx::root_with_ext(ext, ccache)
+  execute_dml_with_plan_ctx(catalog, stmt, params, ctx, plan)
+}
+
+fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  stmt : Stmt,
+  params : QueryParams,
+  ctx : ExecCtx,
+  plan : PreparedDmlPlan,
+) -> Result[ExecResult, SqlError] {
+  let ext = ctx.ext
   match (stmt, plan) {
     (Insert(ins), DmlInsert(p)) => {
-      let eff_or = ins.or_action
-      let is_multi_write = (match ins.source { Values(vrows) => vrows.length() > 1; _ => false }) ||
+      let eff_or = match ctx.inherited_or { Some(a) => Some(a); None => ins.or_action }
+      let is_multi_write = ctx.trigger_depth > 0 ||
+      (match ins.source { Values(vrows) => vrows.length() > 1; _ => false }) ||
       ins.returning.length() > 0 || (match eff_or { Some(Replace) => true; _ => false }) || p.has_insert_trigger
       fk_validate_parent_insert_schema(catalog, p.schema, is_multi_write)?
       let eval_ctx = EvalCtx::empty().with_ext(ext)
@@ -324,7 +366,9 @@ pub fn execute_dml_with_plan[C : ReadCatalog + WriteCatalog](
         }
         SelectSource(_) => return execute_stmt_internal(catalog, stmt, params, ctx)
       }
-      catalog.set_stmt_fk_count(0L)
+      if ctx.trigger_depth == 0 {
+        catalog.set_stmt_fk_count(0L)
+      }
       let sp = catalog.begin_stmt_savepoint()?
       let stmt_changes_box : Array[Int64] = [0L]
       let ret_rows : Array[Array[Value]] = []
@@ -335,6 +379,7 @@ pub fn execute_dml_with_plan[C : ReadCatalog + WriteCatalog](
       finish_prepared_dml(catalog, sp, run_res, p.ret_cols, ret_rows, stmt_changes_box[0], ctx)
     }
     (Update(upd), DmlUpdate(p)) => {
+      let eff_or = match ctx.inherited_or { Some(a) => Some(a); None => upd.or_action }
       let upd_eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(p.source_aliases)
       let (target_rows, where_already_filtered) = match p.static_index {
         Some(sip) => match materialize_static_index_plan(sip, params) {
@@ -362,12 +407,14 @@ pub fn execute_dml_with_plan[C : ReadCatalog + WriteCatalog](
       let final_targets = if upd.order_by.length() > 0 || upd.limit is Some(_) || upd.offset is Some(_) {
         apply_dml_order_limit(catalog, matched, p.target_cols, upd.order_by, upd.limit, upd.offset, params, upd_eval_ctx)?
       } else { matched }
-      catalog.set_stmt_fk_count(0L)
+      if ctx.trigger_depth == 0 {
+        catalog.set_stmt_fk_count(0L)
+      }
       let sp = catalog.begin_stmt_savepoint()?
       let stmt_changes_box : Array[Int64] = [0L]
       let ret_rows : Array[Array[Value]] = []
       let run_res = match exec_update_rows(
-        catalog, p.schema, p.alias, p.target_cols, final_targets, upd, upd.or_action,
+        catalog, p.schema, p.alias, p.target_cols, final_targets, upd, eff_or,
         params, ctx, upd_eval_ctx, stmt_changes_box, ret_rows, prepared_update=Some(p),
       ) {
         Ok(_) => Ok(catalog.get_last_insert_rowid())
@@ -403,13 +450,15 @@ pub fn execute_dml_with_plan[C : ReadCatalog + WriteCatalog](
       let final_targets = if del.order_by.length() > 0 || del.limit is Some(_) || del.offset is Some(_) {
         apply_dml_order_limit(catalog, matched, p.bcols, del.order_by, del.limit, del.offset, params, del_eval_ctx)?
       } else { matched }
-      catalog.set_stmt_fk_count(0L)
+      if ctx.trigger_depth == 0 {
+        catalog.set_stmt_fk_count(0L)
+      }
       let sp = catalog.begin_stmt_savepoint()?
       let stmt_changes_box : Array[Int64] = [0L]
       let ret_rows : Array[Array[Value]] = []
       let run_res = match exec_delete_rows(
         catalog, p.schema, p.alias, final_targets, del, params, ctx, del_eval_ctx,
-        stmt_changes_box, ret_rows, prepared_ret=p.bound_ret,
+        stmt_changes_box, ret_rows, prepared_delete=Some(p),
       ) {
         Ok(_) => Ok(catalog.get_last_insert_rowid())
         Err(e) => Err(e)
