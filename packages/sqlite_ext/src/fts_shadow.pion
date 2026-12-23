@@ -1,0 +1,386 @@
+import "fts"
+import "slices"
+import "sqlite_sql"
+
+///| Storage backend for an FTS5 virtual table backed by a persistent inverted-index shadow B-tree.
+pub trait FtsShadowStore {
+  lookup_term(self : Self, term : String) -> Result[Array[(Int64, Int64)], sqlite_sql::SqlError]
+  lookup_prefix(self : Self, prefix : String) -> Result[Array[(Int64, Int64)], sqlite_sql::SqlError]
+  read_doc(self : Self, rowid : Int64) -> Result[Option[Array[sqlite_sql::Value]], sqlite_sql::SqlError]
+  scan_all_rowids(self : Self) -> Result[Array[Int64], sqlite_sql::SqlError]
+  stats(self : Self) -> Result[(Int, Int64, Bool), sqlite_sql::SqlError]
+  ensure_clean_index(self : Self, build : (Array[sqlite_sql::Value]) -> Result[(Array[(String, Int64)], Int), sqlite_sql::SqlError]) -> Result[Unit, sqlite_sql::SqlError]
+  insert_doc(self : Self, rowid : Int64, values : Array[sqlite_sql::Value], terms : Array[(String, Int64)], doc_len : Int) -> Result[Unit, sqlite_sql::SqlError]
+  delete_doc(self : Self, rowid : Int64, old_terms : Array[(String, Int64)], old_doc_len : Int) -> Result[Unit, sqlite_sql::SqlError]
+  replace_doc(self : Self, old_id : Int64, new_id : Int64, values : Array[sqlite_sql::Value], old_terms : Array[(String, Int64)], old_doc_len : Int, new_terms : Array[(String, Int64)], new_doc_len : Int) -> Result[Unit, sqlite_sql::SqlError]
+}
+
+struct FtsShadowTable {
+  names : Array[String]
+  indexed : Array[Bool]
+  tokenizer : Unicode61
+  store : dyn FtsShadowStore
+}
+
+struct FtsShadowCursor {
+  table : FtsShadowTable
+  mut rowids : Array[Int64]
+  mut single_doc : Option[(Int64, Array[sqlite_sql::Value])]
+  mut doc_cache : Map[Int64, FtsDocument]
+  mut offset : Int
+  mut query : sqlite_sql::Value
+  mut parsed : Option[FtsQuery]
+  mut dfs : Option[Array[Int]]
+  mut stats_cache : Option[(Int, Int64)]
+  mut cached_hit : Option[(Int64, Bool, FtsHit)]
+  mut dirty_fallback : Bool
+}
+
+pub fn fts5_open_with_shadow(args : Array[String], store : dyn FtsShadowStore) -> Result[dyn VirtualTable, sqlite_sql::SqlError] {
+  let base = fts_table_args(args)?
+  guard base.index is Some(idx) else { return Err(fts_error("table is not connected")) }
+  Ok(FtsShadowTable::{ names: idx.names, indexed: idx.indexed, tokenizer: idx.tokenizer, store } as dyn VirtualTable)
+}
+
+fn fts_col_bit(col : Int) -> Int64 { if col < 62 { 1L << col } else { 1L << 62 } }
+
+fn FtsShadowTable::extract_terms(self : FtsShadowTable, values : Array[sqlite_sql::Value]) -> Result[(Array[(String, Int64)], Int), sqlite_sql::SqlError] {
+  if values.length() != self.names.length() { return Err(fts_error("wrong number of column values")) }
+  let doc = self.build_document(values)
+  let masks : Map[String, Int64] = Map::new()
+  for col, tokens in doc.tokens {
+    let bit = fts_col_bit(col)
+    for tok in tokens { masks.set(tok.text, (match masks.get(tok.text) { Some(m) => m; None => 0L }) | bit) }
+  }
+  let out : Array[(String, Int64)] = []
+  for term in masks.keys() { if masks.get(term) is Some(mask) { out.push((term, mask)) } }
+  Ok((out, doc.length))
+}
+
+fn FtsShadowTable::build_document(self : FtsShadowTable, values : Array[sqlite_sql::Value]) -> FtsDocument {
+  let texts : Array[String] = []
+  let fields : Array[Array[FtsToken]] = []
+  let mut length = 0
+  for col, value in values {
+    let text = if value.is_null() { "" } else { json_value_string(value) }
+    let tokens = if self.indexed[col] { self.tokenizer.index_tokens(text) } else { [] }
+    length = length + tokens.length()
+    texts.push(text)
+    fields.push(tokens)
+  }
+  FtsDocument::{ values: copy_array(values), texts, tokens: fields, length }
+}
+
+fn intersect_postings(a : Array[(Int64, Int64)], b : Array[(Int64, Int64)]) -> Array[(Int64, Int64)] {
+  let out : Array[(Int64, Int64)] = []
+  let mut i = 0
+  let mut j = 0
+  while i < a.length() && j < b.length() {
+    if a[i].0 == b[j].0 {
+      let m = a[i].1 & b[j].1
+      if m != 0L { out.push((a[i].0, m)) }
+      i = i + 1; j = j + 1
+    } else if a[i].0 < b[j].0 { i = i + 1 } else { j = j + 1 }
+  }
+  out
+}
+
+fn combine_sorted_ids(a : Array[Int64], b : Array[Int64], op : Int) -> Array[Int64] {
+  let out : Array[Int64] = []
+  let mut i = 0
+  let mut j = 0
+  while i < a.length() && j < b.length() {
+    if a[i] == b[j] {
+      if op != 2 { out.push(a[i]) }
+      i = i + 1; j = j + 1
+    } else if a[i] < b[j] {
+      if op != 0 { out.push(a[i]) }
+      i = i + 1
+    } else {
+      if op == 1 { out.push(b[j]) }
+      j = j + 1
+    }
+  }
+  if op != 0 { while i < a.length() { out.push(a[i]); i = i + 1 } }
+  if op == 1 { while j < b.length() { out.push(b[j]); j = j + 1 } }
+  out
+}
+
+fn doc_phrase_instances(phrase_id : Int, phrase : FtsPhrase, doc : FtsDocument) -> Array[FtsInstance] {
+  let out : Array[FtsInstance] = []
+  if phrase.terms.length() == 0 { return out }
+  let first = phrase.terms[0]
+  for col in 0..<doc.tokens.length() {
+    if !phrase.columns[col] { continue }
+    let field = doc.tokens[col]
+    let limit = if phrase.initial { if field.length() > 0 { 1 } else { 0 } } else { field.length() }
+    for pos in 0..<limit {
+      let t = field[pos].text
+      if (if first.prefix { t.starts_with(first.text) } else { t == first.text }) && phrase_matches(phrase, field, pos) {
+        out.push(FtsInstance::{ phrase: phrase_id, column: col, token: pos, length: phrase.terms.length() })
+      }
+    }
+  }
+  out
+}
+
+fn doc_eval_instances(parsed : FtsQuery, doc : FtsDocument) -> Array[FtsInstance] {
+  let by_phrase : Array[Array[FtsInstance]] = []
+  for i in 0..<parsed.phrases.length() { by_phrase.push(doc_phrase_instances(i, parsed.phrases[i], doc)) }
+  fts_evaluate(parsed.expression, by_phrase)
+}
+
+fn FtsShadowTable::phrase_candidates(self : FtsShadowTable, phrase : FtsPhrase) -> Result[(Array[Int64], Bool), sqlite_sql::SqlError] {
+  if phrase.terms.length() == 0 { return Ok(([], true)) }
+  let all_cols = phrase_all_columns(phrase.columns)
+  let mut allowed = -1L
+  if !all_cols {
+    allowed = 0L
+    for i in 0..<phrase.columns.length() { if phrase.columns[i] { allowed = allowed | fts_col_bit(i) } }
+    if allowed == 0L { return Ok(([], true)) }
+  }
+  let lookup = fn(t : FtsTerm) -> Result[Array[(Int64, Int64)], sqlite_sql::SqlError] {
+    let raw = if t.prefix { self.store.lookup_prefix(t.text)? } else { self.store.lookup_term(t.text)? }
+    if all_cols { return Ok(raw) }
+    let out : Array[(Int64, Int64)] = []
+    for e in raw { if (e.1 & allowed) != 0L { out.push((e.0, e.1 & allowed)) } }
+    Ok(out)
+  }
+  let mut postings = lookup(phrase.terms[0])?
+  for i in 1..<phrase.terms.length() {
+    if postings.length() == 0 { break }
+    postings = intersect_postings(postings, lookup(phrase.terms[i])?)
+  }
+  let ids : Array[Int64] = []
+  for e in postings { ids.push(e.0) }
+  Ok((ids, phrase.terms.length() == 1 && !phrase.initial && (all_cols || self.names.length() <= 62)))
+}
+
+fn FtsShadowTable::expr_candidates(self : FtsShadowTable, node : FtsExpression, phrases : Array[FtsPhrase]) -> Result[(Array[Int64], Bool), sqlite_sql::SqlError] {
+  match node {
+    Phrase(pid) => self.phrase_candidates(phrases[pid])
+    Near(ids, _) => {
+      if ids.length() == 0 { return Ok(([], true)) }
+      let (first, _) = self.phrase_candidates(phrases[ids[0]])?
+      let mut acc = first
+      for i in 1..<ids.length() {
+        if acc.length() == 0 { break }
+        let (next, _) = self.phrase_candidates(phrases[ids[i]])?
+        acc = combine_sorted_ids(acc, next, 0)
+      }
+      Ok((acc, false))
+    }
+    And(l, r) => {
+      let (la, le) = self.expr_candidates(l, phrases)?
+      if la.length() == 0 { return Ok(([], true)) }
+      let (ra, re) = self.expr_candidates(r, phrases)?
+      Ok((if ra.length() == 0 { [] } else { combine_sorted_ids(la, ra, 0) }, le && re))
+    }
+    Or(l, r) => {
+      let (la, le) = self.expr_candidates(l, phrases)?
+      let (ra, re) = self.expr_candidates(r, phrases)?
+      Ok((if la.length() == 0 { ra } else if ra.length() == 0 { la } else { combine_sorted_ids(la, ra, 1) }, le && re))
+    }
+    Not(l, r) => {
+      let (la, le) = self.expr_candidates(l, phrases)?
+      if la.length() == 0 { return Ok(([], true)) }
+      let (ra, re) = self.expr_candidates(r, phrases)?
+      if re { Ok((combine_sorted_ids(la, ra, 2), le)) } else { Ok((la, false)) }
+    }
+  }
+}
+
+fn FtsShadowTable::phrase_df(self : FtsShadowTable, phrase : FtsPhrase) -> Result[Int, sqlite_sql::SqlError] {
+  let (cands, exact) = self.phrase_candidates(phrase)?
+  if exact { return Ok(cands.length()) }
+  let mut count = 0
+  for id in cands {
+    if self.store.read_doc(id)? is Some(v) && doc_phrase_instances(0, phrase, self.build_document(v)).length() > 0 { count = count + 1 }
+  }
+  Ok(count)
+}
+
+impl VirtualTable for FtsShadowTable {
+  fn name(self : Self) -> String { "fts5" }
+  fn columns(self : Self) -> Array[String] { copy_array(self.names) }
+  fn create(self : Self, args : Array[String]) -> Result[dyn VirtualTable, sqlite_sql::SqlError] { Ok(fts_table_args(args)? as dyn VirtualTable) }
+  fn connect(self : Self, args : Array[String]) -> Result[dyn VirtualTable, sqlite_sql::SqlError] { self.create(args) }
+  fn best_index(self : Self, constraints : Array[IndexConstraint]) -> Result[IndexPlan, sqlite_sql::SqlError] { Ok(fts_best_index(self.names.length(), constraints)) }
+  fn open(self : Self) -> Result[dyn VirtualTableCursor, sqlite_sql::SqlError] {
+    Ok(FtsShadowCursor::{ table: self, rowids: [], single_doc: None, doc_cache: Map::new(), offset: 0, query: sqlite_sql::Value::Null, parsed: None, dfs: None, stats_cache: None, cached_hit: None, dirty_fallback: false } as dyn VirtualTableCursor)
+  }
+  fn update(self : Self, change : TableUpdate) -> Result[Unit, sqlite_sql::SqlError] {
+    self.store.ensure_clean_index(fn(v) { self.extract_terms(v) })?
+    match change {
+      Insert(id, values) => { let (terms, len) = self.extract_terms(values)?; self.store.insert_doc(id, values, terms, len) }
+      Replace(old_id, id, values) => {
+        if old_id != id && self.store.read_doc(id)? is Some(_) { return Err(fts_error("rowid already exists")) }
+        let (nt, nl) = self.extract_terms(values)?
+        let (ot, ol) = match self.store.read_doc(old_id)? { Some(v) => self.extract_terms(v)?; None => ([], 0) }
+        self.store.replace_doc(old_id, id, values, ot, ol, nt, nl)
+      }
+      Delete(id) => match self.store.read_doc(id)? {
+        Some(v) => { let (ot, ol) = self.extract_terms(v)?; self.store.delete_doc(id, ot, ol) }
+        None => Ok(())
+      }
+    }
+  }
+}
+
+fn FtsShadowCursor::load_doc(self : FtsShadowCursor, id : Int64) -> Result[Option[FtsDocument], sqlite_sql::SqlError] {
+  if self.doc_cache.get(id) is Some(doc) { return Ok(Some(doc)) }
+  match self.table.store.read_doc(id)? {
+    Some(vals) => { let doc = self.table.build_document(vals); self.doc_cache.set(id, doc); Ok(Some(doc)) }
+    None => Ok(None)
+  }
+}
+
+fn FtsShadowCursor::load_live_corpus(self : FtsShadowCursor) -> Result[(Int, Int64), sqlite_sql::SqlError] {
+  let mut dc = 0
+  let mut tt = 0L
+  for id in self.table.store.scan_all_rowids()? {
+    if self.load_doc(id)? is Some(doc) { dc = dc + 1; tt = tt + doc.length.to_int64() }
+  }
+  self.dirty_fallback = true
+  self.stats_cache = Some((dc, tt))
+  Ok((dc, tt))
+}
+
+fn FtsShadowCursor::current_hit(self : FtsShadowCursor, need_bm25 : Bool) -> Result[Option[FtsHit], sqlite_sql::SqlError] {
+  guard self.parsed is Some(parsed) else { return Ok(None) }
+  let id = self.rowids[self.offset]
+  if self.cached_hit is Some((cid, has_bm25, hit)) && cid == id && (!need_bm25 || has_bm25) { return Ok(Some(hit)) }
+  guard self.load_doc(id)? is Some(doc) else { return Ok(None) }
+  let evaluated = doc_eval_instances(parsed, doc)
+  if evaluated.length() == 0 { return Ok(None) }
+  let instances = copy_array(evaluated)
+  slices::sort_by(instances, instance_order)
+  let (dfs, dc, tt, score) = if need_bm25 {
+    let (dc, tt) = match self.stats_cache {
+      Some(s) => s
+      None => {
+        let (sdc, stt, clean) = self.table.store.stats()?
+        if clean { self.stats_cache = Some((sdc, stt)); (sdc, stt) } else { self.load_live_corpus()? }
+      }
+    }
+    let dfs = match self.dfs {
+      Some(d) => d
+      None => {
+        let c : Array[Int] = []
+        for p in parsed.phrases {
+          if self.dirty_fallback {
+            let mut cnt = 0
+            for k in self.doc_cache.keys() {
+              if self.doc_cache.get(k) is Some(d) && doc_phrase_instances(0, p, d).length() > 0 { cnt = cnt + 1 }
+            }
+            c.push(cnt)
+          } else { c.push(self.table.phrase_df(p)?) }
+        }
+        self.dfs = Some(c)
+        c
+      }
+    }
+    let freqs : Array[Int] = []
+    for _ in dfs { freqs.push(0) }
+    for h in instances { freqs[h.phrase] = freqs[h.phrase] + 1 }
+    (dfs, dc, tt, -fts::bm25_score(freqs, dfs, doc.length, dc, tt))
+  } else {
+    let zeros : Array[Int] = []
+    for _ in parsed.phrases { zeros.push(0) }
+    (zeros, 0, 0L, -0.0)
+  }
+  let hit = FtsHit::{ rowid: id, score, instances, doc, document_frequencies: dfs, document_count: dc, total_tokens: tt }
+  self.cached_hit = Some((id, need_bm25, hit))
+  Ok(Some(hit))
+}
+
+impl VirtualTableCursor for FtsShadowCursor {
+  fn filter(self : Self, plan : IndexPlan, constraints : Array[IndexConstraint], args : Array[sqlite_sql::Value]) -> Result[Unit, sqlite_sql::SqlError] {
+    if args.length() != plan.constraints.length() { return Err(fts_error("wrong number of filter arguments")) }
+    self.parsed = None; self.dfs = None; self.stats_cache = None; self.cached_hit = None
+    self.single_doc = None; self.doc_cache = Map::new(); self.offset = 0; self.dirty_fallback = false
+    if args.length() == 1 && plan.constraints[0] >= 0 && plan.constraints[0] < constraints.length() && !(constraints[plan.constraints[0]].op is Match) {
+      self.query = sqlite_sql::Value::Null; self.rowids = []
+      if args[0] is sqlite_sql::Value::Integer(id) && self.table.store.read_doc(id)? is Some(vals) { self.single_doc = Some((id, vals)) }
+      return Ok(())
+    }
+    let (query, has_match, rowid, empty) = fts_parse_filter(self.table.names, plan, constraints, args)?
+    let rowids : Array[Int64] = []
+    if !empty && has_match {
+      let parsed = fts_query(self.table.names, self.table.tokenizer, query)?
+      self.parsed = Some(parsed)
+      match rowid {
+        Some(id) => if self.load_doc(id)? is Some(doc) && doc_eval_instances(parsed, doc).length() > 0 { rowids.push(id) }
+        None => {
+          let (dc, tt, clean) = self.table.store.stats()?
+          if clean {
+            self.stats_cache = Some((dc, tt))
+            let (cands, exact) = self.table.expr_candidates(parsed.expression, parsed.phrases)?
+            for id in cands {
+              if exact || (self.load_doc(id)? is Some(doc) && doc_eval_instances(parsed, doc).length() > 0) { rowids.push(id) }
+            }
+          } else {
+            self.dirty_fallback = true
+            let mut live_dc = 0
+            let mut live_tt = 0L
+            for id in self.table.store.scan_all_rowids()? {
+              if self.load_doc(id)? is Some(doc) {
+                live_dc = live_dc + 1; live_tt = live_tt + doc.length.to_int64()
+                if doc_eval_instances(parsed, doc).length() > 0 { rowids.push(id) }
+              }
+            }
+            self.stats_cache = Some((live_dc, live_tt))
+          }
+        }
+      }
+    } else if !empty {
+      match rowid {
+        Some(id) => if self.table.store.read_doc(id)? is Some(_) { rowids.push(id) }
+        None => { for id in self.table.store.scan_all_rowids()? { rowids.push(id) } }
+      }
+    }
+    self.rowids = rowids
+    self.query = if has_match { sqlite_sql::Value::Text(query) } else { sqlite_sql::Value::Null }
+    Ok(())
+  }
+  fn next(self : Self) -> Result[Unit, sqlite_sql::SqlError] {
+    if self.single_doc is Some(_) { self.offset = 1 } else if self.offset < self.rowids.length() { self.offset = self.offset + 1 }
+    Ok(())
+  }
+  fn eof(self : Self) -> Bool {
+    match self.single_doc { Some(_) => self.offset > 0; None => self.offset >= self.rowids.length() }
+  }
+  fn column(self : Self, column : Int) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    if self.eof() || column < 0 || column > self.table.names.length() + 1 { return Err(fts_error("invalid cursor column")) }
+    if self.single_doc is Some((_, vals)) {
+      return Ok(if column < self.table.names.length() { vals[column] } else if column == self.table.names.length() { self.query } else { sqlite_sql::Value::Null })
+    }
+    let id = self.rowids[self.offset]
+    if column < self.table.names.length() {
+      match self.load_doc(id)? { Some(doc) => Ok(doc.values[column]); None => Err(fts_error("invalid cursor column")) }
+    } else if column == self.table.names.length() { Ok(self.query) }
+    else { Ok(match self.current_hit(true)? { Some(hit) => sqlite_sql::Value::Real(hit.score); None => sqlite_sql::Value::Null }) }
+  }
+  fn auxiliary(self : Self, name : String, args : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    if self.eof() { return Err(fts_error("cursor is exhausted")) }
+    let id = match self.single_doc { Some((id, _)) => id; None => self.rowids[self.offset] }
+    let need_bm25 = sqlite_sql::ascii_lower_string(name) == "bm25"
+    let hit = match self.current_hit(need_bm25)? {
+      Some(hit) => hit
+      None => {
+        guard self.load_doc(id)? is Some(doc) else { return Err(fts_error("cursor is exhausted")) }
+        let (dc, tt) = if need_bm25 {
+          let (sdc, stt, clean) = self.table.store.stats()?
+          if clean { (sdc, stt) } else { self.load_live_corpus()? }
+        } else { (0, 0L) }
+        FtsHit::{ rowid: id, score: -0.0, doc, instances: [], document_frequencies: [], document_count: dc, total_tokens: tt }
+      }
+    }
+    fts_eval_aux(hit, name, args)
+  }
+  fn rowid(self : Self) -> Result[Int64, sqlite_sql::SqlError] {
+    if self.eof() { return Err(fts_error("cursor is exhausted")) }
+    Ok(match self.single_doc { Some((id, _)) => id; None => self.rowids[self.offset] })
+  }
+  fn column_subtype(self : Self, column : Int) -> Result[JsonResult, sqlite_sql::SqlError] { Ok(json_result(self.column(column)?)) }
+}
