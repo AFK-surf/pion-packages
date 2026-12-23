@@ -109,7 +109,12 @@ ep.flush(now_us)                                                  // after queui
   Disco selects the relay again and the client migrates back.
 - **Network changes**: `on_network_change` starts a new socket generation, resets Disco probing
   (dropping in-flight pings), runs a STUN round and moves dialed connections on a direct path to
-  the new local path. NAT rebinding needs nothing: the accepting side follows the new source.
+  the new local path. A connection whose handshake goes on, or that has no spare connection ID yet,
+  keeps the generation it has: packets from the same remote address still reach it on that path,
+  and it moves once it can. The dialing side of a multipath connection opens each of its direct
+  paths anew, also while the relay is the selected one; the accepting side opens none. The NAT
+  probes of both leave from the new generation. NAT rebinding needs nothing: the accepting side
+  follows the new source.
 - **Discovery**: `add_peer_addr(addr, source)` keeps each source's addresses apart (an mDNS expiry,
   `remove_peer_addrs`, keeps the addresses the application gave). `endpoint_addr_from_mdns` /
   `endpoint_addr_to_mdns` convert `mdns` records; `announcement_item` signs a BEP 44 mutable
@@ -168,7 +173,7 @@ custom. Set both peers alike.
 ### Transfer settings (0.3.9)
 
 These `EndpointConfig` fields apply to dialed and accepted connections alike. The
-defaults keep the behaviour of 0.3.8. Requires `quic` 0.3.19.
+defaults keep the behaviour of 0.3.8. They came with `quic` 0.3.19; `bbr3` needs `quic` 0.3.22.
 
 | Field | Default | Effect |
 | --- | --- | --- |
@@ -176,6 +181,7 @@ defaults keep the behaviour of 0.3.8. Requires `quic` 0.3.19.
 | `send_buffer_limit` | `0`: 256 KiB | unacknowledged stream bytes a connection may buffer, 1100..=67108864; it bounds throughput to that many bytes per round trip |
 | `mtu_discovery_limit` | `0`: off, 1200-byte packets | largest UDP payload path MTU discovery tries, 1200..=1500 |
 | `defer_receive_credit` | `false` | the peer may send more only as the application releases what it read |
+| `bbr3` (0.3.11) | `None`: CUBIC | congestion control by BBRv3 with these `quic::Bbr3Config` settings; also `with_bbr3` |
 
 With `defer_receive_credit`, call `release_stream_credit(handle, stream, count)` for
 every delivered byte once the application is done with it, also for bytes it
