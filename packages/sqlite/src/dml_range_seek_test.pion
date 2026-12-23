@@ -1,0 +1,295 @@
+///| End-to-end tests for DML (`DELETE` / `UPDATE`) index range seeks:
+///| - WITHOUT ROWID & Rowid tables (PK, secondary, unique, composite, DESC, COLLATE NOCASE)
+///| - Pure ranges (`k >= ? AND k < ?`, `BETWEEN`, strict vs inclusive, empty ranges, IS NULL)
+///| - Prefix + range (`a = ? AND b >= ? AND b < ?`)
+///| - RETURNING, triggers (table-order firing), foreign keys, ORDER BY / LIMIT
+///| - Spy verification that `seek_index_range` visits only the range (no full table scan)
+///| - Dual-mode (DELETE + WAL) predicate safety: `tick()`, `boom()`, `json('bad')`,
+///|   `INDEXED BY`, and `NOT INDEXED`.
+
+import "fs"
+
+fn dml_range_rows(db : Db, sql : String) -> Array[String] {
+  let stmt = must_db(db.prepare(sql))
+  let out : Array[String] = []
+  while must_db(stmt.step()) is Row {
+    out.push(must_db(stmt.column_text(0)))
+  }
+  must_db(stmt.finalize())
+  out
+}
+
+fn dml_range_run_file_modes(world : World, body : (Db, String) -> Unit) -> Unit {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-dml-range-") is Ok(dir) else {
+    panic("create temp dir failed")
+  }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/" + mode + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec_all("PRAGMA journal_mode=" + mode + ";"))
+    body(db, mode)
+    must_db(db.close())
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+      let _ = fs::remove_file(world, path + suffix)
+    }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "dml range seek: spy verifies O(log N + k) range seek on WITHOUT ROWID and Rowid tables" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE kv_wr(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
+    #|CREATE TABLE kv_rid(k TEXT PRIMARY KEY, v INT);
+    #|CREATE TABLE comp(a INT, b INT, v INT);
+    #|CREATE INDEX idx_comp_ab ON comp(a, b);
+  ))
+  must_db(db.exec("BEGIN"))
+  let mut i = 0
+  while i < 100 {
+    let k = if i < 10 { "k0" + i.to_string() } else { "k" + i.to_string() }
+    must_db(db.exec("INSERT INTO kv_wr VALUES ('" + k + "', " + i.to_string() + ")"))
+    must_db(db.exec("INSERT INTO kv_rid VALUES ('" + k + "', " + i.to_string() + ")"))
+    let a = i / 20
+    let b = i % 20
+    must_db(db.exec("INSERT INTO comp VALUES (" + a.to_string() + ", " + b.to_string() + ", " + i.to_string() + ")"))
+    i = i + 1
+  }
+  must_db(db.exec("COMMIT"))
+
+  let base = db.catalog.ext_hooks()
+  let range_calls = [0]
+  let range_rows = [0]
+  let hooks = sqlite_sql::CatalogExtHooks::{
+    ..base,
+    seek_index_range: Some(fn(name, prefix, lo, hi, visit) {
+      guard base.seek_index_range is Some(seek) else { panic("missing seek_index_range") }
+      range_calls[0] = range_calls[0] + 1
+      seek(name, prefix, lo, hi, fn(row) {
+        range_rows[0] = range_rows[0] + 1
+        visit(row)
+      })
+    }),
+  }
+
+  // 1. WITHOUT ROWID pure range DELETE (`k >= ? AND k < ?`)
+  let p_wr = sqlite_sql::QueryParams::{
+    positional: [sqlite_sql::Value::Text("k20"), sqlite_sql::Value::Text("k25")],
+    named: [],
+  }
+  let res_wr = match sqlite_sql::execute_with_ext(db.catalog, "DELETE FROM kv_wr WHERE k >= ?1 AND k < ?2", p_wr, hooks) {
+    Ok(r) => r
+    Err(e) => panic("kv_wr delete failed: " + e.to_string())
+  }
+  guard res_wr.changes == 5L && range_calls[0] == 1 && range_rows[0] == 5 else {
+    panic(
+      "kv_wr expected changes=5 calls=1 rows=5, got " +
+      res_wr.changes.to_string() + "/" + range_calls[0].to_string() + "/" + range_rows[0].to_string(),
+    )
+  }
+  guard query_int(db, "SELECT count(*) FROM kv_wr") == 95L else { panic("kv_wr remaining count") }
+
+  // 2. Rowid + autoindex pure range DELETE (`k >= ? AND k < ?`)
+  range_calls[0] = 0
+  range_rows[0] = 0
+  let res_rid = match sqlite_sql::execute_with_ext(db.catalog, "DELETE FROM kv_rid WHERE k >= ?1 AND k < ?2", p_wr, hooks) {
+    Ok(r) => r
+    Err(e) => panic("kv_rid delete failed: " + e.to_string())
+  }
+  guard res_rid.changes == 5L && range_calls[0] == 1 && range_rows[0] == 5 else {
+    panic(
+      "kv_rid expected changes=5 calls=1 rows=5, got " +
+      res_rid.changes.to_string() + "/" + range_calls[0].to_string() + "/" + range_rows[0].to_string(),
+    )
+  }
+  guard query_int(db, "SELECT count(*) FROM kv_rid") == 95L else { panic("kv_rid remaining count") }
+
+  // 3. Composite index equality prefix + range UPDATE (`a = ? AND b >= ? AND b < ?`)
+  range_calls[0] = 0
+  range_rows[0] = 0
+  let p_comp = sqlite_sql::QueryParams::{
+    positional: [sqlite_sql::Value::Integer(2L), sqlite_sql::Value::Integer(5L), sqlite_sql::Value::Integer(10L)],
+    named: [],
+  }
+  let res_comp = match sqlite_sql::execute_with_ext(
+    db.catalog,
+    "UPDATE comp SET v = v + 1000 WHERE a = ?1 AND b >= ?2 AND b < ?3",
+    p_comp,
+    hooks,
+  ) {
+    Ok(r) => r
+    Err(e) => panic("comp update failed: " + e.to_string())
+  }
+  guard res_comp.changes == 5L && range_calls[0] == 1 && range_rows[0] == 5 else {
+    panic(
+      "comp expected changes=5 calls=1 rows=5, got " +
+      res_comp.changes.to_string() + "/" + range_calls[0].to_string() + "/" + range_rows[0].to_string(),
+    )
+  }
+  guard query_int(db, "SELECT count(*) FROM comp WHERE v >= 1000") == 5L else { panic("comp updated count") }
+  must_db(db.close())
+}
+
+test "dml range seek: DESC, COLLATE NOCASE, IS NULL, empty ranges, bounds, RETURNING, triggers, and FKs" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|PRAGMA foreign_keys = ON;
+    #|CREATE TABLE t_desc(id INTEGER PRIMARY KEY, score INT, tag TEXT);
+    #|CREATE INDEX idx_desc ON t_desc(score DESC);
+    #|INSERT INTO t_desc VALUES (1, NULL, 'n1'), (2, 10, 'a'), (3, 20, 'b'), (4, 30, 'c'), (5, 40, 'd'), (6, 50, 'e');
+    #|CREATE TABLE t_nocase(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, v INT);
+    #|CREATE UNIQUE INDEX idx_nocase ON t_nocase(name COLLATE NOCASE);
+    #|INSERT INTO t_nocase VALUES (1, 'Alpha', 1), (2, 'bravo', 2), (3, 'Charlie', 3), (4, 'delta', 4), (5, NULL, 5);
+    #|CREATE TABLE trig_log(ord INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT, rid INT);
+    #|CREATE TRIGGER tr_desc_del AFTER DELETE ON t_desc BEGIN
+    #|  INSERT INTO trig_log(op, rid) VALUES ('del', OLD.id);
+    #|END;
+    #|CREATE TABLE parent(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
+    #|CREATE TABLE child(id INTEGER PRIMARY KEY, pk TEXT REFERENCES parent(k) ON DELETE CASCADE);
+    #|INSERT INTO parent VALUES ('a1', 1), ('b1', 2), ('b2', 3), ('c1', 4);
+    #|INSERT INTO child VALUES (10, 'a1'), (20, 'b1'), (30, 'b2'), (40, 'c1');
+  ))
+
+  // Empty ranges (strict and inverted bounds) touch 0 rows.
+  guard dml_range_rows(db, "DELETE FROM t_desc WHERE score > 30 AND score < 30 RETURNING id").length() == 0 else {
+    panic("inverted range must match 0 rows")
+  }
+  guard dml_range_rows(db, "UPDATE t_desc SET tag = 'x' WHERE score >= 30 AND score < 30 RETURNING id").length() == 0 else {
+    panic("empty half-open range must match 0 rows")
+  }
+  guard dml_range_rows(db, "DELETE FROM t_desc WHERE score > 999 RETURNING id").length() == 0 else {
+    panic("out-of-range must match 0 rows")
+  }
+
+  // DESC index strict vs inclusive bounds + RETURNING + trigger firing in table (rowid) order!
+  // Score > 10 AND score <= 40 matches ids 3 (20), 4 (30), 5 (40).
+  let upd_ret = dml_range_rows(db, "UPDATE t_desc SET tag = tag || '!' WHERE score > 10 AND score <= 40 RETURNING id")
+  guard upd_ret == ["3", "4", "5"] else {
+    panic("DESC UPDATE RETURNING expected [3,4,5], got " + upd_ret.join(","))
+  }
+  let del_ret = dml_range_rows(db, "DELETE FROM t_desc WHERE score >= 20 AND score < 50 RETURNING id")
+  guard del_ret == ["3", "4", "5"] else {
+    panic("DESC DELETE RETURNING expected [3,4,5], got " + del_ret.join(","))
+  }
+  // Triggers must have fired in table order (3, 4, 5), NOT DESC index order (5, 4, 3)!
+  guard dml_range_rows(db, "SELECT rid FROM trig_log ORDER BY ord") == ["3", "4", "5"] else {
+    panic("DESC DELETE trigger order must be table order [3,4,5]")
+  }
+  // NULL row must remain untouched by range predicates; IS NULL still matches it.
+  guard query_int(db, "SELECT count(*) FROM t_desc WHERE score IS NULL") == 1L else {
+    panic("NULL row must not be deleted by range")
+  }
+  guard dml_range_rows(db, "DELETE FROM t_desc WHERE score IS NULL RETURNING id") == ["1"] else {
+    panic("IS NULL delete must delete id=1")
+  }
+
+  // COLLATE NOCASE unique index range UPDATE & DELETE; NULL row preserved.
+  let nc_upd = dml_range_rows(db, "UPDATE t_nocase SET v = v + 10 WHERE name >= 'BRAVO' AND name < 'DELTA' RETURNING id")
+  guard nc_upd == ["2", "3"] else {
+    panic("NOCASE UPDATE expected [2,3], got " + nc_upd.join(","))
+  }
+  let nc_del = dml_range_rows(db, "DELETE FROM t_nocase WHERE name > 'alpha' AND name <= 'CHARLIE' RETURNING id")
+  guard nc_del == ["2", "3"] else {
+    panic("NOCASE DELETE expected [2,3], got " + nc_del.join(","))
+  }
+  guard query_int(db, "SELECT count(*) FROM t_nocase") == 3L else {
+    panic("t_nocase remaining count should be 3 (Alpha, delta, NULL)")
+  }
+
+  // WITHOUT ROWID parent range DELETE with ON DELETE CASCADE FK + RETURNING.
+  let fk_ret = dml_range_rows(db, "DELETE FROM parent WHERE k >= 'b' AND k < 'c' RETURNING k")
+  guard fk_ret == ["b1", "b2"] else {
+    panic("parent range DELETE expected [b1,b2], got " + fk_ret.join(","))
+  }
+  guard dml_range_rows(db, "SELECT id FROM child ORDER BY id") == ["10", "40"] else {
+    panic("FK ON DELETE CASCADE did not cascade range delete")
+  }
+  must_db(db.close())
+}
+
+test "dml range seek: dual-mode (DELETE + WAL) predicate safety, UDFs, INDEXED BY, and NOT INDEXED" (world : World) {
+  dml_range_run_file_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      #|CREATE TABLE t_ord(id INTEGER PRIMARY KEY, a INT, b INT, v INT);
+      #|CREATE INDEX idx_ord_ab ON t_ord(a, b);
+      #|INSERT INTO t_ord VALUES (1,1,10,1),(2,1,20,2),(3,1,30,3),(4,2,10,4),(5,2,20,5);
+      #|CREATE TABLE t_wr(a INT, b INT, v INT, PRIMARY KEY(a, b)) WITHOUT ROWID;
+      #|INSERT INTO t_wr VALUES (1,10,1),(1,20,2),(1,30,3),(2,10,4),(2,20,5);
+    ))
+    let calls = [0]
+    must_db(db.register_scalar(TickFunc::{ calls }))
+    must_db(db.register_scalar(BoomFunc::{}))
+
+    for tbl in ["t_ord", "t_wr"] {
+      // 1. Leading volatile UDF must visit ALL 5 rows even when range matches 0 rows.
+      calls[0] = 0
+      let r1 = dml_range_rows(db, "DELETE FROM " + tbl + " WHERE tick(0) AND a >= 90 AND a < 99 RETURNING v")
+      guard r1.length() == 0 && calls[0] == 5 else {
+        panic(mode + " " + tbl + " leading tick DELETE calls=" + calls[0].to_string())
+      }
+      calls[0] = 0
+      let r2 = dml_range_rows(db, "UPDATE " + tbl + " SET v = v + 1 WHERE tick(0) AND a >= 90 AND a < 99 RETURNING v")
+      guard r2.length() == 0 && calls[0] == 5 else {
+        panic(mode + " " + tbl + " leading tick UPDATE calls=" + calls[0].to_string())
+      }
+
+      // 2. Leading fallible UDF / json('bad') / overflow must error even on empty range, with 0 mutations.
+      for err_pred in ["boom(0)", "json('bad')", "abs(-9223372036854775808)"] {
+        guard db.exec("DELETE FROM " + tbl + " WHERE " + err_pred + " AND a >= 90 AND a < 99") is Err(_) else {
+          panic(mode + " " + tbl + " leading " + err_pred + " DELETE did not error")
+        }
+        guard db.exec("UPDATE " + tbl + " SET v = 999 WHERE " + err_pred + " AND a >= 90 AND a < 99") is Err(_) else {
+          panic(mode + " " + tbl + " leading " + err_pred + " UPDATE did not error")
+        }
+      }
+
+      // 3. Trailing fallible UDF on empty range short-circuits (0 rows, no error);
+      //    trailing fallible UDF on non-empty range errors atomically (0 mutations).
+      guard db.exec("DELETE FROM " + tbl + " WHERE a >= 90 AND a < 99 AND boom(0)") is Ok(_) else {
+        panic(mode + " " + tbl + " trailing boom on empty range should short-circuit")
+      }
+      guard db.exec("DELETE FROM " + tbl + " WHERE a = 1 AND b >= 10 AND b < 25 AND json('bad')") is Err(_) else {
+        panic(mode + " " + tbl + " trailing json('bad') on non-empty range must error")
+      }
+
+      // 4. Middle fallible predicate: `a = 1 AND b >= 10 AND json('bad') AND b < 15`
+      //    Row (1, 20) satisfies `a = 1 AND b >= 10`, so `json('bad')` MUST run and error!
+      guard db.exec("DELETE FROM " + tbl + " WHERE a = 1 AND b >= 20 AND json('bad') AND b < 20") is Err(_) else {
+        panic(mode + " " + tbl + " middle json('bad') must not be skipped by later b < 20")
+      }
+
+      // 5. Trailing tick(0) after pure range visits ONLY the 2 rows in range [10, 25),
+      //    and updates/returns only the 1 row where tick(0) returns 1.
+      calls[0] = 0
+      let r3 = dml_range_rows(db, "UPDATE " + tbl + " SET v = v + 100 WHERE a = 1 AND b >= 10 AND b < 25 AND tick(0) RETURNING v")
+      guard r3 == ["101"] && calls[0] == 2 else {
+        panic(mode + " " + tbl + " trailing tick UPDATE ret=" + r3.join(",") + " calls=" + calls[0].to_string())
+      }
+
+      // 6. NOT INDEXED produces identical results on range UPDATE/DELETE.
+      let r4 = dml_range_rows(db, "UPDATE " + tbl + " NOT INDEXED SET v = v + 10 WHERE a = 2 AND b >= 10 AND b <= 20 RETURNING v")
+      guard r4 == ["14", "15"] else {
+        panic(mode + " " + tbl + " NOT INDEXED UPDATE ret=" + r4.join(","))
+      }
+      guard query_int(db, "SELECT count(*) FROM " + tbl) == 5L else {
+        panic(mode + " " + tbl + " count check before INDEXED BY")
+      }
+    }
+
+    // 7. INDEXED BY on ordinary table with range UPDATE and DELETE (and with leading boom error).
+    guard db.exec("DELETE FROM t_ord INDEXED BY idx_ord_ab WHERE boom(0) AND a = 1 AND b >= 90 AND b < 99") is Err(_) else {
+      panic(mode + " INDEXED BY leading boom must still error")
+    }
+    let ib_upd = dml_range_rows(db, "UPDATE t_ord INDEXED BY idx_ord_ab SET v = v + 1 WHERE a = 1 AND b >= 20 AND b <= 30 RETURNING id")
+    guard ib_upd == ["2", "3"] else {
+      panic(mode + " INDEXED BY UPDATE expected [2,3], got " + ib_upd.join(","))
+    }
+    let ib_del = dml_range_rows(db, "DELETE FROM t_ord INDEXED BY idx_ord_ab WHERE a = 1 AND b > 10 AND b <= 30 RETURNING id")
+    guard ib_del == ["2", "3"] else {
+      panic(mode + " INDEXED BY DELETE expected [2,3], got " + ib_del.join(","))
+    }
+    guard query_int(db, "SELECT count(*) FROM t_ord") == 3L else {
+      panic(mode + " t_ord remaining count after INDEXED BY DELETE")
+    }
+  })
+}
