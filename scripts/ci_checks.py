@@ -3,7 +3,9 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import re
 import subprocess
+import tempfile
 
 CHECKS = [
     "python3 -B scripts/docs.py --check",
@@ -39,9 +41,75 @@ CHECKS = [
 ]
 
 
+_PRED_PURITY_FN_RE = re.compile(
+    r"^\s*(?:pub\s+)?fn\s+(expr_is_merge_pure_infallible|join_key_expr_safe)\b"
+)
+_FN_DEF_RE = re.compile(r"^\s*(?:pub\s+)?fn\s+([A-Za-z0-9_]+)\b")
+_PURITY_WHITELIST_ALLOW = {
+    ("index_covering.pion", "call_is_subtype_insensitive"),
+    ("select_access.pion", "covering_aggregate_expr"),
+}
+_BUILTIN_WHITELIST_RE = re.compile(
+    r'"(?:coalesce|ifnull|substr|substring|instr|char)"', re.IGNORECASE
+)
+
+
+def check_predicate_safety_ssot() -> list[str]:
+    """Ensure predicate purity/infallibility whitelists live only in predicate_safety.pion."""
+    src_dir = Path("packages/sqlite_sql/src")
+    errors: list[str] = []
+    for path in sorted(src_dir.glob("*.pion")):
+        if path.name in ("predicate_safety.pion", "eval.pion") or path.name.endswith("_test.pion"):
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines()
+        cur_fn = ""
+        cur_start = 0
+        has_call_pat = False
+        has_ext_check = False
+        has_builtin_list = False
+
+        def flush() -> None:
+            if (
+                cur_fn
+                and has_call_pat
+                and has_ext_check
+                and has_builtin_list
+                and (path.name, cur_fn) not in _PURITY_WHITELIST_ALLOW
+            ):
+                errors.append(
+                    f"{path}:{cur_start}: duplicate predicate purity whitelist in `{cur_fn}` "
+                    f"(use packages/sqlite_sql/src/predicate_safety.pion)"
+                )
+
+        for lineno, line in enumerate(lines, 1):
+            m_bad = _PRED_PURITY_FN_RE.match(line)
+            if m_bad:
+                errors.append(
+                    f"{path}:{lineno}: forbidden predicate purity helper `{m_bad.group(1)}` "
+                    f"outside predicate_safety.pion"
+                )
+            m_fn = _FN_DEF_RE.match(line)
+            if m_fn:
+                flush()
+                cur_fn = m_fn.group(1)
+                cur_start = lineno
+                has_call_pat = False
+                has_ext_check = False
+                has_builtin_list = False
+            if "Call(" in line:
+                has_call_pat = True
+            if "ext_has_scalar" in line or "call_scalar_ext" in line or "scalar_ext_deterministic" in line:
+                has_ext_check = True
+            if _BUILTIN_WHITELIST_RE.search(line):
+                has_builtin_list = True
+        flush()
+    return errors
+
+
 def check(item):
     index, command = item
-    log = Path(os.environ["RUNNER_TEMP"]) / f"check-{index}.log"
+    tmp_dir = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+    log = tmp_dir / f"check-{index}.log"
     with log.open("wb") as out:
         result = subprocess.run(command.split(), stdout=out, stderr=subprocess.STDOUT)
     return command, log, result.returncode
@@ -49,6 +117,14 @@ def check(item):
 
 if __name__ == "__main__":
     failed = False
+    ssot_errors = check_predicate_safety_ssot()
+    if ssot_errors:
+        print("check_predicate_safety_ssot exited with 1")
+        for err in ssot_errors:
+            print(err)
+        failed = True
+    else:
+        print("check_predicate_safety_ssot exited with 0")
     with ThreadPoolExecutor(max_workers=4) as pool:
         for command, log, rc in pool.map(check, enumerate(CHECKS)):
             print(f"{command} exited with {rc}")
