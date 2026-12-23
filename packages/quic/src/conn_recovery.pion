@@ -105,6 +105,7 @@ fn QuicConnection::apply_ack(
   // Multipath: a newly acknowledged packet proves the path works, wherever the ACK arrived.
   if advances && index == 2 && self.mp.slots.length() > 0 { self.mp.slots[self.mp.cur].last_rx = self.now }
   let mut eliciting = false
+  let bbr3 = self.bbr is Some(bbr) && bbr.v3 is Some(_)
   // The RTT sample of the largest acknowledged packet, or `no_instant` (an `Int64`, not a boxed
   // `Option`).
   let mut sample = no_instant
@@ -118,7 +119,7 @@ fn QuicConnection::apply_ack(
     let packet = ack_only[i]
     if packet.number <= high && (packet.number >= low || (ack is Some(f) && ack_covers(f, packet.number))) {
       ack_only[i] = no_ack_only_packet()
-      if packet.number == high {
+      if packet.number == high && (!bbr3 || packet.path_generation == self.path_generation) {
         sample = self.now - packet.sent_at
         largest_sent_at = packet.sent_at
       }
@@ -140,9 +141,11 @@ fn QuicConnection::apply_ack(
     let packet = sent.get(last)
     if packet.number == high && packet.eliciting {
       direct_end = last + 1
-      eliciting = true
-      sample = self.now - packet.sent_at
-      largest_sent_at = packet.sent_at
+      if !bbr3 || packet.path_generation == self.path_generation {
+        eliciting = true
+        sample = self.now - packet.sent_at
+        largest_sent_at = packet.sent_at
+      }
     }
   }
   if direct_end == 0 {
@@ -150,11 +153,13 @@ fn QuicConnection::apply_ack(
       let packet = sent.get(i)
       if packet.number > high { break }
       if packet.number >= low || (ack is Some(f) && ack_covers(f, packet.number)) {
-        if high == packet.number {
-          sample = self.now - packet.sent_at
-          largest_sent_at = packet.sent_at
+        if !bbr3 || packet.path_generation == self.path_generation {
+          if high == packet.number {
+            sample = self.now - packet.sent_at
+            largest_sent_at = packet.sent_at
+          }
+          if packet.eliciting { eliciting = true }
         }
-        if packet.eliciting { eliciting = true }
         if packet.ecn_marked { newly_marked = newly_marked + 1UL }
         if index == 1 { self.peer_validated = true }
         if index == 2 { self.keys[2].tx.acknowledge_generation(packet.generation, self.now) }
@@ -220,6 +225,19 @@ fn QuicConnection::should_retry(self : QuicConnection, item : Transmission) -> B
   }
 }
 
+///| Queue a shared transmission once, keeping BBRv3 STREAM repairs ahead of later offsets.
+fn QuicConnection::requeue_reliable(self : QuicConnection, index : Int, item : Transmission) -> Bool {
+  if !self.should_retry(item) { return false }
+  item.queued = true
+  let space = self.spaces[index]
+  if index == 2 && self.bbr is Some(bbr) && bbr.v3 is Some(_) && item.stream_position() is Some((id, offset)) {
+    space.requeue_stream_by_offset(item, id, offset)
+  } else {
+    space.pending.push(item)
+  }
+  true
+}
+
 fn packet_in_flight(space : PacketSpace) -> Bool {
   for i in 0..<space.sent.len {
     if space.sent.get(i).eliciting { return true }
@@ -273,7 +291,20 @@ fn QuicConnection::detect_loss(
       self.stat_packets_lost = self.stat_packets_lost + 1UL
       let current_path = packet.path_generation == self.path_generation
       if current_path { self.track_cubic_loss(index, packet) }
-      if current_path { self.cc.on_packet_lost(packet.size, packet.sent_at, self.now) }
+      if current_path {
+        self.cc.on_packet_lost(packet.size, packet.sent_at, self.now)
+        if index == 2 && self.bbr is Some(bbr) && bbr.v3 is Some(_) {
+          let losses = match space.bbr3_loss_scratch {
+            Some(pending) => pending
+            None => {
+              let pending : Array[SentPacket] = []
+              space.bbr3_loss_scratch = Some(pending)
+              pending
+            }
+          }
+          losses.push(packet)
+        }
+      }
       if packet.ecn_marked { self.ecn.on_marked_lost() }
       if current_path && packet.eliciting && self.first_rtt_at is Some(first) && packet.sent_at >= first {
         if persistent_start == no_instant { persistent_start = packet.sent_at }
@@ -285,10 +316,7 @@ fn QuicConnection::detect_loss(
           persistent_start = no_instant
         }
       }
-      if packet.item is Some(item) && self.should_retry(item) {
-        item.queued = true
-        space.pending.push(item)
-      }
+      if packet.item is Some(item) { let _ = self.requeue_reliable(index, item) }
       packet.item = None
     } else {
       kept.push(i)
@@ -318,6 +346,12 @@ fn QuicConnection::detect_loss(
   // A later packet of the same batch may have opened a new episode.
   if had_persistent { self.spurious_recovery = None }
   self.finish_delivery(index, acked, 0, acked.length(), -1, out, rtt_sample_us, had_loss)
+  // The ACK closes the preceding delivered sample. New loss from its gaps
+  // enters the BBRv3 model after delivery, as in the reference implementation.
+  if space.bbr3_loss_scratch is Some(losses) && self.bbr is Some(bbr) && bbr.v3 is Some(v3) {
+    for packet in losses { v3.note_loss(packet, self.now, self.delivered, bbr.mtu) }
+    losses.clear()
+  }
   acked.clear()
   sent.advance(new_head)
 }
@@ -333,11 +367,16 @@ fn QuicConnection::finish_delivery(
   let mut prior_first_sent = 0L
   let mut sample_sent_at = 0L
   let mut sample_app_limited = false
+  let mut sample_bbr3_inflight = 0L
+  let mut sample_bbr3_lost_at_send = 0L
   let mut writable = false
+  let bbr3 = self.bbr is Some(bbr) && bbr.v3 is Some(_)
   for i in 0..<count {
     let packet = acked[(start + i) & mask]
-    if packet.path_generation == self.path_generation { self.cc.on_packet_acked(packet.size, packet.sent_at) }
-    if index == 2 {
+    let current_path = packet.path_generation == self.path_generation
+    if current_path { self.cc.on_packet_acked(packet.size, packet.sent_at) }
+    // Stream delivery spans a migration, but BBRv3's delivery clock and model are path-specific.
+    if index == 2 && (!bbr3 || current_path) {
       self.delivered = self.delivered + packet.size
       self.delivered_time_us = self.now
       acked_bytes = acked_bytes + packet.size
@@ -349,6 +388,8 @@ fn QuicConnection::finish_delivery(
         prior_first_sent = packet.first_sent_at
         sample_sent_at = packet.sent_at
         sample_app_limited = packet.is_app_limited
+        sample_bbr3_inflight = packet.bbr3_inflight_at_send
+        sample_bbr3_lost_at_send = packet.bbr3_lost_at_send
       }
     }
     if packet.item is Some(item) && !item.delivered {
@@ -371,17 +412,26 @@ fn QuicConnection::finish_delivery(
       if self.app_limited_until > 0L && self.delivered >= self.app_limited_until {
         self.app_limited_until = 0L
       }
-      bbr.on_delivery_sample(
-        self.delivered,
-        prior_delivered,
-        delivered_delta,
-        acked_bytes,
-        interval_us,
-        rtt_sample_us,
-        self.now,
-        is_app_limited,
-        had_loss,
-      )
+      if bbr.v3 is Some(v3) {
+        let sample = Bbr3Sample::{
+          delivered: self.delivered, prior_delivered, acked: acked_bytes, interval_us,
+          rtt_us: rtt_sample_us, now_us: self.now, app_limited: sample_app_limited,
+          inflight_at_send: sample_bbr3_inflight, sent_at: sample_sent_at, lost_since_send: max_i64(0L, v3.lost - sample_bbr3_lost_at_send),
+        }
+        bbr.window = v3.on_ack(sample, bbr.window, bbr.in_flight, bbr.mtu, bbr.first_window, self.rtt.smoothed_rtt_us)
+      } else {
+        bbr.on_delivery_sample(
+          self.delivered,
+          prior_delivered,
+          delivered_delta,
+          acked_bytes,
+          interval_us,
+          rtt_sample_us,
+          self.now,
+          is_app_limited,
+          had_loss,
+        )
+      }
     } else if rtt_sample_us > 0L {
       bbr.on_rtt_sample(rtt_sample_us, self.now)
     }
@@ -539,9 +589,7 @@ fn QuicConnection::tick_path(self : QuicConnection, out : Array[QuicEvent]) -> U
     for i in 0..<space.sent.len {
       let packet = space.sent.get(i)
       if queued >= 2 { break }
-      if packet.item is Some(item) && self.should_retry(item) {
-        item.queued = true
-        space.pending.push(item)
+      if packet.item is Some(item) && self.requeue_reliable(index, item) {
         queued = queued + 1
       }
     }
