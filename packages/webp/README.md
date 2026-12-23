@@ -1,4 +1,4 @@
-# `webp` (v0.2.0)
+# `webp` (v0.2.5)
 
 Pure Pion RFC 9649 WebP codec (`RIFF/WEBP` + `VP8L` lossless decoder & encoder + `VP8` lossy decoder + `VP8X`/`ALPH` alpha channel) with zero `extern "C"`, zero `World` dependency, zero external dependencies, and zero mutable module globals.
 
@@ -29,6 +29,8 @@ Pure Pion RFC 9649 WebP codec (`RIFF/WEBP` + `VP8L` lossless decoder & encoder +
 - **`DecodeLimits` Security Guard**: enforces `max_width` (16384), `max_height` (16384), `max_pixels` (16M), `max_output_bytes` (64 MiB), and `max_transform_depth` (4) before allocation.
 
 ## Usage
+
+The registry uses the release tag `webp-v0.2.5`.
 
 ```pion
 import "webp"
