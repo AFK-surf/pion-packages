@@ -1,0 +1,461 @@
+///| Compiled probe fast-path for correlated `EXISTS` / `NOT EXISTS` subqueries.
+///| Compiles single-table correlated `EXISTS` subqueries once per enclosing query
+///| execution (lazily on the first outer row, preserving outer-0-row and side-effect
+///| semantics) and probes the chosen index, `WITHOUT ROWID` primary key, or `rowid`
+///| directly on each outer row without re-validating, re-binding, or re-planning.
+
+import "sqlite_verify_core"
+
+enum ExistsKeySource {
+  OuterSlot(Int)
+  ParamVal(ParamRef)
+  ConstVal(Value)
+  OuterExpr(Expr)
+}
+
+struct ExistsEqKey {
+  source : ExistsKeySource
+  col_aff : Affinity
+  rhs_aff : Affinity
+  qcoll : sqlite_verify_core::Collation
+}
+
+enum ExistsSeekKind {
+  ExistsIndexPrefix(String, Array[ExistsEqKey], Option[Array[Bool]])
+  ExistsRowidEq(ExistsKeySource)
+}
+
+struct CompiledExistsProbe {
+  table_name : String
+  alias : String
+  has_rid : Bool
+  inner_cols : Array[BoundCol]
+  seek : ExistsSeekKind
+  bound_residual : Option[Expr]
+  residual_needs_outer : Bool
+  limit_expr : Option[Expr]
+  offset_expr : Option[Expr]
+  base_inner_ctx : EvalCtx
+}
+
+enum CompiledExistsPlan {
+  Ready(CompiledExistsProbe)
+  Fallback
+}
+
+struct CompiledExistsEntry {
+  sub : SelectStmt
+  outer_depth : Int
+  outer_col_count : Int
+  ctes_count : Int
+  plan : CompiledExistsPlan
+}
+
+fn classify_exists_key_source(expr : Expr, outer_cols : Array[BoundCol]) -> ExistsKeySource {
+  match strip_outer_collate(expr) {
+    NullLit => ConstVal(Null)
+    IntLit(i) => ConstVal(Integer(i))
+    RealLit(d) => ConstVal(Value::from_double(d))
+    StringLit(s) => ConstVal(Text(s))
+    BlobLit(b) => ConstVal(Blob(b))
+    BoolLit(b) => ConstVal(bool_to_value(b))
+    Unary(Minus, IntLit(i)) if i != -9223372036854775807L - 1L => ConstVal(Integer(-i))
+    Unary(Minus, RealLit(d)) => ConstVal(Value::from_double(-d))
+    Param(p) => ParamVal(p)
+    Column(tbl, name) if !is_synthetic_extreme_col(tbl, name) =>
+    match resolve_column_index(outer_cols, tbl, name) {
+      Ok(Some(idx)) => OuterSlot(idx)
+      _ => OuterExpr(bind_expr_columns(expr, outer_cols))
+    }
+    _ => OuterExpr(bind_expr_columns(expr, outer_cols))
+  }
+}
+
+fn eval_exists_key_source[C : ReadCatalog](
+  catalog : C,
+  src : ExistsKeySource,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  match src {
+    OuterSlot(idx) => deferred_get_value(ctx.deferred_rows, cols, row, idx)
+    ParamVal(Anonymous(idx)) | ParamVal(Indexed(idx)) => Ok(params.get_positional(idx))
+    ParamVal(Named(name)) => Ok(params.get_named(name))
+    ConstVal(v) => Ok(v)
+    OuterExpr(e) => eval_expr_ctx(catalog, e, cols, row, group_rows, params, ctx)
+  }
+}
+
+fn expr_has_unresolved_column(expr : Expr) -> Bool {
+  match expr {
+    Column(_, _) | Subquery(_) | Exists(_, _) | InSubquery(_, _, _) | WindowCall(_, _, _, _, _, _, _) => true
+    Unary(_, a) | IsNull(a, _) | IsBool(a, _, _) | Cast(a, _) | Collate(a, _) => expr_has_unresolved_column(a)
+    Binary(_, a, b) | Glob(a, b, _) | Match(a, b, _) =>
+    expr_has_unresolved_column(a) || expr_has_unresolved_column(b)
+    Between(a, b, c, _) =>
+    expr_has_unresolved_column(a) || expr_has_unresolved_column(b) || expr_has_unresolved_column(c)
+    Like(a, b, esc, _) =>
+    expr_has_unresolved_column(a) || expr_has_unresolved_column(b) ||
+    (match esc { Some(e) => expr_has_unresolved_column(e); None => false })
+    InList(a, items, _) => {
+      if expr_has_unresolved_column(a) { return true }
+      for it in items { if expr_has_unresolved_column(it) { return true } }
+      false
+    }
+    RowValue(items) => {
+      for it in items { if expr_has_unresolved_column(it) { return true } }
+      false
+    }
+    Case(base, whens, els) => {
+      if base is Some(b) && expr_has_unresolved_column(b) { return true }
+      for pair in whens {
+        if expr_has_unresolved_column(pair.0) || expr_has_unresolved_column(pair.1) { return true }
+      }
+      match els { Some(e) => expr_has_unresolved_column(e); None => false }
+    }
+    Call(_, _, args, _) => {
+      for a in args { if expr_has_unresolved_column(a) { return true } }
+      false
+    }
+    _ => false
+  }
+}
+
+fn rowid_eq_key_value(v : Value) -> Option[Int64] {
+  match v {
+    Integer(i) => Some(i)
+    Real(d) => double_to_exact_i64(d)
+    Text(_) =>
+    match apply_affinity(v, AffNumeric) {
+      Integer(i) => Some(i)
+      Real(d) => double_to_exact_i64(d)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn combine_conjuncts_and(conjuncts : Array[Expr], skip_mask : Array[Bool]) -> Option[Expr] {
+  let mut acc : Option[Expr] = None
+  let mut i = 0
+  while i < conjuncts.length() {
+    if !skip_mask[i] {
+      acc = match acc {
+        None => Some(conjuncts[i])
+        Some(prev) => Some(Binary(And, prev, conjuncts[i]))
+      }
+    }
+    i = i + 1
+  }
+  acc
+}
+
+fn compile_correlated_exists[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  ctx : EvalCtx,
+) -> Result[CompiledExistsPlan, SqlError] {
+  if sub.with_clause is Some(_) || sub.compound_terms.length() != 0 || sub.values_rows is Some(_) ||
+  sub.group_by.length() != 0 || sub.having is Some(_) || sub.order_by.length() != 0 ||
+  sub.windows.length() != 0 || (sub.distinct && sub.offset is Some(_)) ||
+  select_list_has_agg_or_window(sub.columns, ctx.ext) {
+    return Ok(Fallback)
+  }
+  if (match sub.limit { Some(le) => !predicate_is_pure_infallible(le, ctx.ext); None => false }) ||
+  (match sub.offset { Some(oe) => !predicate_is_pure_infallible(oe, ctx.ext); None => false }) {
+    return Ok(Fallback)
+  }
+  guard sub.from is Some(RefTable(None, table_name, alias_opt, NoIndexHint)) else { return Ok(Fallback) }
+  guard sub.where_clause is Some(raw_where) else { return Ok(Fallback) }
+  if find_cte_in_list(ctx.ctes, table_name) is Some(_) || ext_is_vtab(ctx.ext, table_name) {
+    return Ok(Fallback)
+  }
+  guard catalog.get_table(table_name) is Some(schema) else { return Ok(Fallback) }
+
+  let sub_ctx = ctx.push_outer_with_group(cols, row, group_rows)
+  let outer_meta : Array[OuterMeta] = []
+  for os in sub_ctx.outer_scopes {
+    let flags : Array[(String, Bool)] = []
+    for tr in os.row.table_rowids { flags.push((tr.0, tr.1)) }
+    outer_meta.push(OuterMeta::{ cols: os.cols, rowid_flags: flags })
+  }
+  validate_select_ctx(catalog, sub, outer_meta, sub_ctx.ctes, [], ctx.ext)?
+  let (inner_cols, _) = bind_from_schema_ctx(catalog, sub.from, outer_meta, sub_ctx.ctes, [], ctx.ext)?
+  let (_, _, aliases) = expand_select_list(sub.columns, inner_cols)?
+  let resolved_where = substitute_aliases(raw_where, inner_cols, aliases)
+  if expr_has_subquery(resolved_where) || where_needs_match_prep(resolved_where) {
+    return Ok(Fallback)
+  }
+
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(resolved_where, conjuncts)
+  if conjuncts.length() == 0 || !predicate_all_pure_infallible(conjuncts, ctx.ext) {
+    return Ok(Fallback)
+  }
+
+  let alias = match alias_opt { Some(a) => a; None => table_name }
+  let has_rid = !schema.without_rowid
+  let base_inner_ctx = EvalCtx::empty().with_ext(ctx.ext).with_table_aliases([(alias, schema.name)])
+
+  // 1. Direct ROWID / INTEGER PRIMARY KEY equality seek.
+  if has_rid {
+    let mut ci = 0
+    while ci < conjuncts.length() {
+      if conjuncts[ci] is Binary(Eq, lhs, rhs) {
+        let rhs_opt = if is_rowid_target_expr(schema, alias, lhs) && !expr_refs_current_table(rhs, inner_cols) {
+          Some(rhs)
+        } else if is_rowid_target_expr(schema, alias, rhs) && !expr_refs_current_table(lhs, inner_cols) {
+          Some(lhs)
+        } else { None }
+        if rhs_opt is Some(re) && !has_explicit_collate(lhs) && !has_explicit_collate(rhs) {
+          let skip : Array[Bool] = Array::make(conjuncts.length(), false)
+          skip[ci] = true
+          let bound_res = bind_opt_expr(combine_conjuncts_and(conjuncts, skip), inner_cols)
+          let needs_outer = match bound_res { Some(br) => expr_has_unresolved_column(br); None => false }
+          return Ok(Ready(CompiledExistsProbe::{
+            table_name: schema.name,
+            alias,
+            has_rid,
+            inner_cols,
+            seek: ExistsRowidEq(classify_exists_key_source(re, cols)),
+            bound_residual: bound_res,
+            residual_needs_outer: needs_outer,
+            limit_expr: bind_opt_expr(sub.limit, cols),
+            offset_expr: bind_opt_expr(sub.offset, cols),
+            base_inner_ctx,
+          }))
+        }
+      }
+      ci = ci + 1
+    }
+  }
+
+  // 2. Score non-partial plain-column indexes (including WITHOUT ROWID primary keys).
+  let mut best_score = -1
+  let mut best_probe : Option[CompiledExistsProbe] = None
+  for ix in catalog.list_indexes(schema.name) {
+    if ix.where_clause is Some(_) || ix.columns.length() == 0 { continue }
+    let mut plain_cols = true
+    for ic in ix.columns {
+      if !(strip_outer_collate(ic.expr) is Column(_, _)) { plain_cols = false; break }
+    }
+    if !plain_cols { continue }
+
+    let eq_keys : Array[ExistsEqKey] = []
+    let consumed : Array[Bool] = Array::make(conjuncts.length(), false)
+    let mut ki = 0
+    while ki < ix.columns.length() {
+      let ic = ix.columns[ki]
+      let col_aff = expr_affinity(ic.expr, inner_cols)
+      let verify_col_aff = affinity_to_verify_index_aff(col_aff)
+      guard index_order_collation(ic, inner_cols) is Some(ix_coll) else { break }
+      let mut found_ci = -1
+      let mut found_key : Option[ExistsEqKey] = None
+      let mut ci = 0
+      while ci < conjuncts.length() {
+        if !consumed[ci] && conjuncts[ci] is Binary(Eq, lhs, rhs) {
+          let rhs_opt = if expr_matches_index_key(lhs, ic.expr, alias, inner_cols) && !expr_refs_current_table(rhs, inner_cols) {
+            Some(rhs)
+          } else if expr_matches_index_key(rhs, ic.expr, alias, inner_cols) && !expr_refs_current_table(lhs, inner_cols) {
+            Some(lhs)
+          } else { None }
+          if rhs_opt is Some(re) && pick_comparison_collation_ctx(lhs, rhs, inner_cols, sub_ctx) is Ok(qcoll) {
+            let raw_rhs_aff = expr_affinity_ctx(catalog, re, inner_cols, sub_ctx)
+            let rhs_aff = affinity_to_verify_index_aff(raw_rhs_aff)
+            if sqlite_verify_core::index_usable(
+              verify_col_aff, ix_coll, qcoll,
+              sqlite_verify_core::IndexPredicate::IndexEq, rhs_aff, false, true,
+            ) {
+              found_ci = ci
+              found_key = Some(ExistsEqKey::{
+                source: classify_exists_key_source(re, cols), col_aff, rhs_aff: raw_rhs_aff, qcoll,
+              })
+              break
+            }
+          }
+        }
+        ci = ci + 1
+      }
+      if found_key is Some(ek) {
+        consumed[found_ci] = true
+        eq_keys.push(ek)
+        ki = ki + 1
+      } else { break }
+    }
+    if eq_keys.length() == 0 { continue }
+
+    let rem = combine_conjuncts_and(conjuncts, consumed)
+    let bound_res = bind_opt_expr(rem, inner_cols)
+    let needs_outer = match bound_res { Some(br) => expr_has_unresolved_column(br); None => false }
+    let cov_mask = index_covered_col_mask(schema, ix, inner_cols)
+    let needed_mask : Option[Array[Bool]] = match rem {
+      None => Some(Array::make(inner_cols.length(), false))
+      Some(rw) => collect_where_needed_cols(inner_cols, rw)
+    }
+    let mut is_covering = false
+    if needed_mask is Some(nm) && nm.length() == cov_mask.length() {
+      is_covering = true
+      let mut mi = 0
+      while mi < nm.length() {
+        if nm[mi] && !cov_mask[mi] { is_covering = false; break }
+        mi = mi + 1
+      }
+    }
+    let is_pk = is_without_rowid_pk(schema, ix)
+    let is_unique_full = ix.unique && eq_keys.length() == ix.columns.length()
+    let score =
+    (if is_unique_full { 10000 } else { 0 }) +
+    eq_keys.length() * 100 +
+    (if is_pk { 40 } else { 0 }) +
+    (if is_covering { 20 } else { 0 })
+    if score > best_score {
+      best_score = score
+      best_probe = Some(CompiledExistsProbe::{
+        table_name: schema.name,
+        alias,
+        has_rid,
+        inner_cols,
+        seek: ExistsIndexPrefix(ix.name, eq_keys, needed_mask),
+        bound_residual: bound_res,
+        residual_needs_outer: needs_outer,
+        limit_expr: bind_opt_expr(sub.limit, cols),
+        offset_expr: bind_opt_expr(sub.offset, cols),
+        base_inner_ctx,
+      })
+    }
+  }
+  match best_probe { Some(p) => Ok(Ready(p)); None => Ok(Fallback) }
+}
+
+fn eval_compiled_exists_probe[C : ReadCatalog](
+  catalog : C,
+  probe : CompiledExistsProbe,
+  negated : Bool,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Option[Value], SqlError] {
+  if probe.limit_expr is Some(le) {
+    let lv = eval_expr_ctx(catalog, le, cols, row, group_rows, params, ctx)?
+    if parse_strict_limit_int(lv)? == 0L { return Ok(Some(bool_to_value(negated))) }
+  }
+  let skip_n : Int = match probe.offset_expr {
+    Some(oe) => {
+      let v = parse_strict_limit_int(eval_expr_ctx(catalog, oe, cols, row, group_rows, params, ctx)?)?
+      if v <= 0L { 0 } else if v > 2147483647L { 2147483647 } else { v.to_int() }
+    }
+    None => 0
+  }
+  let residual_ctx_opt : Option[EvalCtx] = if probe.bound_residual is Some(_) {
+    Some(if probe.residual_needs_outer {
+      ctx.push_outer_with_group(cols, row, group_rows).with_table_aliases([(probe.alias, probe.table_name)])
+    } else {
+      probe.base_inner_ctx
+    })
+  } else { None }
+
+  match probe.seek {
+    ExistsRowidEq(src) => {
+      tick_vm_step(ctx.ext)?
+      let raw_v = eval_exists_key_source(catalog, src, cols, row, group_rows, params, ctx)?
+      guard rowid_eq_key_value(raw_v) is Some(rid) && skip_n == 0 else {
+        return Ok(Some(bool_to_value(negated)))
+      }
+      let mut found = false
+      if catalog.get_row_by_rowid(probe.table_name, rid)? is Some(r) {
+        tick_vm_step(ctx.ext)?
+        found = match (probe.bound_residual, residual_ctx_opt) {
+          (Some(rw), Some(rctx)) => {
+            let er = EvalRow::{ values: r.values, table_rowids: [(probe.alias, true, r.rowid)] }
+            eval_predicate(catalog, rw, probe.inner_cols, er, None, params, rctx)?
+          }
+          _ => true
+        }
+      }
+      Ok(Some(bool_to_value(if negated { !found } else { found })))
+    }
+    ExistsIndexPrefix(index_name, eq_keys, needed_mask) => {
+      let eq_prefix : Array[Value] = Array::with_capacity(eq_keys.length())
+      for item in eq_keys {
+        let raw_v = eval_exists_key_source(catalog, item.source, cols, row, group_rows, params, ctx)?
+        if raw_v.is_null() {
+          tick_vm_step(ctx.ext)?
+          return Ok(Some(bool_to_value(negated)))
+        }
+        guard safe_index_seek_value(raw_v, item.col_aff) is Some(sv) else { return Ok(None) }
+        let compared = apply_comparison_affinities(Null, item.col_aff, raw_v, item.rhs_aff).1
+        if compare_values(sv, compared, item.qcoll) != 0 { return Ok(None) }
+        eq_prefix.push(sv)
+      }
+      tick_vm_step(ctx.ext)?
+      let mut matched = 0
+      let mut found = false
+      let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+        tick_vm_step(ctx.ext)?
+        let keep = match (probe.bound_residual, residual_ctx_opt) {
+          (Some(rw), Some(rctx)) => {
+            let er = EvalRow::{ values: r.values, table_rowids: [(probe.alias, probe.has_rid, r.rowid)] }
+            eval_predicate(catalog, rw, probe.inner_cols, er, None, params, rctx)?
+          }
+          _ => true
+        }
+        if keep {
+          matched = matched + 1
+          if matched > skip_n { found = true; return Ok(false) }
+        }
+        Ok(true)
+      }
+      match (ctx.ext.seek_index_covering, needed_mask) {
+        (Some(cf), Some(mask)) => cf(index_name, eq_prefix, None, None, mask, visitor)?
+        _ => catalog.seek_index(index_name, eq_prefix, visitor)?
+      }
+      Ok(Some(bool_to_value(if negated { !found } else { found })))
+    }
+  }
+}
+
+fn try_eval_correlated_exists[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  negated : Bool,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Option[Value], SqlError] {
+  guard ctx.update_cache is Some(cache) else { return Ok(None) }
+  let outer_depth = ctx.outer_scopes.length()
+  let outer_col_count = cols.length()
+  let ctes_count = ctx.ctes.length()
+  let mut i = cache.length() - 1
+  while i >= 0 {
+    if cache[i] is Some(CorrelatedExists(entry)) &&
+    physical_equal(entry.sub, sub) &&
+    entry.outer_depth == outer_depth &&
+    entry.outer_col_count == outer_col_count &&
+    entry.ctes_count == ctes_count {
+      return match entry.plan {
+        Ready(probe) => eval_compiled_exists_probe(catalog, probe, negated, cols, row, group_rows, params, ctx)
+        Fallback => Ok(None)
+      }
+    }
+    i = i - 1
+  }
+  let plan = compile_correlated_exists(catalog, sub, cols, row, group_rows, ctx)?
+  cache.push(Some(CorrelatedExists(CompiledExistsEntry::{
+    sub, outer_depth, outer_col_count, ctes_count, plan,
+  })))
+  match plan {
+    Ready(probe) => eval_compiled_exists_probe(catalog, probe, negated, cols, row, group_rows, params, ctx)
+    Fallback => Ok(None)
+  }
+}

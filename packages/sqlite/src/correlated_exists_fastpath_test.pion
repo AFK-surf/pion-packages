@@ -1,0 +1,341 @@
+///| End-to-end tests for compiled correlated `EXISTS` / `NOT EXISTS` probe fast-path:
+///| - Desensitized multi-slot item/format WITHOUT ROWID PK probe with `+lf.format = ?`
+///| - `EXISTS` & `NOT EXISTS` across WITHOUT ROWID PK, secondary index, covering index, and rowid
+///| - `NULL` correlation keys, `COLLATE NOCASE` / `COLLATE RTRIM`, mixed affinities
+///| - Outer 0-row non-evaluation, `tick()` / `boom()` side-effect & error preservation
+///| - `LIMIT` / `OFFSET` inside correlated `EXISTS`
+///| - `n_ops=1` progress handler interruption
+///| - Dual-mode (DELETE + WAL) verification
+
+import "fs"
+
+fn exists_fast_rows(db : Db, sql : String) -> Array[String] {
+  let stmt = must_db(db.prepare(sql))
+  let out : Array[String] = []
+  while must_db(stmt.step()) is Row {
+    out.push(must_db(stmt.column_text(0)))
+  }
+  must_db(stmt.finalize())
+  out
+}
+
+fn exists_fast_run_modes(world : World, body : (Db, String) -> Unit) -> Unit {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-exists-fast-") is Ok(dir) else {
+    panic("create temp dir failed")
+  }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/" + mode + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec_all("PRAGMA journal_mode=" + mode + ";"))
+    body(db, mode)
+    must_db(db.close())
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+      let _ = fs::remove_file(world, path + suffix)
+    }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "correlated EXISTS fastpath: WITHOUT ROWID PK, secondary/covering index, rowid, NOT EXISTS, and LIMIT/OFFSET" (world : World) {
+  exists_fast_run_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      #|CREATE TABLE items (
+      #|  id INTEGER PRIMARY KEY,
+      #|  item_key TEXT NOT NULL UNIQUE,
+      #|  sort_title TEXT NOT NULL,
+      #|  deleted_at INTEGER
+      #|);
+      #|CREATE INDEX idx_items_sort_live ON items(sort_title, item_key) WHERE deleted_at IS NULL;
+      #|CREATE TABLE item_formats (
+      #|  item_key TEXT NOT NULL,
+      #|  slot_id INTEGER NOT NULL,
+      #|  format TEXT NOT NULL,
+      #|  PRIMARY KEY (item_key, slot_id)
+      #|) WITHOUT ROWID;
+      #|CREATE INDEX idx_item_formats_fmt_item ON item_formats(format, item_key);
+      #|INSERT INTO items VALUES
+      #|  (1, 'it:1', 'a', NULL),
+      #|  (2, 'it:2', 'b', NULL),
+      #|  (3, 'it:3', 'c', 99),
+      #|  (4, 'it:4', 'd', NULL),
+      #|  (5, 'it:5', 'e', NULL);
+      #|INSERT INTO item_formats VALUES
+      #|  ('it:1', 0, 'PDF'), ('it:1', 1, 'EPUB'),
+      #|  ('it:2', 0, 'PDF'),
+      #|  ('it:3', 0, 'EPUB'),
+      #|  ('it:4', 0, 'EPUB'), ('it:4', 1, 'EPUB'),
+      #|  ('it:5', 0, 'TXT');
+    ))
+
+    // 1. Real-world shape: WITHOUT ROWID PK seek with unary `+` suppressing secondary index
+    let q = must_db(db.prepare(
+      "SELECT b.item_key FROM items b WHERE b.deleted_at IS NULL AND EXISTS (SELECT 1 FROM item_formats lf WHERE lf.item_key = b.item_key AND +lf.format = ?3) ORDER BY b.sort_title ASC, b.item_key ASC LIMIT ?1 OFFSET ?2",
+    ))
+    must_db(q.bind_int64(1, 10L))
+    must_db(q.bind_int64(2, 0L))
+    must_db(q.bind_text(3, "EPUB"))
+    let hits : Array[String] = []
+    while must_db(q.step()) is Row { hits.push(must_db(q.column_text(0))) }
+    guard hits == ["it:1", "it:4"] else { panic(mode + " exists hits=" + hits.join(",")) }
+    must_db(q.finalize())
+
+    // 2. NOT EXISTS on same WITHOUT ROWID PK
+    let neg = exists_fast_rows(
+      db,
+      "SELECT b.item_key FROM items b WHERE b.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM item_formats lf WHERE lf.item_key = b.item_key AND +lf.format = 'EPUB') ORDER BY b.sort_title ASC",
+    )
+    guard neg == ["it:2", "it:5"] else { panic(mode + " not exists=" + neg.join(",")) }
+
+    // 3. LIMIT 0 / OFFSET 1 / OFFSET 2 inside correlated EXISTS
+    let lim0 = exists_fast_rows(
+      db,
+      "SELECT b.item_key FROM items b WHERE EXISTS (SELECT 1 FROM item_formats lf WHERE lf.item_key = b.item_key AND +lf.format = 'EPUB' LIMIT 0) ORDER BY b.id",
+    )
+    guard lim0.length() == 0 else { panic(mode + " limit 0 should return empty") }
+    let off1 = exists_fast_rows(
+      db,
+      "SELECT b.item_key FROM items b WHERE b.deleted_at IS NULL AND EXISTS (SELECT 1 FROM item_formats lf WHERE lf.item_key = b.item_key AND +lf.format = 'EPUB' LIMIT 1 OFFSET 1) ORDER BY b.id",
+    )
+    // Only it:4 has 2 EPUB slots; it:1 has 1 EPUB slot.
+    guard off1 == ["it:4"] else { panic(mode + " offset 1=" + off1.join(",")) }
+    let off2 = exists_fast_rows(
+      db,
+      "SELECT b.item_key FROM items b WHERE b.deleted_at IS NULL AND EXISTS (SELECT 1 FROM item_formats lf WHERE lf.item_key = b.item_key AND +lf.format = 'EPUB' LIMIT 1 OFFSET 2) ORDER BY b.id",
+    )
+    guard off2.length() == 0 else { panic(mode + " offset 2 should be empty") }
+
+    // 4. Rowid / INTEGER PRIMARY KEY correlated EXISTS + OFFSET
+    must_db(db.exec_all(
+      #|CREATE TABLE refs(id INTEGER PRIMARY KEY, target_id INTEGER);
+      #|INSERT INTO refs VALUES (1, 1), (2, 4), (3, 99), (4, NULL);
+    ))
+    let rid_hits = exists_fast_rows(
+      db,
+      "SELECT CAST(r.id AS TEXT) FROM refs r WHERE EXISTS (SELECT 1 FROM items b WHERE b.id = r.target_id AND b.deleted_at IS NULL) ORDER BY r.id",
+    )
+    guard rid_hits == ["1", "2"] else { panic(mode + " rowid exists=" + rid_hits.join(",")) }
+    let rid_off1 = exists_fast_rows(
+      db,
+      "SELECT CAST(r.id AS TEXT) FROM refs r WHERE EXISTS (SELECT 1 FROM items b WHERE b.id = r.target_id LIMIT 1 OFFSET 1) ORDER BY r.id",
+    )
+    guard rid_off1.length() == 0 else { panic(mode + " rowid offset 1 should be empty") }
+  })
+}
+
+test "correlated EXISTS fastpath: NULL keys, COLLATE NOCASE/RTRIM, and mixed affinity" (world : World) {
+  exists_fast_run_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      #|CREATE TABLE outer_t(id INTEGER PRIMARY KEY, k_text TEXT, k_int INTEGER, k_nc TEXT COLLATE NOCASE);
+      #|CREATE TABLE inner_bin(id INTEGER PRIMARY KEY, k TEXT);
+      #|CREATE INDEX idx_ib_k ON inner_bin(k);
+      #|CREATE TABLE inner_nc(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE);
+      #|CREATE INDEX idx_inc_k ON inner_nc(k);
+      #|CREATE TABLE inner_rt(id INTEGER PRIMARY KEY, k TEXT COLLATE RTRIM);
+      #|CREATE INDEX idx_irt_k ON inner_rt(k);
+      #|CREATE TABLE inner_int(id INTEGER PRIMARY KEY, k INTEGER);
+      #|CREATE INDEX idx_ii_k ON inner_int(k);
+      #|INSERT INTO outer_t VALUES
+      #|  (1, 'Alpha', 10, 'alpha'),
+      #|  (2, 'Beta  ', 20, 'BETA'),
+      #|  (3, NULL, NULL, NULL),
+      #|  (4, '10', 99, '10');
+      #|INSERT INTO inner_bin VALUES (1, 'Alpha'), (2, NULL), (3, '10');
+      #|INSERT INTO inner_nc VALUES (1, 'ALPHA'), (2, 'beta'), (3, NULL);
+      #|INSERT INTO inner_rt VALUES (1, 'Beta'), (2, 'Alpha   ');
+      #|INSERT INTO inner_int VALUES (1, 10), (2, 20), (3, NULL);
+    ))
+
+    // NULL outer key never matches NULL inner key
+    let bin_hits = exists_fast_rows(
+      db,
+      "SELECT CAST(o.id AS TEXT) FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_bin i WHERE i.k = o.k_text) ORDER BY o.id",
+    )
+    guard bin_hits == ["1", "4"] else { panic(mode + " bin=" + bin_hits.join(",")) }
+    let bin_neg = exists_fast_rows(
+      db,
+      "SELECT CAST(o.id AS TEXT) FROM outer_t o WHERE NOT EXISTS (SELECT 1 FROM inner_bin i WHERE i.k = o.k_text) ORDER BY o.id",
+    )
+    guard bin_neg == ["2", "3"] else { panic(mode + " bin neg=" + bin_neg.join(",")) }
+
+    // COLLATE NOCASE matching index collation
+    let nc_hits = exists_fast_rows(
+      db,
+      "SELECT CAST(o.id AS TEXT) FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_nc i WHERE i.k = o.k_text) ORDER BY o.id",
+    )
+    guard nc_hits == ["1"] else { panic(mode + " nc=" + nc_hits.join(",")) }
+
+    // Explicit COLLATE NOCASE on BINARY index must NOT misuse BINARY index
+    let nc_on_bin = exists_fast_rows(
+      db,
+      "SELECT CAST(o.id AS TEXT) FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_bin i WHERE i.k = o.k_nc COLLATE NOCASE) ORDER BY o.id",
+    )
+    guard nc_on_bin == ["1", "4"] else { panic(mode + " nc_on_bin=" + nc_on_bin.join(",")) }
+
+    // COLLATE RTRIM
+    let rt_hits = exists_fast_rows(
+      db,
+      "SELECT CAST(o.id AS TEXT) FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_rt i WHERE i.k = o.k_text) ORDER BY o.id",
+    )
+    guard rt_hits == ["1", "2"] else { panic(mode + " rt=" + rt_hits.join(",")) }
+
+    // Mixed affinity: INTEGER inner index vs TEXT outer column ('10' == 10)
+    let mix1 = exists_fast_rows(
+      db,
+      "SELECT CAST(o.id AS TEXT) FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_int i WHERE i.k = o.k_text) ORDER BY o.id",
+    )
+    guard mix1 == ["4"] else { panic(mode + " mix1=" + mix1.join(",")) }
+
+    // Mixed affinity: TEXT inner index vs INTEGER outer column (10 == '10')
+    let mix2 = exists_fast_rows(
+      db,
+      "SELECT CAST(o.id AS TEXT) FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_bin i WHERE i.k = o.k_int) ORDER BY o.id",
+    )
+    guard mix2 == ["1"] else { panic(mode + " mix2=" + mix2.join(",")) }
+  })
+}
+
+test "correlated EXISTS fastpath: outer 0 rows, tick()/boom() side effects, and n_ops=1 interrupt" (world : World) {
+  exists_fast_run_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      #|CREATE TABLE empty_outer(id INTEGER PRIMARY KEY, k TEXT);
+      #|CREATE TABLE live_outer(id INTEGER PRIMARY KEY, k TEXT);
+      #|CREATE TABLE inner_t(k TEXT NOT NULL, slot INTEGER NOT NULL, v TEXT NOT NULL, PRIMARY KEY(k, slot)) WITHOUT ROWID;
+      #|INSERT INTO live_outer VALUES (1, 'a'), (2, 'b'), (3, 'c');
+      #|INSERT INTO inner_t VALUES ('a', 0, 'x'), ('b', 0, 'y'), ('c', 0, 'z');
+    ))
+    let calls = [0]
+    must_db(db.register_scalar(TickFunc::{ calls }))
+    must_db(db.register_scalar(BoomFunc::{}))
+
+    // 1. Outer 0 rows must NOT evaluate inner subquery (tick stays 0, boom does not error)
+    calls[0] = 0
+    let empty_r = exists_fast_rows(
+      db,
+      "SELECT e.k FROM empty_outer e WHERE EXISTS (SELECT 1 FROM inner_t i WHERE i.k = e.k AND tick(1) AND boom(1))",
+    )
+    guard empty_r.length() == 0 && calls[0] == 0 else {
+      panic(mode + " outer 0 rows evaluated inner: calls=" + calls[0].to_string())
+    }
+
+    // 2. Inner tick() and boom() execute properly when outer has rows (TickFunc alternates 1, 0, 1)
+    calls[0] = 0
+    let tick_r = exists_fast_rows(
+      db,
+      "SELECT o.k FROM live_outer o WHERE EXISTS (SELECT 1 FROM inner_t i WHERE i.k = o.k AND tick(1)) ORDER BY o.id",
+    )
+    guard tick_r == ["a", "c"] && calls[0] == 3 else {
+      panic(mode + " tick rows=" + tick_r.join(",") + " calls=" + calls[0].to_string())
+    }
+    guard db.exec("SELECT o.k FROM live_outer o WHERE EXISTS (SELECT 1 FROM inner_t i WHERE i.k = o.k AND boom(1))") is Err(_) else {
+      panic(mode + " boom inside correlated EXISTS must error")
+    }
+
+    // 3. n_ops=1 progress handler interrupt during correlated EXISTS
+    let prog_calls = [0]
+    db.set_progress_handler(1, Some(fn() {
+      prog_calls[0] = prog_calls[0] + 1
+      true
+    }))
+    let stmt = must_db(db.prepare(
+      "SELECT o.k FROM live_outer o WHERE EXISTS (SELECT 1 FROM inner_t i WHERE i.k = o.k AND +i.v = 'z')",
+    ))
+    let step_res = stmt.step()
+    db.set_progress_handler(0, None)
+    let _ = stmt.finalize()
+    guard step_res is Err(e) && e.code == SQLITE_INTERRUPT && prog_calls[0] > 0 else {
+      panic(mode + " expected SQLITE_INTERRUPT on n_ops=1")
+    }
+  })
+}
+
+test "correlated EXISTS fastpath: untyped and BLOB outer keys probing TEXT index (main + TEMP, DELETE + WAL)" (world : World) {
+  exists_fast_run_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      #|CREATE TABLE o_aff(id INTEGER PRIMARY KEY, v_any, v_blob BLOB);
+      #|INSERT INTO o_aff VALUES
+      #|  (1, '1', '1'),
+      #|  (2, '1.0', '1.0'),
+      #|  (3, 1, 1),
+      #|  (4, 1.0, 1.0),
+      #|  (5, 9007199254740993, 9007199254740993),
+      #|  (6, x'31', x'31'),
+      #|  (7, NULL, NULL);
+      #|CREATE TABLE i_text_main(k TEXT);
+      #|CREATE INDEX idx_i_text_main_k ON i_text_main(k);
+      #|INSERT INTO i_text_main VALUES ('1'), ('1.0'), ('9007199254740993');
+      #|CREATE TEMP TABLE i_text_tmp(k TEXT);
+      #|CREATE INDEX temp.idx_i_text_tmp_k ON i_text_tmp(k);
+      #|INSERT INTO i_text_tmp VALUES ('1'), ('1.0'), ('9007199254740993');
+    ))
+
+    for tbl in ["i_text_main", "i_text_tmp"] {
+      for col in ["v_any", "v_blob"] {
+        let pos = exists_fast_rows(
+          db,
+          "SELECT CAST(o.id AS TEXT) FROM o_aff o WHERE EXISTS (SELECT 1 FROM " + tbl + " i WHERE i.k = o." + col + ") ORDER BY o.id",
+        )
+        guard pos == ["1", "2"] else {
+          panic(mode + " " + tbl + " " + col + " EXISTS=" + pos.join(","))
+        }
+        let neg = exists_fast_rows(
+          db,
+          "SELECT CAST(o.id AS TEXT) FROM o_aff o WHERE NOT EXISTS (SELECT 1 FROM " + tbl + " i WHERE i.k = o." + col + ") ORDER BY o.id",
+        )
+        guard neg == ["3", "4", "5", "6", "7"] else {
+          panic(mode + " " + tbl + " " + col + " NOT EXISTS=" + neg.join(","))
+        }
+      }
+    }
+  })
+}
+
+struct ExistsCountEchoFunc {
+  calls : Array[Int]
+}
+
+impl sqlite_ext::ScalarFunction for ExistsCountEchoFunc {
+  fn name(self : ExistsCountEchoFunc) -> String { let _ = self; "tick_echo" }
+  fn arity(self : ExistsCountEchoFunc) -> Int { let _ = self; 1 }
+  fn deterministic(self : ExistsCountEchoFunc) -> Bool { let _ = self; false }
+  fn call(self : ExistsCountEchoFunc, args : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Value, sqlite_sql::SqlError] {
+    self.calls[0] = self.calls[0] + 1
+    Ok(args[0])
+  }
+  fn call_subtype(self : ExistsCountEchoFunc, args : Array[sqlite_ext::JsonArgument]) -> Result[sqlite_ext::JsonResult, sqlite_sql::SqlError] {
+    let vals : Array[sqlite_sql::Value] = []
+    for a in args { vals.push(a.value) }
+    Ok(sqlite_ext::JsonResult::{ value: self.call(vals)?, json_subtype: false })
+  }
+}
+
+test "correlated EXISTS fastpath: impure LIMIT/OFFSET evaluates strictly once per outer row on affinity fallback (DELETE + WAL)" (world : World) {
+  exists_fast_run_modes(world, fn(db, mode) {
+    must_db(db.exec_all(
+      #|CREATE TABLE o_aff(id INTEGER PRIMARY KEY, v_any);
+      #|INSERT INTO o_aff VALUES (1, '1'), (2, 1), (3, '2');
+      #|CREATE TABLE i_text(k TEXT);
+      #|CREATE INDEX idx_i_text_k ON i_text(k);
+      #|INSERT INTO i_text VALUES ('1'), ('2');
+    ))
+    let calls = [0]
+    must_db(db.register_scalar(ExistsCountEchoFunc::{ calls }))
+
+    calls[0] = 0
+    let r_off = exists_fast_rows(
+      db,
+      "SELECT CAST(o.id AS TEXT) FROM o_aff o WHERE EXISTS (SELECT 1 FROM i_text i WHERE i.k = o.v_any LIMIT 1 OFFSET tick_echo(0)) ORDER BY o.id",
+    )
+    guard r_off == ["1", "3"] && calls[0] == 3 else {
+      panic(mode + " OFFSET tick_echo rows=" + r_off.join(",") + " calls=" + calls[0].to_string())
+    }
+
+    calls[0] = 0
+    let r_lim = exists_fast_rows(
+      db,
+      "SELECT CAST(o.id AS TEXT) FROM o_aff o WHERE EXISTS (SELECT 1 FROM i_text i WHERE i.k = o.v_any LIMIT tick_echo(1)) ORDER BY o.id",
+    )
+    guard r_lim == ["1", "3"] && calls[0] == 3 else {
+      panic(mode + " LIMIT tick_echo rows=" + r_lim.join(",") + " calls=" + calls[0].to_string())
+    }
+  })
+}
