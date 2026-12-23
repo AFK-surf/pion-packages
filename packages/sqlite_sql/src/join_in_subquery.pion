@@ -55,6 +55,24 @@ fn is_join_right_rowid_expr(
   }
 }
 
+enum RowidSubqueryKind {
+  RowidIn(SelectStmt)
+  RowidEq(SelectStmt)
+}
+
+fn extract_rowid_subquery(
+  expr : Expr,
+  is_target : (Expr) -> Bool,
+  allow_scalar : Bool,
+) -> Option[RowidSubqueryKind] {
+  match expr {
+    InSubquery(lhs, sub, false) if is_target(lhs) => Some(RowidIn(sub))
+    Binary(Eq, lhs, Subquery(sub)) if allow_scalar && is_target(lhs) => Some(RowidEq(sub))
+    Binary(Eq, Subquery(sub), rhs) if allow_scalar && is_target(rhs) => Some(RowidEq(sub))
+    _ => None
+  }
+}
+
 fn join_cond_has_rowid_in_subquery[C : ReadCatalog](
   catalog : C,
   right_ref : TableRef,
@@ -76,7 +94,8 @@ fn join_cond_has_rowid_in_subquery[C : ReadCatalog](
   let on_expr = match cond { JoinOn(e) => e; _ => return false }
   let conjuncts : Array[Expr] = []
   collect_and_conjuncts(on_expr, conjuncts)
-  conjuncts.length() > 0 && conjuncts[0] is InSubquery(lhs, _, false) && is_rowid_target_expr(schema, ralias, lhs)
+  conjuncts.length() > 0 &&
+  extract_rowid_subquery(conjuncts[0], fn(e) { is_rowid_target_expr(schema, ralias, e) }, true) is Some(_)
 }
 
 fn sort_i64_asc(arr : Array[Int64]) -> Unit {
@@ -145,21 +164,33 @@ fn try_exec_join_rowid_in_subquery[C : ReadCatalog](
   outer_plus_both.push(OuterMeta::{ cols: combined_cols, rowid_flags: combined_flags })
   let conjuncts : Array[Expr] = []
   collect_and_conjuncts(on_expr, conjuncts)
-  // Only allow c.rowid IN (<subquery>) as the leading ON conjunct so preceding
-  // conjuncts keep exact left-to-right short-circuiting and never evaluate IN early.
-  let sub = match (if conjuncts.length() > 0 { Some(conjuncts[0]) } else { None }) {
-    Some(InSubquery(lhs, s, false)) if is_join_right_rowid_expr(schema, ralias, lhs, left.cols) => {
-      if select_refs_right_table(catalog, s, ralias, rcols, ctx, visited_views) {
-        return Ok(None)
+  // Only allow c.rowid IN (<subquery>) or c.rowid = (<scalar subquery>) as the
+  // leading ON conjunct so preceding conjuncts keep exact left-to-right
+  // short-circuiting and never evaluate the subquery early.
+  let matched_kind = match (if conjuncts.length() > 0 { Some(conjuncts[0]) } else { None }) {
+    Some(first) =>
+    match extract_rowid_subquery(first, fn(e) { is_join_right_rowid_expr(schema, ralias, e, left.cols) }, true) {
+      Some(kind) => {
+        let s = match kind { RowidIn(sub) => sub; RowidEq(sub) => sub }
+        if select_refs_right_table(catalog, s, ralias, rcols, ctx, visited_views) {
+          return Ok(None)
+        }
+        if validate_select_ctx(catalog, s, outer_plus_left, ctx.ctes, visited_views, ctx.ext) is Ok(()) &&
+        validate_select_ctx(catalog, s, outer_plus_both, ctx.ctes, visited_views, ctx.ext) is Ok(()) {
+          if kind is RowidEq(_) {
+            let ncols = validate_select_ncols_ctx(catalog, s, outer_plus_left, ctx.ctes, visited_views, ctx.ext)?
+            if ncols != 1 {
+              return Err(Bind("sub-select returns " + ncols.to_string() + " columns - expected 1"))
+            }
+          }
+          kind
+        } else {
+          return Ok(None)
+        }
       }
-      if validate_select_ctx(catalog, s, outer_plus_left, ctx.ctes, visited_views, ctx.ext) is Ok(()) &&
-      validate_select_ctx(catalog, s, outer_plus_both, ctx.ctes, visited_views, ctx.ext) is Ok(()) {
-        s
-      } else {
-        return Ok(None)
-      }
+      None => return try_exec_join_row_value_eq_subquery(catalog, join_type, left, right_ref, cond, params, ctx, visited_views, proj_map)
     }
-    _ => return try_exec_join_row_value_eq_subquery(catalog, join_type, left, right_ref, cond, params, ctx, visited_views, proj_map)
+    None => return try_exec_join_row_value_eq_subquery(catalog, join_type, left, right_ref, cond, params, ctx, visited_views, proj_map)
   }
   let mut residual_on : Option[Expr] = None
   let mut ci = 1
@@ -192,26 +223,37 @@ fn try_exec_join_rowid_in_subquery[C : ReadCatalog](
   while li < left.rows.length() {
     let lr = left.rows[li]
     let lsub = if li < left.row_subtypes.length() { left.row_subtypes[li] } else { [] }
-    let sub_ctx = ctx.push_outer(left.cols, lr).with_row_subtypes([])
-    let (sub_res, _, _) = execute_select_full(catalog, sub, params, sub_ctx, visited_views)?
-    if sub_res.columns.length() != 1 {
-      return Err(Bind("sub-select returns " + sub_res.columns.length().to_string() + " columns - expected 1"))
-    }
-    let seen : Map[Int64, Bool] = Map::new()
     let rowids : Array[Int64] = []
-    for sr in sub_res.rows {
-      if sr.length() > 0 {
-        match value_to_exact_rowid(sr[0]) {
-          Some(rid) =>
-          if seen.get(rid) is None {
-            seen.set(rid, true)
-            rowids.push(rid)
+    match matched_kind {
+      RowidIn(sub) => {
+        let sub_ctx = ctx.push_outer(left.cols, lr).with_row_subtypes([])
+        let (sub_res, _, _) = execute_select_full(catalog, sub, params, sub_ctx, visited_views)?
+        if sub_res.columns.length() != 1 {
+          return Err(Bind("sub-select returns " + sub_res.columns.length().to_string() + " columns - expected 1"))
+        }
+        let seen : Map[Int64, Bool] = Map::new()
+        for sr in sub_res.rows {
+          if sr.length() > 0 {
+            match value_to_exact_rowid(sr[0]) {
+              Some(rid) =>
+              if seen.get(rid) is None {
+                seen.set(rid, true)
+                rowids.push(rid)
+              }
+              None => ()
+            }
           }
-          None => ()
+        }
+        sort_i64_asc(rowids)
+      }
+      RowidEq(sub) => {
+        tick_vm_step(ctx.ext)?
+        let scalar_val = eval_expr_ctx(catalog, Subquery(sub), left.cols, lr, None, params, ctx.with_row_subtypes(lsub))?
+        if value_to_exact_rowid(scalar_val) is Some(rid) {
+          rowids.push(rid)
         }
       }
     }
-    sort_i64_asc(rowids)
     let mut matched_any = false
     for rid in rowids {
       tick_vm_step(ctx.ext)?
@@ -423,8 +465,9 @@ fn find_eqp_rowid_in_subquery[C : ReadCatalog](
   join_on : Option[Expr],
   outer_aliases : Array[String],
   ctx : EvalCtx,
-) -> Option[(SelectStmt, Bool)] {
+) -> Option[(SelectStmt, Bool, Bool)] {
   if schema.without_rowid { return None }
+  let in_join_on = join_on is Some(_)
   let pred = match join_on {
     Some(oe) => oe
     None => match where_clause { Some(w) => w; None => return None }
@@ -434,10 +477,11 @@ fn find_eqp_rowid_in_subquery[C : ReadCatalog](
   if conjuncts.length() == 0 { return None }
   // When in a JOIN ON clause, only match the leading conjunct to stay aligned
   // with left-to-right short-circuiting in execution.
-  let limit_n = if join_on is Some(_) { 1 } else { conjuncts.length() }
+  let limit_n = if in_join_on { 1 } else { conjuncts.length() }
   let mut ci = 0
   while ci < limit_n {
-    if conjuncts[ci] is InSubquery(lhs, sub, false) && is_rowid_target_expr(schema, alias, lhs) {
+    if extract_rowid_subquery(conjuncts[ci], fn(e) { is_rowid_target_expr(schema, alias, e) }, in_join_on) is Some(kind) {
+      let (sub, is_list) = match kind { RowidIn(s) => (s, true); RowidEq(s) => (s, false) }
       if select_refs_right_table(catalog, sub, alias, rcols, ctx, []) {
         ci = ci + 1
         continue
@@ -448,7 +492,7 @@ fn find_eqp_rowid_in_subquery[C : ReadCatalog](
         continue
       }
       let is_correlated = !self_valid
-      return Some((sub, is_correlated))
+      return Some((sub, is_correlated, is_list))
     }
     ci = ci + 1
   }
