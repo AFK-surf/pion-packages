@@ -1,8 +1,8 @@
-# `stun` (`v0.1.0`)
+# `stun` (`v0.1.3`)
 
 100% pure Pion implementation of **RFC 8489 STUN**, **RFC 5769 Test Vectors**, **RFC 7983 Demux**, and **RFC 8445 ICE** (Sans-IO connectivity check & nomination state machine) — zero `extern "C"`, zero `World` dependency.
 
-Directly reuses `packages/crypto` (`v0.4.2`) for `sha1` (keys > 64 B), `sha256`, `HmacSha256`, and `constant_time_eq`. Because `packages/crypto` does not expose `hmac_sha1`, IEEE CRC-32, or MD5, `packages/stun/src/crypto_helpers.pion` implements RFC 2104 HMAC-SHA1 (single-scratch-buffer 5-round unrolled SHA-1 with zero-copy STUN header length patching), a single-table slice-by-4 IEEE 802.3 CRC-32 (`FINGERPRINT`), and RFC 1321 MD5 (for RFC 5769 §2.4 / RFC 8489 §10.2.2 long-term credential key derivation) in pure Pion.
+Reuses `packages/crypto` for `sha1` (keys > 64 B), `sha256`, `HmacSha256`, and `constant_time_eq`. The package implements HMAC-SHA1 with STUN header length adjustment and MD5 for long-term credential key derivation. STUN `FINGERPRINT` uses the native IEEE CRC-32 SIMD intrinsic and a slice-by-4 lookup table on Wasm32.
 
 ## Features
 
@@ -82,7 +82,9 @@ pionc run --target wasm32 packages/stun/wasm_smoke
 pionc run --target wasm32 --release packages/stun/wasm_smoke
 ```
 
-## Head-to-Head Benchmarks (`Linux x86_64`, `warmup=1`, `rounds=5`)
+## Historical Benchmarks (`Linux x86_64`, `warmup=1`, `rounds=5`)
+
+These measurements predate the v0.1.3 CRC-32 change.
 
 Run via `sh packages/stun/bench/run_bench.sh` against Rust **`webrtc-rs/stun` `v0.8.0` (`--release`, backed by `ring` ASM SHA-1)** on 100,000 real WebRTC ICE STUN packets (3-way mix: Binding Request with `USERNAME` + `PRIORITY` + `ICE-CONTROLLING` + `USE-CANDIDATE` + `MESSAGE-INTEGRITY` + `FINGERPRINT`; Binding Success Response IPv4 with `XOR-MAPPED-ADDRESS` + `MESSAGE-INTEGRITY` + `FINGERPRINT`; Binding Success Response IPv6 with `XOR-MAPPED-ADDRESS` + `MESSAGE-INTEGRITY` + `FINGERPRINT`).
 

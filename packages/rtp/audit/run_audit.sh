@@ -9,7 +9,7 @@
 #           wasm32 --release (must be byte-identical, 0 crash / 0 trap) and vs webrtc-rs
 # dos     : forged-SSRC state growth, maximal compound RTCP, maximal extension block (/usr/bin/time -l)
 #
-# Needs pionc ($HOME/.pion/bin), cargo, python3, node (wasm32 runner). Every build product, corpus
+# Needs pionc (or PIONC), cargo, python3, node (wasm32 runner). Every build product, corpus
 # and report goes to $RT_RTP_WORK (default /tmp/rt_rtp_work); the git worktree is never written.
 set -eu
 
@@ -20,6 +20,7 @@ PKGS_DIR=$(CDPATH= cd -- "$RTP_DIR/.." && pwd)
 W=${RT_RTP_WORK:-/tmp/rt_rtp_work}
 BIN="$W/bin"
 export PATH="$HOME/.pion/bin:$HOME/.cargo/bin:$PATH"
+PIONC=${PIONC:-pionc}
 mkdir -p "$BIN"
 FAIL=0
 
@@ -60,7 +61,7 @@ PY
 build() {
   [ -x "$BIN/probe" ] && [ -x "$BIN/rtp_oracle" ] && [ "${REBUILD:-0}" = 0 ] && return 0
   section "build: Pion probe (--release) + Rust webrtc-rs oracle (--release) -> $BIN"
-  pionc build --release -o "$BIN/probe" "$AUDIT_DIR/probe"
+  "$PIONC" build --release -o "$BIN/probe" "$AUDIT_DIR/probe"
   rm -rf "$W/rust-proj" && cp -R "$AUDIT_DIR/rust" "$W/rust-proj"
   CARGO_TARGET_DIR="$W/rust-target" cargo build -q --release --manifest-path "$W/rust-proj/Cargo.toml"
   cp "$W/rust-target/release/rtp_oracle" "$BIN/rtp_oracle"
@@ -68,16 +69,16 @@ build() {
 
 do_unit() {
   section "unit 1/2: control_test + redteam_test (black-box, pionc test packages/rtp/audit)"
-  pionc fmt --check "$AUDIT_DIR" >/dev/null 2>&1 && echo "  pionc fmt --check audit: clean" || echo "  pionc fmt --check audit: (formatting differences)"
-  (cd "$PKGS_DIR" && pionc test --json rtp/audit > "$W/unit.json" 2> "$W/unit.stderr") || true
+  "$PIONC" fmt --check "$AUDIT_DIR" >/dev/null 2>&1 && echo "  pionc fmt --check audit: clean" || echo "  pionc fmt --check audit: (formatting differences)"
+  (cd "$PKGS_DIR" && "$PIONC" test --json rtp/audit > "$W/unit.json" 2> "$W/unit.stderr") || true
   summarise_tests "$W/unit.json" rtp_audit || FAIL=1
   echo "  assertion messages:"; sed 's|^.*/audit/|    |' "$W/unit.stderr"
   section "unit 2/2: white-box (src/*.pion copied with whitebox_test.pion into $W/whitebox_pkg)"
   rm -rf "$W/whitebox_pkg" && mkdir -p "$W/whitebox_pkg/src"
   cp "$RTP_DIR"/src/*.pion "$W/whitebox_pkg/src/"
   cp "$AUDIT_DIR/whitebox/whitebox_test.pion" "$W/whitebox_pkg/"
-  printf '[package]\nname = "rtp_whitebox"\nversion = "0.1.0"\n\n[dependencies]\ncrypto = { path = "%s" }\n' "$PKGS_DIR/crypto" > "$W/whitebox_pkg/pion.toml"
-  pionc test --json "$W/whitebox_pkg" > "$W/wb.json" 2> "$W/wb.stderr" || true
+  printf '[package]\nname = "rtp_whitebox"\nversion = "0.1.0"\n\n[dependencies]\ncrypto = { path = "%s" }\ncrypto_accel = { path = "%s" }\n' "$PKGS_DIR/crypto" "$PKGS_DIR/crypto_accel" > "$W/whitebox_pkg/pion.toml"
+  "$PIONC" test --json "$W/whitebox_pkg" > "$W/wb.json" 2> "$W/wb.stderr" || true
   summarise_tests "$W/wb.json" rtp_whitebox || FAIL=1
   echo "  assertion messages:"; sed 's|^.*/whitebox_pkg/|    |' "$W/wb.stderr"
 }
@@ -99,8 +100,8 @@ do_fuzz() {
   python3 "$AUDIT_DIR/tools/gen_corpus.py" "$W/pion_cases.txt" "$W/rust_cases.txt" "$W/corpus.txt" 3000 3711
   /usr/bin/time -l "$BIN/probe" fuzz "$W/corpus.txt" > "$W/fuzz_native.txt" 2> "$W/fuzz_native.time"
   echo "  native exit=0 lines=$(wc -l < "$W/fuzz_native.txt") $(grep -E 'real|maximum resident' "$W/fuzz_native.time" | awk '{printf "%s %s ", $1, $2}')"
-  pionc build --release --target wasm32 -o "$BIN/probe.wasm" "$AUDIT_DIR/probe" >/dev/null
-  pionc run --target wasm32 --release "$AUDIT_DIR/probe" -- fuzz "$W/corpus.txt" > "$W/fuzz_wasm.txt" 2> "$W/fuzz_wasm.err"
+  "$PIONC" build --release --target wasm32 -o "$BIN/probe.wasm" "$AUDIT_DIR/probe" >/dev/null
+  "$PIONC" run --target wasm32 --release "$AUDIT_DIR/probe" -- fuzz "$W/corpus.txt" > "$W/fuzz_wasm.txt" 2> "$W/fuzz_wasm.err"
   echo "  wasm32 exit=0 lines=$(wc -l < "$W/fuzz_wasm.txt") traps=$(grep -ci 'trap\|panic\|unreachable' "$W/fuzz_wasm.err" || true)"
   if cmp -s "$W/fuzz_native.txt" "$W/fuzz_wasm.txt"; then
     echo "  Native == wasm32: byte-identical verdicts, sha256 $(shasum -a 256 "$W/fuzz_native.txt" | cut -c1-16)"
