@@ -1,0 +1,260 @@
+///| Static compilation and execution of zero-allocation storage-level predicate
+///| pushdown for unindexed single-table `SELECT` full-table scans.
+
+import "sqlite_verify_core"
+
+pub enum FastScanCmpOp { ScanEq, ScanNe, ScanLt, ScanLe, ScanGt, ScanGe, ScanIsNull, ScanIsNotNull }
+
+pub struct FastScanPred {
+  pub col_idx : Int
+  pub op : FastScanCmpOp
+  pub target : Value
+  pub col_aff : Affinity
+  pub collation : sqlite_verify_core::Collation
+}
+
+struct StaticScanPred {
+  col_idx : Int
+  op : FastScanCmpOp
+  rhs_expr : Option[Expr]
+  col_aff : Affinity
+  rhs_aff : Affinity
+  collation : sqlite_verify_core::Collation
+}
+
+struct PreparedTableScanFilter {
+  table_name : String
+  alias : String
+  preds : Array[StaticScanPred]
+  bound_residual : Option[Expr]
+  needed_mask : Array[Bool]
+  all_bound_cols : Bool
+  proj_slots : Array[Int]
+}
+
+fn flip_fast_scan_op(op : FastScanCmpOp) -> FastScanCmpOp {
+  match op { ScanLt => ScanGt; ScanLe => ScanGe; ScanGt => ScanLt; ScanGe => ScanLe; _ => op }
+}
+
+fn binary_op_to_fast_scan(op : BinaryOp) -> Option[FastScanCmpOp] {
+  match op {
+    Eq => Some(ScanEq)
+    Neq => Some(ScanNe)
+    Lt => Some(ScanLt)
+    Le => Some(ScanLe)
+    Gt => Some(ScanGt)
+    Ge => Some(ScanGe)
+    _ => None
+  }
+}
+
+fn resolve_pushable_col_idx(schema : TableSchema, cols : Array[BoundCol], expr : Expr) -> Option[Int] {
+  guard strip_outer_collate(expr) is Column(qual, name) else { return None }
+  if is_rowid_name(name) && qual is None {
+    let mut found = false
+    for c in schema.columns { if ascii_eq_ignore_case(c.name, name) { found = true; break } }
+    if !found { return None }
+  }
+  guard resolve_column_index(cols, qual, name) is Ok(Some(idx)) else { return None }
+  if idx < 0 || idx >= schema.columns.length() { return None }
+  let col = schema.columns[idx]
+  if col.is_rowid_alias { return None }
+  if col.default_expr is Some(de) && eval_static_const_or_param(de, QueryParams::empty()) is None { return None }
+  Some(idx)
+}
+
+fn sort_static_scan_preds(preds : Array[StaticScanPred]) -> Unit {
+  let mut i = 1
+  while i < preds.length() {
+    let cur = preds[i]
+    let mut j = i - 1
+    while j >= 0 && preds[j].col_idx > cur.col_idx {
+      preds[j + 1] = preds[j]
+      j = j - 1
+    }
+    preds[j + 1] = cur
+    i = i + 1
+  }
+}
+
+fn build_prepared_table_scan_filter[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, schema_cols : Array[BoundCol], proj_exprs : Array[Expr],
+  bound_proj_exprs : Array[Expr], resolved_where : Option[Expr], is_agg : Bool,
+  has_window : Bool, ext : CatalogExtHooks,
+) -> Option[PreparedTableScanFilter] {
+  if is_agg || has_window || stmt.distinct || stmt.group_by.length() > 0 || stmt.having is Some(_) { return None }
+  guard resolved_where is Some(w) else { return None }
+  guard stmt.from is Some(RefTable(None, table_name, alias_opt, NoIndexHint)) else { return None }
+  if catalog.get_view(table_name) is Some(_) || ext_is_vtab(ext, table_name) { return None }
+  guard catalog.get_table(table_name) is Some(schema) else { return None }
+  if schema.without_rowid || schema.temp || expr_has_subquery(w) || where_needs_match_prep(w) { return None }
+
+  let alias = match alias_opt { Some(a) => a; None => schema.name }
+  if stmt.order_by.length() > 0 && stmt.limit is Some(_) &&
+  rowid_satisfies_order_by(schema, alias, schema_cols, stmt.order_by) is Some(_) { return None }
+
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(w, conjuncts)
+  if conjuncts.length() == 0 || !predicate_all_pure_infallible(conjuncts, ext) { return None }
+
+  let ctx = EvalCtx::empty().with_ext(CatalogExtHooks::{ ..ext, on_vm_step: None }).with_table_aliases([(alias, schema.name)])
+  for conj in conjuncts {
+    match conj {
+      Binary(Eq, lhs, rhs) | Binary(Lt, lhs, rhs) | Binary(Le, lhs, rhs) | Binary(Gt, lhs, rhs) | Binary(Ge, lhs, rhs) =>
+      if is_rowid_target_expr(schema, alias, lhs) || is_rowid_target_expr(schema, alias, rhs) { return None }
+      Binary(Or, _, _) | InList(_, _, _) | Between(_, _, _, _) => return None
+      _ => ()
+    }
+  }
+  if plan_secondary_index_access(
+    catalog, schema, alias, resolved_where, schema_cols, QueryParams::empty(), ctx,
+    order_by=stmt.order_by, has_limit=stmt.limit is Some(_), eqp_mode=true,
+  ) is Some(_) { return None }
+
+  let preds : Array[StaticScanPred] = []
+  let consumed : Array[Bool] = Array::make(conjuncts.length(), false)
+  for ci, conj in conjuncts {
+    match conj {
+      IsNull(inner, negated) =>
+      if resolve_pushable_col_idx(schema, schema_cols, inner) is Some(col_idx) {
+        preds.push(StaticScanPred::{
+          col_idx, op: if negated { ScanIsNotNull } else { ScanIsNull }, rhs_expr: None,
+          col_aff: schema.columns[col_idx].affinity, rhs_aff: AffNone, collation: sqlite_verify_core::Collation::Binary,
+        })
+        consumed[ci] = true
+      }
+      Binary(bop, lhs, rhs) =>
+      if binary_op_to_fast_scan(bop) is Some(scan_op) {
+        let matched = if resolve_pushable_col_idx(schema, schema_cols, lhs) is Some(col_idx) && is_static_const_or_param(rhs) {
+          Some((col_idx, scan_op, rhs))
+        } else if resolve_pushable_col_idx(schema, schema_cols, rhs) is Some(col_idx) && is_static_const_or_param(lhs) {
+          Some((col_idx, flip_fast_scan_op(scan_op), lhs))
+        } else { None }
+        if matched is Some((col_idx, eff_op, rhs_e)) && pick_comparison_collation_ctx(lhs, rhs, schema_cols, ctx) is Ok(coll) {
+          preds.push(StaticScanPred::{
+            col_idx, op: eff_op, rhs_expr: Some(rhs_e), col_aff: schema.columns[col_idx].affinity,
+            rhs_aff: expr_affinity_ctx(catalog, rhs_e, schema_cols, ctx), collation: coll,
+          })
+          consumed[ci] = true
+        }
+      }
+      _ => ()
+    }
+  }
+  if preds.length() == 0 { return None }
+  sort_static_scan_preds(preds)
+
+  let rem = combine_conjuncts_and(conjuncts, consumed)
+  let needed = ColumnProjection::new(schema_cols)
+  for pe in proj_exprs { needed.collect_expr(pe) }
+  if rem is Some(rw) { needed.collect_expr(rw) }
+  for ob in stmt.order_by { needed.collect_expr(ob.expr) }
+  let proj_slots : Array[Int] = []
+  let mut all_bound_cols = true
+  for pe in bound_proj_exprs {
+    match pe { BoundColumn(idx) => proj_slots.push(idx); _ => { all_bound_cols = false; break } }
+  }
+  Some(PreparedTableScanFilter::{
+    table_name: schema.name, alias, preds, bound_residual: bind_opt_expr(rem, schema_cols),
+    needed_mask: needed.needed, all_bound_cols, proj_slots,
+  })
+}
+
+fn try_execute_fast_table_scan[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, params : QueryParams, ext : CatalogExtHooks,
+  core : PreparedSelectCore, fs : PreparedTableScanFilter,
+) -> Result[Option[QueryResult], SqlError] {
+  guard ext.scan_table_fast_filter is Some(scan_fn) else { return Ok(None) }
+  let eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(core.table_aliases)
+  let limit_opt : Option[Int] = match stmt.limit {
+    Some(le) => {
+      let v = parse_strict_limit_int(eval_expr_ctx(catalog, le, [], EvalRow::empty(), None, params, eval_ctx)?)?
+      if v < 0L { None } else if v > 2147483647L { Some(2147483647) } else { Some(v.to_int()) }
+    }
+    None => None
+  }
+  let offset_n : Int = match stmt.offset {
+    Some(oe) => {
+      let v = parse_strict_limit_int(eval_expr_ctx(catalog, oe, [], EvalRow::empty(), None, params, eval_ctx)?)?
+      if v <= 0L { 0 } else if v > 2147483647L { 2147483647 } else { v.to_int() }
+    }
+    None => 0
+  }
+  let runtime_preds : Array[FastScanPred] = Array::with_capacity(fs.preds.length())
+  for p in fs.preds {
+    match p.rhs_expr {
+      None => runtime_preds.push(FastScanPred::{ col_idx: p.col_idx, op: p.op, target: Null, col_aff: p.col_aff, collation: p.collation })
+      Some(re) => {
+        guard eval_static_const_or_param(re, params) is Some(raw_v) else { return Ok(None) }
+        if raw_v.is_null() || (match raw_v { Real(d) => d.is_nan(); _ => false }) {
+          tick_vm_step(ext)?
+          return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] }))
+        }
+        let target = apply_comparison_affinities(Null, p.col_aff, raw_v, p.rhs_aff).1
+        runtime_preds.push(FastScanPred::{ col_idx: p.col_idx, op: p.op, target, col_aff: p.col_aff, collation: p.collation })
+      }
+    }
+  }
+  tick_vm_step(ext)?
+  if limit_opt is Some(0) { return Ok(Some(QueryResult::{ columns: core.out_names, rows: [] })) }
+
+  let has_order_by = stmt.order_by.length() > 0
+  let early_stop_cap : Option[Int] = if has_order_by { None } else { limit_opt }
+  let skip_rem = [if has_order_by { 0 } else { offset_n }]
+  let out_rows : Array[Array[Value]] = []
+  let order_keys : Array[Array[(Value, sqlite_verify_core::Collation)]] = []
+  let visitor = fn(r : Row) -> Result[Bool, SqlError] {
+    let mut er_opt : Option[EvalRow] = None
+    if fs.bound_residual is Some(rw) {
+      let er = EvalRow::{ values: r.values, table_rowids: [(fs.alias, true, r.rowid)] }
+      if !eval_predicate(catalog, rw, core.schema_cols, er, None, params, eval_ctx)? { return Ok(true) }
+      er_opt = Some(er)
+    }
+    if skip_rem[0] > 0 {
+      skip_rem[0] = skip_rem[0] - 1
+      return Ok(true)
+    }
+    let proj_row = if fs.all_bound_cols {
+      let pr : Array[Value] = Array::with_capacity(fs.proj_slots.length())
+      for slot in fs.proj_slots { pr.push(r.values[slot]) }
+      pr
+    } else {
+      let er = er_opt.unwrap_or(EvalRow::{ values: r.values, table_rowids: [(fs.alias, true, r.rowid)] })
+      er_opt = Some(er)
+      let pr : Array[Value] = Array::with_capacity(core.bound_proj_exprs.length())
+      for pe in core.bound_proj_exprs {
+        match pe {
+          BoundColumn(idx) => pr.push(r.values[idx])
+          _ => pr.push(eval_expr_ctx(catalog, pe, core.schema_cols, er, None, params, eval_ctx)?)
+        }
+      }
+      pr
+    }
+    if has_order_by {
+      let er = er_opt.unwrap_or(EvalRow::{ values: r.values, table_rowids: [(fs.alias, true, r.rowid)] })
+      let keys : Array[(Value, sqlite_verify_core::Collation)] = Array::with_capacity(core.bound_order_by.length())
+      for bk in core.bound_order_by {
+        keys.push(eval_bound_order_by_key(catalog, bk, proj_row, core.schema_cols, er, None, params, eval_ctx)?)
+      }
+      order_keys.push(keys)
+    }
+    out_rows.push(proj_row)
+    match early_stop_cap { Some(cap) => Ok(out_rows.length() < cap); None => Ok(true) }
+  }
+  scan_fn(fs.table_name, runtime_preds, fs.needed_mask, fn() { tick_vm_step(ext) }, visitor)?
+
+  let ordered = if has_order_by && out_rows.length() > 1 {
+    sort_projected_rows(out_rows, order_keys, stmt.order_by)
+  } else { out_rows }
+  let final_rows = if has_order_by && (offset_n > 0 || limit_opt is Some(_)) {
+    let start = if offset_n >= ordered.length() { ordered.length() } else { offset_n }
+    let end = match limit_opt {
+      Some(lim) => if start + lim > ordered.length() { ordered.length() } else { start + lim }
+      None => ordered.length()
+    }
+    let sliced : Array[Array[Value]] = Array::with_capacity(end - start)
+    for i in start..<end { sliced.push(ordered[i]) }
+    sliced
+  } else { ordered }
+  Ok(Some(QueryResult::{ columns: core.out_names, rows: final_rows }))
+}

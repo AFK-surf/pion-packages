@@ -1,0 +1,219 @@
+///| Zero-allocation storage-level predicate pushdown for rowid table scans.
+///| Evaluates simple single-column comparison and NULL predicates directly on
+///| leaf B-tree cell bytes before allocating or decoding projected output rows.
+
+import "sqlite_verify_core"
+
+pub enum ScanCmpOp { Eq, Ne, Lt, Le, Gt, Ge, IsNull, IsNotNull }
+
+pub struct ScanColPred {
+  pub col_idx : Int
+  pub op : ScanCmpOp
+  pub target : SqlValue
+  pub col_aff_real : Bool
+  pub collation : sqlite_verify_core::Collation
+  pub default_val : SqlValue
+}
+
+fn eval_scan_cmp_op(op : ScanCmpOp, ord : Int) -> Bool {
+  match op {
+    Eq => ord == 0
+    Ne => ord != 0
+    Lt => ord < 0
+    Le => ord <= 0
+    Gt => ord > 0
+    Ge => ord >= 0
+    IsNull | IsNotNull => false
+  }
+}
+
+fn sql_value_is_null(v : SqlValue) -> Bool {
+  match v { Null => true; Real(d) => d.is_nan(); _ => false }
+}
+
+fn compare_real_to_target(left_real : Double, key_val : SqlValue) -> Int {
+  match key_val {
+    Null => 1
+    Int(b) => -sqlite_verify_core::compare_int_double(b, left_real)
+    Real(b) => if b.is_nan() { 1 } else { compare_reals(left_real, b) }
+    Text(_, _) | Blob(_) => -1
+  }
+}
+
+fn map_se[T, E](r : Result[T, StorageError], f : (StorageError) -> E) -> Result[T, E] {
+  match r { Ok(v) => Ok(v); Err(e) => Err(f(e)) }
+}
+
+fn eval_pred_on_encoded(
+  data : Bytes, body : Int, width : Int, serial : UInt64,
+  encoding : Option[sqlite_verify_core::TextEnc], pred : ScanColPred,
+) -> Result[Bool, StorageError] {
+  if serial == 0UL { return Ok(pred.op is IsNull) }
+  if serial == 7UL {
+    let lr = Double::from_bits(record_int(data, body, 8))
+    if lr.is_nan() { return Ok(pred.op is IsNull) }
+    return Ok(match pred.op {
+      IsNull => false
+      IsNotNull => true
+      _ => !sql_value_is_null(pred.target) && eval_scan_cmp_op(pred.op, compare_real_to_target(lr, pred.target))
+    })
+  }
+  match pred.op { IsNull => return Ok(false); IsNotNull => return Ok(true); _ => () }
+  if sql_value_is_null(pred.target) { return Ok(false) }
+  if serial <= 9UL {
+    let li = if serial == 8UL { 0L } else if serial == 9UL { 1L } else { record_int(data, body, width) }
+    if pred.col_aff_real {
+      return Ok(eval_scan_cmp_op(pred.op, compare_real_to_target(li.to_double(), pred.target)))
+    }
+    return Ok(match pred.target {
+      Int(b) => eval_scan_cmp_op(pred.op, compare_i64(li, b))
+      Real(b) => !b.is_nan() && eval_scan_cmp_op(pred.op, sqlite_verify_core::compare_int_double(li, b))
+      Text(_, _) | Blob(_) => eval_scan_cmp_op(pred.op, -1)
+      Null => false
+    })
+  }
+  Ok(eval_scan_cmp_op(pred.op, compare_encoded_column(data, body, width, serial, encoding, pred.target, pred.collation)?))
+}
+
+fn eval_pred_on_value(v : SqlValue, encoding : Option[sqlite_verify_core::TextEnc], pred : ScanColPred) -> Result[Bool, StorageError] {
+  if sql_value_is_null(v) { return Ok(pred.op is IsNull) }
+  match pred.op { IsNull => return Ok(false); IsNotNull => return Ok(true); _ => () }
+  if sql_value_is_null(pred.target) { return Ok(false) }
+  let ord = match v {
+    Int(a) => if pred.col_aff_real { compare_real_to_target(a.to_double(), pred.target) } else {
+      match pred.target { Int(b) => compare_i64(a, b); Real(b) => sqlite_verify_core::compare_int_double(a, b); Null => 1; _ => -1 }
+    }
+    Real(a) => compare_real_to_target(a, pred.target)
+    Text(lb, _) => match pred.target {
+      Text(rb, _) => {
+        guard encoding is Some(enc) else { return Err(Corrupt) }
+        sqlite_verify_core::compare_values(sqlite_verify_core::DiskVal::Text(lb), sqlite_verify_core::DiskVal::Text(rb), enc, pred.collation)
+      }
+      Blob(_) => -1
+      _ => 1
+    }
+    Blob(lb) => match pred.target {
+      Blob(rb) => sqlite_verify_core::compare_values(sqlite_verify_core::DiskVal::Blob(lb), sqlite_verify_core::DiskVal::Blob(rb), sqlite_verify_core::TextEnc::Utf8, sqlite_verify_core::Collation::Binary)
+      _ => 1
+    }
+    Null => -1
+  }
+  Ok(eval_scan_cmp_op(pred.op, ord))
+}
+
+fn match_local_record_preds(
+  data : Bytes, start : Int, end : Int,
+  encoding : Option[sqlite_verify_core::TextEnc], preds : Array[ScanColPred],
+) -> Result[Bool, StorageError] {
+  let npreds = preds.length()
+  if npreds == 0 { return Ok(true) }
+  if start < 0 || start >= end || end > data.length() { return Err(Corrupt) }
+  let b0 = data[start].to_int()
+  let (header_size, first_off) = if b0 < 128 { (b0.to_int64().to_uint64(), start + 1) } else {
+    checked(sqlite_verify_core::read_varint(data, start, end))?
+  }
+  if header_size < (first_off - start).to_int64().to_uint64() || header_size > (end - start).to_int64().to_uint64() {
+    return Err(Corrupt)
+  }
+  let header_end = start + header_size.to_int()
+  let mut offset = first_off
+  let mut body = header_end
+  let mut col = 0
+  let mut pi = 0
+  while offset < header_end && pi < npreds {
+    let sb = data[offset].to_int()
+    let (serial, next) = if sb < 128 { (sb.to_int64().to_uint64(), offset + 1) } else {
+      checked(sqlite_verify_core::read_varint(data, offset, header_end))?
+    }
+    let width = if serial <= 11UL {
+      if serial == 0UL || serial == 8UL || serial == 9UL { 0 }
+      else if serial <= 4UL { serial.to_int() }
+      else if serial == 5UL { 6 }
+      else if serial <= 7UL { 8 }
+      else { return Err(Corrupt) }
+    } else {
+      let len = (serial - 12UL) / 2UL
+      if len > (end - body).to_int64().to_uint64() { return Err(Corrupt) }
+      len.to_int()
+    }
+    if width > end - body { return Err(Corrupt) }
+    while pi < npreds && preds[pi].col_idx == col {
+      if !eval_pred_on_encoded(data, body, width, serial, encoding, preds[pi])? { return Ok(false) }
+      pi = pi + 1
+    }
+    offset = next
+    body = body + width
+    col = col + 1
+  }
+  while pi < npreds {
+    if !eval_pred_on_value(preds[pi].default_val, encoding, preds[pi])? { return Ok(false) }
+    pi = pi + 1
+  }
+  Ok(true)
+}
+
+///| Scans a rowid table B-tree in ascending rowid order, evaluating `preds`
+///| (sorted by `col_idx` ascending) directly against leaf cell bytes without
+///| allocating per-row value arrays for rejected rows. Matching rows are decoded
+///| with `output_cols` and passed to `visit`.
+pub fn TableCursor::scan_filtered_projected[E](
+  self : TableCursor, preds : Array[ScanColPred], output_cols : Array[Bool],
+  map_storage : (StorageError) -> E, on_row_step : () -> Result[Unit, E],
+  visit : (TableRow) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  let tree = self.tree
+  let pager = tree.pager
+  let usable = pager.header.usable
+  if usable < 480 || usable > 65536 { return Err(map_storage(Corrupt)) }
+  let local_max = (usable - 35).to_int64().to_uint64()
+  let enc = pager.header.encoding
+  let mut max_pred_col = -1
+  for p in preds { if p.col_idx > max_pred_col { max_pred_col = p.col_idx } }
+  let mut overflow_mask : Option[Array[Bool]] = None
+  map_se(start_at_edge(tree, false), map_storage)?
+  while tree.path.length() != 0 {
+    let page = tree.path[tree.path.length() - 1].page
+    if page.kind.interior() {
+      map_se(advance_parent(tree, false), map_storage)?
+      continue
+    }
+    let bytes = page.bytes
+    let mut slot = 0
+    while slot < page.count {
+      on_row_step()?
+      let at = map_se(cell_start(page, slot, usable), map_storage)?
+      let (length, rowid_pos) = map_se(read_varint_fast(bytes, at, usable), map_storage)?
+      let (rowid, payload_start) = map_se(read_varint_fast(bytes, rowid_pos, usable), map_storage)?
+      let matched = if length <= local_max {
+        let local = length.to_int()
+        if payload_start < 0 || payload_start > usable - local { return Err(map_storage(Corrupt)) }
+        map_se(match_local_record_preds(bytes, payload_start, payload_start + local, enc, preds), map_storage)?
+      } else {
+        let mask = match overflow_mask {
+          Some(m) => m
+          None => {
+            let m : Array[Bool] = Array::make(max_pred_col + 1, false)
+            for p in preds { m[p.col_idx] = true }
+            overflow_mask = Some(m)
+            m
+          }
+        }
+        let decoded = map_se(decode_cell_record_projected(pager, page, payload_start, length, mask), map_storage)?
+        let mut ok = true
+        for p in preds {
+          let v = if p.col_idx < decoded.length() { decoded[p.col_idx] } else { p.default_val }
+          if !map_se(eval_pred_on_value(v, enc, p), map_storage)? { ok = false; break }
+        }
+        ok
+      }
+      if matched {
+        let values = map_se(decode_cell_record_projected(pager, page, payload_start, length, output_cols), map_storage)?
+        if !visit(TableRow::{ rowid: rowid.to_int64(), values })? { return Ok(()) }
+      }
+      slot = slot + 1
+    }
+    let _ = tree.path.pop()
+    map_se(advance_parent(tree, false), map_storage)?
+  }
+  Ok(())
+}
