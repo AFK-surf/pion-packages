@@ -31,6 +31,7 @@ CHECKS = [
     "python3 -B packages/crypto/scripts/gen_base_tables.py --check",
     "python3 -B packages/brotli/scripts/gen_tables.py --check",
     "python3 -B packages/sctp/tools/gen_crc32c.py --check",
+    "python3 -B packages/djvu/tools/gen_zp_table.py --check",
     "python3 -I -B packages/unicode_width/tools/gen_tables.py --check",
     "python3 -I -B packages/unicode_segment/tools/gen_tables.py --check",
     "python3 -I -B packages/unicode_segment/tools/gen_conformance.py --check",
