@@ -1,0 +1,339 @@
+///| Lazy per-statement ephemeral materialization and O(log M) membership lookup
+///| for uncorrelated, non-volatile `IN (SELECT ...)` subqueries.
+///|
+///| Ensures uncorrelated `IN (SELECT ...)` predicates (including those nested
+///| inside scalar subqueries, derived tables, compound branches, JOIN ON, and
+///| DML subqueries) are materialized at most once on first evaluation and never
+///| pre-evaluated when the outer driving set is empty.
+
+import "sqlite_verify_core"
+
+fn table_ref_has_subquery_expr(source : TableRef) -> Bool {
+  match source {
+    RefTableValued(_, args, _) => {
+      for arg in args { if expr_has_subquery(arg) { return true } }
+      false
+    }
+    RefJoin(left, _, right, cond) =>
+    (cond is JoinOn(expr) && expr_has_subquery(expr)) ||
+    table_ref_has_subquery_expr(left) ||
+    table_ref_has_subquery_expr(right)
+    _ => false
+  }
+}
+
+fn select_core_needs_subquery_cache(stmt : SelectStmt) -> Bool {
+  if select_core_has_subquery(stmt) { return true }
+  if stmt.from is Some(source) && table_ref_has_subquery_expr(source) { return true }
+  if stmt.values_rows is Some(rows) {
+    for row in rows {
+      for expr in row { if expr_has_subquery(expr) { return true } }
+    }
+  }
+  false
+}
+
+///| Plans lazy ephemeral caching for uncorrelated, non-volatile subqueries inside
+///| `stmt`, reusing `ctx.update_cache` when already active (e.g. inside scalar
+///| subqueries or DML) or allocating a fresh per-statement cache otherwise.
+fn plan_select_subquery_cache[C : ReadCatalog](
+  catalog : C,
+  stmt : SelectStmt,
+  outer_meta : Array[OuterMeta],
+  local_scope : OuterMeta,
+  ctx : EvalCtx,
+) -> (SelectStmt, EvalCtx) {
+  let all_scopes : Array[OuterMeta] = []
+  for level in outer_meta { all_scopes.push(level) }
+  all_scopes.push(local_scope)
+  let core = SelectStmt::{ ..stmt, with_clause: None }
+  match ctx.update_cache {
+    None => {
+      let cache : Array[Option[CachedUpdateQuery]] = []
+      let planned = plan_in_cache_select_core(
+        catalog, core, outer_meta, all_scopes, ctx, cache, [], true,
+      )
+      (planned, EvalCtx::{ ..ctx, update_cache: Some(cache) })
+    }
+    Some(cache) => {
+      let planned = plan_in_cache_select_core(
+        catalog, core, outer_meta, all_scopes, ctx, cache, [], false,
+      )
+      (planned, ctx)
+    }
+  }
+}
+
+fn plan_in_cache_nested[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  outer : Array[OuterMeta],
+  ctx : EvalCtx,
+  cache : Array[Option[CachedUpdateQuery]],
+  changing_ctes : Array[String],
+  cache_scalar_and_exists : Bool,
+) -> SelectStmt {
+  let ctes =
+  if sub.with_clause is Some(wc) {
+    guard bind_with_cte_stubs(catalog, wc, Some(sub), outer, ctx.ctes, [], ctx.ext) is Ok(stubs) else {
+      return sub
+    }
+    stubs
+  } else { ctx.ctes }
+  guard bind_from_schema_ctx(catalog, sub.from, outer, ctes, [], ctx.ext) is Ok((cols, flags)) else {
+    return sub
+  }
+  let local_ctx = EvalCtx::{ ..ctx, ctes }
+  let local_scopes : Array[OuterMeta] = []
+  for source in outer { local_scopes.push(source) }
+  local_scopes.push(OuterMeta::{ cols, rowid_flags: flags })
+  let visible_ctes : Array[String] = []
+  if sub.with_clause is Some(wc) {
+    for name in changing_ctes {
+      if cte_index_by_name(wc.ctes, name) < 0 { visible_ctes.push(name) }
+    }
+    for index in topo_order_used_ctes(wc, Some(sub)) {
+      let definition = wc.ctes[index]
+      if update_query_depends_on_outer(catalog, definition.query, outer, local_ctx, visible_ctes) {
+        visible_ctes.push(definition.name)
+      }
+    }
+  } else {
+    for name in changing_ctes { visible_ctes.push(name) }
+  }
+  plan_in_cache_select_core(
+    catalog, sub, outer, local_scopes, local_ctx, cache, visible_ctes, cache_scalar_and_exists,
+  )
+}
+
+fn plan_in_cache_select_core[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  outer : Array[OuterMeta],
+  local_scopes : Array[OuterMeta],
+  local_ctx : EvalCtx,
+  cache : Array[Option[CachedUpdateQuery]],
+  visible_ctes : Array[String],
+  cache_scalar_and_exists : Bool,
+) -> SelectStmt {
+  let plan = fn(expr : Expr) {
+    plan_in_cache_expr(
+      catalog, expr, local_scopes, local_ctx, cache, visible_ctes, cache_scalar_and_exists,
+    )
+  }
+  let optional = fn(expr : Option[Expr]) {
+    match expr { Some(value) => Some(plan(value)); None => None }
+  }
+  let plan_select = fn(stmt : SelectStmt) {
+    plan_in_cache_nested(
+      catalog, stmt, outer, local_ctx, cache, visible_ctes, cache_scalar_and_exists,
+    )
+  }
+  let columns : Array[SelectItem] = []
+  for item in sub.columns {
+    columns.push(
+      if item is SelectItem::Expr(expr, alias, sql) {
+        SelectItem::Expr(plan(expr), alias, sql)
+      } else { item },
+    )
+  }
+  let values_rows = if sub.values_rows is Some(input) {
+    let values : Array[Array[Expr]] = []
+    for row in input {
+      let planned : Array[Expr] = []
+      for expr in row { planned.push(plan(expr)) }
+      values.push(planned)
+    }
+    Some(values)
+  } else { None }
+  let from = if sub.from is Some(source) {
+    Some(plan_update_source(source, plan, plan_select))
+  } else { None }
+  let group_by : Array[Expr] = []
+  for expr in sub.group_by { group_by.push(plan(expr)) }
+  let order_by : Array[OrderByItem] = []
+  for term in sub.order_by { order_by.push(OrderByItem::{ ..term, expr: plan(term.expr) }) }
+  let windows : Array[WindowDef] = []
+  for window in sub.windows {
+    if plan_update_window(Some(window.spec), plan) is Some(spec) {
+      windows.push(WindowDef::{ ..window, spec })
+    }
+  }
+  let compound_terms : Array[(CompoundOp, SelectStmt)] = []
+  for term in sub.compound_terms {
+    compound_terms.push((term.0, plan_select(term.1)))
+  }
+  let with_clause = if sub.with_clause is Some(wc) {
+    let defs : Array[CteDef] = []
+    for def in wc.ctes {
+      defs.push(CteDef::{ ..def, query: plan_select(def.query) })
+    }
+    Some(WithClause::{ ..wc, ctes: defs })
+  } else { None }
+  SelectStmt::{
+    ..sub, columns, values_rows, from, group_by, order_by, compound_terms, with_clause, windows,
+    where_clause: optional(sub.where_clause),
+    having: optional(sub.having),
+    limit: optional(sub.limit),
+    offset: optional(sub.offset),
+  }
+}
+
+fn plan_in_cache_expr[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  outer : Array[OuterMeta],
+  ctx : EvalCtx,
+  cache : Array[Option[CachedUpdateQuery]],
+  changing_ctes : Array[String],
+  cache_scalar_and_exists : Bool,
+) -> Expr {
+  let plan = fn(inner : Expr) {
+    plan_in_cache_expr(
+      catalog, inner, outer, ctx, cache, changing_ctes, cache_scalar_and_exists,
+    )
+  }
+  let plan_optional = fn(inner : Option[Expr]) {
+    match inner { Some(value) => Some(plan(value)); None => None }
+  }
+  let plan_args = fn(args : Array[Expr]) -> Array[Expr] {
+    let out : Array[Expr] = []
+    for arg in args { out.push(plan(arg)) }
+    out
+  }
+  let plan_subquery = fn(sub : SelectStmt, allow_cache : Bool) -> SelectStmt {
+    if sub.update_cache_slot is Some(_) { return sub }
+    let nested = plan_in_cache_nested(
+      catalog, sub, outer, ctx, cache, changing_ctes, cache_scalar_and_exists,
+    )
+    if !allow_cache ||
+    select_has_volatile_call_with_catalog(catalog, sub, ctx.ext) ||
+    update_query_depends_on_outer(catalog, sub, outer, ctx, changing_ctes) {
+      return nested
+    }
+    let slot = cache.length()
+    cache.push(None)
+    SelectStmt::{ ..nested, update_cache_slot: Some(slot) }
+  }
+  match expr {
+    Subquery(sub) => Subquery(plan_subquery(sub, cache_scalar_and_exists))
+    Exists(sub, negative) => Exists(plan_subquery(sub, cache_scalar_and_exists), negative)
+    InSubquery(lhs, sub, negative) => InSubquery(plan(lhs), plan_subquery(sub, true), negative)
+    Unary(op, a) => Unary(op, plan(a))
+    IsNull(a, negative) => IsNull(plan(a), negative)
+    IsBool(a, want, negative) => IsBool(plan(a), want, negative)
+    Cast(a, ty) => Cast(plan(a), ty)
+    Collate(a, name) => Collate(plan(a), name)
+    Binary(op, a, b) => Binary(op, plan(a), plan(b))
+    Glob(a, b, negative) => Glob(plan(a), plan(b), negative)
+    Match(a, b, negative) => Match(plan(a), plan(b), negative)
+    Between(a, b, c, negative) => Between(plan(a), plan(b), plan(c), negative)
+    InList(a, items, negative) => InList(plan(a), plan_args(items), negative)
+    RowValue(elems) => RowValue(plan_args(elems))
+    Like(a, b, esc, negative) => Like(plan(a), plan(b), plan_optional(esc), negative)
+    Case(base, whens, fallback) => {
+      let branches : Array[(Expr, Expr)] = []
+      for arm in whens { branches.push((plan(arm.0), plan(arm.1))) }
+      Case(plan_optional(base), branches, plan_optional(fallback))
+    }
+    Call(name, distinct, args, star) => Call(name, distinct, plan_args(args), star)
+    WindowCall(name, distinct, args, star, order_by, filter, over) => {
+      let nob : Array[OrderByItem] = []
+      for ob in order_by {
+        nob.push(OrderByItem::{ expr: plan(ob.expr), desc: ob.desc, nulls: ob.nulls })
+      }
+      WindowCall(
+        name, distinct, plan_args(args), star, nob, plan_optional(filter), plan_update_window(over, plan),
+      )
+    }
+    _ => expr
+  }
+}
+
+fn eval_in_membership_probe(
+  indexes : Array[InMembership],
+  rows : Array[Array[Value]],
+  lv : Value,
+  laff : Affinity,
+  raff : Affinity,
+  coll : sqlite_verify_core::Collation,
+  negated : Bool,
+) -> Value {
+  let index = in_membership(indexes, rows, laff, raff, coll)
+  let needle = apply_comparison_affinities(lv, laff, Null, raff).0
+  if index.contains(needle) { return bool_to_value(!negated) }
+  if index.has_null { Null } else { bool_to_value(negated) }
+}
+
+///| Resolves single-column `IN (SELECT ...)` collation using SQLite's 4-level
+///| priority: explicit LHS -> explicit RHS -> implicit LHS -> implicit RHS -> BINARY.
+fn pick_in_subquery_collation(
+  val_e : Expr,
+  sub : SelectStmt,
+  rcoll : sqlite_verify_core::Collation,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Result[sqlite_verify_core::Collation, SqlError] {
+  let lc = expr_collation_ctx(val_e, cols, ctx)?
+  let lexp = has_explicit_collate(val_e)
+  let rexps = subquery_explicit_collates(sub, 1)
+  let rexp = rexps.length() > 0 && rexps[0]
+  Ok(pick_tuple_collation(lc, lexp, Some(rcoll), rexp))
+}
+
+///| Fast-path lookup for a cached single-column `IN (SELECT ...)` hit without
+///| allocating outer scopes or re-entering `execute_select_full`.
+fn try_eval_cached_in_subquery[C : ReadCatalog](
+  catalog : C,
+  val_e : Expr,
+  lv : Value,
+  sub : SelectStmt,
+  negated : Bool,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Result[Option[Value], SqlError] {
+  guard sub.update_cache_slot is Some(slot) && ctx.update_cache is Some(cache) &&
+  slot >= 0 && slot < cache.length() &&
+  cache[slot] is Some(QueryRows(res, meta, _, indexes)) else {
+    return Ok(None)
+  }
+  if res.columns.length() != 1 {
+    return Err(Runtime("sub-select returns " + res.columns.length().to_string() + " columns - expected 1"))
+  }
+  if res.rows.length() == 0 {
+    return Ok(Some(bool_to_value(negated)))
+  }
+  if lv.is_null() {
+    return Ok(Some(Null))
+  }
+  let laff = expr_affinity_ctx(catalog, val_e, cols, ctx)
+  let (raff, rcoll) =
+  if meta.length() > 0 { meta[0] } else { (AffNone, sqlite_verify_core::Collation::Binary) }
+  let coll = pick_in_subquery_collation(val_e, sub, rcoll, cols, ctx)?
+  if res.rows.length() > 8 {
+    return Ok(Some(eval_in_membership_probe(indexes, res.rows, lv, laff, raff, coll, negated)))
+  }
+  let mut saw_null = false
+  for r in res.rows {
+    let rv = r[0]
+    if rv.is_null() {
+      saw_null = true
+    } else if compare_with_affinity(lv, laff, rv, raff, coll) == 0 {
+      return Ok(Some(bool_to_value(!negated)))
+    }
+  }
+  Ok(Some(if saw_null { Null } else { bool_to_value(negated) }))
+}
+
+///| Fast-path lookup for a cached multi-column row-value `IN (SELECT ...)` hit.
+fn cached_in_subquery_rows(
+  sub : SelectStmt,
+  ctx : EvalCtx,
+) -> Option[(QueryResult, Array[(Affinity, sqlite_verify_core::Collation)])] {
+  guard sub.update_cache_slot is Some(slot) && ctx.update_cache is Some(cache) &&
+  slot >= 0 && slot < cache.length() &&
+  cache[slot] is Some(QueryRows(res, meta, _, _)) else {
+    return None
+  }
+  Some((res, meta))
+}
