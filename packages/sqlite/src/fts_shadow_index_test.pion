@@ -1,0 +1,253 @@
+///| Tests for persistent FTS5 companion inverted-index shadow B-tree tables:
+///| - Companion shadow table creation, mutation protection, and clean DROP (no orphans)
+///| - Full FTS5 query semantics (single, AND/OR/NOT, prefix, phrase, NEAR, ^initial, col filter, bm25/highlight/snippet, rowid, LIMIT)
+///| - Transactional atomicity across INSERT/UPDATE/DELETE/ROLLBACK/SAVEPOINT/VACUUM
+///| - Cross-connection visibility after WAL wal_checkpoint(TRUNCATE) without full-table reload
+///| - Backward compatibility fallback when opening a legacy DB without the companion index shadow table
+
+import "fs"
+import "sqlite_sql"
+
+fn fts_shadow_query_ids(db : Db, sql : String, param : String) -> Array[Int64] {
+  let st = must_db(db.prepare(sql))
+  must_db(st.bind_text(1, param))
+  let out : Array[Int64] = []
+  while must_db(st.step()) is Row {
+    out.push(must_db(st.column_int64(0)))
+  }
+  must_db(st.finalize())
+  out
+}
+
+test "FTS5 shadow index table is protected, maintained atomically, and cleaned on DROP (DELETE + WAL)" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-fts-shadow-") is Ok(dir) else {
+    panic("create temp dir")
+  }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/shadow-" + mode + ".db"
+    let db = must_db(Db::open(world, path, busy_timeout_ms=500))
+    must_db(db.exec_all(
+      "PRAGMA journal_mode=" + mode + ";" +
+      "CREATE VIRTUAL TABLE t_docs_fts USING fts5(doc_key UNINDEXED, title, tags, summary);" +
+      "INSERT INTO t_docs_fts(rowid, doc_key, title, tags, summary) VALUES" +
+      " (1, 'k1', 'Alpha Architecture', 'core', 'quorum consensus protocol')," +
+      " (2, 'k2', 'Beta Archive', 'edge', 'consensus quorum reversed')," +
+      " (3, 'k3', 'Gamma Distributed', 'core', 'alpha shard storage engine')," +
+      " (4, 'k4', 'Delta Planner', 'infra', 'fast btree index lookup');",
+    ))
+
+    // Companion shadow table + 3 dirty-invalidation triggers exist, format_version = 2, and all are protected
+    debug_assert(query_int(db, "SELECT format_version FROM __pion_sqlite_vtab_meta WHERE vtab_name = 't_docs_fts'") == 2L, mode + " format_version = 2")
+    debug_assert(query_int(db, "SELECT count(*) FROM sqlite_schema WHERE name LIKE '__pion_vtab_fts_idx_%'") == 1L, mode + " companion shadow exists")
+    debug_assert(query_int(db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name LIKE '__pion_vtab_fts_a%'") == 3L, mode + " 3 dirty triggers exist")
+    let st_name = must_db(db.prepare("SELECT name FROM sqlite_schema WHERE name LIKE '__pion_vtab_fts_idx_%'"))
+    guard must_db(st_name.step()) is Row else { panic("missing shadow idx table") }
+    let idx_name = must_db(st_name.column_text(0))
+    must_db(st_name.finalize())
+    debug_assert(db.exec("DELETE FROM " + idx_name) is Err(_), mode + " reject direct DELETE on shadow idx")
+    debug_assert(db.exec("INSERT INTO " + idx_name + " VALUES('x', 99, 1)") is Err(_), mode + " reject direct INSERT on shadow idx")
+    debug_assert(db.exec("DROP TABLE " + idx_name) is Err(_), mode + " reject direct DROP on shadow idx")
+    debug_assert(db.exec("ALTER TABLE " + idx_name + " RENAME TO hacked_idx") is Err(_), mode + " reject direct ALTER on shadow idx")
+    debug_assert(db.exec("CREATE INDEX bad_i ON " + idx_name + "(term)") is Err(_), mode + " reject CREATE INDEX on shadow idx")
+    debug_assert(db.exec("DROP TRIGGER __pion_vtab_fts_ai_1") is Err(_), mode + " reject DROP on shadow trigger")
+    debug_assert(db.exec("DROP TRIGGER main.__pion_vtab_fts_au_1") is Err(_), mode + " reject main-qualified DROP on shadow trigger")
+    debug_assert(db.exec("DROP TRIGGER IF EXISTS main.__pion_vtab_fts_au_1") is Err(_), mode + " reject IF EXISTS main-qualified DROP on shadow trigger")
+    debug_assert(db.exec("DROP TRIGGER \"MAIN\".\"__PION_VTAB_FTS_AU_1\"") is Err(_), mode + " reject quoted uppercase MAIN DROP on shadow trigger")
+
+    // Unqualified DROP TRIGGER prefers TEMP trigger when same-named TEMP trigger exists, leaving main shadow trigger intact
+    must_db(db.exec_all(
+      "CREATE TEMP TABLE temp_trg_target(v INTEGER);" +
+      "CREATE TEMP TRIGGER __pion_vtab_fts_au_1 AFTER INSERT ON temp_trg_target BEGIN SELECT 1; END;" +
+      "DROP TRIGGER __pion_vtab_fts_au_1;" +
+      "CREATE TEMP TRIGGER __pion_vtab_fts_au_1 AFTER INSERT ON temp_trg_target BEGIN SELECT 1; END;" +
+      "DROP TRIGGER temp.__pion_vtab_fts_au_1;" +
+      "DROP TABLE temp_trg_target;",
+    ))
+    debug_assert(query_int(db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name LIKE '__pion_vtab_fts_a%'") == 3L, mode + " main shadow triggers intact after TEMP drop")
+    debug_assert(db.exec("DROP TRIGGER __pion_vtab_fts_au_1") is Err(_), mode + " unqualified DROP rejects main shadow trigger once TEMP trigger is gone")
+
+    // Full FTS5 query semantics backed by shadow B-tree
+    let q_single = fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid LIMIT 20", "alpha")
+    debug_assert(q_single == [1L, 3L], mode + " single term")
+    let q_and = fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "alpha distributed")
+    debug_assert(q_and == [3L], mode + " multi AND")
+    let q_or = fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "planner OR distributed")
+    debug_assert(q_or == [3L, 4L], mode + " OR")
+    let q_not = fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "alpha NOT distributed")
+    debug_assert(q_not == [1L], mode + " NOT")
+    let q_prefix = fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "arch*")
+    debug_assert(q_prefix == [1L, 2L], mode + " prefix")
+    let q_phrase = fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "\"quorum consensus\"")
+    debug_assert(q_phrase == [1L], mode + " exact phrase rejects reversed order")
+    let q_col = fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "title:alpha")
+    debug_assert(q_col == [1L], mode + " column filter title:alpha")
+    let q_neg_col = fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "-title:alpha")
+    debug_assert(q_neg_col == [3L], mode + " negated column filter -title:alpha")
+    let q_initial = fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "^alpha")
+    debug_assert(q_initial == [1L, 3L], mode + " initial token ^alpha")
+    let q_near = fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "NEAR(quorum protocol, 2)")
+    debug_assert(q_near == [1L], mode + " NEAR distance")
+    debug_assert(query_int(db, "SELECT count(*) FROM t_docs_fts WHERE rowid = 4") == 1L, mode + " rowid point lookup")
+
+    // Auxiliary functions: bm25, highlight, snippet
+    let aux = must_db(db.prepare("SELECT bm25(t_docs_fts), highlight(t_docs_fts, 3, '[', ']'), snippet(t_docs_fts, 3, '<', '>', '...', 4) FROM t_docs_fts WHERE t_docs_fts MATCH '\"quorum consensus\"'"))
+    guard must_db(aux.step()) is Row else { panic(mode + " aux row missing") }
+    debug_assert(must_db(aux.column_double(0)) < 0.0, mode + " bm25 negative")
+    debug_assert(must_db(aux.column_text(1)) == "[quorum consensus] protocol", mode + " highlight")
+    debug_assert(must_db(aux.column_text(2)) == "<quorum consensus> protocol", mode + " snippet")
+    must_db(aux.finalize())
+
+    // UPDATE (including rowid change), ROLLBACK, SAVEPOINT, VACUUM
+    must_db(db.exec_all(
+      "BEGIN;" +
+      "UPDATE t_docs_fts SET rowid = 10, title = 'Renamed Vector' WHERE rowid = 4;" +
+      "SAVEPOINT sp;" +
+      "DELETE FROM t_docs_fts WHERE rowid = 1;" +
+      "INSERT INTO t_docs_fts(rowid, doc_key, title, tags, summary) VALUES(99, 'k99', 'Ephemeral', 'tmp', 'ghost');" +
+      "ROLLBACK TO sp;" +
+      "RELEASE sp;" +
+      "COMMIT;",
+    ))
+    debug_assert(fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "vector") == [10L], mode + " updated rowid visible")
+    debug_assert(fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "planner").length() == 0, mode + " old term evicted")
+    debug_assert(fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "ghost").length() == 0, mode + " savepoint insert rolled back")
+    debug_assert(fts_shadow_query_ids(db, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "quorum") == [1L, 2L], mode + " savepoint delete rolled back")
+
+    must_db(db.exec("VACUUM"))
+    if mode == "WAL" {
+      let _ = must_db(db.exec("PRAGMA wal_checkpoint(TRUNCATE)"))
+    }
+    debug_assert(must_db(db.pragma_text("integrity_check")) == "ok", mode + " integrity_check ok after vacuum")
+
+    // Cold reopen + cross-connection write + DROP cleans all shadow tables
+    must_db(db.close())
+    let ro = must_db(Db::open_with_flags(world, path, OPEN_READONLY, busy_timeout_ms=500))
+    debug_assert(fts_shadow_query_ids(ro, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "vector") == [10L], mode + " cold ro sees vector")
+    debug_assert(must_db(ro.pragma_text("integrity_check")) == "ok", mode + " cold ro integrity_check ok")
+    must_db(ro.close())
+
+    let rw = must_db(Db::open(world, path, busy_timeout_ms=500))
+    must_db(rw.exec("DROP TABLE t_docs_fts"))
+    debug_assert(query_int(rw, "SELECT count(*) FROM sqlite_schema WHERE name LIKE '__pion%' OR name LIKE 't_docs_fts%'") == 0L, mode + " DROP leaves zero orphan shadow tables")
+    debug_assert(must_db(rw.pragma_text("integrity_check")) == "ok", mode + " integrity_check ok after DROP")
+    must_db(rw.close())
+
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "FTS5 shadow index avoids full table scan after WAL checkpoint TRUNCATE" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-fts-io-") is Ok(dir) else {
+    panic("create temp dir")
+  }
+  let path = dir + "/io-wal.db"
+  let db = must_db(Db::open(world, path, busy_timeout_ms=500))
+  must_db(db.exec_all(
+    "PRAGMA journal_mode=WAL;" +
+    "CREATE VIRTUAL TABLE t_docs_fts USING fts5(doc_key UNINDEXED, title, summary);",
+  ))
+  must_db(db.exec("BEGIN"))
+  let ins = must_db(db.prepare("INSERT INTO t_docs_fts VALUES(?, ?, ?)"))
+  for i in 0..<400 {
+    must_db(ins.bind_text(1, "d" + i.to_string()))
+    must_db(ins.bind_text(2, if i == 250 { "UniqueNeedle Title" } else { "Ordinary Document " + i.to_string() }))
+    must_db(ins.bind_text(3, "padding payload text for multi-page btree storage verification row " + i.to_string()))
+    let _ = must_db(ins.step())
+    must_db(ins.reset())
+  }
+  must_db(ins.finalize())
+  must_db(db.exec("COMMIT"))
+  let _ = must_db(db.exec("PRAGMA wal_checkpoint(TRUNCATE)"))
+  must_db(db.close())
+
+  // Cold open and run MATCH after WAL is truncated to 0 bytes: must read only a tiny number of pages
+  let reader = must_db(Db::open(world, path, busy_timeout_ms=500))
+  let _ = reader.io_stats(reset=true)
+  let ids = fts_shadow_query_ids(reader, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid LIMIT 20", "uniqueneedle")
+  let after_io = reader.io_stats()
+  debug_assert(ids == [251L], "needle found")
+  debug_assert(after_io.read_ops <= 25L, "shadow index lookup must not full-scan rows table, read_ops=" + after_io.read_ops.to_string())
+  must_db(reader.close())
+
+  for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "FTS5 legacy v1 DB without companion shadow index gracefully falls back to in-memory index" {
+  let image = TestImage::new()
+  let db = image.open()
+  must_db(db.exec_all(
+    "CREATE VIRTUAL TABLE t_docs_fts USING fts5(title, summary);" +
+    "INSERT INTO t_docs_fts VALUES('Legacy Alpha', 'fallback verification');" +
+    "INSERT INTO t_docs_fts VALUES('Legacy Beta', 'second document');",
+  ))
+  // Simulate a pre-existing legacy v1 DB: format_version = 1, no companion idx table, no dirty triggers
+  guard db.catalog.find_object("__pion_vtab_fts_idx_1") is Some(idx_entry) else { panic("expected companion idx") }
+  must_db(sql_result(db.catalog.remove_object(idx_entry)))
+  for tname in ["__pion_vtab_fts_ai_1", "__pion_vtab_fts_au_1", "__pion_vtab_fts_ad_1"] {
+    guard db.catalog.find_trigger(tname) is Some(t_entry) else { panic("expected trigger " + tname) }
+    must_db(sql_result(db.catalog.remove_object(t_entry)))
+  }
+  must_db(sql_result(db.catalog.end_storage_txn(true)))
+  // Clear virtual_tables temporarily to downgrade __pion_sqlite_vtab_meta.format_version to 1
+  db.catalog.virtual_tables = Map::new()
+  must_db(db.exec("UPDATE __pion_sqlite_vtab_meta SET format_version = 1 WHERE vtab_name = 't_docs_fts'"))
+  must_db(db.close())
+
+  // Reopen: must fall back cleanly to in-memory FTS5 index with 100% semantics intact
+  let legacy = image.open()
+  debug_assert(query_int(legacy, "SELECT count(*) FROM sqlite_schema WHERE name LIKE '__pion_vtab_fts_idx_%'") == 0L, "no companion idx in legacy DB")
+  debug_assert(fts_shadow_query_ids(legacy, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "fallback") == [1L], "legacy MATCH works")
+  must_db(legacy.exec("INSERT INTO t_docs_fts VALUES('Legacy Gamma', 'new legacy row')"))
+  debug_assert(fts_shadow_query_ids(legacy, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "gamma") == [3L], "legacy INSERT + MATCH works")
+  must_db(legacy.exec("DROP TABLE t_docs_fts"))
+  debug_assert(query_int(legacy, "SELECT count(*) FROM sqlite_schema WHERE name LIKE '__pion%'") == 0L, "legacy DROP clean")
+  must_db(legacy.close())
+}
+
+test "FTS5 external direct SQL write to shadow rows invalidates sentinel and self-heals on write (DELETE + WAL)" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-fts-ext-") is Ok(dir) else {
+    panic("create temp dir")
+  }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/ext-" + mode + ".db"
+    let db = must_db(Db::open(world, path, busy_timeout_ms=500))
+    must_db(db.exec_all(
+      "PRAGMA journal_mode=" + mode + ";" +
+      "CREATE VIRTUAL TABLE t_docs_fts USING fts5(a, b);" +
+      "INSERT INTO t_docs_fts(rowid, a, b) VALUES(1, 'old', 'x'), (2, 'keep', 'y');",
+    ))
+    debug_assert(query_int(db, "SELECT colmask FROM __pion_vtab_fts_idx_1 WHERE term = '' AND docid = 2") == 1L, mode + " clean sentinel present")
+    must_db(db.close())
+
+    // Simulate an external SQLite writer directly mutating __pion_vtab_rows_1
+    let ext = must_db(Db::open(world, path, busy_timeout_ms=500))
+    ext.catalog.virtual_tables = Map::new()
+    must_db(ext.exec("UPDATE __pion_vtab_rows_1 SET c0 = 'new' WHERE id = 1"))
+    debug_assert(query_int(ext, "SELECT count(*) FROM __pion_vtab_fts_idx_1 WHERE term = '' AND docid = 2") == 0L, mode + " trigger cleared sentinel")
+    must_db(ext.close())
+
+    // Reopen: MATCH sees zero stale reads (falls back to live rows) and bm25 works
+    let reader = must_db(Db::open(world, path, busy_timeout_ms=500))
+    debug_assert(fts_shadow_query_ids(reader, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "new") == [1L], mode + " MATCH new sees external write")
+    debug_assert(fts_shadow_query_ids(reader, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "old").length() == 0, mode + " MATCH old has zero stale reads")
+    let st_bm = must_db(reader.prepare("SELECT bm25(t_docs_fts) FROM t_docs_fts WHERE t_docs_fts MATCH 'new'"))
+    guard must_db(st_bm.step()) is Row else { panic(mode + " bm25 row missing") }
+    debug_assert(must_db(st_bm.column_double(0)) < 0.0, mode + " bm25 valid on dirty fallback")
+    must_db(st_bm.finalize())
+
+    // Write via FTS5 after external mutation: must rebuild shadow idx, restore sentinel, and keep PK(term, docid) unique
+    must_db(reader.exec("UPDATE t_docs_fts SET a = 'next', b = 'old' WHERE rowid = 1"))
+    debug_assert(query_int(reader, "SELECT colmask FROM __pion_vtab_fts_idx_1 WHERE term = '' AND docid = 2") == 1L, mode + " sentinel restored after write")
+    debug_assert(fts_shadow_query_ids(reader, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "next") == [1L], mode + " MATCH next after self-heal")
+    debug_assert(fts_shadow_query_ids(reader, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "b:old") == [1L], mode + " MATCH b:old after self-heal")
+    debug_assert(fts_shadow_query_ids(reader, "SELECT rowid FROM t_docs_fts WHERE t_docs_fts MATCH ? ORDER BY rowid", "a:old").length() == 0, mode + " MATCH a:old empty after self-heal")
+    debug_assert(query_int(reader, "SELECT count(*) FROM __pion_vtab_fts_idx_1 WHERE term = 'old' AND docid = 1") == 1L, mode + " no duplicate (term, docid) PK")
+    debug_assert(must_db(reader.pragma_text("integrity_check")) == "ok", mode + " integrity_check ok after self-heal")
+    must_db(reader.close())
+
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  }
+  let _ = fs::remove_dir(world, dir)
+}

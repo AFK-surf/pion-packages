@@ -1,9 +1,13 @@
+import "slices"
 import "sqlite_ext"
 import "sqlite_sql"
 import "sqlite_storage"
+import "sqlite_verify_core"
 
 let virtual_meta_table : String = "__pion_sqlite_vtab_meta"
 let virtual_format_version : Int64 = 1L
+let fts_shadow_format_version : Int64 = 2L
+let fts_idx_table_prefix : String = "__pion_vtab_fts_idx_"
 
 enum VirtualUndo {
   RemoveVirtual(String)
@@ -178,6 +182,11 @@ fn StorageCatalog::check_shadow_mutation(self : StorageCatalog, stmt : sqlite_sq
     if self.is_protected_shadow(ct.table_name) {
       return Err(sqlite_sql::SqlError::Runtime("cannot create triggers on shadow table: " + ct.table_name))
     }
+    DropTrigger(name, _) =>
+    if self.is_protected_shadow_trigger(name) {
+      let (_, bare) = split_qualified_name(name)
+      return Err(sqlite_sql::SqlError::Runtime("trigger " + bare + " may not be dropped"))
+    }
     _ => ()
   }
   Ok(())
@@ -243,17 +252,38 @@ fn StorageCatalog::has_table_dependents(self : StorageCatalog, table_name : Stri
   false
 }
 
-fn StorageCatalog::validate_backing_rows_table(self : StorageCatalog, rows_table : String, meta_id : Int64, vtab_name : String, data_cols : Int) -> Option[(StoredObject, sqlite_sql::TableSchema)] {
+fn StorageCatalog::validate_backing_rows_table(self : StorageCatalog, rows_table : String, meta_id : Int64, vtab_name : String, data_cols : Int, allow_fts_triggers : Bool) -> Option[(StoredObject, sqlite_sql::TableSchema)] {
   if !is_generated_rows_table_name(rows_table) { return None }
   let expected_sql = shadow_columns_ddl(rows_table, meta_id, vtab_name, data_cols)
   guard self.find_object(rows_table) is Some(entry) &&
   entry.schema.sql is Some(actual_sql) && actual_sql == expected_sql &&
   entry.object is Table(schema, auto_indexes) &&
   auto_indexes.length() == 0 &&
-  is_valid_backing_rows_schema(schema, data_cols) &&
-  !self.has_table_dependents(rows_table) else {
+  is_valid_backing_rows_schema(schema, data_cols) else {
     return None
   }
+  if !allow_fts_triggers {
+    if self.has_table_dependents(rows_table) { return None }
+    return Some((entry, schema))
+  }
+  guard fts_idx_table_name(rows_table) is Some(idx_table) else { return None }
+  let expected = fts_dirty_triggers(rows_table, idx_table)
+  let mut matched = 0
+  for dep in self.objects.entries {
+    match dep.object {
+      Index(idx) => if sqlite_sql::ascii_eq_ignore_case(idx.table_name, rows_table) { return None }
+      Trigger(trig) => if sqlite_sql::ascii_eq_ignore_case(trig.table_name, rows_table) {
+        let mut ok = false
+        for t in expected {
+          if sqlite_sql::ascii_eq_ignore_case(trig.name, t.0) && trig.sql == t.1 { ok = true; break }
+        }
+        if !ok { return None }
+        matched = matched + 1
+      }
+      _ => ()
+    }
+  }
+  if matched != 3 { return None }
   Some((entry, schema))
 }
 
@@ -288,18 +318,283 @@ fn StorageCatalog::ensure_virtual_meta_table(self : StorageCatalog) -> Result[Un
   Ok(())
 }
 
-fn StorageCatalog::allocate_virtual_rows_table(self : StorageCatalog, start_id : Int64) -> Result[String, sqlite_sql::SqlError] {
+fn fts_idx_table_name(rows_table : String) -> Option[String] {
+  if !is_generated_rows_table_name(rows_table) { return None }
+  Some(fts_idx_table_prefix + sqlite_sql::slice_string(rows_table, 17, rows_table.length()))
+}
+
+fn fts_idx_ddl(table_name : String, meta_id : Int64, vtab_name : String) -> String {
+  "CREATE TABLE " + quote_identifier(table_name) +
+  "(/*pion:vtab_fts_idx:v1:" + meta_id.to_string() + ":" + hex_encode_string(vtab_name) +
+  "*/ term TEXT NOT NULL, docid INTEGER NOT NULL, colmask INTEGER NOT NULL, PRIMARY KEY(term, docid)) WITHOUT ROWID"
+}
+
+fn is_fts_shadow(instance : VirtualInstance) -> Bool {
+  instance.module_name == "fts5" && instance.shadow_tables.length() >= 2
+}
+
+fn fts_idx_terms(n : Int) -> Array[sqlite_storage::IndexTerm] {
+  let t = sqlite_storage::IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false }
+  let out : Array[sqlite_storage::IndexTerm] = []
+  for _ in 0..<n { out.push(t) }
+  out
+}
+
+fn StorageCatalog::validate_fts_idx_table(self : StorageCatalog, idx_table : String, meta_id : Int64, vtab_name : String) -> Option[StoredObject] {
+  guard self.find_object(idx_table) is Some(entry) &&
+  entry.schema.sql == Some(fts_idx_ddl(idx_table, meta_id, vtab_name)) &&
+  entry.object is Table(s, _) && s.without_rowid && !s.strict && s.columns.length() == 3 &&
+  !self.has_table_dependents(idx_table) else { return None }
+  Some(entry)
+}
+
+fn bytes_match(a : ImmBytes, b : ImmBytes, prefix : Bool) -> Bool {
+  if (prefix && a.length() < b.length()) || (!prefix && a.length() != b.length()) { return false }
+  for i in 0..<b.length() { if a[i] != b[i] { return false } }
+  true
+}
+
+fn StorageCatalog::read_shadow_doc_values(self : StorageCatalog, rows_table : String, rowid : Int64) -> Result[Option[Array[sqlite_sql::Value]], sqlite_sql::SqlError] {
+  let (rows_schema, rows_root) = self.get_table_entry(rows_table)?
+  Ok(match self.read_rowid(rows_schema, rows_root, rowid)? {
+    Some(row) => { let vals : Array[sqlite_sql::Value] = []; for i in 1..<row.values.length() { vals.push(row.values[i]) }; Some(vals) }
+    None => None
+  })
+}
+
+fn StorageCatalog::is_name_free(self : StorageCatalog, name : String) -> Bool {
+  self.find_object(name) is None && self.virtual_extension(name) is None && !has_virtual_definition(self.disk_virtual_tables, name)
+}
+
+fn fts_dirty_triggers(rows_table : String, idx_table : String) -> Array[(String, String)] {
+  let suf = sqlite_sql::slice_string(rows_table, 17, rows_table.length())
+  let body = " ON " + quote_identifier(rows_table) + " BEGIN DELETE FROM " + quote_identifier(idx_table) + " WHERE term='' AND docid=2; END"
+  [
+    ("__pion_vtab_fts_ai_" + suf, "CREATE TRIGGER " + quote_identifier("__pion_vtab_fts_ai_" + suf) + " AFTER INSERT" + body),
+    ("__pion_vtab_fts_au_" + suf, "CREATE TRIGGER " + quote_identifier("__pion_vtab_fts_au_" + suf) + " AFTER UPDATE" + body),
+    ("__pion_vtab_fts_ad_" + suf, "CREATE TRIGGER " + quote_identifier("__pion_vtab_fts_ad_" + suf) + " AFTER DELETE" + body),
+  ]
+}
+
+fn StorageCatalog::is_protected_shadow_trigger(self : StorageCatalog, name : String) -> Bool {
+  let (ns, bare) = split_qualified_name(name)
+  if ns == 1 || (ns == 0 && self.has_temp_trigger(bare)) { return false }
+  for key in self.virtual_tables.keys() {
+    if self.virtual_tables.get(key) is Some(inst) && is_fts_shadow(inst) {
+      for t in fts_dirty_triggers(inst.rows_table, inst.shadow_tables[1]) {
+        if sqlite_sql::ascii_eq_ignore_case(bare, t.0) { return true }
+      }
+    }
+  }
+  false
+}
+
+fn fts_idx_entry(enc : sqlite_verify_core::TextEnc, term : String, docid : Int64, colmask : Int64) -> Array[sqlite_storage::SqlValue] {
+  [encode_text(term, enc), sqlite_storage::SqlValue::Int(docid), sqlite_storage::SqlValue::Int(colmask)]
+}
+
+fn fts_idx_delete_pk(txn : sqlite_storage::WriteTxn, idx_root : UInt, enc : sqlite_verify_core::TextEnc, term : String, docid : Int64) -> Result[Unit, sqlite_sql::SqlError] {
+  let key_text = encode_text(term, enc)
+  guard key_text is sqlite_storage::SqlValue::Text(target, _) else { return Ok(()) }
+  let cursor = storage_result(sqlite_storage::IndexCursor::open(txn.view(), idx_root))?
+  let mut cur = storage_result(cursor.seek_prefix([key_text, sqlite_storage::SqlValue::Int(docid)], fts_idx_terms(2)))?
+  let matches : Array[Array[sqlite_storage::SqlValue]] = []
+  while cur is Some(rec) {
+    if rec.length() < 3 || !(rec[0] is sqlite_storage::SqlValue::Text(b, _) && bytes_match(b, target, false)) || !(rec[1] is sqlite_storage::SqlValue::Int(d) && d == docid) { break }
+    matches.push(rec)
+    cur = storage_result(cursor.next())?
+  }
+  let t3 = fts_idx_terms(3)
+  for rec in matches { let _ = storage_result(txn.delete_entry(idx_root, rec, t3))? }
+  Ok(())
+}
+
+fn fts_idx_put(txn : sqlite_storage::WriteTxn, idx_root : UInt, enc : sqlite_verify_core::TextEnc, term : String, docid : Int64, colmask : Int64) -> Result[Unit, sqlite_sql::SqlError] {
+  fts_idx_delete_pk(txn, idx_root, enc, term, docid)?
+  storage_result(txn.insert_entry(idx_root, fts_idx_entry(enc, term, docid, colmask), fts_idx_terms(3)))
+}
+
+fn fts_idx_apply(txn : sqlite_storage::WriteTxn, idx_root : UInt, enc : sqlite_verify_core::TextEnc, rowid : Int64, terms : Array[(String, Int64)], insert : Bool) -> Result[Unit, sqlite_sql::SqlError] {
+  for e in terms {
+    if insert { fts_idx_put(txn, idx_root, enc, e.0, rowid, e.1)? }
+    else { fts_idx_delete_pk(txn, idx_root, enc, e.0, rowid)? }
+  }
+  Ok(())
+}
+
+fn read_fts_stats(pager : sqlite_storage::Pager, idx_root : UInt, enc : sqlite_verify_core::TextEnc) -> Result[(Int64, Int64, Bool), sqlite_sql::SqlError] {
+  let cursor = storage_result(sqlite_storage::IndexCursor::open(pager, idx_root))?
+  let mut cur = storage_result(cursor.seek_prefix([encode_text("", enc)], fts_idx_terms(1)))?
+  let mut docs = 0L
+  let mut tokens = 0L
+  let mut clean = false
+  while cur is Some(rec) {
+    if rec.length() < 3 || !(rec[0] is sqlite_storage::SqlValue::Text(b, _) && b.length() == 0) { break }
+    if rec[1] is sqlite_storage::SqlValue::Int(k) && rec[2] is sqlite_storage::SqlValue::Int(v) {
+      if k == 0L { docs = v } else if k == 1L { tokens = v } else if k == 2L { clean = v == 1L }
+    }
+    cur = storage_result(cursor.next())?
+  }
+  Ok((docs, tokens, clean))
+}
+
+fn update_fts_stats(txn : sqlite_storage::WriteTxn, idx_root : UInt, enc : sqlite_verify_core::TextEnc, delta_docs : Int64, delta_tokens : Int64) -> Result[Unit, sqlite_sql::SqlError] {
+  if delta_docs == 0L && delta_tokens == 0L { return Ok(()) }
+  let (old_docs, old_tokens, _) = read_fts_stats(txn.view(), idx_root, enc)?
+  if delta_docs != 0L { fts_idx_put(txn, idx_root, enc, "", 0L, old_docs + delta_docs)? }
+  if delta_tokens != 0L { fts_idx_put(txn, idx_root, enc, "", 1L, old_tokens + delta_tokens)? }
+  Ok(())
+}
+
+struct CatalogFtsShadowStore {
+  catalog : StorageCatalog
+  rows_table : String
+  idx_table : String
+}
+
+impl sqlite_ext::FtsShadowStore for CatalogFtsShadowStore {
+  fn lookup_term(self : Self, term : String) -> Result[Array[(Int64, Int64)], sqlite_sql::SqlError] {
+    if term.length() == 0 { return Ok([]) }
+    let (_, idx_root) = self.catalog.get_table_entry(self.idx_table)?
+    let pager = self.catalog.pager()
+    let key = encode_text(term, page_encoding(pager))
+    guard key is sqlite_storage::SqlValue::Text(target, _) else { return Ok([]) }
+    let cursor = storage_result(sqlite_storage::IndexCursor::open(pager, idx_root))?
+    let mut cur = storage_result(cursor.seek_prefix([key], fts_idx_terms(1)))?
+    let out : Array[(Int64, Int64)] = []
+    while cur is Some(rec) {
+      if rec.length() < 3 || !(rec[0] is sqlite_storage::SqlValue::Text(b, _) && bytes_match(b, target, false)) { break }
+      if rec[1] is sqlite_storage::SqlValue::Int(d) && rec[2] is sqlite_storage::SqlValue::Int(m) { out.push((d, m)) }
+      cur = storage_result(cursor.next())?
+    }
+    Ok(out)
+  }
+  fn lookup_prefix(self : Self, prefix : String) -> Result[Array[(Int64, Int64)], sqlite_sql::SqlError] {
+    if prefix.length() == 0 { return Ok([]) }
+    let (_, idx_root) = self.catalog.get_table_entry(self.idx_table)?
+    let pager = self.catalog.pager()
+    let enc = page_encoding(pager)
+    let key = encode_text(prefix, enc)
+    let prefix_bytes = match key { sqlite_storage::SqlValue::Text(b, _) => Some(b); _ => None }
+    let cursor = storage_result(sqlite_storage::IndexCursor::open(pager, idx_root))?
+    let mut cur = storage_result(cursor.seek_key([key], fts_idx_terms(1)))?
+    let raw : Array[(Int64, Int64)] = []
+    let mut last_b : Option[ImmBytes] = None
+    let mut distinct = 0
+    while cur is Some(rec) {
+      if rec.length() < 3 { break }
+      guard rec[0] is sqlite_storage::SqlValue::Text(b, b_enc) else { break }
+      let ok = if enc is sqlite_verify_core::TextEnc::Utf8 && prefix_bytes is Some(pb) { bytes_match(b, pb, true) } else { decode_text(b, b_enc).starts_with(prefix) }
+      if !ok { break }
+      if !(last_b is Some(lb) && bytes_match(b, lb, false)) { last_b = Some(b); distinct = distinct + 1 }
+      if rec[1] is sqlite_storage::SqlValue::Int(d) && rec[2] is sqlite_storage::SqlValue::Int(m) { raw.push((d, m)) }
+      cur = storage_result(cursor.next())?
+    }
+    if distinct <= 1 || raw.length() <= 1 { return Ok(raw) }
+    slices::sort_by(raw, fn(a, b) { if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { 0 } })
+    let merged : Array[(Int64, Int64)] = []
+    for e in raw {
+      if merged.length() > 0 && merged[merged.length() - 1].0 == e.0 {
+        let p = merged[merged.length() - 1]
+        merged[merged.length() - 1] = (p.0, p.1 | e.1)
+      } else { merged.push(e) }
+    }
+    Ok(merged)
+  }
+  fn read_doc(self : Self, rowid : Int64) -> Result[Option[Array[sqlite_sql::Value]], sqlite_sql::SqlError] {
+    self.catalog.read_shadow_doc_values(self.rows_table, rowid)
+  }
+  fn scan_all_rowids(self : Self) -> Result[Array[Int64], sqlite_sql::SqlError] {
+    let (_, rows_root) = self.catalog.get_table_entry(self.rows_table)?
+    let cursor = storage_result(sqlite_storage::TableCursor::open(self.catalog.pager(), rows_root))?
+    let ids : Array[Int64] = []
+    let mut cur = storage_result(cursor.first_projected([]))?
+    while cur is Some(row) { ids.push(row.rowid); cur = storage_result(cursor.next_projected([]))? }
+    Ok(ids)
+  }
+  fn stats(self : Self) -> Result[(Int, Int64, Bool), sqlite_sql::SqlError] {
+    let (_, idx_root) = self.catalog.get_table_entry(self.idx_table)?
+    let pager = self.catalog.pager()
+    let (docs, tokens, clean) = read_fts_stats(pager, idx_root, page_encoding(pager))?
+    Ok((docs.to_int(), tokens, clean))
+  }
+  fn ensure_clean_index(self : Self, build : (Array[sqlite_sql::Value]) -> Result[(Array[(String, Int64)], Int), sqlite_sql::SqlError]) -> Result[Unit, sqlite_sql::SqlError] {
+    let txn = self.catalog.ensure_txn()?
+    let (_, idx_root) = self.catalog.get_table_entry(self.idx_table)?
+    let enc = page_encoding(txn.view())
+    let (_, _, clean) = read_fts_stats(txn.view(), idx_root, enc)?
+    if clean { return Ok(()) }
+    let cursor = storage_result(sqlite_storage::IndexCursor::open(txn.view(), idx_root))?
+    let stale : Array[Array[sqlite_storage::SqlValue]] = []
+    let mut cur = storage_result(cursor.first())?
+    while cur is Some(rec) { stale.push(rec); cur = storage_result(cursor.next())? }
+    for rec in stale { let _ = storage_result(txn.delete_entry(idx_root, rec, fts_idx_terms(rec.length())))? }
+    let (rows_schema, rows_root) = self.catalog.get_table_entry(self.rows_table)?
+    let mut docs = 0L
+    let mut tokens = 0L
+    self.catalog.scan_rows(rows_schema, rows_root, fn(row) {
+      guard row.rowid is Some(id) else { return corrupt() }
+      let vals : Array[sqlite_sql::Value] = []
+      for i in 1..<row.values.length() { vals.push(row.values[i]) }
+      let (terms, doc_len) = build(vals)?
+      fts_idx_apply(txn, idx_root, enc, id, terms, true)?
+      docs = docs + 1L
+      tokens = tokens + doc_len.to_int64()
+      Ok(true)
+    })?
+    fts_idx_put(txn, idx_root, enc, "", 0L, docs)?
+    fts_idx_put(txn, idx_root, enc, "", 1L, tokens)?
+    fts_idx_put(txn, idx_root, enc, "", 2L, 1L)
+  }
+  fn insert_doc(self : Self, rowid : Int64, values : Array[sqlite_sql::Value], terms : Array[(String, Int64)], doc_len : Int) -> Result[Unit, sqlite_sql::SqlError] {
+    let txn = self.catalog.ensure_txn()?
+    if self.catalog.persist_virtual_rows_insert(txn, self.rows_table, rowid, values, false) is Err(error) {
+      return Err(if error is Constraint(_) { sqlite_sql::SqlError::Runtime("fts5: rowid already exists") } else { error })
+    }
+    let (_, idx_root) = self.catalog.get_table_entry(self.idx_table)?
+    let enc = page_encoding(txn.view())
+    fts_idx_apply(txn, idx_root, enc, rowid, terms, true)?
+    update_fts_stats(txn, idx_root, enc, 1L, doc_len.to_int64())
+  }
+  fn delete_doc(self : Self, rowid : Int64, old_terms : Array[(String, Int64)], old_doc_len : Int) -> Result[Unit, sqlite_sql::SqlError] {
+    let txn = self.catalog.ensure_txn()?
+    let (_, idx_root) = self.catalog.get_table_entry(self.idx_table)?
+    let enc = page_encoding(txn.view())
+    fts_idx_apply(txn, idx_root, enc, rowid, old_terms, false)?
+    update_fts_stats(txn, idx_root, enc, -1L, -old_doc_len.to_int64())?
+    self.catalog.persist_virtual_rows_delete(txn, self.rows_table, rowid)
+  }
+  fn replace_doc(
+    self : Self, old_id : Int64, new_id : Int64, values : Array[sqlite_sql::Value],
+    old_terms : Array[(String, Int64)], old_doc_len : Int, new_terms : Array[(String, Int64)], new_doc_len : Int,
+  ) -> Result[Unit, sqlite_sql::SqlError] {
+    let txn = self.catalog.ensure_txn()?
+    if old_id != new_id { self.catalog.persist_virtual_rows_delete(txn, self.rows_table, old_id)? }
+    self.catalog.persist_virtual_rows_insert(txn, self.rows_table, new_id, values, old_id == new_id)?
+    let (_, idx_root) = self.catalog.get_table_entry(self.idx_table)?
+    let enc = page_encoding(txn.view())
+    fts_idx_apply(txn, idx_root, enc, old_id, old_terms, false)?
+    fts_idx_apply(txn, idx_root, enc, new_id, new_terms, true)?
+    update_fts_stats(txn, idx_root, enc, 0L, (new_doc_len - old_doc_len).to_int64())
+  }
+}
+
+fn StorageCatalog::allocate_virtual_rows_table(self : StorageCatalog, start_id : Int64, is_fts : Bool) -> Result[String, sqlite_sql::SqlError] {
   let mut suffix = start_id
   while true {
     let candidate = "__pion_vtab_rows_" + suffix.to_string()
-    if self.find_object(candidate) is None &&
-    self.virtual_extension(candidate) is None &&
-    !has_virtual_definition(self.disk_virtual_tables, candidate) {
-      return Ok(candidate)
+    let mut free = self.is_name_free(candidate)
+    if free && is_fts {
+      let idx_name = fts_idx_table_prefix + suffix.to_string()
+      free = self.is_name_free(idx_name)
+      if free {
+        for t in fts_dirty_triggers(candidate, idx_name) {
+          if self.find_trigger(t.0) is Some(_) { free = false; break }
+        }
+      }
     }
-    if suffix == 9223372036854775807L {
-      return Err(sqlite_sql::SqlError::Runtime("database or disk is full"))
-    }
+    if free { return Ok(candidate) }
+    if suffix == 9223372036854775807L { return Err(sqlite_sql::SqlError::Runtime("database or disk is full")) }
     suffix = suffix + 1L
   }
   Err(sqlite_sql::SqlError::Runtime("database or disk is full"))
@@ -388,9 +683,32 @@ fn StorageCatalog::persist_virtual_create(
   let _ = self.ensure_txn()?
   self.ensure_virtual_meta_table()?
   let meta_id = self.next_rowid(virtual_meta_table)?
-  let rows_table = self.allocate_virtual_rows_table(meta_id)?
+  let rows_table = self.allocate_virtual_rows_table(meta_id, module_name == "fts5")?
   let data_cols = if is_rtree(module_name) { columns.length() - 1 } else { columns.length() }
   self.create_shadow_table(shadow_columns_ddl(rows_table, meta_id, name, data_cols))?
+  let shadow_tables : Array[String] = [rows_table]
+  let mut active_table = table
+  let mut format_ver = virtual_format_version
+  if module_name == "fts5" && fts_idx_table_name(rows_table) is Some(idx_table) {
+    self.create_shadow_table(fts_idx_ddl(idx_table, meta_id, name))?
+    let txn = self.ensure_txn()?
+    let (_, idx_root) = self.get_table_entry(idx_table)?
+    let enc = page_encoding(txn.view())
+    fts_idx_put(txn, idx_root, enc, "", 0L, 0L)?
+    fts_idx_put(txn, idx_root, enc, "", 1L, 0L)?
+    fts_idx_put(txn, idx_root, enc, "", 2L, 1L)?
+    for t in fts_dirty_triggers(rows_table, idx_table) {
+      guard sqlite_sql::parse_stmt(t.1)? is CreateTrigger(trig) else { return corrupt() }
+      self.add_object(Trigger(sqlite_sql::TriggerSchema::{
+        name: trig.name, table_name: rows_table, timing: trig.timing, event: trig.event,
+        when_clause: trig.when_clause, body: trig.body, sql: t.1,
+      }), 0U)?
+    }
+    let store = CatalogFtsShadowStore::{ catalog: self, rows_table, idx_table }
+    active_table = sqlite_ext::fts5_open_with_shadow(args, store as dyn sqlite_ext::FtsShadowStore)?
+    shadow_tables.push(idx_table)
+    format_ver = fts_shadow_format_version
+  }
   let stored_module = encode_persisted_module(module_name)
   let sql = virtual_create_sql(name, stored_module, args)
   let schema_rowid = self.add_virtual_schema_row(name, sql)?
@@ -401,7 +719,7 @@ fn StorageCatalog::persist_virtual_create(
       sqlite_sql::Value::Integer(meta_id),
       sqlite_sql::Value::Text(name),
       sqlite_sql::Value::Text(module_name),
-      sqlite_sql::Value::Integer(virtual_format_version),
+      sqlite_sql::Value::Integer(format_ver),
       sqlite_sql::Value::Text(rows_table),
       sqlite_sql::Value::Integer(data_cols.to_int64()),
       sqlite_sql::Value::Text(sql),
@@ -412,15 +730,18 @@ fn StorageCatalog::persist_virtual_create(
   }
   let key = sqlite_sql::ascii_lower_string(name)
   self.virtual_tables.set(key, VirtualInstance::{
-    module_name, schema, table, schema_rowid, meta_rowid: meta_id, schema_obj,
-    rows_table, shadow_tables: [rows_table], loaded: true,
+    module_name, schema, table: active_table, schema_rowid, meta_rowid: meta_id, schema_obj,
+    rows_table, shadow_tables, loaded: true,
   })
   self.virtual_undo.push(RemoveVirtual(key))
   Ok(())
 }
 
 fn StorageCatalog::ensure_virtual_loaded(self : StorageCatalog, instance : VirtualInstance) -> Result[Unit, sqlite_sql::SqlError] {
-  if instance.loaded { return Ok(()) }
+  if instance.loaded || is_fts_shadow(instance) {
+    instance.loaded = true
+    return Ok(())
+  }
   let (rows_schema, rows_root) = self.get_table_entry(instance.rows_table)?
   self.scan_rows(rows_schema, rows_root, fn(row) {
     guard row.rowid is Some(id) else { return corrupt() }
@@ -437,7 +758,7 @@ fn StorageCatalog::refresh_virtual_table_data(self : StorageCatalog) -> Result[U
   let keys = self.virtual_tables.keys()
   let mut loaded = false
   for key in keys {
-    if self.virtual_tables.get(key) is Some(instance) && instance.loaded {
+    if self.virtual_tables.get(key) is Some(instance) && instance.loaded && !is_fts_shadow(instance) {
       loaded = true
       break
     }
@@ -480,19 +801,32 @@ fn StorageCatalog::reload_virtual_tables(self : StorageCatalog, disk_vtabs : Arr
     }
     let key = sqlite_sql::ascii_lower_string(dv.schema.name)
     guard meta_rows.get(key) is Some(meta) &&
-    meta.format_version == virtual_format_version &&
+    (meta.format_version == virtual_format_version || (real_mod == "fts5" && meta.format_version == fts_shadow_format_version)) &&
     meta.vtab_name == dv.schema.name &&
     meta.module_name == real_mod &&
     meta.canonical_sql == ddl &&
     claimed_rows.get(sqlite_sql::ascii_lower_string(meta.rows_table)) is None &&
-    self.validate_backing_rows_table(meta.rows_table, meta.id, dv.schema.name, meta.col_count.to_int()) is Some(_) &&
+    self.validate_backing_rows_table(meta.rows_table, meta.id, dv.schema.name, meta.col_count.to_int(), meta.format_version == fts_shadow_format_version) is Some(_) &&
     !self.is_table_valued_extension(real_mod) &&
     self.extensions.find_module(real_mod) is Some(factory) else {
       disk_virtual_tables.push(dv.schema)
       continue
     }
-    let table = factory.connect(vargs)?
-    let columns = table.columns()
+    let shadow_tables : Array[String] = [meta.rows_table]
+    let mut active_table = factory.connect(vargs)?
+    let mut loaded = false
+    if meta.format_version == fts_shadow_format_version {
+      guard fts_idx_table_name(meta.rows_table) is Some(idx_table) &&
+      self.validate_fts_idx_table(idx_table, meta.id, dv.schema.name) is Some(_) else {
+        disk_virtual_tables.push(dv.schema)
+        continue
+      }
+      let store = CatalogFtsShadowStore::{ catalog: self, rows_table: meta.rows_table, idx_table }
+      active_table = sqlite_ext::fts5_open_with_shadow(vargs, store as dyn sqlite_ext::FtsShadowStore)?
+      shadow_tables.push(idx_table)
+      loaded = true
+    }
+    let columns = active_table.columns()
     let expected_data_cols = if is_rtree(real_mod) { columns.length() - 1 } else { columns.length() }
     if expected_data_cols != meta.col_count.to_int() {
       disk_virtual_tables.push(dv.schema)
@@ -502,8 +836,8 @@ fn StorageCatalog::reload_virtual_tables(self : StorageCatalog, disk_vtabs : Arr
     let schema = virtual_schema(dv.schema.name, real_mod, columns)?
     claimed_rows.set(sqlite_sql::ascii_lower_string(meta.rows_table), true)
     virtual_tables.set(key, VirtualInstance::{
-      module_name: real_mod, schema, table, schema_rowid: dv.id, meta_rowid: meta.id, schema_obj: dv.schema,
-      rows_table: meta.rows_table, shadow_tables: [meta.rows_table], loaded: false,
+      module_name: real_mod, schema, table: active_table, schema_rowid: dv.id, meta_rowid: meta.id, schema_obj: dv.schema,
+      rows_table: meta.rows_table, shadow_tables, loaded,
     })
   }
   self.virtual_tables = virtual_tables
@@ -536,20 +870,37 @@ fn StorageCatalog::drop_virtual(self : StorageCatalog, instance : VirtualInstanc
   } else {
     instance.schema.columns.length()
   }
+  let shadow = is_fts_shadow(instance)
+  let expected_ver = if shadow { fts_shadow_format_version } else { virtual_format_version }
   guard self.validate_meta_table() is Some((meta_entry, meta_schema)) &&
   self.read_rowid(meta_schema, meta_entry.root, instance.meta_rowid)? is Some(meta_row) &&
   meta_row.values.length() == 7 &&
   meta_row.values[1] is Text(vname) && vname == instance.schema.name &&
   meta_row.values[2] is Text(mname) && mname == instance.module_name &&
-  meta_row.values[3] is Integer(ver) && ver == virtual_format_version &&
+  meta_row.values[3] is Integer(ver) && ver == expected_ver &&
   meta_row.values[4] is Text(rtable) && rtable == instance.rows_table &&
   meta_row.values[5] is Integer(ccount) && ccount == expected_data_cols.to_int64() &&
-  self.validate_backing_rows_table(instance.rows_table, instance.meta_rowid, instance.schema.name, expected_data_cols) is Some((rows_entry, _)) else {
+  self.validate_backing_rows_table(instance.rows_table, instance.meta_rowid, instance.schema.name, expected_data_cols, shadow) is Some((rows_entry, _)) &&
+  (!shadow || self.validate_fts_idx_table(instance.shadow_tables[1], instance.meta_rowid, instance.schema.name) is Some(_)) else {
     return corrupt()
   }
   let _ = storage_result(txn.delete_row(1U, instance.schema_rowid))?
   let _ = storage_result(txn.delete_row(meta_entry.root, instance.meta_rowid))?
+  if shadow {
+    for t in fts_dirty_triggers(instance.rows_table, instance.shadow_tables[1]) {
+      match self.find_trigger(t.0) {
+        Some(trig_entry) => self.remove_object(trig_entry)?
+        None => return corrupt()
+      }
+    }
+  }
   self.remove_object(rows_entry)?
+  if shadow {
+    match self.find_object(instance.shadow_tables[1]) {
+      Some(fresh) => self.remove_object(fresh)?
+      None => return corrupt()
+    }
+  }
   let mut remaining = false
   if self.drop_virtual_fault == 1 {
     self.drop_virtual_fault = 0
@@ -602,6 +953,10 @@ fn StorageCatalog::persist_virtual_rows_delete(self : StorageCatalog, txn : sqli
 }
 
 fn StorageCatalog::insert_virtual(self : StorageCatalog, instance : VirtualInstance, id : Int64, values : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Row, sqlite_sql::SqlError] {
+  if is_fts_shadow(instance) {
+    instance.table.update(sqlite_ext::TableUpdate::Insert(id, values))?
+    return Ok(sqlite_sql::Row::{ rowid: Some(id), values })
+  }
   self.ensure_virtual_loaded(instance)?
   let txn = self.ensure_txn()?
   let data = virtual_values(instance, values)
@@ -615,6 +970,10 @@ fn StorageCatalog::insert_virtual(self : StorageCatalog, instance : VirtualInsta
 }
 
 fn StorageCatalog::update_virtual(self : StorageCatalog, instance : VirtualInstance, old : Int64, id : Int64, prior : Array[sqlite_sql::Value], values : Array[sqlite_sql::Value]) -> Result[sqlite_sql::Row, sqlite_sql::SqlError] {
+  if is_fts_shadow(instance) {
+    instance.table.update(sqlite_ext::TableUpdate::Replace(old, id, values))?
+    return Ok(sqlite_sql::Row::{ rowid: Some(id), values })
+  }
   self.ensure_virtual_loaded(instance)?
   let txn = self.ensure_txn()?
   let data = virtual_values(instance, values)
@@ -637,6 +996,9 @@ fn StorageCatalog::update_virtual(self : StorageCatalog, instance : VirtualInsta
 }
 
 fn StorageCatalog::delete_virtual(self : StorageCatalog, instance : VirtualInstance, id : Int64, prior : Array[sqlite_sql::Value]) -> Result[Unit, sqlite_sql::SqlError] {
+  if is_fts_shadow(instance) {
+    return instance.table.update(sqlite_ext::TableUpdate::Delete(id))
+  }
   self.ensure_virtual_loaded(instance)?
   let txn = self.ensure_txn()?
   let prev = virtual_values(instance, prior)
@@ -656,6 +1018,14 @@ fn virtual_row(instance : VirtualInstance, cursor : dyn sqlite_ext::VirtualTable
 }
 
 fn StorageCatalog::scan_virtual(self : StorageCatalog, instance : VirtualInstance, visit : (sqlite_sql::Row) -> Result[Bool, sqlite_sql::SqlError]) -> Result[Unit, sqlite_sql::SqlError] {
+  if is_fts_shadow(instance) {
+    let (rows_schema, rows_root) = self.get_table_entry(instance.rows_table)?
+    return self.scan_rows(rows_schema, rows_root, fn(row) {
+      let values : Array[sqlite_sql::Value] = []
+      for i in 1..<row.values.length() { values.push(row.values[i]) }
+      visit(sqlite_sql::Row::{ rowid: row.rowid, values })
+    })
+  }
   self.ensure_virtual_loaded(instance)?
   let cursor = filter_virtual(instance.table, [], [])?
   while !cursor.eof() {
@@ -666,6 +1036,12 @@ fn StorageCatalog::scan_virtual(self : StorageCatalog, instance : VirtualInstanc
 }
 
 fn StorageCatalog::read_virtual_row(self : StorageCatalog, instance : VirtualInstance, id : Int64) -> Result[Option[sqlite_sql::Row], sqlite_sql::SqlError] {
+  if is_fts_shadow(instance) {
+    return match self.read_shadow_doc_values(instance.rows_table, id)? {
+      Some(values) => Ok(Some(sqlite_sql::Row::{ rowid: Some(id), values }))
+      None => Ok(None)
+    }
+  }
   self.ensure_virtual_loaded(instance)?
   let constraints = [
     sqlite_ext::IndexConstraint::{ column: -1, op: sqlite_ext::ConstraintOp::Eq, usable: true },
@@ -686,6 +1062,9 @@ fn StorageCatalog::read_virtual_row(self : StorageCatalog, instance : VirtualIns
 }
 
 fn StorageCatalog::next_virtual_rowid(self : StorageCatalog, instance : VirtualInstance) -> Result[Int64, sqlite_sql::SqlError] {
+  if is_fts_shadow(instance) {
+    return self.next_rowid(instance.rows_table)
+  }
   self.ensure_virtual_loaded(instance)?
   let cursor = filter_virtual(instance.table, [], [])?
   let mut largest : Option[Int64] = None
