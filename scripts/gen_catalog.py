@@ -306,6 +306,8 @@ PACKAGE_META = {
                ["promql", "prometheus", "metrics", "query", "timeseries", "监控"]),
     "prompt": ("core-utils", "Sans-IO terminal prompts: grapheme line editor, input, password, confirm, fuzzy (multi-)select, non-TTY parse",
                ["prompt", "input", "select", "multiselect", "confirm", "password", "readline", "line-editor", "interactive", "dialoguer", "inquire", "huh", "交互提示"]),
+    "prop": ("core-utils", "Property testing, strict tape replay, pt1 tokens, same-cause shrinking, mutation gate, coverage and BFS",
+             ["prop", "property-testing", "quickcheck", "shrinking", "ddmin", "model-checking", "bfs", "mutation", "coverage", "性质测试"]),
     "protobuf": ("data-formats", "Protocol Buffers wire codec, .proto schema parser and dynamic messages with JSON mapping",
                  ["protobuf", "proto", "grpc", "varint", "schema", "serialization", "序列化"]),
     "netstack": ("web-net", "Sans-IO IPv4/IPv6 TCP and UDP stack for transparent capture and virtual endpoints",
