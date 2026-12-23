@@ -1,0 +1,367 @@
+///| Cached validation and static expression pre-binding for single-table prepared DML statements
+///| (`INSERT`, `UPDATE`, `DELETE`). Callers own schema/TEMP/extension version invalidation and
+///| rebuild the plan whenever main objects, temp schema, or extension registrations change.
+
+pub struct PreparedInsertPlan {
+  schema : TableSchema
+  alias : String
+  target_col_idxs : Array[Int]
+  supplied : Array[Bool]
+  table_triggers : Array[TriggerSchema]
+  has_insert_trigger : Bool
+  has_before_ins : Bool
+  has_after_ins : Bool
+  ret_cols : Array[String]
+  bound_ret : Option[BoundReturning]
+}
+
+pub struct PreparedUpdatePlan {
+  schema : TableSchema
+  alias : String
+  target_cols : Array[BoundCol]
+  source_aliases : Array[(String, String)]
+  bound_where : Option[Expr]
+  bound_assignments : Array[(Array[String], Expr)]
+  live_masks : Array[Array[Bool]]
+  target_slots : Array[Array[BoundUpdateTarget]]
+  upd_col_names : Array[String]
+  ret_cols : Array[String]
+  bound_ret : Option[BoundReturning]
+}
+
+pub struct PreparedDeletePlan {
+  schema : TableSchema
+  alias : String
+  bcols : Array[BoundCol]
+  table_aliases : Array[(String, String)]
+  bound_where : Option[Expr]
+  ret_cols : Array[String]
+  bound_ret : Option[BoundReturning]
+}
+
+pub enum PreparedDmlPlan {
+  DmlInsert(PreparedInsertPlan)
+  DmlUpdate(PreparedUpdatePlan)
+  DmlDelete(PreparedDeletePlan)
+}
+
+fn opt_expr_has_subquery(e : Option[Expr]) -> Bool {
+  match e { Some(x) => expr_has_subquery(x); None => false }
+}
+
+fn opt_expr_has_match(e : Option[Expr]) -> Bool {
+  match e { Some(x) => where_needs_match_prep(x); None => false }
+}
+
+fn order_by_has_subquery(items : Array[OrderByItem]) -> Bool {
+  for ob in items { if expr_has_subquery(ob.expr) { return true } }
+  false
+}
+
+fn returning_has_subquery(items : Array[SelectItem]) -> Bool {
+  for item in items {
+    if item is Expr(e, _, _) && expr_has_subquery(e) { return true }
+  }
+  false
+}
+
+fn prepare_insert_plan[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  ins : InsertStmt,
+  ext : CatalogExtHooks,
+) -> Result[Option[PreparedDmlPlan], SqlError] {
+  if ins.with_clause is Some(_) || ins.on_conflict.length() > 0 { return Ok(None) }
+  if catalog.get_view(ins.table_name) is Some(_) { return Ok(None) }
+  guard catalog.get_table(ins.table_name) is Some(schema) else {
+    return Err(Bind("no such table: " + ins.table_name))
+  }
+  if returning_has_subquery(ins.returning) { return Ok(None) }
+  match ins.source {
+    SelectSource(_) => return Ok(None)
+    DefaultValues => if ins.columns is Some(_) {
+      return Err(Syntax("DEFAULT VALUES cannot be used with column list", 0))
+    }
+    Values(vrows) => {
+      for vr in vrows {
+        for e in vr { if expr_has_subquery(e) { return Ok(None) } }
+      }
+    }
+  }
+  let alias = match ins.table_alias { Some(a) => a; None => schema.name }
+  let target_col_idxs = bind_insert_columns(schema, ins.columns)?
+  let base_eval_ctx = EvalCtx::empty().with_ext(ext)
+  if ins.source is Values(vrows) {
+    bind_insert_values(catalog, vrows, base_eval_ctx)?
+    for vr in vrows { check_insert_width(vr.length(), target_col_idxs.length())? }
+  }
+  let mut ret_cols : Array[String] = []
+  let mut bound_ret : Option[BoundReturning] = None
+  if ins.returning.length() > 0 {
+    let bcols = table_bound_cols(schema, alias)
+    let flags = [(alias, !schema.without_rowid)]
+    let (names, rexprs, _) = expand_select_list(ins.returning, bcols)?
+    for re in rexprs { validate_expr_ctx(catalog, re, bcols, flags, [], [], [], [], ext)? }
+    ret_cols = names
+    bound_ret = Some(BoundReturning::{ cols: bcols, exprs: bind_expr_list(rexprs, bcols), has_rid: !schema.without_rowid, alias })
+  }
+  let supplied : Array[Bool] = []
+  for _ in schema.columns { supplied.push(false) }
+  if !(ins.source is DefaultValues) {
+    for slot in target_col_idxs { if slot >= 0 { supplied[slot] = true } }
+  }
+  let table_triggers = catalog.list_triggers(schema.name)
+  let mut has_insert_trigger = false
+  let mut has_before_ins = false
+  let mut has_after_ins = false
+  for tr in table_triggers {
+    if tr.event is TrigInsert {
+      has_insert_trigger = true
+      match tr.timing { Before => has_before_ins = true; After => has_after_ins = true; InsteadOf => () }
+    }
+  }
+  Ok(Some(DmlInsert(PreparedInsertPlan::{
+    schema, alias, target_col_idxs, supplied, table_triggers,
+    has_insert_trigger, has_before_ins, has_after_ins, ret_cols, bound_ret,
+  })))
+}
+
+fn prepare_update_plan[C : ReadCatalog](
+  catalog : C,
+  upd : UpdateStmt,
+  ext : CatalogExtHooks,
+) -> Result[Option[PreparedDmlPlan], SqlError] {
+  if upd.with_clause is Some(_) || upd.from is Some(_) { return Ok(None) }
+  if catalog.get_view(upd.table_name) is Some(_) { return Ok(None) }
+  guard catalog.get_table(upd.table_name) is Some(schema) else {
+    return Err(Bind("no such table: " + upd.table_name))
+  }
+  if upd.returning.length() > 0 && ext_is_vtab(ext, schema.name) {
+    return Err(Runtime("UPDATE RETURNING is not available on virtual tables"))
+  }
+  if opt_expr_has_subquery(upd.where_clause) || opt_expr_has_match(upd.where_clause) ||
+  returning_has_subquery(upd.returning) || order_by_has_subquery(upd.order_by) ||
+  opt_expr_has_subquery(upd.limit) || opt_expr_has_subquery(upd.offset) {
+    return Ok(None)
+  }
+  for asgn in upd.assignments {
+    if expr_has_subquery(asgn.1) { return Ok(None) }
+  }
+  let alias = match upd.table_alias { Some(a) => a; None => schema.name }
+  let target_cols = table_bound_cols(schema, alias)
+  let target_flags = [(alias, !schema.without_rowid)]
+  let (eval_cols, eval_flags, source_aliases) =
+  bind_update_scope(catalog, schema, alias, upd, target_cols, target_flags, [], ext)?
+  if upd.where_clause is Some(w) {
+    validate_expr_ctx(catalog, w, eval_cols, eval_flags, [], [], [], [], ext, source_aliases)?
+  }
+  let mut ret_cols : Array[String] = []
+  let mut bound_ret : Option[BoundReturning] = None
+  if upd.returning.length() > 0 {
+    let (names, rexprs, _) = expand_select_list(upd.returning, target_cols)?
+    for re in rexprs { validate_expr_ctx(catalog, re, target_cols, target_flags, [], [], [], [], ext)? }
+    ret_cols = names
+    bound_ret = Some(BoundReturning::{ cols: target_cols, exprs: bind_expr_list(rexprs, target_cols), has_rid: !schema.without_rowid, alias })
+  }
+  let bound_where = bind_opt_expr(upd.where_clause, eval_cols)
+  let bound_assignments : Array[(Array[String], Expr)] = []
+  for asgn in upd.assignments {
+    bound_assignments.push((asgn.0, prebind_expr_slots(asgn.1, eval_cols)))
+  }
+  let live_masks = compute_live_assignment_mask(schema, bound_assignments)
+  let (target_slots, upd_col_names) = bind_update_targets(schema, bound_assignments)
+  Ok(Some(DmlUpdate(PreparedUpdatePlan::{
+    schema, alias, target_cols: eval_cols, source_aliases, bound_where,
+    bound_assignments, live_masks, target_slots, upd_col_names, ret_cols, bound_ret,
+  })))
+}
+
+fn prepare_delete_plan[C : ReadCatalog](
+  catalog : C,
+  del : DeleteStmt,
+  ext : CatalogExtHooks,
+) -> Result[Option[PreparedDmlPlan], SqlError] {
+  if del.with_clause is Some(_) { return Ok(None) }
+  if catalog.get_view(del.table_name) is Some(_) { return Ok(None) }
+  guard catalog.get_table(del.table_name) is Some(schema) else {
+    return Err(Bind("no such table: " + del.table_name))
+  }
+  if del.returning.length() > 0 && ext_is_vtab(ext, schema.name) {
+    return Err(Runtime("DELETE RETURNING is not available on virtual tables"))
+  }
+  if opt_expr_has_subquery(del.where_clause) || opt_expr_has_match(del.where_clause) ||
+  returning_has_subquery(del.returning) || order_by_has_subquery(del.order_by) ||
+  opt_expr_has_subquery(del.limit) || opt_expr_has_subquery(del.offset) {
+    return Ok(None)
+  }
+  let alias = match del.table_alias { Some(a) => a; None => schema.name }
+  let bcols = table_bound_cols(schema, alias)
+  let flags = [(alias, !schema.without_rowid)]
+  let table_aliases = [(alias, schema.name)]
+  if del.where_clause is Some(w) {
+    validate_expr_ctx(catalog, w, bcols, flags, [], [], [], [], ext, table_aliases)?
+  }
+  let mut ret_cols : Array[String] = []
+  let mut bound_ret : Option[BoundReturning] = None
+  if del.returning.length() > 0 {
+    let (names, rexprs, _) = expand_select_list(del.returning, bcols)?
+    for re in rexprs { validate_expr_ctx(catalog, re, bcols, flags, [], [], [], [], ext, table_aliases)? }
+    ret_cols = names
+    bound_ret = Some(BoundReturning::{ cols: bcols, exprs: bind_expr_list(rexprs, bcols), has_rid: !schema.without_rowid, alias })
+  }
+  let bound_where = bind_opt_expr(del.where_clause, bcols)
+  Ok(Some(DmlDelete(PreparedDeletePlan::{
+    schema, alias, bcols, table_aliases, bound_where, ret_cols, bound_ret,
+  })))
+}
+
+///| Validates and pre-binds a single-table DML statement (`INSERT`/`UPDATE`/`DELETE`)
+///| into a reusable plan valid until schema, TEMP, or extension registrations change.
+pub fn prepare_dml_plan[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  stmt : Stmt,
+  ext : CatalogExtHooks,
+) -> Result[Option[PreparedDmlPlan], SqlError] {
+  match stmt {
+    Insert(ins) => prepare_insert_plan(catalog, ins, ext)
+    Update(upd) => prepare_update_plan(catalog, upd, ext)
+    Delete(del) => prepare_delete_plan(catalog, del, ext)
+    _ => Ok(None)
+  }
+}
+
+fn finish_prepared_dml[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  sp : Int,
+  res : Result[Int64, SqlError],
+  ret_cols : Array[String],
+  ret_rows : Array[Array[Value]],
+  stmt_changes : Int64,
+  ctx : ExecCtx,
+) -> Result[ExecResult, SqlError] {
+  match res {
+    Ok(last_rid) => {
+      if ctx.trigger_depth == 0 && catalog.get_foreign_keys() && catalog.get_stmt_fk_count() != 0L {
+        return finish_dml_failure(catalog, sp, Abort, Constraint("FOREIGN KEY constraint failed"), stmt_changes, ctx)
+      }
+      commit_stmt_sp_or_rollback(catalog, sp)?
+      if ctx.trigger_depth == 0 {
+        catalog.set_stmt_fk_count(0L)
+        catalog.set_changes(stmt_changes)
+      }
+      catalog.add_total_changes(stmt_changes)
+      Ok(ExecResult::{ columns: ret_cols, rows: ret_rows, changes: stmt_changes, last_insert_rowid: last_rid })
+    }
+    Err(error) if dml_conflict(error) is Some((ract, cause)) =>
+    finish_dml_failure(catalog, sp, map_raise_to_conflict(ract), cause, stmt_changes, ctx)
+    Err(e) => finish_dml_failure(catalog, sp, Abort, e, stmt_changes, ctx)
+  }
+}
+
+///| Executes a prepared single-table DML statement using its cached `PreparedDmlPlan`.
+pub fn execute_dml_with_plan[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  stmt : Stmt,
+  params : QueryParams,
+  ext : CatalogExtHooks,
+  plan : PreparedDmlPlan,
+  constraint_cache : Option[ConstraintCache] = None,
+) -> Result[ExecResult, SqlError] {
+  tick_vm_step(ext)?
+  let ccache = match constraint_cache { Some(_) => constraint_cache; None => Some(ConstraintCache::new()) }
+  let ctx = ExecCtx::root_with_ext(ext, ccache)
+  match (stmt, plan) {
+    (Insert(ins), DmlInsert(p)) => {
+      let eff_or = ins.or_action
+      let is_multi_write = (match ins.source { Values(vrows) => vrows.length() > 1; _ => false }) ||
+      ins.returning.length() > 0 || (match eff_or { Some(Replace) => true; _ => false }) || p.has_insert_trigger
+      fk_validate_parent_insert_schema(catalog, p.schema, is_multi_write)?
+      let eval_ctx = EvalCtx::empty().with_ext(ext)
+      let input_rows : Array[Array[Value]] = []
+      match ins.source {
+        DefaultValues => input_rows.push([])
+        Values(vrows) => {
+          for vr in vrows {
+            let vals : Array[Value] = []
+            for e in vr { vals.push(eval_expr_ctx(catalog, e, [], EvalRow::empty(), None, params, eval_ctx)?) }
+            input_rows.push(vals)
+          }
+        }
+        SelectSource(_) => return execute_stmt_internal(catalog, stmt, params, ctx)
+      }
+      catalog.set_stmt_fk_count(0L)
+      let sp = catalog.begin_stmt_savepoint()?
+      let stmt_changes_box : Array[Int64] = [0L]
+      let ret_rows : Array[Array[Value]] = []
+      let run_res = exec_insert_rows(
+        catalog, p.schema, p.alias, p.target_col_idxs, input_rows, ins, [], eff_or,
+        params, ctx, eval_ctx, eval_ctx, stmt_changes_box, ret_rows, prepared_insert=Some(p),
+      )
+      finish_prepared_dml(catalog, sp, run_res, p.ret_cols, ret_rows, stmt_changes_box[0], ctx)
+    }
+    (Update(upd), DmlUpdate(p)) => {
+      let upd_eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(p.source_aliases)
+      let (target_rows, where_already_filtered) =
+      dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, upd.where_clause, p.target_cols, params, upd_eval_ctx)?
+      let matched : Array[(Row, EvalRow)] = []
+      let has_rid = !p.schema.without_rowid
+      for r in target_rows {
+        let erow = EvalRow::{ values: r.values, table_rowids: [(p.alias, has_rid, r.rowid)] }
+        let keep = if where_already_filtered { true } else {
+          match p.bound_where {
+            Some(w) => eval_predicate(catalog, w, p.target_cols, erow, None, params, upd_eval_ctx)?
+            None => true
+          }
+        }
+        if keep { matched.push((r, erow)) }
+      }
+      let final_targets = if upd.order_by.length() > 0 || upd.limit is Some(_) || upd.offset is Some(_) {
+        apply_dml_order_limit(catalog, matched, p.target_cols, upd.order_by, upd.limit, upd.offset, params, upd_eval_ctx)?
+      } else { matched }
+      catalog.set_stmt_fk_count(0L)
+      let sp = catalog.begin_stmt_savepoint()?
+      let stmt_changes_box : Array[Int64] = [0L]
+      let ret_rows : Array[Array[Value]] = []
+      let run_res = match exec_update_rows(
+        catalog, p.schema, p.alias, p.target_cols, final_targets, upd, upd.or_action,
+        params, ctx, upd_eval_ctx, stmt_changes_box, ret_rows, prepared_update=Some(p),
+      ) {
+        Ok(_) => Ok(catalog.get_last_insert_rowid())
+        Err(e) => Err(e)
+      }
+      finish_prepared_dml(catalog, sp, run_res, p.ret_cols, ret_rows, stmt_changes_box[0], ctx)
+    }
+    (Delete(del), DmlDelete(p)) => {
+      let del_eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(p.table_aliases)
+      let (all_rows, where_already_filtered) =
+      dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, del.where_clause, p.bcols, params, del_eval_ctx)?
+      let matched : Array[(Row, EvalRow)] = []
+      let has_rid = !p.schema.without_rowid
+      for r in all_rows {
+        let erow = EvalRow::{ values: r.values, table_rowids: [(p.alias, has_rid, r.rowid)] }
+        let keep = if where_already_filtered { true } else {
+          match p.bound_where {
+            Some(w) => eval_predicate(catalog, w, p.bcols, erow, None, params, del_eval_ctx)?
+            None => true
+          }
+        }
+        if keep { matched.push((r, erow)) }
+      }
+      let final_targets = if del.order_by.length() > 0 || del.limit is Some(_) || del.offset is Some(_) {
+        apply_dml_order_limit(catalog, matched, p.bcols, del.order_by, del.limit, del.offset, params, del_eval_ctx)?
+      } else { matched }
+      catalog.set_stmt_fk_count(0L)
+      let sp = catalog.begin_stmt_savepoint()?
+      let stmt_changes_box : Array[Int64] = [0L]
+      let ret_rows : Array[Array[Value]] = []
+      let run_res = match exec_delete_rows(
+        catalog, p.schema, p.alias, final_targets, del, params, ctx, del_eval_ctx,
+        stmt_changes_box, ret_rows, prepared_ret=p.bound_ret,
+      ) {
+        Ok(_) => Ok(catalog.get_last_insert_rowid())
+        Err(e) => Err(e)
+      }
+      finish_prepared_dml(catalog, sp, run_res, p.ret_cols, ret_rows, stmt_changes_box[0], ctx)
+    }
+    _ => execute_stmt_internal(catalog, stmt, params, ctx)
+  }
+}

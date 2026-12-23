@@ -1,0 +1,308 @@
+///| Regression tests for prepared SELECT WHERE prebinding and versioned DML prebinding:
+///| - PreparedSelectCore bound_where with secondary index + residual WHERE,
+///|   JOIN/USING/aliases/rowid/CTE/view/ambiguous-column preservation.
+///| - Versioned single-table DML (INSERT/UPDATE/DELETE) validation & prebinding cache
+///|   and exact invalidation across ALTER TABLE, DROP+CREATE reordered columns,
+///|   TEMP table shadowing, CREATE TRIGGER (main & TEMP), CREATE INDEX, and ROLLBACK.
+
+test "prepared SELECT bound_where: secondary index + residual WHERE + ORDER BY DESC LIMIT" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(
+    #|  id INT PRIMARY KEY,
+    #|  grp TEXT NOT NULL,
+    #|  archived INT NOT NULL,
+    #|  score INT NOT NULL,
+    #|  ord INT NOT NULL,
+    #|  a TEXT,
+    #|  b INT,
+    #|  c TEXT
+    #|);
+    #|CREATE INDEX idx_items_grp_ord ON items(grp, ord DESC);
+  ))
+  let ins = must_db(db.prepare("INSERT INTO items(id, grp, archived, score, ord, a, b, c) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"))
+  for i in 1..<61 {
+    let g = if i % 2 == 0 { "g1" } else { "g2" }
+    let arch = if i % 5 == 0 { 1L } else { 0L }
+    must_db(ins.bind_int64(1, i.to_int64()))
+    must_db(ins.bind_text(2, g))
+    must_db(ins.bind_int64(3, arch))
+    must_db(ins.bind_int64(4, (i * 10).to_int64()))
+    must_db(ins.bind_int64(5, (i * 3).to_int64()))
+    must_db(ins.bind_text(6, "a" + i.to_string()))
+    must_db(ins.bind_int64(7, i.to_int64()))
+    must_db(ins.bind_text(8, "c" + i.to_string()))
+    guard must_db(ins.step()) is Done else { panic("insert step") }
+    must_db(ins.reset())
+  }
+  must_db(ins.finalize())
+
+  let sel = must_db(db.prepare(
+    "SELECT a, b, c FROM items WHERE grp = ?1 AND archived = 0 AND score > ?2 ORDER BY ord DESC LIMIT 20",
+  ))
+  must_db(sel.bind_text(1, "g1"))
+  must_db(sel.bind_int64(2, 480L))
+  let r1 = rows_to_csv(collect_stmt_rows(sel))
+  // Even i in 49..60 not divisible by 5: 58, 56, 54, 52 (60 and 50 are archived=1).
+  guard r1 == "a58,58,c58;a56,56,c56;a54,54,c54;a52,52,c52" else {
+    panic("unexpected residual WHERE result 1: " + r1)
+  }
+
+  must_db(sel.bind_text(1, "g2"))
+  must_db(sel.bind_int64(2, 500L))
+  let r2 = rows_to_csv(collect_stmt_rows(sel))
+  // Odd i in 51..59 not divisible by 5: 59, 57, 53, 51 (55 is archived=1).
+  guard r2 == "a59,59,c59;a57,57,c57;a53,53,c53;a51,51,c51" else {
+    panic("unexpected residual WHERE result 2: " + r2)
+  }
+
+  // Rowid / _rowid_ / oid + alias + CTE + ambiguous column checks
+  let s_rid = must_db(db.prepare("SELECT rowid, _rowid_, oid, a AS label FROM items WHERE _rowid_ = ?1 AND label = ?2"))
+  must_db(s_rid.bind_int64(1, 4L))
+  must_db(s_rid.bind_text(2, "a4"))
+  guard rows_to_csv(collect_stmt_rows(s_rid)) == "4,4,4,a4" else { panic("rowid/alias bound_where mismatch") }
+
+  must_db(db.exec("CREATE TABLE other(id INT, grp TEXT); INSERT INTO other VALUES (1, 'g1')"))
+  guard db.prepare("SELECT items.a FROM items JOIN other ON items.id = other.id WHERE grp = 'g1'") is Err(_) else {
+    panic("expected ambiguous column error")
+  }
+
+  must_db(s_rid.finalize())
+  must_db(sel.finalize())
+  must_db(db.close())
+}
+
+test "prepared DML cache: UPDATE with WHERE, batch DELETE with IN, INSERT OR IGNORE/REPLACE" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE items(
+    #|  id INT PRIMARY KEY,
+    #|  grp TEXT NOT NULL,
+    #|  archived INT NOT NULL,
+    #|  body TEXT,
+    #|  ts INT,
+    #|  flag INT
+    #|);
+    #|CREATE INDEX idx_items_grp ON items(grp, id);
+    #|INSERT INTO items VALUES
+    #|  (1, 'g1', 0, 'old1', 10, 0),
+    #|  (2, 'g1', 1, 'arch', 10, 0),
+    #|  (3, 'g2', 0, 'old3', 10, 0);
+    #|CREATE TABLE marks(
+    #|  grp TEXT NOT NULL,
+    #|  kind TEXT NOT NULL,
+    #|  k INT NOT NULL,
+    #|  PRIMARY KEY(grp, kind, k)
+    #|);
+    #|INSERT INTO marks VALUES
+    #|  ('g1', 'star', 1), ('g1', 'star', 2), ('g1', 'star', 3),
+    #|  ('g1', 'star', 4), ('g1', 'star', 5), ('g1', 'pin', 2);
+    #|CREATE TABLE edges(
+    #|  grp TEXT NOT NULL,
+    #|  src INT NOT NULL,
+    #|  dst INT NOT NULL,
+    #|  UNIQUE(grp, src, dst)
+    #|);
+  ))
+
+  // 1. Repeated prepared UPDATE with conditional WHERE
+  let upd = must_db(db.prepare(
+    "UPDATE items SET body = ?1, ts = ?2, flag = ?3 WHERE grp = ?4 AND archived = 0 AND id = ?5",
+  ))
+  must_db(upd.bind_text(1, "new1"))
+  must_db(upd.bind_int64(2, 100L))
+  must_db(upd.bind_int64(3, 1L))
+  must_db(upd.bind_text(4, "g1"))
+  must_db(upd.bind_int64(5, 1L))
+  guard must_db(upd.step()) is Done else { panic("upd 1") }
+  must_db(upd.reset())
+
+  // Archived row must not be updated
+  must_db(upd.bind_text(1, "bad"))
+  must_db(upd.bind_int64(2, 200L))
+  must_db(upd.bind_int64(3, 9L))
+  must_db(upd.bind_text(4, "g1"))
+  must_db(upd.bind_int64(5, 2L))
+  guard must_db(upd.step()) is Done else { panic("upd 2") }
+  must_db(upd.reset())
+
+  // Second live row in g2
+  must_db(upd.bind_text(1, "new3"))
+  must_db(upd.bind_int64(2, 300L))
+  must_db(upd.bind_int64(3, 2L))
+  must_db(upd.bind_text(4, "g2"))
+  must_db(upd.bind_int64(5, 3L))
+  guard must_db(upd.step()) is Done else { panic("upd 3") }
+  must_db(upd.reset())
+
+  let chk = must_db(db.prepare("SELECT id, body, ts, flag FROM items ORDER BY id"))
+  guard rows_to_csv(collect_stmt_rows(chk)) == "1,new1,100,1;2,arch,10,0;3,new3,300,2" else {
+    panic("prepared UPDATE state mismatch")
+  }
+  must_db(chk.finalize())
+
+  // 2. Repeated batch DELETE with IN (?3, ?4, ?5, ?6)
+  let del = must_db(db.prepare(
+    "DELETE FROM marks WHERE grp = ?1 AND kind = ?2 AND k IN (?3, ?4, ?5, ?6)",
+  ))
+  must_db(del.bind_text(1, "g1"))
+  must_db(del.bind_text(2, "star"))
+  must_db(del.bind_int64(3, 1L))
+  must_db(del.bind_int64(4, 2L))
+  must_db(del.bind_int64(5, 4L))
+  must_db(del.bind_int64(6, 99L))
+  guard must_db(del.step()) is Done else { panic("del 1") }
+  must_db(del.reset())
+
+  must_db(del.bind_text(1, "g1"))
+  must_db(del.bind_text(2, "star"))
+  must_db(del.bind_int64(3, 3L))
+  must_db(del.bind_int64(4, 3L))
+  must_db(del.bind_int64(5, 100L))
+  must_db(del.bind_int64(6, 101L))
+  guard must_db(del.step()) is Done else { panic("del 2") }
+  must_db(del.reset())
+
+  let chk_m = must_db(db.prepare("SELECT kind, k FROM marks ORDER BY kind, k"))
+  guard rows_to_csv(collect_stmt_rows(chk_m)) == "pin,2;star,5" else {
+    panic("prepared DELETE IN mismatch")
+  }
+  must_db(chk_m.finalize())
+
+  // 3. Repeated INSERT OR IGNORE and INSERT OR REPLACE
+  let ins_ign = must_db(db.prepare("INSERT OR IGNORE INTO edges (grp, src, dst) VALUES (?1, ?2, ?3)"))
+  for pair in [(1L, 2L), (1L, 2L), (2L, 3L), (1L, 2L)] {
+    must_db(ins_ign.bind_text(1, "g1"))
+    must_db(ins_ign.bind_int64(2, pair.0))
+    must_db(ins_ign.bind_int64(3, pair.1))
+    guard must_db(ins_ign.step()) is Done else { panic("ins_ign") }
+    must_db(ins_ign.reset())
+  }
+  guard query_int(db, "SELECT count(*) FROM edges") == 2L else { panic("INSERT OR IGNORE count mismatch") }
+
+  let ins_rep = must_db(db.prepare("INSERT OR REPLACE INTO items (id, grp, archived, body, ts, flag) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"))
+  must_db(ins_rep.bind_int64(1, 1L))
+  must_db(ins_rep.bind_text(2, "g1"))
+  must_db(ins_rep.bind_int64(3, 0L))
+  must_db(ins_rep.bind_text(4, "rep1"))
+  must_db(ins_rep.bind_int64(5, 999L))
+  must_db(ins_rep.bind_int64(6, 7L))
+  guard must_db(ins_rep.step()) is Done else { panic("ins_rep") }
+  must_db(ins_rep.reset())
+  guard query_int(db, "SELECT ts FROM items WHERE id = 1") == 999L else { panic("INSERT OR REPLACE mismatch") }
+
+  must_db(ins_rep.finalize())
+  must_db(ins_ign.finalize())
+  must_db(del.finalize())
+  must_db(upd.finalize())
+  must_db(db.close())
+}
+
+test "prepared DML cache invalidates on ALTER TABLE, DROP+CREATE reorder, TEMP shadow, CREATE TRIGGER, CREATE INDEX, and ROLLBACK" {
+  let db = must_db(Db::open_in_memory())
+  must_db(db.exec_all(
+    #|CREATE TABLE t(id INT PRIMARY KEY, a INT, b TEXT);
+    #|CREATE TABLE audit(msg TEXT);
+    #|INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y');
+  ))
+
+  let s_ins = must_db(db.prepare("INSERT INTO t (id, a, b) VALUES (?1, ?2, ?3) RETURNING id, a, b"))
+  let s_upd = must_db(db.prepare("UPDATE t SET a = a + ?1, b = ?2 WHERE id = ?3 RETURNING id, a, b"))
+  let s_del = must_db(db.prepare("DELETE FROM t WHERE id = ?1 RETURNING id, b"))
+
+  // Warm up cached DML plans
+  must_db(s_ins.bind_int64(1, 3L))
+  must_db(s_ins.bind_int64(2, 30L))
+  must_db(s_ins.bind_text(3, "z"))
+  guard rows_to_csv(collect_stmt_rows(s_ins)) == "3,30,z" else { panic("initial insert returning") }
+
+  must_db(s_upd.bind_int64(1, 5L))
+  must_db(s_upd.bind_text(2, "x2"))
+  must_db(s_upd.bind_int64(3, 1L))
+  guard rows_to_csv(collect_stmt_rows(s_upd)) == "1,15,x2" else { panic("initial update returning") }
+
+  // 1. CREATE TRIGGER (main + TEMP) must fire on already-prepared DML statements
+  must_db(db.exec("CREATE TRIGGER tr_ins AFTER INSERT ON t BEGIN INSERT INTO audit VALUES ('ins:' || NEW.id); END"))
+  must_db(db.exec("CREATE TEMP TRIGGER tr_upd AFTER UPDATE ON main.t BEGIN INSERT INTO main.audit VALUES ('upd:' || NEW.id); END"))
+  must_db(s_ins.bind_int64(1, 4L))
+  must_db(s_ins.bind_int64(2, 40L))
+  must_db(s_ins.bind_text(3, "w"))
+  guard rows_to_csv(collect_stmt_rows(s_ins)) == "4,40,w" else { panic("insert after trigger") }
+
+  must_db(s_upd.bind_int64(1, 1L))
+  must_db(s_upd.bind_text(2, "y2"))
+  must_db(s_upd.bind_int64(3, 2L))
+  guard rows_to_csv(collect_stmt_rows(s_upd)) == "2,21,y2" else { panic("update after temp trigger") }
+  guard query_int(db, "SELECT count(*) FROM audit") == 2L else { panic("triggers did not fire on cached DML") }
+
+  // 2. CREATE UNIQUE INDEX must be enforced on already-prepared INSERT
+  must_db(db.exec("CREATE UNIQUE INDEX idx_t_b ON t(b)"))
+  must_db(s_ins.bind_int64(1, 5L))
+  must_db(s_ins.bind_int64(2, 50L))
+  must_db(s_ins.bind_text(3, "w"))
+  guard s_ins.step() is Err(_) else { panic("expected UNIQUE index violation after CREATE INDEX") }
+  let _ = s_ins.reset()
+
+  // 3. ALTER TABLE ADD COLUMN
+  must_db(db.exec("ALTER TABLE t ADD COLUMN c INT DEFAULT 7"))
+  must_db(s_ins.bind_int64(1, 5L))
+  must_db(s_ins.bind_int64(2, 50L))
+  must_db(s_ins.bind_text(3, "v"))
+  guard rows_to_csv(collect_stmt_rows(s_ins)) == "5,50,v" else { panic("insert after ALTER") }
+  guard query_int(db, "SELECT c FROM t WHERE id = 5") == 7L else { panic("default col after ALTER") }
+
+  // 4. DROP + CREATE TABLE with reordered columns
+  must_db(db.exec("DROP TABLE t"))
+  must_db(s_upd.bind_int64(1, 1L))
+  must_db(s_upd.bind_text(2, "err"))
+  must_db(s_upd.bind_int64(3, 1L))
+  guard s_upd.step() is Err(_) else { panic("expected error after DROP TABLE") }
+  let _ = s_upd.reset()
+
+  must_db(db.exec("CREATE TABLE t(b TEXT, extra INT DEFAULT 0, id INT PRIMARY KEY, a INT)"))
+  must_db(s_ins.bind_int64(1, 10L))
+  must_db(s_ins.bind_int64(2, 100L))
+  must_db(s_ins.bind_text(3, "reordered"))
+  guard rows_to_csv(collect_stmt_rows(s_ins)) == "10,100,reordered" else { panic("insert after reordered CREATE") }
+
+  must_db(s_upd.bind_int64(1, 23L))
+  must_db(s_upd.bind_text(2, "reordered2"))
+  must_db(s_upd.bind_int64(3, 10L))
+  guard rows_to_csv(collect_stmt_rows(s_upd)) == "10,123,reordered2" else { panic("update after reordered CREATE") }
+
+  // 5. TEMP TABLE shadowing main table & DROP TEMP restoring main
+  must_db(db.exec("CREATE TEMP TABLE t(a INT, id INT PRIMARY KEY, b TEXT)"))
+  must_db(s_ins.bind_int64(1, 77L))
+  must_db(s_ins.bind_int64(2, 777L))
+  must_db(s_ins.bind_text(3, "temp_row"))
+  guard rows_to_csv(collect_stmt_rows(s_ins)) == "77,777,temp_row" else { panic("insert into TEMP shadow") }
+  guard query_int(db, "SELECT count(*) FROM temp.t") == 1L else { panic("TEMP shadow row missing") }
+  guard query_int(db, "SELECT count(*) FROM main.t") == 1L else { panic("main table polluted by TEMP shadow") }
+
+  must_db(db.exec("DROP TABLE temp.t"))
+  must_db(s_del.bind_int64(1, 10L))
+  guard rows_to_csv(collect_stmt_rows(s_del)) == "10,reordered2" else { panic("delete main after DROP TEMP") }
+  guard query_int(db, "SELECT count(*) FROM main.t") == 0L else { panic("main row not deleted") }
+
+  // 6. ROLLBACK of schema DDL + DML must invalidate cached plan
+  must_db(db.exec("BEGIN"))
+  must_db(db.exec("DROP TABLE t"))
+  must_db(db.exec("CREATE TABLE t(id INT PRIMARY KEY, a INT, b TEXT)"))
+  must_db(s_ins.bind_int64(1, 99L))
+  must_db(s_ins.bind_int64(2, 1L))
+  must_db(s_ins.bind_text(3, "in_tx"))
+  guard rows_to_csv(collect_stmt_rows(s_ins)) == "99,1,in_tx" else { panic("insert in tx") }
+  must_db(db.exec("ROLLBACK"))
+
+  // After ROLLBACK, table t is back to (b TEXT, extra INT DEFAULT 0, id INT PRIMARY KEY, a INT)
+  must_db(s_ins.bind_int64(1, 88L))
+  must_db(s_ins.bind_int64(2, 888L))
+  must_db(s_ins.bind_text(3, "post_rb"))
+  guard rows_to_csv(collect_stmt_rows(s_ins)) == "88,888,post_rb" else { panic("insert after ROLLBACK") }
+  guard query_int(db, "SELECT extra FROM t WHERE id = 88") == 0L else { panic("wrong schema after ROLLBACK") }
+
+  must_db(s_del.finalize())
+  must_db(s_upd.finalize())
+  must_db(s_ins.finalize())
+  must_db(db.close())
+}

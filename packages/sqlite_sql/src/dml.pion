@@ -4097,45 +4097,54 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
   upsert_ctx : EvalCtx,
   stmt_changes_box : Array[Int64],
   ret_rows : Array[Array[Value]],
+  prepared_insert : Option[PreparedInsertPlan] = None,
 ) -> Result[Int64, SqlError] {
   let virtual_table = ext_is_vtab(ctx.ext, schema.name)
   let mut last_rid = catalog.get_last_insert_rowid()
   let comb_cols = if ins.on_conflict.length() > 0 { upsert_bound_columns(schema, alias) } else { [] }
-  let outer = upsert_outer_meta(upsert_ctx)
-  outer.push(OuterMeta::{ cols: comb_cols, rowid_flags: [(alias, !schema.without_rowid)] })
+  let outer = if ins.on_conflict.length() > 0 {
+    let o = upsert_outer_meta(upsert_ctx)
+    o.push(OuterMeta::{ cols: comb_cols, rowid_flags: [(alias, !schema.without_rowid)] })
+    o
+  } else { [] }
   let cache : Array[Option[CachedUpdateQuery]] = []
   let actions : Array[UpsertAction] = []
-  let plan = fn(expr : Expr) { plan_cached_expr(catalog, expr, outer, upsert_ctx, cache, []) }
-  for clause in ins.on_conflict {
-    match clause.action {
-      DoUpdate(assigns, where_clause) => {
-        let planned : Array[(Array[String], Expr)] = []
-        for assignment in assigns {
-          planned.push((assignment.0, plan_set_assignment_expr(catalog, assignment.0, assignment.1, outer, upsert_ctx, cache)))
+  if ins.on_conflict.length() > 0 {
+    let plan = fn(expr : Expr) { plan_cached_expr(catalog, expr, outer, upsert_ctx, cache, []) }
+    for clause in ins.on_conflict {
+      match clause.action {
+        DoUpdate(assigns, where_clause) => {
+          let planned : Array[(Array[String], Expr)] = []
+          for assignment in assigns {
+            planned.push((assignment.0, plan_set_assignment_expr(catalog, assignment.0, assignment.1, outer, upsert_ctx, cache)))
+          }
+          let predicate = if where_clause is Some(expr) { Some(plan(expr)) } else { None }
+          actions.push(UpsertAction::DoUpdate(planned, predicate))
         }
-        let predicate = if where_clause is Some(expr) { Some(plan(expr)) } else { None }
-        actions.push(UpsertAction::DoUpdate(planned, predicate))
+        DoNothing => actions.push(UpsertAction::DoNothing)
       }
-      DoNothing => actions.push(UpsertAction::DoNothing)
     }
   }
-  let upsert_eval_ctx = EvalCtx::{ ..upsert_ctx, update_cache: Some(cache) }
+  let upsert_eval_ctx = if ins.on_conflict.length() > 0 { EvalCtx::{ ..upsert_ctx, update_cache: Some(cache) } } else { upsert_ctx }
   let is_default_values = match ins.source { DefaultValues => true; _ => false }
-  let supplied : Array[Bool] = []
-  for _ in schema.columns { supplied.push(false) }
-  if !is_default_values {
-    for slot in target_col_idxs { if slot >= 0 { supplied[slot] = true } }
-  }
-  let table_triggers = catalog.list_triggers(schema.name)
-  let mut has_before_ins = false
-  let mut has_after_ins = false
-  for tr in table_triggers {
-    if tr.event is TrigInsert {
-      match tr.timing {
-        Before => has_before_ins = true
-        After => has_after_ins = true
-        InsteadOf => ()
+  let (supplied, table_triggers, has_before_ins, has_after_ins, bound_ret) = match prepared_insert {
+    Some(p) => (p.supplied, p.table_triggers, p.has_before_ins, p.has_after_ins, p.bound_ret)
+    None => {
+      let sup : Array[Bool] = []
+      for _ in schema.columns { sup.push(false) }
+      if !is_default_values {
+        for slot in target_col_idxs { if slot >= 0 { sup[slot] = true } }
       }
+      let trigs = catalog.list_triggers(schema.name)
+      let mut hbi = false
+      let mut hai = false
+      for tr in trigs {
+        if tr.event is TrigInsert {
+          match tr.timing { Before => hbi = true; After => hai = true; InsteadOf => () }
+        }
+      }
+      let bret = if ins.returning.length() > 0 { Some(bind_returning(schema, alias, ins.returning)?) } else { None }
+      (sup, trigs, hbi, hai, bret)
     }
   }
   let mut ri = 0
@@ -4400,13 +4409,12 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
     if has_after_ins {
       let _ = fire_triggers(catalog, schema, 1, 0, [], None, Some(inserted), eff_or, params, ctx, prelisted=Some(table_triggers))?
     }
-    if ins.returning.length() > 0 {
+    if bound_ret is Some(br) {
       let projected = match virtual_returning {
         Some(values) => Row::{ rowid: if explicit_rowid is Some(_) { explicit_rowid } else { Some(-1L) }, values }
         None => inserted
       }
-      let (_, rrow) = eval_returning_row_ctx(catalog, schema, alias, projected, ins.returning, params, ins_eval_ctx)?
-      ret_rows.push(rrow)
+      ret_rows.push(eval_bound_returning_row(catalog, br, projected, params, ins_eval_ctx)?)
     }
   }
   Ok(last_rid)
@@ -5319,22 +5327,28 @@ fn exec_update_rows[C : ReadCatalog + WriteCatalog](
   upd_eval_ctx : EvalCtx,
   stmt_changes_box : Array[Int64],
   ret_rows : Array[Array[Value]],
+  prepared_update : Option[PreparedUpdatePlan] = None,
 ) -> Result[Unit, SqlError] {
   // Each uncorrelated subquery runs once, on first use. Correlated SET expressions
   // continue to see rows already updated by this statement.
-  let outer = OuterMeta::{ cols: eval_cols, rowid_flags: [(alias, !schema.without_rowid)] }
-  let cache : Array[Option[CachedUpdateQuery]] = []
-  let assignments : Array[(Array[String], Expr)] = []
-  for asgn in upd.assignments {
-    assignments.push((
-      asgn.0,
-      prebind_expr_slots(plan_set_assignment_expr(catalog, asgn.0, asgn.1, [outer], upd_eval_ctx, cache), eval_cols),
-    ))
+  let (assignments, live_masks, target_slots, upd_col_names, bound_ret, eval_ctx) = match prepared_update {
+    Some(p) => (p.bound_assignments, p.live_masks, p.target_slots, p.upd_col_names, p.bound_ret, upd_eval_ctx)
+    None => {
+      let outer = OuterMeta::{ cols: eval_cols, rowid_flags: [(alias, !schema.without_rowid)] }
+      let cache : Array[Option[CachedUpdateQuery]] = []
+      let asgns : Array[(Array[String], Expr)] = []
+      for asgn in upd.assignments {
+        asgns.push((
+          asgn.0,
+          prebind_expr_slots(plan_set_assignment_expr(catalog, asgn.0, asgn.1, [outer], upd_eval_ctx, cache), eval_cols),
+        ))
+      }
+      let lmasks = compute_live_assignment_mask(schema, asgns)
+      let (tslots, unames) = bind_update_targets(schema, asgns)
+      let bret = if upd.returning.length() > 0 { Some(bind_returning(schema, alias, upd.returning)?) } else { None }
+      (asgns, lmasks, tslots, unames, bret, EvalCtx::{ ..upd_eval_ctx, update_cache: Some(cache) })
+    }
   }
-  let live_masks = compute_live_assignment_mask(schema, assignments)
-  let (target_slots, upd_col_names) = bind_update_targets(schema, assignments)
-  let bound_ret = if upd.returning.length() > 0 { Some(bind_returning(schema, alias, upd.returning)?) } else { None }
-  let eval_ctx = EvalCtx::{ ..upd_eval_ctx, update_cache: Some(cache) }
   let apply = fn(old_row : Row, new_rid : Option[Int64], new_vals : Array[Value]) -> Result[Unit, SqlError] {
     if update_single_row(catalog, schema, old_row, new_rid, new_vals, upd_col_names, eff_or, params, ctx)? is Some(updated) {
       stmt_changes_box[0] = stmt_changes_box[0] + 1L
@@ -5651,8 +5665,12 @@ fn exec_delete_rows[C : ReadCatalog + WriteCatalog](
   del_eval_ctx : EvalCtx,
   stmt_changes_box : Array[Int64],
   ret_rows : Array[Array[Value]],
+  prepared_ret : Option[BoundReturning] = None,
 ) -> Result[Unit, SqlError] {
-  let bound_ret = if del.returning.length() > 0 { Some(bind_returning(schema, alias, del.returning)?) } else { None }
+  let bound_ret = match prepared_ret {
+    Some(_) => prepared_ret
+    None => if del.returning.length() > 0 { Some(bind_returning(schema, alias, del.returning)?) } else { None }
+  }
   for pair in final_targets {
     let (old_row, _) = pair
     if delete_single_row(catalog, schema, old_row, params, ctx, true)? {
