@@ -78,6 +78,7 @@ scripts/check_data_packages.py  # 超过 256 KiB 的 `.pion` 文件须登记为�
 scripts/check_path_deps.py      # 包清单依赖一律 `{ path = "../<pkg>" }` 或标准库 `{ std = true }`，禁 `workspace = true`/`git`/`package =`（否则下游根 pin 统一失效；`--self-test` 自测）
 scripts/check_folio_deps.py     # Folio 包组依赖方向与零 invar / 零仓外依赖门禁
 scripts/check_index_compat.py   # 注册表一致性：各包发版时所依赖的版本与 index 现行版本须兼容（既有不一致见只减不增的 `scripts/index_compat_baseline.txt`）、共享大依赖的一族包须同一提交发版（`--self-test` 自测）
+scripts/check_release_asserts.py # `--release` 会整句剥离 `debug_assert`：`quic`/`iroh_endpoint`/`iroh_relay`/`tls13` 的测试禁用它，改写 `if !(cond) { panic("msg") }`（CI 另跑这四包的 `pionc test --release`）；其余包禁在其中写可见副作用（存量见只减不增的 `scripts/release_asserts_baseline.txt`；`--self-test` 自测）
 scripts/check_folio_red.sh      # Folio red 测试门禁（判定逻辑 scripts/folio_red_verdict.py，ID 清单 scripts/folio_red_expected.txt）
 ```
 
