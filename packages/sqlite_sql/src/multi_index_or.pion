@@ -1,0 +1,263 @@
+///| Multi-index OR planner and rowid-deduplicating executor.
+///| Supports 2..16 OR disjuncts across secondary indexes (equality/range/IN)
+///| and INTEGER PRIMARY KEY / rowid lookups, reusing `predicate_safety.pion`.
+
+import "sqlite_verify_core"
+
+enum MultiIndexOrBranch {
+  OrSecondary(IndexPlan)
+  OrRowidEq(Int64)
+  OrRowidRange(RowidRangePlan)
+  OrIndexIn(IndexInPlan)
+  OrEmpty
+}
+
+struct IndexOrAccess {
+  table_name : String
+  branches : Array[(Expr, MultiIndexOrBranch)]
+  residual : Array[Expr]
+  use_rowid_dedup : Bool
+}
+
+fn index_or_beats_sec_plan(sec_plan : Option[IndexPlan]) -> Bool {
+  match sec_plan {
+    None => true
+    Some(sp) => sp.eq_prefix.length() == 0 && !sp.is_range
+  }
+}
+
+fn or_branch_has_null_comparison[C : ReadCatalog](
+  catalog : C, branch : Expr, cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx,
+) -> Bool {
+  let parts : Array[Expr] = []
+  collect_and_conjuncts(branch, parts)
+  for part in parts {
+    guard part is Binary(op, lhs, rhs) &&
+    (match op { Eq | Lt | Le | Gt | Ge => true; _ => false }) else { continue }
+    let val_opt =
+    if expr_refs_current_table(lhs, cols) && !expr_refs_current_table(rhs, cols) { Some(rhs) }
+    else if expr_refs_current_table(rhs, cols) && !expr_refs_current_table(lhs, cols) { Some(lhs) }
+    else { None }
+    if val_opt is Some(v) && expr_is_simple_const_or_param(v) &&
+    eval_expr_ctx(catalog, v, [], EvalRow::empty(), None, params, ctx) is Ok(Null) {
+      return true
+    }
+  }
+  false
+}
+
+fn plan_single_or_branch[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, branch : Expr, cols : Array[BoundCol],
+  params : QueryParams, ctx : EvalCtx, covering : Option[SelectStmt], needed : Option[Array[Bool]], eqp_mode : Bool,
+) -> Option[MultiIndexOrBranch] {
+  if !eqp_mode && or_branch_has_null_comparison(catalog, branch, cols, params, ctx) {
+    return if plan_single_or_branch(catalog, schema, alias, branch, cols, params, ctx, covering, needed, true) is Some(_) {
+      Some(OrEmpty)
+    } else { None }
+  }
+  if !schema.without_rowid {
+    if try_extract_rowid_lookup(schema, alias, Some(branch), params) is Some(rid) { return Some(OrRowidEq(rid)) }
+    if eqp_mode && has_eqp_rowid_lookup(schema, alias, Some(branch), cols, []) { return Some(OrRowidEq(0L)) }
+    if plan_rowid_range_access(catalog, schema, alias, Some(branch), cols, params, ctx, eqp_mode=eqp_mode) is Some(rp) {
+      if rp.empty { return Some(OrEmpty) }
+      if rp.lower is Some(_) || rp.upper is Some(_) { return Some(OrRowidRange(rp)) }
+    }
+  }
+  if plan_secondary_index_access(catalog, schema, alias, Some(branch), cols, params, ctx,
+    select_for_covering=covering, needed_for_covering=needed, eqp_mode=eqp_mode) is Some(plan) &&
+  (plan.eq_prefix.length() > 0 || plan.is_range) {
+    return Some(OrSecondary(plan))
+  }
+  if plan_index_in_access(catalog, schema, alias, Some(branch), cols, params, ctx,
+    select_for_covering=covering, eqp_mode=eqp_mode) is Ok(Some(ip)) && ip.subquery is None {
+    return Some(OrIndexIn(ip))
+  }
+  None
+}
+
+fn plan_multi_index_or_branches[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, term : Expr, lhs : Expr, rhs : Expr,
+  cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx, extra_terms : Array[Expr],
+  covering : Option[SelectStmt], needed : Option[Array[Bool]], eqp_mode : Bool,
+) -> Option[IndexOrAccess] {
+  let safe = predicate_compound_or_safe(lhs, rhs, extra_terms, ctx.ext) ||
+  (predicate_is_pure_infallible(term, ctx.ext) && predicate_all_pure_infallible(extra_terms, ctx.ext))
+  guard safe && !schema.without_rowid else { return None }
+  let raw_branches : Array[Expr] = []
+  collect_or_disjuncts(term, raw_branches)
+  if raw_branches.length() < 2 || raw_branches.length() > 16 { return None }
+  let planned : Array[(Expr, MultiIndexOrBranch)] = []
+  for branch in raw_branches {
+    guard plan_single_or_branch(catalog, schema, alias, branch, cols, params, ctx, covering, needed, eqp_mode) is Some(bp) else {
+      return None
+    }
+    planned.push((branch, bp))
+  }
+  Some(IndexOrAccess::{ table_name: schema.name, branches: planned, residual: extra_terms, use_rowid_dedup: true })
+}
+
+fn scan_index_or_rows[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, has_rowid : Bool, cols : Array[BoundCol], access : IndexOrAccess,
+  needed : Option[Array[Bool]], early_stop_limit : Option[Int64], order_by : Array[OrderByItem], group_by : Array[Expr],
+  order_by_limit : Option[Int64], order_by_satisfied_out : Option[Array[Bool]], params : QueryParams, ctx : EvalCtx,
+) -> Result[Array[EvalRow], SqlError] {
+  let rows : Array[EvalRow] = []
+  let rowid_dir = if has_rowid && group_by.length() == 0 {
+    rowid_satisfies_order_by(schema, alias, cols, order_by)
+  } else { None }
+  if rowid_dir is Some(_) && order_by_satisfied_out is Some(box) { box[0] = true }
+  let eff_limit = if rowid_dir is Some(_) {
+    match early_stop_limit { Some(l) => Some(l); None => order_by_limit }
+  } else { early_stop_limit }
+  if eff_limit is Some(cap) && cap <= 0L { return Ok(rows) }
+  let use_dedup = access.use_rowid_dedup && has_rowid
+  let seen_rowids : Map[Int64, Bool] = Map::new()
+  let matched : Array[(Int64, EvalRow)] = []
+  let bound_preds : Array[Expr] = []
+  for entry in access.branches { bound_preds.push(prebind_expr_slots(entry.0, cols)) }
+  let bound_residuals : Array[Expr] = []
+  for r in access.residual { bound_residuals.push(prebind_expr_slots(r, cols)) }
+  for branch_idx, entry in access.branches {
+    let (predicate, branch_plan) = entry
+    let bound_pred = bound_preds[branch_idx]
+    let visit_row = fn(row : Row) -> Result[Bool, SqlError] {
+      if use_dedup && row.rowid is Some(rid) && seen_rowids.contains(rid) { return Ok(true) }
+      tick_vm_step(ctx.ext)?
+      let candidate = EvalRow::{ values: row.values, table_rowids: [(alias, has_rowid, row.rowid)] }
+      if !eval_predicate(catalog, bound_pred, cols, candidate, None, params, ctx)? { return Ok(true) }
+      let rid = match row.rowid { Some(id) => id; None => matched.length().to_int64() }
+      if use_dedup && row.rowid is Some(id) { seen_rowids.set(id, true) }
+      matched.push((rid, candidate))
+      Ok(true)
+    }
+    match branch_plan {
+      OrEmpty => ()
+      OrRowidEq(rid) => {
+        let row_opt = match (ctx.ext.get_row_by_rowid_projected, needed) {
+          (Some(probe), Some(mask)) if mask_has_false(mask) => probe(access.table_name, rid, mask)?
+          _ => catalog.get_row_by_rowid(access.table_name, rid)?
+        }
+        if row_opt is Some(r) { let _ = visit_row(r)? }
+      }
+      OrRowidRange(rp) =>
+      if !rp.empty {
+        if ctx.ext.scan_table_rowid_range is Some(scan) {
+          scan(access.table_name, rp.lower, rp.upper, false, needed, visit_row)?
+        } else {
+          for er in scan_ordered_rowid_rows(catalog, access.table_name, alias, cols, rp, None, None, needed, params, ctx)? {
+            let rid = if er.table_rowids.length() > 0 { er.table_rowids[0].2 } else { None }
+            if !visit_row(Row::{ rowid: rid, values: er.values })? { break }
+          }
+        }
+      }
+      OrSecondary(plan) => {
+        let mut used_prefilter = false
+        if !plan.all_where_consumed || access.residual.length() > 0 {
+          let mut prefilter_where : Option[Expr] = Some(predicate)
+          for residual in access.residual { prefilter_where = combine_opt_and(prefilter_where, Some(residual)) }
+          let eff_lo = match plan.lower_tuple {
+            Some(t) => Some(t)
+            None => match plan.lower { Some((v, incl)) => Some(([v], incl)); None => None }
+          }
+          let eff_hi = match plan.upper_tuple {
+            Some(t) => Some(t)
+            None => match plan.upper { Some((v, incl)) => Some(([v], incl)); None => None }
+          }
+          used_prefilter = match find_index_by_name(catalog, plan.index_name) {
+            Some(ix) =>
+            match catalog.get_table(ix.table_name) {
+              Some(tschema) =>
+              seek_index_prefiltered(catalog, tschema, alias, cols, plan.index_name, plan.eq_prefix,
+                eff_lo, eff_hi, plan.reverse, needed, prefilter_where, params, ctx, visit_row)?
+              None => false
+            }
+            None => false
+          }
+        }
+        if !used_prefilter {
+          if (plan.lower_tuple is Some(_) || plan.upper_tuple is Some(_)) && ctx.ext.seek_index_tuple_range is Some(tf) {
+            let eff_lo = match plan.lower_tuple {
+              Some(t) => Some(t)
+              None => match plan.lower { Some((v, incl)) => Some(([v], incl)); None => None }
+            }
+            let eff_hi = match plan.upper_tuple {
+              Some(t) => Some(t)
+              None => match plan.upper { Some((v, incl)) => Some(([v], incl)); None => None }
+            }
+            tf(plan.index_name, plan.eq_prefix, eff_lo, eff_hi, plan.reverse, needed, visit_row)?
+          } else {
+            seek_scalar_index_plan(catalog, plan, needed, ctx, visit_row)?
+          }
+        }
+      }
+      OrIndexIn(ip) => {
+        for v in ip.in_values {
+          let prefix : Array[Value] = []
+          for pv in ip.eq_prefix { prefix.push(pv) }
+          prefix.push(v)
+          for sv in ip.eq_suffix { prefix.push(sv) }
+          match (ctx.ext.seek_index_covering, needed) {
+            (Some(cf), Some(mask)) if ip.is_covering => cf(ip.index_name, prefix, None, None, mask, visit_row)?
+            _ => catalog.seek_index(ip.index_name, prefix, visit_row)?
+          }
+        }
+      }
+    }
+  }
+  let n = matched.length()
+  let indices : Array[Int] = []
+  for i in 0..<n { indices.push(i) }
+  let same_index_range_no_order = rowid_dir is None && access.branches.length() == 2 &&
+  match (access.branches[0].1, access.branches[1].1) {
+    (OrSecondary(p1), OrSecondary(p2)) => p1.is_range && p2.is_range && p1.index_name == p2.index_name
+    _ => false
+  }
+  let sorted = if use_dedup && n > 1 && !same_index_range_no_order {
+    merge_sort_by_index(indices, fn(a, b) { matched[a].0.compare(matched[b].0) })
+  } else { indices }
+  let reverse = rowid_dir is Some(true)
+  for pos in 0..<n {
+    let idx = sorted[if reverse { n - 1 - pos } else { pos }]
+    let candidate = matched[idx].1
+    let mut keep = true
+    for residual in bound_residuals {
+      if !eval_predicate(catalog, residual, cols, candidate, None, params, ctx)? { keep = false; break }
+    }
+    if keep {
+      rows.push(candidate)
+      if eff_limit is Some(cap) && rows.length().to_int64() >= cap { break }
+    }
+  }
+  Ok(rows)
+}
+
+fn explain_index_or_plan[C : ReadCatalog](
+  catalog : C, schema : TableSchema, label : String, lj_suffix : String, parent : Int64,
+  eqp : ExplainPlanState, rows : Array[Array[Value]], or_plan : IndexOrAccess,
+  access : (Option[String], Bool, VdbeSeek, Bool, Bool) -> Unit,
+) -> Unit {
+  let root = push_eqp_row(rows, eqp, parent, "MULTI-INDEX OR")
+  for idx, entry in or_plan.branches {
+    let branch_id = push_eqp_row(rows, eqp, root, "INDEX " + (idx + 1).to_string())
+    match entry.1 {
+      OrSecondary(plan) => {
+        if eqp.vdbe is Some(_) { access(Some(plan.index_name), plan.is_covering, vdbe_index_seek(catalog, schema, plan), plan.reverse, false) }
+        let _ = push_eqp_row(rows, eqp, branch_id, format_eqp_index_access(plan.is_primary_key, plan.index_name, label, true, plan.is_covering, plan.pred_desc, lj_suffix))
+      }
+      OrRowidEq(_) => {
+        access(None, false, RowidLookup, false, false)
+        let _ = push_eqp_row(rows, eqp, branch_id, "SEARCH " + label + " USING INTEGER PRIMARY KEY (rowid=?)" + lj_suffix)
+      }
+      OrRowidRange(rp) => {
+        let start = match rp.lower { Some((_, incl)) => Some(incl); None => None }
+        access(None, false, RowidRange(start), false, false)
+        let _ = push_eqp_row(rows, eqp, branch_id, "SEARCH " + label + " USING INTEGER PRIMARY KEY (" + rp.pred_desc + ")" + lj_suffix)
+      }
+      OrIndexIn(ip) => {
+        access(Some(ip.index_name), ip.is_covering, IndexSeek(Some(true), Some(true)), ip.reverse, false)
+        let _ = push_eqp_row(rows, eqp, branch_id, format_eqp_index_access(ip.is_primary_key, ip.index_name, label, true, ip.is_covering, ip.pred_desc, lj_suffix))
+      }
+      OrEmpty => { let _ = push_eqp_row(rows, eqp, branch_id, "SCAN CONSTANT ROW") }
+    }
+  }
+}
