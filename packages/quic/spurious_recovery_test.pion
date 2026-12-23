@@ -1,0 +1,275 @@
+fn expect(ok : Bool, msg : String) -> Unit { if !ok { panic(msg) } }
+
+///| Send at 1 ms, acknowledge at 101 ms: a steady 100 ms RTT, so 2 PTO is 550-650 ms.
+let flight_at : Int64 = 1000L
+let ack_at : Int64 = 101000L
+
+fn warm_recovery(conn : QuicConnection) -> QuicConnection {
+  conn.rtt.sample(100000L, 0L)
+  conn.first_rtt_at = Some(0L)
+  conn
+}
+
+fn recovery_fixture() -> QuicConnection {
+  let params = TransportParams::default()
+  warm_recovery(fixture_app(params, params).conn)
+}
+
+fn recovery_loss(conn : QuicConnection, number : UInt64, sent_at : Int64) -> Unit {
+  let packet = SentRing::new().reserve()
+  packet.number = number
+  packet.sent_at = sent_at
+  packet.size = 1200L
+  packet.path_generation = conn.path_generation
+  conn.cc.on_packet_sent(packet.size, sent_at, true)
+  conn.track_cubic_loss(2, packet)
+  conn.cc.on_packet_lost(packet.size, sent_at, conn.now)
+}
+
+///| Put packets `first..=last` in flight at `sent_at`.
+fn send_flight(conn : QuicConnection, first : Int, last : Int, sent_at : Int64, marked : Bool = false) -> Unit {
+  let space = conn.spaces[2]
+  conn.now = sent_at
+  for n in first..<last + 1 {
+    let packet = space.sent.reserve()
+    packet.number = n.to_int64().to_uint64()
+    packet.sent_at = sent_at
+    packet.size = 1200L
+    packet.eliciting = true
+    packet.generation = 0L
+    packet.item = None
+    packet.ecn_marked = marked
+    packet.path_generation = conn.path_generation
+    space.next_pn = packet.number + 1UL
+    conn.cc.on_packet_sent(packet.size, sent_at, true)
+  }
+}
+
+///| Receive the single-range ACK `low..=high` at `now`.
+fn recv_range(conn : QuicConnection, low : UInt64, high : UInt64, now : Int64) -> Unit {
+  conn.now = now
+  expect(conn.apply_ack(2, high, 0UL, high - low, None, []) == 0UL, "valid ACK")
+}
+
+fn recv_frame(conn : QuicConnection, frame : AckFrame, now : Int64) -> Unit {
+  conn.now = now
+  expect(conn.apply_ack(2, frame.largest_acked, 0UL, frame.first_ack_range, Some(frame), []) == 0UL, "valid ACK frame")
+}
+
+///| Packets 1-4 leave together and 2-4 are acknowledged first: 1 is declared lost.
+fn reorder_first_packet(conn : QuicConnection) -> Unit {
+  send_flight(conn, 1, 4, flight_at)
+  recv_range(conn, 2UL, 4UL, ack_at)
+}
+
+test "CUBIC restores only after all original packets in the episode are acknowledged" {
+  let conn = recovery_fixture()
+  let cubic = require_some(conn.cubic)
+  conn.now = 150000L
+  conn.cc.on_packet_sent(1200L, 5L, true)
+  recovery_loss(conn, 1UL, 10L)
+  recovery_loss(conn, 2UL, 20L)
+  expect(cubic.window == 8400L && cubic.threshold == 8400L, "one 0.7 decrease")
+  conn.confirm_spurious_cubic_loss(2, None, 2UL, 2UL)
+  expect(cubic.window == 8400L, "one original is still missing")
+  conn.confirm_spurious_cubic_loss(2, None, 1UL, 1UL)
+  expect(cubic.window == 12000L && cubic.threshold == recovery_time_max, "restore slow start")
+  expect(cubic.in_flight == 1200L, "leave fresh outstanding bytes accounted")
+  expect(conn.spurious_recovery is None, "consume checkpoint")
+}
+
+test "CUBIC expires and drops overfull recovery evidence without restoring" {
+  let conn = recovery_fixture()
+  conn.now = 150000L
+  recovery_loss(conn, 1UL, 10L)
+  let mark = require_some(conn.spurious_recovery)
+  conn.now = mark.start + mark.lifetime + 1L
+  conn.confirm_spurious_cubic_loss(2, None, 1UL, 1UL)
+  expect(conn.cc.cwnd_bytes() == 8400L && conn.spurious_recovery is None, "expired evidence")
+  let conn = recovery_fixture()
+  conn.now = 150000L
+  recovery_loss(conn, 1UL, 10L)
+  conn.now = 149999L
+  conn.confirm_spurious_cubic_loss(2, None, 1UL, 1UL)
+  expect(conn.cc.cwnd_bytes() == 8400L && conn.spurious_recovery is None, "clock before the episode")
+  let conn = recovery_fixture()
+  conn.now = 150000L
+  for i in 0..<257 { recovery_loss(conn, i.to_int64().to_uint64(), (i + 1).to_int64()) }
+  conn.confirm_spurious_cubic_loss(2, None, 0UL, 256UL)
+  expect(conn.cc.cwnd_bytes() == 8400L && conn.spurious_recovery is None, "overfull evidence")
+}
+
+test "CUBIC separates recovery evidence between multipath slots" {
+  let conn = recovery_fixture()
+  let zero = conn.new_slot(0UL, conn.active)
+  conn.mp.slots.push(zero)
+  conn.mp.slots.push(conn.new_slot(1UL, conn.active))
+  conn.now = 150000L
+  recovery_loss(conn, 7UL, 10L)
+  conn.use_slot(1)
+  conn.confirm_spurious_cubic_loss(2, None, 7UL, 7UL)
+  expect(conn.spurious_recovery is None && conn.cc.cwnd_bytes() == 12000L, "same packet number on another path")
+  recovery_loss(conn, 7UL, 10L)
+  conn.use_slot(0)
+  expect(conn.cc.cwnd_bytes() == 8400L, "first path remains reduced")
+  conn.confirm_spurious_cubic_loss(2, None, 7UL, 7UL)
+  expect(conn.cc.cwnd_bytes() == 12000L, "the original path can undo")
+  expect(conn.mp.slots[1].s_spurious_recovery is Some(_), "the other path keeps its own evidence")
+  conn.abandon_slot(1, 0UL, [])
+  expect(conn.mp.slots[1].s_spurious_recovery is None, "an abandoned path releases its evidence")
+}
+
+test "CUBIC reduces once when one ACK completes an undo and reveals a new loss" {
+  let conn = recovery_fixture()
+  let cubic = require_some(conn.cubic)
+  reorder_first_packet(conn)
+  expect(cubic.window == 8400L, "first round reduced")
+  send_flight(conn, 5, 9, 102000L)
+  // 6-9 and 1-4: packet 1 was only late, packet 5 is lost.
+  recv_frame(conn, AckFrame::{
+    largest_acked: 9UL, ack_delay: 0UL, first_ack_range: 3UL, ranges: [AckRange::{ gap: 0UL, ack_range_len: 3UL }], ecn: None,
+  }, 202000L)
+  expect(cubic.window == 8400L && cubic.threshold == 8400L, "one 0.7 decrease from the restored window")
+  let state = require_some(conn.spurious_recovery)
+  expect(state.saved.window == 12000L && state.numbers.length() == 1 && state.numbers[0] == 5UL, "a fresh episode")
+  expect(cubic.in_flight == 0L, "every packet settled")
+
+  let conn = recovery_fixture()
+  let cubic = require_some(conn.cubic)
+  reorder_first_packet(conn)
+  send_flight(conn, 5, 10, 102000L)
+  recv_range(conn, 1UL, 10UL, 202000L)
+  expect(cubic.window == 19200L, "slow start growth of the same ACK adds to the restored window")
+  expect(cubic.in_flight == 0L && conn.spurious_recovery is None, "every packet settled")
+}
+
+test "CUBIC keeps the reduction after an ECN-CE mark in the same round trip" {
+  let conn = recovery_fixture()
+  let cubic = require_some(conn.cubic)
+  conn.ecn.phase = EcnPhase::Capable
+  send_flight(conn, 1, 4, flight_at)
+  send_flight(conn, 5, 5, flight_at, true)
+  recv_range(conn, 2UL, 4UL, ack_at)
+  expect(cubic.window == 8400L && conn.spurious_recovery is Some(_), "loss tracked")
+  let start = cubic.recovery_start
+  recv_frame(conn, AckFrame::{
+    largest_acked: 5UL, ack_delay: 0UL, first_ack_range: 0UL, ranges: [], ecn: Some(EcnCounts::{ ect0: 0UL, ect1: 0UL, ecn_ce: 1UL }),
+  }, 102000L)
+  expect(conn.ecn.ce == 1UL && cubic.recovery_start == start, "CE joins the running recovery period")
+  expect(conn.spurious_recovery is None, "CE cancels the undo")
+  recv_range(conn, 1UL, 5UL, 103000L)
+  expect(cubic.window == 8400L && cubic.threshold == 8400L, "the late original restores nothing")
+}
+
+test "CUBIC never undoes persistent congestion" {
+  let conn = recovery_fixture()
+  let cubic = require_some(conn.cubic)
+  send_flight(conn, 1, 1, flight_at)
+  send_flight(conn, 2, 5, 1100000L)
+  recv_range(conn, 3UL, 5UL, 1200000L)
+  expect(cubic.window == 2400L && conn.spurious_recovery is None, "collapsed to two datagrams")
+  recv_range(conn, 1UL, 5UL, 1201000L)
+  expect(cubic.window == 2400L && cubic.threshold == 8400L, "late originals restore nothing")
+
+  // A recovery period began between the lost packets, so the last one opens a new episode after the collapse.
+  let conn = recovery_fixture()
+  let cubic = require_some(conn.cubic)
+  send_flight(conn, 1, 1, flight_at)
+  send_flight(conn, 2, 2, 1090000L)
+  conn.cc.on_packet_lost(0L, 1090000L, 1100000L)
+  send_flight(conn, 3, 6, 1110000L)
+  recv_range(conn, 4UL, 6UL, 1210000L)
+  expect(cubic.recovery_start == 1210000L, "the last packet started a new recovery period")
+  expect(cubic.window == 2400L && conn.spurious_recovery is None, "no evidence survives the collapse")
+  let threshold = cubic.threshold
+  recv_range(conn, 1UL, 6UL, 1211000L)
+  expect(cubic.window == 2400L && cubic.threshold == threshold, "late originals restore nothing")
+}
+
+test "CUBIC reduces again for a real loss right after an undo" {
+  let conn = recovery_fixture()
+  let cubic = require_some(conn.cubic)
+  send_flight(conn, 1, 5, flight_at)
+  recv_range(conn, 2UL, 4UL, ack_at)
+  expect(cubic.window == 8400L, "spurious reduction")
+  recv_range(conn, 1UL, 4UL, 102000L)
+  expect(cubic.window == 12000L && cubic.recovery_start == -1L, "undone with the recovery period")
+  send_flight(conn, 6, 8, 103000L)
+  recv_range(conn, 6UL, 8UL, 203000L)
+  expect(cubic.window == 8400L && cubic.threshold == 8400L, "packet 5 of the same flight is really lost")
+  expect(cubic.in_flight == 0L, "every packet settled")
+}
+
+test "CUBIC undo follows a configured initial window and dies with the path" {
+  let conn = recovery_fixture()
+  conn.stat_packets_sent = 0UL
+  require_ok(conn.set_initial_cwnd(24000L))
+  reorder_first_packet(conn)
+  expect(conn.cc.cwnd_bytes() == 16800L, "reduce the configured window")
+  recv_range(conn, 1UL, 4UL, 102000L)
+  expect(conn.cc.cwnd_bytes() == 24000L, "restore the configured window")
+
+  send_flight(conn, 5, 9, 103000L)
+  recv_range(conn, 6UL, 8UL, 203000L)
+  expect(conn.cc.cwnd_bytes() == 16800L && conn.spurious_recovery is Some(_), "loss tracked on the old path")
+  conn.reset_path_congestion()
+  expect(conn.spurious_recovery is None && conn.cc.cwnd_bytes() == 24000L, "the new path starts clean")
+  recovery_loss(conn, 20UL, 203000L)
+  expect(conn.cc.cwnd_bytes() == 16800L, "loss on the new path")
+  recv_range(conn, 5UL, 9UL, 204000L)
+  let cubic = require_some(conn.cubic)
+  expect(conn.cc.cwnd_bytes() == 16800L && cubic.window == 16800L, "old packet numbers restore nothing on the new path")
+  expect(cubic.in_flight == 0L, "old packets release nothing on the new path")
+}
+
+test "CUBIC ignores ACK gaps and undoes through the single-range fast path" {
+  let conn = recovery_fixture()
+  let cubic = require_some(conn.cubic)
+  send_flight(conn, 1, 8, flight_at)
+  // 5-8, 3 and 1: packets 2 and 4 are declared lost.
+  recv_frame(conn, AckFrame::{
+    largest_acked: 8UL, ack_delay: 0UL, first_ack_range: 3UL,
+    ranges: [AckRange::{ gap: 0UL, ack_range_len: 0UL }, AckRange::{ gap: 0UL, ack_range_len: 0UL }], ecn: None,
+  }, ack_at)
+  expect(cubic.window == 8400L && require_some(conn.spurious_recovery).numbers.length() == 2, "two packets lost")
+  // 5-8 and 1-2: packet 4 is still in the gap.
+  recv_frame(conn, AckFrame::{
+    largest_acked: 8UL, ack_delay: 0UL, first_ack_range: 3UL, ranges: [AckRange::{ gap: 1UL, ack_range_len: 1UL }], ecn: None,
+  }, 102000L)
+  let numbers = require_some(conn.spurious_recovery).numbers
+  expect(numbers.length() == 1 && numbers[0] == 4UL && cubic.window == 8400L, "a gap confirms nothing")
+  send_flight(conn, 9, 9, 103000L)
+  expect(conn.keys[2].tx.acked && conn.ecn.phase is EcnPhase::Disabled, "the next ACK takes the fast path")
+  recv_range(conn, 1UL, 9UL, 203000L)
+  expect(cubic.window == 12000L && conn.spurious_recovery is None, "the merged range completes the undo")
+  expect(cubic.in_flight == 0L && conn.spaces[2].sent.len == 0, "every packet settled")
+}
+
+test "CUBIC undoes only the later of two congestion rounds" {
+  let conn = recovery_fixture()
+  let cubic = require_some(conn.cubic)
+  reorder_first_packet(conn)
+  expect(cubic.window == 8400L, "packet 1 is really lost")
+  send_flight(conn, 5, 8, 102000L)
+  recv_range(conn, 6UL, 8UL, 202000L)
+  expect(cubic.window == 5880L, "packet 5 looks lost")
+  recv_range(conn, 5UL, 8UL, 203000L)
+  expect(cubic.window == 8400L && cubic.threshold == 8400L, "back to the first reduction, not past it")
+  expect(conn.spurious_recovery is None && cubic.in_flight == 0L, "second round settled")
+}
+
+test "other congestion controllers ignore late originals" {
+  let params = TransportParams::default()
+  let custom = warm_recovery(fixture_app_with_mtu(params, params, 1200, NewReno::new(1200L)).conn)
+  let bbr = warm_recovery(fixture_bbr_client(params, params, 1200).conn)
+  for conn in [custom, bbr] {
+    expect(conn.cubic is None, "no CUBIC handle")
+    reorder_first_packet(conn)
+    expect(conn.stat_packets_lost == 1UL && conn.spurious_recovery is None, "loss leaves no evidence")
+    let window = conn.cc.cwnd_bytes()
+    recv_range(conn, 1UL, 4UL, 102000L)
+    expect(conn.cc.cwnd_bytes() == window && conn.spurious_recovery is None, "late original changes nothing")
+  }
+  expect(custom.cc.cwnd_bytes() == 6000L, "NewReno stays halved")
+  expect(require_some(bbr.bbr).in_flight_bytes() == 0L, "BBR in-flight settled")
+}
