@@ -844,8 +844,9 @@ fn Db::run(
   self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::QueryParams,
   activity : Option[StatementActivity] = None,
   step_counter : Option[StepCounter] = None,
+  select_cache : Option[SelectPlanSlot] = None,
 ) -> Result[sqlite_sql::ExecResult, SqliteError] {
-  let result = self.run_statement(stmt, params, activity=activity, step_counter=step_counter)?
+  let result = self.run_statement(stmt, params, activity=activity, step_counter=step_counter, select_cache=select_cache)?
   // Prepared statements drain their result rows before reaching DONE.
   if activity is None { self.deliver_wal_hook()? }
   Ok(result)
@@ -855,6 +856,7 @@ fn Db::run_statement(
   self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::QueryParams,
   activity : Option[StatementActivity] = None,
   step_counter : Option[StepCounter] = None,
+  select_cache : Option[SelectPlanSlot] = None,
 ) -> Result[sqlite_sql::ExecResult, SqliteError] {
   self.require_open()?
   if stmt is CreateIndex(ci) && has_temp_keyword_before_index(ci.raw_sql) {
@@ -918,7 +920,7 @@ fn Db::run_statement(
           if step_counter is Some(sc) { sc.steps = sc.steps + 1L }
           return result
         }
-        None => return self.run_unlocked(stmt, params, activity, step_counter)
+        None => return self.run_unlocked(stmt, params, activity, step_counter, select_cache)
       }
     }
     if key == "journal_mode" && arg is Some(_) && !self.is_readonly() && self.file is Some(file) {
@@ -946,7 +948,7 @@ fn Db::run_statement(
   self.auto_vacuum_needs_header_write(arg)
   if self.is_readonly() && (writes || auto_vacuum_write) && !journal_mode { return Err(readonly_error()) }
   let commits = stmt is CommitTx || (stmt is Release(name) && self.catalog.would_release_end_tx(name) is Ok(true))
-  guard self.file is Some(file) else { return self.run_unlocked(stmt, params, activity, step_counter) }
+  guard self.file is Some(file) else { return self.run_unlocked(stmt, params, activity, step_counter, select_cache) }
   let use_writer = (writes || auto_vacuum_write) && !self.is_readonly()
   let staged = self.active_returning_stmts > 0 || (activity is Some(_) && returns_rows(stmt))
   let exclusive_start = !self.is_readonly() && stmt is BeginTx(Exclusive)
@@ -957,13 +959,13 @@ fn Db::run_statement(
   self.with_file_view(file, use_writer || starts_write, exclusive, use_writer, fn() {
     let keep_exclusive = exclusive_start && self.catalog.journal_mode != "wal"
     if keep_exclusive { self.lock_file_view(file, true)? }
-    let result = self.run_unlocked(stmt, params, activity, step_counter)
+    let result = self.run_unlocked(stmt, params, activity, step_counter, select_cache)
     if result is Ok(_) && keep_exclusive { file.exclusive_tx = true }
     result
   })
 }
 
-fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::QueryParams, activity : Option[StatementActivity], step_counter : Option[StepCounter]) -> Result[sqlite_sql::ExecResult, SqliteError] {
+fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::QueryParams, activity : Option[StatementActivity], step_counter : Option[StepCounter], select_cache : Option[SelectPlanSlot]) -> Result[sqlite_sql::ExecResult, SqliteError] {
   let catalog = self.catalog
   catalog.error = None
   if self.is_readonly() && stmt is Pragma(name, Some(arg)) && sqlite_sql::ascii_eq_ignore_case(name, "journal_mode") {
@@ -997,7 +999,6 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
   }
   let outer = if is_schema_edit(stmt) { Some(sql_result(catalog.begin_stmt_savepoint())?) } else { None }
   let ext = catalog.ext_hooks()
-  let bound = sql_result(catalog.bind_extension_stmt(stmt))?
   let mut read_started = false
   let mut progress_ops = 0
   let n_ops = self.progress_n_ops
@@ -1019,19 +1020,52 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
   } else { None }
   let pragma_tvf_hook : Option[(String, Option[String]) -> Result[Option[Array[Array[sqlite_sql::Value]]], sqlite_sql::SqlError]] =
   Some(fn(name, arg) { self.eval_pragma_tvf(name, arg) })
-  let execution = if bound is Select(_) || bound is Pragma(_, _) {
+  let execution = if stmt is Select(_) || stmt is Pragma(_, _) {
     sqlite_sql::CatalogExtHooks::{ ..ext, read_started: Some(fn() { read_started = true }), on_vm_step: step_hook, eval_pragma_tvf: pragma_tvf_hook }
   } else {
     sqlite_sql::CatalogExtHooks::{ ..ext, on_vm_step: step_hook, eval_pragma_tvf: pragma_tvf_hook }
   }
   let prev_step_hook = catalog.active_step_hook
   catalog.active_step_hook = step_hook
-  let mut result = match bound {
-    CreateTable(ct) if is_temp_create_table(ct) => catalog.exec_create_temp_table(ct, params, execution)
-    CreateView(cv) if is_temp_create_view(cv) => catalog.exec_create_temp_view(cv)
-    CreateTrigger(ct) if is_temp_create_trigger(ct) || catalog.trigger_targets_temp(ct) => catalog.exec_create_temp_trigger(ct)
-    CreateIndex(ci) if catalog.is_temp_create_index(ci) => catalog.exec_create_temp_index(ci, params, execution)
-    _ => sqlite_sql::execute_stmt_with_ext(catalog, bound, params, execution, constraint_cache=Some(catalog.constraint_cache))
+  let mut result = if stmt is Select(sel) && select_cache is Some(slot) {
+    let ver = catalog.select_cache_version()
+    match (slot.bound, slot.plan) {
+      (Some(bound_sel), Some(plan)) if slot.version == ver =>
+      match sqlite_sql::execute_select_with_plan(catalog, bound_sel, params, execution, plan) {
+        Ok(qres) => Ok(sqlite_sql::ExecResult::from_query(qres, catalog.get_changes(), catalog.get_last_insert_rowid()))
+        Err(e) => Err(e)
+      }
+      _ => {
+        slot.bound = None
+        slot.plan = None
+        match catalog.bind_extension_select(sel) {
+          Err(e) => Err(e)
+          Ok(bound_sel) => match sqlite_sql::prepare_select_plan(catalog, bound_sel, execution) {
+            Err(e) => Err(e)
+            Ok(plan) => {
+              slot.version = ver
+              slot.bound = Some(bound_sel)
+              slot.plan = Some(plan)
+              match sqlite_sql::execute_select_with_plan(catalog, bound_sel, params, execution, plan) {
+                Ok(qres) => Ok(sqlite_sql::ExecResult::from_query(qres, catalog.get_changes(), catalog.get_last_insert_rowid()))
+                Err(e) => Err(e)
+              }
+            }
+          }
+        }
+      }
+    }
+  } else {
+    match catalog.bind_extension_stmt(stmt) {
+      Err(e) => Err(e)
+      Ok(bound) => match bound {
+        CreateTable(ct) if is_temp_create_table(ct) => catalog.exec_create_temp_table(ct, params, execution)
+        CreateView(cv) if is_temp_create_view(cv) => catalog.exec_create_temp_view(cv)
+        CreateTrigger(ct) if is_temp_create_trigger(ct) || catalog.trigger_targets_temp(ct) => catalog.exec_create_temp_trigger(ct)
+        CreateIndex(ci) if catalog.is_temp_create_index(ci) => catalog.exec_create_temp_index(ci, params, execution)
+        _ => sqlite_sql::execute_stmt_with_ext(catalog, bound, params, execution, constraint_cache=Some(catalog.constraint_cache))
+      }
+    }
   }
   catalog.active_step_hook = prev_step_hook
   if catalog.error is Some(error) {
@@ -1766,12 +1800,14 @@ pub fn Db::savepoint[T](self : Db, name : String, f : (Db) -> Result[T, SqliteEr
 pub fn Db::register_scalar(self : Db, fnc : dyn sqlite_ext::ScalarFunction) -> Result[Unit, SqliteError] {
   self.require_open()?
   self.catalog.extensions.register_scalar(fnc)
+  self.catalog.note_virtual_table_registered()
   Ok(())
 }
 
 pub fn Db::register_aggregate(self : Db, fnc : dyn sqlite_ext::AggregateFunction) -> Result[Unit, SqliteError] {
   self.require_open()?
   self.catalog.extensions.register_aggregate(fnc)
+  self.catalog.note_virtual_table_registered()
   Ok(())
 }
 
