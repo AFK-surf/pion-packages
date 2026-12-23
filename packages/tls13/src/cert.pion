@@ -307,6 +307,66 @@ fn path_len_ok(c : asn1::X509Certificate, intermediates_below : Int) -> Bool {
   }
 }
 
+fn is_self_issued(c : asn1::X509Certificate) -> Bool {
+  dn_equal(c.subject, c.issuer)
+}
+
+fn aki_matches_ski(child : asn1::X509Certificate, issuer : asn1::X509Certificate) -> Bool {
+  match child.authority_key_identifier {
+    Some(aki) =>
+    match aki.key_id {
+      Some(kid) =>
+      match issuer.subject_key_identifier {
+        Some(ski) => bytes_equal(kid, ski)
+        None => false
+      }
+      None => false
+    }
+    None => false
+  }
+}
+
+///| RFC 5280 §4.2.1.9: keyCertSign must not be asserted unless BasicConstraints cA is TRUE.
+fn check_key_cert_sign_requires_ca(c : asn1::X509Certificate, role : String) -> Result[Unit, String] {
+  let is_ca = match c.basic_constraints {
+    Some(bc) => bc.is_ca
+    None => false
+  }
+  if !is_ca {
+    match c.key_usage {
+      Some(ku) =>
+      if ku.key_cert_sign() {
+        return Err(role + " asserts keyCertSign without BasicConstraints cA=TRUE")
+      }
+      None => ()
+    }
+  }
+  Ok(())
+}
+
+fn apply_ca_nc_to_path(
+  ca : asn1::X509Certificate,
+  certs : Array[asn1::X509Certificate],
+  path_idxs : FixedArray[Int],
+  path_len : Int,
+) -> Result[Unit, String] {
+  match parse_ca_name_constraints(ca)? {
+    Some(nc) => {
+      let mut i = 0
+      while i < path_len {
+        let d = certs[path_idxs[i]]
+        // RFC 5280 §6.1.3(b): self-issued non-leaf intermediates are exempt from NameConstraints.
+        if i == 0 || !is_self_issued(d) {
+          check_name_constraints(d, nc)?
+        }
+        i = i + 1
+      }
+    }
+    None => ()
+  }
+  Ok(())
+}
+
 ///| RFC 5280 policy over a built path: no unknown critical extension anywhere and every
 ///| CA's NameConstraints admit the leaf's subject alternative names.
 fn check_path_policy(
@@ -325,21 +385,44 @@ fn check_path_policy_for(
   eku_oid : String,
 ) -> Result[Unit, String] {
   check_critical_extensions(leaf, "leaf")?
+  if has_name_constraints(leaf) {
+    return Err("leaf must not carry NameConstraints")
+  }
   // Path order: leaf, intermediates (issuer-wards), anchor. Each CA's NameConstraints
-  // bind every certificate below it, including lower intermediate CAs.
-  let mut below : Array[asn1::X509Certificate] = [leaf]
+  // bind every non-self-issued certificate below it (and always the leaf).
+  let below : Array[asn1::X509Certificate] = [leaf]
   for c in intermediates {
     check_critical_extensions(c, "intermediate")?
     check_ca_eku(c, "intermediate", eku_oid)?
-    for d in below {
-      apply_ca_name_constraints(c, d)?
+    match parse_ca_name_constraints(c)? {
+      Some(nc) => {
+        let mut j = 0
+        while j < below.length() {
+          let d = below[j]
+          if j == 0 || !is_self_issued(d) {
+            check_name_constraints(d, nc)?
+          }
+          j = j + 1
+        }
+      }
+      None => ()
     }
     below.push(c)
   }
   check_critical_extensions(anchor, "anchor")?
   check_ca_eku(anchor, "anchor", eku_oid)?
-  for d in below {
-    apply_ca_name_constraints(anchor, d)?
+  match parse_ca_name_constraints(anchor)? {
+    Some(nc) => {
+      let mut j = 0
+      while j < below.length() {
+        let d = below[j]
+        if j == 0 || !is_self_issued(d) {
+          check_name_constraints(d, nc)?
+        }
+        j = j + 1
+      }
+    }
+    None => ()
   }
   Ok(())
 }
@@ -386,6 +469,7 @@ fn check_leaf_identity(leaf : asn1::X509Certificate, server_name : String, now_u
     }
   }
   check_leaf_key_usage(leaf)?
+  check_key_cert_sign_requires_ca(leaf, "leaf")?
   // Identity comes from subjectAltName only: no Subject CN fallback (which would also
   // escape NameConstraints).
   if leaf.san.length() == 0 {
@@ -394,7 +478,11 @@ fn check_leaf_identity(leaf : asn1::X509Certificate, server_name : String, now_u
   if !asn1::verify_hostname(leaf, server_name) {
     return Err("certificate is not valid for " + server_name)
   }
-  check_critical_extensions(leaf, "leaf")
+  check_critical_extensions(leaf, "leaf")?
+  if has_name_constraints(leaf) {
+    return Err("leaf must not carry NameConstraints")
+  }
+  Ok(())
 }
 
 ///| Pure-Pion verification of `der_certs` (leaf first) against exactly one trust anchor
@@ -472,7 +560,178 @@ fn check_client_leaf(leaf : asn1::X509Certificate, now_unix : Int64) -> Result[U
     }
   }
   check_leaf_key_usage(leaf)?
-  check_critical_extensions(leaf, "leaf")
+  check_key_cert_sign_requires_ca(leaf, "leaf")?
+  check_critical_extensions(leaf, "leaf")?
+  if has_name_constraints(leaf) {
+    return Err("leaf must not carry NameConstraints")
+  }
+  Ok(())
+}
+
+let max_path_depth : Int = 16
+let max_path_sig_checks : Int = 256
+
+struct PathSearch {
+  certs : Array[asn1::X509Certificate]
+  roots : RootStore
+  used : FixedArray[Bool]
+  path_idxs : FixedArray[Int]
+  eku_oid : String
+  now_unix : Int64
+  min_rsa_bits : Int
+  mut sig_checks : Int
+  mut hit_budget : Bool
+  mut anchor_error : String
+  mut policy_error : String
+}
+
+fn PathSearch::note_policy_error(self : PathSearch, msg : String) -> Unit {
+  if self.policy_error.length() == 0 {
+    self.policy_error = msg
+  }
+}
+
+fn PathSearch::try_candidate(
+  self : PathSearch,
+  cur : asn1::X509Certificate,
+  idx : Int,
+  depth : Int,
+  non_self_issued : Int,
+) -> Option[Bytes] {
+  let cand = self.certs[idx]
+  if !can_sign_certs(cand) || !path_len_ok(cand, non_self_issued) {
+    return None
+  }
+  match check_validity(cand, self.now_unix, "intermediate") {
+    Ok(_) => ()
+    Err(m) => {
+      self.note_policy_error(m)
+      return None
+    }
+  }
+  match check_critical_extensions(cand, "intermediate") {
+    Ok(_) => ()
+    Err(m) => {
+      self.note_policy_error(m)
+      return None
+    }
+  }
+  match check_ca_eku(cand, "intermediate", self.eku_oid) {
+    Ok(_) => ()
+    Err(m) => {
+      self.note_policy_error(m)
+      return None
+    }
+  }
+  match apply_ca_nc_to_path(cand, self.certs, self.path_idxs, depth + 1) {
+    Ok(_) => ()
+    Err(m) => {
+      self.note_policy_error(m)
+      return None
+    }
+  }
+  if self.sig_checks >= max_path_sig_checks {
+    self.hit_budget = true
+    return None
+  }
+  self.sig_checks = self.sig_checks + 1
+  if !verify_cert_signature(cur, cand, self.min_rsa_bits) {
+    return None
+  }
+  self.used[idx] = true
+  self.path_idxs[depth + 1] = idx
+  let next_nsi = if is_self_issued(cand) { non_self_issued } else { non_self_issued + 1 }
+  let res = self.dfs(idx, depth + 1, next_nsi)
+  self.used[idx] = false
+  res
+}
+
+fn PathSearch::dfs(
+  self : PathSearch,
+  cur_idx : Int,
+  depth : Int,
+  non_self_issued : Int,
+) -> Option[Bytes] {
+  let cur = self.certs[cur_idx]
+  let leaf = self.certs[0]
+  for idx in self.roots.issuers_of(cur.issuer) {
+    let anchor = self.roots.cert(idx)
+    if !path_len_ok(anchor, non_self_issued) {
+      continue
+    }
+    match check_validity(anchor, self.now_unix, "anchor") {
+      Ok(_) => ()
+      Err(m) => {
+        if self.anchor_error.length() == 0 {
+          self.anchor_error = m
+        }
+        continue
+      }
+    }
+    match check_critical_extensions(anchor, "anchor") {
+      Ok(_) => ()
+      Err(m) => {
+        self.note_policy_error(m)
+        continue
+      }
+    }
+    match check_ca_eku(anchor, "anchor", self.eku_oid) {
+      Ok(_) => ()
+      Err(m) => {
+        self.note_policy_error(m)
+        continue
+      }
+    }
+    match apply_ca_nc_to_path(anchor, self.certs, self.path_idxs, depth + 1) {
+      Ok(_) => ()
+      Err(m) => {
+        self.note_policy_error(m)
+        continue
+      }
+    }
+    match self.roots.check_leaf_names(idx, leaf) {
+      Ok(_) => ()
+      Err(m) => {
+        self.note_policy_error(m)
+        continue
+      }
+    }
+    if self.sig_checks >= max_path_sig_checks {
+      self.hit_budget = true
+      return None
+    }
+    self.sig_checks = self.sig_checks + 1
+    if verify_cert_signature(cur, anchor, self.min_rsa_bits) {
+      return Some(self.roots.der(idx))
+    }
+  }
+  if depth >= max_path_depth {
+    self.note_policy_error("certificate chain too long")
+    return None
+  }
+  // Two-pass ordering: prefer intermediates whose SKI matches the child's AKI keyIdentifier,
+  // falling back to all other subject-matching candidates so missing/mismatched AKI still works.
+  let mut pass = 0
+  while pass < 2 {
+    let mut i = 1
+    while i < self.certs.length() {
+      if !self.used[i] && dn_equal(cur.issuer, self.certs[i].subject) {
+        let matched = aki_matches_ski(cur, self.certs[i])
+        if (pass == 0 && matched) || (pass == 1 && !matched) {
+          match self.try_candidate(cur, i, depth, non_self_issued) {
+            Some(der) => return Some(der)
+            None =>
+            if self.hit_budget {
+              return None
+            }
+          }
+        }
+      }
+      i = i + 1
+    }
+    pass = pass + 1
+  }
+  None
 }
 
 ///| Shared path builder: a server path when `server_name` is set, otherwise a client path.
@@ -510,51 +769,33 @@ fn verify_path(
       asn1::oid_eku_client_auth
     }
   }
-  // Walk issuer links from the leaf; intermediates come from the presented chain.
   let used = FixedArray::make(certs.length(), false)
   used[0] = true
-  let mut cur = leaf
-  let mut depth = 0
-  let mut intermediates : Array[asn1::X509Certificate] = []
-  let mut anchor_error = ""
-  while depth < 8 {
-    for idx in roots.issuers_of(cur.issuer) {
-      let anchor = roots.cert(idx)
-      if verify_cert_signature(cur, anchor, min_rsa_bits) && path_len_ok(anchor, depth) {
-        match check_validity(anchor, now_unix, "anchor") {
-          Ok(_) => {
-            check_path_policy_for(leaf, intermediates, anchor, eku_oid)?
-            roots.check_leaf_names(idx, leaf)?
-            return Ok(roots.der(idx))
-          }
-          Err(m) => anchor_error = m
-        }
-      }
-    }
-    let mut next = -1
-    let mut i = 1
-    while i < certs.length() && next < 0 {
-      let cand = certs[i]
-      if !used[i] &&
-      dn_equal(cur.issuer, cand.subject) &&
-      can_sign_certs(cand) &&
-      path_len_ok(cand, depth) &&
-      verify_cert_signature(cur, cand, min_rsa_bits) {
-        next = i
-      }
-      i = i + 1
-    }
-    if next < 0 {
-      if anchor_error.length() > 0 {
-        return Err(anchor_error)
-      }
-      return Err("certificate chain does not lead to the pinned CA")
-    }
-    check_validity(certs[next], now_unix, "intermediate")?
-    used[next] = true
-    intermediates.push(certs[next])
-    cur = certs[next]
-    depth = depth + 1
+  let path_idxs = FixedArray::make(max_path_depth + 1, 0)
+  let state = PathSearch::{
+    certs: certs,
+    roots: roots,
+    used: used,
+    path_idxs: path_idxs,
+    eku_oid: eku_oid,
+    now_unix: now_unix,
+    min_rsa_bits: min_rsa_bits,
+    sig_checks: 0,
+    hit_budget: false,
+    anchor_error: "",
+    policy_error: "",
   }
-  Err("certificate chain too long")
+  match state.dfs(0, 0, 0) {
+    Some(der) => Ok(der)
+    None =>
+    if state.hit_budget {
+      Err("certificate path search limit exceeded")
+    } else if state.anchor_error.length() > 0 {
+      Err(state.anchor_error)
+    } else if state.policy_error.length() > 0 {
+      Err(state.policy_error)
+    } else {
+      Err("certificate chain does not lead to the pinned CA")
+    }
+  }
 }
