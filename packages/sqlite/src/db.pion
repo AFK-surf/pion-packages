@@ -751,20 +751,224 @@ fn expr_references_column(expr : sqlite_sql::Expr) -> Bool {
   }
 }
 
+fn is_rowid_alias_name(name : String) -> Bool {
+  sqlite_sql::ascii_eq_ignore_case(name, "rowid") ||
+  sqlite_sql::ascii_eq_ignore_case(name, "_rowid_") ||
+  sqlite_sql::ascii_eq_ignore_case(name, "oid")
+}
+
+fn is_table_rowid_alias(table : sqlite_sql::TableSchema, name : String) -> Bool {
+  match table.find_column(name) {
+    Some(ci) => table.rowid_alias_col == Some(ci)
+    None => !table.without_rowid && is_rowid_alias_name(name)
+  }
+}
+
+fn unwrap_collate(expr : sqlite_sql::Expr) -> (sqlite_sql::Expr, Option[String]) {
+  match expr {
+    Collate(inner, cname) => {
+      let (base, _) = unwrap_collate(inner)
+      (base, Some(cname))
+    }
+    _ => (expr, None)
+  }
+}
+
+fn collation_eq(a : sqlite_verify_core::Collation, b : sqlite_verify_core::Collation) -> Bool {
+  match (a, b) {
+    (Binary, Binary) | (NoCase, NoCase) | (RTrim, RTrim) => true
+    _ => false
+  }
+}
+
+fn eq_affinity_ok(table : sqlite_sql::TableSchema, col_name : String, rhs : sqlite_sql::Expr) -> Bool {
+  guard table.find_column(col_name) is Some(ci) else { return true }
+  if !(table.columns[ci].affinity is AffText) { return true }
+  let rhs_aff = sqlite_sql::expr_affinity(rhs, [])
+  !(rhs_aff is AffNumeric || rhs_aff is AffInteger || rhs_aff is AffReal)
+}
+
+fn effective_eq_collation(table : sqlite_sql::TableSchema, col_name : String, override_name : Option[String]) -> Option[sqlite_verify_core::Collation] {
+  match override_name {
+    Some(cname) => match sqlite_sql::parse_collation(cname) {
+      Ok(c) => Some(c)
+      Err(_) => None
+    }
+    None => match table.find_column(col_name) {
+      Some(ci) => Some(table.columns[ci].collation)
+      None => Some(sqlite_verify_core::Collation::Binary)
+    }
+  }
+}
+
+fn collect_where_eq_cols(table : sqlite_sql::TableSchema, expr : sqlite_sql::Expr, out : Array[(String, sqlite_verify_core::Collation)]) -> Unit {
+  match expr {
+    Binary(And, lhs, rhs) => {
+      collect_where_eq_cols(table, lhs, out)
+      collect_where_eq_cols(table, rhs, out)
+    }
+    Binary(Eq, lhs, rhs) => {
+      let (l_base, l_coll) = unwrap_collate(lhs)
+      let (r_base, r_coll) = unwrap_collate(rhs)
+      let ov = if l_coll is Some(_) { l_coll } else { r_coll }
+      match (l_base, r_base) {
+        (Column(_, c), other) if !expr_references_column(other) => {
+          if eq_affinity_ok(table, c, other) && effective_eq_collation(table, c, ov) is Some(coll) {
+            out.push((c, coll))
+          }
+        }
+        (other, Column(_, c)) if !expr_references_column(other) => {
+          if eq_affinity_ok(table, c, other) && effective_eq_collation(table, c, ov) is Some(coll) {
+            out.push((c, coll))
+          }
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+fn eq_cols_match(cols : Array[(String, sqlite_verify_core::Collation)], name : String, want_coll : sqlite_verify_core::Collation) -> Bool {
+  for pair in cols {
+    if sqlite_sql::ascii_eq_ignore_case(pair.0, name) && collation_eq(pair.1, want_coll) { return true }
+  }
+  false
+}
+
 fn is_single_row_pk_where(catalog : StorageCatalog, table_name : String, index_hint : sqlite_sql::IndexHint, where_clause : Option[sqlite_sql::Expr]) -> Bool {
   if index_hint is NotIndexed { return false }
   guard where_clause is Some(expr) else { return false }
   guard catalog.get_table(table_name) is Some(table) else { return false }
-  let col_name = match expr {
-    Binary(Eq, Column(_, c), rhs) if !expr_references_column(rhs) => Some(c)
-    Binary(Eq, lhs, Column(_, c)) if !expr_references_column(lhs) => Some(c)
-    _ => None
+  let eq_cols : Array[(String, sqlite_verify_core::Collation)] = []
+  collect_where_eq_cols(table, expr, eq_cols)
+  if eq_cols.length() == 0 { return false }
+  if index_hint is NoIndexHint {
+    for pair in eq_cols {
+      if is_table_rowid_alias(table, pair.0) { return true }
+    }
+    if table.primary_key_columns.length() > 0 {
+      let mut all_pk = true
+      let mut i = 0
+      while i < table.primary_key_columns.length() {
+        let pk_col = table.primary_key_columns[i]
+        let want_coll = if i < table.pk_collations.length() {
+          table.pk_collations[i]
+        } else {
+          match table.find_column(pk_col) {
+            Some(ci) => table.columns[ci].collation
+            None => sqlite_verify_core::Collation::Binary
+          }
+        }
+        if !eq_cols_match(eq_cols, pk_col, want_coll) { all_pk = false; break }
+        i = i + 1
+      }
+      if all_pk { return true }
+    }
   }
-  guard col_name is Some(c) else { return false }
-  if !table.without_rowid && (sqlite_sql::ascii_eq_ignore_case(c, "rowid") || sqlite_sql::ascii_eq_ignore_case(c, "_rowid_") || sqlite_sql::ascii_eq_ignore_case(c, "oid")) {
-    return true
+  for idx in catalog.list_indexes(table_name) {
+    if index_hint is IndexedBy(hint_name) && !sqlite_sql::ascii_eq_ignore_case(idx.name, hint_name) { continue }
+    if !idx.unique || idx.where_clause is Some(_) || idx.columns.length() == 0 { continue }
+    let require_not_null = index_hint is IndexedBy(_) && idx.columns.length() > 1
+    let mut all_idx = true
+    for ic in idx.columns {
+      match ic.expr {
+        Column(_, col_name) => {
+          let want_coll = match ic.collation {
+            Some(c) => c
+            None => match table.find_column(col_name) {
+              Some(ci) => table.columns[ci].collation
+              None => sqlite_verify_core::Collation::Binary
+            }
+          }
+          if !eq_cols_match(eq_cols, col_name, want_coll) { all_idx = false; break }
+          if require_not_null {
+            match table.find_column(col_name) {
+              Some(ci) if table.columns[ci].not_null => ()
+              _ => { all_idx = false; break }
+            }
+          }
+        }
+        _ => { all_idx = false; break }
+      }
+    }
+    if all_idx { return true }
   }
-  table.primary_key_columns.length() == 1 && sqlite_sql::ascii_eq_ignore_case(table.primary_key_columns[0], c)
+  false
+}
+
+fn table_rowid_pk_has_replace(table : sqlite_sql::TableSchema, or_action : Option[sqlite_sql::ConflictAction]) -> Bool {
+  match or_action {
+    Some(Replace) => true
+    Some(_) => false
+    None => {
+      if table.pk_conflict is Replace { return true }
+      match table.rowid_alias_col {
+        Some(idx) => table.columns[idx].pk_conflict is Replace
+        None => false
+      }
+    }
+  }
+}
+
+fn insert_sets_rowid_alias(table : sqlite_sql::TableSchema, ins : sqlite_sql::InsertStmt) -> Bool {
+  if table.without_rowid || ins.source is DefaultValues { return false }
+  match ins.columns {
+    None => table.rowid_alias_col is Some(_)
+    Some(cols) => {
+      for c in cols {
+        if is_table_rowid_alias(table, c) { return true }
+      }
+      false
+    }
+  }
+}
+
+fn update_changes_rowid_alias(table : sqlite_sql::TableSchema, upd : sqlite_sql::UpdateStmt) -> Bool {
+  if table.without_rowid { return false }
+  for assign in upd.assignments {
+    for col in assign.0 {
+      if is_table_rowid_alias(table, col) { return true }
+    }
+  }
+  false
+}
+
+fn update_modifies_child_fk(table : sqlite_sql::TableSchema, upd : sqlite_sql::UpdateStmt) -> Bool {
+  if table.foreign_keys.length() == 0 { return false }
+  for fk in table.foreign_keys {
+    for fk_col in fk.columns {
+      for assign in upd.assignments {
+        for col in assign.0 {
+          if sqlite_sql::ascii_eq_ignore_case(col, fk_col) { return true }
+        }
+      }
+    }
+  }
+  false
+}
+
+fn index_is_expr_or_partial(idx : sqlite_sql::IndexMeta) -> Bool {
+  if idx.where_clause is Some(_) { return true }
+  for ic in idx.columns {
+    if !(ic.expr is Column(_, _)) { return true }
+  }
+  false
+}
+
+fn replace_hits_expr_or_partial_after_unique(catalog : StorageCatalog, table_name : String) -> Bool {
+  let indexes = catalog.list_indexes(table_name)
+  let mut seen_unique = false
+  let mut i = indexes.length() - 1
+  while i >= 0 {
+    let idx = indexes[i]
+    if idx.origin == "c" {
+      if seen_unique && index_is_expr_or_partial(idx) { return true }
+      if idx.unique { seen_unique = true }
+    }
+    i = i - 1
+  }
+  false
 }
 
 // Match C SQLite's sqlite3VdbeHalt rule: on SQLITE_FULL, roll back only the
@@ -782,14 +986,27 @@ fn stmt_uses_statement_journal(catalog : StorageCatalog, stmt : sqlite_sql::Stmt
       if has_do_update && (has_trigger_event(catalog, ins.table_name, 2) || table_has_secondary_indexes(catalog, ins.table_name) || table_has_fk_write(catalog, ins.table_name, true, true)) {
         return true
       }
-      let has_replace = ins.or_action is Some(Replace) || table_has_replace_conflict(catalog, ins.table_name)
-      has_replace && (has_trigger_event(catalog, ins.table_name, 1) || table_has_secondary_indexes(catalog, ins.table_name))
+      let has_replace = ins.or_action is Some(Replace) || (ins.or_action is None && table_has_replace_conflict(catalog, ins.table_name))
+      if !has_replace { return false }
+      if (catalog.get_recursive_triggers() && has_trigger_event(catalog, ins.table_name, 1)) || table_has_fk_write(catalog, ins.table_name, false, true) || replace_hits_expr_or_partial_after_unique(catalog, ins.table_name) {
+        return true
+      }
+      match catalog.get_table(ins.table_name) {
+        Some(table) => table_rowid_pk_has_replace(table, ins.or_action) && insert_sets_rowid_alias(table, ins) && table_has_secondary_indexes(catalog, ins.table_name)
+        None => false
+      }
     }
     Update(upd) => {
       if upd.from is Some(_) || catalog.get_view(upd.table_name) is Some(_) || has_trigger_event(catalog, upd.table_name, 2) { return true }
       if table_has_fk_write(catalog, upd.table_name, true, false) { return true }
-      let has_replace = upd.or_action is Some(Replace) || table_has_replace_conflict(catalog, upd.table_name)
-      if has_replace && (has_trigger_event(catalog, upd.table_name, 1) || table_has_secondary_indexes(catalog, upd.table_name)) { return true }
+      if catalog.get_foreign_keys() && catalog.get_table(upd.table_name) is Some(table) && update_modifies_child_fk(table, upd) { return true }
+      let has_replace = upd.or_action is Some(Replace) || (upd.or_action is None && table_has_replace_conflict(catalog, upd.table_name))
+      if has_replace {
+        if (catalog.get_recursive_triggers() && has_trigger_event(catalog, upd.table_name, 1)) || table_has_fk_write(catalog, upd.table_name, false, true) || replace_hits_expr_or_partial_after_unique(catalog, upd.table_name) { return true }
+        if catalog.get_table(upd.table_name) is Some(table) && table_rowid_pk_has_replace(table, upd.or_action) && update_changes_rowid_alias(table, upd) && table_has_secondary_indexes(catalog, upd.table_name) {
+          return true
+        }
+      }
       !is_single_row_pk_where(catalog, upd.table_name, upd.index_hint, upd.where_clause)
     }
     Delete(del) => {
