@@ -13,6 +13,20 @@ struct TriggerRows {
   new_row : Option[Row]
 }
 
+enum TriggerBodyPlanEntry {
+  Pending
+  NoPlan
+  CachedPlan(PreparedDmlPlan)
+}
+
+struct TriggerBodyPlanScope {
+  mut plans : Option[Map[Int, Array[TriggerBodyPlanEntry]]]
+}
+
+fn TriggerBodyPlanScope::empty() -> TriggerBodyPlanScope {
+  TriggerBodyPlanScope::{ plans: None }
+}
+
 struct ExecCtx {
   trigger_depth : Int
   active_triggers : Array[String]
@@ -21,14 +35,15 @@ struct ExecCtx {
   root_params : Option[QueryParams]
   ext : CatalogExtHooks
   constraint_cache : Option[ConstraintCache]
+  trigger_body_plans : TriggerBodyPlanScope
 }
 
 fn ExecCtx::root() -> ExecCtx {
-  ExecCtx::{ trigger_depth: 0, active_triggers: [], inherited_or: None, trigger_rows: None, root_params: None, ext: CatalogExtHooks::none(), constraint_cache: None }
+  ExecCtx::{ trigger_depth: 0, active_triggers: [], inherited_or: None, trigger_rows: None, root_params: None, ext: CatalogExtHooks::none(), constraint_cache: None, trigger_body_plans: TriggerBodyPlanScope::empty() }
 }
 
 fn ExecCtx::root_with_ext(ext : CatalogExtHooks, constraint_cache : Option[ConstraintCache]) -> ExecCtx {
-  ExecCtx::{ trigger_depth: 0, active_triggers: [], inherited_or: None, trigger_rows: None, root_params: None, ext, constraint_cache }
+  ExecCtx::{ trigger_depth: 0, active_triggers: [], inherited_or: None, trigger_rows: None, root_params: None, ext, constraint_cache, trigger_body_plans: TriggerBodyPlanScope::empty() }
 }
 
 fn ExecCtx::with_trigger(
@@ -44,7 +59,7 @@ fn ExecCtx::with_trigger(
   }
   next_active.push(trig_name)
   let next_or = match self.inherited_or { Some(a) => Some(a); None => stmt_or }
-  ExecCtx::{ trigger_depth: self.trigger_depth + 1, active_triggers: next_active, inherited_or: next_or, trigger_rows: Some(rows), root_params: Some(base_params), ext: self.ext, constraint_cache: self.constraint_cache }
+  ExecCtx::{ trigger_depth: self.trigger_depth + 1, active_triggers: next_active, inherited_or: next_or, trigger_rows: Some(rows), root_params: Some(base_params), ext: self.ext, constraint_cache: self.constraint_cache, trigger_body_plans: self.trigger_body_plans }
 }
 
 fn ExecCtx::is_trigger_active(self : ExecCtx, trig_name : String) -> Bool {
@@ -968,6 +983,197 @@ fn row_matches_terms(row : Row, terms : Array[EqualityTerm]) -> Bool {
   true
 }
 
+struct ExplicitUniqueSlot {
+  col_idx : Int
+  affinity : Affinity
+  collation : sqlite_verify_core::Collation
+}
+
+struct CompiledExplicitUnique {
+  ix : IndexMeta
+  simple_slots : Option[Array[ExplicitUniqueSlot]]
+  col_names : Array[String]
+  detail : String
+  conflict_id : String
+}
+
+struct AutoUniqueTermSlot {
+  col_idx : Int
+  affinity : Affinity
+  collation : sqlite_verify_core::Collation
+}
+
+struct CompiledAutoUnique {
+  columns : Array[String]
+  slots : Array[AutoUniqueTermSlot]
+  action : ConflictAction
+  conflict_id : String
+  message : String
+  rowid_alias_slot : Option[Int]
+  best_index_name : Option[String]
+  best_index_slot_order : Array[Int]
+}
+
+struct UniqueProbePlan {
+  indexes : Array[IndexMeta]
+  explicit_uniques : Array[CompiledExplicitUnique]
+  auto_uniques : Array[CompiledAutoUnique]
+}
+
+fn same_index_list(a : Array[IndexMeta], b : Array[IndexMeta]) -> Bool {
+  if a.length() != b.length() { return false }
+  let mut i = 0
+  while i < a.length() {
+    if !physical_equal(a[i], b[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn compile_unique_probe_plan(
+  schema : TableSchema,
+  indexes : Array[IndexMeta],
+  constraint_cache : Option[ConstraintCache],
+) -> UniqueProbePlan {
+  let explicit_uniques : Array[CompiledExplicitUnique] = []
+  let mut i = indexes.length() - 1
+  while i >= 0 {
+    let ix = indexes[i]
+    i = i - 1
+    if !ix.unique || ix.origin != "c" { continue }
+    let mut simple_slots : Option[Array[ExplicitUniqueSlot]] = None
+    if ix.where_clause is None && ix.columns.length() > 0 {
+      let slots : Array[ExplicitUniqueSlot] = []
+      let mut all_simple = true
+      for ic in ix.columns {
+        match ic.expr {
+          Column(None, cname) => match schema.find_column(cname) {
+            Some(cidx) => {
+              let col_def = schema.columns[cidx]
+              let coll = match ic.collation { Some(c) => c; None => col_def.collation }
+              slots.push(ExplicitUniqueSlot::{ col_idx: cidx, affinity: col_def.affinity, collation: coll })
+            }
+            None => { all_simple = false; break }
+          }
+          _ => { all_simple = false; break }
+        }
+      }
+      if all_simple { simple_slots = Some(slots) }
+    }
+    let ix_col_names : Array[String] = []
+    let qualified = StringBuilder::new()
+    for ic in ix.columns {
+      if ic.expr is Column(_, cname) {
+        if ix_col_names.length() > 0 { qualified.write_string(", ") }
+        ix_col_names.push(cname)
+        qualified.write_string(schema.name + "." + cname)
+      }
+    }
+    let detail = if ix_col_names.length() == ix.columns.length() { qualified.to_string() } else { "index '" + ix.name + "'" }
+    explicit_uniques.push(CompiledExplicitUnique::{
+      ix,
+      simple_slots,
+      col_names: ix_col_names,
+      detail,
+      conflict_id: "idx:" + ascii_lower_string(ix.name),
+    })
+  }
+  let mut any_partial_index = false
+  for ix in indexes {
+    if ix.where_clause is Some(_) { any_partial_index = true; break }
+  }
+  let auto_uniques : Array[CompiledAutoUnique] = []
+  for auto_index in normalized_autoindexes(schema, constraint_cache) {
+    let ucols = auto_index.columns
+    let ucolls = auto_index.collations
+    let slots : Array[AutoUniqueTermSlot] = []
+    let mut rowid_alias_slot : Option[Int] = None
+    for k, cname in ucols {
+      if schema.find_column(cname) is Some(idx) {
+        let collation = if k < ucolls.length() { ucolls[k] } else { schema.columns[idx].collation }
+        if !schema.without_rowid && rowid_alias_slot is None && schema.rowid_alias_col is Some(alias) && idx == alias {
+          rowid_alias_slot = Some(slots.length())
+        }
+        slots.push(AutoUniqueTermSlot::{ col_idx: idx, affinity: schema.columns[idx].affinity, collation })
+      }
+    }
+    if slots.length() == 0 { continue }
+    let mut best_index_name : Option[String] = None
+    let mut best_order : Array[Int] = []
+    if rowid_alias_slot is None {
+      for index in indexes {
+        if index.where_clause is Some(_) { continue }
+        let order : Array[Int] = []
+        for column in index.columns {
+          guard column.expr is Column(_, name) && schema.find_column(name) is Some(cidx) else { break }
+          let collation = match column.collation { Some(coll) => coll; None => schema.columns[cidx].collation }
+          let mut matched_si = -1
+          for si, s in slots {
+            if s.col_idx == cidx && collations_equal(s.collation, collation) {
+              matched_si = si
+              break
+            }
+          }
+          if matched_si < 0 { break }
+          order.push(matched_si)
+          if order.length() >= slots.length() { break }
+        }
+        if order.length() > best_order.length() {
+          best_index_name = Some(index.name)
+          best_order = order
+          if best_order.length() == slots.length() { break }
+        }
+      }
+      if any_partial_index && best_order.length() < slots.length() {
+        best_index_name = None
+        best_order = []
+      }
+    }
+    let (cid, msg) = match auto_index.kind {
+      PkTarget(_) => ("pk", "UNIQUE constraint failed: PRIMARY KEY on " + schema.name)
+      ColUniqueTarget(cname) => ("col:" + ascii_lower_string(cname), "UNIQUE constraint failed: " + schema.name + "." + cname)
+      TableUniqueTarget(ui) => ("uq:" + ui.to_string(), "UNIQUE constraint failed on " + schema.name)
+      _ => ("", "UNIQUE constraint failed on " + schema.name)
+    }
+    auto_uniques.push(CompiledAutoUnique::{
+      columns: ucols,
+      slots,
+      action: auto_index.action,
+      conflict_id: cid,
+      message: msg,
+      rowid_alias_slot,
+      best_index_name,
+      best_index_slot_order: best_order,
+    })
+  }
+  UniqueProbePlan::{ indexes, explicit_uniques, auto_uniques }
+}
+
+fn get_unique_probe_plan[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  constraint_cache : Option[ConstraintCache],
+) -> UniqueProbePlan {
+  let indexes = catalog.list_indexes(schema.name)
+  if constraint_cache is Some(active) && active.unique_probes.get(schema.name) is Some((prev_schema, prev_indexes, plan)) &&
+  physical_equal(prev_schema, schema) && same_index_list(prev_indexes, indexes) {
+    return plan
+  }
+  let plan = compile_unique_probe_plan(schema, indexes, constraint_cache)
+  if constraint_cache is Some(active) {
+    if active.unique_probes.length() >= 256 { active.unique_probes.clear() }
+    active.unique_probes.set(schema.name, (schema, indexes, plan))
+  }
+  plan
+}
+
+fn row_matches_auto_slots(row : Row, cand_vals : Array[Value], slots : Array[AutoUniqueTermSlot]) -> Bool {
+  for s in slots {
+    if compare_values(row.values[s.col_idx], cand_vals[s.col_idx], s.collation) != 0 { return false }
+  }
+  true
+}
+
 fn find_unique_conflicts[C : ReadCatalog](
   catalog : C,
   schema : TableSchema,
@@ -977,6 +1183,7 @@ fn find_unique_conflicts[C : ReadCatalog](
   params : QueryParams,
   ctx : EvalCtx,
   constraint_cache : Option[ConstraintCache],
+  probe_plan : Option[UniqueProbePlan] = None,
 ) -> Result[Array[UniqueConflict], SqlError] {
   let conflicts : Array[UniqueConflict] = []
   // 1. Rowid / INTEGER PRIMARY KEY uniqueness.
@@ -995,42 +1202,30 @@ fn find_unique_conflicts[C : ReadCatalog](
       })
     }
   }
-  let indexes = catalog.list_indexes(schema.name)
+  let plan = match probe_plan {
+    Some(p) => p
+    None => get_unique_probe_plan(catalog, schema, constraint_cache)
+  }
   let mut bcols_cache : Option[Array[BoundCol]] = None
   // New explicit indexes precede older indexes in SQLite's constraint checks.
-  let mut i = indexes.length() - 1
-  while i >= 0 {
-    let ix = indexes[i]
-    i = i - 1
-    if !ix.unique || ix.origin != "c" { continue }
+  for eu in plan.explicit_uniques {
+    let ix = eu.ix
     let mut simple_values : Option[Array[Value]] = None
     let mut simple_has_null = false
-    if ix.where_clause is None && ix.columns.length() > 0 {
-      let vals : Array[Value] = []
+    if eu.simple_slots is Some(slots) {
+      let vals : Array[Value] = Array::with_capacity(slots.length())
       let mut all_simple = true
-      for ic in ix.columns {
-        match ic.expr {
-          Column(None, cname) => {
-            match schema.find_column(cname) {
-              Some(cidx) => {
-                let v = candidate.values[cidx]
-                if v.is_null() {
-                  simple_has_null = true
-                  break
-                }
-                let col_def = schema.columns[cidx]
-                let coll = match ic.collation { Some(c) => c; None => col_def.collation }
-                if !index_seek_preserves_value(v, col_def.affinity, coll) {
-                  all_simple = false
-                  break
-                }
-                vals.push(v)
-              }
-              None => { all_simple = false; break }
-            }
-          }
-          _ => { all_simple = false; break }
+      for s in slots {
+        let v = candidate.values[s.col_idx]
+        if v.is_null() {
+          simple_has_null = true
+          break
         }
+        if !index_seek_preserves_value(v, s.affinity, s.collation) {
+          all_simple = false
+          break
+        }
+        vals.push(v)
       }
       if simple_has_null { continue }
       if all_simple { simple_values = Some(vals) }
@@ -1073,61 +1268,68 @@ fn find_unique_conflicts[C : ReadCatalog](
         _ => Ok(false)
       }
     })? is Some(row) {
-      let ix_col_names : Array[String] = []
-      let qualified = StringBuilder::new()
-      for ic in ix.columns {
-        if ic.expr is Column(_, cname) {
-          if ix_col_names.length() > 0 { qualified.write_string(", ") }
-          ix_col_names.push(cname)
-          qualified.write_string(schema.name + "." + cname)
-        }
-      }
-      let detail = if ix_col_names.length() == ix.columns.length() { qualified.to_string() } else { "index '" + ix.name + "'" }
       conflicts.push(UniqueConflict::{
         conflicting_row: row,
-        constraint_cols: ix_col_names,
+        constraint_cols: eu.col_names,
         action: resolve_conflict_action(stmt_or, Abort),
-        message: "UNIQUE constraint failed: " + detail,
+        message: "UNIQUE constraint failed: " + eu.detail,
         index_name: Some(ix.name),
         is_rowid_conflict: false,
-        conflict_id: "idx:" + ascii_lower_string(ix.name),
+        conflict_id: eu.conflict_id,
       })
     }
   }
   // Automatic indexes follow explicit indexes in SQLite constraint order.
-  for auto_index in normalized_autoindexes(schema, constraint_cache) {
-    let kind = auto_index.kind
-    let ucols = auto_index.columns
-    let ucolls = auto_index.collations
-    let uact = auto_index.action
-    let terms : Array[EqualityTerm] = []
+  for au in plan.auto_uniques {
     let mut has_null = false
-    for k, cname in ucols {
-      if schema.find_column(cname) is Some(idx) {
-        let value = candidate.values[idx]
-        if value.is_null() { has_null = true; break }
-        let collation = if k < ucolls.length() { ucolls[k] } else { schema.columns[idx].collation }
-        terms.push(EqualityTerm::{ column: idx, value, collation })
+    for s in au.slots {
+      if candidate.values[s.col_idx].is_null() { has_null = true; break }
+    }
+    if has_null { continue }
+    let mut fast_probe : Option[ConstraintProbe] = None
+    if au.rowid_alias_slot is Some(k) {
+      let rid_v = candidate.values[au.slots[k].col_idx]
+      let id = match rid_v {
+        Integer(value) => Some(value)
+        Real(value) => double_to_exact_i64(value)
+        _ => None
+      }
+      fast_probe = Some(SeekRowid(id))
+    } else if au.best_index_name is Some(ix_name) {
+      let prefix : Array[Value] = Array::with_capacity(au.best_index_slot_order.length())
+      let mut all_ok = true
+      for si in au.best_index_slot_order {
+        let s = au.slots[si]
+        let v = candidate.values[s.col_idx]
+        if !index_seek_preserves_value(v, s.affinity, s.collation) {
+          all_ok = false
+          break
+        }
+        prefix.push(v)
+      }
+      if all_ok { fast_probe = Some(SeekIndex(ix_name, prefix)) }
+    }
+    let probe = match fast_probe {
+      Some(p) => p
+      None => {
+        let terms : Array[EqualityTerm] = Array::with_capacity(au.slots.length())
+        for s in au.slots {
+          terms.push(EqualityTerm::{ column: s.col_idx, value: candidate.values[s.col_idx], collation: s.collation })
+        }
+        equality_probe(schema, plan.indexes, terms)
       }
     }
-    if has_null || terms.length() == 0 { continue }
-    let probe = equality_probe(schema, indexes, terms)
-    if first_constraint_match(catalog, schema, probe, ignore_row, fn(row) { Ok(row_matches_terms(row, terms)) })? is Some(row) {
-      let (cid, msg) =
-      match kind {
-        PkTarget(_) => ("pk", "UNIQUE constraint failed: PRIMARY KEY on " + schema.name)
-        ColUniqueTarget(cname) => ("col:" + ascii_lower_string(cname), "UNIQUE constraint failed: " + schema.name + "." + cname)
-        TableUniqueTarget(ui) => ("uq:" + ui.to_string(), "UNIQUE constraint failed on " + schema.name)
-        _ => ("", "UNIQUE constraint failed on " + schema.name)
-      }
+    if first_constraint_match(catalog, schema, probe, ignore_row, fn(row) {
+      Ok(row_matches_auto_slots(row, candidate.values, au.slots))
+    })? is Some(row) {
       conflicts.push(UniqueConflict::{
         conflicting_row: row,
-        constraint_cols: ucols,
-        action: resolve_conflict_action(stmt_or, uact),
-        message: msg,
+        constraint_cols: au.columns,
+        action: resolve_conflict_action(stmt_or, au.action),
+        message: au.message,
         index_name: None,
         is_rowid_conflict: false,
-        conflict_id: cid,
+        conflict_id: au.conflict_id,
       })
     }
   }
@@ -1834,6 +2036,7 @@ fn apply_parent_fk_delete[C : ReadCatalog + WriteCatalog](
         root_params: ctx.root_params,
         ext: ctx.ext,
         constraint_cache: ctx.constraint_cache,
+        trigger_body_plans: ctx.trigger_body_plans,
       }
       match fk.on_delete {
         Restrict => return Err(Constraint("FOREIGN KEY constraint failed"))
@@ -1948,6 +2151,7 @@ fn apply_parent_fk_update[C : ReadCatalog + WriteCatalog](
         root_params: ctx.root_params,
         ext: ctx.ext,
         constraint_cache: ctx.constraint_cache,
+        trigger_body_plans: ctx.trigger_body_plans,
       }
       match fk.on_update {
         NoAction | Restrict => ()
@@ -2053,6 +2257,7 @@ fn TriggerCompileState::alloc_slot(self : TriggerCompileState, is_new : Bool, co
 }
 
 struct CompiledTrigger {
+  template_id : Int
   tr : TriggerSchema
   schema : TableSchema
   has_old : Bool
@@ -2679,6 +2884,7 @@ fn compile_trigger_pass[C : ReadCatalog](
   }
   (
     CompiledTrigger::{
+      template_id: 0,
       tr,
       schema,
       has_old,
@@ -2714,12 +2920,15 @@ fn get_or_compile_trigger[C : ReadCatalog](
     }
   }
   let (compiled0, has_existing_param) = compile_trigger_pass(catalog, ext, tr, schema, has_old, has_new, false)
-  let compiled = if has_existing_param {
+  let compiled_raw = if has_existing_param {
     compile_trigger_pass(catalog, ext, tr, schema, has_old, has_new, true).0
   } else {
     compiled0
   }
-  if !compiled.catalog_dependent && cache is Some(active) {
+  if !compiled_raw.catalog_dependent && cache is Some(active) {
+    let tid = active.next_template_id
+    active.next_template_id = tid + 1
+    let compiled = CompiledTrigger::{ ..compiled_raw, template_id: tid }
     if active.trigger_templates.length() >= 256 { active.trigger_templates.clear() }
     match active.trigger_templates.get(tr.name) {
       Some(list) => {
@@ -2738,8 +2947,9 @@ fn get_or_compile_trigger[C : ReadCatalog](
       }
       None => active.trigger_templates.set(tr.name, [compiled])
     }
+    return compiled
   }
-  compiled
+  compiled_raw
 }
 
 fn build_trigger_params(
@@ -2816,6 +3026,166 @@ fn trigger_matches_event(tr_ev : TriggerEvent, kind : Int, updated_cols : Array[
   }
 }
 
+fn classify_table_triggers(
+  triggers : Array[TriggerSchema],
+  event_kind : Int,
+  updated_cols : Array[String],
+) -> (Bool, Bool) {
+  let mut has_before = false
+  let mut has_after = false
+  for tr in triggers {
+    if trigger_matches_event(tr.event, event_kind, updated_cols) {
+      match tr.timing {
+        Before => has_before = true
+        After => has_after = true
+        InsteadOf => ()
+      }
+    }
+  }
+  (has_before, has_after)
+}
+
+struct CachedTriggerBodyPlan {
+  target_name : String
+  schema : TableSchema
+  indexes : Array[IndexMeta]
+  triggers : Array[TriggerSchema]
+  ext : CatalogExtHooks
+  plan : PreparedDmlPlan
+}
+
+fn same_trigger_list(a : Array[TriggerSchema], b : Array[TriggerSchema]) -> Bool {
+  if a.length() != b.length() { return false }
+  let mut i = 0
+  while i < a.length() {
+    if !physical_equal(a[i], b[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn trigger_body_target_name(stmt : Stmt) -> Option[String] {
+  match stmt {
+    Insert(ins) => Some(ins.table_name)
+    Update(upd) => Some(upd.table_name)
+    Delete(del) => Some(del.table_name)
+    _ => None
+  }
+}
+
+fn make_cached_trigger_body_plan[C : ReadCatalog](
+  catalog : C,
+  target_name : String,
+  ext : CatalogExtHooks,
+  plan : PreparedDmlPlan,
+) -> CachedTriggerBodyPlan {
+  match plan {
+    DmlInsert(p) => CachedTriggerBodyPlan::{
+      target_name, schema: p.schema, indexes: p.unique_probe.indexes, triggers: p.table_triggers, ext, plan,
+    }
+    DmlUpdate(p) => CachedTriggerBodyPlan::{
+      target_name, schema: p.schema, indexes: p.unique_probe.indexes, triggers: p.table_triggers, ext, plan,
+    }
+    DmlDelete(p) => CachedTriggerBodyPlan::{
+      target_name, schema: p.schema, indexes: catalog.list_indexes(p.schema.name), triggers: p.table_triggers, ext, plan,
+    }
+  }
+}
+
+fn cached_trigger_body_plan_valid[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  entry : CachedTriggerBodyPlan,
+  ext : CatalogExtHooks,
+) -> Bool {
+  if !physical_equal(entry.ext.has_scalar_ext, ext.has_scalar_ext) ||
+  !physical_equal(entry.ext.has_aggregate_ext, ext.has_aggregate_ext) ||
+  !physical_equal(entry.ext.scalar_ext_deterministic, ext.scalar_ext_deterministic) ||
+  !physical_equal(entry.ext.is_virtual_table, ext.is_virtual_table) {
+    return false
+  }
+  if catalog.get_view(entry.target_name) is Some(_) { return false }
+  guard catalog.get_table(entry.target_name) is Some(live_schema) &&
+  physical_equal(live_schema, entry.schema) else { return false }
+  if !same_index_list(catalog.list_indexes(entry.schema.name), entry.indexes) { return false }
+  same_trigger_list(catalog.list_triggers(entry.schema.name), entry.triggers)
+}
+
+fn execute_trigger_body_stmt[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  compiled : CompiledTrigger,
+  body_idx : Int,
+  bstmt : Stmt,
+  trig_params : QueryParams,
+  next_ctx : ExecCtx,
+) -> Result[ExecResult, SqlError] {
+  if compiled.template_id > 0 && trigger_body_target_name(bstmt) is Some(target_name) {
+    let plans_map = match next_ctx.trigger_body_plans.plans {
+      Some(m) => m
+      None => {
+        let m : Map[Int, Array[TriggerBodyPlanEntry]] = Map::new()
+        next_ctx.trigger_body_plans.plans = Some(m)
+        m
+      }
+    }
+    let slots = match plans_map.get(compiled.template_id) {
+      Some(arr) => arr
+      None => {
+        let arr : Array[TriggerBodyPlanEntry] = Array::with_capacity(compiled.body.length())
+        let mut k = 0
+        while k < compiled.body.length() {
+          arr.push(Pending)
+          k = k + 1
+        }
+        plans_map.set(compiled.template_id, arr)
+        arr
+      }
+    }
+    match slots[body_idx] {
+      CachedPlan(plan) => return execute_dml_with_plan_ctx(catalog, bstmt, trig_params, next_ctx, plan)
+      NoPlan => return execute_stmt_internal(catalog, bstmt, trig_params, next_ctx)
+      Pending => {
+        if next_ctx.constraint_cache is Some(cc) &&
+        cc.trigger_body_plans.get(compiled.template_id) is Some(cached_arr) &&
+        body_idx < cached_arr.length() &&
+        cached_arr[body_idx] is Some(entry) &&
+        cached_trigger_body_plan_valid(catalog, entry, next_ctx.ext) {
+          slots[body_idx] = CachedPlan(entry.plan)
+          return execute_dml_with_plan_ctx(catalog, bstmt, trig_params, next_ctx, entry.plan)
+        }
+        match prepare_dml_plan(catalog, bstmt, next_ctx.ext) {
+          Ok(Some(plan)) => {
+            slots[body_idx] = CachedPlan(plan)
+            if next_ctx.constraint_cache is Some(cc) {
+              if cc.trigger_body_plans.length() >= 256 { cc.trigger_body_plans.clear() }
+              let cached_arr = match cc.trigger_body_plans.get(compiled.template_id) {
+                Some(arr) => arr
+                None => {
+                  let arr : Array[Option[CachedTriggerBodyPlan]] = Array::with_capacity(compiled.body.length())
+                  let mut k = 0
+                  while k < compiled.body.length() {
+                    arr.push(None)
+                    k = k + 1
+                  }
+                  cc.trigger_body_plans.set(compiled.template_id, arr)
+                  arr
+                }
+              }
+              cached_arr[body_idx] = Some(make_cached_trigger_body_plan(catalog, target_name, next_ctx.ext, plan))
+            }
+            return execute_dml_with_plan_ctx(catalog, bstmt, trig_params, next_ctx, plan)
+          }
+          Ok(None) => {
+            slots[body_idx] = NoPlan
+            return execute_stmt_internal(catalog, bstmt, trig_params, next_ctx)
+          }
+          Err(_) => return execute_stmt_internal(catalog, bstmt, trig_params, next_ctx)
+        }
+      }
+    }
+  }
+  execute_stmt_internal(catalog, bstmt, trig_params, next_ctx)
+}
+
 ///| Fires all matching BEFORE, AFTER, or INSTEAD OF triggers for a single row.
 ///| timing_want: 0 = BEFORE, 1 = AFTER, 2 = INSTEAD OF.
 fn fire_triggers[C : ReadCatalog + WriteCatalog](
@@ -2890,8 +3260,9 @@ fn fire_triggers[C : ReadCatalog + WriteCatalog](
       }
       if should_fire {
         let next_ctx = ctx.with_trigger(tr.name, stmt_or, TriggerRows::{ schema, old_row, new_row }, base_params)
-        for bstmt in compiled.body {
-          match execute_stmt_internal(catalog, bstmt, trig_params, next_ctx) {
+        let mut bsi = 0
+        while bsi < compiled.body.length() {
+          match execute_trigger_body_stmt(catalog, compiled, bsi, compiled.body[bsi], trig_params, next_ctx) {
             Ok(_) => ()
             Err(TriggerRaise(RaiseIgnore, _)) => {
               catalog.set_last_insert_rowid(saved_last_rowid)
@@ -2904,6 +3275,7 @@ fn fire_triggers[C : ReadCatalog + WriteCatalog](
               return Err(e)
             }
           }
+          bsi = bsi + 1
         }
       }
     }
@@ -3604,15 +3976,20 @@ struct NormalizedAutoindex {
 pub struct ConstraintCache {
   priv entries : Map[String, (TableSchema, Array[NormalizedAutoindex])]
   priv trigger_templates : Map[String, Array[CompiledTrigger]]
+  priv mut next_template_id : Int
+  priv unique_probes : Map[String, (TableSchema, Array[IndexMeta], UniqueProbePlan)]
+  priv trigger_body_plans : Map[Int, Array[Option[CachedTriggerBodyPlan]]]
 }
 
 pub fn ConstraintCache::new() -> ConstraintCache {
-  ConstraintCache::{ entries: Map::new(), trigger_templates: Map::new() }
+  ConstraintCache::{ entries: Map::new(), trigger_templates: Map::new(), next_template_id: 1, unique_probes: Map::new(), trigger_body_plans: Map::new() }
 }
 
 pub fn ConstraintCache::clear(self : ConstraintCache) -> Unit {
   self.entries.clear()
   self.trigger_templates.clear()
+  self.unique_probes.clear()
+  self.trigger_body_plans.clear()
 }
 
 fn normalized_autoindexes(
@@ -3880,8 +4257,9 @@ fn exec_insert[C : ReadCatalog + WriteCatalog](
       DoNothing => ()
     }
   }
+  let table_triggers = catalog.list_triggers(schema.name)
   let mut has_insert_trigger = false
-  for tr in catalog.list_triggers(schema.name) {
+  for tr in table_triggers {
     if tr.event is TrigInsert {
       has_insert_trigger = true
       break
@@ -3944,6 +4322,7 @@ fn exec_insert[C : ReadCatalog + WriteCatalog](
     upsert_ctx,
     stmt_changes_box,
     ret_rows,
+    prelisted_triggers=Some(table_triggers),
   )
   match run_res {
     Ok(last_rid) => {
@@ -4098,6 +4477,7 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
   stmt_changes_box : Array[Int64],
   ret_rows : Array[Array[Value]],
   prepared_insert : Option[PreparedInsertPlan] = None,
+  prelisted_triggers : Option[Array[TriggerSchema]] = None,
 ) -> Result[Int64, SqlError] {
   let virtual_table = ext_is_vtab(ctx.ext, schema.name)
   let mut last_rid = catalog.get_last_insert_rowid()
@@ -4127,26 +4507,22 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
   }
   let upsert_eval_ctx = if ins.on_conflict.length() > 0 { EvalCtx::{ ..upsert_ctx, update_cache: Some(cache) } } else { upsert_ctx }
   let is_default_values = match ins.source { DefaultValues => true; _ => false }
-  let (supplied, table_triggers, has_before_ins, has_after_ins, bound_ret) = match prepared_insert {
-    Some(p) => (p.supplied, p.table_triggers, p.has_before_ins, p.has_after_ins, p.bound_ret)
+  let (supplied, table_triggers, has_before_ins, has_after_ins, bound_ret, unique_probe) = match prepared_insert {
+    Some(p) => (p.supplied, p.table_triggers, p.has_before_ins, p.has_after_ins, p.bound_ret, p.unique_probe)
     None => {
       let sup : Array[Bool] = []
       for _ in schema.columns { sup.push(false) }
       if !is_default_values {
         for slot in target_col_idxs { if slot >= 0 { sup[slot] = true } }
       }
-      let trigs = catalog.list_triggers(schema.name)
-      let mut hbi = false
-      let mut hai = false
-      for tr in trigs {
-        if tr.event is TrigInsert {
-          match tr.timing { Before => hbi = true; After => hai = true; InsteadOf => () }
-        }
-      }
+      let trigs = match prelisted_triggers { Some(ts) => ts; None => catalog.list_triggers(schema.name) }
+      let (hbi, hai) = classify_table_triggers(trigs, 0, [])
       let bret = if ins.returning.length() > 0 { Some(bind_returning(schema, alias, ins.returning)?) } else { None }
-      (sup, trigs, hbi, hai, bret)
+      let uprobe = get_unique_probe_plan(catalog, schema, ctx.constraint_cache)
+      (sup, trigs, hbi, hai, bret, uprobe)
     }
   }
+  let is_autoinc = match schema.rowid_alias_col { Some(pk_idx) => schema.columns[pk_idx].autoincrement; None => false }
   let mut ri = 0
   while ri < input_rows.length() {
     let raw_in = input_rows[ri]
@@ -4228,20 +4604,16 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
     }
     // Bump sqlite_sequence for AUTOINCREMENT immediately after rowid allocation (before NOT NULL/CHECK),
     // matching SQLite 3.55.0 where INSERT OR IGNORE failing NOT NULL still advances sqlite_sequence!
-    match schema.rowid_alias_col {
-      Some(pk_idx) =>
-      if schema.columns[pk_idx].autoincrement {
-        match final_rowid {
-          Some(rid) => {
-            let cur_seq = catalog.get_sqlite_sequence(schema.name)
-            if rid > cur_seq {
-              catalog.set_sqlite_sequence(schema.name, rid)
-            }
+    if is_autoinc {
+      match final_rowid {
+        Some(rid) => {
+          let cur_seq = catalog.get_sqlite_sequence(schema.name)
+          if rid > cur_seq {
+            catalog.set_sqlite_sequence(schema.name, rid)
           }
-          None => ()
         }
+        None => ()
       }
-      None => ()
     }
     // Validate NOT NULL & CHECK (with allocated IPK visible to CHECK!).
     if validate_not_null_and_check(catalog, schema, vals, final_rowid, eff_or, params, ins_eval_ctx)? is Some((nn_act, nn_error)) {
@@ -4251,7 +4623,7 @@ fn exec_insert_rows[C : ReadCatalog + WriteCatalog](
       }
     }
     // Check UNIQUE / PRIMARY KEY conflicts.
-    let conflicts = find_unique_conflicts(catalog, schema, Row::{ rowid: final_rowid, values: vals }, None, eff_or, params, ins_eval_ctx, ctx.constraint_cache)?
+    let conflicts = find_unique_conflicts(catalog, schema, Row::{ rowid: final_rowid, values: vals }, None, eff_or, params, ins_eval_ctx, ctx.constraint_cache, probe_plan=Some(unique_probe))?
     if conflicts.length() > 0 {
       // Match ON CONFLICT clauses in declaration order across ALL conflicts on this row using bound targets!
       let mut handled_by_upsert = false
@@ -4434,12 +4806,18 @@ fn update_single_row[C : ReadCatalog + WriteCatalog](
   stmt_or : Option[ConflictAction],
   params : QueryParams,
   ctx : ExecCtx,
+  prelisted_triggers : Option[Array[TriggerSchema]] = None,
+  has_before : Bool = true,
+  has_after : Bool = true,
+  probe_plan : Option[UniqueProbePlan] = None,
 ) -> Result[Option[Row], SqlError] {
   let cand_row = Row::{ rowid: new_rowid, values: new_vals }
   // 1. BEFORE UPDATE triggers.
-  let keep = fire_triggers(catalog, schema, 0, 2, updated_cols, Some(old_row), Some(cand_row), stmt_or, params, ctx)?
-  if !keep {
-    return Ok(None)
+  if has_before {
+    let keep = fire_triggers(catalog, schema, 0, 2, updated_cols, Some(old_row), Some(cand_row), stmt_or, params, ctx, prelisted=prelisted_triggers)?
+    if !keep {
+      return Ok(None)
+    }
   }
   // 2. NOT NULL & CHECK.
   let eval_ctx = EvalCtx::empty().with_ext(ctx.ext)
@@ -4450,7 +4828,7 @@ fn update_single_row[C : ReadCatalog + WriteCatalog](
     }
   }
   // 3. UNIQUE / PRIMARY KEY conflicts (ignoring old_row).
-  let conflicts = find_unique_conflicts(catalog, schema, Row::{ rowid: new_rowid, values: new_vals }, Some(old_row), stmt_or, params, eval_ctx, ctx.constraint_cache)?
+  let conflicts = find_unique_conflicts(catalog, schema, Row::{ rowid: new_rowid, values: new_vals }, Some(old_row), stmt_or, params, eval_ctx, ctx.constraint_cache, probe_plan=probe_plan)?
   if conflicts.length() > 0 {
     let c0 = first_ordinary_conflict(conflicts)
     match c0.action {
@@ -4467,7 +4845,7 @@ fn update_single_row[C : ReadCatalog + WriteCatalog](
             }
           }
           if !already {
-            let _ = delete_single_row(catalog, schema, cf.conflicting_row, params, ctx, fire_del)?
+            let _ = delete_single_row(catalog, schema, cf.conflicting_row, params, ctx, fire_del, prelisted_triggers=prelisted_triggers)?
             deleted.push(cf.conflicting_row)
           }
         }
@@ -4501,7 +4879,9 @@ fn update_single_row[C : ReadCatalog + WriteCatalog](
   // 5. Parent FOREIGN KEY ON UPDATE cascades/restricts & incremental counter updates.
   apply_parent_fk_update(catalog, schema, old_row, updated, params, ctx)?
   // 6. AFTER UPDATE triggers.
-  let _ = fire_triggers(catalog, schema, 1, 2, updated_cols, Some(old_row), Some(updated), stmt_or, params, ctx)?
+  if has_after {
+    let _ = fire_triggers(catalog, schema, 1, 2, updated_cols, Some(old_row), Some(updated), stmt_or, params, ctx, prelisted=prelisted_triggers)?
+  }
   Ok(Some(updated))
 }
 
@@ -4512,9 +4892,12 @@ fn delete_single_row[C : ReadCatalog + WriteCatalog](
   params : QueryParams,
   ctx : ExecCtx,
   fire_del_triggers : Bool,
+  prelisted_triggers : Option[Array[TriggerSchema]] = None,
+  has_before : Bool = true,
+  has_after : Bool = true,
 ) -> Result[Bool, SqlError] {
-  if fire_del_triggers {
-    let keep = fire_triggers(catalog, schema, 0, 1, [], Some(old_row), None, None, params, ctx)?
+  if fire_del_triggers && has_before {
+    let keep = fire_triggers(catalog, schema, 0, 1, [], Some(old_row), None, None, params, ctx, prelisted=prelisted_triggers)?
     if !keep {
       return Ok(false)
     }
@@ -4525,8 +4908,8 @@ fn delete_single_row[C : ReadCatalog + WriteCatalog](
     return Ok(false)
   }
   apply_parent_fk_delete(catalog, schema, old_row, params, ctx)?
-  if fire_del_triggers {
-    let _ = fire_triggers(catalog, schema, 1, 1, [], Some(old_row), None, None, params, ctx)?
+  if fire_del_triggers && has_after {
+    let _ = fire_triggers(catalog, schema, 1, 1, [], Some(old_row), None, None, params, ctx, prelisted=prelisted_triggers)?
   }
   Ok(true)
 }
@@ -5331,8 +5714,8 @@ fn exec_update_rows[C : ReadCatalog + WriteCatalog](
 ) -> Result[Unit, SqlError] {
   // Each uncorrelated subquery runs once, on first use. Correlated SET expressions
   // continue to see rows already updated by this statement.
-  let (assignments, live_masks, target_slots, upd_col_names, bound_ret, eval_ctx) = match prepared_update {
-    Some(p) => (p.bound_assignments, p.live_masks, p.target_slots, p.upd_col_names, p.bound_ret, upd_eval_ctx)
+  let (assignments, live_masks, target_slots, upd_col_names, bound_ret, eval_ctx, table_triggers, has_before_upd, has_after_upd, unique_probe) = match prepared_update {
+    Some(p) => (p.bound_assignments, p.live_masks, p.target_slots, p.upd_col_names, p.bound_ret, upd_eval_ctx, p.table_triggers, p.has_before_upd, p.has_after_upd, p.unique_probe)
     None => {
       let outer = OuterMeta::{ cols: eval_cols, rowid_flags: [(alias, !schema.without_rowid)] }
       let cache : Array[Option[CachedUpdateQuery]] = []
@@ -5346,11 +5729,14 @@ fn exec_update_rows[C : ReadCatalog + WriteCatalog](
       let lmasks = compute_live_assignment_mask(schema, asgns)
       let (tslots, unames) = bind_update_targets(schema, asgns)
       let bret = if upd.returning.length() > 0 { Some(bind_returning(schema, alias, upd.returning)?) } else { None }
-      (asgns, lmasks, tslots, unames, bret, EvalCtx::{ ..upd_eval_ctx, update_cache: Some(cache) })
+      let trigs = catalog.list_triggers(schema.name)
+      let (hbu, hau) = classify_table_triggers(trigs, 2, unames)
+      let uprobe = get_unique_probe_plan(catalog, schema, ctx.constraint_cache)
+      (asgns, lmasks, tslots, unames, bret, EvalCtx::{ ..upd_eval_ctx, update_cache: Some(cache) }, trigs, hbu, hau, uprobe)
     }
   }
   let apply = fn(old_row : Row, new_rid : Option[Int64], new_vals : Array[Value]) -> Result[Unit, SqlError] {
-    if update_single_row(catalog, schema, old_row, new_rid, new_vals, upd_col_names, eff_or, params, ctx)? is Some(updated) {
+    if update_single_row(catalog, schema, old_row, new_rid, new_vals, upd_col_names, eff_or, params, ctx, prelisted_triggers=Some(table_triggers), has_before=has_before_upd, has_after=has_after_upd, probe_plan=Some(unique_probe))? is Some(updated) {
       stmt_changes_box[0] = stmt_changes_box[0] + 1L
       if bound_ret is Some(br) {
         ret_rows.push(eval_bound_returning_row(catalog, br, updated, params, upd_eval_ctx)?)
@@ -5666,14 +6052,23 @@ fn exec_delete_rows[C : ReadCatalog + WriteCatalog](
   stmt_changes_box : Array[Int64],
   ret_rows : Array[Array[Value]],
   prepared_ret : Option[BoundReturning] = None,
+  prepared_delete : Option[PreparedDeletePlan] = None,
 ) -> Result[Unit, SqlError] {
-  let bound_ret = match prepared_ret {
-    Some(_) => prepared_ret
-    None => if del.returning.length() > 0 { Some(bind_returning(schema, alias, del.returning)?) } else { None }
+  let (bound_ret, table_triggers, has_before_del, has_after_del) = match prepared_delete {
+    Some(p) => (p.bound_ret, p.table_triggers, p.has_before_del, p.has_after_del)
+    None => {
+      let bret = match prepared_ret {
+        Some(_) => prepared_ret
+        None => if del.returning.length() > 0 { Some(bind_returning(schema, alias, del.returning)?) } else { None }
+      }
+      let trigs = catalog.list_triggers(schema.name)
+      let (hbd, had) = classify_table_triggers(trigs, 1, [])
+      (bret, trigs, hbd, had)
+    }
   }
   for pair in final_targets {
     let (old_row, _) = pair
-    if delete_single_row(catalog, schema, old_row, params, ctx, true)? {
+    if delete_single_row(catalog, schema, old_row, params, ctx, true, prelisted_triggers=Some(table_triggers), has_before=has_before_del, has_after=has_after_del)? {
       stmt_changes_box[0] = stmt_changes_box[0] + 1L
       if bound_ret is Some(br) {
         ret_rows.push(eval_bound_returning_row(catalog, br, old_row, params, del_eval_ctx)?)
