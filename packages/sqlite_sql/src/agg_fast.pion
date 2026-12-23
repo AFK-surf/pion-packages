@@ -9,9 +9,18 @@ pub fn value_length(v : Value) -> Option[Int64] {
   }
 }
 
+enum LengthAggKind {
+  LengthSum
+  LengthTotal
+  LengthMin
+  LengthMax
+  LengthCount
+  LengthCountStar
+}
+
 struct LengthAggProj {
   col_idx : Int
-  is_total : Bool
+  kind : LengthAggKind
   fallbacks : Array[Expr]
 }
 
@@ -38,14 +47,23 @@ fn unwrap_coalesce_fallback(expr : Expr) -> Option[(Expr, Array[Expr], Option[(S
 fn match_length_agg_expr(expr : Expr, schema : TableSchema, schema_cols : Array[BoundCol], ctx : EvalCtx) -> Option[LengthAggProj] {
   guard unwrap_coalesce_fallback(expr) is Some((inner, fallbacks, wrapper)) else { return None }
   if wrapper is Some((wname, warity)) && ext_has_scalar(ctx.ext, wname, warity) { return None }
-  let (agg_name, agg_args) = match inner {
-    Call(n, false, a, false) => (n, a)
-    WindowCall(n, false, a, false, ob, None, None) if ob.length() == 0 => (n, a)
+  let (agg_name, agg_args, star) = match inner {
+    Call(n, false, a, star) => (n, a, star)
+    WindowCall(n, false, a, star, ob, None, None) if ob.length() == 0 => (n, a, star)
     _ => return None
   }
-  if agg_args.length() != 1 || ext_has_aggregate(ctx.ext, agg_name, 1) { return None }
-  let agg_up = ascii_upper_string(agg_name)
-  let is_total = if agg_up == "SUM" { false } else if agg_up == "TOTAL" { true } else { return None }
+  let arity = agg_args.length()
+  if ext_has_aggregate(ctx.ext, agg_name, arity) || ext_has_scalar(ctx.ext, agg_name, arity) { return None }
+  let kind = match ascii_upper_string(agg_name) {
+    "COUNT" if star && arity == 0 => return Some(LengthAggProj::{ col_idx: -1, kind: LengthCountStar, fallbacks })
+    "COUNT" => LengthCount
+    "SUM" => LengthSum
+    "TOTAL" => LengthTotal
+    "MIN" => LengthMin
+    "MAX" => LengthMax
+    _ => return None
+  }
+  guard !star && arity == 1 else { return None }
   guard agg_args[0] is Call(fn_name, false, fn_args, false) && fn_args.length() == 1 &&
   ascii_eq_ignore_case(fn_name, "LENGTH") && !ext_has_scalar(ctx.ext, fn_name, 1) else { return None }
   let col_idx = match fn_args[0] {
@@ -57,7 +75,7 @@ fn match_length_agg_expr(expr : Expr, schema : TableSchema, schema_cols : Array[
     _ => return None
   }
   if !schema.without_rowid && (match schema.rowid_alias_col { Some(alias) => alias == col_idx; None => false }) { return None }
-  Some(LengthAggProj::{ col_idx, is_total, fallbacks })
+  Some(LengthAggProj::{ col_idx, kind, fallbacks })
 }
 
 fn try_exec_length_agg_fast[C : ReadCatalog](
@@ -66,25 +84,34 @@ fn try_exec_length_agg_fast[C : ReadCatalog](
   resolved_where : Option[Expr], limit_opt : Option[Int], eff_offset_n : Int,
   skip_offset : Option[Array[Int]], params : QueryParams, ctx : EvalCtx,
 ) -> Result[Option[(QueryResult, Array[(Affinity, sqlite_verify_core::Collation)], Array[Array[Int]])], SqlError] {
-  guard resolved_where is None && ctx.ext.scan_table_col_length_each is Some(scan_fn) else { return Ok(None) }
-  guard stmt.from is Some(RefTable(None, table_name, _, hint)) && !(hint is IndexedBy(_)) && !(hint is NotIndexed) else { return Ok(None) }
+  guard stmt.from is Some(RefTable(None, table_name, alias_opt, hint)) && !(hint is NotIndexed) else { return Ok(None) }
   if find_cte_in_list(ctx.ctes, table_name) is Some(_) || catalog.get_view(table_name) is Some(_) || ext_is_vtab(ctx.ext, table_name) { return Ok(None) }
   guard catalog.get_table(table_name) is Some(schema) && proj_exprs.length() > 0 else { return Ok(None) }
   let projs : Array[LengthAggProj] = []
   let mut target_col = -1
   for pe in proj_exprs {
     guard match_length_agg_expr(pe, schema, schema_cols, ctx) is Some(p) else { return Ok(None) }
-    if target_col < 0 { target_col = p.col_idx } else if target_col != p.col_idx { return Ok(None) }
+    if p.col_idx >= 0 {
+      if target_col < 0 { target_col = p.col_idx }
+      else if target_col != p.col_idx { return Ok(None) }
+    }
     projs.push(p)
   }
+  if target_col < 0 { return Ok(None) }
+  let mut row_count = 0L
+  let mut min_len = i64_max()
+  let mut max_len = 0L
   let mut count = 0L
   let mut int_sum = 0L
   let mut overflowed = false
   let mut r_sum = 0.0
   let mut r_err = 0.0
-  let ran = scan_fn(table_name, target_col, fn(len_opt) {
+  let add_length = fn(len_opt : Option[Int64]) -> Result[Bool, SqlError] {
     tick_vm_step(ctx.ext)?
+    row_count = row_count + 1L
     if len_opt is Some(n) {
+      if n < min_len { min_len = n }
+      if n > max_len { max_len = n }
       count = count + 1L
       if !overflowed && !((n > 0L && int_sum > i64_max() - n) || (n < 0L && int_sum < i64_min() - n)) {
         int_sum = int_sum + n
@@ -95,16 +122,73 @@ fn try_exec_length_agg_fast[C : ReadCatalog](
       }
     }
     Ok(true)
-  })?
+  }
+  let ran = match resolved_where {
+    None => {
+      guard hint is NoIndexHint && ctx.ext.scan_table_col_length_each is Some(scan) else { return Ok(None) }
+      scan(table_name, target_col, add_length)?
+    }
+    Some(pred) => {
+      guard !schema.temp && stmt.limit is None && stmt.offset is None && stmt.with_clause is None &&
+      ctx.outer_scopes.length() == 0 && !expr_has_subquery(pred) &&
+      predicate_is_pure_infallible(pred, ctx.ext) else { return Ok(None) }
+      let alias = alias_opt.unwrap_or(table_name)
+      let forced_index = match hint { IndexedBy(name) => Some(name); _ => None }
+      let rowid = if forced_index is None && ctx.ext.scan_rowid_col_length is Some(_) {
+        plan_rowid_range_access(catalog, schema, alias, resolved_where, schema_cols, params, ctx, include_equality=true)
+      } else { None }
+      let use_rowid_first = match rowid {
+        Some(plan) => plan.empty ||
+        (plan.lower is Some((Integer(lo), true)) && plan.upper is Some((Integer(hi), true)) && lo == hi)
+        None => false
+      }
+      let index = if !use_rowid_first && ctx.ext.seek_index_col_length is Some(_) &&
+      plan_secondary_index_access(catalog, schema, alias, resolved_where, schema_cols, params, ctx, forced_index=forced_index) is Some(plan) &&
+      plan.lower_tuple is None && plan.upper_tuple is None && !plan.reverse &&
+      (plan.eq_prefix.length() > 0 || (rowid is None && (plan.lower is Some(_) || plan.upper is Some(_)))) {
+        Some(plan)
+      } else { None }
+      let residual = match index {
+        Some(plan) => index_scan_residual(plan, resolved_where, ctx.ext)
+        None => resolved_where
+      }
+      let needed = match residual {
+        Some(r) => {
+          guard collect_where_needed_cols(schema_cols, r) is Some(mask) else { return Ok(None) }
+          mask
+        }
+        None => {
+          let mask : Array[Bool] = []
+          for _ in schema_cols { mask.push(false) }
+          mask
+        }
+      }
+      let bound = match residual { Some(r) => Some(prebind_expr_slots(r, schema_cols)); None => None }
+      let accept = fn(row : Row) -> Result[Bool, SqlError] {
+        guard bound is Some(r) else { return Ok(true) }
+        let input = EvalRow::{ values: row.values, table_rowids: [(alias, !schema.without_rowid, row.rowid)] }
+        eval_predicate(catalog, r, schema_cols, input, None, params, ctx)
+      }
+      if index is Some(plan) && ctx.ext.seek_index_col_length is Some(seek) {
+        seek(plan, target_col, needed, accept, add_length)?
+      } else if rowid is Some(plan) && ctx.ext.scan_rowid_col_length is Some(scan) {
+        plan.empty || scan(table_name, plan.lower, plan.upper, target_col, needed, accept, add_length)?
+      } else { return Ok(None) }
+    }
+  }
   if !ran { return Ok(None) }
   let out_row : Array[Value] = []
   let out_sub : Array[Int] = []
   for p in projs {
-    let mut v : Value = if p.is_total {
-      if count == 0L { Real(0.0) } else if !overflowed { Real(int_sum.to_double()) } else { Value::from_double(r_sum + r_err) }
-    } else if count == 0L { Null }
-    else if !overflowed { Integer(int_sum) }
-    else { return Err(Runtime("integer overflow")) }
+    let mut v : Value = match p.kind {
+      LengthCountStar => Integer(row_count)
+      LengthCount => Integer(count)
+      LengthMin => if count == 0L { Null } else { Integer(min_len) }
+      LengthMax => if count == 0L { Null } else { Integer(max_len) }
+      LengthTotal => if !overflowed { Real(int_sum.to_double()) } else { Value::from_double(r_sum + r_err) }
+      LengthSum => if count == 0L { Null } else if !overflowed { Integer(int_sum) }
+      else { return Err(Runtime("integer overflow")) }
+    }
     if v.is_null() {
       for fb in p.fallbacks {
         let fv = eval_expr_ctx(catalog, fb, schema_cols, EvalRow::empty(), None, params, ctx)?
