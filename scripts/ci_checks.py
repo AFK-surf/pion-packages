@@ -25,6 +25,8 @@ CHECKS = [
     "python3 -B packages/katex_fonts/tools/verify_fonts.py --check",
     "python3 -B scripts/check_error_strings.py --self-test",
     "python3 -B scripts/check_error_strings.py",
+    "python3 -B scripts/check_release_asserts.py --self-test",
+    "python3 -B scripts/check_release_asserts.py",
     "python3 -B packages/psl/scripts/gen_psl_index.py --check",
     "python3 -B packages/crypto/scripts/gen_base_tables.py --check",
     "python3 -B packages/brotli/scripts/gen_tables.py --check",
