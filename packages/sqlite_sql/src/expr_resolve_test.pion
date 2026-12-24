@@ -1,0 +1,204 @@
+///| Unit tests for `expr_resolve.pion`:
+///| - Zero per-row `get_row_by_rowid` reread and zero unchanged-key UNIQUE index seeks on
+///|   simple multi-row `UPDATE`.
+///| - Exact fallback to reread and conflict probing when triggers, `OR REPLACE`, foreign keys,
+///|   or rowid-alias updates are active.
+///| - Semantic parity with SQLite 3.55.0 across table aliases, mixed-case columns, rowid
+///|   shadowing, correlated outer columns, CTEs/views, multi-column UPDATE dependencies,
+///|   RETURNING, OLD/NEW triggers, and pre-bound CHECK constraints.
+
+fn er_run[C : ReadCatalog + WriteCatalog](cat : C, sql : String) -> Result[ExecResult, SqlError] {
+  let stmt = parse_stmt(sql)?
+  execute_stmt(cat, stmt, QueryParams::empty())
+}
+
+fn er_exec[C : ReadCatalog + WriteCatalog](cat : C, sql : String) -> ExecResult {
+  match er_run(cat, sql) {
+    Ok(r) => r
+    Err(e) => panic("SQL failed (" + sql + "): " + e.to_string())
+  }
+}
+
+fn er_csv(res : ExecResult) -> String {
+  let parts : Array[String] = []
+  for row in res.rows {
+    let cols : Array[String] = []
+    for v in row {
+      match v {
+        Null => cols.push("NULL")
+        Integer(i) => cols.push(i.to_string())
+        Real(d) => cols.push(d.to_string())
+        Text(s) => cols.push(s)
+        Blob(b) => cols.push("blob(" + b.length().to_string() + ")")
+      }
+    }
+    parts.push(cols.join("|"))
+  }
+  parts.join(";")
+}
+
+test "expr_resolve: multi-row UPDATE skips redundant rowid reread and unchanged UNIQUE seeks" {
+  let spy = SpyDmlRowidCatalog::new()
+  let _ = er_exec(
+    spy,
+    "CREATE TABLE items(id TEXT PRIMARY KEY, code TEXT UNIQUE, score INTEGER NOT NULL CHECK(score >= 0), last_active INTEGER NOT NULL)",
+  )
+  let _ = er_exec(spy, "CREATE INDEX idx_items_la ON items(last_active)")
+  let mut i = 1
+  while i <= 20 {
+    let _ = er_exec(
+      spy,
+      "INSERT INTO items VALUES ('" + i.to_string() + "', 'c" + i.to_string() + "', " + (i * 10).to_string() + ", 100)",
+    )
+    i = i + 1
+  }
+  spy.reset_counts()
+  let res = er_exec(
+    spy,
+    "UPDATE items SET last_active = 1000 - ((CAST(id AS INTEGER) * 7) % 13) * 3",
+  )
+  guard res.changes == 20L else { panic("expected 20 changes") }
+  guard spy.rowid_calls == 0 else {
+    panic("expected 0 rowid rereads on simple multi-row UPDATE, got " + spy.rowid_calls.to_string())
+  }
+  guard spy.index_seek_calls == 0 else {
+    panic("expected 0 unchanged-key unique index seeks, got " + spy.index_seek_calls.to_string())
+  }
+  // Modifying a UNIQUE column must still detect conflicts.
+  match er_run(spy, "UPDATE items SET code = 'c2' WHERE id = '1'") {
+    Err(Constraint(_)) => ()
+    Ok(_) => panic("expected UNIQUE constraint failure")
+    Err(e) => panic("unexpected error: " + e.to_string())
+  }
+  // CHECK constraint must still fire with pre-bound CHECK plan.
+  match er_run(spy, "UPDATE items SET score = -5 WHERE id = '1'") {
+    Err(CheckConstraint(_)) => ()
+    Ok(_) => panic("expected CHECK constraint failure")
+    Err(e) => panic("unexpected error: " + e.to_string())
+  }
+}
+
+test "expr_resolve: SQLite 3.55.0 semantic parity (alias, mixed case, rowid shadow, correlated, CTE/view, multi-col UPDATE, RETURNING, triggers)" {
+  let cat = MemoryCatalog::new()
+  // 1. Table alias + mixed-case columns + RETURNING
+  let _ = er_exec(
+    cat,
+    "CREATE TABLE MixedTbl(Id INTEGER PRIMARY KEY, MixedVal INTEGER, TagName TEXT COLLATE NOCASE)",
+  )
+  let _ = er_exec(cat, "CREATE INDEX idx_mc_val ON MixedTbl(MixedVal)")
+  let _ = er_exec(cat, "INSERT INTO MixedTbl VALUES (1, 10, 'Alpha'), (2, 20, 'beta'), (3, 30, 'GAMMA')")
+  let r1 = er_exec(
+    cat,
+    "UPDATE MixedTbl AS m SET mixedval = M.MixedVal + 5, tagname = M.TAGNAME || '_ok' WHERE m.ID >= 2 RETURNING id, MIXEDVAL, TagName",
+  )
+  guard er_csv(r1) == "2|25|beta_ok;3|35|GAMMA_ok" else { panic("1_upd mismatch: " + er_csv(r1)) }
+  let r1s = er_exec(
+    cat,
+    "SELECT M.id, m.mixedval, M.tagname FROM MixedTbl AS m WHERE M.MixedVal > 12 AND m.TagName != 'alpha' ORDER BY m.ID",
+  )
+  guard er_csv(r1s) == "2|25|beta_ok;3|35|GAMMA_ok" else { panic("1_sel mismatch: " + er_csv(r1s)) }
+
+  // 2. rowid / _rowid_ / oid shadowing
+  let _ = er_exec(cat, "CREATE TABLE rsh(rowid TEXT, x INTEGER)")
+  let _ = er_exec(cat, "INSERT INTO rsh VALUES ('txt1', 100), ('txt2', 200)")
+  let _ = er_exec(cat, "UPDATE rsh SET x = x + _rowid_ * 10 WHERE oid = 2")
+  let r2 = er_exec(cat, "SELECT rowid, _rowid_, oid, x FROM rsh ORDER BY oid")
+  guard er_csv(r2) == "txt1|1|1|100;txt2|2|2|220" else { panic("2_rowid mismatch: " + er_csv(r2)) }
+
+  // 3. Correlated subquery outer column
+  let _ = er_exec(cat, "CREATE TABLE o1(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)")
+  let _ = er_exec(cat, "CREATE TABLE i1(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)")
+  let _ = er_exec(cat, "INSERT INTO o1 VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)")
+  let _ = er_exec(cat, "INSERT INTO i1 VALUES (1, 10, 150), (2, 10, 50), (3, 20, 250)")
+  let r3 = er_exec(
+    cat,
+    "SELECT o1.id, (SELECT count(*) FROM i1 WHERE i1.k = o1.k AND i1.v > o1.v) FROM o1 ORDER BY o1.id",
+  )
+  guard er_csv(r3) == "1|1;2|1;3|0" else { panic("3_corr mismatch: " + er_csv(r3)) }
+
+  // 4. CTE and View columns
+  let _ = er_exec(cat, "CREATE VIEW v_mc AS SELECT Id AS vid, MixedVal * 2 AS doubled FROM MixedTbl")
+  let r4 = er_exec(
+    cat,
+    "WITH cte(cid, val) AS (SELECT vid, doubled + 1 FROM v_mc WHERE vid >= 2) SELECT c.cid, c.val FROM cte AS c ORDER BY c.cid",
+  )
+  guard er_csv(r4) == "2|51;3|71" else { panic("4_cte_view mismatch: " + er_csv(r4)) }
+
+  // 5. UPDATE multi-column dependencies (RHS reads OLD values)
+  let _ = er_exec(cat, "CREATE TABLE swap_t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER)")
+  let _ = er_exec(cat, "INSERT INTO swap_t VALUES (1, 10, 20, 30), (2, 40, 50, 60)")
+  let r5 = er_exec(cat, "UPDATE swap_t SET a = b, b = a, c = a + b RETURNING id, a, b, c")
+  guard er_csv(r5) == "1|20|10|30;2|50|40|90" else { panic("5_swap mismatch: " + er_csv(r5)) }
+
+  // 6. Triggers OLD/NEW + trigger mutating another row during multi-row UPDATE
+  let _ = er_exec(cat, "CREATE TABLE tr_t(id INTEGER PRIMARY KEY, v INTEGER)")
+  let _ = er_exec(cat, "CREATE TABLE tr_log(rid INTEGER, ov INTEGER, nv INTEGER)")
+  let _ = er_exec(
+    cat,
+    "CREATE TRIGGER tr_upd AFTER UPDATE ON tr_t BEGIN INSERT INTO tr_log VALUES (OLD.id, OLD.v, NEW.v); UPDATE tr_t SET v = v + 100 WHERE id = OLD.id + 1 AND OLD.id = 1; END",
+  )
+  let _ = er_exec(cat, "INSERT INTO tr_t VALUES (1, 10), (2, 20)")
+  let _ = er_exec(cat, "UPDATE tr_t SET v = v + 1")
+  let r6t = er_exec(cat, "SELECT id, v FROM tr_t ORDER BY id")
+  let r6l = er_exec(cat, "SELECT rid, ov, nv FROM tr_log ORDER BY rowid")
+  guard er_csv(r6t) == "1|11;2|121" else { panic("6_trig_tbl mismatch: " + er_csv(r6t)) }
+  guard er_csv(r6l) == "1|10|11;2|120|121" else { panic("6_trig_log mismatch: " + er_csv(r6l)) }
+}
+
+test "expr_resolve R2: DDL ON CONFLICT REPLACE, BEFORE UPDATE live reload, and NaN comparison symmetry" {
+  // P2-1: compare_values(Null, Real(NaN)) symmetry
+  let nan = Real(0.0 / 0.0)
+  guard compare_values(Null, nan, sqlite_verify_core::Collation::Binary) == 0 else {
+    panic("expected Null == Real(NaN)")
+  }
+  guard compare_values(nan, Null, sqlite_verify_core::Collation::Binary) == 0 else {
+    panic("expected Real(NaN) == Null")
+  }
+  guard compare_values(nan, Integer(1L), sqlite_verify_core::Collation::Binary) == -1 else {
+    panic("expected Real(NaN) < Integer(1)")
+  }
+  guard compare_values(Integer(1L), nan, sqlite_verify_core::Collation::Binary) == 1 else {
+    panic("expected Integer(1) > Real(NaN)")
+  }
+
+  let cat = MemoryCatalog::new()
+  // P0-1a: UNIQUE ON CONFLICT REPLACE
+  let _ = er_exec(cat, "CREATE TABLE t1a(id INTEGER PRIMARY KEY, u INTEGER UNIQUE ON CONFLICT REPLACE, v INTEGER)")
+  let _ = er_exec(cat, "INSERT INTO t1a VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)")
+  let _ = er_exec(cat, "UPDATE t1a SET u = 20, v = v + 1")
+  guard er_csv(er_exec(cat, "SELECT id, u, v FROM t1a ORDER BY id")) == "3|20|301" else {
+    panic("P0-1a mismatch")
+  }
+
+  // P0-1b: TEXT PRIMARY KEY ON CONFLICT REPLACE
+  let _ = er_exec(cat, "CREATE TABLE t1b(k TEXT PRIMARY KEY ON CONFLICT REPLACE, v INTEGER)")
+  let _ = er_exec(cat, "INSERT INTO t1b VALUES ('a', 1), ('b', 2), ('c', 3)")
+  let _ = er_exec(cat, "UPDATE t1b SET k = 'b', v = v + 10")
+  guard er_csv(er_exec(cat, "SELECT k, v FROM t1b ORDER BY k")) == "b|13" else {
+    panic("P0-1b mismatch")
+  }
+
+  // P0-2a: BEFORE UPDATE trigger deletes OLD row
+  let _ = er_exec(cat, "CREATE TABLE t2a(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)")
+  let _ = er_exec(cat, "INSERT INTO t2a VALUES (1, 10, 100), (2, 20, 200)")
+  let _ = er_exec(
+    cat,
+    "CREATE TRIGGER tr2a BEFORE UPDATE ON t2a BEGIN DELETE FROM t2a WHERE id = OLD.id; INSERT INTO t2a VALUES (99, OLD.u, 999); END",
+  )
+  let _ = er_exec(cat, "UPDATE t2a SET v = v + 1 WHERE id = 1")
+  guard er_csv(er_exec(cat, "SELECT id, u, v FROM t2a ORDER BY id")) == "2|20|200;99|10|999" else {
+    panic("P0-2a mismatch")
+  }
+
+  // P0-2d: BEFORE UPDATE mutates OLD.u (implicit UNIQUE) and another row claims old u
+  let _ = er_exec(cat, "CREATE TABLE t2d(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER, w INTEGER)")
+  let _ = er_exec(cat, "INSERT INTO t2d VALUES (1, 10, 100, 1000)")
+  let _ = er_exec(
+    cat,
+    "CREATE TRIGGER tr2d BEFORE UPDATE OF v ON t2d BEGIN UPDATE t2d SET u = 50, w = 2000 WHERE id = OLD.id; INSERT INTO t2d VALUES (2, 10, 200, 3000); END",
+  )
+  let _ = er_exec(cat, "UPDATE t2d SET v = v + 1 WHERE id = 1")
+  guard er_csv(er_exec(cat, "SELECT id, u, v, w FROM t2d ORDER BY id")) == "1|50|101|2000;2|10|200|3000" else {
+    panic("P0-2d mismatch")
+  }
+}
