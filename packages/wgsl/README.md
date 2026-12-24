@@ -1,10 +1,14 @@
-# `wgsl` (v0.2.0)
+# `wgsl` (v0.2.1)
 
 100% pure Pion W3C WGSL frontend (lexer, recursive-descent parser, AST, static semantic validator, module reflection) and deterministic three-backend transpiler (**WGSL → Metal Shading Language 2.x**, **WGSL → GLSL ES 3.00 / GLSL 450 Compute** & **WGSL → Direct3D 11 HLSL `vs_4_0` / `ps_4_0`**).
 
 - **Zero `extern "C"`**, **zero `World`**, **zero external dependencies**, **zero module-level mutable globals** in `src/`.
 - **DoS-hardened** via `ParseLimits` (`max_source_bytes`, `max_tokens`, `max_nesting_depth`) with structured `WgslError` diagnostics carrying 1-based `(line, col)`.
 - **Zero-string-allocation flat token stream** (`val struct WgslToken`) and direct `StringBuilder` codegen for high throughput and minimal RSS.
+
+## GLSL depth textures
+
+For a global `texture_depth_2d`, the GLSL backend emits a regular `sampler2D` and extracts the scalar depth with `.x` for `textureSample`, `textureSampleLevel` and `textureLoad`. Comparison sampling keeps `sampler2DShadow`. Using both modes for the same binding in one entry point (including reachable helpers) returns a code generation error because GLSL combines texture and sampler types. Reference depth resources directly from helpers. Passing a depth texture as a helper parameter returns an explicit error.
 
 ## Public API
 
@@ -58,7 +62,7 @@ Verification (`sh audit/hlsl/run.sh`, see [`audit/hlsl/README.md`](audit/hlsl/RE
 
 Measured at release (Wave 21, Apple M5 Max (Darwin arm64), `pionc 0.1.0` self-hosted, warm `PION_CACHE_DIR`):
 
-- **Unit & compliance tests**: `sh scripts/verify.sh packages/wgsl` (36/36 passing; 14 HLSL tests added in v0.2.0).
+- **Unit & compliance tests**: `sh scripts/verify.sh packages/wgsl` (includes non-comparison depth reads and mixed-mode diagnostics).
 - **4-mode Wasm32 + Native determinism** (`packages/wgsl/wasm_smoke`): `native_dbg`, `native_rel`, `wasm_dbg` and `wasm_rel` each print `7,836 B` of byte-identical stdout (`sha256: 9056089c4d1f1fd0b8e825dae951880ed544fd7d8926733dd6ea7206acf8e187`, v0.2.0, now including the HLSL output).
 - **Red-team audit** (`sh packages/wgsl/audit/run_audit.sh`, `audit/` unchanged since the independent Opus audit): **exit 0, `AUDIT RESULT: PASS`**. All 4 P0 + 7 P1 + 5 P2 findings in [`audit/AUDIT_REPORT.md`](audit/AUDIT_REPORT.md) are fixed:
   - `build` / `portability`: 0 `extern "C"`, 0 `World`, 0 module-level mutable state in `src/`;
