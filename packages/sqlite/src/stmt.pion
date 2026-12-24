@@ -41,14 +41,9 @@ enum StepState {
   Finalized
 }
 
-struct SelectPlanSlot {
-  mut version : (Int64, Int64, Int64)
-  mut bound : Option[sqlite_sql::SelectStmt]
-  mut plan : Option[sqlite_sql::PreparedSelectPlan]
-}
-
 struct DmlPlanSlot {
-  mut version : (Int64, Int64, Int64)
+  mut deps : Option[PlanDeps]
+  mut key : PlanKey
   mut bound : Option[sqlite_sql::Stmt]
   mut plan : Option[sqlite_sql::PreparedDmlPlan]
 }
@@ -60,8 +55,8 @@ pub struct Stmt {
   priv tail_sql : String
   priv binds : Array[sqlite_sql::Value]
   priv mut names : Array[String]
-  priv mut names_version : Int64
-  priv mut vtab_version : Int64
+  // What `names` was computed under, except for a SELECT, whose names come with its plan.
+  priv mut names_key : PlanKey
   priv select_cache : Option[SelectPlanSlot]
   priv dml_cache : Option[DmlPlanSlot]
   priv mut state : StepState
@@ -190,6 +185,7 @@ fn select_columns(db : Db, select : sqlite_sql::SelectStmt) -> Array[String] {
 }
 
 fn prepare_columns(db : Db, ast : sqlite_sql::Stmt) -> Array[String] {
+  db.catalog.column_builds = db.catalog.column_builds + 1L
   match ast {
     Select(select) => select_columns(db, select)
     Explain(_) => sqlite_sql::explain_vdbe_columns()
@@ -199,6 +195,34 @@ fn prepare_columns(db : Db, ast : sqlite_sql::Stmt) -> Array[String] {
     Pragma(name, arg) => pragma_columns(sqlite_sql::ascii_lower_string(name), arg)
     _ => []
   }
+}
+
+///| Column names computed for the same SQL under the current schema.
+fn Db::kept_columns(self : Db, cache_key : String) -> Option[Array[String]] {
+  if cache_key != "" && self.catalog.objects.get_prepared_meta(cache_key) is Some(meta) &&
+  meta.registry == self.catalog.vtab_registry_version && meta.temp == self.catalog.temp_schema_version {
+    Some(meta.names)
+  } else {
+    None
+  }
+}
+
+fn Db::cached_columns(self : Db, original : sqlite_sql::Stmt, cache_key : String) -> Array[String] {
+  if self.kept_columns(cache_key) is Some(names) { return names }
+  let names = prepare_columns(self, original)
+  let keep = match original {
+    Select(_) => true
+    Insert(s) => s.returning.length() > 0
+    Update(s) => s.returning.length() > 0
+    Delete(s) => s.returning.length() > 0
+    _ => false
+  }
+  if keep && cache_key != "" {
+    self.catalog.objects.set_prepared_meta(cache_key, PreparedMeta::{
+      names, registry: self.catalog.vtab_registry_version, temp: self.catalog.temp_schema_version,
+    })
+  }
+  names
 }
 
 fn pragma_columns(name : String, arg : Option[sqlite_sql::PragmaArg]) -> Array[String] {
@@ -304,9 +328,7 @@ pub fn Db::prepare(self : Db, sql : String) -> Result[Stmt, SqliteError] {
     let local = ast is Pragma(name, _) && connection_local_pragma(sqlite_sql::ascii_lower_string(name))
     if !local {
       if ast is Select(_) && self.catalog.txn is None && !self.has_read_snapshot() && !file.exclusive_lock && self.catalog.schema_cookie is Some(_) {
-        let meta_cached = syntax.cache_key != "" && self.catalog.can_cache_prepared_meta() &&
-        self.catalog.objects.get_prepared_meta(syntax.cache_key) is Some(meta) &&
-        meta.vtab_version == self.catalog.vtab_registry_version
+        let meta_cached = self.kept_columns(syntax.cache_key) is Some(_)
         if (meta_cached || self.catalog.get_table("sqlite_stat1") is None) &&
         file.storage.probe_schema_unchanged(file.version, self.catalog.journal_mode == "wal") is Ok(true) {
           if self.prepare_statement(syntax) is Ok(stmt) { return Ok(stmt) }
@@ -320,51 +342,33 @@ pub fn Db::prepare(self : Db, sql : String) -> Result[Stmt, SqliteError] {
 
 fn Db::prepare_statement(self : Db, syntax : PreparedSyntax) -> Result[Stmt, SqliteError] {
   let ast = syntax.ast
-  let cacheable_kind = match ast {
-    Select(_) => true
-    Insert(s) => s.returning.length() > 0
-    Update(s) => s.returning.length() > 0
-    Delete(s) => s.returning.length() > 0
-    _ => false
-  }
-  let vtab_version = self.catalog.vtab_registry_version
-  let can_cache = cacheable_kind && syntax.cache_key != "" && self.catalog.can_cache_prepared_meta()
+  let names_key = self.catalog.schema_key()
   let select_cache : Option[SelectPlanSlot] = if ast is Select(_) {
-    Some(SelectPlanSlot::{ version: (-1L, -1L, -1L), bound: None, plan: None })
+    Some(SelectPlanSlot::{ original: syntax.original, cache_key: syntax.cache_key, key: names_key, built: None })
   } else {
     None
   }
   let dml_cache : Option[DmlPlanSlot] = match ast {
-    Insert(_) | Update(_) | Delete(_) => Some(DmlPlanSlot::{ version: (-1L, -1L, -1L), bound: None, plan: None })
+    Insert(_) | Update(_) | Delete(_) => Some(DmlPlanSlot::{ deps: None, key: names_key, bound: None, plan: None })
     _ => None
   }
-  let names = if can_cache && self.catalog.objects.get_prepared_meta(syntax.cache_key) is Some(meta) && meta.vtab_version == vtab_version {
-    meta.names
-  } else {
-    if ast is Select(select) {
-      let ver = self.catalog.select_cache_version()
-      let bound = sql_result(self.catalog.bind_extension_select(select))?
-      let plan = sql_result(sqlite_sql::prepare_select_plan(self.catalog, bound, self.catalog.ext_hooks()))?
-      if select_cache is Some(slot) {
-        slot.version = ver
-        slot.bound = Some(bound)
-        slot.plan = Some(plan)
+  let names = match self.kept_columns(syntax.cache_key) {
+    Some(names) => names
+    None => {
+      if ast is Pragma(name, arg) {
+        sql_result(sqlite_sql::validate_pragma(self.catalog, name, arg))?
+      }
+      if ast is Select(select) && select_cache is Some(slot) {
+        sql_result(self.select_plan(slot, select, self.catalog.ext_hooks()))?.names
+      } else {
+        self.cached_columns(syntax.original, syntax.cache_key)
       }
     }
-    if ast is Pragma(name, arg) {
-      sql_result(sqlite_sql::validate_pragma(self.catalog, name, arg))?
-    }
-    let names = prepare_columns(self, syntax.original)
-    if can_cache {
-      self.catalog.objects.set_prepared_meta(syntax.cache_key, PreparedMeta::{ names, vtab_version })
-    }
-    names
   }
   let bindings : Array[sqlite_sql::Value] = []
   for _ in 0..<syntax.count { bindings.push(sqlite_sql::Value::Null) }
-  let names_version = if can_cache { self.catalog.objects.version } else { -1L }
   self.open_stmts = self.open_stmts + 1
-  Ok(Stmt::{ db: self, ast, original: syntax.original, tail_sql: syntax.tail_sql, binds: bindings, names, names_version, vtab_version, select_cache, dml_cache, state: Ready, activity: StatementActivity::{ kind: IdleCursor, active_stmt: false }, step_counter: StepCounter::{ steps: 0L } })
+  Ok(Stmt::{ db: self, ast, original: syntax.original, tail_sql: syntax.tail_sql, binds: bindings, names, names_key, select_cache, dml_cache, state: Ready, activity: StatementActivity::{ kind: IdleCursor, active_stmt: false }, step_counter: StepCounter::{ steps: 0L } })
 }
 
 fn Stmt::available(self : Stmt) -> Result[Unit, SqliteError] {
@@ -490,13 +494,21 @@ pub fn Stmt::step(self : Stmt) -> Result[StepResult, SqliteError] {
         Ok(result) => {
           if result.columns.length() == 0 {
             if self.names.length() != 0 { self.names = [] }
-          } else if !(self.names_version >= 0L && self.names_version == self.db.catalog.objects.version && self.vtab_version == self.db.catalog.vtab_registry_version && self.db.catalog.can_cache_prepared_meta() && self.names.length() == result.columns.length()) {
-            let current_names = prepare_columns(self.db, self.original)
-            // Keep original SQL labels for expressions normalized during
-            // parameter numbering. Recompute star labels from the live schema.
+          } else {
+            let current_names = match self.select_cache {
+              Some(slot) => match slot.built { Some(built) => built.names; None => [] }
+              None => {
+                let key = self.db.catalog.schema_key()
+                if self.names_key.same(key) {
+                  self.names
+                } else {
+                  self.names_key = key
+                  prepare_columns(self.db, self.original)
+                }
+              }
+            }
+            // Keep original SQL labels for expressions normalized during parameter numbering.
             self.names = if current_names.length() == result.columns.length() { current_names } else { result.columns }
-            self.names_version = if self.db.catalog.can_cache_prepared_meta() { self.db.catalog.objects.version } else { -1L }
-            self.vtab_version = self.db.catalog.vtab_registry_version
           }
           self.advance(result, 0)
         }

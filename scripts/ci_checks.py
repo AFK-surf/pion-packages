@@ -109,6 +109,22 @@ def check_predicate_safety_ssot() -> list[str]:
     return errors
 
 
+_SETTING_READ_RE = re.compile(r"\bget_(?:foreign_keys|recursive_triggers|legacy_alter_table)\b")
+
+
+def check_plan_reads_no_settings() -> list[str]:
+    """A kept SELECT plan ignores connection settings, so the code that builds one must not read them."""
+    src_dir = Path("packages/sqlite_sql/src")
+    paths = {src_dir / "select_bind_cache.pion", src_dir / "in_subquery_cache.pion", *src_dir.glob("plan_*.pion")}
+    return [
+        f"{path}:{lineno}: plan-building code reads a connection setting"
+        for path in sorted(paths)
+        if not path.name.endswith("_test.pion")
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if _SETTING_READ_RE.search(line)
+    ]
+
+
 def check(item):
     index, command = item
     tmp_dir = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
@@ -120,14 +136,12 @@ def check(item):
 
 if __name__ == "__main__":
     failed = False
-    ssot_errors = check_predicate_safety_ssot()
-    if ssot_errors:
-        print("check_predicate_safety_ssot exited with 1")
-        for err in ssot_errors:
+    for source_check in (check_predicate_safety_ssot, check_plan_reads_no_settings):
+        errors = source_check()
+        print(f"{source_check.__name__} exited with {1 if errors else 0}")
+        for err in errors:
             print(err)
-        failed = True
-    else:
-        print("check_predicate_safety_ssot exited with 0")
+        failed = failed or bool(errors)
     with ThreadPoolExecutor(max_workers=4) as pool:
         for command, log, rc in pool.map(check, enumerate(CHECKS)):
             print(f"{command} exited with {rc}")
