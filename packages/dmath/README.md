@@ -10,11 +10,13 @@ Zero-dependency, 100% pure-Pion, `World`-free deterministic IEEE-754 floating-po
 
 - **Transcendental (fdlibm-deterministic)**: `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `expm1`, `ln`, `ln_1p`, `log2`, `log10`, `pow`, `scalbn`
 - **Rounding & IEEE-754 helpers**: `round_half_up`, `sqrt`, `floor`, `ceil`, `round`, `min`, `max`, `clamp`, `inf`, `neg_inf`, `nan`, `is_nan`, `is_inf`, `pi_over_2_const`
-- **Parsing & Shortest Formatting**: `parse_double`, `parse_double_result`, `format_double_shortest`, `format_float_shortest`
+- **Parsing & Shortest Formatting**: `parse_double`, `parse_double_result`, `format_double_shortest`, `write_double_shortest`, `format_float_shortest`
+  - `write_double_shortest(sb, d)` appends the text `format_double_shortest(d)` returns to a `StringBuilder`. On Native it allocates nothing for the text, except one temporary `String` for magnitudes in `[1e-6, 1e-5)` and `[1e16, 1e21)`, where the runtime writes an exponent and ECMAScript does not.
+  - Binary64 digits come from the Pion runtime's shortest formatter. Binary32 has no runtime equivalent and keeps the big-integer digit generator, which the tests also use as the reference for binary64.
 
 ## Verification
 
-- **Unit tests**: 13 / 13 test groups pass (`pionc test --only-pkg packages/dmath`), covering bit-exact fdlibm vectors, inverse trig & special values, `exp`/`expm1`/`ln`/`ln_1p`/`log2`/`log10`/`pow`/`scalbn`, `round_half_up`, `parse_double` parity, `float_fmt`, and canonical quiet NaN / signed-zero semantics.
+- **Unit tests**: 22 / 22 test groups pass (`pionc test --only-pkg packages/dmath`), covering bit-exact fdlibm vectors, inverse trig & special values, `exp`/`expm1`/`ln`/`ln_1p`/`log2`/`log10`/`pow`/`scalbn`, `round_half_up`, `parse_double` parity, `float_fmt`, binary64 formatting against big-integer digits, and canonical quiet NaN / signed-zero semantics.
 - **4-Mode `wasm_smoke`**: Native debug, Native release, Wasm32 debug (Node + `pion_wasm_rt.mjs`), and Wasm32 release produce byte-identical stdout (`476 B`, `sha256: 815a967a31609cd4bc7be960c787c63ff747ae823b1233fe62ef16e3d187e1e0`).
 
 ## Benchmarks
@@ -40,3 +42,16 @@ Measured on `Linux x86_64` with `pionc 0.1.0 (amd64_sysv, abi pionc-v0.41, self-
 
 - Verified stdout SHA-256 (`33 B`): `13eae843a7f6543cb33725296134406c5fb204a8ece564b0c6ebd2d9e98064f6`
 - Note: Pure-Pion `dmath` trades ~2.7x throughput vs platform-tuned C `libm` (`0.37x`) in exchange for 100% cross-platform bit-exact IEEE-754 determinism across Native and Wasm32.
+
+### Bench 3: `format_double_shortest` / `write_double_shortest` (1,000,000 ops vs Node.js `String(d)`)
+
+`AFK-surf/pion@3ce68b25`, Node.js v24.22.1, `Linux x86_64`. 10 rounds over 100,000 values: integers below 10^6, thousandths below 10^6, and random finite bit patterns.
+
+| Values | `node` median (ms) | `pion_format` median (ms) | `pion_write` median (ms) | `pion_format` vs `node` | `pion_write` vs `node` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `int` | 95.729 | 20.895 | 15.518 | 4.58x | 6.17x |
+| `milli` | 290.921 | 62.017 | 46.639 | 4.69x | 6.24x |
+| `bits` | 361.256 | 65.731 | 53.521 | 5.50x | 6.75x |
+
+- Verified stdout SHA-256: `int` `7eb25f219584a38abfa307b2ecc241a100f72999e267cca3a3aa68945c477167`, `milli` `5cda2b5481f8447f4ed3069d0eba365f261bdd230dfb94776c7becfe08ed77bc`, `bits` `d2b9a98d9ec01b603afc9bc0ee130bf124282cf6c45325d16e4700746ba79b36`
+- Note: Node.js times include process start-up and generating the values.

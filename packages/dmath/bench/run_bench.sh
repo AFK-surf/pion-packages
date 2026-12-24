@@ -25,3 +25,14 @@ python3 "$ROOT/scripts/bench_compare.py" \
   --impl "pion_dmath=$TMP/pion_trans" \
   --baseline c_libm \
   --ops 5000000 --warmup 1 --rounds 5
+
+"$PIONC" build --release -o "$TMP/pion_fmt" "$DIR/pion_fmt"
+for kind in int milli bits; do
+  python3 "$ROOT/scripts/bench_compare.py" \
+    --title "dmath: shortest binary64 formatting, $kind (1,000,000 ops vs Node.js)" \
+    --impl "node=node $DIR/node_fmt.mjs $kind" \
+    --impl "pion_format=$TMP/pion_fmt $kind" \
+    --impl "pion_write=$TMP/pion_fmt write-$kind" \
+    --baseline node \
+    --ops 1000000 --warmup 1 --rounds 5
+done
