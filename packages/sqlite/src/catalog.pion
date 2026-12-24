@@ -129,10 +129,16 @@ struct PreparedMeta {
   vtab_version : Int64
 }
 
+// A created object is appended to the newest snapshot's arrays and maps, which older snapshots of the same
+// transaction share: one of those is whole again only through StorageCatalog::restore_objects. Every other change
+// makes a snapshot of its own and leaves the older ones alone.
 struct CatalogObjects {
   version : Int64
+  // The length of StorageCatalog.schema_undo that belongs to this snapshot.
+  mut undo_mark : Int
   entries : Array[StoredObject]
   names : Map[String, StoredObject]
+  trigger_names : Map[String, StoredObject]
   indexes : Map[String, Array[StoredObject]]
   // Each schema snapshot owns its caches, including snapshots held for rollback.
   mut fast_indexes : Option[Map[Int64, FastIndexPlan]]
@@ -142,6 +148,14 @@ struct CatalogObjects {
   mut primary_roots : Option[Map[String, (sqlite_sql::IndexMeta, UInt)]]
   mut prepared_meta : Option[Map[String, PreparedMeta]]
   triggers : Map[String, Array[sqlite_sql::TriggerSchema]]
+}
+
+// One object appended to the maps and arrays of `objects`.
+struct SchemaAppend {
+  objects : CatalogObjects
+  entry : StoredObject
+  // False if an earlier object keeps the name.
+  named : Bool
 }
 
 fn compile_fast_index_col(table : sqlite_sql::TableSchema, expr : sqlite_sql::Expr) -> FastIndexCol {
@@ -205,29 +219,65 @@ fn build_fast_index_plan(table : sqlite_sql::TableSchema, index : sqlite_sql::In
   Some(FastIndexPlan::{ cols, all_simple_slots, terms, predicate, binding })
 }
 
-fn CatalogObjects::new(entries : Array[StoredObject], version : Int64 = 0L) -> CatalogObjects {
-  let names : Map[String, StoredObject] = Map::new()
-  let indexes : Map[String, Array[StoredObject]] = Map::new()
-  let triggers : Map[String, Array[sqlite_sql::TriggerSchema]] = Map::new()
-  for entry in entries {
-    if entry.object is Trigger(trigger) {
-      let key = sqlite_sql::ascii_lower_string(trigger.table_name)
-      if triggers.get(key) is Some(found) { found.push(trigger) }
-      else { triggers.set(key, [trigger]) }
-    } else {
-      let name = sqlite_sql::ascii_lower_string(entry.schema.name)
-      if !names.contains(name) { names.set(name, entry) }
-      if entry.object is Index(index) {
-        let key = sqlite_sql::ascii_lower_string(index.table_name)
-        if indexes.get(key) is Some(found) { found.push(entry) }
-        else { indexes.set(key, [entry]) }
-      }
-    }
-  }
-  CatalogObjects::{
-    version, entries, names, indexes, triggers,
+fn CatalogObjects::new(source : Array[StoredObject], version : Int64 = 0L, undo_mark : Int = 0) -> CatalogObjects {
+  let objects = CatalogObjects::{
+    version, undo_mark, entries: [], names: Map::new(), trigger_names: Map::new(), indexes: Map::new(), triggers: Map::new(),
     fast_indexes: None, read_indexes: None, bindings: None, index_lists: None, primary_roots: None, prepared_meta: None,
   }
+  for entry in source { let _ = objects.append(entry) }
+  objects
+}
+
+// The same objects under a version no statement was compiled for, without what was cached for another one.
+fn CatalogObjects::renewed(self : CatalogObjects, version : Int64, undo_mark : Int) -> CatalogObjects {
+  CatalogObjects::{
+    ..self, version, undo_mark,
+    fast_indexes: None, read_indexes: None, bindings: None, index_lists: None, primary_roots: None, prepared_meta: None,
+  }
+}
+
+fn CatalogObjects::append(self : CatalogObjects, entry : StoredObject) -> SchemaAppend {
+  self.entries.push(entry)
+  let name = sqlite_sql::ascii_lower_string(entry.schema.name)
+  if entry.object is Trigger(trigger) {
+    let key = sqlite_sql::ascii_lower_string(trigger.table_name)
+    if self.triggers.get(key) is Some(found) { found.push(trigger) }
+    else { self.triggers.set(key, [trigger]) }
+    let named = !self.trigger_names.contains(name)
+    if named { self.trigger_names.set(name, entry) }
+    return SchemaAppend::{ objects: self, entry, named }
+  }
+  if entry.object is Index(index) {
+    let key = sqlite_sql::ascii_lower_string(index.table_name)
+    if self.indexes.get(key) is Some(found) { found.push(entry) }
+    else { self.indexes.set(key, [entry]) }
+  }
+  let named = !self.names.contains(name)
+  if named { self.names.set(name, entry) }
+  SchemaAppend::{ objects: self, entry, named }
+}
+
+// The object is the last of every array it is in: appends are taken back newest first.
+fn SchemaAppend::take_back(self : SchemaAppend) -> Unit {
+  let objects = self.objects
+  objects.entries.truncate(objects.entries.length() - 1)
+  let name = sqlite_sql::ascii_lower_string(self.entry.schema.name)
+  match self.entry.object {
+    Trigger(trigger) => {
+      if self.named { let _ = objects.trigger_names.remove(name) }
+      drop_last_of(objects.triggers, sqlite_sql::ascii_lower_string(trigger.table_name))
+    }
+    object => {
+      if self.named { let _ = objects.names.remove(name) }
+      if object is Index(index) { drop_last_of(objects.indexes, sqlite_sql::ascii_lower_string(index.table_name)) }
+    }
+  }
+}
+
+fn drop_last_of[T](groups : Map[String, Array[T]], key : String) -> Unit {
+  guard groups.get(key) is Some(found) else { return }
+  if found.length() == 1 { let _ = groups.remove(key) }
+  else { found.truncate(found.length() - 1) }
 }
 
 fn CatalogObjects::get_prepared_meta(self : CatalogObjects, sql : String) -> Option[PreparedMeta] {
@@ -434,6 +484,12 @@ pub struct StorageCatalog {
   priv mut schema_cookie : Option[UInt]
   priv mut next_objects_version : Int64
   priv mut objects : CatalogObjects
+  // Objects appended in this transaction, oldest first.
+  priv schema_undo : Array[SchemaAppend]
+  // The transaction began at the schema `objects` was read from.
+  priv mut schema_current : Bool
+  // For tests only: how many catalog entries and schema rows were gone through to change the schema. Nothing reads it.
+  priv mut schema_visits : Int64
   priv constraint_cache : sqlite_sql::ConstraintCache
   priv mut saved_objects : Option[CatalogObjects]
   priv savepoints : Array[CatalogSavepoint]
@@ -605,7 +661,7 @@ fn StorageCatalog::open(raw_storage : dyn sqlite_storage::WalStorage, codec : Op
   extensions.register_builtins()
   let catalog = StorageCatalog::{
     storage, cache_counter, commit_hook: None, active_step_hook: None, vacuum_output: None, random_source: None, codec, page_size, default_encoding: sqlite_verify_core::TextEnc::Utf8, max_page_count: 4294967294L, in_memory, cache_clean_pages, cache_size: -2000L, writer, committed: initial, snapshot: None,
-    txn: None, txn_header_only: false, schema_cookie: None, next_objects_version: 2L, objects: CatalogObjects::new(objects, version=1L), constraint_cache: sqlite_sql::ConstraintCache::new(), saved_objects: None, savepoints: [], explicit_tx: false,
+    txn: None, txn_header_only: false, schema_cookie: None, next_objects_version: 2L, objects: CatalogObjects::new(objects, version=1L), schema_undo: [], schema_current: true, schema_visits: 0L, constraint_cache: sqlite_sql::ConstraintCache::new(), saved_objects: None, savepoints: [], explicit_tx: false,
     next_statement: 0, journal_mode: mode, synchronous: 2L, wal_autocheckpoint: 1000, wal_hook: None, wal_hook_frames: 0, foreign_keys: false,
     recursive_triggers: false, legacy_alter_table: false, last_rowid: 0L, changed: 0L, changed_total: 0L,
     stmt_fk: 0L, deferred_fk: 0L, error: None, failed: false, wal_checkpoint_allowed: !read_view, pending_auto_vacuum: None, suppress_commit_hook: false, clear_pending_av_on_commit: false, extensions, cached_ext_hooks: None, vtab_registry_version: 0L, temp_schema_version: 0L, virtual_tables: Map::new(), disk_virtual_tables: [], virtual_undo: [], drop_virtual_fault: 0, fts_aux_cache: None,
@@ -652,10 +708,37 @@ fn StorageCatalog::get_auto_vacuum(self : StorageCatalog) -> Int64 {
   else { 1L }
 }
 
-fn StorageCatalog::new_objects(self : StorageCatalog, entries : Array[StoredObject]) -> CatalogObjects {
+fn StorageCatalog::take_objects_version(self : StorageCatalog) -> Int64 {
   let version = self.next_objects_version
   self.next_objects_version = version + 1L
-  CatalogObjects::new(entries, version=version)
+  version
+}
+
+fn StorageCatalog::new_objects(self : StorageCatalog, entries : Array[StoredObject]) -> CatalogObjects {
+  self.schema_visits = self.schema_visits + entries.length().to_int64()
+  CatalogObjects::new(entries, version=self.take_objects_version(), undo_mark=self.schema_undo.length())
+}
+
+// Go back to a snapshot of this transaction. The only way back: it shares what was appended since.
+fn StorageCatalog::restore_objects(self : StorageCatalog, saved : CatalogObjects) -> Unit {
+  if physical_equal(self.objects, saved) { return }
+  while self.schema_undo.length() > saved.undo_mark {
+    let last = self.schema_undo.length() - 1
+    self.schema_undo[last].take_back()
+    self.schema_undo.truncate(last)
+  }
+  // Statements compiled since the snapshot was taken must not match it, nor those before, which saw other caches.
+  self.objects = saved.renewed(self.take_objects_version(), saved.undo_mark)
+}
+
+// Whether a transaction sees the schema that the cached objects were read from.
+fn StorageCatalog::is_schema_current(self : StorageCatalog, view : sqlite_storage::Pager) -> Bool {
+  match (self.schema_cookie, pager_schema_cookie(view)) {
+    (Some(cached), Ok(Some(stored))) => cached == stored
+    (None, Ok(None)) => true
+    (None, Ok(Some(_))) => view.last_table_rowid(1U) is Ok(None)
+    _ => false
+  }
 }
 
 fn StorageCatalog::can_cache_prepared_meta(self : StorageCatalog) -> Bool {
@@ -853,6 +936,9 @@ fn StorageCatalog::ensure_txn_internal(self : StorageCatalog, header_only : Bool
   txn.set_max_page_count(self.max_page_count)
   self.txn_header_only = header_only
   if self.cache_clean_pages { txn.set_btree_cache_size(self.cache_size) }
+  self.schema_current = self.is_schema_current(txn.view())
+  self.schema_undo.truncate(0)
+  self.objects.undo_mark = 0
   self.saved_objects = Some(self.objects)
   for i in 0..<self.savepoints.length() {
     let saved = self.savepoints[i]
@@ -908,7 +994,8 @@ fn StorageCatalog::end_storage_txn(self : StorageCatalog, commit : Bool) -> Resu
   }
   self.txn = None
   self.txn_header_only = false
-  if (!do_commit || result is Err(_)) && self.saved_objects is Some(previous) { self.objects = previous }
+  if (!do_commit || result is Err(_)) && self.saved_objects is Some(previous) { self.restore_objects(previous) }
+  self.schema_undo.truncate(0)
   self.saved_objects = None
   if result is Err(_) {
     let _ = txn.rollback()
@@ -940,12 +1027,7 @@ fn StorageCatalog::find_object(self : StorageCatalog, name : String) -> Option[S
 }
 
 fn StorageCatalog::find_trigger(self : StorageCatalog, name : String) -> Option[StoredObject] {
-  for entry in self.objects.entries {
-    if entry.object is Trigger(_) && sqlite_sql::ascii_eq_ignore_case(entry.schema.name, name) {
-      return Some(entry)
-    }
-  }
-  None
+  self.objects.trigger_names.get(sqlite_sql::ascii_lower_string(name))
 }
 
 fn StorageCatalog::require_object(self : StorageCatalog, name : String) -> Result[StoredObject, sqlite_sql::SqlError] {
@@ -964,31 +1046,44 @@ fn StorageCatalog::add_object(self : StorageCatalog, object : CatalogObject, roo
   let schema = sqlite_sql::SchemaObject::{ ..source, sql }
   let txn = self.ensure_txn()?
   let pager = txn.view()
-  // The physical schema can also contain virtual-table definitions skipped by this catalog.
-  let rows = storage_result(sqlite_storage::load_schema(pager))?
-  let mut largest = 0L
-  for row in rows {
-    let same_namespace = (row.kind is Trigger) == (object is Trigger(_))
-    if same_namespace && sqlite_sql::ascii_eq_ignore_case(load_text(row.name), schema.name) {
-      return Err(sqlite_sql::SqlError::Runtime("schema object already exists: " + schema.name))
-    }
-    if row.rowid > largest { largest = row.rowid }
-  }
-  if largest == 9223372036854775807L {
-    return Err(sqlite_sql::SqlError::Runtime("database or disk is full"))
-  }
-  let id = largest + 1L
+  let taken = if self.schema_current { self.is_schema_name_taken(object, schema.name) } else { self.is_stored_name_taken(pager, object, schema.name)? }
+  if taken { return Err(sqlite_sql::SqlError::Runtime("schema object already exists: " + schema.name)) }
+  let id = self.next_schema_rowid(pager)?
   let enc = page_encoding(pager)
   let definition = match schema.sql { Some(sql) => encode_text(sql, enc); None => sqlite_storage::SqlValue::Null }
   storage_result(txn.insert_row(1U, id, [
     encode_text(schema.obj_type, enc), encode_text(schema.name, enc), encode_text(schema.tbl_name, enc),
     sqlite_storage::SqlValue::Int(root.to_int64()), definition,
   ], false))?
-  let objects : Array[StoredObject] = []
-  for entry in self.objects.entries { objects.push(entry) }
-  objects.push(StoredObject::{ id, root, object, schema })
-  self.objects = self.new_objects(objects)
+  let entry = StoredObject::{ id, root, object, schema }
+  self.schema_undo.push(self.objects.append(entry))
+  self.objects = self.objects.renewed(self.take_objects_version(), self.schema_undo.length())
   Ok(())
+}
+
+// Triggers have their own namespace. Virtual tables are not among the cached objects.
+fn StorageCatalog::is_schema_name_taken(self : StorageCatalog, object : CatalogObject, name : String) -> Bool {
+  let key = sqlite_sql::ascii_lower_string(name)
+  if object is Trigger(_) { return self.objects.trigger_names.contains(key) }
+  self.objects.names.contains(key) || self.virtual_tables.contains(key) || has_virtual_definition(self.disk_virtual_tables, name)
+}
+
+fn StorageCatalog::is_stored_name_taken(self : StorageCatalog, pager : sqlite_storage::Pager, object : CatalogObject, name : String) -> Result[Bool, sqlite_sql::SqlError] {
+  let rows = storage_result(sqlite_storage::load_schema(pager))?
+  self.schema_visits = self.schema_visits + rows.length().to_int64()
+  for row in rows {
+    let same_namespace = (row.kind is Trigger) == (object is Trigger(_))
+    if same_namespace && sqlite_sql::ascii_eq_ignore_case(load_text(row.name), name) { return Ok(true) }
+  }
+  Ok(false)
+}
+
+fn StorageCatalog::next_schema_rowid(self : StorageCatalog, pager : sqlite_storage::Pager) -> Result[Int64, sqlite_sql::SqlError] {
+  let largest = match storage_result(pager.last_table_rowid(1U))? { Some(id) if id > 0L => id; _ => 0L }
+  if largest == 9223372036854775807L {
+    return Err(sqlite_sql::SqlError::Runtime("database or disk is full"))
+  }
+  Ok(largest + 1L)
 }
 
 fn StorageCatalog::remove_object(self : StorageCatalog, entry : StoredObject) -> Result[Unit, sqlite_sql::SqlError] {
