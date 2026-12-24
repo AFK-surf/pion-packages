@@ -1011,6 +1011,7 @@ void pion_crypto_accel_ed25519_sign_expanded(uint8_t sig[64], const uint8_t expa
 #define FE64_TARGET
 #endif
 #define FE64_INLINE inline __attribute__((always_inline))
+#define FE64_NOINLINE __attribute__((noinline))
 
 /* Process-wide CPU feature cache: relaxed atomics (every racing writer stores the same value). */
 #if defined(__GNUC__) || defined(__clang__)
@@ -1446,37 +1447,43 @@ static FE64_INLINE FE64_TARGET void fe64_sq_regs(uint64_t *a0, uint64_t *a1, uin
 }
 
 /* h = f^(2^n) for n >= 1, the limbs staying in registers between the squarings. */
-static FE64_TARGET void fe64_sqn(fe64 h, const fe64 f, int n) {
+static FE64_NOINLINE FE64_TARGET void fe64_sqn(fe64 h, const fe64 f, int n) {
     uint64_t a0 = f[0], a1 = f[1], a2 = f[2], a3 = f[3];
     for (int i = 0; i < n; ++i) fe64_sq_regs(&a0, &a1, &a2, &a3);
     h[0] = a0; h[1] = a1; h[2] = a2; h[3] = a3;
 }
 
+/* fe64_mul out of line. An inversion multiplies only 11 times, and inlining those and the squaring
+ * runs costs up to 24 KB of code. */
+static FE64_NOINLINE FE64_TARGET void fe64_mul_call(fe64 h, const fe64 f, const fe64 g) {
+    fe64_mul(h, f, g);
+}
+
 /* z^(p - 2) with the addition chain of fe_invert. */
 static FE64_TARGET void fe64_invert(fe64 out, const fe64 z) {
     fe64 t0, t1, t2, z9, z11;
-    fe64_sq(t0, z);
+    fe64_sqn(t0, z, 1);
     fe64_sqn(t1, t0, 2);
-    fe64_mul(z9, t1, z);
-    fe64_mul(z11, z9, t0);
-    fe64_sq(t0, z11);
-    fe64_mul(t0, t0, z9);
+    fe64_mul_call(z9, t1, z);
+    fe64_mul_call(z11, z9, t0);
+    fe64_sqn(t0, z11, 1);
+    fe64_mul_call(t0, t0, z9);
     fe64_sqn(t1, t0, 5);
-    fe64_mul(t0, t1, t0);
+    fe64_mul_call(t0, t1, t0);
     fe64_sqn(t1, t0, 10);
-    fe64_mul(t1, t1, t0);
+    fe64_mul_call(t1, t1, t0);
     fe64_sqn(t2, t1, 20);
-    fe64_mul(t1, t2, t1);
+    fe64_mul_call(t1, t2, t1);
     fe64_sqn(t1, t1, 10);
-    fe64_mul(t0, t1, t0);
+    fe64_mul_call(t0, t1, t0);
     fe64_sqn(t1, t0, 50);
-    fe64_mul(t1, t1, t0);
+    fe64_mul_call(t1, t1, t0);
     fe64_sqn(t2, t1, 100);
-    fe64_mul(t1, t2, t1);
+    fe64_mul_call(t1, t2, t1);
     fe64_sqn(t1, t1, 50);
-    fe64_mul(t1, t1, t0);
+    fe64_mul_call(t1, t1, t0);
     fe64_sqn(t1, t1, 5);
-    fe64_mul(out, t1, z11);
+    fe64_mul_call(out, t1, z11);
     wipe(t0, sizeof t0);
     wipe(t1, sizeof t1);
     wipe(t2, sizeof t2);
