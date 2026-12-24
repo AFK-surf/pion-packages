@@ -8,28 +8,66 @@ fn cte_is_self_recursive(cte : CteDef) -> Bool {
   false
 }
 
-///| Prepares a `SELECT` statement's `WITH` clause for execution: validates
-///| short-circuited predicates before pruning, inlines single-reference
-///| non-recursive CTEs, and materializes any remaining CTEs.
-fn prepare_select_with_ctes[C : ReadCatalog](
-  catalog : C,
-  stmt : SelectStmt,
-  params : QueryParams,
-  ctx_in : EvalCtx,
-  visited_views : Array[String],
-) -> Result[(SelectStmt, EvalCtx), SqlError] {
-  let stmt = if stmt.with_clause is Some(_) && stmt.where_clause is Some(where_clause) &&
-  fold_boolean_short_circuit(where_clause) is Some(predicate) {
-    validate_select_ctx(catalog, stmt, execution_outer_meta(ctx_in), ctx_in.ctes, visited_views, ctx_in.ext)?
-    SelectStmt::{ ..stmt, where_clause: Some(predicate) }
-  } else { stmt }
-  note_plan_inline_cte(ctx_in.ext)
-  let stmt = inline_single_ref_ctes(stmt)
-  let ctx = match stmt.with_clause {
-    Some(wc) => ctx_in.with_ctes(eval_with_clause_for_select(catalog, wc, Some(stmt), params, ctx_in, visited_views)?)
-    None => ctx_in
+///| Index of the first recursive term of `cte`, or the number of compound terms
+///| when it has none. As in SQLite, only trailing terms joined by the final
+///| `UNION [ALL]` that name the CTE directly in their FROM clause are recursive.
+fn cte_first_recursive_term(cte : CteDef) -> Int {
+  let terms = cte.query.compound_terms
+  let mut first = terms.length()
+  while first > 0 && terms[first - 1].1.from is Some(source) && table_ref_names_table(source, cte.name) {
+    match (terms[first - 1].0, terms[terms.length() - 1].0) {
+      (UnionAll, UnionAll) | (Union, Union) => ()
+      _ => break
+    }
+    first = first - 1
   }
-  Ok((stmt, ctx))
+  first
+}
+
+fn table_ref_names_table(source : TableRef, name : String) -> Bool {
+  match source {
+    RefTable(None, table, _, _) => ascii_eq_ignore_case(table, name)
+    RefJoin(left, _, right, _) => table_ref_names_table(left, name) || table_ref_names_table(right, name)
+    _ => false
+  }
+}
+
+///| Rejects a CTE reached again while its own non-recursive part is expanded,
+///| directly or through other CTEs, the way SQLite resolves FROM-clause names.
+fn check_circular_ctes(wc : WithClause, root : SelectStmt) -> Result[Unit, SqlError] {
+  let expanding : Array[Option[Bool]] = Array::make(wc.ctes.length(), None)
+  match find_circular_cte(wc, SelectStmt::{ ..root, with_clause: None }, expanding) {
+    Some(name) => Err(Bind("circular reference: " + name))
+    None => Ok(())
+  }
+}
+
+// `expanding[i]` is `Some(true)` while CTE `i` may not be named again.
+fn find_circular_cte(wc : WithClause, query : SelectStmt, expanding : Array[Option[Bool]]) -> Option[String] {
+  // SQLite expands a compound from its last term to its first.
+  for i in 0..<query.compound_terms.length() {
+    let term = query.compound_terms[query.compound_terms.length() - 1 - i].1
+    if find_circular_cte(wc, SelectStmt::{ ..term, with_clause: query.with_clause }, expanding) is Some(name) { return Some(name) }
+  }
+  let refs = TableReferences::new()
+  collect_select_tables(SelectStmt::{ ..query, compound_terms: [] }, refs, None)
+  for name in refs.names.keys() {
+    let idx = cte_index_by_name(wc.ctes, name)
+    if idx < 0 || expanding[idx] is Some(false) { continue }
+    let cte = wc.ctes[idx]
+    if expanding[idx] is Some(true) { return Some(cte.name) }
+    expanding[idx] = Some(true)
+    let first = cte_first_recursive_term(cte)
+    let base : Array[(CompoundOp, SelectStmt)] = []
+    let recursive : Array[SelectStmt] = []
+    for i, term in cte.query.compound_terms { if i < first { base.push(term) } else { recursive.push(term.1) } }
+    if find_circular_cte(wc, SelectStmt::{ ..cte.query, compound_terms: base }, expanding) is Some(found) { return Some(found) }
+    expanding[idx] = Some(false)
+    for term in recursive {
+      if find_circular_cte(wc, SelectStmt::{ ..term, with_clause: cte.query.with_clause }, expanding) is Some(found) { return Some(found) }
+    }
+  }
+  None
 }
 
 ///| Inlines non-recursive CTEs referenced exactly once (unless `AS MATERIALIZED`).
@@ -198,7 +236,9 @@ fn map_window_spec(spec : WindowSpec, rw : (Expr) -> Expr) -> WindowSpec {
   WindowSpec::{ ..spec, partition_by: map_expr_list(spec.partition_by, rw), order_by: obs, frame }
 }
 
-fn map_expr(expr : Expr, on_col : (Option[String], String) -> Expr, on_sub : (SelectStmt) -> SelectStmt) -> Expr {
+enum SubqueryUse { ScalarUse, ExistsUse, InUse }
+
+fn map_expr(expr : Expr, on_col : (Option[String], String) -> Expr, on_sub : (SubqueryUse, SelectStmt) -> SelectStmt) -> Expr {
   let rw = fn(e : Expr) { map_expr(e, on_col, on_sub) }
   let opt = fn(oe : Option[Expr]) { match oe { Some(e) => Some(rw(e)); None => None } }
   match expr {
@@ -209,7 +249,7 @@ fn map_expr(expr : Expr, on_col : (Option[String], String) -> Expr, on_sub : (Se
     IsBool(inner, want, neg) => IsBool(rw(inner), want, neg)
     Between(v, lo, hi, neg) => Between(rw(v), rw(lo), rw(hi), neg)
     InList(v, items, neg) => InList(rw(v), map_expr_list(items, rw), neg)
-    InSubquery(v, sub, neg) => InSubquery(rw(v), on_sub(sub), neg)
+    InSubquery(v, sub, neg) => InSubquery(rw(v), on_sub(InUse, sub), neg)
     Like(v, p, esc, neg) => Like(rw(v), rw(p), opt(esc), neg)
     Glob(a, b, neg) => Glob(rw(a), rw(b), neg)
     Match(a, b, neg) => Match(rw(a), rw(b), neg)
@@ -226,8 +266,8 @@ fn map_expr(expr : Expr, on_col : (Option[String], String) -> Expr, on_sub : (Se
       for o in ob { obs.push(OrderByItem::{ ..o, expr: rw(o.expr) }) }
       WindowCall(fn_name, dist, map_expr_list(args, rw), is_star, obs, opt(flt), match over { Some(s) => Some(map_window_spec(s, rw)); None => None })
     }
-    Subquery(sub) => Subquery(on_sub(sub))
-    Exists(sub, neg) => Exists(on_sub(sub), neg)
+    Subquery(sub) => Subquery(on_sub(ScalarUse, sub))
+    Exists(sub, neg) => Exists(on_sub(ExistsUse, sub), neg)
     RowValue(items) => RowValue(map_expr_list(items, rw))
     _ => expr
   }
@@ -245,7 +285,7 @@ fn map_select_clauses(sel : SelectStmt, rw : (Expr) -> Expr) -> SelectStmt {
 fn subst_cte_in_select(sel : SelectStmt, name : String, rep : SelectStmt) -> SelectStmt {
   if sel.with_clause is Some(_) { return sel }
   let on_sub = fn(sub : SelectStmt) { subst_cte_in_select(sub, name, rep) }
-  let rw = fn(e : Expr) { map_expr(e, fn(t, c) { Column(t, c) }, on_sub) }
+  let rw = fn(e : Expr) { map_expr(e, fn(t, c) { Column(t, c) }, fn(_, sub) { on_sub(sub) }) }
   let cols : Array[SelectItem] = []
   for item in sel.columns { cols.push(match item { Expr(e, a, r) => Expr(rw(e), a, r); x => x }) }
   let vrows = match sel.values_rows {
@@ -297,7 +337,7 @@ fn try_flatten_from_subquery(outer : SelectStmt) -> SelectStmt {
     if tbl_opt is Some(t) && !(sub_alias_opt is Some(sa) && ascii_eq_ignore_case(t, sa)) { ok[0] = false; return Column(tbl_opt, cname) }
     match col_map.get(ascii_lower_string(cname)) { Some(rep) => rep; None => { ok[0] = false; Column(tbl_opt, cname) } }
   }
-  let rw = fn(e : Expr) { map_expr(e, on_col, fn(sub) { ok[0] = false; sub }) }
+  let rw = fn(e : Expr) { map_expr(e, on_col, fn(_, sub) { ok[0] = false; sub }) }
   let outer_aliases : Map[String, Bool] = Map::new()
   for item in outer.columns {
     if item is Expr(_, Some(a), _) { outer_aliases.set(ascii_lower_string(a), true) }
@@ -390,14 +430,24 @@ fn try_flatten_from_subquery(outer : SelectStmt) -> SelectStmt {
 
 ///| Recursively inlines single-ref CTEs across an entire `SelectStmt` tree once
 ///| so `EXPLAIN QUERY PLAN` preserves `physical_equal` subquery numbering.
-fn inline_single_ref_ctes_tree(sel : SelectStmt) -> SelectStmt {
-  let s = inline_single_ref_ctes(sel)
-  let on_sub = fn(sub : SelectStmt) { inline_single_ref_ctes_tree(sub) }
-  let rw = fn(e : Expr) { map_expr(e, fn(t, c) { Column(t, c) }, on_sub) }
+///| `at_plan` also prunes short-circuited predicates of validated statements that
+///| have a WITH clause. `keep_with` leaves the statement's own WITH clause alone.
+fn inline_single_ref_ctes_tree(sel : SelectStmt, at_plan : Bool = false, keep_with : Bool = false) -> SelectStmt {
+  let s = if keep_with {
+    sel
+  } else if at_plan && sel.with_clause is Some(_) && sel.where_clause is Some(w) && fold_boolean_short_circuit(w) is Some(folded) {
+    inline_single_ref_ctes(SelectStmt::{ ..sel, where_clause: Some(folded) })
+  } else {
+    inline_single_ref_ctes(sel)
+  }
+  let on_sub = fn(sub : SelectStmt) { inline_single_ref_ctes_tree(sub, at_plan=at_plan) }
+  let rw = fn(e : Expr) { map_expr(e, fn(t, c) { Column(t, c) }, fn(_, sub) { on_sub(sub) }) }
   let next_wc = match s.with_clause {
     Some(wc) => {
       let nctes : Array[CteDef] = []
-      for cte in wc.ctes { nctes.push(CteDef::{ ..cte, query: inline_single_ref_ctes_tree(cte.query) }) }
+      for cte in wc.ctes {
+        nctes.push(CteDef::{ ..cte, query: inline_single_ref_ctes_tree(cte.query, at_plan=at_plan, keep_with=at_plan && cte_is_self_recursive(cte)) })
+      }
       Some(WithClause::{ ..wc, ctes: nctes })
     }
     None => None
@@ -409,7 +459,7 @@ fn inline_single_ref_ctes_tree(sel : SelectStmt) -> SelectStmt {
     None => None
   }
   let terms : Array[(CompoundOp, SelectStmt)] = []
-  for t in s.compound_terms { terms.push((t.0, inline_single_ref_ctes_tree(t.1))) }
+  for t in s.compound_terms { terms.push((t.0, on_sub(t.1))) }
   let mapped = map_select_clauses(s, rw)
   SelectStmt::{
     ..mapped,
