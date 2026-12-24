@@ -53,9 +53,17 @@ measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95 for 32 B to
   with `BlindKeys::seal_write_credential`, which uses `EpochKeys::rw_secret`.
   `SignedRoster::confirms_epoch_keys` checks `K_read` for the specified current or
   retained epoch. Current tenure and write authority require separate checks.
-- **Blob and object storage** — supply the verified manifest, durable chunk bits,
-  and reads requested by the engine. Carry out `BlindEffect` operations through
-  the four-method `BlindStore` interface.
+- **Blob and object storage** — reply to `LoadBlob(digest)` with
+  `RegisterBlob(manifest, bits, originated)` when local storage has a verified
+  manifest and durable chunk bits. Reply with `BlobUnavailable(digest)` when
+  local storage cannot supply them, so 3.1 can request the manifest from a peer.
+  Use `blob_manifest(digest)` to read a copy of the verified manifest after the
+  engine finishes paging. A host can save it and its durable bitmap for restart.
+  Reply to `ReadChunk` with the requested bytes in `ChunkRead`, or with an empty
+  payload if the read fails. In 3.1 the engine clears stale availability and
+  answers that peer request on the same stream. Use `ForgetBlob(digest)` to
+  evict an in-memory seed when its data remains in storage for later reload.
+  Carry out `BlindEffect` operations through the four-method `BlindStore` interface.
 - **Local durability** — incremental state updates (`Local`, `Blind`, `Range`, `Delta`,
   `DeltaPart`) emit `PersistDelta(token, batch)` for the host to apply in
   arrival order via `apply_batch_checked` and make durable, while full catalog
@@ -66,16 +74,20 @@ measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95 for 32 B to
   blob chunks to be registered first). Hosts must handle `PersistDelta`,
   `PersistState`, `PersistChunk`, `PersistPartial` and `PersistRoster` and
   acknowledge the matching token with `DurableAck` only after the update is
-  durable, otherwise the single durability fence never advances. At most one
-  write is outstanding; until the positive ACK, the engine keeps the preceding
-  state and chunk bits in its offers. For `PersistRoster` alone, use
+  durable. The control-plane fence serializes state and roster writes. A 3.1
+  stream can emit several verified `PersistChunk` effects while that fence is
+  pending. Hosts can fsync those writes together and then acknowledge each
+  token. The preceding state and availability remain visible until their
+  respective positive acknowledgements. Legacy stream pieces can still emit
+  `PersistPartial`. For `PersistRoster` alone, use
   `RejectStaleRoster(token)` when the host discards an obsolete candidate before
   writing it. This clears the fence and lets queued persistence advance without
   changing the installed roster, keys or streams. Report storage failures with
   `DurableAck(token, false)`.
 
 For idle decisions, `has_pending_work()` reports queued or active protocol and
-durability work, including chunks a connected peer still needs. Use
+durability work, including a short period after a 3.1 seed serves a manifest
+or chunk. Use
 `has_missing_chunks()` to check for locally missing registered chunks or a
 scheduled swarm retry and decide when to reconnect independently.
 `is_control_synchronized(stream)` checks that the peer's roster tip recorded at
@@ -89,15 +101,17 @@ policy before closing the stream.
 
 Initial and later connections use full mutual Ed25519 raw-public-key TLS 1.3
 with `X25519MLKEM768`; there is no session resumption or external PSK (a full
-handshake is a few kilobytes).
+handshake is a few kilobytes). Sync offers `["seep/3.1", "seep/3"]` by default.
+Call `set_alpn` to select either version alone or configure their preference
+order for new streams. Pairing uses `seep/3`.
 
 ## Wire contracts
 
 - **Application domain.** `BLAKE3-derive_key("seep/3 app domain", "seep/3" ||
   UTF-8 application ID || big-endian major version)`. Every label, group id,
   fingerprint and key of v3 is new: v1 and v2 identities, groups, rosters and
-  invitations are not accepted. Peers negotiate ALPN `seep/3` (SNI `seep.local`)
-  and nothing else. `ctrl_disc_key(group)` is a group-fixed control discovery key
+  invitations are not accepted. Both sync versions use the same identity domain
+  and SNI `seep.local`. `ctrl_disc_key(group)` is a group-fixed control discovery key
   and `ctrl_slot(group, peer_fp)` gives every (historical) member its own control
   relay slot; neither depends on the epoch.
 - **Identity.** `DeviceCard` is `ed25519 (32) || ml-dsa-87 (2,592) || ml-kem-768
@@ -232,12 +246,18 @@ handshake is a few kilobytes).
   removal. A control stream for a current member waiting for keys carries
   its roster diff, including any signed KeyShare.
 - **Blobs.** Values through 16 KiB can be inline. Blob manifests use BLAKE3 and
-  256 KiB logical chunks, including the empty manifest. Stream pieces can
-  resume within a chunk. Peers offer a chunk only after verification and durable
-  acknowledgement. An origin stripes first copies over eligible peers of either
-  role. An idle origin makes missing chunks available directly when peers cannot
-  complete the transfer over their other routes. Each peer has a six-chunk receive window and each receiver budgets
-  16 MiB of chunk payload across peers.
+  256 KiB logical chunks, including the empty manifest. Peers advertise chunks
+  after verification and durable acknowledgement. In 3.0 an origin stripes
+  first copies across eligible peers, and stream pieces can resume within a
+  chunk. The 3.0 stream window is six chunks.
+  In 3.1 Offers carry an empty blob list. `ManifestQuery` (Want 8) requests an
+  availability page and optional hashes. `ManifestPage` (Data 9) is at most
+  256 KiB including its header. The engine verifies the ordered hashes against
+  the BlobRef before using a new manifest. The manifest pull limit is 1,048,576
+  chunks (256 GiB). A single request can transfer a full chunk in continuation
+  frames. `set_swarm_limits` configures the 3.1 per-peer window from 32 to 64
+  (default 32) and shared payload credit from 16 to 32 MiB (default 16 MiB).
+  Both member roles can serve manifests and chunks.
 - **Rendezvous.** TCP starts with
   `"SEEP" | 01 | l/d | flags | 00 | slot[32] | [mac[16]]`. WebSocket uses
   `/v1/meet/<64hex>?r=l|d[&m=<32hex>]` on an endpoint such as

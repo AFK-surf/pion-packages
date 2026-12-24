@@ -23,6 +23,7 @@ pub fn SeepEngine::set_swarm_limits(self : SeepEngine, limits : SwarmLimits) -> 
 }
 
 let sync_idle_ms : Int64 = 10000L
+let seed_quiet_ms : Int64 = 1000L
 let candidate_timeout_ms : Int64 = 3000L
 let fallback_delay_ms : Int64 = 350L
 
@@ -115,6 +116,7 @@ struct PeerConnection {
   mut refresh_manifests : Bool
   remote_blobs : Map[String, Bitfield]
   mut read_backpressure : Bool
+  mut seed_until : Option[Int64]
   mut last_sent_offer : Option[Bytes]
   mut attempted_delta : Option[Bytes]
   mut outgoing_delta : Option[(Int, DeltaPager)]
@@ -222,6 +224,7 @@ pub struct SeepEngine {
   priv wanted_blobs : Map[String, dstate_sync::BlobRef]
   priv forgotten_blobs : Map[String, dstate_sync::BlobRef]
   priv loading_blobs : Map[String, Bool]
+  priv unavailable_blobs : Map[String, Bool]
   priv leases : Map[Int, WantLease]
   priv buffers : Map[String, PieceBuffer]
   priv reads : Map[Int, ServeRead]
@@ -304,11 +307,11 @@ fn new_engine(
     domain, identity, roster, keys, epoch_id: epoch, keys_ready: ready, store: store.clone(), summary_cache: None,
     state_revision: 0,
     offer_deadline: None, advertise_committed_pages: false, last_append_at: None, burst_appends: 0L, next_append_offer: 0L,
-    alpn: [seep_alpn_v31, seep_alpn], connections: Map::new(), winners: Map::new(), blobs: Map::new(), wanted_blobs: Map::new(), forgotten_blobs: Map::new(), loading_blobs: Map::new(), leases: Map::new(),
+    alpn: [seep_alpn_v31, seep_alpn], connections: Map::new(), winners: Map::new(), blobs: Map::new(), wanted_blobs: Map::new(), forgotten_blobs: Map::new(), loading_blobs: Map::new(), unavailable_blobs: Map::new(), leases: Map::new(),
     buffers: Map::new(), reads: Map::new(), pending_chunks: Map::new(), limits: SwarmLimits::default(), queued: [], state_fence: None, legacy_chunk_fence: None, next_id: 1, time: 0L,
   }
   for key in store.sorted_entity_keys() {
-    for cell in store.sorted_cells(key) {
+    for cell in store.all_cells(key) {
       if cell.value is dstate_sync::CellValue::BlobRef(reference) { engine.track_blob_ref(reference) }
     }
   }
@@ -328,6 +331,17 @@ pub fn SeepEngine::bitfield(self : SeepEngine, digest : Bytes) -> Option[Bitfiel
   match self.blobs.get(base64::hex_encode(digest)) {
     Some(blob) => Some(Bitfield::{digest: owned(digest), chunks: blob.manifest.chunks.length(), bits: owned(blob.bits)})
     None => None
+  }
+}
+
+///| Return an isolated copy of the registered, verified manifest.
+pub fn SeepEngine::blob_manifest(self : SeepEngine, digest : Bytes) -> Option[dstate_sync::BlobManifest] {
+  if digest.length() != 32 { return None }
+  guard self.blobs.get(base64::hex_encode(digest)) is Some(blob) else { return None }
+  let manifest = blob.manifest
+  match dstate_sync::BlobManifest::new(manifest.digest, manifest.total_bytes, manifest.chunk_size, manifest.chunks) {
+    Ok(copy) => Some(copy)
+    Err(_) => None
   }
 }
 
@@ -420,7 +434,7 @@ fn SeepEngine::open_stream(
     fingerprint: None, version: None, bound: false, opening: true, roster_pull: None, last_pulled: None,
     control: false, peer_roster_tip: None, served_roster_ops: 0, served_roster_bytes: 0,
     offer: None, manifest_pull: None, manifest_keys: [], manifest_cursor: 0, refresh_manifests: true,
-    remote_blobs: Map::new(), read_backpressure: false, last_sent_offer: None, attempted_delta: None, outgoing_delta: None, last_followup: None,
+    remote_blobs: Map::new(), read_backpressure: false, seed_until: None, last_sent_offer: None, attempted_delta: None, outgoing_delta: None, last_followup: None,
     last_activity: self.time, opened: self.time, fallback: false,
   }
   self.connections.set(id, conn)
@@ -645,6 +659,9 @@ pub fn SeepEngine::next_deadline_ms(self : SeepEngine) -> Option[Int64] {
         None => nearest = Some(deadline)
         Some(old) => if deadline < old { nearest = Some(deadline) }
       }
+      if conn.seed_until is Some(seed) && seed > self.time && (nearest is None || nearest is Some(old) && seed < old) {
+        nearest = Some(seed)
+      }
     }
   }
   for key in self.blobs.keys() {
@@ -714,13 +731,22 @@ fn SeepEngine::handle(self : SeepEngine, event : SeepEvent, effects : Array[Seep
     StreamClosed(id) => self.drop_stream(id, effects)
     RegisterBlob(manifest, bits, originated) => {
       self.register_blob(manifest, bits, originated)?
-      self.loading_blobs.remove(base64::hex_encode(manifest.digest))
+      let key = base64::hex_encode(manifest.digest)
+      self.loading_blobs.remove(key)
+      self.unavailable_blobs.remove(key)
       self.refresh_manifest_targets()
       let _ = self.refresh_swarm()
       self.announce_blob_change(effects)
     }
     ForgetBlob(digest) => self.forget_blob(digest, effects)?
-    BlobUnavailable(digest) => self.loading_blobs.remove(base64::hex_encode(digest))
+    BlobUnavailable(digest) => {
+      if digest.length() != 32 { return Err(SeepError::InvalidFrame) }
+      let key = base64::hex_encode(digest)
+      if self.loading_blobs.get(key).is_some() {
+        self.loading_blobs.remove(key)
+        self.unavailable_blobs.set(key, true)
+      }
+    }
     RestorePartial(chunk, partial) => self.restore_partial(chunk, partial)?
     LocalDelta(batch) => {
       // Only a read-write member holding K_rw authors state.
@@ -780,7 +806,7 @@ pub fn SeepEngine::is_synchronized(self : SeepEngine, stream : Int) -> Bool {
 ///| a connected peer still needs. The host tracks transport writes it owns.
 pub fn SeepEngine::has_pending_work(self : SeepEngine) -> Bool {
   if self.state_fence.is_some() || self.legacy_chunk_fence.is_some() || self.queued.length() > 0 || self.leases.length() > 0 ||
-  self.reads.length() > 0 || self.pending_chunks.length() > 0 || self.offer_deadline.is_some() {
+  self.reads.length() > 0 || self.pending_chunks.length() > 0 || self.loading_blobs.length() > 0 || self.offer_deadline.is_some() {
     return true
   }
   for id in self.connections.keys() {
@@ -813,11 +839,14 @@ pub fn SeepEngine::is_control_synchronized(self : SeepEngine, stream : Int) -> B
 ///| Whether this synchronized stream has drained its protocol work and the
 ///| engine has drained local durability. The host checks its own write queue.
 pub fn SeepEngine::is_stream_quiescent(self : SeepEngine, stream : Int) -> Bool {
-  guard self.state_fence.is_none() && self.legacy_chunk_fence.is_none() && self.queued.length() == 0 && self.connections.get(stream) is Some(conn) &&
-  conn.roster_pull.is_none() && conn.outgoing_delta.is_none() &&
+  guard self.state_fence.is_none() && self.legacy_chunk_fence.is_none() && self.pending_chunks.length() == 0 &&
+  self.queued.length() == 0 && self.connections.get(stream) is Some(conn) &&
+  conn.roster_pull.is_none() && conn.outgoing_delta.is_none() && conn.manifest_pull.is_none() &&
   (conn.control || self.offer_deadline.is_none()) && (self.is_synchronized(stream) || self.is_control_synchronized(stream)) && !self.conn_needs_our_chunks(conn) else {
     return false
   }
+  if conn.manifest_cursor < conn.manifest_keys.length() &&
+  self.loading_blobs.get(conn.manifest_keys[conn.manifest_cursor]).is_some() { return false }
   for token in self.leases.keys() {
     if self.leases.get(token) is Some(lease) && lease.conn == stream { return false }
   }
