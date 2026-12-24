@@ -1,0 +1,341 @@
+///| Fast expression evaluation without `(Value, Int)` tuple boxing, plus pre-resolved
+///| UPDATE loop helpers (FK column mapping, unchanged-key unique skip, and pre-bound CHECKs).
+
+import "sqlite_verify_core"
+
+///| Evaluates an expression directly to `Value` without allocating a `(Value, Int)` subtype
+///| tuple on common AST nodes. Falls back to `eval_expr_sub` when covering expressions,
+///| update subquery caches, or subtype-sensitive / complex expressions are active.
+fn eval_expr_val[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  cols : Array[BoundCol],
+  row : EvalRow,
+  group_rows : Option[Array[EvalRow]],
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  if ctx.covering_expressions is Some(_) || ctx.update_cache is Some(_) {
+    let (v, _) = eval_expr_sub(catalog, expr, cols, row, group_rows, params, ctx)?
+    return Ok(v)
+  }
+  tick_vm_step(ctx.ext)?
+  match expr {
+    NullLit => Ok(Null)
+    IntLit(i) => Ok(Integer(i))
+    RealLit(d) => Ok(Value::from_double(d))
+    StringLit(s) => Ok(Text(s))
+    BlobLit(b) => Ok(Blob(b))
+    BoolLit(b) => Ok(bool_to_value(b))
+    Param(pref) =>
+    match pref {
+      Anonymous(idx) | Indexed(idx) => Ok(params.get_positional(idx))
+      Named(name) => Ok(params.get_named(name))
+    }
+    BoundColumn(idx) => {
+      if idx < 0 || idx >= row.values.length() {
+        return Err(Bind("no row available for column"))
+      }
+      match ctx.deferred_rows {
+        Some(store) if store.tables.length() > 0 =>
+        deferred_get_value(ctx.deferred_rows, cols, row, idx)
+        _ => Ok(row.values[idx])
+      }
+    }
+    ColumnSlot(idx, _, name) => {
+      if idx < 0 || idx >= row.values.length() {
+        return Err(Bind("no row available for column " + name))
+      }
+      deferred_get_value(ctx.deferred_rows, cols, row, idx)
+    }
+    Column(tbl, name) => {
+      match resolve_column_index(cols, tbl, name)? {
+        Some(idx) => {
+          if idx >= row.values.length() {
+            return Err(Bind("no row available for column " + name))
+          }
+          return deferred_get_value(ctx.deferred_rows, cols, row, idx)
+        }
+        None => ()
+      }
+      if is_rowid_name(name) {
+        match resolve_rowid_column(row, tbl, name) {
+          Ok(rv) => return Ok(rv)
+          Err(_) => ()
+        }
+      }
+      let mut oi = ctx.outer_scopes.length() - 1
+      while oi >= 0 {
+        let os = ctx.outer_scopes[oi]
+        match resolve_column_index(os.cols, tbl, name)? {
+          Some(idx) => {
+            if idx >= os.row.values.length() {
+              return Err(Bind("no row available for column " + name))
+            }
+            return deferred_get_value(os.deferred_rows, os.cols, os.row, idx)
+          }
+          None => ()
+        }
+        if is_rowid_name(name) {
+          match resolve_rowid_column(os.row, tbl, name) {
+            Ok(rv) => return Ok(rv)
+            Err(_) => ()
+          }
+        }
+        oi = oi - 1
+      }
+      Err(Bind("no such column: " + name))
+    }
+    Collate(inner, _) => eval_expr_val(catalog, inner, cols, row, group_rows, params, ctx)
+    Cast(inner, type_name) => {
+      let v = eval_expr_val(catalog, inner, cols, row, group_rows, params, ctx)?
+      Ok(cast_value(v, derive_affinity(type_name)))
+    }
+    Unary(op, inner) => {
+      let v = eval_expr_val(catalog, inner, cols, row, group_rows, params, ctx)?
+      match op {
+        Plus => Ok(v)
+        Minus => eval_unary_minus(v)
+        BitNot =>
+        match v {
+          Null => Ok(Null)
+          _ => Ok(Integer(value_to_int64_for_bitop(v) ^ -1L))
+        }
+        Not =>
+        match value_to_bool(v) {
+          None => Ok(Null)
+          Some(b) => Ok(bool_to_value(!b))
+        }
+      }
+    }
+    Binary(op, lhs, rhs) => eval_binary_ctx(catalog, op, lhs, rhs, cols, row, group_rows, params, ctx)
+    IsNull(inner, negated) => {
+      let v = eval_expr_val(catalog, inner, cols, row, group_rows, params, ctx)?
+      let is_n = v.is_null()
+      Ok(bool_to_value(if negated { !is_n } else { is_n }))
+    }
+    IsBool(inner, want_true, negated) => {
+      let v = eval_expr_val(catalog, inner, cols, row, group_rows, params, ctx)?
+      let matched = value_to_bool(v) is Some(truth) && truth == want_true
+      Ok(bool_to_value(if negated { !matched } else { matched }))
+    }
+    _ => {
+      let (v, _) = eval_expr_sub(catalog, expr, cols, row, group_rows, params, ctx)?
+      Ok(v)
+    }
+  }
+}
+
+///| Pre-computes the FK updated column list once per UPDATE statement instead of
+///| scanning `schema.find_column` on every updated row.
+fn resolve_fk_updated_cols(
+  schema : TableSchema,
+  updated_cols : Array[String],
+) -> Array[String] {
+  let out : Array[String] = []
+  for uc in updated_cols {
+    out.push(uc)
+    if !schema.without_rowid && schema.find_column(uc) is None && is_rowid_name(uc) {
+      match schema.rowid_alias_col {
+        Some(pk_idx) => out.push(schema.columns[pk_idx].name)
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+///| Returns true when a single-table UPDATE loop cannot modify or delete other
+///| still-unvisited rows, allowing direct reuse of the scanned `Row` without
+///| per-row `get_row_by_rowid` B-tree lookups.
+fn can_skip_update_row_reread(
+  schema : TableSchema,
+  upd : UpdateStmt,
+  eff_or : Option[ConflictAction],
+  target_slots : Array[Array[BoundUpdateTarget]],
+  has_before : Bool,
+  has_after : Bool,
+  fks_enabled : Bool,
+  unique_probe : UniqueProbePlan,
+) -> Bool {
+  if upd.from is Some(_) || has_before || has_after || fks_enabled {
+    return false
+  }
+  if eff_or is Some(Replace) || schema.pk_conflict is Replace {
+    return false
+  }
+  for au in unique_probe.auto_uniques {
+    if au.action is Replace {
+      return false
+    }
+  }
+  for slots in target_slots {
+    for s in slots {
+      match s {
+        UpdateRowid => return false
+        UpdateCol(idx) =>
+        if idx >= 0 && idx < schema.columns.length() && schema.columns[idx].is_rowid_alias {
+          return false
+        }
+        UpdateMissing(_) => return false
+      }
+    }
+  }
+  true
+}
+
+///| Returns true when `ignore_row` carries the same rowid as `candidate`, so the
+///| rowid uniqueness check can only match `ignore_row` itself.
+fn rowid_unchanged_for_update(candidate : Row, ignore_row : Option[Row]) -> Bool {
+  match (candidate.rowid, ignore_row) {
+    (Some(cand_rid), Some(old)) =>
+    match old.rowid {
+      Some(old_rid) => cand_rid == old_rid
+      None => false
+    }
+    _ => false
+  }
+}
+
+///| Returns true when all columns of a simple explicit UNIQUE index are non-NULL
+///| and equal to `ignore_row` under each slot's collation.
+fn explicit_unique_unchanged(
+  candidate : Row,
+  ignore_row : Option[Row],
+  slots : Array[ExplicitUniqueSlot],
+) -> Bool {
+  guard ignore_row is Some(old) else { return false }
+  for s in slots {
+    let nv = candidate.values[s.col_idx]
+    let ov = old.values[s.col_idx]
+    if nv.is_null() || ov.is_null() {
+      return false
+    }
+    if compare_values(nv, ov, s.collation) != 0 {
+      return false
+    }
+  }
+  true
+}
+
+///| Returns true when all columns of an automatic UNIQUE/PRIMARY KEY constraint
+///| are non-NULL and equal to `ignore_row` under each slot's collation.
+fn auto_unique_unchanged(
+  candidate : Row,
+  ignore_row : Option[Row],
+  slots : Array[AutoUniqueTermSlot],
+) -> Bool {
+  guard ignore_row is Some(old) else { return false }
+  for s in slots {
+    let nv = candidate.values[s.col_idx]
+    let ov = old.values[s.col_idx]
+    if nv.is_null() || ov.is_null() {
+      return false
+    }
+    if compare_values(nv, ov, s.collation) != 0 {
+      return false
+    }
+  }
+  true
+}
+
+///| Returns true for arithmetic/bitwise binary expressions whose SQLite affinity is
+///| always `AffNone` and whose collation is always `None` (BINARY).
+fn is_plain_no_aff_binary(expr : Expr) -> Bool {
+  match expr {
+    Binary(op, _, _) =>
+    match op {
+      Add | Sub | Mul | Div | Mod | BitAnd | BitOr | Shl | Shr => true
+      _ => false
+    }
+    _ => false
+  }
+}
+
+///| Pre-bound CHECK constraint expressions compiled once per table schema/statement
+///| to eliminate per-row `table_bound_cols` allocation and linear column name scans.
+struct BoundCheckPlan {
+  has_checks : Bool
+  bcols : Array[BoundCol]
+  col_checks : Array[(String, Expr)]
+  table_checks : Array[(Int, Expr)]
+}
+
+fn compile_bound_checks(schema : TableSchema) -> BoundCheckPlan {
+  let mut has_checks = schema.check_constraints.length() > 0
+  if !has_checks {
+    for col in schema.columns {
+      if col.check_expr is Some(_) {
+        has_checks = true
+        break
+      }
+    }
+  }
+  if !has_checks {
+    return BoundCheckPlan::{ has_checks: false, bcols: [], col_checks: [], table_checks: [] }
+  }
+  let bcols = table_bound_cols(schema, schema.name)
+  let col_checks : Array[(String, Expr)] = []
+  for col in schema.columns {
+    if col.check_expr is Some(ce) {
+      col_checks.push((col.name, bind_expr_columns(ce, bcols)))
+    }
+  }
+  let table_checks : Array[(Int, Expr)] = []
+  for i, ce in schema.check_constraints {
+    table_checks.push((i, bind_expr_columns(ce, bcols)))
+  }
+  BoundCheckPlan::{ has_checks: true, bcols, col_checks, table_checks }
+}
+
+///| Reloads the target row after a `BEFORE UPDATE` trigger fires.
+///| Returns `Ok(None)` if the trigger deleted the target row, or `Ok(Some((live_old, merged_vals)))`
+///| refreshing unassigned columns from `live_old` so unique checks and index updates diff live state.
+fn reload_live_row_after_before_trigger[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  old_row : Row,
+  new_vals : Array[Value],
+  updated_cols : Array[String],
+) -> Result[Option[(Row, Array[Value])], SqlError] {
+  let live_opt : Option[Row] = if !schema.without_rowid {
+    match old_row.rowid {
+      Some(rid) => catalog.get_row_by_rowid(schema.name, rid)?
+      None => Some(old_row)
+    }
+  } else {
+    let mut found : Option[Row] = None
+    catalog.scan_table_each(schema.name, fn(r) {
+      if rows_same_identity(schema, r, old_row) {
+        found = Some(r)
+        return Ok(false)
+      }
+      Ok(true)
+    })?
+    found
+  }
+  guard live_opt is Some(live_old) else { return Ok(None) }
+  let ncols = schema.columns.length()
+  let assigned = FixedArray::make(ncols, false)
+  for uc in updated_cols {
+    match schema.find_column(uc) {
+      Some(idx) => assigned[idx] = true
+      None =>
+      if !schema.without_rowid && is_rowid_name(uc) {
+        match schema.rowid_alias_col {
+          Some(pk_idx) => assigned[pk_idx] = true
+          None => ()
+        }
+      }
+    }
+  }
+  let merged = clone_values(new_vals)
+  let mut i = 0
+  while i < ncols && i < merged.length() && i < live_old.values.length() {
+    if !assigned[i] {
+      merged[i] = live_old.values[i]
+    }
+    i = i + 1
+  }
+  Ok(Some((live_old, merged)))
+}

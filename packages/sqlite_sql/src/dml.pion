@@ -1187,7 +1187,8 @@ fn find_unique_conflicts[C : ReadCatalog](
 ) -> Result[Array[UniqueConflict], SqlError] {
   let conflicts : Array[UniqueConflict] = []
   // 1. Rowid / INTEGER PRIMARY KEY uniqueness.
-  if !schema.without_rowid && candidate.rowid is Some(cand_rid) &&
+  if !schema.without_rowid && !rowid_unchanged_for_update(candidate, ignore_row) &&
+  candidate.rowid is Some(cand_rid) &&
   catalog.get_row_by_rowid(schema.name, cand_rid)? is Some(row) {
     if !(ignore_row is Some(ignored) && rows_same_identity(schema, row, ignored)) {
       let pk_cols = match schema.rowid_alias_col { Some(idx) => [schema.columns[idx].name]; None => ["rowid"] }
@@ -1213,6 +1214,7 @@ fn find_unique_conflicts[C : ReadCatalog](
     let mut simple_values : Option[Array[Value]] = None
     let mut simple_has_null = false
     if eu.simple_slots is Some(slots) {
+      if explicit_unique_unchanged(candidate, ignore_row, slots) { continue }
       let vals : Array[Value] = Array::with_capacity(slots.length())
       let mut all_simple = true
       for s in slots {
@@ -1281,6 +1283,7 @@ fn find_unique_conflicts[C : ReadCatalog](
   }
   // Automatic indexes follow explicit indexes in SQLite constraint order.
   for au in plan.auto_uniques {
+    if auto_unique_unchanged(candidate, ignore_row, au.slots) { continue }
     let mut has_null = false
     for s in au.slots {
       if candidate.values[s.col_idx].is_null() { has_null = true; break }
@@ -1353,6 +1356,7 @@ fn validate_not_null_and_check[C : ReadCatalog](
   stmt_or : Option[ConflictAction],
   params : QueryParams,
   ctx : EvalCtx,
+  check_plan : Option[BoundCheckPlan] = None,
 ) -> Result[Option[(ConflictAction, SqlError)], SqlError] {
   let mut i = 0
   while i < schema.columns.length() {
@@ -1388,27 +1392,21 @@ fn validate_not_null_and_check[C : ReadCatalog](
     }
     i = i + 1
   }
-  let mut has_checks = schema.check_constraints.length() > 0
-  if !has_checks {
-    for col in schema.columns {
-      if col.check_expr is Some(_) { has_checks = true; break }
-    }
-  }
-  if !has_checks { return Ok(None) }
-  let bcols = table_bound_cols(schema, schema.name)
+  let plan = match check_plan { Some(p) => p; None => compile_bound_checks(schema) }
+  if !plan.has_checks { return Ok(None) }
   let erow = EvalRow::{ values, table_rowids: [(schema.name, !schema.without_rowid, rowid)] }
-  for col in schema.columns {
-    if col.check_expr is Some(ce) && eval_predicate(catalog, ce, bcols, erow, None, params, ctx, false)? {
+  for item in plan.col_checks {
+    if eval_predicate(catalog, item.1, plan.bcols, erow, None, params, ctx, false)? {
       let act = resolve_conflict_action(stmt_or, Abort)
       let eff_act = match act { Replace => Abort; a => a }
-      return Ok(Some((eff_act, CheckConstraint(check_constraint_message(schema.sql, Some(col.name), 0)))))
+      return Ok(Some((eff_act, CheckConstraint(check_constraint_message(schema.sql, Some(item.0), 0)))))
     }
   }
-  for i, ce in schema.check_constraints {
-    if eval_predicate(catalog, ce, bcols, erow, None, params, ctx, false)? {
+  for item in plan.table_checks {
+    if eval_predicate(catalog, item.1, plan.bcols, erow, None, params, ctx, false)? {
       let act = resolve_conflict_action(stmt_or, Abort)
       let eff_act = match act { Replace => Abort; a => a }
-      return Ok(Some((eff_act, CheckConstraint(check_constraint_message(schema.sql, None, i)))))
+      return Ok(Some((eff_act, CheckConstraint(check_constraint_message(schema.sql, None, item.0)))))
     }
   }
   Ok(None)
@@ -4816,25 +4814,35 @@ fn update_single_row[C : ReadCatalog + WriteCatalog](
   has_before : Bool = true,
   has_after : Bool = true,
   probe_plan : Option[UniqueProbePlan] = None,
+  reusable_eval_ctx : Option[EvalCtx] = None,
+  precomputed_fk_cols : Option[Array[String]] = None,
+  check_plan : Option[BoundCheckPlan] = None,
 ) -> Result[Option[Row], SqlError] {
-  let cand_row = Row::{ rowid: new_rowid, values: new_vals }
+  let mut eff_old = old_row
+  let mut eff_vals = new_vals
+  let cand_row = Row::{ rowid: new_rowid, values: eff_vals }
   // 1. BEFORE UPDATE triggers.
   if has_before {
-    let keep = fire_triggers(catalog, schema, 0, 2, updated_cols, Some(old_row), Some(cand_row), stmt_or, params, ctx, prelisted=prelisted_triggers)?
+    let keep = fire_triggers(catalog, schema, 0, 2, updated_cols, Some(eff_old), Some(cand_row), stmt_or, params, ctx, prelisted=prelisted_triggers)?
     if !keep {
       return Ok(None)
     }
+    guard reload_live_row_after_before_trigger(catalog, schema, eff_old, eff_vals, updated_cols)? is Some((live_old, merged_vals)) else {
+      return Ok(None)
+    }
+    eff_old = live_old
+    eff_vals = merged_vals
   }
   // 2. NOT NULL & CHECK.
-  let eval_ctx = EvalCtx::empty().with_ext(ctx.ext)
-  if validate_not_null_and_check(catalog, schema, new_vals, new_rowid, stmt_or, params, eval_ctx)? is Some((nn_act, nn_error)) {
+  let eval_ctx = match reusable_eval_ctx { Some(ec) => ec; None => EvalCtx::empty().with_ext(ctx.ext) }
+  if validate_not_null_and_check(catalog, schema, eff_vals, new_rowid, stmt_or, params, eval_ctx, check_plan=check_plan)? is Some((nn_act, nn_error)) {
     match nn_act {
       Ignore => return Ok(None)
       other => return Err(ConstraintAction(conflict_to_raise(other), nn_error))
     }
   }
-  // 3. UNIQUE / PRIMARY KEY conflicts (ignoring old_row).
-  let conflicts = find_unique_conflicts(catalog, schema, Row::{ rowid: new_rowid, values: new_vals }, Some(old_row), stmt_or, params, eval_ctx, ctx.constraint_cache, probe_plan=probe_plan)?
+  // 3. UNIQUE / PRIMARY KEY conflicts (ignoring eff_old).
+  let conflicts = find_unique_conflicts(catalog, schema, Row::{ rowid: new_rowid, values: eff_vals }, Some(eff_old), stmt_or, params, eval_ctx, ctx.constraint_cache, probe_plan=probe_plan)?
   if conflicts.length() > 0 {
     let c0 = first_ordinary_conflict(conflicts)
     match c0.action {
@@ -4860,19 +4868,9 @@ fn update_single_row[C : ReadCatalog + WriteCatalog](
     }
   }
   // 4. Child-side FK check on old row (before update) & perform row update & child-side FK check on new row.
-  //    Separate trigger column list (original SET names) from FK column set (includes bound IPK alias for SET rowid=...).
-  let fk_updated_cols : Array[String] = []
-  for uc in updated_cols {
-    fk_updated_cols.push(uc)
-    if !schema.without_rowid && schema.find_column(uc) is None && is_rowid_name(uc) {
-      match schema.rowid_alias_col {
-        Some(pk_idx) => fk_updated_cols.push(schema.columns[pk_idx].name)
-        None => ()
-      }
-    }
-  }
-  fk_on_child_delete(catalog, schema, old_row, Some(fk_updated_cols))?
-  let updated = match catalog.update_row_exact(schema.name, old_row.rowid, old_row.values, new_rowid, new_vals) {
+  let fk_updated_cols = match precomputed_fk_cols { Some(fc) => fc; None => resolve_fk_updated_cols(schema, updated_cols) }
+  fk_on_child_delete(catalog, schema, eff_old, Some(fk_updated_cols))?
+  let updated = match catalog.update_row_exact(schema.name, eff_old.rowid, eff_old.values, new_rowid, eff_vals) {
     Ok(row) => row
     Err(Constraint(message)) if ext_is_vtab(ctx.ext, schema.name) =>
     match virtual_conflict_action(stmt_or) {
@@ -4883,10 +4881,10 @@ fn update_single_row[C : ReadCatalog + WriteCatalog](
   }
   fk_on_child_insert(catalog, schema, updated, Some(fk_updated_cols))?
   // 5. Parent FOREIGN KEY ON UPDATE cascades/restricts & incremental counter updates.
-  apply_parent_fk_update(catalog, schema, old_row, updated, params, ctx)?
+  apply_parent_fk_update(catalog, schema, eff_old, updated, params, ctx)?
   // 6. AFTER UPDATE triggers.
   if has_after {
-    let _ = fire_triggers(catalog, schema, 1, 2, updated_cols, Some(old_row), Some(updated), stmt_or, params, ctx, prelisted=prelisted_triggers)?
+    let _ = fire_triggers(catalog, schema, 1, 2, updated_cols, Some(eff_old), Some(updated), stmt_or, params, ctx, prelisted=prelisted_triggers)?
   }
   Ok(Some(updated))
 }
@@ -5741,8 +5739,12 @@ fn exec_update_rows[C : ReadCatalog + WriteCatalog](
       (asgns, lmasks, tslots, unames, bret, EvalCtx::{ ..upd_eval_ctx, update_cache: Some(cache) }, trigs, hbu, hau, uprobe)
     }
   }
+  let row_eval_ctx = EvalCtx::empty().with_ext(ctx.ext)
+  let fk_cols = resolve_fk_updated_cols(schema, upd_col_names)
+  let check_plan = compile_bound_checks(schema)
+  let skip_reread = can_skip_update_row_reread(schema, upd, eff_or, target_slots, has_before_upd, has_after_upd, catalog.get_foreign_keys(), unique_probe)
   let apply = fn(old_row : Row, new_rid : Option[Int64], new_vals : Array[Value]) -> Result[Unit, SqlError] {
-    if update_single_row(catalog, schema, old_row, new_rid, new_vals, upd_col_names, eff_or, params, ctx, prelisted_triggers=Some(table_triggers), has_before=has_before_upd, has_after=has_after_upd, probe_plan=Some(unique_probe))? is Some(updated) {
+    if update_single_row(catalog, schema, old_row, new_rid, new_vals, upd_col_names, eff_or, params, ctx, prelisted_triggers=Some(table_triggers), has_before=has_before_upd, has_after=has_after_upd, probe_plan=Some(unique_probe), reusable_eval_ctx=Some(row_eval_ctx), precomputed_fk_cols=Some(fk_cols), check_plan=Some(check_plan))? is Some(updated) {
       stmt_changes_box[0] = stmt_changes_box[0] + 1L
       if bound_ret is Some(br) {
         ret_rows.push(eval_bound_returning_row(catalog, br, updated, params, upd_eval_ctx)?)
@@ -5754,7 +5756,7 @@ fn exec_update_rows[C : ReadCatalog + WriteCatalog](
   for pair in final_targets {
     let (original, original_eval) = pair
     let (old_row, erow) =
-    if original.rowid is Some(rid) && upd.from is None {
+    if !skip_reread && original.rowid is Some(rid) && upd.from is None {
       guard catalog.get_row_by_rowid(schema.name, rid)? is Some(live) else { continue }
       (live, EvalRow::{ values: live.values, table_rowids: [(alias, true, live.rowid)] })
     } else {
