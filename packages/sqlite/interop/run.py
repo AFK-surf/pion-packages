@@ -687,6 +687,50 @@ def check_cross_process_locking(oracle, exe, directory):
         )
 
 
+def check_vacuum_reserved(oracle, exe, directory):
+    """VACUUM and VACUUM INTO of a file C made, by both: same header, and C reads what Pion wrote and goes on writing."""
+    # Not compared: the change counter and its copy (24, 92), and the page count (28), which depends on how full pages are.
+    fields = [*range(16, 24), *range(32, 92), *range(96, 100)]
+    shell = lambda path, sql: run(oracle, "-batch", "-bail", "-noheader", str(path), stdin=sql)
+    rows = "PRAGMA integrity_check; SELECT count(*), sum(length(x)), min(k), max(k) FROM a; SELECT count(*), sum(length(x)) FROM b;"
+    writes = "DELETE FROM a WHERE k % 2; INSERT INTO b SELECT x FROM a; UPDATE a SET x = k; CREATE TABLE more(x); CREATE UNIQUE INDEX mx ON more(x);"
+    for reserved in (0, 8, 16, 32):
+        for mode in ("delete", "wal"):
+            for auto_vacuum in (0, 1):
+                label = f"reserved {reserved}, {mode}, auto_vacuum {auto_vacuum}"
+                ours, theirs = (directory / f"vacuum-{who}-{reserved}-{mode}-{auto_vacuum}.db" for who in ("pion", "c"))
+                for path in (ours, theirs):
+                    shell(path, (
+                        f".filectrl reserve_bytes {reserved}\n"
+                        f"PRAGMA page_size=512; PRAGMA auto_vacuum={auto_vacuum}; PRAGMA journal_mode={mode};"
+                        "PRAGMA default_cache_size=77; PRAGMA user_version=5; PRAGMA application_id=6;"
+                        "CREATE TABLE gone(x); CREATE TABLE a(k INTEGER PRIMARY KEY, x UNIQUE); CREATE TABLE b(x); CREATE INDEX bx ON b(x);"
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200) INSERT INTO gone SELECT zeroblob(90) FROM n;"
+                        "INSERT INTO a SELECT rowid, rowid||hex(x) FROM gone; INSERT INTO b SELECT x||rowid FROM gone; DROP TABLE gone;"
+                    ))
+                    assert path.read_bytes()[20] == reserved, label
+                for step in ("VACUUM", "INTO", "VACUUM then writes"):
+                    into = [path.with_suffix(".into") for path in (ours, theirs)] if step == "INTO" else [ours, theirs]
+                    sql = [
+                        f"VACUUM INTO '{path}';" if step == "INTO" else "VACUUM;" if step == "VACUUM" else "VACUUM;" + writes
+                        for path in into
+                    ]
+                    assert run(exe, "apply", str(ours), sql[0]) == "ok\n", (label, step)
+                    shell(theirs, sql[1])
+                    heads = [path.read_bytes()[:100] for path in into]
+                    differ = [at for at in fields if heads[0][at] != heads[1][at]]
+                    if step == "VACUUM then writes":
+                        # Free pages and the largest root page depend on how full pages are.
+                        differ = [at for at in differ if not 32 <= at < 40 and not 52 <= at < 56]
+                    assert not differ, (label, step, [(at, heads[0][at], heads[1][at]) for at in differ])
+                    got = [shell(path, rows) for path in into]
+                    assert got[0] == got[1] and got[0].startswith("ok\n"), (label, step, got)
+                shell(ours, "INSERT INTO b VALUES('c');")
+                assert run(exe, "apply", str(ours), "INSERT INTO b VALUES('pion');") == "ok\n", label
+                assert shell(ours, "PRAGMA integrity_check;") == "ok\n", label
+    print("VACUUM with 0, 8, 16 and 32 reserved bytes: header as C writes it, C integrity, writes by both after it", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pionc", default="pionc")
@@ -740,6 +784,7 @@ def main():
 
         check_without_rowid(args.oracle, exe, directory)
         check_virtual_schema(args.oracle, exe, directory)
+        check_vacuum_reserved(args.oracle, exe, directory)
         check_cross_process_locking(args.oracle, exe, directory)
         check_unix_excl(args.oracle, exe, directory)
         check_unix_excl_sidecars(args.oracle, exe, directory)
