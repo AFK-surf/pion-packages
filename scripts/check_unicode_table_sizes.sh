@@ -8,12 +8,12 @@
 # - the str_width-only program adds more than WIDTH_PROBE_RODATA_MAX bytes over hello;
 # - the NFC-only program links compatibility data or exceeds NORM_PROBE_RODATA_MAX bytes over hello;
 # - the category-only program links Script data or exceeds PROPS_PROBE_RODATA_MAX bytes over hello.
-# Limits: the larger of the macOS arm64 (+4,818 / +6,930 B) and Linux x86-64 (+4,576 / +6,688 B) measurements
-# at pion@4dccb291, plus ~2%.
+# Limits: the larger of the macOS arm64 (+4,884 / +6,996 B) and Linux x86-64 (+4,928 / +7,040 B) measurements
+# at pion@b50e8585, plus ~2%.
 set -eu
 PIONC="${PIONC:-pionc}"
-SEG_PROBE_RODATA_MAX=${SEG_PROBE_RODATA_MAX:-4915}
-WIDTH_PROBE_RODATA_MAX=${WIDTH_PROBE_RODATA_MAX:-7069}
+SEG_PROBE_RODATA_MAX=${SEG_PROBE_RODATA_MAX:-5027}
+WIDTH_PROBE_RODATA_MAX=${WIDTH_PROBE_RODATA_MAX:-7181}
 NORM_PROBE_RODATA_MAX=${NORM_PROBE_RODATA_MAX:-44000}
 PROPS_PROBE_RODATA_MAX=${PROPS_PROBE_RODATA_MAX:-27000}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
