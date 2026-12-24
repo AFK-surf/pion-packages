@@ -185,6 +185,7 @@ defaults keep the behaviour of 0.3.8. They came with `quic` 0.3.19; `bbr3` needs
 | `send_buffer_limit` | `0`: 256 KiB | unacknowledged stream bytes a connection may buffer, 1100..=67108864; it bounds throughput to that many bytes per round trip |
 | `mtu_discovery_limit` | `0`: off, 1200-byte packets | largest UDP payload path MTU discovery tries, 1200..=1500 |
 | `defer_receive_credit` | `false` | the peer may send more only as the application releases what it read |
+| `max_transmit_datagrams` (0.3.13) | `0`: no limit | most 1-RTT packets one call makes for each path; `next_timeout_us` is now while more may leave, so send a call's outputs, then `flush` again; also `with_max_transmit_datagrams`; needs `quic` 0.3.24 |
 | `bbr3` (0.3.11) | `None`: CUBIC | congestion control by BBRv3 with these `quic::Bbr3Config` settings; also `with_bbr3` |
 
 With `defer_receive_credit`, call `release_stream_credit(handle, stream, count)` for
