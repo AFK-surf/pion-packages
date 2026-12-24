@@ -1,10 +1,8 @@
-# `glsl` (`v0.3.0`)
+# `glsl` (`v0.4.0`)
 
-Pure Pion implementation of a **GLSL ES 1.00 (WebGL 1.0)** and **GLSL ES 3.00 (WebGL 2.0)** lexer, validator, reflector, and **OpenGL 4.10 Core** translator, with zero `extern "C"` and no `World` requirement.
+Pure Pion lexer, validator, reflector and OpenGL 4.10 Core translator for GLSL ES 1.00 and 3.00 (WebGL 1 and 2). No `extern "C"` or `World` required.
 
-Designed for real-world WebGL shaders (Three.js, Shadertoy, Framer, Figma, Spline) targeting macOS OpenGL 4.1 Core Profile and Linux OpenGL/Mesa.
-
-It also ships a full program compiler, `compile_program`, that turns a GLSL ES 1.00 / 3.00 vertex + fragment pair into **GLSL ES 3.00** (`#version 300 es`, every non-sampler uniform packed into one `layout(std140)` block) **Metal MSL 2.x** and **Direct3D 11 HLSL** (`vs_4_0` / `ps_4_0`), plus a byte-exact std140 reflection table shared by all three targets (see [Program compiler](#program-compiler-compile_program)).
+[`compile_program`](#program-compiler-compile_program) emits GLSL ES 3.00, Metal MSL 2.x, WebGPU WGSL and D3D11 HLSL from one vertex/fragment pair with shared std140 reflection.
 
 ## Features
 
@@ -43,6 +41,7 @@ It also ships a full program compiler, `compile_program`, that turns a GLSL ES 1
 - **Language**: `void bool int uint float vecN ivecN uvecN bvecN matN matCxR sampler2D samplerCube`, fixed-size arrays, structs, `attribute` / `varying` / `in` / `out` / `uniform` / `const` / mutable globals, ES 3.00 uniform blocks (named or anonymous, flattened into the shared block), user functions with `in` / `out` / `inout` parameters, overloading and prototypes (recursion is rejected), `sampler2D` / `samplerCube` function parameters, all control flow (`if`, `for`, `while`, `do`, `switch`, `break`, `continue`, `return`, `discard`), `?:`, compound assignment, `++` / `--`, constructors (scalar splat, concatenation, truncation, `mat3(mat4)`, `mat4(mat3)`, diagonal matrices), swizzle reads and writes, literals such as `.8`, `1.`, `1e-3`, `0x1F`, `3u`.
 - **GLSL ES 3.00 output**: `attribute` → `layout(location = N) in`, `varying` → `out` / `in` (integer varyings `flat`), `gl_FragColor` → `layout(location = 0) out vec4 _pion_frag_color`, `gl_FragData[i]` → `_pion_frag_data[N]`, ES 1.00 / EXT texture functions → `texture` / `textureLod` / `textureProj*` / `textureGrad`, `layout(std140) uniform Uniforms { ... } _pion_u;` with every member `highp`. ES 3.00 has no `layout(binding)`: bind the block by name (`glUniformBlockBinding(prog, glGetUniformBlockIndex(prog, "Uniforms"), uniform_binding)`) and samplers with `glUniform1i(location(gl_name), slot)`.
 - **Metal MSL 2.x output**: `struct _pion_Uniforms` laid out at exactly the std140 offsets (`packed_float3`, explicit `char` padding, scalar / `vec2` array elements widened to 16-byte vectors, `mat2` columns stored as `float4`, std140 twin structs with loader functions) bound at `[[buffer(uniform_binding)]]`; `_pion_VertexIn` with `[[attribute(N)]]` (a `mat4` attribute is four consecutive `float4` attributes reassembled into `float4x4`); `[[position]]`, `[[point_size]]`, `[[front_facing]]`, `[[point_coord]]`, `[[color(N)]]`, `[[depth(any)]]`; each sampler becomes `texture2d<float> t [[texture(i)]]` + `sampler t_s [[sampler(i)]]` and `t.sample(t_s, uv)` (vertex-stage fetches use `metal::level(0)`, three-argument `texture2D` uses `metal::bias`). Globals, stage variables and resources are threaded into user functions as parameters (`thread T&`, `constant _pion_Uniforms&`, texture + sampler pairs), so Metal never sees a writable program-scope variable; constant-expression `const` globals become program-scope `constant`.
+- **[WebGPU WGSL](audit/wgsl/README.md)** uses group 0 and the same std140 bytes. Check `wgsl_error` before creating a shader module. See the linked guide for bindings, sprite inputs, restrictions and browser tests.
 - **Direct3D 11 HLSL output (`hlsl_source`)**: one source holding both entry points, `vertex_main` and `fragment_main`, for `D3DCompile` with `vs_4_0` / `ps_4_0` and `D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR | D3DCOMPILE_ENABLE_STRICTNESS` (the pion-native `gpu` D3D11 contract: `gpu::HlslShader { source: p.hlsl_source, vertex_entry: "vertex_main", fragment_entry: "fragment_main" }`).
   - **Uniform block**: `cbuffer _pion_Uniforms : register(b<uniform_binding>)` (left out when `uniform_block_size == 0`), every member at its std140 byte offset through `packoffset(c<reg>.<comp>)`; matrices are `row_major`, so each GLSL column is one 16-byte register; uniform structs carry explicit `float _pion_padN` members so HLSL packing reproduces the std140 member offsets; the reflected cbuffer size never exceeds `uniform_block_size`.
   - **Matrices**: GLSL `matCxR` is HLSL `floatCxR`, whose rows are the GLSL columns, so constructors (`mat3(c0, c1, c2)`, scalar lists), `m[i]` and `m[i][j]` keep their GLSL meaning and every product swaps operands: `M * v` → `mul(v, M)`, `v * M` → `mul(M, v)`, `A * B` → `mul(B, A)`, `v *= M` → `v = mul(M, v)`; `matrixCompMult` is `*`, `mat2(s)` / `mat4(m3)` / `mat3(m4)`, `outerProduct` and `inverse` use generated helpers.
@@ -70,7 +69,6 @@ for u in p.uniforms {
 ```
 
 ## Public API
-
 ```pion
 pub enum ShaderStage {
   Vertex
@@ -179,6 +177,8 @@ pub struct CompiledProgram {
   pub fragment_glsl : String
   pub vertex_msl : String
   pub fragment_msl : String
+  pub wgsl_source : String
+  pub wgsl_error : Option[String]
   pub hlsl_source : String   // Direct3D 11 vs_4_0 / ps_4_0: vertex_main + fragment_main
   pub uniform_block_size : Int
   pub uniform_binding : Int
@@ -197,7 +197,6 @@ pub fn compile_program_with_options(vertex_source : String, fragment_source : St
 ```
 
 ## Verification
-
 ```sh
 sh scripts/verify.sh packages/glsl
 sh packages/glsl/audit/run_audit.sh all
