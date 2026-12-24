@@ -15,9 +15,10 @@ class DjvuViewTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.data = read_json(docs.ROOT / view.SOURCES[0])
-        source = self.root / self.data["input"]["path"]
-        source.parent.mkdir(parents=True)
-        source.write_bytes((docs.ROOT / self.data["input"]["path"]).read_bytes())
+        for item in self.data["inputs"]:
+            source = self.root / item["path"]
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes((docs.ROOT / item["path"]).read_bytes())
         self.save()
 
     def save(self):
@@ -39,11 +40,14 @@ class DjvuViewTest(unittest.TestCase):
         self.assertIn(f"| `{slow['name']}` | {slow['page']} | Pion | 200.000 | 200.000 | 200.000 |", body)
         self.assertIn("| 0.50x |", body)
         self.assertIn("| 2.00x |", body)
-        self.assertIn(f"Pion is behind in {len(self.data['cases']) - 1} of {len(self.data['cases'])} cases.", body)
+        behind = sum(row["pion"]["median_ms"] > row["ref"]["median_ms"] for row in self.data["cases"])
+        self.assertIn(f"Pion is behind in {behind} of {len(self.data['cases'])} cases.", body)
         overview = "\n".join(root_benchmarks.render_djvu(self.root))
         self.assertIn(f"| `{slow['name']}` | 200.000 | 100.000 | 0.50× |", overview)
         self.assertIn(f"| `{fast['name']}` | 50.000 | 100.000 | 2.00× |", overview)
-        self.assertIn("Pion 快 1 项", overview)
+        faster = sum(root_benchmarks.direction(row["ref"]["median_ms"] / row["pion"]["median_ms"]) == "快"
+                     for row in self.data["cases"])
+        self.assertIn(f"Pion 快 {faster} 项", overview)
 
     def test_summary_must_follow_samples(self):
         self.data["cases"][0]["pion"]["median_ms"] = 1.0
@@ -58,7 +62,7 @@ class DjvuViewTest(unittest.TestCase):
             view.validate(self.root)
 
     def test_changed_input_file_fails_validation(self):
-        with (self.root / self.data["input"]["path"]).open("ab") as file:
+        with (self.root / self.data["inputs"][0]["path"]).open("ab") as file:
             file.write(b"\0")
         with self.assertRaisesRegex(DocError, "not the measured input"):
             view.validate(self.root)
