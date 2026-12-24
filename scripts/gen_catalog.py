@@ -106,6 +106,8 @@ PACKAGE_META = {
                 ["decimal", "money", "fixed-point", "rounding", "arithmetic", "rust_decimal", "金额"]),
     "diff": ("core-utils", "Myers/Histogram line diff, unified patch create/parse/apply and three-way merge",
              ["diff", "patch", "myers", "histogram", "unified", "merge", "三路合并"]),
+    "djvu": ("markup-docs", "Clean-room DjVu v3 decoder: IFF/DIRM, Z'-Coder, BZZ, JB2 masks, IW44 wavelets, FGbz palette & 3-layer render",
+             ["djvu", "iw44", "jb2", "bzz", "wavelet", "document", "bilevel", "color", "cleanroom", "文档"]),
     "mdns": ("web-net", "Sans-IO mDNS swarm discovery and iroh address lookup: multi-interface, reflector answers, republish dedup",
              ["mdns", "dns-sd", "multicast", "discovery", "swarm-discovery", "iroh", "local-network", "rfc6762", "局域网发现"]),
     "mainline_dht": ("web-net", "Sans-IO BitTorrent Mainline DHT: strict bencode, KRPC, BEP 42/44, Kademlia queries, socket backoff",
