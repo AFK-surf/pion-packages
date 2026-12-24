@@ -39,6 +39,19 @@ AMD Ryzen 7 7745HX, Linux x86_64，Pion `062d379d` release 对 golang.org/x/imag
 | `rgb8_deflate_predictor` | 107.300 | 219.151 | 2.04× | 快 |
 | `gray16_lzw` | 163.545 | 541.406 | 3.31× | 快 |
 
+### DjVu 解码
+
+AMD Ryzen 7 PRO 8845HS, Debian 13, Linux 6.12 x86_64，两端绑定相同的 1 个逻辑核。djvu 0.1.0（`b5464b56`），Pion `3ce68b25` release 对 ddjvu (Debian djvulibre-bin 3.5.28-2.2)，后者是机器上已安装的命令行程序，只作黑盒调用。两端每次运行都是一个进程，解码一次并向标准输出写 PPM RGB24。预热 1 轮，交替采样 11 轮，各输入的输出逐字节一致。6 项中 Pion 快 0 项，慢 6 项，持平 0 项。[完整指标](packages/djvu/README.md) · [数据](docs/data/djvu_bench.json)
+
+| 输入 | Pion (ms) | 参考 (ms) | 倍率 | Pion / 参考峰值 RSS (MiB) | 判读 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `bilevel_text_2480x3508` | 115.735 | 65.531 | 0.57× | 65.09 / 40.17 | 慢 |
+| `photo_color_1600x1200` | 205.366 | 66.048 | 0.32× | 57.14 / 24.39 | 慢 |
+| `compound_fg44_1654x2339` | 104.669 | 64.873 | 0.62× | 33.99 / 30.61 | 慢 |
+| `compound_fgbz_1240x1754` | 37.937 | 34.211 | 0.90× | 20.13 / 19.48 | 慢 |
+| `photo_gray_1024x1024` | 55.262 | 25.857 | 0.47× | 14.22 / 13.31 | 慢 |
+| `all_pages_5` | 515.449 | 221.287 | 0.43× | 65.08 / 40.18 | 慢 |
+
 ### GIF89a 索引帧编码
 
 AMD Ryzen 7 7745HX, Linux 6.12.122 x86_64, CPU 0 affinity，Pion `062d379d` release、Go 1.24.4 `image/gif`，GCC 14.2.0。预热 1 轮，交替采样 5 轮。两端输出的 GIF 逐字节一致。计时含进程启动与输入读取，RSS 含基准预载的输入帧。
