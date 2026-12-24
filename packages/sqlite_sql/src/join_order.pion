@@ -32,6 +32,19 @@ fn ordered_join_predicate(
   driver
 }
 
+fn ordered_join_scan_predicate(
+  original : Option[Expr], pushed : Option[Expr], alias : String, cols : Array[BoundCol], ctx : EvalCtx,
+) -> Option[Expr] {
+  if pushed is Some(predicate) {
+    let conjuncts : Array[Expr] = []
+    collect_and_conjuncts(predicate, conjuncts)
+    for term in conjuncts {
+      if term is InSubquery(Column(Some(q), _), _, false) && ascii_eq_ignore_case(q, alias) { return pushed }
+    }
+  }
+  ordered_join_predicate(original, alias, cols, ctx)
+}
+
 // Recompute a probe's mask only once the index and its ON guarantees are known.
 struct JoinProbeProjection {
   has_order_by : Bool
@@ -106,6 +119,7 @@ fn join_left_predicate[C : ReadCatalog](
   alias_counts : Map[String, Int],
   projection : Option[IndexDriverProjection] = None,
   join_cond : JoinCondition = NoJoinCond,
+  params : QueryParams = QueryParams::empty(),
 ) -> Option[Expr] {
   if where_clause is Some(Binary(Or, lhs, rhs)) &&
   or_range_operand(lhs) is Some((Column(None, name), _)) &&
@@ -117,6 +131,9 @@ fn join_left_predicate[C : ReadCatalog](
   let on_pure = match join_cond {
     JoinOn(on_e) => predicate_is_pure_infallible(on_e, ctx.ext)
     _ => true
+  }
+  if on_pure && join_left_independent_in(catalog, left, right, where_clause, params, ctx, alias_counts) is Some(pred) {
+    return Some(pred)
   }
   if on_pure && where_clause is Some(predicate) && left is RefTable(_, name, alias_opt, hint) && !(hint is NotIndexed) &&
   predicate_is_pure_infallible(predicate, ctx.ext) {
@@ -1069,4 +1086,92 @@ fn eval_reordered_inner_join[C : ReadCatalog](
     } else { new_subs.push(sub) }
   }
   Ok(Some(BoundSource::{ cols: new_cols, table_rowid_flags: new_flags, rows: new_rows, row_subtypes: new_subs }))
+}
+
+/// Push terms that constrain just one input. LEFT JOIN never uses a WHERE
+/// predicate to restrict its nullable input, and duplicate aliases across the
+/// join tree never receive pre-pushed predicates.
+fn join_source_where(source : TableRef, where_clause : Option[Expr], ctx : EvalCtx, alias_counts : Map[String, Int]) -> Option[Expr] {
+  guard where_clause is Some(predicate) else { return None }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(predicate, conjuncts)
+  let mut pushed : Option[Expr] = None
+  for term in conjuncts {
+    let alias = match term {
+      MatchRowids(alias, _, false) => alias
+      InSubquery(Column(Some(alias), _), sub, false) if in_cte_column(sub, ctx) is Some(_) => alias
+      Binary(op, Column(Some(alias), _), value)
+      | Binary(op, value, Column(Some(alias), _)) if (match op { Eq | Lt | Le | Gt | Ge => true; _ => false }) && static_match_expr(value) => alias
+      Binary(Or, lhs, rhs) if
+      or_range_operand(lhs) is Some((Column(Some(alias), _), _)) &&
+      or_range_operand(rhs) is Some((Column(Some(other), _), _)) &&
+      ascii_eq_ignore_case(alias, other) && predicate_is_pure_infallible_no_ext(predicate) => alias
+      Between(Column(Some(alias), _), lo, hi, false) if static_match_expr(lo) && static_match_expr(hi) => alias
+      _ => continue
+    }
+    if !(alias_counts.get(ascii_lower_string(alias)) is Some(1)) { continue }
+    if join_source_has_alias(source, alias) {
+      pushed = Some(match pushed { Some(prev) => Binary(And, prev, term); None => term })
+    }
+  }
+  pushed
+}
+
+fn join_left_independent_in[C : ReadCatalog](
+  catalog : C, left : TableRef, right : TableRef, where_clause : Option[Expr],
+  params : QueryParams, ctx : EvalCtx, counts : Map[String, Int],
+) -> Option[Expr] {
+  guard where_clause is Some(predicate) && left is RefTable(_, name, alias_opt, _) &&
+  is_plain_table_ref(catalog, left, ctx) && is_plain_table_ref(catalog, right, ctx) else { return None }
+  let terms : Array[Expr] = []
+  collect_and_conjuncts(predicate, terms)
+  let mut has_subquery = false
+  for term in terms {
+    if term is InSubquery(Column(_, _), _, false) { has_subquery = true; break }
+  }
+  if !has_subquery { return None }
+  let alias = alias_opt.unwrap_or(name)
+  guard counts.get(ascii_lower_string(alias)) is Some(1) &&
+  bind_from_schema_ctx(catalog, Some(left), execution_outer_meta(ctx), ctx.ctes, [], ctx.ext) is Ok((left_cols, left_flags)) &&
+  bind_from_schema_ctx(catalog, Some(right), execution_outer_meta(ctx), ctx.ctes, [], ctx.ext) is Ok((right_cols, right_flags)) else { return None }
+  let cols : Array[BoundCol] = []
+  let flags : Array[(String, Bool)] = []
+  for col in left_cols { cols.push(col) }
+  for col in right_cols { cols.push(col) }
+  for flag in left_flags { flags.push(flag) }
+  for flag in right_flags { flags.push(flag) }
+  let local = fn(q : Option[String], name : String) {
+    resolve_column_index(cols, q, name) is Ok(Some(slot)) && slot < left_cols.length()
+  }
+  let mut pushed : Option[Expr] = None
+  let mut pushed_in = false
+  for term in terms {
+    let candidate = match term {
+      InSubquery(Column(q, n), sub, false) => {
+        if !independent_index_in_rhs(catalog, sub, cols, flags, params, ctx, false) { return None }
+        if local(q, n) {
+          pushed_in = true
+          Some(InSubquery(Column(Some(alias), n), sub, false))
+        } else { None }
+      }
+      InList(Column(q, n), items, false) if local(q, n) => {
+        if !predicate_is_pure_infallible(term, ctx.ext) { return None }
+        let mut static_items = true
+        for item in items {
+          if !predicate_is_simple_in_list_item(item) { static_items = false; break }
+        }
+        if static_items { Some(InList(Column(Some(alias), n), items, false)) } else { None }
+      }
+      Binary(op, Column(q, n), value) if op is Eq && local(q, n) && expr_is_simple_const_or_param(value) =>
+      Some(Binary(op, Column(Some(alias), n), value))
+      Binary(op, value, Column(q, n)) if op is Eq && local(q, n) && expr_is_simple_const_or_param(value) =>
+      Some(Binary(op, value, Column(Some(alias), n)))
+      _ => {
+        if !predicate_is_pure_infallible(term, ctx.ext) { return None }
+        join_source_where(left, Some(term), ctx, counts)
+      }
+    }
+    pushed = combine_opt_and(pushed, candidate)
+  }
+  if pushed_in { pushed } else { None }
 }
