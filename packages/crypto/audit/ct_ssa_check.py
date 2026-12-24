@@ -189,8 +189,11 @@ def data_branches(body, name=None):
             r"br8_oob_\d+" if name == "fe51_frombytes" else r"(bw8_oob|bw_ro)_\d+", label
         ) and re.fullmatch(r"csltl %\S+, 0", cond):
             continue
-        # RC multithread ownership check (`AFK-surf/pion#533`): branches solely on public `$pion_mt_flag`.
-        if label.startswith("_rct_mt") and cond == "loaduw $pion_mt_flag":
+        # RC multithread ownership check (`AFK-surf/pion#533` `$pion_mt_flag`, replaced by
+        # `inline_rc.pion:6945` `$pion_rc_key` entry prologue): branches solely on a public global.
+        if (label.startswith("_rct_mt") and cond == "loaduw $pion_mt_flag") or (
+            label == "_rct_st" and cond == "loadw $pion_rc_key"
+        ):
             continue
         # Compiler value-struct sret ABI check (`qbe_sret_val.pion`): branches solely on whether caller passed `%__sret == 0`.
         if label.startswith(("sret_vs_alloc_", "sret_vs_pass_")) and cond == "ceql %__sret, 0":
