@@ -172,6 +172,18 @@ python3 "$ROOT_DIR/scripts/bench_compare.py" \
   --warmup 1 --rounds 5 --ops 2000 \
   --md-out "$OUT_DIR/bench_p256_ecdh.md" --json-out "$OUT_DIR/bench_p256_ecdh.json"
 
+for op in keygen sign verify; do
+  echo ""
+  echo "=== BENCH 11: NIST P-256 $op (5,000 operations) ==="
+  python3 "$ROOT_DIR/scripts/bench_compare.py" \
+    --title "Crypto Bench 11: NIST P-256 $op (5,000 operations)" \
+    --impl "pion=$BIN_DIR/pion_crypto_bench p256_$op" \
+    --impl "go_stdlib=$BIN_DIR/go_crypto_bench p256_$op" \
+    --baseline go_stdlib \
+    --warmup 1 --rounds 5 --ops 5000 \
+    --md-out "$OUT_DIR/bench_p256_$op.md" --json-out "$OUT_DIR/bench_p256_$op.json"
+done
+
 echo ""
 echo "=== BENCH 12: NIST P-256 Pubkey Validation (20,000 uncompressed + 20,000 compressed) ==="
 python3 "$ROOT_DIR/scripts/bench_compare.py" \

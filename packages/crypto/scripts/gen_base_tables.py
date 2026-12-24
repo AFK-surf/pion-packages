@@ -2,7 +2,7 @@
 """Generate the read-only fixed-base comb tables of Ed25519 and P-256.
 
 Table `i` (0..3) holds the affine points `[j * 2^(64 * i)]B` for `j = 1..15`, flattened into one
-array literal of 32-bit words per curve. The compiler places such a literal in `.rodata` and copies it
+array literal of machine words per curve. The compiler places such a literal in `.rodata` and copies it
 once at package initialization, so the tables are complete before any thread can read them and are
 never written.
 
@@ -67,7 +67,7 @@ def ed_limbs(v):
     return out
 
 
-# ── P-256: x and y in Montgomery form (R = 2^256), eight little-endian 32-bit limbs each ──
+# ── P-256: x and y in Montgomery form (R = 2^260), four little-endian 64-bit words each ──
 PP = 2**256 - 2**224 + 2**192 + 2**96 - 1
 PG = (
     0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
@@ -85,9 +85,9 @@ def p256_add(p, q):
     return (x3, (m * (x1 - x3) - y1) % PP)
 
 
-def p256_limbs(v):
-    v = v * 2**256 % PP
-    return [(v >> (32 * i)) & 0xFFFFFFFF for i in range(8)]
+def p256_words(v):
+    v = v * 2**260 % PP
+    return [(v >> (64 * i)) & 0xFFFFFFFFFFFFFFFF for i in range(4)]
 
 
 def render(doc, name, ty, words, per_line):
@@ -120,7 +120,7 @@ def niels51(odd=False):
 
 def outputs():
     ed = ["0x%08XU" % (w & 0xFFFFFFFF) for x, y in points(ed_base(), ed_add) for v in (x, y, x * y % EP) for w in ed_limbs(v)]
-    p256 = ["0x%08XU" % w for x, y in points(PG, p256_add) for v in (x, y) for w in p256_limbs(v)]
+    p256 = ["0x%016XUL" % w for x, y in points(PG, p256_add) for v in (x, y) for w in p256_words(v)]
     return {
         "ed25519_base_table51.pion": render(
             ["Signing: [j * 256^i]B, i = 0..31, j = 1..8, affine (y+x, y-x, 2dxy)."],
@@ -141,10 +141,11 @@ def outputs():
         ),
         "p256_base_table.pion": render(
             [
-                "Read-only P-256 fixed-base comb: `[j * 2^(64 * i)]G` at word `((i * 15) + j - 1) * 16`",
-                "for `i` in 0..3 and `j` in 1..15, stored as affine Montgomery `x`, `y` (8 limbs each, `z = 1`).",
+                "Read-only P-256 fixed-base comb: `[j * 2^(64 * i)]G` at word `((i * 15) + j - 1) * 8`",
+                "for `i` in 0..3 and `j` in 1..15: affine `x`, `y` in Montgomery form with `R = 2^260`, canonical, four",
+                "little-endian 64-bit words each (`fe52_from_words`).",
             ],
-            "p256_base_table", "UInt", p256, 8,
+            "p256_base_table", "UInt64", p256, 4,
         ),
     }
 
