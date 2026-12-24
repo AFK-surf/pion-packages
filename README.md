@@ -26,7 +26,7 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 处理 PDF 时，安装 `folio` 可使用打开、查询、文本提取和渲染的完整接口。只提取文本的项目可以直接安装 `folio_text`。
 
 <!-- docs:begin:readme -->
-共 214 个注册包。
+共 215 个注册包。
 
 ### 结构化数据与序列化（18）
 
@@ -44,9 +44,9 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 
 [`adb_proto`](packages/adb_proto) · [`cookie`](packages/cookie) · [`csp`](packages/csp) · [`disco`](packages/disco) · [`dns`](packages/dns) · [`dtls`](packages/dtls) · [`email`](packages/email) · [`geodata`](packages/geodata) · [`http1`](packages/http1) · [`http2`](packages/http2) · [`http3`](packages/http3) · [`http_cache`](packages/http_cache) · [`http_client`](packages/http_client) · [`huffman`](packages/huffman) · [`idna`](packages/idna) · [`iroh_endpoint`](packages/iroh_endpoint) · [`iroh_relay`](packages/iroh_relay) · [`mainline_dht`](packages/mainline_dht) · [`masque`](packages/masque) · [`mdns`](packages/mdns) · [`mime`](packages/mime) · [`mqtt`](packages/mqtt) · [`netaddr`](packages/netaddr) · [`netstack`](packages/netstack) · [`portmapper`](packages/portmapper) · [`proxy`](packages/proxy) · [`psl`](packages/psl) · [`quic`](packages/quic) · [`resp`](packages/resp) · [`rtp`](packages/rtp) · [`sctp`](packages/sctp) · [`sdp`](packages/sdp) · [`seep`](packages/seep) · [`seep_s3`](packages/seep_s3) · [`seep_webdav`](packages/seep_webdav) · [`sse`](packages/sse) · [`structured_fields`](packages/structured_fields) · [`stun`](packages/stun) · [`tailscale`](packages/tailscale) · [`tls13`](packages/tls13) · [`turn`](packages/turn) · [`url`](packages/url) · [`webpki_roots`](packages/webpki_roots) · [`websocket`](packages/websocket) · [`wireguard`](packages/wireguard) · [`y_protocols`](packages/y_protocols)
 
-### 文档、富文本与排版（31）
+### 文档、富文本与排版（32）
 
-[`cjk_typeset`](packages/cjk_typeset) · [`css`](packages/css) · [`docx`](packages/docx) · [`folio`](packages/folio) · [`folio_cmaps`](packages/folio_cmaps) · [`folio_font`](packages/folio_font) · [`folio_interpret`](packages/folio_interpret) · [`folio_render`](packages/folio_render) · [`folio_std14`](packages/folio_std14) · [`folio_syntax`](packages/folio_syntax) · [`folio_text`](packages/folio_text) · [`highlight`](packages/highlight) · [`html`](packages/html) · [`html_to_markdown`](packages/html_to_markdown) · [`hyphenation`](packages/hyphenation) · [`ical`](packages/ical) · [`markdown`](packages/markdown) · [`mermaid`](packages/mermaid) · [`opencc`](packages/opencc) · [`pdf`](packages/pdf) · [`svg`](packages/svg) · [`template`](packages/template) · [`texmath`](packages/texmath) · [`texmath_outline`](packages/texmath_outline) · [`unicode_bidi`](packages/unicode_bidi) · [`unicode_linebreak`](packages/unicode_linebreak) · [`unicode_norm`](packages/unicode_norm) · [`unicode_props`](packages/unicode_props) · [`unicode_segment`](packages/unicode_segment) · [`unicode_width`](packages/unicode_width) · [`webvtt`](packages/webvtt)
+[`cjk_typeset`](packages/cjk_typeset) · [`css`](packages/css) · [`djvu`](packages/djvu) · [`docx`](packages/docx) · [`folio`](packages/folio) · [`folio_cmaps`](packages/folio_cmaps) · [`folio_font`](packages/folio_font) · [`folio_interpret`](packages/folio_interpret) · [`folio_render`](packages/folio_render) · [`folio_std14`](packages/folio_std14) · [`folio_syntax`](packages/folio_syntax) · [`folio_text`](packages/folio_text) · [`highlight`](packages/highlight) · [`html`](packages/html) · [`html_to_markdown`](packages/html_to_markdown) · [`hyphenation`](packages/hyphenation) · [`ical`](packages/ical) · [`markdown`](packages/markdown) · [`mermaid`](packages/mermaid) · [`opencc`](packages/opencc) · [`pdf`](packages/pdf) · [`svg`](packages/svg) · [`template`](packages/template) · [`texmath`](packages/texmath) · [`texmath_outline`](packages/texmath_outline) · [`unicode_bidi`](packages/unicode_bidi) · [`unicode_linebreak`](packages/unicode_linebreak) · [`unicode_norm`](packages/unicode_norm) · [`unicode_props`](packages/unicode_props) · [`unicode_segment`](packages/unicode_segment) · [`unicode_width`](packages/unicode_width) · [`webvtt`](packages/webvtt)
 
 ### 图像、音视频、字体与 GPU（38）
 
@@ -60,11 +60,11 @@ url = "https://github.com/AFK-surf/pion-packages.git"
 
 [`ansi`](packages/ansi) · [`argp`](packages/argp) · [`bigint`](packages/bigint) · [`cellbuf`](packages/cellbuf) · [`cli`](packages/cli) · [`cli_lex`](packages/cli_lex) · [`crdt`](packages/crdt) · [`cron`](packages/cron) · [`decimal`](packages/decimal) · [`diff`](packages/diff) · [`dmath`](packages/dmath) · [`dstate_sync`](packages/dstate_sync) · [`ecma_string`](packages/ecma_string) · [`effect`](packages/effect) · [`frac_index`](packages/frac_index) · [`git`](packages/git) · [`graph`](packages/graph) · [`lww`](packages/lww) · [`maps`](packages/maps) · [`openapi`](packages/openapi) · [`ordered_collections`](packages/ordered_collections) · [`par`](packages/par) · [`path`](packages/path) · [`progress`](packages/progress) · [`prompt`](packages/prompt) · [`prop`](packages/prop) · [`roaring`](packages/roaring) · [`rtree`](packages/rtree) · [`semver`](packages/semver) · [`slices`](packages/slices) · [`strs`](packages/strs) · [`strsim`](packages/strsim) · [`table`](packages/table) · [`time`](packages/time) · [`tzdb`](packages/tzdb) · [`updater`](packages/updater) · [`utf16`](packages/utf16) · [`vt100`](packages/vt100)
 
-### 未注册（3）
+### 未注册（2）
 
 以下目录尚未进入 Registry，不能用 `pionc add` 安装。
 
-[`djvu`](packages/djvu) · [`seep_lan`](packages/seep_lan) · [`seep_mailbox`](packages/seep_mailbox)
+[`seep_lan`](packages/seep_lan) · [`seep_mailbox`](packages/seep_mailbox)
 <!-- docs:end:readme -->
 
 ## 基准
