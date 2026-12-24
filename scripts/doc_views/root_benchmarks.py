@@ -171,10 +171,10 @@ def render_djvu(root):
     lines = [
         "### DjVu 解码",
         "",
-        f"{data['host']}，两端绑定相同的 {data['pinned_cpus']} 个逻辑核。"
-        f"djvu 0.1.0（`{data['source_rev'][:8]}`），"
-        f"Pion `{data['pionc'][:8]}` release 对 {data['reference']}，后者是机器上已安装的命令行程序，"
-        "只作黑盒调用。两端每次运行都是一个进程，解码一次并向标准输出写 PPM RGB24。"
+        f"{data['host']}，三种配置绑定相同的 {data['pinned_cpus']} 个逻辑核。"
+        f"Pion 基线提交 `{data['baseline_rev'][:8]}`，优化版解码器源码树 `{data['source_tree'][:8]}`。"
+        f"两版使用 Pion `{data['pionc'][:8]}` release，与 {data['reference']} 在同轮交替对拍。"
+        "参考程序以命令行黑盒运行。每次运行都是一个进程，解码一次并向标准输出写 PPM RGB24。"
         f"预热 {data['warmup']} 轮，交替采样 {data['rounds']} 轮，各输入的输出逐字节一致。"
         f"{len(rows)} 项中 Pion 快 {verdicts.count('快')} 项，慢 {verdicts.count('慢')} 项，"
         f"持平 {verdicts.count('持平')} 项。"

@@ -10,19 +10,19 @@ from doc_views.tiff import TIMES
 
 SOURCES = ("docs/data/djvu_bench.json",)
 OUTPUTS = ("packages/djvu/README.md",)
-SIDES = ("ref", "pion")
+SIDES = ("ref", "pion_before", "pion")
 
 
 def load(root):
     data = object_fields(read_json(root / SOURCES[0]),
-                         ("schema_version", "host", "pinned_cpus", "warmup", "rounds", "source_rev",
-                          "pionc", "reference", "encoders", "input", "cases"))
-    schema_version(data["schema_version"], 1)
+                         ("schema_version", "host", "pinned_cpus", "warmup", "rounds", "baseline_rev",
+                          "source_tree", "driver_tree", "pionc", "reference", "encoders", "input", "cases"))
+    schema_version(data["schema_version"], 2)
     if type(data["pinned_cpus"]) is not int or data["pinned_cpus"] < 1:
         raise DocError(f"{SOURCES[0]}: pinned_cpus must be a positive integer")
-    for field in ("source_rev", "pionc"):
+    for field in ("baseline_rev", "source_tree", "driver_tree", "pionc"):
         if not isinstance(data[field], str) or not re.fullmatch(r"[0-9a-f]{40}", data[field]):
-            raise DocError(f"{SOURCES[0]}: {field} must be a full commit id")
+            raise DocError(f"{SOURCES[0]}: {field} must be a full Git object id")
     source = object_fields(data["input"], ("path", "bytes", "sha256"))
     blob = (root / repo_path(source["path"])).read_bytes()
     if (len(blob), sha256(blob).hexdigest()) != (source["bytes"], source["sha256"]):
@@ -47,7 +47,7 @@ def load(root):
                 raise DocError(f"{SOURCES[0]}: {row['name']} {side} summary does not follow its samples")
         run = {"host": data["host"], "input_sha256": row["input_sha256"],
                "raw_stdout_sha256": row["raw_stdout_sha256"]}
-        validate_head_to_head(warmup=data["warmup"], rounds=data["rounds"], runs=[run, run])
+        validate_head_to_head(warmup=data["warmup"], rounds=data["rounds"], runs=[run] * len(SIDES))
     return data
 
 
@@ -60,19 +60,20 @@ def render(root):
     source, cases = data["input"], data["cases"]
     cpus = "one logical CPU" if data["pinned_cpus"] == 1 else f"the same {data['pinned_cpus']} logical CPUs"
     lines = [
-        f"{data['host']}, both sides pinned to {cpus}. The reference is {data['reference']}, an installed "
-        f"command-line program run as a black box; Pion is djvu 0.1.0 at `{data['source_rev'][:8]}`, "
-        f"`pionc build --release` at `{data['pionc'][:8]}`.",
+        f"{data['host']}, all runs pinned to {cpus}. The reference is {data['reference']}, an installed "
+        f"command-line program run as a black box. Pion before is commit `{data['baseline_rev'][:8]}`. "
+        f"Pion after uses decoder tree `{data['source_tree'][:8]}` and driver tree `{data['driver_tree'][:8]}`. "
+        f"Both Pion builds use `pionc build --release` at `{data['pionc'][:8]}`.",
         f"Each run is one process that decodes the page once (`all`: every page in order) from "
         f"`{source['path'].rsplit('/', 1)[1]}` ({source['bytes']:,} bytes) and writes PPM RGB24 to "
         f"stdout; {data['warmup']} warmup and {data['rounds']} interleaved rounds. "
-        "Both write the same bytes in every case; MB/s counts those bytes.",
+        "All three write the same bytes in every case; MB/s counts those bytes.",
         "",
         "| Case | Page | | Median (ms) | Min (ms) | P95 (ms) | MB/s | Peak RSS (MiB) | Speed vs reference |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in cases:
-        for side, name in (("ref", "Reference"), ("pion", "Pion")):
+        for side, name in zip(SIDES, ("Reference", "Pion before", "Pion")):
             run = row[side]
             rate = row["stdout_bytes"] / run["median_ms"] / 1000
             speed = row["ref"]["median_ms"] / run["median_ms"]
@@ -81,6 +82,17 @@ def render(root):
                          f"{run['peak_rss_mib']:.2f} | {speed:.2f}x |")
     behind = sum(row["pion"]["median_ms"] > row["ref"]["median_ms"] for row in cases)
     loose = [row["unpinned_median_ms"]["ref"] / row["unpinned_median_ms"]["pion"] for row in cases]
+    lines += [
+        "",
+        "| Case | Change in Pion median time | Change in Pion MB/s | Change in Pion peak RSS |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for row in cases:
+        before, after = row["pion_before"], row["pion"]
+        time_ratio = after["median_ms"] / before["median_ms"]
+        rss_ratio = after["peak_rss_mib"] / before["peak_rss_mib"]
+        lines.append(f"| `{row['name']}` | {time_ratio - 1:+.1%} | {1 / time_ratio - 1:+.1%} | "
+                     f"{rss_ratio - 1:+.1%} |")
     lines += [
         "",
         f"Pion is behind in {behind} of {len(cases)} cases. Not pinned, the same run gave "
