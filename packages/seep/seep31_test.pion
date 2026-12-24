@@ -1,0 +1,205 @@
+import "dstate_sync"
+
+test "seep 3.1 manifest pages and full chunks respect the negotiated wire limits" {
+  let digest = sample_bytes(32, 4)
+  let root = sample_bytes(32, 5)
+  let query = ManifestQuery::{digest, manifest_root: root, start_chunk: 9, count: 2, need_hashes: true}
+  let request = must(encode_message(WireMessage::Want(1, WantBody::ManifestQuery(query)), SeepVersion::V3_1))
+  if request[5].to_int() != 8 || !(decode_message(request, SeepVersion::V3_1) is Ok(Want(_, ManifestQuery(decoded))) &&
+    decoded.digest == digest && decoded.manifest_root == root && decoded.start_chunk == 9 && decoded.count == 2 && decoded.need_hashes) {
+    panic("Want 8 round trip")
+  }
+  let page = ManifestPage::{
+    digest, manifest_root: root, start_chunk: 9, count: 2, status: ManifestStatus::Found,
+    have_all: true, availability_bits: None, hashes: Some(sample_bytes(64, 6)),
+  }
+  let response = must(encode_message(WireMessage::Data(1, DataBody::ManifestPage(page)), SeepVersion::V3_1))
+  if response[5].to_int() != 9 || !(decode_message(response, SeepVersion::V3_1) is Ok(Data(_, ManifestPage(decoded))) &&
+    decoded.have_all && decoded.availability_bits.is_none() && decoded.hashes == page.hashes) {
+    panic("Data 9 round trip")
+  }
+  if decode_message(request).is_ok() || decode_message(response).is_ok() { panic("legacy rejects the new tags") }
+  let oversized = ManifestPage::{..page, count: 8192, hashes: Some(Bytes::new(262144))}
+  if encode_message(WireMessage::Data(1, DataBody::ManifestPage(oversized)), SeepVersion::V3_1).is_ok() { panic("page limit includes overhead") }
+  let chunk = ChunkRequest::{digest, index: 0, offset: 0}
+  let message = WireMessage::Data(2, DataBody::BlobPiece(chunk, Bytes::new(chunk_size)))
+  let frames = must(message.frames(SeepVersion::V3_1))
+  if message.frames().is_ok() || frames.length() <= 4 { panic("full chunks require 3.1 continuation frames") }
+  let decoder = FrameDecoder::new(SeepVersion::V3_1)
+  for index, frame in frames {
+    if frame.length() > max_frame_bytes { panic("frame size is frozen") }
+    let decoded = must(decoder.push(frame))
+    if index + 1 == frames.length() &&
+    !(decoded.length() == 1 && decoded[0] is Data(2, BlobPiece(_, bytes)) && bytes.length() == chunk_size) {
+      panic("full chunk decodes through continuation frames")
+    }
+  }
+}
+
+test "seep 3.1 empty offers preserve leases and full chunks bypass the state fence" {
+  let domain = test_domain()
+  let a = test_identity(domain, 871)
+  let b = test_identity(domain, 872)
+  let roster = test_roster(domain, [a, b])
+  let left = reactor_node(domain, roster, a, dstate_sync::SyncStore::new())
+  let right = reactor_node(domain, roster, b, dstate_sync::SyncStore::new())
+  let reactor = Reactor::new([left, right])
+  let stream = reactor.connect(0, 1)
+  reactor.pump()
+  let engine = left.engine
+  guard engine.connections.get(stream) is Some(conn) && conn.offer is Some(offer) else { panic("stream not ready") }
+  let content = Bytes::new(2 * chunk_size)
+  let manifest = must(build_blob_manifest(content))
+  let _ = engine.step(SeepEvent::RegisterBlob(manifest, Bytes::new(1), false), 0L)
+  let work : Array[SeepEffect] = []
+  for index in 0..<2 {
+    must(engine.lease(conn, WantBody::Chunk(ChunkRequest::{digest: manifest.digest, index, offset: 0}), work))
+  }
+  must(engine.on_message(conn, WireMessage::Offer(StateOffer::{..offer, blobs: []}), work))
+  let mut chunk_leases = 0
+  for token in engine.leases.keys() {
+    if engine.leases.get(token) is Some(lease) && lease.body is Chunk(_) { chunk_leases = chunk_leases + 1 }
+  }
+  if chunk_leases != 2 { panic("empty offer cancelled a chunk lease") }
+  let update = dstate_sync::SyncStore::new()
+  example_cell(update, a, 1L, "fence", "title", dstate_sync::CellValue::Str("pending"))
+  let delta = dstate_sync::extract_delta_ctx(update, dstate_sync::DotContext::new())
+  let pending = engine.step(SeepEvent::LocalDelta(delta), 0L)
+  guard pending[0] is PersistDelta(state_token, _) else { panic("state fence was not held") }
+  let persisted : Array[SeepEffect] = []
+  for token in engine.leases.keys() {
+    if engine.leases.get(token) is Some(lease) && lease.body is Chunk(chunk) {
+      must(engine.on_message(conn, WireMessage::Data(token, DataBody::BlobPiece(chunk, Bytes::new(chunk_size))), persisted))
+    }
+  }
+  if persisted.length() != 2 { panic("both verified blocks must persist while state is pending") }
+  for effect in persisted {
+    guard effect is PersistChunk(token, chunk, bytes) && bytes.length() == chunk_size else { panic("whole chunk only") }
+    guard engine.bitfield(manifest.digest) is Some(before) && !before.has(chunk.index) else { panic("published before durable ack") }
+    let _ = engine.step(SeepEvent::DurableAck(token, true), 0L)
+    guard engine.bitfield(manifest.digest) is Some(after) && after.has(chunk.index) else { panic("chunk ack did not publish the bit") }
+  }
+  if engine.snapshot().is_live("fence") { panic("chunk ack committed control state") }
+  let _ = engine.step(SeepEvent::DurableAck(state_token, true), 0L)
+  if !engine.snapshot().is_live("fence") { panic("state ack did not commit control state") }
+}
+
+test "seep 3.1 verifies the complete paged manifest against BlobRef" {
+  let blob = must(build_blob_manifest(Bytes::new(chunk_size + 19)))
+  guard blob.blob_ref() is Ok(reference) else { panic("manifest reference") }
+  let root = reference.manifest_root.to_bytes()
+  let pull = must(ManifestPull::new(reference, true))
+  let bad = must(ManifestPull::new(reference, true))
+  for index in 0..<2 {
+    let query = ManifestQuery::{digest: blob.digest, manifest_root: root, start_chunk: index, count: 1, need_hashes: true}
+    let page = ManifestPage::{
+      digest: blob.digest, manifest_root: root, start_chunk: index, count: 1,
+      status: ManifestStatus::Found, have_all: true, availability_bits: None, hashes: Some(blob.chunks[index]),
+    }
+    must(pull.accept(query, page))
+    if index == 0 {
+      if pull.verified().is_some() { panic("trusted an incomplete manifest") }
+      must(bad.accept(query, page))
+    } else if bad.accept(query, ManifestPage::{..page, hashes: Some(sample_bytes(32, 79))}).is_ok() || bad.verified().is_some() {
+      panic("accepted a bad manifest root")
+    }
+  }
+  if pull.verified() != Some(blob) { panic("valid manifest root rejected") }
+  let one = must(build_blob_manifest("one block".to_bytes()))
+  guard one.blob_ref() is Ok(one_ref) else { panic("single block reference") }
+  let single = must(ManifestPull::new(one_ref, false))
+  let query = ManifestQuery::{digest: one.digest, manifest_root: one_ref.manifest_root.to_bytes(), start_chunk: 0, count: 1, need_hashes: false}
+  must(single.accept(query, ManifestPage::{
+    digest: one.digest, manifest_root: query.manifest_root, start_chunk: 0, count: 1,
+    status: ManifestStatus::Found, have_all: false, availability_bits: Some(sample_bytes(1, 1)), hashes: None,
+  }))
+  if single.verified() != Some(one) { panic("single block should use the digest from the reference") }
+}
+
+test "seep 3.1 ReadOnly seed reloads a forgotten blob and reports a stale host read without closing" {
+  let domain = test_domain()
+  let writer = test_identity(domain, 881)
+  let reader = test_identity(domain, 882)
+  let roster = test_roster(domain, [writer])
+  let _ = reader_admit(roster, writer, reader, group_key(), 883)
+  let left = reactor_node(domain, roster, writer, dstate_sync::SyncStore::new())
+  let right = reactor_node(domain, roster, reader, dstate_sync::SyncStore::new())
+  let reactor = Reactor::new([left, right])
+  let stream = reactor.connect(0, 1)
+  reactor.pump()
+  guard right.engine.connections.get(stream) is Some(source) && left.engine.connections.get(stream) is Some(target) else {
+    panic("ReadOnly seed did not connect")
+  }
+  let content = sample_bytes(190000, 41)
+  let manifest = must(build_blob_manifest(content))
+  guard manifest.blob_ref() is Ok(reference) else { panic("reference") }
+  let bits = sample_bytes(1, 1)
+  let _ = right.engine.step(SeepEvent::RegisterBlob(manifest, bits, true), 0L)
+  let _ = right.engine.step(SeepEvent::ForgetBlob(manifest.digest), 0L)
+  if right.engine.bitfield(manifest.digest).is_some() { panic("forgotten blob still advertised") }
+  let update = dstate_sync::SyncStore::new()
+  example_cell(update, writer, 1L, "known-blob", "content", dstate_sync::CellValue::BlobRef(reference))
+  must(right.engine.verify_local_content(dstate_sync::extract_delta_ctx(update, dstate_sync::DotContext::new())))
+  let request = ChunkRequest::{digest: manifest.digest, index: 0, offset: 0}
+  let missing : Array[SeepEffect] = []
+  must(right.engine.serve_chunk(source, 50, request, missing))
+  let mut asked = false
+  for effect in missing { if effect is LoadBlob(digest) && digest == manifest.digest { asked = true } }
+  if !asked { panic("forgotten seed did not request host reload") }
+  let _ = right.engine.step(SeepEvent::RegisterBlob(manifest, bits, true), 0L)
+  let _ = left.engine.step(SeepEvent::RegisterBlob(manifest, Bytes::new(1), false), 0L)
+  let query = ManifestQuery::{digest: manifest.digest, manifest_root: reference.manifest_root.to_bytes(), start_chunk: 0, count: 1, need_hashes: false}
+  let effects : Array[SeepEffect] = []
+  must(right.engine.serve(source, 51, WantBody::ManifestQuery(query), effects))
+  if effects.length() == 0 { panic("ReadOnly seed did not send a manifest page") }
+  target.manifest_pull = Some(must(ManifestPull::new(reference, false)))
+  left.engine.leases.set(51, WantLease::{conn: stream, body: WantBody::ManifestQuery(query), staged: false, committed_part: false})
+  must(left.engine.accept_data(target, 51, DataBody::ManifestPage(ManifestPage::{
+    digest: manifest.digest, manifest_root: query.manifest_root, start_chunk: 0, count: 1,
+    status: ManifestStatus::Found, have_all: true, availability_bits: None, hashes: None,
+  })))
+  let reads : Array[SeepEffect] = []
+  must(right.engine.serve_chunk(source, 52, request, reads))
+  guard reads[0] is ReadChunk(token, _, _) else { panic("reload did not restore seeding") }
+  let response = right.engine.step(SeepEvent::ChunkRead(token, Bytes::new(content.length())), 0L)
+  let mut replied = false
+  for effect in response {
+    if effect is Close(_) || effect is Fault(_, _) { panic("stale read closed or faulted a 3.1 stream") }
+    if effect is Write(_, _) { replied = true }
+  }
+  if !replied || right.engine.connections.get(stream).is_none() ||
+  !(right.engine.bitfield(manifest.digest) is Some(field) && !field.has(0)) { panic("stale host read remained available") }
+}
+
+test "seep 3.1 discovers a BlobRef and downloads parallel full chunks from a ReadOnly seed" {
+  let domain = test_domain()
+  let writer = test_identity(domain, 891)
+  let reader = test_identity(domain, 892)
+  let roster = test_roster(domain, [writer])
+  let _ = reader_admit(roster, writer, reader, group_key(), 893)
+  let blob = sample_bytes(2 * chunk_size + 17, 13)
+  let manifest = must(build_blob_manifest(blob))
+  guard manifest.blob_ref() is Ok(reference) else { panic("reference") }
+  let store = dstate_sync::SyncStore::new()
+  example_cell(store, writer, 1L, "known-blob", "content", dstate_sync::CellValue::BlobRef(reference))
+  let target = reactor_node(domain, roster, writer, store)
+  let source = reactor_node(domain, roster, reader, store)
+  for index in 0..<3 {
+    let end = if index == 2 { blob.length() } else { (index + 1) * chunk_size }
+    source.chunks.set(index, blob.slice(index * chunk_size, end))
+    source.depth.set(index, 0)
+  }
+  let reactor = Reactor::new([source, target])
+  reactor.enqueue(0, SeepEvent::RegisterBlob(manifest, one_byte(7), false))
+  let stream = reactor.connect(1, 0)
+  let watermark = Bytes::new(1)
+  reactor.pump_observing(fn() {
+    let reads = source.engine.reads.length()
+    if reads > watermark[0].to_int() { watermark[0] = reads.to_byte() }
+  })
+  if watermark[0].to_int() < 2 || reactor.source_bytes != blob.length().to_int64() ||
+  target.chunks.length() != 3 || !target.engine.is_stream_quiescent(stream) { panic("parallel transfer did not drain") }
+  guard target.engine.connections.get(stream) is Some(conn) && conn.offer is Some(offer) &&
+  offer.blobs.length() == 0 && target.engine.bitfield(manifest.digest) is Some(field) &&
+  field.has(0) && field.has(1) && field.has(2) else { panic("transfer did not persist every chunk") }
+}
