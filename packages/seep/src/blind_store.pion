@@ -5,6 +5,16 @@ import "dstate_sync"
 
 pub let blind_list_limit : Int = 256
 pub let blob_pack_max_bytes : Int = 4194304
+///| Maximum chunk count whose encoded blind manifest (`44 + 48 * N` bytes plaintext)
+///| fits within `wire_message_limit` (`16 MiB` => `349,524` chunks).
+pub let blind_manifest_max_chunks : Int = (wire_message_limit - 44) / 48
+
+fn check_blind_manifest_chunk_limit(count : Int) -> Result[Unit, SeepError] {
+  if count < 0 || count > blind_manifest_max_chunks {
+    return Err(SeepError::Limit)
+  }
+  Ok(())
+}
 
 pub struct BlindPage {
   names : Array[String]
@@ -303,6 +313,9 @@ fn blob_nonce(key : Bytes, aad : Bytes) -> Bytes {
 
 ///| Authentication tags are stored alongside chunk hashes in the manifest, leaving the
 ///| immutable pack body at exactly the plaintext size.
+///| Note: recomputes `manifest.blob_ref()` on each call (O(N²) across multi-pack
+///| uploads); for multi-pack blobs prefer `BlindKeys::begin_blob_pack` or
+///| `BlindKeys::begin_packed_blob_pack`.
 pub fn BlindKeys::seal_pack(
   self : BlindKeys, manifest : dstate_sync::BlobManifest, pack : Int, chunks : Array[Bytes],
 ) -> Result[BlindPack, SeepError] {
@@ -363,8 +376,122 @@ fn seal_pack_chunk(
   Ok(tag)
 }
 
+///| Validated per-blob pack sealer that computes `BlobRef`, derives the blob
+///| encryption key, and initializes the AEAD cipher once so multi-pack uploads
+///| seal each pack in O(pack chunks) without re-hashing the full manifest.
+pub struct BlindBlobPacker {
+  priv keys : BlindKeys
+  priv manifest : dstate_sync::PackedBlobManifest
+  priv reference : dstate_sync::BlobRef
+  priv key : Bytes
+  priv cipher : crypto_accel::ChaCha20Poly1305Key
+  priv pack_count : Int
+}
+
+fn pack_first_packed(manifest : dstate_sync::PackedBlobManifest, pack : Int) -> Result[Int, SeepError] {
+  if manifest.chunk_size != chunk_size || pack < 0 || pack >= blob_pack_count(manifest.chunk_count()) {
+    return Err(SeepError::InvalidFrame)
+  }
+  Ok(pack * pack_chunks)
+}
+
+fn blob_aad_packed(keys : BlindKeys, manifest : dstate_sync::PackedBlobManifest, index : Int) -> Result[Bytes, SeepError] {
+  guard manifest.chunk_digest(index) is Ok(chunk_hash) else { return Err(SeepError::InvalidFrame) }
+  let out = Writer::new(168)
+  out.raw(keys.domain.id)
+  out.raw(keys.epoch)
+  encode_fixed(out, manifest.digest, 32)?
+  out.i64(manifest.total_bytes)
+  out.i32(index)
+  encode_fixed(out, chunk_hash, 32)?
+  out.finish()
+}
+
+fn pack_chunk_bytes_total(total_bytes : Int64, index : Int) -> Int {
+  let left = total_bytes - index.to_int64() * chunk_size.to_int64()
+  if left > chunk_size.to_int64() { chunk_size } else if left > 0L { left.to_int() } else { 0 }
+}
+
+fn pack_shape_packed(manifest : dstate_sync::PackedBlobManifest, first : Int) -> Result[(Int, Int), SeepError] {
+  let available = manifest.chunk_count() - first
+  let count = if available < pack_chunks { available } else { pack_chunks }
+  let tail = pack_chunk_bytes_total(manifest.total_bytes, first + count - 1)
+  if count <= 0 || tail == 0 { return Err(SeepError::InvalidFrame) }
+  Ok((count, (count - 1) * chunk_size + tail))
+}
+
+pub fn BlindKeys::begin_blob_pack(
+  self : BlindKeys, manifest : dstate_sync::BlobManifest,
+) -> Result[BlindBlobPacker, SeepError] {
+  if manifest.chunk_size != chunk_size { return Err(SeepError::InvalidFrame) }
+  guard manifest.to_packed() is Ok(packed) else { return Err(SeepError::InvalidFrame) }
+  self.begin_packed_blob_pack(packed)
+}
+
+pub fn BlindKeys::begin_packed_blob_pack(
+  self : BlindKeys, manifest : dstate_sync::PackedBlobManifest,
+) -> Result[BlindBlobPacker, SeepError] {
+  if manifest.chunk_size != chunk_size { return Err(SeepError::InvalidFrame) }
+  guard manifest.clone_validated() is Ok(copy) &&
+  copy.blob_ref() is Ok(reference) else { return Err(SeepError::InvalidFrame) }
+  let key = self.blob_key(copy.digest)?
+  guard crypto_accel::ChaCha20Poly1305Key::new(key) is Ok(cipher) else { return Err(SeepError::Authentication) }
+  let pack_count = blob_pack_count(copy.chunk_count())
+  Ok(BlindBlobPacker::{keys: self, manifest: copy, reference, key, cipher, pack_count})
+}
+
+pub fn BlindBlobPacker::reference(self : BlindBlobPacker) -> dstate_sync::BlobRef { self.reference }
+pub fn BlindBlobPacker::pack_count(self : BlindBlobPacker) -> Int { self.pack_count }
+
+pub fn BlindBlobPacker::seal_pack(
+  self : BlindBlobPacker, pack : Int, chunks : Array[Bytes],
+) -> Result[BlindPack, SeepError] {
+  let first = pack_first_packed(self.manifest, pack)?
+  let (count, size) = pack_shape_packed(self.manifest, first)?
+  if chunks.length() != count { return Err(SeepError::InvalidFrame) }
+  let mut payload = Bytes::new(size)
+  let mut offset = 0
+  for i, chunk in chunks {
+    if chunk.length() != pack_chunk_bytes_total(self.manifest.total_bytes, first + i) {
+      return Err(SeepError::InvalidFrame)
+    }
+    chunk.blit_to(payload, 0, offset, chunk.length())
+    offset = offset + chunk.length()
+  }
+  self.seal_pack_buffer(pack, mut payload)
+}
+
+pub fn BlindBlobPacker::seal_pack_buffer(
+  self : BlindBlobPacker, pack : Int, mut payload : Bytes,
+) -> Result[BlindPack, SeepError] {
+  let first = pack_first_packed(self.manifest, pack)?
+  let (count, size) = pack_shape_packed(self.manifest, first)?
+  if payload.length() != size { return Err(SeepError::InvalidFrame) }
+  let tags : Array[Bytes] = []
+  for i in 0..<count {
+    let index = first + i
+    let offset = i * chunk_size
+    let length = pack_chunk_bytes_total(self.manifest.total_bytes, index)
+    let h = crypto::Blake3Hasher::new()
+    h.update_slice(payload, offset, offset + length)
+    if !self.manifest.chunk_digest_equals(index, h.finalize()) { return Err(SeepError::Authentication) }
+  }
+  for i in 0..<count {
+    let index = first + i
+    let aad = blob_aad_packed(self.keys, self.manifest, index)?
+    tags.push(seal_pack_chunk(
+      self.cipher, mut payload, i * chunk_size, pack_chunk_bytes_total(self.manifest.total_bytes, index),
+      blob_nonce(self.key, aad), aad,
+    )?)
+  }
+  Ok(BlindPack::{payload, tags, reference: self.reference, scope_id: self.keys.prefix, index: pack})
+}
+
 ///| Seal the host's one-pack buffer with at most one short-lived chunk buffer
 ///| for a pack with fewer than 16 bytes after its first chunk.
+///| Note: recomputes `manifest.blob_ref()` on every call (O(N²) across multi-pack
+///| uploads); for multi-pack blobs prefer `BlindKeys::begin_blob_pack` or
+///| `BlindKeys::begin_packed_blob_pack`.
 pub fn BlindKeys::seal_pack_buffer(
   self : BlindKeys, manifest : dstate_sync::BlobManifest, pack : Int, mut payload : Bytes,
 ) -> Result[BlindPack, SeepError] {
@@ -442,23 +569,76 @@ pub fn BlindKeys::seal_manifest(
   Ok(BlindObject::{name, bytes: self.seal_object(name, nonce, plain)?})
 }
 
-pub fn BlindKeys::open_manifest(
+fn BlindKeys::open_pack_packed(
+  self : BlindKeys, manifest : dstate_sync::PackedBlobManifest, pack : Int, payload : Bytes, tags : Array[Bytes],
+) -> Result[Array[Bytes], SeepError] {
+  let first = pack_first_packed(manifest, pack)?
+  let left = manifest.chunk_count() - first
+  let count = if left < pack_chunks { left } else { pack_chunks }
+  if tags.length() != count || payload.length() > blob_pack_max_bytes { return Err(SeepError::InvalidFrame) }
+  let key = self.blob_key(manifest.digest)?
+  guard crypto_accel::ChaCha20Poly1305Key::new(key) is Ok(cipher) else { return Err(SeepError::Authentication) }
+  let source = Reader::new(payload)
+  let result : Array[Bytes] = []
+  for i in 0..<count {
+    let index = first + i
+    let start = index.to_int64() * chunk_size.to_int64()
+    let remain = manifest.total_bytes - start
+    let size = if remain > chunk_size.to_int64() { chunk_size } else { remain.to_int() }
+    if size <= 0 || tags[i].length() != 16 { return Err(SeepError::InvalidFrame) }
+    let aad = blob_aad_packed(self, manifest, index)?
+    let encrypted = source.take(size)?.concat(tags[i])
+    guard cipher.open(blob_nonce(key, aad), aad, encrypted) is Ok(plain) &&
+    manifest.verify_chunk(index, plain).is_ok() else { return Err(SeepError::Authentication) }
+    result.push(plain)
+  }
+  source.end()?
+  Ok(result)
+}
+
+pub fn BlindKeys::seal_manifest_packed(
+  self : BlindKeys, manifest : dstate_sync::PackedBlobManifest, tags : Array[Bytes],
+) -> Result[BlindObject, SeepError] {
+  let count = manifest.chunk_count()
+  if tags.length() != count || manifest.chunk_size != chunk_size || manifest.validate().is_err() {
+    return Err(SeepError::InvalidFrame)
+  }
+  check_blind_manifest_chunk_limit(count)?
+  let encoded = Writer::new(wire_message_limit)
+  encode_fixed(encoded, manifest.digest, 32)?
+  encoded.i64(manifest.total_bytes)
+  encoded.i32(count)
+  encoded.raw(manifest.packed_chunks_bytes())
+  for tag in tags { encode_fixed(encoded, tag, 16)? }
+  let name = self.blob_manifest_path(manifest.digest)
+  let plain = encoded.finish()?
+  let nonce = crypto::blake3_derive_key_xof("seep/3 manifest nonce", self.object_key(name).concat(crypto::blake3(plain)), 12)
+  Ok(BlindObject::{name, bytes: self.seal_object(name, nonce, plain)?})
+}
+
+pub fn BlindKeys::open_manifest_packed(
   self : BlindKeys, digest : Bytes, data : Bytes,
-) -> Result[(dstate_sync::BlobManifest, Array[Bytes]), SeepError] {
+) -> Result[(dstate_sync::PackedBlobManifest, Array[Bytes]), SeepError] {
   let name = self.blob_manifest_path(digest)
   let r = Reader::new(self.open_object(name, data)?)
   if r.take(32)? != digest { return Err(SeepError::Authentication) }
   let length = r.i64()?
   let count = read_count(r, 48)?
-  let hashes : Array[Bytes] = []
+  let packed_hashes = r.take(count * 32)?
   let tags : Array[Bytes] = []
-  for _ in 0..<count { hashes.push(r.take(32)?) }
   for _ in 0..<count { tags.push(r.take(16)?) }
   r.end()?
-  guard dstate_sync::BlobManifest::new(digest, length, chunk_size, hashes) is Ok(manifest) else {
+  guard dstate_sync::PackedBlobManifest::new(digest, length, chunk_size, packed_hashes) is Ok(manifest) else {
     return Err(SeepError::InvalidFrame)
   }
   Ok((manifest, tags))
+}
+
+pub fn BlindKeys::open_manifest(
+  self : BlindKeys, digest : Bytes, data : Bytes,
+) -> Result[(dstate_sync::BlobManifest, Array[Bytes]), SeepError] {
+  let (packed, tags) = self.open_manifest_packed(digest, data)?
+  Ok((packed.to_manifest(), tags))
 }
 
 ///| Unforgeable proof that a blob's manifest and every pack (`0 ..< pack_count`)
@@ -479,7 +659,7 @@ pub fn VerifiedBlob::digest(self : VerifiedBlob) -> Bytes { owned(self.digest) }
 ///| O(single pack) memory before producing a `VerifiedBlob`.
 pub struct BlindBlobVerifier {
   priv keys : BlindKeys
-  priv manifest : dstate_sync::BlobManifest
+  priv manifest : dstate_sync::PackedBlobManifest
   priv tags : Array[Bytes]
   priv pack_count : Int
   priv hasher : crypto::Blake3Hasher
@@ -491,8 +671,8 @@ pub fn BlindKeys::begin_blob_verify(
   self : BlindKeys, digest : Bytes, manifest_bytes : Bytes,
 ) -> Result[BlindBlobVerifier, SeepError] {
   if digest.length() != 32 { return Err(SeepError::InvalidFrame) }
-  let (manifest, tags) = self.open_manifest(digest, manifest_bytes)?
-  let pack_count = blob_pack_count(manifest.chunks.length())
+  let (manifest, tags) = self.open_manifest_packed(digest, manifest_bytes)?
+  let pack_count = blob_pack_count(manifest.chunk_count())
   Ok(BlindBlobVerifier::{
     keys: self,
     manifest,
@@ -507,14 +687,12 @@ pub fn BlindKeys::begin_blob_verify(
 pub fn BlindBlobVerifier::digest(self : BlindBlobVerifier) -> Bytes { owned(self.manifest.digest) }
 
 pub fn BlindBlobVerifier::manifest(self : BlindBlobVerifier) -> dstate_sync::BlobManifest {
-  let chunks : Array[Bytes] = []
-  for chunk in self.manifest.chunks { chunks.push(owned(chunk)) }
-  dstate_sync::BlobManifest::{
-    digest: owned(self.manifest.digest),
-    total_bytes: self.manifest.total_bytes,
-    chunk_size: self.manifest.chunk_size,
-    chunks,
-  }
+  self.manifest.to_manifest()
+}
+
+pub fn BlindBlobVerifier::packed_manifest(self : BlindBlobVerifier) -> Result[dstate_sync::PackedBlobManifest, SeepError] {
+  guard self.manifest.clone_validated() is Ok(copy) else { return Err(SeepError::InvalidFrame) }
+  Ok(copy)
 }
 
 pub fn BlindBlobVerifier::pack_count(self : BlindBlobVerifier) -> Int { self.pack_count }
@@ -528,11 +706,11 @@ pub fn BlindBlobVerifier::verify_pack(
   if index < 0 || index >= self.pack_count { return Err(SeepError::InvalidFrame) }
   if index != self.next_index { return Err(SeepError::State) }
   let first = index * pack_chunks
-  let left = self.manifest.chunks.length() - first
+  let left = self.manifest.chunk_count() - first
   let count = if left < pack_chunks { left } else { pack_chunks }
   let pack_tags : Array[Bytes] = []
   for i in 0..<count { pack_tags.push(self.tags[first + i]) }
-  let chunks = self.keys.open_pack(self.manifest, index, sealed_pack, pack_tags)?
+  let chunks = self.keys.open_pack_packed(self.manifest, index, sealed_pack, pack_tags)?
   for chunk in chunks { self.hasher.update(chunk) }
   self.next_index = self.next_index + 1
   Ok(chunks)
@@ -725,7 +903,7 @@ struct PublishWork {
 }
 
 struct UploadBlob {
-  manifest : dstate_sync::BlobManifest
+  manifest : dstate_sync::PackedBlobManifest
   reference : dstate_sync::BlobRef
   tags : Array[Bytes]
   mut index : Int
@@ -935,11 +1113,17 @@ fn upload_object(upload : UploadBlob, object : BlindObject, effects : Array[Blin
 
 fn BlindReplica::next_upload(self : BlindReplica, upload : UploadBlob, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
   let digest = upload.manifest.digest
-  let count = blob_pack_count(upload.manifest.chunks.length())
+  let count = blob_pack_count(upload.manifest.chunk_count())
   if upload.index < count {
     effects.push(BlindEffect::NeedPack(owned(digest), upload.index))
   } else if upload.index == count {
-    upload_object(upload, self.keys.seal_manifest(upload.manifest, upload.tags)?, effects)
+    match self.keys.seal_manifest_packed(upload.manifest, upload.tags) {
+      Ok(object) => upload_object(upload, object, effects)
+      Err(err) => {
+        self.uploading = None
+        return Err(err)
+      }
+    }
   } else {
     self.available.set(self.keys.blob_tag(digest), true)
     self.uploading = None
@@ -1064,6 +1248,31 @@ pub fn BlindReplica::observe_missing_blob(self : BlindReplica, digest : Bytes) -
   []
 }
 
+fn BlindReplica::start_blob_upload(
+  self : BlindReplica, manifest : dstate_sync::PackedBlobManifest, effects : Array[BlindEffect],
+) -> Result[Unit, SeepError] {
+  if !self.can_publish() || self.uploading.is_some() || self.publishing.is_some() { return Err(SeepError::State) }
+  guard manifest.chunk_size == chunk_size && manifest.clone_validated() is Ok(copy) else {
+    return Err(SeepError::InvalidFrame)
+  }
+  check_blind_manifest_chunk_limit(copy.chunk_count())?
+  guard copy.blob_ref() is Ok(reference) else { return Err(SeepError::InvalidFrame) }
+  if self.blob_available(copy.digest) { return Ok(()) }
+  let upload = UploadBlob::{manifest: copy, reference, tags: [], index: 0, pending: None}
+  self.uploading = Some(upload)
+  self.next_upload(upload, effects)
+}
+
+///| Begin uploading a blob represented by a compact `PackedBlobManifest`, avoiding
+///| expanding its chunk table into individual heap-allocated `Bytes` objects.
+pub fn BlindReplica::begin_packed_blob(
+  self : BlindReplica, manifest : dstate_sync::PackedBlobManifest,
+) -> Array[BlindEffect] {
+  let effects : Array[BlindEffect] = []
+  if self.start_blob_upload(manifest, effects) is Err(err) { effects.push(BlindEffect::Fault(err)) }
+  effects
+}
+
 pub fn BlindReplica::step(self : BlindReplica, event : BlindEvent) -> Array[BlindEffect] {
   let effects : Array[BlindEffect] = []
   if self.handle(event, effects) is Err(err) { effects.push(BlindEffect::Fault(err)) }
@@ -1116,13 +1325,10 @@ fn BlindReplica::handle(self : BlindReplica, event : BlindEvent, effects : Array
     }
     BeginBlob(manifest) => {
       if !self.can_publish() || self.uploading.is_some() || self.publishing.is_some() { return Err(SeepError::State) }
-      guard manifest.chunk_size == chunk_size &&
-      dstate_sync::BlobManifest::new(manifest.digest, manifest.total_bytes, chunk_size, manifest.chunks) is Ok(copy) &&
-      copy.blob_ref() is Ok(reference) else { return Err(SeepError::InvalidFrame) }
-      if self.blob_available(copy.digest) { return Ok(()) }
-      let upload = UploadBlob::{manifest: copy, reference, tags: [], index: 0, pending: None}
-      self.uploading = Some(upload)
-      self.next_upload(upload, effects)?
+      guard manifest.chunk_size == chunk_size && manifest.to_packed() is Ok(packed) else {
+        return Err(SeepError::InvalidFrame)
+      }
+      self.start_blob_upload(packed, effects)?
     }
     PackReady(pack) => {
       guard self.uploading is Some(upload) && upload.pending.is_none() && pack.index == upload.index &&
