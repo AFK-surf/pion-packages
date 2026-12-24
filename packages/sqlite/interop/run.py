@@ -47,6 +47,138 @@ def check_unix_excl(oracle, exe, directory):
     print("unix-excl reopened in the same process after C committed: rows 1 through 4, integrity_check=ok", flush=True)
 
 
+def check_unix_excl_sidecars(oracle, exe, directory):
+    """C sidecars before, during and after the time Pion holds the process lock."""
+    db = directory / "unix-excl-sidecars.db"
+    wal, shm = (db.with_name(db.name + suffix) for suffix in ("-wal", "-shm"))
+    command = [oracle, "-batch", "-bail", "-noheader", str(db)]
+    run(*command, stdin="PRAGMA journal_mode=WAL; CREATE TABLE t(n); INSERT INTO t VALUES(1);")
+
+    # A live C connection that has -shm mapped keeps the process lock out.
+    reader = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    try:
+        reader.stdin.write("SELECT count(*) FROM t;\n")
+        reader.stdin.flush()
+        assert reader.stdout.readline().strip() == "1"
+        assert shm.exists(), "C did not create its SHM file"
+        refused = subprocess.run([exe, "unix-excl-rounds", str(db)], capture_output=True, text=True, timeout=10)
+        assert refused.returncode == 5 and refused.stdout == "BUSY\n", refused
+        assert shm.exists(), "Pion removed the SHM file of a live C connection"
+        # Leave committed frames and the SHM file behind.
+        reader.communicate(input=".dbconfig no_ckpt_on_close on\nINSERT INTO t VALUES(2);\n", timeout=10)
+        assert reader.returncode == 0
+    finally:
+        if reader.poll() is None:
+            reader.kill()
+            reader.wait()
+    assert wal.stat().st_size > 32 and shm.exists(), "C did not leave its sidecars"
+    left = shm.read_bytes()
+
+    holder = subprocess.Popen(
+        [exe, "unix-excl-rounds", str(db)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        for expected in ("3|13", "4|24", "5|36"):
+            assert select.select([holder.stdout], [], [], 10)[0], "holder did not signal"
+            assert holder.stdout.readline().strip() == expected
+            for sql in ("SELECT n FROM t", "INSERT INTO t VALUES(99)", "PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA journal_mode=DELETE"):
+                probe = subprocess.run(command + [sql], capture_output=True, text=True, timeout=10)
+                assert "locked" in probe.stderr or probe.stdout.startswith("1|"), (sql, probe)
+                assert shm.read_bytes() == left, f"SHM file changed under the process lock: {sql}"
+            holder.stdin.write("next\n")
+            holder.stdin.flush()
+        out, err = holder.communicate(timeout=10)
+        assert holder.returncode == 0 and out == "5|36\n", (out, err)
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait()
+    assert not wal.exists() and not shm.exists(), "the last close must remove both sidecars"
+    output = run(*command, stdin="SELECT count(*), sum(n) FROM t; PRAGMA integrity_check;")
+    assert output == "5|36\nok\n", output
+    print("unix-excl sidecars: live C reader keeps Pion out, C stays locked out and never touches the SHM file, rows intact", flush=True)
+
+
+def clock_tick_ns(path):
+    """Step of the timestamps this file system gives to back-to-back writes."""
+    stamps = set()
+    start = time.monotonic_ns()
+    with open(path, "wb", buffering=0) as out:
+        while time.monotonic_ns() - start < 100_000_000:
+            out.write(b"x")
+            stamps.add(os.fstat(out.fileno()).st_mtime_ns)
+    return 100_000_000 // len(stamps)
+
+
+def check_process_lock_entry(oracle, exe, directory):
+    """C commits in the clock tick of Pion's last read, just before Pion takes the process lock."""
+    tick = clock_tick_ns(directory / "tick")
+    for leave in ("crash", "clean close"):
+        db = directory / f"process-lock-entry-{leave.split()[0]}.db"
+        run(oracle, "-batch", "-bail", "-noheader", str(db),
+            stdin="PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,0);")
+        pion = subprocess.Popen([exe, "process-lock-entry", str(db), leave],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        shell = None
+        rounds = same = 0
+        wrong = []
+
+        def ask(proc, line):
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+            return proc.stdout.readline().strip()
+
+        try:
+            deadline = time.monotonic() + 10
+            while rounds < 40 or (same < 5 and time.monotonic() < deadline):
+                rounds += 1
+                value = rounds * 1000
+                shell = subprocess.Popen([oracle, "-batch", "-bail", "-noheader"],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+                assert ask(shell, "SELECT 'warm';") == "warm"
+                commit = f".open {db}\n.timeout 2000\nPRAGMA synchronous=OFF; UPDATE t SET v={value + 1} WHERE id=1;"
+                if leave == "crash":
+                    commit += " PRAGMA wal_checkpoint(TRUNCATE);"
+                else:
+                    commit += "\n.open :memory:\nSELECT 'closed';"
+                # Start at the beginning of a tick, so both commits fit in it.
+                with open(directory / "tick", "wb", buffering=0) as probe:
+                    first = os.fstat(probe.fileno()).st_mtime_ns
+                    while os.fstat(probe.fileno()).st_mtime_ns == first:
+                        probe.write(b"x")
+                assert ask(pion, str(value)) == str(value)
+                assert pion.stdout.readline().strip() == "warm"
+                before = db.stat().st_mtime_ns
+                assert ask(shell, commit) == ("0|0|0" if leave == "crash" else "closed")
+                hit = db.stat().st_mtime_ns == before
+                same += hit
+                if leave == "crash":
+                    shell.kill()
+                    shell.wait()
+                    assert db.with_name(db.name + "-shm").exists(), "C did not leave its SHM file"
+                else:
+                    shell.communicate(timeout=10)
+                    assert not db.with_name(db.name + "-wal").exists(), "C did not checkpoint and close"
+                seen = ask(pion, "")
+                after = pion.stdout.readline().strip()
+                assert pion.stdout.readline().strip() == "closed"
+                if (seen, after) != (str(value + 1), str(value + 101)):
+                    wrong.append((rounds, hit, seen, after))
+            pion.communicate(timeout=10)
+            assert pion.returncode == 0
+        finally:
+            for proc in (pion, shell):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+        assert not wrong, f"process lock entry after C {leave}: {len(wrong)}/{rounds} rounds stale ({same} in one tick), first {wrong[:3]}"
+        # A file system with fine timestamps cannot hide a commit this way.
+        assert same or tick < 3_000_000, f"C {leave}: no round of {rounds} hit one {tick} ns tick"
+        assert run(oracle, "-batch", "-bail", "-noheader", str(db), stdin="PRAGMA integrity_check;") == "ok\n"
+        print(f"process lock entry after C {leave}: {rounds} rounds, {same} within one {tick / 1e6:.3f} ms clock tick, no stale read or lost update", flush=True)
+
+
 def check_wal_peer_same_page_update(oracle, exe, directory):
     """Pion warms clean_pages via SELECT, external C updates same page + checkpoints, then Pion updates sibling row."""
     cases = 0
@@ -610,6 +742,8 @@ def main():
         check_virtual_schema(args.oracle, exe, directory)
         check_cross_process_locking(args.oracle, exe, directory)
         check_unix_excl(args.oracle, exe, directory)
+        check_unix_excl_sidecars(args.oracle, exe, directory)
+        check_process_lock_entry(args.oracle, exe, directory)
         check_wal_peer_same_page_update(args.oracle, exe, directory)
         check_wal_cross_process_idle_close(args.oracle, exe, directory)
         check_fd_reuse_under_nofile_64(args.oracle, exe, directory)
