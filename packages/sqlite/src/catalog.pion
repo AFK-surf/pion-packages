@@ -490,6 +490,11 @@ pub struct StorageCatalog {
   priv schema_undo : Array[SchemaAppend]
   // The transaction began at the schema `objects` was read from.
   priv mut schema_current : Bool
+  // Another connection wrote since then and left the same cookie. It may have changed the schema and set the cookie back.
+  // Only a commit after a check, or reading the catalog again, ends the doubt.
+  priv mut schema_doubt : Bool
+  // This transaction compared the stored schema with `objects`, found them equal, and undid nothing since.
+  priv mut schema_checked : Bool
   // For tests only: how many catalog entries and schema rows were gone through to change the schema. Nothing reads it.
   priv mut schema_visits : Int64
   // For tests only: SELECT plans built, plans checked against their dependencies, column names computed, and
@@ -676,7 +681,7 @@ fn StorageCatalog::open(raw_storage : dyn sqlite_storage::WalStorage, codec : Op
   extensions.register_builtins()
   let catalog = StorageCatalog::{
     storage, cache_counter, commit_hook: None, active_step_hook: None, vacuum_output: None, random_source: None, codec, page_size, default_encoding: sqlite_verify_core::TextEnc::Utf8, max_page_count: 4294967294L, in_memory, cache_clean_pages, cache_size: -2000L, writer, committed: initial, snapshot: None,
-    txn: None, txn_header_only: false, schema_cookie: None, next_objects_version: 2L, objects: CatalogObjects::new(objects, version=1L), schema_undo: [], schema_current: true, schema_visits: 0L, plan_builds: 0L, plan_checks: 0L, column_builds: 0L, stat_scans: 0L, constraint_cache: sqlite_sql::ConstraintCache::new(), saved_objects: None, savepoints: [], explicit_tx: false,
+    txn: None, txn_header_only: false, schema_cookie: None, next_objects_version: 2L, objects: CatalogObjects::new(objects, version=1L), schema_undo: [], schema_current: true, schema_doubt: false, schema_checked: false, schema_visits: 0L, plan_builds: 0L, plan_checks: 0L, column_builds: 0L, stat_scans: 0L, constraint_cache: sqlite_sql::ConstraintCache::new(), saved_objects: None, savepoints: [], explicit_tx: false,
     next_statement: 0, journal_mode: mode, synchronous: 2L, wal_autocheckpoint: 1000, wal_hook: None, wal_hook_frames: 0, foreign_keys: false,
     recursive_triggers: false, legacy_alter_table: false, last_rowid: 0L, changed: 0L, changed_total: 0L,
     stmt_fk: 0L, deferred_fk: 0L, error: None, failed: false, wal_checkpoint_allowed: !read_view, pending_auto_vacuum: None, suppress_commit_hook: false, clear_pending_av_on_commit: false, extensions, cached_ext_hooks: None, vtab_registry_version: 0L, temp_schema_version: 0L, settings_version: 0L, stat_version: 0L, stats: None, stats_stale: true, plan_deps: None, virtual_tables: Map::new(), disk_virtual_tables: [], virtual_undo: [], drop_virtual_fault: 0, fts_aux_cache: None,
@@ -736,6 +741,8 @@ fn StorageCatalog::new_objects(self : StorageCatalog, entries : Array[StoredObje
 
 // Go back to a snapshot of this transaction. The only way back: it shares what was appended since.
 fn StorageCatalog::restore_objects(self : StorageCatalog, saved : CatalogObjects) -> Unit {
+  // What is undone may be the very change that made them equal.
+  self.schema_checked = false
   if physical_equal(self.objects, saved) { return }
   while self.schema_undo.length() > saved.undo_mark {
     let last = self.schema_undo.length() - 1
@@ -781,6 +788,8 @@ fn StorageCatalog::reload_catalog_objects(self : StorageCatalog) -> Result[Unit,
     return Err(error)
   }
   self.schema_cookie = new_cookie
+  self.schema_current = true
+  self.schema_doubt = false
   Ok(())
 }
 
@@ -800,6 +809,7 @@ fn StorageCatalog::refresh_file_view(self : StorageCatalog, force_reload_schema 
     _ => false
   }
   if !same_schema { return self.reload_catalog_objects() }
+  self.schema_doubt = true
   self.refresh_virtual_table_data()
 }
 
@@ -894,22 +904,31 @@ fn StorageCatalog::set_default_encoding(self : StorageCatalog, enc : sqlite_veri
   }
 }
 
-fn StorageCatalog::refresh_after_write(self : StorageCatalog) -> Result[Unit, sqlite_sql::SqlError] {
-  let result = self.refresh()
-  if result is Err(_) {
-    self.failed = true
-    return result
+// After a commit. `checked` tells that the transaction found the stored schema equal to the cached one.
+fn StorageCatalog::refresh_after_write(self : StorageCatalog, checked : Bool) -> Result[Unit, sqlite_sql::SqlError] {
+  let result = self.refresh_schema(fn(cookie) { self.schema_current && (checked || !self.schema_doubt || self.schema_cookie == cookie) })
+  if result is Ok(_) && checked { self.schema_doubt = false }
+  result
+}
+
+// After pages moved between the WAL and the main file. No transaction compared anything, so a doubt stays.
+fn StorageCatalog::refresh_after_move(self : StorageCatalog) -> Result[Unit, sqlite_sql::SqlError] {
+  self.refresh_schema(fn(cookie) { self.schema_cookie == cookie })
+}
+
+// Read the committed file again, and its catalog unless `keeps_objects` says that the cached one goes with the cookie.
+fn StorageCatalog::refresh_schema(self : StorageCatalog, keeps_objects : (Option[UInt]) -> Bool) -> Result[Unit, sqlite_sql::SqlError] {
+  let refreshed = fn() -> Result[Unit, sqlite_sql::SqlError] {
+    self.refresh()?
+    let cookie = pager_schema_cookie(self.committed)?
+    // Otherwise the next transaction would find its own cookie on objects that were never those of the file.
+    if !keeps_objects(cookie) { return self.reload_catalog_objects() }
+    self.schema_cookie = cookie
+    Ok(())
   }
-  match pager_schema_cookie(self.committed) {
-    Ok(cookie) => {
-      self.schema_cookie = cookie
-      Ok(())
-    }
-    Err(err) => {
-      self.failed = true
-      Err(err)
-    }
-  }
+  let result = refreshed()
+  if result is Err(_) { self.failed = true }
+  result
 }
 
 fn StorageCatalog::pager(self : StorageCatalog) -> sqlite_storage::Pager {
@@ -974,6 +993,8 @@ fn StorageCatalog::end_storage_txn(self : StorageCatalog, commit : Bool) -> Resu
   guard self.txn is Some(txn) else { return Ok(()) }
   let suppress_hook = self.suppress_commit_hook
   let clear_pending_av = self.clear_pending_av_on_commit
+  let schema_checked = self.schema_checked
+  self.schema_checked = false
   self.suppress_commit_hook = false
   self.clear_pending_av_on_commit = false
   let mut do_commit = commit
@@ -1028,7 +1049,7 @@ fn StorageCatalog::end_storage_txn(self : StorageCatalog, commit : Bool) -> Resu
         return storage_result(Err(error))
       }
     }
-    self.refresh_after_write()?
+    self.refresh_after_write(schema_checked)?
     if wal_frames > 0 { self.wal_hook_frames = wal_frames }
   }
   Ok(())
@@ -1058,7 +1079,7 @@ fn StorageCatalog::add_object(self : StorageCatalog, object : CatalogObject, roo
   let schema = sqlite_sql::SchemaObject::{ ..source, sql }
   let txn = self.ensure_txn()?
   let pager = txn.view()
-  let taken = if self.schema_current { self.is_schema_name_taken(object, schema.name) } else { self.is_stored_name_taken(pager, object, schema.name)? }
+  let taken = if self.schema_current && (self.schema_checked || !self.schema_doubt) { self.is_schema_name_taken(object, schema.name) } else { self.is_stored_name_taken(pager, object, schema.name)? }
   if taken { return Err(sqlite_sql::SqlError::Runtime("schema object already exists: " + schema.name)) }
   let id = self.next_schema_rowid(pager)?
   let enc = page_encoding(pager)
@@ -1083,15 +1104,33 @@ fn StorageCatalog::is_schema_name_taken(self : StorageCatalog, object : CatalogO
 fn StorageCatalog::is_stored_name_taken(self : StorageCatalog, pager : sqlite_storage::Pager, object : CatalogObject, name : String) -> Result[Bool, sqlite_sql::SqlError] {
   let rows = storage_result(sqlite_storage::load_schema(pager))?
   self.schema_visits = self.schema_visits + rows.length().to_int64()
+  let wanted = sqlite_sql::ascii_lower_string(name)
+  let mut taken = false
+  let mut cached = 0
+  let mut virtual = 0
   for row in rows {
-    let same_namespace = (row.kind is Trigger) == (object is Trigger(_))
-    if same_namespace && sqlite_sql::ascii_eq_ignore_case(load_text(row.name), name) { return Ok(true) }
+    let key = sqlite_sql::ascii_lower_string(load_text(row.name))
+    let is_trigger = row.kind is Trigger
+    if is_trigger == (object is Trigger(_)) && key == wanted { taken = true }
+    let known = if is_trigger { self.objects.trigger_names.get(key) } else { self.objects.names.get(key) }
+    if known is Some(entry) {
+      if entry.id == row.rowid && entry.root == row.rootpage { cached = cached + 1 }
+    } else if !is_trigger && (self.virtual_tables.contains(key) || has_virtual_definition(self.disk_virtual_tables, key)) {
+      virtual = virtual + 1
+    }
   }
-  Ok(false)
+  if self.schema_current {
+    // Nobody else can write until this transaction ends, so once is enough.
+    self.schema_checked = cached + virtual == rows.length() && cached == self.objects.entries.length() &&
+    virtual == self.virtual_tables.length() + self.disk_virtual_tables.length()
+  }
+  Ok(taken)
 }
 
+// As in C SQLite, one more than the largest, which may be negative. When that is the largest possible, C SQLite picks a
+// random free rowid. An index then often comes before its table, and C SQLite refuses the file. So the schema is full.
 fn StorageCatalog::next_schema_rowid(self : StorageCatalog, pager : sqlite_storage::Pager) -> Result[Int64, sqlite_sql::SqlError] {
-  let largest = match storage_result(pager.last_table_rowid(1U))? { Some(id) if id > 0L => id; _ => 0L }
+  let largest = storage_result(pager.last_table_rowid(1U))?.unwrap_or(0L)
   if largest == 9223372036854775807L {
     return Err(sqlite_sql::SqlError::Runtime("database or disk is full"))
   }
