@@ -13,6 +13,27 @@
 - Folio Text 覆盖文本提取、选区和输出一致性，按各自语料和参考实现查看。
   [Folio Text 门禁](packages/folio_text/bench/GATE.md) · [数据索引](docs/data/text/index.json)
 
+## SQLite 索引统计与唯一索引
+
+在 Linux x86_64 / AMD Ryzen 7 PRO 8845HS 上预填同一数据库文件，每组预热 1 轮并交替采样 7 轮。计时包含进程启动、执行 SQL、校验输出与回滚。
+
+| 操作 | 行数 | 实现 | CPU 中位数（ms） | Wall 最小值（ms） | Wall p95（ms） | ns/行 | 峰值 RSS（MB） | CPU 相对基线 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ANALYZE | 3,000 | Pion before | 253.647 | 242.448 | 274.248 | 84651 | 6.89 | 1.00× |
+| ANALYZE | 3,000 | Pion after | 4.735 | 4.228 | 5.309 | 1618 | 4.92 | 53.57× |
+| ANALYZE | 3,000 | C SQLite 3.55.0 | 3.785 | 3.773 | 4.799 | 1320 | 3.77 | 67.01× |
+| ANALYZE | 10,000 | Pion before | 3075.655 | 2710.254 | 3375.003 | 307794 | 11.53 | 1.00× |
+| ANALYZE | 10,000 | Pion after | 6.386 | 5.928 | 10.544 | 662 | 5.11 | 481.62× |
+| ANALYZE | 10,000 | C SQLite 3.55.0 | 4.730 | 4.339 | 12.040 | 485 | 4.03 | 650.24× |
+| CREATE UNIQUE INDEX | 3,000 | Pion before | 269.255 | 246.435 | 331.714 | 89866 | 7.04 | 1.00× |
+| CREATE UNIQUE INDEX | 3,000 | Pion after | 12.601 | 11.572 | 14.343 | 4493 | 6.26 | 21.37× |
+| CREATE UNIQUE INDEX | 3,000 | C SQLite 3.55.0 | 5.445 | 4.843 | 6.350 | 1938 | 4.02 | 49.45× |
+| CREATE UNIQUE INDEX | 10,000 | Pion before | 3017.804 | 2740.460 | 4341.185 | 302037 | 11.94 | 1.00× |
+| CREATE UNIQUE INDEX | 10,000 | Pion after | 36.763 | 31.882 | 53.753 | 3801 | 9.41 | 82.09× |
+| CREATE UNIQUE INDEX | 10,000 | C SQLite 3.55.0 | 8.163 | 7.422 | 22.389 | 889 | 4.57 | 369.69× |
+
+[复现方法](packages/sqlite/bench/README.md) · [原始样本与 SHA-256](docs/data/sqlite_index_bench.json)
+
 ### TURN
 
 Linux x86-64, AMD Ryzen 7 7745HX，固定 Pion 工具链 `ad7ef8e3`，对照 go1.24.4, Pion TURN v4.1.4。每项热身 1 次，交替测量 9 轮，每轮校验完整 stdout。
