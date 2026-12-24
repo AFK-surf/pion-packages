@@ -59,10 +59,10 @@ datagrams to its connections.
   Call `export_keying_material(label, context, length)` after that event and
   before closing to derive application keying material from the TLS handshake
   (RFC 8446 §7.5). See the [TLS exporter API](../tls13/README.md#exporting-keying-material)
-  for argument limits and context semantics. `write_stream` returns the accepted prefix length and queues FIN only if it
-  accepted all supplied bytes. Retry an unaccepted suffix after `Writable`.
-  `write_stream_slice(id, data, start, length, fin)` does the same for
-  `data[start, start + length)` and copies only the accepted bytes.
+  for argument limits and context semantics. `write_stream` returns the accepted length and queues FIN only if
+  that is all. Retry the rest after `Writable`.
+  `write_stream_slice(id, data, start, length, fin)` and, for `ImmBytes`, `write_stream_imm` (0.3.26) do so for
+  `data[start, start + length)`, copying only that prefix.
   Receiving `StreamData` releases receive credit as the bytes are handed to the
   application, unless `defer_receive_credit` was called before the first datagram
   arrived (accepted connections: `EndpointConfig.defer_receive_credit`): then the
