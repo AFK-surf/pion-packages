@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run real SQLite 3.55.0 file interoperability through the public Db API."""
 import argparse
+import itertools
 import pathlib
 import os
 import resource
@@ -731,6 +732,59 @@ def check_vacuum_reserved(oracle, exe, directory):
     print("VACUUM with 0, 8, 16 and 32 reserved bytes: header as C writes it, C integrity, writes by both after it", flush=True)
 
 
+def check_journal_deleted_by_another(oracle, exe, directory):
+    """PERSIST and TRUNCATE leave the journal in place, and another connection in DELETE mode removes it.
+
+    The first connection must then write and look at a new file, never at the one it had open.
+    """
+    insert, total = "INSERT INTO t VALUES(0, NULL)", "SELECT sum(a) FROM t"
+
+    def connect(engine, db):
+        command = [oracle, "-batch", "-noheader", str(db)] if engine == "C" else [exe, "one-reply-per-line", str(db)]
+        return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def ask(conn, sql):
+        shell = conn.args[0] == oracle
+        conn.stdin.write(sql + (";\n.print done\n" if shell else "\n"))
+        conn.stdin.flush()
+        if not shell:
+            return conn.stdout.readline().strip()
+        lines = list(iter(conn.stdout.readline, "done\n"))
+        return "".join(lines).strip() or "OK"
+
+    wrong = []
+    for mode, engine, peer, then in itertools.product(("persist", "truncate"), ("C", "Pion"), ("C", "Pion"), ("write", "crash")):
+        db = directory / f"journal-{mode}-{engine}-{peer}-{then}.db"
+        journal = db.with_name(db.name + "-journal")
+        run(oracle, "-batch", "-bail", str(db), stdin=(
+            "CREATE TABLE t(a INT, pad); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000) "
+            "INSERT INTO t SELECT 0, zeroblob(200) FROM n;"
+        ))
+        first, second, writer = connect(engine, db), connect(peer, db), connect("C", db)
+        try:
+            assert ask(first, f"PRAGMA journal_mode={mode}") == mode
+            assert ask(first, insert) == "OK" and journal.exists()
+            assert ask(second, insert) == "OK" and not journal.exists()
+            if then == "crash":
+                # A third writer dies halfway and leaves a hot journal: only the sum 0 is right.
+                before = db.read_bytes()
+                for sql in ("PRAGMA cache_size=5", "BEGIN IMMEDIATE", "UPDATE t SET a=1"):
+                    assert ask(writer, sql) == "OK", sql
+                writer.kill()
+                writer.wait()
+                assert db.read_bytes() != before and journal.exists()
+            got = [ask(first, sql) for sql in (total, insert, insert, "SELECT count(*) FROM t")]
+        finally:
+            for conn in (first, second, writer):
+                conn.kill()
+                conn.communicate()
+        integrity = run(oracle, "-batch", str(db), stdin="PRAGMA integrity_check;").strip()
+        print(f"{mode} journal of {engine} deleted by {peer}, then {then}: {got}, integrity_check={integrity}", flush=True)
+        if got != ["0", "OK", "OK", "3004"] or integrity != "ok":
+            wrong.append((mode, engine, peer, then))
+    assert not wrong, wrong
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pionc", default="pionc")
@@ -786,6 +840,7 @@ def main():
         check_virtual_schema(args.oracle, exe, directory)
         check_vacuum_reserved(args.oracle, exe, directory)
         check_cross_process_locking(args.oracle, exe, directory)
+        check_journal_deleted_by_another(args.oracle, exe, directory)
         check_unix_excl(args.oracle, exe, directory)
         check_unix_excl_sidecars(args.oracle, exe, directory)
         check_process_lock_entry(args.oracle, exe, directory)
