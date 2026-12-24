@@ -7,15 +7,17 @@ logical clock, wall-clock milliseconds, and local inventory.
 ## Local operations
 
 - `put` creates a new birth for every content or metadata edit. Pass the dot of
-  the version that the edit was based on. The delta retires that birth only.
-  The caller reserves five consecutive sequence numbers from the supplied
+  the version that the edit was based on. The delta retires the observed
+  versions that share its content. The caller reserves five consecutive sequence numbers from the supplied
   birth sequence and applies the whole delta with `apply_batch_checked`.
-- `delete` retires one observed birth. Use the same operation to discard a
-  conflict explicitly, passing its original entity path and projected birth.
-- `rename` retires the source birth and creates a new birth at the destination
-  in one delta. A live destination remains available for conflict projection.
+- `delete` retires the observed content group at the given path and birth.
+  Pass the original entity path and projected birth to discard a conflict.
+  An incomplete birth is retired individually.
+- `rename` retires the source content group and creates a new birth at the
+  destination in one delta. Pass `dest_base` to replace an observed destination
+  content group. Concurrent destination writes remain available for projection.
 - `keep_conflict` copies the selected version into a fresh birth with a clock
-  above the current main version. It retires the selected and main births.
+  above the current main version. It retires the selected and main content groups.
 
 Each birth carries content, size, mtime in nanoseconds, and executable status.
 The content field's type identifies a directory, symlink, or regular file.
@@ -27,11 +29,11 @@ no winner represents an absent path.
 
 ## Local projection
 
-The greatest logical clock wins, with actor bytes and sequence as tie-breakers.
+Write origin ranks first, followed by logical clock, actor bytes, and sequence.
 Each distinct losing content gets a read-only sibling named with its logical
 clock, actor ID in hex, and sequence. Pass ordinary local paths, including
-ignored paths, as `occupied`. The planner also checks live entity paths and
-chooses a numbered suffix when the preferred name is occupied.
+ignored paths, as `occupied`. The planner looks up each candidate in the store
+and chooses a numbered suffix when the preferred name is occupied.
 
 The caller tracks generated paths by their source path and birth, excludes them
 from scanned edits, and materializes them with a no-replace file operation.
