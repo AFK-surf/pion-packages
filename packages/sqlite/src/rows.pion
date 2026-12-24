@@ -971,29 +971,20 @@ fn StorageCatalog::seek_rows_range_impl(
   let binding = plan.binding
   let terms = plan.terms
   let mut range_term = sqlite_storage::IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false }
-  let mut norm_lower : Option[(sqlite_sql::Value, Bool)] = None
-  let mut norm_upper : Option[(sqlite_sql::Value, Bool)] = None
+  let mut s_lower : Option[(sqlite_storage::SqlValue, Bool)] = None
+  let mut s_upper : Option[(sqlite_storage::SqlValue, Bool)] = None
   if has_range {
     range_term = terms[plen]
     let col_aff = sqlite_sql::expr_affinity(index.columns[plen].expr, binding)
-    norm_lower = normalize_range_bound(col_aff, lower)
-    norm_upper = normalize_range_bound(col_aff, upper)
+    if normalize_range_bound(col_aff, lower) is Some((lv, incl)) { s_lower = Some((to_storage(lv, enc), incl)) }
+    if normalize_range_bound(col_aff, upper) is Some((uv, incl)) { s_upper = Some((to_storage(uv, enc), incl)) }
   }
-  let prefix : Array[sqlite_storage::IndexTerm] = Array::with_capacity(plen)
-  for i in 0..<plen { prefix.push(terms[i]) }
-  if cov_map is Some(cmap) {
-    let cov_plan = build_covering_decode_plan(table, cmap)
-    return scan_index_range_raw(
-      pager, root, enc, key, prefix, has_range, norm_lower, norm_upper, range_term,
-      fn(d, s, e) { visit(decode_covering_record_direct(d, s, e, enc, cov_plan)?) },
-    )
-  }
-  let mut s_lower : Option[(sqlite_storage::SqlValue, Bool)] = None
-  let mut s_upper : Option[(sqlite_storage::SqlValue, Bool)] = None
-  if norm_lower is Some((lv, incl)) { s_lower = Some((to_storage(lv, enc), incl)) }
-  if norm_upper is Some((uv, incl)) { s_upper = Some((to_storage(uv, enc), incl)) }
   let keys : Array[sqlite_storage::SqlValue] = Array::with_capacity(plen)
-  for value in key { keys.push(to_storage(value, enc)) }
+  let prefix : Array[sqlite_storage::IndexTerm] = Array::with_capacity(plen)
+  for i, value in key {
+    keys.push(to_storage(value, enc))
+    prefix.push(terms[i])
+  }
   let start_bound = if has_range { if range_term.descending { s_upper } else { s_lower } } else { None }
   let (seek_keys, seek_terms) = match start_bound {
     Some((sv, _)) => {
@@ -1024,7 +1015,13 @@ fn StorageCatalog::seek_rows_range_impl(
         visit(row)
       })
     }
-    Some(_) => Ok(())
+    Some(cmap) => {
+      let cov_plan = build_covering_decode_plan(table, cmap)
+      cursor.scan_range_raw(
+        seek_keys, seek_terms, keys, prefix, has_range, s_lower, s_upper, range_term, false, false, map_storage_err,
+        fn(p) { visit(decode_covering_record_direct(p, enc, cov_plan)?) },
+      )
+    }
     None => {
       cursor.scan_range_entries(seek_keys, seek_terms, keys, prefix, has_range, s_lower, s_upper, range_term, None, map_storage_err, fn(record) {
         let row = if root == table_root {
@@ -1305,7 +1302,7 @@ fn rev_read_varint(data : Bytes, start : Int, end : Int) -> Result[(UInt64, Int)
 
 fn RevIndexCursor::read_page(self : RevIndexCursor, number : UInt, is_root : Bool) -> Result[RevIndexPage, sqlite_sql::SqlError] {
   if number == 0U || number > self.pager.page_count() { return corrupt() }
-  let bytes = storage_result(self.pager.read_page_ref(number))?
+  let bytes = storage_result(self.pager.read_page(number))?
   let offset = if number == 1U { 100 } else { 0 }
   if offset + 8 > bytes.length() { return corrupt() }
   let tag = bytes[offset].to_int()
@@ -1382,12 +1379,28 @@ fn RevIndexCursor::key_at(self : RevIndexCursor, page : RevIndexPage, slot : Int
     Ok(l) => l
     Err(_) => return corrupt()
   }
-  let total = length.to_int()
-  if total <= local {
-    if next + total > self.usable { return corrupt() }
-    return self.decode_record(page.bytes, next, next + total)
+  if length <= local.to_int64().to_uint64() {
+    let n = length.to_int()
+    if next + n > self.usable { return corrupt() }
+    return self.decode_record(page.bytes, next, next + n)
   }
-  let buf = raw_assemble_overflow(self.pager, self.usable, page.bytes, next, local, total)?
+  // Assemble overflow payload
+  if next + local + 4 > self.usable { return corrupt() }
+  let total = length.to_int()
+  let buf = Bytes::new(total)
+  page.bytes.blit_to(buf, next, 0, local)
+  let mut written = local
+  let mut overflow_pg = rev_be32(page.bytes, next + local)
+  let mut hops = 0
+  while written < total {
+    if overflow_pg == 0U || overflow_pg > self.pager.page_count() || hops > 100000 { return corrupt() }
+    let opage = storage_result(self.pager.read_page(overflow_pg))?
+    let chunk = if total - written < self.usable - 4 { total - written } else { self.usable - 4 }
+    opage.blit_to(buf, 4, written, chunk)
+    written = written + chunk
+    overflow_pg = rev_be32(opage, 0)
+    hops = hops + 1
+  }
   self.decode_record(buf, 0, total)
 }
 
@@ -1479,57 +1492,40 @@ fn rev_compare_key(
   Ok(0)
 }
 
-fn RevIndexCursor::step_prev(self : RevIndexCursor) -> Result[Unit, sqlite_sql::SqlError] {
-  if self.path.length() == 0 { return Ok(()) }
-  let frame = self.path[self.path.length() - 1]
-  let page = frame.page
-  if page.interior { return self.descend_last(self.child_at(page, frame.slot)?) }
-  if frame.slot > 0 { self.path[self.path.length() - 1] = RevIndexFrame::{ page, slot: frame.slot - 1 }; return Ok(()) }
-  let _ = self.path.pop()
-  self.retreat_parent()
-}
-
-fn RevIndexCursor::seek_upper_bound_pos(
-  self : RevIndexCursor, key : Array[sqlite_sql::Value], terms : Array[sqlite_storage::IndexTerm], strict : Bool,
-) -> Result[Unit, sqlite_sql::SqlError] {
+/// Positions at the largest on-disk index entry `<= key` (when `strict == false`)
+/// or `< key` (when `strict == true`), avoiding scanning duplicate boundary keys.
+fn RevIndexCursor::seek_upper_bound(
+  self : RevIndexCursor,
+  key : Array[sqlite_sql::Value],
+  terms : Array[sqlite_storage::IndexTerm],
+  strict : Bool,
+) -> Result[Option[Array[sqlite_storage::SqlValue]], sqlite_sql::SqlError] {
   self.path.truncate(0)
-  if self.pager.page_count() == 0U && self.root == 1U { return Ok(()) }
+  if self.pager.page_count() == 0U && self.root == 1U { return Ok(None) }
   let mut number = self.root
   while true {
     let page = self.push_node(number)?
-    let mut low = 0; let mut high = page.count
+    let mut low = 0
+    let mut high = page.count
     while low < high {
       let mid = low + (high - low) / 2
-      let at = self.cell_start(page, mid)? + (if page.interior { 4 } else { 0 })
-      let (len, next) = rev_read_varint(page.bytes, at, self.usable)?
-      let local = match sqlite_verify_core::local_payload(self.usable, len, false) { Ok(l) => l; Err(_) => return corrupt() }
-      let total = len.to_int()
-      let cmp = if total <= local {
-        if next + total > self.usable { return corrupt() }
-        raw_compare_index_prefix(page.bytes, next, next + total, self.encoding, key, terms)?
-      } else {
-        raw_compare_index_prefix(raw_assemble_overflow(self.pager, self.usable, page.bytes, next, local, total)?, 0, total, self.encoding, key, terms)?
-      }
+      let rec = self.key_at(page, mid)?
+      let cmp = rev_compare_key(rec, key, terms)?
       if if strict { cmp < 0 } else { cmp <= 0 } { low = mid + 1 } else { high = mid }
     }
     if !page.interior {
-      if low > 0 { self.path[self.path.length() - 1] = RevIndexFrame::{ page, slot: low - 1 } }
-      else { let _ = self.path.pop(); self.retreat_parent()? }
-      return Ok(())
+      if low > 0 {
+        self.path[self.path.length() - 1] = RevIndexFrame::{ page, slot: low - 1 }
+      } else {
+        let _ = self.path.pop()
+        self.retreat_parent()?
+      }
+      return self.current()
     }
     self.path[self.path.length() - 1] = RevIndexFrame::{ page, slot: low }
     number = self.child_at(page, low)?
   }
-  Ok(())
-}
-
-/// Positions at the largest on-disk index entry `<= key` (when `strict == false`)
-/// or `< key` (when `strict == true`), avoiding scanning duplicate boundary keys.
-fn RevIndexCursor::seek_upper_bound(
-  self : RevIndexCursor, key : Array[sqlite_sql::Value], terms : Array[sqlite_storage::IndexTerm], strict : Bool,
-) -> Result[Option[Array[sqlite_storage::SqlValue]], sqlite_sql::SqlError] {
-  self.seek_upper_bound_pos(key, terms, strict)?
-  self.current()
+  Ok(None)
 }
 
 fn StorageCatalog::seek_rows_range_reverse_impl(
@@ -1589,31 +1585,22 @@ fn StorageCatalog::seek_rows_range_reverse_impl(
     covering_index_column_map(table, index, needed, columns)
     _ => None
   }
-  let cursor = RevIndexCursor::{ pager, root, usable: pager.header().usable, encoding: enc, path: [] }
   if cov_map is Some(cmap) {
     let cov_plan = build_covering_decode_plan(table, cmap)
+    let s_keys : Array[sqlite_storage::SqlValue] = Array::with_capacity(plen)
+    for v in key { s_keys.push(to_storage(v, enc)) }
+    let s_seek : Array[sqlite_storage::SqlValue] = Array::with_capacity(seek_keys.length())
+    for v in seek_keys { s_seek.push(to_storage(v, enc)) }
+    let s_lo = match norm_lower { Some((lv, incl)) => Some((to_storage(lv, enc), incl)); None => None }
+    let s_hi = match norm_upper { Some((uv, incl)) => Some((to_storage(uv, enc), incl)); None => None }
     let r_term = sqlite_storage::IndexTerm::{ collation: range_coll, descending: !range_desc }
-    if seek_keys.length() == 0 {
-      if !(pager.page_count() == 0U && root == 1U) { cursor.descend_last(root)? }
-    } else { cursor.seek_upper_bound_pos(seek_keys, seek_terms, seek_strict)? }
-    while cursor.path.length() > 0 {
-      let frame = cursor.path[cursor.path.length() - 1]
-      let p = frame.page
-      let at = cursor.cell_start(p, frame.slot)? + (if p.interior { 4 } else { 0 })
-      let (len, next) = rev_read_varint(p.bytes, at, cursor.usable)?
-      let local = match sqlite_verify_core::local_payload(cursor.usable, len, false) { Ok(l) => l; Err(_) => return corrupt() }
-      let total = len.to_int()
-      let (d, s, e) = if total <= local {
-        if next + total > cursor.usable { return corrupt() }
-        (p.bytes, next, next + total)
-      } else { (raw_assemble_overflow(pager, cursor.usable, p.bytes, next, local, total)?, 0, total) }
-      let st = raw_eval_index_bounds(d, s, e, enc, key, prefix_terms, has_range, norm_lower, norm_upper, r_term)?
-      if st == -1 { break }
-      if st == 1 && !visit(decode_covering_record_direct(d, s, e, enc, cov_plan)?)? { break }
-      cursor.step_prev()?
-    }
-    return Ok(())
+    let ic = storage_result(sqlite_storage::IndexCursor::open(pager, root))?
+    return ic.scan_range_raw(
+      s_seek, seek_terms, s_keys, prefix_terms, has_range, s_lo, s_hi, r_term, true, seek_strict, map_storage_err,
+      fn(p) { visit(decode_covering_record_direct(p, enc, cov_plan)?) },
+    )
   }
+  let cursor = RevIndexCursor::{ pager, root, usable: pager.header().usable, encoding: enc, path: [] }
   let mut current = if seek_keys.length() == 0 {
     cursor.last()?
   } else {
@@ -2081,15 +2068,26 @@ pub fn StorageCatalog::seek_index_deferred(
   }
   if !reverse && !is_primary_btree && !table.without_rowid && single_col_range {
     let partial_plan = build_covering_decode_plan(table, partial_map)
+    let keys : Array[sqlite_storage::SqlValue] = Array::with_capacity(plen)
     let prefix : Array[sqlite_storage::IndexTerm] = Array::with_capacity(plen)
-    for i in 0..<plen { prefix.push(terms[i]) }
-    let s_lo = match norm_lower { Some((lv, incl)) if lv.length() == 1 => Some((lv[0], incl)); _ => None }
-    let s_hi = match norm_upper { Some((uv, incl)) if uv.length() == 1 => Some((uv[0], incl)); _ => None }
+    for i, value in key { keys.push(to_storage(value, enc)); prefix.push(terms[i]) }
+    let s_lo = match norm_lower { Some((lv, incl)) if lv.length() == 1 => Some((to_storage(lv[0], enc), incl)); _ => None }
+    let s_hi = match norm_upper { Some((uv, incl)) if uv.length() == 1 => Some((to_storage(uv[0], enc), incl)); _ => None }
     let r_term = if has_range { terms[plen] } else { sqlite_storage::IndexTerm::{ collation: sqlite_verify_core::Collation::Binary, descending: false } }
-    return scan_index_range_raw(
-      pager, root, enc, key, prefix, has_range, s_lo, s_hi, r_term,
-      fn(d, s, e) {
-        let row = decode_covering_record_direct(d, s, e, enc, partial_plan)?
+    let start_b = if has_range { if range_desc { s_hi } else { s_lo } } else { None }
+    let (s_seek, s_terms) = match start_b {
+      Some((sv, _)) => {
+        let sk = Array::with_capacity(plen + 1); let st = Array::with_capacity(plen + 1)
+        for v in keys { sk.push(v) }; for t in prefix { st.push(t) }
+        sk.push(sv); st.push(r_term); (sk, st)
+      }
+      None => (keys, prefix)
+    }
+    let ic = storage_result(sqlite_storage::IndexCursor::open(pager, root))?
+    return ic.scan_range_raw(
+      s_seek, s_terms, keys, prefix, has_range, s_lo, s_hi, r_term, false, false, map_storage_err,
+      fn(p) {
+        let row = decode_covering_record_direct(p, enc, partial_plan)?
         if !has_missing { return visit(row, covered, fn() { Ok(row.values) }) }
         guard row.rowid is Some(id) else { return corrupt() }
         let load = fn() -> Result[Array[sqlite_sql::Value], sqlite_sql::SqlError] {
