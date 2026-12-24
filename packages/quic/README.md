@@ -36,6 +36,9 @@ datagrams to its connections.
   `loss_threshold_bps()` and `gate_lower_bounds_on_loss_thresh()`. The endpoint
   constructor takes precedence over `EndpointConfig.use_bbr` and applies the
   other endpoint settings to each accepted connection.
+- Since 0.3.24, `set_max_transmit_datagrams(n)` (`EndpointConfig.max_transmit_datagrams` for accepted
+  connections) makes at most `n` 1-RTT packets for each path in one call. While more may leave,
+  `next_timeout_us` is now: send what one call made, then `poll_us` again. The default 0 sets no limit.
 - Call `start(now_ms)` and send each `SendDatagram` over the existing UDP path.
   Pass each received UDP payload to `receive(data, now_ms)`. Answer
   `VerifyChain` via `resume_verify` when the TLS configuration delegates
