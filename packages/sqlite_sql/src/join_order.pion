@@ -314,6 +314,84 @@ fn json_each_orders_rowid(name : String, alias : String, order_by : Array[OrderB
   ascii_eq_ignore_case(table, alias) && ascii_eq_ignore_case(column, "rowid")
 }
 
+// IS TRUE and IS FALSE have their own AST node and are truth tests.
+fn index_equality_operands(expr : Expr) -> Option[(BinaryOp, Expr, Expr)] {
+  match expr {
+    Binary(op, lhs, rhs) if op is Eq || op is Is => Some((op, lhs, rhs))
+    IsNull(lhs, false) => Some((Is, lhs, NullLit))
+    _ => None
+  }
+}
+
+struct JoinProbeLink {
+  target_key : JoinKey
+  source_key : JoinKey
+  source_aff : Affinity
+  target_aff : Affinity
+  coll : sqlite_verify_core::Collation
+  null_matches : Bool
+}
+
+enum JoinProbeCol {
+  ProbeDriver(JoinKey, Affinity, Affinity, sqlite_verify_core::Collation, Bool)
+  ProbeConst(Value, sqlite_verify_core::Collation, Bool)
+  ProbeIn(Array[Value], sqlite_verify_core::Collation)
+}
+
+fn collect_join_probe_constraints[C : ReadCatalog](
+  catalog : C, conjuncts : Array[Expr], driver : BoundSource, empty : BoundSource,
+  combined : Array[BoundCol], params : QueryParams, ctx : EvalCtx, cache : Array[JoinKeyResult],
+) -> Result[(Array[JoinProbeLink], Array[(Int, Expr, sqlite_verify_core::Collation, Bool)], Array[(Int, Array[Expr], sqlite_verify_core::Collation)]), SqlError] {
+  let eq_links : Array[JoinProbeLink] = []
+  let const_eqs : Array[(Int, Expr, sqlite_verify_core::Collation, Bool)] = []
+  let const_ins : Array[(Int, Array[Expr], sqlite_verify_core::Collation)] = []
+  for conj in conjuncts {
+    let mut key_ready = false
+    match (index_equality_operands(conj), conj) {
+      (Some((op, lhs, rhs)), _) => {
+        match resolve_join_equality(catalog, lhs, rhs, driver, empty, combined, params, ctx, cache)? {
+          Some((source_key, source_aff, target_key, target_aff)) => {
+            key_ready = true
+            if !((source_aff.is_numeric() && !target_aff.is_numeric()) ||
+              (source_aff is AffText && target_aff is AffNone)) {
+              let coll = pick_comparison_collation_ctx(lhs, rhs, combined, ctx)?
+              eq_links.push(JoinProbeLink::{ target_key, source_key, source_aff, target_aff, coll, null_matches: op is Is })
+            }
+          }
+          None => {
+            let target_const_opt =
+            if expr_is_simple_const_or_param(strip_outer_collate(rhs)) {
+              match resolve_join_key(lhs, driver, empty, combined) {
+                Ok(Some((false, JoinColumn(slot), _))) => Some((slot, rhs))
+                _ => None
+              }
+            } else if expr_is_simple_const_or_param(strip_outer_collate(lhs)) {
+              match resolve_join_key(rhs, driver, empty, combined) {
+                Ok(Some((false, JoinColumn(slot), _))) => Some((slot, lhs))
+                _ => None
+              }
+            } else { None }
+            if target_const_opt is Some((slot, rhs_e)) {
+              if pick_comparison_collation_ctx(lhs, rhs, combined, ctx) is Ok(coll) {
+                const_eqs.push((slot, rhs_e, coll, op is Is))
+              }
+            }
+          }
+        }
+      }
+      (_, InList(lhs, items, false)) if items.length() <= 64 => {
+        if resolve_join_key(lhs, driver, empty, combined) is Ok(Some((false, JoinColumn(slot), _))) &&
+        pick_comparison_collation_ctx(lhs, NullLit, combined, ctx) is Ok(coll) {
+          const_ins.push((slot, items, coll))
+        }
+      }
+      _ => ()
+    }
+    if !key_ready && !join_probe_can_pass(catalog, conj, driver, combined, params, ctx, cache)? { break }
+  }
+  Ok((eq_links, const_eqs, const_ins))
+}
+
 fn resolve_join_equality[C : ReadCatalog](
   catalog : C, lhs : Expr, rhs : Expr, left : BoundSource, right : BoundSource,
   cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx, cache : Array[JoinKeyResult],
@@ -416,7 +494,7 @@ fn join_probe_can_pass[C : ReadCatalog](
 ) -> Result[Bool, SqlError] {
   if predicate_is_pure_infallible_no_ext(expr) { return Ok(true) }
   match expr {
-    Binary(Eq, _, _) => Ok(join_driver_values(catalog, expr, driver, cols, params, ctx, cache)? is Some(_))
+    Binary(op, _, _) if op is Eq || op is Is => Ok(join_driver_values(catalog, expr, driver, cols, params, ctx, cache)? is Some(_))
     InList(lhs, items, false) if predicate_is_pure_infallible_no_ext(lhs) => {
       let aff = expr_affinity_ctx(catalog, lhs, cols, ctx)
       guard pick_comparison_collation_ctx(lhs, NullLit, cols, ctx) is Ok(coll) else { return Ok(false) }
@@ -634,23 +712,22 @@ fn probe_join_rowid_input[C : ReadCatalog](
   alias : String,
   empty : BoundSource,
   driver : BoundSource,
-  eq_links : Array[(JoinKey, JoinKey, Affinity, Affinity, sqlite_verify_core::Collation)],
+  eq_links : Array[JoinProbeLink],
   needed : Option[Array[Bool]],
   ctx : EvalCtx,
 ) -> Result[Option[BoundSource], SqlError] {
   if schema.without_rowid { return Ok(None) }
   for link in eq_links {
-    let is_rowid_target = match link.0 {
+    let is_rowid_target = match link.target_key {
       JoinRowid(_) => true
       JoinColumn(slot) => schema.rowid_alias_col is Some(pk) && pk == slot
       _ => false
     }
     if !is_rowid_target { continue }
-    let (_, source_key, source_aff, target_aff, coll) = link
     let keys : Array[Value] = []
     for index, row in driver.rows {
-      let raw = join_key_value_deferred(source_key, driver.cols, row, index, ctx)?
-      let value = apply_comparison_affinities(Null, target_aff, raw, source_aff).1
+      let raw = join_key_value_deferred(link.source_key, driver.cols, row, index, ctx)?
+      let value = apply_comparison_affinities(Null, link.target_aff, raw, link.source_aff).1
       if !value.is_null() { keys.push(value) }
     }
     let candidates : Array[Row] = []
@@ -658,7 +735,7 @@ fn probe_join_rowid_input[C : ReadCatalog](
       (Some(_), Some(mask)) => mask_has_false(mask)
       _ => false
     }
-    for key in distinct_index_keys(keys, coll) {
+    for key in distinct_index_keys(keys, link.coll) {
       let rid_opt = match key {
         Integer(id) => Some(id)
         Real(value) => double_to_exact_i64(value)
