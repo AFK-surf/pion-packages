@@ -20,4 +20,4 @@ PION_GLSL_WGSL_DUMP="$dump" pionc test packages/glsl --filter wgsl_programs
 node packages/glsl/audit/wgsl/check.cjs "$dump"
 ```
 
-The audit requests SwiftShader, checks module diagnostics and pipeline creation for 42 programs (21 general, 8 ThreeP, 10 shared with the HLSL audit and 3 synthetic), then compares two 64×64 RGBA8 draws with WebGL2 after row reversal. One draw uses identical std140 bytes on both APIs. It reports the maximum channel delta and counts pixels exceeding one code value.
+The audit requests SwiftShader, checks module diagnostics and pipeline creation for 47 programs (21 general, 8 ThreeP, 10 shared with the HLSL audit and 8 synthetic), then compares seven 64×64 RGBA8 draws with WebGL2 after row reversal. The draws cover a gradient, shared std140 bytes, parameter shadowing, argument order, indexed writes and derivative negation. It reports the maximum channel delta and counts pixels exceeding one code value.

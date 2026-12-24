@@ -94,7 +94,17 @@ const { chromium } = require("playwright-core"),
           continue;
         }
         ok++;
-        if (name == "gradient.wgsl" || name == "packed.wgsl") {
+        if (
+          [
+            "gradient",
+            "packed",
+            "shadow",
+            "order",
+            "indexed",
+            "scope_index",
+            "derivative",
+          ].includes(name.split(".")[0])
+        ) {
           const packed = name == "packed.wgsl";
           // Shared std140 bytes: two padded columns, two scalar array elements,
           // a boolean register and a final vec3 with a scalar in its fourth lane.
@@ -210,7 +220,7 @@ const { chromium } = require("playwright-core"),
         }
       }
       console.log("pass", ok, "fail", bad);
-      if (bad || ok !== 42)
+      if (bad || ok !== 47)
         throw Error("incomplete corpus or validation error");
     }, files);
   } finally {
