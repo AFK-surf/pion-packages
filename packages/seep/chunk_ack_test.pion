@@ -1,0 +1,939 @@
+import "base64"
+import "dstate_sync"
+import "tls13"
+
+///| One stream's transfer, as persisted by engine 0 and as offered to its peer.
+struct StreamLog {
+  durable : Array[Int]
+  receipts : Array[Int]
+  mut offers : Int
+  mut bits : Bytes
+}
+
+///| Drives bound engines message by message, so offers can be counted exactly.
+struct AckLab {
+  nodes : Array[ReactorNode]
+  engines : Array[SeepEngine]
+  links : Map[Int, ReactorLink]
+  data : Bytes
+  mut queue : Array[Scheduled]
+  mut now : Int64
+  ///| Offers and their encoded bytes, sent by the downloading engine 0.
+  mut offers : Int
+  mut offer_bytes : Int64
+  mut largest_batch : Int
+  receipts : Array[Int]
+  streams : Map[Int, StreamLog]
+  ///| Chunk index of each lease in `durable`.
+  lease_chunks : Map[Int, Int]
+  ///| Leases whose complete chunk reached durable storage at engine 0.
+  durable : Array[Int]
+  persisted : Map[Int, Bool]
+  ///| Chunk reads at or after this index stall at the seeder.
+  mut serve_below : Int
+  stalled : Array[Scheduled]
+  ///| The chunk whose durability ack is withheld in `held_token`.
+  mut hold_index : Int
+  mut held_token : Option[Int]
+  mut hold_partial : Bool
+  mut faults : Int
+}
+
+fn stock_manifest(index : Int) -> dstate_sync::BlobManifest {
+  let data = Bytes::new(64)
+  data[0] = (index % 256).to_byte()
+  data[1] = (index / 256).to_byte()
+  must(build_blob_manifest(data))
+}
+
+///| Engine 0 dials every other engine. All hold `stock` complete one-chunk blobs.
+///| Engines from index `modern` on keep the default ALPN, and the rest speak only 3.0.
+///| With `reader`, engine 1 is a read-only member.
+fn ack_lab(engines : Int, chunks : Int, stock : Int, modern : Int = 99, reader : Bool = false) -> AckLab {
+  let domain = test_domain()
+  let ids : Array[DeviceIdentity] = []
+  for i in 0..<engines { ids.push(test_identity(domain, 1801 + i)) }
+  let roster = test_roster(domain, if reader { [ids[0]] } else { ids })
+  if reader {
+    let _ = must(roster.sign_admit(ids[0], ids[1].device_card(), sample_bytes(32, 1), sample_bytes(32, 194),
+      sample_bytes(32, 301), sample_bytes(32, 89), MemberRole::ReadOnly))
+  }
+  let nodes : Array[ReactorNode] = []
+  for id in ids { nodes.push(reactor_node(domain, roster, id, dstate_sync::SyncStore::new())) }
+  for i, node in nodes { if i > 0 && i < modern { must(node.engine.set_alpn([seep_alpn])) } }
+  let one = one_byte(1)
+  for i in 0..<stock {
+    let manifest = stock_manifest(i)
+    for node in nodes { let _ = node.engine.step(SeepEvent::RegisterBlob(manifest, one, false), 0L) }
+  }
+  if nodes[0].engine.blobs.length() != stock { panic("stock blobs collide") }
+  let reactor = Reactor::new(nodes)
+  reactor.mtu = 16384
+  for i in 1..<engines { let _ = reactor.connect(0, i) }
+  reactor.pump()
+  let data = Bytes::new(chunks * chunk_size)
+  for i in 0..<chunks { data[i * chunk_size] = (i + 1).to_byte() }
+  let streams : Map[Int, StreamLog] = Map::new()
+  for id in reactor.links.keys() { streams.set(id, StreamLog::{durable: [], receipts: [], offers: 0, bits: Bytes::new(0)}) }
+  let list : Array[SeepEngine] = []
+  for node in nodes { list.push(node.engine) }
+  AckLab::{
+    nodes, engines: list, links: reactor.links, data, queue: [], now: 0L, offers: 0, offer_bytes: 0L, largest_batch: 0,
+    receipts: [], streams, lease_chunks: Map::new(), durable: [], persisted: Map::new(), serve_below: chunks, stalled: [], hold_index: -1, held_token: None, hold_partial: false, faults: 0,
+  }
+}
+
+fn full_bits(chunks : Int) -> Bytes {
+  let bits = Bytes::new((chunks + 7) / 8)
+  for i in 0..<chunks { bits[i / 8] = (bits[i / 8].to_int() | (1 << (i % 8))).to_byte() }
+  bits
+}
+
+fn AckLab::register(self : AckLab, bits : Bytes) -> dstate_sync::BlobManifest {
+  let manifest = must(build_blob_manifest(self.data))
+  self.queue.push(Scheduled::{node: 0, event: SeepEvent::RegisterBlob(manifest, bits, false)})
+  self.queue.push(Scheduled::{node: 1, event: SeepEvent::RegisterBlob(manifest, full_bits(manifest.chunks.length()), true)})
+  manifest
+}
+
+fn AckLab::run(self : AckLab) -> Unit {
+  while self.queue.length() > 0 {
+    let current = self.queue
+    self.queue = []
+    for item in current {
+      let effects = if item.event is BytesReceived(id, bytes) {
+        self.deliver(item.node, id, bytes)
+      } else {
+        self.engines[item.node].step(item.event, self.now)
+      }
+      self.apply(item.node, effects)
+      check_chunk_cursors(self.engines[item.node])
+      for id in self.links.keys() {
+        if chunk_leases_on(self.engines[0], id) > self.engines[0].limits.window { panic("receive window exceeded") }
+      }
+    }
+  }
+}
+
+///| The `BytesReceived` step for one frame, with each decoded offer recorded.
+fn AckLab::deliver(self : AckLab, node : Int, id : Int, bytes : Bytes) -> Array[SeepEffect] {
+  let effects : Array[SeepEffect] = []
+  let engine = self.engines[node]
+  guard engine.connections.get(id) is Some(conn) else { return effects }
+  engine.time = self.now
+  conn.last_activity = self.now
+  let decoded = match conn.tls {
+    Client(client) => client.feed(bytes)
+    Server(server) => server.feed(bytes)
+  }
+  guard decoded is Ok(outputs) else { panic("TLS record rejected") }
+  for output in outputs {
+    guard output is tls13::Output::AppData(data) else { panic("unexpected TLS output") }
+    for message in must(conn.decoder.push(data)) {
+      if message is WireMessage::Offer(offer) && node != 0 {
+        self.offers = self.offers + 1
+        self.offer_bytes = self.offer_bytes + must(encode_message(message)).length().to_int64()
+        if offer.receipts.length() > self.largest_batch { self.largest_batch = offer.receipts.length() }
+        self.check_offer(id, offer)
+      }
+      must(engine.on_message(conn, message, effects))
+    }
+  }
+  engine.start_persistence(effects)
+  engine.schedule(effects)
+  effects
+}
+
+///| Every receipt belongs to this stream and comes with its chunk's bit.
+fn AckLab::check_offer(self : AckLab, id : Int, offer : StateOffer) -> Unit {
+  guard self.streams.get(id) is Some(log) else { panic("offer on an unknown stream") }
+  log.offers = log.offers + 1
+  let total = self.data.length() / chunk_size
+  for field in offer.blobs {
+    if total > 1 && field.chunks == total {
+      for i in 0..<log.bits.length() {
+        if (log.bits[i].to_int() & (255 ^ field.bits[i].to_int())) != 0 { panic("an offer withdrew a chunk") }
+      }
+      log.bits = field.bits
+    }
+  }
+  for receipt in offer.receipts {
+    guard self.lease_chunks.get(receipt) is Some(index) else { panic("receipt without a durable chunk") }
+    if total > 1 && (log.bits[index / 8].to_int() & (1 << (index % 8))) == 0 { panic("receipt precedes its bitmap") }
+    if self.engines[0].leases.get(receipt).is_some() { panic("receipt for an open lease") }
+    self.receipts.push(receipt)
+    log.receipts.push(receipt)
+  }
+}
+
+fn AckLab::apply(self : AckLab, node : Int, effects : Array[SeepEffect]) -> Unit {
+  for effect in effects {
+    match effect {
+      Write(id, bytes) => {
+        if self.links.get(id) is Some(link) && link.open {
+          let other = if link.left == node { link.right } else { link.left }
+          self.queue.push(Scheduled::{node: other, event: SeepEvent::BytesReceived(id, bytes)})
+        }
+      }
+      ReadChunk(token, chunk, size) => {
+        let start = chunk.index * chunk_size + chunk.offset
+        let read = Scheduled::{node, event: SeepEvent::ChunkRead(token, self.data.slice(start, start + size))}
+        if chunk.index < self.serve_below { self.queue.push(read) } else { self.stalled.push(read) }
+      }
+      PersistPartial(token, _, _) => {
+        if self.hold_partial {
+          self.held_token = Some(token)
+        } else {
+          self.queue.push(Scheduled::{node, event: SeepEvent::DurableAck(token, true)})
+        }
+      }
+      PersistChunk(token, chunk, _) => {
+        if self.persisted.get(chunk.index).is_some() { panic("chunk persisted twice") }
+        self.persisted.set(chunk.index, true)
+        let engine = self.engines[node]
+        let lease = if engine.pending_chunks.get(token) is Some(pending) { pending.lease_id }
+        else if engine.legacy_chunk_fence is Some(fence) { fence.lease_id } else { panic("chunk without a lease") }
+        guard engine.leases.get(lease) is Some(owner) && self.streams.get(owner.conn) is Some(log) else { panic("lease lost") }
+        self.lease_chunks.set(lease, chunk.index)
+        self.durable.push(lease)
+        log.durable.push(lease)
+        if chunk.index == self.hold_index {
+          self.held_token = Some(token)
+        } else {
+          self.queue.push(Scheduled::{node, event: SeepEvent::DurableAck(token, true)})
+        }
+      }
+      Close(id) => if self.links.get(id) is Some(link) { link.open = false }
+      Authenticated(_, _) => ()
+      Fault(_, _) => self.faults = self.faults + 1
+      _ => panic("unexpected effect")
+    }
+  }
+}
+
+fn AckLab::release_stalled(self : AckLab) -> Unit {
+  self.serve_below = self.data.length() / chunk_size
+  for read in self.stalled { self.queue.push(read) }
+  self.stalled.clear()
+}
+
+fn AckLab::timer(self : AckLab, at : Int64) -> Unit {
+  self.now = at
+  for i in 0..<self.engines.length() { self.queue.push(Scheduled::{node: i, event: SeepEvent::Timer}) }
+  self.run()
+}
+
+fn chunk_leases_on(engine : SeepEngine, stream : Int) -> Int {
+  let mut count = 0
+  for id in engine.leases.keys() {
+    if engine.leases.get(id) is Some(lease) && lease.conn == stream && lease.body is WantBody::Chunk(_) { count = count + 1 }
+  }
+  count
+}
+
+///| Compares the incremental counters with a full bitmap scan.
+fn check_chunk_cursors(engine : SeepEngine) -> Unit {
+  for key in engine.blobs.keys() {
+    guard engine.blobs.get(key) is Some(blob) else { panic("missing blob") }
+    let total = blob.manifest.chunks.length()
+    let mut received = 0
+    let mut first = total
+    for i in 0..<total {
+      if (blob.bits[i / 8].to_int() & (1 << (i % 8))) != 0 { received = received + 1 } else if first == total { first = i }
+    }
+    if blob.available_chunks != received || blob.first_missing != first || blob.is_complete() != (received == total) {
+      panic("chunk cursor differs from the bitmap")
+    }
+  }
+}
+
+fn check_receipts(lab : AckLab) -> Unit {
+  for id in lab.streams.keys() {
+    guard lab.streams.get(id) is Some(log) else { panic("missing stream log") }
+    if log.receipts != log.durable { panic("receipts were lost, duplicated, reordered or misdirected") }
+  }
+  if lab.receipts.length() != lab.durable.length() { panic("receipt totals differ") }
+}
+
+///| Returns offers, offer bytes and the bytes of one final offer.
+fn windowed_download(engines : Int, chunks : Int, stock : Int) -> (Int, Int64, Int64) {
+  let lab = ack_lab(engines, chunks, stock)
+  let manifest = lab.register(Bytes::new((chunks + 7) / 8))
+  lab.run()
+  let receiver = lab.engines[0]
+  if lab.durable.length() != chunks || receiver.has_missing_chunks() || lab.faults != 0 { panic("download starved") }
+  check_receipts(lab)
+  for engine in lab.engines {
+    if engine.has_pending_work() { panic("completed download left pending work") }
+  }
+  guard receiver.bitfield(manifest.digest) is Some(field) && field.bits == full_bits(chunks) else { panic("wrong bitmap") }
+  guard receiver.connections.get(1) is Some(conn) && conn.last_sent_offer is Some(content) else { panic("no final offer") }
+  if lab.largest_batch != receipt_batch { panic("the window never batched receipts") }
+  (lab.offers, lab.offer_bytes, content.length().to_int64())
+}
+
+test "chunk receipts share offers across a full window without loss or starvation" {
+  for chunks in [16, 32] {
+    let (offers, bytes, one) = windowed_download(2, chunks, 200)
+    // One offer per chunk was the previous cost, besides the registration offer.
+    if offers > 1 + (chunks + receipt_batch - 1) / receipt_batch + 1 { panic("too many offers: " + offers.to_string()) }
+    if bytes * 2L > one * chunks.to_int64() { panic("offer bytes did not halve") }
+  }
+}
+
+test "a bystander receives batched bitmap updates" {
+  let (pair, _, _) = windowed_download(2, 16, 4)
+  let (both, _, _) = windowed_download(3, 16, 4)
+  if both > 2 * pair { panic("the bystander received more offers than the seeder") }
+}
+
+test "a 3.1 bystander is told about batched 3.0 chunks" {
+  let lab = ack_lab(3, 16, 4, modern=2)
+  let _ = lab.register(Bytes::new(2))
+  lab.run()
+  check_receipts(lab)
+  guard lab.streams.get(1) is Some(seeder) && lab.streams.get(2) is Some(bystander) else { panic("missing stream log") }
+  if bystander.offers < 3 || bystander.offers > seeder.offers { panic("bystander offers: " + bystander.offers.to_string()) }
+}
+
+test "a single chunk and the last chunk are acknowledged without a timer" {
+  for chunks in [1, 2, 7] {
+    let lab = ack_lab(2, chunks, 0)
+    let _ = lab.register(Bytes::new((chunks + 7) / 8))
+    lab.run()
+    check_receipts(lab)
+    if lab.durable.length() != chunks || lab.engines[0].chunk_offer_due.is_some() || lab.engines[1].has_pending_work() {
+      panic("the last receipt waited")
+    }
+  }
+}
+
+test "the only chunk in flight is acknowledged at once in an incomplete blob" {
+  let lab = ack_lab(2, 3, 0)
+  let manifest = lab.register(Bytes::new(1))
+  let empty = Bytes::new(1)
+  // The seeder has only chunk 1, so the receiver can never complete the blob.
+  let partial = Bytes::new(1)
+  partial[0] = 2.to_byte()
+  lab.queue = [
+    Scheduled::{node: 0, event: SeepEvent::RegisterBlob(manifest, empty, false)},
+    Scheduled::{node: 1, event: SeepEvent::RegisterBlob(manifest, partial, true)},
+  ]
+  lab.run()
+  check_receipts(lab)
+  if lab.durable.length() != 1 || !lab.engines[0].has_missing_chunks() || lab.engines[0].chunk_offer_due.is_some() {
+    panic("a lone receipt waited for the timer")
+  }
+}
+
+test "completing a blob is announced while another blob is still in flight" {
+  let lab = ack_lab(2, 1, 0)
+  lab.hold_index = 0
+  let _ = lab.register(Bytes::new(1))
+  lab.run()
+  let receiver = lab.engines[0]
+  guard lab.held_token is Some(token) else { panic("no chunk write in flight") }
+  let other = ChunkRequest::{digest: Bytes::new(32), index: 0, offset: 0}
+  receiver.leases.set(901, WantLease::{conn: 1, body: WantBody::Chunk(other), staged: false, committed_part: false})
+  lab.queue.push(Scheduled::{node: 0, event: SeepEvent::DurableAck(token, true)})
+  lab.run()
+  if receiver.has_missing_chunks() || lab.receipts.length() != 1 || receiver.chunk_offer_due.is_some() {
+    panic("the completed blob waited for another transfer")
+  }
+}
+
+///| Two chunks become durable while the rest of the window stalls at the seeder.
+fn stalled_download(engines : Int = 2) -> AckLab {
+  let lab = ack_lab(engines, 8, 3)
+  lab.serve_below = 2
+  let _ = lab.register(Bytes::new(1))
+  lab.run()
+  guard lab.engines[0].connections.get(1) is Some(conn) else { panic("stream lost") }
+  if lab.durable.length() != 2 || lab.receipts.length() != 0 || conn.pending_receipts != lab.durable {
+    panic("receipts were not held for the window")
+  }
+  lab
+}
+
+test "a held receipt keeps the stream busy and is flushed at its deadline" {
+  let lab = stalled_download()
+  let receiver = lab.engines[0]
+  guard receiver.next_deadline_ms() is Some(due) && due == offer_quiet_ms else { panic("flush was not scheduled") }
+  // The deferred offer counts as work even when nothing else is outstanding.
+  let leases = receiver.leases.keys()
+  let saved : Array[(Int, WantLease)] = []
+  for id in leases { if receiver.leases.get(id) is Some(lease) { saved.push((id, lease)) } }
+  for id in leases { receiver.leases.remove(id) }
+  if !receiver.has_pending_work() || receiver.is_stream_quiescent(1) { panic("held receipts looked idle") }
+  // The receipts count on their own, without the deadline.
+  receiver.chunk_offer_due = None
+  if !receiver.has_pending_work() || receiver.is_stream_quiescent(1) { panic("receipts without a deadline looked idle") }
+  guard receiver.connections.get(1) is Some(conn) else { panic("stream lost") }
+  let held = conn.pending_receipts
+  conn.pending_receipts = []
+  if receiver.has_pending_work() || !receiver.is_stream_quiescent(1) { panic("other work hid the receipt check") }
+  conn.pending_receipts = held
+  receiver.chunk_offer_due = Some(due)
+  for entry in saved {
+    let (id, lease) = entry
+    receiver.leases.set(id, lease)
+  }
+  lab.timer(due - 1L)
+  if lab.receipts.length() != 0 { panic("the offer left before its deadline") }
+  lab.timer(due)
+  check_receipts(lab)
+  if lab.receipts.length() != 2 || receiver.chunk_offer_due.is_some() { panic("the deadline did not flush") }
+  let sent = lab.offers
+  lab.timer(due + offer_quiet_ms)
+  if lab.offers != sent { panic("an unchanged offer was repeated") }
+  lab.release_stalled()
+  lab.run()
+  check_receipts(lab)
+  if lab.durable.length() != 8 || receiver.has_missing_chunks() || lab.faults != 0 { panic("the stalled window did not resume") }
+}
+
+test "an overdue flush precedes the idle close" {
+  let lab = stalled_download()
+  lab.now = sync_idle_ms + 1L
+  lab.queue.push(Scheduled::{node: 0, event: SeepEvent::Timer})
+  lab.run()
+  check_receipts(lab)
+  if lab.receipts.length() != 2 || lab.engines[0].connections.get(1).is_none() { panic("closed with receipts held") }
+}
+
+test "a local append does not inherit the chunk flush window" {
+  let lab = stalled_download()
+  let actor = lab.engines[0].identity.card.actor_id()
+  let batch = new_item_delta(actor, 1)
+  let queued = lab.engines[0].step(SeepEvent::LocalDelta(batch), lab.now)
+  for effect in queued {
+    if effect is SeepEffect::PersistDelta(token, _) { lab.queue.push(Scheduled::{node: 0, event: SeepEvent::DurableAck(token, true)}) }
+  }
+  let current = lab.queue
+  lab.queue = []
+  for item in current {
+    for effect in lab.engines[item.node].step(item.event, lab.now) {
+      if effect is SeepEffect::Write(id, bytes) {
+        for reply in lab.deliver(1, id, bytes) { let _ = reply }
+      }
+    }
+  }
+  check_receipts(lab)
+  if lab.receipts.length() != 2 || lab.engines[0].offer_deadline.is_some() || lab.engines[0].chunk_offer_due.is_some() {
+    panic("the first append was deferred or left receipts behind")
+  }
+}
+
+///| A network over the lab's engines that numbers its first stream 1 again.
+fn reconnection(lab : AckLab) -> Reactor {
+  let durable = lab.engines[0].bitfield(must(build_blob_manifest(lab.data)).digest)
+  for i in 0..<(lab.data.length() / chunk_size) {
+    let block = lab.data.slice(i * chunk_size, (i + 1) * chunk_size)
+    lab.nodes[1].chunks.set(i, block)
+    lab.nodes[1].depth.set(i, 0)
+    if durable is Some(field) && field.has(i) { lab.nodes[0].chunks.set(i, block) }
+  }
+  let network = Reactor::new(lab.nodes)
+  network.now = lab.now
+  network.mtu = 16384
+  network
+}
+
+test "a reconnect drops held receipts and recovers from a complete offer" {
+  let lab = stalled_download()
+  for i in 0..<2 { lab.queue.push(Scheduled::{node: i, event: SeepEvent::StreamClosed(1)}) }
+  lab.run()
+  let receiver = lab.engines[0]
+  if receiver.connections.length() != 0 || receiver.chunk_offer_due.is_some() || receiver.next_deadline_ms().is_some() ||
+  receiver.leases.length() != 0 { panic("the closed stream left a flush behind") }
+  let network = reconnection(lab)
+  let first_lease = receiver.next_id
+  let id = network.connect(0, 1)
+  let seeder = lab.engines[1]
+  let mut resumed = false
+  network.pump_observing(fn() {
+    if seeder.connections.get(id) is Some(conn) && conn.offer is Some(offer) {
+      if !resumed {
+        // The two durable chunks come back as bits, not as old receipts.
+        for field in offer.blobs {
+          if field.chunks == 8 && (!field.has(0) || !field.has(1) || field.has(2)) { panic("the reconnect offer is incomplete") }
+        }
+        if offer.receipts.length() != 0 { panic("the reconnect offer carried receipts") }
+        resumed = true
+      }
+      for receipt in offer.receipts { if receipt < first_lease { panic("a receipt crossed streams") } }
+    }
+  })
+  if !resumed || receiver.has_missing_chunks() || seeder.has_pending_work() || receiver.has_pending_work() {
+    panic("the reconnected download did not finish")
+  }
+}
+
+test "a write that outlives its stream is not acknowledged on a reused stream id" {
+  let lab = ack_lab(2, 8, 0)
+  lab.hold_index = 0
+  let _ = lab.register(Bytes::new(1))
+  lab.run()
+  let receiver = lab.engines[0]
+  guard lab.held_token is Some(token) else { panic("no chunk write in flight") }
+  let _ = receiver.step(SeepEvent::StreamClosed(1), 0L)
+  let _ = receiver.step(SeepEvent::Dialed(1, lab.engines[1].identity.card.fingerprint, connection_entropy(205)), 0L)
+  let _ = receiver.step(SeepEvent::DurableAck(token, true), 0L)
+  guard receiver.connections.get(1) is Some(conn) else { panic("redial failed") }
+  if conn.pending_receipts.length() != 0 || receiver.chunk_offer_due.is_some() { panic("an old receipt moved to the new stream") }
+  check_chunk_cursors(receiver)
+}
+
+test "chunk cursors match the bitmap for partial, repeated and out-of-order arrivals" {
+  let domain = test_domain()
+  let a = test_identity(domain, 1851)
+  let node = reactor_node(domain, test_roster(domain, [a]), a, dstate_sync::SyncStore::new())
+  let engine = node.engine
+  for chunks in [0, 1, 7, 8, 9, 21] {
+    let hashes : Array[Bytes] = []
+    for i in 0..<chunks { hashes.push(sample_bytes(32, i)) }
+    let digest = if chunks == 0 { must(build_blob_manifest(Bytes::new(0))).digest } else { sample_bytes(32, 100 + chunks) }
+    guard dstate_sync::BlobManifest::new(digest, chunks.to_int64() * chunk_size.to_int64(), chunk_size, hashes) is Ok(manifest) else { panic("bad manifest") }
+    let bits = Bytes::new((chunks + 7) / 8)
+    for i in 0..<chunks { if i % 3 == 0 { bits[i / 8] = (bits[i / 8].to_int() | (1 << (i % 8))).to_byte() } }
+    must(engine.register_blob(manifest, bits, false))
+    check_chunk_cursors(engine)
+    guard engine.blobs.get(base64::hex_encode(digest)) is Some(blob) else { panic("blob not registered") }
+    // 8 is coprime to every length here, so this visits each chunk, some twice.
+    for step in 0..<(2 * chunks) {
+      let index = (chunks - 1 + step * (if chunks == 8 { 5 } else { 8 })) % chunks
+      blob.set_available(index, true)
+      check_chunk_cursors(engine)
+    }
+    if !blob.is_complete() { panic("not every chunk was visited") }
+    for index in [chunks - 1, chunks / 2] {
+      if index >= 0 { blob.set_available(index, false) }
+      check_chunk_cursors(engine)
+    }
+    // Registering again replaces the bitmap, which may lose chunks.
+    must(engine.register_blob(manifest, bits, false))
+    check_chunk_cursors(engine)
+  }
+}
+
+test "receipts that overfill an offer split into full offers" {
+  for spare in [4, 7, 8] {
+    let lab = stalled_download()
+    let receiver = lab.engines[0]
+    guard receiver.connections.get(1) is Some(conn) && conn.last_sent_offer is Some(content) else { panic("stream lost") }
+    receiver.offer_limit = content.length() + spare
+    let before = lab.offers
+    lab.timer(offer_quiet_ms)
+    check_receipts(lab)
+    let expected = if spare < 8 { 2 } else { 1 }
+    if lab.offers != before + expected || lab.receipts.length() != 2 || lab.largest_batch != 3 - expected || lab.faults != 0 {
+      panic("receipts did not fill the remaining space")
+    }
+    // `check_offer` saw both chunks' bits with the first receipt already.
+    guard lab.streams.get(1) is Some(log) && log.bits[0] == 3.to_byte() else { panic("split offer lost the bitmap") }
+    lab.release_stalled()
+    lab.run()
+    check_receipts(lab)
+    if receiver.has_missing_chunks() || receiver.has_pending_work() { panic("the split transfer did not finish") }
+  }
+}
+
+test "an offer without room for one receipt closes only its stream" {
+  for spare in [3, 0] {
+    let lab = stalled_download(engines=3)
+    let receiver = lab.engines[0]
+    guard receiver.connections.get(1) is Some(conn) && conn.last_sent_offer is Some(content) else { panic("stream lost") }
+    receiver.offer_limit = content.length() + spare
+    let mut faults = 0
+    let mut closes = 0
+    for effect in receiver.step(SeepEvent::Timer, offer_quiet_ms) {
+      match effect {
+        Fault(Some(1), Limit) => faults = faults + 1
+        Close(1) => closes = closes + 1
+        Write(2, _) => ()
+        _ => panic("unexpected effect")
+      }
+    }
+    if faults != 1 || closes != 1 || receiver.connections.get(1).is_some() || receiver.connections.get(2).is_none() {
+      panic("the full stream did not close alone")
+    }
+    if receiver.has_pending_work() || receiver.is_stream_quiescent(1) || !receiver.is_stream_quiescent(2) ||
+    receiver.chunk_offer_due.is_some() { panic("the closed stream left work behind") }
+    for effect in receiver.step(SeepEvent::Timer, 2L * offer_quiet_ms) {
+      if effect is SeepEffect::Fault(_, _) { panic("the failure repeated") }
+    }
+  }
+}
+
+test "a peer offer whose reply does not fit closes the stream without further writes" {
+  let lab = ack_lab(2, 2, 0)
+  let _ = lab.register(Bytes::new(1))
+  lab.run()
+  let seeder = lab.engines[1]
+  guard seeder.connections.get(1) is Some(conn) && conn.offer is Some(offer) else { panic("stream lost") }
+  seeder.offer_limit = 1
+  // A lost bitmap changes the seeder's interest. The unknown tip would also start a roster pull.
+  let blobs = [Bitfield::{..offer.blobs[0], bits: Bytes::new(1)}]
+  let changed = WireMessage::Offer(StateOffer::{..offer, blobs, roster_tip: sample_bytes(32, 7), receipts: []})
+  let effects : Array[SeepEffect] = []
+  must(seeder.on_message(conn, changed, effects))
+  if effects.length() != 2 || !(effects[0] is Fault(Some(1), Limit)) || !(effects[1] is Close(1)) {
+    panic("the closed stream was still used")
+  }
+}
+
+test "the wire limit admits exactly 16 MiB of offer and receipts" {
+  let empty = StateOffer::{
+    summary: Bytes::new(16), roster_tip: Bytes::new(32), epoch_id: Bytes::new(32), ctx: dstate_sync::DotContext::new(),
+    blobs: [Bitfield::{digest: Bytes::new(32), chunks: 0, bits: Bytes::new(0)}], receipts: [],
+  }
+  let bits = Bytes::new(16 * 1048576 - 4 - must(encode_message(WireMessage::Offer(empty))).length())
+  let full = StateOffer::{..empty, blobs: [Bitfield::{digest: Bytes::new(32), chunks: bits.length() * 8, bits}]}
+  let one = must(encode_message(WireMessage::Offer(StateOffer::{..full, receipts: [1]})))
+  if one.length() != 16 * 1048576 { panic("one receipt does not reach the limit") }
+  if !(encode_message(WireMessage::Offer(StateOffer::{..full, receipts: [1, 2]})) is Err(Limit)) { panic("two receipts fit") }
+  if ack_lab(2, 1, 0).engines[0].offer_limit != 16 * 1048576 { panic("the engine budget differs from the wire limit") }
+}
+
+test "a chunk durable just before an idle close is offered at once" {
+  for quiet in [1, 2] {
+    let lab = ack_lab(3, 8, 0)
+    lab.hold_index = 0
+    lab.serve_below = 1
+    let _ = lab.register(Bytes::new(1))
+    lab.run()
+    let receiver = lab.engines[0]
+    guard lab.held_token is Some(token) && receiver.connections.get(3 - quiet) is Some(active) &&
+    lab.streams.get(quiet) is Some(log) else { panic("no chunk write in flight") }
+    // Only one stream, the seeder's or the bystander's, is about to close.
+    active.last_activity = sync_idle_ms - 10L
+    let before = log.offers
+    lab.now = sync_idle_ms - 10L
+    lab.queue.push(Scheduled::{node: 0, event: SeepEvent::DurableAck(token, true)})
+    lab.run()
+    check_receipts(lab)
+    if lab.receipts.length() != 1 || log.offers != before + 1 || receiver.chunk_offer_due.is_some() {
+      panic("the offer waited past the idle deadline")
+    }
+    lab.timer(sync_idle_ms)
+    if receiver.connections.length() != 2 || lab.faults != 0 { panic("an active stream closed as idle") }
+  }
+}
+
+test "an idle stream sends held receipts instead of closing" {
+  for fits in [true, false] {
+    let lab = stalled_download()
+    let receiver = lab.engines[0]
+    receiver.chunk_offer_due = None
+    if !fits { receiver.offer_limit = 1 }
+    lab.now = sync_idle_ms
+    lab.queue.push(Scheduled::{node: 0, event: SeepEvent::Timer})
+    lab.run()
+    if fits {
+      check_receipts(lab)
+      if receiver.connections.get(1).is_none() || lab.faults != 0 { panic("closed with receipts held") }
+    } else if receiver.connections.get(1).is_some() || lab.faults != 1 || receiver.has_pending_work() {
+      panic("an undeliverable receipt kept the stream open")
+    }
+  }
+}
+
+///| Replace stream 1 with a new bound stream of the same id, keeping the fence.
+fn reuse_stream(lab : AckLab) -> Reactor {
+  for i in 0..<2 { let _ = lab.engines[i].step(SeepEvent::StreamClosed(1), lab.now) }
+  let network = reconnection(lab)
+  let id = network.connect(0, 1)
+  network.pump()
+  guard id == 1 && lab.engines[0].connections.get(1) is Some(conn) && conn.bound else { panic("stream id was not reused") }
+  if lab.engines[0].state_fence.is_none() && lab.engines[0].legacy_chunk_fence.is_none() { panic("the old write is no longer in flight") }
+  network.permit_refusal = true
+  network
+}
+
+fn check_reused(lab : AckLab, network : Reactor, faults : Int) -> Unit {
+  guard network.links.get(1) is Some(link) else { panic("link missing") }
+  if !link.open || lab.engines[0].connections.get(1).is_none() || lab.engines[1].connections.get(1).is_none() {
+    panic("an old write closed the new stream")
+  }
+  if network.faults != faults { panic("unexpected faults: " + network.faults.to_string()) }
+}
+
+test "a failed chunk write does not close a later stream with the same id" {
+  for partial in [false, true] {
+    let lab = ack_lab(2, 8, 0)
+    if partial { lab.hold_partial = true } else { lab.hold_index = 0 }
+    let _ = lab.register(Bytes::new(1))
+    lab.run()
+    guard lab.held_token is Some(token) else { panic("no chunk write in flight") }
+    let network = reuse_stream(lab)
+    network.enqueue(0, SeepEvent::DurableAck(token, false))
+    network.pump()
+    check_reused(lab, network, 1)
+    if lab.engines[0].has_missing_chunks() || lab.engines[0].has_pending_work() { panic("the new stream did not finish the blob") }
+  }
+}
+
+test "a page that outlives its stream does not reach a later stream with the same id" {
+  for ok in [false, true] {
+    let lab = ack_lab(2, 1, 0)
+    let receiver = lab.engines[0]
+    guard receiver.connections.get(1) is Some(source) else { panic("stream lost") }
+    let id = must(receiver.allocate_id())
+    receiver.leases.set(id, WantLease::{conn: 1, body: WantBody::FollowUpDelta(dstate_sync::DotContext::new()), staged: false, committed_part: false})
+    let page = new_item_delta(lab.engines[1].identity.card.actor_id(), 1)
+    must(receiver.accept_data(source, id, DataBody::DeltaPart(page, true), []))
+    let staged : Array[SeepEffect] = []
+    receiver.start_persistence(staged)
+    let token = page_token(staged)
+    let network = reuse_stream(lab)
+    network.enqueue(0, SeepEvent::DurableAck(token, ok))
+    network.pump()
+    // A stray ContinueDelta would make the peer fault and close the stream.
+    check_reused(lab, network, if ok { 0 } else { 1 })
+    if receiver.leases.get(id).is_some() || receiver.store.is_live("item-1") != ok || lab.engines[1].store.is_live("item-1") != ok {
+      panic("the page was not settled")
+    }
+  }
+}
+
+test "two seeders each receive their own receipts and every bitmap update" {
+  let chunks = 24
+  let lab = ack_lab(3, chunks, 5)
+  let manifest = must(build_blob_manifest(lab.data))
+  for i in 0..<3 {
+    let bits = if i == 0 { Bytes::new(3) } else { full_bits(chunks) }
+    lab.queue.push(Scheduled::{node: i, event: SeepEvent::RegisterBlob(manifest, bits, false)})
+  }
+  lab.run()
+  check_receipts(lab)
+  let mut total = 0
+  for id in [1, 2] {
+    guard lab.streams.get(id) is Some(log) else { panic("missing stream log") }
+    if log.receipts.length() < swarm_window { panic("a seeder's window was not used") }
+    if log.bits != full_bits(chunks) { panic("a seeder missed the final bitmap") }
+    if log.offers >= 1 + chunks { panic("a seeder received an offer for every chunk") }
+    if lab.engines[id].has_pending_work() || !lab.engines[id].is_stream_quiescent(id) { panic("a seeder stayed busy") }
+    total = total + log.receipts.length()
+  }
+  if total != chunks || lab.faults != 0 || lab.engines[0].leases.length() != 0 || lab.engines[0].has_missing_chunks() {
+    panic("the shared download did not finish")
+  }
+}
+
+test "3.1 chunks share availability offers without receipts" {
+  let chunks = 32
+  let lab = ack_lab(3, chunks, 4, modern=1)
+  let _ = lab.register(Bytes::new(chunks / 8))
+  lab.run()
+  let receiver = lab.engines[0]
+  if lab.durable.length() != chunks || receiver.has_missing_chunks() || lab.faults != 0 || lab.receipts.length() != 0 ||
+  receiver.chunk_offer_due.is_some() || receiver.unoffered_chunks != 0 { panic("the 3.1 download did not finish") }
+  for id in [1, 2] {
+    guard lab.streams.get(id) is Some(log) else { panic("missing stream log") }
+    // The registration, one offer for every three chunks and the completed blob.
+    if log.offers < 2 || log.offers > 2 + chunks / receipt_batch { panic("3.1 offers were not shared: " + log.offers.to_string()) }
+  }
+}
+
+test "a stalled 3.1 chunk offer keeps the engine busy until its deadline" {
+  let lab = ack_lab(2, 8, 0, modern=1)
+  lab.serve_below = 2
+  let _ = lab.register(Bytes::new(1))
+  lab.run()
+  let receiver = lab.engines[0]
+  if lab.durable.length() != 2 || receiver.unoffered_chunks != 2 || receiver.chunk_offer_due != Some(offer_quiet_ms) ||
+  receiver.next_deadline_ms() != Some(offer_quiet_ms) { panic("two durable chunks were not held") }
+  // The deferred offer counts as work even when nothing else is outstanding.
+  let saved : Array[(Int, WantLease)] = []
+  for id in receiver.leases.keys() { if receiver.leases.get(id) is Some(lease) { saved.push((id, lease)) } }
+  for item in saved { receiver.leases.remove(item.0) }
+  if !receiver.has_pending_work() { panic("a held offer looked idle") }
+  receiver.chunk_offer_due = None
+  if receiver.has_pending_work() { panic("other work hid the held offer") }
+  receiver.chunk_offer_due = Some(offer_quiet_ms)
+  for item in saved { receiver.leases.set(item.0, item.1) }
+  let sent = lab.offers
+  lab.timer(offer_quiet_ms - 1L)
+  if lab.offers != sent { panic("the offer left before its deadline") }
+  lab.timer(offer_quiet_ms)
+  if lab.offers != sent + 1 || receiver.chunk_offer_due.is_some() || receiver.unoffered_chunks != 0 { panic("the deadline did not flush") }
+  lab.release_stalled()
+  lab.run()
+  if receiver.has_missing_chunks() || lab.faults != 0 { panic("the stalled window did not resume") }
+}
+
+test "the third held 3.1 chunk sends the offer without a timer" {
+  let lab = ack_lab(2, 8, 0, modern=1)
+  lab.serve_below = receipt_batch
+  let _ = lab.register(Bytes::new(1))
+  let before = lab.offers
+  lab.run()
+  let receiver = lab.engines[0]
+  // The registration sends one offer and the batch another.
+  if lab.durable.length() != receipt_batch || lab.offers != before + 2 || receiver.chunk_offer_due.is_some() ||
+  receiver.unoffered_chunks != 0 || receiver.leases.length() == 0 { panic("a full batch waited for the timer") }
+}
+
+test "a lone 3.1 chunk is offered at once in an incomplete blob" {
+  let lab = ack_lab(2, 3, 0, modern=1)
+  let partial = Bytes::new(1)
+  partial[0] = 2.to_byte()
+  let manifest = lab.register(Bytes::new(1))
+  lab.queue = [
+    Scheduled::{node: 0, event: SeepEvent::RegisterBlob(manifest, Bytes::new(1), false)},
+    Scheduled::{node: 1, event: SeepEvent::RegisterBlob(manifest, partial, true)},
+  ]
+  lab.run()
+  let receiver = lab.engines[0]
+  if lab.durable.length() != 1 || !receiver.has_missing_chunks() || receiver.chunk_offer_due.is_some() ||
+  receiver.unoffered_chunks != 0 { panic("a lone chunk waited for the timer") }
+}
+
+test "completing a 3.1 blob is announced while another blob is still in flight" {
+  let lab = ack_lab(2, 1, 0, modern=1)
+  lab.hold_index = 0
+  let _ = lab.register(Bytes::new(1))
+  lab.run()
+  let receiver = lab.engines[0]
+  guard lab.held_token is Some(token) else { panic("no chunk write in flight") }
+  let other = ChunkRequest::{digest: Bytes::new(32), index: 0, offset: 0}
+  receiver.leases.set(901, WantLease::{conn: 1, body: WantBody::Chunk(other), staged: false, committed_part: false})
+  let before = lab.offers
+  lab.queue.push(Scheduled::{node: 0, event: SeepEvent::DurableAck(token, true)})
+  lab.run()
+  if receiver.has_missing_chunks() || lab.offers != before + 1 || receiver.chunk_offer_due.is_some() {
+    panic("the completed blob waited for another transfer")
+  }
+}
+
+test "a 3.1 chunk durable just before an idle close is offered at once" {
+  let lab = ack_lab(2, 8, 0, modern=1)
+  lab.hold_index = 0
+  lab.serve_below = 1
+  let _ = lab.register(Bytes::new(1))
+  lab.run()
+  guard lab.held_token is Some(token) else { panic("no chunk write in flight") }
+  let before = lab.offers
+  lab.now = sync_idle_ms - 10L
+  lab.queue.push(Scheduled::{node: 0, event: SeepEvent::DurableAck(token, true)})
+  lab.run()
+  if lab.offers != before + 1 || lab.engines[0].chunk_offer_due.is_some() { panic("the offer waited past the idle deadline") }
+}
+
+///| Acknowledges chunk `held` from a read-only 3.1 seeder at time `at`, while an
+///| append offer with a stale summary waits past the idle deadline.
+fn ack_during_append(chunks : Int, held : Int, at : Int64) -> AckLab {
+  let lab = ack_lab(2, chunks, 0, modern=1, reader=true)
+  lab.hold_index = held
+  lab.serve_below = held + 1
+  let _ = lab.register(Bytes::new((chunks + 7) / 8))
+  lab.run()
+  let receiver = lab.engines[0]
+  guard lab.held_token is Some(token) else { panic("no chunk write in flight") }
+  if receiver.unoffered_chunks != held || lab.durable.length() != held + 1 { panic("unexpected chunks before the held one") }
+  let late = sync_idle_ms + 100L
+  receiver.summary_cache = None
+  receiver.offer_deadline = Some(OfferDeadline::{due: late, latest: late})
+  let before = lab.offers
+  lab.now = at
+  lab.queue.push(Scheduled::{node: 0, event: SeepEvent::DurableAck(token, true)})
+  lab.run()
+  if lab.offers != before + 1 || receiver.offer_deadline.is_some() || receiver.chunk_offer_due.is_some() ||
+  receiver.unoffered_chunks != 0 { panic("the append deadline delayed a chunk offer") }
+  lab.timer(at + 10L)
+  if receiver.connections.get(1).is_none() || lab.faults != 0 { panic("the stream closed") }
+  lab
+}
+
+test "an append deadline does not delay a full 3.1 chunk batch" {
+  let lab = ack_during_append(8, receipt_batch - 1, 0L)
+  if !lab.engines[0].has_missing_chunks() { panic("the blob completed early") }
+}
+
+test "an append deadline does not delay a completed 3.1 blob" {
+  let lab = ack_during_append(1, 0, 0L)
+  if lab.engines[0].has_missing_chunks() { panic("the blob is incomplete") }
+}
+
+test "an append deadline does not let a 3.1 stream close before its chunk offer" {
+  let lab = ack_during_append(8, 0, sync_idle_ms - 10L)
+  if !lab.engines[0].has_missing_chunks() { panic("the blob completed early") }
+}
+
+test "a state receipt does not hide held 3.1 availability from its peer" {
+  let lab = ack_lab(2, 8, 0, modern=1)
+  lab.serve_below = 2
+  let _ = lab.register(Bytes::new(1))
+  lab.run()
+  let receiver = lab.engines[0]
+  let id = must(receiver.allocate_id())
+  guard receiver.connections.get(1) is Some(source) && receiver.unoffered_chunks == 2 else { panic("chunks were not held") }
+  receiver.leases.set(id, WantLease::{conn: 1, body: WantBody::FollowUpDelta(dstate_sync::DotContext::new()), staged: false, committed_part: false})
+  let batch = new_item_delta(lab.engines[1].identity.card.actor_id(), 1)
+  must(receiver.accept_data(source, id, DataBody::DeltaBatch(batch), []))
+  let staged : Array[SeepEffect] = []
+  receiver.start_persistence(staged)
+  let effects = receiver.step(SeepEvent::DurableAck(page_token(staged), true), lab.now)
+  guard lab.engines[1].connections.get(1) is Some(peer) else { panic("stream lost") }
+  let mut acknowledged = false
+  let mut refreshed = false
+  for effect in effects {
+    guard effect is SeepEffect::Write(_, bytes) else { continue }
+    let decoded = match peer.tls {
+      Client(client) => client.feed(bytes)
+      Server(server) => server.feed(bytes)
+    }
+    guard decoded is Ok(outputs) else { panic("TLS record rejected") }
+    for output in outputs {
+      guard output is tls13::Output::AppData(data) else { panic("unexpected TLS output") }
+      for message in must(peer.decoder.push(data)) {
+        if message is WireMessage::Offer(offer) {
+          if offer.receipts == [id] { acknowledged = true }
+          if offer.receipts.length() == 0 { refreshed = true }
+        }
+      }
+    }
+  }
+  if !acknowledged || !refreshed || receiver.chunk_offer_due.is_some() { panic("the peer missed a receipt or an availability change") }
+}
+
+test "a failed 3.1 backpressure offer closes its stream" {
+  let lab = ack_lab(2, 1, 0, modern=1)
+  let _ = lab.register(Bytes::new(1))
+  lab.run()
+  let seeder = lab.engines[1]
+  guard seeder.connections.get(1) is Some(conn) else { panic("stream lost") }
+  conn.read_backpressure = true
+  seeder.offer_limit = 1
+  seeder.reads.set(900, ServeRead::{conn: 1, wire_id: 900, chunk: ChunkRequest::{digest: Bytes::new(32), index: 0, offset: 0}, size: 1})
+  let effects = seeder.step(SeepEvent::ChunkRead(900, Bytes::new(1)), lab.now)
+  if effects.length() != 2 || !(effects[0] is Fault(Some(1), Limit)) || !(effects[1] is Close(1)) { panic("the failed stream stayed open") }
+}
+
+test "a relay passes batched chunks on in every version mix" {
+  for mix in [0, 1, 2, 3] {
+    let domain = test_domain()
+    let ids = [test_identity(domain, 1871), test_identity(domain, 1872), test_identity(domain, 1873)]
+    let roster = test_roster(domain, ids)
+    let nodes : Array[ReactorNode] = []
+    for id in ids { nodes.push(reactor_node(domain, roster, id, dstate_sync::SyncStore::new())) }
+    // Bit 0 limits the source to 3.0, and bit 1 limits the far receiver.
+    if (mix & 1) != 0 { must(nodes[0].engine.set_alpn([seep_alpn])) }
+    if (mix & 2) != 0 { must(nodes[2].engine.set_alpn([seep_alpn])) }
+    let network = Reactor::new(nodes)
+    network.mtu = 16384
+    let data = Bytes::new(16 * chunk_size)
+    for i in 0..<16 {
+      data[i * chunk_size] = (i + 1).to_byte()
+      nodes[0].chunks.set(i, data.slice(i * chunk_size, (i + 1) * chunk_size))
+      nodes[0].depth.set(i, 0)
+    }
+    let manifest = must(build_blob_manifest(data))
+    for i in 0..<3 { network.enqueue(i, SeepEvent::RegisterBlob(manifest, if i == 0 { full_bits(16) } else { Bytes::new(2) }, false)) }
+    let _ = network.connect(1, 0)
+    let _ = network.connect(2, 1)
+    network.pump()
+    if nodes[1].engine.has_missing_chunks() || nodes[2].engine.has_missing_chunks() || nodes[2].chunks.length() != 16 ||
+    network.payload != 2L * data.length().to_int64() || network.faults != 0 { panic("the relay stalled or repeated data") }
+  }
+}
