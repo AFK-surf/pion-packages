@@ -1,0 +1,293 @@
+import "sqlite_verify_core"
+
+/// Read-only zero-copy view over a B-tree record payload (either borrowed from
+/// an in-page buffer or an assembled overflow buffer). Callers cannot obtain a
+/// mutable `Bytes` reference to the underlying page cache or dirty overlay.
+pub struct RawPayload {
+  bytes : Bytes
+  start : Int
+  end : Int
+  record_len : Int
+}
+
+pub fn RawPayload::len(self : RawPayload) -> Int { self.end - self.start }
+
+pub fn RawPayload::record_len(self : RawPayload) -> Int { self.record_len }
+
+pub fn RawPayload::read_int(self : RawPayload, rel : Int, width : Int) -> Int64 {
+  if rel < 0 || width <= 0 || self.start + rel + width > self.end { panic("RawPayload::read_int out of bounds") }
+  record_int(self.bytes, self.start + rel, width)
+}
+
+pub fn RawPayload::slice_imm(self : RawPayload, rel : Int, width : Int) -> ImmBytes {
+  if width == 0 { return ImmBytes::new() }
+  if rel < 0 || width < 0 || self.start + rel + width > self.end { panic("RawPayload::slice_imm out of bounds") }
+  self.bytes.slice(self.start + rel, self.start + rel + width).take_imm()
+}
+
+pub fn RawPayload::read_varint(self : RawPayload, rel : Int, limit : Int) -> Result[(UInt64, Int), StorageError] {
+  if rel < 0 || limit < 0 || limit > self.end - self.start || rel >= limit { return Err(Corrupt) }
+  let (v, next) = read_varint_fast(self.bytes, self.start + rel, self.start + limit)?
+  Ok((v, next - self.start))
+}
+
+pub fn RawPayload::next_serial(self : RawPayload, rel : Int, hend : Int) -> Result[(UInt64, Int, Int), StorageError] {
+  if rel < 0 || hend < 0 || hend > self.end - self.start || rel >= hend { return Err(Corrupt) }
+  let b0 = self.bytes[self.start + rel].to_int()
+  let (s, next) = if b0 < 128 {
+    (b0.to_int64().to_uint64(), rel + 1)
+  } else {
+    let (v, n) = read_varint_fast(self.bytes, self.start + rel, self.start + hend)?
+    (v, n - self.start)
+  }
+  let len = serial_body_length(s)?
+  if len > self.record_len.to_int64().to_uint64() { return Err(Corrupt) }
+  Ok((s, len.to_int(), next))
+}
+
+pub fn Pager::find_table_payload_raw[T, E](
+  self : Pager,
+  root : UInt,
+  rowid : Int64,
+  needed_cols : Array[Bool],
+  map_err : (StorageError) -> E,
+  on_row : (RawPayload) -> Result[T, E],
+) -> Result[Option[T], E] {
+  if self.page_count == 0U && root == 1U { return Ok(None) }
+  if root > self.page_count || !valid_page_number(self.header.page_size, root) { return Err(map_err(Corrupt)) }
+  let usable = self.header.usable
+  if usable < 480 || usable > 65536 { return Err(map_err(Corrupt)) }
+  let seen : Array[UInt] = Array::with_capacity(8)
+  let mut number = root
+  while true {
+    for prev in seen { if prev == number { return Err(map_err(Corrupt)) } }
+    let page = match read_node(self, number, true, seen.length() == 0) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
+    seen.push(number)
+    let mut lo = 0
+    let mut hi = page.count
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      let key = match rowid_at(page, mid, usable) { Ok(k) => k; Err(e) => return Err(map_err(e)) }
+      if key < rowid { lo = mid + 1 } else { hi = mid }
+    }
+    if page.kind.interior() {
+      number = match child_at(page, lo, usable) { Ok(c) => c; Err(e) => return Err(map_err(e)) }
+      continue
+    }
+    if lo >= page.count { return Ok(None) }
+    let at = match cell_start(page, lo, usable) { Ok(a) => a; Err(e) => return Err(map_err(e)) }
+    let (length, rpos) = match read_varint_fast(page.bytes, at, usable) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
+    let (key, next) = match read_varint_fast(page.bytes, rpos, usable) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
+    if key.to_int64() != rowid { return Ok(None) }
+    let maximum = usable - 35
+    if length <= maximum.to_int64().to_uint64() {
+      let total = length.to_int()
+      if next < 0 || next > usable - total { return Err(map_err(Corrupt)) }
+      return Ok(Some(on_row(RawPayload::{ bytes: page.bytes, start: next, end: next + total, record_len: total })?))
+    }
+    let (size, local) = match cell_payload_layout(self, page, next, length) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
+    let first_page = be32(page.bytes, next + local)
+    match check_overflow_link(self, page.number, first_page) { Ok(_) => (); Err(e) => return Err(map_err(e)) }
+    let (hsize, ftype) = match read_varint_fast(page.bytes, next, next + local) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
+    if hsize < (ftype - next).to_int64().to_uint64() || hsize > length { return Err(map_err(Corrupt)) }
+    let hlen = hsize.to_int()
+    if hlen <= local {
+      let prefix_len = match projected_payload_length(page.bytes, next, ftype, hlen, size, needed_cols) {
+        Ok(l) => l; Err(e) => return Err(map_err(e))
+      }
+      if prefix_len <= local {
+        return Ok(Some(on_row(RawPayload::{ bytes: page.bytes, start: next, end: next + local, record_len: size })?))
+      }
+      let ov = OverflowPayload::new(self, page, next, local, size, first_page)
+      let prefix = match ov.read_prefix(prefix_len) { Ok(b) => b; Err(e) => return Err(map_err(e)) }
+      return Ok(Some(on_row(RawPayload::{ bytes: prefix, start: 0, end: prefix_len, record_len: size })?))
+    }
+    let ov = OverflowPayload::new(self, page, next, local, size, first_page)
+    let header = match ov.read_prefix(hlen) { Ok(b) => b; Err(e) => return Err(map_err(e)) }
+    let prefix_len = match projected_payload_length(header, 0, ftype - next, hlen, size, needed_cols) {
+      Ok(l) => l; Err(e) => return Err(map_err(e))
+    }
+    let prefix = match ov.read_prefix(prefix_len) { Ok(b) => b; Err(e) => return Err(map_err(e)) }
+    return Ok(Some(on_row(RawPayload::{ bytes: prefix, start: 0, end: prefix_len, record_len: size })?))
+  }
+  Ok(None)
+}
+
+fn eval_encoded_index_bounds(
+  data : Bytes,
+  start : Int,
+  end : Int,
+  encoding : Option[sqlite_verify_core::TextEnc],
+  prefix : Array[SqlValue],
+  pterms : Array[IndexTerm],
+  has_range : Bool,
+  lo : Option[(SqlValue, Bool)],
+  hi : Option[(SqlValue, Bool)],
+  rterm : IndexTerm,
+) -> Result[Int, StorageError] {
+  let plen = prefix.length()
+  if plen == 0 && !has_range { return Ok(1) }
+  if start < 0 || start >= end || end > data.length() { return Err(Corrupt) }
+  let (hsize, ftype) = read_varint_fast(data, start, end)?
+  if hsize < (ftype - start).to_int64().to_uint64() || hsize > (end - start).to_int64().to_uint64() { return Err(Corrupt) }
+  let hend = start + hsize.to_int()
+  let mut off = ftype
+  let mut body = hend
+  for col in 0..<plen {
+    if off >= hend { return Err(Corrupt) }
+    let (s, next) = read_varint_fast(data, off, hend)?
+    let len = serial_body_length(s)?
+    if len > (end - body).to_int64().to_uint64() { return Err(Corrupt) }
+    let w = len.to_int()
+    if compare_encoded_column(data, body, w, s, encoding, prefix[col], pterms[col].collation)? != 0 { return Ok(-1) }
+    off = next
+    body = body + w
+  }
+  if !has_range { return Ok(1) }
+  if off >= hend { return Err(Corrupt) }
+  let (s, _) = read_varint_fast(data, off, hend)?
+  let len = serial_body_length(s)?
+  if len > (end - body).to_int64().to_uint64() { return Err(Corrupt) }
+  let w = len.to_int()
+  if s == 0UL || (s == 7UL && Double::from_bits(record_int(data, body, 8)).is_nan()) { return Ok(0) }
+  if lo is Some((lv, incl)) {
+    let ord = compare_encoded_column(data, body, w, s, encoding, lv, rterm.collation)?
+    if if incl { ord < 0 } else { ord <= 0 } { return Ok(if rterm.descending { -1 } else { 0 }) }
+  }
+  if hi is Some((uv, incl)) {
+    let ord = compare_encoded_column(data, body, w, s, encoding, uv, rterm.collation)?
+    if if incl { ord > 0 } else { ord >= 0 } { return Ok(if !rterm.descending { -1 } else { 0 }) }
+  }
+  Ok(1)
+}
+
+fn eval_and_visit_index_slot[E](
+  pager : Pager,
+  page : BtreePage,
+  slot : Int,
+  prefix : Array[SqlValue],
+  pterms : Array[IndexTerm],
+  has_range : Bool,
+  lo : Option[(SqlValue, Bool)],
+  hi : Option[(SqlValue, Bool)],
+  rterm : IndexTerm,
+  map_err : (StorageError) -> E,
+  visit : (RawPayload) -> Result[Bool, E],
+) -> Result[Bool, E] {
+  let usable = pager.header.usable
+  if usable < 480 || usable > 65536 { return Err(map_err(Corrupt)) }
+  let at = match cell_start(page, slot, usable) { Ok(a) => a + (if page.kind.interior() { 4 } else { 0 }); Err(e) => return Err(map_err(e)) }
+  let (length, next) = match read_varint_fast(page.bytes, at, usable) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
+  let maximum = (usable - 12) * 64 / 255 - 23
+  if length <= maximum.to_int64().to_uint64() {
+    let total = length.to_int()
+    if next < 0 || next > usable - total { return Err(map_err(Corrupt)) }
+    let st = match eval_encoded_index_bounds(page.bytes, next, next + total, pager.header.encoding, prefix, pterms, has_range, lo, hi, rterm) {
+      Ok(s) => s; Err(e) => return Err(map_err(e))
+    }
+    return if st == -1 { Ok(false) } else if st == 1 { visit(RawPayload::{ bytes: page.bytes, start: next, end: next + total, record_len: total }) } else { Ok(true) }
+  }
+  let payload = match assemble_payload(pager, page, next, length) { Ok(b) => b; Err(e) => return Err(map_err(e)) }
+  let total = payload.length()
+  let st = match eval_encoded_index_bounds(payload, 0, total, pager.header.encoding, prefix, pterms, has_range, lo, hi, rterm) {
+    Ok(s) => s; Err(e) => return Err(map_err(e))
+  }
+  if st == -1 { Ok(false) } else if st == 1 { visit(RawPayload::{ bytes: payload, start: 0, end: total, record_len: total }) } else { Ok(true) }
+}
+
+fn retreat_index_parent(cursor : TreeCursor) -> Unit {
+  while cursor.path.length() > 0 {
+    let frame = cursor.path[cursor.path.length() - 1]
+    if frame.slot > 0 {
+      frame.slot = frame.slot - 1
+      return
+    }
+    let _ = cursor.path.pop()
+  }
+}
+
+pub fn IndexCursor::scan_range_raw[E](
+  self : IndexCursor,
+  seek_keys : Array[SqlValue],
+  seek_terms : Array[IndexTerm],
+  prefix : Array[SqlValue],
+  pterms : Array[IndexTerm],
+  has_range : Bool,
+  lo : Option[(SqlValue, Bool)],
+  hi : Option[(SqlValue, Bool)],
+  rterm : IndexTerm,
+  reverse : Bool,
+  seek_strict : Bool,
+  map_err : (StorageError) -> E,
+  visit : (RawPayload) -> Result[Bool, E],
+) -> Result[Unit, E] {
+  let cursor = self.tree
+  let pager = cursor.pager
+  let usable = pager.header.usable
+  cursor.path.truncate(0)
+  if !root_exists(cursor) { return Ok(()) }
+  if seek_keys.length() == 0 {
+    match descend(cursor, cursor.root, reverse) { Ok(_) => (); Err(e) => return Err(map_err(e)) }
+  } else {
+    let mut number = cursor.root
+    while true {
+      let page = match push_node(cursor, number) { Ok(p) => p; Err(e) => return Err(map_err(e)) }
+      let mut low = 0
+      let mut high = page.count
+      while low < high {
+        let mid = low + (high - low) / 2
+        let cmp = match compare_index_slot(pager, page, mid, seek_keys, seek_terms, false) {
+          Ok(c) => c; Err(e) => return Err(map_err(e))
+        }
+        let go_right = if reverse { if seek_strict { cmp < 0 } else { cmp <= 0 } } else { cmp < 0 }
+        if go_right { low = mid + 1 } else { high = mid }
+      }
+      if !page.kind.interior() {
+        if reverse {
+          if low > 0 { set_slot(cursor, page, low - 1) } else { let _ = cursor.path.pop(); retreat_index_parent(cursor) }
+        } else {
+          set_slot(cursor, page, low)
+          if low >= page.count {
+            let _ = cursor.path.pop()
+            match advance_parent(cursor, false) { Ok(_) => (); Err(e) => return Err(map_err(e)) }
+          }
+        }
+        break
+      }
+      set_slot(cursor, page, low)
+      number = match child_at(page, low, usable) { Ok(c) => c; Err(e) => return Err(map_err(e)) }
+    }
+  }
+  while cursor.path.length() > 0 {
+    let frame = cursor.path[cursor.path.length() - 1]
+    let page = frame.page
+    if !page.kind.interior() {
+      if reverse {
+        while frame.slot >= 0 {
+          if !eval_and_visit_index_slot(pager, page, frame.slot, prefix, pterms, has_range, lo, hi, rterm, map_err, visit)? { return Ok(()) }
+          frame.slot = frame.slot - 1
+        }
+        let _ = cursor.path.pop()
+        retreat_index_parent(cursor)
+      } else {
+        while frame.slot < page.count {
+          if !eval_and_visit_index_slot(pager, page, frame.slot, prefix, pterms, has_range, lo, hi, rterm, map_err, visit)? { return Ok(()) }
+          frame.slot = frame.slot + 1
+        }
+        let _ = cursor.path.pop()
+        match advance_parent(cursor, false) { Ok(_) => (); Err(e) => return Err(map_err(e)) }
+      }
+    } else {
+      if !eval_and_visit_index_slot(pager, page, frame.slot, prefix, pterms, has_range, lo, hi, rterm, map_err, visit)? { return Ok(()) }
+      if reverse {
+        let child = match child_at(page, frame.slot, usable) { Ok(c) => c; Err(e) => return Err(map_err(e)) }
+        match descend(cursor, child, true) { Ok(_) => (); Err(e) => return Err(map_err(e)) }
+      } else {
+        frame.slot = frame.slot + 1
+        let child = match child_at(page, frame.slot, usable) { Ok(c) => c; Err(e) => return Err(map_err(e)) }
+        match descend(cursor, child, false) { Ok(_) => (); Err(e) => return Err(map_err(e)) }
+      }
+    }
+  }
+  Ok(())
+}
