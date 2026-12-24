@@ -7,7 +7,7 @@ return effects, and use a host-supplied monotonic clock.
 
 ## Cryptographic suite
 
-Seep 3 has one suite and no negotiation:
+Both sync versions use the same cryptographic suite:
 
 | Use | Primitive |
 |---|---|
@@ -26,78 +26,52 @@ measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95 for 32 B to
 
 ## Host contract
 
-- **Byte stream** — `read`, `write`, and `close` with `Ready(n)` for positive byte
-  progress, `WouldBlock` for temporary lack of readiness, and `Eof` for closure.
-  Preserve write order and keep partial writes until the transport is writable.
-  `SeepEffect::Write` emits opaque TLS byte-stream segments that may exceed
-  `65,536` bytes; message-oriented hosts (such as WebSocket transports) must split
-  each `Write` into independent binary messages of at most `<= 32 KiB` (recommended
-  `<= 16 KiB`), rather than RFC 6455 continuation fragments.
-- **Dial and listen** — supply a connected stream and unique stream ID. A direct
-  client starts with a TLS ClientHello. Candidate streams authenticate inside TLS
-  before the engine selects a winner. A peer presenting the local identity is
-  closed before `Authenticated` and reports `SeepError::SelfIdentity`. Relay
-  success only establishes a byte pipe.
-- **Clock** — call `step(event, now_ms)` on readiness or when the deadline expires.
-  An empty `next_deadline_ms()` lets the host wait indefinitely.
-- **Randomness** — supply fresh CSPRNG output for identity creation (a 32-byte
-  Ed25519 seed, a 32-byte ML-DSA-87 seed and a 64-byte ML-KEM seed), TLS handshakes,
-  invitations, roster signatures and per-recipient envelopes.
-- **Keys** — `SignedRoster::open_epoch` returns `EpochKeys`. A read-write member holds
-  `K_rw`; everyone derives `K_read` from it. Give the engine the opened keys and
-  replace them with `SeepEvent::RosterChanged`. Persist the ID from
-  `SeepEngine::keys_epoch_id` with the keys and restore it using `new_with_epoch`.
-  If the roster knows a newer epoch, the engine pulls roster records over a
-  control stream. After persisting the matching KeyShare and checkpoint, it
-  can synchronize data on the next connection. Seal writable cloud credentials
-  with `BlindKeys::seal_write_credential`, which uses `EpochKeys::rw_secret`.
-  `SignedRoster::confirms_epoch_keys` checks `K_read` for the specified current or
-  retained epoch. Current tenure and write authority require separate checks.
-- **Blob and object storage** — supply the verified manifest, durable chunk bits,
-  and reads requested by the engine. Carry out `BlindEffect` operations through
-  the four-method `BlindStore` interface.
-- **Local durability** — incremental state updates (`Local`, `Blind`, `Range`, `Delta`,
-  `DeltaPart`) emit `PersistDelta(token, batch)` for the host to apply in
-  arrival order via `apply_batch_checked` and make durable, while full catalog
-  reconciliation emits `PersistState(token, store)`. `LocalDelta` is accepted only
-  from an active read-write member holding `K_rw`. Use `SeepEvent::BlindDelta`
-  only for offline batches already authenticated and decrypted via
-  `BlindReplica::pull` (accepted for every active member without requiring local
-  blob chunks to be registered first). Hosts must handle `PersistDelta`,
-  `PersistState`, `PersistChunk`, `PersistPartial` and `PersistRoster` and
-  acknowledge the matching token with `DurableAck` only after the update is
-  durable, otherwise the single durability fence never advances. At most one
-  write is outstanding; until the positive ACK, the engine keeps the preceding
-  state and chunk bits in its offers. For `PersistRoster` alone, use
-  `RejectStaleRoster(token)` when the host discards an obsolete candidate before
-  writing it. This clears the fence and lets queued persistence advance without
-  changing the installed roster, keys or streams. Report storage failures with
-  `DurableAck(token, false)`.
+- **Transport** — supply a connected byte stream with a unique ID. Return `Ready(n)` for positive progress,
+  `WouldBlock` for temporary backpressure, and `Eof` at closure. Preserve write order and retain partial writes.
+  `Write` emits opaque TLS bytes and can exceed 65,536 bytes. WebSocket hosts split writes into standalone binary
+  messages of at most 32 KiB (16 KiB recommended). A direct client starts with ClientHello. The engine selects a
+  stream after authentication and rejects its own identity with `SelfIdentity` before emitting `Authenticated`.
+  A relay establishes only the byte pipe.
+- **Clock and entropy** — call `step(event, now_ms)` on readiness and deadlines. `next_deadline_ms() == None`
+  allows an indefinite wait. Supply fresh CSPRNG output for identities (32-byte Ed25519, 32-byte ML-DSA-87 and
+  64-byte ML-KEM seeds), handshakes, invitations, roster signatures and recipient envelopes.
+- **Keys** — open `EpochKeys` with `SignedRoster::open_epoch` and update them with `RosterChanged`.
+  Writers hold `K_rw` and derive `K_read`. Persist `keys_epoch_id` with the keys for `new_with_epoch`.
+  A newer roster epoch syncs over the control stream. Persist its KeyShare and checkpoint before connecting for data.
+  Seal writable cloud credentials with `BlindKeys::seal_write_credential` using `EpochKeys::rw_secret`.
+  `confirms_epoch_keys` checks `K_read` for a current or retained epoch. Check current tenure and write authority separately.
+- **Blob storage** — answer `LoadBlob(digest)` with `RegisterBlob(manifest, bits, originated)` for a verified local
+  manifest and durable bitmap, or `BlobUnavailable(digest)` to allow a network fetch. Save the verified manifest
+  from `blob_manifest(digest)` and its durable bitmap to resume after restart. `ForgetBlob(digest)` evicts a seed
+  registration and allows later reload from storage. Answer `ReadChunk` with `ChunkRead`, using an empty payload on
+  read failure. In 3.1 a failed read clears stale availability and returns missing on the same stream.
+  Execute `BlindEffect` operations through `BlindStore`.
+- **Durability** — apply `PersistDelta` via `apply_batch_checked` in arrival order. Full reconciliation uses
+  `PersistState`. Only active writers with `K_rw` may submit `LocalDelta`. Active members can submit
+  `BlindDelta` for batches already authenticated and decrypted by `BlindReplica::pull`.
+  The state fence serializes state and roster writes. Verified 3.1 chunks can emit concurrent `PersistChunk`
+  effects independently. Legacy pieces may emit `PersistPartial`. Hosts can fsync a batch of chunks then send
+  its individual `DurableAck` tokens. State and chunk availability change only after positive acknowledgement.
+  Report storage failure with `DurableAck(token, false)`. For an obsolete `PersistRoster` candidate discarded
+  before writing, `RejectStaleRoster(token)` clears the fence without changing the installed roster, keys or streams.
 
-For idle decisions, `has_pending_work()` reports queued or active protocol and
-durability work, including chunks a connected peer still needs. Use
-`has_missing_chunks()` to check for locally missing registered chunks or a
-scheduled swarm retry and decide when to reconnect independently.
-`is_control_synchronized(stream)` checks that the peer's roster tip recorded at
-binding matches the local tip and there is no outstanding roster pull. A removed
-member can keep a different tip after receiving only its permitted history.
-`is_stream_quiescent(stream)` checks that the stream is synchronized and its known
-protocol work and local durability have drained. A quiescent stream can still
-have a peer with missing blobs while blob offers are in flight, so the host also
-checks `has_missing_chunks()`, its transport write queue, and its reconnect
-policy before closing the stream.
+`has_pending_work()` includes the one-second busy window after a 3.1 seed serves a manifest or chunk.
+`has_missing_chunks()` covers local missing chunks and swarm retries. `is_control_synchronized(stream)` compares
+roster tips and checks for an outstanding pull. A removed member may see only its permitted history.
+`is_stream_quiescent(stream)` checks synchronization, pending protocol work and local durability. Before closing
+a quiet stream, also check local missing chunks, the transport write queue and reconnect policy.
 
-Initial and later connections use full mutual Ed25519 raw-public-key TLS 1.3
-with `X25519MLKEM768`; there is no session resumption or external PSK (a full
-handshake is a few kilobytes).
+Sync defaults to ALPN `["seep/3.1", "seep/3"]`. `set_alpn` selects the versions and preference order for new
+streams. Pairing uses `seep/3`. All connections use mutual Ed25519 raw-public-key TLS 1.3 and
+`X25519MLKEM768` without session resumption or an external PSK.
 
 ## Wire contracts
 
 - **Application domain.** `BLAKE3-derive_key("seep/3 app domain", "seep/3" ||
   UTF-8 application ID || big-endian major version)`. Every label, group id,
   fingerprint and key of v3 is new: v1 and v2 identities, groups, rosters and
-  invitations are not accepted. Peers negotiate ALPN `seep/3` (SNI `seep.local`)
-  and nothing else. `ctrl_disc_key(group)` is a group-fixed control discovery key
+  invitations are not accepted. Both sync versions use the same identity domain
+  and SNI `seep.local`. `ctrl_disc_key(group)` is a group-fixed control discovery key
   and `ctrl_slot(group, peer_fp)` gives every (historical) member its own control
   relay slot; neither depends on the epoch.
 - **Identity.** `DeviceCard` is `ed25519 (32) || ml-dsa-87 (2,592) || ml-kem-768
@@ -231,13 +205,13 @@ handshake is a few kilobytes).
   A control stream for a removed member carries only the history through its
   removal. A control stream for a current member waiting for keys carries
   its roster diff, including any signed KeyShare.
-- **Blobs.** Values through 16 KiB can be inline. Blob manifests use BLAKE3 and
-  256 KiB logical chunks, including the empty manifest. Stream pieces can
-  resume within a chunk. Peers offer a chunk only after verification and durable
-  acknowledgement. An origin stripes first copies over eligible peers of either
-  role. An idle origin makes missing chunks available directly when peers cannot
-  complete the transfer over their other routes. Each peer has a six-chunk receive window and each receiver budgets
-  16 MiB of chunk payload across peers.
+- **Blobs.** Inline values are at most 16 KiB. Manifests use BLAKE3 and 256 KiB logical chunks.
+  In 3.0 an origin stripes first copies across eligible peers. Pieces can resume within a chunk, with a six-chunk
+  window. In 3.1 Offers omit blob entries. `ManifestQuery` (Want 8) requests availability and optional hashes.
+  `ManifestPage` (Data 9) is at most 256 KiB including its header. The ordered hashes must match the BlobRef
+  before the engine uses the manifest. Pulls are capped at 1,048,576 chunks (256 GiB). Continuation frames carry
+  whole chunks. `set_swarm_limits` configures a 32–64 chunk 3.1 window (default 32) and 16–32 MiB shared payload
+  credit (default 16 MiB). Both roles can seed.
 - **Rendezvous.** TCP starts with
   `"SEEP" | 01 | l/d | flags | 00 | slot[32] | [mac[16]]`. WebSocket uses
   `/v1/meet/<64hex>?r=l|d[&m=<32hex>]` on an endpoint such as
