@@ -1,0 +1,307 @@
+import "dstate_sync"
+
+#derive(Eq)
+pub enum Kind { File; Dir; Symlink }
+
+pub struct FileMeta {
+  pub kind : Kind
+  pub size : Int64
+  pub mtime_ns : Int64
+  pub executable : Bool
+  pub symlink_target : Option[String]
+  pub blob_ref : Option[dstate_sync::BlobRef]
+}
+
+pub struct Version {
+  pub birth : dstate_sync::RecordClock
+  pub meta : FileMeta
+}
+
+pub struct Conflict {
+  pub rel_path : String
+  pub version : Version
+}
+
+pub struct Projection {
+  pub complete : Bool
+  pub winner : Option[Version]
+  pub conflicts : Array[Conflict]
+}
+
+pub fn valid_rel_path(path : String) -> Bool {
+  for segment in path.split("/") {
+    if segment == "" || segment == "." || segment == ".." { return false }
+    for i in 0..<segment.length() {
+      let c = segment.code_unit_at(i)
+      if c == 0 || c == 92 || c == 58 { return false }
+    }
+  }
+  true
+}
+
+fn clock_at(birth : dstate_sync::RecordClock, offset : Int64) -> dstate_sync::RecordClock {
+  dstate_sync::RecordClock::new(birth.origin, birth.hlc_ms, birth.dev_seq + offset, birth.actor_id)
+}
+
+fn payload(meta : FileMeta) -> Result[dstate_sync::CellValue, String] {
+  if meta.size < 0L { return Err("negative file size") }
+  match (meta.kind, meta.blob_ref, meta.symlink_target) {
+    (File, Some(ref), None) if ref.total_bytes == meta.size && ref.canonical_bytes().is_ok() =>
+    Ok(dstate_sync::CellValue::BlobRef(ref))
+    (Dir, None, None) => Ok(dstate_sync::CellValue::Null)
+    (Symlink, None, Some(target)) => {
+      if target == "" || target.contains("\u{0000}") { return Err("invalid symlink target") }
+      Ok(dstate_sync::CellValue::Str(target))
+    }
+    _ => Err("invalid metadata for file kind")
+  }
+}
+
+fn data_path(path : String) -> Bool {
+  valid_rel_path(path) && !control_path(path)
+}
+
+fn retire(batch : dstate_sync::DeltaBatch, birth : dstate_sync::Dot) -> Unit {
+  let _ = batch.ctx.insert_dot(birth.actor_id, birth.seq)
+}
+
+fn retire_content(batch : dstate_sync::DeltaBatch, active : Array[Version], selected : Version) -> Unit {
+  for version in active {
+    if same_content(version.meta, selected.meta) { retire(batch, version.birth.dot()) }
+  }
+}
+
+fn retire_observed(batch : dstate_sync::DeltaBatch, store : dstate_sync::SyncStore, path : String, birth : dstate_sync::Dot) -> Unit {
+  let snapshot = dstate_sync::extract_entities(store, [path])
+  let active = versions(snapshot.cells)
+  for version in active {
+    if version.birth.dot() == birth {
+      retire_content(batch, active, version)
+      return
+    }
+  }
+  // An incomplete birth has no established content group.
+  for entity in snapshot.entities {
+    let (_, lifecycle) = entity
+    if lifecycle.birth_ver.dot() == birth {
+      retire(batch, birth)
+      return
+    }
+  }
+}
+
+pub fn put(store : dstate_sync::SyncStore, rel_path : String, base : Option[dstate_sync::Dot], meta : FileMeta, birth : dstate_sync::RecordClock) -> Result[dstate_sync::DeltaBatch, String] {
+  if !data_path(rel_path) { return Err("invalid data path") }
+  if birth.dev_seq <= 0L || birth.dev_seq > 9223372036854775803L || birth.actor_id.length() == 0 {
+    return Err("invalid birth clock")
+  }
+  let ctx = store.causal_context()
+  for offset in 0..<5 {
+    if ctx.contains(birth.actor_id, birth.dev_seq + offset.to_int64()) { return Err("version clock already used") }
+  }
+  let value = payload(meta)?
+  let batch = dstate_sync::DeltaBatch::{
+    entities: [(rel_path, dstate_sync::EntityLifecycle::live(birth))],
+    cells: [
+      dstate_sync::Cell::new(rel_path, "content", birth, clock_at(birth, 1L), value),
+      dstate_sync::Cell::new(rel_path, "size", birth, clock_at(birth, 2L), dstate_sync::CellValue::Int64(meta.size)),
+      dstate_sync::Cell::new(rel_path, "mtime_ns", birth, clock_at(birth, 3L), dstate_sync::CellValue::Int64(meta.mtime_ns)),
+      dstate_sync::Cell::new(rel_path, "executable", birth, clock_at(birth, 4L), dstate_sync::CellValue::Bool(meta.executable)),
+    ],
+    ctx: dstate_sync::DotContext::new(),
+  }
+  if base is Some(dot) { retire_observed(batch, store, rel_path, dot) }
+  Ok(batch)
+}
+
+pub fn delete(store : dstate_sync::SyncStore, rel_path : String, birth : dstate_sync::Dot) -> Result[dstate_sync::DeltaBatch, String] {
+  if !data_path(rel_path) { return Err("invalid data path") }
+  let batch = dstate_sync::DeltaBatch::empty()
+  retire_observed(batch, store, rel_path, birth)
+  Ok(batch)
+}
+
+pub fn rename(store : dstate_sync::SyncStore, source : String, base : dstate_sync::Dot, dest : String, birth : dstate_sync::RecordClock, dest_base~ : Option[dstate_sync::Dot] = None) -> Result[dstate_sync::DeltaBatch, String] {
+  if !data_path(source) || source == dest { return Err("invalid rename source") }
+  let active = versions(store.all_cells(source))
+  for version in active {
+    if version.birth.dot() == base {
+      let batch = put(store, dest, dest_base, version.meta, birth)?
+      retire_content(batch, active, version)
+      return Ok(batch)
+    }
+  }
+  Err("source version is no longer available")
+}
+
+pub fn keep_conflict(store : dstate_sync::SyncStore, rel_path : String, main : dstate_sync::Dot, chosen : dstate_sync::Dot, birth : dstate_sync::RecordClock) -> Result[dstate_sync::DeltaBatch, String] {
+  if !data_path(rel_path) || main == chosen { return Err("invalid conflict selection") }
+  let snapshot = dstate_sync::extract_entities(store, [rel_path])
+  let active = versions(snapshot.cells)
+  if active.length() == 0 || active.length() != snapshot.entities.length() ||
+  active[0].birth.dot() != main || compare_birth(birth, active[0].birth) <= 0 {
+    return Err("main version changed or promotion clock is stale")
+  }
+  for version in active {
+    if version.birth.dot() == chosen {
+      let batch = put(store, rel_path, None, version.meta, birth)?
+      retire_content(batch, active, active[0])
+      retire_content(batch, active, version)
+      return Ok(batch)
+    }
+  }
+  Err("selected version is no longer available")
+}
+
+struct VersionFields {
+  birth : dstate_sync::RecordClock
+  mut content : Option[dstate_sync::CellValue]
+  mut size : Option[Int64]
+  mut mtime_ns : Option[Int64]
+  mut executable : Option[Bool]
+}
+
+fn read_version(fields : VersionFields) -> Option[Version] {
+  guard fields.content is Some(content) && fields.size is Some(size) &&
+  fields.mtime_ns is Some(mtime_ns) && fields.executable is Some(executable) else { return None }
+  let (kind, blob_ref, symlink_target) = match content {
+    BlobRef(ref) => (Kind::File, Some(ref), None)
+    Str(target) => (Kind::Symlink, None, Some(target))
+    Null => (Kind::Dir, None, None)
+    _ => return None
+  }
+  let meta = FileMeta::{ kind, size, mtime_ns, executable, symlink_target, blob_ref }
+  if !payload(meta).is_ok() { return None }
+  Some(Version::{ birth: fields.birth, meta })
+}
+
+fn actor_hex(actor : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let out = StringBuilder::new()
+  for i in 0..<actor.length() {
+    let b = actor[i].to_int()
+    out.write_string(digits.slice(b >> 4, (b >> 4) + 1))
+    out.write_string(digits.slice(b & 15, (b & 15) + 1))
+  }
+  out.to_string()
+}
+
+fn dot_name(birth : dstate_sync::RecordClock) -> String {
+  actor_hex(birth.actor_id) + "-" + birth.dev_seq.to_string()
+}
+
+fn compare_birth(a : dstate_sync::RecordClock, b : dstate_sync::RecordClock) -> Int {
+  let a_rank = dstate_sync::origin_rank(a.origin)
+  let b_rank = dstate_sync::origin_rank(b.origin)
+  if a_rank != b_rank { a_rank - b_rank }
+  else if a.hlc_ms < b.hlc_ms { -1 }
+  else if a.hlc_ms > b.hlc_ms { 1 }
+  else { dstate_sync::compare_dot(a.dot(), b.dot()) }
+}
+
+fn same_event(clock : dstate_sync::RecordClock, birth : dstate_sync::RecordClock, offset : Int64) -> Bool {
+  clock.origin == birth.origin && clock.hlc_ms == birth.hlc_ms &&
+  clock.dev_seq == birth.dev_seq + offset && clock.actor_id == birth.actor_id
+}
+
+fn versions(cells : Array[dstate_sync::Cell]) -> Array[Version] {
+  let groups : Map[String, VersionFields] = Map::new()
+  for cell in cells {
+    let birth = cell.birth_ver
+    if birth.dev_seq <= 0L || birth.dev_seq > 9223372036854775803L { continue }
+    let key = dot_name(birth)
+    let fields = match groups.get(key) {
+      Some(v) => v
+      None => {
+        let v = VersionFields::{ birth, content: None, size: None, mtime_ns: None, executable: None }
+        groups.set(key, v)
+        v
+      }
+    }
+    match (cell.field_key, cell.value) {
+      ("content", value) if same_event(cell.clock, birth, 1L) => fields.content = Some(value)
+      ("size", Int64(value)) if same_event(cell.clock, birth, 2L) => fields.size = Some(value)
+      ("mtime_ns", Int64(value)) if same_event(cell.clock, birth, 3L) => fields.mtime_ns = Some(value)
+      ("executable", Bool(value)) if same_event(cell.clock, birth, 4L) => fields.executable = Some(value)
+      _ => ()
+    }
+  }
+  let ordered : Array[Version] = []
+  for key in groups.keys() {
+    if groups.get(key) is Some(group) && read_version(group) is Some(version) {
+      ordered.push(version)
+      let mut i = ordered.length() - 1
+      while i > 0 && compare_birth(version.birth, ordered[i - 1].birth) > 0 {
+        ordered[i] = ordered[i - 1]
+        i = i - 1
+      }
+      ordered[i] = version
+    }
+  }
+  ordered
+}
+
+fn same_content(a : FileMeta, b : FileMeta) -> Bool {
+  a.kind == b.kind && a.blob_ref == b.blob_ref && a.symlink_target == b.symlink_target
+}
+
+fn reserve_path(paths : Map[String, Bool], path : String) -> Unit {
+  paths.set(path, true)
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 47 { paths.set(path.slice(0, i), true) }
+  }
+}
+
+fn conflict_name(store : dstate_sync::SyncStore, path : String, birth : dstate_sync::RecordClock, used : Map[String, Bool]) -> String {
+  let mut basename_start = 0
+  let mut extension = path.length()
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 47 {
+      basename_start = i + 1
+      extension = path.length()
+    } else if c == 46 && i > basename_start {
+      extension = i
+    }
+  }
+  let stem = path.slice(0, extension) + ".sync-conflict-" + birth.hlc_ms.to_string() + "-" + dot_name(birth)
+  let ext = path.slice(extension, path.length())
+  let mut candidate = stem + ext
+  let mut attempt = 1L
+  while used.get(candidate).is_some() || store.is_live(candidate) {
+    candidate = stem + "-" + attempt.to_string() + ext
+    attempt = attempt + 1L
+  }
+  used.set(candidate, true)
+  candidate
+}
+
+///| Project complete versions. Conflict entries are read-only views identified by their birth.
+///| Occupied paths include ordinary local entries, including ignored files.
+pub fn project(store : dstate_sync::SyncStore, rel_path : String, occupied : Array[String]) -> Projection {
+  let conflicts : Array[Conflict] = []
+  if !data_path(rel_path) { return Projection::{ complete: false, winner: None, conflicts } }
+  let snapshot = dstate_sync::extract_entities(store, [rel_path])
+  let ordered = versions(snapshot.cells)
+  if ordered.length() != snapshot.entities.length() {
+    return Projection::{ complete: false, winner: None, conflicts }
+  }
+  if ordered.length() == 0 { return Projection::{ complete: true, winner: None, conflicts } }
+  let winner = ordered[0]
+  if ordered.length() == 1 { return Projection::{ complete: true, winner: Some(winner), conflicts } }
+  let used : Map[String, Bool] = Map::new()
+  for path in occupied { reserve_path(used, path) }
+  let shown : Array[FileMeta] = [winner.meta]
+  for i in 1..<ordered.length() {
+    let version = ordered[i]
+    let mut duplicate = false
+    for prior in shown {
+      if same_content(prior, version.meta) { duplicate = true; break }
+    }
+    if !duplicate {
+      conflicts.push(Conflict::{ rel_path: conflict_name(store, rel_path, version.birth, used), version })
+      shown.push(version.meta)
+    }
+  }
+  Projection::{ complete: true, winner: Some(winner), conflicts }
+}

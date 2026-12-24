@@ -1,0 +1,259 @@
+import "dstate_sync"
+
+fn clock(actor : String, tick : Int64, seq : Int64) -> dstate_sync::RecordClock {
+  dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, tick, seq, actor.to_bytes())
+}
+
+fn file(content : String, tick : Int64) -> FileMeta {
+  guard dstate_sync::BlobManifest::from_bytes(content.to_bytes(), 4) is Ok(manifest) else { panic("manifest") }
+  guard manifest.blob_ref() is Ok(reference) else { panic("reference") }
+  FileMeta::{ kind: File, size: content.to_bytes().length().to_int64(), mtime_ns: tick, executable: false, symlink_target: None, blob_ref: Some(reference) }
+}
+
+fn apply(store : dstate_sync::SyncStore, result : Result[dstate_sync::DeltaBatch, String]) -> Unit {
+  guard result is Ok(batch) else { panic("invalid local operation") }
+  guard store.apply_batch_checked(batch) is Ok(_) else { panic("invalid delta") }
+}
+
+fn seed() -> dstate_sync::SyncStore {
+  let store = dstate_sync::SyncStore::new()
+  apply(store, put(store, "work.txt", None, file("base", 1L), clock("a", 1L, 1L)))
+  store
+}
+
+fn winner(p : Projection) -> Version {
+  guard p.winner is Some(v) else { panic("missing winner") }
+  v
+}
+
+test "three offline replicas converge across all delivery orders" {
+  let mut random = 17L
+  for _ in 0..<96 {
+    random = (random * 48271L) % 2147483647L
+    let start = seed()
+    let a = start.clone()
+    let b = start.clone()
+    let c = start.clone()
+    let base = clock("a", 1L, 1L).dot()
+    let tick_b = random % 8L + 2L
+    let tick_c = (random / 8L) % 8L + 2L
+    let edit_b = clock("b", tick_b, 1L)
+    let edit_c = clock("c", tick_c, 1L)
+    let (main, copy) = if tick_b > tick_c { (edit_b, edit_c) } else { (edit_c, edit_b) }
+    let same = (random / 64L) % 4L == 0L
+    apply(a, delete(a, "work.txt", base))
+    apply(b, put(b, "work.txt", Some(base), file("edit b", tick_b), edit_b))
+    apply(c, put(c, "work.txt", Some(base), file(if same { "edit b" } else { "edit c" }, tick_c), edit_c))
+    let peers = [a, b, c]
+    let orders = [(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)]
+    let mut expected = ""
+    for order in orders {
+      let (i, j, k) = order
+      let merged = peers[i].clone()
+      let _ = merged.merge(peers[j])
+      let _ = merged.merge(peers[k])
+      let _ = merged.merge(peers[j])
+      let p = project(merged, "work.txt", [])
+      if !p.complete || winner(p).birth.dot() != main.dot() || merged.all_cells("work.txt").length() != 8 {
+        panic("lost concurrent edit")
+      }
+      if same {
+        if p.conflicts.length() != 0 || merged.live_blob_digests().length() != 1 { panic("false conflict") }
+        continue
+      }
+      if p.conflicts.length() != 1 { panic("missing conflict") }
+      let conflict = p.conflicts[0]
+      if conflict.version.birth.dot() != copy.dot() { panic("wrong conflict birth") }
+      if expected != "" && expected != conflict.rel_path { panic("unstable name") }
+      expected = conflict.rel_path
+      if project(merged, "work.txt", [expected]).conflicts[0].rel_path == expected { panic("overwrites local file") }
+      if merged.live_blob_digests().length() != 2 { panic("content not visible to blob transport") }
+    }
+  }
+}
+
+test "recreate after deletion and deduplicate equal content" {
+  let a = seed()
+  let b = a.clone()
+  let old = clock("a", 1L, 1L).dot()
+  apply(a, delete(a, "work.txt", old))
+  apply(a, put(a, "work.txt", Some(old), file("same", 3L), clock("a", 3L, 6L)))
+  apply(b, put(b, "work.txt", Some(old), file("same", 2L), clock("b", 2L, 1L)))
+  let _ = a.merge(b)
+  let p = project(a, "work.txt", [])
+  if p.conflicts.length() != 0 || winner(p).meta.mtime_ns != 3L || a.all_cells("work.txt").length() != 8 { panic("false conflict or lost birth") }
+}
+
+test "rename onto existing target, edit winner, and explicitly resolve conflicts" {
+  let a = seed()
+  apply(a, put(a, "target.txt", None, file("existing", 2L), clock("a", 2L, 6L)))
+  let from = clock("a", 1L, 1L).dot()
+  let moved = clock("a", 3L, 11L)
+  apply(a, rename(a, "work.txt", from, "target.txt", moved))
+  if project(a, "work.txt", []).winner.is_some() || !project(a, "work.txt", []).complete { panic("rename left source live") }
+  let edited = clock("a", 4L, 16L)
+  apply(a, put(a, "target.txt", Some(moved.dot()), file("edited", 4L), edited))
+  let p = project(a, "target.txt", [])
+  if p.conflicts.length() != 1 || winner(p).birth.dot() != edited.dot() { panic("edit swallowed conflict") }
+  let b = a.clone()
+  let chosen = p.conflicts[0].version
+  apply(a, keep_conflict(a, "target.txt", edited.dot(), chosen.birth.dot(), clock("b", 5L, 1L)))
+  let delta = dstate_sync::extract_delta_ctx(a, b.causal_context())
+  guard b.apply_batch_checked(delta) is Ok(_) else { panic("invalid resolution delta") }
+  let _ = a.merge(b)
+  let result = project(b, "target.txt", [])
+  if result.conflicts.length() != 0 || winner(result).meta.blob_ref != chosen.meta.blob_ref || a.canonical_projection() != b.canonical_projection() { panic("resolution did not converge") }
+}
+
+test "incomplete remote births suspend materialization until all fields arrive" {
+  let origin = seed()
+  let replica = origin.clone()
+  let birth = clock("b", 2L, 1L)
+  let base = clock("a", 1L, 1L).dot()
+  guard put(origin, "work.txt", Some(base), file("changed", 2L), birth) is Ok(full) else { panic("put") }
+  let partial = dstate_sync::DeltaBatch::{ entities: full.entities, cells: [full.cells[0]], ctx: full.ctx }
+  guard replica.apply_batch_checked(partial) is Ok(_) else { panic("partial") }
+  if project(replica, "work.txt", []).complete { panic("partial replacement looked like a deletion") }
+  guard replica.apply_batch_checked(full) is Ok(_) else { panic("full") }
+  let p = project(replica, "work.txt", [])
+  if !p.complete || winner(p).birth.dot() != birth.dot() { panic("completed replacement not visible") }
+}
+
+test "stale keep request, wrong-path deletion, and repeated operation preserve versions" {
+  let a = seed()
+  let first = clock("a", 1L, 1L).dot()
+  apply(a, delete(a, "unrelated", first))
+  let now = clock("a", 2L, 6L)
+  apply(a, put(a, "work.txt", None, file("other", 2L), now))
+  let p = project(a, "work.txt", [])
+  if p.conflicts.length() != 1 || p.conflicts[0].version.birth.dot() != first { panic("wrong-path removal retired a version") }
+  if keep_conflict(a, "work.txt", now.dot(), first, clock("b", 1L, 1L)).is_ok() ||
+  put(a, "work.txt", None, file("reused", 2L), now).is_ok() { panic("accepted stale promotion or reused clock") }
+  let captured = a.clone()
+  apply(a, delete(a, "work.txt", first))
+  let _ = a.merge(captured)
+  if project(a, "work.txt", []).conflicts.length() != 0 { panic("discarded conflict resurrected") }
+}
+
+fn add_equal_pair(store : dstate_sync::SyncStore, path : String, content : String, first : Int64, tick : Int64) -> Unit {
+  let left = store.clone()
+  let right = store.clone()
+  apply(left, put(left, path, None, file(content, tick), clock("b", tick, first)))
+  apply(right, put(right, path, None, file(content, tick + 1L), clock("c", tick + 1L, first)))
+  let _ = store.merge(left)
+  let _ = store.merge(right)
+}
+
+test "delete removes all observed equal births without retiring an unseen equal write" {
+  let store = dstate_sync::SyncStore::new()
+  add_equal_pair(store, "item", "same", 1L, 1L)
+  let offline = store.clone()
+  let base = winner(project(store, "item", [])).birth.dot()
+  apply(offline, put(offline, "item", None, file("same", 3L), clock("d", 3L, 1L)))
+  apply(store, delete(store, "item", base))
+  if project(store, "item", []).winner.is_some() { panic("equal version revived after delete") }
+  let _ = store.merge(offline)
+  if store.all_cells("item").length() != 4 || winner(project(store, "item", [])).birth.dot() != clock("d", 3L, 1L).dot() {
+    panic("deletion retired an unseen write or revived an observed birth")
+  }
+}
+
+test "editing a displayed version retires its whole group and keeps distinct conflicts" {
+  let store = seed()
+  add_equal_pair(store, "work.txt", "same", 1L, 2L)
+  let base = winner(project(store, "work.txt", [])).birth.dot()
+  apply(store, put(store, "work.txt", Some(base), file("edited", 4L), clock("a", 4L, 6L)))
+  let p = project(store, "work.txt", [])
+  if p.conflicts.length() != 1 || p.conflicts[0].version.birth.dot() != clock("a", 1L, 1L).dot() {
+    panic("old equal content reappeared or a different conflict was retired")
+  }
+}
+
+test "rename removes all observed equal source births" {
+  let store = dstate_sync::SyncStore::new()
+  add_equal_pair(store, "source", "same", 1L, 1L)
+  let from = winner(project(store, "source", [])).birth.dot()
+  apply(store, rename(store, "source", from, "dest", clock("a", 3L, 1L)))
+  if project(store, "source", []).winner.is_some() || project(store, "dest", []).winner.is_none() {
+    panic("rename copied an equal birth")
+  }
+}
+
+test "keeping a conflict retires equal births of both selected and main versions" {
+  let store = dstate_sync::SyncStore::new()
+  add_equal_pair(store, "item", "selected", 1L, 1L)
+  add_equal_pair(store, "item", "main", 6L, 3L)
+  let p = project(store, "item", [])
+  let selected = p.conflicts[0].version
+  let update = clock("a", 5L, 1L)
+  apply(store, keep_conflict(store, "item", winner(p).birth.dot(), selected.birth.dot(), update))
+  let resolved = project(store, "item", [])
+  if resolved.conflicts.length() != 0 || winner(resolved).meta.blob_ref != selected.meta.blob_ref ||
+  store.all_cells("item").length() != 4 { panic("resolution left hidden births live") }
+}
+
+test "ranked origin precedes the timestamp in conflict projection" {
+  let store = seed()
+  let bootstrap = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Bootstrap, 100L, 1L, "b".to_bytes())
+  apply(store, put(store, "work.txt", None, file("bootstrap", 100L), bootstrap))
+  if winner(project(store, "work.txt", [])).birth.dot() != clock("a", 1L, 1L).dot() { panic("bootstrap displaced network write") }
+}
+
+fn symlink(target : String) -> FileMeta {
+  FileMeta::{ kind: Symlink, size: target.to_bytes().length().to_int64(), mtime_ns: 10L, executable: false, symlink_target: Some(target), blob_ref: None }
+}
+
+test "symlink versions synchronize and conflict with files and directories" {
+  let store = dstate_sync::SyncStore::new()
+  let peer = store.clone()
+  let link = clock("c", 3L, 1L)
+  apply(store, put(store, ".env", None, file("data", 1L), clock("a", 1L, 1L)))
+  let dir = FileMeta::{ kind: Dir, size: 0L, mtime_ns: 2L, executable: false, symlink_target: None, blob_ref: None }
+  apply(store, put(store, ".env", None, dir, clock("b", 2L, 1L)))
+  apply(store, put(store, ".env", None, symlink("../target"), link))
+  if put(store, "empty", None, symlink(""), clock("c", 4L, 6L)).is_ok() ||
+  put(store, "nul", None, symlink("a\u{0000}b"), clock("c", 4L, 6L)).is_ok() { panic("accepted invalid symlink target") }
+  guard peer.apply_batch_checked(dstate_sync::extract_delta_ctx(store, peer.causal_context())) is Ok(_) else { panic("sync link") }
+  let p = project(peer, ".env", [])
+  let main = winner(p)
+  if main.meta.kind != Symlink || main.meta.symlink_target != Some("../target") ||
+  p.conflicts.length() != 2 || p.conflicts[0].version.meta.kind != Dir ||
+  p.conflicts[1].version.meta.kind != File || !p.conflicts[1].rel_path.starts_with(".env.sync-conflict-") {
+    panic("wrong heterogeneous conflict projection")
+  }
+  if !(plan_trash_move(".env", main.meta, Some(dir), 1L, 1L) is Ok(Some(TrashMove(_, _)))) { panic("no symlink archive") }
+  let reserved = p.conflicts[1].rel_path
+  apply(peer, put(peer, reserved, None, file("ordinary", 4L), clock("d", 4L, 1L)))
+  if project(peer, ".env", []).conflicts[1].rel_path == reserved { panic("ordinary replicated path overwritten") }
+}
+
+test "rename replaces the observed destination group and preserves an unseen destination write" {
+  let store = seed()
+  add_equal_pair(store, "target", "old target", 1L, 2L)
+  let offline = store.clone()
+  let source = winner(project(store, "work.txt", [])).birth.dot()
+  let target = winner(project(store, "target", [])).birth.dot()
+  let moved = clock("a", 5L, 6L)
+  apply(offline, put(offline, "target", None, file("concurrent", 4L), clock("d", 4L, 1L)))
+  apply(store, rename(store, "work.txt", source, "target", moved, dest_base=Some(target)))
+  let renamed = project(store, "target", [])
+  if renamed.conflicts.length() != 0 || winner(renamed).birth.dot() != moved.dot() {
+    panic("observed destination survived rename")
+  }
+  let _ = store.merge(offline)
+  let merged = project(store, "target", [])
+  if merged.conflicts.length() != 1 || merged.conflicts[0].version.birth.dot() != clock("d", 4L, 1L).dot() {
+    panic("rename swallowed the unseen destination write or revived the old group")
+  }
+}
+
+test "retiring an incomplete birth does not infer a content group" {
+  let store = seed()
+  let birth = clock("b", 2L, 1L)
+  guard put(store, "work.txt", None, file("base", 2L), birth) is Ok(full) else { panic("put") }
+  let partial = dstate_sync::DeltaBatch::{ entities: full.entities, cells: [full.cells[0]], ctx: full.ctx }
+  guard store.apply_batch_checked(partial) is Ok(_) else { panic("partial") }
+  apply(store, delete(store, "work.txt", birth.dot()))
+  let p = project(store, "work.txt", [])
+  if !p.complete || winner(p).birth.dot() != clock("a", 1L, 1L).dot() { panic("inferred equality from incomplete birth") }
+}
