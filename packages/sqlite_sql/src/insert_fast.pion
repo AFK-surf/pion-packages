@@ -1,0 +1,456 @@
+///| Precompiled fast-path helpers for `INSERT` execution (single-row prepared `VALUES`,
+///| multi-row `VALUES`, and `INSERT ... SELECT` / `WITH RECURSIVE ... INSERT`).
+
+pub enum InsertValExpr {
+  ValConst(Value)
+  ValPosParam(Int)
+  ValNamedParam(String)
+  ValGeneral(Expr)
+}
+
+pub enum InsertDefault {
+  DefNull
+  DefConst(Value)
+  DefExpr(Expr)
+}
+
+pub struct InsertFastPlan {
+  defaults : Array[InsertDefault]
+  not_null_cols : Array[Int]
+  bound_checks : BoundCheckPlan
+  checks_need_rowid : Bool
+  has_autoinc : Bool
+  can_direct_single_row : Bool
+  compiled_rows : Array[Array[InsertValExpr]]
+  needs_eval_ctx : Bool
+  has_complex_unique : Bool
+  empty_ret_rows : Array[Array[Value]]
+  empty_table_rowids : Array[(String, Bool, Option[Int64])]
+  empty_values : Array[Value]
+}
+
+fn compile_insert_val_expr(e : Expr) -> InsertValExpr {
+  match e {
+    NullLit => ValConst(Null)
+    IntLit(n) => ValConst(Integer(n))
+    RealLit(d) => ValConst(Real(d))
+    StringLit(s) => ValConst(Text(s))
+    BlobLit(b) => ValConst(Blob(b))
+    BoolLit(b) => ValConst(Integer(if b { 1L } else { 0L }))
+    Unary(Minus, IntLit(n)) if n != -9223372036854775808L => ValConst(Integer(0L - n))
+    Unary(Minus, RealLit(d)) => ValConst(Real(-d))
+    Param(Anonymous(idx)) | Param(Indexed(idx)) => ValPosParam(idx)
+    Param(Named(name)) => ValNamedParam(name)
+    _ => ValGeneral(e)
+  }
+}
+
+fn compile_insert_default(col : ColumnSchema) -> InsertDefault {
+  guard col.default_expr is Some(de) else { return DefNull }
+  match compile_insert_val_expr(de) {
+    ValConst(Null) => DefNull
+    ValConst(v) => DefConst(v)
+    _ => match de {
+      Column(None, name) if ascii_eq_ignore_case(name, "CURRENT_TIMESTAMP") => DefConst(Text("2026-01-01 00:00:00"))
+      Column(None, name) if ascii_eq_ignore_case(name, "CURRENT_DATE") => DefConst(Text("2026-01-01"))
+      Column(None, name) if ascii_eq_ignore_case(name, "CURRENT_TIME") => DefConst(Text("00:00:00"))
+      _ => DefExpr(de)
+    }
+  }
+}
+
+fn check_expr_needs_rowid(e : Expr) -> Bool {
+  match e {
+    Column(_, _) | Subquery(_) | Exists(_, _) | InSubquery(_, _, _) => true
+    Unary(_, a) | IsNull(a, _) | IsBool(a, _, _) | Cast(a, _) | Collate(a, _) => check_expr_needs_rowid(a)
+    Binary(_, a, b) | Like(a, b, None, _) | Glob(a, b, _) | Match(a, b, _) =>
+    check_expr_needs_rowid(a) || check_expr_needs_rowid(b)
+    Like(a, b, Some(c), _) | Between(a, b, c, _) =>
+    check_expr_needs_rowid(a) || check_expr_needs_rowid(b) || check_expr_needs_rowid(c)
+    InList(a, xs, _) => check_expr_needs_rowid(a) || expr_list_needs_rowid(xs)
+    Call(_, _, args, _) | RowValue(args) => expr_list_needs_rowid(args)
+    Case(base, whens, els) => {
+      if base is Some(b) && check_expr_needs_rowid(b) { return true }
+      for w in whens { if check_expr_needs_rowid(w.0) || check_expr_needs_rowid(w.1) { return true } }
+      match els { Some(x) => check_expr_needs_rowid(x); None => false }
+    }
+    _ => false
+  }
+}
+
+fn expr_list_needs_rowid(xs : Array[Expr]) -> Bool {
+  for x in xs { if check_expr_needs_rowid(x) { return true } }
+  false
+}
+
+fn compile_insert_fast_plan(
+  schema : TableSchema, supplied : Array[Bool], vrows_opt : Option[Array[Array[Expr]]],
+  has_triggers : Bool, has_returning : Bool, has_on_conflict : Bool, unique_probe : Option[UniqueProbePlan],
+) -> InsertFastPlan {
+  let defaults : Array[InsertDefault] = Array::with_capacity(schema.columns.length())
+  let not_null_cols : Array[Int] = []
+  let mut needs_eval_ctx = false
+  for i, col in schema.columns {
+    let def = compile_insert_default(col)
+    if def is DefExpr(_) && !supplied[i] && !col.is_rowid_alias { needs_eval_ctx = true }
+    defaults.push(def)
+    let mut is_wr_pk = false
+    if schema.without_rowid {
+      for p in schema.primary_key_columns { if ascii_eq_ignore_case(p, col.name) { is_wr_pk = true; break } }
+    }
+    if col.not_null || is_wr_pk { not_null_cols.push(i) }
+  }
+  let bound_checks = compile_bound_checks(schema)
+  let mut checks_need_rowid = false
+  if bound_checks.has_checks {
+    needs_eval_ctx = true
+    for item in bound_checks.col_checks { if check_expr_needs_rowid(item.1) { checks_need_rowid = true; break } }
+    if !checks_need_rowid {
+      for item in bound_checks.table_checks { if check_expr_needs_rowid(item.1) { checks_need_rowid = true; break } }
+    }
+  }
+  let compiled_rows : Array[Array[InsertValExpr]] = []
+  if vrows_opt is Some(vrows) {
+    for vr in vrows {
+      let crow : Array[InsertValExpr] = Array::with_capacity(vr.length())
+      for e in vr {
+        let ce = compile_insert_val_expr(e)
+        if ce is ValGeneral(_) { needs_eval_ctx = true }
+        crow.push(ce)
+      }
+      compiled_rows.push(crow)
+    }
+  }
+  let mut has_complex_unique = false
+  if unique_probe is Some(up) {
+    for eu in up.explicit_uniques {
+      if eu.simple_slots is None { has_complex_unique = true; needs_eval_ctx = true; break }
+    }
+  }
+  let has_autoinc = match schema.rowid_alias_col { Some(pk) => schema.columns[pk].autoincrement; None => false }
+  let can_direct_single_row =
+  !schema.without_rowid && !has_triggers && !has_returning && !has_on_conflict && compiled_rows.length() == 1
+  InsertFastPlan::{
+    defaults, not_null_cols, bound_checks, checks_need_rowid, has_autoinc,
+    can_direct_single_row, compiled_rows, needs_eval_ctx, has_complex_unique,
+    empty_ret_rows: [], empty_table_rowids: [], empty_values: [],
+  }
+}
+
+fn coerce_row_values_fast(schema : TableSchema, vals : Array[Value]) -> Result[Unit, SqlError] {
+  for vi, col in schema.columns {
+    let v = vals[vi]
+    if !v.is_null() {
+      vals[vi] = if schema.strict || col.is_rowid_alias { coerce_column_value(schema, col, v)? } else { apply_affinity(v, col.affinity) }
+    }
+  }
+  Ok(())
+}
+
+fn eval_insert_val_fast[C : ReadCatalog](
+  catalog : C, ve : InsertValExpr, params : QueryParams, ext : CatalogExtHooks, eval_ctx_opt : Option[EvalCtx],
+) -> Result[Value, SqlError] {
+  match ve {
+    ValConst(v) => Ok(v)
+    ValPosParam(idx) => Ok(params.get_positional(idx))
+    ValNamedParam(name) => Ok(params.get_named(name))
+    ValGeneral(e) => eval_expr_ctx(catalog, e, [], EvalRow::empty(), None, params, match eval_ctx_opt { Some(c) => c; None => EvalCtx::empty().with_ext(ext) })
+  }
+}
+
+fn fill_insert_row_defaults_fast[C : ReadCatalog](
+  catalog : C, schema : TableSchema, supplied : Array[Bool], fast : InsertFastPlan,
+  params : QueryParams, ext : CatalogExtHooks, eval_ctx_opt : Option[EvalCtx],
+) -> Result[Array[Value], SqlError] {
+  let vals : Array[Value] = Array::with_capacity(schema.columns.length())
+  for ci, col in schema.columns {
+    if supplied[ci] || col.is_rowid_alias {
+      vals.push(Null)
+    } else {
+      match fast.defaults[ci] {
+        DefNull => vals.push(Null)
+        DefConst(v) => vals.push(v)
+        DefExpr(_) => vals.push(eval_default_value(catalog, col, params, match eval_ctx_opt { Some(c) => c; None => EvalCtx::empty().with_ext(ext) })?)
+      }
+    }
+  }
+  Ok(vals)
+}
+
+fn validate_not_null_and_check_fast[C : ReadCatalog](
+  catalog : C, schema : TableSchema, fast : InsertFastPlan, values : Array[Value], rowid : Option[Int64],
+  stmt_or : Option[ConflictAction], params : QueryParams, ext : CatalogExtHooks, eval_ctx_opt : Option[EvalCtx],
+) -> Result[Option[(ConflictAction, SqlError)], SqlError] {
+  for i in fast.not_null_cols {
+    if values[i].is_null() {
+      let col = schema.columns[i]
+      match resolve_conflict_action(stmt_or, col.not_null_conflict) {
+        Replace => {
+          let dv = match fast.defaults[i] {
+            DefNull => Null
+            DefConst(v) => v
+            DefExpr(_) => eval_default_value(catalog, col, params, match eval_ctx_opt { Some(c) => c; None => EvalCtx::empty().with_ext(ext) })?
+          }
+          let coerced_dv = coerce_column_value(schema, col, dv)?
+          if !coerced_dv.is_null() { values[i] = coerced_dv } else {
+            return Ok(Some((Abort, Constraint("NOT NULL constraint failed: " + schema.name + "." + col.name))))
+          }
+        }
+        other => return Ok(Some((other, Constraint("NOT NULL constraint failed: " + schema.name + "." + col.name))))
+      }
+    }
+  }
+  if !fast.bound_checks.has_checks { return Ok(None) }
+  let ctx = match eval_ctx_opt { Some(c) => c; None => EvalCtx::empty().with_ext(ext) }
+  let rids = if fast.checks_need_rowid { [(schema.name, !schema.without_rowid, rowid)] } else { fast.empty_table_rowids }
+  let erow = EvalRow::{ values, table_rowids: rids }
+  let eff_act = match resolve_conflict_action(stmt_or, Abort) { Replace => Abort; a => a }
+  for item in fast.bound_checks.col_checks {
+    if eval_predicate(catalog, item.1, fast.bound_checks.bcols, erow, None, params, ctx, false)? {
+      return Ok(Some((eff_act, CheckConstraint(check_constraint_message(schema.sql, Some(item.0), 0)))))
+    }
+  }
+  for item in fast.bound_checks.table_checks {
+    if eval_predicate(catalog, item.1, fast.bound_checks.bcols, erow, None, params, ctx, false)? {
+      return Ok(Some((eff_act, CheckConstraint(check_constraint_message(schema.sql, None, item.0)))))
+    }
+  }
+  Ok(None)
+}
+
+fn push_conflict(
+  dst : Option[Array[UniqueConflict]], row : Row, cols : Array[String], action : ConflictAction,
+  message : String, index_name : Option[String], is_rowid_conflict : Bool, conflict_id : String,
+) -> Option[Array[UniqueConflict]] {
+  let arr = match dst { Some(a) => a; None => [] }
+  arr.push(UniqueConflict::{ conflicting_row: row, constraint_cols: cols, action, message, index_name, is_rowid_conflict, conflict_id })
+  Some(arr)
+}
+
+fn find_insert_unique_fast[C : ReadCatalog](
+  catalog : C, schema : TableSchema, candidate : Row, rowid_auto_allocated : Bool, stmt_or : Option[ConflictAction],
+  params : QueryParams, ext : CatalogExtHooks, eval_ctx_opt : Option[EvalCtx], plan : UniqueProbePlan,
+  has_complex_unique : Bool, stop_on_non_replace : Bool,
+) -> Result[(Bool, Option[Array[UniqueConflict]]), SqlError] {
+  if has_complex_unique {
+    let ctx = match eval_ctx_opt { Some(c) => c; None => EvalCtx::empty().with_ext(ext) }
+    let cs = find_unique_conflicts(catalog, schema, candidate, None, stmt_or, params, ctx, None, probe_plan=Some(plan))?
+    return Ok((false, if cs.length() > 0 { Some(cs) } else { None }))
+  }
+  let mut conflicts_opt : Option[Array[UniqueConflict]] = None
+  if !schema.without_rowid && !rowid_auto_allocated &&
+  candidate.rowid is Some(cand_rid) && catalog.get_row_by_rowid(schema.name, cand_rid)? is Some(row) {
+    let act = resolve_conflict_action(stmt_or, schema.pk_conflict)
+    if stop_on_non_replace && act is Ignore { return Ok((true, None)) }
+    let pk_cols = match schema.rowid_alias_col { Some(idx) => [schema.columns[idx].name]; None => ["rowid"] }
+    let msg = "UNIQUE constraint failed: " + schema.name + "." + pk_cols[0]
+    if stop_on_non_replace && !(act is Replace) {
+      return Ok((false, push_conflict(None, row, pk_cols, act, msg, None, true, "rowid")))
+    }
+    conflicts_opt = push_conflict(conflicts_opt, row, pk_cols, act, msg, None, true, "rowid")
+  }
+  for eu in plan.explicit_uniques {
+    guard eu.simple_slots is Some(slots) else { continue }
+    let vals : Array[Value] = Array::with_capacity(slots.length())
+    let mut has_null = false
+    let mut all_simple = true
+    for s in slots {
+      let v = candidate.values[s.col_idx]
+      if v.is_null() { has_null = true; break }
+      if !index_seek_preserves_value(v, s.affinity, s.collation) { all_simple = false; break }
+      vals.push(v)
+    }
+    if has_null { continue }
+    if !all_simple {
+      let ctx = match eval_ctx_opt { Some(c) => c; None => EvalCtx::empty().with_ext(ext) }
+      let cs = find_unique_conflicts(catalog, schema, candidate, None, stmt_or, params, ctx, None, probe_plan=Some(plan))?
+      return Ok((false, if cs.length() > 0 { Some(cs) } else { None }))
+    }
+    let mut matched : Option[Row] = None
+    catalog.seek_index(eu.ix.name, vals, fn(row) { matched = Some(row); Ok(false) })?
+    if matched is Some(row) {
+      let act = resolve_conflict_action(stmt_or, Abort)
+      if stop_on_non_replace && act is Ignore { return Ok((true, None)) }
+      let msg = "UNIQUE constraint failed: " + eu.detail
+      if stop_on_non_replace && !(act is Replace) {
+        return Ok((false, push_conflict(None, row, eu.col_names, act, msg, Some(eu.ix.name), false, eu.conflict_id)))
+      }
+      conflicts_opt = push_conflict(conflicts_opt, row, eu.col_names, act, msg, Some(eu.ix.name), false, eu.conflict_id)
+    }
+  }
+  for au in plan.auto_uniques {
+    let mut has_null = false
+    for s in au.slots { if candidate.values[s.col_idx].is_null() { has_null = true; break } }
+    if has_null { continue }
+    let mut matched : Option[Row] = None
+    let mut probed = false
+    if au.rowid_alias_slot is Some(k) {
+      probed = true
+      let id = match candidate.values[au.slots[k].col_idx] { Integer(v) => Some(v); Real(v) => double_to_exact_i64(v); _ => None }
+      if id is Some(rid) && catalog.get_row_by_rowid(schema.name, rid)? is Some(row) && row_matches_auto_slots(row, candidate.values, au.slots) {
+        matched = Some(row)
+      }
+    } else if au.best_index_name is Some(ix_name) {
+      let prefix : Array[Value] = Array::with_capacity(au.best_index_slot_order.length())
+      let mut all_ok = true
+      for si in au.best_index_slot_order {
+        let s = au.slots[si]
+        let v = candidate.values[s.col_idx]
+        if !index_seek_preserves_value(v, s.affinity, s.collation) { all_ok = false; break }
+        prefix.push(v)
+      }
+      if all_ok {
+        probed = true
+        catalog.seek_index(ix_name, prefix, fn(row) {
+          if row_matches_auto_slots(row, candidate.values, au.slots) { matched = Some(row); Ok(false) } else { Ok(true) }
+        })?
+      }
+    }
+    if !probed {
+      let terms : Array[EqualityTerm] = Array::with_capacity(au.slots.length())
+      for s in au.slots { terms.push(EqualityTerm::{ column: s.col_idx, value: candidate.values[s.col_idx], collation: s.collation }) }
+      matched = first_constraint_match(catalog, schema, equality_probe(schema, plan.indexes, terms), None, fn(row) {
+        Ok(row_matches_auto_slots(row, candidate.values, au.slots))
+      })?
+    }
+    if matched is Some(row) {
+      let act = resolve_conflict_action(stmt_or, au.action)
+      if stop_on_non_replace && act is Ignore { return Ok((true, None)) }
+      if stop_on_non_replace && !(act is Replace) {
+        return Ok((false, push_conflict(None, row, au.columns, act, au.message, None, false, au.conflict_id)))
+      }
+      conflicts_opt = push_conflict(conflicts_opt, row, au.columns, act, au.message, None, false, au.conflict_id)
+    }
+  }
+  Ok((false, conflicts_opt))
+}
+
+fn finish_insert_noop[C : ReadCatalog + WriteCatalog](catalog : C, sp : Int, p : PreparedInsertPlan) -> Result[ExecResult, SqlError] {
+  commit_stmt_sp_or_rollback(catalog, sp)?
+  catalog.set_stmt_fk_count(0L)
+  catalog.set_changes(0L)
+  Ok(ExecResult::{ columns: p.ret_cols, rows: p.fast.empty_ret_rows, changes: 0L, last_insert_rowid: catalog.get_last_insert_rowid() })
+}
+
+///| Direct single-row execution path for prepared `INSERT INTO ... VALUES (...)`
+///| without triggers, `RETURNING`, `ON CONFLICT`, `WITHOUT ROWID`, or virtual tables.
+fn exec_prepared_insert_fast[C : ReadCatalog + WriteCatalog](
+  catalog : C, ins : InsertStmt, p : PreparedInsertPlan, params : QueryParams,
+  ext : CatalogExtHooks, constraint_cache : Option[ConstraintCache],
+) -> Result[ExecResult, SqlError] {
+  let schema = p.schema
+  let fast = p.fast
+  let eff_or = ins.or_action
+  let fk_on = catalog.get_foreign_keys()
+  if fk_on { fk_validate_parent_insert_schema(catalog, schema, eff_or is Some(Replace))? }
+  let eval_ctx_opt = if fast.needs_eval_ctx { Some(EvalCtx::empty().with_ext(ext)) } else { None }
+  let vals = fill_insert_row_defaults_fast(catalog, schema, p.supplied, fast, params, ext, eval_ctx_opt)?
+  let compiled_row = fast.compiled_rows[0]
+  let mut explicit_rowid : Option[Int64] = None
+  for k, slot in p.target_col_idxs {
+    let v = match compiled_row[k] {
+      ValConst(cv) => cv
+      ValPosParam(idx) => params.get_positional(idx)
+      ValNamedParam(name) => params.get_named(name)
+      ValGeneral(e) => eval_expr_ctx(catalog, e, [], EvalRow::empty(), None, params, match eval_ctx_opt { Some(c) => c; None => EvalCtx::empty().with_ext(ext) })?
+    }
+    if slot == -1 {
+      match apply_affinity(v, AffInteger) {
+        Integer(id) => explicit_rowid = Some(id)
+        Null => explicit_rowid = None
+        _ => return Err(TypeError("datatype mismatch"))
+      }
+    } else {
+      vals[slot] = v
+    }
+  }
+  coerce_row_values_fast(schema, vals)?
+  catalog.set_stmt_fk_count(0L)
+  let sp = catalog.begin_stmt_savepoint()?
+  let fail = fn(act : ConflictAction, err : SqlError) {
+    let ccache = match constraint_cache { Some(_) => constraint_cache; None => Some(ConstraintCache::new()) }
+    finish_dml_failure(catalog, sp, act, err, 0L, ExecCtx::root_with_ext(ext, ccache))
+  }
+  let mut final_rowid : Option[Int64] = match schema.rowid_alias_col {
+    Some(pk_idx) => match vals[pk_idx] { Integer(id) => Some(id); _ => explicit_rowid }
+    None => explicit_rowid
+  }
+  let mut rowid_auto_allocated = false
+  match schema.rowid_alias_col {
+    Some(pk_idx) if vals[pk_idx].is_null() => {
+      let next_id = match final_rowid {
+        Some(id) => id
+        None => {
+          rowid_auto_allocated = true
+          match catalog.next_auto_rowid(schema.name) { Ok(id) => id; Err(e) => return fail(Abort, e) }
+        }
+      }
+      vals[pk_idx] = Integer(next_id)
+      final_rowid = Some(next_id)
+    }
+    None if final_rowid is None => {
+      rowid_auto_allocated = true
+      match catalog.next_auto_rowid(schema.name) { Ok(id) => final_rowid = Some(id); Err(e) => return fail(Abort, e) }
+    }
+    _ => ()
+  }
+  if fast.has_autoinc && final_rowid is Some(rid) && rid > catalog.get_sqlite_sequence(schema.name) {
+    catalog.set_sqlite_sequence(schema.name, rid)
+  }
+  let mut need_val = fast.bound_checks.has_checks
+  if !need_val { for i in fast.not_null_cols { if vals[i].is_null() { need_val = true; break } } }
+  if need_val {
+    match validate_not_null_and_check_fast(catalog, schema, fast, vals, final_rowid, eff_or, params, ext, eval_ctx_opt) {
+      Err(e) => return fail(Abort, e)
+      Ok(Some((Ignore, _))) => return finish_insert_noop(catalog, sp, p)
+      Ok(Some((other, nn_err))) => return fail(other, nn_err)
+      Ok(None) => ()
+    }
+  }
+  if !rowid_auto_allocated || p.unique_probe.explicit_uniques.length() > 0 || p.unique_probe.auto_uniques.length() > 0 {
+    match find_insert_unique_fast(
+      catalog, schema, Row::{ rowid: final_rowid, values: vals }, rowid_auto_allocated, eff_or, params, ext, eval_ctx_opt, p.unique_probe, fast.has_complex_unique, true,
+    ) {
+      Err(e) => return fail(Abort, e)
+      Ok((true, _)) => return finish_insert_noop(catalog, sp, p)
+      Ok((false, Some(conflicts))) => {
+        let c0 = first_ordinary_conflict(conflicts)
+        match c0.action {
+          Ignore => return finish_insert_noop(catalog, sp, p)
+          Replace => {
+            let ccache = match constraint_cache { Some(_) => constraint_cache; None => Some(ConstraintCache::new()) }
+            let del_ctx = ExecCtx::root_with_ext(ext, ccache)
+            let fire_del = catalog.get_recursive_triggers()
+            let deleted : Array[Row] = if conflicts.length() > 1 { Array::with_capacity(conflicts.length()) } else { [] }
+            for cf in conflicts {
+              let mut dup = false
+              for dr in deleted { if rows_same_identity(schema, dr, cf.conflicting_row) { dup = true; break } }
+              if !dup {
+                if delete_single_row(catalog, schema, cf.conflicting_row, params, del_ctx, fire_del) is Err(e) {
+                  return finish_prepared_dml(catalog, sp, Err(e), p.ret_cols, fast.empty_ret_rows, 0L, del_ctx)
+                }
+                if conflicts.length() > 1 { deleted.push(cf.conflicting_row) }
+              }
+            }
+          }
+          other => return fail(other, Constraint(c0.message))
+        }
+      }
+      Ok((false, None)) => ()
+    }
+  }
+  if fk_on && fk_on_parent_insert(catalog, schema, Row::{ rowid: final_rowid, values: vals }, None) is Err(e) {
+    return fail(Abort, e)
+  }
+  let inserted = match catalog.insert_row_raw(schema.name, final_rowid, vals) { Ok(row) => row; Err(e) => return fail(Abort, e) }
+  if fk_on {
+    if fk_on_child_insert(catalog, schema, inserted, None) is Err(e) { return fail(Abort, e) }
+    if catalog.get_stmt_fk_count() != 0L { return fail(Abort, Constraint("FOREIGN KEY constraint failed")) }
+  }
+  commit_stmt_sp_or_rollback(catalog, sp)?
+  catalog.set_stmt_fk_count(0L)
+  catalog.set_changes(1L)
+  catalog.add_total_changes(1L)
+  let last_rid = match inserted.rowid { Some(rid) => { catalog.set_last_insert_rowid(rid); rid }; None => catalog.get_last_insert_rowid() }
+  Ok(ExecResult::{ columns: p.ret_cols, rows: fast.empty_ret_rows, changes: 1L, last_insert_rowid: last_rid })
+}
