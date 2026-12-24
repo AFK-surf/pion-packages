@@ -110,6 +110,7 @@ and a SQLite CLI with dbstat support:
 pionc fmt --check --json packages/sqlite_storage
 pionc check --json --include-tests packages/sqlite_storage
 pionc test --json packages/sqlite_storage
+pionc test --only-pkg --json --target wasm32 packages/sqlite_storage
 pionc build --target wasm32 packages/sqlite_storage/wasm_smoke
 pionc run --target wasm32 packages/sqlite_storage/wasm_smoke
 python3 packages/sqlite_storage/bench/run.py
@@ -121,6 +122,10 @@ the tests use `sqlite3` on PATH. Set `SQLITE_WAL_CRASH_STATS` to an absolute
 output path for the crash scan counts by stage. The Wasm32 smoke test covers
 rollback recovery and OPFS WAL commits, snapshot isolation, reopen and
 TRUNCATE checkpoint.
+
+Test files that open files on disk are listed as `native` under `[targets]` in
+`pion.toml`, because the Wasm32 host has no file system. The other test files
+also run on Wasm32.
 
 See the [SQLite database file format](https://sqlite.org/fileformat2.html)
 and [SQLite atomic commit protocol](https://sqlite.org/atomiccommit.html#always_journal_complete_sectors).
