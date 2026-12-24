@@ -30,25 +30,46 @@ CT_FUNCS = [
     "ge51_select_base", "ge51_mixed_in_place", "ge51_scalarmult_base",
     "big_mod_ct", "mont_ctx_ct", "mont_mul_mod_ct", "mod_add_ct", "mod_sub_ct", "mont_pow_ct",
     "limbs_mul_add_ct", "mont_mul_limbs", "mont_n0_inv", "ct_eq_nibble",
-    "fp_add", "fp_sub", "fp_mul", "fp_cmov", "p256_cmov", "p256_add", "p256_dbl",
+    # P-256: `fe52_add` and `p256_acc_x/y/z` are inlined into the functions below.
+    "fe52_sub", "fe52_neg", "fe52_sub_weak", "fe52_select", "fe52_carry", "fe52_cond_sub", "fe52_lt",
+    "fe52_limbs_zero", "fe52_load_word", "fe52_from_be", "fe52_from_words", "fe52_store_word", "fe52_to_be",
+    "fe52_mul", "fe52_sqr", "fe52_sqr_n", "fe52_inv", "fe52_from_mont", "fe52_to_mont", "fe52_is_zero",
+    "fn52_mul", "fn52_sqr", "fn52_sqr_n", "fn52_inv", "fn52_to_mont", "fn52_canon", "fn52_in_range",
+    "p256_acc_new", "p256_acc_set", "p256_acc_wipe", "p256_acc_cmov",
+    "p256_acc_dbl", "p256_acc_add_affine", "p256_acc_add_jac", "p256_acc_add_tail", "p256_acc_add_base_ct",
+    "p256_acc_add_base_digits_ct",
+    "p256_acc_add_window_ct", "p256_table_store", "p256_table_load", "p256_scalarmult_base_ct",
+    "p256_scalarmult_ct", "p256_affine_x", "p256_affine", "p256_scalar_valid_ct", "p256_sign_with_nonce",
     "p384_scalar_valid_ct", "p384_be48_to_limbs_ct", "p384_limbs_to_be48_ct",
     "p384_limbs_is_zero_ct", "p384_add", "p384_scalarmult_ct", "p384_from_m", "p384_fmul",
-    "ge_select_base", "p256_select_base",
+    "ge_select_base",
     "fe51_cswap_pair", "fe51_mul_121665", "poly1305_block", "blake3_g", "b3_compress",
     # ristretto255 (RFC 9496): secret scalars, secret-derived points and hashed (possibly password) input
     "r255_fe_is_zero_ct", "r255_fe_is_negative_ct", "r255_sqrt_ratio_m1", "r255_ge_cmov",
     "r255_scalarmult_ct", "r255_encode_ct", "r255_elligator_ct", "r255_sc_lt_l_ct", "r255_sc_mul_ct",
     "r255_sc_reduce_limbs", "sc_mod_l", "ge_scalarmult_base",
 ]
+# No P-256 secret path touches a BigUint or a helper that exists for public verification input.
+P256_VARTIME = {
+    "big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "big_mod_pow", "mont_r2", "big_cmp", "big_is_zero",
+    "big_from_be", "big_to_be", "big_trim", "fe52_is_zero_vartime", "p256_acc_fix_sum_vartime",
+    "p256_acc_add_affine_vartime", "p256_acc_add_jac_vartime", "p256_naf5_vartime",
+    "p256_double_scalarmult_vartime", "p256_x_is_r_vartime",
+}
 FORBIDDEN_CALLS = {
     "rsa_crt_private": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "mont_r2"},
     "rsa_sign_pkcs1_inner": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "mont_r2", "big_mod_pow"},
     "rsa_sign_rs256": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "mont_r2", "big_mod_pow"},
     "rsa_sign_rs384": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "mont_r2", "big_mod_pow"},
     "rsa_sign_rs512": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "mont_r2", "big_mod_pow"},
-    "p256_sign_es256": {"big_mul_mod", "big_add_mod", "big_sub_mod", "big_mod_pow", "mont_r2"},
-    "p256_affine": {"big_mod_pow", "big_mod", "mont_r2"},
-    "p256_scalarmult_base_ct": {"big_mod_pow", "big_mul_mod", "big_add_mod", "big_sub_mod"},
+    "p256_sign_es256": P256_VARTIME,
+    "p256_sign_with_nonce": P256_VARTIME,
+    "p256_public_key": P256_VARTIME,
+    "p256_ecdh": P256_VARTIME,
+    "p256_affine": P256_VARTIME,
+    "p256_affine_x": P256_VARTIME,
+    "p256_scalarmult_base_ct": P256_VARTIME,
+    "p256_scalarmult_ct": P256_VARTIME,
     "p384_ecdh": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "big_mod_pow", "mont_r2", "big_cmp", "big_from_be", "big_from_be_slice", "big_to_be", "big_trim"},
     "p384_scalarmult_ct": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "big_mod_pow", "mont_r2", "big_cmp", "to_fixed_limbs"},
     "p384_public_key": {"big_mod", "big_mul_mod", "big_add_mod", "big_sub_mod", "big_mod_pow", "mont_r2", "big_cmp"},
@@ -61,11 +82,19 @@ WIPE_FUNCS = {
     "wipe_u64_arr": {"storel"},
     "wipe_int_arr": {"storew", "storel"},
 }
-# Weighted call checks: inlining `p384_wipe_point` expands to 3 `wipe_u64_arr` calls.
+# Weighted call checks: inlining `p384_wipe_point` expands to 3 `wipe_u64_arr` calls, and `p256_acc_wipe` to its
+# one `p256_acc_set` with the zero constant.
 REQUIRED_WIPE_CHECKS = {
     "ge51_scalarmult_base": [("digits", {"wipe_int_arr": 1, "wipe_u32_arr": 1}, 1)],
     "x25519_raw": [("scalar", {"wipe_int_arr": 1, "wipe_u32_arr": 1}, 1)],
     "x25519_public_key": [("scalar", {"wipe_int_arr": 1, "wipe_u32_arr": 1}, 1)],
+    # P-256: RFC 6979 state and seed, the nonce, and every accumulator that held a multiple by a secret.
+    "p256_sign_es256": [("wipe_bytes|p256_hmac_next", {"wipe_bytes": 1, "p256_hmac_next": 1}, 10)],
+    "p256_hmac_next": [("wipe_bytes", {"wipe_bytes": 1}, 1)],
+    "p256_hmac_step": [("wipe_bytes", {"wipe_bytes": 1}, 1)],
+    "p256_sign_with_nonce": [("p256_acc_wipe|inlined", {"p256_acc_wipe": 1, "p256_acc_set": 1}, 1)],
+    "p256_public_key": [("p256_acc_wipe|inlined", {"p256_acc_wipe": 1, "p256_acc_set": 1}, 1)],
+    "p256_ecdh": [("p256_acc_wipe|inlined", {"p256_acc_wipe": 1, "p256_acc_set": 1}, 1)],
     "p384_ecdh": [
         ("wipe_u64_arr", {"wipe_u64_arr": 1}, 5),
         ("p384_wipe_point|inlined", {"p384_wipe_point": 3, "wipe_u64_arr": 1}, 11),

@@ -15,6 +15,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/asn1"
 	"encoding/hex"
 	"fmt"
 	"math/big"
@@ -322,6 +323,84 @@ func benchP256Ecdh() int {
 		h.Write(shared)
 	}
 	fmt.Printf("p256_ecdh_sha256=%s\n", hex.EncodeToString(h.Sum(nil)))
+	return 0
+}
+
+func p256BenchKey() *ecdsa.PrivateKey {
+	sk := sha256.Sum256([]byte("p256 bench"))
+	priv, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), sk[:])
+	if err != nil {
+		panic(err)
+	}
+	return priv
+}
+
+func benchP256Keygen() int {
+	sk := sha256.Sum256([]byte("p256 bench"))
+	h := sha256.New()
+	for i := 0; i < 5000; i++ {
+		sk[30], sk[31] = byte(i>>8), byte(i)
+		priv, err := ecdh.P256().NewPrivateKey(sk[:])
+		if err != nil {
+			return 2
+		}
+		h.Write(priv.PublicKey().Bytes())
+	}
+	fmt.Printf("p256_keygen_sha256=%s\n", hex.EncodeToString(h.Sum(nil)))
+	return 0
+}
+
+// p256SignRaw is RFC 6979 ECDSA (a nil random source) as r || s.
+func p256SignRaw(priv *ecdsa.PrivateKey, msg []byte) []byte {
+	digest := sha256.Sum256(msg)
+	der, err := priv.Sign(nil, digest[:], crypto.SHA256)
+	if err != nil {
+		panic(err)
+	}
+	var sig struct{ R, S *big.Int }
+	if _, err := asn1.Unmarshal(der, &sig); err != nil {
+		panic(err)
+	}
+	out := make([]byte, 64)
+	sig.R.FillBytes(out[:32])
+	sig.S.FillBytes(out[32:])
+	return out
+}
+
+func benchP256Sign() int {
+	priv := p256BenchKey()
+	msg := makeBuf(128)
+	h := sha256.New()
+	for i := 0; i < 5000; i++ {
+		msg[0], msg[1] = byte(i>>8), byte(i)
+		h.Write(p256SignRaw(priv, msg))
+	}
+	fmt.Printf("p256_sign_sha256=%s\n", hex.EncodeToString(h.Sum(nil)))
+	return 0
+}
+
+func benchP256Verify() int {
+	priv := p256BenchKey()
+	msg := makeBuf(128)
+	var sigs [50][]byte
+	for i := range sigs {
+		msg[0] = byte(i)
+		digest := sha256.Sum256(msg)
+		der, err := priv.Sign(nil, digest[:], crypto.SHA256)
+		if err != nil {
+			return 3
+		}
+		sigs[i] = der
+	}
+	okCount := 0
+	for i := 0; i < 5000; i++ {
+		msg[0] = byte(i % 50)
+		digest := sha256.Sum256(msg)
+		if ecdsa.VerifyASN1(&priv.PublicKey, digest[:], sigs[i%50]) {
+			okCount++
+		}
+	}
+	fmt.Printf("p256_verify_ok=%d\n", okCount)
 	return 0
 }
 
@@ -649,6 +728,12 @@ func main() {
 		os.Exit(benchAes256Gcm())
 	case "aes256gcm_small":
 		os.Exit(benchAes256GcmSmall())
+	case "p256_keygen":
+		os.Exit(benchP256Keygen())
+	case "p256_sign":
+		os.Exit(benchP256Sign())
+	case "p256_verify":
+		os.Exit(benchP256Verify())
 	case "p256_ecdh":
 		os.Exit(benchP256Ecdh())
 	case "p256_validate":
