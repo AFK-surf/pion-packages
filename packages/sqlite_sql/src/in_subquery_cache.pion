@@ -8,16 +8,17 @@
 
 import "sqlite_verify_core"
 
-fn table_ref_has_subquery_expr(source : TableRef) -> Bool {
+fn table_ref_has_query(source : TableRef) -> Bool {
   match source {
+    RefSubquery(_, _) => true
     RefTableValued(_, args, _) => {
       for arg in args { if expr_has_subquery(arg) { return true } }
       false
     }
     RefJoin(left, _, right, cond) =>
     (cond is JoinOn(expr) && expr_has_subquery(expr)) ||
-    table_ref_has_subquery_expr(left) ||
-    table_ref_has_subquery_expr(right)
+    table_ref_has_query(left) ||
+    table_ref_has_query(right)
     _ => false
   }
 }
@@ -25,7 +26,7 @@ fn table_ref_has_subquery_expr(source : TableRef) -> Bool {
 ///| The single-table fast paths do not run subqueries. Remove together with them.
 fn subquery_excludes_fast_path(stmt : SelectStmt) -> Bool {
   if select_core_has_subquery(stmt) { return true }
-  if stmt.from is Some(source) && table_ref_has_subquery_expr(source) { return true }
+  if stmt.from is Some(source) && table_ref_has_query(source) { return true }
   if stmt.values_rows is Some(rows) {
     for row in rows {
       for expr in row { if expr_has_subquery(expr) { return true } }
@@ -39,8 +40,8 @@ struct SelectPlanBuild {
   cores : Array[PreparedSelectCore]
   ///| Next result slot, counted from the slots an enclosing cache already has.
   mut slots : Int
-  ///| Whether the statement gets a cache of its own instead of an enclosing one.
-  owns_cache : Bool
+  ///| For a statement with a cache of its own: how many enclosing scopes keep their row while that cache lives.
+  fixed_scopes : Option[Int]
   visited_views : Array[String]
   mut error : Option[SqlError]
 }
@@ -59,13 +60,15 @@ struct SelectPlanScope {
 ///| gets a `plan_slot`; repeatable subqueries get an `update_cache_slot`.
 fn plan_select_node[C : ReadCatalog](
   catalog : C,
-  sub : SelectStmt,
+  stmt : SelectStmt,
   parent : SelectPlanScope,
   b : SelectPlanBuild,
   exists_probe : Bool = false,
-  self_cte : Option[CteDef] = None,
+  self_cte : Option[(CteDef, Int)] = None,
 ) -> Result[SelectStmt, SqlError] {
   let outer = execution_outer_meta(parent.ctx)
+  let probe = exists_probe && exists_ignores_projection(stmt, parent.ctx.ext)
+  let sub = if self_cte is Some(_) { stmt } else { inline_own_ctes(catalog, stmt, parent.ctx, probe, b.visited_views)? }
   let (with_clause, ctx, changing, fresh) = match sub.with_clause {
     None => (None, parent.ctx, parent.changing, parent.fresh)
     Some(wc) => {
@@ -84,10 +87,16 @@ fn plan_select_node[C : ReadCatalog](
           fresh: if changing.length() > inherited { None } else { parent.fresh },
           has_subquery: [false],
         }
-        let query = plan_select_node(catalog, def.query, site, b, self_cte=if cte_is_self_recursive(def) { Some(def) } else { None })?
-        defs[idx] = CteDef::{ ..def, query }
+        let first_rec = cte_first_recursive_term(def)
+        let self_rec = if first_rec < def.query.compound_terms.length() { Some((def, first_rec)) } else { None }
+        let query = plan_select_node(catalog, def.query, site, b, self_cte=self_rec)?
+        defs[idx] = CteDef::{ ..def, query, recursive_from: Some(first_rec) }
         ctes.push(planned_cte_stub(def, query, b.cores)?)
-        if update_query_depends_on_outer(catalog, def.query, outer, parent.ctx.with_ctes(ctes), changing) { changing.push(def.name) }
+        if outer.length() > b.fixed_scopes.unwrap_or(0) || changing.length() > 0 {
+          let varying : Array[OuterMeta] = []
+          for i in b.fixed_scopes.unwrap_or(0)..<outer.length() { varying.push(outer[i]) }
+          if update_query_depends_on_outer(catalog, def.query, varying, parent.ctx.with_ctes(ctes), changing) { changing.push(def.name) }
+        }
       }
       (
         Some(WithClause::{ ..wc, ctes: defs }),
@@ -98,15 +107,24 @@ fn plan_select_node[C : ReadCatalog](
     }
   }
   let is_compound = sub.compound_terms.length() > 0
-  // VALUES rows, LIMIT and OFFSET see no FROM columns and run outside any core.
-  let rowless = SelectPlanScope::{ ctx, changing, fresh: None, has_subquery: [false] }
-  let plan_rowless = fn(expr : Expr) {
-    plan_scoped_expr(catalog, expr, OuterMeta::{ cols: [], rowid_flags: [] }, rowless, b)
-  }
   let planned = if sub.values_rows is Some(rows) {
+    let rowless = SelectPlanScope::{ ctx, changing, fresh: None, has_subquery: [false] }
+    let plan_rowless = fn(expr : Expr) { plan_scoped_expr(catalog, expr, OuterMeta::{ cols: [], rowid_flags: [] }, rowless, b) }
     let values : Array[Array[Expr]] = []
     for row in rows { values.push(map_expr_list(row, plan_rowless)) }
     SelectStmt::{ ..sub, values_rows: Some(values), plan_slot: None }
+  } else if !probe && !(sub.from is Some(source) && table_ref_has_query(source)) && !select_core_has_subquery(sub) {
+    let (cols, rowid_flags) = bind_from_schema_ctx(catalog, sub.from, outer, ctx.ctes, b.visited_views, ctx.ext)?
+    let core_stmt = if is_compound && sub.order_by.length() > 0 { SelectStmt::{ ..sub, order_by: [] } } else { sub }
+    let core_ctx = if sub.from is Some(_) { ctx.with_table_aliases(collect_from_table_aliases(sub.from)) } else { ctx }
+    let core = build_select_core(catalog, core_stmt, core_stmt, core_ctx, cols, rowid_flags, false, [])?
+    let slot = b.cores.length()
+    b.cores.push(core)
+    if !is_compound && with_clause is None &&
+    !(sub.limit is Some(e) && expr_has_subquery(e)) && !(sub.offset is Some(e) && expr_has_subquery(e)) {
+      return Ok(SelectStmt::{ ..sub, plan_slot: Some(slot) })
+    }
+    SelectStmt::{ ..sub, plan_slot: Some(slot) }
   } else {
     let own_fresh = fresh.unwrap_or([])
     let site = SelectPlanScope::{ ctx, changing, fresh: Some(own_fresh), has_subquery: [false] }
@@ -123,33 +141,45 @@ fn plan_select_node[C : ReadCatalog](
     )
     if b.error is Some(e) { return Err(e) }
     let node = SelectStmt::{ ..node, with_clause: None, columns, from, compound_terms: [] }
-    let core_stmt = if exists_probe && !is_compound && exists_ignores_projection(node, ctx.ext) {
-      let (_, _, aliases) = expand_select_list(columns, cols)?
-      exists_probe_stmt(node, match node.where_clause { Some(w) => Some(substitute_aliases(w, cols, aliases)); None => None })
-    } else { node }
+    // Nested queries are inlined by now, which can leave an aggregate of theirs
+    // with outer columns only. `sub` still shows which query owns it.
+    let core_stmt = if probe { resolved_exists_probe(node, cols)? } else { node }
     let core = build_select_core(
-      catalog, core_stmt, ctx.with_table_aliases(collect_from_table_aliases(from)), cols, rowid_flags,
+      catalog, core_stmt, if probe { core_stmt } else { sub }, ctx.with_table_aliases(collect_from_table_aliases(from)), cols, rowid_flags,
       site.has_subquery[0], if fresh is None { own_fresh } else { [] },
     )?
-    b.cores.push(core)
+    b.cores.push(if probe { PreparedSelectCore::{ ..core, exists_probe: true } } else { core })
     SelectStmt::{ ..node, plan_slot: Some(b.cores.length() - 1), order_by: if is_compound { sub.order_by } else { node.order_by } }
   }
-  let compound_terms : Array[(CompoundOp, SelectStmt)] = []
-  let term_ctx = match self_cte {
-    Some(def) => {
-      let ctes : Array[CteTable] = []
-      for cte in ctx.ctes { ctes.push(cte) }
-      ctes.push(planned_cte_stub(def, planned, b.cores)?)
-      ctx.with_ctes(ctes)
+  let compound_terms = if is_compound {
+    let out : Array[(CompoundOp, SelectStmt)] = []
+    let rec_ctx = match self_cte {
+      Some((def, _)) => {
+        let ctes : Array[CteTable] = []
+        for cte in ctx.ctes { ctes.push(cte) }
+        ctes.push(planned_cte_stub(def, planned, b.cores)?)
+        ctx.with_ctes(ctes)
+      }
+      None => ctx
     }
-    None => ctx
+    for i, term in sub.compound_terms {
+      let is_rec = match self_cte { Some((_, first)) => i >= first; None => false }
+      let tctx = if is_rec { rec_ctx } else { ctx }
+      // A recursive term sees its own CTE before the ones its WITH clause defines.
+      if is_rec && (sub.with_clause is Some(_) || term.1.with_clause is Some(_)) {
+        let _ = validate_select_core_ctx(catalog, term.1, outer, tctx.ctes, b.visited_views, false, ctx.ext)?
+      }
+      let site = SelectPlanScope::{ ctx: tctx, changing, fresh, has_subquery: [false] }
+      out.push((term.0, plan_select_node(catalog, term.1, site, b)?))
+    }
+    out
+  } else { sub.compound_terms }
+  let rowless_expr = fn(e : Expr) {
+    let rowless = SelectPlanScope::{ ctx, changing, fresh: None, has_subquery: [false] }
+    plan_scoped_expr(catalog, e, OuterMeta::{ cols: [], rowid_flags: [] }, rowless, b)
   }
-  for term in sub.compound_terms {
-    let site = SelectPlanScope::{ ctx: term_ctx, changing, fresh, has_subquery: [false] }
-    compound_terms.push((term.0, plan_select_node(catalog, term.1, site, b)?))
-  }
-  let limit = match sub.limit { Some(e) => Some(plan_rowless(e)); None => None }
-  let offset = match sub.offset { Some(e) => Some(plan_rowless(e)); None => None }
+  let limit = match sub.limit { Some(e) if expr_has_subquery(e) => Some(rowless_expr(e)); other => other }
+  let offset = match sub.offset { Some(e) if expr_has_subquery(e) => Some(rowless_expr(e)); other => other }
   if b.error is Some(e) { return Err(e) }
   Ok(SelectStmt::{ ..planned, with_clause, compound_terms, limit, offset })
 }
@@ -168,7 +198,7 @@ fn plan_from_queries[C : ReadCatalog](
   }
   match source {
     RefSubquery(query, alias) => Ok(RefSubquery(plan_select_node(catalog, query, site, b)?, alias))
-    RefTableValued(name, args, alias) if table_ref_has_subquery_expr(source) => {
+    RefTableValued(name, args, alias) if table_ref_has_query(source) => {
       let visible = tvf_argument_scope(bind(left)?, tvf_output_scope(site.ctx.ext, name, alias, args.length())?)
       Ok(RefTableValued(name, map_expr_list(args, fn(arg) { plan_scoped_expr(catalog, arg, visible, site, b) }), alias))
     }
@@ -196,20 +226,28 @@ fn plan_scoped_expr[C : ReadCatalog](
 ) -> Expr {
   if !expr_has_subquery(expr) { return expr }
   site.has_subquery[0] = true
-  let table_rowids : Array[(String, Bool, Option[Int64])] = []
-  for flag in row_scope.rowid_flags { table_rowids.push((flag.0, flag.1, None)) }
-  let nested = SelectPlanScope::{ ..site, ctx: site.ctx.push_outer(row_scope.cols, EvalRow::{ values: [], table_rowids }) }
+  let nested = if row_scope.cols.length() == 0 && row_scope.rowid_flags.length() == 0 {
+    site
+  } else {
+    let table_rowids : Array[(String, Bool, Option[Int64])] = []
+    for flag in row_scope.rowid_flags { table_rowids.push((flag.0, flag.1, None)) }
+    SelectPlanScope::{ ..site, ctx: site.ctx.push_outer(row_scope.cols, EvalRow::{ values: [], table_rowids }) }
+  }
   let scopes = execution_outer_meta(nested.ctx)
+  let mut has_outer = false
+  for s in scopes { if s.cols.length() > 0 { has_outer = true; break } }
   map_expr(expr, fn(table, name) { Column(table, name) }, fn(kind, sub) {
     if b.error is Some(_) { return sub }
     let planned = match plan_select_node(catalog, sub, nested, b, exists_probe=kind is ExistsUse) {
       Ok(stmt) => stmt
       Err(e) => { b.error = Some(e); return sub }
     }
-    if !b.owns_cache && sub.update_cache_slot is Some(_) { return planned }
-    let depends = fn(changing : Array[String]) { update_query_depends_on_outer(catalog, sub, scopes, site.ctx, changing) }
+    if b.fixed_scopes is None && sub.update_cache_slot is Some(_) { return planned }
+    let depends = fn(changing : Array[String]) {
+      (has_outer || changing.length() > 0) && update_query_depends_on_outer(catalog, without_alias_keys(sub), scopes, site.ctx, changing)
+    }
     let mut slot : Option[Int] = None
-    if (b.owns_cache || kind is InUse) &&
+    if (b.fixed_scopes is Some(_) || kind is InUse) &&
     (kind is ScalarUse || !select_has_volatile_call_with_catalog(catalog, sub, site.ctx.ext)) {
       if !depends(site.changing) {
         slot = Some(b.slots)
@@ -222,6 +260,18 @@ fn plan_scoped_expr[C : ReadCatalog](
     }
     SelectStmt::{ ..planned, update_cache_slot: slot }
   })
+}
+
+///| Drops ORDER BY keys that name an output column: they read no enclosing one.
+fn without_alias_keys(sub : SelectStmt) -> SelectStmt {
+  let order_by : Array[OrderByItem] = []
+  for key in sub.order_by {
+    let name = match key.expr { Column(None, name) | Collate(Column(None, name), _) => name; _ => "" }
+    let mut own = false
+    for item in sub.columns { if item is SelectItem::Expr(_, Some(alias), _) && ascii_eq_ignore_case(alias, name) { own = true } }
+    if !own { order_by.push(key) }
+  }
+  SelectStmt::{ ..sub, order_by }
 }
 
 ///| Column names, affinities and collations `stmt` produces, from its plan.
@@ -254,6 +304,14 @@ fn planned_source_names(source : TableRef, cores : Array[PreparedSelectCore]) ->
 
 fn planned_core(stmt : SelectStmt, cores : Array[PreparedSelectCore]) -> Option[PreparedSelectCore] {
   match stmt.plan_slot { Some(slot) if slot < cores.length() => Some(cores[slot]); _ => None }
+}
+
+fn planned_core_for(stmt : SelectStmt, plan : PreparedSelectPlan) -> Option[PreparedSelectCore] {
+  match stmt.plan_slot {
+    Some(slot) if slot < plan.cores.length() => Some(plan.cores[slot])
+    None if plan.cores.length() == 1 && physical_equal(stmt, plan.stmt) => Some(plan.cores[0])
+    _ => None
+  }
 }
 
 ///| Width of a planned subquery with a result slot. It was validated with its
@@ -300,6 +358,34 @@ fn exists_probe_stmt(sub : SelectStmt, where_clause : Option[Expr]) -> SelectStm
     order_by: [],
     limit: if sub.limit is None && sub.offset is None { Some(IntLit(1L)) } else { sub.limit },
   }
+}
+
+fn resolved_exists_probe(sub : SelectStmt, cols : Array[BoundCol]) -> Result[SelectStmt, SqlError] {
+  let (_, _, aliases) = expand_select_list(sub.columns, cols)?
+  Ok(exists_probe_stmt(sub, match sub.where_clause { Some(w) => Some(substitute_aliases(w, cols, aliases)); None => None }))
+}
+
+///| Inlines the single-reference CTEs of `stmt` itself, not those of nested
+///| queries. An `EXISTS` list is dropped first, so that it cannot block flattening.
+fn inline_own_ctes[C : ReadCatalog](
+  catalog : C, stmt : SelectStmt, ctx : EvalCtx, probe : Bool, visited_views : Array[String],
+) -> Result[SelectStmt, SqlError] {
+  guard stmt.with_clause is Some(wc) else { return Ok(stmt) }
+  let outer = execution_outer_meta(ctx)
+  let stmt = if probe {
+    let ctes = bind_with_cte_stubs(catalog, wc, Some(stmt), outer, ctx.ctes, visited_views, ctx.ext)?
+    resolved_exists_probe(stmt, bind_from_schema_ctx(catalog, stmt.from, outer, ctes, visited_views, ctx.ext)?.0)?
+  } else { stmt }
+  let stmt = if stmt.where_clause is Some(w) && fold_boolean_short_circuit(w) is Some(p) { SelectStmt::{ ..stmt, where_clause: Some(p) } } else { stmt }
+  let (flat, changed) = inline_single_ref_ctes_flagged(stmt)
+  if !changed { return Ok(stmt) }
+  let needs_recheck = flat.with_clause is Some(_) || flat.compound_terms.length() > 0 ||
+  (flat.from is Some(s) && table_ref_has_query(s)) || select_core_has_subquery(flat) ||
+  (flat.limit is Some(e) && expr_has_subquery(e)) || (flat.offset is Some(e) && expr_has_subquery(e))
+  if !needs_recheck || validate_select_ctx(catalog, flat, outer, ctx.ctes, visited_views, ctx.ext) is Ok(_) { return Ok(flat) }
+  // Flattening removed an alias that a nested query names. Without it, an error is the
+  // statement's own and planning reports it: SQLite resolves an inlined CTE where it is used.
+  Ok(inline_single_ref_ctes(stmt, flatten=false))
 }
 
 fn eval_in_membership_probe(
