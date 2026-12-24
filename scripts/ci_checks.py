@@ -125,6 +125,23 @@ def check_plan_reads_no_settings() -> list[str]:
     ]
 
 
+# Expression kinds a WHERE program leaves to the tree evaluator. Lower this when a kind
+# gets an opcode; never raise it.
+_EVAL_KIND_MAX = 22
+
+
+def check_eval_kinds() -> list[str]:
+    """Keep the list of expression kinds without an opcode from growing."""
+    path = Path("packages/sqlite_sql/src/expr_prog.pion")
+    body = re.search(r"^enum EvalKind \{\n(.*?)^\}", path.read_text(encoding="utf-8"), re.M | re.S)
+    if body is None:
+        return [f"{path}: enum EvalKind not found"]
+    kinds = set(re.findall(r"^\s+(Eval\w+)", body.group(1), re.M)) - {"EvalUnlisted"}
+    if len(kinds) != _EVAL_KIND_MAX:
+        return [f"{path}: EvalKind lists {len(kinds)} kinds, expected {_EVAL_KIND_MAX} (it may only shrink)"]
+    return []
+
+
 def check(item):
     index, command = item
     tmp_dir = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
@@ -136,7 +153,7 @@ def check(item):
 
 if __name__ == "__main__":
     failed = False
-    for source_check in (check_predicate_safety_ssot, check_plan_reads_no_settings):
+    for source_check in (check_predicate_safety_ssot, check_plan_reads_no_settings, check_eval_kinds):
         errors = source_check()
         print(f"{source_check.__name__} exited with {1 if errors else 0}")
         for err in errors:

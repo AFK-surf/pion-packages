@@ -25,6 +25,8 @@ Pure `#no_io` (zero `World`) SQLite 3.55.0 M1/M2/M3 SQL engine in Pion (Native +
 - Standalone `VALUES (...) ORDER BY ...` (which SQLite 3.55.0 rejects with a syntax error) is accepted if parsed as a top-level compound tail; wrap in `SELECT * FROM (VALUES ...)` for portable SQL.
 - Table-valued extension hooks (`CatalogExtHooks.query_table_valued_ext`) supply explicit rowids via a hidden `"__rowid__"` column (excluded from `SELECT *`); when omitted, rowids default to 0-based traversal order (`0, 1, 2, ...`).
 
+- `vm_steps()` counts `Stmt::step` calls after the first, rows visited by the scan loops, instructions run by `WHERE` programs (`expr_prog.pion`) and nodes visited by the tree evaluator; the numbers are not SQLite opcode counts. The progress handler and interrupts are checked at the row and node steps only: instruction steps are added after each row and the handler catches up at the next check and, as in SQLite, when the statement ends.
+
 ## Verification
 
 ```sh

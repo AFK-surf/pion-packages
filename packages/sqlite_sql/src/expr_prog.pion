@@ -1,0 +1,604 @@
+///| Linear register programs for WHERE expressions (after SQLite `expr.c`
+///| `sqlite3ExprIfTrue` / `sqlite3ExprIfFalse`).
+///|
+///| A program is compiled once per bound expression and run for every row. It holds
+///| columns, constants, parameters, comparisons, AND / OR / NOT, IS NULL and IS TRUE.
+///| Any other node compiles to `OpEval`, which calls the tree evaluator.
+///|
+///| A register refers to a value and never copies its content, like a `Mem` with `MEM_Ephem`
+///| set. SQLite drops registers when a statement ends or is reset; here they are dropped
+///| after every row, so that an idle statement holds nothing of the rows it has read.
+
+import "sqlite_verify_core"
+
+///| Test-only switch: evaluate with both evaluators and panic on any difference.
+let expr_prog_shadow : Bool = false
+
+enum ExprOp {
+  OpMatch
+  OpNoMatch
+  OpJump
+  OpCol
+  OpParam
+  OpEval
+  OpJumpCmp
+  OpJumpTruth
+  OpJumpNull
+}
+
+///| Why a node is left to the tree evaluator. Every kind but `EvalUnlisted` is allowed
+///| in a WHERE program. `scripts/ci_checks.py` caps their number, so the list only shrinks.
+enum EvalKind {
+  EvalUnlisted
+  EvalNegate
+  EvalArithmetic
+  EvalConcat
+  EvalBoolValue
+  EvalRowComparison
+  EvalBetween
+  EvalInList
+  EvalInSubquery
+  EvalLike
+  EvalGlob
+  EvalMatch
+  EvalCase
+  EvalCast
+  EvalCall
+  EvalWindow
+  EvalSubquery
+  EvalExists
+  EvalRowValue
+  EvalRaise
+  EvalCoveredKey
+  EvalOuterColumn
+  EvalCollationError
+}
+
+fn eval_kind(expr : Expr) -> EvalKind {
+  match expr {
+    Unary(Minus, _) | Unary(BitNot, _) => EvalNegate
+    Binary(Concat, _, _) => EvalConcat
+    Unary(Not, _) | IsNull(_, _) | IsBool(_, _, _) | Binary(And, _, _) | Binary(Or, _, _) => EvalBoolValue
+    Binary(op, _, _) => if comparison_truth_mask(op) != 0 { EvalBoolValue } else { EvalArithmetic }
+    Between(_, _, _, _) => EvalBetween
+    InList(_, _, _) => EvalInList
+    InSubquery(_, _, _) => EvalInSubquery
+    Like(_, _, _, _) => EvalLike
+    Glob(_, _, _) => EvalGlob
+    Match(_, _, _) | MatchRowids(_, _, _) => EvalMatch
+    Case(_, _, _) => EvalCase
+    Cast(_, _) => EvalCast
+    Call(_, _, _, _) => EvalCall
+    WindowCall(_, _, _, _, _, _, _) => EvalWindow
+    Subquery(_) => EvalSubquery
+    Exists(_, _) => EvalExists
+    RowValue(_) => EvalRowValue
+    RaiseExpr(_, _) => EvalRaise
+    Column(_, _) | BoundColumn(_) | ColumnSlot(_, _, _) => EvalOuterColumn
+    Collate(inner, _) | Unary(Plus, inner) => eval_kind(inner)
+    _ => EvalUnlisted
+  }
+}
+
+///| `a` and `b` are registers, except `b` of `OpCol` (column) and `OpParam` (parameter);
+///| `c` is the node an `OpCol` or `OpEval` falls back to, or the flags of `OpJumpCmp`.
+///| A jump is taken when bit `outcome` of `mask` is set. Outcomes of a comparison are
+///| 0 less, 1 equal, 2 greater, 3 NULL; of a truth test 0 false, 1 true, 3 NULL.
+val struct ExprInstr {
+  op : ExprOp
+  a : Int
+  b : Int
+  c : Int
+  to : Int
+  mask : Int
+  rule : ComparisonRule
+}
+
+///| Flags of `OpJumpCmp`: IS / IS NOT, and whether two integers compare as they are.
+let cmp_null_eq : Int = 1
+let cmp_int_direct : Int = 2
+
+struct ExprProg {
+  expr : Expr
+  cols : Array[BoundCol]
+  ///| Columns of the outer scopes, when a comparison took its affinity or collation from them.
+  outer : Array[Array[BoundCol]]
+  code : Array[ExprInstr]
+  nodes : Array[Expr]
+  params : Array[ParamRef]
+  has_eval : Bool
+  regs : FixedArray[Value]
+  ///| Registers that hold values of the current row.
+  temps : Array[Int]
+  ///| Instructions run for the current row. Nodes the tree evaluator visits are not
+  ///| included: it counts them itself.
+  mut steps : Int
+  mut running : Bool
+}
+
+struct ExprCompiler[C] {
+  catalog : C
+  cols : Array[BoundCol]
+  ctx : EvalCtx
+  code : Array[ExprInstr]
+  nodes : Array[Expr]
+  params : Array[ParamRef]
+  consts : Array[(Int, Value)]
+  mut regs : Int
+  mut has_eval : Bool
+}
+
+fn expr_instr(op : ExprOp, a : Int = 0, b : Int = 0, c : Int = 0, to : Int = 0, mask : Int = 0) -> ExprInstr {
+  let rule = ComparisonRule::{ left: AffNone, right: AffNone, coll: sqlite_verify_core::Collation::Binary }
+  ExprInstr::{ op, a, b, c, to, mask, rule }
+}
+
+fn patch_jumps(code : Array[ExprInstr], holes : Array[Int]) -> Unit {
+  let to = code.length()
+  for at in holes {
+    let old = code[at]
+    code[at] = ExprInstr::{ op: old.op, a: old.a, b: old.b, c: old.c, to, mask: old.mask, rule: old.rule }
+  }
+}
+
+fn comparison_truth_mask(op : BinaryOp) -> Int {
+  match op {
+    Eq | Is => 2
+    Neq | IsNot => 5
+    Lt => 1
+    Le => 3
+    Gt => 4
+    Ge => 6
+    _ => 0
+  }
+}
+
+fn literal_value(expr : Expr) -> Option[Value] {
+  match expr {
+    NullLit => Some(Null)
+    IntLit(i) => Some(Integer(i))
+    RealLit(d) => Some(Value::from_double(d))
+    StringLit(s) => Some(Text(s))
+    BlobLit(b) => Some(Blob(b))
+    BoolLit(b) => Some(bool_to_value(b))
+    Unary(Minus, IntLit(i)) if i != i64_min() => Some(Integer(-i))
+    _ => None
+  }
+}
+
+///| An expression index key read from the index record instead of being evaluated.
+fn is_covered_key(expr : Expr, cols : Array[BoundCol], ctx : EvalCtx) -> Bool {
+  if ctx.covering_expressions is Some(covering) && physical_equal(cols, covering.cols) {
+    for item in covering.keys { if exprs_same_in_scope(expr, item.1, cols) { return true } }
+  }
+  false
+}
+
+///| Leaves `expr` to the tree evaluator. `joined` operands reuse join keys computed while joining.
+fn emit_eval[C](cc : ExprCompiler[C], expr : Expr, kind : EvalKind, joined : Bool) -> Int {
+  debug_assert(!(kind is EvalUnlisted), "expression kind has no opcode and is not listed in EvalKind")
+  cc.has_eval = true
+  cc.nodes.push(expr)
+  cc.regs = cc.regs + 1
+  cc.code.push(expr_instr(OpEval, a=cc.regs - 1, b=if joined { 1 } else { 0 }, c=cc.nodes.length() - 1))
+  cc.regs - 1
+}
+
+///| Compiles an operand and returns its register.
+fn compile_operand[C : ReadCatalog](cc : ExprCompiler[C], expr : Expr, joined : Bool) -> Int {
+  let mut core = expr
+  while true {
+    if is_covered_key(core, cc.cols, cc.ctx) { return emit_eval(cc, expr, EvalCoveredKey, joined) }
+    match core {
+      Collate(inner, _) | Unary(Plus, inner) => core = inner
+      _ => break
+    }
+  }
+  let dst = cc.regs
+  if literal_value(core) is Some(v) {
+    cc.regs = cc.regs + 1
+    cc.consts.push((dst, v))
+    return dst
+  }
+  if core is Param(pref) {
+    cc.regs = cc.regs + 1
+    cc.params.push(pref)
+    cc.code.push(expr_instr(OpParam, a=dst, b=cc.params.length() - 1))
+    return dst
+  }
+  let slot = match core {
+    BoundColumn(idx) | ColumnSlot(idx, _, _) => idx
+    Column(tbl, name) => match resolve_column_index(cc.cols, tbl, name) { Ok(Some(idx)) => idx; _ => -1 }
+    _ => -1
+  }
+  if slot < 0 { return emit_eval(cc, expr, eval_kind(core), joined) }
+  cc.regs = cc.regs + 1
+  cc.nodes.push(core)
+  cc.code.push(expr_instr(OpCol, a=dst, b=slot, c=cc.nodes.length() - 1))
+  dst
+}
+
+///| Compiles both sides of a comparison into an `OpJumpCmp` for the caller to place, or
+///| says why the tree evaluator must handle it.
+fn compile_comparison[C : ReadCatalog](
+  cc : ExprCompiler[C], op : BinaryOp, lhs : Expr, rhs : Expr, mask : Int,
+) -> Result[ExprInstr, EvalKind] {
+  if lhs is RowValue(_) || rhs is RowValue(_) || lhs is Subquery(_) || rhs is Subquery(_) { return Err(EvalRowComparison) }
+  guard comparison_rule(cc.catalog, lhs, rhs, cc.cols, cc.ctx) is Ok(rule) else { return Err(EvalCollationError) }
+  let a = compile_operand(cc, lhs, true)
+  let b = compile_operand(cc, rhs, true)
+  let flags = (if op is Is || op is IsNot { cmp_null_eq } else { 0 }) |
+  (if integers_compare_directly(rule.left, rule.right) { cmp_int_direct } else { 0 })
+  Ok(ExprInstr::{ op: OpJumpCmp, a, b, c: flags, to: 0, mask, rule })
+}
+
+///| Emits code that jumps when `(expr IS want) == jump_if` and falls through otherwise.
+///| The indexes of the emitted jumps are added to `holes` for the caller to patch.
+fn compile_jump[C : ReadCatalog](
+  cc : ExprCompiler[C], expr : Expr, want : Bool, jump_if : Bool, holes : Array[Int],
+) -> Unit {
+  let code = cc.code
+  let mut kind = eval_kind(expr)
+  if is_covered_key(expr, cc.cols, cc.ctx) {
+    kind = EvalCoveredKey
+  } else {
+    match expr {
+      Unary(Not, inner) => return compile_jump(cc, inner, !want, jump_if, holes)
+      IsBool(inner, target, negated) => return compile_jump(cc, inner, target, jump_if == (negated != want), holes)
+      Binary(And, lhs, rhs) | Binary(Or, lhs, rhs) => {
+        let is_and = expr is Binary(And, _, _)
+        let fixed = if is_and {
+          is_false_literal(lhs) || is_false_literal(rhs)
+        } else { is_true_literal(lhs) || is_true_literal(rhs) }
+        if fixed {
+          if (want != is_and) == jump_if {
+            holes.push(code.length())
+            code.push(expr_instr(OpJump))
+          }
+          return
+        }
+        // `AND IS TRUE` and `OR IS FALSE` need both sides; the other two need either side.
+        let both = is_and == want
+        if both != jump_if {
+          compile_jump(cc, lhs, want, jump_if, holes)
+          compile_jump(cc, rhs, want, jump_if, holes)
+        } else {
+          let skip : Array[Int] = []
+          compile_jump(cc, lhs, want, !jump_if, skip)
+          compile_jump(cc, rhs, want, jump_if, holes)
+          patch_jumps(code, skip)
+        }
+        return
+      }
+      IsNull(inner, negated) => {
+        let src = compile_operand(cc, inner, false)
+        holes.push(code.length())
+        // Never NULL: it matches when `(is null) != negated` equals `want`.
+        code.push(expr_instr(OpJumpNull, a=src, mask=if (negated != want) == jump_if { 1 } else { 0 }))
+        return
+      }
+      Binary(op, lhs, rhs) if comparison_truth_mask(op) != 0 => {
+        let hit = if want { comparison_truth_mask(op) } else { 7 - comparison_truth_mask(op) }
+        match compile_comparison(cc, op, lhs, rhs, if jump_if { hit } else { 15 - hit }) {
+          Ok(jump) => {
+            holes.push(code.length())
+            code.push(jump)
+            return
+          }
+          Err(reason) => kind = reason
+        }
+      }
+      _ => ()
+    }
+  }
+  let src = if kind is EvalCollationError || kind is EvalRowComparison {
+    emit_eval(cc, expr, kind, false)
+  } else { compile_operand(cc, expr, false) }
+  let hit = if want { 2 } else { 1 }
+  holes.push(code.length())
+  code.push(expr_instr(OpJumpTruth, a=src, mask=if jump_if { hit } else { 15 - hit }))
+}
+
+fn compile_predicate[C : ReadCatalog](catalog : C, expr : Expr, cols : Array[BoundCol], ctx : EvalCtx) -> ExprProg {
+  let cc = ExprCompiler::{ catalog, cols, ctx, code: [], nodes: [], params: [], consts: [], regs: 0, has_eval: false }
+  let holes : Array[Int] = []
+  compile_jump(cc, expr, true, false, holes)
+  let mut native = cc.code.length() == 0
+  for ins in cc.code { if !(ins.op is OpEval || ins.op is OpJumpTruth) { native = true } }
+  // A program that only calls the tree evaluator is left empty: calling it directly is cheaper.
+  if native {
+    cc.code.push(expr_instr(OpMatch))
+    patch_jumps(cc.code, holes)
+    cc.code.push(expr_instr(OpNoMatch))
+  } else {
+    cc.code.clear()
+    cc.consts.clear()
+    cc.regs = 0
+  }
+  let regs = FixedArray::make(cc.regs, Null)
+  for item in cc.consts { regs[item.0] = item.1 }
+  let temps : Array[Int] = []
+  for ins in cc.code { if ins.op is OpCol || ins.op is OpParam || ins.op is OpEval { temps.push(ins.a) } }
+  let outer : Array[Array[BoundCol]] = []
+  if native && rules_read_outer(expr, cols) { for os in ctx.outer_scopes { outer.push(os.cols) } }
+  ExprProg::{ expr, cols, outer, code: cc.code, nodes: cc.nodes, params: cc.params, has_eval: cc.has_eval, regs, temps, steps: 0, running: false }
+}
+
+fn ExprProg::truth(self : ExprProg, r : Int) -> Int {
+  match self.regs[r] {
+    Null => 3
+    Integer(i) => if i != 0L { 1 } else { 0 }
+    v => if value_to_bool(v) is Some(true) { 1 } else { 0 }
+  }
+}
+
+fn ExprProg::compare(self : ExprProg, a : Int, b : Int, flags : Int, rule : ComparisonRule) -> Int {
+  let x = self.regs[a]
+  let y = self.regs[b]
+  if x is Integer(i) && y is Integer(j) && (flags & cmp_int_direct) != 0 { return if i < j { 0 } else if i > j { 2 } else { 1 } }
+  if x is Null || y is Null {
+    if (flags & cmp_null_eq) == 0 { return 3 }
+    return if x is Null && y is Null { 1 } else { 0 }
+  }
+  let order = compare_with_affinity(x, rule.left, y, rule.right, rule.coll)
+  if order < 0 { 0 } else if order > 0 { 2 } else { 1 }
+}
+
+// Interpreter
+
+let run_no_match : Int = 0
+let run_match : Int = 1
+
+///| Runs from `start`. Returns `run_match`, `run_no_match`, or `-1 - pc` when the
+///| instruction at `pc` needs the tree evaluator; resume at `pc + 1`.
+fn ExprProg::run(self : ExprProg, start : Int, row : Array[Value], params : QueryParams, deferred : Bool) -> Int {
+  let code = self.code
+  let mut pc = start
+  let mut steps = self.steps
+  let mut status = run_no_match
+  while true {
+    let ins = code[pc]
+    let mut jump = false
+    match ins.op {
+      OpMatch => { status = run_match; break }
+      OpNoMatch => break
+      OpEval => { status = -1 - pc; break }
+      OpCol => {
+        // Deferred columns are read, and short rows reported, by the tree evaluator.
+        if deferred || ins.b >= row.length() { status = -1 - pc; break }
+        self.regs[ins.a] = row[ins.b]
+      }
+      OpParam => self.regs[ins.a] = match self.params[ins.b] {
+        Anonymous(idx) | Indexed(idx) => params.get_positional(idx)
+        Named(name) => params.get_named(name)
+      }
+      OpJump => jump = true
+      OpJumpCmp => jump = ((ins.mask >> self.compare(ins.a, ins.b, ins.c, ins.rule)) & 1) != 0
+      OpJumpTruth => jump = ((ins.mask >> self.truth(ins.a)) & 1) != 0
+      OpJumpNull => jump = (self.regs[ins.a] is Null) == (ins.mask != 0)
+    }
+    steps = steps + 1
+    pc = if jump { ins.to } else { pc + 1 }
+  }
+  self.steps = steps
+  status
+}
+
+// WHERE filter
+
+///| Rows that the tree evaluator handles before a program without a place to be kept is
+///| compiled. A predicate that compares pays for its program after 2 to 12 rows, measured as
+///| instructions to compile over instructions saved per row: 9391 / 4785 for three comparisons
+///| under OR, 3683 / 312 for `a + 1 > 0`. A bare column saves nothing. Transitional: remove it
+///| once prepared plans keep the program of every predicate. Shadow mode compiles for the
+///| first row, so that no comparison of the two evaluators depends on the number of rows.
+let rows_before_compiling : Int = if expr_prog_shadow { 0 } else { 8 }
+
+///| Where a statement keeps the program of one of its predicates between executions.
+struct ProgSlot {
+  mut prog : Option[ExprProg]
+  ///| Programs compiled into this slot so far, for tests.
+  mut compiles : Int
+}
+
+fn ProgSlot::new() -> ProgSlot { ProgSlot::{ prog: None, compiles: 0 } }
+
+///| A bound WHERE expression for one execution.
+struct WhereFilter {
+  expr : Expr
+  ///| The array that came with the rows. `DeferredRowStore` keys its slot map by its identity.
+  mut cols : Array[BoundCol]
+  slot : Option[ProgSlot]
+  mut prog : Option[ExprProg]
+  ///| Whether `prog` has no instructions, so that every row goes to the tree evaluator.
+  mut by_tree : Bool
+  mut seen_rows : Int
+}
+
+fn WhereFilter::new(expr : Expr, cols : Array[BoundCol], slot : Option[ProgSlot] = None) -> WhereFilter {
+  WhereFilter::{ expr, cols, slot, prog: None, by_tree: false, seen_rows: 0 }
+}
+
+fn WhereFilter::from_opt(expr : Option[Expr], cols : Array[BoundCol], slot : Option[ProgSlot] = None) -> Option[WhereFilter] {
+  match expr { Some(e) => Some(WhereFilter::new(e, cols, slot=slot)); None => None }
+}
+
+///| Whether resolving a comparison rule for `expr` may read the columns of an outer scope.
+fn rule_reads_outer(expr : Expr, cols : Array[BoundCol]) -> Bool {
+  match expr {
+    Collate(inner, _) | Unary(Plus, inner) | Cast(inner, _) => rule_reads_outer(inner, cols)
+    Column(tbl, name) => !(resolve_column_index(cols, tbl, name) is Ok(Some(_)))
+    Subquery(_) => true
+    _ => false
+  }
+}
+
+///| Whether a comparison compiled for `expr` took its rule from an outer scope.
+fn rules_read_outer(expr : Expr, cols : Array[BoundCol]) -> Bool {
+  match expr {
+    Unary(Not, inner) | IsBool(inner, _, _) => rules_read_outer(inner, cols)
+    Binary(And, lhs, rhs) | Binary(Or, lhs, rhs) => rules_read_outer(lhs, cols) || rules_read_outer(rhs, cols)
+    Binary(op, lhs, rhs) if comparison_truth_mask(op) != 0 => rule_reads_outer(lhs, cols) || rule_reads_outer(rhs, cols)
+    _ => false
+  }
+}
+
+///| Whether the program may run in `ctx`: not while it is running already, and only below
+///| the outer scopes that its comparisons were compiled for.
+fn ExprProg::fits(self : ExprProg, ctx : EvalCtx) -> Bool {
+  if self.running { return false }
+  if self.outer.length() == 0 { return true }
+  if self.outer.length() != ctx.outer_scopes.length() { return false }
+  for i, cols in self.outer { if !physical_equal(cols, ctx.outer_scopes[i].cols) { return false } }
+  true
+}
+
+///| The slot shared by the filters that a correlated subquery sets up for each outer row.
+///| Their expressions are bound again every time and have no identity to go by, so a program
+///| is found by all that it was compiled from: the bound expression and its columns, names
+///| included, here, and the outer scopes in `ExprProg::fits`. Comparing less is wrong: one
+///| text may name an outer column in one subquery and an own column in the next.
+///| Transitional: go by identity once prepared plans keep the filters of a subquery.
+fn WhereFilter::subquery_slot(self : WhereFilter, ctx : EvalCtx) -> Option[ProgSlot] {
+  guard ctx.outer_scopes.length() > 0 && ctx.update_cache is Some(cache) else { return None }
+  for entry in cache {
+    if entry is Some(SubqueryFilter(slot)) && slot.prog is Some(kept) && same_bound_cols(kept.cols, self.cols) &&
+    exprs_structurally_eq(kept.expr, self.expr) { return Some(slot) }
+  }
+  // An expression that does not even match itself, such as one with a subquery, is never found again.
+  if !exprs_structurally_eq(self.expr, self.expr) { return None }
+  let slot = ProgSlot::new()
+  cache.push(Some(SubqueryFilter(slot)))
+  Some(slot)
+}
+
+///| Forgets a program that was not kept, so that the filter serves another execution.
+fn WhereFilter::restart(self : WhereFilter) -> Unit {
+  self.prog = None
+  self.by_tree = false
+  self.seen_rows = 0
+}
+
+///| The program for this execution, or None while the tree evaluator is still cheaper.
+///| A program that reads expression index keys is not kept: they belong to one scan.
+fn WhereFilter::start[C : ReadCatalog](self : WhereFilter, catalog : C, ctx : EvalCtx) -> Option[ExprProg] {
+  let keep = ctx.covering_expressions is None
+  if !(keep && self.slot is Some(_)) && self.seen_rows < rows_before_compiling {
+    self.seen_rows = self.seen_rows + 1
+    return None
+  }
+  let slot = if !keep { None } else if self.slot is Some(_) { self.slot } else { self.subquery_slot(ctx) }
+  if slot is Some(own) && own.prog is Some(kept) && (self.slot is None || physical_equal(kept.expr, self.expr)) && kept.fits(ctx) {
+    if expr_prog_shadow { check_reuse(kept, compile_predicate(catalog, self.expr, self.cols, ctx)) }
+    self.prog = own.prog
+    return self.prog
+  }
+  self.prog = Some(compile_predicate(catalog, self.expr, self.cols, ctx))
+  if slot is Some(own) {
+    own.prog = self.prog
+    own.compiles = own.compiles + 1
+  }
+  self.prog
+}
+
+///| Whether the next row may reach the tree evaluator, which reads per-row context.
+fn WhereFilter::needs_row_ctx(self : WhereFilter) -> Bool {
+  if expr_prog_shadow { return true }
+  match self.prog { Some(prog) => prog.has_eval; None => true }
+}
+
+///| Shadow mode only: whether evaluating `expr` twice may give two answers, including through
+///| IN subqueries, which `expr_has_volatile_call_with_catalog` does not enter.
+fn reads_changing_state[C : ReadCatalog](catalog : C, expr : Expr, ext : CatalogExtHooks) -> Bool {
+  if expr_has_volatile_call_with_catalog(catalog, expr, ext, []) { return true }
+  let found = [false]
+  visit_expr_parts(
+    expr,
+    fn(e) { if !found[0] && reads_changing_state(catalog, e, ext) { found[0] = true } },
+    fn(_) { () },
+    fn(s) { if select_has_volatile_call_with_catalog(catalog, s, ext, []) { found[0] = true } },
+  )
+  found[0]
+}
+
+///| Shadow mode only: a program found again must be, instruction by instruction, the one that
+///| compiling now would give. This keeps what `subquery_slot` compares complete.
+fn check_reuse(kept : ExprProg, fresh : ExprProg) -> Unit {
+  let list = fn(prog : ExprProg) -> String {
+    let out = StringBuilder::new()
+    for ins in prog.code {
+      let op = match ins.op {
+        OpMatch => 0; OpNoMatch => 1; OpJump => 2; OpCol => 3; OpParam => 4; OpEval => 5; OpJumpCmp => 6; OpJumpTruth => 7; OpJumpNull => 8
+      }
+      let coll = match ins.rule.coll { sqlite_verify_core::Collation::Binary => 0; sqlite_verify_core::Collation::NoCase => 1; sqlite_verify_core::Collation::RTrim => 2 }
+      out.write_string("\{op} \{ins.a} \{ins.b} \{ins.c} \{ins.to} \{ins.mask} \{coll};")
+    }
+    out.to_string()
+  }
+  let mut same = list(kept) == list(fresh) && kept.nodes.length() == fresh.nodes.length() && kept.params.length() == fresh.params.length() &&
+  kept.regs.length() == fresh.regs.length() && kept.outer.length() == fresh.outer.length()
+  if same {
+    for i, ins in fresh.code { let rule = kept.code[i].rule; if !rule.left.eq(ins.rule.left) || !rule.right.eq(ins.rule.right) { same = false } }
+    for i, node in fresh.nodes { if !physical_equal(node, kept.nodes[i]) && !exprs_structurally_eq(node, kept.nodes[i]) { same = false } }
+    for i, param in fresh.params { if !param_refs_eq(param, kept.params[i]) { same = false } }
+    for i in 0..<fresh.regs.length() { if !(fresh.regs[i].type_name() == kept.regs[i].type_name() && compare_values(fresh.regs[i], kept.regs[i], sqlite_verify_core::Collation::Binary) == 0) { same = false } }
+  }
+  if !same { panic("reused expression program differs from a new one: " + list(kept) + " / " + list(fresh)) }
+}
+
+fn check_against_tree[C : ReadCatalog](
+  filter : WhereFilter, catalog : C, row : EvalRow, params : QueryParams, ctx : EvalCtx, new : Result[Bool, SqlError],
+) -> Unit {
+  // A handler that interrupted is gone, so a second evaluation would not be interrupted.
+  if new is Err(Runtime("interrupted")) || reads_changing_state(catalog, filter.expr, ctx.ext) { return }
+  // The second evaluation must not advance step counters or progress handlers.
+  let quiet = EvalCtx::{ ..ctx, ext: CatalogExtHooks::{ ..ctx.ext, on_vm_step: None } }
+  let old = eval_predicate(catalog, filter.expr, filter.cols, row, None, params, quiet)
+  let show = fn(r : Result[Bool, SqlError]) { match r { Ok(b) => b.to_string(); Err(e) => e.to_string() } }
+  if show(old) != show(new) { panic("expression program differs from the tree evaluator: " + show(old) + " / " + show(new)) }
+}
+
+///| Whether `row` satisfies the filter. Same results and errors as `eval_predicate`.
+fn WhereFilter::test[C : ReadCatalog](
+  self : WhereFilter, catalog : C, row : EvalRow, params : QueryParams, ctx : EvalCtx,
+) -> Result[Bool, SqlError] {
+  if !self.by_tree {
+    let started = if self.prog is Some(_) { self.prog } else { self.start(catalog, ctx) }
+    if started is Some(prog) {
+      if prog.code.length() > 0 { return self.run_program(prog, catalog, row, params, ctx) }
+      self.by_tree = true
+    }
+  }
+  eval_predicate(catalog, self.expr, self.cols, row, None, params, ctx)
+}
+
+fn WhereFilter::run_program[C : ReadCatalog](
+  self : WhereFilter, prog : ExprProg, catalog : C, row : EvalRow, params : QueryParams, ctx : EvalCtx,
+) -> Result[Bool, SqlError] {
+  debug_assert(!prog.running, "expression program re-entered")
+  prog.running = true
+  prog.steps = 0
+  let deferred = ctx.deferred_rows is Some(store) && store.tables.length() > 0
+  let mut status = prog.run(0, row.values, params, deferred)
+  let mut failure : Option[SqlError] = None
+  while status < 0 {
+    let pc = -1 - status
+    let ins = prog.code[pc]
+    let result = if ins.op is OpEval && ins.b == 1 {
+      eval_comparison_operand(catalog, prog.nodes[ins.c], self.cols, row, None, params, ctx)
+    } else {
+      eval_expr_ctx(catalog, prog.nodes[ins.c], self.cols, row, None, params, ctx)
+    }
+    match result {
+      Ok(v) => prog.regs[ins.a] = v
+      Err(e) => { failure = Some(e); break }
+    }
+    status = prog.run(pc + 1, row.values, params, deferred)
+  }
+  prog.running = false
+  for r in prog.temps { prog.regs[r] = Null }
+  add_vm_steps(ctx.ext, prog.steps)
+  let result = match failure { Some(e) => Err(e); None => Ok(status == run_match) }
+  if expr_prog_shadow { check_against_tree(self, catalog, row, params, ctx, result) }
+  result
+}
