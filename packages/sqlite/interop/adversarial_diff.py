@@ -259,6 +259,29 @@ def fixed_cases():
     yield Case("trigger-effects", "SELECT v FROM audit ORDER BY rowid")
 
 
+def instr_cases():
+    """Each operand pair as text/text, text/blob, blob/text, and blob/blob."""
+    for name, hay, need in (
+        ("continuation-needle-later", "61c3a9", "a9"),
+        ("continuation-needle-first", "a961a9", "a9"),
+        ("continuation-needle-second-match", "a961a962", "a962"),
+        ("continuation-needle-whole", "a9a9", "a9a9"),
+        ("continuation-needle-longer", "a9", "a9a9"),
+        ("invalid-utf8-lead", "c2c261", "c261"),
+        ("invalid-utf8-mixed", "80806180ff62", "ff62"),
+        ("truncated-character-needle", "61e4bda0", "e4bd"),
+        ("needle-longer", "61", "6162"),
+        ("needle-empty", "6162", ""),
+        ("haystack-empty", "", "61"),
+        ("both-empty", "", ""),
+        ("embedded-nul", "61006200", "6200"),
+        ("almost-match-long", "61" * 70 + "c3a9" + "61" * 20 + "62", "61" * 20 + "62"),
+    ):
+        operands = [(f"CAST(X'{value}' AS TEXT)", f"X'{value}'") for value in (hay, need)]
+        columns = ",".join(f"instr({h},{n})" for h in operands[0] for n in operands[1])
+        yield Case(f"instr/{name}", f"SELECT {columns}")
+
+
 def predicate_mutation_cases():
     """Automated predicate-safety mutation suite across index/rowid/IN/DML tuple-IN.
 
@@ -574,7 +597,7 @@ def main():
         if args.driver is None:
             source = Path(__file__).resolve().parent / "adversarial_driver"
             subprocess.run([args.pionc, "build", "-o", driver, source], check=True, timeout=120)
-        cases = [*fixed_cases(), *predicate_mutation_cases(), *generated_cases(args.seed, count)]
+        cases = [*fixed_cases(), *instr_cases(), *predicate_mutation_cases(), *generated_cases(args.seed, count)]
         total = xfails = xpasses = 0
         failures = []
         for mode in ("delete", "wal"):
