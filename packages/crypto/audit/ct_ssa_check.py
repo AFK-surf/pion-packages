@@ -94,7 +94,7 @@ REQUIRED_WIPE_CHECKS = {
     "p256_hmac_step": [("wipe_bytes", {"wipe_bytes": 1}, 1)],
     "p256_sign_with_nonce": [("p256_acc_wipe|inlined", {"p256_acc_wipe": 1, "p256_acc_set": 1}, 1)],
     "p256_public_key": [("p256_acc_wipe|inlined", {"p256_acc_wipe": 1, "p256_acc_set": 1}, 1)],
-    "p256_ecdh": [("p256_acc_wipe|inlined", {"p256_acc_wipe": 1, "p256_acc_set": 1}, 1)],
+    "p256_ecdh": [("p256_acc_wipe|inlined", {"p256_acc_wipe": 1, "p256_acc_set": 1}, 2)],
     "p384_ecdh": [
         ("wipe_u64_arr", {"wipe_u64_arr": 1}, 5),
         ("p384_wipe_point|inlined", {"p384_wipe_point": 3, "wipe_u64_arr": 1}, 11),
