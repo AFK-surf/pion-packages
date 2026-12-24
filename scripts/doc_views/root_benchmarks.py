@@ -20,7 +20,8 @@ ZSTD = "docs/data/zstd_bench.json"
 RANGES = f"{HISTORY}/ranges.csv"
 RETEST = f"{HISTORY}/retest.json"
 TURN = "docs/data/turn_bench.json"
-SOURCES = (RANGES, RETEST, GIF, GIF_LZW_FAST_PATH, GIF_PLAY, PROP, TURN, ZSTD,
+SQLITE_INDEX = "docs/data/sqlite_index_bench.json"
+SOURCES = (RANGES, RETEST, GIF, GIF_LZW_FAST_PATH, GIF_PLAY, PROP, TURN, SQLITE_INDEX, ZSTD,
            *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES, *folio_text_gate.SOURCES,
            *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES, *dtls.SOURCES, *sctp.SOURCES)
 
@@ -529,6 +530,36 @@ def render_sctp(root):
     return lines
 
 
+def render_sqlite_index(root):
+    data = object_fields(read_json(root / SQLITE_INDEX), ("schema_version", "host", "baseline_revision", "pion_compiler_revision", "cases"))
+    schema_version(data["schema_version"], 1)
+    lines = [
+        "## SQLite 索引统计与唯一索引",
+        "",
+        f"在 {data['host']} 上预填同一数据库文件，每组预热 1 轮并交替采样 7 轮。"
+        "计时包含进程启动、执行 SQL、校验输出与回滚。",
+        "",
+        "| 操作 | 行数 | 实现 | CPU 中位数（ms） | Wall 最小值（ms） | Wall p95（ms） | ns/行 | 峰值 RSS（MB） | CPU 相对基线 |",
+        "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for case in data["cases"]:
+        runs = case["results"]
+        validate_head_to_head(warmup=case["warmup"], rounds=case["rounds"], runs=[
+            {"host": data["host"], "input_sha256": case["input_sha256"], "raw_stdout_sha256": case["sha256"]}
+            for _ in runs
+        ])
+        baseline = runs[0]["cpu_median_ms"]
+        for run in runs:
+            lines.append(
+                f"| {case['operation']} | {case['ops']:,} | {run['name']} | "
+                f"{run['cpu_median_ms']:.3f} | {run['min_ms']:.3f} | {run['p95_ms']:.3f} | "
+                f"{run['ns_per_op']:.0f} | {run['peak_rss_bytes'] / 1e6:.2f} | "
+                f"{baseline / run['cpu_median_ms']:.2f}× |"
+            )
+    lines += ["", f"[复现方法](packages/sqlite/bench/README.md) · [原始样本与 SHA-256]({SQLITE_INDEX})"]
+    return lines
+
+
 def render(root):
     ranges, retest = load_history(root)
     lines = [
@@ -546,6 +577,8 @@ def render(root):
         f"  [Folio 报告索引]({REPORTS['folio']})",
         "- Folio Text 覆盖文本提取、选区和输出一致性，按各自语料和参考实现查看。",
         f"  [Folio Text 门禁]({REPORTS['folio_text']}) · [数据索引]({folio_text_gate.SOURCES[0]})",
+        "",
+        *render_sqlite_index(root),
         "",
         *render_turn(root),
         "",
