@@ -241,6 +241,13 @@ private theorem array_get_spec {α : Type u} (a : Pion.Array α) (i : I32) (lo :
   rw [dite_eq_left ⟨lo, by simpa using hi⟩]
   exact spec_ok (by simp [List.get_eq_getElem])
 
+private theorem array_set_spec {α : Type u} (a : Pion.Array α) (i : I32) (x : α) (lo : 0 ≤ i.val) (hi : i.val < a.val.length) :
+    Spec (a.set i x) (fun a' => a'.val = a.val.set i.val.toNat x) := by
+  unfold Pion.Array.set Pion.listSet
+  rw [ite_eq_left ⟨lo, by simpa using hi⟩]
+  simp only [bind_ok]
+  exact spec_ok rfl
+
 private theorem u8_shr6_bounds (b : U8) :
     ∃ s : I32, Pion.I32.shr (Pion.U8.to_int b) 6#i32 = ok s ∧ 0 ≤ s.val ∧ s.val ≤ 3 := by
   unfold Pion.I32.shr
@@ -396,8 +403,8 @@ theorem capsule_decoder_with_policy_inv (limit : Std.I32) (max_known_kind : Opti
   rw [ite_eq_right hnot]
   refine spec_ok ⟨_, rfl, ⟨⟨hlim, by change 0 ≤ (0#i32 : I32).val; decide, by change (0#i32 : I32).val < 16; decide, ?_, ?_, fun _ => rfl, ?_⟩, fun h => by simp at h⟩,
     rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  · show (Pion.Bytes.new 16#i32).val.length = 16
-    simp only [Pion.Bytes.new, Pion.listMake, List.length_replicate]
+  · show (Pion.Array.make 16#i32 (Pion.I32.to_byte 0#i32)).val.length = 16
+    simp only [Pion.Array.make, Pion.listMake, List.length_replicate]
     rfl
   · show (Pion.Array.ofList ([] : List Std.U8)).val.length ≤ limit.val
     simp only [Pion.Array.ofList, List.length_nil]
@@ -511,6 +518,64 @@ private theorem read_varint_spec (data : Pion.Bytes) (offset end_ : I32)
       have hnext := i32_add offset w (by omega) (by omega)
       exact spec_ok (by dsimp only; rw [hnext]; omega)
 
+private theorem bytes_from_array_spec (src : Pion.Array U8) (hmax : src.val.length ≤ 2147483647) :
+    http3.bytes_from_array src = ok ⟨src.val⟩ := by
+  have zero : (0#i32 : I32).val = 0 := rfl
+  unfold http3.bytes_from_array
+  obtain ⟨len, hlen, hlenv⟩ := array_length_spec src hmax
+  rw [hlen, bind_ok]
+  dsimp only
+  have hnew : (Pion.Bytes.new len).val.length = src.val.length := by
+    simp only [Pion.Bytes.new, Pion.listMake, List.length_replicate]; omega
+  have hspec : Spec (http3.bytes_from_array_loop0 len src 0#i32 (Pion.Bytes.new len))
+      (fun r => r.2.val.length = src.val.length ∧
+        ∀ j < src.val.length, r.2.val[j]? = src.val[j]?) := by
+    unfold http3.bytes_from_array_loop0
+    refine spec_loop _ (fun s : I32 × Pion.Bytes => 0 ≤ s.1.val ∧ s.1.val ≤ len.val ∧
+        s.2.val.length = src.val.length ∧
+        ∀ j < s.1.val.toNat, s.2.val[j]? = src.val[j]?)
+      (fun s => (len.val - s.1.val).toNat)
+      (fun r : I32 × Pion.Bytes => r.2.val.length = src.val.length ∧
+        ∀ j < src.val.length, r.2.val[j]? = src.val[j]?)
+      ?_ (0#i32, Pion.Bytes.new len) ⟨by rw [zero], by rw [zero]; omega, hnew,
+        fun j hj => by rw [zero] at hj; simp at hj⟩
+    rintro ⟨i, o⟩ ⟨i0, i1, olen, oall⟩
+    dsimp only at i0 i1 olen oall ⊢
+    unfold http3.bytes_from_array_loop0.body
+    split
+    · rename_i hi
+      change i.val < len.val at hi
+      refine spec_bind (array_get_spec src i i0 (by omega)) (fun b hb => ?_)
+      refine spec_bind (bytes_set_spec o i b i0 (by omega)) (fun o' ho' => ?_)
+      have hs := succ_i32 i i0 (by omega)
+      refine spec_ok ⟨⟨by dsimp only; rw [hs]; omega, by dsimp only; rw [hs]; omega,
+        by rw [ho', List.length_set]; exact olen, ?_⟩, by dsimp only; rw [hs]; omega⟩
+      intro j hj
+      rw [hs] at hj
+      rw [ho']
+      by_cases hji : j < i.val.toNat
+      · rw [List.getElem?_set_ne (by omega)]
+        exact oall j hji
+      · have hj' : j = i.val.toNat := by omega
+        subst hj'
+        rw [List.getElem?_set_self (by omega)]
+        exact hb.symm
+    · rename_i hi
+      change ¬ i.val < len.val at hi
+      refine spec_ok ⟨olen, fun j hj => oall j (by omega)⟩
+  obtain ⟨⟨r1, r2⟩, hr, hlen', hall⟩ := hspec
+  rw [hr, bind_ok]
+  change ok r2 = ok ⟨src.val⟩
+  apply congrArg ok
+  cases r2 with
+  | mk l =>
+    congr 1
+    apply List.ext_getElem (by simpa using hlen')
+    intro j h1 h2
+    have hq := hall j (by simpa using h2)
+    rw [List.getElem?_eq_getElem h1, List.getElem?_eq_getElem h2] at hq
+    exact Option.some.inj hq
+
 private theorem take_header_byte_inv (d : http3.CapsuleDecoder) (b : U8)
     (hinv : DecoderInv d) (hrem : d.remaining.val = 0) :
     Spec (http3.CapsuleDecoder.take_header_byte d b) (fun (res, d') =>
@@ -531,13 +596,13 @@ private theorem take_header_byte_inv (d : http3.CapsuleDecoder) (b : U8)
   have hlt16 : ¬ d.used ≥ 16#i32 := by
     change ¬ (16#i32 : I32).val ≤ d.used.val; omega
   rw [ite_eq_right hlt16]
-  refine spec_bind (bytes_set_spec d.header d.used b hu0 (by rw [hhdr]; omega)) (fun hdr1 hhdr1 => ?_)
+  refine spec_bind (array_set_spec d.header d.used b hu0 (by rw [hhdr]; omega)) (fun hdr1 hhdr1 => ?_)
   have hs := succ_i32 d.used hu0 (by omega)
   set self2 : http3.CapsuleDecoder := { d with header := hdr1, used := Pion.I32.add d.used 1#i32 }
   have hused2 : self2.used.val = d.used.val + 1 := hs
   have hhdr2 : self2.header.val.length = 16 := by rw [hhdr1, List.length_set]; exact hhdr
   have hu2 : 1 ≤ self2.used.val ∧ self2.used.val ≤ 16 := by omega
-  refine spec_bind (bytes_get_spec self2.header 0#i32 (by rw [h0]) (by rw [h0, hhdr2]; omega))
+  refine spec_bind (array_get_spec self2.header 0#i32 (by rw [h0]) (by rw [h0, hhdr2]; omega))
     (fun b0 _ => ?_)
   obtain ⟨s0, hs0, hs0_lo, hs0_hi⟩ := u8_shr6_bounds b0
   rw [hs0, bind_ok]
@@ -552,7 +617,7 @@ private theorem take_header_byte_inv (d : http3.CapsuleDecoder) (b : U8)
       ⟨⟨⟨hlim, by dsimp only; omega, by dsimp only; omega, hhdr2, hpl, fun _ => hpay0, hnotskip⟩, hskip⟩, hrem⟩⟩
   · rw [ite_eq_right hle]
     change ¬ self2.used.val ≤ kw.val at hle
-    refine spec_bind (bytes_get_spec self2.header kw (by omega) (by rw [hhdr2]; omega))
+    refine spec_bind (array_get_spec self2.header kw (by omega) (by rw [hhdr2]; omega))
       (fun bk _ => ?_)
     obtain ⟨s1, hs1, hs1_lo, hs1_hi⟩ := u8_shr6_bounds bk
     rw [hs1, bind_ok]
@@ -566,7 +631,8 @@ private theorem take_header_byte_inv (d : http3.CapsuleDecoder) (b : U8)
         by dsimp only; omega, by dsimp only; omega,
         ⟨⟨⟨hlim, by dsimp only; omega, by dsimp only; omega, hhdr2, hpl, fun _ => hpay0, hnotskip⟩, hskip⟩, hrem⟩⟩
     · rw [ite_eq_right hlt_w]
-      refine spec_bind (read_varint_spec self2.header 0#i32 kw (by rw [hhdr2]; omega)) (fun r1 hr1 => ?_)
+      rw [bytes_from_array_spec self2.header (by rw [hhdr2]; omega), bind_ok]
+      refine spec_bind (read_varint_spec ⟨self2.header.val⟩ 0#i32 kw (by dsimp only; rw [hhdr2]; omega)) (fun r1 hr1 => ?_)
       cases r1 with
       | Err _ =>
         exact spec_ok ⟨rfl, rfl, rfl, rfl, rfl, rfl, hhdr2, hlim,
@@ -574,7 +640,7 @@ private theorem take_header_byte_inv (d : http3.CapsuleDecoder) (b : U8)
       | Ok pair1 =>
         rcases pair1 with ⟨kind, at_⟩
         dsimp only
-        refine spec_bind (read_varint_spec self2.header at_ self2.used (by rw [hhdr2]; omega)) (fun r2 _ => ?_)
+        refine spec_bind (read_varint_spec ⟨self2.header.val⟩ at_ self2.used (by dsimp only; rw [hhdr2]; omega)) (fun r2 _ => ?_)
         cases r2 with
         | Err _ =>
           exact spec_ok ⟨rfl, rfl, rfl, rfl, rfl, rfl, hhdr2, hlim,
@@ -734,64 +800,6 @@ private theorem append_payload_spec (self : http3.CapsuleDecoder) (src : Pion.By
   dsimp only
   rw [hr, bind_ok]
   exact congrArg ok hres
-
-private theorem bytes_from_array_spec (src : Pion.Array U8) (hmax : src.val.length ≤ 2147483647) :
-    http3.bytes_from_array src = ok ⟨src.val⟩ := by
-  have zero : (0#i32 : I32).val = 0 := rfl
-  unfold http3.bytes_from_array
-  obtain ⟨len, hlen, hlenv⟩ := array_length_spec src hmax
-  rw [hlen, bind_ok]
-  dsimp only
-  have hnew : (Pion.Bytes.new len).val.length = src.val.length := by
-    simp only [Pion.Bytes.new, Pion.listMake, List.length_replicate]; omega
-  have hspec : Spec (http3.bytes_from_array_loop0 len src 0#i32 (Pion.Bytes.new len))
-      (fun r => r.2.val.length = src.val.length ∧
-        ∀ j < src.val.length, r.2.val[j]? = src.val[j]?) := by
-    unfold http3.bytes_from_array_loop0
-    refine spec_loop _ (fun s : I32 × Pion.Bytes => 0 ≤ s.1.val ∧ s.1.val ≤ len.val ∧
-        s.2.val.length = src.val.length ∧
-        ∀ j < s.1.val.toNat, s.2.val[j]? = src.val[j]?)
-      (fun s => (len.val - s.1.val).toNat)
-      (fun r : I32 × Pion.Bytes => r.2.val.length = src.val.length ∧
-        ∀ j < src.val.length, r.2.val[j]? = src.val[j]?)
-      ?_ (0#i32, Pion.Bytes.new len) ⟨by rw [zero], by rw [zero]; omega, hnew,
-        fun j hj => by rw [zero] at hj; simp at hj⟩
-    rintro ⟨i, o⟩ ⟨i0, i1, olen, oall⟩
-    dsimp only at i0 i1 olen oall ⊢
-    unfold http3.bytes_from_array_loop0.body
-    split
-    · rename_i hi
-      change i.val < len.val at hi
-      refine spec_bind (array_get_spec src i i0 (by omega)) (fun b hb => ?_)
-      refine spec_bind (bytes_set_spec o i b i0 (by omega)) (fun o' ho' => ?_)
-      have hs := succ_i32 i i0 (by omega)
-      refine spec_ok ⟨⟨by dsimp only; rw [hs]; omega, by dsimp only; rw [hs]; omega,
-        by rw [ho', List.length_set]; exact olen, ?_⟩, by dsimp only; rw [hs]; omega⟩
-      intro j hj
-      rw [hs] at hj
-      rw [ho']
-      by_cases hji : j < i.val.toNat
-      · rw [List.getElem?_set_ne (by omega)]
-        exact oall j hji
-      · have hj' : j = i.val.toNat := by omega
-        subst hj'
-        rw [List.getElem?_set_self (by omega)]
-        exact hb.symm
-    · rename_i hi
-      change ¬ i.val < len.val at hi
-      refine spec_ok ⟨olen, fun j hj => oall j (by omega)⟩
-  obtain ⟨⟨r1, r2⟩, hr, hlen', hall⟩ := hspec
-  rw [hr, bind_ok]
-  change ok r2 = ok ⟨src.val⟩
-  apply congrArg ok
-  cases r2 with
-  | mk l =>
-    congr 1
-    apply List.ext_getElem (by simpa using hlen')
-    intro j h1 h2
-    have hq := hall j (by simpa using h2)
-    rw [List.getElem?_eq_getElem h1, List.getElem?_eq_getElem h2] at hq
-    exact Option.some.inj hq
 
 /-- Byte-by-byte reference step for `http3.CapsuleDecoder`. -/
 def step_byte (d : http3.CapsuleDecoder) (b : U8) :
