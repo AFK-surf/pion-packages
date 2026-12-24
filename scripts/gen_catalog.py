@@ -108,7 +108,7 @@ PACKAGE_META = {
              ["diff", "patch", "myers", "histogram", "unified", "merge", "三路合并"]),
     "djvu": ("markup-docs", "Clean-room DjVu v3 decoder: IFF/DIRM, Z'-Coder, BZZ, JB2 masks, IW44 wavelets, FGbz palette & 3-layer render",
              ["djvu", "iw44", "jb2", "bzz", "wavelet", "document", "bilevel", "color", "cleanroom", "文档"]),
-    "mdns": ("web-net", "Sans-IO mDNS swarm discovery and iroh address lookup: multi-interface, reflector answers, republish dedup",
+    "mdns": ("web-net", "Sans-IO mDNS swarm discovery and iroh address lookup with per-interface IPv4/IPv6 multicast",
              ["mdns", "dns-sd", "multicast", "discovery", "swarm-discovery", "iroh", "local-network", "rfc6762", "局域网发现"]),
     "mainline_dht": ("web-net", "Sans-IO BitTorrent Mainline DHT: strict bencode, KRPC, BEP 42/44, Kademlia queries, socket backoff",
                      ["dht", "mainline", "kademlia", "bittorrent", "krpc", "bencode", "bep44", "bep5", "pkarr", "分布式哈希表"]),
