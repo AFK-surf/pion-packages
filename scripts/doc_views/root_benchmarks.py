@@ -8,7 +8,8 @@ import statistics
 
 from doc_lib.schema import (DocError, finite_number, json_text, key_order, object_fields, read_csv,
                             read_json, schema_version, validate_head_to_head)
-from doc_views import crypto_sha1, dtls, folio_reports, folio_text_gate, pkg_benchmarks, png, sctp, tiff
+from doc_views import (crypto_sha1, djvu, dtls, folio_reports, folio_text_gate, pkg_benchmarks, png, sctp,
+                       tiff)
 
 OUTPUTS = ("BENCHMARKS.md",)
 HISTORY = "docs/data/history/root"
@@ -22,7 +23,8 @@ RETEST = f"{HISTORY}/retest.json"
 TURN = "docs/data/turn_bench.json"
 SOURCES = (RANGES, RETEST, GIF, GIF_LZW_FAST_PATH, GIF_PLAY, PROP, TURN, ZSTD,
            *pkg_benchmarks.HISTORY.values(), *folio_reports.SOURCES, *folio_text_gate.SOURCES,
-           *tiff.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES, *dtls.SOURCES, *sctp.SOURCES)
+           *tiff.SOURCES, *djvu.SOURCES, *png.SOURCES, *crypto_sha1.SOURCES, *dtls.SOURCES,
+           *sctp.SOURCES)
 
 SOURCE_COMMIT = "0e40f34d99e9774099fbc039245088ba772cdb44"
 SOURCE_BLOB = "bc75a15ed2836d0fbe69c2c5e3c0148f967b861a"
@@ -38,6 +40,7 @@ REPORTS = {
     "folio": folio_reports.README,
     "folio_text": folio_text_gate.OUTPUTS[0],
     "tiff": tiff.OUTPUTS[0],
+    "djvu": djvu.OUTPUTS[0],
 }
 QUALITIES = {"matched", "limited-parity", "different-work"}
 
@@ -157,6 +160,32 @@ def render_tiff(root):
     for row in data["inputs"]:
         pion, go = row["pion"]["median_ms"], row["go"]["median_ms"]
         lines.append(f"| `{row['name']}` | {pion:.3f} | {go:.3f} | {go/pion:.2f}× | {direction(go/pion)} |")
+    return lines
+
+
+def render_djvu(root):
+    data = djvu.load(root)
+    rows = [(row, row["ref"]["median_ms"] / row["pion"]["median_ms"]) for row in data["cases"]]
+    verdicts = [direction(ratio) for _, ratio in rows]
+    lines = [
+        "### DjVu 解码",
+        "",
+        f"{data['host']}，两端绑定相同的 {data['pinned_cpus']} 个逻辑核。"
+        f"djvu 0.1.0（`{data['source_rev'][:8]}`），"
+        f"Pion `{data['pionc'][:8]}` release 对 {data['reference']}，后者是机器上已安装的命令行程序，"
+        "只作黑盒调用。两端每次运行都是一个进程，解码一次并向标准输出写 PPM RGB24。"
+        f"预热 {data['warmup']} 轮，交替采样 {data['rounds']} 轮，各输入的输出逐字节一致。"
+        f"{len(rows)} 项中 Pion 快 {verdicts.count('快')} 项，慢 {verdicts.count('慢')} 项，"
+        f"持平 {verdicts.count('持平')} 项。"
+        f"[完整指标]({djvu.OUTPUTS[0]}) · [数据]({djvu.SOURCES[0]})",
+        "",
+        "| 输入 | Pion (ms) | 参考 (ms) | 倍率 | Pion / 参考峰值 RSS (MiB) | 判读 |",
+        "| --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for (row, ratio), verdict in zip(rows, verdicts):
+        pion, ref = row["pion"], row["ref"]
+        lines.append(f"| `{row['name']}` | {pion['median_ms']:.3f} | {ref['median_ms']:.3f} | {ratio:.2f}× | "
+                     f"{pion['peak_rss_mib']:.2f} / {ref['peak_rss_mib']:.2f} | {verdict} |")
     return lines
 
 
@@ -550,6 +579,8 @@ def render(root):
         *render_turn(root),
         "",
         *render_tiff(root),
+        "",
+        *render_djvu(root),
         "",
         *render_gif(root),
         "",

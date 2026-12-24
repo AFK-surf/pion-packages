@@ -1,40 +1,74 @@
 #!/bin/sh
-# Benchmark runner for packages/djvu (pure-Pion --release decode throughput and SHA-256).
-# Optionally set DJVU_REF_CMD to a black-box external reference command accepting `<file> <iters>`,
-# decoding `<iters>` iterations, and writing only the final frame as P6 PPM (RGB24) to stdout.
+# Head-to-head benchmark for packages/djvu.
+#
+# Every timed run, on either side, is one process that reads `inputs/mixed_5p.djvu`, decodes the
+# requested page (or all five pages in order) exactly once and writes binary PPM (P6, RGB24) to
+# stdout. scripts/bench_compare.py interleaves the two sides, hashes every stdout and stops on
+# the first run whose SHA-256 differs from the value recorded below.
+#
+#   sh packages/djvu/bench/run_bench.sh
+#
+#   PIONC           pionc binary (default: pionc)
+#   DJVU_REF        reference page renderer found on PATH and run as a black box
+#                   (default: ddjvu); "none" times the Pion side alone against the same SHA-256
+#   DJVU_WARMUP     warmup rounds per side (default: 1)
+#   DJVU_ROUNDS     measured interleaved rounds per side (default: 11)
+#   DJVU_PIN        command prefix put in front of both sides, e.g. "taskset -c 2"
+#   DJVU_BENCH_OUT  directory that receives one bench_compare.py JSON report per case
+#
+# The input is written by gen_inputs.py (`gen_inputs.py --check inputs/mixed_5p.djvu`).
+# Needs python3 and, for the reference side, the renderer installed on the machine.
 set -eu
 PIONC="${PIONC:-pionc}"
-ITERS="${DJVU_ITERS:-200}"
-REF_CMD="${DJVU_REF_CMD:-}"
+REF="${DJVU_REF:-ddjvu}"
+WARMUP="${DJVU_WARMUP:-1}"
+ROUNDS="${DJVU_ROUNDS:-11}"
+PIN="${DJVU_PIN:-}"
+OUT="${DJVU_BENCH_OUT:-}"
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$DIR/../../.." && pwd)
-FIX="$DIR/../fixtures"
+INPUT="$DIR/inputs/mixed_5p.djvu"
+INPUT_SHA256=ba581daf3c2e6786fc95710b5dca7ff903634b0db3553b1d8563b3d24038e6bc
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
+ACTUAL=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$INPUT")
+if [ "$ACTUAL" != "$INPUT_SHA256" ]; then
+  echo "unexpected input: $INPUT has SHA-256 $ACTUAL" >&2
+  exit 1
+fi
+if [ "$REF" != none ] && ! command -v "$REF" >/dev/null 2>&1; then
+  echo "reference renderer '$REF' is not installed; set DJVU_REF=none to time Pion alone" >&2
+  exit 1
+fi
+
 "$PIONC" build --release -o "$TMP/pion" "$DIR/pion"
 
+# name, page argument, stdout bytes, stdout SHA-256
 run_case() {
   name="$1"
-  rel="$2"
-  pixels="$3"
-  if [ -n "$REF_CMD" ]; then
-    python3 "$ROOT/scripts/bench_compare.py" \
-      --title "DjVu $name -> PPM RGB24 (x$ITERS)" \
-      --impl "ref=$REF_CMD $FIX/$rel $ITERS" \
-      --impl "pion=$TMP/pion decode_ppm $FIX/$rel $ITERS" \
-      --baseline ref --warmup 1 --rounds 5 --bytes $((pixels * 3 * ITERS))
-  else
-    python3 "$ROOT/scripts/bench_compare.py" \
-      --title "DjVu $name -> RGBA8 (x$ITERS)" \
-      --impl "pion=$TMP/pion decode $FIX/$rel $ITERS" \
-      --baseline pion --warmup 1 --rounds 5 --bytes $((pixels * 4 * ITERS))
+  page="$2"
+  bytes="$3"
+  sha="$4"
+  set -- --title "DjVu $name -> PPM RGB24" --warmup "$WARMUP" --rounds "$ROUNDS" \
+    --bytes "$bytes" --expect-sha256 "$sha"
+  if [ "$REF" != none ]; then
+    if [ "$page" = all ]; then
+      set -- "$@" --impl "ref=$PIN $REF -format=ppm $INPUT" --baseline ref
+    else
+      set -- "$@" --impl "ref=$PIN $REF -format=ppm -page=$page $INPUT" --baseline ref
+    fi
   fi
+  set -- "$@" --impl "pion=$PIN $TMP/pion $INPUT $page"
+  if [ -n "$OUT" ]; then
+    set -- "$@" --json-out "$OUT/$name.json"
+  fi
+  python3 "$ROOT/scripts/bench_compare.py" "$@"
 }
 
-run_case "m1/single_text (200x110 bilevel)" "m1/single_text.djvu" $((200 * 110))
-run_case "m2/photo_progressive (70x45 4-chunk IW44)" "m2/photo_progressive.djvu" $((70 * 45))
-run_case "m2/photo_wide_147x40 (147x40 IW44)" "m2/photo_wide_147x40.djvu" $((147 * 40))
-run_case "m2/compound_fg44 (96x60 3-layer FG44)" "m2/compound_fg44.djvu" $((96 * 60))
-run_case "m2/compound_palette (96x60 3-layer FGbz)" "m2/compound_palette.djvu" $((96 * 60))
-run_case "m2/iw_gray_200slices (33x9 200-slice IW44)" "m2/iw_gray_200slices.djvu" $((33 * 9))
+run_case bilevel_text_2480x3508 1 26099537 619ad9cd938b5538f8a64e4be98e6a37f95414b241337ae174073c41c0b530c1
+run_case photo_color_1600x1200 2 5760017 539f4f9ed8e7bd14b27b7b6ced526baaa227ef1f092063f0a81a42f206325f27
+run_case compound_fg44_1654x2339 3 11606135 4ce5771c25e866b4676118ec82d22aaad1a3f5b189a6b1d153ac6064822cd0c5
+run_case compound_fgbz_1240x1754 4 6524897 ba203d92c5b6a8348d37348e70b1b5ad4655c1a49ce0b9d7c9b7b75c048d748a
+run_case photo_gray_1024x1024 5 3145745 cdf5af35bdcdc5a46380a5a13e4e1cbea1d72a7a84d1f9e9dce6c0cd6bc08224
+run_case all_pages_5 all 53136331 262d6f19cc57d742234a9430f5aeddd182818032433b359e41fbf7381e76745f
