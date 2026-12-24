@@ -14,6 +14,7 @@
 #   DJVU_WARMUP     warmup rounds per side (default: 1)
 #   DJVU_ROUNDS     measured interleaved rounds per side (default: 11)
 #   DJVU_PIN        command prefix put in front of both sides, e.g. "taskset -c 2"
+#   DJVU_BASELINE   optional prebuilt Pion benchmark driver for a same-round before/after comparison
 #   DJVU_BENCH_OUT  directory that receives one bench_compare.py JSON report per case
 #
 # The input is written by gen_inputs.py (`gen_inputs.py --check inputs/mixed_5p.djvu`).
@@ -24,6 +25,7 @@ REF="${DJVU_REF:-ddjvu}"
 WARMUP="${DJVU_WARMUP:-1}"
 ROUNDS="${DJVU_ROUNDS:-11}"
 PIN="${DJVU_PIN:-}"
+BASELINE="${DJVU_BASELINE:-}"
 OUT="${DJVU_BENCH_OUT:-}"
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$DIR/../../.." && pwd)
@@ -39,6 +41,11 @@ if [ "$ACTUAL" != "$INPUT_SHA256" ]; then
 fi
 if [ "$REF" != none ] && ! command -v "$REF" >/dev/null 2>&1; then
   echo "reference renderer '$REF' is not installed; set DJVU_REF=none to time Pion alone" >&2
+  exit 1
+fi
+
+if [ -n "$BASELINE" ] && [ ! -x "$BASELINE" ]; then
+  echo "baseline driver '$BASELINE' is not executable" >&2
   exit 1
 fi
 
@@ -58,6 +65,9 @@ run_case() {
     else
       set -- "$@" --impl "ref=$PIN $REF -format=ppm -page=$page $INPUT" --baseline ref
     fi
+  fi
+  if [ -n "$BASELINE" ]; then
+    set -- "$@" --impl "pion_before=$PIN $BASELINE $INPUT $page"
   fi
   set -- "$@" --impl "pion=$PIN $TMP/pion $INPUT $page"
   if [ -n "$OUT" ]; then
