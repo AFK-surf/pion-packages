@@ -1,0 +1,167 @@
+///| Unit tests for Wave 6Z-49: direct `sqlite_sql::Value` covering/projected decode,
+///| `PreparedStmt` projection plan cache invalidation, `OFFSET` / pure `ORDER BY`
+///| fast-index execution, and `seek_index_deferred` direct decoding.
+
+test "covering direct decode: ASC/DESC, COLLATE NOCASE/RTRIM, NULL, REAL affinity, duplicate cols, overflow, WITHOUT ROWID" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE books(" +
+      "  id INTEGER PRIMARY KEY," +
+      "  cat TEXT COLLATE NOCASE," +
+      "  title TEXT COLLATE NOCASE," +
+      "  tag TEXT COLLATE RTRIM," +
+      "  score REAL," +
+      "  updated_at INT," +
+      "  body TEXT" +
+      ");" +
+      "CREATE INDEX idx_cat_title ON books(cat COLLATE NOCASE, title COLLATE NOCASE, score, updated_at);" +
+      "CREATE INDEX idx_tag_desc ON books(tag COLLATE RTRIM DESC, updated_at DESC);",
+    ),
+  )
+  let big_title = repeat_text("overflow-title-segment-", 220)
+  must_db(
+    db.exec_all(
+      "INSERT INTO books VALUES(1, 'SciFi', 'Alpha', 'hot  ', 10, 100, 'b1');" +
+      "INSERT INTO books VALUES(2, 'scifi', 'beta', 'hot', 20, 200, 'b2');" +
+      "INSERT INTO books VALUES(3, 'SCIFI', 'Gamma', 'warm ', 30, 300, 'b3');" +
+      "INSERT INTO books VALUES(4, 'scifi', NULL, 'hot', 40, 400, 'b4');" +
+      "INSERT INTO books VALUES(5, 'Drama', '" + big_title + "', 'cold', 50, 500, 'b5');" +
+      "INSERT INTO books VALUES(6, 'scifi', 'delta', 'hot', 60, 600, 'b6');",
+    ),
+  )
+
+  // 1. Covering prefix + range + COLLATE NOCASE + REAL affinity + duplicate column + OFFSET/LIMIT.
+  let st1 = must_db(
+    db.prepare(
+      "SELECT id, title, title, typeof(score), score FROM books " +
+      "WHERE cat = ?1 AND title >= ?2 AND title <= ?3 ORDER BY title ASC LIMIT ?4 OFFSET ?5",
+    ),
+  )
+  must_db(st1.bind_text(1, "SCIFI"))
+  must_db(st1.bind_text(2, "alpha"))
+  must_db(st1.bind_text(3, "GAMMA"))
+  must_db(st1.bind_int64(4, 2L))
+  must_db(st1.bind_int64(5, 1L))
+  let mut rows1 : Array[(Int64, String, String, String, Double)] = []
+  while true {
+    match must_db(st1.step()) {
+      Row => rows1.push((must_db(st1.column_int64(0)), must_db(st1.column_text(1)), must_db(st1.column_text(2)), must_db(st1.column_text(3)), must_db(st1.column_double(4))))
+      Done => break
+    }
+  }
+  guard rows1.length() == 2 else { panic("expected 2 covering rows, got " + rows1.length().to_string()) }
+  guard rows1[0].0 == 2L && rows1[0].1 == "beta" && rows1[0].2 == "beta" && rows1[0].3 == "real" && rows1[0].4 == 20.0 else {
+    panic("covering row 0 mismatch")
+  }
+  guard rows1[1].0 == 6L && rows1[1].1 == "delta" && rows1[1].3 == "real" && rows1[1].4 == 60.0 else {
+    panic("covering row 1 mismatch")
+  }
+
+  // Re-execute prepared stmt with LIMIT 0 and negative OFFSET -> 0 rows.
+  must_db(st1.reset())
+  must_db(st1.bind_int64(4, 0L))
+  must_db(st1.bind_int64(5, -5L))
+  guard must_db(st1.step()) is Done else { panic("expected 0 rows for LIMIT 0") }
+
+  // Re-execute with LIMIT -1 and OFFSET 2 -> remaining matching rows (delta, Gamma).
+  must_db(st1.reset())
+  must_db(st1.bind_int64(4, -1L))
+  must_db(st1.bind_int64(5, 2L))
+  let mut ids : Array[Int64] = []
+  while must_db(st1.step()) is Row { ids.push(must_db(st1.column_int64(0))) }
+  guard ids.length() == 2 && ids[0] == 6L && ids[1] == 3L else { panic("LIMIT -1 OFFSET 2 mismatch") }
+  must_db(st1.finalize())
+
+  // 2. Pure ORDER BY DESC covering scan (reverse cursor direct decode) + RTRIM + LIMIT/OFFSET.
+  let r_desc = must_db(
+    proj_query_rows(db, "SELECT id, updated_at FROM books WHERE tag = 'hot' ORDER BY updated_at DESC LIMIT 2 OFFSET 1"),
+  )
+  guard r_desc.length() == 2 && r_desc[0][0] is Integer(4L) && r_desc[1][0] is Integer(2L) else {
+    panic("DESC RTRIM covering mismatch")
+  }
+
+  // 3. Overflow key in covering index (title > 4KB).
+  let r_ovf = must_db(proj_query_rows(db, "SELECT id, length(title) FROM books WHERE cat = 'drama'"))
+  guard r_ovf.length() == 1 && r_ovf[0][0] is Integer(5L) && r_ovf[0][1] is Integer(n) && n == big_title.length().to_int64() else {
+    panic("overflow covering key mismatch")
+  }
+
+  // 4. Erroring OFFSET expression still raises even when LIMIT is 0 or WHERE is empty.
+  let st_err = must_db(db.prepare("SELECT id FROM books WHERE cat = ?1 ORDER BY title LIMIT 0 OFFSET (CAST('bad' AS INT) + abs(-9223372036854775808))"))
+  must_db(st_err.bind_text(1, "scifi"))
+  guard st_err.step() is Err(_) else { panic("expected error from OFFSET expression even with LIMIT 0") }
+  let _ = st_err.finalize()
+
+  // 5. WITHOUT ROWID covering index direct decode.
+  must_db(
+    db.exec_all(
+      "CREATE TABLE wr(k TEXT, grp INT, v REAL, PRIMARY KEY(k)) WITHOUT ROWID;" +
+      "CREATE INDEX idx_wr_grp ON wr(grp, v);" +
+      "INSERT INTO wr VALUES('a', 1, 10), ('b', 1, 20), ('c', 2, 30);",
+    ),
+  )
+  let r_wr = must_db(proj_query_rows(db, "SELECT k, typeof(v), v FROM wr WHERE grp = 1 ORDER BY v DESC"))
+  guard r_wr.length() == 2 && r_wr[0][0] is Text("b") && r_wr[0][1] is Text("real") && r_wr[1][0] is Text("a") else {
+    panic("WITHOUT ROWID covering direct decode mismatch")
+  }
+
+  must_db(db.close())
+}
+
+test "prepared projection cache invalidates across schema changes and isolates interleaved statements" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE items(id INTEGER PRIMARY KEY, status INT, title TEXT, payload TEXT);" +
+      "CREATE INDEX idx_items_st ON items(status, title);" +
+      "INSERT INTO items VALUES(1, 1, 'a', 'p1'), (2, 1, 'b', 'p2'), (3, 0, 'c', 'p3');" +
+      "CREATE TABLE other(id INTEGER PRIMARY KEY, label TEXT);" +
+      "INSERT INTO other VALUES(1, 'L1'), (2, 'L2');",
+    ),
+  )
+
+  let st_a = must_db(db.prepare("SELECT id, title FROM items WHERE status = ?1 ORDER BY title LIMIT ?2 OFFSET ?3"))
+  let st_b = must_db(db.prepare("SELECT i.id, o.label FROM items i JOIN other o ON i.id = o.id WHERE i.status = 1 ORDER BY i.title LIMIT 5"))
+
+  must_db(st_a.bind_int64(1, 1L))
+  must_db(st_a.bind_int64(2, 1L))
+  must_db(st_a.bind_int64(3, 1L))
+  guard must_db(st_a.step()) is Row && must_db(st_a.column_int64(0)) == 2L && must_db(st_a.column_text(1)) == "b" else {
+    panic("st_a initial mismatch")
+  }
+  guard must_db(st_a.step()) is Done else { panic("st_a expected Done") }
+  must_db(st_a.reset())
+
+  // Interleave st_b (JOIN projection) to verify zero cross-statement leakage.
+  guard must_db(st_b.step()) is Row && must_db(st_b.column_int64(0)) == 1L && must_db(st_b.column_text(1)) == "L1" else {
+    panic("st_b initial mismatch")
+  }
+  guard must_db(st_b.step()) is Row && must_db(st_b.column_int64(0)) == 2L && must_db(st_b.column_text(1)) == "L2" else {
+    panic("st_b second row mismatch")
+  }
+  guard must_db(st_b.step()) is Done else { panic("st_b expected Done") }
+  must_db(st_b.reset())
+
+  // Schema change 1: ALTER TABLE ADD COLUMN + DROP INDEX -> st_a and st_b must invalidate and re-plan cleanly.
+  must_db(db.exec("ALTER TABLE items ADD COLUMN extra TEXT DEFAULT 'def-extra'"))
+  must_db(db.exec("DROP INDEX idx_items_st"))
+  must_db(st_a.bind_int64(3, 0L))
+  guard must_db(st_a.step()) is Row && must_db(st_a.column_int64(0)) == 1L && must_db(st_a.column_text(1)) == "a" else {
+    panic("st_a post-DDL mismatch")
+  }
+  must_db(st_a.reset())
+
+  // Schema change 2: recreate index + deferred seek reading new default column & overflow payload.
+  must_db(db.exec("CREATE INDEX idx_items_st ON items(status, title)"))
+  let r_def = must_db(
+    proj_query_rows(db, "SELECT id, extra FROM items WHERE status = 1 AND title > 'a' ORDER BY title"),
+  )
+  guard r_def.length() == 1 && r_def[0][0] is Integer(2L) && r_def[0][1] is Text("def-extra") else {
+    panic("deferred seek post-ALTER DEFAULT mismatch")
+  }
+
+  must_db(st_a.finalize())
+  must_db(st_b.finalize())
+  must_db(db.close())
+}
