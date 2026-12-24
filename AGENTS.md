@@ -54,6 +54,7 @@
   pionc add <name> --registry https://github.com/AFK-surf/pion-packages.git
   ```
   正常解析、写入 `pion.lock` 并通过 `pionc check`。
+- 升级 `PION_REV` 时须对现行标签跑 `python3 scripts/check_released_tags.py`：包从自己的发版提交取依赖，依赖修好后，没改源码的下游包也可能要重新发版。提 PR 前和打完标签后各跑一次。
 - 发版集成（新增 / 升级 `index/<name>.toml`）时同一提交内必须执行 `python3 scripts/gen_catalog.py` 重新生成根目录 `catalog.json`（新包请同时在脚本 `PACKAGE_META` 中补齐 `category` / `summary` / `keywords`），并以 `python3 scripts/gen_catalog.py --check` 确认一致。
 
 ### 1.5 零 worktree 污染
@@ -89,6 +90,7 @@ scripts/check_data_packages.py  # 超过 256 KiB 的 `.pion` 文件须登记为�
 scripts/check_path_deps.py      # 包清单依赖一律 `{ path = "../<pkg>" }` 或标准库 `{ std = true }`，禁 `workspace = true`/`git`/`package =`（否则下游根 pin 统一失效；`--self-test` 自测）
 scripts/check_folio_deps.py     # Folio 包组依赖方向与零 invar / 零仓外依赖门禁
 scripts/check_index_compat.py   # 注册表一致性：各包发版时所依赖的版本与 index 现行版本须兼容（既有不一致见只减不增的 `scripts/index_compat_baseline.txt`）、共享大依赖的一族包须同一提交发版（`--self-test` 自测）
+scripts/check_released_tags.py   # 用 `PIONC` 检查索引里每个包的现行标签（连同其依赖）能否编译；标签尚未创建的读 HEAD（需先 `git fetch origin --tags`；CI 不跑）
 scripts/check_release_asserts.py # `--release` 会整句剥离 `debug_assert`：`quic`/`iroh_endpoint`/`iroh_relay`/`tls13` 的测试禁用它，改写 `if !(cond) { panic("msg") }`（CI 另跑这四包的 `pionc test --release`）；其余包禁在其中写可见副作用（存量见只减不增的 `scripts/release_asserts_baseline.txt`；`--self-test` 自测）
 scripts/check_folio_red.sh      # Folio red 测试门禁（判定逻辑 scripts/folio_red_verdict.py，ID 清单 scripts/folio_red_expected.txt）
 ```
