@@ -16,21 +16,25 @@ SIDES = ("ref", "pion_before", "pion")
 def load(root):
     data = object_fields(read_json(root / SOURCES[0]),
                          ("schema_version", "host", "pinned_cpus", "warmup", "rounds", "baseline_rev",
-                          "source_tree", "driver_tree", "pionc", "reference", "encoders", "input", "cases"))
-    schema_version(data["schema_version"], 2)
+                          "source_tree", "driver_tree", "pionc", "reference", "encoders", "inputs", "cases",
+                          "measurement_note", "shared_dictionary_note"))
+    schema_version(data["schema_version"], 3)
     if type(data["pinned_cpus"]) is not int or data["pinned_cpus"] < 1:
         raise DocError(f"{SOURCES[0]}: pinned_cpus must be a positive integer")
     for field in ("baseline_rev", "source_tree", "driver_tree", "pionc"):
         if not isinstance(data[field], str) or not re.fullmatch(r"[0-9a-f]{40}", data[field]):
             raise DocError(f"{SOURCES[0]}: {field} must be a full Git object id")
-    source = object_fields(data["input"], ("path", "bytes", "sha256"))
-    blob = (root / repo_path(source["path"])).read_bytes()
-    if (len(blob), sha256(blob).hexdigest()) != (source["bytes"], source["sha256"]):
-        raise DocError(f"{SOURCES[0]}: {source['path']} is not the measured input")
+    hashes = set()
+    for source in key_order(data["inputs"], "path"):
+        object_fields(source, ("path", "bytes", "sha256"))
+        blob = (root / repo_path(source["path"])).read_bytes()
+        if (len(blob), sha256(blob).hexdigest()) != (source["bytes"], source["sha256"]):
+            raise DocError(f"{SOURCES[0]}: {source['path']} is not the measured input")
+        hashes.add(source["sha256"])
     for row in key_order(data["cases"], "name"):
         object_fields(row, ("name", "page", "content", "stdout_bytes", "input_sha256",
                             "raw_stdout_sha256", *SIDES, "unpinned_median_ms"))
-        if row["input_sha256"] != source["sha256"]:
+        if row["input_sha256"] not in hashes:
             raise DocError(f"{SOURCES[0]}: {row['name']} was not measured on the recorded input")
         if type(row["stdout_bytes"]) is not int or row["stdout_bytes"] <= 0:
             raise DocError(f"{SOURCES[0]}: {row['name']} needs a positive stdout size")
@@ -57,7 +61,9 @@ def validate(root):
 
 def render(root):
     data = load(root)
-    source, cases = data["input"], data["cases"]
+    cases = data["cases"]
+    inputs = ", ".join(f"`{source['path'].rsplit('/', 1)[1]}` ({source['bytes']:,} bytes)"
+                       for source in data["inputs"])
     cpus = "one logical CPU" if data["pinned_cpus"] == 1 else f"the same {data['pinned_cpus']} logical CPUs"
     lines = [
         f"{data['host']}, all runs pinned to {cpus}. The reference is {data['reference']}, an installed "
@@ -65,9 +71,12 @@ def render(root):
         f"Pion after uses decoder tree `{data['source_tree'][:8]}` and driver tree `{data['driver_tree'][:8]}`. "
         f"Both Pion builds use `pionc build --release` at `{data['pionc'][:8]}`.",
         f"Each run is one process that decodes the page once (`all`: every page in order) from "
-        f"`{source['path'].rsplit('/', 1)[1]}` ({source['bytes']:,} bytes) and writes PPM RGB24 to "
+        f"{inputs} and writes PPM RGB24 to "
         f"stdout; {data['warmup']} warmup and {data['rounds']} interleaved rounds. "
-        "All three write the same bytes in every case; MB/s counts those bytes.",
+        "All three write the same bytes in every case. MB/s counts those bytes.",
+        "",
+        data["measurement_note"],
+        data["shared_dictionary_note"],
         "",
         "| Case | Page | | Median (ms) | Min (ms) | P95 (ms) | MB/s | Peak RSS (MiB) | Speed vs reference |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -91,8 +100,9 @@ def render(root):
         before, after = row["pion_before"], row["pion"]
         time_ratio = after["median_ms"] / before["median_ms"]
         rss_ratio = after["peak_rss_mib"] / before["peak_rss_mib"]
-        lines.append(f"| `{row['name']}` | {time_ratio - 1:+.1%} | {1 / time_ratio - 1:+.1%} | "
-                     f"{rss_ratio - 1:+.1%} |")
+        lines.append(f"| `{row['name']}` | {after['median_ms'] - before['median_ms']:+.3f} ms "
+                     f"({time_ratio - 1:+.1%}) | {1 / time_ratio - 1:+.1%} | "
+                     f"{after['peak_rss_mib'] - before['peak_rss_mib']:+.2f} MiB ({rss_ratio - 1:+.1%}) |")
     lines += [
         "",
         f"Pion is behind in {behind} of {len(cases)} cases. Not pinned, the same run gave "

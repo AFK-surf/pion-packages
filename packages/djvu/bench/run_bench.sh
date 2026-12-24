@@ -1,8 +1,8 @@
 #!/bin/sh
 # Head-to-head benchmark for packages/djvu.
 #
-# Every timed run, on either side, is one process that reads `inputs/mixed_5p.djvu`, decodes the
-# requested page (or all five pages in order) exactly once and writes binary PPM (P6, RGB24) to
+# Every timed run, on either side, is one process that reads the given input document, decodes the
+# requested page (or all pages in order) exactly once and writes binary PPM (P6, RGB24) to
 # stdout. scripts/bench_compare.py interleaves the two sides, hashes every stdout and stops on
 # the first run whose SHA-256 differs from the value recorded below.
 #
@@ -34,11 +34,18 @@ INPUT_SHA256=ba581daf3c2e6786fc95710b5dca7ff903634b0db3553b1d8563b3d24038e6bc
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-ACTUAL=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$INPUT")
-if [ "$ACTUAL" != "$INPUT_SHA256" ]; then
-  echo "unexpected input: $INPUT has SHA-256 $ACTUAL" >&2
-  exit 1
-fi
+check_input() {
+  actual=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1")
+  if [ "$actual" != "$2" ]; then
+    echo "unexpected input: $1 has SHA-256 $actual" >&2
+    exit 1
+  fi
+}
+
+check_input "$INPUT" "$INPUT_SHA256"
+SHARED_INPUT="$DIR/inputs/shared_djbz_10p.djvu"
+check_input "$SHARED_INPUT" 0927c385a22a5f978739fed0b6643d2f9e8d92babf3c8b7bfa9caf48cd419e56
+
 if [ "$REF" != none ] && ! command -v "$REF" >/dev/null 2>&1; then
   echo "reference renderer '$REF' is not installed; set DJVU_REF=none to time Pion alone" >&2
   exit 1
@@ -82,3 +89,5 @@ run_case compound_fg44_1654x2339 3 11606135 4ce5771c25e866b4676118ec82d22aaad1a3
 run_case compound_fgbz_1240x1754 4 6524897 ba203d92c5b6a8348d37348e70b1b5ad4655c1a49ce0b9d7c9b7b75c048d748a
 run_case photo_gray_1024x1024 5 3145745 cdf5af35bdcdc5a46380a5a13e4e1cbea1d72a7a84d1f9e9dce6c0cd6bc08224
 run_case all_pages_5 all 53136331 262d6f19cc57d742234a9430f5aeddd182818032433b359e41fbf7381e76745f
+INPUT="$SHARED_INPUT"
+run_case shared_djbz_10p all 236295 abff8d44fb046712622980f70ff0b5e4d2c59b66c6cd10a8d215e4d29aace37a

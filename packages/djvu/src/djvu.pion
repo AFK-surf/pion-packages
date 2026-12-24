@@ -15,6 +15,8 @@ pub enum DjvuError {
   MissingComponent(String)
   ///| The page index is outside `0 .. page_count - 1`.
   PageOutOfRange
+  ///| The caller cancelled decoding.
+  Cancelled
 }
 
 ///|
@@ -26,6 +28,7 @@ pub fn DjvuError::to_string(self : DjvuError) -> String {
     Unsupported => "djvu: unsupported feature"
     LimitExceeded => "djvu: limit exceeded"
     MissingComponent(id) => "djvu: missing component: " + id
+    Cancelled => "djvu: cancelled"
     PageOutOfRange => "djvu: page out of range"
   }
 }
@@ -109,10 +112,48 @@ enum DocStorage {
   Indirect(Directory, Map[String, ImmBytes])
 }
 
+let DJBZ_CACHE_ENTRIES : Int = 8
+let DJBZ_CACHE_BYTES : Int64 = 16777216L
+
+struct CachedDictionary {
+  component : Int
+  start : Int
+  end : Int
+  retained_bytes : Int64
+  shapes : Array[Jb2Shape]
+}
+
+struct DictionaryDecode {
+  cache : Array[CachedDictionary]
+  mut used : Option[CachedDictionary]
+}
+
+fn DictionaryDecode::commit(self : DictionaryDecode) -> Unit {
+  if self.used is Some(entry) {
+    for i in 0..<self.cache.length() {
+      let other = self.cache[i]
+      if other.component == entry.component && other.start == entry.start && other.end == entry.end {
+        let _ = self.cache.remove(i)
+        break
+      }
+    }
+    let mut bytes = entry.retained_bytes
+    for other in self.cache {
+      bytes += other.retained_bytes
+    }
+    while bytes > DJBZ_CACHE_BYTES || self.cache.length() >= DJBZ_CACHE_ENTRIES {
+      let removed = self.cache.remove(0)
+      bytes -= removed.retained_bytes
+    }
+    self.cache.push(entry)
+  }
+}
+
 ///| A parsed document. Holds the input bytes and the page table; decodes nothing up front.
 pub struct Document {
   storage : DocStorage
   limits : Limits
+  dictionaries : Array[CachedDictionary]
 }
 
 ///| The page mask, already turned for display. One bit per pixel, most significant bit first,
@@ -156,18 +197,22 @@ let PAGE_MAX_INCL_VISITS : Int = 256
 let PAGE_MAX_CHUNKS : Int = 4096
 
 ///| Opens a single-page file or a bundled multi-page file from a snapshot of the input.
+///| For a read-only file mapping, keep the mapped file free of concurrent truncation and in-place
+///| writes for as long as the mapping is used.
 pub fn Document::open(data : Bytes, limits : Limits) -> Result[Document, DjvuError] {
   Document::open_immutable(data.to_imm(), limits)
 }
 
 ///| Opens a single-page or bundled file, sharing the caller's immutable buffer.
+///| For a read-only file mapping, the caller must keep the mapped file free of truncation and
+///| in-place writes for the lifetime of the document.
 pub fn Document::open_immutable(data : ImmBytes, limits : Limits) -> Result[Document, DjvuError] {
   let outer = match parse_outer_form(data) {
     Ok(f) => f
     Err(e) => return Err(e)
   }
   if outer.secondary_id == TAG_DJVU {
-    return Ok(Document::{ storage: DocStorage::SinglePage(data, outer.body_start, outer.body_end), limits })
+    return Ok(Document::{ storage: DocStorage::SinglePage(data, outer.body_start, outer.body_end), limits, dictionaries: [] })
   }
   if outer.secondary_id == TAG_DJVM {
     let dir = match parse_djvm_directory(data, outer.body_start, outer.body_end, limits) {
@@ -177,7 +222,7 @@ pub fn Document::open_immutable(data : ImmBytes, limits : Limits) -> Result[Docu
     if !dir.bundled {
       return Err(DjvuError::Malformed)
     }
-    return Ok(Document::{ storage: DocStorage::Bundled(data, dir), limits })
+    return Ok(Document::{ storage: DocStorage::Bundled(data, dir), limits, dictionaries: [] })
   }
   if outer.secondary_id == TAG_DJVI || outer.secondary_id == TAG_THUM {
     return Err(DjvuError::Malformed)
@@ -239,7 +284,7 @@ pub fn Document::open_indirect(
       None => ()
     }
   }
-  Ok(Document::{ storage: DocStorage::Indirect(dir, owned), limits })
+  Ok(Document::{ storage: DocStorage::Indirect(dir, owned), limits, dictionaries: [] })
 }
 
 ///| Number of pages in the document.
@@ -254,6 +299,7 @@ pub fn Document::page_count(self : Document) -> Int {
 struct PageBuilder {
   mut info : Option[PageInfo]
   mut djbz : Option[ChunkSlice]
+  mut dictionary_component : Option[Int]
   mut sjbz : Option[ChunkSlice]
   bg44 : Array[ChunkSlice]
   fg44 : Array[ChunkSlice]
@@ -269,6 +315,7 @@ fn Document::collect_chunks(
   start : Int,
   end : Int,
   depth : Int,
+  component : Int,
   active_ids : Array[String],
   out : PageBuilder,
 ) -> Result[Unit, DjvuError] {
@@ -302,6 +349,9 @@ fn Document::collect_chunks(
         return Err(DjvuError::Malformed)
       }
       out.djbz = Some(ChunkSlice::{ data: buf, start: c.payload_start, end: c.payload_end })
+      if depth > 0 {
+        out.dictionary_component = Some(component)
+      }
     } else if c.id == TAG_SJBZ {
       if out.sjbz is Some(_) {
         return Err(DjvuError::Malformed)
@@ -349,7 +399,7 @@ fn Document::collect_chunks(
             return Err(DjvuError::Malformed)
           }
           active_ids.push(target_id)
-          let r = self.collect_chunks(data, form.body_start, form.body_end, depth + 1, active_ids, out)
+          let r = self.collect_chunks(data, form.body_start, form.body_end, depth + 1, entry_idx, active_ids, out)
           let _ = active_ids.pop()
           match r {
             Ok(_) => ()
@@ -357,8 +407,9 @@ fn Document::collect_chunks(
           }
         }
         Indirect(dir, comps) => {
-          if !dir.by_id.contains(target_id) {
-            return Err(DjvuError::Malformed)
+          let entry_idx = match dir.by_id.get(target_id) {
+            Some(i) => i
+            None => return Err(DjvuError::Malformed)
           }
           let comp_bytes = match comps.get(target_id) {
             Some(b) => b
@@ -372,7 +423,7 @@ fn Document::collect_chunks(
             return Err(DjvuError::Malformed)
           }
           active_ids.push(target_id)
-          let r = self.collect_chunks(comp_bytes, form.body_start, form.body_end, depth + 1, active_ids, out)
+          let r = self.collect_chunks(comp_bytes, form.body_start, form.body_end, depth + 1, entry_idx, active_ids, out)
           let _ = active_ids.pop()
           match r {
             Ok(_) => ()
@@ -392,6 +443,7 @@ fn Document::resolve_page(self : Document, page : Int) -> Result[PageChunks, Djv
   let builder = PageBuilder::{
     info: None,
     djbz: None,
+    dictionary_component: None,
     sjbz: None,
     bg44: [],
     fg44: [],
@@ -402,7 +454,7 @@ fn Document::resolve_page(self : Document, page : Int) -> Result[PageChunks, Djv
   }
   let active_ids : Array[String] = []
   let res = match self.storage {
-    SinglePage(data, bstart, bend) => self.collect_chunks(data, bstart, bend, 0, active_ids, builder)
+    SinglePage(data, bstart, bend) => self.collect_chunks(data, bstart, bend, 0, -1, active_ids, builder)
     Bundled(data, dir) => {
       let entry = dir.entries[dir.page_indices[page]]
       let form = match parse_form_at(data, entry.offset) {
@@ -413,7 +465,7 @@ fn Document::resolve_page(self : Document, page : Int) -> Result[PageChunks, Djv
         return Err(DjvuError::Malformed)
       }
       active_ids.push(entry.id)
-      self.collect_chunks(data, form.body_start, form.body_end, 0, active_ids, builder)
+      self.collect_chunks(data, form.body_start, form.body_end, 0, -1, active_ids, builder)
     }
     Indirect(dir, comps) => {
       let entry = dir.entries[dir.page_indices[page]]
@@ -429,7 +481,7 @@ fn Document::resolve_page(self : Document, page : Int) -> Result[PageChunks, Djv
         return Err(DjvuError::Malformed)
       }
       active_ids.push(entry.id)
-      self.collect_chunks(comp_bytes, form.body_start, form.body_end, 0, active_ids, builder)
+      self.collect_chunks(comp_bytes, form.body_start, form.body_end, 0, -1, active_ids, builder)
     }
   }
   match res {
@@ -443,6 +495,7 @@ fn Document::resolve_page(self : Document, page : Int) -> Result[PageChunks, Djv
   Ok(PageChunks::{
     info,
     djbz: builder.djbz,
+    dictionary_component: builder.dictionary_component,
     sjbz: builder.sjbz,
     colors: ColorChunks::{ bg44: builder.bg44, fg44: builder.fg44, fgbz: builder.fgbz },
     has_unsupported_layer: builder.has_unsupported_layer,
@@ -485,7 +538,36 @@ pub fn Document::page_kind(self : Document, page : Int) -> Result[PageKind, Djvu
   }
 }
 
-fn decode_page_mask_layer(pc : PageChunks, record_blits : Bool, limits : Limits) -> Result[MaskLayer, DjvuError] {
+fn DictionaryDecode::load(
+  self : DictionaryDecode,
+  chunk : ChunkSlice,
+  component : Option[Int],
+  limits : Limits,
+  is_cancelled : () -> Bool,
+) -> Result[Array[Jb2Shape], DjvuError] {
+  if component is Some(id) {
+    for item in self.cache {
+      if item.component == id && item.start == chunk.start && item.end == chunk.end {
+        self.used = Some(item)
+        return Ok(item.shapes)
+      }
+    }
+  }
+  let shapes = jb2_decode_dict(chunk.data, chunk.start, chunk.end, limits, is_cancelled)?
+  if component is Some(id) {
+    let mut retained_bytes = 0L
+    for shape in shapes {
+      // Charge shape metadata and array slots as well as backing pixel bytes.
+      retained_bytes += 64L + shape.pixels.length().to_int64()
+    }
+    if retained_bytes <= DJBZ_CACHE_BYTES {
+      self.used = Some(CachedDictionary::{ component: id, start: chunk.start, end: chunk.end, retained_bytes, shapes })
+    }
+  }
+  Ok(shapes)
+}
+
+fn decode_page_mask_layer(pc : PageChunks, record_blits : Bool, limits : Limits, dictionaries : DictionaryDecode, is_cancelled : () -> Bool) -> Result[MaskLayer, DjvuError] {
   let area = pc.info.width.to_int64() * pc.info.height.to_int64()
   if area > limits.max_page_pixels {
     return Err(DjvuError::LimitExceeded)
@@ -511,7 +593,7 @@ fn decode_page_mask_layer(pc : PageChunks, record_blits : Bool, limits : Limits)
     }
     Some(sjbz) => {
       let dict = match pc.djbz {
-        Some(d) => match jb2_decode_dict(d.data, d.start, d.end, limits) {
+        Some(d) => match dictionaries.load(d, pc.dictionary_component, limits, is_cancelled) {
           Ok(lib) => Some(lib)
           Err(e) => return Err(e)
         }
@@ -526,6 +608,7 @@ fn decode_page_mask_layer(pc : PageChunks, record_blits : Bool, limits : Limits)
         dict,
         record_blits,
         limits,
+        is_cancelled,
       )
     }
   }
@@ -536,15 +619,25 @@ fn decode_page_mask_layer(pc : PageChunks, record_blits : Bool, limits : Limits)
 ///| (`Smmr`/`BGjp`/`FGjp`) is present (in which case returns `Err(DjvuError::Unsupported)`).
 ///| When `Sjbz` is present, decodes the available JB2 mask even if other layer chunks are unsupported.
 pub fn Document::decode_page_mask(self : Document, page : Int) -> Result[Mask, DjvuError] {
+  self.decode_page_mask_with_cancel(page, never_cancel)
+}
+
+///| Decodes a page mask and stops if the callback returns true.
+pub fn Document::decode_page_mask_with_cancel(self : Document, page : Int, is_cancelled : () -> Bool) -> Result[Mask, DjvuError] {
+  if is_cancelled() { return Err(DjvuError::Cancelled) }
   let pc = match self.resolve_page(page) {
     Ok(v) => v
     Err(e) => return Err(e)
   }
-  let layer = match decode_page_mask_layer(pc, false, self.limits) {
+  let dictionaries = DictionaryDecode::{ cache: self.dictionaries, used: None }
+  let layer = match decode_page_mask_layer(pc, false, self.limits, dictionaries, is_cancelled) {
     Ok(v) => v
     Err(e) => return Err(e)
   }
-  rotate_mask(layer.width, layer.height, layer.bits, layer.stride, pc.info.orientation)
+  let mask = rotate_mask(layer.width, layer.height, layer.bits, layer.stride, pc.info.orientation, is_cancelled)?
+  if is_cancelled() { return Err(DjvuError::Cancelled) }
+  dictionaries.commit()
+  Ok(mask)
 }
 
 ///| Rendering options for `Document::decode_page_rgba_with`.
@@ -560,6 +653,12 @@ pub fn RenderOptions::default() -> RenderOptions {
 
 ///| Renders a page at its stored resolution with explicit rendering options.
 pub fn Document::decode_page_rgba_with(self : Document, page : Int, options : RenderOptions) -> Result[Rgba, DjvuError] {
+  self.decode_page_rgba_with_cancel(page, options, never_cancel)
+}
+
+///| Decodes a page rgba and stops if the callback returns true.
+pub fn Document::decode_page_rgba_with_cancel(self : Document, page : Int, options : RenderOptions, is_cancelled : () -> Bool) -> Result[Rgba, DjvuError] {
+  if is_cancelled() { return Err(DjvuError::Cancelled) }
   let pc = match self.resolve_page(page) {
     Ok(v) => v
     Err(e) => return Err(e)
@@ -577,22 +676,25 @@ pub fn Document::decode_page_rgba_with(self : Document, page : Int, options : Re
     Err(e) => return Err(e)
   }
   let has_color = pc.colors.bg44.length() > 0 || pc.colors.fg44.length() > 0 || pc.colors.fgbz is Some(_)
-  if has_color {
-    return compose_page(pc.info, pc, self.limits, options.apply_gamma)
+  let dictionaries = DictionaryDecode::{ cache: self.dictionaries, used: None }
+  let rgba = if has_color {
+    compose_page(pc.info, pc, self.limits, options.apply_gamma, dictionaries, is_cancelled)?
+  } else {
+    let layer = decode_page_mask_layer(pc, false, self.limits, dictionaries, is_cancelled)?
+    let mask = rotate_mask(layer.width, layer.height, layer.bits, layer.stride, pc.info.orientation, is_cancelled)?
+    mask_to_bilevel_rgba(mask, is_cancelled)?
   }
-  let layer = match decode_page_mask_layer(pc, false, self.limits) {
-    Ok(v) => v
-    Err(e) => return Err(e)
-  }
-  let mask = match rotate_mask(layer.width, layer.height, layer.bits, layer.stride, pc.info.orientation) {
-    Ok(v) => v
-    Err(e) => return Err(e)
-  }
-  mask_to_bilevel_rgba(mask)
+  if is_cancelled() { return Err(DjvuError::Cancelled) }
+  dictionaries.commit()
+  Ok(rgba)
 }
 
 ///| Renders a page at its stored resolution.
 ///| Supports all four page kinds (`Blank`, `Bilevel`, `Photo`, `Compound`).
 pub fn Document::decode_page_rgba(self : Document, page : Int) -> Result[Rgba, DjvuError] {
   self.decode_page_rgba_with(page, RenderOptions::default())
+}
+
+fn never_cancel() -> Bool {
+  false
 }

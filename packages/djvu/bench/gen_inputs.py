@@ -13,6 +13,8 @@ as black boxes) and bundles them into one multi-page document:
 
     gen_inputs.py OUT.djvu          write the bundle
     gen_inputs.py --check FILE      regenerate and compare with FILE byte for byte
+    gen_inputs.py --shared OUT      bundle ten pages using one original JB2 fixture dictionary
+    gen_inputs.py --shared --check FILE  verify the shared-dictionary bundle
 
 No external image, font or document is used. The committed `inputs/mixed_5p.djvu` was written
 by this script with the encoder version recorded in docs/data/djvu_bench.json; another encoder
@@ -20,6 +22,7 @@ version may produce different bytes, in which case `--check` fails and the commi
 the benchmark input.
 """
 import os
+from pathlib import Path
 import shutil
 import struct
 import subprocess
@@ -289,7 +292,34 @@ def build(out_path):
     return data
 
 
+def build_shared():
+    """Alternate the two original glyph pages that reference the fixture dictionary."""
+    fixtures = Path(__file__).resolve().parent.parent / "fixtures" / "m1" / "indirect"
+    with tempfile.TemporaryDirectory(prefix="djvu-shared-bench-") as directory:
+        tmp = Path(directory)
+        shutil.copyfile(fixtures / "shared.iff", tmp / "shared.iff")
+        pages = []
+        for i in range(10):
+            page = tmp / ("shared-%02d.djvu" % (i + 1))
+            shutil.copyfile(fixtures / ("p000%d.djvu" % (1 if i % 2 == 0 else 3)), page)
+            pages.append(str(page))
+        bundle = tmp / "shared_djbz_10p.djvu"
+        run("djvm", "-c", str(bundle), *pages)
+        return bundle.read_bytes()
+
+
 def main(argv):
+    if argv[1:2] == ["--shared"]:
+        if len(argv) == 3:
+            data = build_shared()
+            Path(argv[2]).write_bytes(data)
+            print("%d bytes" % len(data))
+            return 0
+        if len(argv) == 4 and argv[2] == "--check":
+            if build_shared() != Path(argv[3]).read_bytes():
+                raise SystemExit("regenerated shared bundle differs from " + argv[3])
+            print("ok: regenerated shared bundle is byte-identical")
+            return 0
     if len(argv) == 3 and argv[1] == "--check":
         if build(None) != open(argv[2], "rb").read():
             raise SystemExit("regenerated bundle differs from " + argv[2])
