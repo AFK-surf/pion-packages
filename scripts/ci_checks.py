@@ -58,11 +58,11 @@ _BUILTIN_WHITELIST_RE = re.compile(
 
 
 def check_predicate_safety_ssot() -> list[str]:
-    """Ensure predicate purity/infallibility whitelists live only in predicate_safety.pion."""
+    """Ensure the function whitelist lives only in plan_facts.pion."""
     src_dir = Path("packages/sqlite_sql/src")
     errors: list[str] = []
     for path in sorted(src_dir.glob("*.pion")):
-        if path.name in ("predicate_safety.pion", "eval.pion") or path.name.endswith("_test.pion"):
+        if path.name in ("plan_facts.pion", "eval.pion") or path.name.endswith("_test.pion"):
             continue
         lines = path.read_text(encoding="utf-8").splitlines()
         cur_fn = ""
@@ -81,12 +81,12 @@ def check_predicate_safety_ssot() -> list[str]:
             ):
                 errors.append(
                     f"{path}:{cur_start}: duplicate predicate purity whitelist in `{cur_fn}` "
-                    f"(use packages/sqlite_sql/src/predicate_safety.pion)"
+                    f"(use packages/sqlite_sql/src/plan_facts.pion)"
                 )
 
         for lineno, line in enumerate(lines, 1):
             m_bad = _PRED_PURITY_FN_RE.match(line)
-            if m_bad:
+            if m_bad and path.name != "predicate_safety.pion":
                 errors.append(
                     f"{path}:{lineno}: forbidden predicate purity helper `{m_bad.group(1)}` "
                     f"outside predicate_safety.pion"
