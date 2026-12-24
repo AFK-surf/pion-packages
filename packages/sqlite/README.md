@@ -123,6 +123,10 @@ pionc run --target wasm32 packages/sqlite/wasm_smoke
 python3 scripts/check_path_deps.py
 ```
 
+Test files that open files on disk or use system randomness are listed as
+`native` under `[targets]` in `pion.toml`, because the Wasm32 host has neither.
+The other test files also run on Wasm32.
+
 Build `tools/sqlite_oracle/build.sh` and the SQLite 3.55.0 shell from the same
 amalgamation. Run `python3 packages/sqlite/interop/run.py --oracle /path/to/sqlite3`
 to check both file directions, including an uncheckpointed WAL written by
