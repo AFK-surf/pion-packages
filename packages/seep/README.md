@@ -277,13 +277,13 @@ in the preceding epoch namespace so offline members can authenticate it and open
 their own new epoch envelope. `BlindKeys::seal_handoff` returns one object per
 operation to create in the preceding namespace. `BlindKeys::catch_up` lists
 those objects through `BlindStore`, verifies the signed graph and opens each
-new epoch before following its prefix.
+new epoch before following its prefix. Reuse its result to skip old ones.
 
 A writer uploads content before publishing a reference. Supply one pack at a
-time when requested by the replica. ChaCha20-Poly1305 sealing keeps at most one
-4 MiB pack buffer. Packs with fewer than 16 bytes after the first chunk need a
-temporary chunk buffer. Immutable log objects use
-ChaCha20-Poly1305 with a per-object key.
+time when requested. `BeginBlob` skips an available blob; to repair one, call
+`observe_missing_blob` first. ChaCha20-Poly1305 keeps at most one
+4 MiB pack buffer. Immutable log objects use
+it with a per-object key.
 The authenticated manifest carries the detached chunk tags. The same epoch
 key, domain, and digest give the same derived blob key on retry. Ed25519-signed,
 hash-linked segments (only from active read-write members; 172 bytes of overhead
