@@ -762,9 +762,13 @@ def check_journal_deleted_by_another(oracle, exe, directory):
         ))
         first, second, writer = connect(engine, db), connect(peer, db), connect("C", db)
         try:
+            # Starting up, the SQLite shell reads the file under a SHARED lock. Wait for that to end.
+            for conn in (first, second, writer):
+                assert ask(conn, "SELECT 1") == "1"
             assert ask(first, f"PRAGMA journal_mode={mode}") == mode
-            assert ask(first, insert) == "OK" and journal.exists()
-            assert ask(second, insert) == "OK" and not journal.exists()
+            kept = [ask(first, insert), journal.exists()]
+            deleted = [ask(second, insert), not journal.exists()]
+            assert kept == deleted == ["OK", True], (mode, engine, peer, kept, deleted)
             if then == "crash":
                 # A third writer dies halfway and leaves a hot journal: only the sum 0 is right.
                 before = db.read_bytes()
