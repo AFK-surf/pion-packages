@@ -1,0 +1,549 @@
+import "fs"
+
+fn ro_cache_cleanup(world : World, dir : String, path : String) -> Unit {
+  for suffix in ["", "-wal", "-shm", "-journal", ".out"] {
+    let _ = fs::remove_file(world, path + suffix)
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "read-only SELECT reuses clean page cache across autocommit queries and sees peer writes immediately in DELETE and WAL modes" (world : World) {
+  for mode in ["DELETE", "WAL"] {
+    guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-ro-cache-") is Ok(dir) else { panic("create temp dir") }
+    let path = dir + "/cache.db"
+    let setup = must_db(Db::open(world, path))
+    must_db(setup.exec_all(
+      "PRAGMA journal_mode=" + mode + ";" +
+      "CREATE TABLE items(id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, val INTEGER NOT NULL);" +
+      "BEGIN;" +
+      "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 200) " +
+      "INSERT INTO items SELECT i, 'k_' || i, i * 10 FROM ids;" +
+      "COMMIT;",
+    ))
+    if mode == "WAL" {
+      let _ = must_db(setup.wal_checkpoint(mode=CKPT_TRUNCATE))
+    }
+    must_db(setup.close())
+
+    // Step past the coarse filesystem mtime tick so steady-state read-only cache reuse is active.
+    sleep_ms(world, 30)
+
+    let conn_a = must_db(Db::open(world, path))
+    let conn_b = must_db(Db::open(world, path))
+    let sql = "SELECT val FROM items WHERE code = ?"
+
+    // Cold read warms conn_b's B-tree clean_pages cache.
+    let cold_stmt = must_db(conn_b.prepare(sql))
+    must_db(cold_stmt.bind_text(1, "k_42"))
+    guard must_db(cold_stmt.step()) is Row && must_db(cold_stmt.column_int64(0)) == 420L else {
+      panic(mode + " cold read mismatch")
+    }
+    must_db(cold_stmt.finalize())
+
+    // Consecutive autocommit read-only SELECTs (both prepare+step and reused Stmt) must hit cache with 0 misses and 0 physical reads.
+    let _ = conn_b.cache_misses(reset=true)
+    let _ = conn_b.io_stats(reset=true)
+    let mut i = 0
+    while i < 10 {
+      let s = must_db(conn_b.prepare(sql))
+      must_db(s.bind_text(1, "k_42"))
+      guard must_db(s.step()) is Row && must_db(s.column_int64(0)) == 420L else {
+        panic(mode + " warm prepare+step mismatch")
+      }
+      must_db(s.finalize())
+      i = i + 1
+    }
+    let reused = must_db(conn_b.prepare(sql))
+    let mut j = 0
+    while j < 10 {
+      must_db(reused.reset())
+      must_db(reused.bind_text(1, "k_42"))
+      guard must_db(reused.step()) is Row && must_db(reused.column_int64(0)) == 420L else {
+        panic(mode + " warm reused step mismatch")
+      }
+      j = j + 1
+    }
+    must_db(reused.finalize())
+    let warm_misses = conn_b.cache_misses()
+    let warm_io = conn_b.io_stats()
+    guard warm_misses == 0L else {
+      panic(mode + " consecutive read-only SELECTs caused cache_misses=" + warm_misses.to_string())
+    }
+    guard warm_io.read_ops == 0L else {
+      panic(mode + " consecutive read-only SELECTs caused physical read_ops=" + warm_io.read_ops.to_string())
+    }
+
+    // Cross-connection write on conn_a must be immediately visible to conn_b and advance data_version.
+    let dv0 = query_int(conn_b, "PRAGMA data_version")
+    must_db(conn_a.exec("UPDATE items SET val = 4201 WHERE code = 'k_42'"))
+    guard query_int(conn_b, "SELECT val FROM items WHERE code = 'k_42'") == 4201L else {
+      panic(mode + " conn_b missed conn_a write")
+    }
+    let dv1 = query_int(conn_b, "PRAGMA data_version")
+    guard dv1 > dv0 else {
+      panic(mode + " data_version did not advance after conn_a write")
+    }
+
+    if mode == "WAL" {
+      // Active WAL (wal_len > 0) also reuses clean_pages across autocommit reads once past coarse tick.
+      sleep_ms(world, 30)
+      guard query_int(conn_b, "SELECT val FROM items WHERE code = 'k_42'") == 4201L else { panic("WAL active warm") }
+      let _ = conn_b.cache_misses(reset=true)
+      let _ = conn_b.io_stats(reset=true)
+      let mut k = 0
+      while k < 10 {
+        guard query_int(conn_b, "SELECT val FROM items WHERE code = 'k_42'") == 4201L else { panic("WAL active read") }
+        k = k + 1
+      }
+      guard conn_b.cache_misses() == 0L && conn_b.io_stats().read_ops == 0L else {
+        panic("WAL active consecutive reads did not hit cache: misses=" + conn_b.cache_misses().to_string() + " reads=" + conn_b.io_stats().read_ops.to_string())
+      }
+
+      // Peer write + TRUNCATE checkpoint must also be immediately visible.
+      must_db(conn_a.exec("UPDATE items SET val = 4202 WHERE code = 'k_42'"))
+      let _ = must_db(conn_a.wal_checkpoint(mode=CKPT_TRUNCATE))
+      guard query_int(conn_b, "SELECT val FROM items WHERE code = 'k_42'") == 4202L else {
+        panic("WAL conn_b missed conn_a write after TRUNCATE checkpoint")
+      }
+      let dv2 = query_int(conn_b, "PRAGMA data_version")
+      guard dv2 > dv1 else { panic("WAL data_version did not advance after TRUNCATE checkpoint") }
+    }
+
+    // PRAGMA shrink_memory and PRAGMA cache_size=0 must preserve exact invalidation boundaries.
+    sleep_ms(world, 30)
+    let expected = if mode == "WAL" { 4202L } else { 4201L }
+    guard query_int(conn_b, "SELECT val FROM items WHERE code = 'k_42'") == expected else { panic("pre-shrink read") }
+    must_db(conn_b.exec("PRAGMA shrink_memory"))
+    let _ = conn_b.cache_misses(reset=true)
+    guard query_int(conn_b, "SELECT val FROM items WHERE code = 'k_42'") == expected else { panic("post-shrink read") }
+    guard conn_b.cache_misses() > 0L else { panic(mode + " shrink_memory did not clear clean_pages") }
+
+    must_db(conn_b.exec("PRAGMA cache_size=0"))
+    let _ = conn_b.cache_misses(reset=true)
+    guard query_int(conn_b, "SELECT val FROM items WHERE code = 'k_42'") == expected else { panic("cache_size=0 read 1") }
+    let _ = conn_b.cache_misses(reset=true)
+    guard query_int(conn_b, "SELECT val FROM items WHERE code = 'k_42'") == expected else { panic("cache_size=0 read 2") }
+    guard conn_b.cache_misses() > 0L else { panic(mode + " cache_size=0 should bypass clean_pages") }
+
+    must_db(conn_b.close())
+    must_db(conn_a.close())
+    ro_cache_cleanup(world, dir, path)
+  }
+}
+
+test "external C SQLite writes and rapid same-jiffy WAL checkpoints are immediately visible to Pion reader" (world : World) {
+  for mode in ["DELETE", "WAL"] {
+    guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-ro-c-vis-") is Ok(dir) else { panic("create temp dir") }
+    let path = dir + "/cvis.db"
+    let out_file = path + ".out"
+    let setup = must_db(Db::open(world, path))
+    must_db(setup.exec_all(
+      "PRAGMA journal_mode=" + mode + ";" +
+      "CREATE TABLE items(id INTEGER PRIMARY KEY, val INTEGER NOT NULL);" +
+      "INSERT INTO items VALUES(1, 10);",
+    ))
+    if mode == "WAL" {
+      let _ = must_db(setup.wal_checkpoint(mode=CKPT_TRUNCATE))
+    }
+    must_db(setup.close())
+
+    sleep_ms(world, 30)
+    let reader = must_db(Db::open(world, path))
+    guard query_int(reader, "SELECT val FROM items WHERE id = 1") == 10L else { panic("initial read") }
+    let dv0 = query_int(reader, "PRAGMA data_version")
+
+    // External C SQLite write must be immediately visible and advance data_version.
+    let (rc1, out1) = run_c_helper(world, out_file, "try-write", path, ["UPDATE items SET val = 20 WHERE id = 1;"])
+    guard rc1 == 0 && out1.contains("OK") else { panic("C write 1 failed (" + mode + "): " + out1) }
+    guard query_int(reader, "SELECT val FROM items WHERE id = 1") == 20L else {
+      panic(mode + " Pion reader missed external C SQLite write")
+    }
+    let dv1 = query_int(reader, "PRAGMA data_version")
+    guard dv1 > dv0 else { panic(mode + " data_version did not advance after external C write") }
+
+    if mode == "WAL" {
+      // Rapid same-jiffy C SQLite write + TRUNCATE checkpoint + close (synchronous=OFF) must never serve stale pages.
+      let mut r = 1
+      while r <= 10 {
+        let want = (100 + r).to_int64()
+        let csql = "PRAGMA synchronous=OFF; UPDATE items SET val = " + want.to_string() + " WHERE id = 1; PRAGMA wal_checkpoint(TRUNCATE);"
+        let (rc, out) = run_c_helper(world, out_file, "try-write", path, [csql])
+        guard rc == 0 && out.contains("OK") else { panic("C rapid WAL write failed at " + r.to_string() + ": " + out) }
+        let got = query_int(reader, "SELECT val FROM items WHERE id = 1")
+        guard got == want else {
+          panic("Pion reader served stale page after rapid C WAL checkpoint at round " + r.to_string() + ": got=" + got.to_string() + " want=" + want.to_string())
+        }
+        r = r + 1
+      }
+    }
+
+    must_db(reader.close())
+    ro_cache_cleanup(world, dir, path)
+  }
+}
+
+test "cross-connection DDL invalidates prepare fast-path immediately in DELETE and WAL modes" (world : World) {
+  for mode in ["DELETE", "WAL"] {
+    guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-ro-ddl-") is Ok(dir) else { panic("create temp dir") }
+    let path = dir + "/ddl.db"
+    let setup = must_db(Db::open(world, path))
+    must_db(setup.exec_all(
+      "PRAGMA journal_mode=" + mode + ";" +
+      "CREATE TABLE items(id INTEGER PRIMARY KEY, val INTEGER NOT NULL);" +
+      "INSERT INTO items VALUES(1, 7);",
+    ))
+    if mode == "WAL" {
+      let _ = must_db(setup.wal_checkpoint(mode=CKPT_TRUNCATE))
+    }
+    must_db(setup.close())
+
+    sleep_ms(world, 30)
+    let reader = must_db(Db::open(world, path))
+    let writer = must_db(Db::open(world, path))
+    guard query_int(reader, "SELECT val FROM items WHERE id = 1") == 7L else { panic("initial ddl read") }
+
+    // Cross-connection ALTER TABLE
+    must_db(writer.exec("ALTER TABLE items ADD COLUMN tag TEXT DEFAULT 'v2'"))
+    if mode == "WAL" { let _ = must_db(writer.wal_checkpoint(mode=CKPT_TRUNCATE)) }
+    let s1 = must_db(reader.prepare("SELECT tag FROM items WHERE id = 1"))
+    guard must_db(s1.step()) is Row && must_db(s1.column_text(0)) == "v2" else { panic(mode + " missed ALTER TABLE") }
+    must_db(s1.finalize())
+
+    // Cross-connection CREATE TABLE + DROP TABLE
+    must_db(writer.exec_all("CREATE TABLE extra(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO extra VALUES(1, 'ok');"))
+    if mode == "WAL" { let _ = must_db(writer.wal_checkpoint(mode=CKPT_TRUNCATE)) }
+    let s2 = must_db(reader.prepare("SELECT note FROM extra WHERE id = 1"))
+    guard must_db(s2.step()) is Row && must_db(s2.column_text(0)) == "ok" else { panic(mode + " missed CREATE TABLE") }
+    must_db(s2.finalize())
+
+    sleep_ms(world, 30)
+    // Prime prepare fast-path on extra, then drop extra from writer.
+    let s3 = must_db(reader.prepare("SELECT note FROM extra WHERE id = 1"))
+    must_db(s3.finalize())
+    must_db(writer.exec("DROP TABLE extra"))
+    if mode == "WAL" { let _ = must_db(writer.wal_checkpoint(mode=CKPT_TRUNCATE)) }
+    guard reader.prepare("SELECT note FROM extra WHERE id = 1") is Err(_) else {
+      panic(mode + " prepare fast-path missed DROP TABLE")
+    }
+
+    must_db(writer.close())
+    must_db(reader.close())
+    ro_cache_cleanup(world, dir, path)
+  }
+}
+
+fn put_be32(buf : Bytes, at : Int, v : UInt) -> Unit {
+  buf[at] = ((v >> 24) & 0xFFU).to_int().to_byte()
+  buf[at + 1] = ((v >> 16) & 0xFFU).to_int().to_byte()
+  buf[at + 2] = ((v >> 8) & 0xFFU).to_int().to_byte()
+  buf[at + 3] = (v & 0xFFU).to_int().to_byte()
+}
+
+fn test_journal_checksum(page : Bytes, nonce : UInt) -> UInt {
+  let mut sum = nonce
+  let mut at = page.length() - 200
+  while at > 0 {
+    sum = sum + page[at].to_int().to_uint()
+    at = at - 200
+  }
+  sum
+}
+
+test "R2 P0-1: same-jiffy write and RENAME COLUMN followed by sleep(35ms) never serves stale data or schema" (world : World) {
+  for mode in ["DELETE", "WAL"] {
+    for truncate_wal in [false, true] {
+      if mode == "DELETE" && truncate_wal { continue }
+      guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-r2-p01-") is Ok(dir) else { panic("create temp dir") }
+      let path = dir + "/racy.db"
+      let writer = must_db(Db::open(world, path))
+      must_db(writer.exec_all(
+        "PRAGMA synchronous=OFF; PRAGMA journal_mode=" + mode + ";" +
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, val INTEGER NOT NULL);" +
+        "INSERT INTO items VALUES(1, 100);",
+      ))
+      if mode == "WAL" && truncate_wal {
+        let _ = must_db(writer.wal_checkpoint(mode=CKPT_TRUNCATE))
+      }
+
+      // Reader captures baseline INSIDE the coarse mtime tick (racy-clean window).
+      let reader = must_db(Db::open(world, path))
+      guard query_int(reader, "SELECT val FROM items WHERE id = 1") == 100L else { panic("initial v1") }
+      let dv0 = query_int(reader, "PRAGMA data_version")
+
+      // Writer mutates data + schema in the same coarse tick (sub-ms with synchronous=OFF).
+      must_db(writer.exec_all(
+        "UPDATE items SET val = 200 WHERE id = 1;" +
+        "ALTER TABLE items RENAME COLUMN val TO val2;",
+      ))
+      if mode == "WAL" && truncate_wal {
+        let _ = must_db(writer.wal_checkpoint(mode=CKPT_TRUNCATE))
+      }
+
+      // Sleep past the 20ms coarse-mtime window: prior was racy-clean, so reader MUST
+      // still verify and observe v2 + renamed column rather than trusting mtime equality.
+      sleep_ms(world, 35)
+
+      guard reader.prepare("SELECT val FROM items WHERE id = 1") is Err(_) else {
+        panic(mode + " (trunc=" + truncate_wal.to_string() + ") stale schema after same-jiffy RENAME COLUMN + sleep(35ms)")
+      }
+      guard query_int(reader, "SELECT val2 FROM items WHERE id = 1") == 200L else {
+        panic(mode + " (trunc=" + truncate_wal.to_string() + ") stale data after same-jiffy UPDATE + sleep(35ms)")
+      }
+      let dv1 = query_int(reader, "PRAGMA data_version")
+      guard dv1 > dv0 else { panic(mode + " data_version did not advance after same-jiffy write") }
+
+      // After graduating past the coarse window, subsequent steady-state reads reuse clean_pages.
+      sleep_ms(world, 30)
+      guard query_int(reader, "SELECT val2 FROM items WHERE id = 1") == 200L else { panic("graduate read") }
+      let _ = reader.cache_misses(reset=true)
+      let mut i = 0
+      while i < 5 {
+        guard query_int(reader, "SELECT val2 FROM items WHERE id = 1") == 200L else { panic("steady read") }
+        i = i + 1
+      }
+      guard reader.cache_misses() == 0L else {
+        panic(mode + " steady-state reads after graduation caused cache_misses=" + reader.cache_misses().to_string())
+      }
+
+      must_db(reader.close())
+      must_db(writer.close())
+      ro_cache_cleanup(world, dir, path)
+    }
+  }
+}
+
+test "R2 P0-2: suspended WAL cursor holds cross-process WalShm guard against external C SQLite writes and checkpoints" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-r2-p02-") is Ok(dir) else { panic("create temp dir") }
+  let path = dir + "/cursor.db"
+  let out_file = path + ".out"
+  let setup = must_db(Db::open(world, path))
+  must_db(setup.exec_all(
+    "PRAGMA journal_mode=WAL;" +
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, val INTEGER NOT NULL);" +
+    "INSERT INTO items VALUES(1, 10), (2, 20), (3, 30);",
+  ))
+  let _ = must_db(setup.wal_checkpoint(mode=CKPT_TRUNCATE))
+  must_db(setup.close())
+
+  sleep_ms(world, 30)
+  let reader = must_db(Db::open(world, path, busy_timeout_ms=0))
+  let s1 = must_db(reader.prepare("SELECT id, val FROM items ORDER BY id"))
+  guard must_db(s1.step()) is Row && must_db(s1.column_int64(0)) == 1L && must_db(s1.column_int64(1)) == 10L else {
+    panic("first row mismatch")
+  }
+
+  // While s1 is suspended on Row, external C SQLite write+checkpoint must get SQLITE_BUSY (5).
+  let (wrc, wout) = run_c_helper(world, out_file, "try-write", path, ["UPDATE items SET val = 999; PRAGMA wal_checkpoint(TRUNCATE);"])
+  guard wrc == 5 && wout.contains("BUSY") else {
+    panic("external C write/checkpoint bypassed suspended WAL cursor guard: rc=" + wrc.to_string() + " out=" + wout)
+  }
+
+  // Same connection continues stepping s1 and sees consistent snapshot rows.
+  guard must_db(s1.step()) is Row && must_db(s1.column_int64(0)) == 2L && must_db(s1.column_int64(1)) == 20L else {
+    panic("second row mismatch")
+  }
+  guard query_int(reader, "SELECT sum(val) FROM items") == 60L else { panic("same-conn read during suspended cursor") }
+  must_db(s1.finalize())
+
+  // Once s1 is finalized, external C SQLite write+checkpoint succeeds and reader immediately sees it.
+  let (arc, aout) = run_c_helper(world, out_file, "try-write", path, ["UPDATE items SET val = 999; PRAGMA wal_checkpoint(TRUNCATE);"])
+  guard arc == 0 && aout.contains("OK") else {
+    panic("post-finalize C write failed: rc=" + arc.to_string() + " out=" + aout)
+  }
+  guard query_int(reader, "SELECT val FROM items WHERE id = 1") == 999L else {
+    panic("reader did not see post-finalize C write")
+  }
+
+  must_db(reader.close())
+  ro_cache_cleanup(world, dir, path)
+}
+
+test "R2 P1-1: WAL connection recovers hot rollback journal after external WAL-to-DELETE switch and crash" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-r2-p11-") is Ok(dir) else { panic("create temp dir") }
+  let path = dir + "/wal2del.db"
+  let setup = must_db(Db::open(world, path))
+  must_db(setup.exec_all(
+    "PRAGMA page_size=4096; PRAGMA journal_mode=WAL;" +
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, val INTEGER NOT NULL);" +
+    "INSERT INTO items VALUES(1, 77);",
+  ))
+  let _ = must_db(setup.wal_checkpoint(mode=CKPT_TRUNCATE))
+  must_db(setup.close())
+
+  // Open a WAL connection and warm its state (was_wal == true).
+  let wal_conn = must_db(Db::open(world, path))
+  guard query_int(wal_conn, "SELECT val FROM items WHERE id = 1") == 77L else { panic("initial wal read") }
+
+  // Another connection switches the database from WAL back to DELETE mode.
+  let switcher = must_db(Db::open(world, path))
+  must_db(switcher.exec("PRAGMA journal_mode=DELETE"))
+  must_db(switcher.close())
+
+  // Simulate a crashed DELETE-mode write: construct a valid hot rollback journal
+  // containing the clean before-image of page 1, then corrupt page 1's B-tree
+  // region (bytes 100..4096) in main while keeping header bytes 0..100 intact.
+  guard fs::read_file(world, path) is Ok(main_bytes) else { panic("read main") }
+  let page_size = 4096
+  guard main_bytes.length() >= page_size else { panic("main shorter than 1 page") }
+  let db_pages = (main_bytes.length() / page_size).to_uint()
+  let orig_page1 = main_bytes.slice(0, page_size)
+  let sector = 512
+  let journal = Bytes::new(sector + 4 + page_size + 4)
+  put_be32(journal, 0, 0xd9d505f9U)
+  put_be32(journal, 4, 0x20a163d7U)
+  put_be32(journal, 8, 1U) // page count
+  put_be32(journal, 12, 0x12345678U) // nonce
+  put_be32(journal, 16, db_pages)
+  put_be32(journal, 20, sector.to_uint())
+  put_be32(journal, 24, page_size.to_uint())
+  put_be32(journal, sector, 1U) // page 1
+  orig_page1.blit_to(journal, 0, sector + 4, page_size)
+  put_be32(journal, sector + 4 + page_size, test_journal_checksum(orig_page1, 0x12345678U))
+  guard fs::write_file(world, path + "-journal", journal) is Ok(_) else { panic("write hot journal") }
+
+  let torn = main_bytes.slice(0, main_bytes.length())
+  let mut z = 100
+  while z < page_size {
+    torn[z] = 0.to_byte()
+    z = z + 1
+  }
+  guard fs::write_file(world, path, torn) is Ok(_) else { panic("write torn main") }
+
+  // wal_conn (was_wal == true) must recover the hot journal BEFORE opening Pager
+  // rather than failing with SQLITE_CORRUPT (11).
+  guard query_int(wal_conn, "SELECT val FROM items WHERE id = 1") == 77L else {
+    panic("wal_conn failed to recover hot journal after WAL->DELETE crash")
+  }
+  guard fs::lstat(world, path + "-journal") is Err(_) else { panic("hot journal was not removed after recovery") }
+
+  must_db(wal_conn.close())
+  ro_cache_cleanup(world, dir, path)
+}
+
+test "R2 P2-1: uncached prepare with sqlite_stat1 respects EXCLUSIVE lock instead of unlocked stat1 read" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-r2-p21-") is Ok(dir) else { panic("create temp dir") }
+  let path = dir + "/stat1.db"
+  let setup = must_db(Db::open(world, path))
+  must_db(setup.exec_all(
+    "PRAGMA journal_mode=DELETE;" +
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, val INTEGER NOT NULL);" +
+    "CREATE INDEX idx_val ON items(val);" +
+    "INSERT INTO items VALUES(1, 10), (2, 20), (3, 30);" +
+    "ANALYZE;",
+  ))
+  must_db(setup.close())
+
+  sleep_ms(world, 30)
+  let reader = must_db(Db::open(world, path, busy_timeout_ms=0))
+  guard query_int(reader, "SELECT val FROM items WHERE id = 1") == 10L else { panic("warm reader") }
+
+  let blocker = must_db(Db::open(world, path, busy_timeout_ms=0))
+  must_db(blocker.exec_all("BEGIN EXCLUSIVE; INSERT INTO items VALUES(4, 40);"))
+
+  // Uncached SQL with sqlite_stat1 present must go through locked with_file_view and see SQLITE_BUSY.
+  match reader.prepare("SELECT id, val FROM items WHERE val = 20") {
+    Err(err) if err.code == SQLITE_BUSY => ()
+    Err(err) => panic("expected SQLITE_BUSY, got code=" + err.code.to_string() + " msg=" + err.message)
+    Ok(s) => {
+      let _ = s.finalize()
+      panic("uncached prepare bypassed EXCLUSIVE lock while sqlite_stat1 exists")
+    }
+  }
+
+  must_db(blocker.exec("COMMIT"))
+  let s = must_db(reader.prepare("SELECT id, val FROM items WHERE val = 40"))
+  guard must_db(s.step()) is Row && must_db(s.column_int64(0)) == 4L else { panic("post-commit prepare/step") }
+  must_db(s.finalize())
+
+  must_db(blocker.close())
+  must_db(reader.close())
+  ro_cache_cleanup(world, dir, path)
+}
+
+test "R3 P1-R2: pre-opened DELETE connection acquires WalShm before touching -wal on external DELETE-to-WAL switch" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-r3-d2w-") is Ok(dir) else { panic("create temp dir") }
+  let path = dir + "/d2w.db"
+  let bg_out = path + ".bg.out"
+  let out_file = path + ".out"
+  let ready = path + ".ready"
+  let release = path + ".release"
+
+  let setup = must_db(Db::open(world, path))
+  must_db(setup.exec_all(
+    "PRAGMA journal_mode=DELETE;" +
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, val INTEGER NOT NULL);" +
+    "INSERT INTO items VALUES(1, 10), (2, 20), (3, 30);",
+  ))
+  must_db(setup.close())
+
+  // Pre-open a DELETE-mode connection and establish its baseline.
+  let reader = must_db(Db::open(world, path, busy_timeout_ms=0))
+  guard query_int(reader, "SELECT val FROM items WHERE id = 1") == 10L else { panic("initial DELETE read") }
+  let dv0 = query_int(reader, "PRAGMA data_version")
+
+  // External C SQLite switches DELETE -> WAL, then holds an active WAL write tx.
+  let (swc, swout) = run_c_helper(world, out_file, "try-write", path, ["PRAGMA journal_mode=WAL;"])
+  guard swc == 0 && swout.contains("OK") else { panic("C switch DELETE->WAL failed: " + swout) }
+  let c_status = AtomicInt::new(-1)
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let (rc, _) = run_c_helper(world, bg_out, "hold-tx", path, ["UPDATE items SET val = 99 WHERE id = 1", ready, release])
+      c_status.store(rc)
+    })
+    guard wait_for_file(world, ready, 10000) else { panic("timed out waiting for C DELETE->WAL hold-tx") }
+
+    // Pre-opened DELETE reader must acquire WalShm BEFORE touching -wal and return SQLITE_BUSY,
+    // without falsely incrementing data_version.
+    match reader.prepare("SELECT val FROM items WHERE id = 1") {
+      Err(err) if err.code == SQLITE_BUSY => ()
+      Err(err) => panic("expected SQLITE_BUSY on DELETE->WAL contended read, got code=" + err.code.to_string() + " msg=" + err.message)
+      Ok(stmt) => {
+        let step_res = stmt.step()
+        let _ = stmt.finalize()
+        guard step_res is Err(err) && err.code == SQLITE_BUSY else {
+          panic("expected SQLITE_BUSY on DELETE->WAL contended step")
+        }
+      }
+    }
+    // PRAGMA data_version also goes through with_file_view -> SQLITE_BUSY while contended,
+    // and must not falsely advance data_version before a successful refresh.
+    guard reader.exec("PRAGMA data_version") is Err(err) && err.code == SQLITE_BUSY else {
+      panic("expected SQLITE_BUSY for PRAGMA data_version during contended DELETE->WAL switch")
+    }
+    guard fs::write_file(world, release, "go".to_bytes()) is Ok(_) else { panic("write release") }
+  })
+  guard c_status.load() == 0 else { panic("C DELETE->WAL hold-tx failed: rc=" + c_status.load().to_string()) }
+
+  // Once C commits and releases, reader cleanly acquires WalShm, sees val=99, and advances data_version by +1.
+  guard query_int(reader, "SELECT val FROM items WHERE id = 1") == 99L else { panic("reader missed post-switch WAL commit") }
+  let dv1 = query_int(reader, "PRAGMA data_version")
+  guard dv1 == dv0 + 1L else {
+    panic("expected data_version == dv0 + 1 after DELETE->WAL switch: dv0=" + dv0.to_string() + " dv1=" + dv1.to_string())
+  }
+
+  // Non-empty WAL (wal_len > 0) with uncached pages and suspended cursor holds WalShm against C write+checkpoint.
+  must_db(reader.exec("PRAGMA wal_autocheckpoint=0"))
+  must_db(reader.exec("UPDATE items SET val = 101 WHERE id = 2"))
+  must_db(reader.exec("PRAGMA shrink_memory"))
+  let cur = must_db(reader.prepare("SELECT id, val FROM items ORDER BY id"))
+  guard must_db(cur.step()) is Row && must_db(cur.column_int64(0)) == 1L && must_db(cur.column_int64(1)) == 99L else {
+    panic("uncached WAL cursor row 1")
+  }
+  let (wrc, wout) = run_c_helper(world, out_file, "try-write", path, ["UPDATE items SET val = 777; PRAGMA wal_checkpoint(TRUNCATE);"])
+  guard wrc == 5 && wout.contains("BUSY") else {
+    panic("external C write/checkpoint bypassed non-empty WAL suspended cursor: rc=" + wrc.to_string() + " out=" + wout)
+  }
+  guard must_db(cur.step()) is Row && must_db(cur.column_int64(0)) == 2L && must_db(cur.column_int64(1)) == 101L else {
+    panic("uncached WAL cursor row 2")
+  }
+  guard must_db(cur.step()) is Row && must_db(cur.column_int64(0)) == 3L && must_db(cur.column_int64(1)) == 30L else {
+    panic("uncached WAL cursor row 3")
+  }
+  must_db(cur.finalize())
+
+  must_db(reader.close())
+  for suffix in ["", "-wal", "-shm", "-journal", ".out", ".bg.out", ".ready", ".release"] {
+    let _ = fs::remove_file(world, path + suffix)
+  }
+  let _ = fs::remove_dir(world, dir)
+}

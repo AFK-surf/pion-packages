@@ -73,6 +73,7 @@ struct InodeLock {
   // (never written to) and closed safely when wal_shm_users drops to 0.
   mut wal_shm_users : Int
   mut wal_shm_exclusive : Bool
+  mut wal_shm_stale_present : Bool
   mut wal_guard_fd : Option[fs::File]
   // Cross-process open-connection liveness lock on PION_OPEN_BYTE.
   // Held SHARED while n_open > 0; upgraded to EXCLUSIVE only when n_open == 1
@@ -90,7 +91,7 @@ fn InodeLock::new() -> InodeLock {
     os_level: 0, os_has_pending: false, os_has_reserved: false, os_shared_mode: 0,
     os_lock_fd: None, process_lock_fd: None, process_generation: 0L, process_version: None,
     backfill: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
-    wal_shm_users: 0, wal_shm_exclusive: false, wal_guard_fd: None,
+    wal_shm_users: 0, wal_shm_exclusive: false, wal_shm_stale_present: false, wal_guard_fd: None,
     os_open_lock: false, os_open_fd: None, last_shm_hdr: None, last_shm_gen: 0L,
   }
 }
@@ -703,17 +704,17 @@ fn record_shm_header(inode : InodeLock, hdr : Option[ShmHeader]) -> Unit {
   }
 }
 
-fn probe_external_wal_shm_dms(self : FileStorage) -> Result[(Bool, Option[ShmHeader]), StorageError] {
+fn probe_external_wal_shm_dms(self : FileStorage) -> Result[(Bool, Option[ShmHeader], Bool), StorageError] {
   let world = self.world
   let shm_path = self.shm_path
   let options = fs::OpenOptions::{ ..fs::open_options(), read: true, write: true, create: false }
   let opened = match fs::open(world, shm_path, options) {
     Ok(f) => f
     Err(error) => {
-      if ioerr::is_not_found(error) { return Ok((true, None)) }
+      if ioerr::is_not_found(error) { return Ok((true, None, false)) }
       // If -shm exists but cannot be opened writable (e.g. permissions),
       // conservatively refuse entry with SQLITE_BUSY rather than bypassing DMS.
-      return Ok((false, None))
+      return Ok((false, None, true))
     }
   }
   let checked = file_io(checked_file(world, opened, shm_path))?.file
@@ -725,7 +726,7 @@ fn probe_external_wal_shm_dms(self : FileStorage) -> Result[(Bool, Option[ShmHea
   } else { None }
   let _ = fs::close(world, checked)
   match locked {
-    Ok(ok) => Ok((ok, hdr))
+    Ok(ok) => Ok((ok, hdr, true))
     Err(err) => Err(err)
   }
 }
@@ -746,8 +747,9 @@ pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, Storage
   LOCK_REGISTRY.with_lock(fn(reg) {
     let inode = get_or_create_inode(reg, self.inode_key)
     if inode.wal_shm_users > 0 && inode.wal_shm_exclusive {
-      if self.writable {
+      if self.writable && inode.wal_shm_stale_present {
         let _ = fs::remove_file(self.world, self.shm_path)
+        inode.wal_shm_stale_present = false
       }
       inode.wal_shm_users = inode.wal_shm_users + 1
       self.wal_shm_acquired = true
@@ -797,17 +799,24 @@ pub fn FileStorage::try_lock_wal_shm(self : FileStorage) -> Result[Bool, Storage
       }
     }
     match probe_external_wal_shm_dms(self) {
-      Ok((true, shm_hdr)) => {
+      Ok((true, shm_hdr, shm_exists)) => {
         record_shm_header(inode, shm_hdr)
-        if self.writable {
-          let _ = fs::remove_file(self.world, self.shm_path)
+        if shm_exists {
+          if self.writable {
+            let _ = fs::remove_file(self.world, self.shm_path)
+            inode.wal_shm_stale_present = false
+          } else {
+            inode.wal_shm_stale_present = true
+          }
+        } else {
+          inode.wal_shm_stale_present = false
         }
         inode.wal_shm_users = inode.wal_shm_users + 1
         inode.wal_shm_exclusive = true
         self.wal_shm_acquired = true
         result = Ok(true)
       }
-      Ok((false, _)) => {
+      Ok((false, _, _)) => {
         let _ = os_downgrade(self.world, lock_fd, inode, desired_os_level(inode))
         if inode.os_level == 0 { release_wal_guard_fd(self.world, inode) }
         result = Ok(false)
@@ -833,6 +842,7 @@ pub fn FileStorage::unlock_wal_shm(self : FileStorage) -> Result[Unit, StorageEr
     if inode.wal_shm_users > 0 { inode.wal_shm_users = inode.wal_shm_users - 1 }
     if inode.wal_shm_users == 0 {
       inode.wal_shm_exclusive = false
+      inode.wal_shm_stale_present = false
       let unlock_fd = match inode.wal_guard_fd {
         Some(g) => g
         None => self.main.file
@@ -1097,14 +1107,45 @@ pub val struct FileVersion {
   change_counter : UInt
   version_valid_for : UInt
   wal_len : Int64
+  wal_mtime_ms : Int64
+  wal_mtime_nsec : Int
+  wal_ctime_ms : Int64
+  wal_ctime_nsec : Int
   wal_salt : Int64
   shm_gen : Int64
   shm_hdr : Option[ShmHeader]
   process_generation : Option[Int64]
+  main_racy : Bool
+  wal_racy : Bool
+  main_is_wal : Bool
+}
+
+fn mtime_is_racy_clean(now_ms : Int64, mtime_ms : Int64, mtime_nsec : Int) -> Bool {
+  let window_ms = if mtime_nsec == 0 && mtime_ms % 1000L == 0L { 1100L } else { 20L }
+  now_ms - mtime_ms < window_ms
 }
 
 pub fn FileVersion::wal_len(self : FileVersion) -> Int64 {
   self.wal_len
+}
+
+pub fn FileVersion::is_main_racy(self : FileVersion) -> Bool {
+  self.main_racy
+}
+
+pub fn FileVersion::is_wal_racy(self : FileVersion) -> Bool {
+  self.wal_racy
+}
+
+pub fn FileVersion::is_main_wal(self : FileVersion) -> Bool {
+  self.main_is_wal
+}
+
+/// True when wal_len == 0 and main's mtime is within the coarse filesystem
+/// timestamp window where an external C SQLite WAL write+checkpoint+close
+/// could leave main's mtime/ctime and page-1 change_counter unchanged.
+pub fn FileVersion::is_wal_empty_racy(self : FileVersion) -> Bool {
+  self.wal_len == 0L && self.main_racy
 }
 
 /// Whether the physical version is backed by the process-exclusive write generation.
@@ -1124,6 +1165,10 @@ pub fn FileVersion::matches(self : FileVersion, other : FileVersion) -> Bool {
   self.change_counter == other.change_counter &&
   self.version_valid_for == other.version_valid_for &&
   self.wal_len == other.wal_len &&
+  self.wal_mtime_ms == other.wal_mtime_ms &&
+  self.wal_mtime_nsec == other.wal_mtime_nsec &&
+  self.wal_ctime_ms == other.wal_ctime_ms &&
+  self.wal_ctime_nsec == other.wal_ctime_nsec &&
   self.wal_salt == other.wal_salt &&
   self.shm_gen == other.shm_gen &&
   shm_header_opt_matches(self.shm_hdr, other.shm_hdr)
@@ -1134,12 +1179,19 @@ pub fn FileVersion::matches(self : FileVersion, other : FileVersion) -> Bool {
 pub fn FileVersion::matches_snapshot(self : FileVersion, prior : FileVersion, pager : Pager) -> Result[Bool, StorageError] {
   if !self.matches(prior) { return Ok(false) }
   if self.is_process_local() && prior.is_process_local() { return Ok(true) }
+  if self.wal_len > 0L && !self.wal_racy && !prior.wal_racy { return Ok(true) }
   Ok(!pager.wal_has_new_commit(self.wal_len)?)
 }
 
 /// Call while holding a main-file lock, so a version and the pages it
 /// describes are observed from the same committed image.
 pub fn FileStorage::version(self : FileStorage) -> Result[FileVersion, StorageError] {
+  self.version_against(None, true)
+}
+
+/// Sample the current physical file version, skipping redundant header/WAL
+/// preads when file metadata is unchanged outside the coarse-mtime window.
+pub fn FileStorage::version_against(self : FileStorage, prior : Option[FileVersion], check_wal : Bool) -> Result[FileVersion, StorageError] {
   let mut process_version : Option[Result[FileVersion, StorageError]] = None
   LOCK_REGISTRY.with_lock(fn(reg) {
     if reg.inodes.get(self.inode_key) is Some(inode) && inode.process_lock_fd is Some(_) {
@@ -1148,7 +1200,7 @@ pub fn FileStorage::version(self : FileStorage) -> Result[FileVersion, StorageEr
   })
   if process_version is Some(result) { return result }
 
-  let sampled = self.sample_version()?
+  let sampled = self.sample_version_against(prior, check_wal)?
   let mut version = sampled
   LOCK_REGISTRY.with_lock(fn(reg) {
     let inode = get_or_create_inode(reg, self.inode_key)
@@ -1157,11 +1209,66 @@ pub fn FileStorage::version(self : FileStorage) -> Result[FileVersion, StorageEr
   Ok(version)
 }
 
+/// Fast lockless schema-freshness probe for Db::prepare on read-only SELECTs.
+/// Returns true only when main (and -wal in WAL mode) metadata matches prior
+/// outside the coarse filesystem mtime window and no in-process shm header
+/// generation has advanced.
+pub fn FileStorage::probe_schema_unchanged(self : FileStorage, prior : FileVersion, is_wal : Bool) -> Result[Bool, StorageError] {
+  if prior.main_racy || (is_wal && prior.wal_racy) { return Ok(false) }
+  let mut proc_decision : Option[Bool] = None
+  let mut shm_gen_ok = true
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(self.inode_key) is Some(inode) {
+      if inode.process_lock_fd is Some(_) {
+        proc_decision = Some(match prior.process_generation {
+          Some(g) => g == inode.process_generation
+          None => false
+        })
+      } else if inode.last_shm_gen != prior.shm_gen {
+        shm_gen_ok = false
+      }
+    }
+  })
+  if proc_decision is Some(ok) { return Ok(ok) }
+  if !shm_gen_ok { return Ok(false) }
+
+  let main_meta = file_io(fs::file_metadata(self.world, self.main.file))?
+  let now_ms = clock_now_ms(self.world)
+  if mtime_is_racy_clean(now_ms, main_meta.mtime_ms, main_meta.mtime_nsec) { return Ok(false) }
+  if main_meta.size != prior.main_len ||
+  main_meta.mtime_ms != prior.main_mtime_ms ||
+  main_meta.mtime_nsec != prior.main_mtime_nsec ||
+  main_meta.ctime_ms != prior.main_ctime_ms ||
+  main_meta.ctime_nsec != prior.main_ctime_nsec {
+    return Ok(false)
+  }
+  if !is_wal && prior.wal_len == 0L && self.wal is None {
+    return Ok(true)
+  }
+  match fs::lstat(self.world, self.wal_path) {
+    Ok(meta) => {
+      if !(meta.kind is File) { return Ok(false) }
+      if meta.size == 0L { return Ok(prior.wal_len == 0L) }
+      if mtime_is_racy_clean(now_ms, meta.mtime_ms, meta.mtime_nsec) { return Ok(false) }
+      Ok(
+        meta.size == prior.wal_len &&
+        meta.mtime_ms == prior.wal_mtime_ms &&
+        meta.mtime_nsec == prior.wal_mtime_nsec &&
+        meta.ctime_ms == prior.wal_ctime_ms &&
+        meta.ctime_nsec == prior.wal_ctime_nsec
+      )
+    }
+    Err(error) => {
+      if ioerr::is_not_found(error) { Ok(prior.wal_len == 0L) } else { Err(Io(error.to_string())) }
+    }
+  }
+}
+
 // Called with LOCK_REGISTRY held. Hard-link aliases can share a main inode
 // while resolving different WAL paths.
 fn FileStorage::version_under_process_lock(self : FileStorage, inode : InodeLock) -> Result[FileVersion, StorageError] {
   if inode.process_version is Some((wal_path, version)) && wal_path == self.wal_path { return Ok(version) }
-  let sampled = self.sample_version()?
+  let sampled = self.sample_version_against(None, true)?
   let version = FileVersion::{ ..record_version_shm(inode, sampled), process_generation: Some(inode.process_generation) }
   inode.process_version = Some((self.wal_path, version))
   Ok(version)
@@ -1172,13 +1279,65 @@ fn record_version_shm(inode : InodeLock, version : FileVersion) -> FileVersion {
   FileVersion::{ ..version, shm_gen: inode.last_shm_gen, shm_hdr: inode.last_shm_hdr }
 }
 
-fn FileStorage::sample_version(self : FileStorage) -> Result[FileVersion, StorageError] {
+fn FileStorage::sample_version_against(self : FileStorage, prior : Option[FileVersion], check_wal : Bool) -> Result[FileVersion, StorageError] {
   let main_meta = file_io(fs::file_metadata(self.world, self.main.file))?
   let main_len = main_meta.size
-  let wal = current_wal(self)?
-  let wal_len = match wal { Some(file) => file.size; None => 0L }
+  let now_ms = clock_now_ms(self.world)
+  let main_racy = mtime_is_racy_clean(now_ms, main_meta.mtime_ms, main_meta.mtime_nsec)
+  let main_meta_same = match prior {
+    Some(prev) =>
+    !main_racy &&
+    !prev.main_racy &&
+    main_len >= 100L &&
+    main_len == prev.main_len &&
+    main_meta.mtime_ms == prev.main_mtime_ms &&
+    main_meta.mtime_nsec == prev.main_mtime_nsec &&
+    main_meta.ctime_ms == prev.main_ctime_ms &&
+    main_meta.ctime_nsec == prev.main_ctime_nsec
+    None => false
+  }
+  if main_meta_same && !check_wal && self.wal is None {
+    if prior is Some(prev) && prev.wal_len == 0L {
+      return Ok(FileVersion::{
+        main_len,
+        main_mtime_ms: main_meta.mtime_ms,
+        main_mtime_nsec: main_meta.mtime_nsec,
+        main_ctime_ms: main_meta.ctime_ms,
+        main_ctime_nsec: main_meta.ctime_nsec,
+        change_counter: prev.change_counter,
+        version_valid_for: prev.version_valid_for,
+        wal_len: 0L,
+        wal_mtime_ms: 0L,
+        wal_mtime_nsec: 0,
+        wal_ctime_ms: 0L,
+        wal_ctime_nsec: 0,
+        wal_salt: 0L,
+        shm_gen: 0L,
+        shm_hdr: None,
+        process_generation: None,
+        main_racy: false,
+        wal_racy: false,
+        main_is_wal: prev.main_is_wal,
+      })
+    }
+  }
+  let wal_info : Option[(ReadFile, Int64, Int, Int64, Int)] = if check_wal {
+    current_wal_with_times(self)?
+  } else {
+    if self.wal is Some(f) {
+      let _ = fs::close(self.world, f.file)
+      self.wal = None
+    }
+    None
+  }
+  let wal_len = match wal_info { Some((file, _, _, _, _)) => file.size; None => 0L }
   let (write_ver, read_ver, change_counter, version_valid_for) = if main_len < 100L {
     (0, 0, 0U, 0U)
+  } else if main_meta_same {
+    match prior {
+      Some(prev) => (if check_wal { 2 } else { 1 }, if check_wal { 2 } else { 1 }, prev.change_counter, prev.version_valid_for)
+      None => (0, 0, 0U, 0U)
+    }
   } else if self.main_prefix is Some(hdr) {
     (hdr[18].to_int(), hdr[19].to_int(), be32(hdr, 24), be32(hdr, 92))
   } else if wal_len == 0L && self.wal_shm_acquired && self.main_view_level > 0 {
@@ -1189,18 +1348,42 @@ fn FileStorage::sample_version(self : FileStorage) -> Result[FileVersion, Storag
     let hdr = read_exact_file_at(self, self.main.file, 18L, 78)?
     (hdr[0].to_int(), hdr[1].to_int(), be32(hdr, 6), be32(hdr, 74))
   }
-  let wal_salt = if wal is Some(file) && wal_len >= 32L {
-    if self.wal_header is Some(hdr) {
-      (be32(hdr, 16).to_int64() << 32) | be32(hdr, 20).to_int64()
-    } else {
-      let salt = read_file_at(self, file, 16L, 8)?
-      (be32(salt, 0).to_int64() << 32) | be32(salt, 4).to_int64()
+  let (wal_mtime_ms, wal_mtime_nsec, wal_ctime_ms, wal_ctime_nsec, wal_racy, wal_salt) = match wal_info {
+    Some((file, wm_ms, wm_ns, wc_ms, wc_ns)) => {
+      if wal_len >= 32L {
+        let wracy = mtime_is_racy_clean(now_ms, wm_ms, wm_ns)
+        let wal_meta_same = match prior {
+          Some(prev) =>
+          !wracy &&
+          !prev.wal_racy &&
+          wal_len == prev.wal_len &&
+          wm_ms == prev.wal_mtime_ms &&
+          wm_ns == prev.wal_mtime_nsec &&
+          wc_ms == prev.wal_ctime_ms &&
+          wc_ns == prev.wal_ctime_nsec
+          None => false
+        }
+        let salt = if wal_meta_same {
+          match prior { Some(prev) => prev.wal_salt; None => 0L }
+        } else if self.wal_header is Some(hdr) {
+          (be32(hdr, 16).to_int64() << 32) | be32(hdr, 20).to_int64()
+        } else {
+          let sb = read_file_at(self, file, 16L, 8)?
+          (be32(sb, 0).to_int64() << 32) | be32(sb, 4).to_int64()
+        }
+        (wm_ms, wm_ns, wc_ms, wc_ns, wracy, salt)
+      } else {
+        (wm_ms, wm_ns, wc_ms, wc_ns, false, 0L)
+      }
     }
-  } else { 0L }
+    None => (0L, 0, 0L, 0, false, 0L)
+  }
   // Guard entry samples DMS and records its header before any stale sidecar
   // is removed. C cannot change the index while the guard remains in force.
-  // In rollback mode (no -wal and header versions != 2), -shm is irrelevant.
-  let on_disk_shm = if self.wal_shm_acquired || (wal_len == 0L && (write_ver != 2 || read_ver != 2)) {
+  // Outside the coarse-mtime window (and when prior was not racy-clean), or
+  // when -wal has frames, or in rollback mode, -shm probing is unnecessary.
+  let main_racy_or_prior = main_racy || (prior is Some(prev) && prev.main_racy)
+  let on_disk_shm = if self.wal_shm_acquired || wal_len > 0L || write_ver != 2 || read_ver != 2 || !main_racy_or_prior {
     None
   } else {
     read_shm_header_path(self)
@@ -1214,10 +1397,17 @@ fn FileStorage::sample_version(self : FileStorage) -> Result[FileVersion, Storag
     change_counter,
     version_valid_for,
     wal_len,
+    wal_mtime_ms,
+    wal_mtime_nsec,
+    wal_ctime_ms,
+    wal_ctime_nsec,
     wal_salt,
     shm_gen: 0L,
     shm_hdr: on_disk_shm,
     process_generation: None,
+    main_racy,
+    wal_racy,
+    main_is_wal: write_ver == 2 && read_ver == 2,
   })
 }
 
@@ -1621,13 +1811,19 @@ fn same_inode(rf : ReadFile, meta : fs::Metadata) -> Bool {
   rf.dev == meta.dev && rf.ino == meta.ino
 }
 
-fn current_wal(storage : FileStorage) -> Result[Option[ReadFile], StorageError] {
+fn current_wal_with_times(storage : FileStorage) -> Result[Option[(ReadFile, Int64, Int, Int64, Int)], StorageError] {
   if !storage.shared {
     if storage.wal_writer is Some(file) {
       let meta = file_io(fs::file_metadata(storage.world, file.file))?
-      return Ok(Some(ReadFile::{ file: file.file, size: meta.size, dev: meta.dev, ino: meta.ino }))
+      return Ok(Some((ReadFile::{ file: file.file, size: meta.size, dev: meta.dev, ino: meta.ino }, meta.mtime_ms, meta.mtime_nsec, meta.ctime_ms, meta.ctime_nsec)))
     }
-    return Ok(storage.wal)
+    return match storage.wal {
+      Some(file) => {
+        let meta = file_io(fs::file_metadata(storage.world, file.file))?
+        Ok(Some((file, meta.mtime_ms, meta.mtime_nsec, meta.ctime_ms, meta.ctime_nsec)))
+      }
+      None => Ok(None)
+    }
   }
   let disk_meta = match fs::lstat(storage.world, storage.wal_path) {
     Ok(meta) => {
@@ -1654,25 +1850,33 @@ fn current_wal(storage : FileStorage) -> Result[Option[ReadFile], StorageError] 
     Some(meta) => {
       if storage.wal_writer is Some(file) {
         if same_inode(file, meta) {
-          let fmeta = file_io(fs::file_metadata(storage.world, file.file))?
-          return Ok(Some(ReadFile::{ file: file.file, size: fmeta.size, dev: fmeta.dev, ino: fmeta.ino }))
+          return Ok(Some((ReadFile::{ file: file.file, size: meta.size, dev: meta.dev, ino: meta.ino }, meta.mtime_ms, meta.mtime_nsec, meta.ctime_ms, meta.ctime_nsec)))
         }
         let _ = fs::close(storage.world, file.file)
         storage.wal_writer = None
       }
       if storage.wal is Some(prior) {
         if same_inode(prior, meta) {
-          let fmeta = file_io(fs::file_metadata(storage.world, prior.file))?
-          return Ok(Some(ReadFile::{ file: prior.file, size: fmeta.size, dev: fmeta.dev, ino: fmeta.ino }))
+          return Ok(Some((ReadFile::{ file: prior.file, size: meta.size, dev: meta.dev, ino: meta.ino }, meta.mtime_ms, meta.mtime_nsec, meta.ctime_ms, meta.ctime_nsec)))
         }
         let _ = fs::close(storage.world, prior.file)
         storage.wal = None
       }
       match open_file(storage.world, storage.wal_path) {
-        Ok(file) => { storage.wal = Some(file); Ok(Some(file)) }
+        Ok(file) => {
+          storage.wal = Some(file)
+          Ok(Some((file, meta.mtime_ms, meta.mtime_nsec, meta.ctime_ms, meta.ctime_nsec)))
+        }
         Err(error) => if ioerr::is_not_found(error) { Ok(None) } else { Err(Io(error.to_string())) }
       }
     }
+  }
+}
+
+fn current_wal(storage : FileStorage) -> Result[Option[ReadFile], StorageError] {
+  match current_wal_with_times(storage)? {
+    Some((file, _, _, _, _)) => Ok(Some(file))
+    None => Ok(None)
   }
 }
 
