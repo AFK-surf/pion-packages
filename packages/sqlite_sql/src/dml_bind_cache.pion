@@ -28,6 +28,7 @@ pub struct PreparedUpdatePlan {
   upd_col_names : Array[String]
   ret_cols : Array[String]
   bound_ret : Option[BoundReturning]
+  static_rowid : Option[StaticRowidPlan]
   static_index : Option[StaticIndexPlan]
   table_triggers : Array[TriggerSchema]
   has_before_upd : Bool
@@ -43,6 +44,7 @@ pub struct PreparedDeletePlan {
   bound_where : Option[Expr]
   ret_cols : Array[String]
   bound_ret : Option[BoundReturning]
+  static_rowid : Option[StaticRowidPlan]
   static_index : Option[StaticIndexPlan]
   table_triggers : Array[TriggerSchema]
   has_before_del : Bool
@@ -180,7 +182,10 @@ fn prepare_update_plan[C : ReadCatalog + WriteCatalog](
   }
   let live_masks = compute_live_assignment_mask(schema, bound_assignments)
   let (target_slots, upd_col_names) = bind_update_targets(schema, bound_assignments)
-  let static_index = if upd.index_hint is NoIndexHint {
+  let static_rowid = if upd.index_hint is NoIndexHint {
+    build_static_rowid_plan(schema, alias, upd.where_clause, eval_cols, ext)
+  } else { None }
+  let static_index = if upd.index_hint is NoIndexHint && static_rowid is None {
     build_static_index_plan(catalog, schema, alias, upd.where_clause, eval_cols, ext)
   } else { None }
   let table_triggers = catalog.list_triggers(schema.name)
@@ -188,8 +193,8 @@ fn prepare_update_plan[C : ReadCatalog + WriteCatalog](
   let unique_probe = compile_unique_probe_plan(schema, catalog.list_indexes(schema.name), None)
   Ok(Some(DmlUpdate(PreparedUpdatePlan::{
     schema, alias, target_cols: eval_cols, source_aliases, bound_where,
-    bound_assignments, live_masks, target_slots, upd_col_names, ret_cols, bound_ret, static_index,
-    table_triggers, has_before_upd, has_after_upd, unique_probe,
+    bound_assignments, live_masks, target_slots, upd_col_names, ret_cols, bound_ret,
+    static_rowid, static_index, table_triggers, has_before_upd, has_after_upd, unique_probe,
   })))
 }
 
@@ -227,14 +232,17 @@ fn prepare_delete_plan[C : ReadCatalog + WriteCatalog](
     bound_ret = Some(BoundReturning::{ cols: bcols, exprs: bind_expr_list(rexprs, bcols), has_rid: !schema.without_rowid, alias })
   }
   let bound_where = bind_opt_expr(del.where_clause, bcols)
-  let static_index = if del.index_hint is NoIndexHint {
+  let static_rowid = if del.index_hint is NoIndexHint {
+    build_static_rowid_plan(schema, alias, del.where_clause, bcols, ext)
+  } else { None }
+  let static_index = if del.index_hint is NoIndexHint && static_rowid is None {
     build_static_index_plan(catalog, schema, alias, del.where_clause, bcols, ext)
   } else { None }
   let table_triggers = catalog.list_triggers(schema.name)
   let (has_before_del, has_after_del) = classify_table_triggers(table_triggers, 1, [])
   Ok(Some(DmlDelete(PreparedDeletePlan::{
-    schema, alias, bcols, table_aliases, bound_where, ret_cols, bound_ret, static_index,
-    table_triggers, has_before_del, has_after_del,
+    schema, alias, bcols, table_aliases, bound_where, ret_cols, bound_ret,
+    static_rowid, static_index, table_triggers, has_before_del, has_after_del,
   })))
 }
 
@@ -381,23 +389,36 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
     (Update(upd), DmlUpdate(p)) => {
       let eff_or = match ctx.inherited_or { Some(a) => Some(a); None => upd.or_action }
       let upd_eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(p.source_aliases)
-      let (target_rows, where_already_filtered) = match p.static_index {
-        Some(sip) if !sip.has_tuple => match materialize_static_index_plan(sip, params) {
-          StaticEmpty => ([], true)
-          StaticReady(eq_prefix, lower, upper, _, _) =>
-          (seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, upd_eval_ctx)?, sip.all_where_consumed)
-          StaticFallback =>
-          dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, upd.where_clause, p.target_cols, params, upd_eval_ctx)?
+      let (target_rows, where_already_filtered, eval_where) = match p.static_rowid {
+        Some(srp) => match seek_static_rowid_rows(catalog, p.schema, srp, params)? {
+          Some(rows) => (rows, srp.bound_residual is None, srp.bound_residual)
+          None => {
+            let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, upd.where_clause, p.target_cols, params, upd_eval_ctx)?
+            (rows, done, p.bound_where)
+          }
         }
-        _ =>
-        dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, upd.where_clause, p.target_cols, params, upd_eval_ctx)?
+        None => match p.static_index {
+          Some(sip) if !sip.has_tuple => match materialize_static_index_plan(sip, params) {
+            StaticEmpty => ([], true, p.bound_where)
+            StaticReady(eq_prefix, lower, upper, _, _) =>
+            (seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, upd_eval_ctx)?, sip.all_where_consumed, p.bound_where)
+            StaticFallback => {
+              let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, upd.where_clause, p.target_cols, params, upd_eval_ctx)?
+              (rows, done, p.bound_where)
+            }
+          }
+          _ => {
+            let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, upd.where_clause, p.target_cols, params, upd_eval_ctx)?
+            (rows, done, p.bound_where)
+          }
+        }
       }
       let matched : Array[(Row, EvalRow)] = []
       let has_rid = !p.schema.without_rowid
       for r in target_rows {
         let erow = EvalRow::{ values: r.values, table_rowids: [(p.alias, has_rid, r.rowid)] }
         let keep = if where_already_filtered { true } else {
-          match p.bound_where {
+          match eval_where {
             Some(w) => eval_predicate(catalog, w, p.target_cols, erow, None, params, upd_eval_ctx)?
             None => true
           }
@@ -432,23 +453,36 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
         return Ok(res)
       }
       let del_eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(p.table_aliases)
-      let (all_rows, where_already_filtered) = match p.static_index {
-        Some(sip) if !sip.has_tuple => match materialize_static_index_plan(sip, params) {
-          StaticEmpty => ([], true)
-          StaticReady(eq_prefix, lower, upper, _, _) =>
-          (seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, del_eval_ctx)?, sip.all_where_consumed)
-          StaticFallback =>
-          dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, del.where_clause, p.bcols, params, del_eval_ctx)?
+      let (all_rows, where_already_filtered, eval_where) = match p.static_rowid {
+        Some(srp) => match seek_static_rowid_rows(catalog, p.schema, srp, params)? {
+          Some(rows) => (rows, srp.bound_residual is None, srp.bound_residual)
+          None => {
+            let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, del.where_clause, p.bcols, params, del_eval_ctx)?
+            (rows, done, p.bound_where)
+          }
         }
-        _ =>
-        dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, del.where_clause, p.bcols, params, del_eval_ctx)?
+        None => match p.static_index {
+          Some(sip) if !sip.has_tuple => match materialize_static_index_plan(sip, params) {
+            StaticEmpty => ([], true, p.bound_where)
+            StaticReady(eq_prefix, lower, upper, _, _) =>
+            (seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, del_eval_ctx)?, sip.all_where_consumed, p.bound_where)
+            StaticFallback => {
+              let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, del.where_clause, p.bcols, params, del_eval_ctx)?
+              (rows, done, p.bound_where)
+            }
+          }
+          _ => {
+            let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, del.where_clause, p.bcols, params, del_eval_ctx)?
+            (rows, done, p.bound_where)
+          }
+        }
       }
       let matched : Array[(Row, EvalRow)] = []
       let has_rid = !p.schema.without_rowid
       for r in all_rows {
         let erow = EvalRow::{ values: r.values, table_rowids: [(p.alias, has_rid, r.rowid)] }
         let keep = if where_already_filtered { true } else {
-          match p.bound_where {
+          match eval_where {
             Some(w) => eval_predicate(catalog, w, p.bcols, erow, None, params, del_eval_ctx)?
             None => true
           }
