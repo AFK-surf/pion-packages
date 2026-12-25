@@ -153,6 +153,25 @@ def check_select_plan_tree() -> list[str]:
     return errors
 
 
+# Line budget for packages/sqlite_sql/src/exec.pion: it may only shrink as logic is split out;
+# lower this cap alongside extractions and never raise it.
+_EXEC_PION_MAX_LINES = 6049
+
+
+def check_exec_pion_frozen() -> list[str]:
+    """Keep packages/sqlite_sql/src/exec.pion from growing past its frozen line cap."""
+    path = Path("packages/sqlite_sql/src/exec.pion")
+    if not path.is_file():
+        return [f"{path}: file not found"]
+    lines = len(path.read_text(encoding="utf-8").splitlines())
+    if lines > _EXEC_PION_MAX_LINES:
+        return [
+            f"{path}: {lines} lines exceeds frozen cap {_EXEC_PION_MAX_LINES} "
+            f"(exec.pion may only shrink; split logic into dedicated modules)"
+        ]
+    return []
+
+
 def check(item):
     index, command = item
     tmp_dir = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
@@ -164,7 +183,7 @@ def check(item):
 
 if __name__ == "__main__":
     failed = False
-    for source_check in (check_predicate_safety_ssot, check_plan_reads_no_settings, check_eval_kinds, check_select_plan_tree):
+    for source_check in (check_predicate_safety_ssot, check_plan_reads_no_settings, check_eval_kinds, check_select_plan_tree, check_exec_pion_frozen):
         errors = source_check()
         print(f"{source_check.__name__} exited with {1 if errors else 0}")
         for err in errors:
