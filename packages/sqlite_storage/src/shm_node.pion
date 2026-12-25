@@ -1,0 +1,295 @@
+import "fs"
+import "ioerr"
+
+// SQLite WAL-index (-shm) lock byte offsets and region geometry (os_unix.c).
+let SHM_LOCK_BASE : Int64 = 120L
+let SHM_LOCK_COUNT : Int = 8
+let SHM_DMS_BYTE : Int64 = 128L
+pub let SHM_WRITE_LOCK : Int = 0
+pub let SHM_CKPT_LOCK : Int = 1
+pub let SHM_RECOVER_LOCK : Int = 2
+pub let SHM_READ_LOCK_0 : Int = 3
+pub let SHM_REGION_SIZE : Int = 32768
+let SHM_EXTEND_CHUNK : Int64 = 65536L
+let SHM_OS_PAGE_SIZE : Int64 = 4096L
+
+struct ShmNode {
+  file : fs::File
+  mut n_ref : Int
+  lock_counts : FixedArray[Int] // 0 = unlocked, >0 = shared holders, -1 = exclusive
+  regions : Array[fs::SharedMap]
+}
+
+pub struct ShmConn {
+  world : World
+  inode_key : String
+  shm_path : String
+  mut shared_mask : Int
+  mut excl_mask : Int
+  regions : Array[fs::SharedMap]
+  mut closed : Bool
+}
+
+pub fn shm_nodes_created_count() -> Int64 {
+  let mut count = 0L
+  LOCK_REGISTRY.with_lock(fn(reg) { count = reg.shm_nodes_created })
+  count
+}
+
+fn shm_node_active(inode : InodeLock) -> Bool {
+  match inode.shm_node { Some(node) => node.n_ref > 0; None => false }
+}
+
+fn has_shm_node(inode_key : String) -> Bool {
+  let mut active = false
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(inode_key) is Some(inode) && inode.shm_node is Some(_) { active = true }
+  })
+  active
+}
+
+fn remove_shm_file_if_unmanaged(world : World, inode : InodeLock, shm_path : String) -> Unit {
+  if inode.shm_node is Some(_) { return () }
+  let _ = fs::remove_file(world, shm_path)
+}
+
+// Open -shm read-write without following symlinks, inheriting the main file's
+// permission bits (os_unix.c:5039-5040). Root-only fchown is omitted because
+// std/fs does not expose ownership changes.
+fn open_shm_file(world : World, storage : FileStorage, create : Bool) -> Result[fs::File, StorageError] {
+  let main_meta = file_io(fs::file_metadata(world, storage.main.file))?
+  let perm = main_meta.mode & 0x1ff
+  let mode = if perm != 0 { perm } else { 0x1a4 }
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: true, write: true, create, nofollow: true, mode }
+  let raw = match fs::open(world, storage.shm_path, opts) {
+    Ok(f) => f
+    Err(e) => return Err(Io("cannot open WAL shared-memory file: " + e.to_string()))
+  }
+  Ok(file_io(checked_file(world, raw, storage.shm_path))?.file)
+}
+
+// Acquire the Dead Man Switch (byte 128) following unixLockSharedMemory
+// (os_unix.c:4853): probe without locking; if unheld take exclusive, truncate
+// to 3 bytes, and downgrade to shared; if held exclusive return busy; else shared.
+fn acquire_shm_dms(world : World, file : fs::File) -> Result[Bool, StorageError] {
+  match fs::lock_owner_range(world, file, SHM_DMS_BYTE, 1L, false) {
+    Ok(Unlocked) => {
+      if !file_io(fs::try_lock_range(world, file, SHM_DMS_BYTE, 1L))? { return Ok(false) }
+      if fs::set_len(world, file, 3L) is Err(e) {
+        let _ = fs::unlock_range(world, file, SHM_DMS_BYTE, 1L)
+        return Err(Io(e.to_string()))
+      }
+      match fs::try_lock_range_shared(world, file, SHM_DMS_BYTE, 1L) {
+        Ok(true) => Ok(true)
+        Ok(false) => { let _ = fs::unlock_range(world, file, SHM_DMS_BYTE, 1L); Ok(false) }
+        Err(e) => { let _ = fs::unlock_range(world, file, SHM_DMS_BYTE, 1L); Err(Io(e.to_string())) }
+      }
+    }
+    Ok(Locked(_)) | Ok(LockedUnknownPid) => {
+      // Distinguish exclusive DMS holder from shared DMS holder (os_unix.c:46782-46789):
+      // a shared probe sees Locked only when a peer holds exclusive; return busy immediately.
+      match fs::lock_owner_range(world, file, SHM_DMS_BYTE, 1L, true) {
+        Ok(Unlocked) => file_io(fs::try_lock_range_shared(world, file, SHM_DMS_BYTE, 1L))
+        Ok(Locked(_)) | Ok(LockedUnknownPid) => Ok(false)
+        Err(e) => Err(Io(e.to_string()))
+      }
+    }
+    Err(e) => Err(Io(e.to_string()))
+  }
+}
+
+fn new_shm_conn(storage : FileStorage) -> ShmConn {
+  ShmConn::{
+    world: storage.world, inode_key: storage.inode_key, shm_path: storage.shm_path,
+    shared_mask: 0, excl_mask: 0, regions: [], closed: false,
+  }
+}
+
+pub fn ShmConn::attach(storage : FileStorage, create : Bool) -> Result[Option[ShmConn], StorageError] {
+  if fs::is_windows() { return Err(Io("shared WAL index is not supported on Windows")) }
+  let mut result : Result[Option[ShmConn], StorageError] = Ok(None)
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    let inode = get_or_create_inode(reg, storage.inode_key)
+    match inode.shm_node {
+      Some(node) => {
+        node.n_ref = node.n_ref + 1
+        result = Ok(Some(new_shm_conn(storage)))
+      }
+      None => {
+        let file = match open_shm_file(storage.world, storage, create) {
+          Ok(f) => f
+          Err(e) => { result = Err(e); return }
+        }
+        match acquire_shm_dms(storage.world, file) {
+          Ok(true) => {
+            inode.shm_node = Some(ShmNode::{ file, n_ref: 1, lock_counts: FixedArray::make(SHM_LOCK_COUNT, 0), regions: [] })
+            reg.shm_nodes_created = reg.shm_nodes_created + 1L
+            result = Ok(Some(new_shm_conn(storage)))
+          }
+          Ok(false) => { let _ = fs::close(storage.world, file); result = Ok(None) }
+          Err(e) => { let _ = fs::close(storage.world, file); result = Err(e) }
+        }
+      }
+    }
+  })
+  result
+}
+
+// Acquire or release a contiguous range of -shm lock slots (0..8), mirroring
+// unixShmLock (os_unix.c:5416). Barrier #5 wraps every actual OS lock/unlock.
+pub fn ShmConn::shm_lock(self : ShmConn, offset : Int, n : Int, exclusive : Bool, lock : Bool) -> Result[Bool, StorageError] {
+  if self.closed || offset < 0 || n < 1 || offset + n > SHM_LOCK_COUNT { return Err(Io("invalid shm lock range")) }
+  if !exclusive && n != 1 { return Err(Io("shared shm lock requires n == 1")) }
+  let mut result : Result[Bool, StorageError] = Ok(false)
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    guard reg.inodes.get(self.inode_key) is Some(inode) && inode.shm_node is Some(node) else {
+      result = Err(Io("shm node not attached")); return
+    }
+    let mask = ((1 << n) - 1) << offset
+    if exclusive && lock {
+      for i in offset..<(offset + n) { if node.lock_counts[i] != 0 { result = Ok(false); return } }
+      match file_io(fs::try_lock_range(self.world, node.file, SHM_LOCK_BASE + offset.to_int64(), n.to_int64())) {
+        Ok(true) => {
+          // Barrier #5: pairs with Barrier #5 before OS unlock in peer processes.
+          fs::memory_barrier()
+          for i in offset..<(offset + n) { node.lock_counts[i] = -1 }
+          self.excl_mask = self.excl_mask | mask
+          result = Ok(true)
+        }
+        other => { result = other }
+      }
+    } else if exclusive {
+      if (self.excl_mask & mask) != mask { result = Err(Io("releasing unheld exclusive shm lock")); return }
+      // Barrier #5: pairs with Barrier #5 after OS lock in peer processes.
+      fs::memory_barrier()
+      match file_io(fs::unlock_range(self.world, node.file, SHM_LOCK_BASE + offset.to_int64(), n.to_int64())) {
+        Ok(_) => {
+          for i in offset..<(offset + n) { node.lock_counts[i] = 0 }
+          self.excl_mask = self.excl_mask & (mask ^ -1)
+          result = Ok(true)
+        }
+        Err(e) => { result = Err(e) }
+      }
+    } else if lock {
+      if (self.shared_mask & mask) != 0 { result = Ok(true); return }
+      if node.lock_counts[offset] < 0 { result = Ok(false); return }
+      if node.lock_counts[offset] == 0 {
+        match file_io(fs::try_lock_range_shared(self.world, node.file, SHM_LOCK_BASE + offset.to_int64(), 1L)) {
+          Ok(true) => {
+            // Barrier #5: pairs with Barrier #5 before OS unlock in peer processes.
+            fs::memory_barrier()
+          }
+          other => { result = other; return }
+        }
+      }
+      node.lock_counts[offset] = node.lock_counts[offset] + 1
+      self.shared_mask = self.shared_mask | mask
+      result = Ok(true)
+    } else {
+      if (self.shared_mask & mask) == 0 { result = Err(Io("releasing unheld shared shm lock")); return }
+      if node.lock_counts[offset] == 1 {
+        // Barrier #5: pairs with Barrier #5 after OS lock in peer processes.
+        fs::memory_barrier()
+        if file_io(fs::unlock_range(self.world, node.file, SHM_LOCK_BASE + offset.to_int64(), 1L)) is Err(e) {
+          result = Err(e); return
+        }
+      }
+      node.lock_counts[offset] = node.lock_counts[offset] - 1
+      self.shared_mask = self.shared_mask & (mask ^ -1)
+      result = Ok(true)
+    }
+  })
+  result
+}
+
+// Extend -shm in 64 KiB multiples by writing a zero byte at the end of every
+// 4 KiB OS page starting from floor(current_size / 4096) (os_unix.c:5184).
+fn extend_shm_file(world : World, file : fs::File, min_size : Int64) -> Result[Unit, StorageError] {
+  let cur_size = file_io(fs::file_metadata(world, file))?.size
+  if cur_size >= min_size { return Ok(()) }
+  let target = ((min_size + SHM_EXTEND_CHUNK - 1L) / SHM_EXTEND_CHUNK) * SHM_EXTEND_CHUNK
+  let mut page_start = (cur_size / SHM_OS_PAGE_SIZE) * SHM_OS_PAGE_SIZE
+  let zero = Bytes::new(1)
+  while page_start < target {
+    let n = file_io(fs::write_at(world, file, page_start + SHM_OS_PAGE_SIZE - 1L, zero))?
+    if n != 1 { return Err(Io("short write extending WAL shared-memory file")) }
+    page_start = page_start + SHM_OS_PAGE_SIZE
+  }
+  Ok(())
+}
+
+pub fn ShmConn::map_region(self : ShmConn, region_idx : Int, extend : Bool) -> Result[Option[fs::SharedMap], StorageError] {
+  if self.closed || region_idx < 0 { return Ok(None) }
+  if region_idx < self.regions.length() { return Ok(Some(self.regions[region_idx])) }
+  let mut result : Result[Option[fs::SharedMap], StorageError] = Ok(None)
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    guard reg.inodes.get(self.inode_key) is Some(inode) && inode.shm_node is Some(node) else {
+      result = Err(Io("shm node not attached")); return
+    }
+    let need_size = (region_idx + 1).to_int64() * SHM_REGION_SIZE.to_int64()
+    if region_idx >= node.regions.length() {
+      if extend {
+        if extend_shm_file(self.world, node.file, need_size) is Err(e) { result = Err(e); return }
+      }
+      while node.regions.length() <= region_idx {
+        let off = node.regions.length().to_int64() * SHM_REGION_SIZE.to_int64()
+        match fs::map_shared(self.world, node.file, off, SHM_REGION_SIZE) {
+          Ok(mapped) => { node.regions.push(mapped) }
+          Err(e) => {
+            if !extend && ioerr::is_kind(e, ioerr::ErrorKind::UnexpectedEof) { result = Ok(None) }
+            else { result = Err(Io("shm map_shared failed: " + e.to_string())) }
+            return
+          }
+        }
+      }
+    }
+    while self.regions.length() <= region_idx {
+      self.regions.push(fs::share_map(self.world, node.regions[self.regions.length()]))
+    }
+    result = Ok(Some(self.regions[region_idx]))
+  })
+  result
+}
+
+pub fn ShmConn::detach(self : ShmConn) -> Result[Unit, StorageError] {
+  if self.closed { return Ok(()) }
+  let mut first_err : Option[StorageError] = None
+  for i in 0..<SHM_LOCK_COUNT {
+    let bit = 1 << i
+    if (self.excl_mask & bit) != 0 && self.shm_lock(i, 1, true, false) is Err(e) && first_err is None { first_err = Some(e) }
+    if (self.shared_mask & bit) != 0 && self.shm_lock(i, 1, false, false) is Err(e) && first_err is None { first_err = Some(e) }
+  }
+  self.closed = true
+  while self.regions.length() > 0 {
+    if self.regions.pop() is Some(m) && fs::unmap(self.world, m) is Err(e) && first_err is None { first_err = Some(Io(e.to_string())) }
+  }
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(self.inode_key) is Some(inode) && inode.shm_node is Some(node) {
+      if node.n_ref > 0 { node.n_ref = node.n_ref - 1 }
+      if node.n_ref == 0 {
+        while node.regions.length() > 0 {
+          if node.regions.pop() is Some(m) && fs::unmap(self.world, m) is Err(e) && first_err is None { first_err = Some(Io(e.to_string())) }
+        }
+        let _ = fs::unlock_range(self.world, node.file, SHM_DMS_BYTE, 1L)
+        if fs::close(self.world, node.file) is Err(e) && first_err is None { first_err = Some(Io(e.to_string())) }
+        inode.shm_node = None
+        let target = desired_os_level(inode)
+        if target < inode.os_level {
+          let main_fd = match inode.os_lock_fd {
+            Some(f) => Some(f)
+            None => if inode.idle_rw_fds.length() > 0 { Some(inode.idle_rw_fds[0]) }
+            else if inode.idle_ro_fds.length() > 0 { Some(inode.idle_ro_fds[0]) }
+            else { None }
+          }
+          if main_fd is Some(fd) {
+            if os_downgrade(self.world, fd, inode, target) is Err(e) && first_err is None { first_err = Some(e) }
+          }
+        }
+        if inode.os_level == 0 && inode.n_open <= 0 && inode.wal_shm_users <= 0 {
+          let _ = reg.inodes.remove(self.inode_key)
+        }
+      }
+    }
+  })
+  match first_err { Some(e) => Err(e); None => Ok(()) }
+}

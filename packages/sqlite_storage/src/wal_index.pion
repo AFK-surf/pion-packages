@@ -1,0 +1,186 @@
+import "fs"
+
+// SQLite WAL-index (-shm) layout constants (wal.c). Little-endian host layout.
+pub let WALINDEX_MAX_VERSION : UInt = 3007000U
+pub let WALINDEX_HDR_SIZE : Int = 48
+pub let WALINDEX_HDR1_OFF : Int = 0
+pub let WALINDEX_HDR2_OFF : Int = 48
+pub let WALINDEX_NBACKFILL_OFF : Int = 96
+pub let WALINDEX_READMARK_OFF : Int = 100
+pub let WALINDEX_NBACKFILL_ATTEMPTED_OFF : Int = 128
+pub let WALINDEX_PGSZ_FIRST_OFF : Int = 136
+pub let WALINDEX_HASH_OFF : Int = 16384
+pub let HASHTABLE_NPAGE : Int = 4096
+pub let HASHTABLE_NPAGE_ONE : Int = 4062
+pub let HASHTABLE_NSLOT : Int = 8192
+pub let HASHTABLE_HASH_KEY : UInt = 383U
+pub let READMARK_NOT_USED : UInt = 0xffffffffU
+
+pub val struct WalIndexHdr {
+  i_version : UInt
+  unused : UInt
+  i_change : UInt
+  is_init : Byte
+  big_end_cksum : Byte
+  sz_page : Int
+  mx_frame : UInt
+  n_page : UInt
+  a_frame_cksum : (UInt, UInt)
+  a_salt : (UInt, UInt) // Stored in WAL file byte order (big-endian)
+  a_cksum : (UInt, UInt)
+}
+
+pub enum ShmReadHdrResult {
+  HdrOk(WalIndexHdr)
+  HdrMismatch
+  HdrUninit
+  HdrBadChecksum
+}
+
+fn le16(data : Bytes, at : Int) -> Int { data[at].to_int() | (data[at + 1].to_int() << 8) }
+
+fn put_le16(data : Bytes, at : Int, v : Int) -> Unit {
+  data[at] = (v & 0xff).to_byte()
+  data[at + 1] = ((v >> 8) & 0xff).to_byte()
+}
+
+fn le32(data : Bytes, at : Int) -> UInt {
+  data[at].to_int().to_uint() | (data[at + 1].to_int().to_uint() << 8) |
+  (data[at + 2].to_int().to_uint() << 16) | (data[at + 3].to_int().to_uint() << 24)
+}
+
+fn put_le32(data : Bytes, at : Int, v : UInt) -> Unit {
+  data[at] = (v & 0xffU).to_int().to_byte()
+  data[at + 1] = ((v >> 8) & 0xffU).to_int().to_byte()
+  data[at + 2] = ((v >> 16) & 0xffU).to_int().to_byte()
+  data[at + 3] = ((v >> 24) & 0xffU).to_int().to_byte()
+}
+
+pub fn wal_index_encode_page_size(page_size : Int) -> Int { if page_size == 65536 { 1 } else { page_size & 0xffff } }
+pub fn wal_index_decode_page_size(raw : Int) -> Int { if raw == 1 { 65536 } else { raw & 0xffff } }
+
+// 64-bit region arithmetic prevents 32-bit wrap of mxFrame >= 0xffffffe0 to region 0.
+pub fn wal_frame_region(frame : Int64) -> Int64 { (frame + 33L) >> 12 }
+pub fn wal_region_first_frame(region : Int64) -> Int64 { if region == 0L { 1L } else { region * 4096L - 33L } }
+pub fn wal_region_capacity(region : Int64) -> Int { if region == 0L { HASHTABLE_NPAGE_ONE } else { HASHTABLE_NPAGE } }
+pub fn wal_region_pgno_offset(region : Int64, slot_idx : Int) -> Int {
+  if region == 0L { WALINDEX_PGSZ_FIRST_OFF + slot_idx * 4 } else { slot_idx * 4 }
+}
+
+pub fn encode_wal_index_hdr(hdr : WalIndexHdr) -> Bytes {
+  let buf = Bytes::new(WALINDEX_HDR_SIZE)
+  put_le32(buf, 0, hdr.i_version)
+  put_le32(buf, 4, hdr.unused)
+  put_le32(buf, 8, hdr.i_change)
+  buf[12] = hdr.is_init
+  buf[13] = hdr.big_end_cksum
+  put_le16(buf, 14, hdr.sz_page)
+  put_le32(buf, 16, hdr.mx_frame)
+  put_le32(buf, 20, hdr.n_page)
+  put_le32(buf, 24, hdr.a_frame_cksum.0)
+  put_le32(buf, 28, hdr.a_frame_cksum.1)
+  // aSalt is copied verbatim from the -wal header (big-endian bytes).
+  put32(buf, 32, hdr.a_salt.0)
+  put32(buf, 36, hdr.a_salt.1)
+  let (c0, c1) = checksum(buf, 0, 40, true, (0U, 0U))
+  put_le32(buf, 40, c0)
+  put_le32(buf, 44, c1)
+  buf
+}
+
+pub fn decode_wal_index_hdr(buf : Bytes) -> WalIndexHdr {
+  WalIndexHdr::{
+    i_version: le32(buf, 0), unused: le32(buf, 4), i_change: le32(buf, 8),
+    is_init: buf[12], big_end_cksum: buf[13], sz_page: le16(buf, 14),
+    mx_frame: le32(buf, 16), n_page: le32(buf, 20),
+    a_frame_cksum: (le32(buf, 24), le32(buf, 28)),
+    a_salt: (be32(buf, 32), be32(buf, 36)),
+    a_cksum: (le32(buf, 40), le32(buf, 44)),
+  }
+}
+
+pub fn validate_wal_index_hdr(hdr : WalIndexHdr, expected_page_size : Int) -> Result[Unit, StorageError] {
+  if hdr.i_version != WALINDEX_MAX_VERSION { return Err(Io("cannot open database: unsupported WAL index version")) }
+  if hdr.mx_frame == READMARK_NOT_USED { return Err(Corrupt) }
+  if hdr.mx_frame > 0U && wal_index_decode_page_size(hdr.sz_page) != expected_page_size { return Err(Corrupt) }
+  Ok(())
+}
+
+// Header read method #1 (walIndexTryHdr, wal.c:2678): read copy 1, Barrier #2,
+// read copy 2, compare, check isInit, verify native-order checksum over bytes 0..40.
+pub fn wal_index_try_hdr(conn : ShmConn) -> Result[ShmReadHdrResult, StorageError] {
+  guard conn.map_region(0, false)? is Some(seg0) else { return Ok(HdrUninit) }
+  let h1 = Bytes::new(WALINDEX_HDR_SIZE)
+  let h2 = Bytes::new(WALINDEX_HDR_SIZE)
+  fs::map_read(conn.world, seg0, WALINDEX_HDR1_OFF, h1, 0, WALINDEX_HDR_SIZE)
+  // Barrier #2: pairs with Barrier #1 in wal_index_write_hdr.
+  fs::memory_barrier()
+  fs::map_read(conn.world, seg0, WALINDEX_HDR2_OFF, h2, 0, WALINDEX_HDR_SIZE)
+  for i in 0..<WALINDEX_HDR_SIZE { if h1[i] != h2[i] { return Ok(HdrMismatch) } }
+  if h1[12].to_int() == 0 { return Ok(HdrUninit) }
+  let (c0, c1) = checksum(h1, 0, 40, true, (0U, 0U))
+  if c0 != le32(h1, 40) || c1 != le32(h1, 44) { return Ok(HdrBadChecksum) }
+  Ok(HdrOk(decode_wal_index_hdr(h1)))
+}
+
+// Header read method #2: whole 48-byte copy-1 read after lock + barrier.
+pub fn wal_index_read_hdr1(conn : ShmConn) -> Result[Option[Bytes], StorageError] {
+  guard conn.map_region(0, false)? is Some(seg0) else { return Ok(None) }
+  let h1 = Bytes::new(WALINDEX_HDR_SIZE)
+  fs::map_read(conn.world, seg0, WALINDEX_HDR1_OFF, h1, 0, WALINDEX_HDR_SIZE)
+  Ok(Some(h1))
+}
+
+fn wal_index_write_hdr_with_hook(conn : ShmConn, hdr : WalIndexHdr, between : Option[() -> Unit]) -> Result[Unit, StorageError] {
+  guard conn.map_region(0, false)? is Some(seg0) else { return Err(Io("shm region 0 not mapped")) }
+  let encoded = encode_wal_index_hdr(hdr)
+  fs::map_write(conn.world, seg0, WALINDEX_HDR2_OFF, encoded, 0, WALINDEX_HDR_SIZE)
+  // Barrier #1: pairs with Barrier #2 in wal_index_try_hdr.
+  fs::memory_barrier()
+  if between is Some(cb) { cb() }
+  fs::map_write(conn.world, seg0, WALINDEX_HDR1_OFF, encoded, 0, WALINDEX_HDR_SIZE)
+  Ok(())
+}
+
+// Publish both header copies (walIndexWriteHdr, wal.c:974): copy 2, Barrier #1, copy 1.
+pub fn wal_index_write_hdr(conn : ShmConn, hdr : WalIndexHdr) -> Result[Unit, StorageError] {
+  wal_index_write_hdr_with_hook(conn, hdr, None)
+}
+
+// Look up the latest frame for pgno in [min_frame, mx_frame] (walFindFrame, wal.c:3627).
+// All values read from -shm are captured once into locals and validated before indexing.
+pub fn wal_find_frame(conn : ShmConn, pgno : UInt, min_frame : Int64, mx_frame : Int64) -> Result[Option[Int64], StorageError] {
+  if mx_frame < 0L || mx_frame >= READMARK_NOT_USED.to_int64() { return Err(Corrupt) }
+  if mx_frame == 0L || min_frame > mx_frame { return Ok(None) }
+  let eff_min = if min_frame < 1L { 1L } else { min_frame }
+  let last_region = wal_frame_region(mx_frame)
+  let first_region = wal_frame_region(eff_min)
+  if last_region > 2147483647L || first_region < 0L { return Err(Corrupt) }
+  let mut region = last_region
+  while region >= first_region {
+    guard conn.map_region(region.to_int(), false)? is Some(seg) else { return Err(Corrupt) }
+    let cap = wal_region_capacity(region)
+    let base_frame = wal_region_first_frame(region)
+    let mut key = ((pgno * HASHTABLE_HASH_KEY) & 8191U).to_int()
+    let mut probes = 0
+    let mut found : Option[Int64] = None
+    while true {
+      if probes >= HASHTABLE_NSLOT { return Err(Corrupt) }
+      let slot = fs::map_load_u16(conn.world, seg, WALINDEX_HASH_OFF + key * 2)
+      if slot == 0 { break }
+      if slot > cap { return Err(Corrupt) }
+      let frame = base_frame + (slot - 1).to_int64()
+      if frame >= eff_min && frame <= mx_frame {
+        let p = fs::map_load_u32(conn.world, seg, wal_region_pgno_offset(region, slot - 1))
+        if p == pgno {
+          found = match found { Some(prev) => if frame > prev { Some(frame) } else { Some(prev) }; None => Some(frame) }
+        }
+      }
+      key = (key + 1) & 8191
+      probes = probes + 1
+    }
+    if found is Some(_) { return Ok(found) }
+    region = region - 1L
+  }
+  Ok(None)
+}
