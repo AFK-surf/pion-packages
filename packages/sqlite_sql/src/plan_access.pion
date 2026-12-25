@@ -1,0 +1,257 @@
+///| Unified addressable-term extraction (`SargTerm`) and slot-based independent
+///| scalar subquery classification for secondary-index access planning.
+///|
+///| `sarg_terms` and its helpers depend only on statement and schema metadata
+///| (never on `QueryParams`, rows, or execution context), so the same analysis
+///| can later move to prepare time (`T4c`).
+
+enum KeySource {
+  KeySimple
+  KeyOuterCol
+  KeyOuterExpr
+  KeyJoinExpr
+  KeyRowFree
+  KeyScalar(Int)
+}
+
+enum SargOp {
+  SargEq
+  SargIs
+}
+
+struct SargTerm {
+  conj : Int
+  key : Expr
+  op : SargOp
+  value : Expr
+  source : KeySource
+  facts : ExprFacts
+  flipped : Bool
+}
+
+///| Single source of truth for whether a scalar subquery may serve as an
+///| independent seek key: it must own a once-per-execution result slot and
+///| produce exactly one column (O(1) for planned SELECTs via
+///| `planned_independent_width`, validated once for uncached DML).
+fn independent_scalar_slot[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  outer : Array[OuterMeta],
+  ctes : Array[CteTable],
+  ext : CatalogExtHooks,
+) -> Option[Int] {
+  guard sub.update_cache_slot is Some(slot) else { return None }
+  if validate_select_ncols_ctx(catalog, sub, outer, ctes, [], ext) is Ok(1) {
+    Some(slot)
+  } else {
+    None
+  }
+}
+
+fn independent_scalar_expr_slot[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  outer : Array[OuterMeta],
+  ctes : Array[CteTable],
+  ext : CatalogExtHooks,
+) -> Option[Int] {
+  match strip_outer_collate(expr) {
+    Subquery(sub) => independent_scalar_slot(catalog, sub, outer, ctes, ext)
+    _ => None
+  }
+}
+
+///| Resolves a non-local column against enclosing outer scopes (caller already
+///| verified `expr` does not resolve in the current table's columns).
+fn outer_column_layer_nonlocal(expr : Expr, outer : Array[OuterMeta]) -> Option[Int] {
+  guard expr is Column(table, name) && !is_rowid_name(name) else { return None }
+  let mut i = outer.length() - 1
+  while i >= 0 {
+    match resolve_column_index(outer[i].cols, table, name) {
+      Ok(Some(_)) => return Some(i)
+      Ok(None) => ()
+      Err(_) => return None
+    }
+    i = i - 1
+  }
+  None
+}
+
+fn join_driver_expr_meta(
+  expr : Expr,
+  cols : Array[BoundCol],
+  outer : Array[OuterMeta],
+  ext : CatalogExtHooks,
+) -> Bool {
+  guard outer.length() > 0 else { return false }
+  let driver = outer[outer.length() - 1].cols
+  let driver_width = driver.length()
+  let combined : Array[BoundCol] = []
+  for col in driver { combined.push(col) }
+  for col in cols { combined.push(col) }
+  let bound = prebind_expr_slots(expr, combined)
+  if predicate_join_driver_expr_safe(bound, driver_width, ext, allow_fallible_probe=true) {
+    return true
+  }
+  let uses_outer = [false]
+  let column_ok = fn(col : Expr) {
+    match col {
+      ColumnSlot(slot, _, _) | BoundColumn(slot) => slot >= 0 && slot < driver_width
+      Column(_, _) => {
+        if outer_column_layer_nonlocal(col, outer) is Some(_) {
+          uses_outer[0] = true
+          true
+        } else { false }
+      }
+      _ => false
+    }
+  }
+  predicate_probe_expr_safe(bound, ext, column_ok, allow_fallible=true) && uses_outer[0]
+}
+
+fn classify_sarg_term[C : ReadCatalog](
+  catalog : C,
+  conj : Int,
+  op : SargOp,
+  key : Expr,
+  value : Expr,
+  flipped : Bool,
+  cols : Array[BoundCol],
+  outer : Array[OuterMeta],
+  ctes : Array[CteTable],
+  ext : CatalogExtHooks,
+  outer_aliases : Array[String],
+  eqp_mode : Bool,
+  eqp_join_input : Bool,
+) -> Option[SargTerm] {
+  let value_inner = strip_outer_collate(value)
+  if expr_is_simple_const_or_param(value_inner) {
+    if expr_is_simple_const_or_param(strip_outer_collate(key)) { return None }
+    return Some(SargTerm::{
+      conj,
+      key,
+      op,
+      value,
+      source: KeySimple,
+      facts: ExprFacts::leaf(Infallible, 0),
+      flipped,
+    })
+  }
+  if !expr_refs_current_table(key, cols) { return None }
+  if op is SargEq && value_inner is Subquery(sub) {
+    if independent_scalar_slot(catalog, sub, outer, ctes, ext) is Some(slot) {
+      return Some(SargTerm::{
+        conj,
+        key,
+        op,
+        value,
+        source: KeyScalar(slot),
+        facts: ExprFacts::leaf(Infallible, 0),
+        flipped,
+      })
+    }
+    return None
+  }
+  if value_inner is Column(_, _) {
+    if expr_refs_current_table(value_inner, cols) { return None }
+    if !eqp_mode ||
+    outer_column_layer_nonlocal(value_inner, outer) is Some(_) ||
+    expr_only_refs_outer_or_const(value, cols, outer_aliases) {
+      return Some(SargTerm::{
+        conj,
+        key,
+        op,
+        value,
+        source: KeyOuterCol,
+        facts: ExprFacts::leaf(Infallible, 0),
+        flipped,
+      })
+    }
+    return None
+  }
+  let facts = expr_facts(value, Some(ext), fn(node) {
+    match node {
+      Column(_, _) | BoundColumn(_) | ColumnSlot(_, _, _) =>
+      if expr_refs_current_table(node, cols) {
+        Local(0)
+      } else if outer_column_layer_nonlocal(node, outer) is Some(layer) {
+        Outer(layer)
+      } else if eqp_mode && expr_only_refs_outer_or_const(node, cols, outer_aliases) {
+        Outer(0)
+      } else {
+        Rejected
+      }
+      Subquery(sub) =>
+      match independent_scalar_slot(catalog, sub, outer, ctes, ext) {
+        Some(_) => Local(1)
+        None => Rejected
+      }
+      _ => Rejected
+    }
+  })
+  if (facts.local_mask & 1L) != 0L { return None }
+  let source : Option[KeySource] = if facts.reads_outer {
+    if eqp_join_input && join_driver_expr_meta(value, cols, outer, ext) {
+      Some(KeyJoinExpr)
+    } else if outer.length() > 0 && !(value is RowValue(_)) &&
+    facts.allows(Speculative, shape_residual_only) {
+      Some(KeyOuterExpr)
+    } else {
+      None
+    }
+  } else if op is SargEq && facts.local_mask == 0L && !(value is RowValue(_)) &&
+  facts.allows(Speculative, shape_residual_only) {
+    Some(KeyRowFree)
+  } else {
+    None
+  }
+  match source {
+    Some(src) => Some(SargTerm::{ conj, key, op, value, source: src, facts, flipped })
+    None => None
+  }
+}
+
+///| Extracts normalized addressable equality/`IS` terms (`SargTerm`) from
+///| `conjuncts` in one pass, calling `expr_facts` once per complex candidate.
+fn sarg_terms[C : ReadCatalog](
+  catalog : C,
+  conjuncts : Array[Expr],
+  cols : Array[BoundCol],
+  outer : Array[OuterMeta],
+  ctes : Array[CteTable],
+  ext : CatalogExtHooks,
+  outer_aliases : Array[String] = [],
+  eqp_mode : Bool = false,
+  eqp_join_input : Bool = false,
+) -> Array[SargTerm] {
+  note_plan_sarg_terms(ext)
+  let out : Array[SargTerm] = []
+  for cidx, conj in conjuncts {
+    match conj {
+      IsNull(lhs, false) =>
+      out.push(SargTerm::{
+        conj: cidx,
+        key: lhs,
+        op: SargIs,
+        value: NullLit,
+        source: KeySimple,
+        facts: ExprFacts::leaf(Infallible, 0),
+        flipped: false,
+      })
+      Binary(op, lhs, rhs) => {
+        let sarg_op = match op {
+          Eq => SargEq
+          Is => SargIs
+          _ => continue
+        }
+        if classify_sarg_term(catalog, cidx, sarg_op, lhs, rhs, false, cols, outer, ctes, ext, outer_aliases, eqp_mode, eqp_join_input) is Some(t) {
+          out.push(t)
+        } else if classify_sarg_term(catalog, cidx, sarg_op, rhs, lhs, true, cols, outer, ctes, ext, outer_aliases, eqp_mode, eqp_join_input) is Some(t) {
+          out.push(t)
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}

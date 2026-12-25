@@ -2736,6 +2736,73 @@ pub fn plan_secondary_index_access[C : ReadCatalog](
   }
 }
 
+fn eval_simple_sarg_value[C : ReadCatalog](
+  catalog : C,
+  value : Expr,
+  params : QueryParams,
+  ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  match strip_outer_collate(value) {
+    NullLit => Ok(Value::Null)
+    IntLit(n) => Ok(Integer(n))
+    RealLit(f) => Ok(Real(f))
+    StringLit(s) => Ok(Text(s))
+    BlobLit(b) => Ok(Blob(b))
+    BoolLit(b) => Ok(Integer(if b { 1L } else { 0L }))
+    _ => eval_expr_ctx(catalog, value, [], EvalRow::empty(), None, params, ctx)
+  }
+}
+
+// Evaluates a complex SargTerm's value at most once per access-planning activation,
+// caching `(result, outer_bound)` in `eval_cache[tidx]`.
+fn eval_sarg_term_once[C : ReadCatalog](
+  catalog : C,
+  term : SargTerm,
+  params : QueryParams,
+  ctx : EvalCtx,
+  eval_cache : Array[Option[(Result[Value, SqlError], Bool)]],
+  tidx : Int,
+) -> (Result[Value, SqlError], Bool) {
+  if eval_cache[tidx] is Some(cached) { return cached }
+  let bound_value = match term.source {
+    KeyOuterExpr | KeyRowFree => eval_index_probe(catalog, term.value, params, ctx)
+    KeyScalar(_) | KeySimple | KeyOuterCol | KeyJoinExpr =>
+    eval_expr_ctx(catalog, term.value, [], EvalRow::empty(), None, params, ctx)
+  }
+  let outer_bound = term.source is KeyOuterExpr || term.source is KeyScalar(_)
+  let pair = (bound_value, outer_bound)
+  eval_cache[tidx] = Some(pair)
+  pair
+}
+
+fn core_matches_sarg_cache(
+  core : PreparedSelectCore,
+  w : Expr,
+  cols : Array[BoundCol],
+) -> Bool {
+  guard core.resolved_where is Some(rw) && physical_equal(w, rw) else { return false }
+  if cols.length() != core.schema_cols.length() { return false }
+  cols.length() == 0 || cols[0].table_alias == core.schema_cols[0].table_alias
+}
+
+fn find_sarg_cache_core(
+  where_clause : Option[Expr],
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+  select_for_covering : Option[SelectStmt],
+) -> Option[PreparedSelectCore] {
+  guard where_clause is Some(w) && ctx.prepared_plan is Some(plan) else { return None }
+  if select_for_covering is Some(sel) && sel.plan_slot is Some(slot) &&
+  slot >= 0 && slot < plan.cores.length() {
+    let core = plan.cores[slot]
+    if core_matches_sarg_cache(core, w, cols) { return Some(core) }
+  }
+  for core in plan.cores {
+    if core_matches_sarg_cache(core, w, cols) { return Some(core) }
+  }
+  None
+}
+
 // Returns the best index and whether a safe equality proves there are no rows.
 fn plan_secondary_index_access_runtime[C : ReadCatalog](
   catalog : C,
@@ -2792,6 +2859,58 @@ fn plan_secondary_index_access_runtime[C : ReadCatalog](
   if indexes.length() == 0 {
     return Ok((None, false))
   }
+  let mut has_eq = false
+  let mut has_isnull = false
+  for conj in conjuncts {
+    match conj {
+      IsNull(_, false) | Binary(Is, _, NullLit) | Binary(Is, NullLit, _) => has_isnull = true
+      Binary(op, _, _) if op is Eq || op is Is => has_eq = true
+      _ => ()
+    }
+  }
+  let has_isnull_only = !has_eq && has_isnull
+  let terms : Option[Array[SargTerm]] = if has_eq {
+    let cache_core = if !eqp_mode && !eqp_join_input {
+      find_sarg_cache_core(where_clause, cols, ctx, select_for_covering)
+    } else { None }
+    match cache_core {
+      Some(core) if core.cached_sarg_len == conjuncts.length() && core.cached_sarg_terms is Some(cached_terms) => Some(cached_terms)
+      _ => {
+        let mut needs_outer_meta = false
+        if ctx.outer_scopes.length() > 0 {
+          for conj in conjuncts {
+            if conj is Binary(op, lhs, rhs) && (op is Eq || op is Is) {
+              let li = strip_outer_collate(lhs)
+              let ri = strip_outer_collate(rhs)
+              let l_complex = !expr_is_simple_const_or_param(li) && (eqp_mode || !(li is Column(_, _)))
+              let r_complex = !expr_is_simple_const_or_param(ri) && (eqp_mode || !(ri is Column(_, _)))
+              if l_complex || r_complex { needs_outer_meta = true; break }
+            }
+          }
+        }
+        let outer_meta = if needs_outer_meta { execution_outer_meta(ctx) } else { [] }
+        let computed = sarg_terms(
+          catalog,
+          conjuncts,
+          cols,
+          outer_meta,
+          ctx.ctes,
+          ctx.ext,
+          outer_aliases=outer_aliases,
+          eqp_mode=eqp_mode,
+          eqp_join_input=eqp_join_input,
+        )
+        if cache_core is Some(core) {
+          core.cached_sarg_len = conjuncts.length()
+          core.cached_sarg_terms = Some(computed)
+        }
+        Some(computed)
+      }
+    }
+  } else {
+    None
+  }
+  let mut eval_cache : Option[Array[Option[(Result[Value, SqlError], Bool)]]] = None
   let table_rows = match read_stat1_for_index(catalog, schema.name, "") {
     Some(st) if st.length() > 0 && st[0] > 0L => Some(st[0])
     _ => None
@@ -2846,103 +2965,107 @@ fn plan_secondary_index_access_runtime[C : ReadCatalog](
         Column(_, cn) => indexed_column_can_be_null(schema, cn)
         _ => true
       }
-      for cidx, conj in conjuncts {
-        match index_equality_operands(conj) {
-          Some((Is, lhs, rhs)) if lhs is NullLit || rhs is NullLit => {
-            if (rhs is NullLit && expr_matches_index_key(lhs, ic.expr, alias, cols)) ||
-            (lhs is NullLit && expr_matches_index_key(rhs, ic.expr, alias, cols)) {
+      if has_isnull_only {
+        for cidx, conj in conjuncts {
+          let null_lhs = match conj {
+            IsNull(lhs, false) | Binary(Is, lhs, NullLit) | Binary(Is, NullLit, lhs) => Some(lhs)
+            _ => None
+          }
+          if null_lhs is Some(lhs) && expr_matches_index_key(lhs, ic.expr, alias, cols) {
+            found_eq = Some((Null, ix_coll, cidx, true, key_can_be_null))
+            break
+          }
+        }
+      }
+      if terms is Some(sarg_list) {
+        for tidx, term in sarg_list {
+          let cidx = term.conj
+          if term.op is SargIs && term.value is NullLit {
+            if expr_matches_index_key(term.key, ic.expr, alias, cols) {
               found_eq = Some((Null, ix_coll, cidx, true, key_can_be_null))
               break
             }
+            continue
           }
-          Some((op, lhs, rhs)) => {
-            let scalar_seek = fn(e : Expr) { op is Eq && (eqp_mode || eval_scalar_keys) && all_where_safe && predicate_independent_scalar_seek_key(catalog, e, cols, ctx) }
-            let rhs_e =
-            if expr_matches_index_key(lhs, ic.expr, alias, cols) && (can_reference_outer(rhs) || scalar_seek(rhs)) {
-              rhs
-            } else if expr_matches_index_key(rhs, ic.expr, alias, cols) && (can_reference_outer(lhs) || scalar_seek(lhs)) {
-              lhs
-            } else {
-              continue
+          if !expr_matches_index_key(term.key, ic.expr, alias, cols) { continue }
+          let scalar_key = term.source is KeyScalar(_)
+          match term.source {
+            KeyScalar(_) => if !((eqp_mode || eval_scalar_keys) && all_where_safe) { continue }
+            KeyOuterExpr =>
+            if !term.facts.allows(Infallible, shape_json | shape_cast | shape_char | shape_residual_only) &&
+            !predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode) { continue }
+            KeyRowFree =>
+            if !predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode) { continue }
+            KeySimple | KeyOuterCol | KeyJoinExpr => ()
+          }
+          let (cmp_lhs, cmp_rhs) = if term.flipped { (term.value, term.key) } else { (term.key, term.value) }
+          guard pick_comparison_collation_ctx(cmp_lhs, cmp_rhs, cols, ctx) is Ok(qcoll) else { continue }
+          let rhs_aff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, term.value, cols, ctx))
+          if !sqlite_verify_core::index_usable(
+            verify_col_aff,
+            ix_coll,
+            qcoll,
+            sqlite_verify_core::IndexPredicate::IndexEq,
+            rhs_aff,
+            is_partial,
+            partial_matched,
+          ) {
+            continue
+          }
+          let is_nullable_is = term.op is SargIs && key_can_be_null
+          let simple = term.source is KeySimple
+          if eqp_mode && (!simple || expr_contains_param_or_column(term.value)) {
+            found_eq = Some((Integer(0L), qcoll, cidx, false, is_nullable_is))
+            break
+          }
+          let (bound_value, outer_bound) = match term.source {
+            KeySimple => (eval_simple_sarg_value(catalog, term.value, params, ctx), false)
+            KeyOuterCol => {
+              let outer_value = bound_outer_column_value(strip_outer_collate(term.value), cols, ctx)
+              let bv = match outer_value {
+                Some(value) => Ok(value)
+                None => eval_expr_ctx(catalog, term.value, [], EvalRow::empty(), None, params, ctx)
+              }
+              (bv, outer_value is Some(_))
             }
-            let rhs_inner = strip_outer_collate(rhs_e)
-            let simple = expr_is_simple_const_or_param(rhs_inner)
-            let is_outer_col = rhs_inner is Column(_, _)
-            let compound_outer = !simple && !is_outer_col && expr_refs_column(rhs_e, fn(_, _) { true })
-            let scalar_key = scalar_seek(rhs_e)
-            let constant_expr_key = !simple && !is_outer_col && !compound_outer &&
-            op is Eq &&
-            predicate_probe_expr_safe(rhs_e, ctx.ext, fn(_) { false }, allow_fallible=true)
-            // The seek restricts inner rows before their predicates are evaluated.
-            let outer_expr = compound_outer && outer_index_probe_expr(rhs_e, cols, ctx, allow_fallible=true)
-            let join_expr = compound_outer && is_join_bound(rhs_e)
-            if compound_outer {
-              if !outer_expr && !join_expr { continue }
-              // Keep legacy probe ordering and require every newly eligible
-              // expression to preserve the evaluation of preceding predicates.
-              if outer_expr && !join_expr &&
-              !predicate_probe_expr_safe(rhs_e, ctx.ext, fn(_) { true }, allow_cast_char=false) &&
-              !predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode) { continue }
-            } else if !simple && !is_outer_col {
-              if !scalar_key && (!constant_expr_key ||
-                !predicate_can_seek_after_prefix(catalog, conjuncts, cidx, cols, params, ctx, eqp_mode)) { continue }
-            }
-            guard pick_comparison_collation_ctx(lhs, rhs, cols, ctx) is Ok(qcoll) else { continue }
-            let rhs_aff = affinity_to_verify_index_aff(expr_affinity_ctx(catalog, rhs_e, cols, ctx))
-            if !sqlite_verify_core::index_usable(
-              verify_col_aff,
-              ix_coll,
-              qcoll,
-              sqlite_verify_core::IndexPredicate::IndexEq,
-              rhs_aff,
-              is_partial,
-              partial_matched,
-            ) {
-              continue
-            }
-            let is_nullable_is = op is Is && key_can_be_null
-            if eqp_mode && (!simple || expr_contains_param_or_column(rhs_e)) {
-              found_eq = Some((Integer(0L), qcoll, cidx, false, is_nullable_is))
-              break
-            }
-            let outer_value = bound_outer_column_value(rhs_inner, cols, ctx)
-            let bound_value = match outer_value {
-              Some(value) => Ok(value)
-              None if scalar_key => {
-                match eval_expr_ctx(catalog, rhs_e, [], EvalRow::empty(), None, params, ctx) {
-                  Err(Runtime("interrupted")) => return Err(Runtime("interrupted"))
-                  result => result
+            _ => {
+              let cache = match eval_cache {
+                Some(c) => c
+                None => {
+                  let c : Array[Option[(Result[Value, SqlError], Bool)]] = Array::make(sarg_list.length(), None)
+                  eval_cache = Some(c)
+                  c
                 }
               }
-              None if outer_expr || constant_expr_key => eval_index_probe(catalog, rhs_e, params, ctx)
-              None => eval_expr_ctx(catalog, rhs_e, [], EvalRow::empty(), None, params, ctx)
+              eval_sarg_term_once(catalog, term, params, ctx, cache, tidx)
             }
-            // An invalid speculative key must leave the original row filter
-            // in charge, even if another key could produce a partial seek.
-            if (outer_expr || constant_expr_key || scalar_key) && bound_value is Err(_) { return Ok((None, false)) }
-            if bound_value is Ok(v) {
-              if v.is_null() && op is Eq {
-                // Scalar seeking requires a safe complete predicate. With
-                // a NULL key no row can satisfy it, including a NULL column.
-                if scalar_key { return Ok((None, true)) }
-                has_null_eq = true
-              } else if safe_index_seek_value(v, col_aff) is Some(sv) {
-                // A compound outer source can yield a value whose storage
-                // class differs from its declared affinity.
-                let outer_bound = outer_value is Some(_) || outer_expr || scalar_key
-                let outer_exact = if outer_bound {
-                  let rhs_aff = expr_affinity_ctx(catalog, rhs_e, cols, ctx)
-                  let compared = apply_comparison_affinities(Null, col_aff, v, rhs_aff).1
-                  values_equal(sv, compared, qcoll)
-                } else { false }
-                if !outer_bound || outer_exact {
-                  found_eq = Some((sv, qcoll, cidx, simple || outer_exact, is_nullable_is && v.is_null()))
-                  break
-                }
+          }
+          if scalar_key && bound_value is Err(Runtime("interrupted")) { return Err(Runtime("interrupted")) }
+          // An invalid speculative key must leave the original row filter
+          // in charge, even if another key could produce a partial seek.
+          if (term.source is KeyOuterExpr || term.source is KeyRowFree || scalar_key) && bound_value is Err(_) {
+            return Ok((None, false))
+          }
+          if bound_value is Ok(v) {
+            if v.is_null() && term.op is SargEq {
+              // Scalar seeking requires a safe complete predicate. With
+              // a NULL key no row can satisfy it, including a NULL column.
+              if scalar_key { return Ok((None, true)) }
+              has_null_eq = true
+            } else if safe_index_seek_value(v, col_aff) is Some(sv) {
+              // A compound outer source can yield a value whose storage
+              // class differs from its declared affinity.
+              let outer_exact = if outer_bound {
+                let rhs_aff = expr_affinity_ctx(catalog, term.value, cols, ctx)
+                let compared = apply_comparison_affinities(Null, col_aff, v, rhs_aff).1
+                values_equal(sv, compared, qcoll)
+              } else { false }
+              if !outer_bound || outer_exact {
+                found_eq = Some((sv, qcoll, cidx, simple || outer_exact, is_nullable_is && v.is_null()))
+                break
               }
             }
           }
-          _ => ()
         }
       }
       match found_eq {
@@ -3549,6 +3672,28 @@ fn explain_query_plan_for_exec[C : ReadCatalog + WriteCatalog](
   explain_query_plan_impl(catalog, stmt, params, ext, truncate_delete)
 }
 
+fn explain_dml_cache_where[C : ReadCatalog](
+  catalog : C,
+  table_name : String,
+  table_alias : Option[String],
+  with_clause : Option[WithClause],
+  where_clause : Option[Expr],
+  base_ctx : EvalCtx,
+) -> (Option[Expr], EvalCtx) {
+  guard catalog.get_table(table_name) is Some(schema) else { return (where_clause, base_ctx) }
+  let alias = table_alias.unwrap_or(schema.name)
+  let local = OuterMeta::{ cols: table_bound_cols(schema, alias), rowid_flags: [(alias, !schema.without_rowid)] }
+  let dml_ctx = match with_clause {
+    Some(wc) if base_ctx.ctes.length() == 0 =>
+    match bind_with_cte_stubs(catalog, wc, None, [], [], [], base_ctx.ext) {
+      Ok(stubs) => EvalCtx::{ ..base_ctx, ctes: stubs }
+      Err(_) => base_ctx
+    }
+    _ => base_ctx
+  }
+  cache_where_subqueries(catalog, where_clause, local, dml_ctx)
+}
+
 fn explain_query_plan_impl[C : ReadCatalog](
   catalog : C,
   stmt : Stmt,
@@ -3558,7 +3703,46 @@ fn explain_query_plan_impl[C : ReadCatalog](
   vdbe : Option[Array[VdbeAccess]] = None,
   ctes : Array[CteTable] = [],
 ) -> Result[QueryResult, SqlError] {
-  let stmt = inline_stmt_ctes(stmt)
+  let quiet_ext = CatalogExtHooks::{ ..ext, plan_probe: None }
+  let base_ctx = EvalCtx::{ ..EvalCtx::empty(), ctes, ext: quiet_ext }
+  let (stmt, ctx) = match stmt {
+    Select(sel) =>
+    match build_select_plan(catalog, sel, base_ctx, []) {
+      Ok(plan) => (Stmt::Select(plan.stmt), base_ctx.with_prepared_plan(plan))
+      Err(_) => (inline_stmt_ctes(stmt), base_ctx)
+    }
+    Insert(ins) if ins.source is SelectSource(sel) => {
+      let ins_plan_ctx = match ins.with_clause {
+        Some(wc) if base_ctx.ctes.length() == 0 =>
+        match bind_with_cte_stubs(catalog, wc, None, [], [], [], quiet_ext) {
+          Ok(stubs) => EvalCtx::{ ..base_ctx, ctes: stubs }
+          Err(_) => base_ctx
+        }
+        _ => base_ctx
+      }
+      match build_select_plan(catalog, sel, ins_plan_ctx, []) {
+        Ok(plan) => (Stmt::Insert(InsertStmt::{ ..ins, source: SelectSource(plan.stmt) }), base_ctx.with_prepared_plan(plan))
+        Err(_) => (inline_stmt_ctes(stmt), base_ctx)
+      }
+    }
+    Update(_) =>
+    match inline_stmt_ctes(stmt) {
+      Update(upd) => {
+        let (where_clause, upd_ctx) = explain_dml_cache_where(catalog, upd.table_name, upd.table_alias, upd.with_clause, upd.where_clause, base_ctx)
+        (Stmt::Update(UpdateStmt::{ ..upd, where_clause }), upd_ctx)
+      }
+      other => (other, base_ctx)
+    }
+    Delete(_) =>
+    match inline_stmt_ctes(stmt) {
+      Delete(del) => {
+        let (where_clause, del_ctx) = explain_dml_cache_where(catalog, del.table_name, del.table_alias, del.with_clause, del.where_clause, base_ctx)
+        (Stmt::Delete(DeleteStmt::{ ..del, where_clause }), del_ctx)
+      }
+      other => (other, base_ctx)
+    }
+    _ => (inline_stmt_ctes(stmt), base_ctx)
+  }
   let rows : Array[Array[Value]] = []
   let selects : Array[SelectStmt] = []
   let nested = fn(sub : SelectStmt) { collect_eqp_selects(sub, selects) }
@@ -3582,7 +3766,6 @@ fn explain_query_plan_impl[C : ReadCatalog](
     _ => ()
   }
   let eqp = ExplainPlanState::{ next_id: [1L], selects, scalar_context: false, compound_context: false, vdbe }
-  let ctx = EvalCtx::{ ..EvalCtx::empty(), ctes, ext }
   explain_stmt_plan(catalog, stmt, 0L, eqp, params, ctx, rows, truncate_delete)?
   Ok(QueryResult::{
     columns: ["id", "parent", "notused", "detail"],
