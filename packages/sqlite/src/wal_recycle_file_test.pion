@@ -1,0 +1,762 @@
+import "fs"
+import "sqlite_storage"
+
+fn wal_file_size(world : World, path : String) -> Int64 {
+  match fs::lstat(world, path + "-wal") {
+    Ok(meta) => meta.size
+    Err(_) => 0L
+  }
+}
+
+fn wal_recycle_open(world : World, path : String, vfs : String = "unix") -> Db {
+  let db = if vfs == "unix" {
+    must_db(Db::open(world, path))
+  } else {
+    must_db(Db::open_with_flags(world, "file:" + path + "?vfs=" + vfs, OPEN_URI | OPEN_READWRITE | OPEN_CREATE))
+  }
+  must_db(db.exec_all("PRAGMA synchronous=OFF; PRAGMA wal_autocheckpoint=10;"))
+  db
+}
+
+fn wal_recycle_seed(db : Db) -> Unit {
+  must_db(db.exec_all(
+    "PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);" +
+    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<300) INSERT INTO t SELECT i, 1 FROM n;",
+  ))
+}
+
+fn wal_recycle_check_shape(world : World, path : String, vfs : String, shape : String, rounds : Int) -> Unit {
+  let db = wal_recycle_open(world, path, vfs=vfs)
+  wal_recycle_seed(db)
+  let mut max_wal = 0L
+  for r in 0..<rounds {
+    let id = (r % 300) + 1
+    let id_s = id.to_string()
+    match shape {
+      "deferred" => {
+        must_db(db.exec("BEGIN"))
+        let _ = query_int(db, "SELECT v FROM t WHERE id=" + id_s)
+        must_db(db.exec("UPDATE t SET v=v+1 WHERE id=" + id_s))
+        must_db(db.exec("COMMIT"))
+      }
+      "immediate" => {
+        must_db(db.exec("BEGIN IMMEDIATE"))
+        let _ = query_int(db, "SELECT v FROM t WHERE id=" + id_s)
+        must_db(db.exec("UPDATE t SET v=v+1 WHERE id=" + id_s))
+        must_db(db.exec("COMMIT"))
+      }
+      "exclusive" => {
+        must_db(db.exec("BEGIN EXCLUSIVE"))
+        let _ = query_int(db, "SELECT v FROM t WHERE id=" + id_s)
+        must_db(db.exec("UPDATE t SET v=v+1 WHERE id=" + id_s))
+        must_db(db.exec("COMMIT"))
+      }
+      "savepoint" => {
+        must_db(db.exec("SAVEPOINT sp"))
+        let _ = query_int(db, "SELECT v FROM t WHERE id=" + id_s)
+        must_db(db.exec("UPDATE t SET v=v+1 WHERE id=" + id_s))
+        must_db(db.exec("RELEASE sp"))
+      }
+      _ => panic("unknown shape: " + shape)
+    }
+    let sz = wal_file_size(world, path)
+    if sz > max_wal { max_wal = sz }
+  }
+  let expected = 300L + rounds.to_int64()
+  guard query_int(db, "SELECT sum(v) FROM t") == expected else { panic(vfs + "/" + shape + ": wrong sum") }
+  guard must_db(db.pragma_text("integrity_check")) == "ok" else { panic(vfs + "/" + shape + ": integrity_check failed") }
+  // With wal_autocheckpoint=10 and 4 KiB pages, recycled WAL stays ~56 KiB; unrecycled grows > 1 MiB.
+  guard max_wal <= 131072L else {
+    panic(vfs + "/" + shape + ": WAL grew unbounded to " + max_wal.to_string() + " bytes")
+  }
+  must_db(db.close())
+}
+
+test "read-then-write transactions recycle WAL in normal and unix-excl modes" (world : World) {
+  let shapes = ["deferred", "immediate", "exclusive", "savepoint"]
+  let dir = io_test_dir(world)
+  for shape in shapes {
+    let path = dir + "/unix-" + shape + ".db"
+    wal_recycle_check_shape(world, path, "unix", shape, 250)
+    io_test_cleanup(world, "", path)
+  }
+  if !fs::is_windows() {
+    for shape in shapes {
+      let path = dir + "/excl-" + shape + ".db"
+      wal_recycle_check_shape(world, path, "unix-excl", shape, 250)
+      io_test_cleanup(world, "", path)
+    }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "failed deferred-FK commit keeps WAL reader lock so peer checkpoint cannot overwrite snapshot" (world : World) {
+  for vfs in ["unix", "unix-excl"] {
+    if vfs == "unix-excl" && fs::is_windows() { continue }
+    let dir = io_test_dir(world)
+    let path = dir + "/fk-" + vfs + ".db"
+    let a = wal_recycle_open(world, path, vfs=vfs)
+    must_db(a.exec_all(
+      "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;" +
+      "CREATE TABLE p(id INTEGER PRIMARY KEY);" +
+      "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);" +
+      "CREATE TABLE v(id INTEGER PRIMARY KEY, n INT);" +
+      "INSERT INTO p VALUES (1); INSERT INTO c VALUES (1, 1); INSERT INTO v VALUES (1, 10);",
+    ))
+    let b = wal_recycle_open(world, path, vfs=vfs)
+    must_db(b.exec("PRAGMA foreign_keys=ON"))
+    // Put a committed frame in the WAL (not yet truncated) so A's read snapshot depends on WAL frames.
+    must_db(b.exec("UPDATE v SET n=100 WHERE id=1"))
+    // A starts a read-then-write transaction that will fail at COMMIT due to a deferred FK violation.
+    must_db(a.exec("BEGIN"))
+    guard query_int(a, "SELECT n FROM v WHERE id=1") == 100L else { panic(vfs + ": A initial snapshot") }
+    must_db(a.exec("INSERT INTO c VALUES (2, 999)"))
+    guard a.exec("COMMIT") is Err(e) && e.code == SQLITE_CONSTRAINT else {
+      panic(vfs + ": deferred FK commit must fail with SQLITE_CONSTRAINT")
+    }
+    guard !must_db(a.autocommit()) else { panic(vfs + ": transaction must stay open after failed deferred FK COMMIT") }
+    // Directly verify A's WAL reader registration is still held in LOCK_REGISTRY
+    // (independent of writer reservation): a peer exclusive WAL-reader lock must fail.
+    let probe = match sqlite_storage::FileStorage::open_shared(world, path, true, false, unix_excl=vfs == "unix-excl") {
+      Ok(s) => s
+      Err(_) => panic(vfs + ": open reader-lock probe")
+    }
+    guard probe.try_lock_wal_readers(true) is Ok(false) else {
+      panic(vfs + ": A's WAL reader lock was lost on failed deferred FK COMMIT")
+    }
+    guard probe.close() is Ok(_) else { panic(vfs + ": close probe") }
+    let ckpt = must_db(b.wal_checkpoint(mode=CKPT_TRUNCATE))
+    guard ckpt.busy != 0 else {
+      panic(vfs + ": peer TRUNCATE checkpoint succeeded while A's failed-commit transaction still held snapshot")
+    }
+    guard query_int(a, "SELECT n FROM v WHERE id=1") == 100L else {
+      panic(vfs + ": A's snapshot was clobbered after failed COMMIT")
+    }
+    // Roll back A; now B can update, truncate, and A sees the new value.
+    must_db(a.exec("ROLLBACK"))
+    must_db(b.exec("UPDATE v SET n=200 WHERE id=1"))
+    let ckpt3 = must_db(b.wal_checkpoint(mode=CKPT_TRUNCATE))
+    guard ckpt3.busy == 0 else { panic(vfs + ": checkpoint should succeed after A rolled back") }
+    guard query_int(a, "SELECT n FROM v WHERE id=1") == 200L else { panic(vfs + ": A should see B's update after rollback") }
+    // Also verify a failed exclusive statement inside a read-only transaction (no writer reservation)
+    // does not drop A's WAL reader lock when B attempts to truncate the WAL.
+    must_db(b.exec("UPDATE v SET n=300 WHERE id=1"))
+    must_db(a.exec("BEGIN"))
+    guard query_int(a, "SELECT n FROM v WHERE id=1") == 300L else { panic(vfs + ": A read-tx snapshot") }
+    guard a.exec("PRAGMA journal_mode=DELETE") is Err(_) else { panic(vfs + ": PRAGMA journal_mode inside tx must fail") }
+    must_db(b.exec("UPDATE v SET n=400 WHERE id=1"))
+    let ckpt4 = must_db(b.wal_checkpoint(mode=CKPT_TRUNCATE))
+    guard ckpt4.busy != 0 else {
+      panic(vfs + ": peer TRUNCATE succeeded after failed exclusive statement in A's read transaction")
+    }
+    guard query_int(a, "SELECT n FROM v WHERE id=1") == 300L else { panic(vfs + ": A read-tx snapshot clobbered") }
+    must_db(a.exec("ROLLBACK"))
+    must_db(b.close())
+    must_db(a.close())
+    io_test_cleanup(world, dir, path)
+  }
+}
+
+test "open cursor on same connection pins old snapshot across commits and resumes recycle after close" (world : World) {
+  for vfs in ["unix", "unix-excl"] {
+    if vfs == "unix-excl" && fs::is_windows() { continue }
+    let dir = io_test_dir(world)
+    let path = dir + "/self-cursor-" + vfs + ".db"
+    let db = wal_recycle_open(world, path, vfs=vfs)
+    must_db(db.exec_all(
+      "PRAGMA journal_mode=WAL; PRAGMA cache_size=0; PRAGMA wal_autocheckpoint=0;" +
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, body TEXT);" +
+      "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<60) " +
+      "INSERT INTO t SELECT i, 1, printf('%.*c', 1000, 'a') FROM n;",
+    ))
+    // Checkpoint once, then update all rows to v=2 in WAL so the cursor's snapshot lives in WAL frames
+    // across multiple leaf pages (and cache_size=0 forces later pages to be read from disk).
+    let _ = must_db(db.wal_checkpoint(mode=CKPT_TRUNCATE))
+    must_db(db.exec("UPDATE t SET v=2"))
+    // Reopen a fresh handle so the cursor opens a read pager before this connection opens a WalWriter.
+    let db2 = wal_recycle_open(world, path, vfs=vfs)
+    must_db(db2.exec_all("PRAGMA cache_size=0; PRAGMA wal_autocheckpoint=2;"))
+    let cursor = must_db(db2.prepare("SELECT id, v FROM t"))
+    guard must_db(cursor.step()) is Row && must_db(cursor.column_int64(1)) == 2L else {
+      panic(vfs + ": cursor first row")
+    }
+    // While the cursor is open on db2, TRUNCATE on db2 itself must report busy (must not
+    // acquire WAL checkpoint exclusive over its own active cursor).
+    let busy_ckpt = must_db(db2.wal_checkpoint(mode=CKPT_TRUNCATE))
+    guard busy_ckpt.busy != 0 else {
+      panic(vfs + ": TRUNCATE succeeded while same connection held an open cursor")
+    }
+    // Commit read-then-write updates to later pages while the cursor is still open.
+    for r in 0..<20 {
+      let id_s = (60 - (r % 20)).to_string()
+      must_db(db2.exec("BEGIN"))
+      let _ = query_int(db2, "SELECT v FROM t WHERE id=" + id_s)
+      must_db(db2.exec("UPDATE t SET v=999 WHERE id=" + id_s))
+      must_db(db2.exec("COMMIT"))
+    }
+    // Cursor must still see the old snapshot (v == 2) for all remaining 59 rows.
+    let mut seen = 1
+    while true {
+      match must_db(cursor.step()) {
+        Row => {
+          guard must_db(cursor.column_int64(1)) == 2L else {
+            panic(vfs + ": cursor saw mutated value while pinned")
+          }
+          seen = seen + 1
+        }
+        Done => break
+      }
+    }
+    guard seen == 60 else { panic(vfs + ": cursor row count " + seen.to_string()) }
+    must_db(cursor.finalize())
+    must_db(db.close())
+    // After closing the cursor, WAL must resume recycling and allow TRUNCATE.
+    let ckpt = must_db(db2.wal_checkpoint(mode=CKPT_TRUNCATE))
+    guard ckpt.busy == 0 else { panic(vfs + ": TRUNCATE busy after cursor closed") }
+    must_db(db2.exec("PRAGMA wal_autocheckpoint=10"))
+    let mut max_after = 0L
+    for r in 0..<80 {
+      let id_s = ((r % 60) + 1).to_string()
+      must_db(db2.exec("BEGIN"))
+      let _ = query_int(db2, "SELECT v FROM t WHERE id=" + id_s)
+      must_db(db2.exec("UPDATE t SET v=v+1 WHERE id=" + id_s))
+      must_db(db2.exec("COMMIT"))
+      let sz = wal_file_size(world, path)
+      if sz > max_after { max_after = sz }
+    }
+    guard max_after <= 131072L else {
+      panic(vfs + ": WAL did not resume recycling after cursor close: " + max_after.to_string())
+    }
+    guard must_db(db2.pragma_text("integrity_check")) == "ok" else { panic(vfs + ": integrity") }
+    must_db(db2.close())
+    io_test_cleanup(world, dir, path)
+  }
+}
+
+test "peer connection read snapshot pins WAL frames and resumes recycle after commit" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/peer-snap.db"
+  let a = wal_recycle_open(world, path)
+  wal_recycle_seed(a)
+  let b = wal_recycle_open(world, path)
+  must_db(b.exec("BEGIN"))
+  guard query_int(b, "SELECT sum(v) FROM t") == 300L else { panic("B initial sum") }
+  for r in 0..<50 {
+    let id_s = ((r % 300) + 1).to_string()
+    must_db(a.exec("BEGIN"))
+    let _ = query_int(a, "SELECT v FROM t WHERE id=" + id_s)
+    must_db(a.exec("UPDATE t SET v=v+1 WHERE id=" + id_s))
+    must_db(a.exec("COMMIT"))
+  }
+  guard query_int(b, "SELECT sum(v) FROM t") == 300L else { panic("B snapshot changed while pinned") }
+  must_db(b.exec("COMMIT"))
+  guard query_int(b, "SELECT sum(v) FROM t") == 350L else { panic("B should see A's commits after ending snapshot") }
+  let ckpt = must_db(a.wal_checkpoint(mode=CKPT_TRUNCATE))
+  guard ckpt.busy == 0 else { panic("TRUNCATE should succeed after B released snapshot") }
+  let mut max_after = 0L
+  for r in 0..<80 {
+    let id_s = ((r % 300) + 1).to_string()
+    must_db(a.exec("BEGIN"))
+    let _ = query_int(a, "SELECT v FROM t WHERE id=" + id_s)
+    must_db(a.exec("UPDATE t SET v=v+1 WHERE id=" + id_s))
+    must_db(a.exec("COMMIT"))
+    let sz = wal_file_size(world, path)
+    if sz > max_after { max_after = sz }
+  }
+  guard max_after <= 131072L else { panic("WAL did not recycle after peer closed: " + max_after.to_string()) }
+  must_db(b.close())
+  must_db(a.close())
+  io_test_cleanup(world, dir, path)
+}
+
+test "nested commit_hook queries preserve outer MainExclusive and autocommit/RETURNING do not recurse" (world : World) {
+  for vfs in ["unix", "unix-excl"] {
+    if vfs == "unix-excl" && fs::is_windows() { continue }
+    let dir = io_test_dir(world)
+    let path = dir + "/nested-" + vfs + ".db"
+    let db = wal_recycle_open(world, path, vfs=vfs)
+    wal_recycle_seed(db)
+    let peer = wal_recycle_open(world, path, vfs=vfs)
+    must_db(peer.exec("PRAGMA busy_timeout=0"))
+    // 1. commit_hook runs nested SELECT, PRAGMA page_count, rejects nested writes,
+    // and keeps outer MainExclusive so a concurrent peer cannot enter mid-commit.
+    let mut hook_runs = 0
+    let mut peer_blocked_runs = 0
+    let mut nested_write_blocked_runs = 0
+    db.set_commit_hook(Some(fn() {
+      let _ = query_int(db, "SELECT count(*) FROM t")
+      let _ = must_db(db.pragma_text("page_count"))
+      if db.exec("UPDATE t SET v=0 WHERE id=1") is Err(e) && e.code == SQLITE_LOCKED {
+        nested_write_blocked_runs = nested_write_blocked_runs + 1
+      }
+      // After nested SELECT/PRAGMA exit with_file_view, outer MainExclusive must still be held.
+      let peer_blocked = match peer.exec("BEGIN") {
+        Err(e) => e.code == SQLITE_BUSY
+        Ok(_) => {
+          let peer_read = peer.exec("SELECT sum(v) FROM t")
+          let _ = peer.exec("ROLLBACK")
+          peer_read is Err(e) && e.code == SQLITE_BUSY
+        }
+      }
+      if peer_blocked {
+        peer_blocked_runs = peer_blocked_runs + 1
+      }
+      hook_runs = hook_runs + 1
+      false
+    }))
+    // 1a. Explicit read-then-write transactions
+    let mut max_hook_wal = 0L
+    for r in 0..<40 {
+      let id_s = ((r % 300) + 1).to_string()
+      must_db(db.exec("BEGIN"))
+      let _ = query_int(db, "SELECT v FROM t WHERE id=" + id_s)
+      must_db(db.exec("UPDATE t SET v=v+1 WHERE id=" + id_s))
+      must_db(db.exec("COMMIT"))
+      let sz = wal_file_size(world, path)
+      if sz > max_hook_wal { max_hook_wal = sz }
+    }
+    guard hook_runs == 40 else { panic(vfs + ": expected 40 explicit hook runs, got " + hook_runs.to_string()) }
+    guard peer_blocked_runs == 40 else {
+      panic(vfs + ": outer MainExclusive dropped during commit_hook (" + peer_blocked_runs.to_string() + "/40)")
+    }
+    guard nested_write_blocked_runs == 40 else {
+      panic(vfs + ": nested write in commit_hook was not rejected (" + nested_write_blocked_runs.to_string() + "/40)")
+    }
+    guard max_hook_wal <= 131072L else {
+      panic(vfs + ": nested commit_hook query broke WAL recycle: " + max_hook_wal.to_string())
+    }
+    // 1b. Autocommit UPDATE with commit_hook active (must not infinitely recurse or drop MainExclusive)
+    for r in 0..<40 {
+      let id_s = ((r % 300) + 1).to_string()
+      must_db(db.exec("UPDATE t SET v=v+1 WHERE id=" + id_s))
+      let sz = wal_file_size(world, path)
+      if sz > max_hook_wal { max_hook_wal = sz }
+    }
+    guard hook_runs == 80 else { panic(vfs + ": expected 80 hook runs after autocommit, got " + hook_runs.to_string()) }
+    guard peer_blocked_runs == 80 else {
+      panic(vfs + ": outer MainExclusive dropped on autocommit commit_hook (" + peer_blocked_runs.to_string() + "/80)")
+    }
+    // 1c. Autocommit UPDATE ... RETURNING with commit_hook active
+    let open_ret = must_db(db.prepare("UPDATE t SET v=v+1 WHERE id<=3 RETURNING v"))
+    guard must_db(open_ret.step()) is Row else { panic(vfs + ": RETURNING first row") }
+    let peer_ckpt = must_db(peer.wal_checkpoint(mode=CKPT_TRUNCATE))
+    guard peer_ckpt.busy != 0 else { panic(vfs + ": peer TRUNCATE must be busy while RETURNING cursor is open") }
+    while must_db(open_ret.step()) is Row {}
+    must_db(open_ret.finalize())
+    guard hook_runs == 81 else { panic(vfs + ": expected 81 hook runs after open RETURNING, got " + hook_runs.to_string()) }
+    guard peer_blocked_runs == 81 else {
+      panic(vfs + ": outer MainExclusive dropped on RETURNING commit_hook (" + peer_blocked_runs.to_string() + "/81)")
+    }
+    let mut max_ret_wal = 0L
+    for r in 0..<40 {
+      let id_s = ((r % 300) + 1).to_string()
+      let st = must_db(db.prepare("UPDATE t SET v=v+1 WHERE id=" + id_s + " RETURNING v"))
+      guard must_db(st.step()) is Row else { panic(vfs + ": RETURNING row") }
+      must_db(st.finalize())
+      let sz = wal_file_size(world, path)
+      if sz > max_ret_wal { max_ret_wal = sz }
+    }
+    db.set_commit_hook(None)
+    guard hook_runs == 121 else { panic(vfs + ": expected 121 total hook runs, got " + hook_runs.to_string()) }
+    guard peer_blocked_runs == 121 else {
+      panic(vfs + ": outer MainExclusive dropped on RETURNING loop (" + peer_blocked_runs.to_string() + "/121)")
+    }
+    guard max_ret_wal <= 131072L else {
+      panic(vfs + ": RETURNING autocommit broke WAL recycle: " + max_ret_wal.to_string())
+    }
+    let expected = 300L + 40L + 40L + 3L + 40L
+    guard query_int(db, "SELECT sum(v) FROM t") == expected else { panic(vfs + ": wrong final sum on db") }
+    guard query_int(peer, "SELECT sum(v) FROM t") == expected else { panic(vfs + ": wrong final sum on peer") }
+    guard must_db(db.pragma_text("integrity_check")) == "ok" else { panic(vfs + ": integrity") }
+    must_db(peer.close())
+    must_db(db.close())
+    io_test_cleanup(world, dir, path)
+  }
+}
+
+test "two connections alternating writes share WAL backfill and recycle in normal mode" (world : World) {
+  for mode in ["autocommit", "read-write"] {
+    let dir = io_test_dir(world)
+    let path = dir + "/alt-" + mode + ".db"
+    let a = wal_recycle_open(world, path)
+    wal_recycle_seed(a)
+    let b = wal_recycle_open(world, path)
+    let mut max_wal = 0L
+    for r in 0..<250 {
+      for turn in 0..<2 {
+        let db = if turn == 0 { a } else { b }
+        let id_s = (((r * 2 + turn) % 300) + 1).to_string()
+        if mode == "autocommit" {
+          must_db(db.exec("UPDATE t SET v=v+1 WHERE id=" + id_s))
+        } else {
+          must_db(db.exec("BEGIN"))
+          let _ = query_int(db, "SELECT v FROM t WHERE id=" + id_s)
+          must_db(db.exec("UPDATE t SET v=v+1 WHERE id=" + id_s))
+          must_db(db.exec("COMMIT"))
+        }
+        let sz = wal_file_size(world, path)
+        if sz > max_wal { max_wal = sz }
+      }
+    }
+    guard query_int(a, "SELECT sum(v) FROM t") == 800L else { panic(mode + ": wrong sum on A") }
+    guard query_int(b, "SELECT sum(v) FROM t") == 800L else { panic(mode + ": wrong sum on B") }
+    guard must_db(a.pragma_text("integrity_check")) == "ok" else { panic(mode + ": integrity") }
+    guard max_wal <= 131072L else {
+      panic(mode + ": alternating writers WAL grew to " + max_wal.to_string() + " bytes")
+    }
+    must_db(b.close())
+    must_db(a.close())
+    io_test_cleanup(world, dir, path)
+  }
+}
+
+test "external WAL rebuild invalidates shared backfill metadata so no pages are lost" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/ext-rebuild.db"
+  let a = wal_recycle_open(world, path)
+  must_db(a.exec_all(
+    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;" +
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, body TEXT);" +
+    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<60) " +
+    "INSERT INTO t SELECT i, 1, printf('%.*c', 1000, 'x') FROM n;",
+  ))
+  let _ = must_db(a.wal_checkpoint(mode=CKPT_TRUNCATE))
+  // Populate inode.backfill on a non-empty WAL epoch via passive checkpoint.
+  for r in 0..<6 {
+    must_db(a.exec("UPDATE t SET v=v+1 WHERE id=" + (r + 1).to_string()))
+  }
+  let ckpt = must_db(a.wal_checkpoint(mode=CKPT_PASSIVE))
+  guard ckpt.busy == 0 && ckpt.log > 0 && ckpt.checkpointed == ckpt.log else {
+    panic("expected non-empty backfilled WAL before external rebuild")
+  }
+  let stale_backfill = ckpt.checkpointed
+  // Simulate an external process restarting the WAL (new epoch/salts) without updating
+  // this process's in-memory inode.backfill cache.
+  let ext_storage = match sqlite_storage::FileStorage::open_writable(world, path) {
+    Ok(s) => s
+    Err(_) => panic("open external writable storage")
+  }
+  let ext_wal = match sqlite_storage::WalWriter::open(ext_storage as dyn sqlite_storage::WalStorage, 4096) {
+    Ok(w) => w
+    Err(_) => panic("open external wal writer")
+  }
+  guard ext_wal.checkpoint(sqlite_storage::CheckpointMode::CheckpointRestart) is Ok((false, _, _)) else {
+    panic("external restart checkpoint")
+  }
+  guard ext_wal.close() is Ok(_) else { panic("close ext_wal") }
+  guard ext_storage.close() is Ok(_) else { panic("close ext_storage") }
+  // Hold an open cursor on a peer connection while committing > stale_backfill frames in the
+  // new epoch so inode.backfill retains the stale old-epoch entry while frame_count >= stale_backfill + 6.
+  // Frame 0 updates id=1 (first leaf page); later frames update tail leaf pages.
+  let pin = wal_recycle_open(world, path)
+  let pin_cur = must_db(pin.prepare("SELECT id, v FROM t"))
+  guard must_db(pin_cur.step()) is Row else { panic("pin cursor row") }
+  guard must_db(a.wal_checkpoint(mode=CKPT_TRUNCATE)).busy != 0 else {
+    panic("pin cursor must hold WAL reader lock")
+  }
+  must_db(a.exec("UPDATE t SET v=500 WHERE id=1"))
+  let extra_writes = stale_backfill + 6
+  for r in 0..<extra_writes {
+    let tail_id = 60 - (r % 20)
+    must_db(a.exec("UPDATE t SET v=v+1 WHERE id=" + tail_id.to_string()))
+  }
+  must_db(pin_cur.finalize())
+  // Now A triggers TRUNCATE with frame_count >= stale_backfill + 6 (before closing pin,
+  // so pin.close() does not checkpoint the WAL first).
+  // restore_wal_backfill must reject the stale entry via salt1/salt2/checkpoint_seq
+  // (cannot short-circuit on frame_count), so frame 0 (id=1 -> v=500) must reach main DB.
+  guard wal_file_size(world, path) > (stale_backfill.to_int64() + 5L) * 4120L else {
+    panic("expected uncheckpointed new-epoch WAL with > stale_backfill frames before TRUNCATE")
+  }
+  let ckpt2 = must_db(a.wal_checkpoint(mode=CKPT_TRUNCATE))
+  guard ckpt2.busy == 0 else { panic("post-rebuild truncate") }
+  must_db(pin.close())
+  must_db(a.close())
+  // Reopen fresh and verify frame 0 and all tail updates survived truncation.
+  let verify = wal_recycle_open(world, path)
+  guard query_int(verify, "SELECT v FROM t WHERE id=1") == 500L else {
+    panic("frame 0 update lost after external WAL rebuild")
+  }
+  let expected_sum = 60L + 5L + 499L + extra_writes.to_int64()
+  guard query_int(verify, "SELECT sum(v) FROM t") == expected_sum else {
+    panic("wrong sum after external WAL rebuild")
+  }
+  guard must_db(verify.pragma_text("integrity_check")) == "ok" else { panic("integrity") }
+  must_db(verify.close())
+  io_test_cleanup(world, dir, path)
+}
+
+test "unix mode in-place WAL reuse is immediately visible to same-process peer" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/unix-inplace-vis.db"
+  let a = wal_recycle_open(world, path, vfs="unix")
+  wal_recycle_seed(a)
+  let b = wal_recycle_open(world, path, vfs="unix")
+  // Build a non-empty WAL and PASSIVE-checkpoint it so inode.backfill is populated.
+  for r in 0..<6 {
+    must_db(a.exec("UPDATE t SET v=v+1 WHERE id=" + (r + 1).to_string()))
+  }
+  let ckpt = must_db(a.wal_checkpoint(mode=CKPT_PASSIVE))
+  guard ckpt.busy == 0 && ckpt.log > 0 && ckpt.checkpointed == ckpt.log else {
+    panic("expected full passive checkpoint")
+  }
+  let wal_sz_before = wal_file_size(world, path)
+  guard wal_sz_before > 0L else { panic("expected non-empty WAL after PASSIVE") }
+  // Warm B's clean page cache and file.version at this exact wal_len.
+  let mut expected = 306L
+  guard query_int(b, "SELECT sum(v) FROM t") == expected else { panic("B initial sum") }
+  // Repeatedly have A reuse the WAL in-place (keeping wal_len unchanged) and verify
+  // B immediately sees every commit without serving stale cached pages.
+  for r in 0..<30 {
+    let dv_before = query_int(b, "PRAGMA data_version")
+    let id_s = ((r % 300) + 1).to_string()
+    must_db(a.exec("UPDATE t SET v=v+1 WHERE id=" + id_s))
+    expected = expected + 1L
+    guard query_int(b, "SELECT sum(v) FROM t") == expected else {
+      panic("B served stale page after in-place WAL reuse at round " + r.to_string())
+    }
+    let dv_after = query_int(b, "PRAGMA data_version")
+    guard dv_after > dv_before else {
+      panic("B data_version did not advance after in-place WAL reuse at round " + r.to_string())
+    }
+    let _ = must_db(a.wal_checkpoint(mode=CKPT_PASSIVE))
+  }
+  guard wal_file_size(world, path) == wal_sz_before else {
+    panic("expected WAL size to stay constant during in-place reuse")
+  }
+  guard must_db(b.pragma_text("integrity_check")) == "ok" else { panic("integrity") }
+  must_db(b.close())
+  must_db(a.close())
+  io_test_cleanup(world, dir, path)
+}
+
+test "failed commit does not corrupt or mis-record WAL backfill metadata" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/failed-commit-bf.db"
+  let a = wal_recycle_open(world, path)
+  wal_recycle_seed(a)
+  let b = wal_recycle_open(world, path)
+  for r in 0..<5 {
+    must_db(a.exec("UPDATE t SET v=v+1 WHERE id=" + (r + 1).to_string()))
+  }
+  // Veto a commit via commit_hook; backfill must not be falsely advanced.
+  a.set_commit_hook(Some(fn() { true }))
+  must_db(a.exec("BEGIN"))
+  must_db(a.exec("UPDATE t SET v=999 WHERE id=1"))
+  guard a.exec("COMMIT") is Err(e) && e.code == SQLITE_CONSTRAINT else {
+    panic("expected vetoed commit to fail with SQLITE_CONSTRAINT")
+  }
+  a.set_commit_hook(None)
+  // Subsequent commit and TRUNCATE must preserve all 5 earlier updates and new update.
+  must_db(a.exec("UPDATE t SET v=100 WHERE id=10"))
+  let ckpt = must_db(b.wal_checkpoint(mode=CKPT_TRUNCATE))
+  guard ckpt.busy == 0 else { panic("peer truncate after vetoed commit") }
+  guard query_int(b, "SELECT sum(v) FROM t") == 300L + 5L + 99L else { panic("wrong sum after vetoed commit") }
+  guard must_db(b.pragma_text("integrity_check")) == "ok" else { panic("integrity") }
+  must_db(b.close())
+  must_db(a.close())
+  io_test_cleanup(world, dir, path)
+}
+
+test "commit_hook rejects PRAGMA auto_vacuum write without recursion or connection corruption" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/hook-autovac.db"
+  let db = wal_recycle_open(world, path)
+  must_db(db.exec_all(
+    "PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL;" +
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);",
+  ))
+  let mut fires = 0
+  let mut rejected = 0
+  let mut veto = false
+  db.set_commit_hook(Some(fn() {
+    fires = fires + 1
+    if db.exec("PRAGMA auto_vacuum=INCREMENTAL") is Err(e) && e.code == SQLITE_LOCKED {
+      rejected = rejected + 1
+    }
+    veto
+  }))
+  // Autocommit DML
+  must_db(db.exec("UPDATE t SET v=20 WHERE id=1"))
+  guard fires == 1 && rejected == 1 else { panic("autocommit auto_vacuum hook fires/rejected mismatch") }
+  guard query_int(db, "SELECT v FROM t WHERE id=1") == 20L else { panic("autocommit update did not commit") }
+  // Autocommit RETURNING
+  let st = must_db(db.prepare("UPDATE t SET v=30 WHERE id=1 RETURNING v"))
+  guard must_db(st.step()) is Row else { panic("RETURNING row") }
+  must_db(st.finalize())
+  guard fires == 2 && rejected == 2 else { panic("RETURNING auto_vacuum hook fires/rejected mismatch") }
+  guard query_int(db, "SELECT v FROM t WHERE id=1") == 30L else { panic("RETURNING update did not commit") }
+  // Vetoed autocommit must roll back cleanly and keep connection healthy
+  veto = true
+  guard db.exec("UPDATE t SET v=99 WHERE id=1") is Err(e) && e.code == SQLITE_CONSTRAINT else {
+    panic("expected vetoed commit to fail with SQLITE_CONSTRAINT")
+  }
+  db.set_commit_hook(None)
+  guard fires == 3 && rejected == 3 else { panic("vetoed auto_vacuum hook fires/rejected mismatch") }
+  guard query_int(db, "SELECT v FROM t WHERE id=1") == 30L else { panic("vetoed update leaked") }
+  guard query_int(db, "PRAGMA auto_vacuum") == 1L else { panic("auto_vacuum mode was mutated inside hook") }
+  guard must_db(db.pragma_text("integrity_check")) == "ok" else { panic("integrity") }
+  must_db(db.close())
+  io_test_cleanup(world, dir, path)
+}
+
+test "commit_hook rejects prepared PRAGMA incremental_vacuum step without recursion or corruption" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/hook-incrvac-prep.db"
+  let db = wal_recycle_open(world, path)
+  must_db(db.exec_all(
+    "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;" +
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, b BLOB);" +
+    "INSERT INTO t VALUES(1, 10, zeroblob(20000)), (2, 20, zeroblob(20000));" +
+    "DELETE FROM t WHERE id=2;",
+  ))
+  let fl_before = query_int(db, "PRAGMA freelist_count")
+  guard fl_before > 0L else { panic("expected freelist pages before incremental_vacuum test") }
+  let iv = must_db(db.prepare("PRAGMA incremental_vacuum(1)"))
+  let mut fires = 0
+  let mut rejected = 0
+  db.set_commit_hook(Some(fn() {
+    fires = fires + 1
+    if iv.step() is Err(e) && e.code == SQLITE_LOCKED {
+      rejected = rejected + 1
+    }
+    let _ = iv.reset()
+    false
+  }))
+  // Autocommit DML
+  must_db(db.exec("UPDATE t SET v=25 WHERE id=1"))
+  guard fires == 1 && rejected == 1 else { panic("autocommit prepared incremental_vacuum mismatch") }
+  // Autocommit RETURNING
+  let st = must_db(db.prepare("UPDATE t SET v=35 WHERE id=1 RETURNING v"))
+  guard must_db(st.step()) is Row else { panic("RETURNING row") }
+  must_db(st.finalize())
+  db.set_commit_hook(None)
+  guard fires == 2 && rejected == 2 else { panic("RETURNING prepared incremental_vacuum mismatch") }
+  guard query_int(db, "SELECT v FROM t WHERE id=1") == 35L else { panic("connection corrupted after hook") }
+  guard query_int(db, "PRAGMA freelist_count") == fl_before else { panic("freelist mutated inside hook") }
+  must_db(iv.finalize())
+  guard must_db(db.pragma_text("integrity_check")) == "ok" else { panic("integrity") }
+  must_db(db.close())
+  io_test_cleanup(world, dir, path)
+}
+
+test "commit_hook rejects PRAGMA wal_checkpoint and Db::wal_checkpoint in autocommit and RETURNING" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/hook-ckpt.db"
+  let db = wal_recycle_open(world, path)
+  must_db(db.exec_all(
+    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;" +
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);",
+  ))
+  let mut fires = 0
+  let mut sql_locked = 0
+  let mut api_locked = 0
+  let mut veto = false
+  db.set_commit_hook(Some(fn() {
+    fires = fires + 1
+    if db.exec("PRAGMA wal_checkpoint(PASSIVE)") is Err(e) && e.code == SQLITE_LOCKED {
+      sql_locked = sql_locked + 1
+    }
+    if db.wal_checkpoint(mode=CKPT_PASSIVE) is Err(e) && e.code == SQLITE_LOCKED {
+      api_locked = api_locked + 1
+    }
+    veto
+  }))
+  // Autocommit DML
+  must_db(db.exec("UPDATE t SET v=20 WHERE id=1"))
+  // Autocommit RETURNING
+  let st = must_db(db.prepare("UPDATE t SET v=30 WHERE id=1 RETURNING v"))
+  guard must_db(st.step()) is Row else { panic("RETURNING row") }
+  must_db(st.finalize())
+  // Vetoed autocommit
+  veto = true
+  guard db.exec("UPDATE t SET v=99 WHERE id=1") is Err(e) && e.code == SQLITE_CONSTRAINT else {
+    panic("expected vetoed commit to fail")
+  }
+  db.set_commit_hook(None)
+  guard fires == 3 && sql_locked == 3 && api_locked == 3 else {
+    panic("wal_checkpoint was not rejected in all commit_hook forms")
+  }
+  guard query_int(db, "SELECT v FROM t WHERE id=1") == 30L else { panic("wrong final value") }
+  guard must_db(db.pragma_text("integrity_check")) == "ok" else { panic("integrity") }
+  must_db(db.close())
+  io_test_cleanup(world, dir, path)
+}
+
+test "commit_hook rejects VACUUM INTO without leaking uncommitted dirty pages" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/hook-vacinto.db"
+  let copy_path = dir + "/leaked-copy.db"
+  let db = wal_recycle_open(world, path)
+  must_db(db.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 11);"))
+  let mut fires = 0
+  let mut rejected = 0
+  db.set_commit_hook(Some(fn() {
+    fires = fires + 1
+    if db.exec("VACUUM INTO '" + copy_path + "'") is Err(e) && e.code == SQLITE_ERROR {
+      rejected = rejected + 1
+    }
+    true
+  }))
+  // Vetoed autocommit DML
+  guard db.exec("UPDATE t SET v=999 WHERE id=1") is Err(e) && e.code == SQLITE_CONSTRAINT else {
+    panic("expected vetoed UPDATE to fail")
+  }
+  // Vetoed autocommit RETURNING
+  let st = must_db(db.prepare("UPDATE t SET v=888 WHERE id=1 RETURNING v"))
+  guard must_db(st.step()) is Row else { panic("RETURNING row") }
+  guard st.step() is Err(e) && e.code == SQLITE_CONSTRAINT else {
+    panic("expected vetoed RETURNING commit to fail")
+  }
+  let _ = st.finalize()
+  db.set_commit_hook(None)
+  guard fires == 2 && rejected == 2 else { panic("VACUUM INTO was not rejected in commit_hook") }
+  guard fs::lstat(world, copy_path) is Err(_) else { panic("VACUUM INTO created target file inside commit_hook") }
+  guard query_int(db, "SELECT v FROM t WHERE id=1") == 11L else { panic("vetoed dirty value persisted") }
+  guard must_db(db.pragma_text("integrity_check")) == "ok" else { panic("integrity") }
+  must_db(db.close())
+  io_test_cleanup(world, dir, path)
+}
+
+test "commit_hook rejects Db::close with SQLITE_BUSY and commit-sensitive PRAGMAs/no-op DDL" (world : World) {
+  let dir = io_test_dir(world)
+  let path = dir + "/hook-close.db"
+  let db = wal_recycle_open(world, path)
+  must_db(db.exec_all(
+    "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;" +
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);",
+  ))
+  let mut fires = 0
+  let mut close_busy = 0
+  let mut fastpath_locked = 0
+  db.set_commit_hook(Some(fn() {
+    fires = fires + 1
+    if db.close() is Err(e) && e.code == SQLITE_BUSY {
+      close_busy = close_busy + 1
+    }
+    let sync_r = db.exec("PRAGMA synchronous=OFF")
+    let jm_r = db.exec("PRAGMA journal_mode=WAL")
+    let ddl_r = db.exec("CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, v INT)")
+    if sync_r is Err(e1) && e1.code == SQLITE_LOCKED &&
+    jm_r is Err(e2) && e2.code == SQLITE_LOCKED &&
+    ddl_r is Err(e3) && e3.code == SQLITE_LOCKED {
+      fastpath_locked = fastpath_locked + 1
+    }
+    false
+  }))
+  // Autocommit DML
+  must_db(db.exec("UPDATE t SET v=77 WHERE id=1"))
+  // Autocommit RETURNING
+  let st = must_db(db.prepare("UPDATE t SET v=88 WHERE id=1 RETURNING v"))
+  guard must_db(st.step()) is Row else { panic("RETURNING row") }
+  must_db(st.finalize())
+  db.set_commit_hook(None)
+  guard fires == 2 && close_busy == 2 && fastpath_locked == 2 else {
+    panic("Db::close or fast-path PRAGMA/DDL guard failed inside commit_hook")
+  }
+  guard query_int(db, "SELECT v FROM t WHERE id=1") == 88L else { panic("outer commit did not persist") }
+  guard query_int(db, "PRAGMA synchronous") == 2L else { panic("synchronous was downgraded inside hook") }
+  guard must_db(db.pragma_text("integrity_check")) == "ok" else { panic("integrity") }
+  must_db(db.close())
+  io_test_cleanup(world, dir, path)
+}
