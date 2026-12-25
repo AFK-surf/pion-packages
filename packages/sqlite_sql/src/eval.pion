@@ -1074,8 +1074,110 @@ val struct ComparisonRule {
   coll : sqlite_verify_core::Collation
 }
 
+fn eval_ctx_with_outer_meta(
+  outer_scopes : Array[OuterMeta],
+  ctes : Array[CteTable],
+  ext : CatalogExtHooks,
+) -> EvalCtx {
+  let mut ctx = EvalCtx::{ ..EvalCtx::empty(), ctes, ext }
+  let empty = EvalRow::{ values: [], table_rowids: [] }
+  for s in outer_scopes {
+    ctx = ctx.push_outer(s.cols, empty)
+  }
+  ctx
+}
+
+fn table_ref_has_compound_source(tr : TableRef) -> Bool {
+  match tr {
+    RefSubquery(sub, _) => select_has_compound_source(sub)
+    RefJoin(l, _, r, _) => table_ref_has_compound_source(l) || table_ref_has_compound_source(r)
+    _ => false
+  }
+}
+
+fn select_has_compound_source(sub : SelectStmt) -> Bool {
+  if sub.compound_terms.length() > 0 { return true }
+  if sub.with_clause is Some(wc) {
+    for cte in wc.ctes {
+      if select_has_compound_source(cte.query) { return true }
+    }
+  }
+  match sub.from {
+    Some(tr) => table_ref_has_compound_source(tr)
+    None => false
+  }
+}
+
+///| Precomputed left-operand comparison metadata for `CASE base_e WHEN we` loops,
+///| avoiding repeated affinity/collation traversal of `base_e` across branches.
+val struct ComparisonLeft {
+  aff : Affinity
+  coll : Option[sqlite_verify_core::Collation]
+  explicit_coll : Bool
+}
+
+fn prepare_comparison_left[C : ReadCatalog](
+  catalog : C,
+  lhs : Expr,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Result[ComparisonLeft, SqlError] {
+  match lhs {
+    BoundColumn(li) if li >= 0 && li < cols.length() =>
+    Ok(ComparisonLeft::{ aff: cols[li].affinity, coll: Some(cols[li].collation), explicit_coll: false })
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) =>
+    Ok(ComparisonLeft::{ aff: AffNone, coll: None, explicit_coll: false })
+    Binary(_, _, _) if is_plain_no_aff_binary(lhs) =>
+    Ok(ComparisonLeft::{ aff: AffNone, coll: None, explicit_coll: false })
+    _ => {
+      let aff = expr_affinity_ctx(catalog, lhs, cols, ctx)
+      let coll = expr_collation_ctx(lhs, cols, ctx)?
+      let explicit_coll = if coll is Some(_) { has_explicit_collate(lhs) } else { false }
+      Ok(ComparisonLeft::{ aff, coll, explicit_coll })
+    }
+  }
+}
+
+fn comparison_rule_with_left[C : ReadCatalog](
+  catalog : C,
+  left : ComparisonLeft,
+  rhs : Expr,
+  cols : Array[BoundCol],
+  ctx : EvalCtx,
+) -> Result[ComparisonRule, SqlError] {
+  match rhs {
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => {
+      let coll = match left.coll { Some(c) => c; None => sqlite_verify_core::Collation::Binary }
+      return Ok(ComparisonRule::{ left: left.aff, right: AffNone, coll })
+    }
+    BoundColumn(ri) if ri >= 0 && ri < cols.length() => {
+      let coll = match left.coll { Some(c) => c; None => cols[ri].collation }
+      return Ok(ComparisonRule::{ left: left.aff, right: cols[ri].affinity, coll })
+    }
+    Binary(_, _, _) if is_plain_no_aff_binary(rhs) => {
+      let coll = match left.coll { Some(c) => c; None => sqlite_verify_core::Collation::Binary }
+      return Ok(ComparisonRule::{ left: left.aff, right: AffNone, coll })
+    }
+    _ => ()
+  }
+  let raff = expr_affinity_ctx(catalog, rhs, cols, ctx)
+  let rc = expr_collation_ctx(rhs, cols, ctx)?
+  let coll = if left.explicit_coll {
+    match left.coll { Some(c) => c; None => sqlite_verify_core::Collation::Binary }
+  } else if rc is Some(c) && has_explicit_collate(rhs) {
+    c
+  } else {
+    match left.coll {
+      Some(c) => c
+      None => match rc { Some(c) => c; None => sqlite_verify_core::Collation::Binary }
+    }
+  }
+  Ok(ComparisonRule::{ left: left.aff, right: raff, coll })
+}
+
 ///| The affinities and collation of `lhs <op> rhs` for two scalar operands, including
-///| the two comparisons of `BETWEEN`. Row values, `IN` and `CASE` apply their own rules.
+///| the two comparisons of `BETWEEN`, element-wise row-value comparisons, and
+///| `CASE x WHEN y`. Scalar `IN` and row-value vs. subquery apply their own rules.
 ///| Of the outer scopes it reads column metadata only, never row values, so it can be
 ///| called before any row exists.
 fn comparison_rule[C : ReadCatalog](
@@ -1085,28 +1187,49 @@ fn comparison_rule[C : ReadCatalog](
   cols : Array[BoundCol],
   ctx : EvalCtx,
 ) -> Result[ComparisonRule, SqlError] {
-  let mut laff = AffNone
-  let mut raff = AffNone
-  let mut coll = sqlite_verify_core::Collation::Binary
-  if lhs is BoundColumn(li) && li >= 0 && li < cols.length() && is_simple_lit_or_param(rhs) {
-    laff = cols[li].affinity
-    coll = cols[li].collation
-  } else if rhs is BoundColumn(ri) && ri >= 0 && ri < cols.length() && is_simple_lit_or_param(lhs) {
-    raff = cols[ri].affinity
-    coll = cols[ri].collation
-  } else if lhs is BoundColumn(li) && rhs is BoundColumn(ri) && li >= 0 && li < cols.length() && ri >= 0 && ri < cols.length() {
-    laff = cols[li].affinity
-    raff = cols[ri].affinity
-    coll = cols[li].collation
-  } else if is_plain_no_aff_binary(lhs) && is_simple_lit_or_param(rhs) {
-    ()
-  } else if is_plain_no_aff_binary(rhs) && is_simple_lit_or_param(lhs) {
-    ()
-  } else {
-    laff = expr_affinity_ctx(catalog, lhs, cols, ctx)
-    raff = expr_affinity_ctx(catalog, rhs, cols, ctx)
-    coll = pick_comparison_collation_ctx(lhs, rhs, cols, ctx)?
+  match lhs {
+    BoundColumn(li) if li >= 0 && li < cols.length() => {
+      if is_simple_lit_or_param(rhs) {
+        return Ok(ComparisonRule::{ left: cols[li].affinity, right: AffNone, coll: cols[li].collation })
+      }
+      if rhs is BoundColumn(ri) && ri >= 0 && ri < cols.length() {
+        return Ok(ComparisonRule::{ left: cols[li].affinity, right: cols[ri].affinity, coll: cols[li].collation })
+      }
+    }
+    NullLit | IntLit(_) | RealLit(_) | StringLit(_) | BlobLit(_) | BoolLit(_) | Param(_) => {
+      if rhs is BoundColumn(ri) && ri >= 0 && ri < cols.length() {
+        return Ok(ComparisonRule::{ left: AffNone, right: cols[ri].affinity, coll: cols[ri].collation })
+      }
+      if is_plain_no_aff_binary(rhs) || is_simple_lit_or_param(rhs) {
+        return Ok(ComparisonRule::{ left: AffNone, right: AffNone, coll: sqlite_verify_core::Collation::Binary })
+      }
+      let raff = expr_affinity_ctx(catalog, rhs, cols, ctx)
+      let coll = match expr_collation_ctx(rhs, cols, ctx)? {
+        Some(c) => c
+        None => sqlite_verify_core::Collation::Binary
+      }
+      return Ok(ComparisonRule::{ left: AffNone, right: raff, coll })
+    }
+    Binary(op, _, _) =>
+    match op {
+      Add | Sub | Mul | Div | Mod | BitAnd | BitOr | Shl | Shr =>
+      if is_simple_lit_or_param(rhs) {
+        return Ok(ComparisonRule::{ left: AffNone, right: AffNone, coll: sqlite_verify_core::Collation::Binary })
+      }
+      _ => ()
+    }
+    _ => ()
   }
+  let laff = expr_affinity_ctx(catalog, lhs, cols, ctx)
+  if is_simple_lit_or_param(rhs) {
+    let coll = match expr_collation_ctx(lhs, cols, ctx)? {
+      Some(c) => c
+      None => sqlite_verify_core::Collation::Binary
+    }
+    return Ok(ComparisonRule::{ left: laff, right: AffNone, coll })
+  }
+  let raff = expr_affinity_ctx(catalog, rhs, cols, ctx)
+  let coll = pick_comparison_collation_ctx(lhs, rhs, cols, ctx)?
   Ok(ComparisonRule::{ left: laff, right: raff, coll })
 }
 
@@ -1321,9 +1444,8 @@ pub fn eval_expr_sub[C : ReadCatalog](
             if lvals[k].is_null() || rvals[k].is_null() {
               item_null = true
             } else {
-              let raff = expr_affinity_ctx(catalog, relems[k], cols, ctx)
-              let coll = pick_comparison_collation_ctx(lelems[k], relems[k], cols, ctx)?
-              if !equal_with_affinity(lvals[k], laffs[k], rvals[k], raff, coll) {
+              let rule = comparison_rule(catalog, lelems[k], relems[k], cols, ctx)?
+              if !equal_with_affinity(lvals[k], rule.left, rvals[k], rule.right, rule.coll) {
                 return Ok((bool_to_value(negated), 0))
               }
             }
@@ -1557,15 +1679,22 @@ pub fn eval_expr_sub[C : ReadCatalog](
       match base_opt {
         Some(base_e) => {
           let (bv, _) = eval_expr_sub(catalog, base_e, cols, row, group_rows, params, ctx)?
-          let baff = expr_affinity_ctx(catalog, base_e, cols, ctx)
+          let mut left_opt : Option[ComparisonLeft] = None
           for br in branches {
             let (we, te) = br
             if !bv.is_null() {
               let (wv, _) = eval_expr_sub(catalog, we, cols, row, group_rows, params, ctx)?
               if !wv.is_null() {
-                let waff = expr_affinity_ctx(catalog, we, cols, ctx)
-                let coll = pick_comparison_collation_ctx(base_e, we, cols, ctx)?
-                if equal_with_affinity(bv, baff, wv, waff, coll) {
+                let left = match left_opt {
+                  Some(l) => l
+                  None => {
+                    let l = prepare_comparison_left(catalog, base_e, cols, ctx)?
+                    left_opt = Some(l)
+                    l
+                  }
+                }
+                let rule = comparison_rule_with_left(catalog, left, we, cols, ctx)?
+                if equal_with_affinity(bv, rule.left, wv, rule.right, rule.coll) {
                   return eval_expr_sub(catalog, te, cols, row, group_rows, params, ctx)
                 }
               }
@@ -2199,10 +2328,8 @@ fn eval_row_value_comparison[C : ReadCatalog](
             break
           }
         } else {
-          let laff = expr_affinity_ctx(catalog, lelems[i], cols, ctx)
-          let raff = expr_affinity_ctx(catalog, relems[i], cols, ctx)
-          let coll = pick_comparison_collation_ctx(lelems[i], relems[i], cols, ctx)?
-          if !equal_with_affinity(lv, laff, rv, raff, coll) {
+          let rule = comparison_rule(catalog, lelems[i], relems[i], cols, ctx)?
+          if !equal_with_affinity(lv, rule.left, rv, rule.right, rule.coll) {
             all_eq = false
             break
           }
@@ -2220,10 +2347,8 @@ fn eval_row_value_comparison[C : ReadCatalog](
         if lv.is_null() || rv.is_null() {
           saw_null = true
         } else {
-          let laff = expr_affinity_ctx(catalog, lelems[i], cols, ctx)
-          let raff = expr_affinity_ctx(catalog, relems[i], cols, ctx)
-          let coll = pick_comparison_collation_ctx(lelems[i], relems[i], cols, ctx)?
-          if !equal_with_affinity(lv, laff, rv, raff, coll) {
+          let rule = comparison_rule(catalog, lelems[i], relems[i], cols, ctx)?
+          if !equal_with_affinity(lv, rule.left, rv, rule.right, rule.coll) {
             return Ok(bool_to_value(op is Neq))
           }
         }
@@ -2239,10 +2364,8 @@ fn eval_row_value_comparison[C : ReadCatalog](
       if lv.is_null() || rv.is_null() {
         return Ok(Null)
       }
-      let laff = expr_affinity_ctx(catalog, lelems[i], cols, ctx)
-      let raff = expr_affinity_ctx(catalog, relems[i], cols, ctx)
-      let coll = pick_comparison_collation_ctx(lelems[i], relems[i], cols, ctx)?
-      let ord = compare_with_affinity(lv, laff, rv, raff, coll, ctx.ext.text_encoding)
+      let rule = comparison_rule(catalog, lelems[i], relems[i], cols, ctx)?
+      let ord = compare_with_affinity(lv, rule.left, rv, rule.right, rule.coll, ctx.ext.text_encoding)
       if ord != 0 {
         let res = match op {
           Lt | Le => ord < 0

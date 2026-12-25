@@ -1,0 +1,846 @@
+///| Red-to-Green and guard tests for T3c:
+///| 1. Single comparison_rule implementation across CASE x WHEN y, single-item
+///|    row-value IN, and element-wise row-value comparisons.
+///| 2. O(1) subquery first-column affinity directly from planned `core.out_meta`
+///|    for all subquery shapes (eliminating `#699` Known difference #1 and
+///|    correlated subquery per-row rebinds).
+///| 3. Zero-rebind guard on `select_bound_*` for head and downstream shapes.
+
+import "sqlite_sql"
+
+fn t3c_parse_select(sql : String) -> sqlite_sql::SelectStmt {
+  match sqlite_sql::parse_stmt(sql) {
+    Ok(Select(stmt)) => stmt
+    Ok(_) => panic("expected SELECT: " + sql)
+    Err(e) => panic("parse failed: " + sql + ": " + e.to_string())
+  }
+}
+
+fn t3c_parse_stmt(sql : String) -> sqlite_sql::Stmt {
+  match sqlite_sql::parse_stmt(sql) {
+    Ok(stmt) => stmt
+    Err(e) => panic("parse failed: " + sql + ": " + e.to_string())
+  }
+}
+
+fn t3c_hooks(db : Db, probe : sqlite_sql::PlanProbe) -> sqlite_sql::CatalogExtHooks {
+  sqlite_sql::CatalogExtHooks::{ ..db.catalog.ext_hooks(), plan_probe: Some(probe) }
+}
+
+fn t3c_params(vals : Array[sqlite_sql::Value]) -> sqlite_sql::QueryParams {
+  sqlite_sql::QueryParams::{ positional: vals, named: [] }
+}
+
+fn t3c_rows_str(rows : Array[Array[sqlite_sql::Value]]) -> String {
+  let out : Array[String] = []
+  for row in rows {
+    let cols : Array[String] = []
+    for v in row {
+      match v {
+        sqlite_sql::Value::Null => cols.push("NULL")
+        sqlite_sql::Value::Integer(n) => cols.push(n.to_string())
+        sqlite_sql::Value::Real(f) => cols.push(f.to_string())
+        sqlite_sql::Value::Text(s) => cols.push(s)
+        sqlite_sql::Value::Blob(b) => cols.push("blob:" + b.length().to_string())
+      }
+    }
+    out.push(cols.join("|"))
+  }
+  out.join("\n")
+}
+
+fn t3c_query(db : Db, sql : String) -> String {
+  let stmt = must_db(db.prepare(sql))
+  let rows : Array[String] = []
+  while must_db(stmt.step()) is Row {
+    let n = must_db(stmt.column_count())
+    let cols : Array[String] = []
+    for i in 0..<n {
+      if must_db(stmt.column_type(i)) is Null {
+        cols.push("NULL")
+      } else {
+        cols.push(must_db(stmt.column_text(i)))
+      }
+    }
+    rows.push(cols.join("|"))
+  }
+  must_db(stmt.finalize())
+  rows.join("\n")
+}
+
+fn t3c_assert_eq(label : String, got : String, want : String) -> Unit {
+  if got != want {
+    panic(label + ": expected [" + want + "], got [" + got + "]")
+  }
+}
+
+// ============================================================================
+// Test 1: first_col_rebinds == 0 across head, batch_import, and all correlated
+// subquery shapes (JOIN, derived table, WITH, TVF, VALUES).
+// Red before fix: correlated JOIN / derived table / WITH / TVF rebind per row.
+// ============================================================================
+
+test "t3c test 1: first_col_rebinds is zero for all subquery shapes and batch_import" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, a TEXT, b INT);" +
+      "CREATE TABLE u(id INTEGER PRIMARY KEY, k INT, a INT, b INT);" +
+      "CREATE TABLE w(id INTEGER PRIMARY KEY, k INT, tag TEXT);" +
+      "CREATE TABLE dst(id INT, v TEXT);" +
+      "INSERT INTO t VALUES (1, 10, '1', 100), (2, 20, '2', 200), (3, 30, '3', 300);" +
+      "INSERT INTO u VALUES (1, 10, 1, 1), (2, 20, 2, 2), (3, 30, 3, 99);" +
+      "INSERT INTO w VALUES (1, 10, 'ok'), (2, 20, 'ok'), (3, 30, 'no');",
+    ),
+  )
+
+  let select_cases : Array[(String, String, Int)] = [
+    (
+      "head point + scalar",
+      "SELECT t.id FROM t WHERE t.b = (SELECT max(u.b) FROM u WHERE u.k = t.k) ORDER BY t.id",
+      0,
+    ),
+    (
+      "correlated JOIN",
+      "SELECT t.id FROM t WHERE t.a = (SELECT u.b FROM u JOIN w ON w.id = u.id AND w.k = t.k) ORDER BY t.id",
+      2,
+    ),
+    (
+      "correlated derived table",
+      "SELECT t.id FROM t WHERE t.a = (SELECT d.b FROM (SELECT u.b FROM u WHERE u.k = t.k) d) ORDER BY t.id",
+      2,
+    ),
+    (
+      "correlated WITH",
+      "SELECT t.id FROM t WHERE t.a = (WITH c AS (SELECT u.b FROM u WHERE u.k = t.k) SELECT c.b FROM c) ORDER BY t.id",
+      2,
+    ),
+    (
+      "correlated derived WITH",
+      "SELECT t.id FROM t WHERE t.a = (SELECT q.b FROM (WITH c AS (SELECT u.b FROM u WHERE u.k = t.k) SELECT c.b FROM c) q) ORDER BY t.id",
+      2,
+    ),
+    (
+      "correlated TVF json_each",
+      "SELECT t.id FROM t WHERE t.a = (SELECT value FROM json_each('[1,2]') WHERE value = t.id) ORDER BY t.id",
+      2,
+    ),
+    (
+      "VALUES subquery",
+      "SELECT t.id FROM t WHERE t.a = (VALUES ('1')) ORDER BY t.id",
+      1,
+    ),
+  ]
+
+  for tc in select_cases {
+    let (label, sql, want_rows) = tc
+    let stmt = t3c_parse_select(sql)
+    let probe = sqlite_sql::PlanProbe::new()
+    let hooks = t3c_hooks(db, probe)
+    let plan = match sqlite_sql::prepare_select_plan(db.catalog, stmt, hooks) {
+      Ok(p) => p
+      Err(e) => panic(label + ": prepare failed: " + e.to_string())
+    }
+    let f0 = probe.first_col_rebinds
+    let bf0 = probe.bind_from_calls
+    let res = match sqlite_sql::execute_select_with_plan(db.catalog, stmt, t3c_params([]), hooks, plan) {
+      Ok(r) => r
+      Err(e) => panic(label + ": exec failed: " + e.to_string())
+    }
+    guard res.rows.length() == want_rows else {
+      panic(label + ": expected " + want_rows.to_string() + " rows, got " + res.rows.length().to_string())
+    }
+    let df = probe.first_col_rebinds - f0
+    let dbf = probe.bind_from_calls - bf0
+    guard df == 0 && dbf == 0 else {
+      panic(
+        label + ": expected first_col_rebinds=0 bind_from=0 during exec, got first_col_rebinds=" +
+        df.to_string() + " bind_from=" + dbf.to_string(),
+      )
+    }
+  }
+
+  // batch_import style INSERT ... SELECT statements with correlated subqueries.
+  let import_sqls : Array[(String, String)] = [
+    (
+      "batch_import 1: INSERT SELECT with correlated JOIN",
+      "INSERT INTO dst SELECT t.id, t.a FROM t WHERE t.a = (SELECT u.b FROM u JOIN w ON w.id = u.id AND w.k = t.k)",
+    ),
+    (
+      "batch_import 2: INSERT SELECT with correlated derived table",
+      "INSERT INTO dst SELECT t.id, t.a FROM t WHERE t.a = (SELECT d.b FROM (SELECT u.b FROM u WHERE u.k = t.k) d)",
+    ),
+    (
+      "batch_import 3: INSERT SELECT with correlated WITH",
+      "INSERT INTO dst SELECT t.id, t.a FROM t WHERE t.a = (WITH c AS (SELECT u.b FROM u WHERE u.k = t.k) SELECT c.b FROM c)",
+    ),
+  ]
+  for tc in import_sqls {
+    let (label, sql) = tc
+    let stmt = t3c_parse_stmt(sql)
+    let probe = sqlite_sql::PlanProbe::new()
+    let hooks = t3c_hooks(db, probe)
+    guard sqlite_sql::prepare_dml_plan(db.catalog, stmt, hooks) is Ok(Some(plan)) else {
+      panic(label + ": prepare_dml_plan failed")
+    }
+    let f0 = probe.first_col_rebinds
+    let bf0 = probe.bind_from_calls
+    guard sqlite_sql::execute_dml_with_plan(db.catalog, stmt, t3c_params([]), hooks, plan) is Ok(_) else {
+      panic(label + ": execute_dml_with_plan failed")
+    }
+    let df = probe.first_col_rebinds - f0
+    let dbf = probe.bind_from_calls - bf0
+    guard df == 0 && dbf == 0 else {
+      panic(
+        label + ": expected first_col_rebinds=0 bind_from=0, got first_col_rebinds=" +
+        df.to_string() + " bind_from=" + dbf.to_string(),
+      )
+    }
+  }
+}
+
+// ============================================================================
+// Test 2: Full-shape correlated subquery affinity parity with C SQLite 3.55.0
+// (including #699 Known difference #1 and direct outer column projection).
+// ============================================================================
+
+test "t3c test 2: correlated subquery affinity matches C SQLite 3.55.0 across all shapes and types" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE t_int(k INT, a INTEGER, b INTEGER);" +
+      "CREATE TABLE u_int(id INT, k INT, a INTEGER, b INTEGER);" +
+      "CREATE TABLE w_int(id INT, k INT);" +
+      "INSERT INTO t_int VALUES (1, 1, 1), (2, 2, 2);" +
+      "INSERT INTO u_int VALUES (1, 1, 1, 1), (2, 2, 2, 2);" +
+      "INSERT INTO w_int VALUES (1, 1), (2, 2);" +
+      "CREATE TABLE t_txt(k INT, a TEXT, b TEXT);" +
+      "CREATE TABLE u_txt(id INT, k INT, a TEXT, b TEXT);" +
+      "INSERT INTO t_txt VALUES (1, '1', '1'), (2, 'Abc', 'abc');" +
+      "INSERT INTO u_txt VALUES (1, 1, '1', '1'), (2, 2, 'abc', 'abc');" +
+      "CREATE TABLE t_nc(k INT, a TEXT COLLATE NOCASE, b TEXT COLLATE NOCASE);" +
+      "CREATE TABLE u_nc(id INT, k INT, a TEXT COLLATE NOCASE, b TEXT COLLATE NOCASE);" +
+      "INSERT INTO t_nc VALUES (1, 'Abc', 'abc'), (2, '1', '1');" +
+      "INSERT INTO u_nc VALUES (1, 1, 'abc', 'abc'), (2, 2, '1', '1');" +
+      "CREATE TABLE t_none(k INT, a, b);" +
+      "CREATE TABLE u_none(id INT, k INT, a, b);" +
+      "INSERT INTO t_none VALUES (1, 1, '1'), (2, '2', 2);" +
+      "INSERT INTO u_none VALUES (1, 1, 1, '1'), (2, 2, '2', 2);",
+    ),
+  )
+
+  // #699 Known difference #1: literal '1' compared to correlated derived table projecting INTEGER column.
+  // With INTEGER affinity from core.out_meta, '1' is coerced to 1 and matches.
+  t3c_assert_eq(
+    "known diff #1 derived table INT",
+    t3c_query(db, "SELECT a FROM t_int t WHERE '1' = (SELECT q.a FROM (SELECT u.a FROM u_int u WHERE u.a = t.a LIMIT 1) q)"),
+    "1",
+  )
+
+  // Direct outer column projection: '1' = (SELECT t.a) with INTEGER column coerces '1' -> 1.
+  t3c_assert_eq(
+    "outer col direct projection INT",
+    t3c_query(db, "SELECT a FROM t_int t WHERE '1' = (SELECT t.a)"),
+    "1",
+  )
+
+  // Shape 1: correlated JOIN across INTEGER, TEXT, TEXT COLLATE NOCASE, untyped.
+  t3c_assert_eq(
+    "JOIN INT vs text lit",
+    t3c_query(db, "SELECT t.k FROM t_int t WHERE '1' = (SELECT u.b FROM u_int u JOIN w_int w ON w.id = u.id AND w.k = t.k)"),
+    "1",
+  )
+  t3c_assert_eq(
+    "JOIN TEXT vs int lit",
+    t3c_query(db, "SELECT t.k FROM t_txt t WHERE 1 = (SELECT u.b FROM u_txt u JOIN w_int w ON w.id = u.id AND w.k = t.k)"),
+    "1",
+  )
+  t3c_assert_eq(
+    "JOIN TEXT COLLATE NOCASE (SQLite subquery does not inherit collation for literal LHS, affinity is TEXT)",
+    t3c_query(db, "SELECT t.k FROM t_nc t WHERE t.a = (SELECT u.b FROM u_nc u JOIN w_int w ON w.id = u.id AND w.k = t.k) ORDER BY t.k"),
+    "1\n2",
+  )
+  t3c_assert_eq(
+    "JOIN untyped (AffNone: 1 != '1')",
+    t3c_query(db, "SELECT t.k FROM t_none t WHERE t.a = (SELECT u.b FROM u_none u JOIN w_int w ON w.id = u.id AND w.k = t.k)"),
+    "",
+  )
+
+  // Shape 2: correlated derived table across all 4 types.
+  t3c_assert_eq(
+    "derived INT vs text lit",
+    t3c_query(db, "SELECT t.k FROM t_int t WHERE '1' = (SELECT d.b FROM (SELECT u.b FROM u_int u WHERE u.k = t.k) d)"),
+    "1",
+  )
+  t3c_assert_eq(
+    "derived TEXT vs int lit",
+    t3c_query(db, "SELECT t.k FROM t_txt t WHERE 1 = (SELECT d.b FROM (SELECT u.b FROM u_txt u WHERE u.k = t.k) d)"),
+    "1",
+  )
+  t3c_assert_eq(
+    "derived TEXT COLLATE NOCASE",
+    t3c_query(db, "SELECT t.k FROM t_nc t WHERE t.a = (SELECT d.b FROM (SELECT u.b FROM u_nc u WHERE u.k = t.k) d) ORDER BY t.k"),
+    "1\n2",
+  )
+  t3c_assert_eq(
+    "derived untyped",
+    t3c_query(db, "SELECT t.k FROM t_none t WHERE t.a = (SELECT d.b FROM (SELECT u.b FROM u_none u WHERE u.k = t.k) d)"),
+    "",
+  )
+
+  // Shape 3: correlated WITH across all 4 types.
+  t3c_assert_eq(
+    "WITH INT vs text lit",
+    t3c_query(db, "SELECT t.k FROM t_int t WHERE '1' = (SELECT q.b FROM (WITH c AS (SELECT u.b FROM u_int u WHERE u.k = t.k) SELECT c.b FROM c) q)"),
+    "1",
+  )
+  t3c_assert_eq(
+    "WITH TEXT vs int lit",
+    t3c_query(db, "SELECT t.k FROM t_txt t WHERE 1 = (SELECT q.b FROM (WITH c AS (SELECT u.b FROM u_txt u WHERE u.k = t.k) SELECT c.b FROM c) q)"),
+    "1",
+  )
+  t3c_assert_eq(
+    "WITH TEXT COLLATE NOCASE",
+    t3c_query(db, "SELECT t.k FROM t_nc t WHERE t.a = (SELECT q.b FROM (WITH c AS (SELECT u.b FROM u_nc u WHERE u.k = t.k) SELECT c.b FROM c) q) ORDER BY t.k"),
+    "1\n2",
+  )
+  t3c_assert_eq(
+    "WITH untyped",
+    t3c_query(db, "SELECT t.k FROM t_none t WHERE t.a = (SELECT q.b FROM (WITH c AS (SELECT u.b FROM u_none u WHERE u.k = t.k) SELECT c.b FROM c) q)"),
+    "",
+  )
+
+  // Shape 4: direct outer column projection (SELECT t.b) across all 4 types.
+  t3c_assert_eq(
+    "direct outer INT vs text lit",
+    t3c_query(db, "SELECT t.k FROM t_int t WHERE '1' = (SELECT t.b)"),
+    "1",
+  )
+  t3c_assert_eq(
+    "direct outer TEXT vs int lit",
+    t3c_query(db, "SELECT t.k FROM t_txt t WHERE 1 = (SELECT t.b)"),
+    "1",
+  )
+  t3c_assert_eq(
+    "direct outer TEXT COLLATE NOCASE",
+    t3c_query(db, "SELECT t.k FROM t_nc t WHERE t.a = (SELECT t.b) ORDER BY t.k"),
+    "1\n2",
+  )
+  t3c_assert_eq(
+    "direct outer untyped",
+    t3c_query(db, "SELECT t.k FROM t_none t WHERE t.a = (SELECT t.b)"),
+    "",
+  )
+}
+
+// ============================================================================
+// Test 3: Fast-path vs general-branch equivalence across CASE x WHEN y,
+// row-value comparisons (=, !=, IS, IS NOT, <, <=, >, >=), and single-item
+// row-value IN ((...)).
+// Covers all 6 branches of comparison_rule and 4 column types.
+// ============================================================================
+
+test "t3c test 3: comparison_rule 6 branches match across CASE and row values" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE m(" +
+      "  id INTEGER PRIMARY KEY," +
+      "  ci INTEGER, ci2 INTEGER," +
+      "  ct TEXT, ct2 TEXT," +
+      "  cn TEXT COLLATE NOCASE, cn2 TEXT COLLATE NOCASE," +
+      "  cu, cu2" +
+      ");" +
+      "INSERT INTO m VALUES" +
+      "  (1, 10, 10, '10', '10', 'Alpha', 'alpha', 10, '10')," +
+      "  (2, 20, 30, '20', '30', 'Beta',  'gamma', '20', 20);",
+    ),
+  )
+
+  // 1) col vs lit: ci='10' (true on 1), ct=10 (true on 1), cn='alpha' (true on 1), cu='10' (false on 1, true on 2)
+  t3c_assert_eq(
+    "CASE col vs lit",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " CASE ci WHEN '10' THEN 1 ELSE 0 END," +
+      " CASE ct WHEN 10 THEN 1 ELSE 0 END," +
+      " CASE cn WHEN 'alpha' THEN 1 ELSE 0 END," +
+      " CASE cu WHEN '10' THEN 1 ELSE 0 END" +
+      " FROM m ORDER BY id",
+    ),
+    "1|1|1|1|0\n2|0|0|0|0",
+  )
+  t3c_assert_eq(
+    "RowValue = col vs lit",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " ((ci, ct) = ('10', 10))," +
+      " ((cn, cu) = ('alpha', 10))," +
+      " ((ci, ct) IN (('10', 10)))," +
+      " ((ci, ct) < ('20', 99))" +
+      " FROM m ORDER BY id",
+    ),
+    "1|1|1|1|1\n2|0|0|0|1",
+  )
+
+  // 2) lit vs col
+  t3c_assert_eq(
+    "CASE lit vs col",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " CASE '10' WHEN ci THEN 1 ELSE 0 END," +
+      " CASE 10 WHEN ct THEN 1 ELSE 0 END," +
+      " CASE 'alpha' WHEN cn THEN 1 ELSE 0 END," +
+      " CASE '10' WHEN cu THEN 1 ELSE 0 END" +
+      " FROM m ORDER BY id",
+    ),
+    "1|1|1|1|0\n2|0|0|0|0",
+  )
+  t3c_assert_eq(
+    "RowValue lit vs col",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " (('10', 10) = (ci, ct))," +
+      " (('alpha', 10) = (cn, cu))," +
+      " (('10', 10) IN ((ci, ct)))," +
+      " (('10', 10) <= (ci, ct))" +
+      " FROM m ORDER BY id",
+    ),
+    "1|1|1|1|1\n2|0|0|0|1",
+  )
+
+  // 3) col vs col (including INT vs TEXT, NOCASE vs BINARY, untyped vs untyped)
+  t3c_assert_eq(
+    "CASE col vs col",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " CASE ci WHEN ct THEN 1 ELSE 0 END," +
+      " CASE cn WHEN cn2 THEN 1 ELSE 0 END," +
+      " CASE cu WHEN cu2 THEN 1 ELSE 0 END," +
+      " CASE ci WHEN ci2 THEN 1 ELSE 0 END" +
+      " FROM m ORDER BY id",
+    ),
+    "1|1|1|0|1\n2|1|0|0|0",
+  )
+  t3c_assert_eq(
+    "RowValue col vs col",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " ((ci, cn) = (ct, cn2))," +
+      " ((ci, cu) IS (ci2, cu2))," +
+      " ((ci, cn) IN ((ct, cn2)))," +
+      " ((ci, cn) < (ci2, cn2))" +
+      " FROM m ORDER BY id",
+    ),
+    "1|1|0|1|0\n2|0|0|0|1",
+  )
+
+  // 4 & 5) plain no-aff binary vs lit and lit vs plain no-aff binary
+  t3c_assert_eq(
+    "CASE arith vs lit & lit vs arith",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " CASE (ci + 0) WHEN '10' THEN 1 ELSE 0 END," +
+      " CASE (ci + 0) WHEN 10 THEN 1 ELSE 0 END," +
+      " CASE '10' WHEN (ci + 0) THEN 1 ELSE 0 END," +
+      " CASE 10 WHEN (ci + 0) THEN 1 ELSE 0 END" +
+      " FROM m ORDER BY id",
+    ),
+    "1|0|1|0|1\n2|0|0|0|0",
+  )
+  t3c_assert_eq(
+    "RowValue arith vs lit & lit vs arith",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " (((ci + 0), 10) = ('10', (ci + 0)))," +
+      " (((ci + 0), 10) = (10, (ci + 0)))," +
+      " (((ci + 0), 10) IN ((10, (ci + 0))))," +
+      " (((ci + 0), '10') < (10, (ci + 0)))" +
+      " FROM m ORDER BY id",
+    ),
+    "1|0|1|1|0\n2|0|0|0|0",
+  )
+
+  // 6) general branch (subquery / CAST / function)
+  t3c_assert_eq(
+    "CASE & RowValue general branch",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " CASE CAST(ci AS TEXT) WHEN '10' THEN 1 ELSE 0 END," +
+      " ((CAST(ci AS TEXT), upper(cn)) = ('10', 'ALPHA'))," +
+      " ((CAST(ci AS TEXT), upper(cn)) IN (('10', 'ALPHA')))" +
+      " FROM m ORDER BY id",
+    ),
+    "1|1|1|1\n2|0|0|0",
+  )
+}
+
+// ============================================================================
+// Test 4: Explicit COLLATE, conflicting COLLATE, CAST, and NULL + conflicting
+// COLLATE error-timing guard.
+// ============================================================================
+
+test "t3c test 4: explicit COLLATE, conflicting COLLATE, CAST, and NULL error-timing guard" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE c(id INT, a TEXT, b TEXT, n TEXT);" +
+      "INSERT INTO c VALUES (1, 'Abc', 'abc', NULL), (2, 'abc ', 'abc', 'abc');",
+    ),
+  )
+
+  // One side explicit COLLATE, both sides different explicit COLLATE (LHS wins), CAST.
+  t3c_assert_eq(
+    "explicit & conflicting COLLATE in CASE and RowValue",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " CASE a COLLATE NOCASE WHEN b COLLATE BINARY THEN 1 ELSE 0 END," +
+      " CASE a COLLATE BINARY WHEN b COLLATE NOCASE THEN 1 ELSE 0 END," +
+      " CASE a COLLATE RTRIM WHEN b COLLATE BINARY THEN 1 ELSE 0 END," +
+      " ((a COLLATE NOCASE, a COLLATE RTRIM) = (b COLLATE BINARY, b COLLATE BINARY))," +
+      " ((a COLLATE BINARY, a COLLATE NOCASE) = (b COLLATE NOCASE, b COLLATE BINARY))," +
+      " ((a COLLATE NOCASE, CAST(id AS TEXT)) IN ((b COLLATE BINARY, '1')))" +
+      " FROM c ORDER BY id",
+    ),
+    "1|1|0|0|0|0|1\n2|0|0|1|0|0|0",
+  )
+
+  // NULL on one side + different explicit COLLATE on both sides: must not error and must preserve NULL/match semantics.
+  t3c_assert_eq(
+    "NULL + conflicting COLLATE error-timing guard",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " CASE n COLLATE NOCASE WHEN b COLLATE BINARY THEN 1 ELSE 0 END," +
+      " CASE a COLLATE NOCASE WHEN n COLLATE BINARY THEN 1 ELSE 0 END," +
+      " ((n COLLATE NOCASE, a COLLATE NOCASE) = (b COLLATE BINARY, b COLLATE BINARY))," +
+      " ((n COLLATE NOCASE, a COLLATE NOCASE) IS (b COLLATE BINARY, b COLLATE BINARY))," +
+      " ((n COLLATE NOCASE, a COLLATE NOCASE) < (b COLLATE BINARY, b COLLATE BINARY))," +
+      " ((n COLLATE NOCASE, a COLLATE NOCASE) IN ((b COLLATE BINARY, b COLLATE BINARY)))" +
+      " FROM c ORDER BY id",
+    ),
+    "1|0|0|NULL|0|NULL|NULL\n2|1|0|0|0|0|0",
+  )
+}
+
+// ============================================================================
+// Test 5: select_bound_* zero-rebind guard on head and downstream shapes.
+// ============================================================================
+
+test "t3c test 5: select_bound_having/proj/order_by zero rebinds on head and downstream shapes" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE s(id INTEGER PRIMARY KEY, grp INT, v INT, label TEXT);" +
+      "INSERT INTO s VALUES (1, 1, 10, 'a'), (2, 1, 20, 'b'), (3, 2, 5, 'c'), (4, 2, 30, 'd');",
+    ),
+  )
+  let sqls : Array[(String, String, String)] = [
+    (
+      "GROUP BY + HAVING + ORDER BY",
+      "SELECT grp, sum(v) AS tot FROM s GROUP BY grp HAVING sum(v) >= 25 ORDER BY tot DESC, grp ASC",
+      "2|35\n1|30",
+    ),
+    (
+      "filtered projection + ORDER BY",
+      "SELECT id, label FROM s WHERE v >= 10 ORDER BY v DESC, id ASC",
+      "4|d\n2|b\n1|a",
+    ),
+  ]
+  for tc in sqls {
+    let (label, sql, want) = tc
+    let stmt = t3c_parse_select(sql)
+    let probe = sqlite_sql::PlanProbe::new()
+    let hooks = t3c_hooks(db, probe)
+    let plan = match sqlite_sql::prepare_select_plan(db.catalog, stmt, hooks) {
+      Ok(p) => p
+      Err(e) => panic(label + ": prepare failed: " + e.to_string())
+    }
+    let b0 = probe.plan_builds
+    let bf0 = probe.bind_from_calls
+    let v0 = probe.validate_calls
+    let f0 = probe.first_col_rebinds
+    let res = match sqlite_sql::execute_select_with_plan(db.catalog, stmt, t3c_params([]), hooks, plan) {
+      Ok(r) => r
+      Err(e) => panic(label + ": exec failed: " + e.to_string())
+    }
+    t3c_assert_eq(label, t3c_rows_str(res.rows), want)
+    guard probe.plan_builds == b0 && probe.bind_from_calls == bf0 && probe.validate_calls == v0 && probe.first_col_rebinds == f0 else {
+      panic(label + ": unexpected plan redo during execution")
+    }
+  }
+}
+
+// ============================================================================
+// Test 6: Compound subqueries preserve baseline compatibility (zero regression
+// on K1/K2/K4/K5/K8/K10b/K10e/A5/B1/B3/B5/B7/H17), while non-compound subqueries
+// propagate outer column metadata through derived tables / CTEs (C3/C4/D2/D3/H32).
+// ============================================================================
+
+test "t3c test 6: compound baseline compatibility and non-compound outer meta propagation" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE o(id INTEGER PRIMARY KEY, k INT, ci INTEGER, ct TEXT, cn TEXT COLLATE NOCASE, cx);" +
+      "CREATE TABLE u(id INTEGER PRIMARY KEY, k INT, ci INTEGER, ct TEXT, cn TEXT COLLATE NOCASE, cx);" +
+      "INSERT INTO o VALUES" +
+      "  (1, 1, 1, '1', 'abc', 1)," +
+      "  (2, 2, 2, '2', 'DEF', 2)," +
+      "  (3, 3, 3, 'abc', 'ABC', 'abc')," +
+      "  (8, 8, 1, '01', 'xyz', '01');" +
+      "INSERT INTO u VALUES" +
+      "  (1, 1, 1, '1', 'abc', 1)," +
+      "  (2, 2, 2, '2', 'DEF', 2)," +
+      "  (3, 3, 3, 'abc', 'ABC', 'abc')," +
+      "  (8, 8, 1, '01', 'xyz', '01');",
+    ),
+  )
+
+  // K1/K2/K4/K5: scalar compound with row from left arm matches baseline & C 3.55.0.
+  t3c_assert_eq(
+    "K1 scalar compound INTEGER row | empty TEXT arm, int lit",
+    t3c_query(db, "SELECT 1 = (SELECT u.ci FROM u WHERE u.k = 1 UNION ALL SELECT u.ct FROM u WHERE 0)"),
+    "1",
+  )
+  t3c_assert_eq(
+    "K2 scalar compound INTEGER row | empty TEXT arm, text lit",
+    t3c_query(db, "SELECT '1' = (SELECT u.ci FROM u WHERE u.k = 1 UNION ALL SELECT u.ct FROM u WHERE 0)"),
+    "1",
+  )
+  t3c_assert_eq(
+    "K4 scalar compound TEXT row | empty INTEGER arm, text lit",
+    t3c_query(db, "SELECT '1' = (SELECT u.ct FROM u WHERE u.k = 1 UNION ALL SELECT u.ci FROM u WHERE 0)"),
+    "1",
+  )
+  t3c_assert_eq(
+    "K5 scalar compound TEXT row | empty INTEGER arm, int lit",
+    t3c_query(db, "SELECT 1 = (SELECT u.ct FROM u WHERE u.k = 1 UNION ALL SELECT u.ci FROM u WHERE 0)"),
+    "1",
+  )
+
+  // K8: DELETE with correlated scalar compound deletes rows 1 and 8 (matches baseline & C 3.55.0).
+  must_db(
+    db.exec_all(
+      "BEGIN;" +
+      "DELETE FROM o WHERE 1 = (SELECT u.ci FROM u WHERE u.k = o.k UNION ALL SELECT u.ct FROM u WHERE 0);",
+    ),
+  )
+  t3c_assert_eq("K8 DELETE scalar compound deletes rows 1 and 8", t3c_query(db, "SELECT id FROM o ORDER BY id"), "2\n3")
+  must_db(db.exec("ROLLBACK"))
+
+  // K10b/K10e: derived/CTE compound with NULL arm preserves column affinity (matches baseline & C 3.55.0).
+  t3c_assert_eq(
+    "K10b derived INTEGER col | NULL",
+    t3c_query(db, "SELECT '01' = (SELECT v FROM (SELECT u.ci AS v FROM u WHERE u.k = 1 UNION ALL SELECT NULL WHERE 0))"),
+    "1",
+  )
+  t3c_assert_eq(
+    "K10e CTE TEXT col | NULL",
+    t3c_query(db, "SELECT 1 = (WITH c AS (SELECT u.ct AS v FROM u WHERE u.k = 1 UNION ALL SELECT NULL WHERE 0) SELECT v FROM c)"),
+    "1",
+  )
+
+  // A5/B1/B3/B5/B7/H17: correlated compound & recursive CTE zero-regression guards (match baseline & C 3.55.0).
+  t3c_assert_eq(
+    "A5 scalar compound outer INT | lit",
+    t3c_query(db, "SELECT o.id FROM o WHERE '01' = (SELECT o.ci UNION ALL SELECT 1 WHERE 0) ORDER BY o.id"),
+    "",
+  )
+  t3c_assert_eq(
+    "B1 derived compound INTEGER | TEXT (corr)",
+    t3c_query(db, "SELECT o.id FROM o WHERE '01' = (SELECT v FROM (SELECT u.ci AS v FROM u WHERE u.k = o.k UNION ALL SELECT u.ct FROM u WHERE 0)) ORDER BY o.id"),
+    "",
+  )
+  t3c_assert_eq(
+    "B3 derived compound TEXT | INTEGER (corr)",
+    t3c_query(db, "SELECT o.id FROM o WHERE 1 = (SELECT v FROM (SELECT u.ct AS v FROM u WHERE 0 UNION ALL SELECT u.ci FROM u WHERE u.k = o.k)) ORDER BY o.id"),
+    "1\n8",
+  )
+  t3c_assert_eq(
+    "B5 CTE compound INTEGER | TEXT (corr)",
+    t3c_query(db, "SELECT o.id FROM o WHERE '01' = (WITH c AS (SELECT u.ci AS v FROM u WHERE u.k = o.k UNION ALL SELECT u.ct FROM u WHERE 0) SELECT v FROM c) ORDER BY o.id"),
+    "",
+  )
+  must_db(
+    db.exec_all(
+      "BEGIN;" +
+      "DELETE FROM o WHERE '01' = (SELECT v FROM (SELECT u.ci AS v FROM u WHERE u.k = o.k UNION ALL SELECT u.ct FROM u WHERE 0));",
+    ),
+  )
+  t3c_assert_eq("B7 DELETE derived compound preserves all rows", t3c_query(db, "SELECT id FROM o ORDER BY id"), "1\n2\n3\n8")
+  must_db(db.exec("ROLLBACK"))
+  t3c_assert_eq(
+    "H17 recursive CTE with text recursive arm (corr)",
+    t3c_query(db, "SELECT o.id FROM o WHERE '01' = (WITH RECURSIVE c AS (SELECT u.ci AS v FROM u WHERE u.k = o.k UNION ALL SELECT v || 'x' FROM c WHERE 0) SELECT v FROM c LIMIT 1) ORDER BY o.id"),
+    "",
+  )
+
+  // C3 / C4: SELECT * FROM (VALUES(untyped_col)) keeps AffBlob (matches C 3.55.0).
+  t3c_assert_eq(
+    "C3 VALUES star untyped vs TEXT COLLATE NOCASE",
+    t3c_query(db, "SELECT o.id FROM o WHERE (SELECT * FROM (VALUES(o.cx))) = (SELECT o.ct COLLATE NOCASE) ORDER BY o.id"),
+    "3\n8",
+  )
+  t3c_assert_eq(
+    "C4 VALUES star untyped vs TEXT col",
+    t3c_query(db, "SELECT o.id FROM o WHERE (SELECT * FROM (VALUES(o.cx))) = o.ct ORDER BY o.id"),
+    "3\n8",
+  )
+
+  // D2 / D3 / H32: outer INTEGER column projected through derived table / CTE preserves affinity.
+  t3c_assert_eq(
+    "D2 outer INT via derived table",
+    t3c_query(db, "SELECT o.id FROM o WHERE '01' = (SELECT v FROM (SELECT o.ci AS v)) ORDER BY o.id"),
+    "1\n8",
+  )
+  t3c_assert_eq(
+    "D3 outer INT via CTE",
+    t3c_query(db, "SELECT o.id FROM o WHERE '01' = (WITH c AS (SELECT o.ci AS v) SELECT v FROM c) ORDER BY o.id"),
+    "1\n8",
+  )
+  t3c_assert_eq(
+    "H32 outer INT via two derived levels and CTE",
+    t3c_query(db, "SELECT o.id FROM o WHERE '01' = (WITH c AS (SELECT w.v FROM (SELECT o.ci AS v) w) SELECT x.v FROM (SELECT v FROM c) x) ORDER BY o.id"),
+    "1\n8",
+  )
+}
+
+// ============================================================================
+// Test 7 (P2-a): Row-value IS / IS NOT mutation-killing tests (S1-S4):
+// asymmetric affinities, explicit COLLATE NOCASE, and LHS/RHS collation order.
+// ============================================================================
+
+test "t3c test 7: row-value IS / IS NOT covers asymmetric affinity and collation precedence" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE rv(id INTEGER PRIMARY KEY, ci INTEGER, ct TEXT, cn TEXT COLLATE NOCASE, a TEXT, b TEXT);" +
+      "INSERT INTO rv VALUES (1, 1, '1', 'Abc', 'Abc', 'abc'), (2, 1, 'abc', 'Abc', 'abc', 'abc');",
+    ),
+  )
+
+  // Kills S1 (swapped affinity), S3 (reversed operand order), S4 (no affinity):
+  // ci=1 (INT) vs '01' (NONE) -> '01' coerced to 1 -> match;
+  // ct='1' (TEXT) vs 1 (NONE) -> 1 coerced to '1' -> match.
+  // Swapping affinities applies NONE to '01' and INT to 1, failing '01' == 1.
+  t3c_assert_eq(
+    "IS asymmetric affinity",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " ((ci, ct) IS ('01', 1))," +
+      " ((ci, ct) IS NOT ('01', 1))," +
+      " (('01', 1) IS (ci, ct))" +
+      " FROM rv ORDER BY id",
+    ),
+    "1|1|0|1\n2|0|1|0",
+  )
+
+  // Kills S2 (collation forced to BINARY) and S3 (operand order / collation precedence):
+  t3c_assert_eq(
+    "IS collation and precedence",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " ((ct COLLATE NOCASE, 1) IS ('ABC', 1))," +
+      " ((cn, 1) IS (ct, 1))," +
+      " ((ct, 1) IS (cn, 1))," +
+      " ((a COLLATE NOCASE, 1) IS (b COLLATE BINARY, 1))," +
+      " ((a COLLATE BINARY, 1) IS (b COLLATE NOCASE, 1))" +
+      " FROM rv ORDER BY id",
+    ),
+    "1|0|0|0|1|0\n2|1|1|0|1|1",
+  )
+}
+
+// ============================================================================
+// Test 8 (P2-b): Mutation-killing tests for L4, N9, W2, W5, W7 in
+// prepare_comparison_left, comparison_rule_with_left, and comparison_rule.
+// ============================================================================
+
+test "t3c test 8: CASE general base/WHEN and arithmetic-left comparison kill L4/N9/W2/W5/W7" {
+  let db = must_db(Db::open_in_memory())
+  must_db(
+    db.exec_all(
+      "CREATE TABLE m(id INTEGER PRIMARY KEY, ci INTEGER, ct TEXT, cn TEXT COLLATE NOCASE);" +
+      "INSERT INTO m VALUES (1, 1, '1', 'abc'), (2, 2, 'ABC', 'abc');",
+    ),
+  )
+
+  // L4: prepare_comparison_left general base affinity (CAST / scalar subquery) vs literal WHEN.
+  t3c_assert_eq(
+    "L4 general CASE base affinity",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " CASE CAST(ci AS TEXT) WHEN 1 THEN 1 ELSE 0 END," +
+      " CASE (SELECT m2.ci FROM m m2 WHERE m2.id = m.id) WHEN '01' THEN 1 ELSE 0 END" +
+      " FROM m ORDER BY id",
+    ),
+    "1|1|1\n2|0|0",
+  )
+
+  // N9: comparison_rule arithmetic left vs non-literal right operand (column / CAST).
+  t3c_assert_eq(
+    "N9 arithmetic left vs non-literal right",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " (ci + 0 = ct)," +
+      " (ci + 0 = CAST('1' AS TEXT))" +
+      " FROM m ORDER BY id",
+    ),
+    "1|1|1\n2|0|0",
+  )
+
+  // W2: comparison_rule_with_left column WHEN must preserve left collation over right column collation.
+  t3c_assert_eq(
+    "W2 CASE column WHEN left collation wins",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " CASE cn WHEN ct THEN 1 ELSE 0 END," +
+      " CASE ct WHEN cn THEN 1 ELSE 0 END," +
+      " CASE +cn WHEN ct THEN 1 ELSE 0 END" +
+      " FROM m ORDER BY id",
+    ),
+    "1|0|0|0\n2|1|0|1",
+  )
+
+  // W5: comparison_rule_with_left general WHEN with explicit COLLATE overrides implicit left collation.
+  t3c_assert_eq(
+    "W5 CASE implicit left vs explicit COLLATE general WHEN",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " CASE ct WHEN ('abc' COLLATE NOCASE) THEN 1 ELSE 0 END," +
+      " CASE ct WHEN (lower(ct) COLLATE NOCASE) THEN 1 ELSE 0 END" +
+      " FROM m ORDER BY id",
+    ),
+    "1|0|1\n2|1|1",
+  )
+
+  // W7: comparison_rule_with_left general WHEN applies right expression affinity.
+  t3c_assert_eq(
+    "W7 CASE general WHEN right affinity",
+    t3c_query(
+      db,
+      "SELECT id," +
+      " CASE 1 WHEN CAST('1' AS TEXT) THEN 1 ELSE 0 END," +
+      " CASE '01' WHEN (SELECT m2.ci FROM m m2 WHERE m2.id = m.id) THEN 1 ELSE 0 END," +
+      " CASE (ci + 0) WHEN CAST('1' AS TEXT) THEN 1 ELSE 0 END" +
+      " FROM m ORDER BY id",
+    ),
+    "1|1|1|1\n2|1|0|0",
+  )
+}
