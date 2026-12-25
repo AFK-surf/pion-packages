@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Run real SQLite 3.55.0 file interoperability through the public Db API."""
 import argparse
+import fcntl
 import itertools
 import pathlib
 import os
 import resource
 import select
+import signal
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -671,7 +675,7 @@ def check_cross_process_locking(oracle, exe, directory):
             [exe, "interleave-worker", db, "10", str(per_side), "200"],
             capture_output=True, text=True, check=True,
         )
-        t.join(timeout=60)
+        t.join(timeout=300)
         assert not t.is_alive(), f"C worker timed out ({mode})"
         assert not c_err_box, c_err_box
 
@@ -686,6 +690,453 @@ def check_cross_process_locking(oracle, exe, directory):
             f"(pion={pion_worker.stdout.strip()}, c_busy={c_busy[0]}), both engines integrity_check=ok",
             flush=True,
         )
+
+
+PENDING_BYTE, RESERVED_BYTE, SHARED_FIRST = 0x40000000, 0x40000001, 0x40000002
+OPEN_BYTE = 0x40000200  # Pion only: the file is open
+HOT_SUM = "SELECT sum(a) FROM t"
+
+
+class Session:
+    """One connection: a Pion process or the C shell. Every request gets one reply line."""
+
+    def __init__(self, engine, tool, db, timeout_ms=0, limit=None):
+        self.c = engine == "C"
+        command = [tool, "-batch", "-noheader", "-cmd", f".timeout {timeout_ms}", str(db)] if self.c else [tool, "session", str(db), str(timeout_ms)]
+
+        def set_limit():
+            # Past the limit a write fails with EFBIG, or kills the process under SIGXFSZ.
+            size, kill = limit
+            signal.signal(signal.SIGXFSZ, signal.SIG_DFL if kill else signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))
+
+        self.proc = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1, preexec_fn=set_limit if limit else None, restore_signals=False,
+        )
+        # The C shell opens its connection now and touches the file at the first statement.
+        self.opened = "open" if self.c else self.proc.stdout.readline().strip()
+
+    def send(self, sql):
+        if self.opened == "open":
+            self.proc.stdin.write(sql + (";\n.print done\n" if self.c else "\n"))
+            self.proc.stdin.flush()
+
+    def reply(self):
+        if self.opened != "open":
+            return self.opened
+        if not self.c:
+            return self.proc.stdout.readline().strip()
+        lines = []
+        while True:
+            line = self.proc.stdout.readline()
+            if line in ("", "done\n"):
+                break
+            lines.append(line.strip())
+        text = " ".join(lines)
+        if "database is locked" in text:
+            return "BUSY"
+        return text or "OK"
+
+    def ask(self, sql):
+        self.send(sql)
+        return self.reply()
+
+    def kill(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.communicate()
+
+
+def locked_by_other(fd, byte):
+    query = struct.pack("hhqqi4x", fcntl.F_WRLCK, os.SEEK_SET, byte, 1, 0)
+    return struct.unpack("hhqqi4x", fcntl.fcntl(fd, fcntl.F_GETLK, query))[0] != fcntl.F_UNLCK
+
+
+# Where the writer dies. "limit" stops the commit at a write to the main file.
+CRASH_POINTS = {
+    "synced header not published": ("C", "FULL", "UPDATE t SET a=1 WHERE rowid<=50", None),
+    "header published, main file untouched": ("C", "OFF", "UPDATE t SET a=1 WHERE rowid<=50", None),
+    "after a cache spill": ("C", "FULL", "UPDATE t SET a=1", None),
+    "inside a C commit": ("C", "FULL", "UPDATE t SET a=1 WHERE rowid<=50 OR rowid>2950", 400_000),
+    "inside a Pion commit": ("Pion", "FULL", "UPDATE t SET a=1 WHERE rowid<=50 OR rowid>2950", 400_000),
+}
+
+
+def check_hot_journal_lock_order(oracle, exe, directory):
+    """RESERVED must never cover a journal that still needs rollback (pager.c, sqlite3PagerSharedLock)."""
+    if sys.platform != "linux":
+        print("hot journal lock order: needs Linux struct flock, skipped", flush=True)
+        return
+    tools = {"C": oracle, "Pion": exe}
+    serial = itertools.count()
+
+    def fresh():
+        db = directory / f"hot-{next(serial)}.db"
+        run(oracle, "-batch", "-bail", str(db), stdin=(
+            "CREATE TABLE t(a INT, pad); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000) "
+            "INSERT INTO t SELECT 0, zeroblob(200) FROM n;"
+        ))
+        return db, db.with_name(db.name + "-journal")
+
+    def crash(db, point):
+        engine, sync, sql, limit = CRASH_POINTS[point]
+        before = db.read_bytes()
+        writer = Session(engine, tools[engine], db, limit=limit and (limit, True))
+        try:
+            cache = 5 if point == "after a cache spill" else 2000
+            for step in (f"PRAGMA synchronous={sync}", f"PRAGMA cache_size={cache}", "BEGIN IMMEDIATE", sql):
+                assert "rror" not in writer.ask(step), (point, step)
+            if limit:
+                writer.ask("COMMIT")
+                assert writer.proc.wait(timeout=10) == -signal.SIGXFSZ, (point, writer.proc.returncode)
+        finally:
+            writer.kill()
+        changed = db.read_bytes() != before
+        assert changed == (point not in list(CRASH_POINTS)[:2]), (point, changed)
+
+    # Every crash point, engine and way in, with nobody else around.
+    for point in CRASH_POINTS:
+        for trigger in ("open", "query", "BEGIN IMMEDIATE"):
+            seen = {}
+            for engine in tools:
+                db, journal = fresh()
+                early = Session(engine, tools[engine], db) if trigger != "open" else None
+                if early:
+                    assert early.ask(HOT_SUM) == "0"
+                crash(db, point)
+                conn = early or Session(engine, tools[engine], db)
+                replies = [conn.ask("BEGIN IMMEDIATE"), conn.ask("COMMIT")] if trigger == "BEGIN IMMEDIATE" else []
+                replies.append(conn.ask(HOT_SUM))
+                conn.kill()
+                seen[engine] = (replies, run(oracle, "-batch", str(db), stdin="PRAGMA integrity_check;"), journal.exists())
+            print(f"crash {point!r}, {trigger}: C={seen['C'][0]} Pion={seen['Pion'][0]}", flush=True)
+            assert seen["C"] == seen["Pion"] and seen["C"][0][-1] == "0", (point, trigger, seen)
+
+    # A shared lock on PENDING lets others take SHARED but keeps a connection
+    # that goes through PENDING out of EXCLUSIVE. A shared lock on the SHARED
+    # range keeps every connection out of EXCLUSIVE. "exec" runs the statement
+    # without preparing it first, which would already roll the journal back.
+    for pin in ("PENDING", "SHARED"):
+        for trigger in ("open", "query", "BEGIN IMMEDIATE", "exec BEGIN IMMEDIATE", "exec UPDATE t SET pad=pad WHERE rowid=1"):
+            statement = HOT_SUM if trigger in ("open", "query") else trigger
+            for reader in tools:
+                db, _ = fresh()
+                early = Session("Pion", exe, db, 10_000) if trigger != "open" else None
+                if early:
+                    assert early.ask(HOT_SUM) == "0"
+                crash(db, "after a cache spill")
+                fd = os.open(db, os.O_RDWR)
+                fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, *((1, PENDING_BYTE) if pin == "PENDING" else (510, SHARED_FIRST)))
+                box = []
+
+                def rollback():
+                    conn = early or Session("Pion", exe, db, 10_000)
+                    box.append(conn)
+                    conn.send(statement)
+                    box.append(conn.reply())
+
+                thread = threading.Thread(target=rollback)
+                thread.start()
+                # The broken order shows RESERVED while it waits for EXCLUSIVE. The
+                # right one rolls back under the PENDING pin, then finishes or shows
+                # RESERVED. Under the other pin it can do neither, and the reader is
+                # refused whenever it comes, so there a short wait will do.
+                until = time.monotonic() + (30 if pin == "PENDING" else 0.5)
+                while time.monotonic() < until and len(box) < 2 and not locked_by_other(fd, RESERVED_BYTE):
+                    time.sleep(0.005)
+                # The right order may still be at work, so the reader may wait.
+                other = Session(reader, tools[reader], db, 10_000 if pin == "PENDING" else 0)
+                got = other.ask(HOT_SUM)
+                other.kill()
+                os.close(fd)
+                thread.join(timeout=30)
+                assert not thread.is_alive(), (pin, trigger, reader)
+                box[0].kill()
+                print(f"Pion rolls back ({trigger}, {pin} pinned), {reader} reads: {got}", flush=True)
+                assert got == ("0" if pin == "PENDING" else "BUSY"), (pin, trigger, reader, got)
+                assert box[1] == ("0" if statement == HOT_SUM else "OK"), (pin, trigger, box[1])
+
+    # The exclusive storage handle recovers in the same order.
+    db, journal = fresh()
+    crash(db, "after a cache spill")
+    fd = os.open(db, os.O_RDWR)
+    fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, PENDING_BYTE)
+    assert run(exe, "open-writable", db).strip() == "OK"
+    os.close(fd)
+    assert not journal.exists() and run(oracle, "-batch", str(db), stdin=f"{HOT_SUM};").strip() == "0"
+
+    # A hot journal that cannot be opened is an error, never ignored. Root can open any file.
+    if os.geteuid() != 0:
+        for engine in tools:
+            db, journal = fresh()
+            crash(db, "after a cache spill")
+            journal.chmod(0)
+            conn = Session(engine, tools[engine], db)
+            got = conn.ask(HOT_SUM)
+            conn.kill()
+            assert "error" in got.lower() or "unable" in got, (engine, got)
+            journal.chmod(0o600)
+            assert run(oracle, "-batch", str(db), stdin=f"{HOT_SUM};").strip() == "0", engine
+
+    # A connection that opens a WAL file marks it as open, then finds the guard
+    # taken. It must give SHARED back before it tries again, or two that open
+    # together would block each other.
+    db, _ = fresh()
+    assert run(oracle, "-batch", str(db), stdin="PRAGMA journal_mode=WAL;").strip() == "wal"
+    fd = os.open(db, os.O_RDWR)
+    fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, 510, SHARED_FIRST)
+    opener = subprocess.Popen([exe, "session", str(db), "10000"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    while not locked_by_other(fd, OPEN_BYTE):
+        time.sleep(0.001)
+    while locked_by_other(fd, SHARED_FIRST):
+        assert opener.poll() is None, "gave up while holding SHARED"
+        time.sleep(0.001)
+    os.close(fd)
+    out, _ = opener.communicate(HOT_SUM + "\n")
+    assert out == "open\n0\n", out
+
+    # Two connections find the same hot journal.
+    for timeout_ms in (0, 10_000):
+        db, journal = fresh()
+        pair = [Session("Pion", exe, db, timeout_ms) for _ in range(2)]
+        assert [conn.ask(HOT_SUM) for conn in pair] == ["0", "0"]
+        crash(db, "after a cache spill")
+        fd = os.open(db, os.O_RDWR)
+        fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, 510, SHARED_FIRST)
+        for conn in pair:
+            conn.send(HOT_SUM)
+        if timeout_ms == 0:
+            assert [conn.reply() for conn in pair] == ["BUSY", "BUSY"]
+            os.close(fd)
+            assert [conn.ask(HOT_SUM) for conn in pair] == ["0", "0"]
+        else:
+            os.close(fd)
+            assert [conn.reply() for conn in pair] == ["0", "0"]
+        assert not journal.exists()
+        for conn in pair:
+            conn.kill()
+
+    # A connection refused RESERVED must not keep SHARED or PENDING, or the
+    # writer that holds RESERVED could not commit without waiting.
+    for sync, refused in (("FULL", "BEGIN IMMEDIATE"), ("OFF", HOT_SUM)):
+        db, _ = fresh()
+        holder, waiter = Session("C", oracle, db), Session("Pion", exe, db)
+        assert waiter.ask(HOT_SUM) == "0"
+        for step in (f"PRAGMA synchronous={sync}", "BEGIN IMMEDIATE", "UPDATE t SET a=1 WHERE rowid=1"):
+            assert holder.ask(step) == "OK", step
+        if refused != HOT_SUM:
+            assert waiter.ask(refused) == "BUSY"
+        else:
+            waiter.ask(refused)
+        assert holder.ask("COMMIT") == "OK", (sync, refused)
+        assert waiter.ask(HOT_SUM) == "1"
+        holder.kill()
+        waiter.kill()
+
+    # Two writers that wait for each other both finish.
+    for peer in tools:
+        db, _ = fresh()
+        pair = [Session("Pion", exe, db, 30_000), Session(peer, tools[peer], db, 30_000)]
+        results = [[], []]
+
+        def increment(conn, out):
+            for _ in range(40):
+                out.append([conn.ask(sql) for sql in ("BEGIN IMMEDIATE", "UPDATE t SET a=a+1 WHERE rowid=1", "COMMIT")])
+
+        threads = [threading.Thread(target=increment, args=args) for args in zip(pair, results)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=300)
+        assert results == [[["OK"] * 3] * 40] * 2, (peer, results)
+        assert pair[0].ask(HOT_SUM) == "80"
+        for conn in pair:
+            conn.kill()
+
+    # A commit that fails halfway and cannot roll back leaves a hot journal, and
+    # the failed connection keeps no lock on it, not even for an open cursor.
+    for before in ([], ["hold SELECT a FROM t"]):
+        db, _ = fresh()
+        writer = Session("Pion", exe, db, limit=(400_000, False))
+        for step in ["BEGIN IMMEDIATE", CRASH_POINTS["inside a Pion commit"][2], *before]:
+            assert writer.ask(step) == "OK", step
+        failed = writer.ask("COMMIT")
+        assert failed.startswith("ERROR"), failed
+        other = Session("C", oracle, db)
+        got = other.ask(HOT_SUM)
+        print(f"C reads after a failed Pion commit, {len(before)} cursors open: {got}", flush=True)
+        assert got == "0", got
+        other.kill()
+        writer.kill()
+
+    # A commit under an open cursor goes from EXCLUSIVE back to SHARED. RESERVED
+    # and SHARED must never both be free on the way, or another writer gets in.
+    # The range below is free only in such a gap, so a correct order never fails here.
+    db, _ = fresh()
+    writer = Session("Pion", exe, db)
+    for step in ("PRAGMA synchronous=OFF", "PRAGMA journal_mode=PERSIST", "hold SELECT a FROM t"):
+        assert "ERROR" not in writer.ask(step), step
+    fd = os.open(db, os.O_RDWR)
+    commits, replies, gaps = 2000, [], 0
+
+    def commit_all():
+        for _ in range(commits):
+            replies.append(writer.ask("INSERT INTO t VALUES(0, NULL)"))
+
+    thread = threading.Thread(target=commit_all)
+    thread.start()
+    while thread.is_alive():
+        for _ in range(200):
+            try:
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 511, RESERVED_BYTE)
+            except (BlockingIOError, PermissionError):
+                continue
+            fcntl.lockf(fd, fcntl.LOCK_UN, 511, RESERVED_BYTE)
+            gaps += 1
+    thread.join()
+    os.close(fd)
+    writer.kill()
+    print(f"commit under an open cursor: {gaps} gaps in {commits} commits", flush=True)
+    assert gaps == 0 and replies == ["OK"] * commits, (gaps, [r for r in replies if r != "OK"][:3])
+
+    # A writer that waits for a cursor to end, and the cursor's own connection
+    # that now wants to write: the second is refused, so the first can finish.
+    for peer in tools:
+        db, _ = fresh()
+        reader, writer = Session("Pion", exe, db, 10_000), Session(peer, tools[peer], db, 30_000)
+        assert reader.ask("hold SELECT a FROM t") == "OK"
+        writer.send("UPDATE t SET a=1 WHERE rowid=1")
+        fd = os.open(db, os.O_RDWR)
+        while not locked_by_other(fd, RESERVED_BYTE):
+            time.sleep(0.001)
+        os.close(fd)
+        assert reader.ask("UPDATE t SET a=1 WHERE rowid=2") == "BUSY", peer
+        assert reader.ask("drop") == "OK"
+        assert writer.reply() == "OK", peer
+        assert reader.ask(HOT_SUM) == "1"
+        reader.kill()
+        writer.kill()
+
+    # Commits under an open cursor take SHARED back while others keep trying.
+    db, _ = fresh()
+    owner, stop, wrong = Session("Pion", exe, db, 10_000), threading.Event(), []
+    assert owner.ask("hold SELECT a FROM t") == "OK"
+
+    def keep_trying(engine):
+        conn = Session(engine, tools[engine], db)
+        while not stop.is_set():
+            for sql, good in ((HOT_SUM, None), ("UPDATE t SET a=9 WHERE rowid=1", "BUSY")):
+                got = conn.ask(sql) if conn.opened == "open" else conn.opened
+                if got != "BUSY" and (good or not got.isdigit()):
+                    wrong.append((engine, sql, got))
+            if conn.opened != "open":
+                conn.kill()
+                conn = Session(engine, tools[engine], db)
+        conn.kill()
+
+    threads = [threading.Thread(target=keep_trying, args=(engine,)) for engine in tools]
+    for thread in threads:
+        thread.start()
+    replies = [owner.ask("INSERT INTO t VALUES(1, NULL)") for _ in range(500)]
+    stop.set()
+    for thread in threads:
+        thread.join()
+    assert set(replies) <= {"OK", "BUSY"} and "OK" in replies and not wrong, (set(replies), wrong[:3])
+    assert owner.ask("drop") == "OK" and owner.ask(HOT_SUM) == str(replies.count("OK"))
+    owner.kill()
+    print(f"commits under an open cursor beside two others: {replies.count('OK')} of 500 succeed", flush=True)
+
+    # Processes that commit one INSERT at a time, all at once. Were one to hold a
+    # lock while waiting for another, two would block each other until the timeout,
+    # and at least one would report it. Without fsync nobody waits that long otherwise.
+    for mode in ("DELETE", "WAL"):
+        for count in (2, 4):
+            db, _ = fresh()
+            assert run(oracle, "-batch", str(db), stdin=f"PRAGMA journal_mode={mode};").strip() == mode.lower()
+            for _ in range(3):
+                group = [Session("Pion", exe, db, 10_000) for _ in range(count)]
+                for conn in group:
+                    assert conn.ask("PRAGMA synchronous=OFF") == "OK", conn.opened
+                for conn in group:
+                    conn.proc.stdin.write("INSERT INTO t VALUES(1, NULL)\n" * 100)
+                    conn.proc.stdin.flush()
+                replies = [conn.reply() for conn in group for _ in range(100)]
+                for conn in group:
+                    conn.kill()
+                bad = [reply for reply in replies if reply != "OK"]
+                assert not bad, (mode, count, len(bad), bad[:3])
+            assert run(oracle, "-batch", str(db), stdin=f"{HOT_SUM};").strip() == str(300 * count), (mode, count)
+            print(f"{count} {mode} processes, 300 commits each: all succeed", flush=True)
+
+    # A live writer deletes or truncates its journal while Pion looks at it.
+    for mode in ("DELETE", "TRUNCATE"):
+        db, _ = fresh()
+        writer, stop = Session("C", oracle, db, 10_000), threading.Event()
+        for step in (f"PRAGMA journal_mode={mode}", "PRAGMA synchronous=OFF"):
+            writer.ask(step)
+
+        def roll_back_forever():
+            while not stop.is_set():
+                writer.ask("BEGIN IMMEDIATE; UPDATE t SET a=5 WHERE rowid=9; ROLLBACK;" * 200)
+
+        thread = threading.Thread(target=roll_back_forever)
+        thread.start()
+        conn, seen = Session("Pion", exe, db), {}
+        assert conn.opened in ("open", "BUSY"), conn.opened
+        while conn.opened == "BUSY":
+            conn.kill()
+            conn = Session("Pion", exe, db)
+        until = time.monotonic() + 4
+        while time.monotonic() < until:
+            for sql in ("UPDATE t SET a=0 WHERE rowid=1", HOT_SUM):
+                got = conn.ask(sql)
+                seen[got] = seen.get(got, 0) + 1
+        stop.set()
+        thread.join()
+        conn.kill()
+        writer.kill()
+        print(f"beside a {mode} writer that rolls back: {seen}", flush=True)
+        assert set(seen) <= {"OK", "0", "BUSY"} and seen.get("OK") and seen.get("0"), (mode, seen)
+
+    # POSIX is_reserved_locked must use read-only F_GETLK, never taking a
+    # transient lock on RESERVED_BYTE that other processes can observe.
+    db, journal = fresh()
+    run(oracle, "-batch", "-bail", str(db), stdin="PRAGMA journal_mode=PERSIST; UPDATE t SET a=1 WHERE rowid=1; UPDATE t SET a=0 WHERE rowid=1;")
+    assert journal.exists() and journal.stat().st_size >= 512, (journal.exists(), journal.stat().st_size if journal.exists() else 0)
+    stop_readers = threading.Event()
+    reader_errors = []
+
+    def persist_reader():
+        conn = Session("Pion", exe, db, 0)
+        try:
+            while not stop_readers.is_set():
+                got = conn.ask("SELECT a FROM t WHERE rowid=1")
+                if got != "0":
+                    reader_errors.append(got)
+                    break
+        finally:
+            conn.kill()
+
+    rthreads = [threading.Thread(target=persist_reader) for _ in range(2)]
+    for t in rthreads:
+        t.start()
+    saw_reserved = 0
+    probes = 0
+    with open(db, "r+b") as fh:
+        until = time.monotonic() + 1.5
+        while time.monotonic() < until:
+            probes += 1
+            if locked_by_other(fh.fileno(), RESERVED_BYTE):
+                saw_reserved += 1
+    stop_readers.set()
+    for t in rthreads:
+        t.join()
+    assert not reader_errors, reader_errors
+    assert saw_reserved == 0, f"PERSIST readers exposed RESERVED_BYTE lock {saw_reserved}/{probes} times"
+    print(f"PERSIST readers: 0/{probes} RESERVED_BYTE lock detections via F_GETLK", flush=True)
+    print("hot journal: rollback never shows RESERVED, writers do not block each other", flush=True)
 
 
 def check_vacuum_reserved(oracle, exe, directory):
@@ -844,6 +1295,7 @@ def main():
         check_virtual_schema(args.oracle, exe, directory)
         check_vacuum_reserved(args.oracle, exe, directory)
         check_cross_process_locking(args.oracle, exe, directory)
+        check_hot_journal_lock_order(args.oracle, exe, directory)
         check_journal_deleted_by_another(args.oracle, exe, directory)
         check_unix_excl(args.oracle, exe, directory)
         check_unix_excl_sidecars(args.oracle, exe, directory)

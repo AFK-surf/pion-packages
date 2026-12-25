@@ -431,6 +431,30 @@ test "same-process open failure preserves POSIX byte-range lock of active writer
   let _ = fs::remove_dir(world, dir)
 }
 
+test "a connection refused RESERVED leaves no lock in the way of the writer's commit" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-refused-") is Ok(dir) else { panic("temp dir") }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/" + mode + ".db"
+    let a = must_db(Db::open(world, path, busy_timeout_ms=0))
+    must_db(a.exec_all("PRAGMA journal_mode=" + mode + "; CREATE TABLE t(v INTEGER); INSERT INTO t VALUES(1);"))
+    let b = must_db(Db::open(world, path, busy_timeout_ms=0))
+    must_db(a.exec_all("BEGIN IMMEDIATE; UPDATE t SET v = 2;"))
+    for sql in ["BEGIN IMMEDIATE", "UPDATE t SET v = 3"] {
+      guard b.exec(sql) is Err(refused) && refused.code == SQLITE_BUSY else { panic(mode + ": expected SQLITE_BUSY for " + sql) }
+    }
+    // Inside a transaction that has read nothing yet, too.
+    must_db(b.exec("BEGIN"))
+    guard b.exec("UPDATE t SET v = 3") is Err(inside) && inside.code == SQLITE_BUSY else { panic(mode + ": expected SQLITE_BUSY inside BEGIN") }
+    must_db(a.exec("COMMIT"))
+    must_db(b.exec_all("UPDATE t SET v = v + 10; COMMIT"))
+    guard query_int(a, "SELECT v FROM t") == 12L else { panic(mode + ": lost a write") }
+    must_db(b.close())
+    must_db(a.close())
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
 test "DELETE writer retains PENDING on EXCLUSIVE contention to block third C reader" (world : World) {
   guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-pending-") is Ok(dir) else { panic("temp dir") }
   let path = dir + "/test.db"
@@ -860,6 +884,155 @@ test "concurrent Db connections in spawn isolate CREATE INDEX progress_handler a
   }
 }
 
+// A real file that refuses RESERVED or EXCLUSIVE on demand. After each refusal the next
+// `refusals` tries for `then_refuse` fail too, like a writer that commits
+// between two reservations. Waiting only adds up; nothing sleeps.
+struct ScriptedLocks {
+  inner : sqlite_storage::FileStorage
+  refuse_reserved : Bool
+  mut refuse_exclusive : Bool
+  mut fail_downgrade : Bool
+  hot : Bool
+  refusals : Int
+  mut left : Int
+  mut waited_ms : Int
+}
+
+fn ScriptedLocks::acquire(self : ScriptedLocks, kind : FileLock) -> Result[Bool, sqlite_storage::StorageError] {
+  if kind is ReserveWriter && self.refuse_reserved { self.left = self.refusals; return Ok(false) }
+  if kind is WriteMain && self.refuse_exclusive { return Ok(false) }
+  if (kind is ReadMain || kind is WriteMain) && self.left > 0 { self.left = self.left - 1; return Ok(false) }
+  (self.inner as dyn ConnectionFile).lock(kind, 0)
+}
+
+impl ConnectionFile for ScriptedLocks {
+  fn lock(self : ScriptedLocks, kind : FileLock, timeout_ms : Int) -> Result[Bool, sqlite_storage::StorageError] {
+    let mut remaining_ms = timeout_ms
+    while !self.acquire(kind)? {
+      if remaining_ms <= 0 { return Ok(false) }
+      let delay = if remaining_ms < 10 { remaining_ms } else { 10 }
+      self.wait_for_lock(delay)
+      remaining_ms = remaining_ms - delay
+    }
+    Ok(true)
+  }
+  fn wait_for_lock(self : ScriptedLocks, delay_ms : Int) -> Unit { self.waited_ms = self.waited_ms + delay_ms }
+  fn unlock_main(self : ScriptedLocks) -> Result[Unit, sqlite_storage::StorageError] { self.inner.unlock_main() }
+  fn downgrade_main_to_shared(self : ScriptedLocks) -> Result[Unit, sqlite_storage::StorageError] {
+    if self.fail_downgrade {
+      let _ = self.inner.unlock_main()
+      return Err(sqlite_storage::Io("simulated downgrade failure"))
+    }
+    self.inner.downgrade_main_to_shared()
+  }
+  fn release_reservation(self : ScriptedLocks) -> Result[Unit, sqlite_storage::StorageError] { self.inner.release_reservation() }
+  fn has_hot_journal(self : ScriptedLocks) -> Result[Bool, sqlite_storage::StorageError] { if self.hot { Ok(true) } else { self.inner.has_hot_journal() } }
+  fn recover(self : ScriptedLocks) -> Result[Unit, sqlite_storage::StorageError] { (self.inner as dyn ConnectionFile).recover() }
+  fn version(self : ScriptedLocks) -> Result[sqlite_storage::FileVersion, sqlite_storage::StorageError] { self.inner.version() }
+  fn version_against(self : ScriptedLocks, prior : Option[sqlite_storage::FileVersion], check_wal : Bool) -> Result[sqlite_storage::FileVersion, sqlite_storage::StorageError] { self.inner.version_against(prior, check_wal) }
+  fn probe_schema_unchanged(self : ScriptedLocks, prior : sqlite_storage::FileVersion, is_wal : Bool) -> Result[Bool, sqlite_storage::StorageError] { self.inner.probe_schema_unchanged(prior, is_wal) }
+  fn open_wal_readers(self : ScriptedLocks) -> Result[Bool, sqlite_storage::StorageError] { self.inner.open_wal_readers() }
+  fn lock_wal_readers(self : ScriptedLocks, exclusive : Bool) -> Result[Bool, sqlite_storage::StorageError] { self.inner.try_lock_wal_readers(exclusive) }
+  fn unlock_wal_readers(self : ScriptedLocks) -> Result[Unit, sqlite_storage::StorageError] { self.inner.unlock_wal_readers() }
+  fn is_wal_file(self : ScriptedLocks) -> Result[Bool, sqlite_storage::StorageError] { self.inner.is_wal_file() }
+  fn unlock_wal_shm(self : ScriptedLocks) -> Result[Unit, sqlite_storage::StorageError] { self.inner.unlock_wal_shm() }
+  fn try_claim_last_open(self : ScriptedLocks) -> Result[Bool, sqlite_storage::StorageError] { self.inner.try_claim_last_open() }
+  fn remove_wal_sidecars(self : ScriptedLocks) -> Result[Unit, sqlite_storage::StorageError] { self.inner.remove_wal_sidecars() }
+}
+
+test "one statement waits for its locks no longer than one busy timeout, and a journal that turns out cold is harmless" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-budget-") is Ok(dir) else { panic("temp dir") }
+  let path = dir + "/a.db"
+  let setup = must_db(Db::open(world, path))
+  must_db(setup.exec_all("CREATE TABLE t(a); INSERT INTO t VALUES(1)"))
+  must_db(setup.close())
+  // (RESERVED refused, EXCLUSIVE refused, journal looks hot, tries refused at the start and after each RESERVED, waited, sql)
+  let cases = [
+    (true, false, false, 0, 500, "BEGIN IMMEDIATE"), (true, false, false, 30, 500, "BEGIN IMMEDIATE"), (true, false, false, 30, 500, "UPDATE t SET a = 2"),
+    (true, false, false, 49, 500, "UPDATE t SET a = 2"), (true, false, true, 20, 500, "UPDATE t SET a = 2"), (false, false, true, 90, 500, "SELECT a FROM t"),
+    (false, false, true, 0, 0, "SELECT a FROM t"), (false, false, true, 0, 0, "UPDATE t SET a = 3"), (false, false, true, 30, 278, "UPDATE t SET a = 4"),
+    (false, true, false, 0, 500, "UPDATE t SET a = 5"), (false, true, false, 20, 500, "UPDATE t SET a = 5"),
+    (false, true, false, 20, 500, "BEGIN EXCLUSIVE"),
+  ]
+  for item in cases {
+    let (refuse_reserved, refuse_exclusive, hot, refusals, waited, sql) = item
+    guard sqlite_storage::FileStorage::open_shared(world, path, true, false) is Ok(inner) else { panic("open") }
+    let real = must_db(open_file_connection(inner, false, 0, false))
+    guard real.file is Some(file) else { panic("file connection") }
+    let locks = ScriptedLocks::{ inner, refuse_reserved, refuse_exclusive, fail_downgrade: false, hot, refusals, left: refusals, waited_ms: 0 }
+    let db = Db::{ ..real, busy_timeout_ms: 500, file: Some(FileConnection::{ ..file, storage: locks as dyn ConnectionFile }) }
+    let result = db.exec(sql)
+    let context = sql + ", refused " + refusals.to_string() + ", waited " + locks.waited_ms.to_string()
+    guard locks.waited_ms == waited else { panic("wait: " + context) }
+    if waited == 500 {
+      guard result is Err(err) && err.code == SQLITE_BUSY else { panic("expected SQLITE_BUSY: " + context) }
+    } else { must_db(result) }
+    guard inner.lock_level() is LockNone else { panic("lock left behind: " + context) }
+    must_db(db.close())
+  }
+  let _ = fs::remove_all(world, dir)
+}
+
+test "a statement inside a read snapshot does not wait for another writer" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-upgrade-") is Ok(dir) else { panic("temp dir") }
+  let path = dir + "/a.db"
+  let other = must_db(Db::open(world, path))
+  must_db(other.exec_all("CREATE TABLE t(a); INSERT INTO t VALUES(1); INSERT INTO t VALUES(2)"))
+  for in_transaction in [true, false] {
+    guard sqlite_storage::FileStorage::open_shared(world, path, true, false) is Ok(inner) else { panic("open") }
+    let real = must_db(open_file_connection(inner, false, 0, false))
+    guard real.file is Some(file) else { panic("file connection") }
+    let locks = ScriptedLocks::{ inner, refuse_reserved: false, refuse_exclusive: false, fail_downgrade: false, hot: false, refusals: 0, left: 0, waited_ms: 0 }
+    let db = Db::{ ..real, busy_timeout_ms: 500, file: Some(FileConnection::{ ..file, storage: locks as dyn ConnectionFile }) }
+    if in_transaction { must_db(db.exec("BEGIN")) }
+    let cursor = must_db(db.prepare("SELECT a FROM t"))
+    guard cursor.step() is Ok(Row) else { panic("first row") }
+    must_db(other.exec("BEGIN IMMEDIATE"))
+    guard db.exec("UPDATE t SET a = 3") is Err(err) && err.code == SQLITE_BUSY else { panic("expected SQLITE_BUSY") }
+    guard locks.waited_ms == 0 else { panic("waited " + locks.waited_ms.to_string()) }
+    // The refused statement left the snapshot alone.
+    guard cursor.step() is Ok(Row) && cursor.column_int64(0) is Ok(2L) else { panic("cursor lost") }
+    must_db(other.exec("ROLLBACK"))
+    if !in_transaction {
+      // With RESERVED it does wait for other readers to leave.
+      locks.refuse_exclusive = true
+      guard db.exec("UPDATE t SET a = 3") is Err(err) && err.code == SQLITE_BUSY else { panic("expected SQLITE_BUSY") }
+      guard locks.waited_ms == 500 else { panic("waited for readers " + locks.waited_ms.to_string()) }
+      locks.refuse_exclusive = false
+    }
+    must_db(db.exec("UPDATE t SET a = a"))
+    must_db(cursor.finalize())
+    if in_transaction { must_db(db.exec("COMMIT")) }
+    must_db(db.close())
+  }
+  must_db(other.close())
+  let _ = fs::remove_all(world, dir)
+}
+
+test "a WAL snapshot takes its file view again beside a committing writer in the same process" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-wal-view-") is Ok(dir) else { panic("temp dir") }
+  let path = dir + "/a.db"
+  let reader = must_db(Db::open(world, path, busy_timeout_ms=30000))
+  must_db(reader.exec_all("PRAGMA journal_mode=WAL; CREATE TABLE t(a)"))
+  let failed = AtomicInt::new(0)
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let writer = must_db(Db::open(world, path, busy_timeout_ms=30000))
+      for _ in 0..<300 { if writer.exec("INSERT INTO t VALUES(1)") is Err(_) { let _ = failed.fetch_add(1) } }
+      must_db(writer.close())
+    })
+    for _ in 0..<300 {
+      must_db(reader.exec("BEGIN"))
+      let first = query_int(reader, "SELECT count(*) FROM t")
+      guard query_int(reader, "SELECT count(*) FROM t") == first else { panic("snapshot changed") }
+      must_db(reader.exec("COMMIT"))
+    }
+  })
+  guard failed.load() == 0 && query_int(reader, "SELECT count(*) FROM t") == 300L else { panic("writer refused " + failed.load().to_string()) }
+  must_db(reader.close())
+  let _ = fs::remove_all(world, dir)
+}
+
 test "a journal deleted by another connection is not written through the old handle" (world : World) {
   guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-journal-") is Ok(dir) else { panic("temp dir") }
   for mode in ["PERSIST", "TRUNCATE"] {
@@ -879,4 +1052,107 @@ test "a journal deleted by another connection is not written through the old han
     for suffix in ["", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
   }
   let _ = fs::remove_dir(world, dir)
+}
+
+test "a live writer's journal is not treated as hot, and an unowned hot journal gives SQLITE_READONLY_ROLLBACK" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-hot-ro-") is Ok(dir) else { panic("temp dir") }
+  let path = dir + "/a.db"
+  let writer = must_db(Db::open(world, path, busy_timeout_ms=0))
+  must_db(writer.exec_all("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(100)"))
+  must_db(writer.exec("BEGIN IMMEDIATE"))
+  // Publish a full-sector rollback-journal header while writer holds RESERVED.
+  let header = Bytes::new(4096)
+  let magic : Array[Byte] = [b'\xd9', b'\xd5', b'\x05', b'\xf9', b'\x20', b'\xa1', b'\x63', b'\xd7']
+  for i, b in magic { header[i] = b }
+  header[11] = b'\x01'
+  header[22] = b'\x10'
+  header[26] = b'\x10'
+  guard fs::write_file(world, path + "-journal", header) is Ok(_) else { panic("write journal") }
+  // With RESERVED held, OPEN_READONLY must read cleanly instead of reporting READONLY.
+  let ro = must_db(Db::open_with_flags(world, path, OPEN_READONLY, busy_timeout_ms=0))
+  guard query_int(ro, "SELECT sum(a) FROM t") == 100L else { panic("expected 100 while RESERVED held") }
+  must_db(ro.close())
+  // Release RESERVED and leave the same journal unowned: OPEN_READONLY must report SQLITE_READONLY_ROLLBACK.
+  must_db(writer.exec("ROLLBACK"))
+  guard fs::write_file(world, path + "-journal", header) is Ok(_) else { panic("rewrite journal") }
+  guard Db::open_with_flags(world, path, OPEN_READONLY, busy_timeout_ms=0) is Err(err) && err.code == SQLITE_READONLY && err.extended_code == SQLITE_READONLY_ROLLBACK else {
+    panic("expected SQLITE_READONLY_ROLLBACK")
+  }
+  must_db(writer.close())
+  let _ = fs::remove_all(world, dir)
+}
+
+test "hot journal recovery on a read query downgrades to SHARED before running the query" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-hot-downgrade-") is Ok(dir) else { panic("temp dir") }
+  let path = dir + "/a.db"
+  let setup = must_db(Db::open(world, path, busy_timeout_ms=0))
+  must_db(setup.exec_all("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(100); INSERT INTO t VALUES(200)"))
+  must_db(setup.close())
+  let reader1 = must_db(Db::open(world, path, busy_timeout_ms=0))
+  let reader2 = must_db(Db::open(world, path, busy_timeout_ms=0))
+  guard query_int(reader1, "SELECT sum(a) FROM t") == 300L else { panic("initial read") }
+  // Write a published rollback-journal header so reader1 must recover it on the next SELECT.
+  guard fs::lstat(world, path) is Ok(meta) else { panic("lstat db") }
+  let db_pages = (meta.size / 4096L).to_int()
+  let header = Bytes::new(4096)
+  let magic : Array[Byte] = [b'\xd9', b'\xd5', b'\x05', b'\xf9', b'\x20', b'\xa1', b'\x63', b'\xd7']
+  for i, b in magic { header[i] = b }
+  header[19] = db_pages.to_byte()
+  header[22] = b'\x10'
+  header[26] = b'\x10'
+  guard fs::write_file(world, path + "-journal", header) is Ok(_) else { panic("write journal") }
+  let mut probed = false
+  let mut concurrent_ok = false
+  reader1.set_progress_handler(1, Some(fn() {
+    if !probed {
+      probed = true
+      concurrent_ok = match reader2.prepare("SELECT sum(a) FROM t") {
+        Ok(s) => {
+          let ok = match s.step() {
+            Ok(Row) => match s.column_int64(0) { Ok(v) => v == 300L; Err(_) => false }
+            _ => false
+          }
+          let _ = s.finalize()
+          ok
+        }
+        Err(_) => false
+      }
+    }
+    false
+  }))
+  let got = query_int(reader1, "SELECT sum(a) FROM t")
+  reader1.set_progress_handler(0, None)
+  guard got == 300L else { panic("expected 300 after recovery") }
+  guard !(fs::lstat(world, path + "-journal") is Ok(_)) else { panic("hot journal was not recovered") }
+  guard probed else { panic("progress handler was not invoked") }
+  guard concurrent_ok else { panic("concurrent reader was blocked during SELECT after hot journal recovery") }
+  must_db(reader2.close())
+  must_db(reader1.close())
+  let _ = fs::remove_all(world, dir)
+}
+
+test "failed downgrade releases RESERVED instead of leaking it on a failed connection" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-dg-fail-") is Ok(dir) else { panic("temp dir") }
+  let path = dir + "/a.db"
+  let other = must_db(Db::open(world, path, busy_timeout_ms=0))
+  must_db(other.exec_all("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(1); INSERT INTO t VALUES(2)"))
+  guard sqlite_storage::FileStorage::open_shared(world, path, true, false) is Ok(inner) else { panic("open") }
+  let real = must_db(open_file_connection(inner, false, 0, false))
+  guard real.file is Some(file) else { panic("file connection") }
+  let locks = ScriptedLocks::{ inner, refuse_reserved: false, refuse_exclusive: false, fail_downgrade: false, hot: false, refusals: 0, left: 0, waited_ms: 0 }
+  let db = Db::{ ..real, busy_timeout_ms: 0, file: Some(FileConnection::{ ..file, storage: locks as dyn ConnectionFile }) }
+  must_db(db.exec("BEGIN IMMEDIATE"))
+  let cursor = must_db(db.prepare("SELECT a FROM t"))
+  guard cursor.step() is Ok(Row) else { panic("first row") }
+  locks.fail_downgrade = true
+  // PRAGMA journal_mode takes MainExclusive; at statement end release_read_locks tries to downgrade to MainShared.
+  guard db.exec("PRAGMA journal_mode = TRUNCATE") is Err(_) else { panic("expected downgrade failure") }
+  // Reservation must have been released so another writer is not permanently blocked.
+  guard inner.lock_level() is LockNone else { panic("RESERVED leaked after downgrade failure") }
+  must_db(other.exec("BEGIN IMMEDIATE"))
+  must_db(other.exec("ROLLBACK"))
+  let _ = cursor.finalize()
+  let _ = db.close()
+  must_db(other.close())
+  let _ = fs::remove_all(world, dir)
 }
