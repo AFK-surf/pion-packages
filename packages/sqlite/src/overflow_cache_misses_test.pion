@@ -1,0 +1,215 @@
+import "sqlite_sql"
+
+test "cache_misses counts short chain-end reads under 512 bytes" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-ovf-misses-") is Ok(dir) else {
+    panic("create temp dir")
+  }
+  for mode in ["DELETE", "WAL"] {
+    let path = dir + "/short_" + mode + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec_all(
+      "PRAGMA page_size = 512;" +
+      "PRAGMA journal_mode = " + mode + ";" +
+      "CREATE TABLE k(id TEXT PRIMARY KEY, body BLOB) WITHOUT ROWID;" +
+      // On a 512-byte page, WITHOUT ROWID local payload is <= 102 B, so a 450 B
+      // blob puts ~350 B (< 512 B) on a single last overflow page.
+      "INSERT INTO k VALUES('k1', zeroblob(450));",
+    ))
+    // Keep db open in WAL mode so closing does not auto-checkpoint frames into main.
+    if mode == "DELETE" { must_db(db.close()) }
+
+    let cold = must_db(Db::open(world, path))
+    let _ = cold.cache_misses(reset=true)
+    let stmt = must_db(cold.prepare("SELECT body FROM k WHERE id = 'k1';"))
+    guard must_db(stmt.step()) is Row else { panic(mode + ": row k1 missing") }
+    let blob = must_db(stmt.column_blob(0))
+    guard blob.length() == 450 else { panic(mode + ": expected 450-byte blob") }
+    must_db(stmt.finalize())
+    let misses = cold.cache_misses()
+    must_db(cold.close())
+    if mode == "WAL" { must_db(db.close()) }
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+    // Expect at least leaf page + short chain-end overflow page (< 512 B).
+    guard misses >= 2L else {
+      panic(mode + ": expected >= 2 cache_misses (leaf + short chain end < 512 B), got " + misses.to_string())
+    }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
+
+test "direct table lookup decodes zero-width columns after an overflow body" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-ovf-direct-") is Ok(dir) else {
+    panic("create temp dir")
+  }
+  let path = dir + "/direct.db"
+  let db = must_db(Db::open(world, path))
+  must_db(db.exec_all(
+    "PRAGMA page_size = 512;" +
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, big BLOB, z_null INT, z0 INT, z1 INT, z_empty TEXT);" +
+    "CREATE INDEX ta ON t(a);" +
+    "INSERT INTO t VALUES(1, 10, zeroblob(1500), NULL, 0, 1, '');",
+  ))
+  must_db(db.close())
+
+  let cold = must_db(Db::open(world, path))
+  let _ = cold.cache_misses(reset=true)
+  let stmt = must_db(cold.prepare("SELECT id, a, z_null, z0, z1, z_empty FROM t INDEXED BY ta ORDER BY a, id;"))
+  guard must_db(stmt.step()) is Row else { panic("row 1 missing") }
+  guard must_db(stmt.column_int64(0)) == 1L && must_db(stmt.column_int64(1)) == 10L else { panic("id/a mismatch") }
+  guard must_db(stmt.column_type(2)) is Null && must_db(stmt.column_int64(3)) == 0L && must_db(stmt.column_int64(4)) == 1L else { panic("zero-width int/null mismatch") }
+  guard must_db(stmt.column_text(5)) == "" else { panic("empty text mismatch") }
+  must_db(stmt.finalize())
+  let misses = cold.cache_misses()
+  must_db(cold.close())
+  for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  let _ = fs::remove_dir(world, dir)
+  // Index root + table root (2 pages); zero overflow pages should be read.
+  guard misses <= 2L else {
+    panic("direct lookup read overflow pages for zero-width trailing columns: misses=" + misses.to_string())
+  }
+}
+
+test "WITHOUT ROWID truncated overflow chain allows UPDATE and DELETE on adjacent rows while integrity_check reports corruption" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-ovf-adj-") is Ok(dir) else {
+    panic("create temp dir")
+  }
+  let path = dir + "/adj.db"
+  let db = must_db(Db::open(world, path))
+  must_db(db.exec_all(
+    "PRAGMA page_size = 512;" +
+    "CREATE TABLE k(id TEXT PRIMARY KEY, body BLOB) WITHOUT ROWID;" +
+    "INSERT INTO k VALUES('k01', zeroblob(1500)), ('k02', zeroblob(1500)), ('k03', zeroblob(1500));",
+  ))
+  let root_page = query_int(db, "SELECT rootpage FROM sqlite_schema WHERE name = 'k'").to_int()
+  must_db(db.close())
+
+  guard fs::read_file(world, path) is Ok(orig) else { panic("read adj.db") }
+  let raw = Bytes::new(orig.length())
+  for i in 0..<orig.length() { raw[i] = orig[i] }
+  let page_off = (root_page - 1) * 512
+  // Slot 0 on the index leaf is 'k01'; skip payload-length varint, verify header+key, read first overflow pointer at +39.
+  let cell_off = (raw[page_off + 8].to_int() << 8) | raw[page_off + 9].to_int()
+  let mut p = page_off + cell_off
+  while (raw[p].to_int() & 0x80) != 0 { p = p + 1 }
+  p = p + 1
+  guard raw[p + 4] == b'k' && raw[p + 5] == b'0' && raw[p + 6] == b'1' else {
+    panic("expected slot 0 to be k01")
+  }
+  let first_ov = (raw[p + 39].to_int() << 24) |
+  (raw[p + 40].to_int() << 16) |
+  (raw[p + 41].to_int() << 8) |
+  raw[p + 42].to_int()
+  let total_pages = raw.length() / 512
+  guard first_ov >= 2 && first_ov <= total_pages else {
+    panic("invalid first overflow page: " + first_ov.to_string())
+  }
+  let ov_off = (first_ov - 1) * 512
+  raw[ov_off] = (0x7F).to_byte()
+  raw[ov_off + 1] = (0xFF).to_byte()
+  raw[ov_off + 2] = (0xFF).to_byte()
+  raw[ov_off + 3] = (0xFF).to_byte()
+  guard fs::write_file(world, path, raw) is Ok(_) else { panic("write damaged adj.db") }
+
+  let damaged = must_db(Db::open(world, path))
+  // Seeking 'k02' probes 'k01' (slot 0) via key-only prefix compare and succeeds.
+  let st_k02 = must_db(damaged.prepare("SELECT id FROM k WHERE id = 'k02';"))
+  guard must_db(st_k02.step()) is Row && must_db(st_k02.column_text(0)) == "k02" else {
+    panic("seek k02 past damaged k01 failed")
+  }
+  must_db(st_k02.finalize())
+  // UPDATE and DELETE on another row ('k03') succeed without touching k01's broken overflow tail.
+  must_db(damaged.exec("UPDATE k SET body = zeroblob(10) WHERE id = 'k03';"))
+  guard query_int(damaged, "SELECT length(body) FROM k WHERE id = 'k03'") == 10L else {
+    panic("UPDATE on k03 did not persist")
+  }
+  must_db(damaged.exec("DELETE FROM k WHERE id = 'k03';"))
+  guard query_int(damaged, "SELECT count(*) FROM k WHERE id = 'k03'") == 0L else {
+    panic("DELETE on k03 did not persist")
+  }
+  // Reading the damaged row's overflow payload still fails with Corrupt.
+  let bad_q = damaged.prepare("SELECT body FROM k WHERE id = 'k01';")
+  let mut saw_corrupt = false
+  match bad_q {
+    Err(_) => saw_corrupt = true
+    Ok(st) => {
+      if st.step() is Err(_) { saw_corrupt = true }
+      let _ = st.finalize()
+    }
+  }
+  guard saw_corrupt else { panic("reading damaged k01 body must fail") }
+
+  // PRAGMA integrity_check still detects the truncated overflow chain.
+  let mut integrity_ok = true
+  match damaged.prepare("PRAGMA integrity_check;") {
+    Err(_) => integrity_ok = false
+    Ok(st) => {
+      while true {
+        match st.step() {
+          Ok(Row) => {
+            match st.column_text(0) {
+              Ok(msg) if msg == "ok" => ()
+              _ => integrity_ok = false
+            }
+          }
+          Ok(Done) => break
+          Err(_) => { integrity_ok = false; break }
+        }
+      }
+      let _ = st.finalize()
+    }
+  }
+  must_db(damaged.close())
+  for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+  let _ = fs::remove_dir(world, dir)
+  guard !integrity_ok else { panic("PRAGMA integrity_check must report corruption on truncated overflow chain") }
+}
+
+test "FTS5 shadow row projected decode skips overflow body for trailing zero-width columns (UTF-8 and UTF-16)" (world : World) {
+  guard fs::create_temp_dir(world, fs::temp_dir(world), "pion-sqlite-ovf-fts-") is Ok(dir) else {
+    panic("create temp dir")
+  }
+  let big_sb = StringBuilder::new()
+  for _ in 0..<250 { big_sb.write_string("overflow ") }
+  let big_text = big_sb.to_string()
+  let encs = [
+    ("utf8", "PRAGMA encoding = 'UTF-8';"),
+    ("utf16le", "PRAGMA encoding = 'UTF-16le';"),
+    ("utf16be", "PRAGMA encoding = 'UTF-16be';"),
+  ]
+  for entry in encs {
+    let (tag, enc_pragma) = entry
+    let path = dir + "/fts_" + tag + ".db"
+    let db = must_db(Db::open(world, path))
+    must_db(db.exec_all(
+      enc_pragma +
+      "PRAGMA page_size = 512;" +
+      "CREATE VIRTUAL TABLE docs USING fts5(big, z_empty, z_null, z_blob, z_zero);",
+    ))
+    let ins = must_db(db.prepare("INSERT INTO docs(rowid, big, z_empty, z_null, z_blob, z_zero) VALUES(1, ?, '', NULL, X'', 0);"))
+    must_db(ins.bind_text(1, big_text))
+    let _ = must_db(ins.step())
+    must_db(ins.finalize())
+    must_db(db.close())
+
+    let cold = must_db(Db::open(world, path))
+    guard cold.catalog.virtual_extension("docs") is Some(inst) else { panic(tag + ": missing docs vtab") }
+    let _ = cold.cache_misses(reset=true)
+    guard must_db(sql_result(cold.catalog.read_shadow_doc_values(inst.rows_table, 1L, needed=Some([false, true, true, true, true])))) is Some(proj) else {
+      panic(tag + ": missing projected shadow row")
+    }
+    let misses = cold.cache_misses()
+    must_db(cold.close())
+    for suffix in ["", "-wal", "-shm", "-journal"] { let _ = fs::remove_file(world, path + suffix) }
+    guard proj.length() == 5 else { panic(tag + ": expected 5 columns") }
+    guard proj[0] is sqlite_sql::Value::Null else { panic(tag + ": skipped col 0 should be Null") }
+    guard proj[1] is sqlite_sql::Value::Text("") else { panic(tag + ": col 1 should be empty text") }
+    guard proj[2] is sqlite_sql::Value::Null else { panic(tag + ": col 2 should be Null") }
+    guard proj[3] is sqlite_sql::Value::Blob(b) && b.length() == 0 else { panic(tag + ": col 3 should be empty blob") }
+    guard proj[4] is sqlite_sql::Value::Integer(0L) else { panic(tag + ": col 4 should be 0") }
+    // Only the shadow table leaf page (1 page) should be read; zero overflow pages.
+    guard misses <= 1L else {
+      panic(tag + ": FTS shadow projected decode read overflow pages: misses=" + misses.to_string())
+    }
+  }
+  let _ = fs::remove_dir(world, dir)
+}
