@@ -4,7 +4,7 @@ Pure Pion Base mode of [RFC 9180](https://www.rfc-editor.org/rfc/rfc9180) for na
 
 | Role | Algorithms |
 | --- | --- |
-| KEM | `DHKEM(X25519, HKDF-SHA256)` (`0x0020`) |
+| KEM | `DHKEM(X25519, HKDF-SHA256)` (`0x0020`), `MLKEM768-X25519` / X-Wing (`0x647a`) |
 | KDF | `HKDF-SHA256` (`0x0001`) |
 | AEAD | `AES-128-GCM` (`0x0001`), `AES-256-GCM` (`0x0002`), `ChaCha20Poly1305` (`0x0003`) |
 
@@ -25,6 +25,8 @@ let first = tx.seal(aad, message)?
 let rx = hpke::setup_recipient(suite, enc, recipient_private_key, info)?
 let message = rx.open(aad, first)?
 ```
+
+For X-Wing (`kem_mlkem768_x25519` / `0x647a`, `draft-connolly-cfrg-xwing-kem-11` and `draft-ietf-hpke-pq-05`), use `xwing_public_key(seed)` (32-byte seed → 1216-byte public key) and `xwing_check_public_key(pk)` (length and FIPS 203 §7.2 modulus check). `setup_sender` takes 64 fresh random bytes (first 32 for ML-KEM-768, last 32 for X25519) and produces a 1120-byte `enc`; `setup_recipient` takes the 32-byte X-Wing seed. Inside X-Wing, X25519 uses `crypto::x25519_raw` per the draft (all-zero shared secrets are not errors).
 
 A context numbers its messages. Seal and open them in the same order. `export(context, len)` derives up to 8,160 bytes of further secret from either side.
 
