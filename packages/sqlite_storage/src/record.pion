@@ -485,7 +485,203 @@ fn compare_encoded_column(
   }
 }
 
-fn compare_encoded_record_range(
+/// Recheck every key comparison against the decoded record, as the assertions on
+/// `vdbeRecordCompareDebug` do in SQLite. CI turns this on.
+let check_probe_compare : Bool = false
+
+/// How a seek compares the first column, from the first key value's type, its collation
+/// and the text encoding (SQLite's `sqlite3VdbeFindCompare`).
+/// Encoded as a scalar to avoid heap allocation per seek:
+///   0 = general loop
+///   1 = integer first column, ascending; -1 = descending
+///   2 = binary UTF-8 text first column, ascending; -2 = descending
+fn choose_index_compare(
+  key : Array[SqlValue],
+  terms : Array[IndexTerm],
+  encoding : Option[sqlite_verify_core::TextEnc],
+) -> Int {
+  if key.length() > 0 && terms.length() == key.length() {
+    let sign = if terms[0].descending { -1 } else { 1 }
+    match key[0] {
+      Int(_) if encoding is Some(_) => sign
+      Text(_, _) if encoding is Some(Utf8) && terms[0].collation is Binary => 2 * sign
+      _ => 0
+    }
+  } else {
+    0
+  }
+}
+
+/// Body width of a serial type below 2^32, or -1 for the reserved types 10 and 11.
+fn serial_width(serial : Int64) -> Int {
+  if serial >= 12L { ((serial - 12L) >> 1).to_int() }
+  else if serial <= 4L { serial.to_int() }
+  else if serial == 5L { 6 }
+  else if serial <= 7L { 8 }
+  else if serial <= 9L { 0 }
+  else { -1 }
+}
+
+/// A varint of several bytes: its value below 2^32 and, in the upper half, where the next
+/// one starts. Negative if it runs past `end` or no record can be that long.
+fn long_varint(data : Bytes, at : Int, end : Int) -> Int64 {
+  match sqlite_verify_core::read_varint(data, at, end) {
+    Ok((value, next)) if (value >> 32) == 0UL => (next.to_int64() << 32) | value.to_int64()
+    _ => -1L
+  }
+}
+
+/// Order the record in `data[start..end]` against `key`.
+/// The first column has a short path for a stored integer or text of the key's own type
+/// (`vdbeRecordCompareInt`, `vdbeRecordCompareString`). Every other column, and any other
+/// first value, goes through the loop (`sqlite3VdbeRecordCompareWithSkip`). SQLite stops
+/// at the first difference. This also checks the types and lengths of the rest.
+fn compare_index_record(
+  data : Bytes,
+  start : Int,
+  end : Int,
+  encoding : Option[sqlite_verify_core::TextEnc],
+  key : Array[SqlValue],
+  terms : Array[IndexTerm],
+  exact_columns : Bool,
+  mode : Int,
+) -> Result[Int, StorageError] {
+  if start < 0 || start >= end || end > data.length() { return Err(Corrupt) }
+  let mut at = start + 1
+  let mut size = data[start].to_int().to_int64()
+  if size >= 128L {
+    let long = long_varint(data, start, end)
+    if long < 0L { return Err(Corrupt) }
+    at = (long >> 32).to_int()
+    size = long & 0xFFFFFFFFL
+  }
+  if size > (end - start).to_int64() { return Err(Corrupt) }
+  let header_end = start + size.to_int()
+  let mut body = header_end
+  let mut col = 0
+  let mut order = 0
+  if mode == 1 || mode == -1 {
+    if at < header_end {
+      let serial = data[at].to_int()
+      if serial > 0 && serial < 7 {
+        let width = if serial <= 4 { serial } else if serial == 5 { 6 } else { 8 }
+        if width > end - body { return Err(Corrupt) }
+        if key[0] is Int(first_int) {
+          let value = record_int(data, body, width)
+          order = if value < first_int { -mode } else if value > first_int { mode } else { 0 }
+          at = at + 1
+          body = body + width
+          col = 1
+        }
+      } else if serial == 8 || serial == 9 {
+        if key[0] is Int(first_int) {
+          let value = (serial - 8).to_int64()
+          order = if value < first_int { -mode } else if value > first_int { mode } else { 0 }
+          at = at + 1
+          col = 1
+        }
+      }
+    }
+  } else if mode == 2 || mode == -2 {
+    if at < header_end {
+      let mut serial = data[at].to_int()
+      let mut next = at + 1
+      if serial >= 128 {
+        // The type of a string of 58 bytes or more takes two bytes. The loop reads longer ones.
+        let low = if next < header_end { data[next].to_int() } else { 128 }
+        serial = if low < 128 { ((serial & 127) << 7) | low } else { 0 }
+        next = next + 1
+      }
+      if serial >= 13 && (serial & 1) == 1 {
+        let width = (serial - 13) >> 1
+        if width > end - body { return Err(Corrupt) }
+        if key[0] is Text(first_text, _) {
+          order = compare_bytes_slice_binary(data, body, width, first_text, first_text.length())
+          if mode < 0 { order = -order }
+          at = next
+          body = body + width
+          col = 1
+        }
+      }
+    }
+  } else if terms.length() != key.length() {
+    return Err(Corrupt)
+  }
+  if order == 0 {
+    while at < header_end && col < key.length() {
+      let first = data[at].to_int()
+      at = at + 1
+      if first > 0 && first < 7 && key[col] is Int(right) {
+        let width = if first <= 4 { first } else if first == 5 { 6 } else { 8 }
+        if width > end - body { return Err(Corrupt) }
+        let left = record_int(data, body, width)
+        body = body + width
+        col = col + 1
+        if left != right {
+          order = if (left < right) == terms[col - 1].descending { 1 } else { -1 }
+          break
+        }
+      } else if (first == 8 || first == 9) && key[col] is Int(right) {
+        let left = (first - 8).to_int64()
+        col = col + 1
+        if left != right {
+          order = if (left < right) == terms[col - 1].descending { 1 } else { -1 }
+          break
+        }
+      } else {
+        let mut serial = first.to_int64()
+        if first >= 128 {
+          if at < header_end && data[at].to_int() < 128 {
+            serial = (((first & 127) << 7) | data[at].to_int()).to_int64()
+            at = at + 1
+          } else {
+            let long = long_varint(data, at - 1, header_end)
+            if long < 0L { return Err(Corrupt) }
+            at = (long >> 32).to_int()
+            serial = long & 0xFFFFFFFFL
+          }
+        }
+        let width = serial_width(serial)
+        if width < 0 || width > end - body { return Err(Corrupt) }
+        let term = terms[col]
+        let cmp = compare_encoded_column(data, body, width, serial.to_uint64(), encoding, key[col], term.collation)?
+        order = if term.descending { -cmp } else { cmp }
+        body = body + width
+        col = col + 1
+        if order != 0 { break }
+      }
+    }
+  }
+  while at < header_end {
+    let first = data[at].to_int()
+    at = at + 1
+    let mut width = first
+    if first > 4 {
+      let mut serial = first.to_int64()
+      if first >= 128 {
+        if at < header_end && data[at].to_int() < 128 {
+          serial = (((first & 127) << 7) | data[at].to_int()).to_int64()
+          at = at + 1
+        } else {
+          let long = long_varint(data, at - 1, header_end)
+          if long < 0L { return Err(Corrupt) }
+          at = (long >> 32).to_int()
+          serial = long & 0xFFFFFFFFL
+        }
+      }
+      width = serial_width(serial)
+      if width < 0 || (encoding is None && serial >= 13L && (serial & 1L) == 1L) { return Err(Corrupt) }
+    }
+    if width > end - body { return Err(Corrupt) }
+    body = body + width
+    col = col + 1
+  }
+  if body != end || col < key.length() || (exact_columns && col != key.length()) { return Err(Corrupt) }
+  Ok(order)
+}
+
+/// The same order by decoding the record and comparing values.
+fn compare_decoded_record(
   data : Bytes,
   start : Int,
   end : Int,
@@ -495,125 +691,37 @@ fn compare_encoded_record_range(
   exact_columns : Bool,
 ) -> Result[Int, StorageError] {
   let key_len = key.length()
-  if terms.length() != key_len { return Err(Corrupt) }
-  if start < 0 || start >= end || end > data.length() { return Err(Corrupt) }
-  let b0 = data[start].to_int()
-  let mut header_size = 0UL
-  let mut first_type = 0
-  if b0 < 128 {
-    header_size = b0.to_int64().to_uint64()
-    first_type = start + 1
-  } else {
-    let (hs, ft) = checked(sqlite_verify_core::read_varint(data, start, end))?
-    header_size = hs
-    first_type = ft
+  let record = decode_record_range(data, start, end, encoding)?
+  if terms.length() != key_len || record.length() < key_len || (exact_columns && record.length() != key_len) { return Err(Corrupt) }
+  let text_enc = encoding.unwrap_or(sqlite_verify_core::TextEnc::Utf8)
+  for i in 0..<key_len {
+    let order = sqlite_verify_core::compare_values(disk_value(record[i]), disk_value(key[i]), text_enc, terms[i].collation)
+    if order != 0 { return Ok(if terms[i].descending { -order } else { order }) }
   }
-  let payload_len = (end - start).to_int64().to_uint64()
-  if header_size < (first_type - start).to_int64().to_uint64() || header_size > payload_len {
-    return Err(Corrupt)
+  Ok(0)
+}
+
+fn same_order(left : Result[Int, StorageError], right : Result[Int, StorageError]) -> Bool {
+  match (left, right) { (Ok(a), Ok(b)) => a == b; (Err(Corrupt), Err(Corrupt)) => true; _ => false }
+}
+
+/// For `check_probe_compare`.
+fn check_index_record(
+  data : Bytes,
+  start : Int,
+  end : Int,
+  encoding : Option[sqlite_verify_core::TextEnc],
+  key : Array[SqlValue],
+  terms : Array[IndexTerm],
+  exact_columns : Bool,
+  mode : Int,
+) -> Unit {
+  if !same_order(
+    compare_index_record(data, start, end, encoding, key, terms, exact_columns, mode),
+    compare_decoded_record(data, start, end, encoding, key, terms, exact_columns),
+  ) {
+    panic("index key comparison differs from the decoded record")
   }
-  let header_end = start + header_size.to_int()
-  let mut offset = first_type
-  let mut body = header_end
-  let mut col = 0
-  let mut order = 0
-  let has_encoding = encoding is Some(_)
-  let is_utf8 = encoding is Some(Utf8)
-  while offset < header_end {
-    let sb = data[offset].to_int()
-    if sb < 128 {
-      let width = if sb <= 11 {
-        if sb == 0 || sb == 8 || sb == 9 { 0 }
-        else if sb <= 4 { sb }
-        else if sb == 5 { 6 }
-        else if sb <= 7 { 8 }
-        else { return Err(Corrupt) }
-      } else {
-        (sb - 12) >> 1
-      }
-      if width > end - body { return Err(Corrupt) }
-      if order == 0 && col < key_len {
-        let term = terms[col]
-        let kv = key[col]
-        let cmp = if (sb >= 1 && sb <= 6) || sb == 8 || sb == 9 {
-          let left_int = if sb == 8 { 0L } else if sb == 9 { 1L } else { record_int(data, body, width) }
-          match kv {
-            Int(b) => compare_i64(left_int, b)
-            Null => 1
-            Real(b) => if b.is_nan() { 1 } else { sqlite_verify_core::compare_int_double(left_int, b) }
-            Text(_, _) | Blob(_) => -1
-          }
-        } else if sb >= 13 && (sb & 1) == 1 && is_utf8 && term.collation is Binary {
-          match kv {
-            Text(right, _) => compare_bytes_slice_binary(data, body, width, right, right.length())
-            Blob(_) => -1
-            _ => 1
-          }
-        } else {
-          compare_encoded_column(data, body, width, sb.to_int64().to_uint64(), encoding, kv, term.collation)?
-        }
-        if cmp != 0 { order = if term.descending { -cmp } else { cmp } }
-      } else if !has_encoding && sb >= 13 && (sb & 1) == 1 {
-        return Err(Corrupt)
-      }
-      offset = offset + 1
-      body = body + width
-      col = col + 1
-    } else if offset + 1 < header_end && data[offset + 1].to_int() < 128 {
-      let s = ((sb & 127) << 7) | data[offset + 1].to_int()
-      let width = if s <= 11 {
-        if s == 0 || s == 8 || s == 9 { 0 }
-        else if s <= 4 { s }
-        else if s == 5 { 6 }
-        else if s <= 7 { 8 }
-        else { return Err(Corrupt) }
-      } else {
-        (s - 12) >> 1
-      }
-      if width > end - body { return Err(Corrupt) }
-      if order == 0 && col < key_len {
-        let term = terms[col]
-        let kv = key[col]
-        let cmp = if s >= 13 && (s & 1) == 1 && is_utf8 && term.collation is Binary {
-          match kv {
-            Text(right, _) => compare_bytes_slice_binary(data, body, width, right, right.length())
-            Blob(_) => -1
-            _ => 1
-          }
-        } else {
-          compare_encoded_column(data, body, width, s.to_int64().to_uint64(), encoding, kv, term.collation)?
-        }
-        if cmp != 0 { order = if term.descending { -cmp } else { cmp } }
-      } else if !has_encoding && s >= 13 && (s & 1) == 1 {
-        return Err(Corrupt)
-      }
-      offset = offset + 2
-      body = body + width
-      col = col + 1
-    } else {
-      let (serial, next) = checked(sqlite_verify_core::read_varint(data, offset, header_end))?
-      let len = serial_body_length(serial)?
-      if len > (end - body).to_int64().to_uint64() { return Err(Corrupt) }
-      let width = len.to_int()
-      if order == 0 && col < key_len {
-        let term = terms[col]
-        let cmp = compare_encoded_column(data, body, width, serial, encoding, key[col], term.collation)?
-        if cmp != 0 { order = if term.descending { -cmp } else { cmp } }
-      } else if !has_encoding && serial >= 13UL && (serial & 1UL) == 1UL {
-        return Err(Corrupt)
-      }
-      offset = next
-      body = body + width
-      col = col + 1
-    }
-  }
-  if body != end { return Err(Corrupt) }
-  if exact_columns {
-    if col != key_len { return Err(Corrupt) }
-  } else if col < key_len {
-    return Err(Corrupt)
-  }
-  Ok(order)
 }
 
 fn decode_cell_record(pager : Pager, page : BtreePage, start : Int, length : UInt64) -> Result[Array[SqlValue], StorageError] {
