@@ -1,0 +1,263 @@
+import "sqlite_verify_core"
+
+fn make_mem_blob(size : Int, seed : Int) -> SqlValue {
+  let out = Bytes::new(size)
+  for i in 0..<size { out[i] = ((seed + i * 29) & 0xFF).to_byte() }
+  SqlValue::Blob(out.to_imm())
+}
+
+test "multi-step edit rollback preserves dirty leaf bytes in none and auto_vacuum modes" {
+  for mode in [0, 1] {
+    let empty = ImmBytes::from_string("")
+    let storage = MemoryStorage::new(empty, empty)
+    let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "open writer")
+    let tx = must_write(writer.begin(), "begin")
+    if mode != 0 {
+      must_write(tx.set_auto_vacuum_mode(mode), "set auto_vacuum")
+    }
+    let root = must_write(tx.allocate_table_btree(), "alloc table")
+    require_write(root > 1U, "root > 1")
+    must_write(tx.insert_row(root, 1L, [Int(10L), make_mem_blob(20, 1)], false), "seed row 1")
+    must_write(tx.insert_row(root, 3L, [Int(30L), make_mem_blob(20, 3)], false), "seed row 3")
+
+    // 1) Inplace insert inside multi-step edit followed by error must restore dirty leaf byte-for-byte.
+    let snap_ins = must_write(tx.view().read_page(root), "snap before insert")
+    let r_ins : Result[Unit, StorageError] = edit(tx, fn() {
+      insert_record(tx, root, Row(2L), [Int(20L), make_mem_blob(20, 2)], false)?
+      Err(Io("abort insert"))
+    })
+    require_write(r_ins is Err(Io("abort insert")), "expected abort insert")
+    let after_ins = must_write(tx.view().read_page(root), "after abort insert")
+    require_write(equal_image(snap_ins, after_ins), "dirty leaf restored after aborted inplace insert")
+
+    // 2) Same-length inplace replace inside multi-step edit followed by error.
+    let snap_rep = must_write(tx.view().read_page(root), "snap before replace")
+    let r_rep : Result[Unit, StorageError] = edit(tx, fn() {
+      insert_record(tx, root, Row(1L), [Int(99L), make_mem_blob(20, 9)], true)?
+      Err(Io("abort replace"))
+    })
+    require_write(r_rep is Err(Io("abort replace")), "expected abort replace")
+    let after_rep = must_write(tx.view().read_page(root), "after abort replace")
+    require_write(equal_image(snap_rep, after_rep), "dirty leaf restored after aborted inplace replace")
+
+    // 3) Inplace delete inside multi-step edit followed by error.
+    let snap_del = must_write(tx.view().read_page(root), "snap before delete")
+    let r_del : Result[Unit, StorageError] = edit(tx, fn() {
+      let ok = delete_record(tx, root, Row(3L))?
+      require_write(ok, "deleted row 3")
+      Err(Io("abort delete"))
+    })
+    require_write(r_del is Err(Io("abort delete")), "expected abort delete")
+    let after_del = must_write(tx.view().read_page(root), "after abort delete")
+    require_write(equal_image(snap_del, after_del), "dirty leaf restored after aborted inplace delete")
+
+    must_write(tx.rollback(), "rollback")
+  }
+}
+
+test "nested savepoint rollback does not alias outer savepoint snapshot on inplace writes" {
+  for mode in [0, 1] {
+    let empty = ImmBytes::from_string("")
+    let storage = MemoryStorage::new(empty, empty)
+    let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "open writer")
+    let tx = must_write(writer.begin(), "begin")
+    if mode != 0 {
+      must_write(tx.set_auto_vacuum_mode(mode), "set auto_vacuum")
+    }
+    let root = must_write(tx.allocate_table_btree(), "alloc table")
+    // Seed a dirty leaf (and in auto_vacuum mode, an overflow row so ptrmap page 2 is dirty too).
+    must_write(tx.insert_row(root, 1L, [Int(10L), make_mem_blob(20, 1)], false), "seed row 1")
+    if mode != 0 {
+      must_write(tx.insert_row(root, 2L, [Int(20L), make_mem_blob(600, 2)], false), "seed overflow row 2")
+    }
+
+    let snap_leaf = must_write(tx.view().read_page(root), "snap leaf at sp1")
+    let snap_pm = if mode != 0 { Some(must_write(tx.view().read_page(2U), "snap ptrmap at sp1")) } else { None }
+
+    let sp1 = tx.savepoint()
+    let sp2 = tx.savepoint()
+    // Mutate inside sp2 so both sp1.undo and sp2.undo record the exact same Bytes snapshot.
+    if mode != 0 {
+      must_write(tx.insert_row(root, 10L, [Int(100L), make_mem_blob(600, 10)], false), "sp2 overflow insert")
+    } else {
+      must_write(tx.insert_row(root, 10L, [Int(100L), make_mem_blob(20, 10)], false), "sp2 local insert")
+    }
+    must_write(tx.rollback_to(sp2), "rollback sp2")
+    must_write(tx.release(sp2), "release sp2")
+
+    // Now tx.dirty[root] (and tx.dirty[2U]) aliases sp1.undo's saved Bytes.
+    // Subsequent inplace writes must clone rather than mutating sp1's snapshot.
+    must_write(tx.insert_row(root, 20L, [Int(200L), make_mem_blob(20, 20)], false), "post-sp2 local insert")
+    must_write(tx.insert_row(root, 1L, [Int(99L), make_mem_blob(20, 9)], true), "post-sp2 same-len replace")
+    if mode != 0 {
+      must_write(tx.insert_row(root, 21L, [Int(210L), make_mem_blob(600, 21)], false), "post-sp2 overflow insert")
+    }
+    require_write(must_write(tx.delete_row(root, 20L), "post-sp2 inplace delete"), "deleted row 20")
+
+    must_write(tx.rollback_to(sp1), "rollback sp1")
+    let leaf_after = must_write(tx.view().read_page(root), "leaf after sp1 rollback")
+    require_write(equal_image(snap_leaf, leaf_after), "leaf matches sp1 snapshot byte-for-byte")
+    if snap_pm is Some(expected_pm) {
+      let pm_after = must_write(tx.view().read_page(2U), "ptrmap after sp1 rollback")
+      require_write(equal_image(expected_pm, pm_after), "ptrmap matches sp1 snapshot byte-for-byte")
+    }
+    must_write(tx.rollback(), "rollback")
+  }
+}
+
+test "set_auto_vacuum_mode rollback and truncate_pages(0) refresh cached has_ptrmap flag" {
+  let empty = ImmBytes::from_string("")
+  let storage = MemoryStorage::new(empty, empty)
+  let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "open writer")
+  let tx = must_write(writer.begin(), "begin")
+  require_write(!must_write(tx_has_ptrmap(tx), "initially false"), "initial has_ptrmap false")
+  let sp = tx.savepoint()
+  must_write(tx.set_auto_vacuum_mode(1), "enable auto_vacuum")
+  require_write(must_write(tx_has_ptrmap(tx), "enabled true"), "enabled has_ptrmap true")
+  must_write(tx.rollback_to(sp), "rollback sp")
+  require_write(!must_write(tx_has_ptrmap(tx), "restored false after savepoint"), "restored false after sp")
+  must_write(tx.release(sp), "release sp")
+
+  // Also verify failed edit rollback refreshes has_ptrmap.
+  let r : Result[Unit, StorageError] = edit(tx, fn() {
+    let p1 = tx.read_page(1U)?
+    put32(p1, 52, 1U)
+    tx.stage(1U, p1)
+    require_write(must_write(tx_has_ptrmap(tx), "true inside edit"), "true inside edit")
+    Err(Io("abort mode"))
+  })
+  require_write(r is Err(Io("abort mode")), "expected abort")
+  require_write(!must_write(tx_has_ptrmap(tx), "restored false after edit"), "restored false after edit")
+
+  // Verify truncate_pages(0U) clears cached has_ptrmap (kills m11).
+  must_write(tx.set_auto_vacuum_mode(1), "enable auto_vacuum before truncate")
+  require_write(tx.has_ptrmap, "has_ptrmap true before truncate(0)")
+  tx.truncate_pages(0U)
+  require_write(!tx.has_ptrmap, "has_ptrmap false after truncate_pages(0U)")
+  must_write(tx.rollback(), "rollback")
+}
+
+test "same-origin overflow cell replace updates ptrmap_overflow1" {
+  let empty = ImmBytes::from_string("")
+  let storage = MemoryStorage::new(empty, empty)
+  let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "open writer")
+  let tx = must_write(writer.begin(), "begin")
+  must_write(tx.set_auto_vacuum_mode(1), "set auto_vacuum=FULL")
+  let root = must_write(tx.allocate_table_btree(), "alloc table")
+  must_write(tx.insert_row(root, 1L, [make_mem_blob(30, 1)], false), "seed local row")
+  // Replacing a local row with an overflow row bypasses try_replace_leaf_inplace and
+  // rewrites the same-origin node via store_node with new_cell_start=0, new_cell_count=1 (kills m06).
+  must_write(tx.insert_row(root, 1L, [make_mem_blob(700, 2)], true), "replace with overflow row")
+  let (_, node) = must_write(read_write_node(tx, root, true, true), "read root")
+  match must_write(cell_overflow_page(tx.base.header.usable, node.cells[0], true), "ovfl") {
+    Some(ov) => {
+      let (kind, parent) = must_write(ptrmap_get(tx, ov), "ptrmap_get ov")
+      require_write(kind == ptrmap_overflow1 && parent == root, "same-origin replaced cell ovfl1 ptrmap points to root")
+    }
+    None => require_write(false, "replaced row must have overflow page")
+  }
+  must_write(tx.rollback(), "rollback")
+}
+
+test "corrupt overflow chain cycles, huge claimed length, and dynamic rehash" {
+  let empty = ImmBytes::from_string("")
+  let storage = MemoryStorage::new(empty, empty)
+  let writer = must_write(WritePager::open(storage as dyn WritableStorage, 512), "open writer")
+  let tx = must_write(writer.begin(), "begin")
+  let root = must_write(tx.allocate_table_btree(), "alloc table")
+  // Insert a row requiring 4 overflow pages (usable=512, payload=2200 -> 4 overflow pages).
+  must_write(tx.insert_row(root, 1L, [make_mem_blob(2200, 7)], false), "insert 4-page overflow row")
+  let leaf = must_write(tx.view().read_page(root), "read leaf")
+  let cell_off = be16(leaf, 8)
+  let (len, next1) = must_write(read_varint_fast(leaf, cell_off, 512), "varint len")
+  let (_, payload_start) = must_write(read_varint_fast(leaf, next1, 512), "varint rowid")
+  let local = must_write(checked(sqlite_verify_core::local_payload(512, len, true)), "local")
+  let ovfl_pos = payload_start + local
+  let p_a = be32(leaf, ovfl_pos)
+  let p_b = be32(must_write(tx.view().read_page(p_a), "read p_a"), 0)
+  let p_c = be32(must_write(tx.view().read_page(p_b), "read p_b"), 0)
+  require_write(p_a > 1U && p_b > 1U && p_c > 1U && p_a != p_b && p_b != p_c, "three distinct overflow pages")
+  let fl_before = be32(must_write(tx.view().read_page(1U), "read p1"), 36)
+
+  // Case 1a: 2-cycle A -> B -> A.
+  let sp1 = tx.savepoint()
+  let bad_b = must_write(tx.read_page(p_b), "read p_b")
+  put32(bad_b, 0, p_a)
+  tx.stage(p_b, bad_b)
+  require_write(tx.delete_row(root, 1L) is Err(Corrupt), "cycle A<->B must return Corrupt")
+  let fl_after1 = be32(must_write(tx.view().read_page(1U), "read p1 after cycle"), 36)
+  require_write(fl_after1 == fl_before, "freelist count unchanged after cycle rejection")
+  must_write(tx.rollback_to(sp1), "rollback sp1")
+  must_write(tx.release(sp1), "release sp1")
+
+  // Case 1b: non-trunk <=32 cycle A -> B -> C -> B (kills m13 where free_page alone would double-free B as a leaf).
+  let sp1b = tx.savepoint()
+  let bad_c = must_write(tx.read_page(p_c), "read p_c")
+  put32(bad_c, 0, p_b)
+  tx.stage(p_c, bad_c)
+  require_write(tx.delete_row(root, 1L) is Err(Corrupt), "non-trunk <=32 cycle B<->C must return Corrupt")
+  let fl_after1b = be32(must_write(tx.view().read_page(1U), "read p1 after non-trunk cycle"), 36)
+  require_write(fl_after1b == fl_before, "freelist count unchanged after non-trunk cycle")
+  must_write(tx.rollback_to(sp1b), "rollback sp1b")
+  must_write(tx.release(sp1b), "release sp1b")
+
+  // Case 2: local < length with first overflow pointer = 0U and 0xFFFFFFFFU.
+  for bad_ovfl in [0U, 0xFFFFFFFFU] {
+    let sp2 = tx.savepoint()
+    let bad_leaf = must_write(tx.read_page(root), "read leaf for bad ovfl")
+    put32(bad_leaf, ovfl_pos, bad_ovfl)
+    tx.stage(root, bad_leaf)
+    tx.write_nodes[tx.node_cache_slot(root)] = None
+    require_write(tx.delete_row(root, 1L) is Err(Corrupt), "invalid ovfl pointer must return Corrupt")
+    let fl_after2 = be32(must_write(tx.view().read_page(1U), "read p1 after bad ovfl"), 36)
+    require_write(fl_after2 == fl_before, "freelist count unchanged after bad ovfl")
+    must_write(tx.rollback_to(sp2), "rollback sp2")
+    must_write(tx.release(sp2), "release sp2")
+  }
+
+  // Case 3: >128 overflow pages (exercises dynamic hash-table resize from 256->512 + cycle rejection).
+  let root_big = must_write(tx.allocate_table_btree(), "alloc big table")
+  must_write(tx.insert_row(root_big, 1L, [make_mem_blob(72000, 11)], false), "insert 142-page overflow row")
+  let big_leaf = must_write(tx.view().read_page(root_big), "read big leaf")
+  let big_off = be16(big_leaf, 8)
+  let (big_len, bn1) = must_write(read_varint_fast(big_leaf, big_off, 512), "big varint len")
+  let (_, big_pstart) = must_write(read_varint_fast(big_leaf, bn1, 512), "big varint rowid")
+  let big_local = must_write(checked(sqlite_verify_core::local_payload(512, big_len, true)), "big local")
+  let mut cur = be32(big_leaf, big_pstart + big_local)
+  let mut p_target = 0U
+  for step in 0..<135 {
+    if step == 10 { p_target = cur }
+    cur = be32(must_write(tx.view().read_page(cur), "walk big chain"), 0)
+  }
+  let sp3 = tx.savepoint()
+  let bad_late = must_write(tx.read_page(cur), "read late overflow page")
+  put32(bad_late, 0, p_target)
+  tx.stage(cur, bad_late)
+  require_write(tx.delete_row(root_big, 1L) is Err(Corrupt), ">128-page overflow cycle after rehash must return Corrupt")
+  must_write(tx.rollback_to(sp3), "rollback sp3")
+  must_write(tx.release(sp3), "release sp3")
+  require_write(must_write(tx.delete_row(root_big, 1L), "delete valid >128-page overflow row"), "deleted big row")
+
+  // Case 4 (P2-1): claimed overflow pages > 2^29 (length > 2^31-1) must return Corrupt immediately,
+  // and max-valid length (2^31-1) with invalid first link must fail immediately without huge prealloc.
+  let saved_pc = tx.page_count
+  tx.page_count = 600001000U
+  let huge_len = 600000000UL * 508UL
+  let huge_local = must_write(checked(sqlite_verify_core::local_payload(512, huge_len, true)), "huge local")
+  let huge_cell = Bytes::new(varint_size(huge_len) + 1 + huge_local + 4)
+  let h_at = put_varint(huge_cell, 0, huge_len)
+  let h_start = put_varint(huge_cell, h_at, 1UL)
+  put32(huge_cell, h_start + huge_local, 3U)
+  require_write(free_payload(tx, huge_cell, root, true) is Err(Corrupt), "claimed >2^29 overflow pages must return Corrupt")
+
+  let max_len = 2147483647UL
+  let max_local = must_write(checked(sqlite_verify_core::local_payload(512, max_len, true)), "max local")
+  let max_cell = Bytes::new(varint_size(max_len) + 1 + max_local + 4)
+  let m_at = put_varint(max_cell, 0, max_len)
+  let m_start = put_varint(max_cell, m_at, 1UL)
+  put32(max_cell, m_start + max_local, 0U)
+  require_write(free_payload(tx, max_cell, root, true) is Err(Corrupt), "max-length corrupt link must return Corrupt without OOM")
+  tx.page_count = saved_pc
+
+  must_write(tx.rollback(), "rollback")
+}
