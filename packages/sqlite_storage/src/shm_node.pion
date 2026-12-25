@@ -26,8 +26,20 @@ pub struct ShmConn {
   shm_path : String
   mut shared_mask : Int
   mut excl_mask : Int
+  mut read0_refs : Int
+  mut readk_slot : Int // 0 = none, 1..4 = active read mark slot
+  mut readk_refs : Int
+  mut pause_hook : Option[(Int) -> Unit]
   regions : Array[fs::SharedMap]
   mut closed : Bool
+}
+
+pub fn ShmConn::set_pause_hook(self : ShmConn, hook : Option[(Int) -> Unit]) -> Unit {
+  self.pause_hook = hook
+}
+
+fn ShmConn::maybe_pause(self : ShmConn, point : Int) -> Unit {
+  if self.pause_hook is Some(cb) { cb(point) }
 }
 
 pub fn shm_nodes_created_count() -> Int64 {
@@ -56,24 +68,29 @@ fn remove_shm_file_if_unmanaged(world : World, inode : InodeLock, shm_path : Str
 // Open -shm read-write without following symlinks, inheriting the main file's
 // permission bits (os_unix.c:5039-5040). Root-only fchown is omitted because
 // std/fs does not expose ownership changes.
-fn open_shm_file(world : World, storage : FileStorage, create : Bool) -> Result[fs::File, StorageError] {
+fn open_shm_file(world : World, storage : FileStorage, create : Bool) -> Result[Option[fs::File], StorageError] {
   let main_meta = file_io(fs::file_metadata(world, storage.main.file))?
   let perm = main_meta.mode & 0x1ff
   let mode = if perm != 0 { perm } else { 0x1a4 }
   let opts = fs::OpenOptions::{ ..fs::open_options(), read: true, write: true, create, nofollow: true, mode }
   let raw = match fs::open(world, storage.shm_path, opts) {
     Ok(f) => f
-    Err(e) => return Err(Io("cannot open WAL shared-memory file: " + e.to_string()))
+    Err(e) => {
+      if !create && ioerr::is_not_found(e) { return Ok(None) }
+      return Err(Io("cannot open WAL shared-memory file: " + e.to_string()))
+    }
   }
-  Ok(file_io(checked_file(world, raw, storage.shm_path))?.file)
+  Ok(Some(file_io(checked_file(world, raw, storage.shm_path))?.file))
 }
 
 // Acquire the Dead Man Switch (byte 128) following unixLockSharedMemory
 // (os_unix.c:4853): probe without locking; if unheld take exclusive, truncate
-// to 3 bytes, and downgrade to shared; if held exclusive return busy; else shared.
-fn acquire_shm_dms(world : World, file : fs::File) -> Result[Bool, StorageError] {
+// to 3 bytes, and downgrade to shared (or return busy when allow_empty_dms is false);
+// if held exclusive return busy; else shared.
+fn acquire_shm_dms(world : World, file : fs::File, allow_empty_dms : Bool) -> Result[Bool, StorageError] {
   match fs::lock_owner_range(world, file, SHM_DMS_BYTE, 1L, false) {
     Ok(Unlocked) => {
+      if !allow_empty_dms { return Ok(false) }
       if !file_io(fs::try_lock_range(world, file, SHM_DMS_BYTE, 1L))? { return Ok(false) }
       if fs::set_len(world, file, 3L) is Err(e) {
         let _ = fs::unlock_range(world, file, SHM_DMS_BYTE, 1L)
@@ -101,15 +118,17 @@ fn acquire_shm_dms(world : World, file : fs::File) -> Result[Bool, StorageError]
 fn new_shm_conn(storage : FileStorage) -> ShmConn {
   ShmConn::{
     world: storage.world, inode_key: storage.inode_key, shm_path: storage.shm_path,
-    shared_mask: 0, excl_mask: 0, regions: [], closed: false,
+    shared_mask: 0, excl_mask: 0, read0_refs: 0, readk_slot: 0, readk_refs: 0, pause_hook: None,
+    regions: [], closed: false,
   }
 }
 
-pub fn ShmConn::attach(storage : FileStorage, create : Bool) -> Result[Option[ShmConn], StorageError] {
+pub fn ShmConn::attach(storage : FileStorage, create : Bool, allow_empty_dms : Bool = true) -> Result[Option[ShmConn], StorageError] {
   if fs::is_windows() { return Err(Io("shared WAL index is not supported on Windows")) }
   let mut result : Result[Option[ShmConn], StorageError] = Ok(None)
   LOCK_REGISTRY.with_lock(fn(reg) {
     let inode = get_or_create_inode(reg, storage.inode_key)
+    if inode.process_lock_fd is Some(_) { result = Ok(None); return }
     match inode.shm_node {
       Some(node) => {
         node.n_ref = node.n_ref + 1
@@ -117,10 +136,11 @@ pub fn ShmConn::attach(storage : FileStorage, create : Bool) -> Result[Option[Sh
       }
       None => {
         let file = match open_shm_file(storage.world, storage, create) {
-          Ok(f) => f
+          Ok(Some(f)) => f
+          Ok(None) => { result = Ok(None); return }
           Err(e) => { result = Err(e); return }
         }
-        match acquire_shm_dms(storage.world, file) {
+        match acquire_shm_dms(storage.world, file, allow_empty_dms) {
           Ok(true) => {
             inode.shm_node = Some(ShmNode::{ file, n_ref: 1, lock_counts: FixedArray::make(SHM_LOCK_COUNT, 0), regions: [] })
             reg.shm_nodes_created = reg.shm_nodes_created + 1L
@@ -259,6 +279,9 @@ pub fn ShmConn::detach(self : ShmConn) -> Result[Unit, StorageError] {
     if (self.excl_mask & bit) != 0 && self.shm_lock(i, 1, true, false) is Err(e) && first_err is None { first_err = Some(e) }
     if (self.shared_mask & bit) != 0 && self.shm_lock(i, 1, false, false) is Err(e) && first_err is None { first_err = Some(e) }
   }
+  self.read0_refs = 0
+  self.readk_slot = 0
+  self.readk_refs = 0
   self.closed = true
   while self.regions.length() > 0 {
     if self.regions.pop() is Some(m) && fs::unmap(self.world, m) is Err(e) && first_err is None { first_err = Some(Io(e.to_string())) }
@@ -273,6 +296,7 @@ pub fn ShmConn::detach(self : ShmConn) -> Result[Unit, StorageError] {
         let _ = fs::unlock_range(self.world, node.file, SHM_DMS_BYTE, 1L)
         if fs::close(self.world, node.file) is Err(e) && first_err is None { first_err = Some(Io(e.to_string())) }
         inode.shm_node = None
+        if inode.n_open <= 0 { inode.shm_mode = 0 }
         let target = desired_os_level(inode)
         if target < inode.os_level {
           let main_fd = match inode.os_lock_fd {

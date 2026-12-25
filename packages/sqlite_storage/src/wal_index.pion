@@ -106,21 +106,27 @@ pub fn validate_wal_index_hdr(hdr : WalIndexHdr, expected_page_size : Int) -> Re
   Ok(())
 }
 
-// Header read method #1 (walIndexTryHdr, wal.c:2678): read copy 1, Barrier #2,
-// read copy 2, compare, check isInit, verify native-order checksum over bytes 0..40.
-pub fn wal_index_try_hdr(conn : ShmConn) -> Result[ShmReadHdrResult, StorageError] {
-  guard conn.map_region(0, false)? is Some(seg0) else { return Ok(HdrUninit) }
+fn wal_index_try_hdr_raw(conn : ShmConn) -> Result[(ShmReadHdrResult, Option[Bytes]), StorageError] {
+  guard conn.map_region(0, false)? is Some(seg0) else { return Ok((HdrUninit, None)) }
   let h1 = Bytes::new(WALINDEX_HDR_SIZE)
   let h2 = Bytes::new(WALINDEX_HDR_SIZE)
   fs::map_read(conn.world, seg0, WALINDEX_HDR1_OFF, h1, 0, WALINDEX_HDR_SIZE)
+  conn.maybe_pause(SHM_PAUSE_BETWEEN_HDRS)
   // Barrier #2: pairs with Barrier #1 in wal_index_write_hdr.
   fs::memory_barrier()
   fs::map_read(conn.world, seg0, WALINDEX_HDR2_OFF, h2, 0, WALINDEX_HDR_SIZE)
-  for i in 0..<WALINDEX_HDR_SIZE { if h1[i] != h2[i] { return Ok(HdrMismatch) } }
-  if h1[12].to_int() == 0 { return Ok(HdrUninit) }
+  for i in 0..<WALINDEX_HDR_SIZE { if h1[i] != h2[i] { return Ok((HdrMismatch, None)) } }
+  if h1[12].to_int() == 0 { return Ok((HdrUninit, None)) }
   let (c0, c1) = checksum(h1, 0, 40, true, (0U, 0U))
-  if c0 != le32(h1, 40) || c1 != le32(h1, 44) { return Ok(HdrBadChecksum) }
-  Ok(HdrOk(decode_wal_index_hdr(h1)))
+  if c0 != le32(h1, 40) || c1 != le32(h1, 44) { return Ok((HdrBadChecksum, None)) }
+  Ok((HdrOk(decode_wal_index_hdr(h1)), Some(h1)))
+}
+
+// Header read method #1 (walIndexTryHdr, wal.c:2678): read copy 1, Barrier #2,
+// read copy 2, compare, check isInit, verify native-order checksum over bytes 0..40.
+pub fn wal_index_try_hdr(conn : ShmConn) -> Result[ShmReadHdrResult, StorageError] {
+  let (res, _) = wal_index_try_hdr_raw(conn)?
+  Ok(res)
 }
 
 // Header read method #2: whole 48-byte copy-1 read after lock + barrier.
@@ -147,40 +153,63 @@ pub fn wal_index_write_hdr(conn : ShmConn, hdr : WalIndexHdr) -> Result[Unit, St
   wal_index_write_hdr_with_hook(conn, hdr, None)
 }
 
-// Look up the latest frame for pgno in [min_frame, mx_frame] (walFindFrame, wal.c:3627).
-// All values read from -shm are captured once into locals and validated before indexing.
-pub fn wal_find_frame(conn : ShmConn, pgno : UInt, min_frame : Int64, mx_frame : Int64) -> Result[Option[Int64], StorageError] {
-  if mx_frame < 0L || mx_frame >= READMARK_NOT_USED.to_int64() { return Err(Corrupt) }
-  if mx_frame == 0L || min_frame > mx_frame { return Ok(None) }
+// Sentinel fast path for wal_find_frame: returns >0 found frame, 0 not found,
+// -1 Corrupt, or -2 when a region is not yet in conn.regions (caller falls back).
+pub fn wal_find_frame_raw(conn : ShmConn, pgno : UInt, min_frame : Int64, mx_frame : Int64) -> Int64 {
+  if mx_frame < 0L || mx_frame >= READMARK_NOT_USED.to_int64() { return -1L }
+  if mx_frame == 0L || min_frame > mx_frame { return 0L }
   let eff_min = if min_frame < 1L { 1L } else { min_frame }
   let last_region = wal_frame_region(mx_frame)
   let first_region = wal_frame_region(eff_min)
-  if last_region > 2147483647L || first_region < 0L { return Err(Corrupt) }
+  if last_region > 2147483647L || first_region < 0L { return -1L }
+  if conn.closed || last_region.to_int() >= conn.regions.length() { return -2L }
+  let hash_start = ((pgno * HASHTABLE_HASH_KEY) & 8191U).to_int()
+  let world = conn.world
   let mut region = last_region
   while region >= first_region {
-    guard conn.map_region(region.to_int(), false)? is Some(seg) else { return Err(Corrupt) }
-    let cap = wal_region_capacity(region)
-    let base_frame = wal_region_first_frame(region)
-    let mut key = ((pgno * HASHTABLE_HASH_KEY) & 8191U).to_int()
+    let seg = conn.regions[region.to_int()]
+    let cap = if region == 0L { HASHTABLE_NPAGE_ONE } else { HASHTABLE_NPAGE }
+    let base_frame = if region == 0L { 1L } else { region * 4096L - 33L }
+    let pg_base = if region == 0L { WALINDEX_PGSZ_FIRST_OFF } else { 0 }
+    let min_slot = if eff_min > base_frame { (eff_min - base_frame).to_int() + 1 } else { 1 }
+    let max_slot_raw = (mx_frame - base_frame).to_int() + 1
+    let max_slot = if max_slot_raw < cap { max_slot_raw } else { cap }
+    let mut key = hash_start
     let mut probes = 0
-    let mut found : Option[Int64] = None
+    let mut best_slot = 0
     while true {
-      if probes >= HASHTABLE_NSLOT { return Err(Corrupt) }
-      let slot = fs::map_load_u16(conn.world, seg, WALINDEX_HASH_OFF + key * 2)
+      if probes >= HASHTABLE_NSLOT { return -1L }
+      let slot = fs::map_load_u16(world, seg, WALINDEX_HASH_OFF + (key << 1))
       if slot == 0 { break }
-      if slot > cap { return Err(Corrupt) }
-      let frame = base_frame + (slot - 1).to_int64()
-      if frame >= eff_min && frame <= mx_frame {
-        let p = fs::map_load_u32(conn.world, seg, wal_region_pgno_offset(region, slot - 1))
-        if p == pgno {
-          found = match found { Some(prev) => if frame > prev { Some(frame) } else { Some(prev) }; None => Some(frame) }
+      if slot > cap { return -1L }
+      if slot >= min_slot && slot <= max_slot {
+        if fs::map_load_u32(world, seg, pg_base + ((slot - 1) << 2)) == pgno && slot > best_slot {
+          best_slot = slot
         }
       }
       key = (key + 1) & 8191
       probes = probes + 1
     }
-    if found is Some(_) { return Ok(found) }
+    if best_slot > 0 { return base_frame + (best_slot - 1).to_int64() }
     region = region - 1L
   }
-  Ok(None)
+  0L
+}
+
+// Look up the latest frame for pgno in [min_frame, mx_frame] (walFindFrame, wal.c:3627).
+// All values read from -shm are captured once into locals and validated before indexing.
+pub fn wal_find_frame(conn : ShmConn, pgno : UInt, min_frame : Int64, mx_frame : Int64) -> Result[Option[Int64], StorageError] {
+  let raw = wal_find_frame_raw(conn, pgno, min_frame, mx_frame)
+  if raw > 0L { return Ok(Some(raw)) }
+  if raw == 0L { return Ok(None) }
+  if raw == -1L { return Err(Corrupt) }
+  let last_region = wal_frame_region(mx_frame).to_int()
+  let first_region = wal_frame_region(if min_frame < 1L { 1L } else { min_frame }).to_int()
+  let mut r = last_region
+  while r >= first_region {
+    guard conn.map_region(r, false)? is Some(_) else { return Err(Corrupt) }
+    r = r - 1
+  }
+  let res = wal_find_frame_raw(conn, pgno, min_frame, mx_frame)
+  if res > 0L { Ok(Some(res)) } else if res == 0L { Ok(None) } else { Err(Corrupt) }
 }

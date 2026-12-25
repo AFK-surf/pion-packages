@@ -10,6 +10,7 @@ pub let SQLITE_ERROR : Int = 1
 pub let SQLITE_PERM : Int = 3
 pub let SQLITE_ABORT : Int = 4
 pub let SQLITE_BUSY : Int = 5
+pub let SQLITE_BUSY_RECOVERY : Int = 261
 pub let SQLITE_BUSY_SNAPSHOT : Int = 517
 pub let SQLITE_LOCKED : Int = 6
 pub let SQLITE_NOMEM : Int = 7
@@ -20,6 +21,7 @@ pub let SQLITE_IOERR : Int = 10
 pub let SQLITE_CORRUPT : Int = 11
 pub let SQLITE_FULL : Int = 13
 pub let SQLITE_CANTOPEN : Int = 14
+pub let SQLITE_PROTOCOL : Int = 15
 pub let SQLITE_SCHEMA : Int = 17
 pub let SQLITE_TOOBIG : Int = 18
 pub let SQLITE_CONSTRAINT : Int = 19
@@ -143,6 +145,59 @@ struct StepCounter {
   mut steps : Int64
 }
 
+trait ShmSession {
+  fn begin_read(self, reuse_cache : sqlite_storage::Pager, cache_size : Int64) -> Result[(sqlite_storage::Pager, Bool), SqliteError]
+  fn release_snap(self) -> Result[Unit, SqliteError]
+  fn detach_all(self) -> Result[Unit, SqliteError]
+}
+
+struct NativeShmSession {
+  native : sqlite_storage::FileStorage
+  mut conn : Option[sqlite_storage::ShmConn]
+  mut last_hdr : Option[Bytes]
+  mut snap : Option[sqlite_storage::ShmReadSnapshot]
+}
+
+impl ShmSession for NativeShmSession {
+  fn begin_read(self : NativeShmSession, reuse_cache : sqlite_storage::Pager, cache_size : Int64) -> Result[(sqlite_storage::Pager, Bool), SqliteError] {
+    let conn = match self.conn {
+      Some(c) => c
+      None => {
+        let c = attach_shm_for_read(self.native)?
+        self.conn = Some(c)
+        c
+      }
+    }
+    let snap = begin_shm_read_raw(self.native, conn)?
+    let same_hdr = match self.last_hdr {
+      Some(prev) => sqlite_storage::shm_headers_equal(prev, snap.raw_hdr)
+      None => false
+    }
+    let pager = match sql_result(storage_result(sqlite_storage::Pager::open_shm_snapshot(self.native as dyn sqlite_storage::Storage, snap, reuse_cache=Some(reuse_cache), cache_size=cache_size))) {
+      Ok(p) => p
+      Err(e) => { let _ = snap.release(); return Err(e) }
+    }
+    if self.snap is Some(old) { let _ = old.release() }
+    self.snap = Some(snap)
+    if !same_hdr { self.last_hdr = Some(snap.raw_hdr) }
+    Ok((pager, !same_hdr))
+  }
+
+  fn release_snap(self : NativeShmSession) -> Result[Unit, SqliteError] {
+    if self.snap is Some(s) {
+      self.snap = None
+      return sql_result(storage_result(s.release()))
+    }
+    Ok(())
+  }
+
+  fn detach_all(self : NativeShmSession) -> Result[Unit, SqliteError] {
+    let rel = self.release_snap()
+    let det = if self.conn is Some(c) { self.conn = None; sql_result(storage_result(c.detach())) } else { Ok(()) }
+    match rel { Ok(_) => det; Err(e) => Err(e) }
+  }
+}
+
 struct FileConnection {
   storage : dyn ConnectionFile
   mut version : sqlite_storage::FileVersion
@@ -152,6 +207,8 @@ struct FileConnection {
   mut exclusive_lock : Bool
   mut wal_reader : Bool
   mut wal_shm : Bool
+  wal_shm_mode : Bool
+  shm_session : Option[dyn ShmSession]
   unix_excl : Option[sqlite_storage::FileStorage]
 }
 
@@ -270,7 +327,11 @@ pub fn Db::open(world : World, path : String, busy_timeout_ms : Int = 5000) -> R
   Db::open_with_flags(world, path, OPEN_READWRITE | OPEN_CREATE, busy_timeout_ms=busy_timeout_ms)
 }
 
-fn parse_db_uri(uri : String, access : Int) -> Result[(String, Int, Bool), SqliteError] {
+fn busy_recovery_error() -> SqliteError {
+  SqliteError::{ code: SQLITE_BUSY, message: "database is locked", extended_code: SQLITE_BUSY_RECOVERY }
+}
+
+fn parse_db_uri(uri : String, access : Int) -> Result[(String, Int, Bool, Bool), SqliteError] {
   let body = strs::split_n(uri, "#", 2)[0]
   let (raw_path, query) = match strs::split_once(body, "?") {
     Some(parts) => parts
@@ -289,11 +350,16 @@ fn parse_db_uri(uri : String, access : Int) -> Result[(String, Int, Bool), Sqlit
   }
   let mut mode = access
   let mut vfs = ""
+  let mut wal_shm = false
   for option in strs::split_n(query, "&", -1) {
     if strs::split_once(option, "=") is Some((key, value)) {
       let decoded = url::percent_decode_str(value)
       match url::percent_decode_str(key) {
         "vfs" => vfs = decoded
+        "pion_wal_shm" => {
+          if decoded == "1" { wal_shm = true }
+          else if decoded != "0" { return Err(sqlite_error(SQLITE_CANTOPEN, "invalid pion_wal_shm option: " + decoded)) }
+        }
         "mode" => {
           let required = match decoded {
             "ro" => OPEN_READONLY
@@ -311,7 +377,7 @@ fn parse_db_uri(uri : String, access : Int) -> Result[(String, Int, Bool), Sqlit
   if vfs != "" && ((vfs != "unix" && vfs != "unix-excl") || fs::is_windows()) {
     return Err(sqlite_error(SQLITE_ERROR, "no such vfs: " + vfs))
   }
-  Ok((url::percent_decode_str(path), mode, vfs == "unix-excl"))
+  Ok((url::percent_decode_str(path), mode, vfs == "unix-excl", wal_shm))
 }
 
 pub fn Db::open_with_flags(world : World, path : String, flags : Int, busy_timeout_ms : Int = 5000) -> Result[Db, SqliteError] {
@@ -319,12 +385,17 @@ pub fn Db::open_with_flags(world : World, path : String, flags : Int, busy_timeo
   if access != OPEN_READONLY && access != OPEN_READWRITE && access != (OPEN_READWRITE | OPEN_CREATE) {
     return Err(sqlite_error(SQLITE_MISUSE, "bad parameter or other API misuse"))
   }
-  let (path, access, unix_excl) = if (flags & OPEN_URI) != 0 {
+  let (path, access, unix_excl, wal_shm) = if (flags & OPEN_URI) != 0 {
     match strs::strip_prefix(path, "file:") {
       Some(uri) => parse_db_uri(uri, access)?
-      None => (path, access, false)
+      None => (path, access, false, false)
     }
-  } else { (path, access, false) }
+  } else { (path, access, false, false) }
+  if wal_shm {
+    if unix_excl { return Err(sqlite_error(SQLITE_CANTOPEN, "pion_wal_shm is not supported with unix-excl")) }
+    if fs::is_windows() { return Err(sqlite_error(SQLITE_CANTOPEN, "pion_wal_shm is not supported on Windows")) }
+    if path == ":memory:" || path == "" { return Err(sqlite_error(SQLITE_CANTOPEN, "pion_wal_shm is not supported for in-memory or temporary databases")) }
+  }
   let readonly = access == OPEN_READONLY
   let create = (access & OPEN_CREATE) != 0
   if path == ":memory:" || path == "" {
@@ -334,12 +405,15 @@ pub fn Db::open_with_flags(world : World, path : String, flags : Int, busy_timeo
     db.catalog.allow_os_random(world)
     return Ok(db)
   }
-  let storage = match sqlite_storage::FileStorage::open_shared(world, path, !readonly, create, unix_excl=unix_excl) {
+  let storage = match sqlite_storage::FileStorage::open_shared(world, path, !readonly, create, unix_excl=unix_excl, wal_shm=wal_shm) {
     Ok(storage) => storage
-    Err(Io(_)) => return Err(sqlite_error(SQLITE_CANTOPEN, "unable to open database file"))
+    Err(Io(msg)) => {
+      let text = if strs::strip_prefix(msg, "cannot mix") is Some(_) { msg } else { "unable to open database file" }
+      return Err(sqlite_error(SQLITE_CANTOPEN, text))
+    }
     Err(Corrupt) => return Err(sqlite_error(SQLITE_CORRUPT, "database disk image is malformed"))
   }
-  let opened = open_file_connection(storage, readonly, busy_timeout_ms, unix_excl)
+  let opened = open_file_connection(storage, readonly, busy_timeout_ms, unix_excl, wal_shm)
   match opened {
     Ok(db) => {
       db.catalog.allow_vacuum_into(world)
@@ -394,9 +468,31 @@ fn readonly_rollback_error() -> SqliteError {
   SqliteError::{ code: SQLITE_READONLY, message: "attempt to write a readonly database", extended_code: SQLITE_READONLY_ROLLBACK }
 }
 
-fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, timeout_ms : Int, unix_excl : Bool) -> Result[Db, SqliteError] {
+fn begin_shm_read_raw(native : sqlite_storage::FileStorage, conn : sqlite_storage::ShmConn) -> Result[sqlite_storage::ShmReadSnapshot, SqliteError] {
+  sql_result(storage_result(native.refresh_wal_fd()))?
+  let page_size = sql_result(storage_result(sqlite_storage::read_main_page_size(native as dyn sqlite_storage::Storage)))?
+  match sql_result(storage_result(sqlite_storage::wal_try_begin_read(conn, page_size)))? {
+    ReadReady(snap) => Ok(snap)
+    ReadBusy => Err(sqlite_error(SQLITE_BUSY, "database is locked"))
+    ReadBusyRecovery => Err(busy_recovery_error())
+    ReadProtocolError => Err(sqlite_error(SQLITE_PROTOCOL, "database is locked"))
+  }
+}
+
+fn attach_shm_for_read(native : sqlite_storage::FileStorage) -> Result[sqlite_storage::ShmConn, SqliteError] {
+  match sqlite_storage::ShmConn::attach(native, false, allow_empty_dms=false) {
+    Ok(Some(conn)) => Ok(conn)
+    Ok(None) => Err(sqlite_error(SQLITE_BUSY, "database is locked"))
+    Err(Io(msg)) => Err(sqlite_error(SQLITE_CANTOPEN, msg))
+    Err(Corrupt) => Err(sqlite_error(SQLITE_CORRUPT, "database disk image is malformed"))
+  }
+}
+
+fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, timeout_ms : Int, unix_excl : Bool, wal_shm : Bool = false) -> Result[Db, SqliteError] {
   let storage = file as dyn ConnectionFile
   let mut wal_locked = false
+  let mut shm_conn : Option[sqlite_storage::ShmConn] = None
+  let mut shm_snap : Option[sqlite_storage::ShmReadSnapshot] = None
   let _ = retry_locks(storage, timeout_ms, fn() {
     lock_file(storage, ReadMain, 0)?
     lock_file(storage, OpenLiveness, 0)?
@@ -408,21 +504,76 @@ fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, tim
       sql_result(storage_result(storage.recover()))?
     }
     if sql_result(storage_result(storage.is_wal_file()))? {
-      lock_file(storage, WalShm, 0)?
-      wal_locked = true
+      if wal_shm {
+        let conn = attach_shm_for_read(file)?
+        match begin_shm_read_raw(file, conn) {
+          Ok(snap) => { shm_conn = Some(conn); shm_snap = Some(snap) }
+          Err(err) => { let _ = conn.detach(); return Err(err) }
+        }
+      } else {
+        lock_file(storage, WalShm, 0)?
+        wal_locked = true
+      }
     }
     Ok(())
-  }, fn() { sql_result(storage_result(storage.unlock_main())) })?
-  sql_result(storage_result(file.read_initial_main_prefix()))?
-  let catalog = sql_result(StorageCatalog::open(file as dyn sqlite_storage::WalStorage, None, false, read_view=true, cache_clean_pages=true))?
-  if !readonly && catalog.journal_mode == "wal" { let _ = sql_result(storage_result(storage.open_wal_readers()))? }
-  let version = sql_result(storage_result(storage.version()))?
+  }, fn() {
+    if shm_snap is Some(s) { let _ = s.release(); shm_snap = None }
+    if shm_conn is Some(c) { let _ = c.detach(); shm_conn = None }
+    sql_result(storage_result(storage.unlock_main()))
+  })?
+  let mut shm_hdr : Option[Bytes] = None
+  let catalog_res = match shm_snap {
+    Some(snap) => {
+      shm_hdr = Some(snap.raw_hdr)
+      let pager = match sql_result(storage_result(sqlite_storage::Pager::open_shm_snapshot(file as dyn sqlite_storage::Storage, snap))) {
+        Ok(p) => p
+        Err(e) => {
+          let _ = snap.release()
+          if shm_conn is Some(c) { let _ = c.detach() }
+          let _ = storage.unlock_main()
+          return Err(e)
+        }
+      }
+      let opened = sql_result(StorageCatalog::open(file as dyn sqlite_storage::WalStorage, None, false, read_view=true, cache_clean_pages=true, initial_pager=Some(pager)))
+      let _ = snap.release()
+      opened
+    }
+    None => {
+      sql_result(storage_result(file.read_initial_main_prefix()))?
+      sql_result(StorageCatalog::open(file as dyn sqlite_storage::WalStorage, None, false, read_view=true, cache_clean_pages=true))
+    }
+  }
+  let catalog = match catalog_res {
+    Ok(c) => c
+    Err(err) => {
+      if shm_conn is Some(c) { let _ = c.detach() }
+      if wal_locked { let _ = storage.unlock_wal_shm() }
+      let _ = storage.unlock_main()
+      return Err(err)
+    }
+  }
+  if !wal_shm && !readonly && catalog.journal_mode == "wal" { let _ = sql_result(storage_result(storage.open_wal_readers()))? }
+  let version = match sql_result(storage_result(storage.version())) {
+    Ok(v) => v
+    Err(err) => {
+      if shm_conn is Some(c) { let _ = c.detach() }
+      if wal_locked { let _ = storage.unlock_wal_shm() }
+      let _ = storage.unlock_main()
+      return Err(err)
+    }
+  }
   if wal_locked { sql_result(storage_result(storage.unlock_wal_shm()))? }
-  sql_result(storage_result(storage.unlock_main()))?
+  if sql_result(storage_result(storage.unlock_main())) is Err(err) {
+    if shm_conn is Some(c) { let _ = c.detach() }
+    return Err(err)
+  }
   let added_steps = [0L]
+  let shm_session : Option[dyn ShmSession] = if wal_shm {
+    Some(NativeShmSession::{ native: file, conn: shm_conn, last_hdr: shm_hdr, snap: None } as dyn ShmSession)
+  } else { None }
   Ok(Db::{
     catalog, parse_cache: SqlParseCache::new(), physical_io: Some(fn(reset) { file.io_stats(reset=reset) }), close_file: Some(fn(_unlink_wal) { sql_result(storage_result(file.close())) }), codec: None,
-    file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, exclusive_lock: false, wal_reader: false, wal_shm: false, unix_excl: if unix_excl { Some(file) } else { None } }),
+    file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, exclusive_lock: false, wal_reader: false, wal_shm: false, wal_shm_mode: wal_shm, shm_session, unix_excl: if unix_excl { Some(file) } else { None } }),
     filename: file.filename(), readonly, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, added_steps, add_steps: Some(vm_step_adder(added_steps)), schema_used: false, busy_timeout_ms: normalize_timeout(timeout_ms), lock_budget_ms: 0, temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, open_stmts: 0, closing: false, closed: false,
   })
 }
@@ -488,10 +639,14 @@ pub fn Db::close(self : Db) -> Result[Unit, SqliteError] {
   }
   let checkpoint = if !catalog.failed && !self.readonly && (catalog.writer is Wal(_) || catalog.journal_mode == "wal") {
     match self.file {
-      Some(file) => self.close_file_checkpoint(file)
-      None => Ok(())
+      Some(file) if !file.wal_shm_mode => self.close_file_checkpoint(file)
+      _ => Ok(())
     }
   } else { Ok(()) }
+  let shm_detach = match self.file {
+    Some(file) if file.shm_session is Some(sess) => sess.detach_all()
+    _ => Ok(())
+  }
   catalog.close_snapshot()
   let mut unlink_nonfile_wal = false
   let wal_status = match catalog.writer {
@@ -518,6 +673,7 @@ pub fn Db::close(self : Db) -> Result[Unit, SqliteError] {
   release?
   sql_result(storage_result(wal_status))?
   checkpoint?
+  shm_detach?
   file_status
 }
 
@@ -633,7 +789,22 @@ fn Db::pin_read(self : Db, file : FileConnection) -> Result[Unit, SqliteError] {
   Ok(())
 }
 
+fn Db::begin_shm_read(self : Db, file : FileConnection) -> Result[Unit, SqliteError] {
+  guard file.shm_session is Some(sess) else { return Err(sqlite_error(SQLITE_CANTOPEN, "missing shared WAL session")) }
+  let (pager, changed) = sess.begin_read(self.catalog.committed, self.cache_size)?
+  if changed {
+    self.data_version = self.data_version + 1L
+    sql_result(self.catalog.refresh_shm_view(pager))?
+  } else {
+    self.catalog.committed = pager
+  }
+  Ok(())
+}
+
 fn Db::release_read_locks(self : Db, file : FileConnection) -> Result[Unit, SqliteError] {
+  if !self.has_read_snapshot() && file.shm_session is Some(sess) {
+    sess.release_snap()?
+  }
   if !self.has_read_snapshot() && file.wal_reader {
     sql_result(storage_result(file.storage.unlock_wal_readers()))?
     file.wal_reader = false
@@ -668,10 +839,16 @@ fn Db::refresh_file(
   // Only a held exclusive main-file view fences other Pion handles as well
   // as other processes. WAL's shared guard alone cannot prove this.
   if file.exclusive_lock && file.main_lock is MainExclusive && !upgrading { return Ok(()) }
+  if file.wal_shm_mode && self.catalog.journal_mode == "wal" {
+    return self.begin_shm_read(file)
+  }
   let mut current = sql_result(storage_result(file.storage.version_against(Some(file.version), file.wal_shm)))?
   // If this connection was in rollback mode without WalShm and the main header
   // transitioned to WAL, acquire WalShm BEFORE touching -wal or refreshing Pager.
   if !file.wal_shm && current.is_main_wal() {
+    if file.wal_shm_mode {
+      return self.begin_shm_read(file)
+    }
     let had_shared_main = file.main_lock is MainShared
     if had_shared_main { file.unlock_main_view()? }
     lock_file(file.storage, WalShm, timeout_ms)?
@@ -752,7 +929,10 @@ fn Db::with_file_view[T](
   let attempt = fn() -> Result[Unit, SqliteError] {
     // The WalShm guard holds EXCLUSIVE on the main file, so take it before SHARED.
     let was_wal = self.catalog.journal_mode == "wal"
-    if was_wal && !file.wal_shm {
+    if file.wal_shm_mode && was_wal && (reserve || exclusive || use_writer) {
+      return Err(sqlite_error(SQLITE_BUSY, "database is locked"))
+    }
+    if was_wal && !file.wal_shm && !file.wal_shm_mode {
       lock_file(storage, WalShm, step_ms)?
       file.wal_shm = true
     }
@@ -762,9 +942,15 @@ fn Db::with_file_view[T](
     // As sqlite3WalBeginWriteTransaction: with a snapshot open, take the write lock, then compare.
     if !fresh { take_reserved()? }
     self.refresh_file(file, step_ms, upgrading=reserve, recover_hot_journal=if was_wal { Some(check_hot_journal) } else { None })?
+    if file.wal_shm_mode && self.catalog.journal_mode == "wal" && (reserve || exclusive || use_writer) {
+      return Err(sqlite_error(SQLITE_BUSY, "database is locked"))
+    }
     take_reserved()
   }
   let release_attempt = fn() -> Result[Unit, SqliteError] {
+    if !self.has_read_snapshot() && file.shm_session is Some(sess) {
+      let _ = sess.release_snap()
+    }
     if !had_wal_shm && file.wal_shm {
       sql_result(storage_result(storage.unlock_wal_shm()))?
       file.wal_shm = false
@@ -1433,16 +1619,24 @@ fn Db::run_statement(
         None => return self.run_unlocked(stmt, params, activity, step_counter, select_cache, dml_cache)
       }
     }
-    if key == "journal_mode" && arg is Some(_) && !self.is_readonly() && self.file is Some(file) {
+    if key == "journal_mode" && arg is Some(_) && self.file is Some(file) {
       if pragma_argument(arg) is Some(expr) {
         let target = pragma_text_arg(expr)
-        if target == self.catalog.journal_mode && (target == "wal" || target == "delete" || target == "truncate" || target == "persist" || target == "memory") {
-          let still_same = self.with_file_view(file, false, false, false, fn() {
-            Ok(target == self.catalog.journal_mode)
-          })?
-          if still_same {
-            if step_counter is Some(sc) { sc.steps = sc.steps + 1L }
-            return self.pragma_result(["journal_mode"], [[sqlite_sql::Value::Text(self.catalog.journal_mode)]])
+        if file.wal_shm_mode && self.catalog.journal_mode != "wal" && target == "wal" {
+          return Err(if self.is_readonly() { readonly_error() } else { sqlite_error(SQLITE_BUSY, "database is locked") })
+        }
+        if !self.is_readonly() {
+          if file.wal_shm_mode && self.catalog.journal_mode == "wal" && target != "wal" {
+            return Err(sqlite_error(SQLITE_ERROR, "leaving WAL mode is not supported with pion_wal_shm yet"))
+          }
+          if target == self.catalog.journal_mode && (target == "wal" || target == "delete" || target == "truncate" || target == "persist" || target == "memory") {
+            let still_same = self.with_file_view(file, false, false, false, fn() {
+              Ok(target == self.catalog.journal_mode)
+            })?
+            if still_same {
+              if step_counter is Some(sc) { sc.steps = sc.steps + 1L }
+              return self.pragma_result(["journal_mode"], [[sqlite_sql::Value::Text(self.catalog.journal_mode)]])
+            }
           }
         }
       }
@@ -2165,6 +2359,9 @@ fn Db::connection_pragma(self : Db, name : String, arg : Option[sqlite_sql::Prag
     "locking_mode" => {
       if expr is Some(value) {
         let mode = pragma_text_arg(value)
+        if mode == "exclusive" && self.file is Some(file) && file.wal_shm_mode {
+          return Some(Err(sqlite_error(SQLITE_ERROR, "locking_mode=EXCLUSIVE is not supported with pion_wal_shm yet")))
+        }
         if mode == "normal" || mode == "exclusive" { self.locking_mode = mode }
       }
       Some(self.pragma_result(["locking_mode"], [[sqlite_sql::Value::Text(self.locking_mode)]]))

@@ -1323,6 +1323,166 @@ def check_text_order(oracle, exe, directory):
     print("text order: UTF-8, UTF-16le and UTF-16be files written by C, Pion and both in turn; same rows and integrity_check=ok on both sides", flush=True)
 
 
+def check_wal_shm_w1b(oracle, exe, directory):
+    """W1b shared WAL-index (-shm) cross-process random interleaving and crash matrix."""
+    import random
+    if os.name == "nt":
+        return
+    # 1. Random interleaving: C writer/checkpointer + 2 Pion pion_wal_shm=1 reader processes
+    #    (proc A has 2 connections in the same process, proc B has 1 connection).
+    for seed in (101, 202, 303):
+        rng = random.Random(seed)
+        db = directory / f"shm-w1b-{seed}.db"
+        c_proc = subprocess.Popen(
+            [oracle, "-batch", "-bail", "-noheader", str(db)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+        )
+        p_a = None
+        p_b = None
+        try:
+            c_proc.stdin.write(
+                "PRAGMA journal_mode=WAL;\nPRAGMA wal_autocheckpoint=0;\n"
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);\n"
+                "INSERT INTO t VALUES(1, 10);\nSELECT 'READY', count(*) FROM t;\n"
+            )
+            c_proc.stdin.flush()
+            while True:
+                ln = c_proc.stdout.readline()
+                assert ln, "C writer exited early"
+                if ln.strip() == "READY|1":
+                    break
+            committed = [(1, 10)]  # list of (count, sum_v)
+            next_id = 2
+            p_a = subprocess.Popen([exe, "shm-reader", str(db), "2"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+            p_b = subprocess.Popen([exe, "shm-reader", str(db), "1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+            readers = [(p_a, 0), (p_a, 1), (p_b, 0)]
+            in_tx = [False, False, False]
+            tx_snap = [None, None, None]
+            tx_floor = [0, 0, 0]
+
+            def ask_pion(ri, sql):
+                proc, cid = readers[ri]
+                proc.stdin.write(f"{cid}\t{sql}\n")
+                proc.stdin.flush()
+                ln = proc.stdout.readline()
+                assert ln, f"seed {seed} reader {ri} died on {sql}: {proc.stderr.read()}"
+                parts = ln.strip().split(" ", 1)
+                return int(parts[0]), (parts[1] if len(parts) > 1 else "")
+
+            def run_c(sql):
+                c_proc.stdin.write(sql + "\nSELECT 'C_DONE';\n")
+                c_proc.stdin.flush()
+                out = []
+                while True:
+                    ln = c_proc.stdout.readline()
+                    assert ln, f"seed {seed} C died on {sql}"
+                    if ln.strip() == "C_DONE":
+                        break
+                    out.append(ln.strip())
+                return out
+
+            for step in range(80):
+                op = rng.randint(0, 9)
+                if op < 3:
+                    # C writes a new row
+                    val = rng.randint(1, 50)
+                    run_c(f"INSERT INTO t VALUES({next_id}, {val});")
+                    next_id += 1
+                    prev_cnt, prev_sum = committed[-1]
+                    committed.append((prev_cnt + 1, prev_sum + val))
+                elif op == 3:
+                    # C runs one of the 4 checkpoint modes
+                    mode = rng.choice(["PASSIVE", "FULL", "RESTART", "TRUNCATE"])
+                    run_c(f"PRAGMA wal_checkpoint({mode});")
+                else:
+                    ri = rng.randint(0, 2)
+                    if not in_tx[ri] and rng.randint(0, 1) == 0:
+                        code, _ = ask_pion(ri, "BEGIN")
+                        assert code == 0, (seed, step, ri, code)
+                        in_tx[ri] = True
+                        tx_snap[ri] = None
+                        tx_floor[ri] = len(committed) - 1
+                    elif in_tx[ri] and rng.randint(0, 2) == 0:
+                        code, _ = ask_pion(ri, "COMMIT")
+                        assert code == 0, (seed, step, ri, code)
+                        in_tx[ri] = False
+                        tx_snap[ri] = None
+                    else:
+                        floor_idx = tx_floor[ri] if in_tx[ri] else len(committed) - 1
+                        code, body = ask_pion(ri, "SELECT count(*), coalesce(sum(v),0) FROM t")
+                        assert code in (0, 5), f"seed {seed} step {step} reader {ri} unexpected code={code} body={body!r}"
+                        if code == 0:
+                            cnt, total = (int(x) for x in body.split("|"))
+                            state = (cnt, total)
+                            if in_tx[ri]:
+                                if tx_snap[ri] is None:
+                                    assert state in committed[floor_idx:], (seed, step, ri, state, committed[floor_idx:])
+                                    tx_snap[ri] = state
+                                else:
+                                    assert state == tx_snap[ri], f"snapshot drifted inside tx: {state} != {tx_snap[ri]}"
+                            else:
+                                assert state in committed[floor_idx:], (seed, step, ri, state, committed[floor_idx:])
+            for ri in range(3):
+                if in_tx[ri]:
+                    code, _ = ask_pion(ri, "COMMIT")
+                    assert code == 0
+            p_a.stdin.write("0\tQUIT\n"); p_a.stdin.flush(); p_a.wait(timeout=10)
+            p_b.stdin.write("0\tQUIT\n"); p_b.stdin.flush(); p_b.wait(timeout=10)
+            c_proc.stdin.close(); assert c_proc.wait(timeout=10) == 0
+            final_check = run(oracle, "-batch", "-bail", "-noheader", str(db), stdin="PRAGMA integrity_check; SELECT count(*), sum(v) FROM t;")
+            exp_cnt, exp_sum = committed[-1]
+            assert final_check == f"ok\n{exp_cnt}|{exp_sum}\n", (seed, final_check, committed[-1])
+        finally:
+            for proc in (p_a, p_b, c_proc):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    # 2. Crash matrix: kill Pion pion_wal_shm=1 reader by exact PID while holding WAL read snapshot;
+    #    then C opens, reads, writes, integrity_check=ok, zero lost rows.
+    cdb = directory / "shm-w1b-crash.db"
+    c_holder = subprocess.Popen(
+        [oracle, "-batch", "-bail", "-noheader", str(cdb)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+    )
+    try:
+        c_holder.stdin.write("PRAGMA journal_mode=WAL;\nPRAGMA wal_autocheckpoint=0;\nCREATE TABLE t(id INTEGER PRIMARY KEY);\nINSERT INTO t VALUES(1);\nSELECT 'READY';\n")
+        c_holder.stdin.flush()
+        while c_holder.stdout.readline().strip() != "READY":
+            pass
+        expected_rows = 1
+        for k in range(5):
+            victim = subprocess.Popen([exe, "shm-reader", str(cdb), "1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+            try:
+                victim.stdin.write("0\tBEGIN\n0\tSELECT count(*) FROM t\n")
+                victim.stdin.flush()
+                assert victim.stdout.readline().strip().startswith("0")
+                assert victim.stdout.readline().strip() == f"0 {expected_rows}"
+                # Kill victim by exact PID while holding Read 1..4 shared lock!
+                os.kill(victim.pid, signal.SIGKILL)
+                victim.wait(timeout=5)
+            finally:
+                if victim.poll() is None:
+                    victim.kill()
+                    victim.wait()
+            expected_rows += 1
+            c_holder.stdin.write(f"INSERT INTO t VALUES({expected_rows});\nPRAGMA wal_checkpoint(TRUNCATE);\nSELECT 'OK', count(*) FROM t;\n")
+            c_holder.stdin.flush()
+            while True:
+                ln = c_holder.stdout.readline().strip()
+                if ln == f"OK|{expected_rows}":
+                    break
+        c_holder.stdin.close()
+        assert c_holder.wait(timeout=10) == 0
+        out = run(oracle, "-batch", "-bail", "-noheader", str(cdb), stdin="PRAGMA integrity_check; SELECT count(*) FROM t;")
+        assert out == f"ok\n{expected_rows}\n", out
+    finally:
+        if c_holder.poll() is None:
+            c_holder.kill()
+            c_holder.wait()
+    print("W1b pion_wal_shm=1: 3-seed random interleaving (3 readers + C writer/ckpt) and 5-round SIGKILL crash matrix passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pionc", default="pionc")
@@ -1384,6 +1544,7 @@ def main():
         check_text_order(args.oracle, exe, directory)
         check_unix_excl(args.oracle, exe, directory)
         check_unix_excl_sidecars(args.oracle, exe, directory)
+        check_wal_shm_w1b(args.oracle, exe, directory)
         check_process_lock_entry(args.oracle, exe, directory)
         check_wal_peer_same_page_update(args.oracle, exe, directory)
         check_wal_cross_process_idle_close(args.oracle, exe, directory)
