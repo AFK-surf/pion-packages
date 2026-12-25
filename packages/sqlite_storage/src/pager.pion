@@ -23,40 +23,50 @@ struct ChainEnd {
   bytes : Bytes
 }
 
-// Whole pages live in `slots` and partial chain ends live in `ends`, indexed by
-// the same set and way. At any index, at most one of `slots[i]` and `ends[i]` is
-// `Some`, and a page number appears at most once across both arrays. Every rule
-// that drops or replaces a page (a commit's `put`, a copy for a pinned reader, a
-// new or resized cache) therefore does the same to a chain end, with no second
-// invalidation path. `ends` is allocated lazily on the first `put_end` so
-// workloads without partial overflow reads pay no extra work in `entry`/`put_entry`.
+// The clean pages, in sets of up to eight slots. A page number picks the set, and
+// the slots of a set are searched in order.
+//
+// Slot `i` holds `tags[i]`, `entries[i]`, `nodes[i]`, and (when `ends` has been
+// allocated) `ends[i]`. A free slot has tag 0, and free slots are always a suffix
+// of their set. An occupied slot packs the page number in the low 32 bits and a
+// referenced bit at bit 32 (`1 << 32`), and holds either a whole page in
+// `entries[i]` (with an optional non-empty parsed header in `nodes[i]`) or a
+// partial overflow tail in `ends[i]`, never both. A page number appears at most
+// once across both arrays, so every invalidation, eviction, copy and resize
+// handles whole pages and chain ends identically. New slots start unreferenced
+// and are marked referenced on a subsequent hit so one-time scan pages are
+// evicted before reused pages.
+//
+// The slot arrays start empty, allocate one set (up to eight slots) on the first
+// insert, and double the number of sets on demand up to `max_capacity`. `ends` is
+// allocated lazily on the first `put_end` so workloads without partial overflow
+// reads pay no extra allocation or work on the hot path.
+//
+// Every entry must have a page number that `valid_page_number` accepts: a B-tree
+// read checks it only when the page is not here.
 struct PageCache {
-  mut slots : FixedArray[Option[CachedPage]]
+  mut tags : FixedArray[UInt64]
+  mut hands : FixedArray[Int]
+  mut entries : FixedArray[Option[CachedPage]]
+  mut nodes : FixedArray[Option[BtreePage]]
   mut ends : FixedArray[Option[ChainEnd]]
   mut ways : Int
   mut set_mask : UInt
+  mut last_slot : Int
   max_capacity : Int
 }
 
 fn PageCache::new(capacity : Int) -> PageCache {
-  if capacity <= 0 {
-    return PageCache::{
-      slots: FixedArray::make(0, None),
-      ends: FixedArray::make(0, None),
-      ways: 0,
-      set_mask: 0U,
-      max_capacity: 0,
-    }
-  }
-  let ways = if capacity >= 4 { 4 } else { capacity }
-  let sets = capacity / ways
+  let ways = cache_ways(capacity)
   PageCache::{
-    slots: FixedArray::make(0, None),
-    ends: FixedArray::make(0, None),
-    ways: 0,
-    set_mask: 0U,
-    max_capacity: sets * ways,
+    tags: FixedArray::make(0, 0UL), hands: FixedArray::make(0, 0), entries: FixedArray::make(0, None),
+    nodes: FixedArray::make(0, None), ends: FixedArray::make(0, None),
+    ways: 0, set_mask: 0U, last_slot: -1, max_capacity: if ways == 0 { 0 } else { capacity / ways * ways },
   }
+}
+
+fn cache_ways(capacity : Int) -> Int {
+  if capacity <= 0 { 0 } else if capacity >= 8 { 8 } else { capacity }
 }
 
 fn PageCache::capacity(self : PageCache) -> Int {
@@ -68,97 +78,173 @@ fn PageCache::get(self : PageCache, page : UInt) -> Option[Bytes] {
 }
 
 fn PageCache::entry(self : PageCache, page : UInt) -> Option[CachedPage] {
-  if self.ways == 0 { return None }
-  let base = (page & self.set_mask).to_int() * self.ways
-  let mut w = 0
-  while w < self.ways {
-    let hit = self.slots[base + w]
-    if hit is Some(entry) && entry.number == page {
-      if w > 0 {
-        let mut j = w
-        while j > 0 {
-          self.slots[base + j] = self.slots[base + j - 1]
-          j = j - 1
-        }
-        self.slots[base] = hit
-        if self.ends.length() > 0 {
-          let mut k = w
-          while k > 0 {
-            self.ends[base + k] = self.ends[base + k - 1]
-            k = k - 1
-          }
-          self.ends[base] = None
-        }
-      }
-      return Some(entry)
+  let at = self.find(page)
+  if at < 0 { None } else { self.entries[at] }
+}
+
+// The slot of a page (marking it referenced), or -1.
+fn PageCache::find(self : PageCache, page : UInt) -> Int {
+  let ways = self.ways
+  if ways == 0 || page == 0U { return -1 }
+  let want = page.to_uint64()
+  let mut at = (page & self.set_mask).to_int() * ways
+  let end = at + ways
+  while at < end {
+    let tag = self.tags[at]
+    if (tag & 0xFFFFFFFFUL) == want {
+      if tag == want { self.tags[at] = want | 0x100000000UL }
+      return at
     }
-    w = w + 1
+    at = at + 1
   }
-  None
+  -1
 }
 
 // The first `length` bytes of the last page of a chain, from its slot or from the
 // whole page. Two records of a damaged file can claim one page with different lengths.
 fn PageCache::chain_end(self : PageCache, page : UInt, length : Int) -> Option[ChainEnd] {
-  if self.ways == 0 { return None }
-  let base = (page & self.set_mask).to_int() * self.ways
-  let has_ends = self.ends.length() > 0
-  let mut w = 0
-  while w < self.ways {
-    let hit = self.slots[base + w]
-    if hit is Some(entry) && entry.number == page {
-      if w > 0 { self.move_to_front(base, w, hit, None) }
-      return Some(ChainEnd::{ number: page, bytes: entry.bytes })
-    }
-    if has_ends {
-      let end_hit = self.ends[base + w]
-      if end_hit is Some(end) && end.number == page {
-        if end.bytes.length() >= length {
-          if w > 0 { self.move_to_front(base, w, None, end_hit) }
-          return Some(end)
-        }
-        return None
-      }
-    }
-    w = w + 1
+  let at = self.find(page)
+  if at < 0 { return None }
+  if self.entries[at] is Some(entry) {
+    return Some(ChainEnd::{ number: page, bytes: entry.bytes })
+  }
+  if self.ends.length() > 0 && self.ends[at] is Some(end) && end.bytes.length() >= length {
+    return Some(end)
   }
   None
 }
 
 fn PageCache::contains(self : PageCache, page : UInt) -> Bool {
-  if self.ways == 0 { return false }
-  let base = (page & self.set_mask).to_int() * self.ways
-  let has_ends = self.ends.length() > 0
-  let mut w = 0
-  while w < self.ways {
-    if self.slots[base + w] is Some(entry) && entry.number == page { return true }
-    if has_ends && self.ends[base + w] is Some(end) && end.number == page { return true }
-    w = w + 1
+  let ways = self.ways
+  if ways == 0 || page == 0U { return false }
+  let want = page.to_uint64()
+  let mut at = (page & self.set_mask).to_int() * ways
+  let end = at + ways
+  while at < end {
+    if (self.tags[at] & 0xFFFFFFFFUL) == want { return true }
+    at = at + 1
   }
   false
 }
 
-fn PageCache::move_to_front(
-  self : PageCache,
-  base : Int,
-  pos : Int,
-  slot : Option[CachedPage],
-  end : Option[ChainEnd],
-) -> Unit {
-  let mut j = pos
-  while j > 0 {
-    self.slots[base + j] = self.slots[base + j - 1]
-    j = j - 1
-  }
-  self.slots[base] = slot
-  if self.ends.length() > 0 {
-    let mut k = pos
-    while k > 0 {
-      self.ends[base + k] = self.ends[base + k - 1]
-      k = k - 1
+fn PageCache::init_storage(self : PageCache) -> Unit {
+  let ways = cache_ways(self.max_capacity)
+  self.ways = ways
+  self.set_mask = 0U
+  self.tags = FixedArray::make(ways, 0UL)
+  self.hands = FixedArray::make(1, 0)
+  self.entries = FixedArray::make(ways, None)
+  self.nodes = FixedArray::make(ways, None)
+}
+
+fn PageCache::grow(self : PageCache) -> Bool {
+  let old_cap = self.tags.length()
+  if old_cap * 2 > self.max_capacity { return false }
+  let ways = self.ways
+  let new_cap = old_cap * 2
+  let new_sets = new_cap / ways
+  let new_mask = (new_sets - 1).to_uint()
+  let new_tags = FixedArray::make(new_cap, 0UL)
+  let new_hands = FixedArray::make(new_sets, 0)
+  let new_entries : FixedArray[Option[CachedPage]] = FixedArray::make(new_cap, None)
+  let new_nodes : FixedArray[Option[BtreePage]] = FixedArray::make(new_cap, None)
+  let has_ends = self.ends.length() > 0
+  let new_ends : FixedArray[Option[ChainEnd]] = if has_ends { FixedArray::make(new_cap, None) } else { self.ends }
+  for i in 0..<old_cap {
+    let tag = self.tags[i]
+    if tag != 0UL {
+      let dst_set = ((tag & 0xFFFFFFFFUL).to_uint() & new_mask).to_int()
+      let off = new_hands[dst_set]
+      new_hands[dst_set] = off + 1
+      let dst = dst_set * ways + off
+      new_tags[dst] = tag
+      new_entries[dst] = self.entries[i]
+      new_nodes[dst] = self.nodes[i]
+      if has_ends { new_ends[dst] = self.ends[i] }
     }
-    self.ends[base] = end
   }
+  for s in 0..<new_sets { new_hands[s] = 0 }
+  self.tags = new_tags
+  self.hands = new_hands
+  self.entries = new_entries
+  self.nodes = new_nodes
+  self.ends = new_ends
+  self.set_mask = new_mask
+  true
+}
+
+fn PageCache::evict(self : PageCache, set : Int, base : Int) -> Int {
+  let ways = self.ways
+  let mut hand = self.hands[set]
+  while true {
+    let i = base + hand
+    let tag = self.tags[i]
+    hand = hand + 1
+    if hand == ways { hand = 0 }
+    if (tag & 0x100000000UL) == 0UL {
+      self.hands[set] = hand
+      return i
+    }
+    self.tags[i] = tag & 0xFFFFFFFFUL
+  }
+  base
+}
+
+fn PageCache::reserve_slot(self : PageCache, page : UInt) -> Int {
+  if self.ways == 0 {
+    self.init_storage()
+    self.tags[0] = page.to_uint64()
+    return 0
+  }
+  let ways = self.ways
+  let want = page.to_uint64()
+  let mut set = (page & self.set_mask).to_int()
+  let mut base = set * ways
+  let mut at = -1
+  for i in base..<(base + ways) {
+    let tag = self.tags[i]
+    if tag == 0UL || (tag & 0xFFFFFFFFUL) == want {
+      at = i
+      break
+    }
+  }
+  while at < 0 && self.tags.length() * 2 <= self.max_capacity && self.grow() {
+    set = (page & self.set_mask).to_int()
+    base = set * ways
+    if self.tags[base + ways - 1] == 0UL {
+      let mut i = base
+      while self.tags[i] != 0UL { i = i + 1 }
+      at = i
+    }
+  }
+  if at < 0 { at = self.evict(set, base) }
+  self.tags[at] = want
+  at
+}
+
+// Reserve a slot for a page already known not to be present in the cache.
+fn PageCache::reserve_slot_absent(self : PageCache, page : UInt) -> Int {
+  if self.ways == 0 {
+    self.init_storage()
+    self.tags[0] = page.to_uint64()
+    return 0
+  }
+  let ways = self.ways
+  let mut set = (page & self.set_mask).to_int()
+  let mut base = set * ways
+  while self.tags[base + ways - 1] != 0UL && self.tags.length() * 2 <= self.max_capacity && self.grow() {
+    set = (page & self.set_mask).to_int()
+    base = set * ways
+  }
+  let at = if self.tags[base + ways - 1] != 0UL {
+    self.evict(set, base)
+  } else {
+    let mut i = base
+    while self.tags[i] != 0UL { i = i + 1 }
+    i
+  }
+  self.tags[at] = page.to_uint64()
+  at
 }
 
 fn PageCache::put(self : PageCache, page : UInt, bytes : Bytes) -> Unit {
@@ -166,97 +252,55 @@ fn PageCache::put(self : PageCache, page : UInt, bytes : Bytes) -> Unit {
 }
 
 fn PageCache::put_entry(self : PageCache, entry : CachedPage) -> Unit {
-  if self.max_capacity <= 0 { return }
-  let page = entry.number
-  if self.ways == 0 {
-    let ways = if self.max_capacity >= 4 { 4 } else { self.max_capacity }
-    let sets = self.max_capacity / ways
-    self.slots = FixedArray::make(sets * ways, None)
-    self.ways = ways
-    self.set_mask = (sets - 1).to_uint()
+  ignore(self.put_entry_at(entry, false))
+}
+
+fn PageCache::put_entry_at(self : PageCache, entry : CachedPage, absent : Bool) -> Int {
+  if self.max_capacity <= 0 || entry.number == 0U {
+    self.last_slot = -1
+    return -1
   }
-  let base = (page & self.set_mask).to_int() * self.ways
-  let mut pos = self.ways - 1
-  if self.ends.length() == 0 {
-    let mut w = 0
-    while w < self.ways {
-      match self.slots[base + w] {
-        Some(old) if old.number == page => {
-          pos = w
-          break
-        }
-        None => {
-          pos = w
-          break
-        }
-        _ => ()
-      }
-      w = w + 1
-    }
-    let mut j = pos
-    while j > 0 {
-      self.slots[base + j] = self.slots[base + j - 1]
-      j = j - 1
-    }
-    self.slots[base] = Some(entry)
-  } else {
-    let mut w = 0
-    while w < self.ways {
-      let old_slot = self.slots[base + w]
-      let old_end = self.ends[base + w]
-      if (old_slot is None && old_end is None) ||
-      (old_slot is Some(old) && old.number == page) ||
-      (old_end is Some(end) && end.number == page) {
-        pos = w
-        break
-      }
-      w = w + 1
-    }
-    self.move_to_front(base, pos, Some(entry), None)
-  }
+  let at = if absent { self.reserve_slot_absent(entry.number) } else { self.reserve_slot(entry.number) }
+  self.entries[at] = Some(entry)
+  self.nodes[at] = match entry.node { Some(node) if node.count != 0 => Some(node); _ => None }
+  if self.ends.length() > 0 { self.ends[at] = None }
+  self.last_slot = at
+  at
 }
 
 fn PageCache::put_end(self : PageCache, end : ChainEnd) -> Unit {
-  if self.max_capacity <= 0 { return }
-  let page = end.number
-  if self.ways == 0 {
-    let ways = if self.max_capacity >= 4 { 4 } else { self.max_capacity }
-    let sets = self.max_capacity / ways
-    self.slots = FixedArray::make(sets * ways, None)
-    self.ways = ways
-    self.set_mask = (sets - 1).to_uint()
-  }
+  if self.max_capacity <= 0 || end.number == 0U { return }
+  let at = self.reserve_slot(end.number)
   if self.ends.length() == 0 {
-    self.ends = FixedArray::make(self.slots.length(), None)
+    self.ends = FixedArray::make(self.tags.length(), None)
   }
-  let base = (page & self.set_mask).to_int() * self.ways
-  let mut pos = self.ways - 1
-  let mut w = 0
-  while w < self.ways {
-    let old_slot = self.slots[base + w]
-    let old_end = self.ends[base + w]
-    if (old_slot is None && old_end is None) ||
-    (old_slot is Some(old) && old.number == page) ||
-    (old_end is Some(old_e) && old_e.number == page) {
-      pos = w
-      break
-    }
-    w = w + 1
-  }
-  self.move_to_front(base, pos, None, Some(end))
+  self.entries[at] = None
+  self.nodes[at] = None
+  self.ends[at] = Some(end)
 }
 
+// Copy the entries and chain ends into `dst` without overwriting pages already
+// present there, cold slots first so hot ones survive when `dst` is smaller.
 fn PageCache::copy_into(self : PageCache, dst : PageCache) -> Unit {
   if self.ways == 0 || dst.max_capacity <= 0 { return }
   let has_ends = self.ends.length() > 0
-  let mut i = self.slots.length() - 1
-  while i >= 0 {
-    if self.slots[i] is Some(entry) {
-      if dst.entry(entry.number) is None { dst.put_entry(entry) }
-    } else if has_ends && self.ends[i] is Some(end) {
-      if !dst.contains(end.number) { dst.put_end(end) }
+  for i in 0..<self.entries.length() {
+    if (self.tags[i] & 0x100000000UL) == 0UL {
+      if self.entries[i] is Some(entry) {
+        if !dst.contains(entry.number) { dst.put_entry(entry) }
+      } else if has_ends && self.ends[i] is Some(end) {
+        if !dst.contains(end.number) { dst.put_end(end) }
+      }
     }
-    i = i - 1
+  }
+  for i in 0..<self.entries.length() {
+    if (self.tags[i] & 0x100000000UL) != 0UL {
+      if self.entries[i] is Some(entry) {
+        if !dst.contains(entry.number) { dst.put_entry(entry) }
+      } else if has_ends && self.ends[i] is Some(end) {
+        if !dst.contains(end.number) { dst.put_end(end) }
+      }
+    }
   }
 }
 
@@ -560,14 +604,18 @@ fn Pager::read_chain_end(self : Pager, page : UInt, length : Int) -> Result[Chai
 // The cache entry of a clean page, loaded when it is missing. The caller has
 // checked the page number, the dirty overlay and that the cache holds pages.
 fn Pager::clean_entry(self : Pager, page : UInt) -> Result[CachedPage, StorageError] {
-  if self.clean_pages.entry(page) is Some(hit) { return Ok(hit) }
-  self.load_entry(page)
+  let at = self.clean_pages.find(page)
+  if at >= 0 && self.clean_pages.entries[at] is Some(hit) {
+    self.clean_pages.last_slot = at
+    return Ok(hit)
+  }
+  self.load_entry(page, at < 0)
 }
 
 // Read a page that has no cache entry and give it one.
-fn Pager::load_entry(self : Pager, page : UInt) -> Result[CachedPage, StorageError] {
+fn Pager::load_entry(self : Pager, page : UInt, absent : Bool) -> Result[CachedPage, StorageError] {
   let loaded = CachedPage::{ number: page, bytes: self.read_clean_page(page)?, node: None }
-  self.clean_pages.put_entry(loaded)
+  ignore(self.clean_pages.put_entry_at(loaded, absent))
   Ok(loaded)
 }
 
