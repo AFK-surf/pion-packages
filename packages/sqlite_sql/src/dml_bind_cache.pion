@@ -1,6 +1,18 @@
 ///| Cached validation and static expression pre-binding for single-table prepared DML statements
-///| (`INSERT`, `UPDATE`, `DELETE`). Callers own schema/TEMP/extension version invalidation and
-///| rebuild the plan whenever main objects, temp schema, or extension registrations change.
+///| (`INSERT`, `UPDATE`, `DELETE`), including `INSERT ... SELECT`, `UPSERT`, `WITH`, and subqueries.
+
+enum BoundUpsertAction {
+  BoundDoNothing
+  BoundDoUpdate(
+    Array[(Array[String], Expr)],
+    Option[Expr],
+    Array[Array[Bool]],
+    Array[Array[Int]],
+    Array[String],
+    Bool,
+    Bool,
+  )
+}
 
 pub struct PreparedInsertPlan {
   schema : TableSchema
@@ -15,6 +27,14 @@ pub struct PreparedInsertPlan {
   bound_ret : Option[BoundReturning]
   unique_probe : UniqueProbePlan
   fast : InsertFastPlan
+  with_clause : Option[(WithClause, Array[Int])]
+  subquery_plan : Option[PreparedSelectPlan]
+  select_source : Option[PreparedSelectPlan]
+  planned_select : Option[SelectStmt]
+  upsert_targets : Array[UpsertTargetKind]
+  upsert_comb_cols : Array[BoundCol]
+  bound_upsert_actions : Array[BoundUpsertAction]
+  has_do_update : Bool
 }
 
 pub struct PreparedUpdatePlan {
@@ -22,11 +42,15 @@ pub struct PreparedUpdatePlan {
   alias : String
   target_cols : Array[BoundCol]
   source_aliases : Array[(String, String)]
+  planned_where : Option[Expr]
   bound_where : Option[Expr]
   bound_assignments : Array[(Array[String], Expr)]
   live_masks : Array[Array[Bool]]
   target_slots : Array[Array[BoundUpdateTarget]]
   upd_col_names : Array[String]
+  planned_order_by : Array[OrderByItem]
+  planned_limit : Option[Expr]
+  planned_offset : Option[Expr]
   ret_cols : Array[String]
   bound_ret : Option[BoundReturning]
   static_rowid : Option[StaticRowidPlan]
@@ -35,6 +59,8 @@ pub struct PreparedUpdatePlan {
   has_before_upd : Bool
   has_after_upd : Bool
   unique_probe : UniqueProbePlan
+  with_clause : Option[(WithClause, Array[Int])]
+  subquery_plan : Option[PreparedSelectPlan]
 }
 
 pub struct PreparedDeletePlan {
@@ -42,7 +68,11 @@ pub struct PreparedDeletePlan {
   alias : String
   bcols : Array[BoundCol]
   table_aliases : Array[(String, String)]
+  planned_where : Option[Expr]
   bound_where : Option[Expr]
+  planned_order_by : Array[OrderByItem]
+  planned_limit : Option[Expr]
+  planned_offset : Option[Expr]
   ret_cols : Array[String]
   bound_ret : Option[BoundReturning]
   static_rowid : Option[StaticRowidPlan]
@@ -50,6 +80,8 @@ pub struct PreparedDeletePlan {
   table_triggers : Array[TriggerSchema]
   has_before_del : Bool
   has_after_del : Bool
+  with_clause : Option[(WithClause, Array[Int])]
+  subquery_plan : Option[PreparedSelectPlan]
 }
 
 pub enum PreparedDmlPlan {
@@ -58,24 +90,155 @@ pub enum PreparedDmlPlan {
   DmlDelete(PreparedDeletePlan)
 }
 
-fn opt_expr_has_subquery(e : Option[Expr]) -> Bool {
-  match e { Some(x) => expr_has_subquery(x); None => false }
-}
-
 fn opt_expr_has_match(e : Option[Expr]) -> Bool {
   match e { Some(x) => where_needs_match_prep(x); None => false }
 }
 
-fn order_by_has_subquery(items : Array[OrderByItem]) -> Bool {
-  for ob in items { if expr_has_subquery(ob.expr) { return true } }
-  false
+fn new_dml_plan_build() -> SelectPlanBuild {
+  SelectPlanBuild::{ cores: [], slots: 0, fixed_scopes: Some(0), visited_views: [], error: None }
 }
 
-fn returning_has_subquery(items : Array[SelectItem]) -> Bool {
-  for item in items {
-    if item is Expr(e, _, _) && expr_has_subquery(e) { return true }
+fn dummy_empty_select_stmt() -> SelectStmt {
+  SelectStmt::{
+    update_cache_slot: None, plan_slot: None, with_clause: None, distinct: false,
+    columns: [], values_rows: None, from: None, where_clause: None, group_by: [],
+    having: None, windows: [], compound_terms: [], order_by: [], limit: None, offset: None,
   }
-  false
+}
+
+fn finish_dml_subquery_plan(b : SelectPlanBuild) -> Option[PreparedSelectPlan] {
+  if b.cores.length() == 0 && b.slots == 0 { return None }
+  Some(PreparedSelectPlan::{
+    stmt: dummy_empty_select_stmt(), cores: b.cores, once_slots: b.slots,
+    has_read_source: false, compound_merge: None,
+  })
+}
+
+fn plan_dml_expr[C : ReadCatalog](
+  catalog : C,
+  expr : Expr,
+  row_scope : OuterMeta,
+  ctes : Array[CteTable],
+  ext : CatalogExtHooks,
+  b : SelectPlanBuild,
+  allow_once : Bool,
+) -> Result[Expr, SqlError] {
+  if !expr_has_subquery(expr) { return Ok(expr) }
+  let site = SelectPlanScope::{
+    ctx: EvalCtx::empty().with_ext(ext).with_ctes(ctes),
+    changing: [],
+    fresh: None,
+    has_subquery: [false],
+  }
+  let planned = if allow_once {
+    plan_scoped_expr(catalog, expr, row_scope, site, b)
+  } else {
+    let sub_b = SelectPlanBuild::{
+      cores: b.cores, slots: b.slots, fixed_scopes: None,
+      visited_views: b.visited_views, error: b.error,
+    }
+    let res = plan_scoped_expr(catalog, expr, row_scope, site, sub_b)
+    b.slots = sub_b.slots
+    b.error = sub_b.error
+    res
+  }
+  if b.error is Some(e) { return Err(e) }
+  Ok(planned)
+}
+
+fn plan_dml_with_clause[C : ReadCatalog](
+  catalog : C,
+  wc : WithClause,
+  dml_stmt : Stmt,
+  ext : CatalogExtHooks,
+  b : SelectPlanBuild,
+) -> Result[(WithClause, Array[Int], Array[CteTable]), SqlError] {
+  let refs_opt = dml_table_references(dml_stmt)
+  if refs_opt is Some(refs) {
+    let expanding : Array[Option[Bool]] = Array::make(wc.ctes.length(), None)
+    for name in refs.by_first_use {
+      let idx = cte_index_by_name(wc.ctes, name)
+      if idx < 0 || expanding[idx] is Some(false) { continue }
+      let cte = wc.ctes[idx]
+      expanding[idx] = Some(true)
+      let first = cte_first_recursive_term(cte)
+      let base : Array[(CompoundOp, SelectStmt)] = []
+      let recursive : Array[SelectStmt] = []
+      for i, term in cte.query.compound_terms { if i < first { base.push(term) } else { recursive.push(term.1) } }
+      if find_circular_cte(wc, SelectStmt::{ ..cte.query, compound_terms: base }, expanding) is Some(found) {
+        return Err(Bind("circular reference: " + found))
+      }
+      expanding[idx] = Some(false)
+      for term in recursive {
+        if find_circular_cte(wc, SelectStmt::{ ..term, with_clause: cte.query.with_clause }, expanding) is Some(found) {
+          return Err(Bind("circular reference: " + found))
+        }
+      }
+    }
+  }
+  let order = collect_cte_order(wc, refs_opt, TableReferences::new(), None)
+  let defs : Array[CteDef] = []
+  for def in wc.ctes { defs.push(def) }
+  let ctes : Array[CteTable] = []
+  for idx in order {
+    let def = wc.ctes[idx]
+    let first_rec = cte_first_recursive_term(def)
+    let self_rec = if first_rec < def.query.compound_terms.length() { Some((def, first_rec)) } else { None }
+    let site = SelectPlanScope::{
+      ctx: EvalCtx::empty().with_ext(ext).with_ctes(ctes),
+      changing: [],
+      fresh: None,
+      has_subquery: [false],
+    }
+    let query = plan_select_node(catalog, def.query, site, b, self_cte=self_rec)?
+    defs[idx] = CteDef::{ ..def, query, recursive_from: Some(first_rec) }
+    let stub = planned_cte_stub(def, query, b.cores)?
+    validate_cte_width(def, stub.columns.length())?
+    ctes.push(stub)
+  }
+  Ok((WithClause::{ ..wc, ctes: defs }, order, ctes))
+}
+
+fn compile_bound_upsert_update(
+  schema : TableSchema,
+  table_triggers : Array[TriggerSchema],
+  bound_asgns : Array[(Array[String], Expr)],
+  bound_uw : Option[Expr],
+) -> Result[BoundUpsertAction, SqlError] {
+  let target_slots : Array[Array[Int]] = []
+  let upd_col_names : Array[String] = []
+  for a in bound_asgns {
+    let slots : Array[Int] = []
+    for ac in a.0 {
+      upd_col_names.push(ac)
+      match schema.find_column(ac) {
+        Some(idx) => slots.push(idx)
+        None => return Err(Bind("no such column: " + ac))
+      }
+    }
+    target_slots.push(slots)
+  }
+  let live_masks = compute_live_assignment_mask(schema, bound_asgns)
+  let (hbu, hau) = classify_table_triggers(table_triggers, 2, upd_col_names)
+  Ok(BoundDoUpdate(bound_asgns, bound_uw, live_masks, target_slots, upd_col_names, hbu, hau))
+}
+
+fn plan_dml_order_limit[C : ReadCatalog](
+  catalog : C,
+  order_by : Array[OrderByItem],
+  limit : Option[Expr],
+  offset : Option[Expr],
+  row_scope : OuterMeta,
+  ctes : Array[CteTable],
+  ext : CatalogExtHooks,
+  b : SelectPlanBuild,
+) -> Result[(Array[OrderByItem], Option[Expr], Option[Expr]), SqlError] {
+  let empty_scope = OuterMeta::{ cols: [], rowid_flags: [] }
+  let pob : Array[OrderByItem] = []
+  for ob in order_by { pob.push(OrderByItem::{ ..ob, expr: plan_dml_expr(catalog, ob.expr, row_scope, ctes, ext, b, true)? }) }
+  let pl = match limit { Some(l) => Some(plan_dml_expr(catalog, l, empty_scope, ctes, ext, b, true)?); None => None }
+  let po = match offset { Some(o) => Some(plan_dml_expr(catalog, o, empty_scope, ctes, ext, b, true)?); None => None }
+  Ok((pob, pl, po))
 }
 
 fn prepare_insert_plan[C : ReadCatalog + WriteCatalog](
@@ -83,44 +246,61 @@ fn prepare_insert_plan[C : ReadCatalog + WriteCatalog](
   ins : InsertStmt,
   ext : CatalogExtHooks,
 ) -> Result[Option[PreparedDmlPlan], SqlError] {
-  if ins.with_clause is Some(_) || ins.on_conflict.length() > 0 { return Ok(None) }
   if catalog.get_view(ins.table_name) is Some(_) { return Ok(None) }
   guard catalog.get_table(ins.table_name) is Some(schema) else {
     return Err(Bind("no such table: " + ins.table_name))
   }
-  if returning_has_subquery(ins.returning) { return Ok(None) }
-  match ins.source {
-    SelectSource(_) => return Ok(None)
-    DefaultValues => if ins.columns is Some(_) {
-      return Err(Syntax("DEFAULT VALUES cannot be used with column list", 0))
-    }
-    Values(vrows) => {
-      for vr in vrows {
-        for e in vr { if expr_has_subquery(e) { return Ok(None) } }
-      }
-    }
+  if ins.on_conflict.length() > 0 && ext_is_vtab(ext, schema.name) {
+    return Err(Runtime("UPSERT not implemented for virtual table \"" + schema.name + "\""))
+  }
+  if ins.source is DefaultValues && ins.columns is Some(_) {
+    return Err(Syntax("DEFAULT VALUES cannot be used with column list", 0))
   }
   let alias = match ins.table_alias { Some(a) => a; None => schema.name }
   let target_col_idxs = bind_insert_columns(schema, ins.columns)?
-  let base_eval_ctx = EvalCtx::empty().with_ext(ext)
-  if ins.source is Values(vrows) {
-    bind_insert_values(catalog, vrows, base_eval_ctx)?
-    for vr in vrows { check_insert_width(vr.length(), target_col_idxs.length())? }
+  let b = new_dml_plan_build()
+  let (with_clause, cte_stubs) = match ins.with_clause {
+    Some(wc) => {
+      let (pwc, order, stubs) = plan_dml_with_clause(catalog, wc, Insert(ins), ext, b)?
+      (Some((pwc, order)), stubs)
+    }
+    None => (None, [])
   }
-  let mut ret_cols : Array[String] = []
-  let mut bound_ret : Option[BoundReturning] = None
-  if ins.returning.length() > 0 {
-    let bcols = table_bound_cols(schema, alias)
-    let flags = [(alias, !schema.without_rowid)]
-    let (names, rexprs, _) = expand_select_list(ins.returning, bcols)?
-    for re in rexprs { validate_expr_ctx(catalog, re, bcols, flags, [], [], [], [], ext)? }
-    ret_cols = names
-    bound_ret = Some(BoundReturning::{ cols: bcols, exprs: bind_expr_list(rexprs, bcols), has_rid: !schema.without_rowid, alias })
-  }
-  let supplied : Array[Bool] = []
-  for _ in schema.columns { supplied.push(false) }
-  if !(ins.source is DefaultValues) {
-    for slot in target_col_idxs { if slot >= 0 { supplied[slot] = true } }
+  let base_eval_ctx = EvalCtx::empty().with_ext(ext).with_ctes(cte_stubs)
+  let empty_scope = OuterMeta::{ cols: [], rowid_flags: [] }
+  let mut planned_vrows_opt : Option[Array[Array[Expr]]] = None
+  let mut select_source : Option[PreparedSelectPlan] = None
+  let mut planned_select : Option[SelectStmt] = None
+  match ins.source {
+    DefaultValues => ()
+    Values(vrows) => {
+      bind_insert_values(catalog, vrows, base_eval_ctx)?
+      let pvrows : Array[Array[Expr]] = Array::with_capacity(vrows.length())
+      for vr in vrows {
+        check_insert_width(vr.length(), target_col_idxs.length())?
+        let prow : Array[Expr] = Array::with_capacity(vr.length())
+        for e in vr { prow.push(plan_dml_expr(catalog, e, empty_scope, cte_stubs, ext, b, true)?) }
+        pvrows.push(prow)
+      }
+      planned_vrows_opt = Some(pvrows)
+    }
+    SelectSource(sel) => {
+      if with_clause is None {
+        let sp = prepare_select_plan(catalog, sel, ext)?
+        let out_width = match planned_core_for(sp.stmt, sp) {
+          Some(core) => core.out_names.length()
+          None => planned_output(sp.stmt, sp.cores)?.0.length()
+        }
+        check_insert_width(out_width, target_col_idxs.length())?
+        select_source = Some(sp)
+      } else {
+        let site = SelectPlanScope::{ ctx: base_eval_ctx, changing: [], fresh: None, has_subquery: [false] }
+        let psel = plan_select_node(catalog, sel, site, b)?
+        let (out_names, _) = planned_output(psel, b.cores)?
+        check_insert_width(out_names.length(), target_col_idxs.length())?
+        planned_select = Some(psel)
+      }
+    }
   }
   let table_triggers = catalog.list_triggers(schema.name)
   let mut has_insert_trigger = false
@@ -132,14 +312,65 @@ fn prepare_insert_plan[C : ReadCatalog + WriteCatalog](
       match tr.timing { Before => has_before_ins = true; After => has_after_ins = true; InsteadOf => () }
     }
   }
+  let mut upsert_targets : Array[UpsertTargetKind] = []
+  let mut upsert_comb_cols : Array[BoundCol] = []
+  let bound_upsert_actions : Array[BoundUpsertAction] = []
+  let mut has_do_update = false
+  if ins.on_conflict.length() > 0 {
+    upsert_targets = validate_and_bind_upsert_clauses(catalog, schema, alias, ins.on_conflict, base_eval_ctx, None)?
+    upsert_comb_cols = upsert_bound_columns(schema, alias)
+    let upsert_scope = OuterMeta::{ cols: upsert_comb_cols, rowid_flags: [(alias, !schema.without_rowid)] }
+    for cl in ins.on_conflict {
+      match cl.action {
+        DoNothing => bound_upsert_actions.push(BoundDoNothing)
+        DoUpdate(assigns, uw) => {
+          has_do_update = true
+          let bound_asgns : Array[(Array[String], Expr)] = []
+          for a in assigns {
+            let pe = plan_dml_expr(catalog, a.1, upsert_scope, cte_stubs, ext, b, true)?
+            bound_asgns.push((a.0, prebind_expr_slots(pe, upsert_comb_cols)))
+          }
+          let bound_uw = match uw {
+            Some(we) => Some(prebind_expr_slots(plan_dml_expr(catalog, we, upsert_scope, cte_stubs, ext, b, true)?, upsert_comb_cols))
+            None => None
+          }
+          bound_upsert_actions.push(compile_bound_upsert_update(schema, table_triggers, bound_asgns, bound_uw)?)
+        }
+      }
+    }
+  }
+  let mut ret_cols : Array[String] = []
+  let mut bound_ret : Option[BoundReturning] = None
+  if ins.returning.length() > 0 {
+    let bcols = table_bound_cols(schema, alias)
+    let flags = [(alias, !schema.without_rowid)]
+    let ret_scope = OuterMeta::{ cols: bcols, rowid_flags: flags }
+    let (names, rexprs, _) = expand_select_list(ins.returning, bcols)?
+    let planned_rexprs : Array[Expr] = []
+    for re in rexprs {
+      validate_expr_ctx(catalog, re, bcols, flags, [], [], cte_stubs, [], ext)?
+      planned_rexprs.push(plan_dml_expr(catalog, re, ret_scope, cte_stubs, ext, b, false)?)
+    }
+    ret_cols = names
+    bound_ret = Some(BoundReturning::{ cols: bcols, exprs: bind_expr_list(planned_rexprs, bcols), has_rid: !schema.without_rowid, alias })
+  }
+  let supplied : Array[Bool] = []
+  for _ in schema.columns { supplied.push(false) }
+  if !(ins.source is DefaultValues) {
+    for slot in target_col_idxs { if slot >= 0 { supplied[slot] = true } }
+  }
   let unique_probe = compile_unique_probe_plan(schema, catalog.list_indexes(schema.name), None)
-  let vrows_opt = match ins.source { Values(vrows) => Some(vrows); _ => None }
+  let subquery_plan = finish_dml_subquery_plan(b)
+  let disallow_direct_fast = ins.on_conflict.length() > 0 || ins.with_clause is Some(_) || subquery_plan is Some(_)
   let fast = compile_insert_fast_plan(
-    schema, supplied, vrows_opt, has_before_ins || has_after_ins, bound_ret is Some(_), false, Some(unique_probe),
+    schema, supplied, planned_vrows_opt, has_before_ins || has_after_ins, bound_ret is Some(_), disallow_direct_fast, Some(unique_probe),
   )
+  note_plan_build(ext)
   Ok(Some(DmlInsert(PreparedInsertPlan::{
     schema, alias, target_col_idxs, supplied, table_triggers,
     has_insert_trigger, has_before_ins, has_after_ins, ret_cols, bound_ret, unique_probe, fast,
+    with_clause, subquery_plan, select_source, planned_select,
+    upsert_targets, upsert_comb_cols, bound_upsert_actions, has_do_update,
   })))
 }
 
@@ -148,7 +379,7 @@ fn prepare_update_plan[C : ReadCatalog + WriteCatalog](
   upd : UpdateStmt,
   ext : CatalogExtHooks,
 ) -> Result[Option[PreparedDmlPlan], SqlError] {
-  if upd.with_clause is Some(_) || upd.from is Some(_) { return Ok(None) }
+  if upd.from is Some(_) { return Ok(None) }
   if catalog.get_view(upd.table_name) is Some(_) { return Ok(None) }
   guard catalog.get_table(upd.table_name) is Some(schema) else {
     return Err(Bind("no such table: " + upd.table_name))
@@ -156,50 +387,68 @@ fn prepare_update_plan[C : ReadCatalog + WriteCatalog](
   if upd.returning.length() > 0 && ext_is_vtab(ext, schema.name) {
     return Err(Runtime("UPDATE RETURNING is not available on virtual tables"))
   }
-  if opt_expr_has_subquery(upd.where_clause) || opt_expr_has_match(upd.where_clause) ||
-  returning_has_subquery(upd.returning) || order_by_has_subquery(upd.order_by) ||
-  opt_expr_has_subquery(upd.limit) || opt_expr_has_subquery(upd.offset) {
-    return Ok(None)
-  }
-  for asgn in upd.assignments {
-    if expr_has_subquery(asgn.1) { return Ok(None) }
+  if opt_expr_has_match(upd.where_clause) { return Ok(None) }
+  let b = new_dml_plan_build()
+  let (with_clause, cte_stubs) = match upd.with_clause {
+    Some(wc) => {
+      let (pwc, order, stubs) = plan_dml_with_clause(catalog, wc, Update(upd), ext, b)?
+      (Some((pwc, order)), stubs)
+    }
+    None => (None, [])
   }
   let alias = match upd.table_alias { Some(a) => a; None => schema.name }
   let target_cols = table_bound_cols(schema, alias)
   let target_flags = [(alias, !schema.without_rowid)]
   let (eval_cols, eval_flags, source_aliases) =
-  bind_update_scope(catalog, schema, alias, upd, target_cols, target_flags, [], ext)?
-  if upd.where_clause is Some(w) {
-    validate_expr_ctx(catalog, w, eval_cols, eval_flags, [], [], [], [], ext, source_aliases)?
+  bind_update_scope(catalog, schema, alias, upd, target_cols, target_flags, cte_stubs, ext)?
+  let row_scope = OuterMeta::{ cols: eval_cols, rowid_flags: eval_flags }
+  let planned_where = match upd.where_clause {
+    Some(w) => {
+      validate_expr_ctx(catalog, w, eval_cols, eval_flags, [], [], cte_stubs, [], ext, source_aliases)?
+      Some(plan_dml_expr(catalog, w, row_scope, cte_stubs, ext, b, true)?)
+    }
+    None => None
   }
+  let bound_assignments : Array[(Array[String], Expr)] = []
+  for asgn in upd.assignments {
+    let pe = plan_dml_expr(catalog, asgn.1, row_scope, cte_stubs, ext, b, true)?
+    bound_assignments.push((asgn.0, prebind_expr_slots(pe, eval_cols)))
+  }
+  let (planned_order_by, planned_limit, planned_offset) =
+  plan_dml_order_limit(catalog, upd.order_by, upd.limit, upd.offset, row_scope, cte_stubs, ext, b)?
   let mut ret_cols : Array[String] = []
   let mut bound_ret : Option[BoundReturning] = None
   if upd.returning.length() > 0 {
+    let ret_scope = OuterMeta::{ cols: target_cols, rowid_flags: target_flags }
     let (names, rexprs, _) = expand_select_list(upd.returning, target_cols)?
-    for re in rexprs { validate_expr_ctx(catalog, re, target_cols, target_flags, [], [], [], [], ext)? }
+    let planned_rexprs : Array[Expr] = []
+    for re in rexprs {
+      validate_expr_ctx(catalog, re, target_cols, target_flags, [], [], cte_stubs, [], ext)?
+      planned_rexprs.push(plan_dml_expr(catalog, re, ret_scope, cte_stubs, ext, b, false)?)
+    }
     ret_cols = names
-    bound_ret = Some(BoundReturning::{ cols: target_cols, exprs: bind_expr_list(rexprs, target_cols), has_rid: !schema.without_rowid, alias })
+    bound_ret = Some(BoundReturning::{ cols: target_cols, exprs: bind_expr_list(planned_rexprs, target_cols), has_rid: !schema.without_rowid, alias })
   }
-  let bound_where = bind_opt_expr(upd.where_clause, eval_cols)
-  let bound_assignments : Array[(Array[String], Expr)] = []
-  for asgn in upd.assignments {
-    bound_assignments.push((asgn.0, prebind_expr_slots(asgn.1, eval_cols)))
-  }
+  let bound_where = bind_opt_expr(planned_where, eval_cols)
   let live_masks = compute_live_assignment_mask(schema, bound_assignments)
   let (target_slots, upd_col_names) = bind_update_targets(schema, bound_assignments)
   let static_rowid = if upd.index_hint is NoIndexHint {
-    build_static_rowid_plan(schema, alias, upd.where_clause, eval_cols, ext)
+    build_static_rowid_plan(schema, alias, planned_where, eval_cols, ext)
   } else { None }
   let static_index = if upd.index_hint is NoIndexHint && static_rowid is None {
-    build_static_index_plan(catalog, schema, alias, upd.where_clause, eval_cols, ext)
+    build_static_index_plan(catalog, schema, alias, planned_where, eval_cols, ext)
   } else { None }
   let table_triggers = catalog.list_triggers(schema.name)
   let (has_before_upd, has_after_upd) = classify_table_triggers(table_triggers, 2, upd_col_names)
   let unique_probe = compile_unique_probe_plan(schema, catalog.list_indexes(schema.name), None)
+  let subquery_plan = finish_dml_subquery_plan(b)
+  note_plan_build(ext)
   Ok(Some(DmlUpdate(PreparedUpdatePlan::{
-    schema, alias, target_cols: eval_cols, source_aliases, bound_where,
-    bound_assignments, live_masks, target_slots, upd_col_names, ret_cols, bound_ret,
+    schema, alias, target_cols: eval_cols, source_aliases, planned_where, bound_where,
+    bound_assignments, live_masks, target_slots, upd_col_names,
+    planned_order_by, planned_limit, planned_offset, ret_cols, bound_ret,
     static_rowid, static_index, table_triggers, has_before_upd, has_after_upd, unique_probe,
+    with_clause, subquery_plan,
   })))
 }
 
@@ -208,7 +457,6 @@ fn prepare_delete_plan[C : ReadCatalog + WriteCatalog](
   del : DeleteStmt,
   ext : CatalogExtHooks,
 ) -> Result[Option[PreparedDmlPlan], SqlError] {
-  if del.with_clause is Some(_) { return Ok(None) }
   if catalog.get_view(del.table_name) is Some(_) { return Ok(None) }
   guard catalog.get_table(del.table_name) is Some(schema) else {
     return Err(Bind("no such table: " + del.table_name))
@@ -216,38 +464,57 @@ fn prepare_delete_plan[C : ReadCatalog + WriteCatalog](
   if del.returning.length() > 0 && ext_is_vtab(ext, schema.name) {
     return Err(Runtime("DELETE RETURNING is not available on virtual tables"))
   }
-  if opt_expr_has_subquery(del.where_clause) || opt_expr_has_match(del.where_clause) ||
-  returning_has_subquery(del.returning) || order_by_has_subquery(del.order_by) ||
-  opt_expr_has_subquery(del.limit) || opt_expr_has_subquery(del.offset) {
-    return Ok(None)
+  if opt_expr_has_match(del.where_clause) { return Ok(None) }
+  let b = new_dml_plan_build()
+  let (with_clause, cte_stubs) = match del.with_clause {
+    Some(wc) => {
+      let (pwc, order, stubs) = plan_dml_with_clause(catalog, wc, Delete(del), ext, b)?
+      (Some((pwc, order)), stubs)
+    }
+    None => (None, [])
   }
   let alias = match del.table_alias { Some(a) => a; None => schema.name }
   let bcols = table_bound_cols(schema, alias)
   let flags = [(alias, !schema.without_rowid)]
   let table_aliases = [(alias, schema.name)]
-  if del.where_clause is Some(w) {
-    validate_expr_ctx(catalog, w, bcols, flags, [], [], [], [], ext, table_aliases)?
+  let row_scope = OuterMeta::{ cols: bcols, rowid_flags: flags }
+  let planned_where = match del.where_clause {
+    Some(w) => {
+      validate_expr_ctx(catalog, w, bcols, flags, [], [], cte_stubs, [], ext, table_aliases)?
+      Some(plan_dml_expr(catalog, w, row_scope, cte_stubs, ext, b, true)?)
+    }
+    None => None
   }
+  let (planned_order_by, planned_limit, planned_offset) =
+  plan_dml_order_limit(catalog, del.order_by, del.limit, del.offset, row_scope, cte_stubs, ext, b)?
   let mut ret_cols : Array[String] = []
   let mut bound_ret : Option[BoundReturning] = None
   if del.returning.length() > 0 {
     let (names, rexprs, _) = expand_select_list(del.returning, bcols)?
-    for re in rexprs { validate_expr_ctx(catalog, re, bcols, flags, [], [], [], [], ext, table_aliases)? }
+    let planned_rexprs : Array[Expr] = []
+    for re in rexprs {
+      validate_expr_ctx(catalog, re, bcols, flags, [], [], cte_stubs, [], ext, table_aliases)?
+      planned_rexprs.push(plan_dml_expr(catalog, re, row_scope, cte_stubs, ext, b, false)?)
+    }
     ret_cols = names
-    bound_ret = Some(BoundReturning::{ cols: bcols, exprs: bind_expr_list(rexprs, bcols), has_rid: !schema.without_rowid, alias })
+    bound_ret = Some(BoundReturning::{ cols: bcols, exprs: bind_expr_list(planned_rexprs, bcols), has_rid: !schema.without_rowid, alias })
   }
-  let bound_where = bind_opt_expr(del.where_clause, bcols)
+  let bound_where = bind_opt_expr(planned_where, bcols)
   let static_rowid = if del.index_hint is NoIndexHint {
-    build_static_rowid_plan(schema, alias, del.where_clause, bcols, ext)
+    build_static_rowid_plan(schema, alias, planned_where, bcols, ext)
   } else { None }
   let static_index = if del.index_hint is NoIndexHint && static_rowid is None {
-    build_static_index_plan(catalog, schema, alias, del.where_clause, bcols, ext)
+    build_static_index_plan(catalog, schema, alias, planned_where, bcols, ext)
   } else { None }
   let table_triggers = catalog.list_triggers(schema.name)
   let (has_before_del, has_after_del) = classify_table_triggers(table_triggers, 1, [])
+  let subquery_plan = finish_dml_subquery_plan(b)
+  note_plan_build(ext)
   Ok(Some(DmlDelete(PreparedDeletePlan::{
-    schema, alias, bcols, table_aliases, bound_where, ret_cols, bound_ret,
+    schema, alias, bcols, table_aliases, planned_where, bound_where,
+    planned_order_by, planned_limit, planned_offset, ret_cols, bound_ret,
     static_rowid, static_index, table_triggers, has_before_del, has_after_del,
+    with_clause, subquery_plan,
   })))
 }
 
@@ -336,6 +603,26 @@ fn seek_static_dml_rows[C : ReadCatalog](
   Ok(rows)
 }
 
+fn make_dml_eval_ctx[C : ReadCatalog](
+  catalog : C,
+  with_clause : Option[(WithClause, Array[Int])],
+  subquery_plan : Option[PreparedSelectPlan],
+  params : QueryParams,
+  ext : CatalogExtHooks,
+  table_aliases : Array[(String, String)],
+) -> Result[EvalCtx, SqlError] {
+  let mut ctx = EvalCtx::empty().with_ext(ext)
+  if table_aliases.length() > 0 { ctx = ctx.with_table_aliases(table_aliases) }
+  if subquery_plan is Some(sp) {
+    ctx = EvalCtx::{ ..ctx, prepared_plan: Some(sp), update_cache: Some(Array::make(sp.once_slots, None)) }
+  }
+  if with_clause is Some((pwc, order)) {
+    let ctes = eval_with_clause_order(catalog, pwc, order, params, ctx, [])?
+    ctx = ctx.with_ctes(ctes)
+  }
+  Ok(ctx)
+}
+
 ///| Executes a prepared single-table DML statement using its cached `PreparedDmlPlan`.
 pub fn execute_dml_with_plan[C : ReadCatalog + WriteCatalog](
   catalog : C,
@@ -362,14 +649,16 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
   plan : PreparedDmlPlan,
 ) -> Result[ExecResult, SqlError] {
   let ext = ctx.ext
+  if ctx.trigger_depth > 0 { tick_vm_step(ext)? }
   match (stmt, plan) {
     (Insert(ins), DmlInsert(p)) => {
       let eff_or = match ctx.inherited_or { Some(a) => Some(a); None => ins.or_action }
       let is_multi_write = ctx.trigger_depth > 0 ||
-      (match ins.source { Values(vrows) => vrows.length() > 1; _ => false }) ||
-      ins.returning.length() > 0 || (match eff_or { Some(Replace) => true; _ => false }) || p.has_insert_trigger
+      (match ins.source { Values(vrows) => vrows.length() > 1; SelectSource(_) => true; DefaultValues => false }) ||
+      ins.returning.length() > 0 || p.has_do_update ||
+      (match eff_or { Some(Replace) => true; _ => false }) || p.has_insert_trigger
       fk_validate_parent_insert_schema(catalog, p.schema, is_multi_write)?
-      let eval_ctx = EvalCtx::empty().with_ext(ext)
+      let eval_ctx = make_dml_eval_ctx(catalog, p.with_clause, p.subquery_plan, params, ext, [])?
       let input_rows : Array[Array[Value]] = []
       match ins.source {
         DefaultValues => input_rows.push([])
@@ -381,7 +670,16 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
             input_rows.push(vals)
           }
         }
-        SelectSource(_) => return execute_stmt_internal(catalog, stmt, params, ctx)
+        SelectSource(sel) => {
+          let qres = match p.select_source {
+            Some(sp) => execute_select_with_plan(catalog, sel, params, ext, sp)?
+            None => match p.planned_select {
+              Some(psel) => execute_select_full(catalog, psel, params, eval_ctx, [])?.0
+              None => return execute_stmt_internal(catalog, stmt, params, ctx)
+            }
+          }
+          for r in qres.rows { input_rows.push(r) }
+        }
       }
       if ctx.trigger_depth == 0 {
         catalog.set_stmt_fk_count(0L)
@@ -390,19 +688,19 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
       let stmt_changes_box : Array[Int64] = [0L]
       let ret_rows : Array[Array[Value]] = []
       let run_res = exec_insert_rows(
-        catalog, p.schema, p.alias, p.target_col_idxs, input_rows, ins, [], eff_or,
+        catalog, p.schema, p.alias, p.target_col_idxs, input_rows, ins, p.upsert_targets, eff_or,
         params, ctx, eval_ctx, eval_ctx, stmt_changes_box, ret_rows, prepared_insert=Some(p),
       )
       finish_prepared_dml(catalog, sp, run_res, p.ret_cols, ret_rows, stmt_changes_box[0], ctx)
     }
     (Update(upd), DmlUpdate(p)) => {
       let eff_or = match ctx.inherited_or { Some(a) => Some(a); None => upd.or_action }
-      let upd_eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(p.source_aliases)
+      let upd_eval_ctx = make_dml_eval_ctx(catalog, p.with_clause, p.subquery_plan, params, ext, p.source_aliases)?
       let (target_rows, where_already_filtered, eval_where) = match p.static_rowid {
         Some(srp) => match seek_static_rowid_rows(catalog, p.schema, srp, params)? {
           Some(rows) => (rows, srp.bound_residual is None, srp.bound_residual)
           None => {
-            let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, upd.where_clause, p.target_cols, params, upd_eval_ctx)?
+            let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, p.planned_where, p.target_cols, params, upd_eval_ctx)?
             (rows, done, p.bound_where)
           }
         }
@@ -412,12 +710,12 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
             StaticReady(eq_prefix, lower, upper, _, _) =>
             (seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, upd_eval_ctx)?, sip.all_where_consumed, p.bound_where)
             StaticFallback => {
-              let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, upd.where_clause, p.target_cols, params, upd_eval_ctx)?
+              let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, p.planned_where, p.target_cols, params, upd_eval_ctx)?
               (rows, done, p.bound_where)
             }
           }
           _ => {
-            let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, upd.where_clause, p.target_cols, params, upd_eval_ctx)?
+            let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, upd.index_hint, p.planned_where, p.target_cols, params, upd_eval_ctx)?
             (rows, done, p.bound_where)
           }
         }
@@ -434,8 +732,8 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
         }
         if keep { matched.push((r, erow)) }
       }
-      let final_targets = if upd.order_by.length() > 0 || upd.limit is Some(_) || upd.offset is Some(_) {
-        apply_dml_order_limit(catalog, matched, p.target_cols, upd.order_by, upd.limit, upd.offset, params, upd_eval_ctx)?
+      let final_targets = if p.planned_order_by.length() > 0 || p.planned_limit is Some(_) || p.planned_offset is Some(_) {
+        apply_dml_order_limit(catalog, matched, p.target_cols, p.planned_order_by, p.planned_limit, p.planned_offset, params, upd_eval_ctx)?
       } else { matched }
       if ctx.trigger_depth == 0 {
         catalog.set_stmt_fk_count(0L)
@@ -461,12 +759,12 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
       if try_exec_delete_truncate(catalog, p.schema, del, ctx, prelisted_triggers=prelisted)? is Some(res) {
         return Ok(res)
       }
-      let del_eval_ctx = EvalCtx::empty().with_ext(ext).with_table_aliases(p.table_aliases)
+      let del_eval_ctx = make_dml_eval_ctx(catalog, p.with_clause, p.subquery_plan, params, ext, p.table_aliases)?
       let (all_rows, where_already_filtered, eval_where) = match p.static_rowid {
         Some(srp) => match seek_static_rowid_rows(catalog, p.schema, srp, params)? {
           Some(rows) => (rows, srp.bound_residual is None, srp.bound_residual)
           None => {
-            let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, del.where_clause, p.bcols, params, del_eval_ctx)?
+            let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, p.planned_where, p.bcols, params, del_eval_ctx)?
             (rows, done, p.bound_where)
           }
         }
@@ -476,12 +774,12 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
             StaticReady(eq_prefix, lower, upper, _, _) =>
             (seek_static_dml_rows(catalog, p.schema, sip, eq_prefix, lower, upper, del_eval_ctx)?, sip.all_where_consumed, p.bound_where)
             StaticFallback => {
-              let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, del.where_clause, p.bcols, params, del_eval_ctx)?
+              let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, p.planned_where, p.bcols, params, del_eval_ctx)?
               (rows, done, p.bound_where)
             }
           }
           _ => {
-            let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, del.where_clause, p.bcols, params, del_eval_ctx)?
+            let (rows, done) = dml_candidate_rows(catalog, p.schema, p.alias, del.index_hint, p.planned_where, p.bcols, params, del_eval_ctx)?
             (rows, done, p.bound_where)
           }
         }
@@ -498,8 +796,8 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
         }
         if keep { matched.push((r, erow)) }
       }
-      let final_targets = if del.order_by.length() > 0 || del.limit is Some(_) || del.offset is Some(_) {
-        apply_dml_order_limit(catalog, matched, p.bcols, del.order_by, del.limit, del.offset, params, del_eval_ctx)?
+      let final_targets = if p.planned_order_by.length() > 0 || p.planned_limit is Some(_) || p.planned_offset is Some(_) {
+        apply_dml_order_limit(catalog, matched, p.bcols, p.planned_order_by, p.planned_limit, p.planned_offset, params, del_eval_ctx)?
       } else { matched }
       if ctx.trigger_depth == 0 {
         catalog.set_stmt_fk_count(0L)
@@ -518,4 +816,113 @@ fn execute_dml_with_plan_ctx[C : ReadCatalog + WriteCatalog](
     }
     _ => execute_stmt_internal(catalog, stmt, params, ctx)
   }
+}
+
+struct ExtSignature {
+  has_scalar_ext : Option[(String, Int) -> Bool]
+  has_aggregate_ext : Option[(String, Int) -> Bool]
+  scalar_ext_deterministic : Option[(String, Int) -> Bool]
+  is_virtual_table : Option[(String) -> Bool]
+}
+
+fn ExtSignature::from_ext(ext : CatalogExtHooks) -> ExtSignature {
+  ExtSignature::{
+    has_scalar_ext: ext.has_scalar_ext,
+    has_aggregate_ext: ext.has_aggregate_ext,
+    scalar_ext_deterministic: ext.scalar_ext_deterministic,
+    is_virtual_table: ext.is_virtual_table,
+  }
+}
+
+fn ExtSignature::same(self : ExtSignature, ext : CatalogExtHooks) -> Bool {
+  physical_equal(self.has_scalar_ext, ext.has_scalar_ext) &&
+  physical_equal(self.has_aggregate_ext, ext.has_aggregate_ext) &&
+  physical_equal(self.scalar_ext_deterministic, ext.scalar_ext_deterministic) &&
+  physical_equal(self.is_virtual_table, ext.is_virtual_table)
+}
+
+struct CachedTriggerWhen {
+  expr : Expr
+  subq_plan : Option[PreparedSelectPlan]
+  plan_epoch : Int64
+  ext_sig : ExtSignature
+}
+
+enum CachedBodyPlan {
+  TrigDml(PreparedDmlPlan)
+  TrigSelect(PreparedSelectPlan)
+  TrigNoPlan
+}
+
+struct CachedTriggerBodyPlan {
+  plan_epoch : Int64
+  ext_sig : ExtSignature
+  plan : CachedBodyPlan
+}
+
+fn run_cached_trigger_body[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  bstmt : Stmt,
+  trig_params : QueryParams,
+  next_ctx : ExecCtx,
+  cached : CachedBodyPlan,
+) -> Result[ExecResult, SqlError] {
+  match cached {
+    TrigDml(plan) => execute_dml_with_plan_ctx(catalog, bstmt, trig_params, next_ctx, plan)
+    TrigSelect(plan) => match bstmt {
+      Select(sel) => {
+        let qres = execute_select_with_plan(catalog, sel, trig_params, next_ctx.ext, plan)?
+        Ok(ExecResult::from_query(qres, catalog.get_changes(), catalog.get_last_insert_rowid()))
+      }
+      _ => execute_stmt_internal(catalog, bstmt, trig_params, next_ctx)
+    }
+    TrigNoPlan => execute_stmt_internal(catalog, bstmt, trig_params, next_ctx)
+  }
+}
+
+fn execute_trigger_body_stmt[C : ReadCatalog + WriteCatalog](
+  catalog : C,
+  compiled : CompiledTrigger,
+  body_idx : Int,
+  bstmt : Stmt,
+  trig_params : QueryParams,
+  next_ctx : ExecCtx,
+) -> Result[ExecResult, SqlError] {
+  if compiled.template_id > 0 && next_ctx.constraint_cache is Some(cc) {
+    let epoch = catalog.plan_epoch()
+    if cc.trigger_body_plans.get(compiled.template_id) is Some(cached_arr) &&
+    body_idx < cached_arr.length() &&
+    cached_arr[body_idx] is Some(entry) &&
+    entry.plan_epoch == epoch &&
+    entry.ext_sig.same(next_ctx.ext) {
+      return run_cached_trigger_body(catalog, bstmt, trig_params, next_ctx, entry.plan)
+    }
+    let built : Option[CachedBodyPlan] = match bstmt {
+      Insert(_) | Update(_) | Delete(_) => match prepare_dml_plan(catalog, bstmt, next_ctx.ext) {
+        Ok(Some(plan)) => Some(TrigDml(plan))
+        Ok(None) => Some(TrigNoPlan)
+        Err(_) => None
+      }
+      Select(sel) => match prepare_select_plan(catalog, sel, next_ctx.ext) {
+        Ok(plan) => Some(TrigSelect(plan))
+        Err(_) => None
+      }
+      _ => Some(TrigNoPlan)
+    }
+    if built is Some(plan) {
+      if cc.trigger_body_plans.length() >= 256 { cc.trigger_body_plans.clear() }
+      let cached_arr = match cc.trigger_body_plans.get(compiled.template_id) {
+        Some(arr) => arr
+        None => {
+          let arr : Array[Option[CachedTriggerBodyPlan]] = Array::with_capacity(compiled.body.length())
+          for _ in 0..<compiled.body.length() { arr.push(None) }
+          cc.trigger_body_plans.set(compiled.template_id, arr)
+          arr
+        }
+      }
+      cached_arr[body_idx] = Some(CachedTriggerBodyPlan::{ plan_epoch: epoch, ext_sig: ExtSignature::from_ext(next_ctx.ext), plan })
+      return run_cached_trigger_body(catalog, bstmt, trig_params, next_ctx, plan)
+    }
+  }
+  execute_stmt_internal(catalog, bstmt, trig_params, next_ctx)
 }
