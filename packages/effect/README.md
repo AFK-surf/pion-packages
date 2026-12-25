@@ -16,6 +16,7 @@ Deterministic, single-threaded cooperative structured-concurrency runtime, virtu
   - `race_k`, `race_first_k`, `all_k`, `timeout_k`, `pause_k`, `sleep_k`, `sleep_later_k`, `next_frame_k`.
 - **Preemptive Priority Lane Scheduler (`Scheduler`, `Preempt`)**:
   - Six priority tiers (`priority_asked`, `priority_focused`, `priority_shown`, `priority_detail`, `priority_background`, `priority_idle`), `urgent_room` overflow slots, serialized background execution, per-key deduplication, nested `foreground_begin()` refcounting, dynamic prefix priority boosts (`prioritize`), idle preemption (`Preempt::wait_k` / `is_preempted`), and `on_idle` callbacks.
+  - A lane place belongs to the fiber that called `run_k`. It is given back once: when the lane task answers, when the fiber is interrupted, or when the fiber ends without either.
 - **Deterministic Simulation Services**:
   - `SimNet` (`Packet`, `Net`) with configurable latency, jitter, and packet loss.
   - `SimFiles` (`Files`) in-memory virtual-clock filesystem with fault injection.
