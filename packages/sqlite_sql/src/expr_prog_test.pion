@@ -422,3 +422,299 @@ test "the filter of an ordered join shares the slot map of its rows" {
     if rows != 20 || builds != 40 { panic(item + ": \{rows} rows, \{builds} maps") }
   }
 }
+
+test "concat, coalesce, ifnull, char, instr and value-position booleans compile without OpEval" {
+  let cat = MemoryCatalog::new()
+  let cols = [prog_col("a", AffText), prog_col("b", AffText), prog_col("c", AffInteger)]
+  for sql in [
+    "instr(a || b, ?1) > 0",
+    "coalesce(a, b, 0) = 1",
+    "ifnull(a, '') <> ''",
+    "char(65, c) = b",
+    "(a > b) = c",
+    "(a = 'x' AND b = 'y') = c",
+    "(a = 'x' OR b = 'y') = c",
+    "(NOT c) = 1",
+    "(a IS NULL) = c",
+    "(c IS TRUE) = 1",
+    "(0 AND c) = 0",
+    "(1 OR c) = 1",
+  ] {
+    let prog = compile_predicate(cat, prebind_expr_slots(prog_where(sql), cols), cols, EvalCtx::empty())
+    if prog.has_eval { panic(sql + " still calls the tree evaluator") }
+  }
+  // Single-argument coalesce() is invalid in SQLite and must fall back to error.
+  if !compile_predicate(cat, prebind_expr_slots(prog_where("coalesce(a) = 1"), cols), cols, EvalCtx::empty()).has_eval {
+    panic("1-arg coalesce must not compile natively")
+  }
+}
+
+test "register instr agrees with scalar_instr on all instr_test cases" {
+  let cat = MemoryCatalog::new()
+  let cols = [prog_col("a", AffNone), prog_col("b", AffNone)]
+  let expr = prebind_expr_slots(prog_where("instr(a, b) IS ?1"), cols)
+  let slot = ProgSlot::new()
+  let check_pair = fn(hay : Value, need : Value, label : String) {
+    let want = scalar_instr(hay, need)
+    let filter = WhereFilter::new(expr, cols, slot=Some(slot))
+    let params = QueryParams::{ positional: [want], named: [] }
+    guard filter.test(cat, prog_row([hay, need]), params, EvalCtx::empty()) is Ok(true) else {
+      panic("instr mismatch on " + label)
+    }
+    guard slot.prog is Some(prog) && !prog.has_eval else { panic("instr fell back to tree evaluator") }
+  }
+  let hays = all_byte_strings(5)
+  let needs = all_byte_strings(3)
+  for hay in hays {
+    let hay_values = [Text(instr_text_of(hay).to_string()), Blob(instr_text_of(hay).take_imm_bytes())]
+    for need in needs {
+      let need_values = [Text(instr_text_of(need).to_string()), Blob(instr_text_of(need).take_imm_bytes())]
+      for i in 0..<2 {
+        for j in 0..<2 {
+          check_pair(hay_values[i], need_values[j], "short \{hay.length()}/\{need.length()} \{i}/\{j}")
+        }
+      }
+    }
+  }
+  check_pair(Integer(12345L), Integer(34L), "integers")
+  check_pair(Real(1.5), Text("."), "real")
+  check_pair(Null, Text(""), "null hay")
+  check_pair(Text("a"), Null, "null need")
+  let pattern = [0x61, 0xC3, 0xA9, 0x61, 0x61, 0x80, 0xE4, 0xBD, 0xA0, 0x62, 0x61]
+  for length in [15, 16, 17, 31, 32, 33, 63, 64, 65] {
+    let hay : Array[Int] = []
+    for i in 0..<length { hay.push(pattern[(i + i / 11) % 11]) }
+    let hay_values = [Text(instr_text_of(hay).to_string()), Blob(instr_text_of(hay).take_imm_bytes())]
+    for at in 0..<length {
+      for size in [1, 2, 9, 17] {
+        if at + size > length { continue }
+        for last in [hay[at + size - 1], 0x7A] {
+          let need : Array[Int] = []
+          for i in 0..<size { need.push(hay[at + i]) }
+          need[size - 1] = last
+          let need_values = [Text(instr_text_of(need).to_string()), Blob(instr_text_of(need).take_imm_bytes())]
+          for i in 0..<2 {
+            for j in 0..<2 {
+              check_pair(hay_values[i], need_values[j], "vec \{length}/\{size}@\{at} \{i}/\{j}")
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+test "scalar extension overrides instr and coalesce" {
+  let cat = MemoryCatalog::new()
+  let cols = [prog_col("a", AffText), prog_col("b", AffText)]
+  let check_override = fn(sql : String, fn_name : String, arity : Int) {
+    let expr = prebind_expr_slots(prog_where(sql), cols)
+    let plain = compile_predicate(cat, expr, cols, EvalCtx::empty())
+    if plain.has_eval { panic(sql + " should compile natively without override") }
+    let ext = CatalogExtHooks::{
+      ..CatalogExtHooks::none(),
+      has_scalar_ext: Some(fn(name, n) { ascii_eq_ignore_case(name, fn_name) && n == arity }),
+      call_scalar_ext: Some(fn(name, args) {
+        if ascii_eq_ignore_case(name, fn_name) && args.length() == arity { Some(Ok((Integer(99L), 0))) } else { None }
+      }),
+    }
+    let ctx = EvalCtx::empty().with_ext(ext)
+    let over = compile_predicate(cat, expr, cols, ctx)
+    if !over.has_eval { panic(sql + " must fall back when overridden") }
+    let filter = WhereFilter::new(expr, cols, slot=Some(ProgSlot::new()))
+    guard filter.test(cat, prog_row([Text("abc"), Text("b")]), QueryParams::empty(), ctx) is Ok(true) else {
+      panic(sql + " did not return overridden result")
+    }
+  }
+  check_override("instr(a, b) = 99", "instr", 2)
+  check_override("coalesce(a, b) = 99", "coalesce", 2)
+}
+
+test "execution constants run once per execution, recompute on new params, and skip empty tables" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE empty_t(x TEXT)")
+  let _ = must_exec(cat, "CREATE TABLE big_t(x TEXT)")
+  let _ = must_exec(cat, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO big_t SELECT CASE WHEN i = 500 THEN 'az' WHEN i = 750 THEN 'bz' ELSE 'other' END FROM n")
+  let tree_steps = [0]
+  let prog_steps = [0]
+  let ext = CatalogExtHooks::{
+    ..CatalogExtHooks::none(),
+    on_vm_step: Some(fn() { tree_steps[0] = tree_steps[0] + 1; Ok(()) }),
+    add_vm_steps: Some(fn(n) { prog_steps[0] = prog_steps[0] + n }),
+  }
+  // Empty table: init does not run.
+  guard parse_stmt("SELECT x FROM empty_t WHERE x = ?1 || 'z'") is Ok(Select(empty_stmt)) else { panic("parse empty") }
+  guard prepare_select_plan(cat, empty_stmt, ext) is Ok(empty_plan) else { panic("prepare empty") }
+  tree_steps[0] = 0
+  prog_steps[0] = 0
+  guard execute_select_with_plan(cat, empty_stmt, QueryParams::{ positional: [Text("a")], named: [] }, ext, empty_plan) is Ok(empty_res) else { panic("exec empty") }
+  if empty_res.rows.length() != 0 || prog_steps[0] != 0 { panic("empty table ran init: \{prog_steps[0]} steps") }
+  // 1000 rows: concat runs once in init, not 1000 times, and changing ?1 changes the result.
+  guard parse_stmt("SELECT x FROM big_t WHERE x = ?1 || 'z'") is Ok(Select(big_stmt)) else { panic("parse big") }
+  guard prepare_select_plan(cat, big_stmt, ext) is Ok(big_plan) else { panic("prepare big") }
+  let run_big = fn(p : String, want : String) -> Int {
+    tree_steps[0] = 0
+    prog_steps[0] = 0
+    guard execute_select_with_plan(cat, big_stmt, QueryParams::{ positional: [Text(p)], named: [] }, ext, big_plan) is Ok(res) else { panic("exec big") }
+    if res.rows.length() != 1 || !(res.rows[0][0] is Text(s) && s == want) { panic("wrong result for " + p) }
+    prog_steps[0]
+  }
+  let steps_a = run_big("a", "az")
+  let steps_b = run_big("b", "bz")
+  // Each row runs OpCol + OpJumpCmp (2 steps), plus 2 init steps (OpParam + OpConcat).
+  // Even if the first 8 rows use the tree evaluator, 992 * 2 + 2 = 1986 (with slot: 2002).
+  // If || ran per row, prog_steps would be >= 2976.
+  if steps_a > 2100 || steps_b > 2100 || steps_a < 1950 || steps_b < 1950 {
+    panic("expected init to hoist concat: steps=\{steps_a}/\{steps_b}")
+  }
+}
+
+test "concat and value-position booleans are no longer listed in EvalKind" {
+  for sql in ["a || b", "a > b", "a AND b", "a OR b", "NOT a", "a IS NULL", "a IS TRUE"] {
+    if !(eval_kind(prog_where(sql)) is EvalUnlisted) { panic(sql + " is still listed in EvalKind") }
+  }
+}
+
+test "value-position booleans, mixed-constant concat, and out-of-range char" {
+  let cat = MemoryCatalog::new()
+  let cols = [prog_col("a", AffInteger), prog_col("b", AffInteger), prog_col("s", AffText)]
+  let check_row = fn(sql : String, row : Array[Value], params : Array[Value], want : Bool) {
+    let expr = prebind_expr_slots(prog_where(sql), cols)
+    let filter = WhereFilter::new(expr, cols, slot=Some(ProgSlot::new()))
+    let got = filter.test(cat, prog_row(row), QueryParams::{ positional: params, named: [] }, EvalCtx::empty())
+    guard got is Ok(v) && v == want else { panic(sql + " mismatch") }
+  }
+  // 0 AND NULL is 0 (not NULL); 1 OR NULL is 1 (not NULL); NOT NULL is NULL (not 0).
+  check_row("coalesce(a AND b, 9) = 0", [Integer(0L), Null, Text("")], [], true)
+  check_row("coalesce(a OR b, 9) = 1", [Integer(1L), Null, Text("")], [], true)
+  check_row("coalesce(NOT a, 9) = 9", [Null, Integer(0L), Text("")], [], true)
+  check_row("(a IS NULL) = 1 AND (b IS NOT NULL) = 1", [Null, Integer(1L), Text("")], [], true)
+  check_row("(a IS NOT NULL) = 0 AND (b IS NULL) = 0", [Null, Integer(1L), Text("")], [], true)
+  check_row("(a ISNULL) = 1 AND (b NOTNULL) = 1", [Null, Integer(1L), Text("")], [], true)
+  check_row("(a NOTNULL) = 0 AND (b ISNULL) = 0", [Null, Integer(1L), Text("")], [], true)
+  // Out-of-range char() maps to U+FFFD for both negative and > 0x10FFFF.
+  check_row("char(a) = char(b)", [Integer(-1L), Integer(1114112L), Text("")], [], true)
+  // ?1 || s has a constant lhs and non-constant rhs: must evaluate per row, not hoist to init.
+  let expr = prebind_expr_slots(prog_where("(?1 || s) = 'px'"), cols)
+  let filter = WhereFilter::new(expr, cols, slot=Some(ProgSlot::new()))
+  let ps = QueryParams::{ positional: [Text("p")], named: [] }
+  guard filter.test(cat, prog_row([Integer(0L), Integer(0L), Text("y")]), ps, EvalCtx::empty()) is Ok(false) else {
+    panic("mixed concat row 1")
+  }
+  guard filter.test(cat, prog_row([Integer(0L), Integer(0L), Text("x")]), ps, EvalCtx::empty()) is Ok(true) else {
+    panic("mixed concat row 2")
+  }
+  filter.restart()
+}
+
+test "init hoisting excludes covered expression keys and falls back safely if init yields OpEval" {
+  let cat = MemoryCatalog::new()
+  let _ = must_exec(cat, "CREATE TABLE t(id INTEGER PRIMARY KEY, c TEXT)")
+  let _ = must_exec(cat, "CREATE INDEX t_cc ON t((char(65) || 'x'), c)")
+  let _ = must_exec(cat, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 49) INSERT INTO t SELECT i, CASE WHEN i <= 5 THEN NULL ELSE 'v' || i END FROM n")
+  let ext = cat.ext_hooks()
+  let check_q = fn(sql : String, p : Value, want : Int) {
+    guard parse_stmt(sql) is Ok(Select(stmt)) else { panic("parse " + sql) }
+    guard prepare_select_plan(cat, stmt, ext) is Ok(plan) else { panic("prepare " + sql) }
+    guard execute_select_with_plan(cat, stmt, QueryParams::{ positional: [p], named: [] }, ext, plan) is Ok(res) else { panic("exec " + sql) }
+    if res.rows.length() != want { panic(sql + ": got \{res.rows.length()} rows, want \{want}") }
+  }
+  check_q("SELECT c FROM t INDEXED BY t_cc WHERE (char(65) || 'x') = 'Ax' AND instr((char(65) || 'x') || 'y', 'x') ORDER BY 1", Text("y"), 49)
+  check_q("SELECT (char(65) || 'x'), c FROM t INDEXED BY t_cc WHERE (char(65) || 'x') = 'Ax' AND instr((char(65) || 'x') || 'y', 'x') ORDER BY 2", Text("y"), 49)
+  check_q("SELECT (char(65) || 'x'), c FROM t INDEXED BY t_cc WHERE instr((char(65) || 'x') || 'y', 'x') ORDER BY 2", Text("y"), 49)
+  check_q("SELECT c FROM t INDEXED BY t_cc WHERE ((char(65) || 'x') || 'y') >= 'A' AND instr('q' || ?1, 'y') = 2 ORDER BY 1", Text("y"), 49)
+  check_q("SELECT (char(65) || 'x'), c FROM t INDEXED BY t_cc WHERE ((char(65) || 'x') || 'y') >= 'A' AND instr('q' || ?1, 'y') = 2 ORDER BY 2", Text("y"), 49)
+  check_q("SELECT c FROM t INDEXED BY t_cc WHERE ((char(65) || 'x') || 'y') = 'Axy' AND (c || '') IS NOT (?1 || 'q') ORDER BY 1", Text("y"), 49)
+  check_q("SELECT c FROM t INDEXED BY t_cc WHERE ((char(65) || 'x') || 'y') = 'Axy' AND (c || '') IS NOT (?1 || 'q') ORDER BY 1", Null, 44)
+  // Direct check: covered constant key never produces OpEval inside init.
+  let cols = [prog_col("c", AffText)]
+  let key_expr = prebind_expr_slots(prog_where("char(65) || 'x'"), cols)
+  let covering = EvalCtx::{ ..EvalCtx::empty(), covering_expressions: Some(CoveringExpressions::{ cols, keys: [(0, key_expr)] }) }
+  for sql in [
+    "instr((char(65) || 'x') || 'y', 'x')",
+    "((char(65) || 'x') || 'y') >= 'A' AND instr('q' || ?1, 'y') = 2",
+  ] {
+    let prog = compile_predicate(cat, prebind_expr_slots(prog_where(sql), cols), cols, covering)
+    if prog.init is Some(init) {
+      for ins in init { if ins.op is OpEval { panic("OpEval leaked into init for " + sql) } }
+    }
+  }
+  // Defensive fallback: if init ever returns < 0, run_program falls back to tree evaluation.
+  if !expr_prog_shadow {
+    let expr = prebind_expr_slots(prog_where("c = 'a' || ?1"), cols)
+    let slot = ProgSlot::new()
+    let p = compile_predicate(cat, expr, cols, EvalCtx::empty())
+    if p.init is Some(init) { init[0] = expr_instr(OpEval) }
+    slot.prog = Some(p)
+    let filter = WhereFilter::new(expr, cols, slot=Some(slot))
+    let ps = QueryParams::{ positional: [Text("b")], named: [] }
+    guard filter.test(cat, prog_row([Text("ab")]), ps, EvalCtx::empty()) is Ok(true) && filter.by_tree else {
+      panic("failed init did not fall back to tree evaluator")
+    }
+    guard filter.test(cat, prog_row([Text("ab")]), ps, EvalCtx::empty()) is Ok(true) else {
+      panic("second row after failed init")
+    }
+  }
+}
+
+test "concat null propagation, nested concat, value-position null comparisons, and buffer truncation" {
+  let cat = MemoryCatalog::new()
+  let cols = [prog_col("a", AffInteger), prog_col("b", AffInteger), prog_col("s1", AffText), prog_col("s2", AffText), prog_col("s3", AffText)]
+  let check_row = fn(sql : String, row : Array[Value], params : Array[Value], want : Bool) {
+    let expr = prebind_expr_slots(prog_where(sql), cols)
+    let filter = WhereFilter::new(expr, cols, slot=Some(ProgSlot::new()))
+    guard filter.test(cat, prog_row(row), QueryParams::{ positional: params, named: [] }, EvalCtx::empty()) is Ok(v) && v == want else {
+      panic(sql + " mismatch")
+    }
+  }
+  // M07: rhs NULL (both tag_val Null and tag_null from OpCmp) yields NULL in concat.
+  check_row("coalesce(s1 || s2, 'fb') = 'fb'", [Integer(1L), Integer(2L), Text("x"), Null, Text("")], [], true)
+  check_row("coalesce(s1 || (a > b), 'fb') = 'fb'", [Null, Integer(2L), Text("x"), Text("y"), Text("")], [], true)
+  // M13: NULL AND 1 / 1 AND NULL yields NULL (not 1).
+  check_row("coalesce(a AND b, 9) = 9", [Null, Integer(1L), Text(""), Text(""), Text("")], [], true)
+  check_row("coalesce(a AND b, 9) = 9", [Integer(1L), Null, Text(""), Text(""), Text("")], [], true)
+  // M17: value-position comparison with NULL yields NULL (not 0).
+  check_row("coalesce(a > b, 9) = 9", [Null, Integer(1L), Text(""), Text(""), Text("")], [], true)
+  check_row("coalesce(a > b, 9) = 9", [Integer(1L), Null, Text(""), Text(""), Text("")], [], true)
+  // M25: nested concat (s1 || s2) || s3 reads lhs from tag_buf.
+  check_row("((s1 || s2) || s3) = 'xyz'", [Integer(0L), Integer(0L), Text("x"), Text("y"), Text("z")], [], true)
+  // M26: instr(s1 || s2, ?1) on long row then short row respects effective buffer length.
+  let expr = prebind_expr_slots(prog_where("instr(s1 || s2, ?1) > 0"), cols)
+  let filter = WhereFilter::new(expr, cols, slot=Some(ProgSlot::new()))
+  let ps = QueryParams::{ positional: [Text("world")], named: [] }
+  guard filter.test(cat, prog_row([Integer(0L), Integer(0L), Text("hello"), Text("world"), Text("")]), ps, EvalCtx::empty()) is Ok(true) else {
+    panic("M26 long row")
+  }
+  guard filter.test(cat, prog_row([Integer(0L), Integer(0L), Text("he"), Text("lo"), Text("")]), ps, EvalCtx::empty()) is Ok(false) else {
+    panic("M26 short row matched stale buffer tail")
+  }
+  // B3: large init-hoisted concat haystack (>= 3000B, > 4096B capacity) survives across rows.
+  let big = StringBuilder::new()
+  for i in 0..<600 { big.write_string("k\{i},") }
+  let big_s = big.to_string()
+  for sql in ["instr(?1 || ?2, s1) > 0", "instr(',' || ?1 || ',', ',' || s1 || ',') > 0"] {
+    let e = prebind_expr_slots(prog_where(sql), cols)
+    let f = WhereFilter::new(e, cols, slot=Some(ProgSlot::new()))
+    let p = QueryParams::{ positional: [Text(big_s), Text("tail")], named: [] }
+    guard f.test(cat, prog_row([Integer(0L), Integer(0L), Text("k0"), Text(""), Text("")]), p, EvalCtx::empty()) is Ok(true) else {
+      panic("B3 row 1: " + sql)
+    }
+    guard f.test(cat, prog_row([Integer(0L), Integer(0L), Text("k599"), Text(""), Text("")]), p, EvalCtx::empty()) is Ok(true) else {
+      panic("B3 row 2: " + sql)
+    }
+    guard f.test(cat, prog_row([Integer(0L), Integer(0L), Text("absent"), Text(""), Text("")]), p, EvalCtx::empty()) is Ok(false) else {
+      panic("B3 row 3: " + sql)
+    }
+  }
+  // X5: OpEval writeback resets register tag to tag_val after row-end cleanup sets tag_null.
+  let x5_expr = prebind_expr_slots(prog_where("instr(s1, s2) IS NOT (CASE WHEN 1 THEN instr(s1, s2) END)"), cols)
+  let x5_filter = WhereFilter::new(x5_expr, cols, slot=Some(ProgSlot::new()))
+  for r in [
+    [Integer(0L), Integer(0L), Text("abcdef"), Text("cd"), Text("")],
+    [Integer(0L), Integer(0L), Text("xyz"), Text("y"), Text("")],
+  ] {
+    guard x5_filter.test(cat, prog_row(r), QueryParams::empty(), EvalCtx::empty()) is Ok(false) else {
+      panic("X5 OpEval tag_val reset failed")
+    }
+  }
+}

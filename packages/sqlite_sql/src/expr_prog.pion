@@ -1,13 +1,16 @@
 ///| Linear register programs for WHERE expressions (after SQLite `expr.c`
-///| `sqlite3ExprIfTrue` / `sqlite3ExprIfFalse`).
+///| `sqlite3ExprCodeTarget` / `sqlite3ExprIfTrue` / `sqlite3ExprIfFalse`).
 ///|
 ///| A program is compiled once per bound expression and run for every row. It holds
-///| columns, constants, parameters, comparisons, AND / OR / NOT, IS NULL and IS TRUE.
-///| Any other node compiles to `OpEval`, which calls the tree evaluator.
+///| columns, constants, parameters, comparisons, AND / OR / NOT, IS NULL, IS TRUE,
+///| `||`, `coalesce` / `ifnull`, `char`, and `instr`. Any other node compiles to
+///| `OpEval`, which calls the tree evaluator.
 ///|
 ///| A register refers to a value and never copies its content, like a `Mem` with `MEM_Ephem`
-///| set. SQLite drops registers when a statement ends or is reset; here they are dropped
-///| after every row, so that an idle statement holds nothing of the rows it has read.
+///| set. `OpConcat` writes into a reusable per-register byte buffer (`bufs`/`lens`) to avoid
+///| per-row string allocations. Per-row registers and large buffers (> 4 KiB) are dropped
+///| after every row; small cached buffers (<= 4 KiB) and `init` results from the last
+///| execution's parameters stay until the next execution overwrites them.
 
 import "sqlite_verify_core"
 
@@ -17,6 +20,7 @@ let expr_prog_shadow : Bool = false
 enum ExprOp {
   OpMatch
   OpNoMatch
+  OpEnd
   OpJump
   OpCol
   OpParam
@@ -24,6 +28,15 @@ enum ExprOp {
   OpJumpCmp
   OpJumpTruth
   OpJumpNull
+  OpCmp
+  OpAnd
+  OpOr
+  OpTruth
+  OpIsNull
+  OpCopy
+  OpConcat
+  OpChar
+  OpInstr
 }
 
 ///| Why a node is left to the tree evaluator. Every kind but `EvalUnlisted` is allowed
@@ -32,8 +45,6 @@ enum EvalKind {
   EvalUnlisted
   EvalNegate
   EvalArithmetic
-  EvalConcat
-  EvalBoolValue
   EvalRowComparison
   EvalBetween
   EvalInList
@@ -57,9 +68,7 @@ enum EvalKind {
 fn eval_kind(expr : Expr) -> EvalKind {
   match expr {
     Unary(Minus, _) | Unary(BitNot, _) => EvalNegate
-    Binary(Concat, _, _) => EvalConcat
-    Unary(Not, _) | IsNull(_, _) | IsBool(_, _, _) | Binary(And, _, _) | Binary(Or, _, _) => EvalBoolValue
-    Binary(op, _, _) => if comparison_truth_mask(op) != 0 { EvalBoolValue } else { EvalArithmetic }
+    Binary(op, _, _) if comparison_truth_mask(op) == 0 && !(op is Concat || op is And || op is Or) => EvalArithmetic
     Between(_, _, _, _) => EvalBetween
     InList(_, _, _) => EvalInList
     InSubquery(_, _, _) => EvalInSubquery
@@ -81,9 +90,10 @@ fn eval_kind(expr : Expr) -> EvalKind {
 }
 
 ///| `a` and `b` are registers, except `b` of `OpCol` (column) and `OpParam` (parameter);
-///| `c` is the node an `OpCol` or `OpEval` falls back to, or the flags of `OpJumpCmp`.
-///| A jump is taken when bit `outcome` of `mask` is set. Outcomes of a comparison are
-///| 0 less, 1 equal, 2 greater, 3 NULL; of a truth test 0 false, 1 true, 3 NULL.
+///| `c` is the node an `OpCol` or `OpEval` falls back to, or the flags of `OpJumpCmp`/`OpCmp`.
+///| For `OpCmp`, `to` is the destination register. A jump is taken when bit `outcome` of `mask`
+///| is set. Outcomes of a comparison are 0 less, 1 equal, 2 greater, 3 NULL; of a truth test
+///| 0 false, 1 true, 3 NULL.
 val struct ExprInstr {
   op : ExprOp
   a : Int
@@ -94,9 +104,30 @@ val struct ExprInstr {
   rule : ComparisonRule
 }
 
-///| Flags of `OpJumpCmp`: IS / IS NOT, and whether two integers compare as they are.
+///| Flags of `OpJumpCmp` / `OpCmp`: IS / IS NOT, and whether two integers compare as they are.
 let cmp_null_eq : Int = 1
 let cmp_int_direct : Int = 2
+
+///| Register tags: `tag_val` (0, default) reads `regs[r]`; `tag_int` (1) and `tag_null` (2) stay
+///| unboxed in `tags`/`ints` (zero RC ops); `tag_buf` (3) holds `Text` bytes in `bufs[r][0..lens[r])`.
+let tag_val : Int = 0
+let tag_int : Int = 1
+let tag_null : Int = 2
+let tag_buf : Int = 3
+let max_kept_buf : Int = 4096
+
+///| Optional unboxed register tags and reusable byte buffers, allocated only when needed.
+struct ExprExt {
+  tags : FixedArray[Int]
+  ints : FixedArray[Int64]
+  bufs : FixedArray[Bytes]
+  lens : FixedArray[Int]
+  mut needle : Bytes
+  mut hay_src : String
+  mut hay_buf : Bytes
+  mut hay_ascii : Bool
+  buf_temps : Option[Array[Int]]
+}
 
 struct ExprProg {
   expr : Expr
@@ -104,11 +135,15 @@ struct ExprProg {
   ///| Columns of the outer scopes, when a comparison took its affinity or collation from them.
   outer : Array[Array[BoundCol]]
   code : Array[ExprInstr]
+  ///| Execution-constant instructions run once on the first row (skipped when zero rows).
+  init : Option[Array[ExprInstr]]
   nodes : Array[Expr]
   params : Array[ParamRef]
   has_eval : Bool
+  has_ext : Bool
   regs : FixedArray[Value]
-  ///| Registers that hold values of the current row.
+  ext : Option[ExprExt]
+  ///| Registers written by `code` (cleared after every row).
   temps : Array[Int]
   ///| Instructions run for the current row. Nodes the tree evaluator visits are not
   ///| included: it counts them itself.
@@ -121,12 +156,15 @@ struct ExprCompiler[C] {
   cols : Array[BoundCol]
   ctx : EvalCtx
   code : Array[ExprInstr]
+  mut init : Option[Array[ExprInstr]]
   nodes : Array[Expr]
   params : Array[ParamRef]
   consts : Array[(Int, Value)]
   mut regs : Int
   mut has_eval : Bool
 }
+
+fn ExprCompiler::reg[C](self : ExprCompiler[C]) -> Int { self.regs = self.regs + 1; self.regs - 1 }
 
 fn expr_instr(op : ExprOp, a : Int = 0, b : Int = 0, c : Int = 0, to : Int = 0, mask : Int = 0) -> ExprInstr {
   let rule = ComparisonRule::{ left: AffNone, right: AffNone, coll: sqlite_verify_core::Collation::Binary }
@@ -142,15 +180,20 @@ fn patch_jumps(code : Array[ExprInstr], holes : Array[Int]) -> Unit {
 }
 
 fn comparison_truth_mask(op : BinaryOp) -> Int {
-  match op {
-    Eq | Is => 2
-    Neq | IsNot => 5
-    Lt => 1
-    Le => 3
-    Gt => 4
-    Ge => 6
-    _ => 0
+  match op { Eq | Is => 2; Neq | IsNot => 5; Lt => 1; Le => 3; Gt => 4; Ge => 6; _ => 0 }
+}
+
+///| Built-in functions with a native opcode, by arity. Overridden names fall back to `OpEval`.
+fn builtin_opcode(name : String, arity : Int, ext : CatalogExtHooks) -> Option[ExprOp] {
+  let op = match (ascii_lower_string(name), arity) {
+    ("ifnull", 2) => OpJumpNull
+    ("coalesce", n) if n >= 2 => OpJumpNull
+    ("char", _) => OpChar
+    ("instr", 2) => OpInstr
+    _ => return None
   }
+  let overridden = match ext.has_scalar_ext { Some(has) => has(name, arity); None => ext.call_scalar_ext is Some(_) }
+  if overridden || ext_has_aggregate(ext, name, arity) { None } else { Some(op) }
 }
 
 fn literal_value(expr : Expr) -> Option[Value] {
@@ -166,6 +209,22 @@ fn literal_value(expr : Expr) -> Option[Value] {
   }
 }
 
+///| Same value for every row of one execution, and evaluating it early cannot fail.
+fn is_execution_constant(expr : Expr, cols : Array[BoundCol], ctx : EvalCtx) -> Bool {
+  if is_covered_key(expr, cols, ctx) { return false }
+  if literal_value(expr) is Some(_) { return true }
+  match expr {
+    Param(_) => true
+    Collate(inner, _) | Unary(Plus, inner) => is_execution_constant(inner, cols, ctx)
+    Binary(Concat, lhs, rhs) => is_execution_constant(lhs, cols, ctx) && is_execution_constant(rhs, cols, ctx)
+    Call(name, false, args, false) if builtin_opcode(name, args.length(), ctx.ext) is Some(_) => {
+      for arg in args { if !is_execution_constant(arg, cols, ctx) { return false } }
+      true
+    }
+    _ => false
+  }
+}
+
 ///| An expression index key read from the index record instead of being evaluated.
 fn is_covered_key(expr : Expr, cols : Array[BoundCol], ctx : EvalCtx) -> Bool {
   if ctx.covering_expressions is Some(covering) && physical_equal(cols, covering.cols) {
@@ -175,61 +234,130 @@ fn is_covered_key(expr : Expr, cols : Array[BoundCol], ctx : EvalCtx) -> Bool {
 }
 
 ///| Leaves `expr` to the tree evaluator. `joined` operands reuse join keys computed while joining.
-fn emit_eval[C](cc : ExprCompiler[C], expr : Expr, kind : EvalKind, joined : Bool) -> Int {
+fn emit_eval[C](cc : ExprCompiler[C], out : Array[ExprInstr], expr : Expr, dst : Int, kind : EvalKind, joined : Bool) -> Unit {
   debug_assert(!(kind is EvalUnlisted), "expression kind has no opcode and is not listed in EvalKind")
   cc.has_eval = true
   cc.nodes.push(expr)
-  cc.regs = cc.regs + 1
-  cc.code.push(expr_instr(OpEval, a=cc.regs - 1, b=if joined { 1 } else { 0 }, c=cc.nodes.length() - 1))
-  cc.regs - 1
+  out.push(expr_instr(OpEval, a=dst, b=if joined { 1 } else { 0 }, c=cc.nodes.length() - 1))
 }
 
-///| Compiles an operand and returns its register.
-fn compile_operand[C : ReadCatalog](cc : ExprCompiler[C], expr : Expr, joined : Bool) -> Int {
+fn compile_const[C](cc : ExprCompiler[C], out : Array[ExprInstr], dst : Int, v : Value) -> Unit {
+  let src = cc.reg()
+  cc.consts.push((src, v))
+  out.push(expr_instr(OpCopy, a=dst, b=src))
+}
+
+///| Compiles an operand and returns its register. Compound execution constants go to `init`.
+fn compile_operand[C : ReadCatalog](cc : ExprCompiler[C], out : Array[ExprInstr], expr : Expr, in_init : Bool) -> Int {
   let mut core = expr
   while true {
-    if is_covered_key(core, cc.cols, cc.ctx) { return emit_eval(cc, expr, EvalCoveredKey, joined) }
-    match core {
-      Collate(inner, _) | Unary(Plus, inner) => core = inner
-      _ => break
-    }
+    if is_covered_key(core, cc.cols, cc.ctx) { let dst = cc.reg(); emit_eval(cc, out, expr, dst, EvalCoveredKey, false); return dst }
+    match core { Collate(inner, _) | Unary(Plus, inner) => core = inner; _ => break }
   }
-  let dst = cc.regs
-  if literal_value(core) is Some(v) {
-    cc.regs = cc.regs + 1
-    cc.consts.push((dst, v))
+  let dst = cc.reg()
+  if literal_value(core) is Some(v) { cc.consts.push((dst, v)); return dst }
+  if !in_init && !(core is Param(_) || core is BoundColumn(_) || core is ColumnSlot(_, _, _) || core is Column(_, _)) && is_execution_constant(core, cc.cols, cc.ctx) {
+    let init = match cc.init { Some(a) => a; None => { let a : Array[ExprInstr] = []; cc.init = Some(a); a } }
+    compile_value(cc, init, core, dst, true)
     return dst
   }
-  if core is Param(pref) {
-    cc.regs = cc.regs + 1
-    cc.params.push(pref)
-    cc.code.push(expr_instr(OpParam, a=dst, b=cc.params.length() - 1))
-    return dst
-  }
-  let slot = match core {
-    BoundColumn(idx) | ColumnSlot(idx, _, _) => idx
-    Column(tbl, name) => match resolve_column_index(cc.cols, tbl, name) { Ok(Some(idx)) => idx; _ => -1 }
-    _ => -1
-  }
-  if slot < 0 { return emit_eval(cc, expr, eval_kind(core), joined) }
-  cc.regs = cc.regs + 1
-  cc.nodes.push(core)
-  cc.code.push(expr_instr(OpCol, a=dst, b=slot, c=cc.nodes.length() - 1))
+  compile_value(cc, out, core, dst, in_init)
   dst
 }
 
-///| Compiles both sides of a comparison into an `OpJumpCmp` for the caller to place, or
-///| says why the tree evaluator must handle it.
+///| Compiles one side of a comparison. Any side that needs `OpEval` falls back as a whole
+///| with `b = 1` so join keys computed while joining are reused.
+fn compile_comparison_operand[C : ReadCatalog](cc : ExprCompiler[C], out : Array[ExprInstr], expr : Expr, in_init : Bool) -> Int {
+  let mark = out.length()
+  let init_mark = match cc.init { Some(a) => a.length(); None => 0 }
+  let had_eval = cc.has_eval
+  cc.has_eval = false
+  let dst = compile_operand(cc, out, expr, in_init)
+  if cc.has_eval {
+    while out.length() > mark { let _ = out.pop() }
+    if cc.init is Some(a) { while a.length() > init_mark { let _ = a.pop() } }
+    cc.nodes.push(expr); out.push(expr_instr(OpEval, a=dst, b=1, c=cc.nodes.length() - 1)); return dst
+  }
+  cc.has_eval = had_eval
+  dst
+}
+
+///| Compiles both sides of a comparison into an `OpJumpCmp` template for the caller to place,
+///| or says why the tree evaluator must handle it.
 fn compile_comparison[C : ReadCatalog](
-  cc : ExprCompiler[C], op : BinaryOp, lhs : Expr, rhs : Expr, mask : Int,
+  cc : ExprCompiler[C], out : Array[ExprInstr], op : BinaryOp, lhs : Expr, rhs : Expr, mask : Int, in_init : Bool,
 ) -> Result[ExprInstr, EvalKind] {
   if lhs is RowValue(_) || rhs is RowValue(_) || lhs is Subquery(_) || rhs is Subquery(_) { return Err(EvalRowComparison) }
   guard comparison_rule(cc.catalog, lhs, rhs, cc.cols, cc.ctx) is Ok(rule) else { return Err(EvalCollationError) }
-  let a = compile_operand(cc, lhs, true)
-  let b = compile_operand(cc, rhs, true)
+  let a = compile_comparison_operand(cc, out, lhs, in_init)
+  let b = compile_comparison_operand(cc, out, rhs, in_init)
   let flags = (if op is Is || op is IsNot { cmp_null_eq } else { 0 }) |
   (if integers_compare_directly(rule.left, rule.right) { cmp_int_direct } else { 0 })
   Ok(ExprInstr::{ op: OpJumpCmp, a, b, c: flags, to: 0, mask, rule })
+}
+
+///| Compiles `expr` so that its value lands in register `dst`.
+fn compile_value[C : ReadCatalog](cc : ExprCompiler[C], out : Array[ExprInstr], expr : Expr, dst : Int, in_init : Bool) -> Unit {
+  if is_covered_key(expr, cc.cols, cc.ctx) { emit_eval(cc, out, expr, dst, EvalCoveredKey, false); return }
+  if literal_value(expr) is Some(v) { compile_const(cc, out, dst, v); return }
+  match expr {
+    Param(pref) => { cc.params.push(pref); out.push(expr_instr(OpParam, a=dst, b=cc.params.length() - 1)) }
+    BoundColumn(idx) | ColumnSlot(idx, _, _) if idx >= 0 => { cc.nodes.push(expr); out.push(expr_instr(OpCol, a=dst, b=idx, c=cc.nodes.length() - 1)) }
+    Column(tbl, name) => match resolve_column_index(cc.cols, tbl, name) {
+      Ok(Some(idx)) => { cc.nodes.push(expr); out.push(expr_instr(OpCol, a=dst, b=idx, c=cc.nodes.length() - 1)) }
+      _ => emit_eval(cc, out, expr, dst, EvalOuterColumn, false)
+    }
+    Collate(inner, _) | Unary(Plus, inner) => compile_value(cc, out, inner, dst, in_init)
+    Unary(Not, inner) => out.push(expr_instr(OpTruth, a=dst, b=compile_operand(cc, out, inner, in_init), c=1, mask=1))
+    IsBool(inner, want, negated) => {
+      let hit = if want { 2 } else { 1 }
+      out.push(expr_instr(OpTruth, a=dst, b=compile_operand(cc, out, inner, in_init), mask=if negated { 11 - hit } else { hit }))
+    }
+    IsNull(inner, negated) => out.push(expr_instr(OpIsNull, a=dst, b=compile_operand(cc, out, inner, in_init), mask=if negated { 1 } else { 0 }))
+    Binary(And, lhs, rhs) => if is_false_literal(lhs) || is_false_literal(rhs) { compile_const(cc, out, dst, Integer(0L)) } else {
+      let a = compile_operand(cc, out, lhs, in_init); let b = compile_operand(cc, out, rhs, in_init)
+      out.push(expr_instr(OpAnd, a=dst, b=a, c=b))
+    }
+    Binary(Or, lhs, rhs) => if is_true_literal(lhs) || is_true_literal(rhs) { compile_const(cc, out, dst, Integer(1L)) } else {
+      let a = compile_operand(cc, out, lhs, in_init); let b = compile_operand(cc, out, rhs, in_init)
+      out.push(expr_instr(OpOr, a=dst, b=a, c=b))
+    }
+    Binary(Concat, lhs, rhs) => {
+      let a = compile_operand(cc, out, lhs, in_init); let b = compile_operand(cc, out, rhs, in_init)
+      out.push(expr_instr(OpConcat, a=dst, b=a, c=b))
+    }
+    Binary(op, lhs, rhs) if comparison_truth_mask(op) != 0 => {
+      let mask = comparison_truth_mask(op)
+      match compile_comparison(cc, out, op, lhs, rhs, mask, in_init) {
+        Ok(cmp) => out.push(ExprInstr::{ op: OpCmp, a: cmp.a, b: cmp.b, c: cmp.c, to: dst, mask, rule: cmp.rule })
+        Err(reason) => emit_eval(cc, out, expr, dst, reason, false)
+      }
+    }
+    Call(name, false, args, false) => match builtin_opcode(name, args.length(), cc.ctx.ext) {
+      Some(OpJumpNull) => {
+        // COALESCE / IFNULL: stop at the first argument that is not NULL.
+        let done : Array[Int] = []
+        for i, arg in args {
+          compile_value(cc, out, arg, dst, in_init)
+          if i + 1 < args.length() { done.push(out.length()); out.push(expr_instr(OpJumpNull, a=dst, mask=0)) }
+        }
+        patch_jumps(out, done)
+      }
+      Some(OpInstr) => {
+        let a = compile_operand(cc, out, args[0], in_init); let b = compile_operand(cc, out, args[1], in_init)
+        out.push(expr_instr(OpInstr, a=dst, b=a, c=b))
+      }
+      Some(OpChar) => {
+        let srcs : Array[Int] = []
+        for arg in args { srcs.push(compile_operand(cc, out, arg, in_init)) }
+        let first = cc.regs
+        for src in srcs { out.push(expr_instr(OpCopy, a=cc.reg(), b=src)) }
+        out.push(expr_instr(OpChar, a=dst, b=first, c=srcs.length()))
+      }
+      _ => emit_eval(cc, out, expr, dst, EvalCall, false)
+    }
+    _ => emit_eval(cc, out, expr, dst, eval_kind(expr), false)
+  }
 }
 
 ///| Emits code that jumps when `(expr IS want) == jump_if` and falls through otherwise.
@@ -247,14 +375,9 @@ fn compile_jump[C : ReadCatalog](
       IsBool(inner, target, negated) => return compile_jump(cc, inner, target, jump_if == (negated != want), holes)
       Binary(And, lhs, rhs) | Binary(Or, lhs, rhs) => {
         let is_and = expr is Binary(And, _, _)
-        let fixed = if is_and {
-          is_false_literal(lhs) || is_false_literal(rhs)
-        } else { is_true_literal(lhs) || is_true_literal(rhs) }
+        let fixed = if is_and { is_false_literal(lhs) || is_false_literal(rhs) } else { is_true_literal(lhs) || is_true_literal(rhs) }
         if fixed {
-          if (want != is_and) == jump_if {
-            holes.push(code.length())
-            code.push(expr_instr(OpJump))
-          }
+          if (want != is_and) == jump_if { holes.push(code.length()); code.push(expr_instr(OpJump)) }
           return
         }
         // `AND IS TRUE` and `OR IS FALSE` need both sides; the other two need either side.
@@ -271,7 +394,7 @@ fn compile_jump[C : ReadCatalog](
         return
       }
       IsNull(inner, negated) => {
-        let src = compile_operand(cc, inner, false)
+        let src = compile_operand(cc, code, inner, false)
         holes.push(code.length())
         // Never NULL: it matches when `(is null) != negated` equals `want`.
         code.push(expr_instr(OpJumpNull, a=src, mask=if (negated != want) == jump_if { 1 } else { 0 }))
@@ -279,12 +402,8 @@ fn compile_jump[C : ReadCatalog](
       }
       Binary(op, lhs, rhs) if comparison_truth_mask(op) != 0 => {
         let hit = if want { comparison_truth_mask(op) } else { 7 - comparison_truth_mask(op) }
-        match compile_comparison(cc, op, lhs, rhs, if jump_if { hit } else { 15 - hit }) {
-          Ok(jump) => {
-            holes.push(code.length())
-            code.push(jump)
-            return
-          }
+        match compile_comparison(cc, code, op, lhs, rhs, if jump_if { hit } else { 15 - hit }, false) {
+          Ok(jump) => { holes.push(code.length()); code.push(jump); return }
           Err(reason) => kind = reason
         }
       }
@@ -292,56 +411,203 @@ fn compile_jump[C : ReadCatalog](
     }
   }
   let src = if kind is EvalCollationError || kind is EvalRowComparison {
-    emit_eval(cc, expr, kind, false)
-  } else { compile_operand(cc, expr, false) }
+    let dst = cc.reg(); emit_eval(cc, code, expr, dst, kind, false); dst
+  } else { compile_operand(cc, code, expr, false) }
   let hit = if want { 2 } else { 1 }
   holes.push(code.length())
   code.push(expr_instr(OpJumpTruth, a=src, mask=if jump_if { hit } else { 15 - hit }))
 }
 
 fn compile_predicate[C : ReadCatalog](catalog : C, expr : Expr, cols : Array[BoundCol], ctx : EvalCtx) -> ExprProg {
-  let cc = ExprCompiler::{ catalog, cols, ctx, code: [], nodes: [], params: [], consts: [], regs: 0, has_eval: false }
+  let cc = ExprCompiler::{ catalog, cols, ctx, code: [], init: None, nodes: [], params: [], consts: [], regs: 0, has_eval: false }
   let holes : Array[Int] = []
   compile_jump(cc, expr, true, false, holes)
-  let mut native = cc.code.length() == 0
+  let mut native = cc.code.length() == 0 || cc.init is Some(_)
   for ins in cc.code { if !(ins.op is OpEval || ins.op is OpJumpTruth) { native = true } }
   // A program that only calls the tree evaluator is left empty: calling it directly is cheaper.
   if native {
-    cc.code.push(expr_instr(OpMatch))
-    patch_jumps(cc.code, holes)
-    cc.code.push(expr_instr(OpNoMatch))
+    cc.code.push(expr_instr(OpMatch)); patch_jumps(cc.code, holes); cc.code.push(expr_instr(OpNoMatch))
+    if cc.init is Some(init) { init.push(expr_instr(OpEnd)) }
   } else {
-    cc.code.clear()
-    cc.consts.clear()
-    cc.regs = 0
+    cc.code.clear(); cc.init = None; cc.consts.clear(); cc.regs = 0
   }
-  let regs = FixedArray::make(cc.regs, Null)
-  for item in cc.consts { regs[item.0] = item.1 }
+  let mut has_tags = false; let mut has_buf = false
   let temps : Array[Int] = []
-  for ins in cc.code { if ins.op is OpCol || ins.op is OpParam || ins.op is OpEval { temps.push(ins.a) } }
+  for ins in cc.code {
+    match ins.op {
+      OpCol | OpParam | OpEval | OpChar | OpCopy => temps.push(ins.a)
+      OpAnd | OpOr | OpTruth | OpIsNull => { temps.push(ins.a); has_tags = true }
+      OpCmp => { temps.push(ins.to); has_tags = true }
+      OpConcat | OpInstr => { temps.push(ins.a); has_tags = true; has_buf = true }
+      _ => ()
+    }
+  }
+  if cc.init is Some(init) {
+    for ins in init {
+      match ins.op { OpAnd | OpOr | OpTruth | OpIsNull | OpCmp => has_tags = true; OpConcat | OpInstr => { has_tags = true; has_buf = true }; _ => () }
+    }
+  }
   let outer : Array[Array[BoundCol]] = []
   if native && rules_read_outer(expr, cols) { for os in ctx.outer_scopes { outer.push(os.cols) } }
-  ExprProg::{ expr, cols, outer, code: cc.code, nodes: cc.nodes, params: cc.params, has_eval: cc.has_eval, regs, temps, steps: 0, running: false }
+  let ext = if !has_tags { None } else {
+    let empty = Bytes::new(0)
+    let buf_temps = if !has_buf { None } else {
+      let bt : Array[Int] = []
+      for ins in cc.code { match ins.op { OpConcat | OpCopy => bt.push(ins.a); OpInstr => bt.push(ins.b); _ => () } }
+      Some(bt)
+    }
+    Some(ExprExt::{
+      tags: FixedArray::make(cc.regs, tag_val), ints: FixedArray::make(cc.regs, 0L),
+      bufs: FixedArray::make(if has_buf { cc.regs } else { 0 }, empty), lens: FixedArray::make(if has_buf { cc.regs } else { 0 }, 0),
+      needle: empty, hay_src: "", hay_buf: empty, hay_ascii: false, buf_temps,
+    })
+  }
+  let prog = ExprProg::{
+    expr, cols, outer, code: cc.code, init: cc.init, nodes: cc.nodes, params: cc.params, has_eval: cc.has_eval,
+    has_ext: has_tags, regs: FixedArray::make(cc.regs, Null), ext, temps, steps: 0, running: false,
+  }
+  for item in cc.consts {
+    if ext is Some(ex) && item.1 is Null { ex.tags[item.0] = tag_null } else if ext is Some(ex) && item.1 is Integer(i) { ex.ints[item.0] = i; ex.tags[item.0] = tag_int } else { prog.regs[item.0] = item.1 }
+  }
+  prog
+}
+
+fn ExprProg::set_null(self : ExprProg, ex : ExprExt, r : Int) -> Unit { if ex.tags[r] == tag_val { self.regs[r] = Null }; ex.tags[r] = tag_null }
+fn ExprProg::set_int(self : ExprProg, ex : ExprExt, r : Int, i : Int64) -> Unit { if ex.tags[r] == tag_val { self.regs[r] = Null }; ex.ints[r] = i; ex.tags[r] = tag_int }
+fn ExprProg::is_null_reg(self : ExprProg, r : Int) -> Bool {
+  if self.has_ext && self.ext is Some(ex) { ex.tags[r] == tag_null || (ex.tags[r] == tag_val && self.regs[r] is Null) } else { self.regs[r] is Null }
+}
+
+fn ExprProg::value(self : ExprProg, r : Int) -> Value {
+  if self.has_ext && self.ext is Some(ex) {
+    return match ex.tags[r] { 2 => Null; 1 => Integer(ex.ints[r]); 0 => self.regs[r]; _ => Text(ex.bufs[r].view(0, ex.lens[r]).to_string()) }
+  }
+  self.regs[r]
+}
+
+fn ExprExt::reserve(self : ExprExt, r : Int, n : Int) -> Bytes {
+  if self.bufs[r].length() < n { self.bufs[r] = Bytes::new(if n < 32 { 32 } else { n + n / 2 }) }
+  self.bufs[r]
 }
 
 fn ExprProg::truth(self : ExprProg, r : Int) -> Int {
-  match self.regs[r] {
-    Null => 3
-    Integer(i) => if i != 0L { 1 } else { 0 }
-    v => if value_to_bool(v) is Some(true) { 1 } else { 0 }
+  if self.has_ext && self.ext is Some(ex) && ex.tags[r] != tag_val {
+    return match ex.tags[r] { 2 => 3; 1 => if ex.ints[r] != 0L { 1 } else { 0 }; _ => if value_to_bool(self.value(r)) is Some(true) { 1 } else { 0 } }
   }
+  match self.regs[r] { Null => 3; Integer(i) => if i != 0L { 1 } else { 0 }; v => if value_to_bool(v) is Some(true) { 1 } else { 0 } }
 }
 
 fn ExprProg::compare(self : ExprProg, a : Int, b : Int, flags : Int, rule : ComparisonRule) -> Int {
-  let x = self.regs[a]
-  let y = self.regs[b]
+  if self.has_ext { return self.compare_ext(a, b, flags, rule) }
+  let x = self.regs[a]; let y = self.regs[b]
   if x is Integer(i) && y is Integer(j) && (flags & cmp_int_direct) != 0 { return if i < j { 0 } else if i > j { 2 } else { 1 } }
-  if x is Null || y is Null {
-    if (flags & cmp_null_eq) == 0 { return 3 }
-    return if x is Null && y is Null { 1 } else { 0 }
-  }
+  if x is Null || y is Null { return if (flags & cmp_null_eq) == 0 { 3 } else if x is Null && y is Null { 1 } else { 0 } }
   let order = compare_with_affinity(x, rule.left, y, rule.right, rule.coll)
   if order < 0 { 0 } else if order > 0 { 2 } else { 1 }
+}
+
+fn ExprProg::compare_ext(self : ExprProg, a : Int, b : Int, flags : Int, rule : ComparisonRule) -> Int {
+  let mut x = self.regs[a]; let mut y = self.regs[b]
+  if self.ext is Some(ex) && (ex.tags[a] != tag_val || ex.tags[b] != tag_val) {
+    let ta = ex.tags[a]; let tb = ex.tags[b]
+    if (flags & cmp_int_direct) != 0 {
+      let li = if ta == tag_int { Some(ex.ints[a]) } else if ta == tag_val && x is Integer(i) { Some(i) } else { None }
+      let ri = if tb == tag_int { Some(ex.ints[b]) } else if tb == tag_val && y is Integer(j) { Some(j) } else { None }
+      if li is Some(i) && ri is Some(j) { return if i < j { 0 } else if i > j { 2 } else { 1 } }
+    }
+    if ta == tag_null || tb == tag_null { return if (flags & cmp_null_eq) == 0 { 3 } else if self.is_null_reg(a) && self.is_null_reg(b) { 1 } else { 0 } }
+    x = self.value(a); y = self.value(b)
+  }
+  if x is Integer(i) && y is Integer(j) && (flags & cmp_int_direct) != 0 { return if i < j { 0 } else if i > j { 2 } else { 1 } }
+  if x is Null || y is Null { return if (flags & cmp_null_eq) == 0 { 3 } else if x is Null && y is Null { 1 } else { 0 } }
+  let o = compare_with_affinity(x, rule.left, y, rule.right, rule.coll); if o < 0 { 0 } else if o > 0 { 2 } else { 1 }
+}
+
+fn ExprProg::copy(self : ExprProg, dst : Int, src : Int) -> Unit {
+  if !self.has_ext { self.regs[dst] = self.regs[src]; return }
+  guard self.ext is Some(ex) else { self.regs[dst] = self.regs[src]; return }
+  match ex.tags[src] {
+    2 => self.set_null(ex, dst)
+    1 => self.set_int(ex, dst, ex.ints[src])
+    0 => { self.regs[dst] = self.regs[src]; ex.tags[dst] = tag_val }
+    _ => { let n = ex.lens[src]; if ex.tags[dst] == tag_val { self.regs[dst] = Null }; let out = ex.reserve(dst, n); ex.bufs[src].blit_to(out, 0, 0, n); ex.lens[dst] = n; ex.tags[dst] = tag_buf }
+  }
+}
+
+fn ExprProg::bytes_len(self : ExprProg, ex : ExprExt, r : Int) -> Int {
+  match ex.tags[r] { 3 => ex.lens[r]; 0 => match self.regs[r] { Text(s) => s.length(); Blob(x) => x.length(); _ => -1 }; _ => -1 }
+}
+
+fn ExprProg::blit_reg(self : ExprProg, ex : ExprExt, r : Int, out : Bytes, off : Int, n : Int) -> Unit {
+  if ex.tags[r] == tag_buf { ex.bufs[r].blit_to(out, 0, off, n) } else { match self.regs[r] { Text(s) => out.copy_from_string(off, s, 0, n); Blob(x) => x.blit_to(out, 0, off, n); _ => () } }
+}
+
+fn ExprProg::concat(self : ExprProg, dst : Int, a : Int, b : Int) -> Unit {
+  guard self.ext is Some(ex) else { return }
+  if self.is_null_reg(a) || self.is_null_reg(b) { self.set_null(ex, dst); return }
+  let n = self.bytes_len(ex, a); let m = self.bytes_len(ex, b)
+  if n < 0 || m < 0 { self.regs[dst] = Text(value_to_text(self.value(a)) + value_to_text(self.value(b))); ex.tags[dst] = tag_val; return }
+  if ex.tags[dst] == tag_val { self.regs[dst] = Null }
+  let out = ex.reserve(dst, n + m)
+  self.blit_reg(ex, a, out, 0, n); self.blit_reg(ex, b, out, n, m)
+  ex.lens[dst] = n + m; ex.tags[dst] = tag_buf
+}
+
+fn ExprProg::char_fn(self : ExprProg, dst : Int, first : Int, count : Int) -> Unit {
+  let out = StringBuilder::new()
+  for i in 0..<count {
+    let point = match cast_value(self.value(first + i), AffInteger) { Integer(n) => n; _ => 0L }
+    write_cp(out, if point < 0L || point > 0x10FFFFL { 0xFFFD } else { point.to_int() })
+  }
+  self.regs[dst] = Text(out.to_string())
+  if self.ext is Some(ex) { ex.tags[dst] = tag_val }
+}
+
+fn is_ascii_bytes(b : Bytes, n : Int) -> Bool {
+  let mut i = 0
+  while i + 8 <= n { if (b.read_u64_le(i) & 0x8080808080808080UL) != 0UL { return false }; i = i + 8 }
+  while i < n { if (b[i].to_int() & 0x80) != 0 { return false }; i = i + 1 }
+  true
+}
+
+///| Number of UTF-8 continuation bytes in `b[start..end)`.
+fn count_continuations(b : Bytes, start : Int, end : Int) -> Int {
+  let mut i = start; let mut count = 0
+  while i + 8 <= end {
+    let w = b.read_u64_le(i)
+    if (w & 0x8080808080808080UL) != 0UL { count = count + (w & (w ^ 0xFFFFFFFFFFFFFFFFUL) << 1 & 0x8080808080808080UL).count_ones() }
+    i = i + 8
+  }
+  while i < end { if (b[i].to_int() & 0xC0) == 0x80 { count = count + 1 }; i = i + 1 }
+  count
+}
+
+fn ExprProg::instr_fn(self : ExprProg, dst : Int, a : Int, b : Int) -> Unit {
+  guard self.ext is Some(ex) else { return }
+  if self.is_null_reg(a) || self.is_null_reg(b) { self.set_null(ex, dst); return }
+  let n = self.bytes_len(ex, a); let m = self.bytes_len(ex, b)
+  let ta = ex.tags[a]; let tb = ex.tags[b]
+  if n < 0 || m < 0 || (ta == tag_val && tb == tag_val && self.regs[a] is Text(_) && self.regs[b] is Text(_)) {
+    match scalar_instr(self.value(a), self.value(b)) { Integer(i) => self.set_int(ex, dst, i); _ => self.set_null(ex, dst) }; return
+  }
+  if m == 0 { self.set_int(ex, dst, 1L); return }
+  let mut ascii = false
+  let hay = if ta == tag_buf { ex.bufs[a] } else if ta == tag_val && self.regs[a] is Text(s) {
+    if !physical_equal(s, ex.hay_src) {
+      if ex.hay_buf.length() < n { ex.hay_buf = Bytes::new(if n < 32 { 32 } else { n + n / 2 }) }
+      ex.hay_buf.copy_from_string(0, s, 0, n)
+      ex.hay_ascii = is_ascii_bytes(ex.hay_buf, n); ex.hay_src = s
+    }
+    ascii = ex.hay_ascii; ex.hay_buf
+  } else { let out = ex.reserve(a, n); self.blit_reg(ex, a, out, 0, n); out }
+  if ex.needle.length() != m { ex.needle = Bytes::new(m) }
+  self.blit_reg(ex, b, ex.needle, 0, m)
+  let binary = ta == tag_val && self.regs[a] is Blob(_) && tb == tag_val && self.regs[b] is Blob(_)
+  let end = if !binary && (ex.needle[0].to_int() & 0xC0) == 0x80 && m < n { m } else { n }
+  let at = simd_find_bytes(hay, 0, end, ex.needle)
+  if m > max_kept_buf { ex.needle = Bytes::new(0) }
+  let pos = if at < 0 { 0L } else if binary || at == 0 || ascii { at.to_int64() + 1L } else { (at + 1 - count_continuations(hay, 1, at)).to_int64() }
+  self.set_int(ex, dst, pos)
 }
 
 // Interpreter
@@ -349,10 +615,13 @@ fn ExprProg::compare(self : ExprProg, a : Int, b : Int, flags : Int, rule : Comp
 let run_no_match : Int = 0
 let run_match : Int = 1
 
-///| Runs from `start`. Returns `run_match`, `run_no_match`, or `-1 - pc` when the
+///| Runs `code` from `start`. Returns `run_match`, `run_no_match`, or `-1 - pc` when the
 ///| instruction at `pc` needs the tree evaluator; resume at `pc + 1`.
 fn ExprProg::run(self : ExprProg, start : Int, row : Array[Value], params : QueryParams, deferred : Bool) -> Int {
-  let code = self.code
+  self.run_code(self.code, start, row, params, deferred)
+}
+
+fn ExprProg::run_code(self : ExprProg, code : Array[ExprInstr], start : Int, row : Array[Value], params : QueryParams, deferred : Bool) -> Int {
   let mut pc = start
   let mut steps = self.steps
   let mut status = run_no_match
@@ -360,22 +629,30 @@ fn ExprProg::run(self : ExprProg, start : Int, row : Array[Value], params : Quer
     let ins = code[pc]
     let mut jump = false
     match ins.op {
-      OpMatch => { status = run_match; break }
+      OpMatch | OpEnd => { status = run_match; break }
       OpNoMatch => break
       OpEval => { status = -1 - pc; break }
       OpCol => {
-        // Deferred columns are read, and short rows reported, by the tree evaluator.
         if deferred || ins.b >= row.length() { status = -1 - pc; break }
-        self.regs[ins.a] = row[ins.b]
+        self.regs[ins.a] = row[ins.b]; if self.has_ext && self.ext is Some(ex) { ex.tags[ins.a] = tag_val }
       }
-      OpParam => self.regs[ins.a] = match self.params[ins.b] {
-        Anonymous(idx) | Indexed(idx) => params.get_positional(idx)
-        Named(name) => params.get_named(name)
+      OpParam => {
+        self.regs[ins.a] = match self.params[ins.b] { Anonymous(idx) | Indexed(idx) => params.get_positional(idx); Named(name) => params.get_named(name) }
+        if self.has_ext && self.ext is Some(ex) { ex.tags[ins.a] = tag_val }
       }
       OpJump => jump = true
       OpJumpCmp => jump = ((ins.mask >> self.compare(ins.a, ins.b, ins.c, ins.rule)) & 1) != 0
       OpJumpTruth => jump = ((ins.mask >> self.truth(ins.a)) & 1) != 0
-      OpJumpNull => jump = (self.regs[ins.a] is Null) == (ins.mask != 0)
+      OpJumpNull => jump = self.is_null_reg(ins.a) == (ins.mask != 0)
+      OpCmp => if self.ext is Some(ex) { let o = self.compare(ins.a, ins.b, ins.c, ins.rule); if o == 3 { self.set_null(ex, ins.to) } else { self.set_int(ex, ins.to, if ((ins.mask >> o) & 1) != 0 { 1L } else { 0L }) } }
+      OpAnd => if self.ext is Some(ex) { let x = self.truth(ins.b); let y = self.truth(ins.c); if x == 0 || y == 0 { self.set_int(ex, ins.a, 0L) } else if x == 1 && y == 1 { self.set_int(ex, ins.a, 1L) } else { self.set_null(ex, ins.a) } }
+      OpOr => if self.ext is Some(ex) { let x = self.truth(ins.b); let y = self.truth(ins.c); if x == 1 || y == 1 { self.set_int(ex, ins.a, 1L) } else if x == 0 && y == 0 { self.set_int(ex, ins.a, 0L) } else { self.set_null(ex, ins.a) } }
+      OpTruth => if self.ext is Some(ex) { let o = self.truth(ins.b); if o == 3 && ins.c == 1 { self.set_null(ex, ins.a) } else { self.set_int(ex, ins.a, if ((ins.mask >> o) & 1) != 0 { 1L } else { 0L }) } }
+      OpIsNull => if self.ext is Some(ex) { self.set_int(ex, ins.a, if self.is_null_reg(ins.b) != (ins.mask != 0) { 1L } else { 0L }) }
+      OpCopy => self.copy(ins.a, ins.b)
+      OpConcat => self.concat(ins.a, ins.b, ins.c)
+      OpChar => self.char_fn(ins.a, ins.b, ins.c)
+      OpInstr => self.instr_fn(ins.a, ins.b, ins.c)
     }
     steps = steps + 1
     pc = if jump { ins.to } else { pc + 1 }
@@ -387,11 +664,10 @@ fn ExprProg::run(self : ExprProg, start : Int, row : Array[Value], params : Quer
 // WHERE filter
 
 ///| Rows that the tree evaluator handles before a program without a place to be kept is
-///| compiled. A predicate that compares pays for its program after 2 to 12 rows, measured as
-///| instructions to compile over instructions saved per row: 9391 / 4785 for three comparisons
-///| under OR, 3683 / 312 for `a + 1 > 0`. A bare column saves nothing. Transitional: remove it
-///| once prepared plans keep the program of every predicate. Shadow mode compiles for the
-///| first row, so that no comparison of the two evaluators depends on the number of rows.
+///| compiled. Programs without new opcodes allocate only `regs`/`temps` (same ~9.4k/3.7k Ir
+///| compile cost as before, paying back in 2 to 12 rows); `tags`/`ints`/`bufs`/`lens` are
+///| allocated only when needed. Transitional: remove once prepared plans keep every program.
+///| Shadow mode compiles for the first row so evaluator comparison never depends on row count.
 let rows_before_compiling : Int = if expr_prog_shadow { 0 } else { 8 }
 
 ///| Where a statement keeps the program of one of its predicates between executions.
@@ -412,11 +688,12 @@ struct WhereFilter {
   mut prog : Option[ExprProg]
   ///| Whether `prog` has no instructions, so that every row goes to the tree evaluator.
   mut by_tree : Bool
+  mut init_done : Bool
   mut seen_rows : Int
 }
 
 fn WhereFilter::new(expr : Expr, cols : Array[BoundCol], slot : Option[ProgSlot] = None) -> WhereFilter {
-  WhereFilter::{ expr, cols, slot, prog: None, by_tree: false, seen_rows: 0 }
+  WhereFilter::{ expr, cols, slot, prog: None, by_tree: false, init_done: false, seen_rows: 0 }
 }
 
 fn WhereFilter::from_opt(expr : Option[Expr], cols : Array[BoundCol], slot : Option[ProgSlot] = None) -> Option[WhereFilter] {
@@ -436,9 +713,11 @@ fn rule_reads_outer(expr : Expr, cols : Array[BoundCol]) -> Bool {
 ///| Whether a comparison compiled for `expr` took its rule from an outer scope.
 fn rules_read_outer(expr : Expr, cols : Array[BoundCol]) -> Bool {
   match expr {
-    Unary(Not, inner) | IsBool(inner, _, _) => rules_read_outer(inner, cols)
-    Binary(And, lhs, rhs) | Binary(Or, lhs, rhs) => rules_read_outer(lhs, cols) || rules_read_outer(rhs, cols)
-    Binary(op, lhs, rhs) if comparison_truth_mask(op) != 0 => rule_reads_outer(lhs, cols) || rule_reads_outer(rhs, cols)
+    Unary(Not, inner) | Unary(Plus, inner) | Collate(inner, _) | IsBool(inner, _, _) | IsNull(inner, _) => rules_read_outer(inner, cols)
+    Binary(And, lhs, rhs) | Binary(Or, lhs, rhs) | Binary(Concat, lhs, rhs) => rules_read_outer(lhs, cols) || rules_read_outer(rhs, cols)
+    Binary(op, lhs, rhs) if comparison_truth_mask(op) != 0 =>
+    rule_reads_outer(lhs, cols) || rule_reads_outer(rhs, cols) || rules_read_outer(lhs, cols) || rules_read_outer(rhs, cols)
+    Call(_, false, args, false) => { for arg in args { if rules_read_outer(arg, cols) { return true } }; false }
     _ => false
   }
 }
@@ -476,6 +755,7 @@ fn WhereFilter::subquery_slot(self : WhereFilter, ctx : EvalCtx) -> Option[ProgS
 fn WhereFilter::restart(self : WhereFilter) -> Unit {
   self.prog = None
   self.by_tree = false
+  self.init_done = false
   self.seen_rows = 0
 }
 
@@ -494,10 +774,7 @@ fn WhereFilter::start[C : ReadCatalog](self : WhereFilter, catalog : C, ctx : Ev
     return self.prog
   }
   self.prog = Some(compile_predicate(catalog, self.expr, self.cols, ctx))
-  if slot is Some(own) {
-    own.prog = self.prog
-    own.compiles = own.compiles + 1
-  }
+  if slot is Some(own) { own.prog = self.prog; own.compiles = own.compiles + 1 }
   self.prog
 }
 
@@ -524,26 +801,29 @@ fn reads_changing_state[C : ReadCatalog](catalog : C, expr : Expr, ext : Catalog
 ///| Shadow mode only: a program found again must be, instruction by instruction, the one that
 ///| compiling now would give. This keeps what `subquery_slot` compares complete.
 fn check_reuse(kept : ExprProg, fresh : ExprProg) -> Unit {
-  let list = fn(prog : ExprProg) -> String {
+  let list = fn(code : Array[ExprInstr]) -> String {
     let out = StringBuilder::new()
-    for ins in prog.code {
-      let op = match ins.op {
-        OpMatch => 0; OpNoMatch => 1; OpJump => 2; OpCol => 3; OpParam => 4; OpEval => 5; OpJumpCmp => 6; OpJumpTruth => 7; OpJumpNull => 8
-      }
+    for ins in code {
+      let op = match ins.op { OpMatch => 0; OpNoMatch => 1; OpEnd => 2; OpJump => 3; OpCol => 4; OpParam => 5; OpEval => 6; OpJumpCmp => 7; OpJumpTruth => 8; OpJumpNull => 9; OpCmp => 10; OpAnd => 11; OpOr => 12; OpTruth => 13; OpIsNull => 14; OpCopy => 15; OpConcat => 16; OpChar => 17; OpInstr => 18 }
       let coll = match ins.rule.coll { sqlite_verify_core::Collation::Binary => 0; sqlite_verify_core::Collation::NoCase => 1; sqlite_verify_core::Collation::RTrim => 2 }
       out.write_string("\{op} \{ins.a} \{ins.b} \{ins.c} \{ins.to} \{ins.mask} \{coll};")
     }
     out.to_string()
   }
-  let mut same = list(kept) == list(fresh) && kept.nodes.length() == fresh.nodes.length() && kept.params.length() == fresh.params.length() &&
+  let kept_init = kept.init.unwrap_or([]); let fresh_init = fresh.init.unwrap_or([])
+  let mut same = list(kept.code) == list(fresh.code) && list(kept_init) == list(fresh_init) &&
+  kept.nodes.length() == fresh.nodes.length() && kept.params.length() == fresh.params.length() &&
   kept.regs.length() == fresh.regs.length() && kept.outer.length() == fresh.outer.length()
   if same {
-    for i, ins in fresh.code { let rule = kept.code[i].rule; if !rule.left.eq(ins.rule.left) || !rule.right.eq(ins.rule.right) { same = false } }
+    for i, ins in fresh.code { let r = kept.code[i].rule; if !r.left.eq(ins.rule.left) || !r.right.eq(ins.rule.right) { same = false } }
+    for i, ins in fresh_init { let r = kept_init[i].rule; if !r.left.eq(ins.rule.left) || !r.right.eq(ins.rule.right) { same = false } }
     for i, node in fresh.nodes { if !physical_equal(node, kept.nodes[i]) && !exprs_structurally_eq(node, kept.nodes[i]) { same = false } }
     for i, param in fresh.params { if !param_refs_eq(param, kept.params[i]) { same = false } }
-    for i in 0..<fresh.regs.length() { if !(fresh.regs[i].type_name() == kept.regs[i].type_name() && compare_values(fresh.regs[i], kept.regs[i], sqlite_verify_core::Collation::Binary) == 0) { same = false } }
+    let init_w = FixedArray::make(fresh.regs.length(), false)
+    for ins in fresh_init { match ins.op { OpParam | OpCopy | OpConcat | OpChar | OpInstr | OpAnd | OpOr | OpTruth | OpIsNull => init_w[ins.a] = true; OpCmp => init_w[ins.to] = true; _ => () } }
+    for i in 0..<fresh.regs.length() { let fv = fresh.value(i); let kv = kept.value(i); if !init_w[i] && !(fv.type_name() == kv.type_name() && compare_values(fv, kv, sqlite_verify_core::Collation::Binary) == 0) { same = false } }
   }
-  if !same { panic("reused expression program differs from a new one: " + list(kept) + " / " + list(fresh)) }
+  if !same { panic("reused expression program differs from a new one: " + list(kept.code) + " / " + list(fresh.code)) }
 }
 
 fn check_against_tree[C : ReadCatalog](
@@ -578,8 +858,16 @@ fn WhereFilter::run_program[C : ReadCatalog](
   debug_assert(!prog.running, "expression program re-entered")
   prog.running = true
   prog.steps = 0
+  if !self.init_done {
+    self.init_done = true
+    if prog.init is Some(init) && prog.run_code(init, 0, [], params, false) < 0 {
+      prog.running = false; self.by_tree = true
+      if expr_prog_shadow { panic("expression program init fell back to tree evaluator") }
+      return eval_predicate(catalog, self.expr, self.cols, row, None, params, ctx)
+    }
+  }
   let deferred = ctx.deferred_rows is Some(store) && store.tables.length() > 0
-  let mut status = prog.run(0, row.values, params, deferred)
+  let mut status = prog.run_code(prog.code, 0, row.values, params, deferred)
   let mut failure : Option[SqlError] = None
   while status < 0 {
     let pc = -1 - status
@@ -590,13 +878,19 @@ fn WhereFilter::run_program[C : ReadCatalog](
       eval_expr_ctx(catalog, prog.nodes[ins.c], self.cols, row, None, params, ctx)
     }
     match result {
-      Ok(v) => prog.regs[ins.a] = v
+      Ok(v) => { prog.regs[ins.a] = v; if prog.has_ext && prog.ext is Some(ex) { ex.tags[ins.a] = tag_val } }
       Err(e) => { failure = Some(e); break }
     }
-    status = prog.run(pc + 1, row.values, params, deferred)
+    status = prog.run_code(prog.code, pc + 1, row.values, params, deferred)
   }
   prog.running = false
-  for r in prog.temps { prog.regs[r] = Null }
+  if prog.has_ext && prog.ext is Some(ex) {
+    for r in prog.temps { if ex.tags[r] == tag_val { prog.regs[r] = Null }; ex.tags[r] = tag_null }
+    if ex.buf_temps is Some(bt) {
+      for r in bt { if ex.tags[r] != tag_buf && ex.bufs[r].length() > max_kept_buf { ex.bufs[r] = Bytes::new(0) } }
+      if ex.hay_src.length() > max_kept_buf { ex.hay_src = ""; ex.hay_buf = Bytes::new(0) }
+    }
+  } else { for r in prog.temps { prog.regs[r] = Null } }
   add_vm_steps(ctx.ext, prog.steps)
   let result = match failure { Some(e) => Err(e); None => Ok(status == run_match) }
   if expr_prog_shadow { check_against_tree(self, catalog, row, params, ctx, result) }

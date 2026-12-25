@@ -126,7 +126,7 @@ def check_plan_reads_no_settings() -> list[str]:
 
 # Expression kinds a WHERE program leaves to the tree evaluator. Lower this when a kind
 # gets an opcode; never raise it.
-_EVAL_KIND_MAX = 22
+_EVAL_KIND_MAX = 20
 
 
 def check_eval_kinds() -> list[str]:
