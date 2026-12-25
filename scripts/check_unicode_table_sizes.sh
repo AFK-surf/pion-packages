@@ -8,14 +8,18 @@
 # - the str_width-only program adds more than WIDTH_PROBE_RODATA_MAX bytes over hello;
 # - the NFC-only program links compatibility data or exceeds NORM_PROBE_RODATA_MAX bytes over hello;
 # - the category-only program links Script data or exceeds PROPS_PROBE_RODATA_MAX bytes over hello.
-# Limits: the larger of the macOS arm64 (+4,884 / +6,996 B) and Linux x86-64 (+4,928 / +7,040 B) measurements
-# at pion@b50e8585, plus ~2%.
+# Limits: the larger of macOS arm64 and Linux x86-64 measurements at pion@d865d86f
+# (Linux x86-64: +4,928 / +7,008 / +41,472 / +36,000 B), plus ~2%.
+# Under pion@e1980599, ELF pools <=128 B string literals into per-size SHF_MERGE sections
+# (.rodata.pion_str); GNU ld collects whole sections, so category-only carries the 248
+# unused <=7 B Script name literals in the 40 B pool (+9,920 B) on Linux x86-64 while
+# Script/Extensions data tables remain excluded (verified by payload below).
 set -eu
 PIONC="${PIONC:-pionc}"
 SEG_PROBE_RODATA_MAX=${SEG_PROBE_RODATA_MAX:-5027}
 WIDTH_PROBE_RODATA_MAX=${WIDTH_PROBE_RODATA_MAX:-7181}
 NORM_PROBE_RODATA_MAX=${NORM_PROBE_RODATA_MAX:-44000}
-PROPS_PROBE_RODATA_MAX=${PROPS_PROBE_RODATA_MAX:-27000}
+PROPS_PROBE_RODATA_MAX=${PROPS_PROBE_RODATA_MAX:-36720}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
