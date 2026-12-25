@@ -52,6 +52,19 @@ let nat_round_interval_us : Int64 = 1000000L
 ///| Most addresses probed in one round the peer starts.
 let nat_round_addresses : Int = 8
 
+///| Challenges sent to an address the peer was heard from (`HeardPeer`), the first pause between two (it doubles), and
+///| how long that address is looked at.
+let heard_attempts : Int = 5
+let heard_interval_us : Int64 = 100000L
+let heard_lifetime_us : Int64 = 3000000L
+
+///| How long one address keeps others from being looked at.
+let heard_hold_us : Int64 = 1000000L
+
+///| More than an unpadded packet with a PATH_CHALLENGE takes: 1 byte, a connection ID (20), a packet number (4), the
+///| frame (9) and the tag (16).
+let heard_probe_size : Int64 = 50L
+
 ///| Connection IDs we issue for each extra path.
 let path_cids_per_path : Int = 2
 
@@ -79,6 +92,21 @@ struct NatProbe {
   mut remaining : Int
   mut next_at : Int64
   mut succeeded : Bool
+}
+
+///| An address off every path that authenticated packets of the peer came from (`follow_peer`). Anybody can send such a
+///| packet on from there, so the address is asked first, with small packets that count towards its `state`: three times
+///| what came from it at most.
+struct HeardPeer {
+  mut state : PathState
+  since : Int64
+  ///| The path of the connection ID its packets used, one to another IP address if there was one.
+  mut from : UInt64
+  mut from_ip : Bool
+  mut challenge : Bytes
+  mut remaining : Int
+  mut next_at : Int64
+  mut interval : Int64
 }
 
 ///| One path. While the path is not the connection's current one, the `s_` fields hold its
@@ -204,6 +232,10 @@ struct Multipath {
   mut probe_attempt : Int
   ///| Paths to open once the current packet is processed (answered NAT probes).
   mut queued_open : Array[PathAddr]
+  ///| `follow_peer`.
+  mut follow : Bool
+  mut heard : Option[HeardPeer]
+  mut moved : Option[(UInt64, PathAddr)]
 }
 
 fn Multipath::new(ext : TransportExtensions) -> Multipath {
@@ -212,7 +244,7 @@ fn Multipath::new(ext : TransportExtensions) -> Multipath {
     local_max: 0UL, remote_max: 0UL, ids_upto: 0UL, started: false, slots: [], cur: 0, cached_primary: -1, primary_dirty: true, has_tentative: false, rx_slot: -1, rx_cid: Bytes::new(0), data_allowed: true, next_open: 1UL,
     local_ids: [], local_seqs: [], peer_ids: [], peer_floors: [], peer_retired: [], retired_paths: [], retired_floor: 0UL, report_seq: 0UL, latest_observed: None, queued: [],
     empty_own: [], nat_local: Bytes::new(0), nat_locals: [], next_add_seq: 0UL, nat_remotes: [], round: 0UL, peer_round: 0UL, peer_round_at: -1L,
-    probes: [], probe_attempt: 0, queued_open: [],
+    probes: [], probe_attempt: 0, queued_open: [], follow: false, heard: None, moved: None,
   }
 }
 
@@ -887,9 +919,68 @@ fn QuicConnection::mp_retire_local_id(self : QuicConnection, path : UInt64, seq 
   Ok(())
 }
 
+///| A 1-RTT packet authenticated, not a duplicate, that came from `path`, not the address of the current path.
+fn QuicConnection::mp_heard(self : QuicConnection, path : PathState) -> Unit {
+  let mp = self.mp
+  if !self.confirmed || mp.slots.length() == 0 || mp.slots[mp.cur].abandoned || IpPort::from_remote(path.addr.remote) is None { return }
+  for i in 0..<mp.slots.length() {
+    if !mp.slots[i].abandoned && bytes_equal(self.slot_active(i).addr.remote, path.addr.remote) { return }
+  }
+  let from = mp.slots[mp.cur].id
+  let from_ip = IpPort::from_remote(self.active.addr.remote) is Some(_)
+  if mp.heard is Some(h) {
+    let same = bytes_equal(h.state.addr.remote, path.addr.remote)
+    if self.now - h.since < (if same { heard_lifetime_us } else { heard_hold_us }) {
+      if same {
+        h.state = path
+        if from_ip && !h.from_ip {
+          h.from = from
+          h.from_ip = true
+        }
+      }
+      return
+    }
+  }
+  mp.heard = Some(HeardPeer::{
+    state: path, since: self.now, from: from, from_ip: from_ip, challenge: Bytes::new(0), remaining: heard_attempts, next_at: self.now, interval: heard_interval_us,
+  })
+}
+
+///| When the address the peer was heard from is asked (again), or -1: never, or not before it sends more.
+fn Multipath::heard_due(self : Multipath) -> Int64 {
+  match self.heard {
+    Some(h) => if h.remaining > 0 && h.next_at - h.since < heard_lifetime_us && h.state.amplification_room() >= heard_probe_size { h.next_at } else { -1L }
+    None => -1L
+  }
+}
+
+///| Asks the address the peer was heard from whether the peer is there, on the current path's packet numbers.
+fn QuicConnection::mp_send_heard(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
+  guard self.mp.heard is Some(h) else { return }
+  if h.challenge.length() != 8 { h.challenge = self.challenge_data() }
+  if h.challenge.length() != 8 { return }
+  h.remaining = h.remaining - 1
+  h.next_at = self.now + h.interval
+  h.interval = h.interval * 2L
+  let _ = self.send_probe(h.state, Frame::PathChallenge(h.challenge), out)
+}
+
+///| A PATH_RESPONSE from the address the peer was heard from. Returns true when it was that.
+fn QuicConnection::mp_heard_response(self : QuicConnection, data : Bytes) -> Bool {
+  guard self.mp.heard is Some(h) else { return false }
+  if h.challenge.length() != 8 || data.length() != 8 || !crypto::constant_time_eq(h.challenge, data) { return false }
+  if !bytes_equal(self.rx_path.remote, h.state.addr.remote) { return true }
+  // (it stays, so that what still comes from there before the new path is open has nothing sent)
+  h.challenge = Bytes::new(0)
+  h.remaining = 0
+  self.mp.moved = Some((h.from, h.state.addr))
+  true
+}
+
 ///| A PATH_RESPONSE answering one of our NAT probes. Returns true when it did.
 fn QuicConnection::mp_probe_response(self : QuicConnection, data : Bytes) -> Bool {
   let mp = self.mp
+  if self.mp_heard_response(data) { return true }
   if !mp.nat || data.length() != 8 { return false }
   for p in mp.probes {
     if p.challenge.length() == 8 && crypto::constant_time_eq(p.challenge, data) {
@@ -897,7 +988,9 @@ fn QuicConnection::mp_probe_response(self : QuicConnection, data : Bytes) -> Boo
       p.remaining = 0
       p.challenge = Bytes::new(0)
       if self.role is Role::Client {
-        let addr = PathAddr::new(self.rx_path.local, self.rx_path.remote)
+        // RFC 9000 §8.2.3: it validates the path the challenge was sent on, wherever it came from; anybody can send it
+        // on from another address.
+        let addr = PathAddr::new(if mp.nat_local.length() > 0 { mp.nat_local } else { self.rx_path.local }, p.remote)
         let mut open = false
         for i in 0..<mp.slots.length() {
           if !mp.slots[i].abandoned && self.slot_active(i).addr.equals(addr) { open = true }
@@ -962,11 +1055,14 @@ fn QuicConnection::mp_own(self : QuicConnection) -> Array[Transmission] {
 ///| only their acknowledgements, path validation, keep-alives and probes.
 fn QuicConnection::flush_multipath(self : QuicConnection, out : Array[QuicEvent]) -> Unit {
   let mp = self.mp
-  if mp.queued_open.length() > 0 || self.mp_probes_pending() {
+  let heard_at = mp.heard_due()
+  let ask = heard_at >= 0L && heard_at <= self.now
+  if mp.queued_open.length() > 0 || ask || self.mp_probes_pending() {
     // Probes and new paths go from path 0, or from the data path once path 0 is abandoned.
     self.use_slot(if mp.slots[0].abandoned { self.mp_primary() } else { 0 })
     self.mp_open_queued()
     self.mp_send_probes(out)
+    if ask { self.mp_send_heard(out) }
   }
   let primary = self.mp_primary()
   for i in 0..<mp.slots.length() {
@@ -1051,6 +1147,7 @@ fn QuicConnection::send_probe(self : QuicConnection, path : PathState, frame : F
     Ok(packet) => {
       space.remember_ack_only(pn, self.now, self.keys[2].tx.generation, self.path_generation)
       self.stat_bytes_sent = self.stat_bytes_sent + packet.length().to_int64().to_uint64()
+      path.sent = path.sent + packet.length().to_int64()
       self.push_transmit(out, path.addr, EcnCodepoint::NotEct, packet)
       path_send_done
     }
@@ -1086,8 +1183,9 @@ fn QuicConnection::mp_deadline(self : QuicConnection) -> Int64 {
       mp.data_allowed = true
     } else {
       due = min_i64(due, slot.due)
-      // Frames queued for the path since it was swapped out go once its window allows.
-      if (slot.own.length() > 0 || slot.report_pending) && slot.s_cc.can_send(min_send_udp_payload_size.to_int64()) {
+      // Frames queued for the path since it was swapped out go once its window allows, and if an address nobody has
+      // proved has used up its bytes, once more come from there.
+      if (slot.own.length() > 0 || slot.report_pending) && !slot.s_amplification_blocked && slot.s_cc.can_send(min_send_udp_payload_size.to_int64()) {
         due = min_i64(due, max_i64(self.now, slot.s_pace_at))
       }
     }
@@ -1108,6 +1206,8 @@ fn QuicConnection::mp_deadline(self : QuicConnection) -> Int64 {
       if !p.succeeded && p.remaining > 0 { due = min_i64(due, p.next_at) }
     }
   }
+  let heard_at = mp.heard_due()
+  if heard_at >= 0L { due = min_i64(due, heard_at) }
   if mp.queued.length() > 0 || mp.queued_open.length() > 0 { due = min_i64(due, self.now) }
   due
 }
@@ -1507,6 +1607,22 @@ pub fn QuicConnection::remote_nat_addresses(self : QuicConnection) -> Array[Byte
 ///| Whether the NAT traversal extension was negotiated.
 pub fn QuicConnection::is_nat_traversal(self : QuicConnection) -> Bool {
   self.mp.nat && self.connected
+}
+
+///| Has a client (with NAT traversal) find out where its peer has moved to when authenticated packets come from an
+///| address that none of its paths goes to: a NAT assigned the peer another one, unknown to it. Small PATH_CHALLENGEs,
+///| within three times what came from there, ask that address, and `take_peer_moved` has it once it answered. Uses no
+///| path ID, and opens no path.
+pub fn QuicConnection::follow_peer(self : QuicConnection) -> Unit {
+  self.mp.follow = self.role is Role::Client && self.mp.nat
+}
+
+///| `(path ID, address)`, once: the peer answers at `address`, and its packets from there used a connection ID of that
+///| path (see `follow_peer`).
+pub fn QuicConnection::take_peer_moved(self : QuicConnection) -> Option[(UInt64, PathAddr)] {
+  let moved = self.mp.moved
+  if moved is Some(_) { self.mp.moved = None }
+  moved
 }
 
 ///| The `PathAddr.local` NAT probes and the paths they open use (the host's UDP socket).

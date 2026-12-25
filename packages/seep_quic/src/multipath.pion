@@ -1,0 +1,474 @@
+///| The paths of a connection: the relay and direct UDP addresses, each a path of one Multipath
+///| QUIC connection. The dialing side opens paths to the addresses it knows and runs NAT traversal
+///| rounds, for which the accepting side advertises its addresses; both sides mark the best
+///| validated path available and the others backup, and QUIC moves data to a backup path as soon as
+///| the selected one stops answering.
+///|
+///| Whichever side changes networks puts its direct paths of the old one behind the relay and
+///| closes them once another path carries the connection. The notice goes over that path, so the
+///| peer does not go on sending into the old network until silence tells it. A dialing side opens
+///| direct paths anew by itself; when an accepting one moves, the dialing side loses its direct path
+///| with that notice and starts a NAT traversal round at once.
+import "netaddr"
+import "quic"
+
+///| Most paths a dialed connection waits to open: fewer than its path IDs, which the relay path
+///| and the paths a NAT traversal round finds need too.
+let max_want_paths : Int = 8
+
+///| PATH_ABANDON code of a direct path whose sender has left the network it was on: the path did
+///| not fail, its addresses did.
+let path_moved : UInt64 = 0x6d6f7665UL
+
+///| The accepting side takes up no more than one NAT traversal round a second.
+let round_gap_us : Int64 = 1100000L
+
+///| A round waits this long for more addresses of a peer that has just advertised one.
+let announce_gather_us : Int64 = 100000L
+
+fn path_is_udp(p : quic::PathAddr) -> Bool {
+  path_transport(p) == 0 && udp_remote_addr(p.remote) is Some(_)
+}
+
+///| The handshake is confirmed: advertise our addresses and, when we dialed, open paths to
+///| everything we know about the peer.
+fn Endpoint::mp_setup(self : Endpoint, c : Conn) -> Unit {
+  guard self.engine(c) is Some(e) else { return }
+  if c.multipath { return }
+  c.multipath = true
+  let first = e.primary_path()
+  c.primary = Some(first)
+  e.set_nat_local(self.local_name(c))
+  e.follow_peer()
+  for a in self.local_candidates() { let _ = e.add_nat_address(udp_remote(a)) }
+  c.next_punch_us = self.now
+  // (the network may have changed since the dial)
+  if path_is_udp(first) { self.want_path(c, self.path_now(first)) }
+  self.want_peer_paths(c, e)
+  self.mp_maintain(c)
+}
+
+///| Has the dialing side open a path to every address of the peer, the advertised ones by a NAT
+///| traversal round.
+fn Endpoint::want_peer_paths(self : Endpoint, c : Conn, e : quic::QuicConnection) -> Unit {
+  guard c.peer is Some(id) && self.peers.get(id_key(id)) is Some(p) else { return }
+  if p.relay >= 0 { self.want_path(c, relay_path(p.relay, p.id)) }
+  for a in self.union_addrs(p) {
+    let path = udp_path(self.generation, a)
+    if !is_advertised(e, path) { self.want_path(c, path) }
+  }
+}
+
+///| Whether NAT traversal rounds probe the address of `path`. A probe costs nothing if nobody
+///| answers; a path opened in vain costs a path ID (`Conn.trials_left`).
+fn is_advertised(e : quic::QuicConnection, path : quic::PathAddr) -> Bool {
+  for r in e.remote_nat_addresses() { if same_bytes(r, path.remote) { return true } }
+  false
+}
+
+///| Remember a path the dialing side should open (deduplicated, bounded).
+fn Endpoint::want_path(self : Endpoint, c : Conn, path : quic::PathAddr) -> Unit {
+  if c.client is None { return }
+  for w in c.want_paths { if w.equals(path) { return } }
+  if c.want_paths.length() < max_want_paths { c.want_paths.push(path) }
+}
+
+///| The socket generation changed: NAT probes of either side leave from the new one, the old direct paths go behind the
+///| relay, and a dialed connection opens every direct path it has, or waits to open, anew.
+fn Endpoint::mp_network_change(self : Endpoint, c : Conn) -> Unit {
+  guard self.engine(c) is Some(e) else { return }
+  e.set_nat_local(self.local_name(c))
+  for p in e.paths() { if p.id >= c.old_below { c.old_below = p.id + 1UL } }
+  let waiting = c.want_paths
+  c.want_paths = []
+  for p in e.paths() { if path_is_udp(p.addr) && !is_advertised(e, p.addr) { self.want_path(c, self.path_now(p.addr)) } }
+  for w in waiting { self.want_path(c, self.path_now(w)) }
+  self.mp_select(c, e)
+  self.punch_in(c, 0L)
+  self.mp_maintain(c)
+}
+
+///| The local bytes of the UDP paths `c` opens from now on.
+fn Endpoint::local_name(self : Endpoint, c : Conn) -> Bytes {
+  if c.client is Some(_) { udp_local(self.generation) } else { accepted_local() }
+}
+
+///| Takes up what the engine found out (`follow_peer`): the peer of a dialed connection has another address, assigned by
+///| its NAT and unknown to it, or let in by ours, which we could not have found out, and it answers there. QUIC clients do
+///| not follow a server, so a path is opened there; once it works, the one the peer moved away from goes.
+fn Endpoint::mp_peer_moved(self : Endpoint, c : Conn, e : quic::QuicConnection) -> Unit {
+  guard e.take_peer_moved() is Some((from, path)) else { return }
+  if !c.multipath || !path_is_udp(path) { return }
+  self.want_path(c, self.path_now(path))
+  for p in e.paths() { if p.id == from && path_is_udp(p.addr) { c.moved_from = Some((from, path.remote)) } }
+}
+
+///| `path` in the present socket generation (only UDP paths have one).
+fn Endpoint::path_now(self : Endpoint, path : quic::PathAddr) -> quic::PathAddr {
+  if path_is_udp(path) { quic::PathAddr::{ ..path, local: udp_local(self.generation) } } else { path }
+}
+
+///| The name for packets from the remote address of `path`, a UDP path that waits in `want_paths`: until it is open, that
+///| of the best old one there (a validated one first, then the newest), or the connection would hear nothing, not even the
+///| connection IDs `path` waits for.
+fn Endpoint::mp_name(self : Endpoint, c : Conn, path : quic::PathAddr) -> quic::PathAddr {
+  let e = match self.engine(c) {
+    Some(e) => e
+    None => return path
+  }
+  let mut name = path
+  let mut validated = false
+  let mut generation = -1
+  for p in e.paths() {
+    if p.addr.equals(path) { return path }
+    if !(path_is_udp(p.addr) && same_bytes(p.addr.remote, path.remote)) { continue }
+    let g = udp_local_generation(p.addr.local)
+    if if p.validated == validated { g > generation } else { p.validated } {
+      name = p.addr
+      validated = p.validated
+      generation = g
+    }
+  }
+  name
+}
+
+///| Whether to look at the paths of `c` for want of a direct one.
+fn Endpoint::punch_due(self : Endpoint, c : Conn) -> Bool {
+  c.multipath && c.next_punch_us >= 0L && self.now >= c.next_punch_us
+}
+
+///| Something has changed: has the paths looked at `delay` from now, unless that is due sooner, but no sooner than the
+///| peer takes up a round. The rounds after that one follow quickly at first, for what is lost while paths change.
+fn Endpoint::punch_in(self : Endpoint, c : Conn, delay : Int64) -> Unit {
+  if c.next_punch_us < 0L { return }
+  c.round_wait_us = round_gap_us
+  let gap = c.punched_us + round_gap_us
+  let at = if self.now + delay > gap { self.now + delay } else { gap }
+  if at < c.next_punch_us { c.next_punch_us = at }
+}
+
+///| After a batch of events: the cheap checks, and the full maintenance only when something is to be sent, paths wait
+///| to open or a NAT traversal round is due.
+fn Endpoint::mp_after_events(self : Endpoint, c : Conn) -> Unit {
+  if c.unsent || c.want_paths.length() > 0 || self.punch_due(c) {
+    self.mp_maintain(c)
+    return
+  }
+  if self.engine(c) is Some(e) { self.mp_report_primary(c, e) }
+}
+
+///| Open wanted paths, run due NAT traversal rounds, select path statuses and report a change
+///| of the data path.
+fn Endpoint::mp_maintain(self : Endpoint, c : Conn) -> Unit {
+  if !c.multipath || c.gone { return }
+  guard self.engine(c) is Some(e) && !e.is_closed() else { return }
+  if c.want_paths.length() > 0 { self.open_wanted(c, e) }
+  self.mp_select(c, e)
+  if self.punch_due(c) { self.punch(c, e) }
+  c.unsent = false
+  match c.client {
+    Some(cl) => self.conn_events_inner(c, cl.connection().poll_us(self.now))
+    // (the `QuicEndpoint` must see what comes of it: it issues and routes the connection IDs)
+    None => self.endpoint_events(self.server.poll_connection_us(c.server, self.now))
+  }
+  self.mp_report_primary(c, e)
+}
+
+fn Endpoint::open_wanted(self : Endpoint, c : Conn, e : quic::QuicConnection) -> Unit {
+  let paths = e.paths()
+  let still : Array[quic::PathAddr] = []
+  for w in c.want_paths {
+    let mut open = false
+    for p in paths { if p.addr.equals(w) { open = true } }
+    if open || (path_is_udp(w) && c.trials_left <= 0) { continue }
+    match e.open_path_us(w, quic::PathStatus::Backup, self.now) {
+      Ok(id) => if path_is_udp(w) {
+        c.trials_left = c.trials_left - 1
+        c.trials.push(id)
+      }
+      // No connection IDs for the next path yet, or all path IDs in use: retry later.
+      Err(quic::QuicClientError::WouldBlock) | Err(quic::QuicClientError::StreamLimit) => still.push(w)
+      Err(_) => ()
+    }
+  }
+  c.want_paths = still
+}
+
+///| Without a direct path: asks for our public address again, if that is some time ago, and tells the peer where to punch
+///| (only the dialing side can). A round for which the answer may still come waits for it.
+fn Endpoint::punch(self : Endpoint, c : Conn, e : quic::QuicConnection) -> Unit {
+  let waited = c.awaits_probe
+  c.awaits_probe = false
+  let interval = self.config.holepunch_interval_ms * 1000L
+  if c.direct {
+    c.next_punch_us = self.now + interval
+    return
+  }
+  c.next_punch_us = self.now + (if c.round_wait_us < interval { c.round_wait_us } else { interval })
+  if self.now - self.observed.last_us >= probe_interval_us { self.probe() }
+  if c.client is None { return }
+  let by = self.probe_answer_by()
+  if !waited && by >= 0L {
+    c.awaits_probe = true
+    c.next_punch_us = by
+    return
+  }
+  if e.remote_nat_addresses().length() > 0 && e.initiate_nat_traversal_us(udp_local(self.generation), self.now) is Ok(_) {
+    c.punched_us = self.now
+    if c.round_wait_us < interval { c.round_wait_us = c.round_wait_us * 2L }
+  }
+}
+
+///| A probe was answered: the rounds that waited for it begin.
+fn Endpoint::mp_probe_answered(self : Endpoint) -> Unit {
+  for h in self.conns.keys() {
+    if self.conns.get(h) is Some(c) && c.awaits_probe {
+      self.punch_in(c, 0L)
+      if self.punch_due(c) { self.mp_maintain(c) }
+    }
+  }
+}
+
+///| Whether `p` is a direct path from before our last network change (what comes for one we dialed has another name by
+///| now), or one the peer has moved away from.
+fn Endpoint::mp_is_old(self : Endpoint, c : Conn, p : quic::PathInfo) -> Bool {
+  if !path_is_udp(p.addr) { return false }
+  if c.client is None { return p.id < c.old_below }
+  udp_local_generation(p.addr.local) != self.generation || is_stale(c, p.id)
+}
+
+fn is_stale(c : Conn, path : UInt64) -> Bool {
+  for id in c.stale { if id == path { return true } }
+  false
+}
+
+///| The rank of a path for selection: direct UDP, the relay, direct UDP from before the last network change, what is
+///| unknown.
+fn Endpoint::mp_rank(self : Endpoint, c : Conn, p : quic::PathInfo) -> Int {
+  if path_is_udp(p.addr) { return if self.mp_is_old(c, p) { 2 } else { 0 } }
+  if path_transport(p.addr) == 1 { 1 } else { 3 }
+}
+
+///| Whether validated path `p` is to carry the data rather than `b`.
+fn Endpoint::mp_better(self : Endpoint, c : Conn, p : quic::PathInfo, b : quic::PathInfo) -> Bool {
+  let rank = self.mp_rank(c, p)
+  let best = self.mp_rank(c, b)
+  if rank != best { return rank < best }
+  if rank == 2 {
+    let g = udp_local_generation(p.addr.local)
+    let h = udp_local_generation(b.addr.local)
+    if g != h { return g > h }
+    if c.client is None && p.id != b.id { return p.id > b.id }
+  }
+  p.smoothed_rtt_us < b.smoothed_rtt_us
+}
+
+///| Closes the direct paths from before the last network change, so that what was on its way there is sent again at once,
+///| by both sides, not only after `path_idle_timeout_ms` of silence. A validated one goes once another validated path,
+///| which `mp_select` has just made available, can carry the data: a new direct one or the relay. One never validated goes
+///| once a new direct path is validated (the peer may have validated it and send there); while UDP is dead it stays until
+///| its own silence ends it: closed at every change, the paths a peer never saw would use up the path IDs, and no direct
+///| path could open any more.
+fn Endpoint::mp_close_old(self : Endpoint, c : Conn, e : quic::QuicConnection, paths : Array[quic::PathInfo]) -> Unit {
+  let mut moved = false
+  for p in paths { if p.validated && !self.mp_is_old(c, p) { moved = true } }
+  for p in paths {
+    if self.mp_is_old(c, p) && (if p.validated { moved } else { c.direct }) && e.close_path(p.id, path_moved) is Ok(_) { c.unsent = true }
+  }
+}
+
+///| Mark the best validated path available and every other path backup: the lowest-RTT direct path, else the relay, else a
+///| direct path from before the last network change. Then close what that change left behind, and see to a new direct path
+///| if the last one is gone.
+fn Endpoint::mp_select(self : Endpoint, c : Conn, e : quic::QuicConnection) -> Unit {
+  let paths = e.paths()
+  let mut best = -1
+  let mut direct = false
+  for i, p in paths {
+    if !p.validated { continue }
+    if self.mp_rank(c, p) == 0 { direct = true }
+    if best < 0 || self.mp_better(c, p, paths[best]) { best = i }
+  }
+  let lost = c.direct && !direct
+  c.direct = direct
+  if best >= 0 {
+    for i, p in paths {
+      let want = if i == best { quic::PathStatus::Available } else { quic::PathStatus::Backup }
+      if !(p.local_status == want) && e.set_path_status(p.id, want) is Ok(_) { c.unsent = true }
+    }
+    self.mp_close_old(c, e, paths)
+  }
+  if lost {
+    self.probe()
+    self.punch_in(c, 0L)
+  }
+}
+
+fn Endpoint::mp_report_primary(self : Endpoint, c : Conn, e : quic::QuicConnection) -> Unit {
+  if !c.connected || c.gone {
+    return
+  }
+  let now = e.primary_path()
+  let changed = match c.primary {
+    Some(p) => !physical_equal(p, now) && !p.equals(now)
+    None => true
+  }
+  if changed {
+    c.primary = Some(now)
+    self.emit(Event::ConnectionPath(c.handle, self.path_kind(now)))
+  }
+}
+
+///| One multipath event of a connection.
+fn Endpoint::path_event(self : Endpoint, c : Conn, pe : quic::PathEvent) -> Unit {
+  match pe {
+    quic::PathEvent::IdsNeeded(path, count) => match c.client {
+      Some(cl) => {
+        for _ in 0..<count {
+          let id = self.fresh_cid()
+          match cl.connection().add_path_connection_id(path, id, self.entropy.random_bytes(16)) {
+            Ok(_) => {
+              let k = id.read_u64_be(0)
+              c.cids.push(k)
+              c.cid_paths.push(path)
+              self.client_cids.set(k, c.handle)
+            }
+            Err(_) => ()
+          }
+        }
+      }
+      // The accepting `quic::QuicEndpoint` issues and routes them itself.
+      None => ()
+    }
+    quic::PathEvent::Opened(id, path) => {
+      for i in 0..<c.trials.length() {
+        if c.trials[i] == id {
+          let _ = c.trials.remove(i)
+          c.trials_left = c.trials_left + 1
+          break
+        }
+      }
+      if c.moved_from is Some((id, remote)) && same_bytes(path.remote, remote) {
+        c.moved_from = None
+        c.stale.push(id)
+      }
+      self.paths_changed(c)
+    }
+    quic::PathEvent::Abandoned(id, _, _) => {
+      for i in 0..<c.stale.length() {
+        if c.stale[i] == id {
+          let _ = c.stale.remove(i)
+          break
+        }
+      }
+      self.paths_changed(c)
+    }
+    quic::PathEvent::RemoteStatus(_, _) => ()
+    quic::PathEvent::ObservedAddress(path_id, remote) => {
+      // Only reports about a direct path name one of our addresses (a relay path has none).
+      guard self.engine(c) is Some(e) else { return }
+      for p in e.paths() {
+        if p.id == path_id && path_is_udp(p.addr) && !self.mp_is_old(c, p) && udp_remote_addr(remote) is Some(a) { self.on_peer_observation(a) }
+      }
+    }
+    quic::PathEvent::NatAddressAdded(remote) => match udp_remote_addr(remote) {
+      Some(a) => {
+        match c.peer {
+          Some(id) => match self.peers.get(id_key(id)) {
+            Some(p) => {
+              let current : Array[netaddr::SocketAddr] = []
+              for e in p.addrs {
+                if e.source == AddrSource::Nat {
+                  current.push(e.addr)
+                }
+              }
+              push_unique(current, a)
+              self.set_source_addrs(p, AddrSource::Nat, current)
+            }
+            None => ()
+          }
+          None => ()
+        }
+        // (after the first round, one that has moved finds out its next address in a moment)
+        self.punch_in(c, if c.punched_us > 0L { announce_gather_us } else { 0L })
+      }
+      None => ()
+    }
+    quic::PathEvent::NatAddressRemoved(remote) => match (udp_remote_addr(remote), c.peer) {
+      (Some(a), Some(id)) => match self.peers.get(id_key(id)) {
+        Some(p) => {
+          let current : Array[netaddr::SocketAddr] = []
+          for e in p.addrs {
+            if e.source == AddrSource::Nat && !sa_eq(e.addr, a) {
+              current.push(e.addr)
+            }
+          }
+          self.set_source_addrs(p, AddrSource::Nat, current)
+        }
+        None => ()
+      }
+      _ => ()
+    }
+  }
+}
+
+///| A path opened or went: select anew and, without a direct one, try again soon.
+fn Endpoint::paths_changed(self : Endpoint, c : Conn) -> Unit {
+  if !c.multipath { return }
+  guard self.engine(c) is Some(e) else { return }
+  self.mp_select(c, e)
+  if !c.direct { self.punch_in(c, 500000L) }
+}
+
+///| Our candidates changed: advertise the new ones on every multipath connection.
+fn Endpoint::mp_local_addrs_changed(self : Endpoint) -> Unit {
+  let now = self.local_candidates()
+  for h in self.conns.keys() {
+    match self.conns.get(h) {
+      Some(c) => if c.multipath {
+        match self.engine(c) {
+          Some(e) => {
+            let keep : Array[Bytes] = []
+            for a in now {
+              keep.push(udp_remote(a))
+            }
+            for old in e.local_nat_addresses() {
+              let mut still = false
+              for k in keep {
+                if same_bytes(k, old) {
+                  still = true
+                }
+              }
+              if !still {
+                let _ = e.remove_nat_address(old)
+              }
+            }
+            for k in keep {
+              let _ = e.add_nat_address(k)
+            }
+            c.unsent = true
+            self.punch_in(c, 0L)
+            if self.dispatching { self.touch(c) } else { self.mp_maintain(c) }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///| The paths of a connection: kind, validation, status and RTT.
+pub fn Endpoint::connection_paths(self : Endpoint, handle : UInt64) -> Array[(PathKind, Bool, quic::PathStatus, Int64)] {
+  let out : Array[(PathKind, Bool, quic::PathStatus, Int64)] = []
+  match self.conn(handle) {
+    Ok((c, e)) => {
+      for p in e.paths() {
+        let addr = if p.addr.remote.length() == 0 { c.initial } else { p.addr }
+        out.push((self.path_kind(addr), p.validated, p.local_status, p.smoothed_rtt_us))
+      }
+    }
+    Err(_) => ()
+  }
+  out
+}

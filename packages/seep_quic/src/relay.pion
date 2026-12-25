@@ -1,0 +1,228 @@
+///| The relay protocol: datagrams between peers that cannot reach each other, forwarded by public
+///| key. One WebSocket (or any other ordered message channel) per client; every message is one
+///| binary WebSocket message. What is forwarded is encrypted end to end by QUIC.
+///|
+///| Admission: the relay sends a 32-byte random challenge; the client answers with its public key
+///| (32 bytes) and an Ed25519 signature (64 bytes) of
+///| `BLAKE3.derive_key("seep/4 relay challenge", challenge)`. The same key signs TLS handshakes,
+///| so it never signs bytes of the relay's choosing as they are. The relay's first Ping says the
+///| client is in; a client refused is disconnected.
+///|
+///| Then four kinds of frames:
+///|
+///| | first byte | frame | rest |
+///| |---|---|---|
+///| | 1 | Send, to the relay | destination key (32), datagram (1..=1500) |
+///| | 2 | Recv, to a client | source key (32), datagram |
+///| | 3, 4 | Ping, Pong, both ways | 8 bytes, echoed |
+///| | 5 | PeerGone, to a client | key (32) of a peer that sent it something and has left |
+///|
+///| Both ends are state machines without sockets or clocks: the owner passes in messages, the time
+///| (µs) and disconnects, writes what `poll_transmit` returns while the socket takes it, and calls
+///| `handle_timeout` at `next_timeout_us`.
+import "crypto"
+import "crypto_accel"
+
+///| Largest datagram a relay forwards.
+pub let max_relay_datagram : Int = 1500
+
+///| Datagrams waiting for one client; more are dropped.
+let relay_queue_len : Int = 512
+
+///| A datagram that waited this long is dropped: QUIC has sent it again by then.
+let relay_queue_age_us : Int64 = 200000L
+
+///| Pongs and PeerGone frames waiting for one client; more are dropped.
+let relay_control_len : Int = 64
+
+let relay_ping_interval_us : Int64 = 15000000L
+
+///| A Ping without its Pong for this long ends the connection.
+let relay_ping_timeout_us : Int64 = 5000000L
+
+let challenge_len : Int = 32
+
+let frame_send : Int = 1
+
+let frame_recv : Int = 2
+
+let frame_ping : Int = 3
+
+let frame_pong : Int = 4
+
+let frame_gone : Int = 5
+
+///| Why a relay connection ended.
+#derive(Eq)
+pub enum RelayError {
+  /// The handshake was not completed in time.
+  HandshakeTimeout
+  /// The answer to the challenge is no valid signature of its key.
+  BadAnswer
+  /// A message that is no frame, or none this side may get.
+  BadFrame
+  /// A Ping went unanswered.
+  PingTimeout
+  /// The same key connected again.
+  Replaced
+  /// The owner closed it, or its channel is gone.
+  Disconnected
+}
+
+#into
+pub fn RelayError::to_string(self : RelayError) -> String {
+  match self {
+    RelayError::HandshakeTimeout => "handshake timeout"
+    RelayError::BadAnswer => "bad answer to the challenge"
+    RelayError::BadFrame => "bad frame"
+    RelayError::PingTimeout => "ping timeout"
+    RelayError::Replaced => "replaced by a newer connection"
+    RelayError::Disconnected => "disconnected"
+  }
+}
+
+///| What a client signs to answer `challenge`.
+fn challenge_digest(challenge : Bytes) -> Bytes {
+  crypto::blake3_derive_key("seep/4 relay challenge", challenge)
+}
+
+///| The 96-byte answer to a relay's challenge.
+fn answer_challenge(secret : SecretKey, challenge : Bytes) -> Bytes {
+  let b = Bytes::new(96)
+  secret.id.write_to(b, 0)
+  secret.sign(challenge_digest(challenge)).blit_to(b, 0, 32, 64)
+  b
+}
+
+///| The key that answered `challenge` with `answer`.
+fn check_answer(challenge : Bytes, answer : Bytes) -> Option[EndpointId] {
+  if answer.length() != 96 { return None }
+  match crypto_accel::ed25519_verify_strict(answer.slice(0, 32), challenge_digest(challenge), answer.slice(32, 96)) {
+    Ok(_) => Some(EndpointId::read(answer, 0))
+    Err(_) => None
+  }
+}
+
+///| A Send or Recv frame.
+fn datagram_frame(kind : Int, id : EndpointId, data : Bytes) -> Bytes {
+  let b = Bytes::new(33 + data.length())
+  b[0] = kind.to_byte()
+  id.write_to(b, 1)
+  data.blit_to(b, 0, 33, data.length())
+  b
+}
+
+fn echo_frame(kind : Int, payload : UInt64) -> Bytes {
+  let b = Bytes::new(9)
+  b[0] = kind.to_byte()
+  put_u64(b, 1, payload)
+  b
+}
+
+fn gone_frame(id : EndpointId) -> Bytes {
+  let b = Bytes::new(33)
+  b[0] = frame_gone.to_byte()
+  id.write_to(b, 1)
+  b
+}
+
+///| Whether `m` is a well-formed Send or Recv frame.
+fn is_datagram_frame(m : Bytes, kind : Int) -> Bool {
+  m.length() > 33 && m.length() <= 33 + max_relay_datagram && m[0].to_int() == kind
+}
+
+struct QueuedFrame {
+  at_us : Int64
+  frame : Bytes
+}
+
+///| Frames for the other end: control frames first, then datagrams in order, those that waited
+///| too long left out.
+struct FrameQueue {
+  control : Array[Bytes]
+  /// A ring of at most `relay_queue_len` entries.
+  data : Array[QueuedFrame]
+  mut head : Int
+  mut count : Int
+  /// Datagrams dropped because the queue was full, and because they were too old.
+  mut full : Int64
+  mut aged : Int64
+}
+
+fn FrameQueue::new() -> FrameQueue {
+  FrameQueue::{ control: [], data: [], head: 0, count: 0, full: 0L, aged: 0L }
+}
+
+fn FrameQueue::is_empty(self : FrameQueue) -> Bool {
+  self.count == 0 && self.control.length() == 0
+}
+
+fn FrameQueue::drop_aged(self : FrameQueue, now_us : Int64) -> Unit {
+  while self.count > 0 && now_us - self.data[self.head].at_us > relay_queue_age_us {
+    let _ = self.take()
+    self.aged = self.aged + 1L
+  }
+}
+
+///| Takes the oldest datagram; there is one.
+fn FrameQueue::take(self : FrameQueue) -> Bytes {
+  let frame = self.data[self.head].frame
+  self.data[self.head] = QueuedFrame::{ at_us: 0L, frame: Bytes::new(0) }
+  self.head = (self.head + 1) % relay_queue_len
+  self.count = self.count - 1
+  frame
+}
+
+fn FrameQueue::push(self : FrameQueue, now_us : Int64, frame : Bytes) -> Bool {
+  self.drop_aged(now_us)
+  if self.count >= relay_queue_len {
+    self.full = self.full + 1L
+    return false
+  }
+  let entry = QueuedFrame::{ at_us: now_us, frame: frame }
+  let at = (self.head + self.count) % relay_queue_len
+  if at == self.data.length() { self.data.push(entry) } else { self.data[at] = entry }
+  self.count = self.count + 1
+  true
+}
+
+fn FrameQueue::push_control(self : FrameQueue, frame : Bytes) -> Unit {
+  if self.control.length() < relay_control_len { self.control.push(frame) }
+}
+
+fn FrameQueue::pop(self : FrameQueue, now_us : Int64) -> Option[Bytes] {
+  if self.control.length() > 0 { return Some(self.control.remove(0)) }
+  self.drop_aged(now_us)
+  if self.count > 0 { Some(self.take()) } else { None }
+}
+
+fn FrameQueue::clear(self : FrameQueue) -> Unit {
+  self.control.clear()
+  self.data.clear()
+  self.head = 0
+  self.count = 0
+}
+
+///| The Pings of one end: one every 15 s, each to be answered within 5 s.
+struct Pinger {
+  /// The payload awaited, if one is.
+  mut awaited : Option[UInt64]
+  /// When the next Ping is due, or its Pong.
+  mut due_us : Int64
+}
+
+///| The Ping due now, if one is; `Err` if the last one went unanswered.
+fn Pinger::tick(self : Pinger, now_us : Int64, payload : UInt64) -> Result[Option[Bytes], RelayError] {
+  if now_us < self.due_us { return Ok(None) }
+  if self.awaited is Some(_) { return Err(RelayError::PingTimeout) }
+  self.awaited = Some(payload)
+  self.due_us = now_us + relay_ping_timeout_us
+  Ok(Some(echo_frame(frame_ping, payload)))
+}
+
+fn Pinger::pong(self : Pinger, now_us : Int64, payload : UInt64) -> Unit {
+  if self.awaited == Some(payload) {
+    self.awaited = None
+    self.due_us = now_us + relay_ping_interval_us
+  }
+}
