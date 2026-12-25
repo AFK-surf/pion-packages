@@ -49,6 +49,17 @@ match hls::parse_playlist(m3u8_text) {
 }
 ```
 
+## Reading To Play
+
+`parse_playlist_lenient(text, limits, import_vars, query_params)` (since 0.1.2) is for players. Public servers break rules that do not change what is to be fetched and shown. It lets exactly these pass, and hands out what is written:
+
+- `#EXTINF` / `#EXT-X-PART` longer than `TARGETDURATION` / `PART-TARGET`;
+- `CLOSED-CAPTIONS=NONE` on some variants only, missing `SUBTITLES` / `CLOSED-CAPTIONS` groups, the same `NAME` twice in a group;
+- lower bounds of `HOLD-BACK`, `PART-HOLD-BACK` and `CAN-SKIP-UNTIL`, and the absence of the last two;
+- `#EXT-X-PART` without `#EXT-X-PART-INF`.
+
+Everything else fails as in the strict functions: syntax, limits, overflows, missing `AUDIO` / `VIDEO` groups. The strict functions are unchanged, and `format_playlist` still refuses to write such a playlist.
+
 ## Verification & Benchmarks
 
 ```sh
