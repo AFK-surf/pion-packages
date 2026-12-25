@@ -69,8 +69,9 @@ fn SeepEngine::register_blob(
     if bitfield.has(index) { available_chunks = available_chunks + 1 }
     else if first_missing == bitfield.chunks { first_missing = index }
   }
+  self.clear_pending_resolve(key)
   self.blobs.set(key, StoredBlob::{
-    manifest: copy, reference, bits: bitfield.bits, available_chunks, first_missing,
+    manifest: copy, reference, bits: bitfield.bits, available_chunks, first_missing, resolving_local: false,
   })
   self.forgotten_blobs.remove(key)
   if available_chunks == bitfield.chunks { self.wanted_blobs.remove(key) }
@@ -424,10 +425,11 @@ fn SeepEngine::serve_chunk(self : SeepEngine, conn : PeerConnection, id : Int, c
     conn.read_backpressure = true
     return self.missing_chunk(conn, id, chunk, effects)
   }
+  guard blob.manifest.chunk_hash(chunk.index) is Ok(expected_hash) else { return Err(SeepError::State) }
   let token = self.allocate_id()?
   let offset = blob.manifest.chunk_offset(chunk.index).unwrap_or(0L)
   self.reads.set(token, ServeRead::{conn: conn.id, wire_id: id, chunk, size})
-  effects.push(SeepEffect::ReadChunk(token, chunk, offset, size))
+  effects.push(SeepEffect::ReadChunk(token, chunk, offset, size, expected_hash))
   Ok(())
 }
 
@@ -448,7 +450,9 @@ fn SeepEngine::chunk_read(self : SeepEngine, token : Int, data : Bytes, effects 
   guard self.blobs.get(base64::hex_encode(job.chunk.digest)) is Some(blob) && blob.has(job.chunk.index) else {
     return self.missing_chunk(conn, job.wire_id, job.chunk, effects)
   }
-  if data.length() != job.size || blob.manifest.verify_chunk(job.chunk.index, data).is_err() {
+  // The host verifies `expected_hash` from `SeepEffect::ReadChunk` on read so each
+  // served chunk is hashed once; empty or wrong-length data signals a failed read.
+  if data.length() != job.size {
     blob.set_available(job.chunk.index, false)
     self.missing_chunk(conn, job.wire_id, job.chunk, effects)?
     self.announce_blob_change(effects)
@@ -595,7 +599,7 @@ fn SeepEngine::schedule_chunks(self : SeepEngine, conn : PeerConnection, effects
   for blob_key in conn.remote_blobs.keys() {
     if conn.remote_blobs.get(blob_key) is Some(remote) &&
     self.wanted_blobs.get(blob_key).is_some() &&
-    self.blobs.get(blob_key) is Some(blob) && !blob.is_complete() &&
+    self.blobs.get(blob_key) is Some(blob) && !blob.is_complete() && !blob.resolving_local &&
     remote.chunks == blob.manifest.chunk_count() {
       for index in blob.first_missing..<remote.chunks {
         if on_peer >= self.limits.window || reserved >= self.limits.credit_bytes {
@@ -1092,11 +1096,20 @@ fn SeepEngine::announce_blob_change(self : SeepEngine, effects : Array[SeepEffec
   if self.summary_cache.is_some() || self.offer_deadline.is_none() { self.broadcast(effects) }
 }
 
+fn SeepEngine::clear_pending_resolve(self : SeepEngine, key : String) -> Unit {
+  let to_remove : Array[Int] = []
+  for token in self.pending_resolves.keys() {
+    if self.pending_resolves.get(token) == Some(key) { to_remove.push(token) }
+  }
+  for token in to_remove { self.pending_resolves.remove(token) }
+}
+
 fn SeepEngine::forget_blob(self : SeepEngine, digest : Bytes, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
   if digest.length() != 32 { return Err(SeepError::InvalidFrame) }
   let key = base64::hex_encode(digest)
   self.loading_blobs.remove(key)
   self.unavailable_blobs.remove(key)
+  self.clear_pending_resolve(key)
   self.finish_blob(digest)
   for id in self.leases.keys() {
     if self.leases.get(id) is Some(lease) && !lease.staged &&
@@ -1420,6 +1433,7 @@ fn SeepEngine::want_manifest(self : SeepEngine, conn : PeerConnection, effects :
 
 fn SeepEngine::accept_one_manifest_pull(
   self : SeepEngine, conn : PeerConnection, pull : ManifestPull, query : ManifestQuery, page : ManifestPage,
+  effects : Array[SeepEffect],
 ) -> Result[Option[ManifestPull], SeepError] {
   let key = base64::hex_encode(query.digest)
   if self.wanted_blobs.get(key) != Some(pull.reference) { return Ok(None) }
@@ -1436,9 +1450,47 @@ fn SeepEngine::accept_one_manifest_pull(
     guard pull.verified() is Some(manifest) else { return Err(SeepError::Authentication) }
     self.register_blob(manifest, Bytes::new(pull.bits.length()))?
     self.unavailable_blobs.remove(key)
+    if self.blobs.get(key) is Some(blob) {
+      let token = self.allocate_id()?
+      blob.resolving_local = true
+      self.pending_resolves.set(token, key)
+      guard blob.manifest.clone_validated() is Ok(copy) else { return Err(SeepError::State) }
+      effects.push(SeepEffect::ResolveLocalChunks(token, copy))
+    }
   }
   conn.remote_blobs.set(key, Bitfield::{digest: query.digest, chunks: pull.total, bits: pull.bits})
   Ok(None)
+}
+
+fn SeepEngine::local_chunks_resolved(
+  self : SeepEngine, token : Int, bitfield : Bytes, effects : Array[SeepEffect],
+) -> Result[Unit, SeepError] {
+  guard self.pending_resolves.get(token) is Some(key) else { return Ok(()) }
+  self.pending_resolves.remove(token)
+  guard self.blobs.get(key) is Some(blob) else { return Ok(()) }
+  if !blob.resolving_local || blob.is_complete() {
+    blob.resolving_local = false
+    return Ok(())
+  }
+  let chunk_count = blob.manifest.chunk_count()
+  let mut any_added = false
+  for index in 0..<chunk_count {
+    let byte_idx = index / 8
+    if byte_idx < bitfield.length() && (bitfield[byte_idx].to_int() & (1 << (index % 8))) != 0 {
+      if !blob.has(index) {
+        blob.set_available(index, true)
+        any_added = true
+      }
+    }
+  }
+  blob.resolving_local = false
+  if blob.is_complete() {
+    self.finish_blob(blob.manifest.digest)
+    self.announce_blob_change(effects)
+  } else if any_added {
+    self.announce_blob_change(effects)
+  }
+  Ok(())
 }
 
 fn SeepEngine::accept_manifest(
@@ -1448,7 +1500,7 @@ fn SeepEngine::accept_manifest(
   let pull = conn.manifest_pulls[0]
   self.release_lease(id, false)
   conn.manifest_pulls = []
-  if self.accept_one_manifest_pull(conn, pull, query, page)? is Some(next_pull) {
+  if self.accept_one_manifest_pull(conn, pull, query, page, effects)? is Some(next_pull) {
     self.lease(conn, WantBody::ManifestQuery(next_pull.query()), effects)?
     conn.manifest_pulls = [next_pull]
   }
@@ -1468,7 +1520,7 @@ fn SeepEngine::accept_manifest_batch(
   let remaining_pulls : Array[ManifestPull] = []
   let remaining_queries : Array[ManifestQuery] = []
   for i in 0..<pulls.length() {
-    if self.accept_one_manifest_pull(conn, pulls[i], queries[i], pages[i])? is Some(next_pull) {
+    if self.accept_one_manifest_pull(conn, pulls[i], queries[i], pages[i], effects)? is Some(next_pull) {
       remaining_pulls.push(next_pull)
       remaining_queries.push(next_pull.query())
     }

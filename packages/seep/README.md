@@ -41,11 +41,11 @@ measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95 for 32 B to
   A newer roster epoch syncs over the control stream. Persist its KeyShare and checkpoint before connecting for data.
   Seal writable cloud credentials with `BlindKeys::seal_write_credential` using `EpochKeys::rw_secret`.
   `confirms_epoch_keys` checks `K_read` for a current or retained epoch. Check current tenure and write authority separately.
-- **Blob storage** — request remote blobs with `WantBlob(ref)` and cancel/evict with `ForgetBlob(digest)`.
-  `RegisterBlob` registers local availability without adding to the wanted set (to resume an incomplete local blob,
-  register it and call `WantBlob(ref)`). Answer `LoadBlob(digest)` with `RegisterBlob` or `BlobUnavailable(digest)`.
-  Save `blob_manifest(digest)` and its durable bitmap to resume after restart. Answer `ReadChunk` with `ChunkRead`
-  (empty payload on failure clears stale availability and returns missing). Execute `BlindEffect` via `BlindStore`; `Exists` and `can_delete` serve collection.
+- **Blob storage** — request blobs with `WantBlob(ref)` and evict with `ForgetBlob(digest)`. `RegisterBlob` records
+  local availability (register then `WantBlob` to resume). Answer `LoadBlob(digest)` with `RegisterBlob` or
+  `BlobUnavailable(digest)`. First network receipt of an unregistered wanted manifest pauses chunk requests behind
+  `ResolveLocalChunks(token, manifest)`; reply `LocalChunksResolved(token, bitfield)` to reuse local chunks (short
+  zero-padded, excess bits and stale tokens ignored). Save `blob_manifest` and bitmap. Answer `ReadChunk(token, chunk, offset, size, expected_hash)` with `ChunkRead` after verifying `expected_hash` once (empty clears availability). Execute `BlindEffect` via `BlindStore`; `Exists`/`can_delete` serve collection.
 - **Durability** — apply `PersistDelta(token, batch, changed_keys, added_refs, removed_refs)` via `apply_batch_checked`
   in arrival order. `added_refs`/`removed_refs` are per-cell multisets (same-ref overwrite emits both; removal does not
   imply zero remaining refs); hosts maintain their own refcounts and act only after `DurableAck(token, true)`. Only

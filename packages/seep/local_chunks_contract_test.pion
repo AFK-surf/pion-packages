@@ -1,0 +1,272 @@
+import "base64"
+import "crypto"
+import "dstate_sync"
+
+struct LocalChunksLab {
+  seeder : SeepEngine
+  receiver : SeepEngine
+  blob_data : Bytes
+  mut now : Int64
+  mut hold_resolve : Bool
+  mut default_resolve_bits : Bytes
+  mut queue : Array[(Int, SeepEvent)]
+  resolve_requests : Array[(Int, dstate_sync::PackedBlobManifest)]
+  read_requests : Array[(Int, ChunkRequest, Int64, Int, Bytes)]
+  persisted_chunks : Map[Int, Bytes]
+  faults : Array[(Option[Int], SeepError)]
+}
+
+fn LocalChunksLab::new(
+  seed_base : Int,
+  blob_data : Bytes,
+  hold_resolve : Bool,
+) -> LocalChunksLab {
+  let domain = test_domain()
+  let a = test_identity(domain, seed_base)
+  let b = test_identity(domain, seed_base + 1)
+  let roster = test_roster(domain, [a, b])
+  let store = dstate_sync::SyncStore::new()
+  let seeder = must(SeepEngine::new(domain, a, roster, must(roster.open_epoch(a)), store))
+  let receiver = must(SeepEngine::new(domain, b, roster, must(roster.open_epoch(b)), store))
+  let ekm = sample_bytes(32, seed_base + 2)
+  let queue : Array[(Int, SeepEvent)] = [
+    (
+      0,
+      SeepEvent::OpenStream(StreamOpen::{
+        stream_id: 1,
+        outbound: false,
+        expected_fingerprint: None,
+        peer_tls_key: b.card.tls_key,
+        exporter_secret: ekm,
+      }),
+    ),
+    (
+      1,
+      SeepEvent::OpenStream(StreamOpen::{
+        stream_id: 1,
+        outbound: true,
+        expected_fingerprint: Some(a.card.fingerprint),
+        peer_tls_key: a.card.tls_key,
+        exporter_secret: ekm,
+      }),
+    ),
+  ]
+  LocalChunksLab::{
+    seeder,
+    receiver,
+    blob_data,
+    now: 0L,
+    hold_resolve,
+    default_resolve_bits: Bytes::new(0),
+    queue,
+    resolve_requests: [],
+    read_requests: [],
+    persisted_chunks: Map::new(),
+    faults: [],
+  }
+}
+
+fn LocalChunksLab::pump(self : LocalChunksLab) -> Unit {
+  let mut steps = 0
+  while self.queue.length() > 0 {
+    let batch = self.queue
+    self.queue = []
+    for item in batch {
+      let (node, event) = item
+      steps = steps + 1
+      if steps > 50000 { panic("local chunks lab did not quiesce") }
+      let engine = if node == 0 { self.seeder } else { self.receiver }
+      let other = 1 - node
+      for effect in engine.step(event, self.now) {
+        match effect {
+          Write(id, bytes) => {
+            self.queue.push((node, SeepEvent::BytesWritten(id, bytes.length())))
+            self.queue.push((other, SeepEvent::BytesReceived(id, bytes)))
+          }
+          LoadBlob(digest) => self.queue.push((node, SeepEvent::BlobUnavailable(digest)))
+          ResolveLocalChunks(token, manifest) => {
+            self.resolve_requests.push((token, manifest))
+            if !self.hold_resolve {
+              self.queue.push((node, SeepEvent::LocalChunksResolved(token, self.default_resolve_bits)))
+            }
+          }
+          ReadChunk(token, chunk, offset, size, expected_hash) => {
+            self.read_requests.push((token, chunk, offset, size, expected_hash))
+            let start = offset.to_int()
+            let slice = self.blob_data.slice(start, start + size)
+            if crypto::blake3(slice) == expected_hash {
+              self.queue.push((node, SeepEvent::ChunkRead(token, slice)))
+            } else {
+              self.queue.push((node, SeepEvent::ChunkRead(token, Bytes::new(0))))
+            }
+          }
+          PersistChunk(token, chunk, _, bytes) => {
+            self.persisted_chunks.set(chunk.index, bytes)
+            self.queue.push((node, SeepEvent::DurableAck(token, true)))
+          }
+          PersistDelta(token, _, _, _, _) | PersistRoster(token, _) => {
+            self.queue.push((node, SeepEvent::DurableAck(token, true)))
+          }
+          Authenticated(_, _) | RosterUpdated(_) | Close(_) => ()
+          Fault(stream, err) => self.faults.push((stream, err))
+          FallbackDial(_) => panic("unexpected fallback dial")
+        }
+      }
+    }
+  }
+}
+
+fn count_chunk_leases(engine : SeepEngine) -> Int {
+  let mut count = 0
+  for id in engine.leases.keys() {
+    if engine.leases.get(id) is Some(lease) && lease.body is WantBody::Chunk(_) {
+      count = count + 1
+    }
+  }
+  count
+}
+
+fn bits_from_indices(chunk_count : Int, present : Array[Int]) -> Bytes {
+  let out = Bytes::new((chunk_count + 7) / 8)
+  for idx in present {
+    out[idx / 8] = (out[idx / 8].to_int() | (1 << (idx % 8))).to_byte()
+  }
+  out
+}
+
+test "ResolveLocalChunks pauses WantChunk until LocalChunksResolved and fetches only missing chunks" {
+  let chunk_count = 8
+  let data = sample_bytes(chunk_count * chunk_size, 4101)
+  let manifest = fixed_chunks_manifest(data, chunk_size)
+  guard manifest.blob_ref() is Ok(reference) else { panic("blob_ref") }
+  let lab = LocalChunksLab::new(4100, data, true)
+  lab.queue.push((0, SeepEvent::RegisterBlob(manifest, full_bits(chunk_count), true)))
+  lab.queue.push((1, SeepEvent::WantBlob(reference)))
+  lab.pump()
+
+  // Manifest arrived: engine must emit ResolveLocalChunks and zero WantChunk requests while pending.
+  debug_assert(lab.faults.length() == 0, "no faults while waiting for local chunk resolution")
+  debug_assert(lab.resolve_requests.length() == 1, "expected exactly one ResolveLocalChunks")
+  let (token, resolved_manifest) = lab.resolve_requests[0]
+  debug_assert(resolved_manifest.digest == manifest.digest, "manifest digest matches")
+  debug_assert(resolved_manifest.chunk_count() == chunk_count, "manifest chunk count matches")
+  debug_assert(count_chunk_leases(lab.receiver) == 0, "zero WantChunk leases before LocalChunksResolved")
+  debug_assert(lab.read_requests.length() == 0, "seeder saw zero ReadChunk before LocalChunksResolved")
+  debug_assert(lab.receiver.has_pending_work(), "pending ResolveLocalChunks counts as pending work")
+  debug_assert(!lab.receiver.is_stream_quiescent(1), "stream is not quiescent while ResolveLocalChunks is pending")
+
+  // Report 6 of 8 chunks already present locally (missing indices 3 and 6),
+  // plus an extra trailing byte that must be ignored cleanly.
+  let partial = Bytes::new(2)
+  let base_bits = bits_from_indices(chunk_count, [0, 1, 2, 4, 5, 7])
+  partial[0] = base_bits[0]
+  partial[1] = 255.to_byte()
+  lab.queue.push((1, SeepEvent::LocalChunksResolved(token, partial)))
+  lab.pump()
+
+  debug_assert(lab.faults.length() == 0, "no faults after partial LocalChunksResolved")
+  debug_assert(lab.read_requests.length() == 2, "only the 2 missing chunks should be requested")
+  let mut saw_3 = false
+  let mut saw_6 = false
+  for req in lab.read_requests {
+    let (_, chunk, _, _, _) = req
+    if chunk.index == 3 { saw_3 = true }
+    else if chunk.index == 6 { saw_6 = true }
+    else { panic("retransmitted chunk that was already present locally: " + chunk.index.to_string()) }
+  }
+  debug_assert(saw_3 && saw_6, "expected exactly chunks 3 and 6")
+  debug_assert(lab.persisted_chunks.length() == 2, "only 2 chunks persisted over the wire")
+  debug_assert(!lab.receiver.has_missing_chunks(), "blob is complete after fetching missing chunks")
+  guard lab.receiver.bitfield(manifest.digest) is Some(final_bits) else { panic("missing final bitfield") }
+  for i in 0..<chunk_count {
+    debug_assert(final_bits.has(i), "all chunks present in final bitfield")
+  }
+}
+
+test "LocalChunksResolved with full bitmap completes blob with zero WantChunk transfers" {
+  let chunk_count = 8
+  let data = sample_bytes(chunk_count * chunk_size, 4201)
+  let manifest = fixed_chunks_manifest(data, chunk_size)
+  guard manifest.blob_ref() is Ok(reference) else { panic("blob_ref") }
+  let lab = LocalChunksLab::new(4200, data, true)
+  lab.queue.push((0, SeepEvent::RegisterBlob(manifest, full_bits(chunk_count), true)))
+  lab.queue.push((1, SeepEvent::WantBlob(reference)))
+  lab.pump()
+
+  debug_assert(lab.resolve_requests.length() == 1, "expected ResolveLocalChunks")
+  let (token, _) = lab.resolve_requests[0]
+  lab.queue.push((1, SeepEvent::LocalChunksResolved(token, full_bits(chunk_count))))
+  lab.pump()
+
+  debug_assert(lab.faults.length() == 0, "no faults on 100% local reuse")
+  debug_assert(lab.read_requests.length() == 0, "zero ReadChunk on 100% local reuse")
+  debug_assert(lab.persisted_chunks.length() == 0, "zero PersistChunk on 100% local reuse")
+  debug_assert(count_chunk_leases(lab.receiver) == 0, "zero chunk leases on 100% local reuse")
+  debug_assert(!lab.receiver.has_missing_chunks(), "blob marked complete immediately")
+  debug_assert(lab.receiver.wanted_blobs.get(base64::hex_encode(manifest.digest)).is_none(), "completed blob removed from wanted set")
+  guard lab.receiver.bitfield(manifest.digest) is Some(final_bits) else { panic("missing completed bitfield") }
+  for i in 0..<chunk_count {
+    debug_assert(final_bits.has(i), "chunk bit set after 100% local reuse")
+  }
+}
+
+test "late LocalChunksResolved after ForgetBlob is safely ignored" {
+  let chunk_count = 4
+  let data = sample_bytes(chunk_count * chunk_size, 4301)
+  let manifest = fixed_chunks_manifest(data, chunk_size)
+  guard manifest.blob_ref() is Ok(reference) else { panic("blob_ref") }
+  let lab = LocalChunksLab::new(4300, data, true)
+  lab.queue.push((0, SeepEvent::RegisterBlob(manifest, full_bits(chunk_count), true)))
+  lab.queue.push((1, SeepEvent::WantBlob(reference)))
+  lab.pump()
+
+  debug_assert(lab.resolve_requests.length() == 1, "expected ResolveLocalChunks")
+  let (token, _) = lab.resolve_requests[0]
+  lab.queue.push((1, SeepEvent::ForgetBlob(manifest.digest)))
+  lab.queue.push((1, SeepEvent::LocalChunksResolved(token, full_bits(chunk_count))))
+  lab.pump()
+
+  debug_assert(lab.faults.length() == 0, "late LocalChunksResolved after ForgetBlob must not fault")
+  debug_assert(lab.read_requests.length() == 0, "no chunks requested after ForgetBlob")
+  debug_assert(lab.receiver.bitfield(manifest.digest).is_none(), "forgotten blob remains absent")
+  debug_assert(!lab.receiver.has_missing_chunks(), "no missing chunks after ForgetBlob")
+}
+
+test "pre-registered RegisterBlob before WantBlob skips ResolveLocalChunks" {
+  let chunk_count = 4
+  let data = sample_bytes(chunk_count * chunk_size, 4401)
+  let manifest = fixed_chunks_manifest(data, chunk_size)
+  guard manifest.blob_ref() is Ok(reference) else { panic("blob_ref") }
+  let lab = LocalChunksLab::new(4400, data, true)
+  lab.queue.push((0, SeepEvent::RegisterBlob(manifest, full_bits(chunk_count), true)))
+  lab.queue.push((1, SeepEvent::RegisterBlob(manifest, bits_from_indices(chunk_count, [0, 2]), false)))
+  lab.queue.push((1, SeepEvent::WantBlob(reference)))
+  lab.pump()
+
+  debug_assert(lab.faults.length() == 0, "no faults when resuming pre-registered blob")
+  debug_assert(lab.resolve_requests.length() == 0, "pre-registered blob must not emit ResolveLocalChunks")
+  debug_assert(lab.read_requests.length() == 2, "only the 2 missing chunks should be fetched")
+  debug_assert(!lab.receiver.has_missing_chunks(), "pre-registered blob completed")
+}
+
+test "ReadChunk carries expected_hash matching manifest.chunk_hash byte-for-byte" {
+  let chunk_count = 4
+  let data = sample_bytes(chunk_count * chunk_size, 4501)
+  let manifest = fixed_chunks_manifest(data, chunk_size)
+  guard manifest.blob_ref() is Ok(reference) else { panic("blob_ref") }
+  let lab = LocalChunksLab::new(4500, data, false)
+  lab.queue.push((0, SeepEvent::RegisterBlob(manifest, full_bits(chunk_count), true)))
+  lab.queue.push((1, SeepEvent::WantBlob(reference)))
+  lab.pump()
+
+  debug_assert(lab.faults.length() == 0, "no faults during full transfer")
+  debug_assert(lab.read_requests.length() == chunk_count, "expected one ReadChunk per chunk")
+  for req in lab.read_requests {
+    let (_, chunk, offset, size, expected_hash) = req
+    guard manifest.chunk_hash(chunk.index) is Ok(want_hash) else { panic("chunk_hash") }
+    debug_assert(expected_hash.length() == 32, "expected_hash is 32 bytes")
+    debug_assert(expected_hash == want_hash, "ReadChunk expected_hash matches manifest.chunk_hash byte-for-byte")
+    let start = offset.to_int()
+    debug_assert(crypto::blake3(data.slice(start, start + size)) == expected_hash, "chunk bytes hash to expected_hash")
+  }
+}
