@@ -4,9 +4,8 @@ import "dstate_sync"
 
 let offer_quiet_ms : Int64 = 40L
 let offer_max_delay_ms : Int64 = 1000L
-///| Durable chunks that may wait for one offer: half the 3.0 window, so a seeder
-///| hears back well before all its outstanding chunks are durable.
-let receipt_batch : Int = swarm_window / 2
+///| Durable chunks that may wait for one offer before refreshing peers.
+let receipt_batch : Int = 3
 
 ///| The peer is an active member of either role: it seeds BLAKE3-verified chunks
 ///| in both directions.
@@ -53,7 +52,6 @@ fn SeepEngine::register_blob(
   self : SeepEngine,
   manifest : dstate_sync::BlobManifest,
   bits : Bytes,
-  originated : Bool,
 ) -> Result[Unit, SeepError] {
   if manifest.chunk_size != chunk_size { return Err(SeepError::InvalidFrame) }
   guard dstate_sync::BlobManifest::new(manifest.digest, manifest.total_bytes, chunk_size, manifest.chunks) is Ok(copy) else {
@@ -61,12 +59,8 @@ fn SeepEngine::register_blob(
   }
   let bitfield = Bitfield::new(copy.digest, copy.chunks.length(), bits)?
   let key = base64::hex_encode(copy.digest)
-  let seeded = match self.blobs.get(key) {
-    Some(blob) => {
-      if blob.manifest != copy { return Err(SeepError::State) }
-      blob.seeded
-    }
-    None => Map::new()
+  if self.blobs.get(key) is Some(blob) && blob.manifest != copy {
+    return Err(SeepError::State)
   }
   guard copy.blob_ref() is Ok(reference) else { return Err(SeepError::InvalidFrame) }
   let mut available_chunks = 0
@@ -76,11 +70,32 @@ fn SeepEngine::register_blob(
     else if first_missing == bitfield.chunks { first_missing = index }
   }
   self.blobs.set(key, StoredBlob::{
-    manifest: copy, reference, bits: bitfield.bits, available_chunks, first_missing, originated, seeded, retry_at: None, unstriped: false,
+    manifest: copy, reference, bits: bitfield.bits, available_chunks, first_missing,
   })
   self.forgotten_blobs.remove(key)
-  if available_chunks < bitfield.chunks { self.track_blob_ref(reference) }
-  else { self.wanted_blobs.remove(key) }
+  if available_chunks == bitfield.chunks { self.wanted_blobs.remove(key) }
+  Ok(())
+}
+
+fn SeepEngine::want_blob(self : SeepEngine, reference : dstate_sync::BlobRef) -> Result[Unit, SeepError] {
+  if reference.chunk_size != chunk_size || reference.total_bytes <= 0L ||
+  (reference.total_bytes - 1L) / chunk_size.to_int64() >= manifest_pull_max_chunks.to_int64() {
+    return Err(SeepError::InvalidFrame)
+  }
+  let key = base64::hex_encode(reference.digest.to_bytes())
+  self.forgotten_blobs.remove(key)
+  self.unavailable_blobs.remove(key)
+  if self.blobs.get(key) is Some(blob) {
+    if blob.reference != reference { return Err(SeepError::State) }
+    if blob.is_complete() {
+      self.wanted_blobs.remove(key)
+      return Ok(())
+    }
+  }
+  if self.wanted_blobs.get(key) != Some(reference) {
+    self.wanted_blobs.set(key, reference)
+    self.refresh_manifest_targets()
+  }
   Ok(())
 }
 
@@ -113,129 +128,21 @@ fn chunk_key(chunk : ChunkRequest) -> String {
   base64::hex_encode(chunk.digest) + "/" + chunk.index.to_string()
 }
 
-fn SeepEngine::restore_partial(self : SeepEngine, chunk : ChunkRequest, partial : Bytes) -> Result[Unit, SeepError] {
-  guard self.blobs.get(base64::hex_encode(chunk.digest)) is Some(blob) else { return Err(SeepError::State) }
-  let total = blob.chunk_bytes(chunk.index)
-  let name = chunk_key(chunk)
-  if chunk.offset != partial.length() || chunk.offset <= 0 || chunk.offset >= total || blob.has(chunk.index) ||
-  self.buffers.get(name).is_some() || self.buffers.length() >= swarm_credit_bytes / chunk_size {
-    return Err(SeepError::State)
-  }
-  let data = Bytes::new(total)
-  partial.blit_to(data, 0, 0, partial.length())
-  self.buffers.set(name, PieceBuffer::{data, copied: partial.length()})
-  Ok(())
-}
-
-fn interested(offer : Option[StateOffer], blob : StoredBlob) -> Bool {
-  guard offer is Some(state) else { return false }
-  for field in state.blobs {
-    if field.digest != blob.manifest.digest || field.chunks != blob.manifest.chunks.length() { continue }
-    for i in 0..<field.chunks { if !field.has(i) { return true } }
-  }
-  false
-}
-
-fn SeepEngine::write_peers(self : SeepEngine, blob : StoredBlob) -> Array[String] {
-  let peers : Array[String] = []
-  for key in self.winners.keys() {
-    if self.winners.get(key) is Some(id) && self.connections.get(id) is Some(conn) &&
-    conn.bound && self.peer_is_reader(conn) && interested(conn.offer, blob) {
-      peers.push(key)
-    }
-  }
-  peers.sort()
-  peers
-}
-
-fn SeepEngine::has_active_striped_seed_target(self : SeepEngine) -> Bool {
-  for key in self.blobs.keys() {
-    if self.blobs.get(key) is Some(blob) && blob.originated && !blob.unstriped && self.write_peers(blob).length() > 0 {
-      return true
-    }
-  }
-  false
-}
-
-fn SeepEngine::refresh_swarm(self : SeepEngine) -> Bool {
-  let mut changed = false
-  for key in self.blobs.keys() {
-    if self.blobs.get(key) is Some(blob) && blob.originated && !blob.unstriped {
-      let peers = self.write_peers(blob)
-      if peers.length() <= 1 {
-        blob.retry_at = None
-      } else if blob.retry_at is Some(deadline) {
-        if self.time >= deadline {
-          blob.retry_at = None
-          blob.unstriped = true
-          changed = true
-        }
-      } else {
-        blob.retry_at = Some(deadline_after(self.time, swarm_retry_ms))
-      }
-    }
-  }
-  changed
-}
-
-fn SeepEngine::seeds_to(self : SeepEngine, blob : StoredBlob, index : Int, peer : Bytes, peers : Array[String]) -> Bool {
-  if !blob.originated || blob.unstriped || peers.length() <= 1 { return true }
-  if blob.seeded.get(index) is Some(holder) && self.winners.get(base64::hex_encode(holder)).is_some() {
-    return holder == peer
-  }
-  peers[index % peers.length()] == base64::hex_encode(peer)
-}
-
-fn SeepEngine::availability(self : SeepEngine, conn : PeerConnection) -> Array[Bitfield] {
-  let out : Array[Bitfield] = []
-  for key in self.blobs.keys() {
-    if self.blobs.get(key) is Some(blob) {
-      let bits = if blob.originated && self.peer_is_reader(conn) && conn.fingerprint is Some(fp) {
-        let needs_chunks = interested(conn.offer, blob)
-        // An all-zero offer can make the peer think this complete seed needs chunks.
-        if !needs_chunks && blob.is_complete() { continue }
-        let peers = self.write_peers(blob)
-        let advertised = owned(blob.bits)
-        for index in 0..<blob.manifest.chunks.length() {
-          if blob.has(index) && (!needs_chunks || !self.seeds_to(blob, index, fp, peers)) {
-            advertised[index / 8] = (advertised[index / 8].to_int() & (255 ^ (1 << (index % 8)))).to_byte()
-          }
-        }
-        advertised
-      } else {
-        owned(blob.bits)
-      }
-      out.push(Bitfield::{digest: blob.manifest.digest, chunks: blob.manifest.chunks.length(), bits})
-    }
-  }
-  out
-}
-
 fn SeepEngine::conn_needs_our_chunks(self : SeepEngine, conn : PeerConnection) -> Bool {
-  guard !conn.control && conn.offer is Some(offer) && self.peer_is_reader(conn) else { return false }
-  if conn.version is Some(V3_1) {
-    return conn.seed_until is Some(deadline) && self.time < deadline
-  }
-  for field in offer.blobs {
-    if self.blobs.get(base64::hex_encode(field.digest)) is Some(blob) && field.chunks == blob.manifest.chunks.length() {
-      for index in 0..<field.chunks {
-        if !field.has(index) && blob.has(index) { return true }
-      }
-    }
-  }
-  false
+  guard !conn.control && conn.offer is Some(_) && self.peer_is_reader(conn) else { return false }
+  conn.seed_until is Some(deadline) && self.time < deadline
 }
 
 fn SeepEngine::send_offer(self : SeepEngine, conn : PeerConnection, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
   let offer = StateOffer::{
     summary: self.summary(), roster_tip: self.roster.tip(), epoch_id: self.epoch_id,
-    ctx: self.store.causal_context(), blobs: if conn.version is Some(V3_1) { [] } else { self.availability(conn) }, receipts: [],
+    ctx: self.store.causal_context(), blobs: [], receipts: [],
   }
   let msg = WireMessage::Offer(offer)
   let content = encode_message(msg)?
   if content.length() > self.offer_limit { return Err(SeepError::Limit) }
-  // A 3.1 peer refreshes manifests only on an offer without receipts.
-  let refresh = conn.version is Some(V3_1) && conn.last_sent_offer.is_none()
+  // Peers refresh manifests only on an offer without receipts.
+  let refresh = conn.last_sent_offer.is_none()
   if conn.pending_receipts.length() > 0 {
     // Each receipt adds four bytes. A nearly full offer repeats with fewer receipts.
     let room = (self.offer_limit - content.length()) / 4
@@ -276,15 +183,9 @@ fn SeepEngine::fail_stream(self : SeepEngine, id : Int, error : SeepError, effec
   self.drop_stream(id, effects)
 }
 
-///| Hold the offer for a durable chunk, unless a stream would close as idle first.
+///| Hold the offer for a durable chunk briefly so back-to-back completions batch.
 fn SeepEngine::defer_chunk_offer(self : SeepEngine) -> Bool {
-  let due = deadline_after(self.time, offer_quiet_ms)
-  for id in self.connections.keys() {
-    if self.connections.get(id) is Some(conn) && conn.bound && deadline_after(conn.last_activity, sync_idle_ms) <= due {
-      return false
-    }
-  }
-  if self.chunk_offer_due.is_none() { self.chunk_offer_due = Some(due) }
+  if self.chunk_offer_due.is_none() { self.chunk_offer_due = Some(deadline_after(self.time, offer_quiet_ms)) }
   true
 }
 
@@ -357,29 +258,9 @@ fn SeepEngine::on_message(self : SeepEngine, conn : PeerConnection, message : Wi
   match message {
     OfferProof(_, _, _) => return Err(SeepError::State)
     Offer(offer) => {
-      let previous = conn.offer
       conn.offer = Some(offer)
-      if conn.version is Some(V3_1) {
-        if offer.blobs.length() != 0 { return Err(SeepError::InvalidFrame) }
-        if offer.receipts.length() == 0 { conn.refresh_manifests = true }
-      } else {
-        let mut interest_changed = false
-        for tag in self.blobs.keys() {
-          if self.blobs.get(tag) is Some(blob) && blob.originated && self.peer_is_reader(conn) {
-            if interested(previous, blob) != interested(Some(offer), blob) { interest_changed = true }
-          }
-        }
-        if self.refresh_swarm() || interest_changed {
-          self.broadcast(effects)
-          if self.connections.get(conn.id).is_none() { return Ok(()) }
-        }
-        for token in self.leases.keys() {
-          if self.leases.get(token) is Some(lease) && lease.conn == conn.id && !lease.staged &&
-          lease.body is WantBody::Chunk(chunk) && !offered_chunk(offer, chunk) {
-            self.release_lease(token, false)
-          }
-        }
-      }
+      if offer.blobs.length() != 0 { return Err(SeepError::InvalidFrame) }
+      if offer.receipts.length() == 0 { conn.refresh_manifests = true }
       if offer.roster_tip != self.roster.tip() || offer.epoch_id != self.epoch_id {
         self.request_roster(conn, offer.roster_tip, effects)?
       }
@@ -391,13 +272,6 @@ fn SeepEngine::on_message(self : SeepEngine, conn : PeerConnection, message : Wi
     }
   }
   Ok(())
-}
-
-fn offered_chunk(offer : StateOffer, chunk : ChunkRequest) -> Bool {
-  for blob in offer.blobs {
-    if blob.digest == chunk.digest && blob.has(chunk.index) { return true }
-  }
-  false
 }
 
 fn followup_context_key(context : dstate_sync::DotContext) -> Result[Bytes, SeepError] {
@@ -440,34 +314,23 @@ fn SeepEngine::serve(self : SeepEngine, conn : PeerConnection, id : Int, want : 
   Ok(())
 }
 
-fn SeepEngine::chunk_window(self : SeepEngine, conn : PeerConnection) -> Int {
-  if conn.version is Some(V3_1) { self.limits.window } else { swarm_window }
-}
-
 fn SeepEngine::missing_chunk(
   self : SeepEngine, conn : PeerConnection, id : Int, chunk : ChunkRequest, effects : Array[SeepEffect],
 ) -> Result[Unit, SeepError] {
-  if conn.version is Some(V3_1) {
-    self.send(conn, WireMessage::Data(id, DataBody::ChunkMissing(chunk)), effects)
-  } else { self.send_offer(conn, effects) }
+  self.send(conn, WireMessage::Data(id, DataBody::ChunkMissing(chunk)), effects)
 }
 
 fn SeepEngine::serve_chunk(self : SeepEngine, conn : PeerConnection, id : Int, chunk : ChunkRequest, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
   let key = base64::hex_encode(chunk.digest)
-  if conn.version is Some(V3_1) { conn.seed_until = Some(deadline_after(self.time, seed_quiet_ms)) }
+  conn.seed_until = Some(deadline_after(self.time, seed_quiet_ms))
   guard self.blobs.get(key) is Some(blob) else {
-    if conn.version is Some(V3_1) { self.load_missing_blob(chunk.digest, effects) }
+    self.load_missing_blob(chunk.digest, effects)
     return self.missing_chunk(conn, id, chunk, effects)
   }
-  guard blob.has(chunk.index) && conn.fingerprint is Some(fp) else { return self.missing_chunk(conn, id, chunk, effects) }
-  if conn.version is Some(V3_1) && chunk.offset != 0 { return Err(SeepError::InvalidFrame) }
-  if conn.version is Some(V3) && self.peer_is_reader(conn) && !self.seeds_to(blob, chunk.index, fp, self.write_peers(blob)) {
-    return self.send_offer(conn, effects)
-  }
-  let left = blob.chunk_bytes(chunk.index) - chunk.offset
-  if left <= 0 { return Err(SeepError::InvalidFrame) }
-  let maximum = if conn.version is Some(V3_1) { chunk_size } else { blob_piece_max_bytes }
-  let size = if left < maximum { left } else { maximum }
+  guard blob.has(chunk.index) && conn.fingerprint.is_some() else { return self.missing_chunk(conn, id, chunk, effects) }
+  if chunk.offset != 0 { return Err(SeepError::InvalidFrame) }
+  let size = blob.chunk_bytes(chunk.index)
+  if size <= 0 { return Err(SeepError::InvalidFrame) }
   let mut pending = 0
   let mut reserved = 0
   for token in self.reads.keys() {
@@ -479,16 +342,9 @@ fn SeepEngine::serve_chunk(self : SeepEngine, conn : PeerConnection, id : Int, c
       }
     }
   }
-  if pending >= self.chunk_window(conn) || size > self.limits.credit_bytes - reserved {
-    if conn.version is Some(V3_1) {
-      conn.read_backpressure = true
-      return self.missing_chunk(conn, id, chunk, effects)
-    }
-    return Err(SeepError::Limit)
-  }
-  if blob.originated && self.peer_is_reader(conn) {
-    blob.seeded.set(chunk.index, owned(fp))
-    if blob.retry_at.is_some() { blob.retry_at = Some(deadline_after(self.time, swarm_retry_ms)) }
+  if pending >= self.limits.window || size > self.limits.credit_bytes - reserved {
+    conn.read_backpressure = true
+    return self.missing_chunk(conn, id, chunk, effects)
   }
   let token = self.allocate_id()?
   self.reads.set(token, ServeRead::{conn: conn.id, wire_id: id, chunk, size})
@@ -509,24 +365,15 @@ fn SeepEngine::chunk_read(self : SeepEngine, token : Int, data : Bytes, effects 
     }
   }
   guard self.connections.get(job.conn) is Some(conn) else { return Ok(()) }
-  if conn.version is Some(V3_1) {
-    conn.seed_until = Some(deadline_after(self.time, seed_quiet_ms))
-    guard self.blobs.get(base64::hex_encode(job.chunk.digest)) is Some(blob) && blob.has(job.chunk.index) else {
-      return self.missing_chunk(conn, job.wire_id, job.chunk, effects)
-    }
-    if data.length() != job.size ||
-    blob.manifest.verify_chunk(job.chunk.index, data).is_err() {
-      blob.set_available(job.chunk.index, false)
-      self.track_blob_ref(blob.reference)
-      blob.seeded.remove(job.chunk.index)
-      self.missing_chunk(conn, job.wire_id, job.chunk, effects)?
-      self.announce_blob_change(effects)
-      return Ok(())
-    }
+  conn.seed_until = Some(deadline_after(self.time, seed_quiet_ms))
+  guard self.blobs.get(base64::hex_encode(job.chunk.digest)) is Some(blob) && blob.has(job.chunk.index) else {
+    return self.missing_chunk(conn, job.wire_id, job.chunk, effects)
   }
-  if data.length() != job.size {
-    self.drop_stream(job.conn, effects)
-    return Err(SeepError::Storage)
+  if data.length() != job.size || blob.manifest.verify_chunk(job.chunk.index, data).is_err() {
+    blob.set_available(job.chunk.index, false)
+    self.missing_chunk(conn, job.wire_id, job.chunk, effects)?
+    self.announce_blob_change(effects)
+    return Ok(())
   }
   self.send(conn, WireMessage::Data(job.wire_id, DataBody::BlobPiece(job.chunk, data)), effects)
 }
@@ -538,10 +385,7 @@ fn SeepEngine::lease(self : SeepEngine, conn : PeerConnection, body : WantBody, 
   Ok(())
 }
 
-fn SeepEngine::release_lease(self : SeepEngine, id : Int, clear_chunk : Bool) -> Unit {
-  if clear_chunk && self.leases.get(id) is Some(lease) && lease.body is WantBody::Chunk(chunk) {
-    self.buffers.remove(chunk_key(chunk))
-  }
+fn SeepEngine::release_lease(self : SeepEngine, id : Int, _clear_chunk : Bool) -> Unit {
   self.leases.remove(id)
 }
 
@@ -600,7 +444,7 @@ fn SeepEngine::schedule_state(self : SeepEngine, conn : PeerConnection, offer : 
   Ok(())
 }
 
-fn SeepEngine::schedule_chunks(self : SeepEngine, conn : PeerConnection, offer : StateOffer, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
+fn SeepEngine::schedule_chunks(self : SeepEngine, conn : PeerConnection, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
   let leased : Map[String, Bool] = Map::new()
   let mut on_peer = 0
   let mut reserved = 0
@@ -620,42 +464,23 @@ fn SeepEngine::schedule_chunks(self : SeepEngine, conn : PeerConnection, offer :
       if lease.conn == conn.id { on_peer = on_peer + 1 }
     }
   }
-  if on_peer >= self.chunk_window(conn) || reserved >= self.limits.credit_bytes { return Ok(()) }
-  let mut reusable_buffers = 0
-  for key in self.buffers.keys() {
-    if leased.get(key).is_none() && self.buffers.get(key) is Some(buffer) {
-      reserved = reserved + buffer.data.length()
-      reusable_buffers = reusable_buffers + 1
-    }
-  }
-  let modern = conn.version is Some(V3_1)
-  let fields = if modern {
-    let remote : Array[Bitfield] = []
-    for key in conn.remote_blobs.keys() {
-      if conn.remote_blobs.get(key) is Some(field) { remote.push(field) }
-    }
-    remote
-  } else { offer.blobs }
-  for remote in fields {
-    if self.blobs.get(base64::hex_encode(remote.digest)) is Some(blob) && !blob.is_complete() &&
+  if on_peer >= self.limits.window || reserved >= self.limits.credit_bytes { return Ok(()) }
+  for blob_key in conn.remote_blobs.keys() {
+    if conn.remote_blobs.get(blob_key) is Some(remote) &&
+    self.wanted_blobs.get(blob_key).is_some() &&
+    self.blobs.get(blob_key) is Some(blob) && !blob.is_complete() &&
     remote.chunks == blob.manifest.chunks.length() {
       for index in blob.first_missing..<remote.chunks {
-        // Resuming an existing partial buffer needs no additional payload credit.
-        if on_peer >= self.chunk_window(conn) || reserved >= self.limits.credit_bytes && reusable_buffers == 0 {
+        if on_peer >= self.limits.window || reserved >= self.limits.credit_bytes {
           return Ok(())
         }
         if blob.has(index) || !remote.has(index) { continue }
         let base = ChunkRequest::{digest: remote.digest, index, offset: 0}
         let key = chunk_key(base)
         if leased.get(key).is_some() { continue }
-        let buffer = self.buffers.get(key)
-        let retained = if buffer is Some(saved) { saved.data.length() } else { 0 }
-        let offset = if !modern && buffer is Some(saved) { saved.copied } else { 0 }
-        let added = blob.chunk_bytes(index) - retained
+        let added = blob.chunk_bytes(index)
         if added <= self.limits.credit_bytes - reserved {
-          self.lease(conn, WantBody::Chunk(ChunkRequest::{..base, offset}), effects)?
-          if modern { self.buffers.remove(key) }
-          if retained > 0 { reusable_buffers = reusable_buffers - 1 }
+          self.lease(conn, WantBody::Chunk(base), effects)?
           leased.set(key, true)
           reserved = reserved + added
           on_peer = on_peer + 1
@@ -674,10 +499,10 @@ fn SeepEngine::schedule(self : SeepEngine, effects : Array[SeepEffect]) -> Unit 
       if self.peer_can_write(conn) && self.schedule_state(conn, offer, effects) is Err(err) {
         effects.push(SeepEffect::Fault(Some(id), err))
       }
-      if conn.version is Some(V3_1) && self.want_manifest(conn, effects) is Err(err) {
+      if self.want_manifest(conn, effects) is Err(err) {
         effects.push(SeepEffect::Fault(Some(id), err))
       }
-      if self.schedule_chunks(conn, offer, effects) is Err(err) {
+      if self.schedule_chunks(conn, effects) is Err(err) {
         effects.push(SeepEffect::Fault(Some(id), err))
       }
     }
@@ -709,14 +534,10 @@ fn SeepEngine::accept_data(
     }
     (Chunk(want), BlobPiece(chunk, bytes)) => {
       if want.digest != chunk.digest || want.index != chunk.index || want.offset != chunk.offset { return Err(SeepError::InvalidFrame) }
-      if conn.version is Some(V3_1) {
-        self.accept_full_chunk(id, lease, chunk, bytes, effects)?
-      } else {
-        self.accept_chunk(id, lease, chunk, bytes)?
-      }
+      self.accept_full_chunk(id, lease, chunk, bytes, effects)?
     }
     (ManifestQuery(query), ManifestPage(page)) => self.accept_manifest(conn, id, query, page, effects)?,
-    (Chunk(want), ChunkMissing(chunk)) if conn.version is Some(V3_1) => {
+    (Chunk(want), ChunkMissing(chunk)) => {
       if want.digest != chunk.digest || want.index != chunk.index || want.offset != chunk.offset { return Err(SeepError::InvalidFrame) }
       if conn.remote_blobs.get(base64::hex_encode(chunk.digest)) is Some(field) && field.has(chunk.index) {
         let byte = chunk.index / 8
@@ -743,42 +564,6 @@ fn SeepEngine::accept_full_chunk(
   lease.staged = true
   self.pending_chunks.set(token, PendingChunk::{lease_id: id, chunk, blob})
   effects.push(SeepEffect::PersistChunk(token, chunk, bytes))
-  Ok(())
-}
-
-fn SeepEngine::accept_chunk(
-  self : SeepEngine, id : Int, lease : WantLease,
-  chunk : ChunkRequest, bytes : Bytes,
-) -> Result[Unit, SeepError] {
-  guard self.blobs.get(base64::hex_encode(chunk.digest)) is Some(blob) && !blob.has(chunk.index) else {
-    return Err(SeepError::State)
-  }
-  let total = blob.chunk_bytes(chunk.index)
-  if bytes.length() > total - chunk.offset { return Err(SeepError::InvalidFrame) }
-  let key = chunk_key(chunk)
-  let buffer = match self.buffers.get(key) {
-    Some(value) => value
-    None => {
-      if chunk.offset != 0 || self.buffers.length() >= swarm_credit_bytes / chunk_size { return Err(SeepError::Limit) }
-      let value = PieceBuffer::{data: Bytes::new(total), copied: 0}
-      self.buffers.set(key, value)
-      value
-    }
-  }
-  if buffer.copied != chunk.offset { return Err(SeepError::State) }
-  bytes.blit_to(buffer.data, 0, buffer.copied, bytes.length())
-  buffer.copied = buffer.copied + bytes.length()
-  if buffer.copied < total {
-    self.enqueue(StagedWork::ChunkPart(id, chunk, owned(bytes)))?
-    lease.staged = true
-  } else {
-    if blob.manifest.verify_chunk(chunk.index, buffer.data).is_err() {
-      self.release_lease(id, true)
-      return Err(SeepError::Authentication)
-    }
-    self.enqueue(StagedWork::CompleteChunk(id, ChunkRequest::{..chunk, offset: 0}, buffer.data))?
-    lease.staged = true
-  }
   Ok(())
 }
 
@@ -819,7 +604,7 @@ fn verify_local_survival(
 
 fn SeepEngine::stage(self : SeepEngine, work : StagedWork, effects : Array[SeepEffect]) -> Result[Unit, SeepError] {
   let token = self.allocate_id()?
-  if work is RosterUpdate(_, target, known, ops) {
+  if work is RosterUpdate(source_conn, target, known, ops) {
     let roster = self.roster.copy()
     let before = roster.tip()
     let ids = roster.apply_records(ops)?
@@ -835,19 +620,13 @@ fn SeepEngine::stage(self : SeepEngine, work : StagedWork, effects : Array[SeepE
     if roster.tip() != before {
       let (keys, epoch, ready, fault) = roster.check_key_delivery(self.identity, self.epoch_id, self.keys)?
       if fault is Some(error) { effects.push(SeepEffect::Fault(None, error)) }
-      self.state_fence = Some(DurabilityFence::{token, lease_id: None, value: PendingValue::Roster(roster, keys, epoch, ready)})
+      let source_gen = match self.connections.get(source_conn) {
+        Some(conn) => conn.first_lease
+        None => -1
+      }
+      self.state_fence = Some(DurabilityFence::{token, lease_id: None, value: PendingValue::Roster(source_conn, source_gen, roster, keys, epoch, ready)})
       effects.push(SeepEffect::PersistRoster(token, roster))
     }
-    return Ok(())
-  }
-  if work is ChunkPart(id, chunk, data) {
-    self.legacy_chunk_fence = Some(LegacyChunkFence::{token, lease_id: id, complete: None})
-    effects.push(SeepEffect::PersistPartial(token, chunk, data))
-    return Ok(())
-  }
-  if work is CompleteChunk(id, chunk, data) {
-    self.legacy_chunk_fence = Some(LegacyChunkFence::{token, lease_id: id, complete: Some(chunk)})
-    effects.push(SeepEffect::PersistChunk(token, chunk, owned(data)))
     return Ok(())
   }
   let mut lease_id = None
@@ -891,10 +670,13 @@ fn SeepEngine::stage(self : SeepEngine, work : StagedWork, effects : Array[SeepE
       more = continuing
       (batch, prepared)
     }
-    RosterUpdate(_, _, _, _) | ChunkPart(_, _, _) | CompleteChunk(_, _, _) => return Err(SeepError::State)
+    RosterUpdate(_, _, _, _) => return Err(SeepError::State)
   }
-  self.state_fence = Some(DurabilityFence::{ token, lease_id, value: PendingValue::Batch(prepared, more, batch) })
-  effects.push(SeepEffect::PersistDelta(token, batch))
+  let changed_keys = prepared.changed_keys()
+  let added_refs = prepared.added_blob_refs()
+  let removed_refs = prepared.removed_blob_refs()
+  self.state_fence = Some(DurabilityFence::{ token, lease_id, value: PendingValue::Batch(prepared, more) })
+  effects.push(SeepEffect::PersistDelta(token, batch, changed_keys, added_refs, removed_refs))
   Ok(())
 }
 
@@ -915,23 +697,14 @@ fn SeepEngine::finish_unchanged_delta(
 }
 
 fn SeepEngine::start_persistence(self : SeepEngine, effects : Array[SeepEffect]) -> Unit {
-  while self.queued.length() > 0 {
-    let mut ready = -1
-    for i, work in self.queued {
-      let legacy = work is ChunkPart(_, _, _) || work is CompleteChunk(_, _, _)
-      if legacy && self.legacy_chunk_fence.is_none() || !legacy && self.state_fence.is_none() {
-        ready = i
-        break
-      }
-    }
-    if ready < 0 { return }
-    let next = self.queued[ready]
+  while self.queued.length() > 0 && self.state_fence.is_none() {
+    let next = self.queued[0]
     let rest : Array[StagedWork] = []
-    for i, work in self.queued { if i != ready { rest.push(work) } }
+    for i in 1..<self.queued.length() { rest.push(self.queued[i]) }
     self.queued = rest
     if self.stage(next, effects) is Err(err) {
       let id = match next {
-        Range(id, _) | Delta(id, _, _) | ChunkPart(id, _, _) | CompleteChunk(id, _, _) => Some(id)
+        Range(id, _) | Delta(id, _, _) => Some(id)
         Local(_) | Blind(_) | RosterUpdate(_, _, _, _) => None
       }
       let mut failed_peer = None
@@ -946,46 +719,11 @@ fn SeepEngine::start_persistence(self : SeepEngine, effects : Array[SeepEffect])
 }
 
 fn SeepEngine::reject_stale_roster(self : SeepEngine, token : Int) -> Result[Unit, SeepError] {
-  guard self.state_fence is Some(fence) && fence.token == token && fence.value is Roster(_, _, _, _) else {
+  guard self.state_fence is Some(fence) && fence.token == token && fence.value is Roster(_, _, _, _, _, _) else {
     return Err(SeepError::State)
   }
   self.state_fence = None
   if fence.lease_id is Some(id) { self.release_lease(id, false) }
-  Ok(())
-}
-
-fn SeepEngine::finish_legacy_chunk(
-  self : SeepEngine, fence : LegacyChunkFence, ok : Bool, effects : Array[SeepEffect],
-) -> Result[Unit, SeepError] {
-  self.legacy_chunk_fence = None
-  let mut owner = None
-  if self.leases.get(fence.lease_id) is Some(lease) {
-    if !ok {
-      self.abandon_lease(fence.lease_id, true)
-      self.drop_lease_owner(lease.conn, fence.lease_id, effects)
-    } else {
-      owner = self.lease_owner(lease.conn, fence.lease_id)
-      self.release_lease(fence.lease_id, fence.complete.is_some())
-    }
-  }
-  if !ok { return Err(SeepError::Storage) }
-  if fence.complete is Some(chunk) {
-    let mut can_wait = false
-    if self.blobs.get(base64::hex_encode(chunk.digest)) is Some(blob) && chunk.index < blob.manifest.chunks.length() {
-      blob.set_available(chunk.index, true)
-      if blob.is_complete() { self.finish_blob(chunk.digest) }
-      self.invalidate_manifest_offers()
-      can_wait = !blob.is_complete()
-    }
-    if owner is Some(conn) {
-      conn.pending_receipts.push(fence.lease_id)
-      // Another chunk in flight on this stream will carry the receipt. The
-      // deadline covers a peer that stalls before that chunk is durable.
-      if can_wait && conn.pending_receipts.length() < receipt_batch && self.has_chunk_lease(Some(conn)) &&
-      self.defer_chunk_offer() { return Ok(()) }
-    }
-    self.broadcast(effects)
-  }
   Ok(())
 }
 
@@ -999,7 +737,7 @@ fn SeepEngine::durable_ack(self : SeepEngine, token : Int, ok : Bool, effects : 
     if pending.blob.is_complete() && self.blobs.get(base64::hex_encode(pending.chunk.digest)) is Some(blob) && blob.is_complete() {
       self.finish_blob(pending.chunk.digest)
     }
-    // Any later broadcast must also tell 3.1 peers to refresh.
+    // Any later broadcast must also tell peers to refresh manifests.
     self.invalidate_manifest_offers()
     self.unoffered_chunks = self.unoffered_chunks + 1
     if !pending.blob.is_complete() && self.unoffered_chunks < receipt_batch && self.has_chunk_lease(None) &&
@@ -1007,16 +745,20 @@ fn SeepEngine::durable_ack(self : SeepEngine, token : Int, ok : Bool, effects : 
     self.broadcast(effects)
     return Ok(())
   }
-  if self.legacy_chunk_fence is Some(fence) && fence.token == token { return self.finish_legacy_chunk(fence, ok, effects) }
   guard self.state_fence is Some(fence) && fence.token == token else { return Err(SeepError::State) }
   self.state_fence = None
-  if fence.value is Roster(roster, keys, epoch, ready) {
-    if !ok { return Err(SeepError::Storage) }
+  if fence.value is Roster(source_conn, source_gen, roster, keys, epoch, ready) {
+    if !ok {
+      if self.connections.get(source_conn) is Some(conn) && conn.first_lease == source_gen {
+        self.drop_stream(source_conn, effects)
+      }
+      return Err(SeepError::Storage)
+    }
     self.install_roster(roster, keys, epoch, ready, effects)
     effects.push(SeepEffect::RosterUpdated(roster.tip()))
     return Ok(())
   }
-  if fence.value is Batch(prepared, true, batch) {
+  if fence.value is Batch(prepared, true) {
     guard fence.lease_id is Some(id) && self.leases.get(id) is Some(lease) else { return Err(SeepError::State) }
     if !ok {
       self.abandon_lease(id, false)
@@ -1025,7 +767,6 @@ fn SeepEngine::durable_ack(self : SeepEngine, token : Int, ok : Bool, effects : 
     }
     guard self.store.commit_prepared(prepared) is Ok(outcome) else { return Err(SeepError::State) }
     self.state_committed(token, entries_changed=outcome.entries_changed != 0)
-    self.track_batch_blobs(batch)
     lease.committed_part = true
     if self.lease_owner(lease.conn, id) is Some(conn) {
       lease.staged = false
@@ -1051,19 +792,18 @@ fn SeepEngine::durable_ack(self : SeepEngine, token : Int, ok : Bool, effects : 
   }
   if !ok { return Err(SeepError::Storage) }
   match fence.value {
-    Batch(prepared, _, batch) => {
+    Batch(prepared, _) => {
       let previous_count = self.store.entity_count()
       guard self.store.commit_prepared(prepared) is Ok(outcome) else { return Err(SeepError::State) }
       if outcome.entries_changed != 0 || outcome.ctx_advanced {
         self.state_committed(token, entries_changed=outcome.entries_changed != 0)
-        self.track_batch_blobs(batch)
       }
       if fence.lease_id.is_none() {
         self.announce_append(self.store.entity_count() - previous_count, effects)
         return Ok(())
       }
     }
-    Roster(_, _, _, _) => return Err(SeepError::State)
+    Roster(_, _, _, _, _, _) => return Err(SeepError::State)
   }
   if ack_to is Some((conn, receipt)) { conn.pending_receipts.push(receipt) }
   self.broadcast(effects)
@@ -1143,7 +883,7 @@ fn SeepEngine::discard_queued(self : SeepEngine, conn : Int) -> Unit {
   let keep : Array[StagedWork] = []
   for work in self.queued {
     let lease_id = match work {
-      Range(id, _) | Delta(id, _, _) | ChunkPart(id, _, _) | CompleteChunk(id, _, _) => Some(id)
+      Range(id, _) | Delta(id, _, _) => Some(id)
       Local(_) | Blind(_) | RosterUpdate(_, _, _, _) => None
     }
     if work is RosterUpdate(id, _, _, _) && id == conn { continue }
@@ -1177,7 +917,7 @@ fn SeepEngine::refresh_manifest_targets(self : SeepEngine) -> Unit {
 fn SeepEngine::invalidate_manifest_offers(self : SeepEngine) -> Unit {
   for key in self.winners.keys() {
     if self.winners.get(key) is Some(id) && self.connections.get(id) is Some(conn) &&
-    conn.bound && !conn.control && conn.version is Some(V3_1) {
+    conn.bound && !conn.control {
       conn.last_sent_offer = None
     }
   }
@@ -1193,18 +933,14 @@ fn SeepEngine::forget_blob(self : SeepEngine, digest : Bytes, effects : Array[Se
   let key = base64::hex_encode(digest)
   self.loading_blobs.remove(key)
   self.unavailable_blobs.remove(key)
-  self.wanted_blobs.remove(key)
-  guard self.blobs.get(key) is Some(blob) else { return Ok(()) }
-  if blob.is_complete() { self.forgotten_blobs.set(key, blob.reference) }
   self.finish_blob(digest)
-  self.blobs.remove(key)
   for id in self.leases.keys() {
     if self.leases.get(id) is Some(lease) && !lease.staged &&
     lease.body is WantBody::Chunk(chunk) && chunk.digest == digest { self.release_lease(id, true) }
   }
-  for name in self.buffers.keys() {
-    if name.starts_with(key + "/") { self.buffers.remove(name) }
-  }
+  guard self.blobs.get(key) is Some(blob) else { return Ok(()) }
+  if blob.is_complete() { self.forgotten_blobs.set(key, blob.reference) }
+  self.blobs.remove(key)
   self.announce_blob_change(effects)
   Ok(())
 }
@@ -1222,7 +958,7 @@ fn SeepEngine::load_missing_blob(self : SeepEngine, digest : Bytes, effects : Ar
 fn SeepEngine::serve_manifest(
   self : SeepEngine, conn : PeerConnection, id : Int, query : ManifestQuery, effects : Array[SeepEffect],
 ) -> Result[Unit, SeepError] {
-  if conn.version != Some(SeepVersion::V3_1) || !self.peer_is_reader(conn) { return Err(SeepError::Authentication) }
+  if !self.peer_is_reader(conn) { return Err(SeepError::Authentication) }
   conn.seed_until = Some(deadline_after(self.time, seed_quiet_ms))
   let key = base64::hex_encode(query.digest)
   let mut page = ManifestPage::{
@@ -1285,7 +1021,7 @@ fn SeepEngine::want_manifest(self : SeepEngine, conn : PeerConnection, effects :
 fn SeepEngine::accept_manifest(
   self : SeepEngine, conn : PeerConnection, id : Int, query : ManifestQuery, page : ManifestPage, effects : Array[SeepEffect],
 ) -> Result[Unit, SeepError] {
-  guard conn.version is Some(V3_1) && conn.manifest_pull is Some(pull) else { return Err(SeepError::InvalidFrame) }
+  guard conn.manifest_pull is Some(pull) else { return Err(SeepError::InvalidFrame) }
   self.release_lease(id, false)
   conn.manifest_pull = None
   let key = base64::hex_encode(query.digest)
@@ -1303,33 +1039,11 @@ fn SeepEngine::accept_manifest(
   }
   if self.blobs.get(key).is_none() {
     guard pull.verified() is Some(manifest) else { return Err(SeepError::Authentication) }
-    self.register_blob(manifest, Bytes::new(pull.bits.length()), false)?
+    self.register_blob(manifest, Bytes::new(pull.bits.length()))?
     self.unavailable_blobs.remove(key)
   }
   conn.remote_blobs.set(key, Bitfield::{digest: query.digest, chunks: pull.total, bits: pull.bits})
   Ok(())
-}
-
-fn SeepEngine::track_blob_ref(self : SeepEngine, reference : dstate_sync::BlobRef) -> Unit {
-  if reference.chunk_size != chunk_size || reference.total_bytes <= 0L ||
-  (reference.total_bytes - 1L) / chunk_size.to_int64() >= manifest_pull_max_chunks.to_int64() { return }
-  let key = base64::hex_encode(reference.digest.to_bytes())
-  if self.wanted_blobs.get(key) == Some(reference) || self.forgotten_blobs.get(key) == Some(reference) { return }
-  if self.blobs.get(key) is Some(blob) && (blob.is_complete() || blob.reference != reference) { return }
-  self.wanted_blobs.set(key, reference)
-  self.refresh_manifest_targets()
-}
-
-fn SeepEngine::track_batch_blobs(self : SeepEngine, batch : dstate_sync::DeltaBatch) -> Unit {
-  let scanned : Map[String, Bool] = Map::new()
-  for cell in batch.cells {
-    if cell.value is dstate_sync::CellValue::BlobRef(_) && scanned.get(cell.entity_key).is_none() {
-      scanned.set(cell.entity_key, true)
-      for live in self.store.all_cells(cell.entity_key) {
-        if live.value is dstate_sync::CellValue::BlobRef(reference) { self.track_blob_ref(reference) }
-      }
-    }
-  }
 }
 
 fn SeepEngine::finish_blob(self : SeepEngine, digest : Bytes) -> Unit {
