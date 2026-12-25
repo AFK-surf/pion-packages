@@ -55,6 +55,8 @@ struct InodeLock {
   // until the last connection referencing this inode closes.
   mut process_lock_fd : Option[fs::File]
   mut process_generation : Int64
+  mut process_wal_path : Option[String]
+  mut has_wal_aliases : Bool
   mut process_version : Option[(String, FileVersion)]
   mut backfill : Option[WalBackfill]
   // On POSIX, closing any fd for an inode drops all fcntl locks for the
@@ -89,7 +91,7 @@ fn InodeLock::new() -> InodeLock {
   InodeLock::{
     n_open: 0, n_shared: 0, reserved_owner: 0L, pending_owner: 0L, exclusive_owner: 0L,
     os_level: 0, os_has_pending: false, os_has_reserved: false, os_shared_mode: 0,
-    os_lock_fd: None, process_lock_fd: None, process_generation: 0L, process_version: None,
+    os_lock_fd: None, process_lock_fd: None, process_generation: 0L, process_wal_path: None, has_wal_aliases: false, process_version: None,
     backfill: None, idle_rw_fds: [], idle_ro_fds: [], n_wal_readers: 0, wal_exclusive_owner: 0L,
     wal_shm_users: 0, wal_shm_exclusive: false, wal_shm_stale_present: false, wal_guard_fd: None,
     os_open_lock: false, os_open_fd: None, last_shm_hdr: None, last_shm_gen: 0L,
@@ -184,6 +186,28 @@ fn release_wal_guard_fd(world : World, inode : InodeLock) -> Unit {
       }
     }
   }
+}
+
+// Called before every main-file write. Under the process lock a version stands
+// for a commit: moving committed WAL frames home changes the file, not the
+// commit. An alias with another -wal path does see new content in the file.
+fn FileStorage::main_file_changes(self : FileStorage) -> Unit {
+  if !self.writing_back { return self.invalidate_process_version() }
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    if reg.inodes.get(self.inode_key) is Some(inode) && inode.process_lock_fd is Some(_) {
+      if inode.has_wal_aliases { reg.invalidate_process_version(inode) } else { inode.process_version = None }
+    }
+  })
+}
+
+/// Run one WAL checkpoint. Its main-file writes do not count as a commit for
+/// other connections; its WAL writes (a restart or truncation) still do.
+pub fn FileStorage::write_back[T](self : FileStorage, checkpoint : () -> T) -> T {
+  let outer = self.writing_back
+  self.writing_back = true
+  let result = checkpoint()
+  self.writing_back = outer
+  result
 }
 
 fn safe_close_main_fd(world : World, key : String, file : fs::File, writable : Bool, decrement_open : Bool) -> Result[Unit, ioerr::IoError] {
@@ -421,6 +445,7 @@ pub struct FileStorage {
   unix_excl : Bool
   mut main_lock_level : LockLevel
   mut main_view_level : Int // 0 = unlocked, 1 = shared, 2 = exclusive
+  mut writing_back : Bool // inside write_back
   // Header copies belong to the current main-file view. WAL header reuse also
   // requires the WAL guard to exclude C writers through -shm.
   mut main_prefix : Option[Bytes]
@@ -1159,10 +1184,15 @@ pub fn FileVersion::is_process_local(self : FileVersion) -> Bool {
   self.process_generation is Some(_)
 }
 
+/// Whether both versions were sampled while this process held the process lock.
+/// Then nobody else can write, and every write here except a checkpoint's
+/// write-back advances the generation, so equal generations mean equal commits.
+pub fn FileVersion::shares_process_lock(self : FileVersion, other : FileVersion) -> Bool {
+  self.process_generation is Some(_) && other.process_generation is Some(_)
+}
+
 pub fn FileVersion::matches(self : FileVersion, other : FileVersion) -> Bool {
-  if self.process_generation is Some(current) && other.process_generation is Some(prior) && current != prior {
-    return false
-  }
+  if self.shares_process_lock(other) { return self.process_generation == other.process_generation }
   self.main_len == other.main_len &&
   self.main_mtime_ms == other.main_mtime_ms &&
   self.main_mtime_nsec == other.main_mtime_nsec &&
@@ -1184,7 +1214,7 @@ pub fn FileVersion::matches(self : FileVersion, other : FileVersion) -> Bool {
 /// obtain the current physical version.
 pub fn FileVersion::matches_snapshot(self : FileVersion, prior : FileVersion, pager : Pager) -> Result[Bool, StorageError] {
   if !self.matches(prior) { return Ok(false) }
-  if self.is_process_local() && prior.is_process_local() { return Ok(true) }
+  if self.shares_process_lock(prior) { return Ok(true) }
   if self.wal_len > 0L && !self.wal_racy && !prior.wal_racy { return Ok(true) }
   Ok(!pager.wal_has_new_commit(self.wal_len)?)
 }
@@ -1273,6 +1303,8 @@ pub fn FileStorage::probe_schema_unchanged(self : FileStorage, prior : FileVersi
 // Called with LOCK_REGISTRY held. Hard-link aliases can share a main inode
 // while resolving different WAL paths.
 fn FileStorage::version_under_process_lock(self : FileStorage, inode : InodeLock) -> Result[FileVersion, StorageError] {
+  if inode.process_wal_path is Some(path) && path != self.wal_path { inode.has_wal_aliases = true }
+  inode.process_wal_path = Some(self.wal_path)
   if inode.process_version is Some((wal_path, version)) && wal_path == self.wal_path { return Ok(version) }
   let sampled = self.sample_version_against(None, true)?
   let version = FileVersion::{ ..record_version_shm(inode, sampled), process_generation: Some(inode.process_generation) }
@@ -1446,7 +1478,7 @@ fn finish_file_open(world : World, path : String, main : ReadFile, writable : Bo
     world, io_counter: IoCounter::new(), main, main_path: path, inode_key: key, handle_id, wal, wal_path: path + "-wal",
     shm_path: path + "-shm", wal_writer: None, wal_dir_pending: false, wal_claimed: false,
     journal_path: path + "-journal", writable, shared, unix_excl,
-    main_lock_level: LockNone, main_view_level: 0, main_prefix: None, wal_header: None, has_reservation: false,
+    main_lock_level: LockNone, main_view_level: 0, writing_back: false, main_prefix: None, wal_header: None, has_reservation: false,
     wal_reader_locked: false, wal_exclusive_locked: false, wal_shm_acquired: false,
     closed: false, journal_writer: None, journal_dir_pending: false, journal_size: 0L,
   })
@@ -1737,14 +1769,14 @@ impl WritableStorage for FileStorage {
 
   fn write_at(self : FileStorage, offset : Int64, data : Bytes) -> Result[Unit, StorageError] {
     if !self.writable { return Err(Io("SQLite file was opened read-only")) }
-    self.invalidate_process_version()
+    self.main_file_changes()
     if self.main_prefix is Some(prefix) && offset < prefix.length().to_int64() { self.main_prefix = None }
     write_file_at(self, self.main.file, offset, data)
   }
 
   fn truncate(self : FileStorage, length : Int64) -> Result[Unit, StorageError] {
     if !self.writable { return Err(Io("SQLite file was opened read-only")) }
-    self.invalidate_process_version()
+    self.main_file_changes()
     if self.main_prefix is Some(prefix) && length < prefix.length().to_int64() { self.main_prefix = None }
     file_io(fs::set_len(self.world, self.main.file, length))
   }
