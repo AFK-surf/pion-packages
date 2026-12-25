@@ -86,6 +86,9 @@ trait ConnectionFile {
   fn open_wal_readers(self) -> Result[Bool, sqlite_storage::StorageError]
   fn lock_wal_readers(self, exclusive : Bool) -> Result[Bool, sqlite_storage::StorageError]
   fn unlock_wal_readers(self) -> Result[Unit, sqlite_storage::StorageError]
+  fn unlock_wal_checkpoint(self) -> Result[Unit, sqlite_storage::StorageError]
+  fn restore_wal_backfill(self, wal : sqlite_storage::WalWriter) -> Unit
+  fn record_wal_backfill(self, wal : sqlite_storage::WalWriter) -> Unit
   fn is_wal_file(self) -> Result[Bool, sqlite_storage::StorageError]
   fn unlock_wal_shm(self) -> Result[Unit, sqlite_storage::StorageError]
   fn try_claim_last_open(self) -> Result[Bool, sqlite_storage::StorageError]
@@ -125,6 +128,9 @@ impl ConnectionFile for sqlite_storage::FileStorage {
   fn open_wal_readers(self : sqlite_storage::FileStorage) -> Result[Bool, sqlite_storage::StorageError] { sqlite_storage::FileStorage::open_wal_readers(self) }
   fn lock_wal_readers(self : sqlite_storage::FileStorage, exclusive : Bool) -> Result[Bool, sqlite_storage::StorageError] { self.try_lock_wal_readers(exclusive) }
   fn unlock_wal_readers(self : sqlite_storage::FileStorage) -> Result[Unit, sqlite_storage::StorageError] { sqlite_storage::FileStorage::unlock_wal_readers(self) }
+  fn unlock_wal_checkpoint(self : sqlite_storage::FileStorage) -> Result[Unit, sqlite_storage::StorageError] { sqlite_storage::FileStorage::unlock_wal_checkpoint(self) }
+  fn restore_wal_backfill(self : sqlite_storage::FileStorage, wal : sqlite_storage::WalWriter) -> Unit { sqlite_storage::FileStorage::restore_wal_backfill(self, wal) }
+  fn record_wal_backfill(self : sqlite_storage::FileStorage, wal : sqlite_storage::WalWriter) -> Unit { sqlite_storage::FileStorage::record_wal_backfill(self, wal) }
   fn is_wal_file(self : sqlite_storage::FileStorage) -> Result[Bool, sqlite_storage::StorageError] { sqlite_storage::FileStorage::is_wal_file(self) }
   fn unlock_wal_shm(self : sqlite_storage::FileStorage) -> Result[Unit, sqlite_storage::StorageError] { sqlite_storage::FileStorage::unlock_wal_shm(self) }
   fn try_claim_last_open(self : sqlite_storage::FileStorage) -> Result[Bool, sqlite_storage::StorageError] { sqlite_storage::FileStorage::try_claim_last_open(self) }
@@ -209,6 +215,7 @@ struct FileConnection {
   mut wal_shm : Bool
   wal_shm_mode : Bool
   shm_session : Option[dyn ShmSession]
+  mut file_view_depth : Int
   unix_excl : Option[sqlite_storage::FileStorage]
 }
 
@@ -269,6 +276,7 @@ fn map_sql_error(error : sqlite_sql::SqlError) -> SqliteError {
     TypeError(message) => sqlite_error(SQLITE_MISMATCH, message)
     Io(message) => sqlite_error(SQLITE_IOERR, message)
     Runtime("SQLite storage is busy") => sqlite_error(SQLITE_BUSY, "database is locked")
+    Runtime("database table is locked") => sqlite_error(SQLITE_LOCKED, "database table is locked")
     Runtime("database disk image is malformed") => sqlite_error(SQLITE_CORRUPT, "database disk image is malformed")
     Runtime("database or disk is full") => sqlite_error(SQLITE_FULL, "database or disk is full")
     Runtime("interrupted") => sqlite_error(SQLITE_INTERRUPT, "interrupted")
@@ -573,7 +581,7 @@ fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, tim
   } else { None }
   Ok(Db::{
     catalog, parse_cache: SqlParseCache::new(), physical_io: Some(fn(reset) { file.io_stats(reset=reset) }), close_file: Some(fn(_unlink_wal) { sql_result(storage_result(file.close())) }), codec: None,
-    file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, exclusive_lock: false, wal_reader: false, wal_shm: false, wal_shm_mode: wal_shm, shm_session, unix_excl: if unix_excl { Some(file) } else { None } }),
+    file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, exclusive_lock: false, wal_reader: false, wal_shm: false, wal_shm_mode: wal_shm, shm_session, file_view_depth: 0, unix_excl: if unix_excl { Some(file) } else { None } }),
     filename: file.filename(), readonly, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, added_steps, add_steps: Some(vm_step_adder(added_steps)), schema_used: false, busy_timeout_ms: normalize_timeout(timeout_ms), lock_budget_ms: 0, temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, open_stmts: 0, closing: false, closed: false,
   })
 }
@@ -620,6 +628,9 @@ pub fn Db::open_statement_count(self : Db) -> Int {
 
 pub fn Db::close(self : Db) -> Result[Unit, SqliteError] {
   if self.closed || self.closing { return Ok(()) }
+  if self.catalog.in_commit_hook {
+    return Err(sqlite_error(SQLITE_BUSY, "unable to close due to unfinalized statements or unfinished backups"))
+  }
   self.closing = true
   let catalog = self.catalog
   self.set_wal_hook(None)
@@ -810,7 +821,7 @@ fn Db::release_read_locks(self : Db, file : FileConnection) -> Result[Unit, Sqli
     file.wal_reader = false
   }
   if !self.catalog.in_transaction() { file.exclusive_tx = false }
-  if file.exclusive_tx || file.exclusive_lock { return Ok(()) }
+  if file.file_view_depth > 0 || file.exclusive_tx || file.exclusive_lock { return Ok(()) }
   // A failed connection answers nothing more, and its journal may be hot.
   if self.has_read_snapshot() && !file.wal_reader && !self.catalog.failed {
     if file.main_lock is MainExclusive {
@@ -897,7 +908,9 @@ fn Db::with_file_view[T](
 ) -> Result[T, SqliteError] {
   let storage = file.storage
   let was_reserved = file.reserved
+  let prev_checkpoint_allowed = self.catalog.wal_checkpoint_allowed
   let mut checkpoint_locked = false
+  file.file_view_depth = file.file_view_depth + 1
   // A statement inside an open snapshot or write cannot start over: it waits for
   // its view, but not for RESERVED, whose holder may be waiting for this snapshot.
   let fresh = self.has_no_view()
@@ -966,16 +979,16 @@ fn Db::with_file_view[T](
     if exclusive { left_ms = self.lock_file_view_budget(file, true, left_ms)? }
     self.lock_budget_ms = left_ms
     if use_writer { sql_result(self.catalog.open_file_writer())? }
-    if exclusive && self.catalog.journal_mode == "wal" && !file.wal_reader {
+    if !prev_checkpoint_allowed && exclusive && self.catalog.journal_mode == "wal" && self.active_readers == 0 {
       checkpoint_locked = sql_result(storage_result(storage.lock_wal_readers(true)))?
       self.catalog.wal_checkpoint_allowed = checkpoint_locked
-      if checkpoint_locked && file.unix_excl is Some(native) && self.catalog.writer is Wal(wal) {
-        native.restore_wal_backfill(wal)
+      if checkpoint_locked && self.catalog.writer is Wal(wal) {
+        storage.restore_wal_backfill(wal)
       }
     }
     let result = action()
-    if checkpoint_locked && !self.catalog.failed && file.unix_excl is Some(native) && self.catalog.writer is Wal(wal) {
-      native.record_wal_backfill(wal)
+    if result is Ok(_) && checkpoint_locked && !self.catalog.failed && self.catalog.writer is Wal(wal) {
+      storage.record_wal_backfill(wal)
     }
     // The reserved writer's uncommitted pages have no new on-disk version.
     // Capture it when this transaction publishes or rolls back instead.
@@ -993,16 +1006,17 @@ fn Db::with_file_view[T](
     result
   }
   let result = execute()
+  file.file_view_depth = file.file_view_depth - 1
   self.lock_budget_ms = prev_budget
-  self.catalog.wal_checkpoint_allowed = false
-  let checkpoint_release = if checkpoint_locked { sql_result(storage_result(storage.unlock_wal_readers())) } else { Ok(()) }
+  self.catalog.wal_checkpoint_allowed = prev_checkpoint_allowed
+  let checkpoint_release = if checkpoint_locked { sql_result(storage_result(storage.unlock_wal_checkpoint())) } else { Ok(()) }
   // While a cursor needs SHARED back after EXCLUSIVE, RESERVED keeps other
   // writers out of the gap. A failed commit may leave its journal hot instead,
   // so there RESERVED goes first and both locks end in one unlock.
   let failed = self.catalog.failed
   let unlock = if failed { Ok(()) } else { self.release_read_locks(file) }
   let failed_after = failed || self.catalog.failed
-  let keeps_reservation = file.exclusive_lock || self.catalog.txn is Some(_) ||
+  let keeps_reservation = file.file_view_depth > 0 || file.exclusive_lock || self.catalog.txn is Some(_) ||
   (!failed_after && self.catalog.in_transaction() && (was_reserved || (reserve && result is Ok(_))))
   let release = if file.reserved && !keeps_reservation {
     let released = sql_result(storage_result(storage.release_reservation()))
@@ -1010,7 +1024,7 @@ fn Db::with_file_view[T](
     released
   } else { Ok(()) }
   let unlock = if failed { self.release_read_locks(file) } else { unlock }
-  let keeps_wal_shm = file.wal_reader || file.reserved || file.exclusive_tx || file.exclusive_lock || self.catalog.txn is Some(_)
+  let keeps_wal_shm = file.file_view_depth > 0 || file.wal_reader || file.reserved || file.exclusive_tx || file.exclusive_lock || self.catalog.txn is Some(_)
   let wal_shm_release = if file.wal_shm && !keeps_wal_shm {
     let released = sql_result(storage_result(storage.unlock_wal_shm()))
     if released is Ok(_) { file.wal_shm = false }
@@ -1025,6 +1039,24 @@ fn Db::with_file_view[T](
 }
 
 fn Db::is_readonly(self : Db) -> Bool { self.readonly || self.query_only }
+
+fn commit_hook_error(stmt : sqlite_sql::Stmt) -> Option[SqliteError] {
+  match stmt {
+    Vacuum(Some(target), None) if sqlite_sql::ascii_eq_ignore_case(target, "temp") => None
+    Vacuum(_, _) => Some(sqlite_error(SQLITE_ERROR, "cannot VACUUM - SQL statements in progress"))
+    BeginTx(_) | CommitTx | RollbackTx(_) | Savepoint(_) | Release(_) =>
+    Some(sqlite_error(SQLITE_LOCKED, "database table is locked"))
+    Pragma(name, Some(_)) => {
+      let key = sqlite_sql::ascii_lower_string(name)
+      if !stmt_is_readonly(stmt) || key == "synchronous" || key == "wal_autocheckpoint" || key == "locking_mode" {
+        Some(sqlite_error(SQLITE_LOCKED, "database table is locked"))
+      } else {
+        None
+      }
+    }
+    _ => if !stmt_is_readonly(stmt) { Some(sqlite_error(SQLITE_LOCKED, "database table is locked")) } else { None }
+  }
+}
 
 fn writes_file(stmt : sqlite_sql::Stmt) -> Bool {
   match stmt {
@@ -1555,6 +1587,9 @@ fn Db::run_statement(
   dml_cache : Option[DmlPlanSlot] = None,
 ) -> Result[sqlite_sql::ExecResult, SqliteError] {
   self.require_open()?
+  if self.catalog.in_commit_hook {
+    if commit_hook_error(stmt) is Some(err) { return Err(err) }
+  }
   if stmt is CreateIndex(ci) && has_temp_keyword_before_index(ci.raw_sql) {
     return Err(sqlite_error(SQLITE_ERROR, "near \"INDEX\": syntax error"))
   }
@@ -1717,7 +1752,7 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
       Some(res) => {
         if step_counter is Some(sc) { sc.steps = sc.steps + 1L }
         let key = sqlite_sql::ascii_lower_string(name)
-        if res is Ok(_) && (key == "page_count" || key == "freelist_count") && catalog.in_transaction() {
+        if !catalog.in_commit_hook && res is Ok(_) && (key == "page_count" || key == "freelist_count") && catalog.in_transaction() {
           if self.file is Some(file) { self.pin_read(file)? }
           self.read_tx = true
         }
@@ -1842,8 +1877,8 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
   let reader_row = result is Ok(rows) && rows.rows.length() > 0 && activity is Some(_) && read_started
   let inherits_cursor = (stmt is BeginTx(_) || stmt is Savepoint(_)) && self.active_readers > 0
   let readonly_begin = stmt is BeginTx(mode) && self.readonly && !(mode is Deferred)
-  let takes_transaction_snapshot = (read_started && catalog.in_transaction()) ||
-  (result is Ok(_) && (inherits_cursor || readonly_begin))
+  let takes_transaction_snapshot = !catalog.in_commit_hook && ((read_started && catalog.in_transaction()) ||
+    (result is Ok(_) && (inherits_cursor || readonly_begin)))
   if takes_transaction_snapshot || reader_row || returning {
     if self.file is Some(file) { self.pin_read(file)? }
     if takes_transaction_snapshot { self.read_tx = true }
@@ -1853,7 +1888,7 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
       if returning { self.active_returning_stmts = self.active_returning_stmts + 1 }
     }
   }
-  if !catalog.in_transaction() {
+  if !catalog.in_commit_hook && !catalog.in_transaction() {
     self.read_tx = false
     self.write_tx_reserved = false
     if catalog.txn is Some(_) && self.active_returning_stmts == 0 {
@@ -1905,7 +1940,7 @@ fn Db::finish_cursor(self : Db, activity : StatementActivity) -> Result[Unit, Sq
     self.active_returning_stmts = self.active_returning_stmts - 1
     // A rolled-back cursor can postpone a later implicit transaction's
     // commit. The transaction itself belongs to the catalog, never the cursor.
-    commit = self.active_returning_stmts == 0 && !self.catalog.in_transaction() && self.catalog.txn is Some(_)
+    commit = self.active_returning_stmts == 0 && !self.catalog.in_commit_hook && !self.catalog.in_transaction() && self.catalog.txn is Some(_)
   }
   if self.file is Some(file) {
     if !commit { return self.release_read_locks(file) }
@@ -2010,7 +2045,7 @@ pub fn Db::wal_checkpoint(self : Db, mode : Int = CKPT_PASSIVE) -> Result[Checkp
     3 => sqlite_storage::CheckpointMode::CheckpointTruncate
     _ => return Err(sqlite_error(SQLITE_MISUSE, "invalid checkpoint mode"))
   }
-  if self.catalog.in_transaction() { return Err(sqlite_error(SQLITE_LOCKED, "database table is locked")) }
+  if self.catalog.in_commit_hook || self.catalog.in_transaction() { return Err(sqlite_error(SQLITE_LOCKED, "database table is locked")) }
   if self.file is Some(file) {
     if self.readonly {
       return self.with_file_view(file, false, false, false, fn() {
@@ -2145,6 +2180,7 @@ fn Db::check_incremental_vacuum_progress(self : Db, ops : Int64) -> Result[Unit,
 
 fn Db::step_one_incremental_vacuum(self : Db, activity : StatementActivity, ops : Int64) -> Result[Bool, SqliteError] {
   self.require_open()?
+  if self.catalog.in_commit_hook { return Err(sqlite_error(SQLITE_LOCKED, "database table is locked")) }
   if self.is_readonly() { return Err(readonly_error()) }
   let run_step = fn() -> Result[Bool, SqliteError] {
     self.schema_used = true
@@ -2253,10 +2289,10 @@ fn Db::storage_pragma(self : Db, name : String, arg : Option[sqlite_sql::PragmaA
                   Err(err) => return Some(Err(err))
                 }
                 if sql_result(storage_result(txn.set_auto_vacuum_mode(target.to_int()))) is Err(err) {
-                  if !self.catalog.in_transaction() && self.active_returning_stmts == 0 { let _ = self.catalog.finish_txn(false) }
+                  if !self.catalog.in_commit_hook && !self.catalog.in_transaction() && self.active_returning_stmts == 0 { let _ = self.catalog.finish_txn(false) }
                   return Some(Err(err))
                 }
-                if !self.catalog.in_transaction() && self.active_returning_stmts == 0 {
+                if !self.catalog.in_commit_hook && !self.catalog.in_transaction() && self.active_returning_stmts == 0 {
                   if sql_result(self.catalog.finish_txn(true)) is Err(err) {
                     return Some(Err(err))
                   }
@@ -2268,10 +2304,10 @@ fn Db::storage_pragma(self : Db, name : String, arg : Option[sqlite_sql::PragmaA
                 Err(err) => return Some(Err(err))
               }
               if sql_result(storage_result(txn.set_auto_vacuum_mode(target.to_int()))) is Err(err) {
-                if !self.catalog.in_transaction() && self.active_returning_stmts == 0 { let _ = self.catalog.finish_txn(false) }
+                if !self.catalog.in_commit_hook && !self.catalog.in_transaction() && self.active_returning_stmts == 0 { let _ = self.catalog.finish_txn(false) }
                 return Some(Err(err))
               }
-              if !self.catalog.in_transaction() && self.active_returning_stmts == 0 {
+              if !self.catalog.in_commit_hook && !self.catalog.in_transaction() && self.active_returning_stmts == 0 {
                 if sql_result(self.catalog.finish_txn(true)) is Err(err) {
                   return Some(Err(err))
                 }
