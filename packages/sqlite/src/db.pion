@@ -14,6 +14,7 @@ pub let SQLITE_BUSY_SNAPSHOT : Int = 517
 pub let SQLITE_LOCKED : Int = 6
 pub let SQLITE_NOMEM : Int = 7
 pub let SQLITE_READONLY : Int = 8
+pub let SQLITE_READONLY_ROLLBACK : Int = 776
 pub let SQLITE_INTERRUPT : Int = 9
 pub let SQLITE_IOERR : Int = 10
 pub let SQLITE_CORRUPT : Int = 11
@@ -71,7 +72,9 @@ enum FileLock { ReserveWriter, ReadMain, WriteMain, WalShm, OpenLiveness }
 // OPFS code must not pull native filesystem imports into a Wasm build.
 trait ConnectionFile {
   fn lock(self, kind : FileLock, timeout_ms : Int) -> Result[Bool, sqlite_storage::StorageError]
+  fn wait_for_lock(self, delay_ms : Int) -> Unit
   fn unlock_main(self) -> Result[Unit, sqlite_storage::StorageError]
+  fn downgrade_main_to_shared(self) -> Result[Unit, sqlite_storage::StorageError]
   fn release_reservation(self) -> Result[Unit, sqlite_storage::StorageError]
   fn has_hot_journal(self) -> Result[Bool, sqlite_storage::StorageError]
   fn recover(self) -> Result[Unit, sqlite_storage::StorageError]
@@ -90,6 +93,7 @@ trait ConnectionFile {
 impl ConnectionFile for sqlite_storage::FileStorage {
   fn lock(self : sqlite_storage::FileStorage, kind : FileLock, timeout_ms : Int) -> Result[Bool, sqlite_storage::StorageError] {
     let mut remaining_ms = timeout_ms
+    let mut step_ms = 1
     while true {
       let acquired = match kind {
         ReserveWriter => self.try_reserve()
@@ -99,14 +103,17 @@ impl ConnectionFile for sqlite_storage::FileStorage {
         OpenLiveness => self.try_acquire_open_lock()
       }?
       if acquired || remaining_ms <= 0 { return Ok(acquired) }
-      let delay = if remaining_ms < 10 { remaining_ms } else { 10 }
+      let delay = if remaining_ms < step_ms { remaining_ms } else { step_ms }
       self.wait_for_lock(delay)
       remaining_ms = remaining_ms - delay
+      step_ms = next_lock_step(step_ms)
     }
     Ok(false)
   }
 
+  fn wait_for_lock(self : sqlite_storage::FileStorage, delay_ms : Int) -> Unit { sqlite_storage::FileStorage::wait_for_lock(self, delay_ms) }
   fn unlock_main(self : sqlite_storage::FileStorage) -> Result[Unit, sqlite_storage::StorageError] { sqlite_storage::FileStorage::unlock_main(self) }
+  fn downgrade_main_to_shared(self : sqlite_storage::FileStorage) -> Result[Unit, sqlite_storage::StorageError] { sqlite_storage::FileStorage::downgrade_main_to_shared(self) }
   fn release_reservation(self : sqlite_storage::FileStorage) -> Result[Unit, sqlite_storage::StorageError] { sqlite_storage::FileStorage::release_reservation(self) }
   fn has_hot_journal(self : sqlite_storage::FileStorage) -> Result[Bool, sqlite_storage::StorageError] { sqlite_storage::FileStorage::has_hot_journal(self) }
   fn recover(self : sqlite_storage::FileStorage) -> Result[Unit, sqlite_storage::StorageError] { sqlite_storage::recover(self as dyn sqlite_storage::WritableStorage, None) }
@@ -171,6 +178,7 @@ pub struct Db {
   priv add_steps : Option[(Int) -> Unit]
   priv mut schema_used : Bool
   priv mut busy_timeout_ms : Int
+  priv mut lock_budget_ms : Int
   priv mut temp_store : Int64
   priv mut active_readers : Int
   priv mut read_tx : Bool
@@ -212,15 +220,21 @@ fn map_sql_error(error : sqlite_sql::SqlError) -> SqliteError {
   }
 }
 
+fn next_lock_step(step_ms : Int) -> Int {
+  if step_ms < 2 { 2 } else if step_ms < 5 { 5 } else { 10 }
+}
+
 fn open_file_retry(world : World, path : String, timeout_ms : Int) -> Result[sqlite_storage::FileStorage, SqliteError] {
   let mut remaining_ms = timeout_ms
+  let mut step_ms = 1
   while remaining_ms > 0 {
     match sqlite_storage::FileStorage::open_writable_raw(world, path) {
       Ok(file) => return Ok(file)
       Err(Io("SQLite storage is busy")) => {
-        let delay = if remaining_ms > 10 { 10 } else { remaining_ms }
+        let delay = if remaining_ms < step_ms { remaining_ms } else { step_ms }
         sleep_ms(world, delay)
         remaining_ms = remaining_ms - delay
+        step_ms = next_lock_step(step_ms)
       }
       Err(Io(error)) => return Err(sqlite_error(SQLITE_CANTOPEN, error))
       Err(Corrupt) => return Err(sqlite_error(SQLITE_CORRUPT, "database disk image is malformed"))
@@ -242,7 +256,7 @@ fn Db::from_storage(storage : dyn sqlite_storage::WalStorage, close_file : Optio
   match sql_result(StorageCatalog::open(storage, transform, in_memory, cache_clean_pages=cache_clean_pages)) {
     Ok(catalog) => {
       let added_steps = [0L]
-      Ok(Db::{ catalog, parse_cache: SqlParseCache::new(), physical_io, close_file, codec, file: None, filename, readonly: false, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, added_steps, add_steps: Some(vm_step_adder(added_steps)), schema_used: true, busy_timeout_ms: normalize_timeout(busy_timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, open_stmts: 0, closing: false, closed: false })
+      Ok(Db::{ catalog, parse_cache: SqlParseCache::new(), physical_io, close_file, codec, file: None, filename, readonly: false, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, added_steps, add_steps: Some(vm_step_adder(added_steps)), schema_used: true, busy_timeout_ms: normalize_timeout(busy_timeout_ms), lock_budget_ms: 0, temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, open_stmts: 0, closing: false, closed: false })
     }
     Err(error) => {
       if codec is Some(encrypted) { encrypted.erase() }
@@ -337,29 +351,68 @@ pub fn Db::open_with_flags(world : World, path : String, flags : Int, busy_timeo
 }
 
 fn lock_file(storage : dyn ConnectionFile, kind : FileLock, timeout_ms : Int) -> Result[Unit, SqliteError] {
-  if sql_result(storage_result(storage.lock(kind, timeout_ms)))? { Ok(()) }
-  else { Err(sqlite_error(SQLITE_BUSY, "database is locked")) }
+  let _ = lock_file_budget(storage, kind, timeout_ms)?
+  Ok(())
+}
+
+fn lock_file_budget(storage : dyn ConnectionFile, kind : FileLock, timeout_ms : Int) -> Result[Int, SqliteError] {
+  let mut left_ms = timeout_ms
+  let mut step_ms = 1
+  while true {
+    if sql_result(storage_result(storage.lock(kind, 0)))? { return Ok(left_ms) }
+    if left_ms <= 0 { return Err(sqlite_error(SQLITE_BUSY, "database is locked")) }
+    let delay = if left_ms < step_ms { left_ms } else { step_ms }
+    storage.wait_for_lock(delay)
+    left_ms = left_ms - delay
+    step_ms = next_lock_step(step_ms)
+  }
+  Err(sqlite_error(SQLITE_BUSY, "database is locked"))
+}
+
+// Like sqlite3BtreeBeginTrans: `attempt` waits for no lock. If one is refused,
+// give up all it took, wait, and start over, so that nobody holds one lock while
+// waiting for another. Returns what is left of the busy timeout.
+fn retry_locks(storage : dyn ConnectionFile, timeout_ms : Int, attempt : () -> Result[Unit, SqliteError], release : () -> Result[Unit, SqliteError]) -> Result[Int, SqliteError] {
+  let mut left_ms = timeout_ms
+  let mut step_ms = 1
+  while true {
+    guard attempt() is Err(error) else { break }
+    if error.code != SQLITE_BUSY || left_ms <= 0 { return Err(error) }
+    release()?
+    // Short steps first, as sqliteDefaultBusyCallback: a live writer leaves only short gaps.
+    let delay = if left_ms < step_ms { left_ms } else { step_ms }
+    storage.wait_for_lock(delay)
+    left_ms = left_ms - delay
+    step_ms = next_lock_step(step_ms)
+  }
+  Ok(left_ms)
 }
 
 fn readonly_error() -> SqliteError { sqlite_error(SQLITE_READONLY, "attempt to write a readonly database") }
 
+fn readonly_rollback_error() -> SqliteError {
+  SqliteError::{ code: SQLITE_READONLY, message: "attempt to write a readonly database", extended_code: SQLITE_READONLY_ROLLBACK }
+}
+
 fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, timeout_ms : Int, unix_excl : Bool) -> Result[Db, SqliteError] {
   let storage = file as dyn ConnectionFile
-  lock_file(storage, ReadMain, timeout_ms)?
-  lock_file(storage, OpenLiveness, timeout_ms)?
-  let hot = sql_result(storage_result(storage.has_hot_journal()))?
-  if hot {
-    sql_result(storage_result(storage.unlock_main()))?
-    if readonly { return Err(readonly_error()) }
-    lock_file(storage, ReserveWriter, timeout_ms)?
-    lock_file(storage, WriteMain, timeout_ms)?
-    sql_result(storage_result(storage.recover()))?
-    sql_result(storage_result(storage.release_reservation()))?
-  }
-  let wal_locked = if sql_result(storage_result(storage.is_wal_file()))? {
-    lock_file(storage, WalShm, timeout_ms)?
-    true
-  } else { false }
+  let mut wal_locked = false
+  let _ = retry_locks(storage, timeout_ms, fn() {
+    lock_file(storage, ReadMain, 0)?
+    lock_file(storage, OpenLiveness, 0)?
+    if sql_result(storage_result(storage.has_hot_journal()))? {
+      sql_result(storage_result(storage.unlock_main()))?
+      if readonly { return Err(readonly_rollback_error()) }
+      // Never RESERVED here: see Db::with_file_view.
+      lock_file(storage, WriteMain, 0)?
+      sql_result(storage_result(storage.recover()))?
+    }
+    if sql_result(storage_result(storage.is_wal_file()))? {
+      lock_file(storage, WalShm, 0)?
+      wal_locked = true
+    }
+    Ok(())
+  }, fn() { sql_result(storage_result(storage.unlock_main())) })?
   sql_result(storage_result(file.read_initial_main_prefix()))?
   let catalog = sql_result(StorageCatalog::open(file as dyn sqlite_storage::WalStorage, None, false, read_view=true, cache_clean_pages=true))?
   if !readonly && catalog.journal_mode == "wal" { let _ = sql_result(storage_result(storage.open_wal_readers()))? }
@@ -370,7 +423,7 @@ fn open_file_connection(file : sqlite_storage::FileStorage, readonly : Bool, tim
   Ok(Db::{
     catalog, parse_cache: SqlParseCache::new(), physical_io: Some(fn(reset) { file.io_stats(reset=reset) }), close_file: Some(fn(_unlink_wal) { sql_result(storage_result(file.close())) }), codec: None,
     file: Some(FileConnection::{ storage, version, reserved: false, main_lock: MainUnlocked, exclusive_tx: false, exclusive_lock: false, wal_reader: false, wal_shm: false, unix_excl: if unix_excl { Some(file) } else { None } }),
-    filename: file.filename(), readonly, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, added_steps, add_steps: Some(vm_step_adder(added_steps)), schema_used: false, busy_timeout_ms: normalize_timeout(timeout_ms), temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, open_stmts: 0, closing: false, closed: false,
+    filename: file.filename(), readonly, query_only: false, locking_mode: "normal", cache_size: -2000L, journal_size_limit: -1L, mmap_size: 0L, data_version: 1L, progress_n_ops: 0, progress_handler: None, added_steps, add_steps: Some(vm_step_adder(added_steps)), schema_used: false, busy_timeout_ms: normalize_timeout(timeout_ms), lock_budget_ms: 0, temp_store: 0L, active_readers: 0, read_tx: false, write_tx_reserved: false, active_returning_stmts: 0, active_stmts: 0, open_stmts: 0, closing: false, closed: false,
   })
 }
 
@@ -482,7 +535,7 @@ fn Db::close_file_checkpoint(self : Db, file : FileConnection) -> Result[Unit, S
   if !gated { return Ok(()) }
   let has_wal_work = self.catalog.writer is Wal(_) || self.catalog.storage.writable().reader().wal_len() > 0L
   if has_wal_work {
-    self.refresh_file(file)?
+    self.refresh_file(file, self.busy_timeout_ms)?
     sql_result(self.catalog.open_file_writer())?
     self.catalog.wal_checkpoint_allowed = true
     let ckpt = self.checkpoint_unlocked(sqlite_storage::CheckpointMode::CheckpointTruncate)?
@@ -522,15 +575,10 @@ fn statement_uses_schema(stmt : sqlite_sql::Stmt) -> Bool {
   }
 }
 
-fn Db::reserve_writer(self : Db, file : FileConnection) -> Result[Unit, SqliteError] {
-  if file.reserved { return Ok(()) }
-  let storage = file.storage
-  lock_file(storage, ReserveWriter, self.busy_timeout_ms)?
-  file.reserved = true
-  Ok(())
-}
-
 fn Db::has_read_snapshot(self : Db) -> Bool { self.read_tx || self.active_readers > 0 }
+
+// Nothing read or written yet that a released lock could invalidate.
+fn Db::has_no_view(self : Db) -> Bool { self.catalog.txn is None && !self.has_read_snapshot() }
 
 fn FileConnection::unlock_main_view(self : FileConnection) -> Result[Unit, SqliteError] {
   if self.main_lock is MainUnlocked { return Ok(()) }
@@ -539,22 +587,41 @@ fn FileConnection::unlock_main_view(self : FileConnection) -> Result[Unit, Sqlit
   Ok(())
 }
 
-fn Db::lock_file_view(self : Db, file : FileConnection, exclusive : Bool) -> Result[Unit, SqliteError] {
-  if file.main_lock is MainExclusive || (!exclusive && file.main_lock is MainShared) { return Ok(()) }
+fn FileConnection::downgrade_main_view_to_shared(self : FileConnection) -> Result[Unit, SqliteError] {
+  if !(self.main_lock is MainExclusive) { return Ok(()) }
+  match sql_result(storage_result(self.storage.downgrade_main_to_shared())) {
+    Ok(_) => {
+      self.main_lock = MainShared
+      Ok(())
+    }
+    Err(error) => {
+      self.main_lock = MainUnlocked
+      Err(error)
+    }
+  }
+}
+
+fn Db::lock_file_view(self : Db, file : FileConnection, exclusive : Bool, timeout_ms : Int) -> Result[Unit, SqliteError] {
+  let _ = self.lock_file_view_budget(file, exclusive, timeout_ms)?
+  Ok(())
+}
+
+fn Db::lock_file_view_budget(self : Db, file : FileConnection, exclusive : Bool, timeout_ms : Int) -> Result[Int, SqliteError] {
+  if file.main_lock is MainExclusive || (!exclusive && file.main_lock is MainShared) { return Ok(timeout_ms) }
   let promoting = file.main_lock is MainShared
   if promoting { file.unlock_main_view()? }
-  let result = lock_file(file.storage, if exclusive { WriteMain } else { ReadMain }, self.busy_timeout_ms)
+  let result = lock_file_budget(file.storage, if exclusive { WriteMain } else { ReadMain }, timeout_ms)
   if result is Err(error) {
     // The writer reservation covers an upgrade, including restoration of the
     // read lock if another reader prevents this transaction from committing.
-    if promoting {
+    if promoting && !self.has_no_view() {
       lock_file(file.storage, ReadMain, self.busy_timeout_ms)?
       file.main_lock = MainShared
     }
     return Err(error)
   }
   file.main_lock = if exclusive { MainExclusive } else { MainShared }
-  Ok(())
+  result
 }
 
 fn Db::pin_read(self : Db, file : FileConnection) -> Result[Unit, SqliteError] {
@@ -573,10 +640,14 @@ fn Db::release_read_locks(self : Db, file : FileConnection) -> Result[Unit, Sqli
   }
   if !self.catalog.in_transaction() { file.exclusive_tx = false }
   if file.exclusive_tx || file.exclusive_lock { return Ok(()) }
-  if self.has_read_snapshot() && !file.wal_reader {
+  // A failed connection answers nothing more, and its journal may be hot.
+  if self.has_read_snapshot() && !file.wal_reader && !self.catalog.failed {
     if file.main_lock is MainExclusive {
-      file.unlock_main_view()?
-      self.lock_file_view(file, false)?
+      if file.downgrade_main_view_to_shared() is Err(error) {
+        self.read_tx = false
+        self.catalog.failed = true
+        return Err(error)
+      }
     }
     return Ok(())
   }
@@ -589,7 +660,7 @@ fn Db::release_read_locks(self : Db, file : FileConnection) -> Result[Unit, Sqli
 }
 
 fn Db::refresh_file(
-  self : Db, file : FileConnection, upgrading : Bool = false,
+  self : Db, file : FileConnection, timeout_ms : Int, upgrading : Bool = false,
   recover_hot_journal : Option[() -> Result[Bool, SqliteError]] = None,
 ) -> Result[Unit, SqliteError] {
   if self.catalog.txn is Some(_) { return Ok(()) }
@@ -603,9 +674,9 @@ fn Db::refresh_file(
   if !file.wal_shm && current.is_main_wal() {
     let had_shared_main = file.main_lock is MainShared
     if had_shared_main { file.unlock_main_view()? }
-    lock_file(file.storage, WalShm, self.busy_timeout_ms)?
+    lock_file(file.storage, WalShm, timeout_ms)?
     file.wal_shm = true
-    if had_shared_main { self.lock_file_view(file, false)? }
+    if had_shared_main { self.lock_file_view(file, false, timeout_ms)? }
     current = sql_result(storage_result(file.storage.version()))?
   }
   // If this connection was in WAL mode and the main header transitioned back
@@ -650,38 +721,64 @@ fn Db::with_file_view[T](
   let storage = file.storage
   let was_reserved = file.reserved
   let mut checkpoint_locked = false
-  let execute = fn() -> Result[T, SqliteError] {
-    if reserve { self.reserve_writer(file)? }
-    // In WAL mode, acquire the cross-process WalShm guard BEFORE lock_file_view
-    // when not taking an explicit exclusive main lock, avoiding the redundant
-    // ReadMain (3x fcntl) -> WalShm (2x fcntl) two-step lock upgrade while
-    // keeping full mutual exclusion against external C SQLite writers/checkpoints.
-    if !exclusive && !file.wal_shm && self.catalog.journal_mode == "wal" {
-      lock_file(storage, WalShm, self.busy_timeout_ms)?
-      file.wal_shm = true
+  // A statement inside an open snapshot or write cannot start over: it waits for
+  // its view, but not for RESERVED, whose holder may be waiting for this snapshot.
+  let fresh = self.has_no_view()
+  let step_ms = if fresh { 0 } else { self.busy_timeout_ms }
+  // SQLite 3.55.0 takes RESERVED only after SHARED and the hot-journal check,
+  // and rolls a hot journal back without it (pager.c, sqlite3PagerSharedLock).
+  // A process that sees RESERVED beside a journal reads the main file as is, so
+  // RESERVED must never cover a journal that still needs rollback.
+  let check_hot_journal = fn() -> Result[Bool, SqliteError] {
+    if fresh && sql_result(storage_result(storage.has_hot_journal()))? {
+      if self.readonly { return Err(readonly_rollback_error()) }
+      if file.main_lock is MainShared { file.unlock_main_view()? }
+      self.lock_file_view(file, true, step_ms)?
+      sql_result(storage_result(storage.recover()))?
+      sql_result(self.catalog.refresh_file_view(force_reload_schema=true))?
+      if !exclusive { file.downgrade_main_view_to_shared()? }
+      return Ok(true)
     }
-    self.lock_file_view(file, exclusive)?
-    if !file.wal_shm && self.catalog.journal_mode == "wal" {
-      lock_file(storage, WalShm, self.busy_timeout_ms)?
-      file.wal_shm = true
+    Ok(false)
+  }
+  let had_wal_shm = file.wal_shm
+  let take_reserved = fn() -> Result[Unit, SqliteError] {
+    if reserve && !file.reserved {
+      lock_file(storage, ReserveWriter, 0)?
+      file.reserved = true
     }
-    let check_hot_journal = fn() -> Result[Bool, SqliteError] {
-      if self.catalog.txn is None && !self.has_read_snapshot() && sql_result(storage_result(storage.has_hot_journal()))? {
-        if self.readonly { return Err(readonly_error()) }
-        if !exclusive {
-          file.unlock_main_view()?
-          self.reserve_writer(file)?
-          self.lock_file_view(file, true)?
-        }
-        sql_result(storage_result(storage.recover()))?
-        sql_result(self.catalog.refresh_file_view(force_reload_schema=true))?
-        return Ok(true)
-      }
-      Ok(false)
-    }
+    Ok(())
+  }
+  let attempt = fn() -> Result[Unit, SqliteError] {
+    // The WalShm guard holds EXCLUSIVE on the main file, so take it before SHARED.
     let was_wal = self.catalog.journal_mode == "wal"
+    if was_wal && !file.wal_shm {
+      lock_file(storage, WalShm, step_ms)?
+      file.wal_shm = true
+    }
+    // Going from SHARED to EXCLUSIVE drops SHARED, so under a snapshot RESERVED comes first.
+    self.lock_file_view(file, exclusive && !fresh && was_reserved, step_ms)?
     if !was_wal { let _ = check_hot_journal()? }
-    self.refresh_file(file, upgrading=reserve, recover_hot_journal=if was_wal { Some(check_hot_journal) } else { None })?
+    // As sqlite3WalBeginWriteTransaction: with a snapshot open, take the write lock, then compare.
+    if !fresh { take_reserved()? }
+    self.refresh_file(file, step_ms, upgrading=reserve, recover_hot_journal=if was_wal { Some(check_hot_journal) } else { None })?
+    take_reserved()
+  }
+  let release_attempt = fn() -> Result[Unit, SqliteError] {
+    if !had_wal_shm && file.wal_shm {
+      sql_result(storage_result(storage.unlock_wal_shm()))?
+      file.wal_shm = false
+    }
+    file.unlock_main_view()
+  }
+  let prev_budget = self.lock_budget_ms
+  let execute = fn() -> Result[T, SqliteError] {
+    let mut left_ms = if fresh { retry_locks(storage, self.busy_timeout_ms, attempt, release_attempt)? }
+    else { attempt()?; self.busy_timeout_ms }
+    // Only this last step waits while it holds locks, as pager_wait_on_lock does:
+    // RESERVED and PENDING keep new readers out until the present ones are done.
+    if exclusive { left_ms = self.lock_file_view_budget(file, true, left_ms)? }
+    self.lock_budget_ms = left_ms
     if use_writer { sql_result(self.catalog.open_file_writer())? }
     if exclusive && self.catalog.journal_mode == "wal" && !file.wal_reader {
       checkpoint_locked = sql_result(storage_result(storage.lock_wal_readers(true)))?
@@ -700,7 +797,7 @@ fn Db::with_file_view[T](
       if self.catalog.journal_mode == "wal" && !self.readonly { let _ = sql_result(storage_result(storage.open_wal_readers()))? }
       file.version = sql_result(storage_result(storage.version()))?
       if result is Ok(_) && self.locking_mode == "exclusive" {
-        self.lock_file_view(file, true)?
+        self.lock_budget_ms = self.lock_file_view_budget(file, true, self.lock_budget_ms)?
         file.exclusive_lock = true
       }
     }
@@ -710,16 +807,23 @@ fn Db::with_file_view[T](
     result
   }
   let result = execute()
+  self.lock_budget_ms = prev_budget
   self.catalog.wal_checkpoint_allowed = false
   let checkpoint_release = if checkpoint_locked { sql_result(storage_result(storage.unlock_wal_readers())) } else { Ok(()) }
-  let unlock = self.release_read_locks(file)
+  // While a cursor needs SHARED back after EXCLUSIVE, RESERVED keeps other
+  // writers out of the gap. A failed commit may leave its journal hot instead,
+  // so there RESERVED goes first and both locks end in one unlock.
+  let failed = self.catalog.failed
+  let unlock = if failed { Ok(()) } else { self.release_read_locks(file) }
+  let failed_after = failed || self.catalog.failed
   let keeps_reservation = file.exclusive_lock || self.catalog.txn is Some(_) ||
-  (self.catalog.in_transaction() && (was_reserved || (reserve && result is Ok(_))))
+  (!failed_after && self.catalog.in_transaction() && (was_reserved || (reserve && result is Ok(_))))
   let release = if file.reserved && !keeps_reservation {
     let released = sql_result(storage_result(storage.release_reservation()))
     if released is Ok(_) { file.reserved = false }
     released
   } else { Ok(()) }
+  let unlock = if failed { self.release_read_locks(file) } else { unlock }
   let keeps_wal_shm = file.wal_reader || file.reserved || file.exclusive_tx || file.exclusive_lock || self.catalog.txn is Some(_)
   let wal_shm_release = if file.wal_shm && !keeps_wal_shm {
     let released = sql_result(storage_result(storage.unlock_wal_shm()))
@@ -1364,7 +1468,7 @@ fn Db::run_statement(
   // long exclusive lock. WAL uses only the normal writer reservation.
   self.with_file_view(file, use_writer || starts_write, exclusive, use_writer, fn() {
     let keep_exclusive = exclusive_start && self.catalog.journal_mode != "wal"
-    if keep_exclusive { self.lock_file_view(file, true)? }
+    if keep_exclusive { self.lock_budget_ms = self.lock_file_view_budget(file, true, self.lock_budget_ms)? }
     let result = self.run_unlocked(stmt, params, activity, step_counter, select_cache, dml_cache)
     if result is Ok(_) && keep_exclusive { file.exclusive_tx = true }
     result
@@ -1561,9 +1665,12 @@ fn Db::run_unlocked(self : Db, stmt : sqlite_sql::Stmt, params : sqlite_sql::Que
       // An empty RETURNING may still have opened a write transaction. In
       // rollback mode, its publication needs the same lock as other commits.
       if self.file is Some(file) && !catalog.wal_checkpoint_allowed {
-        if self.lock_file_view(file, true) is Err(error) {
-          let _ = catalog.finish_txn(false)
-          return Err(error)
+        match self.lock_file_view_budget(file, true, self.lock_budget_ms) {
+          Ok(left_ms) => { self.lock_budget_ms = left_ms }
+          Err(error) => {
+            let _ = catalog.finish_txn(false)
+            return Err(error)
+          }
         }
       }
       // The executor restores statement pages for ABORT. For OR FAIL,

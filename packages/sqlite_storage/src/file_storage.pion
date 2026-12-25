@@ -308,12 +308,13 @@ fn os_acquire_reserved(world : World, fd : fs::File, inode : InodeLock) -> Resul
 
 fn os_acquire_exclusive(world : World, fd : fs::File, inode : InodeLock, retain_pending_on_busy : Bool) -> Result[Bool, StorageError] {
   if inode.process_lock_fd is Some(_) { return Ok(true) }
-  if inode.os_level == 4 && inode.os_has_pending && inode.os_shared_mode == 2 {
-    return Ok(true)
-  }
+  if inode.os_level == 4 && inode.os_shared_mode == 2 { return Ok(true) }
   let lfd = lock_fd_for(inode, fd)
   let had_pending = inode.os_has_pending
-  if !had_pending {
+  // As in unixLock, a main lock passes through PENDING only from RESERVED. A
+  // hot-journal rollback has no RESERVED, and retaining PENDING while it waits
+  // would keep a live writer from committing.
+  if !had_pending && (inode.os_has_reserved || !retain_pending_on_busy) {
     if !file_io(fs::try_lock_range(world, lfd, PENDING_BYTE, 1L))? {
       return Ok(false)
     }
@@ -379,11 +380,12 @@ fn os_downgrade(world : World, fd : fs::File, inode : InodeLock, target : Int) -
       if inode.os_shared_mode != 0 {
         file_io(fs::unlock_range(world, lfd, SHARED_FIRST, SHARED_SIZE))?
       }
-      if inode.os_has_pending {
-        file_io(fs::unlock_range(world, lfd, PENDING_BYTE, 1L))?
-      }
+      // PENDING last, as winUnlock does: RESERVED alone would hide a hot journal.
       if inode.os_has_reserved {
         file_io(fs::unlock_range(world, lfd, RESERVED_BYTE, 1L))?
+      }
+      if inode.os_has_pending {
+        file_io(fs::unlock_range(world, lfd, PENDING_BYTE, 1L))?
       }
     }
     inode.os_shared_mode = 0
@@ -401,9 +403,54 @@ fn os_downgrade(world : World, fd : fs::File, inode : InodeLock, target : Int) -
   if target <= 3 && inode.os_shared_mode == 2 {
     if fs::is_windows() {
       file_io(fs::unlock_range(world, lfd, SHARED_FIRST, SHARED_SIZE))?
+      inode.os_shared_mode = 0
     }
-    let _ = file_io(fs::try_lock_range_shared(world, lfd, SHARED_FIRST, SHARED_SIZE))?
-    inode.os_shared_mode = 1
+    match file_io(fs::try_lock_range_shared(world, lfd, SHARED_FIRST, SHARED_SIZE)) {
+      Ok(true) => { inode.os_shared_mode = 1 }
+      Ok(false) => {
+        if !fs::is_windows() {
+          let _ = fs::unlock_range(world, lfd, PENDING_BYTE, 2L + SHARED_SIZE)
+        } else {
+          if inode.os_has_reserved {
+            let _ = fs::unlock_range(world, lfd, RESERVED_BYTE, 1L)
+          }
+          if inode.os_has_pending {
+            let _ = fs::unlock_range(world, lfd, PENDING_BYTE, 1L)
+          }
+        }
+        inode.os_shared_mode = 0
+        inode.os_has_pending = false
+        inode.os_has_reserved = false
+        inode.os_level = 0
+        inode.os_lock_fd = None
+        release_open_lock_if_idle(world, inode, lfd)
+        release_wal_guard_fd(world, inode)
+        if !inode.os_open_lock || inode.n_open <= 0 {
+          drain_idle_fds(world, inode)
+        }
+        return Err(Io("SQLite storage is busy"))
+      }
+      Err(error) => {
+        if inode.os_shared_mode == 0 {
+          if inode.os_has_reserved {
+            let _ = fs::unlock_range(world, lfd, RESERVED_BYTE, 1L)
+          }
+          if inode.os_has_pending {
+            let _ = fs::unlock_range(world, lfd, PENDING_BYTE, 1L)
+          }
+          inode.os_has_pending = false
+          inode.os_has_reserved = false
+          inode.os_level = 0
+          inode.os_lock_fd = None
+          release_open_lock_if_idle(world, inode, lfd)
+          release_wal_guard_fd(world, inode)
+          if !inode.os_open_lock || inode.n_open <= 0 {
+            drain_idle_fds(world, inode)
+          }
+        }
+        return Err(error)
+      }
+    }
   }
   if target <= 2 && inode.os_has_pending {
     file_io(fs::unlock_range(world, lfd, PENDING_BYTE, 1L))?
@@ -559,12 +606,7 @@ pub fn FileStorage::open_writable(world : World, path : String) -> Result[FileSt
 pub fn FileStorage::open_writable_raw(world : World, path : String) -> Result[FileStorage, StorageError] {
   let (canonical, main) = open_pooled_main_file(world, path, true, true)?
   let storage = finish_file_open(world, canonical, main, true)?
-  match storage.try_reserve() {
-    Ok(true) => ()
-    Ok(false) => { let _ = storage.close(); return Err(Io("SQLite storage is busy")) }
-    Err(error) => { let _ = storage.close(); return Err(error) }
-  }
-  match storage.try_lock_main(true) {
+  match storage.try_lock_writable() {
     Ok(true) => ()
     Ok(false) => { let _ = storage.close(); return Err(Io("SQLite storage is busy")) }
     Err(error) => { let _ = storage.close(); return Err(error) }
@@ -581,6 +623,14 @@ pub fn FileStorage::open_writable_raw(world : World, path : String) -> Result[Fi
     Err(error) => { let _ = storage.close(); return Err(error) }
   }
   Ok(storage)
+}
+
+/// Check for a hot journal under SHARED before taking RESERVED. RESERVED tells
+/// other processes that the main file needs no rollback.
+fn FileStorage::try_lock_writable(self : FileStorage) -> Result[Bool, StorageError] {
+  if !self.try_lock_main(false)? { return Ok(false) }
+  if !self.has_hot_journal()? && !self.try_reserve()? { return Ok(false) }
+  Ok(self.try_lock_main(true)? && self.try_reserve()?)
 }
 
 /// Open a connection whose writer reservation and main-file locks are scoped
@@ -1031,6 +1081,7 @@ pub fn FileStorage::try_lock_main(self : FileStorage, exclusive : Bool) -> Resul
     let self_has_shared = !(self.main_lock_level is LockNone)
     let other_shared = inode.n_shared - (if self_has_shared { 1 } else { 0 })
     if other_shared > 0 {
+      if !self.has_reservation { return }
       // Acquire and retain PENDING when another in-process reader holds SHARED
       // so new external/in-process readers cannot starve this writer.
       if !inode.os_has_pending && inode.process_lock_fd is None {
@@ -1102,12 +1153,96 @@ pub fn FileStorage::unlock_main(self : FileStorage) -> Result[Unit, StorageError
   result
 }
 
+pub fn FileStorage::downgrade_main_to_shared(self : FileStorage) -> Result[Unit, StorageError] {
+  if self.main_view_level != 2 { return Ok(()) }
+  let _ = close_journal_writer(self)
+  let mut result : Result[Unit, StorageError] = Ok(())
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    let inode = get_or_create_inode(reg, self.inode_key)
+    let id = self.handle_id
+    self.main_view_level = 1
+    if inode.exclusive_owner == id { inode.exclusive_owner = 0L }
+    if inode.pending_owner == id { inode.pending_owner = 0L }
+    let next_level = if self.has_reservation { LockReserved } else { LockShared }
+    self.main_lock_level = next_level
+    let target = desired_os_level(inode)
+    result = os_downgrade(self.world, self.main.file, inode, target)
+    if result is Err(_) {
+      self.main_view_level = 0
+      let fallback = if self.has_reservation { LockReserved } else { LockNone }
+      if fallback is LockNone && inode.n_shared > 0 { inode.n_shared = inode.n_shared - 1 }
+      self.main_lock_level = fallback
+    }
+  })
+  if result is Err(_) {
+    self.main_prefix = None
+    self.wal_header = None
+  }
+  result
+}
+
 pub fn FileStorage::wait_for_lock(self : FileStorage, delay_ms : Int) -> Unit {
   sleep_ms(self.world, delay_ms)
 }
 
+fn FileStorage::is_reserved_locked(self : FileStorage) -> Result[Bool, StorageError] {
+  let mut locked = false
+  let mut result : Result[Unit, StorageError] = Ok(())
+  LOCK_REGISTRY.with_lock(fn(reg) {
+    let inode = get_or_create_inode(reg, self.inode_key)
+    if inode.reserved_owner != 0L || inode.os_has_reserved {
+      locked = true
+      return ()
+    }
+    if inode.process_lock_fd is Some(_) { return () }
+    let lfd = lock_fd_for(inode, self.main.file)
+    match fs::lock_owner_range(self.world, lfd, RESERVED_BYTE, 1L, false) {
+      Ok(Unlocked) => ()
+      Ok(_) => { locked = true }
+      Err(error) => {
+        if ioerr::is_unsupported(error) {
+          match file_io(fs::try_lock_range_shared(self.world, lfd, RESERVED_BYTE, 1L)) {
+            Ok(true) => {
+              let _ = fs::unlock_range(self.world, lfd, RESERVED_BYTE, 1L)
+            }
+            Ok(false) => { locked = true }
+            Err(fallback_err) => { result = Err(fallback_err) }
+          }
+        } else {
+          result = file_io(Err(error))
+        }
+      }
+    }
+  })
+  result?
+  Ok(locked)
+}
+
+// The caller holds at least SHARED, so a writer may delete or truncate the
+// journal meanwhile. As in hasHotJournal (pager.c), check RESERVED first so a
+// live writer's journal is never treated as hot; a journal removed before open
+// is cold, one that cannot be opened for another reason counts as hot for
+// recovery to re-check under EXCLUSIVE, and one that reads short is cold.
 pub fn FileStorage::has_hot_journal(self : FileStorage) -> Result[Bool, StorageError] {
-  Ok(journal_header(self as dyn WritableStorage)? is Some(_))
+  if self.journal_writer is Some(_) { return Ok(journal_header(self as dyn WritableStorage)? is Some(_)) }
+  if self.journal_len()? < journal_header_size.to_int64() { return Ok(false) }
+  if self.is_reserved_locked()? { return Ok(false) }
+  match fs::open_read_nofollow(self.world, self.journal_path) {
+    Ok(opened) => match checked_file(self.world, opened, self.journal_path) {
+      Ok(journal) => match close_after(self.world, journal.file, read_file_at(self, journal, 0L, journal_header_size)) {
+        Ok(header) => Ok(is_published_header(header, journal.size))
+        Err(Corrupt) => Ok(false)
+        Err(error) => Err(error)
+      }
+      Err(_) => Ok(true)
+    }
+    Err(error) => if ioerr::is_not_found(error) { Ok(false) } else { Ok(true) }
+  }
+}
+
+fn open_journal(self : FileStorage) -> Result[ReadFile, StorageError] {
+  let opened = file_io(fs::open_read_nofollow(self.world, self.journal_path))?
+  file_io(checked_file(self.world, opened, self.journal_path))
 }
 
 pub val struct ShmHeader {
@@ -1597,8 +1732,9 @@ pub fn FileStorage::close(self : FileStorage) -> Result[Unit, StorageError] {
   self.wal_writer = None
   let wal_readers_unlock = self.unlock_wal_readers()
   let wal_shm_unlock = self.unlock_wal_shm()
-  let main_unlock = self.unlock_main()
+  // RESERVED never outlives EXCLUSIVE: a failed commit may leave its journal hot.
   let res_unlock = self.release_reservation()
+  let main_unlock = self.unlock_main()
   let main = safe_close_main_fd(self.world, self.inode_key, self.main.file, self.writable, true)
   let wal = match self.wal {
     Some(file) => fs::close(self.world, file.file)
@@ -1800,8 +1936,7 @@ impl WritableStorage for FileStorage {
       let meta = file_io(fs::file_metadata(self.world, file))?
       return read_file_at(self, ReadFile::{ file, size: meta.size, dev: meta.dev, ino: meta.ino }, offset, length)
     }
-    let opened = file_io(fs::open_read_nofollow(self.world, self.journal_path))?
-    let journal = file_io(checked_file(self.world, opened, self.journal_path))?
+    let journal = open_journal(self)?
     close_after(self.world, journal.file, read_file_at(self, journal, offset, length))
   }
 
