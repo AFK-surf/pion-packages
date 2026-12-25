@@ -43,6 +43,25 @@ pub fn SeepEngine::set_connection_limits(self : SeepEngine, limits : ConnectionL
   Ok(())
 }
 
+pub let default_send_high_water : Int = 4 * 1048576
+
+///| Configure per-stream send backpressure high-water mark (bytes in flight before pausing chunk replies).
+pub fn SeepEngine::set_send_high_water(self : SeepEngine, bytes : Int) -> Result[Unit, SeepError] {
+  if bytes <= 0 || bytes > 64 * 1048576 {
+    return Err(SeepError::State)
+  }
+  self.send_high_water = bytes
+  Ok(())
+}
+
+///| Current unacknowledged bytes emitted via `SeepEffect::Write` on `stream`.
+pub fn SeepEngine::pending_write_bytes(self : SeepEngine, stream : Int) -> Int {
+  match self.connections.get(stream) {
+    Some(conn) => conn.pending_write_bytes
+    None => 0
+  }
+}
+
 let seed_quiet_ms : Int64 = 1000L
 let candidate_timeout_ms : Int64 = 3000L
 let request_timeout_ms : Int64 = 10000L
@@ -75,6 +94,7 @@ pub struct StreamOpen {
 pub enum SeepEvent {
   OpenStream(StreamOpen)
   BytesReceived(Int, Bytes)
+  BytesWritten(Int, Int)
   StreamClosed(Int)
   RegisterBlob(dstate_sync::PackedBlobManifest, Bytes, Bool)
   WantBlob(dstate_sync::BlobRef)
@@ -128,12 +148,23 @@ struct PeerConnection {
   mut served_roster_ops : Int
   mut served_roster_bytes : Int
   mut offer : Option[StateOffer]
-  mut manifest_pull : Option[ManifestPull]
+  mut peer_offer_head : Option[StateOfferHead]
+  mut peer_offer_lease : Option[Int]
+  mut incoming_ctx_ranges : Array[(Bytes, Int64, Int64)]
+  mut outgoing_ctx_ranges : Option[Array[DotRange]]
+  mut manifest_pulls : Array[ManifestPull]
   mut manifest_keys : Array[String]
   mut manifest_cursor : Int
   mut refresh_manifests : Bool
   remote_blobs : Map[String, Bitfield]
   mut read_backpressure : Bool
+  mut pending_write_bytes : Int
+  mut tx_queued : Int64
+  mut tx_written : Int64
+  mut request_tx_target : Int64
+  mut request_tx_progress : Int
+  mut deferred_chunk_wants : Array[(Int, ChunkRequest)]
+  mut pending_data_sends : Array[(Int, ChunkRequest, Bytes)]
   mut seed_until : Option[Int64]
   ///| Encoding of the last sent offer with an empty receipt list. Cleared when
   ///| blob availability changes, which offers do not carry inline.
@@ -186,7 +217,7 @@ struct ServeRead {
 enum StagedWork {
   Local(dstate_sync::DeltaBatch)
   Blind(dstate_sync::DeltaBatch)
-  Range(Int, dstate_sync::RangeDelta)
+  Range(Int, dstate_sync::RangeDelta, dstate_sync::DotContext)
   Delta(Int, dstate_sync::DeltaBatch, Bool)
   RosterUpdate(Int, Bytes, Array[Bytes], Array[Bytes])
 }
@@ -226,6 +257,8 @@ pub struct SeepEngine {
   priv mut unoffered_chunks : Int
   ///| Encoded offer size limit, lowered only by tests.
   priv mut offer_limit : Int
+  ///| Max live dots in a BucketLiveDots reply before overflow fallback, lowered only by tests.
+  priv mut bucket_dots_limit : Int
   priv mut advertise_committed_pages : Bool
   priv mut last_append_at : Option[Int64]
   priv mut burst_appends : Int64
@@ -238,10 +271,12 @@ pub struct SeepEngine {
   priv loading_blobs : Map[String, Bool]
   priv unavailable_blobs : Map[String, Bool]
   priv leases : Map[Int, WantLease]
+  priv lease_offer_ctx : Map[Int, dstate_sync::DotContext]
   priv reads : Map[Int, ServeRead]
   priv pending_chunks : Map[Int, PendingChunk]
   priv mut limits : SwarmLimits
   priv mut conn_limits : ConnectionLimits
+  priv mut send_high_water : Int
   priv mut queued : Array[StagedWork]
   priv mut state_fence : Option[DurabilityFence]
   priv mut next_id : Int
@@ -370,9 +405,10 @@ fn new_engine(
     domain, identity, roster, keys, epoch_id: epoch, keys_ready: ready, store: owned_store, live_digest_cache: None, summary_cache: None,
     state_revision: 0,
     offer_deadline: None, chunk_offer_due: None, unoffered_chunks: 0, offer_limit: wire_message_limit,
+    bucket_dots_limit: bucket_live_dots_max_count,
     advertise_committed_pages: false, last_append_at: None, burst_appends: 0L, next_append_offer: 0L,
-    connections: Map::new(), winners: Map::new(), blobs: Map::new(), wanted_blobs: Map::new(), forgotten_blobs: Map::new(), loading_blobs: Map::new(), unavailable_blobs: Map::new(), leases: Map::new(),
-    reads: Map::new(), pending_chunks: Map::new(), limits: SwarmLimits::default(), conn_limits: ConnectionLimits::default(), queued: [], state_fence: None, next_id: 1, time: 0L,
+    connections: Map::new(), winners: Map::new(), blobs: Map::new(), wanted_blobs: Map::new(), forgotten_blobs: Map::new(), loading_blobs: Map::new(), unavailable_blobs: Map::new(), leases: Map::new(), lease_offer_ctx: Map::new(),
+    reads: Map::new(), pending_chunks: Map::new(), limits: SwarmLimits::default(), conn_limits: ConnectionLimits::default(), send_high_water: default_send_high_water, queued: [], state_fence: None, next_id: 1, time: 0L,
   }
 }
 
@@ -544,7 +580,7 @@ fn SeepEngine::is_pending_stream(self : SeepEngine, conn : PeerConnection) -> Bo
 }
 
 fn SeepEngine::has_inflight_request(self : SeepEngine, conn : PeerConnection) -> Bool {
-  if conn.roster_pull.is_some() || conn.manifest_pull.is_some() { return true }
+  if conn.roster_pull.is_some() || conn.manifest_pulls.length() > 0 || conn.peer_offer_head.is_some() { return true }
   for id in self.leases.keys() {
     if self.leases.get(id) is Some(lease) && lease.conn == conn.id && !lease.staged { return true }
   }
@@ -590,8 +626,11 @@ fn SeepEngine::open_stream(
     expected, decoder: FrameDecoder::new(),
     fingerprint: Some(fp), bound: false, roster_pull: None, last_pulled: None,
     control, peer_roster_tip: None, served_roster_ops: 0, served_roster_bytes: 0,
-    offer: None, manifest_pull: None, manifest_keys: [], manifest_cursor: 0, refresh_manifests: true,
-    remote_blobs: Map::new(), read_backpressure: false, seed_until: None, last_sent_offer: None, pending_receipts: [], first_lease: self.next_id,
+    offer: None, peer_offer_head: None, peer_offer_lease: None, incoming_ctx_ranges: [], outgoing_ctx_ranges: None,
+    manifest_pulls: [], manifest_keys: [], manifest_cursor: 0, refresh_manifests: true,
+    remote_blobs: Map::new(), read_backpressure: false, pending_write_bytes: 0,
+    tx_queued: 0L, tx_written: 0L, request_tx_target: 0L, request_tx_progress: 0,
+    deferred_chunk_wants: [], pending_data_sends: [], seed_until: None, last_sent_offer: None, pending_receipts: [], first_lease: self.next_id,
     attempted_delta: None, outgoing_delta: None, last_followup: None,
     opened: self.time, request_wait_since: None,
   }
@@ -684,10 +723,15 @@ fn SeepEngine::send(self : SeepEngine, conn : PeerConnection, message : WireMess
   let roster_frame = message is Want(_, RosterV2(_, _, _)) || message is Data(_, RosterPageData(_))
   if conn.fingerprint.is_none() || !conn.bound && !roster_frame && !(message is OfferProof(_, _, _)) { return Err(SeepError::Authentication) }
   for frame in message.frames()? {
+    let len = frame.length()
+    conn.pending_write_bytes = conn.pending_write_bytes + len
+    conn.tx_queued = conn.tx_queued + len.to_int64()
     effects.push(SeepEffect::Write(conn.id, frame))
   }
   if message is WireMessage::Want(_, _) && conn.request_wait_since.is_none() {
     conn.request_wait_since = Some(self.time)
+    conn.request_tx_target = conn.tx_queued
+    conn.request_tx_progress = 0
   }
   Ok(())
 }
@@ -775,9 +819,15 @@ fn SeepEngine::sync_request_timers(self : SeepEngine) -> Unit {
   for id in self.connections.keys() {
     if self.connections.get(id) is Some(conn) {
       if self.has_inflight_request(conn) {
-        if conn.request_wait_since.is_none() { conn.request_wait_since = Some(self.time) }
+        if conn.request_wait_since.is_none() {
+          conn.request_wait_since = Some(self.time)
+          conn.request_tx_target = conn.tx_queued
+          conn.request_tx_progress = 0
+        }
       } else {
         conn.request_wait_since = None
+        conn.request_tx_target = 0L
+        conn.request_tx_progress = 0
       }
     }
   }
@@ -834,6 +884,22 @@ fn SeepEngine::handle(self : SeepEngine, event : SeepEvent, effects : Array[Seep
         }
       }
     }
+    BytesWritten(id, n) => {
+      if n < 0 { return Err(SeepError::InvalidFrame) }
+      if self.connections.get(id) is Some(conn) {
+        let prev_written = conn.tx_written
+        conn.tx_written = conn.tx_written + n.to_int64()
+        conn.pending_write_bytes = if n >= conn.pending_write_bytes { 0 } else { conn.pending_write_bytes - n }
+        if n > 0 && conn.request_wait_since.is_some() && prev_written < conn.request_tx_target {
+          conn.request_tx_progress = conn.request_tx_progress + n
+          if conn.tx_written >= conn.request_tx_target || conn.request_tx_progress >= 4096 {
+            conn.request_wait_since = Some(self.time)
+            conn.request_tx_progress = 0
+          }
+        }
+        self.flush_backpressured_data(conn, effects)?
+      }
+    }
     StreamClosed(id) => self.drop_stream(id, effects)
     RegisterBlob(manifest, bits, _originated) => {
       self.register_blob(manifest, bits)?
@@ -851,6 +917,7 @@ fn SeepEngine::handle(self : SeepEngine, event : SeepEvent, effects : Array[Seep
       if self.loading_blobs.get(key).is_some() {
         self.loading_blobs.remove(key)
         self.unavailable_blobs.set(key, true)
+        self.refresh_manifest_targets()
       }
     }
     LocalDelta(batch) => {
@@ -916,7 +983,8 @@ pub fn SeepEngine::has_pending_work(self : SeepEngine) -> Bool {
   for id in self.connections.keys() {
     if self.connections.get(id) is Some(conn) {
       let waiting_for_offer = if conn.control { conn.peer_roster_tip.is_none() } else { conn.offer.is_none() }
-      if waiting_for_offer || conn.roster_pull.is_some() || conn.outgoing_delta.is_some() || conn.manifest_pull.is_some() ||
+      if waiting_for_offer || conn.peer_offer_head.is_some() || conn.roster_pull.is_some() || conn.outgoing_delta.is_some() || conn.manifest_pulls.length() > 0 ||
+      conn.deferred_chunk_wants.length() > 0 || conn.pending_data_sends.length() > 0 ||
       conn.pending_receipts.length() > 0 || self.conn_needs_our_chunks(conn) {
         return true
       }
@@ -946,13 +1014,13 @@ pub fn SeepEngine::is_control_synchronized(self : SeepEngine, stream : Int) -> B
 pub fn SeepEngine::is_stream_quiescent(self : SeepEngine, stream : Int) -> Bool {
   guard self.state_fence.is_none() && self.pending_chunks.length() == 0 &&
   self.queued.length() == 0 && self.connections.get(stream) is Some(conn) &&
-  conn.roster_pull.is_none() && conn.outgoing_delta.is_none() && conn.manifest_pull.is_none() && conn.pending_receipts.length() == 0 &&
+  conn.peer_offer_head.is_none() && conn.roster_pull.is_none() && conn.outgoing_delta.is_none() && conn.manifest_pulls.length() == 0 &&
+  conn.deferred_chunk_wants.length() == 0 && conn.pending_data_sends.length() == 0 && conn.pending_receipts.length() == 0 &&
   (conn.control || self.offer_deadline.is_none() && self.chunk_offer_due.is_none()) &&
   (self.is_synchronized(stream) || self.is_control_synchronized(stream)) && !self.conn_needs_our_chunks(conn) else {
     return false
   }
-  if conn.manifest_cursor < conn.manifest_keys.length() &&
-  self.loading_blobs.get(conn.manifest_keys[conn.manifest_cursor]).is_some() { return false }
+  if !conn.control && self.loading_blobs.length() > 0 { return false }
   for token in self.leases.keys() {
     if self.leases.get(token) is Some(lease) && lease.conn == stream { return false }
   }

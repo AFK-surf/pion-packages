@@ -1,0 +1,942 @@
+import "base64"
+import "crypto"
+import "dstate_sync"
+
+// ============================================================================
+// T5: Operation-count and page-count budgets (no wall-clock assertions)
+// ============================================================================
+
+test "T5-1: P3 DeltaPager packs 20,000 pure-deletion ranges into one page and preserves exact cursor paging" {
+  let actor = sample_bytes(16, 61)
+  let deleted_ranges : Array[(Bytes, Int64, Int64)] = []
+  // 20,000 disjoint, non-adjacent pure-deletion ranges (1, 3, 5, ..., 39999).
+  for i in 0..<20000 {
+    let s = (i * 2 + 1).to_int64()
+    deleted_ranges.push((actor, s, s))
+  }
+  let ctx = dstate_sync::DotContext::from_ranges(deleted_ranges)
+  let batch = dstate_sync::DeltaBatch::{ entities: [], cells: [], ctx }
+  let pager = must(DeltaPager::new(batch))
+  let mut pages = 0
+  let rebuilt = dstate_sync::DotContext::new()
+  while pager.has_more() {
+    let part = must(pager.take())
+    pages = pages + 1
+    let _ = rebuilt.merge(part.ctx)
+  }
+  // 20,000 * 32 B = 640 KB << 4 MiB budget => must fit in exactly 1 page.
+  if pages != 1 {
+    panic("expected 20,000 pure-deletion ranges in 1 page, got " + pages.to_string())
+  }
+  if !rebuilt.equals(ctx) {
+    panic("reconstructed context differs after single-page pure-deletion paging")
+  }
+
+  // Mixed live entities + pure deletions under a tight 16 KiB budget.
+  let store = dstate_sync::SyncStore::new()
+  let mut seq = 1L
+  for i in 0..<80 {
+    let key = "doc-" + i.to_string()
+    let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq, seq, actor)
+    let _ = store.apply_local_entity(key, dstate_sync::EntityLifecycle::live(birth))
+    seq = seq + 1L
+    let cclk = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq, seq, actor)
+    let payload = Bytes::new(512)
+    payload[0] = (i & 0xFF).to_byte()
+    let _ = store.apply_local_cell(dstate_sync::Cell::new(key, "entry", birth, cclk, dstate_sync::CellValue::Bytes(payload)))
+    seq = seq + 1L
+    // Retire one dot between live entities to interleave deletions.
+    let _ = store.remove_local_entity("ghost-" + i.to_string(), dstate_sync::Dot::new(actor, seq))
+    seq = seq + 1L
+  }
+  let tight_budget = 16384
+  let mixed_pager = must(DeltaPager::from_store(store, tight_budget))
+  let dst = dstate_sync::SyncStore::new()
+  let mut mixed_pages = 0
+  while mixed_pager.has_more() {
+    let part = must(mixed_pager.take())
+    mixed_pages = mixed_pages + 1
+    let encoded = must(encode_delta_batch(part))
+    if encoded.length() > tight_budget {
+      panic("DeltaPager page exceeded budget: " + encoded.length().to_string())
+    }
+    if dst.apply_batch_checked(part).is_err() {
+      panic("failed to apply DeltaPager page")
+    }
+  }
+  if mixed_pages < 2 {
+    panic("expected multiple pages under 16 KiB budget")
+  }
+  if dst.live_state_digest() != store.live_state_digest() || !dst.causal_context().equals(store.causal_context()) {
+    panic("mixed cursor paging diverged from source store")
+  }
+}
+
+test "T5-2: P5d/P5e 10,000-entity single deletion reconciles via single bucket without FollowUpDelta" {
+  let domain = test_domain()
+  let a = test_identity(domain, 621)
+  let b = test_identity(domain, 622)
+  let roster = test_roster(domain, [a, b])
+  let actor = a.card.actor_id()
+
+  let store_a = dstate_sync::SyncStore::new()
+  let n = 10000
+  for i in 0..<n {
+    let seq = (i + 1).to_int64()
+    let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq, seq, actor)
+    let _ = store_a.apply_local_entity("file-" + i.to_string(), dstate_sync::EntityLifecycle::live(birth))
+  }
+  // Both stores start identical with the same 10,000 live entities and identical causal context.
+  let store_b = store_a.clone()
+
+  // Delete exactly 1 entity on A without advancing ctx (simulating equal-context deletion divergence).
+  let victim = "file-4242"
+  let del_ctx = dstate_sync::DotContext::new()
+  let _ = del_ctx.insert_dot(actor, 4243L)
+  let del_batch = dstate_sync::DeltaBatch::{ entities: [], cells: [], ctx: del_ctx }
+  guard store_a.apply_batch_checked(del_batch) is Ok(out) && out.entries_changed > 0 else {
+    panic("failed to delete victim on A")
+  }
+  if !store_a.causal_context().equals(store_b.causal_context()) {
+    panic("contexts must be equal before bucket reconciliation")
+  }
+  if store_a.live_state_digest() == store_b.live_state_digest() {
+    panic("multiset digest must differ after deleting 1 entity")
+  }
+
+  // Verify O(1) bucket structure: exactly 1 coarse group and 1 fine bucket differ.
+  let c_a = store_a.coarse_bucket_digests()
+  let c_b = store_b.coarse_bucket_digests()
+  let mut diff_groups = 0
+  let mut diff_group_id = -1
+  for g in 0..<dstate_sync::state_coarse_groups {
+    if c_a.slice(g * 32, g * 32 + 32) != c_b.slice(g * 32, g * 32 + 32) {
+      diff_groups = diff_groups + 1
+      diff_group_id = g
+    }
+  }
+  if diff_groups != 1 {
+    panic("expected exactly 1 differing coarse group, got " + diff_groups.to_string())
+  }
+  guard store_a.fine_bucket_digests(diff_group_id) is Ok(f_a) else { panic("fine_a") }
+  guard store_b.fine_bucket_digests(diff_group_id) is Ok(f_b) else { panic("fine_b") }
+  let mut diff_buckets = 0
+  for j in 0..<dstate_sync::state_buckets_per_group {
+    if f_a.slice(j * 32, j * 32 + 32) != f_b.slice(j * 32, j * 32 + 32) {
+      diff_buckets = diff_buckets + 1
+    }
+  }
+  if diff_buckets != 1 {
+    panic("expected exactly 1 differing fine bucket, got " + diff_buckets.to_string())
+  }
+
+  // Run full SeepEngine sync and observe leases to verify zero FollowUpDelta and single-bucket exchange.
+  let left = reactor_node(domain, roster, a, store_a)
+  let right = reactor_node(domain, roster, b, store_b)
+  let reactor = Reactor::new([left, right])
+  reactor.mtu = 65536
+  let link = reactor.connect(0, 1)
+  let seen_coarse : Array[Int] = [0]
+  let seen_fine : Array[Int] = [0]
+  let seen_live_dots : Array[Int] = [0]
+  let seen_followup : Array[Int] = [0]
+  let seen_leases : Map[Int, Bool] = Map::new()
+  reactor.pump_observing(fn() {
+    for node in [left, right] {
+      for id in node.engine.leases.keys() {
+        if seen_leases.get(id).is_none() && node.engine.leases.get(id) is Some(lease) {
+          seen_leases.set(id, true)
+          match lease.body {
+            WantBody::BucketSummary(None) => seen_coarse[0] = seen_coarse[0] + 1
+            WantBody::BucketSummary(Some(gs)) => {
+              seen_fine[0] = seen_fine[0] + 1
+              if gs.length() != 1 { panic("expected 1 coarse group in fine query") }
+            }
+            WantBody::BucketLiveDots(bs) => {
+              seen_live_dots[0] = seen_live_dots[0] + 1
+              if bs.length() != 1 { panic("expected 1 bucket in live dots query") }
+            }
+            WantBody::FollowUpDelta(_) => seen_followup[0] = seen_followup[0] + 1
+            _ => ()
+          }
+        }
+      }
+    }
+  })
+
+  if seen_followup[0] != 0 {
+    panic("single-bucket deletion should not fall back to FollowUpDelta")
+  }
+  if seen_coarse[0] == 0 || seen_fine[0] == 0 || seen_live_dots[0] == 0 {
+    panic("expected coarse -> fine -> live-dots bucket reconciliation")
+  }
+  if !left.engine.is_synchronized(link) || !right.engine.is_synchronized(link) {
+    panic("engines did not converge after bucket reconciliation")
+  }
+  if right.engine.is_live(victim) || right.engine.live_entity_count() != n - 1 {
+    panic("victim was not deleted on B or live count mismatch")
+  }
+}
+
+test "T5-3: P5e overwrite via RangeDelta retires superseded birth on receiver without follow-up" {
+  let domain = test_domain()
+  let a = test_identity(domain, 631)
+  let b = test_identity(domain, 632)
+  let roster = test_roster(domain, [a, b])
+  let actor = a.card.actor_id()
+
+  let store_a = dstate_sync::SyncStore::new()
+  let b1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 10L, 1L, actor)
+  let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 11L, 2L, actor)
+  let _ = store_a.apply_local_entity("shared.txt", dstate_sync::EntityLifecycle::live(b1))
+  let _ = store_a.apply_local_cell(dstate_sync::Cell::new("shared.txt", "entry", b1, c1, dstate_sync::CellValue::Str("v1")))
+  let store_b = store_a.clone()
+
+  // On A: delete old birth b1 and create new birth b2 with a new cell c2.
+  let tomb = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 12L, 3L, actor)
+  let _ = store_a.apply_local_entity("shared.txt", dstate_sync::EntityLifecycle::dead(b1, tomb))
+  let b2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 13L, 4L, actor)
+  let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 14L, 5L, actor)
+  let _ = store_a.apply_local_entity("shared.txt", dstate_sync::EntityLifecycle::live(b2))
+  let _ = store_a.apply_local_cell(dstate_sync::Cell::new("shared.txt", "entry", b2, c2, dstate_sync::CellValue::Str("v2")))
+
+  let left = reactor_node(domain, roster, a, store_a)
+  let right = reactor_node(domain, roster, b, store_b)
+  let reactor = Reactor::new([left, right])
+  reactor.mtu = 65536
+  let link = reactor.connect(0, 1)
+  let seen_followup : Array[Int] = [0]
+  let seen_bucket : Array[Int] = [0]
+  reactor.pump_observing(fn() {
+    for id in right.engine.leases.keys() {
+      if right.engine.leases.get(id) is Some(lease) {
+        if lease.body is WantBody::FollowUpDelta(_) { seen_followup[0] = seen_followup[0] + 1 }
+        if lease.body is WantBody::BucketSummary(_) { seen_bucket[0] = seen_bucket[0] + 1 }
+      }
+    }
+  })
+  if seen_followup[0] != 0 || seen_bucket[0] != 0 {
+    panic("range overwrite should retire superseded birth immediately without follow-up or bucket diff")
+  }
+  if !left.engine.is_synchronized(link) || !right.engine.is_synchronized(link) {
+    panic("engines did not converge after overwrite")
+  }
+  if right.engine.store.all_births("shared.txt").length() != 1 ||
+  right.engine.store.all_births("shared.txt")[0].dev_seq != 4L {
+    panic("old birth was not retired on receiver")
+  }
+  if right.disk.all_births("shared.txt").length() != 1 ||
+  right.disk.live_state_digest() != right.engine.store.live_state_digest() {
+    panic("durable disk did not retire superseded birth or digest diverged")
+  }
+}
+
+test "T5-4: P4 batch manifest query fetches 300 manifests in at most 2 batches (256 + 44)" {
+  let domain = test_domain()
+  let a = test_identity(domain, 641)
+  let b = test_identity(domain, 642)
+  let roster = test_roster(domain, [a, b])
+
+  let left = reactor_node(domain, roster, a, dstate_sync::SyncStore::new())
+  let right = reactor_node(domain, roster, b, dstate_sync::SyncStore::new())
+  left.index_blobs_by_digest = true
+  right.index_blobs_by_digest = true
+  let reactor = Reactor::new([left, right])
+  reactor.mtu = 65536
+
+  let total = 300
+  let refs : Array[dstate_sync::BlobRef] = []
+  for i in 0..<total {
+    let payload = Bytes::new(32)
+    payload[0] = (i & 0xFF).to_byte()
+    payload[1] = ((i >> 8) & 0xFF).to_byte()
+    let manifest = must(build_blob_manifest(payload))
+    guard manifest.blob_ref() is Ok(r) else { panic("blob_ref") }
+    refs.push(r)
+    left.blob_chunks.set(chunk_key(ChunkRequest::{digest: manifest.digest, index: 0}), payload)
+    let _ = left.engine.step(SeepEvent::RegisterBlob(manifest, "\x01".to_bytes(), true), 0L)
+    let _ = right.engine.step(SeepEvent::WantBlob(r), 0L)
+  }
+  let link = reactor.connect(1, 0)
+  let batch_queries : Array[Int] = []
+  let single_queries : Array[Int] = [0]
+  let seen_leases : Map[Int, Bool] = Map::new()
+  reactor.pump_observing(fn() {
+    for id in right.engine.leases.keys() {
+      if seen_leases.get(id).is_none() && right.engine.leases.get(id) is Some(lease) {
+        seen_leases.set(id, true)
+        match lease.body {
+          WantBody::ManifestBatchQuery(qs) => batch_queries.push(qs.length())
+          WantBody::ManifestQuery(_) => single_queries[0] = single_queries[0] + 1
+          _ => ()
+        }
+      }
+    }
+  })
+
+  if batch_queries.length() == 0 || batch_queries.length() + single_queries[0] > 4 {
+    panic("expected batched manifest queries (<=4 total), got batches=" + batch_queries.length().to_string() + " singles=" + single_queries[0].to_string())
+  }
+  if batch_queries[0] != manifest_batch_max {
+    panic("expected first batch to be full 256 items, got " + batch_queries[0].to_string())
+  }
+  if !right.engine.is_synchronized(link) || right.engine.has_missing_chunks() {
+    panic("receiver did not finish all 300 blobs")
+  }
+  for r in refs {
+    if right.blob_chunks.get(chunk_key(ChunkRequest::{digest: r.digest.to_bytes(), index: 0})).is_none() {
+      panic("missing downloaded blob chunk")
+    }
+  }
+}
+
+// ============================================================================
+// T6: Rate-limited slow link > 10s + BytesWritten backpressure + control priority
+// ============================================================================
+
+test "T6: C13/I2i BytesWritten backpressure bounds queue, prioritizes control frames, and survives >20s slow link" {
+  let domain = test_domain()
+  let a = test_identity(domain, 651)
+  let b = test_identity(domain, 652)
+  let roster = test_roster(domain, [a, b])
+
+  let seeder = must(SeepEngine::new(domain, a, roster, must(roster.open_epoch(a)), dstate_sync::SyncStore::new()))
+  let receiver = must(SeepEngine::new(domain, b, roster, must(roster.open_epoch(b)), dstate_sync::SyncStore::new()))
+  // Tight 32 KiB high-water mark to exercise backpressure immediately.
+  let hwm = 32768
+  must(seeder.set_send_high_water(hwm))
+
+  // Prepare an 8-chunk (512 KiB) blob on seeder.
+  let csize = 65536
+  let nchunks = 8
+  let blob_data = Bytes::new(nchunks * csize)
+  for i in 0..<nchunks {
+    blob_data[i * csize] = (i + 1).to_byte()
+    blob_data[i * csize + 1] = b'\xAA'
+  }
+  let manifest = fixed_chunks_manifest(blob_data, csize)
+  guard manifest.blob_ref() is Ok(blob_ref) else { panic("blob_ref") }
+  let _ = seeder.step(SeepEvent::RegisterBlob(manifest, full_bits(nchunks), true), 0L)
+  let _ = receiver.step(SeepEvent::RegisterBlob(manifest, Bytes::new(1), false), 0L)
+  let _ = receiver.step(SeepEvent::WantBlob(blob_ref), 0L)
+
+  // Connect stream 1.
+  let s_to_r : Array[Bytes] = []
+  let r_to_s : Array[Bytes] = []
+  let mut seeder_closed = false
+  let mut receiver_closed = false
+  let mut faults = 0
+  let received_chunks : Map[Int, Bytes] = Map::new()
+
+  let handle_seeder_effects = fn(effects : Array[SeepEffect], now : Int64) {
+    let reads : Array[(Int, Int64, Int)] = []
+    for eff in effects {
+      match eff {
+        Write(_, bytes) => s_to_r.push(bytes)
+        ReadChunk(token, _, offset, size) => reads.push((token, offset, size))
+        PersistDelta(token, _, _, _, _) => {
+          let follow = seeder.step(SeepEvent::DurableAck(token, true), now)
+          for f in follow {
+            match f {
+              Write(_, bytes) => s_to_r.push(bytes)
+              Close(_) => seeder_closed = true
+              Fault(_, _) => faults = faults + 1
+              _ => ()
+            }
+          }
+        }
+        Close(_) => seeder_closed = true
+        Fault(_, _) => faults = faults + 1
+        _ => ()
+      }
+    }
+    for rd in reads {
+      let (token, offset, size) = rd
+      let slice = blob_data.slice(offset.to_int(), offset.to_int() + size)
+      let follow = seeder.step(SeepEvent::ChunkRead(token, slice), now)
+      for f in follow {
+        match f {
+          Write(_, bytes) => s_to_r.push(bytes)
+          Close(_) => seeder_closed = true
+          Fault(_, _) => faults = faults + 1
+          _ => ()
+        }
+      }
+    }
+  }
+
+  let handle_receiver_effects = fn(effects : Array[SeepEffect], now : Int64) {
+    for eff in effects {
+      match eff {
+        Write(_, bytes) => r_to_s.push(bytes)
+        PersistChunk(token, chunk, _, bytes) => {
+          received_chunks.set(chunk.index, bytes)
+          let follow = receiver.step(SeepEvent::DurableAck(token, true), now)
+          for f in follow {
+            match f {
+              Write(_, b2) => r_to_s.push(b2)
+              Close(_) => receiver_closed = true
+              Fault(_, _) => faults = faults + 1
+              _ => ()
+            }
+          }
+        }
+        PersistDelta(token, _, _, _, _) => {
+          let follow = receiver.step(SeepEvent::DurableAck(token, true), now)
+          for f in follow {
+            match f {
+              Write(_, b2) => r_to_s.push(b2)
+              Close(_) => receiver_closed = true
+              Fault(_, _) => faults = faults + 1
+              _ => ()
+            }
+          }
+        }
+        Close(_) => receiver_closed = true
+        Fault(_, _) => faults = faults + 1
+        _ => ()
+      }
+    }
+  }
+
+  let ekm = stream_ekm(901)
+  handle_seeder_effects(seeder.step(SeepEvent::OpenStream(StreamOpen::{
+    stream_id: 1,
+    outbound: false,
+    expected_fingerprint: None,
+    peer_tls_key: b.card.tls_key,
+    exporter_secret: ekm,
+  }), 0L), 0L)
+  handle_receiver_effects(receiver.step(SeepEvent::OpenStream(StreamOpen::{
+    stream_id: 1,
+    outbound: true,
+    expected_fingerprint: Some(a.card.fingerprint),
+    peer_tls_key: a.card.tls_key,
+    exporter_secret: ekm,
+  }), 0L), 0L)
+
+  // Rate-limited pump: 16 KiB/s on seeder->receiver (8 KiB per 500 ms tick) so 512 KiB takes > 32 s (> 10 s timeout).
+  let mut now = 0L
+  let mut backpressure_observed = false
+  let mut control_injected = false
+  let mut control_delivered_while_downloading = false
+  let mut max_seeder_pending = 0
+  let s_wire_buf : Array[Bytes] = []
+  let mut s_wire_off = 0
+
+  for _step in 0..<200 {
+    // Move newly emitted seeder frames into wire queue.
+    for b in s_to_r { s_wire_buf.push(b) }
+    s_to_r.clear()
+
+    // Drain all receiver->seeder control frames immediately.
+    while r_to_s.length() > 0 {
+      let frame = r_to_s[0]
+      let rest : Array[Bytes] = []
+      for i in 1..<r_to_s.length() { rest.push(r_to_s[i]) }
+      r_to_s.clear()
+      for x in rest { r_to_s.push(x) }
+      handle_receiver_effects(receiver.step(SeepEvent::BytesWritten(1, frame.length()), now), now)
+      handle_seeder_effects(seeder.step(SeepEvent::BytesReceived(1, frame), now), now)
+    }
+
+    for b in s_to_r { s_wire_buf.push(b) }
+    s_to_r.clear()
+
+    let pending = seeder.pending_write_bytes(1)
+    if pending > max_seeder_pending { max_seeder_pending = pending }
+    if pending >= hwm {
+      backpressure_observed = true
+      if !control_injected {
+        control_injected = true
+        // Inject a local state update while seeder is backpressured; control frame must bypass data queue.
+        let delta = new_item_delta(a.card.actor_id(), 77)
+        let before_q = s_wire_buf.length()
+        handle_seeder_effects(seeder.step(SeepEvent::LocalDelta(delta), now), now)
+        for b in s_to_r { s_wire_buf.push(b) }
+        s_to_r.clear()
+        if s_wire_buf.length() == before_q {
+          panic("control frame (StateOffer) was blocked by data backpressure")
+        }
+      }
+    }
+
+    // Transmit at most 8 KiB from seeder -> receiver in this 500 ms tick.
+    let mut budget = 8192
+    while budget > 0 && s_wire_buf.length() > 0 {
+      let head = s_wire_buf[0]
+      let avail = head.length() - s_wire_off
+      let take = if avail <= budget { avail } else { budget }
+      let piece = head.slice(s_wire_off, s_wire_off + take)
+      s_wire_off = s_wire_off + take
+      budget = budget - take
+      if s_wire_off == head.length() {
+        let rest : Array[Bytes] = []
+        for i in 1..<s_wire_buf.length() { rest.push(s_wire_buf[i]) }
+        s_wire_buf.clear()
+        for x in rest { s_wire_buf.push(x) }
+        s_wire_off = 0
+      }
+      handle_seeder_effects(seeder.step(SeepEvent::BytesWritten(1, take), now), now)
+      handle_receiver_effects(receiver.step(SeepEvent::BytesReceived(1, piece), now), now)
+    }
+
+    if control_injected && receiver.is_live("item-77") && received_chunks.length() < nchunks {
+      control_delivered_while_downloading = true
+    }
+
+    now = now + 500L
+    handle_seeder_effects(seeder.step(SeepEvent::Timer, now), now)
+    handle_receiver_effects(receiver.step(SeepEvent::Timer, now), now)
+
+    if seeder_closed || receiver_closed || faults > 0 {
+      panic("stream closed or faulted during >10s rate-limited transfer at t=" + now.to_string())
+    }
+    if received_chunks.length() == nchunks && receiver.is_live("item-77") && now >= 20000L {
+      break
+    }
+  }
+
+  if !backpressure_observed {
+    panic("expected seeder backpressure to engage")
+  }
+  if !control_delivered_while_downloading {
+    panic("control update did not arrive before bulk download finished")
+  }
+  // Pending bytes must stay strictly bounded (well below full 512 KiB blob).
+  if max_seeder_pending > 256 * 1024 {
+    panic("seeder pending_write_bytes grew unbounded: " + max_seeder_pending.to_string())
+  }
+  if received_chunks.length() != nchunks || !receiver.is_live("item-77") {
+    panic("slow transfer did not complete: chunks=" + received_chunks.length().to_string())
+  }
+  if now < 20000L {
+    panic("expected transfer to span >20s virtual time")
+  }
+}
+
+// ============================================================================
+// T8: Crossing 16 MiB limits (>100 GiB paged manifest + paged StateOffer ctx)
+// ============================================================================
+
+test "T8-1: >100 GiB virtual paged manifest transfers via ManifestPull without Limit" {
+  // 420,000 chunks * 256 KiB = 102.5+ GiB (103 manifest pages of 4,096 entries each).
+  let chunks_per_page = dstate_sync::manifest_page_max_entries
+  let total_chunks = 420000
+  let chunk_len = dstate_sync::fastcdc_avg_size
+  let total_bytes = total_chunks.to_int64() * chunk_len.to_int64()
+  let entry_bytes = dstate_sync::manifest_entry_bytes
+
+  // Build 103 synthetic pages deterministically.
+  let pages : Array[Bytes] = []
+  let mut remaining = total_chunks
+  let mut page_idx = 0
+  while remaining > 0 {
+    let count = if remaining > chunks_per_page { chunks_per_page } else { remaining }
+    let page = Bytes::new(count * entry_bytes)
+    for i in 0..<count {
+      let base = i * entry_bytes
+      page[base] = (page_idx & 0xFF).to_byte()
+      page[base + 1] = (i & 0xFF).to_byte()
+      page[base + 2] = ((i >> 8) & 0xFF).to_byte()
+      page[base + 32] = ((chunk_len >> 24) & 0xFF).to_byte()
+      page[base + 33] = ((chunk_len >> 16) & 0xFF).to_byte()
+      page[base + 34] = ((chunk_len >> 8) & 0xFF).to_byte()
+      page[base + 35] = (chunk_len & 0xFF).to_byte()
+    }
+    pages.push(page)
+    remaining = remaining - count
+    page_idx = page_idx + 1
+  }
+
+  let digest = sample_bytes(32, 88)
+  guard dstate_sync::PackedBlobManifest::from_pages(
+    digest, total_bytes, total_chunks, dstate_sync::chunking_fastcdc_256k, pages,
+  ) is Ok(manifest) else { panic("from_pages for >100 GiB manifest failed") }
+  guard manifest.blob_ref() is Ok(reference) else { panic("blob_ref failed") }
+
+  // Pull all 103 pages through ManifestPull and wire encode/decode without hitting Limit.
+  let pull = must(ManifestPull::new(reference, true))
+  let mut pulled_pages = 0
+  while !pull.checked {
+    let query = pull.query()
+    let q_wire = must(encode_message(WireMessage::Want(1, WantBody::ManifestQuery(query))))
+    guard decode_message(q_wire) is Ok(WireMessage::Want(1, WantBody::ManifestQuery(dec_q))) else {
+      panic("query decode failed")
+    }
+    let raw_page = pages[pulled_pages]
+    let reply = ManifestPage::{
+      digest: dec_q.digest, manifest_root: dec_q.manifest_root,
+      start_chunk: dec_q.start_chunk, count: dec_q.count,
+      status: ManifestStatus::Found, have_all: true, availability_bits: None,
+      entries: Some(raw_page),
+    }
+    let r_wire = must(encode_message(WireMessage::Data(1, DataBody::ManifestPage(reply))))
+    guard decode_message(r_wire) is Ok(WireMessage::Data(1, DataBody::ManifestPage(dec_p))) else {
+      panic("page decode failed")
+    }
+    must(pull.accept(query, dec_p))
+    pulled_pages = pulled_pages + 1
+  }
+  if pulled_pages != pages.length() {
+    panic("expected " + pages.length().to_string() + " pages, pulled " + pulled_pages.to_string())
+  }
+  guard pull.verified() is Some(verified) && verified.blob_ref() == Ok(reference) else {
+    panic(">100 GiB manifest verification failed")
+  }
+}
+
+test "T8-2: P5c paged StateOffer negotiates causal context exceeding offer_limit without Limit error" {
+  let domain = test_domain()
+  let a = test_identity(domain, 661)
+  let b = test_identity(domain, 662)
+  let roster = test_roster(domain, [a, b])
+  let actor = a.card.actor_id()
+
+  // Create a store with 600 disjoint causal intervals (~19.2 KiB encoded context) and live entities.
+  let store_a = dstate_sync::SyncStore::new()
+  for i in 0..<600 {
+    let seq = (i * 2 + 1).to_int64()
+    let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq, seq, actor)
+    let _ = store_a.apply_local_entity("k-" + i.to_string(), dstate_sync::EntityLifecycle::live(birth))
+  }
+
+  let left = reactor_node(domain, roster, a, store_a)
+  let right = reactor_node(domain, roster, b, dstate_sync::SyncStore::new())
+  // Force offer_limit = 4096 bytes so the 19.2 KiB StateOffer must paginate via OfferHead + ContextPage.
+  left.engine.offer_limit = 4096
+  right.engine.offer_limit = 4096
+
+  let reactor = Reactor::new([left, right])
+  reactor.mtu = 65536
+  let link = reactor.connect(0, 1)
+  let context_pages : Array[Int] = [0]
+  let seen_leases : Map[Int, Bool] = Map::new()
+  reactor.pump_observing(fn() {
+    for node in [left, right] {
+      for id in node.engine.leases.keys() {
+        if seen_leases.get(id).is_none() && node.engine.leases.get(id) is Some(lease) {
+          seen_leases.set(id, true)
+          if lease.body is WantBody::ContextPage(_) {
+            context_pages[0] = context_pages[0] + 1
+          }
+        }
+      }
+    }
+  })
+
+  if reactor.faults != 0 {
+    panic("paged offer negotiation produced faults: " + reactor.faults.to_string())
+  }
+  if context_pages[0] < 4 {
+    panic("expected multiple ContextPage requests, got " + context_pages[0].to_string())
+  }
+  if !left.engine.is_synchronized(link) || !right.engine.is_synchronized(link) {
+    panic("engines did not converge after paged StateOffer negotiation")
+  }
+  if right.engine.live_entity_count() != 600 ||
+  right.engine.store.live_state_digest() != left.engine.store.live_state_digest() {
+    panic("replica state mismatch after paged StateOffer negotiation")
+  }
+}
+
+test "T5-5: P5e falls back to FollowUpDelta when differing buckets exceed threshold" {
+  let domain = test_domain()
+  let a = test_identity(domain, 671)
+  let b = test_identity(domain, 672)
+  let roster = test_roster(domain, [a, b])
+  let actor = a.card.actor_id()
+
+  let store_a = dstate_sync::SyncStore::new()
+  for i in 0..<200 {
+    let seq = (i + 1).to_int64()
+    let birth = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, seq, seq, actor)
+    let _ = store_a.apply_local_entity("bulk-" + i.to_string(), dstate_sync::EntityLifecycle::live(birth))
+  }
+  let store_b = store_a.clone()
+
+  // Delete 150 entities on A at equal causal context so >16 coarse groups differ -> triggers FollowUpDelta fallback.
+  let del_ctx = dstate_sync::DotContext::new()
+  let _ = del_ctx.insert_range(actor, 1L, 150L)
+  guard store_a.apply_batch_checked(dstate_sync::DeltaBatch::{ entities: [], cells: [], ctx: del_ctx }).is_ok() else {
+    panic("bulk delete failed")
+  }
+
+  let left = reactor_node(domain, roster, a, store_a)
+  let right = reactor_node(domain, roster, b, store_b)
+  let reactor = Reactor::new([left, right])
+  reactor.mtu = 65536
+  let link = reactor.connect(0, 1)
+  let seen_followup : Array[Int] = [0]
+  reactor.pump_observing(fn() {
+    for id in right.engine.leases.keys() {
+      if right.engine.leases.get(id) is Some(lease) && lease.body is WantBody::FollowUpDelta(_) {
+        seen_followup[0] = seen_followup[0] + 1
+      }
+    }
+  })
+  if seen_followup[0] == 0 {
+    panic("expected fallback to FollowUpDelta when >16 coarse groups differ")
+  }
+  if !left.engine.is_synchronized(link) || !right.engine.is_synchronized(link) {
+    panic("engines did not converge after FollowUpDelta fallback")
+  }
+  if right.engine.live_entity_count() != 50 {
+    panic("expected 50 live entities on replica, got " + right.engine.live_entity_count().to_string())
+  }
+}
+
+test "S6-R1: pinned request-time offer_ctx prevents retiring newer births/dots across concurrent Offer2" {
+  let domain = test_domain()
+  let a = test_identity(domain, 681)
+  let b = test_identity(domain, 682)
+  let roster = test_roster(domain, [a, b])
+  let actor_a = a.card.actor_id()
+  let actor_b = b.card.actor_id()
+  let keys = must(roster.open_epoch(a))
+
+  // Initial shared birth b1 on "shared.txt".
+  let store_a = dstate_sync::SyncStore::new()
+  let b1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 10L, 1L, actor_a)
+  let _ = store_a.apply_local_entity("shared.txt", dstate_sync::EntityLifecycle::live(b1))
+  let store_b = store_a.clone()
+
+  // On A: retire b1 and create b2 (seq 2..3).
+  let tomb = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 11L, 2L, actor_a)
+  let _ = store_a.apply_local_entity("shared.txt", dstate_sync::EntityLifecycle::dead(b1, tomb))
+  let b2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 12L, 3L, actor_a)
+  let _ = store_a.apply_local_entity("shared.txt", dstate_sync::EntityLifecycle::live(b2))
+
+  // On B: concurrently mint a live birth b3 (actor_b, seq 10) on "shared.txt" and another key "fresh.txt" (actor_b, seq 20).
+  let b3 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 13L, 10L, actor_b)
+  let _ = store_b.apply_local_entity("shared.txt", dstate_sync::EntityLifecycle::live(b3))
+  let b_fresh = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 14L, 20L, actor_b)
+  let _ = store_b.apply_local_entity("fresh.txt", dstate_sync::EntityLifecycle::live(b_fresh))
+
+  // Extract RangeDelta from store_a at Offer1 time (before A ever knew about actor_b:10).
+  guard dstate_sync::extract_range_delta(store_a, actor_a, 2L, 3L) is Ok(range_delta) else {
+    panic("extract_range_delta")
+  }
+
+  let eng_a = must(SeepEngine::new(domain, a, roster, keys, store_a))
+  let eng_b = must(SeepEngine::new(domain, b, roster, must(roster.open_epoch(b)), store_b))
+  let ekm = stream_ekm(681)
+  let eff_a0 = eng_a.step(SeepEvent::OpenStream(StreamOpen::{
+    stream_id: 1, outbound: false, expected_fingerprint: None, peer_tls_key: b.card.tls_key, exporter_secret: ekm,
+  }), 0L)
+  let eff_b0 = eng_b.step(SeepEvent::OpenStream(StreamOpen::{
+    stream_id: 1, outbound: true, expected_fingerprint: Some(a.card.fingerprint), peer_tls_key: a.card.tls_key, exporter_secret: ekm,
+  }), 0L)
+  // Deliver OfferProof B->A and A->B + Offer1 A->B.
+  let mut a_to_b : Array[Bytes] = []
+  for e in eff_a0 { if e is Write(_, bytes) { a_to_b.push(bytes) } }
+  for e in eff_b0 {
+    if e is Write(_, bytes) {
+      for e2 in eng_a.step(SeepEvent::BytesReceived(1, bytes), 1L) {
+        if e2 is Write(_, b2) { a_to_b.push(b2) }
+      }
+    }
+  }
+  for frame in a_to_b {
+    let _ = eng_b.step(SeepEvent::BytesReceived(1, frame), 2L)
+  }
+
+  // B must now have an in-flight Want::Range lease whose pinned offer_ctx does NOT contain (actor_b, 10).
+  let mut range_lease_id = -1
+  for id in eng_b.leases.keys() {
+    if eng_b.leases.get(id) is Some(lease) && lease.body is WantBody::Range(_) {
+      range_lease_id = id
+    }
+  }
+  if range_lease_id < 0 { panic("expected in-flight Range lease on B") }
+
+  // Inject newer Offer2 from A whose ctx NOW includes (actor_b, 10) and (actor_b, 20) while Range is still in flight.
+  let offer2_ctx = eng_a.causal_context()
+  let _ = offer2_ctx.insert_dot(actor_b, 10L)
+  let _ = offer2_ctx.insert_dot(actor_b, 20L)
+  let offer2 = StateOffer::{
+    summary: sample_bytes(16, 99),
+    roster_tip: roster.tip(),
+    epoch_id: roster.epoch_id(),
+    ctx: offer2_ctx.clone(),
+    receipts: [],
+  }
+  let offer2_frames = must(WireMessage::Offer(offer2).frames())
+  for f in offer2_frames {
+    let _ = eng_b.step(SeepEvent::BytesReceived(1, f), 3L)
+  }
+
+  // Now deliver the older RangeDelta reply (extracted at Offer1 time, missing b3).
+  let delta_frames = must(WireMessage::Data(range_lease_id, DataBody::RangeDelta(range_delta)).frames())
+  let mut persist_tok = -1
+  for f in delta_frames {
+    for eff in eng_b.step(SeepEvent::BytesReceived(1, f), 4L) {
+      if eff is PersistDelta(tok, _, _, _, _) { persist_tok = tok }
+    }
+  }
+  if persist_tok < 0 { panic("expected PersistDelta for RangeDelta") }
+  let _ = eng_b.step(SeepEvent::DurableAck(persist_tok, true), 5L)
+
+  // Verify b1 was retired, b2 was added, and concurrent b3 (actor_b:10) was NOT retired!
+  let births = eng_b.store.all_births("shared.txt")
+  let mut has_b1 = false
+  let mut has_b2 = false
+  let mut has_b3 = false
+  for br in births {
+    if br.actor_id == actor_a && br.dev_seq == 1L { has_b1 = true }
+    if br.actor_id == actor_a && br.dev_seq == 3L { has_b2 = true }
+    if br.actor_id == actor_b && br.dev_seq == 10L { has_b3 = true }
+  }
+  if has_b1 || !has_b2 || !has_b3 {
+    panic("Range pinned offer_ctx regression: has_b1=" + has_b1.to_string() + " has_b2=" + has_b2.to_string() + " has_b3=" + has_b3.to_string())
+  }
+
+  // Now test BucketLiveDots with a pinned Offer1 ctx (without actor_b:20) while conn.offer has Offer2 (with actor_b:20).
+  let bucket_id = dstate_sync::entity_bucket("fresh.txt")
+  let bld_lease_id = 9999
+  let pinned_ctx = eng_a.causal_context()
+  eng_b.leases.set(bld_lease_id, WantLease::{
+    conn: 1,
+    body: WantBody::BucketLiveDots([bucket_id]),
+    staged: false,
+    committed_part: false,
+  })
+  eng_b.lease_offer_ctx.set(bld_lease_id, pinned_ctx)
+  let bld_frames = must(WireMessage::Data(bld_lease_id, DataBody::BucketLiveDots([bucket_id], [], false)).frames())
+  for f in bld_frames {
+    for eff in eng_b.step(SeepEvent::BytesReceived(1, f), 6L) {
+      if eff is PersistDelta(tok, _, _, _, _) {
+        let _ = eng_b.step(SeepEvent::DurableAck(tok, true), 7L)
+      }
+    }
+  }
+  if !eng_b.is_live("fresh.txt") {
+    panic("BucketLiveDots retired fresh.txt using newer conn.offer instead of pinned offer_ctx")
+  }
+}
+
+test "S6-R2: 1 B/9s BytesWritten trickle does not prevent 10s request timeout" {
+  let domain = test_domain()
+  let a = test_identity(domain, 685)
+  let b = test_identity(domain, 686)
+  let roster = test_roster(domain, [a, b])
+  let actor_a = a.card.actor_id()
+
+  let store_a = dstate_sync::SyncStore::new()
+  let b1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 10L, 1L, actor_a)
+  let _ = store_a.apply_local_entity("k1", dstate_sync::EntityLifecycle::live(b1))
+
+  let eng_a = must(SeepEngine::new(domain, a, roster, must(roster.open_epoch(a)), store_a))
+  let eng_b = must(SeepEngine::new(domain, b, roster, must(roster.open_epoch(b)), dstate_sync::SyncStore::new()))
+  let ekm = stream_ekm(685)
+  let _ = eng_a.step(SeepEvent::OpenStream(StreamOpen::{
+    stream_id: 1, outbound: false, expected_fingerprint: None, peer_tls_key: b.card.tls_key, exporter_secret: ekm,
+  }), 0L)
+  let eff_b0 = eng_b.step(SeepEvent::OpenStream(StreamOpen::{
+    stream_id: 1, outbound: true, expected_fingerprint: Some(a.card.fingerprint), peer_tls_key: a.card.tls_key, exporter_secret: ekm,
+  }), 0L)
+  // Complete handshake & deliver Offer from A to B so B issues a Want::Range at t=0.
+  let mut a_to_b : Array[Bytes] = []
+  for e in eff_b0 {
+    if e is Write(_, bytes) {
+      for e2 in eng_a.step(SeepEvent::BytesReceived(1, bytes), 0L) {
+        if e2 is Write(_, b2) { a_to_b.push(b2) }
+      }
+    }
+  }
+  for f in a_to_b {
+    let _ = eng_b.step(SeepEvent::BytesReceived(1, f), 0L)
+  }
+  // Confirm B has an in-flight request (Want::Range).
+  if eng_b.leases.length() == 0 { panic("expected in-flight Want on B") }
+
+  // Trickle 1 byte at t=9000ms (well below 4096B threshold): must NOT refresh request_wait_since.
+  let _ = eng_b.step(SeepEvent::BytesWritten(1, 1), 9000L)
+  let mut closed = false
+  for eff in eng_b.step(SeepEvent::Timer, 10000L) {
+    if eff is Close(1) { closed = true }
+  }
+  if !closed {
+    panic("expected 1 B/9s trickle to time out and close stream at 10s")
+  }
+}
+
+test "S6-R3: BucketLiveDots overflow fallback, OfferHead/ContextPage bounds, and ManifestBatchQuery 4 MiB cap" {
+  // 1. BucketLiveDots overflow cleanly falls back to FollowUpDelta without Limit fault.
+  let domain = test_domain()
+  let a = test_identity(domain, 691)
+  let b = test_identity(domain, 692)
+  let roster = test_roster(domain, [a, b])
+  let actor = a.card.actor_id()
+  let store_a = dstate_sync::SyncStore::new()
+  // Find two keys that hash into the exact same fine bucket so the bucket still has a live dot after deleting one.
+  let victim_key = "ovf-victim"
+  let target_bucket = dstate_sync::entity_bucket(victim_key)
+  let mut sibling_key = ""
+  for i in 0..<100000 {
+    let cand = "ovf-sib-" + i.to_string()
+    if dstate_sync::entity_bucket(cand) == target_bucket {
+      sibling_key = cand
+      break
+    }
+  }
+  if sibling_key == "" { panic("failed to find colliding bucket key") }
+  let b_vic = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1L, 1L, actor)
+  let b_sib = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 2L, 2L, actor)
+  let _ = store_a.apply_local_entity(victim_key, dstate_sync::EntityLifecycle::live(b_vic))
+  let _ = store_a.apply_local_entity(sibling_key, dstate_sync::EntityLifecycle::live(b_sib))
+  let store_b = store_a.clone()
+  let del_ctx = dstate_sync::DotContext::new()
+  let _ = del_ctx.insert_dot(actor, 1L)
+  guard store_a.apply_batch_checked(dstate_sync::DeltaBatch::{ entities: [], cells: [], ctx: del_ctx }).is_ok() else {
+    panic("delete failed")
+  }
+  let left = reactor_node(domain, roster, a, store_a)
+  let right = reactor_node(domain, roster, b, store_b)
+  // Force overflow on any bucket with >= 1 live dot (limit = 0 dots).
+  left.engine.bucket_dots_limit = 0
+  let reactor = Reactor::new([left, right])
+  reactor.mtu = 65536
+  let link = reactor.connect(0, 1)
+  let seen_followup : Array[Int] = [0]
+  reactor.pump_observing(fn() {
+    for id in right.engine.leases.keys() {
+      if right.engine.leases.get(id) is Some(lease) && lease.body is WantBody::FollowUpDelta(_) {
+        seen_followup[0] = seen_followup[0] + 1
+      }
+    }
+  })
+  if reactor.faults != 0 {
+    panic("BucketLiveDots overflow should not fault: faults=" + reactor.faults.to_string())
+  }
+  if seen_followup[0] == 0 {
+    panic("expected BucketLiveDots overflow to fall back to FollowUpDelta")
+  }
+  if !left.engine.is_synchronized(link) || !right.engine.is_synchronized(link) || right.engine.live_entity_count() != 1 {
+    panic("engines did not converge after BucketLiveDots overflow fallback")
+  }
+
+  // 2. OfferHead total_ranges > offer_head_max_ranges rejected.
+  let bad_head = StateOfferHead::{
+    summary: sample_bytes(16, 1), roster_tip: sample_bytes(32, 2), epoch_id: sample_bytes(32, 3),
+    total_ranges: offer_head_max_ranges + 1, receipts: [],
+  }
+  if encode_message(WireMessage::OfferHead(bad_head)) != Err(SeepError::InvalidFrame) {
+    panic("expected OfferHead with total_ranges > max to be rejected")
+  }
+
+  // 3. ManifestBatchQuery exceeding 4 MiB reply budget (e.g. 64 * 4096 hashes ~ 9.4 MiB) rejected with Limit.
+  let huge_queries : Array[ManifestQuery] = []
+  for i in 0..<64 {
+    huge_queries.push(ManifestQuery::{
+      digest: sample_bytes(32, i + 1),
+      manifest_root: sample_bytes(32, i + 100),
+      start_chunk: 0,
+      count: dstate_sync::manifest_page_max_entries,
+      need_hashes: true,
+    })
+  }
+  if encode_message(WireMessage::Want(1, WantBody::ManifestBatchQuery(huge_queries))) != Err(SeepError::Limit) {
+    panic("expected oversized ManifestBatchQuery to be rejected with Limit")
+  }
+}

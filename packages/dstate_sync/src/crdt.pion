@@ -247,10 +247,11 @@ struct EntityEntry {
   births : Array[RecordClock]
   cells : FieldCells
   mut cached_wire_record : Option[Bytes]
+  mut cached_hash : Option[FixedArray[UInt64]]
 }
 
 fn EntityEntry::new() -> EntityEntry {
-  EntityEntry::{ births: Array::with_capacity(1), cells: FieldCells::new(), cached_wire_record: None }
+  EntityEntry::{ births: Array::with_capacity(1), cells: FieldCells::new(), cached_wire_record: None, cached_hash: None }
 }
 
 fn EntityEntry::clone(self : EntityEntry) -> EntityEntry {
@@ -271,7 +272,7 @@ fn EntityEntry::clone(self : EntityEntry) -> EntityEntry {
       None => ()
     }
   }
-  EntityEntry::{ births, cells, cached_wire_record: self.cached_wire_record }
+  EntityEntry::{ births, cells, cached_wire_record: self.cached_wire_record, cached_hash: None }
 }
 
 fn sort_clocks(arr : Array[RecordClock]) -> Unit {
@@ -378,6 +379,73 @@ enum LiveDot {
   Ambiguous(Array[LiveDot])
 }
 
+pub let state_bucket_count : Int = 4096
+pub let state_coarse_groups : Int = 64
+pub let state_buckets_per_group : Int = 64
+
+///| Map an entity key to its reconciliation bucket in `0..<4096`.
+pub fn entity_bucket(key : String) -> Int {
+  let h = crypto::blake3(key.to_bytes())
+  (h[0].to_int() & 0xFF) | ((h[1].to_int() & 0x0F) << 8)
+}
+
+fn bytes_to_u256(b : Bytes) -> FixedArray[UInt64] {
+  let out : FixedArray[UInt64] = FixedArray::make(4, 0UL)
+  for limb in 0..<4 {
+    let base = limb * 8
+    let mut v = 0UL
+    for i in 0..<8 {
+      v = v | ((b[base + i].to_int() & 0xFF).to_int64().to_uint64() << (i * 8))
+    }
+    out[limb] = v
+  }
+  out
+}
+
+fn u256_to_bytes_at(limbs : FixedArray[UInt64], offset : Int, out : Bytes, dst : Int) -> Unit {
+  for limb in 0..<4 {
+    let v = limbs[offset + limb]
+    let base = dst + limb * 8
+    for i in 0..<8 {
+      out[base + i] = ((v >> (i * 8)) & 0xFFUL).to_int().to_byte()
+    }
+  }
+}
+
+fn u256_to_bytes(limbs : FixedArray[UInt64]) -> Bytes {
+  let out = Bytes::new(32)
+  u256_to_bytes_at(limbs, 0, out, 0)
+  out
+}
+
+fn u256_add_at(acc : FixedArray[UInt64], acc_off : Int, delta : FixedArray[UInt64]) -> Unit {
+  let mut carry = 0UL
+  for i in 0..<4 {
+    let a = acc[acc_off + i]
+    let b = delta[i]
+    let sum1 = a + b
+    let c1 = if sum1 < a { 1UL } else { 0UL }
+    let sum2 = sum1 + carry
+    let c2 = if sum2 < sum1 { 1UL } else { 0UL }
+    acc[acc_off + i] = sum2
+    carry = c1 + c2
+  }
+}
+
+fn u256_sub_at(acc : FixedArray[UInt64], acc_off : Int, delta : FixedArray[UInt64]) -> Unit {
+  let mut borrow = 0UL
+  for i in 0..<4 {
+    let a = acc[acc_off + i]
+    let b = delta[i]
+    let diff1 = a - b
+    let b1 = if a < b { 1UL } else { 0UL }
+    let diff2 = diff1 - borrow
+    let b2 = if diff1 < borrow { 1UL } else { 0UL }
+    acc[acc_off + i] = diff2
+    borrow = b1 + b2
+  }
+}
+
 ///| Standard Causal `DotStore` CRDT: `(entries, ctx : DotContext)`.
 ///| Zero tombstones in `entries`; deleted dots live compactly in `ctx`.
 pub struct SyncStore {
@@ -389,6 +457,10 @@ pub struct SyncStore {
   mut ambiguous_dots : Int
   mut sorted_keys_cache : Option[Array[String]]
   mut revision : Int64
+  total_hash : FixedArray[UInt64]
+  coarse_hashes : FixedArray[UInt64]
+  mut bucket_hashes : Map[Int, FixedArray[UInt64]]
+  mut bucket_keys : Map[Int, Map[String, Bool]]
 }
 
 pub fn SyncStore::new() -> SyncStore {
@@ -413,9 +485,81 @@ fn indexed_store(entries : Map[String, EntityEntry], ctx : DotContext) -> SyncSt
     entries, ctx,
     live_dots: Map::new(), actors: ActorTable::new(), dead_ctx: DotContext::new(),
     ambiguous_dots: 0, sorted_keys_cache: None, revision: 0L,
+    total_hash: FixedArray::make(4, 0UL),
+    coarse_hashes: FixedArray::make(state_coarse_groups * 4, 0UL),
+    bucket_hashes: Map::new(),
+    bucket_keys: Map::new(),
   }
   if entries.length() > 0 || !ctx.is_empty() { store.rebuild_indexes() }
   store
+}
+
+fn EntityEntry::multiset_hash(self : EntityEntry, key : String) -> FixedArray[UInt64] {
+  if self.cached_hash is Some(h) { return h }
+  let h = bytes_to_u256(crypto::blake3(self.wire_record(key)))
+  self.cached_hash = Some(h)
+  h
+}
+
+fn SyncStore::multiset_add_entry(self : SyncStore, key : String, entry : EntityEntry) -> Unit {
+  if entry.births.length() == 0 { return }
+  let h = entry.multiset_hash(key)
+  let bucket = entity_bucket(key)
+  let group = bucket / state_buckets_per_group
+  u256_add_at(self.total_hash, 0, h)
+  u256_add_at(self.coarse_hashes, group * 4, h)
+  let bh = match self.bucket_hashes.get(bucket) {
+    Some(existing) => existing
+    None => {
+      let fresh : FixedArray[UInt64] = FixedArray::make(4, 0UL)
+      self.bucket_hashes.set(bucket, fresh)
+      fresh
+    }
+  }
+  u256_add_at(bh, 0, h)
+  let bkeys = match self.bucket_keys.get(bucket) {
+    Some(existing) => existing
+    None => {
+      let fresh : Map[String, Bool] = Map::new()
+      self.bucket_keys.set(bucket, fresh)
+      fresh
+    }
+  }
+  bkeys.set(key, true)
+}
+
+fn SyncStore::multiset_remove_entry(self : SyncStore, key : String, entry : EntityEntry) -> Unit {
+  if entry.cached_hash is None && entry.births.length() == 0 { return }
+  let h = entry.multiset_hash(key)
+  let bucket = entity_bucket(key)
+  let group = bucket / state_buckets_per_group
+  u256_sub_at(self.total_hash, 0, h)
+  u256_sub_at(self.coarse_hashes, group * 4, h)
+  if self.bucket_hashes.get(bucket) is Some(bh) {
+    u256_sub_at(bh, 0, h)
+  }
+  if self.bucket_keys.get(bucket) is Some(bkeys) {
+    let _ = bkeys.remove(key)
+    if bkeys.length() == 0 {
+      let _ = self.bucket_keys.remove(bucket)
+      let _ = self.bucket_hashes.remove(bucket)
+    }
+  }
+}
+
+fn SyncStore::multiset_refresh_entry(self : SyncStore, key : String, entry : EntityEntry) -> Unit {
+  if entry.cached_hash is Some(old_h) {
+    let bucket = entity_bucket(key)
+    let group = bucket / state_buckets_per_group
+    u256_sub_at(self.total_hash, 0, old_h)
+    u256_sub_at(self.coarse_hashes, group * 4, old_h)
+    if self.bucket_hashes.get(bucket) is Some(bh) {
+      u256_sub_at(bh, 0, old_h)
+    }
+  }
+  entry.cached_wire_record = None
+  entry.cached_hash = None
+  self.multiset_add_entry(key, entry)
 }
 
 // Actor handles are local to a store. Live dot buckets are keyed by the
@@ -650,6 +794,7 @@ fn SyncStore::apply_entity_internal(
           }
         }
         if kept_births.length() == 0 {
+          self.multiset_remove_entry(entity_key, e)
           for fk in e.cells.keys() {
             if e.cells.get(fk) is Some(cells) {
               for cell in cells { self.retire_record(LiveDot::Field(cell)) }
@@ -658,6 +803,7 @@ fn SyncStore::apply_entity_internal(
           let _ = self.entries.remove(entity_key)
           self.sorted_keys_cache = None
         } else {
+          self.multiset_remove_entry(entity_key, e)
           let empty_fks : Array[String] = []
           for fk in e.cells.keys() {
             match e.cells.get(fk) {
@@ -682,7 +828,9 @@ fn SyncStore::apply_entity_internal(
           for fk in empty_fks {
             e.cells.remove(fk)
           }
-          self.entries.set(entity_key, EntityEntry::{ births: kept_births, cells: e.cells, cached_wire_record: None })
+          let updated = EntityEntry::{ births: kept_births, cells: e.cells, cached_wire_record: None, cached_hash: None }
+          self.entries.set(entity_key, updated)
+          self.multiset_add_entry(entity_key, updated)
         }
         true
       }
@@ -697,8 +845,8 @@ fn SyncStore::apply_entity_internal(
         let b_copy = self.intern_clock(lifecycle.birth_ver)
         let _ = self.ctx.insert_dot(bd.actor_id, bd.seq)
         e.births.push(b_copy)
-        e.cached_wire_record = None
         sort_clocks(e.births)
+        self.multiset_refresh_entry(entity_key, e)
         self.add_live_record(LiveDot::Birth(entity_key, b_copy))
         self.revision = self.revision + 1L
         true
@@ -713,6 +861,7 @@ fn SyncStore::apply_entity_internal(
         e.births.push(b_copy)
         self.entries.set(entity_key, e)
         self.sorted_keys_cache = None
+        self.multiset_add_entry(entity_key, e)
         self.add_live_record(LiveDot::Birth(entity_key, b_copy))
         self.revision = self.revision + 1L
         true
@@ -777,7 +926,7 @@ fn SyncStore::apply_cell_internal(
     }
   }
   self.add_live_record(LiveDot::Field(c_copy))
-  e.cached_wire_record = None
+  self.multiset_refresh_entry(cell.entity_key, e)
   self.revision = self.revision + 1L
   true
 }
@@ -803,7 +952,7 @@ pub fn SyncStore::remove_local_field(
         Some(cells) => {
           for cell in cells { self.retire_record(LiveDot::Field(cell)) }
           e.cells.remove(field_key)
-          e.cached_wire_record = None
+          self.multiset_refresh_entry(entity_key, e)
           1
         }
         None => 0
@@ -830,6 +979,7 @@ pub fn SyncStore::remove_local_entity(
   // All removed births' and cells' dots already belong to ctx. Their absence represents the deletion.
   let changed = match self.entries.get(entity_key) {
     Some(e) => {
+      self.multiset_remove_entry(entity_key, e)
       let mut count = e.births.length()
       for birth in e.births { self.retire_record(LiveDot::Birth(entity_key, birth)) }
       for fk in e.cells.keys() {
@@ -1016,9 +1166,15 @@ fn SyncStore::rebuild_indexes(self : SyncStore) -> Unit {
   self.live_dots = Map::new()
   self.ambiguous_dots = 0
   self.sorted_keys_cache = None
+  for i in 0..<4 { self.total_hash[i] = 0UL }
+  for i in 0..<(state_coarse_groups * 4) { self.coarse_hashes[i] = 0UL }
+  self.bucket_hashes = Map::new()
+  self.bucket_keys = Map::new()
   let live : Map[String, Array[Int64]] = Map::new()
   for key in self.entries.keys() {
     if self.entries.get(key) is Some(entry) {
+      entry.cached_hash = None
+      self.multiset_add_entry(key, entry)
       let records : Array[LiveDot] = []
       entry_records(key, entry, records)
       for record in records {
@@ -1252,7 +1408,9 @@ fn SyncStore::append_validated(self : SyncStore, delta : SyncStore) -> ApplyOutc
           }
         }
       }
+      entry.cached_hash = None
       self.entries.set(key, entry)
+      self.multiset_add_entry(key, entry)
     }
   }
   let mut added = 0
@@ -1455,7 +1613,7 @@ fn join_entry(
         new_cells.set(fk, kept_cells)
       }
     }
-    return (Some(EntityEntry::{ births: kept_births, cells: new_cells, cached_wire_record: None }), changed)
+    return (Some(EntityEntry::{ births: kept_births, cells: new_cells, cached_wire_record: None, cached_hash: None }), changed)
   }
   (None, changed)
 }
@@ -1571,15 +1729,143 @@ fn EntityEntry::wire_record(self : EntityEntry, key : String) -> Bytes {
   record
 }
 
-///| Hash the canonical sorted stream of length-prefixed keys and fixed-size digests.
+///| O(1) incremental 256-bit modular-sum multiset hash of all live entities.
 pub fn SyncStore::live_state_digest(self : SyncStore) -> Bytes {
-  let hasher = crypto::Blake3Hasher::new()
-  for key in self.ordered_keys() {
-    if self.entries.get(key) is Some(entry) && entry.births.length() != 0 {
-      hasher.update(entry.wire_record(key))
+  u256_to_bytes(self.total_hash)
+}
+
+///| Return the 64 coarse bucket group digests (`64 * 32 = 2048` bytes).
+pub fn SyncStore::coarse_bucket_digests(self : SyncStore) -> Bytes {
+  let out = Bytes::new(state_coarse_groups * 32)
+  for g in 0..<state_coarse_groups {
+    u256_to_bytes_at(self.coarse_hashes, g * 4, out, g * 32)
+  }
+  out
+}
+
+///| Return the 64 fine bucket digests within coarse group `group` (`64 * 32 = 2048` bytes).
+pub fn SyncStore::fine_bucket_digests(self : SyncStore, group : Int) -> Result[Bytes, SyncError] {
+  if group < 0 || group >= state_coarse_groups {
+    return Err(InvalidArgument("coarse bucket group out of range"))
+  }
+  let out = Bytes::new(state_buckets_per_group * 32)
+  let base = group * state_buckets_per_group
+  for i in 0..<state_buckets_per_group {
+    if self.bucket_hashes.get(base + i) is Some(bh) {
+      u256_to_bytes_at(bh, 0, out, i * 32)
     }
   }
-  hasher.finalize()
+  Ok(out)
+}
+
+///| Return all live entity-birth and cell dots belonging to the specified reconciliation buckets.
+pub fn SyncStore::bucket_live_dots(self : SyncStore, buckets : Array[Int]) -> Array[Dot] {
+  let out : Array[Dot] = []
+  let seen_buckets : Map[Int, Bool] = Map::new()
+  for bucket in buckets {
+    if bucket < 0 || bucket >= state_bucket_count || seen_buckets.get(bucket).is_some() {
+      continue
+    }
+    seen_buckets.set(bucket, true)
+    if self.bucket_keys.get(bucket) is Some(bkeys) {
+      for key in bkeys.keys() {
+        if self.entries.get(key) is Some(entry) {
+          for b in entry.births {
+            out.push(b.dot())
+          }
+          for fk in entry.cells.keys() {
+            if entry.cells.get(fk) is Some(cells) {
+              for cell in cells {
+                out.push(cell.clock.dot())
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+///| Collect live dots in `buckets` up to `max_dots`. Returns `None` if the
+///| number of live dots exceeds `max_dots`, allowing callers to fall back to
+///| paged delta reconciliation without allocating an oversized reply.
+pub fn SyncStore::bucket_live_dots_bounded(
+  self : SyncStore, buckets : Array[Int], max_dots : Int,
+) -> Option[Array[Dot]] {
+  let out : Array[Dot] = []
+  let seen_buckets : Map[Int, Bool] = Map::new()
+  for bucket in buckets {
+    if bucket < 0 || bucket >= state_bucket_count || seen_buckets.get(bucket).is_some() {
+      continue
+    }
+    seen_buckets.set(bucket, true)
+    if self.bucket_keys.get(bucket) is Some(bkeys) {
+      for key in bkeys.keys() {
+        if self.entries.get(key) is Some(entry) {
+          for b in entry.births {
+            if out.length() >= max_dots { return None }
+            out.push(b.dot())
+          }
+          for fk in entry.cells.keys() {
+            if entry.cells.get(fk) is Some(cells) {
+              for cell in cells {
+                if out.length() >= max_dots { return None }
+                out.push(cell.clock.dot())
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  Some(out)
+}
+
+///| Given the peer's live dots for `buckets` and the peer's observed `peer_ctx`,
+///| return a pure-deletion `DeltaBatch` retiring local live dots in `buckets`
+///| that are observed in `peer_ctx` but absent from `peer_live_dots`.
+pub fn SyncStore::retire_missing_in_buckets(
+  self : SyncStore,
+  buckets : Array[Int],
+  peer_live_dots : Array[Dot],
+  peer_ctx : DotContext,
+) -> DeltaBatch {
+  let peer_live : Map[String, Bool] = Map::new()
+  for dot in peer_live_dots {
+    peer_live.set(dot_id_key(dot), true)
+  }
+  let retired : Array[(Bytes, Int64, Int64)] = []
+  let seen_buckets : Map[Int, Bool] = Map::new()
+  for bucket in buckets {
+    if bucket < 0 || bucket >= state_bucket_count || seen_buckets.get(bucket).is_some() {
+      continue
+    }
+    seen_buckets.set(bucket, true)
+    if self.bucket_keys.get(bucket) is Some(bkeys) {
+      for key in bkeys.keys() {
+        if self.entries.get(key) is Some(entry) {
+          for b in entry.births {
+            let bd = b.borrow_dot()
+            if peer_ctx.contains(bd.actor_id, bd.seq) && peer_live.get(dot_id_key(bd)).is_none() {
+              retired.push((bd.actor_id, bd.seq, bd.seq))
+            }
+          }
+          for fk in entry.cells.keys() {
+            if entry.cells.get(fk) is Some(cells) {
+              for cell in cells {
+                let cd = cell.clock.borrow_dot()
+                if peer_ctx.contains(cd.actor_id, cd.seq) && peer_live.get(dot_id_key(cd)).is_none() {
+                  retired.push((cd.actor_id, cd.seq, cd.seq))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  DeltaBatch::{ entities: [], cells: [], ctx: DotContext::from_ranges(retired) }
 }
 
 ///| Export all live entities and cells in canonical sorted order for byte-exact comparison.
