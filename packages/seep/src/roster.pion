@@ -377,6 +377,31 @@ pub fn SignedRoster::copy(self : SignedRoster) -> SignedRoster {
   }
 }
 
+fn SignedRoster::replace_from(self : SignedRoster, other : SignedRoster) -> Unit {
+  self.nodes = other.nodes
+  self.index = other.index
+  self.pending = other.pending
+  self.pinned = other.pinned
+  self.bytes_total = other.bytes_total
+  self.cached = other.cached
+  self.writers = other.writers
+  self.keyshare_index = other.keyshare_index
+}
+
+///| Execute a multi-step roster mutation (e.g. Revoke + EpochAdvance + pin_epoch)
+///| atomically on an isolated copy. The encoding budget is checked before commit;
+///| any error leaves `self` untouched.
+pub fn SignedRoster::apply_atomic[T](
+  self : SignedRoster, mutate : (SignedRoster) -> Result[T, SeepError],
+) -> Result[T, SeepError] {
+  let staged = self.copy()
+  let result = mutate(staged)?
+  if staged.bytes_total > roster_file_limit { return Err(SeepError::Limit) }
+  let _ = staged.encode()?
+  self.replace_from(staged)
+  Ok(result)
+}
+
 pub enum RosterIngest {
   Accepted
   Duplicate
@@ -422,7 +447,53 @@ pub fn SignedRoster::ingest(self : SignedRoster, op : RosterOp) -> Result[Roster
   Ok(RosterIngest::Accepted)
 }
 
+///| Batch-ingest operations while reusing evaluated ancestor views across
+///| concurrent operations that share `(anc, anchor)` and validating signatures
+///| with indexed lookups. Returns the number of newly accepted operations.
+pub fn SignedRoster::ingest_batch(self : SignedRoster, ops : Array[RosterOp]) -> Result[Int, SeepError] {
+  let view_cache : Map[String, RosterEval] = Map::new()
+  let mut accepted = 0
+  for op in ops {
+    if op.group != self.group { return Err(SeepError::Authentication) }
+    if self.index.get(hex(op.id)) is Some(i) {
+      guard self.nodes[i].op is Some(existing) else { continue }
+      if existing.signature != op.signature {
+        guard self.grant_card(op.signer, op.grant) is Some(card) &&
+        card.verify_governance(op_sign_input(self.domain, op.body), op.signature) else {
+          return Err(SeepError::Authentication)
+        }
+        if compare_id(op.signature, existing.signature) < 0 {
+          self.nodes[i] = RosterNode::{..self.nodes[i], op: Some(op)}
+          self.cached = None
+        }
+      }
+      continue
+    }
+    if op.kind == kind_genesis { return Err(SeepError::State) }
+    let mut missing = false
+    for p in op.parents {
+      if self.index.get(hex(p)).is_none() { missing = true }
+    }
+    if !missing && self.index.get(hex(op.anchor)).is_none() { return Err(SeepError::Authentication) }
+    if missing {
+      if self.pending.get(hex(op.id)).is_none() {
+        if self.pending.length() >= roster_pending_limit { return Err(SeepError::Limit) }
+        self.pending.set(hex(op.id), op)
+      }
+      continue
+    }
+    self.verify_and_push_cached(op, Some(view_cache))?
+    accepted = accepted + 1
+    if self.pending.length() > 0 { self.drain_pending_cached(Some(view_cache)) }
+  }
+  Ok(accepted)
+}
+
 fn SignedRoster::drain_pending(self : SignedRoster) -> Unit {
+  self.drain_pending_cached(None)
+}
+
+fn SignedRoster::drain_pending_cached(self : SignedRoster, view_cache : Option[Map[String, RosterEval]]) -> Unit {
   let mut progress = true
   while progress {
     progress = false
@@ -437,7 +508,7 @@ fn SignedRoster::drain_pending(self : SignedRoster) -> Unit {
       }
       if !ready { continue }
       self.pending.remove(k)
-      if self.index.get(k).is_none() && self.verify_and_push(op).is_ok() { progress = true }
+      if self.index.get(k).is_none() && self.verify_and_push_cached(op, view_cache).is_ok() { progress = true }
     }
   }
 }
@@ -524,6 +595,12 @@ fn SignedRoster::delivery(
 }
 
 fn SignedRoster::verify_and_push(self : SignedRoster, op : RosterOp) -> Result[Unit, SeepError] {
+  self.verify_and_push_cached(op, None)
+}
+
+fn SignedRoster::verify_and_push_cached(
+  self : SignedRoster, op : RosterOp, view_cache : Option[Map[String, RosterEval]],
+) -> Result[Unit, SeepError] {
   let parents : Array[Int] = []
   let mut anc_limit = 0
   for p in op.parents {
@@ -538,7 +615,7 @@ fn SignedRoster::verify_and_push(self : SignedRoster, op : RosterOp) -> Result[U
       if a != b && bit_get(self.nodes[b].anc, a) { return Err(SeepError::InvalidFrame) }
     }
   }
-  let (view, anchor) = self.anchored_view(anc, anc_limit, op.signer, op.grant, op.anchor)?
+  let (view, anchor) = self.anchored_view_cached(anc, anc_limit, op.signer, op.grant, op.anchor, view_cache)?
   let (rec_fps, rec_grants, rec_rw, card, role) = self.verify_rule_v(view, anchor, op)?
   if self.bytes_total + op.body.length() + roster_signature_bytes > roster_file_limit { return Err(SeepError::Limit) }
   let epoch_id = if op.kind == kind_epoch { owned(op.id) } else { Bytes::new(0) }
@@ -557,10 +634,30 @@ fn SignedRoster::verify_and_push(self : SignedRoster, op : RosterOp) -> Result[U
 fn SignedRoster::anchored_view(
   self : SignedRoster, set : Bytes, limit : Int, fp : Bytes, grant : Bytes, anchor_id : Bytes,
 ) -> Result[(RosterEval, Int), SeepError] {
+  self.anchored_view_cached(set, limit, fp, grant, anchor_id, None)
+}
+
+fn SignedRoster::anchored_view_cached(
+  self : SignedRoster, set : Bytes, limit : Int, fp : Bytes, grant : Bytes, anchor_id : Bytes,
+  view_cache : Option[Map[String, RosterEval]],
+) -> Result[(RosterEval, Int), SeepError] {
   guard self.node_of(anchor_id) is Some(a) && a < limit && bit_get(set, a) && self.nodes[a].epoch_id.length() == 32 else {
     return Err(SeepError::Authentication)
   }
-  let view = self.evaluate_set(set, limit, Some(a))
+  let view = match view_cache {
+    Some(cache) => {
+      let ck = hex(set) + ":" + limit.to_string() + ":" + a.to_string()
+      match cache.get(ck) {
+        Some(cached_view) => cached_view
+        None => {
+          let computed = self.evaluate_set(set, limit, Some(a))
+          if cache.length() < 64 { cache.set(ck, computed) }
+          computed
+        }
+      }
+    }
+    None => self.evaluate_set(set, limit, Some(a))
+  }
   if self.delivery(set, limit, a, fp, grant, Some(view.keyshares)) == level_none { return Err(SeepError::Authentication) }
   let w = view.epoch_node
   for e in 0..<limit {

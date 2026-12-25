@@ -272,32 +272,32 @@ handoff objects discoverable in the preceding namespace.
 
 ## Sharing
 
-The transport-independent `seep/share-1` protocol uses one frame format for
-main-group and guest peers. The host classifies peers after authenticating their
-per-share Ed25519 pseudonyms. The 97-byte capability contains a version byte,
-32-byte share ID, 32-byte bearer secret, and the publisher's 32-byte public key.
-Share writers keep the matching signing seed in their protected credentials.
-Each 157-byte `ShareHead` contains `SSH1`, flags, version, soft expiry in Unix
-milliseconds, share ID, table size, BLAKE3 table digest and Ed25519 signature.
-Integers are big-endian. Flag bit 0 indicates an expiry, and bit 1 is reserved.
-The highest `(version, head digest)` wins. The table gives the length and all
-256 KiB block digests for each object, sorted by object digest.
+The transport-independent `seep/share-2` protocol uses one frame format for
+main-group and guest peers after authenticating per-share Ed25519 pseudonyms.
+The 97-byte v2 capability (130 base64url chars; v1 rejected with `LegacyFormat`)
+holds version `2`, 32-byte share/job ID, 32-byte bearer secret, and
+`BLAKE3("seep/share-2 pubkey", mldsa87_pk)`. Writers keep the ML-DSA-87 signing
+seed in protected credentials. Each 7,336-byte `ReleaseHead` holds `SSH2`,
+big-endian flags (bit 0 = expiry, bit 1 reserved), job ID, version, `tree_root`,
+`table_root`, expiry in Unix ms, 2,592-byte ML-DSA-87 pubkey, and 4,627-byte
+signature; receivers check the pubkey hash before verifying the signature.
+`ShareSwarm` enforces monotonic `max_installed_version` anti-rollback (highest
+head digest breaks ties). The paged `ShareTable` maps validated relative paths
+to `BlobRef`/`PackedBlobManifest` records committed by `table_root`. Stateless
+`chunk_select_start` / `select_next_chunks` stagger starts per `(node_id,
+digest)` and prefer rarest-first chunks when peer bitmaps are known.
 
-`ShareSwarm` reserves incoming guest data before requesting it, with an 8 MiB
-pool and four blocks per guest. The host releases a reservation after storing or
-discarding the verified block. Corruption disconnects and blacklists the sending
-pseudonym. An incoming guest block on a main-group peer must match the host's
-authenticated application root and block hash. The current unexpired head
-provides the local GC roots. Application roster operations never contain share
-heads or expiries. Encrypted peer exchange is limited to 32 addresses per peer
-per 120 seconds, and LAN discovery tags rotate every five minutes.
+`ShareSwarm` reserves incoming guest data before requesting it (8 MiB pool,
+four blocks per guest) and releases reservations after storing or discarding
+verified blocks; corruption disconnects and blacklists the pseudonym. Main-group
+peers recheck incoming guest blocks against the authenticated root. Unexpired
+heads provide local GC roots; roster operations never carry share heads or
+expiries. PEX is capped at 32 addresses per peer per 120 s, and LAN discovery
+tags rotate every five minutes.
 
-Hosts use `ShareIdentity::tls_client` and `ShareIdentity::tls_server` with
-`ConnectionEntropy` to negotiate mutual Ed25519 raw public keys on
-`seep/share-1`. Both endpoints check the connected pseudonym and exchange
-capability proofs computed with the TLS exporter before admitting the peer
-to the swarm. A discovered server pseudonym can also be pinned in TLS.
-`ShareCapability::bootstrap_slot` gives the share's independent meet/1 slot.
+Hosts use `ShareIdentity::tls_client` / `tls_server` with `ConnectionEntropy`
+for mutual Ed25519 raw public keys on `seep/share-2`, verify capability proofs
+via `EXPORTER-seep/share-2`, and use `ShareCapability::bootstrap_slot` on meet/1.
 
 ## Verification
 

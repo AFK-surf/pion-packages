@@ -115,8 +115,9 @@ pub struct ShareSwarm {
   priv identity : ShareIdentity
   priv role : SharePeerRole
   priv business_root : Option[(Bytes, Int64, Int, Bytes) -> Bool]
-  priv mut head : ShareHead
+  priv mut head : ReleaseHead
   priv mut table : ShareTable
+  priv mut max_installed_version : Int64
   priv peers : Map[String, SharePeer]
   priv blocked : Map[String, Bool]
   priv mut guest_bytes : Int
@@ -125,27 +126,39 @@ pub struct ShareSwarm {
 ///| The main host's business-root callback verifies the object, length, block
 ///| index and hash against its authenticated local application state. A main
 ///| host with no callback cannot download blocks from guests.
+///| `max_installed_version` enforces monotonic anti-rollback across restarts.
 pub fn ShareSwarm::new(
-  capability : ShareCapability, identity : ShareIdentity, role : SharePeerRole, head : ShareHead, table : ShareTable,
+  capability : ShareCapability, identity : ShareIdentity, role : SharePeerRole, head : ReleaseHead, table : ShareTable,
   unix_ms : Int64, business_root : Option[(Bytes, Int64, Int, Bytes) -> Bool] = None,
+  max_installed_version : Int64 = 0L,
 ) -> Result[ShareSwarm, SeepError] {
-  let verified = ShareHead::decode(capability, head.wire, table)?
+  let verified = ReleaseHead::decode(capability, head.wire, table)?
   if !verified.active_at(unix_ms) || identity.share != capability.derive("identity scope", Bytes::new(0), 32) {
     return Err(SeepError::Authentication)
   }
-  Ok(ShareSwarm::{capability, identity, role, business_root, head: verified, table, peers: Map::new(), blocked: Map::new(), guest_bytes: 0})
+  if max_installed_version < 0L || verified.version() < max_installed_version {
+    return Err(SeepError::Authentication)
+  }
+  Ok(ShareSwarm::{
+    capability, identity, role, business_root, head: verified, table,
+    max_installed_version: verified.version(), peers: Map::new(), blocked: Map::new(), guest_bytes: 0,
+  })
 }
 
-pub fn ShareSwarm::head(self : ShareSwarm) -> ShareHead { self.head }
+pub fn ShareSwarm::head(self : ShareSwarm) -> ReleaseHead { self.head }
+pub fn ShareSwarm::table(self : ShareSwarm) -> ShareTable { self.table }
+pub fn ShareSwarm::max_installed_version(self : ShareSwarm) -> Int64 { self.max_installed_version }
 
 pub fn ShareSwarm::install_head(
-  self : ShareSwarm, candidate : ShareHead, table : ShareTable, unix_ms : Int64,
+  self : ShareSwarm, candidate : ReleaseHead, table : ShareTable, unix_ms : Int64,
 ) -> Result[Bool, SeepError] {
-  let verified = ShareHead::decode(self.capability, candidate.wire, table)?
+  let verified = ReleaseHead::decode(self.capability, candidate.wire, table)?
   if unix_ms < 0L { return Err(SeepError::InvalidFrame) }
+  if verified.version() < self.max_installed_version { return Err(SeepError::Authentication) }
   if !verified.supersedes(self.head) { return Ok(false) }
   self.head = verified
   self.table = table
+  self.max_installed_version = verified.version()
   for key in self.peers.keys() {
     guard self.peers.get(key) is Some(peer) else { continue }
     let obsolete : Array[String] = []
@@ -339,4 +352,77 @@ pub fn ShareSwarm::receive(self : ShareSwarm, public_key : Bytes, wire : Bytes, 
       Ok(ShareEffect::DiscoveredPeers(entries))
     }
   }
+}
+
+fn chunk_bitmap_has(bitmap : Bytes, index : Int) -> Bool {
+  index >= 0 && index / 8 < bitmap.length() && ((bitmap[index / 8].to_int() >> (index % 8)) & 1) == 1
+}
+
+///| Deterministic per-(node, object) starting chunk offset:
+///| `BLAKE3("seep/4 chunk start", node_id || digest) mod chunk_count`.
+///| Spreads concurrent downloaders across the object so peers can exchange
+///| distinct chunks instead of all pulling from index 0.
+pub fn chunk_select_start(node_id : Bytes, digest : Bytes, chunk_count : Int) -> Int {
+  if chunk_count <= 1 { return 0 }
+  let h = crypto::blake3_derive_key("seep/4 chunk start", node_id.concat(digest))
+  let v = h.read_u64_be(0)
+  (v % chunk_count.to_int64().to_uint64()).to_int()
+}
+
+///| Stateless chunk selection shared by the sync engine and Connect share hosts.
+///|
+///| - Computes a per-(node, object) start offset via `chunk_select_start`.
+///| - Skips chunks already present in `have_bitmap` (LSB-first bitset).
+///| - When `peer_bitmaps` are provided, orders available missing chunks
+///|   rarest-first, breaking ties by circular distance from the start offset.
+///|   No new bitmap wire frame is introduced; callers pass whatever peer
+///|   availability state they already know (or an empty array).
+pub fn select_next_chunks(
+  node_id : Bytes,
+  digest : Bytes,
+  chunk_count : Int,
+  have_bitmap : Bytes,
+  peer_bitmaps : Array[Bytes],
+  max_picks : Int,
+) -> Array[Int] {
+  if chunk_count <= 0 || max_picks <= 0 { return [] }
+  let start = chunk_select_start(node_id, digest, chunk_count)
+  if peer_bitmaps.length() == 0 {
+    let out : Array[Int] = []
+    for step in 0..<chunk_count {
+      if out.length() >= max_picks { break }
+      let idx = (start + step) % chunk_count
+      if !chunk_bitmap_has(have_bitmap, idx) { out.push(idx) }
+    }
+    return out
+  }
+  // Collect missing chunks in circular order from `start`, recording their
+  // peer availability count (`1..=peer_bitmaps.length()`).
+  let candidates : Array[(Int, Int)] = []
+  for step in 0..<chunk_count {
+    let idx = (start + step) % chunk_count
+    if chunk_bitmap_has(have_bitmap, idx) { continue }
+    let mut avail = 0
+    for pb in peer_bitmaps {
+      if chunk_bitmap_has(pb, idx) { avail = avail + 1 }
+    }
+    if avail > 0 { candidates.push((avail, idx)) }
+  }
+  // Bucket by rarity (`1..=peer_bitmaps.length()`) to preserve exact circular
+  // tie-break order in O(chunk_count * peer_count) time.
+  let max_avail = peer_bitmaps.length()
+  let buckets : Array[Array[Int]] = []
+  for _ in 0..<(max_avail + 1) { buckets.push([]) }
+  for pair in candidates {
+    let (avail, idx) = pair
+    buckets[avail].push(idx)
+  }
+  let out : Array[Int] = []
+  for avail in 1..<(max_avail + 1) {
+    for idx in buckets[avail] {
+      if out.length() >= max_picks { return out }
+      out.push(idx)
+    }
+  }
+  out
 }
