@@ -8,8 +8,9 @@ logical clock, wall-clock milliseconds, and local inventory.
 
 - `put` creates a new birth for every content or metadata edit. Pass the dot of
   the version that the edit was based on. The delta retires the observed
-  versions that share its content. The caller reserves five consecutive sequence numbers from the supplied
-  birth sequence and applies the whole delta with `apply_batch_checked`.
+  versions that share its content. Each version uses two consecutive dots: one
+  birth and one `"entry"` cell (`AnnotatedBlob(blob_ref, meta)` for files,
+  `Bytes(meta)` for directories and symlinks). Apply with `apply_batch_checked`.
 - `delete` retires the observed content group at the given path and birth.
   Pass the original entity path and projected birth to discard a conflict.
   An incomplete birth is retired individually.
@@ -17,15 +18,13 @@ logical clock, wall-clock milliseconds, and local inventory.
   destination in one delta. Pass `dest_base` to replace an observed destination
   content group. Concurrent destination writes remain available for projection.
 - `keep_conflict` copies the selected version into a fresh birth with a clock
-  above the current main version. It retires the selected and main content groups.
+  above the current main version (`main.hlc_ms + 1` when the main winner came
+  from a fast-clock device). It retires the selected and main content groups.
 
-Each birth carries content, size, mtime in nanoseconds, and executable status.
-The content field's type identifies a directory, symlink, or regular file.
+Each `"entry"` cell encodes kind, size, `mtime_ns`, and POSIX mode bits (`mode`).
 Regular files retain a typed `dstate_sync::BlobRef` for transport and collection.
-Every field has a fixed sequence offset under its birth. A partially received
-version sets `Projection.complete` to false. The host must defer materializing
-or deleting that path until projection is complete. A complete projection with
-no winner represents an absent path.
+A birth without its `"entry"` cell sets `Projection.complete` to false; the host
+defers materializing or deleting that path until projection is complete.
 
 ## Local projection
 
@@ -40,9 +39,12 @@ from scanned edits, and materializes them with a no-replace file operation.
 The caller also handles filesystem-specific path aliases and symlink behavior.
 Conflict projection itself has no state mutation or replication side effects.
 
-Entity keys are relative and slash-separated. Empty segments, dot segments,
-NUL, backslashes, and colons are rejected. Reserved control names
-`.seepignore`, `.seep-trash`, and `.seep-tmp-*` are excluded throughout the
+Entity keys are UTF-8 NFC relative paths separated by `/`. Empty segments, `.`,
+`..`, NUL, and `\` are rejected. `project_paths` deterministically resolves
+case-insensitive and file-vs-directory prefix collisions without mutating CRDT
+keys, and `windows_path_issue` flags Windows-reserved names or characters for
+host issue reporting. Reserved control names `.seepignore`, `.seep-trash`, and
+`.seep-tmp-*` are matched ASCII case-insensitively and excluded throughout the
 tree. Ignore matching uses the glob package's Git-style parent rules, with one
 rule file per directory.
 

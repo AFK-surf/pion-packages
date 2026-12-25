@@ -6,10 +6,9 @@ Pure-Pion, zero-`World`, Wasm32-compatible decentralized Causal `DotStore` Delta
 
 - **`clock.pion`**: Signed record-domain logical clock (`WriteOrigin`, `Dot`, `RecordClock`, `HlcClock`) with strict total order (`compare_clock`, `#verify` primitives), consecutive per-actor causal dots, isolated per-record advancement bounded to `+24h` / `< Int64::MAX` (falling back to local time on extreme/poisoned remote clocks without poisoning local physical time), and `HlcClock::recover` persisted high-water recovery preventing `dev_seq` reuse across same-ms restarts and backward wall-clock jumps.
 - **`crdt.pion`**: Standard Causal `DotStore` Delta-State CRDT (`SyncStore = (entries, ctx : DotContext)`) with mathematically associative/commutative/idempotent `(S1, C1) ⊔ (S2, C2)` join, distinct-dot invariants, zero-tombstone deletion, atomic `apply_ordered_batch`, and defensive `Bytes` copying.
-- **`frontier.pion`**: Per-device single-writer cursor/progress slots (`ProgressSlot`, `ProgressTracker`, `FrontierState`) computing the maximal causal frontier via transitive `seen_map` closure, indirect self-seq validation, and commutative same-`(actor, seq)` merges without wall-clock comparisons.
-- **`roster.pion`**: Decentralized remove-wins membership roster (`Roster`, `RosterEntry`, `MemberRole`, `MemberStatus`) with deterministic `(epoch, issuer, sorted_members)` tie-breaking, deep-copied member accessors, `Int64::MAX` overflow guards, persistent single-use invite redemption (`InviteLedger::restore` / `export_redeemed`), and directed per-epoch envelopes (`EpochEnvelope`).
-- **`reconcile.pion`**: Exact interval-based `DotContext` (`floor` + sorted disjoint closed intervals with `O(n + m log m)` `subtract_dots` — linear two-pointer diff and linear normalized writeback after sorting excluded dots — and linear two-pointer `is_subset_of`), exact Causal Delta extraction (`extract_delta_ctx` = `C_src \ ((L_src \ L_carried) ∩ C_dst)`, retaining carried parent `birth_dot`s for outgoing new cells), and atomic two-phase BLAKE3-verified `CatalogManifest` reconciliation (`plan_drawer_reconcile` → `extract_entities` → local-conflict & staging-verified `commit_manifest_sync`) with opaque deep-copying `VerifiedManifest` and full-header/`remote_vv`/`remote_ctx` hashing.
-- **`blob_manifest.pion`**: Pure Sans-IO content-addressed chunk manifest (`BlobManifest`) with overflow-safe chunking, BLAKE3 chunk verification, missing-chunk diffing, deduplication, and completion checks.
+- **`reconcile.pion`**: Exact interval-based `DotContext` (`floor` + sorted disjoint closed intervals with binary `DCX4` codec, `O(n + m log m)` `subtract_dots`, and linear two-pointer `is_subset_of`), exact Causal Delta extraction (`extract_delta_ctx`), and `extract_range_delta`.
+- **`fastcdc.pion`**: Pure-Pion FastCDC 256 KiB content-defined chunker (min 64 KiB, avg 256 KiB, max 1 MiB).
+- **`blob_manifest.pion`**: Pure Sans-IO content-addressed variable-length chunk manifest (`PackedBlobManifest`, 77-byte `BlobRef`, paged `[hash32 | len_u32_be]` encoding, and BLAKE3 chunk verification).
 
 ## Applying updates
 
@@ -56,14 +55,12 @@ full live set, including concurrent versions that are hidden in the projection.
 
 ### Blob references
 
-A `BlobRef` holds the payload digest, byte length, chunk size, and manifest root.
-`BlobManifest::blob_ref` derives the root from the content digest, sizes, and
-ordered chunk digests. Empty payloads have an empty chunk list. The reference
-has a fixed-width encoding via `BlobRef::canonical_bytes` and `BlobRef::decode`.
+A `BlobRef` holds the payload digest, byte length, chunk count, chunking profile, and paged manifest root.
+`PackedBlobManifest::blob_ref` derives the root from the header and page hashes.
+Empty payloads have zero chunks. The reference has a fixed 77-byte encoding via `BlobRef::canonical_bytes` and `BlobRef::decode`.
 
 `live_blob_digests` returns the sorted, deduplicated digests of all surviving
-blob cells, including hidden versions. Callers with exhaustive `CellValue`
-matches need to handle the new `BlobRef` variant.
+blob cells (`BlobRef` and `AnnotatedBlob`), including hidden versions.
 
 ## Verification
 

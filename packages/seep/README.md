@@ -58,7 +58,9 @@ sync, protocol work and local durability; also check missing chunks, write queue
 
 Sync uses ALPN `seep/4` and pairing uses `seep/pair-4`. `set_connection_limits` sets active-peer/pending-handshake caps
 (default 256/128). Bound sync streams stay open across idle periods; streams with an unanswered `Want` time out after
-10s without received bytes. All connections use mutual Ed25519 RPK TLS 1.3 and `X25519MLKEM768` without resumption.
+10s without received bytes. Any transport must report `StreamClosed` within finite time after silent peer disconnect, as
+the engine only applies the 10s timeout to streams with in-flight requests. All connections use mutual Ed25519 RPK TLS 1.3
+and `X25519MLKEM768` without resumption.
 
 ## Wire contracts
 
@@ -200,12 +202,10 @@ Sync uses ALPN `seep/4` and pairing uses `seep/pair-4`. `set_connection_limits` 
   A control stream for a removed member carries only the history through its
   removal. A control stream for a current member waiting for keys carries
   its roster diff, including any signed KeyShare.
-- **Blobs.** Inline values are at most 16 KiB. Manifests use BLAKE3 and 256 KiB logical chunks.
-  Offers omit blob entries. `ManifestQuery` (Want 8) requests availability and optional hashes.
-  `ManifestPage` (Data 9) is at most 256 KiB including its header. The ordered hashes must match the BlobRef
-  before the engine uses the manifest. Pulls are capped at 1,048,576 chunks (256 GiB). Continuation frames carry
-  whole chunks. `set_swarm_limits` configures a 32–64 chunk window (default 32) and 16–32 MiB shared payload
-  credit (default 16 MiB). Both roles can seed.
+- **Blobs.** Inline values are at most 16 KiB. Manifests use BLAKE3 and FastCDC 256 KiB chunks (64 KiB–1 MiB).
+  Offers omit blob entries. `ManifestQuery` (Want 12) and `ManifestPage` (Data 13, up to 4,096 `[hash32 | len_u32_be]` entries)
+  verify page hashes against `BlobRef.manifest_root` before use; continuation frames carry whole chunks.
+  `set_swarm_limits` configures a 32–64 chunk window (default 32) and 16–32 MiB credit (default 16 MiB). Both roles can seed.
 - **Rendezvous.** TCP starts with
   `"SEEP" | 01 | l/d | flags | 00 | slot[32] | [mac[16]]`. WebSocket uses
   `/v1/meet/<64hex>?r=l|d[&m=<32hex>]` on an endpoint such as
