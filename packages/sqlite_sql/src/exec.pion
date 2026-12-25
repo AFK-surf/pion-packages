@@ -2297,6 +2297,7 @@ fn try_exec_streaming_agg[C : ReadCatalog](
   skip_offset : Option[Array[Int]],
   params : QueryParams,
   ctx : EvalCtx,
+  core_opt : Option[PreparedSelectCore] = None,
 ) -> Result[Option[(QueryResult, Array[(Affinity, sqlite_verify_core::Collation)], Array[Array[Int]])], SqlError] {
   guard stmt.from is Some(tref) else { return Ok(None) }
   guard tref is RefTable(None, table_name, alias_opt, hint) && !(hint is IndexedBy(_)) && !(hint is NotIndexed) else { return Ok(None) }
@@ -2358,6 +2359,7 @@ fn try_exec_streaming_agg[C : ReadCatalog](
   }
   let eval_where = match bound_where_opt { Some(_) => bound_where_opt; None => bind_opt_expr(resolved_where, schema_cols) }
   let where_filter = WhereFilter::from_opt(eval_where, schema_cols)
+  let mut stop_after_one = false
   let step_row = fn(r : Row, check_where : Bool) -> Result[Bool, SqlError] {
     tick_vm_step(ctx.ext)?
     let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
@@ -2400,35 +2402,42 @@ fn try_exec_streaming_agg[C : ReadCatalog](
         }
       }
     }
-    Ok(true)
+    Ok(!stop_after_one)
   }
   let mut scanned = false
   if resolved_where is Some(pred) && is_false_literal(pred) {
     scanned = true
   }
-  if !scanned {
-    if try_extract_rowid_lookup(schema, alias, resolved_where, params) is Some(rid) {
-      let row_opt = match (ctx.ext.get_row_by_rowid_projected, needed_mask) {
-        (Some(pf), Some(mask)) => pf(table_name, rid, mask)?
-        _ => catalog.get_row_by_rowid(table_name, rid)?
-      }
-      if row_opt is Some(r) { let _ = step_row(r, true)? }
-      scanned = true
-    }
-    if !scanned && rowid_conjunct_key(schema, alias, resolved_where, schema_cols, params, ctx.ext) is Some(key) {
-      if key is Some(rid) && fetch_row_by_rowid(catalog, table_name, rid, needed_mask, ctx.ext)? is Some(r) {
-        let _ = step_row(r, true)?
-      }
-      scanned = true
-    }
-  }
-  if !scanned && scan_select_rowid_in(catalog, schema, alias, schema_cols, resolved_where,
-    needed_mask, [], None, None, None, params, ctx, [])? is Some(rows) {
-    for row in rows { let _ = step_row(Row::{ rowid: row.table_rowids[0].2, values: row.values }, false)? }
+  let rowid_need = cached_rowid_min_max_need(stmt, schema, alias, ctx.ext, core_opt)
+  if !scanned && rowid_need.take_end && resolved_where is None && !schema.without_rowid {
+    stop_after_one = true
+    scan_rowid_range_each(catalog, table_name, None, None, rowid_need.order is Some(true), needed_mask, ctx, fn(r) { step_row(r, false) })?
     scanned = true
   }
+  let (rowid_terms, rowid_cand) = if !scanned {
+    prepare_rowid_site(catalog, schema, alias, resolved_where, schema_cols, rowid_need, ctx, core_opt)
+  } else { ([], []) }
+  let mut deferred_fallible_pt = false
+  if !scanned && rowid_cand.length() > 0 {
+    if rowid_point_is_infallible(rowid_terms, rowid_cand) {
+      scanned = try_stream_rowid_point(catalog, table_name, rowid_terms, rowid_cand, schema_cols, needed_mask, params, ctx, step_row)?
+    } else { deferred_fallible_pt = true }
+  }
   if !scanned {
-    if plan_secondary_index_access(catalog, schema, alias, resolved_where, schema_cols, params, ctx, select_for_covering=Some(stmt)) is Some(plan) {
+    let (sec_plan_opt, no_rows) = plan_secondary_index_access_runtime(catalog, schema, alias, resolved_where, schema_cols, params, ctx, select_for_covering=Some(stmt), needed_for_covering=needed_mask)?
+    if no_rows { scanned = true }
+    else if deferred_fallible_pt {
+      scanned = try_stream_rowid_point(catalog, table_name, rowid_terms, rowid_cand, schema_cols, needed_mask, params, ctx, step_row, where_clause=resolved_where)?
+    }
+    if !scanned && rowid_cand.length() > 0 {
+      let sec_has_eq = match sec_plan_opt { Some(sp) => sp.eq_prefix.length() > 0; None => false }
+      if resolve_rowid_nonpoint(catalog, table_name, rowid_terms, rowid_cand, schema_cols, params, ctx, [], skip_if_no_order=sec_has_eq, where_clause=resolved_where)? is Some((choice, keys)) {
+        if rowid_need.take_end { stop_after_one = true }
+        stream_rowid_choice(catalog, table_name, alias, schema_cols, choice, keys, rowid_need, resolved_where, eval_where, needed_mask, params, ctx, step_row)?
+        scanned = true
+      }
+    }
+    if !scanned && sec_plan_opt is Some(plan) {
       let mut fast_counted = false
       if plan.all_where_consumed && ctx.ext.count_index_range is Some(count_fn) {
         let mut ix_meta : Option[IndexMeta] = None
@@ -2540,6 +2549,12 @@ fn try_exec_streaming_agg[C : ReadCatalog](
         scanned = true
       }
     }
+  }
+  if !scanned && rowid_need.take_end && find_rowid_order_choice(rowid_cand) is Some(ord_choice) &&
+  (resolved_where is None || (resolved_where is Some(w) && predicate_is_pure_infallible(w, ctx.ext))) {
+    stop_after_one = true
+    scan_rowid_range_each(catalog, table_name, None, None, ord_choice.reverse, needed_mask, ctx, fn(r) { step_row(r, true) })?
+    scanned = true
   }
   if !scanned {
     match (resolved_where, ctx.ext.scan_table_filtered_projected_each, output_mask) {
@@ -2788,7 +2803,7 @@ fn execute_select_core_full[C : ReadCatalog](
     if try_exec_streaming_agg(
       catalog, stmt, schema_cols, out_names, proj_exprs, aliases, out_meta, resolved_where,
       cached_bound_where_opt(setup.core, schema_cols),
-      limit_opt, eff_offset_n, skip_offset, params, ctx,
+      limit_opt, eff_offset_n, skip_offset, params, ctx, core_opt=Some(setup.core),
     )? is Some(res) {
       return Ok(res)
     }
@@ -2850,6 +2865,7 @@ fn execute_select_core_full[C : ReadCatalog](
             expression_covering=if !is_agg && !has_window && tref is RefTable(_, _, _, _) { Some((stmt, covering_expressions)) } else { None },
             aggregate_covering_select=if is_agg && !has_window { Some(stmt) } else { None },
             distinct_ordered=distinct_ordered,
+            core_opt=if tref is RefTable(_, _, _, _) { Some(setup.core) } else { None },
           )?
         }
       }
@@ -3728,6 +3744,7 @@ fn eval_from_ctx[C : ReadCatalog](
   single_table_select : Bool = false,
   bound_where : Option[Expr] = None,
   distinct_ordered : Array[Bool] = [false],
+  core_opt : Option[PreparedSelectCore] = None,
 ) -> Result[(BoundSource, Bool), SqlError] {
   match tref {
     RefTable(schema_opt, table_name, alias_opt, hint) => {
@@ -3975,92 +3992,78 @@ fn eval_from_ctx[C : ReadCatalog](
             }
           }
           let use_secondary_index = !(hint is NotIndexed)
+          let _ = single_table_select
           if use_secondary_index || has_rid {
-            match try_extract_rowid_lookup(schema, alias, where_clause, params) {
-              Some(rid) => {
-                if order_by_all_in_table(schema, alias, cols, order_by) {
-                  if order_by_satisfied_out is Some(box) { box[0] = true }
-                }
-                if group_by.length() > 0 {
-                  if group_by_satisfied_out is Some(box) { box[0] = true }
-                }
-                let row_opt = match (ctx.ext.get_row_by_rowid_projected, index_needed_mask) {
-                  (Some(pf), Some(mask)) => pf(table_name, rid, mask)?
-                  _ => catalog.get_row_by_rowid(table_name, rid)?
-                }
-                match row_opt {
-                  Some(r) =>
-                  eval_rows.push(EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] })
-                  None => ()
-                }
-                return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, false))
-              }
-              None => ()
+            let rowid_min_max = match aggregate_covering_select { Some(sel) => rowid_min_max_need(sel, schema, alias, ctx.ext); None => None }
+            if rowid_min_max is Some(rmm) && where_clause is None && has_rid && !(hint is IndexedBy(_)) {
+              return eval_bare_rowid_min_max_source(catalog, table_name, alias, has_rid, cols, rmm, index_needed_mask, params, ctx)
             }
-            if rowid_conjunct_key(schema, alias, where_clause, cols, params, ctx.ext) is Some(key) {
-              if order_by_all_in_table(schema, alias, cols, order_by) && order_by_satisfied_out is Some(box) { box[0] = true }
-              if group_by.length() > 0 && group_by_satisfied_out is Some(box) { box[0] = true }
-              if key is Some(rid) &&
-              fetch_row_by_rowid(catalog, table_name, rid, index_needed_mask, ctx.ext)? is Some(r) {
-                let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+            let no_need = rowid_min_max is None && order_by.length() == 0 && early_stop_limit is None && order_by_limit is None
+            let rowid_need = make_from_site_need(rowid_min_max, no_need, schema, alias, cols, order_by, group_by, early_stop_limit, order_by_limit)
+            let mut rowid_prepared = false
+            let mut deferred_fallible_pt = false
+            let mut rowid_terms : Array[SargTerm] = []
+            let mut rowid_cand : Array[AccessChoice] = []
+            let pt = if no_need && core_opt is Some(c) && c.cached_rowid_need_key == 0 && c.cached_rowid_choices is Some(ch) && core_matches_rowid_cache(c, where_clause) {
+              rowid_prepared = true
+              rowid_terms = c.cached_rowid_terms.unwrap_or([])
+              rowid_cand = ch
+              if ch.length() == 0 || (ch[0].eq is Some(0) && rowid_terms[0].facts.effect is Infallible) || rowid_point_is_infallible(rowid_terms, rowid_cand) {
+                resolve_rowid_point_id(catalog, rowid_terms, rowid_cand, cols, params, ctx)?
+              } else { deferred_fallible_pt = true; RpNone }
+            } else {
+              let cache_ok = match core_opt { Some(c) => core_matches_rowid_cache(c, where_clause); None => false }
+              let first_call = match core_opt { Some(c) => cache_ok && c.cached_rowid_need_key == -1; None => true }
+              let fp = if no_need && first_call { try_fast_rowid_point_direct(schema, alias, where_clause, params, ctx.ext) } else { RpNone }
+              if !(fp is RpNone) {
+                if cache_ok && core_opt is Some(c) { c.cached_rowid_need_key = -2 }
+                fp
+              } else if no_need && where_clause is Some(w) && fast_has_rowid_point(schema, alias, w) is Some(false) {
+                RpNone
+              } else {
+                rowid_prepared = true
+                let (rt, rc) = prepare_rowid_site(catalog, schema, alias, where_clause, cols, rowid_need, ctx, core_opt)
+                rowid_terms = rt
+                rowid_cand = rc
+                if rowid_point_is_infallible(rowid_terms, rowid_cand) { resolve_rowid_point_id(catalog, rowid_terms, rowid_cand, cols, params, ctx)? }
+                else { deferred_fallible_pt = true; RpNone }
+              }
+            }
+            if !(pt is RpNone) {
+              if !no_need { return finish_rowid_point_source(catalog, schema, table_name, alias, has_rid, cols, pt, where_clause, bound_where, order_by, group_by, order_by_satisfied_out, group_by_satisfied_out, early_stop_limit, index_needed_mask, params, ctx) }
+              let eval_rows : Array[EvalRow] = []
+              if pt is RpHit(rid) && fetch_row_by_rowid(catalog, table_name, rid, index_needed_mask, ctx.ext)? is Some(r) {
                 tick_vm_step(ctx.ext)?
-                // A join evaluates ON for every row it is handed, so the other
-                // conjuncts are applied here and not left to the caller.
-                let bound = match bound_where { Some(_) => bound_where; None => bind_opt_expr(where_clause, cols) }
-                if bound is Some(w) && eval_predicate(catalog, w, cols, er, None, params, ctx.with_row_subtypes([]))? { eval_rows.push(er) }
+                let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+                let bw = match bound_where { Some(_) => bound_where; None => bind_opt_expr(where_clause, cols) }
+                if bw is None || (bw is Some(w) && eval_predicate(catalog, w, cols, er, None, params, ctx.with_row_subtypes([]))?) { eval_rows.push(er) }
               }
               return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: eval_rows, row_subtypes: [] }, true))
             }
-            if single_table_select && hint is NoIndexHint &&
-            scan_select_rowid_in(catalog, schema, alias, cols, where_clause, index_needed_mask,
-              order_by, early_stop_limit, order_by_limit, order_by_satisfied_out, params, ctx, visited_views)? is Some(rows) {
-              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, true)], rows, row_subtypes: [] }, true))
-            }
-            let rowid_range_opt = plan_rowid_range_access(
-              catalog,
-              schema,
-              alias,
-              where_clause,
-              cols,
-              params,
-              ctx,
-              order_by=order_by,
-            )
+            let where_prog = match core_opt { Some(c) => Some(c.where_prog); None => None }
             // CBO secondary index selection (using `sqlite_verify_core::index_usable` + `sqlite_stat1`).
-            let (sec_plan_opt, no_rows) = if hint is NotIndexed { (None, false) } else { plan_secondary_index_access_runtime(
-              catalog,
-              schema,
-              alias,
-              where_clause,
-              cols,
-              params,
-              ctx,
-              order_by=order_by,
-              group_by=group_by,
-              has_limit=order_by_has_limit,
+            let skip_sec = hint is NotIndexed || (rowid_cand.length() > 0 && rowid_cand[0].multi is Some(_) && where_clause is Some(w) && !(w is Binary(And, _, _)) && order_by.length() == 0 && group_by.length() == 0)
+            let (sec_plan_opt, no_rows) = if skip_sec { (None, false) } else { plan_secondary_index_access_runtime(
+              catalog, schema, alias, where_clause, cols, params, ctx,
+              order_by=order_by, group_by=group_by, has_limit=order_by_has_limit,
               select_for_covering=if aggregate_covering_select is Some(_) { aggregate_covering_select } else { covering_select(expression_covering) },
               needed_for_covering=index_needed_mask,
             )? }
-            if no_rows {
-              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: [], row_subtypes: [] }, true))
+            if no_rows { return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows: [], row_subtypes: [] }, true)) }
+            if deferred_fallible_pt {
+              let pt2 = resolve_rowid_point_id(catalog, rowid_terms, rowid_cand, cols, params, ctx, where_clause=where_clause)?
+              if !(pt2 is RpNone) { return finish_rowid_point_source(catalog, schema, table_name, alias, has_rid, cols, pt2, where_clause, bound_where, order_by, group_by, order_by_satisfied_out, group_by_satisfied_out, early_stop_limit, index_needed_mask, params, ctx) }
             }
-            if rowid_range_opt is Some(rp) {
-              let sec_beats_rowid = match sec_plan_opt {
-                Some(sp) => sp.eq_prefix.length() > 0 && !rp.order_by_satisfied
-                None => false
-              }
-              if !sec_beats_rowid {
-                if rp.order_by_satisfied {
-                  if order_by_satisfied_out is Some(box) { box[0] = true }
-                }
-                let eff_limit = if rp.order_by_satisfied {
-                  match early_stop_limit { Some(l) => Some(l); None => order_by_limit }
-                } else {
-                  early_stop_limit
-                }
-                let rows = if rp.empty { [] } else { scan_ordered_rowid_rows(catalog, table_name, alias, cols, rp, where_clause, eff_limit, index_needed_mask, params, ctx)? }
-                return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
-              }
+            let sec_has_eq = match sec_plan_opt { Some(sp) => sp.eq_prefix.length() > 0; None => false }
+            if !rowid_prepared && !sec_has_eq {
+              let (rt, rc) = prepare_rowid_site(catalog, schema, alias, where_clause, cols, rowid_need, ctx, core_opt)
+              rowid_terms = rt
+              rowid_cand = rc
+            }
+            if rowid_cand.length() > 0 && resolve_rowid_nonpoint(catalog, table_name, rowid_terms, rowid_cand, cols, params, ctx, visited_views, skip_if_no_order=sec_has_eq, where_clause=where_clause)? is Some((choice, keys)) {
+              if choice.order_ok && order_by_satisfied_out is Some(box) { box[0] = true }
+              let rows = run_rowid_choice(catalog, table_name, alias, cols, choice, keys, rowid_need, where_clause, bound_where, where_prog, early_stop_limit, index_needed_mask, params, ctx)?
+              return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
             }
             if use_secondary_index && select_index_in_rows(
               catalog, schema, alias, cols, where_clause, params, ctx, sec_plan_opt,
@@ -4177,12 +4180,16 @@ fn eval_from_ctx[C : ReadCatalog](
               }
               None => ()
             }
-            if try_scan_rowid_order_rows(
-              catalog, schema, table_name, alias, cols, where_clause, order_by, group_by,
-              early_stop_limit, order_by_limit, order_by_satisfied_out, index_needed_mask, params, ctx,
-              is_not_indexed=hint is NotIndexed,
-            )? is Some(ordered) {
-              return Ok((ordered, true))
+            if find_rowid_order_choice(rowid_cand) is Some(ord_choice) {
+              let allow_order = (!rowid_need.take_end && hint is NotIndexed) ||
+              where_clause is None || (where_clause is Some(w) && predicate_is_pure_infallible(w, ctx.ext))
+              if allow_order {
+                if !rowid_need.take_end && order_by_satisfied_out is Some(box) { box[0] = true }
+                if rowid_need.take_end || ord_choice.reverse || rowid_need.limit is Some(_) {
+                  let rows = run_rowid_choice(catalog, table_name, alias, cols, ord_choice, RkOrderScan, rowid_need, where_clause, bound_where, where_prog, early_stop_limit, index_needed_mask, params, ctx)?
+                  return Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
+                }
+              }
             }
           }
           let is_vtab = ext_is_vtab(ctx.ext, table_name)

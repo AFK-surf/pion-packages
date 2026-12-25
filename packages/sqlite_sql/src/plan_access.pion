@@ -1,9 +1,39 @@
-///| Unified addressable-term extraction (`SargTerm`) and slot-based independent
-///| scalar subquery classification for secondary-index access planning.
+///| Unified addressable-term extraction (`SargTerm`), slot-based independent
+///| subquery classification, and rowid keyspace enumeration (`AccessChoice`).
 ///|
-///| `sarg_terms` and its helpers depend only on statement and schema metadata
-///| (never on `QueryParams`, rows, or execution context), so the same analysis
-///| can later move to prepare time (`T4c`).
+///| Everything in this file depends only on statement and schema metadata
+///| (never on `QueryParams`, rows, `EvalCtx`, or `OuterScope`), so the same
+///| analysis can later move to prepare time (`T4c`).
+
+enum KeySpace {
+  Rowid
+}
+
+struct SiteNeed {
+  order : Option[Bool]
+  limit : Option[Int64]
+  take_end : Bool
+}
+
+fn SiteNeed::empty() -> SiteNeed {
+  SiteNeed::{ order: None, limit: None, take_end: false }
+}
+
+struct AccessChoice {
+  space : KeySpace
+  eq : Option[Int]
+  multi : Option[Int]
+  lowers : Array[(Int, Bool)]
+  uppers : Array[(Int, Bool)]
+  order_ok : Bool
+  reverse : Bool
+}
+
+enum KeyOutcome {
+  Key(Value, Bool)
+  Empty
+  Unusable
+}
 
 enum KeySource {
   KeySimple
@@ -12,11 +42,18 @@ enum KeySource {
   KeyJoinExpr
   KeyRowFree
   KeyScalar(Int)
+  KeyList(Array[Expr])
+  KeySet(Option[Int])
 }
 
 enum SargOp {
   SargEq
   SargIs
+  SargLt
+  SargLe
+  SargGt
+  SargGe
+  SargIn
 }
 
 struct SargTerm {
@@ -59,6 +96,32 @@ fn independent_scalar_expr_slot[C : ReadCatalog](
     Subquery(sub) => independent_scalar_slot(catalog, sub, outer, ctes, ext)
     _ => None
   }
+}
+
+///| Whether an `IN (SELECT ...)` subquery is uncorrelated and single-column.
+///| Returns `Some(Some(slot))` when it also has a once-cache slot, `Some(None)`
+///| when it is uncorrelated but volatile (executed once without caching).
+fn independent_in_subquery[C : ReadCatalog](
+  catalog : C,
+  sub : SelectStmt,
+  outer : Array[OuterMeta],
+  ctes : Array[CteTable],
+  ext : CatalogExtHooks,
+  planned_cores : Array[PreparedSelectCore],
+) -> Option[Option[Int]] {
+  if sub.update_cache_slot is Some(slot) {
+    if validate_select_ncols_ctx(catalog, sub, outer, ctes, [], ext) is Ok(1) {
+      return Some(Some(slot))
+    }
+    return None
+  }
+  if sub.plan_slot is Some(cslot) && cslot >= 0 && cslot < planned_cores.length() &&
+  planned_cores[cslot].in_subquery_independent {
+    if planned_cores[cslot].out_names.length() == 1 {
+      return Some(None)
+    }
+  }
+  None
 }
 
 ///| Resolves a non-local column against enclosing outer scopes (caller already
@@ -109,6 +172,16 @@ fn join_driver_expr_meta(
   predicate_probe_expr_safe(bound, ext, column_ok, allow_fallible=true) && uses_outer[0]
 }
 
+fn flip_sarg_op(op : SargOp) -> SargOp {
+  match op {
+    SargLt => SargGt
+    SargLe => SargGe
+    SargGt => SargLt
+    SargGe => SargLe
+    other => other
+  }
+}
+
 fn classify_sarg_term[C : ReadCatalog](
   catalog : C,
   conj : Int,
@@ -138,7 +211,7 @@ fn classify_sarg_term[C : ReadCatalog](
     })
   }
   if !expr_refs_current_table(key, cols) { return None }
-  if op is SargEq && value_inner is Subquery(sub) {
+  if !(op is SargIs) && value_inner is Subquery(sub) {
     if independent_scalar_slot(catalog, sub, outer, ctes, ext) is Some(slot) {
       return Some(SargTerm::{
         conj,
@@ -146,7 +219,7 @@ fn classify_sarg_term[C : ReadCatalog](
         op,
         value,
         source: KeyScalar(slot),
-        facts: ExprFacts::leaf(Infallible, 0),
+        facts: ExprFacts::leaf(HasSubquery, 0),
         flipped,
       })
     }
@@ -199,8 +272,8 @@ fn classify_sarg_term[C : ReadCatalog](
     } else {
       None
     }
-  } else if op is SargEq && facts.local_mask == 0L && !(value is RowValue(_)) &&
-  facts.allows(Speculative, shape_residual_only) {
+  } else if !(op is SargIs) && (facts.local_mask == 0L || facts.local_mask == 2L) &&
+  !(value is RowValue(_)) && facts.allows(HasSubquery, shape_residual_only) {
     Some(KeyRowFree)
   } else {
     None
@@ -211,8 +284,8 @@ fn classify_sarg_term[C : ReadCatalog](
   }
 }
 
-///| Extracts normalized addressable equality/`IS` terms (`SargTerm`) from
-///| `conjuncts` in one pass, calling `expr_facts` once per complex candidate.
+///| Extracts normalized addressable equality/`IS`/range/`IN` terms (`SargTerm`)
+///| from `conjuncts` in one pass, calling `expr_facts` once per complex candidate.
 fn sarg_terms[C : ReadCatalog](
   catalog : C,
   conjuncts : Array[Expr],
@@ -223,10 +296,14 @@ fn sarg_terms[C : ReadCatalog](
   outer_aliases : Array[String] = [],
   eqp_mode : Bool = false,
   eqp_join_input : Bool = false,
+  planned_cores : Array[PreparedSelectCore] = [],
+  eq_only : Bool = false,
+  rowid_only : Option[(TableSchema, String)] = None,
 ) -> Array[SargTerm] {
   note_plan_sarg_terms(ext)
   let out : Array[SargTerm] = []
   for cidx, conj in conjuncts {
+    if rowid_only is Some((rs, ra)) && !expr_mentions_rowid(rs, ra, conj) { continue }
     match conj {
       IsNull(lhs, false) =>
       out.push(SargTerm::{
@@ -242,16 +319,326 @@ fn sarg_terms[C : ReadCatalog](
         let sarg_op = match op {
           Eq => SargEq
           Is => SargIs
+          Lt if !eq_only => SargLt
+          Le if !eq_only => SargLe
+          Gt if !eq_only => SargGt
+          Ge if !eq_only => SargGe
           _ => continue
         }
         if classify_sarg_term(catalog, cidx, sarg_op, lhs, rhs, false, cols, outer, ctes, ext, outer_aliases, eqp_mode, eqp_join_input) is Some(t) {
           out.push(t)
-        } else if classify_sarg_term(catalog, cidx, sarg_op, rhs, lhs, true, cols, outer, ctes, ext, outer_aliases, eqp_mode, eqp_join_input) is Some(t) {
+        } else if classify_sarg_term(catalog, cidx, flip_sarg_op(sarg_op), rhs, lhs, true, cols, outer, ctes, ext, outer_aliases, eqp_mode, eqp_join_input) is Some(t) {
           out.push(t)
+        }
+      }
+      Between(val_e, low_e, high_e, false) if !eq_only => {
+        if classify_sarg_term(catalog, cidx, SargGe, val_e, low_e, false, cols, outer, ctes, ext, outer_aliases, eqp_mode, eqp_join_input) is Some(t) {
+          out.push(t)
+        }
+        if classify_sarg_term(catalog, cidx, SargLe, val_e, high_e, false, cols, outer, ctes, ext, outer_aliases, eqp_mode, eqp_join_input) is Some(t) {
+          out.push(t)
+        }
+      }
+      InList(val_e, items, false) if !eq_only => {
+        if !(val_e is RowValue(_)) && expr_refs_current_table(val_e, cols) {
+          let mut all_ok = true
+          let mut combined = ExprFacts::leaf(Infallible, 0)
+          for it in items {
+            if expr_is_simple_const_or_param(strip_outer_collate(it)) { continue }
+            if it is RowValue(_) { all_ok = false; break }
+            match classify_sarg_term(catalog, cidx, SargEq, val_e, it, false, cols, outer, ctes, ext, outer_aliases, eqp_mode, eqp_join_input) {
+              Some(t) => combined = combined.join(t.facts)
+              None => { all_ok = false; break }
+            }
+          }
+          if all_ok {
+            out.push(SargTerm::{
+              conj: cidx,
+              key: val_e,
+              op: SargIn,
+              value: NullLit,
+              source: KeyList(items),
+              facts: combined,
+              flipped: false,
+            })
+          }
+        }
+      }
+      InSubquery(val_e, sub, false) if !eq_only => {
+        if !(val_e is RowValue(_)) && expr_refs_current_table(val_e, cols) {
+          if independent_in_subquery(catalog, sub, outer, ctes, ext, planned_cores) is Some(slot_opt) {
+            out.push(SargTerm::{
+              conj: cidx,
+              key: val_e,
+              op: SargIn,
+              value: Subquery(sub),
+              source: KeySet(slot_opt),
+              facts: ExprFacts::leaf(HasSubquery, 0),
+              flipped: false,
+            })
+          }
         }
       }
       _ => ()
     }
   }
   out
+}
+
+fn is_trivial_infallible_atom(e : Expr) -> Bool {
+  match e {
+    Column(_, _) | ColumnSlot(_, _, _) | BoundColumn(_) => true
+    Collate(inner, _) => is_trivial_infallible_atom(inner)
+    other => expr_is_simple_const_or_param(other)
+  }
+}
+
+fn is_trivially_infallible_conjunct(e : Expr) -> Bool {
+  match e {
+    Binary(op, lhs, rhs) if op is Eq || op is Neq || op is Lt || op is Le || op is Gt || op is Ge || op is Is =>
+    is_trivial_infallible_atom(lhs) && is_trivial_infallible_atom(rhs)
+    IsNull(inner, _) => is_trivial_infallible_atom(inner)
+    Between(v, lo, hi, _) =>
+    is_trivial_infallible_atom(v) && is_trivial_infallible_atom(lo) && is_trivial_infallible_atom(hi)
+    _ => false
+  }
+}
+
+///| Number of leading conjuncts whose preceding conjuncts cannot fail or call
+///| subqueries, matching the `T4a-0` safety boundary until `T3b` PR2 replaces it.
+fn rowid_usable_prefix_len(
+  conjuncts : Array[Expr],
+  cols : Array[BoundCol],
+  ext : CatalogExtHooks,
+) -> Int {
+  let n = conjuncts.length()
+  if n <= 1 { return n }
+  for i, c in conjuncts {
+    if is_trivially_infallible_conjunct(c) { continue }
+    if expr_has_subquery(c) ||
+    (!predicate_is_pure_infallible(c, ext) && !expr_refs_current_table(c, cols)) ||
+    predicate_blocks_secondary_index_seek(c, cols, ext) {
+      return i + 1
+    }
+  }
+  n
+}
+
+fn rowid_point_usable_prefix_len(
+  conjuncts : Array[Expr],
+  cols : Array[BoundCol],
+  ext : CatalogExtHooks,
+) -> Int {
+  let n = conjuncts.length()
+  if n <= 1 { return n }
+  for i, c in conjuncts {
+    if is_trivially_infallible_conjunct(c) { continue }
+    if expr_has_subquery(c) || predicate_blocks_secondary_index_seek(c, cols, ext) {
+      return i + 1
+    }
+  }
+  n
+}
+
+fn expr_mentions_rowid(schema : TableSchema, alias : String, e : Expr) -> Bool {
+  match e {
+    Binary(And, a, b) => expr_mentions_rowid(schema, alias, a) || expr_mentions_rowid(schema, alias, b)
+    Binary(op, lhs, rhs) if op is Eq || op is Is || op is Lt || op is Le || op is Gt || op is Ge =>
+    is_rowid_target_expr(schema, alias, lhs) || is_rowid_target_expr(schema, alias, rhs)
+    IsNull(lhs, false) => is_rowid_target_expr(schema, alias, lhs)
+    Between(val_e, _, _, false) => is_rowid_target_expr(schema, alias, val_e)
+    InList(val_e, _, false) | InSubquery(val_e, _, false) => is_rowid_target_expr(schema, alias, val_e)
+    _ => false
+  }
+}
+
+///| Fast O(conjuncts) check for whether `where_clause` contains any top-level
+///| conjunct that could target `schema`'s rowid keyspace.
+fn where_mentions_rowid(schema : TableSchema, alias : String, where_clause : Option[Expr]) -> Bool {
+  if schema.without_rowid { return false }
+  guard where_clause is Some(w) else { return false }
+  expr_mentions_rowid(schema, alias, w)
+}
+
+///| Pure enumerator for the rowid keyspace: emits point, multi-point, range,
+///| and ordered-scan choices in fixed priority order.
+fn rowid_choices(
+  schema : TableSchema,
+  alias : String,
+  terms : Array[SargTerm],
+  usable : Int,
+  need : SiteNeed,
+  subq_usable : Int = -1,
+  point_usable : Int = -1,
+) -> Array[AccessChoice] {
+  let out : Array[AccessChoice] = []
+  if schema.without_rowid { return out }
+  let subq_limit = if subq_usable < 0 { usable } else { subq_usable }
+  let pt_limit = if point_usable < 0 { usable } else { point_usable }
+  let mut eq_idx : Option[Int] = None
+  let mut multi_idx : Option[Int] = None
+  let raw_lowers : Array[(Int, Bool)] = []
+  let raw_uppers : Array[(Int, Bool)] = []
+  for tidx, term in terms {
+    let is_pt = term.op is SargEq || term.op is SargIs
+    if term.conj >= (if is_pt && term.facts.effect is Infallible { pt_limit } else { usable }) { continue }
+    if (term.source is KeySet(_) || term.source is KeyScalar(_)) && term.conj >= subq_limit { continue }
+    if !is_rowid_target_expr(schema, alias, term.key) { continue }
+    match term.op {
+      SargEq | SargIs => if eq_idx is None { eq_idx = Some(tidx) }
+      SargIn => if multi_idx is None { multi_idx = Some(tidx) }
+      SargGt => raw_lowers.push((tidx, false))
+      SargGe => raw_lowers.push((tidx, true))
+      SargLt => raw_uppers.push((tidx, false))
+      SargLe => raw_uppers.push((tidx, true))
+    }
+  }
+  let (order_ok, reverse) = match need.order {
+    Some(rev) => (true, rev)
+    None => (false, false)
+  }
+  let filter_bounds = fn(src : Array[(Int, Bool)], allow_first_fallible : Bool) -> Array[(Int, Bool)] {
+    let inf : Array[(Int, Bool)] = []
+    for p in src { if terms[p.0].facts.effect is Infallible { inf.push(p) } }
+    if inf.length() > 0 { inf } else if allow_first_fallible && src.length() > 0 { [src[0]] } else { [] }
+  }
+  let lowers = filter_bounds(raw_lowers, !reverse)
+  let uppers = filter_bounds(raw_uppers, reverse)
+  if eq_idx is Some(i) {
+    out.push(AccessChoice::{ space: Rowid, eq: Some(i), multi: None, lowers: [], uppers: [], order_ok, reverse })
+  }
+  if multi_idx is Some(i) {
+    out.push(AccessChoice::{ space: Rowid, eq: None, multi: Some(i), lowers: [], uppers: [], order_ok, reverse })
+  }
+  if lowers.length() > 0 || uppers.length() > 0 {
+    out.push(AccessChoice::{ space: Rowid, eq: None, multi: None, lowers, uppers, order_ok, reverse })
+  }
+  if need.order is Some(_) {
+    out.push(AccessChoice::{ space: Rowid, eq: None, multi: None, lowers: [], uppers: [], order_ok: true, reverse })
+  }
+  out
+}
+
+fn fast_has_rowid_point(schema : TableSchema, alias : String, e : Expr) -> Option[Bool] {
+  match e {
+    Binary(And, a, b) => match fast_has_rowid_point(schema, alias, a) {
+      Some(true) => Some(true)
+      Some(false) => if is_trivially_infallible_conjunct(a) { fast_has_rowid_point(schema, alias, b) } else { None }
+      None => None
+    }
+    Binary(op, lhs, rhs) if op is Eq || op is Is =>
+    if (is_rowid_target_expr(schema, alias, lhs) && expr_is_simple_const_or_param(rhs)) ||
+    (is_rowid_target_expr(schema, alias, rhs) && expr_is_simple_const_or_param(lhs)) {
+      Some(true)
+    } else if is_trivially_infallible_conjunct(e) { Some(false) } else { None }
+    InList(_, _, false) => Some(false)
+    _ => if is_trivially_infallible_conjunct(e) { Some(false) } else { None }
+  }
+}
+
+///| Used by `build_prepared_select_fast_index` so a prepared secondary-index
+///| fast path yields whenever `rowid_choices` has a point choice.
+fn has_rowid_point_choice[C : ReadCatalog](
+  catalog : C,
+  schema : TableSchema,
+  alias : String,
+  where_expr : Expr,
+  cols : Array[BoundCol],
+  ext : CatalogExtHooks,
+) -> Bool {
+  if schema.without_rowid || ext_is_vtab(ext, schema.name) { return false }
+  if !where_mentions_rowid(schema, alias, Some(where_expr)) { return false }
+  if fast_has_rowid_point(schema, alias, where_expr) is Some(res) { return res }
+  let conjuncts : Array[Expr] = []
+  collect_and_conjuncts(where_expr, conjuncts)
+  let usable = rowid_usable_prefix_len(conjuncts, cols, ext)
+  let pt_usable = rowid_point_usable_prefix_len(conjuncts, cols, ext)
+  let terms = sarg_terms(catalog, conjuncts, cols, [], [], CatalogExtHooks::{ ..ext, plan_probe: None })
+  for choice in rowid_choices(schema, alias, terms, usable, SiteNeed::empty(), point_usable=pt_usable) {
+    if choice.eq is Some(_) { return true }
+  }
+  false
+}
+
+fn strip_binary_collate_only(expr : Expr) -> Option[Expr] {
+  match expr {
+    Collate(inner, name) => if ascii_eq_ignore_case(name, "BINARY") { strip_binary_collate_only(inner) } else { None }
+    other => Some(other)
+  }
+}
+
+fn inspect_min_max_call(
+  name : String, distinct : Bool, args : Array[Expr], is_star : Bool, has_extra : Bool,
+  schema : TableSchema, alias : String, ext : CatalogExtHooks,
+  found : Array[Option[Bool]], ok : Array[Bool],
+) -> Unit {
+  let lower = ascii_lower_string(name)
+  let is_ext_agg = ext_has_aggregate(ext, name, args.length())
+  if is_ext_agg || is_builtin_agg_call(lower, args.length(), is_star) {
+    if is_ext_agg || distinct || is_star || has_extra || args.length() != 1 || (lower != "min" && lower != "max") {
+      ok[0] = false; return
+    }
+    guard strip_binary_collate_only(args[0]) is Some(arg_inner) &&
+    is_rowid_target_expr(schema, alias, arg_inner) else { ok[0] = false; return }
+    let is_max = lower == "max"
+    match found[0] {
+      None => found[0] = Some(is_max)
+      Some(prev) => if prev != is_max { ok[0] = false }
+    }
+    return
+  }
+  for a in args { inspect_min_max_expr(a, schema, alias, ext, found, ok) }
+}
+
+fn inspect_min_max_expr(
+  expr : Expr, schema : TableSchema, alias : String, ext : CatalogExtHooks,
+  found : Array[Option[Bool]], ok : Array[Bool],
+) -> Unit {
+  if !ok[0] { return }
+  match expr {
+    WindowCall(_, _, _, _, _, _, Some(_)) => { ok[0] = false; return }
+    Call(name, distinct, args, is_star) =>
+    inspect_min_max_call(name, distinct, args, is_star, false, schema, alias, ext, found, ok)
+    WindowCall(name, distinct, args, is_star, order_by, filter_opt, None) =>
+    inspect_min_max_call(name, distinct, args, is_star, order_by.length() > 0 || filter_opt is Some(_), schema, alias, ext, found, ok)
+    Subquery(sub) | Exists(sub, _) => if select_list_has_agg_or_window(sub.columns, ext) { ok[0] = false }
+    InSubquery(e, sub, _) => {
+      inspect_min_max_expr(e, schema, alias, ext, found, ok)
+      if select_list_has_agg_or_window(sub.columns, ext) { ok[0] = false }
+    }
+    _ => visit_expr_parts(expr, fn(c) { inspect_min_max_expr(c, schema, alias, ext, found, ok) }, fn(_) { () }, fn(_) { () })
+  }
+}
+
+///| Unified `minMaxQuery` detector (C `select.c:minMaxQuery`) for single-table
+///| ungrouped `min(rowid)` / `max(rowid)` queries, including wrapped expressions
+///| such as `max(id) - ?`, `coalesce(max(id), 0)`, or `HAVING`.
+fn rowid_min_max_need(
+  stmt : SelectStmt,
+  schema : TableSchema,
+  alias : String,
+  ext : CatalogExtHooks,
+) -> Option[SiteNeed] {
+  if schema.without_rowid || ext_is_vtab(ext, schema.name) ||
+  stmt.group_by.length() > 0 || stmt.windows.length() > 0 || stmt.distinct {
+    return None
+  }
+  let found : Array[Option[Bool]] = [None]
+  let ok = [true]
+  for item in stmt.columns { if item is SelectItem::Expr(e, _, _) { inspect_min_max_expr(e, schema, alias, ext, found, ok) } }
+  if stmt.having is Some(h) { inspect_min_max_expr(h, schema, alias, ext, found, ok) }
+  for ob in stmt.order_by { inspect_min_max_expr(ob.expr, schema, alias, ext, found, ok) }
+  if !ok[0] { return None }
+  match found[0] {
+    Some(is_max) => Some(SiteNeed::{ order: Some(is_max), limit: None, take_end: true })
+    None => None
+  }
+}
+
+fn is_builtin_agg_call(lower : String, arity : Int, is_star : Bool) -> Bool {
+  match lower {
+    "count" | "sum" | "total" | "avg" | "group_concat" | "string_agg" | "json_group_array" | "json_group_object" => true
+    "min" | "max" => !is_star && arity == 1
+    _ => false
+  }
 }

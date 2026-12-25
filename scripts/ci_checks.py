@@ -173,15 +173,17 @@ def check_exec_pion_frozen() -> list[str]:
 
 
 def check_plan_access_purity() -> list[str]:
-    """Ensure sarg_terms and its helpers in plan_access.pion never take QueryParams, rows, or EvalCtx."""
+    """Ensure sarg_terms, rowid_choices, and helpers in plan_access.pion never take QueryParams, rows, or EvalCtx."""
     path = Path("packages/sqlite_sql/src/plan_access.pion")
     if not path.exists():
         return []
     text = path.read_text(encoding="utf-8")
     errors: list[str] = []
     forbidden = re.compile(r"\b(?:QueryParams|EvalRow|EvalCtx|OuterScope)\b")
+    seen_fns: set[str] = set()
     for m in re.finditer(r"^\s*(?:pub\s+)?fn\s+([A-Za-z0-9_]+)\b([^{]*)\{", text, re.M | re.S):
         fn_name = m.group(1)
+        seen_fns.add(fn_name)
         sig = m.group(2)
         lineno = text.count("\n", 0, m.start()) + 1
         bad = forbidden.search(sig)
@@ -190,6 +192,8 @@ def check_plan_access_purity() -> list[str]:
                 f"{path}:{lineno}: `{fn_name}` signature takes `{bad.group(0)}` "
                 f"(plan_access.pion must stay free of params and rows)"
             )
+    if "rowid_choices" not in seen_fns:
+        errors.append(f"{path}: missing required pure enumerator `rowid_choices`")
     return errors
 
 

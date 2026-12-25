@@ -7,6 +7,42 @@ fn schema_rowid_order(alias : String, order_by : Array[OrderByItem]) -> Option[B
   Some(order_by[0].desc)
 }
 
+fn scan_rowid_range_each[C : ReadCatalog](
+  catalog : C, name : String, lower : Option[(Value, Bool)], upper : Option[(Value, Bool)],
+  reverse : Bool, needed : Option[Array[Bool]], ctx : EvalCtx,
+  visit : (Row) -> Result[Bool, SqlError],
+) -> Result[Unit, SqlError] {
+  if ctx.ext.scan_table_rowid_range is Some(scan) {
+    return scan(name, lower, upper, reverse, needed, visit)
+  }
+  let reverse_rows : Array[Row] = []
+  let fallback = fn(row : Row) -> Result[Bool, SqlError] {
+    if row.rowid is Some(rid) {
+      let value = Value::Integer(rid)
+      if lower is Some((lo, inclusive)) {
+        let order = compare_values(value, lo, sqlite_verify_core::Collation::Binary, ctx.ext.text_encoding)
+        if order < 0 || (order == 0 && !inclusive) { return Ok(true) }
+      }
+      if upper is Some((hi, inclusive)) {
+        let order = compare_values(value, hi, sqlite_verify_core::Collation::Binary, ctx.ext.text_encoding)
+        if order > 0 || (order == 0 && !inclusive) { return Ok(false) }
+      }
+    }
+    if reverse { reverse_rows.push(row); return Ok(true) }
+    visit(row)
+  }
+  match needed {
+    Some(mask) if mask_has_false(mask) => scan_table_projected_each_with_ext(catalog, ctx.ext, name, mask, fallback)?
+    _ => catalog.scan_table_each(name, fallback)?
+  }
+  let mut i = reverse_rows.length() - 1
+  while i >= 0 {
+    if !visit(reverse_rows[i])? { break }
+    i = i - 1
+  }
+  Ok(())
+}
+
 fn scan_ordered_rowid_rows[C : ReadCatalog](
   catalog : C, name : String, alias : String, cols : Array[BoundCol], plan : RowidRangePlan,
   where_clause : Option[Expr], limit : Option[Int64], needed : Option[Array[Bool]], params : QueryParams, ctx : EvalCtx,
@@ -27,111 +63,562 @@ fn scan_ordered_rowid_rows[C : ReadCatalog](
     }
     Ok(!(limit is Some(cap) && rows.length().to_int64() >= cap))
   }
-  if ctx.ext.scan_table_rowid_range is Some(scan) {
-    scan(name, plan.lower, plan.upper, plan.reverse, needed, visit)?
-    return Ok(rows)
+  scan_rowid_range_each(catalog, name, plan.lower, plan.upper, plan.reverse, needed, ctx, visit)?
+  Ok(rows)
+}
+
+let empty_site_need : SiteNeed = SiteNeed::empty()
+
+enum RowidPointRes {
+  RpNone
+  RpEmpty
+  RpHit(Int64)
+}
+
+enum ResolvedRowidKeys {
+  RkMulti(Array[Value], Option[Int])
+  RkRange(Option[(Value, Bool)], Option[(Value, Bool)], Bool)
+  RkOrderScan
+}
+
+fn eval_rowid_sarg_expr[C : ReadCatalog](
+  catalog : C, expr : Expr, source : KeySource, facts : ExprFacts,
+  cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx,
+) -> Result[Value, SqlError] {
+  match source {
+    KeySimple => eval_simple_sarg_value(catalog, expr, params, ctx)
+    KeyOuterCol => match bound_outer_column_value(strip_outer_collate(expr), cols, ctx) {
+      Some(v) => Ok(v)
+      None => eval_expr_ctx(catalog, expr, [], EvalRow::empty(), None, params, ctx)
+    }
+    KeyRowFree | KeyOuterExpr if !(facts.effect is HasSubquery || (facts.local_mask & 2L) != 0L) =>
+    eval_index_probe(catalog, expr, params, ctx)
+    _ => eval_expr_ctx(catalog, expr, [], EvalRow::empty(), None, params, ctx)
   }
-  let reverse_rows : Array[Row] = []
-  let fallback = fn(row : Row) -> Result[Bool, SqlError] {
-    if row.rowid is Some(rid) {
-      let value = Value::Integer(rid)
-      if plan.lower is Some((lo, inclusive)) {
-        let order = compare_values(value, lo, sqlite_verify_core::Collation::Binary, ctx.ext.text_encoding)
-        if order < 0 || (order == 0 && !inclusive) { return Ok(true) }
+}
+
+///| Evaluates a single-value `SargTerm` (`Eq`/`Is`/`Lt`/`Le`/`Gt`/`Ge`) into a
+///| `KeyOutcome` using SQLite's exact comparison affinity rules for rowid.
+fn rowid_key[C : ReadCatalog](
+  catalog : C, term : SargTerm, cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx,
+) -> Result[KeyOutcome, SqlError] {
+  if term.op is SargIs && term.value is NullLit { return Ok(Empty) }
+  let v = eval_rowid_sarg_expr(catalog, term.value, term.source, term.facts, cols, params, ctx)?
+  if v.is_null() { return Ok(Empty) }
+  let converted = if term.source is KeySimple && v is Integer(_) {
+    v
+  } else {
+    apply_comparison_affinities(Null, AffInteger, v, expr_affinity_ctx(catalog, term.value, cols, ctx)).1
+  }
+  match term.op {
+    SargEq | SargIs => match converted {
+      Integer(id) => Ok(Key(Integer(id), true))
+      Real(d) => match double_to_exact_i64(d) { Some(id) => Ok(Key(Integer(id), true)); None => Ok(Empty) }
+      _ => Ok(Empty)
+    }
+    SargGe | SargLe => Ok(Key(converted, true))
+    SargGt | SargLt => Ok(Key(converted, false))
+    SargIn => Ok(Unusable)
+  }
+}
+
+///| Evaluates a `SargIn` term (`KeyList` or `KeySet`) into deduplicated, sorted
+///| integer rowid keys, or `None` when evaluation fails (leaving residual WHERE).
+fn rowid_multi_keys[C : ReadCatalog](
+  catalog : C, term : SargTerm, cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx, visited_views : Array[String],
+) -> Result[Option[Array[Value]], SqlError] {
+  let ids : Array[Value] = []
+  match term.source {
+    KeyList(items) => {
+      for it in items {
+        let inner = strip_outer_collate(it)
+        let v = if expr_is_simple_const_or_param(inner) { eval_simple_sarg_value(catalog, it, params, ctx) }
+        else if inner is Column(_, _) {
+          match bound_outer_column_value(inner, cols, ctx) {
+            Some(ov) => Ok(ov)
+            None => eval_expr_ctx(catalog, it, [], EvalRow::empty(), None, params, ctx)
+          }
+        } else { eval_expr_ctx(catalog, it, [], EvalRow::empty(), None, params, ctx) }
+        let v0 = v?
+        if rowid_eq_key_value(v0) is Some(id) { ids.push(Integer(id)) }
       }
-      if plan.upper is Some((hi, inclusive)) {
-        let order = compare_values(value, hi, sqlite_verify_core::Collation::Binary, ctx.ext.text_encoding)
-        if order > 0 || (order == 0 && !inclusive) { return Ok(false) }
+      Ok(Some(distinct_index_keys(ids, sqlite_verify_core::Collation::Binary, ctx.ext.text_encoding)))
+    }
+    KeySet(_) => {
+      guard term.value is Subquery(sub) else { return Ok(None) }
+      let scan_ctx = ctx.with_row_subtypes([])
+      let (result, meta) = match cached_in_subquery_rows(sub, scan_ctx) {
+        Some(hit) => hit
+        None => {
+          let (res, m, _) = execute_select_full(catalog, sub, params, scan_ctx, visited_views)?
+          (res, m)
+        }
+      }
+      if result.columns.length() != 1 {
+        return Err(Runtime("sub-select returns " + result.columns.length().to_string() + " columns - expected 1"))
+      }
+      let affinity = if meta.length() == 0 { AffNone } else { meta[0].0 }
+      for row in result.rows {
+        if rowid_subquery_key(row[0], affinity) is Some(id) { ids.push(Integer(id)) }
+      }
+      if ids.length() <= 1 { Ok(Some(ids)) } else {
+        Ok(Some(distinct_index_keys(ids, sqlite_verify_core::Collation::Binary, ctx.ext.text_encoding)))
       }
     }
-    if plan.reverse {
-      reverse_rows.push(row)
-      return Ok(true)
+    _ => Ok(None)
+  }
+}
+
+///| Single execution dispatch for every rowid `AccessChoice` (point, multi-point,
+///| range, and ordered scan).
+fn run_rowid_choice[C : ReadCatalog](
+  catalog : C, table_name : String, alias : String, cols : Array[BoundCol], choice : AccessChoice,
+  keys : ResolvedRowidKeys, need : SiteNeed, where_clause : Option[Expr], bound_where : Option[Expr],
+  where_prog : Option[ProgSlot], early_stop_limit : Option[Int64], needed : Option[Array[Bool]],
+  params : QueryParams, ctx : EvalCtx,
+) -> Result[Array[EvalRow], SqlError] {
+  let eff_limit = if need.take_end { Some(1L) }
+  else if choice.order_ok { match early_stop_limit { Some(l) => Some(l); None => need.limit } }
+  else { early_stop_limit }
+  match keys {
+    RkMulti(key_list, skip_conj) => {
+      let rows : Array[EvalRow] = []
+      if (eff_limit is Some(cap) && cap <= 0L) || key_list.length() == 0 { return Ok(rows) }
+      let scan_ctx = ctx.with_row_subtypes([])
+      let eff_bw = match (skip_conj, where_clause) {
+        (Some(0), Some(w)) if !(w is Binary(And, _, _)) => None
+        (Some(skip_idx), Some(w)) => {
+          let cs : Array[Expr] = []
+          collect_and_conjuncts(w, cs)
+          let mask = Array::make(cs.length(), false)
+          if skip_idx >= 0 && skip_idx < mask.length() { mask[skip_idx] = true }
+          bind_opt_expr(combine_conjuncts_and(cs, mask), cols)
+        }
+        _ => match bound_where { Some(_) => bound_where; None => bind_opt_expr(where_clause, cols) }
+      }
+      let filter = WhereFilter::from_opt(eff_bw, cols, slot=if skip_conj is Some(_) { None } else { where_prog })
+      for i in 0..<key_list.length() {
+        if eff_limit is Some(cap) && rows.length().to_int64() >= cap { break }
+        let slot = if choice.reverse { key_list.length() - 1 - i } else { i }
+        guard key_list[slot] is Integer(id) else { continue }
+        tick_vm_step(ctx.ext)?
+        if fetch_row_by_rowid(catalog, table_name, id, needed, ctx.ext)? is Some(row) {
+          let er = EvalRow::{ values: row.values, table_rowids: [(alias, true, row.rowid)] }
+          if filter is None || (filter is Some(f) && f.test(catalog, er, params, scan_ctx)?) { rows.push(er) }
+        }
+      }
+      Ok(rows)
     }
-    visit(row)
+    RkRange(lower, upper, empty) => {
+      if empty { return Ok([]) }
+      let plan = RowidRangePlan::{ lower, upper, pred_desc: "", order_by_satisfied: choice.order_ok, reverse: choice.reverse, empty: false }
+      scan_ordered_rowid_rows(catalog, table_name, alias, cols, plan, where_clause, eff_limit, needed, params, ctx)
+    }
+    RkOrderScan => {
+      let plan = RowidRangePlan::{ lower: None, upper: None, pred_desc: "", order_by_satisfied: true, reverse: choice.reverse, empty: false }
+      scan_ordered_rowid_rows(catalog, table_name, alias, cols, plan, where_clause, eff_limit, needed, params, ctx)
+    }
   }
-  match needed {
-    Some(mask) if mask_has_false(mask) => scan_table_projected_each_with_ext(catalog, ctx.ext, name, mask, fallback)?
-    _ => catalog.scan_table_each(name, fallback)?
+}
+
+fn stream_rowid_choice[C : ReadCatalog](
+  catalog : C, table_name : String, alias : String, cols : Array[BoundCol], choice : AccessChoice,
+  keys : ResolvedRowidKeys, need : SiteNeed, where_clause : Option[Expr], bound_where : Option[Expr],
+  needed : Option[Array[Bool]], params : QueryParams, ctx : EvalCtx,
+  step_row : (Row, Bool) -> Result[Bool, SqlError],
+) -> Result[Unit, SqlError] {
+  match keys {
+    RkRange(lo, hi, empty) => if !empty {
+      scan_rowid_range_each(catalog, table_name, lo, hi, choice.reverse, needed, ctx, fn(r) { step_row(r, true) })?
+    }
+    RkMulti(key_list, Some(0)) if where_clause is Some(w) && !(w is Binary(And, _, _)) => {
+      for i in 0..<key_list.length() {
+        let slot = if choice.reverse { key_list.length() - 1 - i } else { i }
+        guard key_list[slot] is Integer(id) else { continue }
+        if fetch_row_by_rowid(catalog, table_name, id, needed, ctx.ext)? is Some(r) {
+          if !step_row(r, false)? { break }
+        }
+      }
+    }
+    _ => {
+      let rows = run_rowid_choice(catalog, table_name, alias, cols, choice, keys, need, where_clause, bound_where, None, None, needed, params, ctx)?
+      for row in rows { if !step_row(Row::{ rowid: row.table_rowids[0].2, values: row.values }, false)? { break } }
+    }
   }
-  let mut i = reverse_rows.length() - 1
-  while i >= 0 {
-    if !visit(reverse_rows[i])? { break }
-    i = i - 1
+  Ok(())
+}
+
+fn make_from_site_need(
+  rowid_min_max : Option[SiteNeed], no_need : Bool, schema : TableSchema, alias : String, cols : Array[BoundCol],
+  order_by : Array[OrderByItem], group_by : Array[Expr], early_stop_limit : Option[Int64], order_by_limit : Option[Int64],
+) -> SiteNeed {
+  match rowid_min_max {
+    Some(n) => n
+    None => if no_need { empty_site_need } else {
+      SiteNeed::{
+        order: if group_by.length() == 0 && order_by.length() > 0 { rowid_satisfies_order_by(schema, alias, cols, order_by) } else { None },
+        limit: match early_stop_limit { Some(l) => Some(l); None => order_by_limit },
+        take_end: false,
+      }
+    }
+  }
+}
+
+fn cached_rowid_min_max_need(
+  stmt : SelectStmt, schema : TableSchema, alias : String, ext : CatalogExtHooks, core_opt : Option[PreparedSelectCore],
+) -> SiteNeed {
+  match core_opt {
+    Some(c) if c.cached_rowid_min_max == 0 => empty_site_need
+    Some(c) if c.cached_rowid_min_max == 1 => SiteNeed::{ order: Some(false), limit: None, take_end: true }
+    Some(c) if c.cached_rowid_min_max == 2 => SiteNeed::{ order: Some(true), limit: None, take_end: true }
+    _ => {
+      let n = rowid_min_max_need(stmt, schema, alias, ext)
+      if core_opt is Some(c) {
+        c.cached_rowid_min_max = match n { None => 0; Some(s) => if s.order is Some(true) { 2 } else { 1 } }
+      }
+      n.unwrap_or(empty_site_need)
+    }
+  }
+}
+
+fn try_fast_rowid_point_direct(
+  schema : TableSchema, alias : String, where_clause : Option[Expr], params : QueryParams, ext : CatalogExtHooks,
+) -> RowidPointRes {
+  if schema.without_rowid || ext_is_vtab(ext, schema.name) { return RpNone }
+  guard where_clause is Some(w) else { return RpNone }
+  let first = match w { Binary(And, a, _) => a; _ => w }
+  guard first is Binary(Eq, lhs, rhs) else { return RpNone }
+  let val_e = if is_rowid_target_expr(schema, alias, lhs) { rhs }
+  else if is_rowid_target_expr(schema, alias, rhs) { lhs }
+  else { return RpNone }
+  match val_e {
+    IntLit(rid) => RpHit(rid)
+    StringLit(s) => match parse_sqlite_number_strict(s) {
+      Some(Integer(rid)) => RpHit(rid)
+      Some(Real(d)) => match double_to_exact_i64(d) { Some(rid) => RpHit(rid); None => RpEmpty }
+      _ => RpEmpty
+    }
+    Param(Anonymous(idx)) | Param(Indexed(idx)) => match params.get_positional(idx) {
+      Integer(rid) => RpHit(rid)
+      Null => RpEmpty
+      _ => RpNone
+    }
+    _ => RpNone
+  }
+}
+
+fn core_matches_rowid_cache(core : PreparedSelectCore, where_clause : Option[Expr]) -> Bool {
+  match (where_clause, core.resolved_where) {
+    (None, None) => true
+    (Some(w), Some(rw)) => physical_equal(w, rw)
+    _ => false
+  }
+}
+
+fn rowid_point_is_infallible(terms : Array[SargTerm], choices : Array[AccessChoice]) -> Bool {
+  for choice in choices {
+    if choice.eq is Some(tidx) {
+      return terms[tidx].facts.effect is Infallible
+    }
+  }
+  true
+}
+
+fn rowid_infallible_range_empty[C : ReadCatalog](
+  catalog : C, table_name : String, terms : Array[SargTerm], choices : Array[AccessChoice],
+  cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx,
+) -> Result[Bool, SqlError] {
+  for choice in choices {
+    if choice.lowers.length() == 0 && choice.uppers.length() == 0 { continue }
+    let mut lower : Option[(Value, Bool)] = None
+    let mut upper : Option[(Value, Bool)] = None
+    let mut has_inf = false
+    for pair in choice.lowers {
+      if !(terms[pair.0].facts.effect is Infallible) { continue }
+      match rowid_key(catalog, terms[pair.0], cols, params, ctx)? {
+        Key(v, incl) => { lower = Some(tighten_lower_bound(lower, (v, incl), ctx.ext.text_encoding)); has_inf = true }
+        Empty => return Ok(true)
+        Unusable => ()
+      }
+    }
+    for pair in choice.uppers {
+      if !(terms[pair.0].facts.effect is Infallible) { continue }
+      match rowid_key(catalog, terms[pair.0], cols, params, ctx)? {
+        Key(v, incl) => { upper = Some(tighten_upper_bound(upper, (v, incl), ctx.ext.text_encoding)); has_inf = true }
+        Empty => return Ok(true)
+        Unusable => ()
+      }
+    }
+    if !has_inf { continue }
+    if lower is Some((lo, lo_incl)) && upper is Some((hi, hi_incl)) {
+      let ord = compare_values(lo, hi, sqlite_verify_core::Collation::Binary, ctx.ext.text_encoding)
+      if ord > 0 || (ord == 0 && !(lo_incl && hi_incl)) { return Ok(true) }
+    }
+    let mut found = false
+    let no_cols = Some(Array::make(cols.length(), false))
+    scan_rowid_range_each(catalog, table_name, lower, upper, choice.reverse, no_cols, ctx, fn(_) { found = true; Ok(false) })?
+    if !found { return Ok(true) }
+  }
+  Ok(false)
+}
+
+fn prepare_rowid_site[C : ReadCatalog](
+  catalog : C, schema : TableSchema, alias : String, where_clause : Option[Expr], cols : Array[BoundCol],
+  need : SiteNeed, ctx : EvalCtx, core_opt : Option[PreparedSelectCore],
+) -> (Array[SargTerm], Array[AccessChoice]) {
+  if schema.without_rowid || ext_is_vtab(ctx.ext, schema.name) { return ([], []) }
+  let need_key = (match need.order { None => 0; Some(false) => 1; Some(true) => 2 }) + if need.take_end { 3 } else { 0 }
+  let cache_ok = match core_opt { Some(core) => core_matches_rowid_cache(core, where_clause); None => false }
+  if cache_ok && core_opt is Some(core) && core.cached_rowid_need_key == need_key && core.cached_rowid_choices is Some(ch) {
+    return (core.cached_rowid_terms.unwrap_or([]), ch)
+  }
+  if where_clause is Some(Binary(op, lhs, rhs)) && (op is Eq || op is Is) {
+    let (key_opt, val_e, flipped) = if is_rowid_target_expr(schema, alias, lhs) && expr_is_simple_const_or_param(rhs) {
+      (Some(lhs), rhs, false)
+    } else if is_rowid_target_expr(schema, alias, rhs) && expr_is_simple_const_or_param(lhs) {
+      (Some(rhs), lhs, true)
+    } else { (None, NullLit, false) }
+    if key_opt is Some(key) {
+      let sarg_op = if op is Eq { SargEq } else { SargIs }
+      let terms = [SargTerm::{ conj: 0, key, op: sarg_op, value: val_e, source: KeySimple, facts: ExprFacts::leaf(Infallible, 0), flipped }]
+      let (order_ok, reverse) = match need.order { Some(rev) => (true, rev); None => (false, false) }
+      let choices = [AccessChoice::{ space: Rowid, eq: Some(0), multi: None, lowers: [], uppers: [], order_ok, reverse }]
+      if cache_ok && core_opt is Some(core) {
+        core.cached_rowid_terms = Some(terms)
+        core.cached_rowid_need_key = need_key
+        core.cached_rowid_choices = Some(choices)
+      }
+      return (terms, choices)
+    }
+  }
+  if !where_mentions_rowid(schema, alias, where_clause) {
+    let ch = match need.order {
+      Some(rev) => [AccessChoice::{ space: Rowid, eq: None, multi: None, lowers: [], uppers: [], order_ok: true, reverse: rev }]
+      None => []
+    }
+    if cache_ok && core_opt is Some(core) { core.cached_rowid_terms = Some([]); core.cached_rowid_need_key = need_key; core.cached_rowid_choices = Some(ch) }
+    return ([], ch)
+  }
+  let conjuncts : Array[Expr] = []
+  if where_clause is Some(w) { collect_and_conjuncts(w, conjuncts) }
+  let usable = rowid_usable_prefix_len(conjuncts, cols, ctx.ext)
+  let pt_usable = rowid_point_usable_prefix_len(conjuncts, cols, ctx.ext)
+  let outer_meta = if ctx.outer_scopes.length() > 0 { execution_outer_meta(ctx) } else { [] }
+  let planned_cores = match ctx.prepared_plan { Some(p) => p.cores; None => [] }
+  let terms = sarg_terms(catalog, conjuncts, cols, outer_meta, ctx.ctes, ctx.ext, planned_cores=planned_cores, rowid_only=Some((schema, alias)))
+  let mut subq_usable = usable
+  if usable > 1 {
+    let mut has_later_subq = false
+    for t in terms { if t.conj > 0 && (t.source is KeySet(_) || t.source is KeyScalar(_)) { has_later_subq = true; break } }
+    if has_later_subq {
+      for i in 0..<usable {
+        if !expr_refs_current_table(conjuncts[i], cols) { subq_usable = i + 1; break }
+      }
+    }
+  }
+  let choices = rowid_choices(schema, alias, terms, usable, need, subq_usable=subq_usable, point_usable=pt_usable)
+  if cache_ok && core_opt is Some(core) {
+    core.cached_rowid_terms = Some(terms)
+    core.cached_rowid_need_key = need_key
+    core.cached_rowid_choices = Some(choices)
+  }
+  (terms, choices)
+}
+
+fn resolve_simple_col_idx(e : Expr, cols : Array[BoundCol]) -> Option[Int] {
+  match strip_outer_collate(e) {
+    ColumnSlot(ci, _, _) | BoundColumn(ci) if ci >= 0 && ci < cols.length() => Some(ci)
+    Column(q, cn) => match resolve_column_index(cols, q, cn) { Ok(o) => o; Err(_) => None }
+    _ => None
+  }
+}
+
+fn where_has_contradictory_eq[C : ReadCatalog](
+  catalog : C, where_clause : Option[Expr], cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx,
+  before_conj : Int,
+) -> Result[Bool, SqlError] {
+  guard where_clause is Some(w) else { return Ok(false) }
+  let cs : Array[Expr] = []
+  collect_and_conjuncts(w, cs)
+  let limit = if before_conj < cs.length() { before_conj } else { cs.length() }
+  if limit < 2 { return Ok(false) }
+  let seen : Array[(Int, Value, sqlite_verify_core::Collation)] = []
+  for i in 0..<limit {
+    if !predicate_is_pure_infallible(cs[i], ctx.ext) { break }
+    guard cs[i] is Binary(Eq, lhs, rhs) else { continue }
+    let (ci, val_e) = match resolve_simple_col_idx(lhs, cols) {
+      Some(idx) if expr_is_simple_const_or_param(strip_outer_collate(rhs)) => (idx, rhs)
+      _ => match resolve_simple_col_idx(rhs, cols) {
+        Some(idx) if expr_is_simple_const_or_param(strip_outer_collate(lhs)) => (idx, lhs)
+        _ => continue
+      }
+    }
+    let v = eval_simple_sarg_value(catalog, val_e, params, ctx)?
+    if v.is_null() { return Ok(true) }
+    let conv = apply_comparison_affinities(Null, cols[ci].affinity, v, expr_affinity_ctx(catalog, val_e, cols, ctx)).1
+    let coll = match expr_collation(lhs, cols)? {
+      Some(c) => c
+      None => match expr_collation(rhs, cols)? { Some(c) => c; None => sqlite_verify_core::Collation::Binary }
+    }
+    for prev in seen {
+      if prev.0 == ci && prev.2 == coll {
+        if compare_values(prev.1, conv, coll, ctx.ext.text_encoding) != 0 { return Ok(true) }
+      }
+    }
+    seen.push((ci, conv, coll))
+  }
+  Ok(false)
+}
+
+fn try_stream_rowid_point[C : ReadCatalog](
+  catalog : C, table_name : String, terms : Array[SargTerm], choices : Array[AccessChoice],
+  cols : Array[BoundCol], needed : Option[Array[Bool]], params : QueryParams, ctx : EvalCtx,
+  step_row : (Row, Bool) -> Result[Bool, SqlError],
+  where_clause : Option[Expr] = None,
+) -> Result[Bool, SqlError] {
+  match resolve_rowid_point_id(catalog, terms, choices, cols, params, ctx, where_clause=where_clause)? {
+    RpHit(rid) => {
+      if fetch_row_by_rowid(catalog, table_name, rid, needed, ctx.ext)? is Some(r) { let _ = step_row(r, true)? }
+      Ok(true)
+    }
+    RpEmpty => Ok(true)
+    RpNone => Ok(false)
+  }
+}
+
+fn eval_bare_rowid_min_max_source[C : ReadCatalog](
+  catalog : C, table_name : String, alias : String, has_rid : Bool, cols : Array[BoundCol],
+  rmm : SiteNeed, needed : Option[Array[Bool]], params : QueryParams, ctx : EvalCtx,
+) -> Result[(BoundSource, Bool), SqlError] {
+  let plan = RowidRangePlan::{ lower: None, upper: None, pred_desc: "", order_by_satisfied: true, reverse: rmm.order is Some(true), empty: false }
+  let rows = scan_ordered_rowid_rows(catalog, table_name, alias, cols, plan, None, Some(1L), needed, params, ctx)?
+  Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
+}
+
+fn finish_rowid_point_source[C : ReadCatalog](
+  catalog : C, schema : TableSchema, table_name : String, alias : String, has_rid : Bool, cols : Array[BoundCol],
+  pt : RowidPointRes, where_clause : Option[Expr], bound_where : Option[Expr],
+  order_by : Array[OrderByItem], group_by : Array[Expr],
+  order_by_satisfied_out : Option[Array[Bool]], group_by_satisfied_out : Option[Array[Bool]],
+  early_stop_limit : Option[Int64], needed : Option[Array[Bool]], params : QueryParams, ctx : EvalCtx,
+) -> Result[(BoundSource, Bool), SqlError] {
+  if order_by.length() > 0 && order_by_all_in_table(schema, alias, cols, order_by) && order_by_satisfied_out is Some(box) { box[0] = true }
+  if group_by.length() > 0 && group_by_satisfied_out is Some(box) { box[0] = true }
+  let rows = fetch_rowid_point_rows(catalog, table_name, alias, has_rid, cols, pt, where_clause, bound_where, early_stop_limit, needed, params, ctx)?
+  Ok((BoundSource::{ cols, table_rowid_flags: [(alias, has_rid)], rows, row_subtypes: [] }, true))
+}
+
+fn fetch_rowid_point_rows[C : ReadCatalog](
+  catalog : C, table_name : String, alias : String, has_rid : Bool, cols : Array[BoundCol],
+  pt : RowidPointRes, where_clause : Option[Expr], bound_where : Option[Expr],
+  early_stop_limit : Option[Int64], needed : Option[Array[Bool]], params : QueryParams, ctx : EvalCtx,
+) -> Result[Array[EvalRow], SqlError] {
+  let rows : Array[EvalRow] = []
+  if pt is RpHit(rid) && !(early_stop_limit is Some(cap) && cap <= 0L) &&
+  fetch_row_by_rowid(catalog, table_name, rid, needed, ctx.ext)? is Some(r) {
+    tick_vm_step(ctx.ext)?
+    let er = EvalRow::{ values: r.values, table_rowids: [(alias, has_rid, r.rowid)] }
+    let bw = match bound_where { Some(_) => bound_where; None => bind_opt_expr(where_clause, cols) }
+    if bw is None || (bw is Some(w) && eval_predicate(catalog, w, cols, er, None, params, ctx.with_row_subtypes([]))?) { rows.push(er) }
   }
   Ok(rows)
 }
 
-fn try_scan_rowid_order_rows[C : ReadCatalog](
-  catalog : C,
-  schema : TableSchema,
-  table_name : String,
-  alias : String,
-  cols : Array[BoundCol],
-  where_clause : Option[Expr],
-  order_by : Array[OrderByItem],
-  group_by : Array[Expr],
-  early_stop_limit : Option[Int64],
-  order_by_limit : Option[Int64],
-  order_by_satisfied_out : Option[Array[Bool]],
-  needed : Option[Array[Bool]],
-  params : QueryParams,
-  ctx : EvalCtx,
-  is_not_indexed : Bool = false,
-) -> Result[Option[BoundSource], SqlError] {
-  guard !schema.without_rowid && group_by.length() == 0 && !ext_is_vtab(ctx.ext, table_name) &&
-  rowid_satisfies_order_by(schema, alias, cols, order_by) is Some(reverse) else { return Ok(None) }
-  if !is_not_indexed && where_clause is Some(w) && !predicate_is_pure_infallible(w, ctx.ext) { return Ok(None) }
-  if order_by_satisfied_out is Some(box) { box[0] = true }
-  let eff_limit = match early_stop_limit { Some(l) => Some(l); None => order_by_limit }
-  // Ascending full-table scans without a limit keep the two-phase projected scan path.
-  if !reverse && eff_limit is None { return Ok(None) }
-  let plan = RowidRangePlan::{ lower: None, upper: None, pred_desc: "", order_by_satisfied: true, reverse, empty: false }
-  let rows = scan_ordered_rowid_rows(catalog, table_name, alias, cols, plan, where_clause, eff_limit, needed, params, ctx)?
-  Ok(Some(BoundSource::{ cols, table_rowid_flags: [(alias, true)], rows, row_subtypes: [] }))
+fn resolve_rowid_point_id[C : ReadCatalog](
+  catalog : C, terms : Array[SargTerm], choices : Array[AccessChoice], cols : Array[BoundCol], params : QueryParams, ctx : EvalCtx,
+  where_clause : Option[Expr] = None,
+) -> Result[RowidPointRes, SqlError] {
+  for choice in choices {
+    guard choice.eq is Some(tidx) else { continue }
+    let term = terms[tidx]
+    if term.source is KeySimple && term.op is SargEq {
+      match term.value {
+        IntLit(rid) => return Ok(RpHit(rid))
+        Param(Anonymous(idx)) | Param(Indexed(idx)) => match params.get_positional(idx) {
+          Integer(rid) => return Ok(RpHit(rid))
+          Null => return Ok(RpEmpty)
+          _ => ()
+        }
+        _ => ()
+      }
+    }
+    if !(term.facts.effect is Infallible) &&
+    where_has_contradictory_eq(catalog, where_clause, cols, params, ctx, term.conj)? {
+      return Ok(RpEmpty)
+    }
+    match rowid_key(catalog, term, cols, params, ctx)? {
+      Key(Integer(rid), _) => return Ok(RpHit(rid))
+      Key(_, _) | Empty => return Ok(RpEmpty)
+      Unusable => ()
+    }
+  }
+  Ok(RpNone)
 }
 
-fn scan_select_rowid_in[C : ReadCatalog](
-  catalog : C, schema : TableSchema, alias : String, cols : Array[BoundCol], where_clause : Option[Expr],
-  needed : Option[Array[Bool]], order_by : Array[OrderByItem], early_stop_limit : Option[Int64],
-  order_by_limit : Option[Int64], order_satisfied : Option[Array[Bool]], params : QueryParams,
-  ctx : EvalCtx, visited_views : Array[String],
-) -> Result[Option[Array[EvalRow]], SqlError] {
-  // Leave compound predicates to their existing access and WHERE evaluation paths.
-  guard !schema.without_rowid && where_clause is Some(InSubquery(target, sub, false)) &&
-  is_rowid_target_expr(schema, alias, target) && !ext_is_vtab(ctx.ext, schema.name) else { return Ok(None) }
-  let local = OuterMeta::{ cols, rowid_flags: [(alias, true)] }
-  let independent = planned_independent_width(sub) is Some(_)
-  if !independent && select_refs_outer_cols(catalog, sub, local, ctx, before=execution_outer_meta(ctx)) { return Ok(None) }
-  let scan_ctx = ctx.with_row_subtypes([])
-  let (result, meta, _) = execute_select_full(catalog, sub, params, scan_ctx, visited_views)?
-  if result.columns.length() != 1 {
-    return Err(Runtime("sub-select returns " + result.columns.length().to_string() + " columns - expected 1"))
-  }
-  let affinity = if meta.length() == 0 { AffNone } else { meta[0].0 }
-  let ids : Array[Value] = []
-  for row in result.rows {
-    if rowid_subquery_key(row[0], affinity) is Some(id) { ids.push(Integer(id)) }
-  }
-  let keys = distinct_index_keys(ids, sqlite_verify_core::Collation::Binary, ctx.ext.text_encoding)
-  let direction = rowid_satisfies_order_by(schema, alias, cols, order_by)
-  if direction is Some(_) && order_satisfied is Some(box) { box[0] = true }
-  let limit = if direction is Some(_) { order_by_limit } else { early_stop_limit }
-  let rows : Array[EvalRow] = []
-  for i in 0..<keys.length() {
-    if limit is Some(cap) && rows.length().to_int64() >= cap { break }
-    let slot = if direction is Some(true) { keys.length() - 1 - i } else { i }
-    guard keys[slot] is Integer(id) else { continue }
-    let found = match (ctx.ext.get_row_by_rowid_projected, needed) {
-      (Some(probe), Some(mask)) => probe(schema.name, id, mask)?
-      _ => catalog.get_row_by_rowid(schema.name, id)?
+fn resolve_rowid_nonpoint[C : ReadCatalog](
+  catalog : C, table_name : String, terms : Array[SargTerm], choices : Array[AccessChoice], cols : Array[BoundCol],
+  params : QueryParams, ctx : EvalCtx, visited_views : Array[String],
+  skip_if_no_order : Bool = false,
+  where_clause : Option[Expr] = None,
+) -> Result[Option[(AccessChoice, ResolvedRowidKeys)], SqlError] {
+  for choice in choices {
+    if skip_if_no_order && !choice.order_ok { continue }
+    if choice.multi is Some(tidx) {
+      if !(terms[tidx].facts.effect is Infallible) {
+        if where_has_contradictory_eq(catalog, where_clause, cols, params, ctx, terms[tidx].conj)? ||
+        rowid_infallible_range_empty(catalog, table_name, terms, choices, cols, params, ctx)? {
+          return Ok(Some((choice, RkMulti([], None))))
+        }
+      }
+      if rowid_multi_keys(catalog, terms[tidx], cols, params, ctx, visited_views)? is Some(keys) {
+        return Ok(Some((choice, RkMulti(keys, Some(terms[tidx].conj)))))
+      }
+    } else if choice.lowers.length() > 0 || choice.uppers.length() > 0 {
+      let mut lower : Option[(Value, Bool)] = None
+      let mut upper : Option[(Value, Bool)] = None
+      let mut has_any = false
+      let mut empty = false
+      for pair in choice.lowers {
+        if !(terms[pair.0].facts.effect is Infallible) &&
+        where_has_contradictory_eq(catalog, where_clause, cols, params, ctx, terms[pair.0].conj)? {
+          return Ok(Some((choice, RkRange(None, None, true))))
+        }
+        match rowid_key(catalog, terms[pair.0], cols, params, ctx)? {
+          Key(v, incl) => { lower = Some(tighten_lower_bound(lower, (v, incl), ctx.ext.text_encoding)); has_any = true }
+          Empty => { empty = true; has_any = true }
+          Unusable => ()
+        }
+      }
+      for pair in choice.uppers {
+        if !(terms[pair.0].facts.effect is Infallible) &&
+        where_has_contradictory_eq(catalog, where_clause, cols, params, ctx, terms[pair.0].conj)? {
+          return Ok(Some((choice, RkRange(None, None, true))))
+        }
+        match rowid_key(catalog, terms[pair.0], cols, params, ctx)? {
+          Key(v, incl) => { upper = Some(tighten_upper_bound(upper, (v, incl), ctx.ext.text_encoding)); has_any = true }
+          Empty => { empty = true; has_any = true }
+          Unusable => ()
+        }
+      }
+      if has_any {
+        if !empty && lower is Some((lo, lo_incl)) && upper is Some((hi, hi_incl)) {
+          let ord = compare_values(lo, hi, sqlite_verify_core::Collation::Binary, ctx.ext.text_encoding)
+          if ord > 0 || (ord == 0 && !(lo_incl && hi_incl)) { empty = true }
+        }
+        return Ok(Some((choice, RkRange(lower, upper, empty))))
+      }
     }
-    if found is Some(row) {
-      tick_vm_step(ctx.ext)?
-      rows.push(EvalRow::{ values: row.values, table_rowids: [(alias, true, row.rowid)] })
+  }
+  Ok(None)
+}
+
+fn find_rowid_order_choice(choices : Array[AccessChoice]) -> Option[AccessChoice] {
+  for choice in choices {
+    if choice.eq is None && choice.multi is None && choice.lowers.length() == 0 && choice.uppers.length() == 0 && choice.order_ok {
+      return Some(choice)
     }
   }
-  Ok(Some(rows))
+  None
 }
 
 fn covering_aggregate_expr(expr : Expr, ctx : EvalCtx) -> Bool {
