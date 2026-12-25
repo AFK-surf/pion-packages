@@ -1274,6 +1274,55 @@ def check_journal_deleted_by_another(oracle, exe, directory):
     assert not wrong, wrong
 
 
+def check_text_order(oracle, exe, directory):
+    """Indexes and checks on text, written by each side and verified by the other, in the three encodings."""
+    texts = "('a'),('B'),(''),('é'),('日'),('日本'),('😀'),('\ufffe'),('\u0100'),('e\u0301'),(char(0x10FFFF)),(char(0xE000)),(NULL)"
+    schema = (
+        "CREATE TABLE t(x TEXT, y INT); CREATE INDEX t_x ON t(x); CREATE INDEX t_yx ON t(y, x DESC); "
+        "CREATE INDEX part ON t(y) WHERE x > '日'; CREATE INDEX flag ON t((x < 'é')); "
+        "CREATE TABLE w(x TEXT PRIMARY KEY, y INT) WITHOUT ROWID; "
+        "CREATE TABLE c(x TEXT CHECK(x < '日')); CREATE UNIQUE INDEX c_x ON c(x) WHERE x >= 'e'; "
+    )
+    first = (
+        f"INSERT INTO t(x) VALUES{texts}; UPDATE t SET y = rowid % 3; "
+        "INSERT INTO w SELECT x, y FROM t WHERE x IS NOT NULL; INSERT OR IGNORE INTO c SELECT x FROM t; "
+    )
+    second = (
+        "INSERT INTO t SELECT x || 'z', y FROM t WHERE x > '日'; UPDATE t SET x = x || 'é' WHERE x < 'é'; "
+        "DELETE FROM w WHERE x BETWEEN 'a' AND '日'; INSERT OR IGNORE INTO c SELECT x || '1' FROM t; "
+    )
+    query = (
+        "SELECT group_concat(quote(x), ' ') FROM (SELECT x FROM t ORDER BY x) UNION ALL "
+        "SELECT group_concat(quote(x), ' ') FROM (SELECT x FROM t WHERE x > '日' ORDER BY x DESC) UNION ALL "
+        "SELECT group_concat(quote(x), ' ') FROM (SELECT x FROM t WHERE y = 1 ORDER BY x) UNION ALL "
+        "SELECT group_concat(quote(x), ' ') FROM (SELECT x FROM w ORDER BY x) UNION ALL "
+        "SELECT group_concat(quote(x), ' ') FROM (SELECT x FROM c ORDER BY x)"
+    )
+    orders = set()
+    for encoding in ("UTF-8", "UTF-16le", "UTF-16be"):
+        begin = f"PRAGMA encoding='{encoding}'; " + schema
+
+        def c_side(db, sql):
+            return run(oracle, "-batch", "-bail", "-noheader", db, stdin=f"{sql} PRAGMA integrity_check; {query};")
+
+        def our_side(db, sql):
+            return run(exe, "apply", db, sql, query)
+
+        results = []
+        for name, writers in (("c", (c_side, c_side)), ("ours", (our_side, our_side)), ("c-ours", (c_side, our_side)), ("ours-c", (our_side, c_side))):
+            db = str(directory / f"text-order-{encoding}-{name}.db")
+            outputs = [writers[0](db, begin + first), writers[1](db, second)]
+            # The other side reads the result and checks every index entry and constraint.
+            outputs += [c_side(db, ""), our_side(db, "SELECT 1;")]
+            results.append(outputs)
+        assert all(output.startswith("ok\n") for output in results[0]), (encoding, results[0])
+        for outputs in results[1:]:
+            assert outputs == results[0], (encoding, outputs, results[0])
+        orders.add(results[0][0])
+    assert len(orders) == 3, "the encodings must not order this text alike"
+    print("text order: UTF-8, UTF-16le and UTF-16be files written by C, Pion and both in turn; same rows and integrity_check=ok on both sides", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pionc", default="pionc")
@@ -1332,6 +1381,7 @@ def main():
         check_cross_process_locking(args.oracle, exe, directory)
         check_hot_journal_lock_order(args.oracle, exe, directory)
         check_journal_deleted_by_another(args.oracle, exe, directory)
+        check_text_order(args.oracle, exe, directory)
         check_unix_excl(args.oracle, exe, directory)
         check_unix_excl_sidecars(args.oracle, exe, directory)
         check_process_lock_entry(args.oracle, exe, directory)
