@@ -42,7 +42,7 @@ while true {
 | --- | --- |
 | Association (RFC 9260, which replaces RFC 4960) | four-way handshake, crossed handshakes, restart, SHUTDOWN, ABORT, ERROR, HEARTBEAT, verification tags, out-of-the-blue packets |
 | Cookie | HMAC-SHA256 over state that is not kept: an INIT costs the receiver no memory. Limited lifetime, stale cookies are reported |
-| Checksum | CRC-32C, 16 bytes a step from tables |
+| Checksum | CRC-32C from the compiler's `simd_crc32c_bytes` |
 | Sending | bundling, fragmentation, T1, T2 and T3 timers, fast retransmit and recovery, congestion window, receiver window with zero-window probes, `max_burst` |
 | Receiving | reassembly in any order, delayed and immediate SACK, gap and duplicate reports, 32-bit TSN and 16-bit SSN wrap |
 | Partial reliability (RFC 3758) | FORWARD-TSN by number of retransmissions or by lifetime |
