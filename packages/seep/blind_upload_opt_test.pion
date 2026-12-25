@@ -1,0 +1,470 @@
+// Tests for four-state BlindCreate handling, repair-mode verification guard,
+// and pre-upload / write-timeout metadata probing.
+
+import "dstate_sync"
+
+enum UploadCreateMode {
+  Conservative
+  Verified
+  Different
+  FalsePositiveMetadata
+}
+
+struct ProbingHost {
+  data : Map[String, Bytes]
+  mut puts : Int
+  mut gets : Int
+  mut probes : Int
+  mut probe_hits : Int
+  mut mode : UploadCreateMode
+  mut force_timeout_once : Bool
+  mut precheck_enabled : Bool
+}
+
+fn ProbingHost::new(mode : UploadCreateMode, precheck_enabled : Bool) -> ProbingHost {
+  ProbingHost::{
+    data: Map::new(), puts: 0, gets: 0, probes: 0, probe_hits: 0, mode,
+    force_timeout_once: false, precheck_enabled,
+  }
+}
+
+fn ProbingHost::probe(self : ProbingHost, name : String, expected : Bytes) -> Option[BlindCreate] {
+  self.probes = self.probes + 1
+  guard self.data.get(name) is Some(stored) else { return None }
+  self.probe_hits = self.probe_hits + 1
+  match self.mode {
+    Conservative => Some(BlindCreate::Exists)
+    Verified => Some(if stored == expected { BlindCreate::ExistsVerified } else { BlindCreate::ExistsDifferent })
+    Different => Some(BlindCreate::ExistsDifferent)
+    FalsePositiveMetadata => Some(BlindCreate::ExistsVerified)
+  }
+}
+
+fn ProbingHost::create_with_policy(self : ProbingHost, name : String, bytes : Bytes) -> BlindCreate {
+  if should_precheck_blind_create(name, bytes.length(), false, self.precheck_enabled) {
+    if self.probe(name, bytes) is Some(outcome) { return outcome }
+  }
+  self.puts = self.puts + 1
+  let outcome = match self.data.get(name) {
+    Some(stored) => match self.mode {
+      Conservative => BlindCreate::Exists
+      Verified => if stored == bytes { BlindCreate::ExistsVerified } else { BlindCreate::ExistsDifferent }
+      Different => BlindCreate::ExistsDifferent
+      FalsePositiveMetadata => BlindCreate::ExistsVerified
+    }
+    None => {
+      self.data.set(name, owned(bytes))
+      BlindCreate::Created
+    }
+  }
+  if self.force_timeout_once {
+    self.force_timeout_once = false
+    // Simulate client write timeout after the server already persisted the object:
+    // the retry path probes metadata first before issuing a duplicate PUT.
+    if should_precheck_blind_create(name, bytes.length(), true, false) {
+      if self.probe(name, bytes) is Some(retry_outcome) { return retry_outcome }
+    }
+    self.puts = self.puts + 1
+  }
+  outcome
+}
+
+fn ProbingHost::upload_with_bases(
+  self : ProbingHost, replica : BlindReplica, keys : BlindKeys,
+  manifest : dstate_sync::PackedBlobManifest, bases : Array[Bytes], chunks : Array[Bytes],
+) -> Option[SeepError] {
+  let start = if bases.length() == 0 {
+    BlindEvent::BeginBlob(manifest)
+  } else {
+    BlindEvent::BeginBlobFrom(manifest, bases)
+  }
+  let mut pending = replica.step(start, 0L)
+  let mut loops = 0
+  while pending.length() > 0 {
+    let next : Array[BlindEffect] = []
+    for effect in pending {
+      loops = loops + 1
+      if loops > 2000 { panic("bounded probing upload pump") }
+      let event = match effect {
+        NeedPack(job) => BlindEvent::PackReady(seal_job(keys, job, chunks))
+        Create(name, bytes) => BlindEvent::Created(name, self.create_with_policy(name, bytes))
+        Get(name) => {
+          self.gets = self.gets + 1
+          BlindEvent::Got(name, self.data.get(name))
+        }
+        Exists(name) => BlindEvent::Existed(name, self.data.get(name).is_some())
+        Changed | CaughtUp(_) | Collected(_) => continue
+        Fault(err) => return Some(err)
+        _ => panic("unexpected effect during probing upload")
+      }
+      for item in replica.step(event, 0L) { next.push(item) }
+    }
+    pending = next
+  }
+  None
+}
+
+fn ProbingHost::upload(
+  self : ProbingHost, replica : BlindReplica, keys : BlindKeys,
+  manifest : dstate_sync::PackedBlobManifest, chunks : Array[Bytes],
+) -> Unit {
+  if self.upload_with_bases(replica, keys, manifest, [], chunks) is Some(err) {
+    panic("unexpected fault: " + err.to_string())
+  }
+}
+
+fn verify_blob_in_map(
+  data : Map[String, Bytes], keys : BlindKeys, digest : Bytes, pointer : BlindRef, expected : Bytes,
+) -> Unit {
+  let reader = must(keys.begin_blob_verify(digest, pointer))
+  let mut out = Bytes::new(0)
+  while must(reader.next_object()) is Some(name) {
+    guard data.get(name) is Some(bytes) else { panic("missing object: " + name) }
+    for chunk in must(reader.accept(bytes)) { out = out.concat(chunk) }
+  }
+  let _ = must(reader.finish())
+  if out != expected { panic("reconstructed blob bytes differ") }
+}
+
+test "ExistsVerified completes concurrent or retried upload with zero Get readback" {
+  let domain = test_domain()
+  let a = test_identity(domain, 4101)
+  let b = test_identity(domain, 4102)
+  let roster = test_roster(domain, [a, b])
+  let first = device_at(domain, roster, a)
+  let second = device_at(domain, roster, b)
+  let payload = sample_bytes(4096, 17)
+  let manifest = must(build_blob_manifest(payload))
+
+  // Device A uploads first into the shared store.
+  let host = ProbingHost::new(UploadCreateMode::Verified, false)
+  host.upload(first.replica, first.keys, manifest, [payload])
+  let initial_objects = host.data.length()
+  if initial_objects < 2 { panic("expected pack and manifest objects") }
+
+  // Device B uploads the same content concurrently: backend returns ExistsVerified.
+  host.gets = 0
+  host.puts = 0
+  host.upload(second.replica, second.keys, manifest, [payload])
+  if host.gets != 0 { panic("ExistsVerified must not trigger Get readback, got " + host.gets.to_string()) }
+  if !second.replica.blob_available(manifest.digest) { panic("blob must be available after ExistsVerified") }
+  let ptrs = second.replica.blob_pointers(manifest.digest)
+  if ptrs.length() != 1 || ptrs[0].retry() != 0 { panic("expected retry=0 pointer") }
+  verify_blob_in_map(host.data, second.keys, manifest.digest, ptrs[0], payload)
+}
+
+test "ExistsDifferent skips Get and advances immediately to retry + 1" {
+  let domain = test_domain()
+  let a = test_identity(domain, 4111)
+  let b = test_identity(domain, 4112)
+  let roster = test_roster(domain, [a, b])
+  let first = device_at(domain, roster, a)
+  let second = device_at(domain, roster, b)
+  let payload = sample_bytes(2048, 29)
+  let manifest = must(build_blob_manifest(payload))
+
+  // Seed store with a corrupted pack at the retry=0 name (different length).
+  let host = ProbingHost::new(UploadCreateMode::Verified, false)
+  host.upload(first.replica, first.keys, manifest, [payload])
+  let mut corrupted_pack = ""
+  for name in host.data.keys() {
+    if name.starts_with("v4/p/") {
+      corrupted_pack = name
+      host.data.set(name, "short-corrupt".to_bytes())
+    }
+  }
+  if corrupted_pack == "" { panic("expected a pack object") }
+
+  // Device B uploads: retry=0 pack sees ExistsDifferent -> zero Get -> uploads retry=1 pack.
+  host.gets = 0
+  host.upload(second.replica, second.keys, manifest, [payload])
+  if host.gets != 0 { panic("ExistsDifferent must not trigger Get readback, got " + host.gets.to_string()) }
+  if !second.replica.blob_available(manifest.digest) { panic("blob must succeed after retry + 1") }
+  let ptrs = second.replica.blob_pointers(manifest.digest)
+  if ptrs.length() != 1 { panic("expected single pointer") }
+  verify_blob_in_map(host.data, second.keys, manifest.digest, ptrs[0], payload)
+}
+
+test "conservative Exists still runs UploadCheck Get for intact and damaged objects" {
+  let domain = test_domain()
+  let a = test_identity(domain, 4121)
+  let b = test_identity(domain, 4122)
+  let c = test_identity(domain, 4123)
+  let roster = test_roster(domain, [a, b, c])
+  let first = device_at(domain, roster, a)
+  let second = device_at(domain, roster, b)
+  let third = device_at(domain, roster, c)
+  let payload = sample_bytes(3072, 41)
+  let manifest = must(build_blob_manifest(payload))
+
+  let host = ProbingHost::new(UploadCreateMode::Conservative, false)
+  host.upload(first.replica, first.keys, manifest, [payload])
+
+  // Intact remote copy under conservative Exists -> must read back via Get and accept retry=0.
+  host.gets = 0
+  host.upload(second.replica, second.keys, manifest, [payload])
+  if host.gets < 2 { panic("conservative Exists must issue UploadCheck Get for pack and manifest") }
+  let ptrs_b = second.replica.blob_pointers(manifest.digest)
+  if ptrs_b.length() != 1 || ptrs_b[0].retry() != 0 { panic("intact copy must keep retry=0") }
+
+  // Corrupt the stored pack with equal length (bit-flip) -> UploadCheck Get catches it and retries at retry=1.
+  for name in host.data.keys() {
+    if name.starts_with("v4/p/") {
+      guard host.data.get(name) is Some(orig) else { continue }
+      let flipped = owned(orig)
+      flipped[0] = (flipped[0].to_int() ^ 0xFF).to_byte()
+      host.data.set(name, flipped)
+    }
+  }
+  host.gets = 0
+  host.upload(third.replica, third.keys, manifest, [payload])
+  if host.gets == 0 { panic("conservative Exists on damaged pack must issue Get") }
+  let ptrs_c = third.replica.blob_pointers(manifest.digest)
+  if ptrs_c.length() != 1 { panic("expected repaired pointer") }
+  verify_blob_in_map(host.data, third.keys, manifest.digest, ptrs_c[0], payload)
+}
+
+test "blocked repair mode forces full Get even when backend reports ExistsVerified" {
+  let domain = test_domain()
+  let a = test_identity(domain, 4131)
+  let roster = test_roster(domain, [a])
+  let dev = device_at(domain, roster, a)
+  let payload = sample_bytes(4096, 53)
+  let manifest = must(build_blob_manifest(payload))
+
+  // Initial clean upload.
+  let host = ProbingHost::new(UploadCreateMode::Verified, false)
+  host.upload(dev.replica, dev.keys, manifest, [payload])
+  let orig_ptrs = dev.replica.blob_pointers(manifest.digest)
+  if orig_ptrs.length() != 1 { panic("expected initial pointer") }
+
+  // Silently flip a byte in the stored pack while keeping its length intact,
+  // and configure the host to return a false-positive ExistsVerified.
+  let mut pack_name = ""
+  for name in host.data.keys() {
+    if name.starts_with("v4/p/") {
+      pack_name = name
+      guard host.data.get(name) is Some(orig) else { continue }
+      let flipped = owned(orig)
+      flipped[flipped.length() - 1] = (flipped[flipped.length() - 1].to_int() ^ 0x5A).to_byte()
+      host.data.set(name, flipped)
+    }
+  }
+  if pack_name == "" { panic("expected pack in store") }
+
+  // Mark the blob missing/damaged -> enters self.blocked repair mode.
+  let _ = dev.replica.observe_missing_blob(manifest.digest)
+  if dev.replica.blob_available(manifest.digest) { panic("blocked blob must not be available") }
+
+  // Re-upload under adversarial FalsePositiveMetadata mode: backend falsely returns ExistsVerified.
+  host.mode = UploadCreateMode::FalsePositiveMetadata
+  host.gets = 0
+  host.upload(dev.replica, dev.keys, manifest, [payload])
+
+  // Hard invariant: repair mode MUST have issued a real Get, caught the bit-flip,
+  // burned retry=0, and written a clean retry=1 pack.
+  if host.gets == 0 {
+    panic("repair mode violated invariant: skipped Get when backend returned ExistsVerified")
+  }
+  if !dev.replica.blob_available(manifest.digest) { panic("repaired blob must be available") }
+  let repaired_ptrs = dev.replica.blob_pointers(manifest.digest)
+  if repaired_ptrs.length() != 1 { panic("expected single repaired pointer") }
+  verify_blob_in_map(host.data, dev.keys, manifest.digest, repaired_ptrs[0], payload)
+}
+
+test "pre-upload probe skips PUT and GET for large packs and write-timeout retries" {
+  // Policy boundary checks.
+  if should_precheck_blind_create("v4/p/ab/deadbeef", blind_precheck_min_bytes, false, false) {
+    panic("fresh upload with prefer_precheck=false must skip precheck to avoid extra 404 RTT")
+  }
+  if !should_precheck_blind_create("v4/p/ab/deadbeef", blind_precheck_min_bytes, false, true) {
+    panic("large v4/p pack with prefer_precheck=true must precheck on first attempt")
+  }
+  if should_precheck_blind_create("v4/p/ab/deadbeef", blind_precheck_min_bytes - 1, false, true) {
+    panic("small v4/p pack must skip precheck on first attempt")
+  }
+  if should_precheck_blind_create("v4/m/ab/deadbeef", blind_precheck_min_bytes, false, true) {
+    panic("manifest page must skip precheck on first attempt to save RTT")
+  }
+  if !should_precheck_blind_create("v4/m/ab/deadbeef", 128, true, false) {
+    panic("write-timeout retry must always probe before re-PUT even when prefer_precheck=false")
+  }
+
+  let domain = test_domain()
+  let a = test_identity(domain, 4141)
+  let b = test_identity(domain, 4142)
+  let c = test_identity(domain, 4143)
+  let roster = test_roster(domain, [a, b, c])
+  let first = device_at(domain, roster, a)
+  let second = device_at(domain, roster, b)
+  let third = device_at(domain, roster, c)
+
+  // 1. Large pack (>= 64 KiB) already present with prefer_precheck=true: pre-check hits -> 0 PUT, 0 GET for pack.
+  let big_payload = sample_bytes(blind_precheck_min_bytes + 1024, 67)
+  let big_manifest = fixed_chunks_manifest(big_payload, big_payload.length())
+  let host = ProbingHost::new(UploadCreateMode::Verified, false)
+  host.upload(first.replica, first.keys, big_manifest, [big_payload])
+  if host.probes != 0 {
+    panic("fresh upload with prefer_precheck=false must issue 0 probes, got " + host.probes.to_string())
+  }
+
+  host.precheck_enabled = true
+  host.puts = 0
+  host.gets = 0
+  host.probes = 0
+  host.probe_hits = 0
+  host.upload(second.replica, second.keys, big_manifest, [big_payload])
+  // Pack was pre-checked and skipped PUT; only the small manifest page did 1 conditional PUT (and got ExistsVerified).
+  if host.probes != 1 || host.probe_hits != 1 {
+    panic("expected exactly 1 pre-upload probe hit for the large pack")
+  }
+  if host.puts != 1 {
+    panic("expected 0 PUT for large pack and 1 conditional PUT for small manifest, got " + host.puts.to_string())
+  }
+  if host.gets != 0 {
+    panic("expected 0 GET readback on Verified pre-check + ExistsVerified manifest, got " + host.gets.to_string())
+  }
+
+  // 2. Write-timeout retry on a small blob: first PUT lands on server but times out;
+  // retry probes first, gets ExistsVerified, and skips duplicate PUT (puts stays 1 for the timed-out object).
+  let small_payload = sample_bytes(1024, 71)
+  let small_manifest = must(build_blob_manifest(small_payload))
+  let retry_host = ProbingHost::new(UploadCreateMode::Verified, false)
+  retry_host.force_timeout_once = true
+  retry_host.upload(third.replica, third.keys, small_manifest, [small_payload])
+  // 1 PUT for pack (timed out after landing, then probed -> ExistsVerified, no 2nd PUT) + 1 PUT for manifest = 2 PUTs total.
+  if retry_host.puts != 2 {
+    panic("write-timeout probe must avoid duplicate PUT, got puts=" + retry_host.puts.to_string())
+  }
+  if retry_host.probes != 1 || retry_host.probe_hits != 1 {
+    panic("expected 1 probe hit on write-timeout retry")
+  }
+  if retry_host.gets != 0 {
+    panic("expected 0 GET readback after write-timeout ExistsVerified, got " + retry_host.gets.to_string())
+  }
+}
+
+test "slot-addressed segment publish and enrollment always emit Get on ExistsVerified and ExistsDifferent" {
+  let domain = test_domain()
+  let a = test_identity(domain, 4151)
+  let roster = test_roster(domain, [a])
+  let keys = must(BlindKeys::new(domain, roster.epoch_id(), must(roster.open_epoch(a))))
+  let state = dstate_sync::SyncStore::new()
+  example_cell(state, a, 1L, "doc", "title", dstate_sync::CellValue::Str("hello"))
+  let batch = full_batch(state)
+
+  // Segment publish: both ExistsVerified and ExistsDifferent must emit Get.
+  let writer_ver = open_replica(keys, roster, a)
+  let eff1 = writer_ver.step(BlindEvent::Publish(batch, sample_bytes(12, 1), rnd(1)), 0L)
+  guard eff1.length() == 1 && eff1[0] is BlindEffect::Create(seg_name, _) else { panic("expected segment Create") }
+  let eff2 = writer_ver.step(BlindEvent::Created(seg_name, BlindCreate::ExistsVerified), 0L)
+  if eff2.length() != 1 || !(eff2[0] is BlindEffect::Get(got_name) && got_name == seg_name) {
+    panic("segment ExistsVerified must still emit Get")
+  }
+
+  let writer_diff = open_replica(keys, roster, a)
+  let eff3 = writer_diff.step(BlindEvent::Publish(batch, sample_bytes(12, 2), rnd(2)), 0L)
+  guard eff3.length() == 1 && eff3[0] is BlindEffect::Create(seg_name2, _) else { panic("expected segment Create") }
+  let eff4 = writer_diff.step(BlindEvent::Created(seg_name2, BlindCreate::ExistsDifferent), 0L)
+  if eff4.length() != 1 || !(eff4[0] is BlindEffect::Get(got_name2) && got_name2 == seg_name2) {
+    panic("segment ExistsDifferent must still emit Get")
+  }
+
+  // Enrollment registry slot: ExistsVerified must also emit Get.
+  let fresh = must(BlindReplica::new(keys, roster, a))
+  let eff5 = fresh.step(BlindEvent::Publish(batch, sample_bytes(12, 3), rnd(3)), 0L)
+  guard eff5.length() == 1 && eff5[0] is BlindEffect::Create(reg_name, _) else {
+    panic("expected enrollment registry Create")
+  }
+  let eff6 = fresh.step(BlindEvent::Created(reg_name, BlindCreate::ExistsVerified), 0L)
+  if eff6.length() != 1 || !(eff6[0] is BlindEffect::Get(got_reg) && got_reg == reg_name) {
+    panic("enroll_created ExistsVerified must emit Get")
+  }
+}
+
+test "repeated ExistsDifferent hits blind_object_retry_limit and faults with SeepError::Limit" {
+  let domain = test_domain()
+  let a = test_identity(domain, 4161)
+  let roster = test_roster(domain, [a])
+  let dev = device_at(domain, roster, a)
+  let payload = sample_bytes(2048, 83)
+  let manifest = must(build_blob_manifest(payload))
+
+  // Always return ExistsDifferent for every Create -> must stop deterministically with Fault(SeepError::Limit).
+  let mut pending = dev.replica.step(BlindEvent::BeginBlob(manifest), 0L)
+  let mut creates = 0
+  let mut saw_limit = false
+  let mut loops = 0
+  while pending.length() > 0 && !saw_limit {
+    let next : Array[BlindEffect] = []
+    for effect in pending {
+      loops = loops + 1
+      if loops > 1000 { panic("unbounded retry loop under ExistsDifferent") }
+      let event = match effect {
+        NeedPack(job) => BlindEvent::PackReady(seal_job(dev.keys, job, [payload]))
+        Create(name, _) => {
+          creates = creates + 1
+          BlindEvent::Created(name, BlindCreate::ExistsDifferent)
+        }
+        Fault(SeepError::Limit) => {
+          saw_limit = true
+          continue
+        }
+        Fault(err) => panic("expected SeepError::Limit, got " + err.to_string())
+        _ => panic("unexpected effect during retry limit test")
+      }
+      for item in dev.replica.step(event, 0L) { next.push(item) }
+    }
+    pending = next
+  }
+  if !saw_limit { panic("expected Fault(SeepError::Limit) when retry limit is exhausted") }
+  if creates != blind_object_retry_limit {
+    panic("expected exactly " + blind_object_retry_limit.to_string() + " Create attempts, got " + creates.to_string())
+  }
+}
+
+test "BeginBlobFrom in observe_missing_blob repair mode does not reuse damaged packs from bases" {
+  let domain = test_domain()
+  let a = test_identity(domain, 4171)
+  let roster = test_roster(domain, [a])
+  let dev = device_at(domain, roster, a)
+
+  // Shared chunk used by both base blob and target blob.
+  let shared = sample_bytes(65536, 91)
+  let tail_base = sample_bytes(1024, 92)
+  let tail_target = sample_bytes(1024, 93)
+  let base_bytes = shared.concat(tail_base)
+  let target_bytes = shared.concat(tail_target)
+  let base_manifest = fixed_chunks_manifest(base_bytes, 65536)
+  let target_manifest = fixed_chunks_manifest(target_bytes, 65536)
+
+  let host = ProbingHost::new(UploadCreateMode::Verified, false)
+  host.upload(dev.replica, dev.keys, base_manifest, [shared, tail_base])
+  host.upload(dev.replica, dev.keys, target_manifest, [shared, tail_target])
+
+  // Corrupt every pack object in the store with an equal-length bit flip.
+  for name in host.data.keys() {
+    if name.starts_with("v4/p/") {
+      guard host.data.get(name) is Some(orig) else { continue }
+      let flipped = owned(orig)
+      flipped[0] = (flipped[0].to_int() ^ 0xFF).to_byte()
+      host.data.set(name, flipped)
+    }
+  }
+
+  // Enter explicit repair mode for target_manifest via observe_missing_blob,
+  // then re-upload via BeginBlobFrom(target_manifest, [base_manifest.digest]).
+  let _ = dev.replica.observe_missing_blob(target_manifest.digest)
+  host.mode = UploadCreateMode::FalsePositiveMetadata
+  host.gets = 0
+  let fault = host.upload_with_bases(
+    dev.replica, dev.keys, target_manifest, [base_manifest.digest], [shared, tail_target],
+  )
+  if fault is Some(err) { panic("unexpected fault in repair BeginBlobFrom: " + err.to_string()) }
+  if host.gets == 0 {
+    panic("repair BeginBlobFrom must not skip Get verification by reusing base packs")
+  }
+  let ptrs = dev.replica.blob_pointers(target_manifest.digest)
+  if ptrs.length() != 1 { panic("expected repaired pointer") }
+  verify_blob_in_map(host.data, dev.keys, target_manifest.digest, ptrs[0], target_bytes)
+}
