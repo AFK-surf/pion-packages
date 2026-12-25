@@ -4,17 +4,6 @@ import "crypto_accel"
 import "dstate_sync"
 
 pub let blind_list_limit : Int = 256
-pub let blob_pack_max_bytes : Int = 16 * 1048576
-///| Maximum chunk count whose encoded blind manifest (`45 + 52 * N` bytes plaintext)
-///| fits within `wire_message_limit`.
-pub let blind_manifest_max_chunks : Int = (wire_message_limit - 45) / (dstate_sync::manifest_entry_bytes + 16)
-
-fn check_blind_manifest_chunk_limit(count : Int) -> Result[Unit, SeepError] {
-  if count < 0 || count > blind_manifest_max_chunks {
-    return Err(SeepError::Limit)
-  }
-  Ok(())
-}
 
 pub struct BlindPage {
   names : Array[String]
@@ -31,15 +20,36 @@ pub trait BlindStore {
   get(self : Self, name : String) -> Result[Option[Bytes], SeepError]
   create(self : Self, name : String, data : Bytes) -> Result[BlindCreate, SeepError]
   delete(self : Self, name : String) -> Result[Unit, SeepError]
+  ///| Whether `name` is stored, without fetching its content.
+  exists(self : Self, name : String) -> Result[Bool, SeepError]
+  ///| False where `delete` has no effect. Such a store is never collected.
+  can_delete(self : Self) -> Bool
+}
+
+///| How far a by-name catch-up got.
+pub enum BlindReach {
+  ///| Every head of every writer of this epoch was read.
+  Complete
+  ///| Something could not be read; nothing may be concluded from the state.
+  Incomplete
+  ///| A writer moved on to a newer epoch: catch up on the roster.
+  Rotated
 }
 
 pub enum BlindEffect {
   List(String, Option[String], Int)
   Get(String)
+  ///| Answer with `Existed`.
+  Exists(String)
   Create(String, Bytes)
+  ///| Answer a collector's request with `Deleted`.
   Delete(String)
+  ///| The blob has no usable copy in the store: answer with `BeginBlob`.
   NeedBlob(Bytes)
-  NeedPack(Bytes, Int)
+  NeedPack(BlindPackJob)
+  CaughtUp(BlindReach)
+  ///| A collection round ended after requesting this many deletions.
+  Collected(Int)
   Changed
   Fault(SeepError)
 }
@@ -48,6 +58,10 @@ pub struct BlindKeys {
   priv domain : AppDomain
   priv epoch : Bytes
   priv key : Bytes
+  ///| This epoch's keys as delivered to the member.
+  priv member : EpochKeys
+  ///| Keys of every held epoch, this one included, by hexadecimal epoch id.
+  priv history : Map[String, EpochKeys]
   priv storage_generation : Int64
   priv prefix : String
   priv roster_prefix : String
@@ -58,8 +72,13 @@ pub struct BlindKeys {
 pub fn BlindKeys::new(domain : AppDomain, epoch_id : Bytes, keys : EpochKeys) -> Result[BlindKeys, SeepError] {
   let read = keys.read_key()
   if epoch_id.length() != 32 || read.length() != 32 { return Err(SeepError::Authentication) }
-  let keys = BlindKeys::{domain, epoch: owned(epoch_id), key: read, storage_generation: 1L, prefix: "", roster_prefix: ""}
-  let first = keys.at_generation(1L)?
+  let history : Map[String, EpochKeys] = Map::new()
+  history.set(hex(epoch_id), keys)
+  BlindKeys::{domain, epoch: owned(epoch_id), key: read, member: keys, history, storage_generation: 1L, prefix: "", roster_prefix: ""}.rooted()
+}
+
+fn BlindKeys::rooted(self : BlindKeys) -> Result[BlindKeys, SeepError] {
+  let first = self.at_generation(1L)?
   Ok(BlindKeys::{..first, roster_prefix: first.prefix + "r/"})
 }
 
@@ -256,388 +275,9 @@ fn fixed_decimal(value : Int64) -> String {
   "0000000000000000000".slice(0, 19 - text.length()) + text
 }
 
-fn BlindKeys::blob_tag(self : BlindKeys, digest : Bytes) -> String {
-  self.tag("blob-object", digest)
-}
-
-pub fn BlindKeys::blob_dir(self : BlindKeys, digest : Bytes) -> String {
-  let tag = self.blob_tag(digest)
-  self.prefix + "b/" + tag.slice(0, 2) + "/" + tag + "/"
-}
-
-pub fn BlindKeys::blob_manifest_path(self : BlindKeys, digest : Bytes) -> String {
-  self.blob_dir(digest) + "m"
-}
-
-pub fn BlindKeys::blob_pack_path(self : BlindKeys, digest : Bytes, index : Int) -> Result[String, SeepError] {
-  if digest.length() != 32 || index < 0 { return Err(SeepError::InvalidFrame) }
-  Ok(self.blob_dir(digest) + "pack/" + index.to_string())
-}
-
-pub fn BlindKeys::blob_key(self : BlindKeys, digest : Bytes) -> Result[Bytes, SeepError] {
-  if digest.length() != 32 { return Err(SeepError::InvalidFrame) }
-  Ok(self.domain.derive(self.key, "blob-enc".to_bytes(), digest, 32))
-}
-
-pub struct BlindPack {
-  priv payload : Bytes
-  priv tags : Array[Bytes]
-  priv reference : dstate_sync::BlobRef
-  priv scope_id : String
-  priv index : Int
-}
-
-pub fn BlindPack::length(self : BlindPack) -> Int { self.payload.length() }
-
-fn blob_nonce(key : Bytes, aad : Bytes) -> Bytes {
-  crypto::blake3_derive_key_xof("seep/4 blob nonce", key.concat(aad), 12)
-}
-
-///| Authentication tags are stored alongside chunk entries in the manifest, leaving the
-///| immutable pack body at exactly the plaintext size.
-pub fn BlindKeys::seal_pack(
-  self : BlindKeys, manifest : dstate_sync::PackedBlobManifest, pack : Int, chunks : Array[Bytes],
-) -> Result[BlindPack, SeepError] {
-  self.begin_packed_blob_pack(manifest)?.seal_pack(pack, chunks)
-}
-
-// The existing AEAD interface writes a tag after each chunk. Save the nearby
-// bytes while sealing, using space before the chunk when the pack ends there.
-fn seal_pack_chunk(
-  cipher : crypto_accel::ChaCha20Poly1305Key, mut payload : Bytes, offset : Int, length : Int, nonce : Bytes, aad : Bytes,
-) -> Result[Bytes, SeepError] {
-  let end = offset + length
-  if payload.length() - end >= 16 {
-    let saved = payload.slice(end, end + 16)
-    guard cipher.seal_in_place(mut payload, offset, length, nonce, aad) is Ok(_) else { return Err(SeepError::Authentication) }
-    let tag = payload.slice(end, end + 16)
-    saved.blit_to(payload, 0, end, 16)
-    return Ok(tag)
-  }
-  if offset < 16 {
-    // Fewer than 16 bytes available before or after this chunk in the pack.
-    let mut scratch = Bytes::new(length + 16)
-    payload.blit_to(scratch, offset, 0, length)
-    guard cipher.seal_in_place(mut scratch, 0, length, nonce, aad) is Ok(_) else { return Err(SeepError::Authentication) }
-    scratch.blit_to(payload, 0, offset, length)
-    return Ok(scratch.slice(length, length + 16))
-  }
-  let start = offset - 16
-  let saved = payload.slice(start, offset)
-  payload.blit_to(payload, offset, start, length)
-  guard cipher.seal_in_place(mut payload, start, length, nonce, aad) is Ok(_) else { return Err(SeepError::Authentication) }
-  let tag = payload.slice(end - 16, end)
-  payload.blit_to(payload, start, offset, length)
-  saved.blit_to(payload, 0, start, 16)
-  Ok(tag)
-}
-
-///| Validated per-blob pack sealer that computes `BlobRef`, derives the blob
-///| encryption key, and initializes the AEAD cipher once so multi-pack uploads
-///| seal each pack in O(pack chunks) without re-hashing the full manifest.
-pub struct BlindBlobPacker {
-  priv keys : BlindKeys
-  priv manifest : dstate_sync::PackedBlobManifest
-  priv reference : dstate_sync::BlobRef
-  priv key : Bytes
-  priv cipher : crypto_accel::ChaCha20Poly1305Key
-  priv pack_count : Int
-}
-
-fn pack_first_packed(manifest : dstate_sync::PackedBlobManifest, pack : Int) -> Result[Int, SeepError] {
-  if manifest.chunking != dstate_sync::chunking_fastcdc_256k || pack < 0 || pack >= blob_pack_count(manifest.chunk_count()) {
-    return Err(SeepError::InvalidFrame)
-  }
-  Ok(pack * pack_chunks)
-}
-
-fn blob_aad_packed(keys : BlindKeys, manifest : dstate_sync::PackedBlobManifest, index : Int) -> Result[Bytes, SeepError] {
-  guard manifest.chunk_digest(index) is Ok(chunk_hash) else { return Err(SeepError::InvalidFrame) }
-  let out = Writer::new(168)
-  out.raw(keys.domain.id)
-  out.raw(keys.epoch)
-  encode_fixed(out, manifest.digest, 32)?
-  out.i64(manifest.total_bytes)
-  out.i32(index)
-  encode_fixed(out, chunk_hash, 32)?
-  out.finish()
-}
-
-fn pack_shape_packed(manifest : dstate_sync::PackedBlobManifest, first : Int) -> Result[(Int, Int), SeepError] {
-  let available = manifest.chunk_count() - first
-  let count = if available < pack_chunks { available } else { pack_chunks }
-  if count <= 0 { return Err(SeepError::InvalidFrame) }
-  let mut size = 0
-  for i in 0..<count {
-    guard manifest.chunk_len(first + i) is Ok(clen) && clen > 0 && clen <= blob_pack_max_bytes - size else {
-      return Err(SeepError::InvalidFrame)
-    }
-    size = size + clen
-  }
-  Ok((count, size))
-}
-
-pub fn BlindKeys::begin_blob_pack(
-  self : BlindKeys, manifest : dstate_sync::PackedBlobManifest,
-) -> Result[BlindBlobPacker, SeepError] {
-  self.begin_packed_blob_pack(manifest)
-}
-
-pub fn BlindKeys::begin_packed_blob_pack(
-  self : BlindKeys, manifest : dstate_sync::PackedBlobManifest,
-) -> Result[BlindBlobPacker, SeepError] {
-  if manifest.chunking != dstate_sync::chunking_fastcdc_256k { return Err(SeepError::InvalidFrame) }
-  guard manifest.clone_validated() is Ok(copy) &&
-  copy.blob_ref() is Ok(reference) else { return Err(SeepError::InvalidFrame) }
-  let key = self.blob_key(copy.digest)?
-  guard crypto_accel::ChaCha20Poly1305Key::new(key) is Ok(cipher) else { return Err(SeepError::Authentication) }
-  let pack_count = blob_pack_count(copy.chunk_count())
-  Ok(BlindBlobPacker::{keys: self, manifest: copy, reference, key, cipher, pack_count})
-}
-
-pub fn BlindBlobPacker::reference(self : BlindBlobPacker) -> dstate_sync::BlobRef { self.reference }
-pub fn BlindBlobPacker::pack_count(self : BlindBlobPacker) -> Int { self.pack_count }
-
-pub fn BlindBlobPacker::seal_pack(
-  self : BlindBlobPacker, pack : Int, chunks : Array[Bytes],
-) -> Result[BlindPack, SeepError] {
-  let first = pack_first_packed(self.manifest, pack)?
-  let (count, size) = pack_shape_packed(self.manifest, first)?
-  if chunks.length() != count { return Err(SeepError::InvalidFrame) }
-  let mut payload = Bytes::new(size)
-  let mut offset = 0
-  for i, chunk in chunks {
-    guard self.manifest.chunk_len(first + i) is Ok(expected_len) && chunk.length() == expected_len else {
-      return Err(SeepError::InvalidFrame)
-    }
-    chunk.blit_to(payload, 0, offset, chunk.length())
-    offset = offset + chunk.length()
-  }
-  self.seal_pack_buffer(pack, mut payload)
-}
-
-pub fn BlindBlobPacker::seal_pack_buffer(
-  self : BlindBlobPacker, pack : Int, mut payload : Bytes,
-) -> Result[BlindPack, SeepError] {
-  let first = pack_first_packed(self.manifest, pack)?
-  let (count, size) = pack_shape_packed(self.manifest, first)?
-  if payload.length() != size { return Err(SeepError::InvalidFrame) }
-  let tags : Array[Bytes] = []
-  let mut offset = 0
-  for i in 0..<count {
-    let index = first + i
-    guard self.manifest.chunk_len(index) is Ok(length) else { return Err(SeepError::InvalidFrame) }
-    let h = crypto::Blake3Hasher::new()
-    h.update_slice(payload, offset, offset + length)
-    if !self.manifest.chunk_digest_equals(index, h.finalize()) { return Err(SeepError::Authentication) }
-    offset = offset + length
-  }
-  offset = 0
-  for i in 0..<count {
-    let index = first + i
-    guard self.manifest.chunk_len(index) is Ok(length) else { return Err(SeepError::InvalidFrame) }
-    let aad = blob_aad_packed(self.keys, self.manifest, index)?
-    tags.push(seal_pack_chunk(
-      self.cipher, mut payload, offset, length,
-      blob_nonce(self.key, aad), aad,
-    )?)
-    offset = offset + length
-  }
-  Ok(BlindPack::{payload, tags, reference: self.reference, scope_id: self.keys.prefix, index: pack})
-}
-
-///| Seal the host's one-pack buffer.
-pub fn BlindKeys::seal_pack_buffer(
-  self : BlindKeys, manifest : dstate_sync::PackedBlobManifest, pack : Int, mut payload : Bytes,
-) -> Result[BlindPack, SeepError] {
-  self.begin_packed_blob_pack(manifest)?.seal_pack_buffer(pack, mut payload)
-}
-
-pub fn BlindKeys::open_pack(
-  self : BlindKeys, manifest : dstate_sync::PackedBlobManifest, pack : Int, payload : Bytes, tags : Array[Bytes],
-) -> Result[Array[Bytes], SeepError] {
-  self.open_pack_packed(manifest, pack, payload, tags)
-}
-
 pub struct BlindObject {
   name : String
   bytes : Bytes
-}
-
-pub fn BlindKeys::seal_manifest(
-  self : BlindKeys, manifest : dstate_sync::PackedBlobManifest, tags : Array[Bytes],
-) -> Result[BlindObject, SeepError] {
-  self.seal_manifest_packed(manifest, tags)
-}
-
-fn BlindKeys::open_pack_packed(
-  self : BlindKeys, manifest : dstate_sync::PackedBlobManifest, pack : Int, payload : Bytes, tags : Array[Bytes],
-) -> Result[Array[Bytes], SeepError] {
-  let first = pack_first_packed(manifest, pack)?
-  let left = manifest.chunk_count() - first
-  let count = if left < pack_chunks { left } else { pack_chunks }
-  if tags.length() != count || payload.length() > blob_pack_max_bytes { return Err(SeepError::InvalidFrame) }
-  let key = self.blob_key(manifest.digest)?
-  guard crypto_accel::ChaCha20Poly1305Key::new(key) is Ok(cipher) else { return Err(SeepError::Authentication) }
-  let source = Reader::new(payload)
-  let result : Array[Bytes] = []
-  for i in 0..<count {
-    let index = first + i
-    guard manifest.chunk_len(index) is Ok(size) && size > 0 && tags[i].length() == 16 else {
-      return Err(SeepError::InvalidFrame)
-    }
-    let aad = blob_aad_packed(self, manifest, index)?
-    let encrypted = source.take(size)?.concat(tags[i])
-    guard cipher.open(blob_nonce(key, aad), aad, encrypted) is Ok(plain) &&
-    manifest.verify_chunk(index, plain).is_ok() else { return Err(SeepError::Authentication) }
-    result.push(plain)
-  }
-  source.end()?
-  Ok(result)
-}
-
-pub fn BlindKeys::seal_manifest_packed(
-  self : BlindKeys, manifest : dstate_sync::PackedBlobManifest, tags : Array[Bytes],
-) -> Result[BlindObject, SeepError] {
-  let count = manifest.chunk_count()
-  if tags.length() != count || manifest.chunking != dstate_sync::chunking_fastcdc_256k || manifest.validate().is_err() {
-    return Err(SeepError::InvalidFrame)
-  }
-  check_blind_manifest_chunk_limit(count)?
-  let encoded = Writer::new(wire_message_limit)
-  encode_fixed(encoded, manifest.digest, 32)?
-  encoded.i64(manifest.total_bytes)
-  encoded.byte(manifest.chunking.to_int())
-  encoded.i32(count)
-  for i in 0..<count {
-    guard manifest.chunk_hash(i) is Ok(h) && manifest.chunk_len(i) is Ok(l) else { return Err(SeepError::InvalidFrame) }
-    encode_fixed(encoded, h, 32)?
-    encoded.i32(l)
-  }
-  for tag in tags { encode_fixed(encoded, tag, 16)? }
-  let name = self.blob_manifest_path(manifest.digest)
-  let plain = encoded.finish()?
-  let nonce = crypto::blake3_derive_key_xof("seep/4 manifest nonce", self.object_key(name).concat(crypto::blake3(plain)), 12)
-  Ok(BlindObject::{name, bytes: self.seal_object(name, nonce, plain)?})
-}
-
-pub fn BlindKeys::open_manifest_packed(
-  self : BlindKeys, digest : Bytes, data : Bytes,
-) -> Result[(dstate_sync::PackedBlobManifest, Array[Bytes]), SeepError] {
-  let name = self.blob_manifest_path(digest)
-  let r = Reader::new(self.open_object(name, data)?)
-  if r.take(32)? != digest { return Err(SeepError::Authentication) }
-  let length = r.i64()?
-  let chunking = r.byte()?.to_byte()
-  let count = read_count(r, dstate_sync::manifest_entry_bytes + 16)?
-  let chunks : Array[(Bytes, Int)] = []
-  for _ in 0..<count {
-    let h = r.take(32)?
-    let l = r.i32()?
-    chunks.push((h, l))
-  }
-  let tags : Array[Bytes] = []
-  for _ in 0..<count { tags.push(r.take(16)?) }
-  r.end()?
-  guard dstate_sync::PackedBlobManifest::from_chunks(digest, length, chunking, chunks) is Ok(manifest) else {
-    return Err(SeepError::InvalidFrame)
-  }
-  Ok((manifest, tags))
-}
-
-pub fn BlindKeys::open_manifest(
-  self : BlindKeys, digest : Bytes, data : Bytes,
-) -> Result[(dstate_sync::PackedBlobManifest, Array[Bytes]), SeepError] {
-  self.open_manifest_packed(digest, data)
-}
-
-///| Unforgeable proof that a blob's manifest and every pack (`0 ..< pack_count`)
-///| authenticated under a specific `(domain, epoch, key, storage_generation, prefix)`.
-pub struct VerifiedBlob {
-  priv domain_id : Bytes
-  priv epoch : Bytes
-  priv key : Bytes
-  priv storage_generation : Int64
-  priv prefix : String
-  priv digest : Bytes
-}
-
-pub fn VerifiedBlob::digest(self : VerifiedBlob) -> Bytes { owned(self.digest) }
-
-///| Streaming verifier for a remote blind-store blob. Authenticates the
-///| manifest first, then each pack `0 ..< pack_count` in strict order with
-///| O(single pack) memory before producing a `VerifiedBlob`.
-pub struct BlindBlobVerifier {
-  priv keys : BlindKeys
-  priv manifest : dstate_sync::PackedBlobManifest
-  priv tags : Array[Bytes]
-  priv pack_count : Int
-  priv hasher : crypto::Blake3Hasher
-  priv mut next_index : Int
-  priv mut finished : Bool
-}
-
-pub fn BlindKeys::begin_blob_verify(
-  self : BlindKeys, digest : Bytes, manifest_bytes : Bytes,
-) -> Result[BlindBlobVerifier, SeepError] {
-  if digest.length() != 32 { return Err(SeepError::InvalidFrame) }
-  let (manifest, tags) = self.open_manifest_packed(digest, manifest_bytes)?
-  let pack_count = blob_pack_count(manifest.chunk_count())
-  Ok(BlindBlobVerifier::{
-    keys: self,
-    manifest,
-    tags,
-    pack_count,
-    hasher: crypto::Blake3Hasher::new(),
-    next_index: 0,
-    finished: false,
-  })
-}
-
-pub fn BlindBlobVerifier::digest(self : BlindBlobVerifier) -> Bytes { owned(self.manifest.digest) }
-
-pub fn BlindBlobVerifier::manifest(self : BlindBlobVerifier) -> dstate_sync::PackedBlobManifest {
-  self.manifest
-}
-
-pub fn BlindBlobVerifier::packed_manifest(self : BlindBlobVerifier) -> Result[dstate_sync::PackedBlobManifest, SeepError] {
-  guard self.manifest.clone_validated() is Ok(copy) else { return Err(SeepError::InvalidFrame) }
-  Ok(copy)
-}
-
-pub fn BlindBlobVerifier::pack_count(self : BlindBlobVerifier) -> Int { self.pack_count }
-pub fn BlindBlobVerifier::next_pack(self : BlindBlobVerifier) -> Int { self.next_index }
-pub fn BlindBlobVerifier::is_complete(self : BlindBlobVerifier) -> Bool { self.next_index == self.pack_count }
-
-pub fn BlindBlobVerifier::verify_pack(
-  self : BlindBlobVerifier, index : Int, sealed_pack : Bytes,
-) -> Result[Array[Bytes], SeepError] {
-  if self.finished { return Err(SeepError::State) }
-  if index < 0 || index >= self.pack_count { return Err(SeepError::InvalidFrame) }
-  if index != self.next_index { return Err(SeepError::State) }
-  let first = index * pack_chunks
-  let left = self.manifest.chunk_count() - first
-  let count = if left < pack_chunks { left } else { pack_chunks }
-  let pack_tags : Array[Bytes] = []
-  for i in 0..<count { pack_tags.push(self.tags[first + i]) }
-  let chunks = self.keys.open_pack_packed(self.manifest, index, sealed_pack, pack_tags)?
-  for chunk in chunks { self.hasher.update(chunk) }
-  self.next_index = self.next_index + 1
-  Ok(chunks)
-}
-
-pub fn BlindBlobVerifier::finish(self : BlindBlobVerifier) -> Result[VerifiedBlob, SeepError] {
-  if self.finished || self.next_index != self.pack_count { return Err(SeepError::State) }
-  self.finished = true
-  if self.hasher.finalize() != self.manifest.digest { return Err(SeepError::Authentication) }
-  Ok(VerifiedBlob::{
-    domain_id: owned(self.keys.domain.id),
-    epoch: owned(self.keys.epoch),
-    key: owned(self.keys.key),
-    storage_generation: self.keys.storage_generation,
-    prefix: self.keys.prefix,
-    digest: owned(self.manifest.digest),
-  })
 }
 
 fn BlindKeys::object_key(self : BlindKeys, path : String) -> Bytes {
@@ -702,7 +342,48 @@ pub fn BlindKeys::open_write_credential(
 
 ///| Ed25519 signature of a blind segment (only active read-write writers).
 let segment_signature_bytes : Int = 64
-pub let blind_segment_overhead : Int = 32 + 8 + 8 + 32 + segment_signature_bytes + 12 + 16
+///| Signature algorithms of segments and seal approvals. Only Ed25519 is defined.
+let sig_alg_ed25519 : Int = 0
+///| Fixed bytes of a segment: algorithm, writer, generation, sequence and previous
+///| id, the signature, and the seal. The pointer table and the batch come on top.
+pub let blind_segment_overhead : Int = 1 + 32 + 8 + 8 + 32 + segment_signature_bytes + 12 + 16
+
+let pointer_bytes : Int = 32 + 1 + blind_ref_bytes
+///| Settled pointers one segment repeats for the benefit of other writers.
+let pointer_notes_max : Int = 1024
+///| An encoded cell holding a blob reference is longer than a pointer, so a batch
+///| of this size, its pointers and the notes fit one segment.
+let blind_delta_budget : Int = 1900000
+
+///| Where one blob's manifest root is stored. A pointer starts out unsettled. Once
+///| its writer has looked for delete markers after publishing it, a later segment
+///| repeats it as settled, and other writers may then rely on it.
+pub struct BlindPointer {
+  digest : Bytes
+  reference : BlindRef
+  settled : Bool
+}
+
+fn encode_pointers(out : Writer, pointers : Array[BlindPointer]) -> Unit {
+  out.i32(pointers.length())
+  for pointer in pointers {
+    out.raw(pointer.digest)
+    out.byte(if pointer.settled { 1 } else { 0 })
+    encode_ref(out, pointer.reference)
+  }
+}
+
+fn decode_pointers(r : Reader) -> Result[Array[BlindPointer], SeepError] {
+  let count = read_count(r, pointer_bytes)?
+  let pointers : Array[BlindPointer] = []
+  for _ in 0..<count {
+    let digest = r.take(32)?
+    let flag = r.byte()?
+    if flag > 1 { return Err(SeepError::InvalidFrame) }
+    pointers.push(BlindPointer::{digest, reference: decode_ref(r)?, settled: flag == 1})
+  }
+  Ok(pointers)
+}
 
 fn segment_sign_input(domain : AppDomain, epoch : Bytes, name : String, body : Bytes) -> Bytes {
   let path = name.to_bytes()
@@ -715,24 +396,27 @@ pub struct Segment {
   sequence : Int64
   previous : Bytes
   id : Bytes
+  pointers : Array[BlindPointer]
   batch : dstate_sync::DeltaBatch
 }
 
 fn BlindKeys::seal_segment(
   self : BlindKeys, identity : DeviceIdentity, generation : Int64, sequence : Int64, previous : Bytes,
   batch : dstate_sync::DeltaBatch, nonce : Bytes, randomness : Bytes, catalog : Bool = false, checkpoint_more : Bool = false,
+  pointers : Array[BlindPointer] = [],
 ) -> Result[BlindObject, SeepError] {
   let writer = identity.card.fingerprint
   let name = if catalog { self.catalog_segment_path(writer, sequence)? } else { self.segment_path(writer, generation, sequence)? }
   let encoded = encode_delta_batch(batch)?
-  if encoded.length() > delta_payload_budget { return Err(SeepError::Limit) }
   let out = Writer::new(state_piece_budget - segment_signature_bytes - 28)
+  out.byte(sig_alg_ed25519)
   out.raw(writer)
   out.i64(generation)
   // In a forced checkpoint, a negative wire sequence marks an initial piece
   // that requires a later piece. The object name always uses the positive number.
   out.i64(if checkpoint_more { -sequence } else { sequence })
   encode_fixed(out, previous, 32)?
+  encode_pointers(out, pointers)
   out.raw(encoded)
   let body = out.finish()?
   // Ed25519 signing is deterministic: `randomness` stays in the host API only.
@@ -754,10 +438,11 @@ fn BlindKeys::read_segment(
   if roster.domain.id != self.domain.id || roster.epoch_id() != self.epoch { return Err(SeepError::Authentication) }
   if data.length() > state_piece_budget { return Err(SeepError::Limit) }
   let plain = self.open_object(name, data)?
-  if plain.length() < 80 + segment_signature_bytes { return Err(SeepError::InvalidFrame) }
+  if plain.length() < 81 + segment_signature_bytes { return Err(SeepError::InvalidFrame) }
   let end = plain.length() - segment_signature_bytes
   let body = plain.slice(0, end)
   let r = Reader::new(body)
+  if r.byte()? != sig_alg_ed25519 { return Err(SeepError::Authentication) }
   let writer = r.take(32)?
   let generation = r.i64()?
   let wire_sequence = r.i64()?
@@ -771,8 +456,9 @@ fn BlindKeys::read_segment(
   member.card.verify_ed25519(segment_sign_input(self.domain, self.epoch, name, body), plain.slice(end, plain.length())) else {
     return Err(SeepError::Authentication)
   }
+  let pointers = decode_pointers(r)?
   let batch = decode_delta_batch(r.take(r.remaining())?)?
-  Ok((Segment::{writer, generation, sequence, previous, id: crypto::blake3(data), batch}, checkpoint_more))
+  Ok((Segment::{writer, generation, sequence, previous, id: crypto::blake3(data), pointers, batch}, checkpoint_more))
 }
 
 ///| Seal one piece of a catalog checkpoint in the current storage generation.
@@ -788,1014 +474,4 @@ pub fn BlindKeys::seal_catalog_segment(
 ///| Verify a catalog piece against the currently active roster writers.
 pub fn BlindKeys::open_catalog_segment(self : BlindKeys, roster : SignedRoster, object : BlindObject) -> Result[Segment, SeepError] {
   self.open_segment(roster, object.name, object.bytes, catalog=true)
-}
-
-struct BlindHead {
-  sequence : Int64
-  id : Bytes
-}
-
-struct CheckpointCollision {
-  generation : Int64
-  sequence : Int64
-  observed_id : Option[Bytes]
-}
-
-struct PublishWork {
-  object : BlindObject
-  segment : Segment
-  nonce : Bytes
-  randomness : Bytes
-  pager : Option[DeltaPager]
-  checkpoint : Bool
-  checkpoint_more : Bool
-  checkpoint_delta : Option[dstate_sync::DeltaBatch]
-  base_known_rev : Int
-  base_avail_rev : Int
-}
-
-struct UploadBlob {
-  manifest : dstate_sync::PackedBlobManifest
-  reference : dstate_sync::BlobRef
-  tags : Array[Bytes]
-  mut index : Int
-  mut pending : Option[String]
-}
-
-pub enum BlindEvent {
-  Scan(String)
-  Listed(String, BlindPage)
-  Got(String, Option[Bytes])
-  Created(String, BlindCreate)
-  BeginBlob(dstate_sync::PackedBlobManifest)
-  PackReady(BlindPack)
-  Publish(dstate_sync::SyncStore, Bytes, Bytes)
-  Retire(RetiredObjects)
-  BlobMissing(Bytes)
-}
-
-pub struct BlindReplica {
-  priv keys : BlindKeys
-  priv roster : SignedRoster
-  priv identity : DeviceIdentity
-  priv mut known : dstate_sync::SyncStore
-  priv mut published : dstate_sync::SyncStore
-  ///| True while `published` aliases `known` (copy-on-write on divergence).
-  priv mut published_shared : Bool
-  priv mut known_rev : Int
-  priv mut avail_rev : Int
-  priv mut gen : Int64
-  priv mut seq : Int64
-  priv mut prev : Bytes
-  priv heads : Map[String, BlindHead]
-  priv available : Map[String, Bool]
-  // Every live blob of `published` was found in `available`. Cleared when either changes.
-  priv mut blobs_settled : Bool
-  priv mut publishing : Option[PublishWork]
-  priv mut recovery : Option[CheckpointCollision]
-  priv mut uploading : Option[UploadBlob]
-  priv mut listed : Array[String]
-  priv mut list_offset : Int
-  priv mut scan : Option[(String, Option[String])]
-  priv mut scan_checkpoint : Option[(BlindHead, dstate_sync::SyncStore)]
-}
-
-pub fn BlindReplica::new(keys : BlindKeys, roster : SignedRoster, identity : DeviceIdentity) -> Result[BlindReplica, SeepError] {
-  guard roster.domain.id == keys.domain.id && roster.epoch_id() == keys.epoch &&
-  roster.is_reader(identity.card.fingerprint) else {
-    return Err(SeepError::Authentication)
-  }
-  let known = dstate_sync::SyncStore::new()
-  Ok(BlindReplica::{
-    keys, roster, identity, known, published: known, published_shared: true, known_rev: 0, avail_rev: 0,
-    gen: 1L, seq: 0L, prev: Bytes::new(32), heads: Map::new(), available: Map::new(), blobs_settled: false,
-    publishing: None, recovery: None, uploading: None, listed: [], list_offset: 0, scan: None, scan_checkpoint: None,
-  })
-}
-
-fn BlindReplica::detach_published(self : BlindReplica) -> Unit {
-  if self.published_shared {
-    self.published = if self.seq == 0L { dstate_sync::SyncStore::new() } else { self.known.clone() }
-    self.published_shared = false
-  }
-}
-
-pub fn BlindReplica::snapshot(self : BlindReplica) -> dstate_sync::SyncStore { self.known.clone() }
-pub fn BlindReplica::generation(self : BlindReplica) -> Int64 { self.gen }
-
-pub fn BlindReplica::blob_available(self : BlindReplica, digest : Bytes) -> Bool {
-  digest.length() == 32 && self.available.get(self.keys.blob_tag(digest)).is_some()
-}
-
-pub fn BlindReplica::missing_blobs(self : BlindReplica, digests : Array[Bytes]) -> Array[Bytes] {
-  let missing : Array[Bytes] = []
-  let seen : Map[String, Bool] = Map::new()
-  for digest in digests {
-    let key = hex(digest)
-    if seen.get(key).is_some() { continue }
-    seen.set(key, true)
-    if !self.blob_available(digest) { missing.push(owned(digest)) }
-  }
-  missing
-}
-
-pub fn BlindReplica::begin_blob_verify(
-  self : BlindReplica, digest : Bytes, manifest_bytes : Bytes,
-) -> Result[BlindBlobVerifier, SeepError] {
-  self.keys.begin_blob_verify(digest, manifest_bytes)
-}
-
-pub fn BlindReplica::confirm_verified_blob(self : BlindReplica, verified : VerifiedBlob) -> Result[Unit, SeepError] {
-  if verified.domain_id != self.keys.domain.id ||
-  verified.epoch != self.keys.epoch ||
-  verified.storage_generation != self.keys.storage_generation ||
-  verified.prefix != self.keys.prefix ||
-  !crypto::ct_eq_slices(verified.key, 0, self.keys.key, 0, 32) {
-    return Err(SeepError::Authentication)
-  }
-  self.available.set(self.keys.blob_tag(verified.digest), true)
-  Ok(())
-}
-
-///| Blind writes need an epoch that covers every settled revocation: when
-///| `needs_epoch_for_blind_write` is set the writer signs an EpochAdvance first.
-fn BlindReplica::can_publish(self : BlindReplica) -> Bool {
-  !self.roster.needs_epoch() && self.roster.epoch_id() == self.keys.epoch &&
-  self.roster.can_write(self.identity.card.fingerprint)
-}
-
-fn BlindReplica::missing(self : BlindReplica, target : dstate_sync::SyncStore, effects : Array[BlindEffect]) -> Bool {
-  let mut missing = false
-  for digest in target.live_blob_digests() {
-    let bytes = digest.to_bytes()
-    if self.available.get(self.keys.blob_tag(bytes)).is_none() {
-      effects.push(BlindEffect::NeedBlob(bytes))
-      missing = true
-    }
-  }
-  missing
-}
-
-///| Whether joining `other` would leave `store` as it is, judged from causal
-///| contexts alone. Equal contexts can still hide a deletion, so the retired
-///| dots are compared too.
-fn absorbs(store : dstate_sync::SyncStore, other : dstate_sync::SyncStore) -> Bool {
-  let ctx = store.causal_context()
-  if !other.causal_context().is_subset_of(ctx) { return false }
-  let delta = dstate_sync::extract_delta_ctx(other, ctx)
-  delta.entities.length() == 0 && delta.cells.length() == 0 && store.has_retired_context(delta.ctx)
-}
-
-fn BlindReplica::missing_after_prepare(
-  self : BlindReplica,
-  submitted : dstate_sync::DeltaBatch,
-  prepared : dstate_sync::PreparedBatch,
-  effects : Array[BlindEffect],
-) -> Bool {
-  let missing_map : Map[String, Bytes] = Map::new()
-  if !(self.blobs_settled && self.published_shared) {
-    let unavail_in_known : Map[String, Bool] = Map::new()
-    for digest in self.known.live_blob_digests() {
-      let bytes = digest.to_bytes()
-      if self.available.get(self.keys.blob_tag(bytes)).is_none() {
-        unavail_in_known.set(hex(bytes), true)
-        if prepared.outcome().entries_changed == 0 {
-          missing_map.set(hex(bytes), bytes)
-        }
-      }
-    }
-    if unavail_in_known.length() > 0 && prepared.outcome().entries_changed > 0 {
-      for key in self.known.sorted_entity_keys() {
-        for cell in self.known.all_cells(key) {
-          let ref_opt = match cell.value {
-            dstate_sync::CellValue::BlobRef(reference) => Some(reference)
-            dstate_sync::CellValue::AnnotatedBlob(reference, _) => Some(reference)
-            _ => None
-          }
-          if ref_opt is Some(reference) {
-            let bytes = reference.digest.to_bytes()
-            let h = hex(bytes)
-            if unavail_in_known.get(h).is_some() && missing_map.get(h).is_none() {
-              let cd = cell.clock.dot()
-              let bd = cell.birth_ver.dot()
-              let touched = submitted.ctx.contains(cd.actor_id, cd.seq) || submitted.ctx.contains(bd.actor_id, bd.seq)
-              if !touched || prepared.has_cell(cell.entity_key, cell.field_key, cd) {
-                missing_map.set(h, bytes)
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-  for cell in submitted.cells {
-    let ref_opt = match cell.value {
-      dstate_sync::CellValue::BlobRef(reference) => Some(reference)
-      dstate_sync::CellValue::AnnotatedBlob(reference, _) => Some(reference)
-      _ => None
-    }
-    if ref_opt is Some(reference) {
-      let bytes = reference.digest.to_bytes()
-      if self.available.get(self.keys.blob_tag(bytes)).is_none() &&
-      prepared.has_cell(cell.entity_key, cell.field_key, cell.clock.dot()) {
-        missing_map.set(hex(bytes), bytes)
-      }
-    }
-  }
-  if missing_map.length() == 0 { return false }
-  let ordered : Array[String] = []
-  for h in missing_map.keys() { ordered.push(h) }
-  ordered.sort()
-  for h in ordered {
-    if missing_map.get(h) is Some(bytes) { effects.push(BlindEffect::NeedBlob(bytes)) }
-  }
-  true
-}
-
-///| Whether the last publication already covers `snapshot` and everything known,
-///| without copying or hashing any entry.
-fn BlindReplica::unchanged(self : BlindReplica, snapshot : dstate_sync::SyncStore) -> Bool {
-  self.seq > 0L && self.seq != 9223372036854775807L && absorbs(self.known, snapshot) &&
-  (self.published_shared || absorbs(self.published, self.known) && absorbs(self.known, self.published))
-}
-
-///| Verify that no live entity/cell in `snapshot` conflicts on an already-known
-///| dot in `known`, without cloning either store. Entities whose cached
-///| `entity_state_digest` matches `known` have identical live births and cells.
-fn extract_entities_local(store : dstate_sync::SyncStore, keys : Array[String]) -> dstate_sync::DeltaBatch {
-  let entities : Array[(String, dstate_sync::EntityLifecycle)] = []
-  let cells : Array[dstate_sync::Cell] = []
-  let ctx = dstate_sync::DotContext::new()
-  for key in keys {
-    if store.get_entity(key) is Some(life) {
-      entities.push((key, life))
-      let _ = ctx.insert_dot(life.birth_ver.actor_id, life.birth_ver.dev_seq)
-      if life.tomb_ver is Some(tomb) {
-        let _ = ctx.insert_dot(tomb.actor_id, tomb.dev_seq)
-      }
-    }
-    for birth in store.all_births(key) {
-      let mut already = false
-      for item in entities {
-        if item.0 == key && item.1.birth_ver.dot() == birth.dot() {
-          already = true
-          break
-        }
-      }
-      if !already {
-        entities.push((key, dstate_sync::EntityLifecycle::live(birth)))
-        let _ = ctx.insert_dot(birth.actor_id, birth.dev_seq)
-      }
-    }
-    for cell in store.all_cells(key) {
-      cells.push(cell)
-      let _ = ctx.insert_dot(cell.clock.actor_id, cell.clock.dev_seq)
-    }
-  }
-  dstate_sync::DeltaBatch::{entities, cells, ctx}
-}
-
-fn check_snapshot_conflicts(known : dstate_sync::SyncStore, snapshot : dstate_sync::SyncStore) -> Result[Unit, SeepError] {
-  let changed_keys : Array[String] = []
-  for key in snapshot.sorted_entity_keys() {
-    if snapshot.entity_state_digest(key) != known.entity_state_digest(key) {
-      changed_keys.push(key)
-    }
-  }
-  if changed_keys.length() == 0 { return Ok(()) }
-  let check_batch = extract_entities_local(snapshot, changed_keys)
-  if known.prepare_batch_checked(check_batch).is_err() { return Err(SeepError::InvalidFrame) }
-  Ok(())
-}
-
-fn BlindReplica::publish(
-  self : BlindReplica, snapshot : dstate_sync::SyncStore, nonce : Bytes, randomness : Bytes, effects : Array[BlindEffect],
-  new_generation : Option[Int64] = None,
-) -> Result[Unit, SeepError] {
-  if self.recovery.is_some() { return Err(SeepError::BlindRescanRequired) }
-  if !self.can_publish() || self.publishing.is_some() || self.uploading.is_some() { return Err(SeepError::State) }
-  if new_generation.is_none() && self.unchanged(snapshot) {
-    if !self.blobs_settled { self.blobs_settled = !self.missing(self.known, effects) }
-    return Ok(())
-  }
-  let (generation, head) = match new_generation {
-    Some(generation) => (generation, empty_blind_head())
-    None => (self.gen, BlindHead::{sequence: self.seq, id: self.prev})
-  }
-  if head.sequence == 9223372036854775807L { return Err(SeepError::Limit) }
-  if head.sequence > 0L {
-    check_snapshot_conflicts(self.known, snapshot)?
-    let submitted = dstate_sync::extract_delta_ctx(snapshot, self.known.causal_context())
-    guard self.known.prepare_batch_checked(submitted) is Ok(prepared_known) else { return Err(SeepError::InvalidFrame) }
-    if self.missing_after_prepare(submitted, prepared_known, effects) { return Ok(()) }
-    let known_out = prepared_known.outcome()
-    let submitted_changes = known_out.entries_changed != 0 || known_out.ctx_advanced
-    if self.published_shared && !submitted_changes {
-      return Ok(())
-    }
-    let pub_ctx = self.published.causal_context()
-    let delta_known = dstate_sync::extract_delta_ctx(self.known, pub_ctx)
-    let delta_snap = dstate_sync::extract_delta_ctx(snapshot, pub_ctx)
-    let delta_store = dstate_sync::SyncStore::new()
-    if delta_store.apply_batch_checked(delta_known).is_err() { return Err(SeepError::InvalidFrame) }
-    if delta_store.apply_batch_checked(delta_snap).is_err() { return Err(SeepError::InvalidFrame) }
-    let delta = dstate_sync::extract_delta_ctx(delta_store, pub_ctx)
-    if self.known.prepare_batch_checked(delta).is_err() { return Err(SeepError::InvalidFrame) }
-    guard self.published.prepare_batch_checked(delta) is Ok(prep_pub) else { return Err(SeepError::InvalidFrame) }
-    let pub_out = prep_pub.outcome()
-    if pub_out.entries_changed == 0 && !pub_out.ctx_advanced {
-      return Ok(())
-    }
-    if delta_fits(delta)? {
-      return self.publish_piece(delta, nonce, randomness, None, generation, head, false, None, effects)
-    }
-    let pager = DeltaPager::new(delta)?
-    return self.publish_piece(pager.take()?, nonce, randomness, Some(pager), generation, head, false, None, effects)
-  }
-  // head.sequence == 0L (initial publish or new-generation checkpoint):
-  // validate full snapshot against `self.known` and freeze an isolated source for cross-ACK paging.
-  let checkpoint = generation > 1L
-  let known_empty = self.known.entity_count() == 0 && self.known.causal_context().is_empty()
-  let full_snap = dstate_sync::extract_delta_ctx(snapshot, dstate_sync::DotContext::new())
-  let frozen = if known_empty { dstate_sync::SyncStore::new() } else { self.known.clone() }
-  if frozen.apply_batch_checked(full_snap).is_err() { return Err(SeepError::InvalidFrame) }
-  if self.missing(frozen, effects) { return Ok(()) }
-  let cp_delta = if checkpoint {
-    let diff = dstate_sync::extract_delta_ctx(frozen, self.known.causal_context())
-    if diff.entities.length() == 0 && diff.cells.length() == 0 && self.known.has_retired_context(diff.ctx) &&
-    diff.ctx.is_subset_of(self.known.causal_context()) {
-      None
-    } else {
-      Some(diff)
-    }
-  } else {
-    None
-  }
-  if !store_exceeds_budget(frozen, delta_payload_budget) {
-    let delta = if known_empty { full_snap } else { dstate_sync::extract_delta_ctx(frozen, dstate_sync::DotContext::new()) }
-    if delta_fits(delta)? {
-      return self.publish_piece(delta, nonce, randomness, None, generation, head, checkpoint, cp_delta, effects)
-    }
-  }
-  let pager = DeltaPager::from_store(frozen, delta_payload_budget)?
-  self.publish_piece(pager.take()?, nonce, randomness, Some(pager), generation, head, checkpoint, cp_delta, effects)
-}
-
-fn empty_blind_head() -> BlindHead { BlindHead::{sequence: 0L, id: Bytes::new(32)} }
-
-fn BlindReplica::publish_piece(
-  self : BlindReplica, delta : dstate_sync::DeltaBatch,
-  nonce : Bytes, randomness : Bytes, pager : Option[DeltaPager], generation : Int64, head : BlindHead,
-  checkpoint : Bool, checkpoint_delta : Option[dstate_sync::DeltaBatch], effects : Array[BlindEffect],
-) -> Result[Unit, SeepError] {
-  if head.sequence == 9223372036854775807L { return Err(SeepError::Limit) }
-  let sequence = head.sequence + 1L
-  let checkpoint_more = checkpoint && pager is Some(rest) && rest.has_more()
-  let object = self.keys.seal_segment(self.identity, generation, sequence, head.id, delta, nonce, randomness, checkpoint_more=checkpoint_more)?
-  let segment = Segment::{
-    writer: self.identity.card.fingerprint, generation, sequence,
-    previous: head.id, id: crypto::blake3(object.bytes), batch: delta,
-  }
-  self.publishing = Some(PublishWork::{
-    object, segment, nonce: owned(nonce), randomness: owned(randomness), pager, checkpoint, checkpoint_more,
-    checkpoint_delta, base_known_rev: self.known_rev, base_avail_rev: self.avail_rev,
-  })
-  effects.push(BlindEffect::Create(object.name, owned(object.bytes)))
-  Ok(())
-}
-
-fn Segment::head(self : Segment) -> BlindHead { BlindHead::{sequence: self.sequence, id: self.id} }
-
-fn Segment::follows(self : Segment, head : BlindHead) -> Bool {
-  self.sequence - 1L == head.sequence && self.previous == head.id
-}
-
-fn apply_blind_batch(store : dstate_sync::SyncStore, batch : dstate_sync::DeltaBatch) -> Result[Bool, SeepError] {
-  guard store.apply_batch_checked(batch) is Ok(outcome) else { return Err(SeepError::InvalidFrame) }
-  Ok(outcome.entries_changed != 0 || outcome.ctx_advanced)
-}
-
-fn BlindReplica::ingest(self : BlindReplica, segment : Segment, detach : Bool = true) -> Result[Bool, SeepError] {
-  let dir = self.keys.writer_generation_dir(segment.writer, segment.generation)?
-  let head = self.heads.get(dir).unwrap_or(empty_blind_head())
-  if segment.sequence < head.sequence { return Ok(false) }
-  if segment.sequence == head.sequence {
-    return if segment.id == head.id { Ok(false) } else { Err(SeepError::Authentication) }
-  }
-  if !segment.follows(head) { return Err(SeepError::State) }
-  if detach { self.detach_published() }
-  let changed = apply_blind_batch(self.known, segment.batch)?
-  if detach && changed { self.known_rev = self.known_rev + 1 }
-  self.heads.set(dir, segment.head())
-  Ok(changed)
-}
-
-fn upload_object(upload : UploadBlob, object : BlindObject, effects : Array[BlindEffect]) -> Unit {
-  upload.pending = Some(object.name)
-  effects.push(BlindEffect::Create(object.name, object.bytes))
-}
-
-fn BlindReplica::next_upload(self : BlindReplica, upload : UploadBlob, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
-  let digest = upload.manifest.digest
-  let count = blob_pack_count(upload.manifest.chunk_count())
-  if upload.index < count {
-    effects.push(BlindEffect::NeedPack(owned(digest), upload.index))
-  } else if upload.index == count {
-    match self.keys.seal_manifest_packed(upload.manifest, upload.tags) {
-      Ok(object) => upload_object(upload, object, effects)
-      Err(err) => {
-        self.uploading = None
-        return Err(err)
-      }
-    }
-  } else {
-    self.available.set(self.keys.blob_tag(digest), true)
-    self.uploading = None
-  }
-  Ok(())
-}
-
-fn BlindReplica::advance_upload(self : BlindReplica, upload : UploadBlob, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
-  upload.index = upload.index + 1
-  upload.pending = None
-  self.next_upload(upload, effects)
-}
-
-fn BlindReplica::require_collision_rescan(
-  self : BlindReplica, segment : Segment, observed_id : Option[Bytes],
-) -> Result[Unit, SeepError] {
-  self.recovery = Some(CheckpointCollision::{generation: segment.generation, sequence: segment.sequence, observed_id})
-  Err(SeepError::BlindRescanRequired)
-}
-
-fn BlindReplica::get(self : BlindReplica, name : String, data : Option[Bytes], effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
-  if self.publishing is Some(work) && work.object.name == name {
-    self.publishing = None
-    guard data is Some(bytes) else { return self.require_collision_rescan(work.segment, None) }
-    if bytes == work.object.bytes { return self.commit_publication(work, effects) }
-    guard self.keys.read_segment(self.roster, name, bytes) is Ok((segment, checkpoint_more)) else {
-      return self.require_collision_rescan(work.segment, None)
-    }
-    if segment.previous == work.segment.previous && checkpoint_more == work.checkpoint_more &&
-    encode_delta_batch(segment.batch)? == encode_delta_batch(work.segment.batch)? {
-      return self.commit_segment(work, segment, effects)
-    }
-    return self.require_collision_rescan(segment, Some(segment.id))
-  }
-  if self.list_offset < self.listed.length() && self.listed[self.list_offset] == name {
-    let result = self.ingest_object(name, data)
-    self.list_offset = self.list_offset + 1
-    match result {
-      Ok(true) => effects.push(BlindEffect::Changed)
-      Ok(false) => ()
-      Err(error) => {
-        self.scan_checkpoint = None
-        effects.push(BlindEffect::Fault(error))
-      }
-    }
-    self.next_scan(effects)
-    return Ok(())
-  }
-  Err(SeepError::State)
-}
-
-fn BlindReplica::ingest_object(self : BlindReplica, name : String, data : Option[Bytes]) -> Result[Bool, SeepError] {
-  guard data is Some(bytes) else { return Err(SeepError::Storage) }
-  let (segment, checkpoint_more) = self.keys.read_segment(self.roster, name, bytes)?
-  if self.scan_checkpoint.is_none() && !checkpoint_more { return self.ingest(segment) }
-  let (head, staged) = self.scan_checkpoint.unwrap_or((empty_blind_head(), dstate_sync::SyncStore::new()))
-  if !segment.follows(head) { return Err(SeepError::State) }
-  let _ = apply_blind_batch(staged, segment.batch)?
-  if checkpoint_more {
-    self.scan_checkpoint = Some((segment.head(), staged))
-    return Ok(false)
-  }
-  let dir = self.keys.writer_generation_dir(segment.writer, segment.generation)?
-  self.detach_published()
-  let changed = apply_blind_batch(self.known, dstate_sync::extract_delta_ctx(staged, dstate_sync::DotContext::new()))?
-  if changed { self.known_rev = self.known_rev + 1 }
-  self.heads.set(dir, segment.head())
-  self.scan_checkpoint = None
-  Ok(changed)
-}
-
-fn BlindReplica::commit_publication(self : BlindReplica, work : PublishWork, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
-  self.commit_segment(work, work.segment, effects)
-}
-
-fn BlindReplica::commit_segment(self : BlindReplica, work : PublishWork, segment : Segment, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
-  self.publishing = None
-  self.blobs_settled = false
-  if work.checkpoint {
-    if work.pager is Some(pager) && pager.has_more() {
-      let next_work = self.publish_piece(pager.take()?, work.nonce, work.randomness, Some(pager),
-        segment.generation, segment.head(), true, work.checkpoint_delta, effects)
-      if self.publishing is Some(w) {
-        self.publishing = Some(PublishWork::{..w, base_known_rev: work.base_known_rev, base_avail_rev: work.base_avail_rev})
-      }
-      return next_work
-    }
-    let dir = self.keys.writer_generation_dir(segment.writer, segment.generation)?
-    let unchanged_during_publish = self.known_rev == work.base_known_rev
-    if work.checkpoint_delta is Some(cp_batch) {
-      if !unchanged_during_publish { self.detach_published() }
-      let _ = apply_blind_batch(self.known, cp_batch)?
-    }
-    self.heads.set(dir, segment.head())
-    if unchanged_during_publish {
-      self.published = self.known
-      self.published_shared = true
-      if self.avail_rev == work.base_avail_rev { self.blobs_settled = true }
-    } else if work.pager is Some(pager) {
-      self.published = pager.snapshot
-      self.published_shared = false
-    } else {
-      let pub_store = dstate_sync::SyncStore::new()
-      let _ = apply_blind_batch(pub_store, segment.batch)?
-      self.published = pub_store
-      self.published_shared = false
-    }
-  } else {
-    let was_shared = self.published_shared
-    let _ = self.ingest(segment, detach=false)?
-    if !was_shared {
-      let _ = apply_blind_batch(self.published, segment.batch)?
-    }
-  }
-  self.gen = segment.generation
-  self.seq = segment.sequence
-  self.prev = segment.id
-  effects.push(BlindEffect::Changed)
-  if work.pager is Some(pager) && pager.has_more() {
-    self.publish_piece(pager.take()?, work.nonce, work.randomness, Some(pager),
-      segment.generation, segment.head(), false, None, effects)?
-    if self.publishing is Some(w) {
-      self.publishing = Some(PublishWork::{..w, base_known_rev: work.base_known_rev, base_avail_rev: work.base_avail_rev})
-    }
-  } else if !work.checkpoint && self.known_rev == work.base_known_rev {
-    self.published = self.known
-    self.published_shared = true
-    if self.avail_rev == work.base_avail_rev { self.blobs_settled = true }
-  }
-  Ok(())
-}
-
-fn BlindReplica::next_scan(self : BlindReplica, effects : Array[BlindEffect]) -> Unit {
-  if self.list_offset < self.listed.length() {
-    effects.push(BlindEffect::Get(self.listed[self.list_offset]))
-  } else if self.scan is Some((dir, Some(cursor))) {
-    effects.push(BlindEffect::List(dir, Some(cursor), blind_list_limit))
-  } else {
-    self.scan = None
-    self.scan_checkpoint = None
-  }
-}
-
-///| Withdraw a blob's availability. `BeginBlob` skips an available blob, so call
-///| this before `BeginBlob` to upload it again as a repair.
-pub fn BlindReplica::observe_missing_blob(self : BlindReplica, digest : Bytes) -> Array[BlindEffect] {
-  self.available.remove(self.keys.blob_tag(digest))
-  self.blobs_settled = false
-  self.avail_rev = self.avail_rev + 1
-  for live in self.known.live_blob_digests() {
-    if live.to_bytes() == digest { return [BlindEffect::NeedBlob(owned(digest))] }
-  }
-  []
-}
-
-fn BlindReplica::start_blob_upload(
-  self : BlindReplica, manifest : dstate_sync::PackedBlobManifest, effects : Array[BlindEffect],
-) -> Result[Unit, SeepError] {
-  if !self.can_publish() || self.uploading.is_some() || self.publishing.is_some() { return Err(SeepError::State) }
-  guard manifest.chunking == dstate_sync::chunking_fastcdc_256k && manifest.clone_validated() is Ok(copy) else {
-    return Err(SeepError::InvalidFrame)
-  }
-  check_blind_manifest_chunk_limit(copy.chunk_count())?
-  guard copy.blob_ref() is Ok(reference) else { return Err(SeepError::InvalidFrame) }
-  if self.blob_available(copy.digest) { return Ok(()) }
-  let upload = UploadBlob::{manifest: copy, reference, tags: [], index: 0, pending: None}
-  self.uploading = Some(upload)
-  self.next_upload(upload, effects)
-}
-
-///| Begin uploading a blob represented by a compact `PackedBlobManifest`, avoiding
-///| expanding its chunk table into individual heap-allocated `Bytes` objects.
-pub fn BlindReplica::begin_packed_blob(
-  self : BlindReplica, manifest : dstate_sync::PackedBlobManifest,
-) -> Array[BlindEffect] {
-  let effects : Array[BlindEffect] = []
-  if self.start_blob_upload(manifest, effects) is Err(err) { effects.push(BlindEffect::Fault(err)) }
-  effects
-}
-
-pub fn BlindReplica::step(self : BlindReplica, event : BlindEvent) -> Array[BlindEffect] {
-  let effects : Array[BlindEffect] = []
-  if self.handle(event, effects) is Err(err) { effects.push(BlindEffect::Fault(err)) }
-  effects
-}
-
-fn BlindReplica::handle(self : BlindReplica, event : BlindEvent, effects : Array[BlindEffect]) -> Result[Unit, SeepError] {
-  match event {
-    Scan(dir) => {
-      if self.scan.is_some() || !dir.starts_with(self.keys.prefix + "w/") || dir.length() != self.keys.prefix.length() + 87 || !dir.ends_with("/") { return Err(SeepError::State) }
-      let cursor = match self.heads.get(dir) {
-        Some(head) => Some(dir + fixed_decimal(head.sequence))
-        None => None
-      }
-      self.scan = Some((dir, cursor))
-      effects.push(BlindEffect::List(dir, cursor, blind_list_limit))
-    }
-    Listed(dir, page) => {
-      guard self.scan is Some((expected, previous)) && expected == dir &&
-      page.names.length() <= blind_list_limit && (page.next.is_none() || page.next != previous) else {
-        return Err(SeepError::InvalidFrame)
-      }
-      let unread : Array[String] = []
-      for name in page.names {
-        if !name.starts_with(dir) || name.length() != dir.length() + 19 ||
-        decimal(name.slice(dir.length(), name.length()).to_bytes()).is_err() { return Err(SeepError::InvalidFrame) }
-        let seq = decimal(name.slice(dir.length(), name.length()).to_bytes())?
-        if self.heads.get(dir) is Some(head) && seq <= head.sequence { continue }
-        unread.push(name)
-      }
-      self.scan = Some((dir, page.next))
-      self.listed = unread
-      self.list_offset = 0
-      self.next_scan(effects)
-    }
-    Got(name, bytes) => self.get(name, bytes, effects)?
-    Created(name, result) => {
-      if self.publishing is Some(work) && work.object.name == name {
-        if result is BlindCreate::Created {
-          self.commit_publication(work, effects)?
-        } else {
-          effects.push(BlindEffect::Get(name))
-        }
-      } else if self.uploading is Some(upload) && upload.pending is Some(expected) && expected == name {
-        let _ = result
-        self.advance_upload(upload, effects)?
-      } else {
-        return Err(SeepError::State)
-      }
-    }
-    BeginBlob(manifest) => {
-      self.start_blob_upload(manifest, effects)?
-    }
-    PackReady(pack) => {
-      guard self.uploading is Some(upload) && upload.pending.is_none() && pack.index == upload.index &&
-      pack.reference == upload.reference && pack.scope_id == self.keys.prefix else { return Err(SeepError::Authentication) }
-      let name = self.keys.blob_pack_path(upload.manifest.digest, upload.index)?
-      for tag in pack.tags { upload.tags.push(tag) }
-      upload_object(upload, BlindObject::{name, bytes: pack.payload}, effects)
-    }
-    Publish(store, nonce, randomness) => self.publish(store, nonce, randomness, effects)?
-    BlobMissing(digest) => {
-      for effect in self.observe_missing_blob(digest) { effects.push(effect) }
-    }
-    Retire(plan) => {
-      if !self.can_publish() || plan.epoch != self.keys.epoch || plan.domain != self.keys.domain.id {
-        return Err(SeepError::Authentication)
-      }
-      for name in plan.names { effects.push(BlindEffect::Delete(name)) }
-    }
-  }
-  Ok(())
-}
-
-///| Start a new per-writer generation with a compact snapshot, even if the
-///| submitted store has no changes. A checkpoint is committed only after the
-///| shelf acknowledges every piece. Handle returned effects just as for Publish.
-///| On `BlindRescanRequired`, call `scan_writer` with the local fingerprint and
-///| retry with the original submitted store after recovering the winning chain.
-pub fn BlindReplica::force_new_generation(
-  self : BlindReplica, snapshot : dstate_sync::SyncStore, nonce : Bytes, randomness : Bytes,
-) -> Array[BlindEffect] {
-  let reserved = self.gen > 1L && self.seq == 0L
-  if !reserved && self.gen == 9223372036854775807L { return [BlindEffect::Fault(SeepError::Limit)] }
-  let generation = if reserved { self.gen } else { self.gen + 1L }
-  let effects : Array[BlindEffect] = []
-  if self.publish(snapshot, nonce, randomness, effects, new_generation=Some(generation)) is Err(err) {
-    effects.push(BlindEffect::Fault(err))
-  }
-  effects
-}
-
-fn blind_list_names[S : BlindStore](store : S, dir : String) -> Result[Array[String], SeepError] {
-  let names : Array[String] = []
-  let cursors : Map[String, Bool] = Map::new()
-  let mut cursor : Option[String] = None
-  while true {
-    let page = store.list(dir, cursor, blind_list_limit)?
-    if page.names.length() > blind_list_limit || page.names.length() == 0 && page.next.is_some() {
-      return Err(SeepError::Storage)
-    }
-    for name in page.names {
-      if !name.starts_with(dir) || name.length() != dir.length() + 39 ||
-      name.slice(dir.length() + 19, dir.length() + 20) != "/" {
-        return Err(SeepError::InvalidFrame)
-      }
-      names.push(name)
-    }
-    guard page.next is Some(next) else { break }
-    if cursors.get(next).is_some() { return Err(SeepError::Storage) }
-    cursors.set(next, true)
-    cursor = Some(next)
-  }
-  names.sort()
-  Ok(names)
-}
-
-fn blind_generation_number(dir : String, name : String) -> Result[Int64, SeepError] {
-  let generation = decimal(name.slice(dir.length(), dir.length() + 19).to_bytes())?
-  if generation <= 0L { return Err(SeepError::InvalidFrame) }
-  Ok(generation)
-}
-
-fn blind_sequence_number(dir : String, name : String) -> Result[Int64, SeepError] {
-  let sequence = decimal(name.slice(dir.length(), name.length()).to_bytes())?
-  if sequence <= 0L { return Err(SeepError::InvalidFrame) }
-  Ok(sequence)
-}
-
-///| Copy `batch` and append any live parent birth from `source` referenced by
-///| `batch.cells` (matching exact `birth_ver.dot()`) that is not already in
-///| `batch.entities` and has not been retired in `retired_guard`.
-fn augment_with_live_births(
-  source : dstate_sync::SyncStore,
-  retired_guard : Option[dstate_sync::SyncStore],
-  batch : dstate_sync::DeltaBatch,
-) -> (dstate_sync::DeltaBatch, Bool) {
-  if batch.cells.length() == 0 { return (batch, false) }
-  let needed_keys : Array[String] = []
-  let seen_keys : Map[String, Bool] = Map::new()
-  for cell in batch.cells {
-    let mut present = false
-    let needed_dot = cell.birth_ver.dot()
-    for item in batch.entities {
-      if item.0 == cell.entity_key && item.1.birth_ver.dot() == needed_dot {
-        present = true
-        break
-      }
-    }
-    if !present && seen_keys.get(cell.entity_key).is_none() {
-      seen_keys.set(cell.entity_key, true)
-      needed_keys.push(cell.entity_key)
-    }
-  }
-  if needed_keys.length() == 0 { return (batch, false) }
-  let source_entities = extract_entities_local(source, needed_keys)
-  let entities : Array[(String, dstate_sync::EntityLifecycle)] = []
-  for item in batch.entities { entities.push(item) }
-  let ctx = batch.ctx.clone()
-  let mut augmented = false
-  for item in source_entities.entities {
-    let (key, life) = item
-    let bd = life.birth_ver.dot()
-    let mut needed = false
-    for cell in batch.cells {
-      if cell.entity_key == key && cell.birth_ver.dot() == bd {
-        needed = true
-        break
-      }
-    }
-    if needed {
-      let retired = if retired_guard is Some(guard_store) {
-        guard_store.has_retired_context(dstate_sync::DotContext::from_ranges([(bd.actor_id, bd.seq, bd.seq)]))
-      } else {
-        false
-      }
-      if !retired {
-        entities.push((key, life))
-        let _ = ctx.insert_dot(bd.actor_id, bd.seq)
-        augmented = true
-      }
-    }
-  }
-  if !augmented { return (batch, false) }
-  (dstate_sync::DeltaBatch::{ entities, cells: batch.cells, ctx }, true)
-}
-
-///| Validate one scanned segment's batch against `base` without cloning `base`.
-///| If `prior` (earlier segments in the same scan) introduced a birth referenced by
-///| a cell in `batch`, include that parent birth so `base.prepare_batch_checked`
-///| checks dot conflicts without falsely rejecting cross-segment parent births.
-fn check_scanned_batch_against_base(
-  base : dstate_sync::SyncStore,
-  prior : Option[dstate_sync::SyncStore],
-  batch : dstate_sync::DeltaBatch,
-) -> Result[Unit, SeepError] {
-  if base.prepare_batch_checked(batch).is_ok() { return Ok(()) }
-  guard prior is Some(staged) else { return Err(SeepError::InvalidFrame) }
-  let (check_batch, augmented) = augment_with_live_births(staged, Some(base), batch)
-  if !augmented || base.prepare_batch_checked(check_batch).is_err() { return Err(SeepError::InvalidFrame) }
-  Ok(())
-}
-
-fn BlindReplica::scan_generation[S : BlindStore](
-  self : BlindReplica, store : S, dir : String, names : Array[String], start : Int, end : Int, saved : BlindHead,
-  own_generation : Option[Int64], collision : Option[CheckpointCollision] = None,
-) -> Result[Option[Bool], SeepError] {
-  let mut head = saved
-  let new_own_gen = own_generation is Some(generation) && (generation != self.gen || saved.sequence == 0L)
-  let mut staged : Option[dstate_sync::SyncStore] = None
-  let mut first_batch : Option[dstate_sync::DeltaBatch] = None
-  let mut delta_store : Option[dstate_sync::SyncStore] = None
-  let mut segment_count = 0
-  let mut changed = false
-  let mut incomplete_checkpoint = false
-  let mut previous = 0L
-  for index in start..<end {
-    let name = names[index]
-    let sequence = blind_sequence_number(dir, name)?
-    if sequence == previous { return Err(SeepError::Storage) }
-    previous = sequence
-    if sequence <= head.sequence { continue }
-    if sequence - 1L != head.sequence { return Err(SeepError::State) }
-    guard store.get(name)? is Some(bytes) else { return Err(SeepError::Storage) }
-    let (segment, checkpoint_more) = self.keys.read_segment(self.roster, name, bytes)?
-    if collision is Some(required) && sequence == required.sequence &&
-    required.observed_id is Some(id) && segment.id != id {
-      return Err(SeepError::Authentication)
-    }
-    if !segment.follows(head) || checkpoint_more && head.sequence > 0L && !incomplete_checkpoint {
-      return Err(SeepError::State)
-    }
-    if new_own_gen {
-      let target = match staged {
-        Some(target) => target
-        None => dstate_sync::SyncStore::new()
-      }
-      if apply_blind_batch(target, segment.batch)? { changed = true }
-      staged = Some(target)
-    } else {
-      // When entering segment 2+, migrate segment 1 into `delta_store` first so
-      // cross-segment parent births are visible during baseline conflict checks.
-      if segment_count >= 1 && delta_store.is_none() {
-        let fresh = dstate_sync::SyncStore::new()
-        if first_batch is Some(first) {
-          let (hydrated, _) = augment_with_live_births(self.known, None, first)
-          let _ = apply_blind_batch(fresh, hydrated)?
-          first_batch = None
-        }
-        delta_store = Some(fresh)
-      }
-      // Check every segment against the live baseline(s) so a later deletion in the
-      // same generation cannot mask an earlier segment's dot conflict.
-      check_scanned_batch_against_base(self.known, delta_store, segment.batch)?
-      if own_generation.is_some() && !self.published_shared {
-        check_scanned_batch_against_base(self.published, delta_store, segment.batch)?
-      }
-      if segment_count == 0 {
-        first_batch = Some(segment.batch)
-      } else if delta_store is Some(ds) {
-        let (hydrated, _) = augment_with_live_births(self.known, Some(ds), segment.batch)
-        let _ = apply_blind_batch(ds, hydrated)?
-      }
-      segment_count = segment_count + 1
-    }
-    head = segment.head()
-    incomplete_checkpoint = checkpoint_more
-  }
-  if incomplete_checkpoint || collision is Some(required) && head.sequence < required.sequence { return Ok(None) }
-  if new_own_gen {
-    if staged is Some(target) {
-      guard own_generation is Some(generation) else { return Err(SeepError::State) }
-      let delta = dstate_sync::extract_delta_ctx(target, dstate_sync::DotContext::new())
-      let known_was_empty = self.known.entity_count() == 0 && self.known.causal_context().is_empty()
-      if known_was_empty {
-        self.known = target
-        self.published = target
-        self.published_shared = true
-        changed = target.entity_count() > 0 || !target.causal_context().is_empty()
-        if changed { self.known_rev = self.known_rev + 1 }
-      } else {
-        self.detach_published()
-        changed = apply_blind_batch(self.known, delta)?
-        if changed { self.known_rev = self.known_rev + 1 }
-        self.published = target
-        self.published_shared = false
-      }
-      self.blobs_settled = false
-      self.gen = generation
-      self.seq = head.sequence
-      self.prev = head.id
-      self.heads.set(dir, head)
-    }
-    return Ok(Some(changed))
-  }
-  if segment_count > 0 {
-    let batch = match (first_batch, delta_store) {
-      (Some(single), _) => single
-      (_, Some(ds)) => dstate_sync::extract_delta_ctx(ds, dstate_sync::DotContext::new())
-      _ => return Err(SeepError::State)
-    }
-    if own_generation is Some(generation) {
-      guard self.known.prepare_batch_checked(batch) is Ok(prep_known) else { return Err(SeepError::InvalidFrame) }
-      if self.published_shared {
-        guard self.known.commit_prepared(prep_known) is Ok(out) else { return Err(SeepError::State) }
-        changed = out.entries_changed != 0 || out.ctx_advanced
-        if changed { self.known_rev = self.known_rev + 1 }
-      } else {
-        guard self.published.prepare_batch_checked(batch) is Ok(prep_pub) else { return Err(SeepError::InvalidFrame) }
-        guard self.known.commit_prepared(prep_known) is Ok(out) else { return Err(SeepError::State) }
-        guard self.published.commit_prepared(prep_pub) is Ok(_) else { return Err(SeepError::State) }
-        changed = out.entries_changed != 0 || out.ctx_advanced
-        if changed { self.known_rev = self.known_rev + 1 }
-      }
-      self.blobs_settled = false
-      self.gen = generation
-      self.seq = head.sequence
-      self.prev = head.id
-    } else {
-      guard self.known.prepare_batch_checked(batch) is Ok(prep_known) else { return Err(SeepError::InvalidFrame) }
-      let out = prep_known.outcome()
-      changed = out.entries_changed != 0 || out.ctx_advanced
-      if changed {
-        self.detach_published()
-        guard self.known.commit_prepared(prep_known) is Ok(_) else { return Err(SeepError::State) }
-        self.known_rev = self.known_rev + 1
-      }
-    }
-    self.heads.set(dir, head)
-  }
-  Ok(Some(changed))
-}
-
-///| Restore a writer from the newest complete generation. A missing prefix of
-///| an unobserved generation cannot seed a scan. Once a chain starts, every
-///| subsequent segment must extend it without gaps, and incomplete checkpoints
-///| are discarded without publishing partial state. Scanning the local writer
-///| also restores its publication cursor and incremental baseline.
-pub fn BlindReplica::scan_writer[S : BlindStore](self : BlindReplica, store : S, fingerprint : Bytes) -> Result[Bool, SeepError] {
-  if self.scan.is_some() || self.publishing.is_some() || !self.roster.can_write(fingerprint) { return Err(SeepError::State) }
-  let prefix = self.keys.writer_dir(fingerprint)
-  let names = blind_list_names(store, prefix)?
-  let own_writer = fingerprint == self.identity.card.fingerprint
-  let mut recovered = false
-  if own_writer && self.recovery is Some(collision) {
-    let dir = self.keys.writer_generation_dir(fingerprint, collision.generation)?
-    let matched : Array[String] = []
-    for name in names { if name.starts_with(dir) { matched.push(name) } }
-    if matched.length() == 0 || blind_sequence_number(dir, matched[0])? != 1L { return Err(SeepError::BlindRescanRequired) }
-    guard self.scan_generation(store, dir, matched, 0, matched.length(), empty_blind_head(),
-      Some(collision.generation), collision=Some(collision))? is Some(changed) else {
-      return Err(SeepError::BlindRescanRequired)
-    }
-    recovered = changed
-  }
-  let mut floor = if own_writer { self.gen } else { 0L }
-  for known in self.heads.keys() {
-    if known.starts_with(prefix) {
-      let number = blind_generation_number(prefix, known)?
-      if number > floor { floor = number }
-    }
-  }
-  let mut end = names.length()
-  let mut missing_prefix = false
-  while end > 0 {
-    let last = names[end - 1]
-    let generation = blind_generation_number(prefix, last)?
-    if generation < floor { break }
-    let dir = last.slice(0, prefix.length() + 20)
-    let mut start = end - 1
-    while start > 0 && names[start - 1].starts_with(dir) { start = start - 1 }
-    let head = if own_writer {
-      if generation == self.gen { BlindHead::{sequence: self.seq, id: self.prev} } else { empty_blind_head() }
-    } else {
-      self.heads.get(dir).unwrap_or(empty_blind_head())
-    }
-    if head.sequence == 0L && blind_sequence_number(dir, names[start])? != 1L {
-      missing_prefix = true
-    } else if self.scan_generation(store, dir, names, start, end, head, if own_writer { Some(generation) } else { None })? is Some(changed) {
-      if own_writer { self.recovery = None }
-      return Ok(recovered || changed)
-    }
-    end = start
-  }
-  if own_writer && self.recovery.is_some() { return Err(SeepError::BlindRescanRequired) }
-  if missing_prefix { return Err(SeepError::State) }
-  Ok(false)
-}
-
-///| Explicitly recover from a collision whose winning chain cannot be read.
-///| Call only after confirming locally that the upload never completed, or
-///| after obtaining the complete recovered snapshot from a trusted online
-///| peer. A shelf's listing alone cannot establish either condition. Back off
-///| between failed recovery attempts. The next publish starts a full
-///| checkpoint beyond both the current and blocked generations.
-pub fn BlindReplica::abandon_unreachable_generation(
-  self : BlindReplica, snapshot : dstate_sync::SyncStore,
-) -> Result[Unit, SeepError] {
-  guard self.recovery is Some(collision) && self.can_publish() && self.scan.is_none() &&
-  self.publishing.is_none() && self.uploading.is_none() else { return Err(SeepError::State) }
-  let last = if self.gen > collision.generation { self.gen } else { collision.generation }
-  if last == 9223372036854775807L { return Err(SeepError::Limit) }
-  self.detach_published()
-  let changed = apply_blind_batch(self.known, dstate_sync::extract_delta_ctx(snapshot, dstate_sync::DotContext::new()))?
-  if changed { self.known_rev = self.known_rev + 1 }
-  self.gen = last + 1L
-  self.seq = 0L
-  self.prev = Bytes::new(32)
-  self.recovery = None
-  Ok(())
 }

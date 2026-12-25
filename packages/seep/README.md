@@ -45,11 +45,11 @@ measured AEAD choice is in `bench/aead` (native and Wasm32 p50/p95 for 32 B to
   `RegisterBlob` registers local availability without adding to the wanted set (to resume an incomplete local blob,
   register it and call `WantBlob(ref)`). Answer `LoadBlob(digest)` with `RegisterBlob` or `BlobUnavailable(digest)`.
   Save `blob_manifest(digest)` and its durable bitmap to resume after restart. Answer `ReadChunk` with `ChunkRead`
-  (empty payload on failure clears stale availability and returns missing). Execute `BlindEffect` via `BlindStore`.
+  (empty payload on failure clears stale availability and returns missing). Execute `BlindEffect` via `BlindStore`; `Exists` and `can_delete` serve collection.
 - **Durability** — apply `PersistDelta(token, batch, changed_keys, added_refs, removed_refs)` via `apply_batch_checked`
   in arrival order. `added_refs`/`removed_refs` are per-cell multisets (same-ref overwrite emits both; removal does not
   imply zero remaining refs); hosts maintain their own refcounts and act only after `DurableAck(token, true)`. Only
-  active writers with `K_rw` submit `LocalDelta`; active members submit `BlindDelta` from `BlindReplica::pull`. The
+  active writers with `K_rw` submit `LocalDelta`; active members submit `BlindDelta` with a batch from `BlindReplica::verified_batches`. The
   state fence serializes state and roster writes; verified chunks emit concurrent `PersistChunk` effects. Report storage
   failure with `DurableAck(token, false)` and discarded obsolete rosters with `RejectStaleRoster(token)`.
 
@@ -231,44 +231,13 @@ connections require mutual Ed25519 RPK TLS 1.3 with `X25519MLKEM768` and no resu
 
 ## Passive storage
 
-`BlindKeys` are built from the epoch id and `K_read`, so every member can read the
-passive store; only active read-write members sign segments, and a reader's
-segment is refused. Blob manifests and packs are authenticated by `K_read` only,
-which every reader also holds; writer signatures on manifests are part of the
-next storage revision. Within each authenticated storage generation prefix,
-the host uses `r/<op_tag>`, `w/<wtag>/<gen>/<seq>`, `c/<wtag>/<seq>`,
-`c/credentials/<slot_tag>`, and `b/<2hex>/<blob_tag>/{m,pack/<index>}`.
-Generations and segment numbers
-use zero-padded decimal. List a generation directory one level at a time in
-name order, and create immutable names with exclusive semantics. Publish an epoch change
-in the preceding epoch namespace so offline members can authenticate it and open
-their own new epoch envelope. `BlindKeys::seal_handoff` returns one object per
-operation to create in the preceding namespace. `BlindKeys::catch_up` lists
-those objects through `BlindStore`, verifies the signed graph and opens each
-new epoch before following its prefix. Reuse its result to skip old ones.
-
-A writer uploads content before publishing a reference. Supply one pack at a
-time when requested. `BeginBlob` skips an available blob; to repair one, call
-`observe_missing_blob` first. ChaCha20-Poly1305 keeps at most one
-4 MiB pack buffer. Immutable log objects use
-it with a per-object key.
-The authenticated manifest carries the detached chunk tags. The same epoch
-key, domain, and digest give the same derived blob key on retry. Ed25519-signed,
-hash-linked segments (only from active read-write members; 172 bytes of overhead
-around the encoded batch) use the same causal delta encoding as stream
-synchronization. A create collision reads and verifies the winning segment
-before joining its state and checkpointing at the next generation. Export and
-restore the replica checkpoint to retain writer sequence and scan progress.
-The GC planner has its own authenticated checkpoint for the grace period and
-retirement timestamps.
-
-`SeepGcPlanner` uses every live concurrent reference and local pins. Remote
-sweep eligibility requires an observed live-to-dead transition in verified,
-durable remote state. Unknown listed objects remain protected. A missing
-object referenced by a live state triggers a repair request. Whole-namespace
-retirement requires a durable checkpoint in the next namespace and an Ed25519
-approval from every active read-write member. Retirement keeps the roster
-handoff objects discoverable in the preceding namespace.
+Members can also exchange state through an object store that nobody has to trust: every
+object is sealed, and segments are signed by read-write members. `BlindReplica` publishes
+committed delta batches and reads other writers, `BlindCollector` deletes content no head
+refers to any more, and both run against a `BlindStore` (S3, WebDAV, mailbox). All names
+start with `v4/`, and content objects survive a change of epoch without another upload.
+Names, formats, durable rows, the collection handshake and its known limits are in
+[PASSIVE_STORAGE.md](PASSIVE_STORAGE.md).
 
 ## Sharing
 

@@ -1,0 +1,603 @@
+import "base64"
+import "crypto"
+import "crypto_accel"
+import "dstate_sync"
+
+// Content objects of the passive store: data packs and manifest pages. They live
+// outside every epoch prefix, so a change of epoch rewrites none of them. A
+// reference names the epoch whose read key derives the object's name and key.
+
+let blind_root : String = "v4/"
+let kind_pack : Int = 0
+let kind_page : Int = 1
+let blind_ref_bytes : Int = 68
+let blind_tag_bytes : Int = 16
+let blind_page_version : Int = 1
+///| Most numbered slots of one list that are read or tried. Only a faulty or hostile
+///| store fills this many, and following it further might never end.
+let slot_scan_limit : Int = 4096
+
+///| Most chunks and plaintext bytes in one pack.
+pub let blob_pack_max_bytes : Int = 4 * 1048576
+///| Most chunks one blob may have.
+pub let blind_manifest_max_chunks : Int = dstate_sync::packed_manifest_max_chunks
+
+fn check_blind_manifest_chunk_limit(count : Int) -> Result[Unit, SeepError] {
+  if count < 0 || count > blind_manifest_max_chunks { Err(SeepError::Limit) } else { Ok(()) }
+}
+
+///| Where a content object was created: its epoch, a retry number and the hash of
+///| its plaintext. Name and encryption key both follow from these and the epoch's
+///| read key, so equal content in one epoch lands on one object.
+#derive(Eq)
+pub struct BlindRef {
+  priv epoch : Bytes
+  priv retry : Int
+  priv hash : Bytes
+}
+
+pub fn BlindRef::retry(self : BlindRef) -> Int { self.retry }
+pub fn BlindRef::epoch_id(self : BlindRef) -> Bytes { owned(self.epoch) }
+
+fn encode_ref(out : Writer, reference : BlindRef) -> Unit {
+  out.raw(reference.epoch)
+  out.i32(reference.retry)
+  out.raw(reference.hash)
+}
+
+fn decode_ref(r : Reader) -> Result[BlindRef, SeepError] {
+  let epoch = r.take(32)?
+  let retry = r.i32()?
+  if retry < 0 { return Err(SeepError::InvalidFrame) }
+  Ok(BlindRef::{epoch, retry, hash: r.take(32)?})
+}
+
+///| Identity of a content object without its retry number.
+fn content_id(kind : Int, reference : BlindRef) -> String {
+  kind.to_string() + "/" + hex(reference.epoch) + "/" + hex(reference.hash)
+}
+
+fn BlindKeys::read_key_of(self : BlindKeys, epoch : Bytes) -> Result[Bytes, SeepError] {
+  if epoch == self.epoch { return Ok(self.key) }
+  match self.history.get(hex(epoch)) {
+    Some(keys) => Ok(keys.read)
+    None => Err(SeepError::Authentication)
+  }
+}
+
+fn BlindRef::derive(self : BlindRef, keys : BlindKeys, purpose : String) -> Result[Bytes, SeepError] {
+  Ok(keys.domain.derive(keys.read_key_of(self.epoch)?, purpose.to_bytes(), u32_be(self.retry).concat(self.hash), 32))
+}
+
+fn BlindKeys::object_name(self : BlindKeys, kind : Int, reference : BlindRef) -> Result[String, SeepError] {
+  let (dir, purpose) = if kind == kind_pack { ("p/", "v4/pack-name") } else { ("m/", "v4/page-name") }
+  let tag = hex(reference.derive(self, purpose)?)
+  Ok(blind_root + dir + tag.slice(0, 2) + "/" + tag)
+}
+
+///| Object name of a pack or of a manifest page.
+pub fn BlindKeys::pack_path(self : BlindKeys, reference : BlindRef) -> Result[String, SeepError] {
+  self.object_name(kind_pack, reference)
+}
+
+pub fn BlindKeys::manifest_path(self : BlindKeys, reference : BlindRef) -> Result[String, SeepError] {
+  self.object_name(kind_page, reference)
+}
+
+fn BlindKeys::object_cipher(self : BlindKeys, kind : Int, reference : BlindRef) -> Result[crypto_accel::ChaCha20Poly1305Key, SeepError] {
+  let key = reference.derive(self, if kind == kind_pack { "v4/pack-key" } else { "v4/page-key" })?
+  guard crypto_accel::ChaCha20Poly1305Key::new(key) is Ok(cipher) else { return Err(SeepError::Authentication) }
+  Ok(cipher)
+}
+
+///| Every key belongs to one plaintext, so a chunk's offset is a sufficient nonce.
+fn offset_nonce(offset : Int) -> Bytes { Bytes::new(8).concat(u32_be(offset)) }
+
+struct PackSlot {
+  index : Int
+  hash : Bytes
+  length : Int
+  offset : Int
+}
+
+///| One pack the host must supply: the manifest indices of its chunks, in order.
+pub struct BlindPackJob {
+  priv digest : Bytes
+  priv reference : BlindRef
+  priv slots : Array[PackSlot]
+  priv size : Int
+}
+
+pub fn BlindPackJob::digest(self : BlindPackJob) -> Bytes { owned(self.digest) }
+pub fn BlindPackJob::chunk_count(self : BlindPackJob) -> Int { self.slots.length() }
+///| Manifest index of the chunk at `position`.
+pub fn BlindPackJob::chunk_index(self : BlindPackJob, position : Int) -> Int { self.slots[position].index }
+///| Where that chunk's plaintext goes in the buffer of `seal_pack_buffer`.
+pub fn BlindPackJob::chunk_offset(self : BlindPackJob, position : Int) -> Int { self.slots[position].offset }
+pub fn BlindPackJob::sealed_length(self : BlindPackJob) -> Int { self.size }
+
+fn pack_content_hash(slots : Array[PackSlot]) -> Bytes {
+  let table = Bytes::new(slots.length() * dstate_sync::manifest_entry_bytes)
+  for i, slot in slots {
+    slot.hash.blit_to(table, 0, i * dstate_sync::manifest_entry_bytes, 32)
+    table.write_u32_be(i * dstate_sync::manifest_entry_bytes + 32, slot.length.to_uint())
+  }
+  hash32("seep/4 pack content", table)
+}
+
+pub struct BlindPack {
+  priv name : String
+  priv payload : Bytes
+}
+
+pub fn BlindPack::length(self : BlindPack) -> Int { self.payload.length() }
+
+pub fn BlindKeys::seal_pack(self : BlindKeys, job : BlindPackJob, chunks : Array[Bytes]) -> Result[BlindPack, SeepError] {
+  if chunks.length() != job.slots.length() { return Err(SeepError::InvalidFrame) }
+  let mut payload = Bytes::new(job.size)
+  for i, slot in job.slots {
+    if chunks[i].length() != slot.length { return Err(SeepError::InvalidFrame) }
+    chunks[i].blit_to(payload, 0, slot.offset, slot.length)
+  }
+  self.seal_pack_buffer(job, mut payload)
+}
+
+///| Seal the host's buffer in place. Each chunk sits at `chunk_offset`, followed by
+///| 16 bytes for its authentication tag. The buffer belongs to the pack afterwards.
+pub fn BlindKeys::seal_pack_buffer(self : BlindKeys, job : BlindPackJob, mut payload : Bytes) -> Result[BlindPack, SeepError] {
+  if payload.length() != job.size { return Err(SeepError::InvalidFrame) }
+  for slot in job.slots {
+    let h = crypto::Blake3Hasher::new()
+    h.update_slice(payload, slot.offset, slot.offset + slot.length)
+    if h.finalize() != slot.hash { return Err(SeepError::Authentication) }
+  }
+  let cipher = self.object_cipher(kind_pack, job.reference)?
+  for slot in job.slots {
+    guard cipher.seal_in_place(mut payload, slot.offset, slot.length, offset_nonce(slot.offset), Bytes::new(0)) is Ok(_) else {
+      return Err(SeepError::Authentication)
+    }
+  }
+  Ok(BlindPack::{name: self.object_name(kind_pack, job.reference)?, payload})
+}
+
+struct ChunkPlace {
+  hash : Bytes
+  length : Int
+  pack : Int
+  offset : Int
+}
+
+///| One manifest page: the packs it uses and, for each chunk, its place in one.
+struct PageBody {
+  packs : Array[BlindRef]
+  entries : Array[ChunkPlace]
+}
+
+fn encode_page_body(out : Writer, body : PageBody) -> Unit {
+  out.i32(body.packs.length())
+  for pack in body.packs { encode_ref(out, pack) }
+  out.i32(body.entries.length())
+  for entry in body.entries {
+    out.raw(entry.hash)
+    out.i32(entry.length)
+    out.i32(entry.pack)
+    out.i32(entry.offset)
+  }
+}
+
+fn decode_page_body(r : Reader) -> Result[PageBody, SeepError] {
+  let count = read_count(r, blind_ref_bytes)?
+  let packs : Array[BlindRef] = []
+  for _ in 0..<count { packs.push(decode_ref(r)?) }
+  let total = read_count(r, 44)?
+  if total == 0 || total > dstate_sync::manifest_page_max_entries { return Err(SeepError::InvalidFrame) }
+  let entries : Array[ChunkPlace] = []
+  for _ in 0..<total {
+    let entry = ChunkPlace::{hash: r.take(32)?, length: r.i32()?, pack: r.i32()?, offset: r.i32()?}
+    if entry.length <= 0 || entry.length > blob_pack_max_bytes || entry.pack < 0 || entry.pack >= count || entry.offset < 0 {
+      return Err(SeepError::InvalidFrame)
+    }
+    entries.push(entry)
+  }
+  Ok(PageBody::{packs, entries})
+}
+
+///| The object a blob's pointer names. Up to one page of chunks is held inline.
+struct BlobRoot {
+  digest : Bytes
+  total : Int64
+  chunking : Int
+  count : Int
+  pages : Array[BlindRef]
+  inline_page : Option[PageBody]
+}
+
+let blind_page_limit : Int = state_piece_budget - blind_tag_bytes
+
+fn encode_root(root : BlobRoot) -> Result[Bytes, SeepError] {
+  let out = Writer::new(blind_page_limit)
+  out.byte(blind_page_version)
+  out.raw(root.digest)
+  out.i64(root.total)
+  out.byte(root.chunking)
+  out.i32(root.count)
+  out.i32(root.pages.length())
+  for page in root.pages { encode_ref(out, page) }
+  if root.inline_page is Some(body) { encode_page_body(out, body) }
+  out.finish()
+}
+
+fn decode_root(plain : Bytes) -> Result[BlobRoot, SeepError] {
+  let r = Reader::new(plain)
+  if r.byte()? != blind_page_version { return Err(SeepError::LegacyFormat) }
+  let digest = r.take(32)?
+  let total = r.i64()?
+  let chunking = r.byte()?
+  let count = r.i32()?
+  if total < 0L || chunking != dstate_sync::chunking_fastcdc_256k.to_int() { return Err(SeepError::InvalidFrame) }
+  check_blind_manifest_chunk_limit(count)?
+  let expected = if count > dstate_sync::manifest_page_max_entries { dstate_sync::manifest_page_count(count) } else { 0 }
+  if read_count(r, blind_ref_bytes)? != expected { return Err(SeepError::InvalidFrame) }
+  let pages : Array[BlindRef] = []
+  for _ in 0..<expected { pages.push(decode_ref(r)?) }
+  let inline_page = if expected == 0 && count > 0 { Some(decode_page_body(r)?) } else { None }
+  if inline_page is Some(body) && body.entries.length() != count { return Err(SeepError::InvalidFrame) }
+  r.end()?
+  Ok(BlobRoot::{digest, total, chunking, count, pages, inline_page})
+}
+
+fn page_content_hash(plain : Bytes) -> Bytes { hash32("seep/4 blind page", plain) }
+
+fn BlindKeys::seal_page(self : BlindKeys, reference : BlindRef, plain : Bytes) -> Result[BlindObject, SeepError] {
+  guard self.object_cipher(kind_page, reference)?.seal(offset_nonce(0), Bytes::new(0), plain) is Ok(bytes) else {
+    return Err(SeepError::Authentication)
+  }
+  Ok(BlindObject::{name: self.object_name(kind_page, reference)?, bytes})
+}
+
+fn BlindKeys::open_page(self : BlindKeys, reference : BlindRef, bytes : Bytes) -> Result[Bytes, SeepError] {
+  if bytes.length() < blind_tag_bytes || bytes.length() > state_piece_budget { return Err(SeepError::InvalidFrame) }
+  guard self.object_cipher(kind_page, reference)?.open(offset_nonce(0), Bytes::new(0), bytes) is Ok(plain) &&
+  page_content_hash(plain) == reference.hash else { return Err(SeepError::Authentication) }
+  Ok(plain)
+}
+
+///| Reads a blob's manifest objects one at a time: the root, then its pages.
+struct TreeWalk {
+  root : BlindRef
+  mut header : Option[BlobRoot]
+  mut index : Int
+}
+
+fn TreeWalk::new(root : BlindRef) -> TreeWalk { TreeWalk::{root, header: None, index: 0} }
+
+fn TreeWalk::next(self : TreeWalk) -> Option[BlindRef] {
+  match self.header {
+    None => Some(self.root)
+    Some(root) => if self.index < root.pages.length() { Some(root.pages[self.index]) } else { None }
+  }
+}
+
+///| Takes the object `next` named and returns the page it holds, if any.
+fn TreeWalk::accept(self : TreeWalk, keys : BlindKeys, bytes : Bytes) -> Result[Option[PageBody], SeepError] {
+  guard self.next() is Some(reference) else { return Err(SeepError::State) }
+  let plain = keys.open_page(reference, bytes)?
+  guard self.header is Some(root) else {
+    let root = decode_root(plain)?
+    self.header = Some(root)
+    return Ok(root.inline_page)
+  }
+  let r = Reader::new(plain)
+  let body = decode_page_body(r)?
+  r.end()?
+  let left = root.count - self.index * dstate_sync::manifest_page_max_entries
+  if body.entries.length() != (if left < dstate_sync::manifest_page_max_entries { left } else { dstate_sync::manifest_page_max_entries }) {
+    return Err(SeepError::InvalidFrame)
+  }
+  self.index = self.index + 1
+  Ok(Some(body))
+}
+
+///| Unforgeable proof that a blob's manifest and every pack authenticated.
+pub struct VerifiedBlob {
+  priv domain_id : Bytes
+  priv epoch : Bytes
+  priv key : Bytes
+  priv prefix : String
+  priv digest : Bytes
+  priv pointer : BlindRef
+}
+
+pub fn VerifiedBlob::digest(self : VerifiedBlob) -> Bytes { owned(self.digest) }
+
+///| Streaming reader of one blob. Fetch the object `next_object` names, pass its
+///| bytes to `accept` and write out the chunks it returns, which come in blob
+///| order. At most one manifest page and one pack are held at a time. A pack can be
+///| named again later when unchanged chunks are spread over old packs.
+pub struct BlindBlobReader {
+  priv keys : BlindKeys
+  priv digest : Bytes
+  priv walk : TreeWalk
+  priv manifest_only : Bool
+  priv chunks : Array[(Bytes, Int)]
+  priv hasher : crypto::Blake3Hasher
+  priv mut page : Option[PageBody]
+  priv mut position : Int
+  priv mut size : Int64
+  priv mut finished : Bool
+}
+
+fn BlindKeys::blob_reader(self : BlindKeys, digest : Bytes, pointer : BlindRef, manifest_only : Bool) -> Result[BlindBlobReader, SeepError] {
+  if digest.length() != 32 { return Err(SeepError::InvalidFrame) }
+  Ok(BlindBlobReader::{
+    keys: self, digest: owned(digest), walk: TreeWalk::new(pointer), manifest_only, chunks: [], hasher: crypto::Blake3Hasher::new(),
+    page: None, position: 0, size: 0L, finished: false,
+  })
+}
+
+///| Read and verify a whole blob.
+pub fn BlindKeys::begin_blob_verify(self : BlindKeys, digest : Bytes, pointer : BlindRef) -> Result[BlindBlobReader, SeepError] {
+  self.blob_reader(digest, pointer, false)
+}
+
+///| Read only the manifest objects, for `finish_manifest`.
+pub fn BlindKeys::begin_manifest_read(self : BlindKeys, digest : Bytes, pointer : BlindRef) -> Result[BlindBlobReader, SeepError] {
+  self.blob_reader(digest, pointer, true)
+}
+
+///| Name of the next object to fetch, `None` once everything was read.
+pub fn BlindBlobReader::next_object(self : BlindBlobReader) -> Result[Option[String], SeepError] {
+  if self.page is Some(page) {
+    return Ok(Some(self.keys.object_name(kind_pack, page.packs[page.entries[self.position].pack])?))
+  }
+  match self.walk.next() {
+    Some(reference) => Ok(Some(self.keys.object_name(kind_page, reference)?))
+    None => Ok(None)
+  }
+}
+
+pub fn BlindBlobReader::is_complete(self : BlindBlobReader) -> Bool { self.page.is_none() && self.walk.next().is_none() }
+
+///| Take the bytes of the object `next_object` named. Nothing changes on an error.
+pub fn BlindBlobReader::accept(self : BlindBlobReader, bytes : Bytes) -> Result[Array[Bytes], SeepError] {
+  if self.finished { return Err(SeepError::State) }
+  guard self.page is Some(page) else {
+    let first = self.walk.header.is_none()
+    let body = self.walk.accept(self.keys, bytes)?
+    if first && self.walk.header is Some(root) && root.digest != self.digest {
+      self.walk.header = None
+      return Err(SeepError::Authentication)
+    }
+    if self.manifest_only {
+      if body is Some(page) {
+        for entry in page.entries {
+          self.chunks.push((entry.hash, entry.length))
+          self.size = self.size + entry.length.to_int64()
+        }
+      }
+    } else {
+      self.page = body
+      self.position = 0
+    }
+    return Ok([])
+  }
+  let pack = page.entries[self.position].pack
+  if bytes.length() > blob_pack_max_bytes + pack_chunks * blind_tag_bytes { return Err(SeepError::InvalidFrame) }
+  let cipher = self.keys.object_cipher(kind_pack, page.packs[pack])?
+  let out : Array[Bytes] = []
+  let mut position = self.position
+  while position < page.entries.length() && page.entries[position].pack == pack {
+    let entry = page.entries[position]
+    if entry.offset > bytes.length() - entry.length - blind_tag_bytes { return Err(SeepError::Authentication) }
+    let sealed = bytes.slice(entry.offset, entry.offset + entry.length + blind_tag_bytes)
+    guard cipher.open(offset_nonce(entry.offset), Bytes::new(0), sealed) is Ok(plain) && crypto::blake3(plain) == entry.hash else {
+      return Err(SeepError::Authentication)
+    }
+    out.push(plain)
+    position = position + 1
+  }
+  for chunk in out {
+    self.hasher.update(chunk)
+    self.size = self.size + chunk.length().to_int64()
+  }
+  self.position = position
+  if position == page.entries.length() { self.page = None }
+  Ok(out)
+}
+
+pub fn BlindBlobReader::finish(self : BlindBlobReader) -> Result[VerifiedBlob, SeepError] {
+  if self.finished || self.manifest_only || !self.is_complete() { return Err(SeepError::State) }
+  self.finished = true
+  guard self.walk.header is Some(root) && self.size == root.total && self.hasher.finalize() == self.digest else {
+    return Err(SeepError::Authentication)
+  }
+  Ok(VerifiedBlob::{
+    domain_id: self.keys.domain.id, epoch: self.keys.epoch, key: self.keys.key, prefix: self.keys.prefix,
+    digest: self.digest, pointer: self.walk.root,
+  })
+}
+
+///| The blob's chunk table. Compare its `blob_ref()` with the signed reference.
+pub fn BlindBlobReader::finish_manifest(self : BlindBlobReader) -> Result[dstate_sync::PackedBlobManifest, SeepError] {
+  if self.finished || !self.manifest_only || !self.is_complete() { return Err(SeepError::State) }
+  self.finished = true
+  guard self.walk.header is Some(root) &&
+  dstate_sync::PackedBlobManifest::from_chunks(root.digest, root.total, root.chunking.to_byte(), self.chunks) is Ok(manifest) else {
+    return Err(SeepError::InvalidFrame)
+  }
+  Ok(manifest)
+}
+
+// --- Control objects -------------------------------------------------------
+
+///| Seal a control object with a key only read-write members can derive. Equal
+///| plaintext gives equal bytes, so repeating a create is harmless.
+fn BlindKeys::seal_control(self : BlindKeys, group : Bytes, name : String, plain : Bytes) -> Result[Bytes, SeepError] {
+  guard self.member.rw_secret(group) is Some(secret) else { return Err(SeepError::Authentication) }
+  let aad = self.domain.id.concat(group).concat(self.epoch).concat(name.to_bytes())
+  let key = self.domain.derive(secret, "v4/control-key".to_bytes(), aad, 32)
+  let nonce = self.domain.derive(key, "v4/control-nonce".to_bytes(), plain, 12)
+  guard crypto_accel::chacha20_poly1305_seal(key, nonce, aad, plain) is Ok(sealed) else { return Err(SeepError::Authentication) }
+  Ok(nonce.concat(sealed))
+}
+
+fn BlindKeys::open_control(self : BlindKeys, group : Bytes, name : String, bytes : Bytes) -> Result[Bytes, SeepError] {
+  if bytes.length() < 28 || bytes.length() > 1024 { return Err(SeepError::InvalidFrame) }
+  guard self.member.rw_secret(group) is Some(secret) else { return Err(SeepError::Authentication) }
+  let aad = self.domain.id.concat(group).concat(self.epoch).concat(name.to_bytes())
+  let key = self.domain.derive(secret, "v4/control-key".to_bytes(), aad, 32)
+  guard crypto_accel::chacha20_poly1305_open(key, bytes.slice(0, 12), aad, bytes.slice(12, bytes.length())) is Ok(plain) else {
+    return Err(SeepError::Authentication)
+  }
+  Ok(plain)
+}
+
+///| The keys of another held epoch, with the same object layout.
+fn BlindKeys::for_epoch(self : BlindKeys, epoch : Bytes) -> Result[BlindKeys, SeepError] {
+  if epoch == self.epoch { return Ok(self) }
+  guard self.history.get(hex(epoch)) is Some(held) else { return Err(SeepError::Authentication) }
+  BlindKeys::{..self, epoch, key: held.read, member: held}.rooted()
+}
+
+///| Tells collectors still in this epoch that a writer has moved on. A slot that
+///| does not authenticate is skipped, as it cannot be overwritten.
+pub fn BlindKeys::rotation_path(self : BlindKeys, slot : Int) -> String {
+  self.roster_dir().slice(0, self.roster_dir().length() - 2) + "x/" + slot.to_string()
+}
+
+pub fn BlindKeys::seal_rotation_marker(self : BlindKeys, group : Bytes, slot : Int) -> Result[BlindObject, SeepError] {
+  let name = self.rotation_path(slot)
+  Ok(BlindObject::{name, bytes: self.seal_control(group, name, "rotated".to_bytes())?})
+}
+
+pub fn BlindKeys::open_rotation_marker(self : BlindKeys, group : Bytes, object : BlindObject) -> Result[Unit, SeepError] {
+  if self.open_control(group, object.name, object.bytes)? == "rotated".to_bytes() { Ok(()) } else { Err(SeepError::Authentication) }
+}
+
+///| Writers of an epoch register before their first segment, so a collector finds
+///| them by name even when its roster or a listing is behind.
+fn BlindKeys::writer_slot_path(self : BlindKeys, slot : Int) -> String { self.prefix + "n/" + slot.to_string() }
+
+fn BlindKeys::seal_writer_slot(self : BlindKeys, group : Bytes, slot : Int, writer : Bytes) -> Result[BlindObject, SeepError] {
+  let name = self.writer_slot_path(slot)
+  Ok(BlindObject::{name, bytes: self.seal_control(group, name, writer)?})
+}
+
+///| Name of the delete marker of a content object. It does not depend on the epoch,
+///| so writers in every epoch look at the same place.
+pub fn delete_marker_path(object : String) -> String {
+  blind_root + "tomb/" + object.slice(blind_root.length(), object.length())
+}
+
+fn BlindKeys::marker_epoch_tag(self : BlindKeys) -> Bytes {
+  self.domain.derive(self.key, "v4/marker-epoch".to_bytes(), self.epoch, 32)
+}
+
+///| Announce the deletion of `object`. `since` makes every attempt distinct.
+pub fn BlindKeys::seal_delete_marker(
+  self : BlindKeys, group : Bytes, object : String, collector : Bytes, since : Int64,
+) -> Result[BlindObject, SeepError] {
+  let name = delete_marker_path(object)
+  let plain = Writer::new(64)
+  plain.raw(collector)
+  plain.i64(since)
+  let sealed = self.seal_control(group, name, plain.finish()?)?
+  Ok(BlindObject::{name, bytes: self.marker_epoch_tag().concat(sealed)})
+}
+
+///| Whether a writer must stay away from the marked object. A marker of an epoch
+///| whose write secret this device lacks cannot be checked and counts as real. One
+///| that claims a checkable epoch and does not authenticate is a forgery.
+///|
+///| An epoch tag this device does not know counts as real too: a writer whose roster
+///| is behind must not rely on an object that a later epoch's collector is deleting.
+///| Anyone who can write to the store can invent such a tag. The worst that does is
+///| another upload under a new name, never a deletion.
+pub fn BlindKeys::delete_marker_holds(self : BlindKeys, group : Bytes, object : BlindObject) -> Bool {
+  if object.bytes.length() < 60 { return false }
+  let tag = object.bytes.slice(0, 32)
+  let epochs = [self.epoch]
+  for held in self.history.keys() {
+    if base64::hex_decode(held) is Ok(id) && id != self.epoch { epochs.push(id) }
+  }
+  for epoch in epochs {
+    guard self.for_epoch(epoch) is Ok(keys) else { continue }
+    if keys.marker_epoch_tag() != tag { continue }
+    if !keys.member.can_write() { return true }
+    return keys.open_control(group, object.name, object.bytes.slice(32, object.bytes.length())) is Ok(plain) && plain.length() == 40
+  }
+  true
+}
+
+///| The device that stored a marker, if it is an authentic one of this epoch.
+fn BlindKeys::marker_collector(self : BlindKeys, group : Bytes, object : BlindObject) -> Option[Bytes] {
+  if object.bytes.length() < 60 || object.bytes.slice(0, 32) != self.marker_epoch_tag() { return None }
+  match self.open_control(group, object.name, object.bytes.slice(32, object.bytes.length())) {
+    Ok(plain) if plain.length() == 40 => Some(plain.slice(0, 32))
+    _ => None
+  }
+}
+
+// --- Keyring ---------------------------------------------------------------
+
+let keyring_limit : Int = 65536
+
+///| Read keys of earlier epochs, sealed for the members of this one. Slots are
+///| filled in order; a later slot only adds epochs the earlier ones lack.
+pub fn BlindKeys::keyring_path(self : BlindKeys, slot : Int) -> String {
+  blind_root + "k/" + self.tag("keyring", Bytes::new(0)) + "/" + slot.to_string()
+}
+
+pub fn BlindKeys::seal_keyring(self : BlindKeys, slot : Int) -> Result[BlindObject, SeepError] {
+  let ids : Array[String] = []
+  for id in self.history.keys() { if id != hex(self.epoch) { ids.push(id) } }
+  ids.sort()
+  let out = Writer::new(keyring_limit * 64 + 4)
+  out.i32(ids.length())
+  for id in ids {
+    guard base64::hex_decode(id) is Ok(epoch) && self.history.get(id) is Some(keys) else { return Err(SeepError::State) }
+    out.raw(epoch)
+    out.raw(keys.read)
+  }
+  let plain = out.finish()?
+  let name = self.keyring_path(slot)
+  let nonce = crypto::blake3_derive_key_xof("seep/4 keyring nonce", self.object_key(name).concat(plain), 12)
+  Ok(BlindObject::{name, bytes: self.seal_object(name, nonce, plain)?})
+}
+
+///| Take the read keys of one keyring slot. An entry the roster's signed
+///| confirmation does not match is dropped. Returns the epochs that were accepted.
+pub fn BlindKeys::open_keyring(self : BlindKeys, roster : SignedRoster, object : BlindObject) -> Result[Array[Bytes], SeepError] {
+  let r = Reader::new(self.open_object(object.name, object.bytes)?)
+  let count = read_count(r, 64)?
+  let accepted : Array[Bytes] = []
+  for _ in 0..<count {
+    let epoch = r.take(32)?
+    let keys = EpochKeys::from_read(r.take(32)?)
+    if self.hold_epoch(roster, epoch, keys).is_ok() { accepted.push(epoch) }
+  }
+  r.end()?
+  Ok(accepted)
+}
+
+///| Hold the keys of another epoch. A device that lived through several epochs adds
+///| each of them here, so the objects made there stay readable.
+pub fn BlindKeys::hold_epoch(self : BlindKeys, roster : SignedRoster, epoch : Bytes, keys : EpochKeys) -> Result[Unit, SeepError] {
+  if roster.domain.id != self.domain.id || epoch.length() != 32 { return Err(SeepError::Authentication) }
+  if !roster.confirms_epoch_keys(epoch, keys) { return Err(SeepError::EpochConfirmation) }
+  if self.history.get(hex(epoch)) is Some(held) && held.can_write() { return Ok(()) }
+  self.history.set(hex(epoch), keys)
+  Ok(())
+}
+
+///| Load every keyring slot of this epoch from the store. A damaged slot is skipped.
+///| Fails with `Limit` if the slots do not end; the keys found until then are kept.
+pub fn BlindKeys::load_keyring[S : BlindStore](self : BlindKeys, store : S, roster : SignedRoster) -> Result[Int, SeepError] {
+  let mut accepted = 0
+  for slot in 0..<slot_scan_limit {
+    let name = self.keyring_path(slot)
+    guard store.get(name)? is Some(bytes) else { return Ok(accepted) }
+    if self.open_keyring(roster, BlindObject::{name, bytes}) is Ok(epochs) { accepted = accepted + epochs.length() }
+  }
+  Err(SeepError::Limit)
+}

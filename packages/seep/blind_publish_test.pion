@@ -1,46 +1,5 @@
 import "dstate_sync"
 
-// The publication rule from before the unchanged-snapshot shortcut: always
-// clone, join and compare digests. Kept as the oracle for its replacement.
-fn full_publish(
-  replica : BlindReplica, snapshot : dstate_sync::SyncStore, nonce : Bytes, randomness : Bytes, effects : Array[BlindEffect],
-) -> Result[Unit, SeepError] {
-  if replica.recovery.is_some() { return Err(SeepError::BlindRescanRequired) }
-  if !replica.can_publish() || replica.publishing.is_some() || replica.uploading.is_some() { return Err(SeepError::State) }
-  let target = replica.known.clone()
-  let submitted = dstate_sync::extract_delta_ctx(snapshot, dstate_sync::DotContext::new())
-  if target.apply_batch_checked(submitted).is_err() { return Err(SeepError::InvalidFrame) }
-  if replica.missing(target, effects) { return Ok(()) }
-  let head = BlindHead::{sequence: replica.seq, id: replica.prev}
-  if head.sequence == 9223372036854775807L { return Err(SeepError::Limit) }
-  if head.sequence > 0L && state_summary(target, replica.keys.key, replica.roster.tip(), replica.keys.epoch) ==
-  state_summary(replica.published, replica.keys.key, replica.roster.tip(), replica.keys.epoch) {
-    return Ok(())
-  }
-  let context = if head.sequence == 0L { dstate_sync::DotContext::new() } else { replica.published.causal_context() }
-  let delta = dstate_sync::extract_delta_ctx(target, context)
-  let checkpoint = replica.gen > 1L && head.sequence == 0L
-  if delta_fits(delta)? {
-    return replica.publish_piece(delta, nonce, randomness, None, replica.gen, head, checkpoint, None, effects)
-  }
-  let pager = DeltaPager::new(delta)?
-  replica.publish_piece(pager.take()?, nonce, randomness, Some(pager), replica.gen, head, checkpoint, None, effects)
-}
-
-fn describe(effects : Array[BlindEffect]) -> Array[String] {
-  let out : Array[String] = []
-  for effect in effects {
-    out.push(match effect {
-      Create(name, bytes) => "create " + name + " " + hex(bytes)
-      NeedBlob(digest) => "need " + hex(digest)
-      Changed => "changed"
-      Fault(error) => "fault " + error.to_string()
-      _ => "other"
-    })
-  }
-  out
-}
-
 struct Shelf {
   host : ObjectHost
   keys : BlindKeys
@@ -48,24 +7,49 @@ struct Shelf {
   mut nonce : Int
 }
 
-///| Publish and require the same effects, byte for byte, as the full comparison
-///| on a replica restored from the same state. Returns whether a segment was written.
-fn Shelf::publish(self : Shelf, id : DeviceIdentity, replica : BlindReplica, snapshot : dstate_sync::SyncStore) -> Bool {
-  let twin = must(BlindReplica::restore(self.keys, self.roster, id, must(replica.export_state())))
+///| Submit one batch and compare the outcome with joining it into a copy: the
+///| replica holds the join, a segment appears only if the join changed something,
+///| and it repeats no cell the batch lacks. Returns whether a segment was written.
+fn Shelf::submit(self : Shelf, id : DeviceIdentity, replica : BlindReplica, batch : dstate_sync::DeltaBatch) -> Bool {
+  let joined = replica.snapshot()
+  let changes = replica.seq == 0L || must(apply_blind_batch(joined, batch))
+  let fingerprint = id.card.fingerprint
   self.nonce = self.nonce + 1
-  let nonce = sample_bytes(12, self.nonce)
-  let randomness = sample_bytes(32, self.nonce)
-  let expected : Array[BlindEffect] = []
-  if full_publish(twin, snapshot, nonce, randomness, expected) is Err(error) { expected.push(BlindEffect::Fault(error)) }
-  let actual = replica.step(BlindEvent::Publish(snapshot, nonce, randomness))
-  if describe(actual) != describe(expected) { panic("publication differs from the full comparison") }
+  let mut pending = replica.step(BlindEvent::Publish(batch, sample_bytes(12, self.nonce), sample_bytes(32, self.nonce)), 0L)
+  if pending.length() > 0 && pending[0] is NeedBlob(_) { return false }
   let mut wrote = false
-  let mut pending = actual
   while pending.length() > 0 && pending[0] is Create(name, bytes) {
     wrote = true
-    pending = replica.step(BlindEvent::Created(name, must(self.host.create(name, bytes))))
+    let first = replica.seq == 0L
+    let segment = must(self.keys.open_segment(self.roster, name, bytes))
+    debug_assert(segment.writer == fingerprint, "own chain")
+    if !first {
+      for cell in segment.batch.cells {
+        let mut submitted = false
+        for own in batch.cells { if own.clock.dot() == cell.clock.dot() && own.entity_key == cell.entity_key { submitted = true } }
+        debug_assert(submitted, "only submitted cells are written")
+      }
+    }
+    pending = replica.step(BlindEvent::Created(name, must(self.host.create(name, bytes))), 0L)
   }
+  for effect in pending { if effect is Fault(error) { panic("publish: " + error.to_string()) } }
+  let _ = apply_blind_batch(joined, batch)
+  debug_assert(wrote == changes, "a segment is written exactly when the batch adds something")
+  let after = replica.snapshot()
+  debug_assert(after.canonical_projection() == joined.canonical_projection() && after.causal_context().equals(joined.causal_context()),
+    "the replica holds the join")
   wrote
+}
+
+fn Shelf::publish(self : Shelf, id : DeviceIdentity, replica : BlindReplica, snapshot : dstate_sync::SyncStore) -> Bool {
+  self.submit(id, replica, full_batch(snapshot))
+}
+
+///| What a new device reads from the shelf.
+fn Shelf::read_all(self : Shelf, ids : Array[DeviceIdentity]) -> dstate_sync::SyncStore {
+  let reader = open_replica(self.keys, self.roster, ids[0])
+  for id in ids { let _ = must(reader.scan_writer(self.host, id.card.fingerprint)) }
+  reader.snapshot()
 }
 
 fn shelf(tag : Int, members : Int) -> (Shelf, Array[DeviceIdentity]) {
@@ -87,17 +71,17 @@ fn retire_observed(store : dstate_sync::SyncStore, id : DeviceIdentity, seq : In
 test "publishing an unchanged snapshot creates nothing and any change still publishes" {
   let (shelf, ids) = shelf(701, 1)
   let id = ids[0]
-  let writer = must(BlindReplica::new(shelf.keys, shelf.roster, id))
+  let writer = open_replica(shelf.keys, shelf.roster, id)
   let state = dstate_sync::SyncStore::new()
-  debug_assert(!writer.unchanged(state) && shelf.publish(id, writer, state), "the first publication writes even an empty store")
+  if !(shelf.publish(id, writer, state)) { panic("the first publication writes even an empty store") }
   example_cell(state, id, 1L, "note", "title", dstate_sync::CellValue::Str("one"))
   let stale = state.clone()
-  debug_assert(!writer.unchanged(state) && shelf.publish(id, writer, state), "a new cell is published")
+  if !(shelf.publish(id, writer, state)) { panic("a new cell is published") }
   example_cell(state, id, 3L, "note", "body", dstate_sync::CellValue::Str("two"))
   debug_assert(shelf.publish(id, writer, state), "a second cell is published")
   let creates = shelf.host.creates
   for snapshot in [state, writer.snapshot(), stale, dstate_sync::SyncStore::new()] {
-    debug_assert(writer.unchanged(snapshot) && !shelf.publish(id, writer, snapshot), "nothing new in the snapshot")
+    if !(!shelf.publish(id, writer, snapshot)) { panic("nothing new in the snapshot") }
   }
   debug_assert(shelf.host.creates == creates, "unchanged snapshots create no object")
 
@@ -105,67 +89,90 @@ test "publishing an unchanged snapshot creates nothing and any change still publ
   let retired = state.clone()
   retire_observed(retired, id, 4L)
   debug_assert(retired.has_causal_context(state.causal_context()) && retired.get_cell("note", "body").is_none(), "context hides the deletion")
-  debug_assert(!writer.unchanged(retired) && shelf.publish(id, writer, retired), "a context-equal deletion is published")
-  debug_assert(writer.unchanged(state) && !shelf.publish(id, writer, state), "the deleted cell does not return")
+  if !(shelf.publish(id, writer, retired)) { panic("a context-equal deletion is published") }
+  if !(!shelf.publish(id, writer, state)) { panic("the deleted cell does not return") }
+  debug_assert(shelf.read_all(ids).canonical_projection() == retired.canonical_projection(), "a new device reads the final state")
 }
 
-test "a context-equal deletion learned from another writer is still published" {
+test "changes learned from another writer are not repeated and every reader still converges" {
   let (shelf, ids) = shelf(711, 2)
-  let first = must(BlindReplica::new(shelf.keys, shelf.roster, ids[0]))
-  let second = must(BlindReplica::new(shelf.keys, shelf.roster, ids[1]))
+  let first = open_replica(shelf.keys, shelf.roster, ids[0])
+  let second = open_replica(shelf.keys, shelf.roster, ids[1])
   let state = dstate_sync::SyncStore::new()
   example_cell(state, ids[0], 1L, "note", "title", dstate_sync::CellValue::Str("one"))
   let _ = shelf.publish(ids[0], first, state)
   let _ = must(second.scan_writer(shelf.host, ids[0].card.fingerprint))
   let retired = second.snapshot()
   retire_observed(retired, ids[0], 2L)
+  example_cell(retired, ids[1], 5L, "other", "title", dstate_sync::CellValue::Str("two"))
   let _ = shelf.publish(ids[1], second, retired)
   let _ = must(first.scan_writer(shelf.host, ids[1].card.fingerprint))
-  debug_assert(first.known.has_causal_context(first.published.causal_context()) && first.known.get_cell("note", "title").is_none() &&
-    first.published.get_cell("note", "title").is_some(), "only the live entries differ")
-  debug_assert(!first.unchanged(state) && shelf.publish(ids[0], first, state), "the learned deletion is published")
-  debug_assert(first.unchanged(state) && !shelf.publish(ids[0], first, state), "and only once")
+  debug_assert(first.known.get_cell("note", "title").is_none() && first.known.is_live("other"), "both changes were learned")
+  let creates = shelf.host.creates
+  for snapshot in [state, first.snapshot()] { if !(!shelf.publish(ids[0], first, snapshot)) { panic("nothing of the other writer is repeated") } }
+  // A committed batch carries just what the device itself changed.
+  let edit = first.snapshot()
+  let before = edit.causal_context().clone()
+  example_cell(edit, ids[0], 7L, "note", "title", dstate_sync::CellValue::Str("three"))
+  debug_assert(shelf.submit(ids[0], first, dstate_sync::extract_delta_ctx(edit, before)) && shelf.host.creates == creates + 1, "one segment for one edit")
+  debug_assert(shelf.read_all(ids).canonical_projection() == edit.canonical_projection(), "a new device joins both chains")
 }
 
-test "an unchanged snapshot still asks for a withdrawn blob" {
+test "one edit in a large store writes a segment of its own size" {
+  let (shelf, ids) = shelf(715, 1)
+  let writer = open_replica(shelf.keys, shelf.roster, ids[0])
+  let state = dstate_sync::SyncStore::new()
+  for i in 0..<3000 { example_cell(state, ids[0], 2L * i.to_int64() + 1L, "note-" + i.to_string(), "title", dstate_sync::CellValue::Str("text")) }
+  if !(shelf.publish(ids[0], writer, state)) { panic("seed") }
+  let before = state.causal_context().clone()
+  example_cell(state, ids[0], 6001L, "note-7", "body", dstate_sync::CellValue::Str("edit"))
+  debug_assert(shelf.submit(ids[0], writer, dstate_sync::extract_delta_ctx(state, before)), "edit")
+  let name = must(shelf.keys.segment_path(ids[0].card.fingerprint, 1L, 2L))
+  guard shelf.host.data.get(name) is Some(bytes) else { panic("second segment") }
+  debug_assert(bytes.length() < 1024, "independent of the size of the store")
+}
+
+test "a withdrawn blob is asked for by a new reference and by a recheck, not by unrelated edits" {
   let (shelf, ids) = shelf(721, 1)
   let id = ids[0]
-  let writer = must(BlindReplica::new(shelf.keys, shelf.roster, id))
+  let writer = open_replica(shelf.keys, shelf.roster, id)
   let data = "attachment".to_bytes()
   let manifest = must(build_blob_manifest(data))
-  guard manifest.blob_ref() is Ok(reference) else { panic("blob reference") }
   let state = dstate_sync::SyncStore::new()
-  example_cell(state, id, 1L, "note", "file", dstate_sync::CellValue::BlobRef(reference))
-  debug_assert(!shelf.publish(id, writer, state), "the reference waits for its blob")
+  example_cell(state, id, 1L, "note", "file", blob_cell(manifest))
+  if !(!shelf.publish(id, writer, state) && shelf.host.creates == 0) { panic("the reference waits for its blob") }
   shelf.host.upload(writer, shelf.keys, manifest, [data])
-  debug_assert(shelf.publish(id, writer, state), "then it is published")
-  for _ in 0..<2 { debug_assert(writer.unchanged(state) && !shelf.publish(id, writer, state), "steady state") }
-  // Shelf::publish compares the NeedBlob effect with the full comparison each time.
-  let _ = writer.observe_missing_blob(manifest.digest)
+  shelf.host.publish(writer, state, 700)
+  debug_assert(writer.is_settled() && writer.seq == 1L, "then it is published and checked")
+  for _ in 0..<2 { if !(!shelf.publish(id, writer, state)) { panic("steady state") } }
+  debug_assert(writer.observe_missing_blob(manifest.digest).length() == 1, "a live blob is asked for at once")
+  let edit = state.clone()
+  example_cell(edit, id, 3L, "note", "title", dstate_sync::CellValue::Str("text"))
+  if !(shelf.publish(id, writer, edit)) { panic("an unrelated edit does not look at other entries") }
+  let again = edit.clone()
+  example_cell(again, id, 5L, "copy", "file", blob_cell(manifest))
   for i in 0..<2 {
-    let effects = writer.step(BlindEvent::Publish(state, sample_bytes(12, 90 + i), rnd(92 + i)))
-    debug_assert(effects.length() == 1 && effects[0] is NeedBlob(digest) && digest == manifest.digest, "every publication asks again")
-    debug_assert(!shelf.publish(id, writer, state), "matches the full comparison")
+    let effects = writer.step(BlindEvent::Publish(full_batch(again), sample_bytes(12, 90 + i), rnd(92 + i)), 0L)
+    debug_assert(effects.length() == 1 && effects[0] is NeedBlob(digest) && digest == manifest.digest, "a new reference to it asks again")
   }
   shelf.host.upload(writer, shelf.keys, manifest, [data])
-  let restored = must(BlindReplica::restore(shelf.keys, shelf.roster, id, must(writer.export_state())))
-  for replica in [writer, restored] {
-    for _ in 0..<2 { debug_assert(!shelf.publish(id, replica, state), "repaired") }
-  }
-  // A replica rebuilt from the shelf alone knows no available blobs.
-  let rebuilt = must(BlindReplica::new(shelf.keys, shelf.roster, id))
+  shelf.host.publish(writer, again, 701)
+  debug_assert(writer.is_settled(), "repaired")
+  let restored = must(BlindReplica::restore(shelf.keys, shelf.roster, id, rows_of(writer)))
+  for replica in [writer, restored] { if !(!shelf.publish(id, replica, again)) { panic("steady after a restart too") } }
+  // A replica rebuilt from the shelf alone finds the stored copy by its pointer.
+  let rebuilt = open_replica(shelf.keys, shelf.roster, id)
   let _ = must(rebuilt.scan_writer(shelf.host, id.card.fingerprint))
-  let effects = rebuilt.step(BlindEvent::Publish(state, sample_bytes(12, 97), rnd(98)))
-  debug_assert(effects.length() == 1 && effects[0] is NeedBlob(_), "unverified blob is requested")
+  debug_assert(rebuilt.blob_available(manifest.digest) && read_blob(shelf.host, rebuilt, manifest.digest) == Some(data), "pointer recovered")
 }
 
-test "random edits, deletions, scans and stale snapshots publish exactly as the full comparison" {
+test "random edits, deletions, scans and stale snapshots publish exactly what they add" {
   let (shelf, ids) = shelf(731, 2)
   let replicas : Array[BlindReplica] = []
   let states : Array[dstate_sync::SyncStore] = []
   let clocks = [1L, 1L]
   for id in ids {
-    replicas.push(must(BlindReplica::new(shelf.keys, shelf.roster, id)))
+    replicas.push(open_replica(shelf.keys, shelf.roster, id))
     states.push(dstate_sync::SyncStore::new())
   }
   let mut seed = 7919L
@@ -194,14 +201,13 @@ test "random edits, deletions, scans and stale snapshots publish exactly as the 
       _ => ()
     }
     let snapshot = if seed % 5L == 0L { dstate_sync::SyncStore::new() } else { states[who] }
-    let quiet = replicas[who].unchanged(snapshot)
-    if shelf.publish(ids[who], replicas[who], snapshot) {
-      debug_assert(!quiet, "a skipped snapshot had nothing to write")
-      written = written + 1
-    } else {
-      debug_assert(quiet, "every no-op publication is recognised without the full comparison")
-      skipped = skipped + 1
-    }
+    if shelf.publish(ids[who], replicas[who], snapshot) { written = written + 1 } else { skipped = skipped + 1 }
   }
   debug_assert(skipped > 40 && written > 40, "both outcomes are exercised")
+  for i in 0..<2 { let _ = must(replicas[i].scan_writer(shelf.host, ids[1 - i].card.fingerprint)) }
+  let fresh = shelf.read_all(ids)
+  for replica in replicas {
+    debug_assert(replica.snapshot().canonical_projection() == fresh.canonical_projection() &&
+      replica.snapshot().causal_context().equals(fresh.causal_context()), "writers and a new device converge")
+  }
 }

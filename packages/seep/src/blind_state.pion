@@ -1,28 +1,85 @@
+import "base64"
 import "crypto"
+import "crypto_accel"
 import "dstate_sync"
 
-pub struct BlindReplicaState {
-  priv metadata : Bytes
-  priv known : Array[Bytes]
-  priv published : Array[Bytes]
-  priv seal : Bytes
+// Durable state of the passive store as rows for the host's own index. Each change
+// is one small row, so nothing is ever exported as a whole.
+
+pub struct BlindRow {
+  key : String
+  value : Bytes
 }
 
-pub fn BlindReplicaState::header(self : BlindReplicaState) -> Bytes { owned(self.metadata) }
-pub fn BlindReplicaState::authentication(self : BlindReplicaState) -> Bytes { owned(self.seal) }
-pub fn BlindReplicaState::known_pages(self : BlindReplicaState) -> Array[Bytes] { snapshot_copy(self.known) }
-pub fn BlindReplicaState::published_pages(self : BlindReplicaState) -> Array[Bytes] { snapshot_copy(self.published) }
-
-fn snapshot_copy(input : Array[Bytes]) -> Array[Bytes] {
-  let result : Array[Bytes] = []
-  for page in input { result.push(owned(page)) }
-  result
+pub enum BlindRowChange {
+  Put(BlindRow)
+  Drop(String)
 }
 
-pub fn BlindReplicaState::from_pages(
-  header : Bytes, known : Array[Bytes], published : Array[Bytes], authentication : Bytes,
-) -> BlindReplicaState {
-  BlindReplicaState::{metadata: owned(header), known: snapshot_copy(known), published: snapshot_copy(published), seal: owned(authentication)}
+struct RowLog {
+  mut active : Bool
+  dirty : Map[String, Bool]
+  mut batches : Array[dstate_sync::DeltaBatch]
+  // Ids and sizes of the stored pieces of the known state, oldest first.
+  mut pieces : Array[(Int64, Int)]
+  // How many of them came from the last compaction.
+  mut base : Int
+  mut next : Int64
+  mut meta : Bytes
+  // Earlier epochs whose keys are stored, true with the write key.
+  epochs : Map[String, Bool]
+  // Store the whole known state again instead of what was logged.
+  mut rewrite : Bool
+}
+
+let row_log_pieces : Int = 64
+
+fn RowLog::new() -> RowLog {
+  RowLog::{active: false, dirty: Map::new(), batches: [], pieces: [], base: 0, next: 1L, meta: Bytes::new(0), epochs: Map::new(), rewrite: false}
+}
+
+fn RowLog::touch(self : RowLog, key : String) -> Unit { if self.active { self.dirty.set(key, true) } }
+fn RowLog::log_batch(self : RowLog, batch : dstate_sync::DeltaBatch) -> Unit { if self.active { self.batches.push(batch) } }
+
+fn row_mac(keys : BlindKeys, device : Bytes, key : String, payload : Bytes) -> Bytes {
+  keys.domain.derive(keys.key, "v4/row".to_bytes(), device.concat(label(keys.prefix)).concat(label(key)).concat(payload), 32)
+}
+
+fn seal_row(keys : BlindKeys, device : Bytes, key : String, payload : Bytes) -> BlindRowChange {
+  BlindRowChange::Put(BlindRow::{key, value: payload.concat(row_mac(keys, device, key, payload))})
+}
+
+fn open_row(keys : BlindKeys, device : Bytes, row : BlindRow) -> Result[Bytes, SeepError] {
+  let end = row.value.length() - 32
+  if end < 0 { return Err(SeepError::InvalidFrame) }
+  let payload = row.value.slice(0, end)
+  if !crypto::ct_eq_slices(row_mac(keys, device, row.key, payload), 0, row.value, end, 32) { return Err(SeepError::Authentication) }
+  Ok(payload)
+}
+
+///| Seal the keys of an earlier epoch for a row. The nonce depends on the content,
+///| because a row changes when a read key is joined by its write key.
+fn seal_epoch_row(keys : BlindKeys, device : Bytes, key : String, held : EpochKeys) -> Result[Bytes, SeepError] {
+  let plain = if held.can_write() { one_byte(1).concat(held.rw) } else { one_byte(0).concat(held.read) }
+  let aad = device.concat(label(keys.prefix)).concat(label(key))
+  let secret = keys.domain.derive(keys.key, "v4/epoch-row-key".to_bytes(), aad, 32)
+  let nonce = keys.domain.derive(secret, "v4/epoch-row-nonce".to_bytes(), plain, 12)
+  guard crypto_accel::chacha20_poly1305_seal(secret, nonce, aad, plain) is Ok(sealed) else { return Err(SeepError::Authentication) }
+  Ok(nonce.concat(sealed))
+}
+
+fn open_epoch_row(keys : BlindKeys, group : Bytes, device : Bytes, key : String, bytes : Bytes) -> Result[EpochKeys, SeepError] {
+  if bytes.length() != 61 { return Err(SeepError::InvalidFrame) }
+  let aad = device.concat(label(keys.prefix)).concat(label(key))
+  let secret = keys.domain.derive(keys.key, "v4/epoch-row-key".to_bytes(), aad, 32)
+  guard crypto_accel::chacha20_poly1305_open(secret, bytes.slice(0, 12), aad, bytes.slice(12, 61)) is Ok(plain) else {
+    return Err(SeepError::Authentication)
+  }
+  match plain[0].to_int() {
+    0 => Ok(EpochKeys::from_read(plain.slice(1, 33)))
+    1 => Ok(EpochKeys::from_rw(group, plain.slice(1, 33)))
+    _ => Err(SeepError::InvalidFrame)
+  }
 }
 
 fn checkpoint_pages(store : dstate_sync::SyncStore) -> Result[Array[Bytes], SeepError] {
@@ -36,103 +93,283 @@ fn checkpoint_pages(store : dstate_sync::SyncStore) -> Result[Array[Bytes], Seep
   Ok(out)
 }
 
-fn recover_pages(pages : Array[Bytes]) -> Result[dstate_sync::SyncStore, SeepError] {
-  let out = dstate_sync::SyncStore::new()
-  for page in pages {
-    if page.length() > state_piece_budget || out.apply_batch_checked(decode_delta_batch(page)?).is_err() {
-      return Err(SeepError::InvalidFrame)
+fn after_prefix(key : String, prefix : String) -> Option[String] {
+  if key.starts_with(prefix) { Some(key.slice(prefix.length(), key.length())) } else { None }
+}
+
+fn digest_of(id : String) -> Result[Bytes, SeepError] {
+  match base64::hex_decode(id) {
+    Ok(digest) if digest.length() == 32 => Ok(digest)
+    _ => Err(SeepError::InvalidFrame)
+  }
+}
+
+///| Current value of a row, `None` if it is gone.
+fn BlindReplica::row_value(self : BlindReplica, key : String) -> Result[Option[Bytes], SeepError] {
+  let out = Writer::new(state_piece_budget)
+  if after_prefix(key, "head/") is Some(dir) {
+    guard self.heads.get(dir) is Some(head) else { return Ok(None) }
+    out.i64(head.sequence)
+    out.raw(head.id)
+  } else if after_prefix(key, "ptr/") is Some(rest) {
+    guard rest.length() == 129 && self.entry_of(rest.slice(0, 64), rest.slice(65, 129)) is Some(entry) else { return Ok(None) }
+    encode_ref(out, entry.reference)
+    out.byte(if entry.settled { 1 } else { 0 })
+    out.byte(if entry.announced { 1 } else { 0 })
+    out.i32(entry.sites.length())
+    for site in entry.sites {
+      out.field(site.entity.to_bytes())
+      out.field(site.field.to_bytes())
+      encode_fixed(out, site.dot.actor_id, 16)?
+      out.i64(site.dot.seq)
     }
+  } else if after_prefix(key, "wgen/") is Some(writer) {
+    guard self.pointer_gens.get(writer) is Some(generation) else { return Ok(None) }
+    out.i64(generation)
+  } else if after_prefix(key, "own/") is Some(id) {
+    guard self.uploaded.get(id) is Some(plan) else { return Ok(None) }
+    encode_ref(out, plan.reference)
+  } else if after_prefix(key, "bad/") is Some(id) {
+    guard self.blocked.get(id) is Some(reusable) else { return Ok(None) }
+    out.byte(if reusable { 1 } else { 0 })
+  } else if after_prefix(key, "burn/") is Some(id) {
+    guard self.burned.get(id) is Some(retry) else { return Ok(None) }
+    out.i32(retry)
+  } else if after_prefix(key, "touch/") is Some(name) {
+    guard self.touched.get(name) is Some(reference) else { return Ok(None) }
+    encode_ref(out, reference)
+  } else if after_prefix(key, "epoch/") is Some(id) {
+    guard self.keys.history.get(id) is Some(held) else { return Ok(None) }
+    out.raw(seal_epoch_row(self.keys, self.identity.card.fingerprint, key, held)?)
+  } else {
+    return Err(SeepError::State)
+  }
+  Ok(Some(out.finish()?))
+}
+
+fn BlindReplica::row_meta(self : BlindReplica) -> Result[Bytes, SeepError] {
+  let out = Writer::new(state_piece_budget)
+  out.byte(4)
+  out.i64(self.gen)
+  out.i64(self.seq)
+  out.raw(self.prev)
+  out.byte(if self.enrolled { 1 } else { 0 })
+  out.byte(if self.collecting { 1 } else { 0 })
+  out.i32(self.heads.length())
+  let mut pointers = 0
+  for writer in self.pointers.keys() { if self.pointers.get(writer) is Some(table) { pointers = pointers + table.length() } }
+  out.i32(pointers)
+  out.i32(self.rows.epochs.length())
+  if self.recovery is Some(collision) {
+    out.byte(if collision.observed_id.is_some() { 2 } else { 1 })
+    out.i64(collision.generation)
+    out.i64(collision.sequence)
+    if collision.observed_id is Some(id) { out.raw(id) }
+  } else {
+    out.byte(0)
+  }
+  out.i32(self.rows.pieces.length())
+  for piece in self.rows.pieces { out.i64(piece.0) }
+  out.finish()
+}
+
+fn piece_key(id : Int64) -> String { "store/" + fixed_decimal(id) }
+
+///| Row changes since the last call, to be applied in one transaction. The first
+///| call returns every row. Apply them before carrying out effects returned since.
+///| Merge them with a collector's changes from the same step.
+pub fn BlindReplica::take_changes(self : BlindReplica) -> Result[Array[BlindRowChange], SeepError] {
+  let device = self.identity.card.fingerprint
+  let rows = self.rows
+  let out : Array[BlindRowChange] = []
+  let mut compact = !rows.active || rows.rewrite
+  if rows.active && !compact {
+    for batch in rows.batches {
+      let bytes = encode_delta_batch(batch)?
+      let id = rows.next
+      rows.next = id + 1L
+      rows.pieces.push((id, bytes.length()))
+      out.push(seal_row(self.keys, device, piece_key(id), bytes))
+    }
+    let mut stable = 0L
+    let mut logged = 0L
+    for i, piece in rows.pieces {
+      if i < rows.base { stable = stable + piece.1.to_int64() } else { logged = logged + piece.1.to_int64() }
+    }
+    compact = rows.pieces.length() - rows.base > row_log_pieces && logged >= stable
+  } else if !rows.active {
+    rows.active = true
+    for id in rows.epochs.keys() { rows.epochs.remove(id) }
+    for dir in self.heads.keys() { rows.touch("head/" + dir) }
+    for writer in self.pointers.keys() {
+      if self.pointers.get(writer) is Some(table) { for id in table.keys() { rows.touch("ptr/" + writer + "/" + id) } }
+    }
+    for writer in self.pointer_gens.keys() { rows.touch("wgen/" + writer) }
+    for id in self.uploaded.keys() { rows.touch("own/" + id) }
+    for id in self.blocked.keys() { rows.touch("bad/" + id) }
+    for id in self.burned.keys() { rows.touch("burn/" + id) }
+    for name in self.touched.keys() { rows.touch("touch/" + name) }
+  }
+  // Keys also arrive outside of `step`, so they are compared here.
+  for id in self.keys.history.keys() {
+    guard id != hex(self.keys.epoch) && self.keys.history.get(id) is Some(held) else { continue }
+    if rows.epochs.get(id) != Some(held.can_write()) {
+      rows.epochs.set(id, held.can_write())
+      rows.touch("epoch/" + id)
+    }
+  }
+  rows.batches = []
+  if compact {
+    for piece in rows.pieces { out.push(BlindRowChange::Drop(piece_key(piece.0))) }
+    rows.pieces = []
+    for page in checkpoint_pages(self.known)? {
+      let id = rows.next
+      rows.next = id + 1L
+      rows.pieces.push((id, page.length()))
+      out.push(seal_row(self.keys, device, piece_key(id), page))
+    }
+    rows.base = rows.pieces.length()
+    rows.rewrite = false
+  }
+  let keys = rows.dirty.keys()
+  keys.sort()
+  for key in keys {
+    rows.dirty.remove(key)
+    out.push(match self.row_value(key)? {
+      Some(value) => seal_row(self.keys, device, key, value)
+      None => BlindRowChange::Drop(key)
+    })
+  }
+  let meta = self.row_meta()?
+  if meta != rows.meta {
+    rows.meta = meta
+    out.push(seal_row(self.keys, device, "meta", meta))
   }
   Ok(out)
 }
 
-fn pages_hash(pages : Array[Bytes]) -> Bytes {
-  let hash = crypto::Blake3Hasher::new()
-  for page in pages { hash.update(crypto::blake3(page)) }
-  hash.finalize()
-}
-
-fn blind_state_seal(keys : BlindKeys, metadata : Bytes, known : Array[Bytes], published : Array[Bytes]) -> Bytes {
-  let bound = keys.prefix.to_bytes().concat(metadata).concat(pages_hash(known)).concat(pages_hash(published))
-  keys.domain.derive(keys.key, "blind-state".to_bytes(), bound, 32)
-}
-
-pub fn BlindReplica::export_state(self : BlindReplica) -> Result[BlindReplicaState, SeepError] {
-  if self.recovery.is_some() { return Err(SeepError::BlindRescanRequired) }
-  let out = Writer::new(wire_message_limit)
-  out.byte(1)
-  out.raw(self.identity.card.fingerprint)
-  out.i64(self.gen)
-  out.i64(self.seq)
-  out.raw(self.prev)
-  let dirs : Array[String] = []
-  for dir in self.heads.keys() { dirs.push(dir) }
-  dirs.sort()
-  out.i32(dirs.length())
-  for dir in dirs {
-    guard self.heads.get(dir) is Some(head) else { return Err(SeepError::State) }
-    out.field(dir.to_bytes())
-    out.i64(head.sequence)
-    out.raw(head.id)
+fn read_flag(r : Reader) -> Result[Bool, SeepError] {
+  match r.byte()? {
+    0 => Ok(false)
+    1 => Ok(true)
+    _ => Err(SeepError::InvalidFrame)
   }
-  let tags : Array[String] = []
-  for tag in self.available.keys() { tags.push(tag) }
-  tags.sort()
-  out.i32(tags.length())
-  for tag in tags { out.field(tag.to_bytes()) }
-  let metadata = out.finish()?
-  let known = checkpoint_pages(self.known)?
-  let published = if self.published_shared { known } else { checkpoint_pages(self.published)? }
-  let seal = blind_state_seal(self.keys, metadata, known, published)
-  Ok(BlindReplicaState::{metadata, known, published, seal})
 }
 
+///| Rebuild a replica from its rows, in any order. Rows of a collector are ignored.
+///| `keys` needs only the current epoch: the keys of earlier ones are added to it.
+///| Send `Recheck` afterwards.
 pub fn BlindReplica::restore(
-  keys : BlindKeys, roster : SignedRoster, identity : DeviceIdentity, saved : BlindReplicaState,
+  keys : BlindKeys, roster : SignedRoster, identity : DeviceIdentity, rows : Array[BlindRow],
 ) -> Result[BlindReplica, SeepError] {
-  let wanted = blind_state_seal(keys, saved.metadata, saved.known, saved.published)
-  if saved.metadata.length() > wire_message_limit || saved.seal.length() != 32 ||
-  !crypto::ct_eq_slices(wanted, 0, saved.seal, 0, 32) { return Err(SeepError::Authentication) }
   let replica = BlindReplica::new(keys, roster, identity)?
-  let r = Reader::new(saved.metadata)
-  if r.byte()? != 1 || r.take(32)? != identity.card.fingerprint { return Err(SeepError::Authentication) }
+  let device = identity.card.fingerprint
+  let by_key : Map[String, Bytes] = Map::new()
+  for row in rows {
+    if row.key.starts_with(collector_rows) { continue }
+    if by_key.get(row.key).is_some() { return Err(SeepError::InvalidFrame) }
+    by_key.set(row.key, open_row(keys, device, row)?)
+  }
+  guard by_key.get("meta") is Some(meta) else { return Err(SeepError::InvalidFrame) }
+  by_key.remove("meta")
+  let r = Reader::new(meta)
+  if r.byte()? != 4 { return Err(SeepError::LegacyFormat) }
   replica.gen = r.i64()?
   replica.seq = r.i64()?
   replica.prev = r.take(32)?
-  if replica.gen <= 0L || replica.seq < 0L || replica.seq == 0L && !zero_tail(replica.prev, 0) {
-    return Err(SeepError::InvalidFrame)
-  }
-  let heads = read_count(r, 44)?
-  for _ in 0..<heads {
-    let dir = decode_text(r, 256)?
+  replica.enrolled = read_flag(r)?
+  replica.collecting = read_flag(r)?
+  let heads = r.i32()?
+  let pointers = r.i32()?
+  let epochs = r.i32()?
+  let locked = r.byte()?
+  if locked != 0 {
+    if locked != 1 && locked != 2 { return Err(SeepError::InvalidFrame) }
+    let generation = r.i64()?
     let sequence = r.i64()?
-    let id = r.take(32)?
-    if !dir.starts_with(keys.prefix + "w/") || !dir.ends_with("/") ||
-    dir.length() != keys.prefix.length() + 87 || sequence <= 0L || replica.heads.get(dir).is_some() {
+    if generation <= 0L || sequence <= 0L { return Err(SeepError::InvalidFrame) }
+    replica.recovery = Some(CheckpointCollision::{generation, sequence, observed_id: if locked == 2 { Some(r.take(32)?) } else { None }})
+  }
+  if replica.gen <= 0L || replica.seq < 0L || replica.seq == 0L && !zero_tail(replica.prev, 0) { return Err(SeepError::InvalidFrame) }
+  for _ in 0..<read_count(r, 8)? {
+    let id = r.i64()?
+    guard by_key.get(piece_key(id)) is Some(bytes) && id >= replica.rows.next else { return Err(SeepError::InvalidFrame) }
+    let _ = apply_blind_batch(replica.known, decode_delta_batch(bytes)?)?
+    replica.rows.pieces.push((id, bytes.length()))
+    replica.rows.next = id + 1L
+    by_key.remove(piece_key(id))
+  }
+  r.end()?
+  replica.rows.base = replica.rows.pieces.length()
+  let mut seen_pointers = 0
+  let own = replica.own_id()
+  for key in by_key.keys() {
+    guard by_key.get(key) is Some(value) else { continue }
+    let r = Reader::new(value)
+    if after_prefix(key, "head/") is Some(dir) {
+      let head = BlindHead::{sequence: r.i64()?, id: r.take(32)?}
+      if !dir.starts_with(keys.prefix + "w/") || dir.length() != keys.prefix.length() + 87 || head.sequence <= 0L {
+        return Err(SeepError::InvalidFrame)
+      }
+      replica.heads.set(dir, head)
+    } else if after_prefix(key, "ptr/") is Some(rest) {
+      if rest.length() != 129 { return Err(SeepError::InvalidFrame) }
+      let writer = rest.slice(0, 64)
+      let id = rest.slice(65, 129)
+      let reference = decode_ref(r)?
+      let settled = read_flag(r)?
+      let announced = read_flag(r)?
+      let sites : Array[CellSite] = []
+      for _ in 0..<read_count(r, 32)? {
+        let entity = decode_text(r, wire_message_limit)?
+        let field = decode_text(r, wire_message_limit)?
+        let actor = r.take(16)?
+        sites.push(CellSite::{entity, field, dot: dstate_sync::Dot::new(actor, r.i64()?)})
+      }
+      let table = match replica.pointers.get(writer) {
+        Some(table) => table
+        None => {
+          let table : Map[String, PointerEntry] = Map::new()
+          replica.pointers.set(writer, table)
+          table
+        }
+      }
+      table.set(id, PointerEntry::{digest: digest_of(id)?, reference, settled, announced, stamp: 0, sites})
+      seen_pointers = seen_pointers + 1
+      if writer == own {
+        if !settled { replica.unsettled.set(id, true) } else if !announced { replica.notes.set(id, true) }
+      }
+    } else if after_prefix(key, "wgen/") is Some(writer) {
+      replica.pointer_gens.set(writer, r.i64()?)
+    } else if after_prefix(key, "own/") is Some(id) {
+      replica.uploaded.set(id, PlannedPointer::{digest: digest_of(id)?, reference: decode_ref(r)?, vouched: -1L, objects: None})
+    } else if after_prefix(key, "bad/") is Some(id) {
+      replica.blocked.set(id, read_flag(r)?)
+    } else if after_prefix(key, "burn/") is Some(id) {
+      replica.burned.set(id, r.i32()?)
+    } else if after_prefix(key, "touch/") is Some(name) {
+      replica.touched.set(name, decode_ref(r)?)
+    } else if after_prefix(key, "epoch/") is Some(id) {
+      let held = open_epoch_row(keys, roster.group, device, key, r.take(61)?)?
+      let epoch = digest_of(id)?
+      if epoch == keys.epoch { return Err(SeepError::InvalidFrame) }
+      keys.hold_epoch(roster, epoch, held)?
+      replica.rows.epochs.set(id, held.can_write())
+    } else {
       return Err(SeepError::InvalidFrame)
     }
-    replica.heads.set(dir, BlindHead::{sequence, id})
+    r.end()?
+  }
+  if replica.heads.length() != heads || seen_pointers != pointers || replica.rows.epochs.length() != epochs {
+    return Err(SeepError::InvalidFrame)
   }
   if replica.seq != 0L {
-    let own = keys.writer_generation_dir(identity.card.fingerprint, replica.gen)?
-    guard replica.heads.get(own) is Some(head) && head.sequence == replica.seq && head.id == replica.prev else {
+    let dir = keys.writer_generation_dir(device, replica.gen)?
+    guard replica.heads.get(dir) is Some(head) && head.sequence == replica.seq && head.id == replica.prev else {
       return Err(SeepError::State)
     }
   }
-  let tags = read_count(r, 68)?
-  for _ in 0..<tags {
-    let tag = decode_text(r, 64)?
-    if tag.length() != 64 { return Err(SeepError::InvalidFrame) }
-    replica.available.set(tag, true)
-  }
-  r.end()?
-  replica.known = recover_pages(saved.known)?
-  if saved.known == saved.published {
-    replica.published = replica.known
-    replica.published_shared = true
-  } else {
-    replica.published = recover_pages(saved.published)?
-    replica.published_shared = false
-  }
+  replica.rows.active = true
+  replica.rows.meta = meta
   Ok(replica)
 }
