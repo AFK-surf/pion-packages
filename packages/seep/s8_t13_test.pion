@@ -1,0 +1,304 @@
+import "crypto"
+import "dstate_sync"
+
+fn t13_seed(tag : Int) -> Bytes {
+  let out = Bytes::new(32)
+  out[0] = (tag & 255).to_byte()
+  out[1] = ((tag >> 8) & 255).to_byte()
+  out[2] = ((tag >> 16) & 255).to_byte()
+  out[3] = 0xA5.to_byte()
+  crypto::blake3_derive_key("seep/t13 seed", out)
+}
+
+fn t13_seed64(tag : Int) -> Bytes {
+  t13_seed(tag).concat(t13_seed(tag + 100000))
+}
+
+fn t13_device(domain : AppDomain, idx : Int) -> DeviceIdentity {
+  must(DeviceIdentity::generate(domain, t13_seed(idx * 3 + 1), t13_seed(idx * 3 + 2), t13_seed64(idx * 3 + 3)))
+}
+
+fn t13_make_bitmap(chunk_count : Int, indices : Array[Int]) -> Bytes {
+  let bm = Bytes::new((chunk_count + 7) / 8)
+  for idx in indices {
+    bm[idx / 8] = (bm[idx / 8].to_int() | (1 << (idx % 8))).to_byte()
+  }
+  bm
+}
+
+test "T13-1: 255 concurrent admissions, promoted member at 256, deterministic overflow, and apply_atomic" {
+  let domain = test_domain()
+  let founder = t13_device(domain, 1)
+  let epoch0 = t13_seed(9001)
+  let base = must(SignedRoster::create(domain, t13_seed(9000), founder, epoch0, t13_seed(9002), t13_seed(9003)))
+
+  // Admit a ReadOnly member and promote it to ReadWrite so the 256-member roster
+  // contains a promoted presence (superseded base + live Promote tenure).
+  let co_admin = t13_device(domain, 2)
+  let _ = must(base.sign_admit(
+    founder, co_admin.device_card(), t13_seed(9010), epoch0, t13_seed(9011), t13_seed(9012), role=MemberRole::ReadOnly,
+  ))
+  let _ = must(base.sign_promote(founder, co_admin.device_card().fingerprint(), epoch0, t13_seed(9013), t13_seed(9014)))
+  debug_assert(base.members_sorted().length() == 2 && base.can_write(co_admin.device_card().fingerprint()),
+    "founder + promoted co_admin")
+
+  // Generate 254 concurrent admissions from `base` (total = 256 members, including the promoted member).
+  let concurrent_ops : Array[RosterOp] = []
+  for i in 0..<254 {
+    let branch = base.copy()
+    let dev = t13_device(domain, 10 + i)
+    let op = must(branch.sign_admit(
+      founder, dev.device_card(), t13_seed(20000 + i), epoch0, t13_seed(30000 + i), t13_seed(40000 + i),
+    ))
+    concurrent_ops.push(op)
+  }
+
+  let merged = base.copy()
+  let accepted = must(merged.ingest_batch(concurrent_ops))
+  debug_assert(accepted == 254, "all 254 concurrent admissions accepted")
+  debug_assert(merged.members_sorted().length() == roster_max_members &&
+    merged.can_write(co_admin.device_card().fingerprint()),
+    "exact 256 member roster with promoted member does not false-trigger overflow")
+
+  // Cold-start encode/decode round trip preserves digest and tip.
+  let encoded = must(merged.encode())
+  let decoded = must(SignedRoster::decode(domain, merged.group_id(), encoded))
+  debug_assert(decoded.membership_digest() == merged.membership_digest() && decoded.tip() == merged.tip(),
+    "256-member roster round trips cleanly")
+
+  // Local admit gate refuses a 257th member on the full roster.
+  let extra_local = t13_device(domain, 500)
+  debug_assert(merged.sign_admit(
+    founder, extra_local.device_card(), t13_seed(50001), epoch0, t13_seed(50002), t13_seed(50003),
+  ) is Err(State), "local admit rejects 257th member")
+
+  // Concurrent overflow: two extra admissions signed on `base` (where count == 2)
+  // are valid in their own ancestor views, so merging them must NOT fail;
+  // excess admissions are deterministically invalidated regardless of arrival order.
+  let overflow_a_branch = base.copy()
+  let overflow_a = must(overflow_a_branch.sign_admit(
+    co_admin, t13_device(domain, 501).device_card(), t13_seed(50101), epoch0, t13_seed(50102), t13_seed(50103),
+  ))
+  let overflow_b_branch = base.copy()
+  let overflow_b = must(overflow_b_branch.sign_admit(
+    co_admin, t13_device(domain, 502).device_card(), t13_seed(50201), epoch0, t13_seed(50202), t13_seed(50203),
+  ))
+
+  let left = merged.copy()
+  let _ = must(left.ingest(overflow_a))
+  let _ = must(left.ingest(overflow_b))
+
+  let right = merged.copy()
+  let _ = must(right.ingest(overflow_b))
+  let _ = must(right.ingest(overflow_a))
+
+  debug_assert(left.members_sorted().length() == roster_max_members, "overflow capped deterministically at 256 (left)")
+  debug_assert(right.members_sorted().length() == roster_max_members, "overflow capped deterministically at 256 (right)")
+  debug_assert(left.membership_digest() == right.membership_digest(), "overflow tie-break is order-independent")
+  debug_assert(left.can_write(co_admin.device_card().fingerprint()), "promoted member survives overflow resolution")
+
+  // I8 apply_atomic: multi-step Revoke + EpochAdvance + pin_epoch rolls back on error
+  // and commits atomically on success.
+  let small = base.copy()
+  let before_tip = small.tip()
+  let before_ops = small.operation_count()
+  let before_pin = small.pinned_epoch()
+  let failed : Result[Unit, SeepError] = small.apply_atomic(fn(staged) {
+    let _ = staged.sign_revoke(founder, co_admin.device_card().fingerprint(), t13_seed(60001))?
+    // Wrong kem_randomness count (0 instead of 1) forces EpochAdvance to fail.
+    let _ = staged.sign_epoch_advance(founder, t13_seed(60002), [], t13_seed(60003))?
+    Ok(())
+  })
+  debug_assert(failed is Err(Authentication), "atomic transaction reports inner failure")
+  debug_assert(small.tip() == before_tip && small.operation_count() == before_ops && small.pinned_epoch() == before_pin,
+    "failed apply_atomic leaves roster completely untouched")
+
+  let new_epoch_id = must(small.apply_atomic(fn(staged) {
+    let _ = staged.sign_revoke(founder, co_admin.device_card().fingerprint(), t13_seed(60011))?
+    let ep = staged.sign_epoch_advance(founder, t13_seed(60012), [t13_seed(60013)], t13_seed(60014))?
+    staged.pin_epoch(ep.operation_id())?
+    Ok(ep.operation_id())
+  }))
+  debug_assert(small.members_sorted().length() == 1 && small.epoch_id() == new_epoch_id &&
+    small.pinned_epoch() == Some(new_epoch_id), "successful apply_atomic commits revoke + rotate + pin together")
+}
+
+test "T13-3: 256-member roster aligns with default 256 active peer connection limit" {
+  let limits = ConnectionLimits::default()
+  debug_assert(limits.max_active_peers == roster_max_members && roster_max_members == 256,
+    "default active peer limit matches 256-member roster cap")
+  let domain = test_domain()
+  let a = t13_device(domain, 301)
+  let b = t13_device(domain, 302)
+  let roster = test_roster(domain, [a, b])
+  let host = reactor_node(domain, roster, a, dstate_sync::SyncStore::new())
+  let peer = reactor_node(domain, roster, b, dstate_sync::SyncStore::new())
+  // With 254 other active peers already bound, the 255th member (full 256-member group)
+  // still connects cleanly under the default 256 active peer cap.
+  for i in 0..<254 {
+    host.engine.winners.set("member-" + i.to_string(), 2000 + i)
+  }
+  let net = Reactor::new([host, peer])
+  let _ = net.connect(1, 0)
+  net.pump()
+  debug_assert(host.engine.winners.length() == 255, "255th peer connects in a 256-member group")
+}
+
+test "T13-4: tls_key reuse by a different card is rejected after revocation/rotation and concurrently" {
+  let domain = test_domain()
+  let founder = t13_device(domain, 1)
+  let epoch0 = t13_seed(80001)
+  let roster = must(SignedRoster::create(domain, t13_seed(80000), founder, epoch0, t13_seed(80002), t13_seed(80003)))
+
+  // Device A uses tls_seed = S, gov_seed = G1, kem_seed = K1.
+  let shared_tls_seed = t13_seed(80100)
+  let dev_a = must(DeviceIdentity::generate(domain, shared_tls_seed, t13_seed(80101), t13_seed64(80102)))
+  // Device B reuses the exact same tls_key with different governance/KEM keys (different fingerprint).
+  let dev_b = must(DeviceIdentity::generate(domain, shared_tls_seed, t13_seed(80201), t13_seed64(80202)))
+  debug_assert(dev_a.device_card().tls_public_key() == dev_b.device_card().tls_public_key() &&
+    dev_a.device_card().fingerprint() != dev_b.device_card().fingerprint(), "same tls_key, different cards")
+
+  // Admit A, then revoke A and rotate to a new epoch.
+  let _ = must(roster.sign_admit(founder, dev_a.device_card(), t13_seed(80110), epoch0, t13_seed(80111), t13_seed(80112)))
+  let epoch1 = t13_seed(80120)
+  let _ = must(roster.apply_atomic(fn(staged) {
+    let _ = staged.sign_revoke(founder, dev_a.device_card().fingerprint(), t13_seed(80121))?
+    let _ = staged.sign_epoch_advance(founder, epoch1, [t13_seed(80122)], t13_seed(80123))?
+    Ok(())
+  }))
+
+  // Full-history tls_key -> fingerprint binding survives revocation and epoch rotation (I4a).
+  debug_assert(roster.fingerprint_by_tls_key(dev_a.device_card().tls_public_key()) == Some(dev_a.device_card().fingerprint()),
+    "historical tls_key -> fingerprint survives revocation and epoch rotation")
+  // Different card reusing A's tls_key is rejected after rotation.
+  debug_assert(roster.sign_admit(founder, dev_b.device_card(), t13_seed(80210), epoch1, t13_seed(80211), t13_seed(80212)) is Err(State),
+    "different card reusing historical tls_key is rejected after rotation")
+  // Same card A re-admission after rotation is still allowed.
+  let _ = must(roster.sign_admit(founder, dev_a.device_card(), t13_seed(80220), epoch1, t13_seed(80221), t13_seed(80222)))
+  debug_assert(roster.is_reader(dev_a.device_card().fingerprint()), "same card can re-admit after rotation")
+
+  // Concurrent admission of two different cards sharing a fresh tls_key: only one wins deterministically.
+  let conc_tls = t13_seed(80300)
+  let card_c1 = must(DeviceIdentity::generate(domain, conc_tls, t13_seed(80301), t13_seed64(80302))).device_card()
+  let card_c2 = must(DeviceIdentity::generate(domain, conc_tls, t13_seed(80303), t13_seed64(80304))).device_card()
+  let b1 = roster.copy()
+  let b2 = roster.copy()
+  let op1 = must(b1.sign_admit(founder, card_c1, t13_seed(80310), epoch1, t13_seed(80311), t13_seed(80312)))
+  let op2 = must(b2.sign_admit(founder, card_c2, t13_seed(80320), epoch1, t13_seed(80321), t13_seed(80322)))
+  let m1 = roster.copy()
+  let _ = must(m1.ingest(op1))
+  let _ = must(m1.ingest(op2))
+  let m2 = roster.copy()
+  let _ = must(m2.ingest(op2))
+  let _ = must(m2.ingest(op1))
+  let has_c1 = m1.is_reader(card_c1.fingerprint())
+  let has_c2 = m1.is_reader(card_c2.fingerprint())
+  debug_assert(has_c1 != has_c2, "concurrent conflicting tls_key admits exactly one card")
+  debug_assert(m1.membership_digest() == m2.membership_digest(), "concurrent tls_key tie-break is order-independent")
+}
+
+test "T13-5: Connect v2 capability, ML-DSA-87 ReleaseHead, paged ShareTable, anti-rollback, and chunk selection" {
+  debug_assert(share_alpn == "seep/share-2", "Connect ALPN bumped to seep/share-2")
+  let job_id = t13_seed(85001)
+  let secret = t13_seed(85002)
+  let pub_seed = t13_seed(85003)
+  let other_seed = t13_seed(85004)
+  let cap = must(ShareCapability::create(job_id, secret, pub_seed))
+  debug_assert(cap.encode().length() == 97 && cap.encode_link().length() == 130, "v2 capability stays 97B / 130 chars")
+  debug_assert(cap.encode()[0].to_int() == 2, "v2 capability version byte is 2")
+
+  // Legacy v1 capability is rejected with LegacyFormat.
+  let v1_raw = one_byte(1).concat(job_id).concat(secret).concat(t13_seed(85005))
+  debug_assert(ShareCapability::decode(v1_raw) is Err(LegacyFormat), "v1 capability rejected")
+
+  // Path traversal and unsafe relative paths are rejected by ShareTable.
+  let blob_a = share_manifest(sample_bytes(share_block_bytes + 33, 41))
+  let blob_b = share_manifest(sample_bytes(512, 42))
+  let unsafe_paths = ["../escape", "a/../b", "a\\b", "a//b", "a/", ".", "/abs", "a/./b", "bad\u{0001}ctrl"]
+  for bad_path in unsafe_paths {
+    debug_assert(ShareTable::new([(bad_path, blob_b)]) is Err(InvalidFrame), "unsafe share path rejected: " + bad_path)
+  }
+
+  // Multi-page ShareTable (> 256 entries) round trips through pages + manifests.
+  let pairs : Array[(String, dstate_sync::PackedBlobManifest)] = []
+  for i in 0..<270 {
+    let idx_s = if i < 10 { "00" + i.to_string() } else if i < 100 { "0" + i.to_string() } else { i.to_string() }
+    let m = if i % 2 == 0 { blob_a } else { blob_b }
+    pairs.push(("assets/file_" + idx_s + ".bin", m))
+  }
+  let table = must(ShareTable::new(pairs))
+  debug_assert(table.page_count() == 2 && table.entry_count() == 270, "270 entries span 2 pages")
+  let pages = [must(table.encode_page(0)), must(table.encode_page(1))]
+  let rebuilt = must(ShareTable::from_pages(pages, [blob_a, blob_b]))
+  debug_assert(rebuilt.root() == table.root() && rebuilt.entry_by_path("assets/file_000.bin").is_some(),
+    "paged ShareTable round trips with identical table_root")
+
+  // Legacy 157-byte SSH1 head is rejected with LegacyFormat (before length check).
+  let legacy_ssh1 = "SSH1".to_bytes().concat(Bytes::new(153))
+  debug_assert(legacy_ssh1.length() == 157 && ReleaseHead::decode(cap, legacy_ssh1, table) is Err(LegacyFormat),
+    "157-byte legacy SSH1 head returns LegacyFormat")
+
+  // ML-DSA-87 ReleaseHead verification and tamper rejection.
+  let tree_root = t13_seed(85010)
+  let head_v5 = must(ReleaseHead::sign(cap, pub_seed, 5L, tree_root, 0L, table, t13_seed(85011)))
+  let wire = head_v5.encode()
+  debug_assert(wire.length() == release_head_bytes && release_head_bytes == 7336, "ReleaseHead is 7,336 bytes")
+  debug_assert(must(ReleaseHead::decode(cap, wire, table)).version() == 5L, "valid ML-DSA-87 ReleaseHead verifies")
+
+  // 1) Wrong pubkey hash vs capability: sign with a different ML-DSA-87 key.
+  let other_cap = must(ShareCapability::create(job_id, secret, other_seed))
+  let other_head = must(ReleaseHead::sign(other_cap, other_seed, 5L, tree_root, 0L, table, t13_seed(85012)))
+  debug_assert(ReleaseHead::decode(cap, other_head.encode(), table) is Err(Authentication),
+    "mismatched ML-DSA-87 pubkey hash rejected")
+
+  // 2) Corrupted ML-DSA-87 signature (1-bit flip).
+  let bad_sig = owned(wire)
+  let last_idx = bad_sig.length() - 1
+  bad_sig[last_idx] = (bad_sig[last_idx].to_int() ^ 1).to_byte()
+  debug_assert(ReleaseHead::decode(cap, bad_sig, table) is Err(Authentication),
+    "tampered ML-DSA-87 signature rejected")
+
+  // 3) Corrupted ReleaseHead body (tree_root flipped).
+  let bad_body = owned(wire)
+  bad_body[50] = (bad_body[50].to_int() ^ 1).to_byte()
+  debug_assert(ReleaseHead::decode(cap, bad_body, table) is Err(Authentication),
+    "tampered ReleaseHead body rejected")
+
+  // 4) Anti-rollback: max_installed_version enforced on startup and install_head.
+  let guest_id = must(ShareIdentity::derive(cap, t13_seed(85020)))
+  let head_v4 = must(ReleaseHead::sign(cap, pub_seed, 4L, tree_root, 0L, table, t13_seed(85013)))
+  debug_assert(ShareSwarm::new(cap, guest_id, Guest, head_v4, table, 1L, max_installed_version=5L) is Err(Authentication),
+    "startup rejects head below persisted max_installed_version")
+  let swarm = must(ShareSwarm::new(cap, guest_id, Guest, head_v5, table, 1L, max_installed_version=5L))
+  debug_assert(swarm.max_installed_version() == 5L, "max_installed_version recorded")
+  debug_assert(swarm.install_head(head_v4, table, 2L) is Err(Authentication),
+    "install_head rejects version rollback")
+  let head_v6 = must(ReleaseHead::sign(cap, pub_seed, 6L, tree_root, 0L, table, t13_seed(85014)))
+  debug_assert(must(swarm.install_head(head_v6, table, 3L)) && swarm.max_installed_version() == 6L,
+    "higher version installs and advances max_installed_version")
+
+  // 5) Stateless chunk selection: staggered start offsets across nodes + rarest-first.
+  let obj_digest = t13_seed(86000)
+  let chunk_count = 64
+  let starts : Map[Int, Bool] = Map::new()
+  for n in 0..<16 {
+    let s = chunk_select_start(t13_seed(86100 + n), obj_digest, chunk_count)
+    debug_assert(s >= 0 && s < chunk_count, "start offset in range")
+    starts.set(s, true)
+  }
+  debug_assert(starts.length() >= 8, "16 distinct nodes fan out across distinct start offsets")
+
+  let node_a = t13_seed(86200)
+  let start_a = chunk_select_start(node_a, obj_digest, chunk_count)
+  let have = t13_make_bitmap(chunk_count, [start_a])
+  let no_peers_picks = select_next_chunks(node_a, obj_digest, chunk_count, have, [], 3)
+  debug_assert(no_peers_picks == [(start_a + 1) % chunk_count, (start_a + 2) % chunk_count, (start_a + 3) % chunk_count],
+    "without peer bitmaps, selects sequentially from staggered start skipping owned chunks")
+
+  // Peer bitmaps: chunk 5 is rare (1 peer), chunk 12 has 2 peers, chunk 20 has 3 peers.
+  let p1 = t13_make_bitmap(chunk_count, [5, 12, 20])
+  let p2 = t13_make_bitmap(chunk_count, [12, 20])
+  let p3 = t13_make_bitmap(chunk_count, [20])
+  let rare_picks = select_next_chunks(node_a, obj_digest, chunk_count, Bytes::new(8), [p1, p2, p3], 3)
+  debug_assert(rare_picks == [5, 12, 20], "rarest-first ordering picks availability 1 -> 2 -> 3")
+}
